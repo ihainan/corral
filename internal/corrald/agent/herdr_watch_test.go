@@ -525,3 +525,282 @@ func TestHerdrStatusMonitorAbortsBlockedIfMovedDuringScreenRead(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 }
+
+// p2c fix4 #2: when the whole herdr server disappears (listener/socket gone or
+// dial/read fails after a successful snapshot), emit "gone" once for every pane
+// of the last snapshot and reset prev so a later server on the same socket
+// starts fresh.
+func TestHerdrStatusMonitorWholeServerGoneEmitsOnceAndResets(t *testing.T) {
+	home := t.TempDir()
+	procRoot := t.TempDir()
+	uid := uint32(os.Geteuid())
+
+	fh := startFakeLocalHerdr(t, herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "corral"}},
+		Panes: []herdrPane{
+			{
+				ID:          "w1:p1",
+				WorkspaceID: "w1",
+				AgentStatus: "blocked",
+				Agent:       "claude",
+				Label:       "alpha",
+				TerminalID:  "t-a",
+				StateSeq:    2,
+			},
+			{
+				ID:          "w1:p2",
+				WorkspaceID: "w1",
+				AgentStatus: "working",
+				Agent:       "codex",
+				Label:       "beta",
+				TerminalID:  "t-b",
+				StateSeq:    5,
+			},
+		},
+	})
+	sockPath := fh.sockPath
+
+	val := NewPathValidator(home, uid, procRoot)
+	val.UpdateHerdrSockets("watch", []string{sockPath})
+	rd := newCapReader(procRoot)
+	herdrExec := NewHerdrExecutor(uid, rd, val)
+
+	statusCh := make(chan proto.AgentStatusEventData, 16)
+	mon := newHerdrStatusMonitor(herdrExec, rd, func(eventName string, data any) (proto.Event, error) {
+		if eventName == proto.EventAgentStatus {
+			if ev, ok := data.(proto.AgentStatusEventData); ok {
+				statusCh <- ev
+			}
+		}
+		return proto.Event{Event: eventName}, nil
+	}, nil, nil, 10*time.Millisecond, 15*time.Millisecond)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		mon.stopAll()
+	}()
+
+	mon.sync(ctx, []string{sockPath})
+	fh.waitSubscriber(t, 3*time.Second)
+
+	// Baseline must emit nothing.
+	select {
+	case ev := <-statusCh:
+		t.Fatalf("unexpected baseline event: %+v", ev)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// Kill the whole herdr server and remove its socket file.
+	_ = fh.ln.Close()
+	fh.mu.Lock()
+	for _, c := range fh.subConn {
+		_ = c.Close()
+	}
+	fh.subConn = nil
+	fh.mu.Unlock()
+	_ = os.Remove(sockPath)
+
+	// Expect exactly one "gone" event for each pane in the last snapshot.
+	gotGone := make(map[string]proto.AgentStatusEventData)
+	deadline := time.After(3 * time.Second)
+	for len(gotGone) < 2 {
+		select {
+		case ev := <-statusCh:
+			if ev.To != "gone" {
+				t.Fatalf("expected gone event after server exit, got %+v", ev)
+			}
+			if _, dup := gotGone[ev.PaneID]; dup {
+				t.Fatalf("duplicate gone event for pane %s", ev.PaneID)
+			}
+			gotGone[ev.PaneID] = ev
+		case <-deadline:
+			t.Fatalf("timed out waiting for 2 gone events; got %v", gotGone)
+		}
+	}
+	if gotGone["w1:p1"].From != "blocked" || gotGone["w1:p2"].From != "working" {
+		t.Fatalf("unexpected From statuses on gone events: %+v", gotGone)
+	}
+
+	// Subsequent retry failures must NOT re-emit gone.
+	select {
+	case ev := <-statusCh:
+		t.Fatalf("unexpected duplicate event while server stays gone: %+v", ev)
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	// Start a fresh herdr server at the same socket path with fresh panes:
+	// prev must have been reset so the fresh baseline emits nothing.
+	ln2, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("re-listen unix %s: %v", sockPath, err)
+	}
+	fh2 := &fakeLocalHerdr{
+		sockPath: sockPath,
+		ln:       ln2,
+		snap: herdrSnapshot{
+			Workspaces: []herdrWorkspace{{ID: "w1", Label: "corral"}},
+			Panes: []herdrPane{{
+				ID:          "w1:p1",
+				WorkspaceID: "w1",
+				AgentStatus: "working",
+				Agent:       "claude",
+				Label:       "alpha-restarted",
+				TerminalID:  "t-new",
+				StateSeq:    1,
+			}},
+		},
+	}
+	t.Cleanup(func() {
+		_ = ln2.Close()
+		fh2.mu.Lock()
+		for _, c := range fh2.subConn {
+			_ = c.Close()
+		}
+		fh2.mu.Unlock()
+	})
+	go fh2.acceptLoop()
+
+	fh2.waitSubscriber(t, 3*time.Second)
+	select {
+	case ev := <-statusCh:
+		t.Fatalf("expected fresh server baseline to emit nothing, got %+v", ev)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// Next real transition on the restarted server must still be reported.
+	fh2.update(herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "corral"}},
+		Panes: []herdrPane{{
+			ID:          "w1:p1",
+			WorkspaceID: "w1",
+			AgentStatus: "blocked",
+			Agent:       "claude",
+			Label:       "alpha-restarted",
+			TerminalID:  "t-new",
+			StateSeq:    2,
+		}},
+	}, "Continue?")
+
+	select {
+	case ev := <-statusCh:
+		if ev.PaneID != "w1:p1" || ev.From != "working" || ev.To != "blocked" || ev.TerminalID != "t-new" || ev.StateSeq != 2 {
+			t.Fatalf("unexpected transition on restarted server: %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for transition on restarted herdr server")
+	}
+}
+
+// p2c fix4 #3: when a blocked transition is aborted by the post-pane.read
+// re-check (pane moved back to working during pane.read), prev must be updated
+// to the fresh re-check snapshot (not the stale blocked snapshot), so a second
+// approval arriving 75 ms later with a new StateSeq is still reported.
+func TestHerdrStatusMonitorAbortedBlockedRecheckAllowsSubsequentBlocked(t *testing.T) {
+	home := t.TempDir()
+	procRoot := t.TempDir()
+	uid := uint32(os.Geteuid())
+
+	fh := startFakeLocalHerdr(t, herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "corral"}},
+		Panes: []herdrPane{{
+			ID:          "w1:p1",
+			WorkspaceID: "w1",
+			AgentStatus: "working",
+			Agent:       "claude",
+			Label:       "fast-approve",
+			TerminalID:  "t-1",
+			StateSeq:    1,
+		}},
+	})
+
+	firstReadDone := make(chan struct{}, 1)
+	var readCount int
+	fh.mu.Lock()
+	fh.onRead = func() {
+		fh.mu.Lock()
+		readCount++
+		n := readCount
+		if n == 1 {
+			// During the first blocked screen read, the pane leaves blocked -> working.
+			fh.snap.Panes[0].AgentStatus = "working"
+			fh.snap.Panes[0].StateSeq = 3
+		}
+		fh.mu.Unlock()
+		if n == 1 {
+			select {
+			case firstReadDone <- struct{}{}:
+			default:
+			}
+		}
+	}
+	fh.mu.Unlock()
+
+	val := NewPathValidator(home, uid, procRoot)
+	val.UpdateHerdrSockets("watch", []string{fh.sockPath})
+	rd := newCapReader(procRoot)
+	herdrExec := NewHerdrExecutor(uid, rd, val)
+
+	statusCh := make(chan proto.AgentStatusEventData, 16)
+	mon := newHerdrStatusMonitor(herdrExec, rd, func(eventName string, data any) (proto.Event, error) {
+		if eventName == proto.EventAgentStatus {
+			if ev, ok := data.(proto.AgentStatusEventData); ok {
+				statusCh <- ev
+			}
+		}
+		return proto.Event{Event: eventName}, nil
+	}, nil, nil, 10*time.Millisecond, 15*time.Millisecond)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		mon.stopAll()
+	}()
+
+	mon.sync(ctx, []string{fh.sockPath})
+	fh.waitSubscriber(t, 3*time.Second)
+
+	// First approval (seq=2): will be aborted by re-check because onRead moves pane to working (seq=3).
+	fh.update(herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "corral"}},
+		Panes: []herdrPane{{
+			ID:          "w1:p1",
+			WorkspaceID: "w1",
+			AgentStatus: "blocked",
+			Agent:       "claude",
+			Label:       "fast-approve",
+			TerminalID:  "t-1",
+			StateSeq:    2,
+		}},
+	}, "First approval?")
+
+	select {
+	case <-firstReadDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first pane.read")
+	}
+
+	// 75 ms later: second approval arrives with new StateSeq=4.
+	time.Sleep(75 * time.Millisecond)
+	fh.update(herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "corral"}},
+		Panes: []herdrPane{{
+			ID:          "w1:p1",
+			WorkspaceID: "w1",
+			AgentStatus: "blocked",
+			Agent:       "claude",
+			Label:       "fast-approve",
+			TerminalID:  "t-1",
+			StateSeq:    4,
+		}},
+	}, "Second approval?")
+
+	select {
+	case ev := <-statusCh:
+		if ev.To != "blocked" || ev.StateSeq != 4 || !strings.Contains(ev.ScreenText, "Second approval?") {
+			t.Fatalf("expected second blocked (seq=4) after aborted first re-check, got %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for second blocked event (75 ms after aborted first blocked)")
+	}
+}

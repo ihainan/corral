@@ -251,22 +251,24 @@ func (o *sshOwnership) releaseIfOwned() {
 }
 
 type sharedConn struct {
-	key        accountKey
-	mu         sync.Mutex
-	client     *Client
-	sshClient  *ssh.Client
-	sshRelease func()
-	socketPath string
-	machineID  string
-	homeDir    string
-	uid        int64
-	libDir     string
-	stateDir   string
-	hello      *proto.HelloResult
-	health     *proto.HealthResult
-	epoch      string
-	lastSeq    uint64
-	hostRefs   map[int64]*hostRef
+	key           accountKey
+	mu            sync.Mutex
+	client        *Client
+	pendingClient *Client
+	pendingHello  *proto.HelloResult
+	sshClient     *ssh.Client
+	sshRelease    func()
+	socketPath    string
+	machineID     string
+	homeDir       string
+	uid           int64
+	libDir        string
+	stateDir      string
+	hello         *proto.HelloResult
+	health        *proto.HealthResult
+	epoch         string
+	lastSeq       uint64
+	hostRefs      map[int64]*hostRef
 
 	// Cached failed releases observed from host failed.json or local failures.
 	failedReleases []int64
@@ -373,12 +375,13 @@ type Manager struct {
 	distMu sync.RWMutex
 	dist   *Dist
 
-	watchCbMu          sync.RWMutex
-	onAgentChanged     func(hostIDs []int64, ev proto.AgentChangedEventData)
-	onCoverageChanged  func(hostIDs []int64)
-	onAgentStatus      func(refs []HostUserRef, ev proto.AgentStatusEventData)
-	onHostDisconnected func(refs []HostUserRef)
-	hasNotifyDemand    func(userID, hostID int64) bool
+	watchCbMu             sync.RWMutex
+	onAgentChanged        func(hostIDs []int64, ev proto.AgentChangedEventData)
+	onCoverageChanged     func(hostIDs []int64)
+	onAgentStatus         func(refs []HostUserRef, ev proto.AgentStatusEventData)
+	onAgentStatusSnapshot func(refs []HostUserRef, panes []proto.AgentStatusPane)
+	onHostDisconnected    func(refs []HostUserRef)
+	hasNotifyDemand       func(userID, hostID int64) bool
 
 	mu             sync.Mutex
 	conns          map[accountKey]*sharedConn
@@ -1153,6 +1156,7 @@ func (m *Manager) Pause(ctx context.Context, userID, hostID int64, corralUser st
 			UserID:      userID,
 			Fingerprint: sc.key.Fingerprint,
 			SSHUser:     sc.key.Username,
+			Permanent:   true,
 		}})
 
 		remaining := -1
@@ -1184,6 +1188,14 @@ func (m *Manager) Pause(ctx context.Context, userID, hostID int64, corralUser st
 		} else {
 			m.scheduleWatchReconcile(sc)
 		}
+	} else {
+		m.notifyHostDisconnected([]HostUserRef{{
+			HostID:      hostID,
+			UserID:      userID,
+			Fingerprint: fp,
+			SSHUser:     sshUser,
+			Permanent:   true,
+		}})
 	}
 	m.notifyCoverageChanged([]int64{hostID})
 	return nil
@@ -1939,7 +1951,6 @@ func (m *Manager) DeleteHostCleanup(ctx context.Context, userID, hostID int64, c
 			if sc := m.sharedConnForHost(hostID, fingerprint, sshUser); sc != nil {
 				sc.mu.Lock()
 				client := sc.client
-				delete(sc.hostRefs, hostID)
 				sc.mu.Unlock()
 				if client != nil && !client.Closed() {
 					fctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -3557,13 +3568,14 @@ func (m *Manager) attachAndHello(
 		sc = newSharedConn(key)
 	}
 
-	onEv := func(ev proto.Event) {
-		m.handleDaemonEvent(sc, ev)
-	}
-	client, err := Dial(ctx, sshClient, socketPath, onEv)
+	client, err := Dial(ctx, sshClient, socketPath, nil)
 	if err != nil {
 		return err
 	}
+	cl := client
+	cl.SetEventHandler(func(ev proto.Event) {
+		m.handleDaemonEvent(sc, cl, ev)
+	})
 
 	hello, err := client.Hello(ctx, proto.HelloParams{
 		Gateway:        m.gatewayID,
@@ -3621,10 +3633,22 @@ func (m *Manager) attachAndHello(
 		return ErrAdminDisabled
 	}
 
-	// Subscribe to events via daemon.resume.
+	// Subscribe to events via daemon.resume. Mark client as pendingClient before
+	// Resume so any events replayed or emitted immediately after Resume pass
+	// eligibility checks before sc.client is promoted.
 	sc.mu.Lock()
 	prevEpoch, prevSeq := sc.epoch, sc.lastSeq
+	sc.pendingClient = client
+	sc.pendingHello = hello
 	sc.mu.Unlock()
+	defer func() {
+		sc.mu.Lock()
+		if sc.pendingClient == client {
+			sc.pendingClient = nil
+			sc.pendingHello = nil
+		}
+		sc.mu.Unlock()
+	}()
 	if prevEpoch != "" && prevEpoch == hello.Epoch {
 		if _, rerr := client.Resume(ctx, prevEpoch, prevSeq); rerr != nil {
 			var rpcErr *proto.RPCError
@@ -3695,6 +3719,10 @@ func (m *Manager) attachAndHello(
 		sc.clearWatchStateLocked()
 	}
 	sc.client = client
+	if sc.pendingClient == client {
+		sc.pendingClient = nil
+		sc.pendingHello = nil
+	}
 	sc.sshClient = sshClient
 	if sshClient != oldSSH {
 		sc.sshRelease = newRelease
@@ -3782,8 +3810,12 @@ func (m *Manager) attachAndHello(
 	return nil
 }
 
-func (m *Manager) handleDaemonEvent(sc *sharedConn, ev proto.Event) {
+func (m *Manager) handleDaemonEvent(sc *sharedConn, src *Client, ev proto.Event) {
 	sc.mu.Lock()
+	if src != nil && (src.Closed() || (sc.client != src && sc.pendingClient != src)) {
+		sc.mu.Unlock()
+		return
+	}
 	if ev.Epoch != "" && ev.Epoch != sc.epoch {
 		sc.epoch = ev.Epoch
 		sc.lastSeq = ev.Seq
@@ -3836,6 +3868,8 @@ func (m *Manager) handleDaemonEvent(sc *sharedConn, ev proto.Event) {
 		m.handleAgentChangedEvent(sc, ev)
 	case proto.EventAgentStatus:
 		m.handleAgentStatusEvent(sc, ev)
+	case proto.EventAgentStatusSnapshot:
+		m.handleAgentStatusSnapshotEvent(sc, ev)
 	}
 }
 
@@ -3878,9 +3912,7 @@ func (m *Manager) reconnectSharedConn(ctx context.Context, sc *sharedConn, overr
 	var newClient *Client
 	var dialErr error
 	for attempt := 0; attempt < 5; attempt++ {
-		newClient, dialErr = Dial(ctx, sshClient, sock, func(ev proto.Event) {
-			m.handleDaemonEvent(sc, ev)
-		})
+		newClient, dialErr = Dial(ctx, sshClient, sock, nil)
 		if dialErr == nil {
 			break
 		}
@@ -3893,6 +3925,10 @@ func (m *Manager) reconnectSharedConn(ctx context.Context, sc *sharedConn, overr
 	if dialErr != nil {
 		return dialErr
 	}
+	nc := newClient
+	nc.SetEventHandler(func(ev proto.Event) {
+		m.handleDaemonEvent(sc, nc, ev)
+	})
 
 	var hello *proto.HelloResult
 	for i, ref := range refs {
@@ -3925,6 +3961,22 @@ func (m *Manager) reconnectSharedConn(ctx context.Context, sc *sharedConn, overr
 		hello = h
 	}
 
+	// Register newClient as pendingClient BEFORE Resume so any replayed or live
+	// events arriving on newClient between Resume and sc.client = newClient pass
+	// eligibility checks (while events from an old, closed client do not).
+	sc.mu.Lock()
+	sc.pendingClient = newClient
+	sc.pendingHello = hello
+	sc.mu.Unlock()
+	defer func() {
+		sc.mu.Lock()
+		if sc.pendingClient == newClient {
+			sc.pendingClient = nil
+			sc.pendingHello = nil
+		}
+		sc.mu.Unlock()
+	}()
+
 	// Replay missed events if epoch matches, otherwise signal resync.
 	if prevEpoch != "" && prevEpoch == hello.Epoch {
 		if _, err := newClient.Resume(ctx, prevEpoch, prevSeq); err != nil {
@@ -3952,6 +4004,8 @@ func (m *Manager) reconnectSharedConn(ctx context.Context, sc *sharedConn, overr
 	var newWatchHealthy bool
 	var newWatchSig string
 	var newWatchDegraded bool
+	var newWatchHasSnap bool
+	var newWatchPanes []proto.AgentStatusPane
 	if isWatchHealthOK(health) {
 		var mf *proto.Manifest
 		if hello != nil {
@@ -3972,6 +4026,10 @@ func (m *Manager) reconnectSharedConn(ctx context.Context, sc *sharedConn, overr
 			} else {
 				newWatchRemote = true
 				newWatchSig = watchLogsSignature(extraLogs)
+				if wres.HerdrSnapshot {
+					newWatchHasSnap = true
+					newWatchPanes = wres.HerdrPanes
+				}
 				if watchResultHealthy(wres) {
 					newWatchHealthy = true
 				} else {
@@ -4018,6 +4076,10 @@ func (m *Manager) reconnectSharedConn(ctx context.Context, sc *sharedConn, overr
 	sc.clearWatchStateLocked()
 	sc.reconnecting = false
 	sc.client = newClient
+	if sc.pendingClient == newClient {
+		sc.pendingClient = nil
+		sc.pendingHello = nil
+	}
 	if sshClient != oldSSH {
 		sc.sshClient = sshClient
 		sc.sshRelease = newRelease
@@ -4052,6 +4114,9 @@ func (m *Manager) reconnectSharedConn(ctx context.Context, sc *sharedConn, overr
 	}
 	if oldRelease != nil && oldSSH != sshClient {
 		oldRelease()
+	}
+	if newWatchHasSnap {
+		m.emitAgentStatusSnapshot(m.connHostRefs(sc), newWatchPanes)
 	}
 
 	go func() {
@@ -5279,6 +5344,7 @@ func (m *Manager) detachHost(hostID int64) {
 					UserID:      r.OwnerID,
 					Fingerprint: sc.key.Fingerprint,
 					SSHUser:     sc.key.Username,
+					Permanent:   true,
 				}
 			}
 			delete(sc.hostRefs, hostID)
@@ -5315,6 +5381,7 @@ func (m *Manager) detachHostFromKey(hostID int64, wantKey accountKey) {
 					UserID:      r.OwnerID,
 					Fingerprint: sc.key.Fingerprint,
 					SSHUser:     sc.key.Username,
+					Permanent:   true,
 				}
 			}
 			delete(sc.hostRefs, hostID)
@@ -5335,6 +5402,7 @@ func (m *Manager) detachHostFromKey(hostID int64, wantKey accountKey) {
 
 func (m *Manager) closeSharedConn(sc *sharedConn, removeFromMap bool) {
 	var client *Client
+	var pending *Client
 	var rel func()
 	var refs []HostUserRef
 	m.mutateWatchState(sc, nil, func() {
@@ -5350,6 +5418,9 @@ func (m *Manager) closeSharedConn(sc *sharedConn, removeFromMap bool) {
 		}
 		client = sc.client
 		sc.client = nil
+		pending = sc.pendingClient
+		sc.pendingClient = nil
+		sc.pendingHello = nil
 		rel = sc.sshRelease
 		sc.sshRelease = nil
 		sc.sshClient = nil
@@ -5358,6 +5429,9 @@ func (m *Manager) closeSharedConn(sc *sharedConn, removeFromMap bool) {
 	sc.stop()
 	if client != nil {
 		_ = client.Close()
+	}
+	if pending != nil && pending != client {
+		_ = pending.Close()
 	}
 	if rel != nil {
 		rel()

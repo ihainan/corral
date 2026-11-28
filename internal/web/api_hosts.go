@@ -550,6 +550,7 @@ func (s *Server) deleteHost(w http.ResponseWriter, r *http.Request) {
 		stopCode = s.codeStopperFor(r.Context(), h)
 	}
 
+	acct := s.hostAccountOf(r.Context(), u.ID, h.ID, h)
 	if err := s.store.DeleteHost(r.Context(), u.ID, h.ID); errors.Is(err, store.ErrInUse) {
 		names, _ := s.store.HostsThrough(r.Context(), u.ID, h.ID)
 		writeErrorExtra(w, http.StatusConflict, "jump_in_use", "other hosts are reached through this host", map[string]any{"hosts": names})
@@ -559,6 +560,7 @@ func (s *Server) deleteHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Deleted first, then closed: a connect finishing now fails its host re-check.
+	s.onCorraldHostRemoved(r.Context(), u.ID, acct)
 	s.cancelPendingForHost(u.ID, h.ID)
 	s.cancelRestores(u.ID, h.ID)
 	s.picks.dropHost(u.ID, h.ID)

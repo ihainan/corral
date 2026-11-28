@@ -35,6 +35,8 @@ type fakeNotifyCorrald struct {
 
 	mu           sync.Mutex
 	conns        map[net.Conn]*sync.Mutex
+	herdrSnap    bool
+	herdrPanes   []proto.AgentStatusPane
 	seq          atomic.Uint64
 	watchCalls   atomic.Int32
 	unwatchCalls atomic.Int32
@@ -135,11 +137,17 @@ func (d *fakeNotifyCorrald) serve(c net.Conn) {
 			case d.watchCh <- struct{}{}:
 			default:
 			}
+			d.mu.Lock()
+			hasSnap := d.herdrSnap
+			panes := append([]proto.AgentStatusPane(nil), d.herdrPanes...)
+			d.mu.Unlock()
 			writeResp(req.ID, proto.AgentWatchResult{
-				Watching: true,
-				Mode:     "inotify",
-				Epoch:    "ep-notify",
-				Seq:      d.seq.Load(),
+				Watching:      true,
+				Mode:          "inotify",
+				Epoch:         "ep-notify",
+				Seq:           d.seq.Load(),
+				HerdrSnapshot: hasSnap,
+				HerdrPanes:    panes,
 			})
 		case proto.MethodAgentUnwatch:
 			d.unwatchCalls.Add(1)
@@ -159,6 +167,25 @@ func (d *fakeNotifyCorrald) serve(c net.Conn) {
 		default:
 			writeResp(req.ID, map[string]any{"ok": true})
 		}
+	}
+}
+
+func (d *fakeNotifyCorrald) setHerdrSnapshot(panes []proto.AgentStatusPane) {
+	d.mu.Lock()
+	d.herdrSnap = true
+	d.herdrPanes = append([]proto.AgentStatusPane(nil), panes...)
+	d.mu.Unlock()
+}
+
+func (d *fakeNotifyCorrald) closeConns() {
+	d.mu.Lock()
+	conns := make([]net.Conn, 0, len(d.conns))
+	for c := range d.conns {
+		conns = append(conns, c)
+	}
+	d.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
 	}
 }
 
@@ -1207,13 +1234,25 @@ func TestCorraldNotify_DisconnectSettingsAndIndependentSockets(t *testing.T) {
 		t.Fatal("expected agent.unwatch after user disabled all notifications")
 	}
 
-	// Re-enable webhook, then disconnect host -> clears corrald waits & badges and stops pushes.
+	// Re-enable webhook, then detach host (permanent) -> immediately replaces
+	// sent alerts, clears corrald waits & badges, and stops pushes.
 	if err := env.h.store.SaveUserSettings(context.Background(), env.uid, `{"webhook":"`+env.hookURL+`"}`); err != nil {
 		t.Fatal(err)
 	}
 	env.h.srv.corrald.DetachHost(env.hostID)
+	replacedTags := map[string]bool{}
+	for i := 0; i < 2; i++ {
+		rep := waitNote(t, env.notes, 3*time.Second)
+		if !rep.Note.Replace || !rep.Note.Quiet || !strings.HasSuffix(rep.Note.Title, "no longer waits for you") {
+			t.Fatalf("expected immediate silent replacement on permanent host detach, got %+v", rep.Note)
+		}
+		replacedTags[rep.Note.Tag] = true
+	}
+	if !replacedTags[nA.Note.Tag] || !replacedTags[nB.Note.Tag] {
+		t.Fatalf("expected replacements for tags %q and %q, got %v", nA.Note.Tag, nB.Note.Tag, replacedTags)
+	}
 	if env.h.srv.agentsWaiting(env.uid) != 0 {
-		t.Fatalf("expected agentsWaiting=0 after disconnect, got %d", env.h.srv.agentsWaiting(env.uid))
+		t.Fatalf("expected agentsWaiting=0 after detach, got %d", env.h.srv.agentsWaiting(env.uid))
 	}
 	env.h.srv.onCorraldAgentStatus([]gw.HostUserRef{{HostID: env.hostID, UserID: env.uid, Fingerprint: env.fp, SSHUser: "testuser"}}, proto.AgentStatusEventData{
 		Socket:     sockA,
@@ -1392,5 +1431,186 @@ func TestNoCorrald_Main41d32f4Parity_P2cbScenarios(t *testing.T) {
 	wa.begin(waitTagPrefix("fedcba9876543210") + "w1-p8")
 	if got := wa.end(oldTag); got == nil {
 		t.Fatal("p2c-b #7: terminal waitAlerts must not drop >24h sent alerts during unrelated begin()")
+	}
+}
+
+// 12. p2c fix4 #1 (disconnect + reconnect reconcile):
+// On transient disconnect, keep the user's corrald wait records for that host
+// account marked unconfirmed (no immediate replacement). On reconnect, reconcile
+// from the post-Resume herdr snapshot:
+//   - pane still blocked with same (TerminalID, StateSeq) -> keep record, NO new alert,
+//     and later leaving blocked still sends silent replacement on the original tag;
+//   - pane left blocked (working/gone) or blocked with a different StateSeq ->
+//     immediately send silent replacement and drop the record.
+func TestCorraldNotify_TransientDisconnectKeepsUnconfirmedAndReconcilesOnReconnect(t *testing.T) {
+	env := setupCorraldNotifyEnv(t, true)
+	const sock = "/tmp/herdr-test/reconnect-reconcile.sock"
+
+	// Send "needs you" for three panes before disconnecting.
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket: sock, PaneID: "w1:p1", Workspace: "corral", Agent: "claude", Label: "still-blocked",
+		TerminalID: "tid-1", StateSeq: 2, From: herdr.StatusWorking, To: herdr.StatusBlocked,
+	})
+	n1 := waitNote(t, env.notes, 3*time.Second)
+
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket: sock, PaneID: "w1:p2", Workspace: "corral", Agent: "claude", Label: "moved-on",
+		TerminalID: "tid-2", StateSeq: 5, From: herdr.StatusWorking, To: herdr.StatusBlocked,
+	})
+	n2 := waitNote(t, env.notes, 3*time.Second)
+
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket: sock, PaneID: "w1:p3", Workspace: "corral", Agent: "claude", Label: "new-seq",
+		TerminalID: "tid-3", StateSeq: 8, From: herdr.StatusWorking, To: herdr.StatusBlocked,
+	})
+	n3 := waitNote(t, env.notes, 3*time.Second)
+
+	if env.h.srv.agentsWaiting(env.uid) != 3 {
+		t.Fatalf("expected agentsWaiting=3 before disconnect, got %d", env.h.srv.agentsWaiting(env.uid))
+	}
+
+	// Prepare the post-reconnect snapshot that the daemon will report on Watch:
+	//   w1:p1 -> STILL blocked with same (tid-1, seq=2) -> keep record, no new alert
+	//   w1:p2 -> now working (tid-2, seq=6) -> silent replacement + drop
+	//   w1:p3 -> blocked with DIFFERENT seq=9 (tid-3, seq=9) -> silent replacement + drop
+	env.daemon.setHerdrSnapshot([]proto.AgentStatusPane{
+		{Socket: sock, PaneID: "w1:p1", Status: herdr.StatusBlocked, TerminalID: "tid-1", StateSeq: 2},
+		{Socket: sock, PaneID: "w1:p2", Status: herdr.StatusWorking, TerminalID: "tid-2", StateSeq: 6},
+		{Socket: sock, PaneID: "w1:p3", Status: herdr.StatusBlocked, TerminalID: "tid-3", StateSeq: 9},
+	})
+
+	// Trigger a real transient disconnect: daemon drops the socket -> monitorConn
+	// fires onCorraldHostDisconnected(Permanent=false) -> records stay unconfirmed
+	// -> gateway auto-reconnects -> Watch returns HerdrSnapshot -> reconciles.
+	env.daemon.closeConns()
+
+	// Expect silent replacements for p2 and p3 ONLY (and NO new alert / replacement for p1!).
+	replaced := map[string]capturedNote{}
+	for i := 0; i < 2; i++ {
+		got := waitNote(t, env.notes, 5*time.Second)
+		if !got.Note.Replace || !got.Note.Quiet || !strings.HasSuffix(got.Note.Title, "no longer waits for you") {
+			t.Fatalf("expected silent replacement on reconnect reconcile, got %+v", got.Note)
+		}
+		replaced[got.Note.Tag] = got
+	}
+	if _, ok := replaced[n2.Note.Tag]; !ok {
+		t.Fatalf("expected silent replacement for moved-on pane %q, got %v", n2.Note.Tag, replaced)
+	}
+	if _, ok := replaced[n3.Note.Tag]; !ok {
+		t.Fatalf("expected silent replacement for different-seq pane %q, got %v", n3.Note.Tag, replaced)
+	}
+	assertNoNote(t, env.notes, 200*time.Millisecond)
+
+	if env.h.srv.agentsWaiting(env.uid) != 1 {
+		t.Fatalf("expected agentsWaiting=1 (only p1 kept), got %d", env.h.srv.agentsWaiting(env.uid))
+	}
+
+	// p1 kept its record across disconnect/reconnect: when p1 later leaves blocked,
+	// its original alert MUST still be silently replaced on n1.Note.Tag!
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket: sock, PaneID: "w1:p1", Workspace: "corral", Agent: "claude", Label: "still-blocked",
+		TerminalID: "tid-1", StateSeq: 3, From: herdr.StatusBlocked, To: herdr.StatusWorking,
+	})
+	rep1 := waitNote(t, env.notes, 3*time.Second)
+	if !rep1.Note.Replace || !rep1.Note.Quiet || rep1.Note.Tag != n1.Note.Tag {
+		t.Fatalf("expected kept p1 record to send silent replacement on tag %q, got %+v", n1.Note.Tag, rep1.Note)
+	}
+	if env.h.srv.agentsWaiting(env.uid) != 0 {
+		t.Fatalf("expected agentsWaiting=0 after p1 leaves blocked, got %d", env.h.srv.agentsWaiting(env.uid))
+	}
+}
+
+// 13. p2c fix4 #1 (disconnect grace timeout):
+// If the host does not reconnect within corraldDisconnectGrace (10 min in prod,
+// shortened here), send the silent replacement and drop the unconfirmed record.
+func TestCorraldNotify_TransientDisconnectExpiresAfterGrace(t *testing.T) {
+	origGrace := corraldDisconnectGrace
+	corraldDisconnectGrace = 120 * time.Millisecond
+	t.Cleanup(func() { corraldDisconnectGrace = origGrace })
+
+	env := setupCorraldNotifyEnv(t, true)
+	const sock = "/tmp/herdr-test/disconnect-expire.sock"
+
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket: sock, PaneID: "w1:p1", Workspace: "corral", Agent: "claude", Label: "expire-me",
+		TerminalID: "tid-exp", StateSeq: 2, From: herdr.StatusWorking, To: herdr.StatusBlocked,
+	})
+	n1 := waitNote(t, env.notes, 3*time.Second)
+	if env.h.srv.agentsWaiting(env.uid) != 1 {
+		t.Fatalf("expected agentsWaiting=1, got %d", env.h.srv.agentsWaiting(env.uid))
+	}
+
+	// Mark account transiently disconnected (without reconnecting).
+	acct := hostAccountID{fingerprint: env.fp, username: "testuser"}
+	env.h.srv.corraldNotify.markAccountUnconfirmed(env.uid, acct, env.h.srv.expireCorraldUnconfirmed)
+
+	// Must NOT replace immediately before grace elapses.
+	assertNoNote(t, env.notes, 50*time.Millisecond)
+
+	// After grace elapses, silent replacement MUST be sent and record dropped.
+	rep := waitNote(t, env.notes, 2*time.Second)
+	if !rep.Note.Replace || !rep.Note.Quiet || rep.Note.Tag != n1.Note.Tag || rep.Note.Title != "expire-me no longer waits for you" {
+		t.Fatalf("expected silent replacement after grace expiry on tag %q, got %+v", n1.Note.Tag, rep.Note)
+	}
+	if env.h.srv.agentsWaiting(env.uid) != 0 {
+		t.Fatalf("expected agentsWaiting=0 after grace expiry, got %d", env.h.srv.agentsWaiting(env.uid))
+	}
+}
+
+// 14. p2c fix4 #1 (host removal and user gone replace & drop immediately):
+//   - Deleting a host while already disconnected (unconfirmed alert waiting on
+//     10-minute grace) immediately sends the silent replacement and drops it.
+//   - User gone (OnUserGone) immediately sends the silent replacement and drops it.
+func TestCorraldNotify_HostRemovalAndUserGoneReplaceImmediately(t *testing.T) {
+	env := setupCorraldNotifyEnv(t, true)
+	const sock = "/tmp/herdr-test/remove-and-gone.sock"
+
+	// Subcase A: alert sent -> transient disconnect (unconfirmed) -> host deleted
+	// while disconnected (no live sharedConn) -> onCorraldHostRemoved immediately
+	// sends silent replacement and drops the unconfirmed record.
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket: sock, PaneID: "w1:p1", Workspace: "corral", Agent: "claude", Label: "del-host",
+		TerminalID: "tid-del", StateSeq: 2, From: herdr.StatusWorking, To: herdr.StatusBlocked,
+	})
+	n1 := waitNote(t, env.notes, 3*time.Second)
+
+	acct := hostAccountID{fingerprint: env.fp, username: "testuser"}
+	env.h.srv.corraldNotify.markAccountUnconfirmed(env.uid, acct, env.h.srv.expireCorraldUnconfirmed)
+	assertNoNote(t, env.notes, 60*time.Millisecond)
+
+	// Delete the host via store + DetachHost + onCorraldHostRemoved (same sequence as DELETE /api/hosts/{id}).
+	env.h.srv.corrald.DetachHost(env.hostID)
+	_ = env.h.store.DeleteHost(context.Background(), env.uid, env.hostID)
+	env.h.srv.onCorraldHostRemoved(context.Background(), env.uid, acct)
+	repDel := waitNote(t, env.notes, 2*time.Second)
+	if !repDel.Note.Replace || !repDel.Note.Quiet || repDel.Note.Tag != n1.Note.Tag || repDel.Note.Title != "del-host no longer waits for you" {
+		t.Fatalf("expected immediate silent replacement on host removal, got %+v", repDel.Note)
+	}
+	assertNoNote(t, env.notes, 80*time.Millisecond)
+	if env.h.srv.agentsWaiting(env.uid) != 0 {
+		t.Fatalf("expected agentsWaiting=0 after host removal, got %d", env.h.srv.agentsWaiting(env.uid))
+	}
+
+	// Subcase B: second user has a sent alert -> OnUserGone immediately replaces and drops it.
+	bobID, _ := attachSecondUserOnSameAccount(t, env, "bob-gone")
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket: sock, PaneID: "w1:p2", Workspace: "corral", Agent: "claude", Label: "gone-user",
+		TerminalID: "tid-u", StateSeq: 3, From: herdr.StatusWorking, To: herdr.StatusBlocked,
+	})
+	nBob := waitNote(t, env.notes, 3*time.Second)
+	if nBob.UserID != bobID {
+		t.Fatalf("expected alert for bob (%d), got user %d", bobID, nBob.UserID)
+	}
+	if env.h.srv.agentsWaiting(bobID) != 1 {
+		t.Fatalf("expected bob agentsWaiting=1, got %d", env.h.srv.agentsWaiting(bobID))
+	}
+
+	env.h.auth.OnUserGone(bobID)
+	repUser := waitNote(t, env.notes, 2*time.Second)
+	if repUser.UserID != bobID || !repUser.Note.Replace || !repUser.Note.Quiet || repUser.Note.Tag != nBob.Note.Tag || repUser.Note.Title != "gone-user no longer waits for you" {
+		t.Fatalf("expected immediate silent replacement on OnUserGone, got %+v", repUser)
+	}
+	if env.h.srv.agentsWaiting(bobID) != 0 {
+		t.Fatalf("expected bob agentsWaiting=0 after OnUserGone, got %d", env.h.srv.agentsWaiting(bobID))
 	}
 }

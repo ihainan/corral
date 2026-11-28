@@ -28,10 +28,11 @@ const (
 
 // Server-pushed event names.
 const (
-	EventDaemonReconnect = "daemon.reconnect"
-	EventAgentStatus     = "agent.status"
-	EventAgentChanged    = "agent.changed"
-	EventConvoDelta      = "convo.delta"
+	EventDaemonReconnect     = "daemon.reconnect"
+	EventAgentStatus         = "agent.status"
+	EventAgentStatusSnapshot = "agent.status_snapshot"
+	EventAgentChanged        = "agent.changed"
+	EventConvoDelta          = "convo.delta"
 )
 
 // Structured RPC error codes.
@@ -356,14 +357,32 @@ type AgentWatchParams struct {
 	Logs []string `json:"logs,omitempty"`
 }
 
+// AgentStatusPane describes the current status of one watched herdr pane,
+// returned in AgentWatchResult or EventAgentStatusSnapshot so the gateway can
+// reconcile unconfirmed wait alerts after reconnecting.
+type AgentStatusPane struct {
+	Socket     string `json:"socket"`
+	PaneID     string `json:"pane_id"`
+	Status     string `json:"status"`
+	TerminalID string `json:"terminal_id,omitempty"`
+	StateSeq   int64  `json:"state_change_seq,omitempty"`
+}
+
+// AgentStatusSnapshotEventData is the payload of EventAgentStatusSnapshot.
+type AgentStatusSnapshotEventData struct {
+	Panes []AgentStatusPane `json:"panes"`
+}
+
 // AgentWatchResult is returned by agent.watch and agent.unwatch.
 type AgentWatchResult struct {
-	Watching     bool   `json:"watching"`
-	Mode         string `json:"mode"` // "inotify", "poll", or "idle"
-	WatchedFiles int    `json:"watched_files"`
-	MaxFiles     int    `json:"max_files"`
-	Epoch        string `json:"epoch"`
-	Seq          uint64 `json:"seq"`
+	Watching      bool              `json:"watching"`
+	Mode          string            `json:"mode"` // "inotify", "poll", or "idle"
+	WatchedFiles  int               `json:"watched_files"`
+	MaxFiles      int               `json:"max_files"`
+	Epoch         string            `json:"epoch"`
+	Seq           uint64            `json:"seq"`
+	HerdrSnapshot bool              `json:"herdr_snapshot,omitempty"`
+	HerdrPanes    []AgentStatusPane `json:"herdr_panes,omitempty"`
 }
 
 // AgentChangedEventData is the hint-only payload of agent.changed events.

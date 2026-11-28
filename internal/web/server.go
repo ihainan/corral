@@ -194,10 +194,10 @@ func New(d Deps) *Server {
 		s.closeUserForwards(userID)
 		s.forgetUserCode(userID)
 		s.corraldHints.forgetUser(userID)
-		s.corraldNotify.dropUser(userID)
 		if s.notifier != nil {
 			s.notifier.Revoke(userID)
 		}
+		s.dropCorraldUser(userID)
 		s.reconcileCorraldWatchForUser(userID)
 		s.terms.CloseUser(userID, "access revoked")
 	}
@@ -206,7 +206,7 @@ func New(d Deps) *Server {
 		if prevDisabled != nil {
 			prevDisabled(userID)
 		}
-		s.corraldNotify.dropUser(userID)
+		s.dropCorraldUser(userID)
 		if mgr := s.corrald; mgr != nil {
 			go func(m *gw.Manager, uid int64) {
 				cctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

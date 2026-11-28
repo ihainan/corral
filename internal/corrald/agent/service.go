@@ -281,7 +281,7 @@ func (s *Service) detachWatchConn(c *daemon.Conn) WatchStatus {
 	return s.detachWatchConnLocked(c, cs)
 }
 
-func (s *Service) handleWatch(_ context.Context, c *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
+func (s *Service) handleWatch(ctx context.Context, c *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
 	var p proto.AgentWatchParams
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &p); err != nil {
@@ -303,13 +303,16 @@ func (s *Service) handleWatch(_ context.Context, c *daemon.Conn, raw json.RawMes
 	if c == nil {
 		seq := s.srv.Bus().Subscribe(nil)
 		st := s.watcher.Subscribe(nil, p.Logs)
+		panes, hasSnap := s.watcher.SnapshotHerdrPanes(ctx)
 		return proto.AgentWatchResult{
-			Watching:     st.Watching,
-			Mode:         st.Mode,
-			WatchedFiles: st.WatchedFiles,
-			MaxFiles:     st.MaxFiles,
-			Epoch:        s.srv.Bus().Epoch(),
-			Seq:          seq,
+			Watching:      st.Watching,
+			Mode:          st.Mode,
+			WatchedFiles:  st.WatchedFiles,
+			MaxFiles:      st.MaxFiles,
+			Epoch:         s.srv.Bus().Epoch(),
+			Seq:           seq,
+			HerdrSnapshot: hasSnap,
+			HerdrPanes:    panes,
 		}, nil
 	}
 
@@ -350,13 +353,16 @@ func (s *Service) handleWatch(_ context.Context, c *daemon.Conn, raw json.RawMes
 		}(c, stopCh)
 	}
 
+	panes, hasSnap := s.watcher.SnapshotHerdrPanes(ctx)
 	return proto.AgentWatchResult{
-		Watching:     st.Watching,
-		Mode:         st.Mode,
-		WatchedFiles: st.WatchedFiles,
-		MaxFiles:     st.MaxFiles,
-		Epoch:        s.srv.Bus().Epoch(),
-		Seq:          seq,
+		Watching:      st.Watching,
+		Mode:          st.Mode,
+		WatchedFiles:  st.WatchedFiles,
+		MaxFiles:      st.MaxFiles,
+		Epoch:         s.srv.Bus().Epoch(),
+		Seq:           seq,
+		HerdrSnapshot: hasSnap,
+		HerdrPanes:    panes,
 	}, nil
 }
 

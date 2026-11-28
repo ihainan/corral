@@ -22,22 +22,29 @@ type fakeWatchDaemon struct {
 	sockPath string
 	ln       net.Listener
 
-	mu               sync.Mutex
-	epoch            string
-	watchCalls       int
-	unwatchCalls     int
-	lastWatchLogs    []string
-	watchErr         *proto.RPCError
-	watchMode        string
-	healthCaps       map[string]string
-	conns            []net.Conn
-	watchCallCh      chan []string
-	watchBlockOnCall int
-	watchBlockCh     chan struct{} // when non-nil and watchCalls == watchBlockOnCall, MethodAgentWatch waits before replying
-	unwatchCallCh    chan struct{}
-	unwatchBlockCh   chan struct{} // when non-nil, MethodAgentUnwatch waits for close before replying
-	nextSeq          uint64
-	activeWatching   bool
+	mu                sync.Mutex
+	epoch             string
+	watchCalls        int
+	unwatchCalls      int
+	lastWatchLogs     []string
+	watchErr          *proto.RPCError
+	watchMode         string
+	healthCaps        map[string]string
+	conns             []net.Conn
+	watchCallCh       chan []string
+	watchBlockOnCall  int
+	watchBlockCh      chan struct{} // when non-nil and watchCalls == watchBlockOnCall, MethodAgentWatch waits before replying
+	unwatchCallCh     chan struct{}
+	unwatchBlockCh    chan struct{} // when non-nil, MethodAgentUnwatch waits for close before replying
+	resumeCalls       int
+	onResumeReply     func(callNum int, c net.Conn)
+	healthCalls       int
+	healthBlockOnCall int
+	healthBlockCh     chan struct{}
+	watchHerdrSnap    bool
+	watchHerdrPanes   []proto.AgentStatusPane
+	nextSeq           uint64
+	activeWatching    bool
 }
 
 func startFakeWatchDaemon(t *testing.T, epoch string) *fakeWatchDaemon {
@@ -110,16 +117,29 @@ func (d *fakeWatchDaemon) serveConn(c net.Conn) {
 		case proto.MethodDaemonResume:
 			d.mu.Lock()
 			ep := d.epoch
+			d.resumeCalls++
+			rc := d.resumeCalls
+			hook := d.onResumeReply
 			d.mu.Unlock()
 			res, _ := json.Marshal(proto.ResumeResult{Epoch: ep})
 			_ = proto.WriteJSON(c, proto.Response{ID: req.ID, Result: res})
+			if hook != nil {
+				hook(rc, c)
+			}
 		case proto.MethodDaemonHealth:
 			d.mu.Lock()
+			d.healthCalls++
+			hc := d.healthCalls
+			hBlockCh := d.healthBlockCh
+			hBlockOn := d.healthBlockOnCall
 			caps := make(map[string]string, len(d.healthCaps))
 			for k, v := range d.healthCaps {
 				caps[k] = v
 			}
 			d.mu.Unlock()
+			if hBlockCh != nil && hBlockOn > 0 && hc == hBlockOn {
+				<-hBlockCh
+			}
 			res, _ := json.Marshal(proto.HealthResult{Caps: caps, PID: os.Getpid()})
 			_ = proto.WriteJSON(c, proto.Response{ID: req.ID, Result: res})
 		case proto.MethodAgentWatch:
@@ -149,10 +169,16 @@ func (d *fakeWatchDaemon) serveConn(c net.Conn) {
 				_ = proto.WriteJSON(c, proto.Response{ID: req.ID, Error: werr})
 				continue
 			}
+			d.mu.Lock()
+			hasSnap := d.watchHerdrSnap
+			panes := append([]proto.AgentStatusPane(nil), d.watchHerdrPanes...)
+			d.mu.Unlock()
 			res, _ := json.Marshal(proto.AgentWatchResult{
-				Watching: true,
-				Mode:     mode,
-				Epoch:    ep,
+				Watching:      true,
+				Mode:          mode,
+				Epoch:         ep,
+				HerdrSnapshot: hasSnap,
+				HerdrPanes:    panes,
 			})
 			_ = proto.WriteJSON(c, proto.Response{ID: req.ID, Result: res})
 		case proto.MethodAgentUnwatch:

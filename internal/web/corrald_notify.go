@@ -124,10 +124,20 @@ var (
 	// are ignored for panes the watcher saw, preventing late duplicate alerts.
 	corraldOldHerdrStopGrace = 5 * time.Second
 
+	// corraldDisconnectGrace is how long sent corrald wait records are kept
+	// marked unconfirmed across a transient disconnect before sending a silent
+	// replacement and dropping them.
+	corraldDisconnectGrace = 10 * time.Minute
+
 	// Bounds for short-lived stopped-watcher watermarks (not live wait records).
 	corraldStoppedPaneTTL = 10 * time.Minute
 	corraldStoppedPaneMax = 4096
 )
+
+type corraldUserAcct struct {
+	userID int64
+	acct   hostAccountID
+}
 
 type corraldBlockedEntry struct {
 	seq        uint64
@@ -136,9 +146,28 @@ type corraldBlockedEntry struct {
 }
 
 type corraldWaitRecord struct {
-	seq  uint64
-	tag  string
-	sent bool
+	seq         uint64
+	tag         string
+	terminalID  string
+	stateSeq    int64
+	agent       string
+	agentZh     string
+	where       string
+	sent        bool
+	unconfirmed bool
+}
+
+type corraldReplacement struct {
+	key     corraldAgentKey
+	tag     string
+	agent   string
+	agentZh string
+	where   string
+}
+
+type unconfirmedTimer struct {
+	gen   uint64
+	timer *time.Timer
 }
 
 type stoppedPaneWatermark struct {
@@ -173,8 +202,10 @@ type corraldNotifier struct {
 	stoppedPanes map[corraldAgentKey]stoppedPaneWatermark
 	closedLooks  map[string]closedSessionLook
 
-	waitMu sync.Mutex
-	waits  map[corraldAgentKey]*corraldWaitRecord
+	waitMu            sync.Mutex
+	waits             map[corraldAgentKey]*corraldWaitRecord
+	unconfirmedGen    uint64
+	unconfirmedTimers map[corraldUserAcct]*unconfirmedTimer
 }
 
 func (c *corraldNotifier) isClosed() bool {
@@ -182,9 +213,19 @@ func (c *corraldNotifier) isClosed() bool {
 }
 
 // close marks the corrald notification path shut down (called from
-// BeginShutdown) so all further events are ignored and all maps are cleared.
+// BeginShutdown) so all further events are ignored and all maps/timers are cleared.
 func (c *corraldNotifier) close() {
 	c.closed.Store(true)
+
+	c.waitMu.Lock()
+	for _, ut := range c.unconfirmedTimers {
+		if ut != nil && ut.timer != nil {
+			ut.timer.Stop()
+		}
+	}
+	c.unconfirmedTimers = nil
+	c.waits = nil
+	c.waitMu.Unlock()
 
 	c.mu.Lock()
 	c.blocked = nil
@@ -193,10 +234,6 @@ func (c *corraldNotifier) close() {
 	c.stoppedPanes = nil
 	c.closedLooks = nil
 	c.mu.Unlock()
-
-	c.waitMu.Lock()
-	c.waits = nil
-	c.waitMu.Unlock()
 }
 
 func (c *corraldNotifier) pruneEphemeralLocked(now time.Time) {
@@ -404,7 +441,7 @@ func (c *corraldNotifier) clearBlocked(key corraldAgentKey) {
 // Wait-alert operations (strictly isolated per corraldAgentKey; never touch
 // Server.waitAlerts; never evicted by TTL or capacity while blocked).
 
-func (c *corraldNotifier) beginWait(key corraldAgentKey, seq uint64, tag string) {
+func (c *corraldNotifier) beginWait(key corraldAgentKey, seq uint64, tag, tid string, stateSeq int64, agent, agentZh, where string) {
 	c.waitMu.Lock()
 	defer c.waitMu.Unlock()
 	if c.isClosed() {
@@ -413,7 +450,15 @@ func (c *corraldNotifier) beginWait(key corraldAgentKey, seq uint64, tag string)
 	if c.waits == nil {
 		c.waits = make(map[corraldAgentKey]*corraldWaitRecord)
 	}
-	c.waits[key] = &corraldWaitRecord{seq: seq, tag: tag}
+	c.waits[key] = &corraldWaitRecord{
+		seq:        seq,
+		tag:        tag,
+		terminalID: tid,
+		stateSeq:   stateSeq,
+		agent:      agent,
+		agentZh:    agentZh,
+		where:      where,
+	}
 }
 
 func (c *corraldNotifier) sendWait(key corraldAgentKey, seq uint64, sendNote func() bool) bool {
@@ -435,10 +480,47 @@ func (c *corraldNotifier) endWait(key corraldAgentKey) (tag string, wasSent bool
 	defer c.waitMu.Unlock()
 	w := c.waits[key]
 	delete(c.waits, key)
+	if w != nil && w.unconfirmed {
+		c.maybeCancelUnconfirmedTimerLocked(corraldUserAcct{userID: key.userID, acct: key.acct})
+	}
 	if w == nil || !w.sent {
 		return "", false
 	}
 	return w.tag, true
+}
+
+func (c *corraldNotifier) confirmWaitIfMatching(key corraldAgentKey, tid string, stateSeq int64) {
+	c.waitMu.Lock()
+	defer c.waitMu.Unlock()
+	w := c.waits[key]
+	if w == nil || !w.unconfirmed {
+		return
+	}
+	if w.terminalID == tid && w.stateSeq == stateSeq {
+		w.unconfirmed = false
+		c.maybeCancelUnconfirmedTimerLocked(corraldUserAcct{userID: key.userID, acct: key.acct})
+	}
+}
+
+func (c *corraldNotifier) cancelUnconfirmedTimerLocked(ua corraldUserAcct) {
+	if ut := c.unconfirmedTimers[ua]; ut != nil {
+		if ut.timer != nil {
+			ut.timer.Stop()
+		}
+		delete(c.unconfirmedTimers, ua)
+	}
+}
+
+func (c *corraldNotifier) maybeCancelUnconfirmedTimerLocked(ua corraldUserAcct) {
+	if c.unconfirmedTimers[ua] == nil {
+		return
+	}
+	for k, w := range c.waits {
+		if k.userID == ua.userID && k.acct == ua.acct && w.unconfirmed {
+			return
+		}
+	}
+	c.cancelUnconfirmedTimerLocked(ua)
 }
 
 func (c *corraldNotifier) sendReplacement(key corraldAgentKey, sendNote func() bool) {
@@ -452,12 +534,224 @@ func (c *corraldNotifier) sendReplacement(key corraldAgentKey, sendNote func() b
 	}
 }
 
-// Cleanup operations: lock mu then waitMu separately (never nested).
-
-func (c *corraldNotifier) clearAccount(userID int64, acct hostAccountID) {
-	if userID <= 0 || acct.fingerprint == "" {
+func (c *corraldNotifier) clearBlockedKeys(keys []corraldAgentKey) {
+	if len(keys) == 0 {
 		return
 	}
+	c.mu.Lock()
+	for _, k := range keys {
+		if _, existed := c.blocked[k]; existed {
+			delete(c.blocked, k)
+			if c.userCounts[k.userID] > 0 {
+				c.userCounts[k.userID]--
+				if c.userCounts[k.userID] == 0 {
+					delete(c.userCounts, k.userID)
+				}
+				if corraldMaxBlockedPerUser > 0 && c.userCounts[k.userID] < corraldMaxBlockedPerUser {
+					delete(c.capWarned, k.userID)
+				}
+			}
+		}
+	}
+	c.mu.Unlock()
+}
+
+// markAccountUnconfirmed handles a transient host disconnect: sent wait records
+// for (userID, acct) are kept marked unconfirmed for up to corraldDisconnectGrace
+// so a quick reconnect can reconcile them without dropping or duplicating alerts.
+// Unsent waits and stopped-watcher watermarks for the account are cleared.
+func (c *corraldNotifier) markAccountUnconfirmed(userID int64, acct hostAccountID, onExpire func(ua corraldUserAcct, gen uint64)) {
+	if c.isClosed() || userID <= 0 || acct.fingerprint == "" {
+		return
+	}
+	ua := corraldUserAcct{userID: userID, acct: acct}
+	kept := make(map[corraldAgentKey]struct{})
+
+	c.waitMu.Lock()
+	if c.isClosed() {
+		c.waitMu.Unlock()
+		return
+	}
+	for k, w := range c.waits {
+		if k.userID != userID || k.acct != acct {
+			continue
+		}
+		if !w.sent {
+			delete(c.waits, k)
+			continue
+		}
+		w.unconfirmed = true
+		kept[k] = struct{}{}
+	}
+	if len(kept) == 0 {
+		c.cancelUnconfirmedTimerLocked(ua)
+	} else if c.unconfirmedTimers[ua] == nil && onExpire != nil {
+		if c.unconfirmedTimers == nil {
+			c.unconfirmedTimers = make(map[corraldUserAcct]*unconfirmedTimer)
+		}
+		c.unconfirmedGen++
+		gen := c.unconfirmedGen
+		grace := corraldDisconnectGrace
+		if grace <= 0 {
+			grace = 10 * time.Minute
+		}
+		ut := &unconfirmedTimer{gen: gen}
+		ut.timer = time.AfterFunc(grace, func() {
+			onExpire(ua, gen)
+		})
+		c.unconfirmedTimers[ua] = ut
+	}
+	c.waitMu.Unlock()
+
+	c.mu.Lock()
+	for k := range c.blocked {
+		if k.userID == userID && k.acct == acct {
+			if _, ok := kept[k]; !ok {
+				delete(c.blocked, k)
+				if c.userCounts[userID] > 0 {
+					c.userCounts[userID]--
+				}
+			}
+		}
+	}
+	if c.userCounts[userID] == 0 {
+		delete(c.userCounts, userID)
+	}
+	if corraldMaxBlockedPerUser > 0 && c.userCounts[userID] < corraldMaxBlockedPerUser {
+		delete(c.capWarned, userID)
+	}
+	for k := range c.stoppedPanes {
+		if k.userID == userID && k.acct == acct {
+			delete(c.stoppedPanes, k)
+		}
+	}
+	c.mu.Unlock()
+}
+
+// expireAccountUnconfirmed drops all unconfirmed wait records for ua when the
+// disconnect grace timer fires, returning the silent replacements to send.
+func (c *corraldNotifier) expireAccountUnconfirmed(ua corraldUserAcct, gen uint64) []corraldReplacement {
+	if c.isClosed() {
+		return nil
+	}
+	var clearKeys []corraldAgentKey
+	var replacements []corraldReplacement
+
+	c.waitMu.Lock()
+	if c.isClosed() {
+		c.waitMu.Unlock()
+		return nil
+	}
+	ut := c.unconfirmedTimers[ua]
+	if ut == nil || ut.gen != gen {
+		c.waitMu.Unlock()
+		return nil
+	}
+	delete(c.unconfirmedTimers, ua)
+	for k, w := range c.waits {
+		if k.userID != ua.userID || k.acct != ua.acct || !w.unconfirmed {
+			continue
+		}
+		delete(c.waits, k)
+		clearKeys = append(clearKeys, k)
+		if w.sent {
+			replacements = append(replacements, corraldReplacement{
+				key:     k,
+				tag:     w.tag,
+				agent:   w.agent,
+				agentZh: w.agentZh,
+				where:   w.where,
+			})
+		}
+	}
+	c.waitMu.Unlock()
+
+	c.clearBlockedKeys(clearKeys)
+	return replacements
+}
+
+// reconcileAccount reconciles unconfirmed wait records for ua against the first
+// post-reconnect herdr pane snapshot. Panes still blocked with the exact same
+// (TerminalID, StateSeq) keep their record (no new alert); everything else is
+// dropped and returned for silent replacement.
+func (c *corraldNotifier) reconcileAccount(ua corraldUserAcct, panes []proto.AgentStatusPane) []corraldReplacement {
+	if c.isClosed() || ua.userID <= 0 || ua.acct.fingerprint == "" {
+		return nil
+	}
+	type sockPane struct {
+		socket string
+		paneID string
+	}
+	byPane := make(map[sockPane]proto.AgentStatusPane, len(panes))
+	for _, p := range panes {
+		if p.Socket != "" && p.PaneID != "" {
+			byPane[sockPane{socket: p.Socket, paneID: p.PaneID}] = p
+		}
+	}
+
+	var clearKeys []corraldAgentKey
+	var replacements []corraldReplacement
+
+	c.waitMu.Lock()
+	if c.isClosed() {
+		c.waitMu.Unlock()
+		return nil
+	}
+	c.cancelUnconfirmedTimerLocked(ua)
+	for k, w := range c.waits {
+		if k.userID != ua.userID || k.acct != ua.acct || !w.unconfirmed {
+			continue
+		}
+		cur, found := byPane[sockPane{socket: k.socket, paneID: k.paneID}]
+		if found && cur.Status == herdr.StatusBlocked && cur.TerminalID == w.terminalID && cur.StateSeq == w.stateSeq {
+			w.unconfirmed = false
+			continue
+		}
+		delete(c.waits, k)
+		clearKeys = append(clearKeys, k)
+		if w.sent {
+			replacements = append(replacements, corraldReplacement{
+				key:     k,
+				tag:     w.tag,
+				agent:   w.agent,
+				agentZh: w.agentZh,
+				where:   w.where,
+			})
+		}
+	}
+	c.waitMu.Unlock()
+
+	c.clearBlockedKeys(clearKeys)
+	return replacements
+}
+
+// Cleanup operations: lock waitMu and mu separately (never nested).
+
+func (c *corraldNotifier) clearAccount(userID int64, acct hostAccountID) []corraldReplacement {
+	if userID <= 0 || acct.fingerprint == "" {
+		return nil
+	}
+	ua := corraldUserAcct{userID: userID, acct: acct}
+	var replacements []corraldReplacement
+
+	c.waitMu.Lock()
+	c.cancelUnconfirmedTimerLocked(ua)
+	for k, w := range c.waits {
+		if k.userID == userID && k.acct == acct {
+			delete(c.waits, k)
+			if w.sent {
+				replacements = append(replacements, corraldReplacement{
+					key:     k,
+					tag:     w.tag,
+					agent:   w.agent,
+					agentZh: w.agentZh,
+					where:   w.where,
+				})
+			}
+		}
+	}
+	c.waitMu.Unlock()
+
 	c.mu.Lock()
 	for k := range c.blocked {
 		if k.userID == userID && k.acct == acct {
@@ -480,19 +774,37 @@ func (c *corraldNotifier) clearAccount(userID int64, acct hostAccountID) {
 	}
 	c.mu.Unlock()
 
+	return replacements
+}
+
+func (c *corraldNotifier) dropUser(userID int64) []corraldReplacement {
+	if userID <= 0 {
+		return nil
+	}
+	var replacements []corraldReplacement
+
 	c.waitMu.Lock()
-	for k := range c.waits {
-		if k.userID == userID && k.acct == acct {
+	for ua := range c.unconfirmedTimers {
+		if ua.userID == userID {
+			c.cancelUnconfirmedTimerLocked(ua)
+		}
+	}
+	for k, w := range c.waits {
+		if k.userID == userID {
 			delete(c.waits, k)
+			if w.sent {
+				replacements = append(replacements, corraldReplacement{
+					key:     k,
+					tag:     w.tag,
+					agent:   w.agent,
+					agentZh: w.agentZh,
+					where:   w.where,
+				})
+			}
 		}
 	}
 	c.waitMu.Unlock()
-}
 
-func (c *corraldNotifier) dropUser(userID int64) {
-	if userID <= 0 {
-		return
-	}
 	c.mu.Lock()
 	for k := range c.blocked {
 		if k.userID == userID {
@@ -513,13 +825,7 @@ func (c *corraldNotifier) dropUser(userID int64) {
 	}
 	c.mu.Unlock()
 
-	c.waitMu.Lock()
-	for k := range c.waits {
-		if k.userID == userID {
-			delete(c.waits, k)
-		}
-	}
-	c.waitMu.Unlock()
+	return replacements
 }
 
 func (c *corraldNotifier) countWaiting(userID int64, covered map[serverIdentity]bool) int {
@@ -735,30 +1041,148 @@ func (s *Server) corraldEligibleAny(userID int64, hostIDs []int64) bool {
 	return false
 }
 
-func (s *Server) onCorraldHostDisconnected(refs []gw.HostUserRef) {
-	if s == nil {
+func buildCorraldReplacementNote(tag, agent, agentZh, where string) notify.Note {
+	if agent == "" {
+		agent = "Agent"
+	}
+	if agentZh == "" {
+		agentZh = "智能体"
+	}
+	return notify.Note{
+		Title:   agent + " no longer waits for you",
+		TitleZh: agentZh + " 不再等你了",
+		Body:    where,
+		BodyZh:  where,
+		URL:     "/agents",
+		Tag:     tag,
+		Replace: true,
+		Quiet:   true,
+	}
+}
+
+func (s *Server) sendCorraldReplacements(replacements []corraldReplacement) {
+	if s == nil || s.notifier == nil || s.corraldNotify.isClosed() || len(replacements) == 0 {
 		return
 	}
-	type userAcct struct {
-		userID int64
-		acct   hostAccountID
+	for _, r := range replacements {
+		if s.corraldNotify.isClosed() {
+			return
+		}
+		note := buildCorraldReplacementNote(r.tag, r.agent, r.agentZh, r.where)
+		s.corraldNotify.sendReplacement(r.key, func() bool {
+			return s.sendCorraldNotification(context.Background(), r.key.userID, note)
+		})
 	}
-	seen := make(map[userAcct]struct{}, len(refs))
+}
+
+func (s *Server) expireCorraldUnconfirmed(ua corraldUserAcct, gen uint64) {
+	if s == nil || s.corraldNotify.isClosed() {
+		return
+	}
+	replacements := s.corraldNotify.expireAccountUnconfirmed(ua, gen)
+	s.sendCorraldReplacements(replacements)
+}
+
+func (s *Server) dropCorraldAccount(userID int64, acct hostAccountID) {
+	if s == nil || userID <= 0 || acct.fingerprint == "" {
+		return
+	}
+	replacements := s.corraldNotify.clearAccount(userID, acct)
+	s.sendCorraldReplacements(replacements)
+}
+
+func (s *Server) dropCorraldUser(userID int64) {
+	if s == nil || userID <= 0 {
+		return
+	}
+	replacements := s.corraldNotify.dropUser(userID)
+	s.sendCorraldReplacements(replacements)
+}
+
+// onCorraldHostRemoved immediately replaces and drops any corrald wait records
+// for (userID, acct) when a host record is deleted (including when the host was
+// already disconnected with unconfirmed alerts), unless the user still has
+// another host record pointing at the same account.
+func (s *Server) onCorraldHostRemoved(ctx context.Context, userID int64, acct hostAccountID) {
+	if s == nil || userID <= 0 || acct.fingerprint == "" {
+		return
+	}
+	if s.corrald != nil && acct.username != "" &&
+		s.corrald.HasEligibleAgentStatusForAccount(userID, acct.fingerprint, acct.username) {
+		return
+	}
+	if s.store != nil {
+		if hosts, err := s.store.ListHosts(ctx, userID); err == nil {
+			for _, h := range hosts {
+				if s.hostAccountOf(ctx, userID, h.ID, h) == acct {
+					return
+				}
+			}
+		}
+	}
+	s.dropCorraldAccount(userID, acct)
+}
+
+func (s *Server) onCorraldHostDisconnected(refs []gw.HostUserRef) {
+	if s == nil || s.corraldNotify.isClosed() {
+		return
+	}
+	permanentByUA := make(map[corraldUserAcct]bool, len(refs))
+	var order []corraldUserAcct
 	for _, ref := range refs {
 		if ref.UserID <= 0 {
 			continue
 		}
 		acct := s.accountFromHostUserRef(ref)
-		ua := userAcct{userID: ref.UserID, acct: acct}
-		if _, dup := seen[ua]; dup {
+		ua := corraldUserAcct{userID: ref.UserID, acct: acct}
+		if prev, seen := permanentByUA[ua]; !seen {
+			order = append(order, ua)
+			permanentByUA[ua] = ref.Permanent
+		} else if ref.Permanent && !prev {
+			permanentByUA[ua] = true
+		}
+	}
+	for _, ua := range order {
+		if s.corrald != nil && ua.acct.fingerprint != "" && ua.acct.username != "" &&
+			s.corrald.HasEligibleAgentStatusForAccount(ua.userID, ua.acct.fingerprint, ua.acct.username) {
 			continue
 		}
-		seen[ua] = struct{}{}
-		if s.corrald != nil && acct.fingerprint != "" && acct.username != "" &&
-			s.corrald.HasEligibleAgentStatusForAccount(ref.UserID, acct.fingerprint, acct.username) {
+		if permanentByUA[ua] {
+			s.dropCorraldAccount(ua.userID, ua.acct)
 			continue
 		}
-		s.corraldNotify.clearAccount(ref.UserID, acct)
+		s.corraldNotify.markAccountUnconfirmed(ua.userID, ua.acct, s.expireCorraldUnconfirmed)
+	}
+}
+
+// onCorraldAgentStatusSnapshot reconciles unconfirmed wait records for every
+// eligible user on the reconnected host account against the daemon's current
+// herdr pane snapshot.
+func (s *Server) onCorraldAgentStatusSnapshot(refs []gw.HostUserRef, panes []proto.AgentStatusPane) {
+	if s == nil || s.notifier == nil || s.corrald == nil || s.corraldNotify.isClosed() || len(refs) == 0 {
+		return
+	}
+	byUserAcct := make(map[corraldUserAcct][]int64)
+	var order []corraldUserAcct
+	for _, ref := range refs {
+		if ref.UserID <= 0 || ref.HostID <= 0 {
+			continue
+		}
+		ua := corraldUserAcct{userID: ref.UserID, acct: s.accountFromHostUserRef(ref)}
+		if _, exists := byUserAcct[ua]; !exists {
+			order = append(order, ua)
+		}
+		byUserAcct[ua] = append(byUserAcct[ua], ref.HostID)
+	}
+	for _, ua := range order {
+		if s.corraldNotify.isClosed() {
+			return
+		}
+		if !s.corraldEligibleAny(ua.userID, byUserAcct[ua]) {
+			continue
+		}
+		replacements := s.corraldNotify.reconcileAccount(ua, panes)
+		s.sendCorraldReplacements(replacements)
 	}
 }
 
@@ -862,12 +1286,17 @@ func (s *Server) deliverCorraldBlocked(key corraldAgentKey, primaryHostID int64,
 	if warnCap && s.log != nil {
 		s.log.Warn("corrald notify: per-user blocked record cap reached; refusing new records", "user", key.userID, "cap", corraldMaxBlockedPerUser)
 	}
+	if res == enterBlockedDuplicate {
+		s.corraldNotify.confirmWaitIfMatching(key, ev.TerminalID, ev.StateSeq)
+		return
+	}
 	if res != enterBlockedOK {
 		return
 	}
 
 	tag := corraldAlertTag(key.userID, key.acct, ev.Socket, ev.PaneID)
-	s.corraldNotify.beginWait(key, seq, tag)
+	agent, agentZh, where := agentAlertLabels(h.Name, ev.Workspace, ev.Label, ev.Agent)
+	s.corraldNotify.beginWait(key, seq, tag, ev.TerminalID, ev.StateSeq, agent, agentZh, where)
 
 	if s.isCorraldAgentWatched(key.userID, key.acct, ev.Socket, ev.PaneID) {
 		return
@@ -878,7 +1307,6 @@ func (s *Server) deliverCorraldBlocked(key corraldAgentKey, primaryHostID int64,
 		return
 	}
 
-	agent, agentZh, where := agentAlertLabels(h.Name, ev.Workspace, ev.Label, ev.Agent)
 	note := notify.Note{
 		Title:    agent + " needs you",
 		TitleZh:  agentZh + " 在等你处理",

@@ -154,6 +154,7 @@ func (s *Server) wireCorraldEvents() {
 		s.corrald.SetWatchCallbacks(s.events.HandleAgentChanged, s.events.HandleCoverageChanged)
 	}
 	s.corrald.SetAgentStatusCallbacks(s.onCorraldAgentStatus, s.onCorraldHostDisconnected, s.hasCorraldNotifyDemand)
+	s.corrald.SetAgentStatusSnapshotCallback(s.onCorraldAgentStatusSnapshot)
 }
 
 // CorraldManager exposes the gateway manager (for T3 integration and tests).
