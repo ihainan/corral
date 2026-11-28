@@ -204,16 +204,22 @@ func (m *herdrStatusMonitor) watchSocket(parent, ctx context.Context, sockPath s
 			if snapshotFailed && prev != nil {
 				now := m.nowFn()
 				if m.socketMissing(sockPath, err) {
-					m.emitAllGone(ctx, sockPath, prev)
+					if len(prev.Panes) > 0 {
+						m.emitAllGone(ctx, sockPath, prev)
+					}
 					prev = nil
 					snapshotFailSince = time.Time{}
-				} else {
+				} else if len(prev.Panes) > 0 {
 					if snapshotFailSince.IsZero() {
 						snapshotFailSince = now
 					}
 					if now.Sub(snapshotFailSince) >= m.snapshotFailGraceDur() {
 						m.emitAllGone(ctx, sockPath, prev)
-						prev = nil
+						// Keep a non-nil empty snapshot (not nil) so the first
+						// successful snapshot after a 30 s failure outage emits
+						// blocked for panes that are blocked in it, instead of
+						// treating it as a silent baseline.
+						prev = &herdrSnapshot{}
 						snapshotFailSince = time.Time{}
 					}
 				}
@@ -457,11 +463,20 @@ func (m *herdrStatusMonitor) diffAndEmit(ctx context.Context, sockPath string, p
 	for _, p := range snap.Panes {
 		seen[p.ID] = true
 		prevP, ok := before[p.ID]
-		changed := ok && (prevP.AgentStatus != p.AgentStatus ||
-			(p.AgentStatus == "blocked" && (p.TerminalID != "" || p.StateSeq > 0) &&
-				(prevP.TerminalID != p.TerminalID || prevP.StateSeq != p.StateSeq)))
+		var changed bool
+		var from string
+		if !ok {
+			// After the initial baseline (prev != nil), a pane that is new in
+			// this snapshot and already blocked is a transition from "not there".
+			changed = p.AgentStatus == "blocked"
+		} else {
+			from = prevP.AgentStatus
+			changed = prevP.AgentStatus != p.AgentStatus ||
+				(p.AgentStatus == "blocked" && (p.TerminalID != "" || p.StateSeq > 0) &&
+					(prevP.TerminalID != p.TerminalID || prevP.StateSeq != p.StateSeq))
+		}
 		if changed {
-			if recheckSnap := m.emitTransition(ctx, sockPath, p, labels[p.WorkspaceID], prevP.AgentStatus, p.AgentStatus); recheckSnap != nil {
+			if recheckSnap := m.emitTransition(ctx, sockPath, p, labels[p.WorkspaceID], from, p.AgentStatus); recheckSnap != nil {
 				// A blocked alert was aborted after re-checking a fresher
 				// snapshot where the pane had already moved on. Update this
 				// pane in effective to the re-checked state (or remove it if

@@ -37,8 +37,6 @@ type fakeWatchDaemon struct {
 	unwatchCallCh     chan struct{}
 	unwatchBlockCh    chan struct{} // when non-nil, MethodAgentUnwatch waits for close before replying
 	resumeCalls       int
-	resumeReplayed    int
-	resumeCurrentSeq  uint64
 	onResumeReply     func(callNum int, c net.Conn)
 	healthCalls       int
 	healthBlockOnCall int
@@ -119,11 +117,9 @@ func (d *fakeWatchDaemon) serveConn(c net.Conn) {
 			ep := d.epoch
 			d.resumeCalls++
 			rc := d.resumeCalls
-			replayed := d.resumeReplayed
-			curSeq := d.resumeCurrentSeq
 			hook := d.onResumeReply
 			d.mu.Unlock()
-			res, _ := json.Marshal(proto.ResumeResult{Epoch: ep, Replayed: replayed, CurrentSeq: curSeq})
+			res, _ := json.Marshal(proto.ResumeResult{Epoch: ep})
 			_ = proto.WriteJSON(c, proto.Response{ID: req.ID, Result: res})
 			if hook != nil {
 				hook(rc, c)

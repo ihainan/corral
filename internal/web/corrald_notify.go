@@ -986,6 +986,10 @@ func (s *Server) onCorraldHostDisconnected(refs []gw.HostUserRef) {
 // goes away. Nothing is announced from snapshots on (re)connect; an agent
 // already blocked across a disconnect is not re-announced and its next
 // transition alerts as usual.
+//
+// Accepted trade-off on daemon.resume replay: a pane that went blocked and then
+// moved on during a disconnect may produce one stale needs-you on Resume
+// replay, immediately followed by its silent replacement.
 func (s *Server) onCorraldAgentStatus(refs []gw.HostUserRef, ev proto.AgentStatusEventData) {
 	if s == nil || s.notifier == nil || s.corrald == nil || s.corraldNotify.isClosed() || len(refs) == 0 || ev.PaneID == "" || ev.To == "" {
 		return

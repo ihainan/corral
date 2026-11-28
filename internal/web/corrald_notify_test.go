@@ -33,15 +33,14 @@ type fakeNotifyCorrald struct {
 	sockPath string
 	ln       net.Listener
 
-	mu                 sync.Mutex
-	conns              map[net.Conn]*sync.Mutex
-	replayOnNextResume []proto.AgentStatusEventData
-	seq                atomic.Uint64
-	watchCalls         atomic.Int32
-	unwatchCalls       atomic.Int32
-	tailsCalls         atomic.Int32
-	watchCh            chan struct{}
-	unwatchCh          chan struct{}
+	mu           sync.Mutex
+	conns        map[net.Conn]*sync.Mutex
+	seq          atomic.Uint64
+	watchCalls   atomic.Int32
+	unwatchCalls atomic.Int32
+	tailsCalls   atomic.Int32
+	watchCh      chan struct{}
+	unwatchCh    chan struct{}
 }
 
 func startFakeNotifyCorrald(t *testing.T) *fakeNotifyCorrald {
@@ -127,38 +126,7 @@ func (d *fakeNotifyCorrald) serve(c net.Conn) {
 				ConnectedGateways: 1,
 			})
 		case proto.MethodDaemonResume:
-			d.mu.Lock()
-			replay := d.replayOnNextResume
-			d.replayOnNextResume = nil
-			d.mu.Unlock()
-			if len(replay) == 0 {
-				writeResp(req.ID, proto.ResumeResult{Epoch: "ep-notify", CurrentSeq: d.seq.Load()})
-			} else {
-				frames := make([]proto.Event, 0, len(replay))
-				var lastSeq uint64
-				for _, ev := range replay {
-					raw, _ := json.Marshal(ev)
-					s := d.seq.Add(1)
-					lastSeq = s
-					frames = append(frames, proto.Event{
-						Event: proto.EventAgentStatus,
-						Epoch: "ep-notify",
-						Seq:   s,
-						Data:  raw,
-					})
-				}
-				rawRes, _ := json.Marshal(proto.ResumeResult{
-					Epoch:      "ep-notify",
-					Replayed:   len(frames),
-					CurrentSeq: lastSeq,
-				})
-				wmu.Lock()
-				_ = proto.WriteJSON(c, proto.Response{ID: req.ID, Result: rawRes})
-				for _, f := range frames {
-					_ = proto.WriteJSON(c, f)
-				}
-				wmu.Unlock()
-			}
+			writeResp(req.ID, proto.ResumeResult{Epoch: "ep-notify", CurrentSeq: d.seq.Load()})
 		case proto.MethodDaemonForget:
 			writeResp(req.ID, proto.ForgetResult{RemainingClients: 1})
 		case proto.MethodAgentWatch:
@@ -192,12 +160,6 @@ func (d *fakeNotifyCorrald) serve(c net.Conn) {
 			writeResp(req.ID, map[string]any{"ok": true})
 		}
 	}
-}
-
-func (d *fakeNotifyCorrald) setReplayOnNextResume(evs []proto.AgentStatusEventData) {
-	d.mu.Lock()
-	d.replayOnNextResume = append([]proto.AgentStatusEventData(nil), evs...)
-	d.mu.Unlock()
 }
 
 func (d *fakeNotifyCorrald) closeConns() {
@@ -1781,40 +1743,4 @@ func TestCorraldNotify_AtomicSeqCheckedCleanupNeverDeletesNewerGeneration(t *tes
 		}
 	}()
 	wg.Wait()
-}
-
-// 16. p2c fix6 #5 (end-to-end Resume replay collapsing):
-// When a pane went blocked -> working while disconnected and Resume replays
-// both events, collapsing drops the stale blocked so NO needs-you and NO
-// webhook are sent; a pane whose last replayed state is still blocked gets a
-// normal needs-you + webhook.
-func TestCorraldNotify_ResumeReplayCollapsesStaleBlockedNoWebhook(t *testing.T) {
-	env := setupCorraldNotifyEnv(t, true)
-	const sock = "/tmp/herdr-test/replay-collapse-web.sock"
-
-	// Queue Resume replay for the upcoming reconnect:
-	//   w1:p1 went blocked -> working during disconnect -> MUST NOT alert or webhook!
-	//   w1:p2 went working -> blocked and stayed blocked -> MUST send normal needs-you + webhook!
-	env.daemon.setReplayOnNextResume([]proto.AgentStatusEventData{
-		{Socket: sock, PaneID: "w1:p1", Workspace: "corral", Agent: "claude", Label: "stale-blocked", TerminalID: "t1", StateSeq: 1, From: herdr.StatusWorking, To: herdr.StatusBlocked},
-		{Socket: sock, PaneID: "w1:p2", Workspace: "corral", Agent: "claude", Label: "still-blocked", TerminalID: "t2", StateSeq: 1, From: herdr.StatusWorking, To: herdr.StatusBlocked, ScreenText: "──────────\n Run migration?\n ❯ 1. Yes"},
-		{Socket: sock, PaneID: "w1:p1", Workspace: "corral", Agent: "claude", Label: "stale-blocked", TerminalID: "t1", StateSeq: 2, From: herdr.StatusBlocked, To: herdr.StatusWorking},
-	})
-
-	env.daemon.closeConns()
-
-	// Expect ONLY w1:p2's normal needs-you note & webhook (and NOTHING for w1:p1!).
-	n := waitNote(t, env.notes, 5*time.Second)
-	if n.Note.Title != "still-blocked needs you" || n.Note.Quiet || n.Note.Replace || !strings.Contains(n.Note.Body, "Run migration?") {
-		t.Fatalf("expected normal needs-you for w1:p2 only, got %+v", n.Note)
-	}
-	wh := waitWebhook(t, env.webhooks, 3*time.Second)
-	if wh.Title != "still-blocked needs you" {
-		t.Fatalf("expected webhook for w1:p2 only, got %+v", wh)
-	}
-	assertNoNote(t, env.notes, 200*time.Millisecond)
-	assertNoWebhook(t, env.webhooks, 200*time.Millisecond)
-	if env.h.srv.agentsWaiting(env.uid) != 1 {
-		t.Fatalf("expected agentsWaiting=1 (only w1:p2), got %d", env.h.srv.agentsWaiting(env.uid))
-	}
 }

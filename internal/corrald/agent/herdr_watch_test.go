@@ -1033,3 +1033,176 @@ func TestHerdrStatusMonitorTransientSnapshotFailureKeepsPrevAndRecovers(t *testi
 	case <-time.After(120 * time.Millisecond):
 	}
 }
+
+// p2c fix7 B: once a monitor has a baseline (prev != nil), a newly added pane
+// that is already blocked in the next snapshot MUST emit a blocked transition
+// (transition from "not there"), while a newly added working pane does not.
+func TestHerdrStatusMonitorNewPaneAlreadyBlockedEmitsBlocked(t *testing.T) {
+	home := t.TempDir()
+	procRoot := t.TempDir()
+	uid := uint32(os.Geteuid())
+
+	fh := startFakeLocalHerdr(t, herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "corral"}},
+		Panes: []herdrPane{{
+			ID:          "w1:p1",
+			WorkspaceID: "w1",
+			AgentStatus: "working",
+			Agent:       "claude",
+			Label:       "existing",
+			TerminalID:  "t-1",
+			StateSeq:    1,
+		}},
+	})
+
+	val := NewPathValidator(home, uid, procRoot)
+	val.UpdateHerdrSockets("watch", []string{fh.sockPath})
+	rd := newCapReader(procRoot)
+	herdrExec := NewHerdrExecutor(uid, rd, val)
+
+	statusCh := make(chan proto.AgentStatusEventData, 16)
+	mon := newHerdrStatusMonitor(herdrExec, rd, func(eventName string, data any) (proto.Event, error) {
+		if eventName == proto.EventAgentStatus {
+			if ev, ok := data.(proto.AgentStatusEventData); ok {
+				statusCh <- ev
+			}
+		}
+		return proto.Event{Event: eventName}, nil
+	}, nil, nil, 10*time.Millisecond, 15*time.Millisecond)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		mon.stopAll()
+	}()
+
+	mon.sync(ctx, []string{fh.sockPath})
+	fh.waitSubscriber(t, 3*time.Second)
+
+	// Initial baseline must emit nothing.
+	select {
+	case ev := <-statusCh:
+		t.Fatalf("unexpected baseline event: %+v", ev)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// Add a brand-new pane w1:p2 already in blocked (plus a new working pane w1:p3).
+	fh.update(herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "corral"}},
+		Panes: []herdrPane{
+			{ID: "w1:p1", WorkspaceID: "w1", AgentStatus: "working", Agent: "claude", Label: "existing", TerminalID: "t-1", StateSeq: 1},
+			{ID: "w1:p2", WorkspaceID: "w1", AgentStatus: "blocked", Agent: "claude", Label: "new-blocked", TerminalID: "t-2", StateSeq: 1},
+			{ID: "w1:p3", WorkspaceID: "w1", AgentStatus: "working", Agent: "claude", Label: "new-working", TerminalID: "t-3", StateSeq: 1},
+		},
+	}, "Approve new pane?")
+
+	select {
+	case ev := <-statusCh:
+		if ev.PaneID != "w1:p2" || ev.From != "" || ev.To != "blocked" || ev.StateSeq != 1 || !strings.Contains(ev.ScreenText, "Approve new pane?") {
+			t.Fatalf("expected new already-blocked pane w1:p2 to emit blocked, got %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for blocked event from newly added already-blocked pane")
+	}
+
+	// Newly added working pane w1:p3 must not emit any event.
+	select {
+	case ev := <-statusCh:
+		t.Fatalf("unexpected extra event for new working pane: %+v", ev)
+	case <-time.After(80 * time.Millisecond):
+	}
+}
+
+// p2c fix7 C: after "gone" is emitted due to continuous session.snapshot failure
+// reaching the 30 s grace, the first successful recovery snapshot must NOT be
+// treated as a silent baseline — panes blocked in it MUST emit blocked.
+func TestHerdrStatusMonitorBlockedAfter30sFailureOutageEmitsBlocked(t *testing.T) {
+	home := t.TempDir()
+	procRoot := t.TempDir()
+	uid := uint32(os.Geteuid())
+
+	fh := startFakeLocalHerdr(t, herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "corral"}},
+		Panes: []herdrPane{{
+			ID:          "w1:p1",
+			WorkspaceID: "w1",
+			AgentStatus: "working",
+			Agent:       "claude",
+			Label:       "outage-pane",
+			TerminalID:  "t-1",
+			StateSeq:    1,
+		}},
+	})
+
+	val := NewPathValidator(home, uid, procRoot)
+	val.UpdateHerdrSockets("watch", []string{fh.sockPath})
+	rd := newCapReader(procRoot)
+	herdrExec := NewHerdrExecutor(uid, rd, val)
+
+	statusCh := make(chan proto.AgentStatusEventData, 16)
+	mon := newHerdrStatusMonitor(herdrExec, rd, func(eventName string, data any) (proto.Event, error) {
+		if eventName == proto.EventAgentStatus {
+			if ev, ok := data.(proto.AgentStatusEventData); ok {
+				statusCh <- ev
+			}
+		}
+		return proto.Event{Event: eventName}, nil
+	}, nil, nil, 10*time.Millisecond, 15*time.Millisecond)
+	mon.snapshotFailGrace = 120 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		mon.stopAll()
+	}()
+
+	mon.sync(ctx, []string{fh.sockPath})
+	fh.waitSubscriber(t, 3*time.Second)
+
+	// Trigger continuous session.snapshot failure until grace expires and gone is emitted.
+	fh.mu.Lock()
+	fh.failSnapshot = true
+	for _, c := range fh.subConn {
+		_ = c.Close()
+	}
+	fh.subConn = nil
+	fh.mu.Unlock()
+
+	select {
+	case ev := <-statusCh:
+		if ev.PaneID != "w1:p1" || ev.To != "gone" {
+			t.Fatalf("expected gone after 30s failure grace, got %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for gone after continuous snapshot failure")
+	}
+
+	// While snapshots were failing, p1 moved to blocked with a new seq=4 (and p2 is working).
+	fh.mu.Lock()
+	fh.snap = herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "corral"}},
+		Panes: []herdrPane{
+			{ID: "w1:p1", WorkspaceID: "w1", AgentStatus: "blocked", Agent: "claude", Label: "outage-pane", TerminalID: "t-1", StateSeq: 4},
+			{ID: "w1:p2", WorkspaceID: "w1", AgentStatus: "working", Agent: "claude", Label: "other-working", TerminalID: "t-2", StateSeq: 1},
+		},
+	}
+	fh.screen = "Approve after outage?"
+	fh.failSnapshot = false
+	fh.mu.Unlock()
+
+	// First successful snapshot after the 30s outage MUST emit blocked for p1!
+	select {
+	case ev := <-statusCh:
+		if ev.PaneID != "w1:p1" || ev.To != "blocked" || ev.StateSeq != 4 || !strings.Contains(ev.ScreenText, "Approve after outage?") {
+			t.Fatalf("expected blocked event for p1 on first recovery snapshot after 30s outage, got %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for blocked event on first recovery snapshot after 30s failure outage")
+	}
+
+	select {
+	case ev := <-statusCh:
+		t.Fatalf("unexpected extra event for working pane p2 after outage recovery: %+v", ev)
+	case <-time.After(80 * time.Millisecond):
+	}
+}
