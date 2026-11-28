@@ -27,10 +27,13 @@ type watchRegistration struct {
 	hosts  map[int64]struct{}
 }
 
-// HostUserRef identifies one (hostID, userID) attachment on a shared corrald connection.
+// HostUserRef identifies one (hostID, userID) attachment on a shared corrald connection,
+// together with the canonical remote account identity (SSH host-key fingerprint + login user).
 type HostUserRef struct {
-	HostID int64
-	UserID int64
+	HostID      int64
+	UserID      int64
+	Fingerprint string
+	SSHUser     string
 }
 
 // SetWatchCallbacks registers callbacks invoked when corrald pushes an
@@ -137,6 +140,54 @@ func (m *Manager) IsAgentStatusEligible(userID, hostID int64) bool {
 		}
 	}
 	return true
+}
+
+// HasEligibleAgentStatusForAccount reports whether userID currently has any
+// live, eligible corrald host attachment on the shared connection for
+// (fingerprint, sshUser).
+func (m *Manager) HasEligibleAgentStatusForAccount(userID int64, fingerprint, sshUser string) bool {
+	if m == nil || m.AdminDisabled() || !m.Available() || userID <= 0 || fingerprint == "" || sshUser == "" {
+		return false
+	}
+	m.mu.Lock()
+	sc := m.conns[accountKey{Fingerprint: fingerprint, Username: sshUser}]
+	m.mu.Unlock()
+	if sc == nil {
+		return false
+	}
+	sc.mu.Lock()
+	if sc.client == nil || sc.client.Closed() {
+		sc.mu.Unlock()
+		return false
+	}
+	var hostIDs []int64
+	for _, r := range sc.hostRefs {
+		if r.OwnerID == userID {
+			hostIDs = append(hostIDs, r.HostID)
+		}
+	}
+	sc.mu.Unlock()
+	for _, hid := range hostIDs {
+		if m.IsAgentStatusEligible(userID, hid) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsHostEnabled reports whether corrald is enabled and in effective StateRunning
+// for (userID, hostID), regardless of whether a live connection is currently open.
+func (m *Manager) IsHostEnabled(userID, hostID int64) bool {
+	if m == nil || m.AdminDisabled() || !m.Available() || userID <= 0 || hostID <= 0 {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	ch, err := m.store.CorraldHostByID(ctx, hostID)
+	if err != nil {
+		return false
+	}
+	return EffectiveUserState(toSnapshot(ch), userID) == StateRunning
 }
 
 // SetWatcher registers or updates a browser watcher's watched host set and
@@ -415,7 +466,12 @@ func (m *Manager) connHostRefs(sc *sharedConn) []HostUserRef {
 	sc.mu.Lock()
 	refs := make([]HostUserRef, 0, len(sc.hostRefs))
 	for _, r := range sc.hostRefs {
-		refs = append(refs, HostUserRef{HostID: r.HostID, UserID: r.OwnerID})
+		refs = append(refs, HostUserRef{
+			HostID:      r.HostID,
+			UserID:      r.OwnerID,
+			Fingerprint: sc.key.Fingerprint,
+			SSHUser:     sc.key.Username,
+		})
 	}
 	sc.mu.Unlock()
 	sort.Slice(refs, func(i, j int) bool { return refs[i].HostID < refs[j].HostID })
@@ -493,7 +549,12 @@ func (m *Manager) connWatchDemandSnapshot(sc *sharedConn) ([]watchedPair, []stri
 	refs := make([]HostUserRef, 0, len(sc.hostRefs))
 	for hid, r := range sc.hostRefs {
 		hostSet[hid] = struct{}{}
-		refs = append(refs, HostUserRef{HostID: r.HostID, UserID: r.OwnerID})
+		refs = append(refs, HostUserRef{
+			HostID:      r.HostID,
+			UserID:      r.OwnerID,
+			Fingerprint: sc.key.Fingerprint,
+			SSHUser:     sc.key.Username,
+		})
 	}
 	sc.mu.Unlock()
 

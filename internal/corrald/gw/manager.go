@@ -1148,7 +1148,12 @@ func (m *Manager) Pause(ctx context.Context, userID, hostID int64, corralUser st
 			client = sc.client
 			delete(sc.hostRefs, hostID)
 		})
-		m.notifyHostDisconnected([]HostUserRef{{HostID: hostID, UserID: userID}})
+		m.notifyHostDisconnected([]HostUserRef{{
+			HostID:      hostID,
+			UserID:      userID,
+			Fingerprint: sc.key.Fingerprint,
+			SSHUser:     sc.key.Username,
+		}})
 
 		remaining := -1
 		if client != nil && !client.Closed() {
@@ -5269,7 +5274,12 @@ func (m *Manager) detachHost(hostID int64) {
 		var removed *HostUserRef
 		m.mutateWatchState(sc, []int64{hostID}, func() {
 			if r := sc.hostRefs[hostID]; r != nil {
-				removed = &HostUserRef{HostID: r.HostID, UserID: r.OwnerID}
+				removed = &HostUserRef{
+					HostID:      r.HostID,
+					UserID:      r.OwnerID,
+					Fingerprint: sc.key.Fingerprint,
+					SSHUser:     sc.key.Username,
+				}
 			}
 			delete(sc.hostRefs, hostID)
 			empty = len(sc.hostRefs) == 0
@@ -5300,7 +5310,12 @@ func (m *Manager) detachHostFromKey(hostID int64, wantKey accountKey) {
 		var removed *HostUserRef
 		m.mutateWatchState(sc, []int64{hostID}, func() {
 			if r := sc.hostRefs[hostID]; r != nil {
-				removed = &HostUserRef{HostID: r.HostID, UserID: r.OwnerID}
+				removed = &HostUserRef{
+					HostID:      r.HostID,
+					UserID:      r.OwnerID,
+					Fingerprint: sc.key.Fingerprint,
+					SSHUser:     sc.key.Username,
+				}
 			}
 			delete(sc.hostRefs, hostID)
 			empty = len(sc.hostRefs) == 0
@@ -5326,7 +5341,12 @@ func (m *Manager) closeSharedConn(sc *sharedConn, removeFromMap bool) {
 		sc.intentionalClose = true
 		sc.clearWatchStateLocked()
 		for _, r := range sc.hostRefs {
-			refs = append(refs, HostUserRef{HostID: r.HostID, UserID: r.OwnerID})
+			refs = append(refs, HostUserRef{
+				HostID:      r.HostID,
+				UserID:      r.OwnerID,
+				Fingerprint: sc.key.Fingerprint,
+				SSHUser:     sc.key.Username,
+			})
 		}
 		client = sc.client
 		sc.client = nil

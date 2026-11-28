@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -173,27 +174,36 @@ func (s *Server) paneWatched(session, pane string) bool {
 // of that reading.) Only leaf locks: it is counted while alerts are sent
 // under others.
 func (s *Server) agentsWaiting(user int64) int {
+	snaps, covered := s.herdrSocks.snapshotsAndServersOf(user)
 	n := 0
-	for _, snap := range s.herdrSocks.snapshotsOf(user) {
+	for _, snap := range snaps {
 		for _, p := range snap.Panes {
 			if p.AgentStatus == herdr.StatusBlocked {
 				n++
 			}
 		}
 	}
-	n += s.corraldWaiting.count(user, s.herdrSocks.watchedSocketsOf(user))
+	n += s.agentNotify.countCorraldWaiting(user, covered)
 	return n
 }
 
+type waitAlertMeta struct {
+	user    int64
+	session string
+	acct    hostAccountID
+	at      time.Time
+}
+
 // waitAlerts follows agents waiting for the user, by alert tag (a pane of a
-// session): which wait is under way, the "needs you" alert sent for it, and
-// the single-use tokens its buttons answer with.
+// session or agent identity): which wait is under way, the "needs you" alert
+// sent for it, and the single-use tokens its buttons answer with.
 type waitAlerts struct {
-	mu      sync.Mutex
-	seq     uint64
-	waiting map[string]uint64     // tag → the wait under way
-	sent    map[string]*waitAlert // tag → the alert shown for it
-	tokens  map[string]*waitAlert // a button's token → its alert
+	mu       sync.Mutex
+	seq      uint64
+	waiting  map[string]uint64        // tag → the wait under way
+	waitMeta map[string]waitAlertMeta // tag → owner/session/account/timestamp
+	sent     map[string]*waitAlert    // tag → the alert shown for it
+	tokens   map[string]*waitAlert    // a button's token → its alert
 }
 
 // current says whether a wait is still the one under way for its tag.
@@ -209,6 +219,7 @@ type waitAlert struct {
 	wait    uint64
 	user    int64
 	session string
+	acct    hostAccountID
 	pane    string
 	digest  string          // of the screen the alert was made from
 	keys    map[string]bool // the choices its buttons press
@@ -219,23 +230,104 @@ type waitAlert struct {
 // tokenTTL is how long an alert's buttons answer.
 const tokenTTL = 30 * time.Minute
 
-// begin notes that an agent started to wait, and names this wait.
-func (a *waitAlerts) begin(tag string) uint64 {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.waiting == nil {
-		a.waiting, a.sent, a.tokens = map[string]uint64{}, map[string]*waitAlert{}, map[string]*waitAlert{}
-	}
-	if len(a.waiting) > 5000 { // (waits of sessions gone without ending)
-		a.waiting = map[string]uint64{}
-	}
+// waitAlertTTL and waitAlertMax bound waitAlerts entries (including
+// session-less alerts created via corrald) so stale entries cannot grow
+// unboundedly if a host never emits a leaving-blocked transition.
+var (
+	waitAlertTTL = 24 * time.Hour
+	waitAlertMax = 2048
+)
+
+// pruneLocked removes expired tokens, expired waits/sent alerts, and enforces
+// waitAlertMax by evicting oldest entries (caller holds a.mu).
+func (a *waitAlerts) pruneLocked(now time.Time) {
 	for k, al := range a.tokens {
-		if time.Since(al.at) > tokenTTL {
+		if now.Sub(al.at) > tokenTTL {
 			delete(a.tokens, k)
 		}
 	}
+	if waitAlertTTL > 0 {
+		for tag, meta := range a.waitMeta {
+			if !meta.at.IsZero() && now.Sub(meta.at) > waitAlertTTL {
+				delete(a.waitMeta, tag)
+				delete(a.waiting, tag)
+			}
+		}
+		for tag, al := range a.sent {
+			if !al.at.IsZero() && now.Sub(al.at) > waitAlertTTL {
+				delete(a.tokens, al.token)
+				delete(a.sent, tag)
+			}
+		}
+	}
+	if waitAlertMax > 0 && len(a.waiting) > waitAlertMax {
+		type item struct {
+			tag string
+			at  time.Time
+			seq uint64
+		}
+		items := make([]item, 0, len(a.waiting))
+		for tag, seq := range a.waiting {
+			items = append(items, item{tag: tag, at: a.waitMeta[tag].at, seq: seq})
+		}
+		sort.Slice(items, func(i, j int) bool {
+			if !items[i].at.Equal(items[j].at) {
+				return items[i].at.Before(items[j].at)
+			}
+			return items[i].seq < items[j].seq
+		})
+		drop := len(items) - waitAlertMax
+		for i := 0; i < drop; i++ {
+			delete(a.waiting, items[i].tag)
+			delete(a.waitMeta, items[i].tag)
+		}
+	}
+	if waitAlertMax > 0 && len(a.sent) > waitAlertMax {
+		type item struct {
+			tag string
+			at  time.Time
+		}
+		items := make([]item, 0, len(a.sent))
+		for tag, al := range a.sent {
+			items = append(items, item{tag: tag, at: al.at})
+		}
+		sort.Slice(items, func(i, j int) bool {
+			if !items[i].at.Equal(items[j].at) {
+				return items[i].at.Before(items[j].at)
+			}
+			return items[i].tag < items[j].tag
+		})
+		drop := len(items) - waitAlertMax
+		for i := 0; i < drop; i++ {
+			if al := a.sent[items[i].tag]; al != nil {
+				delete(a.tokens, al.token)
+			}
+			delete(a.sent, items[i].tag)
+		}
+	}
+}
+
+// begin notes that an agent started to wait, and names this wait.
+func (a *waitAlerts) begin(tag string) uint64 {
+	return a.beginFor(tag, 0, "", hostAccountID{})
+}
+
+// beginFor records that an agent started to wait along with its owning user,
+// optional terminal session, and canonical host account identity for cleanup.
+func (a *waitAlerts) beginFor(tag string, user int64, session string, acct hostAccountID) uint64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.waiting == nil {
+		a.waiting = map[string]uint64{}
+		a.waitMeta = map[string]waitAlertMeta{}
+		a.sent = map[string]*waitAlert{}
+		a.tokens = map[string]*waitAlert{}
+	}
+	now := time.Now()
 	a.seq++
 	a.waiting[tag] = a.seq
+	a.waitMeta[tag] = waitAlertMeta{user: user, session: session, acct: acct, at: now}
+	a.pruneLocked(now)
 	return a.seq
 }
 
@@ -254,7 +346,8 @@ func (a *waitAlerts) send(al *waitAlert, sendNote func() bool) bool {
 
 // keep records an alert sent (the lock held).
 func (a *waitAlerts) keep(al *waitAlert) bool {
-	al.at = time.Now()
+	now := time.Now()
+	al.at = now
 	if old := a.sent[al.tag]; old != nil {
 		delete(a.tokens, old.token)
 	}
@@ -262,6 +355,7 @@ func (a *waitAlerts) keep(al *waitAlert) bool {
 	if al.token != "" {
 		a.tokens[al.token] = al
 	}
+	a.pruneLocked(now)
 	return true
 }
 
@@ -281,6 +375,7 @@ func (a *waitAlerts) end(tag string) *waitAlert {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	delete(a.waiting, tag)
+	delete(a.waitMeta, tag)
 	al := a.sent[tag]
 	delete(a.sent, tag)
 	if al != nil {
@@ -299,8 +394,9 @@ func (a *waitAlerts) endSession(sessionID string) []*waitAlert {
 		}
 	}
 	for tag := range a.waiting {
-		if strings.HasPrefix(tag, waitTagPrefix(sessionID)) {
+		if a.waitMeta[tag].session == sessionID || strings.HasPrefix(tag, waitTagPrefix(sessionID)) {
 			delete(a.waiting, tag)
+			delete(a.waitMeta, tag)
 		}
 	}
 	a.mu.Unlock()
@@ -311,6 +407,57 @@ func (a *waitAlerts) endSession(sessionID string) []*waitAlert {
 		}
 	}
 	return out
+}
+
+// detachSession clears session ownership and quick-reply tokens from alerts of
+// sessionID while leaving the waits alive (used when a terminal session ends
+// on a host whose live corrald connection continues monitoring the agent).
+func (a *waitAlerts) detachSession(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for tag, meta := range a.waitMeta {
+		if meta.session == sessionID {
+			meta.session = ""
+			a.waitMeta[tag] = meta
+		}
+	}
+	for _, al := range a.sent {
+		if al.session == sessionID {
+			al.session = ""
+			if al.token != "" {
+				delete(a.tokens, al.token)
+				al.token = ""
+			}
+			al.keys = nil
+		}
+	}
+}
+
+// dropAccount removes session-less waits and sent alerts owned by (user, acct)
+// when the host's corrald connection disconnects or is removed.
+func (a *waitAlerts) dropAccount(user int64, acct hostAccountID) {
+	if user <= 0 || acct.fingerprint == "" {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for tag, meta := range a.waitMeta {
+		if meta.user == user && meta.acct == acct && meta.session == "" {
+			delete(a.waitMeta, tag)
+			delete(a.waiting, tag)
+		}
+	}
+	for tag, al := range a.sent {
+		if al.user == user && al.acct == acct && al.session == "" {
+			if al.token != "" {
+				delete(a.tokens, al.token)
+			}
+			delete(a.sent, tag)
+		}
+	}
 }
 
 // use takes a button's token, once: the alert it belongs to, if the token is
@@ -342,130 +489,47 @@ var (
 	waitScreenTimeout = 5 * time.Second
 )
 
-// onHerdrTransition alerts on "needs you" and on finishing work, and
-// replaces a "needs you" alert once the agent no longer waits.
+// onHerdrTransition feeds a terminal-session herdr status change into the
+// unified per-agent notification pipeline shared with corrald.
 func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.Transition) {
-	if s.notifier == nil {
+	if s.notifier == nil || sess == nil || h == nil || tr.Pane.ID == "" {
 		return
 	}
-	// Who it is, as the agents list names it — the pane's own name, else
-	// its workspace's — not the program's ("codex 已完成" said nothing of
-	// which, 11-14); the program's name where neither is given, and with
-	// the host under it.
-	agent, agentZh, where := agentAlertLabels(h.Name, tr.Workspace, tr.Pane.Label, tr.Pane.Agent)
-	tag := waitTagPrefix(sess.ID) + strings.ReplaceAll(tr.Pane.ID, ":", "-")
-	// The round this change began (see seenRounds): a "finished" that waits
-	// to know what was left running goes only if it is the round still.
-	var round int64
+	sock := s.herdrSocks.get(sess.ID)
+	acct := s.herdrSocks.accountOf(sess.ID)
+	if acct.fingerprint == "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		acct = s.hostAccountOf(ctx, sess.OwnerID, sess.HostID, h)
+		cancel()
+	}
+	var herdrRound int64
 	if rs := s.herdrSocks.roundsOf(sess.ID); rs != nil {
 		if x, ok := rs.current(tr.Pane.ID); ok {
-			round = x.n
+			herdrRound = x.n
 		}
 	}
-	still := func() bool {
-		rs := s.herdrSocks.roundsOf(sess.ID)
-		if rs == nil || round == 0 {
-			return true // (no rounds kept: as before, at once)
-		}
-		x, ok := rs.current(tr.Pane.ID)
-		return ok && x.n == round && x.status == herdr.StatusDone
-	}
-	// moved: the pane is in another round now.
-	moved := func() bool {
-		rs := s.herdrSocks.roundsOf(sess.ID)
-		if rs == nil || round == 0 {
-			return false
-		}
-		x, ok := rs.current(tr.Pane.ID)
-		return !ok || x.n != round
-	}
-	// Opened, the alert shows this agent on the agents page: its question's
-	// card whole, what it did; its terminal a tap away. (A terminal's own
-	// alerts, a bell, open its terminal: see onTerminalAlert.)
-	note := notify.Note{Body: where, BodyZh: where, URL: agentAddress(sess.ID, tr.Pane.ID), Tag: tag}
-	// Waiting no more: the alert on the devices is replaced, also while the
-	// session is looked at (that is often where it was answered).
-	if tr.From == herdr.StatusBlocked && tr.To != herdr.StatusBlocked {
-		if al := s.waitAlerts.end(tag); al != nil {
-			note.Replace, note.Quiet = true, true
-			note.Title, note.TitleZh = agent+" no longer waits for you", agentZh+" 不再等你了"
-			if tr.To != herdr.StatusDone {
-				s.replaceAlert(sess.OwnerID, al, note)
-				return
-			}
-			// (Finished, unless subagents it sent off are still out.)
-			go func() {
-				st := s.bgAwait(sess.ID, tr.Pane.ID, round)
-				if moved() {
-					// (Another round since, which tells of itself: this one's
-					// replacement would cover what it says. The alert stays
-					// till then.)
-					return
-				}
-				// (Not known in time: finished, as before there was any reading.)
-				if st != bgRunning && st != bgMoved && still() {
-					body, bodyZh := s.doneBody(sess, tr, round, where)
-					// (Looked at again after that read on the host: another round
-					// begun meanwhile tells of itself — review r2c-4.)
-					if moved() {
-						return
-					}
-					if still() {
-						note.Title, note.TitleZh = agent+" finished", agentZh+" 已完成"
-						note.Body, note.BodyZh = body, bodyZh
-					}
-				}
-				s.replaceAlert(sess.OwnerID, al, note)
-			}()
-			return
-		}
-	}
-	if tr.To == herdr.StatusBlocked {
-		s.notifyDedup.record(sess.OwnerID, sess.HostID, s.herdrSocks.get(sess.ID), tr.Pane.ID, tr.Pane.TerminalID, tr.Pane.StateSeq, tr.To)
-		wait := s.waitAlerts.begin(tag) // (also while looked at: a later alert must not be for this wait)
-		if !s.paneWatched(sess.ID, tr.Pane.ID) {
-			go s.alertWaiting(sess, tr, wait, note, agent, agentZh)
-		}
-		return
-	}
-	if s.paneWatched(sess.ID, tr.Pane.ID) {
-		return
-	}
-	if tr.To == herdr.StatusDone && tr.From == herdr.StatusWorking {
-		s.notifyDedup.record(sess.OwnerID, sess.HostID, s.herdrSocks.get(sess.ID), tr.Pane.ID, tr.Pane.TerminalID, tr.Pane.StateSeq, tr.To)
-		doneAt := time.Now().UnixMilli()
-		note.Title, note.TitleZh, note.Quiet = agent+" finished", agentZh+" 已完成", true
-		// Not while subagents it sent off are out (it works on once they
-		// are back); and only if, once that is known, it is done still, in
-		// the same round, with no one looking.
-		go func() {
-			// (Not known in time — a slow host — it goes, as before there was
-			// any reading: one too many over one never sent.)
-			if st := s.bgAwait(sess.ID, tr.Pane.ID, round); st == bgRunning || st == bgMoved {
-				return
-			}
-			if !still() || s.paneWatched(sess.ID, tr.Pane.ID) {
-				return
-			}
-			// (Its log not written for a while before: herdr telling
-			// "done" again, nothing done — doneQuiet. Not known: it goes.)
-			lctx, cancel := context.WithTimeout(context.Background(), seenRecheckWait)
-			wrote, known := s.paneLogWrote(lctx, sess, tr.Pane)
-			cancel()
-			if known && doneQuiet(wrote, doneAt) {
-				return
-			}
-			note.Body, note.BodyZh = s.doneBody(sess, tr, round, where)
-			// (The last look, after all that is read on the host: meanwhile at
-			// work again, waiting, or looked at — none goes. review r2a-8, r2b-4.)
-			if !still() || s.paneWatched(sess.ID, tr.Pane.ID) {
-				return
-			}
-			// (Heard, for one who asked for a sound when an agent finishes.)
-			note.Quiet = !s.chimeOnDone(sess.OwnerID)
-			s.sendNotification(context.Background(), sess.OwnerID, note)
-		}()
-	}
+	s.handleAgentTransition(agentTransitionInput{
+		source: notifySourceTerminal,
+		key: agentNotifyKey{
+			userID: sess.OwnerID,
+			acct:   acct,
+			socket: sock,
+			paneID: tr.Pane.ID,
+		},
+		hostID:     sess.HostID,
+		hostName:   h.Name,
+		workspace:  tr.Workspace,
+		paneLabel:  tr.Pane.Label,
+		paneAgent:  tr.Pane.Agent,
+		paneTitle:  tr.Pane.Title,
+		terminalID: tr.Pane.TerminalID,
+		stateSeq:   tr.Pane.StateSeq,
+		from:       tr.From,
+		to:         tr.To,
+		sess:       sess,
+		herdrTr:    tr,
+		herdrRound: herdrRound,
+	})
 }
 
 // doneBody: a finished alert's words — what the agent said last (its first
@@ -612,10 +676,21 @@ func (s *Server) replaceAlert(user int64, al *waitAlert, note notify.Note) {
 	s.waitAlerts.sendReplacement(al.tag, func() bool { return s.sendNotification(context.Background(), user, note) })
 }
 
-// endSessionAlerts replaces the "needs you" alerts of a session that ended.
+// endSessionAlerts replaces the "needs you" alerts of a session that ended,
+// unless a live corrald connection continues monitoring that host account.
 func (s *Server) endSessionAlerts(sess *term.Session) {
 	if s.notifier == nil {
 		return
+	}
+	if s.corrald != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		acct := s.hostAccountOf(ctx, sess.OwnerID, sess.HostID, nil)
+		cancel()
+		if s.corrald.IsAgentStatusEligible(sess.OwnerID, sess.HostID) ||
+			(acct.fingerprint != "" && acct.username != "" && s.corrald.HasEligibleAgentStatusForAccount(sess.OwnerID, acct.fingerprint, acct.username)) {
+			s.waitAlerts.detachSession(sess.ID)
+			return
+		}
 	}
 	for _, al := range s.waitAlerts.endSession(sess.ID) {
 		note := notify.Note{Title: sess.HostName + ": session ended", TitleZh: sess.HostName + "：会话已结束", URL: "/", Tag: al.tag, Quiet: true, Replace: true}
@@ -627,43 +702,6 @@ func (s *Server) endSessionAlerts(sess *term.Session) {
 // at it).
 func agentAddress(session, pane string) string {
 	return "/agents?s=" + url.QueryEscape(session) + "&pane=" + url.QueryEscape(pane)
-}
-
-// alertWaiting sends "needs you" with what the agent asks, read from its
-// screen. When the agent asks with a menu and all it shows with it fits in
-// the alert, the first and last choices become buttons, answering with a
-// single-use token while this wait lasts and the screen is unchanged.
-// Without the screen (herdr slow or gone) the alert goes as it is.
-func (s *Server) alertWaiting(sess *term.Session, tr herdr.Transition, wait uint64, note notify.Note, agent, agentZh string) {
-	note.Title, note.TitleZh = agent+" needs you", agentZh+" 在等你处理"
-	note.Distinct = true // (another wait than the last alert of this pane)
-	al := &waitAlert{tag: note.Tag, wait: wait, user: sess.OwnerID, session: sess.ID, pane: tr.Pane.ID}
-	if text, digest, ok := s.waitingScreen(sess, tr.Pane.ID); ok {
-		w := waitQuestion(text)
-		if w.question != "" {
-			note.Body += "\n" + w.question
-		}
-		if w.complete && len(w.menu) >= 2 {
-			first, last := w.menu[0], w.menu[len(w.menu)-1]
-			// A button shows its whole choice, or there is none.
-			if len([]rune(first.label)) <= waitLabelMax && len([]rune(last.label)) <= waitLabelMax {
-				al.digest, al.token, al.keys = digest, randomToken(), map[string]bool{}
-				for _, c := range []waitChoice{first, last} {
-					note.Actions = append(note.Actions, notify.Action{Action: c.key, Title: c.label})
-					al.keys[c.key] = true
-				}
-				note.Answer = al.token
-			}
-		}
-	} else if tr.Pane.Title != "" {
-		note.Body += "\n" + truncate(tr.Pane.Title, 120)
-	}
-	note.BodyZh = note.Body
-	// Looked at meanwhile (the screen was being read): no alert.
-	if s.paneWatched(sess.ID, tr.Pane.ID) || sess.State() != term.StateRunning {
-		return
-	}
-	s.waitAlerts.send(al, func() bool { return s.sendNotification(context.Background(), sess.OwnerID, note) })
 }
 
 // waitingScreen reads a waiting pane's screen, shortly after it started to

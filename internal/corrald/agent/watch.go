@@ -66,6 +66,7 @@ type watchSub struct {
 // reuse, in-place exec transitions (including agent-to-agent exec), and log
 // set changes on an existing agent PID.
 type procEntry struct {
+	ppid        int
 	start       string
 	comm        string
 	exe         string
@@ -206,14 +207,55 @@ func (w *Watcher) syncHerdrMonitoring(ctx context.Context) {
 	if w.herdrMon == nil {
 		return
 	}
+	type paneAgent struct {
+		pid int
+		ent procEntry
+	}
 	sockSet := make(map[string]struct{})
-	nextPaneLogs := make(map[string]string)
-	for _, ent := range w.ownedProcs {
+	byPane := make(map[string][]paneAgent)
+	for pid, ent := range w.ownedProcs {
 		if ent.herdrSocket != "" {
 			sockSet[ent.herdrSocket] = struct{}{}
-			if ent.isAgent() && ent.herdrPane != "" && ent.logPath != "" {
-				nextPaneLogs[ent.herdrSocket+"\x00"+ent.herdrPane] = ent.logPath
+			if ent.isAgent() && ent.herdrPane != "" {
+				pk := ent.herdrSocket + "\x00" + ent.herdrPane
+				byPane[pk] = append(byPane[pk], paneAgent{pid: pid, ent: ent})
 			}
+		}
+	}
+	nextPaneLogs := make(map[string]string, len(byPane))
+	for pk, agents := range byPane {
+		panePIDs := make(map[int]struct{}, len(agents))
+		for _, a := range agents {
+			panePIDs[a.pid] = struct{}{}
+		}
+		var topLevel []paneAgent
+		for _, a := range agents {
+			if !w.hasAncestorInSet(a.pid, a.ent.ppid, panePIDs) {
+				topLevel = append(topLevel, a)
+			}
+		}
+		candidates := topLevel
+		if len(candidates) == 0 {
+			candidates = agents
+		}
+		sort.Slice(candidates, func(i, j int) bool {
+			ai, aj := candidates[i], candidates[j]
+			hasI, hasJ := ai.ent.logPath != "", aj.ent.logPath != ""
+			if hasI != hasJ {
+				return hasI
+			}
+			si, erri := strconv.ParseUint(ai.ent.start, 10, 64)
+			sj, errj := strconv.ParseUint(aj.ent.start, 10, 64)
+			if erri == nil && errj == nil && si != sj {
+				return si < sj
+			}
+			if ai.ent.start != aj.ent.start {
+				return ai.ent.start < aj.ent.start
+			}
+			return ai.pid < aj.pid
+		})
+		if candidates[0].ent.logPath != "" {
+			nextPaneLogs[pk] = candidates[0].ent.logPath
 		}
 	}
 	procSocks := make([]string, 0, len(sockSet))
@@ -233,6 +275,30 @@ func (w *Watcher) syncHerdrMonitoring(ctx context.Context) {
 		allSocks = mergeUniqueStrings(allSocks, w.val.KnownHerdrSockets())
 	}
 	w.herdrMon.sync(ctx, allSocks)
+}
+
+// hasAncestorInSet reports whether pid has any ancestor process (walking ppid
+// through w.ownedProcs, catching both direct and shell-wrapped child agents)
+// that is present in targets.
+func (w *Watcher) hasAncestorInSet(pid, ppid int, targets map[int]struct{}) bool {
+	cur := ppid
+	seen := make(map[int]struct{}, 8)
+	seen[pid] = struct{}{}
+	for depth := 0; depth < 32 && cur > 1; depth++ {
+		if _, loop := seen[cur]; loop {
+			return false
+		}
+		seen[cur] = struct{}{}
+		if _, hit := targets[cur]; hit {
+			return true
+		}
+		parent, ok := w.ownedProcs[cur]
+		if !ok || parent.ppid <= 1 || parent.ppid == cur {
+			return false
+		}
+		cur = parent.ppid
+	}
+	return false
 }
 
 // WatchStatus summarizes the current watcher state for agent.watch responses
@@ -952,6 +1018,9 @@ func (w *Watcher) pollProcesses() (added, removed []int) {
 		}
 
 		if !startChanged && !execChanged {
+			if ppid, err := strconv.Atoi(st.ppid); err == nil {
+				prev.ppid = ppid
+			}
 			if prev.isAgent() {
 				logSig, logPath := w.agentLogInfo(name, pidDir, prev.agentKind)
 				if logSig != prev.logSig {
@@ -1129,7 +1198,9 @@ func (w *Watcher) inspectOwnedPID(pid string) (procEntry, bool) {
 		}
 	}
 
+	ppid, _ := strconv.Atoi(st.ppid)
 	return procEntry{
+		ppid:        ppid,
 		start:       st.start,
 		comm:        comm,
 		exe:         exe,

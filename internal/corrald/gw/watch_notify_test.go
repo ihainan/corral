@@ -60,6 +60,9 @@ func TestWatchBackgroundNotifyDemandAndAgentStatusDelivery(t *testing.T) {
 		if len(got.refs) != 1 || got.refs[0].HostID != hid || got.refs[0].UserID != uid {
 			t.Fatalf("unexpected refs: %+v", got.refs)
 		}
+		if got.refs[0].Fingerprint == "" || got.refs[0].SSHUser == "" {
+			t.Fatalf("expected canonical account identity on HostUserRef, got %+v", got.refs[0])
+		}
 		if got.ev.PaneID != "w1:p1" || got.ev.To != "done" || got.ev.From != "working" {
 			t.Fatalf("unexpected event: %+v", got.ev)
 		}
@@ -83,6 +86,9 @@ func TestWatchBackgroundNotifyDemandAndAgentStatusDelivery(t *testing.T) {
 	case refs := <-discCh:
 		if len(refs) != 1 || refs[0].HostID != hid || refs[0].UserID != uid {
 			t.Fatalf("unexpected disconnect refs: %+v", refs)
+		}
+		if refs[0].Fingerprint == "" || refs[0].SSHUser == "" {
+			t.Fatalf("expected canonical account identity on disconnect HostUserRef, got %+v", refs[0])
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for OnHostDisconnected")

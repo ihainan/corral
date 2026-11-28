@@ -4,7 +4,9 @@ package agent
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -350,5 +352,108 @@ func TestHerdrStatusMonitorEmitsBlockedDoneAndGone(t *testing.T) {
 	st := watcher.Unsubscribe(sub)
 	if st.Watching {
 		t.Fatalf("expected watcher stopped after unsubscribe, got %+v", st)
+	}
+}
+
+// Item #7: when multiple agent processes share HERDR_SOCKET_PATH/HERDR_PANE_ID
+// (e.g. a parent Claude process plus direct or shell-wrapped child subagents),
+// syncHerdrMonitoring must deterministically map the pane to the top-level
+// agent process rather than iterating a map arbitrarily.
+func TestSyncHerdrMonitoringPicksTopLevelAgentDeterministically(t *testing.T) {
+	home := t.TempDir()
+	procRoot := t.TempDir()
+	uid := uint32(os.Geteuid())
+
+	clDir := filepath.Join(home, ".claude")
+	projDir := filepath.Join(clDir, "projects", "-work")
+	if err := os.MkdirAll(filepath.Join(clDir, "sessions"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	sock := filepath.Join(t.TempDir(), "herdr.sock")
+
+	writeProc := func(pid, ppid int, start, comm, sid string) string {
+		pidStr := fmt.Sprintf("%d", pid)
+		pidDir := filepath.Join(procRoot, pidStr)
+		if err := os.MkdirAll(pidDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		statLine := fmt.Sprintf("%d (%s) S %d %d %d 0 %d 0 0 0 0 0 0 0 0 0 0 0 1 0 %s 0 0\n",
+			pid, comm, ppid, pid, pid, pid, start)
+		if err := os.WriteFile(filepath.Join(pidDir, "stat"), []byte(statLine), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pidDir, "comm"), []byte(comm+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pidDir, "cmdline"), []byte(comm+"\x00"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		envData := strings.Join([]string{
+			"HERDR_SOCKET_PATH=" + sock,
+			"HERDR_PANE_ID=w1:p1",
+			"CLAUDE_CONFIG_DIR=" + clDir,
+		}, "\x00") + "\x00"
+		if err := os.WriteFile(filepath.Join(pidDir, "environ"), []byte(envData), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if sid == "" {
+			return ""
+		}
+		lp := filepath.Join(projDir, sid+".jsonl")
+		if err := os.WriteFile(lp, []byte(`{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sessJSON := fmt.Sprintf(`{"sessionId":%q,"cwd":"/work","procStart":%s}`, sid, start)
+		if err := os.WriteFile(filepath.Join(clDir, "sessions", pidStr+".json"), []byte(sessJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return lp
+	}
+
+	// Intentionally give the parent a HIGHER PID (5000) than both child agents
+	// (2000 direct child, 1500 shell-wrapped child via bash 3000) so simple
+	// lowest-PID tie-breaking would pick the wrong process.
+	parentLog := writeProc(5000, 1, "1000", "claude", "aaaaaaaa-1111-2222-3333-444444444444")
+	_ = writeProc(2000, 5000, "1050", "claude", "bbbbbbbb-1111-2222-3333-444444444444")
+	_ = writeProc(3000, 5000, "1055", "bash", "")
+	_ = writeProc(1500, 3000, "1060", "claude", "cccccccc-1111-2222-3333-444444444444")
+
+	val := NewPathValidator(home, uid, procRoot)
+	loc, err := NewLocator(LocatorOptions{Home: home, UID: &uid, ProcRoot: procRoot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	herdrExec := NewHerdrExecutor(uid, loc.rd, val)
+	w := NewWatcher(WatchWatcherOptions{
+		Locator:   loc,
+		Validator: val,
+		Herdr:     herdrExec,
+		Emit:      func(eventName string, data any) (proto.Event, error) { return proto.Event{Event: eventName}, nil },
+	})
+	defer w.herdrMon.stopAll()
+
+	w.seedProcesses()
+	// Run syncHerdrMonitoring repeatedly to catch any non-deterministic map iteration.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for i := 0; i < 50; i++ {
+		w.syncHerdrMonitoring(ctx)
+		if got := w.lookupHerdrPaneLog(sock, "w1:p1"); got != parentLog {
+			t.Fatalf("iteration %d: expected top-level parent log %q, got %q", i, parentLog, got)
+		}
+	}
+
+	// If the top-level parent temporarily has no logPath yet, a child subagent's
+	// logPath must NOT hijack the pane.
+	ent := w.ownedProcs[5000]
+	ent.logPath = ""
+	w.ownedProcs[5000] = ent
+	w.syncHerdrMonitoring(ctx)
+	if got := w.lookupHerdrPaneLog(sock, "w1:p1"); got != "" {
+		t.Fatalf("child subagent log %q must not replace top-level parent with empty logPath", got)
 	}
 }

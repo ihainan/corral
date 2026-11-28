@@ -120,15 +120,14 @@ type Server struct {
 	stopMu  sync.Mutex
 	stopCtx context.Context // the stop's deadline, once it began (see BeginShutdown)
 
-	restores       restorer // sessions open before the restart, being opened again (restore.go)
-	perf           *perf.Tracker
-	perfDaily      *corraldPerfDaily
-	corrald        *gw.Manager
-	corraldHints   corraldHintTracker
-	corraldWaiting corraldWaitingTracker
-	notifyDedup    agentNotifyDedup
-	onNotifySend   func(userID int64, note notify.Note) // test hook, nil in production
-	events         *eventHub
+	restores     restorer // sessions open before the restart, being opened again (restore.go)
+	perf         *perf.Tracker
+	perfDaily    *corraldPerfDaily
+	corrald      *gw.Manager
+	corraldHints corraldHintTracker
+	agentNotify  agentNotifyPipeline
+	onNotifySend func(userID int64, note notify.Note) // test hook, nil in production
+	events       *eventHub
 }
 
 type liveSocket struct {
