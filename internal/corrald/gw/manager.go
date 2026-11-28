@@ -251,7 +251,12 @@ func (o *sshOwnership) releaseIfOwned() {
 }
 
 type sharedConn struct {
-	key           accountKey
+	key accountKey
+	// eventMu serializes daemon event delivery, connection-loss notification resets,
+	// and post-(re)connect pane snapshots on this shared connection so only one
+	// client's events are delivered at a time (lock order: eventMu -> mu).
+	eventMu sync.Mutex
+
 	mu            sync.Mutex
 	client        *Client
 	pendingClient *Client
@@ -1156,7 +1161,6 @@ func (m *Manager) Pause(ctx context.Context, userID, hostID int64, corralUser st
 			UserID:      userID,
 			Fingerprint: sc.key.Fingerprint,
 			SSHUser:     sc.key.Username,
-			Permanent:   true,
 		}})
 
 		remaining := -1
@@ -1194,7 +1198,6 @@ func (m *Manager) Pause(ctx context.Context, userID, hostID int64, corralUser st
 			UserID:      userID,
 			Fingerprint: fp,
 			SSHUser:     sshUser,
-			Permanent:   true,
 		}})
 	}
 	m.notifyCoverageChanged([]int64{hostID})
@@ -3633,21 +3636,34 @@ func (m *Manager) attachAndHello(
 		return ErrAdminDisabled
 	}
 
-	// Subscribe to events via daemon.resume. Mark client as pendingClient before
-	// Resume so any events replayed or emitted immediately after Resume pass
-	// eligibility checks before sc.client is promoted.
+	// Subscribe to events via daemon.resume. Register client as pendingClient
+	// before Resume so any events from a previous client are immediately dropped
+	// and any prior alerts on this account are cleared before Resume subscribes.
 	sc.mu.Lock()
 	prevEpoch, prevSeq := sc.epoch, sc.lastSeq
 	sc.pendingClient = client
 	sc.pendingHello = hello
+	lostRefs := sc.hostRefsSnapshotLocked(true)
 	sc.mu.Unlock()
+	if len(lostRefs) > 0 {
+		sc.eventMu.Lock()
+		m.notifyHostDisconnected(lostRefs)
+		sc.eventMu.Unlock()
+	}
 	defer func() {
+		var failedRefs []HostUserRef
 		sc.mu.Lock()
 		if sc.pendingClient == client {
 			sc.pendingClient = nil
 			sc.pendingHello = nil
+			failedRefs = sc.hostRefsSnapshotLocked(true)
 		}
 		sc.mu.Unlock()
+		if len(failedRefs) > 0 {
+			sc.eventMu.Lock()
+			m.notifyHostDisconnected(failedRefs)
+			sc.eventMu.Unlock()
+		}
 	}()
 	if prevEpoch != "" && prevEpoch == hello.Epoch {
 		if _, rerr := client.Resume(ctx, prevEpoch, prevSeq); rerr != nil {
@@ -3811,8 +3827,15 @@ func (m *Manager) attachAndHello(
 }
 
 func (m *Manager) handleDaemonEvent(sc *sharedConn, src *Client, ev proto.Event) {
+	sc.eventMu.Lock()
+	defer sc.eventMu.Unlock()
+
 	sc.mu.Lock()
-	if src != nil && (src.Closed() || (sc.client != src && sc.pendingClient != src)) {
+	active := sc.client
+	if sc.pendingClient != nil {
+		active = sc.pendingClient
+	}
+	if src != nil && (src.Closed() || active != src) {
 		sc.mu.Unlock()
 		return
 	}
@@ -3961,20 +3984,34 @@ func (m *Manager) reconnectSharedConn(ctx context.Context, sc *sharedConn, overr
 		hello = h
 	}
 
-	// Register newClient as pendingClient BEFORE Resume so any replayed or live
-	// events arriving on newClient between Resume and sc.client = newClient pass
-	// eligibility checks (while events from an old, closed client do not).
+	// Register newClient as pendingClient BEFORE Resume: once pendingClient is
+	// registered, events from the old client are immediately dropped regardless
+	// of seq, and we serialize behind any in-flight old-client event to clear
+	// and silently replace all prior corrald alerts before Resume begins.
 	sc.mu.Lock()
 	sc.pendingClient = newClient
 	sc.pendingHello = hello
+	lostRefs := sc.hostRefsSnapshotLocked(true)
 	sc.mu.Unlock()
+	if len(lostRefs) > 0 {
+		sc.eventMu.Lock()
+		m.notifyHostDisconnected(lostRefs)
+		sc.eventMu.Unlock()
+	}
 	defer func() {
+		var failedRefs []HostUserRef
 		sc.mu.Lock()
 		if sc.pendingClient == newClient {
 			sc.pendingClient = nil
 			sc.pendingHello = nil
+			failedRefs = sc.hostRefsSnapshotLocked(true)
 		}
 		sc.mu.Unlock()
+		if len(failedRefs) > 0 {
+			sc.eventMu.Lock()
+			m.notifyHostDisconnected(failedRefs)
+			sc.eventMu.Unlock()
+		}
 	}()
 
 	// Replay missed events if epoch matches, otherwise signal resync.
@@ -4116,7 +4153,7 @@ func (m *Manager) reconnectSharedConn(ctx context.Context, sc *sharedConn, overr
 		oldRelease()
 	}
 	if newWatchHasSnap {
-		m.emitAgentStatusSnapshot(m.connHostRefs(sc), newWatchPanes)
+		m.emitAgentStatusSnapshotForClient(sc, newClient, newWatchPanes)
 	}
 
 	go func() {
@@ -4138,18 +4175,34 @@ func (m *Manager) monitorConn(sc *sharedConn, client *Client) {
 		case <-sc.stopCh:
 			return
 		case <-client.Done():
-			var isCurrent, intentional bool
+			var isCurrent, intentional, hasPending bool
 			m.mutateWatchState(sc, nil, func() {
 				isCurrent = sc.client == client
+				hasPending = sc.pendingClient != nil && sc.pendingClient != client
 				intentional = sc.intentionalClose || sc.updating || sc.reconnecting
 				if sc.watchClient == client {
 					sc.clearWatchStateLocked()
 				}
 			})
+			// Any loss of the active connection (including during hot update or
+			// StateLost/reconnecting, unless a replacement pendingClient has
+			// already taken over) immediately replaces and drops corrald alerts.
+			if isCurrent && !hasPending {
+				sc.eventMu.Lock()
+				sc.mu.Lock()
+				var lostRefs []HostUserRef
+				if sc.client == client && (sc.pendingClient == nil || sc.pendingClient == client) {
+					lostRefs = sc.hostRefsSnapshotLocked(true)
+				}
+				sc.mu.Unlock()
+				if len(lostRefs) > 0 {
+					m.notifyHostDisconnected(lostRefs)
+				}
+				sc.eventMu.Unlock()
+			}
 			if !isCurrent || intentional {
 				return
 			}
-			m.notifyHostDisconnected(m.connHostRefs(sc))
 			m.handleUnexpectedDisconnect(sc)
 			return
 		case <-ticker.C:
@@ -5344,7 +5397,6 @@ func (m *Manager) detachHost(hostID int64) {
 					UserID:      r.OwnerID,
 					Fingerprint: sc.key.Fingerprint,
 					SSHUser:     sc.key.Username,
-					Permanent:   true,
 				}
 			}
 			delete(sc.hostRefs, hostID)
@@ -5381,7 +5433,6 @@ func (m *Manager) detachHostFromKey(hostID int64, wantKey accountKey) {
 					UserID:      r.OwnerID,
 					Fingerprint: sc.key.Fingerprint,
 					SSHUser:     sc.key.Username,
-					Permanent:   true,
 				}
 			}
 			delete(sc.hostRefs, hostID)
@@ -5408,14 +5459,7 @@ func (m *Manager) closeSharedConn(sc *sharedConn, removeFromMap bool) {
 	m.mutateWatchState(sc, nil, func() {
 		sc.intentionalClose = true
 		sc.clearWatchStateLocked()
-		for _, r := range sc.hostRefs {
-			refs = append(refs, HostUserRef{
-				HostID:      r.HostID,
-				UserID:      r.OwnerID,
-				Fingerprint: sc.key.Fingerprint,
-				SSHUser:     sc.key.Username,
-			})
-		}
+		refs = sc.hostRefsSnapshotLocked(true)
 		client = sc.client
 		sc.client = nil
 		pending = sc.pendingClient
@@ -5444,7 +5488,9 @@ func (m *Manager) closeSharedConn(sc *sharedConn, removeFromMap bool) {
 		m.mu.Unlock()
 	}
 	if len(refs) > 0 {
+		sc.eventMu.Lock()
 		m.notifyHostDisconnected(refs)
+		sc.eventMu.Unlock()
 	}
 }
 

@@ -29,14 +29,16 @@ type watchRegistration struct {
 
 // HostUserRef identifies one (hostID, userID) attachment on a shared corrald connection,
 // together with the canonical remote account identity (SSH host-key fingerprint + login user).
-// Permanent is true when the host was explicitly detached, removed, or paused (as opposed to
-// a transient connection drop that may reconnect).
+// ConnectionLost is true when the shared connection itself dropped, closed, or switched
+// clients (including hot updates and reconnects), so the notifier must clear and replace
+// alerts for the account unconditionally rather than checking whether a new pending client
+// is already live.
 type HostUserRef struct {
-	HostID      int64
-	UserID      int64
-	Fingerprint string
-	SSHUser     string
-	Permanent   bool
+	HostID         int64
+	UserID         int64
+	Fingerprint    string
+	SSHUser        string
+	ConnectionLost bool
 }
 
 // SetWatchCallbacks registers callbacks invoked when corrald pushes an
@@ -146,14 +148,20 @@ func (m *Manager) IsAgentStatusEligible(userID, hostID int64) bool {
 	}
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
-	activeLive := sc.client != nil && !sc.client.Closed()
-	pendingLive := sc.pendingClient != nil && !sc.pendingClient.Closed()
-	if !activeLive && !pendingLive {
-		return false
-	}
-	hello := sc.hello
-	if !activeLive && sc.pendingHello != nil {
+	var active *Client
+	var hello *proto.HelloResult
+	if sc.pendingClient != nil {
+		active = sc.pendingClient
 		hello = sc.pendingHello
+		if hello == nil {
+			hello = sc.hello
+		}
+	} else {
+		active = sc.client
+		hello = sc.hello
+	}
+	if active == nil || active.Closed() {
+		return false
 	}
 	if hello != nil {
 		if consented, hasConsented := parseManifestJSON(ch.ManifestJSON); hasConsented {
@@ -179,9 +187,11 @@ func (m *Manager) HasEligibleAgentStatusForAccount(userID int64, fingerprint, ss
 		return false
 	}
 	sc.mu.Lock()
-	activeLive := sc.client != nil && !sc.client.Closed()
-	pendingLive := sc.pendingClient != nil && !sc.pendingClient.Closed()
-	if !activeLive && !pendingLive {
+	active := sc.client
+	if sc.pendingClient != nil {
+		active = sc.pendingClient
+	}
+	if active == nil || active.Closed() {
 		sc.mu.Unlock()
 		return false
 	}
@@ -469,6 +479,31 @@ func (m *Manager) emitAgentStatusSnapshot(refs []HostUserRef, panes []proto.Agen
 	}
 }
 
+// emitAgentStatusSnapshotForClient serializes the one-time post-(re)connect
+// pane report behind sc.eventMu and only delivers it if src is still the sole
+// active client on sc.
+func (m *Manager) emitAgentStatusSnapshotForClient(sc *sharedConn, src *Client, panes []proto.AgentStatusPane) {
+	if sc == nil || src == nil {
+		return
+	}
+	sc.eventMu.Lock()
+	defer sc.eventMu.Unlock()
+
+	sc.mu.Lock()
+	active := sc.client
+	if sc.pendingClient != nil {
+		active = sc.pendingClient
+	}
+	if src.Closed() || active != src {
+		sc.mu.Unlock()
+		return
+	}
+	refs := sc.hostRefsSnapshotLocked(false)
+	sc.mu.Unlock()
+
+	m.emitAgentStatusSnapshot(refs, panes)
+}
+
 func (m *Manager) notifyHostDisconnected(refs []HostUserRef) {
 	if len(refs) == 0 {
 		return
@@ -481,22 +516,31 @@ func (m *Manager) notifyHostDisconnected(refs []HostUserRef) {
 	}
 }
 
+func (sc *sharedConn) hostRefsSnapshotLocked(connLost bool) []HostUserRef {
+	if len(sc.hostRefs) == 0 {
+		return nil
+	}
+	refs := make([]HostUserRef, 0, len(sc.hostRefs))
+	for _, r := range sc.hostRefs {
+		refs = append(refs, HostUserRef{
+			HostID:         r.HostID,
+			UserID:         r.OwnerID,
+			Fingerprint:    sc.key.Fingerprint,
+			SSHUser:        sc.key.Username,
+			ConnectionLost: connLost,
+		})
+	}
+	sort.Slice(refs, func(i, j int) bool { return refs[i].HostID < refs[j].HostID })
+	return refs
+}
+
 func (m *Manager) connHostRefs(sc *sharedConn) []HostUserRef {
 	if sc == nil {
 		return nil
 	}
 	sc.mu.Lock()
-	refs := make([]HostUserRef, 0, len(sc.hostRefs))
-	for _, r := range sc.hostRefs {
-		refs = append(refs, HostUserRef{
-			HostID:      r.HostID,
-			UserID:      r.OwnerID,
-			Fingerprint: sc.key.Fingerprint,
-			SSHUser:     sc.key.Username,
-		})
-	}
+	refs := sc.hostRefsSnapshotLocked(false)
 	sc.mu.Unlock()
-	sort.Slice(refs, func(i, j int) bool { return refs[i].HostID < refs[j].HostID })
 	return refs
 }
 
@@ -820,8 +864,8 @@ func (m *Manager) reconcileWatchOnce(sc *sharedConn) {
 				sc.capDegraded["watch"] = true
 			}
 		})
-		if err == nil && res != nil && res.Watching && res.HerdrSnapshot {
-			m.emitAgentStatusSnapshot(m.connHostRefs(sc), res.HerdrPanes)
+		if !remoteActive && err == nil && res != nil && res.Watching && res.HerdrSnapshot {
+			m.emitAgentStatusSnapshotForClient(sc, curClient, res.HerdrPanes)
 		}
 		return
 	}

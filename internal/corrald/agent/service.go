@@ -340,6 +340,7 @@ func (s *Service) handleWatch(ctx context.Context, c *daemon.Conn, raw json.RawM
 
 	// Maintain at most one disconnect-watcher goroutine per connection; it
 	// exits immediately when unwatch/stop is called or when the connection closes.
+	firstWatch := !cs.active
 	if !cs.active {
 		stopCh := make(chan struct{})
 		cs.active = true
@@ -353,7 +354,11 @@ func (s *Service) handleWatch(ctx context.Context, c *daemon.Conn, raw json.RawM
 		}(c, stopCh)
 	}
 
-	panes, hasSnap := s.watcher.SnapshotHerdrPanes(ctx)
+	var panes []proto.AgentStatusPane
+	var hasSnap bool
+	if firstWatch {
+		panes, hasSnap = s.watcher.SnapshotHerdrPanes(ctx)
+	}
 	return proto.AgentWatchResult{
 		Watching:      st.Watching,
 		Mode:          st.Mode,

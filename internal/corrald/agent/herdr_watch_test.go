@@ -804,3 +804,148 @@ func TestHerdrStatusMonitorAbortedBlockedRecheckAllowsSubsequentBlocked(t *testi
 		t.Fatal("timed out waiting for second blocked event (75 ms after aborted first blocked)")
 	}
 }
+
+// p2c fix5 #4: closing ONLY the events.subscribe stream while the herdr server
+// is still alive (session.snapshot succeeds) must NOT emit "gone" or clear prev;
+// it must reconnect the stream, re-snapshot, and diff against prev.
+func TestHerdrStatusMonitorClosedEventStreamReconnectsWithoutGone(t *testing.T) {
+	home := t.TempDir()
+	procRoot := t.TempDir()
+	uid := uint32(os.Geteuid())
+
+	fh := startFakeLocalHerdr(t, herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "corral"}},
+		Panes: []herdrPane{{
+			ID:          "w1:p1",
+			WorkspaceID: "w1",
+			AgentStatus: "blocked",
+			Agent:       "claude",
+			Label:       "stream-drop",
+			TerminalID:  "t-stream",
+			StateSeq:    2,
+		}},
+	})
+
+	val := NewPathValidator(home, uid, procRoot)
+	val.UpdateHerdrSockets("watch", []string{fh.sockPath})
+	rd := newCapReader(procRoot)
+	herdrExec := NewHerdrExecutor(uid, rd, val)
+
+	statusCh := make(chan proto.AgentStatusEventData, 16)
+	mon := newHerdrStatusMonitor(herdrExec, rd, func(eventName string, data any) (proto.Event, error) {
+		if eventName == proto.EventAgentStatus {
+			if ev, ok := data.(proto.AgentStatusEventData); ok {
+				statusCh <- ev
+			}
+		}
+		return proto.Event{Event: eventName}, nil
+	}, nil, nil, 10*time.Millisecond, 15*time.Millisecond)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		mon.stopAll()
+	}()
+
+	mon.sync(ctx, []string{fh.sockPath})
+	fh.waitSubscriber(t, 3*time.Second)
+
+	// Close ONLY the events.subscribe connection(s) while keeping the listener
+	// and session.snapshot RPC fully alive.
+	fh.mu.Lock()
+	for _, c := range fh.subConn {
+		_ = c.Close()
+	}
+	fh.subConn = nil
+	fh.mu.Unlock()
+
+	// Wait for the monitor to re-subscribe events.subscribe.
+	fh.waitSubscriber(t, 3*time.Second)
+
+	// No "gone" (or any spurious event) may have been emitted across the stream drop.
+	select {
+	case ev := <-statusCh:
+		t.Fatalf("closing only events.subscribe must NOT emit gone or spurious events, got %+v", ev)
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	// Verify prev was preserved across stream reconnect: transitioning blocked -> working
+	// must report From="blocked", To="working".
+	fh.update(herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "corral"}},
+		Panes: []herdrPane{{
+			ID:          "w1:p1",
+			WorkspaceID: "w1",
+			AgentStatus: "working",
+			Agent:       "claude",
+			Label:       "stream-drop",
+			TerminalID:  "t-stream",
+			StateSeq:    3,
+		}},
+	}, "")
+
+	select {
+	case ev := <-statusCh:
+		if ev.PaneID != "w1:p1" || ev.From != "blocked" || ev.To != "working" {
+			t.Fatalf("expected blocked->working after stream reconnect, got %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for blocked->working after events.subscribe reconnect")
+	}
+}
+
+// p2c fix5 #2: snapshotPanes reports full metadata + screen text for currently
+// blocked panes (so the gateway can re-announce them quietly) and simply skips
+// any socket whose snapshot fails.
+func TestHerdrStatusMonitorSnapshotPanesReadsBlockedScreenAndSkipsFailingSocket(t *testing.T) {
+	home := t.TempDir()
+	procRoot := t.TempDir()
+	uid := uint32(os.Geteuid())
+
+	fh := startFakeLocalHerdr(t, herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "corral"}},
+		Panes: []herdrPane{{
+			ID:          "w1:p1",
+			WorkspaceID: "w1",
+			AgentStatus: "blocked",
+			Agent:       "claude",
+			Label:       "reannounce-me",
+			Title:       "Approve command",
+			TerminalID:  "t-snap",
+			StateSeq:    7,
+		}},
+	})
+	fh.mu.Lock()
+	fh.screen = "──────────\n Allow rm -rf build?\n ❯ 1. Yes\n   2. No"
+	fh.mu.Unlock()
+
+	missingSock := filepath.Join(t.TempDir(), "missing.sock")
+	val := NewPathValidator(home, uid, procRoot)
+	val.UpdateHerdrSockets("watch", []string{fh.sockPath, missingSock})
+	rd := newCapReader(procRoot)
+	herdrExec := NewHerdrExecutor(uid, rd, val)
+
+	mon := newHerdrStatusMonitor(herdrExec, rd, func(eventName string, data any) (proto.Event, error) {
+		return proto.Event{Event: eventName}, nil
+	}, nil, nil, 10*time.Millisecond, 50*time.Millisecond)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		mon.stopAll()
+	}()
+
+	mon.sync(ctx, []string{fh.sockPath, missingSock})
+	fh.waitSubscriber(t, 3*time.Second)
+
+	panes := mon.snapshotPanes(ctx)
+	if len(panes) != 1 {
+		t.Fatalf("expected 1 pane from live socket (skipping failing socket), got %+v", panes)
+	}
+	p := panes[0]
+	if p.Socket != fh.sockPath || p.PaneID != "w1:p1" || p.Status != "blocked" ||
+		p.Workspace != "corral" || p.Agent != "claude" || p.Label != "reannounce-me" ||
+		p.TerminalID != "t-snap" || p.StateSeq != 7 || !strings.Contains(p.ScreenText, "Allow rm -rf build?") {
+		t.Fatalf("snapshotPanes missing metadata or screen read: %+v", p)
+	}
+}

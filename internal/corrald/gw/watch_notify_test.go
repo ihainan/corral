@@ -265,3 +265,206 @@ func TestWatchReconnectEventRightAfterResumeIsEligible(t *testing.T) {
 		return sc.client != nil && sc.client != oldClient && !sc.client.Closed() && sc.pendingClient == nil
 	})
 }
+
+// p2c fix5 #3: once pendingClient is registered on a connection switch, events
+// from the STILL-OPEN old client must be dropped regardless of their seq, and
+// event delivery on the sharedConn must be strictly serialized (only one
+// client's events delivered at a time).
+func TestWatchConnectionSwitchDropsOldClientEventsEvenWithHigherSeqAndSerializes(t *testing.T) {
+	d := startFakeWatchDaemon(t, "ep-switch-serial")
+	mgr, _, uid, hid, _, _ := setupWatchManagerHarness(t, d, 100*time.Millisecond, time.Hour)
+
+	var inCallback atomic.Int32
+	var maxConcurrent atomic.Int32
+	callbackBlock := make(chan struct{})
+	callbackEntered := make(chan string, 8)
+	statusCh := make(chan proto.AgentStatusEventData, 16)
+	discCh := make(chan []HostUserRef, 8)
+
+	mgr.SetAgentStatusCallbacks(
+		func(refs []HostUserRef, ev proto.AgentStatusEventData) {
+			cur := inCallback.Add(1)
+			for {
+				prev := maxConcurrent.Load()
+				if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inCallback.Add(-1)
+			callbackEntered <- ev.PaneID
+			if ev.PaneID == "w1:serialize" {
+				<-callbackBlock
+			}
+			statusCh <- ev
+		},
+		func(refs []HostUserRef) {
+			discCh <- refs
+		},
+		func(userID, hostID int64) bool {
+			return userID == uid && hostID == hid
+		},
+	)
+
+	mgr.ReconcileWatchForUser(uid)
+	select {
+	case <-d.watchCallCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial agent.watch")
+	}
+	waitCond(t, 2*time.Second, "initial watch active", func() bool {
+		return mgr.WatchSubscribedForHost(hid) && mgr.IsAgentStatusEligible(uid, hid)
+	})
+
+	mgr.mu.Lock()
+	sc := mgr.conns[mgr.hostConn[hid]]
+	mgr.mu.Unlock()
+	sc.mu.Lock()
+	oldClient := sc.client
+	sc.mu.Unlock()
+
+	healthGate := make(chan struct{})
+	resumeSentCh := make(chan struct{}, 1)
+	d.mu.Lock()
+	d.healthBlockOnCall = d.healthCalls + 1
+	d.healthBlockCh = healthGate
+	d.onResumeReply = func(callNum int, c net.Conn) {
+		if callNum != 2 {
+			return
+		}
+		raw, _ := json.Marshal(proto.AgentStatusEventData{
+			Socket:     "/tmp/herdr.sock",
+			PaneID:     "w1:new",
+			TerminalID: "tid-new",
+			StateSeq:   4,
+			From:       "working",
+			To:         "blocked",
+		})
+		_ = proto.WriteJSON(c, proto.Event{
+			Event: proto.EventAgentStatus,
+			Epoch: "ep-switch-serial",
+			Seq:   4,
+			Data:  raw,
+		})
+		select {
+		case resumeSentCh <- struct{}{}:
+		default:
+		}
+	}
+	d.mu.Unlock()
+
+	// Trigger hot-update reconnect via EventDaemonReconnect while oldClient is STILL OPEN!
+	d.emitEvent(proto.EventDaemonReconnect, proto.ReconnectEventData{Reason: "handoff", NewRelease: 2000})
+
+	// Before Resume runs on newClient, reconnectSharedConn must fire OnHostDisconnected
+	// with ConnectionLost=true to immediately clear prior alerts on the account.
+	select {
+	case refs := <-discCh:
+		if len(refs) != 1 || !refs[0].ConnectionLost {
+			close(healthGate)
+			t.Fatalf("expected ConnectionLost=true disconnect notification on handoff switch, got %+v", refs)
+		}
+	case <-time.After(3 * time.Second):
+		close(healthGate)
+		t.Fatal("timed out waiting for ConnectionLost disconnect callback during handoff")
+	}
+
+	select {
+	case <-resumeSentCh:
+	case <-time.After(3 * time.Second):
+		close(healthGate)
+		t.Fatal("timed out waiting for new client Resume reply")
+	}
+
+	// New client's event must arrive first.
+	select {
+	case ev := <-statusCh:
+		if ev.PaneID != "w1:new" || ev.To != "blocked" {
+			close(healthGate)
+			t.Fatalf("unexpected new client event: %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		close(healthGate)
+		t.Fatal("timed out waiting for new client post-Resume event")
+	}
+	<-callbackEntered
+
+	// Confirm oldClient is STILL OPEN (not closed), and sc.pendingClient is the new client.
+	if oldClient.Closed() {
+		close(healthGate)
+		t.Fatal("test setup expected oldClient to still be open during switch")
+	}
+
+	// Send events from the STILL-OPEN oldClient with BOTH lower seq (3) and higher seq (999):
+	// BOTH must be dropped because pendingClient has already taken over.
+	for _, tc := range []struct {
+		seq  uint64
+		pane string
+	}{
+		{seq: 3, pane: "w1:old-lower"},
+		{seq: 999, pane: "w1:old-higher"},
+	} {
+		oldRaw, _ := json.Marshal(proto.AgentStatusEventData{
+			Socket: "/tmp/herdr.sock",
+			PaneID: tc.pane,
+			From:   "blocked",
+			To:     "working",
+		})
+		mgr.handleDaemonEvent(sc, oldClient, proto.Event{
+			Event: proto.EventAgentStatus,
+			Epoch: "ep-switch-serial",
+			Seq:   tc.seq,
+			Data:  oldRaw,
+		})
+	}
+	select {
+	case ev := <-statusCh:
+		close(healthGate)
+		t.Fatalf("event from still-open old client must be dropped once pendingClient is registered, got %+v", ev)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// Verify serialization on sc: while one event callback is in progress, a concurrent
+	// event from the active client must wait rather than overlapping.
+	sc.mu.Lock()
+	activeClient := sc.pendingClient
+	sc.mu.Unlock()
+	serRaw1, _ := json.Marshal(proto.AgentStatusEventData{Socket: "/tmp/herdr.sock", PaneID: "w1:serialize", From: "working", To: "blocked"})
+	serRaw2, _ := json.Marshal(proto.AgentStatusEventData{Socket: "/tmp/herdr.sock", PaneID: "w1:after-serialize", From: "blocked", To: "working"})
+
+	done1 := make(chan struct{})
+	done2 := make(chan struct{})
+	go func() {
+		mgr.handleDaemonEvent(sc, activeClient, proto.Event{Event: proto.EventAgentStatus, Epoch: "ep-switch-serial", Seq: 5, Data: serRaw1})
+		close(done1)
+	}()
+	if got := <-callbackEntered; got != "w1:serialize" {
+		close(callbackBlock)
+		close(healthGate)
+		t.Fatalf("expected w1:serialize to enter callback, got %q", got)
+	}
+	go func() {
+		mgr.handleDaemonEvent(sc, activeClient, proto.Event{Event: proto.EventAgentStatus, Epoch: "ep-switch-serial", Seq: 6, Data: serRaw2})
+		close(done2)
+	}()
+	select {
+	case got := <-callbackEntered:
+		close(callbackBlock)
+		close(healthGate)
+		t.Fatalf("concurrent event %q overlapped in-flight callback", got)
+	case <-time.After(60 * time.Millisecond):
+	}
+	close(callbackBlock)
+	<-done1
+	<-done2
+	if maxConcurrent.Load() != 1 {
+		close(healthGate)
+		t.Fatalf("expected max 1 concurrent callback on sharedConn, got %d", maxConcurrent.Load())
+	}
+
+	close(healthGate)
+	waitCond(t, 3*time.Second, "handoff completed", func() bool {
+		sc.mu.Lock()
+		defer sc.mu.Unlock()
+		return sc.client != nil && sc.client != oldClient && !sc.client.Closed() && sc.pendingClient == nil
+	})
+}
