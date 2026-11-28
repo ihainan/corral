@@ -175,21 +175,6 @@ func (m *Manager) HasEligibleAgentStatusForAccount(userID int64, fingerprint, ss
 	return false
 }
 
-// IsHostEnabled reports whether corrald is enabled and in effective StateRunning
-// for (userID, hostID), regardless of whether a live connection is currently open.
-func (m *Manager) IsHostEnabled(userID, hostID int64) bool {
-	if m == nil || m.AdminDisabled() || !m.Available() || userID <= 0 || hostID <= 0 {
-		return false
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	ch, err := m.store.CorraldHostByID(ctx, hostID)
-	if err != nil {
-		return false
-	}
-	return EffectiveUserState(toSnapshot(ch), userID) == StateRunning
-}
-
 // SetWatcher registers or updates a browser watcher's watched host set and
 // reconciles corrald agent.watch subscriptions for all affected connections.
 func (m *Manager) SetWatcher(token any, userID int64, hostIDs []int64) {

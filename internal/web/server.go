@@ -120,14 +120,14 @@ type Server struct {
 	stopMu  sync.Mutex
 	stopCtx context.Context // the stop's deadline, once it began (see BeginShutdown)
 
-	restores     restorer // sessions open before the restart, being opened again (restore.go)
-	perf         *perf.Tracker
-	perfDaily    *corraldPerfDaily
-	corrald      *gw.Manager
-	corraldHints corraldHintTracker
-	agentNotify  agentNotifyPipeline
-	onNotifySend func(userID int64, note notify.Note) // test hook, nil in production
-	events       *eventHub
+	restores            restorer // sessions open before the restart, being opened again (restore.go)
+	perf                *perf.Tracker
+	perfDaily           *corraldPerfDaily
+	corrald             *gw.Manager
+	corraldHints        corraldHintTracker
+	corraldNotify       corraldNotifier
+	onCorraldNotifySend func(userID int64, note notify.Note) // test hook, nil in production
+	events              *eventHub
 }
 
 type liveSocket struct {
@@ -193,6 +193,7 @@ func New(d Deps) *Server {
 		s.closeUserForwards(userID)
 		s.forgetUserCode(userID)
 		s.corraldHints.forgetUser(userID)
+		s.corraldNotify.dropUser(userID)
 		if s.notifier != nil {
 			s.notifier.Revoke(userID)
 		}
@@ -204,6 +205,7 @@ func New(d Deps) *Server {
 		if prevDisabled != nil {
 			prevDisabled(userID)
 		}
+		s.corraldNotify.dropUser(userID)
 		if mgr := s.corrald; mgr != nil {
 			go func(m *gw.Manager, uid int64) {
 				cctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

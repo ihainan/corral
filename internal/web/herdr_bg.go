@@ -504,59 +504,51 @@ func parseBgTails(out []byte) map[string]bgRecord {
 			continue
 		}
 		sid = strings.ToLower(sid)
-		got[sid] = parseClaudeTurnTail(part[nl+1:])
-	}
-	return got
-}
-
-// parseClaudeTurnTail parses the tail of a Claude Code JSONL transcript,
-// returning its latest non-sidechain system:turn_duration record (with
-// pendingBackgroundAgentCount reduced by any subsequent task-notification
-// completions), last answer text, failure state, and model name.
-func parseClaudeTurnTail(raw []byte) bgRecord {
-	lines := bytes.Split(raw, []byte("\n"))
-	rec := bgRecord{}
-	at := -1
-	for i := len(lines) - 1; i >= 0; i-- {
-		l := lines[i]
-		if !bytes.Contains(l, []byte(`"turn_duration"`)) {
-			continue
+		lines := bytes.Split(part[nl+1:], []byte("\n"))
+		rec := bgRecord{}
+		at := -1
+		for i := len(lines) - 1; i >= 0; i-- {
+			l := lines[i]
+			if !bytes.Contains(l, []byte(`"turn_duration"`)) {
+				continue
+			}
+			var r struct {
+				Type    string `json:"type"`
+				Subtype string `json:"subtype"`
+				UUID    string `json:"uuid"`
+				Pending *int   `json:"pendingBackgroundAgentCount"`
+				Side    bool   `json:"isSidechain"`
+			}
+			if json.Unmarshal(l, &r) != nil || r.Type != "system" || r.Subtype != "turn_duration" || r.Side || r.UUID == "" {
+				continue // (cut by the tail's start, or not the record)
+			}
+			rec.uuid = clipStr(r.UUID, 128)
+			if r.Pending != nil && *r.Pending > 0 {
+				rec.n = min(*r.Pending, 999)
+			}
+			at = i
+			rec.said = lastSaidIn(lines[:i])
+			rec.failed = failedIn(lines[:i])
+			break
 		}
-		var r struct {
-			Type    string `json:"type"`
-			Subtype string `json:"subtype"`
-			UUID    string `json:"uuid"`
-			Pending *int   `json:"pendingBackgroundAgentCount"`
-			Side    bool   `json:"isSidechain"`
-		}
-		if json.Unmarshal(l, &r) != nil || r.Type != "system" || r.Subtype != "turn_duration" || r.Side || r.UUID == "" {
-			continue // (cut by the tail's start, or not the record)
-		}
-		rec.uuid = clipStr(r.UUID, 128)
-		if r.Pending != nil && *r.Pending > 0 {
-			rec.n = min(*r.Pending, 999)
-		}
-		at = i
-		rec.said = lastSaidIn(lines[:i])
-		rec.failed = failedIn(lines[:i])
-		break
-	}
-	// (Those back since, with no turn begun after — Claude Code at rest,
-	// a compaction while idle after it —: not out. 11-13: else one stayed
-	// "working in the background" for good, its subagent long done.)
-	if rec.n > 0 && at >= 0 {
-		back := map[string]bool{} // (each once: a notice may be written twice)
-		for _, l := range lines[at+1:] {
-			if bytes.Contains(l, []byte("task-notification")) {
-				for _, id := range endedIn(l) {
-					back[id] = true
+		// (Those back since, with no turn begun after — Claude Code at rest,
+		// a compaction while idle after it —: not out. 11-13: else one stayed
+		// "working in the background" for good, its subagent long done.)
+		if rec.n > 0 && at >= 0 {
+			back := map[string]bool{} // (each once: a notice may be written twice)
+			for _, l := range lines[at+1:] {
+				if bytes.Contains(l, []byte("task-notification")) {
+					for _, id := range endedIn(l) {
+						back[id] = true
+					}
 				}
 			}
+			rec.n = max(rec.n-len(back), 0)
 		}
-		rec.n = max(rec.n-len(back), 0)
+		rec.model = modelIn(lines)
+		got[sid] = rec
 	}
-	rec.model = modelIn(lines)
-	return rec
+	return got
 }
 
 // modelIn: the model the last of the agent's own answers in lines was of

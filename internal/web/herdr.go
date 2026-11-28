@@ -432,11 +432,6 @@ type watchedServer struct {
 	again  func()                              // (its watcher's: read it again soon)
 }
 
-type serverIdentity struct {
-	acct   hostAccountID
-	socket string
-}
-
 // snapshotOf returns the watcher's latest snapshot for session id.
 func (h *herdrSockets) snapshotOf(id string) (*herdr.Snapshot, bool) {
 	h.mu.Lock()
@@ -520,18 +515,10 @@ func (h *herdrSockets) accountOf(id string) hostAccountID {
 	return h.acct[id]
 }
 
-// snapshotsOf: the last snapshot of each herdr server a person's sessions
-// watch now, each server once (the one its watchers read last: another may
-// be behind, reconnecting say).
-func (h *herdrSockets) snapshotsOf(owner int64) []*herdr.Snapshot {
-	snaps, _ := h.snapshotsAndServersOf(owner)
-	return snaps
-}
-
-// snapshotsAndServersOf returns both the deduplicated snapshots for owner's
-// watched herdr servers and the set of (hostAccountID, socket) servers that
-// actually contributed a non-nil snapshot (leaf lock only).
-func (h *herdrSockets) snapshotsAndServersOf(owner int64) ([]*herdr.Snapshot, map[serverIdentity]bool) {
+// watchedServersOf returns the set of (hostAccountID, socket) herdr servers
+// currently watched by owner's live terminal sessions that have a snapshot
+// (leaf lock only).
+func (h *herdrSockets) watchedServersOf(owner int64) map[serverIdentity]bool {
 	type entry struct {
 		w      watchedServer
 		acct   hostAccountID
@@ -545,27 +532,45 @@ func (h *herdrSockets) snapshotsAndServersOf(owner int64) ([]*herdr.Snapshot, ma
 		}
 	}
 	h.mu.Unlock()
+	out := make(map[serverIdentity]bool)
+	for _, e := range ws {
+		if e.acct.fingerprint == "" || e.socket == "" {
+			continue
+		}
+		if snap, _ := e.w.latest(); snap != nil {
+			out[serverIdentity{acct: e.acct, socket: e.socket}] = true
+		}
+	}
+	return out
+}
+
+// snapshotsOf: the last snapshot of each herdr server a person's sessions
+// watch now, each server once (the one its watchers read last: another may
+// be behind, reconnecting say).
+func (h *herdrSockets) snapshotsOf(owner int64) []*herdr.Snapshot {
+	h.mu.Lock()
+	var ws []watchedServer
+	for _, w := range h.server {
+		if w.owner == owner {
+			ws = append(ws, w)
+		}
+	}
+	h.mu.Unlock()
 	type read struct {
 		snap *herdr.Snapshot
 		at   time.Time
 	}
 	best := map[string]read{}
-	covered := make(map[serverIdentity]bool)
-	for _, e := range ws {
-		if snap, at := e.w.latest(); snap != nil {
-			if best[e.w.key].snap == nil || at.After(best[e.w.key].at) {
-				best[e.w.key] = read{snap, at}
-			}
-			if e.acct.fingerprint != "" && e.socket != "" {
-				covered[serverIdentity{acct: e.acct, socket: e.socket}] = true
-			}
+	for _, w := range ws {
+		if snap, at := w.latest(); snap != nil && (best[w.key].snap == nil || at.After(best[w.key].at)) {
+			best[w.key] = read{snap, at}
 		}
 	}
 	out := make([]*herdr.Snapshot, 0, len(best))
 	for _, r := range best {
 		out = append(out, r.snap)
 	}
-	return out, covered
+	return out
 }
 
 type locatedAt struct {
@@ -1146,7 +1151,9 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	w.Log = s.log
 	go s.recheckSeen(ctx, sess, rounds, w.Latest) // (see recheck)
 	s.herdrSocks.setServer(sess.ID, server, sess.OwnerID, w.LatestAt, w.Again)
-	s.herdrSocks.setServerAccount(sess.ID, s.hostAccountOf(ctx, sess.OwnerID, sess.HostID, h))
+	acct := s.hostAccountOf(ctx, sess.OwnerID, sess.HostID, h)
+	s.herdrSocks.setServerAccount(sess.ID, acct)
+	s.corraldNotify.clearAccount(sess.OwnerID, acct)
 	// An agent looked at: the last summary goes again, with it no longer
 	// "done"; or what one left running told.
 	again := func() {
@@ -1225,6 +1232,7 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 		s.perf.Observe("herdr.watch_reconnect", downFor, "ok", sess.HostID, "")
 	}
 	w.Run(ctx)
+	s.corraldNotify.noteClosedSession(sess.ID, sess.OwnerID, acct, socket)
 	s.herdrSocks.set(sess.ID, "") // (before the alerts' end: their count is without it)
 	s.endSessionAlerts(sess)      // (its agents wait no more)
 }
