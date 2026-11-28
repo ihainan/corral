@@ -394,11 +394,27 @@ func (m *herdrStatusMonitor) emitTransition(ctx context.Context, sockPath string
 		rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		text, err := m.herdr.ReadPane(rctx, sockPath, p.ID, "visible", 80, false)
 		cancel()
+		if ctx.Err() != nil {
+			return
+		}
 		if err == nil && text != "" {
 			if len(text) > maxHerdrAlertScreenSize {
 				text = text[len(text)-maxHerdrAlertScreenSize:]
 			}
 			ev.ScreenText = text
+		}
+		// Re-check that the pane is still blocked after the screen read.
+		if snap, serr := m.fetchSnapshot(ctx, sockPath); serr == nil && snap != nil {
+			stillBlocked := false
+			for _, cur := range snap.Panes {
+				if cur.ID == p.ID {
+					stillBlocked = cur.AgentStatus == "blocked"
+					break
+				}
+			}
+			if !stillBlocked {
+				return
+			}
 		}
 	}
 	if to == "done" && (from == "working" || from == "blocked") && m.lookupLog != nil {

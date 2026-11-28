@@ -25,6 +25,7 @@ type fakeLocalHerdr struct {
 	mu      sync.Mutex
 	snap    herdrSnapshot
 	screen  string
+	onRead  func()
 	subConn []net.Conn
 }
 
@@ -96,7 +97,11 @@ func (f *fakeLocalHerdr) handleConn(c net.Conn) {
 		case "pane.read":
 			f.mu.Lock()
 			txt := f.screen
+			hook := f.onRead
 			f.mu.Unlock()
+			if hook != nil {
+				hook()
+			}
 			resp, _ := json.Marshal(map[string]any{
 				"id":     req.ID,
 				"result": map[string]any{"read": map[string]any{"text": txt}},
@@ -455,5 +460,68 @@ func TestSyncHerdrMonitoringPicksTopLevelAgentDeterministically(t *testing.T) {
 	w.syncHerdrMonitoring(ctx)
 	if got := w.lookupHerdrPaneLog(sock, "w1:p1"); got != "" {
 		t.Fatalf("child subagent log %q must not replace top-level parent with empty logPath", got)
+	}
+}
+
+// Verify emitTransition re-checks that the pane is still blocked after
+// pane.read; if the pane moved back to working during the screen read, no stale
+// blocked event is emitted.
+func TestHerdrStatusMonitorAbortsBlockedIfMovedDuringScreenRead(t *testing.T) {
+	home := t.TempDir()
+	procRoot := t.TempDir()
+	uid := uint32(os.Geteuid())
+
+	fh := startFakeLocalHerdr(t, herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "corral"}},
+		Panes: []herdrPane{{
+			ID:          "w1:p1",
+			WorkspaceID: "w1",
+			AgentStatus: "blocked",
+			Agent:       "claude",
+			Label:       "racy",
+			TerminalID:  "t-1",
+			StateSeq:    2,
+		}},
+	})
+	fh.mu.Lock()
+	fh.screen = "Approve?"
+	fh.onRead = func() {
+		// Simulate the pane moving back to working while pane.read is in flight.
+		fh.mu.Lock()
+		fh.snap.Panes[0].AgentStatus = "working"
+		fh.snap.Panes[0].StateSeq = 3
+		fh.mu.Unlock()
+	}
+	fh.mu.Unlock()
+
+	val := NewPathValidator(home, uid, procRoot)
+	val.UpdateHerdrSockets("watch", []string{fh.sockPath})
+	rd := newCapReader(procRoot)
+	herdrExec := NewHerdrExecutor(uid, rd, val)
+
+	emitted := make(chan proto.AgentStatusEventData, 4)
+	mon := newHerdrStatusMonitor(herdrExec, rd, func(eventName string, data any) (proto.Event, error) {
+		if eventName == proto.EventAgentStatus {
+			if ev, ok := data.(proto.AgentStatusEventData); ok {
+				emitted <- ev
+			}
+		}
+		return proto.Event{Event: eventName}, nil
+	}, nil, nil, 10*time.Millisecond, 10*time.Millisecond)
+
+	mon.emitTransition(context.Background(), fh.sockPath, herdrPane{
+		ID:          "w1:p1",
+		WorkspaceID: "w1",
+		AgentStatus: "blocked",
+		Agent:       "claude",
+		Label:       "racy",
+		TerminalID:  "t-1",
+		StateSeq:    2,
+	}, "corral", "working", "blocked")
+
+	select {
+	case ev := <-emitted:
+		t.Fatalf("expected stale blocked event suppressed after screen read re-check, got %+v", ev)
+	case <-time.After(100 * time.Millisecond):
 	}
 }

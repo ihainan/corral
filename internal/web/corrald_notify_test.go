@@ -35,11 +35,10 @@ type fakeNotifyCorrald struct {
 
 	mu           sync.Mutex
 	conns        map[net.Conn]*sync.Mutex
-	tails        map[string]string
-	onTails      func(logs []string)
 	seq          atomic.Uint64
 	watchCalls   atomic.Int32
 	unwatchCalls atomic.Int32
+	tailsCalls   atomic.Int32
 	watchCh      chan struct{}
 	unwatchCh    chan struct{}
 }
@@ -60,7 +59,6 @@ func startFakeNotifyCorrald(t *testing.T) *fakeNotifyCorrald {
 		sockPath:  sock,
 		ln:        ln,
 		conns:     make(map[net.Conn]*sync.Mutex),
-		tails:     make(map[string]string),
 		watchCh:   make(chan struct{}, 16),
 		unwatchCh: make(chan struct{}, 16),
 	}
@@ -82,18 +80,6 @@ func startFakeNotifyCorrald(t *testing.T) *fakeNotifyCorrald {
 		}
 	}()
 	return d
-}
-
-func (d *fakeNotifyCorrald) setTail(logPath, content string) {
-	d.mu.Lock()
-	d.tails[logPath] = content
-	d.mu.Unlock()
-}
-
-func (d *fakeNotifyCorrald) setOnTails(fn func(logs []string)) {
-	d.mu.Lock()
-	d.onTails = fn
-	d.mu.Unlock()
 }
 
 func (d *fakeNotifyCorrald) serve(c net.Conn) {
@@ -168,24 +154,8 @@ func (d *fakeNotifyCorrald) serve(c net.Conn) {
 				Seq:      d.seq.Load(),
 			})
 		case proto.MethodConvoTails:
-			var p proto.ConvoTailsParams
-			_ = json.Unmarshal(req.Params, &p)
-			d.mu.Lock()
-			hook := d.onTails
-			d.mu.Unlock()
-			if hook != nil {
-				hook(p.Logs)
-			}
-			var out strings.Builder
-			d.mu.Lock()
-			for _, lp := range p.Logs {
-				out.WriteString(lp)
-				out.WriteByte('\n')
-				out.WriteString(d.tails[lp])
-				out.WriteByte(0)
-			}
-			d.mu.Unlock()
-			writeResp(req.ID, proto.ConvoTailsResult{Out: []byte(out.String())})
+			d.tailsCalls.Add(1)
+			writeResp(req.ID, proto.ConvoTailsResult{})
 		default:
 			writeResp(req.ID, map[string]any{"ok": true})
 		}
@@ -435,7 +405,7 @@ func assertNoWebhook(t *testing.T, ch <-chan capturedWebhook, wait time.Duration
 	}
 }
 
-func startNotifySession(t *testing.T, env *corraldNotifyEnv, ownerID, hostID int64, hostName, socket string) *term.Session {
+func startNotifySession(t *testing.T, env *corraldNotifyEnv, ownerID, hostID int64, hostName, persistence, socket string) *term.Session {
 	t.Helper()
 	res, err := env.h.srv.terms.Reserve(ownerID)
 	if err != nil {
@@ -450,7 +420,7 @@ func startNotifySession(t *testing.T, env *corraldNotifyEnv, ownerID, hostID int
 		t.Fatal(err)
 	}
 	sess, err := env.h.srv.terms.Start(context.Background(), res, ownerID, hostID, hostName, sessCl, term.StartOptions{
-		Persistence: "herdr",
+		Persistence: persistence,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -462,23 +432,58 @@ func startNotifySession(t *testing.T, env *corraldNotifyEnv, ownerID, hostID int
 	return sess
 }
 
-// 1. Offline end-to-end: no browsers and no open terminal sessions -> corrald
-// delivers "finished", "needs you" (without quick-answer buttons), and silent
-// "no longer waits for you" replacement on the same stable per-(user, account,
-// socket, pane) tag, updating agentsWaiting badge count accurately.
-func TestCorraldNotifyWithoutBrowsersOrTerminalSession(t *testing.T) {
+func attachSecondUserOnSameAccount(t *testing.T, env *corraldNotifyEnv, name string) (int64, int64) {
+	t.Helper()
+	u := env.h.member(env.admin, name)
+	uid := env.h.userID(u)
+	if err := env.h.store.SaveUserSettings(context.Background(), uid, `{"webhook":"`+env.hookBase+`/`+name+`"}`); err != nil {
+		t.Fatal(err)
+	}
+	hRec, err := env.h.store.CreateHost(context.Background(), &store.Host{
+		OwnerID:  uid,
+		Name:     name + "-devbox",
+		Address:  "127.0.0.1",
+		Port:     22,
+		Username: "testuser",
+		Auth:     store.AuthPassword,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.h.store.PinHostKey(context.Background(), uid, hRec.ID, &store.HostKey{
+		Fingerprint: env.fp,
+		KeyType:     env.sshSrv.HostKey.Type(),
+		KeyData:     env.sshSrv.HostKey.Marshal(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mb, _ := proto.MarshalManifest(proto.DefaultManifest())
+	if err := env.h.store.UpsertCorraldHost(context.Background(), &store.CorraldHost{
+		HostID:           hRec.ID,
+		State:            gw.StateRunning,
+		BoundFingerprint: env.fp,
+		BoundUsername:    "testuser",
+		BoundGateway:     "gw-notify.test",
+		ManifestJSON:     string(mb),
+		Version:          "0.3.1",
+		Release:          1000,
+		MachineID:        "0123456789ab",
+		SocketPath:       env.daemon.sockPath,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	env.h.srv.corrald.OnHostConnected(context.Background(), uid, hRec.ID, name, env.fp, "testuser", env.sshCl)
+	return uid, hRec.ID
+}
+
+// 1. Scope (Part A): corrald sends ONLY "needs you" (blocked) and its silent
+// replacement ("no longer waits for you") when leaving blocked or going away;
+// NO "finished"/done alerts and NO convo.tails RPCs.
+func TestCorraldNotify_BlockedAndReplacementOnlyNoDoneAlerts(t *testing.T) {
 	env := setupCorraldNotifyEnv(t, true)
 	const herdrSock = "/tmp/herdr-test/default.sock"
 
-	if got := env.h.srv.terms.Running(env.uid, env.hostID); len(got) != 0 {
-		t.Fatalf("expected 0 terminal sessions, got %d", len(got))
-	}
-
-	logPath := "/tmp/fake-claude.jsonl"
-	env.daemon.setTail(logPath, `{"type":"assistant","message":{"content":[{"type":"text","text":"Implemented **Phase 2c** cleanly."}]}}`+"\n")
-
-	// (a) working -> done ("finished")
-	nowMs := time.Now().UnixMilli()
+	// (a) working -> done sends NO alert and makes NO convo.tails RPC.
 	env.daemon.emitStatus(proto.AgentStatusEventData{
 		Socket:     herdrSock,
 		PaneID:     "w1:p1",
@@ -489,29 +494,14 @@ func TestCorraldNotifyWithoutBrowsersOrTerminalSession(t *testing.T) {
 		StateSeq:   10,
 		From:       herdr.StatusWorking,
 		To:         herdr.StatusDone,
-		LogPath:    logPath,
-		LogMtimeMs: nowMs - 1000,
-		HostNowMs:  nowMs,
+		LogPath:    "/tmp/fake-claude.jsonl",
 	})
-	n1 := waitNote(t, env.notes, 3*time.Second)
-	if n1.UserID != env.uid {
-		t.Fatalf("wrong user: %d", n1.UserID)
-	}
-	if n1.Note.Title != "phase2c finished" || n1.Note.TitleZh != "phase2c 已完成" {
-		t.Fatalf("unexpected finished titles: %+v", n1.Note)
-	}
-	if !strings.Contains(n1.Note.Body, "Implemented Phase 2c cleanly.") || !strings.Contains(n1.Note.Body, "devbox · corral · Claude Code") {
-		t.Fatalf("unexpected finished body: %q", n1.Note.Body)
-	}
-	if n1.Note.URL != "/agents" || n1.Note.Quiet {
-		t.Fatalf("expected audible finished alert opening /agents, got %+v", n1.Note)
-	}
-	wh := waitWebhook(t, env.webhooks, 3*time.Second)
-	if wh.Title != "phase2c finished" || wh.URL != "/agents" {
-		t.Fatalf("unexpected webhook payload: %+v", wh)
+	assertNoNote(t, env.notes, 200*time.Millisecond)
+	if got := env.daemon.tailsCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 convo.tails RPCs in blocked-only scope, got %d", got)
 	}
 
-	// (b) working -> blocked ("needs you", same tag, Distinct: true, no quick-answer buttons)
+	// (b) working -> blocked sends "needs you" (no quick-answer buttons) and sets badge=1.
 	env.daemon.emitStatus(proto.AgentStatusEventData{
 		Socket:     herdrSock,
 		PaneID:     "w1:p1",
@@ -524,28 +514,29 @@ func TestCorraldNotifyWithoutBrowsersOrTerminalSession(t *testing.T) {
 		To:         herdr.StatusBlocked,
 		ScreenText: "──────────\n Run go test?\n ❯ 1. Yes\n   2. No",
 	})
-	n2 := waitNote(t, env.notes, 3*time.Second)
-	if n2.Note.Tag != n1.Note.Tag {
-		t.Fatalf("expected same tag %q across transitions of same agent, got %q", n1.Note.Tag, n2.Note.Tag)
+	n1 := waitNote(t, env.notes, 3*time.Second)
+	if n1.UserID != env.uid || n1.Note.Title != "phase2c needs you" || n1.Note.TitleZh != "phase2c 在等你处理" {
+		t.Fatalf("unexpected blocked note: %+v", n1)
 	}
-	if n2.Note.Title != "phase2c needs you" || n2.Note.TitleZh != "phase2c 在等你处理" {
-		t.Fatalf("unexpected blocked titles: %q / %q", n2.Note.Title, n2.Note.TitleZh)
+	if !strings.Contains(n1.Note.Body, "devbox · corral · Claude Code") || !strings.Contains(n1.Note.Body, "Run go test?") {
+		t.Fatalf("unexpected blocked body: %q", n1.Note.Body)
 	}
-	if !strings.Contains(n2.Note.Body, "devbox · corral · Claude Code") || !strings.Contains(n2.Note.Body, "Run go test?") {
-		t.Fatalf("unexpected blocked body: %q", n2.Note.Body)
+	if len(n1.Note.Actions) != 0 || n1.Note.Answer != "" {
+		t.Fatalf("corrald path must not offer quick-answer buttons: %+v", n1.Note)
 	}
-	if len(n2.Note.Actions) != 0 || n2.Note.Answer != "" {
-		t.Fatalf("corrald path must not offer quick-answer buttons without terminal session: %+v", n2.Note)
-	}
-	if n2.Note.URL != "/agents" || n2.Note.Quiet || !n2.Note.Distinct {
-		t.Fatalf("unexpected blocked note fields: %+v", n2.Note)
+	if n1.Note.URL != "/agents" || n1.Note.Quiet || !n1.Note.Distinct {
+		t.Fatalf("unexpected blocked note fields: %+v", n1.Note)
 	}
 	if env.h.srv.agentsWaiting(env.uid) != 1 {
 		t.Fatalf("expected agentsWaiting=1, got %d", env.h.srv.agentsWaiting(env.uid))
 	}
-	_ = waitWebhook(t, env.webhooks, 3*time.Second)
+	wh := waitWebhook(t, env.webhooks, 3*time.Second)
+	if wh.Title != "phase2c needs you" || wh.URL != "/agents" {
+		t.Fatalf("unexpected webhook payload: %+v", wh)
+	}
 
-	// (c) blocked -> working (silent replacement on same tag)
+	// (c) blocked -> done is treated ONLY as "left blocked" (silent replacement,
+	// NOT "finished", and zero convo.tails RPCs).
 	env.daemon.emitStatus(proto.AgentStatusEventData{
 		Socket:     herdrSock,
 		PaneID:     "w1:p1",
@@ -555,175 +546,469 @@ func TestCorraldNotifyWithoutBrowsersOrTerminalSession(t *testing.T) {
 		TerminalID: "term-1",
 		StateSeq:   12,
 		From:       herdr.StatusBlocked,
-		To:         herdr.StatusWorking,
+		To:         herdr.StatusDone,
+		LogPath:    "/tmp/fake-claude.jsonl",
 	})
-	n3 := waitNote(t, env.notes, 3*time.Second)
-	if !n3.Note.Replace || !n3.Note.Quiet || n3.Note.Tag != n1.Note.Tag {
-		t.Fatalf("expected silent replacement on same tag %q, got %+v", n1.Note.Tag, n3.Note)
+	n2 := waitNote(t, env.notes, 3*time.Second)
+	if !n2.Note.Replace || !n2.Note.Quiet || n2.Note.Tag != n1.Note.Tag {
+		t.Fatalf("expected silent replacement on same tag %q, got %+v", n1.Note.Tag, n2.Note)
 	}
-	if n3.Note.Title != "phase2c no longer waits for you" || n3.Note.TitleZh != "phase2c 不再等你了" {
-		t.Fatalf("unexpected replacement title: %+v", n3.Note)
+	if n2.Note.Title != "phase2c no longer waits for you" || n2.Note.TitleZh != "phase2c 不再等你了" {
+		t.Fatalf("blocked->done must send no-longer-waits replacement (not finished): %+v", n2.Note)
 	}
 	if env.h.srv.agentsWaiting(env.uid) != 0 {
 		t.Fatalf("expected agentsWaiting=0 after leaving blocked, got %d", env.h.srv.agentsWaiting(env.uid))
 	}
+	if got := env.daemon.tailsCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 convo.tails RPCs on blocked->done, got %d", got)
+	}
 }
 
-// 2. Partition (Requirement B): while the user has ANY open terminal session on
-// that remote host account (across all host records pointing to it), corrald
-// events for (user, account) are ignored; once the LAST session closes, corrald
-// starts handling subsequent events fresh (re-baselining, no replay).
-func TestCorraldPartition_IgnoredWhileSessionExistsAndActiveAfterLastCloses(t *testing.T) {
+// 2. Partition by socket, NOT account (Part B / fails on c5aa30e item #2):
+//   - Plain SSH/tmux session on the same host account does NOT block corrald.
+//   - Active herdr watcher on socket A suppresses corrald ONLY on socket A;
+//     socket B on the same host account STILL notifies via corrald.
+func TestCorraldFix3_PartitionBySocketNotAccount(t *testing.T) {
 	env := setupCorraldNotifyEnv(t, true)
-	const herdrSock = "/tmp/herdr-test/partition.sock"
+	const sockA = "/tmp/herdr-test/sock-a.sock"
+	const sockB = "/tmp/herdr-test/sock-b.sock"
 
-	// Create a second host record (alias) for the same user & same SSH account.
-	host2, err := env.h.store.CreateHost(context.Background(), &store.Host{
-		OwnerID:  env.uid,
-		Name:     "devbox-alias",
-		Address:  "127.0.0.1",
-		Port:     22,
-		Username: "testuser",
-		Auth:     store.AuthPassword,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := env.h.store.PinHostKey(context.Background(), env.uid, host2.ID, &store.HostKey{
-		Fingerprint: env.fp,
-		KeyType:     env.sshSrv.HostKey.Type(),
-		KeyData:     env.sshSrv.HostKey.Marshal(),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	mb, _ := proto.MarshalManifest(proto.DefaultManifest())
-	if err := env.h.store.UpsertCorraldHost(context.Background(), &store.CorraldHost{
-		HostID:           host2.ID,
-		State:            gw.StateRunning,
-		BoundFingerprint: env.fp,
-		BoundUsername:    "testuser",
-		BoundGateway:     "gw-notify.test",
-		ManifestJSON:     string(mb),
-		Version:          "0.3.1",
-		Release:          1000,
-		MachineID:        "0123456789ab",
-		SocketPath:       env.daemon.sockPath,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	env.h.srv.corrald.OnHostConnected(context.Background(), env.uid, host2.ID, "admin", env.fp, "testuser", env.sshCl)
+	// Plain SSH/tmux session without a herdr watcher on any socket.
+	plainSess := startNotifySession(t, env, env.uid, env.hostID, env.hostName, "tmux", "")
+	defer plainSess.Close("done")
 
-	// Open session 1 on host1 (even without herdrSocks set — ANY open session
-	// on this host account partitions corrald off).
-	sess1 := startNotifySession(t, env, env.uid, env.hostID, env.hostName, "")
-	sess2 := startNotifySession(t, env, env.uid, host2.ID, host2.Name, "")
-
-	// While both sessions are open -> corrald events are ignored.
+	// Corrald MUST still notify on sockA despite the open tmux session!
 	env.daemon.emitStatus(proto.AgentStatusEventData{
-		Socket:     herdrSock,
+		Socket:     sockA,
 		PaneID:     "w1:p1",
-		Workspace:  "corral",
+		Workspace:  "ws-a",
 		Agent:      "claude",
-		Label:      "part",
-		TerminalID: "t-part",
+		Label:      "alpha",
+		TerminalID: "t-a",
+		StateSeq:   1,
+		From:       herdr.StatusWorking,
+		To:         herdr.StatusBlocked,
+	})
+	nPlain := waitNote(t, env.notes, 3*time.Second)
+	if nPlain.Note.Title != "alpha needs you" {
+		t.Fatalf("plain tmux session must not block corrald notifications, got %+v", nPlain.Note)
+	}
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket:     sockA,
+		PaneID:     "w1:p1",
+		Workspace:  "ws-a",
+		Agent:      "claude",
+		Label:      "alpha",
+		TerminalID: "t-a",
+		StateSeq:   2,
+		From:       herdr.StatusBlocked,
+		To:         herdr.StatusWorking,
+	})
+	_ = waitNote(t, env.notes, 3*time.Second)
+
+	// Now open a terminal session actively watching sockA (herdrSocks set to sockA).
+	herdrSessA := startNotifySession(t, env, env.uid, env.hostID, env.hostName, "herdr", sockA)
+	defer herdrSessA.Close("done")
+
+	// Events on sockA are ignored while herdrSessA covers sockA.
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket:     sockA,
+		PaneID:     "w1:p2",
+		Workspace:  "ws-a",
+		Agent:      "claude",
+		Label:      "alpha-2",
+		TerminalID: "t-a2",
 		StateSeq:   1,
 		From:       herdr.StatusWorking,
 		To:         herdr.StatusBlocked,
 	})
 	assertNoNote(t, env.notes, 200*time.Millisecond)
-	if got := env.h.srv.agentsWaiting(env.uid); got != 0 {
-		t.Fatalf("corrald must not add to agentsWaiting while a session is open, got %d", got)
-	}
 
-	// Close session 1 while session 2 (on alias host2) is still open -> STILL ignored!
-	sess1.Close("first closed")
+	// Events on sockB (DIFFERENT socket, SAME host account!) MUST still notify!
 	env.daemon.emitStatus(proto.AgentStatusEventData{
-		Socket:     herdrSock,
+		Socket:     sockB,
 		PaneID:     "w1:p1",
-		Workspace:  "corral",
+		Workspace:  "ws-b",
 		Agent:      "claude",
-		Label:      "part",
-		TerminalID: "t-part",
-		StateSeq:   2,
-		From:       herdr.StatusWorking,
-		To:         herdr.StatusDone,
-	})
-	assertNoNote(t, env.notes, 200*time.Millisecond)
-
-	// Close session 2 (the LAST open session on this account) -> NO replay of
-	// earlier ignored events, and the NEXT corrald event is handled!
-	sess2.Close("last closed")
-	assertNoNote(t, env.notes, 150*time.Millisecond)
-
-	env.daemon.emitStatus(proto.AgentStatusEventData{
-		Socket:     herdrSock,
-		PaneID:     "w1:p1",
-		Workspace:  "corral",
-		Agent:      "claude",
-		Label:      "part",
-		TerminalID: "t-part",
-		StateSeq:   3,
+		Label:      "beta",
+		TerminalID: "t-b",
+		StateSeq:   1,
 		From:       herdr.StatusWorking,
 		To:         herdr.StatusBlocked,
 	})
-	got := waitNote(t, env.notes, 3*time.Second)
-	if got.Note.Title != "part needs you" {
-		t.Fatalf("expected corrald alert after last session closed, got %+v", got.Note)
+	nB := waitNote(t, env.notes, 3*time.Second)
+	if nB.Note.Title != "beta needs you" {
+		t.Fatalf("watching sockA must not block sockB on the same account, got %+v", nB.Note)
 	}
-	assertNoNote(t, env.notes, 150*time.Millisecond) // 1 alert across both host aliases
 }
 
-// 3. Per-user isolation (p2c-b #1 / Requirement C): two Corral users on the
-// exact same remote host account, socket, and pane get distinct tags and
-// isolated wait-alert records; one user opening a session, disconnecting, or
-// being revoked never deletes or overwrites the other user's state.
+// 3. Item C.1 (fails on c5aa30e item #1): late duplicate after a terminal herdr
+// watcher stops.
+//   - With TerminalID/StateSeq: corrald ignores blocked events at or below the
+//     watcher's last seen seq, and delivers strictly newer seqs.
+//   - Without TerminalID/StateSeq (old herdr): corrald ignores blocked events
+//     for that pane for corraldOldHerdrStopGrace (5 s in production) after the
+//     watcher stopped, then delivers afterward.
+func TestCorraldFix3_Item1_LateDuplicateAfterWatcherStops(t *testing.T) {
+	env := setupCorraldNotifyEnv(t, true)
+	origGrace := corraldOldHerdrStopGrace
+	corraldOldHerdrStopGrace = 120 * time.Millisecond
+	t.Cleanup(func() { corraldOldHerdrStopGrace = origGrace })
+
+	const sock = "/tmp/herdr-test/late-dup.sock"
+	acct := hostAccountID{fingerprint: env.fp, username: "testuser"}
+
+	// (a) With TerminalID/StateSeq: terminal watcher saw p1 at (tid-1, seq=5).
+	sess := startNotifySession(t, env, env.uid, env.hostID, env.hostName, "herdr", sock)
+	snap := &herdr.Snapshot{
+		Panes: []herdr.Pane{
+			{ID: "w1:p1", AgentStatus: herdr.StatusBlocked, TerminalID: "tid-1", StateSeq: 5},
+			{ID: "w1:p2", AgentStatus: herdr.StatusBlocked}, // old herdr: no TerminalID/StateSeq
+		},
+	}
+	env.h.srv.herdrSocks.setServer(sess.ID, "srv-late", env.uid, func() (*herdr.Snapshot, time.Time) {
+		return snap, time.Now()
+	}, nil)
+	env.h.srv.herdrSocks.setServerAccount(sess.ID, acct)
+
+	// Session stops -> OnEnd records watermarks and clears herdrSocks.
+	sess.Close("user closed")
+	env.h.srv.herdrSocks.set(sess.ID, "")
+
+	// Delayed corrald blocked event for (tid-1, seq=5) -> IGNORED!
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket:     sock,
+		PaneID:     "w1:p1",
+		Workspace:  "corral",
+		Agent:      "claude",
+		Label:      "p1",
+		TerminalID: "tid-1",
+		StateSeq:   5,
+		From:       herdr.StatusWorking,
+		To:         herdr.StatusBlocked,
+	})
+	assertNoNote(t, env.notes, 200*time.Millisecond)
+
+	// Strictly newer transition (tid-1, seq=6) -> DELIVERED!
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket:     sock,
+		PaneID:     "w1:p1",
+		Workspace:  "corral",
+		Agent:      "claude",
+		Label:      "p1",
+		TerminalID: "tid-1",
+		StateSeq:   6,
+		From:       herdr.StatusWorking,
+		To:         herdr.StatusBlocked,
+	})
+	gotNew := waitNote(t, env.notes, 3*time.Second)
+	if gotNew.Note.Title != "p1 needs you" {
+		t.Fatalf("expected newer seq=6 to deliver, got %+v", gotNew.Note)
+	}
+
+	// (b) Old herdr (no TerminalID/StateSeq): re-run watcher stop on p2 and
+	// confirm blocked within grace window is ignored, and after grace window delivers.
+	sess2 := startNotifySession(t, env, env.uid, env.hostID, env.hostName, "herdr", sock)
+	env.h.srv.herdrSocks.setServer(sess2.ID, "srv-late2", env.uid, func() (*herdr.Snapshot, time.Time) {
+		return snap, time.Now()
+	}, nil)
+	env.h.srv.herdrSocks.setServerAccount(sess2.ID, acct)
+	sess2.Close("user closed old herdr")
+	env.h.srv.herdrSocks.set(sess2.ID, "")
+
+	// Immediately (< 120ms grace): IGNORED!
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket:    sock,
+		PaneID:    "w1:p2",
+		Workspace: "corral",
+		Agent:     "claude",
+		Label:     "p2-old",
+		From:      herdr.StatusWorking,
+		To:        herdr.StatusBlocked,
+	})
+	assertNoNote(t, env.notes, 60*time.Millisecond)
+
+	// After grace window expires -> DELIVERED!
+	time.Sleep(100 * time.Millisecond)
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket:    sock,
+		PaneID:    "w1:p2",
+		Workspace: "corral",
+		Agent:     "claude",
+		Label:     "p2-old",
+		From:      herdr.StatusWorking,
+		To:        herdr.StatusBlocked,
+	})
+	gotOld := waitNote(t, env.notes, 3*time.Second)
+	if gotOld.Note.Title != "p2-old needs you" {
+		t.Fatalf("expected old-herdr blocked after stop grace to deliver, got %+v", gotOld.Note)
+	}
+}
+
+// 4. Item C.3 (fails on c5aa30e item #3): opening a terminal session after
+// corrald already sent "needs you" does NOT drop corrald's wait record; while
+// the socket is covered, corrald ignores NEW blocked alerts but STILL replaces
+// its earlier "needs you" when that pane leaves blocked or goes away.
+func TestCorraldFix3_Item3_TerminalOpenAfterCorraldAlertStillReplaces(t *testing.T) {
+	env := setupCorraldNotifyEnv(t, true)
+	const sock = "/tmp/herdr-test/term-after-alert.sock"
+	acct := hostAccountID{fingerprint: env.fp, username: "testuser"}
+
+	// Corrald alerts on w1:p1 while no terminal session exists.
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket:     sock,
+		PaneID:     "w1:p1",
+		Workspace:  "corral",
+		Agent:      "claude",
+		Label:      "waiter",
+		TerminalID: "t-3",
+		StateSeq:   1,
+		From:       herdr.StatusWorking,
+		To:         herdr.StatusBlocked,
+	})
+	n1 := waitNote(t, env.notes, 3*time.Second)
+
+	// User now opens a terminal session with a herdr watcher on sock (baseline
+	// snapshot already has w1:p1 blocked, so terminal watcher will not replace
+	// corrald's alert).
+	sess := startNotifySession(t, env, env.uid, env.hostID, env.hostName, "herdr", sock)
+	defer sess.Close("done")
+	snap := &herdr.Snapshot{Panes: []herdr.Pane{{ID: "w1:p1", AgentStatus: herdr.StatusBlocked}}}
+	env.h.srv.herdrSocks.setServer(sess.ID, "srv-3", env.uid, func() (*herdr.Snapshot, time.Time) {
+		return snap, time.Now()
+	}, nil)
+	env.h.srv.herdrSocks.setServerAccount(sess.ID, acct)
+	// Badge must still be 1 (not double-counted as 2).
+	if got := env.h.srv.agentsWaiting(env.uid); got != 1 {
+		t.Fatalf("expected agentsWaiting=1 (deduplicated with herdr snapshot), got %d", got)
+	}
+
+	// While socket is covered, a NEW blocked event on w1:p2 is ignored by corrald.
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket:     sock,
+		PaneID:     "w1:p2",
+		Workspace:  "corral",
+		Agent:      "claude",
+		Label:      "other",
+		TerminalID: "t-3b",
+		StateSeq:   1,
+		From:       herdr.StatusWorking,
+		To:         herdr.StatusBlocked,
+	})
+	assertNoNote(t, env.notes, 200*time.Millisecond)
+
+	// When w1:p1 leaves blocked while the terminal session is STILL open,
+	// corrald MUST still send the silent replacement on n1.Note.Tag!
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket:     sock,
+		PaneID:     "w1:p1",
+		Workspace:  "corral",
+		Agent:      "claude",
+		Label:      "waiter",
+		TerminalID: "t-3",
+		StateSeq:   2,
+		From:       herdr.StatusBlocked,
+		To:         herdr.StatusWorking,
+	})
+	rep := waitNote(t, env.notes, 3*time.Second)
+	if !rep.Note.Replace || !rep.Note.Quiet || rep.Note.Tag != n1.Note.Tag {
+		t.Fatalf("expected silent replacement on corrald tag %q while terminal open, got %+v", n1.Note.Tag, rep.Note)
+	}
+}
+
+// 5. Item C.4 (fails on c5aa30e item #4): "gone" events carry the pane's last
+// (TerminalID, StateSeq) and must NEVER be dropped by seq dedup; gone always
+// replaces any corrald alert and clears that pane's record and badge count.
+func TestCorraldFix3_Item4_GoneNeverDroppedBySeqDedup(t *testing.T) {
+	env := setupCorraldNotifyEnv(t, true)
+	const sock = "/tmp/herdr-test/gone-seq.sock"
+
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket:     sock,
+		PaneID:     "w1:p1",
+		Workspace:  "corral",
+		Agent:      "claude",
+		Label:      "doomed",
+		TerminalID: "tid-gone",
+		StateSeq:   7,
+		From:       herdr.StatusWorking,
+		To:         herdr.StatusBlocked,
+	})
+	n1 := waitNote(t, env.notes, 3*time.Second)
+	if env.h.srv.agentsWaiting(env.uid) != 1 {
+		t.Fatalf("expected agentsWaiting=1, got %d", env.h.srv.agentsWaiting(env.uid))
+	}
+
+	// Daemon emits "gone" with the EXACT SAME TerminalID and StateSeq (7)!
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket:     sock,
+		PaneID:     "w1:p1",
+		Workspace:  "corral",
+		Agent:      "claude",
+		Label:      "doomed",
+		TerminalID: "tid-gone",
+		StateSeq:   7,
+		From:       herdr.StatusBlocked,
+		To:         "gone",
+	})
+	rep := waitNote(t, env.notes, 3*time.Second)
+	if !rep.Note.Replace || !rep.Note.Quiet || rep.Note.Tag != n1.Note.Tag {
+		t.Fatalf("expected gone replacement on %q, got %+v", n1.Note.Tag, rep.Note)
+	}
+	if env.h.srv.agentsWaiting(env.uid) != 0 {
+		t.Fatalf("expected agentsWaiting=0 after pane gone, got %d", env.h.srv.agentsWaiting(env.uid))
+	}
+}
+
+// 6. Item C.9 (fails on c5aa30e item #9): live blocked records are NEVER
+// evicted by TTL or capacity; a per-user cap refuses NEW records (logging once)
+// while keeping all live records intact and completely isolated per user.
+func TestCorraldFix3_Item9_LiveRecordsNeverEvictedPerUserCapRefusesNew(t *testing.T) {
+	env := setupCorraldNotifyEnv(t, true)
+	origCap := corraldMaxBlockedPerUser
+	corraldMaxBlockedPerUser = 3
+	t.Cleanup(func() { corraldMaxBlockedPerUser = origCap })
+
+	bobUID, _ := attachSecondUserOnSameAccount(t, env, "bob")
+	const sock = "/tmp/herdr-test/cap.sock"
+
+	// Fill admin's 3 live blocked slots (p1, p2, p3); bob also receives all 3.
+	var adminTagP1 string
+	for i := 1; i <= 3; i++ {
+		pid := "w1:p" + string(rune('0'+i))
+		env.daemon.emitStatus(proto.AgentStatusEventData{
+			Socket:     sock,
+			PaneID:     pid,
+			Workspace:  "corral",
+			Agent:      "claude",
+			Label:      "a-" + pid,
+			TerminalID: "t-" + pid,
+			StateSeq:   1,
+			From:       herdr.StatusWorking,
+			To:         herdr.StatusBlocked,
+		})
+		nA := waitNote(t, env.notes, 3*time.Second)
+		nB := waitNote(t, env.notes, 3*time.Second)
+		if i == 1 {
+			if nA.UserID == env.uid {
+				adminTagP1 = nA.Note.Tag
+			} else {
+				adminTagP1 = nB.Note.Tag
+			}
+		}
+	}
+	if env.h.srv.agentsWaiting(env.uid) != 3 || env.h.srv.agentsWaiting(bobUID) != 3 {
+		t.Fatalf("expected 3 waiting for both users, got admin=%d bob=%d",
+			env.h.srv.agentsWaiting(env.uid), env.h.srv.agentsWaiting(bobUID))
+	}
+
+	// Bob drops one pane so bob has 2/3 while admin is still at cap 3/3.
+	env.h.srv.corraldNotify.clearBlocked(corraldAgentKey{
+		userID: bobUID,
+		acct:   hostAccountID{fingerprint: env.fp, username: "testuser"},
+		socket: sock,
+		paneID: "w1:p3",
+	})
+
+	// 4th pane (p4) enters blocked: REFUSED for admin (at cap 3/3), ACCEPTED for bob (2/3)!
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket:     sock,
+		PaneID:     "w1:p4",
+		Workspace:  "corral",
+		Agent:      "claude",
+		Label:      "a-p4",
+		TerminalID: "t-p4",
+		StateSeq:   1,
+		From:       herdr.StatusWorking,
+		To:         herdr.StatusBlocked,
+	})
+	got4 := waitNote(t, env.notes, 3*time.Second)
+	if got4.UserID != bobUID {
+		t.Fatalf("expected p4 accepted only for bob (admin at cap), got user=%d note=%+v", got4.UserID, got4.Note)
+	}
+	assertNoNote(t, env.notes, 200*time.Millisecond)
+	if env.h.srv.agentsWaiting(env.uid) != 3 {
+		t.Fatalf("admin cap refusal must preserve 3 live records, got %d", env.h.srv.agentsWaiting(env.uid))
+	}
+
+	// Admin's oldest live record (p1) was NOT evicted: leaving blocked still sends its replacement!
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket:     sock,
+		PaneID:     "w1:p1",
+		Workspace:  "corral",
+		Agent:      "claude",
+		Label:      "a-w1:p1",
+		TerminalID: "t-w1:p1",
+		StateSeq:   2,
+		From:       herdr.StatusBlocked,
+		To:         herdr.StatusWorking,
+	})
+	rA := waitNote(t, env.notes, 3*time.Second)
+	rB := waitNote(t, env.notes, 3*time.Second)
+	foundAdminRep := (rA.UserID == env.uid && rA.Note.Replace && rA.Note.Tag == adminTagP1) ||
+		(rB.UserID == env.uid && rB.Note.Replace && rB.Note.Tag == adminTagP1)
+	if !foundAdminRep {
+		t.Fatalf("expected live record p1 preserved and replaced for admin (tag %q), got %+v and %+v", adminTagP1, rA, rB)
+	}
+	if env.h.srv.agentsWaiting(env.uid) != 2 {
+		t.Fatalf("expected admin waiting=2 after p1 left blocked, got %d", env.h.srv.agentsWaiting(env.uid))
+	}
+}
+
+// 7. Item C.11 (fails on c5aa30e item #11): BeginShutdown sets a closed flag
+// making the corrald path ignore all further events and clear state.
+func TestCorraldFix3_Item11_BeginShutdownIgnoresFurtherEvents(t *testing.T) {
+	env := setupCorraldNotifyEnv(t, true)
+	const sock = "/tmp/herdr-test/shutdown.sock"
+
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket:     sock,
+		PaneID:     "w1:p1",
+		Workspace:  "corral",
+		Agent:      "claude",
+		Label:      "pre-stop",
+		TerminalID: "t-s1",
+		StateSeq:   1,
+		From:       herdr.StatusWorking,
+		To:         herdr.StatusBlocked,
+	})
+	_ = waitNote(t, env.notes, 3*time.Second)
+	if env.h.srv.agentsWaiting(env.uid) != 1 {
+		t.Fatalf("expected agentsWaiting=1 before shutdown, got %d", env.h.srv.agentsWaiting(env.uid))
+	}
+
+	env.h.srv.BeginShutdown(context.Background())
+	if env.h.srv.agentsWaiting(env.uid) != 0 {
+		t.Fatalf("expected agentsWaiting=0 after BeginShutdown, got %d", env.h.srv.agentsWaiting(env.uid))
+	}
+
+	// Further corrald events arriving while HTTP drains must be ignored completely.
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket:     sock,
+		PaneID:     "w1:p2",
+		Workspace:  "corral",
+		Agent:      "claude",
+		Label:      "post-stop",
+		TerminalID: "t-s2",
+		StateSeq:   1,
+		From:       herdr.StatusWorking,
+		To:         herdr.StatusBlocked,
+	})
+	assertNoNote(t, env.notes, 200*time.Millisecond)
+	if env.h.srv.agentsWaiting(env.uid) != 0 {
+		t.Fatalf("expected agentsWaiting=0 after post-shutdown event, got %d", env.h.srv.agentsWaiting(env.uid))
+	}
+}
+
+// 8. Per-user isolation: two Corral users on the same remote account, socket,
+// and pane get distinct tags and isolated wait records; one user's watcher or
+// dropUser never affects the other user.
 func TestCorraldNotify_TwoUsersSameRemoteAccountIsolated(t *testing.T) {
 	env := setupCorraldNotifyEnv(t, true)
 	const herdrSock = "/tmp/herdr-test/shared-acct.sock"
 
-	bob := env.h.member(env.admin, "bob")
-	bobUID := env.h.userID(bob)
-	bobHook := env.hookBase + "/bob"
-	if err := env.h.store.SaveUserSettings(context.Background(), bobUID, `{"webhook":"`+bobHook+`"}`); err != nil {
-		t.Fatal(err)
-	}
-	bobHost, err := env.h.store.CreateHost(context.Background(), &store.Host{
-		OwnerID:  bobUID,
-		Name:     "bob-devbox",
-		Address:  "127.0.0.1",
-		Port:     22,
-		Username: "testuser",
-		Auth:     store.AuthPassword,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := env.h.store.PinHostKey(context.Background(), bobUID, bobHost.ID, &store.HostKey{
-		Fingerprint: env.fp,
-		KeyType:     env.sshSrv.HostKey.Type(),
-		KeyData:     env.sshSrv.HostKey.Marshal(),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	mb, _ := proto.MarshalManifest(proto.DefaultManifest())
-	if err := env.h.store.UpsertCorraldHost(context.Background(), &store.CorraldHost{
-		HostID:           bobHost.ID,
-		State:            gw.StateRunning,
-		BoundFingerprint: env.fp,
-		BoundUsername:    "testuser",
-		BoundGateway:     "gw-notify.test",
-		ManifestJSON:     string(mb),
-		Version:          "0.3.1",
-		Release:          1000,
-		MachineID:        "0123456789ab",
-		SocketPath:       env.daemon.sockPath,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	env.h.srv.corrald.OnHostConnected(context.Background(), bobUID, bobHost.ID, "bob", env.fp, "testuser", env.sshCl)
+	bobUID, _ := attachSecondUserOnSameAccount(t, env, "bob")
 
-	// Both admin and bob have no open sessions -> both receive "needs you" on
-	// distinct per-user tags.
 	env.daemon.emitStatus(proto.AgentStatusEventData{
 		Socket:     herdrSock,
 		PaneID:     "w1:p1",
@@ -749,21 +1034,14 @@ func TestCorraldNotify_TwoUsersSameRemoteAccountIsolated(t *testing.T) {
 	} else {
 		bobTag = nB.Note.Tag
 	}
-	if env.h.srv.agentsWaiting(env.uid) != 1 || env.h.srv.agentsWaiting(bobUID) != 1 {
-		t.Fatalf("expected agentsWaiting=1 for both users, got admin=%d bob=%d",
+
+	// Admin revoked (dropUser) -> bob's wait record and badge count remain intact!
+	env.h.srv.corraldNotify.dropUser(env.uid)
+	if env.h.srv.agentsWaiting(env.uid) != 0 || env.h.srv.agentsWaiting(bobUID) != 1 {
+		t.Fatalf("dropUser(admin) must not affect bob: admin=%d bob=%d",
 			env.h.srv.agentsWaiting(env.uid), env.h.srv.agentsWaiting(bobUID))
 	}
 
-	// Admin opens a terminal session (clearing admin's corrald state & wait
-	// records) -> bob's wait record and badge count MUST remain intact!
-	adminSess := startNotifySession(t, env, env.uid, env.hostID, env.hostName, "")
-	defer adminSess.Close("done")
-	env.h.srv.corraldNotify.clearAccount(env.uid, hostAccountID{fingerprint: env.fp, username: "testuser"})
-	if env.h.srv.agentsWaiting(bobUID) != 1 {
-		t.Fatalf("clearing admin's account must not affect bob's agentsWaiting, got %d", env.h.srv.agentsWaiting(bobUID))
-	}
-
-	// Agent leaves blocked -> only bob receives the silent replacement on bob's tag.
 	env.daemon.emitStatus(proto.AgentStatusEventData{
 		Socket:     herdrSock,
 		PaneID:     "w1:p1",
@@ -782,199 +1060,14 @@ func TestCorraldNotify_TwoUsersSameRemoteAccountIsolated(t *testing.T) {
 	assertNoNote(t, env.notes, 200*time.Millisecond)
 }
 
-// 4. Hosts WITHOUT corrald must behave byte-for-byte like main 41d32f4,
-// covering every non-corrald regression from review p2c-b (items 2, 3, 4, 6, 7).
-func TestNoCorrald_Main41d32f4Parity_P2cbScenarios(t *testing.T) {
-	env := setupCorraldNotifyEnv(t, false)
-	origDelay := waitScreenDelay
-	waitScreenDelay = 80 * time.Millisecond
-	t.Cleanup(func() { waitScreenDelay = origDelay })
-
-	hostRec, err := env.h.store.Host(context.Background(), env.uid, env.hostID)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Verify corrald never subscribes or pushes on a corrald-disabled host.
-	env.h.srv.corrald.OnHostConnected(context.Background(), env.uid, env.hostID, "admin", env.fp, "testuser", env.sshCl)
-	time.Sleep(60 * time.Millisecond)
-	if got := env.daemon.watchCalls.Load(); got != 0 {
-		t.Fatalf("expected 0 agent.watch calls on corrald-disabled host, got %d", got)
-	}
-	env.h.srv.onCorraldAgentStatus([]gw.HostUserRef{{HostID: env.hostID, UserID: env.uid, Fingerprint: env.fp, SSHUser: "testuser"}}, proto.AgentStatusEventData{
-		Socket: "/tmp/herdr-test/off.sock",
-		PaneID: "w1:p9",
-		Agent:  "claude",
-		From:   herdr.StatusWorking,
-		To:     herdr.StatusBlocked,
-	})
-	assertNoWebhook(t, env.webhooks, 150*time.Millisecond)
-
-	// p2c-b #2: Two terminal sessions A and B watch the same pane; A starts
-	// reading screen for blocked, B also receives blocked, A closes during the
-	// screen read -> B still delivers the "needs you" alert with B's legacy tag.
-	const sock2 = "/tmp/herdr-test/p2cb-2.sock"
-	sessA := startNotifySession(t, env, env.uid, env.hostID, env.hostName, sock2)
-	sessB := startNotifySession(t, env, env.uid, env.hostID, env.hostName, sock2)
-	tr2 := herdr.Transition{
-		Pane: herdr.Pane{
-			ID:          "w1:p2",
-			Agent:       "claude",
-			Label:       "two-sess",
-			AgentStatus: herdr.StatusBlocked,
-			TerminalID:  "tid-2",
-			StateSeq:    1,
-		},
-		Workspace: "corral",
-		From:      herdr.StatusWorking,
-		To:        herdr.StatusBlocked,
-	}
-	env.h.srv.onHerdrTransition(sessA, hostRec, tr2)
-	env.h.srv.onHerdrTransition(sessB, hostRec, tr2)
-	sessA.Close("first session closed mid-read")
-	env.h.srv.endSessionAlerts(sessA)
-
-	wh2 := waitWebhook(t, env.webhooks, 3*time.Second)
-	if wh2.Title != "two-sess needs you" || wh2.URL != agentAddress(sessB.ID, "w1:p2") {
-		t.Fatalf("p2c-b #2: expected live session B to deliver alert, got %+v", wh2)
-	}
-
-	// p2c-b #3: Ending session B while its "needs you" alert is active removes
-	// it from waitAlerts.sent and dispatches the "<host>: session ended"
-	// replacement on B's legacy tag (replacements are push-device-only, not webhooks).
-	wantTagB := waitTagPrefix(sessB.ID) + "w1-p2"
-	env.h.srv.waitAlerts.mu.Lock()
-	_, hadB := env.h.srv.waitAlerts.sent[wantTagB]
-	env.h.srv.waitAlerts.mu.Unlock()
-	if !hadB {
-		t.Fatalf("expected waitAlerts.sent[%q] present for legacy terminal alert", wantTagB)
-	}
-	sessB.Close("ended")
-	env.h.srv.endSessionAlerts(sessB)
-	env.h.srv.waitAlerts.mu.Lock()
-	_, stillB := env.h.srv.waitAlerts.sent[wantTagB]
-	env.h.srv.waitAlerts.mu.Unlock()
-	if stillB {
-		t.Fatalf("p2c-b #3: expected endSessionAlerts to consume waitAlerts.sent[%q]", wantTagB)
-	}
-
-	// p2c-b #4: Claude enters blocked -> blocked->done while bgProber reports
-	// bgRunning -> "no longer waits for you" replacement consumes the waitAlert;
-	// later bgProber reports bgNone and bg.setBack replays working->done with
-	// the SAME (TerminalID, StateSeq) -> "finished" MUST be sent (not deduped).
-	waitScreenDelay = time.Millisecond
-	sess4 := startNotifySession(t, env, env.uid, env.hostID, env.hostName, "/tmp/herdr-test/p2cb-4.sock")
-	tr4 := herdr.Transition{
-		Pane: herdr.Pane{
-			ID:          "w1:p4",
-			Agent:       "claude",
-			Label:       "bg-legacy",
-			AgentStatus: herdr.StatusBlocked,
-			TerminalID:  "tid-4",
-			StateSeq:    1,
-		},
-		Workspace: "corral",
-		From:      herdr.StatusWorking,
-		To:        herdr.StatusBlocked,
-	}
-	env.h.srv.onHerdrTransition(sess4, hostRec, tr4)
-	_ = waitWebhook(t, env.webhooks, 3*time.Second) // needs you
-
-	settled := make(chan struct{})
-	close(settled)
-	bg := newBgProber(nil)
-	bg.panes["w1:p4"] = &bgPane{state: bgRunning, settled: settled}
-	env.h.srv.herdrSocks.setBg(sess4.ID, bg)
-
-	tr4.Pane.StateSeq = 2
-	tr4.Pane.AgentStatus = herdr.StatusDone
-	tr4.From = herdr.StatusBlocked
-	tr4.To = herdr.StatusDone
-	env.h.srv.onHerdrTransition(sess4, hostRec, tr4)
-	// Wait briefly for the async blocked->done replacement goroutine to finish.
-	time.Sleep(50 * time.Millisecond)
-
-	// Reset Notifier burst window by swapping in a fresh Notifier (simulating
-	// >20s passing while background subagents ran) without sleeping 21 seconds.
-	freshN, err := notify.New(context.Background(), env.h.store, slog.New(slog.NewTextHandler(io.Discard, nil)), notify.Options{
-		LoginValid:      env.h.auth.LoginValid,
-		WebhookPrefixes: []string{env.hookBase + "/"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	freshN.SetBadges(env.h.srv.agentsWaiting)
-	env.h.srv.notifier = freshN
-
-	bg.mu.Lock()
-	bg.panes["w1:p4"].state = bgNone
-	bg.panes["w1:p4"].said = "Subagents completed."
-	bg.mu.Unlock()
-
-	tr4.From = herdr.StatusWorking
-	env.h.srv.onHerdrTransition(sess4, hostRec, tr4)
-	whFin := waitWebhook(t, env.webhooks, 3*time.Second)
-	if whFin.Title != "bg-legacy finished" || !strings.Contains(whFin.Body, "Subagents completed.") {
-		t.Fatalf("p2c-b #4: expected finished alert on bg.setBack replay, got %+v", whFin)
-	}
-
-	// p2c-b #6: Old herdr (no TerminalID/StateSeq): session 6A sees
-	// working -> blocked and ends; fresh session 6B on the same host/socket sees
-	// working -> blocked -> MUST deliver (never swallowed by stale state).
-	const sock6 = "/tmp/herdr-test/p2cb-6.sock"
-	sess6A := startNotifySession(t, env, env.uid, env.hostID, env.hostName, sock6)
-	tr6 := herdr.Transition{
-		Pane: herdr.Pane{
-			ID:          "w1:p6",
-			Agent:       "claude",
-			Label:       "old-herdr",
-			AgentStatus: herdr.StatusBlocked,
-		},
-		Workspace: "corral",
-		From:      herdr.StatusWorking,
-		To:        herdr.StatusBlocked,
-	}
-	env.h.srv.onHerdrTransition(sess6A, hostRec, tr6)
-	wh6A := waitWebhook(t, env.webhooks, 3*time.Second)
-	if wh6A.Title != "old-herdr needs you" {
-		t.Fatalf("p2c-b #6: expected session 6A alert, got %+v", wh6A)
-	}
-	sess6A.Close("done")
-	env.h.srv.endSessionAlerts(sess6A)
-
-	sess6B := startNotifySession(t, env, env.uid, env.hostID, env.hostName, sock6)
-	env.h.srv.onHerdrTransition(sess6B, hostRec, tr6)
-	wh6B := waitWebhook(t, env.webhooks, 3*time.Second)
-	if wh6B.Title != "old-herdr needs you" || wh6B.URL != agentAddress(sess6B.ID, "w1:p6") {
-		t.Fatalf("p2c-b #6: fresh session 6B working->blocked must not be swallowed, got %+v", wh6B)
-	}
-
-	// p2c-b #7: A terminal waitAlert older than 24h must NOT be evicted by a
-	// global 24h sweep when another pane starts waiting.
-	var wa waitAlerts
-	oldTag := waitTagPrefix("0123456789abcdef") + "w1-p7"
-	wOld := wa.begin(oldTag)
-	wa.send(&waitAlert{tag: oldTag, wait: wOld, user: env.uid, session: "0123456789abcdef"}, func() bool { return true })
-	wa.mu.Lock()
-	wa.sent[oldTag].at = time.Now().Add(-25 * time.Hour)
-	wa.mu.Unlock()
-	wa.begin(waitTagPrefix("fedcba9876543210") + "w1-p8")
-	if got := wa.end(oldTag); got == nil {
-		t.Fatal("p2c-b #7: terminal waitAlerts must not drop >24h sent alerts during unrelated begin()")
-	}
-}
-
-// 5. Socket + pane scoped looking-at-it suppression and badge counts
-// (Requirement C2).
+// 9. Socket + pane scoped looking-at-it suppression and badge counts.
 func TestCorraldNotify_SocketScopedLookingAtItAndBadgeCount(t *testing.T) {
 	env := setupCorraldNotifyEnv(t, true)
 	const sockA = "/tmp/herdr-test/sock-a.sock"
 	const sockB = "/tmp/herdr-test/sock-b.sock"
 
-	// Simulate a session that was watching sockA and just closed while the user
-	// was still looking at w1:p1 on the agents page (within lookTTL).
 	acct := hostAccountID{fingerprint: env.fp, username: "testuser"}
-	env.h.srv.corraldNotify.noteClosedSession("closed-sess-a", env.uid, acct, sockA)
+	env.h.srv.corraldNotify.noteHerdrWatcherStopped("closed-sess-a", env.uid, acct, sockA, nil)
 	env.h.srv.looks.note("closed-sess-a", "w1:p1", "look-a")
 
 	// sockA w1:p1 is actively looked at -> suppressed.
@@ -1008,7 +1101,7 @@ func TestCorraldNotify_SocketScopedLookingAtItAndBadgeCount(t *testing.T) {
 		t.Fatalf("expected alert for socket B agent-b, got %+v", got.Note)
 	}
 
-	// After unlook on sockA, next transition on sockA alerts normally.
+	// Clear sockA w1:p1 so only sockB w1:p1 is blocked.
 	env.h.srv.looks.end("closed-sess-a", "w1:p1", "look-a")
 	env.daemon.emitStatus(proto.AgentStatusEventData{
 		Socket:     sockA,
@@ -1018,16 +1111,12 @@ func TestCorraldNotify_SocketScopedLookingAtItAndBadgeCount(t *testing.T) {
 		Label:      "agent-a",
 		TerminalID: "t-a",
 		StateSeq:   2,
-		From:       herdr.StatusWorking,
-		To:         herdr.StatusDone,
+		From:       herdr.StatusBlocked,
+		To:         herdr.StatusWorking,
 	})
-	gotA := waitNote(t, env.notes, 3*time.Second)
-	if gotA.Note.Title != "agent-a finished" {
-		t.Fatalf("expected alert for socket A after unlook, got %+v", gotA.Note)
-	}
+	assertNoNote(t, env.notes, 150*time.Millisecond) // never alerted on sockA, so no replacement
 
-	// Badge count scoping: watching sockB on a DIFFERENT host (different SSH
-	// host key) must NOT hide env.hostID's blocked agent on sockB.
+	// Watching sockB on a DIFFERENT host (different SSH key) must NOT hide env.hostID's badge.
 	hostOther, err := env.h.store.CreateHost(context.Background(), &store.Host{
 		OwnerID:  env.uid,
 		Name:     "host-other",
@@ -1046,7 +1135,7 @@ func TestCorraldNotify_SocketScopedLookingAtItAndBadgeCount(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	sessOther := startNotifySession(t, env, env.uid, hostOther.ID, hostOther.Name, sockB)
+	sessOther := startNotifySession(t, env, env.uid, hostOther.ID, hostOther.Name, "herdr", sockB)
 	snapOther := &herdr.Snapshot{Panes: []herdr.Pane{{ID: "w1:p1", AgentStatus: herdr.StatusWorking}}}
 	env.h.srv.herdrSocks.setServer(sessOther.ID, "srv-other", env.uid, func() (*herdr.Snapshot, time.Time) {
 		return snapOther, time.Now()
@@ -1060,375 +1149,13 @@ func TestCorraldNotify_SocketScopedLookingAtItAndBadgeCount(t *testing.T) {
 	}
 }
 
-// 6. Delivery-time re-checks after async convo.tails read:
-//   - disconnect during blocked -> done tail read -> no replacement sent
-//   - agent resumes working during working -> done tail read -> no stale finished sent
-//   - terminal session opens during working -> done tail read -> no corrald alert sent
-func TestCorraldNotify_DeliveryTimeChecksAfterAsyncRead(t *testing.T) {
-	// (a) Disconnect during blocked -> done async tail read -> no send.
-	t.Run("blocked_to_done_disconnect", func(t *testing.T) {
-		env := setupCorraldNotifyEnv(t, true)
-		const sock = "/tmp/herdr-test/disc-b2d.sock"
-		logPath := "/tmp/disc-b2d.jsonl"
-		env.daemon.setTail(logPath, `{"type":"assistant","message":{"content":[{"type":"text","text":"After disconnect."}]}}`+"\n")
-
-		env.daemon.emitStatus(proto.AgentStatusEventData{
-			Socket:     sock,
-			PaneID:     "w1:p1",
-			Workspace:  "corral",
-			Agent:      "claude",
-			Label:      "d1",
-			TerminalID: "t-d1",
-			StateSeq:   1,
-			From:       herdr.StatusWorking,
-			To:         herdr.StatusBlocked,
-		})
-		_ = waitNote(t, env.notes, 3*time.Second)
-
-		entered := make(chan struct{}, 1)
-		release := make(chan struct{})
-		env.daemon.setOnTails(func([]string) {
-			select {
-			case entered <- struct{}{}:
-			default:
-			}
-			<-release
-		})
-
-		env.daemon.emitStatus(proto.AgentStatusEventData{
-			Socket:     sock,
-			PaneID:     "w1:p1",
-			Workspace:  "corral",
-			Agent:      "claude",
-			Label:      "d1",
-			TerminalID: "t-d1",
-			StateSeq:   2,
-			From:       herdr.StatusBlocked,
-			To:         herdr.StatusDone,
-			LogPath:    logPath,
-		})
-		select {
-		case <-entered:
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for convo.tails")
-		}
-		env.h.srv.corrald.DetachHost(env.hostID)
-		close(release)
-		assertNoNote(t, env.notes, 250*time.Millisecond)
-		if env.h.srv.agentsWaiting(env.uid) != 0 {
-			t.Fatalf("expected agentsWaiting=0 after disconnect, got %d", env.h.srv.agentsWaiting(env.uid))
-		}
-	})
-
-	// (b) Agent resumes working during working -> done async tail read -> no send.
-	t.Run("working_to_done_resumed", func(t *testing.T) {
-		env := setupCorraldNotifyEnv(t, true)
-		const sock = "/tmp/herdr-test/resumed.sock"
-		logPath := "/tmp/resumed.jsonl"
-		env.daemon.setTail(logPath, `{"type":"assistant","message":{"content":[{"type":"text","text":"Stale turn."}]}}`+"\n")
-
-		entered := make(chan struct{}, 1)
-		release := make(chan struct{})
-		env.daemon.setOnTails(func([]string) {
-			select {
-			case entered <- struct{}{}:
-			default:
-			}
-			<-release
-		})
-
-		env.daemon.emitStatus(proto.AgentStatusEventData{
-			Socket:     sock,
-			PaneID:     "w1:p1",
-			Workspace:  "corral",
-			Agent:      "claude",
-			Label:      "busy",
-			TerminalID: "t-busy",
-			StateSeq:   1,
-			From:       herdr.StatusWorking,
-			To:         herdr.StatusDone,
-			LogPath:    logPath,
-		})
-		select {
-		case <-entered:
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for convo.tails")
-		}
-		env.daemon.emitStatus(proto.AgentStatusEventData{
-			Socket:     sock,
-			PaneID:     "w1:p1",
-			Workspace:  "corral",
-			Agent:      "claude",
-			Label:      "busy",
-			TerminalID: "t-busy",
-			StateSeq:   2,
-			From:       herdr.StatusDone,
-			To:         herdr.StatusWorking,
-		})
-		time.Sleep(50 * time.Millisecond)
-		close(release)
-		assertNoNote(t, env.notes, 250*time.Millisecond)
-	})
-
-	// (c) Terminal session opens during working -> done async tail read -> no send.
-	t.Run("working_to_done_session_opened", func(t *testing.T) {
-		env := setupCorraldNotifyEnv(t, true)
-		const sock = "/tmp/herdr-test/sess-open.sock"
-		logPath := "/tmp/sess-open.jsonl"
-		env.daemon.setTail(logPath, `{"type":"assistant","message":{"content":[{"type":"text","text":"Done text."}]}}`+"\n")
-
-		entered := make(chan struct{}, 1)
-		release := make(chan struct{})
-		env.daemon.setOnTails(func([]string) {
-			select {
-			case entered <- struct{}{}:
-			default:
-			}
-			<-release
-		})
-
-		env.daemon.emitStatus(proto.AgentStatusEventData{
-			Socket:     sock,
-			PaneID:     "w1:p1",
-			Workspace:  "corral",
-			Agent:      "claude",
-			Label:      "opened",
-			TerminalID: "t-open",
-			StateSeq:   1,
-			From:       herdr.StatusWorking,
-			To:         herdr.StatusDone,
-			LogPath:    logPath,
-		})
-		select {
-		case <-entered:
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for convo.tails")
-		}
-		_ = startNotifySession(t, env, env.uid, env.hostID, env.hostName, "")
-		close(release)
-		assertNoNote(t, env.notes, 250*time.Millisecond)
-	})
-}
-
-// 7. Background sub-agents (p2c-b #5 / Requirement C): when "done" is held
-// because pendingBackgroundAgentCount > 0, corrald schedules periodic
-// convo.tails re-checks and sends "finished" once the count reaches 0 while
-// still done — WITHOUT requiring a second working -> done event — and stops on
-// disconnect, state change, or user change.
-func TestCorraldNotify_BgSubagentRecheckAndStopConditions(t *testing.T) {
-	origInterval := corraldBgRecheckInterval
-	origMaxWait := corraldBgRecheckMaxWait
-	corraldBgRecheckInterval = 30 * time.Millisecond
-	corraldBgRecheckMaxWait = 5 * time.Second
-	t.Cleanup(func() {
-		corraldBgRecheckInterval = origInterval
-		corraldBgRecheckMaxWait = origMaxWait
-	})
-
-	tailRunning := strings.Join([]string{
-		`{"type":"assistant","message":{"content":[{"type":"text","text":"Dispatched two subagents."}]}}`,
-		`{"type":"system","subtype":"turn_duration","uuid":"u-turn-1","pendingBackgroundAgentCount":2}`,
-	}, "\n") + "\n"
-	tailCompleted := tailRunning + strings.Join([]string{
-		`{"type":"user","message":{"role":"user","content":"<task-notification>\n<task-id>bg-1</task-id>\n<status>completed</status>\n<summary>Agent \"w1\" finished</summary>\n</task-notification>"}}`,
-		`{"type":"user","message":{"role":"user","content":"<task-notification>\n<task-id>bg-2</task-id>\n<status>completed</status>\n<summary>Agent \"w2\" finished</summary>\n</task-notification>"}}`,
-	}, "\n") + "\n"
-
-	// (a) Single working -> done held while pendingBackgroundAgentCount=2, then
-	// log updates to 0 pending without any second agent.status -> re-check sends "finished"!
-	t.Run("sends_done_without_second_transition", func(t *testing.T) {
-		env := setupCorraldNotifyEnv(t, true)
-		const sock = "/tmp/herdr-test/bg-recheck.sock"
-		logPath := "/tmp/bg-recheck.jsonl"
-		env.daemon.setTail(logPath, tailRunning)
-
-		env.daemon.emitStatus(proto.AgentStatusEventData{
-			Socket:     sock,
-			PaneID:     "w1:p1",
-			Workspace:  "corral",
-			Agent:      "claude",
-			Label:      "bg-agent",
-			TerminalID: "t-bg1",
-			StateSeq:   1,
-			From:       herdr.StatusWorking,
-			To:         herdr.StatusDone,
-			LogPath:    logPath,
-		})
-		assertNoNote(t, env.notes, 120*time.Millisecond)
-
-		// Subagents finish in the transcript; NO second working -> done event emitted!
-		env.daemon.setTail(logPath, tailCompleted)
-
-		got := waitNote(t, env.notes, 3*time.Second)
-		if got.Note.Title != "bg-agent finished" || !strings.Contains(got.Note.Body, "Dispatched two subagents.") {
-			t.Fatalf("expected finished alert from bg re-check, got %+v", got.Note)
-		}
-		assertNoNote(t, env.notes, 150*time.Millisecond)
-	})
-
-	// (b) Stops on disconnect, state change, and user loss/disable.
-	t.Run("stops_on_disconnect_state_change_and_user_change", func(t *testing.T) {
-		env := setupCorraldNotifyEnv(t, true)
-		const sock = "/tmp/herdr-test/bg-stop.sock"
-
-		// Sub-test 1: state change (done -> working) cancels re-check.
-		lp1 := "/tmp/bg-stop-1.jsonl"
-		env.daemon.setTail(lp1, tailRunning)
-		env.daemon.emitStatus(proto.AgentStatusEventData{
-			Socket:     sock,
-			PaneID:     "w1:p1",
-			Workspace:  "corral",
-			Agent:      "claude",
-			Label:      "bg-s1",
-			TerminalID: "t-s1",
-			StateSeq:   1,
-			From:       herdr.StatusWorking,
-			To:         herdr.StatusDone,
-			LogPath:    lp1,
-		})
-		time.Sleep(60 * time.Millisecond)
-		env.daemon.emitStatus(proto.AgentStatusEventData{
-			Socket:     sock,
-			PaneID:     "w1:p1",
-			Workspace:  "corral",
-			Agent:      "claude",
-			Label:      "bg-s1",
-			TerminalID: "t-s1",
-			StateSeq:   2,
-			From:       herdr.StatusDone,
-			To:         herdr.StatusWorking,
-		})
-		time.Sleep(50 * time.Millisecond)
-		env.daemon.setTail(lp1, tailCompleted)
-		assertNoNote(t, env.notes, 150*time.Millisecond)
-
-		// Sub-test 2: user loss (dropUser) cancels re-check.
-		lp2 := "/tmp/bg-stop-2.jsonl"
-		env.daemon.setTail(lp2, tailRunning)
-		env.daemon.emitStatus(proto.AgentStatusEventData{
-			Socket:     sock,
-			PaneID:     "w1:p2",
-			Workspace:  "corral",
-			Agent:      "claude",
-			Label:      "bg-s2",
-			TerminalID: "t-s2",
-			StateSeq:   1,
-			From:       herdr.StatusWorking,
-			To:         herdr.StatusDone,
-			LogPath:    lp2,
-		})
-		time.Sleep(60 * time.Millisecond)
-		env.h.srv.corraldNotify.dropUser(env.uid)
-		env.daemon.setTail(lp2, tailCompleted)
-		assertNoNote(t, env.notes, 150*time.Millisecond)
-
-		// Sub-test 3: host disconnect cancels re-check.
-		lp3 := "/tmp/bg-stop-3.jsonl"
-		env.daemon.setTail(lp3, tailRunning)
-		env.daemon.emitStatus(proto.AgentStatusEventData{
-			Socket:     sock,
-			PaneID:     "w1:p3",
-			Workspace:  "corral",
-			Agent:      "claude",
-			Label:      "bg-s3",
-			TerminalID: "t-s3",
-			StateSeq:   1,
-			From:       herdr.StatusWorking,
-			To:         herdr.StatusDone,
-			LogPath:    lp3,
-		})
-		time.Sleep(60 * time.Millisecond)
-		env.h.srv.corrald.DetachHost(env.hostID)
-		env.daemon.setTail(lp3, tailCompleted)
-		assertNoNote(t, env.notes, 150*time.Millisecond)
-	})
-}
-
-// 8. Corrald wait-alert records are completely separate from terminal
-// waitAlerts, dropped on disconnect/removal/user loss, and bounded by TTL & cap.
-func TestCorraldNotify_WaitsDroppedAndBounded(t *testing.T) {
-	env := setupCorraldNotifyEnv(t, true)
-	const sock = "/tmp/herdr-test/waits.sock"
-	acct := hostAccountID{fingerprint: env.fp, username: "testuser"}
-
-	env.daemon.emitStatus(proto.AgentStatusEventData{
-		Socket:     sock,
-		PaneID:     "w1:p1",
-		Workspace:  "corral",
-		Agent:      "claude",
-		Label:      "ephemeral",
-		TerminalID: "t-w1",
-		StateSeq:   1,
-		From:       herdr.StatusWorking,
-		To:         herdr.StatusBlocked,
-	})
-	_ = waitNote(t, env.notes, 3*time.Second)
-
-	key := corraldAgentKey{userID: env.uid, acct: acct, socket: sock, paneID: "w1:p1"}
-	env.h.srv.corraldNotify.waitMu.Lock()
-	_, inCorraldWaits := env.h.srv.corraldNotify.waits[key]
-	env.h.srv.corraldNotify.waitMu.Unlock()
-	if !inCorraldWaits {
-		t.Fatal("expected wait record in corraldNotify.waits")
-	}
-	env.h.srv.waitAlerts.mu.Lock()
-	termLen := len(env.h.srv.waitAlerts.sent) + len(env.h.srv.waitAlerts.waiting)
-	env.h.srv.waitAlerts.mu.Unlock()
-	if termLen != 0 {
-		t.Fatalf("corrald path must not write to terminal waitAlerts, got %d entries", termLen)
-	}
-
-	// Disconnect drops corrald wait records.
-	env.h.srv.corrald.DetachHost(env.hostID)
-	env.h.srv.corraldNotify.waitMu.Lock()
-	_, afterDisc := env.h.srv.corraldNotify.waits[key]
-	env.h.srv.corraldNotify.waitMu.Unlock()
-	if afterDisc {
-		t.Fatal("expected corrald wait record dropped on host disconnect")
-	}
-
-	// Capacity cap and TTL prune corrald waits without touching terminal waitAlerts.
-	origTTL, origMax := corraldWaitTTL, corraldWaitMax
-	corraldWaitTTL = 50 * time.Millisecond
-	corraldWaitMax = 3
-	t.Cleanup(func() {
-		corraldWaitTTL = origTTL
-		corraldWaitMax = origMax
-	})
-
-	var cn corraldNotifier
-	for i := 0; i < 6; i++ {
-		k := corraldAgentKey{userID: 1, acct: acct, socket: sock, paneID: "w1:p" + string(rune('1'+i))}
-		seq := cn.beginWait(k, "tag-"+k.paneID)
-		cn.sendWait(k, seq, func() bool { return true })
-	}
-	cn.waitMu.Lock()
-	gotCap := len(cn.waits)
-	cn.waitMu.Unlock()
-	if gotCap > 3 {
-		t.Fatalf("expected corrald waits capped at 3, got %d", gotCap)
-	}
-
-	time.Sleep(70 * time.Millisecond)
-	kFresh := corraldAgentKey{userID: 1, acct: acct, socket: sock, paneID: "w1:p9"}
-	seqFresh := cn.beginWait(kFresh, "tag-fresh")
-	cn.sendWait(kFresh, seqFresh, func() bool { return true })
-	cn.waitMu.Lock()
-	gotAfterTTL := len(cn.waits)
-	_, hasFresh := cn.waits[kFresh]
-	cn.waitMu.Unlock()
-	if gotAfterTTL != 1 || !hasFresh {
-		t.Fatalf("expected TTL to expire old corrald waits leaving only fresh (len=%d fresh=%v)", gotAfterTTL, hasFresh)
-	}
-}
-
-// 9. User settings respected & two sockets with same pane ID independent.
-func TestCorraldNotify_SettingsAndIndependentSockets(t *testing.T) {
+// 10. Disconnect, user settings, pause, and independent sockets.
+func TestCorraldNotify_DisconnectSettingsAndIndependentSockets(t *testing.T) {
 	env := setupCorraldNotifyEnv(t, true)
 	const sockA = "/tmp/herdr-test/ind-a.sock"
 	const sockB = "/tmp/herdr-test/ind-b.sock"
 
-	// Two sockets with same pane ID (no TerminalID/StateSeq) -> independent alerts, distinct tags.
+	// Two sockets with same pane ID -> independent alerts, distinct tags.
 	env.daemon.emitStatus(proto.AgentStatusEventData{
 		Socket:    sockA,
 		PaneID:    "w1:p1",
@@ -1453,28 +1180,11 @@ func TestCorraldNotify_SettingsAndIndependentSockets(t *testing.T) {
 	if nA.Note.Tag == nB.Note.Tag {
 		t.Fatalf("expected distinct tags for two sockets with same pane id, both got %q", nA.Note.Tag)
 	}
-
-	// chime="off" -> finished alert has Quiet=true.
-	if err := env.h.store.SaveUserSettings(context.Background(), env.uid, `{"webhook":"`+env.hookURL+`","chime":"off"}`); err != nil {
-		t.Fatal(err)
-	}
-	env.daemon.emitStatus(proto.AgentStatusEventData{
-		Socket:     sockA,
-		PaneID:     "w1:p4",
-		Workspace:  "corral",
-		Agent:      "claude",
-		Label:      "quiet-agent",
-		TerminalID: "t-q",
-		StateSeq:   1,
-		From:       herdr.StatusWorking,
-		To:         herdr.StatusDone,
-	})
-	gotQ := waitNote(t, env.notes, 3*time.Second)
-	if !gotQ.Note.Quiet {
-		t.Fatalf("expected Quiet=true when chime=off, got %+v", gotQ.Note)
+	if env.h.srv.agentsWaiting(env.uid) != 2 {
+		t.Fatalf("expected agentsWaiting=2, got %d", env.h.srv.agentsWaiting(env.uid))
 	}
 
-	// Clearing webhook (no push subscriptions) suppresses pushes and unsubscribes agent.watch.
+	// Clearing webhook unsubscribes agent.watch and suppresses pushes.
 	if err := env.h.store.SaveUserSettings(context.Background(), env.uid, `{"webhook":""}`); err != nil {
 		t.Fatal(err)
 	}
@@ -1484,9 +1194,9 @@ func TestCorraldNotify_SettingsAndIndependentSockets(t *testing.T) {
 		PaneID:     "w1:p4",
 		Workspace:  "corral",
 		Agent:      "claude",
-		Label:      "quiet-agent",
-		TerminalID: "t-q",
-		StateSeq:   2,
+		Label:      "disabled",
+		TerminalID: "t-d",
+		StateSeq:   1,
 		From:       herdr.StatusWorking,
 		To:         herdr.StatusBlocked,
 	})
@@ -1497,23 +1207,190 @@ func TestCorraldNotify_SettingsAndIndependentSockets(t *testing.T) {
 		t.Fatal("expected agent.unwatch after user disabled all notifications")
 	}
 
-	// Pausing corrald suppresses corrald pushes even if webhook is re-enabled.
+	// Re-enable webhook, then disconnect host -> clears corrald waits & badges and stops pushes.
 	if err := env.h.store.SaveUserSettings(context.Background(), env.uid, `{"webhook":"`+env.hookURL+`"}`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := env.h.store.SetCorraldUserPaused(context.Background(), env.hostID, env.uid, true); err != nil {
-		t.Fatal(err)
+	env.h.srv.corrald.DetachHost(env.hostID)
+	if env.h.srv.agentsWaiting(env.uid) != 0 {
+		t.Fatalf("expected agentsWaiting=0 after disconnect, got %d", env.h.srv.agentsWaiting(env.uid))
 	}
-	env.daemon.emitStatus(proto.AgentStatusEventData{
+	env.h.srv.onCorraldAgentStatus([]gw.HostUserRef{{HostID: env.hostID, UserID: env.uid, Fingerprint: env.fp, SSHUser: "testuser"}}, proto.AgentStatusEventData{
 		Socket:     sockA,
 		PaneID:     "w1:p5",
 		Workspace:  "corral",
 		Agent:      "claude",
-		Label:      "paused-agent",
-		TerminalID: "t-p",
+		Label:      "after-disc",
+		TerminalID: "t-ad",
 		StateSeq:   1,
 		From:       herdr.StatusWorking,
 		To:         herdr.StatusBlocked,
 	})
 	assertNoNote(t, env.notes, 200*time.Millisecond)
+}
+
+// 11. Hosts WITHOUT corrald must behave byte-for-byte like main 41d32f4,
+// covering every non-corrald regression from review p2c-b (items 2, 3, 4, 6, 7).
+func TestNoCorrald_Main41d32f4Parity_P2cbScenarios(t *testing.T) {
+	env := setupCorraldNotifyEnv(t, false)
+	origDelay := waitScreenDelay
+	waitScreenDelay = 80 * time.Millisecond
+	t.Cleanup(func() { waitScreenDelay = origDelay })
+
+	hostRec, err := env.h.store.Host(context.Background(), env.uid, env.hostID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify corrald never subscribes or pushes on a corrald-disabled host.
+	env.h.srv.corrald.OnHostConnected(context.Background(), env.uid, env.hostID, "admin", env.fp, "testuser", env.sshCl)
+	time.Sleep(60 * time.Millisecond)
+	if got := env.daemon.watchCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 agent.watch calls on corrald-disabled host, got %d", got)
+	}
+	env.h.srv.onCorraldAgentStatus([]gw.HostUserRef{{HostID: env.hostID, UserID: env.uid, Fingerprint: env.fp, SSHUser: "testuser"}}, proto.AgentStatusEventData{
+		Socket: "/tmp/herdr-test/off.sock",
+		PaneID: "w1:p9",
+		Agent:  "claude",
+		From:   herdr.StatusWorking,
+		To:     herdr.StatusBlocked,
+	})
+	assertNoWebhook(t, env.webhooks, 150*time.Millisecond)
+
+	// p2c-b #2: Two terminal sessions A and B watch the same pane; A closes mid-read -> B still sends.
+	const sock2 = "/tmp/herdr-test/p2cb-2.sock"
+	sessA := startNotifySession(t, env, env.uid, env.hostID, env.hostName, "herdr", sock2)
+	sessB := startNotifySession(t, env, env.uid, env.hostID, env.hostName, "herdr", sock2)
+	tr2 := herdr.Transition{
+		Pane: herdr.Pane{
+			ID:          "w1:p2",
+			Agent:       "claude",
+			Label:       "two-sess",
+			AgentStatus: herdr.StatusBlocked,
+			TerminalID:  "tid-2",
+			StateSeq:    1,
+		},
+		Workspace: "corral",
+		From:      herdr.StatusWorking,
+		To:        herdr.StatusBlocked,
+	}
+	env.h.srv.onHerdrTransition(sessA, hostRec, tr2)
+	env.h.srv.onHerdrTransition(sessB, hostRec, tr2)
+	sessA.Close("first session closed mid-read")
+	env.h.srv.endSessionAlerts(sessA)
+
+	wh2 := waitWebhook(t, env.webhooks, 3*time.Second)
+	if wh2.Title != "two-sess needs you" || wh2.URL != agentAddress(sessB.ID, "w1:p2") {
+		t.Fatalf("p2c-b #2: expected live session B to deliver alert, got %+v", wh2)
+	}
+
+	// p2c-b #3: Ending session B consumes its waitAlerts.sent entry on legacy tag.
+	wantTagB := waitTagPrefix(sessB.ID) + "w1-p2"
+	env.h.srv.waitAlerts.mu.Lock()
+	_, hadB := env.h.srv.waitAlerts.sent[wantTagB]
+	env.h.srv.waitAlerts.mu.Unlock()
+	if !hadB {
+		t.Fatalf("expected waitAlerts.sent[%q] present for legacy terminal alert", wantTagB)
+	}
+	sessB.Close("ended")
+	env.h.srv.endSessionAlerts(sessB)
+	env.h.srv.waitAlerts.mu.Lock()
+	_, stillB := env.h.srv.waitAlerts.sent[wantTagB]
+	env.h.srv.waitAlerts.mu.Unlock()
+	if stillB {
+		t.Fatalf("p2c-b #3: expected endSessionAlerts to consume waitAlerts.sent[%q]", wantTagB)
+	}
+
+	// p2c-b #4: blocked->done with bgRunning then bg.setBack replay delivers "finished".
+	waitScreenDelay = time.Millisecond
+	sess4 := startNotifySession(t, env, env.uid, env.hostID, env.hostName, "herdr", "/tmp/herdr-test/p2cb-4.sock")
+	tr4 := herdr.Transition{
+		Pane: herdr.Pane{
+			ID:          "w1:p4",
+			Agent:       "claude",
+			Label:       "bg-legacy",
+			AgentStatus: herdr.StatusBlocked,
+			TerminalID:  "tid-4",
+			StateSeq:    1,
+		},
+		Workspace: "corral",
+		From:      herdr.StatusWorking,
+		To:        herdr.StatusBlocked,
+	}
+	env.h.srv.onHerdrTransition(sess4, hostRec, tr4)
+	_ = waitWebhook(t, env.webhooks, 3*time.Second)
+
+	settled := make(chan struct{})
+	close(settled)
+	bg := newBgProber(nil)
+	bg.panes["w1:p4"] = &bgPane{state: bgRunning, settled: settled}
+	env.h.srv.herdrSocks.setBg(sess4.ID, bg)
+
+	tr4.Pane.StateSeq = 2
+	tr4.Pane.AgentStatus = herdr.StatusDone
+	tr4.From = herdr.StatusBlocked
+	tr4.To = herdr.StatusDone
+	env.h.srv.onHerdrTransition(sess4, hostRec, tr4)
+	time.Sleep(50 * time.Millisecond)
+
+	freshN, err := notify.New(context.Background(), env.h.store, slog.New(slog.NewTextHandler(io.Discard, nil)), notify.Options{
+		LoginValid:      env.h.auth.LoginValid,
+		WebhookPrefixes: []string{env.hookBase + "/"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshN.SetBadges(env.h.srv.agentsWaiting)
+	env.h.srv.notifier = freshN
+
+	bg.mu.Lock()
+	bg.panes["w1:p4"].state = bgNone
+	bg.panes["w1:p4"].said = "Subagents completed."
+	bg.mu.Unlock()
+
+	tr4.From = herdr.StatusWorking
+	env.h.srv.onHerdrTransition(sess4, hostRec, tr4)
+	whFin := waitWebhook(t, env.webhooks, 3*time.Second)
+	if whFin.Title != "bg-legacy finished" || !strings.Contains(whFin.Body, "Subagents completed.") {
+		t.Fatalf("p2c-b #4: expected finished alert on bg.setBack replay, got %+v", whFin)
+	}
+
+	// p2c-b #6: Old herdr across fresh sessions delivers working -> blocked.
+	const sock6 = "/tmp/herdr-test/p2cb-6.sock"
+	sess6A := startNotifySession(t, env, env.uid, env.hostID, env.hostName, "herdr", sock6)
+	tr6 := herdr.Transition{
+		Pane: herdr.Pane{
+			ID:          "w1:p6",
+			Agent:       "claude",
+			Label:       "old-herdr",
+			AgentStatus: herdr.StatusBlocked,
+		},
+		Workspace: "corral",
+		From:      herdr.StatusWorking,
+		To:        herdr.StatusBlocked,
+	}
+	env.h.srv.onHerdrTransition(sess6A, hostRec, tr6)
+	_ = waitWebhook(t, env.webhooks, 3*time.Second)
+	sess6A.Close("done")
+	env.h.srv.endSessionAlerts(sess6A)
+
+	sess6B := startNotifySession(t, env, env.uid, env.hostID, env.hostName, "herdr", sock6)
+	env.h.srv.onHerdrTransition(sess6B, hostRec, tr6)
+	wh6B := waitWebhook(t, env.webhooks, 3*time.Second)
+	if wh6B.Title != "old-herdr needs you" || wh6B.URL != agentAddress(sess6B.ID, "w1:p6") {
+		t.Fatalf("p2c-b #6: fresh session 6B working->blocked must not be swallowed, got %+v", wh6B)
+	}
+
+	// p2c-b #7: Terminal waitAlerts preserves >24h sent alerts.
+	var wa waitAlerts
+	oldTag := waitTagPrefix("0123456789abcdef") + "w1-p7"
+	wOld := wa.begin(oldTag)
+	wa.send(&waitAlert{tag: oldTag, wait: wOld, user: env.uid, session: "0123456789abcdef"}, func() bool { return true })
+	wa.mu.Lock()
+	wa.sent[oldTag].at = time.Now().Add(-25 * time.Hour)
+	wa.mu.Unlock()
+	wa.begin(waitTagPrefix("fedcba9876543210") + "w1-p8")
+	if got := wa.end(oldTag); got == nil {
+		t.Fatal("p2c-b #7: terminal waitAlerts must not drop >24h sent alerts during unrelated begin()")
+	}
 }

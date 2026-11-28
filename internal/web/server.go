@@ -174,6 +174,7 @@ func New(d Deps) *Server {
 	prevEnd := s.terms.OnEnd
 	s.terms.OnEnd = func(sess *term.Session, state string, d time.Duration) {
 		sshx.SetBusyObserver(sess.Client(), nil)
+		s.onSessionEndedForCorrald(sess)
 		s.events.ForgetSession(sess.ID)
 		s.tabEnded(sess)
 		if prevEnd != nil {

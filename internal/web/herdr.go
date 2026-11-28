@@ -1153,7 +1153,6 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	s.herdrSocks.setServer(sess.ID, server, sess.OwnerID, w.LatestAt, w.Again)
 	acct := s.hostAccountOf(ctx, sess.OwnerID, sess.HostID, h)
 	s.herdrSocks.setServerAccount(sess.ID, acct)
-	s.corraldNotify.clearAccount(sess.OwnerID, acct)
 	// An agent looked at: the last summary goes again, with it no longer
 	// "done"; or what one left running told.
 	again := func() {
@@ -1232,7 +1231,7 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 		s.perf.Observe("herdr.watch_reconnect", downFor, "ok", sess.HostID, "")
 	}
 	w.Run(ctx)
-	s.corraldNotify.noteClosedSession(sess.ID, sess.OwnerID, acct, socket)
+	s.corraldNotify.noteHerdrWatcherStopped(sess.ID, sess.OwnerID, acct, socket, w.Latest())
 	s.herdrSocks.set(sess.ID, "") // (before the alerts' end: their count is without it)
 	s.endSessionAlerts(sess)      // (its agents wait no more)
 }
