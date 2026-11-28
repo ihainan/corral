@@ -47,11 +47,14 @@ type WatchEmitter func(eventName string, data any) (proto.Event, error)
 
 // WatchWatcherOptions configures a Watcher instance.
 type WatchWatcherOptions struct {
-	Locator      *Locator
-	Validator    *PathValidator
-	Emit         WatchEmitter
-	MaxWatches   int
-	PollInterval time.Duration
+	Locator         *Locator
+	Validator       *PathValidator
+	Herdr           *HerdrExecutor
+	Emit            WatchEmitter
+	MaxWatches      int
+	PollInterval    time.Duration
+	HerdrKickSettle time.Duration
+	HerdrRetryBase  time.Duration
 }
 
 type watchSub struct {
@@ -69,6 +72,9 @@ type procEntry struct {
 	cmdlineHash [32]byte
 	agentKind   string
 	logSig      string
+	logPath     string
+	herdrSocket string
+	herdrPane   string
 }
 
 func (e procEntry) isAgent() bool {
@@ -126,6 +132,10 @@ type Watcher struct {
 	wdToPath    map[int32]string
 	pathToWD    map[string]int32
 	fileStates  map[string]fileTrackState
+	paneLogs    map[string]string // herdrSocket + "\x00" + herdrPane -> agent log path
+
+	// Local herdr status monitor (started/stopped by run).
+	herdrMon *herdrStatusMonitor
 
 	// Process tracking state (accessed only by the single active run goroutine).
 	ownedProcs map[int]procEntry
@@ -146,13 +156,18 @@ func NewWatcher(opts WatchWatcherOptions) *Watcher {
 	if opts.Locator != nil && opts.Locator.procRoot != "" {
 		procRoot = opts.Locator.procRoot
 	}
-	return &Watcher{
+	rd := newCapReader(procRoot)
+	var nowFn func() time.Time
+	if opts.Locator != nil {
+		nowFn = opts.Locator.nowFn
+	}
+	w := &Watcher{
 		loc:          opts.Locator,
 		val:          opts.Validator,
 		emit:         opts.Emit,
 		maxWatches:   maxW,
 		pollInterval: interval,
-		rd:           newCapReader(procRoot),
+		rd:           rd,
 		subs:         make(map[any]*watchSub),
 		mode:         WatchModeIdle,
 		syncCh:       make(chan struct{}, 1),
@@ -160,8 +175,64 @@ func NewWatcher(opts WatchWatcherOptions) *Watcher {
 		wdToPath:     make(map[int32]string),
 		pathToWD:     make(map[string]int32),
 		fileStates:   make(map[string]fileTrackState),
+		paneLogs:     make(map[string]string),
 		ownedProcs:   make(map[int]procEntry),
 	}
+	if opts.Herdr != nil {
+		w.herdrMon = newHerdrStatusMonitor(
+			opts.Herdr,
+			rd,
+			opts.Emit,
+			w.lookupHerdrPaneLog,
+			nowFn,
+			opts.HerdrKickSettle,
+			opts.HerdrRetryBase,
+		)
+	}
+	return w
+}
+
+func (w *Watcher) lookupHerdrPaneLog(socket, paneID string) string {
+	if socket == "" || paneID == "" {
+		return ""
+	}
+	w.mu.Lock()
+	logPath := w.paneLogs[socket+"\x00"+paneID]
+	w.mu.Unlock()
+	return logPath
+}
+
+func (w *Watcher) syncHerdrMonitoring(ctx context.Context) {
+	if w.herdrMon == nil {
+		return
+	}
+	sockSet := make(map[string]struct{})
+	nextPaneLogs := make(map[string]string)
+	for _, ent := range w.ownedProcs {
+		if ent.herdrSocket != "" {
+			sockSet[ent.herdrSocket] = struct{}{}
+			if ent.isAgent() && ent.herdrPane != "" && ent.logPath != "" {
+				nextPaneLogs[ent.herdrSocket+"\x00"+ent.herdrPane] = ent.logPath
+			}
+		}
+	}
+	procSocks := make([]string, 0, len(sockSet))
+	for s := range sockSet {
+		procSocks = append(procSocks, s)
+	}
+	sort.Strings(procSocks)
+	if w.val != nil {
+		w.val.UpdateHerdrSockets("watch", procSocks)
+	}
+	w.mu.Lock()
+	w.paneLogs = nextPaneLogs
+	w.mu.Unlock()
+
+	allSocks := procSocks
+	if w.val != nil {
+		allSocks = mergeUniqueStrings(allSocks, w.val.KnownHerdrSockets())
+	}
+	w.herdrMon.sync(ctx, allSocks)
 }
 
 // WatchStatus summarizes the current watcher state for agent.watch responses
@@ -353,6 +424,7 @@ func (w *Watcher) run(ctx context.Context, done chan struct{}) {
 
 	w.seedProcesses()
 	w.reconcileWatches()
+	w.syncHerdrMonitoring(ctx)
 
 	inotifyCh := make(chan []string, 16)
 	var readerWG sync.WaitGroup
@@ -382,6 +454,9 @@ func (w *Watcher) run(ctx context.Context, done chan struct{}) {
 		}
 	}
 	defer func() {
+		if w.herdrMon != nil {
+			w.herdrMon.stopAll()
+		}
 		stopReader()
 		w.closeInotify()
 	}()
@@ -410,12 +485,14 @@ func (w *Watcher) run(ctx context.Context, done chan struct{}) {
 			if rebound := syncWatches(); len(rebound) > 0 {
 				w.emitChanged(nil, nil, rebound)
 			}
+			w.syncHerdrMonitoring(ctx)
 		case changed := <-inotifyCh:
 			if len(changed) > 0 {
 				w.emitChanged(nil, nil, changed)
 			}
 		case <-ticker.C:
 			added, removed := w.pollProcesses()
+			w.syncHerdrMonitoring(ctx)
 			var changedLogs []string
 			if w.Status().Mode == WatchModePoll {
 				changedLogs = w.pollFileGrowth()
@@ -876,10 +953,13 @@ func (w *Watcher) pollProcesses() (added, removed []int) {
 
 		if !startChanged && !execChanged {
 			if prev.isAgent() {
-				logSig := w.agentLogSignature(name, pidDir, prev.agentKind)
+				logSig, logPath := w.agentLogInfo(name, pidDir, prev.agentKind)
 				if logSig != prev.logSig {
 					prev.logSig = logSig
+					prev.logPath = logPath
 					added = append(added, pid)
+				} else if logPath != prev.logPath {
+					prev.logPath = logPath
 				}
 			}
 			nextOwned[pid] = prev
@@ -932,15 +1012,16 @@ func (w *Watcher) readCmdlineHash(pidDir string) [32]byte {
 	return sha256.Sum256(raw)
 }
 
-func (w *Watcher) agentLogSignature(pid, pidDir, kind string) string {
+func (w *Watcher) agentLogInfo(pid, pidDir, kind string) (sig, primaryLog string) {
 	switch kind {
 	case "claude":
 		clcfg := w.loc.claudeConfigDir(pidDir)
 		cf := clcfg + "/sessions/" + pid + ".json"
 		if _, sid, _, status := w.loc.parseClaudeSession(pid, cf); status == 1 {
-			return sid + "\x00" + w.loc.resolveClaudeLog(pid, clcfg, sid)
+			lp := w.loc.resolveClaudeLog(pid, clcfg, sid)
+			return sid + "\x00" + lp, lp
 		}
-		return ""
+		return "", ""
 	case "codex":
 		if w.loc.codexSub(pid) == "app-server" {
 			cxhome := w.loc.codexHome(pidDir)
@@ -951,29 +1032,34 @@ func (w *Watcher) agentLogSignature(pid, pidDir, kind string) string {
 				}
 			}
 			sort.Strings(rollouts)
-			return strings.Join(rollouts, "\x00")
+			primary := ""
+			if len(rollouts) == 1 {
+				primary = rollouts[0]
+			}
+			return strings.Join(rollouts, "\x00"), primary
 		}
 		fds := w.loc.codexFds(pidDir, w.loc.nowFn().Unix())
 		if fds.cxlog == "" && fds.cxpend == "" {
-			return ""
+			return "", ""
 		}
-		return fds.cxlog + "\x00" + fds.cxpend
+		return fds.cxlog + "\x00" + fds.cxpend, fds.cxlog
 	case "opencode":
-		return w.loc.ocDB(pidDir)
+		db := w.loc.ocDB(pidDir)
+		return db, db
 	case "agy":
 		sid, logPath := w.loc.agyFds(pidDir)
 		if sid == "" && logPath == "" {
-			return ""
+			return "", ""
 		}
-		return sid + "\x00" + logPath
+		return sid + "\x00" + logPath, logPath
 	case "devin":
 		sid, db := w.loc.dvFds(pidDir)
 		if sid == "" && db == "" {
-			return ""
+			return "", ""
 		}
-		return sid + "\x00" + db
+		return sid + "\x00" + db, db
 	default:
-		return ""
+		return "", ""
 	}
 }
 
@@ -1019,11 +1105,28 @@ func (w *Watcher) inspectOwnedPID(pid string) (procEntry, bool) {
 	}
 
 	logSig := ""
+	logPath := ""
 	if agentKind != "" {
 		if !cmdHashed {
 			cmdHash = w.readCmdlineHash(pidDir)
 		}
-		logSig = w.agentLogSignature(pid, pidDir, agentKind)
+		logSig, logPath = w.agentLogInfo(pid, pidDir, agentKind)
+	}
+
+	var herdrSocket, herdrPane string
+	if w.herdrMon != nil {
+		if kvs, err := w.rd.readProcEnv(pidDir, proto.ReadEnvHerdrSocketPath, proto.ReadEnvHerdrPaneID); err == nil {
+			for _, kv := range kvs {
+				switch kv.key {
+				case "HERDR_SOCKET_PATH":
+					if isCleanAbsPath(kv.val) {
+						herdrSocket = kv.val
+					}
+				case "HERDR_PANE_ID":
+					herdrPane = kv.val
+				}
+			}
+		}
 	}
 
 	return procEntry{
@@ -1033,5 +1136,8 @@ func (w *Watcher) inspectOwnedPID(pid string) (procEntry, bool) {
 		cmdlineHash: cmdHash,
 		agentKind:   agentKind,
 		logSig:      logSig,
+		logPath:     logPath,
+		herdrSocket: herdrSocket,
+		herdrPane:   herdrPane,
 	}, true
 }

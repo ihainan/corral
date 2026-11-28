@@ -120,12 +120,15 @@ type Server struct {
 	stopMu  sync.Mutex
 	stopCtx context.Context // the stop's deadline, once it began (see BeginShutdown)
 
-	restores     restorer // sessions open before the restart, being opened again (restore.go)
-	perf         *perf.Tracker
-	perfDaily    *corraldPerfDaily
-	corrald      *gw.Manager
-	corraldHints corraldHintTracker
-	events       *eventHub
+	restores       restorer // sessions open before the restart, being opened again (restore.go)
+	perf           *perf.Tracker
+	perfDaily      *corraldPerfDaily
+	corrald        *gw.Manager
+	corraldHints   corraldHintTracker
+	corraldWaiting corraldWaitingTracker
+	notifyDedup    agentNotifyDedup
+	onNotifySend   func(userID int64, note notify.Note) // test hook, nil in production
+	events         *eventHub
 }
 
 type liveSocket struct {
@@ -194,6 +197,7 @@ func New(d Deps) *Server {
 		if s.notifier != nil {
 			s.notifier.Revoke(userID)
 		}
+		s.reconcileCorraldWatchForUser(userID)
 		s.terms.CloseUser(userID, "access revoked")
 	}
 	prevDisabled := s.auth.OnUserDisabled

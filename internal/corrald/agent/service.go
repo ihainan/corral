@@ -36,9 +36,11 @@ type Service struct {
 // ServiceOptions overrides default host paths or watcher parameters (mainly for
 // tests).
 type ServiceOptions struct {
-	LocatorOpts  LocatorOptions
-	MaxWatches   int
-	PollInterval time.Duration
+	LocatorOpts     LocatorOptions
+	MaxWatches      int
+	PollInterval    time.Duration
+	HerdrKickSettle time.Duration
+	HerdrRetryBase  time.Duration
 }
 
 // Attach constructs a default agent Service for srv and registers its RPC
@@ -84,6 +86,9 @@ func Register(srv *daemon.Server, opts ServiceOptions) (*Service, error) {
 	userOnHerdrSockets := locOpts.OnHerdrSockets
 	locOpts.OnHerdrSockets = func(scope string, sockets []string) {
 		val.UpdateHerdrSockets(scope, sockets)
+		if svc != nil && svc.watcher != nil {
+			svc.watcher.NotifyDiscovered()
+		}
 		if userOnHerdrSockets != nil {
 			userOnHerdrSockets(scope, sockets)
 		}
@@ -102,11 +107,14 @@ func Register(srv *daemon.Server, opts ServiceOptions) (*Service, error) {
 	}
 
 	watcher := NewWatcher(WatchWatcherOptions{
-		Locator:      loc,
-		Validator:    val,
-		Emit:         srv.Bus().Emit,
-		MaxWatches:   opts.MaxWatches,
-		PollInterval: opts.PollInterval,
+		Locator:         loc,
+		Validator:       val,
+		Herdr:           herdrExec,
+		Emit:            srv.Bus().Emit,
+		MaxWatches:      opts.MaxWatches,
+		PollInterval:    opts.PollInterval,
+		HerdrKickSettle: opts.HerdrKickSettle,
+		HerdrRetryBase:  opts.HerdrRetryBase,
 	})
 
 	svc = &Service{

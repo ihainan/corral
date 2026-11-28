@@ -634,6 +634,9 @@ func (s *Server) apiPatchSettings(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
+	if slices.Contains(accepted, "webhook") {
+		s.reconcileCorraldWatchForUser(currentUser(r).ID)
+	}
 	sort.Strings(accepted)
 	sort.Strings(superseded)
 	writeJSON(w, http.StatusOK, map[string]any{"accepted": accepted, "superseded": superseded})

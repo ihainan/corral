@@ -181,6 +181,7 @@ func (s *Server) agentsWaiting(user int64) int {
 			}
 		}
 	}
+	n += s.corraldWaiting.count(user, s.herdrSocks.watchedSocketsOf(user))
 	return n
 }
 
@@ -351,25 +352,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 	// its workspace's — not the program's ("codex 已完成" said nothing of
 	// which, 11-14); the program's name where neither is given, and with
 	// the host under it.
-	prog, progZh := agentProgram(tr.Pane.Agent)
-	agent := strings.TrimSpace(tr.Pane.Label)
-	if agent == "" && tr.Workspace != "~" {
-		agent = strings.TrimSpace(tr.Workspace)
-	}
-	if agent == "" {
-		agent = prog
-	}
-	agentZh := agent
-	if agent == prog {
-		agentZh = progZh
-	}
-	where := h.Name
-	if tr.Workspace != "" && tr.Workspace != "~" && tr.Workspace != agent {
-		where += " · " + tr.Workspace
-	}
-	if agent != prog {
-		where += " · " + prog
-	}
+	agent, agentZh, where := agentAlertLabels(h.Name, tr.Workspace, tr.Pane.Label, tr.Pane.Agent)
 	tag := waitTagPrefix(sess.ID) + strings.ReplaceAll(tr.Pane.ID, ":", "-")
 	// The round this change began (see seenRounds): a "finished" that waits
 	// to know what was left running goes only if it is the round still.
@@ -438,6 +421,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 		}
 	}
 	if tr.To == herdr.StatusBlocked {
+		s.notifyDedup.record(sess.OwnerID, sess.HostID, s.herdrSocks.get(sess.ID), tr.Pane.ID, tr.Pane.TerminalID, tr.Pane.StateSeq, tr.To)
 		wait := s.waitAlerts.begin(tag) // (also while looked at: a later alert must not be for this wait)
 		if !s.paneWatched(sess.ID, tr.Pane.ID) {
 			go s.alertWaiting(sess, tr, wait, note, agent, agentZh)
@@ -448,6 +432,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 		return
 	}
 	if tr.To == herdr.StatusDone && tr.From == herdr.StatusWorking {
+		s.notifyDedup.record(sess.OwnerID, sess.HostID, s.herdrSocks.get(sess.ID), tr.Pane.ID, tr.Pane.TerminalID, tr.Pane.StateSeq, tr.To)
 		doneAt := time.Now().UnixMilli()
 		note.Title, note.TitleZh, note.Quiet = agent+" finished", agentZh+" 已完成", true
 		// Not while subagents it sent off are out (it works on once they
@@ -478,7 +463,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 			}
 			// (Heard, for one who asked for a sound when an agent finishes.)
 			note.Quiet = !s.chimeOnDone(sess.OwnerID)
-			s.notifier.Send(context.Background(), sess.OwnerID, note)
+			s.sendNotification(context.Background(), sess.OwnerID, note)
 		}()
 	}
 }
@@ -624,7 +609,7 @@ func (s *Server) bgAwait(session, pane string, round int64) string {
 
 // replaceAlert replaces an alert, unless the agent waits again meanwhile.
 func (s *Server) replaceAlert(user int64, al *waitAlert, note notify.Note) {
-	s.waitAlerts.sendReplacement(al.tag, func() bool { return s.notifier.Send(context.Background(), user, note) })
+	s.waitAlerts.sendReplacement(al.tag, func() bool { return s.sendNotification(context.Background(), user, note) })
 }
 
 // endSessionAlerts replaces the "needs you" alerts of a session that ended.
@@ -678,7 +663,7 @@ func (s *Server) alertWaiting(sess *term.Session, tr herdr.Transition, wait uint
 	if s.paneWatched(sess.ID, tr.Pane.ID) || sess.State() != term.StateRunning {
 		return
 	}
-	s.waitAlerts.send(al, func() bool { return s.notifier.Send(context.Background(), sess.OwnerID, note) })
+	s.waitAlerts.send(al, func() bool { return s.sendNotification(context.Background(), sess.OwnerID, note) })
 }
 
 // waitingScreen reads a waiting pane's screen, shortly after it started to
@@ -922,6 +907,7 @@ func (s *Server) apiPushSubscribe(w http.ResponseWriter, r *http.Request) {
 	}
 	// Notes already on their way to this device for its previous owner stop.
 	s.notifier.Rebound(b.Endpoint, version)
+	s.reconcileCorraldWatchForUser(currentUser(r).ID)
 	s.audit(r, "push.subscribe", "", nil)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -941,6 +927,7 @@ func (s *Server) apiPushUnsubscribe(w http.ResponseWriter, r *http.Request) {
 	} else {
 		_ = s.store.DeletePushSubscription(r.Context(), u.ID, b.Endpoint)
 	}
+	s.reconcileCorraldWatchForUser(u.ID)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

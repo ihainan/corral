@@ -82,10 +82,13 @@ type ManagerConfig struct {
 	WatchUnsubscribeDelay time.Duration
 	WatchRPCTimeout       time.Duration
 
-	// Callbacks (optional; can also be set via SetWatchCallbacks).
-	OnAgentChanged    func(hostIDs []int64, ev proto.AgentChangedEventData)
-	OnCoverageChanged func(hostIDs []int64)
-	PerfCompare       func(ctx context.Context, hostID, consentAt int64) []PerfCompareItem
+	// Callbacks (optional; can also be set via SetWatchCallbacks / SetAgentStatusCallbacks).
+	OnAgentChanged     func(hostIDs []int64, ev proto.AgentChangedEventData)
+	OnCoverageChanged  func(hostIDs []int64)
+	OnAgentStatus      func(refs []HostUserRef, ev proto.AgentStatusEventData)
+	OnHostDisconnected func(refs []HostUserRef)
+	HasNotifyDemand    func(userID, hostID int64) bool
+	PerfCompare        func(ctx context.Context, hostID, consentAt int64) []PerfCompareItem
 
 	// Test hooks (nil in production).
 	ProbeOverride            func(ctx context.Context, c *ssh.Client) (*HostProbe, error)
@@ -370,9 +373,12 @@ type Manager struct {
 	distMu sync.RWMutex
 	dist   *Dist
 
-	watchCbMu         sync.RWMutex
-	onAgentChanged    func(hostIDs []int64, ev proto.AgentChangedEventData)
-	onCoverageChanged func(hostIDs []int64)
+	watchCbMu          sync.RWMutex
+	onAgentChanged     func(hostIDs []int64, ev proto.AgentChangedEventData)
+	onCoverageChanged  func(hostIDs []int64)
+	onAgentStatus      func(refs []HostUserRef, ev proto.AgentStatusEventData)
+	onHostDisconnected func(refs []HostUserRef)
+	hasNotifyDemand    func(userID, hostID int64) bool
 
 	mu             sync.Mutex
 	conns          map[accountKey]*sharedConn
@@ -464,6 +470,9 @@ func NewManager(cfg ManagerConfig) *Manager {
 		watchRPCTimeout:        watchRPCTO,
 		onAgentChanged:         cfg.OnAgentChanged,
 		onCoverageChanged:      cfg.OnCoverageChanged,
+		onAgentStatus:          cfg.OnAgentStatus,
+		onHostDisconnected:     cfg.OnHostDisconnected,
+		hasNotifyDemand:        cfg.HasNotifyDemand,
 		conns:                  make(map[accountKey]*sharedConn),
 		hostConn:               make(map[int64]accountKey),
 		watchers:               make(map[any]*watchRegistration),
@@ -1139,6 +1148,7 @@ func (m *Manager) Pause(ctx context.Context, userID, hostID int64, corralUser st
 			client = sc.client
 			delete(sc.hostRefs, hostID)
 		})
+		m.notifyHostDisconnected([]HostUserRef{{HostID: hostID, UserID: userID}})
 
 		remaining := -1
 		if client != nil && !client.Closed() {
@@ -3819,6 +3829,8 @@ func (m *Manager) handleDaemonEvent(sc *sharedConn, ev proto.Event) {
 		}
 	case proto.EventAgentChanged:
 		m.handleAgentChangedEvent(sc, ev)
+	case proto.EventAgentStatus:
+		m.handleAgentStatusEvent(sc, ev)
 	}
 }
 
@@ -4067,6 +4079,7 @@ func (m *Manager) monitorConn(sc *sharedConn, client *Client) {
 			if !isCurrent || intentional {
 				return
 			}
+			m.notifyHostDisconnected(m.connHostRefs(sc))
 			m.handleUnexpectedDisconnect(sc)
 			return
 		case <-ticker.C:
@@ -5253,10 +5266,17 @@ func (m *Manager) detachHost(hostID int64) {
 	m.mu.Unlock()
 	if sc != nil {
 		var empty bool
+		var removed *HostUserRef
 		m.mutateWatchState(sc, []int64{hostID}, func() {
+			if r := sc.hostRefs[hostID]; r != nil {
+				removed = &HostUserRef{HostID: r.HostID, UserID: r.OwnerID}
+			}
 			delete(sc.hostRefs, hostID)
 			empty = len(sc.hostRefs) == 0
 		})
+		if removed != nil {
+			m.notifyHostDisconnected([]HostUserRef{*removed})
+		}
 		if empty {
 			m.closeSharedConn(sc, true)
 		} else {
@@ -5277,10 +5297,17 @@ func (m *Manager) detachHostFromKey(hostID int64, wantKey accountKey) {
 	m.mu.Unlock()
 	if sc != nil {
 		var empty bool
+		var removed *HostUserRef
 		m.mutateWatchState(sc, []int64{hostID}, func() {
+			if r := sc.hostRefs[hostID]; r != nil {
+				removed = &HostUserRef{HostID: r.HostID, UserID: r.OwnerID}
+			}
 			delete(sc.hostRefs, hostID)
 			empty = len(sc.hostRefs) == 0
 		})
+		if removed != nil {
+			m.notifyHostDisconnected([]HostUserRef{*removed})
+		}
 		if empty {
 			m.closeSharedConn(sc, true)
 		} else {
@@ -5294,9 +5321,13 @@ func (m *Manager) detachHostFromKey(hostID int64, wantKey accountKey) {
 func (m *Manager) closeSharedConn(sc *sharedConn, removeFromMap bool) {
 	var client *Client
 	var rel func()
+	var refs []HostUserRef
 	m.mutateWatchState(sc, nil, func() {
 		sc.intentionalClose = true
 		sc.clearWatchStateLocked()
+		for _, r := range sc.hostRefs {
+			refs = append(refs, HostUserRef{HostID: r.HostID, UserID: r.OwnerID})
+		}
 		client = sc.client
 		sc.client = nil
 		rel = sc.sshRelease
@@ -5317,6 +5348,9 @@ func (m *Manager) closeSharedConn(sc *sharedConn, removeFromMap bool) {
 			delete(m.conns, sc.key)
 		}
 		m.mu.Unlock()
+	}
+	if len(refs) > 0 {
+		m.notifyHostDisconnected(refs)
 	}
 }
 

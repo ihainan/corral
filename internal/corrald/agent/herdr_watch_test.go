@@ -1,0 +1,354 @@
+//go:build linux
+
+package agent
+
+import (
+	"bufio"
+	"encoding/json"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ihainan/corral/internal/corrald/proto"
+)
+
+type fakeLocalHerdr struct {
+	sockPath string
+	ln       net.Listener
+
+	mu      sync.Mutex
+	snap    herdrSnapshot
+	screen  string
+	subConn []net.Conn
+}
+
+func startFakeLocalHerdr(t *testing.T, initSnap herdrSnapshot) *fakeLocalHerdr {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "corral-hw-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "herdr.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen unix %s: %v", sock, err)
+	}
+	fh := &fakeLocalHerdr{
+		sockPath: sock,
+		ln:       ln,
+		snap:     initSnap,
+	}
+	t.Cleanup(func() {
+		_ = ln.Close()
+		fh.mu.Lock()
+		for _, c := range fh.subConn {
+			_ = c.Close()
+		}
+		fh.mu.Unlock()
+	})
+	go fh.acceptLoop()
+	return fh
+}
+
+func (f *fakeLocalHerdr) acceptLoop() {
+	for {
+		c, err := f.ln.Accept()
+		if err != nil {
+			return
+		}
+		go f.handleConn(c)
+	}
+}
+
+func (f *fakeLocalHerdr) handleConn(c net.Conn) {
+	defer c.Close()
+	r := bufio.NewReader(c)
+	for {
+		line, err := r.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var req struct {
+			ID     string          `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		if json.Unmarshal(line, &req) != nil {
+			return
+		}
+		switch req.Method {
+		case "session.snapshot":
+			f.mu.Lock()
+			snap := f.snap
+			f.mu.Unlock()
+			resp, _ := json.Marshal(map[string]any{
+				"id":     req.ID,
+				"result": map[string]any{"snapshot": snap},
+			})
+			_, _ = c.Write(append(resp, '\n'))
+		case "pane.read":
+			f.mu.Lock()
+			txt := f.screen
+			f.mu.Unlock()
+			resp, _ := json.Marshal(map[string]any{
+				"id":     req.ID,
+				"result": map[string]any{"read": map[string]any{"text": txt}},
+			})
+			_, _ = c.Write(append(resp, '\n'))
+		case "events.subscribe":
+			resp, _ := json.Marshal(map[string]any{
+				"id":     req.ID,
+				"result": map[string]any{"ok": true},
+			})
+			_, _ = c.Write(append(resp, '\n'))
+			f.mu.Lock()
+			f.subConn = append(f.subConn, c)
+			f.mu.Unlock()
+			// Hold connection open until client or server closes it.
+			_, _ = r.ReadByte()
+			return
+		default:
+			resp, _ := json.Marshal(map[string]any{
+				"id":    req.ID,
+				"error": map[string]any{"code": "unknown_method", "message": req.Method},
+			})
+			_, _ = c.Write(append(resp, '\n'))
+		}
+	}
+}
+
+func (f *fakeLocalHerdr) update(snap herdrSnapshot, screen string) {
+	f.mu.Lock()
+	f.snap = snap
+	f.screen = screen
+	conns := append([]net.Conn(nil), f.subConn...)
+	f.mu.Unlock()
+	ev := []byte(`{"event":"pane.agent_status_changed","data":{}}` + "\n")
+	for _, c := range conns {
+		_, _ = c.Write(ev)
+	}
+}
+
+func (f *fakeLocalHerdr) waitSubscriber(t *testing.T, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		f.mu.Lock()
+		n := len(f.subConn)
+		f.mu.Unlock()
+		if n > 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for herdr events.subscribe")
+}
+
+func TestHerdrStatusMonitorEmitsBlockedDoneAndGone(t *testing.T) {
+	home := t.TempDir()
+	procRoot := t.TempDir()
+	uid := uint32(os.Geteuid())
+
+	fh := startFakeLocalHerdr(t, herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "corral"}},
+		Panes: []herdrPane{{
+			ID:          "w1:p1",
+			WorkspaceID: "w1",
+			AgentStatus: "working",
+			Agent:       "claude",
+			Label:       "worker-1",
+			Title:       "Working on task",
+			TerminalID:  "term-abc",
+			StateSeq:    1,
+		}},
+	})
+
+	// Create a synthetic owned /proc/4242 entry referencing fh.sockPath via
+	// HERDR_SOCKET_PATH + HERDR_PANE_ID and a valid Claude session log so
+	// Watcher discovers the herdr socket and pane log purely from procRoot.
+	clDir := filepath.Join(home, ".claude")
+	projDir := filepath.Join(clDir, "projects", "-work")
+	if err := os.MkdirAll(filepath.Join(clDir, "sessions"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sid := "11111111-2222-3333-4444-555555555555"
+	logPath := filepath.Join(projDir, sid+".jsonl")
+	if err := os.WriteFile(logPath, []byte(`{"type":"assistant","message":{"content":[{"type":"text","text":"All checks passed."}]}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(clDir, "sessions", "4242.json"), []byte(`{"sessionId":"`+sid+`","cwd":"/work","procStart":987654}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pidDir := filepath.Join(procRoot, "4242")
+	if err := os.MkdirAll(pidDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pidDir, "stat"), []byte("4242 (claude) S 1 4242 4242 0 4242 0 0 0 0 0 0 0 0 0 0 0 1 0 987654 0 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pidDir, "comm"), []byte("claude\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pidDir, "cmdline"), []byte("claude\x00"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	envData := strings.Join([]string{
+		"HERDR_SOCKET_PATH=" + fh.sockPath,
+		"HERDR_PANE_ID=w1:p1",
+		"CLAUDE_CONFIG_DIR=" + clDir,
+	}, "\x00") + "\x00"
+	if err := os.WriteFile(filepath.Join(pidDir, "environ"), []byte(envData), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	val := NewPathValidator(home, uid, procRoot)
+	loc, err := NewLocator(LocatorOptions{
+		Home:     home,
+		UID:      &uid,
+		ProcRoot: procRoot,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	herdrExec := NewHerdrExecutor(uid, loc.rd, val)
+
+	statusCh := make(chan proto.AgentStatusEventData, 16)
+	watcher := NewWatcher(WatchWatcherOptions{
+		Locator:         loc,
+		Validator:       val,
+		Herdr:           herdrExec,
+		PollInterval:    50 * time.Millisecond,
+		HerdrKickSettle: 20 * time.Millisecond,
+		HerdrRetryBase:  20 * time.Millisecond,
+		Emit: func(eventName string, data any) (proto.Event, error) {
+			if eventName == proto.EventAgentStatus {
+				if ev, ok := data.(proto.AgentStatusEventData); ok {
+					statusCh <- ev
+				}
+			}
+			return proto.Event{Event: eventName}, nil
+		},
+	})
+	defer watcher.Stop()
+
+	sub := new(int)
+	watcher.Subscribe(sub, nil)
+	fh.waitSubscriber(t, 3*time.Second)
+
+	// Baseline snapshot must NOT emit any status transition.
+	select {
+	case ev := <-statusCh:
+		t.Fatalf("unexpected baseline event: %+v", ev)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// 1. working -> blocked with screen prompt.
+	fh.update(herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "corral"}},
+		Panes: []herdrPane{{
+			ID:          "w1:p1",
+			WorkspaceID: "w1",
+			AgentStatus: "blocked",
+			Agent:       "claude",
+			Label:       "worker-1",
+			Title:       "Confirm command",
+			TerminalID:  "term-abc",
+			StateSeq:    2,
+		}},
+	}, "──────────\n Run tests?\n ❯ 1. Yes\n   2. No")
+
+	select {
+	case ev := <-statusCh:
+		if ev.Socket != fh.sockPath || ev.PaneID != "w1:p1" || ev.From != "working" || ev.To != "blocked" {
+			t.Fatalf("unexpected blocked event: %+v", ev)
+		}
+		if ev.Workspace != "corral" || ev.Label != "worker-1" || ev.Agent != "claude" {
+			t.Fatalf("missing metadata in blocked event: %+v", ev)
+		}
+		if !strings.Contains(ev.ScreenText, "Run tests?") {
+			t.Fatalf("expected ScreenText with prompt, got %q", ev.ScreenText)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for blocked agent.status event")
+	}
+
+	// 2. blocked -> working.
+	fh.update(herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "corral"}},
+		Panes: []herdrPane{{
+			ID:          "w1:p1",
+			WorkspaceID: "w1",
+			AgentStatus: "working",
+			Agent:       "claude",
+			Label:       "worker-1",
+			TerminalID:  "term-abc",
+			StateSeq:    3,
+		}},
+	}, "")
+
+	select {
+	case ev := <-statusCh:
+		if ev.From != "blocked" || ev.To != "working" {
+			t.Fatalf("unexpected working event: %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for working agent.status event")
+	}
+
+	// 3. working -> done (should include discovered LogPath and LogMtimeMs).
+	fh.update(herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "corral"}},
+		Panes: []herdrPane{{
+			ID:          "w1:p1",
+			WorkspaceID: "w1",
+			AgentStatus: "done",
+			Agent:       "claude",
+			Label:       "worker-1",
+			Title:       "Finished refactor",
+			TerminalID:  "term-abc",
+			StateSeq:    4,
+		}},
+	}, "")
+
+	select {
+	case ev := <-statusCh:
+		if ev.From != "working" || ev.To != "done" {
+			t.Fatalf("unexpected done event: %+v", ev)
+		}
+		if ev.LogPath != logPath || ev.LogMtimeMs == 0 || ev.HostNowMs == 0 {
+			t.Fatalf("expected LogPath=%q and timestamps, got %+v", logPath, ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for done agent.status event")
+	}
+
+	// 4. Pane removed -> emits gone.
+	fh.update(herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "corral"}},
+		Panes:      nil,
+	}, "")
+
+	select {
+	case ev := <-statusCh:
+		if ev.PaneID != "w1:p1" || ev.To != "gone" {
+			t.Fatalf("unexpected gone event: %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for gone agent.status event")
+	}
+
+	// 5. Unsubscribe cleanly stops herdr watch goroutines.
+	st := watcher.Unsubscribe(sub)
+	if st.Watching {
+		t.Fatalf("expected watcher stopped after unsubscribe, got %+v", st)
+	}
+}

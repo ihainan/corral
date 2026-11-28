@@ -27,6 +27,12 @@ type watchRegistration struct {
 	hosts  map[int64]struct{}
 }
 
+// HostUserRef identifies one (hostID, userID) attachment on a shared corrald connection.
+type HostUserRef struct {
+	HostID int64
+	UserID int64
+}
+
 // SetWatchCallbacks registers callbacks invoked when corrald pushes an
 // agent.changed hint or when push coverage changes for one or more hosts.
 func (m *Manager) SetWatchCallbacks(
@@ -40,6 +46,97 @@ func (m *Manager) SetWatchCallbacks(
 	m.onAgentChanged = onChanged
 	m.onCoverageChanged = onCoverage
 	m.watchCbMu.Unlock()
+}
+
+// SetAgentStatusCallbacks registers callbacks for background agent status
+// notifications delivered over an already-connected corrald stream.
+func (m *Manager) SetAgentStatusCallbacks(
+	onStatus func(refs []HostUserRef, ev proto.AgentStatusEventData),
+	onDisconnected func(refs []HostUserRef),
+	hasNotifyDemand func(userID, hostID int64) bool,
+) {
+	if m == nil {
+		return
+	}
+	m.watchCbMu.Lock()
+	m.onAgentStatus = onStatus
+	m.onHostDisconnected = onDisconnected
+	m.hasNotifyDemand = hasNotifyDemand
+	m.watchCbMu.Unlock()
+}
+
+// ReconcileWatchForUser re-evaluates agent.watch subscriptions on all
+// already-connected sharedConns that carry a host owned by userID. It never
+// dials SSH or extends any connection lifetime.
+func (m *Manager) ReconcileWatchForUser(userID int64) {
+	if m == nil || userID <= 0 {
+		return
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	var affected []*sharedConn
+	for _, sc := range m.conns {
+		sc.mu.Lock()
+		match := false
+		for _, r := range sc.hostRefs {
+			if r.OwnerID == userID {
+				match = true
+				break
+			}
+		}
+		sc.mu.Unlock()
+		if match {
+			affected = append(affected, sc)
+		}
+	}
+	m.mu.Unlock()
+	for _, sc := range affected {
+		m.scheduleWatchReconcile(sc)
+	}
+}
+
+// IsAgentStatusEligible reports whether hostID currently has a live, running
+// corrald connection permitted for userID (ignoring local inotify poll
+// degradation, since herdr status events do not depend on inotify).
+func (m *Manager) IsAgentStatusEligible(userID, hostID int64) bool {
+	if m == nil || m.AdminDisabled() || !m.Available() || userID <= 0 || hostID <= 0 {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	ch, err := m.store.CorraldHostByID(ctx, hostID)
+	if err != nil {
+		return false
+	}
+	if EffectiveUserState(toSnapshot(ch), userID) != StateRunning {
+		return false
+	}
+	m.mu.Lock()
+	key, ok := m.hostConn[hostID]
+	var sc *sharedConn
+	if ok {
+		sc = m.conns[key]
+	}
+	m.mu.Unlock()
+	if sc == nil {
+		return false
+	}
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	if sc.client == nil || sc.client.Closed() {
+		return false
+	}
+	if sc.hello != nil {
+		if consented, hasConsented := parseManifestJSON(ch.ManifestJSON); hasConsented {
+			if !CapAllowedByScope(consented, sc.hello.Manifest, "watch") {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // SetWatcher registers or updates a browser watcher's watched host set and
@@ -287,6 +384,44 @@ func (m *Manager) emitAgentChanged(hostIDs []int64, ev proto.AgentChangedEventDa
 	}
 }
 
+func (m *Manager) emitAgentStatus(refs []HostUserRef, ev proto.AgentStatusEventData) {
+	if len(refs) == 0 {
+		return
+	}
+	m.watchCbMu.RLock()
+	fn := m.onAgentStatus
+	m.watchCbMu.RUnlock()
+	if fn != nil {
+		fn(refs, ev)
+	}
+}
+
+func (m *Manager) notifyHostDisconnected(refs []HostUserRef) {
+	if len(refs) == 0 {
+		return
+	}
+	m.watchCbMu.RLock()
+	fn := m.onHostDisconnected
+	m.watchCbMu.RUnlock()
+	if fn != nil {
+		fn(refs)
+	}
+}
+
+func (m *Manager) connHostRefs(sc *sharedConn) []HostUserRef {
+	if sc == nil {
+		return nil
+	}
+	sc.mu.Lock()
+	refs := make([]HostUserRef, 0, len(sc.hostRefs))
+	for _, r := range sc.hostRefs {
+		refs = append(refs, HostUserRef{HostID: r.HostID, UserID: r.OwnerID})
+	}
+	sc.mu.Unlock()
+	sort.Slice(refs, func(i, j int) bool { return refs[i].HostID < refs[j].HostID })
+	return refs
+}
+
 func (m *Manager) notifyCoverageChanged(hostIDs []int64) {
 	if len(hostIDs) == 0 {
 		return
@@ -343,7 +478,9 @@ type watchedPair struct {
 }
 
 // connWatchDemandSnapshot returns the unique (userID, hostID) pairs watching
-// any host attached to sc, plus the sorted deduplicated extra log paths.
+// any host attached to sc (from active browsers and, when configured, from
+// background notification demand on already-connected hosts), plus the sorted
+// deduplicated extra log paths.
 func (m *Manager) connWatchDemandSnapshot(sc *sharedConn) ([]watchedPair, []string) {
 	m.mu.Lock()
 	hostSet := make(map[int64]struct{})
@@ -353,8 +490,10 @@ func (m *Manager) connWatchDemandSnapshot(sc *sharedConn) ([]watchedPair, []stri
 		}
 	}
 	sc.mu.Lock()
-	for hid := range sc.hostRefs {
+	refs := make([]HostUserRef, 0, len(sc.hostRefs))
+	for hid, r := range sc.hostRefs {
 		hostSet[hid] = struct{}{}
+		refs = append(refs, HostUserRef{HostID: r.HostID, UserID: r.OwnerID})
 	}
 	sc.mu.Unlock()
 
@@ -373,6 +512,18 @@ func (m *Manager) connWatchDemandSnapshot(sc *sharedConn) ([]watchedPair, []stri
 		}
 	}
 	m.mu.Unlock()
+
+	m.watchCbMu.RLock()
+	hasNotify := m.hasNotifyDemand
+	m.watchCbMu.RUnlock()
+	if hasNotify != nil {
+		for _, ref := range refs {
+			p := watchedPair{userID: ref.UserID, hostID: ref.HostID}
+			if _, already := pairSet[p]; !already && hasNotify(ref.UserID, ref.HostID) {
+				pairSet[p] = struct{}{}
+			}
+		}
+	}
 
 	pairs := make([]watchedPair, 0, len(pairSet))
 	for p := range pairSet {
@@ -686,6 +837,24 @@ func (m *Manager) handleAgentChangedEvent(sc *sharedConn, ev proto.Event) {
 		return
 	}
 	m.emitAgentChanged(ids, data)
+}
+
+func (m *Manager) handleAgentStatusEvent(sc *sharedConn, ev proto.Event) {
+	if len(ev.Data) == 0 {
+		return
+	}
+	var data proto.AgentStatusEventData
+	if err := json.Unmarshal(ev.Data, &data); err != nil {
+		return
+	}
+	if data.PaneID == "" || data.To == "" {
+		return
+	}
+	refs := m.connHostRefs(sc)
+	if len(refs) == 0 {
+		return
+	}
+	m.emitAgentStatus(refs, data)
 }
 
 func isWatchHealthOK(health *proto.HealthResult) bool {

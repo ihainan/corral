@@ -375,6 +375,26 @@ type AgentChangedEventData struct {
 	ChangedLogs []string `json:"changed_logs,omitempty"`
 }
 
+// AgentStatusEventData is the payload of agent.status events emitted by
+// corrald when an agent running inside a local herdr server changes status.
+type AgentStatusEventData struct {
+	Socket       string `json:"socket"`
+	PaneID       string `json:"pane_id"`
+	Workspace    string `json:"workspace,omitempty"`
+	Agent        string `json:"agent,omitempty"`
+	Label        string `json:"label,omitempty"`
+	Title        string `json:"title,omitempty"`
+	AgentSession string `json:"agent_session,omitempty"`
+	TerminalID   string `json:"terminal_id,omitempty"`
+	StateSeq     int64  `json:"state_change_seq,omitempty"`
+	From         string `json:"from"`
+	To           string `json:"to"`
+	ScreenText   string `json:"screen_text,omitempty"`
+	LogPath      string `json:"log_path,omitempty"`
+	LogMtimeMs   int64  `json:"log_mtime_ms,omitempty"`
+	HostNowMs    int64  `json:"host_now_ms,omitempty"`
+}
+
 // PaneSendParams are the parameters for pane.send, mirroring convoGated's
 // arguments plus a protocol-formatted op_id for epoch-scoped deduplication.
 // Text is base64-encoded in JSON ([]byte) so arbitrary input bytes survive

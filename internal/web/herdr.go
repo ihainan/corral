@@ -524,6 +524,23 @@ func (h *herdrSockets) snapshotsOf(owner int64) []*herdr.Snapshot {
 	return out
 }
 
+// watchedSocketsOf returns the set of herdr Unix socket paths currently watched
+// by owner's live terminal sessions (leaf lock only).
+func (h *herdrSockets) watchedSocketsOf(owner int64) map[string]bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make(map[string]bool)
+	for sessID, w := range h.server {
+		if w.owner != owner {
+			continue
+		}
+		if sock := h.path[sessID]; sock != "" {
+			out[sock] = true
+		}
+	}
+	return out
+}
+
 type locatedAt struct {
 	sid string
 	at  time.Time

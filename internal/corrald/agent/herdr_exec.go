@@ -104,6 +104,12 @@ func (e *HerdrExecutor) callTimeoutDur() time.Duration {
 	return defaultHerdrCallTimeout
 }
 
+// Dial opens a validated Unix socket connection to a located herdr server.
+func (e *HerdrExecutor) Dial(ctx context.Context, sockPath string) (*wire.Conn, error) {
+	assertDeclaredRead(proto.ReadPaneScreenHerdr)
+	return e.dial(ctx, sockPath)
+}
+
 // ReadPane reads pane text via herdr pane.read.
 func (e *HerdrExecutor) ReadPane(ctx context.Context, sockPath, paneID, source string, lines int, ansi bool) (string, error) {
 	assertDeclaredRead(proto.ReadPaneScreenHerdr)

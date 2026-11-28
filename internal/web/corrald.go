@@ -147,10 +147,13 @@ func (s *Server) initCorrald() {
 }
 
 func (s *Server) wireCorraldEvents() {
-	if s.corrald == nil || s.events == nil {
+	if s.corrald == nil {
 		return
 	}
-	s.corrald.SetWatchCallbacks(s.events.HandleAgentChanged, s.events.HandleCoverageChanged)
+	if s.events != nil {
+		s.corrald.SetWatchCallbacks(s.events.HandleAgentChanged, s.events.HandleCoverageChanged)
+	}
+	s.corrald.SetAgentStatusCallbacks(s.onCorraldAgentStatus, s.onCorraldHostDisconnected, s.hasCorraldNotifyDemand)
 }
 
 // CorraldManager exposes the gateway manager (for T3 integration and tests).
