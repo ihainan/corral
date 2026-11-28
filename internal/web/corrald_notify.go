@@ -30,6 +30,10 @@ import (
 //     done event is treated here strictly as "left blocked".
 //   - Quick-answer buttons (Actions/Answer) are intentionally not offered by
 //     this path because there is no open terminal session to type into.
+//   - Disconnects clear and silently replace all sent alerts for the affected
+//     account. After a (re)connect, nothing is announced from a snapshot: an
+//     agent already blocked across a disconnect is not re-announced, and its
+//     next live transition alerts as usual.
 //
 // Partition:
 //   - A corrald blocked event for (user, host account, socket, pane) is ignored
@@ -141,12 +145,14 @@ type corraldBlockedEntry struct {
 }
 
 type corraldWaitRecord struct {
-	seq     uint64
-	tag     string
-	agent   string
-	agentZh string
-	where   string
-	sent    bool
+	seq      uint64
+	tag      string
+	agent    string
+	agentZh  string
+	where    string
+	sending  bool
+	sent     bool
+	canceled bool
 }
 
 type corraldReplacement struct {
@@ -331,7 +337,7 @@ const (
 // duplicate of an already-recorded (TerminalID, StateSeq), or blocked by the
 // per-user live record cap (which refuses NEW records rather than evicting live
 // ones).
-func (c *corraldNotifier) enterBlocked(key corraldAgentKey, tid string, stateSeq int64, tag, agent, agentZh, where string, reannounce bool) (seq uint64, res enterBlockedResult, warnCap bool) {
+func (c *corraldNotifier) enterBlocked(key corraldAgentKey, tid string, stateSeq int64, tag, agent, agentZh, where string) (seq uint64, res enterBlockedResult, warnCap bool) {
 	if c.isClosed() {
 		return 0, enterBlockedClosed, false
 	}
@@ -357,9 +363,6 @@ func (c *corraldNotifier) enterBlocked(key corraldAgentKey, tid string, stateSeq
 	}
 
 	if existing, exists := c.blocked[key]; exists {
-		if reannounce {
-			return 0, enterBlockedDuplicate, false
-		}
 		if tid != "" && stateSeq > 0 && existing.terminalID == tid && existing.stateSeq > 0 && stateSeq <= existing.stateSeq {
 			return 0, enterBlockedDuplicate, false
 		}
@@ -394,6 +397,9 @@ func (c *corraldNotifier) enterBlocked(key corraldAgentKey, tid string, stateSeq
 	}
 	if c.waits == nil {
 		c.waits = make(map[corraldAgentKey]*corraldWaitRecord)
+	}
+	if prev := c.waits[key]; prev != nil && prev.sending {
+		prev.canceled = true
 	}
 	c.waits[key] = &corraldWaitRecord{
 		seq:     seq,
@@ -433,7 +439,8 @@ func (c *corraldNotifier) isBlockedSeq(key corraldAgentKey, seq uint64) bool {
 
 // clearIfSeq removes key's blocked and wait records atomically under one lock
 // ONLY if they still match generation seq, so a stale cleanup can never delete
-// a newer generation's state.
+// a newer generation's state. If the matching wait is currently sending, it is
+// marked canceled so sendWait sends the silent replacement when the send returns.
 func (c *corraldNotifier) clearIfSeq(key corraldAgentKey, seq uint64) bool {
 	if seq == 0 {
 		return false
@@ -446,6 +453,9 @@ func (c *corraldNotifier) clearIfSeq(key corraldAgentKey, seq uint64) bool {
 		cleared = true
 	}
 	if w := c.waits[key]; w != nil && w.seq == seq {
+		if w.sending {
+			w.canceled = true
+		}
 		delete(c.waits, key)
 		cleared = true
 	}
@@ -454,14 +464,23 @@ func (c *corraldNotifier) clearIfSeq(key corraldAgentKey, seq uint64) bool {
 
 // leaveBlocked atomically clears key's blocked and wait records under one lock
 // (used on leave-blocked and gone; never gated by seq dedup) and returns the
-// replacement payload if an alert was previously sent.
+// replacement payload if an alert was previously sent. If the wait is currently
+// sending, it is marked canceled so sendWait sends the silent replacement once
+// the in-flight send returns.
 func (c *corraldNotifier) leaveBlocked(key corraldAgentKey) (corraldReplacement, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.deleteBlockedLocked(key)
 	w := c.waits[key]
 	delete(c.waits, key)
-	if w == nil || !w.sent {
+	if w == nil {
+		return corraldReplacement{}, false
+	}
+	if w.sending {
+		w.canceled = true
+		return corraldReplacement{}, false
+	}
+	if !w.sent {
 		return corraldReplacement{}, false
 	}
 	return corraldReplacement{
@@ -478,7 +497,13 @@ func (c *corraldNotifier) clearBlocked(key corraldAgentKey) {
 	_, _ = c.leaveBlocked(key)
 }
 
-func (c *corraldNotifier) sendWait(key corraldAgentKey, seq uint64, sendNote func() bool) bool {
+// sendWait delivers a "needs you" notification serialized by sendMu. Before
+// releasing mu to call sendNote, the wait record is marked sending so any
+// concurrent clear (Pause, DetachHost, clearAccount, dropUser, leaveBlocked)
+// marks it canceled; when sendNote returns, sendWait immediately sends the
+// silent replacement and drops the record so no alert is ever left on a device
+// without a matching record.
+func (c *corraldNotifier) sendWait(key corraldAgentKey, seq uint64, sendNote func() bool, sendReplace func(corraldReplacement) bool) bool {
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
 	if c.isClosed() {
@@ -487,17 +512,46 @@ func (c *corraldNotifier) sendWait(key corraldAgentKey, seq uint64, sendNote fun
 	c.mu.Lock()
 	w := c.waits[key]
 	ent, ok := c.blocked[key]
-	valid := ok && ent.seq == seq && w != nil && w.seq == seq
-	c.mu.Unlock()
-	if !valid || !sendNote() {
+	if !ok || ent.seq != seq || w == nil || w.seq != seq || w.canceled {
+		c.mu.Unlock()
 		return false
 	}
+	w.sending = true
+	c.mu.Unlock()
+
+	delivered := sendNote()
+
+	var canceledRepl *corraldReplacement
 	c.mu.Lock()
-	if cur := c.waits[key]; cur != nil && cur.seq == seq {
-		cur.sent = true
+	w.sending = false
+	if delivered {
+		w.sent = true
+	}
+	if w.canceled {
+		if cur := c.waits[key]; cur == w {
+			delete(c.waits, key)
+		}
+		if curB, hasB := c.blocked[key]; hasB && curB.seq == seq {
+			c.deleteBlockedLocked(key)
+		}
+		if delivered {
+			canceledRepl = &corraldReplacement{
+				key:     key,
+				seq:     w.seq,
+				tag:     w.tag,
+				agent:   w.agent,
+				agentZh: w.agentZh,
+				where:   w.where,
+			}
+		}
+		c.mu.Unlock()
+		if canceledRepl != nil && sendReplace != nil && !c.isClosed() {
+			sendReplace(*canceledRepl)
+		}
+		return false
 	}
 	c.mu.Unlock()
-	return true
+	return delivered
 }
 
 func (c *corraldNotifier) sendReplacement(key corraldAgentKey, seq uint64, sendNote func() bool) {
@@ -516,7 +570,9 @@ func (c *corraldNotifier) sendReplacement(key corraldAgentKey, seq uint64, sendN
 }
 
 // Cleanup operations: remove waits and blocked state together under one lock
-// so a concurrent newer generation can never be half-deleted.
+// so a concurrent newer generation can never be half-deleted. Any wait record
+// currently in flight (sending == true) is marked canceled so sendWait sends
+// the silent replacement as soon as the send returns.
 
 func (c *corraldNotifier) clearAccount(userID int64, acct hostAccountID) []corraldReplacement {
 	if userID <= 0 || acct.fingerprint == "" {
@@ -531,7 +587,9 @@ func (c *corraldNotifier) clearAccount(userID int64, acct hostAccountID) []corra
 			if ent, ok := c.blocked[k]; ok && ent.seq == w.seq {
 				c.deleteBlockedLocked(k)
 			}
-			if w.sent {
+			if w.sending {
+				w.canceled = true
+			} else if w.sent {
 				replacements = append(replacements, corraldReplacement{
 					key:     k,
 					seq:     w.seq,
@@ -568,7 +626,9 @@ func (c *corraldNotifier) dropUser(userID int64) []corraldReplacement {
 	for k, w := range c.waits {
 		if k.userID == userID {
 			delete(c.waits, k)
-			if w.sent {
+			if w.sending {
+				w.canceled = true
+			} else if w.sent {
 				replacements = append(replacements, corraldReplacement{
 					key:     k,
 					seq:     w.seq,
@@ -920,82 +980,12 @@ func (s *Server) onCorraldHostDisconnected(refs []gw.HostUserRef) {
 	}
 }
 
-// onCorraldAgentStatusSnapshot handles the daemon's one-time post-(re)connect
-// report of watched herdr panes: ONLY panes that are blocked now are
-// re-announced with a fresh quiet needs-you (same per-agent tag, screen read as
-// usual). Missing panes or failed/timed-out sockets are simply not re-announced;
-// nothing is replaced or cleared because of an absence.
-func (s *Server) onCorraldAgentStatusSnapshot(refs []gw.HostUserRef, panes []proto.AgentStatusPane) {
-	if s == nil || s.notifier == nil || s.corrald == nil || s.corraldNotify.isClosed() || len(refs) == 0 || len(panes) == 0 {
-		return
-	}
-	byUserAcct := make(map[corraldUserAcct][]int64)
-	var order []corraldUserAcct
-	for _, ref := range refs {
-		if ref.UserID <= 0 || ref.HostID <= 0 {
-			continue
-		}
-		ua := corraldUserAcct{userID: ref.UserID, acct: s.accountFromHostUserRef(ref)}
-		if _, exists := byUserAcct[ua]; !exists {
-			order = append(order, ua)
-		}
-		byUserAcct[ua] = append(byUserAcct[ua], ref.HostID)
-	}
-	for _, ua := range order {
-		if s.corraldNotify.isClosed() {
-			return
-		}
-		hostIDs := byUserAcct[ua]
-		var eligible []int64
-		for _, hid := range hostIDs {
-			if s.corrald.IsAgentStatusEligible(ua.userID, hid) {
-				eligible = append(eligible, hid)
-			}
-		}
-		if len(eligible) == 0 {
-			continue
-		}
-		for _, p := range panes {
-			if s.corraldNotify.isClosed() {
-				return
-			}
-			if p.PaneID == "" || p.Status != herdr.StatusBlocked {
-				continue
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			covered := s.hasActiveHerdrWatcherForSocket(ctx, ua.userID, ua.acct, p.Socket)
-			cancel()
-			if covered {
-				continue
-			}
-			key := corraldAgentKey{
-				userID: ua.userID,
-				acct:   ua.acct,
-				socket: p.Socket,
-				paneID: p.PaneID,
-			}
-			ev := proto.AgentStatusEventData{
-				Socket:       p.Socket,
-				PaneID:       p.PaneID,
-				Workspace:    p.Workspace,
-				Agent:        p.Agent,
-				Label:        p.Label,
-				Title:        p.Title,
-				AgentSession: p.AgentSession,
-				TerminalID:   p.TerminalID,
-				StateSeq:     p.StateSeq,
-				To:           herdr.StatusBlocked,
-				ScreenText:   p.ScreenText,
-			}
-			s.deliverCorraldBlocked(key, eligible[0], eligible, ev, true)
-		}
-	}
-}
-
-// onCorraldAgentStatus turns corrald's agent.status transitions into "needs
-// you" alerts (when no terminal herdr watcher covers that user's socket) and
-// silent replacements when a pane that corrald alerted on leaves blocked or
-// goes away.
+// onCorraldAgentStatus turns corrald's live agent.status transitions into
+// "needs you" alerts (when no terminal herdr watcher covers that user's socket)
+// and silent replacements when a pane that corrald alerted on leaves blocked or
+// goes away. Nothing is announced from snapshots on (re)connect; an agent
+// already blocked across a disconnect is not re-announced and its next
+// transition alerts as usual.
 func (s *Server) onCorraldAgentStatus(refs []gw.HostUserRef, ev proto.AgentStatusEventData) {
 	if s == nil || s.notifier == nil || s.corrald == nil || s.corraldNotify.isClosed() || len(refs) == 0 || ev.PaneID == "" || ev.To == "" {
 		return
@@ -1064,16 +1054,14 @@ func (s *Server) onCorraldAgentStatus(refs []gw.HostUserRef, ev proto.AgentStatu
 			continue
 		}
 
-		s.deliverCorraldBlocked(key, eligible[0], eligible, ev, false)
+		s.deliverCorraldBlocked(key, eligible[0], eligible, ev)
 	}
 }
 
 // deliverCorraldBlocked sends a "needs you" notification from the corrald path.
-// When quiet is true (post-(re)connect re-announcement of a pane that is blocked
-// now), the alert reuses the same per-agent tag and screen read without chiming.
 // Quick-answer buttons (Actions/Answer) are intentionally not offered by this
 // path because there is no open terminal session to type the choice into.
-func (s *Server) deliverCorraldBlocked(key corraldAgentKey, primaryHostID int64, hostIDs []int64, ev proto.AgentStatusEventData, quiet bool) {
+func (s *Server) deliverCorraldBlocked(key corraldAgentKey, primaryHostID int64, hostIDs []int64, ev proto.AgentStatusEventData) {
 	if s.corraldNotify.isClosed() {
 		return
 	}
@@ -1092,7 +1080,7 @@ func (s *Server) deliverCorraldBlocked(key corraldAgentKey, primaryHostID int64,
 	tag := corraldAlertTag(key.userID, key.acct, ev.Socket, ev.PaneID)
 	agent, agentZh, where := agentAlertLabels(h.Name, ev.Workspace, ev.Label, ev.Agent)
 
-	seq, res, warnCap := s.corraldNotify.enterBlocked(key, ev.TerminalID, ev.StateSeq, tag, agent, agentZh, where, quiet)
+	seq, res, warnCap := s.corraldNotify.enterBlocked(key, ev.TerminalID, ev.StateSeq, tag, agent, agentZh, where)
 	if warnCap && s.log != nil {
 		s.log.Warn("corrald notify: per-user blocked record cap reached; refusing new records", "user", key.userID, "cap", corraldMaxBlockedPerUser)
 	}
@@ -1120,7 +1108,6 @@ func (s *Server) deliverCorraldBlocked(key corraldAgentKey, primaryHostID int64,
 		BodyZh:   where,
 		URL:      "/agents",
 		Tag:      tag,
-		Quiet:    quiet,
 		Distinct: true,
 	}
 	if ev.ScreenText != "" {
@@ -1135,6 +1122,8 @@ func (s *Server) deliverCorraldBlocked(key corraldAgentKey, primaryHostID int64,
 
 	s.corraldNotify.sendWait(key, seq, func() bool {
 		return s.sendCorraldNotification(context.Background(), key.userID, note)
+	}, func(r corraldReplacement) bool {
+		return s.sendCorraldNotification(context.Background(), r.key.userID, buildCorraldReplacementNote(r.tag, r.agent, r.agentZh, r.where))
 	})
 }
 

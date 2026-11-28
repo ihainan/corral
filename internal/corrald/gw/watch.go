@@ -73,18 +73,6 @@ func (m *Manager) SetAgentStatusCallbacks(
 	m.watchCbMu.Unlock()
 }
 
-// SetAgentStatusSnapshotCallback registers a callback invoked when corrald
-// reports the current state of all watched herdr panes (on agent.watch /
-// reconnect reconciliation or EventAgentStatusSnapshot).
-func (m *Manager) SetAgentStatusSnapshotCallback(onSnapshot func(refs []HostUserRef, panes []proto.AgentStatusPane)) {
-	if m == nil {
-		return
-	}
-	m.watchCbMu.Lock()
-	m.onAgentStatusSnapshot = onSnapshot
-	m.watchCbMu.Unlock()
-}
-
 // ReconcileWatchForUser re-evaluates agent.watch subscriptions on all
 // already-connected sharedConns that carry a host owned by userID. It never
 // dials SSH or extends any connection lifetime.
@@ -467,43 +455,6 @@ func (m *Manager) emitAgentStatus(refs []HostUserRef, ev proto.AgentStatusEventD
 	}
 }
 
-func (m *Manager) emitAgentStatusSnapshot(refs []HostUserRef, panes []proto.AgentStatusPane) {
-	if len(refs) == 0 {
-		return
-	}
-	m.watchCbMu.RLock()
-	fn := m.onAgentStatusSnapshot
-	m.watchCbMu.RUnlock()
-	if fn != nil {
-		fn(refs, panes)
-	}
-}
-
-// emitAgentStatusSnapshotForClient serializes the one-time post-(re)connect
-// pane report behind sc.eventMu and only delivers it if src is still the sole
-// active client on sc.
-func (m *Manager) emitAgentStatusSnapshotForClient(sc *sharedConn, src *Client, panes []proto.AgentStatusPane) {
-	if sc == nil || src == nil {
-		return
-	}
-	sc.eventMu.Lock()
-	defer sc.eventMu.Unlock()
-
-	sc.mu.Lock()
-	active := sc.client
-	if sc.pendingClient != nil {
-		active = sc.pendingClient
-	}
-	if src.Closed() || active != src {
-		sc.mu.Unlock()
-		return
-	}
-	refs := sc.hostRefsSnapshotLocked(false)
-	sc.mu.Unlock()
-
-	m.emitAgentStatusSnapshot(refs, panes)
-}
-
 func (m *Manager) notifyHostDisconnected(refs []HostUserRef) {
 	if len(refs) == 0 {
 		return
@@ -864,9 +815,6 @@ func (m *Manager) reconcileWatchOnce(sc *sharedConn) {
 				sc.capDegraded["watch"] = true
 			}
 		})
-		if !remoteActive && err == nil && res != nil && res.Watching && res.HerdrSnapshot {
-			m.emitAgentStatusSnapshotForClient(sc, curClient, res.HerdrPanes)
-		}
 		return
 	}
 
@@ -990,20 +938,6 @@ func (m *Manager) handleAgentStatusEvent(sc *sharedConn, ev proto.Event) {
 		return
 	}
 	m.emitAgentStatus(refs, data)
-}
-
-func (m *Manager) handleAgentStatusSnapshotEvent(sc *sharedConn, ev proto.Event) {
-	var data proto.AgentStatusSnapshotEventData
-	if len(ev.Data) > 0 {
-		if err := json.Unmarshal(ev.Data, &data); err != nil {
-			return
-		}
-	}
-	refs := m.connHostRefs(sc)
-	if len(refs) == 0 {
-		return
-	}
-	m.emitAgentStatusSnapshot(refs, data.Panes)
 }
 
 func isWatchHealthOK(health *proto.HealthResult) bool {

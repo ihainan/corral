@@ -303,16 +303,13 @@ func (s *Service) handleWatch(ctx context.Context, c *daemon.Conn, raw json.RawM
 	if c == nil {
 		seq := s.srv.Bus().Subscribe(nil)
 		st := s.watcher.Subscribe(nil, p.Logs)
-		panes, hasSnap := s.watcher.SnapshotHerdrPanes(ctx)
 		return proto.AgentWatchResult{
-			Watching:      st.Watching,
-			Mode:          st.Mode,
-			WatchedFiles:  st.WatchedFiles,
-			MaxFiles:      st.MaxFiles,
-			Epoch:         s.srv.Bus().Epoch(),
-			Seq:           seq,
-			HerdrSnapshot: hasSnap,
-			HerdrPanes:    panes,
+			Watching:     st.Watching,
+			Mode:         st.Mode,
+			WatchedFiles: st.WatchedFiles,
+			MaxFiles:     st.MaxFiles,
+			Epoch:        s.srv.Bus().Epoch(),
+			Seq:          seq,
 		}, nil
 	}
 
@@ -340,7 +337,6 @@ func (s *Service) handleWatch(ctx context.Context, c *daemon.Conn, raw json.RawM
 
 	// Maintain at most one disconnect-watcher goroutine per connection; it
 	// exits immediately when unwatch/stop is called or when the connection closes.
-	firstWatch := !cs.active
 	if !cs.active {
 		stopCh := make(chan struct{})
 		cs.active = true
@@ -354,20 +350,13 @@ func (s *Service) handleWatch(ctx context.Context, c *daemon.Conn, raw json.RawM
 		}(c, stopCh)
 	}
 
-	var panes []proto.AgentStatusPane
-	var hasSnap bool
-	if firstWatch {
-		panes, hasSnap = s.watcher.SnapshotHerdrPanes(ctx)
-	}
 	return proto.AgentWatchResult{
-		Watching:      st.Watching,
-		Mode:          st.Mode,
-		WatchedFiles:  st.WatchedFiles,
-		MaxFiles:      st.MaxFiles,
-		Epoch:         s.srv.Bus().Epoch(),
-		Seq:           seq,
-		HerdrSnapshot: hasSnap,
-		HerdrPanes:    panes,
+		Watching:     st.Watching,
+		Mode:         st.Mode,
+		WatchedFiles: st.WatchedFiles,
+		MaxFiles:     st.MaxFiles,
+		Epoch:        s.srv.Bus().Epoch(),
+		Seq:          seq,
 	}, nil
 }
 

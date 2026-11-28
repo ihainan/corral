@@ -22,11 +22,12 @@ type fakeLocalHerdr struct {
 	sockPath string
 	ln       net.Listener
 
-	mu      sync.Mutex
-	snap    herdrSnapshot
-	screen  string
-	onRead  func()
-	subConn []net.Conn
+	mu           sync.Mutex
+	snap         herdrSnapshot
+	failSnapshot bool
+	screen       string
+	onRead       func()
+	subConn      []net.Conn
 }
 
 func startFakeLocalHerdr(t *testing.T, initSnap herdrSnapshot) *fakeLocalHerdr {
@@ -88,7 +89,16 @@ func (f *fakeLocalHerdr) handleConn(c net.Conn) {
 		case "session.snapshot":
 			f.mu.Lock()
 			snap := f.snap
+			failSnap := f.failSnapshot
 			f.mu.Unlock()
+			if failSnap {
+				resp, _ := json.Marshal(map[string]any{
+					"id":    req.ID,
+					"error": map[string]any{"code": "busy", "message": "temporary snapshot failure"},
+				})
+				_, _ = c.Write(append(resp, '\n'))
+				continue
+			}
 			resp, _ := json.Marshal(map[string]any{
 				"id":     req.ID,
 				"result": map[string]any{"snapshot": snap},
@@ -894,10 +904,12 @@ func TestHerdrStatusMonitorClosedEventStreamReconnectsWithoutGone(t *testing.T) 
 	}
 }
 
-// p2c fix5 #2: snapshotPanes reports full metadata + screen text for currently
-// blocked panes (so the gateway can re-announce them quietly) and simply skips
-// any socket whose snapshot fails.
-func TestHerdrStatusMonitorSnapshotPanesReadsBlockedScreenAndSkipsFailingSocket(t *testing.T) {
+// p2c fix6 #4: a transient session.snapshot failure while the socket file still
+// exists must NOT emit "gone" or clear prev; on recovery it diffs against prev
+// (same blocked seq -> no transition; new blocked seq -> emitted). Continuous
+// snapshot failures lasting >= snapshotFailGrace (30 s in prod, shortened here)
+// emit "gone" once and reset prev.
+func TestHerdrStatusMonitorTransientSnapshotFailureKeepsPrevAndRecovers(t *testing.T) {
 	home := t.TempDir()
 	procRoot := t.TempDir()
 	uid := uint32(os.Geteuid())
@@ -909,25 +921,30 @@ func TestHerdrStatusMonitorSnapshotPanesReadsBlockedScreenAndSkipsFailingSocket(
 			WorkspaceID: "w1",
 			AgentStatus: "blocked",
 			Agent:       "claude",
-			Label:       "reannounce-me",
-			Title:       "Approve command",
-			TerminalID:  "t-snap",
-			StateSeq:    7,
+			Label:       "transient-snap",
+			TerminalID:  "t-1",
+			StateSeq:    2,
 		}},
 	})
 	fh.mu.Lock()
-	fh.screen = "──────────\n Allow rm -rf build?\n ❯ 1. Yes\n   2. No"
+	fh.screen = "Approve step 2?"
 	fh.mu.Unlock()
 
-	missingSock := filepath.Join(t.TempDir(), "missing.sock")
 	val := NewPathValidator(home, uid, procRoot)
-	val.UpdateHerdrSockets("watch", []string{fh.sockPath, missingSock})
+	val.UpdateHerdrSockets("watch", []string{fh.sockPath})
 	rd := newCapReader(procRoot)
 	herdrExec := NewHerdrExecutor(uid, rd, val)
 
+	statusCh := make(chan proto.AgentStatusEventData, 16)
 	mon := newHerdrStatusMonitor(herdrExec, rd, func(eventName string, data any) (proto.Event, error) {
+		if eventName == proto.EventAgentStatus {
+			if ev, ok := data.(proto.AgentStatusEventData); ok {
+				statusCh <- ev
+			}
+		}
 		return proto.Event{Event: eventName}, nil
-	}, nil, nil, 10*time.Millisecond, 50*time.Millisecond)
+	}, nil, nil, 10*time.Millisecond, 15*time.Millisecond)
+	mon.snapshotFailGrace = 250 * time.Millisecond
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer func() {
@@ -935,17 +952,84 @@ func TestHerdrStatusMonitorSnapshotPanesReadsBlockedScreenAndSkipsFailingSocket(
 		mon.stopAll()
 	}()
 
-	mon.sync(ctx, []string{fh.sockPath, missingSock})
+	mon.sync(ctx, []string{fh.sockPath})
 	fh.waitSubscriber(t, 3*time.Second)
 
-	panes := mon.snapshotPanes(ctx)
-	if len(panes) != 1 {
-		t.Fatalf("expected 1 pane from live socket (skipping failing socket), got %+v", panes)
+	// 1. Trigger transient session.snapshot failures (socket file remains present,
+	// duration well below snapshotFailGrace) -> must NOT emit "gone" and must keep prev.
+	fh.mu.Lock()
+	fh.failSnapshot = true
+	for _, c := range fh.subConn {
+		_ = c.Close()
 	}
-	p := panes[0]
-	if p.Socket != fh.sockPath || p.PaneID != "w1:p1" || p.Status != "blocked" ||
-		p.Workspace != "corral" || p.Agent != "claude" || p.Label != "reannounce-me" ||
-		p.TerminalID != "t-snap" || p.StateSeq != 7 || !strings.Contains(p.ScreenText, "Allow rm -rf build?") {
-		t.Fatalf("snapshotPanes missing metadata or screen read: %+v", p)
+	fh.subConn = nil
+	fh.mu.Unlock()
+
+	select {
+	case ev := <-statusCh:
+		t.Fatalf("transient session.snapshot failure must NOT emit gone or any event, got %+v", ev)
+	case <-time.After(70 * time.Millisecond):
+	}
+
+	// 2. Recover with the SAME blocked StateSeq=2 -> diff against prev is NO transition.
+	fh.mu.Lock()
+	fh.failSnapshot = false
+	fh.mu.Unlock()
+	fh.waitSubscriber(t, 3*time.Second)
+
+	select {
+	case ev := <-statusCh:
+		t.Fatalf("recovering with same blocked seq=2 must be no transition, got %+v", ev)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// 3. Another transient failure, then recover with a NEW blocked StateSeq=5 ->
+	// diff against preserved prev MUST emit the new blocked transition!
+	fh.mu.Lock()
+	fh.failSnapshot = true
+	fh.snap.Panes[0].StateSeq = 5
+	fh.screen = "Approve step 5?"
+	for _, c := range fh.subConn {
+		_ = c.Close()
+	}
+	fh.subConn = nil
+	fh.mu.Unlock()
+
+	time.Sleep(50 * time.Millisecond)
+	fh.mu.Lock()
+	fh.failSnapshot = false
+	fh.mu.Unlock()
+
+	select {
+	case ev := <-statusCh:
+		if ev.PaneID != "w1:p1" || ev.To != "blocked" || ev.StateSeq != 5 || !strings.Contains(ev.ScreenText, "Approve step 5?") {
+			t.Fatalf("expected new blocked seq=5 transition on recovery, got %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for new blocked seq=5 transition after transient snapshot recovery")
+	}
+
+	// 4. Continuous snapshot failures past snapshotFailGrace MUST emit "gone" once.
+	fh.waitSubscriber(t, 3*time.Second)
+	fh.mu.Lock()
+	fh.failSnapshot = true
+	for _, c := range fh.subConn {
+		_ = c.Close()
+	}
+	fh.subConn = nil
+	fh.mu.Unlock()
+
+	select {
+	case ev := <-statusCh:
+		if ev.PaneID != "w1:p1" || ev.To != "gone" {
+			t.Fatalf("expected gone after continuous snapshot failure grace, got %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for gone after continuous snapshot failure grace")
+	}
+	select {
+	case ev := <-statusCh:
+		t.Fatalf("expected gone emitted only once during continuous failure, got extra %+v", ev)
+	case <-time.After(120 * time.Millisecond):
 	}
 }

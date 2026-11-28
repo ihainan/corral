@@ -380,13 +380,12 @@ type Manager struct {
 	distMu sync.RWMutex
 	dist   *Dist
 
-	watchCbMu             sync.RWMutex
-	onAgentChanged        func(hostIDs []int64, ev proto.AgentChangedEventData)
-	onCoverageChanged     func(hostIDs []int64)
-	onAgentStatus         func(refs []HostUserRef, ev proto.AgentStatusEventData)
-	onAgentStatusSnapshot func(refs []HostUserRef, panes []proto.AgentStatusPane)
-	onHostDisconnected    func(refs []HostUserRef)
-	hasNotifyDemand       func(userID, hostID int64) bool
+	watchCbMu          sync.RWMutex
+	onAgentChanged     func(hostIDs []int64, ev proto.AgentChangedEventData)
+	onCoverageChanged  func(hostIDs []int64)
+	onAgentStatus      func(refs []HostUserRef, ev proto.AgentStatusEventData)
+	onHostDisconnected func(refs []HostUserRef)
+	hasNotifyDemand    func(userID, hostID int64) bool
 
 	mu             sync.Mutex
 	conns          map[accountKey]*sharedConn
@@ -3891,8 +3890,6 @@ func (m *Manager) handleDaemonEvent(sc *sharedConn, src *Client, ev proto.Event)
 		m.handleAgentChangedEvent(sc, ev)
 	case proto.EventAgentStatus:
 		m.handleAgentStatusEvent(sc, ev)
-	case proto.EventAgentStatusSnapshot:
-		m.handleAgentStatusSnapshotEvent(sc, ev)
 	}
 }
 
@@ -4041,8 +4038,6 @@ func (m *Manager) reconnectSharedConn(ctx context.Context, sc *sharedConn, overr
 	var newWatchHealthy bool
 	var newWatchSig string
 	var newWatchDegraded bool
-	var newWatchHasSnap bool
-	var newWatchPanes []proto.AgentStatusPane
 	if isWatchHealthOK(health) {
 		var mf *proto.Manifest
 		if hello != nil {
@@ -4063,10 +4058,6 @@ func (m *Manager) reconnectSharedConn(ctx context.Context, sc *sharedConn, overr
 			} else {
 				newWatchRemote = true
 				newWatchSig = watchLogsSignature(extraLogs)
-				if wres.HerdrSnapshot {
-					newWatchHasSnap = true
-					newWatchPanes = wres.HerdrPanes
-				}
 				if watchResultHealthy(wres) {
 					newWatchHealthy = true
 				} else {
@@ -4151,9 +4142,6 @@ func (m *Manager) reconnectSharedConn(ctx context.Context, sc *sharedConn, overr
 	}
 	if oldRelease != nil && oldSSH != sshClient {
 		oldRelease()
-	}
-	if newWatchHasSnap {
-		m.emitAgentStatusSnapshotForClient(sc, newClient, newWatchPanes)
 	}
 
 	go func() {

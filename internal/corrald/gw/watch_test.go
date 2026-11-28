@@ -37,12 +37,12 @@ type fakeWatchDaemon struct {
 	unwatchCallCh     chan struct{}
 	unwatchBlockCh    chan struct{} // when non-nil, MethodAgentUnwatch waits for close before replying
 	resumeCalls       int
+	resumeReplayed    int
+	resumeCurrentSeq  uint64
 	onResumeReply     func(callNum int, c net.Conn)
 	healthCalls       int
 	healthBlockOnCall int
 	healthBlockCh     chan struct{}
-	watchHerdrSnap    bool
-	watchHerdrPanes   []proto.AgentStatusPane
 	nextSeq           uint64
 	activeWatching    bool
 }
@@ -119,9 +119,11 @@ func (d *fakeWatchDaemon) serveConn(c net.Conn) {
 			ep := d.epoch
 			d.resumeCalls++
 			rc := d.resumeCalls
+			replayed := d.resumeReplayed
+			curSeq := d.resumeCurrentSeq
 			hook := d.onResumeReply
 			d.mu.Unlock()
-			res, _ := json.Marshal(proto.ResumeResult{Epoch: ep})
+			res, _ := json.Marshal(proto.ResumeResult{Epoch: ep, Replayed: replayed, CurrentSeq: curSeq})
 			_ = proto.WriteJSON(c, proto.Response{ID: req.ID, Result: res})
 			if hook != nil {
 				hook(rc, c)
@@ -169,16 +171,10 @@ func (d *fakeWatchDaemon) serveConn(c net.Conn) {
 				_ = proto.WriteJSON(c, proto.Response{ID: req.ID, Error: werr})
 				continue
 			}
-			d.mu.Lock()
-			hasSnap := d.watchHerdrSnap
-			panes := append([]proto.AgentStatusPane(nil), d.watchHerdrPanes...)
-			d.mu.Unlock()
 			res, _ := json.Marshal(proto.AgentWatchResult{
-				Watching:      true,
-				Mode:          mode,
-				Epoch:         ep,
-				HerdrSnapshot: hasSnap,
-				HerdrPanes:    panes,
+				Watching: true,
+				Mode:     mode,
+				Epoch:    ep,
 			})
 			_ = proto.WriteJSON(c, proto.Response{ID: req.ID, Result: res})
 		case proto.MethodAgentUnwatch:

@@ -125,7 +125,6 @@ type Watcher struct {
 	running        bool
 	cancel         context.CancelFunc
 	doneCh         chan struct{}
-	readyCh        chan struct{}
 	syncCh         chan struct{}
 
 	// Loop-managed inotify & file state (map access synchronized by mu).
@@ -325,31 +324,6 @@ func (w *Watcher) Status() WatchStatus {
 	}
 }
 
-// SnapshotHerdrPanes returns the current status of all panes across all watched
-// herdr sockets (waiting briefly for initial startup sync if the watcher just
-// started). Returns (panes, true) when herdr monitoring is configured.
-func (w *Watcher) SnapshotHerdrPanes(ctx context.Context) ([]proto.AgentStatusPane, bool) {
-	if w == nil || w.herdrMon == nil {
-		return nil, false
-	}
-	w.mu.Lock()
-	ready := w.readyCh
-	running := w.running
-	w.mu.Unlock()
-	if !running {
-		return nil, false
-	}
-	if ready != nil {
-		rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		select {
-		case <-ready:
-		case <-rctx.Done():
-		}
-		cancel()
-	}
-	return w.herdrMon.snapshotPanes(ctx), true
-}
-
 // Health returns the capability health string for daemon.health's caps["watch"].
 func (w *Watcher) Health() string {
 	st := w.Status()
@@ -403,10 +377,8 @@ func (w *Watcher) Subscribe(sub any, logs []string) WatchStatus {
 	if needStart {
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
-		ready := make(chan struct{})
 		w.cancel = cancel
 		w.doneCh = done
-		w.readyCh = ready
 		w.running = true
 		w.wdToPath = make(map[int32]string)
 		w.pathToWD = make(map[string]int32)
@@ -422,7 +394,7 @@ func (w *Watcher) Subscribe(sub any, logs []string) WatchStatus {
 			w.mode = WatchModeInotify
 			w.fallbackReason = ""
 		}
-		go w.run(ctx, done, ready)
+		go w.run(ctx, done)
 	}
 	w.mu.Unlock()
 
@@ -457,7 +429,6 @@ func (w *Watcher) Unsubscribe(sub any) WatchStatus {
 		w.running = false
 		w.cancel = nil
 		w.doneCh = nil
-		w.readyCh = nil
 		w.mode = WatchModeIdle
 		w.fallbackReason = ""
 		w.watchedCount = 0
@@ -490,7 +461,6 @@ func (w *Watcher) Stop() {
 	w.running = false
 	w.cancel = nil
 	w.doneCh = nil
-	w.readyCh = nil
 	w.mode = WatchModeIdle
 	w.fallbackReason = ""
 	w.watchedCount = 0
@@ -515,13 +485,12 @@ func (w *Watcher) collectTargetLogsLocked() []string {
 	return out
 }
 
-func (w *Watcher) run(ctx context.Context, done, ready chan struct{}) {
+func (w *Watcher) run(ctx context.Context, done chan struct{}) {
 	defer close(done)
 
 	w.seedProcesses()
 	w.reconcileWatches()
 	w.syncHerdrMonitoring(ctx)
-	close(ready)
 
 	inotifyCh := make(chan []string, 16)
 	var readerWG sync.WaitGroup

@@ -53,11 +53,12 @@ type Client struct {
 	wsem   chan struct{}
 	nextID atomic.Uint64
 
-	mu      sync.Mutex
-	pending map[uint64]chan proto.Response
-	closed  bool
-	err     error
-	done    chan struct{}
+	mu            sync.Mutex
+	pending       map[uint64]chan proto.Response
+	pendingResume map[uint64]bool
+	closed        bool
+	err           error
+	done          chan struct{}
 
 	eventMu sync.RWMutex
 	onEvent func(proto.Event)
@@ -91,11 +92,12 @@ func NewClient(conn net.Conn, onEvent func(proto.Event)) *Client {
 	wsem := make(chan struct{}, 1)
 	wsem <- struct{}{}
 	c := &Client{
-		conn:    conn,
-		wsem:    wsem,
-		pending: make(map[uint64]chan proto.Response),
-		done:    make(chan struct{}),
-		onEvent: onEvent,
+		conn:          conn,
+		wsem:          wsem,
+		pending:       make(map[uint64]chan proto.Response),
+		pendingResume: make(map[uint64]bool),
+		done:          make(chan struct{}),
+		onEvent:       onEvent,
 	}
 	go c.readLoop()
 	return c
@@ -164,11 +166,83 @@ func (c *Client) fail(err error) {
 		close(ch)
 		delete(c.pending, id)
 	}
+	clear(c.pendingResume)
 	close(c.done)
 	c.mu.Unlock()
 }
 
+// collapseReplayedEvents collapses replayed agent.status events from a
+// daemon.resume burst to the last event per (socket, pane) before delivery,
+// preserving all other events in order. If a pane went blocked -> working
+// during a disconnect, the stale blocked event is dropped so no expired
+// needs-you is sent; if blocked is still the last replayed state for that pane,
+// it is kept and delivered as a normal transition.
+func collapseReplayedEvents(events []proto.Event) []proto.Event {
+	if len(events) <= 1 {
+		return events
+	}
+	type statusPaneKey struct {
+		socket string
+		paneID string
+	}
+	lastStatusIdx := make(map[statusPaneKey]int)
+	for i, ev := range events {
+		if ev.Event != proto.EventAgentStatus || len(ev.Data) == 0 {
+			continue
+		}
+		var data proto.AgentStatusEventData
+		if json.Unmarshal(ev.Data, &data) == nil && data.PaneID != "" {
+			lastStatusIdx[statusPaneKey{socket: data.Socket, paneID: data.PaneID}] = i
+		}
+	}
+	if len(lastStatusIdx) == 0 {
+		return events
+	}
+	out := make([]proto.Event, 0, len(events))
+	for i, ev := range events {
+		if ev.Event == proto.EventAgentStatus && len(ev.Data) > 0 {
+			var data proto.AgentStatusEventData
+			if json.Unmarshal(ev.Data, &data) == nil && data.PaneID != "" {
+				if lastStatusIdx[statusPaneKey{socket: data.Socket, paneID: data.PaneID}] != i {
+					continue
+				}
+			}
+		}
+		out = append(out, ev)
+	}
+	return out
+}
+
+func (c *Client) dispatchEvent(ev proto.Event) {
+	c.eventMu.RLock()
+	fn := c.onEvent
+	c.eventMu.RUnlock()
+	if fn != nil {
+		fn(ev)
+	}
+}
+
 func (c *Client) readLoop() {
+	var replayLeft int
+	var replayEpoch string
+	var replayMaxSeq uint64
+	var replayBuf []proto.Event
+
+	flushReplay := func() {
+		if len(replayBuf) == 0 {
+			replayLeft = 0
+			return
+		}
+		batch := collapseReplayedEvents(replayBuf)
+		replayBuf = nil
+		replayLeft = 0
+		replayEpoch = ""
+		replayMaxSeq = 0
+		for _, rev := range batch {
+			c.dispatchEvent(rev)
+		}
+	}
+
 	for {
 		var env proto.Envelope
 		if err := proto.ReadJSON(c.conn, &env); err != nil {
@@ -186,12 +260,20 @@ func (c *Client) readLoop() {
 				c.lastSeq = ev.Seq
 			}
 			c.metaMu.Unlock()
-			c.eventMu.RLock()
-			fn := c.onEvent
-			c.eventMu.RUnlock()
-			if fn != nil {
-				fn(ev)
+			if replayLeft > 0 {
+				if replayMaxSeq > 0 && ((replayEpoch != "" && ev.Epoch != replayEpoch) || ev.Seq > replayMaxSeq) {
+					flushReplay()
+					c.dispatchEvent(ev)
+					continue
+				}
+				replayBuf = append(replayBuf, ev)
+				replayLeft--
+				if replayLeft == 0 {
+					flushReplay()
+				}
+				continue
 			}
+			c.dispatchEvent(ev)
 			continue
 		}
 		if env.IsResponse() {
@@ -199,7 +281,19 @@ func (c *Client) readLoop() {
 			c.mu.Lock()
 			ch := c.pending[resp.ID]
 			delete(c.pending, resp.ID)
+			isResume := c.pendingResume[resp.ID]
+			delete(c.pendingResume, resp.ID)
 			c.mu.Unlock()
+			if isResume && resp.Error == nil && len(resp.Result) > 0 {
+				var res proto.ResumeResult
+				if json.Unmarshal(resp.Result, &res) == nil && res.Replayed > 0 {
+					flushReplay()
+					replayLeft = res.Replayed
+					replayEpoch = res.Epoch
+					replayMaxSeq = res.CurrentSeq
+					replayBuf = make([]proto.Event, 0, res.Replayed)
+				}
+			}
 			if ch != nil {
 				ch <- resp
 			}
@@ -259,11 +353,15 @@ func (c *Client) call(ctx context.Context, method string, params any, dst any, m
 		return wrapPreSend(err)
 	}
 	c.pending[id] = ch
+	if method == proto.MethodDaemonResume {
+		c.pendingResume[id] = true
+	}
 	c.mu.Unlock()
 
 	cleanupPending := func() {
 		c.mu.Lock()
 		delete(c.pending, id)
+		delete(c.pendingResume, id)
 		c.mu.Unlock()
 	}
 

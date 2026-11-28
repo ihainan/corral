@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -16,11 +17,12 @@ import (
 )
 
 const (
-	defaultHerdrKickSettle  = 250 * time.Millisecond
-	defaultHerdrRetryBase   = time.Second
-	defaultHerdrRetryMax    = 30 * time.Second
-	defaultHerdrSafetyTick  = 30 * time.Second
-	maxHerdrAlertScreenSize = 16 << 10
+	defaultHerdrKickSettle        = 250 * time.Millisecond
+	defaultHerdrRetryBase         = time.Second
+	defaultHerdrRetryMax          = 30 * time.Second
+	defaultHerdrSafetyTick        = 30 * time.Second
+	defaultHerdrSnapshotFailGrace = 30 * time.Second
+	maxHerdrAlertScreenSize       = 16 << 10
 )
 
 type herdrSnapshot struct {
@@ -56,14 +58,15 @@ type herdrSockRunner struct {
 }
 
 type herdrStatusMonitor struct {
-	herdr      *HerdrExecutor
-	rd         *capReader
-	emit       WatchEmitter
-	lookupLog  func(socket, paneID string) string
-	nowFn      func() time.Time
-	kickSettle time.Duration
-	retryBase  time.Duration
-	safetyTick time.Duration
+	herdr             *HerdrExecutor
+	rd                *capReader
+	emit              WatchEmitter
+	lookupLog         func(socket, paneID string) string
+	nowFn             func() time.Time
+	kickSettle        time.Duration
+	retryBase         time.Duration
+	safetyTick        time.Duration
+	snapshotFailGrace time.Duration
 
 	mu      sync.Mutex
 	runners map[string]*herdrSockRunner
@@ -89,16 +92,37 @@ func newHerdrStatusMonitor(
 		nowFn = time.Now
 	}
 	return &herdrStatusMonitor{
-		herdr:      herdr,
-		rd:         rd,
-		emit:       emit,
-		lookupLog:  lookupLog,
-		nowFn:      nowFn,
-		kickSettle: kickSettle,
-		retryBase:  retryBase,
-		safetyTick: defaultHerdrSafetyTick,
-		runners:    make(map[string]*herdrSockRunner),
+		herdr:             herdr,
+		rd:                rd,
+		emit:              emit,
+		lookupLog:         lookupLog,
+		nowFn:             nowFn,
+		kickSettle:        kickSettle,
+		retryBase:         retryBase,
+		safetyTick:        defaultHerdrSafetyTick,
+		snapshotFailGrace: defaultHerdrSnapshotFailGrace,
+		runners:           make(map[string]*herdrSockRunner),
 	}
+}
+
+func (m *herdrStatusMonitor) snapshotFailGraceDur() time.Duration {
+	if m != nil && m.snapshotFailGrace > 0 {
+		return m.snapshotFailGrace
+	}
+	return defaultHerdrSnapshotFailGrace
+}
+
+func (m *herdrStatusMonitor) socketMissing(sockPath string, err error) bool {
+	if errors.Is(err, fs.ErrNotExist) {
+		return true
+	}
+	if m.rd != nil {
+		_, lerr := m.rd.lstat(proto.ReadPaneScreenHerdr, sockPath)
+		if errors.Is(lerr, fs.ErrNotExist) {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *herdrStatusMonitor) sync(parent context.Context, sockets []string) {
@@ -152,10 +176,11 @@ func (m *herdrStatusMonitor) stopAll() {
 func (m *herdrStatusMonitor) watchSocket(parent, ctx context.Context, sockPath string, runner *herdrSockRunner) {
 	backoff := m.retryBase
 	var prev *herdrSnapshot
+	var snapshotFailSince time.Time
 
 	for ctx.Err() == nil {
 		began := m.nowFn()
-		nextPrev, serverGone, err := m.watchOnce(ctx, sockPath, prev)
+		nextPrev, hadSnapOK, snapshotFailed, err := m.watchOnce(ctx, sockPath, prev)
 		if nextPrev != nil {
 			prev = nextPrev
 		}
@@ -165,16 +190,33 @@ func (m *herdrStatusMonitor) watchSocket(parent, ctx context.Context, sockPath s
 			}
 			return
 		}
+		if hadSnapOK {
+			snapshotFailSince = time.Time{}
+		}
 		if err == nil || m.nowFn().Sub(began) > 30*time.Second {
 			backoff = m.retryBase
 		}
 		if err != nil {
-			// Emit "gone" for all panes ONLY when the socket is missing or
-			// session.snapshot itself failed; a closed events.subscribe stream
-			// simply reconnects and re-snapshots, diffing against prev.
-			if serverGone && prev != nil {
-				m.emitAllGone(ctx, sockPath, prev)
-				prev = nil
+			// Emit "gone" for all panes ONLY when the socket file is missing,
+			// or session.snapshot has failed continuously for snapshotFailGrace
+			// (30 s). Transient snapshot errors and closed events.subscribe
+			// streams keep prev and retry, diffing against prev on recovery.
+			if snapshotFailed && prev != nil {
+				now := m.nowFn()
+				if m.socketMissing(sockPath, err) {
+					m.emitAllGone(ctx, sockPath, prev)
+					prev = nil
+					snapshotFailSince = time.Time{}
+				} else {
+					if snapshotFailSince.IsZero() {
+						snapshotFailSince = now
+					}
+					if now.Sub(snapshotFailSince) >= m.snapshotFailGraceDur() {
+						m.emitAllGone(ctx, sockPath, prev)
+						prev = nil
+						snapshotFailSince = time.Time{}
+					}
+				}
 			}
 			timer := time.NewTimer(backoff)
 			select {
@@ -199,92 +241,6 @@ func (m *herdrStatusMonitor) emitAllGone(ctx context.Context, sockPath string, p
 	for _, p := range prev.Panes {
 		m.emitTransition(ctx, sockPath, p, labels[p.WorkspaceID], p.AgentStatus, "gone")
 	}
-}
-
-// snapshotPanes fetches a one-time report of watched panes across all watched
-// herdr sockets after a (re)connect. Blocked panes include their screen read
-// (with a post-read re-check) so the gateway can re-announce them quietly.
-// Sockets whose snapshot fails or times out are simply skipped.
-func (m *herdrStatusMonitor) snapshotPanes(ctx context.Context) []proto.AgentStatusPane {
-	if m == nil || m.herdr == nil {
-		return nil
-	}
-	m.mu.Lock()
-	socks := make([]string, 0, len(m.runners))
-	for sock := range m.runners {
-		socks = append(socks, sock)
-	}
-	m.mu.Unlock()
-	sort.Strings(socks)
-	out := make([]proto.AgentStatusPane, 0)
-	for _, sock := range socks {
-		sctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		snap, err := m.fetchSnapshot(sctx, sock)
-		cancel()
-		if err != nil || snap == nil {
-			continue
-		}
-		labels := make(map[string]string, len(snap.Workspaces))
-		for _, ws := range snap.Workspaces {
-			labels[ws.ID] = ws.Label
-		}
-		for _, p := range snap.Panes {
-			item := proto.AgentStatusPane{
-				Socket:     sock,
-				PaneID:     p.ID,
-				Workspace:  labels[p.WorkspaceID],
-				Agent:      p.Agent,
-				Label:      p.Label,
-				Title:      p.Title,
-				Status:     p.AgentStatus,
-				TerminalID: p.TerminalID,
-				StateSeq:   p.StateSeq,
-			}
-			if p.AgentSession != nil {
-				item.AgentSession = p.AgentSession.Value
-			}
-			if p.AgentStatus == "blocked" {
-				rctx, rcancel := context.WithTimeout(ctx, 2*time.Second)
-				text, rerr := m.herdr.ReadPane(rctx, sock, p.ID, "visible", 80, false)
-				rcancel()
-				if ctx.Err() != nil {
-					return out
-				}
-				if rerr == nil && text != "" {
-					if len(text) > maxHerdrAlertScreenSize {
-						text = text[len(text)-maxHerdrAlertScreenSize:]
-					}
-					item.ScreenText = text
-				}
-				// Re-check that the pane is still blocked after the screen read.
-				cctx, ccancel := context.WithTimeout(ctx, 2*time.Second)
-				recheck, serr := m.fetchSnapshot(cctx, sock)
-				ccancel()
-				if serr == nil && recheck != nil {
-					stillBlocked := false
-					for _, cur := range recheck.Panes {
-						if cur.ID == p.ID {
-							if cur.AgentStatus == "blocked" {
-								stillBlocked = true
-								if cur.TerminalID != "" {
-									item.TerminalID = cur.TerminalID
-								}
-								if cur.StateSeq > 0 {
-									item.StateSeq = cur.StateSeq
-								}
-							}
-							break
-						}
-					}
-					if !stillBlocked {
-						continue
-					}
-				}
-			}
-			out = append(out, item)
-		}
-	}
-	return out
 }
 
 func (m *herdrStatusMonitor) fetchSnapshot(ctx context.Context, sockPath string) (*herdrSnapshot, error) {
@@ -359,10 +315,10 @@ func herdrPaneSetKey(snap *herdrSnapshot) string {
 	return out
 }
 
-func (m *herdrStatusMonitor) watchOnce(ctx context.Context, sockPath string, prev *herdrSnapshot) (*herdrSnapshot, bool, error) {
+func (m *herdrStatusMonitor) watchOnce(ctx context.Context, sockPath string, prev *herdrSnapshot) (*herdrSnapshot, bool, bool, error) {
 	snap, err := m.fetchSnapshot(ctx, sockPath)
 	if err != nil {
-		return prev, true, err
+		return prev, false, true, err
 	}
 	prev = m.diffAndEmit(ctx, sockPath, prev, snap)
 
@@ -381,20 +337,19 @@ func (m *herdrStatusMonitor) watchOnce(ctx context.Context, sockPath string, pre
 		extSubs = append(extSubs, perPane)
 	}
 
-	probeAfterStreamErr := func(streamErr error) (*herdrSnapshot, bool, error) {
+	probeAfterStreamErr := func(streamErr error) (*herdrSnapshot, bool, bool, error) {
 		if ctx.Err() != nil {
-			return prev, false, nil
+			return prev, true, false, nil
 		}
 		next, serr := m.fetchSnapshot(ctx, sockPath)
 		if serr != nil {
-			// Socket missing or session.snapshot itself failed: server is gone.
-			return prev, true, serr
+			return prev, true, true, serr
 		}
 		// Server is still alive; only the events.subscribe stream closed.
-		// Diff against prev and return serverGone=false so watchSocket reconnects
-		// the stream without emitting spurious "gone" events.
+		// Diff against prev and return snapshotFailed=false so watchSocket
+		// reconnects the stream without emitting spurious "gone" events.
 		prev = m.diffAndEmit(ctx, sockPath, prev, next)
-		return prev, false, streamErr
+		return prev, true, false, streamErr
 	}
 
 	evConn, err := m.herdr.Dial(ctx, sockPath)
@@ -438,7 +393,7 @@ func (m *herdrStatusMonitor) watchOnce(ctx context.Context, sockPath string, pre
 	for {
 		select {
 		case <-ctx.Done():
-			return prev, false, nil
+			return prev, true, false, nil
 		case err := <-errc:
 			if err == nil {
 				err = errors.New("herdr event stream ended")
@@ -449,7 +404,7 @@ func (m *herdrStatusMonitor) watchOnce(ctx context.Context, sockPath string, pre
 			select {
 			case <-ctx.Done():
 				t.Stop()
-				return prev, false, nil
+				return prev, true, false, nil
 			case err := <-errc:
 				t.Stop()
 				if err == nil {
@@ -466,11 +421,11 @@ func (m *herdrStatusMonitor) watchOnce(ctx context.Context, sockPath string, pre
 
 		next, err := m.fetchSnapshot(ctx, sockPath)
 		if err != nil {
-			return prev, true, err
+			return prev, true, true, err
 		}
 		prev = m.diffAndEmit(ctx, sockPath, prev, next)
 		if herdrPaneSetKey(prev) != paneKey {
-			return prev, false, nil
+			return prev, true, false, nil
 		}
 	}
 }
@@ -482,9 +437,9 @@ func (m *herdrStatusMonitor) diffAndEmit(ctx context.Context, sockPath string, p
 	if prev == nil || m.emit == nil {
 		return snap
 	}
-	before := make(map[string]string, len(prev.Panes))
+	before := make(map[string]herdrPane, len(prev.Panes))
 	for _, p := range prev.Panes {
-		before[p.ID] = p.AgentStatus
+		before[p.ID] = p
 	}
 	labels := make(map[string]string, len(snap.Workspaces))
 	for _, ws := range prev.Workspaces {
@@ -501,8 +456,12 @@ func (m *herdrStatusMonitor) diffAndEmit(ctx context.Context, sockPath string, p
 	seen := make(map[string]bool, len(snap.Panes))
 	for _, p := range snap.Panes {
 		seen[p.ID] = true
-		if from, ok := before[p.ID]; ok && from != p.AgentStatus {
-			if recheckSnap := m.emitTransition(ctx, sockPath, p, labels[p.WorkspaceID], from, p.AgentStatus); recheckSnap != nil {
+		prevP, ok := before[p.ID]
+		changed := ok && (prevP.AgentStatus != p.AgentStatus ||
+			(p.AgentStatus == "blocked" && (p.TerminalID != "" || p.StateSeq > 0) &&
+				(prevP.TerminalID != p.TerminalID || prevP.StateSeq != p.StateSeq)))
+		if changed {
+			if recheckSnap := m.emitTransition(ctx, sockPath, p, labels[p.WorkspaceID], prevP.AgentStatus, p.AgentStatus); recheckSnap != nil {
 				// A blocked alert was aborted after re-checking a fresher
 				// snapshot where the pane had already moved on. Update this
 				// pane in effective to the re-checked state (or remove it if
