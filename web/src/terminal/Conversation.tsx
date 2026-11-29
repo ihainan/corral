@@ -4415,13 +4415,13 @@ function QuotaPart({ sid, session, agent }: { sid: string; session: string; agen
   const shown = !seen ? undefined : seen.q === 'failed' ? seen.last : seen.q.known ? seen.q : undefined
   const plan = pickQuotaPlan(shown, seen && seen.q !== 'failed' ? seen.q.plan : undefined)
   const now = Date.now() / 1000
-  const stale = shown?.updated_at && now - shown.updated_at > 1200 ? Math.round((now - shown.updated_at) / 60) : 0
+  const stale = shown?.updated_at && now - shown.updated_at > 1200 ? now - shown.updated_at : 0 // (seconds; said as a span: "3d 6h", not "4689 minutes")
   return (
     <QuotaView shown={shown} plan={plan}>
       {!seen && <p className="convo-runs-note">{t('quota.reading')}</p>}
       {seen && !shown && <p className="convo-runs-note">{t(seen.q === 'failed' ? 'quota.failed' : 'quota.none')}</p>}
       {seen?.q === 'failed' && shown && <p className="convo-runs-note">{t('quota.failedKept', { at: quotaClock((seen.lastAt ?? 0) / 1000) })}</p>}
-      {!!stale && <p className="convo-runs-note">{t('quota.stale', { n: stale })}</p>}
+      {!!stale && <p className="convo-runs-note">{t('quota.stale', { d: untilShort(stale) })}</p>}
     </QuotaView>
   )
 }
