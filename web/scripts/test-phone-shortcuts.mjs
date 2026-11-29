@@ -39,7 +39,8 @@ assert.match(
 const pageKeysSrc = readSrc('../src/terminal/pageKeys.ts')
   .replace(/^import .* from '\.\.\/storage'\r?\n/m, 'const local = { get: () => null, set: () => {} };\n')
   .replace(/^import .* from '\.\/railKeys'\r?\n/m, 'const railDigit = () => 0;\n')
-globalThis.navigator = globalThis.navigator ?? { platform: 'Linux' }
+// (Node 22+ has a read-only navigator getter: define one only where it is missing.)
+if (!globalThis.navigator) Object.defineProperty(globalThis, 'navigator', { value: { platform: 'Linux' }, configurable: true, writable: true })
 const { outputText } = ts.transpileModule(pageKeysSrc, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 })
