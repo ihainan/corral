@@ -1,183 +1,205 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
 
-const srcPath = fileURLToPath(new URL('../src/terminal/quotaPolling.ts', import.meta.url))
-const src = readFileSync(srcPath, 'utf8')
-const { outputText } = ts.transpileModule(src, {
-  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
-})
-const { attachQuotaPolling } = await import(
-  `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
+const convoPath = fileURLToPath(new URL('../src/terminal/Conversation.tsx', import.meta.url))
+const convoSrc = readFileSync(convoPath, 'utf8')
+
+// Old quotaPolling.ts module should be removed (simplified into Conversation.tsx).
+assert.equal(
+  existsSync(fileURLToPath(new URL('../src/terminal/quotaPolling.ts', import.meta.url))),
+  false,
+  'quotaPolling.ts should be removed',
 )
 
-const QUOTA_EVERY = 60_000
+const convoFile = ts.createSourceFile('Conversation.tsx', convoSrc, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+const passiveFn = convoFile.statements.find(
+  (s) => ts.isFunctionDeclaration(s) && s.name?.text === 'attachPassiveQuota',
+)
+assert.ok(passiveFn, 'expected attachPassiveQuota in Conversation.tsx')
+
 const QUOTA_BAR_EVERY = 5 * 60_000
+const { outputText } = ts.transpileModule(
+  `const QUOTA_BAR_EVERY = ${QUOTA_BAR_EVERY};\n${passiveFn.getText(convoFile)}`,
+  { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } },
+)
+const { attachPassiveQuota } = await import(
+  `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
+)
 
 function makeHarness({ hidden = false, nowMs = 1_000_000 } = {}) {
   let nowVal = nowMs
   let isHidden = hidden
-  let nextId = 1
-  const timers = new Map()
   const visListeners = new Set()
   let cached = undefined
   let fetchCount = 0
-  const cachedCallbacks = []
-  const fetchedCallbacks = []
+  const seenEvents = []
 
-  const run = ({ active, freshMs = QUOTA_EVERY, intervalMs = QUOTA_EVERY }) =>
-    attachQuotaPolling({
-      active,
-      freshMs,
-      intervalMs,
-      readCached: () => cached,
-      onCached: (v) => cachedCallbacks.push(v),
-      fetchQuota: async () => {
-        fetchCount++
-        cached = { at: nowVal, q: { known: true, n: fetchCount } }
-        return cached
-      },
-      onFetched: (v) => fetchedCallbacks.push(v),
-      isHidden: () => isHidden,
-      addVisibilityListener: (fn) => {
-        visListeners.add(fn)
-        return () => visListeners.delete(fn)
-      },
-      now: () => nowVal,
-      setIntervalFn: (fn, ms) => {
-        const id = nextId++
-        timers.set(id, { fn, ms })
-        return id
-      },
-      clearIntervalFn: (id) => {
-        timers.delete(id)
-      },
-    })
+  const origSetInterval = globalThis.setInterval
+  const origSetTimeout = globalThis.setTimeout
+  let timerStarted = 0
+
+  const withTimerGuard = (fn) => {
+    globalThis.setInterval = (...args) => {
+      timerStarted++
+      return origSetInterval(...args)
+    }
+    globalThis.setTimeout = (...args) => {
+      timerStarted++
+      return origSetTimeout(...args)
+    }
+    try {
+      return fn()
+    } finally {
+      globalThis.setInterval = origSetInterval
+      globalThis.setTimeout = origSetTimeout
+    }
+  }
+
+  const run = ({ active, failFetch = false }) =>
+    withTimerGuard(() =>
+      attachPassiveQuota({
+        active,
+        readCached: () => cached,
+        onSeen: (v) => seenEvents.push(v),
+        fetchQuota: async () => {
+          fetchCount++
+          cached = failFetch
+            ? { at: nowVal, q: 'failed' }
+            : { at: nowVal, q: { known: true, n: fetchCount } }
+          return cached
+        },
+        isHidden: () => isHidden,
+        addVisibilityListener: (fn) => {
+          visListeners.add(fn)
+          return () => visListeners.delete(fn)
+        },
+        now: () => nowVal,
+      }),
+    )
 
   return {
     run,
-    timers,
     visListeners,
-    cachedCallbacks,
-    fetchedCallbacks,
+    seenEvents,
     get fetchCount() { return fetchCount },
+    get timerStarted() { return timerStarted },
     setCached(v) { cached = v },
     advance(ms) { nowVal += ms },
     setHidden(v) {
       isHidden = v
-      for (const fn of visListeners) fn()
-    },
-    fireTimers() {
-      for (const t of [...timers.values()]) t.fn()
+      withTimerGuard(() => {
+        for (const fn of visListeners) fn()
+      })
     },
   }
 }
 
-// 1. Inactive Dock / closed SessionCard: no fetch, no timer, no visibility listener.
+// 1. Inactive (background conversation or closed SessionCard): does nothing, starts no timers.
 {
   const h = makeHarness()
-  const stop = h.run({ active: false, intervalMs: QUOTA_BAR_EVERY })
+  const stop = h.run({ active: false })
   assert.equal(h.fetchCount, 0)
-  assert.equal(h.timers.size, 0)
   assert.equal(h.visListeners.size, 0)
+  assert.equal(h.timerStarted, 0)
   stop()
 }
 
-// 2. Active while document.hidden === true: no fetch and no timer until visible.
+// 2. Active while document.hidden === true: does not fetch until becoming visible, no timers.
 {
   const h = makeHarness({ hidden: true })
-  const stop = h.run({ active: true, intervalMs: QUOTA_BAR_EVERY })
-  assert.equal(h.fetchCount, 0)
-  assert.equal(h.timers.size, 0)
-  assert.equal(h.visListeners.size, 1)
-
-  // Becoming visible triggers a single fetch and starts the 5-min timer.
-  h.setHidden(false)
-  await Promise.resolve()
-  assert.equal(h.fetchCount, 1)
-  assert.equal(h.timers.size, 1)
-  assert.equal([...h.timers.values()][0].ms, QUOTA_BAR_EVERY)
-
-  // Going hidden again stops the timer immediately.
-  h.setHidden(true)
-  assert.equal(h.timers.size, 0)
-
-  // Returning to visible within QUOTA_EVERY (30s later) reuses cache without fetching.
-  h.advance(30_000)
-  h.setHidden(false)
-  assert.equal(h.fetchCount, 1)
-  assert.equal(h.cachedCallbacks.length, 1)
-  assert.equal(h.timers.size, 1)
-
-  // Returning to visible after QUOTA_EVERY (61s later) fetches again.
-  h.setHidden(true)
-  h.advance(61_000)
-  h.setHidden(false)
-  await Promise.resolve()
-  assert.equal(h.fetchCount, 2)
-
-  stop()
-  assert.equal(h.timers.size, 0)
-  assert.equal(h.visListeners.size, 0)
-}
-
-// 3. Returning to visible with a failed cache retries instead of treating failed as fresh.
-{
-  const h = makeHarness({ hidden: true })
-  h.setCached({ at: 999_000, q: 'failed' })
   const stop = h.run({ active: true })
+  assert.equal(h.fetchCount, 0)
+  assert.equal(h.visListeners.size, 1)
+  assert.equal(h.timerStarted, 0)
+
+  // Becoming visible with empty cache reads once.
   h.setHidden(false)
   await Promise.resolve()
   assert.equal(h.fetchCount, 1)
+  assert.equal(h.seenEvents.length, 1)
+  assert.equal(h.timerStarted, 0, 'passive quota must never start any timer')
+
+  // Repeated hide/show at 61s intervals (< 5 min) reuses cache without fetching.
+  for (let i = 0; i < 4; i++) {
+    h.setHidden(true)
+    h.advance(61_000)
+    h.setHidden(false)
+    await Promise.resolve()
+  }
+  assert.equal(h.fetchCount, 1, '61s repeated visibility toggles within 5 min must not re-fetch')
+  assert.equal(h.timerStarted, 0)
+
+  // Once >= 5 min have elapsed since the cached timestamp, becoming visible reads once.
+  h.setHidden(true)
+  h.advance(60_000) // total elapsed = 4 * 61s + 60s = 304s >= 300s
+  h.setHidden(false)
+  await Promise.resolve()
+  assert.equal(h.fetchCount, 2)
+  assert.equal(h.timerStarted, 0)
+
   stop()
+  assert.equal(h.visListeners.size, 0)
 }
 
-// 4. Docked Info (5-min cadence) shares cache with QuotaChip so overall request rate never increases.
+// 3. Failed cache entries also count toward the 5-minute window (no retry storm on repeated toggles).
 {
-  const h = makeHarness({ nowMs: 1_000_000 })
-  // QuotaChip fetched 2 minutes ago; Dock opens -> older than 60s so Dock reads once on open.
-  h.setCached({ at: 1_000_000 - 120_000, q: { known: true } })
-  const stop = h.run({ active: true, intervalMs: QUOTA_BAR_EVERY })
+  const h = makeHarness({ nowMs: 2_000_000 })
+  const stop = h.run({ active: true, failFetch: true })
   await Promise.resolve()
   assert.equal(h.fetchCount, 1)
 
-  // 4 minutes later QuotaChip refreshes quotaSeen; Dock's 5-min tick fires 1 minute after that
-  // and sees a 1-min-old cache (< 5 min), so it reuses cache with ZERO duplicate fetch.
-  h.advance(240_000)
-  h.setCached({ at: 1_000_000 + 240_000, q: { known: true, fromChip: true } })
-  h.advance(60_000)
-  h.fireTimers()
-  await Promise.resolve()
-  assert.equal(h.fetchCount, 1, 'Dock must reuse QuotaChip reading within QUOTA_BAR_EVERY')
-
-  // Once 5 full minutes pass without a refresh, Dock's tick refreshes.
-  h.advance(QUOTA_BAR_EVERY)
-  h.fireTimers()
-  await Promise.resolve()
-  assert.equal(h.fetchCount, 2)
+  // Switching away and back 61s later sees failed cache < 5 min: does NOT retry.
   stop()
-}
+  h.advance(61_000)
+  const stop2 = h.run({ active: true, failFetch: true })
+  await Promise.resolve()
+  assert.equal(h.fetchCount, 1, 'failed cache within QUOTA_BAR_EVERY must not retry')
+  assert.equal(h.seenEvents.at(-1)?.q, 'failed')
 
-// 5. Context popover keeps its original 1-min refresh cadence while open and visible.
-{
-  const h = makeHarness({ nowMs: 1_000_000 })
-  const stop = h.run({ active: true, freshMs: QUOTA_EVERY, intervalMs: QUOTA_EVERY })
+  // Hiding and showing again at 4 min total still does not retry.
+  h.setHidden(true)
+  h.advance(180_000)
+  h.setHidden(false)
   await Promise.resolve()
   assert.equal(h.fetchCount, 1)
-  h.advance(QUOTA_EVERY)
-  h.fireTimers()
+
+  // After 5 full minutes, retries once.
+  h.setHidden(true)
+  h.advance(60_000) // total = 301s >= 300s
+  h.setHidden(false)
   await Promise.resolve()
   assert.equal(h.fetchCount, 2)
-  stop()
+  assert.equal(h.timerStarted, 0)
+  stop2()
 }
 
-// 6. Verify Conversation.tsx wires active/every properly for Dock, SessionCard, and ctxPop.
-const convoSrc = readFileSync(fileURLToPath(new URL('../src/terminal/Conversation.tsx', import.meta.url)), 'utf8')
-assert.match(convoSrc, /const dockInfoVisible =\s*active && dockable && dockOpen && !\(changes && shownEdits\) && !subs\?\.length && !bgCmd && \(dockTab === 'info' \|\| \(termShown && dockTab === 'terminal'\)\)/)
-assert.match(convoSrc, /<QuotaSection quota=\{quotaOf\} where=\{quotaWhere\} active=\{active && !!card\} \/>/)
-assert.match(convoSrc, /<QuotaSection quota=\{quotaOf\} where=\{quotaWhere\} active=\{dockInfoVisible\} every=\{QUOTA_BAR_EVERY\} \/>/)
-assert.match(convoSrc, /<QuotaSection quota=\{quota\} where=\{where\} active=\{active && open === 'ctx'\} \/>/)
-assert.match(convoSrc, /useRedraw\(30000, active\)/)
+// 4. Context popover QuotaPart keeps original 680649a polling behavior, while Dock & SessionCard use passive mode.
+assert.match(
+  convoSrc,
+  /function QuotaPart\(\{ sid, session, agent \}: \{ sid: string; session: string; agent\?: 'agy' \}\) \{[\s\S]*?useRedraw\(30000\)[\s\S]*?const timer = setInterval\(\(\) => look\(false\), QUOTA_EVERY\)/,
+  'context popover QuotaPart must preserve original 1-min polling while open',
+)
+assert.match(
+  convoSrc,
+  /<QuotaSection quota=\{quotaOf\} where=\{quotaWhere\} passive active=\{active && !!card\} \/>/,
+  'SessionCard must use passive QuotaSection',
+)
+assert.match(
+  convoSrc,
+  /<QuotaSection quota=\{quotaOf\} where=\{quotaWhere\} passive active=\{dockInfoVisible\} \/>/,
+  'Dock Info must use passive QuotaSection',
+)
+assert.match(
+  convoSrc,
+  /<QuotaSection quota=\{quota\} where=\{where\} \/>/,
+  'context popover must use non-passive QuotaSection',
+)
+assert.match(
+  convoSrc,
+  /const going = quotaAsked\.get\(key\)\s*if \(going\) return going/,
+  'askQuota must keep in-flight deduplication',
+)
 
 console.log('quota-polling: all tests passed')

@@ -72,9 +72,9 @@ function parseTheme(v: unknown): Theme | null {
 
 // One-time migration: when corral.theme does not exist yet on this device,
 // seed it from this device's existing prefs cache so upgrading does not jump colours.
-function readLegacyTheme(uid: number | null): Theme | null {
+function readLegacyTheme(): Theme | null {
   try {
-    const key = cacheKey(uid ?? Number(localStorage.getItem(LAST) ?? NaN))
+    const key = cacheKey(Number(localStorage.getItem(LAST) ?? NaN))
     const raw = key && !key.endsWith('NaN') ? localStorage.getItem(key) : null
     if (raw) {
       const parsed = JSON.parse(raw) as Record<string, unknown> | null
@@ -87,24 +87,19 @@ function readLegacyTheme(uid: number | null): Theme | null {
   return null
 }
 
-let themePicked = false
-
-function readDeviceTheme(uid: number | null = null, fallback: Theme = 'system'): Theme {
-  let saved: string | null
+function readDeviceTheme(): Theme {
   try {
-    saved = localStorage.getItem(THEME_KEY)
+    const saved = localStorage.getItem(THEME_KEY)
+    if (saved !== null) return parseTheme(saved) ?? 'system'
   } catch {
-    return fallback
+    return 'system'
   }
-  if (saved !== null) return parseTheme(saved) ?? 'system'
-  if (!themePicked) {
-    const legacy = readLegacyTheme(uid)
-    if (legacy) {
-      writeDeviceTheme(legacy)
-      return legacy
-    }
+  const legacy = readLegacyTheme()
+  if (legacy) {
+    writeDeviceTheme(legacy)
+    return legacy
   }
-  return fallback
+  return 'system'
 }
 
 function writeDeviceTheme(theme: Theme) {
@@ -115,23 +110,22 @@ function writeDeviceTheme(theme: Theme) {
   }
 }
 
-function readCache(uid: number | null, fallbackTheme: Theme = 'system'): Prefs {
-  const theme = readDeviceTheme(uid, fallbackTheme)
+function readCache(uid: number | null): Prefs {
   try {
     const key = cacheKey(uid ?? Number(localStorage.getItem(LAST) ?? NaN))
     const raw = key && !key.endsWith('NaN') ? localStorage.getItem(key) : null
-    if (raw) return { ...defaults, ...sanitize(JSON.parse(raw)), theme }
+    if (raw) return { ...defaults, ...sanitize(JSON.parse(raw)) }
   } catch {
     /* ignore */
   }
-  return { ...defaults, theme }
+  return { ...defaults }
 }
 
 let owner: number | null = null
 // synced is the account whose settings have come from the server on this
 // page; until then the values are the local cache's or the defaults.
 let synced: number | null = null
-let state: Prefs = readCache(null)
+let state: Prefs = { ...readCache(null), theme: readDeviceTheme() }
 const subs = new Set<() => void>()
 
 // write is false when the cache already holds the state (another tab wrote
@@ -188,7 +182,6 @@ function applyPatch(patch: Partial<Prefs>): boolean {
   if (patch.theme !== undefined) {
     const theme = parseTheme(patch.theme) ?? 'system'
     next.theme = theme
-    themePicked = true
     writeDeviceTheme(theme)
   }
   state = next
@@ -301,8 +294,7 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('storage', (e) => {
   // Another tab changed this device's theme (or cleared storage): follow it at once.
   if (e.key === THEME_KEY || e.key === null) {
-    themePicked = e.key === THEME_KEY && e.newValue !== null
-    const next = e.key === THEME_KEY ? (parseTheme(e.newValue) ?? 'system') : readDeviceTheme(owner, 'system')
+    const next = e.key === THEME_KEY ? (parseTheme(e.newValue) ?? 'system') : readDeviceTheme()
     if (next !== state.theme) {
       state = { ...state, theme: next }
       emit(false)
@@ -368,7 +360,7 @@ export async function syncPrefsFromServer(userId: number) {
   if (owner !== userId) {
     resetPrefsSession()
     owner = userId
-    state = readCache(userId, state.theme)
+    state = { ...readCache(userId), theme: state.theme }
     try {
       localStorage.setItem(LAST, String(userId))
     } catch {

@@ -53,7 +53,6 @@ import { category, isNote, items, ms, partTime, sameEdits, toolName, verbOf, typ
 import { useThoughtTranslation } from './thoughtTranslate'
 import { parseApiError, type ParsedApiError } from './apiError'
 import { pickQuotaPlan, quotaPlanLabel, quotaTitleText } from './quotaPlan'
-import { attachQuotaPolling } from './quotaPolling'
 import { formatPeerPlain, peerClickHow, resolvePeerSender, type ConvoPeerInfo, type PeerPickHow } from './peerSender'
 import { resolveSubPeers } from './sideState'
 
@@ -2026,8 +2025,8 @@ export function ConversationView({
   const quotaWhere = convo.bind?.via || (convo.bind?.auth === 'bedrock' ? 'Amazon Bedrock' : convo.bind?.auth === 'vertex' ? 'Google Vertex AI' : '')
   const dockInfoVisible =
     active && dockable && dockOpen && !(changes && shownEdits) && !subs?.length && !bgCmd && (dockTab === 'info' || (termShown && dockTab === 'terminal'))
-  const sessionCardQuota = quotaOf || quotaWhere ? <QuotaSection quota={quotaOf} where={quotaWhere} active={active && !!card} /> : undefined
-  const dockCardQuota = quotaOf || quotaWhere ? <QuotaSection quota={quotaOf} where={quotaWhere} active={dockInfoVisible} every={QUOTA_BAR_EVERY} /> : undefined
+  const sessionCardQuota = quotaOf || quotaWhere ? <QuotaSection quota={quotaOf} where={quotaWhere} passive active={active && !!card} /> : undefined
+  const dockCardQuota = quotaOf || quotaWhere ? <QuotaSection quota={quotaOf} where={quotaWhere} passive active={dockInfoVisible} /> : undefined
   const hideDesktopLineage = !!(sideShown && !isTouchOnly)
   const curRowForLineage = rows.find((r) => r.current)
   const lineageParent = lineageBar
@@ -4223,7 +4222,7 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
             )}
             {meta.answer && <AnswerPart answer={meta.answer} />}
           </section>
-          <QuotaSection quota={quota} where={where} active={active && open === 'ctx'} />
+          <QuotaSection quota={quota} where={where} />
           {/* (No cost read yet: nothing said — a line saying "no usage" under the context's count read as if that count were none.) */}
           {meta.cost && <CostPart cost={meta.cost} />}
         </div>
@@ -4396,24 +4395,7 @@ function askQuota(sid: string, session: string, key: string, agent?: 'agy'): Pro
   return p
 }
 
-// (Keyed by its session where it is drawn: another session, another one.)
-function QuotaPart({ sid, session, agent, active = true, every = QUOTA_EVERY }: { sid: string; session: string; agent?: 'agy'; active?: boolean; every?: number }) {
-  useRedraw(30000, active)
-  const key = sid + ' ' + session + (agent ? ' ' + agent : '')
-  const [seen, setSeen] = useState(() => quotaSeen.get(key))
-  useEffect(
-    () =>
-      attachQuotaPolling({
-        active,
-        freshMs: QUOTA_EVERY,
-        intervalMs: every,
-        readCached: () => quotaSeen.get(key),
-        onCached: setSeen,
-        fetchQuota: () => askQuota(sid, session, key, agent),
-        onFetched: setSeen,
-      }),
-    [key, sid, session, agent, active, every],
-  )
+function QuotaSeenView({ seen }: { seen?: QuotaSeen }) {
   const shown = !seen ? undefined : seen.q === 'failed' ? seen.last : seen.q.known ? seen.q : undefined
   const plan = pickQuotaPlan(shown, seen && seen.q !== 'failed' ? seen.q.plan : undefined)
   const now = Date.now() / 1000
@@ -4428,10 +4410,92 @@ function QuotaPart({ sid, session, agent, active = true, every = QUOTA_EVERY }: 
   )
 }
 
+// (Keyed by its session where it is drawn: another session, another one.)
+// Context popover: reads when opened (reusing non-failed cache < 1 min) and every minute while open.
+function QuotaPart({ sid, session, agent }: { sid: string; session: string; agent?: 'agy' }) {
+  useRedraw(30000)
+  const key = sid + ' ' + session + (agent ? ' ' + agent : '')
+  const [seen, setSeen] = useState(() => quotaSeen.get(key))
+  useEffect(() => {
+    let live = true
+    // (Opened: what was read in the last minute, if any; each minute after, read.)
+    const look = (opened: boolean) => {
+      const was = quotaSeen.get(key)
+      if (opened && was && was.q !== 'failed' && Date.now() - was.at < QUOTA_EVERY) return setSeen(was)
+      void askQuota(sid, session, key, agent).then((v) => live && setSeen(v))
+    }
+    look(true)
+    const timer = setInterval(() => look(false), QUOTA_EVERY)
+    return () => {
+      live = false
+      clearInterval(timer)
+    }
+  }, [key, sid, session, agent])
+  return <QuotaSeenView seen={seen} />
+}
+
+// Passive quota observer for Dock Info and SessionCard: no timers; reads at most
+// once upon becoming visible for the active conversation if quotaSeen has no
+// entry or its timestamp (success or failure) is older than QUOTA_BAR_EVERY.
+export function attachPassiveQuota<T extends { at: number }>(opts: {
+  active: boolean
+  maxAgeMs?: number
+  readCached: () => T | undefined
+  onSeen: (v: T) => void
+  fetchQuota: () => Promise<T>
+  isHidden?: () => boolean
+  addVisibilityListener?: (fn: () => void) => () => void
+  now?: () => number
+}): () => void {
+  if (!opts.active) return () => {}
+  const maxAgeMs = opts.maxAgeMs ?? QUOTA_BAR_EVERY
+  const isHidden = opts.isHidden ?? (() => typeof document !== 'undefined' && document.hidden)
+  const addVis =
+    opts.addVisibilityListener ??
+    ((fn) => {
+      if (typeof document === 'undefined') return () => {}
+      document.addEventListener('visibilitychange', fn)
+      return () => document.removeEventListener('visibilitychange', fn)
+    })
+  const now = opts.now ?? (() => Date.now())
+  let live = true
+  const check = () => {
+    if (!live || isHidden()) return
+    const was = opts.readCached()
+    if (was && now() - was.at < maxAgeMs) {
+      opts.onSeen(was)
+      return
+    }
+    void opts.fetchQuota().then((v) => live && opts.onSeen(v))
+  }
+  check()
+  const removeVis = addVis(check)
+  return () => {
+    live = false
+    removeVis()
+  }
+}
+
+function QuotaPassivePart({ sid, session, agent, active }: { sid: string; session: string; agent?: 'agy'; active: boolean }) {
+  const key = sid + ' ' + session + (agent ? ' ' + agent : '')
+  const [seen, setSeen] = useState(() => quotaSeen.get(key))
+  useEffect(
+    () =>
+      attachPassiveQuota({
+        active,
+        readCached: () => quotaSeen.get(key),
+        onSeen: setSeen,
+        fetchQuota: () => askQuota(sid, session, key, agent),
+      }),
+    [key, sid, session, agent, active],
+  )
+  return <QuotaSeenView seen={seen} />
+}
+
 // A Codex session's quota, as its log last said it (each request's
 // token_count): nothing read, its time said when it is not of just now.
-function QuotaSaid({ quota, active = true }: { quota?: ConvoQuota; active?: boolean }) {
-  useRedraw(30000, active)
+function QuotaSaid({ quota, redraw = true }: { quota?: ConvoQuota; redraw?: boolean }) {
+  useRedraw(30000, redraw)
   const shown = quota && (quota.five_hour || quota.weekly) ? quota : undefined
   const plan = pickQuotaPlan(shown, quota?.plan)
   const now = Date.now() / 1000
@@ -4443,13 +4507,15 @@ function QuotaSaid({ quota, active = true }: { quota?: ConvoQuota; active?: bool
   )
 }
 
-// Shared quota block used by both the context popover and the Session Info card/dock.
-function QuotaSection({ quota, where, active = true, every = QUOTA_EVERY }: { quota?: QuotaOf; where?: string; active?: boolean; every?: number }) {
+// Shared quota block used by the context popover (polling) and the Session Info card/dock (passive, no timers).
+function QuotaSection({ quota, where, passive = false, active = true }: { quota?: QuotaOf; where?: string; passive?: boolean; active?: boolean }) {
   if (quota) {
-    return 'codex' in quota ? (
-      <QuotaSaid quota={quota.said} active={active} />
+    if ('codex' in quota) return <QuotaSaid quota={quota.said} redraw={!passive} />
+    const k = quota.sid + ' ' + quota.session + ' ' + (quota.agent ?? '')
+    return passive ? (
+      <QuotaPassivePart key={k} sid={quota.sid} session={quota.session} agent={quota.agent} active={active} />
     ) : (
-      <QuotaPart key={quota.sid + ' ' + quota.session + ' ' + (quota.agent ?? '')} sid={quota.sid} session={quota.session} agent={quota.agent} active={active} every={every} />
+      <QuotaPart key={k} sid={quota.sid} session={quota.session} agent={quota.agent} />
     )
   }
   if (where) return <p className="convo-runs-note convo-pop-sec">{t('convo.viaNote', { host: where })}</p>

@@ -190,29 +190,14 @@ async function loadPrefsEnv(opts = {}) {
   assert.equal(env.mod.getPrefs().fontSize, 16)
 }
 
-// 3. Migration on syncPrefsFromServer(uid) when corral.prefs.last was absent.
-{
-  const env = await loadPrefsEnv({
-    storage: {
-      'corral.prefs.9': JSON.stringify({ theme: 'light', fontSize: 15 }),
-    },
-    remoteSettings: { theme: 'dark', fontSize: 17 },
-  })
-  assert.equal(env.mod.getPrefs().theme, 'system')
-  await env.mod.syncPrefsFromServer(9)
-  // Migrated from local corral.prefs.9 ('light') and ignored server's 'dark'.
-  assert.equal(env.store.get(env.mod.THEME_KEY), 'light')
-  assert.equal(env.mod.getPrefs().theme, 'light')
-  assert.equal(env.mod.getPrefs().fontSize, 17)
-}
-
-// 4. Existing corral.theme wins over legacy cache and over server response; termTheme still syncs.
+// 3. Account switch with normal storage preserves current device theme (never touches theme).
 {
   const env = await loadPrefsEnv({
     storage: {
       'corral.theme': 'light',
       'corral.prefs.last': '7',
       'corral.prefs.7': JSON.stringify({ theme: 'dark', termTheme: 'corral-dark' }),
+      'corral.prefs.8': JSON.stringify({ theme: 'dark', fontSize: 13 }),
     },
     remoteSettings: { theme: 'dark', termTheme: 'nord', fontSize: 18 },
   })
@@ -222,11 +207,14 @@ async function loadPrefsEnv(opts = {}) {
   assert.equal(env.mod.getPrefs().termTheme, 'nord', 'termTheme continues syncing')
   assert.equal(env.mod.getPrefs().fontSize, 18)
 
-  // Switching to another account keeps this device's theme.
-  env.setRemoteSettings({ theme: 'dark', fontSize: 13 })
+  await env.mod.setPrefsNow({ theme: 'dark' })
+  assert.equal(env.mod.getPrefs().theme, 'dark')
+
+  // Switching to another account keeps this device's current theme.
+  env.setRemoteSettings({ theme: 'light', fontSize: 13 })
   await env.mod.syncPrefsFromServer(8)
-  assert.equal(env.mod.getPrefs().theme, 'light')
-  assert.equal(env.store.get(env.mod.THEME_KEY), 'light')
+  assert.equal(env.mod.getPrefs().theme, 'dark')
+  assert.equal(env.store.get(env.mod.THEME_KEY), 'dark')
 }
 
 // 5. Saving theme never uploads theme to server; saving mixed patch uploads only non-theme fields;
@@ -291,7 +279,7 @@ async function loadPrefsEnv(opts = {}) {
   assert.equal(env.mod.getPrefs().fontSize, 19)
 }
 
-// 7. Migration still returns legacy theme even when localStorage.setItem throws (e.g. quota full).
+// 7. Startup migration still returns legacy theme even when localStorage.setItem throws (e.g. quota full).
 {
   const env = await loadPrefsEnv({
     throwSetItem: true,
@@ -304,47 +292,44 @@ async function loadPrefsEnv(opts = {}) {
   assert.equal(env.attrs.get('data-theme'), 'dark')
   assert.equal(env.store.has(env.mod.THEME_KEY), false)
 }
+
+// 8. Account switches preserve current in-memory theme under read-only storage AND unavailable storage.
 {
+  // Read-only storage where corral.theme already holds 'light': manually picking 'dark'
+  // (which cannot be persisted) must NOT revert to 'light' when switching accounts.
   const env = await loadPrefsEnv({
     throwSetItem: true,
     storage: {
-      'corral.prefs.9': JSON.stringify({ theme: 'light' }),
+      'corral.theme': 'light',
+      'corral.prefs.1': JSON.stringify({ fontSize: 14 }),
+      'corral.prefs.2': JSON.stringify({ theme: 'light', fontSize: 16 }),
     },
-    remoteSettings: { theme: 'dark', fontSize: 16 },
+    remoteSettings: { theme: 'light', fontSize: 15 },
   })
-  assert.equal(env.mod.getPrefs().theme, 'system')
-  await env.mod.syncPrefsFromServer(9)
-  assert.equal(env.mod.getPrefs().theme, 'light', 'sync migration must keep legacy theme when setItem throws')
-}
+  assert.equal(env.mod.getPrefs().theme, 'light')
+  await env.mod.syncPrefsFromServer(1)
+  await env.mod.setPrefsNow({ theme: 'dark' })
+  assert.equal(env.mod.getPrefs().theme, 'dark')
+  assert.equal(env.store.get(env.mod.THEME_KEY), 'light', 'storage remained read-only with old value')
 
-// 8. localStorage unavailable (or setItem failing): preserves in-memory device theme across account switches.
+  env.setRemoteSettings({ theme: 'light', fontSize: 18 })
+  await env.mod.syncPrefsFromServer(2)
+  assert.equal(env.mod.getPrefs().theme, 'dark', 'switching account must not revert in-memory theme to stale read-only corral.theme')
+  assert.equal(env.mod.getPrefs().fontSize, 18)
+}
 {
+  // Completely unavailable storage (getItem & setItem both throw):
+  // switching accounts must keep the in-memory theme instead of resetting to system.
   const env = await loadPrefsEnv({ throwStorage: true, remoteSettings: { theme: 'light', fontSize: 15 } })
   assert.equal(env.mod.getPrefs().theme, 'system')
   await env.mod.setPrefsNow({ theme: 'dark' })
   assert.equal(env.mod.getPrefs().theme, 'dark')
 
-  // Switching accounts when localStorage is blocked must NOT reset in-memory theme back to system.
   await env.mod.syncPrefsFromServer(1)
   assert.equal(env.mod.getPrefs().theme, 'dark')
   env.setRemoteSettings({ theme: 'light', fontSize: 13 })
   await env.mod.syncPrefsFromServer(2)
   assert.equal(env.mod.getPrefs().theme, 'dark', 'in-memory theme must survive account switch when storage is unavailable')
-}
-{
-  // When reads work but writes throw, an explicit in-memory theme choice must not be overwritten
-  // by another account's legacy cache upon account switch.
-  const env = await loadPrefsEnv({
-    throwSetItem: true,
-    storage: {
-      'corral.prefs.2': JSON.stringify({ theme: 'light' }),
-    },
-    remoteSettings: { theme: 'light', fontSize: 15 },
-  })
-  await env.mod.setPrefsNow({ theme: 'dark' })
-  await env.mod.syncPrefsFromServer(1)
-  await env.mod.syncPrefsFromServer(2)
-  assert.equal(env.mod.getPrefs().theme, 'dark')
 }
 
 // 8. Settings.tsx displays per-device theme hint in both workbench modal and page layouts;
