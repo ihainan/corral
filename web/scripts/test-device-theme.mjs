@@ -29,6 +29,7 @@ let instanceCounter = 0
 async function loadPrefsEnv(opts = {}) {
   const store = new Map(Object.entries(opts.storage ?? {}))
   const throwStorage = !!opts.throwStorage
+  const throwSetItem = !!opts.throwSetItem
   const listeners = new Map()
   const docListeners = new Map()
   const mediaListeners = new Set()
@@ -46,7 +47,7 @@ async function loadPrefsEnv(opts = {}) {
       return store.has(k) ? store.get(k) : null
     },
     setItem(k, v) {
-      if (throwStorage) throw new Error('storage blocked')
+      if (throwStorage || throwSetItem) throw new Error('storage quota exceeded')
       storageSetCalls.push([k, String(v)])
       store.set(k, String(v))
     },
@@ -290,11 +291,59 @@ async function loadPrefsEnv(opts = {}) {
   assert.equal(env.mod.getPrefs().fontSize, 19)
 }
 
-// 7. localStorage errors are swallowed gracefully and default to system.
+// 7. Migration still returns legacy theme even when localStorage.setItem throws (e.g. quota full).
 {
-  const env = await loadPrefsEnv({ throwStorage: true })
+  const env = await loadPrefsEnv({
+    throwSetItem: true,
+    storage: {
+      'corral.prefs.last': '7',
+      'corral.prefs.7': JSON.stringify({ theme: 'dark', fontSize: 15 }),
+    },
+  })
+  assert.equal(env.mod.getPrefs().theme, 'dark', 'must return migrated legacy theme even if setItem fails')
+  assert.equal(env.attrs.get('data-theme'), 'dark')
+  assert.equal(env.store.has(env.mod.THEME_KEY), false)
+}
+{
+  const env = await loadPrefsEnv({
+    throwSetItem: true,
+    storage: {
+      'corral.prefs.9': JSON.stringify({ theme: 'light' }),
+    },
+    remoteSettings: { theme: 'dark', fontSize: 16 },
+  })
+  assert.equal(env.mod.getPrefs().theme, 'system')
+  await env.mod.syncPrefsFromServer(9)
+  assert.equal(env.mod.getPrefs().theme, 'light', 'sync migration must keep legacy theme when setItem throws')
+}
+
+// 8. localStorage unavailable (or setItem failing): preserves in-memory device theme across account switches.
+{
+  const env = await loadPrefsEnv({ throwStorage: true, remoteSettings: { theme: 'light', fontSize: 15 } })
   assert.equal(env.mod.getPrefs().theme, 'system')
   await env.mod.setPrefsNow({ theme: 'dark' })
+  assert.equal(env.mod.getPrefs().theme, 'dark')
+
+  // Switching accounts when localStorage is blocked must NOT reset in-memory theme back to system.
+  await env.mod.syncPrefsFromServer(1)
+  assert.equal(env.mod.getPrefs().theme, 'dark')
+  env.setRemoteSettings({ theme: 'light', fontSize: 13 })
+  await env.mod.syncPrefsFromServer(2)
+  assert.equal(env.mod.getPrefs().theme, 'dark', 'in-memory theme must survive account switch when storage is unavailable')
+}
+{
+  // When reads work but writes throw, an explicit in-memory theme choice must not be overwritten
+  // by another account's legacy cache upon account switch.
+  const env = await loadPrefsEnv({
+    throwSetItem: true,
+    storage: {
+      'corral.prefs.2': JSON.stringify({ theme: 'light' }),
+    },
+    remoteSettings: { theme: 'light', fontSize: 15 },
+  })
+  await env.mod.setPrefsNow({ theme: 'dark' })
+  await env.mod.syncPrefsFromServer(1)
+  await env.mod.syncPrefsFromServer(2)
   assert.equal(env.mod.getPrefs().theme, 'dark')
 }
 

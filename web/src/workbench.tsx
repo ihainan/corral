@@ -340,13 +340,31 @@ export function deskRowKey(e: { target: EventTarget }): 'row' | 'menu' | null {
   return el.closest?.('td.desk-col-menu') ? 'menu' : null
 }
 
-// On coarse-pointer (touch) screens, a single tap on a desktop table row
-// performs the same open/connect action as a double-click on mouse devices.
-// Clicks inside the trailing menu cell, portalled menu items, or any nested
-// button/link/control must not trigger the row action.
-export function shouldActivateDeskRowOnClick(target: EventTarget | null, coarse: boolean): boolean {
-  if (!coarse) return false
+// Decide whether this specific interaction is touch/pen input. Prefer the
+// event's pointerType so a tablet with an attached mouse/trackpad keeps mouse
+// semantics (single-click selects, double-click opens); fall back to coarse
+// media matching only when pointerType is unavailable.
+export function isTouchPointerType(pointerType: string | null | undefined, coarseFallback: boolean): boolean {
+  if (pointerType === 'touch' || pointerType === 'pen') return true
+  if (pointerType === 'mouse') return false
+  return coarseFallback
+}
+
+// On touch/pen input, a single tap on a desktop table row performs the same
+// open/connect action as a double-click on mouse devices. Clicks inside the
+// trailing menu cell, portalled menu items, or any nested button/link/control
+// must not trigger the row action.
+export function shouldActivateDeskRowOnClick(
+  target: EventTarget | null,
+  coarse: boolean,
+  pointerType?: string | null,
+): boolean {
+  if (!isTouchPointerType(pointerType, coarse)) return false
   const el = target as { closest?: (sel: string) => unknown } | null
   if (el?.closest?.('.desk-col-menu, [role="menu"], [role="menuitem"], button, a, input, select, textarea, label')) return false
   return true
+}
+
+export function shouldActivateDeskRowOnDoubleClick(coarse: boolean, pointerType?: string | null): boolean {
+  return !isTouchPointerType(pointerType, coarse)
 }

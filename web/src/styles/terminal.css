@@ -270,9 +270,14 @@ html.term-mode body { position: fixed; inset: 0; }
 .attach-chip.is-pic .attach-x:hover { background: var(--term-fg); color: var(--term-bg); }
 @media (hover: hover) { .attach-chip.is-pic .attach-x { opacity: 0; } .attach-chip.is-pic:hover .attach-x, .attach-chip.is-pic:focus-within .attach-x { opacity: 1; } }
 @media (pointer: coarse) {
+  /* Keep room above and between picture tiles so the corner close button's
+     outward hit area is not clipped and never covers the thumbnail center. */
+  .attach-strip { padding-top: 12px; gap: 14px; }
   .attach-x { width: 36px; }
-  .attach-chip.is-pic .attach-x { width: 24px; height: 24px; }
-  .attach-chip.is-pic .attach-x::after { content: ''; position: absolute; inset: -10px; }
+  .attach-chip.is-pic { overflow: visible; }
+  .attach-chip.is-pic .attach-open { border-radius: inherit; overflow: hidden; }
+  .attach-chip.is-pic .attach-x { top: -8px; right: -8px; width: 24px; height: 24px; }
+  .attach-chip.is-pic .attach-x::after { content: ''; position: absolute; inset: -4px -6px -4px -2px; }
 }
 .composer-tools { display: flex; align-items: center; gap: 2px; height: 40px; padding: 0 4px 4px; }
 .composer-tools-full { display: contents; }

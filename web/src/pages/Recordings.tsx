@@ -12,7 +12,7 @@ import { chromeVars } from '../terminal/themes'
 import { formatSize } from '../terminal/FilesDialog'
 import { Confirm, EmptyState, LoadError, Menu, isCoarse, useToast } from '../components/ui'
 import { local } from '../storage'
-import { deskRowKey, shouldActivateDeskRowOnClick, useCoarse, useDeskPages } from '../workbench'
+import { deskRowKey, shouldActivateDeskRowOnClick, shouldActivateDeskRowOnDoubleClick, useCoarse, useDeskPages } from '../workbench'
 import { byDay, clockText, durationText, spanFrom, type DaySpan } from './pageText'
 
 const FONT_STACK = "'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', monospace"
@@ -223,6 +223,7 @@ export function RecordingsPage() {
   // began, how long, how big); a row chosen by a click or ↑↓, played by a double click or Return.
   const desk = useDeskPages()
   const coarse = useCoarse()
+  const rowPointerType = useRef<string | null>(null)
   const [sel, setSel] = useState(back?.opened ?? '') // (back from one: it, chosen)
   const pageEl = useRef<HTMLElement>(null)
   if (desk) {
@@ -332,12 +333,19 @@ export function RecordingsPage() {
                         aria-selected={on}
                         tabIndex={on || (at < 0 && r.id === flat[0].id) ? 0 : -1}
                         title={t(coarse ? 'rec.rowHintTouch' : 'rec.rowHint')}
+                        onPointerDown={(e) => {
+                          rowPointerType.current = e.pointerType || null
+                        }}
                         onClick={(e) => {
                           setSel(r.id)
-                          if (shouldActivateDeskRowOnClick(e.target, coarse)) open(r)
+                          const pt = (e.nativeEvent as PointerEvent).pointerType || rowPointerType.current
+                          if (shouldActivateDeskRowOnClick(e.target, coarse, pt)) open(r)
                         }}
                         onFocus={() => setSel(r.id)}
-                        onDoubleClick={() => !coarse && open(r)}
+                        onDoubleClick={(e) => {
+                          const pt = (e.nativeEvent as PointerEvent).pointerType || rowPointerType.current
+                          if (shouldActivateDeskRowOnDoubleClick(coarse, pt)) open(r)
+                        }}
                         onContextMenu={(e) => {
                           const b = e.currentTarget.querySelector<HTMLElement>('.desk-col-menu .icon-btn')
                           if (!b) return

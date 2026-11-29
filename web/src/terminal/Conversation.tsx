@@ -53,6 +53,7 @@ import { category, isNote, items, ms, partTime, sameEdits, toolName, verbOf, typ
 import { useThoughtTranslation } from './thoughtTranslate'
 import { parseApiError, type ParsedApiError } from './apiError'
 import { pickQuotaPlan, quotaPlanLabel, quotaTitleText } from './quotaPlan'
+import { attachQuotaPolling } from './quotaPolling'
 import { formatPeerPlain, peerClickHow, resolvePeerSender, type ConvoPeerInfo, type PeerPickHow } from './peerSender'
 import { resolveSubPeers } from './sideState'
 
@@ -2023,7 +2024,10 @@ export function ConversationView({
   }
   const sessionCardData = convo.of && convo.status === 'ready' ? cardData(convo, list, mode, effort, hostCmds, runningItems) : null
   const quotaWhere = convo.bind?.via || (convo.bind?.auth === 'bedrock' ? 'Amazon Bedrock' : convo.bind?.auth === 'vertex' ? 'Google Vertex AI' : '')
-  const sessionCardQuota = quotaOf || quotaWhere ? <QuotaSection quota={quotaOf} where={quotaWhere} /> : undefined
+  const dockInfoVisible =
+    active && dockable && dockOpen && !(changes && shownEdits) && !subs?.length && !bgCmd && (dockTab === 'info' || (termShown && dockTab === 'terminal'))
+  const sessionCardQuota = quotaOf || quotaWhere ? <QuotaSection quota={quotaOf} where={quotaWhere} active={active && !!card} /> : undefined
+  const dockCardQuota = quotaOf || quotaWhere ? <QuotaSection quota={quotaOf} where={quotaWhere} active={dockInfoVisible} every={QUOTA_BAR_EVERY} /> : undefined
   const hideDesktopLineage = !!(sideShown && !isTouchOnly)
   const curRowForLineage = rows.find((r) => r.current)
   const lineageParent = lineageBar
@@ -2758,7 +2762,7 @@ export function ConversationView({
           pane={convo.of.split(' ')[1] || convo.bind?.pane || ''}
           tab={dockTab}
           onTab={setDockTab}
-          info={sessionCardData ? { data: sessionCardData, acts: sessionCardActs, quota: sessionCardQuota } : undefined}
+          info={sessionCardData ? { data: sessionCardData, acts: sessionCardActs, quota: dockCardQuota } : undefined}
           start={dockStart}
           ask={filesAsk}
           onInsert={(p) => dockSink?.insert(p)}
@@ -4219,7 +4223,7 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
             )}
             {meta.answer && <AnswerPart answer={meta.answer} />}
           </section>
-          <QuotaSection quota={quota} where={where} />
+          <QuotaSection quota={quota} where={where} active={active && open === 'ctx'} />
           {/* (No cost read yet: nothing said — a line saying "no usage" under the context's count read as if that count were none.) */}
           {meta.cost && <CostPart cost={meta.cost} />}
         </div>
@@ -4393,25 +4397,23 @@ function askQuota(sid: string, session: string, key: string, agent?: 'agy'): Pro
 }
 
 // (Keyed by its session where it is drawn: another session, another one.)
-function QuotaPart({ sid, session, agent }: { sid: string; session: string; agent?: 'agy' }) {
-  useRedraw(30000)
+function QuotaPart({ sid, session, agent, active = true, every = QUOTA_EVERY }: { sid: string; session: string; agent?: 'agy'; active?: boolean; every?: number }) {
+  useRedraw(30000, active)
   const key = sid + ' ' + session + (agent ? ' ' + agent : '')
   const [seen, setSeen] = useState(() => quotaSeen.get(key))
-  useEffect(() => {
-    let live = true
-    // (Opened: what was read in the last minute, if any; each minute after, read.)
-    const look = (opened: boolean) => {
-      const was = quotaSeen.get(key)
-      if (opened && was && was.q !== 'failed' && Date.now() - was.at < QUOTA_EVERY) return setSeen(was)
-      void askQuota(sid, session, key, agent).then((v) => live && setSeen(v))
-    }
-    look(true)
-    const timer = setInterval(() => look(false), QUOTA_EVERY)
-    return () => {
-      live = false
-      clearInterval(timer)
-    }
-  }, [key, sid, session, agent])
+  useEffect(
+    () =>
+      attachQuotaPolling({
+        active,
+        freshMs: QUOTA_EVERY,
+        intervalMs: every,
+        readCached: () => quotaSeen.get(key),
+        onCached: setSeen,
+        fetchQuota: () => askQuota(sid, session, key, agent),
+        onFetched: setSeen,
+      }),
+    [key, sid, session, agent, active, every],
+  )
   const shown = !seen ? undefined : seen.q === 'failed' ? seen.last : seen.q.known ? seen.q : undefined
   const plan = pickQuotaPlan(shown, seen && seen.q !== 'failed' ? seen.q.plan : undefined)
   const now = Date.now() / 1000
@@ -4428,8 +4430,8 @@ function QuotaPart({ sid, session, agent }: { sid: string; session: string; agen
 
 // A Codex session's quota, as its log last said it (each request's
 // token_count): nothing read, its time said when it is not of just now.
-function QuotaSaid({ quota }: { quota?: ConvoQuota }) {
-  useRedraw(30000)
+function QuotaSaid({ quota, active = true }: { quota?: ConvoQuota; active?: boolean }) {
+  useRedraw(30000, active)
   const shown = quota && (quota.five_hour || quota.weekly) ? quota : undefined
   const plan = pickQuotaPlan(shown, quota?.plan)
   const now = Date.now() / 1000
@@ -4442,12 +4444,12 @@ function QuotaSaid({ quota }: { quota?: ConvoQuota }) {
 }
 
 // Shared quota block used by both the context popover and the Session Info card/dock.
-function QuotaSection({ quota, where }: { quota?: QuotaOf; where?: string }) {
+function QuotaSection({ quota, where, active = true, every = QUOTA_EVERY }: { quota?: QuotaOf; where?: string; active?: boolean; every?: number }) {
   if (quota) {
     return 'codex' in quota ? (
-      <QuotaSaid quota={quota.said} />
+      <QuotaSaid quota={quota.said} active={active} />
     ) : (
-      <QuotaPart key={quota.sid + ' ' + quota.session + ' ' + (quota.agent ?? '')} sid={quota.sid} session={quota.session} agent={quota.agent} />
+      <QuotaPart key={quota.sid + ' ' + quota.session + ' ' + (quota.agent ?? '')} sid={quota.sid} session={quota.session} agent={quota.agent} active={active} every={every} />
     )
   }
   if (where) return <p className="convo-runs-note convo-pop-sec">{t('convo.viaNote', { host: where })}</p>
@@ -4600,12 +4602,13 @@ function StatusFacts({ runsRef, of, meta, via, auth, quota }: { runsRef?: (el: H
 
 // useRedraw: drawn again each so often while shown (a quota's window reset,
 // its figures grown old, are said so with nothing else changing).
-function useRedraw(ms: number) {
+function useRedraw(ms: number, on = true) {
   const [, tick] = useState(0)
   useEffect(() => {
+    if (!on) return
     const timer = setInterval(() => tick((n) => n + 1), ms)
     return () => clearInterval(timer)
-  }, [ms])
+  }, [ms, on])
 }
 
 function quotaClock(sec: number) {

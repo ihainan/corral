@@ -87,19 +87,24 @@ function readLegacyTheme(uid: number | null): Theme | null {
   return null
 }
 
-function readDeviceTheme(uid: number | null = null): Theme {
+let themePicked = false
+
+function readDeviceTheme(uid: number | null = null, fallback: Theme = 'system'): Theme {
+  let saved: string | null
   try {
-    const saved = localStorage.getItem(THEME_KEY)
-    if (saved !== null) return parseTheme(saved) ?? 'system'
+    saved = localStorage.getItem(THEME_KEY)
+  } catch {
+    return fallback
+  }
+  if (saved !== null) return parseTheme(saved) ?? 'system'
+  if (!themePicked) {
     const legacy = readLegacyTheme(uid)
     if (legacy) {
-      localStorage.setItem(THEME_KEY, legacy)
+      writeDeviceTheme(legacy)
       return legacy
     }
-  } catch {
-    /* ignore */
   }
-  return 'system'
+  return fallback
 }
 
 function writeDeviceTheme(theme: Theme) {
@@ -110,8 +115,8 @@ function writeDeviceTheme(theme: Theme) {
   }
 }
 
-function readCache(uid: number | null): Prefs {
-  const theme = readDeviceTheme(uid)
+function readCache(uid: number | null, fallbackTheme: Theme = 'system'): Prefs {
+  const theme = readDeviceTheme(uid, fallbackTheme)
   try {
     const key = cacheKey(uid ?? Number(localStorage.getItem(LAST) ?? NaN))
     const raw = key && !key.endsWith('NaN') ? localStorage.getItem(key) : null
@@ -183,6 +188,7 @@ function applyPatch(patch: Partial<Prefs>): boolean {
   if (patch.theme !== undefined) {
     const theme = parseTheme(patch.theme) ?? 'system'
     next.theme = theme
+    themePicked = true
     writeDeviceTheme(theme)
   }
   state = next
@@ -295,7 +301,8 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('storage', (e) => {
   // Another tab changed this device's theme (or cleared storage): follow it at once.
   if (e.key === THEME_KEY || e.key === null) {
-    const next = e.key === THEME_KEY ? (parseTheme(e.newValue) ?? 'system') : readDeviceTheme(owner)
+    themePicked = e.key === THEME_KEY && e.newValue !== null
+    const next = e.key === THEME_KEY ? (parseTheme(e.newValue) ?? 'system') : readDeviceTheme(owner, 'system')
     if (next !== state.theme) {
       state = { ...state, theme: next }
       emit(false)
@@ -361,7 +368,7 @@ export async function syncPrefsFromServer(userId: number) {
   if (owner !== userId) {
     resetPrefsSession()
     owner = userId
-    state = readCache(userId)
+    state = readCache(userId, state.theme)
     try {
       localStorage.setItem(LAST, String(userId))
     } catch {

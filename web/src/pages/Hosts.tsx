@@ -15,7 +15,7 @@ import { onPushAgents, watchPushHosts } from '../terminal/pushEvents'
 import { createAgentsHintCoalescer, createSerializedRefresher, type SerializedRefresher } from '../terminal/pushEventsLogic'
 import { sessionWhich } from '../terminal/sessionName'
 import { local } from '../storage'
-import { deskRowKey, shouldActivateDeskRowOnClick, useCoarse, useDeskPages } from '../workbench'
+import { deskRowKey, shouldActivateDeskRowOnClick, shouldActivateDeskRowOnDoubleClick, useCoarse, useDeskPages } from '../workbench'
 
 const HOST_ORDER = 'corral.hostOrder'
 const HOST_SEARCH_FROM = 6 // (hosts: more than this, and a search shows)
@@ -187,6 +187,7 @@ export function HostsPage() {
   useFlip(pageEl, needle + '|' + order)
   const desk = useDeskPages()
   const coarse = useCoarse()
+  const rowPointerType = useRef<string | null>(null)
   const [sel, setSel] = useState<number | null>(null)
   const hostMenu = (h: Host) => [
     { label: t('common.edit'), icon: <Pencil size={16} />, href: `/hosts/${h.id}/edit`, onSelect: () => navigate(`/hosts/${h.id}/edit`) },
@@ -334,12 +335,19 @@ export function HostsPage() {
                     aria-selected={on}
                     tabIndex={on || (at < 0 && i === 0) ? 0 : -1}
                     title={t(coarse ? 'hosts.rowHintTouch' : 'hosts.rowHint')}
+                    onPointerDown={(e) => {
+                      rowPointerType.current = e.pointerType || null
+                    }}
                     onClick={(e) => {
                       setSel(h.id)
-                      if (shouldActivateDeskRowOnClick(e.target, coarse) && busyHost !== h.id) void connect(h)
+                      const pt = (e.nativeEvent as PointerEvent).pointerType || rowPointerType.current
+                      if (shouldActivateDeskRowOnClick(e.target, coarse, pt) && busyHost !== h.id) void connect(h)
                     }}
                     onFocus={() => setSel(h.id)}
-                    onDoubleClick={() => !coarse && busyHost !== h.id && void connect(h)}
+                    onDoubleClick={(e) => {
+                      const pt = (e.nativeEvent as PointerEvent).pointerType || rowPointerType.current
+                      if (shouldActivateDeskRowOnDoubleClick(coarse, pt) && busyHost !== h.id) void connect(h)
+                    }}
                     onContextMenu={(e) => {
                       e.preventDefault()
                       setSel(h.id)
