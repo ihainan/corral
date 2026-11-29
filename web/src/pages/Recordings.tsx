@@ -12,7 +12,7 @@ import { chromeVars } from '../terminal/themes'
 import { formatSize } from '../terminal/FilesDialog'
 import { Confirm, EmptyState, LoadError, Menu, isCoarse, useToast } from '../components/ui'
 import { local } from '../storage'
-import { deskRowKey, useDeskPages } from '../workbench'
+import { deskRowKey, shouldActivateDeskRowOnClick, useCoarse, useDeskPages } from '../workbench'
 import { byDay, clockText, durationText, spanFrom, type DaySpan } from './pageText'
 
 const FONT_STACK = "'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', monospace"
@@ -222,6 +222,7 @@ export function RecordingsPage() {
   // A desktop's (UI 12): the filters in the toolbar, each day's recordings rows of a table (host and whose, when it
   // began, how long, how big); a row chosen by a click or ↑↓, played by a double click or Return.
   const desk = useDeskPages()
+  const coarse = useCoarse()
   const [sel, setSel] = useState(back?.opened ?? '') // (back from one: it, chosen)
   const pageEl = useRef<HTMLElement>(null)
   if (desk) {
@@ -330,10 +331,13 @@ export function RecordingsPage() {
                         className={on ? 'is-sel' : undefined}
                         aria-selected={on}
                         tabIndex={on || (at < 0 && r.id === flat[0].id) ? 0 : -1}
-                        title={t('rec.rowHint')}
-                        onClick={() => setSel(r.id)}
+                        title={t(coarse ? 'rec.rowHintTouch' : 'rec.rowHint')}
+                        onClick={(e) => {
+                          setSel(r.id)
+                          if (shouldActivateDeskRowOnClick(e.target, coarse)) open(r)
+                        }}
                         onFocus={() => setSel(r.id)}
-                        onDoubleClick={() => open(r)}
+                        onDoubleClick={() => !coarse && open(r)}
                         onContextMenu={(e) => {
                           const b = e.currentTarget.querySelector<HTMLElement>('.desk-col-menu .icon-btn')
                           if (!b) return
@@ -356,7 +360,7 @@ export function RecordingsPage() {
                         </td>
                         <td className="tnum desk-dim">{!live && r.bytes >= 0 ? formatSize(r.bytes) : ''}</td>
                         {admin && (
-                          <td className="desk-col-menu" onDoubleClick={(e) => e.stopPropagation()}>
+                          <td className="desk-col-menu" onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
                             <Menu
                               label={r.host_name}
                               button={(o, toggle) => (

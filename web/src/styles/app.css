@@ -255,8 +255,8 @@ code, .mono { font-family: var(--font-mono); font-size: var(--fs-sub); }
   font-size: var(--fs-note); line-height: var(--lh-note); color: var(--wb-fg-3, var(--fg-3));
   white-space: nowrap; overflow: hidden;
 }
-/* (A touch screen, a tablet's: the bar's buttons — its context, its counts — high enough to touch, 22 was not — 11-23) */
-@media (pointer: coarse) { :root { --wb-status: calc(36px + env(safe-area-inset-bottom, 0px)); } }
+/* (A touch screen, a tablet's: the bar's buttons — its context, quota, counts — 44 high to touch, 22 was not) */
+@media (pointer: coarse) { :root { --wb-status: calc(44px + env(safe-area-inset-bottom, 0px)); } }
 .wb-status-left { display: flex; align-items: center; gap: 14px; min-width: 0; overflow: clip; } /* (clip, not hidden: a button in it focused scrolled it, its first mark pushed out — 11-23) */
 .wb-status-gap { flex: 1; }
 .wb-status-slot { display: contents; }
@@ -279,6 +279,7 @@ code, .mono { font-family: var(--font-mono); font-size: var(--fs-sub); }
 .wb-status-counts.is-stale { opacity: 0.6; }
 .wb-status-item { display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .wb-status-item.is-btn { height: 22px; padding: 0 6px; margin: 0 -6px; border: 0; border-radius: var(--r-sm); background: none; font: inherit; color: inherit; cursor: pointer; }
+@media (pointer: coarse) { .wb-status-item.is-btn { height: 44px; min-width: 44px; justify-content: center; } }
 .wb-status-item.is-btn:hover { background: var(--wb-hover, var(--bg-hover)); color: var(--wb-fg, var(--fg)); }
 .wb-status-item.is-danger { color: var(--wb-danger, var(--danger)); }
 .wb-status-item.is-warn { color: var(--wb-warn, var(--warn)); }
@@ -1498,6 +1499,7 @@ details.adv > .form { margin-top: 16px; }
 .scard-dialog .dlg-body { gap: 0; padding: 0 8px 12px; }
 .scard-sec { display: flex; flex-direction: column; gap: 2px; padding: 8px 0; }
 .scard-sec + .scard-sec { border-top: 1px solid var(--line); }
+.scard-quota { padding: 8px 10px; font-size: var(--fs-sub); line-height: var(--lh-sub); }
 .scard-head { margin: 2px 10px 4px; font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; color: var(--fg-3); }
 .scard-row { display: flex; align-items: flex-start; gap: 10px; width: 100%; min-width: 0; padding: 6px 10px; border: 0; border-radius: var(--r); background: none; color: var(--fg); text-align: left; font: inherit; text-decoration: none; }
 .scard-row.is-act { cursor: pointer; }
@@ -1763,9 +1765,9 @@ details.adv > .form { margin-top: 16px; }
 /* The pages as a desktop app's (UI 12, 11-25; workbench.tsx useDeskPages, the same 900): a 40px toolbar as the
    conversation's bar — the page's name and count, its search, its main button at the right —, the content from the
    left edge, not a centred column; lists as tables, a row 32 high (44 by touch), chosen and opened as a desktop's. */
-.page.page-desk { max-width: none; margin: 0; padding: 0 0 48px; gap: 0; --h-btn: 28px; }
+.page.page-desk { max-width: none; margin: 0; padding: 0 0 48px; gap: 0; --h-btn: 28px; --desk-bar-h: 40px; }
 .desk-bar {
-  position: sticky; top: 0; z-index: 3; flex: none; display: flex; align-items: center; gap: 8px; height: 40px; box-sizing: border-box;
+  position: sticky; top: 0; z-index: 3; flex: none; display: flex; align-items: center; gap: 8px; height: var(--desk-bar-h); box-sizing: border-box;
   padding: 0 12px 0 16px; border-bottom: 1px solid var(--line); background: var(--bg);
 }
 .desk-bar h1 { font-size: var(--fs-ui); line-height: var(--lh-ui); font-weight: 600; }
@@ -1791,7 +1793,7 @@ details.adv > .form { margin-top: 16px; }
 /* (A table filling the width, the columns keeping the time in the name's line of sight: UI 12.) */
 .desk-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: var(--fs-sub); line-height: var(--lh-sub); }
 .desk-table th {
-  position: sticky; top: 40px; z-index: 2; text-align: left; font-weight: 500; font-size: var(--fs-note); line-height: var(--lh-note);
+  position: sticky; top: var(--desk-bar-h); z-index: 2; text-align: left; font-weight: 500; font-size: var(--fs-note); line-height: var(--lh-note);
   color: var(--fg-3); padding: 6px 12px; border-bottom: 1px solid var(--line); background: var(--bg); white-space: nowrap;
 }
 .desk-table td { height: 32px; padding: 0 12px; border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; color: var(--fg); }
@@ -1821,7 +1823,7 @@ details.adv > .form { margin-top: 16px; }
 .desk-filters .select { width: auto; max-width: 200px; height: 28px; padding-top: 0; padding-bottom: 0; border-color: var(--line); border-radius: var(--r-sm); font-size: var(--fs-sub); line-height: var(--lh-sub); }
 /* (Each day's row kept in sight under the header, as the header under the toolbar.) */
 .desk-table .desk-group th {
-  position: sticky; top: 71px; z-index: 1; height: 28px; padding-top: 0; padding-bottom: 0;
+  position: sticky; top: calc(var(--desk-bar-h) + 31px); z-index: 1; height: 28px; padding-top: 0; padding-bottom: 0;
   font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 600; color: var(--fg-2); background: var(--bg-subtle);
 }
 .desk-audit .desk-col-time { width: 64px; }
@@ -1834,12 +1836,24 @@ details.adv > .form { margin-top: 16px; }
 .desk-split { display: flex; align-items: flex-start; min-width: 0; }
 .desk-split-main { flex: 1; min-width: 0; }
 .desk-aside {
-  position: sticky; top: 40px; flex: none; width: 340px; box-sizing: border-box; height: calc(100dvh - 40px - var(--wb-status)); /* (its line down the table's side whole, however little it says) */ overflow-y: auto; overscroll-behavior: contain;
+  position: sticky; top: var(--desk-bar-h); flex: none; width: 340px; box-sizing: border-box; height: calc(100dvh - var(--desk-bar-h) - var(--wb-status)); /* (its line down the table's side whole, however little it says) */ overflow-y: auto; overscroll-behavior: contain;
   border-left: 1px solid var(--line); background: var(--bg); align-self: flex-start;
 }
-.desk-aside-head { display: flex; align-items: center; gap: 8px; height: 40px; box-sizing: border-box; padding: 0 8px 0 16px; border-bottom: 1px solid var(--line); }
+.desk-aside-head { display: flex; align-items: center; gap: 8px; height: var(--desk-bar-h); box-sizing: border-box; padding: 0 8px 0 16px; border-bottom: 1px solid var(--line); }
 .desk-aside-head h2 { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-ui); line-height: var(--lh-ui); font-weight: 600; }
 .desk-aside-head .icon-btn { width: 28px; height: 28px; }
+/* (A touch screen on wide desktop-table pages: keep controls >= 36–44px to tap.) */
+@media (pointer: coarse) {
+  .page.page-desk { --h-btn: 36px; --desk-bar-h: 48px; }
+  .desk-search.page-search, .desk-filters .select { height: 36px; }
+  .desk-sort { min-height: 36px; padding: 8px; margin: -8px; }
+  .desk-table .desk-col-menu { padding: 0; }
+  .desk-table .desk-col-menu .icon-btn { width: 44px; height: 44px; }
+  .desk-table .desk-col-menu .icon-btn::after { inset: 0; }
+  .live-row.is-pill .live-info { min-height: 40px; padding-right: 40px; }
+  .live-row.is-pill .live-close { width: 36px; height: 36px; }
+  .desk-aside-head .icon-btn { width: 40px; height: 40px; }
+}
 .desk-aside-list { margin: 0; padding: 12px 16px 16px; display: flex; flex-direction: column; gap: 12px; }
 .desk-aside-list dt { font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3); }
 .desk-aside-list dd { margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--fg); white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -1935,6 +1949,7 @@ details.adv > .form { margin-top: 16px; }
 .alert-btn.is-primary:hover:not(:disabled) { background: var(--accent-hover); }
 .alert-btn.is-danger { color: var(--danger); }
 .alert-btn.is-danger:hover:not(:disabled) { background: var(--danger-soft); }
+@media (pointer: coarse) { .alert-btn { min-height: 40px; padding: 8px 12px; } }
 .alert-checks {
   align-self: stretch; text-align: left; display: flex; flex-direction: column; gap: 8px;
   margin: 6px 0 2px;
@@ -1967,6 +1982,7 @@ details.adv > .form { margin-top: 16px; }
   border: 0; border-radius: var(--r-xs); background: transparent; color: var(--fg-3); cursor: pointer;
 }
 .alert-cmd-copy:hover { background: var(--bg-hover); color: var(--fg); }
+@media (pointer: coarse) { .alert-cmd-copy { width: 36px; height: 36px; } }
 .alert-list {
   align-self: stretch; list-style: none; margin: 4px 0; padding: 0; text-align: left;
   display: flex; flex-direction: column; gap: 4px;
@@ -2010,6 +2026,10 @@ details.adv > .form { margin-top: 16px; }
   border-radius: var(--r-xs); background: transparent; color: var(--fg-3); cursor: pointer;
 }
 .toast-note-close:hover { background: var(--bg-hover); color: var(--fg); }
+@media (pointer: coarse) {
+  .toast-note-btn { height: 36px; padding: 0 12px; }
+  .toast-note-close { width: 36px; height: 36px; }
+}
 
 /* Host helper daemon section (HostEdit -> CorraldSection) -------------------- */
 .corrald-sec {
@@ -2056,6 +2076,7 @@ details.adv > .form { margin-top: 16px; }
 .corrald-btn.is-primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
 .corrald-btn.is-danger { color: var(--danger); }
 .corrald-btn.is-danger:hover:not(:disabled) { background: var(--danger-soft); }
+@media (pointer: coarse) { .corrald-btn { min-height: 36px; padding: 6px 12px; } }
 .corrald-foot {
   display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
   font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-2); margin: 0;
@@ -2177,6 +2198,11 @@ details.adv > .form { margin-top: 16px; }
 }
 .scard-env-btn:hover:not(:disabled) { background: var(--bg-hover); color: var(--fg); }
 .scard-env-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+@media (pointer: coarse) {
+  .scard-file, .scard-toggle, .scard-kv.is-act { min-height: 44px; align-items: center; }
+  .scard-env-clear { width: 36px; height: 36px; }
+  .scard-env-btn { min-height: 36px; min-width: 36px; padding: 6px 10px; justify-content: center; }
+}
 .scard-env-val {
   display: block; min-width: 0; font-family: var(--font-mono); font-size: var(--fs-note); line-height: var(--lh-note);
   color: var(--fg-2); white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;

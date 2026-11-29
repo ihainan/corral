@@ -7,7 +7,7 @@
 // counts; whether it is open, its tab and its width are the person's (kept
 // in this browser); what each tab shows is per conversation, kept while the
 // page is.
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
 import { FolderOpen, GitCompareArrows, Info, Maximize2, Minimize2, SquareArrowOutUpRight, SquareTerminal, X } from 'lucide-react'
 import { api } from '../api'
 import { t } from '../i18n'
@@ -117,7 +117,7 @@ export function Dock({
   ident: string // (the agent there now — its process and session: another, /resume or a new one in the pane, is shown anew, no key of the last one's screen going to it)
   tab: DockTab
   onTab: (t: DockTab) => void
-  info?: { data: CardData; acts: CardActs }
+  info?: { data: CardData; acts: CardActs; quota?: ReactNode }
   start?: { against: ChangesAgainst; base?: string; n: number } // (the card's counts tapped: that reading, n each time)
   ask?: FilesAsk // (the Files tab asked for a file or a folder)
   onInsert: (path: string) => void // (a path put in the composer, from the Files tab)
@@ -246,7 +246,7 @@ export function Dock({
           info ? (
             <div className="convo-tray-info">
               <div className="scard">
-                <CardBody key={of + ' ' + ident} data={info.data} acts={info.acts} close={() => {}} />
+                <CardBody key={of + ' ' + ident} data={info.data} acts={info.acts} quota={info.quota} close={() => {}} />
               </div>
             </div>
           ) : null

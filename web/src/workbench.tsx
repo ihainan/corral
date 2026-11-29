@@ -46,6 +46,11 @@ export const useWorkbench = (): boolean => useMedia(WB_QUERY)
 // a tablet turned too; a phone's and an upright tablet's as they were. (app.css: the same width, .page-desk.)
 const DESK_QUERY = '(min-width: 900px)'
 export const useDeskPages = (): boolean => useMedia(DESK_QUERY)
+const COARSE_QUERY = '(pointer: coarse)'
+export const useCoarse = (): boolean => useMedia(COARSE_QUERY)
+// Matches prefs.ts phone check: touch-first narrow screens (tablets stay false).
+export const PHONE_QUERY = '(pointer: coarse) and (max-width: 599px)'
+export const usePhoneScreen = (): boolean => useMedia(PHONE_QUERY)
 
 export type RailKey = 'agents' | 'terminals' | 'hosts' | 'keys' | 'settings' | 'recordings' | 'users' | 'audit'
 
@@ -333,4 +338,15 @@ export function deskRowKey(e: { target: EventTarget }): 'row' | 'menu' | null {
   const el = e.target as HTMLElement
   if (el.tagName === 'TR') return 'row'
   return el.closest?.('td.desk-col-menu') ? 'menu' : null
+}
+
+// On coarse-pointer (touch) screens, a single tap on a desktop table row
+// performs the same open/connect action as a double-click on mouse devices.
+// Clicks inside the trailing menu cell, portalled menu items, or any nested
+// button/link/control must not trigger the row action.
+export function shouldActivateDeskRowOnClick(target: EventTarget | null, coarse: boolean): boolean {
+  if (!coarse) return false
+  const el = target as { closest?: (sel: string) => unknown } | null
+  if (el?.closest?.('.desk-col-menu, [role="menu"], [role="menuitem"], button, a, input, select, textarea, label')) return false
+  return true
 }

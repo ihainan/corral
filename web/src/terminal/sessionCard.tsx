@@ -291,7 +291,7 @@ function Counts({ add, del }: { add: number; del: number }) {
   )
 }
 
-export function CardBody({ data, acts, close }: { data: CardData; acts: CardActs; close: () => void }) {
+export function CardBody({ data, acts, quota, close }: { data: CardData; acts: CardActs; quota?: ReactNode; close: () => void }) {
   const { git, pr, error, retry } = useGit(data.sid, data.pane)
   const [inspectOpen, setInspectOpen] = useState(false)
   const { inspect, loading: inspectLoading } = usePaneInspect(data.sid, data.pane, inspectOpen)
@@ -515,6 +515,8 @@ export function CardBody({ data, acts, close }: { data: CardData; acts: CardActs
         </section>
       )}
 
+      {quota && <div className="scard-sec scard-quota">{quota}</div>}
+
       <section className="scard-sec">
         <button type="button" className="scard-toggle" aria-expanded={inspectOpen} onClick={() => setInspectOpen((v) => !v)}>
           <Activity size={14} aria-hidden="true" />
@@ -691,7 +693,7 @@ export function CardBody({ data, acts, close }: { data: CardData; acts: CardActs
 
 // The card itself: anchored under its button on a wide screen (anchor: the
 // button), a sheet from the bottom otherwise.
-export function SessionCard({ data, acts, anchor, sheet, onClose }: { data: CardData; acts: CardActs; anchor: HTMLElement | null; sheet: boolean; onClose: () => void }) {
+export function SessionCard({ data, acts, quota, anchor, sheet, onClose }: { data: CardData; acts: CardActs; quota?: ReactNode; anchor: HTMLElement | null; sheet: boolean; onClose: () => void }) {
   const box = useRef<HTMLDivElement>(null)
   const [at, setAt] = useState<{ top: number; right: number; maxHeight: number } | null>(null)
   useLayoutEffect(() => {
@@ -743,14 +745,14 @@ export function SessionCard({ data, acts, anchor, sheet, onClose }: { data: Card
       <Dialog title={t('card.title')} onClose={onClose} hideTitle className="dlg scard-dialog">
         <DialogHead title={t('card.title')} onClose={onClose} />
         <div className="dlg-body scard">
-          <CardBody data={data} acts={acts} close={onClose} />
+          <CardBody data={data} acts={acts} quota={quota} close={onClose} />
         </div>
       </Dialog>
     )
   if (!at) return null
   return createPortal(
     <div ref={box} className="scard scard-pop" role="dialog" aria-label={t('card.title')} tabIndex={-1} style={{ top: at.top, right: at.right, maxHeight: at.maxHeight }}>
-      <CardBody data={data} acts={acts} close={onClose} />
+      <CardBody data={data} acts={acts} quota={quota} close={onClose} />
     </div>,
     document.body,
   )

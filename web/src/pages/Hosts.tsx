@@ -15,7 +15,7 @@ import { onPushAgents, watchPushHosts } from '../terminal/pushEvents'
 import { createAgentsHintCoalescer, createSerializedRefresher, type SerializedRefresher } from '../terminal/pushEventsLogic'
 import { sessionWhich } from '../terminal/sessionName'
 import { local } from '../storage'
-import { deskRowKey, useDeskPages } from '../workbench'
+import { deskRowKey, shouldActivateDeskRowOnClick, useCoarse, useDeskPages } from '../workbench'
 
 const HOST_ORDER = 'corral.hostOrder'
 const HOST_SEARCH_FROM = 6 // (hosts: more than this, and a search shows)
@@ -186,6 +186,7 @@ export function HostsPage() {
   const pageEl = useRef<HTMLElement>(null)
   useFlip(pageEl, needle + '|' + order)
   const desk = useDeskPages()
+  const coarse = useCoarse()
   const [sel, setSel] = useState<number | null>(null)
   const hostMenu = (h: Host) => [
     { label: t('common.edit'), icon: <Pencil size={16} />, href: `/hosts/${h.id}/edit`, onSelect: () => navigate(`/hosts/${h.id}/edit`) },
@@ -332,10 +333,13 @@ export function HostsPage() {
                     className={on ? 'is-sel' : undefined}
                     aria-selected={on}
                     tabIndex={on || (at < 0 && i === 0) ? 0 : -1}
-                    title={t('hosts.rowHint')}
-                    onClick={() => setSel(h.id)}
+                    title={t(coarse ? 'hosts.rowHintTouch' : 'hosts.rowHint')}
+                    onClick={(e) => {
+                      setSel(h.id)
+                      if (shouldActivateDeskRowOnClick(e.target, coarse) && busyHost !== h.id) void connect(h)
+                    }}
                     onFocus={() => setSel(h.id)}
-                    onDoubleClick={() => busyHost !== h.id && void connect(h)}
+                    onDoubleClick={() => !coarse && busyHost !== h.id && void connect(h)}
                     onContextMenu={(e) => {
                       e.preventDefault()
                       setSel(h.id)
@@ -358,7 +362,7 @@ export function HostsPage() {
                       )}
                     </td>
                     <td className="desk-col-recent desk-dim">{busyHost === h.id ? t('hosts.connecting') : h.last_connected_at ? relTime(h.last_connected_at) : ''}</td>
-                    <td className="desk-col-menu" onDoubleClick={(e) => e.stopPropagation()}>
+                    <td className="desk-col-menu" onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
                       <Menu
                         label={h.name}
                         button={(open, toggle) => (

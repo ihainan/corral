@@ -13,7 +13,7 @@ import { agentStatusMark, conversationRunningItems, filterHostCmds, stampAgeMs }
 import { copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
 import { useCorraldSideBanner } from '../components/CorraldHintBanner'
 import { saveFile } from '../saveFile'
-import { StatusItem, useWorkbench } from '../workbench'
+import { StatusItem, usePhoneScreen, useWorkbench } from '../workbench'
 import { composing, foldAllKey, helpKey, jumpKey, onMac, pickKey, RAIL_KEYS, sideKey, switchKey, takenFromTerminal, TERM_VIEW_KEY, terminalHasKeys, termViewKey } from './pageKeys'
 import { PanelWindow } from './PanelWindow'
 import { onPaneTerminalClaim, resolveTermViewKeep } from './termViewKeep'
@@ -380,6 +380,7 @@ export function ConversationView({
   // model and the rest in the header, the branch and the quota on the
   // status bar (its slot, in this page's root) — not under the composer.
   const wbWide = useWorkbench()
+  const isPhone = usePhoneScreen()
   const [wbSlot, setWbSlot] = useState<Element | null>(null)
   const [wbSideSlot, setWbSideSlot] = useState<Element | null>(null)
   useLayoutEffect(() => {
@@ -2021,6 +2022,8 @@ export function ConversationView({
     onDraft,
   }
   const sessionCardData = convo.of && convo.status === 'ready' ? cardData(convo, list, mode, effort, hostCmds, runningItems) : null
+  const quotaWhere = convo.bind?.via || (convo.bind?.auth === 'bedrock' ? 'Amazon Bedrock' : convo.bind?.auth === 'vertex' ? 'Google Vertex AI' : '')
+  const sessionCardQuota = quotaOf || quotaWhere ? <QuotaSection quota={quotaOf} where={quotaWhere} /> : undefined
   const hideDesktopLineage = !!(sideShown && !isTouchOnly)
   const curRowForLineage = rows.find((r) => r.current)
   const lineageParent = lineageBar
@@ -2081,9 +2084,11 @@ export function ConversationView({
             <button type="button" className="icon-btn convo-side-foot-ic convo-side-foot-settings" onClick={() => openSettingsModal('chat')} aria-label={t('nav.settings')} title={`${t('nav.settings')} (${mac ? '⌘,' : 'Ctrl+,'})`}>
               <Settings size={14} strokeWidth={1.75} aria-hidden="true" />
             </button>
-            <button type="button" className="icon-btn convo-side-foot-ic" onClick={() => setKeysShown('side')} aria-label={t('convo.side.shortcuts')} title={t('convo.side.shortcuts')}>
-              <Keyboard size={14} strokeWidth={1.75} aria-hidden="true" />
-            </button>
+            {!isPhone && (
+              <button type="button" className="icon-btn convo-side-foot-ic" onClick={() => setKeysShown('side')} aria-label={t('convo.side.shortcuts')} title={t('convo.side.shortcuts')}>
+                <Keyboard size={14} strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            )}
           </div>
         )}
       </nav>
@@ -2325,8 +2330,8 @@ export function ConversationView({
                     }]
                   : []),
                 { label: t('convoExport.item'), icon: <Download size={16} />, disabled: !list.length, onSelect: () => doExport() },
-                // (On every device: a tablet's keyboard has these keys too.)
-                { label: t('pageKeys.item'), icon: <Keyboard size={16} />, keys: ['?'], onSelect: () => setKeysShown('menu') },
+                // (Hidden on phones; kept on tablets and desktops where a keyboard may be attached.)
+                ...(!isPhone ? [{ label: t('pageKeys.item'), icon: <Keyboard size={16} />, keys: ['?'], onSelect: () => setKeysShown('menu') }] : []),
                 ...more().map((m, i) => (m && i === 0 ? { ...m, separator: true } : m)),
               ]}
               button={(open, toggle) => (
@@ -2428,6 +2433,7 @@ export function ConversationView({
         <SessionCard
           data={sessionCardData}
           acts={sessionCardActs}
+          quota={sessionCardQuota}
           anchor={card === 'pop' ? cardBtn.current : null}
           sheet={card === 'sheet'}
           onClose={() => setCard('')}
@@ -2752,7 +2758,7 @@ export function ConversationView({
           pane={convo.of.split(' ')[1] || convo.bind?.pane || ''}
           tab={dockTab}
           onTab={setDockTab}
-          info={sessionCardData ? { data: sessionCardData, acts: sessionCardActs } : undefined}
+          info={sessionCardData ? { data: sessionCardData, acts: sessionCardActs, quota: sessionCardQuota } : undefined}
           start={dockStart}
           ask={filesAsk}
           onInsert={(p) => dockSink?.insert(p)}
@@ -4213,11 +4219,7 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
             )}
             {meta.answer && <AnswerPart answer={meta.answer} />}
           </section>
-          {quota && ('codex' in quota ? <QuotaSaid quota={quota.said} /> : <QuotaPart key={quota.sid + ' ' + quota.session + ' ' + (quota.agent ?? '')} sid={quota.sid} session={quota.session} agent={quota.agent} />)}
-          {/* The subscription's use, where it is left out because this
-              session does not draw on it: said, so that its place is not
-              simply empty. */}
-          {!quota && where && <p className="convo-runs-note convo-pop-sec">{t('convo.viaNote', { host: where })}</p>}
+          <QuotaSection quota={quota} where={where} />
           {/* (No cost read yet: nothing said — a line saying "no usage" under the context's count read as if that count were none.) */}
           {meta.cost && <CostPart cost={meta.cost} />}
         </div>
@@ -4437,6 +4439,19 @@ function QuotaSaid({ quota }: { quota?: ConvoQuota }) {
       {!!shown?.updated_at && now - shown.updated_at > 600 && <p className="convo-runs-note">{t('quota.saidAt', { at: quotaClock(shown.updated_at) })}</p>}
     </QuotaView>
   )
+}
+
+// Shared quota block used by both the context popover and the Session Info card/dock.
+function QuotaSection({ quota, where }: { quota?: QuotaOf; where?: string }) {
+  if (quota) {
+    return 'codex' in quota ? (
+      <QuotaSaid quota={quota.said} />
+    ) : (
+      <QuotaPart key={quota.sid + ' ' + quota.session + ' ' + (quota.agent ?? '')} sid={quota.sid} session={quota.session} agent={quota.agent} />
+    )
+  }
+  if (where) return <p className="convo-runs-note convo-pop-sec">{t('convo.viaNote', { host: where })}</p>
+  return null
 }
 
 // How a window's use is coloured, wherever it is shown (the details' bars, the status bar).

@@ -8,8 +8,11 @@ import { sanitizeLayout, type KeyLayout } from './terminal/layout'
 // Per-user preferences. Cached locally for a fast first paint, synced to the
 // server so a phone and a laptop share them.
 
+export type Theme = 'system' | 'light' | 'dark'
+
 export interface Prefs {
-  theme: 'system' | 'light' | 'dark'
+  // Stored per device in localStorage (corral.theme), never synced to the server.
+  theme: Theme
   // Terminal colours are separate from the page theme: most people want a
   // dark terminal even in a light UI. A scheme id, or "ui" (see resolveScheme).
   termTheme: string
@@ -59,16 +62,64 @@ const defaults: Prefs = { theme: 'system', termTheme: 'corral-dark', termThemeDa
 // until the account is known the last one used here paints the first frame.
 const LAST = 'corral.prefs.last'
 const cacheKey = (uid: number | null) => (uid === null ? null : 'corral.prefs.' + uid)
+// Page theme is per device (not per account and never synced to the server),
+// matching corral.lang in i18n.ts.
+export const THEME_KEY = 'corral.theme'
 
-function readCache(uid: number | null): Prefs {
+function parseTheme(v: unknown): Theme | null {
+  return v === 'system' || v === 'light' || v === 'dark' ? v : null
+}
+
+// One-time migration: when corral.theme does not exist yet on this device,
+// seed it from this device's existing prefs cache so upgrading does not jump colours.
+function readLegacyTheme(uid: number | null): Theme | null {
   try {
     const key = cacheKey(uid ?? Number(localStorage.getItem(LAST) ?? NaN))
     const raw = key && !key.endsWith('NaN') ? localStorage.getItem(key) : null
-    if (raw) return { ...defaults, ...sanitize(JSON.parse(raw)) }
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, unknown> | null
+      const found = parseTheme(parsed?.theme)
+      if (found) return found
+    }
   } catch {
     /* ignore */
   }
-  return { ...defaults }
+  return null
+}
+
+function readDeviceTheme(uid: number | null = null): Theme {
+  try {
+    const saved = localStorage.getItem(THEME_KEY)
+    if (saved !== null) return parseTheme(saved) ?? 'system'
+    const legacy = readLegacyTheme(uid)
+    if (legacy) {
+      localStorage.setItem(THEME_KEY, legacy)
+      return legacy
+    }
+  } catch {
+    /* ignore */
+  }
+  return 'system'
+}
+
+function writeDeviceTheme(theme: Theme) {
+  try {
+    localStorage.setItem(THEME_KEY, theme)
+  } catch {
+    /* ignore */
+  }
+}
+
+function readCache(uid: number | null): Prefs {
+  const theme = readDeviceTheme(uid)
+  try {
+    const key = cacheKey(uid ?? Number(localStorage.getItem(LAST) ?? NaN))
+    const raw = key && !key.endsWith('NaN') ? localStorage.getItem(key) : null
+    if (raw) return { ...defaults, ...sanitize(JSON.parse(raw)), theme }
+  } catch {
+    /* ignore */
+  }
+  return { ...defaults, theme }
 }
 
 let owner: number | null = null
@@ -83,7 +134,10 @@ const subs = new Set<() => void>()
 function emit(write = true) {
   try {
     const key = cacheKey(owner)
-    if (key && write) localStorage.setItem(key, JSON.stringify(state))
+    if (key && write) {
+      const { theme: _theme, ...syncedState } = state
+      localStorage.setItem(key, JSON.stringify(syncedState))
+    }
   } catch {
     /* ignore */
   }
@@ -124,28 +178,36 @@ export function freezePrefs(on: boolean) {
   if (!on && pending.size) save()
 }
 
-export function setPrefs(patch: Partial<Prefs>) {
-  if (frozen) return
-  state = { ...state, ...patch }
+function applyPatch(patch: Partial<Prefs>): boolean {
+  const next = { ...state, ...patch }
+  if (patch.theme !== undefined) {
+    const theme = parseTheme(patch.theme) ?? 'system'
+    next.theme = theme
+    writeDeviceTheme(theme)
+  }
+  state = next
+  let hasRemote = false
   for (const [k, v] of Object.entries(patch)) {
+    if (k === 'theme') continue
+    hasRemote = true
     edits++
     editedAt.set(k, edits)
     pending.set(k, { value: v, edit: edits })
   }
-  emit()
+  emit(hasRemote)
+  return hasRemote
+}
+
+export function setPrefs(patch: Partial<Prefs>) {
+  if (frozen) return
+  if (!applyPatch(patch)) return
   clearTimeout(saveTimer)
   saveTimer = window.setTimeout(save, 600)
 }
 
 export function setPrefsNow(patch: Partial<Prefs>): Promise<void> {
   if (frozen) return Promise.resolve()
-  state = { ...state, ...patch }
-  for (const [k, v] of Object.entries(patch)) {
-    edits++
-    editedAt.set(k, edits)
-    pending.set(k, { value: v, edit: edits })
-  }
-  emit()
+  if (!applyPatch(patch)) return queue
   save()
   return queue
 }
@@ -231,6 +293,15 @@ document.addEventListener('visibilitychange', () => {
 })
 
 window.addEventListener('storage', (e) => {
+  // Another tab changed this device's theme (or cleared storage): follow it at once.
+  if (e.key === THEME_KEY || e.key === null) {
+    const next = e.key === THEME_KEY ? (parseTheme(e.newValue) ?? 'system') : readDeviceTheme(owner)
+    if (next !== state.theme) {
+      state = { ...state, theme: next }
+      emit(false)
+    }
+    if (e.key === THEME_KEY) return
+  }
   // Another tab signed in as someone else: this page's account is gone.
   if (e.key === LAST && owner !== null && e.newValue !== String(owner)) reloadPage()
   // Another tab of this browser changed a setting: follow it at once, except
@@ -261,10 +332,10 @@ export function resetPrefsSession() {
 }
 
 // Values from the server or the local cache are checked, not trusted.
+// theme is intentionally omitted: it lives per device in corral.theme.
 function sanitize(raw: unknown): Partial<Prefs> {
   const o = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
   const out: Partial<Prefs> = {}
-  if (o.theme === 'system' || o.theme === 'light' || o.theme === 'dark') out.theme = o.theme
   for (const k of ['termTheme', 'termThemeDark', 'termThemeLight'] as const) if (typeof o[k] === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(o[k] as string)) out[k] = o[k] as string
   if (Number.isInteger(o.fontSize) && (o.fontSize as number) >= 9 && (o.fontSize as number) <= 28) out.fontSize = o.fontSize as number
   if (o.composerEnter === 'send' || o.composerEnter === 'newline') out.composerEnter = o.composerEnter

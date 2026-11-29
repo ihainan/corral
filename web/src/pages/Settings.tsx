@@ -373,7 +373,7 @@ function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; in
             <section className="section">
               <h2>{t('settings.appearance')}</h2>
               <div className="settings-group">
-                <Setting label={t('settings.theme')} id="sm-theme-l">
+                <Setting label={t('settings.theme')} hint={t('settings.themeHint')} id="sm-theme-l">
                   <Seg
                     labelledBy="sm-theme-l"
                     value={prefs.theme}
@@ -787,7 +787,7 @@ export function SettingsPage() {
       <section className="section">
         <h2>{t('settings.appearance')}</h2>
         <div className="settings-group">
-          <Setting label={t('settings.theme')} id="theme-l">
+          <Setting label={t('settings.theme')} hint={t('settings.themeHint')} id="theme-l">
             <Seg
               labelledBy="theme-l"
               value={prefs.theme}
