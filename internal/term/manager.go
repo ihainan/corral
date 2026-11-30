@@ -24,6 +24,7 @@ var (
 
 const (
 	setupTimeout = 20 * time.Second // PTY + shell request after the SSH handshake
+	fallbackWait = 400 * time.Millisecond // max wait for PTY mux/fallback startup marker
 	exitedLinger = 5 * time.Minute  // ended sessions stay listed so a returning tab sees why
 	keptEndedMax = 10               // ended sessions kept per user
 )
@@ -180,10 +181,6 @@ type StartOptions struct {
 	// NoMux records that this plain shell was opened because tmux/herdr is not
 	// installed on the host.
 	NoMux bool
-	// FallbackNotice, when non-empty, is written to the session's initial
-	// output buffer before remote output begins (used when a requested mux
-	// falls back to a plain shell before starting the command).
-	FallbackNotice string
 	// HostConfig fingerprints the host settings the connection was made with,
 	// so a session is only reused while the host still describes it.
 	HostConfig string
@@ -328,20 +325,24 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 				return
 			}
 		}
+		var fallbackNonce string
+		if !opt.AttachOnly && (opt.Persistence == "tmux" || opt.Persistence == "herdr") {
+			fallbackNonce = newFallbackNonce()
+		}
 		switch opt.Persistence {
 		case "tmux":
 			if opt.AttachOnly {
 				err = sess.Start(TmuxAttachCommand(opt.TmuxSession))
 			} else if opt.TmuxNew {
-				err = sess.Start(TmuxNewCommand(opt.TmuxSession))
+				err = sess.Start(tmuxNewStartCommand(opt.TmuxSession, fallbackNonce))
 			} else {
-				err = sess.Start(TmuxCommand(opt.TmuxSession))
+				err = sess.Start(tmuxStartCommand(opt.TmuxSession, fallbackNonce))
 			}
 		case "herdr":
 			if opt.AttachOnly {
 				err = sess.Start(HerdrAttachCommand(opt.HerdrSession))
 			} else {
-				err = sess.Start(HerdrCommand(opt.HerdrSession))
+				err = sess.Start(herdrStartCommand(opt.HerdrSession, fallbackNonce))
 			}
 		default:
 			err = sess.Shell()
@@ -357,19 +358,13 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 			buf: newRing(ringSize), subs: map[*Sub]struct{}{}, state: StateRunning,
 			cols: cols, rows: rows, ptySize: [2]int{cols, rows}, winch: sess.WindowChange, idleSince: time.Now(), finished: make(chan struct{}), uploads: make(chan struct{}, 2),
 			onAlert: m.OnAlert, alertq: m.alerts, spill: m.spill, ends: &m.ends,
+			mux: newMuxProbe(fallbackNonce),
 		}
 		if !opt.IdleSince.IsZero() {
 			s.idleSince = opt.IdleSince
 		}
 		if m.NewRecorder != nil {
 			s.rec = m.NewRecorder(s)
-		}
-		if opt.FallbackNotice != "" {
-			notice := []byte(opt.FallbackNotice)
-			s.buf.write(notice)
-			if s.rec != nil {
-				s.rec.Output(notice)
-			}
 		}
 		s.pumps.Add(2)
 		go s.pump(stdout)
@@ -406,6 +401,24 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 		return nil, st.err
 	}
 	s := st.s
+	if s.mux != nil {
+		var fellBack bool
+		select {
+		case fellBack = <-s.mux.ch:
+		case <-time.After(fallbackWait):
+		case <-ctx.Done():
+		}
+		s.mu.Lock()
+		s.finishMuxProbeLocked()
+		if fellBack {
+			s.Persistence = "none"
+			s.TmuxSession = ""
+			s.TmuxSessionID = ""
+			s.HerdrSession = ""
+			s.NoMux = true
+		}
+		s.mu.Unlock()
+	}
 	s.onEnd = func(s *Session) {
 		m.trimEnded(s.OwnerID)
 		if m.OnEnd != nil {
@@ -490,14 +503,26 @@ const (
 	HerdrFallbackNotice = "\r\n[corral] 这台主机未安装 herdr，已改用普通终端。(herdr is not installed on this host; starting a plain shell.)\r\n"
 )
 
+func newFallbackNonce() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
 // TmuxCommand attaches to (or creates) a named tmux session, falling back to a
 // login shell when tmux is missing. The script is fixed text; the only variable
 // part is the session name, which is validated and shell-quoted.
-func TmuxCommand(name string) string {
+func TmuxCommand(name string) string { return tmuxStartCommand(name, "") }
+
+func tmuxStartCommand(name, nonce string) string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
-		`if command -v tmux >/dev/null 2>&1; then exec tmux -u new-session -A -s "$1"; ` +
-		`else printf '\r\n[corral] 这台主机未安装 tmux，已改用普通终端。(tmux is not installed on this host; starting a plain shell.)\r\n'; exec "${SHELL:-/bin/sh}" -l; fi`
-	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name)
+		`if command -v tmux >/dev/null 2>&1; then ` +
+		`[ -n "$2" ] && printf '\033]777;corral-mux-ok;%s\007' "$2"; ` +
+		`exec tmux -u new-session -A -s "$1"; ` +
+		`else printf '\r\n[corral] 这台主机未安装 tmux，已改用普通终端。(tmux is not installed on this host; starting a plain shell.)\r\n'; ` +
+		`[ -n "$2" ] && printf '\033]777;corral-fallback;%s\007' "$2"; ` +
+		`exec "${SHELL:-/bin/sh}" -l; fi`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name) + " " + sshx.QuoteShell(nonce)
 }
 
 // TmuxAttachCommand attaches the tmux session of exactly that name (no
@@ -522,21 +547,33 @@ func HerdrAttachCommand(name string) string {
 // TmuxNewCommand starts a new tmux session of that name, and fails (saying
 // so) if there is one already rather than attaching it. Fixed script; the
 // only variable part is the validated, quoted session name.
-func TmuxNewCommand(name string) string {
+func TmuxNewCommand(name string) string { return tmuxNewStartCommand(name, "") }
+
+func tmuxNewStartCommand(name, nonce string) string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
-		`if command -v tmux >/dev/null 2>&1; then exec tmux -u new-session -s "$1"; ` +
-		`else printf '\r\n[corral] 这台主机未安装 tmux，已改用普通终端。(tmux is not installed on this host; starting a plain shell.)\r\n'; exec "${SHELL:-/bin/sh}" -l; fi`
-	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name)
+		`if command -v tmux >/dev/null 2>&1; then ` +
+		`[ -n "$2" ] && printf '\033]777;corral-mux-ok;%s\007' "$2"; ` +
+		`exec tmux -u new-session -s "$1"; ` +
+		`else printf '\r\n[corral] 这台主机未安装 tmux，已改用普通终端。(tmux is not installed on this host; starting a plain shell.)\r\n'; ` +
+		`[ -n "$2" ] && printf '\033]777;corral-fallback;%s\007' "$2"; ` +
+		`exec "${SHELL:-/bin/sh}" -l; fi`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name) + " " + sshx.QuoteShell(nonce)
 }
 
 // HerdrCommand attaches to herdr (its default session, or a named one),
 // falling back to a login shell when herdr is missing. Fixed script; the only
 // variable part is the validated, quoted session name.
-func HerdrCommand(name string) string {
+func HerdrCommand(name string) string { return herdrStartCommand(name, "") }
+
+func herdrStartCommand(name, nonce string) string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
-		`if command -v herdr >/dev/null 2>&1; then if [ -n "$1" ]; then exec herdr --session "$1"; else exec herdr; fi; ` +
-		`else printf '\r\n[corral] 这台主机未安装 herdr，已改用普通终端。(herdr is not installed on this host; starting a plain shell.)\r\n'; exec "${SHELL:-/bin/sh}" -l; fi`
-	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name)
+		`if command -v herdr >/dev/null 2>&1; then ` +
+		`[ -n "$2" ] && printf '\033]777;corral-mux-ok;%s\007' "$2"; ` +
+		`if [ -n "$1" ]; then exec herdr --session "$1"; else exec herdr; fi; ` +
+		`else printf '\r\n[corral] 这台主机未安装 herdr，已改用普通终端。(herdr is not installed on this host; starting a plain shell.)\r\n'; ` +
+		`[ -n "$2" ] && printf '\033]777;corral-fallback;%s\007' "$2"; ` +
+		`exec "${SHELL:-/bin/sh}" -l; fi`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name) + " " + sshx.QuoteShell(nonce)
 }
 
 // Get returns a session only if it belongs to owner.

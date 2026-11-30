@@ -1,7 +1,9 @@
 // Pure logic for access-mode hints and empty states (access1):
 // - Plain-terminal top banner visibility and per-host dismissal memory
+//   (backed by browser storage with an in-memory fallback when storage fails)
 // - Agents page empty-state classification and new-agent eligibility (tmux + herdr)
 // - Missing feature keys for ask-password authentication mode
+// - Safe generated credential name truncation (respecting 64-character limit)
 // Kept free of React and DOM imports so Node unit tests can import it directly.
 
 export interface StorageLike {
@@ -11,8 +13,17 @@ export interface StorageLike {
 
 export const PLAIN_HINT_STORAGE_KEY = 'corral.plainHintDismissed'
 export const PLAIN_HINT_EVENT = 'corral:plain-hint-change'
+export const CREDENTIAL_NAME_MAX = 64
 
 const MAX_DISMISSED_HOSTS = 200
+
+// In-memory mirror so dismissing the banner keeps working within the current
+// page session even when localStorage is blocked or throws QuotaExceededError.
+const memoryDismissedHosts = new Set<number>()
+
+export function clearPlainHintMemory() {
+  memoryDismissedHosts.clear()
+}
 
 const browserStorage: StorageLike = {
   get(key: string): string | null {
@@ -31,36 +42,60 @@ const browserStorage: StorageLike = {
   },
 }
 
+function rememberInMemory(hostId: number) {
+  memoryDismissedHosts.delete(hostId)
+  memoryDismissedHosts.add(hostId)
+  while (memoryDismissedHosts.size > MAX_DISMISSED_HOSTS) {
+    const oldest = memoryDismissedHosts.values().next().value
+    if (oldest === undefined) break
+    memoryDismissedHosts.delete(oldest)
+  }
+}
+
 export function readDismissedPlainHosts(store: StorageLike = browserStorage): number[] {
+  const seen = new Set<number>()
+  const out: number[] = []
   try {
     const raw = store.get(PLAIN_HINT_STORAGE_KEY)
-    if (!raw) return []
-    const parsed: unknown = JSON.parse(raw)
-    if (!Array.isArray(parsed)) return []
-    const seen = new Set<number>()
-    const out: number[] = []
-    for (const v of parsed) {
-      if (typeof v === 'number' && Number.isInteger(v) && v > 0 && !seen.has(v)) {
-        seen.add(v)
-        out.push(v)
+    if (raw) {
+      const parsed: unknown = JSON.parse(raw)
+      if (Array.isArray(parsed)) {
+        for (const v of parsed) {
+          if (typeof v === 'number' && Number.isInteger(v) && v > 0 && !seen.has(v)) {
+            seen.add(v)
+            out.push(v)
+          }
+        }
       }
     }
-    return out
   } catch {
-    return []
+    /* storage unavailable or corrupted; fall back to in-memory set */
   }
+  for (const id of memoryDismissedHosts) {
+    if (!seen.has(id)) {
+      seen.add(id)
+      out.push(id)
+    }
+  }
+  return out
 }
 
 export function isPlainHintDismissed(hostId: number, store: StorageLike = browserStorage): boolean {
   if (!Number.isInteger(hostId) || hostId <= 0) return false
+  if (memoryDismissedHosts.has(hostId)) return true
   return readDismissedPlainHosts(store).includes(hostId)
 }
 
 export function dismissPlainHintHost(hostId: number, store: StorageLike = browserStorage): number[] {
   if (!Number.isInteger(hostId) || hostId <= 0) return readDismissedPlainHosts(store)
+  rememberInMemory(hostId)
   const cur = readDismissedPlainHosts(store)
   const next = [...cur.filter((id) => id !== hostId), hostId].slice(-MAX_DISMISSED_HOSTS)
-  store.set(PLAIN_HINT_STORAGE_KEY, JSON.stringify(next))
+  try {
+    store.set(PLAIN_HINT_STORAGE_KEY, JSON.stringify(next))
+  } catch {
+    /* unavailable or full; kept in memoryDismissedHosts for this page session */
+  }
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof Event === 'function') {
     window.dispatchEvent(new Event(PLAIN_HINT_EVENT))
   }
@@ -112,3 +147,15 @@ export const ASK_AUTH_MISSING_KEYS = [
   'host.askMissing.background',
   'host.askMissing.services',
 ] as const
+
+// Build a generated SSH key name that always fits within the server's
+// 64-character credential name limit by truncating the host name prefix
+// by Unicode code points while preserving the " key" suffix.
+export function generatedKeyName(hostName: string, maxChars = CREDENTIAL_NAME_MAX): string {
+  const suffix = ' key'
+  const trimmed = hostName.trim()
+  if (!trimmed) return 'corral key'
+  const limit = Math.max(0, maxChars - [...suffix].length)
+  const base = [...trimmed].slice(0, limit).join('').trimEnd()
+  return base ? base + suffix : 'corral key'
+}

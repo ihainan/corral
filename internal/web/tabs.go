@@ -44,6 +44,9 @@ func tabOf(sess *term.Session, owner, host int64, cfg string) *store.OpenTab {
 // opened again after a restart; the browser still does).
 func (s *Server) registerOpened(owner, host int64, cfg, login string) func(context.Context, *term.Session) error {
 	return func(ctx context.Context, sess *term.Session) error {
+		if sess.Persistence != store.PersistTmux && sess.Persistence != store.PersistHerdr {
+			return nil
+		}
 		err := s.store.RegisterTab(ctx, tabOf(sess, owner, host, cfg), login, s.auth.LoginRule(),
 			func(h *store.Host) bool { return hostConfig(h) == cfg })
 		switch {

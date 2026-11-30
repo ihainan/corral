@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/crypto/ssh"
+
 	"github.com/ihainan/corral/internal/config"
 	"github.com/ihainan/corral/internal/term"
 	"github.com/ihainan/corral/internal/testutil"
@@ -272,9 +274,10 @@ func TestSameMux(t *testing.T) {
 }
 
 // When tmux is missing on the host: opening without choice opens a plain shell
-// marked no_mux=true; explicitly requesting tmux or tmux_new records the
-// session as persistence="none" (not "tmux"), registers no open_tab, and
-// includes the bilingual Chinese+English fallback notice.
+// marked no_mux=true; explicitly requesting tmux or tmux_new runs the PTY
+// wrapper which falls back to a plain shell, records persistence="none" (not
+// "tmux"), registers no open_tab, strips the internal marker, and includes the
+// bilingual Chinese+English fallback notice.
 func TestMissingTmuxRecordedAsPlainShell(t *testing.T) {
 	for _, cmd := range []string{term.TmuxCommand("work"), term.TmuxNewCommand("work")} {
 		if !strings.Contains(cmd, "这台主机未安装 tmux") || !strings.Contains(cmd, "tmux is not installed") {
@@ -294,9 +297,12 @@ func TestMissingTmuxRecordedAsPlainShell(t *testing.T) {
 	if sh, err := exec.LookPath("sh"); err == nil {
 		os.Symlink(sh, filepath.Join(sys, "sh"))
 	}
+	// A fake login shell that stays open reading stdin so the PTY session stays alive.
+	fakeShell := filepath.Join(sys, "fake-shell")
+	os.WriteFile(fakeShell, []byte("#!/bin/sh\nread _x\n"), 0o755)
 	srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool {
-		return strings.Contains(cmd, "list-sessions") || strings.Contains(cmd, "display-message") || strings.Contains(cmd, "herdr")
-	}, "PATH="+sys))
+		return strings.HasPrefix(cmd, "sh -c ")
+	}, "PATH="+sys, "SHELL="+fakeShell))
 
 	// 1. Default open (no tmux, no herdr): plain shell with no_mux=true.
 	r := admin.do("POST", "/api/sessions", map[string]any{"host_id": id, "open": nil})
@@ -332,6 +338,9 @@ func TestMissingTmuxRecordedAsPlainShell(t *testing.T) {
 	if !strings.Contains(string(replay), "这台主机未安装 tmux") || !strings.Contains(string(replay), "tmux is not installed") {
 		t.Errorf("fallback replay missing bilingual notice: %q", string(replay))
 	}
+	if strings.Contains(string(replay), "corral-fallback") {
+		t.Errorf("internal fallback marker leaked into terminal output: %q", string(replay))
+	}
 
 	// 3. Requesting tmux attach on a host without tmux: also recorded as plain shell.
 	r = admin.do("POST", "/api/sessions", map[string]any{"host_id": id, "open": map[string]any{"kind": "tmux", "name": "work"}})
@@ -341,5 +350,123 @@ func TestMissingTmuxRecordedAsPlainShell(t *testing.T) {
 	}
 	if len(h.tabs()) != 0 {
 		t.Fatalf("tmux attach fallback registered open_tab: %+v", h.tabs())
+	}
+}
+
+// When the non-PTY aux probe (list-sessions / display-message) cannot see tmux
+// on PATH (e.g. PATH only configured under SSH_TTY) and returns no_tmux, but
+// the PTY session itself enters tmux without printing a fallback notice, the
+// session must remain persistence="tmux" and keep its open_tabs recovery record.
+func TestAuxNoTmuxDoesNotDowngradeRealTmuxSession(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	home := t.TempDir()
+	srv := h.sshServer(home)
+
+	// Two PATH dirs: sysOnly (no tmux, for non-PTY aux probes) and sysWithTmux (for PTY terminal).
+	sysOnly := filepath.Join(t.TempDir(), "sys-only")
+	sysWithTmux := filepath.Join(t.TempDir(), "sys-tmux")
+	os.MkdirAll(sysOnly, 0o755)
+	os.MkdirAll(sysWithTmux, 0o755)
+	if sh, err := exec.LookPath("sh"); err == nil {
+		os.Symlink(sh, filepath.Join(sysOnly, "sh"))
+		os.Symlink(sh, filepath.Join(sysWithTmux, "sh"))
+	}
+	os.WriteFile(filepath.Join(sysWithTmux, "tmux"), []byte("#!/bin/sh\nprintf 'in-tmux\\r\\n'\nread _x\n"), 0o755)
+
+	auxExec := testutil.ShellExec(home, func(cmd string) bool {
+		return strings.Contains(cmd, "list-sessions") || strings.Contains(cmd, "display-message")
+	}, "PATH="+sysOnly)
+	ptyExec := testutil.ShellExec(home, func(cmd string) bool {
+		return strings.Contains(cmd, "new-session")
+	}, "PATH="+sysWithTmux)
+	srv.HandleExec(func(cmd string) func(ch ssh.Channel) {
+		if fn := auxExec(cmd); fn != nil {
+			return fn
+		}
+		return ptyExec(cmd)
+	})
+
+	r := admin.do("POST", "/api/hosts", map[string]any{
+		"name": "ssh-tty-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass",
+	})
+	mustStatus(t, r, 201, "create host")
+	hostID := r.json()["id"].(float64)
+
+	// 1. Existing tmux session attach: aux probe returns no_tmux (exit 13), PTY runs tmux.
+	r = admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "tmux", "name": "work"}})
+	mustStatus(t, r, 201, "open tmux work")
+	if j := r.json(); j["persistence"] != "tmux" || j["mux_session"] != "work" || j["no_mux"] == true {
+		t.Fatalf("tmux session wrongly downgraded by aux no_tmux: %s", r.Body)
+	}
+	if all := h.tabs(); len(all) != 1 || all[0].Kind != "tmux" || all[0].Name != "work" {
+		t.Fatalf("tmux recovery tab was lost: %+v", all)
+	}
+
+	// 2. tmux_new: aux list-sessions sees no tmux, PTY runs tmux -> stays tmux and registers open_tab.
+	r = admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "tmux_new"}})
+	mustStatus(t, r, 201, "open tmux_new")
+	if j := r.json(); j["persistence"] != "tmux" || j["mux_session"] == "" || j["no_mux"] == true {
+		t.Fatalf("tmux_new wrongly downgraded by aux probe: %s", r.Body)
+	}
+	if all := h.tabs(); len(all) != 2 {
+		t.Fatalf("expected 2 tmux recovery tabs, got %+v", all)
+	}
+}
+
+// Reconnecting to a herdr session (or opening herdr_new) after herdr has been
+// removed from the host must detect the PTY fallback, record persistence="none"
+// with no_mux=true (for the plain-terminal banner), keep the bilingual fallback
+// notice, and NOT register a recoverable herdr open_tab.
+func TestHerdrReconnectFallbackRecordedAsPlainShell(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	srv, id := pickerHost(t, h, admin, false, "password")
+	home := t.TempDir()
+	sys := filepath.Join(t.TempDir(), "sys")
+	os.MkdirAll(sys, 0o755)
+	if sh, err := exec.LookPath("sh"); err == nil {
+		os.Symlink(sh, filepath.Join(sys, "sh"))
+	}
+	fakeShell := filepath.Join(sys, "fake-shell")
+	os.WriteFile(fakeShell, []byte("#!/bin/sh\nread _x\n"), 0o755)
+	srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool {
+		return strings.HasPrefix(cmd, "sh -c ")
+	}, "PATH="+sys, "SHELL="+fakeShell))
+
+	uid := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+	for _, tc := range []struct {
+		label string
+		open  map[string]any
+	}{
+		{label: "herdr default reconnect", open: map[string]any{"kind": "herdr", "name": ""}},
+		{label: "herdr named reconnect", open: map[string]any{"kind": "herdr", "name": "work"}},
+		{label: "herdr_new", open: map[string]any{"kind": "herdr_new"}},
+	} {
+		r := admin.do("POST", "/api/sessions", map[string]any{"host_id": id, "open": tc.open})
+		mustStatus(t, r, 201, tc.label)
+		j := r.json()
+		if j["persistence"] != "none" || j["mux_session"] != "" || j["no_mux"] != true {
+			t.Fatalf("%s recorded wrongly: %s", tc.label, r.Body)
+		}
+		if len(h.tabs()) != 0 {
+			t.Fatalf("%s registered recoverable herdr tab: %+v", tc.label, h.tabs())
+		}
+		sess, err := h.terms.Get(uid, j["id"].(string))
+		if err != nil {
+			t.Fatalf("%s get session: %v", tc.label, err)
+		}
+		sub, replay, _, _, _, err := sess.Attach(0, false)
+		if err != nil {
+			t.Fatalf("%s attach: %v", tc.label, err)
+		}
+		sess.Detach(sub)
+		if !strings.Contains(string(replay), "这台主机未安装 herdr") || !strings.Contains(string(replay), "herdr is not installed") {
+			t.Errorf("%s replay missing bilingual herdr notice: %q", tc.label, string(replay))
+		}
+		if strings.Contains(string(replay), "corral-fallback") {
+			t.Errorf("%s leaked internal fallback marker: %q", tc.label, string(replay))
+		}
 	}
 }

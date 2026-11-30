@@ -87,6 +87,10 @@ func (s *Store) Host(ctx context.Context, ownerID, id int64) (*Host, error) {
 // save, so concurrent edits cannot build a chain.
 var ErrJumpConflict = errors.New("the jump host cannot be used")
 
+// ErrCredentialMissing: the private-key credential referenced by a host update
+// does not exist (e.g. deleted concurrently) or does not belong to the owner.
+var ErrCredentialMissing = errors.New("credential not found")
+
 // jumpOK is the SQL condition (with its arguments) that a host (id; 0 for a
 // new one) with jump host jump and authentication auth keeps jump hosts one
 // level deep, each with a saved credential.
@@ -127,6 +131,9 @@ func (s *Store) CreateHost(ctx context.Context, h *Host) (*Host, error) {
 // and bumps that; with newConn it also bumps the connection version, its
 // own and that of the hosts reached through it.
 func (s *Store) UpdateHost(ctx context.Context, h *Host, newConn bool) error {
+	if h.Auth == AuthKey && h.CredentialID == nil {
+		return ErrCredentialMissing
+	}
 	bump := 0
 	if newConn {
 		bump = 1
@@ -137,20 +144,33 @@ func (s *Store) UpdateHost(ctx context.Context, h *Host, newConn bool) error {
 	}
 	defer tx.Rollback()
 	cond, args := jumpOK(h.OwnerID, h.ID, h.JumpHostID, h.Auth)
+	queryArgs := append([]any{h.Name, h.Address, h.Port, h.Username, h.Auth, h.CredentialID, h.Persistence, h.TmuxSession, h.HerdrSession, h.JumpHostID, s.unix(), bump,
+		h.OwnerID, h.ID, h.Version}, args...)
+	credCond := ""
+	if h.Auth == AuthKey {
+		credCond = ` AND EXISTS (SELECT 1 FROM credentials WHERE owner_id = ? AND id = ? AND kind = ?)`
+		queryArgs = append(queryArgs, h.OwnerID, *h.CredentialID, CredPrivateKey)
+	}
 	res, err := tx.ExecContext(ctx,
 		`UPDATE hosts SET name = ?, address = ?, port = ?, username = ?, auth = ?, credential_id = ?, persistence = ?, tmux_session = ?,
 		   herdr_session = ?, jump_host_id = ?, updated_at = ?, conn_version = conn_version + ?, version = version + 1
-		 WHERE owner_id = ? AND id = ? AND version = ? AND `+cond,
-		append([]any{h.Name, h.Address, h.Port, h.Username, h.Auth, h.CredentialID, h.Persistence, h.TmuxSession, h.HerdrSession, h.JumpHostID, s.unix(), bump,
-			h.OwnerID, h.ID, h.Version}, args...)...)
+		 WHERE owner_id = ? AND id = ? AND version = ? AND `+cond+credCond,
+		queryArgs...)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		// Changed or gone since (ErrNotFound), or the jump hosts no longer allow it.
+		// Changed or gone since (ErrNotFound), credential vanished concurrently
+		// (ErrCredentialMissing), or the jump hosts no longer allow it.
 		var v int64
 		if err := tx.QueryRowContext(ctx, `SELECT version FROM hosts WHERE owner_id = ? AND id = ?`, h.OwnerID, h.ID).Scan(&v); err != nil || v != h.Version {
 			return ErrNotFound
+		}
+		if h.Auth == AuthKey {
+			var ok int
+			if err := tx.QueryRowContext(ctx, `SELECT 1 FROM credentials WHERE owner_id = ? AND id = ? AND kind = ?`, h.OwnerID, *h.CredentialID, CredPrivateKey).Scan(&ok); err != nil {
+				return ErrCredentialMissing
+			}
 		}
 		return ErrJumpConflict
 	}
@@ -387,8 +407,46 @@ func (s *Store) RenameCredential(ctx context.Context, ownerID, id int64, name st
 		`UPDATE credentials SET name = ?, updated_at = ? WHERE owner_id = ? AND id = ?`, name, s.unix(), ownerID, id))
 }
 
+// DeleteCredential atomically removes a credential owned by ownerID only when
+// no host references it. Returns ErrInUse if any host still uses it, or
+// ErrNotFound if it does not exist or is not owned by ownerID.
 func (s *Store) DeleteCredential(ctx context.Context, ownerID, id int64) error {
-	return affectedOrNotFound(s.db.ExecContext(ctx, `DELETE FROM credentials WHERE owner_id = ? AND id = ?`, ownerID, id))
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM credentials
+		 WHERE owner_id = ? AND id = ?
+		   AND NOT EXISTS (SELECT 1 FROM hosts WHERE credential_id = ?)`,
+		ownerID, id, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
+	}
+	var exists int
+	if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM credentials WHERE owner_id = ? AND id = ?`, ownerID, id).Scan(&exists); err != nil {
+		return notFound(err)
+	}
+	return ErrInUse
+}
+
+// HostsUsingCredential lists the names of the owner's hosts referencing credID.
+func (s *Store) HostsUsingCredential(ctx context.Context, ownerID, credID int64) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT name FROM hosts WHERE owner_id = ? AND credential_id = ? ORDER BY name COLLATE NOCASE, id`,
+		ownerID, credID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
 }
 
 // AskHookDeclined: whether the owner said no to the gateway putting Claude

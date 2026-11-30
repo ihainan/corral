@@ -414,6 +414,8 @@ func (s *Server) updateHost(w http.ResponseWriter, r *http.Request, b *hostBody)
 		switch {
 		case errors.Is(err, store.ErrNotFound):
 			writeHostChanged(w) // changed or deleted since it was read
+		case errors.Is(err, store.ErrCredentialMissing):
+			writeErrorExtra(w, http.StatusUnprocessableEntity, "invalid_field", "choose one of your keys", map[string]string{"field": "credential_id"})
 		case errors.Is(err, store.ErrJumpConflict):
 			writeError(w, http.StatusConflict, "jump_conflict", "the jump hosts were changed meanwhile; check and save again")
 		default:
@@ -738,6 +740,10 @@ func (s *Server) apiRenameCredential(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// beforeDeleteCredential is a test hook invoked between apiDeleteCredential's
+// initial host-usage check and the atomic DeleteCredential call.
+var beforeDeleteCredential func()
+
 func (s *Server) apiDeleteCredential(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	id, ok := pathID(r)
@@ -750,23 +756,29 @@ func (s *Server) apiDeleteCredential(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "no such key")
 		return
 	}
-	hosts, err := s.store.ListHosts(r.Context(), u.ID)
+	users, err := s.store.HostsUsingCredential(r.Context(), u.ID, id)
 	if err != nil {
 		s.internalError(w, r, err)
 		return
-	}
-	var users []string
-	for _, h := range hosts {
-		if h.CredentialID != nil && *h.CredentialID == id {
-			users = append(users, h.Name)
-		}
 	}
 	if len(users) > 0 {
 		writeErrorExtra(w, http.StatusConflict, "in_use", "this key is used by hosts", map[string]any{"hosts": users})
 		return
 	}
+	if beforeDeleteCredential != nil {
+		beforeDeleteCredential()
+	}
 	if err := s.store.DeleteCredential(r.Context(), u.ID, id); err != nil {
-		writeError(w, http.StatusNotFound, "not_found", "no such key")
+		if errors.Is(err, store.ErrInUse) {
+			users, _ = s.store.HostsUsingCredential(r.Context(), u.ID, id)
+			writeErrorExtra(w, http.StatusConflict, "in_use", "this key is used by hosts", map[string]any{"hosts": users})
+			return
+		}
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "no such key")
+			return
+		}
+		s.internalError(w, r, err)
 		return
 	}
 	s.audit(r, "credential.delete", c.Name, nil)

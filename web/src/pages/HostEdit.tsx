@@ -6,7 +6,7 @@ import { navigate } from '../router'
 import { CopyButton, Dialog, DialogHead, Field, LoadError, useToast } from '../components/ui'
 import { AppLink } from '../components/AppLink'
 import { checkText, hostFormErrors, type HostCheck } from './pageText'
-import { ASK_AUTH_MISSING_KEYS } from '../terminal/accessHint'
+import { ASK_AUTH_MISSING_KEYS, generatedKeyName } from '../terminal/accessHint'
 import { AskHookRow, BellHookRow } from '../terminal/askHook'
 import { CorraldSection } from '../components/CorraldSection'
 import { ImportDialog } from './Keys'
@@ -115,7 +115,7 @@ export function HostEditPage({ id }: { id?: number }) {
     if (generating) return
     setGenerating(true)
     try {
-      const k = await api<KeyCred>('POST', '/api/credentials', { name: name ? `${name} key` : 'corral key', mode: 'generate' })
+      const k = await api<KeyCred>('POST', '/api/credentials', { name: generatedKeyName(name), mode: 'generate' })
       setKeys((ks) => [...ks, k])
       formRev.current++ // (now, not after the render: a check answering meanwhile is of the key before)
       setCredentialId(k.id)
@@ -698,7 +698,7 @@ function SwitchToKeyDialog({
         if (generatedKeyId.current !== null) {
           useKeyId = generatedKeyId.current
         } else {
-          const k = await api<KeyCred>('POST', '/api/credentials', { name: hostName ? `${hostName} key` : 'corral key', mode: 'generate' })
+          const k = await api<KeyCred>('POST', '/api/credentials', { name: generatedKeyName(hostName), mode: 'generate' })
           generatedKeyId.current = k.id
           useKeyId = k.id
           onKeyCreated(k)

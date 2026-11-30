@@ -24,32 +24,32 @@ html.term-mode body { position: fixed; inset: 0; }
    switcher, conversation thread, side panels, popovers, dialogs). Matches
    app.css; excludes xterm's own viewport and .convo-panelwin-screen. */
 @media (forced-colors: none) {
-  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage)::-webkit-scrollbar {
+  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar {
     width: 8px; height: 8px;
   }
-  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage)::-webkit-scrollbar-track,
-  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage)::-webkit-scrollbar-corner {
+  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar-track,
+  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar-corner {
     background: transparent;
   }
-  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage)::-webkit-scrollbar-thumb {
+  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar-thumb {
     min-height: 28px; border-radius: 999px; border: 2px solid transparent; background-clip: content-box;
     background-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 14%, transparent);
   }
-  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage):hover::-webkit-scrollbar-thumb {
+  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code):hover::-webkit-scrollbar-thumb {
     background-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 26%, transparent);
   }
-  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage)::-webkit-scrollbar-thumb:hover {
+  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar-thumb:hover {
     background-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 42%, transparent);
   }
-  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage)::-webkit-scrollbar-thumb:active {
+  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar-thumb:active {
     background-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 56%, transparent);
   }
   @supports not selector(::-webkit-scrollbar) {
-    :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage) {
+    :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code) {
       scrollbar-width: thin;
       scrollbar-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 16%, transparent) transparent;
     }
-    :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage):is(:hover, :focus-within) {
+    :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code):is(:hover, :focus-within) {
       scrollbar-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 34%, transparent) transparent;
     }
   }
@@ -155,7 +155,11 @@ html.term-mode body { position: fixed; inset: 0; }
 
 /* Plain-terminal hint banner (when host has neither tmux nor herdr) */
 .term-plain-hint {
-  flex: none;
+  flex: 0 1 auto;
+  display: flex;
+  flex-direction: column;
+  max-height: min(35dvh, calc(var(--vv-h, 100dvh) * 0.35));
+  overflow: hidden;
   background: color-mix(in srgb, var(--term-chrome) 88%, var(--term-accent-soft));
   border-bottom: 1px solid var(--term-line);
   color: var(--term-fg-2);
@@ -164,6 +168,7 @@ html.term-mode body { position: fixed; inset: 0; }
   line-height: var(--lh-note);
 }
 .term-plain-hint-row {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -222,12 +227,15 @@ html.term-mode body { position: fixed; inset: 0; }
 .term-plain-hint-close:hover { background: var(--term-hover); color: var(--term-fg); }
 .term-plain-hint-close:focus-visible { outline: 2px solid var(--term-accent); outline-offset: 1px; }
 .term-plain-hint-detail {
-  padding: 0 14px 10px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 8px 14px 10px;
   display: flex;
   flex-direction: column;
   gap: 8px;
   border-top: 1px solid var(--term-line);
-  padding-top: 8px;
 }
 .term-plain-hint-why {
   margin: 0;
@@ -288,6 +296,9 @@ html.term-mode body { position: fixed; inset: 0; }
 .term-plain-hint-copy:hover { background: var(--term-hover); color: var(--term-fg); }
 .term-plain-hint-copy:focus-visible { outline: 2px solid var(--term-accent); outline-offset: 1px; }
 @media (max-width: 639px) {
+  .term-plain-hint {
+    max-height: min(35dvh, calc(var(--vv-h, 100dvh) * 0.35));
+  }
   .term-plain-hint-row {
     padding: 4px 2px 4px 12px;
     gap: 6px;
@@ -309,6 +320,14 @@ html.term-mode body { position: fixed; inset: 0; }
   .term-plain-hint-toggle { min-height: 36px; padding: 6px 8px; }
   .term-plain-hint-copy { width: 36px; height: 36px; }
 }
+@media (max-height: 540px) {
+  .term-plain-hint {
+    max-height: min(30dvh, calc(var(--vv-h, 100dvh) * 0.3));
+  }
+}
+:where(html.kb-open) .term-plain-hint {
+  max-height: min(30dvh, calc(var(--vv-h, 100dvh) * 0.3));
+}
 @media (pointer: coarse) {
   .term-plain-hint-close { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
   .term-plain-hint-toggle { min-height: 36px; padding: 6px 10px; }
@@ -317,6 +336,7 @@ html.term-mode body { position: fixed; inset: 0; }
 
 /* Terminal */
 .term-body { flex: 1; min-height: 0; position: relative; }
+.term-root:has(.term-plain-hint) .term-body { min-height: min(140px, 32dvh); }
 .term-host-el {
   position: absolute; inset: 0;
   padding: 8px max(10px, env(safe-area-inset-right, 0px)) 6px max(10px, env(safe-area-inset-left, 0px));

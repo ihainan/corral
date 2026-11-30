@@ -257,3 +257,36 @@ func TestStartAccountsTerminalInSessionLedger(t *testing.T) {
 		}
 	}
 }
+
+// muxProbe strips per-session markers cleanly even when split across 1-byte
+// reads and surrounded by MOTD / notice output.
+func TestMuxProbeStripsSplitMarkers(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		marker   string
+		wantFB   bool
+	}{
+		{name: "fallback", marker: "\x1b]777;corral-fallback;deadbeef01234567\x07", wantFB: true},
+		{name: "mux_ok", marker: "\x1b]777;corral-mux-ok;deadbeef01234567\x07", wantFB: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newMuxProbe("deadbeef01234567")
+			input := "MOTD line\r\n" + tc.marker + "[corral] body\r\n"
+			var got []byte
+			for i := 0; i < len(input); i++ {
+				got = append(got, p.filter([]byte{input[i]})...)
+			}
+			if string(got) != "MOTD line\r\n[corral] body\r\n" {
+				t.Fatalf("filtered = %q, want %q", string(got), "MOTD line\r\n[corral] body\r\n")
+			}
+			select {
+			case fb := <-p.ch:
+				if fb != tc.wantFB {
+					t.Fatalf("fellBack = %v, want %v", fb, tc.wantFB)
+				}
+			default:
+				t.Fatal("marker was not signaled")
+			}
+		})
+	}
+}

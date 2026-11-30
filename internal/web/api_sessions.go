@@ -265,89 +265,81 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 		opts.Persistence, opts.TmuxSession = store.PersistTmux, choice.Name
 	case openTmuxNew:
 		// Named after all the sessions there are: a name taken would attach
-		// to that session instead of starting a new one.
+		// to that session instead of starting a new one. Do not downgrade
+		// based on this non-PTY aux probe: the PTY itself decides whether
+		// tmux runs or falls back to a plain shell.
 		lctx, lcancel := context.WithTimeout(ctx, probeTimeout)
-		state, taken, err := probeTmux(lctx, client)
+		_, taken, err := tmuxSessions(lctx, client)
 		lcancel()
 		if err != nil {
 			client.Close()
 			writeError(w, http.StatusBadGateway, "tmux_list_failed", "could not list the tmux sessions on the host; try again")
 			return
 		}
-		if state == tmuxProbeMissing {
-			opts.Persistence = store.PersistNone
-			opts.NoMux = true
-			opts.FallbackNotice = term.TmuxFallbackNotice
-		} else {
-			for _, rs := range s.terms.Running(u.ID, h.ID) {
-				if rs.HostConfig == cfg && rs.Persistence == store.PersistTmux {
-					taken = append(taken, tmuxSession{Name: rs.CurrentTmuxSession()})
-				}
+		for _, rs := range s.terms.Running(u.ID, h.ID) {
+			if rs.HostConfig == cfg && rs.Persistence == store.PersistTmux {
+				taken = append(taken, tmuxSession{Name: rs.CurrentTmuxSession()})
 			}
-			name := choice.Name
-			if name != "" {
-				for _, t := range taken {
-					if t.Name == name {
-						extra := map[string]any{}
-						if tok := keepForRetry(); tok != "" {
-							extra["pending"] = tok
-						}
-						writeErrorExtra(w, http.StatusConflict, "session_name_taken", "a tmux session with that name already exists", extra)
-						return
-					}
-				}
-			} else {
-				name = newTmuxName(u.Username, taken)
-			}
-			// (Started as new: one of that name made meanwhile is not attached.)
-			opts.Persistence, opts.TmuxSession, opts.TmuxNew = store.PersistTmux, name, true
 		}
+		name := choice.Name
+		if name != "" {
+			for _, t := range taken {
+				if t.Name == name {
+					extra := map[string]any{}
+					if tok := keepForRetry(); tok != "" {
+						extra["pending"] = tok
+					}
+					writeErrorExtra(w, http.StatusConflict, "session_name_taken", "a tmux session with that name already exists", extra)
+					return
+				}
+			}
+		} else {
+			name = newTmuxName(u.Username, taken)
+		}
+		// (Started as new: one of that name made meanwhile is not attached.)
+		opts.Persistence, opts.TmuxSession, opts.TmuxNew = store.PersistTmux, name, true
 	case openHerdr:
 		opts.Persistence, opts.HerdrSession = store.PersistHerdr, choice.Name
 		if dn, err := s.store.SessionDisplayName(ctx, u.ID, h.ID, cfg, store.PersistHerdr, herdrDisplayKey(choice.Name)); err == nil {
 			opts.DisplayName = dn
 		}
 	case openHerdrNew:
-		// Named after all its sessions, as for tmux. Without herdr on the
-		// host, fall back to a plain shell and record it accurately.
+		// Named after all its sessions, as for tmux. Do not downgrade based on
+		// the non-PTY aux probe: the PTY itself decides whether herdr runs or
+		// falls back to a plain shell.
 		lctx, lcancel := context.WithTimeout(ctx, probeTimeout)
 		taken, err := herdr.Discover(lctx, client)
 		lcancel()
-		if errors.Is(err, herdr.ErrNotInstalled) {
-			opts.Persistence = store.PersistNone
-			opts.NoMux = true
-			opts.FallbackNotice = term.HerdrFallbackNotice
-		} else if err != nil {
+		if err != nil && !errors.Is(err, herdr.ErrNotInstalled) {
 			client.Close()
 			writeError(w, http.StatusBadGateway, "herdr_list_failed", "could not list the herdr sessions on the host; try again")
 			return
-		} else {
-			// Also the names of this host's terminals here: one just started may
-			// not be in herdr's list yet.
-			for _, rs := range s.terms.Running(u.ID, h.ID) {
-				if rs.HostConfig == cfg && rs.Persistence == store.PersistHerdr {
-					taken = append(taken, herdr.SessionInfo{Name: rs.Info().MuxSession})
-				}
+		}
+		// Also the names of this host's terminals here: one just started may
+		// not be in herdr's list yet.
+		for _, rs := range s.terms.Running(u.ID, h.ID) {
+			if rs.HostConfig == cfg && rs.Persistence == store.PersistHerdr {
+				taken = append(taken, herdr.SessionInfo{Name: rs.Info().MuxSession})
 			}
-			name := choice.Name
-			if name != "" {
-				for _, t := range taken {
-					if sameMux(openHerdr, t.Name, name) {
-						extra := map[string]any{}
-						if tok := keepForRetry(); tok != "" {
-							extra["pending"] = tok
-						}
-						writeErrorExtra(w, http.StatusConflict, "session_name_taken", "a herdr session with that name already exists", extra)
-						return
+		}
+		name := choice.Name
+		if name != "" {
+			for _, t := range taken {
+				if sameMux(openHerdr, t.Name, name) {
+					extra := map[string]any{}
+					if tok := keepForRetry(); tok != "" {
+						extra["pending"] = tok
 					}
+					writeErrorExtra(w, http.StatusConflict, "session_name_taken", "a herdr session with that name already exists", extra)
+					return
 				}
-			} else {
-				name = newHerdrName(u.Username, taken)
 			}
-			opts.Persistence, opts.HerdrSession = store.PersistHerdr, name
-			if dn, err := s.store.SessionDisplayName(ctx, u.ID, h.ID, cfg, store.PersistHerdr, herdrDisplayKey(name)); err == nil {
-				opts.DisplayName = dn
-			}
+		} else {
+			name = newHerdrName(u.Username, taken)
+		}
+		opts.Persistence, opts.HerdrSession = store.PersistHerdr, name
+		if dn, err := s.store.SessionDisplayName(ctx, u.ID, h.ID, cfg, store.PersistHerdr, herdrDisplayKey(name)); err == nil {
+			opts.DisplayName = dn
 		}
 	}
 	// A terminal slot is taken only to start one (choosing needs none).
@@ -419,10 +411,7 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 		go s.watchHerdr(sess, h)
 	}
 	if sess.Persistence == store.PersistTmux {
-		if s.bindTmuxSessionIDOnAttach(ctx, sess) {
-			sess.MarkPlainFallback()
-			_ = s.store.DeleteTab(ctx, u.ID, sess.ID)
-		}
+		s.bindTmuxSessionIDOnAttach(ctx, sess)
 	}
 	{
 		fp := ""
@@ -617,16 +606,16 @@ func (s *Server) apiCloseSession(w http.ResponseWriter, r *http.Request) {
 // (e.g. "$7") right after attaching or creating a tmux session so subsequent
 // end/rename operations always verify against the original session even if no
 // inspect/env call happened first. Failures are logged and never fail attach.
-func (s *Server) bindTmuxSessionIDOnAttach(ctx context.Context, sess *term.Session) (noTmux bool) {
+func (s *Server) bindTmuxSessionIDOnAttach(ctx context.Context, sess *term.Session) {
 	if sess == nil || sess.Persistence != store.PersistTmux || sess.State() != term.StateRunning || sess.Client() == nil {
-		return false
+		return
 	}
 	if sess.CurrentTmuxSessionID() != "" {
-		return false
+		return
 	}
 	name := sess.CurrentTmuxSession()
 	if !tmuxNameRE.MatchString(name) {
-		return false
+		return
 	}
 	// Retry briefly if a newly spawned tmux session is still registering.
 	backoffs := [...]time.Duration{0, 150 * time.Millisecond, 300 * time.Millisecond}
@@ -635,10 +624,10 @@ func (s *Server) bindTmuxSessionIDOnAttach(ctx context.Context, sess *term.Sessi
 			select {
 			case <-time.After(wait):
 			case <-ctx.Done():
-				return false
+				return
 			}
 			if sess.State() != term.StateRunning || sess.Client() == nil || sess.CurrentTmuxSessionID() != "" {
-				return false
+				return
 			}
 		}
 		rctx, rcancel := context.WithTimeout(ctx, 3*time.Second)
@@ -648,21 +637,23 @@ func (s *Server) bindTmuxSessionIDOnAttach(ctx context.Context, sess *term.Sessi
 			var xe *sshx.ExitError
 			out := strings.TrimSpace(string(res.Out))
 			if (errors.As(err, &xe) && xe.Status == 13) || out == "no_tmux" {
-				return true
+				// Non-PTY aux probe could not see tmux (e.g. PATH only set under SSH_TTY).
+				// Never downgrade the session or delete its open_tab based on an aux probe.
+				s.log.Debug("tmux attach: aux probe did not see tmux on PATH", "session", sess.ID, "name", name)
+				return
 			}
 			if attempt+1 < len(backoffs) && errors.As(err, &xe) && (xe.Status == 11 || out == "missing") {
 				continue
 			}
 			s.log.Debug("tmux attach: could not resolve session_id", "session", sess.ID, "name", name, "err", err)
-			return false
+			return
 		}
 		resolved := strings.TrimSpace(string(res.Out))
 		if tmuxSessionIDRE.MatchString(resolved) {
 			sess.SetTmuxSessionID(resolved)
 		}
-		return false
+		return
 	}
-	return false
 }
 
 // tmuxVerifySessionCommand performs a read-only check on the host verifying

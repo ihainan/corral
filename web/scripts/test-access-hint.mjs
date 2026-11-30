@@ -10,11 +10,14 @@ const { outputText } = ts.transpileModule(logicSrc, {
 })
 const {
   ASK_AUTH_MISSING_KEYS,
+  CREDENTIAL_NAME_MAX,
   PLAIN_HINT_STORAGE_KEY,
   agentsEmptyMessageKey,
   canCreateAgentInSessions,
   classifyAgentsEmptyState,
+  clearPlainHintMemory,
   dismissPlainHintHost,
+  generatedKeyName,
   isPlainHintDismissed,
   readDismissedPlainHosts,
   shouldShowPlainHint,
@@ -30,6 +33,7 @@ function memoryStore(initial = {}) {
 
 // 1. Plain terminal top hint banner visibility and per-host dismissal memory.
 {
+  clearPlainHintMemory()
   const store = memoryStore()
   const plainNoMux = { host_id: 7, persistence: 'none', no_mux: true }
   const plainChosen = { host_id: 7, persistence: 'none' }
@@ -55,9 +59,33 @@ function memoryStore(initial = {}) {
   assert.deepEqual(readDismissedPlainHosts(store), [7])
 
   // Corrupted storage degrades gracefully.
+  clearPlainHintMemory()
   const bad = memoryStore({ [PLAIN_HINT_STORAGE_KEY]: '{not-json' })
   assert.deepEqual(readDismissedPlainHosts(bad), [])
   assert.equal(shouldShowPlainHint(plainNoMux, {}, bad), true)
+}
+
+// 1b. Storage unavailable / throwing (private mode or QuotaExceededError):
+// dismissal stays active in memory for the current page session.
+{
+  clearPlainHintMemory()
+  const failingStore = {
+    get: () => {
+      throw new Error('SecurityError: storage disabled')
+    },
+    set: () => {
+      throw new Error('QuotaExceededError: storage full')
+    },
+  }
+  const plain7 = { host_id: 7, persistence: 'none', no_mux: true }
+  const plain9 = { host_id: 9, persistence: 'none', no_mux: true }
+  assert.equal(shouldShowPlainHint(plain7, {}, failingStore), true)
+  assert.doesNotThrow(() => dismissPlainHintHost(7, failingStore))
+  assert.equal(isPlainHintDismissed(7, failingStore), true)
+  assert.equal(shouldShowPlainHint(plain7, {}, failingStore), false)
+  assert.equal(shouldShowPlainHint(plain9, {}, failingStore), true)
+  assert.deepEqual(readDismissedPlainHosts(failingStore), [7])
+  clearPlainHintMemory()
 }
 
 // 2. Agents page empty-state classification and new-agent eligibility (tmux + herdr).
@@ -81,7 +109,34 @@ function memoryStore(initial = {}) {
   assert.equal(canCreateAgentInSessions([{ persistence: 'none' }, { persistence: 'tmux' }]), true)
 }
 
-// 3. Parse i18n.ts zh & en dictionaries and verify copy completeness.
+// 3. Generated SSH key name truncation respects the 64-character server limit.
+{
+  assert.equal(generatedKeyName(''), 'corral key')
+  assert.equal(generatedKeyName('   '), 'corral key')
+  assert.equal(generatedKeyName('devbox'), 'devbox key')
+
+  const ascii60 = 'a'.repeat(60)
+  assert.equal(generatedKeyName(ascii60), ascii60 + ' key')
+  assert.equal([...generatedKeyName(ascii60)].length, CREDENTIAL_NAME_MAX)
+
+  const ascii64 = 'b'.repeat(64)
+  const cutAscii = generatedKeyName(ascii64)
+  assert.equal([...cutAscii].length, CREDENTIAL_NAME_MAX)
+  assert.equal(cutAscii, 'b'.repeat(60) + ' key')
+
+  const cjk64 = '主'.repeat(64)
+  const cutCjk = generatedKeyName(cjk64)
+  assert.equal([...cutCjk].length, CREDENTIAL_NAME_MAX)
+  assert.equal(cutCjk, '主'.repeat(60) + ' key')
+
+  // Surrogate-pair emoji must be truncated by Unicode code points, never split in half.
+  const emoji64 = '🚀'.repeat(64)
+  const cutEmoji = generatedKeyName(emoji64)
+  assert.equal([...cutEmoji].length, CREDENTIAL_NAME_MAX)
+  assert.equal(cutEmoji, '🚀'.repeat(60) + ' key')
+}
+
+// 4. Parse i18n.ts zh & en dictionaries and verify copy completeness.
 {
   const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
   const zhStart = i18nSrc.indexOf('const zh = {')
@@ -156,10 +211,14 @@ function memoryStore(initial = {}) {
   }
 }
 
-// 4. Plain-terminal close button has >= 44x44 touch target on phone / coarse pointers.
+// 5. Plain-terminal banner CSS constraints: 44x44 close touch target, dvh height
+// cap with internal scroll, and minimum terminal body height.
 {
   const css = readFileSync(fileURLToPath(new URL('../src/styles/terminal.css', import.meta.url)), 'utf8')
   assert.match(css, /\.term-plain-hint-close\s*\{\s*width:\s*44px;\s*height:\s*44px;\s*min-width:\s*44px;\s*min-height:\s*44px;\s*\}/)
+  assert.match(css, /\.term-plain-hint\s*\{[^}]*max-height:\s*min\(35dvh,/)
+  assert.match(css, /\.term-plain-hint-detail\s*\{[^}]*overflow-y:\s*auto;/)
+  assert.match(css, /\.term-root:has\(\.term-plain-hint\)\s+\.term-body\s*\{[^}]*min-height:/)
 }
 
 console.log('access-hint: all tests passed')

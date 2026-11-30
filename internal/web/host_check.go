@@ -434,6 +434,18 @@ func (s *Server) switchHostToKey(w http.ResponseWriter, r *http.Request, u *stor
 			}
 			return
 		}
+		// Re-confirm inside the host gate that the target key credential still exists
+		// (UpdateHost also enforces this atomically in SQLite).
+		if b.CredentialID == nil {
+			errResp = true
+			writeErrorExtra(gw, http.StatusUnprocessableEntity, "invalid_field", "choose a key", map[string]string{"field": "credential_id"})
+			return
+		}
+		if cred, cerr := s.store.Credential(r.Context(), u.ID, *b.CredentialID); cerr != nil || cred.Kind != store.CredPrivateKey {
+			errResp = true
+			writeErrorExtra(gw, http.StatusUnprocessableEntity, "invalid_field", "choose one of your keys", map[string]string{"field": "credential_id"})
+			return
+		}
 		endpointChanged := h.Address != b.Address || h.Port != b.Port || !sameID(h.JumpHostID, b.JumpHostID)
 		usernameChanged := h.Username != b.Username
 		connChanged := endpointChanged || usernameChanged || h.Auth != store.AuthKey || !sameID(h.CredentialID, b.CredentialID)
@@ -453,6 +465,8 @@ func (s *Server) switchHostToKey(w http.ResponseWriter, r *http.Request, u *stor
 			switch {
 			case errors.Is(err, store.ErrNotFound):
 				writeHostChanged(gw)
+			case errors.Is(err, store.ErrCredentialMissing):
+				writeErrorExtra(gw, http.StatusUnprocessableEntity, "invalid_field", "choose one of your keys", map[string]string{"field": "credential_id"})
 			case errors.Is(err, store.ErrJumpConflict):
 				writeError(gw, http.StatusConflict, "jump_conflict", "the jump hosts were changed meanwhile; check and save again")
 			default:

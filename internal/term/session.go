@@ -6,6 +6,7 @@
 package term
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -214,6 +215,130 @@ type Session struct {
 	spill   func(*Session)        // the manager's overflow list, for when alertq is full
 	alert   *Alert                // waiting for the alert worker; later alerts merge into it
 	queued  bool                  // the session is in alertq
+	mux     *muxProbe             // startup mux-vs-fallback detector (non-AttachOnly tmux/herdr)
+}
+
+// muxProbe watches the PTY's initial output for the per-session random nonce
+// marker emitted by tmuxStartCommand / tmuxNewStartCommand / herdrStartCommand.
+// The marker is stripped before bytes reach the ring buffer, recorder or viewers.
+type muxProbe struct {
+	okMarker []byte
+	fbMarker []byte
+	hold     []byte
+	done     bool
+	ch       chan bool
+}
+
+func newMuxProbe(nonce string) *muxProbe {
+	if nonce == "" {
+		return nil
+	}
+	return &muxProbe{
+		okMarker: []byte("\x1b]777;corral-mux-ok;" + nonce + "\x07"),
+		fbMarker: []byte("\x1b]777;corral-fallback;" + nonce + "\x07"),
+		ch:       make(chan bool, 1),
+	}
+}
+
+// filter strips the per-session mux/fallback marker from p while startup
+// detection is active, holding back only a trailing partial prefix of a marker
+// across read boundaries. Called with Session.mu held.
+func (p *muxProbe) filter(in []byte) []byte {
+	if p == nil || p.done || len(in) == 0 {
+		return in
+	}
+	buf := in
+	if len(p.hold) > 0 {
+		buf = make([]byte, 0, len(p.hold)+len(in))
+		buf = append(buf, p.hold...)
+		buf = append(buf, in...)
+		p.hold = nil
+	}
+	if idx := bytes.Index(buf, p.fbMarker); idx >= 0 {
+		out := make([]byte, 0, len(buf)-len(p.fbMarker))
+		out = append(out, buf[:idx]...)
+		out = append(out, buf[idx+len(p.fbMarker):]...)
+		p.done = true
+		select {
+		case p.ch <- true:
+		default:
+		}
+		return out
+	}
+	if idx := bytes.Index(buf, p.okMarker); idx >= 0 {
+		out := make([]byte, 0, len(buf)-len(p.okMarker))
+		out = append(out, buf[:idx]...)
+		out = append(out, buf[idx+len(p.okMarker):]...)
+		p.done = true
+		select {
+		case p.ch <- false:
+		default:
+		}
+		return out
+	}
+	// Hold back a trailing partial match of either marker (always starts with ESC).
+	keep := 0
+	maxPre := max(len(p.okMarker), len(p.fbMarker)) - 1
+	start := max(0, len(buf)-maxPre)
+	for i := start; i < len(buf); i++ {
+		if buf[i] != 0x1b {
+			continue
+		}
+		tail := buf[i:]
+		if bytes.HasPrefix(p.okMarker, tail) || bytes.HasPrefix(p.fbMarker, tail) {
+			keep = len(tail)
+			break
+		}
+	}
+	if keep > 0 {
+		p.hold = append([]byte(nil), buf[len(buf)-keep:]...)
+		return buf[:len(buf)-keep]
+	}
+	return buf
+}
+
+// finishMuxProbe ends startup marker watching and flushes any held trailing
+// partial bytes into the session stream. Called with Session.mu held.
+func (s *Session) finishMuxProbeLocked() {
+	if s.mux == nil || s.mux.done {
+		return
+	}
+	s.mux.done = true
+	rem := s.mux.hold
+	s.mux.hold = nil
+	select {
+	case s.mux.ch <- false:
+	default:
+	}
+	if len(rem) > 0 {
+		s.writeOutputLocked(rem)
+	}
+}
+
+// writeOutputLocked records and fans out remote output bytes. Called with mu held.
+func (s *Session) writeOutputLocked(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	off := s.buf.end()
+	s.buf.write(p)
+	if s.rec != nil {
+		s.rec.Output(p)
+	}
+	s.scanTitle(p)
+	if s.onAlert != nil {
+		s.alerts.feed(p, s.noteAlert)
+		s.queueAlert()
+	}
+	for sub := range s.subs {
+		chunk := Chunk{Offset: off, Data: append([]byte(nil), p...)}
+		select {
+		case sub.C <- chunk:
+		default:
+			// Too slow to keep up: drop it; the browser reconnects from its offset.
+			s.removeSub(sub)
+		}
+	}
 }
 
 // noteAlert merges an alert into the one waiting; called with mu held. A
@@ -380,28 +505,17 @@ func (s *Session) pump(r io.Reader) {
 		n, err := r.Read(buf)
 		if n > 0 {
 			s.mu.Lock()
-			off := s.buf.end()
-			s.buf.write(buf[:n])
-			if s.rec != nil {
-				s.rec.Output(buf[:n])
+			data := buf[:n]
+			if s.mux != nil && !s.mux.done {
+				data = s.mux.filter(data)
 			}
-			s.scanTitle(buf[:n])
-			if s.onAlert != nil {
-				s.alerts.feed(buf[:n], s.noteAlert)
-				s.queueAlert()
-			}
-			for sub := range s.subs {
-				chunk := Chunk{Offset: off, Data: append([]byte(nil), buf[:n]...)}
-				select {
-				case sub.C <- chunk:
-				default:
-					// Too slow to keep up: drop it; the browser reconnects from its offset.
-					s.removeSub(sub)
-				}
-			}
+			s.writeOutputLocked(data)
 			s.mu.Unlock()
 		}
 		if err != nil {
+			s.mu.Lock()
+			s.finishMuxProbeLocked()
+			s.mu.Unlock()
 			return
 		}
 	}
@@ -901,16 +1015,5 @@ func (s *Session) CurrentDisplayName() string {
 func (s *Session) SetDisplayName(name string) {
 	s.mu.Lock()
 	s.DisplayName = name
-	s.mu.Unlock()
-}
-
-// MarkPlainFallback records that a requested multiplexer was missing on the
-// host and the session fell back to a plain shell.
-func (s *Session) MarkPlainFallback() {
-	s.mu.Lock()
-	s.Persistence = "none"
-	s.TmuxSession = ""
-	s.TmuxSessionID = ""
-	s.NoMux = true
 	s.mu.Unlock()
 }
