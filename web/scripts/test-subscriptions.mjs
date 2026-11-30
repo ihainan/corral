@@ -55,13 +55,11 @@ assert.deepEqual(subscriptionWindowState({ used: 97, resets_at: now + 3600 }, no
 assert.deepEqual(subscriptionWindowState({ used: 97, resets_at: now + 3600 }, now, true), { usedPct: 97, expired: false, tone: 'stale' })
 assert.deepEqual(subscriptionWindowState({ used: 90, resets_at: now - 10 }, now, false), { usedPct: 90, expired: true, tone: 'stale' })
 
-// Provider display & icons.
+// Provider display & icons (Antigravity quota is no longer collected).
 assert.equal(providerDisplayName('claude'), 'Claude Code')
 assert.equal(providerDisplayName('codex'), 'Codex')
-assert.equal(providerDisplayName('agy'), 'Antigravity')
 assert.equal(providerDisplayName('devin'), 'Devin')
 assert.equal(providerDisplayName('opencode'), 'OpenCode')
-assert.equal(providerIconProgram('agy'), 'antigravity')
 assert.equal(providerIconProgram('devin'), 'devin')
 assert.equal(providerIconProgram('opencode'), 'opencode')
 

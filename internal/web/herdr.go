@@ -1050,12 +1050,10 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 			rounds.number(&sum, false)
 			titles.track(&sum)
 			agyTitles.track(&sum)
-			hasAgy, hasDevin, hasOpenCode := false, false, false
+			hasDevin, hasOpenCode := false, false
 			for _, w := range sum.Workspaces {
 				for _, a := range w.Agents {
-					if isAgyAgent(a.Agent) {
-						hasAgy = true
-					} else if isDevinAgent(a.Agent) {
+					if isDevinAgent(a.Agent) {
 						hasDevin = true
 					} else if isOpenCodeAgent(a.Agent) {
 						hasOpenCode = true
@@ -1064,9 +1062,6 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 					bg.consider(a.PaneID, a.Agent, a.Status, sid, a.Round)
 					cmds.consider(a.PaneID, a.Agent, a.Status, s.cmdSession(sess, a.PaneID, a.Agent, a.Title, sid))
 				}
-			}
-			if hasAgy {
-				s.warmAgyQuota(sess)
 			}
 			if hasDevin {
 				s.readDevinQuotaPassive(sess)

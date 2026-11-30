@@ -2369,6 +2369,41 @@ func (c *convoStates) claudeVersions(sessIDs map[string]bool) []string {
 	return versions
 }
 
+// claudePID returns the foreground Claude Code process PID currently bound to
+// terminal session termID (preferring the conversation matching convoSID when
+// given), or 0 if none is known. Used to honor the session's
+// CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC environment variable.
+func (c *convoStates) claudePID(termID, convoSID string) int64 {
+	if termID == "" {
+		return 0
+	}
+	prefix := termID + "\x00"
+	c.mu.Lock()
+	var states []*convoState
+	for k, st := range c.m {
+		if strings.HasPrefix(k, prefix) && !st.idle() {
+			states = append(states, st)
+		}
+	}
+	c.mu.Unlock()
+	var fallback int64
+	for _, st := range states {
+		st.mu.Lock()
+		if st.agent == "claude" && st.bind != nil && st.bind.PID > 0 {
+			if convoSID != "" && (st.bind.Session == convoSID || st.sid == convoSID) {
+				pid := st.bind.PID
+				st.mu.Unlock()
+				return pid
+			}
+			if fallback == 0 {
+				fallback = st.bind.PID
+			}
+		}
+		st.mu.Unlock()
+	}
+	return fallback
+}
+
 func (st *convoState) idle() bool {
 	return time.Since(time.Unix(0, st.used.Load())) > convoIdle
 }
@@ -2683,7 +2718,6 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 		switch st.agent {
 		case "agy":
 			noteAgyModelFront(fk, time.Now())
-			s.warmAgyModels(sess)
 		case "codex":
 			noteCodexModelFront(fk, codexModelFront{hostID: sess.HostID, via: st.bind.Via, auth: st.bind.Auth, at: time.Now()})
 		}

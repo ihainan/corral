@@ -1,12 +1,10 @@
 package web
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
 	"strconv"
@@ -60,12 +58,6 @@ type quotaCredits struct {
 	ResetsAt int64   `json:"resets_at,omitempty"` // unix seconds
 }
 
-type quotaGroup struct {
-	Name     string       `json:"name"`
-	FiveHour *quotaWindow `json:"five_hour,omitempty"`
-	Weekly   *quotaWindow `json:"weekly,omitempty"`
-}
-
 type quotaInfo struct {
 	Known        bool               `json:"known"`
 	UpdatedAt    int64              `json:"updated_at,omitempty"` // unix seconds
@@ -75,7 +67,6 @@ type quotaInfo struct {
 	Weekly       *quotaWindow       `json:"weekly,omitempty"`
 	Monthly      *quotaWindow       `json:"monthly,omitempty"`
 	WeeklyScoped []quotaScopedLimit `json:"weekly_scoped,omitempty"` // per-model weekly limits (Claude)
-	Groups       []quotaGroup       `json:"groups,omitempty"`        // per-model-group quota (agy)
 	Credits      *quotaCredits      `json:"credits,omitempty"`       // credits/ACU/spend allowance (Devin)
 }
 
@@ -281,22 +272,31 @@ func (q *quotaRuns) due(key string, now time.Time) bool {
 
 // quotaRefreshCommand has Claude Code answer its own /usage, as in its terminal,
 // which keeps what it fetched in its config. Nothing else of it is used: no tools,
-// servers, settings or session; nothing of what it prints is read. The limit is
-// kept on the host too (a file's time, ~/.cache/corral): a gateway restarted, or the
-// same account reached by another saved host or user of Corral, does not go round
-// it. Fixed script.
-func quotaRefreshCommand() string {
+// servers, settings or session; nothing of what it prints is read. If the user's
+// Claude Code session (identified by pid > 0 via /proc/<pid>/environ) or shell
+// environment has CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC enabled, the refresh
+// is skipped so existing cached quota is kept without overriding the user's
+// preference. The limit is kept on the host too (a file's time, ~/.cache/corral).
+// Fixed script; only the numeric pid is passed as $1.
+func quotaRefreshCommand(pid int64) string {
+	if pid < 0 {
+		pid = 0
+	}
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 command -v claude >/dev/null 2>&1 || exit 127
+if [ "$1" -gt 0 ] 2>/dev/null && [ -r "/proc/$1/environ" ]; then
+  _ne=$(tr '\0\n' '\n\001' <"/proc/$1/environ" 2>/dev/null | sed -n 's/^CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=//p' | head -1)
+  case "$_ne" in ''|0|false|FALSE) ;; *) exit 0;; esac
+fi
+case "${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-}" in ''|0|false|FALSE) ;; *) exit 0;; esac
 cd "$HOME" || exit 1
 mkdir -p .cache/corral 2>/dev/null
 s=.cache/corral/usage-asked
 [ -n "$(find "$s" -mmin -` + strconv.Itoa(int(quotaEvery/time.Minute)) + ` 2>/dev/null)" ] && exit 0
 touch "$s" 2>/dev/null
-unset CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
 n=; command -v nice >/dev/null 2>&1 && n=nice
 DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 exec $n claude -p /usage --output-format json --tools "" --strict-mcp-config --setting-sources "" --no-session-persistence </dev/null >/dev/null 2>&1`
-	return "sh -c " + sshx.QuoteShell(script)
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + strconv.FormatInt(pid, 10)
 }
 
 // quotaReadCommand prints, of Claude Code's config (a plain file, not a link), only
@@ -533,344 +533,7 @@ func (s *Server) fetchClaudeAuthInfo(ctx context.Context, sess *term.Session) (s
 	return plan, email, nil
 }
 
-const (
-	agyQuotaFresh       = 3 * time.Minute  // served directly without triggering background refresh
-	agyQuotaStaleMax    = 60 * time.Minute // served immediately while refreshing asynchronously
-	agyQuotaPollEvery   = 5 * time.Minute  // periodic background refresh while agy panes are active
-	agyQuotaActiveTTL   = 20 * time.Minute // stop background loop once no agy pane/viewer is active
-	agyQuotaFetchLimit  = 25 * time.Second
-	agyQuotaFailBackoff = 90 * time.Second
-)
-
-type agyQuotaEntry struct {
-	q  quotaInfo
-	at time.Time
-}
-
-type agyQuotaFlight struct {
-	done chan struct{}
-	q    quotaInfo
-	err  error
-}
-
-type agyQuotaHost struct {
-	sess   *term.Session
-	seenAt time.Time
-	failed time.Time
-	loopOn bool
-}
-
-// agyQuotaPoller caches Antigravity/Gemini subscription quota per (owner, host),
-// pre-warms it in the background whenever an agy session is active, refreshes
-// periodically, and serves stale-while-revalidate so opening the quota popover
-// is instant instead of blocking 3-8s on `agy -p /usage`.
-type agyQuotaPoller struct {
-	mu     sync.Mutex
-	cache  map[string]agyQuotaEntry
-	flight map[string]*agyQuotaFlight
-	hosts  map[string]*agyQuotaHost
-	nowFn  func() time.Time
-}
-
-func (p *agyQuotaPoller) now() time.Time {
-	if p.nowFn != nil {
-		return p.nowFn()
-	}
-	return time.Now()
-}
-
-func (p *agyQuotaPoller) getCached(key string) (agyQuotaEntry, bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	ent, ok := p.cache[key]
-	return ent, ok
-}
-
-func (p *agyQuotaPoller) putCached(key string, q quotaInfo, at time.Time) {
-	if !q.Known {
-		return
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.cache == nil {
-		p.cache = map[string]agyQuotaEntry{}
-	}
-	p.cache[key] = agyQuotaEntry{q: q, at: at}
-}
-
-// startFetch ensures at most one in-flight fetch per key (singleflight) and
-// returns the flight handle.
-func (p *agyQuotaPoller) startFetch(key string, fetch func(context.Context) (quotaInfo, error)) (*agyQuotaFlight, bool) {
-	p.mu.Lock()
-	if p.flight == nil {
-		p.flight = map[string]*agyQuotaFlight{}
-	}
-	if fl, ok := p.flight[key]; ok {
-		p.mu.Unlock()
-		return fl, false
-	}
-	fl := &agyQuotaFlight{done: make(chan struct{})}
-	p.flight[key] = fl
-	p.mu.Unlock()
-
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), agyQuotaFetchLimit)
-		q, err := fetch(ctx)
-		cancel()
-		now := p.now()
-		p.mu.Lock()
-		if err == nil && q.Known {
-			if p.cache == nil {
-				p.cache = map[string]agyQuotaEntry{}
-			}
-			p.cache[key] = agyQuotaEntry{q: q, at: now}
-			if h := p.hosts[key]; h != nil {
-				h.failed = time.Time{}
-			}
-		} else if h := p.hosts[key]; h != nil {
-			h.failed = now
-		}
-		delete(p.flight, key)
-		fl.q, fl.err = q, err
-		close(fl.done)
-		p.mu.Unlock()
-	}()
-	return fl, true
-}
-
-// getOrRefresh returns cached quota immediately when available (triggering an
-// async background refresh if stale), or joins/starts a singleflight fetch on
-// cold miss.
-func (p *agyQuotaPoller) getOrRefresh(ctx context.Context, key string, fetch func(context.Context) (quotaInfo, error)) (quotaInfo, error) {
-	now := p.now()
-	if ent, ok := p.getCached(key); ok && now.Sub(ent.at) < agyQuotaStaleMax {
-		if now.Sub(ent.at) >= agyQuotaFresh {
-			p.startFetch(key, fetch)
-		}
-		return ent.q, nil
-	}
-	fl, _ := p.startFetch(key, fetch)
-	select {
-	case <-fl.done:
-		return fl.q, fl.err
-	case <-ctx.Done():
-		return quotaInfo{}, ctx.Err()
-	}
-}
-
-// warm registers an active session hosting agy, triggers an immediate
-// background pre-warm if the cache is missing/stale, and keeps a lightweight
-// periodic refresher running while the session stays active.
-func (p *agyQuotaPoller) warm(key string, sess *term.Session, fetch func(context.Context, *term.Session) (quotaInfo, error)) {
-	if sess == nil || sess.State() != term.StateRunning {
-		return
-	}
-	now := p.now()
-	p.mu.Lock()
-	if p.hosts == nil {
-		p.hosts = map[string]*agyQuotaHost{}
-	}
-	h := p.hosts[key]
-	if h == nil {
-		h = &agyQuotaHost{}
-		p.hosts[key] = h
-	}
-	h.sess = sess
-	h.seenAt = now
-	ent, hasCache := p.cache[key]
-	needNow := (!hasCache || now.Sub(ent.at) >= agyQuotaFresh) && (h.failed.IsZero() || now.Sub(h.failed) >= agyQuotaFailBackoff)
-	startLoop := !h.loopOn
-	if startLoop {
-		h.loopOn = true
-	}
-	p.mu.Unlock()
-
-	if needNow {
-		p.startFetch(key, func(ctx context.Context) (quotaInfo, error) {
-			return fetch(ctx, sess)
-		})
-	}
-	if !startLoop {
-		return
-	}
-	go func() {
-		ticker := time.NewTicker(agyQuotaPollEvery)
-		defer ticker.Stop()
-		for range ticker.C {
-			now := p.now()
-			p.mu.Lock()
-			h := p.hosts[key]
-			if h == nil || h.sess == nil || h.sess.State() != term.StateRunning || now.Sub(h.seenAt) > agyQuotaActiveTTL {
-				if h != nil {
-					h.loopOn = false
-					delete(p.hosts, key)
-				}
-				p.mu.Unlock()
-				return
-			}
-			curSess := h.sess
-			ent, hasCache := p.cache[key]
-			due := !hasCache || now.Sub(ent.at) >= agyQuotaFresh
-			p.mu.Unlock()
-			if due {
-				p.startFetch(key, func(ctx context.Context) (quotaInfo, error) {
-					return fetch(ctx, curSess)
-				})
-			}
-		}
-	}()
-}
-
-// errAgyQuotaOff: Corral no longer runs agy in print mode (agy -p) at all.
-// Antigravity supports outside clients only through ACP, and unattended
-// headless agy runs have been reported to get Google accounts flagged
-// (Orca removed the same reader for this reason, 289e3c029e). The quota is
-// shown as unknown instead.
-var errAgyQuotaOff = errors.New("antigravity quota reading is turned off")
-
-func (s *Server) fetchAgyQuota(ctx context.Context, sess *term.Session) (quotaInfo, error) {
-	return quotaInfo{}, errAgyQuotaOff
-}
-
-// fetchAgyQuotaHost is the former reader, kept unused until it is removed
-// together with its poller and callers.
-func (s *Server) fetchAgyQuotaHost(ctx context.Context, sess *term.Session) (quotaInfo, error) {
-	if sess == nil || sess.State() != term.StateRunning {
-		return quotaInfo{}, errors.New("session not running")
-	}
-	res, err := sshx.Exec(ctx, sess.Client(), agyQuotaCommand(), quotaReadMax, sshx.ExecOptions{})
-	if err != nil {
-		return quotaInfo{}, err
-	}
-	q, ok := quotaOfAgyUsage(res.Out, time.Now())
-	if !ok {
-		return quotaInfo{}, errors.New("quota parse failed")
-	}
-	if q.Known {
-		s.recordSubscriptionSnapshot(sess.OwnerID, "agy", fmt.Sprintf("host:%d", sess.HostID), "", sess.HostID, sess.HostName, q)
-	}
-	return q, nil
-}
-
-// warmAgyQuota pre-warms and periodically refreshes Antigravity/Gemini quota
-// for the host of sess whenever active agy panes are detected.
-func (s *Server) warmAgyQuota(sess *term.Session) {
-	// agy -p is no longer run (see errAgyQuotaOff): nothing to warm.
-}
-
-// agyQuotaCommand runs `agy -p /usage --output-format json` followed by
-// `agy -p /credits --output-format json`, both official read-only print-mode
-// slash commands that print quota buckets and plan_name as JSON without
-// starting a turn or spending any tokens. A `/credits` failure is ignored so
-// quota display never degrades on older builds or API-key setups. Fixed script.
-func agyQuotaCommand() string {
-	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-command -v agy >/dev/null 2>&1 || exit 127
-agy -p /usage --output-format json </dev/null 2>/dev/null || exit $?
-printf '\n'
-agy -p /credits --output-format json </dev/null 2>/dev/null || true`
-	return "sh -c " + sshx.QuoteShell(script)
-}
-
-// quotaOfAgyUsage parses the JSON output of `agy -p /usage --output-format json`
-// (and optional trailing `agy -p /credits --output-format json` for plan_name).
-func quotaOfAgyUsage(raw []byte, now time.Time) (quotaInfo, bool) {
-	type agyDoc struct {
-		Status  string `json:"status"`
-		Command *struct {
-			Name string `json:"name"`
-			Data *struct {
-				PlanName string `json:"plan_name"`
-				Groups   []struct {
-					Name    string `json:"name"`
-					Buckets []struct {
-						Window            string   `json:"window"`
-						RemainingFraction *float64 `json:"remaining_fraction"`
-						ResetTime         string   `json:"reset_time"`
-					} `json:"buckets"`
-				} `json:"groups"`
-			} `json:"data"`
-		} `json:"command"`
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	var q quotaInfo
-	var gotUsage bool
-	var usagePlan string
-	for {
-		var doc agyDoc
-		if err := dec.Decode(&doc); err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			// Trailing garbage after a valid /usage object (e.g. /credits warning)
-			// must not discard the quota we already parsed.
-			break
-		}
-		if doc.Command == nil || doc.Command.Data == nil {
-			continue
-		}
-		switch doc.Command.Name {
-		case "credits":
-			if p := cleanPlanName(doc.Command.Data.PlanName); p != "" {
-				q.Plan = p
-			}
-		case "usage", "":
-			gotUsage = true
-			if p := cleanPlanName(doc.Command.Data.PlanName); p != "" {
-				usagePlan = p
-			}
-			for _, g := range doc.Command.Data.Groups {
-				name := g.Name
-				if name == "" {
-					continue
-				}
-				var qg quotaGroup
-				qg.Name = name
-				for _, b := range g.Buckets {
-					if b.RemainingFraction == nil || math.IsNaN(*b.RemainingFraction) {
-						continue
-					}
-					rem := *b.RemainingFraction
-					if rem < 0 {
-						rem = 0
-					} else if rem > 1 {
-						rem = 1
-					}
-					used := math.Round((1-rem)*1000) / 10
-					var resetSec int64
-					if b.ResetTime != "" {
-						if at, err := time.Parse(time.RFC3339Nano, b.ResetTime); err == nil {
-							resetSec = at.Unix()
-						}
-					}
-					w := &quotaWindow{Used: used, ResetsAt: resetSec}
-					switch b.Window {
-					case "5h":
-						qg.FiveHour = w
-					case "weekly":
-						qg.Weekly = w
-					}
-				}
-				if qg.FiveHour != nil || qg.Weekly != nil {
-					q.Groups = append(q.Groups, qg)
-				}
-			}
-		}
-	}
-	if !gotUsage {
-		return quotaInfo{}, false
-	}
-	if q.Plan == "" {
-		q.Plan = usagePlan
-	}
-	if len(q.Groups) > 0 {
-		q.Known = true
-		q.UpdatedAt = now.Unix()
-	}
-	return q, true
-}
-
-// GET /api/sessions/{id}/conversation/quota?session=<session id>[&agent=agy]
+// GET /api/sessions/{id}/conversation/quota?session=<session id>
 // → quotaInfo ({"known": false} where the host has no such record).
 func (s *Server) apiConversationQuota(w http.ResponseWriter, r *http.Request) {
 	sess, ok := s.runningSession(w, r)
@@ -882,30 +545,12 @@ func (s *Server) apiConversationQuota(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", "a session id is required")
 		return
 	}
-	agent := r.URL.Query().Get("agent")
-	now := time.Now()
-	if agent == "agy" {
-		cacheKey := fmt.Sprintf("%d\x00%d", sess.OwnerID, sess.HostID)
-		s.warmAgyQuota(sess)
-		ctx, cancel := context.WithTimeout(r.Context(), agyQuotaFetchLimit)
-		defer cancel()
-		q, err := s.agyQuota.getOrRefresh(ctx, cacheKey, func(fctx context.Context) (quotaInfo, error) {
-			return s.fetchAgyQuota(fctx, sess)
-		})
-		if err != nil {
-			if errors.Is(err, context.Canceled) {
-				return
-			}
-			if errors.Is(err, errAgyQuotaOff) {
-				writeJSON(w, http.StatusOK, quotaInfo{})
-				return
-			}
-			writeError(w, http.StatusBadGateway, "no_quota", "Antigravity's quota could not be read")
-			return
-		}
-		writeJSON(w, http.StatusOK, q)
+	if r.URL.Query().Get("agent") == "agy" {
+		// Antigravity quota is not fetched (never runs agy -p).
+		writeJSON(w, http.StatusOK, quotaInfo{})
 		return
 	}
+	now := time.Now()
 	ctx, cancel := context.WithTimeout(r.Context(), quotaLimit)
 	defer cancel()
 	res, err := sshx.Exec(ctx, sess.Client(), quotaReadCommand(), quotaReadMax, sshx.ExecOptions{})
@@ -940,13 +585,14 @@ func (s *Server) apiConversationQuota(w http.ResponseWriter, r *http.Request) {
 	// Grown old, or none yet: asked for afresh, for the next look. (Not waited for.)
 	old := !q.Known || now.Unix()-q.UpdatedAt >= int64(quotaEvery/time.Second)
 	if signedIn && old && s.quotaRuns.due(fmt.Sprintf("%d\x00%d", sess.OwnerID, sess.HostID), now) {
+		claudePID := s.convos.claudePID(sess.ID, sid)
 		actx, acancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
 		s.audit(r.WithContext(actx), "convo.quota_refresh", sess.HostName, map[string]any{"session": sess.ID})
 		acancel()
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), quotaRunMax)
 			defer cancel()
-			_, _ = sshx.Exec(ctx, sess.Client(), quotaRefreshCommand(), 4<<10, sshx.ExecOptions{})
+			_, _ = sshx.Exec(ctx, sess.Client(), quotaRefreshCommand(claudePID), 4<<10, sshx.ExecOptions{})
 		}()
 	}
 	writeJSON(w, http.StatusOK, q)

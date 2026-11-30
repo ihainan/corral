@@ -55,6 +55,7 @@ export interface Host {
   updated_at: number
   last_connected_at: number
   version: number // changes with every saved edit; sent back with an edit
+  shared_account?: boolean // true when another Corral user binds the same host account
 }
 
 export interface KeyCred {

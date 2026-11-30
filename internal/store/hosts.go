@@ -257,6 +257,60 @@ func (s *Store) ForgetHostKey(ctx context.Context, ownerID, hostID int64) error 
 	return err
 }
 
+// HasSharedHostAccount reports whether any other Corral user on this gateway
+// binds the same remote host account (matching pinned host key fingerprint and
+// Linux username, or corrald_hosts binding). Used only to show a non-blocking
+// advisory notice on the host settings page without exposing other users' info.
+func (s *Store) HasSharedHostAccount(ctx context.Context, ownerID, hostID int64) (bool, error) {
+	var username, pinnedFP, boundFP, boundUser string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT h.username,
+		       COALESCE(k.fingerprint, ''),
+		       COALESCE(ch.bound_fingerprint, ''),
+		       COALESCE(ch.bound_username, '')
+		FROM hosts h
+		LEFT JOIN host_keys k ON k.host_id = h.id
+		LEFT JOIN corrald_hosts ch ON ch.host_id = h.id AND ch.state != 'off'
+		WHERE h.owner_id = ? AND h.id = ?`, ownerID, hostID).
+		Scan(&username, &pinnedFP, &boundFP, &boundUser)
+	if err != nil {
+		return false, notFound(err)
+	}
+	if boundFP != "" && boundUser != "" {
+		if peers, perr := s.CorraldPeersByBinding(ctx, boundFP, boundUser); perr == nil {
+			for _, p := range peers {
+				if p.OwnerID != ownerID {
+					return true, nil
+				}
+			}
+		}
+	}
+	fp := pinnedFP
+	if fp == "" {
+		fp = boundFP
+	}
+	user := username
+	if user == "" {
+		user = boundUser
+	}
+	if fp == "" || user == "" {
+		return false, nil
+	}
+	var other int
+	err = s.db.QueryRowContext(ctx, `
+		SELECT 1 FROM hosts h
+		JOIN host_keys k ON k.host_id = h.id
+		WHERE h.owner_id != ? AND k.fingerprint = ? AND h.username = ?
+		LIMIT 1`, ownerID, fp, user).Scan(&other)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // Credentials --------------------------------------------------------------
 
 const (

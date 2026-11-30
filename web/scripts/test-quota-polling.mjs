@@ -178,8 +178,13 @@ function makeHarness({ hidden = false, nowMs = 1_000_000 } = {}) {
 // 4. Context popover QuotaPart keeps original 680649a polling behavior, while Dock & SessionCard use passive mode.
 assert.match(
   convoSrc,
-  /function QuotaPart\(\{ sid, session, agent \}: \{ sid: string; session: string; agent\?: 'agy' \}\) \{[\s\S]*?useRedraw\(30000\)[\s\S]*?const timer = setInterval\(\(\) => look\(false\), QUOTA_EVERY\)/,
+  /function QuotaPart\(\{ sid, session \}: \{ sid: string; session: string \}\) \{[\s\S]*?useRedraw\(30000\)[\s\S]*?const timer = setInterval\(\(\) => look\(false\), QUOTA_EVERY\)/,
   'context popover QuotaPart must preserve original 1-min polling while open',
+)
+assert.doesNotMatch(
+  convoSrc,
+  /agent:\s*'agy'/,
+  'Antigravity must not be wired into conversation quota fetching',
 )
 assert.match(
   convoSrc,

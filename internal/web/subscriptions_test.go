@@ -69,7 +69,7 @@ func TestSubscriptionsOverviewReadOnlyDedupAndCooldown(t *testing.T) {
 		FiveHour:  &quotaWindow{Used: 33, ResetsAt: now + 3600},
 		Weekly:    &quotaWindow{Used: 48, ResetsAt: now + 86400},
 	})
-	// Record a Codex snapshot and an Agy snapshot.
+	// Record a Codex snapshot, an OpenCode snapshot, and a legacy Agy snapshot.
 	h.srv.recordSubscriptionSnapshot(aliceUser.ID, "codex", "host:101", "", 101, "gpu-1", quotaInfo{
 		Known:     true,
 		UpdatedAt: now - 3600,
@@ -77,16 +77,21 @@ func TestSubscriptionsOverviewReadOnlyDedupAndCooldown(t *testing.T) {
 		FiveHour:  &quotaWindow{Used: 15, ResetsAt: now + 7200},
 		Weekly:    &quotaWindow{Used: 62, ResetsAt: now + 172800},
 	})
-	h.srv.recordSubscriptionSnapshot(aliceUser.ID, "agy", "host:102", "", 102, "gpu-2", quotaInfo{
+	h.srv.recordSubscriptionSnapshot(aliceUser.ID, "opencode", "ws:oc1", "", 102, "gpu-2", quotaInfo{
 		Known:     true,
 		UpdatedAt: now - 2*86400, // stale (>1 day)
+		Plan:      "OpenCode Go",
+		FiveHour:  &quotaWindow{Used: 10, ResetsAt: now - 100},
+	})
+	// Legacy Agy row already sitting in SQLite must never be returned or refreshed.
+	h.srv.recordSubscriptionSnapshot(aliceUser.ID, "agy", "host:102", "", 102, "gpu-2", quotaInfo{
+		Known:     true,
+		UpdatedAt: now - 300,
 		Plan:      "Google AI Ultra",
-		Groups: []quotaGroup{
-			{Name: "Gemini Models", FiveHour: &quotaWindow{Used: 10, ResetsAt: now - 100}},
-		},
+		FiveHour:  &quotaWindow{Used: 10, ResetsAt: now + 3600},
 	})
 
-	// 1. GET /api/subscriptions returns cached snapshots only and triggers zero refresh calls.
+	// 1. GET /api/subscriptions returns cached snapshots only (excluding legacy agy) and triggers zero refresh calls.
 	r := alice.do("GET", "/api/subscriptions", nil)
 	mustStatus(t, r, http.StatusOK, "list subscriptions")
 	if refreshCalls.Load() != 0 {
@@ -97,7 +102,12 @@ func TestSubscriptionsOverviewReadOnlyDedupAndCooldown(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(listResp.Items) != 3 {
-		t.Fatalf("expected 3 deduplicated items (claude, codex, agy), got %d: %+v", len(listResp.Items), listResp.Items)
+		t.Fatalf("expected 3 deduplicated items (claude, codex, opencode; excluding agy), got %d: %+v", len(listResp.Items), listResp.Items)
+	}
+	for _, it := range listResp.Items {
+		if it.Provider == "agy" {
+			t.Fatalf("legacy agy snapshot must not be returned by GET /api/subscriptions: %+v", it)
+		}
 	}
 	if listResp.CooldownSeconds != 300 {
 		t.Fatalf("expected cooldown_seconds=300, got %d", listResp.CooldownSeconds)
@@ -198,10 +208,15 @@ func TestSubscriptionsOverviewReadOnlyDedupAndCooldown(t *testing.T) {
 		t.Fatalf("unexpected retry_after: %+v", extra)
 	}
 
-	// 6. Refreshing a different account (agy) is independent and succeeds immediately.
-	r3 := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
+	// 6. Legacy agy manual refresh is rejected (400 unsupported provider); refreshing opencode is independent and succeeds.
+	rAgy := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
 		"provider":    "agy",
 		"account_key": "host:102",
+	})
+	mustStatus(t, rAgy, http.StatusBadRequest, "agy refresh rejected")
+	r3 := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
+		"provider":    "opencode",
+		"account_key": "ws:oc1",
 	})
 	mustStatus(t, r3, http.StatusOK, "different account refresh allowed")
 	if refreshCalls.Load() != 2 {

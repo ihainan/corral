@@ -36,6 +36,7 @@ export function HostEditPage({ id }: { id?: number }) {
   // The host's version the form shows; an edit is refused if it was saved
   // elsewhere since (stale), and the form can then be opened again.
   const [version, setVersion] = useState<number | undefined>(undefined)
+  const [sharedAccount, setSharedAccount] = useState(false)
   const [stale, setStale] = useState(false)
   // The connection as it was loaded: Save checks it first where it is new or
   // any of it changed (address, port, user, how it signs in, its key or
@@ -71,6 +72,7 @@ export function HostEditPage({ id }: { id?: number }) {
     setJumpId(h.jump_host_id ?? null)
     if (h.jump_host_id) setAdvOpen(true)
     setVersion(h.version)
+    setSharedAccount(!!h.shared_account)
     orig.current = { address: h.address, port: String(h.port), username: h.username, auth: h.auth, credentialId: h.auth === 'key' ? h.credential_id : null, jumpId: h.jump_host_id ?? null }
     setLoaded(true)
   }, [])
@@ -317,7 +319,7 @@ export function HostEditPage({ id }: { id?: number }) {
             {fe('port')}
           </p>
         )}
-        <Field label={t('host.username')} htmlFor="h-user" error={fe('username')}>
+        <Field label={t('host.username')} htmlFor="h-user" error={fe('username')} hint={editing && sharedAccount ? t('host.sharedAccountNotice') : undefined}>
           <input id="h-user" className="input" value={username} onChange={(e) => setUsername(e.target.value)} autoCapitalize="none" autoCorrect="off" spellCheck={false} required aria-invalid={!!fe('username')} />
         </Field>
         {/* (Optional: left empty, the host is called by its address — said in the box as it will be.) */}

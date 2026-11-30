@@ -239,7 +239,14 @@ func (s *Server) apiGetHost(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, h)
+	shared, _ := s.store.HasSharedHostAccount(r.Context(), h.OwnerID, h.ID)
+	writeJSON(w, http.StatusOK, struct {
+		*store.Host
+		SharedAccount bool `json:"shared_account,omitempty"`
+	}{
+		Host:          h,
+		SharedAccount: shared,
+	})
 }
 
 func (s *Server) ownedHost(w http.ResponseWriter, r *http.Request) (*store.Host, bool) {

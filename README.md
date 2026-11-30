@@ -79,7 +79,7 @@ Corral is a gateway that holds SSH connections and serves both an agent workbenc
 - **Accounts and SSO** — Invite users by link or create accounts directly as an administrator; each user has isolated hosts and SSH keys. Supports two-step sign-in (TOTP with recovery codes) and OpenID Connect single sign-on with group-based access and admin roles.
 - **Recordings and live watching** — Optional asciicast session recording with in-browser playback and configurable retention/size limits, plus read-only live session sharing with chosen teammates.
 - **Audit log** — Filterable log of sign-ins, host changes, file uploads, agent interactions, recording views, and session restores.
-- **Subscription quota overview** — Displays cached 5-hour and weekly quota windows collected across your hosts for Claude Code, Codex, and Antigravity accounts, with opt-in rate-limited refresh.
+- **Subscription quota overview** — Summarizes subscription usage collected across your hosts: Claude Code reads its local cache (and lets the official CLI refresh at most once every 15 minutes when viewed, or on manual click), Codex reads session logs passively, Devin reads its local cache, and OpenCode refreshes only on manual click; Antigravity quota is not collected.
 - **Bilingual interface** — Ships with English and Chinese interfaces.
 
 ## Quick start

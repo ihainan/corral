@@ -94,12 +94,12 @@ func TestQuotaOfDevinStatus(t *testing.T) {
 
 	// Real-shaped Devin Max sample: numeric teams_tier=17, hide_daily_quota=true, weekly remaining omitted (=0 -> 100% used).
 	rawMax := []byte(`{"fetched_at":1795869005,"user_id":"user-abc123","email":"dev@example.com","teams_tier":17,"is_devin":true,"hide_daily_quota":true,"hide_weekly_quota":false,"has_daily_remaining":true,"daily_remaining_percent":100,"daily_reset_at":1795939200,"weekly_reset_at":1795939200,"plan_end":1797057675}`)
-	q, accKey, label, ok := quotaOfDevinStatus(rawMax, now)
+	q, accKey, ok := quotaOfDevinStatus(rawMax, now)
 	if !ok || !q.Known {
 		t.Fatalf("expected valid devin max quota: ok=%v q=%+v", ok, q)
 	}
-	if accKey != "user-abc123" || label != "dev@example.com" || q.Plan != "Devin Max" {
-		t.Fatalf("unexpected identity/plan: key=%q label=%q plan=%q", accKey, label, q.Plan)
+	if accKey != "user-abc123" || q.Plan != "Devin Max" {
+		t.Fatalf("unexpected identity/plan: key=%q plan=%q", accKey, q.Plan)
 	}
 	if q.Daily != nil {
 		t.Fatalf("hidden daily quota must be omitted, got %+v", q.Daily)
@@ -113,7 +113,7 @@ func TestQuotaOfDevinStatus(t *testing.T) {
 
 	// Both daily and weekly visible plus ACU credits (teams_tier=16 -> Devin Pro).
 	rawBoth := []byte(`{"fetched_at":1795869005,"user_id":"user-2","teams_tier":16,"is_devin":true,"hide_daily_quota":false,"hide_weekly_quota":false,"has_daily_remaining":true,"daily_remaining_percent":75,"daily_reset_at":1795900000,"has_weekly_remaining":true,"weekly_remaining_percent":60,"weekly_reset_at":1796000000,"plan_end":1797000000,"acu_consumed":12.5,"acu_limit":50}`)
-	q, _, _, ok = quotaOfDevinStatus(rawBoth, now)
+	q, _, ok = quotaOfDevinStatus(rawBoth, now)
 	if !ok || !q.Known || q.Plan != "Devin Pro" {
 		t.Fatalf("devin pro failed: ok=%v q=%+v", ok, q)
 	}
@@ -126,26 +126,26 @@ func TestQuotaOfDevinStatus(t *testing.T) {
 
 	// Dollar-limit credits plan (teams_tier=14 -> Devin Teams).
 	rawUSD := []byte(`{"teams_tier":14,"is_devin":true,"hide_daily_quota":true,"hide_weekly_quota":true,"dollars_consumed":8.25,"dollars_limit":100,"plan_end":1797000000}`)
-	q, _, _, ok = quotaOfDevinStatus(rawUSD, now)
+	q, _, ok = quotaOfDevinStatus(rawUSD, now)
 	if !ok || !q.Known || q.Plan != "Devin Teams" || q.Credits == nil || q.Credits.Unit != "USD" || q.Credits.Used != 8.25 || q.Credits.Limit != 100 {
 		t.Fatalf("devin USD failed: ok=%v q=%+v", ok, q)
 	}
 
 	// Arbitrary plan_name string in input must be ignored (only numeric teams_tier is mapped).
 	rawPlanStr := []byte(`{"plan_name":"InjectedPlan","is_devin":true,"hide_daily_quota":true,"has_weekly_remaining":true,"weekly_remaining_percent":50,"weekly_reset_at":1796000000}`)
-	q, _, _, ok = quotaOfDevinStatus(rawPlanStr, now)
+	q, _, ok = quotaOfDevinStatus(rawPlanStr, now)
 	if !ok || !q.Known || q.Plan != "" {
 		t.Fatalf("plan_name string should be ignored, got plan=%q q=%+v", q.Plan, q)
 	}
 
 	// Empty object, out-of-range percentages, and garbled JSON.
-	if q, _, _, ok := quotaOfDevinStatus([]byte(`{}`), now); !ok || q.Known {
+	if q, _, ok := quotaOfDevinStatus([]byte(`{}`), now); !ok || q.Known {
 		t.Fatalf("empty object should yield known=false ok=true, got ok=%v q=%+v", ok, q)
 	}
-	if q, _, _, ok := quotaOfDevinStatus([]byte(`{"has_daily_remaining":true,"daily_remaining_percent":140,"has_weekly_remaining":true,"weekly_remaining_percent":-5}`), now); !ok || q.Known {
+	if q, _, ok := quotaOfDevinStatus([]byte(`{"has_daily_remaining":true,"daily_remaining_percent":140,"has_weekly_remaining":true,"weekly_remaining_percent":-5}`), now); !ok || q.Known {
 		t.Fatalf("out-of-range percentages should be ignored, got ok=%v q=%+v", ok, q)
 	}
-	if _, _, _, ok := quotaOfDevinStatus([]byte(`not json`), now); ok {
+	if _, _, ok := quotaOfDevinStatus([]byte(`not json`), now); ok {
 		t.Fatalf("invalid json must return ok=false")
 	}
 }
@@ -181,9 +181,9 @@ func TestDevinQuotaReadCommandIsolatedPythonAndSafeCwd(t *testing.T) {
 	if strings.Contains(string(out), "HIJACKED") {
 		t.Fatalf("planted module output leaked: %s", out)
 	}
-	q, accKey, label, ok := quotaOfDevinStatus(out, time.Unix(1795869100, 0))
-	if !ok || !q.Known || accKey != "user-test-1" || label != "alice@example.com" || q.Plan != "Devin Max" {
-		t.Fatalf("isolated run did not parse valid cache: ok=%v key=%q label=%q q=%+v out=%s", ok, accKey, label, q, out)
+	q, accKey, ok := quotaOfDevinStatus(out, time.Unix(1795869100, 0))
+	if !ok || !q.Known || accKey != "user-test-1" || q.Plan != "Devin Max" {
+		t.Fatalf("isolated run did not parse valid cache: ok=%v key=%q q=%+v out=%s", ok, accKey, q, out)
 	}
 }
 
@@ -247,6 +247,8 @@ func TestDevinQuotaReadCommandNoFollowCapAndAllowlist(t *testing.T) {
 		"huge-model-catalog-must-stay-on-host",
 		"eyJhbGciOiJIUzI1NiJ9.secret.token",
 		"tok-wrapper-secret-must-not-leave",
+		"alice@example.com",
+		"email",
 		"plan_name",
 	} {
 		if strings.Contains(out, forbidden) {
@@ -262,17 +264,17 @@ func TestDevinQuotaReadCommandNoFollowCapAndAllowlist(t *testing.T) {
 		case float64, bool:
 			// numeric/boolean plan/quota fields are allowed
 		case string:
-			if k != "email" && k != "user_id" {
-				t.Fatalf("unexpected string field %q=%q left the host (only email and user_id allowed)", k, v)
+			if k != "user_id" {
+				t.Fatalf("unexpected string field %q=%q left the host (only user_id allowed)", k, v)
 			}
 		default:
 			t.Fatalf("unexpected value type for %q: %T (%v)", k, v, v)
 		}
 	}
 
-	q, accKey, label, ok := quotaOfDevinStatus([]byte(out), time.Unix(1795869100, 0))
-	if !ok || !q.Known || accKey != "user-test-1" || label != "alice@example.com" || q.Plan != "Devin Max" {
-		t.Fatalf("parsed output mismatch: ok=%v key=%q label=%q q=%+v out=%s", ok, accKey, label, q, out)
+	q, accKey, ok := quotaOfDevinStatus([]byte(out), time.Unix(1795869100, 0))
+	if !ok || !q.Known || accKey != "user-test-1" || q.Plan != "Devin Max" {
+		t.Fatalf("parsed output mismatch: ok=%v key=%q q=%+v out=%s", ok, accKey, q, out)
 	}
 	if q.Daily != nil || q.Weekly == nil || q.Weekly.Used != 65 || q.Weekly.ResetsAt != 1795939200 {
 		t.Fatalf("unexpected windows: daily=%+v weekly=%+v", q.Daily, q.Weekly)

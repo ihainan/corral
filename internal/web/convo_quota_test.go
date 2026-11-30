@@ -213,8 +213,8 @@ func TestQuotaRefreshOnTheHost(t *testing.T) {
 	seen := filepath.Join(home, "asked")
 	os.WriteFile(filepath.Join(bin, "claude"), []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> "+seen+"\n"), 0o755)
 	run := func() {
-		c := exec.Command("sh", "-c", quotaRefreshCommand())
-		c.Env = append(os.Environ(), "HOME="+home)
+		c := exec.Command("sh", "-c", quotaRefreshCommand(0))
+		c.Env = append(os.Environ(), "HOME="+home, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=")
 		if err := c.Run(); err != nil {
 			t.Fatal(err)
 		}
@@ -235,177 +235,62 @@ func TestQuotaRefreshOnTheHost(t *testing.T) {
 	}
 }
 
-func TestQuotaOfAgyUsage(t *testing.T) {
-	raw := []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
-		{"name":"Gemini Models","buckets":[
-			{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.4768,"reset_time":"2026-11-26T12:20:38Z"},
-			{"id":"gemini-5h","window":"5h","remaining_fraction":0.8371,"reset_time":"2026-11-21T05:24:40Z"}
-		]},
-		{"name":"Claude and GPT models","buckets":[
-			{"id":"3p-weekly","window":"weekly","remaining_fraction":1,"reset_time":"2026-11-28T01:04:04Z"},
-			{"id":"3p-5h","window":"5h","remaining_fraction":1,"reset_time":"2026-11-21T06:04:04Z"}
-		]},
-		{"name":"Gemini 4 Argon","buckets":[
-			{"id":"gemini-argon-wtu-weekly","window":"weekly","remaining_fraction":1,"reset_time":"2026-11-28T01:04:04Z"}
-		]}
-	]}}}`)
-	now := time.Date(2026, 11, 21, 1, 5, 0, 0, time.UTC)
-	q, ok := quotaOfAgyUsage(raw, now)
-	if !ok || !q.Known || len(q.Groups) != 3 {
-		t.Fatalf("got ok=%v q=%+v", ok, q)
+func TestQuotaRefreshRespectsDisableNonessentialTraffic(t *testing.T) {
+	cmdStr := quotaRefreshCommand(0)
+	if strings.Contains(cmdStr, "unset CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC") {
+		t.Fatalf("quotaRefreshCommand must not unset CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: %s", cmdStr)
 	}
-	if q.Groups[0].Name != "Gemini Models" || q.Groups[0].FiveHour == nil || q.Groups[0].Weekly == nil {
-		t.Fatalf("group 0 = %+v", q.Groups[0])
-	}
-	if q.Groups[0].FiveHour.Used < 16 || q.Groups[0].FiveHour.Used > 16.5 {
-		t.Fatalf("5h used = %v, want ~16.3", q.Groups[0].FiveHour.Used)
-	}
-	if q.Groups[0].Weekly.Used < 52 || q.Groups[0].Weekly.Used > 52.5 {
-		t.Fatalf("weekly used = %v, want ~52.3", q.Groups[0].Weekly.Used)
-	}
-	if q.Groups[1].FiveHour.Used != 0 || q.Groups[2].FiveHour != nil || q.Groups[2].Weekly.Used != 0 {
-		t.Fatalf("groups 1/2 = %+v / %+v", q.Groups[1], q.Groups[2])
-	}
-	if _, ok := quotaOfAgyUsage([]byte(`not json`), now); ok {
-		t.Fatal("expected invalid json to fail")
-	}
-	cmd := exec.Command("sh", "-n")
-	cmd.Stdin = strings.NewReader(agyQuotaCommand())
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("agyQuotaCommand sh -n failed: %v\n%s", err, out)
-	}
-}
-
-func TestAgyQuotaPollerStaleWhileRevalidateAndSingleflight(t *testing.T) {
-	now := time.Date(2026, 11, 22, 11, 0, 0, 0, time.UTC)
-	var mu sync.Mutex
-	clock := func() time.Time {
-		mu.Lock()
-		defer mu.Unlock()
-		return now
-	}
-	advance := func(d time.Duration) {
-		mu.Lock()
-		now = now.Add(d)
-		mu.Unlock()
+	shCheck := exec.Command("sh", "-n")
+	shCheck.Stdin = strings.NewReader(cmdStr)
+	if out, err := shCheck.CombinedOutput(); err != nil {
+		t.Fatalf("quotaRefreshCommand sh -n failed: %v\n%s", err, out)
 	}
 
-	p := &agyQuotaPoller{nowFn: clock}
-	var calls int
-	gate := make(chan struct{})
-	fetch := func(ctx context.Context) (quotaInfo, error) {
-		mu.Lock()
-		calls++
-		n := calls
-		mu.Unlock()
-		if n == 1 {
-			<-gate
-		}
-		return quotaInfo{Known: true, UpdatedAt: clock().Unix(), Groups: []quotaGroup{{Name: "Gemini", FiveHour: &quotaWindow{Used: float64(n * 10)}}}}, nil
-	}
-
-	// Two concurrent cold requests coalesce into a single fetch.
-	errCh := make(chan error, 2)
-	qCh := make(chan quotaInfo, 2)
-	for i := 0; i < 2; i++ {
-		go func() {
-			q, err := p.getOrRefresh(context.Background(), "1\x001", fetch)
-			errCh <- err
-			qCh <- q
-		}()
-	}
-	time.Sleep(30 * time.Millisecond)
-	close(gate)
-	for i := 0; i < 2; i++ {
-		if err := <-errCh; err != nil {
-			t.Fatalf("cold fetch err: %v", err)
-		}
-		q := <-qCh
-		if !q.Known || len(q.Groups) != 1 || q.Groups[0].FiveHour.Used != 10 {
-			t.Fatalf("unexpected cold quota: %+v", q)
-		}
-	}
-	mu.Lock()
-	if calls != 1 {
-		t.Fatalf("expected singleflight 1 call, got %d", calls)
-	}
-	mu.Unlock()
-
-	// Advance past fresh TTL (within stale window): returns cached immediately and triggers async refresh.
-	advance(agyQuotaFresh + time.Second)
-	q, err := p.getOrRefresh(context.Background(), "1\x001", fetch)
-	if err != nil || !q.Known || q.Groups[0].FiveHour.Used != 10 {
-		t.Fatalf("stale-while-revalidate should return cached immediately: %+v %v", q, err)
-	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		ent, ok := p.getCached("1\x001")
-		if ok && len(ent.q.Groups) == 1 && ent.q.Groups[0].FiveHour.Used == 20 {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("expected async background refresh to update cached quota to 20")
-}
-
-func TestQuotaOfAgyUsageWithCreditsPlan(t *testing.T) {
-	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
-	usageJSON := `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
-		{"name":"Gemini Models","buckets":[
-			{"id":"gemini-5h","window":"5h","remaining_fraction":0.99,"reset_time":"2026-11-26T17:00:00Z"},
-			{"id":"gemini-weekly","window":"weekly","remaining_fraction":1,"reset_time":"2026-12-03T12:00:00Z"}
-		]}
-	]}}}`
-	creditsUltra := `{"status":"SUCCESS","command":{"name":"credits","data":{"remaining_credits":25000,"plan_name":"Google AI Ultra","upgrade_uri":"https://one.google.com"}}}`
-	creditsPro := `{"status":"SUCCESS","command":{"name":"credits","data":{"remaining_credits":1000,"plan_name":"  Google AI   Pro  "}}}`
-	creditsUnknown := `{"status":"SUCCESS","command":{"name":"credits","data":{"remaining_credits":0,"plan_name":"Unknown"}}}`
-	creditsEmpty := `{"status":"SUCCESS","command":{"name":"credits","data":{"remaining_credits":0}}}`
-
-	q, ok := quotaOfAgyUsage([]byte(usageJSON+"\n"+creditsUltra), now)
-	if !ok || !q.Known || q.Plan != "Google AI Ultra" || len(q.Groups) != 1 {
-		t.Fatalf("usage + ultra credits: ok=%v q=%+v", ok, q)
-	}
-	q, ok = quotaOfAgyUsage([]byte(usageJSON+"\n"+creditsPro), now)
-	if !ok || !q.Known || q.Plan != "Google AI Pro" {
-		t.Fatalf("usage + pro credits: ok=%v q=%+v", ok, q)
-	}
-	// Unknown or missing plan_name must remain empty (never "Unknown").
-	for _, tail := range []string{creditsUnknown, creditsEmpty, `{"status":"ERROR"}`, `warning: credits unavailable`} {
-		q, ok := quotaOfAgyUsage([]byte(usageJSON+"\n"+tail), now)
-		if !ok || !q.Known || q.Plan != "" || len(q.Groups) != 1 {
-			t.Errorf("tail %q: ok=%v q=%+v", tail, ok, q)
-		}
-	}
-	// Credits alone without usage must not pass as valid quota.
-	if _, ok := quotaOfAgyUsage([]byte(creditsUltra), now); ok {
-		t.Error("credits without usage should fail")
-	}
-
-	// Verify agyQuotaCommand runs both /usage and /credits and tolerates /credits failure.
 	home := t.TempDir()
 	bin := filepath.Join(home, ".local", "bin")
 	os.MkdirAll(bin, 0o755)
-	fakeAgy := filepath.Join(bin, "agy")
-	os.WriteFile(fakeAgy, []byte("#!/bin/sh\nif [ \"$2\" = \"/usage\" ]; then\n  printf '%s\\n' '"+usageJSON+"'\nelif [ \"$2\" = \"/credits\" ]; then\n  printf '%s\\n' '"+creditsUltra+"'\nfi\n"), 0o755)
-	c := exec.Command("sh", "-c", agyQuotaCommand())
-	c.Env = append(os.Environ(), "HOME="+home)
-	out, err := c.Output()
-	if err != nil {
-		t.Fatalf("agyQuotaCommand exec failed: %v", err)
+	seen := filepath.Join(home, "asked")
+	os.WriteFile(filepath.Join(bin, "claude"), []byte("#!/bin/sh\nprintf 'ran\\n' >> "+seen+"\n"), 0o755)
+
+	// 1. Shell environment sets CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 -> must skip.
+	c1 := exec.Command("sh", "-c", quotaRefreshCommand(0))
+	c1.Env = append(os.Environ(), "HOME="+home, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1")
+	if err := c1.Run(); err != nil {
+		t.Fatalf("shell env skip run failed: %v", err)
 	}
-	if q, ok := quotaOfAgyUsage(out, now); !ok || !q.Known || q.Plan != "Google AI Ultra" {
-		t.Fatalf("agyQuotaCommand parsed: ok=%v q=%+v out=%q", ok, q, out)
+	if b, _ := os.ReadFile(seen); len(b) != 0 {
+		t.Fatalf("claude must not run when shell has CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1, got %q", b)
 	}
-	// If /credits exits non-zero, /usage output is still returned cleanly.
-	os.WriteFile(fakeAgy, []byte("#!/bin/sh\nif [ \"$2\" = \"/usage\" ]; then\n  printf '%s\\n' '"+usageJSON+"'\nelse\n  exit 1\nfi\n"), 0o755)
-	c = exec.Command("sh", "-c", agyQuotaCommand())
-	c.Env = append(os.Environ(), "HOME="+home)
-	out, err = c.Output()
-	if err != nil {
-		t.Fatalf("agyQuotaCommand should tolerate /credits failure: %v", err)
+
+	// 2. Target Claude process /proc/<pid>/environ sets CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 -> must skip.
+	if _, err := os.Stat("/proc/self/environ"); err == nil {
+		sleeper := exec.Command("sh", "-c", "sleep 10")
+		sleeper.Env = append(os.Environ(), "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1")
+		if err := sleeper.Start(); err != nil {
+			t.Fatalf("start sleeper: %v", err)
+		}
+		defer func() {
+			_ = sleeper.Process.Kill()
+			_ = sleeper.Wait()
+		}()
+		c2 := exec.Command("sh", "-c", quotaRefreshCommand(int64(sleeper.Process.Pid)))
+		c2.Env = append(os.Environ(), "HOME="+home, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=")
+		if err := c2.Run(); err != nil {
+			t.Fatalf("proc environ skip run failed: %v", err)
+		}
+		if b, _ := os.ReadFile(seen); len(b) != 0 {
+			t.Fatalf("claude must not run when /proc/<pid>/environ sets CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1, got %q", b)
+		}
 	}
-	if q, ok := quotaOfAgyUsage(out, now); !ok || !q.Known || q.Plan != "" {
-		t.Fatalf("agyQuotaCommand without credits: ok=%v q=%+v", ok, q)
+
+	// 3. When unset (or =0), claude runs normally.
+	c3 := exec.Command("sh", "-c", quotaRefreshCommand(0))
+	c3.Env = append(os.Environ(), "HOME="+home, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=0")
+	if err := c3.Run(); err != nil {
+		t.Fatalf("normal run failed: %v", err)
+	}
+	if b, _ := os.ReadFile(seen); strings.Count(string(b), "\n") != 1 {
+		t.Fatalf("expected claude to run once when CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=0, got %q", b)
 	}
 }
 

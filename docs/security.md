@@ -36,6 +36,12 @@ Terminals end when the gateway stops, while `tmux` and `herdr` sessions keep run
 - **Recordings** capture whatever the terminal screen displayed: echoed input appears, while passwords typed at prompts that disable echo do not. Owners can view their own recordings; administrators can view everyone's and delete recordings. Watching a recording is recorded in the audit log, and terminals display an indicator while recording is active.
 - **Read-only watching** shares a live terminal screen (including recent scrollback) with users added by the session owner. Watchers cannot type, resize, browse files, or view the session owner's agent conversation logs.
 
+## Agent subscriptions and shared hosts
+
+- Personal AI subscriptions (such as Claude Pro/Max, ChatGPT/Codex, or Google AI) are licensed for individual use only.
+- On multi-user deployments, each person should use their own Linux host account or their own CLI login. Teams sharing hosts should use team or enterprise plans, or API keys, rather than sharing a personal subscription login.
+- Corral does not read, extract, or forward provider login tokens or OAuth credentials.
+
 ## Host helper daemon (`corrald`)
 
 The optional `corrald` helper daemon reduces SSH session channel pressure and delivers immediate agent status updates:

@@ -156,3 +156,11 @@ Terminals close when the gateway stops, while `tmux` and `herdr` sessions keep r
 - Still exist on the target host (Corral never creates a new multiplexer session during restore).
 
 Each restore attempt is recorded in the audit log as `session.restore`. Give the process enough shutdown time (`--stop-timeout 30` or `stop_grace_period: 30s`) so active sessions are recorded cleanly before exit.
+
+## Agent subscriptions and shared hosts
+
+Personal AI subscriptions (such as Claude Pro/Max, ChatGPT/Codex, or Google AI) are intended for individual use only. When deploying Corral for a team:
+
+- Give each person their own Linux account on target hosts, or ensure each person uses their own CLI login.
+- For shared hosts or team workflows, use team/enterprise plans or API keys rather than sharing a personal subscription login across users.
+- Corral does not read, extract, or forward provider login tokens or OAuth credentials.

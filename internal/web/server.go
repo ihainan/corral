@@ -99,7 +99,6 @@ type Server struct {
 	subScans               subScanSeen                                                                                      // what their logs said last (convo_subscan.go)
 	quotaRuns              quotaRuns                                                                                        // when Claude Code was last asked for its quota (convo_quota.go)
 	claudePlan             claudePlanCache                                                                                  // cached Claude Code subscription tier from `claude auth status`
-	agyQuota               agyQuotaPoller                                                                                   // background periodic & stale-while-revalidate Antigravity quota cache
 	codexQuotaSeen         codexQuotaRecorded                                                                               // deduplicates passive Codex rollout quota writes to SQLite
 	devinQuotaSeen         hostThrottle                                                                                     // throttles passive Devin local cache reads per (owner, host)
 	opencodeHostSeen       hostThrottle                                                                                     // deduplicates passive OpenCode host registration in SQLite

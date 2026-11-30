@@ -247,7 +247,7 @@ func (s *Server) subscriptionItemOf(sn *store.SubscriptionSnapshot, ownerID, now
 	case "codex", "devin":
 		item.CanRefresh = false
 		item.RefreshReason = "passive_only"
-	case "claude", "agy", "opencode":
+	case "claude", "opencode":
 		if s.findRunningSessionForHosts(ownerID, sn.HostID, sn.Hosts) != nil {
 			item.CanRefresh = true
 		} else {
@@ -257,6 +257,10 @@ func (s *Server) subscriptionItemOf(sn *store.SubscriptionSnapshot, ownerID, now
 	default:
 		item.CanRefresh = false
 		item.RefreshReason = "passive_only"
+	}
+	if sn.Provider == "devin" {
+		// Never expose historical email labels saved for Devin accounts.
+		item.AccountLabel = ""
 	}
 	return item
 }
@@ -274,6 +278,10 @@ func (s *Server) apiListSubscriptions(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().Unix()
 	items := make([]subscriptionItem, 0, len(snaps))
 	for _, sn := range snaps {
+		if sn.Provider == "agy" {
+			// Historical Antigravity snapshots are no longer read or shown.
+			continue
+		}
 		items = append(items, s.subscriptionItemOf(sn, u.ID, now))
 	}
 	writeJSON(w, http.StatusOK, subscriptionsListResponse{
@@ -300,7 +308,7 @@ func (s *Server) apiRefreshSubscription(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	switch req.Provider {
-	case "claude", "agy", "opencode":
+	case "claude", "opencode":
 	case "codex":
 		writeError(w, http.StatusBadRequest, "refresh_unsupported", "Codex quota is collected passively from session logs")
 		return
@@ -450,18 +458,6 @@ func (s *Server) apiRefreshSubscription(w http.ResponseWriter, r *http.Request) 
 func (s *Server) refreshSubscriptionOnSession(ctx context.Context, sess *term.Session, provider, expectedAccountKey string) (string, error) {
 	now := time.Now()
 	switch provider {
-	case "agy":
-		q, err := s.fetchAgyQuota(ctx, sess)
-		if errors.Is(err, errAgyQuotaOff) {
-			return expectedAccountKey, nil // nothing is read any more (no agy -p)
-		}
-		if err != nil {
-			return "", err
-		}
-		cacheKey := fmt.Sprintf("%d\x00%d", sess.OwnerID, sess.HostID)
-		s.agyQuota.putCached(cacheKey, q, now)
-		return expectedAccountKey, nil
-
 	case "opencode":
 		return s.fetchOpenCodeQuota(ctx, sess, expectedAccountKey)
 
@@ -509,7 +505,8 @@ func (s *Server) refreshSubscriptionOnSession(ctx context.Context, sess *term.Se
 		// and on-host (~/.cache/corral/usage-asked) before invoking `claude -p /usage`.
 		old := !q.Known || time.Now().Unix()-q.UpdatedAt >= int64(quotaEvery/time.Second)
 		if signedIn && old && s.quotaRuns.due(fmt.Sprintf("%d\x00%d", sess.OwnerID, sess.HostID), now) {
-			_, _ = sshx.Exec(ctx, sess.Client(), quotaRefreshCommand(), 4<<10, sshx.ExecOptions{})
+			claudePID := s.convos.claudePID(sess.ID, "")
+			_, _ = sshx.Exec(ctx, sess.Client(), quotaRefreshCommand(claudePID), 4<<10, sshx.ExecOptions{})
 			if q2, acc2, signedIn2, err2 := readClaude(); err2 == nil {
 				q, accUUID, signedIn = q2, acc2, signedIn2
 			}

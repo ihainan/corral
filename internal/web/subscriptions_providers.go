@@ -236,9 +236,7 @@ if isinstance(wrapper.get("fetched_at_secs"), (int, float)):
 
 plan_status_raw = None
 for f, w, v in iter_pb(buf):
-    if f == 7 and w == 2:
-        out["email"] = safe_str(v)
-    elif f == 36 and w == 2:
+    if f == 36 and w == 2:
         out["user_id"] = safe_str(v)
     elif f == 13 and w == 2:
         plan_status_raw = v
@@ -362,11 +360,11 @@ func devinPlanName(teamsTier int, isDevin bool) string {
 
 // quotaOfDevinStatus parses the non-secret JSON emitted by devinQuotaReadCommand.
 // Unknown/missing/garbled fields are ignored so partial payloads degrade safely.
-func quotaOfDevinStatus(raw []byte, now time.Time) (q quotaInfo, accountKey, accountLabel string, ok bool) {
+// Email is never exported from the host or stored; accounts are keyed by user_id.
+func quotaOfDevinStatus(raw []byte, now time.Time) (q quotaInfo, accountKey string, ok bool) {
 	var doc struct {
 		FetchedAt              int64    `json:"fetched_at"`
 		UserID                 string   `json:"user_id"`
-		Email                  string   `json:"email"`
 		TeamsTier              int      `json:"teams_tier"`
 		IsDevin                bool     `json:"is_devin"`
 		HideDailyQuota         bool     `json:"hide_daily_quota"`
@@ -384,10 +382,9 @@ func quotaOfDevinStatus(raw []byte, now time.Time) (q quotaInfo, accountKey, acc
 		DollarsLimit           *float64 `json:"dollars_limit"`
 	}
 	if json.Unmarshal(raw, &doc) != nil {
-		return quotaInfo{}, "", "", false
+		return quotaInfo{}, "", false
 	}
 	accountKey = cleanAccountKey(doc.UserID)
-	accountLabel = cleanPlanName(doc.Email)
 	q.Plan = devinPlanName(doc.TeamsTier, doc.IsDevin)
 	if doc.FetchedAt > 0 && doc.FetchedAt < 1e12 {
 		q.UpdatedAt = doc.FetchedAt
@@ -445,7 +442,7 @@ func quotaOfDevinStatus(raw []byte, now time.Time) (q quotaInfo, accountKey, acc
 	if q.Known && q.UpdatedAt == 0 {
 		q.UpdatedAt = now.Unix()
 	}
-	return q, accountKey, accountLabel, true
+	return q, accountKey, true
 }
 
 // opencodeQuotaCommand queries OpenCode's already-running background service
@@ -631,14 +628,14 @@ func (s *Server) readDevinQuotaPassive(sess *term.Session) {
 		if err != nil {
 			return
 		}
-		q, accKey, accLabel, ok := quotaOfDevinStatus(res.Out, time.Now())
+		q, accKey, ok := quotaOfDevinStatus(res.Out, time.Now())
 		if !ok || !q.Known {
 			return
 		}
 		if accKey == "" {
 			accKey = fmt.Sprintf("host:%d", sess.HostID)
 		}
-		s.recordSubscriptionSnapshot(sess.OwnerID, "devin", accKey, accLabel, sess.HostID, sess.HostName, q)
+		s.recordSubscriptionSnapshot(sess.OwnerID, "devin", accKey, "", sess.HostID, sess.HostName, q)
 	}()
 }
 

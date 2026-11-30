@@ -23,12 +23,6 @@ export interface SubQuotaCredits {
   resets_at?: number
 }
 
-export interface SubQuotaGroup {
-  name: string
-  five_hour?: SubQuotaWindow
-  weekly?: SubQuotaWindow
-}
-
 export interface SubQuota {
   known: boolean
   updated_at?: number
@@ -38,7 +32,6 @@ export interface SubQuota {
   weekly?: SubQuotaWindow
   monthly?: SubQuotaWindow
   weekly_scoped?: SubQuotaScopedLimit[]
-  groups?: SubQuotaGroup[]
   credits?: SubQuotaCredits
 }
 
@@ -181,8 +174,6 @@ export function providerDisplayName(provider: string): string {
       return 'Claude Code'
     case 'codex':
       return 'Codex'
-    case 'agy':
-      return 'Antigravity'
     case 'devin':
       return 'Devin'
     case 'opencode':
@@ -198,8 +189,6 @@ export function providerIconProgram(provider: string): string {
       return 'claude'
     case 'codex':
       return 'codex'
-    case 'agy':
-      return 'antigravity'
     case 'devin':
       return 'devin'
     case 'opencode':
