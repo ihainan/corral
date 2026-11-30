@@ -108,6 +108,9 @@ type Server struct {
 	claudeLists            sessionLists                                                                                     // Claude Code's sessions of a folder, as last listed
 	histLocks              histLocks                                                                                        // one reading of a session's input history at a time
 	convoScans             convoScans                                                                                       // scans of a host's processes, shared by its panes for a moment
+	forceRescans           locateThrottle                                                                                   // per-pane 10s rate limit for forced full rescans on active Claude miss
+	locateMissLogs         locateMissLogger                                                                                 // per-pane rate limit for herdr Claude locate-miss WARN logs
+	locateNowFn            func() time.Time                                                                                 // optional test clock shared by locate TTL, locating timeout, and throttles
 	peers                  peerLocateCache                                                                                  // latest locate scan's live (pid, procStart) -> Corral agent map per session
 	askHook                askHooks                                                                                         // Claude Code's question hook in hosts' settings: changes under way, what was read (askhook.go)
 

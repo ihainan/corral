@@ -74,6 +74,8 @@ func codexTitleParts(agent, title, cwd string) (thread string, bare bool) {
 
 var homeDir = regexp.MustCompile(`^(?:/home/[^/]+|/Users/[^/]+|/root)$`)
 
+func isClaudeAgent(agent string) bool { return strings.Contains(strings.ToLower(agent), "claude") }
+
 func isCodexAgent(agent string) bool { return strings.Contains(strings.ToLower(agent), "codex") }
 
 // isOpenCodeAgent: herdr says the pane runs OpenCode (as the page tells it: agents.ts isOpenCode).

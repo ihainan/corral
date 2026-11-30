@@ -41,6 +41,7 @@ import { exportMarkdown } from './convoExport'
 import { AgentIcon, ModelGlyph } from './agentIcons'
 import { matchQuery } from './agents'
 import { callOut, keptEntries } from './conversation'
+import { convoNoneCopy } from './convoLocateState'
 import { ShowTerminal } from './showTerminal'
 import { FileTypeIcon } from './fileIcons'
 import { categoryIcon, stepIcon, taskIcon, ThinkIcon, WorkIcon } from './stepIcons'
@@ -1756,30 +1757,18 @@ export function ConversationView({
   let body: ReactNode
   if (convo.status === 'loading') body = <p className="convo-state">{t('convo.loading')}</p>
   else if (convo.status === 'error') body = <p className="convo-state">{t('convo.error')}</p>
-  else if (convo.status === 'none')
+  else if (convo.status === 'none') {
+    const noneCopy = convoNoneCopy(convo.reason, agent)
     body = (
       <div className="convo-state">
-        <p>
-          {convo.reason === 'not_told'
-            ? t('convo.notTold')
-            : convo.reason === 'no_log'
-              ? t('convo.noLog')
-              : convo.reason === 'unsupported'
-                ? t('convo.unsupported')
-                : convo.reason === 'no_reader'
-                  ? t('convo.noReader')
-                : agent?.other
-                  ? t('convo.otherAgent', { agent: agent.other })
-                  : // (herdr says Claude Code, but it has no session yet: it is starting, its
-                    // first question — trust this folder? — not answered; 11-15.)
-                    convo.reason === 'no_agent' && agent?.program === 'claude'
-                    ? t('convo.claudeStarting')
-                    : t('convo.noAgent')}
+        <p role={convo.reason === 'locating' ? 'status' : undefined}>
+          {t(noneCopy.key, noneCopy.params)}
         </p>
         <button type="button" className="btn btn-ghost" onClick={onShowTerminal}>{t('convo.showTerminal')}</button>
         {convo.reason === 'no_log' && pending.length > 0 && <div className="convo-state-pending">{pendingList}</div>}
       </div>
     )
+  }
   else
     body = (
       <>

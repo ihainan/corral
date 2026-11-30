@@ -6,6 +6,7 @@ import { knownSession } from './agents'
 import { nextConvoPeers, type ConvoPeerInfo } from './peerSender'
 import { isPushHostCovered, onPushConvo, onPushStateChange, watchPushHosts } from './pushEvents'
 import { CONVO_POLL_COVERED, convoNextPollDelay, matchesConvoHint, type ConvoRequestSource } from './pushEventsLogic'
+import { convoNonePollDelay } from './convoLocateState'
 
 // The conversation view's data: the agent's own log of the session in the
 // focused (herdr) or active (tmux) pane, as the gateway reads it
@@ -317,7 +318,7 @@ export type ConvoStatus = 'loading' | 'ready' | 'none' | 'error'
 
 export interface Convo {
   status: ConvoStatus
-  reason?: string // with 'none': no_agent, no_log, not_told, unsupported, no_reader
+  reason?: string // with 'none': no_agent, locating, not_found, no_log, not_told, unsupported, no_reader
   entries: ConvoEntry[] // (the same array while nothing in it changed)
   older: boolean // the conversation began before the first entry
   olderCut: boolean // and what is before cannot be read in as well
@@ -481,6 +482,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
     let againSrc: ConvoRequestSource = 'other'
     let lastActive = false
     let lastMore = false
+    let lastLocating = false
     let lastError = false
     // The agent read as looked at (look): told it is no longer when another
     // is in front, the page is hidden or the view goes, so that it is
@@ -539,6 +541,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
         if (pane !== paneRef.current) {
           lastActive = false
           lastMore = false
+          lastLocating = false
           next = 0
         } else if (!a.available) {
           wantOlder.current = null // (nothing to read before: what was asked of is gone)
@@ -547,7 +550,8 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
           byseq = new Map()
           lastActive = false
           lastMore = false
-          next = covered ? CONVO_POLL_COVERED : POLL
+          lastLocating = a.reason === 'locating'
+          next = convoNonePollDelay(a.reason, covered, POLL, CONVO_POLL_COVERED)
           setConvo((c) => {
             const meta = a.meta ? (sameMeta(a.meta, c.meta) ? c.meta : a.meta) : undefined
             // (A new conversation's agent says what it does too: a dialog of its own open, say, or its configured default model.)
@@ -595,6 +599,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
           remember(key, gen, rev, byseq, a)
           lastActive = a.entries.length > 0 && !fresh
           lastMore = !!a.more
+          lastLocating = false
           next = convoNextPollDelay({ covered, active: lastActive, more: lastMore })
           if (wantOlder.current !== null) next = 0 // (asked for meanwhile)
         }
@@ -637,7 +642,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
     })
     const offPushState = onPushStateChange(() => {
       if (stopped || document.hidden || ctl || timer === undefined || lastError) return
-      const want = convoNextPollDelay({ covered: isPushHostCovered(currentHostId()), active: lastActive, more: lastMore })
+      const want = lastLocating ? POLL : convoNextPollDelay({ covered: isPushHostCovered(currentHostId()), active: lastActive, more: lastMore })
       if (scheduledMs !== null && want !== scheduledMs) {
         schedule(want, 'poll')
       }
