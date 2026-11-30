@@ -1178,8 +1178,18 @@ exit 0
 
 	// Start fake interactive devin inside a PTY so it is the foreground process
 	// group on a real controlling terminal (pgrp == tpgid), just as under herdr/tmux.
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("no python3")
+	// (The python3 the spawner runs under its own PATH=/usr/bin:/bin: one found
+	// on the test's PATH (e.g. a CI toolcache build) fails to load its stdlib
+	// with that environment.)
+	py := ""
+	for _, c := range []string{"/usr/bin/python3", "/bin/python3"} {
+		if fi, err := os.Stat(c); err == nil && !fi.IsDir() {
+			py = c
+			break
+		}
+	}
+	if py == "" {
+		t.Skip("no python3 in /usr/bin or /bin")
 	}
 	ptySpawnPy := `import os, pty, sys, time
 pid_file = sys.argv[1]
@@ -1196,7 +1206,7 @@ except OSError:
 `
 	startDevin := func(session, pane string) (int64, int64) {
 		pidFile := filepath.Join(t.TempDir(), "devin.pid")
-		c := exec.Command("python3", "-c", ptySpawnPy, pidFile, devinBin)
+		c := exec.Command(py, "-c", ptySpawnPy, pidFile, devinBin)
 		c.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin", "DV_SESSION=" + session, "HERDR_PANE_ID=" + pane, "HERDR_SOCKET_PATH=/s"}
 		c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		var spawnErr bytes.Buffer
