@@ -220,31 +220,31 @@ func TestCodexScreenModelEffort(t *testing.T) {
 		},
 		{
 			name:       "truncated model line without dot rejected",
-			screen:     "› Ask Codex to do anything\n\n  GPT-6.1-So…\n  ← for agents · ? for shortcuts\n",
+			screen:     "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n\n  GPT-6.1-So…\n  ← for agents · ? for shortcuts\n",
 			wantModel:  "",
 			wantEffort: "",
 		},
 		{
 			name:       "truncated model segment before dot rejected",
-			screen:     "› Ask Codex to do anything\n\n  GPT-6.1-So… · ~/proj\n  ← for agents · ? for shortcuts\n",
+			screen:     "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n\n  GPT-6.1-So… · ~/proj\n  ← for agents · ? for shortcuts\n",
 			wantModel:  "",
 			wantEffort: "",
 		},
 		{
 			name:       "truncated effort before dot rejected",
-			screen:     "› Ask Codex to do anything\n\n  GPT-6.1-Sol hi… · ~/proj\n  ← for agents · ? for shortcuts\n",
+			screen:     "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n\n  GPT-6.1-Sol hi… · ~/proj\n  ← for agents · ? for shortcuts\n",
 			wantModel:  "",
 			wantEffort: "",
 		},
 		{
 			name:       "non-model path first in status bar rejected",
-			screen:     "› Ask Codex to do anything\n\n  ~/proj · Context 100% left\n  ← for agents · ? for shortcuts\n",
+			screen:     "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n\n  ~/proj · Context 100% left\n  ← for agents · ? for shortcuts\n",
 			wantModel:  "",
 			wantEffort: "",
 		},
 		{
 			name:       "non-model status first rejected",
-			screen:     "› Ask Codex to do anything\n\n  Ready · 0.167.2\n  ← for agents · ? for shortcuts\n",
+			screen:     "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n\n  Ready · 0.167.2\n  ← for agents · ? for shortcuts\n",
 			wantModel:  "",
 			wantEffort: "",
 		},
@@ -329,7 +329,7 @@ func spawnDummyProc(t *testing.T, cwd string, env []string, extraArgs ...string)
 	}
 }
 
-func TestFreshProcModelCommandCmdlineAndConfig(t *testing.T) {
+func TestFreshProcModelCommandCmdlineOnly(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("no python3")
 	}
@@ -337,11 +337,14 @@ func TestFreshProcModelCommandCmdlineAndConfig(t *testing.T) {
 		t.Skip("no /proc")
 	}
 
-	runHostCmd := func(agent string, pid, start int64, cwd, home string) (raw string, meta *convo.Meta) {
+	runHostCmd := func(agent string, pid, start int64, home string) (raw string, meta *convo.Meta) {
 		t.Helper()
-		cmdStr := freshProcModelCommand(agent, pid, start, cwd)
+		cmdStr := freshProcModelCommand(agent, pid, start)
 		if !strings.Contains(cmdStr, "python3 -I -c ") {
 			t.Fatalf("expected python3 -I in command: %s", cmdStr)
+		}
+		if strings.Contains(freshProcModelScript, "environ") || strings.Contains(freshProcModelScript, "settings.json") || strings.Contains(freshProcModelScript, "config.toml") {
+			t.Fatalf("freshProcModelScript must never read environ or config files")
 		}
 		c := exec.Command("sh", "-c", cmdStr)
 		c.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH")}
@@ -355,48 +358,57 @@ func TestFreshProcModelCommandCmdlineAndConfig(t *testing.T) {
 		return string(out), parseFreshProcModelOutput(agent, out)
 	}
 
+	home := t.TempDir()
+	cwd := t.TempDir()
+	baseEnv := []string{"HOME=" + home, "PATH=" + os.Getenv("PATH")}
+
+	// Write valid config files for all agents to prove none are ever read.
+	for _, f := range []struct{ path, body string }{
+		{filepath.Join(home, ".claude", "settings.json"), `{"model":"claude-opus-4-5","apiKey":"sk-secret"}`},
+		{filepath.Join(home, ".codex", "config.toml"), "model = \"gpt-5.2-codex\"\n"},
+		{filepath.Join(home, ".gemini", "antigravity-cli", "settings.json"), `{"model":"gemini-4-neon-high"}`},
+	} {
+		if err := os.MkdirAll(filepath.Dir(f.path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f.path, []byte(f.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	t.Run("cmdline flags", func(t *testing.T) {
-		home := t.TempDir()
-		cwd := t.TempDir()
-		baseEnv := []string{"HOME=" + home, "PATH=" + os.Getenv("PATH")}
-
-		// Put a conflicting valid model in settings.json to prove cmdline wins.
-		if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(home, ".claude", "settings.json"), []byte(`{"model":"claude-haiku-3-5","apiKey":"sk-secret"}`), 0o600); err != nil {
-			t.Fatal(err)
-		}
-
 		cases := []struct {
 			name       string
 			agent      string
 			args       []string
 			wantModel  string
 			wantEffort string
-			wantSrc    string
 		}{
-			{"--model x", "claude", []string{"--model", "claude-sonnet-5-5"}, "claude-sonnet-5-5", "", "cmdline"},
-			{"--model=x", "claude", []string{"--model=claude-opus-5-5"}, "claude-opus-5-5", "", "cmdline"},
-			{"-m x", "codex", []string{"-m", "gpt-6.1-sol"}, "gpt-6.1-sol", "", "cmdline"},
-			{"-c model=quoted", "codex", []string{"-c", `model="gpt-6-astra"`, "-c", `model_reasoning_effort="xhigh"`}, "gpt-6-astra", "xhigh", "cmdline"},
-			{"-c model=single-quoted", "codex", []string{"-c", `model='gpt-6-sol'`}, "gpt-6-sol", "", "cmdline"},
-			{"--model after -- ignored", "claude", []string{"--", "--model", "opus"}, "claude-haiku-3-5", "", "config"},
+			{"--model x", "claude", []string{"--model", "claude-sonnet-5-5"}, "claude-sonnet-5-5", ""},
+			{"--model=x", "claude", []string{"--model=claude-opus-5-5"}, "claude-opus-5-5", ""},
+			{"-m x", "codex", []string{"-m", "gpt-6.1-sol"}, "gpt-6.1-sol", ""},
+			{"-c model=quoted", "codex", []string{"-c", `model="gpt-6-astra"`, "-c", `model_reasoning_effort="xhigh"`}, "gpt-6-astra", "xhigh"},
+			{"-c model=single-quoted", "codex", []string{"-c", `model='gpt-6-sol'`}, "gpt-6-sol", ""},
+			{"agy -m derives effort", "agy", []string{"-m", "gemini-4-neon-high"}, "gemini-4-neon-high", "high"},
+			{"--model after -- ignored", "claude", []string{"--", "--model", "opus"}, "", ""},
+			{"claude no flag ignores settings.json", "claude", nil, "", ""},
+			{"codex no flag ignores config.toml", "codex", nil, "", ""},
+			{"agy no flag ignores settings.json", "agy", nil, "", ""},
 		}
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				pid, st, done := spawnDummyProc(t, cwd, baseEnv, tc.args...)
 				defer done()
-				raw, meta := runHostCmd(tc.agent, int64(pid), st, cwd, home)
-				if meta == nil {
-					t.Fatalf("got nil meta (raw=%q), want model=%q src=%q", raw, tc.wantModel, tc.wantSrc)
+				raw, meta := runHostCmd(tc.agent, int64(pid), st, home)
+				if tc.wantModel == "" {
+					if raw != "" || meta != nil {
+						t.Fatalf("got raw=%q meta=%+v, want empty", raw, meta)
+					}
+					return
 				}
-				if meta.Model != tc.wantModel || meta.ModelSource != tc.wantSrc || meta.Effort != tc.wantEffort {
-					t.Fatalf("got %+v (raw=%q), want model=%q src=%q effort=%q", meta, raw, tc.wantModel, tc.wantSrc, tc.wantEffort)
-				}
-				if strings.Contains(raw, "sk-secret") {
-					t.Fatalf("secret leaked in output: %q", raw)
+				if meta == nil || meta.Model != tc.wantModel || meta.ModelSource != "cmdline" || meta.Effort != tc.wantEffort {
+					t.Fatalf("got %+v (raw=%q), want model=%q src=cmdline effort=%q", meta, raw, tc.wantModel, tc.wantEffort)
 				}
 			})
 		}
@@ -404,153 +416,24 @@ func TestFreshProcModelCommandCmdlineAndConfig(t *testing.T) {
 		// Start-time mismatch must refuse to read PID.
 		pid, st, done := spawnDummyProc(t, cwd, baseEnv, "--model", "claude-opus-5-5")
 		defer done()
-		if raw, meta := runHostCmd("claude", int64(pid), st+999999, cwd, home); meta != nil || raw != "" {
+		if raw, meta := runHostCmd("claude", int64(pid), st+999999, home); meta != nil || raw != "" {
 			t.Fatalf("mismatched start time should return empty, got raw=%q meta=%+v", raw, meta)
 		}
 	})
 
-	t.Run("claude CLAUDE_CONFIG_DIR and secret isolation", func(t *testing.T) {
-		home := t.TempDir()
-		cwd := t.TempDir()
-		customCfg := filepath.Join(t.TempDir(), "custom-claude-secret-dir")
-		if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(customCfg, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(home, ".claude", "settings.json"), []byte(`{"model":"claude-haiku-3-5"}`), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(customCfg, "settings.json"), []byte(`{
-			"apiKey": "sk-ant-FAKE-DO-NOT-LEAK",
-			"env": {"ANTHROPIC_AUTH_TOKEN": "tok-FAKE-SECRET"},
-			"model": "claude-opus-5-5"
-		}`), 0o600); err != nil {
-			t.Fatal(err)
-		}
-
-		env := []string{
-			"HOME=" + home,
-			"PATH=" + os.Getenv("PATH"),
-			"CLAUDE_CONFIG_DIR=" + customCfg,
-			"ANTHROPIC_API_KEY=sk-env-FAKE-SECRET",
-		}
-		pid, st, done := spawnDummyProc(t, cwd, env)
-		defer done()
-
-		raw, meta := runHostCmd("claude", int64(pid), st, cwd, home)
-		if meta == nil || meta.Model != "claude-opus-5-5" || meta.ModelSource != "config" {
-			t.Fatalf("got meta=%+v raw=%q, want claude-opus-5-5/config", meta, raw)
-		}
-		for _, secret := range []string{"sk-ant-FAKE", "tok-FAKE", "sk-env-FAKE", "custom-claude-secret-dir", "wrong-home-model"} {
-			if strings.Contains(raw, secret) {
-				t.Fatalf("output leaked %q: %q", secret, raw)
-			}
+	t.Run("Go parser rejects config source", func(t *testing.T) {
+		if got := parseFreshProcModelOutput("claude", []byte("config\topus\n")); got != nil {
+			t.Fatalf("config source must be rejected, got %+v", got)
 		}
 	})
 
-	t.Run("codex CODEX_HOME, profile, and secret isolation", func(t *testing.T) {
-		home := t.TempDir()
-		cwd := t.TempDir()
-		customCodex := filepath.Join(t.TempDir(), "custom-codex-home")
-		if err := os.MkdirAll(filepath.Join(home, ".codex"), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(customCodex, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(home, ".codex", "config.toml"), []byte("model = \"gpt-4o-mini\"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		tomlDoc := `
-apiKey = "sk-openai-FAKE-SECRET"
-profile = "work"
-model = "gpt-5.6-sol"
-model_reasoning_effort = "medium"
-
-[profiles.work]
-model = "gpt-6.1-sol"
-model_reasoning_effort = "high"
-
-[profiles."team.alt"]
-model = "gpt-6-astra"
-model_reasoning_effort = "xhigh"
-
-[profiles.effort_only]
-model_reasoning_effort = "low"
-`
-		if err := os.WriteFile(filepath.Join(customCodex, "config.toml"), []byte(tomlDoc), 0o600); err != nil {
-			t.Fatal(err)
-		}
-
-		env := []string{
-			"HOME=" + home,
-			"PATH=" + os.Getenv("PATH"),
-			"CODEX_HOME=" + customCodex,
-			"OPENAI_API_KEY=sk-env-codex-FAKE",
-		}
-
-		// Default profile from config.toml ("work").
-		pid1, st1, done1 := spawnDummyProc(t, cwd, env)
-		defer done1()
-		raw1, meta1 := runHostCmd("codex", int64(pid1), st1, cwd, home)
-		if meta1 == nil || meta1.Model != "gpt-6.1-sol" || meta1.Effort != "high" || meta1.ModelSource != "config" {
-			t.Fatalf("codex profile=work: got meta=%+v raw=%q", meta1, raw1)
-		}
-		for _, secret := range []string{"sk-openai-FAKE", "sk-env-codex", "custom-codex-home", "wrong-home-codex"} {
-			if strings.Contains(raw1, secret) {
-				t.Fatalf("codex output leaked %q: %q", secret, raw1)
-			}
-		}
-
-		// CLI --profile overrides config.toml profile (including dotted quoted profile name).
-		pid2, st2, done2 := spawnDummyProc(t, cwd, env, "--profile", "team.alt")
-		defer done2()
-		raw2, meta2 := runHostCmd("codex", int64(pid2), st2, cwd, home)
-		if meta2 == nil || meta2.Model != "gpt-6-astra" || meta2.Effort != "xhigh" || meta2.ModelSource != "config" {
-			t.Fatalf("codex --profile team.alt: got meta=%+v raw=%q", meta2, raw2)
-		}
-
-		// Profile with only effort falls back to top-level model.
-		pid3, st3, done3 := spawnDummyProc(t, cwd, env, "-p", "effort_only")
-		defer done3()
-		raw3, meta3 := runHostCmd("codex", int64(pid3), st3, cwd, home)
-		if meta3 == nil || meta3.Model != "gpt-5.6-sol" || meta3.Effort != "low" || meta3.ModelSource != "config" {
-			t.Fatalf("codex -p effort_only: got meta=%+v raw=%q", meta3, raw3)
-		}
-	})
-
-	t.Run("agy settings.json config and effort suffix", func(t *testing.T) {
-		home := t.TempDir()
-		cwd := t.TempDir()
-		agyDir := filepath.Join(home, ".gemini", "antigravity-cli")
-		if err := os.MkdirAll(agyDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(agyDir, "settings.json"), []byte(`{"model":"gemini-4-neon-high","apiKey":"sk-agy-FAKE"}`), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		pid, st, done := spawnDummyProc(t, cwd, []string{"HOME=" + home, "PATH=" + os.Getenv("PATH")})
+	t.Run("oversized model > 64 chars rejected", func(t *testing.T) {
+		longModel := "claude-" + strings.Repeat("a", 60)
+		pid, st, done := spawnDummyProc(t, cwd, baseEnv, "--model", longModel)
 		defer done()
-		raw, meta := runHostCmd("agy", int64(pid), st, cwd, home)
-		if meta == nil || meta.Model != "gemini-4-neon-high" || meta.Effort != "high" || meta.ModelSource != "config" {
-			t.Fatalf("agy config: got meta=%+v raw=%q", meta, raw)
-		}
-		if strings.Contains(raw, "sk-agy-FAKE") {
-			t.Fatalf("agy output leaked secret: %q", raw)
-		}
-	})
-
-	t.Run("oversized model > 200 chars rejected", func(t *testing.T) {
-		home := t.TempDir()
-		cwd := t.TempDir()
-		longModel := strings.Repeat("a", 205)
-		pid, st, done := spawnDummyProc(t, cwd, []string{"HOME=" + home, "PATH=" + os.Getenv("PATH")}, "--model", longModel)
-		defer done()
-		raw, meta := runHostCmd("claude", int64(pid), st, cwd, home)
+		raw, meta := runHostCmd("claude", int64(pid), st, home)
 		if meta != nil || raw != "" {
-			t.Fatalf("model > 200 chars should be rejected, got raw=%q meta=%+v", raw, meta)
+			t.Fatalf("model > 64 chars should be rejected, got raw=%q meta=%+v", raw, meta)
 		}
 	})
 }

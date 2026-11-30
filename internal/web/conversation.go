@@ -4004,15 +4004,13 @@ func (s *Server) convoFreshStatus(ctx context.Context, sess *term.Session, b *co
 }
 
 // convoFreshDefaultMeta resolves the active/default model for a newly started
-// session with no conversation log yet, in priority order:
-//  1. Live terminal screen (Antigravity status bar, Claude Code startup banner,
-//     Codex status line) — confirmed, reads no files.
-//  2. Process /proc/<pid>/cmdline (--model / -m / -c model=...) — confirmed,
-//     parsed on the host.
-//  3. Process config file (python3 -I on the host using the process's own
-//     CLAUDE_CONFIG_DIR / CODEX_HOME and Codex profile; only the model string
-//     <= 200 chars ever leaves the host) — speculative ("config").
-//  4. None found — returns nil so the UI shows "Default model" with explanation.
+// session with no conversation log yet:
+//   - OpenCode: keeps main's host-side readOpenCodeDefaultModel.
+//   - Claude Code, Codex, Antigravity (never reads config files or environ):
+//     1. Live terminal screen (Antigravity status bar, Claude Code startup
+//     banner, Codex ANSI grey-placeholder status line).
+//     2. Process /proc/<pid>/cmdline (--model / -m / Codex -c model=...).
+//     3. None found — returns nil so the UI shows "Default model" with explanation.
 func (s *Server) convoFreshDefaultMeta(ctx context.Context, sess *term.Session, st *convoState) *convo.Meta {
 	if st == nil || st.bind == nil || sess == nil || sess.Client() == nil {
 		return nil
@@ -4029,9 +4027,16 @@ func (s *Server) convoFreshDefaultMeta(ctx context.Context, sess *term.Session, 
 	}
 	fctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	out := s.resolveFreshScreenMeta(fctx, sess, b)
-	if out == nil {
-		out = s.readFreshProcModel(fctx, sess, b)
+	var out *convo.Meta
+	if b.Agent == "opencode" {
+		if model := strings.TrimSpace(s.readOpenCodeDefaultModel(fctx, sess, b.cwd)); model != "" {
+			out = &convo.Meta{Model: model}
+		}
+	} else {
+		out = s.resolveFreshScreenMeta(fctx, sess, b)
+		if out == nil {
+			out = s.readFreshProcModel(fctx, sess, b)
+		}
 	}
 	st.setFreshMeta(b, began, out)
 	return out

@@ -3857,7 +3857,6 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
   // in its own, in front or not; its menus open upwards from there.
   const chipView = modelChipView({
     metaModel: meta.model,
-    metaModelSource: meta.model_source,
     modelNow: model?.now,
     hasModelSwitch: !!(model && !model.lockedNote),
     hasLockedNote: !!model?.lockedNote,
@@ -3896,7 +3895,6 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
             ) : (
               <span className="convo-runs-model-label">
                 <span className="convo-runs-model-name">{shortModelName(chipView.model!)}</span>
-                {chipView.isDefaultGuess && <span className="convo-runs-model-default">{t('convo.modelDefaultSuffix')}</span>}
                 {modelShowsEffort && <span className="convo-runs-model-effort">{effortName(shownEffort!)}</span>}
               </span>
             )}
@@ -3910,7 +3908,6 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
             <ModelGlyph model={chipView.model!} size={13} />
             <span className="convo-runs-model-label">
               <span className="convo-runs-model-name">{shortModelName(chipView.model!)}</span>
-              {chipView.isDefaultGuess && <span className="convo-runs-model-default">{t('convo.modelDefaultSuffix')}</span>}
               {modelShowsEffort && <span className="convo-runs-model-effort">{effortName(shownEffort!)}</span>}
             </span>
           </span>

@@ -860,7 +860,6 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 .convo-runs-model { flex: 0 1 auto; min-width: 0; max-width: 240px; overflow: hidden; }
 .convo-runs-model-label { display: inline-flex; align-items: baseline; flex: 0 1 auto; min-width: 0; overflow: hidden; }
 .convo-runs-model-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.convo-runs-model-default { flex: none; white-space: pre; color: var(--term-fg-3); }
 /* How hard it thinks, beside the model as Claude Code's own line has it */
 .convo-runs-effort { flex: 0 0 auto; }
 .convo-runs-branch svg { flex: none; }

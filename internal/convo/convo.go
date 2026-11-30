@@ -472,8 +472,8 @@ const (
 type Meta struct {
 	Model string `json:"model,omitempty"` // the model's id, as the API named it
 	// ModelSource says where Model came from before the first message is logged:
-	// "screen" (live terminal UI), "cmdline" (process argv), or "config"
-	// (configured default file, speculative). Empty once recorded in the log.
+	// "screen" (live terminal UI) or "cmdline" (process argv). Empty once
+	// recorded in the log.
 	ModelSource string `json:"model_source,omitempty"`
 	Mode        string `json:"mode,omitempty"` // the permission mode: default, acceptEdits, plan, auto, ...
 	// Collab: (Codex) its collaboration mode, "default" or "plan" (Shift+Tab

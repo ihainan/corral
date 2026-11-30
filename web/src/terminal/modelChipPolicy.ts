@@ -60,7 +60,7 @@ export function shouldShowRuns(opts: {
   return opts.status === 'none' && opts.reason === 'no_log' && (opts.hasModelSwitch || !!opts.metaModel)
 }
 
-export type ModelSource = 'log' | 'screen' | 'cmdline' | 'config'
+export type ModelSource = 'log' | 'screen' | 'cmdline'
 
 export interface ModelChipView {
   visible: boolean
@@ -68,13 +68,11 @@ export interface ModelChipView {
   locked: boolean
   model?: string
   useDefaultLabel: boolean
-  isDefaultGuess: boolean
   showDefaultExplain: boolean
 }
 
 export function modelChipView(opts: {
   metaModel?: string
-  metaModelSource?: ModelSource
   modelNow?: string
   hasModelSwitch: boolean
   hasLockedNote?: boolean
@@ -83,9 +81,6 @@ export function modelChipView(opts: {
   const locked = !opts.hasModelSwitch && !!opts.hasLockedNote
   const visible = !!model || opts.hasModelSwitch || locked
   const useDefaultLabel = visible && !model
-  // Source 3 ("config") is speculative (may be overridden by env/flags/account);
-  // an explicit in-session pick (modelNow) supersedes it.
-  const isDefaultGuess = !opts.modelNow && !!opts.metaModel && opts.metaModelSource === 'config'
   const showDefaultExplain = useDefaultLabel && !locked
   return {
     visible,
@@ -93,17 +88,14 @@ export function modelChipView(opts: {
     locked,
     model,
     useDefaultLabel,
-    isDefaultGuess,
     showDefaultExplain,
   }
 }
 
 // Before the first message, only confirmed sources (log, live screen, process
 // cmdline, or an explicit user switch) may mark a picker row as "current".
-// Speculative config defaults ("config") and unknown models must NOT mark a row
-// as current — otherwise clicking that row leaves modelMoved === false and
-// disables the Apply button.
-export function canMarkModelAsCurrent(shownModel?: string, source?: ModelSource): boolean {
-  if (!shownModel) return false
-  return source !== 'config'
+// Unknown models (no shownModel) must NOT mark a row as current — otherwise
+// clicking that row leaves modelMoved === false and disables the Apply button.
+export function canMarkModelAsCurrent(shownModel?: string, _source?: ModelSource): boolean {
+  return !!shownModel
 }

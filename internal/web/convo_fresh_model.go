@@ -15,24 +15,20 @@ import (
 	"github.com/ihainan/corral/internal/term"
 )
 
-// Fresh-session (pre-first-message) model detection in priority order:
+// Fresh-session (pre-first-message) model detection for Claude Code, Codex,
+// and Antigravity in priority order (never reads config files or process
+// environment variables):
 //  1. Live screen ("screen"): Antigravity status bar, Claude Code startup
 //     banner (structurally framed above an empty input box), Codex bottom
 //     status line (below an ANSI grey/dim placeholder input with no non-grey
 //     draft text). Skipped whenever any unsent draft sits in the input box or
-//     when Codex screen lacks ANSI color. Confirmed; never reads files.
-//  2. Process argv ("cmdline"): /proc/<pid>/cmdline --model / -m / -c model=...
-//     parsed on the host skipping known option values (handling optional-value
-//     flags like --resume/-r) and stopping at "--"; only known model families
-//     (<= 64 chars) pass. If a model flag is present with a rejected value,
-//     detection stops (no fallback to config).
-//  3. Process config ("config"): host-side python3 -I reads only the model
-//     field from the process's own config directory (using HOME,
-//     CLAUDE_CONFIG_DIR, CODEX_HOME from /proc/<pid>/environ on-host, never
-//     returned) and Codex profile; skipped for Claude when --settings or
-//     --setting-sources is passed; if a higher-priority source defines model
-//     with a rejected value, detection stops without falling back.
-//  4. None found: nil Meta; frontend displays "Default model" with explanation.
+//     when Codex screen lacks ANSI color.
+//  2. Process argv ("cmdline"): host-side python3 -I reads ONLY /proc/<pid>/stat
+//     (start-time check) and /proc/<pid>/cmdline (--model / -m / Codex
+//     -c model=...), skipping known option values (handling optional-value
+//     flags like --resume/-r) and stopping at "--"; only ASCII known model
+//     families (<= 64 chars) pass.
+//  3. None found: nil Meta; frontend displays "Default model" with explanation.
 
 const (
 	freshModelMaxLen = 64
@@ -40,14 +36,24 @@ const (
 )
 
 var (
-	// Known model family patterns (matched on lowercased core after optional
-	// provider prefix and optional trailing "[1m]"). Mirrored verbatim in
-	// freshProcModelScript on the host.
+	// Known model family patterns (matched on lowercased ASCII core after
+	// optional trailing "[1m]", optional OpenRouter colon suffix, and optional
+	// provider prefix). Mirrored verbatim in freshProcModelScript on the host.
 	freshFamilyClaudeAliasRe = regexp.MustCompile(`^(?:opus|sonnet|haiku|opusplan|default)$`)
 	freshFamilyClaudeIDRe    = regexp.MustCompile(`^claude-[a-z0-9][a-z0-9.-]*(?:@[0-9]{8})?$`)
 	freshFamilyBedrockRe     = regexp.MustCompile(`^(?:(?:us|eu|apac|global)\.)?anthropic\.claude-[a-z0-9][a-z0-9.-]*(?:-v[0-9]+:[0-9]+)?$`)
-	freshFamilyOpenAIRe      = regexp.MustCompile(`^(?:gpt-[a-z0-9][a-z0-9.-]*|o[0-9]+(?:-[a-z0-9][a-z0-9.-]*)?|codex-[a-z0-9][a-z0-9.-]*)$`)
+	freshFamilyOpenAIRe      = regexp.MustCompile(`^(?:gpt-[a-z0-9][a-z0-9.-]*|chatgpt-[a-z0-9][a-z0-9.-]*|o[0-9]+(?:-[a-z0-9][a-z0-9.-]*)?|codex-[a-z0-9][a-z0-9.-]*)$`)
 	freshFamilyGeminiRe      = regexp.MustCompile(`^gemini-[a-z0-9][a-z0-9.-]*$`)
+
+	freshColonSuffixes = map[string]bool{
+		"free":     true,
+		"thinking": true,
+		"beta":     true,
+		"extended": true,
+		"online":   true,
+		"nitro":    true,
+		"floor":    true,
+	}
 
 	freshHasLetterRe = regexp.MustCompile(`[A-Za-z]`)
 	freshPureAlnumRe = regexp.MustCompile(`^[A-Za-z0-9]+$`)
@@ -95,26 +101,33 @@ var (
 	}
 )
 
-// isValidProcModel enforces the P1 known-model-family allowlist (identical to
+// isValidProcModel enforces the known-model-family allowlist (identical to
 // valid_model in freshProcModelScript on the host):
-//   - total length 1..64, case-insensitive, optional trailing "[1m]"
+//   - strict printable non-space ASCII (0x21..0x7e), length 1..64
+//   - case-insensitive, optional trailing "[1m]"
+//   - optional OpenRouter colon suffix (free|thinking|beta|extended|online|nitro|floor)
 //   - optional provider prefix: "openrouter/" and/or one of "anthropic/",
 //     "openai/", "google/"
 //   - core must match one of the known families: Claude aliases/IDs (including
 //     Vertex @YYYYMMDD), Bedrock anthropic.claude-... (never ARN), OpenAI/Codex
-//     (gpt-/o<digit>/codex-), or Gemini (gemini-)
+//     (gpt-/chatgpt-/o<digit>/codex-), or Gemini (gemini-)
 //   - no [-_./:@]-separated pure-alphanumeric segment of length >= 24.
 func isValidProcModel(s string) bool {
 	if s == "" || len(s) > freshModelMaxLen {
 		return false
 	}
-	for _, r := range s {
-		if r < 0x21 || r == 0x7f {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x21 || s[i] > 0x7e {
 			return false
 		}
 	}
 	low := strings.ToLower(s)
 	core := strings.TrimSuffix(low, "[1m]")
+	if idx := strings.LastIndexByte(core, ':'); idx > 0 {
+		if freshColonSuffixes[core[idx+1:]] {
+			core = core[:idx]
+		}
+	}
 	if rest, ok := strings.CutPrefix(core, "openrouter/"); ok {
 		core = rest
 	}
@@ -492,27 +505,22 @@ func agyEffortFromModelID(model string) string {
 }
 
 // freshProcModelScript runs on the host under `python3 -I` (isolated mode).
-// It inspects ONLY the bound process's /proc/<pid>/cmdline (Source 2) and, if
-// no CLI flag sets the model (and Claude did not pass --settings or
-// --setting-sources), reads ONLY the configured model field from that
-// process's config file using HOME / CLAUDE_CONFIG_DIR / CODEX_HOME from
-// /proc/<pid>/environ (Source 3). Whenever a higher-priority source specifies
-// a model field whose value is rejected by the known-model-family allowlist,
-// detection stops immediately without falling back to any lower-priority
-// source. Environment variables, secrets, rejected values, and raw config
-// contents are never printed — stdout is at most one short line:
+// It reads ONLY /proc/<pid>/stat (to verify process start time) and
+// /proc/<pid>/cmdline (to extract an explicit --model / -m / Codex -c model=
+// flag). It NEVER reads /proc/<pid>/environ or any config file (settings.json,
+// config.toml, opencode.json, etc.). Stdout is at most one short ASCII line:
 //
-//	<source>\t<model>[\t<effort>]\n
+//	cmdline\t<model>[\t<effort>]\n
 //
-// where <source> is "cmdline" or "config" and <model> matches the known-family
-// allowlist (<= 64 chars).
-const freshProcModelScript = `import json, os, re, sys
+// where <model> matches the ASCII known-family allowlist (<= 64 chars).
+const freshProcModelScript = `import re, sys
 
 EFFORTS = {'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'}
+COLON_SUFFIXES = {'free', 'thinking', 'beta', 'extended', 'online', 'nitro', 'floor'}
 CLAUDE_ALIAS_RE = re.compile(r'^(?:opus|sonnet|haiku|opusplan|default)$')
 CLAUDE_ID_RE = re.compile(r'^claude-[a-z0-9][a-z0-9.-]*(?:@[0-9]{8})?$')
 BEDROCK_RE = re.compile(r'^(?:(?:us|eu|apac|global)\.)?anthropic\.claude-[a-z0-9][a-z0-9.-]*(?:-v[0-9]+:[0-9]+)?$')
-OPENAI_RE = re.compile(r'^(?:gpt-[a-z0-9][a-z0-9.-]*|o[0-9]+(?:-[a-z0-9][a-z0-9.-]*)?|codex-[a-z0-9][a-z0-9.-]*)$')
+OPENAI_RE = re.compile(r'^(?:gpt-[a-z0-9][a-z0-9.-]*|chatgpt-[a-z0-9][a-z0-9.-]*|o[0-9]+(?:-[a-z0-9][a-z0-9.-]*)?|codex-[a-z0-9][a-z0-9.-]*)$')
 GEMINI_RE = re.compile(r'^gemini-[a-z0-9][a-z0-9.-]*$')
 PURE_ALNUM_RE = re.compile(r'^[a-z0-9]+$')
 
@@ -520,7 +528,7 @@ CLAUDE_VALUE_FLAGS = {
     '--system-prompt', '--system-prompt-file',
     '--append-system-prompt', '--append-system-prompt-file',
     '--settings', '--setting-sources',
-    '--name', '--agent', '--agents', '--fallback-model', '--effort',
+    '-n', '--name', '--agent', '--agents', '--fallback-model', '--effort',
     '--mcp-config', '--add-dir',
     '--allowedTools', '--allowed-tools',
     '--disallowedTools', '--disallowed-tools',
@@ -534,34 +542,26 @@ CLAUDE_OPT_VALUE_FLAGS = {
     '--from-pr', '--teleport', '--remote',
 }
 CODEX_VALUE_FLAGS = {
-    '-C', '--cd', '-s', '--sandbox', '-a', '--ask-for-approval',
-    '-i', '--image', '--add-dir', '--local-provider',
+    '-p', '--profile', '-C', '--cd', '-s', '--sandbox',
+    '-a', '--ask-for-approval', '-i', '--image',
+    '--add-dir', '--local-provider',
 }
-
-def clean_small(s):
-    if not isinstance(s, str):
-        return ''
-    s = s.strip()
-    if not s or len(s) > 200:
-        return ''
-    for ch in s:
-        o = ord(ch)
-        if o < 32 or o == 127:
-            return ''
-    return s
 
 def valid_model(s):
     if not isinstance(s, str):
         return ''
     s = s.strip()
-    if not s or len(s) > 64:
+    if not s or len(s) > 64 or not s.isascii():
         return ''
     for ch in s:
         o = ord(ch)
-        if o < 33 or o == 127:
+        if o < 33 or o > 126:
             return ''
     low = s.lower()
     core = low[:-4] if low.endswith('[1m]') else low
+    idx = core.rfind(':')
+    if idx > 0 and core[idx + 1:] in COLON_SUFFIXES:
+        core = core[:idx]
     if core.startswith('openrouter/'):
         core = core[11:]
     for p in ('anthropic/', 'openai/', 'google/'):
@@ -603,31 +603,23 @@ def proc_matches(pid, want_start):
     except Exception:
         return False
 
-def parse_codex_kv(kv, model, effort, profile, saw_model):
+def parse_codex_kv(kv, model, effort):
     if '=' not in kv:
-        return model, effort, profile, saw_model
+        return model, effort
     k, v = kv.split('=', 1)
     k = k.strip()
     raw_v = unquote(v)
     if k == 'model':
-        saw_model = True
         model = valid_model(raw_v)
     elif k == 'model_reasoning_effort':
-        ev = clean_small(raw_v).lower()
+        ev = raw_v.strip().lower()
         if ev in EFFORTS:
             effort = ev
-    elif k == 'profile':
-        pv = clean_small(raw_v)
-        if pv:
-            profile = pv
-    return model, effort, profile, saw_model
+    return model, effort
 
 def parse_cmdline(argv, agent):
     model = ''
     effort = ''
-    profile = ''
-    saw_model = False
-    skip_config = False
     i = 1
     n = len(argv)
     while i < n:
@@ -635,7 +627,6 @@ def parse_cmdline(argv, agent):
         if a == '--':
             break
         if a in ('--model', '-m'):
-            saw_model = True
             if i + 1 < n:
                 model = valid_model(argv[i + 1])
                 i += 2
@@ -644,24 +635,14 @@ def parse_cmdline(argv, agent):
             i += 1
             continue
         if a.startswith('--model='):
-            saw_model = True
             model = valid_model(a[8:])
             i += 1
             continue
         if a.startswith('-m='):
-            saw_model = True
             model = valid_model(a[3:])
             i += 1
             continue
         if agent == 'claude':
-            if a in ('--settings', '--setting-sources'):
-                skip_config = True
-                i += 2
-                continue
-            if a.startswith('--settings=') or a.startswith('--setting-sources='):
-                skip_config = True
-                i += 1
-                continue
             if a in CLAUDE_OPT_VALUE_FLAGS:
                 if i + 1 < n and not argv[i + 1].startswith('-'):
                     i += 2
@@ -674,32 +655,19 @@ def parse_cmdline(argv, agent):
         elif agent == 'codex':
             if a in ('-c', '--config'):
                 if i + 1 < n:
-                    model, effort, profile, saw_model = parse_codex_kv(argv[i + 1], model, effort, profile, saw_model)
+                    model, effort = parse_codex_kv(argv[i + 1], model, effort)
                 i += 2
                 continue
             if a.startswith('-c=') or a.startswith('--config='):
                 kv = a.split('=', 1)[1]
-                model, effort, profile, saw_model = parse_codex_kv(kv, model, effort, profile, saw_model)
-                i += 1
-                continue
-            if a in ('-p', '--profile'):
-                if i + 1 < n:
-                    pv = clean_small(argv[i + 1])
-                    if pv:
-                        profile = pv
-                i += 2
-                continue
-            if a.startswith('--profile=') or a.startswith('-p='):
-                pv = clean_small(a.split('=', 1)[1])
-                if pv:
-                    profile = pv
+                model, effort = parse_codex_kv(kv, model, effort)
                 i += 1
                 continue
             if a in CODEX_VALUE_FLAGS:
                 i += 2
                 continue
         i += 1
-    return model, effort, profile, saw_model, skip_config
+    return model, effort
 
 def read_cmdline(pid):
     try:
@@ -714,271 +682,43 @@ def read_cmdline(pid):
         parts = parts[:-1]
     return [p.decode('utf-8', 'replace') for p in parts]
 
-def read_proc_env_vars(pid, keys):
-    out = {}
-    if pid <= 0:
-        return out
-    try:
-        with open(f'/proc/{pid}/environ', 'rb') as f:
-            raw = f.read(262144)
-    except Exception:
-        return out
-    wanted = {k.encode('ascii') + b'=': k for k in keys}
-    for item in raw.split(b'\x00'):
-        for prefix, k in wanted.items():
-            if k not in out and item.startswith(prefix):
-                val = item[len(prefix):].decode('utf-8', 'replace')
-                if val and '\n' not in val and '\r' not in val and '\x00' not in val:
-                    out[k] = val
-                break
-    return out
-
-def resolve_proc_dir(pid, raw_val, default_dir):
-    if not raw_val:
-        return default_dir
-    if os.path.isabs(raw_val):
-        return raw_val
-    if pid > 0:
-        try:
-            pcwd = os.readlink(f'/proc/{pid}/cwd')
-            if os.path.isabs(pcwd):
-                return os.path.join(pcwd, raw_val)
-        except Exception:
-            pass
-    return default_dir
-
-def strip_toml_comment(s):
-    in_dq = False
-    in_sq = False
-    esc = False
-    for idx, ch in enumerate(s):
-        if esc:
-            esc = False
-            continue
-        if in_dq:
-            if ch == '\\':
-                esc = True
-            elif ch == '"':
-                in_dq = False
-        elif in_sq:
-            if ch == "'":
-                in_sq = False
-        else:
-            if ch == '"':
-                in_dq = True
-            elif ch == "'":
-                in_sq = True
-            elif ch == '#':
-                return s[:idx]
-    return s
-
-def parse_toml_basic(raw):
-    top = {}
-    profiles = {}
-    cur_prof = None
-    in_top = True
-    for line in raw.splitlines():
-        s = strip_toml_comment(line).strip()
-        if not s:
-            continue
-        if s.startswith('[') and s.endswith(']'):
-            hdr = s[1:-1].strip()
-            in_top = False
-            cur_prof = None
-            m = re.match(r'^profiles\.(.+)$', hdr)
-            if m:
-                pk = m.group(1).strip()
-                if '.' not in pk or (len(pk) >= 2 and pk[0] == pk[-1] and pk[0] in ('"', "'")):
-                    cur_prof = unquote(pk)
-                    profiles.setdefault(cur_prof, {})
-            continue
-        if '=' not in s:
-            continue
-        k, v = s.split('=', 1)
-        k = k.strip()
-        if k not in ('model', 'profile', 'model_reasoning_effort'):
-            continue
-        v = v.strip()
-        if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
-            if v[0] == '"':
-                try:
-                    val = json.loads(v)
-                except Exception:
-                    val = v[1:-1]
-            else:
-                val = v[1:-1]
-        else:
-            continue
-        if in_top:
-            top[k] = val
-        elif cur_prof is not None:
-            profiles[cur_prof][k] = val
-    top['profiles'] = profiles
-    return top
-
-def parse_codex_toml(path):
-    try:
-        with open(path, 'r', encoding='utf-8', errors='replace') as f:
-            raw = f.read(262144)
-    except Exception:
-        return {}
-    try:
-        import tomllib
-        d = tomllib.loads(raw)
-        if isinstance(d, dict):
-            return d
-    except Exception:
-        pass
-    return parse_toml_basic(raw)
-
-def read_json_model_field(path):
-    try:
-        with open(path, 'r', encoding='utf-8', errors='replace') as f:
-            raw = f.read(262144)
-        d = json.loads(raw)
-    except Exception:
-        return False, ''
-    if not isinstance(d, dict):
-        return False, ''
-    raw_m = d.get('model')
-    if not isinstance(raw_m, str) or not raw_m.strip():
-        return False, ''
-    return True, valid_model(raw_m)
-
-def read_opencode_cfg_model(cwd, proc_home):
-    paths = []
-    if isinstance(cwd, str) and cwd:
-        paths += [os.path.join(cwd, 'opencode.json'), os.path.join(cwd, 'opencode.jsonc')]
-    xdg = os.environ.get('XDG_CONFIG_HOME') or os.path.join(proc_home, '.config')
-    for n in ('opencode.json', 'opencode.jsonc', 'config.json'):
-        paths.append(os.path.join(xdg, 'opencode', n))
-    for p in paths:
-        try:
-            with open(p, 'r', encoding='utf-8') as f:
-                raw = f.read(65536)
-        except Exception:
-            continue
-        raw = re.sub(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/', lambda m: m.group(0) if m.group(0).startswith('"') else '', raw)
-        raw = re.sub(r',(\s*[}\]])', r'\1', raw)
-        try:
-            d = json.loads(raw)
-        except Exception:
-            continue
-        if isinstance(d, dict):
-            raw_m = d.get('model')
-            if isinstance(raw_m, str) and raw_m.strip():
-                m = valid_model(raw_m)
-                return m if (m and '/' in m) else ''
-            ag = d.get('agent')
-            if isinstance(ag, dict) and isinstance(ag.get('build'), dict):
-                raw_bm = ag['build'].get('model')
-                if isinstance(raw_bm, str) and raw_bm.strip():
-                    bm = valid_model(raw_bm)
-                    return bm if (bm and '/' in bm) else ''
-    return ''
-
-def emit(src, model, effort=''):
-    model = valid_model(model)
-    if not model:
-        return
-    if effort and effort.lower() in EFFORTS:
-        sys.stdout.write(f'{src}\t{model}\t{effort.lower()}\n')
-    else:
-        sys.stdout.write(f'{src}\t{model}\n')
-
 def main():
     agent = sys.argv[1] if len(sys.argv) > 1 else ''
     pid = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 0
     start = int(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3].isdigit() else 0
-    cwd = sys.argv[4] if len(sys.argv) > 4 else ''
 
-    if pid > 0 and not proc_matches(pid, start):
+    if pid <= 0 or not proc_matches(pid, start):
         return
-
-    cmd_model, cmd_effort, cmd_profile, saw_model, skip_config = ('', '', '', False, False)
-    if pid > 0:
-        argv = read_cmdline(pid)
-        if argv:
-            cmd_model, cmd_effort, cmd_profile, saw_model, skip_config = parse_cmdline(argv, agent)
-            if saw_model:
-                if cmd_model and (agent != 'opencode' or '/' in cmd_model):
-                    emit('cmdline', cmd_model, cmd_effort)
-                return
-
-    if agent == 'claude' and skip_config:
+    argv = read_cmdline(pid)
+    if not argv:
         return
-
-    penv = read_proc_env_vars(pid, ('HOME', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME'))
-    proc_home = penv.get('HOME', '')
-    if not proc_home or not os.path.isabs(proc_home):
-        proc_home = os.path.expanduser('~')
-
-    if agent == 'claude':
-        cfg_dir = resolve_proc_dir(pid, penv.get('CLAUDE_CONFIG_DIR', ''), os.path.join(proc_home, '.claude'))
-        paths = []
-        if cwd:
-            paths += [os.path.join(cwd, '.claude', 'settings.local.json'), os.path.join(cwd, '.claude', 'settings.json')]
-        paths += [os.path.join(cfg_dir, 'settings.local.json'), os.path.join(cfg_dir, 'settings.json')]
-        for p in paths:
-            present, m = read_json_model_field(p)
-            if present:
-                if m:
-                    emit('config', m)
-                return
-    elif agent == 'codex':
-        codex_home = resolve_proc_dir(pid, penv.get('CODEX_HOME', ''), os.path.join(proc_home, '.codex'))
-        data = parse_codex_toml(os.path.join(codex_home, 'config.toml'))
-        if isinstance(data, dict):
-            prof = cmd_profile or clean_small(data.get('profile'))
-            psec = None
-            profs = data.get('profiles')
-            if prof and isinstance(profs, dict) and isinstance(profs.get(prof), dict):
-                psec = profs[prof]
-            e = cmd_effort or (clean_small(psec.get('model_reasoning_effort')) if psec else '') or clean_small(data.get('model_reasoning_effort'))
-            raw_pm = psec.get('model') if psec else None
-            if isinstance(raw_pm, str) and raw_pm.strip():
-                m = valid_model(raw_pm)
-                if m:
-                    emit('config', m, e)
-                return
-            raw_tm = data.get('model')
-            if isinstance(raw_tm, str) and raw_tm.strip():
-                m = valid_model(raw_tm)
-                if m:
-                    emit('config', m, e)
-                return
-    elif agent == 'agy':
-        present, m = read_json_model_field(os.path.join(proc_home, '.gemini', 'antigravity-cli', 'settings.json'))
-        if present and m:
-            emit('config', m)
-            return
-    elif agent == 'opencode':
-        m = read_opencode_cfg_model(cwd, proc_home)
-        if m:
-            emit('config', m)
-            return
+    model, effort = parse_cmdline(argv, agent)
+    model = valid_model(model)
+    if not model:
+        return
+    if effort and effort in EFFORTS:
+        sys.stdout.write(f'cmdline\t{model}\t{effort}\n')
+    else:
+        sys.stdout.write(f'cmdline\t{model}\n')
 
 main()
 `
 
 // freshProcModelCommand builds a fixed read-only host command that uses
-// python3 -I to read /proc/<pid>/cmdline and, if needed, only a known-family
-// model field of the process's config file (resolving HOME / CLAUDE_CONFIG_DIR
-// / CODEX_HOME from /proc/<pid>/environ on the host without ever returning env
-// vars or config contents).
-func freshProcModelCommand(agent string, pid, start int64, cwd string) string {
+// python3 -I to read ONLY /proc/<pid>/stat and /proc/<pid>/cmdline for an
+// explicit model flag (never reading /proc/<pid>/environ or any config file).
+func freshProcModelCommand(agent string, pid, start int64) string {
 	switch agent {
-	case "claude", "codex", "agy", "opencode":
+	case "claude", "codex", "agy":
 	default:
 		return ""
 	}
 	sh := `command -v python3 >/dev/null 2>&1 || exit 3
-exec python3 -I -c ` + sshx.QuoteShell(freshProcModelScript) + ` "$1" "$2" "$3" "$4"`
+exec python3 -I -c ` + sshx.QuoteShell(freshProcModelScript) + ` "$1" "$2" "$3"`
 	return "sh -c " + sshx.QuoteShell(sh) + " corral " +
 		sshx.QuoteShell(agent) + " " +
 		sshx.QuoteShell(strconv.FormatInt(pid, 10)) + " " +
-		sshx.QuoteShell(strconv.FormatInt(start, 10)) + " " +
-		sshx.QuoteShell(cwd)
+		sshx.QuoteShell(strconv.FormatInt(start, 10))
 }
 
 func parseFreshProcModelOutput(agent string, raw []byte) *convo.Meta {
@@ -993,20 +733,12 @@ func parseFreshProcModelOutput(agent string, raw []byte) *convo.Meta {
 	if len(parts) < 2 || len(parts) > 3 {
 		return nil
 	}
-	src := parts[0]
-	if src != "cmdline" && src != "config" {
+	if parts[0] != "cmdline" {
 		return nil
 	}
 	model := strings.TrimSpace(parts[1])
 	if !isValidProcModel(model) {
 		return nil
-	}
-	if agent == "opencode" {
-		p, id, ok := splitOpenCodeModelRef(model)
-		if !ok {
-			return nil
-		}
-		model = p + "/" + id
 	}
 	var effort string
 	if len(parts) == 3 {
@@ -1017,7 +749,7 @@ func parseFreshProcModelOutput(agent string, raw []byte) *convo.Meta {
 	}
 	return &convo.Meta{
 		Model:       model,
-		ModelSource: src,
+		ModelSource: "cmdline",
 		Effort:      effort,
 	}
 }
@@ -1187,7 +919,7 @@ func (s *Server) resolveFreshScreenMeta(ctx context.Context, sess *term.Session,
 }
 
 func (s *Server) readFreshProcModel(ctx context.Context, sess *term.Session, b *convoBind) *convo.Meta {
-	cmd := freshProcModelCommand(b.Agent, b.PID, b.Start, b.cwd)
+	cmd := freshProcModelCommand(b.Agent, b.PID, b.Start)
 	if cmd == "" {
 		return nil
 	}
