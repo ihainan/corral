@@ -72,11 +72,11 @@ func devinInInput(screen, text string) (waiting, known bool) {
 	default:
 		return false, false
 	}
-	want := strings.Join(strings.Fields(text), " ")
+	want := strings.Join(strings.Fields(text), "")
 	if want == "" {
 		return false, true
 	}
-	got := strings.Join(strings.Fields(s.Draft), " ")
+	got := strings.Join(strings.Fields(s.Draft), "")
 	head := want
 	if len(head) > 24 {
 		head = head[:24]
@@ -85,15 +85,16 @@ func devinInInput(screen, text string) (waiting, known bool) {
 }
 
 // devinTypedWhole reports whether Devin's input box currently holds the exact
-// message that was sent (full equality after whitespace normalization; safe to
-// re-press Enter).
+// message that was sent (comparing with all whitespace removed so soft line
+// wrapping inside narrow panes, including mid-word or mid-CJK breaks, still
+// matches while appended or replaced text is refused).
 func devinTypedWhole(screen, text string) bool {
 	s := convo.ParseDevinScreen(screen)
 	if s.State != convo.DevinStateDraft {
 		return false
 	}
-	want := strings.Join(strings.Fields(text), " ")
-	got := strings.Join(strings.Fields(s.Draft), " ")
+	want := strings.Join(strings.Fields(text), "")
+	got := strings.Join(strings.Fields(s.Draft), "")
 	if want == "" || got == "" {
 		return false
 	}

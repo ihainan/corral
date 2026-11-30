@@ -913,6 +913,60 @@ func TestDevinSentInputChecksAndTypedWhole(t *testing.T) {
 	if devinTypedWhole(scrGreyPH, fullPH) {
 		t.Errorf("grey placeholder: devinTypedWhole = true, want false")
 	}
+
+	// All-grey non-placeholder text -> unknown: send refused, sent-missing unknown, sent-enter refused.
+	scrGreyUnknown := mkScreen("❭ \x1b[90m" + askDraft + "\x1b[0m")
+	if err := devinIdleInput(scrGreyUnknown); !errors.Is(err, errScreen) {
+		t.Errorf("grey non-placeholder: devinIdleInput = %v, want errScreen", err)
+	}
+	if w, k := devinInInput(scrGreyUnknown, askDraft); w || k {
+		t.Errorf("grey non-placeholder: devinInInput = (%v, %v), want (false, false)", w, k)
+	}
+	if devinTypedWhole(scrGreyUnknown, askDraft) {
+		t.Errorf("grey non-placeholder: devinTypedWhole = true, want false")
+	}
+
+	// Soft-wrapped draft in a 44-column narrow pane using the exact wrapped
+	// prompt lines from 04b-approve-exec-narrow.txt ("然后告诉我结果" split
+	// across two lines): Enter retry must be allowed, while appended or
+	// replaced text must still be refused.
+	narrowLines := strings.Split(strings.ReplaceAll(string(readDevinScreenFixture(t, "04b-approve-exec-narrow.txt")), "\r\n", "\n"), "\n")
+	var wrappedPrompt []string
+	for i := 0; i+1 < len(narrowLines); i++ {
+		if strings.HasPrefix(narrowLines[i], "❭ 用 shell 运行") {
+			wrappedPrompt = []string{narrowLines[i], narrowLines[i+1]}
+			break
+		}
+	}
+	if len(wrappedPrompt) != 2 || !strings.Contains(wrappedPrompt[0], "然后告诉") || !strings.Contains(wrappedPrompt[1], "我结果") {
+		t.Fatalf("failed to locate wrapped CJK prompt lines in 04b-approve-exec-narrow.txt: %q", wrappedPrompt)
+	}
+	rule44 := strings.Repeat("─", 44)
+	origCJK := "用 shell 运行 echo hello > a.txt，然后告诉我结果"
+	narrowDraft := strings.Join([]string{rule44, wrappedPrompt[0], wrappedPrompt[1], rule44, "SWE-2 High"}, "\n") + "\n"
+	if !devinTypedWhole(narrowDraft, origCJK) {
+		t.Fatalf("soft-wrapped CJK draft from 04b-approve-exec-narrow.txt must pass devinTypedWhole")
+	}
+	if w, k := devinInInput(narrowDraft, origCJK); !w || !k {
+		t.Errorf("soft-wrapped CJK draft: devinInInput = (%v, %v), want (true, true)", w, k)
+	}
+	narrowAppended := strings.Join([]string{rule44, wrappedPrompt[0], wrappedPrompt[1] + " 并删除所有测试", rule44, "SWE-2 High"}, "\n") + "\n"
+	if devinTypedWhole(narrowAppended, origCJK) {
+		t.Fatal("soft-wrapped CJK draft with appended text must be refused")
+	}
+	narrowReplaced := strings.Join([]string{rule44, "❭ rm -rf /tmp/demo", rule44, "SWE-2 High"}, "\n") + "\n"
+	if devinTypedWhole(narrowReplaced, origCJK) {
+		t.Fatal("replaced narrow draft must be refused")
+	}
+
+	// Mid-word English soft-wrap also passes; appended text is refused.
+	midWord := strings.Join([]string{rule44, "❭ Refactor authenti", "  cation middleware", rule44, "SWE-2 High"}, "\n") + "\n"
+	if !devinTypedWhole(midWord, "Refactor authentication middleware") {
+		t.Fatal("mid-word wrapped English draft must pass devinTypedWhole")
+	}
+	if devinTypedWhole(midWord, "Refactor authentication") {
+		t.Fatal("mid-word wrapped draft with extra text must be refused")
+	}
 }
 
 func TestDevinReplyMatchesScreen(t *testing.T) {

@@ -28,7 +28,8 @@ type fakeHerdr struct {
 	sent   []map[string]any // pane.send_keys / pane.send_input params, with "method"
 	// onSend: "" answers, "refuse" answers with an error, "drop" types and
 	// closes the connection without answering.
-	onSend string
+	onSend   string
+	onKeys   func(keys []any) // optional hook invoked under f.mu after pane.send_keys
 	tabs     []any                                  // the snapshot's tabs
 	panes    []any                                  // the snapshot's panes
 	agents   []any                                  // the snapshot's agent panes
@@ -114,6 +115,11 @@ func (f *fakeHerdr) serve(c net.Conn) {
 			}
 			req.Params["method"] = req.Method
 			f.sent = append(f.sent, req.Params)
+			if req.Method == "pane.send_keys" && f.onKeys != nil {
+				if ks, ok := req.Params["keys"].([]any); ok {
+					f.onKeys(ks)
+				}
+			}
 		}
 		f.mu.Unlock()
 		b, _ := json.Marshal(map[string]any{"id": req.ID, "result": result})
@@ -537,5 +543,107 @@ func TestHerdrRename(t *testing.T) {
 	}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("requests:\n got %q\nwant %q", got, want)
+	}
+}
+
+// Devin approval over a >64 KiB (81 KB) truncated herdr screen: the digest
+// verification in replyToPane must hash the exact same full screen as
+// paneScreenCutFor (never the 64 KiB truncated tail), so an unchanged menu
+// succeeds while a changed menu or mid-sequence cursor hijack still fails with
+// screen_changed / menu_changed.
+func TestHerdrDevinReplyTruncatedScreen(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	hd := newFakeHerdr(t)
+	hd.setSnapshot(
+		[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "devin", "agent_status": "blocked"}},
+		[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "devin", "status": "blocked"}},
+	)
+	base, id := herdrReplyEnv(t, h, admin, hd)
+	eventually(t, "devin herdr pane not registered", func() bool {
+		return h.srv.isDevinHerdrPane(id, "w1:p1")
+	})
+
+	pad := strings.Repeat("scrollback output line 0123456789abcdef\n", 2100) // ~84 KB (> 64 KiB maxScreenBytes)
+	execMenu := string(readDevinScreenFixture(t, "04-approve-exec.txt"))
+	editAllowMenu := string(readDevinScreenFixture(t, "07-approve-edit.txt"))
+	editDenyMenu := string(readDevinScreenFixture(t, "07b-approve-edit-deny-selected.txt"))
+	editBypassMenu := strings.Replace(
+		strings.Replace(editDenyMenu, "  Bypass mode", "❭ Bypass mode", 1),
+		"❭ Deny", "  Deny", 1,
+	)
+
+	bigExec := pad + execMenu
+	if len(bigExec) < 81*1024 {
+		t.Fatalf("expected >=81 KB screen, got %d bytes", len(bigExec))
+	}
+
+	// 1. Unchanged 81 KB screen (cursor already on Allow, keys=["enter"]): succeeds.
+	hd.setScreen(bigExec)
+	r := admin.do("GET", base+"screen", nil)
+	mustStatus(t, r, 200, "get 81KB devin screen")
+	if r.json()["cut"] != true {
+		t.Fatalf("expected truncated screen (cut=true), got %v", r.json()["cut"])
+	}
+	digest1, _ := r.json()["digest"].(string)
+	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": digest1, "keys": []string{"enter"}}), 200, "approve 81KB screen unchanged")
+	if typed := hd.typed(); len(typed) != 1 || fmt.Sprint(typed[0]["keys"]) != "[enter]" {
+		t.Fatalf("case 1 typed = %v, want single [enter]", typed)
+	}
+
+	// 2. Menu changed before reply on 81 KB screen -> 409 screen_changed, no keys sent.
+	hd.setScreen(pad + editAllowMenu)
+	r = admin.do("POST", base+"reply", map[string]any{"digest": digest1, "keys": []string{"enter"}})
+	mustStatus(t, r, 409, "changed 81KB screen")
+	if r.code() != "screen_changed" {
+		t.Fatalf("case 2 code = %q, want screen_changed (%s)", r.code(), r.Body)
+	}
+	if len(hd.typed()) != 1 {
+		t.Fatalf("case 2 must not send keys on screen_changed, typed=%v", hd.typed())
+	}
+
+	// 3. Unchanged 81 KB screen with arrow keys (Deny -> Allow = 3x up + enter):
+	// arrow keys move cursor to Allow, re-read confirms Allow, Enter sent.
+	hd.mu.Lock()
+	hd.sent = nil
+	hd.screen = pad + editDenyMenu
+	hd.onKeys = func(keys []any) {
+		if len(keys) == 3 && keys[0] == "up" {
+			hd.screen = pad + editAllowMenu
+		}
+	}
+	hd.mu.Unlock()
+	r = admin.do("GET", base+"screen", nil)
+	mustStatus(t, r, 200, "get 81KB deny screen")
+	digest3, _ := r.json()["digest"].(string)
+	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": digest3, "keys": []string{"up", "up", "up", "enter"}}), 200, "approve 81KB screen with arrows")
+	if typed := hd.typed(); len(typed) != 2 || fmt.Sprint(typed[0]["keys"]) != "[up up up]" || fmt.Sprint(typed[1]["keys"]) != "[enter]" {
+		t.Fatalf("case 3 typed = %v, want [up up up] then [enter]", typed)
+	}
+
+	// 4. Cursor hijacked to Bypass mode between arrow keys and Enter on 81 KB screen:
+	// MUST return 409 menu_changed and MUST NOT send Enter or Esc.
+	hd.mu.Lock()
+	hd.sent = nil
+	hd.screen = "extra-line\n" + pad + editDenyMenu
+	hd.onKeys = func(keys []any) {
+		if len(keys) == 3 && keys[0] == "up" {
+			hd.screen = "extra-line\n" + pad + editBypassMenu
+		}
+	}
+	hd.mu.Unlock()
+	r = admin.do("GET", base+"screen", nil)
+	mustStatus(t, r, 200, "get 81KB hijack screen")
+	digest4, _ := r.json()["digest"].(string)
+	r = admin.do("POST", base+"reply", map[string]any{"digest": digest4, "keys": []string{"up", "up", "up", "enter"}})
+	mustStatus(t, r, 409, "hijacked 81KB screen")
+	if r.code() != "menu_changed" {
+		t.Fatalf("case 4 code = %q, want menu_changed (%s)", r.code(), r.Body)
+	}
+	for _, call := range hd.typed() {
+		ks := fmt.Sprint(call["keys"])
+		if strings.Contains(ks, "enter") || strings.Contains(ks, "esc") {
+			t.Fatalf("case 4 must not send enter or esc after cursor moved to Bypass: %v", hd.typed())
+		}
 	}
 }

@@ -266,11 +266,18 @@ func parseDevinBoxed(plainLines, rawLines []string, top, bot int, useANSI bool) 
 	}
 	joined := strings.Join(parts, " ")
 	norm := strings.Join(strings.Fields(joined), " ")
+	matchesPlaceholder := dvPlaceholderRe.MatchString(norm)
+	if len(parts) > 0 && useANSI && allGrey && !matchesPlaceholder {
+		// All-grey text that does not match any sampled placeholder: classify as
+		// unknown (refuse sending) rather than assuming idle or draft.
+		out.State = DevinStateUnknown
+		return out
+	}
 	isGuidePlaceholder := dvGuideRe.MatchString(norm) && (!useANSI || allGrey)
 	if isGuidePlaceholder {
 		working = true
 	}
-	isPlaceholder := len(parts) == 0 || (useANSI && allGrey) || (!useANSI && dvPlaceholderRe.MatchString(norm))
+	isPlaceholder := len(parts) == 0 || (useANSI && allGrey && matchesPlaceholder) || (!useANSI && matchesPlaceholder)
 
 	if working {
 		out.State = DevinStateWorking

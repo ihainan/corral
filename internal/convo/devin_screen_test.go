@@ -321,6 +321,21 @@ func TestDevinAskDevinDraftNotPlaceholder(t *testing.T) {
 	if s := ParseDevinScreen(exactTextGreyANSI); s.State != DevinStateIdle || s.Draft != "" {
 		t.Fatalf("exactTextGreyANSI = %+v, want idle", s)
 	}
+
+	// All-grey text that does NOT equal a sampled placeholder (e.g. grey
+	// "Ask Devin to review README") must be classified as unknown (refuse
+	// sending), neither idle nor draft.
+	for _, seq := range []string{"\x1b[90m", "\x1b[38;2;124;124;124m"} {
+		greyNonPlaceholder := strings.Join([]string{
+			rule,
+			"❭ " + seq + "Ask Devin to review README\x1b[0m",
+			rule,
+			"SWE-2 High",
+		}, "\n") + "\n"
+		if s := ParseDevinScreen(greyNonPlaceholder); s.State != DevinStateUnknown || s.Draft != "" {
+			t.Fatalf("greyNonPlaceholder (%q) = %+v, want unknown", seq, s)
+		}
+	}
 }
 
 func TestDevinBoxDigest(t *testing.T) {

@@ -1461,19 +1461,25 @@ func paneScreenCut(ctx context.Context, c *herdr.Client, pane string) (text, dig
 }
 
 func paneScreenCutFor(ctx context.Context, c *herdr.Client, pane string, agy bool) (text, digest string, cut bool, err error) {
+	_, text, digest, cut, err = paneScreenFullFor(ctx, c, pane, agy)
+	return text, digest, cut, err
+}
+
+func paneScreenFullFor(ctx context.Context, c *herdr.Client, pane string, agy bool) (full, text, digest string, cut bool, err error) {
 	if agy {
-		text, err = c.ReadPaneSource(ctx, pane, "recent", 60)
+		full, err = c.ReadPaneSource(ctx, pane, "recent", 60)
 		if err != nil {
-			text, err = c.ReadPane(ctx, pane, 0)
+			full, err = c.ReadPane(ctx, pane, 0)
 		}
 	} else {
-		text, err = c.ReadPane(ctx, pane, 0)
+		full, err = c.ReadPane(ctx, pane, 0)
 	}
 	if err != nil {
-		return "", "", false, err
+		return "", "", "", false, err
 	}
-	text = strings.TrimRight(strings.ReplaceAll(text, "\r\n", "\n"), " \t\n")
-	sum := sha256.Sum256(steadyScreen([]byte(text)))
+	full = strings.TrimRight(strings.ReplaceAll(full, "\r\n", "\n"), " \t\n")
+	sum := sha256.Sum256(steadyScreen([]byte(full)))
+	text = full
 	if len(text) > maxScreenBytes {
 		at := len(text) - maxScreenBytes
 		for at < len(text) && !utf8.RuneStart(text[at]) {
@@ -1481,7 +1487,7 @@ func paneScreenCutFor(ctx context.Context, c *herdr.Client, pane string, agy boo
 		}
 		text, cut = text[at:], true
 	}
-	return text, hex.EncodeToString(sum[:]), cut, nil
+	return full, text, hex.EncodeToString(sum[:]), cut, nil
 }
 
 // answeredFor is how long an answered screen stays answered: the same
@@ -1888,30 +1894,26 @@ func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.
 	defer typer.Close()
 	agyPane := s.isAgyHerdrPane(sess.ID, pane)
 	devinPane := s.isDevinHerdrPane(sess.ID, pane)
-	shown, shownDigest, shownCut, err := paneScreenCutFor(ctx, reader, pane, agyPane)
+	fullShown, shown, shownDigest, shownCut, err := paneScreenFullFor(ctx, reader, pane, agyPane)
+	reader.Close()
 	if err != nil {
-		reader.Close()
 		writeHerdrError(w, err)
 		return
 	}
 	screen := map[string]any{"text": shown, "digest": shownDigest, "cut": shownCut}
 	if shownDigest != digest {
-		reader.Close()
 		writeErrorExtra(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering", screen)
 		return
 	}
 	if lock.digest == digest && time.Since(lock.at) < answeredFor {
-		reader.Close()
 		writeErrorExtra(w, http.StatusConflict, "already_answered", "this screen was just answered; look again before answering", screen)
 		return
 	}
 	if _, err := s.auth.CheckLogin(ctx, loginHash(r)); err != nil {
-		reader.Close()
 		writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
 		return
 	}
 	if still != nil && !still() {
-		reader.Close()
 		writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
 		return
 	}
@@ -1919,22 +1921,25 @@ func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.
 	if devinPane && text == "" && len(keys) > 0 {
 		var code, msg string
 		var ok bool
-		devinWantLabel, code, msg, ok = devinReplyMatchesScreen([]byte(shown), shownDigest, keys)
+		// Verify against the same full screen input whose digest was served to
+		// the page, so >64 KiB truncated screens do not fail digest re-checking.
+		devinWantLabel, code, msg, ok = devinReplyMatchesScreen([]byte(fullShown), digest, keys)
 		if !ok {
-			reader.Close()
 			writeErrorExtra(w, http.StatusConflict, code, msg, screen)
 			return
 		}
 	}
 	if text != "" {
-		reader.Close()
 		err = typer.SendInput(ctx, pane, text, []string{"enter"})
 	} else if devinPane && devinWantLabel != "" && len(keys) > 0 && keys[len(keys)-1] == "enter" {
-		// Send arrow keys first, pause briefly for repaint, re-read the live
-		// screen and confirm the cursor highlights the exact chosen option
-		// label before sending Enter. On mismatch, abort without Enter or Esc.
+		// Send arrow keys first (if any), pause briefly for repaint, re-read
+		// the live screen over a fresh herdr connection (herdr serves one
+		// request per connection), and confirm the cursor highlights the exact
+		// chosen option label before sending Enter. On mismatch, abort without
+		// sending Enter or Esc.
 		if len(keys) > 1 {
 			err = typer.SendKeys(ctx, pane, keys[:len(keys)-1])
+			typer.Close()
 			if err == nil {
 				select {
 				case <-ctx.Done():
@@ -1942,27 +1947,38 @@ func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.
 				case <-time.After(150 * time.Millisecond):
 				}
 			}
-		}
-		if err == nil {
-			afterShown, _, _, rerr := paneScreenCutFor(ctx, reader, pane, false)
-			reader.Close()
-			if rerr != nil {
-				s.devinPressed(sess, pane)
-				writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
-				return
+			if err == nil {
+				reReader, rerr := herdr.DialWait(ctx, sess.Client(), socket, 2*time.Second)
+				if rerr != nil {
+					s.devinPressed(sess, pane)
+					writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
+					return
+				}
+				afterShown, _, _, rerr := paneScreenCutFor(ctx, reReader, pane, false)
+				reReader.Close()
+				if rerr != nil {
+					s.devinPressed(sess, pane)
+					writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
+					return
+				}
+				sel, ok := convo.DevinApprovalSelectedLabel(afterShown)
+				if !ok || sel != devinWantLabel {
+					s.devinPressed(sess, pane)
+					writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
+					return
+				}
+				enterTyper, terr := herdr.DialWait(ctx, sess.Client(), socket, 2*time.Second)
+				if terr != nil {
+					err = terr
+				} else {
+					err = enterTyper.SendKeys(ctx, pane, []string{"enter"})
+					enterTyper.Close()
+				}
 			}
-			sel, ok := convo.DevinApprovalSelectedLabel(afterShown)
-			if !ok || sel != devinWantLabel {
-				s.devinPressed(sess, pane)
-				writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
-				return
-			}
-			err = typer.SendKeys(ctx, pane, []string{"enter"})
 		} else {
-			reader.Close()
+			err = typer.SendKeys(ctx, pane, []string{"enter"})
 		}
 	} else {
-		reader.Close()
 		err = typer.SendKeys(ctx, pane, keys)
 	}
 	if agyPane {
