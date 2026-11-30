@@ -532,8 +532,10 @@ func (s *Server) forgetPaneWait(sessionID, paneID string) {
 		return
 	}
 	tag := waitTagPrefix(sessionID) + strings.ReplaceAll(paneID, ":", "-")
+	// (Only the timer and input state: a sent alert stays so the blocked→gone
+	// transition that follows can replace it on the devices; endSession clears
+	// whatever is left.)
 	s.waitAlerts.forgetPane(tag)
-	s.waitAlerts.end(tag)
 }
 
 // noteHerdrPaneEvent inspects a herdr event envelope: only real input events

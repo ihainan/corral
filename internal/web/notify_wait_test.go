@@ -1,8 +1,10 @@
 package web
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ihainan/corral/internal/sshx"
 )
@@ -450,5 +452,27 @@ func TestWaitReplacementSkippedWhenWaitingAgain(t *testing.T) {
 	a.sendReplacement("p", func() bool { n++; return true })
 	if n != 1 {
 		t.Fatal("a replacement hid an agent that waits again")
+	}
+}
+
+// A pane closing keeps the alert it sent, so the blocked→gone transition
+// that follows can still replace it on the devices (it was dropped once, and
+// phones kept an approval whose buttons no longer worked).
+func TestPaneClosedKeepsSentAlertForReplacement(t *testing.T) {
+	s := &Server{}
+	sid := "0123456789abcdef"
+	tag := waitTagPrefix(sid) + "w1-p1"
+	wa := s.waitAlerts.begin(tag)
+	s.waitAlerts.send(&waitAlert{tag: tag, wait: wa, session: sid, token: "x", keys: map[string]bool{"1": true}}, func() bool { return true })
+	s.waitAlerts.noteInput(tag, time.Now())
+	s.noteHerdrPaneEvent(sid, "pane_closed", json.RawMessage(`{"pane_id":"w1:p1"}`))
+	s.waitAlerts.mu.Lock()
+	_, input := s.waitAlerts.lastInput[tag]
+	s.waitAlerts.mu.Unlock()
+	if input {
+		t.Fatal("pane_closed kept the pane's input state")
+	}
+	if al := s.waitAlerts.end(tag); al == nil {
+		t.Fatal("pane_closed dropped the sent alert before gone could replace it")
 	}
 }
