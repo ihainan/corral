@@ -721,7 +721,20 @@ func (p *agyQuotaPoller) warm(key string, sess *term.Session, fetch func(context
 	}()
 }
 
+// errAgyQuotaOff: Corral no longer runs agy in print mode (agy -p) at all.
+// Antigravity supports outside clients only through ACP, and unattended
+// headless agy runs have been reported to get Google accounts flagged
+// (Orca removed the same reader for this reason, 289e3c029e). The quota is
+// shown as unknown instead.
+var errAgyQuotaOff = errors.New("antigravity quota reading is turned off")
+
 func (s *Server) fetchAgyQuota(ctx context.Context, sess *term.Session) (quotaInfo, error) {
+	return quotaInfo{}, errAgyQuotaOff
+}
+
+// fetchAgyQuotaHost is the former reader, kept unused until it is removed
+// together with its poller and callers.
+func (s *Server) fetchAgyQuotaHost(ctx context.Context, sess *term.Session) (quotaInfo, error) {
 	if sess == nil || sess.State() != term.StateRunning {
 		return quotaInfo{}, errors.New("session not running")
 	}
@@ -742,11 +755,7 @@ func (s *Server) fetchAgyQuota(ctx context.Context, sess *term.Session) (quotaIn
 // warmAgyQuota pre-warms and periodically refreshes Antigravity/Gemini quota
 // for the host of sess whenever active agy panes are detected.
 func (s *Server) warmAgyQuota(sess *term.Session) {
-	if sess == nil || sess.State() != term.StateRunning {
-		return
-	}
-	key := fmt.Sprintf("%d\x00%d", sess.OwnerID, sess.HostID)
-	s.agyQuota.warm(key, sess, s.fetchAgyQuota)
+	// agy -p is no longer run (see errAgyQuotaOff): nothing to warm.
 }
 
 // agyQuotaCommand runs `agy -p /usage --output-format json` followed by
@@ -885,6 +894,10 @@ func (s *Server) apiConversationQuota(w http.ResponseWriter, r *http.Request) {
 		})
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
+				return
+			}
+			if errors.Is(err, errAgyQuotaOff) {
+				writeJSON(w, http.StatusOK, quotaInfo{})
 				return
 			}
 			writeError(w, http.StatusBadGateway, "no_quota", "Antigravity's quota could not be read")

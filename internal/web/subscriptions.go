@@ -452,6 +452,9 @@ func (s *Server) refreshSubscriptionOnSession(ctx context.Context, sess *term.Se
 	switch provider {
 	case "agy":
 		q, err := s.fetchAgyQuota(ctx, sess)
+		if errors.Is(err, errAgyQuotaOff) {
+			return expectedAccountKey, nil // nothing is read any more (no agy -p)
+		}
 		if err != nil {
 			return "", err
 		}
