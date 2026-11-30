@@ -130,6 +130,9 @@ type Info struct {
 	// tmux or herdr session it is attached to ("" for herdr's default).
 	Persistence string `json:"persistence"`
 	MuxSession  string `json:"mux_session"`
+	// NoMux is true when a plain shell was opened because tmux/herdr is
+	// missing on the host (rather than chosen on a host that has them).
+	NoMux bool `json:"no_mux,omitempty"`
 	// Optional Corral display name (used when the remote multiplexer does not
 	// support renaming sessions, e.g. herdr, or for plain shells).
 	DisplayName string `json:"display_name,omitempty"`
@@ -165,6 +168,7 @@ type Session struct {
 	TmuxSessionID string
 	HerdrSession  string
 	DisplayName   string
+	NoMux         bool
 
 	client *ssh.Client
 	ssh    *ssh.Session
@@ -288,7 +292,7 @@ func (s *Session) Info() Info {
 	}
 	return Info{ID: s.ID, HostID: s.HostID, HostName: s.HostName, State: s.state, CreatedAt: s.Created.Unix(),
 		Viewers: own, Watching: watching, Cols: s.cols, Rows: s.rows, Title: s.title, Recording: s.rec != nil && s.rec.Active(),
-		Persistence: s.Persistence, MuxSession: s.muxSession(), DisplayName: s.DisplayName,
+		Persistence: s.Persistence, MuxSession: s.muxSession(), NoMux: s.NoMux, DisplayName: s.DisplayName,
 		Meta: append(json.RawMessage(nil), s.meta...), PreviewRev: s.prevRev}
 }
 
@@ -897,5 +901,16 @@ func (s *Session) CurrentDisplayName() string {
 func (s *Session) SetDisplayName(name string) {
 	s.mu.Lock()
 	s.DisplayName = name
+	s.mu.Unlock()
+}
+
+// MarkPlainFallback records that a requested multiplexer was missing on the
+// host and the session fell back to a plain shell.
+func (s *Session) MarkPlainFallback() {
+	s.mu.Lock()
+	s.Persistence = "none"
+	s.TmuxSession = ""
+	s.TmuxSessionID = ""
+	s.NoMux = true
 	s.mu.Unlock()
 }

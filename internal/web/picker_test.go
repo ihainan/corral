@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/ihainan/corral/internal/config"
+	"github.com/ihainan/corral/internal/term"
 	"github.com/ihainan/corral/internal/testutil"
 )
 
@@ -267,5 +268,78 @@ func TestSameMux(t *testing.T) {
 		if got := sameMux(c.kind, c.a, c.b); got != c.want {
 			t.Errorf("sameMux(%q, %q, %q) = %v", c.kind, c.a, c.b, got)
 		}
+	}
+}
+
+// When tmux is missing on the host: opening without choice opens a plain shell
+// marked no_mux=true; explicitly requesting tmux or tmux_new records the
+// session as persistence="none" (not "tmux"), registers no open_tab, and
+// includes the bilingual Chinese+English fallback notice.
+func TestMissingTmuxRecordedAsPlainShell(t *testing.T) {
+	for _, cmd := range []string{term.TmuxCommand("work"), term.TmuxNewCommand("work")} {
+		if !strings.Contains(cmd, "这台主机未安装 tmux") || !strings.Contains(cmd, "tmux is not installed") {
+			t.Errorf("tmux fallback command missing bilingual notice: %s", cmd)
+		}
+	}
+	if cmd := term.HerdrCommand(""); !strings.Contains(cmd, "这台主机未安装 herdr") || !strings.Contains(cmd, "herdr is not installed") {
+		t.Errorf("herdr fallback command missing bilingual notice: %s", cmd)
+	}
+
+	h := newHarness(t)
+	admin := h.admin()
+	srv, id := pickerHost(t, h, admin, false, "password")
+	home := t.TempDir()
+	sys := filepath.Join(t.TempDir(), "sys")
+	os.MkdirAll(sys, 0o755)
+	if sh, err := exec.LookPath("sh"); err == nil {
+		os.Symlink(sh, filepath.Join(sys, "sh"))
+	}
+	srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool {
+		return strings.Contains(cmd, "list-sessions") || strings.Contains(cmd, "display-message") || strings.Contains(cmd, "herdr")
+	}, "PATH="+sys))
+
+	// 1. Default open (no tmux, no herdr): plain shell with no_mux=true.
+	r := admin.do("POST", "/api/sessions", map[string]any{"host_id": id, "open": nil})
+	mustStatus(t, r, 201, "auto plain shell")
+	if j := r.json(); j["persistence"] != "none" || j["mux_session"] != "" || j["no_mux"] != true {
+		t.Fatalf("auto plain shell: %s", r.Body)
+	}
+	if len(h.tabs()) != 0 {
+		t.Fatalf("auto plain shell registered open_tab: %+v", h.tabs())
+	}
+
+	// 2. Requesting tmux_new on a host without tmux: recorded as plain shell + bilingual fallback notice.
+	r = admin.do("POST", "/api/sessions", map[string]any{"host_id": id, "open": map[string]any{"kind": "tmux_new"}})
+	mustStatus(t, r, 201, "tmux_new fallback")
+	j := r.json()
+	if j["persistence"] != "none" || j["mux_session"] != "" || j["no_mux"] != true {
+		t.Fatalf("tmux_new fallback recorded wrongly: %s", r.Body)
+	}
+	if len(h.tabs()) != 0 {
+		t.Fatalf("tmux_new fallback registered open_tab: %+v", h.tabs())
+	}
+	sid := j["id"].(string)
+	uid := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+	sess, err := h.terms.Get(uid, sid)
+	if err != nil {
+		t.Fatalf("get fallback session: %v", err)
+	}
+	sub, replay, _, _, _, err := sess.Attach(0, false)
+	if err != nil {
+		t.Fatalf("attach fallback session: %v", err)
+	}
+	sess.Detach(sub)
+	if !strings.Contains(string(replay), "这台主机未安装 tmux") || !strings.Contains(string(replay), "tmux is not installed") {
+		t.Errorf("fallback replay missing bilingual notice: %q", string(replay))
+	}
+
+	// 3. Requesting tmux attach on a host without tmux: also recorded as plain shell.
+	r = admin.do("POST", "/api/sessions", map[string]any{"host_id": id, "open": map[string]any{"kind": "tmux", "name": "work"}})
+	mustStatus(t, r, 201, "tmux attach fallback")
+	if j := r.json(); j["persistence"] != "none" || j["mux_session"] != "" || j["no_mux"] != true {
+		t.Fatalf("tmux attach fallback recorded wrongly: %s", r.Body)
+	}
+	if len(h.tabs()) != 0 {
+		t.Fatalf("tmux attach fallback registered open_tab: %+v", h.tabs())
 	}
 }

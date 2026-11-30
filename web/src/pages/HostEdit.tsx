@@ -3,9 +3,10 @@ import { CheckCircle2, ChevronLeft, ChevronRight, FileKey, KeyRound, PlugZap, Tr
 import { api, ApiError, errorText, type Host, type KeyCred } from '../api'
 import { hasKey, t } from '../i18n'
 import { navigate } from '../router'
-import { CopyButton, Dialog, Field, LoadError, useToast } from '../components/ui'
+import { CopyButton, Dialog, DialogHead, Field, LoadError, useToast } from '../components/ui'
 import { AppLink } from '../components/AppLink'
 import { checkText, hostFormErrors, type HostCheck } from './pageText'
+import { ASK_AUTH_MISSING_KEYS } from '../terminal/accessHint'
 import { AskHookRow, BellHookRow } from '../terminal/askHook'
 import { CorraldSection } from '../components/CorraldSection'
 import { ImportDialog } from './Keys'
@@ -279,6 +280,20 @@ export function HostEditPage({ id }: { id?: number }) {
 
   // The key put on the host with a password typed once (its own dialog).
   const [installing, setInstalling] = useState(false)
+  const [switchingKey, setSwitchingKey] = useState(false)
+
+  const openSwitchToKey = () => {
+    if (busy || checking || generating) return
+    const a = splitAddress(true)
+    const found = hostFormErrors({ name, address: a.address, port: a.port, username: a.username, auth: 'ask', credentialId: null })
+    if (found.length > 0) {
+      setErrors(Object.fromEntries(found.map(([f, k]) => [f, t(k)])))
+      focusField(found[0][0])
+      return
+    }
+    setErrors({})
+    setSwitchingKey(true)
+  }
 
   const fe = (f: string) => errors[f] || undefined
   const portLong = !!check && !check.c.ok && check.c.field === 'port' && !!fe('port')
@@ -344,12 +359,36 @@ export function HostEditPage({ id }: { id?: number }) {
         </div>
 
         {auth === 'password' && (
-          <Field label={t('host.password')} htmlFor="h-pass" error={fe('password')} hint={hadPassword ? t('host.passwordStored') : undefined}>
-            <input id="h-pass" className="input" type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)}
-              placeholder={hadPassword ? t('host.passwordKeep') : ''} aria-invalid={!!fe('password')} />
-          </Field>
+          <>
+            <Field label={t('host.password')} htmlFor="h-pass" error={fe('password')} hint={hadPassword ? t('host.passwordStored') : undefined}>
+              <input id="h-pass" className="input" type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)}
+                placeholder={hadPassword ? t('host.passwordKeep') : ''} aria-invalid={!!fe('password')} />
+            </Field>
+            <div className="host-key-guide">
+              <KeyRound size={16} aria-hidden="true" />
+              <div className="host-key-guide-body">
+                <p>{t('host.switchKeyHint')}</p>
+                <div className="host-key-guide-acts">
+                  <button type="button" id="h-switch-key-btn" className="btn" onClick={openSwitchToKey} disabled={busy || checking || generating}>
+                    <Upload size={16} />
+                    {t('host.switchKeyBtn')}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </>
         )}
-        {auth === 'ask' && <p className="hint">{t('host.askHint')}</p>}
+        {auth === 'ask' && (
+          <div className="host-ask-note">
+            <p className="host-ask-lead">{t('host.askHint')}</p>
+            <p className="host-ask-title">{t('host.askMissingTitle')}</p>
+            <ul className="host-ask-list">
+              {ASK_AUTH_MISSING_KEYS.map((k) => (
+                <li key={k}>{t(k)}</li>
+              ))}
+            </ul>
+          </div>
+        )}
         {auth === 'key' && (
           <div className="field">
             <label htmlFor="h-key">{t('host.key')}</label>
@@ -470,6 +509,51 @@ export function HostEditPage({ id }: { id?: number }) {
           }}
         />
       )}
+      {switchingKey && (
+        <SwitchToKeyDialog
+          hostName={name}
+          user={username}
+          address={address}
+          keys={keys}
+          editing={editing}
+          initialPassword={password}
+          body={(keyId) => ({
+            ...formBody({ address, username, port }),
+            auth: 'key',
+            password: '',
+            credential_id: keyId,
+            id: editing ? id : 0,
+            switch_to_key: editing,
+            ...(editing && version !== undefined ? { version } : {}),
+          })}
+          onKeyCreated={(k) => {
+            setKeys((ks) => [...ks.filter((x) => x.id !== k.id), k])
+          }}
+          onSwitched={(keyId, r) => {
+            setSwitchingKey(false)
+            setCheck(null)
+            setErrors({})
+            setStale(false)
+            formRev.current++
+            if (editing && r.switched && r.host) {
+              fill(r.host)
+              toast(t(r.installed === 'present' ? 'host.switchKey.donePresent' : 'host.switchKey.doneAdded'))
+            } else {
+              setAuth('key')
+              setCredentialId(keyId)
+              setPassword('')
+              setHadPassword(false)
+              toast(t(r.installed === 'present' ? 'host.switchKey.doneNewPresent' : 'host.switchKey.doneNewAdded'))
+            }
+          }}
+          onStale={() => {
+            setSwitchingKey(false)
+            setStale(true)
+            setErrors({ '': t('error.host_changed') })
+          }}
+          onClose={() => setSwitchingKey(false)}
+        />
+      )}
       {editing && loaded && <CorraldSection hostId={id} hostName={name} />}
       {editing && loaded && <AskHookRow hostId={id} hostName={name} />}
       {editing && loaded && <BellHookRow hostId={id} hostName={name} />}
@@ -557,6 +641,139 @@ function InstallKeyDialog({ body, user, address, onClose, onDone }: { body: () =
               {going ? t('host.connecting') : t('host.install.go')}
             </button>
           )}
+        </div>
+      </form>
+    </Dialog>
+  )
+}
+
+type SwitchKeyCheck = HostCheck & { switched?: boolean; host?: Host }
+
+// One-step guided flow from "Saved password" to "Key": uses the password once
+// (never saved or logged), generates or picks a Corral key, appends its public
+// key to ~/.ssh/authorized_keys, verifies key login, and automatically switches.
+// On failure, the original login method is left untouched and the reason shown.
+function SwitchToKeyDialog({
+  hostName,
+  user,
+  address,
+  keys,
+  editing,
+  initialPassword,
+  body,
+  onKeyCreated,
+  onSwitched,
+  onStale,
+  onClose,
+}: {
+  hostName: string
+  user: string
+  address: string
+  keys: KeyCred[]
+  editing: boolean
+  initialPassword: string
+  body: (keyId: number) => Record<string, unknown>
+  onKeyCreated: (k: KeyCred) => void
+  onSwitched: (keyId: number, res: SwitchKeyCheck) => void
+  onStale: () => void
+  onClose: () => void
+}) {
+  const [choice, setChoice] = useState<string>('new')
+  const [pw, setPw] = useState(initialPassword)
+  const [going, setGoing] = useState(false)
+  const [res, setRes] = useState<SwitchKeyCheck | null>(null)
+  const [err, setErr] = useState('')
+  // Reuse a key generated inside this dialog if the user retries after a wrong password.
+  const generatedKeyId = useRef<number | null>(null)
+
+  const go = async (e: FormEvent) => {
+    e.preventDefault()
+    if (going || !pw) return
+    setGoing(true)
+    setErr('')
+    setRes(null)
+    try {
+      let useKeyId: number
+      if (choice === 'new') {
+        if (generatedKeyId.current !== null) {
+          useKeyId = generatedKeyId.current
+        } else {
+          const k = await api<KeyCred>('POST', '/api/credentials', { name: hostName ? `${hostName} key` : 'corral key', mode: 'generate' })
+          generatedKeyId.current = k.id
+          useKeyId = k.id
+          onKeyCreated(k)
+        }
+      } else {
+        useKeyId = Number(choice)
+      }
+      const r = await api<SwitchKeyCheck>('POST', '/api/hosts/install-key', { ...body(useKeyId), install_password: pw }, { timeoutMs: 90000 })
+      if (r.ok) {
+        setPw('')
+        onSwitched(useKeyId, r)
+        return
+      }
+      setRes(r)
+    } catch (x) {
+      if (editing && x instanceof ApiError && x.code === 'host_changed') {
+        onStale()
+        return
+      }
+      setErr(x instanceof ApiError && x.code === 'invalid_field' ? fieldMessage(x.field, x.message) : errorText(x))
+    } finally {
+      setGoing(false)
+    }
+  }
+
+  return (
+    <Dialog title={t('host.switchKey.title')} onClose={onClose} busy={going} hideTitle className="dlg switch-key-dialog">
+      <DialogHead
+        title={t('host.switchKey.title')}
+        sub={t('host.switchKey.sub', { target: (user || '?') + '@' + (address || '?') })}
+        icon={<KeyRound size={18} />}
+        tile
+        onClose={() => {
+          if (!going) onClose()
+        }}
+      />
+      <form className="dlg-form" onSubmit={go} noValidate>
+        <div className="dlg-body">
+          {keys.length > 0 ? (
+            <Field label={t('host.key')} htmlFor="h-switch-key">
+              <select id="h-switch-key" className="select" value={choice} onChange={(e) => setChoice(e.target.value)} disabled={going}>
+                <option value="new">{t('host.switchKey.newKey')}</option>
+                {keys.map((k) => (
+                  <option key={k.id} value={String(k.id)}>{k.name}</option>
+                ))}
+              </select>
+            </Field>
+          ) : (
+            <p className="hint switch-key-hint">{t('host.switchKey.autoGenHint')}</p>
+          )}
+          <Field
+            label={t('host.install.password')}
+            htmlFor="h-switch-pass"
+            hint={t('host.install.passwordHint')}
+            error={res && !res.ok && res.field === 'install_password' ? checkText(res, 'key') : undefined}
+          >
+            <input id="h-switch-pass" className="input" type="password" autoComplete="off" value={pw} onChange={(e) => setPw(e.target.value)} disabled={going} />
+          </Field>
+          {res && !res.ok && res.field !== 'install_password' && (
+            <div className="host-check is-bad" role="alert">
+              <TriangleAlert size={18} aria-hidden="true" />
+              <div className="host-check-text">
+                <p>{checkText(res, 'key')}</p>
+              </div>
+            </div>
+          )}
+          {err && <p className="err" role="alert">{err}</p>}
+        </div>
+        <div className="dlg-foot">
+          <button type="button" className="btn" onClick={onClose} disabled={going}>
+            {t('common.cancel')}
+          </button>
+          <button className="btn btn-primary" disabled={going || !pw} aria-busy={going}>
+            {going ? t('host.switchKey.going') : t('host.switchKey.go')}
+          </button>
         </div>
       </form>
     </Dialog>

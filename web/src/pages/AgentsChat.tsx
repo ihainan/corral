@@ -2,7 +2,9 @@ import { useTaskAsked } from '../terminal/bgTaskOpen'
 import { useCallback, Activity, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react'
 import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, ChevronLeft, CircleStop, Code2, Columns2, Copy, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Unlink, X, Zap } from 'lucide-react'
 import { isBusyErrorCode, NOTHING_PRESSED } from '../terminal/busyCode'
-import { api, ApiError, authGen, errorText, onAuthChange, uploadFile, type SessionInfo } from '../api'
+import { api, ApiError, authGen, errorText, onAuthChange, uploadFile, type Host, type SessionInfo } from '../api'
+import { useConnect } from '../connect'
+import { agentsEmptyMessageKey, canCreateAgentInSessions, classifyAgentsEmptyState } from '../terminal/accessHint'
 import { useSession } from '../app'
 import { t, type I18nKey } from '../i18n'
 import { navigate, onNavigate } from '../router'
@@ -553,6 +555,29 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // is gone to (or opened in split view when spawned under the active parent on desktop),
   // its first message waiting in its composer.
   const [newAgent, setNewAgent] = useState<boolean | NewSubagentParent>(false)
+  const [reopening, setReopening] = useState(false)
+  const reopenConnect = useConnect((s) => {
+    if (s.persistence === 'tmux' || s.persistence === 'herdr') {
+      readSessionsNow()
+      if (s.persistence === 'tmux') choose({ s, key: tmuxKey(s) }, 'tab')
+    } else {
+      navigate('/t/' + s.id)
+    }
+  })
+  const reopenPlainHost = async () => {
+    if (reopening || reopenConnect.busyHost !== null || !sessions) return
+    const hostIds = [...new Set(sessions.map((x) => x.host_id).filter((id) => id > 0))]
+    if (hostIds.length !== 1) return navigate('/')
+    setReopening(true)
+    try {
+      const h = await api<Host>('GET', '/api/hosts/' + hostIds[0])
+      reopenConnect.connect(h)
+    } catch {
+      navigate('/')
+    } finally {
+      setReopening(false)
+    }
+  }
   useEffect(() => {
     const on = () => {
       if (!active) return
@@ -1309,23 +1334,32 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     )
   else if (!cur || (stack && screen === 'list')) {
     const held = holding && !(stack && screen === 'list') // (a phone's list waits for none)
+    const emptyKind = sessions !== null ? classifyAgentsEmptyState(sessions) : 'none'
+    const canNew = sessions !== null && canCreateAgentInSessions(sessions)
     body = (
       <div className="agents-chat-empty">
-        <p>{sessions === null ? (failed ? t('agents.failed') : t('common.loading')) : waiting ? t('common.loading') : held ? t('agents.holding') : t(sessions.some((x) => x.persistence === 'herdr') ? 'agents.noneInHerdr' : 'agents.chatNone')}</p>
+        <p>{sessions === null ? (failed ? t('agents.failed') : t('common.loading')) : waiting ? t('common.loading') : held ? t('agents.holding') : t(agentsEmptyMessageKey(emptyKind))}</p>
         {sessions !== null && held && (
           <button type="button" className="btn btn-ghost" onClick={() => setGaveUp(true)}>
             {t('agents.holdStop')}
           </button>
         )}
-        {sessions !== null && !waiting && !held && sessions.some((x) => x.persistence === 'herdr') && (
-          <button type="button" className="btn btn-primary" onClick={() => setNewAgent(true)}>
-            {t('newAgent.title')}
-          </button>
-        )}
         {sessions !== null && !waiting && !held && (
-          <button type="button" className="btn btn-ghost" onClick={() => navigate('/')}>
-            {t('agents.toHosts')}
-          </button>
+          <div className="agents-chat-empty-acts">
+            {canNew && (
+              <button type="button" className="btn btn-primary" onClick={() => setNewAgent(true)}>
+                {t('newAgent.title')}
+              </button>
+            )}
+            {emptyKind === 'plain_only' && (
+              <button type="button" className="btn btn-primary" disabled={reopening || reopenConnect.busyHost !== null} onClick={() => void reopenPlainHost()}>
+                {t('agents.reopenMux')}
+              </button>
+            )}
+            <button type="button" className={canNew || emptyKind === 'plain_only' ? 'btn btn-ghost' : 'btn btn-primary'} onClick={() => navigate('/')}>
+              {t('agents.toHosts')}
+            </button>
+          </div>
         )}
       </div>
     )
@@ -1558,6 +1592,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     <CorraldSideBannerContext.Provider value={corraldHintBanner}>
     <div className={'term-root agents-chat ' + (scheme.dark ? 'dark' : 'light') + (active ? '' : ' inactive') + (stack ? ' is-stack is-' + screen : '') + (wbOn ? ' wb-on' : '')} inert={!active} aria-hidden={active ? undefined : true} style={chromeVars(scheme) as React.CSSProperties} ref={rootRef}>
       {corraldHintDialog}
+      {reopenConnect.dialogs}
       {newAgent && sessions && (
         <NewAgentDialog
           sessions={sessions}
@@ -1589,7 +1624,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         <div className="wb-agent-layout">
           <div className="wb-side-slot">
             {!cur && sessions !== null && (
-              <AgentSidePane rows={fallbackRows} query={sideQuery} onQuery={setSideQuery} active={active} onShownChange={setFallbackSideShown} />
+              <AgentSidePane rows={fallbackRows} query={sideQuery} onQuery={setSideQuery} active={active} onShownChange={setFallbackSideShown} empty={<p className="agents-list-none">{t('agents.sideEmpty')}</p>} />
             )}
           </div>
           <div className="wb-agent-main">
@@ -1601,7 +1636,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       ) : (
         <>
           {!cur && !stack && sessions !== null && (
-            <AgentSidePane rows={fallbackRows} query={sideQuery} onQuery={setSideQuery} active={active} onShownChange={setFallbackSideShown} />
+            <AgentSidePane rows={fallbackRows} query={sideQuery} onQuery={setSideQuery} active={active} onShownChange={setFallbackSideShown} empty={<p className="agents-list-none">{t('agents.sideEmpty')}</p>} />
           )}
           {headerBar}
           {banners}

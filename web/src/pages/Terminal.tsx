@@ -7,7 +7,7 @@ import { Unicode11Addon } from '@xterm/addon-unicode11'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import { openTerminalLink } from '../components/AppLink'
 import { WebglAddon } from '@xterm/addon-webgl'
-import { ArrowUp, Bot, Check, ChevronDown, ChevronLeft, CircleStop, Code2, CornerDownLeft, Eye, FolderOpen, Globe, History, ImagePlus, MessageCircleReply, MessagesSquare, MoreVertical, Minus, Palette, Paperclip, Plus, TextCursorInput, TextSelect, Keyboard as KeyboardIcon, Power, RotateCw, Server, SquarePen, X } from 'lucide-react'
+import { ArrowUp, Bot, Check, ChevronDown, ChevronLeft, CircleStop, Code2, Copy, CornerDownLeft, Eye, FolderOpen, Globe, History, ImagePlus, MessageCircleReply, MessagesSquare, MoreVertical, Minus, Palette, Paperclip, Plus, TextCursorInput, TextSelect, Keyboard as KeyboardIcon, Power, RotateCw, Server, SquarePen, X } from 'lucide-react'
 import { api, ApiError, choiceOf, errorText, uploadFile, type HerdrAgent, type HerdrSummary, type Host, type OpenChoice, type SessionInfo, probeBootstrap } from '../api'
 import { t } from '../i18n'
 import { navigate } from '../router'
@@ -53,6 +53,7 @@ import { useComposerFit } from '../terminal/autosize'
 import { useSession, VERSION_EVENT } from '../app'
 import { Rail, StatusBar, StatusItem, useWorkbench } from '../workbench'
 import { CorraldStatusBarItem } from '../components/CorraldStatusBarItem'
+import { dismissPlainHintHost, PLAIN_HINT_EVENT, shouldShowPlainHint } from '../terminal/accessHint'
 import { geminiPath, shellPath } from '../terminal/paths'
 import { agentWho, BellFilter, ChimeCounter, chime, oscNotice } from '../terminal/chime'
 import { keyboardIsUp } from '../keyboard'
@@ -2752,6 +2753,26 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     </div>
   )
 
+  const [plainHintRev, setPlainHintRev] = useState(0)
+  const [plainInstallOpen, setPlainInstallOpen] = useState(false)
+  const [plainCopied, setPlainCopied] = useState<'herdr' | 'tmux' | null>(null)
+  useEffect(() => {
+    const sync = () => setPlainHintRev((n) => n + 1)
+    window.addEventListener(PLAIN_HINT_EVENT, sync)
+    window.addEventListener('storage', sync)
+    return () => {
+      window.removeEventListener(PLAIN_HINT_EVENT, sync)
+      window.removeEventListener('storage', sync)
+    }
+  }, [])
+  const showPlainHint = useMemo(() => shouldShowPlainHint(info, { watch, ended }), [info, watch, ended, plainHintRev])
+  const copyPlainInstallCmd = async (which: 'herdr' | 'tmux', cmd: string) => {
+    if (await copyToClipboard(cmd)) {
+      setPlainCopied(which)
+      window.setTimeout(() => setPlainCopied((cur) => (cur === which ? null : cur)), 1500)
+    }
+  }
+
   return (
     <div
       className={'term-root ' + (scheme.dark ? 'dark' : 'light') + (active ? '' : ' inactive') + (wbOn ? ' wb-on' : '')}
@@ -2893,6 +2914,74 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
           )}
         />
       </header>
+
+      {showPlainHint && info && (
+        <div className={'term-plain-hint' + (plainInstallOpen ? ' is-open' : '')} role="region" aria-label={t('term.plainHint.region')}>
+          <div className="term-plain-hint-row">
+            <p className="term-plain-hint-text">{t('term.plainHint.summary')}</p>
+            <div className="term-plain-hint-acts">
+              <button
+                type="button"
+                className="term-plain-hint-toggle"
+                aria-expanded={plainInstallOpen}
+                onClick={() => setPlainInstallOpen((o) => !o)}
+              >
+                <span>{t(plainInstallOpen ? 'term.plainHint.hideInstall' : 'term.plainHint.howInstall')}</span>
+                <ChevronDown size={14} className={'term-plain-hint-chev' + (plainInstallOpen ? ' is-open' : '')} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="term-plain-hint-close"
+                aria-label={t('term.plainHint.close')}
+                title={t('term.plainHint.close')}
+                onClick={() => {
+                  setPlainInstallOpen(false)
+                  dismissPlainHintHost(info.host_id)
+                }}
+              >
+                <X size={16} aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+          {plainInstallOpen && (
+            <div className="term-plain-hint-detail">
+              <p className="term-plain-hint-why">{t('term.plainHint.impact')}</p>
+              <div className="term-plain-hint-cmds">
+                <div className="term-plain-hint-cmd">
+                  <span className="term-plain-hint-cmd-label">{t('term.plainHint.herdrLabel')}</span>
+                  <div className="term-plain-hint-cmd-box">
+                    <code>curl -fsSL https://herdr.dev/install.sh | sh</code>
+                    <button
+                      type="button"
+                      className="term-plain-hint-copy"
+                      aria-label={plainCopied === 'herdr' ? t('common.copied') : t('common.copy')}
+                      title={plainCopied === 'herdr' ? t('common.copied') : t('common.copy')}
+                      onClick={() => void copyPlainInstallCmd('herdr', 'curl -fsSL https://herdr.dev/install.sh | sh')}
+                    >
+                      {plainCopied === 'herdr' ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+                    </button>
+                  </div>
+                </div>
+                <div className="term-plain-hint-cmd">
+                  <span className="term-plain-hint-cmd-label">{t('term.plainHint.tmuxLabel')}</span>
+                  <div className="term-plain-hint-cmd-box">
+                    <code>sudo apt install tmux</code>
+                    <button
+                      type="button"
+                      className="term-plain-hint-copy"
+                      aria-label={plainCopied === 'tmux' ? t('common.copied') : t('common.copy')}
+                      title={plainCopied === 'tmux' ? t('common.copied') : t('common.copy')}
+                      onClick={() => void copyPlainInstallCmd('tmux', 'sudo apt install tmux')}
+                    >
+                      {plainCopied === 'tmux' ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {paused && <div className="term-paused" role="status">{watch ? t('watch.paused') : t('term.paused')}</div>}
       {status === 'full' && (

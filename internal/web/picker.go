@@ -88,10 +88,11 @@ var tmuxSessionIDRE = regexp.MustCompile(`^\$[0-9]+$`)
 
 // tmuxResolveSessionIDCommand resolves oldName (validated against tmuxNameRE)
 // to its immutable tmux #{session_id} (e.g. "$0") without mutating anything.
-// Exit code 11 ("missing") indicates the session was not found or tmux is unavailable.
+// Exit code 13 ("no_tmux") indicates tmux is not installed; exit code 11
+// ("missing") indicates the session was not found.
 func tmuxResolveSessionIDCommand(name string) string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
-		`command -v tmux >/dev/null 2>&1 || { echo missing; exit 11; }; ` +
+		`command -v tmux >/dev/null 2>&1 || { echo no_tmux; exit 13; }; ` +
 		`cur_id=$(tmux -u display-message -p -t "=$1:" '#{session_id}' 2>/dev/null); ` +
 		`case "$cur_id" in '$'[0-9]*) case "${cur_id#\$}" in ''|*[!0-9]*) cur_id="" ;; esac;; *) cur_id="" ;; esac; ` +
 		`[ -n "$cur_id" ] || { echo missing; exit 11; }; ` +
@@ -159,14 +160,25 @@ const tmuxListCommand = `sh -c 'PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/b
 	`case "$out" in *"no server running"*|*"(No such file or directory)"*) exit 0;; esac; ` +
 	`printf "%s\n" "$out" >&2; exit 1'`
 
-func tmuxSessions(ctx context.Context, c *ssh.Client) (installed bool, list []tmuxSession, err error) {
+type tmuxProbeState int
+
+const (
+	tmuxProbeUnknown tmuxProbeState = iota
+	tmuxProbeMissing
+	tmuxProbeInstalled
+)
+
+func probeTmux(ctx context.Context, c *ssh.Client) (state tmuxProbeState, list []tmuxSession, err error) {
 	out, err := sshx.Output(ctx, c, tmuxListCommand, 256<<10)
 	if err != nil {
-		return false, nil, err
+		return tmuxProbeUnknown, nil, err
+	}
+	if strings.TrimSpace(string(out)) == "" {
+		return tmuxProbeMissing, nil, nil
 	}
 	lines := strings.Split(strings.TrimRight(string(out), "\n"), "\n")
 	if len(lines) == 0 || lines[0] != "tmux" {
-		return false, nil, nil
+		return tmuxProbeUnknown, nil, nil
 	}
 	for _, l := range lines[1:] {
 		f := strings.Split(l, "|")
@@ -177,7 +189,12 @@ func tmuxSessions(ctx context.Context, c *ssh.Client) (installed bool, list []tm
 		a, _ := strconv.Atoi(f[2])
 		list = append(list, tmuxSession{Name: f[0], Windows: n, Attached: a > 0})
 	}
-	return true, list, nil
+	return tmuxProbeInstalled, list, nil
+}
+
+func tmuxSessions(ctx context.Context, c *ssh.Client) (installed bool, list []tmuxSession, err error) {
+	state, list, err := probeTmux(ctx, c)
+	return state == tmuxProbeInstalled, list, err
 }
 
 // maxListed bounds the sessions offered (not those known when naming one).

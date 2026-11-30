@@ -82,6 +82,7 @@ export interface SessionInfo {
   meta?: HerdrSummary // last side information published by the session
   persistence?: 'none' | 'tmux' | 'herdr' // what the shell runs in
   mux_session?: string // the tmux or herdr session ('' for herdr's default)
+  no_mux?: boolean // plain shell opened because tmux/herdr is missing on the host
   display_name?: string // optional Corral display name (e.g. herdr alias or plain shell name)
   preview_rev?: number // counts the screens windows sent (see SessionPreview)
 }

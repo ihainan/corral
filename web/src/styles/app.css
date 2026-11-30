@@ -529,6 +529,35 @@ textarea.input { height: auto; min-height: var(--h-input); padding: 8px 12px; li
 .host-check-text p { margin: 0; }
 .host-check-fp { font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-2); }
 .host-check-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+
+/* Host edit: guided switch-to-key strip and ask-password limitations ---------- */
+.host-key-guide {
+  display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px;
+  border-radius: var(--r); background: var(--bg-subtle); border: 1px solid var(--line);
+}
+.host-key-guide > svg { flex: none; margin-top: 2px; color: var(--accent-text); }
+.host-key-guide-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+.host-key-guide-body p { margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--fg-2); }
+.host-key-guide-acts { display: flex; flex-wrap: wrap; gap: 8px; }
+.host-ask-note {
+  display: flex; flex-direction: column; gap: 6px; padding: 12px 14px;
+  border-radius: var(--r); background: var(--bg-subtle); border: 1px solid var(--line);
+}
+.host-ask-lead { margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--fg); }
+.host-ask-title { margin: 2px 0 0; font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; color: var(--fg-2); }
+.host-ask-list {
+  margin: 0; padding-left: 16px; display: flex; flex-direction: column; gap: 4px;
+  font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-2);
+}
+.dlg-form { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; }
+.switch-key-dialog { max-width: 480px; }
+.switch-key-dialog .dlg-head { border-bottom: 1px solid var(--line); }
+.switch-key-dialog .dlg-body { padding-top: 14px; gap: 12px; }
+.switch-key-hint { margin: 0; }
+@media (max-width: 520px) {
+  .switch-key-dialog .dlg-body { padding-top: 12px; padding-bottom: 12px; gap: 10px; }
+  .switch-key-dialog .dlg-foot { padding-top: 10px; padding-bottom: 10px; }
+}
 @media (pointer: coarse) {
   .form-actions {
     position: sticky; bottom: calc(49px + env(safe-area-inset-bottom, 0px)); z-index: 5;
@@ -2130,19 +2159,81 @@ details.adv > .form { margin-top: 16px; }
 }
 
 /* Corrald changelog dialog --------------------------------------------------- */
+.corrald-changelog-dialog { max-width: 560px; }
+.corrald-changelog-dialog .dlg-head { border-bottom: 1px solid var(--line); }
+.corrald-changelog-dialog .dlg-body { padding-top: 16px; flex: 1 1 auto; }
 .corrald-changelog { display: flex; flex-direction: column; gap: 16px; }
-.corrald-changelog-ver h3 {
-  display: flex; align-items: center; gap: 8px;
-  margin: 0 0 6px; font-size: var(--fs-h3); line-height: var(--lh-h3); font-weight: 600; color: var(--fg);
+.corrald-changelog-ver.is-latest {
+  padding: 16px; border-radius: var(--r);
+  background: var(--bg-subtle); border: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: 12px;
+}
+.corrald-changelog-ver-head {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+  padding-bottom: 10px; border-bottom: 1px solid var(--line);
+}
+.corrald-changelog-ver-id { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.corrald-changelog-ver-num {
+  margin: 0; font-family: var(--font-mono); font-size: var(--fs-h3); line-height: var(--lh-h3);
+  font-weight: 600; color: var(--fg); font-variant-numeric: tabular-nums;
 }
 .corrald-changelog-tag {
-  padding: 1px 6px; border-radius: var(--r-xs);
+  padding: 2px 8px; border-radius: 999px;
   background: var(--accent-soft); color: var(--accent-text);
-  font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500;
+  font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; white-space: nowrap;
 }
-.corrald-changelog-ver ul {
-  margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 4px;
+.corrald-changelog-count {
+  font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3);
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.corrald-changelog-list {
+  list-style: none; margin: 0; padding: 0;
+  display: flex; flex-direction: column; gap: 10px;
   font-size: var(--fs-ui); line-height: var(--lh-ui); color: var(--fg);
+}
+.corrald-changelog-list li { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
+.corrald-changelog-dot {
+  flex: none; width: 6px; height: 6px; border-radius: 50%; margin-top: 8px;
+  background: var(--accent);
+}
+.corrald-changelog-list.is-older .corrald-changelog-dot { background: var(--fg-3); }
+.corrald-changelog-item-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.corrald-changelog-older { display: flex; flex-direction: column; gap: 8px; }
+.corrald-changelog-older-label {
+  margin: 0; font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; color: var(--fg-3);
+}
+.corrald-changelog-ver.is-older {
+  border: 1px solid var(--line); border-radius: var(--r); background: var(--surface);
+  overflow: hidden;
+}
+.corrald-changelog-summary {
+  list-style: none; cursor: pointer; display: flex; align-items: center; gap: 8px;
+  padding: 10px 14px; user-select: none;
+}
+.corrald-changelog-summary::-webkit-details-marker { display: none; }
+.corrald-changelog-summary:hover { background: var(--bg-subtle); }
+.corrald-changelog-summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.corrald-changelog-summary .corrald-changelog-ver-num {
+  font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 600;
+}
+.corrald-changelog-summary .corrald-changelog-count { margin-left: auto; }
+.corrald-changelog-chev { flex: none; color: var(--fg-3); transition: transform 0.16s var(--ease); }
+.corrald-changelog-ver.is-older[open] .corrald-changelog-chev { transform: rotate(90deg); }
+.corrald-changelog-ver.is-older .corrald-changelog-list {
+  padding: 10px 14px 14px; border-top: 1px solid var(--line);
+  font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--fg-2); gap: 8px;
+}
+.corrald-changelog-ver.is-older .corrald-changelog-dot { margin-top: 6px; }
+@media (max-width: 520px) {
+  .overlay.sheet-mode > .dialog.corrald-changelog-dialog {
+    max-height: min(85dvh, calc(var(--vv-h, 100dvh) - 24px));
+  }
+  .corrald-changelog-dialog .dlg-body { padding: 12px 16px 16px; }
+  .corrald-changelog-ver.is-latest { padding: 12px 14px; }
+  .corrald-changelog-summary { min-height: 44px; padding: 10px 12px; }
+}
+@media (pointer: coarse) {
+  .corrald-changelog-summary { min-height: 44px; }
 }
 
 /* Admin corrald policy panel ------------------------------------------------- */

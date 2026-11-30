@@ -177,6 +177,13 @@ type StartOptions struct {
 	// TmuxNew starts TmuxSession as a new session: it fails if one of that
 	// name exists, instead of attaching it.
 	TmuxNew bool
+	// NoMux records that this plain shell was opened because tmux/herdr is not
+	// installed on the host.
+	NoMux bool
+	// FallbackNotice, when non-empty, is written to the session's initial
+	// output buffer before remote output begins (used when a requested mux
+	// falls back to a plain shell before starting the command).
+	FallbackNotice string
 	// HostConfig fingerprints the host settings the connection was made with,
 	// so a session is only reused while the host still describes it.
 	HostConfig string
@@ -345,7 +352,7 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 		}
 		s := &Session{
 			ID: newID(), OwnerID: owner, HostID: hostID, HostName: hostName, Created: time.Now(), HostConfig: opt.HostConfig,
-			Persistence: opt.Persistence, TmuxSession: opt.TmuxSession, HerdrSession: opt.HerdrSession, DisplayName: opt.DisplayName,
+			Persistence: opt.Persistence, TmuxSession: opt.TmuxSession, HerdrSession: opt.HerdrSession, DisplayName: opt.DisplayName, NoMux: opt.NoMux,
 			client: client, ssh: sess, stdin: stdin, input: make(chan []byte, inputQueue),
 			buf: newRing(ringSize), subs: map[*Sub]struct{}{}, state: StateRunning,
 			cols: cols, rows: rows, ptySize: [2]int{cols, rows}, winch: sess.WindowChange, idleSince: time.Now(), finished: make(chan struct{}), uploads: make(chan struct{}, 2),
@@ -356,6 +363,13 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 		}
 		if m.NewRecorder != nil {
 			s.rec = m.NewRecorder(s)
+		}
+		if opt.FallbackNotice != "" {
+			notice := []byte(opt.FallbackNotice)
+			s.buf.write(notice)
+			if s.rec != nil {
+				s.rec.Output(notice)
+			}
 		}
 		s.pumps.Add(2)
 		go s.pump(stdout)
@@ -469,13 +483,20 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 	return s, nil
 }
 
+// Fallback notices printed in the terminal when a requested multiplexer is
+// missing on the host and Corral falls back to a plain login shell.
+const (
+	TmuxFallbackNotice  = "\r\n[corral] 这台主机未安装 tmux，已改用普通终端。(tmux is not installed on this host; starting a plain shell.)\r\n"
+	HerdrFallbackNotice = "\r\n[corral] 这台主机未安装 herdr，已改用普通终端。(herdr is not installed on this host; starting a plain shell.)\r\n"
+)
+
 // TmuxCommand attaches to (or creates) a named tmux session, falling back to a
 // login shell when tmux is missing. The script is fixed text; the only variable
 // part is the session name, which is validated and shell-quoted.
 func TmuxCommand(name string) string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
 		`if command -v tmux >/dev/null 2>&1; then exec tmux -u new-session -A -s "$1"; ` +
-		`else printf '\r\n[corral] tmux is not installed on this host; starting a plain shell.\r\n'; exec "${SHELL:-/bin/sh}" -l; fi`
+		`else printf '\r\n[corral] 这台主机未安装 tmux，已改用普通终端。(tmux is not installed on this host; starting a plain shell.)\r\n'; exec "${SHELL:-/bin/sh}" -l; fi`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name)
 }
 
@@ -504,7 +525,7 @@ func HerdrAttachCommand(name string) string {
 func TmuxNewCommand(name string) string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
 		`if command -v tmux >/dev/null 2>&1; then exec tmux -u new-session -s "$1"; ` +
-		`else printf '\r\n[corral] tmux is not installed on this host; starting a plain shell.\r\n'; exec "${SHELL:-/bin/sh}" -l; fi`
+		`else printf '\r\n[corral] 这台主机未安装 tmux，已改用普通终端。(tmux is not installed on this host; starting a plain shell.)\r\n'; exec "${SHELL:-/bin/sh}" -l; fi`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name)
 }
 
@@ -514,7 +535,7 @@ func TmuxNewCommand(name string) string {
 func HerdrCommand(name string) string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
 		`if command -v herdr >/dev/null 2>&1; then if [ -n "$1" ]; then exec herdr --session "$1"; else exec herdr; fi; ` +
-		`else printf '\r\n[corral] herdr is not installed on this host; starting a plain shell.\r\n'; exec "${SHELL:-/bin/sh}" -l; fi`
+		`else printf '\r\n[corral] 这台主机未安装 herdr，已改用普通终端。(herdr is not installed on this host; starting a plain shell.)\r\n'; exec "${SHELL:-/bin/sh}" -l; fi`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name)
 }
 

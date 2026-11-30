@@ -6271,12 +6271,14 @@ export function AgentSidePane({
   onQuery,
   active,
   onShownChange,
+  empty,
 }: {
   rows: ConvoListRow[]
   query: string
   onQuery: (q: string) => void
   active: boolean
   onShownChange?: (shown: boolean) => void
+  empty?: ReactNode
 }) {
   const anchorEl = useRef<HTMLSpanElement>(null)
   const sideEl = useRef<HTMLElement>(null)
@@ -6409,7 +6411,7 @@ export function AgentSidePane({
       {sideShown && (
         <>
           <nav className="convo-side" aria-label={t('convo.agents')} style={{ width: sideWidth }} ref={sideEl}>
-            <AgentList rows={rows} menus query={query} onQuery={onQuery} search={searchAsked} onSearchLeft={() => setSearchAsked(0)} hint={!isTouchOnly} compact showNew />
+            <AgentList rows={rows} menus query={query} onQuery={onQuery} search={searchAsked} onSearchLeft={() => setSearchAsked(0)} hint={!isTouchOnly} compact showNew empty={empty} />
           </nav>
           <div
             className="convo-side-grip"
