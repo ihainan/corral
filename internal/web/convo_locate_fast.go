@@ -419,8 +419,8 @@ const (
 	convoLocatingMaxDuration   = 60 * time.Second
 )
 
-// locateThrottle rate-limits per-pane forced uncached full rescans (at most
-// once per convoForceRescanInterval per session+pane), with bounded expiration
+// locateThrottle rate-limits per-host forced uncached full rescans (at most
+// once per convoForceRescanInterval per hostKey), with bounded expiration
 // cleanup and an injectable clock for tests.
 type locateThrottle struct {
 	mu   sync.Mutex
@@ -445,51 +445,48 @@ func (t *locateThrottle) pruneLocked(now time.Time) {
 	}
 }
 
-// limited reports whether sessionID+pane is still within the forced-rescan
-// cooldown without recording a new timestamp.
-func (t *locateThrottle) limited(sessionID, pane string) bool {
+// limited reports whether hostKey is still within the forced-rescan cooldown
+// without recording a new timestamp.
+func (t *locateThrottle) limited(hostKey string) bool {
 	now := t.nowTime()
-	key := sessionID + "\x00" + pane
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if prev, ok := t.last[key]; ok {
+	if prev, ok := t.last[hostKey]; ok {
 		if now.Sub(prev) < convoForceRescanInterval {
 			return true
 		}
-		delete(t.last, key)
+		delete(t.last, hostKey)
 	}
 	return false
 }
 
-// allow reports whether sessionID+pane may run a forced rescan now; if so, it
-// stamps the pane and returns true.
-func (t *locateThrottle) allow(sessionID, pane string) bool {
+// allow reports whether hostKey may run a forced rescan now; if so, it stamps
+// hostKey and returns true.
+func (t *locateThrottle) allow(hostKey string) bool {
 	now := t.nowTime()
-	key := sessionID + "\x00" + pane
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.last == nil {
 		t.last = map[string]time.Time{}
 	}
-	if prev, ok := t.last[key]; ok && now.Sub(prev) < convoForceRescanInterval {
+	if prev, ok := t.last[hostKey]; ok && now.Sub(prev) < convoForceRescanInterval {
 		return false
 	}
 	t.pruneLocked(now)
-	t.last[key] = now
+	t.last[hostKey] = now
 	return true
 }
 
-// record marks sessionID+pane as having just completed an uncached full scan.
-func (t *locateThrottle) record(sessionID, pane string) {
+// record marks hostKey as having just completed an uncached full scan.
+func (t *locateThrottle) record(hostKey string) {
 	now := t.nowTime()
-	key := sessionID + "\x00" + pane
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.last == nil {
 		t.last = map[string]time.Time{}
 	}
 	t.pruneLocked(now)
-	t.last[key] = now
+	t.last[hostKey] = now
 }
 
 // locateNow returns the current time for locate TTLs and locating durations.

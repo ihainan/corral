@@ -665,34 +665,441 @@ func TestHerdrClaudeLocatingThrottleAndNotFoundRecovery(t *testing.T) {
 	}
 }
 
-// TestLocateThrottlePrunesExpired verifies per-pane isolation, 10s cooldown,
+// TestLocateThrottlePrunesExpired verifies per-host isolation, 10s cooldown,
 // and expired-entry cleanup in locateThrottle.
 func TestLocateThrottlePrunesExpired(t *testing.T) {
 	now := time.Date(2026, 11, 30, 21, 0, 0, 0, time.UTC)
 	th := &locateThrottle{now: func() time.Time { return now }}
 	for i := 0; i < 260; i++ {
-		if !th.allow("s1", fmt.Sprintf("w1:p%d", i)) {
-			t.Fatalf("pane %d should be allowed initially", i)
+		if !th.allow(fmt.Sprintf("host-%d", i)) {
+			t.Fatalf("host %d should be allowed initially", i)
 		}
 	}
-	if th.allow("s1", "w1:p0") {
-		t.Fatal("same pane should be rate-limited within 10s")
+	if th.allow("host-0") {
+		t.Fatal("same host should be rate-limited within 10s")
 	}
-	if !th.limited("s1", "w1:p0") {
+	if !th.limited("host-0") {
 		t.Fatal("limited should report true within 10s")
 	}
 	now = now.Add(convoForceRescanInterval)
-	if th.limited("s1", "w1:p0") {
+	if th.limited("host-0") {
 		t.Fatal("limited should report false after 10s")
 	}
-	if !th.allow("s1", "w1:p-new") {
-		t.Fatal("new pane after expiry should be allowed")
+	if !th.allow("host-new") {
+		t.Fatal("new host after expiry should be allowed")
 	}
 	th.mu.Lock()
 	n := len(th.last)
 	th.mu.Unlock()
 	if n != 1 {
 		t.Fatalf("expired entries should have been pruned, remaining=%d", n)
+	}
+}
+
+// TestHerdrFivePanesConcurrentLocatingCoalescesScans verifies P1:
+// 5 active Claude panes in the same session concurrently missing over 10s of
+// polling coalesce onto shared scans and stay <= 2 total full host scans.
+func TestHerdrFivePanesConcurrentLocatingCoalescesScans(t *testing.T) {
+	h := newHarness(t)
+	now := time.Date(2026, 11, 30, 21, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	h.srv.setLocateClock(func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	})
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	admin := h.admin()
+	hd := newFakeHerdr(t)
+	panes := []string{"w1:p1", "w1:p2", "w1:p3", "w1:p4", "w1:p5"}
+	var snapList []any
+	hd.procInfo = map[string]herdr.PaneProcessInfoResult{}
+	for i, pid := range panes {
+		snapList = append(snapList, map[string]any{
+			"pane_id": pid, "tab_id": "t1", "workspace_id": "w1",
+			"agent": "claude", "agent_status": herdr.StatusWorking, "cwd": "/work",
+		})
+		hd.procInfo[pid] = herdr.PaneProcessInfoResult{
+			PaneID:              pid,
+			ShellPID:            50 + i,
+			ForegroundProcesses: []herdr.ProcessEntry{{PID: 200 + i, Name: "bash"}},
+		}
+	}
+	hd.setSnapshot(snapList, snapList)
+
+	var fullCalls atomic.Int32
+	sessID := herdrExecEnv(t, h, admin, hd, t.TempDir(), func(cmd string) func(ssh.Channel) {
+		if strings.Contains(cmd, "'tree:") {
+			return sshExecReply("fast_incomplete=1\x00", 0)
+		}
+		if strings.HasSuffix(cmd, ` corral 'herdr' '' '' '' ''`) {
+			return func(ch ssh.Channel) {
+				fullCalls.Add(1)
+				time.Sleep(25 * time.Millisecond)
+				sshExecReply("hostnow=1700000000\x00", 0)(ch)
+			}
+		}
+		return nil
+	})
+	eventually(t, "all 5 herdr panes ready", func() bool {
+		for _, pid := range panes {
+			p, ok := h.srv.herdrSocks.paneOf(sessID, pid)
+			if !ok || p.Agent != "claude" || p.AgentStatus != herdr.StatusWorking {
+				return false
+			}
+		}
+		return true
+	})
+
+	// Seed a stale shared scan from 1s ago so all 5 panes enter the forced-rescan
+	// path concurrently on the first wave.
+	sess, err := h.terms.Get(1, sessID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fullCmd := convoLocateCommand("herdr", "", "")
+	staleAt := now.Add(-time.Second)
+	stale := &convoScan{done: make(chan struct{}), out: []byte("hostnow=1700000000\x00"), at: staleAt, began: staleAt}
+	close(stale.done)
+	h.srv.convoScans.mu.Lock()
+	if h.srv.convoScans.m == nil {
+		h.srv.convoScans.m = map[string]*convoScan{}
+	}
+	h.srv.convoScans.m["host:"+convoClaimHostKey(sess)+"\x00"+fullCmd] = stale
+	h.srv.convoScans.mu.Unlock()
+
+	// Poll all 5 panes concurrently every 2s across 10s (T=0, 2, 4, 6, 8, 10s -> 30 requests).
+	for wave := 0; wave <= 5; wave++ {
+		if wave > 0 {
+			advance(2 * time.Second)
+		}
+		var wg sync.WaitGroup
+		errs := make(chan error, len(panes))
+		for _, pid := range panes {
+			wg.Add(1)
+			go func(pane string) {
+				defer wg.Done()
+				r := admin.do("GET", "/api/sessions/"+sessID+"/conversation?pane="+pane+"&gen=0&rev=0", nil)
+				if r.Status != 200 {
+					errs <- fmt.Errorf("wave %d pane %s: status=%d body=%s", wave, pane, r.Status, r.Body)
+					return
+				}
+				var ans convoAnswer
+				if err := json.Unmarshal([]byte(r.Body), &ans); err != nil {
+					errs <- fmt.Errorf("wave %d pane %s: decode: %v", wave, pane, err)
+					return
+				}
+				if ans.Available || ans.Reason != convoLocating {
+					errs <- fmt.Errorf("wave %d pane %s: got available=%v reason=%q, want locating", wave, pane, ans.Available, ans.Reason)
+				}
+			}(pid)
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatal(err)
+		}
+	}
+	if got := fullCalls.Load(); got > 2 || got < 1 {
+		t.Fatalf("5 panes polling concurrently over 10s ran %d full scans, want 1..2", got)
+	}
+}
+
+// TestHerdrTwoSessionsSameHostCoalescesScans verifies P1:
+// two separate herdr sessions connected to the same host share both the
+// host-level full scan cache and the 10s forced-rescan throttle (total full
+// scans <= 2 over 10s of concurrent polling).
+func TestHerdrTwoSessionsSameHostCoalescesScans(t *testing.T) {
+	h := newHarness(t)
+	now := time.Date(2026, 11, 30, 21, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	h.srv.setLocateClock(func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	})
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	admin := h.admin()
+	hd := newFakeHerdr(t)
+	paneSnap := []any{map[string]any{
+		"pane_id": "w1:p1", "tab_id": "t1", "workspace_id": "w1",
+		"agent": "claude", "agent_status": herdr.StatusWorking, "cwd": "/work",
+	}}
+	hd.setSnapshot(paneSnap, paneSnap)
+	hd.procInfo = map[string]herdr.PaneProcessInfoResult{
+		"w1:p1": {
+			PaneID:              "w1:p1",
+			ShellPID:            50,
+			ForegroundProcesses: []herdr.ProcessEntry{{PID: 201, Name: "bash"}},
+		},
+	}
+
+	var fullCalls atomic.Int32
+	srv := h.sshServer(t.TempDir())
+	srv.HandleExec(func(cmd string) func(ssh.Channel) {
+		if cmd == herdr.KeysCommand {
+			return noHerdrConfig
+		}
+		if cmd == herdr.DiscoverCommand {
+			return func(ch ssh.Channel) {
+				b, _ := json.Marshal(map[string]any{"sessions": []any{
+					map[string]any{"name": "s1", "default": true, "running": true, "socket_path": hd.path},
+					map[string]any{"name": "s2", "default": false, "running": true, "socket_path": hd.path},
+				}})
+				_, _ = ch.Write(b)
+				_ = ch.CloseWrite()
+				time.Sleep(25 * time.Millisecond)
+				_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+			}
+		}
+		if strings.Contains(cmd, "'tree:") {
+			return sshExecReply("fast_incomplete=1\x00", 0)
+		}
+		if strings.HasSuffix(cmd, ` corral 'herdr' '' '' '' ''`) {
+			return func(ch ssh.Channel) {
+				fullCalls.Add(1)
+				time.Sleep(25 * time.Millisecond)
+				sshExecReply("hostnow=1700000000\x00", 0)(ch)
+			}
+		}
+		return nil
+	})
+	rHost := admin.do("POST", "/api/hosts", map[string]any{
+		"name": "box-shared", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "herdr",
+	})
+	mustStatus(t, rHost, 201, "create host")
+	hostID := int64(rHost.json()["id"].(float64))
+
+	rS1 := admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "herdr", "name": "s1"}})
+	mustStatus(t, rS1, 201, "open herdr session 1")
+	sessID1 := rS1.json()["id"].(string)
+
+	rS2 := admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "herdr", "name": "s2"}})
+	mustStatus(t, rS2, 201, "open herdr session 2")
+	sessID2 := rS2.json()["id"].(string)
+	if sessID1 == sessID2 {
+		t.Fatalf("expected two distinct sessions, got same id %q", sessID1)
+	}
+
+	for _, id := range []string{sessID1, sessID2} {
+		eventually(t, "herdr session "+id+" ready", func() bool {
+			if h.srv.herdrSocks.get(id) != hd.path {
+				return false
+			}
+			p, ok := h.srv.herdrSocks.paneOf(id, "w1:p1")
+			return ok && p.Agent == "claude" && p.AgentStatus == herdr.StatusWorking
+		})
+	}
+
+	// Verify both sessions map to the same hostKey.
+	s1, err := h.terms.Get(1, sessID1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := h.terms.Get(1, sessID2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if convoClaimHostKey(s1) != convoClaimHostKey(s2) {
+		t.Fatalf("expected identical hostKey for both sessions: %q vs %q", convoClaimHostKey(s1), convoClaimHostKey(s2))
+	}
+
+	// Seed a stale shared scan from 1s ago so both sessions miss and trigger
+	// forced rescan concurrently on wave 0.
+	fullCmd := convoLocateCommand("herdr", "", "")
+	staleAt := now.Add(-time.Second)
+	stale := &convoScan{done: make(chan struct{}), out: []byte("hostnow=1700000000\x00"), at: staleAt, began: staleAt}
+	close(stale.done)
+	h.srv.convoScans.mu.Lock()
+	if h.srv.convoScans.m == nil {
+		h.srv.convoScans.m = map[string]*convoScan{}
+	}
+	h.srv.convoScans.m["host:"+convoClaimHostKey(s1)+"\x00"+fullCmd] = stale
+	h.srv.convoScans.mu.Unlock()
+
+	// Poll both sessions concurrently across 10s (T=0, 2, 4, 6, 8, 10s).
+	for wave := 0; wave <= 5; wave++ {
+		if wave > 0 {
+			advance(2 * time.Second)
+		}
+		var wg sync.WaitGroup
+		errs := make(chan error, 2)
+		for _, id := range []string{sessID1, sessID2} {
+			wg.Add(1)
+			go func(sid string) {
+				defer wg.Done()
+				r := admin.do("GET", "/api/sessions/"+sid+"/conversation?pane=w1:p1&gen=0&rev=0", nil)
+				if r.Status != 200 {
+					errs <- fmt.Errorf("wave %d sess %s: status=%d body=%s", wave, sid, r.Status, r.Body)
+					return
+				}
+				var ans convoAnswer
+				if err := json.Unmarshal([]byte(r.Body), &ans); err != nil {
+					errs <- fmt.Errorf("wave %d sess %s: decode: %v", wave, sid, err)
+					return
+				}
+				if ans.Available || ans.Reason != convoLocating {
+					errs <- fmt.Errorf("wave %d sess %s: got available=%v reason=%q, want locating", wave, sid, ans.Available, ans.Reason)
+				}
+			}(id)
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatal(err)
+		}
+	}
+	if got := fullCalls.Load(); got > 2 || got < 1 {
+		t.Fatalf("2 sessions on same host polling concurrently over 10s ran %d full scans, want 1..2", got)
+	}
+}
+
+// TestHerdrLocatingSinceClearedOnCodexFastBind verifies P3:
+// after a pane enters Claude locating, then binds Codex via locateCodexFast,
+// and >60s later runs Claude again with a miss, the first miss returns
+// "locating" (not "not_found") because locatingSince was cleared on bind.
+func TestHerdrLocatingSinceClearedOnCodexFastBind(t *testing.T) {
+	h := newHarness(t)
+	now := time.Now().Truncate(time.Second)
+	var clockMu sync.Mutex
+	h.srv.setLocateClock(func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	})
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	admin := h.admin()
+	hd := newFakeHerdr(t)
+	claudeSnap := []any{map[string]any{
+		"pane_id": "w1:p1", "tab_id": "t1", "workspace_id": "w1",
+		"agent": "claude", "agent_status": herdr.StatusWorking, "cwd": "/work",
+	}}
+	hd.setSnapshot(claudeSnap, claudeSnap)
+
+	sftpRoot := t.TempDir()
+	codexLog := filepath.Join(sftpRoot, ".codex", "sessions", "2026", "11", "30", "rollout-2026-11-30T12-00-00-"+sidA+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(codexLog), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(codexLog, []byte(`{"timestamp":"2026-11-30T12:00:00Z","type":"session_meta","payload":{"id":"`+sidA+`","cwd":"/work"}}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sessID := herdrExecEnv(t, h, admin, hd, sftpRoot, func(cmd string) func(ssh.Channel) {
+		if strings.HasSuffix(cmd, ` corral 'herdr' '' '' '' ''`) {
+			return sshExecReply("hostnow=1700000000\x00", 0)
+		}
+		return nil
+	})
+	eventually(t, "herdr claude snapshot ready", func() bool {
+		p, ok := h.srv.herdrSocks.paneOf(sessID, "w1:p1")
+		return ok && p.Agent == "claude" && p.AgentStatus == herdr.StatusWorking
+	})
+
+	poll := func(label string) convoAnswer {
+		t.Helper()
+		r := admin.do("GET", "/api/sessions/"+sessID+"/conversation?pane=w1:p1&gen=0&rev=0", nil)
+		mustStatus(t, r, 200, label)
+		var ans convoAnswer
+		if err := json.Unmarshal([]byte(r.Body), &ans); err != nil {
+			t.Fatalf("%s: decode: %v", label, err)
+		}
+		return ans
+	}
+
+	// 1. T=0s: Claude misses -> enters locating (locatingSince = T=0s).
+	ans1 := poll("initial claude locating")
+	if ans1.Available || ans1.Reason != convoLocating {
+		t.Fatalf("step 1: got available=%v reason=%q, want locating", ans1.Available, ans1.Reason)
+	}
+
+	// 2. Switch pane to Codex and bind via locateCodexFast (no full scan).
+	codexSnap := []any{map[string]any{
+		"pane_id": "w1:p1", "tab_id": "t1", "workspace_id": "w1",
+		"agent": "codex", "agent_status": herdr.StatusIdle, "cwd": "/work", "terminal_title_stripped": "work",
+	}}
+	hd.setSnapshot(codexSnap, codexSnap)
+	h.srv.herdrSocks.poke(sessID)
+	eventually(t, "herdr codex snapshot ready", func() bool {
+		p, ok := h.srv.herdrSocks.paneOf(sessID, "w1:p1")
+		return ok && p.Agent == "codex"
+	})
+
+	done := make(chan struct{})
+	close(done)
+	h.srv.codexPanes.mu.Lock()
+	if h.srv.codexPanes.by == nil {
+		h.srv.codexPanes.by = map[string]*codexPaneLook{}
+	}
+	h.srv.codexPanes.by[sessID] = &codexPaneLook{
+		at:   time.Now(),
+		done: done,
+		got: map[string]codexPane{
+			"w1:p1": {
+				PID: 200, Start: 600, Started: 1700000000000,
+				Cwd: "/work", Thread: sidA, Path: codexLog, Src: "fd", FG: true,
+			},
+		},
+	}
+	h.srv.codexPanes.mu.Unlock()
+
+	advance(15 * time.Second)
+	ans2 := poll("codex fast bind")
+	if !ans2.Available || ans2.Bind == nil || ans2.Bind.Agent != "codex" || ans2.Bind.PID != 200 {
+		t.Fatalf("step 2: expected codex fast bind pid=200, got available=%v reason=%q bind=%+v", ans2.Available, ans2.Reason, ans2.Bind)
+	}
+
+	// Confirm locatingSince was cleared immediately by the Codex fast bind.
+	st := h.srv.convos.peek(sessID + "\x00w1:p1")
+	if st == nil {
+		t.Fatal("expected convoState to exist")
+	}
+	st.mu.Lock()
+	sinceZero := st.locatingSince.IsZero()
+	st.mu.Unlock()
+	if !sinceZero {
+		t.Fatal("locatingSince should be cleared after Codex fast bind")
+	}
+
+	// 3. Advance >60s (total 80s from step 1) and switch back to active Claude missing.
+	// First miss MUST return "locating", NOT "not_found"!
+	hd.setSnapshot(claudeSnap, claudeSnap)
+	h.srv.herdrSocks.poke(sessID)
+	eventually(t, "herdr back to claude snapshot", func() bool {
+		p, ok := h.srv.herdrSocks.paneOf(sessID, "w1:p1")
+		return ok && p.Agent == "claude" && p.AgentStatus == herdr.StatusWorking
+	})
+
+	advance(65 * time.Second)
+	// While previously bound cleanly to Codex, the first due poll kicks off
+	// background relocateLater; wait for it to finish, then read the relocated state.
+	_ = poll("trigger relocate after codex")
+	eventually(t, "background relocate to finish", func() bool {
+		return !st.relocating.Load() && func() bool {
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			return st.reason != ""
+		}()
+	})
+	ans3 := poll("second claude locating after codex")
+	if ans3.Available || ans3.Reason != convoLocating {
+		t.Fatalf("step 3: first Claude miss after Codex fast bind got available=%v reason=%q, want %q (not %q)", ans3.Available, ans3.Reason, convoLocating, convoNotFound)
 	}
 }
 

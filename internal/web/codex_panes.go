@@ -791,7 +791,7 @@ func (s *Server) locateCodexFast(ctx context.Context, sess *term.Session, st *co
 		b := &convoBind{PID: f.PID, Start: f.Start, Session: convoNoSession, Agent: "codex", Pane: pane, started: f.Started, Via: f.Via}
 		st.bind = b
 		st.weak = true // (looked for again at each read till its first message: see apiConversation's fresh)
-		st.located, st.pane = time.Now(), pane
+		st.located, st.pane = s.locateNow(), pane
 		st.guessed = false
 		st.adopt(convoNoSession, "", "codex", convoNoLog)
 		return true
@@ -799,9 +799,9 @@ func (s *Server) locateCodexFast(ctx context.Context, sess *term.Session, st *co
 	b := &convoBind{PID: c.PID, Start: c.Start, Session: c.Thread, Agent: "codex", Pane: pane, started: c.Started, Via: c.Via}
 	st.bind = b
 	st.weak = c.Src != "fd" // (see convoState.weak)
-	st.located, st.pane = time.Now(), pane
+	st.located, st.pane = s.locateNow(), pane
 	if st.weak {
-		st.located = time.Now().Add(codexWeakFirst - convoWeakTTL) // (checked by the scan beside soon, not in 30 s)
+		st.located = s.locateNow().Add(codexWeakFirst - convoWeakTTL) // (checked by the scan beside soon, not in 30 s)
 	}
 	st.guessed = false
 	st.adopt(c.Thread, c.Path, "codex", "")
