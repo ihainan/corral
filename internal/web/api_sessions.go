@@ -813,12 +813,13 @@ func (s *Server) apiEndSession(w http.ResponseWriter, r *http.Request) {
 					writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 					return
 				}
-				if !sess.SetTmuxSessionID(resolvedID) {
-					auditEnd(muxName, "failed", "session_mismatch")
-					writeError(w, http.StatusConflict, "session_mismatch", "the tmux session was renamed or replaced on the host")
-					return
-				}
-				boundID = resolvedID
+				// The ID is normally bound on attach. If that failed, a session
+				// found by name now may be a same-named replacement created
+				// after an external rename, so never bind it here for a
+				// destructive operation: ask the user to reconnect instead.
+				auditEnd(muxName, "failed", "session_unverified")
+				writeError(w, http.StatusConflict, "session_unverified", "could not confirm this is the tmux session Corral attached; reconnect and try again")
+				return
 			}
 			// Step 1b (read-only): verify muxName still maps to boundID and boundID exists.
 			vctx, vcancel := context.WithTimeout(ctx, probeTimeout)

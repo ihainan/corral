@@ -404,6 +404,57 @@ func TestEndSessionTmuxRenamedRefusesWrongSession(t *testing.T) {
 	}
 }
 
+// When binding the session_id on attach failed, ending must not bind
+// whatever session now has the name (it may be a same-named replacement);
+// it refuses with 409 session_unverified and kills nothing.
+func TestEndSessionTmuxUnboundRefusesNamedSession(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	h := newHarness(t)
+	admin := h.admin()
+	fx := fakeMuxEndHost(t, h, admin)
+
+	// No "work" in the map at attach time, so attach-time binding fails.
+	if err := os.WriteFile(fx.tmuxMap, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := admin.do("POST", "/api/sessions", map[string]any{
+		"host_id": fx.hostID,
+		"open":    map[string]any{"kind": "tmux", "name": "work"},
+	})
+	mustStatus(t, r, 201, "open tmux work")
+	sid := r.json()["id"].(string)
+	const adminUID int64 = 1
+	sess, err := h.srv.terms.Get(adminUID, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := sess.CurrentTmuxSessionID(); got != "" {
+		t.Fatalf("expected no bound session_id, got %q", got)
+	}
+
+	// A same-named session now exists (e.g. created after an external rename).
+	if err := os.WriteFile(fx.tmuxMap, []byte("work $8\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	endResp := admin.do("POST", "/api/sessions/"+sid+"/end", nil)
+	mustStatus(t, endResp, 409, "unbound tmux must return 409")
+	if got := endResp.json()["error"]; got != "session_unverified" {
+		t.Fatalf("expected error=session_unverified, got %v (%s)", got, endResp.Body)
+	}
+	time.Sleep(700 * time.Millisecond)
+	if b, _ := os.ReadFile(fx.logFile); len(b) != 0 {
+		t.Fatalf("must not kill any tmux session, but log had: %q", string(b))
+	}
+	if got := sess.CurrentTmuxSessionID(); got != "" {
+		t.Fatalf("end must not bind a session found by name, got %q", got)
+	}
+	if _, err := h.srv.terms.Get(adminUID, sid); err != nil {
+		t.Fatalf("tab should remain open after refusal: %v", err)
+	}
+}
+
 func TestEndSessionHerdrNotRunningPermissionErrorFails(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no sh")
