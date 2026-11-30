@@ -186,6 +186,18 @@ func (p *bgProber) said(pane string, round int64) string {
 	return b.said
 }
 
+// failed: the API error kind the turn of round ended on, as read at its end
+// ("" where none, not read, or of another round). After await.
+func (p *bgProber) failed(pane string, round int64) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	b := p.panes[pane]
+	if b == nil || (round != 0 && b.round != round) || b.state == bgChecking {
+		return ""
+	}
+	return b.failed
+}
+
 func (p *bgProber) setBack(f func(pane string)) {
 	p.mu.Lock()
 	p.back = f
@@ -390,6 +402,9 @@ func (s *Server) bgSession(sess *term.Session, pane, said string) string {
 		return sid
 	}
 	socket := s.herdrSocks.get(sess.ID)
+	if socket == "" || s.terms == nil {
+		return ""
+	}
 	for _, o := range s.terms.Running(sess.OwnerID, sess.HostID) {
 		if o.ID != sess.ID && socket != "" && s.herdrSocks.get(o.ID) == socket {
 			if sid := s.herdrSocks.locatedOf(o.ID, pane); sid != "" {

@@ -172,6 +172,16 @@ func (c *codexTitler) track(sum *herdrSummary) {
 	}
 }
 
+// titleOf returns the cached Codex thread title for pane, or "".
+func (c *codexTitler) titleOf(pane string) string {
+	if c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.found[pane]
+}
+
 // decorate gives each Codex pane whose title is bare its thread's name,
 // where it was found.
 func (c *codexTitler) decorate(sum *herdrSummary) {

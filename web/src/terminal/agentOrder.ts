@@ -185,7 +185,11 @@ const isStaleBlocked = (r: ConvoListRow) => !!r.lost && r.status === 'unknown' &
 const isDone = (r: ConvoListRow) => groupStatus(r) === 'done'
 const isIdleMember = (r: ConvoListRow) => (r.lost && r.status === 'unknown' ? r.lastStatus === 'idle' : (r.since ?? 0) > 0)
 
-function groupCounts(rows: ConvoListRow[]) {
+// A confirmed subagent whose parent is also present in the current agent list.
+export const isLiveSubagent = (r: ConvoListRow, allByKey: Map<string, ConvoListRow>): boolean =>
+  !!r.parentKey && r.parentKey !== r.key && allByKey.has(r.parentKey)
+
+function groupCounts(rows: ConvoListRow[], allByKey: Map<string, ConvoListRow>) {
   let blockedCount = 0
   let workingCount = 0
   let doneCount = 0
@@ -193,7 +197,7 @@ function groupCounts(rows: ConvoListRow[]) {
     if (r.lost) continue
     if (isLiveBlocked(r)) blockedCount++
     else if (working(r)) workingCount++
-    else if (r.status === 'done') doneCount++
+    else if (r.status === 'done' && !isLiveSubagent(r, allByKey)) doneCount++
   }
   return { blockedCount, workingCount, doneCount }
 }
@@ -535,7 +539,7 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
       kind: 'pinned',
       rows: pProjected,
       collapsible: true,
-      ...groupCounts(pProjected),
+      ...groupCounts(pProjected, allByKey),
     })
   }
 
@@ -543,29 +547,31 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
 
   if (groupMode === 'status') {
     if (!nestChildren) {
-      // Exact flat Status-mode behavior.
+      // Flat Status-mode behavior; subagent completion does not enter "For you".
+      const doneForYou = (r: ConvoListRow) => (isStaleBlocked(r) || (isDone(r) && !isLiveSubagent(r, allByKey))) && !working(r)
       const blockedRows = sortRows(remaining.filter(isLiveBlocked), sort).map((r) => stripNestMeta(r, allByKey, false))
       const nonBlocked = remaining.filter((r) => !isLiveBlocked(r))
-      const doneRows = sortRows(nonBlocked.filter((r) => (isStaleBlocked(r) || isDone(r)) && !working(r)), sort).map((r) => stripNestMeta(r, allByKey, false))
+      const doneRows = sortRows(nonBlocked.filter(doneForYou), sort).map((r) => stripNestMeta(r, allByKey, false))
       const todoRows = [...blockedRows, ...doneRows]
       if (todoRows.length) {
-        out.push({ id: 'convo.group.todo', labelKey: 'convo.group.todo', kind: 'todo', rows: todoRows, collapsible: false, ...groupCounts(todoRows) })
+        out.push({ id: 'convo.group.todo', labelKey: 'convo.group.todo', kind: 'todo', rows: todoRows, collapsible: false, ...groupCounts(todoRows, allByKey) })
       }
       const workRows = sortRows(nonBlocked.filter(working), sort).map((r) => stripNestMeta(r, allByKey, false))
       if (workRows.length) {
-        out.push({ id: 'convo.group.working', labelKey: 'convo.group.working', kind: 'working', rows: workRows, collapsible: true, ...groupCounts(workRows) })
+        out.push({ id: 'convo.group.working', labelKey: 'convo.group.working', kind: 'working', rows: workRows, collapsible: true, ...groupCounts(workRows, allByKey) })
       }
-      const recentRows = sortRows(nonBlocked.filter((r) => !forYou(r) && !working(r)), sort).map((r) => stripNestMeta(r, allByKey, false))
+      const recentRows = sortRows(nonBlocked.filter((r) => !doneForYou(r) && !working(r)), sort).map((r) => stripNestMeta(r, allByKey, false))
       const idle = recentRows.filter(isIdleMember)
       const other = recentRows.filter((p) => !isIdleMember(p))
-      if (idle.length) out.push({ id: 'convo.group.idle', labelKey: 'convo.group.idle', kind: 'idle', rows: idle, collapsible: true, ...groupCounts(idle) })
-      if (other.length) out.push({ id: 'convo.group.other', labelKey: 'convo.group.other', kind: 'other', rows: other, collapsible: true, ...groupCounts(other) })
+      if (idle.length) out.push({ id: 'convo.group.idle', labelKey: 'convo.group.idle', kind: 'idle', rows: idle, collapsible: true, ...groupCounts(idle, allByKey) })
+      if (other.length) out.push({ id: 'convo.group.other', labelKey: 'convo.group.other', kind: 'other', rows: other, collapsible: true, ...groupCounts(other, allByKey) })
       return out
     }
 
     // Nested Status mode: build parent-child trees over all remaining unpinned rows
     // (including live-blocked children) so a subagent waiting for approval stays
     // attached to its parent tree in "For you" instead of being detached from it.
+    // Subagent completion no longer pulls the whole tree into "For you".
     const forest = projectNestedBucket(remaining, allByKey, sort, true)
     const blockedTrees: ConvoListRow[] = []
     const doneTrees: ConvoListRow[] = []
@@ -576,7 +582,7 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
     for (const t of forest.trees) {
       const members = [t.root, ...t.children]
       const hasBlocked = members.some(isLiveBlocked)
-      const hasDone = members.some((m) => (isStaleBlocked(m) || isDone(m)) && !working(m))
+      const hasDone = (isStaleBlocked(t.root) || isDone(t.root)) && !working(t.root)
       const hasWorking = members.some(working)
       const hasIdle = members.some(isIdleMember)
       if (hasBlocked) blockedTrees.push(...members)
@@ -588,16 +594,16 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
 
     const todoRows = [...blockedTrees, ...doneTrees]
     if (todoRows.length) {
-      out.push({ id: 'convo.group.todo', labelKey: 'convo.group.todo', kind: 'todo', rows: todoRows, collapsible: false, ...groupCounts(todoRows) })
+      out.push({ id: 'convo.group.todo', labelKey: 'convo.group.todo', kind: 'todo', rows: todoRows, collapsible: false, ...groupCounts(todoRows, allByKey) })
     }
     if (workTrees.length) {
-      out.push({ id: 'convo.group.working', labelKey: 'convo.group.working', kind: 'working', rows: workTrees, collapsible: true, ...groupCounts(workTrees) })
+      out.push({ id: 'convo.group.working', labelKey: 'convo.group.working', kind: 'working', rows: workTrees, collapsible: true, ...groupCounts(workTrees, allByKey) })
     }
     if (idleTrees.length) {
-      out.push({ id: 'convo.group.idle', labelKey: 'convo.group.idle', kind: 'idle', rows: idleTrees, collapsible: true, ...groupCounts(idleTrees) })
+      out.push({ id: 'convo.group.idle', labelKey: 'convo.group.idle', kind: 'idle', rows: idleTrees, collapsible: true, ...groupCounts(idleTrees, allByKey) })
     }
     if (otherTrees.length) {
-      out.push({ id: 'convo.group.other', labelKey: 'convo.group.other', kind: 'other', rows: otherTrees, collapsible: true, ...groupCounts(otherTrees) })
+      out.push({ id: 'convo.group.other', labelKey: 'convo.group.other', kind: 'other', rows: otherTrees, collapsible: true, ...groupCounts(otherTrees, allByKey) })
     }
     return out
   }
@@ -644,7 +650,7 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
       kind: 'todo',
       rows: blockedRows,
       collapsible: false,
-      ...groupCounts(blockedRows),
+      ...groupCounts(blockedRows, allByKey),
     })
   }
 
@@ -680,7 +686,7 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
       const rank = smartRank(r)
       if (rank < bestRank) bestRank = rank
     }
-    const counts = groupCounts(sorted)
+    const counts = groupCounts(sorted, allByKey)
     return {
       k,
       idx,

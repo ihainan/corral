@@ -719,6 +719,15 @@ func (a *agyTitler) nudge(paneID string) {
 	}
 }
 
+func (a *agyTitler) titleOf(pane string) string {
+	if a == nil {
+		return ""
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.found[pane]
+}
+
 func (a *agyTitler) decorate(sum *herdrSummary) {
 	a.mu.Lock()
 	defer a.mu.Unlock()

@@ -68,6 +68,7 @@ type lineageTracker struct {
 	lastPruneAt time.Time
 	loaded      bool
 	poke        func()
+	changedCh   chan struct{} // closed and replaced whenever lineage rows/live change
 
 	// When each pane came into being, on the gateway's clock (unix ms): by
 	// its terminal, as first seen in a snapshot after the first one (the
@@ -122,10 +123,25 @@ func (t *lineageTracker) setNeedLogs(fn func(context.Context)) {
 func (t *lineageTracker) notify() {
 	t.mu.Lock()
 	fn := t.poke
+	t.signalLocked()
 	t.mu.Unlock()
 	if fn != nil {
 		fn()
 	}
+}
+
+func (t *lineageTracker) signalLocked() {
+	if t.changedCh != nil {
+		close(t.changedCh)
+		t.changedCh = nil
+	}
+}
+
+func (t *lineageTracker) watchLocked() <-chan struct{} {
+	if t.changedCh == nil {
+		t.changedCh = make(chan struct{})
+	}
+	return t.changedCh
 }
 
 func (t *lineageTracker) notePaneLog(pane, agent, session, logPath string) {
@@ -164,6 +180,7 @@ func (t *lineageTracker) reloadLocked(ctx context.Context) error {
 	}
 	t.rows = rows
 	t.loaded = true
+	t.signalLocked()
 	return nil
 }
 
@@ -737,6 +754,140 @@ func (t *lineageTracker) RecordToolLog(ctx context.Context, parentPane, expected
 	}
 }
 
+type lineageEdge struct {
+	parentPane    string
+	parentTermID  string
+	parentSession string
+	source        string
+}
+
+// resolveLineageEdges computes valid, cycle-free confirmed parent-child edges
+// with symmetric occupant identity binding for both child and parent.
+func resolveLineageEdges(rows []store.AgentLineage, live map[string]livePaneInfo, liveAgents map[string]bool) map[string]lineageEdge {
+	byChild := map[string]lineageEdge{}
+	for _, r := range rows {
+		if r.State != store.LineageConfirmed {
+			continue
+		}
+		childLive, hasChild := live[r.ChildPane]
+		if !hasChild {
+			continue
+		}
+		// Child identity match.
+		if !sameOccupant(r.ChildTermID, r.ChildSession, childLive.TerminalID, childLive.Session) {
+			continue
+		}
+		// Require the parent pane to still be a live agent; keep the persisted
+		// SQLite row intact for transient reconnects, but never publish a
+		// dangling parent pointer on a top-level agent.
+		if !liveAgents[r.ParentPane] {
+			continue
+		}
+		// Symmetric parent identity match (when parent pane is live).
+		if parentLive, hasParent := live[r.ParentPane]; hasParent && !sameOccupant(r.ParentTermID, r.ParentSession, parentLive.TerminalID, parentLive.Session) {
+			continue
+		}
+		byChild[r.ChildPane] = lineageEdge{
+			parentPane:    r.ParentPane,
+			parentTermID:  r.ParentTermID,
+			parentSession: r.ParentSession,
+			source:        r.Source,
+		}
+	}
+	if len(byChild) == 0 {
+		return nil
+	}
+	safe := make(map[string]lineageEdge, len(byChild))
+	for pane, e := range byChild {
+		cur := e.parentPane
+		cyclic := false
+		for depth := 0; depth < 16; depth++ {
+			if cur == pane {
+				cyclic = true
+				break
+			}
+			next, has := byChild[cur]
+			if !has {
+				break
+			}
+			cur = next.parentPane
+		}
+		if !cyclic {
+			safe[pane] = e
+		}
+	}
+	return safe
+}
+
+// parentOf reports the confirmed live parent pane of pane, applying the same
+// symmetric occupant and cycle checks as decorate.
+func (t *lineageTracker) parentOf(pane string) (string, bool) {
+	if t == nil || pane == "" {
+		return "", false
+	}
+	t.mu.Lock()
+	rows := append([]store.AgentLineage(nil), t.rows...)
+	live := make(map[string]livePaneInfo, len(t.live))
+	liveAgents := make(map[string]bool, len(t.live))
+	for k, v := range t.live {
+		live[k] = v
+		if v.Agent != "" && v.Status != herdr.StatusGone {
+			liveAgents[k] = true
+		}
+	}
+	t.mu.Unlock()
+	edges := resolveLineageEdges(rows, live, liveAgents)
+	if e, ok := edges[pane]; ok {
+		return e.parentPane, true
+	}
+	return "", false
+}
+
+// hasDecidedLocked reports whether waiting for a delayed lineage probe for pane
+// is pointless: pane already has a row for its current occupant (confirmed or
+// rejected), or there is no other live agent on this server that could own it.
+func (t *lineageTracker) hasDecidedLocked(pane string) bool {
+	if info, ok := t.live[pane]; ok {
+		if t.hasRowForLocked(pane, info.TerminalID) {
+			return true
+		}
+	}
+	otherAgents := 0
+	for id, info := range t.live {
+		if id != pane && info.Agent != "" && info.Status != herdr.StatusGone {
+			otherAgents++
+		}
+	}
+	return otherAgents == 0
+}
+
+// waitParent returns pane's confirmed live parent pane, waiting up to ctx when
+// lineage has not yet been decided (e.g. a newly spawned subagent awaiting log
+// probe). If still undecided when ctx expires, it returns ("", false) so the
+// caller falls back to top-level handling.
+func (t *lineageTracker) waitParent(ctx context.Context, pane string) (string, bool) {
+	if t == nil || pane == "" {
+		return "", false
+	}
+	for {
+		if parent, ok := t.parentOf(pane); ok {
+			return parent, true
+		}
+		t.mu.Lock()
+		decided := t.hasDecidedLocked(pane)
+		ch := t.watchLocked()
+		t.mu.Unlock()
+		if decided {
+			return "", false
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return t.parentOf(pane)
+		}
+	}
+}
+
 // decorate populates ParentPane, ParentTermID, ParentSession, LineageSource,
 // and TerminalID on each live herdrAgent in sum, enforcing symmetric occupant
 // identity binding for both child and parent.
@@ -752,15 +903,6 @@ func (t *lineageTracker) decorate(sum *herdrSummary) {
 	}
 	t.mu.Unlock()
 
-	// Build candidate map by child pane after symmetric identity checks.
-	type edge struct {
-		parentPane    string
-		parentTermID  string
-		parentSession string
-		source        string
-	}
-	byChild := map[string]edge{}
-
 	// Collect live agent panes present in this summary so we never emit a
 	// dangling ParentPane when the parent pane has closed or no longer runs an agent.
 	liveAgentsInSum := map[string]bool{}
@@ -772,55 +914,7 @@ func (t *lineageTracker) decorate(sum *herdrSummary) {
 		}
 	}
 
-	for _, r := range rows {
-		if r.State != store.LineageConfirmed {
-			continue
-		}
-		childLive, hasChild := live[r.ChildPane]
-		if !hasChild {
-			continue
-		}
-		// Child identity match.
-		if !sameOccupant(r.ChildTermID, r.ChildSession, childLive.TerminalID, childLive.Session) {
-			continue
-		}
-		// Require the parent pane to still be a live agent in this summary;
-		// keep the persisted SQLite row intact for transient reconnects, but
-		// never publish a dangling parent pointer on a top-level agent.
-		if !liveAgentsInSum[r.ParentPane] {
-			continue
-		}
-		// Symmetric parent identity match (when parent pane is live).
-		if parentLive, hasParent := live[r.ParentPane]; hasParent && !sameOccupant(r.ParentTermID, r.ParentSession, parentLive.TerminalID, parentLive.Session) {
-			continue
-		}
-		byChild[r.ChildPane] = edge{
-			parentPane:    r.ParentPane,
-			parentTermID:  r.ParentTermID,
-			parentSession: r.ParentSession,
-			source:        r.Source,
-		}
-	}
-
-	// Belt-and-suspenders cycle check on the live projection.
-	safeEdge := func(pane string) (edge, bool) {
-		e, ok := byChild[pane]
-		if !ok {
-			return edge{}, false
-		}
-		cur := e.parentPane
-		for depth := 0; depth < 16; depth++ {
-			if cur == pane {
-				return edge{}, false
-			}
-			next, has := byChild[cur]
-			if !has {
-				return e, true
-			}
-			cur = next.parentPane
-		}
-		return edge{}, false
-	}
+	safe := resolveLineageEdges(rows, live, liveAgentsInSum)
 
 	for wi := range sum.Workspaces {
 		for ai := range sum.Workspaces[wi].Agents {
@@ -828,7 +922,7 @@ func (t *lineageTracker) decorate(sum *herdrSummary) {
 			if info, ok := live[a.PaneID]; ok && info.TerminalID != "" {
 				a.TerminalID = info.TerminalID
 			}
-			if e, ok := safeEdge(a.PaneID); ok {
+			if e, ok := safe[a.PaneID]; ok {
 				a.ParentPane = e.parentPane
 				a.ParentTermID = e.parentTermID
 				a.ParentSession = e.parentSession

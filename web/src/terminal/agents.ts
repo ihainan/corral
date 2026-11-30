@@ -311,7 +311,11 @@ export function sessionAgents(s: SessionInfo): { waiting: number; working: numbe
   // (A herdr session herdr has said nothing of yet, as it starts: not known —
   // told so, not as all well — review b006ffd.)
   if (s.meta?.t !== 'herdr') return s.persistence === 'herdr' ? { waiting: 0, working: 0, done: 0, lost: true } : null
-  const n = (st: string) => s.meta!.t === 'herdr' ? s.meta!.workspaces.reduce((k, w) => k + w.agents.filter((a) => a.status === st).length, 0) : 0
+  // Subagent completion is excluded from done badge counts by default.
+  const n = (st: string) =>
+    s.meta!.t === 'herdr'
+      ? s.meta!.workspaces.reduce((k, w) => k + w.agents.filter((a) => a.status === st && (st !== 'done' || !a.parent_pane)).length, 0)
+      : 0
   return { waiting: n('blocked'), working: n('working'), done: n('done'), lost: !!s.meta.lost }
 }
 

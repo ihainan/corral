@@ -2,9 +2,7 @@ package web
 
 import (
 	"context"
-	"encoding/json"
 	"sync"
-	"time"
 
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/term"
@@ -187,22 +185,12 @@ func (s *Server) chimeOn(sess *term.Session, tr herdr.Transition) {
 				}
 				round = x.n
 			}
+			// Subagent completion does not chime (only updates the sidebar).
+			// If lineage is not yet confirmed, wait up to lineageConfirmWait.
+			if _, isSub := s.paneParentWait(context.Background(), sess.ID, tr.Pane.ID); isSub {
+				return
+			}
 			c.addRound(tr.Pane.ID, sid, round)
 		}()
 	}
-}
-
-// chimeOnDone: the person asked for a sound when an agent finishes (the
-// "chime" setting; not set, it is on).
-func (s *Server) chimeOnDone(user int64) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	raw, err := s.store.UserSettings(ctx, user)
-	if err != nil {
-		return false
-	}
-	var p struct {
-		Chime string `json:"chime"`
-	}
-	return json.Unmarshal([]byte(raw), &p) == nil && p.Chime != "off"
 }

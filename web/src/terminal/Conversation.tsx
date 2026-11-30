@@ -5693,9 +5693,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                 ? 'blocked'
                 : allKids.some((k) => k.status === 'working' || !!k.cmds || hasBgCli(k)) || cliAgents.length > 0
                   ? 'working'
-                  : allKids.some((k) => k.status === 'done')
-                    ? 'done'
-                    : ''
+                  : ''
               : ''
             items.push(
               <Fragment key={r.key}>

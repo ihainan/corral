@@ -17,38 +17,212 @@ func TestWaitQuestion(t *testing.T) {
 		}
 		return strings.Join(append(out, "╰──────────────────────────────────────╯", "  Esc to cancel"), "\n")
 	}
-	w := waitQuestion(box("Bash command", "  rm -rf build", "", "Do you want to proceed?",
-		"❯ 1. Yes", "  2. Yes, and don't ask again for rm", "  3. No, and tell Claude what to do"))
-	if w.question != "Bash command rm -rf build Do you want to proceed?" || !w.complete {
-		t.Fatalf("question %q complete %v", w.question, w.complete)
+	// 1. Claude Code Bash approval box
+	w := waitQuestionFor("claude", box("Bash command", "  rm -rf build", "", "Do you want to proceed?",
+		"❯ 1. Yes", "  2. Yes, and don't ask again for rm", "  3. No, and tell Claude what to do differently"))
+	if w.kind != waitKindApprove || !w.complete || w.command != "rm -rf build" {
+		t.Fatalf("claude approve: kind=%q complete=%v cmd=%q q=%q", w.kind, w.complete, w.command, w.question)
 	}
-	if len(w.menu) != 3 || w.menu[0] != (waitChoice{"1", "Yes"}) || w.menu[2] != (waitChoice{"3", "No, and tell Claude what to do"}) {
+	if len(w.menu) != 3 || w.menu[0] != (waitChoice{"1", "Yes"}) || w.menu[2] != (waitChoice{"3", "No, and tell Claude what to do differently"}) {
 		t.Fatalf("menu %+v", w.menu)
+	}
+	rEn, rZh := w.reasonFor("claude")
+	if rEn != "Claude Code wants to run: rm -rf build" || rZh != "Claude Code 要运行命令：rm -rf build" {
+		t.Fatalf("claude reason: en=%q zh=%q", rEn, rZh)
+	}
+	if got := translateChoiceZh(w.menu[0].label); got != "允许这一次" {
+		t.Fatalf("choice zh[0] = %q", got)
+	}
+	if got := translateChoiceZh(w.menu[2].label); got != "拒绝，并告诉 Claude 怎么做" {
+		t.Fatalf("choice zh[2] = %q", got)
 	}
 
 	// A command too long to show whole: shown cut, and no buttons.
-	w = waitQuestion(box("Bash command", "  "+strings.Repeat("x", 400), "Do you want to proceed?", "❯ 1. Yes", "  2. No"))
-	if w.complete || len(w.menu) != 2 || !strings.HasSuffix(w.question, "…") {
-		t.Fatalf("long: complete %v menu %d %q", w.complete, len(w.menu), w.question)
+	w = waitQuestionFor("claude", box("Bash command", "  "+strings.Repeat("x", 400), "Do you want to proceed?", "❯ 1. Yes", "  2. No"))
+	if w.complete || len(w.menu) != 2 || w.kind != waitKindApprove || !strings.HasSuffix(w.command, "…") {
+		t.Fatalf("long: kind=%q complete=%v menu=%d cmd=%q", w.kind, w.complete, len(w.menu), w.command)
 	}
 	// No box or rule above the menu (its context cannot be told whole): no buttons.
-	w = waitQuestion("rm -rf /important\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No")
-	if w.complete || len(w.menu) != 2 {
+	w = waitQuestionFor("claude", "rm -rf /important\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No")
+	if w.complete || len(w.menu) != 2 || w.kind != waitKindApprove {
 		t.Fatalf("no box: %+v", w)
 	}
 	// A rule as the top (Claude Code without a box).
-	w = waitQuestion("──────────\n Edit file\n main.go\n Do you want to make this edit?\n ❯ 1. Yes\n   2. No")
-	if !w.complete || w.question != "Edit file main.go Do you want to make this edit?" {
+	w = waitQuestionFor("claude", "──────────\n Edit file\n main.go\n Do you want to make this edit to main.go?\n ❯ 1. Yes\n   2. No")
+	if !w.complete || w.kind != waitKindApprove || w.questionZh != "要修改 main.go 吗？" {
 		t.Fatalf("rule: %+v", w)
 	}
 
-	// No menu (a numbered list without the mark is not one): the last lines.
-	w = waitQuestion("Some output\n\nWhich file should I edit?\n1. a.go\n2. b.go")
-	if w.menu != nil || w.complete || w.question != "Which file should I edit? 1. a.go 2. b.go" {
-		t.Fatalf("plain: %+v", w)
+	// 2. Claude Code AskUserQuestion menu
+	claudeAsk := strings.Join([]string{
+		"──────────────────────────────────────",
+		"←  ☐ Layout  ✔ Submit  →",
+		"Which layout for the home page?",
+		"❯ 1. Single column",
+		"  2. Two columns",
+		"  3. Grid cards",
+		"  4. Type something.",
+		"Enter to select · ↑/↓ to navigate · Esc to cancel",
+	}, "\n")
+	w = waitQuestionFor("claude", claudeAsk)
+	if w.kind != waitKindQuestion || !w.complete || !strings.Contains(w.question, "Which layout for the home page?") || !strings.Contains(w.questionZh, "3 个选项") {
+		t.Fatalf("claude ask: %+v", w)
 	}
-	if w := waitQuestion(""); w.question != "" || w.menu != nil {
+
+	// 3. Claude Code plan approval & trust folder
+	w = waitQuestionFor("claude", "──────────\nReady to code?\n❯ 1. Yes, and use auto mode\n  2. Yes, manually approve edits\n  3. Tell Claude what to change\nEsc to cancel")
+	if w.kind != waitKindPlan || !w.complete {
+		t.Fatalf("claude plan: %+v", w)
+	}
+	w = waitQuestionFor("claude", "──────────\nDo you trust the contents of this project?\n❯ 1. Yes, I trust this folder\n  2. No, exit\nEsc to cancel")
+	if w.kind != waitKindConfirm || w.questionZh != "你信任这个项目的内容吗？" {
+		t.Fatalf("claude trust: %+v", w)
+	}
+
+	// 4. Codex command approval & question & status-bar-only
+	codexApprove := strings.Join([]string{
+		"──────────────────────────────────────",
+		"Would you like to run the following command?",
+		"  $ npm test",
+		"❯ 1. Yes, proceed (y)",
+		"  2. Yes, and don't ask again for commands that start with `npm test` (p)",
+		"  3. No, and tell Codex what to do differently (esc)",
+		"Press enter to confirm or esc to cancel",
+	}, "\n")
+	w = waitQuestionFor("codex", codexApprove)
+	if w.kind != waitKindApprove || !w.complete || w.command != "npm test" {
+		t.Fatalf("codex approve: %+v", w)
+	}
+	rEn, rZh = w.reasonFor("codex")
+	if rEn != "Codex wants to run: npm test" || rZh != "Codex 要运行命令：npm test" {
+		t.Fatalf("codex approve reason: en=%q zh=%q", rEn, rZh)
+	}
+	if translateChoiceZh(w.menu[0].label) != "允许这一次" || translateChoiceZh(w.menu[2].label) != "拒绝，并告诉 Codex 怎么做" {
+		t.Fatalf("codex choices zh: %q / %q", translateChoiceZh(w.menu[0].label), translateChoiceZh(w.menu[2].label))
+	}
+
+	codexQuestion := strings.Join([]string{
+		"──────────────────────────────────────",
+		"Should we migrate existing sessions?",
+		"❯ 1. Migrate automatically",
+		"  2. Keep legacy format",
+		"enter to submit · esc to cancel",
+	}, "\n")
+	w = waitQuestionFor("codex", codexQuestion)
+	if w.kind != waitKindQuestion || !w.complete || !strings.Contains(w.question, "Should we migrate existing sessions?") {
+		t.Fatalf("codex question: %+v", w)
+	}
+
+	codexStatusOnly := strings.Join([]string{
+		"Worked for 12s",
+		"",
+		"› Ask Codex to do anything",
+		"  ? for shortcuts   gpt-5.3-codex high · 100% context left · ~/project",
+	}, "\n")
+	w = waitQuestionFor("codex", codexStatusOnly)
+	if w.kind != waitKindUnknown || w.question != "" {
+		t.Fatalf("codex status-only must not become a question: %+v", w)
+	}
+
+	// 5. Antigravity CLI approval, question, and screenshot-style status-bar-only screens
+	agyApprove := strings.Join([]string{
+		"──────────────────────────────────────",
+		"Run this command?",
+		"  go test ./internal/web/",
+		"❯ 1. Yes, run command",
+		"  2. Yes, and always allow in this conversation for commands that start with 'go test'",
+		"  3. No, cancel",
+		"? for shortcuts   auto · Gemini 4 Neon · high",
+	}, "\n")
+	w = waitQuestionFor("agy", agyApprove)
+	if w.kind != waitKindApprove || !w.complete || w.command != "go test ./internal/web/" {
+		t.Fatalf("agy approve: %+v", w)
+	}
+	if translateChoiceZh(w.menu[0].label) != "允许运行这条命令" || translateChoiceZh(w.menu[2].label) != "拒绝" {
+		t.Fatalf("agy choices zh: %q / %q", translateChoiceZh(w.menu[0].label), translateChoiceZh(w.menu[2].label))
+	}
+
+	agyQuestion := strings.Join([]string{
+		"──────────────────────────────────────",
+		"Pick deployment target",
+		"❯ 1. Staging",
+		"  2. Production",
+		"esc to cancel   auto · Gemini 4 Neon · high",
+	}, "\n")
+	w = waitQuestionFor("agy", agyQuestion)
+	if w.kind != waitKindQuestion || !w.complete || !strings.Contains(w.question, "Pick deployment target") {
+		t.Fatalf("agy question: %+v", w)
+	}
+
+	// Exact screenshot scenario (.brief/user-shot-18.png): input box + status bar only.
+	agyScreenshotBox := strings.Join([]string{
+		"Updated the blog layout and verified the build.",
+		"────────────────────────────────────────",
+		"> ",
+		"────────────────────────────────────────",
+		"  ? for shortcuts   auto · Gemini 4 Neon · high",
+	}, "\n")
+	w = waitQuestionFor("agy", agyScreenshotBox)
+	if w.kind != waitKindUnknown || w.question != "" {
+		t.Fatalf("agy screenshot box leaked status bar: %+v", w)
+	}
+
+	// Bare status bar (wrapped/cropped bottom of screen) must never become a question.
+	for _, bare := range []string{
+		"Gemini 4 Neon · high",
+		"  ? for shortcuts   auto · Gemini 4 Neon · high · 1 task(s) · /tasks",
+		"  esc to cancel     auto · Gemini 4 Neon · high",
+		"⏵⏵ bypass permissions on (shift+tab to cycle)\n? for shortcuts",
+	} {
+		w = waitQuestionFor("agy", bare)
+		if w.kind != waitKindUnknown || w.question != "" {
+			t.Fatalf("status bar %q leaked as question: %+v", bare, w)
+		}
+	}
+
+	// 6. Removed "last 3 lines" fallback: non-question output is NOT echoed.
+	w = waitQuestion("Some output\n\nWhich file should I edit?\n1. a.go\n2. b.go")
+	if w.menu != nil || w.complete || w.kind != waitKindUnknown || w.question != "" {
+		t.Fatalf("plain numbered list must not echo last 3 lines: %+v", w)
+	}
+	// A trailing genuine question sentence (ending with ? or ？) IS accepted.
+	w = waitQuestion("Checked the files.\n\nWhich file should I edit?")
+	if w.kind != waitKindQuestion || w.question != "Which file should I edit?" {
+		t.Fatalf("trailing question sentence: %+v", w)
+	}
+	if w := waitQuestion(""); w.kind != waitKindUnknown || w.question != "" || w.menu != nil {
 		t.Fatalf("empty: %+v", w)
+	}
+}
+
+func TestAlertWordingAndTruncation(t *testing.T) {
+	// Word-boundary truncation does not cut in the middle of an English word.
+	if got := clipWords("Approve running integration tests across repository", 30); strings.HasSuffix(got, "integrat…") || !strings.HasSuffix(got, "…") {
+		t.Fatalf("clipWords split mid-word: %q", got)
+	}
+	// Chinese title stays within ~30 chars.
+	_, titleZh, _, _ := alertText(alertApprove, true, "Very long task title", "这是一个非常长非常长非常长非常长非常长非常长的中文任务名称", "reason", "原因", "ctx", "上下文")
+	if n := len([]rune(titleZh)); n > alertTitleMaxZh {
+		t.Fatalf("titleZh too long (%d runes): %q", n, titleZh)
+	}
+	// Context line puts agent and host on body line 2.
+	ctxEn, ctxZh := alertContextLine("Claude Code", "Claude Code", "101", "ZGCAI-Blog", "修复登录跳转", "修复登录跳转")
+	tEn, tZh, bEn, bZh := alertText(alertApprove, false, "Fix login redirect", "修复登录跳转", "Claude Code wants to run: go test ./...", "Claude Code 要运行命令：go test ./...", ctxEn, ctxZh)
+	if tEn != "Approval needed: Fix login redirect" || tZh != "需要批准：修复登录跳转" {
+		t.Fatalf("titles: en=%q zh=%q", tEn, tZh)
+	}
+	if bEn != "Claude Code wants to run: go test ./...\nClaude Code · 101 · ZGCAI-Blog" ||
+		bZh != "Claude Code 要运行命令：go test ./...\nClaude Code · 101 · ZGCAI-Blog" {
+		t.Fatalf("bodies:\nen=%q\nzh=%q", bEn, bZh)
+	}
+	// Subagent attribution on body line 2.
+	sCtxEn, sCtxZh := subagentContextLine("Blog redesign", "博客改版", "Codex", "Codex", "101")
+	tEn, tZh, bEn, bZh = alertText(alertApprove, true, "WP2 download button", "WP2 下载按钮", "Codex wants to run: npm test", "Codex 要运行命令：npm test", sCtxEn, sCtxZh)
+	if tEn != "Sub-agent approval needed: WP2 download button" || tZh != "子智能体需要批准：WP2 下载按钮" {
+		t.Fatalf("subagent titles: en=%q zh=%q", tEn, tZh)
+	}
+	if !strings.Contains(bZh, "\n由「博客改版」派出 · Codex · 101") || !strings.Contains(bEn, "\nStarted by 'Blog redesign' · Codex · 101") {
+		t.Fatalf("subagent bodies:\nen=%q\nzh=%q", bEn, bZh)
 	}
 }
 
