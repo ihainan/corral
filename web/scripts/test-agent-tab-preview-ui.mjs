@@ -1078,8 +1078,9 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
   assert.equal(pinCalls, 1, 'mobile soft keyboard beforeinput insertText must pin immediately')
   assert.equal(tabs[0].preview, undefined)
 
-  // Verify every PanelWindow in AgentsChat.tsx, Conversation.tsx, and dock.tsx passes onInput.
-  for (const rel of ['../src/pages/AgentsChat.tsx', '../src/terminal/Conversation.tsx', '../src/terminal/dock.tsx']) {
+  // Verify every PanelWindow in AgentsChat.tsx and Conversation.tsx passes onInput
+  // (dock.tsx no longer renders a Terminal tab / PanelWindow).
+  for (const rel of ['../src/pages/AgentsChat.tsx', '../src/terminal/Conversation.tsx']) {
     const sf = parseTsx(rel)
     let count = 0
     function checkPanel(node) {

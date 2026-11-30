@@ -34,6 +34,9 @@ type OpenCode struct {
 	sessModel   string
 	sessVariant string
 	sessAgent   string
+	// Configured default model from OpenCode config (fallback before any
+	// session_v2.model override or assistant message exists).
+	defaultModel string
 	// modeAt, effortAt: when the step that said meta's Mode and Effort was made.
 	modeAt, effortAt int64
 	tasks            []Task
@@ -89,8 +92,9 @@ type OpenCodeRow struct {
 	// what waits to be taken in, all of it.
 	RevertOrder int64      `json:"rvo,omitempty"`
 	Busy        *bool      `json:"busy,omitempty"`
-	Model       string     `json:"model,omitempty"`
-	Variant     string     `json:"variant,omitempty"`
+	Model        string     `json:"model,omitempty"`
+	DefaultModel string     `json:"dm,omitempty"`
+	Variant      string     `json:"variant,omitempty"`
 	Agent       string     `json:"agent,omitempty"`
 	O           int64      `json:"o,omitempty"`
 	NP          *int       `json:"np,omitempty"`
@@ -218,6 +222,8 @@ func (c *OpenCode) Meta() Meta {
 	m := c.meta
 	if c.sessModel != "" {
 		m.Model = c.sessModel
+	} else if m.Model == "" && c.defaultModel != "" {
+		m.Model = c.defaultModel
 	}
 	if c.sessVariant != "" {
 		m.Effort = c.sessVariant
@@ -323,6 +329,9 @@ func (c *OpenCode) take(rows []OpenCodeRow) {
 			if r.Model != "" {
 				c.sessModel = clip(clean(r.Model), maxMeta)
 				c.sessVariant = clip(clean(r.Variant), maxMeta)
+			}
+			if r.DefaultModel != "" {
+				c.defaultModel = clip(clean(r.DefaultModel), maxMeta)
 			}
 			if r.Agent != "" {
 				c.sessAgent = clip(clean(r.Agent), maxMeta)

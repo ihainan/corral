@@ -61,6 +61,75 @@ func ocAPICommand(method, path, body string) string {
 	return cmd
 }
 
+const ocDefaultModelScript = "import json, os, re, sys\n" + ocCfgModelPy + "m = cfg_model(sys.argv[1] if len(sys.argv) > 1 else '')\nif m:\n    sys.stdout.write(m + '\\n')\n"
+
+// ocDefaultModelCommand parses OpenCode's config file on the host with
+// python3 -I and prints only the configured default model ("provider/model",
+// <= 200 chars) so credentials/apiKeys in opencode.json are never returned to
+// the gateway. Fixed script; only cwd is quoted.
+func ocDefaultModelCommand(cwd string) string {
+	sh := `command -v python3 >/dev/null 2>&1 || exit 3
+exec python3 -I -c ` + sshx.QuoteShell(ocDefaultModelScript) + ` "$1"`
+	return "sh -c " + sshx.QuoteShell(sh) + " corral " + sshx.QuoteShell(cwd)
+}
+
+// parseCodexConfigDefault extracts top-level model and model_reasoning_effort
+// from Codex's ~/.codex/config.toml (stopping at the first [table] header).
+func parseCodexConfigDefault(doc []byte) (model, effort string) {
+	for _, line := range strings.Split(string(doc), "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		if strings.HasPrefix(t, "[") {
+			break
+		}
+		k, v, ok := strings.Cut(t, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if i := strings.IndexByte(v, '#'); i >= 0 && !strings.HasPrefix(v, `"`) && !strings.HasPrefix(v, `'`) {
+			v = strings.TrimSpace(v[:i])
+		}
+		var val string
+		if len(v) >= 2 && v[0] == '"' {
+			if end := strings.IndexByte(v[1:], '"'); end >= 0 {
+				val = v[1 : 1+end]
+			}
+		} else if len(v) >= 2 && v[0] == '\'' {
+			if end := strings.IndexByte(v[1:], '\''); end >= 0 {
+				val = v[1 : 1+end]
+			}
+		}
+		if val == "" || len(val) > 128 {
+			continue
+		}
+		switch k {
+		case "model":
+			model = val
+		case "model_reasoning_effort":
+			effort = strings.ToLower(val)
+		}
+	}
+	return model, effort
+}
+
+func (s *Server) readOpenCodeDefaultModel(ctx context.Context, sess *term.Session, cwd string) string {
+	rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
+	defer rcancel()
+	res, err := sshx.Exec(rctx, sess.Client(), ocDefaultModelCommand(cwd), 256, sshx.ExecOptions{})
+	if err != nil {
+		return ""
+	}
+	p, id, ok := splitOpenCodeModelRef(strings.TrimSpace(string(res.Out)))
+	if !ok {
+		return ""
+	}
+	return p + "/" + id
+}
+
 func parseOpenCodeProviders(raw []byte) map[string]bool {
 	var wrap struct {
 		Data []struct {
@@ -299,9 +368,9 @@ func (s *Server) convoOpenCodeMode(w http.ResponseWriter, ctx context.Context, s
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": target})
 }
 
-func (s *Server) convoOpenCodeModels(w http.ResponseWriter, ctx context.Context, sess *term.Session, sid string, outcome, reason *string, release func()) {
+func (s *Server) convoOpenCodeModels(w http.ResponseWriter, ctx context.Context, sess *term.Session, sid, cwd string, outcome, reason *string, release func()) {
 	defer release()
-	if !ocSessionID.MatchString(sid) {
+	if !ocSessionID.MatchString(sid) && sid != convoNoSession {
 		*reason = "bad_request"
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid OpenCode session")
 		return
@@ -317,13 +386,28 @@ func (s *Server) convoOpenCodeModels(w http.ResponseWriter, ctx context.Context,
 		writeError(w, http.StatusBadGateway, "host_error", "could not list OpenCode models")
 		return
 	}
-	cur, _ := s.ocReadSessionRef(ctx, sess, sid)
+	var cur ocSessionRef
+	if ocSessionID.MatchString(sid) {
+		cur, _ = s.ocReadSessionRef(ctx, sess, sid)
+	}
+	if cur.ProviderID == "" || cur.ModelID == "" {
+		if dm := s.readOpenCodeDefaultModel(ctx, sess, cwd); dm != "" {
+			if p, id, ok := splitOpenCodeModelRef(dm); ok {
+				cur.ProviderID, cur.ModelID = p, id
+			}
+		}
+	}
 	*outcome = "typed"
 	writeJSON(w, http.StatusOK, map[string]any{"models": ocModelOpts(models, provs, cur)})
 }
 
 func (s *Server) convoOpenCodeModel(w http.ResponseWriter, ctx context.Context, sess *term.Session, sid, target, effort string, outcome, reason *string, release func()) {
 	defer release()
+	if sid == convoNoSession {
+		*reason = "unsupported"
+		writeError(w, http.StatusConflict, "unsupported", "OpenCode has not created a session yet")
+		return
+	}
 	if !ocSessionID.MatchString(sid) {
 		*reason = "bad_request"
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid OpenCode session")

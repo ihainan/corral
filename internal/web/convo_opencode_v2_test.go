@@ -2,6 +2,7 @@ package web
 
 import (
 	"encoding/json"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -357,5 +358,39 @@ c.commit()
 	m := oc.Meta()
 	if m.Model != "opencode-go/deepseek-v4.1-flash" || m.Effort != "high" || m.Mode != "plan" {
 		t.Fatalf("meta = %+v, want Model=opencode-go/deepseek-v4.1-flash Effort=high Mode=plan", m)
+	}
+}
+
+func TestOpenCodeV2EmptySessionDefaultModel(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("no python3")
+	}
+	proj := t.TempDir()
+	if err := os.WriteFile(filepath.Join(proj, "opencode.jsonc"), []byte(`{
+		// configured default
+		"model": "opencode-go/deepseek-v4-pro",
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db := filepath.Join(t.TempDir(), "opencode.db")
+	script := `import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute('create table session_v2 (id text, parent_id text, directory text, title text, revert text, model text, agent text, time_created int, time_updated int, time_idle int, time_busy int)')
+c.execute('create table session_message (id text, session_id text, type text, seq int, time_created int, time_updated int, data text)')
+c.execute('create table session_inbox (id text, session_id text, type text, payload text, delivery text, enqueued_seq int, time_created int)')
+c.execute('insert into session_v2 values (?,?,?,?,?,?,?,?,?,?,?)', (
+    'ses_bbbbbbbbbb', None, sys.argv[2], 'New session - 2026-11-30', None, None, 'build', 100, 100, 100, 0,
+))
+c.commit()
+`
+	if out, err := exec.Command("python3", "-c", script, db, proj).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	out := ocV2Run(t, db, "tail", "10")
+	oc := convo.NewOpenCode()
+	oc.Feed(ocFeedRows(out))
+	m := oc.Meta()
+	if m.Model != "opencode-go/deepseek-v4-pro" {
+		t.Fatalf("empty session meta = %+v, want default Model=opencode-go/deepseek-v4-pro", m)
 	}
 }

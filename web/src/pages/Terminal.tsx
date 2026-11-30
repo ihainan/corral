@@ -39,6 +39,8 @@ import { offerAlerts } from '../push'
 import { adoptComposer, composerWasOpen, rememberComposer } from '../terminal/composerOpen'
 import { promptSuggestion } from '../terminal/suggestion'
 import { agentKey, sessionWhich } from '../terminal/sessionName'
+import { canEndRemoteSession } from '../terminal/endSessionPolicy'
+import { EndSessionConfirm } from '../terminal/EndSessionConfirm'
 import { notifyAgentClosed } from '../terminal/agentTabPolicy'
 import { SESSION_RENAMED_EVENT, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
 import { RenameSessionDialog } from '../terminal/RenameSessionDialog'
@@ -2570,7 +2572,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       ? null
       : {
           label: t('term.closeSession'),
-          icon: <Power size={16} />,
+          icon: <X size={16} />,
           danger: true,
           separator: true,
           onSelect: () =>
@@ -2589,6 +2591,26 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
               />,
             ),
         },
+    !ended && info && canEndRemoteSession(info)
+      ? {
+          label: t('tabs.menu.endSession'),
+          icon: <Power size={16} />,
+          danger: true,
+          onSelect: () => {
+            setConfirm(
+              <EndSessionConfirm
+                session={{ ...info, meta: herdr ?? info.meta }}
+                all={sessions ?? [info]}
+                onClose={() => setConfirm(null)}
+                onEnded={() => {
+                  if (onEnd) onEnd()
+                  else navigate('/', true)
+                }}
+              />,
+            )
+          },
+        }
+      : null,
   ]
 
   // The composer, under the terminal.

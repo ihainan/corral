@@ -2183,6 +2183,9 @@ type convoState struct {
 	sidechain    bool      // true for Claude Code's subagents/agent-*.jsonl (sidechain rows); false for standalone CLI sessions
 	rewindTarget string    // active pending rewind target message ID overlaid for this state's gen
 	runningSig   string    // last Running() id signature observed (nudges cmdProber on change)
+	freshMetaAt  time.Time // cached default model/effort read from config for a fresh (no_log) session
+	freshMetaFor string
+	freshMeta    *convo.Meta
 }
 
 // newParser: a parser for the log read, a subagent's own as such (its
@@ -2408,6 +2411,7 @@ type convoBind struct {
 	// started is when the process started (unix milliseconds; 0 when not
 	// known): what was queued before was another process's.
 	started int64
+	cwd     string
 }
 
 type convoAnswer struct {
@@ -2602,6 +2606,11 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 		if st.reason == convoNoLog && st.bind != nil && st.agent == "agy" && !st.sub {
 			if s.agyWaits(ctx, sess, st) {
 				ans.AgentStatus, ans.WaitingFor = "waiting", "permission prompt"
+			}
+		}
+		if st.reason == convoNoLog && st.bind != nil && !st.sub {
+			if fm := s.convoFreshDefaultMeta(ctx, sess, st); fm != nil {
+				ans.Meta = fm
 			}
 		}
 		writeJSON(w, http.StatusOK, ans)
@@ -3109,6 +3118,7 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 			// (Another process of the same session, resumed: what the one
 			// before had queued is not this one's.)
 			b.started = p.started
+			b.cwd = p.cwd
 			st.bind = b
 		}
 		switch {
@@ -3658,6 +3668,53 @@ func convoProcStatus(c *sftplite.Client, st *convoState) string {
 // elsewhere). "" when it cannot tell.
 func (s *Server) convoFreshStatus(ctx context.Context, sess *term.Session, b *convoBind) string {
 	return s.convoFreshStatusInteractive(ctx, sess, b, false)
+}
+
+// convoFreshDefaultMeta reads the agent's configured default model (and effort
+// where present) for a newly started session with no conversation log yet,
+// cached briefly on st so polling does not repeat host config reads.
+func (s *Server) convoFreshDefaultMeta(ctx context.Context, sess *term.Session, st *convoState) *convo.Meta {
+	if st == nil || st.bind == nil || sess == nil || sess.Client() == nil {
+		return nil
+	}
+	b := st.bind
+	forKey := b.Agent + ":" + strconv.FormatInt(b.PID, 10) + ":" + strconv.FormatInt(b.Start, 10)
+	if st.freshMetaFor == forKey && time.Since(st.freshMetaAt) < 30*time.Second {
+		return st.freshMeta
+	}
+	fctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	var model, effort string
+	switch b.Agent {
+	case "opencode":
+		model = s.readOpenCodeDefaultModel(fctx, sess, b.cwd)
+	case "claude":
+		if doc, none, err := readSettings(fctx, sess); err == nil {
+			if raw, has, perr := settingsModel(doc, none); perr == nil && has {
+				_ = json.Unmarshal(raw, &model)
+			}
+		}
+	case "codex":
+		if doc, none, err := readCodexConfig(fctx, sess); err == nil && !none {
+			model, effort = parseCodexConfigDefault(doc)
+		}
+	case "agy":
+		if doc, none, err := readAgySettings(fctx, sess); err == nil {
+			if raw, has, perr := settingsModel(doc, none); perr == nil && has {
+				_ = json.Unmarshal(raw, &model)
+			}
+		}
+	default:
+		return nil
+	}
+	model = strings.TrimSpace(model)
+	effort = strings.TrimSpace(effort)
+	var out *convo.Meta
+	if model != "" || effort != "" {
+		out = &convo.Meta{Model: model, Effort: effort}
+	}
+	st.freshMetaFor, st.freshMetaAt, st.freshMeta = forKey, time.Now(), out
+	return out
 }
 
 func (s *Server) convoFreshStatusInteractive(ctx context.Context, sess *term.Session, b *convoBind, interactive bool) string {
@@ -5319,7 +5376,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		turn = func() {} // (convoModel gives it back, once its steps have ended on the host)
 		if front.agent == "opencode" {
 			if what == "models" {
-				s.convoOpenCodeModels(w, ctx, sess, b.Session, &outcome, &reason, release)
+				s.convoOpenCodeModels(w, ctx, sess, b.Session, front.cwd, &outcome, &reason, release)
 			} else {
 				s.convoOpenCodeModel(w, ctx, sess, b.Session, b.Model, b.Effort, &outcome, &reason, release)
 			}

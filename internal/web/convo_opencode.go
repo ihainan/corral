@@ -58,14 +58,49 @@ const (
 //	tail  <sid> <n>                    the last n messages, with their parts
 //	older <sid> <c> <id> <n>           the n messages before (c, id), with theirs
 //	find  <cwd> <since>                the latest top-level session begun in cwd and written since
-const ocQueryScript = `import sqlite3, json, sys, time
+// ocCfgModelPy is shared by ocQueryScript and ocDefaultModelScript so both
+// extract only the configured default model ("provider/model") on the host
+// without ever transmitting opencode.json / config.json (which may hold API
+// keys) back to the gateway.
+const ocCfgModelPy = `def cfg_model(cwd):
+    paths = []
+    if isinstance(cwd, str) and cwd:
+        paths += [os.path.join(cwd, 'opencode.json'), os.path.join(cwd, 'opencode.jsonc')]
+    xdg = os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config')
+    for n in ('opencode.json', 'opencode.jsonc', 'config.json'):
+        paths.append(os.path.join(xdg, 'opencode', n))
+    for p in paths:
+        try:
+            with open(p, 'r', encoding='utf-8') as f:
+                raw = f.read(65536)
+        except Exception:
+            continue
+        raw = re.sub(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/', lambda m: m.group(0) if m.group(0).startswith('"') else '', raw)
+        raw = re.sub(r',(\s*[}\]])', r'\1', raw)
+        try:
+            d = json.loads(raw)
+        except Exception:
+            continue
+        if isinstance(d, dict):
+            m = d.get('model')
+            if isinstance(m, str) and '/' in m and len(m.strip()) <= 200:
+                return m.strip()
+            ag = d.get('agent')
+            if isinstance(ag, dict) and isinstance(ag.get('build'), dict):
+                bm = ag['build'].get('model')
+                if isinstance(bm, str) and '/' in bm and len(bm.strip()) <= 200:
+                    return bm.strip()
+    return ''
+`
+
+const ocQueryScript = `import sqlite3, json, os, re, sys, time
 from urllib.parse import quote
 db, mode = sys.argv[1], sys.argv[2]
 BUDGET = 6 << 20
 c = sqlite3.connect('file:' + quote(db) + '?mode=ro', uri=True, timeout=5, isolation_level=None)
 c.execute('begin')
 out = sys.stdout
-def cut(s, n):
+` + ocCfgModelPy + `def cut(s, n):
     return s[:n] if isinstance(s, str) and len(s) > n else s
 def slim_msg(d):
     try:
@@ -156,15 +191,22 @@ except sqlite3.OperationalError:
     V2 = False
 def num(x):
     return x if isinstance(x, int) and not isinstance(x, bool) else 0
+sess_dir = ''
 if V2:
     try:
-        r = c.execute('select title, revert, time_busy, time_idle, model, agent from session_v2 where id = ?', (sid,)).fetchone()
+        r = c.execute('select title, revert, time_busy, time_idle, model, agent, directory from session_v2 where id = ?', (sid,)).fetchone()
+        if r and len(r) > 6 and isinstance(r[6], str):
+            sess_dir = r[6]
     except sqlite3.OperationalError:
-        r0 = c.execute('select title, revert, time_busy, time_idle from session_v2 where id = ?', (sid,)).fetchone()
-        r = (r0 + (None, None)) if r0 else None
+        r0 = c.execute('select title, revert, time_busy, time_idle, directory from session_v2 where id = ?', (sid,)).fetchone()
+        if r0 and len(r0) > 4 and isinstance(r0[4], str):
+            sess_dir = r0[4]
+        r = (r0[:4] + (None, None)) if r0 else None
 else:
     try:
-        r = c.execute('select title, revert from session where id = ?', (sid,)).fetchone()
+        r = c.execute('select title, revert, directory from session where id = ?', (sid,)).fetchone()
+        if r and len(r) > 2 and isinstance(r[2], str):
+            sess_dir = r[2]
     except sqlite3.OperationalError:  # (an OpenCode without /undo's column)
         r = c.execute('select title, null from session where id = ?', (sid,)).fetchone()
 if not r:
@@ -199,6 +241,10 @@ if V2:
                 s['model'] = ((pid + '/' + mid) if pid else mid)[:200]
             if isinstance(sm.get('variant'), str) and sm.get('variant'):
                 s['variant'] = sm['variant'][:64]
+if 'model' not in s:
+    dm = cfg_model(sess_dir)
+    if dm:
+        s['dm'] = dm
 out.write(line(s))
 def mrow(m):
     return line({'k': 'm', 'id': m[0], 'c': m[1], 'u': m[2], 'd': slim_msg(m[3])})

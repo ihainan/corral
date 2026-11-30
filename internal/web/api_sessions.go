@@ -591,6 +591,113 @@ func (s *Server) apiCloseSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// tmuxKillSessionCommand terminates a named tmux session on the host.
+// Fixed script; the validated session name is shell-quoted as $1.
+func tmuxKillSessionCommand(name string) string {
+	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+		`command -v tmux >/dev/null 2>&1 || exit 127; exec tmux kill-session -t "=$1" 2>&1`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name)
+}
+
+// herdrStopSessionCommand stops a herdr session on the host (default session
+// when name is empty, otherwise --session "$1", matching term.HerdrCommand).
+// Fixed script; the validated session name is shell-quoted as $1.
+func herdrStopSessionCommand(name string) string {
+	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+		`command -v herdr >/dev/null 2>&1 || exit 127; if [ -n "$1" ]; then exec herdr --session "$1" server stop 2>&1; else exec herdr server stop 2>&1; fi`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name)
+}
+
+func remoteSessionAlreadyGone(persistence string, out []byte) bool {
+	s := strings.ToLower(string(out))
+	switch persistence {
+	case store.PersistTmux:
+		return strings.Contains(s, "can't find session") ||
+			strings.Contains(s, "no server running")
+	case store.PersistHerdr:
+		// Exact output from `herdr server stop` (v0.8.0):
+		// "server is not running or cannot be reached at <sock>: ..."
+		return strings.Contains(s, "server is not running or cannot be reached")
+	default:
+		return false
+	}
+}
+
+// POST /api/sessions/{id}/end
+// Terminates the underlying remote tmux or herdr session on the host (for
+// plain SSH sessions, closes the gateway session directly) and closes the
+// gateway tab. Same owner-only permission as apiCloseSession / apiRenameSession.
+func (s *Server) apiEndSession(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	if _, err := s.auth.CheckLogin(r.Context(), loginHash(r)); err != nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
+		return
+	}
+	id := r.PathValue("id")
+	sess, err := s.terms.Get(u.ID, id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "no such session")
+		return
+	}
+	persistence := sess.Persistence
+	var muxName, cmd string
+	switch persistence {
+	case store.PersistTmux:
+		muxName = sess.CurrentTmuxSession()
+		if !tmuxNameRE.MatchString(muxName) {
+			writeError(w, http.StatusBadRequest, "invalid_session_name", "invalid tmux session name")
+			return
+		}
+		cmd = tmuxKillSessionCommand(muxName)
+	case store.PersistHerdr:
+		muxName = sess.HerdrSession
+		if muxName != "" && !tmuxNameRE.MatchString(muxName) {
+			writeError(w, http.StatusBadRequest, "invalid_session_name", "invalid herdr session name")
+			return
+		}
+		cmd = herdrStopSessionCommand(muxName)
+	}
+	if cmd != "" {
+		if sess.State() != term.StateRunning || sess.Client() == nil {
+			writeError(w, http.StatusConflict, "not_connected", "not connected to the host; cannot end the session on the host")
+			return
+		}
+		expiry, err := s.auth.LoginExpiry(r.Context(), loginHash(r))
+		if err != nil {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
+			return
+		}
+		ctx, cancel := context.WithDeadline(r.Context(), expiry)
+		defer cancel()
+		ectx, ecancel := context.WithTimeout(ctx, 10*time.Second)
+		res, err := sshx.Exec(ectx, sess.Client(), cmd, 4096, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		ecancel()
+		if err != nil {
+			if errors.Is(err, sshx.ErrBusy) {
+				writeError(w, http.StatusTooManyRequests, "busy", "the host is busy; try again in a moment")
+				return
+			}
+			var xe *sshx.ExitError
+			if !(errors.As(err, &xe) && remoteSessionAlreadyGone(persistence, res.Out)) {
+				writeError(w, http.StatusBadGateway, "end_failed", "could not end the session on the host")
+				return
+			}
+		}
+	}
+	_ = s.terms.Remove(u.ID, id)
+	auditName := muxName
+	if persistence == store.PersistHerdr && auditName == "" {
+		auditName = "default"
+	}
+	s.audit(r, "session.end", sess.HostName, map[string]any{
+		"session":     sess.ID,
+		"host":        sess.HostName,
+		"name":        auditName,
+		"persistence": persistence,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 // PUT /api/sessions/{id}/name {"name": "..."}
 // Renames a running terminal session. For tmux, renames the remote tmux
 // session via rename-session and updates open_tabs. For herdr (which has no

@@ -25,7 +25,7 @@ import { codeRef, type LineSpan } from './paths'
 import { Hunks } from './hunks'
 import { ChangesView, type ChangesAgainst } from './changesView'
 import { SideQuestion } from './sideQuestion'
-import { Dock, dockKept, keepDock, type DockSink, type DockTab, type DockTerminal, type FilesAsk } from './dock'
+import { Dock, dockKept, keepDock, type DockSink, type DockTab, type FilesAsk } from './dock'
 import { useSubConvo } from './subagent'
 import { useSubScan, type SubScanAgent } from './subscan'
 import { NEW_AGENT } from './newAgent'
@@ -53,6 +53,9 @@ import { category, isNote, items, ms, partTime, sameEdits, toolName, verbOf, typ
 import { useThoughtTranslation } from './thoughtTranslate'
 import { parseApiError, type ParsedApiError } from './apiError'
 import { pickQuotaPlan, quotaPlanLabel, quotaTitleText } from './quotaPlan'
+import { modelChipView, shouldShowRuns } from './modelChipPolicy'
+import { initialPickerHighlight, nextPickerHighlight } from './pickerNav'
+import { disambiguateCostModels } from './costFormat'
 import { formatPeerPlain, peerClickHow, resolvePeerSender, type ConvoPeerInfo, type PeerPickHow } from './peerSender'
 import { resolveSubPeers } from './sideState'
 
@@ -343,7 +346,7 @@ export function ConversationView({
   onResend?: (id: number) => void // (one a subagent took in: back in the composer, to send to this one)
   onLook?: () => void // (its terminal shown here, where it can be)
   onShowTerminal: () => void
-  dockTerminal?: DockTerminal // (the dock's Terminal tab: the pane's screen, where it can be shown)
+  dockTerminal?: { can: boolean; press: () => Record<string, unknown>; onFull: () => void; letters?: boolean; onInput?: () => void } // (main view's Chat/Terminal switch: the pane's live terminal, where it can be shown)
   inlinePanel?: boolean // (composer shows its own PanelWindow for this pane: hidden main terminal yields the pane-ws slot)
   viewOf?: string // (the agent's, as its tab is: which of its views — conversation or terminal — it was left in, on this device)
   dockSink?: { set: (s: DockSink | null) => void; insert: (path: string) => void } // (the page's file acts given to the dock's Files tab, while there is one; a path put in the composer from it)
@@ -1659,13 +1662,12 @@ export function ConversationView({
   // its base the last one's repository's, is not this one's — review, 11-15.)
   const bindIdent = convo.bind ? [convo.bind.pid, convo.bind.start, convo.bind.session].join(' ') : ''
   const currentTermKey = convo.of ? convo.of + ' ' + bindIdent : null
-  const dockTermOpen = dockable && dockOpen && !!convo.of && convo.status === 'ready' && !(changes && shownEdits) && !subs?.length && !bgCmd && dockTab === 'terminal'
   const termKeep = resolveTermViewKeep({
     keptKey: keptTermKey,
     currentKey: currentTermKey,
     canTermView,
     termShown,
-    peerNeedsPane: dockTermOpen || !!inlinePanel,
+    peerNeedsPane: !!inlinePanel,
   })
   useLayoutEffect(() => {
     if (termKeep.keptKey !== keptTermKey) setKeptTermKey(termKeep.keptKey)
@@ -2024,7 +2026,7 @@ export function ConversationView({
   const sessionCardData = convo.of && convo.status === 'ready' ? cardData(convo, list, mode, effort, hostCmds, runningItems) : null
   const quotaWhere = convo.bind?.via || (convo.bind?.auth === 'bedrock' ? 'Amazon Bedrock' : convo.bind?.auth === 'vertex' ? 'Google Vertex AI' : '')
   const dockInfoVisible =
-    active && dockable && dockOpen && !(changes && shownEdits) && !subs?.length && !bgCmd && (dockTab === 'info' || (termShown && dockTab === 'terminal'))
+    active && dockable && dockOpen && !(changes && shownEdits) && !subs?.length && !bgCmd && dockTab === 'info'
   const sessionCardQuota = quotaOf || quotaWhere ? <QuotaSection quota={quotaOf} where={quotaWhere} passive active={active && !!card} /> : undefined
   const dockCardQuota = quotaOf || quotaWhere ? <QuotaSection quota={quotaOf} where={quotaWhere} passive active={dockInfoVisible} /> : undefined
   const hideDesktopLineage = !!(sideShown && !isTouchOnly)
@@ -2058,13 +2060,13 @@ export function ConversationView({
   const [runsSlot, setRunsSlot] = useState<HTMLElement | null>(null)
   const [modelSlot, setModelSlot] = useState<HTMLElement | null>(null) // (in the composer: see ComposerModelSlot)
   const runsAt = (head: boolean) =>
-    convo.status === 'ready' && convo.meta ? (
+    shouldShowRuns({ status: convo.status, reason: convo.reason, hasMeta: !!convo.meta, metaModel: convo.meta?.model, hasModelSwitch: !!model }) ? (
       <Runs
           head={head}
           statusAt={head && inWb && kActive ? runsSlot : undefined}
           modelAt={head && inWb ? modelSlot : undefined}
           quiet={head && inWb && !kActive}
-          meta={convo.meta}
+          meta={convo.meta ?? {}}
           goal={convo.bind?.agent === 'codex' ? goal : undefined}
           active={active}
           mode={mode}
@@ -2765,25 +2767,6 @@ export function ConversationView({
           start={dockStart}
           ask={filesAsk}
           onInsert={(p) => dockSink?.insert(p)}
-          // (The keys' program named, and the message box gone back to from its screen.)
-          // (Back to it: the dock put beside the thread first, the box not under it; where the box is
-          // not to be had — a panel of Claude Code's or a question shown in its place — the dock's tabs,
-          // the screen left all the same.)
-          noTerminal={termShown}
-          terminal={
-            dockTerminal && {
-              ...dockTerminal,
-              who: convo.bind?.agent === 'claude' ? 'Claude Code' : agentName(convo.bind?.agent),
-              onComposer: () => {
-                setDockBig(false)
-                requestAnimationFrame(() => {
-                  const box = root.current?.querySelector<HTMLElement>('.composer-input')
-                  if (box && box.getClientRects().length) box.focus()
-                  if (!box || document.activeElement !== box) root.current?.querySelector<HTMLElement>('.convo-tray-tab[aria-selected="true"]')?.focus()
-                })
-              },
-            }
-          }
           acts={files ? { view: (p) => files.view(p), open: files.open } : undefined}
           over={viewW < 1180 || viewW - (sideShown ? sideWidth : 0) - dockW < DOCK_THREAD}
           expanded={dockBig ? viewW - (sideShown ? sideWidth : 0) : 0}
@@ -2796,8 +2779,6 @@ export function ConversationView({
             requestAnimationFrame(() => dockBtn.current?.focus())
           }}
           active={active}
-          onSettled={convo.refresh}
-          toast={toast}
         />
       )}
       </div>
@@ -3402,7 +3383,7 @@ export const CODEX_EFFORTS = Object.keys(EFFORT_WORDS)
 // that never arrives leaves the menu saying it is still reading, for as
 // long as it is left open.
 // (byLog: the list is one the gateway kept, with no word of which it is on — marked by the log's model, see rowByLog.)
-export type ModelSwitch = { list: ModelOpt[] | null; now?: string; fresh: boolean; busy: boolean; can: boolean; unread?: boolean; error?: string; byLog?: boolean; onOpen: () => void; onRetry?: () => void; onPick: (label: string, effort?: string) => void; efforts?: string[]; of?: string }
+export type ModelSwitch = { list: ModelOpt[] | null; now?: string; fresh: boolean; busy: boolean; can: boolean; unread?: boolean; error?: string; byLog?: boolean; lockedNote?: string; onOpen: () => void; onRetry?: () => void; onPick: (label: string, effort?: string) => void; efforts?: string[]; of?: string }
 
 // How hard the agent is asked to think (Claude Code's /effort), for the
 // session only. The levels are its slider's, in its order.
@@ -3615,7 +3596,7 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
   const modeBtn = useRef<HTMLButtonElement>(null)
   if (open && !active) setOpen(false) // (behind a terminal tab: its Escape is the terminal's)
   if (open && quiet && open !== 'model' && open !== 'effort' && !(open === 'mode' && modeToComposer)) setOpen(false) // (its pane no longer in front: its row gone from the status bar — review of 11-23; the model's and the mode's are its composer's)
-  if (open === 'model' && !model?.can) setOpen(false) // (it works now: no switching)
+  if (open === 'model' && !model?.can && !model?.lockedNote) setOpen(false) // (it works now: no switching)
   if (open === 'effort' && !effort?.can) setOpen(false)
   if (open === 'mode' && !mode?.onPick) setOpen(false)
   // The model menu: its current one (else its first) takes the focus once
@@ -3755,11 +3736,11 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
   // (The one it is on, as the rows tick it; and how hard it thinks now.)
   const nowOf = (o: ModelOpt) =>
     model!.byLog
-      ? o.label === rowByLog(model!.list!, shownModel)
+      ? !!shownModel && o.label === rowByLog(model!.list!, shownModel)
       : model!.fresh && model!.list!.some((x) => x.current)
         ? !!o.current
-        : modelName(shownModel!).toLowerCase() === o.label.toLowerCase() || (!!o.slug && !!shownModel && shownModel.toLowerCase() === o.slug.toLowerCase())
-  const nowRow = model?.list && shownModel ? model.list.find(nowOf) : undefined
+        : !!shownModel && (modelName(shownModel).toLowerCase() === o.label.toLowerCase() || (!!o.slug && shownModel.toLowerCase() === o.slug.toLowerCase()))
+  const nowRow = model?.list ? model.list.find(nowOf) : undefined
   const nowEffort = merged ? shownEffort : meta.effort?.toLowerCase()
   const toModel = stage.model ?? nowRow?.label
   const toRow = model?.list?.find((o) => o.label === toModel)
@@ -3881,50 +3862,58 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
   // The model and how hard it thinks: on the workbench in the composer, by its
   // send button, as T3 Code and Orca have it (the person, 11-23) — each pane's
   // in its own, in front or not; its menus open upwards from there.
+  const chipView = modelChipView({
+    metaModel: meta.model,
+    modelNow: model?.now,
+    hasModelSwitch: !!(model && !model.lockedNote),
+    hasLockedNote: !!model?.lockedNote,
+  })
   const modelChips = (
     <>
-      {meta.model &&
-        (model ? (
+      {chipView.visible &&
+        (chipView.clickable && model ? (
           <button
             ref={modelBtn}
             type="button"
             className="convo-runs-item convo-runs-model is-switch"
             aria-expanded={open === 'model'}
-            aria-haspopup="menu"
+            aria-haspopup={chipView.locked ? 'dialog' : 'menu'}
             // (Not disabled while busy, as the mode's: a button disabled with the
             // focus on it loses it — Chrome 156 a frame later, measured on a
             // real one 2026-11-11 — and the focus leaving closes the menu this
             // very click opened. What it asks for is refused while busy.)
             aria-disabled={model.busy || undefined}
             aria-busy={model.busy || undefined}
-            title={t(merged ? 'convo.modelEffortSwitch' : 'convo.modelSwitch')}
+            title={model.lockedNote ?? t(merged ? 'convo.modelEffortSwitch' : 'convo.modelSwitch')}
             onClick={() => {
               // (Busy with a switch: not opened — what was picked from it would be let fall. One open may be closed.)
               if (model.busy && open !== 'model') return
-              if (open !== 'model') model.onOpen()
+              if (open !== 'model' && !chipView.locked) model.onOpen()
               setOpen(open === 'model' ? false : 'model')
             }}
           >
             {/* Merged: the model and how hard it thinks are the one choice,
                 so they are the one chip — the menu behind them is one. */}
-            {!(going && model.busy) && <ModelGlyph model={shownModel!} size={13} />}
+            {!(going && model.busy) && chipView.model && <ModelGlyph model={chipView.model} size={13} />}
             <span className="convo-runs-model-name">
               {going && model.busy
                 ? t('convo.modelGoing', { what: going })
-                : modelShowsEffort
-                  ? <>{shortModelName(shownModel!)}<span className="convo-runs-model-effort">{effortName(shownEffort!)}</span></>
-                  : shortModelName(shownModel!)}
+                : chipView.useDefaultLabel
+                  ? t('convo.defaultModel')
+                  : modelShowsEffort
+                    ? <>{shortModelName(chipView.model!)}<span className="convo-runs-model-effort">{effortName(shownEffort!)}</span></>
+                    : shortModelName(chipView.model!)}
             </span>
-            {going && model.busy ? <Loader size={12} className="convo-running-spin" aria-hidden="true" /> : <ChevronsUpDown size={12} aria-hidden="true" />}
+            {going && model.busy ? <Loader size={12} className="convo-running-spin" aria-hidden="true" /> : !chipView.locked && <ChevronsUpDown size={12} aria-hidden="true" />}
           </button>
         ) : (
           <span
             className="convo-runs-item convo-runs-model"
-            title={modelShowsEffort ? `${shownModel} · ${t('convo.effort')}: ${effortName(shownEffort!)}` : shownModel}
+            title={modelShowsEffort ? `${chipView.model} · ${t('convo.effort')}: ${effortName(shownEffort!)}` : chipView.model}
           >
-            <ModelGlyph model={shownModel!} size={13} />
+            <ModelGlyph model={chipView.model!} size={13} />
             <span className="convo-runs-model-name">
-              {modelShowsEffort ? <>{shortModelName(shownModel!)}<span className="convo-runs-model-effort">{effortName(shownEffort!)}</span></> : shortModelName(shownModel!)}
+              {modelShowsEffort ? <>{shortModelName(chipView.model!)}<span className="convo-runs-model-effort">{effortName(shownEffort!)}</span></> : shortModelName(chipView.model!)}
             </span>
           </span>
         ))}
@@ -3979,7 +3968,18 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
   )
   const modelPops = (
     <>
-      {open === 'model' && model && (
+      {open === 'model' && model && model.lockedNote && (
+        <div
+          className={'convo-runs-pop convo-models is-portal' + (sheet ? ' is-sheet' : '')}
+          role="dialog"
+          aria-label={t('convo.model')}
+          ref={menu}
+          onBlur={(e) => !inside(e.relatedTarget as Node | null) && setOpen(false)}
+        >
+          <p className="convo-runs-note">{model.lockedNote}</p>
+        </div>
+      )}
+      {open === 'model' && model && !model.lockedNote && (
         <div
           className={'convo-runs-pop convo-models is-portal' + (sheet ? ' is-sheet' : '')}
           role="menu"
@@ -4154,46 +4154,81 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
               account's quota, then the usage. */}
           <section className="convo-pop-sec">
             <h3 className="convo-pop-head">{t('convo.ctxHead')}</h3>
-            {windows.map((w) => {
-              const p = Math.min(100, Math.round((used / w) * 100))
-              const ct = compactThreshold(w, agentKind, compactPre, meta.auto_compact)
-              const left = ct.at - used
-              const toCompact = ct.at > 0 ? used / ct.at : 0
-              const compactHint = t(
-                ct.source === 'setting'
-                  ? 'convo.ctxCompactHintSetting'
-                  : ct.source === 'observed'
-                    ? 'convo.ctxCompactHintObserved'
-                    : 'convo.ctxCompactHint',
-                { at: tokens(ct.at), p: ct.pct },
-              )
-              return (
-                <div key={w} className="convo-runs-win">
-                  <div className="convo-runs-row">
-                    <span>{t('convo.ctxTitle')}</span>
-                    <span title={t('convo.ctxTokens', { n: used.toLocaleString(getLang()) })}>{t('convo.ctxOfShort', { n: tokens(used), w: tokens(w), p })}</span>
-                  </div>
-                  <div className={'convo-runs-bar' + (p >= 90 || toCompact >= 0.96 ? ' is-danger' : p >= 80 || toCompact >= 0.85 ? ' is-warn' : '')}>
-                    <span className="convo-runs-zone" style={{ left: Math.min(99, ct.pct) + '%' }} aria-hidden="true" />
-                    <i style={{ width: p + '%' }} />
-                    <em className="convo-runs-mark" style={{ left: Math.min(99, ct.pct) + '%' }} title={compactHint} />
-                  </div>
-                  <div className="convo-runs-compact" title={compactHint}>
-                    <span className="convo-runs-compact-label">
-                      <span className="convo-runs-tick" aria-hidden="true" />
-                      <span>{t(ct.source === 'setting' ? 'convo.ctxCompactExactAt' : 'convo.ctxCompactAt', { at: tokens(ct.at) })}</span>
-                    </span>
-                    {left > 0 ? (
-                      <span className={'convo-runs-compact-left' + (toCompact >= 0.85 ? ' is-warn' : '')}>
-                        {t(ct.source === 'setting' ? 'convo.ctxCompactLeftExactShort' : 'convo.ctxCompactLeft', { n: tokens(left) })}
+            {windows.length === 1 ? (
+              (() => {
+                const w = windows[0]
+                const p = Math.min(100, Math.round((used / w) * 100))
+                const ct = compactThreshold(w, agentKind, compactPre, meta.auto_compact)
+                const left = ct.at - used
+                const toCompact = ct.at > 0 ? used / ct.at : 0
+                const compactHint = t(
+                  ct.source === 'setting'
+                    ? 'convo.ctxCompactHintSetting'
+                    : ct.source === 'observed'
+                      ? 'convo.ctxCompactHintObserved'
+                      : 'convo.ctxCompactHint',
+                  { at: tokens(ct.at), p: ct.pct },
+                )
+                return (
+                  <div className="convo-runs-win">
+                    <div className="convo-runs-row">
+                      <span>{t('convo.ctxTitle')}</span>
+                      <span title={t('convo.ctxTokens', { n: used.toLocaleString(getLang()) })}>{t('convo.ctxOfShort', { n: tokens(used), w: tokens(w), p })}</span>
+                    </div>
+                    <div className={'convo-runs-bar' + (p >= 90 || toCompact >= 0.96 ? ' is-danger' : p >= 80 || toCompact >= 0.85 ? ' is-warn' : '')}>
+                      <span className="convo-runs-zone" style={{ left: Math.min(99, ct.pct) + '%' }} aria-hidden="true" />
+                      <i style={{ width: p + '%' }} />
+                      <em className="convo-runs-mark" style={{ left: Math.min(99, ct.pct) + '%' }} title={compactHint} />
+                    </div>
+                    <div className="convo-runs-compact" title={compactHint}>
+                      <span className="convo-runs-compact-label">
+                        <span className="convo-runs-tick" aria-hidden="true" />
+                        <span>{t(ct.source === 'setting' ? 'convo.ctxCompactExactAt' : 'convo.ctxCompactAt', { at: tokens(ct.at) })}</span>
                       </span>
-                    ) : (
-                      <span className="convo-runs-soon">{t('convo.ctxCompactSoon')}</span>
-                    )}
+                      {left > 0 ? (
+                        <span className={'convo-runs-compact-left' + (toCompact >= 0.85 ? ' is-warn' : '')}>
+                          {t(ct.source === 'setting' ? 'convo.ctxCompactLeftExactShort' : 'convo.ctxCompactLeft', { n: tokens(left) })}
+                        </span>
+                      ) : (
+                        <span className="convo-runs-soon">{t('convo.ctxCompactSoon')}</span>
+                      )}
+                    </div>
                   </div>
-                </div>
-              )
-            })}
+                )
+              })()
+            ) : (
+              (() => {
+                const [w0, w1] = windows
+                const p0 = Math.min(100, Math.round((used / w0) * 100))
+                const p1 = Math.min(100, Math.round((used / w1) * 100))
+                const ct0 = compactThreshold(w0, agentKind, compactPre, meta.auto_compact)
+                const ct1 = compactThreshold(w1, agentKind, compactPre, meta.auto_compact)
+                const fmtAt = (ct: ReturnType<typeof compactThreshold>) => (ct.source === 'setting' ? '' : '~') + tokens(ct.at)
+                const fmtLeft = (ct: ReturnType<typeof compactThreshold>) => {
+                  const left = ct.at - used
+                  return left > 0 ? t(ct.source === 'setting' ? 'convo.ctxCompactLeftExactShort' : 'convo.ctxCompactLeft', { n: tokens(left) }) : t('convo.ctxCompactSoon')
+                }
+                const compactTip = [
+                  `${tokens(w0)}: ${fmtAt(ct0)} (${fmtLeft(ct0)})`,
+                  `${tokens(w1)}: ${fmtAt(ct1)} (${fmtLeft(ct1)})`,
+                ].join('\n')
+                return (
+                  <div className="convo-runs-win">
+                    <div className="convo-runs-row">
+                      <span>{t('convo.ctxTitle')}</span>
+                      <span title={t('convo.ctxTokens', { n: used.toLocaleString(getLang()) })}>{tokens(used)}</span>
+                    </div>
+                    <p className="convo-runs-sub">{t('convo.ctxUnknownPct', { a: tokens(w0), pa: p0, b: tokens(w1), pb: p1 })}</p>
+                    <div className="convo-runs-compact" title={compactTip}>
+                      <span className="convo-runs-compact-label">{t('convo.ctxCompactTitle')}</span>
+                      <span className={'convo-runs-compact-left' + (ct0.at > 0 && used / ct0.at >= 0.85 ? ' is-warn' : '')}>
+                        {t('convo.ctxCompactMerged', { a: fmtAt(ct0), wa: tokens(w0), b: fmtAt(ct1), wb: tokens(w1) })}
+                      </span>
+                    </div>
+                  </div>
+                )
+              })()
+            )}
             {/* (A word on the window only where its size is not the model's own, known.) */}
             {!(known && meta.window_by === 'model') && (
               <p className="convo-runs-note">
@@ -4808,33 +4843,59 @@ function AnswerPart({ answer }: { answer: ConvoAnswer }) {
 }
 
 // What the session used, as Claude Code's log last said it (cost-state):
-// its tokens by model and its estimated cost, with when that was said.
+// compact one-line-per-model breakdown with expandable token details (and hover tooltip).
 function CostPart({ cost }: { cost?: ConvoCost }) {
+  const [expanded, setExpanded] = useState<string | null>(null)
   if (!cost) return <p className="convo-runs-note convo-pop-sec">{t('convo.costNone')}</p>
   const d = cost.at ? new Date(cost.at) : null
   const at = !d ? '' : (d.toDateString() === new Date().toDateString() ? '' : d.toLocaleDateString(getLang(), { month: 'numeric', day: 'numeric' }) + ' ') + hhmm(d)
   const money = (n: number) => '$' + (n < 10 ? n.toFixed(2) : n.toFixed(1))
+  const models = cost.models ?? []
+  const labels = disambiguateCostModels(
+    models.map((m) => m.model),
+    modelName,
+    (name, tag) => t('convo.costModelTag', { name, tag }),
+  )
   return (
     <section className="convo-pop-sec convo-cost">
-      <h3 className="convo-pop-head">
+      <h3 className="convo-pop-head" title={at ? t('convo.costAt', { at }) : undefined}>
         <span>{t('convo.costTitle')}</span>
         <span className="convo-cost-total">{money(cost.usd)}</span>
       </h3>
-      {at && <p className="convo-runs-note convo-cost-at">{t('convo.costAt', { at })}</p>}
-      {(cost.models ?? []).map((m) => (
-        <div key={m.model} className="convo-cost-model">
-          <div className="convo-runs-row">
-            <span className="convo-cost-name" title={m.model}>{costModelName(m.model)}</span>
-            {/* (One model: its cost is the total, said once.) */}
-            {(cost.models ?? []).length > 1 && <span>{money(m.usd ?? 0)}</span>}
+      {models.map((m, idx) => {
+        const open = expanded === m.model
+        const parts = [
+          t('convo.costIn', { n: tokens(m.in ?? 0) }),
+          t('convo.costOut', { n: tokens(m.out ?? 0) }),
+          t('convo.costRead', { n: tokens(m.cache_read ?? 0) }),
+          t('convo.costWrite', { n: tokens(m.cache_write ?? 0) }),
+        ]
+        const tip = `${m.model}\n${parts.join(' · ')}`
+        return (
+          <div key={m.model} className="convo-cost-model">
+            <button
+              type="button"
+              className="convo-cost-row"
+              aria-expanded={open}
+              title={tip}
+              onClick={() => setExpanded(open ? null : m.model)}
+            >
+              <span className="convo-cost-chev" aria-hidden="true">
+                {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+              </span>
+              <span className="convo-cost-name">{labels[idx]}</span>
+              <span className="convo-cost-usd">{money(m.usd ?? 0)}</span>
+            </button>
+            {open && (
+              <div className="convo-cost-tokens is-detail">
+                {parts.map((x) => (
+                  <span key={x}>{x}</span>
+                ))}
+              </div>
+            )}
           </div>
-          <div className="convo-cost-tokens">
-            {[t('convo.costIn', { n: tokens(m.in ?? 0) }), t('convo.costOut', { n: tokens(m.out ?? 0) }), t('convo.costRead', { n: tokens(m.cache_read ?? 0) }), t('convo.costWrite', { n: tokens(m.cache_write ?? 0) })].map((x) => (
-              <span key={x}>{x}</span>
-            ))}
-          </div>
-        </div>
-      ))}
+        )
+      })}
       {(!!cost.added || !!cost.removed) && (
         <div className="convo-runs-row">
           <span>{t('convo.costLines')}</span>
@@ -4847,13 +4908,6 @@ function CostPart({ cost }: { cost?: ConvoCost }) {
       <p className="convo-runs-note">{t('convo.costNote')}</p>
     </section>
   )
-}
-
-// A model's id as a gateway names it ("group/auto-claude-opus-5-5"): its
-// Claude name where one is in it, the whole on hover.
-function costModelName(id: string): string {
-  const m = /claude-[a-z]+-\d+(?:-\d+)*(?:\[1m\])?/i.exec(id)
-  return modelName(m ? m[0] : id.slice(id.lastIndexOf('/') + 1))
 }
 
 // How full the context is, as a ring: past 80%, in the warning colour.
@@ -4951,7 +5005,7 @@ function shortFor(ms: number): string {
   return t('convo.bgTasks.dur.d', { d: Math.floor(m / 1440) })
 }
 
-export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery, search, showSearch, onSearchLeft, hint, compact, showNew, showHintBanner = true, tools, empty }: { rows: ConvoListRow[]; menus?: boolean; onPicked?: () => void; placed?: Map<string, ConvoListRow>; query?: string; onQuery?: (q: string) => void; search?: number; showSearch?: boolean; onSearchLeft?: () => void; hint?: boolean; compact?: boolean; showNew?: boolean; showHintBanner?: boolean; tools?: ReactNode; empty?: ReactNode }) {
+export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery, search, showSearch, onSearchLeft, hint, compact, showNew, showHintBanner = true, highlightCurrent, tools, empty }: { rows: ConvoListRow[]; menus?: boolean; onPicked?: () => void; placed?: Map<string, ConvoListRow>; query?: string; onQuery?: (q: string) => void; search?: number; showSearch?: boolean; onSearchLeft?: () => void; hint?: boolean; compact?: boolean; showNew?: boolean; showHintBanner?: boolean; highlightCurrent?: boolean; tools?: ReactNode; empty?: ReactNode }) {
   const wbList = useWorkbench()
   const sideBanner = useCorraldSideBanner()
   // (compact: one line a row, its name, the session's title in grey after it, its
@@ -5151,10 +5205,20 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
   const shownRows = (el: Element) => [...(el.closest('.convo-side, .convo-picker, .agents-chat-pick')?.querySelectorAll<HTMLButtonElement>('button.convo-list-row[data-row]') ?? [])]
   // (Where its rows are found from: its toolbar, there from the first draw — words pasted in, or given, mark too. Review of 11-23.)
   const toolbarRef = useRef<HTMLDivElement>(null)
+  const currentKey = rows.find((r) => r.current)?.key ?? null
+  const currentKeyRef = useRef(currentKey)
+  currentKeyRef.current = currentKey
   useLayoutEffect(() => {
     const el = toolbarRef.current
-    setHi(query.trim() && el ? (shownRows(el)[0]?.dataset.row ?? null) : null)
-  }, [query])
+    if (!el) return setHi(null)
+    const buttons = shownRows(el)
+    const keys = buttons.map((b) => b.dataset.row ?? '').filter(Boolean)
+    const start = initialPickerHighlight(keys, highlightCurrent || !!search ? currentKeyRef.current : null, query)
+    setHi(start)
+    if (start && !query.trim()) {
+      buttons.find((b) => b.dataset.row === start)?.scrollIntoView({ block: 'nearest' })
+    }
+  }, [query, search, highlightCurrent])
   // (On a row itself — the list opened by its button puts the focus on the one shown —: Up and Down go to the
   // row before or after, Return opens it as a button does; Up from the first, back to the search box. The person
   // after the first fix, 11-23: opened, the keys did nothing.)
@@ -5175,12 +5239,13 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
     if (composing(e.nativeEvent)) return
     const all = shownRows(e.currentTarget)
     if (!all.length) return
+    const keys = all.map((b) => b.dataset.row ?? '')
     const at = all.findIndex((b) => b.dataset.row === hi)
     if (!e.altKey && !e.metaKey && !e.ctrlKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
       e.preventDefault()
-      const to = all[e.key === 'ArrowDown' ? (at + 1) % all.length : at <= 0 ? all.length - 1 : at - 1]
-      setHi(to.dataset.row ?? null)
-      to.scrollIntoView({ block: 'nearest' })
+      const nextKey = nextPickerHighlight(keys, hi, e.key === 'ArrowDown' ? 1 : -1)
+      setHi(nextKey)
+      if (nextKey) all.find((b) => b.dataset.row === nextKey)?.scrollIntoView({ block: 'nearest' })
     } else if (e.key === 'Enter' && (at >= 0 || query.trim())) {
       e.preventDefault()
       const btn = all[at >= 0 ? at : 0]
@@ -6186,7 +6251,7 @@ function Picker({ rows, onClose, searchFirst, showHintBanner = true }: { rows: C
             </button>
           </div>
         )}
-        <AgentList rows={rows} placed={first} onPicked={onClose} showSearch={searchFirst || !isTouchOnly} compact showNew showHintBanner={showHintBanner} />
+        <AgentList rows={rows} placed={first} onPicked={onClose} showSearch={searchFirst || !isTouchOnly} compact showNew showHintBanner={showHintBanner} highlightCurrent />
         {!isTouchOnly && (
           <div className="convo-picker-foot" aria-hidden="true">
             <span>

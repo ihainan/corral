@@ -500,11 +500,11 @@ html.kb-open .keybar { padding-bottom: 6px; }
    (same --term-bg, no divider); inactive tabs sit bare on the strip with
    hairline dividers and float a soft rounded pill on hover. */
 .term-tab {
-  position: relative; z-index: 0; display: flex; align-items: center; gap: 4px; flex: 0 1 200px; min-width: 112px; max-width: 220px; height: 100%; padding: 0 10px;
+  position: relative; z-index: 0; display: flex; align-items: center; gap: 4px; flex: 0 1 260px; min-width: 120px; max-width: 280px; height: 100%; padding: 0 10px;
   border: 0; border-radius: var(--tab-r) var(--tab-r) 0 0; background: none; color: var(--term-fg-2); font: 500 13px/1 var(--font-ui); cursor: pointer;
   user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; transition: color 0.12s var(--ease);
 }
-.term-tabs:not(.agent-tabs) .term-tab { flex-basis: 220px; min-width: 120px; max-width: 240px; } /* (a host and a session's name, and its counts) */
+.term-tabs:not(.agent-tabs) .term-tab { flex-basis: 272px; min-width: 128px; max-width: 292px; } /* (a host and a session's name, and its counts) */
 /* Hairline divider between adjacent inactive tabs (scoped away from the active tab, whose ::before is its left bottom fillet). */
 .term-tab + .term-tab:not([aria-current="page"])::before {
   content: ''; position: absolute; left: 0; top: 50%; width: 1px; height: 14px; margin-top: -7px;
@@ -1033,6 +1033,7 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
   flex: none; padding: 1px 6px; border-radius: 999px; white-space: nowrap;
   background: color-mix(in srgb, var(--term-warn-text) 14%, transparent); color: var(--term-warn-text); font-weight: 500;
 }
+.convo-runs-sub { margin: 0 0 4px; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-3, var(--fg-3)); font-variant-numeric: tabular-nums; }
 .convo-runs-note { margin: 4px 0 0; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-3, var(--fg-3)); }
 /* Progressive container-query degradation for the composer footer bar so pills
    never clip mid-word in narrow windows, split panes, side panels, or phones.
@@ -1529,12 +1530,9 @@ button.gch-ut:hover { background: var(--term-hover); }
 .convo-tray-bar .link-btn { flex: none; font-size: var(--fs-note); line-height: var(--lh-note); }
 .gch.is-docked { border-top: 0; padding: 8px 16px 24px; }
 .gch.is-docked .gch-file-head { top: -8px; } /* (its padding above, as .gch's 12 in the dialog) */
-.convo-tray .convo-panelwin { flex: 1; min-height: 0; border: 0; border-radius: 0; }
-.convo-tray .convo-panelwin-screen { flex: 1; max-height: none; }
-.convo-tray .convo-panelwin-view { flex: 1; }
 /* (Expanded: over the whole of the thread's column.) */
 .convo-tray.is-expanded { max-width: none; }
-.convo-tray-expand, .convo-tray-full { flex: none; }
+.convo-tray-expand { flex: none; }
 .convo-tray-note { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; padding: 24px 16px; color: var(--term-fg-2); font-size: var(--fs-sub); line-height: var(--lh-sub); }
 .convo-tray-note p { margin: 0; }
 .convo-tray-hint { flex: none; margin: 0; padding: 8px 16px 0; color: var(--term-fg-3); font-size: var(--fs-note); line-height: var(--lh-note); }
@@ -3027,12 +3025,21 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-quota-group + .convo-quota-group { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--term-line, var(--line)); }
 .convo-quota-ghead { display: flex; align-items: center; gap: 6px; margin: 0 0 2px; font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; color: var(--term-fg, var(--fg)); }
 .convo-cost-total { font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg); font-variant-numeric: tabular-nums; }
-.convo-cost-at { margin: -4px 0 6px; }
-.convo-cost-model { padding: 2px 0; }
-.convo-cost-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.convo-runs-row > .convo-cost-name { color: var(--term-fg); flex: 1 1 auto; }
-.convo-cost-tokens { display: flex; flex-wrap: wrap; gap: 0 10px; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-3); font-variant-numeric: tabular-nums; }
+.convo-cost-model { padding: 1px 0; }
+.convo-cost-row {
+  display: flex; align-items: center; gap: 6px; width: calc(100% + 8px); min-width: 0; padding: 3px 4px; margin: 0 -4px;
+  border: 0; border-radius: var(--r-sm); background: none; color: var(--term-fg); font: inherit;
+  font-variant-numeric: tabular-nums; text-align: left; cursor: pointer;
+}
+.convo-cost-row:hover { background: var(--term-hover); }
+.convo-cost-row:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: -2px; }
+.convo-cost-chev { flex: none; display: inline-flex; align-items: center; color: var(--term-fg-3); }
+.convo-cost-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.convo-cost-usd { flex: none; text-align: right; color: var(--term-fg-2); }
+.convo-cost-tokens { display: flex; flex-wrap: wrap; gap: 2px 10px; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-3); font-variant-numeric: tabular-nums; }
+.convo-cost-tokens.is-detail { padding: 2px 0 4px 16px; }
 .convo-cost-tokens > span { white-space: nowrap; }
+@media (pointer: coarse) { .convo-cost-row { padding: 8px 4px; } }
 
 /* The conversation searched: a bar under its own, the hits under it */
 .convo-search { flex: none; display: flex; flex-direction: column; border-bottom: 1px solid var(--term-line); background: var(--term-bg); font-family: var(--font-ui); }
@@ -3165,7 +3172,6 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-panelwin-stat { flex: 1 1 8em; min-width: 0; align-self: center; color: var(--term-fg-2); font-size: 12px; line-height: 1.35; }
 .convo-pty-wrap { position: relative; flex: 1 1 auto; min-height: 220px; height: min(40dvh, 360px); padding: 6px 8px; background: var(--panel-bg); overflow: hidden; display: flex; flex-direction: column; }
 .convo-dock .composer > .convo-panelwin .convo-pty-wrap { height: min(36dvh, 320px); }
-.convo-tray .convo-panelwin .convo-pty-wrap { height: auto; min-height: 0; flex: 1; }
 .convo-pty-term { flex: 1; min-height: 0; overflow: hidden; }
 .convo-pty-term .xterm { height: 100%; }
 /* UI 14: an agent's terminal in its conversation's place, the whole of it; and the bar's switch between the two —
