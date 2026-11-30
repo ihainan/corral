@@ -3708,7 +3708,7 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
       vv?.removeEventListener('scroll', onResize)
       window.removeEventListener('resize', onResize)
     }
-  }, [open, sheet, head, statusAt, modelAt, modeToComposer, model?.list, model?.unread, model?.busy, model?.error, modelFilter, effortsOf])
+  }, [open, sheet, head, statusAt, modelAt, modeToComposer, model?.list, model?.unread, model?.busy, model?.error, modelFilter, effortsOf, meta.model, meta.model_source])
   // Where its requests go, when that is not the model maker's own door:
   // the host, or, for Amazon's and Google's, which have no address of their
   // own to show, their name. "" is the quiet case, most of them.
@@ -3719,12 +3719,14 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
   // does: its efforts hang under each model instead).
   const merged = !!model?.can && !!effort?.can && !model?.efforts
   const shownModel = model?.now || meta.model
+  const shownModelSource = model?.now ? undefined : meta.model_source
   const shownEffort = effort?.now !== undefined ? effort.now : meta.effort
   // (The one it is on, as the rows tick it; and how hard it thinks now.)
-  // When no model is known yet (fresh session before the first message), never
-  // mark a guessed default row as current so picking any model enables Apply.
+  // When no confirmed model is known yet (unknown or speculative config default
+  // before the first message), never mark a picker row as current so picking
+  // any model enables Apply.
   const nowOf = (o: ModelOpt) =>
-    !canMarkModelAsCurrent(shownModel)
+    !canMarkModelAsCurrent(shownModel, shownModelSource)
       ? false
       : model!.byLog
         ? o.label === rowByLog(model!.list!, shownModel!)
@@ -3855,6 +3857,7 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
   // in its own, in front or not; its menus open upwards from there.
   const chipView = modelChipView({
     metaModel: meta.model,
+    metaModelSource: meta.model_source,
     modelNow: model?.now,
     hasModelSwitch: !!(model && !model.lockedNote),
     hasLockedNote: !!model?.lockedNote,
@@ -3875,7 +3878,7 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
             // very click opened. What it asks for is refused while busy.)
             aria-disabled={model.busy || undefined}
             aria-busy={model.busy || undefined}
-            title={model.lockedNote ?? t(merged ? 'convo.modelEffortSwitch' : 'convo.modelSwitch')}
+            title={model.lockedNote ?? (chipView.useDefaultLabel ? t('convo.defaultModelExplain') : t(merged ? 'convo.modelEffortSwitch' : 'convo.modelSwitch'))}
             onClick={() => {
               // (Busy with a switch: not opened — what was picked from it would be let fall. One open may be closed.)
               if (model.busy && open !== 'model') return
@@ -3886,15 +3889,17 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
             {/* Merged: the model and how hard it thinks are the one choice,
                 so they are the one chip — the menu behind them is one. */}
             {!(going && model.busy) && chipView.model && <ModelGlyph model={chipView.model} size={13} />}
-            <span className="convo-runs-model-name">
-              {going && model.busy
-                ? t('convo.modelGoing', { what: going })
-                : chipView.useDefaultLabel
-                  ? t('convo.defaultModel')
-                  : modelShowsEffort
-                    ? <>{shortModelName(chipView.model!)}<span className="convo-runs-model-effort">{effortName(shownEffort!)}</span></>
-                    : shortModelName(chipView.model!)}
-            </span>
+            {going && model.busy ? (
+              <span className="convo-runs-model-name">{t('convo.modelGoing', { what: going })}</span>
+            ) : chipView.useDefaultLabel ? (
+              <span className="convo-runs-model-name">{t('convo.defaultModel')}</span>
+            ) : (
+              <span className="convo-runs-model-label">
+                <span className="convo-runs-model-name">{shortModelName(chipView.model!)}</span>
+                {chipView.isDefaultGuess && <span className="convo-runs-model-default">{t('convo.modelDefaultSuffix')}</span>}
+                {modelShowsEffort && <span className="convo-runs-model-effort">{effortName(shownEffort!)}</span>}
+              </span>
+            )}
             {going && model.busy ? <Loader size={12} className="convo-running-spin" aria-hidden="true" /> : !chipView.locked && <ChevronsUpDown size={12} aria-hidden="true" />}
           </button>
         ) : (
@@ -3903,8 +3908,10 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
             title={modelShowsEffort ? `${chipView.model} · ${t('convo.effort')}: ${effortName(shownEffort!)}` : chipView.model}
           >
             <ModelGlyph model={chipView.model!} size={13} />
-            <span className="convo-runs-model-name">
-              {modelShowsEffort ? <>{shortModelName(chipView.model!)}<span className="convo-runs-model-effort">{effortName(shownEffort!)}</span></> : shortModelName(chipView.model!)}
+            <span className="convo-runs-model-label">
+              <span className="convo-runs-model-name">{shortModelName(chipView.model!)}</span>
+              {chipView.isDefaultGuess && <span className="convo-runs-model-default">{t('convo.modelDefaultSuffix')}</span>}
+              {modelShowsEffort && <span className="convo-runs-model-effort">{effortName(shownEffort!)}</span>}
             </span>
           </span>
         ))}
@@ -3967,6 +3974,7 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
           ref={menu}
           onBlur={(e) => !inside(e.relatedTarget as Node | null) && setOpen(false)}
         >
+          {chipView.useDefaultLabel && <p className="convo-runs-note convo-models-default-note">{t('convo.defaultModelExplain')}</p>}
           <p className="convo-runs-note">{model.lockedNote}</p>
         </div>
       )}
@@ -3978,6 +3986,7 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
           ref={menu}
           onBlur={(e) => !inside(e.relatedTarget as Node | null) && setOpen(false)} // (Tab out of it: closed)
         >
+          {chipView.showDefaultExplain && <p className="convo-runs-note convo-models-default-note">{t('convo.defaultModelExplain')}</p>}
           {model.list === null ? (
             model.unread && !model.busy ? (
               <div className="convo-models-err" role="status">

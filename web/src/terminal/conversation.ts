@@ -210,9 +210,13 @@ export interface ConvoTask {
   status: 'pending' | 'in_progress' | 'completed'
 }
 
+// Where a session's model came from before the first message is logged.
+export type ConvoModelSource = 'log' | 'screen' | 'cmdline' | 'config'
+
 // What the session runs with, as its log last said it (internal/convo Meta).
 export interface ConvoMeta {
   model?: string // the model's id, as the API named it
+  model_source?: ConvoModelSource // before the first message: 'screen' | 'cmdline' | 'config'; omitted once logged
   mode?: string // the permission mode: default, acceptEdits, plan, auto, ...
   collab?: string // (Codex) its collaboration mode: default, plan
   effort?: string // how hard it is asked to think: low, medium, high, xhigh, max
@@ -445,7 +449,7 @@ const sameBind = (a?: ConvoBind, b?: ConvoBind) =>
   a === b || (!!a && !!b && a.pane === b.pane && a.terminal_id === b.terminal_id && a.pid === b.pid && a.start === b.start && a.session === b.session && a.title === b.title && a.agent === b.agent && a.via === b.via && a.auth === b.auth)
 
 const sameMeta = (a?: ConvoMeta, b?: ConvoMeta) =>
-  a === b || (!!a && !!b && a.model === b.model && a.mode === b.mode && a.effort === b.effort && a.branch === b.branch && a.forked === b.forked && a.history_partial === b.history_partial && a.context === b.context && a.window === b.window && a.window_by === b.window_by && JSON.stringify(a.cost) === JSON.stringify(b.cost) && JSON.stringify(a.quota) === JSON.stringify(b.quota) && JSON.stringify(a.answer) === JSON.stringify(b.answer) && a.turn_out === b.turn_out)
+  a === b || (!!a && !!b && a.model === b.model && a.model_source === b.model_source && a.mode === b.mode && a.effort === b.effort && a.branch === b.branch && a.forked === b.forked && a.history_partial === b.history_partial && a.context === b.context && a.window === b.window && a.window_by === b.window_by && JSON.stringify(a.cost) === JSON.stringify(b.cost) && JSON.stringify(a.quota) === JSON.stringify(b.quota) && JSON.stringify(a.answer) === JSON.stringify(b.answer) && a.turn_out === b.turn_out)
 
 const POLL = 2000
 const RETRY = 5000

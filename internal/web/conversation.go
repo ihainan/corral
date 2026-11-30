@@ -4000,30 +4000,41 @@ func (s *Server) convoFreshStatus(ctx context.Context, sess *term.Session, b *co
 	return s.convoFreshStatusInteractive(ctx, sess, b, false)
 }
 
-// convoFreshDefaultMeta reads the configured default model for a newly started
-// OpenCode session with no conversation log yet (parsed on the host so config
-// files / credentials never leave the host), cached briefly on st.
-// Claude Code, Codex, and Antigravity do NOT read global config files here:
-// their fresh sessions display "Default model" and allow picking any model
-// directly from the picker.
+// convoFreshDefaultMeta resolves the active/default model for a newly started
+// session with no conversation log yet, in priority order:
+//  1. Live terminal screen (Antigravity status bar, Claude Code startup banner,
+//     Codex status line) — confirmed, reads no files.
+//  2. Process /proc/<pid>/cmdline (--model / -m / -c model=...) — confirmed,
+//     parsed on the host.
+//  3. Process config file (python3 -I on the host using the process's own
+//     CLAUDE_CONFIG_DIR / CODEX_HOME and Codex profile; only the model string
+//     <= 200 chars ever leaves the host) — speculative ("config").
+//  4. None found — returns nil so the UI shows "Default model" with explanation.
 func (s *Server) convoFreshDefaultMeta(ctx context.Context, sess *term.Session, st *convoState) *convo.Meta {
 	if st == nil || st.bind == nil || sess == nil || sess.Client() == nil {
 		return nil
 	}
 	b := st.bind
-	if b.Agent != "opencode" {
+	switch b.Agent {
+	case "claude", "codex", "agy", "opencode":
+	default:
 		return nil
 	}
 	forKey := b.Agent + ":" + strconv.FormatInt(b.PID, 10) + ":" + strconv.FormatInt(b.Start, 10)
-	if st.freshMetaFor == forKey && time.Since(st.freshMetaAt) < 30*time.Second {
-		return st.freshMeta
+	if st.freshMetaFor == forKey {
+		ttl := freshMetaRetryTTL
+		if st.freshMeta != nil && (st.freshMeta.ModelSource == "screen" || st.freshMeta.ModelSource == "cmdline") {
+			ttl = freshMetaConfirmedTTL
+		}
+		if time.Since(st.freshMetaAt) < ttl {
+			return st.freshMeta
+		}
 	}
 	fctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	model := strings.TrimSpace(s.readOpenCodeDefaultModel(fctx, sess, b.cwd))
-	var out *convo.Meta
-	if model != "" {
-		out = &convo.Meta{Model: model}
+	out := s.resolveFreshScreenMeta(fctx, sess, b)
+	if out == nil {
+		out = s.readFreshProcModel(fctx, sess, b)
 	}
 	st.freshMetaFor, st.freshMetaAt, st.freshMeta = forKey, time.Now(), out
 	return out

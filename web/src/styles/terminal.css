@@ -858,7 +858,9 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 .convo-runs-mode { flex: 0 0 auto; }
 .convo-runs-branch { flex: 0 1 auto; min-width: 0; max-width: 148px; overflow: hidden; }
 .convo-runs-model { flex: 0 1 auto; min-width: 0; max-width: 240px; overflow: hidden; }
-.convo-runs-model-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.convo-runs-model-label { display: inline-flex; align-items: baseline; flex: 0 1 auto; min-width: 0; overflow: hidden; }
+.convo-runs-model-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.convo-runs-model-default { flex: none; white-space: pre; color: var(--term-fg-3); }
 /* How hard it thinks, beside the model as Claude Code's own line has it */
 .convo-runs-effort { flex: 0 0 auto; }
 .convo-runs-branch svg { flex: none; }
@@ -943,6 +945,7 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 .convo-models-desc { grid-column: 1; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-3); }
 .convo-models-item svg { grid-column: 2; grid-row: 1 / span 2; }
 .convo-models .convo-runs-note { margin: 4px 8px 2px; }
+.convo-models .convo-models-default-note { margin: 2px 8px 6px; padding-bottom: 6px; border-bottom: 1px solid var(--term-line); }
 /* (What the chips under it are: the menu's own small heading.) */
 .convo-models-group { margin: 6px 8px 0; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-3); }
 /* (A Codex's efforts, chosen with its model: under it, a row of chips.) */
@@ -963,7 +966,7 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 /* (How hard it thinks: the chosen model's level beside its name, and on the composer's chip — the accent, as Antigravity's
    picker says it: doc UI item 24.) */
 .convo-models-level { margin-left: 6px; color: var(--term-accent-text); font-weight: 600; }
-.convo-runs-model-effort { margin-left: 0.35em; color: var(--term-accent-text); font-weight: 600; }
+.convo-runs-model-effort { flex: none; white-space: nowrap; margin-left: 0.35em; color: var(--term-accent-text); font-weight: 600; }
 /* (The level as a slider under the models, its stops named under it; the chosen part of the rail in the accent, no gradient.) */
 .convo-effort { margin: 6px 8px 2px; padding: 10px 12px 6px; border-radius: var(--r); background: color-mix(in srgb, var(--term-accent-text) 7%, transparent); }
 .convo-effort-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 500; color: var(--term-fg); }
@@ -1041,6 +1044,13 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 .convo-runs-row.is-narrow-only { display: none; }
 .convo-runs-pop.is-dock-narrow-via .convo-runs-row.is-narrow-via { display: flex; }
 .convo-runs-pop.is-dock-narrow-branch .convo-runs-row.is-narrow-branch { display: flex; }
+@container convo-dock (min-width: 560px) {
+  .convo-runs-model { max-width: none; }
+}
+@media (min-width: 760px) {
+  .convo-runs.in-status .convo-runs-model,
+  .convo-runs.in-head .convo-runs-model { max-width: none; }
+}
 @container convo-dock (max-width: 680px) {
   .convo-runs-side-name { display: none; }
 }
@@ -1060,7 +1070,7 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 @container convo-dock (max-width: 380px) {
   .convo-runs-branch, .convo-runs-via { display: none; }
   .convo-runs-row.is-narrow-only { display: flex; }
-  .convo-runs-model { max-width: 140px; }
+  .convo-runs-model { max-width: 160px; }
 }
 @media (max-width: 520px) {
   .convo-runs.has-ctx .convo-runs-branch, .convo-runs.has-ctx .convo-runs-via { display: none; }
