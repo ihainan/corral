@@ -2110,28 +2110,28 @@ type convoState struct {
 	// began (a Codex whose log its daemon keeps), and by what the pane's
 	// screen showed of it: screenSID, of the process screenPID/screenStart,
 	// as it was at screenAt.
-	guessed       bool
-	screenAt      time.Time
-	screenPID     int64
-	screenStart   int64
-	screenSID     string
-	screenLog     string
-	screenFrom    string // (the conversation it was taken for when the screen was asked)
-	screenNo      bool   // (what its screen showed when last asked is another's: nothing is shown)
-	screenWeak    bool   // (it showed one, too little of it to take it by)
-	pane          string    // (herdr) the pane it was located for
-	reason        string    // why there is nothing to read, when there is not
+	guessed           bool
+	screenAt          time.Time
+	screenPID         int64
+	screenStart       int64
+	screenSID         string
+	screenLog         string
+	screenFrom        string    // (the conversation it was taken for when the screen was asked)
+	screenNo          bool      // (what its screen showed when last asked is another's: nothing is shown)
+	screenWeak        bool      // (it showed one, too little of it to take it by)
+	pane              string    // (herdr) the pane it was located for
+	reason            string    // why there is nothing to read, when there is not
 	locatingSince     time.Time // when this pane continuously entered convoLocating (zero when not locating)
 	locatingMissBegan time.Time // began time of the last scan that missed this active Claude pane
-	sid, log      string
-	gen           int64      // changes when another log is read: what was shown does not apply
-	bind          *convoBind // the process the log is of, while there is one
-	parser        convo.Parser
-	lineage       *lineageExtractor // raw JSONL herdr child-creation extractor (reset on adopt/truncation)
-	lineageAgent  string
-	lineageSocket string
-	early         earlyTitle // (see lookEarlierTitle)
-	agent         string     // whose log: "claude", "codex" or "opencode"
+	sid, log          string
+	gen               int64      // changes when another log is read: what was shown does not apply
+	bind              *convoBind // the process the log is of, while there is one
+	parser            convo.Parser
+	lineage           *lineageExtractor // raw JSONL herdr child-creation extractor (reset on adopt/truncation)
+	lineageAgent      string
+	lineageSocket     string
+	early             earlyTitle // (see lookEarlierTitle)
+	agent             string     // whose log: "claude", "codex" or "opencode"
 	// (A Codex in tmux: whether its title said it waits, for whom, when.)
 	cxTitleAt     time.Time
 	cxTitleFor    string
@@ -2776,9 +2776,10 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 // mode and tmux session in it). Keys are not pressed by one: sending
 // scans again, on its own.
 type convoScans struct {
-	mu  sync.Mutex
-	m   map[string]*convoScan
-	now func() time.Time // optional clock override for tests
+	mu   sync.Mutex
+	m    map[string]*convoScan
+	last map[string]*convoScan // latest successful scan per key, kept convoScanKept (read during a rescan cooldown)
+	now  func() time.Time      // optional clock override for tests
 }
 
 func (c *convoScans) nowTime() time.Time {
@@ -2802,6 +2803,41 @@ type convoScan struct {
 // convoScanShared: how long a scan stands for the other panes.
 const convoScanShared = 5 * time.Second
 
+// convoScanKept: how long the latest successful scan of a key stays readable
+// by lastSince. Longer than the forced-rescan cooldown, so a pane waiting out
+// the cooldown can still read the scan that started it.
+const convoScanKept = 30 * time.Second
+
+// convoScanKey: the cache key of cmd on sess (herdr full scans are shared
+// per host).
+func convoScanKey(sess *term.Session, cmd string) (key, sessKey string) {
+	sessKey = sess.ID + "\x00" + cmd
+	key = sessKey
+	if sess.Persistence == "herdr" && cmd == convoLocateCommand("herdr", "", "") {
+		if hk := convoClaimHostKey(sess); hk != "" {
+			key = "host:" + hk + "\x00" + cmd
+		}
+	}
+	return key, sessKey
+}
+
+// lastSince gives the latest successful scan of cmd on sess's host begun
+// after after, if one finished within convoScanKept. It never starts a scan.
+func (c *convoScans) lastSince(sess *term.Session, cmd string, after time.Time) ([]byte, time.Time, time.Time, bool) {
+	key, _ := convoScanKey(sess, cmd)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	if c.now != nil {
+		now = c.now()
+	}
+	e := c.last[key]
+	if e == nil || now.Sub(e.at) > convoScanKept || !e.began.After(after) {
+		return nil, time.Time{}, time.Time{}, false
+	}
+	return e.out, e.at, e.began, true
+}
+
 // errScanRateLimited is returned by convoScans.runWithGate when no reusable
 // scan is available and the caller's rate-limit gate declines starting one.
 var errScanRateLimited = errors.New("conversation scan rate-limited")
@@ -2820,13 +2856,7 @@ func (c *convoScans) runWith(ctx context.Context, sess *term.Session, cmd string
 }
 
 func (c *convoScans) runWithGate(ctx context.Context, sess *term.Session, cmd string, after time.Time, tryAlt func(context.Context) ([]byte, bool), canStart func() bool) ([]byte, time.Time, time.Time, bool, bool, error) {
-	sessKey := sess.ID + "\x00" + cmd
-	key := sessKey
-	if sess.Persistence == "herdr" && cmd == convoLocateCommand("herdr", "", "") {
-		if hk := convoClaimHostKey(sess); hk != "" {
-			key = "host:" + hk + "\x00" + cmd
-		}
-	}
+	key, sessKey := convoScanKey(sess, cmd)
 	c.mu.Lock()
 	nowFn := c.now
 	now := time.Now()
@@ -2835,6 +2865,14 @@ func (c *convoScans) runWithGate(ctx context.Context, sess *term.Session, cmd st
 	}
 	if c.m == nil {
 		c.m = map[string]*convoScan{}
+	}
+	if c.last == nil {
+		c.last = map[string]*convoScan{}
+	}
+	for k, e := range c.last {
+		if now.Sub(e.at) > convoScanKept {
+			delete(c.last, k)
+		}
 	}
 	for k, e := range c.m {
 		select {
@@ -2896,6 +2934,13 @@ func (c *convoScans) runWithGate(ctx context.Context, sess *term.Session, cmd st
 				e.at = nowFn()
 			} else {
 				e.at = time.Now()
+			}
+			if e.err == nil {
+				c.mu.Lock()
+				if prev := c.last[key]; prev == nil || e.began.After(prev.began) {
+					c.last[key] = e
+				}
+				c.mu.Unlock()
 			}
 			close(e.done)
 		}()
@@ -3025,6 +3070,13 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 		tScan := time.Now()
 		fullCmd := convoLocateCommand(sess.Persistence, sess.CurrentTmuxSession(), "")
 		out, at, looked, _, fullInFlight, err = s.convoScans.runWithGate(ctx, sess, fullCmd, minAfter, nil, func() bool { return false })
+		if errors.Is(err, errScanRateLimited) {
+			// (The shared entry may be pruned after convoScanShared while the
+			// cooldown lasts longer: read the host's latest successful scan.)
+			if lo, la, lb, ok := s.convoScans.lastSince(sess, fullCmd, minAfter); ok {
+				out, at, looked, err = lo, la, lb, nil
+			}
+		}
 		if fullInFlight {
 			now = s.locateNow()
 		}
