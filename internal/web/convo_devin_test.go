@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1198,27 +1199,37 @@ except OSError:
 		c := exec.Command("python3", "-c", ptySpawnPy, pidFile, devinBin)
 		c.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin", "DV_SESSION=" + session, "HERDR_PANE_ID=" + pane, "HERDR_SOCKET_PATH=/s"}
 		c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		var spawnErr bytes.Buffer
+		c.Stdout, c.Stderr = &spawnErr, &spawnErr
 		if err := c.Start(); err != nil {
 			t.Fatal(err)
 		}
+		exited := make(chan error, 1)
+		go func() { exited <- c.Wait() }()
 		var pid int
-		deadline := time.Now().Add(5 * time.Second)
-		for {
+		// (Generous: a loaded CI runner can take seconds to start python3 and fork the PTY.)
+		deadline := time.Now().Add(20 * time.Second)
+		for pid == 0 {
 			if b, err := os.ReadFile(pidFile); err == nil && len(b) > 0 {
 				if n, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && n > 0 {
 					pid = n
 					break
 				}
 			}
+			select {
+			case err := <-exited:
+				t.Fatalf("pty spawner exited before writing the devin pid: %v; output: %q", err, spawnErr.String())
+			default:
+			}
 			if time.Now().After(deadline) {
-				t.Fatal("devin pid not written in time")
+				t.Fatalf("devin pid not written in time; spawner output: %q", spawnErr.String())
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
 		t.Cleanup(func() {
 			syscall.Kill(-pid, syscall.SIGKILL)
 			syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
-			c.Wait()
+			<-exited
 		})
 		if session != "" {
 			for {
