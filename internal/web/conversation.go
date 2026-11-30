@@ -2193,9 +2193,12 @@ type convoState struct {
 	sidechain    bool      // true for Claude Code's subagents/agent-*.jsonl (sidechain rows); false for standalone CLI sessions
 	rewindTarget string    // active pending rewind target message ID overlaid for this state's gen
 	runningSig   string    // last Running() id signature observed (nudges cmdProber on change)
-	freshMetaAt  time.Time // cached default model/effort read from config for a fresh (no_log) session
-	freshMetaFor string
-	freshMeta    *convo.Meta
+	freshMetaAt           time.Time    // cached fresh (no_log) model/effort
+	freshMetaFor          string       // agent:pid:start:session cache key
+	freshMeta             *convo.Meta
+	freshMetaInvalidAfter atomic.Int64 // unix ns; invalidated immediately on Corral model/effort switch
+	freshMetaPID          atomic.Int64
+	freshMetaStart        atomic.Int64
 }
 
 // newParser: a parser for the log read, a subagent's own as such (its
@@ -4020,15 +4023,9 @@ func (s *Server) convoFreshDefaultMeta(ctx context.Context, sess *term.Session, 
 	default:
 		return nil
 	}
-	forKey := b.Agent + ":" + strconv.FormatInt(b.PID, 10) + ":" + strconv.FormatInt(b.Start, 10)
-	if st.freshMetaFor == forKey {
-		ttl := freshMetaRetryTTL
-		if st.freshMeta != nil && (st.freshMeta.ModelSource == "screen" || st.freshMeta.ModelSource == "cmdline") {
-			ttl = freshMetaConfirmedTTL
-		}
-		if time.Since(st.freshMetaAt) < ttl {
-			return st.freshMeta
-		}
+	began := time.Now()
+	if cached, ok := st.cachedFreshMeta(b, began); ok {
+		return cached
 	}
 	fctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
@@ -4036,7 +4033,7 @@ func (s *Server) convoFreshDefaultMeta(ctx context.Context, sess *term.Session, 
 	if out == nil {
 		out = s.readFreshProcModel(fctx, sess, b)
 	}
-	st.freshMetaFor, st.freshMetaAt, st.freshMeta = forKey, time.Now(), out
+	st.setFreshMeta(b, began, out)
 	return out
 }
 
@@ -5770,6 +5767,9 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		return
 	}
 	if what == "models" || what == "model" {
+		if what == "model" {
+			defer s.invalidateFreshMeta(sess, b.Pane, b.PID, b.Start)
+		}
 		release := turn
 		turn = func() {} // (convoModel gives it back, once its steps have ended on the host)
 		if front.agent == "opencode" {
@@ -5797,6 +5797,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		return
 	}
 	if what == "effort" {
+		defer s.invalidateFreshMeta(sess, b.Pane, b.PID, b.Start)
 		release := turn
 		turn = func() {} // (convoEffort gives it back, once its steps have ended on the host)
 		if front.agent == "opencode" {

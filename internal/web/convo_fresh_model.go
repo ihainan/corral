@@ -16,24 +16,39 @@ import (
 
 // Fresh-session (pre-first-message) model detection in priority order:
 //  1. Live screen ("screen"): Antigravity status bar, Claude Code startup
-//     banner, Codex bottom status line. Confirmed; never reads files.
+//     banner (structurally framed above an empty input box), Codex bottom
+//     status line (below an empty input box). Skipped whenever any unsent
+//     draft sits in the input box. Confirmed; never reads files.
 //  2. Process argv ("cmdline"): /proc/<pid>/cmdline --model / -m / -c model=...
-//     parsed on the host; only the model value (<= 200 chars) is returned.
+//     parsed on the host skipping known option values and stopping at "--";
+//     only a strictly whitelisted model ID (<= 64 chars) is returned.
 //  3. Process config ("config"): host-side python3 -I reads only the model
-//     field from the process's own config directory (/proc/<pid>/environ
-//     CLAUDE_CONFIG_DIR / CODEX_HOME resolved on-host, never returned) and
-//     Codex profile; speculative ("model (default)").
+//     field from the process's own config directory (using HOME,
+//     CLAUDE_CONFIG_DIR, CODEX_HOME from /proc/<pid>/environ on-host, never
+//     returned) and Codex profile; skipped for Claude when --settings or
+//     --setting-sources is passed; strictly whitelisted on both host & gateway.
 //  4. None found: nil Meta; frontend displays "Default model" with explanation.
 
 const (
-	freshModelMaxLen      = 200
-	freshMetaConfirmedTTL = 30 * time.Second
-	freshMetaRetryTTL     = 4 * time.Second
+	freshModelMaxLen = 64
+	freshMetaTTL     = 4 * time.Second
 )
 
 var (
-	claudeBannerVerRe  = regexp.MustCompile(`\bClaude Code v\d`)
-	codexScreenModelRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._:/ -]{0,119}$`)
+	freshProcModelRe = regexp.MustCompile(`^[A-Za-z0-9._:/\[\]-]{1,64}$`)
+	freshHasLetterRe = regexp.MustCompile(`[A-Za-z]`)
+	freshPureAlnumRe = regexp.MustCompile(`^[A-Za-z0-9]+$`)
+
+	freshSecretPrefixes = []string{
+		"sk-", "sk_", "ghp_", "github_pat_", "xox", "akia", "aiza", "eyj",
+	}
+
+	// Claude Code startup banner: both version line and model line sit inside
+	// the same mascot block-element frame (U+2580..U+259F) or box frame (╭/│).
+	claudeMascotVerRe  = regexp.MustCompile(`^[ \t]*[\x{2580}-\x{259F}][\x{2580}-\x{259F} \t]*[ \t]{2,}Claude Code v\d`)
+	claudeMascotLineRe = regexp.MustCompile(`^[ \t]*[\x{2580}-\x{259F}][\x{2580}-\x{259F} \t]*[ \t]{2,}(.+)$`)
+	claudeBoxVerRe     = regexp.MustCompile(`\bClaude Code v\d`)
+	codexScreenModelRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._:/ -]{0,63}$`)
 
 	freshEffortAllowed = map[string]bool{
 		"minimal": true,
@@ -67,20 +82,71 @@ var (
 	}
 )
 
-func sanitizeFreshModel(s string) string {
+// isValidProcModel enforces the P1 model ID whitelist on both cmdline and
+// config values:
+//   - only [A-Za-z0-9._:/\[\]-], length 1..64, at least one ASCII letter
+//   - rejects "://", "@", whitespace, common secret prefixes, and any
+//     [-_./:]-separated alphanumeric segment of length >= 24.
+func isValidProcModel(s string) bool {
+	if s == "" || len(s) > freshModelMaxLen {
+		return false
+	}
+	if !freshProcModelRe.MatchString(s) || !freshHasLetterRe.MatchString(s) {
+		return false
+	}
+	if strings.Contains(s, "://") || strings.ContainsRune(s, '@') {
+		return false
+	}
+	low := strings.ToLower(s)
+	for _, p := range freshSecretPrefixes {
+		if strings.HasPrefix(low, p) {
+			return false
+		}
+	}
+	for _, seg := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == '-' || r == '_' || r == '.' || r == '/' || r == ':'
+	}) {
+		if len(seg) >= 24 && freshPureAlnumRe.MatchString(seg) {
+			return false
+		}
+	}
+	return true
+}
+
+// isSafeScreenModel validates UI display names parsed from an agent's own
+// screen (allowing spaces and parentheses such as "Opus 5.5", "Gemini 4 Neon",
+// "Orchestrator (Neon)", "GPT-6.1 Terra") while still rejecting truncation,
+// secrets, URLs, emails, control characters, and values > 64 chars.
+func isSafeScreenModel(s string) bool {
 	s = strings.TrimSpace(s)
 	if s == "" || len(s) > freshModelMaxLen {
-		return ""
+		return false
 	}
 	if strings.HasSuffix(s, "…") || strings.HasSuffix(s, "...") {
-		return ""
+		return false
+	}
+	if strings.Contains(s, "://") || strings.ContainsRune(s, '@') || !freshHasLetterRe.MatchString(s) {
+		return false
 	}
 	for _, r := range s {
 		if r < 0x20 || r == 0x7f {
-			return ""
+			return false
 		}
 	}
-	return s
+	low := strings.ToLower(s)
+	for _, p := range freshSecretPrefixes {
+		if strings.HasPrefix(low, p) {
+			return false
+		}
+	}
+	for _, seg := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == '-' || r == '_' || r == '.' || r == '/' || r == ':' || r == ' ' || r == '(' || r == ')'
+	}) {
+		if len(seg) >= 24 && freshPureAlnumRe.MatchString(seg) {
+			return false
+		}
+	}
+	return true
 }
 
 func sanitizeFreshEffort(s string) string {
@@ -91,78 +157,163 @@ func sanitizeFreshEffort(s string) string {
 	return ""
 }
 
-// agyScreenModelEffort wraps agyStatusModelEffort with truncation/length guards
-// so partial status lines never surface as a confirmed model.
+// agyScreenModelEffort reads Antigravity's status bar only when its input box
+// is idle and holds no unsent draft, with truncation/whitelist guards.
 func agyScreenModelEffort(screen string) (model, effort string) {
-	m, eff := agyStatusModelEffort(screen)
-	m = sanitizeFreshModel(m)
-	if m == "" {
+	plain := sgr.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(screen), "")
+	if agyIdleInput(plain) != nil {
+		return "", ""
+	}
+	m, eff := agyStatusModelEffort(plain)
+	m = strings.TrimSpace(m)
+	if !isSafeScreenModel(m) {
 		return "", ""
 	}
 	return m, sanitizeFreshEffort(eff)
 }
 
-func trimClaudeBannerPrefix(line string) string {
-	// Strip leading whitespace, Unicode Block Elements (U+2580..U+259F used by
-	// Claude Code's mascot), and optional box-drawing borders.
-	s := strings.TrimLeftFunc(line, func(r rune) bool {
-		return unicode.IsSpace(r) || (r >= 0x2580 && r <= 0x259F) || r == '│' || r == '┃'
-	})
-	return strings.TrimRightFunc(s, func(r rune) bool {
-		return unicode.IsSpace(r) || r == '│' || r == '┃'
+// claudeInputTopLine returns the line index of the top horizontal rule of
+// Claude Code's input box (matching idleInput's exact box detection).
+func claudeInputTopLine(lines []string) int {
+	for i := len(lines) - 2; i >= 1; i-- {
+		t := strings.TrimSpace(lines[i])
+		if !strings.HasPrefix(t, "❯") || !boxTop(lines[i-1]) {
+			continue
+		}
+		top := strings.TrimRight(lines[i-1], " \r")
+		for j := i + 1; j < len(lines) && j <= i+inputLinesMost; j++ {
+			if boxFoot(top, strings.TrimRight(lines[j], " \r")) {
+				return i - 1
+			}
+		}
+	}
+	return -1
+}
+
+func extractClaudeBannerModel(rest string) string {
+	rest = strings.TrimSpace(rest)
+	dot := strings.IndexRune(rest, '·')
+	if dot <= 0 {
+		return ""
+	}
+	cand := strings.TrimSpace(rest[:dot])
+	if !isSafeScreenModel(cand) {
+		return ""
+	}
+	low := strings.ToLower(cand)
+	if strings.HasPrefix(low, "new sessions:") {
+		return ""
+	}
+	if strings.HasPrefix(cand, "/") || strings.HasPrefix(cand, "~/") || strings.HasPrefix(cand, "./") {
+		return ""
+	}
+	first := cand[0]
+	if !((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')) {
+		return ""
+	}
+	return cand
+}
+
+func isClaudeBoxBorderLine(line string) (inner string, kind rune, ok bool) {
+	t := strings.TrimSpace(line)
+	if t == "" {
+		return "", 0, false
+	}
+	runes := []rune(t)
+	if len(runes) < 2 {
+		return "", 0, false
+	}
+	first, last := runes[0], runes[len(runes)-1]
+	switch {
+	case first == '╭' && last == '╮':
+		return strings.TrimSpace(string(runes[1 : len(runes)-1])), '╭', true
+	case (first == '│' && last == '│') || (first == '┃' && last == '┃'):
+		return strings.TrimSpace(string(runes[1 : len(runes)-1])), '│', true
+	case first == '╰' && last == '╯':
+		return "", '╰', true
+	default:
+		return "", 0, false
+	}
+}
+
+func stripClaudeMascotPrefix(s string) string {
+	return strings.TrimLeftFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || (r >= 0x2580 && r <= 0x259F)
 	})
 }
 
 // claudeScreenModel extracts only the model name from Claude Code's startup
-// banner (the line immediately following "Claude Code vX.Y.Z", formatted as
-// "<Model> · <Plan/Billing>"). Billing/org/email/path segments are never returned.
+// banner strictly above an idle, draft-free input box. Version line and model
+// line must sit inside the same startup banner frame (mascot block-element
+// frame or box frame); unframed text or drafts are never matched.
 func claudeScreenModel(screen string) string {
 	plain := sgr.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(screen), "")
+	if idleInput(plain) != nil {
+		return ""
+	}
 	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
-	for i := 0; i+1 < len(lines); i++ {
-		if !claudeBannerVerRe.MatchString(lines[i]) {
+	boxTopIdx := claudeInputTopLine(lines)
+	if boxTopIdx <= 0 {
+		return ""
+	}
+	for i := 0; i < boxTopIdx; i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		// Stop before any user prompt history above the input box so pasted
+		// message content can never spoof the startup banner.
+		if strings.HasPrefix(trimmed, "❯") {
+			break
+		}
+		// Pattern A: mascot block-element banner (both version and model line
+		// share the mascot column).
+		if i+1 < boxTopIdx && claudeMascotVerRe.MatchString(lines[i]) {
+			if m := claudeMascotLineRe.FindStringSubmatch(lines[i+1]); m != nil {
+				if model := extractClaudeBannerModel(m[1]); model != "" {
+					return model
+				}
+			}
 			continue
 		}
-		rest := trimClaudeBannerPrefix(lines[i+1])
-		dot := strings.IndexRune(rest, '·')
-		if dot <= 0 {
-			continue
+		// Pattern B: box-framed banner (╭─...─╮ / │ ... │ / ╰─...─╯) with both
+		// version and model line inside the same box.
+		if inner, kind, ok := isClaudeBoxBorderLine(lines[i]); ok && (kind == '╭' || kind == '│') && claudeBoxVerRe.MatchString(inner) {
+			for j := i + 1; j < boxTopIdx; j++ {
+				jInner, jKind, jOK := isClaudeBoxBorderLine(lines[j])
+				if !jOK || jKind == '╰' {
+					break
+				}
+				if jKind != '│' {
+					continue
+				}
+				if model := extractClaudeBannerModel(stripClaudeMascotPrefix(jInner)); model != "" {
+					return model
+				}
+			}
 		}
-		cand := sanitizeFreshModel(rest[:dot])
-		if cand == "" {
-			continue
-		}
-		low := strings.ToLower(cand)
-		if strings.HasPrefix(low, "new sessions:") {
-			continue
-		}
-		if strings.HasPrefix(cand, "/") || strings.HasPrefix(cand, "~/") || strings.HasPrefix(cand, "./") {
-			continue
-		}
-		if strings.ContainsRune(cand, '@') {
-			continue
-		}
-		first := cand[0]
-		if !((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')) {
-			continue
-		}
-		return cand
 	}
 	return ""
 }
 
 // codexScreenModelEffort extracts the model display name and optional reasoning
-// effort from Codex's bottom status line under its input prompt, matching the
-// observed Codex CLI captures in internal/web/testdata/codex-shapes/ and
-// internal/web/testdata/codex/modelset.txt (e.g. "GPT-6.1-Sol high · ~/proj",
-// "GPT-6.1-Sol high Fast · ~/proj · Fast · Context 100% left",
-// "GPT-6.1-Sol · 0.167.2 · Ready"). Paths, versions, thread IDs, and hints are
-// never returned.
+// effort from Codex's bottom status line ONLY when its input box is idle with
+// no unsent draft and its empty-input hints line is present in the footer.
 func codexScreenModelEffort(screen string) (model, effort string) {
 	plain := sgr.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(screen), "")
+	if codexIdleInput(plain) != nil {
+		return "", ""
+	}
 	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
 	_, foot, footed, ok := codexInputSpan(lines)
 	if !ok || !footed || foot >= len(lines) {
+		return "", ""
+	}
+	hasHints := false
+	for _, raw := range lines[foot:] {
+		if codexEmptyHints.MatchString(strings.TrimSpace(raw)) {
+			hasHints = true
+			break
+		}
+	}
+	if !hasHints {
 		return "", ""
 	}
 	for _, raw := range lines[foot:] {
@@ -207,8 +358,8 @@ func codexScreenModelEffort(screen string) (model, effort string) {
 				words = words[:len(words)-1]
 			}
 		}
-		cand := sanitizeFreshModel(strings.Join(words, " "))
-		if cand == "" || !codexScreenModelRe.MatchString(cand) || convoUUID.MatchString(cand) {
+		cand := strings.TrimSpace(strings.Join(words, " "))
+		if !isSafeScreenModel(cand) || !codexScreenModelRe.MatchString(cand) || convoUUID.MatchString(cand) {
 			return "", ""
 		}
 		if codexNonModelWords[strings.ToLower(cand)] || codexNonModelWords[strings.ToLower(words[0])] {
@@ -233,19 +384,36 @@ func agyEffortFromModelID(model string) string {
 
 // freshProcModelScript runs on the host under `python3 -I` (isolated mode).
 // It inspects ONLY the bound process's /proc/<pid>/cmdline (Source 2) and, if
-// no CLI flag sets the model, reads ONLY the configured model field from that
-// process's config file using CLAUDE_CONFIG_DIR / CODEX_HOME from
-// /proc/<pid>/environ (Source 3). Environment variables, secrets, and raw
-// config contents are never printed — stdout is at most one short line:
+// no CLI flag sets the model (and Claude did not pass --settings or
+// --setting-sources), reads ONLY the configured model field from that
+// process's config file using HOME / CLAUDE_CONFIG_DIR / CODEX_HOME from
+// /proc/<pid>/environ (Source 3). Environment variables, secrets, rejected
+// values, and raw config contents are never printed — stdout is at most one
+// short line:
 //
 //	<source>\t<model>[\t<effort>]\n
 //
-// where <source> is "cmdline" or "config" and <model> is <= 200 chars.
+// where <source> is "cmdline" or "config" and <model> passes the strict
+// 1..64-char whitelist.
 const freshProcModelScript = `import json, os, re, sys
-` + ocCfgModelPy + `
-EFFORTS = {'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'}
 
-def clean(s):
+EFFORTS = {'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'}
+MODEL_RE = re.compile(r'^[A-Za-z0-9._:/\[\]-]{1,64}$')
+HAS_LETTER_RE = re.compile(r'[A-Za-z]')
+PURE_ALNUM_RE = re.compile(r'^[A-Za-z0-9]+$')
+SECRET_PREFIXES = ('sk-', 'sk_', 'ghp_', 'github_pat_', 'xox', 'akia', 'aiza', 'eyj')
+
+CLAUDE_VALUE_FLAGS = {
+    '--system-prompt', '--append-system-prompt', '--settings', '--setting-sources',
+    '--mcp-config', '--add-dir', '--allowedTools', '--disallowedTools',
+    '--permission-mode', '--resume', '-r', '--session-id',
+    '--output-format', '--input-format',
+}
+CODEX_VALUE_FLAGS = {
+    '-C', '--cd', '-s', '--sandbox', '-a', '--ask-for-approval', '-i', '--image',
+}
+
+def clean_small(s):
     if not isinstance(s, str):
         return ''
     s = s.strip()
@@ -254,6 +422,25 @@ def clean(s):
     for ch in s:
         o = ord(ch)
         if o < 32 or o == 127:
+            return ''
+    return s
+
+def valid_model(s):
+    if not isinstance(s, str):
+        return ''
+    s = s.strip()
+    if not s or len(s) > 64:
+        return ''
+    if not MODEL_RE.match(s) or not HAS_LETTER_RE.search(s):
+        return ''
+    if '://' in s or '@' in s:
+        return ''
+    low = s.lower()
+    for p in SECRET_PREFIXES:
+        if low.startswith(p):
+            return ''
+    for seg in re.split(r'[-_./:]', s):
+        if len(seg) >= 24 and PURE_ALNUM_RE.match(seg):
             return ''
     return s
 
@@ -279,10 +466,31 @@ def proc_matches(pid, want_start):
     except Exception:
         return False
 
+def parse_codex_kv(kv, model, effort, profile, saw_model):
+    if '=' not in kv:
+        return model, effort, profile, saw_model
+    k, v = kv.split('=', 1)
+    k = k.strip()
+    raw_v = unquote(v)
+    if k == 'model':
+        saw_model = True
+        model = valid_model(raw_v)
+    elif k == 'model_reasoning_effort':
+        ev = clean_small(raw_v).lower()
+        if ev in EFFORTS:
+            effort = ev
+    elif k == 'profile':
+        pv = clean_small(raw_v)
+        if pv:
+            profile = pv
+    return model, effort, profile, saw_model
+
 def parse_cmdline(argv, agent):
     model = ''
     effort = ''
     profile = ''
+    saw_model = False
+    skip_config = False
     i = 1
     n = len(argv)
     while i < n:
@@ -290,59 +498,65 @@ def parse_cmdline(argv, agent):
         if a == '--':
             break
         if a in ('--model', '-m'):
-            if i + 1 < n and not argv[i + 1].startswith('-'):
-                v = clean(argv[i + 1])
-                if v:
-                    model = v
+            saw_model = True
+            if i + 1 < n:
+                model = valid_model(argv[i + 1])
                 i += 2
                 continue
-        elif a.startswith('--model='):
-            v = clean(a[8:])
-            if v:
-                model = v
-        elif a.startswith('-m='):
-            v = clean(a[3:])
-            if v:
-                model = v
-        elif a in ('-c', '--config') and i + 1 < n:
-            kv = argv[i + 1]
-            if '=' in kv:
-                k, v = kv.split('=', 1)
-                k = k.strip()
-                v = clean(unquote(v))
-                if k == 'model' and v:
-                    model = v
-                elif agent == 'codex' and k == 'model_reasoning_effort' and v.lower() in EFFORTS:
-                    effort = v.lower()
-                elif agent == 'codex' and k == 'profile' and v:
-                    profile = v
-            i += 2
+            model = ''
+            i += 1
             continue
-        elif a.startswith('-c=') or a.startswith('--config='):
-            kv = a.split('=', 1)[1]
-            if '=' in kv:
-                k, v = kv.split('=', 1)
-                k = k.strip()
-                v = clean(unquote(v))
-                if k == 'model' and v:
-                    model = v
-                elif agent == 'codex' and k == 'model_reasoning_effort' and v.lower() in EFFORTS:
-                    effort = v.lower()
-                elif agent == 'codex' and k == 'profile' and v:
-                    profile = v
-        elif agent == 'codex' and a in ('-p', '--profile'):
-            if i + 1 < n and not argv[i + 1].startswith('-'):
-                v = clean(argv[i + 1])
-                if v:
-                    profile = v
+        if a.startswith('--model='):
+            saw_model = True
+            model = valid_model(a[8:])
+            i += 1
+            continue
+        if a.startswith('-m='):
+            saw_model = True
+            model = valid_model(a[3:])
+            i += 1
+            continue
+        if agent == 'claude':
+            if a in ('--settings', '--setting-sources'):
+                skip_config = True
                 i += 2
                 continue
-        elif agent == 'codex' and (a.startswith('--profile=') or a.startswith('-p=')):
-            v = clean(a.split('=', 1)[1])
-            if v:
-                profile = v
+            if a.startswith('--settings=') or a.startswith('--setting-sources='):
+                skip_config = True
+                i += 1
+                continue
+            if a in CLAUDE_VALUE_FLAGS:
+                i += 2
+                continue
+        elif agent == 'codex':
+            if a in ('-c', '--config'):
+                if i + 1 < n:
+                    model, effort, profile, saw_model = parse_codex_kv(argv[i + 1], model, effort, profile, saw_model)
+                i += 2
+                continue
+            if a.startswith('-c=') or a.startswith('--config='):
+                kv = a.split('=', 1)[1]
+                model, effort, profile, saw_model = parse_codex_kv(kv, model, effort, profile, saw_model)
+                i += 1
+                continue
+            if a in ('-p', '--profile'):
+                if i + 1 < n:
+                    pv = clean_small(argv[i + 1])
+                    if pv:
+                        profile = pv
+                i += 2
+                continue
+            if a.startswith('--profile=') or a.startswith('-p='):
+                pv = clean_small(a.split('=', 1)[1])
+                if pv:
+                    profile = pv
+                i += 1
+                continue
+            if a in CODEX_VALUE_FLAGS:
+                i += 2
+                continue
         i += 1
-    return model, effort, profile
+    return model, effort, profile, saw_model, skip_config
 
 def read_cmdline(pid):
     try:
@@ -357,26 +571,35 @@ def read_cmdline(pid):
         parts = parts[:-1]
     return [p.decode('utf-8', 'replace') for p in parts]
 
-def proc_env_dir(pid, key, default_dir):
+def read_proc_env_vars(pid, keys):
+    out = {}
+    if pid <= 0:
+        return out
+    try:
+        with open(f'/proc/{pid}/environ', 'rb') as f:
+            raw = f.read(262144)
+    except Exception:
+        return out
+    wanted = {k.encode('ascii') + b'=': k for k in keys}
+    for item in raw.split(b'\x00'):
+        for prefix, k in wanted.items():
+            if k not in out and item.startswith(prefix):
+                val = item[len(prefix):].decode('utf-8', 'replace')
+                if val and '\n' not in val and '\r' not in val and '\x00' not in val:
+                    out[k] = val
+                break
+    return out
+
+def resolve_proc_dir(pid, raw_val, default_dir):
+    if not raw_val:
+        return default_dir
+    if os.path.isabs(raw_val):
+        return raw_val
     if pid > 0:
         try:
-            with open(f'/proc/{pid}/environ', 'rb') as f:
-                raw = f.read(262144)
-            prefix = key.encode('ascii') + b'='
-            for item in raw.split(b'\x00'):
-                if item.startswith(prefix):
-                    val = item[len(prefix):].decode('utf-8', 'replace')
-                    if not val or '\n' in val or '\r' in val or '\x00' in val:
-                        return default_dir
-                    if os.path.isabs(val):
-                        return val
-                    try:
-                        pcwd = os.readlink(f'/proc/{pid}/cwd')
-                        if os.path.isabs(pcwd):
-                            return os.path.join(pcwd, val)
-                    except Exception:
-                        pass
-                    return default_dir
+            pcwd = os.readlink(f'/proc/{pid}/cwd')
+            if os.path.isabs(pcwd):
+                return os.path.join(pcwd, raw_val)
         except Exception:
             pass
     return default_dir
@@ -474,12 +697,43 @@ def read_json_model(path):
         return ''
     if not isinstance(d, dict):
         return ''
-    m = clean(d.get('model'))
+    m = valid_model(d.get('model'))
     if not m or m.lower() == 'default':
         return ''
     return m
 
+def read_opencode_cfg_model(cwd, proc_home):
+    paths = []
+    if isinstance(cwd, str) and cwd:
+        paths += [os.path.join(cwd, 'opencode.json'), os.path.join(cwd, 'opencode.jsonc')]
+    xdg = os.environ.get('XDG_CONFIG_HOME') or os.path.join(proc_home, '.config')
+    for n in ('opencode.json', 'opencode.jsonc', 'config.json'):
+        paths.append(os.path.join(xdg, 'opencode', n))
+    for p in paths:
+        try:
+            with open(p, 'r', encoding='utf-8') as f:
+                raw = f.read(65536)
+        except Exception:
+            continue
+        raw = re.sub(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/', lambda m: m.group(0) if m.group(0).startswith('"') else '', raw)
+        raw = re.sub(r',(\s*[}\]])', r'\1', raw)
+        try:
+            d = json.loads(raw)
+        except Exception:
+            continue
+        if isinstance(d, dict):
+            m = valid_model(d.get('model'))
+            if m and '/' in m:
+                return m
+            ag = d.get('agent')
+            if isinstance(ag, dict) and isinstance(ag.get('build'), dict):
+                bm = valid_model(ag['build'].get('model'))
+                if bm and '/' in bm:
+                    return bm
+    return ''
+
 def emit(src, model, effort=''):
+    model = valid_model(model)
     if not model:
         return
     if effort and effort.lower() in EFFORTS:
@@ -496,18 +750,26 @@ def main():
     if pid > 0 and not proc_matches(pid, start):
         return
 
-    cmd_model, cmd_effort, cmd_profile = ('', '', '')
+    cmd_model, cmd_effort, cmd_profile, saw_model, skip_config = ('', '', '', False, False)
     if pid > 0:
         argv = read_cmdline(pid)
         if argv:
-            cmd_model, cmd_effort, cmd_profile = parse_cmdline(argv, agent)
-            if cmd_model:
-                if agent != 'opencode' or '/' in cmd_model:
+            cmd_model, cmd_effort, cmd_profile, saw_model, skip_config = parse_cmdline(argv, agent)
+            if saw_model:
+                if cmd_model and (agent != 'opencode' or '/' in cmd_model):
                     emit('cmdline', cmd_model, cmd_effort)
-                    return
+                return
+
+    if agent == 'claude' and skip_config:
+        return
+
+    penv = read_proc_env_vars(pid, ('HOME', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME'))
+    proc_home = penv.get('HOME', '')
+    if not proc_home or not os.path.isabs(proc_home):
+        proc_home = os.path.expanduser('~')
 
     if agent == 'claude':
-        cfg_dir = proc_env_dir(pid, 'CLAUDE_CONFIG_DIR', os.path.expanduser('~/.claude'))
+        cfg_dir = resolve_proc_dir(pid, penv.get('CLAUDE_CONFIG_DIR', ''), os.path.join(proc_home, '.claude'))
         paths = []
         if cwd:
             paths += [os.path.join(cwd, '.claude', 'settings.local.json'), os.path.join(cwd, '.claude', 'settings.json')]
@@ -518,27 +780,27 @@ def main():
                 emit('config', m)
                 return
     elif agent == 'codex':
-        codex_home = proc_env_dir(pid, 'CODEX_HOME', os.path.expanduser('~/.codex'))
+        codex_home = resolve_proc_dir(pid, penv.get('CODEX_HOME', ''), os.path.join(proc_home, '.codex'))
         data = parse_codex_toml(os.path.join(codex_home, 'config.toml'))
         if isinstance(data, dict):
-            prof = cmd_profile or clean(data.get('profile'))
+            prof = cmd_profile or clean_small(data.get('profile'))
             psec = None
             profs = data.get('profiles')
             if prof and isinstance(profs, dict) and isinstance(profs.get(prof), dict):
                 psec = profs[prof]
-            m = (clean(psec.get('model')) if psec else '') or clean(data.get('model'))
-            e = cmd_effort or (clean(psec.get('model_reasoning_effort')) if psec else '') or clean(data.get('model_reasoning_effort'))
+            m = (valid_model(psec.get('model')) if psec else '') or valid_model(data.get('model'))
+            e = cmd_effort or (clean_small(psec.get('model_reasoning_effort')) if psec else '') or clean_small(data.get('model_reasoning_effort'))
             if m:
                 emit('config', m, e)
                 return
     elif agent == 'agy':
-        m = read_json_model(os.path.expanduser('~/.gemini/antigravity-cli/settings.json'))
+        m = read_json_model(os.path.join(proc_home, '.gemini', 'antigravity-cli', 'settings.json'))
         if m:
             emit('config', m)
             return
     elif agent == 'opencode':
-        m = clean(cfg_model(cwd))
-        if m and '/' in m:
+        m = read_opencode_cfg_model(cwd, proc_home)
+        if m:
             emit('config', m)
             return
 
@@ -546,9 +808,10 @@ main()
 `
 
 // freshProcModelCommand builds a fixed read-only host command that uses
-// python3 -I to read /proc/<pid>/cmdline and, if needed, only the model field
-// of the process's config file (resolving CLAUDE_CONFIG_DIR / CODEX_HOME on the
-// host without ever returning env vars or config contents).
+// python3 -I to read /proc/<pid>/cmdline and, if needed, only the whitelisted
+// model field of the process's config file (resolving HOME / CLAUDE_CONFIG_DIR
+// / CODEX_HOME from /proc/<pid>/environ on the host without ever returning env
+// vars or config contents).
 func freshProcModelCommand(agent string, pid, start int64, cwd string) string {
 	switch agent {
 	case "claude", "codex", "agy", "opencode":
@@ -580,8 +843,8 @@ func parseFreshProcModelOutput(agent string, raw []byte) *convo.Meta {
 	if src != "cmdline" && src != "config" {
 		return nil
 	}
-	model := sanitizeFreshModel(parts[1])
-	if model == "" {
+	model := strings.TrimSpace(parts[1])
+	if !isValidProcModel(model) {
 		return nil
 	}
 	if agent == "opencode" {
@@ -603,6 +866,80 @@ func parseFreshProcModelOutput(agent string, raw []byte) *convo.Meta {
 		ModelSource: src,
 		Effort:      effort,
 	}
+}
+
+func freshMetaKey(b *convoBind) string {
+	if b == nil {
+		return ""
+	}
+	return b.Agent + ":" + strconv.FormatInt(b.PID, 10) + ":" + strconv.FormatInt(b.Start, 10) + ":" + b.Session
+}
+
+func (st *convoState) cachedFreshMeta(b *convoBind, now time.Time) (*convo.Meta, bool) {
+	if st == nil || b == nil {
+		return nil, false
+	}
+	if st.freshMetaFor == "" || st.freshMetaFor != freshMetaKey(b) {
+		return nil, false
+	}
+	if st.freshMetaAt.IsZero() || now.Sub(st.freshMetaAt) >= freshMetaTTL {
+		return nil, false
+	}
+	if st.freshMetaAt.UnixNano() <= st.freshMetaInvalidAfter.Load() {
+		return nil, false
+	}
+	return st.freshMeta, true
+}
+
+func (st *convoState) setFreshMeta(b *convoBind, began time.Time, out *convo.Meta) {
+	if st == nil || b == nil {
+		return
+	}
+	st.freshMetaFor = freshMetaKey(b)
+	st.freshMetaAt = began
+	st.freshMeta = out
+	st.freshMetaPID.Store(b.PID)
+	st.freshMetaStart.Store(b.Start)
+}
+
+func (st *convoState) invalidateFreshMetaAt(nowNano int64) {
+	for {
+		was := st.freshMetaInvalidAfter.Load()
+		if was >= nowNano || st.freshMetaInvalidAfter.CompareAndSwap(was, nowNano) {
+			break
+		}
+	}
+}
+
+func (c *convoStates) invalidateFreshMeta(sessID, pane string, pid, start int64) {
+	if c == nil {
+		return
+	}
+	now := time.Now().UnixNano()
+	exact := sessID + "\x00" + pane
+	tmuxKey := sessID + "\x00"
+	c.mu.Lock()
+	var targets []*convoState
+	for k, st := range c.m {
+		if k == exact || k == tmuxKey || (pid > 0 && st.freshMetaPID.Load() == pid && st.freshMetaStart.Load() == start) {
+			targets = append(targets, st)
+		}
+	}
+	c.mu.Unlock()
+	for _, st := range targets {
+		st.invalidateFreshMetaAt(now)
+	}
+}
+
+func (s *Server) invalidateFreshMeta(sess *term.Session, pane string, pid, start int64) {
+	if s == nil || sess == nil {
+		return
+	}
+	p := ""
+	if sess.Persistence == "herdr" {
+		p = pane
+	}
+	s.convos.invalidateFreshMeta(sess.ID, p, pid, start)
 }
 
 func (s *Server) readFreshAgentScreen(ctx context.Context, sess *term.Session, b *convoBind) (string, bool) {

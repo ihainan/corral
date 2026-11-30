@@ -21,6 +21,8 @@ func TestClaudeScreenModel(t *testing.T) {
 		return string(b)
 	}
 
+	emptyInput := "\n" + strings.Repeat("─", 80) + "\n❯ \n" + strings.Repeat("─", 80) + "\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+
 	cases := []struct {
 		name   string
 		screen string
@@ -32,14 +34,19 @@ func TestClaudeScreenModel(t *testing.T) {
 			want:   "Opus 5.5",
 		},
 		{
-			name:   "fixture model-picker-effort-120",
-			screen: readFixture("model-picker-effort-120.txt"),
+			name:   "fixture realCCScreenPostClear",
+			screen: realCCScreenPostClear,
 			want:   "Opus 5.5",
 		},
 		{
-			name:   "fixture permission-dialog",
+			name:   "fixture model-picker-effort-120 open dialog skipped",
+			screen: readFixture("model-picker-effort-120.txt"),
+			want:   "",
+		},
+		{
+			name:   "fixture permission-dialog open dialog skipped",
 			screen: readFixture("view/permission-dialog.txt"),
-			want:   "Opus 5.5",
+			want:   "",
 		},
 		{
 			name:   "fixture sessions-view ignored",
@@ -55,34 +62,41 @@ func TestClaudeScreenModel(t *testing.T) {
 			name: "ansi startup banner strips email and org",
 			screen: "\x1b[38;5;209m ▐▛███▛█\x1b[0m   Claude Code v2.1.330\n" +
 				"\x1b[38;5;209m▝▜██████▀\x1b[0m  Opus 5.5 · Claude Max · alice@example.com · Acme Org\n" +
-				" ▝▝   ▝▝   ~/secret/project\n",
+				" ▝▝   ▝▝   ~/secret/project\n" + emptyInput,
+			want: "Opus 5.5",
+		},
+		{
+			name: "boxed startup banner above empty input",
+			screen: "╭─── Claude Code v2.1.330 ───╮\n" +
+				"│ Opus 5.5 · Claude Max      │\n" +
+				"╰────────────────────────────╯\n" + emptyInput,
 			want: "Opus 5.5",
 		},
 		{
 			name: "narrow billing truncated after middle dot keeps intact model",
 			screen: " ▐▛███▛█   Claude Code v2.1.330\n" +
 				"▝▜██████▀  Sonnet 5.5 · Claude…\n" +
-				" ▝▝   ▝▝   ~/proj\n",
+				" ▝▝   ▝▝   ~/proj\n" + emptyInput,
 			want: "Sonnet 5.5",
 		},
 		{
 			name: "truncated model without middle dot rejected",
 			screen: " ▐▛███▛█   Claude Code v2.1.330\n" +
 				"▝▜██████▀  Opus 5.…\n" +
-				" ▝▝   ▝▝   ~/proj\n",
+				" ▝▝   ▝▝   ~/proj\n" + emptyInput,
 			want: "",
 		},
 		{
 			name: "truncated model before middle dot rejected",
 			screen: " ▐▛███▛█   Claude Code v2.1.330\n" +
 				"▝▜██████▀  Opus 5.… · Claude Max\n" +
-				" ▝▝   ▝▝   ~/proj\n",
+				" ▝▝   ▝▝   ~/proj\n" + emptyInput,
 			want: "",
 		},
 		{
 			name: "no model line after version rejected",
 			screen: " ▐▛███▛█   Claude Code v2.1.330\n" +
-				" ▝▝   ▝▝   ~/proj\n",
+				" ▝▝   ▝▝   ~/proj\n" + emptyInput,
 			want: "",
 		},
 		{
