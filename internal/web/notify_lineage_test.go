@@ -24,7 +24,6 @@ func withNotifyTestTiming(t *testing.T, screenFn func(*term.Session, string) (st
 	origScreen := waitScreenDelay
 	origConfirm := waitConfirmDelays
 	origSub := subagentNotifyDelay
-	origSubCheck := subagentCheckInterval
 	origLineage := lineageConfirmWait
 	origScreenHook := waitScreenHook
 	origSendHook := sendAlertHook
@@ -32,7 +31,6 @@ func withNotifyTestTiming(t *testing.T, screenFn func(*term.Session, string) (st
 	waitScreenDelay = 15 * time.Millisecond
 	waitConfirmDelays = []time.Duration{25 * time.Millisecond, 25 * time.Millisecond}
 	subagentNotifyDelay = 70 * time.Millisecond
-	subagentCheckInterval = 15 * time.Millisecond
 	lineageConfirmWait = 80 * time.Millisecond
 	waitScreenHook = screenFn
 
@@ -51,7 +49,6 @@ func withNotifyTestTiming(t *testing.T, screenFn func(*term.Session, string) (st
 		waitScreenDelay = origScreen
 		waitConfirmDelays = origConfirm
 		subagentNotifyDelay = origSub
-		subagentCheckInterval = origSubCheck
 		lineageConfirmWait = origLineage
 		waitScreenHook = origScreenHook
 		sendAlertHook = origSendHook
@@ -481,45 +478,146 @@ func TestClaudePendingLogAsk(t *testing.T) {
 	}
 }
 
-// 8. Fix #1: A truncated 200-char command ending with "&& rm -rf x" MUST NOT
-// attach approve/reject action buttons; tapping opens the conversation page.
+// 8. Redesign A: Approve/reject buttons are attached ONLY when the final
+// displayed command/question matches the raw screen text verbatim (unmasked &
+// unclipped). Covers the review counterexample (echo + 200 alnum + && rm -rf build),
+// a short command with password=..., and a normal short command.
 func TestTruncatedCommandHasNoApproveButtons(t *testing.T) {
-	longCmd := "echo " + strings.Repeat("a", 185) + " && rm -rf x"
-	scr := strings.Join([]string{
-		"╭──────────────────────────────────────╮",
-		"│ Bash command                         │",
-		"│   " + longCmd + " │",
-		"│ Do you want to proceed?              │",
-		"│ ❯ 1. Yes                             │",
-		"│   2. No                              │",
-		"╰──────────────────────────────────────╯",
-		"Esc to cancel",
-	}, "\n")
+	makeScr := func(cmd string) string {
+		return strings.Join([]string{
+			"╭──────────────────────────────────────╮",
+			"│ Bash command                         │",
+			"│   " + cmd + " │",
+			"│ Do you want to proceed?              │",
+			"│ ❯ 1. Yes                             │",
+			"│   2. No                              │",
+			"╰──────────────────────────────────────╯",
+			"Esc to cancel",
+		}, "\n")
+	}
+	var curScr string
+	var scrMu sync.Mutex
+	setScr := func(s string) {
+		scrMu.Lock()
+		curScr = s
+		scrMu.Unlock()
+	}
 	notes, mu := withNotifyTestTiming(t, func(_ *term.Session, _ string) (string, string, bool) {
-		return scr, "dig-long", true
+		scrMu.Lock()
+		defer scrMu.Unlock()
+		return curScr, "dig-cmd", true
 	})
 	sessID := "1234abcd5678ef00"
 	pane := herdr.Pane{ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusBlocked, Label: "发布脚本"}
 	snap := &herdr.Snapshot{Workspaces: []herdr.Workspace{{ID: "w1", Label: "Proj"}}, Panes: []herdr.Pane{pane}}
 	s, sess, host := newTestNotifyServer(sessID, snap, nil)
 
+	// Case 1: Review counterexample (echo + 200 alternating alnum + && rm -rf build) -> NO buttons.
+	alnum200 := strings.Repeat("a1b2c3d4e5", 20)
+	setScr(makeScr("echo " + alnum200 + " && rm -rf build"))
 	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusBlocked})
 	got := waitForNotes(t, notes, mu, 1, 300*time.Millisecond)
 	if len(got) != 1 {
-		t.Fatalf("expected 1 alert, got %d", len(got))
+		t.Fatalf("case 1: expected 1 alert, got %d", len(got))
 	}
-	n := got[0]
-	if len(n.Actions) != 0 || n.Answer != "" {
-		t.Fatalf("truncated command MUST NOT carry action buttons: actions=%+v answer=%q", n.Actions, n.Answer)
+	if len(got[0].Actions) != 0 || got[0].Answer != "" {
+		t.Fatalf("200-alnum command MUST NOT carry buttons: actions=%+v answer=%q body=%q", got[0].Actions, got[0].Answer, got[0].Body)
 	}
-	if n.URL != agentAddress(sessID, "w1:p1") {
-		t.Fatalf("expected conversation URL %q, got %q", agentAddress(sessID, "w1:p1"), n.URL)
+	if got[0].URL != agentAddress(sessID, "w1:p1") {
+		t.Fatalf("expected conversation URL %q, got %q", agentAddress(sessID, "w1:p1"), got[0].URL)
+	}
+
+	// Case 2: Short command containing password=demo123 -> masked -> NO buttons.
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Proj", From: herdr.StatusBlocked, To: herdr.StatusWorking})
+	mu.Lock()
+	*notes = nil
+	mu.Unlock()
+	setScr(makeScr("curl -u admin password=demo123"))
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	got = waitForNotes(t, notes, mu, 1, 300*time.Millisecond)
+	if len(got) != 1 {
+		t.Fatalf("case 2: expected 1 alert, got %d", len(got))
+	}
+	if len(got[0].Actions) != 0 || got[0].Answer != "" {
+		t.Fatalf("secret-masked short command MUST NOT carry buttons: actions=%+v answer=%q body=%q", got[0].Actions, got[0].Answer, got[0].Body)
+	}
+	if strings.Contains(got[0].Body, "demo123") || !strings.Contains(got[0].Body, "password=…") {
+		t.Fatalf("expected masked password in body, got %q", got[0].Body)
+	}
+
+	// Case 3: Normal short command -> HAS buttons.
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Proj", From: herdr.StatusBlocked, To: herdr.StatusWorking})
+	mu.Lock()
+	*notes = nil
+	mu.Unlock()
+	setScr(makeScr("npm test"))
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	got = waitForNotes(t, notes, mu, 1, 300*time.Millisecond)
+	if len(got) != 1 {
+		t.Fatalf("case 3: expected 1 alert, got %d", len(got))
+	}
+	if len(got[0].Actions) != 2 || got[0].Answer == "" {
+		t.Fatalf("normal short command MUST carry buttons: actions=%+v answer=%q body=%q", got[0].Actions, got[0].Answer, got[0].Body)
 	}
 }
 
-// 9. Fix #2: Stale cached AskUserQuestion MUST NEVER merge with a live command
-// approval screen (nor an unrelated menu); matching AskUserQuestion DOES merge.
+// 9. Redesign B: Cached log questions are NEVER merged with live screen menus.
+// Live screen menus always use only the screen's question, menu, and digest;
+// when the screen has no menu, a pending log question is used as body text only
+// with NO buttons and NO digest.
 func TestStaleLogAskNotMergedWithLiveApproval(t *testing.T) {
+	var curScr string
+	var curDig string
+	var curOK bool
+	var scrMu sync.Mutex
+	setScr := func(scr, dig string, ok bool) {
+		scrMu.Lock()
+		curScr, curDig, curOK = scr, dig, ok
+		scrMu.Unlock()
+	}
+	notes, mu := withNotifyTestTiming(t, func(_ *term.Session, _ string) (string, string, bool) {
+		scrMu.Lock()
+		defer scrMu.Unlock()
+		return curScr, curDig, curOK
+	})
+	sessID := "2234abcd5678ef00"
+	pane := herdr.Pane{ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusBlocked, Label: "博客改版"}
+	snap := &herdr.Snapshot{Workspaces: []herdr.Workspace{{ID: "w1", Label: "ZGCAI-Blog"}}, Panes: []herdr.Pane{pane}}
+	s, sess, host := newTestNotifyServer(sessID, snap, nil)
+
+	// Cached log question: "部署到哪个环境" with Staging / Production.
+	p := convo.NewClaude()
+	p.Feed([]byte(`{"type":"assistant","uuid":"a1","message":{"role":"assistant","content":[{"type":"tool_use","id":"q1","name":"AskUserQuestion","input":{"questions":[{"question":"部署到哪个环境？","options":[{"label":"Staging"},{"label":"Production"}]}]}}]}}` + "\n"))
+	s.convos.m = map[string]*convoState{sessID + "\x00w1:p1": {parser: p}}
+
+	// Case 1 (Review counterexample): Live screen asks "删除哪个数据库？" with Production / Test.
+	// Overlapping option "Production" MUST NOT cause log question to replace screen question.
+	dbDeleteScr := strings.Join([]string{
+		"──────────────────────────────────────",
+		"删除哪个数据库？",
+		"❯ 1. Production",
+		"  2. Test",
+		"Enter to select · ↑/↓ to navigate · Esc to cancel",
+	}, "\n")
+	setScr(dbDeleteScr, "dig-db", true)
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "ZGCAI-Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	got := waitForNotes(t, notes, mu, 1, 300*time.Millisecond)
+	if len(got) != 1 {
+		t.Fatalf("case 1: expected 1 alert, got %d", len(got))
+	}
+	n := got[0]
+	if !strings.Contains(n.BodyZh, "删除哪个数据库") || strings.Contains(n.BodyZh, "部署到哪个环境") {
+		t.Fatalf("review counterexample failed: log question leaked onto live screen menu: bodyZh=%q", n.BodyZh)
+	}
+	if len(n.Actions) != 2 || n.Actions[0].Title != "Production" || n.Actions[1].Title != "Test" {
+		t.Fatalf("expected live screen buttons Production/Test, got %+v", n.Actions)
+	}
+
+	// Case 2: Live screen shows Bash command approval -> uses screen approval, ignores cached log question.
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "ZGCAI-Blog", From: herdr.StatusBlocked, To: herdr.StatusWorking})
+	mu.Lock()
+	*notes = nil
+	mu.Unlock()
 	approveScr := strings.Join([]string{
 		"╭──────────────────────────────────────╮",
 		"│ Bash command                         │",
@@ -530,47 +628,38 @@ func TestStaleLogAskNotMergedWithLiveApproval(t *testing.T) {
 		"╰──────────────────────────────────────╯",
 		"Esc to cancel",
 	}, "\n")
-	notes, mu := withNotifyTestTiming(t, func(_ *term.Session, _ string) (string, string, bool) {
-		return approveScr, "dig-bash", true
-	})
-	sessID := "2234abcd5678ef00"
-	pane := herdr.Pane{ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusBlocked, Label: "博客改版"}
-	snap := &herdr.Snapshot{Workspaces: []herdr.Workspace{{ID: "w1", Label: "ZGCAI-Blog"}}, Panes: []herdr.Pane{pane}}
-	s, sess, host := newTestNotifyServer(sessID, snap, nil)
-	p := convo.NewClaude()
-	p.Feed([]byte(`{"type":"assistant","uuid":"a1","message":{"role":"assistant","content":[{"type":"tool_use","id":"q1","name":"AskUserQuestion","input":{"questions":[{"question":"首页用哪种布局？","options":[{"label":"单栏"},{"label":"双栏"}]}]}}]}}` + "\n"))
-	s.convos.m = map[string]*convoState{sessID + "\x00w1:p1": {parser: p}}
-
+	setScr(approveScr, "dig-bash", true)
 	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "ZGCAI-Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
-	got := waitForNotes(t, notes, mu, 1, 300*time.Millisecond)
+	got = waitForNotes(t, notes, mu, 1, 300*time.Millisecond)
 	if len(got) != 1 {
-		t.Fatalf("expected 1 alert, got %d", len(got))
+		t.Fatalf("case 2: expected 1 alert, got %d", len(got))
 	}
-	n := got[0]
-	if n.TitleZh != "需要批准：博客改版" || !strings.Contains(n.BodyZh, "rm -rf build") || strings.Contains(n.BodyZh, "首页用哪种布局") {
+	n = got[0]
+	if n.TitleZh != "需要批准：博客改版" || !strings.Contains(n.BodyZh, "rm -rf build") || strings.Contains(n.BodyZh, "部署到哪个环境") {
 		t.Fatalf("stale AskUserQuestion polluted live Bash approval: title=%q body=%q", n.TitleZh, n.BodyZh)
 	}
 	if len(n.Actions) != 2 || n.Actions[0].TitleZh != "允许这一次" {
 		t.Fatalf("live Bash approval buttons missing: %+v", n.Actions)
 	}
 
-	// Matching AskUserQuestion screen + log DOES merge and keeps buttons.
-	matchingScr := strings.Join([]string{
-		"──────────────────────────────────────",
-		"←  ☐ Layout  ✔ Submit  →",
-		"首页用哪种布局？",
-		"❯ 1. 单栏",
-		"  2. 双栏",
-		"Enter to select · ↑/↓ to navigate · Esc to cancel",
-	}, "\n")
-	notifyTimingMu.Lock()
-	waitScreenHook = func(_ *term.Session, _ string) (string, string, bool) {
-		return matchingScr, "dig-ask", true
-	}
-	notifyTimingMu.Unlock()
+	// Case 3: Live screen has NO menu (status bar only) -> uses log question as text, NO buttons and NO digest.
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "ZGCAI-Blog", From: herdr.StatusBlocked, To: herdr.StatusWorking})
+	mu.Lock()
+	*notes = nil
+	mu.Unlock()
+	setScr("⏵⏵ bypass permissions on (shift+tab to cycle)\n? for shortcuts", "dig-status", true)
 	w, dig := s.readWaitAsk(sess, pane)
-	if w.kind != waitKindQuestion || !w.complete || dig != "dig-ask" || !strings.Contains(w.questionZh, "首页用哪种布局") || len(w.menu) != 2 {
-		t.Fatalf("matching AskUserQuestion failed to merge: %+v dig=%q", w, dig)
+	if w.kind != waitKindQuestion || dig != "" || w.complete || len(w.menu) != 0 || !strings.Contains(w.questionZh, "部署到哪个环境") {
+		t.Fatalf("no-menu log fallback should carry text only (no menu, no digest): %+v dig=%q", w, dig)
+	}
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "ZGCAI-Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	got = waitForNotes(t, notes, mu, 1, 300*time.Millisecond)
+	if len(got) != 1 {
+		t.Fatalf("case 3: expected 1 alert, got %d", len(got))
+	}
+	n = got[0]
+	if !strings.Contains(n.BodyZh, "部署到哪个环境") || len(n.Actions) != 0 || n.Answer != "" {
+		t.Fatalf("log-only notification must show log text with NO buttons: body=%q actions=%+v answer=%q", n.BodyZh, n.Actions, n.Answer)
 	}
 }
 
@@ -717,8 +806,12 @@ func TestWaitParentConcurrentConfirmNoRace(t *testing.T) {
 	}
 }
 
-// 13. Fix #7: Subagent 30s delay resets when input events or screen-digest
-// changes occur while status stays blocked.
+// 13. Redesign C: Subagent 30s delay uses a per-pane lastInput timestamp and a
+// single re-arming timer:
+// - pane_updated with unchanged screen does NOT postpone the alert;
+// - real input (pane_input) resets the 30s countdown from the input timestamp;
+// - input followed by the screen returning to its original digest STILL resets;
+// - closing the session before alert fires cancels timers and clears all maps.
 func TestSubagentDelayResetsOnInputOrScreenChange(t *testing.T) {
 	approveScreen := strings.Join([]string{
 		"──────────────────────────────────────",
@@ -734,8 +827,7 @@ func TestSubagentDelayResetsOnInputOrScreenChange(t *testing.T) {
 		return approveScreen, "dig-" + string(rune('0'+digSeq.Load())), true
 	})
 	notifyTimingMu.Lock()
-	subagentNotifyDelay = 80 * time.Millisecond
-	subagentCheckInterval = 15 * time.Millisecond
+	subagentNotifyDelay = 100 * time.Millisecond
 	notifyTimingMu.Unlock()
 
 	sessID := "4234abcd5678ef00"
@@ -757,25 +849,42 @@ func TestSubagentDelayResetsOnInputOrScreenChange(t *testing.T) {
 	)
 	s, sess, host := newTestNotifyServer(sessID, snap, lt)
 
-	// Case A: herdr pane_updated event arrives at 50ms -> resets 80ms timer so
-	// nothing fires at 90ms; fires after quiet 80ms window finishes.
+	// Case A: Repeated pane_updated metadata events with unchanged screen ->
+	// alert STILL fires right after subagentNotifyDelay (100ms), never starved.
 	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "ZGCAI-Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
-	time.Sleep(50 * time.Millisecond)
-	s.noteHerdrPaneEvent(sessID, "pane_updated", json.RawMessage(`{"pane_id":"w1:p2"}`))
-	time.Sleep(45 * time.Millisecond) // t=95ms (past original 80ms, only 45ms after input)
+	for i := 0; i < 4; i++ {
+		time.Sleep(25 * time.Millisecond)
+		s.noteHerdrPaneEvent(sessID, "pane_updated", json.RawMessage(`{"pane_id":"w1:p2"}`))
+	}
+	got := waitForNotes(t, notes, mu, 1, 150*time.Millisecond)
+	if len(got) != 1 || got[0].TitleZh != "子智能体需要批准：WP2 下载按钮" {
+		t.Fatalf("pane_updated must NOT postpone subagent alert, got %+v", got)
+	}
+
+	// Case B: One real pane_input at t=55ms -> resets countdown from input time
+	// (no alert at t=115ms, fires after t=155ms).
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "ZGCAI-Blog", From: herdr.StatusBlocked, To: herdr.StatusWorking})
+	mu.Lock()
+	*notes = nil
+	mu.Unlock()
+
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "ZGCAI-Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	time.Sleep(55 * time.Millisecond)
+	s.noteHerdrPaneEvent(sessID, "pane_input", json.RawMessage(`{"pane_id":"w1:p2"}`))
+	time.Sleep(60 * time.Millisecond) // t=115ms (past original 100ms, only 60ms after input)
 	mu.Lock()
 	earlyCount := len(*notes)
 	mu.Unlock()
 	if earlyCount != 0 {
-		t.Fatalf("subagent alert fired despite input activity resetting timer: %d", earlyCount)
+		t.Fatalf("subagent alert fired early despite pane_input at 55ms: %d", earlyCount)
 	}
-	got := waitForNotes(t, notes, mu, 1, 250*time.Millisecond)
+	got = waitForNotes(t, notes, mu, 1, 200*time.Millisecond)
 	if len(got) != 1 || got[0].TitleZh != "子智能体需要批准：WP2 下载按钮" {
-		t.Fatalf("expected subagent alert after quiet window, got %+v", got)
+		t.Fatalf("expected subagent alert 100ms after pane_input, got %+v", got)
 	}
 
-	// Case B: screen digest changes while blocked, then status leaves blocked
-	// during the reset window -> no second alert is sent.
+	// Case C: Input changes screen and then returns screen to original digest (d1 == d0) ->
+	// MUST STILL re-arm from input timestamp (never drop the input signal).
 	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "ZGCAI-Blog", From: herdr.StatusBlocked, To: herdr.StatusWorking})
 	mu.Lock()
 	*notes = nil
@@ -783,17 +892,61 @@ func TestSubagentDelayResetsOnInputOrScreenChange(t *testing.T) {
 
 	digSeq.Store(1)
 	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "ZGCAI-Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
-	time.Sleep(45 * time.Millisecond)
-	digSeq.Store(2) // screen changed while still blocked -> resets 80ms timer
-	time.Sleep(50 * time.Millisecond)
-	// Still no alert (was reset), now parent resolves it:
-	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "ZGCAI-Blog", From: herdr.StatusBlocked, To: herdr.StatusWorking})
-	time.Sleep(110 * time.Millisecond)
+	time.Sleep(55 * time.Millisecond)
+	digSeq.Store(2) // move cursor down
+	s.noteHerdrPaneEvent(sessID, "pane_input", json.RawMessage(`{"pane_id":"w1:p2"}`))
+	time.Sleep(5 * time.Millisecond)
+	digSeq.Store(1) // move cursor back up -> screen restored to original digest d0
+	s.noteHerdrPaneEvent(sessID, "pane_input", json.RawMessage(`{"pane_id":"w1:p2"}`))
+	time.Sleep(55 * time.Millisecond) // t=115ms (past original 100ms, only 55ms after second input)
 	mu.Lock()
-	afterChange := len(*notes)
+	restoredEarly := len(*notes)
 	mu.Unlock()
-	if afterChange != 0 {
-		t.Fatalf("screen digest change should have reset timer and allowed cancel, got %d notes", afterChange)
+	if restoredEarly != 0 {
+		t.Fatalf("input with restored screen digest must still reset timer, got %d early notes", restoredEarly)
+	}
+	got = waitForNotes(t, notes, mu, 1, 200*time.Millisecond)
+	if len(got) != 1 {
+		t.Fatalf("expected subagent alert after reset window on restored screen, got %d", len(got))
+	}
+
+	// Case D: Closing session BEFORE alert fires cancels timer and cleans ALL
+	// waitAlerts maps (waiting, cancels, lastInput, sent).
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "ZGCAI-Blog", From: herdr.StatusBlocked, To: herdr.StatusWorking})
+	mu.Lock()
+	*notes = nil
+	mu.Unlock()
+
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "ZGCAI-Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	time.Sleep(30 * time.Millisecond)
+	s.noteHerdrPaneEvent(sessID, "pane_input", json.RawMessage(`{"pane_id":"w1:p2"}`))
+	s.endSessionAlerts(sess)
+	time.Sleep(150 * time.Millisecond)
+
+	s.waitAlerts.mu.Lock()
+	wLen, cLen, iLen, sLen := len(s.waitAlerts.waiting), len(s.waitAlerts.cancels), len(s.waitAlerts.lastInput), len(s.waitAlerts.sent)
+	s.waitAlerts.mu.Unlock()
+	if wLen != 0 || cLen != 0 || iLen != 0 || sLen != 0 {
+		t.Fatalf("endSession before alert leaked waitAlerts maps: waiting=%d cancels=%d lastInput=%d sent=%d", wLen, cLen, iLen, sLen)
+	}
+	mu.Lock()
+	afterClose := len(*notes)
+	mu.Unlock()
+	if afterClose != 0 {
+		t.Fatalf("closed session before alert should send 0 notes, got %d", afterClose)
+	}
+
+	// Case E: Pane disappearing (StatusGone) stops timer and removes lastInput.
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "ZGCAI-Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	time.Sleep(25 * time.Millisecond)
+	s.noteHerdrPaneEvent(sessID, "pane_input", json.RawMessage(`{"pane_id":"w1:p2"}`))
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "ZGCAI-Blog", From: herdr.StatusBlocked, To: herdr.StatusGone})
+	time.Sleep(150 * time.Millisecond)
+	s.waitAlerts.mu.Lock()
+	wLen, cLen, iLen = len(s.waitAlerts.waiting), len(s.waitAlerts.cancels), len(s.waitAlerts.lastInput)
+	s.waitAlerts.mu.Unlock()
+	if wLen != 0 || cLen != 0 || iLen != 0 {
+		t.Fatalf("StatusGone leaked waitAlerts maps: waiting=%d cancels=%d lastInput=%d", wLen, cLen, iLen)
 	}
 }
 

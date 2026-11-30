@@ -39,8 +39,9 @@ func TestWaitQuestion(t *testing.T) {
 
 	// A command too long to show whole: shown cut, and no buttons.
 	w = waitQuestionFor("claude", box("Bash command", "  "+strings.Repeat("x", 400), "Do you want to proceed?", "❯ 1. Yes", "  2. No"))
-	if w.complete || len(w.menu) != 2 || w.kind != waitKindApprove || !strings.HasSuffix(w.command, "…") {
-		t.Fatalf("long: kind=%q complete=%v menu=%d cmd=%q", w.kind, w.complete, len(w.menu), w.command)
+	longEn, _ := w.reasonFor("claude")
+	if w.complete || len(w.menu) != 2 || w.kind != waitKindApprove || !strings.HasSuffix(shownAlertLine(longEn), "…") {
+		t.Fatalf("long: kind=%q complete=%v menu=%d shown=%q", w.kind, w.complete, len(w.menu), shownAlertLine(longEn))
 	}
 	// No box or rule above the menu (its context cannot be told whole): no buttons.
 	w = waitQuestionFor("claude", "rm -rf /important\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No")
@@ -194,17 +195,24 @@ func TestWaitQuestion(t *testing.T) {
 		t.Fatalf("empty: %+v", w)
 	}
 
-	// 7. Fix #1: 200-char command ending with "&& rm -rf x" is truncated -> complete MUST be false (no buttons).
-	longCmd := "echo " + strings.Repeat("a", 185) + " && rm -rf x"
+	// 7. Redesign A: buttons allowed ONLY when final displayed text matches raw verbatim.
+	// Counterexample: "echo " + 200 alternating alnum + " && rm -rf build" -> masked -> complete MUST be false.
+	alnum200 := strings.Repeat("a1b2c3d4e5", 20)
+	longCmd := "echo " + alnum200 + " && rm -rf build"
 	w = waitQuestionFor("claude", box("Bash command", "  "+longCmd, "", "Do you want to proceed?", "❯ 1. Yes", "  2. No"))
-	if w.kind != waitKindApprove || w.complete || !w.truncated {
-		t.Fatalf("200-char command must NOT be complete (buttons forbidden): kind=%q complete=%v truncated=%v cmd=%q", w.kind, w.complete, w.truncated, w.command)
+	if w.kind != waitKindApprove || w.complete {
+		t.Fatalf("200-alnum command must NOT be complete (buttons forbidden): kind=%q complete=%v cmd=%q", w.kind, w.complete, w.command)
+	}
+	// Short command with password=... -> masked -> complete MUST be false.
+	w = waitQuestionFor("claude", box("Bash command", "  curl -u admin password=demo123", "", "Do you want to proceed?", "❯ 1. Yes", "  2. No"))
+	if w.kind != waitKindApprove || w.complete {
+		t.Fatalf("short secret command must NOT be complete: kind=%q complete=%v cmd=%q", w.kind, w.complete, w.command)
 	}
 	// Wrapped multi-line command with dangerous suffix on line 2 -> complete MUST be false too.
 	wrappedBox := box("Bash command", "  echo "+strings.Repeat("b", 120), "  && rm -rf x", "", "Do you want to proceed?", "❯ 1. Yes", "  2. No")
 	w = waitQuestionFor("claude", wrappedBox)
-	if w.kind != waitKindApprove || w.complete || !w.truncated {
-		t.Fatalf("wrapped command with suffix must NOT be complete: kind=%q complete=%v truncated=%v", w.kind, w.complete, w.truncated)
+	if w.kind != waitKindApprove || w.complete {
+		t.Fatalf("wrapped command with suffix must NOT be complete: kind=%q complete=%v", w.kind, w.complete)
 	}
 
 	// 8. Fix #8: real questions containing "queue" / "select" MUST NOT be dropped by status-bar filter.

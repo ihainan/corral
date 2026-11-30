@@ -195,6 +195,7 @@ func (s *Server) convoHerdrPanelKey(w http.ResponseWriter, ctx context.Context, 
 		return true
 	}
 	*outcome = "typed"
+	s.notePaneInput(sess.ID, pane)
 	// Brief pause so the TUI processes the key before reading the updated screen.
 	select {
 	case <-ctx.Done():

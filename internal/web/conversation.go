@@ -5846,6 +5846,9 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	switch {
 	case err == nil:
 		outcome = "typed"
+		if b.Pane != "" {
+			s.notePaneInput(sess.ID, b.Pane)
+		}
 	case errors.Is(err, gw.ErrUnknownResult):
 		outcome = "unknown"
 		reason = "corrald_unknown_result"

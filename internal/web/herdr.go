@@ -1356,6 +1356,9 @@ func (s *Server) apiHerdrAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		err = c.SendKeys(ctx, b.Target, []string{"esc"})
+		if err == nil {
+			s.notePaneInput(sess.ID, b.Target)
+		}
 	case "unzoom":
 		err = c.ZoomPane(ctx, "", "off")
 	case "zoom_toggle":
@@ -1878,7 +1881,6 @@ const answerSettle = 3 * time.Second
 // its screen is still the one named by digest (and, with still, while it
 // says so: checked right before typing), and writes the outcome.
 func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.Session, socket, pane, digest string, keys []string, text string, still func() bool) {
-	s.notePaneActivity(sess.ID, pane)
 	// Bound to the login: signing out (or being signed out) cancels an
 	// answer still waiting or connecting, and it is checked once more right
 	// before typing.
@@ -1970,6 +1972,7 @@ func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.
 	}
 	if outcome != "refused" {
 		lock.digest, lock.at = digest, time.Now()
+		s.notePaneInput(sess.ID, pane)
 	}
 	typer.Close()
 	if err == nil {

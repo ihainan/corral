@@ -99,6 +99,26 @@ func isASCIIWordRune(r rune) bool {
 	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '\''
 }
 
+func normalizeSpace(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func shownAlertLine(raw string) string {
+	s := normalizeSpace(raw)
+	if s == "" {
+		return ""
+	}
+	return clipWords(maskSecrets(s), alertReasonMax)
+}
+
+// exactAlertDisplay reports whether the final displayed notification lines
+// (after secret masking and length clipping) match the raw unmasked, unclipped
+// prompt character-for-character apart from whitespace normalization.
+func exactAlertDisplay(rawEn, rawZh, shownEn, shownZh string) bool {
+	return normalizeSpace(shownEn) == normalizeSpace(rawEn) &&
+		normalizeSpace(shownZh) == normalizeSpace(rawZh)
+}
+
 // alertText formats a notification's bilingual title and two-line body from the
 // unified action table. Body line 1 is the sanitized reason/question; line 2 is
 // the context (agent · host · project, or parent attribution for subagents).
@@ -116,8 +136,8 @@ func alertText(kind alertKind, subagent bool, taskEn, taskZh, reasonEn, reasonZh
 	}
 	// Mask secrets BEFORE clipping so a long token is never half-truncated into
 	// a shorter stub that could evade tokenLike detection.
-	taskEn = strings.TrimSpace(maskSecrets(strings.Join(strings.Fields(taskEn), " ")))
-	taskZh = strings.TrimSpace(maskSecrets(strings.Join(strings.Fields(taskZh), " ")))
+	taskEn = strings.TrimSpace(maskSecrets(normalizeSpace(taskEn)))
+	taskZh = strings.TrimSpace(maskSecrets(normalizeSpace(taskZh)))
 	if taskEn != "" {
 		titleEn = actEn + ": " + clipWords(taskEn, alertTaskMaxEn)
 	} else {
@@ -132,17 +152,10 @@ func alertText(kind alertKind, subagent bool, taskEn, taskZh, reasonEn, reasonZh
 	} else {
 		titleZh = actZh
 	}
-	cleanLine := func(s string) string {
-		s = strings.Join(strings.Fields(s), " ")
-		if s == "" {
-			return ""
-		}
-		return clipWords(maskSecrets(s), alertReasonMax)
-	}
-	rEn := cleanLine(reasonEn)
-	rZh := cleanLine(reasonZh)
-	cEn := strings.TrimSpace(maskSecrets(strings.Join(strings.Fields(ctxEn), " ")))
-	cZh := strings.TrimSpace(maskSecrets(strings.Join(strings.Fields(ctxZh), " ")))
+	rEn := shownAlertLine(reasonEn)
+	rZh := shownAlertLine(reasonZh)
+	cEn := strings.TrimSpace(maskSecrets(normalizeSpace(ctxEn)))
+	cZh := strings.TrimSpace(maskSecrets(normalizeSpace(ctxZh)))
 	bodyEn = maskSecrets(joinAlertBody(rEn, cEn))
 	bodyZh = maskSecrets(joinAlertBody(rZh, cZh))
 	titleEn = maskSecrets(titleEn)
@@ -424,22 +437,21 @@ func (k waitKind) alertKind() alertKind {
 }
 
 type waitAsk struct {
-	kind        waitKind
-	question    string       // concise English summary / screen question
-	questionZh  string       // concise Chinese summary / translated question
-	command     string       // extracted command line(s) for command approvals (unclipped for truncation check)
-	menu        []waitChoice // choices when asking with a numbered menu
-	complete    bool         // the displayed summary is unclipped and shows the whole prompt: buttons may answer it
-	truncated   bool         // true when command or question was truncated for display
-	rawQuestion string       // unformatted question text (used to verify log-vs-screen match)
-	logOptions  []string     // option labels from AskUserQuestion log (used to verify log-vs-screen match)
+	kind       waitKind
+	question   string       // raw unclipped English question
+	questionZh string       // raw unclipped Chinese question
+	command    string       // raw unclipped command line(s) for command approvals
+	menu       []waitChoice // choices when asking with a numbered menu
+	complete   bool         // the box's full prompt fits verbatim (unmasked & unclipped) in the alert: buttons may answer it
 }
 
+// reasonFor returns the raw, unmasked, unclipped reason lines for this wait.
+// alertText performs masking and length clipping for display; button gating
+// compares the final displayed line against this raw text verbatim.
 func (w waitAsk) reasonFor(agent string) (en, zh string) {
 	prog, progZh := agentProgram(agent)
 	if w.kind == waitKindApprove && w.command != "" {
-		cmd := maskSecrets(w.command)
-		return prog + " wants to run: " + cmd, progZh + " 要运行命令：" + cmd
+		return prog + " wants to run: " + w.command, progZh + " 要运行命令：" + w.command
 	}
 	if w.kind == waitKindUnknown || (w.question == "" && w.questionZh == "") {
 		return prog + " stopped for your input (no question found on screen)",
@@ -627,27 +639,17 @@ func waitQuestionFor(agent, text string) waitAsk {
 	}
 	qEn, qZh := formatWaitLines(kind, q, menu)
 	w := waitAsk{
-		kind:        kind,
-		question:    qEn,
-		questionZh:  qZh,
-		command:     cmd,
-		menu:        menu,
-		rawQuestion: strings.Join(q, " "),
+		kind:       kind,
+		question:   qEn,
+		questionZh: qZh,
+		command:    cmd,
+		menu:       menu,
 	}
-	// Evaluate completeness against the ACTUAL line shown to the user (after
-	// secret masking and alertReasonMax cap): if any part of the command or
-	// question would be clipped, buttons must NOT be attached.
-	rEn, rZh := w.reasonFor(agent)
-	fullEn := strings.Join(strings.Fields(maskSecrets(rEn)), " ")
-	fullZh := strings.Join(strings.Fields(maskSecrets(rZh)), " ")
-	truncated := len([]rune(fullEn)) > alertReasonMax || len([]rune(fullZh)) > alertReasonMax
-	w.truncated = truncated
-	w.complete = top && len(q) > 0 && !truncated
-	w.question = clipWords(qEn, alertReasonMax)
-	w.questionZh = clipWords(qZh, alertReasonMax)
-	if cmd != "" {
-		w.command = clipWords(cmd, alertReasonMax)
-	}
+	// Action buttons are permitted ONLY when the dialog top was seen AND the
+	// final displayed text (after secret masking and length clipping) matches
+	// the raw prompt verbatim apart from whitespace.
+	rawEn, rawZh := w.reasonFor(agent)
+	w.complete = top && len(q) > 0 && exactAlertDisplay(rawEn, rawZh, shownAlertLine(rawEn), shownAlertLine(rawZh))
 	return w
 }
 
@@ -873,12 +875,6 @@ func (s *Server) pendingLogAsk(sessionID string, pane herdr.Pane) (waitAsk, bool
 				if q == "" {
 					return waitAsk{}, false
 				}
-				var opts []string
-				for _, o := range t.Asks[0].Options {
-					if lbl := strings.TrimSpace(o.Label); lbl != "" {
-						opts = append(opts, lbl)
-					}
-				}
 				nOpts := len(t.Asks[0].Options)
 				en, zh := q, q
 				if len(t.Asks) > 1 {
@@ -889,12 +885,9 @@ func (s *Server) pendingLogAsk(sessionID string, pane herdr.Pane) (waitAsk, bool
 					zh = fmt.Sprintf("%s（%d 个选项）", q, nOpts)
 				}
 				return waitAsk{
-					kind:        waitKindQuestion,
-					question:    clipWords(en, alertReasonMax),
-					questionZh:  clipWords(zh, alertReasonMax),
-					truncated:   len([]rune(maskSecrets(en))) > alertReasonMax || len([]rune(maskSecrets(zh))) > alertReasonMax,
-					rawQuestion: q,
-					logOptions:  opts,
+					kind:       waitKindQuestion,
+					question:   en,
+					questionZh: zh,
 				}, true
 			case "ExitPlanMode":
 				return waitAsk{
@@ -909,57 +902,6 @@ func (s *Server) pendingLogAsk(sessionID string, pane herdr.Pane) (waitAsk, bool
 		return waitAsk{}, false
 	}
 	return waitAsk{}, false
-}
-
-// logAskMatchesScreen confirms that an in-memory cached AskUserQuestion or
-// ExitPlanMode from the log actually matches what is currently drawn on the
-// pane's live screen. Never merges an AskUserQuestion with a command/file
-// approval or an unrelated screen.
-func logAskMatchesScreen(logAsk, scrAsk waitAsk, screenText string) bool {
-	if logAsk.kind == waitKindUnknown {
-		return false
-	}
-	// Never merge a cached log question/plan when the screen shows a different
-	// concrete prompt type (e.g. a Bash command approval or trust dialog).
-	if scrAsk.kind != waitKindUnknown && scrAsk.kind != logAsk.kind {
-		return false
-	}
-	if logAsk.kind == waitKindPlan {
-		return scrAsk.kind == waitKindPlan
-	}
-	if logAsk.kind != waitKindQuestion {
-		return false
-	}
-	plain := strings.ToLower(strings.Join(strings.Fields(sgr.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(screenText), "")), " "))
-	if plain == "" {
-		return false
-	}
-	// 1. Check whether the question text (or its leading prefix if wrapped/long)
-	// appears on the live screen.
-	if q := strings.ToLower(strings.Join(strings.Fields(logAsk.rawQuestion), " ")); q != "" {
-		probe := q
-		if r := []rune(probe); len(r) > 20 {
-			probe = string(r[:20])
-		}
-		if strings.Contains(plain, probe) {
-			return true
-		}
-	}
-	// 2. Check whether at least one of the log question's option labels matches
-	// a menu option on the live screen.
-	for _, opt := range logAsk.logOptions {
-		o := strings.ToLower(strings.TrimSpace(opt))
-		if len([]rune(o)) < 2 {
-			continue
-		}
-		for _, c := range scrAsk.menu {
-			lbl := strings.ToLower(strings.TrimSpace(c.label))
-			if lbl == o || (len([]rune(o)) >= 4 && strings.Contains(lbl, o)) || (len([]rune(lbl)) >= 4 && strings.Contains(o, lbl)) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // failedReason returns human-readable English and Chinese explanations for a
