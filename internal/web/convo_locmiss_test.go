@@ -1303,3 +1303,366 @@ func TestClaudeLocateMissWarnRateLimitAndSanitization(t *testing.T) {
 		t.Fatalf("miss after 1m cooldown should log again, got %d logs", got)
 	}
 }
+
+// TestHerdrCooldownReusesSharedScanAndRecoversPaneA verifies fix3:
+// During the 10s host cooldown, a pane in locating must still inspect the
+// host-level shared full-scan cache in convoScans read-only without starting a
+// new scan. Following the review timeline:
+//   - T=0: pane A misses and enters locating.
+//   - T=1: pane A becomes visible in full scan output; pane B remains missing.
+//   - B polls every 4s from T=4 (launching full scans at T=12, 24, 36, 48, 60
+//     and refreshing host cooldown each time).
+//   - A polls every 4s at T=4.1, 8.1, 12.1...
+//
+// A must bind immediately at T=12.1 from B's T=12 shared scan (with zero extra
+// scans) and never starve into not_found.
+func TestHerdrCooldownReusesSharedScanAndRecoversPaneA(t *testing.T) {
+	h := newHarness(t)
+	base := time.Date(2026, 11, 30, 21, 0, 0, 0, time.UTC)
+	now := base
+	var clockMu sync.Mutex
+	h.srv.setLocateClock(func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	})
+	setTime := func(offset time.Duration) {
+		clockMu.Lock()
+		now = base.Add(offset)
+		clockMu.Unlock()
+	}
+
+	admin := h.admin()
+	hd := newFakeHerdr(t)
+	panesSnap := []any{
+		map[string]any{"pane_id": "w1:pA", "tab_id": "t1", "workspace_id": "w1", "agent": "claude", "agent_status": herdr.StatusWorking, "cwd": "/work"},
+		map[string]any{"pane_id": "w1:pB", "tab_id": "t1", "workspace_id": "w1", "agent": "claude", "agent_status": herdr.StatusWorking, "cwd": "/work"},
+	}
+	hd.setSnapshot(panesSnap, panesSnap)
+	hd.procInfo = map[string]herdr.PaneProcessInfoResult{
+		"w1:pA": {
+			PaneID:              "w1:pA",
+			ShellPID:            50,
+			ForegroundProcesses: []herdr.ProcessEntry{{PID: 201, Name: "bash"}},
+		},
+		"w1:pB": {
+			PaneID:              "w1:pB",
+			ShellPID:            60,
+			ForegroundProcesses: []herdr.ProcessEntry{{PID: 202, Name: "bash"}},
+		},
+	}
+
+	sftpRoot := t.TempDir()
+	logRel := filepath.Join("home", "u", ".claude", "projects", "-w", sidA+".jsonl")
+	logAbs := filepath.Join(sftpRoot, logRel)
+	if err := os.MkdirAll(filepath.Dir(logAbs), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logAbs, []byte(`{"type":"user","uuid":"u1","timestamp":"2026-11-30T12:00:00Z","message":{"role":"user","content":"hi"}}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	paneAFoundOut := convoRec(
+		"pid=101", "start=500", "fg=1", "procstart=500", "sid="+sidA,
+		"log="+logAbs,
+		"anc=50:zsh,40:herdr,", "agent=claude",
+		"HERDR_PANE_ID=w1:pA", "HERDR_SOCKET_PATH="+hd.path,
+	)
+
+	var paneAVisible atomic.Bool
+	var fullCalls atomic.Int32
+	sessID := herdrExecEnv(t, h, admin, hd, sftpRoot, func(cmd string) func(ssh.Channel) {
+		if strings.Contains(cmd, "'tree:") {
+			return sshExecReply("fast_incomplete=1\x00", 0)
+		}
+		if strings.HasSuffix(cmd, ` corral 'herdr' '' '' '' ''`) {
+			fullCalls.Add(1)
+			if paneAVisible.Load() {
+				return sshExecReply(paneAFoundOut, 0)
+			}
+			return sshExecReply("hostnow=1700000000\x00", 0)
+		}
+		return nil
+	})
+	eventually(t, "herdr pane snapshots ready", func() bool {
+		pA, okA := h.srv.herdrSocks.paneOf(sessID, "w1:pA")
+		pB, okB := h.srv.herdrSocks.paneOf(sessID, "w1:pB")
+		return okA && okB && pA.Agent == "claude" && pA.AgentStatus == herdr.StatusWorking && pB.Agent == "claude" && pB.AgentStatus == herdr.StatusWorking
+	})
+
+	poll := func(pane, label string) convoAnswer {
+		t.Helper()
+		r := admin.do("GET", "/api/sessions/"+sessID+"/conversation?pane="+pane+"&gen=0&rev=0", nil)
+		mustStatus(t, r, 200, label)
+		var ans convoAnswer
+		if err := json.Unmarshal([]byte(r.Body), &ans); err != nil {
+			t.Fatalf("%s: decode: %v", label, err)
+		}
+		return ans
+	}
+
+	// T=0: A misses -> enters locating (full scan #1, cooldown stamped at T=0).
+	setTime(0)
+	ans := poll("w1:pA", "T=0 pane A initial miss")
+	if ans.Available || ans.Reason != convoLocating {
+		t.Fatalf("T=0 pane A: got available=%v reason=%q, want locating", ans.Available, ans.Reason)
+	}
+	if got := fullCalls.Load(); got != 1 {
+		t.Fatalf("T=0: got %d full scans, want 1", got)
+	}
+
+	// T=1: A becomes scannable; B stays missing forever.
+	setTime(1 * time.Second)
+	paneAVisible.Store(true)
+
+	// T=4: B polls (reuses T=0 scan -> misses -> rescan rate-limited -> locating).
+	setTime(4 * time.Second)
+	ans = poll("w1:pB", "T=4 pane B")
+	if ans.Available || ans.Reason != convoLocating {
+		t.Fatalf("T=4 pane B: got available=%v reason=%q, want locating", ans.Available, ans.Reason)
+	}
+	// T=4.1: A polls during cooldown; only T=0 scan exists (not newer than A's miss) -> stays locating.
+	setTime(4*time.Second + 100*time.Millisecond)
+	ans = poll("w1:pA", "T=4.1 pane A")
+	if ans.Available || ans.Reason != convoLocating {
+		t.Fatalf("T=4.1 pane A: got available=%v reason=%q, want locating", ans.Available, ans.Reason)
+	}
+
+	// T=8 / T=8.1: still within T=0 cooldown; no new scan launched.
+	setTime(8 * time.Second)
+	ans = poll("w1:pB", "T=8 pane B")
+	if ans.Available || ans.Reason != convoLocating {
+		t.Fatalf("T=8 pane B: got available=%v reason=%q, want locating", ans.Available, ans.Reason)
+	}
+	setTime(8*time.Second + 100*time.Millisecond)
+	ans = poll("w1:pA", "T=8.1 pane A")
+	if ans.Available || ans.Reason != convoLocating {
+		t.Fatalf("T=8.1 pane A: got available=%v reason=%q, want locating", ans.Available, ans.Reason)
+	}
+	if got := fullCalls.Load(); got != 1 {
+		t.Fatalf("T=8.1: expected still 1 full scan during cooldown, got %d", got)
+	}
+
+	// T=12: B's cooldown expired -> launches full scan #2 (contains A, misses B, refreshes cooldown at T=12).
+	setTime(12 * time.Second)
+	ans = poll("w1:pB", "T=12 pane B")
+	if ans.Available || ans.Reason != convoLocating {
+		t.Fatalf("T=12 pane B: got available=%v reason=%q, want locating", ans.Available, ans.Reason)
+	}
+	if got := fullCalls.Load(); got != 2 {
+		t.Fatalf("T=12: expected 2 full scans after B's scan, got %d", got)
+	}
+
+	// T=12.1: A polls during B's fresh cooldown -> MUST reuse B's T=12 shared scan and bind immediately!
+	setTime(12*time.Second + 100*time.Millisecond)
+	ans = poll("w1:pA", "T=12.1 pane A")
+	if !ans.Available || ans.Reason != "" || ans.Bind == nil || ans.Bind.PID != 101 {
+		t.Fatalf("T=12.1 pane A: expected immediate bind pid=101 from shared scan, got available=%v reason=%q bind=%+v", ans.Available, ans.Reason, ans.Bind)
+	}
+	if got := fullCalls.Load(); got != 2 {
+		t.Fatalf("T=12.1: pane A should reuse shared scan without starting a new scan, got %d full scans", got)
+	}
+
+	// Verify pane A's locating timers were cleared on bind.
+	stA := h.srv.convos.peek(sessID + "\x00w1:pA")
+	if stA == nil {
+		t.Fatal("expected convoState for w1:pA")
+	}
+	stA.mu.Lock()
+	sinceZero := stA.locatingSince.IsZero()
+	missZero := stA.locatingMissBegan.IsZero()
+	stA.mu.Unlock()
+	if !sinceZero || !missZero {
+		t.Fatalf("pane A locating state not cleared after bind: locatingSinceZero=%v locatingMissBeganZero=%v", sinceZero, missZero)
+	}
+
+	// Continue B's 4s polling through T=64 (scans at T=24, 36, 48, 60) while A
+	// continues polling; B transitions to not_found after 60s (at T=64), while
+	// A remains bound and never degrades to not_found.
+	for sec := 16; sec <= 64; sec += 4 {
+		setTime(time.Duration(sec) * time.Second)
+		ansB := poll("w1:pB", fmt.Sprintf("T=%d pane B", sec))
+		if sec < 64 {
+			if ansB.Available || ansB.Reason != convoLocating {
+				t.Fatalf("T=%d pane B: got available=%v reason=%q, want locating", sec, ansB.Available, ansB.Reason)
+			}
+		} else {
+			if ansB.Available || ansB.Reason != convoNotFound {
+				t.Fatalf("T=%d pane B: got available=%v reason=%q, want not_found", sec, ansB.Available, ansB.Reason)
+			}
+		}
+		setTime(time.Duration(sec)*time.Second + 100*time.Millisecond)
+		ansA := poll("w1:pA", fmt.Sprintf("T=%d.1 pane A", sec))
+		if !ansA.Available || ansA.Reason != "" || ansA.Bind == nil || ansA.Bind.PID != 101 {
+			t.Fatalf("T=%d.1 pane A: expected bound pid=101, got available=%v reason=%q bind=%+v", sec, ansA.Available, ansA.Reason, ansA.Bind)
+		}
+	}
+	// Full scans: T=0 (A), T=12, 24, 36, 48, 60 (B) = 6 scans total (A never needed extra scans).
+	if got := fullCalls.Load(); got != 6 {
+		t.Fatalf("expected 6 full scans across T=0..64 timeline, got %d", got)
+	}
+}
+
+// TestHerdrCooldownWaitsForInFlightSharedScan verifies that a locating pane
+// polling during host cooldown waits for an in-flight shared full scan begun
+// after its last miss, binds immediately when it finishes, and launches no
+// extra scan.
+func TestHerdrCooldownWaitsForInFlightSharedScan(t *testing.T) {
+	h := newHarness(t)
+	base := time.Date(2026, 11, 30, 21, 0, 0, 0, time.UTC)
+	now := base
+	var clockMu sync.Mutex
+	h.srv.setLocateClock(func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	})
+	setTime := func(offset time.Duration) {
+		clockMu.Lock()
+		now = base.Add(offset)
+		clockMu.Unlock()
+	}
+
+	admin := h.admin()
+	hd := newFakeHerdr(t)
+	panesSnap := []any{
+		map[string]any{"pane_id": "w1:pA", "tab_id": "t1", "workspace_id": "w1", "agent": "claude", "agent_status": herdr.StatusWorking, "cwd": "/work"},
+		map[string]any{"pane_id": "w1:pB", "tab_id": "t1", "workspace_id": "w1", "agent": "claude", "agent_status": herdr.StatusWorking, "cwd": "/work"},
+	}
+	hd.setSnapshot(panesSnap, panesSnap)
+	hd.procInfo = map[string]herdr.PaneProcessInfoResult{
+		"w1:pA": {
+			PaneID:              "w1:pA",
+			ShellPID:            50,
+			ForegroundProcesses: []herdr.ProcessEntry{{PID: 201, Name: "bash"}},
+		},
+		"w1:pB": {
+			PaneID:              "w1:pB",
+			ShellPID:            60,
+			ForegroundProcesses: []herdr.ProcessEntry{{PID: 202, Name: "bash"}},
+		},
+	}
+
+	sftpRoot := t.TempDir()
+	logRel := filepath.Join("home", "u", ".claude", "projects", "-w", sidA+".jsonl")
+	logAbs := filepath.Join(sftpRoot, logRel)
+	if err := os.MkdirAll(filepath.Dir(logAbs), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logAbs, []byte(`{"type":"user","uuid":"u1","timestamp":"2026-11-30T12:00:00Z","message":{"role":"user","content":"hi"}}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	paneAFoundOut := convoRec(
+		"pid=101", "start=500", "fg=1", "procstart=500", "sid="+sidA,
+		"log="+logAbs,
+		"anc=50:zsh,40:herdr,", "agent=claude",
+		"HERDR_PANE_ID=w1:pA", "HERDR_SOCKET_PATH="+hd.path,
+	)
+
+	var fullCalls atomic.Int32
+	scan2Started := make(chan struct{})
+	releaseScan2 := make(chan struct{})
+	sessID := herdrExecEnv(t, h, admin, hd, sftpRoot, func(cmd string) func(ssh.Channel) {
+		if strings.Contains(cmd, "'tree:") {
+			return sshExecReply("fast_incomplete=1\x00", 0)
+		}
+		if strings.HasSuffix(cmd, ` corral 'herdr' '' '' '' ''`) {
+			call := fullCalls.Add(1)
+			if call == 1 {
+				return sshExecReply("hostnow=1700000000\x00", 0)
+			}
+			return func(ch ssh.Channel) {
+				if call == 2 {
+					close(scan2Started)
+					<-releaseScan2
+				}
+				sshExecReply(paneAFoundOut, 0)(ch)
+			}
+		}
+		return nil
+	})
+	eventually(t, "herdr pane snapshots ready", func() bool {
+		pA, okA := h.srv.herdrSocks.paneOf(sessID, "w1:pA")
+		pB, okB := h.srv.herdrSocks.paneOf(sessID, "w1:pB")
+		return okA && okB && pA.Agent == "claude" && pA.AgentStatus == herdr.StatusWorking && pB.Agent == "claude" && pB.AgentStatus == herdr.StatusWorking
+	})
+
+	poll := func(pane string) (convoAnswer, error) {
+		r := admin.do("GET", "/api/sessions/"+sessID+"/conversation?pane="+pane+"&gen=0&rev=0", nil)
+		if r.Status != 200 {
+			return convoAnswer{}, fmt.Errorf("pane %s: status=%d body=%s", pane, r.Status, r.Body)
+		}
+		var ans convoAnswer
+		if err := json.Unmarshal([]byte(r.Body), &ans); err != nil {
+			return convoAnswer{}, fmt.Errorf("pane %s: decode: %v", pane, err)
+		}
+		return ans, nil
+	}
+
+	// T=0: A misses -> enters locating (full scan #1).
+	setTime(0)
+	ansA0, err := poll("w1:pA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ansA0.Available || ansA0.Reason != convoLocating {
+		t.Fatalf("T=0 pane A: got available=%v reason=%q, want locating", ansA0.Available, ansA0.Reason)
+	}
+
+	// T=4: B polls -> enters locating from cached T=0 scan.
+	setTime(4 * time.Second)
+	ansB0, err := poll("w1:pB")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ansB0.Available || ansB0.Reason != convoLocating {
+		t.Fatalf("T=4 pane B: got available=%v reason=%q, want locating", ansB0.Available, ansB0.Reason)
+	}
+
+	// T=12: B starts full scan #2 (stamping cooldown and inserting in-flight entry).
+	setTime(12 * time.Second)
+	type pollRes struct {
+		ans convoAnswer
+		err error
+	}
+	bDone := make(chan pollRes, 1)
+	go func() {
+		ans, err := poll("w1:pB")
+		bDone <- pollRes{ans, err}
+	}()
+	<-scan2Started
+
+	// While scan #2 is still in-flight (and host cooldown is already active),
+	// A polls at T=12.1 -> must wait for scan #2 and bind cleanly!
+	setTime(12*time.Second + 100*time.Millisecond)
+	aDone := make(chan pollRes, 1)
+	go func() {
+		ans, err := poll("w1:pA")
+		aDone <- pollRes{ans, err}
+	}()
+
+	// Give A a brief moment to block on the in-flight scan before releasing it.
+	select {
+	case res := <-aDone:
+		t.Fatalf("pane A returned early instead of waiting for in-flight scan: ans=%+v err=%v", res.ans, res.err)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	close(releaseScan2)
+	resB := <-bDone
+	if resB.err != nil {
+		t.Fatal(resB.err)
+	}
+	if resB.ans.Available || resB.ans.Reason != convoLocating {
+		t.Fatalf("T=12 pane B: got available=%v reason=%q, want locating", resB.ans.Available, resB.ans.Reason)
+	}
+	resA := <-aDone
+	if resA.err != nil {
+		t.Fatal(resA.err)
+	}
+	if !resA.ans.Available || resA.ans.Reason != "" || resA.ans.Bind == nil || resA.ans.Bind.PID != 101 {
+		t.Fatalf("T=12.1 pane A: expected bind pid=101 from in-flight shared scan, got available=%v reason=%q bind=%+v", resA.ans.Available, resA.ans.Reason, resA.ans.Bind)
+	}
+	if got := fullCalls.Load(); got != 2 {
+		t.Fatalf("expected exactly 2 full scans total, got %d", got)
+	}
+}
