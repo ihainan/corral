@@ -2,13 +2,16 @@ package web
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -644,6 +647,114 @@ func TestHerdrDevinReplyTruncatedScreen(t *testing.T) {
 		ks := fmt.Sprint(call["keys"])
 		if strings.Contains(ks, "enter") || strings.Contains(ks, "esc") {
 			t.Fatalf("case 4 must not send enter or esc after cursor moved to Bypass: %v", hd.typed())
+		}
+	}
+}
+
+// Simulates dial-wait contention when opening the Enter herdr connection:
+// while enterTyper is waiting to dial, the user moves the cursor to Bypass
+// mode in the terminal. Because replyToPane dials enterTyper FIRST and only
+// then performs the final screen verification, it sees Bypass mode, closes
+// enterTyper without sending Enter/Esc, and returns 409 menu_changed.
+// Also verifies that a dial failure for enterTyper sends no Enter and returns
+// an error.
+func TestHerdrDevinReplyDialWaitCursorHijack(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	hd := newFakeHerdr(t)
+	hd.setSnapshot(
+		[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "devin", "agent_status": "blocked"}},
+		[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "devin", "status": "blocked"}},
+	)
+	base, id := herdrReplyEnv(t, h, admin, hd)
+	eventually(t, "devin herdr pane not registered", func() bool {
+		return h.srv.isDevinHerdrPane(id, "w1:p1")
+	})
+
+	editAllowMenu := string(readDevinScreenFixture(t, "07-approve-edit.txt"))
+	editDenyMenu := string(readDevinScreenFixture(t, "07b-approve-edit-deny-selected.txt"))
+	editBypassMenu := strings.Replace(
+		strings.Replace(editDenyMenu, "  Bypass mode", "❭ Bypass mode", 1),
+		"❭ Deny", "  Deny", 1,
+	)
+
+	origDial := herdrDialWaitFn
+	t.Cleanup(func() { herdrDialWaitFn = origDial })
+
+	// 1. Cursor starts on Deny; user picks Allow (3x up + enter).
+	// Arrow keys move cursor to Allow, then during enterTyper's DialWait
+	// (dial #1 of herdrDialWaitFn) the cursor is moved to Bypass mode.
+	// Final screen verification runs AFTER enterTyper connects and MUST reject
+	// with 409 menu_changed without sending enter or esc.
+	var dialCalls atomic.Int32
+	herdrDialWaitFn = func(ctx context.Context, client *ssh.Client, socket string, wait time.Duration) (*herdr.Client, error) {
+		n := dialCalls.Add(1)
+		if n == 1 {
+			// Simulate dial wait for enterTyper during which terminal input
+			// moves the cursor from Allow to Bypass mode.
+			hd.setScreen(editBypassMenu)
+		}
+		return origDial(ctx, client, socket, wait)
+	}
+	hd.mu.Lock()
+	hd.sent = nil
+	hd.screen = editDenyMenu
+	hd.onKeys = func(keys []any) {
+		if len(keys) == 3 && keys[0] == "up" {
+			hd.screen = editAllowMenu
+		}
+	}
+	hd.mu.Unlock()
+
+	r := admin.do("GET", base+"screen", nil)
+	mustStatus(t, r, 200, "get deny screen")
+	digest1, _ := r.json()["digest"].(string)
+
+	r = admin.do("POST", base+"reply", map[string]any{"digest": digest1, "keys": []string{"up", "up", "up", "enter"}})
+	mustStatus(t, r, 409, "cursor moved to Bypass during enterTyper dial wait")
+	if r.code() != "menu_changed" {
+		t.Fatalf("dial-wait hijack code = %q, want menu_changed (%s)", r.code(), r.Body)
+	}
+	if dialCalls.Load() != 2 {
+		t.Fatalf("expected 2 herdrDialWaitFn calls (enterTyper then reReader), got %d", dialCalls.Load())
+	}
+	for _, call := range hd.typed() {
+		ks := fmt.Sprint(call["keys"])
+		if strings.Contains(ks, "enter") || strings.Contains(ks, "esc") {
+			t.Fatalf("must not send enter or esc after dial-wait hijack: %v", hd.typed())
+		}
+	}
+
+	// 2. Dial failure on enterTyper: returns error and sends NO enter/esc.
+	dialCalls.Store(0)
+	herdrDialWaitFn = func(ctx context.Context, client *ssh.Client, socket string, wait time.Duration) (*herdr.Client, error) {
+		dialCalls.Add(1)
+		return nil, errors.New("dial failed: channels busy")
+	}
+	hd.mu.Lock()
+	hd.sent = nil
+	hd.screen = "line2\n" + editDenyMenu
+	hd.onKeys = func(keys []any) {
+		if len(keys) == 3 && keys[0] == "up" {
+			hd.screen = "line2\n" + editAllowMenu
+		}
+	}
+	hd.mu.Unlock()
+
+	r = admin.do("GET", base+"screen", nil)
+	mustStatus(t, r, 200, "get deny screen for dial failure")
+	digest2, _ := r.json()["digest"].(string)
+	r = admin.do("POST", base+"reply", map[string]any{"digest": digest2, "keys": []string{"up", "up", "up", "enter"}})
+	if r.Status < 400 {
+		t.Fatalf("expected error status on enterTyper dial failure, got %d (%s)", r.Status, r.Body)
+	}
+	if dialCalls.Load() != 1 {
+		t.Fatalf("expected 1 dial attempt on enterTyper failure, got %d", dialCalls.Load())
+	}
+	for _, call := range hd.typed() {
+		ks := fmt.Sprint(call["keys"])
+		if strings.Contains(ks, "enter") || strings.Contains(ks, "esc") {
+			t.Fatalf("must not send enter or esc on dial failure: %v", hd.typed())
 		}
 	}
 }

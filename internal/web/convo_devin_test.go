@@ -959,13 +959,49 @@ func TestDevinSentInputChecksAndTypedWhole(t *testing.T) {
 		t.Fatal("replaced narrow draft must be refused")
 	}
 
-	// Mid-word English soft-wrap also passes; appended text is refused.
+	// Review counterexample: an extra space inside the same line MUST NOT match
+	// ("运行 rm -rf -- /tmp/demo-cache" vs "运行 rm -rf -- /tmp/ demo-cache").
+	origRm := "运行 rm -rf -- /tmp/demo-cache"
+	scrRmSpaceAdded := mkScreen("❭ 运行 rm -rf -- /tmp/ demo-cache")
+	if devinTypedWhole(scrRmSpaceAdded, origRm) {
+		t.Fatal("intra-line added space must be refused by devinTypedWhole")
+	}
+	if w, k := devinInInput(scrRmSpaceAdded, origRm); w || !k {
+		t.Errorf("intra-line added space: devinInInput = (%v, %v), want (false, true)", w, k)
+	}
+	// Missing space inside the same line must also be refused.
+	scrRmSpaceRemoved := mkScreen("❭ 运行 rm -rf -- /tmp/demo-cache")
+	if devinTypedWhole(scrRmSpaceRemoved, "运行 rm -rf -- /tmp/ demo-cache") {
+		t.Fatal("intra-line removed space must be refused by devinTypedWhole")
+	}
+
+	// Mid-word English soft-wrap and space-boundary soft-wrap both pass;
+	// appended text is refused.
 	midWord := strings.Join([]string{rule44, "❭ Refactor authenti", "  cation middleware", rule44, "SWE-2 High"}, "\n") + "\n"
 	if !devinTypedWhole(midWord, "Refactor authentication middleware") {
 		t.Fatal("mid-word wrapped English draft must pass devinTypedWhole")
 	}
+	if w, k := devinInInput(midWord, "Refactor authentication middleware"); !w || !k {
+		t.Errorf("mid-word wrapped English draft: devinInInput = (%v, %v), want (true, true)", w, k)
+	}
 	if devinTypedWhole(midWord, "Refactor authentication") {
 		t.Fatal("mid-word wrapped draft with extra text must be refused")
+	}
+	spaceWrap := strings.Join([]string{rule44, "❭ Refactor authentication", "  middleware", rule44, "SWE-2 High"}, "\n") + "\n"
+	if !devinTypedWhole(spaceWrap, "Refactor authentication middleware") {
+		t.Fatal("space-boundary wrapped draft must pass devinTypedWhole")
+	}
+	if w, k := devinInInput(spaceWrap, "Refactor authentication middleware"); !w || !k {
+		t.Errorf("space-boundary wrapped draft: devinInInput = (%v, %v), want (true, true)", w, k)
+	}
+	if devinTypedWhole(spaceWrap, "Refactor authentication middleware extra") {
+		t.Fatal("space-boundary wrapped draft shorter than target must be refused")
+	}
+	if w, k := devinInInput(narrowAppended, origCJK); w || !k {
+		t.Errorf("appended CJK draft: devinInInput = (%v, %v), want (false, true)", w, k)
+	}
+	if w, k := devinInInput(narrowReplaced, origCJK); w || !k {
+		t.Errorf("replaced CJK draft: devinInInput = (%v, %v), want (false, true)", w, k)
 	}
 }
 

@@ -4570,9 +4570,9 @@ fi
 dv_check_enter() {
   _dv_saved_k=$k
   case $dvwant in ''|*[!0-9a-f]*) exit 20;; esac
+  if [ "$dv_moved" = 1 ]; then sleep 0.15; fi
   front || exit 3
   k=$_dv_saved_k
-  if [ "$dv_moved" = 1 ]; then sleep 0.15; fi
   if [ "$mode" = tmux ]; then dvs=$(tmux -u capture-pane -p -t "$p" 2>/dev/null 9>&-) || exit 20
   else dvs=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || exit 20; fi
   [ -n "$dvs" ] || exit 20

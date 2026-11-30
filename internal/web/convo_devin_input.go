@@ -58,6 +58,37 @@ func devinIdleInput(screen string) error {
 	}
 }
 
+// devinDraftMatchesText reports whether the input box's trimmed lines match
+// text exactly: consecutive whitespace in text (and within each line) is
+// normalized to a single space, intra-line whitespace boundaries must match
+// exactly, and only line-wrap boundaries between consecutive input-box lines
+// may match either a single space (wrapped at a word boundary) or no space
+// (wrapped mid-word or mid-CJK sentence). All lines must consume text to its
+// end.
+func devinDraftMatchesText(lines []string, text string) bool {
+	want := strings.Join(strings.Fields(text), " ")
+	if want == "" || len(lines) == 0 {
+		return false
+	}
+	rem := want
+	matched := 0
+	for _, rawLine := range lines {
+		line := strings.Join(strings.Fields(rawLine), " ")
+		if line == "" {
+			continue
+		}
+		if matched > 0 && strings.HasPrefix(rem, " ") {
+			rem = rem[1:]
+		}
+		if !strings.HasPrefix(rem, line) {
+			return false
+		}
+		rem = rem[len(line):]
+		matched++
+	}
+	return matched > 0 && rem == ""
+}
+
 // devinInInput reports whether a sent message is still sitting in Devin's input box.
 func devinInInput(screen, text string) (waiting, known bool) {
 	s := convo.ParseDevinScreen(screen)
@@ -65,40 +96,28 @@ func devinInInput(screen, text string) (waiting, known bool) {
 	case convo.DevinStateIdle:
 		return false, true
 	case convo.DevinStateWorking:
-		if s.Draft == "" {
+		if len(s.DraftLines) == 0 && s.Draft == "" {
 			return false, true
 		}
 	case convo.DevinStateDraft:
 	default:
 		return false, false
 	}
-	want := strings.Join(strings.Fields(text), "")
-	if want == "" {
+	if strings.TrimSpace(text) == "" {
 		return false, true
 	}
-	got := strings.Join(strings.Fields(s.Draft), "")
-	head := want
-	if len(head) > 24 {
-		head = head[:24]
-	}
-	return strings.Contains(got, head), true
+	return devinDraftMatchesText(s.DraftLines, text), true
 }
 
 // devinTypedWhole reports whether Devin's input box currently holds the exact
-// message that was sent (comparing with all whitespace removed so soft line
-// wrapping inside narrow panes, including mid-word or mid-CJK breaks, still
-// matches while appended or replaced text is refused).
+// message that was sent (preserving intra-line whitespace and tolerating
+// whitespace differences only at input-box soft-wrap boundaries).
 func devinTypedWhole(screen, text string) bool {
 	s := convo.ParseDevinScreen(screen)
 	if s.State != convo.DevinStateDraft {
 		return false
 	}
-	want := strings.Join(strings.Fields(text), "")
-	got := strings.Join(strings.Fields(s.Draft), "")
-	if want == "" || got == "" {
-		return false
-	}
-	return got == want
+	return devinDraftMatchesText(s.DraftLines, text)
 }
 
 // devinBoxPipe mirrors convo.DevinBox on the host, printing the exact same

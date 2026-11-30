@@ -1126,13 +1126,13 @@ func (r *gatedRun) checkDevinReplyEnter(moved bool) int {
 	if r.pg.dvWant == "" {
 		return 20
 	}
-	if !r.front() {
-		return 3
-	}
 	if moved {
 		if !r.sleep(gatedDevinCursorPause) {
 			return 6
 		}
+	}
+	if !r.front() {
+		return 3
 	}
 	raw, ok := r.readPlainScreen(false)
 	if !ok {

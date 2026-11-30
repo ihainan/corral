@@ -1842,6 +1842,10 @@ func (s *Server) apiHerdrReply(w http.ResponseWriter, r *http.Request) {
 // still reach it (see replyToPane).
 const answerSettle = 3 * time.Second
 
+// herdrDialWaitFn is herdr.DialWait (overridable in unit tests to simulate
+// dial-wait contention on SSH auxiliary channels).
+var herdrDialWaitFn = herdr.DialWait
+
 // replyToPane types an answer (keys, or text and Enter) into a herdr pane if
 // its screen is still the one named by digest (and, with still, while it
 // says so: checked right before typing), and writes the outcome.
@@ -1932,11 +1936,11 @@ func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.
 	if text != "" {
 		err = typer.SendInput(ctx, pane, text, []string{"enter"})
 	} else if devinPane && devinWantLabel != "" && len(keys) > 0 && keys[len(keys)-1] == "enter" {
-		// Send arrow keys first (if any), pause briefly for repaint, re-read
-		// the live screen over a fresh herdr connection (herdr serves one
-		// request per connection), and confirm the cursor highlights the exact
-		// chosen option label before sending Enter. On mismatch, abort without
-		// sending Enter or Esc.
+		// Send arrow keys first (if any), pause briefly for repaint, dial the
+		// Enter connection FIRST (so any dial wait completes before the final
+		// check), then re-read the live screen and verify the highlighted
+		// option label matches devinWantLabel before immediately sending Enter.
+		// On dial failure or cursor mismatch, abort without sending Enter or Esc.
 		if len(keys) > 1 {
 			err = typer.SendKeys(ctx, pane, keys[:len(keys)-1])
 			typer.Close()
@@ -1948,29 +1952,32 @@ func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.
 				}
 			}
 			if err == nil {
-				reReader, rerr := herdr.DialWait(ctx, sess.Client(), socket, 2*time.Second)
-				if rerr != nil {
-					s.devinPressed(sess, pane)
-					writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
-					return
-				}
-				afterShown, _, _, rerr := paneScreenCutFor(ctx, reReader, pane, false)
-				reReader.Close()
-				if rerr != nil {
-					s.devinPressed(sess, pane)
-					writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
-					return
-				}
-				sel, ok := convo.DevinApprovalSelectedLabel(afterShown)
-				if !ok || sel != devinWantLabel {
-					s.devinPressed(sess, pane)
-					writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
-					return
-				}
-				enterTyper, terr := herdr.DialWait(ctx, sess.Client(), socket, 2*time.Second)
+				enterTyper, terr := herdrDialWaitFn(ctx, sess.Client(), socket, 2*time.Second)
 				if terr != nil {
 					err = terr
 				} else {
+					reReader, rerr := herdrDialWaitFn(ctx, sess.Client(), socket, 2*time.Second)
+					if rerr != nil {
+						enterTyper.Close()
+						s.devinPressed(sess, pane)
+						writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
+						return
+					}
+					afterShown, _, _, rerr := paneScreenCutFor(ctx, reReader, pane, false)
+					reReader.Close()
+					if rerr != nil {
+						enterTyper.Close()
+						s.devinPressed(sess, pane)
+						writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
+						return
+					}
+					sel, ok := convo.DevinApprovalSelectedLabel(afterShown)
+					if !ok || sel != devinWantLabel {
+						enterTyper.Close()
+						s.devinPressed(sess, pane)
+						writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
+						return
+					}
 					err = enterTyper.SendKeys(ctx, pane, []string{"enter"})
 					enterTyper.Close()
 				}

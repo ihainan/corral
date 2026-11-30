@@ -46,6 +46,7 @@ type DevinScreen struct {
 	Interrupted bool             `json:"interrupted,omitempty"`
 	EscOnce     bool             `json:"esc_once,omitempty"`
 	Draft       string           `json:"draft,omitempty"`
+	DraftLines  []string         `json:"draft_lines,omitempty"`
 	Approval    *DevinApproval   `json:"approval,omitempty"`
 }
 
@@ -283,12 +284,14 @@ func parseDevinBoxed(plainLines, rawLines []string, top, bot int, useANSI bool) 
 		out.State = DevinStateWorking
 		if !isPlaceholder {
 			out.Draft = joined
+			out.DraftLines = parts
 		}
 		return out
 	}
 	if !isPlaceholder {
 		out.State = DevinStateDraft
 		out.Draft = joined
+		out.DraftLines = parts
 		return out
 	}
 	out.State = DevinStateIdle
