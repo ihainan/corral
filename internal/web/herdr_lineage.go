@@ -800,23 +800,38 @@ func resolveLineageEdges(rows []store.AgentLineage, live map[string]livePaneInfo
 	safe := make(map[string]lineageEdge, len(byChild))
 	for pane, e := range byChild {
 		cur := e.parentPane
-		cyclic := false
+		reachedRoot := false
 		for depth := 0; depth < 16; depth++ {
 			if cur == pane {
-				cyclic = true
 				break
 			}
 			next, has := byChild[cur]
 			if !has {
+				reachedRoot = true
 				break
 			}
 			cur = next.parentPane
 		}
-		if !cyclic {
+		if reachedRoot {
 			safe[pane] = e
 		}
 	}
 	return safe
+}
+
+// parentOfLocked resolves pane's confirmed live parent while t.mu is held.
+func (t *lineageTracker) parentOfLocked(pane string) (string, bool) {
+	liveAgents := make(map[string]bool, len(t.live))
+	for k, v := range t.live {
+		if v.Agent != "" && v.Status != herdr.StatusGone {
+			liveAgents[k] = true
+		}
+	}
+	edges := resolveLineageEdges(t.rows, t.live, liveAgents)
+	if e, ok := edges[pane]; ok {
+		return e.parentPane, true
+	}
+	return "", false
 }
 
 // parentOf reports the confirmed live parent pane of pane, applying the same
@@ -826,21 +841,8 @@ func (t *lineageTracker) parentOf(pane string) (string, bool) {
 		return "", false
 	}
 	t.mu.Lock()
-	rows := append([]store.AgentLineage(nil), t.rows...)
-	live := make(map[string]livePaneInfo, len(t.live))
-	liveAgents := make(map[string]bool, len(t.live))
-	for k, v := range t.live {
-		live[k] = v
-		if v.Agent != "" && v.Status != herdr.StatusGone {
-			liveAgents[k] = true
-		}
-	}
-	t.mu.Unlock()
-	edges := resolveLineageEdges(rows, live, liveAgents)
-	if e, ok := edges[pane]; ok {
-		return e.parentPane, true
-	}
-	return "", false
+	defer t.mu.Unlock()
+	return t.parentOfLocked(pane)
 }
 
 // hasDecidedLocked reports whether waiting for a delayed lineage probe for pane
@@ -863,23 +865,25 @@ func (t *lineageTracker) hasDecidedLocked(pane string) bool {
 
 // waitParent returns pane's confirmed live parent pane, waiting up to ctx when
 // lineage has not yet been decided (e.g. a newly spawned subagent awaiting log
-// probe). If still undecided when ctx expires, it returns ("", false) so the
-// caller falls back to top-level handling.
+// probe). Checking parentOfLocked, hasDecidedLocked, and watchLocked under one
+// lock eliminates the race where a confirmed row lands between parentOf and
+// hasDecidedLocked.
 func (t *lineageTracker) waitParent(ctx context.Context, pane string) (string, bool) {
 	if t == nil || pane == "" {
 		return "", false
 	}
 	for {
-		if parent, ok := t.parentOf(pane); ok {
+		t.mu.Lock()
+		if parent, ok := t.parentOfLocked(pane); ok {
+			t.mu.Unlock()
 			return parent, true
 		}
-		t.mu.Lock()
-		decided := t.hasDecidedLocked(pane)
-		ch := t.watchLocked()
-		t.mu.Unlock()
-		if decided {
+		if t.hasDecidedLocked(pane) {
+			t.mu.Unlock()
 			return "", false
 		}
+		ch := t.watchLocked()
+		t.mu.Unlock()
 		select {
 		case <-ch:
 		case <-ctx.Done():

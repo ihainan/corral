@@ -102,6 +102,9 @@ func isASCIIWordRune(r rune) bool {
 // alertText formats a notification's bilingual title and two-line body from the
 // unified action table. Body line 1 is the sanitized reason/question; line 2 is
 // the context (agent · host · project, or parent attribution for subagents).
+// Every outgoing text component (task name, parent name, context line, reason,
+// and final assembled strings) is passed through maskSecrets so credentials can
+// never leak onto a lock screen.
 func alertText(kind alertKind, subagent bool, taskEn, taskZh, reasonEn, reasonZh, ctxEn, ctxZh string) (titleEn, titleZh, bodyEn, bodyZh string) {
 	act, ok := alertActions[kind]
 	if !ok {
@@ -111,8 +114,10 @@ func alertText(kind alertKind, subagent bool, taskEn, taskZh, reasonEn, reasonZh
 	if subagent {
 		actEn, actZh = act.subEn, act.subZh
 	}
-	taskEn = strings.TrimSpace(taskEn)
-	taskZh = strings.TrimSpace(taskZh)
+	// Mask secrets BEFORE clipping so a long token is never half-truncated into
+	// a shorter stub that could evade tokenLike detection.
+	taskEn = strings.TrimSpace(maskSecrets(strings.Join(strings.Fields(taskEn), " ")))
+	taskZh = strings.TrimSpace(maskSecrets(strings.Join(strings.Fields(taskZh), " ")))
 	if taskEn != "" {
 		titleEn = actEn + ": " + clipWords(taskEn, alertTaskMaxEn)
 	} else {
@@ -136,8 +141,12 @@ func alertText(kind alertKind, subagent bool, taskEn, taskZh, reasonEn, reasonZh
 	}
 	rEn := cleanLine(reasonEn)
 	rZh := cleanLine(reasonZh)
-	bodyEn = joinAlertBody(rEn, strings.TrimSpace(ctxEn))
-	bodyZh = joinAlertBody(rZh, strings.TrimSpace(ctxZh))
+	cEn := strings.TrimSpace(maskSecrets(strings.Join(strings.Fields(ctxEn), " ")))
+	cZh := strings.TrimSpace(maskSecrets(strings.Join(strings.Fields(ctxZh), " ")))
+	bodyEn = maskSecrets(joinAlertBody(rEn, cEn))
+	bodyZh = maskSecrets(joinAlertBody(rZh, cZh))
+	titleEn = maskSecrets(titleEn)
+	titleZh = maskSecrets(titleZh)
 	return titleEn, titleZh, bodyEn, bodyZh
 }
 
@@ -299,6 +308,8 @@ func alertContextLine(prog, progZh, host, workspace, taskEn, taskZh string) (str
 
 func subagentContextLine(parentEn, parentZh, prog, progZh, host string) (string, string) {
 	var enParts, zhParts []string
+	parentEn = strings.TrimSpace(maskSecrets(strings.Join(strings.Fields(parentEn), " ")))
+	parentZh = strings.TrimSpace(maskSecrets(strings.Join(strings.Fields(parentZh), " ")))
 	if parentEn != "" {
 		enParts = append(enParts, "Started by '"+clipWords(parentEn, alertParentMaxEn)+"'")
 	}
@@ -312,6 +323,7 @@ func subagentContextLine(parentEn, parentZh, prog, progZh, host string) (string,
 		zhParts = append(zhParts, progZh)
 	}
 	if host != "" {
+		host = maskSecrets(host)
 		enParts = append(enParts, host)
 		zhParts = append(zhParts, host)
 	}
@@ -412,12 +424,15 @@ func (k waitKind) alertKind() alertKind {
 }
 
 type waitAsk struct {
-	kind       waitKind
-	question   string       // concise English summary / screen question
-	questionZh string       // concise Chinese summary / translated question
-	command    string       // extracted first command line for command approvals
-	menu       []waitChoice // choices when asking with a numbered menu
-	complete   bool         // the menu's box is complete and short enough for action buttons
+	kind        waitKind
+	question    string       // concise English summary / screen question
+	questionZh  string       // concise Chinese summary / translated question
+	command     string       // extracted command line(s) for command approvals (unclipped for truncation check)
+	menu        []waitChoice // choices when asking with a numbered menu
+	complete    bool         // the displayed summary is unclipped and shows the whole prompt: buttons may answer it
+	truncated   bool         // true when command or question was truncated for display
+	rawQuestion string       // unformatted question text (used to verify log-vs-screen match)
+	logOptions  []string     // option labels from AskUserQuestion log (used to verify log-vs-screen match)
 }
 
 func (w waitAsk) reasonFor(agent string) (en, zh string) {
@@ -447,15 +462,26 @@ var (
 	waitBorder   = regexp.MustCompile(`^[\s│|╭╮╰╯─━╌┌┐└┘]*$`)
 	waitRuleLine = regexp.MustCompile(`^\s*[╭┌]?[─━╌]{3,}[╮┐]?\s*$`)
 
-	// Key hint and chrome lines shared across agents.
-	waitKeyHint = regexp.MustCompile(`(?i)(?:\b(?:esc|cancel|confirm|navigate|select|submit|amend|shortcuts|queue)\b|shift\+tab|ctrl\+[a-z]|tab\s+to\b|enter\s+to\b|↑/?↓|↑↓)`)
+	// Exact whole-line key-hint patterns matching real Claude Code, Codex, and
+	// Antigravity CLI footers (never matching ordinary prose/questions containing
+	// common words like "select" or "queue").
+	waitKeyHint = regexp.MustCompile(`(?i)^(?:` +
+		`(?:press\s+)?esc(?:\s+to\s+\S.*|\s+or\s+\S.*)?|` +
+		`(?:press\s+)?enter\s+to\s+(?:confirm|select|submit|continue|send|accept)\b.*|` +
+		`(?:press\s+)?tab\s+to\s+(?:queue|amend|switch|cycle|navigate|complete|edit)\b.*|` +
+		`shift\+tab\s+to\s+\S.*|` +
+		`ctrl\+[a-z](?:\s+to\s+\S.*)?|` +
+		`(?:↑/?↓|↑↓|←/?→|←→)\s+to\s+(?:navigate|select|switch|move)\b.*|` +
+		`\?\s+for\s+shortcuts\b.*|` +
+		`notes:\s+press\s+n\b.*` +
+		`)$`)
 
 	// Status bar patterns across Antigravity CLI, Claude Code, and Codex.
 	statusEffortChip   = regexp.MustCompile(`(?i)(?:^|\s|·)\s*(?:low|medium|high|xhigh|max)\s*(?:·|$)`)
 	statusEffortDot    = regexp.MustCompile(`(?i)·\s*(?:low|medium|high|xhigh|max)\b`)
 	statusContextLeft  = regexp.MustCompile(`(?i)\b\d+%\s*(?:context\s+)?left\b|\bcontext\s+left\b`)
 	statusClaudeBar    = regexp.MustCompile(`(?i)(?:bypass permissions|accept edits on|plan mode on|shift\+tab to cycle|background task.*view|thinking (?:on|off)|auto mode\b)`)
-	statusCodexBar     = regexp.MustCompile(`(?i)(?:gpt-\S+|codex|o[1-9]\S*)\s+.*·.*(?:left|~/|/)|tab to queue|ask codex to do`)
+	statusCodexBar     = regexp.MustCompile(`(?i)(?:gpt-\S+|codex|o[1-9]\S*)\s+.*·.*(?:left|~/|/)|^tab to queue\b|ask codex to do`)
 	statusAgyBar       = regexp.MustCompile(`(?i)(?:\?\s*for shortcuts|esc to cancel|\d+\s+task\(s\)|/tasks\b|(?:auto|plan|accept-edits)\s+·)`)
 	statusEmptyPrompt  = regexp.MustCompile(`^[\s│|]*[❯›>]\s*(?:Try\s+"[^"]*"|Ask\s+Codex.*|Type\s+a\s+message.*|Message\s+.*)?$`)
 	statusTokenFooter  = regexp.MustCompile(`(?i)(?:^|\s)[↑↓]\s*[\d.,]+k?\s*tokens\b`)
@@ -465,7 +491,9 @@ var (
 	askEditHeaderRe    = regexp.MustCompile(`(?i)^(?:edit file|write file|create file|update file|modify file)$`)
 
 	// Classification regexes.
-	reReloginText = regexp.MustCompile(`(?i)\b(?:sign in|log in|login|re-?authenticate|session expired|auth(?:entication)? (?:expired|required|failed))\b|重新登录|登录已失效`)
+	// Relogin matches only explicit agent authentication/sign-in prompts, never
+	// bare "login" in file paths (e.g. src/login.ts) or shell commands (cat login.log).
+	reReloginText = regexp.MustCompile(`(?i)(?:^|\s)(?:please\s+(?:sign|log)\s+in(?:\s+again)?|sign\s+in\s+(?:to\s+(?:continue|claude|codex|antigravity)|required|expired)|log\s+in\s+(?:to\s+(?:continue|claude|codex|antigravity)|again|required)|re-?authenticate(?:\s+to\s+continue)?|your\s+session\s+has\s+expired|session\s+expired|authentication\s+(?:expired|required|failed)|invalid\s+api\s+key|oauth\s+token\s+(?:expired|revoked)|select\s+(?:a\s+)?login\s+method|choose\s+(?:a\s+)?login\s+method)\b|请重新登录|需要重新登录|登录已失效|会话已过期`)
 	reConfirmText = regexp.MustCompile(`(?i)\btrust (?:this folder|the contents|the files|this project|this workspace)\b|信任此文件夹|信任这个项目`)
 	rePlanText    = regexp.MustCompile(`(?i)\b(?:implement this plan|ready to code|approve (?:this |the )?plan|exit plan mode|manually approve edits|use auto mode|tell claude what to change)\b|批准.*计划|执行.*计划`)
 	reApproveText = regexp.MustCompile(`(?i)\b(?:do you want to proceed|would you like to proceed|would you like to run|run this command|allow command|would you like to make|do you want to make this edit|do you want to create|do you want to make these changes|do you want to allow|bash command|shell command|edit file|write file|webfetch|web search|mcp tool|permission)\b`)
@@ -487,7 +515,11 @@ func isHintOrStatus(agent, l string) bool {
 	if askScrollNoteLine.MatchString(trimmed) {
 		return true
 	}
-	if len([]rune(trimmed)) <= waitHintMax && waitKeyHint.MatchString(trimmed) {
+	// Never treat a line ending with '?' or '？' as a key hint or status bar.
+	if strings.HasSuffix(trimmed, "?") || strings.HasSuffix(trimmed, "？") {
+		return false
+	}
+	if waitKeyHint.MatchString(trimmed) {
 		return true
 	}
 	if statusContextLeft.MatchString(trimmed) || statusTokenFooter.MatchString(trimmed) {
@@ -497,7 +529,7 @@ func isHintOrStatus(agent, l string) bool {
 	if statusAgyBar.MatchString(trimmed) || agyModeRe.MatchString(trimmed) || agyStatusTaskRe.MatchString(strings.ToLower(trimmed)) {
 		return true
 	}
-	if statusEffortDot.MatchString(trimmed) && !strings.HasSuffix(trimmed, "?") && !strings.HasSuffix(trimmed, "？") {
+	if statusEffortDot.MatchString(trimmed) {
 		// e.g. "Gemini 4 Neon · high", "auto · Gemini 4 Neon · high", "o3 · medium"
 		if len([]rune(trimmed)) <= 80 {
 			return true
@@ -582,13 +614,10 @@ func waitQuestionFor(agent, text string) waitAsk {
 		}
 		q = append([]string{l}, q...)
 	}
-	rawJoined := strings.Join(q, " ")
-	complete := top && len(q) > 0 && len([]rune(rawJoined)) <= waitQuestionMax
-	if !complete && !top {
+	if !top {
 		if len(q) > 3 {
 			q = q[len(q)-3:]
 		}
-		rawJoined = strings.Join(q, " ")
 	}
 
 	kind := classifyWait(q, menu)
@@ -597,14 +626,29 @@ func waitQuestionFor(agent, text string) waitAsk {
 		cmd = extractApprovalCommand(q)
 	}
 	qEn, qZh := formatWaitLines(kind, q, menu)
-	return waitAsk{
-		kind:       kind,
-		question:   clipWords(qEn, waitQuestionMax),
-		questionZh: clipWords(qZh, waitQuestionMax),
-		command:    clipWords(cmd, alertReasonMax),
-		menu:       menu,
-		complete:   complete,
+	w := waitAsk{
+		kind:        kind,
+		question:    qEn,
+		questionZh:  qZh,
+		command:     cmd,
+		menu:        menu,
+		rawQuestion: strings.Join(q, " "),
 	}
+	// Evaluate completeness against the ACTUAL line shown to the user (after
+	// secret masking and alertReasonMax cap): if any part of the command or
+	// question would be clipped, buttons must NOT be attached.
+	rEn, rZh := w.reasonFor(agent)
+	fullEn := strings.Join(strings.Fields(maskSecrets(rEn)), " ")
+	fullZh := strings.Join(strings.Fields(maskSecrets(rZh)), " ")
+	truncated := len([]rune(fullEn)) > alertReasonMax || len([]rune(fullZh)) > alertReasonMax
+	w.truncated = truncated
+	w.complete = top && len(q) > 0 && !truncated
+	w.question = clipWords(qEn, alertReasonMax)
+	w.questionZh = clipWords(qZh, alertReasonMax)
+	if cmd != "" {
+		w.command = clipWords(cmd, alertReasonMax)
+	}
+	return w
 }
 
 // fallbackQuestionOnly handles screens with no numbered menu: strips agy's
@@ -654,9 +698,6 @@ func classifyWait(qLines []string, menu []waitChoice) waitKind {
 	}
 	allText := joined + " " + strings.Join(optLabels, " ")
 
-	if reReloginText.MatchString(allText) {
-		return waitKindRelogin
-	}
 	if reConfirmText.MatchString(allText) {
 		return waitKindConfirm
 	}
@@ -671,6 +712,17 @@ func classifyWait(qLines []string, menu []waitChoice) waitKind {
 			return waitKindApprove
 		}
 	}
+	// Relogin matches only explicit agent auth/sign-in prompts in qLines, never
+	// file paths, shell commands, or approval options.
+	for _, l := range qLines {
+		t := strings.TrimSpace(l)
+		if t == "" || askCommandHeaderRe.MatchString(t) || askEditHeaderRe.MatchString(t) {
+			continue
+		}
+		if reReloginText.MatchString(t) {
+			return waitKindRelogin
+		}
+	}
 	// Simple Yes/No menu with no question-like custom options is typically an approval.
 	if len(menu) == 2 && strings.EqualFold(menu[0].label, "Yes") && strings.EqualFold(menu[1].label, "No") && len(qLines) > 0 {
 		return waitKindApprove
@@ -681,15 +733,17 @@ func classifyWait(qLines []string, menu []waitChoice) waitKind {
 	return waitKindUnknown
 }
 
-// extractApprovalCommand pulls the first command line from a command approval
+// extractApprovalCommand pulls the full command text from a command approval
 // dialog (Claude Code "Bash command", Codex "Would you like to run the following
-// command?", Antigravity "Run this command?").
+// command?", Antigravity "Run this command?"), joining wrapped command lines so
+// a dangerous suffix on a later line is never silently dropped.
 func extractApprovalCommand(qLines []string) string {
 	joined := strings.Join(qLines, " ")
 	if !reCmdPrompt.MatchString(joined) {
 		return ""
 	}
-	for i, l := range qLines {
+	var parts []string
+	for _, l := range qLines {
 		t := strings.TrimSpace(l)
 		if t == "" || askCommandHeaderRe.MatchString(t) {
 			continue
@@ -700,15 +754,14 @@ func extractApprovalCommand(qLines []string) string {
 		if strings.HasSuffix(t, "?") || strings.HasSuffix(t, "？") {
 			continue
 		}
-		// Skip descriptive lines right after a command line if we already skipped
-		// nothing; take the very first non-header, non-question line as the command.
-		_ = i
-		cmd := strings.TrimSpace(strings.TrimPrefix(t, "$ "))
-		if cmd != "" {
-			return cmd
+		if len(parts) == 0 {
+			t = strings.TrimSpace(strings.TrimPrefix(t, "$ "))
+		}
+		if t != "" {
+			parts = append(parts, t)
 		}
 	}
-	return ""
+	return strings.Join(parts, " ")
 }
 
 func formatWaitLines(kind waitKind, qLines []string, menu []waitChoice) (en, zh string) {
@@ -820,6 +873,12 @@ func (s *Server) pendingLogAsk(sessionID string, pane herdr.Pane) (waitAsk, bool
 				if q == "" {
 					return waitAsk{}, false
 				}
+				var opts []string
+				for _, o := range t.Asks[0].Options {
+					if lbl := strings.TrimSpace(o.Label); lbl != "" {
+						opts = append(opts, lbl)
+					}
+				}
 				nOpts := len(t.Asks[0].Options)
 				en, zh := q, q
 				if len(t.Asks) > 1 {
@@ -830,9 +889,12 @@ func (s *Server) pendingLogAsk(sessionID string, pane herdr.Pane) (waitAsk, bool
 					zh = fmt.Sprintf("%s（%d 个选项）", q, nOpts)
 				}
 				return waitAsk{
-					kind:       waitKindQuestion,
-					question:   clipWords(en, waitQuestionMax),
-					questionZh: clipWords(zh, waitQuestionMax),
+					kind:        waitKindQuestion,
+					question:    clipWords(en, alertReasonMax),
+					questionZh:  clipWords(zh, alertReasonMax),
+					truncated:   len([]rune(maskSecrets(en))) > alertReasonMax || len([]rune(maskSecrets(zh))) > alertReasonMax,
+					rawQuestion: q,
+					logOptions:  opts,
 				}, true
 			case "ExitPlanMode":
 				return waitAsk{
@@ -847,6 +909,57 @@ func (s *Server) pendingLogAsk(sessionID string, pane herdr.Pane) (waitAsk, bool
 		return waitAsk{}, false
 	}
 	return waitAsk{}, false
+}
+
+// logAskMatchesScreen confirms that an in-memory cached AskUserQuestion or
+// ExitPlanMode from the log actually matches what is currently drawn on the
+// pane's live screen. Never merges an AskUserQuestion with a command/file
+// approval or an unrelated screen.
+func logAskMatchesScreen(logAsk, scrAsk waitAsk, screenText string) bool {
+	if logAsk.kind == waitKindUnknown {
+		return false
+	}
+	// Never merge a cached log question/plan when the screen shows a different
+	// concrete prompt type (e.g. a Bash command approval or trust dialog).
+	if scrAsk.kind != waitKindUnknown && scrAsk.kind != logAsk.kind {
+		return false
+	}
+	if logAsk.kind == waitKindPlan {
+		return scrAsk.kind == waitKindPlan
+	}
+	if logAsk.kind != waitKindQuestion {
+		return false
+	}
+	plain := strings.ToLower(strings.Join(strings.Fields(sgr.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(screenText), "")), " "))
+	if plain == "" {
+		return false
+	}
+	// 1. Check whether the question text (or its leading prefix if wrapped/long)
+	// appears on the live screen.
+	if q := strings.ToLower(strings.Join(strings.Fields(logAsk.rawQuestion), " ")); q != "" {
+		probe := q
+		if r := []rune(probe); len(r) > 20 {
+			probe = string(r[:20])
+		}
+		if strings.Contains(plain, probe) {
+			return true
+		}
+	}
+	// 2. Check whether at least one of the log question's option labels matches
+	// a menu option on the live screen.
+	for _, opt := range logAsk.logOptions {
+		o := strings.ToLower(strings.TrimSpace(opt))
+		if len([]rune(o)) < 2 {
+			continue
+		}
+		for _, c := range scrAsk.menu {
+			lbl := strings.ToLower(strings.TrimSpace(c.label))
+			if lbl == o || (len([]rune(o)) >= 4 && strings.Contains(lbl, o)) || (len([]rune(lbl)) >= 4 && strings.Contains(o, lbl)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // failedReason returns human-readable English and Chinese explanations for a

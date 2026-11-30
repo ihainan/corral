@@ -61,17 +61,19 @@ const (
 )
 
 type bgPane struct {
-	session string
-	round   int64
-	state   string
-	n       int
-	since   int64 // (unix ms) when the turn ended, as this gateway saw it
-	tries   int
-	far     bool // (its end had no turn record: read further back)
-	due     time.Time
-	settled chan struct{} // closed once it is no longer checking
-	said    string        // what the agent said last in the turn read (see lastSaidIn)
-	failed  string        // the API error the turn read ended on (see failedIn)
+	session     string
+	round       int64
+	state       string
+	n           int
+	since       int64 // (unix ms) when the turn ended, as this gateway saw it
+	turnStart   time.Time
+	tries       int
+	far         bool // (its end had no turn record: read further back)
+	due         time.Time
+	settled     chan struct{} // closed once it is no longer checking
+	said        string        // what the agent said last in the turn read (see lastSaidIn)
+	failed      string        // the API error the turn read ended on (see failedIn)
+	failedFresh bool          // true only when failed is proven to belong to this turn (via prior UUID or turnStart baseline)
 }
 
 // bgProber is one herdr watcher's: of its Claude panes, what each left
@@ -80,6 +82,9 @@ type bgProber struct {
 	mu    sync.Mutex
 	panes map[string]*bgPane
 	taken map[string]string // agent session → the uuid of its last turn record taken
+	// workSince: pane → when this watcher last saw the pane enter working,
+	// used as a baseline on the very first probe before taken has a prior UUID.
+	workSince map[string]time.Time
 	// models: pane → the model its agent session's last turn read was of,
 	// kept across its turns (a pane at work is not among panes).
 	models map[string]paneModel
@@ -94,18 +99,20 @@ type bgProber struct {
 
 // bgRecord is a log's last turn record: its uuid, and the subagents out.
 type bgRecord struct {
-	uuid    string
-	n       int
-	said    string // (the agent's last words before the record: lastSaidIn)
-	failed  string // (the API error the turn ended on: failedIn)
-	model   string // (the model its last answer was of: modelIn)
-	readErr bool   // (an existing log failed to read on the host; distinct from missing)
+	uuid      string
+	n         int
+	said      string    // (the agent's last words before the record: lastSaidIn)
+	failed    string    // (the API error the turn ended on: failedIn)
+	model     string    // (the model its last answer was of: modelIn)
+	ts        time.Time // (the turn_duration record's timestamp, when present)
+	afterTurn bool      // (true when non-sidechain turn messages exist after the turn_duration record)
+	readErr   bool      // (an existing log failed to read on the host; distinct from missing)
 }
 
 type paneModel struct{ session, model string }
 
 func newBgProber(read func(context.Context, []string, int) (map[string]bgRecord, error)) *bgProber {
-	return &bgProber{panes: map[string]*bgPane{}, taken: map[string]string{}, models: map[string]paneModel{}, wake: make(chan struct{}, 1), read: read}
+	return &bgProber{panes: map[string]*bgPane{}, taken: map[string]string{}, workSince: map[string]time.Time{}, models: map[string]paneModel{}, wake: make(chan struct{}, 1), read: read}
 }
 
 // consider: pane's agent is in status (in round, of agent session session):
@@ -114,6 +121,23 @@ func newBgProber(read func(context.Context, []string, int) (map[string]bgRecord,
 func (p *bgProber) consider(pane, agent, status, session string, round int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.workSince == nil {
+		p.workSince = map[string]time.Time{}
+	}
+	if status == herdr.StatusWorking {
+		if _, exists := p.workSince[pane]; !exists {
+			p.workSince[pane] = time.Now()
+		}
+		if len(p.workSince) > maxBgTaken {
+			for pn := range p.workSince {
+				if p.panes[pn] == nil && pn != pane && len(p.workSince) > maxBgTaken {
+					delete(p.workSince, pn)
+				}
+			}
+		}
+	} else if status == herdr.StatusGone {
+		delete(p.workSince, pane)
+	}
 	b := p.panes[pane]
 	ended := status == herdr.StatusDone || status == herdr.StatusIdle
 	if session == "" && ended && b != nil && strings.Contains(strings.ToLower(agent), "claude") {
@@ -137,7 +161,9 @@ func (p *bgProber) consider(pane, agent, status, session string, round int64) {
 	if b != nil {
 		b.settle()
 	}
-	p.panes[pane] = &bgPane{session: session, round: round, state: bgChecking, since: time.Now().UnixMilli(), due: time.Now(), settled: make(chan struct{})}
+	turnStart := p.workSince[pane]
+	delete(p.workSince, pane)
+	p.panes[pane] = &bgPane{session: session, round: round, state: bgChecking, since: time.Now().UnixMilli(), turnStart: turnStart, due: time.Now(), settled: make(chan struct{})}
 	select {
 	case p.wake <- struct{}{}:
 	default:
@@ -187,12 +213,13 @@ func (p *bgProber) said(pane string, round int64) string {
 }
 
 // failed: the API error kind the turn of round ended on, as read at its end
-// ("" where none, not read, or of another round). After await.
+// ("" where none, not read, not proven fresh for this turn, or of another
+// round). After await.
 func (p *bgProber) failed(pane string, round int64) string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	b := p.panes[pane]
-	if b == nil || (round != 0 && b.round != round) || b.state == bgChecking {
+	if b == nil || (round != 0 && b.round != round) || b.state == bgChecking || !b.failedFresh {
 		return ""
 	}
 	return b.failed
@@ -359,8 +386,14 @@ func (p *bgProber) once(ctx context.Context) {
 			if b.state == bgRunning && state == bgNone {
 				backs = append(backs, pane)
 			}
+			// Only trust r.failed for "stopped with an error" notifications when
+			// this turn_duration record is proven to belong to the current turn:
+			// either we already had a prior turn UUID baseline (have && r.uuid != was),
+			// or we recorded turnStart and the record carries a timestamp at/after it,
+			// AND no newer turn messages appear after the turn_duration record.
+			fresh := !r.afterTurn && ((have && r.uuid != was) || (!b.turnStart.IsZero() && !r.ts.IsZero() && !r.ts.Before(b.turnStart)))
 			changed = changed || state != b.state || r.n != b.n || r.failed != b.failed
-			b.state, b.n, b.said, b.failed = state, r.n, r.said, r.failed
+			b.state, b.n, b.said, b.failed, b.failedFresh = state, r.n, r.said, r.failed, fresh
 			b.due = now.Add(bgRecheck)
 			b.settle()
 		}
@@ -528,22 +561,29 @@ func parseBgTails(out []byte) map[string]bgRecord {
 				continue
 			}
 			var r struct {
-				Type    string `json:"type"`
-				Subtype string `json:"subtype"`
-				UUID    string `json:"uuid"`
-				Pending *int   `json:"pendingBackgroundAgentCount"`
-				Side    bool   `json:"isSidechain"`
+				Type      string `json:"type"`
+				Subtype   string `json:"subtype"`
+				UUID      string `json:"uuid"`
+				Timestamp string `json:"timestamp"`
+				Pending   *int   `json:"pendingBackgroundAgentCount"`
+				Side      bool   `json:"isSidechain"`
 			}
 			if json.Unmarshal(l, &r) != nil || r.Type != "system" || r.Subtype != "turn_duration" || r.Side || r.UUID == "" {
 				continue // (cut by the tail's start, or not the record)
 			}
 			rec.uuid = clipStr(r.UUID, 128)
+			if r.Timestamp != "" {
+				if ts, err := time.Parse(time.RFC3339Nano, r.Timestamp); err == nil {
+					rec.ts = ts
+				}
+			}
 			if r.Pending != nil && *r.Pending > 0 {
 				rec.n = min(*r.Pending, 999)
 			}
 			at = i
 			rec.said = lastSaidIn(lines[:i])
 			rec.failed = failedIn(lines[:i])
+			rec.afterTurn = hasTurnActivityAfter(lines[i+1:])
 			break
 		}
 		// (Those back since, with no turn begun after — Claude Code at rest,
@@ -660,6 +700,51 @@ func lastSaidIn(lines [][]byte) string {
 		return oneLineSaid(strings.Join(parts, "\n"))
 	}
 	return ""
+}
+
+// hasTurnActivityAfter reports whether lines (following the latest
+// turn_duration record) contain any non-sidechain assistant message or
+// non-meta user text message, indicating a newer turn has already written
+// output whose turn_duration has not yet been flushed.
+func hasTurnActivityAfter(lines [][]byte) bool {
+	for _, l := range lines {
+		isUser := bytes.Contains(l, []byte(`"type":"user"`))
+		if !isUser && !bytes.Contains(l, []byte(`"type":"assistant"`)) {
+			continue
+		}
+		var r struct {
+			Type    string `json:"type"`
+			Side    bool   `json:"isSidechain"`
+			Meta    bool   `json:"isMeta"`
+			Message struct {
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(l, &r) != nil || r.Side {
+			continue
+		}
+		if r.Type == "assistant" {
+			return true
+		}
+		if r.Type == "user" && !r.Meta {
+			var words string
+			if json.Unmarshal(r.Message.Content, &words) == nil && strings.TrimSpace(words) != "" {
+				return true
+			}
+			var blocks []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			}
+			if json.Unmarshal(r.Message.Content, &blocks) == nil {
+				for _, b := range blocks {
+					if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 // failedIn: the kind of the API error a turn ended on, of lines (a log's

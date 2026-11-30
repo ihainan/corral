@@ -1,7 +1,6 @@
 package web
 
 import (
-	"context"
 	"sync"
 
 	"github.com/ihainan/corral/internal/herdr"
@@ -186,8 +185,12 @@ func (s *Server) chimeOn(sess *term.Session, tr herdr.Transition) {
 				round = x.n
 			}
 			// Subagent completion does not chime (only updates the sidebar).
-			// If lineage is not yet confirmed, wait up to lineageConfirmWait.
-			if _, isSub := s.paneParentWait(context.Background(), sess.ID, tr.Pane.ID); isSub {
+			// If lineage is not yet confirmed, wait up to lineageConfirmWait
+			// (bound to the session's lifetime so closing it aborts cleanly).
+			sctx, scancel := sessionCtx(sess)
+			_, isSub := s.paneParentWait(sctx, sess.ID, tr.Pane.ID)
+			scancel()
+			if isSub || !sessRunning(sess) {
 				return
 			}
 			c.addRound(tr.Pane.ID, sid, round)

@@ -303,6 +303,20 @@ assert.equal(labels.get('~'), '~')
   const proj = buildAgentGroups(rows, { group: 'project', sort: 'recent', nestChildren: true })
   assert.equal(proj.find((g) => g.label === 'a').doneCount, 0)
   assert.equal(proj.find((g) => g.label === 'b').doneCount, 1)
+
+  // Fix #10: Search filtering out the parent MUST still recognize childDone as
+  // a live subagent (via allKeys) and NOT move it to todo or increment doneCount.
+  const allKeys = rows.map((r) => r.key)
+  const searchedOnlyChild = [rows[1]] // only childDone matched search
+  for (const nestChildren of [true, false]) {
+    const filteredGroups = buildAgentGroups(searchedOnlyChild, { group: 'status', sort: 'recent', nestChildren, allKeys })
+    assert.equal(filteredGroups.find((g) => g.kind === 'todo'), undefined, `search nest=${nestChildren} must not put childDone in todo`)
+    const idleGrp = filteredGroups.find((g) => g.kind === 'idle')
+    assert.ok(idleGrp, `search nest=${nestChildren} should place childDone in idle`)
+    assert.equal(idleGrp.doneCount, 0, `search nest=${nestChildren} doneCount must stay 0`)
+  }
+  const projFiltered = buildAgentGroups(searchedOnlyChild, { group: 'project', sort: 'recent', nestChildren: true, allKeys })
+  assert.equal(projFiltered.find((g) => g.label === 'a').doneCount, 0)
 }
 
 console.log('agentOrder: all tests passed')

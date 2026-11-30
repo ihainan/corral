@@ -1157,6 +1157,7 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	lineage.setPoke(again)
 	w.OnEvent = func(event string, data json.RawMessage) {
 		lineage.OnEvent(ctx, event, data)
+		s.noteHerdrPaneEvent(sess.ID, event, data)
 	}
 	// Subagents found back by the prober's own look, the turn's end that
 	// would have told it not seen (two changes in one snapshot): the
@@ -1877,6 +1878,7 @@ const answerSettle = 3 * time.Second
 // its screen is still the one named by digest (and, with still, while it
 // says so: checked right before typing), and writes the outcome.
 func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.Session, socket, pane, digest string, keys []string, text string, still func() bool) {
+	s.notePaneActivity(sess.ID, pane)
 	// Bound to the login: signing out (or being signed out) cancels an
 	// answer still waiting or connecting, and it is checked once more right
 	// before typing.

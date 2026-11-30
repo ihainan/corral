@@ -193,6 +193,58 @@ func TestWaitQuestion(t *testing.T) {
 	if w := waitQuestion(""); w.kind != waitKindUnknown || w.question != "" || w.menu != nil {
 		t.Fatalf("empty: %+v", w)
 	}
+
+	// 7. Fix #1: 200-char command ending with "&& rm -rf x" is truncated -> complete MUST be false (no buttons).
+	longCmd := "echo " + strings.Repeat("a", 185) + " && rm -rf x"
+	w = waitQuestionFor("claude", box("Bash command", "  "+longCmd, "", "Do you want to proceed?", "❯ 1. Yes", "  2. No"))
+	if w.kind != waitKindApprove || w.complete || !w.truncated {
+		t.Fatalf("200-char command must NOT be complete (buttons forbidden): kind=%q complete=%v truncated=%v cmd=%q", w.kind, w.complete, w.truncated, w.command)
+	}
+	// Wrapped multi-line command with dangerous suffix on line 2 -> complete MUST be false too.
+	wrappedBox := box("Bash command", "  echo "+strings.Repeat("b", 120), "  && rm -rf x", "", "Do you want to proceed?", "❯ 1. Yes", "  2. No")
+	w = waitQuestionFor("claude", wrappedBox)
+	if w.kind != waitKindApprove || w.complete || !w.truncated {
+		t.Fatalf("wrapped command with suffix must NOT be complete: kind=%q complete=%v truncated=%v", w.kind, w.complete, w.truncated)
+	}
+
+	// 8. Fix #8: real questions containing "queue" / "select" MUST NOT be dropped by status-bar filter.
+	for _, q := range []string{"Which queue should we use?", "Which option should I select?"} {
+		// Inside a numbered menu:
+		menuScreen := strings.Join([]string{
+			"──────────────────────────────────────",
+			q,
+			"❯ 1. Alpha",
+			"  2. Beta",
+			"Enter to select · ↑/↓ to navigate · Esc to cancel",
+		}, "\n")
+		w = waitQuestionFor("claude", menuScreen)
+		if w.kind != waitKindQuestion || !strings.Contains(w.question, q) {
+			t.Fatalf("menu question %q was stripped: %+v", q, w)
+		}
+		// Standalone trailing question:
+		w = waitQuestionFor("codex", "Analyzed config.\n\n"+q+"\n› Ask Codex to do anything\n? for shortcuts   gpt-5.3-codex high · 100% context left · ~/proj")
+		if w.kind != waitKindQuestion || w.question != q {
+			t.Fatalf("standalone question %q was stripped: %+v", q, w)
+		}
+	}
+
+	// 9. Fix #9: "login" in filenames or shell commands stays approval, not relogin.
+	editLogin := "──────────\n Edit file\n src/login.ts\n Do you want to make this edit to src/login.ts?\n ❯ 1. Yes\n   2. No"
+	w = waitQuestionFor("claude", editLogin)
+	if w.kind != waitKindApprove || w.questionZh != "要修改 src/login.ts 吗？" {
+		t.Fatalf("edit src/login.ts misclassified as %q: %+v", w.kind, w)
+	}
+	catLogin := box("Bash command", "  cat login.log", "", "Do you want to proceed?", "❯ 1. Yes", "  2. No")
+	w = waitQuestionFor("claude", catLogin)
+	if w.kind != waitKindApprove || w.command != "cat login.log" {
+		t.Fatalf("cat login.log misclassified as %q: %+v", w.kind, w)
+	}
+	// Real relogin prompt IS still classified as waitKindRelogin.
+	realRelogin := "──────────\nYour session has expired. Please sign in again.\n❯ 1. Sign in with browser\n  2. Cancel"
+	w = waitQuestionFor("claude", realRelogin)
+	if w.kind != waitKindRelogin {
+		t.Fatalf("real relogin prompt classified as %q, want relogin", w.kind)
+	}
 }
 
 func TestAlertWordingAndTruncation(t *testing.T) {
@@ -223,6 +275,19 @@ func TestAlertWordingAndTruncation(t *testing.T) {
 	}
 	if !strings.Contains(bZh, "\n由「博客改版」派出 · Codex · 101") || !strings.Contains(bEn, "\nStarted by 'Blog redesign' · Codex · 101") {
 		t.Fatalf("subagent bodies:\nen=%q\nzh=%q", bEn, bZh)
+	}
+
+	// Fix #3: secrets in title, parent task name, and context line are ALL masked.
+	secretParent := "deploy ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8 now"
+	secCtxEn, secCtxZh := subagentContextLine(secretParent, secretParent, "Antigravity CLI", "Antigravity CLI", "101")
+	tEn, tZh, bEn, bZh = alertText(alertApprove, true, "fix password=demo123 login", "修复 password=demo123 登录", "Run check", "运行检查", secCtxEn, secCtxZh)
+	for _, out := range []string{tEn, tZh, bEn, bZh} {
+		if strings.Contains(out, "demo123") || strings.Contains(out, "ghp_A1b2C3d4") {
+			t.Fatalf("secret leaked in notification output: %q", out)
+		}
+	}
+	if !strings.Contains(tEn, "password=…") || !strings.Contains(tZh, "password=…") {
+		t.Fatalf("expected masked password in titles: en=%q zh=%q", tEn, tZh)
 	}
 }
 

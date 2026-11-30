@@ -1,8 +1,11 @@
 package web
 
 import (
+	"context"
+	"encoding/json"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,9 +20,11 @@ import (
 // deterministic, fast unit tests, restoring everything on cleanup.
 func withNotifyTestTiming(t *testing.T, screenFn func(*term.Session, string) (string, string, bool)) (notes *[]notify.Note, mu *sync.Mutex) {
 	t.Helper()
+	notifyTimingMu.Lock()
 	origScreen := waitScreenDelay
 	origConfirm := waitConfirmDelays
 	origSub := subagentNotifyDelay
+	origSubCheck := subagentCheckInterval
 	origLineage := lineageConfirmWait
 	origScreenHook := waitScreenHook
 	origSendHook := sendAlertHook
@@ -27,6 +32,7 @@ func withNotifyTestTiming(t *testing.T, screenFn func(*term.Session, string) (st
 	waitScreenDelay = 15 * time.Millisecond
 	waitConfirmDelays = []time.Duration{25 * time.Millisecond, 25 * time.Millisecond}
 	subagentNotifyDelay = 70 * time.Millisecond
+	subagentCheckInterval = 15 * time.Millisecond
 	lineageConfirmWait = 80 * time.Millisecond
 	waitScreenHook = screenFn
 
@@ -38,14 +44,18 @@ func withNotifyTestTiming(t *testing.T, screenFn func(*term.Session, string) (st
 		m.Unlock()
 		return true
 	}
+	notifyTimingMu.Unlock()
 
 	t.Cleanup(func() {
+		notifyTimingMu.Lock()
 		waitScreenDelay = origScreen
 		waitConfirmDelays = origConfirm
 		subagentNotifyDelay = origSub
+		subagentCheckInterval = origSubCheck
 		lineageConfirmWait = origLineage
 		waitScreenHook = origScreenHook
 		sendAlertHook = origSendHook
+		notifyTimingMu.Unlock()
 	})
 	return &got, &m
 }
@@ -353,12 +363,13 @@ func TestFailedTurnSendsErrorStop(t *testing.T) {
 	settled := make(chan struct{})
 	close(settled)
 	bg.panes["w1:p1"] = &bgPane{
-		session: bgSid1,
-		round:   0,
-		state:   bgNone,
-		settled: settled,
-		failed:  "rate_limit",
-		said:    "API Error: 429 rate_limit_error",
+		session:     bgSid1,
+		round:       0,
+		state:       bgNone,
+		settled:     settled,
+		failed:      "rate_limit",
+		failedFresh: true,
+		said:        "API Error: 429 rate_limit_error",
 	}
 	s.herdrSocks.setBg(sessID, bg)
 
@@ -469,3 +480,320 @@ func TestClaudePendingLogAsk(t *testing.T) {
 		t.Fatalf("question bodyZh = %q", n.BodyZh)
 	}
 }
+
+// 8. Fix #1: A truncated 200-char command ending with "&& rm -rf x" MUST NOT
+// attach approve/reject action buttons; tapping opens the conversation page.
+func TestTruncatedCommandHasNoApproveButtons(t *testing.T) {
+	longCmd := "echo " + strings.Repeat("a", 185) + " && rm -rf x"
+	scr := strings.Join([]string{
+		"╭──────────────────────────────────────╮",
+		"│ Bash command                         │",
+		"│   " + longCmd + " │",
+		"│ Do you want to proceed?              │",
+		"│ ❯ 1. Yes                             │",
+		"│   2. No                              │",
+		"╰──────────────────────────────────────╯",
+		"Esc to cancel",
+	}, "\n")
+	notes, mu := withNotifyTestTiming(t, func(_ *term.Session, _ string) (string, string, bool) {
+		return scr, "dig-long", true
+	})
+	sessID := "1234abcd5678ef00"
+	pane := herdr.Pane{ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusBlocked, Label: "发布脚本"}
+	snap := &herdr.Snapshot{Workspaces: []herdr.Workspace{{ID: "w1", Label: "Proj"}}, Panes: []herdr.Pane{pane}}
+	s, sess, host := newTestNotifyServer(sessID, snap, nil)
+
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	got := waitForNotes(t, notes, mu, 1, 300*time.Millisecond)
+	if len(got) != 1 {
+		t.Fatalf("expected 1 alert, got %d", len(got))
+	}
+	n := got[0]
+	if len(n.Actions) != 0 || n.Answer != "" {
+		t.Fatalf("truncated command MUST NOT carry action buttons: actions=%+v answer=%q", n.Actions, n.Answer)
+	}
+	if n.URL != agentAddress(sessID, "w1:p1") {
+		t.Fatalf("expected conversation URL %q, got %q", agentAddress(sessID, "w1:p1"), n.URL)
+	}
+}
+
+// 9. Fix #2: Stale cached AskUserQuestion MUST NEVER merge with a live command
+// approval screen (nor an unrelated menu); matching AskUserQuestion DOES merge.
+func TestStaleLogAskNotMergedWithLiveApproval(t *testing.T) {
+	approveScr := strings.Join([]string{
+		"╭──────────────────────────────────────╮",
+		"│ Bash command                         │",
+		"│   rm -rf build                       │",
+		"│ Do you want to proceed?              │",
+		"│ ❯ 1. Yes                             │",
+		"│   2. No                              │",
+		"╰──────────────────────────────────────╯",
+		"Esc to cancel",
+	}, "\n")
+	notes, mu := withNotifyTestTiming(t, func(_ *term.Session, _ string) (string, string, bool) {
+		return approveScr, "dig-bash", true
+	})
+	sessID := "2234abcd5678ef00"
+	pane := herdr.Pane{ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusBlocked, Label: "博客改版"}
+	snap := &herdr.Snapshot{Workspaces: []herdr.Workspace{{ID: "w1", Label: "ZGCAI-Blog"}}, Panes: []herdr.Pane{pane}}
+	s, sess, host := newTestNotifyServer(sessID, snap, nil)
+	p := convo.NewClaude()
+	p.Feed([]byte(`{"type":"assistant","uuid":"a1","message":{"role":"assistant","content":[{"type":"tool_use","id":"q1","name":"AskUserQuestion","input":{"questions":[{"question":"首页用哪种布局？","options":[{"label":"单栏"},{"label":"双栏"}]}]}}]}}` + "\n"))
+	s.convos.m = map[string]*convoState{sessID + "\x00w1:p1": {parser: p}}
+
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "ZGCAI-Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	got := waitForNotes(t, notes, mu, 1, 300*time.Millisecond)
+	if len(got) != 1 {
+		t.Fatalf("expected 1 alert, got %d", len(got))
+	}
+	n := got[0]
+	if n.TitleZh != "需要批准：博客改版" || !strings.Contains(n.BodyZh, "rm -rf build") || strings.Contains(n.BodyZh, "首页用哪种布局") {
+		t.Fatalf("stale AskUserQuestion polluted live Bash approval: title=%q body=%q", n.TitleZh, n.BodyZh)
+	}
+	if len(n.Actions) != 2 || n.Actions[0].TitleZh != "允许这一次" {
+		t.Fatalf("live Bash approval buttons missing: %+v", n.Actions)
+	}
+
+	// Matching AskUserQuestion screen + log DOES merge and keeps buttons.
+	matchingScr := strings.Join([]string{
+		"──────────────────────────────────────",
+		"←  ☐ Layout  ✔ Submit  →",
+		"首页用哪种布局？",
+		"❯ 1. 单栏",
+		"  2. 双栏",
+		"Enter to select · ↑/↓ to navigate · Esc to cancel",
+	}, "\n")
+	notifyTimingMu.Lock()
+	waitScreenHook = func(_ *term.Session, _ string) (string, string, bool) {
+		return matchingScr, "dig-ask", true
+	}
+	notifyTimingMu.Unlock()
+	w, dig := s.readWaitAsk(sess, pane)
+	if w.kind != waitKindQuestion || !w.complete || dig != "dig-ask" || !strings.Contains(w.questionZh, "首页用哪种布局") || len(w.menu) != 2 {
+		t.Fatalf("matching AskUserQuestion failed to merge: %+v dig=%q", w, dig)
+	}
+}
+
+// 10. Fix #4: First bgProber probe without a baseline MUST NOT report a
+// previous turn's error as "stopped with an error"; with a prior UUID or
+// turnStart baseline it DOES report "stopped with an error".
+func TestBgFailedBaselinePreventsStaleErrorAlert(t *testing.T) {
+	notes, mu := withNotifyTestTiming(t, nil)
+	sessID := "3234abcd5678ef00"
+	pane := herdr.Pane{
+		ID:           "w1:p1",
+		WorkspaceID:  "w1",
+		Agent:        "claude",
+		AgentStatus:  herdr.StatusDone,
+		Label:        "修复登录",
+		AgentSession: &herdr.AgentSessionInfo{Value: bgSid1},
+	}
+	snap := &herdr.Snapshot{Workspaces: []herdr.Workspace{{ID: "w1", Label: "Proj"}}, Panes: []herdr.Pane{pane}}
+	s, sess, host := newTestNotifyServer(sessID, snap, nil)
+
+	oldTS := time.Now().Add(-2 * time.Minute).UTC().Format(time.RFC3339Nano)
+	oldTail := "\n@@corral-bg " + bgSid1 + "\n" + strings.Join([]string{
+		`{"type":"user","uuid":"u1","message":{"content":"first"}}`,
+		`{"type":"assistant","uuid":"a1","isApiErrorMessage":true,"error":"rate_limit","message":{"content":[{"type":"text","text":"429"}]}}`,
+		`{"type":"system","subtype":"turn_duration","uuid":"t-old","timestamp":"` + oldTS + `"}`,
+		`{"type":"user","uuid":"u2","message":{"content":"second"}}`,
+		`{"type":"assistant","uuid":"a2","message":{"content":[{"type":"text","text":"All good now."}]}}`,
+	}, "\n")
+
+	// Case A: First probe with no prior baseline (and newer reply after old turn_duration)
+	// -> MUST fall back to quiet "已完成", NOT "出错停止".
+	bg := newBgProber(func(context.Context, []string, int) (map[string]bgRecord, error) {
+		return parseBgTails([]byte(oldTail)), nil
+	})
+	s.herdrSocks.setBg(sessID, bg)
+	bg.consider("w1:p1", "claude", herdr.StatusDone, bgSid1, 1)
+	bg.once(context.Background())
+	if got := bg.failed("w1:p1", 1); got != "" {
+		t.Fatalf("first probe without baseline reported stale failed=%q", got)
+	}
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusDone})
+	got := waitForNotes(t, notes, mu, 1, 300*time.Millisecond)
+	if len(got) != 1 || got[0].TitleZh != "已完成：修复登录" || !got[0].Quiet {
+		t.Fatalf("stale error should fall back to quiet Done: %+v", got)
+	}
+
+	// Case B: Subsequent turn with prior taken UUID baseline ("t-old" -> "t-new") -> reports "出错停止".
+	newTS := time.Now().UTC().Format(time.RFC3339Nano)
+	newTail := "\n@@corral-bg " + bgSid1 + "\n" + strings.Join([]string{
+		`{"type":"user","uuid":"u3","message":{"content":"third"}}`,
+		`{"type":"assistant","uuid":"a3","isApiErrorMessage":true,"error":"rate_limit","message":{"content":[{"type":"text","text":"429"}]}}`,
+		`{"type":"system","subtype":"turn_duration","uuid":"t-new","timestamp":"` + newTS + `"}`,
+	}, "\n")
+	bg.read = func(context.Context, []string, int) (map[string]bgRecord, error) {
+		return parseBgTails([]byte(newTail)), nil
+	}
+	bg.consider("w1:p1", "claude", herdr.StatusWorking, bgSid1, 2)
+	bg.consider("w1:p1", "claude", herdr.StatusDone, bgSid1, 3)
+	bg.once(context.Background())
+	if got := bg.failed("w1:p1", 3); got != "rate_limit" {
+		t.Fatalf("fresh failed turn with baseline got %q, want rate_limit", got)
+	}
+}
+
+// 11. Fix #5: Closing a session while waiting on lineage confirmation MUST NOT
+// send a completion notification.
+func TestSessionClosedDuringLineageWaitSendsNoDone(t *testing.T) {
+	notes, mu := withNotifyTestTiming(t, nil)
+	notifyTimingMu.Lock()
+	lineageConfirmWait = 250 * time.Millisecond
+	notifyTimingMu.Unlock()
+
+	h := newHarness(t)
+	admin := h.admin()
+	hd := newFakeHerdr(t)
+	_, id := herdrReplyEnv(t, h, admin, hd)
+	me := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+	sess, err := h.srv.terms.Get(me, id)
+	if err != nil {
+		t.Fatalf("get session: %v", err)
+	}
+	host := &store.Host{ID: sess.HostID, Name: "101"}
+	lt := makeLineageTracker(
+		map[string]livePaneInfo{
+			"w1:p1": {PaneID: "w1:p1", WorkspaceID: "w1", TerminalID: "t-parent", Agent: "claude", Status: herdr.StatusWorking},
+			"w1:p2": {PaneID: "w1:p2", WorkspaceID: "w1", TerminalID: "t-child", Agent: "codex", Status: herdr.StatusDone},
+		},
+		nil, // undecided -> enters waitParent
+	)
+	h.srv.herdrSocks.setLineage(id, lt)
+	rs := newSeenRounds(nil, nil)
+	rs.changed("w1:p2", herdr.StatusDone, "")
+	h.srv.herdrSocks.setRounds(id, rs)
+
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{
+		Pane:      herdr.Pane{ID: "w1:p2", WorkspaceID: "w1", Agent: "codex", AgentStatus: herdr.StatusDone, Label: "关闭测试"},
+		Workspace: "Proj",
+		From:      herdr.StatusWorking,
+		To:        herdr.StatusDone,
+	})
+	// Close session & clear watcher state while paneParentWait is still waiting.
+	time.Sleep(30 * time.Millisecond)
+	h.srv.herdrSocks.set(id, "")
+	h.srv.terms.CloseHost(me, sess.HostID, "closed in test")
+
+	time.Sleep(320 * time.Millisecond)
+	mu.Lock()
+	got := append([]notify.Note(nil), (*notes)...)
+	mu.Unlock()
+	if len(got) != 0 {
+		t.Fatalf("closed session still sent done alert: %+v", got)
+	}
+}
+
+// 12. Fix #6: Concurrent write of confirmed lineage during waitParent MUST NOT
+// race into returning ("", false).
+func TestWaitParentConcurrentConfirmNoRace(t *testing.T) {
+	for iter := 0; iter < 50; iter++ {
+		lt := makeLineageTracker(
+			map[string]livePaneInfo{
+				"w1:p1": {PaneID: "w1:p1", WorkspaceID: "w1", TerminalID: "t-parent", Agent: "claude", Status: herdr.StatusWorking},
+				"w1:p2": {PaneID: "w1:p2", WorkspaceID: "w1", TerminalID: "t-child", Agent: "codex", Status: herdr.StatusDone},
+			},
+			nil,
+		)
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			lt.mu.Lock()
+			lt.rows = []store.AgentLineage{
+				{ChildPane: "w1:p2", ChildTermID: "t-child", ParentPane: "w1:p1", ParentTermID: "t-parent", State: store.LineageConfirmed, Source: store.LineageToolLog},
+			}
+			lt.signalLocked()
+			lt.mu.Unlock()
+		}()
+		parent, ok := lt.waitParent(ctx, "w1:p2")
+		wg.Wait()
+		cancel()
+		if !ok || parent != "w1:p1" {
+			t.Fatalf("iter %d: waitParent raced and returned (%q, %v), want (\"w1:p1\", true)", iter, parent, ok)
+		}
+	}
+}
+
+// 13. Fix #7: Subagent 30s delay resets when input events or screen-digest
+// changes occur while status stays blocked.
+func TestSubagentDelayResetsOnInputOrScreenChange(t *testing.T) {
+	approveScreen := strings.Join([]string{
+		"──────────────────────────────────────",
+		"Would you like to run the following command?",
+		"  $ npm test",
+		"❯ 1. Yes, proceed (y)",
+		"  2. No, cancel",
+		"Press enter to confirm or esc to cancel",
+	}, "\n")
+	var digSeq atomic.Int32
+	digSeq.Store(1)
+	notes, mu := withNotifyTestTiming(t, func(_ *term.Session, _ string) (string, string, bool) {
+		return approveScreen, "dig-" + string(rune('0'+digSeq.Load())), true
+	})
+	notifyTimingMu.Lock()
+	subagentNotifyDelay = 80 * time.Millisecond
+	subagentCheckInterval = 15 * time.Millisecond
+	notifyTimingMu.Unlock()
+
+	sessID := "4234abcd5678ef00"
+	snap := &herdr.Snapshot{
+		Workspaces: []herdr.Workspace{{ID: "w1", Label: "ZGCAI-Blog"}},
+		Panes: []herdr.Pane{
+			{ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusWorking, Label: "博客改版", TerminalID: "t-parent"},
+			{ID: "w1:p2", WorkspaceID: "w1", Agent: "codex", AgentStatus: herdr.StatusBlocked, Label: "WP2 下载按钮", TerminalID: "t-child"},
+		},
+	}
+	lt := makeLineageTracker(
+		map[string]livePaneInfo{
+			"w1:p1": {PaneID: "w1:p1", WorkspaceID: "w1", TerminalID: "t-parent", Agent: "claude", Status: herdr.StatusWorking},
+			"w1:p2": {PaneID: "w1:p2", WorkspaceID: "w1", TerminalID: "t-child", Agent: "codex", Status: herdr.StatusBlocked},
+		},
+		[]store.AgentLineage{
+			{ChildPane: "w1:p2", ChildTermID: "t-child", ParentPane: "w1:p1", ParentTermID: "t-parent", State: store.LineageConfirmed, Source: store.LineageMetadata},
+		},
+	)
+	s, sess, host := newTestNotifyServer(sessID, snap, lt)
+
+	// Case A: herdr pane_updated event arrives at 50ms -> resets 80ms timer so
+	// nothing fires at 90ms; fires after quiet 80ms window finishes.
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "ZGCAI-Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	time.Sleep(50 * time.Millisecond)
+	s.noteHerdrPaneEvent(sessID, "pane_updated", json.RawMessage(`{"pane_id":"w1:p2"}`))
+	time.Sleep(45 * time.Millisecond) // t=95ms (past original 80ms, only 45ms after input)
+	mu.Lock()
+	earlyCount := len(*notes)
+	mu.Unlock()
+	if earlyCount != 0 {
+		t.Fatalf("subagent alert fired despite input activity resetting timer: %d", earlyCount)
+	}
+	got := waitForNotes(t, notes, mu, 1, 250*time.Millisecond)
+	if len(got) != 1 || got[0].TitleZh != "子智能体需要批准：WP2 下载按钮" {
+		t.Fatalf("expected subagent alert after quiet window, got %+v", got)
+	}
+
+	// Case B: screen digest changes while blocked, then status leaves blocked
+	// during the reset window -> no second alert is sent.
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "ZGCAI-Blog", From: herdr.StatusBlocked, To: herdr.StatusWorking})
+	mu.Lock()
+	*notes = nil
+	mu.Unlock()
+
+	digSeq.Store(1)
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "ZGCAI-Blog", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	time.Sleep(45 * time.Millisecond)
+	digSeq.Store(2) // screen changed while still blocked -> resets 80ms timer
+	time.Sleep(50 * time.Millisecond)
+	// Still no alert (was reset), now parent resolves it:
+	s.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "ZGCAI-Blog", From: herdr.StatusBlocked, To: herdr.StatusWorking})
+	time.Sleep(110 * time.Millisecond)
+	mu.Lock()
+	afterChange := len(*notes)
+	mu.Unlock()
+	if afterChange != 0 {
+		t.Fatalf("screen digest change should have reset timer and allowed cancel, got %d notes", afterChange)
+	}
+}
+
