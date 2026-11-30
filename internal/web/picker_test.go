@@ -1,12 +1,16 @@
 package web
 
 import (
+	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/coder/websocket"
 	"golang.org/x/crypto/ssh"
 
 	"github.com/ihainan/corral/internal/config"
@@ -468,5 +472,146 @@ func TestHerdrReconnectFallbackRecordedAsPlainShell(t *testing.T) {
 		if strings.Contains(string(replay), "corral-fallback") {
 			t.Errorf("%s leaked internal fallback marker: %q", tc.label, string(replay))
 		}
+	}
+}
+
+// A host whose login startup delays 1 second (past Manager.Start's 400ms
+// initial wait) before running the tmux/herdr fallback wrapper must still be
+// downgraded to a plain shell (persistence="none", no_mux=true), removed from
+// open_tabs, never leak the internal OSC marker to the user, and notify a
+// live WebSocket viewer so the frontend shows the plain-terminal hint banner.
+func TestLateFallbackSlowShellRecordsPlainRemovesTabAndNotifiesFrontend(t *testing.T) {
+	for _, tc := range []struct {
+		label      string
+		open       map[string]any
+		wantNotice string
+	}{
+		{label: "tmux_slow_shell", open: map[string]any{"kind": "tmux", "name": "work"}, wantNotice: "这台主机未安装 tmux"},
+		{label: "herdr_slow_shell", open: map[string]any{"kind": "herdr", "name": "work"}, wantNotice: "这台主机未安装 herdr"},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			h := newHarness(t)
+			admin := h.admin()
+			srv, hostID := pickerHost(t, h, admin, false, "password")
+			home := t.TempDir()
+			sys := filepath.Join(t.TempDir(), "sys")
+			os.MkdirAll(sys, 0o755)
+			if sh, err := exec.LookPath("sh"); err == nil {
+				os.Symlink(sh, filepath.Join(sys, "sh"))
+			}
+			if slp, err := exec.LookPath("sleep"); err == nil {
+				os.Symlink(slp, filepath.Join(sys, "sleep"))
+			}
+			fakeShell := filepath.Join(sys, "fake-shell")
+			os.WriteFile(fakeShell, []byte("#!/bin/sh\nread _x\n"), 0o755)
+			realExec := testutil.ShellExec(home, func(cmd string) bool {
+				return strings.HasPrefix(cmd, "sh -c ")
+			}, "PATH="+sys, "SHELL="+fakeShell)
+			// Simulate a slow login profile: output MOTD immediately, sleep 1s
+			// (past the 400ms initial fallbackWait), then execute the wrapper.
+			srv.HandleExec(func(cmd string) func(ch ssh.Channel) {
+				if !strings.Contains(cmd, "corral-fallback") {
+					return realExec(cmd)
+				}
+				return func(ch ssh.Channel) {
+					_, _ = ch.Write([]byte("slow profile starting...\r\n"))
+					time.Sleep(1 * time.Second)
+					if fn := realExec(cmd); fn != nil {
+						fn(ch)
+						return
+					}
+					ch.Close()
+				}
+			})
+
+			r := admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": tc.open})
+			mustStatus(t, r, 201, tc.label)
+			sessID := r.json()["id"].(string)
+
+			// Connect a live terminal WebSocket viewer before the 1s delayed marker arrives.
+			ws, err := h.dialWS(admin, sessID, "")
+			if err != nil {
+				t.Fatalf("dialWS: %v", err)
+			}
+			defer ws.CloseNow()
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			gotMeta := false
+			var termOut strings.Builder
+			for !gotMeta {
+				typ, data, err := ws.Read(ctx)
+				if err != nil {
+					t.Fatalf("ws read waiting for late fallback meta: %v (output=%q)", err, termOut.String())
+				}
+				if typ == websocket.MessageBinary && len(data) > 8 {
+					termOut.Write(data[8:])
+					continue
+				}
+				if typ == websocket.MessageText {
+					var msg struct {
+						T           string `json:"t"`
+						Persistence string `json:"persistence"`
+						MuxSession  string `json:"mux_session"`
+						NoMux       bool   `json:"no_mux"`
+					}
+					if json.Unmarshal(data, &msg) == nil && msg.T == "meta" {
+						if msg.Persistence != "none" || msg.MuxSession != "" || !msg.NoMux {
+							t.Fatalf("unexpected fallback meta message: %s", string(data))
+						}
+						gotMeta = true
+					}
+				}
+			}
+
+			// Wait briefly for the open_tabs deletion and session info update to settle.
+			deadline := time.Now().Add(3 * time.Second)
+			for len(h.tabs()) != 0 && time.Now().Before(deadline) {
+				time.Sleep(20 * time.Millisecond)
+			}
+			if tabs := h.tabs(); len(tabs) != 0 {
+				t.Fatalf("stale open_tab remained after late fallback: %+v", tabs)
+			}
+
+			// GET /api/sessions must report plain shell with no_mux=true.
+			list := admin.do("GET", "/api/sessions", nil)
+			mustStatus(t, list, 200, "list sessions")
+			var items []map[string]any
+			if err := json.Unmarshal(list.Body, &items); err != nil {
+				t.Fatalf("decode sessions: %v", err)
+			}
+			var found map[string]any
+			for _, it := range items {
+				if it["id"] == sessID {
+					found = it
+					break
+				}
+			}
+			if found == nil {
+				t.Fatalf("session %s not in /api/sessions", sessID)
+			}
+			if found["persistence"] != "none" || found["mux_session"] != "" && found["mux_session"] != nil || found["no_mux"] != true {
+				t.Fatalf("session not recorded as plain shell after late fallback: %v", found)
+			}
+
+			// Verify internal marker never leaked to viewer or replay buffer, and bilingual notice arrived.
+			uid := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+			sess, err := h.terms.Get(uid, sessID)
+			if err != nil {
+				t.Fatalf("get session: %v", err)
+			}
+			sub, replay, _, _, _, err := sess.Attach(0, false)
+			if err != nil {
+				t.Fatalf("attach replay: %v", err)
+			}
+			sess.Detach(sub)
+			combined := termOut.String() + "\n" + string(replay)
+			if strings.Contains(combined, "corral-fallback") || strings.Contains(combined, "corral-mux-ok") {
+				t.Fatalf("internal fallback marker leaked to terminal output: %q", combined)
+			}
+			if !strings.Contains(string(replay), tc.wantNotice) {
+				t.Fatalf("replay missing bilingual notice %q: %q", tc.wantNotice, string(replay))
+			}
+		})
 	}
 }

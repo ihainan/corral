@@ -24,9 +24,18 @@ var (
 
 const (
 	setupTimeout = 20 * time.Second // PTY + shell request after the SSH handshake
-	fallbackWait = 400 * time.Millisecond // max wait for PTY mux/fallback startup marker
-	exitedLinger = 5 * time.Minute  // ended sessions stay listed so a returning tab sees why
-	keptEndedMax = 10               // ended sessions kept per user
+	// fallbackWait bounds how long Start holds back HTTP 201 waiting for a fast
+	// PTY mux/fallback marker. On timeout, output is already streaming to the
+	// user and muxProbe stays active up to fallbackLateWindow / fallbackLateMaxBytes.
+	fallbackWait = 400 * time.Millisecond
+	// fallbackLateWindow and fallbackLateMaxBytes cap late fallback detection
+	// for hosts whose login files (.bashrc, NFS home, conda/nvm init) delay the
+	// wrapper past fallbackWait: 30s and 64 KiB easily cover slow profiles and
+	// verbose MOTDs while ensuring marker scanning does not run forever.
+	fallbackLateWindow   = 30 * time.Second
+	fallbackLateMaxBytes = 64 << 10
+	exitedLinger         = 5 * time.Minute // ended sessions stay listed so a returning tab sees why
+	keptEndedMax         = 10              // ended sessions kept per user
 )
 
 type Manager struct {
@@ -198,6 +207,10 @@ type StartOptions struct {
 	// keeps it (the web package's open_tabs). An error gives up: the
 	// connection is closed, the session never published.
 	Register func(ctx context.Context, s *Session) error
+	// OnFallback, when set, is called asynchronously if a tmux/herdr session
+	// emits its plain-shell fallback marker after Start's initial fallbackWait
+	// (so callers can drop any open_tabs entry and notify connected viewers).
+	OnFallback func(s *Session)
 	// IdleSince, when not zero, is since when nobody has looked at the
 	// session (a session opened again keeps its unattended time).
 	IdleSince time.Time
@@ -358,7 +371,7 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 			buf: newRing(ringSize), subs: map[*Sub]struct{}{}, state: StateRunning,
 			cols: cols, rows: rows, ptySize: [2]int{cols, rows}, winch: sess.WindowChange, idleSince: time.Now(), finished: make(chan struct{}), uploads: make(chan struct{}, 2),
 			onAlert: m.OnAlert, alertq: m.alerts, spill: m.spill, ends: &m.ends,
-			mux: newMuxProbe(fallbackNonce),
+			mux: newMuxProbe(fallbackNonce, time.Now()), onFallback: opt.OnFallback,
 		}
 		if !opt.IdleSince.IsZero() {
 			s.idleSince = opt.IdleSince
@@ -374,6 +387,11 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 
 	// abandon drops a session set up after we gave up on it, recording included.
 	abandon := func(st setup) {
+		if st.s != nil {
+			st.s.mu.Lock()
+			st.s.finishMuxProbeLocked()
+			st.s.mu.Unlock()
+		}
 		if st.sess != nil {
 			go func() {
 				_ = st.sess.Wait()
@@ -401,21 +419,29 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 		return nil, st.err
 	}
 	s := st.s
+	earlyFallback := false
 	if s.mux != nil {
-		var fellBack bool
 		select {
-		case fellBack = <-s.mux.ch:
+		case <-s.mux.ch:
 		case <-time.After(fallbackWait):
 		case <-ctx.Done():
 		}
 		s.mu.Lock()
-		s.finishMuxProbeLocked()
-		if fellBack {
+		if s.plainFallback.Load() {
+			earlyFallback = true
 			s.Persistence = "none"
 			s.TmuxSession = ""
 			s.TmuxSessionID = ""
 			s.HerdrSession = ""
 			s.NoMux = true
+		} else if s.mux != nil && !s.mux.done {
+			// Timeout only releases Start so output streams to the user; keep
+			// muxProbe alive until fallbackLateWindow / fallbackLateMaxBytes.
+			if rem := time.Until(s.mux.deadline); rem <= 0 {
+				s.finishMuxProbeLocked()
+			} else {
+				s.mux.timer = time.AfterFunc(rem, s.expireMuxProbe)
+			}
 		}
 		s.mu.Unlock()
 	}
@@ -460,6 +486,16 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 			releaseTerm()
 		}()
 		return nil, gaveUp
+	}
+	var lateFallback func(*Session)
+	s.mu.Lock()
+	s.published = true
+	if !earlyFallback && s.plainFallback.Load() && s.onFallback != nil {
+		lateFallback = s.onFallback
+	}
+	s.mu.Unlock()
+	if lateFallback != nil {
+		go lateFallback(s)
 	}
 
 	go s.writer()

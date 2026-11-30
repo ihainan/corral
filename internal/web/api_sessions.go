@@ -177,7 +177,7 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 	// list: no new connection is made and nothing is sent to the host.)
 	if choice != nil && (choice.Kind == openTmux || choice.Kind == openHerdr) {
 		for _, rs := range s.terms.Running(u.ID, h.ID) {
-			if rs.HostConfig == cfg && sessionKind(rs.Persistence) == choice.Kind && sameMux(choice.Kind, rs.Info().MuxSession, choice.Name) {
+			if rs.HostConfig == cfg && sessionKind(rs.CurrentPersistence()) == choice.Kind && sameMux(choice.Kind, rs.Info().MuxSession, choice.Name) {
 				if s.corrald != nil && rs.Client() != nil {
 					s.corrald.MaybeRetryPendingCleanup(u.ID, h.ID, u.Username, rs.Client())
 				}
@@ -277,7 +277,7 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 			return
 		}
 		for _, rs := range s.terms.Running(u.ID, h.ID) {
-			if rs.HostConfig == cfg && rs.Persistence == store.PersistTmux {
+			if rs.HostConfig == cfg && rs.CurrentPersistence() == store.PersistTmux {
 				taken = append(taken, tmuxSession{Name: rs.CurrentTmuxSession()})
 			}
 		}
@@ -318,7 +318,7 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 		// Also the names of this host's terminals here: one just started may
 		// not be in herdr's list yet.
 		for _, rs := range s.terms.Running(u.ID, h.ID) {
-			if rs.HostConfig == cfg && rs.Persistence == store.PersistHerdr {
+			if rs.HostConfig == cfg && rs.CurrentPersistence() == store.PersistHerdr {
 				taken = append(taken, herdr.SessionInfo{Name: rs.Info().MuxSession})
 			}
 		}
@@ -357,6 +357,7 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 	if opts.Persistence != store.PersistNone {
 		// Kept, to be opened again after a restart (see tabs.go).
 		opts.Register = s.registerOpened(u.ID, h.ID, cfg, loginHash(r))
+		opts.OnFallback = s.onSessionFallback
 	}
 	// Last check before anything runs on the host.
 	if _, err := s.auth.CheckLogin(ctx, loginHash(r)); err != nil || ctx.Err() != nil {
@@ -407,10 +408,10 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 		writeError(w, http.StatusNotFound, "not_found", "no such host")
 		return
 	}
-	if sess.Persistence == store.PersistHerdr {
+	if sess.CurrentPersistence() == store.PersistHerdr {
 		go s.watchHerdr(sess, h)
 	}
-	if sess.Persistence == store.PersistTmux {
+	if sess.CurrentPersistence() == store.PersistTmux {
 		s.bindTmuxSessionIDOnAttach(ctx, sess)
 	}
 	{
@@ -422,7 +423,7 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 	}
 	_ = s.store.TouchHostConnected(r.Context(), u.ID, h.ID)
 	openDetail := map[string]any{"session": sess.ID, "open": choice.Kind}
-	if sess.Persistence == store.PersistNone && choice.Kind != openShell {
+	if sess.CurrentPersistence() == store.PersistNone && choice.Kind != openShell {
 		openDetail["fallback"] = openShell
 	}
 	if mux := sess.Info().MuxSession; mux != "" {
@@ -607,7 +608,7 @@ func (s *Server) apiCloseSession(w http.ResponseWriter, r *http.Request) {
 // end/rename operations always verify against the original session even if no
 // inspect/env call happened first. Failures are logged and never fail attach.
 func (s *Server) bindTmuxSessionIDOnAttach(ctx context.Context, sess *term.Session) {
-	if sess == nil || sess.Persistence != store.PersistTmux || sess.State() != term.StateRunning || sess.Client() == nil {
+	if sess == nil || sess.CurrentPersistence() != store.PersistTmux || sess.State() != term.StateRunning || sess.Client() == nil {
 		return
 	}
 	if sess.CurrentTmuxSessionID() != "" {

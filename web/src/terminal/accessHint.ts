@@ -159,3 +159,29 @@ export function generatedKeyName(hostName: string, maxChars = CREDENTIAL_NAME_MA
   const base = [...trimmed].slice(0, limit).join('').trimEnd()
   return base ? base + suffix : 'corral key'
 }
+
+export interface SessionFallbackMeta {
+  t: 'meta'
+  persistence?: 'none' | 'tmux' | 'herdr'
+  mux_session?: string
+  no_mux?: boolean
+}
+
+export function isSessionFallbackMeta(m: unknown): m is SessionFallbackMeta {
+  if (!m || typeof m !== 'object') return false
+  const rec = m as Record<string, unknown>
+  return rec.t === 'meta' && (rec.persistence === 'none' || rec.no_mux === true)
+}
+
+export function applySessionFallbackMeta<T extends PlainHintSession & { mux_session?: string }>(
+  cur: T | null,
+  m: unknown,
+): T | null {
+  if (!cur || !isSessionFallbackMeta(m)) return cur
+  return {
+    ...cur,
+    persistence: m.persistence ?? 'none',
+    mux_session: m.mux_session ?? '',
+    no_mux: m.no_mux ?? true,
+  }
+}

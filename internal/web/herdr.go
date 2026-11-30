@@ -818,14 +818,18 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	// herdr starts its server when the session attaches; give it a moment.
 	var socket string
 	for attempt := 0; attempt < 10 && ctx.Err() == nil; attempt++ {
+		if sess.CurrentPersistence() != store.PersistHerdr {
+			return
+		}
 		dctx, dcancel := context.WithTimeout(ctx, 10*time.Second)
 		list, err := herdr.Discover(dctx, sess.Client())
 		dcancel()
-		if errors.Is(err, herdr.ErrNotInstalled) {
+		if errors.Is(err, herdr.ErrNotInstalled) || sess.CurrentPersistence() != store.PersistHerdr {
 			return
 		}
+		herdrName := sess.CurrentHerdrSession()
 		for _, si := range list {
-			if si.Running && ((sess.HerdrSession == "" && si.Default) || si.Name == sess.HerdrSession) {
+			if si.Running && ((herdrName == "" && si.Default) || si.Name == herdrName) {
 				socket = si.SocketPath
 			}
 		}
@@ -838,11 +842,11 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 		case <-time.After(time.Duration(attempt+1) * time.Second):
 		}
 	}
-	if socket == "" {
+	if socket == "" || sess.CurrentPersistence() != store.PersistHerdr {
 		return
 	}
 	s.herdrSocks.set(sess.ID, socket)
-	name := sess.HerdrSession
+	name := sess.CurrentHerdrSession()
 	if name == "" {
 		name = "default"
 	}
@@ -1037,6 +1041,9 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	)
 	var lastPublished []byte
 	send := func(sum herdrSummary) { // (with mu held: none goes out of order)
+		if sess.CurrentPersistence() != store.PersistHerdr {
+			return
+		}
 		sum.Keys, sum.KeysUnknown = keys, !keysRead
 		last = &sum
 		told := rounds.withSeen(sum)

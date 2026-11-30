@@ -53,7 +53,7 @@ import { useComposerFit } from '../terminal/autosize'
 import { useSession, VERSION_EVENT } from '../app'
 import { Rail, StatusBar, StatusItem, useWorkbench } from '../workbench'
 import { CorraldStatusBarItem } from '../components/CorraldStatusBarItem'
-import { dismissPlainHintHost, PLAIN_HINT_EVENT, shouldShowPlainHint } from '../terminal/accessHint'
+import { applySessionFallbackMeta, dismissPlainHintHost, isSessionFallbackMeta, PLAIN_HINT_EVENT, shouldShowPlainHint } from '../terminal/accessHint'
 import { geminiPath, shellPath } from '../terminal/paths'
 import { agentWho, BellFilter, ChimeCounter, chime, oscNotice } from '../terminal/chime'
 import { keyboardIsUp } from '../keyboard'
@@ -547,6 +547,8 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       .catch(() => {})
   }, [id, watch])
   useEffect(loadInfo, [loadInfo])
+  const loadInfoRef = useRef(loadInfo)
+  loadInfoRef.current = loadInfo
   // Kept current: a recording stops at its size limit, and others start or
   // stop watching; the status says both.
   useEffect(() => {
@@ -1072,7 +1074,15 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         requestAnimationFrame(applyScale)
       },
       onMeta: (m) => {
-        if (watch) return // herdr belongs to the owner
+        if (watch) return // herdr / session meta belongs to the owner
+        if (isSessionFallbackMeta(m)) {
+          setHerdr(null)
+          setHerdrFresh(false)
+          setInfo((cur) => applySessionFallbackMeta(cur, m))
+          local.set('corral.sessOpen.' + id, JSON.stringify({ kind: 'shell' }))
+          loadInfoRef.current()
+          return
+        }
         const sum = m as HerdrSummary
         if (!sum.lost) {
           const now = new Map<string, { done: number; needs: number }>()

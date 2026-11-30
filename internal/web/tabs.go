@@ -22,7 +22,7 @@ const tabHeartbeat = 10 * time.Minute
 
 // tabOf is the record of a session just set up.
 func tabOf(sess *term.Session, owner, host int64, cfg string) *store.OpenTab {
-	kind, name := sess.Persistence, sess.Info().MuxSession
+	kind, name := sess.CurrentPersistence(), sess.Info().MuxSession
 	def := false
 	if kind == store.PersistHerdr && (name == "" || name == "default") {
 		name, def = "default", true // (herdr's default session: one name, see sameMux)
@@ -44,7 +44,7 @@ func tabOf(sess *term.Session, owner, host int64, cfg string) *store.OpenTab {
 // opened again after a restart; the browser still does).
 func (s *Server) registerOpened(owner, host int64, cfg, login string) func(context.Context, *term.Session) error {
 	return func(ctx context.Context, sess *term.Session) error {
-		if sess.Persistence != store.PersistTmux && sess.Persistence != store.PersistHerdr {
+		if p := sess.CurrentPersistence(); p != store.PersistTmux && p != store.PersistHerdr {
 			return nil
 		}
 		err := s.store.RegisterTab(ctx, tabOf(sess, owner, host, cfg), login, s.auth.LoginRule(),
@@ -59,11 +59,25 @@ func (s *Server) registerOpened(owner, host int64, cfg, login string) func(conte
 	}
 }
 
+// onSessionFallback handles a tmux/herdr session whose PTY fallback marker
+// arrived after Manager.Start's initial wait: remove any open_tabs entry
+// written before fallback and notify connected viewers over the existing
+// session meta channel so the plain-terminal hint banner shows right away.
+func (s *Server) onSessionFallback(sess *term.Session) {
+	ctx, cancel := s.endCtx()
+	defer cancel()
+	if err := s.store.DeleteTab(ctx, sess.OwnerID, sess.ID); err != nil {
+		s.log.Warn("open tabs: late fallback tab not removed", "session", sess.ID, "err", err)
+	}
+	sess.PublishMeta([]byte(`{"t":"meta","persistence":"none","mux_session":"","no_mux":true}`))
+	s.events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
+}
+
 // tabEnded keeps or removes the record of a session that ended: kept (with
 // when it was last running, and since when nobody looked: then, if someone
 // did) where the gateway stopped it; removed otherwise.
 func (s *Server) tabEnded(sess *term.Session) {
-	if sess.Persistence != store.PersistTmux && sess.Persistence != store.PersistHerdr {
+	if p := sess.CurrentPersistence(); p != store.PersistTmux && p != store.PersistHerdr {
 		return
 	}
 	ctx, cancel := s.endCtx()
@@ -115,7 +129,7 @@ func (s *Server) keepRunningTabs(ctx context.Context) {
 	now := time.Now().Unix()
 	var states []store.TabState
 	for _, sess := range s.terms.RunningAll() {
-		if sess.Persistence != store.PersistTmux && sess.Persistence != store.PersistHerdr {
+		if p := sess.CurrentPersistence(); p != store.PersistTmux && p != store.PersistHerdr {
 			continue
 		}
 		snap := sess.Snapshot()

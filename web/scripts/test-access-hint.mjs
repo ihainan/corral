@@ -13,12 +13,14 @@ const {
   CREDENTIAL_NAME_MAX,
   PLAIN_HINT_STORAGE_KEY,
   agentsEmptyMessageKey,
+  applySessionFallbackMeta,
   canCreateAgentInSessions,
   classifyAgentsEmptyState,
   clearPlainHintMemory,
   dismissPlainHintHost,
   generatedKeyName,
   isPlainHintDismissed,
+  isSessionFallbackMeta,
   readDismissedPlainHosts,
   shouldShowPlainHint,
 } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
@@ -211,14 +213,33 @@ function memoryStore(initial = {}) {
   }
 }
 
-// 5. Plain-terminal banner CSS constraints: 44x44 close touch target, dvh height
-// cap with internal scroll, and minimum terminal body height.
+// 5. Late fallback WebSocket meta notice updates SessionInfo so plain banner appears.
+{
+  clearPlainHintMemory()
+  const store = memoryStore()
+  const initial = { id: 's1', host_id: 99, persistence: 'tmux', mux_session: 'work', no_mux: false }
+  assert.equal(shouldShowPlainHint(initial, {}, store), false)
+  assert.equal(isSessionFallbackMeta({ t: 'herdr', workspaces: [] }), false)
+  assert.equal(isSessionFallbackMeta({ t: 'meta', persistence: 'none', mux_session: '', no_mux: true }), true)
+  const unchanged = applySessionFallbackMeta(initial, { t: 'herdr', workspaces: [] })
+  assert.equal(unchanged, initial)
+  const updated = applySessionFallbackMeta(initial, { t: 'meta', persistence: 'none', mux_session: '', no_mux: true })
+  assert.deepEqual(updated, { id: 's1', host_id: 99, persistence: 'none', mux_session: '', no_mux: true })
+  assert.equal(shouldShowPlainHint(updated, {}, store), true)
+}
+
+// 6. Plain-terminal banner CSS constraints: 44x44 close touch target, dvh height
+// cap with internal scroll, compact single-row collapse when composer is tall,
+// and minimum terminal body height.
 {
   const css = readFileSync(fileURLToPath(new URL('../src/styles/terminal.css', import.meta.url)), 'utf8')
   assert.match(css, /\.term-plain-hint-close\s*\{\s*width:\s*44px;\s*height:\s*44px;\s*min-width:\s*44px;\s*min-height:\s*44px;\s*\}/)
   assert.match(css, /\.term-plain-hint\s*\{[^}]*max-height:\s*min\(35dvh,/)
   assert.match(css, /\.term-plain-hint-detail\s*\{[^}]*overflow-y:\s*auto;/)
+  assert.match(css, /:where\(html\.kb-open\)\s+\.term-root:has\(\.composer\)\s+\.term-plain-hint\s*\{[^}]*flex:\s*none;/)
+  assert.match(css, /:where\(html\.kb-open\)\s+\.term-root:has\(\.composer\)\s+\.term-plain-hint-detail\s*\{[^}]*display:\s*none;/)
   assert.match(css, /\.term-root:has\(\.term-plain-hint\)\s+\.term-body\s*\{[^}]*min-height:/)
+  assert.match(css, /\.term-root:has\(\.term-plain-hint\):has\(\.composer\)\s+\.term-body\s*\{[^}]*min-height:/)
 }
 
 console.log('access-hint: all tests passed')

@@ -297,7 +297,8 @@ html.term-mode body { position: fixed; inset: 0; }
 .term-plain-hint-copy:focus-visible { outline: 2px solid var(--term-accent); outline-offset: 1px; }
 @media (max-width: 639px) {
   .term-plain-hint {
-    max-height: min(35dvh, calc(var(--vv-h, 100dvh) * 0.35));
+    min-height: 45px;
+    max-height: max(45px, min(35dvh, calc(var(--vv-h, 100dvh) * 0.35)));
   }
   .term-plain-hint-row {
     padding: 4px 2px 4px 12px;
@@ -320,15 +321,61 @@ html.term-mode body { position: fixed; inset: 0; }
   .term-plain-hint-toggle { min-height: 36px; padding: 6px 8px; }
   .term-plain-hint-copy { width: 36px; height: 36px; }
 }
-@media (max-height: 540px) {
+@media (max-height: 560px) {
   .term-plain-hint {
-    max-height: min(30dvh, calc(var(--vv-h, 100dvh) * 0.3));
+    max-height: max(45px, min(30dvh, calc(var(--vv-h, 100dvh) * 0.3)));
+  }
+  /* Tight vertical space with composer open: collapse to a single compact row
+     (summary + full-height close button, no expandable details) so the close
+     button is never clipped and both terminal output and composer stay visible. */
+  .term-root:has(.composer) .term-plain-hint {
+    flex: none;
+    min-height: 45px;
+    max-height: none;
+  }
+  .term-root:has(.composer) .term-plain-hint-row {
+    padding: 0 2px 0 12px;
+    min-height: 44px;
+  }
+  .term-root:has(.composer) .term-plain-hint-text,
+  .term-root:has(.composer) .term-plain-hint.is-open .term-plain-hint-text {
+    display: block;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    -webkit-line-clamp: unset;
+  }
+  .term-root:has(.composer) .term-plain-hint-toggle,
+  .term-root:has(.composer) .term-plain-hint-detail {
+    display: none;
   }
 }
 :where(html.kb-open) .term-plain-hint {
-  max-height: min(30dvh, calc(var(--vv-h, 100dvh) * 0.3));
+  max-height: max(45px, min(30dvh, calc(var(--vv-h, 100dvh) * 0.3)));
+}
+:where(html.kb-open) .term-root:has(.composer) .term-plain-hint {
+  flex: none;
+  min-height: 45px;
+  max-height: none;
+}
+:where(html.kb-open) .term-root:has(.composer) .term-plain-hint-row {
+  padding: 0 2px 0 12px;
+  min-height: 44px;
+}
+:where(html.kb-open) .term-root:has(.composer) .term-plain-hint-text,
+:where(html.kb-open) .term-root:has(.composer) .term-plain-hint.is-open .term-plain-hint-text {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  -webkit-line-clamp: unset;
+}
+:where(html.kb-open) .term-root:has(.composer) .term-plain-hint-toggle,
+:where(html.kb-open) .term-root:has(.composer) .term-plain-hint-detail {
+  display: none;
 }
 @media (pointer: coarse) {
+  .term-plain-hint { min-height: 45px; }
   .term-plain-hint-close { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
   .term-plain-hint-toggle { min-height: 36px; padding: 6px 10px; }
   .term-plain-hint-copy { width: 36px; height: 36px; }
@@ -337,6 +384,7 @@ html.term-mode body { position: fixed; inset: 0; }
 /* Terminal */
 .term-body { flex: 1; min-height: 0; position: relative; }
 .term-root:has(.term-plain-hint) .term-body { min-height: min(140px, 32dvh); }
+.term-root:has(.term-plain-hint):has(.composer) .term-body { min-height: min(88px, 18dvh); }
 .term-host-el {
   position: absolute; inset: 0;
   padding: 8px max(10px, env(safe-area-inset-right, 0px)) 6px max(10px, env(safe-area-inset-left, 0px));

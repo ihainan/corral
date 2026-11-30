@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -213,39 +214,62 @@ type Session struct {
 	onAlert func(*Session, Alert) // from Manager.OnAlert, fixed before output starts
 	alertq  chan<- *Session       // the manager's alert queue
 	spill   func(*Session)        // the manager's overflow list, for when alertq is full
-	alert   *Alert                // waiting for the alert worker; later alerts merge into it
-	queued  bool                  // the session is in alertq
-	mux     *muxProbe             // startup mux-vs-fallback detector (non-AttachOnly tmux/herdr)
+	alert         *Alert                // waiting for the alert worker; later alerts merge into it
+	queued        bool                  // the session is in alertq
+	mux           *muxProbe             // startup mux-vs-fallback detector (non-AttachOnly tmux/herdr)
+	plainFallback atomic.Bool           // flipped when the PTY emits the late/early fallback marker
+	published     bool                  // true once Manager.Start registered & published the session (under mu)
+	onFallback    func(*Session)        // called asynchronously if plain fallback is detected after publish
 }
 
 // muxProbe watches the PTY's initial output for the per-session random nonce
 // marker emitted by tmuxStartCommand / tmuxNewStartCommand / herdrStartCommand.
 // The marker is stripped before bytes reach the ring buffer, recorder or viewers.
+//
+// Detection continues past Manager.Start's initial fallbackWait (400ms) so that
+// hosts with slow login profiles (.bashrc / NFS home / conda init) still get
+// downgraded cleanly when their delayed fallback marker arrives. Scanning stops
+// as soon as either marker is matched, or once fallbackLateWindow (time) or
+// fallbackLateMaxBytes (output bytes) is reached, whichever comes first.
 type muxProbe struct {
 	okMarker []byte
 	fbMarker []byte
 	hold     []byte
 	done     bool
+	seen     int
+	maxBytes int
+	deadline time.Time
+	timer    *time.Timer
 	ch       chan bool
 }
 
-func newMuxProbe(nonce string) *muxProbe {
+func newMuxProbe(nonce string, now time.Time) *muxProbe {
 	if nonce == "" {
 		return nil
 	}
 	return &muxProbe{
 		okMarker: []byte("\x1b]777;corral-mux-ok;" + nonce + "\x07"),
 		fbMarker: []byte("\x1b]777;corral-fallback;" + nonce + "\x07"),
+		maxBytes: fallbackLateMaxBytes,
+		deadline: now.Add(fallbackLateWindow),
 		ch:       make(chan bool, 1),
 	}
 }
 
-// filter strips the per-session mux/fallback marker from p while startup
-// detection is active, holding back only a trailing partial prefix of a marker
-// across read boundaries. Called with Session.mu held.
-func (p *muxProbe) filter(in []byte) []byte {
+func (p *muxProbe) stopTimer() {
+	if p.timer != nil {
+		p.timer.Stop()
+		p.timer = nil
+	}
+}
+
+// filter strips the per-session mux/fallback marker from in while detection is
+// active, holding back only a trailing partial prefix of a marker across read
+// boundaries. It returns the bytes to forward and whether a fallback marker was
+// matched. Called with Session.mu held.
+func (p *muxProbe) filter(in []byte, now time.Time) ([]byte, bool) {
 	if p == nil || p.done || len(in) == 0 {
-		return in
+		return in, false
 	}
 	buf := in
 	if len(p.hold) > 0 {
@@ -259,22 +283,34 @@ func (p *muxProbe) filter(in []byte) []byte {
 		out = append(out, buf[:idx]...)
 		out = append(out, buf[idx+len(p.fbMarker):]...)
 		p.done = true
+		p.stopTimer()
 		select {
 		case p.ch <- true:
 		default:
 		}
-		return out
+		return out, true
 	}
 	if idx := bytes.Index(buf, p.okMarker); idx >= 0 {
 		out := make([]byte, 0, len(buf)-len(p.okMarker))
 		out = append(out, buf[:idx]...)
 		out = append(out, buf[idx+len(p.okMarker):]...)
 		p.done = true
+		p.stopTimer()
 		select {
 		case p.ch <- false:
 		default:
 		}
-		return out
+		return out, false
+	}
+	p.seen += len(in)
+	if (p.maxBytes > 0 && p.seen >= p.maxBytes) || (!p.deadline.IsZero() && !now.Before(p.deadline)) {
+		p.done = true
+		p.stopTimer()
+		select {
+		case p.ch <- false:
+		default:
+		}
+		return buf, false
 	}
 	// Hold back a trailing partial match of either marker (always starts with ESC).
 	keep := 0
@@ -292,18 +328,19 @@ func (p *muxProbe) filter(in []byte) []byte {
 	}
 	if keep > 0 {
 		p.hold = append([]byte(nil), buf[len(buf)-keep:]...)
-		return buf[:len(buf)-keep]
+		return buf[:len(buf)-keep], false
 	}
-	return buf
+	return buf, false
 }
 
-// finishMuxProbe ends startup marker watching and flushes any held trailing
-// partial bytes into the session stream. Called with Session.mu held.
+// finishMuxProbeLocked ends startup marker watching and flushes any held
+// trailing partial bytes into the session stream. Called with Session.mu held.
 func (s *Session) finishMuxProbeLocked() {
 	if s.mux == nil || s.mux.done {
 		return
 	}
 	s.mux.done = true
+	s.mux.stopTimer()
 	rem := s.mux.hold
 	s.mux.hold = nil
 	select {
@@ -313,6 +350,14 @@ func (s *Session) finishMuxProbeLocked() {
 	if len(rem) > 0 {
 		s.writeOutputLocked(rem)
 	}
+}
+
+// expireMuxProbe runs when fallbackLateWindow elapses without a marker so any
+// held trailing ESC prefix is flushed even if the remote host went silent.
+func (s *Session) expireMuxProbe() {
+	s.mu.Lock()
+	s.finishMuxProbeLocked()
+	s.mu.Unlock()
 }
 
 // writeOutputLocked records and fans out remote output bytes. Called with mu held.
@@ -417,7 +462,7 @@ func (s *Session) Info() Info {
 	}
 	return Info{ID: s.ID, HostID: s.HostID, HostName: s.HostName, State: s.state, CreatedAt: s.Created.Unix(),
 		Viewers: own, Watching: watching, Cols: s.cols, Rows: s.rows, Title: s.title, Recording: s.rec != nil && s.rec.Active(),
-		Persistence: s.Persistence, MuxSession: s.muxSession(), NoMux: s.NoMux, DisplayName: s.DisplayName,
+		Persistence: s.CurrentPersistence(), MuxSession: s.muxSession(), NoMux: s.CurrentNoMux(), DisplayName: s.DisplayName,
 		Meta: append(json.RawMessage(nil), s.meta...), PreviewRev: s.prevRev}
 }
 
@@ -504,13 +549,26 @@ func (s *Session) pump(r io.Reader) {
 	for {
 		n, err := r.Read(buf)
 		if n > 0 {
+			var notifyFallback func(*Session)
 			s.mu.Lock()
 			data := buf[:n]
 			if s.mux != nil && !s.mux.done {
-				data = s.mux.filter(data)
+				var fellBack bool
+				data, fellBack = s.mux.filter(data, time.Now())
+				if fellBack {
+					first := !s.plainFallback.Swap(true)
+					s.TmuxSession = ""
+					s.TmuxSessionID = ""
+					if first && s.published && s.onFallback != nil {
+						notifyFallback = s.onFallback
+					}
+				}
 			}
 			s.writeOutputLocked(data)
 			s.mu.Unlock()
+			if notifyFallback != nil {
+				go notifyFallback(s)
+			}
 		}
 		if err != nil {
 			s.mu.Lock()
@@ -886,6 +944,7 @@ func (s *Session) end(state string, code int, reason string) {
 		return
 	}
 	s.state, s.exitCode, s.reason, s.endedAt = state, code, reason, time.Now()
+	s.finishMuxProbeLocked()
 	// (Counted where the final state is set: one who sees it ended knows its
 	// onEnd is counted, done or under way.)
 	ends := s.onEnd != nil && s.ends != nil
@@ -956,9 +1015,32 @@ func (s *Session) scanTitle(p []byte) {
 	}
 }
 
+// CurrentPersistence returns the session's active persistence mode ("none",
+// "tmux", or "herdr"), reflecting any late fallback to a plain shell safely.
+func (s *Session) CurrentPersistence() string {
+	if s.plainFallback.Load() {
+		return "none"
+	}
+	return s.Persistence
+}
+
+// CurrentNoMux reports whether the session fell back to (or was opened as) a
+// plain shell because tmux/herdr is unavailable on the host.
+func (s *Session) CurrentNoMux() bool {
+	return s.NoMux || s.plainFallback.Load()
+}
+
+// CurrentHerdrSession returns the session's active herdr session name safely.
+func (s *Session) CurrentHerdrSession() string {
+	if s.plainFallback.Load() {
+		return ""
+	}
+	return s.HerdrSession
+}
+
 // muxSession is the tmux or herdr session the shell is attached to; called with mu held.
 func (s *Session) muxSession() string {
-	switch s.Persistence {
+	switch s.CurrentPersistence() {
 	case "tmux":
 		return s.TmuxSession
 	case "herdr":
@@ -971,6 +1053,9 @@ func (s *Session) muxSession() string {
 func (s *Session) CurrentTmuxSession() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.plainFallback.Load() {
+		return ""
+	}
 	return s.TmuxSession
 }
 

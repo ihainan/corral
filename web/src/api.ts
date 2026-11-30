@@ -67,6 +67,13 @@ export interface KeyCred {
   created_at: number
 }
 
+export interface SessionMetaNotice {
+  t: 'meta'
+  persistence?: 'none' | 'tmux' | 'herdr'
+  mux_session?: string
+  no_mux?: boolean
+}
+
 export interface SessionInfo {
   id: string
   host_id: number
@@ -79,7 +86,7 @@ export interface SessionInfo {
   title: string
   recording?: boolean // its output is being recorded
   watching?: number // windows of others watching it
-  meta?: HerdrSummary // last side information published by the session
+  meta?: HerdrSummary | SessionMetaNotice // last side information published by the session
   persistence?: 'none' | 'tmux' | 'herdr' // what the shell runs in
   mux_session?: string // the tmux or herdr session ('' for herdr's default)
   no_mux?: boolean // plain shell opened because tmux/herdr is missing on the host
