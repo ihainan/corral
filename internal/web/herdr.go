@@ -421,7 +421,9 @@ type herdrSockets struct {
 	// herdrServerKey) and whose session it is.
 	server map[string]watchedServer
 	// lineage: terminal session → parent-child lineage tracker for its herdr server.
-	lineage map[string]*lineageTracker
+	lineage   map[string]*lineageTracker
+	titles    map[string]*codexTitler
+	agyTitles map[string]*agyTitler
 }
 
 type watchedServer struct {
@@ -647,6 +649,38 @@ func (h *herdrSockets) lineageOf(id string) *lineageTracker {
 	return h.lineage[id]
 }
 
+func (h *herdrSockets) setTitles(id string, t *codexTitler) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.titles == nil {
+		h.titles = map[string]*codexTitler{}
+	}
+	h.titles[id] = t
+}
+
+func (h *herdrSockets) codexTitleOf(id, pane string) string {
+	h.mu.Lock()
+	t := h.titles[id]
+	h.mu.Unlock()
+	return t.titleOf(pane)
+}
+
+func (h *herdrSockets) setAgyTitles(id string, t *agyTitler) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.agyTitles == nil {
+		h.agyTitles = map[string]*agyTitler{}
+	}
+	h.agyTitles[id] = t
+}
+
+func (h *herdrSockets) agyTitleOf(id, pane string) string {
+	h.mu.Lock()
+	t := h.agyTitles[id]
+	h.mu.Unlock()
+	return t.titleOf(pane)
+}
+
 // reloadLineageForServer refreshes every other active watcher of the same
 // owner+host+herdr server after a link/unlink mutation so sibling tabs reflect
 // the change immediately.
@@ -684,6 +718,8 @@ func (h *herdrSockets) set(id, path string) {
 		delete(h.inView, id)
 		delete(h.server, id)
 		delete(h.lineage, id)
+		delete(h.titles, id)
+		delete(h.agyTitles, id)
 	} else {
 		h.path[id] = path
 	}
@@ -898,8 +934,10 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 		}
 		return codexNames(panes), nil
 	})
+	s.herdrSocks.setTitles(sess.ID, titles)
 	go titles.run(ctx)
 	agyTitles := s.newServerAgyTitler(sess, socket)
+	s.herdrSocks.setAgyTitles(sess.ID, agyTitles)
 	go agyTitles.run(ctx)
 	// When each agent last wrote to its log: what the panes the gateway
 	// never saw change are shown by (see paneSince). Looked for beside the
@@ -1120,6 +1158,7 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	lineage.setPoke(again)
 	w.OnEvent = func(event string, data json.RawMessage) {
 		lineage.OnEvent(ctx, event, data)
+		s.noteHerdrPaneEvent(sess.ID, event, data)
 	}
 	// Subagents found back by the prober's own look, the turn's end that
 	// would have told it not seen (two changes in one snapshot): the
@@ -1318,6 +1357,9 @@ func (s *Server) apiHerdrAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		err = c.SendKeys(ctx, b.Target, []string{"esc"})
+		if err == nil {
+			s.notePaneInput(sess.ID, b.Target)
+		}
 	case "unzoom":
 		err = c.ZoomPane(ctx, "", "off")
 	case "zoom_toggle":
@@ -2007,6 +2049,7 @@ func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.
 	}
 	if outcome != "refused" {
 		lock.digest, lock.at = digest, time.Now()
+		s.notePaneInput(sess.ID, pane)
 	}
 	typer.Close()
 	if err == nil {

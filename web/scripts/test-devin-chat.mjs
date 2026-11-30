@@ -15,6 +15,7 @@ function loadTS(relPath, replacements = []) {
 const { choices, devinAsk } = await loadTS('../src/terminal/menu.ts')
 const { lasting, choiceText, questionText } = await loadTS('../src/terminal/askText.ts', [
   [/import \{ getLang, t \} from '\.\.\/i18n'/, `const getLang = () => globalThis.__testLang ?? 'zh-CN'; const t = (k) => k;`],
+  ["import askTextData from './askTextData.json'", `const askTextData = ${readFileSync(fileURLToPath(new URL('../src/terminal/askTextData.json', import.meta.url)), 'utf8')};`],
 ])
 const { reconcileAgentStatus } = await loadTS('../src/terminal/sideState.ts')
 

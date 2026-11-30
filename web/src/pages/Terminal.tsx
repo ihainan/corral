@@ -2477,7 +2477,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       .catch(() => toast(t('term.sessionsFailed'), true))
   }
   const [waitingOpen, setWaitingOpen] = useState(false) // (it stays while open, even with none left)
-  const countOf = (st: string) => (herdr && !herdrStale && !ended && !watch ? herdr.workspaces.reduce((n, w) => n + w.agents.filter((a) => a.status === st).length, 0) : 0)
+  const countOf = (st: string) => (herdr && !herdrStale && !ended && !watch ? herdr.workspaces.reduce((n, w) => n + w.agents.filter((a) => a.status === st && (st !== 'done' || !a.parent_pane)).length, 0) : 0)
   const doneCount = countOf('done')
   const workingCount = countOf('working')
   useEffect(() => {

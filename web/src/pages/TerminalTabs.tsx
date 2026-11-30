@@ -716,7 +716,7 @@ function TabBar(p: { tabs: SessionInfo[]; current: string; infos: Record<string,
         )
         const quiet = !info || info.status === 's-open'
         // Agents: as the tab's page tells (mounted), else as the session list last said.
-        const count = (st: string) => (s.meta?.t === 'herdr' && !s.meta.lost ? s.meta.workspaces.reduce((n, w) => n + w.agents.filter((a) => a.status === st).length, 0) : 0)
+        const count = (st: string) => (s.meta?.t === 'herdr' && !s.meta.lost ? s.meta.workspaces.reduce((n, w) => n + w.agents.filter((a) => a.status === st && (st !== 'done' || !a.parent_pane)).length, 0) : 0)
         const waiting = info ? info.waiting : count('blocked')
         const done = info ? info.done : count('done')
         const working = info ? info.working : count('working')

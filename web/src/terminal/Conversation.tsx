@@ -5192,7 +5192,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
   // Global approval protection: blocked agents filtered out by search remain 1 click away.
   const hiddenBlocked = query.trim() ? rows.filter((r) => isLiveBlocked(r) && !foundKeys.has(r.key)) : []
   const inOrder = placed ? [...found].sort((a, b) => place(a) - place(b)) : found
-  const groups = buildAgentGroups(inOrder.map(at), orderOpts)
+  const groups = buildAgentGroups(inOrder.map(at), { ...orderOpts, allKeys: rows.map((r) => r.key) })
   const showBar = rows.length > SEARCH_FROM || !!query || !!search || !!showSearch
   const showOrder = rows.length > 1
   // Up and Down from its search box go through the rows as they are shown, Return opens the one marked — the
@@ -5734,9 +5734,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                 ? 'blocked'
                 : allKids.some((k) => k.status === 'working' || !!k.cmds || hasBgCli(k)) || cliAgents.length > 0
                   ? 'working'
-                  : allKids.some((k) => k.status === 'done')
-                    ? 'done'
-                    : ''
+                  : ''
               : ''
             items.push(
               <Fragment key={r.key}>

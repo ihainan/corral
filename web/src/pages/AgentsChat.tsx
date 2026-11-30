@@ -4794,7 +4794,8 @@ function PhoneList({ entries, all, titles, query, onQuery, onPick }: { entries: 
       return { key: e.key, title, where: whereOf(e, hosts), status: 'unknown', cmds: tmuxBg.cmds, tasks: rowTasks(tmuxBg.agents, tmuxBg.cmds), current: false, pinned: pinAt(e.key), sessionGroup: sessionGroupOf(e, all), onPick: () => onPick(e) }
     })
   }, [entries, titles, all, pins, onPick])
-  const shown = mine ? rows.filter((r) => r.status === 'blocked' || r.status === 'done') : rows
+  const liveKeys = useMemo(() => new Set(rows.map((r) => r.key)), [rows])
+  const shown = mine ? rows.filter((r) => r.status === 'blocked' || (r.status === 'done' && !(r.parentKey && liveKeys.has(r.parentKey)))) : rows
   // (Back from a conversation: where it was scrolled to.)
   const box = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
