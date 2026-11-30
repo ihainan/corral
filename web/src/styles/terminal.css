@@ -500,11 +500,11 @@ html.kb-open .keybar { padding-bottom: 6px; }
    (same --term-bg, no divider); inactive tabs sit bare on the strip with
    hairline dividers and float a soft rounded pill on hover. */
 .term-tab {
-  position: relative; z-index: 0; display: flex; align-items: center; gap: 4px; flex: 0 1 260px; min-width: 120px; max-width: 280px; height: 100%; padding: 0 10px;
+  position: relative; z-index: 0; display: flex; align-items: center; gap: 4px; flex: 0 1 260px; width: 260px; min-width: 120px; max-width: 280px; height: 100%; padding: 0 10px;
   border: 0; border-radius: var(--tab-r) var(--tab-r) 0 0; background: none; color: var(--term-fg-2); font: 500 13px/1 var(--font-ui); cursor: pointer;
   user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; transition: color 0.12s var(--ease);
 }
-.term-tabs:not(.agent-tabs) .term-tab { flex-basis: 272px; min-width: 128px; max-width: 292px; } /* (a host and a session's name, and its counts) */
+.term-tabs:not(.agent-tabs) .term-tab { flex-basis: 272px; width: 272px; min-width: 128px; max-width: 292px; } /* (a host and a session's name, and its counts; the width as well as the basis: the strip is sized by its tabs' max-content, so a basis alone left them at their text's width) */
 /* Hairline divider between adjacent inactive tabs (scoped away from the active tab, whose ::before is its left bottom fillet). */
 .term-tab + .term-tab:not([aria-current="page"])::before {
   content: ''; position: absolute; left: 0; top: 50%; width: 1px; height: 14px; margin-top: -7px;
