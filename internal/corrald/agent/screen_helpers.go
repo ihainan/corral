@@ -921,22 +921,73 @@ func agyBoxDigest(ags string) (string, bool) {
 	return sha256Hex([]byte(strings.Join(box, "\n") + "\n")), true
 }
 
-func isDevinBottomRule(line string) bool {
-	return isAgyRule(line)
+func devinRuneWidth(r rune) int {
+	if r < 0x80 {
+		return 1
+	}
+	if (r >= 0x1100 && r <= 0x115F) || (r >= 0x2329 && r <= 0x232A) ||
+		(r >= 0x2E80 && r <= 0xA4CF && r != 0x303F) ||
+		(r >= 0xAC00 && r <= 0xD7A3) ||
+		(r >= 0xF900 && r <= 0xFAFF) ||
+		(r >= 0xFE10 && r <= 0xFE19) ||
+		(r >= 0xFE30 && r <= 0xFE6B) ||
+		(r >= 0xFF01 && r <= 0xFF60) ||
+		(r >= 0xFFE0 && r <= 0xFFE6) ||
+		r >= 0x10000 {
+		return 2
+	}
+	return 1
 }
 
-func isDevinTopRule(line string) bool {
-	if isDevinBottomRule(line) {
-		return true
+func devinDisplayWidth(s string) int {
+	w := 0
+	for _, r := range s {
+		w += devinRuneWidth(r)
 	}
-	t := strings.Trim(line, " \t")
-	if !strings.HasPrefix(t, "────") || !strings.HasSuffix(t, "─") {
+	return w
+}
+
+func isDevinBottomRule(line string) bool {
+	t := strings.TrimRight(line, " \t")
+	if len(t) < 36 {
 		return false
 	}
-	return strings.Count(t, "─") >= 8
+	return strings.ReplaceAll(t, "─", "") == ""
 }
 
-// devinBox mirrors devinBoxPipe on `printf '%s\n' "$dvs"`.
+func isDevinTopRule(line string, wantWidth int) bool {
+	t := strings.TrimRight(line, " \t")
+	if isDevinBottomRule(t) {
+		return len(t)/3 == wantWidth
+	}
+	if !strings.HasPrefix(t, "────") || !strings.HasSuffix(t, "─") || strings.Count(t, "─") < 8 {
+		return false
+	}
+	return devinDisplayWidth(t) == wantWidth
+}
+
+func isDevinStatusLine(line string) bool {
+	t := strings.TrimRight(line, " \t")
+	if t == "" {
+		return false
+	}
+	c := t[0]
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+}
+
+func isDevinSlashCompletionLine(line string) bool {
+	t := strings.TrimRight(line, " \t")
+	return strings.HasPrefix(t, "○ /") ||
+		strings.HasPrefix(t, "  /") ||
+		strings.HasPrefix(t, "❭ /") ||
+		strings.HasPrefix(t, "  ↓ ") ||
+		strings.HasPrefix(t, "↓ ")
+}
+
+// devinBox mirrors devinBoxPipe and convo.DevinBox on `printf '%s\n' "$dvs"`.
+// The bottom border must be the full-width rule directly above the status bar
+// (optionally followed by slash-completion rows), with matching top-border
+// display width and '❭' on top+1. Never falls back to rules inside a draft.
 func devinBox(dvs string) ([]string, bool) {
 	s := strings.NewReplacer("\x00", "", "\r", "").Replace(dvs)
 	s = panelSGRRe.ReplaceAllString(s, "")
@@ -944,33 +995,45 @@ func devinBox(dvs string) ([]string, bool) {
 	for i := range lines {
 		lines[i] = strings.TrimRight(lines[i], " \t")
 	}
-	var bots []int
-	seen := 0
-	for i := len(lines) - 1; i >= 0 && seen < 24; i-- {
-		if strings.TrimLeft(lines[i], " \t") == "" {
-			continue
-		}
-		seen++
-		if isDevinBottomRule(lines[i]) {
-			bots = append(bots, i)
-			if len(bots) >= 6 {
-				break
-			}
+	last := -1
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.TrimSpace(lines[i]) != "" {
+			last = i
+			break
 		}
 	}
-	for _, bot := range bots {
-		top := -1
-		for i := bot - 2; i >= 0 && bot-i <= 40; i-- {
-			if isDevinTopRule(lines[i]) {
-				top = i
+	if last < 3 {
+		return nil, false
+	}
+	statusIdx := last
+	if isDevinSlashCompletionLine(lines[statusIdx]) {
+		steps := 0
+		for statusIdx >= 0 && steps < 16 {
+			if strings.TrimSpace(lines[statusIdx]) == "" {
+				statusIdx--
+				continue
+			}
+			if !isDevinSlashCompletionLine(lines[statusIdx]) {
 				break
 			}
+			statusIdx--
+			steps++
 		}
-		if top < 0 || bot-top < 2 || bot-top > 40 {
+	}
+	if statusIdx < 3 || !isDevinStatusLine(lines[statusIdx]) {
+		return nil, false
+	}
+	bot := statusIdx - 1
+	if !isDevinBottomRule(lines[bot]) {
+		return nil, false
+	}
+	botW := len(lines[bot]) / 3
+	for i := bot - 2; i >= 0 && bot-i <= 40; i-- {
+		if !isDevinTopRule(lines[i], botW) {
 			continue
 		}
-		if strings.HasPrefix(strings.TrimLeft(lines[top+1], " \t"), "❭") {
-			return lines[top : bot+1], true
+		if strings.HasPrefix(lines[i+1], "❭") {
+			return lines[i : bot+1], true
 		}
 	}
 	return nil, false
@@ -982,4 +1045,94 @@ func devinBoxDigest(dvs string) (string, bool) {
 		return "", false
 	}
 	return sha256Hex([]byte(strings.Join(box, "\n") + "\n")), true
+}
+
+var (
+	dvSelectedOptRe = regexp.MustCompile(`^❭[ \t]+(\S.*?)[ \t]*$`)
+	dvPlainOptRe    = regexp.MustCompile(`^  (\S.*?)[ \t]*$`)
+	dvScopeSplitRe  = regexp.MustCompile(`  +`)
+)
+
+func isDevinApprovalFooter(line string) bool {
+	l := strings.ToLower(strings.TrimSpace(line))
+	if !strings.Contains(l, "↑↓ select") || !strings.Contains(l, "↵ confirm") || !strings.Contains(l, "esc cancel") {
+		return false
+	}
+	if strings.Contains(l, "fast mode") || strings.Contains(l, "reasoning effort") || strings.Contains(l, "pin") {
+		return false
+	}
+	return true
+}
+
+// devinApprovalSelectedLabel extracts the currently highlighted option's label
+// (stripped of any trailing two-space scope) from a Devin approval screen.
+// Mirrors convo.DevinApprovalSelectedLabel and devinApprovalSelectedPipe.
+func devinApprovalSelectedLabel(raw []byte) (string, bool) {
+	s := strings.NewReplacer("\x00", "", "\r", "").Replace(string(raw))
+	s = panelSGRRe.ReplaceAllString(s, "")
+	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	footerIdx := -1
+	seen := 0
+	for i := len(lines) - 1; i >= 0 && seen < 4; i-- {
+		if strings.TrimSpace(lines[i]) == "" {
+			continue
+		}
+		seen++
+		if isDevinApprovalFooter(lines[i]) {
+			footerIdx = i
+			break
+		}
+	}
+	if footerIdx < 0 {
+		return "", false
+	}
+	optEnd := footerIdx - 1
+	for optEnd >= 0 && strings.TrimSpace(lines[optEnd]) == "" {
+		optEnd--
+	}
+	if optEnd < 0 {
+		return "", false
+	}
+	optCount := 0
+	selectedCount := 0
+	selectedLabel := ""
+	hasAllowOrDeny := false
+	for i := optEnd; i >= 0 && optCount < 8; i-- {
+		row := strings.TrimRight(lines[i], " \t")
+		if row == "" {
+			break
+		}
+		var text string
+		selected := false
+		if m := dvSelectedOptRe.FindStringSubmatch(row); m != nil {
+			text = m[1]
+			selected = true
+			selectedCount++
+		} else if m := dvPlainOptRe.FindStringSubmatch(row); m != nil {
+			if strings.HasPrefix(m[1], "●") || strings.HasPrefix(m[1], "│") || strings.HasPrefix(m[1], "└") ||
+				strings.HasPrefix(m[1], "✓") || strings.HasPrefix(m[1], "✗") || strings.HasPrefix(m[1], "─") ||
+				strings.HasPrefix(m[1], "✱") || strings.HasPrefix(m[1], "↓") {
+				break
+			}
+			text = m[1]
+		} else {
+			break
+		}
+		label := text
+		if loc := dvScopeSplitRe.FindStringIndex(text); loc != nil {
+			label = strings.TrimSpace(text[:loc[0]])
+		}
+		low := strings.ToLower(label)
+		if low == "allow" || low == "deny" || strings.HasPrefix(low, "allow ") {
+			hasAllowOrDeny = true
+		}
+		if selected {
+			selectedLabel = label
+		}
+		optCount++
+	}
+	if optCount < 2 || selectedCount != 1 || !hasAllowOrDeny || selectedLabel == "" {
+		return "", false
+	}
+	return selectedLabel, true
 }

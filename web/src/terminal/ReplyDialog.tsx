@@ -119,7 +119,7 @@ export function useReply(target: ReplyTarget, { onLoaded, resizedAt, onSent, onS
   const [screen, setScreen] = useState<Screen | null>(null)
   const [failed, setFailed] = useState(false)
   const [reading, setReading] = useState(false) // the screen is being read (again)
-  const [changed, setChanged] = useState<'' | 'changed' | 'answered'>('')
+  const [changed, setChanged] = useState<'' | 'changed' | 'answered' | 'menu'>('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   // What is typed stays with the pane while the dialog is closed or its tab
@@ -208,6 +208,8 @@ export function useReply(target: ReplyTarget, { onLoaded, resizedAt, onSent, onS
       if (!live.current) return
       if (isCorraldUnknownResult(e)) {
         setError(t('corrald.unknownResult'))
+      } else if (e instanceof ApiError && e.code === 'menu_changed') {
+        setChanged('menu')
       } else if (e instanceof ApiError && (e.code === 'screen_changed' || e.code === 'already_answered')) {
         // (herdr's answer says the screen as it is now; the conversation's is read anew.)
         if (typeof e.extra.digest === 'string') setScreen(keepShown({ text: String(e.extra.text ?? ''), digest: e.extra.digest, cut: e.extra.cut === true }))
@@ -319,11 +321,18 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
               </button>
             </div>
           )}
-          {changed && (
+          {changed === 'menu' ? (
+            <div className="convo-ask-conflict" role="alert">
+              <p className="convo-ask-conflict-text">{t('reply.menuChanged')}</p>
+              <button type="button" className="btn btn-sm convo-ask-act" onClick={() => void load()} disabled={busy || reading}>
+                {t('reply.rechoose')}
+              </button>
+            </div>
+          ) : changed ? (
             <p className="reply-changed" role="alert">
               {t(changed === 'answered' ? 'reply.answered' : 'reply.changed')}
             </p>
-          )}
+          ) : null}
           {opts.length > 0 && (
             <div className="reply-choices" role="group" aria-label={t('reply.choices')}>
               {opts.map((o) => {
@@ -331,7 +340,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
                 const lasts = lasting(o.label)
                 const danger = lasts === 'danger'
                 return (
-                  <button key={o.key} type="button" className={'reply-choice' + (danger ? ' is-danger' : '') + (confirm.asked === o.key ? ' is-confirm' : '')} disabled={!screen || busy} onClick={() => (cxWords ? codexOwn(Number(o.key), cxWords) : confirm.choose(o.key))}>
+                  <button key={o.key} type="button" className={'reply-choice' + (danger ? ' is-danger' : '') + (confirm.asked === o.key ? ' is-confirm' : '')} disabled={!screen || busy || changed === 'menu'} onClick={() => (cxWords ? codexOwn(Number(o.key), cxWords) : confirm.choose(o.key))}>
                     <span className="reply-key" aria-hidden="true">{o.key}</span>
                     {/* (Its words as Claude Code wrote them, where shown in Chinese: on a pointer's rest.) */}
                     <span className="reply-what" title={c.original || undefined}>
@@ -841,7 +850,7 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
   const armed = !!screen && armedFor === screen.digest
   const confirm = useConfirm(screen, opts, (keys) => void send({ keys }), act)
   // (The card drawn from the log answers by its own steps: no keys here.)
-  const ready = sent === null && !!screen && !busy && !failed && armedFor === screen.digest && !structured
+  const ready = sent === null && !!screen && !busy && !failed && changed !== 'menu' && armedFor === screen.digest && !structured
   const cardRef = useRef<HTMLDivElement>(null)
   // (Not while the terminal itself is shown for it: its keys are the terminal's
   // — taken here first, a digit or Esc pressed there went nowhere.)
@@ -888,11 +897,18 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
         ) : state.kind === 'plan' && call ? (
           <PlanPanel call={call} shown={state} digest={screen.digest} target={target} drive={driven.drive} busy={busy} onScreen={() => setShown(true)} alive={stillHere} onTyped={onTyped} onAct={act} />
         ) : null}
-        {changed && (
+        {changed === 'menu' ? (
+          <div className="convo-ask-conflict" role="alert">
+            <p className="convo-ask-conflict-text">{t('reply.menuChanged')}</p>
+            <button type="button" className="btn btn-sm convo-ask-act" onClick={() => void load()} disabled={busy || reading}>
+              {t('reply.rechoose')}
+            </button>
+          </div>
+        ) : changed ? (
           <p className="reply-changed" role="alert">
             {t(changed === 'answered' ? 'reply.answered' : 'reply.changed')}
           </p>
-        )}
+        ) : null}
         <div className="convo-ask-more">
           <button type="button" className="btn btn-ghost btn-sm convo-ask-act" aria-expanded={shown} onClick={() => setShown(!shown)}>
             {t(shown ? 'convo.hideScreen' : 'convo.showScreen')}
@@ -950,11 +966,18 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
         <LoadError onRetry={() => void load()} />
       ) : (
         <>
-          {changed && (
+          {changed === 'menu' ? (
+            <div className="convo-ask-conflict" role="alert">
+              <p className="convo-ask-conflict-text">{t('reply.menuChanged')}</p>
+              <button type="button" className="btn btn-sm convo-ask-act" onClick={() => void load()} disabled={busy || reading}>
+                {t('reply.rechoose')}
+              </button>
+            </div>
+          ) : changed ? (
             <p className="reply-changed" role="alert">
               {t(changed === 'answered' ? 'reply.answered' : 'reply.changed')}
             </p>
-          )}
+          ) : null}
           {needScreen && screenBox}
           {opts.length > 0 && (
             <div className="convo-ask-opts" role="group" aria-label={t('reply.choices')}>
@@ -963,7 +986,7 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
                 const lasts = lasting(o.label)
                 const danger = lasts === 'danger'
                 return (
-                  <button key={o.key} type="button" className={'convo-ask-opt' + (danger ? ' is-danger' : '') + (confirm.asked === o.key ? ' is-confirm' : '')} disabled={!screen || busy} onClick={() => (cxWords ? codexOwn(Number(o.key), cxWords) : confirm.choose(o.key))}>
+                  <button key={o.key} type="button" className={'convo-ask-opt' + (danger ? ' is-danger' : '') + (confirm.asked === o.key ? ' is-confirm' : '')} disabled={!screen || busy || changed === 'menu'} onClick={() => (cxWords ? codexOwn(Number(o.key), cxWords) : confirm.choose(o.key))}>
                     <span className="convo-ask-key is-num" aria-hidden="true">{o.key}</span>
                     {/* (Its words as Claude Code wrote them, where shown in Chinese: on a pointer's rest.) */}
                     <span className="convo-ask-what" title={c.original || undefined}>

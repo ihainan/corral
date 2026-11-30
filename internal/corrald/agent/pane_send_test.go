@@ -5,11 +5,15 @@ package agent
 import (
 	"bufio"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -421,4 +425,392 @@ func TestPaneSendOpIDDedupConcurrencyAndEpochRules(t *testing.T) {
 		t.Fatalf("fresh op_id execCount = %d, want 1", execCount2.Load())
 	}
 	_ = cl2.Close()
+}
+
+func makeFakeDevinProcRoot(t *testing.T, home, mode, pane, sid, tty string) (procRoot string, pid, start int64) {
+	t.Helper()
+	procRoot = t.TempDir()
+	pid = 4242
+	start = 98765
+	childPID := 4243
+
+	// Parent interactive devin process (pgrp == tpgid -> foreground).
+	pdir := filepath.Join(procRoot, "4242")
+	if err := os.MkdirAll(filepath.Join(pdir, "fd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pdir, "comm"), []byte("devin\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pdir, "cmdline"), []byte("devin\x00"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// /proc/<pid>/stat fields after ") ":
+	// f1=state f2=ppid f3=pgrp f4=session f5=tty f6=tpgid ... f20=starttime
+	statRest := "S 1 4242 4242 0 4242 0 0 0 0 0 0 0 0 0 0 0 0 0 98765 0\n"
+	if err := os.WriteFile(filepath.Join(pdir, "stat"), []byte("4242 (devin) "+statRest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	envKey := "HERDR_PANE_ID"
+	if mode == "tmux" {
+		envKey = "TMUX_PANE"
+	}
+	envData := fmt.Sprintf("HOME=%s\x00%s=%s\x00", home, envKey, pane)
+	if err := os.WriteFile(filepath.Join(pdir, "environ"), []byte(envData), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if tty != "" {
+		if err := os.Symlink(tty, filepath.Join(pdir, "fd", "0")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Child devin acp process holding session lock.
+	cdir := filepath.Join(procRoot, fmt.Sprintf("%d", childPID))
+	if err := os.MkdirAll(filepath.Join(cdir, "fd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cdir, "comm"), []byte("devin\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cdir, "stat"), []byte(fmt.Sprintf("%d (devin) S %d %d %d 0 %d 0 0 0 0 0 0 0 0 0 0 0 0 0 98766 0\n", childPID, pid, pid, pid, pid)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lockDir := filepath.Join(home, ".local", "share", "devin", "cli", "session_locks")
+	if err := os.MkdirAll(lockDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(lockDir, sid+".lock")
+	if err := os.WriteFile(lockPath, []byte("lock"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(lockPath, filepath.Join(cdir, "fd", "3")); err != nil {
+		t.Fatal(err)
+	}
+	return procRoot, pid, start
+}
+
+func TestDevinReplyReverifiesCursorBeforeEnterHerdrAndTmux(t *testing.T) {
+	denyScreen := strings.Join([]string{
+		" ● Editing ./a.txt",
+		" │ 1 -  hello",
+		" └ 1 +  world",
+		"  Allow",
+		"  Accept edits mode",
+		"  Bypass mode",
+		"❭ Deny",
+		"↑↓ select · ↵ confirm · esc cancel",
+	}, "\n") + "\n"
+	allowScreen := strings.Join([]string{
+		" ● Editing ./a.txt",
+		" │ 1 -  hello",
+		" └ 1 +  world",
+		"❭ Allow  Write(~/projects/demo)",
+		"  Accept edits mode",
+		"  Bypass mode",
+		"  Deny",
+		"↑↓ select · ↵ confirm · esc cancel",
+	}, "\n") + "\n"
+	bypassScreen := strings.Join([]string{
+		" ● Editing ./a.txt",
+		" │ 1 -  hello",
+		" └ 1 +  world",
+		"  Allow",
+		"  Accept edits mode",
+		"❭ Bypass mode",
+		"  Deny",
+		"↑↓ select · ↵ confirm · esc cancel",
+	}, "\n") + "\n"
+
+	denyDig := steadyDigest([]byte(denyScreen))
+	wantAllowGate := "dreply:" + denyDig + ":" + hex.EncodeToString([]byte("Allow"))
+	if ActionCapForGate(wantAllowGate) != proto.ActionAnswerCard {
+		t.Fatalf("ActionCapForGate(%q) = %q, want %q", wantAllowGate, ActionCapForGate(wantAllowGate), proto.ActionAnswerCard)
+	}
+
+	// 1. herdr mode: cursor hijacked to Bypass mode between arrows and Enter -> exit 20, NO Enter, NO Esc.
+	t.Run("herdr_cursor_moved_to_bypass_blocks_enter", func(t *testing.T) {
+		home := t.TempDir()
+		uid := uint32(os.Geteuid())
+		procRoot, pid, start := makeFakeDevinProcRoot(t, home, "herdr", "w1:p1", "cuddly-dime", "")
+		loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		val := NewPathValidator(home, uid, procRoot)
+
+		var mu sync.Mutex
+		curScreen := denyScreen
+		var sentKeys []string
+		sock := startFakeHerdrSocketServer(t, func(method string, params map[string]any) (any, *struct{ Code, Message string }) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch method {
+			case "pane.read":
+				return map[string]any{"read": map[string]any{"text": curScreen}}, nil
+			case "pane.send_keys":
+				if ks, ok := params["keys"].([]any); ok {
+					for _, k := range ks {
+						s := fmt.Sprint(k)
+						sentKeys = append(sentKeys, s)
+					}
+				}
+				// Simulate concurrent terminal input moving cursor to Bypass mode after 3 Up keys.
+				if len(sentKeys) >= 3 {
+					curScreen = bypassScreen
+				}
+				return map[string]any{"ok": true}, nil
+			default:
+				return map[string]any{"ok": true}, nil
+			}
+		})
+		val.UpdateHerdrSockets(LocateScopeFull, []string{sock})
+		ps := NewPaneSender(loc, val, NewTmuxExecutor(home), NewHerdrExecutor(uid, newCapReader(procRoot), val))
+		ps.SetRuntimeDirForTest(t.TempDir())
+		ps.sleepFn = func(context.Context, time.Duration) error { return nil }
+
+		res := ps.Send(context.Background(), proto.PaneSendParams{
+			OpID:    proto.NewOpID(time.Now()),
+			Mode:    "herdr",
+			Pane:    "w1:p1",
+			Socket:  sock,
+			PID:     pid,
+			Start:   start,
+			SID:     "cuddly-dime",
+			LenSpec: "keys",
+			Keys:    []string{"up", "up", "up", "enter"},
+			Gate:    wantAllowGate,
+		})
+		if res.Exit != 20 {
+			t.Fatalf("herdr moved-to-bypass exit = %d, want 20 (keys=%v)", res.Exit, sentKeys)
+		}
+		for _, k := range sentKeys {
+			if k == "enter" || k == "Enter" || k == "esc" || k == "Escape" {
+				t.Fatalf("forbidden key %q sent after cursor moved to Bypass mode (keys=%v)", k, sentKeys)
+			}
+		}
+
+		// Happy path: cursor lands on Allow before Enter -> exit 0 and Enter sent.
+		mu.Lock()
+		curScreen = denyScreen
+		sentKeys = nil
+		mu.Unlock()
+		sockOK := startFakeHerdrSocketServer(t, func(method string, params map[string]any) (any, *struct{ Code, Message string }) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch method {
+			case "pane.read":
+				return map[string]any{"read": map[string]any{"text": curScreen}}, nil
+			case "pane.send_keys":
+				if ks, ok := params["keys"].([]any); ok {
+					for _, k := range ks {
+						sentKeys = append(sentKeys, fmt.Sprint(k))
+					}
+				}
+				if len(sentKeys) >= 3 {
+					curScreen = allowScreen
+				}
+				return map[string]any{"ok": true}, nil
+			default:
+				return map[string]any{"ok": true}, nil
+			}
+		})
+		val.UpdateHerdrSockets(LocateScopeFull, []string{sockOK})
+		resOK := ps.Send(context.Background(), proto.PaneSendParams{
+			OpID:    proto.NewOpID(time.Now()),
+			Mode:    "herdr",
+			Pane:    "w1:p1",
+			Socket:  sockOK,
+			PID:     pid,
+			Start:   start,
+			SID:     "cuddly-dime",
+			LenSpec: "keys",
+			Keys:    []string{"up", "up", "up", "enter"},
+			Gate:    wantAllowGate,
+		})
+		if resOK.Exit != 0 {
+			t.Fatalf("herdr happy-path exit = %d, want 0 (keys=%v)", resOK.Exit, sentKeys)
+		}
+		if len(sentKeys) != 4 || sentKeys[3] != "enter" {
+			t.Fatalf("herdr happy-path keys = %v, want [up up up enter]", sentKeys)
+		}
+	})
+
+	// 2. tmux mode: cursor hijacked to Bypass mode between Up arrows and Enter -> exit 20, NO Enter, NO Esc.
+	t.Run("tmux_cursor_moved_to_bypass_blocks_enter", func(t *testing.T) {
+		home := t.TempDir()
+		defer daemon.SetTrustedTmuxCheckRootForTest(home)()
+		uid := uint32(os.Geteuid())
+		tty := "/dev/pts/99"
+		procRoot, pid, start := makeFakeDevinProcRoot(t, home, "tmux", "%1", "cuddly-dime", tty)
+		loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		val := NewPathValidator(home, uid, procRoot)
+
+		stateDir := t.TempDir()
+		screenFile := filepath.Join(stateDir, "screen.txt")
+		bypassFile := filepath.Join(stateDir, "bypass.txt")
+		logFile := filepath.Join(stateDir, "keys.log")
+		if err := os.WriteFile(screenFile, []byte(denyScreen), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(bypassFile, []byte(bypassScreen), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		binDir := filepath.Join(home, ".local", "bin")
+		if err := os.MkdirAll(binDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range []string{home, filepath.Join(home, ".local"), binDir} {
+			if err := os.Chmod(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		fakeTmux := filepath.Join(binDir, "tmux")
+		tmuxSrc := filepath.Join(stateDir, "tmux_fake.go")
+		tmuxGo := fmt.Sprintf(`package main
+import (
+	"fmt"
+	"os"
+	"strings"
+)
+func main() {
+	joined := strings.Join(os.Args[1:], " ")
+	switch {
+	case strings.Contains(joined, "#{pane_tty}"):
+		fmt.Println(%q)
+	case strings.Contains(joined, "#{session_name}"):
+		fmt.Println("main")
+	case strings.Contains(joined, "capture-pane"):
+		b, _ := os.ReadFile(%q)
+		os.Stdout.Write(b)
+	case strings.Contains(joined, "send-keys"):
+		last := os.Args[len(os.Args)-1]
+		f, _ := os.OpenFile(%q, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		_, _ = f.WriteString(last + "\n")
+		_ = f.Close()
+		b, _ := os.ReadFile(%q)
+		if len(strings.Split(strings.TrimSpace(string(b)), "\n")) >= 3 {
+			bp, _ := os.ReadFile(%q)
+			_ = os.WriteFile(%q, bp, 0o644)
+		}
+	}
+}
+`, tty, screenFile, logFile, logFile, bypassFile, screenFile)
+		if err := os.WriteFile(tmuxSrc, []byte(tmuxGo), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("go", "build", "-o", fakeTmux, tmuxSrc).CombinedOutput(); err != nil {
+			t.Fatalf("build fake tmux: %v %s", err, out)
+		}
+		if err := os.Chmod(fakeTmux, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		tmuxExec := NewTmuxExecutorWithPath(home, fakeTmux, uid)
+		if gotTTY, err := tmuxExec.QueryPaneTTY(context.Background(), "%1"); err != nil {
+			t.Fatalf("fake tmux QueryPaneTTY failed: %v (out=%q)", err, gotTTY)
+		}
+		ps := NewPaneSender(loc, val, tmuxExec, NewHerdrExecutor(uid, newCapReader(procRoot), val))
+		ps.SetRuntimeDirForTest(t.TempDir())
+		ps.sleepFn = func(context.Context, time.Duration) error { return nil }
+
+		res := ps.Send(context.Background(), proto.PaneSendParams{
+			OpID:    proto.NewOpID(time.Now()),
+			Mode:    "tmux",
+			Session: "main",
+			Pane:    "%1",
+			PID:     pid,
+			Start:   start,
+			SID:     "cuddly-dime",
+			LenSpec: "keys",
+			Keys:    []string{"Up", "Up", "Up", "Enter"},
+			Gate:    wantAllowGate,
+		})
+		loggedBytes, _ := os.ReadFile(logFile)
+		logged := string(loggedBytes)
+		if res.Exit != 20 {
+			t.Fatalf("tmux moved-to-bypass exit = %d, want 20 (keys=%q)", res.Exit, logged)
+		}
+		if strings.Contains(logged, "Enter") || strings.Contains(logged, "Escape") {
+			t.Fatalf("tmux sent Enter or Escape after cursor moved to Bypass mode: %q", logged)
+		}
+	})
+}
+
+func TestDevinBoxStrictBorderAndDigestGate(t *testing.T) {
+	reviewScreen := strings.Join([]string{
+		"──────────────────────────────",
+		"❭",
+		"  ──────────────────",
+		"  existing unsent draft",
+		"──────────────────────────────",
+		"SWE-2 High",
+	}, "\n")
+	box, ok := devinBox(reviewScreen)
+	if !ok || len(box) != 5 {
+		t.Fatalf("devinBox(reviewScreen) = (%v, %v), want 5-line box", box, ok)
+	}
+	missingBottom := strings.Join([]string{
+		"──────────────────────────────",
+		"❭",
+		"  ──────────────────",
+		"  existing unsent draft",
+	}, "\n")
+	if _, ok := devinBox(missingBottom); ok {
+		t.Fatal("devinBox must refuse screen without bottom border above status bar")
+	}
+	widthMismatch := strings.Join([]string{
+		"──────────────────────────────",
+		"❭",
+		"──────────────────",
+		"SWE-2 High",
+	}, "\n")
+	if _, ok := devinBox(widthMismatch); ok {
+		t.Fatal("devinBox must refuse mismatched top/bottom border widths")
+	}
+	// Draft changed between gateway verification and host Enter: dfree:<digest> returns exit 17.
+	rule := strings.Repeat("─", 40)
+	origDraft := strings.Join([]string{rule, "❭ Read README", rule, "SWE-2 High"}, "\n") + "\n"
+	editedDraft := strings.Join([]string{rule, "❭ Read README and delete tests", rule, "SWE-2 High"}, "\n") + "\n"
+	origDig, ok := devinBoxDigest(origDraft)
+	if !ok {
+		t.Fatal("expected box digest on origDraft")
+	}
+	home := t.TempDir()
+	uid := uint32(os.Geteuid())
+	procRoot, pid, start := makeFakeDevinProcRoot(t, home, "herdr", "w1:p1", "cuddly-dime", "")
+	loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	val := NewPathValidator(home, uid, procRoot)
+	var sentAny bool
+	sock := startFakeHerdrSocketServer(t, func(method string, params map[string]any) (any, *struct{ Code, Message string }) {
+		if method == "pane.read" {
+			return map[string]any{"read": map[string]any{"text": editedDraft}}, nil
+		}
+		sentAny = true
+		return map[string]any{"ok": true}, nil
+	})
+	val.UpdateHerdrSockets(LocateScopeFull, []string{sock})
+	ps := NewPaneSender(loc, val, NewTmuxExecutor(home), NewHerdrExecutor(uid, newCapReader(procRoot), val))
+	ps.SetRuntimeDirForTest(t.TempDir())
+	res := ps.Send(context.Background(), proto.PaneSendParams{
+		OpID:    proto.NewOpID(time.Now()),
+		Mode:    "herdr",
+		Pane:    "w1:p1",
+		Socket:  sock,
+		PID:     pid,
+		Start:   start,
+		SID:     "cuddly-dime",
+		LenSpec: "keys",
+		Keys:    []string{"enter"},
+		Gate:    "dfree:" + origDig,
+	})
+	if res.Exit != 17 || sentAny {
+		t.Fatalf("edited draft dfree gate: exit=%d sentAny=%v, want exit=17 sentAny=false", res.Exit, sentAny)
+	}
 }

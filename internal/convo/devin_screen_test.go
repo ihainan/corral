@@ -195,6 +195,132 @@ func TestDevinApprovalKeysAndDigest(t *testing.T) {
 	if dExec == dEditAllow || dEditAllow == dEditDeny {
 		t.Errorf("digests should differ: exec=%s editAllow=%s editDeny=%s", dExec, dEditAllow, dEditDeny)
 	}
+
+	// Selected label extraction (stripped of scope, by option text).
+	if got, ok := DevinApprovalSelectedLabel(readDevinScreen(t, "04-approve-exec.txt")); !ok || got != "Allow" {
+		t.Errorf("04-approve-exec selected = (%q, %v), want (Allow, true)", got, ok)
+	}
+	if got, ok := DevinApprovalSelectedLabel(readDevinScreen(t, "07b-approve-edit-deny-selected.txt")); !ok || got != "Deny" {
+		t.Errorf("07b selected = (%q, %v), want (Deny, true)", got, ok)
+	}
+	bypassScreen := strings.Replace(
+		strings.Replace(readDevinScreen(t, "07b-approve-edit-deny-selected.txt"), "  Bypass mode", "❭ Bypass mode", 1),
+		"❭ Deny", "  Deny", 1,
+	)
+	if got, ok := DevinApprovalSelectedLabel(bypassScreen); !ok || got != "Bypass mode" {
+		t.Errorf("bypass selected = (%q, %v), want (Bypass mode, true)", got, ok)
+	}
+	if got, ok := DevinApprovalSelectedLabel(readDevinScreen(t, "01-start.txt")); ok || got != "" {
+		t.Errorf("non-approval selected = (%q, %v), want ('', false)", got, ok)
+	}
+}
+
+func TestDevinMultiLineDraftSeparatorAndBorderRules(t *testing.T) {
+	// Exact review trigger screen: separator line inside a multi-line draft must
+	// never be mistaken for the input box's bottom border.
+	reviewScreen := strings.Join([]string{
+		"──────────────────────────────",
+		"❭",
+		"  ──────────────────",
+		"  existing unsent draft",
+		"──────────────────────────────",
+		"SWE-2 High",
+	}, "\n") + "\n"
+	box, ok := DevinBox([]byte(reviewScreen))
+	if !ok || len(box) != 5 {
+		t.Fatalf("reviewScreen DevinBox = (%v, %v), want 5-line box", box, ok)
+	}
+	parsed := ParseDevinScreen(reviewScreen)
+	if parsed.State != DevinStateDraft || !strings.Contains(parsed.Draft, "existing unsent draft") {
+		t.Fatalf("reviewScreen parsed = %+v, want draft containing 'existing unsent draft'", parsed)
+	}
+
+	// Missing bottom border / status bar: must be unknown, never fall back to inner rule.
+	missingBottom := strings.Join([]string{
+		"──────────────────────────────",
+		"❭",
+		"  ──────────────────",
+		"  existing unsent draft",
+	}, "\n") + "\n"
+	if _, ok := DevinBox([]byte(missingBottom)); ok {
+		t.Fatal("missingBottom must not match a box")
+	}
+	if s := ParseDevinScreen(missingBottom); s.State != DevinStateUnknown {
+		t.Fatalf("missingBottom parsed = %+v, want unknown", s)
+	}
+
+	// Mismatched top/bottom rule widths: must be unknown.
+	widthMismatch := strings.Join([]string{
+		"──────────────────────────────",
+		"❭",
+		"──────────────────",
+		"SWE-2 High",
+	}, "\n") + "\n"
+	if _, ok := DevinBox([]byte(widthMismatch)); ok {
+		t.Fatal("widthMismatch must not match a box")
+	}
+	if s := ParseDevinScreen(widthMismatch); s.State != DevinStateUnknown {
+		t.Fatalf("widthMismatch parsed = %+v, want unknown", s)
+	}
+
+	// Full-width horizontal rule inside a multi-line draft: full box captured as draft.
+	innerFullRule := strings.Join([]string{
+		"──────────────────────────────",
+		"❭ first line",
+		"──────────────────────────────",
+		"second line",
+		"──────────────────────────────",
+		"SWE-2 High",
+	}, "\n") + "\n"
+	if s := ParseDevinScreen(innerFullRule); s.State != DevinStateDraft || !strings.Contains(s.Draft, "second line") {
+		t.Fatalf("innerFullRule parsed = %+v, want draft with second line", s)
+	}
+}
+
+func TestDevinAskDevinDraftNotPlaceholder(t *testing.T) {
+	rule := strings.Repeat("─", 50)
+	// Plain-text real draft starting with "Ask Devin" must be classified as draft.
+	draftPlain := strings.Join([]string{
+		rule,
+		"❭ Ask Devin to review README",
+		rule,
+		"SWE-2 High",
+	}, "\n") + "\n"
+	if s := ParseDevinScreen(draftPlain); s.State != DevinStateDraft || s.Draft != "Ask Devin to review README" {
+		t.Fatalf("draftPlain = %+v, want draft 'Ask Devin to review README'", s)
+	}
+
+	// ANSI non-grey real draft starting with "Ask Devin" (or even matching the
+	// full placeholder text) must be classified as draft.
+	draftANSI := strings.Join([]string{
+		rule,
+		"\x1b[38;2;255;255;255m❭ Ask Devin to review README\x1b[0m",
+		rule,
+		"SWE-2 High",
+	}, "\n") + "\n"
+	if s := ParseDevinScreen(draftANSI); s.State != DevinStateDraft || s.Draft != "Ask Devin to review README" {
+		t.Fatalf("draftANSI = %+v, want draft 'Ask Devin to review README'", s)
+	}
+
+	exactTextNonGreyANSI := strings.Join([]string{
+		rule,
+		"\x1b[38;2;255;255;255m❭ Ask Devin to build features, fix bugs, or work on your code\x1b[0m",
+		rule,
+		"SWE-2 High",
+	}, "\n") + "\n"
+	if s := ParseDevinScreen(exactTextNonGreyANSI); s.State != DevinStateDraft {
+		t.Fatalf("exactTextNonGreyANSI = %+v, want draft when non-grey", s)
+	}
+
+	exactTextGreyANSI := strings.Join([]string{
+		rule,
+		"❭ \x1b[38;2;124;124;124mAsk Devin to build features, fix bugs, or work on your code\x1b[0m",
+		rule,
+		"SWE-2 High",
+	}, "\n") + "\n"
+	if s := ParseDevinScreen(exactTextGreyANSI); s.State != DevinStateIdle || s.Draft != "" {
+		t.Fatalf("exactTextGreyANSI = %+v, want idle", s)
+	}
 }
 
 func TestDevinBoxDigest(t *testing.T) {

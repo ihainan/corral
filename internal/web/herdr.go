@@ -22,6 +22,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/proto"
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/sshx"
@@ -1886,36 +1887,89 @@ func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.
 	}
 	defer typer.Close()
 	agyPane := s.isAgyHerdrPane(sess.ID, pane)
+	devinPane := s.isDevinHerdrPane(sess.ID, pane)
 	shown, shownDigest, shownCut, err := paneScreenCutFor(ctx, reader, pane, agyPane)
-	reader.Close()
 	if err != nil {
+		reader.Close()
 		writeHerdrError(w, err)
 		return
 	}
 	screen := map[string]any{"text": shown, "digest": shownDigest, "cut": shownCut}
 	if shownDigest != digest {
+		reader.Close()
 		writeErrorExtra(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering", screen)
 		return
 	}
 	if lock.digest == digest && time.Since(lock.at) < answeredFor {
+		reader.Close()
 		writeErrorExtra(w, http.StatusConflict, "already_answered", "this screen was just answered; look again before answering", screen)
 		return
 	}
 	if _, err := s.auth.CheckLogin(ctx, loginHash(r)); err != nil {
+		reader.Close()
 		writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
 		return
 	}
 	if still != nil && !still() {
+		reader.Close()
 		writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
 		return
 	}
+	var devinWantLabel string
+	if devinPane && text == "" && len(keys) > 0 {
+		var code, msg string
+		var ok bool
+		devinWantLabel, code, msg, ok = devinReplyMatchesScreen([]byte(shown), shownDigest, keys)
+		if !ok {
+			reader.Close()
+			writeErrorExtra(w, http.StatusConflict, code, msg, screen)
+			return
+		}
+	}
 	if text != "" {
+		reader.Close()
 		err = typer.SendInput(ctx, pane, text, []string{"enter"})
+	} else if devinPane && devinWantLabel != "" && len(keys) > 0 && keys[len(keys)-1] == "enter" {
+		// Send arrow keys first, pause briefly for repaint, re-read the live
+		// screen and confirm the cursor highlights the exact chosen option
+		// label before sending Enter. On mismatch, abort without Enter or Esc.
+		if len(keys) > 1 {
+			err = typer.SendKeys(ctx, pane, keys[:len(keys)-1])
+			if err == nil {
+				select {
+				case <-ctx.Done():
+					err = ctx.Err()
+				case <-time.After(150 * time.Millisecond):
+				}
+			}
+		}
+		if err == nil {
+			afterShown, _, _, rerr := paneScreenCutFor(ctx, reader, pane, false)
+			reader.Close()
+			if rerr != nil {
+				s.devinPressed(sess, pane)
+				writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
+				return
+			}
+			sel, ok := convo.DevinApprovalSelectedLabel(afterShown)
+			if !ok || sel != devinWantLabel {
+				s.devinPressed(sess, pane)
+				writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
+				return
+			}
+			err = typer.SendKeys(ctx, pane, []string{"enter"})
+		} else {
+			reader.Close()
+		}
 	} else {
+		reader.Close()
 		err = typer.SendKeys(ctx, pane, keys)
 	}
 	if agyPane {
 		s.agyPressed(sess, pane)
+	}
+	if devinPane {
+		s.devinPressed(sess, pane)
 	}
 	// Whether it was typed: herdr said so, herdr refused, or the answer was
 	// lost on the way (then it may have been typed). Every attempt is

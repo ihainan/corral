@@ -114,4 +114,17 @@ assert.match(termCSS, /\.convo-ask-opt\.is-danger\s+\.convo-ask-label\s*\{\s*col
 assert.match(termCSS, /\.convo-ask-opt\.is-danger\.is-confirm\s*\{[^}]*var\(--term-danger-text\)/, 'Bypass mode double-confirmation must highlight in red')
 assert.match(termCSS, /@media \(pointer: coarse\)\s*\{\s*\.term-root \.convo-ask-act\s*\{\s*height:\s*44px;/, 'Secondary card buttons must be 44px tall on touch screens')
 
+// 6. Menu-changed conflict banner (P1 fix): message, reload action, and mobile/tablet layout safety.
+const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
+assert.match(i18nSrc, /'reply\.menuChanged':\s*'菜单已变化，请重新选择'/, 'zh i18n must include menu_changed prompt')
+assert.match(i18nSrc, /'reply\.rechoose':\s*'重新选择'/, 'zh i18n must include rechoose button label')
+assert.match(i18nSrc, /'reply\.menuChanged':\s*'The menu changed\. Please choose again\.'/, 'en i18n must include menu_changed prompt')
+assert.match(i18nSrc, /'reply\.rechoose':\s*'Choose again'/, 'en i18n must include rechoose button label')
+
+assert.match(replySrc, /e\.code === 'menu_changed'[\s\S]{0,60}setChanged\('menu'\)/, 'useReply must transition to menu conflict state on menu_changed')
+assert.match(replySrc, /changed === 'menu'[\s\S]{0,260}reply\.menuChanged[\s\S]{0,260}onClick=\{\(\) => void load\(\)\}[\s\S]{0,120}reply\.rechoose/, 'approval card must show conflict prompt and reload menu when rechoose is clicked')
+assert.match(replySrc, /disabled=\{!screen \|\| busy \|\| changed === 'menu'\}/, 'stale approval buttons must be disabled until user clicks rechoose')
+assert.match(termCSS, /\.convo-ask-conflict\s*\{[^}]*flex-wrap:\s*wrap;[^}]*min-width:\s*0;[^}]*max-width:\s*100%;/, 'conflict banner must wrap cleanly without horizontal overflow on 390/820/1180 viewports')
+assert.match(termCSS, /\.convo-dock > \.convo-dock-ask\s*\{[^}]*flex:\s*0 1 auto;/, 'approval card dock must stay above composer without covering it')
+
 console.log('devin chat & approval tests: ok')

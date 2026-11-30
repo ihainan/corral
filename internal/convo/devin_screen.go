@@ -51,9 +51,9 @@ type DevinScreen struct {
 
 var (
 	dvSGRRe          = regexp.MustCompile(`\x1b\[[0-9;:]*m`)
-	dvPureRuleRe     = regexp.MustCompile(`^[ \t]*─{12,}[ \t]*$`)
-	dvTopRuleTitleRe = regexp.MustCompile(`^[ \t]*─{4,}.*─[ \t]*$`)
-	dvPlaceholderRe  = regexp.MustCompile(`^(?:Ask Devin\b|Guide Devin while it works$)`)
+	dvPureRuleRe     = regexp.MustCompile(`^─{12,}[ \t]*$`)
+	dvTopRuleTitleRe = regexp.MustCompile(`^─{4,}.*─[ \t]*$`)
+	dvPlaceholderRe  = regexp.MustCompile(`^(?:Ask Devin to build features, fix bugs, or work on your code|Guide Devin while it works)$`)
 	dvGuideRe        = regexp.MustCompile(`^Guide Devin while it works$`)
 	dvWorkingRe      = regexp.MustCompile(`(?i)\(esc (?:twice|again) to interrupt\)`)
 	dvEscOnceRe      = regexp.MustCompile(`(?i)\(esc again to interrupt\)`)
@@ -67,50 +67,112 @@ var (
 
 const dvPromptGlyph = '❭' // U+276D
 
+func devinRuneWidth(r rune) int {
+	if r < 0x80 {
+		return 1
+	}
+	if (r >= 0x1100 && r <= 0x115F) || (r >= 0x2329 && r <= 0x232A) ||
+		(r >= 0x2E80 && r <= 0xA4CF && r != 0x303F) ||
+		(r >= 0xAC00 && r <= 0xD7A3) ||
+		(r >= 0xF900 && r <= 0xFAFF) ||
+		(r >= 0xFE10 && r <= 0xFE19) ||
+		(r >= 0xFE30 && r <= 0xFE6B) ||
+		(r >= 0xFF01 && r <= 0xFF60) ||
+		(r >= 0xFFE0 && r <= 0xFFE6) ||
+		r >= 0x10000 {
+		return 2
+	}
+	return 1
+}
+
+func devinDisplayWidth(s string) int {
+	w := 0
+	for _, r := range s {
+		w += devinRuneWidth(r)
+	}
+	return w
+}
+
 func isDevinBottomRule(line string) bool {
 	return dvPureRuleRe.MatchString(line)
 }
 
-func isDevinTopRule(line string) bool {
-	if dvPureRuleRe.MatchString(line) {
-		return true
+func isDevinTopRule(line string, wantWidth int) bool {
+	t := strings.TrimRight(line, " \t")
+	if isDevinBottomRule(t) {
+		return len(t)/3 == wantWidth
 	}
-	return dvTopRuleTitleRe.MatchString(line) && strings.Count(line, "─") >= 8
+	if !dvTopRuleTitleRe.MatchString(t) || strings.Count(t, "─") < 8 {
+		return false
+	}
+	return devinDisplayWidth(t) == wantWidth
+}
+
+func isDevinStatusLine(line string) bool {
+	t := strings.TrimRight(line, " \t")
+	if t == "" {
+		return false
+	}
+	c := t[0]
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+}
+
+func isDevinSlashCompletionLine(line string) bool {
+	t := strings.TrimRight(line, " \t")
+	return strings.HasPrefix(t, "○ /") ||
+		strings.HasPrefix(t, "  /") ||
+		strings.HasPrefix(t, "❭ /") ||
+		strings.HasPrefix(t, "  ↓ ") ||
+		strings.HasPrefix(t, "↓ ")
 }
 
 // DevinBoxBounds finds the top and bottom horizontal rule indices enclosing
-// Devin's input box near the bottom of plainLines. The first inner line must
-// start with Devin's prompt glyph '❭' (U+276D).
+// Devin's input box near the bottom of plainLines. The bottom border must be
+// the full-width rule directly above the status bar (model line, e.g.
+// "SWE-2 High", optionally followed by a slash-command completion list), and
+// the top border must have the exact same display width with the first inner
+// line starting with Devin's prompt glyph '❭' (U+276D). Never falls back to
+// horizontal rules inside a multi-line draft.
 func DevinBoxBounds(plainLines []string) (top, bot int, ok bool) {
-	// Collect candidate bottom (pure) rules in the last 24 non-blank lines.
-	var bots []int
-	seen := 0
-	for i := len(plainLines) - 1; i >= 0 && seen < 24; i-- {
-		if strings.TrimSpace(plainLines[i]) == "" {
-			continue
-		}
-		seen++
-		if isDevinBottomRule(plainLines[i]) {
-			bots = append(bots, i)
-			if len(bots) >= 6 {
-				break
-			}
+	last := -1
+	for i := len(plainLines) - 1; i >= 0; i-- {
+		if strings.TrimSpace(plainLines[i]) != "" {
+			last = i
+			break
 		}
 	}
-	for _, b := range bots {
-		t := -1
-		for i := b - 2; i >= 0 && b-i <= 40; i-- {
-			if isDevinTopRule(plainLines[i]) {
-				t = i
+	if last < 3 {
+		return 0, 0, false
+	}
+	statusIdx := last
+	if isDevinSlashCompletionLine(plainLines[statusIdx]) {
+		steps := 0
+		for statusIdx >= 0 && steps < 16 {
+			if strings.TrimSpace(plainLines[statusIdx]) == "" {
+				statusIdx--
+				continue
+			}
+			if !isDevinSlashCompletionLine(plainLines[statusIdx]) {
 				break
 			}
+			statusIdx--
+			steps++
 		}
-		if t < 0 || b-t < 2 || b-t > 40 {
+	}
+	if statusIdx < 3 || !isDevinStatusLine(plainLines[statusIdx]) {
+		return 0, 0, false
+	}
+	b := statusIdx - 1
+	if !isDevinBottomRule(plainLines[b]) {
+		return 0, 0, false
+	}
+	botW := len(strings.TrimRight(plainLines[b], " \t")) / 3
+	for i := b - 2; i >= 0 && b-i <= 40; i-- {
+		if !isDevinTopRule(plainLines[i], botW) {
 			continue
 		}
-		first := strings.TrimLeft(plainLines[t+1], " \t")
-		if strings.HasPrefix(first, string(dvPromptGlyph)) {
-			return t, b, true
+		if strings.HasPrefix(plainLines[i+1], string(dvPromptGlyph)) {
+			return i, b, true
 		}
 	}
 	return 0, 0, false
@@ -203,11 +265,12 @@ func parseDevinBoxed(plainLines, rawLines []string, top, bot int, useANSI bool) 
 		}
 	}
 	joined := strings.Join(parts, " ")
-	isGuidePlaceholder := dvGuideRe.MatchString(joined) && (!useANSI || allGrey)
+	norm := strings.Join(strings.Fields(joined), " ")
+	isGuidePlaceholder := dvGuideRe.MatchString(norm) && (!useANSI || allGrey)
 	if isGuidePlaceholder {
 		working = true
 	}
-	isPlaceholder := len(parts) == 0 || (useANSI && allGrey) || (!useANSI && dvPlaceholderRe.MatchString(joined))
+	isPlaceholder := len(parts) == 0 || (useANSI && allGrey) || (!useANSI && dvPlaceholderRe.MatchString(norm))
 
 	if working {
 		out.State = DevinStateWorking
@@ -383,6 +446,19 @@ func splitDevinOptionScope(text string) (label, scope string) {
 		return text, ""
 	}
 	return strings.TrimSpace(text[:loc[0]]), strings.TrimSpace(text[loc[1]:])
+}
+
+// DevinApprovalSelectedLabel returns the currently highlighted option's label
+// (stripped of any trailing scope) when screen shows a Devin approval menu.
+func DevinApprovalSelectedLabel(screen string) (string, bool) {
+	s := ParseDevinScreen(screen)
+	if s.State != DevinStateApproval || s.Approval == nil {
+		return "", false
+	}
+	if s.Approval.Selected < 0 || s.Approval.Selected >= len(s.Approval.Options) {
+		return "", false
+	}
+	return s.Approval.Options[s.Approval.Selected].Label, true
 }
 
 // DevinApprovalKeys returns the herdr-format key sequence ("up"/"down" followed

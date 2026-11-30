@@ -16,6 +16,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -3976,13 +3977,19 @@ case $gate in
   areply:*) agy=reply gate=reply:${gate#areply:} ;;
 esac
 # ("dfree:<sha256>": a message to Devin — input box present and unchanged;
-# "dpresent": input box present for Enter retry; "dreply:<sha256>": an approval
-# answer — input box absent and screen digest unchanged.)
-dv=
+# Devin CLI: "dfree:<sha256>" checks input box present and digest unchanged;
+# "dreply:<sha256>[:<hex-label>]" checks an approval answer — input box absent,
+# screen digest unchanged, and right before Enter the highlighted option label
+# still matches <hex-label> (exit 20 without Enter/Esc on mismatch).
+dv= dvwant=
 case $gate in
   dfree:*) dv=${gate#dfree:} gate=free ;;
-  dpresent) dv=present gate=free ;;
-  dreply:*) dv=reply gate=reply:${gate#dreply:} ;;
+  dreply:*)
+    dv=reply _dr=${gate#dreply:}
+    case $_dr in
+      *:*) gate=reply:${_dr%%:*} dvwant=${_dr#*:} ;;
+      *)   gate=reply:$_dr dvwant= ;;
+    esac ;;
 esac
 case $rd in ''|*[!0-9]*) rd=0;; esac
 # (A message to Codex queued after its turn, its length ending "~": Tab in
@@ -4346,10 +4353,6 @@ waiting() {
     fi
     st=waiting
     [ -n "$box" ] || return 0
-    if [ "$dv" = present ]; then
-      st=idle
-      return 0
-    fi
     command -v sha256sum >/dev/null 2>&1 || { st=title-unread; return 0; }
     d=$(printf '%s\n' "$box" | sha256sum)
     if [ "${d%% *}" = "$dv" ]; then st=idle; else st=draft; fi
@@ -4564,13 +4567,31 @@ if [ -n "$gate" ]; then
   # alone, its list out of sight, is a subagent's — review560.)
   case $len:$gate in keys:enter|keys:box:*) owned 1 0 ;; *) owned 0 0 ;; esac
 fi
+dv_check_enter() {
+  _dv_saved_k=$k
+  case $dvwant in ''|*[!0-9a-f]*) exit 20;; esac
+  front || exit 3
+  k=$_dv_saved_k
+  if [ "$dv_moved" = 1 ]; then sleep 0.15; fi
+  if [ "$mode" = tmux ]; then dvs=$(tmux -u capture-pane -p -t "$p" 2>/dev/null 9>&-) || exit 20
+  else dvs=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || exit 20; fi
+  [ -n "$dvs" ] || exit 20
+  printf '%s\n' "$dvs" | DVSELPIPE 2>/dev/null || exit 20
+}
 if [ "$mode" = tmux ]; then
   [ "$(tmux -u display-message -p -t "$p" '#{session_name}' 2>/dev/null 9>&-)" = "$sess" ] || exit 3
   if [ "$len" = keys ]; then
     front || exit 3
     [ $# -gt 0 ] && typing=1
+    dv_moved=0
     for k in "$@"; do
-      if [ "$k" = pause ]; then sleep 0.3; else tmux send-keys -t "$p" "$k" 9>&- || exit 6; fi
+      if [ "$k" = pause ]; then
+        sleep 0.3
+      else
+        if [ "$dv" = reply ] && { [ "$k" = Enter ] || [ "$k" = enter ]; }; then dv_check_enter; fi
+        tmux send-keys -t "$p" "$k" 9>&- || exit 6
+        dv_moved=1
+      fi
     done
     screen
     exit 0
@@ -4605,6 +4626,7 @@ else
   if [ "$len" = keys ]; then
     front || exit 3
     [ $# -gt 0 ] && typing=1
+    dv_moved=0
     for k in "$@"; do
       # Shift+Tab as the bytes themselves: herdr before 0.9.5 sends a
       # plain Tab for that name, which Claude Code does nothing with, so
@@ -4613,8 +4635,11 @@ else
         sleep 0.3
       elif [ "$k" = shift+tab ]; then
         HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "$e[Z" >/dev/null 2>&1 9>&- || exit 6
+        dv_moved=1
       else
+        if [ "$dv" = reply ] && { [ "$k" = enter ] || [ "$k" = Enter ]; }; then dv_check_enter; fi
         HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" "$k" >/dev/null 2>&1 9>&- || exit 6
+        dv_moved=1
       fi
     done
     screen
@@ -4660,8 +4685,9 @@ fi`
 	script = strings.ReplaceAll(script, "9>&-", "8>&- 9>&-")
 	script = strings.ReplaceAll(script, "STEADYSCREEN", steadyPipe)
 	script = strings.ReplaceAll(script, "OCBOXPIPE", ocBoxPipe)     // (see convo_opencode_input.go)
-	script = strings.ReplaceAll(script, "AGYBOXPIPE", agyBoxPipe)   // (see convo_agy_input.go)
-	script = strings.ReplaceAll(script, "DVBOXPIPE", devinBoxPipe)  // (see convo_devin_input.go)
+	script = strings.ReplaceAll(script, "AGYBOXPIPE", agyBoxPipe)              // (see convo_agy_input.go)
+	script = strings.ReplaceAll(script, "DVBOXPIPE", devinBoxPipe)             // (see convo_devin_input.go)
+	script = strings.ReplaceAll(script, "DVSELPIPE", devinApprovalSelectedPipe) // (see convo_devin_input.go)
 	script = strings.ReplaceAll(script, "OWNERAWK", claudeOwnerAwk) // (see convo_view.go)
 	script = strings.ReplaceAll(script, "PALETTEAWK", claudePaletteAwk)
 	script = strings.ReplaceAll(script, "BOXAWK", claudeBoxAwk)
@@ -5643,13 +5669,17 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 				writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 				return
 			}
-			if code, msg, ok := devinReplyMatchesScreen(res.Out, b.Digest, b.Keys); !ok {
+			wantLabel, code, msg, ok := devinReplyMatchesScreen(res.Out, b.Digest, b.Keys)
+			if !ok {
 				ended.Done()
 				reason = code
 				writeError(w, http.StatusConflict, code, msg)
 				return
 			}
-			gate = "d" + gate // (dreply:<digest>: input box absent and screen digest unchanged)
+			gate = "d" + gate // (dreply:<digest>[:<hex-label>]: input box absent, screen digest unchanged, cursor re-checked before Enter)
+			if wantLabel != "" {
+				gate += ":" + hex.EncodeToString([]byte(wantLabel))
+			}
 		}
 	case front.agent == "devin" && what == "send":
 		// (Devin CLI: verify its input box is present, idle (not working), and
@@ -6037,6 +6067,10 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	case errors.As(err, &exitErr) && exitErr.Status == 10:
 		reason = "screen_changed"
 		writeError(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering")
+		return
+	case errors.As(err, &exitErr) && exitErr.Status == 20:
+		reason = "menu_changed"
+		writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
 		return
 	case errors.As(err, &exitErr) && exitErr.Status == exitOwnerUnread:
 		reason = "no_screen"

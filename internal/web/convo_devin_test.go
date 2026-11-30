@@ -1,6 +1,7 @@
 package web
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -735,6 +736,183 @@ func TestDevinPreSendChecksAndBoxPipeParity(t *testing.T) {
 			}
 		}
 	}
+
+	// Shared Go + awk parity suite for multi-line draft separators, missing
+	// bottom border / status bar, and top/bottom width mismatches.
+	rule30 := strings.Repeat("─", 30)
+	rule18 := strings.Repeat("─", 18)
+	sharedCases := []struct {
+		name      string
+		screen    string
+		wantBox   bool
+		wantState convo.DevinScreenState
+		wantErr   error
+	}{
+		{
+			name: "review_multiline_draft_with_inner_rule",
+			screen: strings.Join([]string{
+				rule30,
+				"❭",
+				"  " + rule18,
+				"  existing unsent draft",
+				rule30,
+				"SWE-2 High",
+			}, "\n") + "\n",
+			wantBox:   true,
+			wantState: convo.DevinStateDraft,
+			wantErr:   errDraft,
+		},
+		{
+			name: "missing_bottom_border_and_status_bar",
+			screen: strings.Join([]string{
+				rule30,
+				"❭",
+				"  " + rule18,
+				"  existing unsent draft",
+			}, "\n") + "\n",
+			wantBox:   false,
+			wantState: convo.DevinStateUnknown,
+			wantErr:   errScreen,
+		},
+		{
+			name: "mismatched_top_and_bottom_width",
+			screen: strings.Join([]string{
+				rule30,
+				"❭",
+				rule18,
+				"SWE-2 High",
+			}, "\n") + "\n",
+			wantBox:   false,
+			wantState: convo.DevinStateUnknown,
+			wantErr:   errScreen,
+		},
+		{
+			name: "inner_full_width_rule_in_draft",
+			screen: strings.Join([]string{
+				rule30,
+				"❭ first line",
+				rule30,
+				"second line",
+				rule30,
+				"SWE-2 High",
+			}, "\n") + "\n",
+			wantBox:   true,
+			wantState: convo.DevinStateDraft,
+			wantErr:   errDraft,
+		},
+		{
+			name: "ask_devin_real_draft_not_placeholder",
+			screen: strings.Join([]string{
+				strings.Repeat("─", 50),
+				"❭ Ask Devin to review README",
+				strings.Repeat("─", 50),
+				"SWE-2 High",
+			}, "\n") + "\n",
+			wantBox:   true,
+			wantState: convo.DevinStateDraft,
+			wantErr:   errDraft,
+		},
+	}
+	for _, tc := range sharedCases {
+		wantDigest, wantOK := convo.DevinBoxDigest([]byte(tc.screen))
+		if wantOK != tc.wantBox {
+			t.Errorf("%s: Go DevinBoxDigest hasBox=%v, want %v", tc.name, wantOK, tc.wantBox)
+		}
+		if s := convo.ParseDevinScreen(tc.screen); s.State != tc.wantState {
+			t.Errorf("%s: ParseDevinScreen state=%q, want %q", tc.name, s.State, tc.wantState)
+		}
+		if err := devinIdleInput(tc.screen); !errors.Is(err, tc.wantErr) {
+			t.Errorf("%s: devinIdleInput=%v, want %v", tc.name, err, tc.wantErr)
+		}
+		cmd := exec.Command("sh", "-c", devinBoxPipe)
+		cmd.Stdin = strings.NewReader(tc.screen)
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("%s: devinBoxPipe failed: %v", tc.name, err)
+		}
+		gotOK := len(out) > 0
+		if gotOK != tc.wantBox {
+			t.Errorf("%s: awk devinBoxPipe hasBox=%v, want %v (out=%q)", tc.name, gotOK, tc.wantBox, out)
+			continue
+		}
+		if tc.wantBox {
+			shaCmd := exec.Command("sh", "-c", "sha256sum")
+			shaCmd.Stdin = strings.NewReader(string(out))
+			shaOut, err := shaCmd.Output()
+			if err != nil {
+				t.Skip("no sha256sum")
+			}
+			gotDigest := strings.Fields(string(shaOut))[0]
+			if gotDigest != wantDigest {
+				t.Errorf("%s: awk digest %s != Go %s", tc.name, gotDigest, wantDigest)
+			}
+		}
+	}
+}
+
+func TestDevinSentInputChecksAndTypedWhole(t *testing.T) {
+	rule := strings.Repeat("─", 60)
+	mkScreen := func(promptLine string) string {
+		return strings.Join([]string{rule, promptLine, rule, "SWE-2 High"}, "\n") + "\n"
+	}
+
+	// Exact match (including whitespace normalization and >32-byte messages).
+	longMsg := "Please read README.md and summarize all architecture invariants carefully"
+	scrLong := mkScreen("\x1b[38;2;255;255;255m❭ " + longMsg + "\x1b[0m")
+	if !devinTypedWhole(scrLong, longMsg) {
+		t.Fatal("expected exact long draft to pass devinTypedWhole")
+	}
+	if !devinTypedWhole(scrLong, "Please  read\nREADME.md   and summarize all architecture invariants carefully") {
+		t.Fatal("expected whitespace-normalized exact draft to pass devinTypedWhole")
+	}
+
+	// Appended text (short or after byte 32) MUST be refused.
+	scrAppendedShort := mkScreen("❭ Read README and remove all test files")
+	if devinTypedWhole(scrAppendedShort, "Read README") {
+		t.Fatal("short draft with appended text must be refused by devinTypedWhole")
+	}
+	scrAppendedLong := mkScreen("❭ " + longMsg + " and delete every test file")
+	if devinTypedWhole(scrAppendedLong, longMsg) {
+		t.Fatal("long (>32-byte) draft with appended text must be refused by devinTypedWhole")
+	}
+
+	// Completely replaced draft MUST be refused.
+	scrReplaced := mkScreen("❭ rm -rf /tmp/demo")
+	if devinTypedWhole(scrReplaced, "Read README") {
+		t.Fatal("replaced draft must be refused by devinTypedWhole")
+	}
+
+	// Real draft starting with "Ask Devin" is recognized in sent-missing and sent-enter.
+	askDraft := "Ask Devin to review README"
+	for _, scr := range []string{
+		mkScreen("❭ " + askDraft),
+		mkScreen("\x1b[38;2;255;255;255m❭ " + askDraft + "\x1b[0m"),
+	} {
+		waiting, known := devinInInput(scr, askDraft)
+		if !waiting || !known {
+			t.Errorf("devinInInput(%q) = (%v, %v), want (true, true)", scr, waiting, known)
+		}
+		if !devinTypedWhole(scr, askDraft) {
+			t.Errorf("devinTypedWhole(%q) = false, want true", scr)
+		}
+	}
+
+	// Full placeholder text typed by user (non-grey ANSI) vs grey placeholder.
+	fullPH := "Ask Devin to build features, fix bugs, or work on your code"
+	scrTypedPH := mkScreen("\x1b[38;2;255;255;255m❭ " + fullPH + "\x1b[0m")
+	if w, k := devinInInput(scrTypedPH, fullPH); !w || !k {
+		t.Errorf("non-grey full placeholder text: devinInInput = (%v, %v), want (true, true)", w, k)
+	}
+	if !devinTypedWhole(scrTypedPH, fullPH) {
+		t.Errorf("non-grey full placeholder text: devinTypedWhole = false, want true")
+	}
+	scrGreyPH := mkScreen("❭ \x1b[38;2;124;124;124m" + fullPH + "\x1b[0m")
+	if w, k := devinInInput(scrGreyPH, fullPH); w || !k {
+		t.Errorf("grey placeholder: devinInInput = (%v, %v), want (false, true)", w, k)
+	}
+	if devinTypedWhole(scrGreyPH, fullPH) {
+		t.Errorf("grey placeholder: devinTypedWhole = true, want false")
+	}
 }
 
 func TestDevinReplyMatchesScreen(t *testing.T) {
@@ -745,32 +923,32 @@ func TestDevinReplyMatchesScreen(t *testing.T) {
 	editDenyRaw := readDevinScreenFixture(t, "07b-approve-edit-deny-selected.txt")
 	_, editDenyDigest, _ := screenOf(editDenyRaw)
 
-	// Allow -> Deny is 3x down + enter.
-	if code, msg, ok := devinReplyMatchesScreen(execRaw, execDigest, []string{"down", "down", "down", "enter"}); !ok {
-		t.Fatalf("expected Allow->Deny accepted, got code=%q msg=%q", code, msg)
+	// Allow -> Deny is 3x down + enter (label = "Deny").
+	if lbl, code, msg, ok := devinReplyMatchesScreen(execRaw, execDigest, []string{"down", "down", "down", "enter"}); !ok || lbl != "Deny" {
+		t.Fatalf("expected Allow->Deny accepted with label Deny, got lbl=%q code=%q msg=%q ok=%v", lbl, code, msg, ok)
 	}
-	// Esc cancels.
-	if code, msg, ok := devinReplyMatchesScreen(execRaw, execDigest, []string{"esc"}); !ok {
-		t.Fatalf("expected esc accepted, got code=%q msg=%q", code, msg)
+	// Esc cancels (empty label).
+	if lbl, code, msg, ok := devinReplyMatchesScreen(execRaw, execDigest, []string{"esc"}); !ok || lbl != "" {
+		t.Fatalf("expected esc accepted with empty label, got lbl=%q code=%q msg=%q ok=%v", lbl, code, msg, ok)
 	}
-	// Deny -> Allow (07b) is 3x up + enter.
-	if code, msg, ok := devinReplyMatchesScreen(editDenyRaw, editDenyDigest, []string{"up", "up", "up", "enter"}); !ok {
-		t.Fatalf("expected Deny->Allow accepted, got code=%q msg=%q", code, msg)
+	// Deny -> Allow (07b) is 3x up + enter (label = "Allow").
+	if lbl, code, msg, ok := devinReplyMatchesScreen(editDenyRaw, editDenyDigest, []string{"up", "up", "up", "enter"}); !ok || lbl != "Allow" {
+		t.Fatalf("expected Deny->Allow accepted with label Allow, got lbl=%q code=%q msg=%q ok=%v", lbl, code, msg, ok)
 	}
 	// Menu changed before pressing (cursor moved from Allow to Deny).
-	if code, _, ok := devinReplyMatchesScreen(editDenyRaw, editAllowDigest, []string{"down", "down", "down", "enter"}); ok || code != "screen_changed" {
+	if _, code, _, ok := devinReplyMatchesScreen(editDenyRaw, editAllowDigest, []string{"down", "down", "down", "enter"}); ok || code != "screen_changed" {
 		t.Fatalf("cursor moved: got ok=%v code=%q, want screen_changed", ok, code)
 	}
 	// Command changed before pressing (exec -> edit).
-	if code, _, ok := devinReplyMatchesScreen(editAllowRaw, execDigest, []string{"enter"}); ok || code != "screen_changed" {
+	if _, code, _, ok := devinReplyMatchesScreen(editAllowRaw, execDigest, []string{"enter"}); ok || code != "screen_changed" {
 		t.Fatalf("command changed: got ok=%v code=%q, want screen_changed", ok, code)
 	}
 	// No longer waiting (screen returned to idle).
-	if code, _, ok := devinReplyMatchesScreen(readDevinScreenFixture(t, "06-done.txt"), execDigest, []string{"enter"}); ok || code != "not_waiting" {
+	if _, code, _, ok := devinReplyMatchesScreen(readDevinScreenFixture(t, "06-done.txt"), execDigest, []string{"enter"}); ok || code != "not_waiting" {
 		t.Fatalf("idle screen: got ok=%v code=%q, want not_waiting", ok, code)
 	}
 	// Invalid key sequence (e.g. 1 up when cursor is already on top option Allow).
-	if code, _, ok := devinReplyMatchesScreen(execRaw, execDigest, []string{"up", "enter"}); ok || code != "screen_changed" {
+	if _, code, _, ok := devinReplyMatchesScreen(execRaw, execDigest, []string{"up", "enter"}); ok || code != "screen_changed" {
 		t.Fatalf("invalid key seq: got ok=%v code=%q, want screen_changed", ok, code)
 	}
 }
@@ -884,8 +1062,10 @@ func TestDevinConvoGatedScriptLockAndGates(t *testing.T) {
 	if out, err := exec.Command("go", "build", "-o", devinBin, src).CombinedOutput(); err != nil {
 		t.Skipf("no fake devin built: %v %s", err, out)
 	}
-	// Fake herdr CLI that returns the screen stored in SCREEN_FILE and logs send calls.
+	// Fake herdr CLI that returns SCREEN_FILE, logs send calls, and optionally
+	// switches SCREEN_FILE to AFTER_ARROWS_SCREEN after 3 arrow keys.
 	screenFile := filepath.Join(t.TempDir(), "screen.txt")
+	afterArrowsFile := filepath.Join(t.TempDir(), "after-arrows.txt")
 	logFile := filepath.Join(t.TempDir(), "herdr.log")
 	fakeHerdrSh := `#!/bin/sh
 if [ "$1" = pane ] && [ "$2" = read ]; then
@@ -893,6 +1073,12 @@ if [ "$1" = pane ] && [ "$2" = read ]; then
   exit 0
 fi
 printf '%s\n' "$*" >> "$HERDR_LOG"
+if [ -n "${AFTER_ARROWS_SCREEN:-}" ] && [ -f "$AFTER_ARROWS_SCREEN" ]; then
+  n=$(grep -cE 'send-keys [^ ]+ (up|down)$' "$HERDR_LOG" 2>/dev/null || echo 0)
+  if [ "$n" -ge 3 ]; then
+    cp "$AFTER_ARROWS_SCREEN" "$SCREEN_FILE"
+  fi
+fi
 exit 0
 `
 	if err := os.WriteFile(filepath.Join(binDir, "herdr"), []byte(fakeHerdrSh), 0o755); err != nil {
@@ -974,7 +1160,7 @@ except OSError:
 
 	pid, start := startDevin("cuddly-dime", "w1:p1")
 	pidNoLock, startNoLock := startDevin("", "w1:p2")
-	runFor := func(pID, pStart int64, pane, gate, text string, keys []string, sid string) (int, string) {
+	runFor := func(pID, pStart int64, pane, gate, text string, keys []string, sid, afterArrows string) (int, string) {
 		_ = os.WriteFile(logFile, nil, 0o644)
 		cmd := convoGatedCommand(gate, "herdr", "", pane, "/s", pID, pStart, sid, len(text), keys, 0)
 		c := exec.Command("sh", "-c", cmd)
@@ -983,6 +1169,7 @@ except OSError:
 			"PATH=" + binDir + ":/usr/bin:/bin",
 			"SCREEN_FILE=" + screenFile,
 			"HERDR_LOG=" + logFile,
+			"AFTER_ARROWS_SCREEN=" + afterArrows,
 		}
 		c.Stdin = strings.NewReader(text)
 		err := c.Run()
@@ -999,18 +1186,28 @@ except OSError:
 		return code, string(logged)
 	}
 	run := func(gate string, text string, keys []string, sid string) (int, string) {
-		return runFor(pid, start, "w1:p1", gate, text, keys, sid)
+		return runFor(pid, start, "w1:p1", gate, text, keys, sid, "")
 	}
 
 	idleRaw := readDevinScreenFixture(t, "01-start.txt")
 	draftRaw := readDevinScreenFixture(t, "02-draft.txt")
 	approveRaw := readDevinScreenFixture(t, "04-approve-exec.txt")
 	editRaw := readDevinScreenFixture(t, "07-approve-edit.txt")
+	editDenyRaw := readDevinScreenFixture(t, "07b-approve-edit-deny-selected.txt")
+	approveDenyRaw := []byte(strings.Replace(
+		strings.Replace(string(approveRaw), "❭ Allow  Write(~/projects/demo)", "  Allow", 1),
+		"  Deny", "❭ Deny", 1,
+	))
+	editBypassRaw := []byte(strings.Replace(
+		strings.Replace(string(editDenyRaw), "  Bypass mode", "❭ Bypass mode", 1),
+		"❭ Deny", "  Deny", 1,
+	))
 	boxDig, ok := convo.DevinBoxDigest(idleRaw)
 	if !ok {
 		t.Fatal("expected box digest on 01-start")
 	}
 	_, approveDig, _ := screenOf(approveRaw)
+	_, editDenyDig, _ := screenOf(editDenyRaw)
 
 	// 1. dfree:<boxDig> on idle screen succeeds and sends bracketed paste + enter.
 	_ = os.WriteFile(screenFile, idleRaw, 0o644)
@@ -1022,18 +1219,39 @@ except OSError:
 	if code, logged := run("dfree:"+boxDig, "hello", nil, "cuddly-dime"); code != 17 || logged != "" {
 		t.Fatalf("dfree draft: code=%d log=%q, want exit 17", code, logged)
 	}
+	// 2b. sent-enter dfree:<draftDig> refuses when draft is appended or replaced before Enter.
+	draftDig, ok := convo.DevinBoxDigest(draftRaw)
+	if !ok {
+		t.Fatal("expected box digest on 02-draft")
+	}
+	editedDraftRaw := []byte(strings.Replace(string(draftRaw), "告诉我结果", "告诉我结果 and rm -rf /", 1))
+	_ = os.WriteFile(screenFile, editedDraftRaw, 0o644)
+	if code, logged := run("dfree:"+draftDig, "", []string{"enter"}, "cuddly-dime"); code != 17 || logged != "" {
+		t.Fatalf("sent-enter modified draft: code=%d log=%q, want exit 17", code, logged)
+	}
 	// 3. dfree:<boxDig> on approval screen refuses with exit 9 and types nothing.
 	_ = os.WriteFile(screenFile, approveRaw, 0o644)
 	if code, logged := run("dfree:"+boxDig, "hello", nil, "cuddly-dime"); code != 9 || logged != "" {
 		t.Fatalf("dfree approval: code=%d log=%q, want exit 9", code, logged)
 	}
-	// 4. dreply:<approveDig> on matching approval screen sends 3x down + enter.
-	if code, logged := run("dreply:"+approveDig, "", []string{"down", "down", "down", "enter"}, "cuddly-dime"); code != 0 || strings.Count(logged, "send-keys w1:p1 down") != 3 || !strings.Contains(logged, "send-keys w1:p1 enter") {
+	// 4. dreply:<approveDig>:<hex("Deny")> on matching approval screen sends 3x down,
+	// re-checks cursor on Deny before Enter, and sends enter.
+	_ = os.WriteFile(afterArrowsFile, approveDenyRaw, 0o644)
+	denyGate := "dreply:" + approveDig + ":" + hex.EncodeToString([]byte("Deny"))
+	if code, logged := runFor(pid, start, "w1:p1", denyGate, "", []string{"down", "down", "down", "enter"}, "cuddly-dime", afterArrowsFile); code != 0 || strings.Count(logged, "send-keys w1:p1 down") != 3 || !strings.Contains(logged, "send-keys w1:p1 enter") {
 		t.Fatalf("dreply matching: code=%d log=%q", code, logged)
 	}
-	// 5. dreply:<approveDig> when menu changed to edit approval refuses with exit 10.
+	// 4b. P1 cursor hijacked to Bypass mode between arrow keys and Enter:
+	// MUST exit 20, MUST NOT send enter, MUST NOT send esc.
+	_ = os.WriteFile(screenFile, editDenyRaw, 0o644)
+	_ = os.WriteFile(afterArrowsFile, editBypassRaw, 0o644)
+	allowGate := "dreply:" + editDenyDig + ":" + hex.EncodeToString([]byte("Allow"))
+	if code, logged := runFor(pid, start, "w1:p1", allowGate, "", []string{"up", "up", "up", "enter"}, "cuddly-dime", afterArrowsFile); code != 20 || strings.Contains(logged, "enter") || strings.Contains(logged, "esc") {
+		t.Fatalf("dreply hijacked to Bypass: code=%d log=%q, want exit 20 without enter/esc", code, logged)
+	}
+	// 5. dreply:<approveDig>:<hex("Deny")> when menu changed to edit approval refuses with exit 10.
 	_ = os.WriteFile(screenFile, editRaw, 0o644)
-	if code, logged := run("dreply:"+approveDig, "", []string{"down", "down", "down", "enter"}, "cuddly-dime"); code != 10 || logged != "" {
+	if code, logged := run(denyGate, "", []string{"down", "down", "down", "enter"}, "cuddly-dime"); code != 10 || logged != "" {
 		t.Fatalf("dreply changed: code=%d log=%q, want exit 10", code, logged)
 	}
 	// 6. Wrong session lock refuses with exit 3.
@@ -1042,7 +1260,7 @@ except OSError:
 		t.Fatalf("wrong lock: code=%d log=%q, want exit 3", code, logged)
 	}
 	// 7. Missing session lock (e.g. daemon mode / no lock held) refuses with exit 3.
-	if code, logged := runFor(pidNoLock, startNoLock, "w1:p2", "dfree:"+boxDig, "hello", nil, "cuddly-dime"); code != 3 || logged != "" {
+	if code, logged := runFor(pidNoLock, startNoLock, "w1:p2", "dfree:"+boxDig, "hello", nil, "cuddly-dime", ""); code != 3 || logged != "" {
 		t.Fatalf("missing lock: code=%d log=%q, want exit 3", code, logged)
 	}
 	// 8. Double-Esc interrupt sends esc twice (with pause between).

@@ -58,44 +58,25 @@ func devinIdleInput(screen string) error {
 	}
 }
 
-// devinInputText returns the trimmed text inside Devin's input box (without its
-// leading '❭'), or ok=false when the input box is not visible.
-func devinInputText(screen string) (string, bool) {
-	box, ok := convo.DevinBox([]byte(screen))
-	if !ok || len(box) < 3 {
-		return "", false
-	}
-	var parts []string
-	for i := 1; i < len(box)-1; i++ {
-		t := strings.TrimSpace(box[i])
-		if i == 1 {
-			t = strings.TrimSpace(strings.TrimPrefix(strings.TrimLeft(box[i], " \t"), "❭"))
-		}
-		if t != "" {
-			parts = append(parts, t)
-		}
-	}
-	return strings.Join(parts, " "), true
-}
-
 // devinInInput reports whether a sent message is still sitting in Devin's input box.
 func devinInInput(screen, text string) (waiting, known bool) {
 	s := convo.ParseDevinScreen(screen)
-	if s.State == convo.DevinStateIdle {
+	switch s.State {
+	case convo.DevinStateIdle:
 		return false, true
-	}
-	in, ok := devinInputText(screen)
-	if !ok {
+	case convo.DevinStateWorking:
+		if s.Draft == "" {
+			return false, true
+		}
+	case convo.DevinStateDraft:
+	default:
 		return false, false
 	}
 	want := strings.Join(strings.Fields(text), " ")
 	if want == "" {
 		return false, true
 	}
-	if s.State == convo.DevinStateWorking && s.Draft == "" {
-		return false, true
-	}
-	got := strings.Join(strings.Fields(in), " ")
+	got := strings.Join(strings.Fields(s.Draft), " ")
 	head := want
 	if len(head) > 24 {
 		head = head[:24]
@@ -103,8 +84,9 @@ func devinInInput(screen, text string) (waiting, known bool) {
 	return strings.Contains(got, head), true
 }
 
-// devinTypedWhole reports whether Devin's input box currently begins with the
-// message that was sent (safe to re-press Enter).
+// devinTypedWhole reports whether Devin's input box currently holds the exact
+// message that was sent (full equality after whitespace normalization; safe to
+// re-press Enter).
 func devinTypedWhole(screen, text string) bool {
 	s := convo.ParseDevinScreen(screen)
 	if s.State != convo.DevinStateDraft {
@@ -115,58 +97,189 @@ func devinTypedWhole(screen, text string) bool {
 	if want == "" || got == "" {
 		return false
 	}
-	head := want
-	if len(head) > 32 {
-		head = head[:32]
-	}
-	return strings.HasPrefix(got, head)
+	return got == want
 }
 
 // devinBoxPipe mirrors convo.DevinBox on the host, printing the exact same
 // lines whose SHA-256 equals convo.DevinBoxDigest.
+// The bottom border must be the full-width horizontal rule directly above the
+// status bar (model line, optionally followed by slash-completion rows), and
+// the top border must have the exact same display width with '❭' at column 0
+// of top+1. Never falls back to rules inside a multi-line draft.
 // UTF-8 bytes: "─" (U+2500) = \342\224\200 (12 repeats = 36 bytes);
-// "❭" (U+276D) = \342\235\255.
+// "❭" (U+276D) = \342\235\255; "○" (U+25CB) = \342\227\213;
+// "↓" (U+2193) = \342\206\223.
 const devinBoxPipe = `tr -d '\000\r' | LC_ALL=C sed "s/$(printf '\033')\[[0-9;:]*m//g" | LC_ALL=C sed 's/[ 	]*$//' | LC_ALL=C awk '
+BEGIN { for (i = 1; i < 256; i++) ord[sprintf("%c", i)] = i }
+function disp_width(s,  i, n, b0, b1, b2, cp, w) {
+  w = 0; n = length(s); i = 1
+  while (i <= n) {
+    b0 = ord[substr(s, i, 1)]
+    if (b0 < 128) {
+      w += 1; i += 1
+    } else if (b0 >= 192 && b0 < 224 && i + 1 <= n) {
+      w += 1; i += 2
+    } else if (b0 >= 224 && b0 < 240 && i + 2 <= n) {
+      b1 = ord[substr(s, i+1, 1)]; b2 = ord[substr(s, i+2, 1)]
+      cp = (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128)
+      if ((cp >= 4352 && cp <= 4447) || (cp >= 9001 && cp <= 9002) ||
+          (cp >= 11904 && cp <= 42191 && cp != 12351) ||
+          (cp >= 44032 && cp <= 55203) ||
+          (cp >= 63744 && cp <= 64255) ||
+          (cp >= 65040 && cp <= 65049) ||
+          (cp >= 65072 && cp <= 65131) ||
+          (cp >= 65281 && cp <= 65376) ||
+          (cp >= 65504 && cp <= 65510)) w += 2
+      else w += 1
+      i += 3
+    } else if (b0 >= 240 && i + 3 <= n) {
+      w += 2; i += 4
+    } else {
+      w += 1; i += 1
+    }
+  }
+  return w
+}
 function is_bottom_rule(s,  t) {
+  if (length(s) < 36) return 0
   t = s
-  gsub(/^[ 	]+|[ 	]+$/, "", t)
-  if (length(t) < 36) return 0
   gsub(/\342\224\200/, "", t)
   return t == ""
 }
-function is_top_rule(s,  t, n) {
-  if (is_bottom_rule(s)) return 1
+function is_top_rule(s, want_w,  t, n) {
+  if (is_bottom_rule(s)) return (length(s) / 3) == want_w
+  if (substr(s, 1, 12) != "\342\224\200\342\224\200\342\224\200\342\224\200") return 0
+  if (length(s) < 15 || substr(s, length(s) - 2, 3) != "\342\224\200") return 0
   t = s
-  gsub(/^[ 	]+|[ 	]+$/, "", t)
-  if (substr(t, 1, 12) != "\342\224\200\342\224\200\342\224\200\342\224\200") return 0
-  if (length(t) < 15 || substr(t, length(t) - 2, 3) != "\342\224\200") return 0
   n = gsub(/\342\224\200/, "", t)
-  return n >= 8
+  if (n < 8) return 0
+  return disp_width(s) == want_w
+}
+function is_status_line(s) {
+  return s ~ /^[A-Za-z0-9]/
+}
+function is_slash_line(s) {
+  return substr(s, 1, 5) == "\342\227\213 /" ||
+         substr(s, 1, 3) == "  /" ||
+         substr(s, 1, 5) == "\342\235\255 /" ||
+         substr(s, 1, 6) == "  \342\206\223 " ||
+         substr(s, 1, 4) == "\342\206\223 "
 }
 { a[NR] = $0 }
 END {
-  s = 0; nb = 0
-  for (i = NR; i >= 1 && s < 24; i--) {
+  last = 0
+  for (i = NR; i >= 1; i--) {
     t = a[i]; gsub(/^[ 	]+/, "", t)
-    if (t == "") continue
-    s++
-    if (is_bottom_rule(a[i])) {
-      nb++; b[nb] = i
-      if (nb >= 6) break
+    if (t != "") { last = i; break }
+  }
+  if (last < 4) exit
+  st = last
+  if (is_slash_line(a[st])) {
+    steps = 0
+    while (st >= 1 && steps < 16) {
+      t = a[st]; gsub(/^[ 	]+/, "", t)
+      if (t == "") { st--; continue }
+      if (!is_slash_line(a[st])) break
+      st--; steps++
     }
   }
-  for (k = 1; k <= nb; k++) {
-    bot = b[k]; top = 0
-    for (i = bot - 2; i >= 1 && bot - i <= 40; i--) {
-      if (is_top_rule(a[i])) { top = i; break }
-    }
-    if (!top || bot - top < 2 || bot - top > 40) continue
-    t = a[top + 1]; sub(/^[ 	]+/, "", t)
-    if (substr(t, 1, 3) == "\342\235\255") {
-      for (i = top; i <= bot; i++) print a[i]
+  if (st < 4 || !is_status_line(a[st])) exit
+  bot = st - 1
+  if (!is_bottom_rule(a[bot])) exit
+  bot_w = length(a[bot]) / 3
+  for (i = bot - 2; i >= 1 && bot - i <= 40; i--) {
+    if (!is_top_rule(a[i], bot_w)) continue
+    if (substr(a[i + 1], 1, 3) == "\342\235\255") {
+      for (k = i; k <= bot; k++) print a[k]
       exit
     }
   }
+}'`
+
+// devinApprovalSelectedPipe verifies on the host right before pressing Enter
+// that Devin's live screen shows an approval menu whose highlighted option
+// label (matched by text, stripped of any two-space scope, NOT by position)
+// equals hex-decoded want_hex. Exits 0 only on an exact match.
+const devinApprovalSelectedPipe = `tr -d '\000\r' | LC_ALL=C sed "s/$(printf '\033')\[[0-9;:]*m//g" | LC_ALL=C sed 's/[ 	]*$//' | LC_ALL=C awk -v want_hex="$dvwant" '
+function hex2str(h,  i, hi, lo, out) {
+  if (length(h) == 0 || length(h) % 2 != 0) return ""
+  out = ""
+  for (i = 1; i <= length(h); i += 2) {
+    hi = index("0123456789abcdef", substr(h, i, 1)) - 1
+    lo = index("0123456789abcdef", substr(h, i + 1, 1)) - 1
+    if (hi < 0 || lo < 0) return ""
+    out = out sprintf("%c", hi * 16 + lo)
+  }
+  return out
+}
+function is_footer(s,  l) {
+  l = tolower(s)
+  if (index(l, "\342\206\221\342\206\223 select") == 0) return 0
+  if (index(l, "\342\206\265 confirm") == 0) return 0
+  if (index(l, "esc cancel") == 0) return 0
+  if (index(l, "fast mode") > 0 || index(l, "reasoning effort") > 0 || index(l, "pin") > 0) return 0
+  return 1
+}
+function is_chrome(s) {
+  return substr(s, 1, 3) == "\342\227\217" ||
+         substr(s, 1, 3) == "\342\224\202" ||
+         substr(s, 1, 3) == "\342\224\224" ||
+         substr(s, 1, 3) == "\342\234\223" ||
+         substr(s, 1, 3) == "\342\234\227" ||
+         substr(s, 1, 3) == "\342\224\200" ||
+         substr(s, 1, 3) == "\342\234\261" ||
+         substr(s, 1, 3) == "\342\206\223"
+}
+{ a[NR] = $0 }
+END {
+  want = hex2str(want_hex)
+  if (want == "") exit 1
+  footer = 0; seen = 0
+  for (i = NR; i >= 1 && seen < 4; i--) {
+    t = a[i]; gsub(/^[ 	]+/, "", t)
+    if (t == "") continue
+    seen++
+    if (is_footer(t)) { footer = i; break }
+  }
+  if (!footer) exit 1
+  opt_end = footer - 1
+  while (opt_end >= 1) {
+    t = a[opt_end]; gsub(/^[ 	]+/, "", t)
+    if (t != "") break
+    opt_end--
+  }
+  if (opt_end < 1) exit 1
+  opt_n = 0; sel_n = 0; sel_label = ""; has_ad = 0
+  for (i = opt_end; i >= 1 && opt_n < 8; i--) {
+    row = a[i]
+    if (row == "") break
+    selected = 0; text = ""
+    if (substr(row, 1, 3) == "\342\235\255" && substr(row, 4, 1) ~ /^[ 	]$/) {
+      text = substr(row, 4)
+      sub(/^[ 	]+/, "", text)
+      if (text == "") break
+      selected = 1
+      sel_n++
+    } else if (substr(row, 1, 2) == "  " && substr(row, 3, 1) != " " && substr(row, 3, 1) != "\t" && substr(row, 3, 1) != "") {
+      text = substr(row, 3)
+      if (is_chrome(text)) break
+    } else {
+      break
+    }
+    label = text
+    p = index(text, "  ")
+    if (p > 0) {
+      label = substr(text, 1, p - 1)
+      sub(/[ 	]+$/, "", label)
+    }
+    low = tolower(label)
+    if (low == "allow" || low == "deny" || substr(low, 1, 6) == "allow ") has_ad = 1
+    if (selected) sel_label = label
+    opt_n++
+  }
+  if (opt_n < 2 || sel_n != 1 || !has_ad || sel_label == "") exit 1
+  if (sel_label != want) exit 1
+  exit 0
 }'`
 
 // devinSessionVerify ensures Devin's pane-to-session mapping is backed by an
@@ -190,19 +303,20 @@ func (s *Server) devinSessionVerify(sess *term.Session, front *convoProc, pane s
 // devinReplyMatchesScreen verifies right before pressing approval keys that the
 // live screen still shows an approval menu, matches wantDigest (same menu,
 // cursor, and command/diff), and that keys either cancel with Esc or match a
-// valid option sequence from the current cursor position.
-func devinReplyMatchesScreen(rawScreen []byte, wantDigest string, keys []string) (code, msg string, ok bool) {
+// valid option sequence from the current cursor position. On success, wantLabel
+// is the exact option label text being confirmed (empty for Esc).
+func devinReplyMatchesScreen(rawScreen []byte, wantDigest string, keys []string) (wantLabel, code, msg string, ok bool) {
 	plain := panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(string(rawScreen)), "")
 	parsed := convo.ParseDevinScreen(plain)
 	if parsed.State != convo.DevinStateApproval || parsed.Approval == nil {
-		return "not_waiting", "Devin no longer waits for approval", false
+		return "", "not_waiting", "Devin no longer waits for approval", false
 	}
 	_, curDigest, _ := screenOf(rawScreen)
 	if curDigest != wantDigest {
-		return "screen_changed", "the approval menu or command changed; look again before answering", false
+		return "", "screen_changed", "the approval menu or command changed; look again before answering", false
 	}
 	if len(keys) == 1 && keys[0] == "esc" {
-		return "", "", true
+		return "", "", "", true
 	}
 	for i := range parsed.Approval.Options {
 		wantKeys, valid := convo.DevinApprovalKeys(parsed.Approval, i)
@@ -215,11 +329,19 @@ func devinReplyMatchesScreen(rawScreen []byte, wantDigest string, keys []string)
 				}
 			}
 			if same {
-				return "", "", true
+				return parsed.Approval.Options[i].Label, "", "", true
 			}
 		}
 	}
-	return "screen_changed", "the approval menu selection changed; look again before answering", false
+	return "", "screen_changed", "the approval menu selection changed; look again before answering", false
+}
+
+// isDevinHerdrPane reports whether a herdr pane is known to run Devin CLI.
+func (s *Server) isDevinHerdrPane(sessID, pane string) bool {
+	if hp, ok := s.herdrSocks.paneOf(sessID, pane); ok && hp.Agent == "devin" {
+		return true
+	}
+	return false
 }
 
 // devinWaits checks whether a Devin CLI pane is currently showing an approval
