@@ -2714,6 +2714,8 @@ const zh = {
   // ux1101 B3
   'term.fontNow': '当前字号 {n}',
   'term.closeSessionTab': '标签页会一起关闭。',
+  'term.disconnect': '断开连接',
+  'term.disconnectConfirm': '断开与这个会话的连接？主机上的 tmux 或 herdr 会话和其中的程序继续运行，可以随时重新连接。',
   'term.sendEnter': '发送回车',
   'term.recordingTab': '本会话录制中',
   'term.copyModeHintMouse': '拖动选择文字后复制。',
@@ -5786,6 +5788,8 @@ const en: Record<Key, string> = {
   // ux1101 B3
   'term.fontNow': 'Size {n}',
   'term.closeSessionTab': ' Its tab closes too.',
+  'term.disconnect': 'Disconnect',
+  'term.disconnectConfirm': 'Disconnect from this session? The tmux or herdr session on the host and the programs in it keep running, and you can reconnect at any time.',
   'term.sendEnter': 'Send Enter',
   'term.recordingTab': 'This session is recorded',
   'term.copyModeHintMouse': 'Drag to select, then copy.',

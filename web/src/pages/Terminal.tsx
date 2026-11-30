@@ -2571,16 +2571,18 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     ended
       ? null
       : {
-          label: t('term.closeSession'),
+          // (tmux/herdr: this only disconnects — the host session goes on; "End session" below stops it.
+          // Plain SSH: closing really ends what runs, so it keeps that name.)
+          label: canEndRemoteSession(info) ? t('term.disconnect') : t('term.closeSession'),
           icon: <X size={16} />,
           danger: true,
           separator: true,
           onSelect: () =>
             setConfirm(
               <Confirm
-                title={t('term.closeSession')}
-                body={t('hosts.closeSessionConfirm') + (tabs ? t('term.closeSessionTab') : '')}
-                confirm={t('term.closeSession')}
+                title={canEndRemoteSession(info) ? t('term.disconnect') : t('term.closeSession')}
+                body={(canEndRemoteSession(info) ? t('term.disconnectConfirm') : t('hosts.closeSessionConfirm')) + (tabs ? t('term.closeSessionTab') : '')}
+                confirm={canEndRemoteSession(info) ? t('term.disconnect') : t('term.closeSession')}
                 danger
                 onClose={() => setConfirm(null)}
                 onConfirm={async () => {

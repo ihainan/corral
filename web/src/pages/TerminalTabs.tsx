@@ -606,9 +606,9 @@ export function TerminalTabs({ current }: { current: string }) {
       {renaming && <RenameSessionDialog session={renaming} onClose={() => setRenaming(null)} />}
       {closing && (
         <Confirm
-          title={t('term.closeSession')}
+          title={canEndRemoteSession(closing) ? t('tabs.close') : t('term.closeSession')}
           body={t('tabs.closeConfirm', { name: (closing.host_name ?? '') + ' · ' + sessionWhich(closing, tabs) })}
-          confirm={t('term.closeSession')}
+          confirm={canEndRemoteSession(closing) ? t('tabs.close') : t('term.closeSession')}
           danger
           onClose={() => setClosing(null)}
           onConfirm={async () => {
