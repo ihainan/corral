@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -1054,9 +1055,22 @@ func TestTmuxPaneEnvAndInspectRealTmux(t *testing.T) {
 	h := newHarness(t)
 	admin := h.admin()
 	srv := h.sshServer(home)
-	srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool {
+	var failAttachResolve atomic.Bool
+	baseExec := testutil.ShellExec(home, func(cmd string) bool {
 		return strings.Contains(cmd, "tmux") || strings.Contains(cmd, "/proc/")
-	}, "PATH="+sys))
+	}, "PATH="+sys)
+	srv.HandleExec(func(cmd string) func(ssh.Channel) {
+		if failAttachResolve.Load() &&
+			strings.Contains(cmd, "#{session_id}") &&
+			!strings.Contains(cmd, "/proc/") &&
+			!strings.Contains(cmd, "#{pane_id}") &&
+			!strings.Contains(cmd, "rename-session") {
+			return func(ch ssh.Channel) {
+				ch.SendRequest("exit-status", false, []byte{0, 0, 0, 1})
+			}
+		}
+		return baseExec(cmd)
+	})
 
 	rHost := admin.do("POST", "/api/hosts", map[string]any{
 		"name": "real-tmux-box", "address": "127.0.0.1", "port": srv.Addr.Port,
@@ -1079,8 +1093,7 @@ func TestTmuxPaneEnvAndInspectRealTmux(t *testing.T) {
 	mustStatus(t, rOther, http.StatusCreated, "open other session")
 	otherSessID := rOther.json()["id"].(string)
 
-	// Session ID is NOT looked up on open (no extra remote command at open);
-	// it binds lazily on the first pane-env or pane-inspect call.
+	// Session ID is bound immediately on attach/open via bindTmuxSessionIDOnAttach.
 	me := admin.do("GET", "/api/me", nil)
 	mustStatus(t, me, http.StatusOK, "me")
 	uid := int64(me.json()["id"].(float64))
@@ -1092,8 +1105,11 @@ func TestTmuxPaneEnvAndInspectRealTmux(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := workSess.CurrentTmuxSessionID(); got != "" {
-		t.Fatalf("expected unbound tmux session_id immediately after open, got %q", got)
+	if got := workSess.CurrentTmuxSessionID(); got != workID {
+		t.Fatalf("expected tmux session_id bound to %q immediately after open, got %q", workID, got)
+	}
+	if got := otherSess.CurrentTmuxSessionID(); got != otherID {
+		t.Fatalf("expected tmux session_id bound to %q immediately after open, got %q", otherID, got)
 	}
 
 	// Wait briefly for the spawned `exec sleep 60` processes to have their exported vars in /proc/<pid>/environ.
@@ -1162,14 +1178,28 @@ func TestTmuxPaneEnvAndInspectRealTmux(t *testing.T) {
 	}
 
 	// --- Case 2: Linked window pane readable from BOTH "work" and "other" ---
-	// First use of "other" via pane-inspect must lazily bind its session_id too.
+	// Also verify fallback lazy binding via pane-inspect when attach-time resolve failed:
+	// close the already-bound "other" tab and re-open it with attach resolve failing.
+	mustStatus(t, admin.do("DELETE", "/api/sessions/"+otherSessID, nil), http.StatusOK, "close bound other session")
+	failAttachResolve.Store(true)
+	rOtherLazy := admin.do("POST", "/api/sessions", map[string]any{
+		"host_id": hostID,
+		"open":    map[string]any{"kind": "tmux", "name": "other"},
+	})
+	failAttachResolve.Store(false)
+	mustStatus(t, rOtherLazy, http.StatusCreated, "open unbound other session")
+	otherSessID = rOtherLazy.json()["id"].(string)
+	otherSess, err = h.srv.terms.Get(uid, otherSessID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got := otherSess.CurrentTmuxSessionID(); got != "" {
-		t.Fatalf("expected unbound other session_id before first use, got %q", got)
+		t.Fatalf("expected unbound other session_id when attach resolve fails, got %q", got)
 	}
 	rOtherFirst := admin.do("GET", "/api/sessions/"+otherSessID+"/pane-inspect?pane="+strings.ReplaceAll(linkedPane, "%", "%25"), nil)
-	mustStatus(t, rOtherFirst, http.StatusOK, "inspect linked pane from other (first use)")
+	mustStatus(t, rOtherFirst, http.StatusOK, "inspect linked pane from unbound other (first use)")
 	if got := otherSess.CurrentTmuxSessionID(); got != otherID {
-		t.Fatalf("expected other tmux session_id bound to %q on first pane-inspect, got %q", otherID, got)
+		t.Fatalf("expected unbound other tmux session_id lazily bound to %q on first pane-inspect, got %q", otherID, got)
 	}
 	for label, sid := range map[string]string{"work": workSessID, "other": otherSessID} {
 		waitEnvVar(sid, linkedPane, "CORRAL_LINKED_VAR", "from-linked-win")
@@ -1364,6 +1394,7 @@ func TestTmuxRealRenameAndFirstReadRaces(t *testing.T) {
 
 	var hookMu sync.Mutex
 	var hook func(cmd string)
+	var failAttachResolve atomic.Bool
 	setHook := func(fn func(cmd string)) {
 		hookMu.Lock()
 		hook = fn
@@ -1371,6 +1402,17 @@ func TestTmuxRealRenameAndFirstReadRaces(t *testing.T) {
 	}
 	srv := h.sshServer(home)
 	srv.HandleExec(func(cmd string) func(ssh.Channel) {
+		if failAttachResolve.Load() &&
+			strings.Contains(cmd, "#{session_id}") &&
+			!strings.Contains(cmd, "/proc/") &&
+			!strings.Contains(cmd, "#{pane_id}") &&
+			!strings.Contains(cmd, "rename-session") {
+			// Simulate attach-time bindTmuxSessionIDOnAttach failing so the
+			// lazy-bind fallback and empty-ID-resolution races remain covered.
+			return func(ch ssh.Channel) {
+				ch.SendRequest("exit-status", false, []byte{0, 0, 0, 1})
+			}
+		}
 		fn := baseExec(cmd)
 		if fn == nil {
 			return nil
@@ -1411,11 +1453,28 @@ func TestTmuxRealRenameAndFirstReadRaces(t *testing.T) {
 		}
 		return sid, s
 	}
+	openSessionUnbound := func(name string) (string, *term.Session) {
+		t.Helper()
+		failAttachResolve.Store(true)
+		defer failAttachResolve.Store(false)
+		sid, s := openSession(name)
+		if got := s.CurrentTmuxSessionID(); got != "" {
+			t.Fatalf("expected unbound tmux session_id when attach resolve fails, got %q", got)
+		}
+		return sid, s
+	}
+
+	// Verify normal open binds the real tmux session_id immediately on attach.
+	origWorkID := runTmux("display-message", "-p", "-t", "=work:", "#{session_id}")
+	sidAttached, sessAttached := openSession("work")
+	if got := sessAttached.CurrentTmuxSessionID(); got != origWorkID {
+		t.Fatalf("expected attach-time bind to %q, got %q", origWorkID, got)
+	}
+	mustStatus(t, admin.do("DELETE", "/api/sessions/"+sidAttached, nil), http.StatusOK, "close sidAttached")
 
 	// --- Scenario 1 (Timing 1): Unbound rename vs concurrent bind + external rename/reuse ---
 	// Must return 409 session_mismatch AND must NOT rename the replacement session on the remote host.
-	origWorkID := runTmux("display-message", "-p", "-t", "=work:", "#{session_id}")
-	sid1, sess1 := openSession("work")
+	sid1, sess1 := openSessionUnbound("work")
 
 	resolvePaused := make(chan struct{})
 	resolveResume := make(chan struct{})
@@ -1477,7 +1536,7 @@ func TestTmuxRealRenameAndFirstReadRaces(t *testing.T) {
 	// --- Scenario 2 (Reverse timing): Delayed unbound pane-env vs unbound Corral rename + external name reuse ---
 	// Corral rename binds and renames replacementID ("work" -> "renamed-ok") first; external creates new "work";
 	// delayed unbound pane-env must return session_mismatch with ZERO replacement env data.
-	sid2, sess2 := openSession("work")
+	sid2, sess2 := openSessionUnbound("work")
 	envPaused := make(chan struct{})
 	envResume := make(chan struct{})
 	var envPauseMu sync.Mutex
@@ -1537,7 +1596,7 @@ func TestTmuxRealRenameAndFirstReadRaces(t *testing.T) {
 	// --- Scenario 3 (Empty ID resolution must never fall back to name) ---
 	// When session name does not exist at first-read ID lookup time, pane-env returns no_process
 	// and pane-inspect returns empty without falling back to name resolution.
-	sid3, _ := openSession("work")
+	sid3, _ := openSessionUnbound("work")
 	runTmux("rename-session", "-t", "=work:", "gone-before-bind")
 	rMissingEnv := admin.do("GET", "/api/sessions/"+sid3+"/pane-env", nil)
 	mustStatus(t, rMissingEnv, http.StatusOK, "unbound pane-env when name missing")
