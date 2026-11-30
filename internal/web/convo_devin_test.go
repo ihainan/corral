@@ -1397,6 +1397,8 @@ func TestDevinDraftMatchIsExactWithinLines(t *testing.T) {
 		{[]string{`first line`, `second line`}, "first line\n  second line\n", true},                // (hard newline, indent)
 		{[]string{`first line`}, "first line\nsecond line", false},
 		{[]string{"a\tb"}, "a b", false},
+		{[]string{"first", "second"}, "first\n\u3000second", true}, // (full-width indent the box trims)
+		{[]string{"first", "second"}, "first\u00a0second", true},   // (NBSP at a soft wrap)
 	}
 	for _, c := range cases {
 		if got := devinDraftMatchesText(c.lines, c.text); got != c.want {

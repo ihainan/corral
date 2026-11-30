@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/herdr"
@@ -77,7 +78,7 @@ func devinDraftMatchesText(lines []string, text string) bool {
 			continue
 		}
 		if matched > 0 {
-			rem = strings.TrimLeft(rem, " \t\r\n")
+			rem = strings.TrimLeftFunc(rem, unicode.IsSpace) // (the same set the screen parser trims)
 		}
 		if !strings.HasPrefix(rem, line) {
 			return false
