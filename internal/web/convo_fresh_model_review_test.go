@@ -206,7 +206,7 @@ func TestFreshModelReview3_CmdlineSkipsOptionValues(t *testing.T) {
 	claudeFlags := []string{
 		"--system-prompt", "--append-system-prompt", "--settings", "--mcp-config",
 		"--add-dir", "--allowedTools", "--disallowedTools", "--permission-mode",
-		"--resume", "-r", "--session-id", "--output-format", "--input-format",
+		"--session-id", "--output-format", "--input-format",
 	}
 	for _, flag := range claudeFlags {
 		t.Run("claude skip "+flag, func(t *testing.T) {
@@ -320,15 +320,15 @@ func TestFreshModelReview5_TargetProcessHOME(t *testing.T) {
 	procHome := t.TempDir()
 	cwd := t.TempDir()
 
-	// Populate conflicting configs in SSH HOME vs target process HOME.
+	// Populate conflicting valid models in SSH HOME vs target process HOME.
 	for _, p := range []struct {
 		path, body string
 	}{
-		{filepath.Join(sshHome, ".claude", "settings.json"), `{"model":"wrong-ssh-claude"}`},
+		{filepath.Join(sshHome, ".claude", "settings.json"), `{"model":"claude-haiku-3-5"}`},
 		{filepath.Join(procHome, ".claude", "settings.json"), `{"model":"claude-opus-4-5"}`},
-		{filepath.Join(sshHome, ".codex", "config.toml"), "model = \"wrong-ssh-codex\"\n"},
+		{filepath.Join(sshHome, ".codex", "config.toml"), "model = \"gpt-4o-mini\"\n"},
 		{filepath.Join(procHome, ".codex", "config.toml"), "model = \"gpt-5.2-codex\"\n"},
-		{filepath.Join(sshHome, ".gemini", "antigravity-cli", "settings.json"), `{"model":"wrong-ssh-agy"}`},
+		{filepath.Join(sshHome, ".gemini", "antigravity-cli", "settings.json"), `{"model":"gemini-2.0-flash"}`},
 		{filepath.Join(procHome, ".gemini", "antigravity-cli", "settings.json"), `{"model":"gemini-3-pro-preview"}`},
 	} {
 		if err := os.MkdirAll(filepath.Dir(p.path), 0o700); err != nil {

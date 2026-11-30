@@ -172,8 +172,19 @@ func TestCodexScreenModelEffort(t *testing.T) {
 			wantEffort: "high",
 		},
 		{
-			name:       "fixture codex modelset",
+			name:       "fixture codex modelset plain text skipped (no ANSI color)",
 			screen:     readFixture("codex/modelset.txt"),
+			wantModel:  "",
+			wantEffort: "",
+		},
+		{
+			name: "fixture codex modelset with ANSI dim placeholder",
+			screen: strings.Replace(
+				readFixture("codex/modelset.txt"),
+				"› Ask Codex to do anything",
+				"\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m",
+				1,
+			),
 			wantModel:  "GPT-6-Sol",
 			wantEffort: "high",
 		},
@@ -203,7 +214,7 @@ func TestCodexScreenModelEffort(t *testing.T) {
 		},
 		{
 			name:       "multi-word model display name",
-			screen:     "› Ask Codex to do anything\n\n  GPT-6.1 Terra medium · ~/proj\n  ← for agents · ? for shortcuts\n",
+			screen:     "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n\n  GPT-6.1 Terra medium · ~/proj\n  ← for agents · ? for shortcuts\n",
 			wantModel:  "GPT-6.1 Terra",
 			wantEffort: "medium",
 		},
@@ -349,11 +360,11 @@ func TestFreshProcModelCommandCmdlineAndConfig(t *testing.T) {
 		cwd := t.TempDir()
 		baseEnv := []string{"HOME=" + home, "PATH=" + os.Getenv("PATH")}
 
-		// Put a conflicting model in settings.json to prove cmdline wins.
+		// Put a conflicting valid model in settings.json to prove cmdline wins.
 		if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(home, ".claude", "settings.json"), []byte(`{"model":"from-config-ignored","apiKey":"sk-secret"}`), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(home, ".claude", "settings.json"), []byte(`{"model":"claude-haiku-3-5","apiKey":"sk-secret"}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
 
@@ -370,7 +381,7 @@ func TestFreshProcModelCommandCmdlineAndConfig(t *testing.T) {
 			{"-m x", "codex", []string{"-m", "gpt-6.1-sol"}, "gpt-6.1-sol", "", "cmdline"},
 			{"-c model=quoted", "codex", []string{"-c", `model="gpt-6-astra"`, "-c", `model_reasoning_effort="xhigh"`}, "gpt-6-astra", "xhigh", "cmdline"},
 			{"-c model=single-quoted", "codex", []string{"-c", `model='gpt-6-sol'`}, "gpt-6-sol", "", "cmdline"},
-			{"--model after -- ignored", "claude", []string{"--", "--model", "ignored-prompt"}, "from-config-ignored", "", "config"},
+			{"--model after -- ignored", "claude", []string{"--", "--model", "opus"}, "claude-haiku-3-5", "", "config"},
 		}
 
 		for _, tc := range cases {
@@ -408,7 +419,7 @@ func TestFreshProcModelCommandCmdlineAndConfig(t *testing.T) {
 		if err := os.MkdirAll(customCfg, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(home, ".claude", "settings.json"), []byte(`{"model":"wrong-home-model"}`), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(home, ".claude", "settings.json"), []byte(`{"model":"claude-haiku-3-5"}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(customCfg, "settings.json"), []byte(`{
@@ -449,7 +460,7 @@ func TestFreshProcModelCommandCmdlineAndConfig(t *testing.T) {
 		if err := os.MkdirAll(customCodex, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(home, ".codex", "config.toml"), []byte("model = \"wrong-home-codex\"\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(home, ".codex", "config.toml"), []byte("model = \"gpt-4o-mini\"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		tomlDoc := `

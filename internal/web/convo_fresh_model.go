@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/herdr"
@@ -17,16 +18,20 @@ import (
 // Fresh-session (pre-first-message) model detection in priority order:
 //  1. Live screen ("screen"): Antigravity status bar, Claude Code startup
 //     banner (structurally framed above an empty input box), Codex bottom
-//     status line (below an empty input box). Skipped whenever any unsent
-//     draft sits in the input box. Confirmed; never reads files.
+//     status line (below an ANSI grey/dim placeholder input with no non-grey
+//     draft text). Skipped whenever any unsent draft sits in the input box or
+//     when Codex screen lacks ANSI color. Confirmed; never reads files.
 //  2. Process argv ("cmdline"): /proc/<pid>/cmdline --model / -m / -c model=...
-//     parsed on the host skipping known option values and stopping at "--";
-//     only a strictly whitelisted model ID (<= 64 chars) is returned.
+//     parsed on the host skipping known option values (handling optional-value
+//     flags like --resume/-r) and stopping at "--"; only known model families
+//     (<= 64 chars) pass. If a model flag is present with a rejected value,
+//     detection stops (no fallback to config).
 //  3. Process config ("config"): host-side python3 -I reads only the model
 //     field from the process's own config directory (using HOME,
 //     CLAUDE_CONFIG_DIR, CODEX_HOME from /proc/<pid>/environ on-host, never
 //     returned) and Codex profile; skipped for Claude when --settings or
-//     --setting-sources is passed; strictly whitelisted on both host & gateway.
+//     --setting-sources is passed; if a higher-priority source defines model
+//     with a rejected value, detection stops without falling back.
 //  4. None found: nil Meta; frontend displays "Default model" with explanation.
 
 const (
@@ -35,7 +40,15 @@ const (
 )
 
 var (
-	freshProcModelRe = regexp.MustCompile(`^[A-Za-z0-9._:/\[\]-]{1,64}$`)
+	// Known model family patterns (matched on lowercased core after optional
+	// provider prefix and optional trailing "[1m]"). Mirrored verbatim in
+	// freshProcModelScript on the host.
+	freshFamilyClaudeAliasRe = regexp.MustCompile(`^(?:opus|sonnet|haiku|opusplan|default)$`)
+	freshFamilyClaudeIDRe    = regexp.MustCompile(`^claude-[a-z0-9][a-z0-9.-]*(?:@[0-9]{8})?$`)
+	freshFamilyBedrockRe     = regexp.MustCompile(`^(?:(?:us|eu|apac|global)\.)?anthropic\.claude-[a-z0-9][a-z0-9.-]*(?:-v[0-9]+:[0-9]+)?$`)
+	freshFamilyOpenAIRe      = regexp.MustCompile(`^(?:gpt-[a-z0-9][a-z0-9.-]*|o[0-9]+(?:-[a-z0-9][a-z0-9.-]*)?|codex-[a-z0-9][a-z0-9.-]*)$`)
+	freshFamilyGeminiRe      = regexp.MustCompile(`^gemini-[a-z0-9][a-z0-9.-]*$`)
+
 	freshHasLetterRe = regexp.MustCompile(`[A-Za-z]`)
 	freshPureAlnumRe = regexp.MustCompile(`^[A-Za-z0-9]+$`)
 
@@ -82,29 +95,45 @@ var (
 	}
 )
 
-// isValidProcModel enforces the P1 model ID whitelist on both cmdline and
-// config values:
-//   - only [A-Za-z0-9._:/\[\]-], length 1..64, at least one ASCII letter
-//   - rejects "://", "@", whitespace, common secret prefixes, and any
-//     [-_./:]-separated alphanumeric segment of length >= 24.
+// isValidProcModel enforces the P1 known-model-family allowlist (identical to
+// valid_model in freshProcModelScript on the host):
+//   - total length 1..64, case-insensitive, optional trailing "[1m]"
+//   - optional provider prefix: "openrouter/" and/or one of "anthropic/",
+//     "openai/", "google/"
+//   - core must match one of the known families: Claude aliases/IDs (including
+//     Vertex @YYYYMMDD), Bedrock anthropic.claude-... (never ARN), OpenAI/Codex
+//     (gpt-/o<digit>/codex-), or Gemini (gemini-)
+//   - no [-_./:@]-separated pure-alphanumeric segment of length >= 24.
 func isValidProcModel(s string) bool {
 	if s == "" || len(s) > freshModelMaxLen {
 		return false
 	}
-	if !freshProcModelRe.MatchString(s) || !freshHasLetterRe.MatchString(s) {
-		return false
-	}
-	if strings.Contains(s, "://") || strings.ContainsRune(s, '@') {
-		return false
-	}
-	low := strings.ToLower(s)
-	for _, p := range freshSecretPrefixes {
-		if strings.HasPrefix(low, p) {
+	for _, r := range s {
+		if r < 0x21 || r == 0x7f {
 			return false
 		}
 	}
-	for _, seg := range strings.FieldsFunc(s, func(r rune) bool {
-		return r == '-' || r == '_' || r == '.' || r == '/' || r == ':'
+	low := strings.ToLower(s)
+	core := strings.TrimSuffix(low, "[1m]")
+	if rest, ok := strings.CutPrefix(core, "openrouter/"); ok {
+		core = rest
+	}
+	for _, p := range []string{"anthropic/", "openai/", "google/"} {
+		if rest, ok := strings.CutPrefix(core, p); ok {
+			core = rest
+			break
+		}
+	}
+	matched := freshFamilyClaudeAliasRe.MatchString(core) ||
+		freshFamilyClaudeIDRe.MatchString(core) ||
+		freshFamilyBedrockRe.MatchString(core) ||
+		freshFamilyOpenAIRe.MatchString(core) ||
+		freshFamilyGeminiRe.MatchString(core)
+	if !matched {
+		return false
+	}
+	for _, seg := range strings.FieldsFunc(core, func(r rune) bool {
+		return r == '-' || r == '_' || r == '.' || r == '/' || r == ':' || r == '@'
 	}) {
 		if len(seg) >= 24 && freshPureAlnumRe.MatchString(seg) {
 			return false
@@ -293,21 +322,101 @@ func claudeScreenModel(screen string) string {
 	return ""
 }
 
+// codexLineAllGrey checks ANSI SGR styling on a Codex screen line (mirroring
+// agyLineAllGrey / allDim): every visible non-whitespace rune (after the
+// leading "›" prompt when stripPrompt is true) must be styled dim (SGR 2) or
+// grey (SGR 90, 38;5;8, or 38;5;238..250). Plain uncolored text returns
+// allGrey=false so plain-text screens or uncolored user drafts are rejected.
+func codexLineAllGrey(line string, stripPrompt bool) (allGrey, hasVisible bool) {
+	dim, grey := false, false
+	pastPrompt := !stripPrompt
+	for len(line) > 0 {
+		if loc := sgr.FindStringIndex(line); loc != nil && loc[0] == 0 {
+			params := strings.Split(strings.TrimSuffix(strings.TrimPrefix(line[:loc[1]], "\x1b["), "m"), ";")
+			for i := 0; i < len(params); i++ {
+				switch params[i] {
+				case "", "0":
+					dim, grey = false, false
+				case "2":
+					dim = true
+				case "22":
+					dim = false
+				case "90":
+					grey = true
+				case "39":
+					grey = false
+				case "38":
+					if i+2 < len(params) && params[i+1] == "5" {
+						n, err := strconv.Atoi(params[i+2])
+						grey = err == nil && (n == 8 || (n >= 238 && n <= 250))
+						i += 2
+					} else if i+4 < len(params) && params[i+1] == "2" {
+						i += 4
+						grey = false
+					}
+				case "30", "31", "32", "33", "34", "35", "36", "37", "91", "92", "93", "94", "95", "96", "97":
+					grey = false
+				}
+			}
+			line = line[loc[1]:]
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(line)
+		line = line[size:]
+		if !pastPrompt {
+			if unicode.IsSpace(r) {
+				continue
+			}
+			if r == '›' {
+				pastPrompt = true
+				continue
+			}
+			return false, true
+		}
+		if unicode.IsSpace(r) || r == '\r' {
+			continue
+		}
+		hasVisible = true
+		if !dim && !grey {
+			return false, true
+		}
+	}
+	return pastPrompt, hasVisible
+}
+
 // codexScreenModelEffort extracts the model display name and optional reasoning
-// effort from Codex's bottom status line ONLY when its input box is idle with
-// no unsent draft and its empty-input hints line is present in the footer.
-func codexScreenModelEffort(screen string) (model, effort string) {
-	plain := sgr.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(screen), "")
+// effort from Codex's bottom status line ONLY when the screen carries ANSI
+// colors showing a grey/dim placeholder in the input box, zero non-grey text
+// between the input and footer, and Codex's empty-input hints line in the
+// footer. Plain-text screens (no color) and any user draft return ("", "").
+func codexScreenModelEffort(ansiScreen string) (model, effort string) {
+	cleanANSI := strings.NewReplacer("\x00", "", "\r", "").Replace(ansiScreen)
+	plain := sgr.ReplaceAllString(cleanANSI, "")
 	if codexIdleInput(plain) != nil {
 		return "", ""
 	}
-	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
-	_, foot, footed, ok := codexInputSpan(lines)
-	if !ok || !footed || foot >= len(lines) {
+	rawLines := strings.Split(strings.TrimRight(cleanANSI, "\n"), "\n")
+	plainLines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
+	if len(rawLines) != len(plainLines) {
 		return "", ""
 	}
+	at, foot, footed, ok := codexInputSpan(plainLines)
+	if !ok || !footed || foot >= len(plainLines) {
+		return "", ""
+	}
+	// Require the placeholder text on the prompt line to be visibly styled
+	// grey/dim (rejects both plain text without ANSI and typed drafts).
+	if allGrey, hasVis := codexLineAllGrey(rawLines[at], true); !allGrey || !hasVis {
+		return "", ""
+	}
+	// Require zero non-grey text between the input line and the status footer.
+	for i := at + 1; i < foot; i++ {
+		if allGrey, _ := codexLineAllGrey(rawLines[i], false); !allGrey {
+			return "", ""
+		}
+	}
 	hasHints := false
-	for _, raw := range lines[foot:] {
+	for _, raw := range plainLines[foot:] {
 		if codexEmptyHints.MatchString(strings.TrimSpace(raw)) {
 			hasHints = true
 			break
@@ -316,7 +425,7 @@ func codexScreenModelEffort(screen string) (model, effort string) {
 	if !hasHints {
 		return "", ""
 	}
-	for _, raw := range lines[foot:] {
+	for _, raw := range plainLines[foot:] {
 		line := strings.TrimSpace(raw)
 		if line == "" {
 			continue
@@ -387,30 +496,46 @@ func agyEffortFromModelID(model string) string {
 // no CLI flag sets the model (and Claude did not pass --settings or
 // --setting-sources), reads ONLY the configured model field from that
 // process's config file using HOME / CLAUDE_CONFIG_DIR / CODEX_HOME from
-// /proc/<pid>/environ (Source 3). Environment variables, secrets, rejected
-// values, and raw config contents are never printed — stdout is at most one
-// short line:
+// /proc/<pid>/environ (Source 3). Whenever a higher-priority source specifies
+// a model field whose value is rejected by the known-model-family allowlist,
+// detection stops immediately without falling back to any lower-priority
+// source. Environment variables, secrets, rejected values, and raw config
+// contents are never printed — stdout is at most one short line:
 //
 //	<source>\t<model>[\t<effort>]\n
 //
-// where <source> is "cmdline" or "config" and <model> passes the strict
-// 1..64-char whitelist.
+// where <source> is "cmdline" or "config" and <model> matches the known-family
+// allowlist (<= 64 chars).
 const freshProcModelScript = `import json, os, re, sys
 
 EFFORTS = {'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'}
-MODEL_RE = re.compile(r'^[A-Za-z0-9._:/\[\]-]{1,64}$')
-HAS_LETTER_RE = re.compile(r'[A-Za-z]')
-PURE_ALNUM_RE = re.compile(r'^[A-Za-z0-9]+$')
-SECRET_PREFIXES = ('sk-', 'sk_', 'ghp_', 'github_pat_', 'xox', 'akia', 'aiza', 'eyj')
+CLAUDE_ALIAS_RE = re.compile(r'^(?:opus|sonnet|haiku|opusplan|default)$')
+CLAUDE_ID_RE = re.compile(r'^claude-[a-z0-9][a-z0-9.-]*(?:@[0-9]{8})?$')
+BEDROCK_RE = re.compile(r'^(?:(?:us|eu|apac|global)\.)?anthropic\.claude-[a-z0-9][a-z0-9.-]*(?:-v[0-9]+:[0-9]+)?$')
+OPENAI_RE = re.compile(r'^(?:gpt-[a-z0-9][a-z0-9.-]*|o[0-9]+(?:-[a-z0-9][a-z0-9.-]*)?|codex-[a-z0-9][a-z0-9.-]*)$')
+GEMINI_RE = re.compile(r'^gemini-[a-z0-9][a-z0-9.-]*$')
+PURE_ALNUM_RE = re.compile(r'^[a-z0-9]+$')
 
 CLAUDE_VALUE_FLAGS = {
-    '--system-prompt', '--append-system-prompt', '--settings', '--setting-sources',
-    '--mcp-config', '--add-dir', '--allowedTools', '--disallowedTools',
-    '--permission-mode', '--resume', '-r', '--session-id',
-    '--output-format', '--input-format',
+    '--system-prompt', '--system-prompt-file',
+    '--append-system-prompt', '--append-system-prompt-file',
+    '--settings', '--setting-sources',
+    '--name', '--agent', '--agents', '--fallback-model', '--effort',
+    '--mcp-config', '--add-dir',
+    '--allowedTools', '--allowed-tools',
+    '--disallowedTools', '--disallowed-tools',
+    '--tools', '--permission-mode', '--permission-prompt-tool',
+    '--session-id', '--output-format', '--input-format', '--json-schema',
+    '--max-turns', '--max-budget-usd', '--betas', '--plugin-dir',
+    '--file', '--debug-file', '--teammate-mode',
+}
+CLAUDE_OPT_VALUE_FLAGS = {
+    '--resume', '-r', '--debug', '-d', '--worktree', '-w',
+    '--from-pr', '--teleport', '--remote',
 }
 CODEX_VALUE_FLAGS = {
-    '-C', '--cd', '-s', '--sandbox', '-a', '--ask-for-approval', '-i', '--image',
+    '-C', '--cd', '-s', '--sandbox', '-a', '--ask-for-approval',
+    '-i', '--image', '--add-dir', '--local-provider',
 }
 
 def clean_small(s):
@@ -431,15 +556,27 @@ def valid_model(s):
     s = s.strip()
     if not s or len(s) > 64:
         return ''
-    if not MODEL_RE.match(s) or not HAS_LETTER_RE.search(s):
-        return ''
-    if '://' in s or '@' in s:
-        return ''
-    low = s.lower()
-    for p in SECRET_PREFIXES:
-        if low.startswith(p):
+    for ch in s:
+        o = ord(ch)
+        if o < 33 or o == 127:
             return ''
-    for seg in re.split(r'[-_./:]', s):
+    low = s.lower()
+    core = low[:-4] if low.endswith('[1m]') else low
+    if core.startswith('openrouter/'):
+        core = core[11:]
+    for p in ('anthropic/', 'openai/', 'google/'):
+        if core.startswith(p):
+            core = core[len(p):]
+            break
+    if not (
+        CLAUDE_ALIAS_RE.match(core)
+        or CLAUDE_ID_RE.match(core)
+        or BEDROCK_RE.match(core)
+        or OPENAI_RE.match(core)
+        or GEMINI_RE.match(core)
+    ):
+        return ''
+    for seg in re.split(r'[-_./:@]', core):
         if len(seg) >= 24 and PURE_ALNUM_RE.match(seg):
             return ''
     return s
@@ -524,6 +661,12 @@ def parse_cmdline(argv, agent):
             if a.startswith('--settings=') or a.startswith('--setting-sources='):
                 skip_config = True
                 i += 1
+                continue
+            if a in CLAUDE_OPT_VALUE_FLAGS:
+                if i + 1 < n and not argv[i + 1].startswith('-'):
+                    i += 2
+                else:
+                    i += 1
                 continue
             if a in CLAUDE_VALUE_FLAGS:
                 i += 2
@@ -688,19 +831,19 @@ def parse_codex_toml(path):
         pass
     return parse_toml_basic(raw)
 
-def read_json_model(path):
+def read_json_model_field(path):
     try:
         with open(path, 'r', encoding='utf-8', errors='replace') as f:
             raw = f.read(262144)
         d = json.loads(raw)
     except Exception:
-        return ''
+        return False, ''
     if not isinstance(d, dict):
-        return ''
-    m = valid_model(d.get('model'))
-    if not m or m.lower() == 'default':
-        return ''
-    return m
+        return False, ''
+    raw_m = d.get('model')
+    if not isinstance(raw_m, str) or not raw_m.strip():
+        return False, ''
+    return True, valid_model(raw_m)
 
 def read_opencode_cfg_model(cwd, proc_home):
     paths = []
@@ -722,14 +865,16 @@ def read_opencode_cfg_model(cwd, proc_home):
         except Exception:
             continue
         if isinstance(d, dict):
-            m = valid_model(d.get('model'))
-            if m and '/' in m:
-                return m
+            raw_m = d.get('model')
+            if isinstance(raw_m, str) and raw_m.strip():
+                m = valid_model(raw_m)
+                return m if (m and '/' in m) else ''
             ag = d.get('agent')
             if isinstance(ag, dict) and isinstance(ag.get('build'), dict):
-                bm = valid_model(ag['build'].get('model'))
-                if bm and '/' in bm:
-                    return bm
+                raw_bm = ag['build'].get('model')
+                if isinstance(raw_bm, str) and raw_bm.strip():
+                    bm = valid_model(raw_bm)
+                    return bm if (bm and '/' in bm) else ''
     return ''
 
 def emit(src, model, effort=''):
@@ -775,9 +920,10 @@ def main():
             paths += [os.path.join(cwd, '.claude', 'settings.local.json'), os.path.join(cwd, '.claude', 'settings.json')]
         paths += [os.path.join(cfg_dir, 'settings.local.json'), os.path.join(cfg_dir, 'settings.json')]
         for p in paths:
-            m = read_json_model(p)
-            if m:
-                emit('config', m)
+            present, m = read_json_model_field(p)
+            if present:
+                if m:
+                    emit('config', m)
                 return
     elif agent == 'codex':
         codex_home = resolve_proc_dir(pid, penv.get('CODEX_HOME', ''), os.path.join(proc_home, '.codex'))
@@ -788,14 +934,22 @@ def main():
             profs = data.get('profiles')
             if prof and isinstance(profs, dict) and isinstance(profs.get(prof), dict):
                 psec = profs[prof]
-            m = (valid_model(psec.get('model')) if psec else '') or valid_model(data.get('model'))
             e = cmd_effort or (clean_small(psec.get('model_reasoning_effort')) if psec else '') or clean_small(data.get('model_reasoning_effort'))
-            if m:
-                emit('config', m, e)
+            raw_pm = psec.get('model') if psec else None
+            if isinstance(raw_pm, str) and raw_pm.strip():
+                m = valid_model(raw_pm)
+                if m:
+                    emit('config', m, e)
+                return
+            raw_tm = data.get('model')
+            if isinstance(raw_tm, str) and raw_tm.strip():
+                m = valid_model(raw_tm)
+                if m:
+                    emit('config', m, e)
                 return
     elif agent == 'agy':
-        m = read_json_model(os.path.join(proc_home, '.gemini', 'antigravity-cli', 'settings.json'))
-        if m:
+        present, m = read_json_model_field(os.path.join(proc_home, '.gemini', 'antigravity-cli', 'settings.json'))
+        if present and m:
             emit('config', m)
             return
     elif agent == 'opencode':
@@ -808,7 +962,7 @@ main()
 `
 
 // freshProcModelCommand builds a fixed read-only host command that uses
-// python3 -I to read /proc/<pid>/cmdline and, if needed, only the whitelisted
+// python3 -I to read /proc/<pid>/cmdline and, if needed, only a known-family
 // model field of the process's config file (resolving HOME / CLAUDE_CONFIG_DIR
 // / CODEX_HOME from /proc/<pid>/environ on the host without ever returning env
 // vars or config contents).
@@ -955,7 +1109,8 @@ func (s *Server) readFreshAgentScreen(ctx context.Context, sess *term.Session, b
 		if err != nil {
 			return "", false
 		}
-		if b.Agent == "agy" {
+		switch b.Agent {
+		case "agy":
 			scr, rerr := c.ReadPaneSource(ctx, b.Pane, "recent", 60)
 			c.Close()
 			if rerr == nil {
@@ -968,23 +1123,38 @@ func (s *Server) readFreshAgentScreen(ctx context.Context, sess *term.Session, b
 			scr, rerr = c2.ReadPane(ctx, b.Pane, 0)
 			c2.Close()
 			return scr, rerr == nil
+		case "codex":
+			// Codex requires ANSI color to distinguish grey/dim placeholder
+			// from typed drafts; if color cannot be read, skip screen source.
+			scr, rerr := c.ReadPaneANSI(ctx, b.Pane, "visible", 0)
+			c.Close()
+			return scr, rerr == nil
+		default:
+			scr, rerr := c.ReadPane(ctx, b.Pane, 0)
+			c.Close()
+			return scr, rerr == nil
 		}
-		scr, rerr := c.ReadPane(ctx, b.Pane, 0)
-		c.Close()
-		return scr, rerr == nil
 	}
-	if b.Agent == "agy" {
+	switch b.Agent {
+	case "agy":
 		res, err := sshx.Exec(ctx, sess.Client(), agyScreenCommand(sess.Persistence, b.Pane, ""), 256<<10, sshx.ExecOptions{})
 		if err != nil {
 			return "", false
 		}
 		return string(res.Out), true
+	case "codex":
+		res, err := sshx.Exec(ctx, sess.Client(), convoColorScreenCommand(sess.Persistence, b.Pane, ""), 256<<10, sshx.ExecOptions{})
+		if err != nil {
+			return "", false
+		}
+		return string(res.Out), true
+	default:
+		res, err := sshx.Exec(ctx, sess.Client(), convoScreenCommand(sess.Persistence, b.Pane, ""), 256<<10, sshx.ExecOptions{})
+		if err != nil {
+			return "", false
+		}
+		return string(res.Out), true
 	}
-	res, err := sshx.Exec(ctx, sess.Client(), convoScreenCommand(sess.Persistence, b.Pane, ""), 256<<10, sshx.ExecOptions{})
-	if err != nil {
-		return "", false
-	}
-	return string(res.Out), true
 }
 
 func (s *Server) resolveFreshScreenMeta(ctx context.Context, sess *term.Session, b *convoBind) *convo.Meta {
