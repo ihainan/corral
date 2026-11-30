@@ -477,6 +477,9 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 	if sess.Persistence == store.PersistHerdr {
 		go s.watchHerdr(sess, h)
 	}
+	if sess.Persistence == store.PersistTmux {
+		s.bindTmuxSessionIDOnAttach(parent, sess)
+	}
 	{
 		fp := ""
 		if k, kerr := s.store.HostKey(parent, t.OwnerID, t.HostID); kerr == nil {

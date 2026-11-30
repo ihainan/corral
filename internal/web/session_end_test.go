@@ -63,7 +63,15 @@ func TestEndSessionCommands(t *testing.T) {
 	if !strings.Contains(hcDef, `exec herdr server stop`) || !strings.HasSuffix(hcDef, ` ''`) {
 		t.Fatalf("unexpected herdrStopSessionCommand(default): %s", hcDef)
 	}
-	for _, sc := range []string{vc, tc, hcNamed, hcDef} {
+	hcSyncNamed := herdrStopSessionSyncCommand("dev-2")
+	if strings.Contains(hcSyncNamed, `sleep 0.5`) || !strings.Contains(hcSyncNamed, `herdr --session "$1" server stop 2>&1`) || !strings.HasSuffix(hcSyncNamed, ` 'dev-2'`) {
+		t.Fatalf("unexpected herdrStopSessionSyncCommand(named): %s", hcSyncNamed)
+	}
+	hcSyncDef := herdrStopSessionSyncCommand("")
+	if strings.Contains(hcSyncDef, `sleep 0.5`) || !strings.Contains(hcSyncDef, `herdr server stop 2>&1`) || !strings.HasSuffix(hcSyncDef, ` ''`) {
+		t.Fatalf("unexpected herdrStopSessionSyncCommand(default): %s", hcSyncDef)
+	}
+	for _, sc := range []string{vc, tc, hcNamed, hcDef, hcSyncNamed, hcSyncDef} {
 		cmd := exec.Command("sh", "-n")
 		cmd.Stdin = strings.NewReader(sc)
 		if out, err := cmd.CombinedOutput(); err != nil {
@@ -73,11 +81,13 @@ func TestEndSessionCommands(t *testing.T) {
 }
 
 type fakeMuxHost struct {
-	hostID     float64
-	logFile    string
-	tmuxMap    string
-	herdrState string
-	attached   string
+	hostID        float64
+	logFile       string
+	tmuxMap       string
+	herdrState    string
+	herdrStopOut  string
+	herdrStopExit string
+	attached      string
 }
 
 // fakeMuxEndHost creates an SSH test host with fake `tmux` and `herdr` binaries
@@ -89,6 +99,8 @@ func fakeMuxEndHost(t *testing.T, h *harness, admin *client) fakeMuxHost {
 	logFile := filepath.Join(home, "end_calls.log")
 	tmuxMap := filepath.Join(home, "tmux_sessions.map")
 	herdrState := filepath.Join(home, "herdr_sessions.json")
+	herdrStopOut := filepath.Join(home, "herdr_stop_out.txt")
+	herdrStopExit := filepath.Join(home, "herdr_stop_exit.txt")
 	attachedDir := filepath.Join(home, "attached")
 	bin := filepath.Join(home, ".local", "bin")
 	for _, d := range []string{bin, attachedDir} {
@@ -175,6 +187,8 @@ esac
 	herdrScript := `#!/bin/sh
 LOG="` + logFile + `"
 STATE="` + herdrState + `"
+STOP_OUT="` + herdrStopOut + `"
+STOP_EXIT="` + herdrStopExit + `"
 ATT="` + attachedDir + `"
 sess=""
 if [ "$1" = "--session" ]; then
@@ -183,6 +197,15 @@ if [ "$1" = "--session" ]; then
 fi
 if [ "$1" = "server" ] && [ "$2" = "stop" ]; then
   printf 'herdr session=%s server stop\n' "$sess" >> "$LOG"
+  if [ -f "$STOP_OUT" ]; then
+    cat "$STOP_OUT"
+  fi
+  if [ -f "$STOP_EXIT" ]; then
+    rc="$(cat "$STOP_EXIT")"
+    if [ "$rc" != "0" ]; then
+      exit "$rc"
+    fi
+  fi
   key="${sess:-default}"
   if [ -f "$ATT/herdr-$key.pid" ]; then
     kill "$(cat "$ATT/herdr-$key.pid")" 2>/dev/null || true
@@ -224,11 +247,13 @@ while true; do sleep 1; done
 	})
 	mustStatus(t, r, 201, "create host")
 	return fakeMuxHost{
-		hostID:     r.json()["id"].(float64),
-		logFile:    logFile,
-		tmuxMap:    tmuxMap,
-		herdrState: herdrState,
-		attached:   attachedDir,
+		hostID:        r.json()["id"].(float64),
+		logFile:       logFile,
+		tmuxMap:       tmuxMap,
+		herdrState:    herdrState,
+		herdrStopOut:  herdrStopOut,
+		herdrStopExit: herdrStopExit,
+		attached:      attachedDir,
 	}
 }
 
@@ -312,12 +337,13 @@ func TestEndSessionTmuxHerdrAndAudit(t *testing.T) {
 		t.Fatalf("expected 0 remaining sessions, got %d: %s", len(listed), r.Body)
 	}
 
-	// Audit log contains both result=requested and result=ok session.end entries
-	// with host, session name, and persistence type.
+	// Audit log contains result=requested, result=dispatched (background tmux/herdr
+	// stop), and result=ok (direct plain-SSH close) with host, session name, and
+	// persistence type.
 	r = admin.do("GET", "/api/admin/audit", nil)
 	mustStatus(t, r, 200, "audit list")
 	body := string(r.Body)
-	for _, want := range []string{`"session.end"`, `"requested"`, `"ok"`, `"endbox"`, `"work"`, `"tmux"`, `"lab"`, `"herdr"`, `"default"`, `"none"`} {
+	for _, want := range []string{`"session.end"`, `"requested"`, `"dispatched"`, `"ok"`, `"endbox"`, `"work"`, `"tmux"`, `"lab"`, `"herdr"`, `"default"`, `"none"`} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("audit response missing %s: %s", want, body)
 		}
@@ -332,7 +358,7 @@ func TestEndSessionTmuxRenamedRefusesWrongSession(t *testing.T) {
 	admin := h.admin()
 	fx := fakeMuxEndHost(t, h, admin)
 
-	// Open tmux session "work" and bind its immutable session_id "$7".
+	// Open tmux session "work" — attach must automatically bind its immutable session_id "$7".
 	r := admin.do("POST", "/api/sessions", map[string]any{
 		"host_id": fx.hostID,
 		"open":    map[string]any{"kind": "tmux", "name": "work"},
@@ -345,8 +371,8 @@ func TestEndSessionTmuxRenamedRefusesWrongSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !sess.SetTmuxSessionID("$7") {
-		t.Fatalf("failed to bind $7")
+	if got := sess.CurrentTmuxSessionID(); got != "$7" {
+		t.Fatalf("expected tmux session_id $7 to be bound automatically on attach, got %q", got)
 	}
 
 	// User externally renames $7 -> "old-work" and creates a brand-new tmux session
@@ -375,6 +401,71 @@ func TestEndSessionTmuxRenamedRefusesWrongSession(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Fatalf("audit missing %s: %s", want, body)
 		}
+	}
+}
+
+func TestEndSessionHerdrNotRunningPermissionErrorFails(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	h := newHarness(t)
+	admin := h.admin()
+	fx := fakeMuxEndHost(t, h, admin)
+
+	// Open named herdr session "lab".
+	r := admin.do("POST", "/api/sessions", map[string]any{
+		"host_id": fx.hostID,
+		"open":    map[string]any{"kind": "herdr", "name": "lab"},
+	})
+	mustStatus(t, r, 201, "open herdr lab")
+	sid := r.json()["id"].(string)
+
+	// Simulate herdr.Discover reporting running:false (e.g. socket permission/connect issue).
+	if err := os.WriteFile(fx.herdrState, []byte(`{"sessions":[{"name":"default","default":true,"running":true},{"name":"lab","default":false,"running":false,"connection_error":"Permission denied (os error 13)"}]}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Case A: synchronous `herdr server stop` fails with Permission denied ->
+	// must NOT treat as gone: return 502, keep tab open, record failed audit.
+	if err := os.WriteFile(fx.herdrStopOut, []byte("server is not running or cannot be reached at /tmp/herdr.sock: Permission denied (os error 13)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fx.herdrStopExit, []byte("1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	const adminUID int64 = 1
+	endResp := admin.do("POST", "/api/sessions/"+sid+"/end", nil)
+	mustStatus(t, endResp, 502, "herdr permission error must return 502")
+	if got := endResp.json()["error"]; got != "end_failed" {
+		t.Fatalf("expected error=end_failed, got %v (%s)", got, endResp.Body)
+	}
+	waitForLogContains(t, fx.logFile, "herdr session=lab server stop")
+	if _, err := h.srv.terms.Get(adminUID, sid); err != nil {
+		t.Fatalf("tab should remain open after permission error: %v", err)
+	}
+	auditResp := admin.do("GET", "/api/admin/audit", nil)
+	mustStatus(t, auditResp, 200, "audit list")
+	body := string(auditResp.Body)
+	for _, want := range []string{`"session.end"`, `"requested"`, `"failed"`, `"end_failed"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("audit missing %s: %s", want, body)
+		}
+	}
+
+	// Case B: synchronous `herdr server stop` reports missing socket ("No such file or directory") ->
+	// classified as already gone: returns 200, closes tab, writes gone audit.
+	if err := os.WriteFile(fx.herdrStopOut, []byte("server is not running or cannot be reached at /tmp/herdr.sock: No such file or directory (os error 2)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	endResp2 := admin.do("POST", "/api/sessions/"+sid+"/end", nil)
+	mustStatus(t, endResp2, 200, "missing herdr socket counts as gone")
+	if _, err := h.srv.terms.Get(adminUID, sid); err == nil {
+		t.Fatalf("tab should be closed after herdr socket is confirmed missing")
+	}
+	auditResp2 := admin.do("GET", "/api/admin/audit", nil)
+	mustStatus(t, auditResp2, 200, "audit list 2")
+	if !strings.Contains(string(auditResp2.Body), `"gone"`) {
+		t.Fatalf("expected gone audit entry: %s", auditResp2.Body)
 	}
 }
 

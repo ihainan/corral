@@ -276,8 +276,9 @@ func (q *quotaRuns) due(key string, now time.Time) bool {
 // Before running, it checks purely on the host (never transmitting env/config
 // contents back to the gateway; printing only "skipped" when bypassed):
 //  1. the login shell's CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC,
-//  2. /proc/<pid>/environ for pid when pid > 0, or all of the current user's
-//     running Claude Code processes when pid == 0 (e.g. Subscriptions page),
+//  2. /proc/<pid>/environ for pid when pid > 0, AND always scans all of the
+//     current user's running Claude Code processes in /proc (so a stale/dead
+//     pid or pid == 0 from the Subscriptions page still honors active sessions),
 //  3. ~/.claude/settings{.local,}.json's "env" object (and CLAUDE_CONFIG_DIR).
 //
 // The limit is kept on the host too (a file's time, ~/.cache/corral).
@@ -299,7 +300,8 @@ if _noness_on "${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-}"; then
 fi
 if [ "$1" -gt 0 ] 2>/dev/null; then
   if _proc_noness "$1"; then printf 'skipped\n'; exit 0; fi
-elif [ -d /proc ]; then
+fi
+if [ -d /proc ]; then
   _me=$(id -u 2>/dev/null)
   for _d in /proc/[0-9]*; do
     [ -r "$_d/environ" ] && [ -r "$_d/comm" ] || continue

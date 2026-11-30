@@ -305,16 +305,40 @@ func TestQuotaRefreshRespectsDisableNonessentialTraffic(t *testing.T) {
 			c3 := exec.Command("sh", "-c", quotaRefreshCommand(0))
 			c3.Env = append(os.Environ(), "HOME="+home, "CLAUDE_CONFIG_DIR=", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=")
 			out3, err := c3.Output()
-			_ = clProc.Process.Kill()
-			_ = clProc.Wait()
 			if err != nil {
+				_ = clProc.Process.Kill()
+				_ = clProc.Wait()
 				t.Fatalf("pid=0 proc scan skip run failed: %v", err)
 			}
 			if strings.TrimSpace(string(out3)) != "skipped" || strings.Contains(string(out3), "must-not-leak") {
+				_ = clProc.Process.Kill()
+				_ = clProc.Wait()
 				t.Fatalf("expected clean 'skipped' output from proc scan, got %q", string(out3))
 			}
+
+			// 3b. Stale/dead positive pid: /proc/<pid>/environ is gone, but the host
+			//     scan must still run and find the user's live `claude` process with
+			//     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1.
+			deadProc := exec.Command("sh", "-c", "exit 0")
+			if err := deadProc.Run(); err != nil {
+				_ = clProc.Process.Kill()
+				_ = clProc.Wait()
+				t.Fatalf("run short-lived proc for stale pid: %v", err)
+			}
+			stalePID := int64(deadProc.Process.Pid)
+			c3b := exec.Command("sh", "-c", quotaRefreshCommand(stalePID))
+			c3b.Env = append(os.Environ(), "HOME="+home, "CLAUDE_CONFIG_DIR=", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=")
+			out3b, err := c3b.Output()
+			_ = clProc.Process.Kill()
+			_ = clProc.Wait()
+			if err != nil {
+				t.Fatalf("stale positive pid proc scan skip run failed: %v", err)
+			}
+			if strings.TrimSpace(string(out3b)) != "skipped" || strings.Contains(string(out3b), "must-not-leak") {
+				t.Fatalf("expected clean 'skipped' output for stale pid=%d, got %q", stalePID, string(out3b))
+			}
 			if b, _ := os.ReadFile(seen); len(b) != 0 {
-				t.Fatalf("claude must not run when pid=0 scan finds CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1, got %q", b)
+				t.Fatalf("claude must not run when proc scan finds CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1, got %q", b)
 			}
 		}
 	}

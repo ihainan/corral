@@ -405,6 +405,9 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 	if sess.Persistence == store.PersistHerdr {
 		go s.watchHerdr(sess, h)
 	}
+	if sess.Persistence == store.PersistTmux {
+		s.bindTmuxSessionIDOnAttach(ctx, sess)
+	}
 	{
 		fp := ""
 		if k, kerr := s.store.HostKey(r.Context(), u.ID, h.ID); kerr == nil {
@@ -591,7 +594,53 @@ func (s *Server) apiCloseSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// tmuxKillSessionCommand terminates a named tmux session on the host.
+// bindTmuxSessionIDOnAttach resolves and CAS-binds tmux's immutable session_id
+// (e.g. "$7") right after attaching or creating a tmux session so subsequent
+// end/rename operations always verify against the original session even if no
+// inspect/env call happened first. Failures are logged and never fail attach.
+func (s *Server) bindTmuxSessionIDOnAttach(ctx context.Context, sess *term.Session) {
+	if sess == nil || sess.Persistence != store.PersistTmux || sess.State() != term.StateRunning || sess.Client() == nil {
+		return
+	}
+	if sess.CurrentTmuxSessionID() != "" {
+		return
+	}
+	name := sess.CurrentTmuxSession()
+	if !tmuxNameRE.MatchString(name) {
+		return
+	}
+	// Retry briefly if a newly spawned tmux session is still registering.
+	backoffs := [...]time.Duration{0, 150 * time.Millisecond, 300 * time.Millisecond}
+	for attempt, wait := range backoffs {
+		if wait > 0 {
+			select {
+			case <-time.After(wait):
+			case <-ctx.Done():
+				return
+			}
+			if sess.State() != term.StateRunning || sess.Client() == nil || sess.CurrentTmuxSessionID() != "" {
+				return
+			}
+		}
+		rctx, rcancel := context.WithTimeout(ctx, 3*time.Second)
+		res, err := sshx.Exec(rctx, sess.Client(), tmuxResolveSessionIDCommand(name), 256, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		rcancel()
+		if err != nil {
+			var xe *sshx.ExitError
+			if attempt+1 < len(backoffs) && errors.As(err, &xe) && (xe.Status == 11 || strings.TrimSpace(string(res.Out)) == "missing") {
+				continue
+			}
+			s.log.Debug("tmux attach: could not resolve session_id", "session", sess.ID, "name", name, "err", err)
+			return
+		}
+		resolved := strings.TrimSpace(string(res.Out))
+		if tmuxSessionIDRE.MatchString(resolved) {
+			sess.SetTmuxSessionID(resolved)
+		}
+		return
+	}
+}
+
 // tmuxVerifySessionCommand performs a read-only check on the host verifying
 // that tmux session name ($1) still resolves to boundID ($2, must match
 // tmuxSessionIDRE) and that boundID exists.
@@ -637,6 +686,18 @@ func herdrStopSessionCommand(name string) string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
 		`command -v herdr >/dev/null 2>&1 || exit 127; ` +
 		`(trap '' HUP; sleep 0.5; if [ -n "$1" ]; then exec herdr --session "$1" server stop >/dev/null 2>&1; else exec herdr server stop >/dev/null 2>&1; fi) </dev/null >/dev/null 2>&1 &`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name)
+}
+
+// herdrStopSessionSyncCommand runs `herdr [--session "$1"] server stop`
+// synchronously and captures output so apiEndSession can distinguish a
+// genuinely absent socket ("No such file or directory" -> gone) from a
+// permission or connection error when herdr.Discover reported not running.
+// Fixed script; validated session name is shell-quoted as $1.
+func herdrStopSessionSyncCommand(name string) string {
+	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+		`command -v herdr >/dev/null 2>&1 || exit 127; ` +
+		`if [ -n "$1" ]; then exec herdr --session "$1" server stop 2>&1; else exec herdr server stop 2>&1; fi`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name)
 }
 
@@ -811,7 +872,10 @@ func (s *Server) apiEndSession(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			_ = s.terms.Remove(u.ID, id)
-			auditEnd(muxName, "ok", "")
+			// Because kill-session runs in a detached delayed subshell so it
+			// survives SSH teardown of the attached terminal, its final exit
+			// code is not observed; record "dispatched" rather than "ok".
+			auditEnd(muxName, "dispatched", "")
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		})
 		switch {
@@ -876,8 +940,33 @@ func (s *Server) apiEndSession(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if target == nil || !target.Running {
+			// When herdr.Discover reports the session as not running (or absent),
+			// the attached terminal is not connected to a live server, so run
+			// `herdr server stop` synchronously to inspect its exact output:
+			// only a missing socket ("No such file or directory") counts as gone;
+			// permission or connection errors fail and preserve the tab.
+			sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
+			sRes, serr := sshx.Exec(sctx, sess.Client(), herdrStopSessionSyncCommand(muxName), 4096, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+			scancel()
+			if serr != nil {
+				if errors.Is(serr, sshx.ErrBusy) {
+					auditEnd(auditName, "failed", "busy")
+					writeError(w, http.StatusTooManyRequests, "busy", "the host is busy; try again in a moment")
+					return
+				}
+				var xe *sshx.ExitError
+				if errors.As(serr, &xe) && remoteSessionAlreadyGone(store.PersistHerdr, sRes.Out) {
+					_ = s.terms.Remove(u.ID, id)
+					auditEnd(auditName, "gone", "")
+					writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+					return
+				}
+				auditEnd(auditName, "failed", "end_failed")
+				writeError(w, http.StatusBadGateway, "end_failed", "could not end the session on the host")
+				return
+			}
 			_ = s.terms.Remove(u.ID, id)
-			auditEnd(auditName, "gone", "")
+			auditEnd(auditName, "ok", "")
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 			return
 		}
@@ -905,7 +994,9 @@ func (s *Server) apiEndSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = s.terms.Remove(u.ID, id)
-		auditEnd(auditName, "ok", "")
+		// Detached delayed stop does not report final exit status back to the
+		// gateway; record "dispatched" rather than "ok".
+		auditEnd(auditName, "dispatched", "")
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 
 	default:
