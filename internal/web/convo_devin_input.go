@@ -58,27 +58,26 @@ func devinIdleInput(screen string) error {
 	}
 }
 
-// devinDraftMatchesText reports whether the input box's trimmed lines match
-// text exactly: consecutive whitespace in text (and within each line) is
-// normalized to a single space, intra-line whitespace boundaries must match
-// exactly, and only line-wrap boundaries between consecutive input-box lines
-// may match either a single space (wrapped at a word boundary) or no space
-// (wrapped mid-word or mid-CJK sentence). All lines must consume text to its
-// end.
+// devinDraftMatchesText reports whether the input box's lines (each trimmed
+// at both ends by the screen parser) spell text exactly. Within a line every
+// character, whitespace included, must match; only where one box line ends
+// and the next begins may text have any run of whitespace (a soft wrap at a
+// space, a hard newline, indentation the box does not show) or none (a wrap
+// in the middle of a word or a CJK sentence). Whitespace at either end of
+// text is ignored.
 func devinDraftMatchesText(lines []string, text string) bool {
-	want := strings.Join(strings.Fields(text), " ")
-	if want == "" || len(lines) == 0 {
+	rem := strings.TrimSpace(text)
+	if rem == "" || len(lines) == 0 {
 		return false
 	}
-	rem := want
 	matched := 0
-	for _, rawLine := range lines {
-		line := strings.Join(strings.Fields(rawLine), " ")
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
-		if matched > 0 && strings.HasPrefix(rem, " ") {
-			rem = rem[1:]
+		if matched > 0 {
+			rem = strings.TrimLeft(rem, " \t\r\n")
 		}
 		if !strings.HasPrefix(rem, line) {
 			return false
@@ -86,7 +85,7 @@ func devinDraftMatchesText(lines []string, text string) bool {
 		rem = rem[len(line):]
 		matched++
 	}
-	return matched > 0 && rem == ""
+	return matched > 0 && strings.TrimSpace(rem) == ""
 }
 
 // devinInInput reports whether a sent message is still sitting in Devin's input box.

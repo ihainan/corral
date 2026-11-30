@@ -401,6 +401,23 @@ func translateChoiceZh(label string) string {
 	return out
 }
 
+// devinApprovalZh gives the Chinese of a Devin approval summary ("Title: first
+// body line"): the title through the shared question table, the rest as is.
+func devinApprovalZh(title, summary string) string {
+	t := strings.TrimSpace(title)
+	if t == "" {
+		return summary
+	}
+	tz := translateQuestionZh(t)
+	if tz == t {
+		return summary
+	}
+	if rest, ok := strings.CutPrefix(summary, t+": "); ok {
+		return tz + " " + rest
+	}
+	return tz
+}
+
 func translateQuestionZh(q string) string {
 	out, _ := applyAskRules(askQuestionRules, q)
 	return out
@@ -582,7 +599,7 @@ func waitQuestionFor(agent, text string) waitAsk {
 	// gives the request, shown without buttons.)
 	if dv := convo.ParseDevinScreen(plain); dv.State == convo.DevinStateApproval && dv.Approval != nil {
 		if q := convo.DevinApprovalSummary(dv.Approval); q != "" {
-			return waitAsk{kind: waitKindApprove, question: q, questionZh: q}
+			return waitAsk{kind: waitKindApprove, question: q, questionZh: devinApprovalZh(dv.Approval.Title, q)}
 		}
 	}
 

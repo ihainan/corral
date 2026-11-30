@@ -856,14 +856,14 @@ func TestDevinSentInputChecksAndTypedWhole(t *testing.T) {
 		return strings.Join([]string{rule, promptLine, rule, "SWE-2 High"}, "\n") + "\n"
 	}
 
-	// Exact match (including whitespace normalization and >32-byte messages).
+	// Exact match (>32-byte messages); whitespace must match within a line.
 	longMsg := "Please read README.md and summarize all architecture invariants carefully"
 	scrLong := mkScreen("\x1b[38;2;255;255;255m❭ " + longMsg + "\x1b[0m")
 	if !devinTypedWhole(scrLong, longMsg) {
 		t.Fatal("expected exact long draft to pass devinTypedWhole")
 	}
-	if !devinTypedWhole(scrLong, "Please  read\nREADME.md   and summarize all architecture invariants carefully") {
-		t.Fatal("expected whitespace-normalized exact draft to pass devinTypedWhole")
+	if devinTypedWhole(scrLong, "Please  read README.md   and summarize all architecture invariants carefully") {
+		t.Fatal("a draft whose spaces differ within a line must not pass devinTypedWhole")
 	}
 
 	// Appended text (short or after byte 32) MUST be refused.
@@ -1380,5 +1380,41 @@ func TestHerdrSessionNotClaudeShaped(t *testing.T) {
 		if got := agentSession(c.p); got != c.want {
 			t.Errorf("%+v: %q, want %q", *c.p.AgentSession, got, c.want)
 		}
+	}
+}
+
+func TestDevinDraftMatchIsExactWithinLines(t *testing.T) {
+	cases := []struct {
+		lines []string
+		text  string
+		want  bool
+	}{
+		{[]string{`执行 touch "a b"`}, `执行 touch "a  b"`, false}, // (inner run of spaces differs)
+		{[]string{`执行 touch "a  b"`}, `执行 touch "a  b"`, true},
+		{[]string{`run ab`}, `run a b`, false},
+		{[]string{`run the tests in`, `the web package`}, `run the tests in the web package`, true}, // (wrapped at a space)
+		{[]string{`请帮我检查这个目录下`, `的所有测试`}, `请帮我检查这个目录下的所有测试`, true},                                  // (wrapped mid-sentence)
+		{[]string{`first line`, `second line`}, "first line\n  second line\n", true},                // (hard newline, indent)
+		{[]string{`first line`}, "first line\nsecond line", false},
+		{[]string{"a\tb"}, "a b", false},
+	}
+	for _, c := range cases {
+		if got := devinDraftMatchesText(c.lines, c.text); got != c.want {
+			t.Errorf("devinDraftMatchesText(%q, %q) = %v, want %v", c.lines, c.text, got, c.want)
+		}
+	}
+}
+
+func TestDevinApprovalAlertIsTranslated(t *testing.T) {
+	w := waitQuestion(string(readDevinScreenFixture(t, "04-approve-exec.txt")))
+	if !strings.HasPrefix(w.questionZh, "要运行这条命令吗？") || !strings.Contains(w.questionZh, "echo hello") || strings.Contains(w.questionZh, "Running command") {
+		t.Fatalf("exec questionZh = %q", w.questionZh)
+	}
+	e := waitQuestion(string(readDevinScreenFixture(t, "07-approve-edit.txt")))
+	if !strings.HasPrefix(e.questionZh, "要修改 ./a.txt 吗？") || strings.Contains(e.questionZh, "Editing") {
+		t.Fatalf("edit questionZh = %q", e.questionZh)
+	}
+	if devinApprovalZh("Something new", "Something new: x") != "Something new: x" {
+		t.Fatal("an unknown title must keep the English summary")
 	}
 }
