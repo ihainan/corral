@@ -1,0 +1,40 @@
+  内容改成 world
+
+ 先用 read 读取文件，再用 edit 替换内容。
+
+ ✓ Read ./a.txt · 1 lines
+ ✗ Edited ./a.txt · Tool execution was reje…
+
+❭ /model
+
+ ● ~/projects/demo
+────────────────────────────────────────────
+/ Type to search
+────────────────────────────────────────────
+  Adaptive
+  Fusion                ◼◼◼◼◼    Medium
+  Recently Used
+❭ SWE-2               ← ◼◼◼    → High
+  SWE-2.1           ✱   ◼◼◼◼◼    Medium
+  Gemini 4 Argon    ✱   ◼◼◼      Medium
+  Recommended
+  SWE-2 Flash       ✱   ◼◼◼      Medium
+  Claude Fable 5.2      ◼◼◼◼◼    Medium
+  Claude Opus 5.5       ◼◼◼◼◼    Medium
+  ↓ more below
+
+    Fast Mode Off
+
+
+   FREE  · no quota consumed
+
+
+
+
+
+
+
+  ✱ New  ✱ Promotion  ✱ Beta  ✱ Use your
+                                ChatGPT plan
+
+↑↓ select · ↵ confirm · esc cancel

@@ -2072,11 +2072,11 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
   // (The answer card reads the pane's screen: it needs no log read.)
   // (An answer card: herdr's, or, where Claude Code's file says it waits for an answer, the conversation's.)
   const waitsFor = herdr ? !!row && agent?.status === 'blocked' && !agent.other : !!convo.bind && convo.agentStatus === 'waiting' && answerable(convo.waitingFor)
-  // (Claude Code's, its process known: through the conversation, which
-  // checks on the host, right before the keys, that this process still
-  // waits for an answer on the screen shown; a Codex in tmux likewise (its
-  // title says it waits). Another agent in herdr: herdr's.)
-  const viaConvo = !!convo.bind && (convo.bind.agent === 'claude' ? !herdr || convo.bind.pane === row?.a.pane_id : (convo.bind.agent === 'codex' || convo.bind.agent === 'agy') && !herdr)
+  // (Claude Code's and Devin's, their process known: through the conversation,
+  // which checks on the host, right before the keys, that this process still
+  // waits for an answer on the screen shown (and for Devin, its session lock);
+  // Codex/Agy in tmux likewise. Another agent in herdr: herdr's.)
+  const viaConvo = !!convo.bind && (convo.bind.agent === 'claude' || convo.bind.agent === 'devin' ? !herdr || convo.bind.pane === row?.a.pane_id : (convo.bind.agent === 'codex' || convo.bind.agent === 'agy') && !herdr)
   // What the log says it asks: the agent's last row, where that is a
   // question of Claude Code's or a plan not come back (anything after it,
   // a message of the person's above all: none).
@@ -2110,7 +2110,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
       // (OpenCode's in herdr, answered by herdr: where what it asks is not
       // made out, its terminal here as it is — not its screen as words.)
       const b = convo.bind
-      if (to && !to.live && b && (b.agent === 'opencode' || b.agent === 'agy') && b.pane === row?.a.pane_id) {
+      if (to && !to.live && b && (b.agent === 'opencode' || b.agent === 'agy' || b.agent === 'devin') && (!herdr || b.pane === row?.a.pane_id)) {
         to = { ...to, live: { sid, press: () => ({ pane: b.pane, pid: b.pid, start: b.start, session: b.session }) } }
       }
       // (The host it runs on, for the card's offer of Claude Code's question hook
@@ -2347,9 +2347,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
       .then(() => settle(t(what === 'stop' ? 'convo.stopped' : 'convo.sentNow')))
       .catch((e) => settle(refusal(e)))
   }
-  // (Devin's conversation is only read here: nothing is sent to it, nor pressed in it.)
-  const devin = convo.bind?.agent ? convo.bind.agent === 'devin' : !!row && isDevin(row.a.agent)
-  const canPress = bound && working && !devin
+  const canPress = bound && working
   // A dialog of Claude Code's own open (/usage, a picker): Escape closes it,
   // pressed from here only when asked (it may be in use in the terminal),
   // and by the host only while one is still open (closed there meanwhile,
@@ -3434,16 +3432,12 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
   // Why it cannot send now, if it cannot.
   // (Waiting for an answer, a message's Enter could take an option of its
   // question, or of a permission it asks: the answer first.)
-  // (A Devin bound: read only, for good — not a moment's wait to write through.)
-  const readOnly = bound && devin && !agent?.other
   const blockerMsg = activeBlocker ? t(composerBlockKey(activeBlocker.reason)) : null
   const blocked = agent?.other
     ? t('convo.otherAgent', { agent: agent.other })
     : !bound
       ? t(convo.status === 'loading' ? 'agents.loadingSend' : convo.status === 'none' && convo.reason === 'no_agent' ? (agent?.program === 'claude' ? 'agents.claudeStartingSend' : 'agents.noAgentSend') : 'agents.cannotSend')
-      : devin
-        ? t('convo.devinReadOnly')
-        : agent?.status === 'blocked'
+      : agent?.status === 'blocked'
         ? t(waits ? 'agents.answerAbove' : 'agents.answerFirst') // (its card over the composer, or the terminal only)
         : agent?.dialog
           ? t('agents.dialogOpen') // (a message's Enter would go to it: the host refuses it too)
@@ -3581,7 +3575,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
             return toast(t('agents.codexBegun'), true)
           }
           // (Words typed in its terminal input: not sent onto them — what to do, said.)
-          if (e instanceof ApiError && e.code === 'draft' && (b.agent === 'codex' || b.agent === 'agy')) return toast(t('agents.codexDraft'), true, liveHint)
+          if (e instanceof ApiError && e.code === 'draft' && (b.agent === 'codex' || b.agent === 'agy' || b.agent === 'devin')) return toast(t('agents.codexDraft'), true, liveHint)
           // (Another agent in the pane now: the page reads it at once — the
           // gateway looks again for it — to be seen before sending there.)
           if (e instanceof ApiError && e.code === 'agent_changed') {
@@ -3644,11 +3638,6 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
               {t('convo.showTerminal')}
             </button>
           )}
-          {readOnly && (
-            <button type="button" className="link-btn agents-chat-why-act" onClick={() => openTerminal()}>
-              {t('convo.showTerminal')}
-            </button>
-          )}
         </p>
       )}
       {/* (Something written while it works: what will become of it, said while it is typed — the placeholder that said so is gone by then.) */}
@@ -3696,8 +3685,6 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
           }}
         />
       )}
-      {/* (Devin's is only read here: no box to write in, the terminal for that.) */}
-      {!readOnly && (
       <div className="composer-box">
         <AttachStrip
           draft={draft}
@@ -3912,7 +3899,6 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
           )}
         </div>
       </div>
-      )}
     </div>
   )
 
@@ -4459,7 +4445,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
       reviewing={reviewing}
       pending={panelOpen ? shownSent.map((p) => (p.state === 'waiting' && isCommand(p.text) ? { ...p, opened: true } : p)) : shownSent}
       ask={
-        !readOnly && waits && replyTo ? (
+        waits && replyTo ? (
           // (One a pane, and a process in it: nothing of another's carries over. Not tied to a terminal: no size to wait for.)
           <InlineReply key={replyTo.key} target={replyTo} resizedAt={0} active={kActive} held={() => false} call={asked} pending={pendingCall} agentVersion={convo.meta?.version} onTyped={onInteract} onAct={onInteract} onAnswered={(yes) => {
             setAnswered(yes)

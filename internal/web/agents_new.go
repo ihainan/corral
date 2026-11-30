@@ -56,8 +56,9 @@ func worktreeBranchOK(b string) bool {
 const (
 	newAgentWait  = 45 * time.Second // herdr's wait for the agent to be ready
 	newAgentKept  = 10 * time.Minute // a request's answer, kept for it said again
-	maxAgentLabel = 40
-	maxAgentDir   = 1024
+	maxAgentLabel  = 40
+	maxAgentDir    = 1024
+	maxDevinPrompt = 32 << 10
 )
 
 type newAgentRun struct {
@@ -96,9 +97,22 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 		WorktreeBranch string `json:"worktree_branch"` // (optional branch name when creating a Herdr Git worktree)
 		ParentPane     string `json:"parent_pane"`     // (optional herdr parent pane to record corral_spawn lineage)
 		Placement      string `json:"placement"`       // ("workspace" (default) or "split" inside parent_pane's workspace)
+		Prompt         string `json:"prompt"`          // (initial prompt for new Devin sessions, passed as startup arg `devin -- <prompt>`)
 		Key            string `json:"key"`
 	}
-	if err := readJSON(r, &b); err != nil || !agentKinds[b.Kind] || !newAgentKey.MatchString(b.Key) ||
+	err := readJSON(r, &b)
+	prompt := ""
+	promptOK := true
+	if b.Prompt != "" {
+		if b.Kind != "devin" || b.Resume != "" {
+			promptOK = false
+		} else if p, ok := sendText(b.Prompt); !ok || len(p) > maxDevinPrompt {
+			promptOK = false
+		} else {
+			prompt = p
+		}
+	}
+	if err != nil || !promptOK || !agentKinds[b.Kind] || !newAgentKey.MatchString(b.Key) ||
 		(b.ParentPane != "" && !herdrPaneID.MatchString(b.ParentPane)) ||
 		(b.Placement != "" && b.Placement != "workspace" && b.Placement != "split") ||
 		(b.Placement == "split" && b.ParentPane == "") ||
@@ -162,7 +176,7 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), newAgentWait+30*time.Second)
 	defer cancel()
 	rec := &recorder{header: http.Header{}}
-	s.newAgent(ctx, rec, sess, socket, dir, b.Kind, b.Label, agentStart{resume: b.Resume, fork: b.Fork, at: b.At, worktree: b.Worktree, worktreeBranch: b.WorktreeBranch, back: b.Back, atText: b.AtText, clear: b.Clear, parentPane: b.ParentPane, placement: b.Placement, key: b.Key})
+	s.newAgent(ctx, rec, sess, socket, dir, b.Kind, b.Label, agentStart{resume: b.Resume, fork: b.Fork, at: b.At, worktree: b.Worktree, worktreeBranch: b.WorktreeBranch, back: b.Back, atText: b.AtText, clear: b.Clear, parentPane: b.ParentPane, placement: b.Placement, prompt: prompt, key: b.Key})
 	s.newAgents.finish(key, who, run, rec.status, rec.body.Bytes())
 	for k, v := range rec.header {
 		w.Header()[k] = v
@@ -193,6 +207,7 @@ type agentStart struct {
 	clear          bool   // (its input emptied once seen holding them)
 	parentPane     string // (optional herdr parent pane for corral_spawn lineage)
 	placement      string // ("workspace" or "split")
+	prompt         string // (optional initial prompt for new Devin sessions, passed after "--")
 	key            string // (idempotency key, reused as spawn evidence_key)
 	claudeVersion  string // host's Claude Code version (empty: unknown -> keep inline ask hook)
 }
@@ -508,6 +523,9 @@ func agentArgs(kind string, how agentStart) []string {
 	}
 	if how.worktree && !how.herdrWorktree && worktreeFlag[kind] != "" {
 		args = append(args, worktreeFlag[kind])
+	}
+	if kind == "devin" && how.resume == "" && how.prompt != "" {
+		args = append(args, "--", how.prompt)
 	}
 	return args
 }

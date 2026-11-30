@@ -249,6 +249,7 @@ type parsedGate struct {
 	cxplan bool
 	oc     string
 	agy    string
+	dv     string
 }
 
 func parseGate(raw string) parsedGate {
@@ -276,6 +277,15 @@ func parseGate(raw string) parsedGate {
 	case strings.HasPrefix(g.gate, "areply:"):
 		g.agy = "reply"
 		g.gate = "reply:" + strings.TrimPrefix(g.gate, "areply:")
+	case strings.HasPrefix(g.gate, "dfree:"):
+		g.dv = strings.TrimPrefix(g.gate, "dfree:")
+		g.gate = "free"
+	case g.gate == "dpresent":
+		g.dv = "present"
+		g.gate = "free"
+	case strings.HasPrefix(g.gate, "dreply:"):
+		g.dv = "reply"
+		g.gate = "reply:" + strings.TrimPrefix(g.gate, "dreply:")
 	}
 	return g
 }
@@ -611,6 +621,42 @@ func (r *gatedRun) front() bool {
 		} else if agysid != r.p.SID {
 			return false
 		}
+	case "devin":
+		r.kind = "devin"
+		if !loc.dvInter(r.pidStr) {
+			return false
+		}
+		if r.p.SID == zeroSessionID || !isDevinLockID(r.p.SID) {
+			return false
+		}
+		dvs, dvn := "", 0
+		for _, kpid := range loc.listProcPIDs() {
+			if kpid == r.pidStr {
+				continue
+			}
+			kdir := filepath.Join(loc.procRoot, kpid)
+			if !loc.rd.ownedByUID(proto.ReadProc, kdir, loc.uid) {
+				continue
+			}
+			kcomm, ok := loc.readCommRaw(kpid)
+			if !ok || kcomm != "devin" {
+				continue
+			}
+			if loc.ppidOf(kpid) != r.pidStr {
+				continue
+			}
+			dvsid, _ := loc.dvFds(kdir)
+			if dvsid == "" {
+				continue
+			}
+			if dvsid != dvs {
+				dvs = dvsid
+				dvn++
+			}
+		}
+		if dvn != 1 || dvs != r.p.SID {
+			return false
+		}
 	default:
 		sessPath := r.clcfg + "/sessions/" + r.pidStr + ".json"
 		raw, err := loc.rd.readFileLimit(proto.ReadAgentLogsClaude, sessPath, 65536)
@@ -712,6 +758,40 @@ func (r *gatedRun) waiting() {
 			return
 		}
 		if d == r.pg.agy {
+			r.st = "idle"
+		} else {
+			r.st = "draft"
+		}
+		return
+	}
+	if r.pg.dv != "" {
+		r.st, r.wf = "title-unread", ""
+		raw, ok := r.readPlainScreen(r.pg.dv != "reply")
+		if !ok {
+			return
+		}
+		dvs := strings.TrimRight(string(raw), "\n")
+		if dvs == "" {
+			return
+		}
+		d, hasBox := devinBoxDigest(dvs)
+		if r.pg.dv == "reply" {
+			if !hasBox {
+				r.st, r.wf = "waiting", "permission prompt"
+			} else {
+				r.st = "idle"
+			}
+			return
+		}
+		r.st = "waiting"
+		if !hasBox {
+			return
+		}
+		if r.pg.dv == "present" {
+			r.st = "idle"
+			return
+		}
+		if d == r.pg.dv {
 			r.st = "idle"
 		} else {
 			r.st = "draft"

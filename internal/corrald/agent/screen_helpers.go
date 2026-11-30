@@ -920,3 +920,66 @@ func agyBoxDigest(ags string) (string, bool) {
 	}
 	return sha256Hex([]byte(strings.Join(box, "\n") + "\n")), true
 }
+
+func isDevinBottomRule(line string) bool {
+	return isAgyRule(line)
+}
+
+func isDevinTopRule(line string) bool {
+	if isDevinBottomRule(line) {
+		return true
+	}
+	t := strings.Trim(line, " \t")
+	if !strings.HasPrefix(t, "────") || !strings.HasSuffix(t, "─") {
+		return false
+	}
+	return strings.Count(t, "─") >= 8
+}
+
+// devinBox mirrors devinBoxPipe on `printf '%s\n' "$dvs"`.
+func devinBox(dvs string) ([]string, bool) {
+	s := strings.NewReplacer("\x00", "", "\r", "").Replace(dvs)
+	s = panelSGRRe.ReplaceAllString(s, "")
+	lines := strings.Split(s, "\n")
+	for i := range lines {
+		lines[i] = strings.TrimRight(lines[i], " \t")
+	}
+	var bots []int
+	seen := 0
+	for i := len(lines) - 1; i >= 0 && seen < 24; i-- {
+		if strings.TrimLeft(lines[i], " \t") == "" {
+			continue
+		}
+		seen++
+		if isDevinBottomRule(lines[i]) {
+			bots = append(bots, i)
+			if len(bots) >= 6 {
+				break
+			}
+		}
+	}
+	for _, bot := range bots {
+		top := -1
+		for i := bot - 2; i >= 0 && bot-i <= 40; i-- {
+			if isDevinTopRule(lines[i]) {
+				top = i
+				break
+			}
+		}
+		if top < 0 || bot-top < 2 || bot-top > 40 {
+			continue
+		}
+		if strings.HasPrefix(strings.TrimLeft(lines[top+1], " \t"), "❭") {
+			return lines[top : bot+1], true
+		}
+	}
+	return nil, false
+}
+
+func devinBoxDigest(dvs string) (string, bool) {
+	box, ok := devinBox(dvs)
+	if !ok {
+		return "", false
+	}
+	return sha256Hex([]byte(strings.Join(box, "\n") + "\n")), true
+}

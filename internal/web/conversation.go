@@ -2142,6 +2142,12 @@ type convoState struct {
 	agyQueued     []convo.Queued
 	agyWaitFail   bool
 	agyWaitFailAt time.Time
+	// (A Devin CLI pane: whether its live screen showed an approval menu.)
+	dvWaitAt     time.Time
+	dvWaitFor    string
+	dvWait       bool
+	dvWaitFail   bool
+	dvWaitFailAt time.Time
 	// (An Antigravity CLI conversation: last read of step_type=17 ERROR_MESSAGE rows from conversations/<sid>.db.)
 	agyDBAt     time.Time
 	agyDBMinIdx int
@@ -2643,6 +2649,11 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 				ans.AgentStatus, ans.WaitingFor = "waiting", "permission prompt"
 			}
 		}
+		if st.reason == convoNoLog && st.bind != nil && st.agent == "devin" && !st.sub {
+			if s.devinWaits(ctx, sess, st) {
+				ans.AgentStatus, ans.WaitingFor = "waiting", "permission prompt"
+			}
+		}
 		if st.reason == convoNoLog && st.bind != nil && !st.sub {
 			if fm := s.convoFreshDefaultMeta(ctx, sess, st); fm != nil {
 				ans.Meta = fm
@@ -2694,6 +2705,11 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	}
 	if st.agent == "agy" && st.status != "busy" && st.status != "" && !strings.HasPrefix(st.status, "waiting:") {
 		st.agyQueued = nil
+	}
+	if st.agent == "devin" && st.bind != nil && !st.sub && (sess.Persistence == "herdr" || ((st.status == "busy" || st.status == "" || st.dvWait) && (st.dvWait || st.grewAt.IsZero() || time.Since(st.grewAt) >= 1500*time.Millisecond))) {
+		if s.devinWaits(ctx, sess, st) {
+			st.status = "waiting:permission prompt"
+		}
 	}
 	ans.Available, ans.Gen, ans.Rev, ans.Older, ans.More, ans.AgentStatus = true, st.gen, st.parser.Rev(), st.older, more, st.status
 	if w, ok := strings.CutPrefix(st.status, "waiting:"); ok {
@@ -3959,6 +3975,15 @@ case $gate in
   amode) agy=present gate=free ;;
   areply:*) agy=reply gate=reply:${gate#areply:} ;;
 esac
+# ("dfree:<sha256>": a message to Devin — input box present and unchanged;
+# "dpresent": input box present for Enter retry; "dreply:<sha256>": an approval
+# answer — input box absent and screen digest unchanged.)
+dv=
+case $gate in
+  dfree:*) dv=${gate#dfree:} gate=free ;;
+  dpresent) dv=present gate=free ;;
+  dreply:*) dv=reply gate=reply:${gate#dreply:} ;;
+esac
 case $rd in ''|*[!0-9]*) rd=0;; esac
 # (A message to Codex queued after its turn, its length ending "~": Tab in
 # Enter's place — Codex's own "tab to queue message", sent once its turn
@@ -4122,7 +4147,7 @@ if [ -n "$parts" ]; then
     at=$((at + x))
   done
 fi
-` + codexFdsSh + agyFdsSh + claudeConfigDirSh + `
+` + codexFdsSh + agyFdsSh + devinFdsSh + claudeConfigDirSh + `
 front() {
   stat=$(tr '\n' ' ' <"/proc/$pid/stat" 2>/dev/null) || return 1
   rest=${stat##*) }
@@ -4236,6 +4261,23 @@ front() {
     else
       [ "$agysid" = "$sid" ] || return 1
     fi
+  elif [ "$(head -c 16 "/proc/$pid/comm" 2>/dev/null)" = devin ]; then
+    kind=devin
+    [ -n "$(dv_inter "$pid")" ] || return 1
+    case $sid in 00000000-0000-0000-0000-000000000000|''|*[!a-z0-9-]*) return 1;; esac
+    _dvs= _dvn=0 _dvnl='
+'
+    for _kd in /proc/[0-9]*; do
+      [ "$_kd" = "/proc/$pid" ] && continue
+      [ -O "$_kd" ] && [ "$(head -c 16 "$_kd/comm" 2>/dev/null)" = devin ] || continue
+      _ks=$(tr '\n' ' ' <"$_kd/stat" 2>/dev/null) || continue
+      _kr=${_ks##*) }
+      [ "$(printf '%s' "$_kr" | cut -d' ' -f2)" = "$pid" ] || continue
+      nl=$_dvnl dv_fds "$_kd"
+      [ -n "$dvsid" ] || continue
+      if [ "$_dvs" != "$dvsid" ]; then _dvs=$dvsid _dvn=$((_dvn + 1)); fi
+    done
+    [ "$_dvn" = 1 ] && [ "$_dvs" = "$sid" ] || return 1
   else
     [ -n "${clcfg:-}" ] || claude_cfg_dir "/proc/$pid"
     c=$(head -c 65536 "$clcfg/sessions/$pid.json" 2>/dev/null | tr -d '\n')
@@ -4289,6 +4331,28 @@ waiting() {
     command -v sha256sum >/dev/null 2>&1 || { st=title-unread; return 0; }
     d=$(printf '%s\n' "$box" | sha256sum)
     if [ "${d%% *}" = "$agy" ]; then st=idle; else st=draft; fi
+    return 0
+  fi
+  if [ -n "$dv" ]; then
+    st=title-unread wf=
+    if [ "$mode" = tmux ]; then dvs=$(tmux -u capture-pane -p -t "$p" 2>/dev/null 9>&-) || return 0
+    elif [ "$dv" = reply ]; then dvs=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || return 0
+    else dvs=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source recent --lines 60 2>/dev/null 9>&- || HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || return 0; fi
+    [ -n "$dvs" ] || return 0
+    box=$(printf '%s\n' "$dvs" | DVBOXPIPE 2>/dev/null)
+    if [ "$dv" = reply ]; then
+      if [ -z "$box" ]; then st=waiting wf='permission prompt'; else st=idle; fi
+      return 0
+    fi
+    st=waiting
+    [ -n "$box" ] || return 0
+    if [ "$dv" = present ]; then
+      st=idle
+      return 0
+    fi
+    command -v sha256sum >/dev/null 2>&1 || { st=title-unread; return 0; }
+    d=$(printf '%s\n' "$box" | sha256sum)
+    if [ "${d%% *}" = "$dv" ]; then st=idle; else st=draft; fi
     return 0
   fi
   if [ -n "$cxplan" ]; then
@@ -4597,6 +4661,7 @@ fi`
 	script = strings.ReplaceAll(script, "STEADYSCREEN", steadyPipe)
 	script = strings.ReplaceAll(script, "OCBOXPIPE", ocBoxPipe)     // (see convo_opencode_input.go)
 	script = strings.ReplaceAll(script, "AGYBOXPIPE", agyBoxPipe)   // (see convo_agy_input.go)
+	script = strings.ReplaceAll(script, "DVBOXPIPE", devinBoxPipe)  // (see convo_devin_input.go)
 	script = strings.ReplaceAll(script, "OWNERAWK", claudeOwnerAwk) // (see convo_view.go)
 	script = strings.ReplaceAll(script, "PALETTEAWK", claudePaletteAwk)
 	script = strings.ReplaceAll(script, "BOXAWK", claudeBoxAwk)
@@ -4949,7 +5014,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		writeError(w, http.StatusBadRequest, "bad_request", "the pane, the process (and, to send, a message) are required")
 		return
 	}
-	if b.PID <= 0 || b.Start <= 0 || !(convoUUID.MatchString(b.Session) || ocSessionID.MatchString(b.Session)) ||
+	if b.PID <= 0 || b.Start <= 0 || !(convoUUID.MatchString(b.Session) || ocSessionID.MatchString(b.Session) || devinSessionID.MatchString(b.Session)) ||
 		(sess.Persistence == "herdr" && !herdrPane.MatchString(b.Pane)) || (sess.Persistence == "tmux" && !tmuxPane.MatchString(b.Pane)) {
 		writeError(w, http.StatusBadRequest, "bad_request", "the pane and the process are required")
 		return
@@ -5105,12 +5170,9 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 				return
 			}
 			turn = release
-		} else {
-			if hasPane && isDevinAgent(hp.Agent) {
-				reason = "unsupported"
-				writeError(w, http.StatusConflict, "unsupported", "Devin's conversation is only read here: reply in its terminal")
-				return
-			}
+		} else if !(hasPane && isDevinAgent(hp.Agent)) {
+			// (Devin live panel keys go through the full convoPress path below
+			// so PID, start time, session lock, and herdr conflict checks run.)
 			if codexPane && panelLetter.MatchString(b.Keys[0]) && !hexDigest.MatchString(b.Digest) {
 				reason = "bad_request"
 				writeError(w, http.StatusBadRequest, "bad_request", "a key to Codex's terminal goes with the screen it was pressed on")
@@ -5309,12 +5371,14 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			}
 		}
 	}
-	// (Devin's conversation is only read here: nothing is typed to it, nor
-	// any key pressed, from the page — its terminal for that.)
-	if front != nil && front.agent == "devin" {
-		reason = "unsupported"
-		writeError(w, http.StatusConflict, "unsupported", "Devin's conversation is only read here: reply in its terminal")
-		return
+	// Devin: require a verified session lock held by this pane's devin acp child
+	// and refuse whenever herdr's reported session disagrees with the lock.
+	if front != nil && front.agent == "devin" && what != "panel_screen" {
+		if code, msg, ok := s.devinSessionVerify(sess, front, b.Pane); !ok {
+			reason = code
+			writeError(w, http.StatusConflict, code, msg)
+			return
+		}
 	}
 	// (A Codex's screen only looked at — what it does now, for the page to
 	// say: nothing typed — needs it to be the same process, its thread not
@@ -5356,8 +5420,10 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	agyLook := front.agent == "agy" && (what == "sent_missing" || what == "sent_enter" || what == "send_now")
 	ocMode := front.agent == "opencode" && what == "mode" && ocModes[b.Mode]
 	ocModel := front.agent == "opencode" && (what == "models" || what == "model" || what == "effort")
-	ocLive := (front.agent == "opencode" || front.agent == "codex" || front.agent == "agy") && (what == "panel_screen" || (what == "panel" && b.Live)) // (and Codex's / Agy's: terminal as it is, a key only on the screen shown)
-	if (front.agent == "codex" || front.agent == "opencode" || front.agent == "agy") && what != "send" && what != "interrupt" && !codexAnswer && !codexCommand && !codexModel && !codexLook && !ocLive && !ocMode && !ocModel && !agyAnswer && !agyCommand && !agyMode && !agyModel && !agyLook {
+	devinAnswer := front.agent == "devin" && (what == "screen" || what == "reply")
+	devinLook := front.agent == "devin" && (what == "sent_missing" || what == "sent_enter")
+	ocLive := (front.agent == "opencode" || front.agent == "codex" || front.agent == "agy" || front.agent == "devin") && (what == "panel_screen" || (what == "panel" && b.Live)) // (and Codex's / Agy's / Devin's: terminal as it is, a key only on the screen shown)
+	if (front.agent == "codex" || front.agent == "opencode" || front.agent == "agy" || front.agent == "devin") && what != "send" && what != "interrupt" && !codexAnswer && !codexCommand && !codexModel && !codexLook && !ocLive && !ocMode && !ocModel && !agyAnswer && !agyCommand && !agyMode && !agyModel && !agyLook && !devinAnswer && !devinLook {
 		reason = "unsupported"
 		writeError(w, http.StatusConflict, "unsupported", "not for this agent")
 		return
@@ -5467,9 +5533,9 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		return
 	}
 	if what == "sent_enter" {
-		if front.agent != "claude" && front.agent != "codex" && front.agent != "agy" {
+		if front.agent != "claude" && front.agent != "codex" && front.agent != "agy" && front.agent != "devin" {
 			outcome, reason = "refused", "not_claude"
-			writeError(w, http.StatusConflict, "not_claude", "only Claude Code's, Codex's and Antigravity's input can be told apart")
+			writeError(w, http.StatusConflict, "not_claude", "only Claude Code's, Codex's, Antigravity's and Devin's input can be told apart")
 			return
 		}
 		release := turn
@@ -5506,9 +5572,9 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		if sess.Persistence == "herdr" {
 			press = keys.herdr
 		}
-		// (OpenCode stops at a second Esc, "esc again to interrupt": not one
-		// right on the other, which reaches it as one key.)
-		if what == "interrupt" && front.agent == "opencode" {
+		// (OpenCode and Devin stop at a second Esc, "esc again to interrupt":
+		// not one right on the other, which reaches it as one key.)
+		if what == "interrupt" && (front.agent == "opencode" || front.agent == "devin") {
 			press = append(append(append([]string(nil), press...), "pause"), press...)
 		}
 		// (Antigravity CLI sends queued messages immediately with Alt+M.)
@@ -5553,7 +5619,81 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			}
 		} else if front.agent == "agy" {
 			gate = "a" + gate // (its input box is absent while it waits for an answer)
+		} else if front.agent == "devin" {
+			// Devin CLI: re-read screen before pressing approval keys to verify
+			// the exact same approval menu, cursor, and command/diff are still shown.
+			if len(b.Keys) == 0 {
+				ended.Done()
+				reason = "bad_request"
+				writeError(w, http.StatusBadRequest, "bad_request", "Devin approval replies require option keys or esc")
+				return
+			}
+			sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
+			res, err := sshx.Exec(sctx, sess.Client(), convoScreenCommand(sess.Persistence, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+			scancel()
+			if errors.Is(err, sshx.ErrBusy) {
+				ended.Done()
+				reason = "busy"
+				writeSSHChannelsBusy(w)
+				return
+			}
+			if err != nil {
+				ended.Done()
+				reason = "no_screen"
+				writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
+				return
+			}
+			if code, msg, ok := devinReplyMatchesScreen(res.Out, b.Digest, b.Keys); !ok {
+				ended.Done()
+				reason = code
+				writeError(w, http.StatusConflict, code, msg)
+				return
+			}
+			gate = "d" + gate // (dreply:<digest>: input box absent and screen digest unchanged)
 		}
+	case front.agent == "devin" && what == "send":
+		// (Devin CLI: verify its input box is present, idle (not working), and
+		// empty before typing so messages never land on a draft, working spinner,
+		// approval menu, or model picker; ANSI colour distinguishes grey
+		// placeholders from user drafts.)
+		refuse := func(status int, code, msg string) {
+			ended.Done()
+			reason = code
+			writeError(w, status, code, msg)
+		}
+		sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
+		res, err := sshx.Exec(sctx, sess.Client(), devinColorScreenCommand(sess.Persistence, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		scancel()
+		if errors.Is(err, sshx.ErrBusy) {
+			ended.Done()
+			reason = "busy"
+			writeSSHChannelsBusy(w)
+			return
+		}
+		if err != nil {
+			refuse(http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
+			return
+		}
+		plain := panelSGR.ReplaceAllString(string(res.Out), "")
+		box, boxed := convo.DevinBoxDigest([]byte(plain))
+		switch err := devinIdleInput(string(res.Out)); {
+		case errors.Is(err, errDevinAsks):
+			refuse(http.StatusConflict, "agent_waiting", err.Error())
+			return
+		case errors.Is(err, errDraft):
+			refuse(http.StatusConflict, "draft", err.Error())
+			return
+		case errors.Is(err, errBusyAgent):
+			refuse(http.StatusConflict, "working", err.Error())
+			return
+		case errors.Is(err, errDevinPicker):
+			refuse(http.StatusConflict, "picker", err.Error())
+			return
+		case err != nil || !boxed:
+			refuse(http.StatusConflict, "cannot_verify", "its input is not seen on its screen: send it in the terminal")
+			return
+		}
+		gate = "dfree:" + box
 	case front.agent == "agy" && (what == "send" || what == "command"):
 		// (Antigravity CLI: verify its input box is present and empty before
 		// typing so messages and slash commands never land on a prompt or draft;
@@ -5778,6 +5918,15 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		prevDone := done
 		done = func() {
 			s.agyPressed(sess, b.Pane)
+			prevDone()
+		}
+	}
+	if front.agent == "devin" {
+		s.devinPressed(sess, b.Pane)
+		defer s.devinPressed(sess, b.Pane)
+		prevDone := done
+		done = func() {
+			s.devinPressed(sess, b.Pane)
 			prevDone()
 		}
 	}

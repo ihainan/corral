@@ -563,11 +563,13 @@ func (q *Quota) withOlder(older *Quota) *Quota {
 	return &n
 }
 
-// Cost is a cost-state row of Claude Code's: what the session used so far.
-// USD is Claude Code's own estimate, at list prices.
+// Cost is what the session used so far: Claude Code's USD estimate (cost-state),
+// or Devin CLI's ACU and credits totals from sessions.metadata.
 type Cost struct {
-	USD     float64 `json:"usd"`
-	Unknown bool    `json:"unknown,omitempty"` // some model's price not known: USD short of it
+	USD     float64  `json:"usd"`
+	ACU     *float64 `json:"acu,omitempty"`
+	Credits *float64 `json:"credits,omitempty"`
+	Unknown bool     `json:"unknown,omitempty"` // some model's price not known: USD short of it
 	Added   int64   `json:"added,omitempty"`   // lines
 	Removed int64   `json:"removed,omitempty"`
 	APIMs   int64   `json:"api_ms,omitempty"` // time waiting on the API

@@ -69,10 +69,12 @@ type dvRow struct {
 	Exit  *int         `json:"exit"`
 	Ops   []dvFileOp   `json:"ops"`
 	Fail  string       `json:"fail"`
-	Title string       `json:"title"`
-	Mode  string       `json:"mode"`
-	Bytes int64        `json:"bytes"`
-	Role  string       `json:"role"`
+	Title   string   `json:"title"`
+	Mode    string   `json:"mode"`
+	ACU     *float64 `json:"acu"`
+	Credits *float64 `json:"credits"`
+	Bytes   int64    `json:"bytes"`
+	Role    string   `json:"role"`
 }
 
 type dvToolCall struct {
@@ -194,6 +196,20 @@ func (c *Devin) line(raw []byte) {
 		}
 		if r.Mode != "" {
 			c.meta.Mode = clip(r.Mode, maxMeta)
+		}
+		if r.ACU != nil || r.Credits != nil {
+			cost := &Cost{}
+			if r.ACU != nil && *r.ACU >= 0 {
+				v := *r.ACU
+				cost.ACU = &v
+			}
+			if r.Credits != nil && *r.Credits >= 0 {
+				v := *r.Credits
+				cost.Credits = &v
+			}
+			if cost.ACU != nil || cost.Credits != nil {
+				c.meta.Cost = cost
+			}
 		}
 	case "u":
 		c.user(r)
@@ -492,6 +508,9 @@ func (c *Devin) Prepend(other Parser) {
 	}
 	if c.meta.Answer == nil {
 		c.meta.Answer = o.meta.Answer
+	}
+	if c.meta.Cost == nil {
+		c.meta.Cost = o.meta.Cost
 	}
 	if c.tasks == nil {
 		c.tasks = o.tasks

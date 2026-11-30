@@ -77,7 +77,8 @@ export function reconcileAgentStatus(input: ReconcileStatusInput): ReconcileStat
 
   const ownCC = (input.convoAgent ?? 'claude') === 'claude'
   const ownAgy = input.convoAgent === 'agy'
-  const asks = (ownCC || ownAgy) && input.convoStatus === 'waiting' && answerableWaitingFor(input.convoWaitingFor)
+  const ownDevin = input.convoAgent === 'devin'
+  const asks = (ownCC || ownAgy || ownDevin) && input.convoStatus === 'waiting' && answerableWaitingFor(input.convoWaitingFor)
 
   if (asks && herdrSide !== 'unknown') {
     const since = input.herdrRawStatus === 'blocked' ? input.herdrSince : (input.convoWorkingSince ?? input.herdrSince)

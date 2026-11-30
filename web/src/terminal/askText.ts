@@ -35,13 +35,20 @@ const zhChoices: [RegExp, (m: RegExpExecArray) => string][] = [
   [/^Yes,? and use auto mode$/i, () => '批准，并切到自动模式'],
   [/^Yes,? manually approve edits$/i, () => '批准，修改仍逐个确认'],
   [/^Tell Claude what to change$/i, () => '告诉 Claude 要改什么'],
+  // (Devin CLI's approval prompts.)
+  [/^Allow$/i, () => '允许这一次'],
+  [/^Accept edits mode$/i, () => '允许，并切到自动接受修改模式'],
+  [/^Bypass mode$/i, () => '开启 Bypass 模式（跳过所有确认）'],
+  [/^Deny$/i, () => '拒绝'],
 ]
 
-// What a choice does beyond this once, by Claude Code's words (whatever the
-// language shown): a rule kept (not asked again), or the session's
-// permission mode changed.
-export function lasting(label: string): 'rule' | 'mode' | undefined {
+// What a choice does beyond this once, by Claude Code's or Devin's words
+// (whatever the language shown): a rule kept (not asked again), the session's
+// permission mode changed, or a high-risk bypass mode.
+export function lasting(label: string): 'rule' | 'mode' | 'danger' | undefined {
   const l = label.trim()
+  if (/^Bypass mode$/i.test(l)) return 'danger'
+  if (/^Accept edits mode$/i.test(l)) return 'mode'
   if (/^Yes,? and (?:switch to|use) (?:accept edits|auto mode)\b|^Yes,? allow all edits (?:during|in) this session\b/i.test(l)) return 'mode'
   if (/^Yes,? and (?:don['’]t ask again|always allow)\b/i.test(l)) return 'rule'
   return undefined
@@ -67,6 +74,11 @@ const zhQuestions: [RegExp, (m: RegExpExecArray) => string][] = [
   [/^Do you want to allow Claude to fetch this content\?$/i, () => '要让 Claude 打开这个网址吗？'],
   [/^Run this command\?$/i, () => '要运行这条命令吗？'],
   [/^Do you trust the contents of this project\?$/i, () => '你信任这个项目的内容吗？'],
+  // (Devin CLI's approval prompt headers.)
+  [/^Running command$/i, () => '要运行这条命令吗？'],
+  [/^Editing (.+)$/i, (m) => `要修改 ${m[1]} 吗？`],
+  [/^Writing (.+)$/i, (m) => `要写入 ${m[1]} 吗？`],
+  [/^Creating (.+)$/i, (m) => `要新建 ${m[1]} 吗？`],
 ]
 
 export function questionText(q: string): string {

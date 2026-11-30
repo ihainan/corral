@@ -2,9 +2,11 @@ package web
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"syscall"
@@ -40,7 +42,7 @@ for n, p, role, extra in a['nodes']:
     c.execute('insert into message_nodes (session_id, node_id, parent_node_id, chat_message, created_at, metadata) values (?,?,?,?,?,?)', (a['sid'], n, p, json.dumps(m), 1795676000 + n, json.dumps(node_md) if node_md else None))
 for t in a.get('prompts') or []:
     c.execute('insert into prompt_history (content, timestamp, session_id) values (?,?,?)', (t, 1795676000, a['sid']))
-c.execute('insert or replace into sessions (id, working_directory, backend_type, model, agent_mode, created_at, last_activity_at, title, main_chain_id) values (?,?,?,?,?,?,?,?,?)', (a['sid'], a.get('cwd', '/w'), 'windsurf', 'swe-test-low', 'bypass', 1795676000, 1795676100 + a['tip'], a.get('title'), a['tip']))
+c.execute('insert or replace into sessions (id, working_directory, backend_type, model, agent_mode, created_at, last_activity_at, title, main_chain_id, metadata) values (?,?,?,?,?,?,?,?,?,?)', (a['sid'], a.get('cwd', '/w'), 'windsurf', 'swe-test-low', 'bypass', 1795676000, 1795676100 + a['tip'], a.get('title'), a['tip'], a.get('metadata')))
 c.commit()
 `
 
@@ -390,7 +392,7 @@ func TestDevinQueryNoSession(t *testing.T) {
 	}
 }
 
-func TestDevinLivePanelKeyRefused(t *testing.T) {
+func TestDevinLivePanelRequiresVerifiedProcess(t *testing.T) {
 	h := newHarness(t)
 	admin := h.admin()
 	hd := newFakeHerdr(t)
@@ -401,12 +403,13 @@ func TestDevinLivePanelKeyRefused(t *testing.T) {
 		p, ok := h.srv.herdrSocks.paneOf(id, "w1:p1")
 		return ok && p.Agent == "devin"
 	})
+	// Devin live panel keys must never bypass full process/session-lock verification.
 	r := admin.do("POST", "/api/sessions/"+id+"/conversation/panel", map[string]any{
-		"pane": "w1:p1", "pid": 100, "start": 200, "session": sidA,
+		"pane": "w1:p1", "pid": 100, "start": 200, "session": "cuddly-dime",
 		"keys": []string{"a"}, "live": true,
 	})
-	mustStatus(t, r, 409, "a key to Devin's live panel")
-	if r.code() != "unsupported" {
+	mustStatus(t, r, 409, "an unverified key to Devin's live panel")
+	if r.code() != "agent_changed" {
 		t.Fatalf("answer: %s", r.Body)
 	}
 	if typed := hd.typed(); len(typed) != 0 {
@@ -607,6 +610,444 @@ func TestAgentArgsDevin(t *testing.T) {
 	}
 	if a := agentArgs("devin", agentStart{}); len(a) != 0 {
 		t.Errorf("new: %q", a)
+	}
+	if a := agentArgs("devin", agentStart{prompt: "fix --flag && echo 'hi'"}); !reflect.DeepEqual(a, []string{"--", "fix --flag && echo 'hi'"}) {
+		t.Errorf("new with prompt: %q", a)
+	}
+	if a := agentArgs("devin", agentStart{resume: "cuddly-dime", prompt: "ignored"}); !reflect.DeepEqual(a, []string{"-r", "cuddly-dime"}) {
+		t.Errorf("resume must not pass prompt: %q", a)
+	}
+	startCmd := agentStartCmd("/run/herdr.sock", "w1:p1", "devin-a", "devin", agentStart{prompt: "say 'hi'"})
+	if !strings.Contains(startCmd, `-- '--' 'say '\''hi'\'''`) {
+		t.Errorf("agentStartCmd did not shell-quote prompt after --: %s", startCmd)
+	}
+	tmuxCmd := agentTmuxCmd("devin-a", "/w", "devin", "", agentStart{prompt: "hello"})
+	if !strings.Contains(tmuxCmd, `--`) || !strings.Contains(tmuxCmd, `hello`) {
+		t.Errorf("agentTmuxCmd missing -- prompt: %s", tmuxCmd)
+	}
+}
+
+func readDevinScreenFixture(t *testing.T, name string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("..", "convo", "testdata", "devin-screens", name))
+	if err != nil {
+		t.Fatalf("read fixture %s: %v", name, err)
+	}
+	return b
+}
+
+func TestDevinQueryCostMetadata(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "sessions.db")
+	dvMake(t, db, dvTurn(), 14, map[string]any{
+		"title":    "Cost check",
+		"metadata": `{"total_acu_cost": 12, "total_credit_cost": 350}`,
+	})
+	p := convo.NewDevin()
+	dvFeed(t, p, dvRun(t, db, "tail", "200"))
+	c := p.Meta().Cost
+	if c == nil || c.ACU == nil || c.Credits == nil || *c.ACU != 12 || *c.Credits != 350 {
+		t.Fatalf("cost = %+v, want acu=12 credits=350", c)
+	}
+
+	// Zero cost and fractional ACU are preserved (not dropped by omitempty).
+	dbZero := filepath.Join(t.TempDir(), "zero.db")
+	dvMake(t, dbZero, dvTurn(), 14, map[string]any{
+		"metadata": `{"total_acu_cost": 0.5, "total_credit_cost": 0}`,
+	})
+	pz := convo.NewDevin()
+	dvFeed(t, pz, dvRun(t, dbZero, "tail", "200"))
+	cz := pz.Meta().Cost
+	if cz == nil || cz.ACU == nil || cz.Credits == nil || *cz.ACU != 0.5 || *cz.Credits != 0 {
+		t.Fatalf("fractional/zero cost = %+v, want acu=0.5 credits=0", cz)
+	}
+
+	// Missing or invalid metadata yields nil Cost without error.
+	dbBad := filepath.Join(t.TempDir(), "bad.db")
+	dvMake(t, dbBad, dvTurn(), 14, map[string]any{"metadata": "not-json"})
+	pb := convo.NewDevin()
+	dvFeed(t, pb, dvRun(t, dbBad, "tail", "200"))
+	if pb.Meta().Cost != nil {
+		t.Fatalf("invalid metadata cost = %+v, want nil", pb.Meta().Cost)
+	}
+}
+
+func TestDevinPreSendChecksAndBoxPipeParity(t *testing.T) {
+	// Idle & interrupted screens are accepted.
+	for _, f := range []string{"01-start.txt", "01-start.ansi", "06-done.txt", "06-done.ansi", "08-after-deny.txt", "11-after-esc-picker.txt", "13-interrupted.txt", "13-interrupted.ansi"} {
+		if err := devinIdleInput(string(readDevinScreenFixture(t, f))); err != nil {
+			t.Errorf("%s: devinIdleInput = %v, want nil", f, err)
+		}
+	}
+	// Draft refused.
+	for _, f := range []string{"02-draft.txt", "02-draft.ansi", "09-slash-model-typed.txt", "09-slash-model-typed.ansi"} {
+		if err := devinIdleInput(string(readDevinScreenFixture(t, f))); !errors.Is(err, errDraft) {
+			t.Errorf("%s: devinIdleInput = %v, want errDraft", f, err)
+		}
+	}
+	// Working refused.
+	for _, f := range []string{"03-working.txt", "03-working.ansi", "05-after-exec.txt", "12-working-long.txt", "12-working-long.ansi", "12b-esc-once.txt", "12b-esc-once.ansi"} {
+		if err := devinIdleInput(string(readDevinScreenFixture(t, f))); !errors.Is(err, errBusyAgent) {
+			t.Errorf("%s: devinIdleInput = %v, want errBusyAgent", f, err)
+		}
+	}
+	// Approval menu refused.
+	for _, f := range []string{"04-approve-exec.txt", "04-approve-exec.ansi", "04b-approve-exec-narrow.txt", "04b-approve-exec-narrow.ansi", "07-approve-edit.txt", "07-approve-edit.ansi", "07b-approve-edit-deny-selected.txt"} {
+		if err := devinIdleInput(string(readDevinScreenFixture(t, f))); !errors.Is(err, errDevinAsks) {
+			t.Errorf("%s: devinIdleInput = %v, want errDevinAsks", f, err)
+		}
+	}
+	// Model picker refused.
+	for _, f := range []string{"10-model-picker.txt", "10b-model-picker-narrow.txt"} {
+		if err := devinIdleInput(string(readDevinScreenFixture(t, f))); !errors.Is(err, errDevinPicker) {
+			t.Errorf("%s: devinIdleInput = %v, want errDevinPicker", f, err)
+		}
+	}
+
+	// Host devinBoxPipe must match convo.DevinBoxDigest on every fixture.
+	entries, err := os.ReadDir(filepath.Join("..", "convo", "testdata", "devin-screens"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		raw := readDevinScreenFixture(t, e.Name())
+		wantDigest, wantOK := convo.DevinBoxDigest(raw)
+		cmd := exec.Command("sh", "-c", devinBoxPipe)
+		cmd.Stdin = strings.NewReader(string(raw))
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("%s: devinBoxPipe failed: %v", e.Name(), err)
+		}
+		gotOK := len(out) > 0
+		if gotOK != wantOK {
+			t.Errorf("%s: devinBoxPipe hasBox=%v, want %v (out=%q)", e.Name(), gotOK, wantOK, out)
+			continue
+		}
+		if wantOK {
+			shaCmd := exec.Command("sh", "-c", "sha256sum")
+			shaCmd.Stdin = strings.NewReader(string(out))
+			shaOut, err := shaCmd.Output()
+			if err != nil {
+				t.Skip("no sha256sum")
+			}
+			gotDigest := strings.Fields(string(shaOut))[0]
+			if gotDigest != wantDigest {
+				t.Errorf("%s: host box digest %s != Go %s", e.Name(), gotDigest, wantDigest)
+			}
+		}
+	}
+}
+
+func TestDevinReplyMatchesScreen(t *testing.T) {
+	execRaw := readDevinScreenFixture(t, "04-approve-exec.txt")
+	_, execDigest, _ := screenOf(execRaw)
+	editAllowRaw := readDevinScreenFixture(t, "07-approve-edit.txt")
+	_, editAllowDigest, _ := screenOf(editAllowRaw)
+	editDenyRaw := readDevinScreenFixture(t, "07b-approve-edit-deny-selected.txt")
+	_, editDenyDigest, _ := screenOf(editDenyRaw)
+
+	// Allow -> Deny is 3x down + enter.
+	if code, msg, ok := devinReplyMatchesScreen(execRaw, execDigest, []string{"down", "down", "down", "enter"}); !ok {
+		t.Fatalf("expected Allow->Deny accepted, got code=%q msg=%q", code, msg)
+	}
+	// Esc cancels.
+	if code, msg, ok := devinReplyMatchesScreen(execRaw, execDigest, []string{"esc"}); !ok {
+		t.Fatalf("expected esc accepted, got code=%q msg=%q", code, msg)
+	}
+	// Deny -> Allow (07b) is 3x up + enter.
+	if code, msg, ok := devinReplyMatchesScreen(editDenyRaw, editDenyDigest, []string{"up", "up", "up", "enter"}); !ok {
+		t.Fatalf("expected Deny->Allow accepted, got code=%q msg=%q", code, msg)
+	}
+	// Menu changed before pressing (cursor moved from Allow to Deny).
+	if code, _, ok := devinReplyMatchesScreen(editDenyRaw, editAllowDigest, []string{"down", "down", "down", "enter"}); ok || code != "screen_changed" {
+		t.Fatalf("cursor moved: got ok=%v code=%q, want screen_changed", ok, code)
+	}
+	// Command changed before pressing (exec -> edit).
+	if code, _, ok := devinReplyMatchesScreen(editAllowRaw, execDigest, []string{"enter"}); ok || code != "screen_changed" {
+		t.Fatalf("command changed: got ok=%v code=%q, want screen_changed", ok, code)
+	}
+	// No longer waiting (screen returned to idle).
+	if code, _, ok := devinReplyMatchesScreen(readDevinScreenFixture(t, "06-done.txt"), execDigest, []string{"enter"}); ok || code != "not_waiting" {
+		t.Fatalf("idle screen: got ok=%v code=%q, want not_waiting", ok, code)
+	}
+	// Invalid key sequence (e.g. 1 up when cursor is already on top option Allow).
+	if code, _, ok := devinReplyMatchesScreen(execRaw, execDigest, []string{"up", "enter"}); ok || code != "screen_changed" {
+		t.Fatalf("invalid key seq: got ok=%v code=%q, want screen_changed", ok, code)
+	}
+}
+
+func TestDevinSessionVerifyRefusesUnreliable(t *testing.T) {
+	s := &Server{herdrSocks: herdrSockets{path: map[string]string{}}}
+	sessHerdr := &term.Session{ID: "s1", Persistence: "herdr"}
+	sessTmux := &term.Session{ID: "s2", Persistence: "tmux"}
+
+	// 1. Missing session lock (daemon mode / zero ID) must be refused.
+	if code, msg, ok := s.devinSessionVerify(sessTmux, &convoProc{agent: "devin", sid: convoNoSession}, "%1"); ok || code != "cannot_verify" || !strings.Contains(msg, "session lock") {
+		t.Fatalf("missing lock: ok=%v code=%q msg=%q", ok, code, msg)
+	}
+	if code, _, ok := s.devinSessionVerify(sessHerdr, &convoProc{agent: "devin", sid: ""}, "w1:p1"); ok || code != "cannot_verify" {
+		t.Fatalf("empty sid: ok=%v code=%q", ok, code)
+	}
+
+	// 2. Herdr session conflicts with lock -> refused.
+	s.herdrSocks.set("s1", "/run/herdr.sock")
+	s.herdrSocks.setSids("s1", &herdr.Snapshot{
+		Panes: []herdr.Pane{{ID: "w1:p1", Agent: "devin", AgentSession: &herdr.AgentSessionInfo{Source: "herdr:devin", Agent: "devin", Value: "other-session"}}},
+	})
+	if code, msg, ok := s.devinSessionVerify(sessHerdr, &convoProc{agent: "devin", sid: "cuddly-dime"}, "w1:p1"); ok || code != "cannot_verify" || !strings.Contains(msg, "conflicts") {
+		t.Fatalf("herdr conflict: ok=%v code=%q msg=%q", ok, code, msg)
+	}
+
+	// 3. Matching lock and herdr (or tmux with lock) -> allowed.
+	s.herdrSocks.setSids("s1", &herdr.Snapshot{
+		Panes: []herdr.Pane{{ID: "w1:p1", Agent: "devin", AgentSession: &herdr.AgentSessionInfo{Source: "herdr:devin", Agent: "devin", Value: "cuddly-dime"}}},
+	})
+	if code, msg, ok := s.devinSessionVerify(sessHerdr, &convoProc{agent: "devin", sid: "cuddly-dime"}, "w1:p1"); !ok {
+		t.Fatalf("matching lock+herdr: code=%q msg=%q", code, msg)
+	}
+	if code, msg, ok := s.devinSessionVerify(sessTmux, &convoProc{agent: "devin", sid: "cuddly-dime"}, "%1"); !ok {
+		t.Fatalf("tmux with lock: code=%q msg=%q", code, msg)
+	}
+}
+
+func TestDevinWaitsCacheAndWaitQuestion(t *testing.T) {
+	// waitQuestion extracts Devin approval summary (not raw option names).
+	wExec := waitQuestion(string(readDevinScreenFixture(t, "04-approve-exec.txt")))
+	if !strings.Contains(wExec.question, "Running command") || !strings.Contains(wExec.question, "echo hello") || len(wExec.menu) != 0 {
+		t.Fatalf("waitQuestion(exec) = %+v", wExec)
+	}
+	wEdit := waitQuestion(string(readDevinScreenFixture(t, "07-approve-edit.txt")))
+	if !strings.Contains(wEdit.question, "Editing ./a.txt") || !strings.Contains(wEdit.question, "hello") {
+		t.Fatalf("waitQuestion(edit) = %+v", wEdit)
+	}
+
+	// Cache TTL and immediate invalidation via devinPressed.
+	now := time.Now()
+	st := &convoState{
+		dvWaitAt:  now.Add(-time.Second),
+		dvWaitFor: "w1:p1\x0010\x0020\x00cuddly-dime",
+		dvWait:    true,
+	}
+	if waits, ok := st.devinWaitKept(st.dvWaitFor, now.Add(-2*time.Second), now); !ok || !waits {
+		t.Fatalf("expected fresh cached wait: waits=%v ok=%v", waits, ok)
+	}
+	if _, ok := st.devinWaitKept(st.dvWaitFor, now.Add(-500*time.Millisecond), now); ok {
+		t.Fatal("expected cache invalidated after press")
+	}
+	if _, ok := st.devinWaitKept(st.dvWaitFor, time.Time{}, now.Add(convoTitleTTL)); ok {
+		t.Fatal("expected cache expired after TTL")
+	}
+
+	// notifyDevinWait routes into waitAlerts via onHerdrTransition (not duplicating
+	// when herdr already reported StatusBlocked).
+	h := newHarness(t)
+	sess := &term.Session{ID: "sess12345678", OwnerID: 1, HostName: "devbox", Persistence: "herdr"}
+	h.srv.herdrSocks.set(sess.ID, "/run/herdr.sock")
+	h.srv.herdrSocks.setSids(sess.ID, &herdr.Snapshot{
+		Panes: []herdr.Pane{{ID: "w1:p1", Agent: "devin", AgentStatus: herdr.StatusWorking}},
+	})
+	stNotify := &convoState{bind: &convoBind{Pane: "w1:p1", PID: 10, Start: 20, Session: "cuddly-dime", Agent: "devin"}}
+	app := convo.ParseDevinScreen(string(readDevinScreenFixture(t, "04-approve-exec.txt"))).Approval
+	tag := waitTagPrefix(sess.ID) + "w1-p1"
+	if h.srv.notifier != nil {
+		h.srv.notifyDevinWait(sess, stNotify, app, false, true)
+		if !h.srv.waitAlerts.current(tag, 1) {
+			t.Fatalf("expected waitAlerts.begin(%s) to be registered", tag)
+		}
+		h.srv.notifyDevinWait(sess, stNotify, nil, true, false)
+		if h.srv.waitAlerts.current(tag, 1) {
+			t.Fatalf("expected waitAlerts.end(%s) when wait cleared", tag)
+		}
+	}
+}
+
+func TestDevinConvoGatedScriptLockAndGates(t *testing.T) {
+	if _, err := os.Stat("/proc/self/stat"); err != nil {
+		t.Skip("no /proc")
+	}
+	if _, err := exec.LookPath("sha256sum"); err != nil {
+		t.Skip("no sha256sum")
+	}
+	home := t.TempDir()
+	data := filepath.Join(home, ".local", "share", "devin", "cli")
+	if err := os.MkdirAll(filepath.Join(data, "session_locks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(data, "sessions.db"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(t.TempDir(), "main.go")
+	if err := os.WriteFile(src, []byte(dvFakeMain), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	devinBin := filepath.Join(binDir, "devin")
+	if out, err := exec.Command("go", "build", "-o", devinBin, src).CombinedOutput(); err != nil {
+		t.Skipf("no fake devin built: %v %s", err, out)
+	}
+	// Fake herdr CLI that returns the screen stored in SCREEN_FILE and logs send calls.
+	screenFile := filepath.Join(t.TempDir(), "screen.txt")
+	logFile := filepath.Join(t.TempDir(), "herdr.log")
+	fakeHerdrSh := `#!/bin/sh
+if [ "$1" = pane ] && [ "$2" = read ]; then
+  cat "$SCREEN_FILE"
+  exit 0
+fi
+printf '%s\n' "$*" >> "$HERDR_LOG"
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(binDir, "herdr"), []byte(fakeHerdrSh), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start fake interactive devin inside a PTY so it is the foreground process
+	// group on a real controlling terminal (pgrp == tpgid), just as under herdr/tmux.
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("no python3")
+	}
+	ptySpawnPy := `import os, pty, sys, time
+pid_file = sys.argv[1]
+bin_path = sys.argv[2]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(bin_path, [bin_path])
+with open(pid_file, 'w') as f:
+    f.write(str(pid))
+try:
+    os.waitpid(pid, 0)
+except OSError:
+    pass
+`
+	startDevin := func(session, pane string) (int64, int64) {
+		pidFile := filepath.Join(t.TempDir(), "devin.pid")
+		c := exec.Command("python3", "-c", ptySpawnPy, pidFile, devinBin)
+		c.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin", "DV_SESSION=" + session, "HERDR_PANE_ID=" + pane, "HERDR_SOCKET_PATH=/s"}
+		c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := c.Start(); err != nil {
+			t.Fatal(err)
+		}
+		var pid int
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if b, err := os.ReadFile(pidFile); err == nil && len(b) > 0 {
+				if n, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && n > 0 {
+					pid = n
+					break
+				}
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("devin pid not written in time")
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Cleanup(func() {
+			syscall.Kill(-pid, syscall.SIGKILL)
+			syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
+			c.Wait()
+		})
+		if session != "" {
+			for {
+				if _, err := os.Stat(filepath.Join(data, "session_locks", session+".lock")); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("lock not created in time")
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			time.Sleep(100 * time.Millisecond)
+		} else {
+			time.Sleep(150 * time.Millisecond)
+		}
+		statBytes, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := string(statBytes)
+		rest := s[strings.LastIndex(s, ") ")+2:]
+		fields := strings.Fields(rest)
+		stVal, err := strconv.ParseInt(fields[19], 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return int64(pid), stVal
+	}
+
+	pid, start := startDevin("cuddly-dime", "w1:p1")
+	pidNoLock, startNoLock := startDevin("", "w1:p2")
+	runFor := func(pID, pStart int64, pane, gate, text string, keys []string, sid string) (int, string) {
+		_ = os.WriteFile(logFile, nil, 0o644)
+		cmd := convoGatedCommand(gate, "herdr", "", pane, "/s", pID, pStart, sid, len(text), keys, 0)
+		c := exec.Command("sh", "-c", cmd)
+		c.Env = []string{
+			"HOME=" + home,
+			"PATH=" + binDir + ":/usr/bin:/bin",
+			"SCREEN_FILE=" + screenFile,
+			"HERDR_LOG=" + logFile,
+		}
+		c.Stdin = strings.NewReader(text)
+		err := c.Run()
+		code := 0
+		if err != nil {
+			var ee *exec.ExitError
+			if errors.As(err, &ee) {
+				code = ee.ExitCode()
+			} else {
+				t.Fatal(err)
+			}
+		}
+		logged, _ := os.ReadFile(logFile)
+		return code, string(logged)
+	}
+	run := func(gate string, text string, keys []string, sid string) (int, string) {
+		return runFor(pid, start, "w1:p1", gate, text, keys, sid)
+	}
+
+	idleRaw := readDevinScreenFixture(t, "01-start.txt")
+	draftRaw := readDevinScreenFixture(t, "02-draft.txt")
+	approveRaw := readDevinScreenFixture(t, "04-approve-exec.txt")
+	editRaw := readDevinScreenFixture(t, "07-approve-edit.txt")
+	boxDig, ok := convo.DevinBoxDigest(idleRaw)
+	if !ok {
+		t.Fatal("expected box digest on 01-start")
+	}
+	_, approveDig, _ := screenOf(approveRaw)
+
+	// 1. dfree:<boxDig> on idle screen succeeds and sends bracketed paste + enter.
+	_ = os.WriteFile(screenFile, idleRaw, 0o644)
+	if code, logged := run("dfree:"+boxDig, "hello", nil, "cuddly-dime"); code != 0 || !strings.Contains(logged, "send-text") || !strings.Contains(logged, "send-keys w1:p1 enter") {
+		t.Fatalf("dfree idle: code=%d log=%q", code, logged)
+	}
+	// 2. dfree:<boxDig> on draft screen refuses with exit 17 and types nothing.
+	_ = os.WriteFile(screenFile, draftRaw, 0o644)
+	if code, logged := run("dfree:"+boxDig, "hello", nil, "cuddly-dime"); code != 17 || logged != "" {
+		t.Fatalf("dfree draft: code=%d log=%q, want exit 17", code, logged)
+	}
+	// 3. dfree:<boxDig> on approval screen refuses with exit 9 and types nothing.
+	_ = os.WriteFile(screenFile, approveRaw, 0o644)
+	if code, logged := run("dfree:"+boxDig, "hello", nil, "cuddly-dime"); code != 9 || logged != "" {
+		t.Fatalf("dfree approval: code=%d log=%q, want exit 9", code, logged)
+	}
+	// 4. dreply:<approveDig> on matching approval screen sends 3x down + enter.
+	if code, logged := run("dreply:"+approveDig, "", []string{"down", "down", "down", "enter"}, "cuddly-dime"); code != 0 || strings.Count(logged, "send-keys w1:p1 down") != 3 || !strings.Contains(logged, "send-keys w1:p1 enter") {
+		t.Fatalf("dreply matching: code=%d log=%q", code, logged)
+	}
+	// 5. dreply:<approveDig> when menu changed to edit approval refuses with exit 10.
+	_ = os.WriteFile(screenFile, editRaw, 0o644)
+	if code, logged := run("dreply:"+approveDig, "", []string{"down", "down", "down", "enter"}, "cuddly-dime"); code != 10 || logged != "" {
+		t.Fatalf("dreply changed: code=%d log=%q, want exit 10", code, logged)
+	}
+	// 6. Wrong session lock refuses with exit 3.
+	_ = os.WriteFile(screenFile, idleRaw, 0o644)
+	if code, logged := run("dfree:"+boxDig, "hello", nil, "wrong-session"); code != 3 || logged != "" {
+		t.Fatalf("wrong lock: code=%d log=%q, want exit 3", code, logged)
+	}
+	// 7. Missing session lock (e.g. daemon mode / no lock held) refuses with exit 3.
+	if code, logged := runFor(pidNoLock, startNoLock, "w1:p2", "dfree:"+boxDig, "hello", nil, "cuddly-dime"); code != 3 || logged != "" {
+		t.Fatalf("missing lock: code=%d log=%q, want exit 3", code, logged)
+	}
+	// 8. Double-Esc interrupt sends esc twice (with pause between).
+	if code, logged := run("", "", []string{"esc", "pause", "esc"}, "cuddly-dime"); code != 0 || strings.Count(logged, "send-keys w1:p1 esc") != 2 {
+		t.Fatalf("double-esc interrupt: code=%d log=%q", code, logged)
 	}
 }
 

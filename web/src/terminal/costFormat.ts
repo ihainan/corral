@@ -1,5 +1,21 @@
 // Pure formatting helpers for the session context & estimated usage popover.
 
+export function formatCostAmount(n: number, lang?: string): string {
+  if (!Number.isFinite(n) || n < 0) return '0'
+  if (Number.isInteger(n)) return n.toLocaleString(lang)
+  return n.toLocaleString(lang, { maximumFractionDigits: 2 })
+}
+
+export function formatDevinCostParts(
+  cost: { acu?: number; credits?: number },
+  lang?: string,
+): { acu?: string; credits?: string; summary: string } {
+  const acu = cost.acu !== undefined ? `${formatCostAmount(cost.acu, lang)} ACU` : undefined
+  const credits = cost.credits !== undefined ? `${formatCostAmount(cost.credits, lang)} credits` : undefined
+  const summary = [acu, credits].filter(Boolean).join(' · ')
+  return { acu, credits, summary }
+}
+
 export function baseModelLabel(id: string, formatName: (s: string) => string): string {
   const m = /claude-[a-z]+-\d+(?:-\d+)*(?:\[1m\])?/i.exec(id)
   return formatName(m ? m[0] : id.slice(id.lastIndexOf('/') + 1))

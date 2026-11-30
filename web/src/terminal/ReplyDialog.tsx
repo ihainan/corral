@@ -6,7 +6,7 @@ import { isCorraldUnknownResult } from '../corraldLogic'
 import { t } from '../i18n'
 import { Dialog, isCoarse, LoadError, useToast } from '../components/ui'
 import { getReplyDraft, keepReplyDraft } from './drafts'
-import { asksQuestion, choices, codexAsk, codexOptions, codexQuestionKey, dashedRule, promptBlock, question } from './menu'
+import { asksQuestion, choices, codexAsk, codexOptions, codexQuestionKey, dashedRule, devinAsk, promptBlock, question } from './menu'
 import { agentName, choiceText, lasting, questionText } from './askText'
 import { askLead, readAskScreen, reviewAsDrawn } from './askScreen'
 import { PanelWindow } from './PanelWindow'
@@ -255,7 +255,8 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
   const whole = !!screen && !promptBlock(screen.text) && !folds(screen)
   const shown = screen ? (whole ? screen.text : screen.text.split('\n').slice(-shownLines).join('\n')) : ''
   const title = agent.agent || t('reply.terminal')
-  const q = screen ? question(screen.text) : ''
+  const dv = screen && agent.agent === 'devin' ? devinAsk(screen.text) : null
+  const q = dv ? dv.title : screen ? question(screen.text) : ''
   // (Only a question of Claude Code's is all its choices: anything else, what
   // it asks to be allowed shows first, as read, else the screen.)
   const block = screen ? promptBlock(screen.text) : null
@@ -307,7 +308,8 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
           {opts.length > 0 && q && <p className="reply-q">{block && /^Bash command$/i.test(block.head) && /^Do you want to proceed\?$/i.test(q) ? t('convo.askRun') : questionText(q)}</p>}
           {/* (What a permission asks to be allowed, before its choices.) */}
           {opts.length > 0 && block && <Asked lines={block.lines} head={block.head} reason={block.reason} />}
-          {(opts.length === 0 || screenOpen || (!block && !questionOnly)) && (
+          {opts.length > 0 && dv && dv.lines.length > 0 && <Asked lines={dv.lines} head={dv.kind === 'exec' ? 'Bash command' : undefined} />}
+          {(opts.length === 0 || screenOpen || (!block && !dv && !questionOnly)) && (
             <div className="reply-screen-wrap">
               <pre className="reply-screen" ref={pre} tabIndex={0} aria-label={t('reply.screen')} aria-busy={reading}>
                 {screen ? shown ? <ScreenText lines={shown.split('\n')} /> : t('reply.blank') : t('common.loading')}
@@ -327,14 +329,19 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
               {opts.map((o) => {
                 const c = choiceText(o.label)
                 const lasts = lasting(o.label)
+                const danger = lasts === 'danger'
                 return (
-                  <button key={o.key} type="button" className={'reply-choice' + (confirm.asked === o.key ? ' is-confirm' : '')} disabled={!screen || busy} onClick={() => (cxWords ? codexOwn(Number(o.key), cxWords) : confirm.choose(o.key))}>
+                  <button key={o.key} type="button" className={'reply-choice' + (danger ? ' is-danger' : '') + (confirm.asked === o.key ? ' is-confirm' : '')} disabled={!screen || busy} onClick={() => (cxWords ? codexOwn(Number(o.key), cxWords) : confirm.choose(o.key))}>
                     <span className="reply-key" aria-hidden="true">{o.key}</span>
                     {/* (Its words as Claude Code wrote them, where shown in Chinese: on a pointer's rest.) */}
                     <span className="reply-what" title={c.original || undefined}>
                       <span className="reply-label">{c.text}</span>
                       {o.desc && <span className="reply-desc">{o.desc}</span>}
-                      {lasts && <span className="reply-desc is-lasting">{t(confirm.asked === o.key ? 'convo.askConfirm' : lasts === 'rule' ? 'convo.askRule' : 'convo.askMode')}</span>}
+                      {lasts && (
+                        <span className={'reply-desc ' + (danger ? 'is-danger' : 'is-lasting')}>
+                          {t(confirm.asked === o.key ? (danger ? 'convo.askDangerConfirm' : 'convo.askConfirm') : danger ? 'convo.askDanger' : lasts === 'rule' ? 'convo.askRule' : 'convo.askMode')}
+                        </span>
+                      )}
                     </span>
                   </button>
                 )
@@ -777,6 +784,8 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
   const block = screen ? promptBlock(screen.text) : null
   // (Codex's: its approval's words, or its question, as its screen draws them.)
   const cx = screen && target.agent === 'codex' ? codexAsk(screen.text) : null
+  // (Devin's: its exec/edit approval menu and command/diff, parsed from screen.)
+  const dv = screen && target.agent === 'devin' ? devinAsk(screen.text) : null
   const waiting = t('convo.waiting', { agent: agentName(target.agent) })
   // (What is asked not told apart on the screen, the screen itself shows; a
   // question of Claude Code's is all its choices.)
@@ -784,8 +793,8 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
   // screen — what the log says it asks: its command or file, where the
   // screen does show that very one (its end found there). 11-05: a long
   // heredoc showed as a stretch of code from its middle, no telling what.)
-  const logged = !!screen && !block && !cx && !folds(screen) && opts.length > 0 ? fromLog(pending, screen.text) : null
-  const needScreen = !!screen && !block && !cx && !folds(screen) && !logged
+  const logged = !!screen && !block && !cx && !dv && !folds(screen) && opts.length > 0 ? fromLog(pending, screen.text) : null
+  const needScreen = !!screen && !block && !cx && !dv && !folds(screen) && !logged
   // (Not told apart, the whole screen, before the choices; else behind its button.)
   const screenLines = screen ? screen.text.split('\n') : []
   const linesShown = needScreen ? screenLines : screenLines.slice(-shownLines)
@@ -902,7 +911,7 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
       </div>
     )
   }
-  const q = cx ? cx.question : screen ? question(screen.text) : ''
+  const q = cx ? cx.question : dv ? dv.title : screen ? question(screen.text) : ''
   const shownQ = (block && /^Bash command$/i.test(block.head)) || logged?.kind === 'run' ? (/^Do you want to proceed\?$/i.test(q) || logged ? t('convo.askRun') : questionText(q)) : logged?.kind === 'edit' ? t('convo.askEdit') : questionText(q)
   // (A question of Codex's: each choice's label and description apart.)
   // (A Codex question: its "None of the above", which takes the person's
@@ -933,6 +942,7 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
         </div>
       )}
       {cx && cx.kind !== 'question' && cx.lines.length > 0 && <Asked lines={cx.lines} />}
+      {dv && dv.lines.length > 0 && <Asked lines={dv.lines} head={dv.kind === 'exec' ? 'Bash command' : undefined} />}
       {/* (Not where its choices were read, as an arrow list's rows: the screen is there for what the question is about, not as a warning — 11-15.) */}
       {((needScreen && !(opts.length > 0 && opts.every((o) => o.keys))) || !!screen?.cut) && !failed && <p className="convo-ask-unread">{t(screen?.cut ? 'reply.cut' : 'convo.askUnread')}</p>}
       {!failed && hookHint}
@@ -951,14 +961,19 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
               {shownOpts.map((o) => {
                 const c = choiceText(o.label)
                 const lasts = lasting(o.label)
+                const danger = lasts === 'danger'
                 return (
-                  <button key={o.key} type="button" className={'convo-ask-opt' + (confirm.asked === o.key ? ' is-confirm' : '')} disabled={!screen || busy} onClick={() => (cxWords ? codexOwn(Number(o.key), cxWords) : confirm.choose(o.key))}>
+                  <button key={o.key} type="button" className={'convo-ask-opt' + (danger ? ' is-danger' : '') + (confirm.asked === o.key ? ' is-confirm' : '')} disabled={!screen || busy} onClick={() => (cxWords ? codexOwn(Number(o.key), cxWords) : confirm.choose(o.key))}>
                     <span className="convo-ask-key is-num" aria-hidden="true">{o.key}</span>
                     {/* (Its words as Claude Code wrote them, where shown in Chinese: on a pointer's rest.) */}
                     <span className="convo-ask-what" title={c.original || undefined}>
                       <span className="convo-ask-label">{c.text}</span>
                       {o.desc && <span className="convo-ask-desc">{o.desc}</span>}
-                      {lasts && <span className="convo-ask-desc is-lasting">{t(confirm.asked === o.key ? 'convo.askConfirm' : lasts === 'rule' ? 'convo.askRule' : 'convo.askMode')}</span>}
+                      {lasts && (
+                        <span className={'convo-ask-desc ' + (danger ? 'is-danger' : 'is-lasting')}>
+                          {t(confirm.asked === o.key ? (danger ? 'convo.askDangerConfirm' : 'convo.askConfirm') : danger ? 'convo.askDanger' : lasts === 'rule' ? 'convo.askRule' : 'convo.askMode')}
+                        </span>
+                      )}
                     </span>
                   </button>
                 )
@@ -979,6 +994,7 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
               </>
             )
           })()}
+          {!dv && (
           <form
             className="convo-ask-text"
             onSubmit={
@@ -1011,6 +1027,7 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
               </button>
             )}
           </form>
+          )}
           {cxq && cxWords && <p className="convo-ask-hint">{t(cxOther ? 'convo.askCodexOwn' : 'convo.askCodexNoteHint')}</p>}
           {/* (The keys, on a line of their own: words, not to be taken for buttons. Only
               once the card is in hand do they answer it: said so till then.) */}

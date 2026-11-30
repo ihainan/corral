@@ -245,7 +245,7 @@ export function NewAgentDialog({
     const branch = isHerdrSess ? worktreeBranch.trim() : ''
     moreParts.push(branch ? t('newAgent.summaryWorktreeBranch', { branch }) : t('newAgent.summaryWorktree'))
   }
-  if (first.trim() && kind !== 'devin') moreParts.push(t('newAgent.summaryFirst'))
+  if (first.trim()) moreParts.push(t('newAgent.summaryFirst'))
   const moreSummary = moreParts.join(' · ')
 
   if (!herdrs.length) {
@@ -290,12 +290,14 @@ export function NewAgentDialog({
         worktree: !useResume && inWorktree,
         ...(!useResume && inWorktree && isHerdrSess && worktreeBranch.trim() ? { worktree_branch: worktreeBranch.trim() } : {}),
         ...(parent ? { parent_pane: parent.pane, placement } : {}),
+        ...(useKind === 'devin' && !useResume && first.trim() ? { prompt: first.trim() } : {}),
       }
       const r = await api<{ pane?: string; tmux?: string }>('POST', `/api/sessions/${sess.id}/agents`, { ...body, key: keyOf(sess.id + '\n' + JSON.stringify(body)) }, { timeoutMs: 90000 })
       keepDir(useDir)
       local.set(KIND, useKind)
       if (parent) local.set(SUB_PLACEMENT, placement)
-      // (Devin's chat page only reads: what to say first is said in its terminal.)
+      // (Devin receives its initial prompt via startup args `devin -- <prompt>`,
+      // not via composer draft/keypresses.)
       const said = useKind === 'devin' ? '' : !useResume || useFork ? first.trim() : ''
       if (r.tmux) {
         let opened: SessionInfo
@@ -406,8 +408,7 @@ export function NewAgentDialog({
         )}
       </div>
     ) : null
-  // (Devin's chat page only reads: no first message to give it.)
-  const firstField = kind === 'devin' ? null : (
+  const firstField = (
     <label className="field">
       <span>{t('newAgent.first')}</span>
       <textarea className="input" rows={3} value={first} placeholder={t('newAgent.firstHint')} onChange={(e) => setFirst(e.target.value)} />

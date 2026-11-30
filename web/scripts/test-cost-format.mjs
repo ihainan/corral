@@ -8,7 +8,7 @@ const src = readFileSync(srcPath, 'utf8')
 const { outputText } = ts.transpileModule(src, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 })
-const { disambiguateCostModels } = await import(
+const { disambiguateCostModels, formatDevinCostParts } = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
 )
 
@@ -43,5 +43,22 @@ assert.deepEqual(
   disambiguateCostModels(['devin/claude-opus-5-5', 'claude-sonnet-5'], fmtName, fmtTag),
   ['Opus 5.5', 'Sonnet 5'],
 )
+
+// 5. Devin ACU & credits formatting preserves clear units (ACU, credits).
+assert.deepEqual(formatDevinCostParts({ acu: 12, credits: 350 }, 'en-US'), {
+  acu: '12 ACU',
+  credits: '350 credits',
+  summary: '12 ACU · 350 credits',
+})
+assert.deepEqual(formatDevinCostParts({ acu: 0.25, credits: 0 }, 'en-US'), {
+  acu: '0.25 ACU',
+  credits: '0 credits',
+  summary: '0.25 ACU · 0 credits',
+})
+assert.deepEqual(formatDevinCostParts({ credits: 1200 }, 'en-US'), {
+  acu: undefined,
+  credits: '1,200 credits',
+  summary: '1,200 credits',
+})
 
 console.log('cost format tests: ok')

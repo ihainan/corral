@@ -44,6 +44,8 @@ func herdrAgentKind(agent string, agyPane bool) string {
 		return "codex"
 	case isOpenCodeAgent(agent):
 		return "opencode"
+	case isDevinAgent(agent):
+		return "devin"
 	default:
 		return "claude"
 	}
@@ -188,6 +190,25 @@ func inspectScreenBlocker(agent, ansiScreen string, waiting bool) screenBlocker 
 			return screenBlocker{Code: "draft"}
 		case errors.Is(err, errOcAsks):
 			return screenBlocker{Code: "agent_waiting"}
+		default:
+			return screenBlocker{Code: "no_input"}
+		}
+
+	case "devin":
+		switch err := devinIdleInput(norm); {
+		case err == nil:
+			if waiting {
+				return screenBlocker{Code: "agent_waiting"}
+			}
+			return screenBlocker{}
+		case errors.Is(err, errDraft):
+			return screenBlocker{Code: "draft"}
+		case errors.Is(err, errDevinAsks):
+			return screenBlocker{Code: "agent_waiting"}
+		case errors.Is(err, errDevinPicker):
+			return screenBlocker{Code: "picker"}
+		case errors.Is(err, errBusyAgent):
+			return screenBlocker{}
 		default:
 			return screenBlocker{Code: "no_input"}
 		}

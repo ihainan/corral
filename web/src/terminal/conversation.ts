@@ -257,6 +257,8 @@ export interface ConvoQuota {
 // totals; usd its own estimate at list prices).
 export interface ConvoCost {
   usd: number
+  acu?: number // Devin CLI: total_acu_cost
+  credits?: number // Devin CLI: total_credit_cost
   unknown?: boolean // some model's price not known: usd short of it
   added?: number
   removed?: number

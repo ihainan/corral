@@ -51,6 +51,7 @@ func gatedCapName(gate string) string {
 		strings.HasPrefix(gate, "creply:"),
 		strings.HasPrefix(gate, "preply:"),
 		strings.HasPrefix(gate, "areply:"),
+		strings.HasPrefix(gate, "dreply:"),
 		strings.HasPrefix(gate, "card:"):
 		return "pane.answer"
 	default:

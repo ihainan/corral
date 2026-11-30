@@ -1,0 +1,117 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import ts from 'typescript'
+
+function loadTS(relPath, replacements = []) {
+  let src = readFileSync(fileURLToPath(new URL(relPath, import.meta.url)), 'utf8')
+  for (const [pattern, rep] of replacements) src = src.replace(pattern, rep)
+  const { outputText } = ts.transpileModule(src, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  })
+  return import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
+}
+
+const { choices, devinAsk } = await loadTS('../src/terminal/menu.ts')
+const { lasting, choiceText, questionText } = await loadTS('../src/terminal/askText.ts', [
+  [/import \{ getLang, t \} from '\.\.\/i18n'/, `const getLang = () => globalThis.__testLang ?? 'zh-CN'; const t = (k) => k;`],
+])
+const { reconcileAgentStatus } = await loadTS('../src/terminal/sideState.ts')
+
+function fixture(name) {
+  return readFileSync(
+    fileURLToPath(new URL(`../../internal/convo/testdata/devin-screens/${name}`, import.meta.url)),
+    'utf8',
+  )
+}
+
+// 1. Devin is no longer read-only in AgentsChat.tsx & newAgent.tsx passes initial prompt.
+const chatSrc = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx', import.meta.url)), 'utf8')
+assert.equal(chatSrc.includes('convo.devinReadOnly'), false, 'Devin must no longer be marked read-only in AgentsChat.tsx')
+assert.equal(/canPress\s*=.*!devin/.test(chatSrc), false, 'canPress must not exclude Devin')
+assert.match(chatSrc, /convo\.bind\.agent === 'devin'/, 'viaConvo / live fallback must include Devin')
+
+const newAgentSrc = readFileSync(fileURLToPath(new URL('../src/terminal/newAgent.tsx', import.meta.url)), 'utf8')
+assert.equal(/firstField\s*=\s*kind === 'devin'\s*\?\s*null/.test(newAgentSrc), false, 'first message field must be available for Devin')
+assert.match(newAgentSrc, /useKind === 'devin' && !useResume && first\.trim\(\) \? \{ prompt: first\.trim\(\) \}/, 'new Devin must pass initial prompt via startup arg body.prompt')
+
+// 2. Sidebar & conversation status reconciliation upgrades Devin waiting -> blocked ("等你").
+const rec = reconcileAgentStatus({
+  herdrStatus: 'working',
+  herdrRawStatus: 'working',
+  convoLive: true,
+  convoAgent: 'devin',
+  convoStatus: 'waiting',
+  convoWaitingFor: 'permission prompt',
+})
+assert.equal(rec.sideStatus, 'blocked', 'Devin approval wait must surface as blocked in sidebar/mobile list')
+assert.equal(rec.viewStatus, 'blocked', 'Devin approval wait must surface as blocked in conversation view')
+
+// 3. Devin approval menu parsing (wide & narrow exec, edit, cursor on Deny).
+for (const name of ['04-approve-exec.txt', '04b-approve-exec-narrow.txt']) {
+  const ask = devinAsk(fixture(name))
+  assert.ok(ask, `${name} should parse as DevinAsk`)
+  assert.equal(ask.kind, 'exec')
+  assert.equal(ask.title, 'Running command')
+  assert.equal(ask.selected, 0)
+  assert.equal(ask.canEdit, true)
+  assert.deepEqual(
+    ask.options.map((o) => o.label),
+    ['Allow', 'Accept edits mode', 'Bypass mode', 'Deny'],
+  )
+  assert.equal(ask.options[0].desc, 'Write(~/projects/demo)')
+  assert.deepEqual(ask.options[0].keys, ['enter'])
+  assert.deepEqual(ask.options[1].keys, ['down', 'enter'])
+  assert.deepEqual(ask.options[2].keys, ['down', 'down', 'enter'])
+  assert.deepEqual(ask.options[3].keys, ['down', 'down', 'down', 'enter'])
+  assert.deepEqual(choices(fixture(name), 'devin'), ask.options)
+}
+
+const editAllow = devinAsk(fixture('07-approve-edit.txt'))
+assert.ok(editAllow)
+assert.equal(editAllow.kind, 'edit')
+assert.equal(editAllow.title, 'Editing ./a.txt')
+assert.equal(editAllow.lines.length, 2)
+assert.match(editAllow.lines[0], /1 -\s+hello/)
+assert.match(editAllow.lines[1], /1 \+\s+world/)
+assert.equal(editAllow.selected, 0)
+
+const editDeny = devinAsk(fixture('07b-approve-edit-deny-selected.txt'))
+assert.ok(editDeny)
+assert.equal(editDeny.selected, 3)
+assert.deepEqual(editDeny.options[0].keys, ['up', 'up', 'up', 'enter'])
+assert.deepEqual(editDeny.options[2].keys, ['up', 'enter'])
+assert.deepEqual(editDeny.options[3].keys, ['enter'])
+
+// Model picker and non-approval screens must never parse as approval menus.
+for (const name of ['01-start.txt', '02-draft.txt', '03-working.txt', '06-done.txt', '10-model-picker.txt', '10b-model-picker-narrow.txt', '13-interrupted.txt']) {
+  assert.equal(devinAsk(fixture(name)), null, `${name} must not parse as approval menu`)
+}
+
+// 4. Bypass mode high-risk classification & double confirmation.
+assert.equal(lasting('Bypass mode'), 'danger', 'Bypass mode must be classified as high-risk danger')
+assert.equal(lasting('Accept edits mode'), 'mode', 'Accept edits mode must require lasting mode confirmation')
+assert.equal(lasting('Allow'), undefined)
+assert.equal(lasting('Deny'), undefined)
+
+globalThis.__testLang = 'zh-CN'
+assert.match(choiceText('Bypass mode').text, /Bypass/)
+assert.equal(questionText('Running command'), '要运行这条命令吗？')
+assert.equal(questionText('Editing ./a.txt'), '要修改 ./a.txt 吗？')
+
+const replySrc = readFileSync(fileURLToPath(new URL('../src/terminal/ReplyDialog.tsx', import.meta.url)), 'utf8')
+assert.match(replySrc, /const danger = lasts === 'danger'/, 'ReplyDialog must flag danger options')
+assert.match(replySrc, /is-danger/, 'ReplyDialog must apply red is-danger class for Bypass mode')
+assert.match(replySrc, /convo\.askDangerConfirm/, 'ReplyDialog must show double-confirm prompt for Bypass mode')
+assert.match(replySrc, /if \(o && lasting\(o\.label\) && !\(asked\?\.key === key && asked\.digest === digest\)\) return setAsked/, 'useConfirm must require second tap for lasting/danger choices')
+
+// 5. Mobile width (390px) overflow safety & >= 44x44 touch targets on approval card.
+const termCSS = readFileSync(fileURLToPath(new URL('../src/styles/terminal.css', import.meta.url)), 'utf8')
+assert.match(termCSS, /\.convo-ask\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*100%;/, '.convo-ask must constrain width to prevent horizontal overflow on 390px mobile')
+assert.match(termCSS, /\.convo-ask-opt\s*\{[^}]*width:\s*100%;[^}]*min-height:\s*44px;/, '.convo-ask-opt must have >= 44px touch target height and full width')
+assert.match(termCSS, /\.convo-ask-block\s*\{[^}]*max-height:[^;]+;[^}]*white-space:\s*pre-wrap;[^}]*overflow-wrap:\s*anywhere;[^}]*overflow:\s*auto;/, '.convo-ask-block must wrap and scroll internally without page overflow')
+assert.match(termCSS, /\.convo-ask-opt\.is-danger\s+\.convo-ask-label\s*\{\s*color:\s*var\(--term-danger-text\);/, 'Bypass mode option label must be highlighted in red (--term-danger-text)')
+assert.match(termCSS, /\.convo-ask-opt\.is-danger\.is-confirm\s*\{[^}]*var\(--term-danger-text\)/, 'Bypass mode double-confirmation must highlight in red')
+assert.match(termCSS, /@media \(pointer: coarse\)\s*\{\s*\.term-root \.convo-ask-act\s*\{\s*height:\s*44px;/, 'Secondary card buttons must be 44px tall on touch screens')
+
+console.log('devin chat & approval tests: ok')

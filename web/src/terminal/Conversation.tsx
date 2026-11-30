@@ -55,7 +55,7 @@ import { parseApiError, type ParsedApiError } from './apiError'
 import { pickQuotaPlan, quotaPlanLabel, quotaTitleText } from './quotaPlan'
 import { canMarkModelAsCurrent, modelChipView, shouldShowRuns } from './modelChipPolicy'
 import { initialPickerHighlight, nextPickerHighlight } from './pickerNav'
-import { disambiguateCostModels } from './costFormat'
+import { disambiguateCostModels, formatDevinCostParts } from './costFormat'
 import { formatPeerPlain, peerClickHow, resolvePeerSender, type ConvoPeerInfo, type PeerPickHow } from './peerSender'
 import { resolveSubPeers } from './sideState'
 
@@ -4148,12 +4148,15 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
       )}
     </>
   )
+  const devinCost = meta.cost && (meta.cost.acu !== undefined || meta.cost.credits !== undefined) ? formatDevinCostParts(meta.cost, getLang()) : null
+  const showCtxBtn = used > 0 || !!devinCost
   const ctxPop = open === 'ctx' && (
         <div className={'convo-runs-pop is-portal' + (sheet ? ' is-sheet' : '')} role="dialog" aria-label={t('convo.ctxTitle')}>
           {/* Blocks of one look each (11-14: three kinds of heading, a count
               said twice, a long note under every bar): this session — how
               full, of what window, the model, its last answer — then the
               account's quota, then the usage. */}
+          {used > 0 && (
           <section className="convo-pop-sec">
             <h3 className="convo-pop-head">{t('convo.ctxHead')}</h3>
             {windows.length === 1 ? (
@@ -4259,6 +4262,7 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
             )}
             {meta.answer && <AnswerPart answer={meta.answer} />}
           </section>
+          )}
           <QuotaSection quota={quota} where={where} />
           {/* (No cost read yet: nothing said — a line saying "no usage" under the context's count read as if that count were none.) */}
           {meta.cost && <CostPart cost={meta.cost} />}
@@ -4364,10 +4368,24 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
           {t('convo.via', { host: where })}
         </span>
       )}
-      {used > 0 && (
-        <button ref={ctxBtn} type="button" className="convo-runs-item convo-runs-ctx" aria-expanded={open === 'ctx'} aria-label={t('convo.ctxLabel', { n: tokens(used) })} title={t('convo.ctxLabel', { n: tokens(used) })} onClick={() => setOpen(open === 'ctx' ? false : 'ctx')}>
-          <Gauge part={full} tick={tick} />
-          {tokens(used)}
+      {showCtxBtn && (
+        <button
+          ref={ctxBtn}
+          type="button"
+          className="convo-runs-item convo-runs-ctx"
+          aria-expanded={open === 'ctx'}
+          aria-label={used > 0 ? t('convo.ctxLabel', { n: tokens(used) }) : devinCost!.summary}
+          title={used > 0 ? t('convo.ctxLabel', { n: tokens(used) }) : devinCost!.summary}
+          onClick={() => setOpen(open === 'ctx' ? false : 'ctx')}
+        >
+          {used > 0 ? (
+            <>
+              <Gauge part={full} tick={tick} />
+              {tokens(used)}
+            </>
+          ) : (
+            devinCost!.acu ?? devinCost!.credits
+          )}
         </button>
       )}
     </div>
@@ -4803,6 +4821,29 @@ function AnswerPart({ answer }: { answer: ConvoAnswer }) {
 function CostPart({ cost }: { cost?: ConvoCost }) {
   const [expanded, setExpanded] = useState<string | null>(null)
   if (!cost) return <p className="convo-runs-note convo-pop-sec">{t('convo.costNone')}</p>
+  if (cost.acu !== undefined || cost.credits !== undefined) {
+    const dv = formatDevinCostParts(cost, getLang())
+    return (
+      <section className="convo-pop-sec convo-cost">
+        <h3 className="convo-pop-head">
+          <span>{t('convo.costDevinTitle')}</span>
+          <span className="convo-cost-total">{dv.acu ?? dv.credits}</span>
+        </h3>
+        {dv.acu && (
+          <div className="convo-runs-row">
+            <span>ACU</span>
+            <span>{dv.acu}</span>
+          </div>
+        )}
+        {dv.credits && (
+          <div className="convo-runs-row">
+            <span>Credits</span>
+            <span>{dv.credits}</span>
+          </div>
+        )}
+      </section>
+    )
+  }
   const d = cost.at ? new Date(cost.at) : null
   const at = !d ? '' : (d.toDateString() === new Date().toDateString() ? '' : d.toLocaleDateString(getLang(), { month: 'numeric', day: 'numeric' }) + ' ') + hhmm(d)
   const money = (n: number) => '$' + (n < 10 ? n.toFixed(2) : n.toFixed(1))

@@ -120,6 +120,8 @@ def line(o):
     return json.dumps(o, ensure_ascii=False, separators=(',', ':')) + '\n'
 def num(x):
     return x if isinstance(x, int) and not isinstance(x, bool) else None
+def fnum(x):
+    return x if isinstance(x, (int, float)) and not isinstance(x, bool) and x >= 0 and x == x and x != float('inf') else None
 def cut(s, n):
     if not isinstance(s, str):
         return ''
@@ -131,7 +133,7 @@ def ends(s, n):
 try:
     c = sqlite3.connect('file:' + quote(db) + '?mode=ro', uri=True, timeout=5, isolation_level=None)
     c.execute('begin')
-    r = c.execute('select title, model, agent_mode, main_chain_id from sessions where id = ?', (sid,)).fetchone()
+    r = c.execute('select title, model, agent_mode, main_chain_id, metadata from sessions where id = ?', (sid,)).fetchone()
 except sqlite3.Error:
     r = None
 if not r:
@@ -141,6 +143,18 @@ s = {'k': 's', 'tip': tip or 0}
 for k, v in (('title', r[0]), ('model', r[1]), ('mode', r[2])):
     if isinstance(v, str) and v:
         s[k] = v[:300]
+if isinstance(r[4], str) and r[4]:
+    try:
+        smd = json.loads(r[4])
+    except ValueError:
+        smd = None
+    if isinstance(smd, dict):
+        acu = fnum(smd.get('total_acu_cost'))
+        crd = fnum(smd.get('total_credit_cost'))
+        if acu is not None:
+            s['acu'] = acu
+        if crd is not None:
+            s['credits'] = crd
 out.write(line(s))
 if tip is None:
     out.write(line({'k': 'cur', 'tip': 0})); sys.exit()

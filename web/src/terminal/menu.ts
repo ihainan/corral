@@ -163,9 +163,136 @@ export function asksQuestion(text: string): boolean {
 // choices: the menu's, as the agent whose screen it is draws it (agent:
 // claude, codex…; Codex's own hint lines and wrapping known).
 export function choices(text: string, agent?: string): Choice[] {
-  if (agent !== 'codex') return menuAt(text.split('\n'), false, agent === 'agy').out
+  if (agent === 'devin') return devinAsk(text)?.options ?? []
+  if (agent !== 'codex') {
+    const out = menuAt(text.split('\n'), false, agent === 'agy').out
+    return out.length ? out : (devinAsk(text)?.options ?? [])
+  }
   const lines = codexLines(text)
   return lines ? menuAt(lines, true).out : []
+}
+
+// Devin CLI approval menu parser (wide and narrow terminals):
+//   ● Running command
+//   └ $ echo hello > a.txt
+//
+//   ❭ Allow  Write(~/projects/demo)
+//     Accept edits mode
+//     Bypass mode
+//     Deny
+//
+//   ↑↓ select · e edit · ↵ confirm · esc cancel
+export interface DevinAsk {
+  kind: 'exec' | 'edit' | 'tool'
+  title: string
+  lines: string[]
+  options: Choice[]
+  selected: number
+  canEdit: boolean
+}
+
+const dvSelectedOpt = /^❭[ \t]+(\S.*?)[ \t]*$/
+const dvPlainOpt = /^  (\S.*?)[ \t]*$/
+const dvTreeLine = /^[ \t]*[│└](?: (.*)|$)/
+const dvToolHead = /^[ \t]*●[ \t]+(.+?)[ \t]*$/
+
+function isDevinModelPicker(lines: string[]): boolean {
+  let seen = 0
+  for (let i = lines.length - 1; i >= 0 && seen < 32; i--) {
+    const t = lines[i].trim()
+    if (!t) continue
+    seen++
+    if (t === '/ Type to search' || t.includes('tab fast mode') || t.includes('←→ reasoning effort')) return true
+  }
+  return false
+}
+
+function isDevinApprovalFooter(line: string): boolean {
+  const l = line.trim().toLowerCase()
+  if (!l.includes('↑↓ select') || !l.includes('↵ confirm') || !l.includes('esc cancel')) return false
+  if (l.includes('fast mode') || l.includes('reasoning effort') || l.includes('pin')) return false
+  return true
+}
+
+export function devinAsk(text: string): DevinAsk | null {
+  const lines = text.replace(/\r/g, '').replace(/\x1b\[[0-9;:]*m/g, '').split('\n')
+  if (isDevinModelPicker(lines)) return null
+  let footerIdx = -1
+  let seen = 0
+  for (let i = lines.length - 1; i >= 0 && seen < 4; i--) {
+    if (!lines[i].trim()) continue
+    seen++
+    if (isDevinApprovalFooter(lines[i])) {
+      footerIdx = i
+      break
+    }
+  }
+  if (footerIdx < 0) return null
+  const canEdit = lines[footerIdx].toLowerCase().includes('e edit')
+  let optEnd = footerIdx - 1
+  while (optEnd >= 0 && !lines[optEnd].trim()) optEnd--
+  if (optEnd < 0) return null
+
+  const rows: { label: string; scope?: string; selected: boolean }[] = []
+  let optStart = optEnd
+  let marked = 0
+  for (let i = optEnd; i >= 0 && rows.length < 8; i--) {
+    const raw = lines[i].replace(/[ \t]+$/, '')
+    if (!raw) break
+    let body = ''
+    let selected = false
+    const sm = dvSelectedOpt.exec(raw)
+    if (sm) {
+      body = sm[1]
+      selected = true
+      marked++
+    } else {
+      const pm = dvPlainOpt.exec(raw)
+      if (!pm || /^[●│└✓✗─✱↓]/.test(pm[1])) break
+      body = pm[1]
+    }
+    const split = /  +/.exec(body)
+    const label = split ? body.slice(0, split.index).trim() : body
+    const scope = split ? body.slice(split.index + split[0].length).trim() : undefined
+    rows.unshift({ label, ...(scope ? { scope } : {}), selected })
+    optStart = i
+  }
+  if (rows.length < 2 || marked !== 1) return null
+  const hasAllowOrDeny = rows.some((r) => /^(?:allow(?:\s|$)|deny$)/i.test(r.label))
+  if (!hasAllowOrDeny) return null
+  const at = rows.findIndex((r) => r.selected)
+  if (at < 0) return null
+
+  let blockEnd = optStart - 1
+  while (blockEnd >= 0 && !lines[blockEnd].trim()) blockEnd--
+  const bodyLines: string[] = []
+  let i = blockEnd
+  for (; i >= 0 && bodyLines.length < 60; i--) {
+    const raw = lines[i].replace(/[ \t]+$/, '')
+    const tm = dvTreeLine.exec(raw)
+    if (!tm) break
+    bodyLines.unshift(tm[1] ?? '')
+  }
+  let title = ''
+  if (i >= 0) {
+    const hm = dvToolHead.exec(lines[i])
+    if (hm) title = hm[1].trim()
+  }
+  const lowTitle = title.toLowerCase()
+  const kind: DevinAsk['kind'] =
+    lowTitle.startsWith('running command') || (bodyLines.length > 0 && bodyLines[0].trim().startsWith('$ '))
+      ? 'exec'
+      : lowTitle.startsWith('editing ') || lowTitle.startsWith('writing ') || lowTitle.startsWith('creating ')
+        ? 'edit'
+        : 'tool'
+
+  const options: Choice[] = rows.map((r, k) => ({
+    key: String(k + 1),
+    label: r.label.length > maxLabel ? r.label.slice(0, maxLabel - 1) + '…' : r.label,
+    ...(r.scope ? { desc: r.scope } : {}),
+    keys: [...Array<string>(Math.abs(k - at)).fill(k > at ? 'down' : 'up'), 'enter'],
+  }))
+  return { kind, title, lines: bodyLines, options, selected: at, canEdit }
 }
 
 // codexLines: the screen's lines without what Codex draws under its menu:

@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/notify"
 	"github.com/ihainan/corral/internal/store"
@@ -779,6 +780,9 @@ type waitAsk struct {
 // menu is drawn in (complete when found within waitAboveMax lines and short
 // enough to show whole); without a menu, its last lines.
 func waitQuestion(text string) waitAsk {
+	if dv := convo.ParseDevinScreen(text); dv.State == convo.DevinStateApproval && dv.Approval != nil {
+		return waitAsk{question: clip(convo.DevinApprovalSummary(dv.Approval), waitQuestionMax)}
+	}
 	lines := strings.Split(text, "\n")
 	end := len(lines)
 	for end > 0 && !waitMenuLine.MatchString(lines[end-1]) && isHint(lines[end-1]) && len(lines)-end < 3 {

@@ -1,0 +1,515 @@
+package convo
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"regexp"
+	"strconv"
+	"strings"
+	"unicode"
+)
+
+// DevinScreenState classifies what a Devin CLI terminal screen currently shows.
+type DevinScreenState string
+
+const (
+	DevinStateUnknown  DevinScreenState = ""
+	DevinStateIdle     DevinScreenState = "idle"     // input box present and empty, not working
+	DevinStateDraft    DevinScreenState = "draft"    // input box present with unsent user text
+	DevinStateWorking  DevinScreenState = "working"  // actively thinking/running ("Guide Devin while it works" / "(esc twice|again to interrupt)")
+	DevinStateApproval DevinScreenState = "approval" // tool execution / edit approval menu
+	DevinStatePicker   DevinScreenState = "picker"   // interactive picker (e.g. /model)
+)
+
+// DevinApprovalOption is one selectable row in Devin's approval menu.
+type DevinApprovalOption struct {
+	Label    string `json:"label"`
+	Scope    string `json:"scope,omitempty"`
+	Selected bool   `json:"selected"`
+}
+
+// DevinApproval describes a pending tool-approval prompt parsed from Devin's screen.
+type DevinApproval struct {
+	Kind     string                `json:"kind"` // "exec", "edit", or "tool"
+	Title    string                `json:"title"`
+	Body     string                `json:"body"`
+	Lines    []string              `json:"lines,omitempty"`
+	Options  []DevinApprovalOption `json:"options"`
+	Selected int                   `json:"selected"`
+	CanEdit  bool                  `json:"can_edit,omitempty"`
+}
+
+// DevinScreen is the structured state parsed from a Devin CLI screen capture
+// (plain text or ANSI SGR coloured).
+type DevinScreen struct {
+	State       DevinScreenState `json:"state"`
+	Interrupted bool             `json:"interrupted,omitempty"`
+	EscOnce     bool             `json:"esc_once,omitempty"`
+	Draft       string           `json:"draft,omitempty"`
+	Approval    *DevinApproval   `json:"approval,omitempty"`
+}
+
+var (
+	dvSGRRe          = regexp.MustCompile(`\x1b\[[0-9;:]*m`)
+	dvPureRuleRe     = regexp.MustCompile(`^[ \t]*─{12,}[ \t]*$`)
+	dvTopRuleTitleRe = regexp.MustCompile(`^[ \t]*─{4,}.*─[ \t]*$`)
+	dvPlaceholderRe  = regexp.MustCompile(`^(?:Ask Devin\b|Guide Devin while it works$)`)
+	dvGuideRe        = regexp.MustCompile(`^Guide Devin while it works$`)
+	dvWorkingRe      = regexp.MustCompile(`(?i)\(esc (?:twice|again) to interrupt\)`)
+	dvEscOnceRe      = regexp.MustCompile(`(?i)\(esc again to interrupt\)`)
+	dvCanceledRe     = regexp.MustCompile(`✱\s*Canceled\.`)
+	dvTreeLineRe     = regexp.MustCompile(`^[ \t]*[│└](?: (.*)|$)`)
+	dvToolHeadRe     = regexp.MustCompile(`^[ \t]*●[ \t]+(.+?)[ \t]*$`)
+	dvSelectedOptRe  = regexp.MustCompile(`^❭[ \t]+(\S.*?)[ \t]*$`)
+	dvPlainOptRe     = regexp.MustCompile(`^  (\S.*?)[ \t]*$`)
+	dvScopeSplitRe   = regexp.MustCompile(`  +`)
+)
+
+const dvPromptGlyph = '❭' // U+276D
+
+func isDevinBottomRule(line string) bool {
+	return dvPureRuleRe.MatchString(line)
+}
+
+func isDevinTopRule(line string) bool {
+	if dvPureRuleRe.MatchString(line) {
+		return true
+	}
+	return dvTopRuleTitleRe.MatchString(line) && strings.Count(line, "─") >= 8
+}
+
+// DevinBoxBounds finds the top and bottom horizontal rule indices enclosing
+// Devin's input box near the bottom of plainLines. The first inner line must
+// start with Devin's prompt glyph '❭' (U+276D).
+func DevinBoxBounds(plainLines []string) (top, bot int, ok bool) {
+	// Collect candidate bottom (pure) rules in the last 24 non-blank lines.
+	var bots []int
+	seen := 0
+	for i := len(plainLines) - 1; i >= 0 && seen < 24; i-- {
+		if strings.TrimSpace(plainLines[i]) == "" {
+			continue
+		}
+		seen++
+		if isDevinBottomRule(plainLines[i]) {
+			bots = append(bots, i)
+			if len(bots) >= 6 {
+				break
+			}
+		}
+	}
+	for _, b := range bots {
+		t := -1
+		for i := b - 2; i >= 0 && b-i <= 40; i-- {
+			if isDevinTopRule(plainLines[i]) {
+				t = i
+				break
+			}
+		}
+		if t < 0 || b-t < 2 || b-t > 40 {
+			continue
+		}
+		first := strings.TrimLeft(plainLines[t+1], " \t")
+		if strings.HasPrefix(first, string(dvPromptGlyph)) {
+			return t, b, true
+		}
+	}
+	return 0, 0, false
+}
+
+// DevinBox returns the lines of Devin's input box (top rule through bottom
+// rule, trailing spaces trimmed), matching the host-side dvBoxPipe.
+func DevinBox(raw []byte) ([]string, bool) {
+	s := strings.NewReplacer("\x00", "", "\r", "").Replace(string(raw))
+	s = dvSGRRe.ReplaceAllString(s, "")
+	lines := strings.Split(s, "\n")
+	for i := range lines {
+		lines[i] = strings.TrimRight(lines[i], " \t")
+	}
+	top, bot, ok := DevinBoxBounds(lines)
+	if !ok {
+		return nil, false
+	}
+	return lines[top : bot+1], true
+}
+
+// DevinBoxDigest returns the SHA-256 hex digest of Devin's input box lines.
+func DevinBoxDigest(raw []byte) (string, bool) {
+	box, ok := DevinBox(raw)
+	if !ok {
+		return "", false
+	}
+	sum := sha256.Sum256([]byte(strings.Join(box, "\n") + "\n"))
+	return hex.EncodeToString(sum[:]), true
+}
+
+// ParseDevinScreen parses a Devin CLI terminal screen (plain text or ANSI)
+// into its state, interrupted/working indicators, draft text, or approval menu.
+func ParseDevinScreen(screen string) DevinScreen {
+	cleanANSI := strings.NewReplacer("\x00", "", "\r", "").Replace(screen)
+	hasANSI := strings.Contains(cleanANSI, "\x1b[")
+	plain := dvSGRRe.ReplaceAllString(cleanANSI, "")
+	rawLines := strings.Split(strings.TrimRight(cleanANSI, "\n"), "\n")
+	plainLines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
+	useANSI := hasANSI && len(rawLines) == len(plainLines)
+
+	if top, bot, ok := DevinBoxBounds(plainLines); ok {
+		return parseDevinBoxed(plainLines, rawLines, top, bot, useANSI)
+	}
+	if isDevinModelPicker(plainLines) {
+		return DevinScreen{State: DevinStatePicker}
+	}
+	if app := parseDevinApproval(plainLines); app != nil {
+		return DevinScreen{State: DevinStateApproval, Approval: app}
+	}
+	return DevinScreen{State: DevinStateUnknown}
+}
+
+func parseDevinBoxed(plainLines, rawLines []string, top, bot int, useANSI bool) DevinScreen {
+	var out DevinScreen
+	// Inspect up to 4 non-blank lines directly above the input box for working
+	// or interrupted indicators.
+	working := false
+	seen := 0
+	for i := top - 1; i >= 0 && seen < 4; i-- {
+		t := strings.TrimSpace(plainLines[i])
+		if t == "" {
+			continue
+		}
+		seen++
+		if dvWorkingRe.MatchString(t) {
+			working = true
+			if dvEscOnceRe.MatchString(t) {
+				out.EscOnce = true
+			}
+			break
+		}
+		if dvCanceledRe.MatchString(t) {
+			out.Interrupted = true
+		}
+	}
+
+	var parts []string
+	allGrey := useANSI
+	for i := top + 1; i < bot; i++ {
+		t := strings.TrimSpace(plainLines[i])
+		if i == top+1 {
+			t = strings.TrimSpace(strings.TrimPrefix(strings.TrimLeft(plainLines[i], " \t"), string(dvPromptGlyph)))
+		}
+		if t != "" {
+			parts = append(parts, t)
+			if useANSI && !devinLineAllGrey(rawLines[i], i == top+1) {
+				allGrey = false
+			}
+		}
+	}
+	joined := strings.Join(parts, " ")
+	isGuidePlaceholder := dvGuideRe.MatchString(joined) && (!useANSI || allGrey)
+	if isGuidePlaceholder {
+		working = true
+	}
+	isPlaceholder := len(parts) == 0 || (useANSI && allGrey) || (!useANSI && dvPlaceholderRe.MatchString(joined))
+
+	if working {
+		out.State = DevinStateWorking
+		if !isPlaceholder {
+			out.Draft = joined
+		}
+		return out
+	}
+	if !isPlaceholder {
+		out.State = DevinStateDraft
+		out.Draft = joined
+		return out
+	}
+	out.State = DevinStateIdle
+	return out
+}
+
+func isDevinModelPicker(lines []string) bool {
+	seen := 0
+	for i := len(lines) - 1; i >= 0 && seen < 32; i-- {
+		t := strings.TrimSpace(lines[i])
+		if t == "" {
+			continue
+		}
+		seen++
+		if t == "/ Type to search" || strings.Contains(t, "tab fast mode") || strings.Contains(t, "←→ reasoning effort") {
+			return true
+		}
+	}
+	return false
+}
+
+func isDevinApprovalFooter(line string) bool {
+	l := strings.ToLower(strings.TrimSpace(line))
+	if !strings.Contains(l, "↑↓ select") || !strings.Contains(l, "↵ confirm") || !strings.Contains(l, "esc cancel") {
+		return false
+	}
+	if strings.Contains(l, "fast mode") || strings.Contains(l, "reasoning effort") || strings.Contains(l, "pin") {
+		return false
+	}
+	return true
+}
+
+func parseDevinApproval(lines []string) *DevinApproval {
+	// Find footer in the last 4 non-blank lines.
+	footerIdx := -1
+	seen := 0
+	for i := len(lines) - 1; i >= 0 && seen < 4; i-- {
+		if strings.TrimSpace(lines[i]) == "" {
+			continue
+		}
+		seen++
+		if isDevinApprovalFooter(lines[i]) {
+			footerIdx = i
+			break
+		}
+	}
+	if footerIdx < 0 {
+		return nil
+	}
+	canEdit := strings.Contains(strings.ToLower(lines[footerIdx]), "e edit")
+
+	// Skip blank lines directly above the footer.
+	optEnd := footerIdx - 1
+	for optEnd >= 0 && strings.TrimSpace(lines[optEnd]) == "" {
+		optEnd--
+	}
+	if optEnd < 0 {
+		return nil
+	}
+
+	// Scan contiguous option lines upward (2..8 options, exactly one marked with ❭).
+	var opts []DevinApprovalOption
+	optStart := optEnd
+	selectedCount := 0
+	for i := optEnd; i >= 0 && len(opts) < 8; i-- {
+		raw := strings.TrimRight(lines[i], " \t")
+		if raw == "" {
+			break
+		}
+		var text string
+		var selected bool
+		if m := dvSelectedOptRe.FindStringSubmatch(raw); m != nil {
+			text = m[1]
+			selected = true
+			selectedCount++
+		} else if m := dvPlainOptRe.FindStringSubmatch(raw); m != nil {
+			// Guard against tool-block lines or bulleted chrome.
+			if strings.HasPrefix(m[1], "●") || strings.HasPrefix(m[1], "│") || strings.HasPrefix(m[1], "└") ||
+				strings.HasPrefix(m[1], "✓") || strings.HasPrefix(m[1], "✗") || strings.HasPrefix(m[1], "─") ||
+				strings.HasPrefix(m[1], "✱") || strings.HasPrefix(m[1], "↓") {
+				break
+			}
+			text = m[1]
+		} else {
+			break
+		}
+		label, scope := splitDevinOptionScope(text)
+		opts = append(opts, DevinApprovalOption{Label: label, Scope: scope, Selected: selected})
+		optStart = i
+	}
+	if len(opts) < 2 || selectedCount != 1 {
+		return nil
+	}
+	// Reverse options into top-to-bottom order.
+	for l, r := 0, len(opts)-1; l < r; l, r = l+1, r-1 {
+		opts[l], opts[r] = opts[r], opts[l]
+	}
+	selectedIdx := -1
+	hasAllowOrDeny := false
+	for i, o := range opts {
+		if o.Selected {
+			selectedIdx = i
+		}
+		low := strings.ToLower(o.Label)
+		if low == "allow" || low == "deny" || strings.HasPrefix(low, "allow ") {
+			hasAllowOrDeny = true
+		}
+	}
+	if selectedIdx < 0 || !hasAllowOrDeny {
+		return nil
+	}
+
+	// Parse pending tool block directly above the options (skip blank lines).
+	blockEnd := optStart - 1
+	for blockEnd >= 0 && strings.TrimSpace(lines[blockEnd]) == "" {
+		blockEnd--
+	}
+	var bodyLines []string
+	title := ""
+	i := blockEnd
+	for i >= 0 && len(bodyLines) < 60 {
+		raw := strings.TrimRight(lines[i], " \t")
+		if m := dvTreeLineRe.FindStringSubmatch(raw); m != nil {
+			bodyLines = append(bodyLines, m[1])
+			i--
+			continue
+		}
+		break
+	}
+	for l, r := 0, len(bodyLines)-1; l < r; l, r = l+1, r-1 {
+		bodyLines[l], bodyLines[r] = bodyLines[r], bodyLines[l]
+	}
+	if i >= 0 {
+		if m := dvToolHeadRe.FindStringSubmatch(lines[i]); m != nil {
+			title = strings.TrimSpace(m[1])
+		}
+	}
+
+	kind := "tool"
+	lowTitle := strings.ToLower(title)
+	switch {
+	case strings.HasPrefix(lowTitle, "running command") || (len(bodyLines) > 0 && strings.HasPrefix(strings.TrimSpace(bodyLines[0]), "$ ")):
+		kind = "exec"
+	case strings.HasPrefix(lowTitle, "editing ") || strings.HasPrefix(lowTitle, "writing ") || strings.HasPrefix(lowTitle, "creating "):
+		kind = "edit"
+	}
+
+	return &DevinApproval{
+		Kind:     kind,
+		Title:    title,
+		Body:     strings.Join(bodyLines, "\n"),
+		Lines:    bodyLines,
+		Options:  opts,
+		Selected: selectedIdx,
+		CanEdit:  canEdit,
+	}
+}
+
+func splitDevinOptionScope(text string) (label, scope string) {
+	loc := dvScopeSplitRe.FindStringIndex(text)
+	if loc == nil {
+		return text, ""
+	}
+	return strings.TrimSpace(text[:loc[0]]), strings.TrimSpace(text[loc[1]:])
+}
+
+// DevinApprovalKeys returns the herdr-format key sequence ("up"/"down" followed
+// by "enter") to select option targetIndex (0-based) in a.
+func DevinApprovalKeys(a *DevinApproval, targetIndex int) ([]string, bool) {
+	if a == nil || targetIndex < 0 || targetIndex >= len(a.Options) || a.Selected < 0 || a.Selected >= len(a.Options) {
+		return nil, false
+	}
+	delta := targetIndex - a.Selected
+	key := "down"
+	steps := delta
+	if delta < 0 {
+		key = "up"
+		steps = -delta
+	}
+	out := make([]string, 0, steps+1)
+	for i := 0; i < steps; i++ {
+		out = append(out, key)
+	}
+	out = append(out, "enter")
+	return out, true
+}
+
+// DevinApprovalDigest returns a canonical SHA-256 hex digest identifying the
+// approval menu's tool title, command/diff body, option labels, and cursor
+// position. Any change to the menu, cursor, or command produces a different digest.
+func DevinApprovalDigest(a *DevinApproval) string {
+	if a == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString(a.Kind)
+	b.WriteByte('\x00')
+	b.WriteString(a.Title)
+	b.WriteByte('\x00')
+	b.WriteString(a.Body)
+	b.WriteByte('\x00')
+	b.WriteString(strconv.Itoa(a.Selected))
+	for _, o := range a.Options {
+		b.WriteByte('\x00')
+		b.WriteString(o.Label)
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:])
+}
+
+// DevinApprovalSummary returns a compact single-line description of an approval
+// prompt suitable for push notifications.
+func DevinApprovalSummary(a *DevinApproval) string {
+	if a == nil {
+		return ""
+	}
+	title := strings.TrimSpace(a.Title)
+	body := strings.TrimSpace(a.Body)
+	if body != "" {
+		first := strings.TrimSpace(strings.SplitN(body, "\n", 2)[0])
+		if title != "" && first != "" {
+			return title + ": " + first
+		}
+		if first != "" {
+			return first
+		}
+	}
+	return title
+}
+
+// devinLineAllGrey reports whether every visible non-whitespace character in
+// line (after the leading '❭' when firstLine is true) is styled dim or grey
+// (SGR 2, 90, 256-colour 8/240-248, or neutral mid-grey truecolour like
+// Devin's 38;2;124;124;124 placeholder colour).
+func devinLineAllGrey(line string, firstLine bool) bool {
+	grey := false
+	pastPrompt := !firstLine
+	for len(line) > 0 {
+		if loc := dvSGRRe.FindStringIndex(line); loc != nil && loc[0] == 0 {
+			params := strings.Split(strings.TrimSuffix(strings.TrimPrefix(line[:loc[1]], "\x1b["), "m"), ";")
+			for i := 0; i < len(params); i++ {
+				switch params[i] {
+				case "", "0":
+					grey = false
+				case "2", "90":
+					grey = true
+				case "22", "39":
+					grey = false
+				case "38":
+					if i+2 < len(params) && params[i+1] == "5" {
+						n, err := strconv.Atoi(params[i+2])
+						grey = err == nil && (n == 8 || (n >= 240 && n <= 248))
+						i += 2
+					} else if i+4 < len(params) && params[i+1] == "2" {
+						r, e1 := strconv.Atoi(params[i+2])
+						g, e2 := strconv.Atoi(params[i+3])
+						b, e3 := strconv.Atoi(params[i+4])
+						grey = e1 == nil && e2 == nil && e3 == nil && r == g && g == b && r >= 60 && r <= 180
+						i += 4
+					}
+				case "30", "31", "32", "33", "34", "35", "36", "37", "91", "92", "93", "94", "95", "96", "97":
+					grey = false
+				}
+			}
+			line = line[loc[1]:]
+			continue
+		}
+		var r rune
+		var size int
+		for _, ch := range line {
+			r = ch
+			size = len(string(ch))
+			break
+		}
+		line = line[size:]
+		if !pastPrompt {
+			if unicode.IsSpace(r) {
+				continue
+			}
+			if r == dvPromptGlyph {
+				pastPrompt = true
+				continue
+			}
+			return false
+		}
+		if unicode.IsSpace(r) {
+			continue
+		}
+		if !grey {
+			return false
+		}
+	}
+	return pastPrompt
+}
