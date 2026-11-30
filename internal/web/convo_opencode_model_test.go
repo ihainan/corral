@@ -104,18 +104,3 @@ func TestOpenCodeDefaultModelCommand(t *testing.T) {
 		t.Fatalf("invalid model should yield empty output, got %q", got)
 	}
 }
-
-func TestParseCodexConfigDefault(t *testing.T) {
-	toml := `
-# comment
-model = "gpt-6-sol"
-model_reasoning_effort = "High"
-
-[profiles.fast]
-model = "gpt-6-mini"
-`
-	m, e := parseCodexConfigDefault([]byte(toml))
-	if m != "gpt-6-sol" || e != "high" {
-		t.Fatalf("got model=%q effort=%q", m, e)
-	}
-}

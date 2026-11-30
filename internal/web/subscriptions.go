@@ -309,6 +309,19 @@ func (s *Server) apiRefreshSubscription(w http.ResponseWriter, r *http.Request) 
 	}
 	switch req.Provider {
 	case "claude", "opencode":
+	case "agy":
+		// Compatibility for legacy UI tabs still offering Refresh on Antigravity:
+		// return 200 with an empty snapshot without reading DB or running any command.
+		now := time.Now().Unix()
+		writeJSON(w, http.StatusOK, subscriptionRefreshResponse{
+			Item: subscriptionItem{
+				Provider:   "agy",
+				AccountKey: req.AccountKey,
+			},
+			ServerTime:      now,
+			CooldownSeconds: int64(subscriptionRefreshCooldown / time.Second),
+		})
+		return
 	case "codex":
 		writeError(w, http.StatusBadRequest, "refresh_unsupported", "Codex quota is collected passively from session logs")
 		return

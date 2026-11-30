@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/testutil"
@@ -20,11 +21,14 @@ func TestRemoteSessionAlreadyGone(t *testing.T) {
 	}{
 		{store.PersistTmux, "can't find session: work\n", true},
 		{store.PersistTmux, "no server running on /tmp/tmux-1000/default\n", true},
+		// Herdr: only missing socket file ("No such file or directory") counts as already stopped.
 		{store.PersistHerdr, "server is not running or cannot be reached at /home/alice/.config/herdr/sessions/lab/herdr.sock: No such file or directory (os error 2)\n", true},
+		{store.PersistHerdr, "server is not running or cannot be reached at /home/alice/.config/herdr/sessions/lab/herdr.sock: Permission denied (os error 13)\n", false},
+		{store.PersistHerdr, "server is not running or cannot be reached at /home/alice/.config/herdr/sessions/lab/herdr.sock: Connection refused (os error 111)\n", false},
 		// Narrowing: generic "not running" / "does not exist" or cross-mux outputs must NOT match.
 		{store.PersistTmux, "service not running\n", false},
 		{store.PersistTmux, "file does not exist\n", false},
-		{store.PersistTmux, "server is not running or cannot be reached at /tmp/herdr.sock\n", false},
+		{store.PersistTmux, "server is not running or cannot be reached at /tmp/herdr.sock: No such file or directory\n", false},
 		{store.PersistHerdr, "not running\n", false},
 		{store.PersistHerdr, "does not exist\n", false},
 		{store.PersistHerdr, "can't find session: lab\n", false},
@@ -38,47 +42,130 @@ func TestRemoteSessionAlreadyGone(t *testing.T) {
 }
 
 func TestEndSessionCommands(t *testing.T) {
-	tc := tmuxKillSessionCommand("work-1")
-	if !strings.Contains(tc, `tmux kill-session -t "=$1"`) || !strings.HasSuffix(tc, ` 'work-1'`) {
+	vc := tmuxVerifySessionCommand("work-1", "$7")
+	if !strings.Contains(vc, `display-message -p -t "=$1:"`) || !strings.Contains(vc, `#{session_id}`) || !strings.Contains(vc, `has-session -t "$2"`) || !strings.HasSuffix(vc, ` 'work-1' '$7'`) {
+		t.Fatalf("unexpected tmuxVerifySessionCommand: %s", vc)
+	}
+	// Invalid session IDs are stripped so kill-session never targets by name.
+	kcBad := tmuxKillSessionCommand("work-1")
+	if !strings.HasSuffix(kcBad, ` ''`) {
+		t.Fatalf("expected non-$id target to be rejected, got: %s", kcBad)
+	}
+	tc := tmuxKillSessionCommand("$7")
+	if !strings.Contains(tc, `sleep 0.5; exec tmux -u kill-session -t "$1"`) || !strings.HasSuffix(tc, ` '$7'`) {
 		t.Fatalf("unexpected tmuxKillSessionCommand: %s", tc)
 	}
 	hcNamed := herdrStopSessionCommand("dev-2")
-	if !strings.Contains(hcNamed, `herdr --session "$1" server stop`) || !strings.HasSuffix(hcNamed, ` 'dev-2'`) {
+	if !strings.Contains(hcNamed, `sleep 0.5;`) || !strings.Contains(hcNamed, `herdr --session "$1" server stop`) || !strings.HasSuffix(hcNamed, ` 'dev-2'`) {
 		t.Fatalf("unexpected herdrStopSessionCommand(named): %s", hcNamed)
 	}
 	hcDef := herdrStopSessionCommand("")
 	if !strings.Contains(hcDef, `exec herdr server stop`) || !strings.HasSuffix(hcDef, ` ''`) {
 		t.Fatalf("unexpected herdrStopSessionCommand(default): %s", hcDef)
 	}
+	for _, sc := range []string{vc, tc, hcNamed, hcDef} {
+		cmd := exec.Command("sh", "-n")
+		cmd.Stdin = strings.NewReader(sc)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("sh -n failed for %s: %v\n%s", sc, err, out)
+		}
+	}
+}
+
+type fakeMuxHost struct {
+	hostID     float64
+	logFile    string
+	tmuxMap    string
+	herdrState string
+	attached   string
 }
 
 // fakeMuxEndHost creates an SSH test host with fake `tmux` and `herdr` binaries
-// recording every kill-session / server stop invocation into logFile.
-func fakeMuxEndHost(t *testing.T, h *harness, admin *client) (float64, string) {
+// tracking tmux name->session_id mappings, recording kill-session / server stop
+// calls, and terminating the attached fake client when its session is ended.
+func fakeMuxEndHost(t *testing.T, h *harness, admin *client) fakeMuxHost {
 	t.Helper()
 	home := t.TempDir()
 	logFile := filepath.Join(home, "end_calls.log")
+	tmuxMap := filepath.Join(home, "tmux_sessions.map")
+	herdrState := filepath.Join(home, "herdr_sessions.json")
+	attachedDir := filepath.Join(home, "attached")
 	bin := filepath.Join(home, ".local", "bin")
-	if err := os.MkdirAll(bin, 0o755); err != nil {
+	for _, d := range []string{bin, attachedDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(tmuxMap, []byte("work $7\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(herdrState, []byte(`{"sessions":[{"name":"default","default":true,"running":true},{"name":"lab","default":false,"running":true}]}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	tmuxScript := `#!/bin/sh
 LOG="` + logFile + `"
+MAP="` + tmuxMap + `"
+ATT="` + attachedDir + `"
 if [ "$1" = "-u" ]; then shift; fi
 cmd="$1"; shift
 case "$cmd" in
   list-sessions)
-    printf 'work|1|1\n'
+    while read -r nm sid; do
+      [ -n "$nm" ] && printf '%s|1|1\n' "$nm"
+    done < "$MAP"
     exit 0
+    ;;
+  display-message)
+    # display-message -p -t "=name:" '#{session_id}'
+    targ=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "-t" ]; then targ="$2"; shift 2; continue; fi
+      shift
+    done
+    nm="${targ#=}"
+    nm="${nm%:}"
+    while read -r n sid; do
+      if [ "$n" = "$nm" ]; then
+        printf '%s\n' "$sid"
+        exit 0
+      fi
+    done < "$MAP"
+    printf "can't find session: %s\n" "$nm" >&2
+    exit 1
+    ;;
+  has-session)
+    targ=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "-t" ]; then targ="$2"; shift 2; continue; fi
+      shift
+    done
+    nm="${targ#=}"
+    while read -r n sid; do
+      if [ "$sid" = "$targ" ] || [ "$n" = "$nm" ]; then
+        exit 0
+      fi
+    done < "$MAP"
+    exit 1
     ;;
   kill-session)
     printf 'tmux kill-session %s\n' "$*" >> "$LOG"
+    targ=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "-t" ]; then targ="$2"; shift 2; continue; fi
+      shift
+    done
+    # Simulate the attached terminal exiting when its tmux session is killed.
+    if [ -f "$ATT/tmux-$targ.pid" ]; then
+      kill "$(cat "$ATT/tmux-$targ.pid")" 2>/dev/null || true
+    fi
     exit 0
     ;;
   new-session|attach-session)
+    # Record attached client PID for the session so kill-session terminates it.
+    sid="$7"
+    printf '%s\n' "$$" > "$ATT/tmux-$sid.pid"
     printf 'attached\n'
-    read x
-    exit 0
+    while true; do sleep 1; done
     ;;
   *)
     exit 0
@@ -87,6 +174,8 @@ esac
 `
 	herdrScript := `#!/bin/sh
 LOG="` + logFile + `"
+STATE="` + herdrState + `"
+ATT="` + attachedDir + `"
 sess=""
 if [ "$1" = "--session" ]; then
   sess="$2"
@@ -94,15 +183,20 @@ if [ "$1" = "--session" ]; then
 fi
 if [ "$1" = "server" ] && [ "$2" = "stop" ]; then
   printf 'herdr session=%s server stop\n' "$sess" >> "$LOG"
+  key="${sess:-default}"
+  if [ -f "$ATT/herdr-$key.pid" ]; then
+    kill "$(cat "$ATT/herdr-$key.pid")" 2>/dev/null || true
+  fi
   exit 0
 fi
 if [ "$1" = "session" ] && [ "$2" = "list" ]; then
-  printf '[{"name":"default","default":true,"running":true},{"name":"lab","default":false,"running":true}]\n'
+  cat "$STATE"
   exit 0
 fi
+key="${sess:-default}"
+printf '%s\n' "$$" > "$ATT/herdr-$key.pid"
 printf 'herdr attached %s\n' "$sess"
-read x
-exit 0
+while true; do sleep 1; done
 `
 	if err := os.WriteFile(filepath.Join(bin, "tmux"), []byte(tmuxScript), 0o755); err != nil {
 		t.Fatal(err)
@@ -114,7 +208,7 @@ exit 0
 	if err := os.MkdirAll(sys, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, tool := range []string{"sh"} {
+	for _, tool := range []string{"sh", "sleep", "cat", "kill"} {
 		if p, err := exec.LookPath(tool); err == nil {
 			_ = os.Symlink(p, filepath.Join(sys, tool))
 		}
@@ -129,7 +223,26 @@ exit 0
 		"username": "alice", "auth": "password", "password": "alice-pass",
 	})
 	mustStatus(t, r, 201, "create host")
-	return r.json()["id"].(float64), logFile
+	return fakeMuxHost{
+		hostID:     r.json()["id"].(float64),
+		logFile:    logFile,
+		tmuxMap:    tmuxMap,
+		herdrState: herdrState,
+		attached:   attachedDir,
+	}
+}
+
+func waitForLogContains(t *testing.T, logFile, needle string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(logFile); err == nil && strings.Contains(string(b), needle) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	b, err := os.ReadFile(logFile)
+	t.Fatalf("timed out waiting for %q in %s; got %q err=%v", needle, logFile, string(b), err)
 }
 
 func TestEndSessionTmuxHerdrAndAudit(t *testing.T) {
@@ -139,11 +252,11 @@ func TestEndSessionTmuxHerdrAndAudit(t *testing.T) {
 	h := newHarness(t)
 	admin := h.admin()
 	bob := h.member(admin, "bob")
-	hostID, logFile := fakeMuxEndHost(t, h, admin)
+	fx := fakeMuxEndHost(t, h, admin)
 
-	// 1. Open tmux session "work".
+	// 1. Open tmux session "work" (maps to $7).
 	r := admin.do("POST", "/api/sessions", map[string]any{
-		"host_id": hostID,
+		"host_id": fx.hostID,
 		"open":    map[string]any{"kind": "tmux", "name": "work"},
 	})
 	mustStatus(t, r, 201, "open tmux work")
@@ -154,39 +267,34 @@ func TestEndSessionTmuxHerdrAndAudit(t *testing.T) {
 	mustStatus(t, anon.do("POST", "/api/sessions/"+tmuxSID+"/end", nil), 401, "anon forbidden")
 	mustStatus(t, bob.do("POST", "/api/sessions/"+tmuxSID+"/end", nil), 404, "other user forbidden")
 
-	// Owner ends tmux session -> kills remote tmux session, closes tab, writes audit log.
+	// Owner ends tmux session -> returns 200 immediately (not broken by attached exit),
+	// delayed kill targets strictly session_id "$7", closes tab, writes requested + ok audits.
 	mustStatus(t, admin.do("POST", "/api/sessions/"+tmuxSID+"/end", nil), 200, "end tmux session")
-	if b, err := os.ReadFile(logFile); err != nil || !strings.Contains(string(b), "tmux kill-session -t =work") {
-		t.Fatalf("expected tmux kill-session -t =work, got %q err=%v", string(b), err)
-	}
+	waitForLogContains(t, fx.logFile, "tmux kill-session -t $7")
 
 	// 2. Open named herdr session "lab" and end it.
 	r = admin.do("POST", "/api/sessions", map[string]any{
-		"host_id": hostID,
+		"host_id": fx.hostID,
 		"open":    map[string]any{"kind": "herdr", "name": "lab"},
 	})
 	mustStatus(t, r, 201, "open herdr lab")
 	herdrNamedSID := r.json()["id"].(string)
 	mustStatus(t, admin.do("POST", "/api/sessions/"+herdrNamedSID+"/end", nil), 200, "end herdr lab")
-	if b, err := os.ReadFile(logFile); err != nil || !strings.Contains(string(b), "herdr session=lab server stop") {
-		t.Fatalf("expected herdr --session lab server stop, got %q err=%v", string(b), err)
-	}
+	waitForLogContains(t, fx.logFile, "herdr session=lab server stop")
 
 	// 3. Open default herdr session ("") and end it.
 	r = admin.do("POST", "/api/sessions", map[string]any{
-		"host_id": hostID,
+		"host_id": fx.hostID,
 		"open":    map[string]any{"kind": "herdr", "name": ""},
 	})
 	mustStatus(t, r, 201, "open herdr default")
 	herdrDefSID := r.json()["id"].(string)
 	mustStatus(t, admin.do("POST", "/api/sessions/"+herdrDefSID+"/end", nil), 200, "end herdr default")
-	if b, err := os.ReadFile(logFile); err != nil || !strings.Contains(string(b), "herdr session= server stop") {
-		t.Fatalf("expected herdr default server stop, got %q err=%v", string(b), err)
-	}
+	waitForLogContains(t, fx.logFile, "herdr session= server stop")
 
 	// 4. Open plain SSH shell session and end it (closes directly without remote mux kill).
 	r = admin.do("POST", "/api/sessions", map[string]any{
-		"host_id": hostID,
+		"host_id": fx.hostID,
 		"open":    map[string]any{"kind": "shell"},
 	})
 	mustStatus(t, r, 201, "open shell")
@@ -204,13 +312,68 @@ func TestEndSessionTmuxHerdrAndAudit(t *testing.T) {
 		t.Fatalf("expected 0 remaining sessions, got %d: %s", len(listed), r.Body)
 	}
 
-	// Audit log contains session.end entries with host, session name, and persistence type.
-	r = admin.do("GET", "/api/admin/audit?action=session.end", nil)
+	// Audit log contains both result=requested and result=ok session.end entries
+	// with host, session name, and persistence type.
+	r = admin.do("GET", "/api/admin/audit", nil)
 	mustStatus(t, r, 200, "audit list")
 	body := string(r.Body)
-	for _, want := range []string{`"session.end"`, `"endbox"`, `"work"`, `"tmux"`, `"lab"`, `"herdr"`, `"default"`, `"none"`} {
+	for _, want := range []string{`"session.end"`, `"requested"`, `"ok"`, `"endbox"`, `"work"`, `"tmux"`, `"lab"`, `"herdr"`, `"default"`, `"none"`} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("audit response missing %s: %s", want, body)
+		}
+	}
+}
+
+func TestEndSessionTmuxRenamedRefusesWrongSession(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	h := newHarness(t)
+	admin := h.admin()
+	fx := fakeMuxEndHost(t, h, admin)
+
+	// Open tmux session "work" and bind its immutable session_id "$7".
+	r := admin.do("POST", "/api/sessions", map[string]any{
+		"host_id": fx.hostID,
+		"open":    map[string]any{"kind": "tmux", "name": "work"},
+	})
+	mustStatus(t, r, 201, "open tmux work")
+	sid := r.json()["id"].(string)
+
+	const adminUID int64 = 1
+	sess, err := h.srv.terms.Get(adminUID, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sess.SetTmuxSessionID("$7") {
+		t.Fatalf("failed to bind $7")
+	}
+
+	// User externally renames $7 -> "old-work" and creates a brand-new tmux session
+	// named "work" with session_id "$8".
+	if err := os.WriteFile(fx.tmuxMap, []byte("old-work $7\nwork $8\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ending the Corral tab must refuse with 409 session_mismatch and MUST NOT kill $8 (or $7).
+	endResp := admin.do("POST", "/api/sessions/"+sid+"/end", nil)
+	mustStatus(t, endResp, 409, "renamed/replaced tmux must return 409")
+	if got := endResp.json()["error"]; got != "session_mismatch" {
+		t.Fatalf("expected error=session_mismatch, got %v (%s)", got, endResp.Body)
+	}
+	time.Sleep(700 * time.Millisecond)
+	if b, _ := os.ReadFile(fx.logFile); len(b) != 0 {
+		t.Fatalf("must not kill any tmux session on mismatch, but log had: %q", string(b))
+	}
+	if _, err := h.srv.terms.Get(adminUID, sid); err != nil {
+		t.Fatalf("tab should remain open after mismatch refusal: %v", err)
+	}
+	auditResp := admin.do("GET", "/api/admin/audit", nil)
+	mustStatus(t, auditResp, 200, "audit list")
+	body := string(auditResp.Body)
+	for _, want := range []string{`"session.end"`, `"requested"`, `"failed"`, `"session_mismatch"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("audit missing %s: %s", want, body)
 		}
 	}
 }
@@ -221,12 +384,12 @@ func TestEndSessionNotConnectedReturns409(t *testing.T) {
 	}
 	h := newHarness(t)
 	admin := h.admin()
-	hostID, _ := fakeMuxEndHost(t, h, admin)
+	fx := fakeMuxEndHost(t, h, admin)
 
 	// Open a tmux session and disconnect its underlying SSH transport while
 	// keeping the tab registered in s.terms.
 	r := admin.do("POST", "/api/sessions", map[string]any{
-		"host_id": hostID,
+		"host_id": fx.hostID,
 		"open":    map[string]any{"kind": "tmux", "name": "work"},
 	})
 	mustStatus(t, r, 201, "open tmux work")

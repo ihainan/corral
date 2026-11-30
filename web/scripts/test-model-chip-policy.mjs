@@ -8,7 +8,7 @@ const src = readFileSync(srcPath, 'utf8')
 const { outputText } = ts.transpileModule(src, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 })
-const { canSwitchModel, canSwitchEffort, isOpenCodeModelPendingSession, shouldShowRuns, modelChipView } = await import(
+const { canSwitchModel, canSwitchEffort, isOpenCodeModelPendingSession, shouldShowRuns, modelChipView, canMarkModelAsCurrent } = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
 )
 
@@ -104,5 +104,10 @@ assert.deepEqual(modelChipView({ metaModel: undefined, modelNow: undefined, hasM
   model: undefined,
   useDefaultLabel: false,
 })
+
+// 6. Fresh sessions without a confirmed model never mark a guessed default row as current.
+assert.equal(canMarkModelAsCurrent(undefined), false)
+assert.equal(canMarkModelAsCurrent(''), false)
+assert.equal(canMarkModelAsCurrent('claude-opus-5-5'), true)
 
 console.log('model chip policy tests: ok')

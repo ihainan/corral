@@ -208,12 +208,22 @@ func TestSubscriptionsOverviewReadOnlyDedupAndCooldown(t *testing.T) {
 		t.Fatalf("unexpected retry_after: %+v", extra)
 	}
 
-	// 6. Legacy agy manual refresh is rejected (400 unsupported provider); refreshing opencode is independent and succeeds.
+	// 6. Legacy agy manual refresh returns 200 with an empty snapshot (no DB read or host command); refreshing opencode is independent and succeeds.
 	rAgy := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
 		"provider":    "agy",
 		"account_key": "host:102",
 	})
-	mustStatus(t, rAgy, http.StatusBadRequest, "agy refresh rejected")
+	mustStatus(t, rAgy, http.StatusOK, "legacy agy refresh returns 200 empty")
+	var agyRefResp subscriptionRefreshResponse
+	if err := json.Unmarshal(rAgy.Body, &agyRefResp); err != nil {
+		t.Fatal(err)
+	}
+	if agyRefResp.Item.Provider != "agy" || agyRefResp.Item.Quota.Known {
+		t.Fatalf("expected empty agy response, got %+v", agyRefResp)
+	}
+	if refreshCalls.Load() != 1 {
+		t.Fatalf("legacy agy refresh must not invoke provider refresh, got %d calls", refreshCalls.Load())
+	}
 	r3 := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
 		"provider":    "opencode",
 		"account_key": "ws:oc1",

@@ -73,49 +73,6 @@ exec python3 -I -c ` + sshx.QuoteShell(ocDefaultModelScript) + ` "$1"`
 	return "sh -c " + sshx.QuoteShell(sh) + " corral " + sshx.QuoteShell(cwd)
 }
 
-// parseCodexConfigDefault extracts top-level model and model_reasoning_effort
-// from Codex's ~/.codex/config.toml (stopping at the first [table] header).
-func parseCodexConfigDefault(doc []byte) (model, effort string) {
-	for _, line := range strings.Split(string(doc), "\n") {
-		t := strings.TrimSpace(line)
-		if t == "" || strings.HasPrefix(t, "#") {
-			continue
-		}
-		if strings.HasPrefix(t, "[") {
-			break
-		}
-		k, v, ok := strings.Cut(t, "=")
-		if !ok {
-			continue
-		}
-		k = strings.TrimSpace(k)
-		v = strings.TrimSpace(v)
-		if i := strings.IndexByte(v, '#'); i >= 0 && !strings.HasPrefix(v, `"`) && !strings.HasPrefix(v, `'`) {
-			v = strings.TrimSpace(v[:i])
-		}
-		var val string
-		if len(v) >= 2 && v[0] == '"' {
-			if end := strings.IndexByte(v[1:], '"'); end >= 0 {
-				val = v[1 : 1+end]
-			}
-		} else if len(v) >= 2 && v[0] == '\'' {
-			if end := strings.IndexByte(v[1:], '\''); end >= 0 {
-				val = v[1 : 1+end]
-			}
-		}
-		if val == "" || len(val) > 128 {
-			continue
-		}
-		switch k {
-		case "model":
-			model = val
-		case "model_reasoning_effort":
-			effort = strings.ToLower(val)
-		}
-	}
-	return model, effort
-}
-
 func (s *Server) readOpenCodeDefaultModel(ctx context.Context, sess *term.Session, cwd string) string {
 	rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
 	defer rcancel()

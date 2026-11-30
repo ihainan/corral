@@ -85,3 +85,10 @@ export function modelChipView(opts: {
     useDefaultLabel: visible && !model,
   }
 }
+
+// Before the first message (no model recorded in the log or explicitly chosen
+// yet), never mark a picker row as "current" from a guessed default — otherwise
+// clicking that row leaves modelMoved === false and disables the Apply button.
+export function canMarkModelAsCurrent(shownModel?: string): boolean {
+  return !!shownModel
+}

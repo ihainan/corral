@@ -3704,48 +3704,30 @@ func (s *Server) convoFreshStatus(ctx context.Context, sess *term.Session, b *co
 	return s.convoFreshStatusInteractive(ctx, sess, b, false)
 }
 
-// convoFreshDefaultMeta reads the agent's configured default model (and effort
-// where present) for a newly started session with no conversation log yet,
-// cached briefly on st so polling does not repeat host config reads.
+// convoFreshDefaultMeta reads the configured default model for a newly started
+// OpenCode session with no conversation log yet (parsed on the host so config
+// files / credentials never leave the host), cached briefly on st.
+// Claude Code, Codex, and Antigravity do NOT read global config files here:
+// their fresh sessions display "Default model" and allow picking any model
+// directly from the picker.
 func (s *Server) convoFreshDefaultMeta(ctx context.Context, sess *term.Session, st *convoState) *convo.Meta {
 	if st == nil || st.bind == nil || sess == nil || sess.Client() == nil {
 		return nil
 	}
 	b := st.bind
+	if b.Agent != "opencode" {
+		return nil
+	}
 	forKey := b.Agent + ":" + strconv.FormatInt(b.PID, 10) + ":" + strconv.FormatInt(b.Start, 10)
 	if st.freshMetaFor == forKey && time.Since(st.freshMetaAt) < 30*time.Second {
 		return st.freshMeta
 	}
 	fctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	var model, effort string
-	switch b.Agent {
-	case "opencode":
-		model = s.readOpenCodeDefaultModel(fctx, sess, b.cwd)
-	case "claude":
-		if doc, none, err := readSettings(fctx, sess); err == nil {
-			if raw, has, perr := settingsModel(doc, none); perr == nil && has {
-				_ = json.Unmarshal(raw, &model)
-			}
-		}
-	case "codex":
-		if doc, none, err := readCodexConfig(fctx, sess); err == nil && !none {
-			model, effort = parseCodexConfigDefault(doc)
-		}
-	case "agy":
-		if doc, none, err := readAgySettings(fctx, sess); err == nil {
-			if raw, has, perr := settingsModel(doc, none); perr == nil && has {
-				_ = json.Unmarshal(raw, &model)
-			}
-		}
-	default:
-		return nil
-	}
-	model = strings.TrimSpace(model)
-	effort = strings.TrimSpace(effort)
+	model := strings.TrimSpace(s.readOpenCodeDefaultModel(fctx, sess, b.cwd))
 	var out *convo.Meta
-	if model != "" || effort != "" {
-		out = &convo.Meta{Model: model, Effort: effort}
+	if model != "" {
+		out = &convo.Meta{Model: model}
 	}
 	st.freshMetaFor, st.freshMetaAt, st.freshMeta = forKey, time.Now(), out
 	return out

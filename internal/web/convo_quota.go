@@ -272,11 +272,15 @@ func (q *quotaRuns) due(key string, now time.Time) bool {
 
 // quotaRefreshCommand has Claude Code answer its own /usage, as in its terminal,
 // which keeps what it fetched in its config. Nothing else of it is used: no tools,
-// servers, settings or session; nothing of what it prints is read. If the user's
-// Claude Code session (identified by pid > 0 via /proc/<pid>/environ) or shell
-// environment has CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC enabled, the refresh
-// is skipped so existing cached quota is kept without overriding the user's
-// preference. The limit is kept on the host too (a file's time, ~/.cache/corral).
+// servers, settings or session; nothing of what it prints is read.
+// Before running, it checks purely on the host (never transmitting env/config
+// contents back to the gateway; printing only "skipped" when bypassed):
+//  1. the login shell's CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC,
+//  2. /proc/<pid>/environ for pid when pid > 0, or all of the current user's
+//     running Claude Code processes when pid == 0 (e.g. Subscriptions page),
+//  3. ~/.claude/settings{.local,}.json's "env" object (and CLAUDE_CONFIG_DIR).
+//
+// The limit is kept on the host too (a file's time, ~/.cache/corral).
 // Fixed script; only the numeric pid is passed as $1.
 func quotaRefreshCommand(pid int64) string {
 	if pid < 0 {
@@ -284,11 +288,59 @@ func quotaRefreshCommand(pid int64) string {
 	}
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 command -v claude >/dev/null 2>&1 || exit 127
-if [ "$1" -gt 0 ] 2>/dev/null && [ -r "/proc/$1/environ" ]; then
-  _ne=$(tr '\0\n' '\n\001' <"/proc/$1/environ" 2>/dev/null | sed -n 's/^CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=//p' | head -1)
-  case "$_ne" in ''|0|false|FALSE) ;; *) exit 0;; esac
+_noness_on() { case "$1" in ''|0|false|FALSE|False) return 1;; *) return 0;; esac; }
+_proc_noness() {
+  [ -r "/proc/$1/environ" ] || return 1
+  _v=$(tr '\0\n' '\n\001' <"/proc/$1/environ" 2>/dev/null | sed -n 's/^CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=//p' | head -1)
+  _noness_on "$_v"
+}
+if _noness_on "${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-}"; then
+  printf 'skipped\n'; exit 0
 fi
-case "${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-}" in ''|0|false|FALSE) ;; *) exit 0;; esac
+if [ "$1" -gt 0 ] 2>/dev/null; then
+  if _proc_noness "$1"; then printf 'skipped\n'; exit 0; fi
+elif [ -d /proc ]; then
+  _me=$(id -u 2>/dev/null)
+  for _d in /proc/[0-9]*; do
+    [ -r "$_d/environ" ] && [ -r "$_d/comm" ] || continue
+    if [ -n "$_me" ] && [ -r "$_d/status" ]; then
+      _u=$(awk '/^Uid:/{print $2; exit}' "$_d/status" 2>/dev/null)
+      [ "$_u" = "$_me" ] || continue
+    fi
+    _cm=$(head -c 32 "$_d/comm" 2>/dev/null)
+    _is_cl=0
+    case "$_cm" in
+      claude) _is_cl=1;;
+      node|bun) tr '\0' ' ' <"$_d/cmdline" 2>/dev/null | grep -q 'claude' && _is_cl=1;;
+      [0-9]*.[0-9]*) case "$(readlink "$_d/exe" 2>/dev/null)" in */claude/*) _is_cl=1;; esac;;
+    esac
+    if [ "$_is_cl" = 1 ] && _proc_noness "${_d#/proc/}"; then
+      printf 'skipped\n'; exit 0
+    fi
+  done
+fi
+_cfg=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+for _sf in "$_cfg/settings.local.json" "$_cfg/settings.json" "$HOME/.claude/settings.local.json" "$HOME/.claude/settings.json"; do
+  [ -f "$_sf" ] && [ -r "$_sf" ] || continue
+  if command -v python3 >/dev/null 2>&1; then
+    _sv=$(python3 -I -c '
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        d = json.loads(f.read(65536))
+except Exception:
+    sys.exit(0)
+ev = d.get("env") if isinstance(d, dict) else None
+if isinstance(ev, dict):
+    v = ev.get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
+    if v is not None and str(v).strip().lower() not in ("", "0", "false"):
+        sys.stdout.write("1")
+' "$_sf" 2>/dev/null)
+  else
+    _sv=$(tr '\n' ' ' <"$_sf" 2>/dev/null | head -c 65536 | sed -n 's/.*"env"[ ]*:[ ]*{\([^}]*\)}.*/\1/p' | sed -n 's/.*"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"[ ]*:[ ]*"\{0,1\}\([^",} ]*\)"\{0,1\}.*/\1/p' | head -c 32)
+  fi
+  if _noness_on "$_sv"; then printf 'skipped\n'; exit 0; fi
+done
 cd "$HOME" || exit 1
 mkdir -p .cache/corral 2>/dev/null
 s=.cache/corral/usage-asked

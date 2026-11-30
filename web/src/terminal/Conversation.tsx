@@ -53,7 +53,7 @@ import { category, isNote, items, ms, partTime, sameEdits, toolName, verbOf, typ
 import { useThoughtTranslation } from './thoughtTranslate'
 import { parseApiError, type ParsedApiError } from './apiError'
 import { pickQuotaPlan, quotaPlanLabel, quotaTitleText } from './quotaPlan'
-import { modelChipView, shouldShowRuns } from './modelChipPolicy'
+import { canMarkModelAsCurrent, modelChipView, shouldShowRuns } from './modelChipPolicy'
 import { initialPickerHighlight, nextPickerHighlight } from './pickerNav'
 import { disambiguateCostModels } from './costFormat'
 import { formatPeerPlain, peerClickHow, resolvePeerSender, type ConvoPeerInfo, type PeerPickHow } from './peerSender'
@@ -3732,12 +3732,16 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
   const shownModel = model?.now || meta.model
   const shownEffort = effort?.now !== undefined ? effort.now : meta.effort
   // (The one it is on, as the rows tick it; and how hard it thinks now.)
+  // When no model is known yet (fresh session before the first message), never
+  // mark a guessed default row as current so picking any model enables Apply.
   const nowOf = (o: ModelOpt) =>
-    model!.byLog
-      ? !!shownModel && o.label === rowByLog(model!.list!, shownModel)
-      : model!.fresh && model!.list!.some((x) => x.current)
-        ? !!o.current
-        : !!shownModel && (modelName(shownModel).toLowerCase() === o.label.toLowerCase() || (!!o.slug && shownModel.toLowerCase() === o.slug.toLowerCase()))
+    !canMarkModelAsCurrent(shownModel)
+      ? false
+      : model!.byLog
+        ? o.label === rowByLog(model!.list!, shownModel!)
+        : model!.fresh && model!.list!.some((x) => x.current)
+          ? !!o.current
+          : modelName(shownModel!).toLowerCase() === o.label.toLowerCase() || (!!o.slug && shownModel!.toLowerCase() === o.slug.toLowerCase())
   const nowRow = model?.list ? model.list.find(nowOf) : undefined
   const nowEffort = merged ? shownEffort : meta.effort?.toLowerCase()
   const toModel = stage.model ?? nowRow?.label
