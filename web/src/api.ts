@@ -427,6 +427,8 @@ export interface HerdrAgent {
   parent_term_id?: string
   parent_session?: string
   lineage_source?: 'corral_spawn' | 'metadata' | 'tool_log' | 'manual'
+  // When status === 'blocked', the classified wait kind matching askTextData.json.
+  wait_kind?: 'approve' | 'question' | 'plan' | 'confirm' | 'relogin' | 'waiting'
 }
 
 export interface HerdrWorkspace {

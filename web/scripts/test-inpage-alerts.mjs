@@ -1,0 +1,330 @@
+import assert from 'node:assert/strict'
+import { existsSync, readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import ts from 'typescript'
+
+function loadTS(relPath, transforms = []) {
+  const full = fileURLToPath(new URL(relPath, import.meta.url))
+  let src = readFileSync(full, 'utf8')
+  for (const [from, to] of transforms) src = src.replace(from, to)
+  const { outputText } = ts.transpileModule(src, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  })
+  return import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
+}
+
+const logicMod = await loadTS('../src/components/inPageAlertsLogic.ts')
+const suppressMod = await loadTS('../src/components/inPageAlertSuppress.ts')
+const anchorMod = await loadTS('../src/components/inPageAlertAnchor.ts', [
+  ["import { onNavigate } from '../router'", 'const onNavigate = () => () => {}'],
+])
+const inPageSource = readFileSync(
+  fileURLToPath(new URL('../src/components/InPageAlerts.tsx', import.meta.url)),
+  'utf8',
+)
+const appCssSource = readFileSync(
+  fileURLToPath(new URL('../src/styles/app.css', import.meta.url)),
+  'utf8',
+)
+
+// 1. Alert classification: done & quiet suppressed (silent ACK), only needs & failed shown.
+{
+  const { classifyInPageAlert } = logicMod
+
+  assert.equal(classifyInPageAlert({ title: '已完成：WP2', kind: 'done' }), 'suppress')
+  assert.equal(classifyInPageAlert({ title: '已处理：WP2', kind: 'handled', quiet: true }), 'suppress')
+  assert.equal(classifyInPageAlert({ title: '会话已结束：WP2', kind: 'session_ended', quiet: true }), 'suppress')
+  assert.equal(classifyInPageAlert({ title: '任意静默消息', quiet: true }), 'suppress')
+  // Title fallback when kind is absent (e.g. older server payload)
+  assert.equal(classifyInPageAlert({ title: '已完成：重构接口' }), 'suppress')
+  assert.equal(classifyInPageAlert({ title: 'Done: Refactor API' }), 'suppress')
+  assert.equal(classifyInPageAlert({ title: '已处理：A' }), 'suppress')
+  assert.equal(classifyInPageAlert({ title: 'Handled: A' }), 'suppress')
+  assert.equal(classifyInPageAlert({ title: '会话已结束：A' }), 'suppress')
+  assert.equal(classifyInPageAlert({ title: 'Session ended: A' }), 'suppress')
+
+  // Needs you & failed are displayed.
+  assert.equal(classifyInPageAlert({ title: '需要批准：WP2', kind: 'needs' }), 'needs')
+  assert.equal(classifyInPageAlert({ title: '出错停止：Codex 任务', kind: 'failed' }), 'failed')
+  assert.equal(classifyInPageAlert({ title: '需要回答：数据库迁移' }), 'needs')
+  assert.equal(classifyInPageAlert({ title: '出错停止：构建失败' }), 'failed')
+  assert.equal(classifyInPageAlert({ title: 'Stopped with an error: Build' }), 'failed')
+  assert.equal(classifyInPageAlert({ title: '3 个任务在等你', kind: 'needs' }), 'needs')
+
+  // Test push passes through so OS notification delivery can be verified.
+  assert.equal(classifyInPageAlert({ title: 'Corral 测试通知', kind: 'test' }), 'passthrough')
+  assert.equal(classifyInPageAlert({ title: 'Corral test notification' }), 'passthrough')
+}
+
+// 2. Single-line pill copy & tooltip formatting.
+{
+  const { extractTaskName, formatPillLabel, formatPillTooltip } = logicMod
+
+  assert.equal(extractTaskName('需要批准：WP2 下载按钮'), 'WP2 下载按钮')
+  assert.equal(extractTaskName('Approval needed: WP2 Button'), 'WP2 Button')
+  assert.equal(extractTaskName('出错停止：编译任务'), '编译任务')
+  assert.equal(extractTaskName('Stopped with an error: Build'), 'Build')
+  assert.equal(extractTaskName('子智能体需要批准：API 文档'), 'API 文档')
+
+  assert.equal(formatPillLabel('需要批准：WP2 下载按钮', 'needs', 'zh-CN'), '需要你：WP2 下载按钮')
+  assert.equal(formatPillLabel('需要回答：重构日志', 'needs', 'zh-CN'), '需要你：重构日志')
+  assert.equal(formatPillLabel('出错停止：Codex 任务', 'failed', 'zh-CN'), '出错停止：Codex 任务')
+  assert.equal(formatPillLabel('Approval needed: WP2', 'needs', 'en'), 'Needs you: WP2')
+  assert.equal(formatPillLabel('Stopped with an error: Codex', 'failed', 'en'), 'Stopped with an error: Codex')
+  // Summary titles kept as-is without duplicating prefix
+  assert.equal(formatPillLabel('3 个任务在等你', 'needs', 'zh-CN'), '3 个任务在等你')
+  assert.equal(formatPillLabel('3 tasks waiting for you', 'needs', 'en'), '3 tasks waiting for you')
+
+  assert.equal(
+    formatPillTooltip('需要批准：WP2', '运行 npm test\ndev-box · Claude Code'),
+    '需要批准：WP2\n运行 npm test\ndev-box · Claude Code',
+  )
+  assert.equal(formatPillTooltip('出错停止：A', ''), '出错停止：A')
+}
+
+// 3. Queue semantics: only 1 visible pill, newer replaces older, +N overflow capped at 5.
+{
+  const {
+    INPAGE_AUTO_DISMISS_MS,
+    INPAGE_MAX_OVERFLOW,
+    INPAGE_MAX_QUEUE,
+    pushAlertQueue,
+    dismissAlertQueueItem,
+    dismissAlertQueueByTag,
+  } = logicMod
+
+  assert.equal(INPAGE_AUTO_DISMISS_MS, 10_000, 'auto-dismiss timeout is 10s')
+  assert.equal(INPAGE_MAX_OVERFLOW, 5, '+N dropdown lists at most 5 unseen items')
+  assert.equal(INPAGE_MAX_QUEUE, 6, '1 visible pill + up to 5 overflow items')
+
+  let q = []
+  for (let i = 1; i <= 8; i++) {
+    q = pushAlertQueue(q, {
+      id: i,
+      kind: i % 2 === 0 ? 'failed' : 'needs',
+      title: `需要批准：Task ${i}`,
+      body: `host · agent ${i}`,
+      url: `/agents?s=s1&pane=p${i}`,
+      tag: `tag-${i}`,
+    })
+  }
+  assert.equal(q.length, 6, 'queue caps at 1 visible + 5 overflow')
+  assert.equal(q[0].id, 8, 'newest alert replaces visible pill')
+  assert.deepEqual(
+    q.slice(1).map((x) => x.id),
+    [7, 6, 5, 4, 3],
+    'up to 5 previous unseen alerts stay in +N dropdown newest-first',
+  )
+
+  // Updating an existing tag replaces in-place and promotes to visible pill without duplicating.
+  q = pushAlertQueue(q, {
+    id: 9,
+    kind: 'failed',
+    title: '出错停止：Task 5',
+    body: 'rate limit',
+    url: '/agents?s=s1&pane=p5',
+    tag: 'tag-5',
+  })
+  assert.equal(q.length, 6)
+  assert.equal(q[0].id, 9)
+  assert.equal(q.filter((x) => x.tag === 'tag-5').length, 1)
+
+  // Dismissing current pill promotes next unseen item.
+  q = dismissAlertQueueItem(q, 9)
+  assert.equal(q[0].id, 8)
+  assert.equal(q.length, 5)
+
+  // Dismissing by tag removes matching item cleanly.
+  q = dismissAlertQueueByTag(q, 'tag-6')
+  assert.equal(q.some((x) => x.tag === 'tag-6'), false)
+  assert.equal(q.length, 4)
+}
+
+// 4. Top-right main content anchor computation across layouts (desktop, tablet, split, dock, dynamic header).
+{
+  const { computeTopRightAnchor } = anchorMod
+  const rect = (top, left, width, height) => ({ top, left, right: left + width, bottom: top + height, width, height })
+
+  // Standard page (1440px desktop): sidebar 224px on left, header 56px tall.
+  assert.deepEqual(
+    computeTopRightAnchor([rect(56, 224, 1216, 844)], 1440),
+    { top: 56, right: 0, left: 224 },
+  )
+
+  // Header grows dynamically (e.g., lineage bar or banner appears, 56 -> 92).
+  assert.deepEqual(
+    computeTopRightAnchor([rect(92, 224, 1216, 808)], 1440),
+    { top: 92, right: 0, left: 224 },
+  )
+
+  // Agents Chat side-by-side split with open right dock (360px wide): picks rightmost pane, stops before dock.
+  assert.deepEqual(
+    computeTopRightAnchor([rect(84, 280, 360, 790), rect(84, 641, 439, 790)], 1440),
+    { top: 84, right: 360, left: 280 },
+  )
+
+  // Stacked split panes (tablet portrait 820px): picks topmost pane at top-right.
+  assert.deepEqual(
+    computeTopRightAnchor([rect(96, 52, 768, 500), rect(597, 52, 768, 500)], 820),
+    { top: 96, right: 0, left: 52 },
+  )
+
+  // Tablet landscape (1180px) with open sidebar (260px) and tab bar + lineage bar (top=112).
+  assert.deepEqual(
+    computeTopRightAnchor([rect(112, 260, 920, 688)], 1180),
+    { top: 112, right: 0, left: 260 },
+  )
+
+  // Empty/hidden rects fall back cleanly to (0, 0, 0).
+  assert.deepEqual(computeTopRightAnchor([rect(0, 0, 0, 0)], 1440), {
+    top: 0,
+    right: 0,
+    left: 0,
+  })
+}
+
+// 5. UI, CSS, touch-target, reduced-motion, phone, and dead-code contracts.
+{
+  assert.equal(
+    existsSync(fileURLToPath(new URL('../src/components/composerTop.ts', import.meta.url))),
+    false,
+    'composerTop.ts deleted',
+  )
+  assert.ok(!appCssSource.includes('.inpage-alert-open'), 'Big blue Open button CSS removed')
+  assert.ok(!inPageSource.includes('inpage-alert-open'), 'Big blue Open button markup removed')
+  assert.ok(inPageSource.includes('if (disposition === \'suppress\') return true'), 'Done/quiet alerts ACK sw.js silently')
+  assert.ok(inPageSource.includes('window.innerWidth < PHONE_MAX_W'), 'Phone widths skip in-page pill so OS push stays active')
+  assert.ok(inPageSource.includes('isAlertTargetSuppressed'), 'Parent-banner dedup with WaitingSubagentsBar preserved')
+  assert.ok(inPageSource.includes('isAlertCoveredByTargets'), 'InPageAlerts evaluates full target list on summary alerts')
+  assert.ok(inPageSource.includes('onPushAlertDismiss'), 'InPageAlerts listens for server-side WS alert_dismiss')
+  assert.ok(
+    inPageSource.includes('onMouseEnter={() => setHovered(true)}') &&
+      inPageSource.includes('onMouseLeave={() => setHovered(false)}') &&
+      inPageSource.includes('onFocus={() => setFocused(true)}') &&
+      inPageSource.includes('setFocused(false)') &&
+      inPageSource.includes('shouldPauseAutoDismiss'),
+    'Auto-dismiss tracks hover and focus independently',
+  )
+  assert.ok(inPageSource.includes('is-leaving') && inPageSource.includes('prefers-reduced-motion'), 'Short fade-out respects prefers-reduced-motion')
+
+  const inpageStart = appCssSource.indexOf('/* In-page agent alerts')
+  const inpageEnd = appCssSource.indexOf('/* Host helper daemon section')
+  const css = appCssSource.slice(inpageStart, inpageEnd)
+  assert.ok(css.includes('height: 34px;'), 'Single-line pill height is 34px (within 32-36px)')
+  assert.ok(css.includes('max-width: min(360px,'), 'Pill max-width is 360px')
+  assert.ok(css.includes('@media (max-width: 759.98px)') && css.includes('.inpage-alerts { display: none; }'), 'Hidden at phone widths')
+  assert.ok(css.includes('@media (pointer: coarse)') && css.includes('.inpage-pill-main::after') && css.includes('.inpage-pill-close::after'), 'Coarse pointer uses transparent expanded hit areas >= 44px')
+  assert.ok(css.includes('@media (prefers-reduced-motion: reduce)'), 'Reduced motion disables fade animation')
+}
+
+// 6. Independent hover & focus pause state: mouseleave while keyboard focus
+// stays inside the capsule (or +N dropdown) MUST NOT resume auto-dismiss.
+{
+  const { shouldPauseAutoDismiss } = logicMod
+  assert.equal(shouldPauseAutoDismiss({ hovered: false, focused: false, menuOpen: false }), false)
+  // Mouse enters + keyboard focuses + mouse leaves -> still paused because focused=true.
+  assert.equal(shouldPauseAutoDismiss({ hovered: true, focused: true, menuOpen: false }), true)
+  assert.equal(shouldPauseAutoDismiss({ hovered: false, focused: true, menuOpen: false }), true)
+  // Mouse hovers without focus -> paused.
+  assert.equal(shouldPauseAutoDismiss({ hovered: true, focused: false, menuOpen: false }), true)
+  // Menu open without hover/focus -> paused.
+  assert.equal(shouldPauseAutoDismiss({ hovered: false, focused: false, menuOpen: true }), true)
+  // Focus leaves entire region AND unhovered AND menu closed -> resumes.
+  assert.equal(shouldPauseAutoDismiss({ hovered: false, focused: false, menuOpen: false }), false)
+}
+
+// 7. Summary alert suppression against parent WaitingSubagentsBar targets:
+//    - all covered -> suppressed (do not render pill)
+//    - partially covered -> NOT suppressed (render summary pill as usual)
+//    - missing targets -> NOT suppressed
+{
+  const { isAlertCoveredByTargets, normalizeAlertTargets } = logicMod
+  const { formatAgentTargetKey, setSuppressedAlertTargets, isAlertTargetSuppressed } = suppressMod
+
+  const subA = '/agents?s=sess1&pane=w1%3Ap2'
+  const subB = '/agents?s=sess1&pane=w1%3Ap3'
+  const other = '/agents?s=sess2&pane=w1%3Ap9'
+
+  setSuppressedAlertTargets('parent-summary-test', [
+    formatAgentTargetKey('sess1', 'w1:p2'),
+    formatAgentTargetKey('sess1', 'w1:p3'),
+  ])
+
+  const targetsAll = normalizeAlertTargets([subA, subB])
+  assert.equal(
+    isAlertCoveredByTargets('/agents?group=needs', targetsAll, isAlertTargetSuppressed),
+    true,
+    'summary alert whose targets are ALL suppressed by parent waiting bar is suppressed',
+  )
+
+  const targetsPartial = normalizeAlertTargets([subA, other])
+  assert.equal(
+    isAlertCoveredByTargets('/agents?group=needs', targetsPartial, isAlertTargetSuppressed),
+    false,
+    'summary alert with an uncovered target still displays',
+  )
+
+  assert.equal(
+    isAlertCoveredByTargets('/agents?group=needs', normalizeAlertTargets([]), isAlertTargetSuppressed),
+    false,
+    'summary alert without target list is not wrongly suppressed',
+  )
+
+  setSuppressedAlertTargets('parent-summary-test', [])
+  assert.equal(
+    isAlertCoveredByTargets('/agents?group=needs', targetsAll, isAlertTargetSuppressed),
+    false,
+    'once parent waiting bar clears, summary alert is no longer suppressed',
+  )
+}
+
+// 8. Page-side dismissed alert memory (tag -> seq, max 50 entries, 10m TTL):
+//    when WS alert_dismiss beats an in-flight SW handoff, older/equal seq is
+//    suppressed (and still ACKed to sw.js), while newer seq displays normally.
+{
+  const {
+    createDismissedAlertMemory,
+    INPAGE_DISMISS_MAX,
+    INPAGE_DISMISS_TTL_MS,
+  } = logicMod
+
+  assert.equal(INPAGE_DISMISS_MAX, 50)
+  assert.equal(INPAGE_DISMISS_TTL_MS, 10 * 60 * 1000)
+
+  const mem = createDismissedAlertMemory()
+  const t0 = 1_000_000
+
+  mem.record('pane-1', 2000, t0)
+  assert.equal(mem.isSuperseded('pane-1', 1500, t0 + 100), true, 'older seq is suppressed')
+  assert.equal(mem.isSuperseded('pane-1', 2000, t0 + 100), true, 'equal seq is suppressed')
+  assert.equal(mem.isSuperseded('pane-1', 2001, t0 + 100), false, 'newer seq displays normally')
+  assert.equal(mem.isSuperseded('pane-2', 1500, t0 + 100), false, 'unrelated tag not suppressed')
+  assert.equal(mem.isSuperseded('pane-1', undefined, t0 + 100), false, 'missing seq not falsely suppressed')
+
+  // Recording an older seq never downgrades a newer recorded seq.
+  mem.record('pane-1', 1000, t0 + 200)
+  assert.equal(mem.isSuperseded('pane-1', 1500, t0 + 300), true)
+
+  // TTL expiry after 10 minutes stops suppressing.
+  assert.equal(mem.isSuperseded('pane-1', 1500, t0 + INPAGE_DISMISS_TTL_MS + 1), false)
+
+  // Capacity cap: retains only the 50 most recent tags.
+  mem.clear()
+  for (let i = 1; i <= 55; i++) {
+    mem.record(`tag-${i}`, 5000, t0 + i)
+  }
+  assert.equal(mem.size(), 50)
+  assert.equal(mem.isSuperseded('tag-1', 4000, t0 + 100), false, 'evicted oldest tag')
+  assert.equal(mem.isSuperseded('tag-6', 4000, t0 + 100), true, 'retained 50th most recent tag')
+  assert.equal(mem.isSuperseded('tag-55', 4000, t0 + 100), true, 'retained newest tag')
+
+  // Static contract: InPageAlerts checks dismissedRef.current.isSuperseded and returns true (ACK).
+  assert.ok(
+    inPageSource.includes('createDismissedAlertMemory') &&
+      inPageSource.includes('dismissedRef.current.record(') &&
+      inPageSource.includes('if (dismissedRef.current.isSuperseded(tag, raw.seq))'),
+    'InPageAlerts tracks alert_dismiss (tag -> seq) and returns ACK true when superseded',
+  )
+}
+
+console.log('inpage-alerts tests passed')

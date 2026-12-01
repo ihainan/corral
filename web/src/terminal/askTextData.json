@@ -49,5 +49,61 @@
     { "pattern": "^Editing (.+)$", "zh": "要修改 $1 吗？" },
     { "pattern": "^Writing (.+)$", "zh": "要写入 $1 吗？" },
     { "pattern": "^Creating (.+)$", "zh": "要新建 $1 吗？" }
-  ]
+  ],
+  "waitKinds": {
+    "approve": {
+      "en": "Approval needed",
+      "zh": "需要批准",
+      "subEn": "Sub-agent approval needed",
+      "subZh": "子智能体需要批准",
+      "bannerEn": "Sub-agent \"{name}\" needs your approval",
+      "bannerZh": "子智能体「{name}」在等你批准"
+    },
+    "question": {
+      "en": "Question",
+      "zh": "需要回答",
+      "subEn": "Sub-agent question",
+      "subZh": "子智能体需要回答",
+      "bannerEn": "Sub-agent \"{name}\" has a question for you",
+      "bannerZh": "子智能体「{name}」在等你回答"
+    },
+    "plan": {
+      "en": "Plan to approve",
+      "zh": "计划待批准",
+      "subEn": "Sub-agent plan to approve",
+      "subZh": "子智能体计划待批准",
+      "bannerEn": "Sub-agent \"{name}\" has a plan to approve",
+      "bannerZh": "子智能体「{name}」有计划等你批准"
+    },
+    "confirm": {
+      "en": "Confirm needed",
+      "zh": "需要确认",
+      "subEn": "Sub-agent confirm needed",
+      "subZh": "子智能体需要确认",
+      "bannerEn": "Sub-agent \"{name}\" needs your confirmation",
+      "bannerZh": "子智能体「{name}」在等你确认"
+    },
+    "relogin": {
+      "en": "Sign-in needed",
+      "zh": "需要重新登录",
+      "subEn": "Sub-agent sign-in needed",
+      "subZh": "子智能体需要重新登录",
+      "bannerEn": "Sub-agent \"{name}\" needs you to sign in",
+      "bannerZh": "子智能体「{name}」需要你重新登录"
+    },
+    "waiting": {
+      "en": "Waiting for you",
+      "zh": "等你回复",
+      "subEn": "Sub-agent waiting for you",
+      "subZh": "子智能体等你回复",
+      "bannerEn": "Sub-agent \"{name}\" is waiting for you",
+      "bannerZh": "子智能体「{name}」在等你回复"
+    }
+  },
+  "waitMulti": {
+    "en": "{n} sub-agents waiting for you: {names}",
+    "zh": "{n} 个子智能体在等你：{names}",
+    "sepEn": ", ",
+    "sepZh": "、"
+  }
 }

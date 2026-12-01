@@ -1885,6 +1885,97 @@ button.gch-ut:hover { background: var(--term-hover); }
   flex: none; display: flex; align-items: center; gap: 12px; justify-content: space-between; padding: 8px 8px 8px 14px;
   border: 1px solid var(--term-warn-text); border-radius: var(--r-lg); background: var(--term-bg); font-size: var(--fs-ui); line-height: var(--lh-ui); font-weight: 500;
 }
+/* Parent conversation waiting-subagent banner, directly above the composer. */
+.convo-subwait {
+  flex: none; min-width: 0; max-width: 100%; box-sizing: border-box;
+  border: 1px solid color-mix(in srgb, var(--term-warn-text) 42%, var(--term-line));
+  border-radius: var(--r-lg);
+  background: color-mix(in srgb, var(--term-warn-text) 8%, var(--term-bg));
+  font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg);
+}
+.convo-subwait-single {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px;
+  min-width: 0; padding: 6px 8px 6px 12px;
+}
+.convo-subwait-ic {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  color: var(--term-warn-text);
+}
+.convo-subwait-text {
+  flex: 1 1 160px; min-width: 0; font-weight: 500; overflow-wrap: anywhere;
+}
+.convo-subwait-acts {
+  flex: none; display: inline-flex; align-items: center; gap: 6px; margin-left: auto; max-width: 100%;
+}
+.convo-subwait-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  min-height: 44px; min-width: 44px; padding: 0 12px;
+  border: 1px solid var(--term-line-strong); border-radius: var(--r);
+  background: var(--term-bg); color: var(--term-fg);
+  font: inherit; font-weight: 500; white-space: nowrap; cursor: pointer;
+}
+@media (hover: hover) {
+  .convo-subwait-btn:hover { background: var(--term-hover); }
+}
+.convo-subwait-btn.is-primary {
+  border-color: transparent; background: var(--accent); color: var(--accent-fg);
+}
+@media (hover: hover) {
+  .convo-subwait-btn.is-primary:hover { background: var(--accent-hover); }
+}
+.convo-subwait-btn:focus-visible,
+.convo-subwait-head:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: -2px; }
+.convo-subwait-head {
+  display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; min-height: 44px;
+  padding: 6px 12px; border: 0; border-radius: var(--r-lg); background: none;
+  color: inherit; font: inherit; font-weight: 500; text-align: left; cursor: pointer;
+}
+@media (hover: hover) {
+  .convo-subwait-head:hover { background: color-mix(in srgb, var(--term-warn-text) 6%, transparent); }
+}
+.convo-subwait-sum {
+  flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.convo-subwait-chev { flex: none; color: var(--term-fg-3); transition: transform 0.15s; }
+.convo-subwait-head[aria-expanded='true'] .convo-subwait-chev { transform: rotate(180deg); }
+.convo-subwait-fold {
+  display: grid; grid-template-rows: 0fr; overflow: hidden; opacity: 0;
+  transition: grid-template-rows 0.18s ease, opacity 0.18s ease;
+}
+.convo-subwait-fold.is-open { grid-template-rows: 1fr; opacity: 1; }
+.convo-subwait-fold > .convo-subwait-list { min-height: 0; transition: padding 0.18s ease; }
+.convo-subwait-fold:not(.is-open) > .convo-subwait-list { padding-top: 0; padding-bottom: 0; border-top-width: 0; }
+@media (prefers-reduced-motion: reduce) {
+  .convo-subwait-chev, .convo-subwait-fold, .convo-subwait-fold > .convo-subwait-list { transition: none; }
+}
+.convo-subwait-list {
+  display: flex; flex-direction: column; gap: 4px; min-width: 0;
+  max-height: min(32vh, 240px); overflow-y: auto; overscroll-behavior: contain;
+  padding: 6px 8px; border-top: 1px solid color-mix(in srgb, var(--term-warn-text) 24%, var(--term-line));
+}
+.convo-subwait-row {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0;
+  padding: 4px 6px; border-radius: var(--r);
+}
+.convo-subwait-row-info {
+  flex: 1 1 140px; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px;
+}
+.convo-subwait-row-title {
+  min-width: 0; font-weight: 500; overflow-wrap: anywhere;
+}
+.convo-subwait-row-kind {
+  flex: none; padding: 2px 8px; border-radius: 999px;
+  background: color-mix(in srgb, var(--term-warn-text) 14%, transparent);
+  color: var(--term-warn-text); font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500;
+}
+@media (max-width: 640px) {
+  .convo-subwait-single { padding: 6px 8px 6px 10px; gap: 6px 8px; }
+  .convo-subwait-text { flex: 1 1 140px; }
+}
+@media (forced-colors: active) {
+  .convo-subwait { border: 1px solid CanvasText; }
+  .convo-subwait-btn { border: 1px solid ButtonText; }
+}
 .convo-bar-pick {
   flex: 1; min-width: 0; display: flex; align-items: center; gap: 4px; border: 0; background: none; padding: 0;
   color: inherit; font: inherit; text-align: left; cursor: pointer;

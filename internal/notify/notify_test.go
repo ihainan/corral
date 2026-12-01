@@ -1006,3 +1006,313 @@ func TestHeldItemUpgradedToFailedShipsInSummaryAndWebhook(t *testing.T) {
 		t.Fatalf("replace already-sent tag outcome = %v, want SendSent", out)
 	}
 }
+
+// TestSummaryNoteCarriesTargets verifies that:
+//   - Normal rate-limit summary notes keep deduplicated Targets in the
+//     marshaled push payload;
+//   - Missing URL on any item omits Targets so the client does not wrongly
+//     suppress the summary;
+//   - A 50-target summary whose raw JSON exceeds 4096 bytes drops Targets via
+//     marshalPushPayload so the encrypted Web Push stays within the 4096-byte
+//     limit and delivers cleanly;
+//   - Any oversized note sheds optional fields progressively to stay within
+//     maxPushPayloadBytes.
+func TestSummaryNoteCarriesTargets(t *testing.T) {
+	note := buildSummaryNote([]SummaryItem{
+		{Tag: "t1", URL: "/agents?s=s1&pane=w1%3Ap2", NameEn: "A", NameZh: "A", Kind: SummaryNeeds, Subagent: true},
+		{Tag: "t2", URL: "/agents?s=s1&pane=w1%3Ap3", NameEn: "B", NameZh: "B", Kind: SummaryNeeds, Subagent: true},
+		{Tag: "t3", URL: "/agents?s=s1&pane=w1%3Ap2", NameEn: "A2", NameZh: "A2", Kind: SummaryFailed, Subagent: true},
+	})
+	want := []string{"/agents?s=s1&pane=w1%3Ap2", "/agents?s=s1&pane=w1%3Ap3"}
+	if len(note.Targets) != len(want) || note.Targets[0] != want[0] || note.Targets[1] != want[1] {
+		t.Fatalf("summary Targets = %v, want %v", note.Targets, want)
+	}
+	normalPayload := marshalPushPayload(note)
+	if len(normalPayload) > maxPushPayloadBytes {
+		t.Fatalf("normal summary payload = %d bytes, want <= %d", len(normalPayload), maxPushPayloadBytes)
+	}
+	var decodedNormal Note
+	if err := json.Unmarshal(normalPayload, &decodedNormal); err != nil {
+		t.Fatalf("unmarshal normal payload: %v", err)
+	}
+	if len(decodedNormal.Targets) != 2 {
+		t.Fatalf("normal summary kept Targets = %v, want 2 targets", decodedNormal.Targets)
+	}
+
+	// Missing URL on any item omits Targets so the client will not wrongly suppress.
+	incomplete := buildSummaryNote([]SummaryItem{
+		{Tag: "t1", URL: "/agents?s=s1&pane=w1%3Ap2", NameEn: "A", NameZh: "A", Kind: SummaryNeeds},
+		{Tag: "t2", URL: "", NameEn: "B", NameZh: "B", Kind: SummaryNeeds},
+	})
+	if len(incomplete.Targets) != 0 {
+		t.Fatalf("incomplete summary Targets = %v, want empty", incomplete.Targets)
+	}
+
+	// 50-target summary: raw JSON exceeds 4096 bytes; marshalPushPayload strips
+	// Targets so the payload fits comfortably within maxPushPayloadBytes and
+	// encrypts + delivers end-to-end without error.
+	many := make([]SummaryItem, 50)
+	for i := range many {
+		many[i] = SummaryItem{
+			Tag:      fmt.Sprintf("agent-%02d", i),
+			URL:      fmt.Sprintf("/agents?s=0123456789abcdef0123456789abcdef&pane=workspace-01%%3Apane-%04d", i),
+			NameEn:   fmt.Sprintf("Task %02d", i),
+			NameZh:   fmt.Sprintf("任务 %02d", i),
+			Kind:     SummaryNeeds,
+			Subagent: true,
+		}
+	}
+	bigNote := buildSummaryNote(many)
+	rawBig, _ := json.Marshal(bigNote)
+	if len(rawBig) <= 4096 {
+		t.Fatalf("expected 50-target raw JSON > 4096 bytes to reproduce overflow, got %d", len(rawBig))
+	}
+	safeBig := marshalPushPayload(bigNote)
+	if len(safeBig) > maxPushPayloadBytes {
+		t.Fatalf("safe 50-target payload = %d bytes, want <= %d", len(safeBig), maxPushPayloadBytes)
+	}
+	var decodedBig Note
+	if err := json.Unmarshal(safeBig, &decodedBig); err != nil {
+		t.Fatalf("unmarshal safe big payload: %v", err)
+	}
+	if len(decodedBig.Targets) != 0 {
+		t.Fatalf("oversized summary should strip Targets, got %d", len(decodedBig.Targets))
+	}
+	if decodedBig.Title == "" || decodedBig.URL != "/agents?group=needs" {
+		t.Fatalf("stripped summary lost core fields: %+v", decodedBig)
+	}
+
+	// End-to-end Web Push encryption & delivery of the 50-target summary succeeds.
+	ctx := context.Background()
+	var pushes atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pushes.Add(1)
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer srv.Close()
+	n, st := newTestNotifier(t, Options{
+		ExtraPushHosts: []string{"127.0.0.1"},
+		LoginValid:     func(context.Context, string) (bool, error) { return true, nil },
+		Transport:      srv.Client().Transport,
+	})
+	u, err := st.CreateUser(ctx, "bigsummary", "", "x", store.RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateLoginSession(ctx, "lh", u.ID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	s := testSubscription(t, srv.URL+"/push")
+	s.UserID, s.LoginHash = u.ID, "lh"
+	if _, err := st.SavePushSubscription(ctx, s, 10); err != nil {
+		t.Fatal(err)
+	}
+	if out := n.SendWithOutcome(ctx, u.ID, bigNote); out != SendSent {
+		t.Fatalf("SendWithOutcome(bigNote) = %v, want SendSent", out)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && pushes.Load() < 1 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if pushes.Load() != 1 {
+		t.Fatalf("50-target summary pushes delivered = %d, want 1", pushes.Load())
+	}
+
+	// Any oversized regular note sheds optional Actions/Body to stay <= maxPushPayloadBytes.
+	hugeNote := Note{
+		Title:   "Approval needed: Build",
+		TitleZh: "需要批准：Build",
+		Body:    strings.Repeat("x", 4000),
+		BodyZh:  strings.Repeat("字", 1500),
+		URL:     "/agents?s=s1&pane=p1",
+		Tag:     "huge",
+		Actions: []Action{{Action: "y", Title: "Approve", TitleZh: "批准"}},
+		Answer:  "tok-123",
+		Kind:    "needs",
+	}
+	safeHuge := marshalPushPayload(hugeNote)
+	if len(safeHuge) > maxPushPayloadBytes {
+		t.Fatalf("huge regular note payload = %d bytes, want <= %d", len(safeHuge), maxPushPayloadBytes)
+	}
+}
+
+// TestAllSkippedDoneDoesNotConsumeQuotaOrBlockFailed covers fix4 item 1:
+//   - Repro A: all-skipped done must not block a subsequent same-tag failed
+//     within minGap, AND even a partially-skipped (sent) done must not block
+//     a subsequent same-tag failed/needs within minGap.
+//   - Repro B: 10 all-skipped done alerts within a minute must not consume the
+//     per-minute rate limit, so a following non-summarizable terminal OSC alert
+//     (Kind="needs", SummaryKind=SummaryNone) is still delivered.
+//   - Partial skip (at least one unfocused device receives the done alert)
+//     still accounts normally against rateMax.
+//   - All-skipped Replace ("handled") still invokes onSkipReplace with seq > 0.
+func TestAllSkippedDoneDoesNotConsumeQuotaOrBlockFailed(t *testing.T) {
+	ctx := context.Background()
+	var hitMu sync.Mutex
+	hits := map[string]int{}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitMu.Lock()
+		hits[r.URL.Path]++
+		hitMu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer srv.Close()
+
+	countOf := func(path string) int {
+		hitMu.Lock()
+		defer hitMu.Unlock()
+		return hits[path]
+	}
+	waitCount := func(path string, want int) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if countOf(path) >= want {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("push count for %s = %d, want >= %d", path, countOf(path), want)
+	}
+
+	n, st := newTestNotifier(t, Options{
+		ExtraPushHosts: []string{"127.0.0.1"},
+		LoginValid:     func(context.Context, string) (bool, error) { return true, nil },
+		Transport:      srv.Client().Transport,
+		RateMax:        10,
+		RateWindow:     time.Minute,
+	})
+
+	u1, err := st.CreateUser(ctx, "all-focused", "", "x", store.RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateLoginSession(ctx, "lh1", u1.ID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	ep1 := srv.URL + "/push/u1-A"
+	hash1 := EndpointHash(ep1)
+	s1 := testSubscription(t, ep1)
+	s1.UserID, s1.LoginHash = u1.ID, "lh1"
+	if _, err := st.SavePushSubscription(ctx, s1, 10); err != nil {
+		t.Fatal(err)
+	}
+
+	// Second user with two devices: A focused, B unfocused (partial skip).
+	u2, err := st.CreateUser(ctx, "partial-focused", "", "x", store.RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateLoginSession(ctx, "lh2a", u2.ID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateLoginSession(ctx, "lh2b", u2.ID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	ep2A := srv.URL + "/push/u2-A"
+	ep2B := srv.URL + "/push/u2-B"
+	hash2A := EndpointHash(ep2A)
+	s2A := testSubscription(t, ep2A)
+	s2A.UserID, s2A.LoginHash = u2.ID, "lh2a"
+	s2B := testSubscription(t, ep2B)
+	s2B.UserID, s2B.LoginHash = u2.ID, "lh2b"
+	if _, err := st.SavePushSubscription(ctx, s2A, 10); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SavePushSubscription(ctx, s2B, 10); err != nil {
+		t.Fatal(err)
+	}
+
+	var skipMu sync.Mutex
+	type skipEvent struct {
+		userID int64
+		hash   string
+		tag    string
+		seq    int64
+	}
+	var skippedReplaces []skipEvent
+	n.SetSkipFocusedSubscription(
+		func(userID int64, endpointHash string) bool {
+			return (userID == u1.ID && endpointHash == hash1) || (userID == u2.ID && endpointHash == hash2A)
+		},
+		func(userID int64, endpointHash, tag string, seq int64) {
+			skipMu.Lock()
+			skippedReplaces = append(skippedReplaces, skipEvent{userID: userID, hash: endpointHash, tag: tag, seq: seq})
+			skipMu.Unlock()
+		},
+	)
+
+	// Repro A (all subscriptions focused): done is dropped before accounting;
+	// immediate same-tag failed is NOT blocked by minGap and delivers to A.
+	if out := n.SendWithOutcome(ctx, u1.ID, Note{
+		Title: "Done: P1", URL: "/agents?s=s1&pane=p1", Tag: "pane-1", Kind: "done",
+	}); out != SendDropped {
+		t.Fatalf("all-skipped done outcome = %v, want SendDropped", out)
+	}
+	if out := n.SendWithOutcome(ctx, u1.ID, Note{
+		Title: "Stopped with an error: P1", URL: "/agents?s=s1&pane=p1", Tag: "pane-1", Kind: "failed", SummaryKind: SummaryFailed,
+	}); out != SendSent {
+		t.Fatalf("same-tag failed after all-skipped done outcome = %v, want SendSent", out)
+	}
+	waitCount("/push/u1-A", 1)
+
+	// Repro B (all subscriptions focused): 10 done alerts on distinct panes
+	// consume ZERO rate-limit quota; subsequent OSC needs alert (SummaryNone)
+	// still delivers instead of being permanently dropped.
+	for i := 0; i < 10; i++ {
+		if out := n.SendWithOutcome(ctx, u1.ID, Note{
+			Title: fmt.Sprintf("Done: %d", i), URL: "/agents?s=s1&pane=p", Tag: fmt.Sprintf("done-%d", i), Kind: "done",
+		}); out != SendDropped {
+			t.Fatalf("all-skipped done #%d outcome = %v, want SendDropped", i, out)
+		}
+	}
+	if out := n.SendWithOutcome(ctx, u1.ID, Note{
+		Title: "Terminal alert", URL: "/t/sess1", Tag: "osc-1", Kind: "needs", SummaryKind: SummaryNone,
+	}); out != SendSent {
+		t.Fatalf("OSC needs after 10 all-skipped dones outcome = %v, want SendSent", out)
+	}
+	waitCount("/push/u1-A", 2)
+
+	// All-skipped Replace ("handled") still returns SendDropped and invokes onSkipReplace with seq > 0.
+	if out := n.SendWithOutcome(ctx, u1.ID, Note{
+		Title: "Handled: P1", URL: "/agents?s=s1&pane=p1", Tag: "pane-1", Kind: "handled", Replace: true, Quiet: true,
+	}); out != SendDropped {
+		t.Fatalf("all-skipped handled outcome = %v, want SendDropped", out)
+	}
+	skipMu.Lock()
+	if len(skippedReplaces) != 1 || skippedReplaces[0].tag != "pane-1" || skippedReplaces[0].hash != hash1 || skippedReplaces[0].seq <= 0 {
+		t.Fatalf("skippedReplaces = %+v, want 1 entry for u1/pane-1 with seq>0", skippedReplaces)
+	}
+	skipMu.Unlock()
+
+	// Partial skip (u2: A focused, B unfocused): done still sends to B and
+	// charges rate-limit quota; same-tag failed immediately after done STILL
+	// passes minGap and reaches both A and B; 10 sent alerts DO hit rateMax.
+	if out := n.SendWithOutcome(ctx, u2.ID, Note{
+		Title: "Done: Shared", URL: "/agents?s=s1&pane=p2", Tag: "u2-p2", Kind: "done",
+	}); out != SendSent {
+		t.Fatalf("partially-skipped done outcome = %v, want SendSent", out)
+	}
+	waitCount("/push/u2-B", 1)
+	if out := n.SendWithOutcome(ctx, u2.ID, Note{
+		Title: "Stopped with an error: Shared", URL: "/agents?s=s1&pane=p2", Tag: "u2-p2", Kind: "failed", SummaryKind: SummaryFailed,
+	}); out != SendSent {
+		t.Fatalf("same-tag failed after sent done outcome = %v, want SendSent", out)
+	}
+	waitCount("/push/u2-A", 1)
+	waitCount("/push/u2-B", 2)
+
+	// Fill remaining 8 slots of rateMax=10 with partially-skipped dones -> 11th is rate-limited.
+	for i := 0; i < 8; i++ {
+		if out := n.SendWithOutcome(ctx, u2.ID, Note{
+			Title: fmt.Sprintf("Done %d", i), URL: "/agents?s=s1&pane=p", Tag: fmt.Sprintf("u2-d-%d", i), Kind: "done",
+		}); out != SendSent {
+			t.Fatalf("partially-skipped done #%d outcome = %v, want SendSent", i, out)
+		}
+	}
+	if out := n.SendWithOutcome(ctx, u2.ID, Note{
+		Title: "Done over limit", URL: "/agents?s=s1&pane=p", Tag: "u2-over", Kind: "done",
+	}); out != SendDropped {
+		t.Fatalf("partially-skipped done past rateMax outcome = %v, want SendDropped", out)
+	}
+}

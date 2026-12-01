@@ -3,6 +3,41 @@ import { local } from './storage'
 
 export type PushState = 'unsupported' | 'needs-home-screen' | 'denied' | 'off' | 'on'
 
+export const PUSH_SUBSCRIPTION_CHANGE_EVENT = 'corral:push-subscription-change'
+
+function notifyPushSubChange() {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event(PUSH_SUBSCRIPTION_CHANGE_EVENT))
+  }
+}
+
+// pushEndpointHash returns the lowercase SHA-256 hex digest of this browser's
+// active Web Push subscription endpoint (or '' if push is not subscribed).
+export async function pushEndpointHash(): Promise<string> {
+  if (
+    typeof navigator === 'undefined' ||
+    !('serviceWorker' in navigator) ||
+    typeof window === 'undefined' ||
+    !('PushManager' in window) ||
+    !globalThis.crypto?.subtle
+  ) {
+    return ''
+  }
+  try {
+    const reg = await navigator.serviceWorker.getRegistration()
+    const sub = await reg?.pushManager.getSubscription()
+    const endpoint = sub?.endpoint
+    if (!endpoint) return ''
+    const buf = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(endpoint))
+    const bytes = new Uint8Array(buf)
+    let hex = ''
+    for (let i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, '0')
+    return hex
+  } catch {
+    return ''
+  }
+}
+
 const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
 const standalone = window.matchMedia('(display-mode: standalone)').matches || (navigator as any).standalone === true
 
@@ -45,6 +80,7 @@ export async function enablePush(publicKey: string): Promise<PushState> {
     if (!existing) await sub.unsubscribe().catch(() => {})
     throw e
   }
+  notifyPushSubChange()
   return 'on'
 }
 
@@ -59,6 +95,7 @@ export async function syncPush(): Promise<boolean> {
     const sub = await reg?.pushManager.getSubscription()
     if (!sub) return true
     await api('POST', '/api/push/subscriptions', subBody(sub))
+    notifyPushSubChange()
     return true
   } catch {
     return false
@@ -71,6 +108,7 @@ export async function disablePush(): Promise<void> {
   if (!sub) return
   await api('DELETE', '/api/push/subscriptions', { endpoint: sub.endpoint }).catch(() => {})
   await sub.unsubscribe()
+  notifyPushSubChange()
 }
 
 // offerAlerts asks, now and then, whether this device should get alerts:

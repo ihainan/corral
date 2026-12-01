@@ -1,6 +1,6 @@
 import { askTask, taskTaken, TASK_ASK_FOR, type TaskAsked } from './bgTaskOpen'
 import { DRAFTS_EVENT, hasAgentDraft } from './drafts'
-import { createContext, Fragment, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { createContext, Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { Activity, ArrowDown, History, ArrowDownAZ, ArrowUp, ArrowUpDown, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, PencilLine, GitBranch, GitFork, Hand, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageCircleQuestion, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareTerminal, Target, TextCursorInput, TriangleAlert, WifiOff, X } from 'lucide-react'
 import { t, getLang, relTime, type I18nKey } from '../i18n'
@@ -11,7 +11,7 @@ import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { asHeld, buildAgentGroups, dayStart, FOLDED, foldAt, hasBgCli, isLiveBlocked, listOrder, pinned, rowMatchesQuery, splitRowTasks, visibleCliAgents, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
 import { agentStatusMark, conversationRunningItems, filterHostCmds, stampAgeMs } from './sideState'
 import { copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
-import { trackComposerElement } from '../components/composerTop'
+import { setSuppressedAlertTargets } from '../components/inPageAlertSuppress'
 import { useCorraldSideBanner } from '../components/CorraldHintBanner'
 import { saveFile } from '../saveFile'
 import { StatusItem, usePhoneScreen, useWorkbench } from '../workbench'
@@ -43,6 +43,8 @@ import { AgentIcon, ModelGlyph } from './agentIcons'
 import { matchQuery } from './agents'
 import { callOut, keptEntries } from './conversation'
 import { convoNoneCopy } from './convoLocateState'
+import { collectWaitingAlertTargets, selectWaitingConfirmedChildren } from './waitingSubagents'
+import { WaitingSubagentsBar } from './WaitingSubagentsBar'
 import { ShowTerminal } from './showTerminal'
 import { FileTypeIcon } from './fileIcons'
 import { categoryIcon, stepIcon, taskIcon, ThinkIcon, WorkIcon } from './stepIcons'
@@ -260,7 +262,17 @@ export function holdSideScroll() {
 
 export interface ConvoLineageBar {
   parent?: { key: string; title: string; status: ConvoListRow['status']; onPick: () => void }
-  children: { key: string; title: string; where?: string; status: ConvoListRow['status']; onPick: () => void }[]
+  children: {
+    key: string
+    title: string
+    where?: string
+    status: ConvoListRow['status']
+    lost?: boolean
+    waitKind?: string
+    lineageSource?: string
+    alertTargets?: string[]
+    onPick: () => void
+  }[]
   splitKey?: string
   canSplit?: boolean
   onSplitChild?: (key: string) => void
@@ -2036,9 +2048,25 @@ export function ConversationView({
     : curRowForLineage
       ? rows
           .filter((r) => r.parentKey === curRowForLineage.key)
-          .map((c) => ({ key: c.key, title: c.title, where: c.where, status: c.liveStatus ?? c.status, onPick: c.onPick }))
+          .map((c) => ({
+            key: c.key,
+            title: c.title,
+            where: c.where,
+            status: c.liveStatus ?? c.status,
+            lost: c.lost,
+            waitKind: c.waitKind,
+            lineageSource: c.lineageSource,
+            onPick: c.onPick,
+          }))
       : []
   const canSplitNow = !!lineageBar?.canSplit && (viewW === 0 || viewW >= SPLIT_MIN_W)
+  const waitingChildren = selectWaitingConfirmedChildren(lineageChildren)
+  const suppressOwner = useId()
+  const waitingAlertTargetsKey = active && !termShown ? collectWaitingAlertTargets(waitingChildren).join('\n') : ''
+  useEffect(() => {
+    setSuppressedAlertTargets(suppressOwner, waitingAlertTargetsKey ? waitingAlertTargetsKey.split('\n') : [])
+    return () => setSuppressedAlertTargets(suppressOwner, [])
+  }, [suppressOwner, waitingAlertTargetsKey])
   const preferredChild =
     lineageChildren.find((c) => c.status === 'blocked') ??
     lineageChildren.find((c) => c.status === 'working') ??
@@ -2575,7 +2603,7 @@ export function ConversationView({
         )}
       </div>
       {!termShown && (
-      <div className="convo-dock" ref={trackComposerElement}>
+      <div className="convo-dock">
         {convo.status === 'ready' && convo.tasks && <Tasks tasks={convo.tasks} fold={!!ask} />}
         {/* (Asked from the screen: also where its log is not read.) */}
         {(convo.status === 'ready' || convo.status === 'none') && ask && (
@@ -2595,6 +2623,9 @@ export function ConversationView({
             <span>{t('convo.waiting', { agent: agentName(convo.bind?.agent ?? agent?.program) })}</span>
             <button type="button" className="btn btn-primary" onClick={onReply ?? onShowTerminal}>{t(onReply ? 'convo.answer' : 'convo.answerThere')}</button>
           </div>
+        )}
+        {waitingChildren.length > 0 && (
+          <WaitingSubagentsBar items={waitingChildren} canSplit={canSplitNow} onSplit={lineageBar?.onSplitChild} />
         )}
         {/* (Last over the composer, which it sits on as one piece.) */}
         {convo.status === 'ready' && runningItems.length > 0 && (
@@ -8322,6 +8353,20 @@ function waitText(tool?: ConvoTool): string {
 // known (never read) or nothing says more than its state.
 // since: when its state last changed (ms): what was kept before then is not
 // of this state and says nothing (a new turn begun, a process replaced).
+export function waitKindOfKept(sessionId: string, pane: string | undefined, since?: number): string | undefined {
+  const k = keptEntries(sessionId, pane)
+  if (!k || (since && k.at < since)) return undefined
+  const es = k.entries.filter((e) => !e.gone)
+  let i = es.length - 1
+  while (i >= 0 && !(es[i].role === 'user' && !es[i].mid)) i--
+  const parts = es.slice(i + 1).flatMap((e) => (e.role === 'assistant' ? e.parts : []))
+  const open = [...parts].reverse().find((p) => p.kind === 'tool' && p.tool && !p.tool.done)
+  if (!open?.tool) return undefined
+  if (open.tool.name === 'AskUserQuestion') return 'question'
+  if (open.tool.name === 'ExitPlanMode') return 'plan'
+  return 'approve'
+}
+
 export function glanceOf(sessionId: string, pane: string | undefined, status: string, since?: number): string {
   if (status !== 'blocked' && status !== 'working' && status !== 'done') return ''
   const k = keptEntries(sessionId, pane)

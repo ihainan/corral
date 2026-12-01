@@ -2,7 +2,6 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } f
 import { Keyboard } from 'lucide-react'
 import type { SpecialKey } from './keys'
 import { t } from '../i18n'
-import { trackComposerElement } from '../components/composerTop'
 import { builtins, isBuiltin, longOf, type KeyLayout, type LayoutKey } from './layout'
 
 export type ModState = 'off' | 'once' | 'lock'
@@ -178,7 +177,6 @@ export function KeyBar(p: KeyBarProps) {
     const keys = keysOf()
     if (keys.length && !keys.some((k) => k.tabIndex === 0)) keys[0].tabIndex = 0
   })
-  useLayoutEffect(() => trackComposerElement(barRef.current), [])
   const roam = (e: React.KeyboardEvent) => {
     if (e.altKey || e.ctrlKey || e.metaKey) return // (a chord is not a move along the bar)
     const keys = keysOf()

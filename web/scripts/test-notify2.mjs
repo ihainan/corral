@@ -7,7 +7,7 @@ const swSource = readFileSync(fileURLToPath(new URL('../public/sw.js', import.me
 const settingsSource = readFileSync(fileURLToPath(new URL('../src/pages/Settings.tsx', import.meta.url)), 'utf8')
 const appCssSource = readFileSync(fileURLToPath(new URL('../src/styles/app.css', import.meta.url)), 'utf8')
 const inPageSource = readFileSync(fileURLToPath(new URL('../src/components/InPageAlerts.tsx', import.meta.url)), 'utf8')
-const composerTopSource = readFileSync(fileURLToPath(new URL('../src/components/composerTop.ts', import.meta.url)), 'utf8')
+const anchorSource = readFileSync(fileURLToPath(new URL('../src/components/inPageAlertAnchor.ts', import.meta.url)), 'utf8')
 const conversationSource = readFileSync(fileURLToPath(new URL('../src/terminal/Conversation.tsx', import.meta.url)), 'utf8')
 const terminalPageSource = readFileSync(fileURLToPath(new URL('../src/pages/Terminal.tsx', import.meta.url)), 'utf8')
 const keyBarSource = readFileSync(fileURLToPath(new URL('../src/terminal/KeyBar.tsx', import.meta.url)), 'utf8')
@@ -159,7 +159,20 @@ function loadSw({
     await waited
   }
 
-  return { emitPush, emitClick, shown, openedWindows, cacheStore }
+  async function emitMessage(data) {
+    let waited = Promise.resolve()
+    const fn = listeners.get('message')
+    assert.ok(fn, 'message listener registered')
+    fn({
+      data,
+      waitUntil: (p) => {
+        waited = p
+      },
+    })
+    await waited
+  }
+
+  return { emitPush, emitClick, emitMessage, shown, openedWindows, cacheStore, selfObj }
 }
 
 // Mirror of InPageAlerts.tsx shouldAcceptHandoff(deadline, now).
@@ -451,30 +464,246 @@ for (const path of ['/login', '/w/abc123']) {
   assert.deepEqual(sw2.openedWindows, ['https://corral.test/agents?group=needs'])
 }
 
+// 7b. Done alert with focused window hands off with kind='done'; once the page
+// ACKs (without showing a pill), sw.js must NOT fall back to an OS notification.
+// With no focused window, sw.js still delivers the OS notification as usual.
+{
+  const posted = []
+  const focusedClient = makeAckingClient('https://corral.test/agents', posted, { ack: true })
+  const swFocused = loadSw({ clients: [focusedClient] })
+  await swFocused.emitPush({
+    title: 'Done: Build',
+    title_zh: '已完成：Build',
+    body: 'web · Claude Code',
+    body_zh: 'web · Claude Code',
+    url: '/agents?s=s1&pane=p2',
+    tag: 'tag-done-focused',
+    kind: 'done',
+    seq: 600,
+  })
+  assert.equal(posted.length, 1, 'focused window receives done alert handoff')
+  assert.equal(posted[0].t, 'inpage-alert')
+  assert.equal(posted[0].alert.kind, 'done', 'sw.js forwards kind to in-page handler')
+  assert.equal(swFocused.shown.length, 0, 'acknowledged done alert suppresses OS notification when focused')
+
+  const swUnfocused = loadSw({ clients: [] })
+  await swUnfocused.emitPush({
+    title: 'Done: Build',
+    title_zh: '已完成：Build',
+    body: 'web · Claude Code',
+    body_zh: 'web · Claude Code',
+    url: '/agents?s=s1&pane=p2',
+    tag: 'tag-done-unfocused',
+    kind: 'done',
+    seq: 601,
+  })
+  assert.equal(swUnfocused.shown.length, 1, 'done alert still delivers OS notification when no window is focused')
+
+  // Upgraded failure replacement (replace: true, kind: 'failed') still hands off
+  // to the focused page instead of silently dismissing.
+  const postedFail = []
+  const focusedFail = makeAckingClient('https://corral.test/agents', postedFail, { ack: true })
+  const swFail = loadSw({ clients: [focusedFail] })
+  await swFail.emitPush({
+    title: 'Stopped with an error: Build',
+    title_zh: '出错停止：Build',
+    body: 'Rate limit reached',
+    body_zh: '已触发限流',
+    url: '/agents?s=s1&pane=p2',
+    tag: 'tag-fail-replace',
+    kind: 'failed',
+    replace: true,
+    seq: 602,
+  })
+  assert.equal(postedFail.length, 1)
+  assert.equal(postedFail[0].t, 'inpage-alert')
+  assert.equal(postedFail[0].alert.kind, 'failed')
+  assert.equal(swFail.shown.length, 0)
+
+  // Summary notification forwards targets array in handoffToPage.
+  const postedSum = []
+  const focusedSum = makeAckingClient('https://corral.test/agents', postedSum, { ack: true })
+  const swSum = loadSw({ clients: [focusedSum] })
+  await swSum.emitPush({
+    title: '2 agents need you: A, B',
+    title_zh: '2 个智能体需要你：A、B',
+    body: 'Tap to view',
+    body_zh: '点击查看',
+    url: '/agents?group=needs',
+    targets: ['/agents?s=s1&pane=w1%3Ap2', '/agents?s=s1&pane=w1%3Ap3'],
+    tag: 'summary',
+    kind: 'needs',
+    seq: 603,
+  })
+  assert.equal(postedSum.length, 1)
+  assert.deepEqual(postedSum[0].alert.targets, ['/agents?s=s1&pane=w1%3Ap2', '/agents?s=s1&pane=w1%3Ap3'])
+
+  // Defense-in-depth: if an in-flight done alert reaches focused Safari or
+  // Firefox, sw.js satisfies userVisibleOnly with silent: true and immediately
+  // closes the notification.
+  for (const [label, ua] of [
+    ['Safari', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15'],
+    ['Firefox', 'Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0'],
+  ]) {
+    const postedSF = []
+    const focusedSF = makeAckingClient('https://corral.test/agents', postedSF, { ack: true })
+    let closedCount = 0
+    const activeNotes = []
+    const swSF = loadSw({ userAgent: ua, clients: [focusedSF], existingNotifications: activeNotes })
+    // Override showNotification / getNotifications tracking so close() is observable.
+    const origShow = swSF.selfObj.registration.showNotification
+    swSF.selfObj.registration.showNotification = async (title, options) => {
+      await origShow(title, options)
+      activeNotes.push({ tag: options.tag, close: () => { closedCount++ } })
+    }
+    await swSF.emitPush({
+      title: 'Done: Build',
+      title_zh: '已完成：Build',
+      body: 'web · Claude Code',
+      body_zh: 'web · Claude Code',
+      url: '/agents?s=s1&pane=p2',
+      tag: 'tag-done-sf',
+      kind: 'done',
+      seq: 604,
+    })
+    assert.equal(swSF.shown.length, 1, `${label}: calls showNotification for userVisibleOnly`)
+    assert.equal(swSF.shown[0].options.silent, true, `${label}: silent=true`)
+    assert.equal(closedCount, 1, `${label}: immediately closes done notification`)
+  }
+
+  // 7c. WS alert_dismiss forwarded from the focused page to sw.js records
+  // (tag, seq) in seen + Cache Storage so a delayed older "needs" push with
+  // smaller seq does NOT reappear (even across SW restart), while a newer wait
+  // with higher seq still displays normally.
+  {
+    const sharedCaches = new Map()
+    const posted = []
+    const focused = makeAckingClient('https://corral.test/agents', posted, { ack: true })
+    const sw = loadSw({ clients: [focused], sharedCaches })
+
+    await sw.emitMessage({ t: 'alert_dismiss', tag: 'tag-race', seq: 2000 })
+
+    // Delayed older "needs" push arrives after alert_dismiss -> must NOT show.
+    await sw.emitPush({
+      title: 'Approval needed: A',
+      title_zh: '需要批准：A',
+      body: 'Run rm -rf',
+      body_zh: '运行命令',
+      url: '/agents?s=s1&pane=p2',
+      tag: 'tag-race',
+      kind: 'needs',
+      seq: 1500,
+    })
+    assert.ok(!posted.some((m) => m.t === 'inpage-alert'), 'delayed older push after alert_dismiss must not recreate pill')
+    assert.equal(sw.shown.length, 0, 'delayed older push after alert_dismiss must not show OS banner on Chromium')
+
+    // Simulate SW restart (empty in-memory seen Map, reads from Cache Storage).
+    const postedRestart = []
+    const focused2 = makeAckingClient('https://corral.test/agents', postedRestart, { ack: true })
+    const sw2 = loadSw({ clients: [focused2], sharedCaches })
+    await sw2.emitPush({
+      title: 'Approval needed: A',
+      title_zh: '需要批准：A',
+      body: 'Even older push',
+      body_zh: '更旧的推送',
+      url: '/agents?s=s1&pane=p2',
+      tag: 'tag-race',
+      kind: 'needs',
+      seq: 1200,
+    })
+    assert.ok(!postedRestart.some((m) => m.t === 'inpage-alert'), 'delayed older push after SW restart must not recreate pill')
+    assert.equal(sw2.shown.length, 0)
+
+    // A brand-new wait with seq > 2000 still displays normally and forwards seq.
+    await sw2.emitPush({
+      title: 'Approval needed: A',
+      title_zh: '需要批准：A',
+      body: 'New wait',
+      body_zh: '新的等待',
+      url: '/agents?s=s1&pane=p2',
+      tag: 'tag-race',
+      kind: 'needs',
+      seq: 3000,
+    })
+    const handed = postedRestart.find((m) => m.t === 'inpage-alert' && m.alert.tag === 'tag-race')
+    assert.ok(handed, 'newer seq > handled seq still displays')
+    assert.equal(handed.alert.seq, 3000, 'handoffToPage forwards alert seq so page can reject stale in-flight handoffs')
+  }
+
+  // 7d. Race where SW already entered showAlert for an older needs push (seq 1500)
+  // while the page received WS alert_dismiss (seq 2000) before the handoff arrived:
+  // page rejects the stale seq without displaying a pill AND returns ACK true so
+  // sw.js does NOT fall back to an OS notification; a newer seq (2500) displays.
+  {
+    const pageDismissed = new Map([['tag-inflight', 2000]])
+    const displayed = []
+    const posted = []
+    const racingClient = {
+      url: 'https://corral.test/agents',
+      focused: true,
+      visibilityState: 'visible',
+      postMessage(msg, transfer) {
+        posted.push(msg)
+        if (msg.t === 'inpage-alert') {
+          const { tag, seq } = msg.alert
+          const prev = pageDismissed.get(tag)
+          if (typeof prev === 'number' && typeof seq === 'number' && seq <= prev) {
+            // Suppressed on page, still ACK true so SW does not fall back to OS.
+            transfer[0].postMessage(true)
+            return
+          }
+          displayed.push(msg.alert)
+          transfer[0].postMessage(true)
+        }
+      },
+    }
+    const sw = loadSw({ clients: [racingClient] })
+    await sw.emitPush({
+      title: 'Approval needed: A',
+      title_zh: '需要批准：A',
+      body: 'Old prompt',
+      body_zh: '旧提示',
+      url: '/agents?s=s1&pane=p2',
+      tag: 'tag-inflight',
+      kind: 'needs',
+      seq: 1500,
+    })
+    assert.equal(displayed.length, 0, 'page suppresses older in-flight handoff after WS alert_dismiss')
+    assert.equal(sw.shown.length, 0, 'page ACK prevents OS fallback notification')
+
+    await sw.emitPush({
+      title: 'Approval needed: A',
+      title_zh: '需要批准：A',
+      body: 'New prompt',
+      body_zh: '新提示',
+      url: '/agents?s=s1&pane=p2',
+      tag: 'tag-inflight',
+      kind: 'needs',
+      seq: 2500,
+    })
+    assert.equal(displayed.length, 1, 'newer seq > dismissed seq displays normally')
+    assert.equal(displayed[0].seq, 2500)
+  }
+}
+
 // 8. Static contract checks: webhook hidden when info.webhooks is falsy,
-// responsive & safe-area rules present, input pages position in-page alerts
-// above the live composer via --composer-top (no hardcoded 88px/104px/52px top
-// offsets), and InPageAlerts enforces the handoff deadline before acking.
+// responsive & safe-area rules present, in-page pill anchors to the top-right
+// of the active main content area via live-measured --inpage-top/--inpage-right
+// (no hardcoded header pixel offsets and no dead --composer-top code), and
+// InPageAlerts enforces the handoff deadline before acking.
 assert.ok(settingsSource.includes('{info?.webhooks && ('), 'Settings hides webhook input when webhooks are not enabled')
 assert.ok(appCssSource.includes('.push-webhook-input') && appCssSource.includes('overflow-wrap: anywhere'), 'Long webhook URL wraps cleanly')
-assert.ok(appCssSource.includes('.inpage-alerts') && appCssSource.includes('env(safe-area-inset-bottom'), 'In-page alerts respect safe areas')
+assert.ok(appCssSource.includes('.inpage-alerts') && appCssSource.includes('env(safe-area-inset-right'), 'In-page alerts respect safe areas')
 assert.ok(
-  appCssSource.includes('html.term-mode .inpage-alerts {\n  bottom: max(calc(var(--wb-status) + 12px), calc(100dvh - var(--composer-top, 100dvh) + 12px));'),
-  'Desktop/tablet input pages position in-page alerts directly above the composer via --composer-top',
+  appCssSource.includes('top: calc(var(--inpage-top, 0px) + 10px);') &&
+    appCssSource.includes('right: calc(var(--inpage-right, 0px) + env(safe-area-inset-right, 0px) + 12px);'),
+  'In-page alerts anchor to top-right of active main content area via live CSS vars',
 )
-assert.ok(
-  appCssSource.includes('bottom: max(calc(12px + env(safe-area-inset-bottom, 0px)), calc(100dvh - var(--composer-top, 100dvh) + 12px));'),
-  'Phone input pages position in-page alerts above composer/keybar and safe area via --composer-top',
-)
-// Verify all hardcoded top offsets (88px / 104px / 52px) were removed from .inpage-alerts rules.
-const inpageCssSection = appCssSource.slice(appCssSource.indexOf('.inpage-alerts {'))
-assert.ok(!inpageCssSection.includes('top: calc('), 'No hardcoded top offsets remain in .inpage-alerts CSS')
-assert.ok(!inpageCssSection.includes('88px') && !inpageCssSection.includes('104px') && !inpageCssSection.includes('52px'), '88px/104px/52px hardcoded offsets removed')
-assert.ok(composerTopSource.includes('new ResizeObserver(updateComposerTop)'), 'composerTop uses ResizeObserver')
-assert.ok(composerTopSource.includes("setProperty('--composer-top'"), 'composerTop writes --composer-top CSS variable')
-assert.ok(conversationSource.includes('trackComposerElement'), 'Conversation tracks .convo-dock with trackComposerElement')
-assert.ok(terminalPageSource.includes('trackComposerElement'), 'Terminal tracks .composer with trackComposerElement')
-assert.ok(keyBarSource.includes('trackComposerElement'), 'KeyBar tracks .keybar with trackComposerElement')
+assert.ok(!appCssSource.includes('--composer-top'), 'Dead --composer-top CSS rules removed')
+assert.ok(!conversationSource.includes('trackComposerElement'), 'Conversation no longer imports composerTop')
+assert.ok(!terminalPageSource.includes('trackComposerElement'), 'Terminal no longer imports composerTop')
+assert.ok(!keyBarSource.includes('trackComposerElement'), 'KeyBar no longer imports composerTop')
+assert.ok(anchorSource.includes('new ResizeObserver('), 'inPageAlertAnchor observes live header/content layout changes')
 assert.ok(inPageSource.includes('shouldAcceptHandoff(d.deadline)'), 'InPageAlerts enforces handoff deadline before displaying/acking')
 assert.ok(inPageSource.includes('e.ports?.[0]?.postMessage(ack)'), 'InPageAlerts sends explicit MessageChannel ack back to sw.js')
 assert.ok(inPageSource.includes('isSameAlertTarget'), 'InPageAlerts guards against redundant same-target alerts')

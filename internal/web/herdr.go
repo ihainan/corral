@@ -102,6 +102,10 @@ type herdrAgent struct {
 	ParentTermID  string `json:"parent_term_id,omitempty"`
 	ParentSession string `json:"parent_session,omitempty"`
 	LineageSource string `json:"lineage_source,omitempty"`
+	// WaitKind: when Status is "blocked", the classified wait kind
+	// ("approve", "question", "plan", "confirm", "relogin", "waiting") matching
+	// the shared askTextData.json table; "" when not yet read.
+	WaitKind string `json:"wait_kind,omitempty"`
 }
 
 // statusMark names a pane's status as herdr counts them: its terminal and
@@ -424,6 +428,7 @@ type herdrSockets struct {
 	lineage   map[string]*lineageTracker
 	titles    map[string]*codexTitler
 	agyTitles map[string]*agyTitler
+	waitKinds map[string]*waitKindTracker
 	// watches: terminal session → active watchHerdr cancellation handle.
 	watches map[string]*herdrWatchHandle
 }
@@ -707,6 +712,21 @@ func (h *herdrSockets) agyTitleOf(id, pane string) string {
 	return t.titleOf(pane)
 }
 
+func (h *herdrSockets) setWaitKinds(id string, wt *waitKindTracker) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.waitKinds == nil {
+		h.waitKinds = map[string]*waitKindTracker{}
+	}
+	h.waitKinds[id] = wt
+}
+
+func (h *herdrSockets) waitKindsOf(id string) *waitKindTracker {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.waitKinds[id]
+}
+
 // reloadLineageForServer refreshes every other active watcher of the same
 // owner+host+herdr server after a link/unlink mutation so sibling tabs reflect
 // the change immediately.
@@ -746,6 +766,7 @@ func (h *herdrSockets) set(id, path string) {
 		delete(h.lineage, id)
 		delete(h.titles, id)
 		delete(h.agyTitles, id)
+		delete(h.waitKinds, id)
 	} else {
 		h.path[id] = path
 	}
@@ -982,6 +1003,8 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	s.herdrSocks.setBg(sess.ID, bg)
 	chimes := newChimeCounts()
 	s.herdrSocks.setChimes(sess.ID, chimes)
+	waitKinds := newWaitKindTracker()
+	s.herdrSocks.setWaitKinds(sess.ID, waitKinds)
 	lineage := s.newLineageTracker(sess, server, socket, name)
 	s.herdrSocks.setLineage(sess.ID, lineage)
 	lineage.setNeedLogs(func(lctx context.Context) {
@@ -1153,6 +1176,7 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 		titles.decorate(&told)
 		agyTitles.decorate(&told)
 		lineage.decorate(&told)
+		waitKinds.decorate(&told)
 		if b, err := json.Marshal(told); err == nil {
 			sess.PublishMeta(b)
 			if !bytes.Equal(b, lastPublished) {
@@ -1269,6 +1293,7 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	titles.setPoke(again)
 	agyTitles.setPoke(again)
 	lineage.setPoke(again)
+	waitKinds.setPoke(again)
 	w.OnEvent = func(event string, data json.RawMessage) {
 		if ctx.Err() != nil || sess.CurrentPersistence() != store.PersistHerdr {
 			return

@@ -173,6 +173,24 @@ func (t *lineageTracker) liveOf(pane string) (livePaneInfo, bool) {
 	return info, ok
 }
 
+// paneLogOf returns the last located log path for pane if its occupant
+// terminal matches the currently live pane.
+func (t *lineageTracker) paneLogOf(pane string) (agent, session, logPath string, ok bool) {
+	if t == nil || pane == "" {
+		return "", "", "", false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	kl, has := t.paneLogs[pane]
+	if !has || kl.logPath == "" {
+		return "", "", "", false
+	}
+	if live, hasLive := t.live[pane]; hasLive && kl.termID != "" && live.TerminalID != "" && kl.termID != live.TerminalID {
+		return "", "", "", false
+	}
+	return kl.agent, kl.session, kl.logPath, true
+}
+
 func (t *lineageTracker) reloadLocked(ctx context.Context) error {
 	rows, err := t.srv.store.ListAgentLineage(ctx, t.ownerID, t.hostID, t.server)
 	if err != nil {

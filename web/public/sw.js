@@ -87,6 +87,7 @@ const micro = (seq) => (seq > 1e17 ? Math.floor(seq / 1000) : seq)
 async function newest(pushed) {
   if (!pushed.tag || typeof pushed.seq !== 'number') return pushed
   const n = { ...pushed, seq: micro(pushed.seq) }
+  const targets = Array.isArray(n.targets) ? n.targets.filter((x) => typeof x === 'string' && x) : undefined
   const keep = {
     title: n.title,
     title_zh: n.title_zh,
@@ -94,8 +95,10 @@ async function newest(pushed) {
     body_zh: n.body_zh,
     tag: n.tag,
     url: n.url,
+    targets,
     seq: n.seq,
     replace: !!n.replace,
+    kind: n.kind || '',
     at: Date.now(),
   }
   for (const [tag, v] of seen) if (Date.now() - v.at > KEEP_MS) seen.delete(tag)
@@ -121,17 +124,64 @@ async function newest(pushed) {
   return n
 }
 
-// The page says which account is signed in (null: none). What is kept of
-// alerts belongs to the account it was kept for: for any other (or when that
-// is not known) it goes. In the same line as the pushes, so a push being
-// handled finishes first and none can bring it back.
+// The page says which account is signed in (null: none), or forwards a
+// server-side alert_dismiss ({t:'alert_dismiss', tag, seq}) when a replacement
+// push was skipped for this focused browser. Both run in the same serialized
+// queue as pushes so ordering is preserved.
 self.addEventListener('message', (e) => {
   const d = e.data
-  if (!d || d.t !== 'account' || (d.id !== null && typeof d.id !== 'number')) return
-  const run = pushes.then(() => setAccount(d.id))
-  pushes = run.catch(() => {})
-  e.waitUntil?.(run)
+  if (!d) return
+  if (d.t === 'account' && (d.id === null || typeof d.id === 'number')) {
+    const run = pushes.then(() => setAccount(d.id))
+    pushes = run.catch(() => {})
+    e.waitUntil?.(run)
+  } else if (d.t === 'alert_dismiss' && typeof d.tag === 'string' && d.tag && typeof d.seq === 'number') {
+    const run = pushes.then(() => recordDismiss(d.tag, d.seq))
+    pushes = run.catch(() => {})
+    e.waitUntil?.(run)
+  }
 })
+
+// recordDismiss marks tag as handled up to rawSeq in both in-memory seen and
+// Cache Storage (identical to receiving a replacement push), so any delayed
+// older push with seq < rawSeq arriving later is ignored.
+async function recordDismiss(tag, rawSeq) {
+  if (!tag || typeof rawSeq !== 'number') return
+  const seq = micro(rawSeq)
+  const keep = {
+    title: '',
+    title_zh: '',
+    body: '',
+    body_zh: '',
+    tag,
+    url: '',
+    seq,
+    replace: true,
+    kind: 'handled',
+    dismissed: true,
+    at: Date.now(),
+  }
+  for (const [t, v] of seen) if (Date.now() - v.at > KEEP_MS) seen.delete(t)
+  let prev = seen.get(tag)
+  try {
+    const c = await caches.open(ALERTS)
+    const key = '/tag/' + encodeURIComponent(tag)
+    const r = await c.match(key)
+    const stored = r ? await r.json() : null
+    if (stored && typeof stored.seq === 'number' && Date.now() - (stored.at || 0) < KEEP_MS && (!prev || micro(stored.seq) > prev.seq)) {
+      prev = { ...stored, seq: micro(stored.seq) }
+    }
+    if (prev && prev.seq > seq) return
+    await c.put(key, new Response(JSON.stringify(keep)))
+    const keys = (await c.keys()).filter((k) => new URL(k.url, location.origin).pathname.startsWith('/tag/'))
+    for (const k of keys.slice(0, Math.max(0, keys.length - ALERTS_KEPT))) await c.delete(k)
+  } catch {
+    if (prev && prev.seq > seq) return
+  }
+  seen.delete(tag)
+  seen.set(tag, keep)
+  if (seen.size > ALERTS_KEPT) seen.delete(seen.keys().next().value)
+}
 
 async function setAccount(id) {
   const me = id === null ? '' : String(id)
@@ -178,6 +228,39 @@ function requiresSystemNotificationWhenFocused(nav) {
   if (/Firefox\//i.test(ua)) return true
   if (/Safari\//i.test(ua) && !/Chrome\/|Chromium\/|Edg\/|OPR\/|CriOS\//i.test(ua)) return true
   return false
+}
+
+function isDoneOrQuietAlert(n) {
+  const k = (n && n.kind ? String(n.kind) : '').toLowerCase()
+  return k === 'done' || k === 'handled' || k === 'session_ended' || !!(n && n.quiet)
+}
+
+async function showSilentAndClose(title, body, tag, url) {
+  const effectiveTag = tag || `corral-silent-${Date.now()}`
+  await self.registration.showNotification(title, {
+    body,
+    tag: effectiveTag,
+    renotify: false,
+    silent: true,
+    icon: '/icons/icon-192.png',
+    badge: '/icons/icon-192.png',
+    actions: [],
+    data: { url, answer: null },
+  })
+  try {
+    if (typeof self.registration.getNotifications === 'function') {
+      const shown = await self.registration.getNotifications({ tag: effectiveTag })
+      for (const item of shown) {
+        try {
+          item.close()
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  } catch {
+    /* ignore */
+  }
 }
 
 function isEligibleFocusedClient(c) {
@@ -238,18 +321,45 @@ async function showAlert(pushed) {
     list = []
   }
 
-  // A replacement alert ("Handled" / "Session ended") — or a late older push
-  // superseded by a cached replacement — dismisses any matching in-page alert
-  // and never recreates a card.
-  if (n.replace && tag) {
+  // A replacement alert ("Handled" / "Session ended" / "Done") — or a late
+  // older push superseded by a cached replacement or WS alert_dismiss —
+  // dismisses any matching in-page alert and never recreates a pill. An
+  // upgraded "failed" alert (replace: true, kind: 'failed') is not a silent
+  // dismissal and still hands off to the focused page so the pill updates
+  // in-place to "Stopped with an error".
+  const isDismissReplace = !!n.replace && n.kind !== 'failed'
+  if (isDismissReplace && tag) {
     for (const c of list) {
       try {
-        c.postMessage({ t: 'inpage-alert-dismiss', tag })
+        c.postMessage({ t: 'inpage-alert-dismiss', tag, seq: typeof n.seq === 'number' ? n.seq : undefined })
       } catch {
         /* ignore closed client */
       }
     }
-    if (!isPhoneDevice(self.navigator) && list.some(isEligibleFocusedClient) && !requiresSystemNotificationWhenFocused(self.navigator)) {
+    if (n.dismissed) {
+      // Late older push superseded by a WS alert_dismiss recorded from the
+      // focused page: close any existing OS notification and never display it
+      // again (on Safari/Firefox, satisfy userVisibleOnly with silent+close).
+      try {
+        if (typeof self.registration.getNotifications === 'function') {
+          const existing = await self.registration.getNotifications({ tag })
+          for (const item of existing) {
+            try {
+              item.close()
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+      } catch {
+        /* ignore */
+      }
+      if (requiresSystemNotificationWhenFocused(self.navigator)) {
+        return showSilentAndClose(title, '', tag, url)
+      }
+      return
+    }
+    if (!isPhoneDevice(self.navigator) && list.some(isEligibleFocusedClient)) {
       let existing = []
       try {
         if (typeof self.registration.getNotifications === 'function') {
@@ -259,14 +369,20 @@ async function showAlert(pushed) {
         existing = []
       }
       // No OS notification was shown for this tag (it was handled in-page):
-      // skip showing a redundant "Handled" OS notification.
-      if (!existing.length) return
+      // skip showing a redundant "Handled" OS notification (or silent+close
+      // on Safari/Firefox where userVisibleOnly requires showNotification).
+      if (!existing.length) {
+        if (requiresSystemNotificationWhenFocused(self.navigator)) {
+          return showSilentAndClose(title, body, tag, url)
+        }
+        return
+      }
     }
   }
 
-  // Late older push superseded by a newer non-replace alert: never recreate a
-  // card in-page; on focused Chromium without an existing OS notification, skip.
-  if (n.stale && !n.replace) {
+  // Late older push superseded by a newer non-dismiss alert: never recreate a
+  // pill in-page; on focused Chromium without an existing OS notification, skip.
+  if (n.stale && !isDismissReplace) {
     if (!isPhoneDevice(self.navigator) && list.some(isEligibleFocusedClient) && !requiresSystemNotificationWhenFocused(self.navigator)) {
       let existing = []
       try {
@@ -283,11 +399,13 @@ async function showAlert(pushed) {
   // User at computer (non-phone device with a focused visible Corral window):
   // hand off to the focused page and require an explicit MessageChannel ack
   // before suppressing/silencing the OS notification.
-  if (!n.replace && !n.stale && !isPhoneDevice(self.navigator)) {
+  if (!isDismissReplace && !n.stale && !isPhoneDevice(self.navigator)) {
     const focusedClients = list.filter(isEligibleFocusedClient)
+    const targets = Array.isArray(n.targets) ? n.targets.filter((x) => typeof x === 'string' && x) : undefined
+    const seq = typeof n.seq === 'number' ? n.seq : undefined
     let handedOff = false
     for (const focused of focusedClients) {
-      if (await handoffToPage(focused, { title, body, url, tag, quiet: !!n.quiet })) {
+      if (await handoffToPage(focused, { title, body, url, targets, tag, seq, quiet: !!n.quiet, kind: n.kind || '' })) {
         handedOff = true
         break
       }
@@ -296,8 +414,14 @@ async function showAlert(pushed) {
       if (!requiresSystemNotificationWhenFocused(self.navigator)) {
         return
       }
-      // Browser strictly enforces userVisibleOnly even when focused: downgrade
-      // to a single silent notification without renotify/sound.
+      // Safari/Firefox strictly enforce userVisibleOnly on every push. For an
+      // in-flight completion/quiet alert (race before server saw focus), satisfy
+      // userVisibleOnly with silent: true and close immediately.
+      if (isDoneOrQuietAlert(n)) {
+        return showSilentAndClose(title, body, tag, url)
+      }
+      // For needs/failed alerts, downgrade to a single silent notification
+      // without renotify/sound.
       return self.registration.showNotification(title, {
         body,
         tag: tag || undefined,
