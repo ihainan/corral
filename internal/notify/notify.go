@@ -176,7 +176,7 @@ type Notifier struct {
 	webhookZh     bool // webhooks in Chinese (Options.WebhookChinese)
 	http          *http.Client
 	mu            sync.Mutex
-	recent        map[string]time.Time // per user+tag, to collapse bursts
+	recent        map[string]recentEntry // per user+tag, to collapse bursts
 	minGap        time.Duration
 	sent          map[int64][]time.Time // per user, the alerts of the last rateWindow
 	rateMax       int                    // at most this many per user in rateWindow
@@ -197,6 +197,11 @@ type Notifier struct {
 	skipSub       func(userID int64, endpointHash string) bool  // (SetSkipFocusedSubscription; nil: never skip)
 	onSkipReplace func(userID int64, endpointHash, tag string, seq int64)
 	loginValid    func(ctx context.Context, loginHash string) (bool, error)
+}
+
+type recentEntry struct {
+	at   time.Time
+	kind string
 }
 
 // sending is one delivery in progress: a push to one registration of a
@@ -260,7 +265,7 @@ func New(ctx context.Context, st *store.Store, log *slog.Logger, opt Options) (*
 		// endpoint must not be able to bounce the gateway to another address.
 		http: &http.Client{Timeout: 15 * time.Second, Transport: tr,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-		recent: map[string]time.Time{}, minGap: 20 * time.Second, sent: map[int64][]time.Time{}, rateMax: rateMax, rateWindow: rateWin, held: map[int64]*heldSummary{}, revoked: map[int64]uint64{}, sending: map[*sending]struct{}{}, loginValid: opt.LoginValid,
+		recent: map[string]recentEntry{}, minGap: 20 * time.Second, sent: map[int64][]time.Time{}, rateMax: rateMax, rateWindow: rateWin, held: map[int64]*heldSummary{}, revoked: map[int64]uint64{}, sending: map[*sending]struct{}{}, loginValid: opt.LoginValid,
 	}, nil
 }
 
@@ -631,6 +636,39 @@ func (n *Notifier) Send(ctx context.Context, userID int64, note Note) bool {
 // are dropped when rate-limited.
 func (n *Notifier) SendWithOutcome(ctx context.Context, userID int64, note Note) SendOutcome {
 	key := fmt.Sprintf("%d|%s", userID, note.Tag)
+	curDone := isDoneOrQuietKind(note.Kind)
+
+	// Before accounting (recent/sent), check whether a completion/quiet alert
+	// would be skipped for ALL of the user's push subscriptions because every
+	// subscribed device is currently focused. If so, drop without consuming
+	// rate-limit quota or recording recent (partial skips still account
+	// normally because at least one device will receive the push).
+	var skippedSubHashes []string
+	allSubsSkipped := false
+	if curDone {
+		n.mu.Lock()
+		skipSub := n.skipSub
+		n.mu.Unlock()
+		if skipSub != nil {
+			if subs, err := n.store.PushSubscriptions(ctx, userID); err == nil && len(subs) > 0 {
+				all := true
+				hashes := make([]string, 0, len(subs))
+				for _, s := range subs {
+					h := EndpointHash(s.Endpoint)
+					if h == "" || !skipSub(userID, h) {
+						all = false
+						break
+					}
+					hashes = append(hashes, h)
+				}
+				if all {
+					allSubsSkipped = true
+					skippedSubHashes = hashes
+				}
+			}
+		}
+	}
+
 	n.mu.Lock()
 	now := time.Now()
 	win := n.window()
@@ -672,10 +710,35 @@ func (n *Notifier) SendWithOutcome(ctx context.Context, userID int64, note Note)
 				}
 			}
 		}
+		if allSubsSkipped {
+			onSkipReplace := n.onSkipReplace
+			var seq int64
+			if note.Tag != "" && onSkipReplace != nil {
+				seq = n.nextSeqLocked(now)
+			}
+			n.mu.Unlock()
+			if note.Tag != "" && onSkipReplace != nil {
+				for _, h := range skippedSubHashes {
+					onSkipReplace(userID, h, note.Tag, seq)
+				}
+			}
+			return SendDropped
+		}
 	} else {
-		if last, ok := n.recent[key]; ok && now.Sub(last) < n.minGap && !note.Distinct {
+		if allSubsSkipped {
 			n.mu.Unlock()
 			return SendDropped
+		}
+		// Completion/quiet alerts must never block a subsequent same-tag
+		// "needs" or "failed" alert within minGap (nor should a prior "needs"
+		// block an error stop on the same tag).
+		if last, ok := n.recent[key]; ok && now.Sub(last.at) < n.minGap && !note.Distinct {
+			lastDone := isDoneOrQuietKind(last.kind)
+			blocked := !(lastDone && !curDone) && !(note.Kind == "failed" && last.kind != "failed")
+			if blocked {
+				n.mu.Unlock()
+				return SendDropped
+			}
 		}
 		recent := n.sent[userID][:0]
 		for _, t := range n.sent[userID] {
@@ -699,11 +762,11 @@ func (n *Notifier) SendWithOutcome(ctx context.Context, userID int64, note Note)
 			return SendDropped
 		}
 		n.sent[userID] = append(recent, now)
-		n.recent[key] = now
+		n.recent[key] = recentEntry{at: now, kind: note.Kind}
 	}
 	if len(n.recent) > 5000 {
-		for k, t := range n.recent {
-			if now.Sub(t) > time.Hour {
+		for k, e := range n.recent {
+			if now.Sub(e.at) > time.Hour {
 				delete(n.recent, k)
 			}
 		}
@@ -889,7 +952,7 @@ func (n *Notifier) flushHeld(userID int64, target *heldSummary) {
 	}
 }
 
-func (n *Notifier) enqueueLocked(ctx context.Context, userID int64, gen uint64, now time.Time, note Note) (pushIdle, hookIdle bool) {
+func (n *Notifier) nextSeqLocked(now time.Time) int64 {
 	// (Under the lock: the alerts get increasing numbers, in microseconds,
 	// which a browser's numbers hold exactly.)
 	if t := now.UnixMicro(); t > n.lastSeq {
@@ -897,7 +960,11 @@ func (n *Notifier) enqueueLocked(ctx context.Context, userID int64, gen uint64, 
 	} else {
 		n.lastSeq++
 	}
-	note.Seq = n.lastSeq
+	return n.lastSeq
+}
+
+func (n *Notifier) enqueueLocked(ctx context.Context, userID int64, gen uint64, now time.Time, note Note) (pushIdle, hookIdle bool) {
+	note.Seq = n.nextSeqLocked(now)
 	n.stampBadge(userID, &note) // (with its number: a later note says a count no older)
 	item := queued{ctx: context.WithoutCancel(ctx), gen: gen, note: note}
 	pushIdle = n.pushes.add(userID, item)

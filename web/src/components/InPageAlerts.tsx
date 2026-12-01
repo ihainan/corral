@@ -7,6 +7,7 @@ import { onPushAlertDismiss } from '../terminal/pushEvents'
 import { observeMainContentAnchor, type MainContentAnchor } from './inPageAlertAnchor'
 import {
   classifyInPageAlert,
+  createDismissedAlertMemory,
   dismissAlertQueueByTag,
   dismissAlertQueueItem,
   formatPillLabel,
@@ -75,6 +76,7 @@ export function InPageAlerts({ userId }: { userId?: number }) {
   const rootRef = useRef<HTMLDivElement>(null)
   const seqRef = useRef(0)
   const leaveTimerRef = useRef<number | null>(null)
+  const dismissedRef = useRef(createDismissedAlertMemory())
   const paused = shouldPauseAutoDismiss({ hovered, focused, menuOpen })
 
   const clearLeaving = useCallback(() => {
@@ -123,6 +125,14 @@ export function InPageAlerts({ userId }: { userId?: number }) {
     // Phone widths do not show in-page pills; let sw.js deliver OS notifications.
     if (typeof window !== 'undefined' && window.innerWidth < PHONE_MAX_W) return false
 
+    const tag = typeof raw.tag === 'string' ? raw.tag : ''
+    // If the page already received a newer (or equal) alert_dismiss for this
+    // tag (e.g. WS alert_dismiss beat an in-flight SW handoff), suppress the
+    // stale pill and still return ACK true so sw.js does not fall back to OS.
+    if (dismissedRef.current.isSuperseded(tag, raw.seq)) {
+      return true
+    }
+
     const url = typeof raw.url === 'string' && raw.url ? raw.url : '/'
     const targets = normalizeAlertTargets(raw.targets)
     // Already viewing this exact agent/terminal — or viewing its parent
@@ -132,7 +142,6 @@ export function InPageAlerts({ userId }: { userId?: number }) {
       return true
     }
 
-    const tag = typeof raw.tag === 'string' ? raw.tag : ''
     const body = typeof raw.body === 'string' ? raw.body : ''
     const id = ++seqRef.current
     clearLeaving()
@@ -143,6 +152,7 @@ export function InPageAlerts({ userId }: { userId?: number }) {
   // Clear alerts when the signed-in account changes or signs out.
   useEffect(() => {
     clearLeaving()
+    dismissedRef.current.clear()
     setItems([])
     setMenuOpen(false)
     setHovered(false)
@@ -205,13 +215,16 @@ export function InPageAlerts({ userId }: { userId?: number }) {
   useEffect(() => {
     if (!userId) return
     const onSwMessage = (e: MessageEvent) => {
-      const d = e.data as { t?: string; alert?: InPageAlertPayload; tag?: string; deadline?: number } | null
+      const d = e.data as { t?: string; alert?: InPageAlertPayload; tag?: string; seq?: number; deadline?: number } | null
       if (!d) return
       if (d.t === 'inpage-alert' && d.alert) {
         if (!shouldAcceptHandoff(d.deadline)) return
         const ack = pushAlert(d.alert)
         e.ports?.[0]?.postMessage(ack)
       } else if (d.t === 'inpage-alert-dismiss' && typeof d.tag === 'string') {
+        if (typeof d.seq === 'number' && Number.isFinite(d.seq)) {
+          dismissedRef.current.record(d.tag, d.seq)
+        }
         dismissByTag(d.tag)
       }
     }
@@ -220,8 +233,13 @@ export function InPageAlerts({ userId }: { userId?: number }) {
       if (detail) pushAlert(detail)
     }
     const onCustomDismiss = (e: Event) => {
-      const tag = (e as CustomEvent<{ tag?: string }>).detail?.tag
-      if (tag) dismissByTag(tag)
+      const detail = (e as CustomEvent<{ tag?: string; seq?: number }>).detail
+      if (detail?.tag) {
+        if (typeof detail.seq === 'number' && Number.isFinite(detail.seq)) {
+          dismissedRef.current.record(detail.tag, detail.seq)
+        }
+        dismissByTag(detail.tag)
+      }
     }
     const offNav = onNavigate(() => {
       setItems((xs) =>
@@ -232,6 +250,9 @@ export function InPageAlerts({ userId }: { userId?: number }) {
       setItems((xs) => xs.filter((x) => !isAlertCoveredByTargets(x.url, x.targets, (u) => isSameAlertTarget(location.href, u) || isAlertTargetSuppressed(u))))
     })
     const offPushDismiss = onPushAlertDismiss((tag, seq) => {
+      if (typeof seq === 'number' && Number.isFinite(seq)) {
+        dismissedRef.current.record(tag, seq)
+      }
       dismissByTag(tag)
       // Forward handled (tag, seq) to the Service Worker so a delayed older
       // push for the same tag (seq < handled seq) cannot recreate the pill.

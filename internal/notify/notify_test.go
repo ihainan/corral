@@ -1135,3 +1135,184 @@ func TestSummaryNoteCarriesTargets(t *testing.T) {
 		t.Fatalf("huge regular note payload = %d bytes, want <= %d", len(safeHuge), maxPushPayloadBytes)
 	}
 }
+
+// TestAllSkippedDoneDoesNotConsumeQuotaOrBlockFailed covers fix4 item 1:
+//   - Repro A: all-skipped done must not block a subsequent same-tag failed
+//     within minGap, AND even a partially-skipped (sent) done must not block
+//     a subsequent same-tag failed/needs within minGap.
+//   - Repro B: 10 all-skipped done alerts within a minute must not consume the
+//     per-minute rate limit, so a following non-summarizable terminal OSC alert
+//     (Kind="needs", SummaryKind=SummaryNone) is still delivered.
+//   - Partial skip (at least one unfocused device receives the done alert)
+//     still accounts normally against rateMax.
+//   - All-skipped Replace ("handled") still invokes onSkipReplace with seq > 0.
+func TestAllSkippedDoneDoesNotConsumeQuotaOrBlockFailed(t *testing.T) {
+	ctx := context.Background()
+	var hitMu sync.Mutex
+	hits := map[string]int{}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitMu.Lock()
+		hits[r.URL.Path]++
+		hitMu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer srv.Close()
+
+	countOf := func(path string) int {
+		hitMu.Lock()
+		defer hitMu.Unlock()
+		return hits[path]
+	}
+	waitCount := func(path string, want int) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if countOf(path) >= want {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("push count for %s = %d, want >= %d", path, countOf(path), want)
+	}
+
+	n, st := newTestNotifier(t, Options{
+		ExtraPushHosts: []string{"127.0.0.1"},
+		LoginValid:     func(context.Context, string) (bool, error) { return true, nil },
+		Transport:      srv.Client().Transport,
+		RateMax:        10,
+		RateWindow:     time.Minute,
+	})
+
+	u1, err := st.CreateUser(ctx, "all-focused", "", "x", store.RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateLoginSession(ctx, "lh1", u1.ID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	ep1 := srv.URL + "/push/u1-A"
+	hash1 := EndpointHash(ep1)
+	s1 := testSubscription(t, ep1)
+	s1.UserID, s1.LoginHash = u1.ID, "lh1"
+	if _, err := st.SavePushSubscription(ctx, s1, 10); err != nil {
+		t.Fatal(err)
+	}
+
+	// Second user with two devices: A focused, B unfocused (partial skip).
+	u2, err := st.CreateUser(ctx, "partial-focused", "", "x", store.RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateLoginSession(ctx, "lh2a", u2.ID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateLoginSession(ctx, "lh2b", u2.ID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	ep2A := srv.URL + "/push/u2-A"
+	ep2B := srv.URL + "/push/u2-B"
+	hash2A := EndpointHash(ep2A)
+	s2A := testSubscription(t, ep2A)
+	s2A.UserID, s2A.LoginHash = u2.ID, "lh2a"
+	s2B := testSubscription(t, ep2B)
+	s2B.UserID, s2B.LoginHash = u2.ID, "lh2b"
+	if _, err := st.SavePushSubscription(ctx, s2A, 10); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SavePushSubscription(ctx, s2B, 10); err != nil {
+		t.Fatal(err)
+	}
+
+	var skipMu sync.Mutex
+	type skipEvent struct {
+		userID int64
+		hash   string
+		tag    string
+		seq    int64
+	}
+	var skippedReplaces []skipEvent
+	n.SetSkipFocusedSubscription(
+		func(userID int64, endpointHash string) bool {
+			return (userID == u1.ID && endpointHash == hash1) || (userID == u2.ID && endpointHash == hash2A)
+		},
+		func(userID int64, endpointHash, tag string, seq int64) {
+			skipMu.Lock()
+			skippedReplaces = append(skippedReplaces, skipEvent{userID: userID, hash: endpointHash, tag: tag, seq: seq})
+			skipMu.Unlock()
+		},
+	)
+
+	// Repro A (all subscriptions focused): done is dropped before accounting;
+	// immediate same-tag failed is NOT blocked by minGap and delivers to A.
+	if out := n.SendWithOutcome(ctx, u1.ID, Note{
+		Title: "Done: P1", URL: "/agents?s=s1&pane=p1", Tag: "pane-1", Kind: "done",
+	}); out != SendDropped {
+		t.Fatalf("all-skipped done outcome = %v, want SendDropped", out)
+	}
+	if out := n.SendWithOutcome(ctx, u1.ID, Note{
+		Title: "Stopped with an error: P1", URL: "/agents?s=s1&pane=p1", Tag: "pane-1", Kind: "failed", SummaryKind: SummaryFailed,
+	}); out != SendSent {
+		t.Fatalf("same-tag failed after all-skipped done outcome = %v, want SendSent", out)
+	}
+	waitCount("/push/u1-A", 1)
+
+	// Repro B (all subscriptions focused): 10 done alerts on distinct panes
+	// consume ZERO rate-limit quota; subsequent OSC needs alert (SummaryNone)
+	// still delivers instead of being permanently dropped.
+	for i := 0; i < 10; i++ {
+		if out := n.SendWithOutcome(ctx, u1.ID, Note{
+			Title: fmt.Sprintf("Done: %d", i), URL: "/agents?s=s1&pane=p", Tag: fmt.Sprintf("done-%d", i), Kind: "done",
+		}); out != SendDropped {
+			t.Fatalf("all-skipped done #%d outcome = %v, want SendDropped", i, out)
+		}
+	}
+	if out := n.SendWithOutcome(ctx, u1.ID, Note{
+		Title: "Terminal alert", URL: "/t/sess1", Tag: "osc-1", Kind: "needs", SummaryKind: SummaryNone,
+	}); out != SendSent {
+		t.Fatalf("OSC needs after 10 all-skipped dones outcome = %v, want SendSent", out)
+	}
+	waitCount("/push/u1-A", 2)
+
+	// All-skipped Replace ("handled") still returns SendDropped and invokes onSkipReplace with seq > 0.
+	if out := n.SendWithOutcome(ctx, u1.ID, Note{
+		Title: "Handled: P1", URL: "/agents?s=s1&pane=p1", Tag: "pane-1", Kind: "handled", Replace: true, Quiet: true,
+	}); out != SendDropped {
+		t.Fatalf("all-skipped handled outcome = %v, want SendDropped", out)
+	}
+	skipMu.Lock()
+	if len(skippedReplaces) != 1 || skippedReplaces[0].tag != "pane-1" || skippedReplaces[0].hash != hash1 || skippedReplaces[0].seq <= 0 {
+		t.Fatalf("skippedReplaces = %+v, want 1 entry for u1/pane-1 with seq>0", skippedReplaces)
+	}
+	skipMu.Unlock()
+
+	// Partial skip (u2: A focused, B unfocused): done still sends to B and
+	// charges rate-limit quota; same-tag failed immediately after done STILL
+	// passes minGap and reaches both A and B; 10 sent alerts DO hit rateMax.
+	if out := n.SendWithOutcome(ctx, u2.ID, Note{
+		Title: "Done: Shared", URL: "/agents?s=s1&pane=p2", Tag: "u2-p2", Kind: "done",
+	}); out != SendSent {
+		t.Fatalf("partially-skipped done outcome = %v, want SendSent", out)
+	}
+	waitCount("/push/u2-B", 1)
+	if out := n.SendWithOutcome(ctx, u2.ID, Note{
+		Title: "Stopped with an error: Shared", URL: "/agents?s=s1&pane=p2", Tag: "u2-p2", Kind: "failed", SummaryKind: SummaryFailed,
+	}); out != SendSent {
+		t.Fatalf("same-tag failed after sent done outcome = %v, want SendSent", out)
+	}
+	waitCount("/push/u2-A", 1)
+	waitCount("/push/u2-B", 2)
+
+	// Fill remaining 8 slots of rateMax=10 with partially-skipped dones -> 11th is rate-limited.
+	for i := 0; i < 8; i++ {
+		if out := n.SendWithOutcome(ctx, u2.ID, Note{
+			Title: fmt.Sprintf("Done %d", i), URL: "/agents?s=s1&pane=p", Tag: fmt.Sprintf("u2-d-%d", i), Kind: "done",
+		}); out != SendSent {
+			t.Fatalf("partially-skipped done #%d outcome = %v, want SendSent", i, out)
+		}
+	}
+	if out := n.SendWithOutcome(ctx, u2.ID, Note{
+		Title: "Done over limit", URL: "/agents?s=s1&pane=p", Tag: "u2-over", Kind: "done",
+	}); out != SendDropped {
+		t.Fatalf("partially-skipped done past rateMax outcome = %v, want SendDropped", out)
+	}
+}

@@ -278,4 +278,53 @@ const appCssSource = readFileSync(
   )
 }
 
+// 8. Page-side dismissed alert memory (tag -> seq, max 50 entries, 10m TTL):
+//    when WS alert_dismiss beats an in-flight SW handoff, older/equal seq is
+//    suppressed (and still ACKed to sw.js), while newer seq displays normally.
+{
+  const {
+    createDismissedAlertMemory,
+    INPAGE_DISMISS_MAX,
+    INPAGE_DISMISS_TTL_MS,
+  } = logicMod
+
+  assert.equal(INPAGE_DISMISS_MAX, 50)
+  assert.equal(INPAGE_DISMISS_TTL_MS, 10 * 60 * 1000)
+
+  const mem = createDismissedAlertMemory()
+  const t0 = 1_000_000
+
+  mem.record('pane-1', 2000, t0)
+  assert.equal(mem.isSuperseded('pane-1', 1500, t0 + 100), true, 'older seq is suppressed')
+  assert.equal(mem.isSuperseded('pane-1', 2000, t0 + 100), true, 'equal seq is suppressed')
+  assert.equal(mem.isSuperseded('pane-1', 2001, t0 + 100), false, 'newer seq displays normally')
+  assert.equal(mem.isSuperseded('pane-2', 1500, t0 + 100), false, 'unrelated tag not suppressed')
+  assert.equal(mem.isSuperseded('pane-1', undefined, t0 + 100), false, 'missing seq not falsely suppressed')
+
+  // Recording an older seq never downgrades a newer recorded seq.
+  mem.record('pane-1', 1000, t0 + 200)
+  assert.equal(mem.isSuperseded('pane-1', 1500, t0 + 300), true)
+
+  // TTL expiry after 10 minutes stops suppressing.
+  assert.equal(mem.isSuperseded('pane-1', 1500, t0 + INPAGE_DISMISS_TTL_MS + 1), false)
+
+  // Capacity cap: retains only the 50 most recent tags.
+  mem.clear()
+  for (let i = 1; i <= 55; i++) {
+    mem.record(`tag-${i}`, 5000, t0 + i)
+  }
+  assert.equal(mem.size(), 50)
+  assert.equal(mem.isSuperseded('tag-1', 4000, t0 + 100), false, 'evicted oldest tag')
+  assert.equal(mem.isSuperseded('tag-6', 4000, t0 + 100), true, 'retained 50th most recent tag')
+  assert.equal(mem.isSuperseded('tag-55', 4000, t0 + 100), true, 'retained newest tag')
+
+  // Static contract: InPageAlerts checks dismissedRef.current.isSuperseded and returns true (ACK).
+  assert.ok(
+    inPageSource.includes('createDismissedAlertMemory') &&
+      inPageSource.includes('dismissedRef.current.record(') &&
+      inPageSource.includes('if (dismissedRef.current.isSuperseded(tag, raw.seq))'),
+    'InPageAlerts tracks alert_dismiss (tag -> seq) and returns ACK true when superseded',
+  )
+}
+
 console.log('inpage-alerts tests passed')

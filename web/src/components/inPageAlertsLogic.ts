@@ -10,6 +10,7 @@ export interface InPageAlertPayload {
   url?: string
   targets?: string[]
   tag?: string
+  seq?: number
   quiet?: boolean
   kind?: InPageAlertRawKind
 }
@@ -30,6 +31,70 @@ export interface InPageAlertItem {
 export const INPAGE_AUTO_DISMISS_MS = 10_000
 export const INPAGE_MAX_OVERFLOW = 5
 export const INPAGE_MAX_QUEUE = 1 + INPAGE_MAX_OVERFLOW
+export const INPAGE_DISMISS_MAX = 50
+export const INPAGE_DISMISS_TTL_MS = 10 * 60 * 1000
+
+// Mirror sw.js micro(): scale nanosecond seqs down to microseconds so seqs
+// coming from WS and SW compare identically.
+export function normalizeAlertSeq(seq: number): number {
+  return seq > 1e17 ? Math.floor(seq / 1000) : seq
+}
+
+export interface DismissedAlertMemory {
+  record(tag: string, seq: number, now?: number): void
+  isSuperseded(tag: string | undefined, seq: number | undefined, now?: number): boolean
+  clear(): void
+  size(): number
+}
+
+// createDismissedAlertMemory remembers recent alert_dismiss (tag -> seq)
+// entries on the page (up to 50 entries, 10 minutes TTL) so an in-flight older
+// SW handoff arriving right after a WS alert_dismiss is dropped without
+// displaying a pill (while still returning ACK to sw.js).
+export function createDismissedAlertMemory(opts?: { max?: number; ttlMs?: number }): DismissedAlertMemory {
+  const max = opts?.max ?? INPAGE_DISMISS_MAX
+  const ttlMs = opts?.ttlMs ?? INPAGE_DISMISS_TTL_MS
+  const entries = new Map<string, { seq: number; at: number }>()
+
+  const prune = (now: number) => {
+    for (const [tag, e] of entries) {
+      if (now - e.at > ttlMs) entries.delete(tag)
+    }
+  }
+
+  return {
+    record(tag: string, seq: number, now = Date.now()) {
+      if (!tag || typeof seq !== 'number' || !Number.isFinite(seq)) return
+      prune(now)
+      const norm = normalizeAlertSeq(seq)
+      const prev = entries.get(tag)
+      if (prev && prev.seq > norm) return
+      entries.delete(tag)
+      entries.set(tag, { seq: norm, at: now })
+      while (entries.size > max) {
+        const oldest = entries.keys().next().value
+        if (oldest === undefined) break
+        entries.delete(oldest)
+      }
+    },
+    isSuperseded(tag: string | undefined, seq: number | undefined, now = Date.now()): boolean {
+      if (!tag || typeof seq !== 'number' || !Number.isFinite(seq)) return false
+      const entry = entries.get(tag)
+      if (!entry) return false
+      if (now - entry.at > ttlMs) {
+        entries.delete(tag)
+        return false
+      }
+      return normalizeAlertSeq(seq) <= entry.seq
+    },
+    clear() {
+      entries.clear()
+    },
+    size() {
+      return entries.size
+    },
+  }
+}
 
 const DONE_OR_SILENT_TITLE_RE =
   /^(?:Done|Sub-agent done|Handled|Sub-agent handled|Session ended|已完成|子智能体已完成|已处理|子智能体已处理|会话已结束)(?:[:：\s]|$)/i

@@ -614,7 +614,7 @@ for (const path of ['/login', '/w/abc123']) {
     assert.ok(!postedRestart.some((m) => m.t === 'inpage-alert'), 'delayed older push after SW restart must not recreate pill')
     assert.equal(sw2.shown.length, 0)
 
-    // A brand-new wait with seq > 2000 still displays normally.
+    // A brand-new wait with seq > 2000 still displays normally and forwards seq.
     await sw2.emitPush({
       title: 'Approval needed: A',
       title_zh: '需要批准：A',
@@ -625,7 +625,64 @@ for (const path of ['/login', '/w/abc123']) {
       kind: 'needs',
       seq: 3000,
     })
-    assert.ok(postedRestart.some((m) => m.t === 'inpage-alert' && m.alert.tag === 'tag-race'), 'newer seq > handled seq still displays')
+    const handed = postedRestart.find((m) => m.t === 'inpage-alert' && m.alert.tag === 'tag-race')
+    assert.ok(handed, 'newer seq > handled seq still displays')
+    assert.equal(handed.alert.seq, 3000, 'handoffToPage forwards alert seq so page can reject stale in-flight handoffs')
+  }
+
+  // 7d. Race where SW already entered showAlert for an older needs push (seq 1500)
+  // while the page received WS alert_dismiss (seq 2000) before the handoff arrived:
+  // page rejects the stale seq without displaying a pill AND returns ACK true so
+  // sw.js does NOT fall back to an OS notification; a newer seq (2500) displays.
+  {
+    const pageDismissed = new Map([['tag-inflight', 2000]])
+    const displayed = []
+    const posted = []
+    const racingClient = {
+      url: 'https://corral.test/agents',
+      focused: true,
+      visibilityState: 'visible',
+      postMessage(msg, transfer) {
+        posted.push(msg)
+        if (msg.t === 'inpage-alert') {
+          const { tag, seq } = msg.alert
+          const prev = pageDismissed.get(tag)
+          if (typeof prev === 'number' && typeof seq === 'number' && seq <= prev) {
+            // Suppressed on page, still ACK true so SW does not fall back to OS.
+            transfer[0].postMessage(true)
+            return
+          }
+          displayed.push(msg.alert)
+          transfer[0].postMessage(true)
+        }
+      },
+    }
+    const sw = loadSw({ clients: [racingClient] })
+    await sw.emitPush({
+      title: 'Approval needed: A',
+      title_zh: '需要批准：A',
+      body: 'Old prompt',
+      body_zh: '旧提示',
+      url: '/agents?s=s1&pane=p2',
+      tag: 'tag-inflight',
+      kind: 'needs',
+      seq: 1500,
+    })
+    assert.equal(displayed.length, 0, 'page suppresses older in-flight handoff after WS alert_dismiss')
+    assert.equal(sw.shown.length, 0, 'page ACK prevents OS fallback notification')
+
+    await sw.emitPush({
+      title: 'Approval needed: A',
+      title_zh: '需要批准：A',
+      body: 'New prompt',
+      body_zh: '新提示',
+      url: '/agents?s=s1&pane=p2',
+      tag: 'tag-inflight',
+      kind: 'needs',
+      seq: 2500,
+    })
+    assert.equal(displayed.length, 1, 'newer seq > dismissed seq displays normally')
+    assert.equal(displayed[0].seq, 2500)
   }
 }
 

@@ -331,7 +331,7 @@ async function showAlert(pushed) {
   if (isDismissReplace && tag) {
     for (const c of list) {
       try {
-        c.postMessage({ t: 'inpage-alert-dismiss', tag })
+        c.postMessage({ t: 'inpage-alert-dismiss', tag, seq: typeof n.seq === 'number' ? n.seq : undefined })
       } catch {
         /* ignore closed client */
       }
@@ -402,9 +402,10 @@ async function showAlert(pushed) {
   if (!isDismissReplace && !n.stale && !isPhoneDevice(self.navigator)) {
     const focusedClients = list.filter(isEligibleFocusedClient)
     const targets = Array.isArray(n.targets) ? n.targets.filter((x) => typeof x === 'string' && x) : undefined
+    const seq = typeof n.seq === 'number' ? n.seq : undefined
     let handedOff = false
     for (const focused of focusedClients) {
-      if (await handoffToPage(focused, { title, body, url, targets, tag, quiet: !!n.quiet, kind: n.kind || '' })) {
+      if (await handoffToPage(focused, { title, body, url, targets, tag, seq, quiet: !!n.quiet, kind: n.kind || '' })) {
         handedOff = true
         break
       }
