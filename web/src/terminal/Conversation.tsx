@@ -4471,7 +4471,7 @@ function askQuota(sid: string, session: string, key: string, agent?: 'agy', cach
 
 function QuotaSeenView({ seen, agent }: { seen?: QuotaSeen; agent?: 'agy' }) {
   const shown = !seen ? undefined : seen.q === 'failed' ? seen.last : seen.q.known ? seen.q : undefined
-  const readFailed = seen?.q === 'failed' || (seen !== undefined && seen.q !== 'failed' && !!seen.q.read_failed)
+  const readFailed = seen?.q === 'failed' || (seen !== undefined && !!seen.q.read_failed)
   const failedAt = shown?.updated_at || (seen?.lastAt ?? 0) / 1000
   const plan = pickQuotaPlan(shown, seen && seen.q !== 'failed' ? seen.q.plan : undefined)
   const now = Date.now() / 1000
@@ -4647,7 +4647,7 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
       document.removeEventListener('visibilitychange', look)
     }
   }, [key]) // eslint-disable-line react-hooks/exhaustive-deps
-  const failed = !codex && (seen?.q === 'failed' || (seen !== undefined && seen.q !== 'failed' && !!seen.q.read_failed))
+  const failed = !codex && (seen?.q === 'failed' || (seen !== undefined && !!seen.q.read_failed))
   const shown = codex ? of.said : !seen ? undefined : seen.q === 'failed' ? seen.last : seen.q.known ? seen.q : undefined
   const now = Date.now() / 1000
   // (agy's by model family: of each window, the family that has used the most.)
