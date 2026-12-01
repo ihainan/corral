@@ -6,6 +6,7 @@ export type PushServerMsg =
   | { t: 'convo'; session: string; pane: string }
   | { t: 'agents'; host: number }
   | { t: 'cover'; hosts: number[] }
+  | { t: 'alert_dismiss'; tag: string }
   | { t: 'pong' }
 
 export type ConvoRequestSource = 'push' | 'poll' | 'other'
@@ -52,6 +53,11 @@ export function parsePushMessage(raw: string): PushServerMsg | null {
             .filter((x): x is number => typeof x === 'number' && Number.isFinite(x) && x > 0)
             .sort((a, b) => a - b)
           return { t: 'cover', hosts }
+        }
+        return null
+      case 'alert_dismiss':
+        if (typeof v.tag === 'string' && v.tag) {
+          return { t: 'alert_dismiss', tag: v.tag }
         }
         return null
       case 'pong':
@@ -194,6 +200,7 @@ const defaultTimers: TimerAPI = {
 export interface PushEventClientOptions {
   createSocket: () => SocketLike
   isHidden?: () => boolean
+  isFocused?: () => boolean
   timers?: TimerAPI
   pingEveryMs?: number
   pongTimeoutMs?: number
@@ -225,9 +232,12 @@ export class PushEventClient {
   private watchedUnion: number[] = []
   private convoListeners = new Set<(session: string, pane: string) => void>()
   private agentsListeners = new Set<(host: number) => void>()
+  private alertDismissListeners = new Set<(tag: string) => void>()
   private stateListeners = new Set<() => void>()
   private readonly createSocket: () => SocketLike
   private readonly isHidden: () => boolean
+  private readonly isFocused: (() => boolean) | undefined
+  private lastFocused: boolean | undefined
   private readonly timers: TimerAPI
   private readonly pingEveryMs: number
   private readonly pongTimeoutMs: number
@@ -235,6 +245,7 @@ export class PushEventClient {
   constructor(opts: PushEventClientOptions) {
     this.createSocket = opts.createSocket
     this.isHidden = opts.isHidden ?? (() => false)
+    this.isFocused = opts.isFocused
     this.timers = opts.timers ?? defaultTimers
     this.pingEveryMs = opts.pingEveryMs ?? PUSH_PING_EVERY
     this.pongTimeoutMs = opts.pongTimeoutMs ?? PUSH_PONG_TIMEOUT
@@ -301,9 +312,27 @@ export class PushEventClient {
     return () => void this.agentsListeners.delete(fn)
   }
 
+  onAlertDismiss(fn: (tag: string) => void): () => void {
+    this.alertDismissListeners.add(fn)
+    return () => void this.alertDismissListeners.delete(fn)
+  }
+
   onStateChange(fn: () => void): () => void {
     this.stateListeners.add(fn)
     return () => void this.stateListeners.delete(fn)
+  }
+
+  syncFocus(force = false) {
+    if (!this.isFocused) return
+    if (!this.ws || this.ws.readyState !== SOCKET_OPEN) return
+    const next = !!this.isFocused()
+    if (!force && this.lastFocused === next) return
+    this.lastFocused = next
+    try {
+      this.ws.send(JSON.stringify({ t: 'focus', focused: next }))
+    } catch {
+      // ignore send errors; close handler will reconnect
+    }
   }
 
   private notifyState() {
@@ -341,6 +370,7 @@ export class PushEventClient {
     if (this.pingEveryMs <= 0) return
     this.pingTimer = this.timers.setTimeout(() => {
       if (g !== this.gen || !this.ws || this.ws.readyState !== SOCKET_OPEN) return
+      this.syncFocus()
       try {
         this.ws.send(JSON.stringify({ t: 'ping' }))
       } catch {
@@ -387,6 +417,7 @@ export class PushEventClient {
       this.attempt = 0
       this.connected = true
       if (this.watchedUnion.length > 0) this.sendWatch()
+      this.syncFocus(true)
       this.schedulePing(g)
       this.notifyState()
     }
@@ -411,6 +442,9 @@ export class PushEventClient {
           if (!this.isHidden()) {
             this.agentsListeners.forEach((fn) => fn(msg.host))
           }
+          break
+        case 'alert_dismiss':
+          this.alertDismissListeners.forEach((fn) => fn(msg.tag))
           break
         case 'pong':
           break
@@ -437,6 +471,7 @@ export class PushEventClient {
     this.timers.clearTimeout(this.pingTimer)
     this.pingTimer = undefined
     this.clearPongTimer()
+    this.lastFocused = undefined
     const ws = this.ws
     this.ws = null
     if (ws) {

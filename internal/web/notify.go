@@ -665,7 +665,36 @@ func (s *Server) noteHerdrPaneEvent(sessionID, event string, data json.RawMessag
 	}
 }
 
+func isDoneOrQuietAlertKind(kind string) bool {
+	switch kind {
+	case "done", "handled", "session_ended":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) userHasFocusedPage(userID int64) bool {
+	return s != nil && s.events != nil && s.events.HasFocusedClient(userID)
+}
+
 func (s *Server) sendNoteOutcome(ctx context.Context, userID int64, note notify.Note) notify.SendOutcome {
+	// When the user has a focused, visible Corral page (/api/events/ws focus
+	// heartbeat within TTL), suppress completion and quiet-replacement pushes
+	// server-side so no device (including Safari/Firefox where every push must
+	// call showNotification) pops an annoying OS "Done" notification.
+	// "needs", "failed", and "test" alerts are never suppressed here.
+	if isDoneOrQuietAlertKind(note.Kind) && s.userHasFocusedPage(userID) {
+		if note.Replace && note.Tag != "" {
+			if s.notifier != nil {
+				s.notifier.DropHeld(userID, note.Tag)
+			}
+			if s.events != nil {
+				s.events.BroadcastAlertDismiss(userID, note.Tag)
+			}
+		}
+		return notify.SendDropped
+	}
 	if hook := getSendAlertHook(); hook != nil {
 		if hook(userID, note) {
 			return notify.SendSent

@@ -30,6 +30,12 @@ const DefaultUnmatchedLogQuietThreshold = 2 * time.Second
 // on the same host only wakes no-log or quiet bindings once.
 const DefaultFallbackWakeTTL = 10 * time.Minute
 
+// DefaultEventFocusTTL is how long a browser tab's reported focused+visible
+// state stays valid without a refresh from /api/events/ws pings (client pings
+// every 30s). If the tab blurs, hides, closes, or drops offline without
+// reporting blur, focus expires automatically so notifications are never lost.
+const DefaultEventFocusTTL = 45 * time.Second
+
 const (
 	maxWatchedHostsPerConn     = 512
 	eventSubSendBuf            = 64
@@ -104,6 +110,34 @@ type eventSub struct {
 	watchedHosts map[int64]struct{}
 	lastCover    []int64
 	coverSent    bool
+	focused      bool
+	focusedUntil time.Time
+}
+
+func (sub *eventSub) setFocused(focused bool, now time.Time, ttl time.Duration) {
+	sub.mu.Lock()
+	sub.focused = focused
+	if focused {
+		sub.focusedUntil = now.Add(ttl)
+	} else {
+		sub.focusedUntil = time.Time{}
+	}
+	sub.mu.Unlock()
+}
+
+func (sub *eventSub) refreshFocus(now time.Time, ttl time.Duration) {
+	sub.mu.Lock()
+	if sub.focused {
+		sub.focusedUntil = now.Add(ttl)
+	}
+	sub.mu.Unlock()
+}
+
+func (sub *eventSub) isFocusedAt(now time.Time) bool {
+	sub.mu.Lock()
+	ok := sub.focused && now.Before(sub.focusedUntil)
+	sub.mu.Unlock()
+	return ok
 }
 
 func newEventSub(userID int64) *eventSub {
@@ -163,6 +197,8 @@ type eventHub struct {
 	coalesceWindow  time.Duration
 	quietThreshold  time.Duration
 	fallbackWakeTTL time.Duration
+	focusTTL        time.Duration
+	nowFn           func() time.Time
 
 	mu            sync.Mutex
 	closed        bool
@@ -181,12 +217,112 @@ func newEventHub(s *Server) *eventHub {
 		coalesceWindow:  DefaultEventCoalesceWindow,
 		quietThreshold:  DefaultUnmatchedLogQuietThreshold,
 		fallbackWakeTTL: DefaultFallbackWakeTTL,
+		focusTTL:        DefaultEventFocusTTL,
 		subs:            make(map[*eventSub]struct{}),
 		byUser:          make(map[int64]map[*eventSub]struct{}),
 		bindings:        make(map[convoBindKey]*convoHintBinding),
 		coalesce:        make(map[coalesceKey]*coalesceEntry),
 		wakeSeen:        make(map[userHostKey]*hostWakeSeen),
 		deferredWakes:   make(map[convoBindKey]*deferredWakeEntry),
+	}
+}
+
+func (h *eventHub) now() time.Time {
+	if h != nil {
+		h.mu.Lock()
+		fn := h.nowFn
+		h.mu.Unlock()
+		if fn != nil {
+			return fn()
+		}
+	}
+	return time.Now()
+}
+
+func (h *eventHub) getFocusTTL() time.Duration {
+	if h == nil {
+		return DefaultEventFocusTTL
+	}
+	h.mu.Lock()
+	ttl := h.focusTTL
+	h.mu.Unlock()
+	if ttl <= 0 {
+		return DefaultEventFocusTTL
+	}
+	return ttl
+}
+
+func (h *eventHub) SetFocusTTL(d time.Duration) {
+	if h == nil || d <= 0 {
+		return
+	}
+	h.mu.Lock()
+	h.focusTTL = d
+	h.mu.Unlock()
+}
+
+func (h *eventHub) SetNowForTest(fn func() time.Time) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.nowFn = fn
+	h.mu.Unlock()
+}
+
+// HasFocusedClient reports whether userID currently has at least one connected
+// /api/events/ws browser tab whose reported focused+visible state has not
+// expired.
+func (h *eventHub) HasFocusedClient(userID int64) bool {
+	if h == nil || userID <= 0 {
+		return false
+	}
+	now := h.now()
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return false
+	}
+	subs := make([]*eventSub, 0, len(h.byUser[userID]))
+	for sub := range h.byUser[userID] {
+		subs = append(subs, sub)
+	}
+	h.mu.Unlock()
+	for _, sub := range subs {
+		if sub.isFocusedAt(now) {
+			return true
+		}
+	}
+	return false
+}
+
+// BroadcastAlertDismiss notifies all connected /api/events/ws tabs for userID
+// to dismiss any open in-page alert matching tag (used when a Handled or
+// SessionEnded replacement push is suppressed server-side because the user has
+// a focused page).
+func (h *eventHub) BroadcastAlertDismiss(userID int64, tag string) {
+	if h == nil || userID <= 0 || tag == "" {
+		return
+	}
+	payload, err := json.Marshal(struct {
+		T   string `json:"t"`
+		Tag string `json:"tag"`
+	}{T: "alert_dismiss", Tag: tag})
+	if err != nil {
+		return
+	}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	subs := make([]*eventSub, 0, len(h.byUser[userID]))
+	for sub := range h.byUser[userID] {
+		subs = append(subs, sub)
+	}
+	h.mu.Unlock()
+	for _, sub := range subs {
+		sub.trySendHint(payload)
 	}
 }
 
@@ -1292,6 +1428,7 @@ func (h *eventHub) deliverHint(key coalesceKey) {
 //
 // Browser -> gateway:
 //   - {"t":"watch","hosts":[<id>,...]}
+//   - {"t":"focus","focused":true|false}
 //   - {"t":"ping"} -> {"t":"pong"}
 func (s *Server) apiEventsSocket(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
@@ -1393,7 +1530,7 @@ func (s *Server) apiEventsSocket(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	// Read loop for {"t":"watch","hosts":[...]} and {"t":"ping"}.
+	// Read loop for {"t":"watch","hosts":[...]}, {"t":"focus","focused":bool}, and {"t":"ping"}.
 	for {
 		typ, data, rerr := c.Read(ctx)
 		if rerr != nil {
@@ -1405,18 +1542,28 @@ func (s *Server) apiEventsSocket(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		var msg struct {
-			T     string  `json:"t"`
-			Hosts []int64 `json:"hosts"`
+			T       string  `json:"t"`
+			Hosts   []int64 `json:"hosts"`
+			Focused *bool   `json:"focused"`
 		}
 		if json.Unmarshal(data, &msg) != nil {
 			continue
 		}
 		switch msg.T {
 		case "ping":
+			if msg.Focused != nil {
+				sub.setFocused(*msg.Focused, s.events.now(), s.events.getFocusTTL())
+			} else {
+				sub.refreshFocus(s.events.now(), s.events.getFocusTTL())
+			}
 			if err := writeRaw([]byte(`{"t":"pong"}`)); err != nil {
 				cancel()
 				<-writerDone
 				return
+			}
+		case "focus":
+			if msg.Focused != nil {
+				sub.setFocused(*msg.Focused, s.events.now(), s.events.getFocusTTL())
 			}
 		case "watch":
 			owned := s.filterOwnedHosts(ctx, u.ID, msg.Hosts)

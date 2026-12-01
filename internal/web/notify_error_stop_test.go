@@ -150,6 +150,35 @@ func TestCodexTurnOutcome(t *testing.T) {
 			wantFail: "authentication_failed",
 		},
 		{
+			name: "mid_turn_error_then_clean_task_complete_no_last_message",
+			tail: strings.Join([]string{
+				`{"type":"event_msg","payload":{"type":"task_started"}}`,
+				`{"type":"event_msg","payload":{"type":"error","message":"unexpected status 503 Service Unavailable"}}`,
+				`{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":null,"error":null}}`,
+			}, "\n"),
+			wantFail: "",
+		},
+		{
+			name: "mid_turn_error_then_clean_task_complete_with_reply",
+			tail: strings.Join([]string{
+				`{"type":"event_msg","payload":{"type":"task_started"}}`,
+				`{"type":"event_msg","payload":{"type":"error","message":"unexpected status 503 Service Unavailable"}}`,
+				`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Retried and finished."}]}}`,
+				`{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":null,"error":null}}`,
+			}, "\n"),
+			wantFail: "",
+			wantSaid: "Retried and finished.",
+		},
+		{
+			name: "error_then_non_user_turn_aborted_without_task_complete",
+			tail: strings.Join([]string{
+				`{"type":"event_msg","payload":{"type":"task_started"}}`,
+				`{"type":"event_msg","payload":{"type":"error","message":"unexpected status 503 Service Unavailable"}}`,
+				`{"type":"event_msg","payload":{"type":"turn_aborted","reason":"error"}}`,
+			}, "\n"),
+			wantFail: "server_error",
+		},
+		{
 			name: "normal_reply_mentioning_error_keywords",
 			tail: strings.Join([]string{
 				`{"type":"event_msg","payload":{"type":"task_started"}}`,
@@ -261,6 +290,24 @@ func TestAgyTurnOutcome(t *testing.T) {
 	}
 	if got.said != "Handled API Error: 429 rate_limit_error and QUOTA_EXHAUSTED cleanly." {
 		t.Fatalf("normal agy turn said = %q", got.said)
+	}
+
+	// 6. First turn (step_index: 0) with only USER_INPUT followed by DB ERROR_MESSAGE
+	// at idx=1 and host clock 61s ahead of gateway: must be recognized as transcript
+	// step 0 (not "missing transcript") and reported as billing_error.
+	firstTurnTail := []byte(`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>hello</USER_REQUEST>"}` + "\n")
+	if maxStep, ok := agyTranscriptMaxStep(firstTurnTail); !ok || maxStep != 0 {
+		t.Fatalf("agyTranscriptMaxStep(step_index=0) = (%d, %v), want (0, true)", maxStep, ok)
+	}
+	if _, ok := agyTranscriptMaxStep(nil); ok {
+		t.Fatal("agyTranscriptMaxStep(nil) should report ok=false")
+	}
+	firstTurnQuota := makeAgyErrorStepPB(t, 1, now.Unix()+61,
+		"Individual quota reached.",
+		"RESOURCE_EXHAUSTED (code 429)",
+		429, "QUOTA_EXHAUSTED")
+	if got := agyTurnOutcome(firstTurnTail, []convo.AgyErrorStep{firstTurnQuota}, now); got.failKind != "billing_error" {
+		t.Fatalf("first turn step_index=0 + clock skew +61s: got %+v, want failKind=billing_error", got)
 	}
 }
 

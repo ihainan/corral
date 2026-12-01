@@ -3,6 +3,7 @@ import { Bell, X } from 'lucide-react'
 import { getLang, t } from '../i18n'
 import { openAlertDestination } from '../notifyopen'
 import { onNavigate } from '../router'
+import { onPushAlertDismiss } from '../terminal/pushEvents'
 import { observeMainContentAnchor, type MainContentAnchor } from './inPageAlertAnchor'
 import {
   classifyInPageAlert,
@@ -11,7 +12,10 @@ import {
   formatPillLabel,
   formatPillTooltip,
   INPAGE_AUTO_DISMISS_MS,
+  isAlertCoveredByTargets,
+  normalizeAlertTargets,
   pushAlertQueue,
+  shouldPauseAutoDismiss,
   type InPageAlertItem,
   type InPageAlertPayload,
 } from './inPageAlertsLogic'
@@ -65,11 +69,13 @@ export function InPageAlerts({ userId }: { userId?: number }) {
   const [items, setItems] = useState<InPageAlertItem[]>([])
   const [leaving, setLeaving] = useState<InPageAlertItem | null>(null)
   const [menuOpen, setMenuOpen] = useState(false)
-  const [paused, setPaused] = useState(false)
+  const [hovered, setHovered] = useState(false)
+  const [focused, setFocused] = useState(false)
   const [anchor, setAnchor] = useState<MainContentAnchor>({ top: 0, right: 0, left: 0 })
   const rootRef = useRef<HTMLDivElement>(null)
   const seqRef = useRef(0)
   const leaveTimerRef = useRef<number | null>(null)
+  const paused = shouldPauseAutoDismiss({ hovered, focused, menuOpen })
 
   const clearLeaving = useCallback(() => {
     if (leaveTimerRef.current !== null) {
@@ -118,15 +124,19 @@ export function InPageAlerts({ userId }: { userId?: number }) {
     if (typeof window !== 'undefined' && window.innerWidth < PHONE_MAX_W) return false
 
     const url = typeof raw.url === 'string' && raw.url ? raw.url : '/'
+    const targets = normalizeAlertTargets(raw.targets)
     // Already viewing this exact agent/terminal — or viewing its parent
-    // conversation where the waiting-subagent banner already covers it.
-    if (isSameAlertTarget(location.href, url) || isAlertTargetSuppressed(url)) return true
+    // conversation where the waiting-subagent banner already covers this alert
+    // (or covers ALL targets of a rate-limit summary alert).
+    if (isAlertCoveredByTargets(url, targets, (u) => isSameAlertTarget(location.href, u) || isAlertTargetSuppressed(u))) {
+      return true
+    }
 
     const tag = typeof raw.tag === 'string' ? raw.tag : ''
     const body = typeof raw.body === 'string' ? raw.body : ''
     const id = ++seqRef.current
     clearLeaving()
-    setItems((xs) => pushAlertQueue(xs, { id, kind: disposition, title, body, url, tag }))
+    setItems((xs) => pushAlertQueue(xs, { id, kind: disposition, title, body, url, targets, tag }))
     return true
   }, [clearLeaving])
 
@@ -135,7 +145,8 @@ export function InPageAlerts({ userId }: { userId?: number }) {
     clearLeaving()
     setItems([])
     setMenuOpen(false)
-    setPaused(false)
+    setHovered(false)
+    setFocused(false)
   }, [userId, clearLeaving])
 
   useEffect(() => () => {
@@ -144,17 +155,26 @@ export function InPageAlerts({ userId }: { userId?: number }) {
 
   useEffect(() => {
     if (items.length <= 1) setMenuOpen(false)
-    if (items.length === 0) setPaused(false)
+    if (items.length === 0) {
+      setHovered(false)
+      setFocused(false)
+    }
   }, [items.length])
 
   // Auto-dismiss the currently visible pill after 10s; pause while hovered,
-  // focused, or while the +N dropdown is open.
+  // focused anywhere inside the capsule/+N dropdown, or while the dropdown is open.
   const headId = items[0]?.id
   useEffect(() => {
-    if (headId === undefined || paused || menuOpen) return
+    if (focused && rootRef.current && !rootRef.current.contains(document.activeElement)) {
+      setFocused(false)
+    }
+  }, [headId, menuOpen, focused])
+
+  useEffect(() => {
+    if (headId === undefined || paused) return
     const tm = window.setTimeout(() => dismiss(headId, true), INPAGE_AUTO_DISMISS_MS)
     return () => window.clearTimeout(tm)
-  }, [headId, paused, menuOpen, dismiss])
+  }, [headId, paused, dismiss])
 
   // Track the active main content area's top-right corner only while visible.
   const visible = items.length > 0 || leaving !== null
@@ -204,11 +224,14 @@ export function InPageAlerts({ userId }: { userId?: number }) {
       if (tag) dismissByTag(tag)
     }
     const offNav = onNavigate(() => {
-      setItems((xs) => xs.filter((x) => !isSameAlertTarget(location.href, x.url) && !isAlertTargetSuppressed(x.url)))
+      setItems((xs) =>
+        xs.filter((x) => !isAlertCoveredByTargets(x.url, x.targets, (u) => isSameAlertTarget(location.href, u) || isAlertTargetSuppressed(u))),
+      )
     })
     const offSuppress = onSuppressedAlertTargetsChange(() => {
-      setItems((xs) => xs.filter((x) => !isAlertTargetSuppressed(x.url)))
+      setItems((xs) => xs.filter((x) => !isAlertCoveredByTargets(x.url, x.targets, (u) => isSameAlertTarget(location.href, u) || isAlertTargetSuppressed(u))))
     })
+    const offPushDismiss = onPushAlertDismiss(dismissByTag)
     const sw = 'serviceWorker' in navigator ? navigator.serviceWorker : null
     sw?.addEventListener('message', onSwMessage)
     window.addEventListener(INPAGE_ALERT_EVENT, onCustomAlert)
@@ -219,6 +242,7 @@ export function InPageAlerts({ userId }: { userId?: number }) {
       window.removeEventListener(INPAGE_ALERT_DISMISS_EVENT, onCustomDismiss)
       offNav()
       offSuppress()
+      offPushDismiss()
     }
   }, [userId, pushAlert, dismissByTag])
 
@@ -244,12 +268,12 @@ export function InPageAlerts({ userId }: { userId?: number }) {
       role="region"
       aria-label={t('push.inpageRegion')}
       aria-live="polite"
-      onMouseEnter={() => setPaused(true)}
-      onMouseLeave={() => setPaused(false)}
-      onFocus={() => setPaused(true)}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      onFocus={() => setFocused(true)}
       onBlur={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-          setPaused(false)
+          setFocused(false)
         }
       }}
     >

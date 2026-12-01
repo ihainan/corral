@@ -297,7 +297,10 @@ func codexTurnOutcome(tail []byte) turnOutcome {
 				userAborted = true
 			}
 		case r.Type == "event_msg" && p.Type == "error":
-			if !userAborted && said == "" {
+			// Only treat an event_msg error as an error stop when the turn did
+			// NOT finish with a clean task_complete (a mid-turn error followed
+			// by task_complete(error=null) was retried and succeeded).
+			if !seenComplete && !userAborted && said == "" {
 				if fk := codexErrorInfoFailKind(p.Message, p.ErrorInfo); fk != "" {
 					return turnOutcome{failKind: fk}
 				}
@@ -378,11 +381,11 @@ func (s *Server) agyTurnOutcomeForPane(sess *term.Session, pane herdr.Pane) turn
 	if err != nil {
 		out = nil
 	}
-	maxStep := agyTranscriptMaxStep(out)
+	maxStep, hasTranscript := agyTranscriptMaxStep(out)
 	var dbErrs []convo.AgyErrorStep
 	if dbPath := agyDBPathFromLog(l, sid); dbPath != "" {
 		minIdx := 0
-		if maxStep > 0 {
+		if hasTranscript {
 			minIdx = maxStep + 1
 		}
 		dbErrs = s.readAgyDBErrors(ctx, sess, dbPath, minIdx)
@@ -421,22 +424,26 @@ func agyLastSaid(tail []byte) string {
 	return agyTurnOutcome(tail, nil, time.Time{}).said
 }
 
-func agyTranscriptMaxStep(tail []byte) int {
-	maxStep := 0
+func agyTranscriptMaxStep(tail []byte) (int, bool) {
+	maxStep := -1
+	found := false
 	for _, raw := range bytes.Split(tail, []byte("\n")) {
 		raw = bytes.TrimSpace(raw)
 		if len(raw) == 0 {
 			continue
 		}
 		var r struct {
-			StepIndex int    `json:"step_index"`
+			StepIndex *int   `json:"step_index"`
 			Type      string `json:"type"`
 		}
-		if json.Unmarshal(raw, &r) == nil && r.Type != "" && r.StepIndex > maxStep {
-			maxStep = r.StepIndex
+		if json.Unmarshal(raw, &r) == nil && r.Type != "" && r.StepIndex != nil {
+			if !found || *r.StepIndex > maxStep {
+				maxStep = *r.StepIndex
+				found = true
+			}
 		}
 	}
-	return maxStep
+	return maxStep, found
 }
 
 // agyErrorStepFailKind classifies an explicit Antigravity ERROR_MESSAGE step
@@ -496,7 +503,8 @@ func agyErrorStepFailKind(reason, msg, detail string, httpStatus int) string {
 // PLANNER_RESPONSE.content are never treated as turn-ending API failures.
 func agyTurnOutcome(transcriptTail []byte, dbErrors []convo.AgyErrorStep, now time.Time) turnOutcome {
 	var (
-		maxStep         int
+		maxStep         = -1
+		hasTranscript   bool
 		lastTurnSaid    string
 		lastTurnErrKind string
 	)
@@ -506,7 +514,7 @@ func agyTurnOutcome(transcriptTail []byte, dbErrors []convo.AgyErrorStep, now ti
 			continue
 		}
 		var r struct {
-			StepIndex int    `json:"step_index"`
+			StepIndex *int   `json:"step_index"`
 			Type      string `json:"type"`
 			Status    string `json:"status"`
 			Content   string `json:"content"`
@@ -515,8 +523,9 @@ func agyTurnOutcome(transcriptTail []byte, dbErrors []convo.AgyErrorStep, now ti
 		if json.Unmarshal(raw, &r) != nil || r.Type == "" {
 			continue
 		}
-		if r.StepIndex > maxStep {
-			maxStep = r.StepIndex
+		if r.StepIndex != nil && (!hasTranscript || *r.StepIndex > maxStep) {
+			maxStep = *r.StepIndex
+			hasTranscript = true
 		}
 		switch r.Type {
 		case "USER_INPUT":
@@ -547,7 +556,7 @@ func agyTurnOutcome(transcriptTail []byte, dbErrors []convo.AgyErrorStep, now ti
 	var latestDB *convo.AgyErrorStep
 	for i := range dbErrors {
 		e := &dbErrors[i]
-		if e.Idx <= 0 {
+		if e.Idx < 0 {
 			continue
 		}
 		if latestDB == nil || e.Idx > latestDB.Idx {
@@ -555,8 +564,8 @@ func agyTurnOutcome(transcriptTail []byte, dbErrors []convo.AgyErrorStep, now ti
 		}
 	}
 	if latestDB != nil {
-		isAfterTranscript := maxStep > 0 && latestDB.Idx > maxStep
-		isRecentWithoutTranscript := maxStep == 0 && latestDB.CreatedAt > 0 && !now.IsZero() &&
+		isAfterTranscript := hasTranscript && latestDB.Idx > maxStep
+		isRecentWithoutTranscript := !hasTranscript && latestDB.CreatedAt > 0 && !now.IsZero() &&
 			now.Unix()-latestDB.CreatedAt <= int64(agyWrittenWithin*60) &&
 			latestDB.CreatedAt <= now.Unix()+60
 		if isAfterTranscript || isRecentWithoutTranscript {

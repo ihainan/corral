@@ -7,13 +7,26 @@ function eventsWsURL(): string {
   return `${proto}//${location.host}/api/events/ws`
 }
 
+function isPageFocused(): boolean {
+  if (typeof document === 'undefined') return false
+  if (document.hidden) return false
+  return typeof document.hasFocus === 'function' ? document.hasFocus() : true
+}
+
 const client = new PushEventClient({
   createSocket: () => new WebSocket(eventsWsURL()) as unknown as SocketLike,
   isHidden: () => typeof document !== 'undefined' && document.hidden,
+  isFocused: isPageFocused,
 })
 
 if (typeof window !== 'undefined') {
   window.addEventListener('online', () => client.reconnectNow())
+  window.addEventListener('focus', () => client.syncFocus())
+  window.addEventListener('blur', () => client.syncFocus())
+  window.addEventListener('pagehide', () => client.syncFocus())
+}
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => client.syncFocus())
 }
 
 export function setPushEventsActive(active: boolean) {
@@ -42,6 +55,10 @@ export function onPushConvo(fn: (session: string, pane: string) => void): () => 
 
 export function onPushAgents(fn: (host: number) => void): () => void {
   return client.onAgents(fn)
+}
+
+export function onPushAlertDismiss(fn: (tag: string) => void): () => void {
+  return client.onAlertDismiss(fn)
 }
 
 export function onPushStateChange(fn: () => void): () => void {

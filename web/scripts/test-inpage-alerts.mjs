@@ -14,6 +14,7 @@ function loadTS(relPath, transforms = []) {
 }
 
 const logicMod = await loadTS('../src/components/inPageAlertsLogic.ts')
+const suppressMod = await loadTS('../src/components/inPageAlertSuppress.ts')
 const anchorMod = await loadTS('../src/components/inPageAlertAnchor.ts', [
   ["import { onNavigate } from '../router'", 'const onNavigate = () => () => {}'],
 ])
@@ -194,7 +195,16 @@ const appCssSource = readFileSync(
   assert.ok(inPageSource.includes('if (disposition === \'suppress\') return true'), 'Done/quiet alerts ACK sw.js silently')
   assert.ok(inPageSource.includes('window.innerWidth < PHONE_MAX_W'), 'Phone widths skip in-page pill so OS push stays active')
   assert.ok(inPageSource.includes('isAlertTargetSuppressed'), 'Parent-banner dedup with WaitingSubagentsBar preserved')
-  assert.ok(inPageSource.includes('onMouseEnter={() => setPaused(true)}') && inPageSource.includes('onFocus={() => setPaused(true)}'), 'Auto-dismiss pauses on hover and focus')
+  assert.ok(inPageSource.includes('isAlertCoveredByTargets'), 'InPageAlerts evaluates full target list on summary alerts')
+  assert.ok(inPageSource.includes('onPushAlertDismiss'), 'InPageAlerts listens for server-side WS alert_dismiss')
+  assert.ok(
+    inPageSource.includes('onMouseEnter={() => setHovered(true)}') &&
+      inPageSource.includes('onMouseLeave={() => setHovered(false)}') &&
+      inPageSource.includes('onFocus={() => setFocused(true)}') &&
+      inPageSource.includes('setFocused(false)') &&
+      inPageSource.includes('shouldPauseAutoDismiss'),
+    'Auto-dismiss tracks hover and focus independently',
+  )
   assert.ok(inPageSource.includes('is-leaving') && inPageSource.includes('prefers-reduced-motion'), 'Short fade-out respects prefers-reduced-motion')
 
   const inpageStart = appCssSource.indexOf('/* In-page agent alerts')
@@ -205,6 +215,67 @@ const appCssSource = readFileSync(
   assert.ok(css.includes('@media (max-width: 759.98px)') && css.includes('.inpage-alerts { display: none; }'), 'Hidden at phone widths')
   assert.ok(css.includes('@media (pointer: coarse)') && css.includes('.inpage-pill-main::after') && css.includes('.inpage-pill-close::after'), 'Coarse pointer uses transparent expanded hit areas >= 44px')
   assert.ok(css.includes('@media (prefers-reduced-motion: reduce)'), 'Reduced motion disables fade animation')
+}
+
+// 6. Independent hover & focus pause state: mouseleave while keyboard focus
+// stays inside the capsule (or +N dropdown) MUST NOT resume auto-dismiss.
+{
+  const { shouldPauseAutoDismiss } = logicMod
+  assert.equal(shouldPauseAutoDismiss({ hovered: false, focused: false, menuOpen: false }), false)
+  // Mouse enters + keyboard focuses + mouse leaves -> still paused because focused=true.
+  assert.equal(shouldPauseAutoDismiss({ hovered: true, focused: true, menuOpen: false }), true)
+  assert.equal(shouldPauseAutoDismiss({ hovered: false, focused: true, menuOpen: false }), true)
+  // Mouse hovers without focus -> paused.
+  assert.equal(shouldPauseAutoDismiss({ hovered: true, focused: false, menuOpen: false }), true)
+  // Menu open without hover/focus -> paused.
+  assert.equal(shouldPauseAutoDismiss({ hovered: false, focused: false, menuOpen: true }), true)
+  // Focus leaves entire region AND unhovered AND menu closed -> resumes.
+  assert.equal(shouldPauseAutoDismiss({ hovered: false, focused: false, menuOpen: false }), false)
+}
+
+// 7. Summary alert suppression against parent WaitingSubagentsBar targets:
+//    - all covered -> suppressed (do not render pill)
+//    - partially covered -> NOT suppressed (render summary pill as usual)
+//    - missing targets -> NOT suppressed
+{
+  const { isAlertCoveredByTargets, normalizeAlertTargets } = logicMod
+  const { formatAgentTargetKey, setSuppressedAlertTargets, isAlertTargetSuppressed } = suppressMod
+
+  const subA = '/agents?s=sess1&pane=w1%3Ap2'
+  const subB = '/agents?s=sess1&pane=w1%3Ap3'
+  const other = '/agents?s=sess2&pane=w1%3Ap9'
+
+  setSuppressedAlertTargets('parent-summary-test', [
+    formatAgentTargetKey('sess1', 'w1:p2'),
+    formatAgentTargetKey('sess1', 'w1:p3'),
+  ])
+
+  const targetsAll = normalizeAlertTargets([subA, subB])
+  assert.equal(
+    isAlertCoveredByTargets('/agents?group=needs', targetsAll, isAlertTargetSuppressed),
+    true,
+    'summary alert whose targets are ALL suppressed by parent waiting bar is suppressed',
+  )
+
+  const targetsPartial = normalizeAlertTargets([subA, other])
+  assert.equal(
+    isAlertCoveredByTargets('/agents?group=needs', targetsPartial, isAlertTargetSuppressed),
+    false,
+    'summary alert with an uncovered target still displays',
+  )
+
+  assert.equal(
+    isAlertCoveredByTargets('/agents?group=needs', normalizeAlertTargets([]), isAlertTargetSuppressed),
+    false,
+    'summary alert without target list is not wrongly suppressed',
+  )
+
+  setSuppressedAlertTargets('parent-summary-test', [])
+  assert.equal(
+    isAlertCoveredByTargets('/agents?group=needs', targetsAll, isAlertTargetSuppressed),
+    false,
+    'once parent waiting bar clears, summary alert is no longer suppressed',
+  )
 }
 
 console.log('inpage-alerts tests passed')

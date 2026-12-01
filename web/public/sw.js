@@ -87,6 +87,7 @@ const micro = (seq) => (seq > 1e17 ? Math.floor(seq / 1000) : seq)
 async function newest(pushed) {
   if (!pushed.tag || typeof pushed.seq !== 'number') return pushed
   const n = { ...pushed, seq: micro(pushed.seq) }
+  const targets = Array.isArray(n.targets) ? n.targets.filter((x) => typeof x === 'string' && x) : undefined
   const keep = {
     title: n.title,
     title_zh: n.title_zh,
@@ -94,6 +95,7 @@ async function newest(pushed) {
     body_zh: n.body_zh,
     tag: n.tag,
     url: n.url,
+    targets,
     seq: n.seq,
     replace: !!n.replace,
     kind: n.kind || '',
@@ -181,6 +183,39 @@ function requiresSystemNotificationWhenFocused(nav) {
   return false
 }
 
+function isDoneOrQuietAlert(n) {
+  const k = (n && n.kind ? String(n.kind) : '').toLowerCase()
+  return k === 'done' || k === 'handled' || k === 'session_ended' || !!(n && n.quiet)
+}
+
+async function showSilentAndClose(title, body, tag, url) {
+  const effectiveTag = tag || `corral-silent-${Date.now()}`
+  await self.registration.showNotification(title, {
+    body,
+    tag: effectiveTag,
+    renotify: false,
+    silent: true,
+    icon: '/icons/icon-192.png',
+    badge: '/icons/icon-192.png',
+    actions: [],
+    data: { url, answer: null },
+  })
+  try {
+    if (typeof self.registration.getNotifications === 'function') {
+      const shown = await self.registration.getNotifications({ tag: effectiveTag })
+      for (const item of shown) {
+        try {
+          item.close()
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
 function isEligibleFocusedClient(c) {
   if (!c || !c.focused) return false
   if (c.visibilityState && c.visibilityState !== 'visible') return false
@@ -253,7 +288,7 @@ async function showAlert(pushed) {
         /* ignore closed client */
       }
     }
-    if (!isPhoneDevice(self.navigator) && list.some(isEligibleFocusedClient) && !requiresSystemNotificationWhenFocused(self.navigator)) {
+    if (!isPhoneDevice(self.navigator) && list.some(isEligibleFocusedClient)) {
       let existing = []
       try {
         if (typeof self.registration.getNotifications === 'function') {
@@ -263,8 +298,14 @@ async function showAlert(pushed) {
         existing = []
       }
       // No OS notification was shown for this tag (it was handled in-page):
-      // skip showing a redundant "Handled" OS notification.
-      if (!existing.length) return
+      // skip showing a redundant "Handled" OS notification (or silent+close
+      // on Safari/Firefox where userVisibleOnly requires showNotification).
+      if (!existing.length) {
+        if (requiresSystemNotificationWhenFocused(self.navigator)) {
+          return showSilentAndClose(title, body, tag, url)
+        }
+        return
+      }
     }
   }
 
@@ -289,9 +330,10 @@ async function showAlert(pushed) {
   // before suppressing/silencing the OS notification.
   if (!isDismissReplace && !n.stale && !isPhoneDevice(self.navigator)) {
     const focusedClients = list.filter(isEligibleFocusedClient)
+    const targets = Array.isArray(n.targets) ? n.targets.filter((x) => typeof x === 'string' && x) : undefined
     let handedOff = false
     for (const focused of focusedClients) {
-      if (await handoffToPage(focused, { title, body, url, tag, quiet: !!n.quiet, kind: n.kind || '' })) {
+      if (await handoffToPage(focused, { title, body, url, targets, tag, quiet: !!n.quiet, kind: n.kind || '' })) {
         handedOff = true
         break
       }
@@ -300,8 +342,14 @@ async function showAlert(pushed) {
       if (!requiresSystemNotificationWhenFocused(self.navigator)) {
         return
       }
-      // Browser strictly enforces userVisibleOnly even when focused: downgrade
-      // to a single silent notification without renotify/sound.
+      // Safari/Firefox strictly enforce userVisibleOnly on every push. For an
+      // in-flight completion/quiet alert (race before server saw focus), satisfy
+      // userVisibleOnly with silent: true and close immediately.
+      if (isDoneOrQuietAlert(n)) {
+        return showSilentAndClose(title, body, tag, url)
+      }
+      // For needs/failed alerts, downgrade to a single silent notification
+      // without renotify/sound.
       return self.registration.showNotification(title, {
         body,
         tag: tag || undefined,

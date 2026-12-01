@@ -571,4 +571,53 @@ function makeFakeSocket() {
   )
 }
 
+// Focus presence reporting & alert_dismiss dispatch.
+{
+  const clock = makeClock()
+  const sockets = []
+  let pageFocused = true
+  const dismissed = []
+  const client = new PushEventClient({
+    createSocket: () => {
+      const s = makeFakeSocket()
+      sockets.push(s)
+      return s
+    },
+    isFocused: () => pageFocused,
+    timers: clock.timers,
+    pingEveryMs: PUSH_PING_EVERY,
+    pongTimeoutMs: PUSH_PONG_TIMEOUT,
+  })
+  client.onAlertDismiss((tag) => dismissed.push(tag))
+
+  client.setActive(true)
+  sockets[0].emitOpen()
+  assert.deepEqual(sockets[0].sent, ['{"t":"focus","focused":true}'])
+
+  // Redundant syncFocus with no state change does not spam messages.
+  client.syncFocus()
+  assert.equal(sockets[0].sent.length, 1)
+
+  // Blur / hide immediately reports focused=false.
+  pageFocused = false
+  client.syncFocus()
+  assert.equal(sockets[0].sent.at(-1), '{"t":"focus","focused":false}')
+
+  // Re-focus immediately reports focused=true.
+  pageFocused = true
+  client.syncFocus()
+  assert.equal(sockets[0].sent.at(-1), '{"t":"focus","focused":true}')
+
+  // Server-sent alert_dismiss message dispatches to listeners.
+  sockets[0].emitMsg({ t: 'alert_dismiss', tag: 'agent-tag-1' })
+  assert.deepEqual(dismissed, ['agent-tag-1'])
+
+  // If focus state drifted without an event, ping syncs focus before pinging.
+  pageFocused = false
+  clock.advance(PUSH_PING_EVERY)
+  assert.deepEqual(sockets[0].sent.slice(-2), ['{"t":"focus","focused":false}', '{"t":"ping"}'])
+
+  client.setActive(false)
+}
+
 console.log('test-push-events.mjs: all assertions passed')

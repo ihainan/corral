@@ -260,7 +260,8 @@ const suppressMod = await loadTS('../src/components/inPageAlertSuppress.ts')
     'ConversationView must mount WaitingSubagentsBar and register suppressed targets for InPageAlerts',
   )
   assert.ok(
-    inPageSource.includes('isAlertTargetSuppressed(url)') &&
+    inPageSource.includes('isAlertTargetSuppressed(') &&
+      inPageSource.includes('isAlertCoveredByTargets(') &&
       inPageSource.includes('onSuppressedAlertTargetsChange'),
     'InPageAlerts must suppress and dismiss alerts already shown in parent waiting-subagent banner',
   )

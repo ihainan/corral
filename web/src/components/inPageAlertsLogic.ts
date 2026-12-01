@@ -8,6 +8,7 @@ export interface InPageAlertPayload {
   title: string
   body?: string
   url?: string
+  targets?: string[]
   tag?: string
   quiet?: boolean
   kind?: InPageAlertRawKind
@@ -22,6 +23,7 @@ export interface InPageAlertItem {
   title: string
   body: string
   url: string
+  targets?: string[]
   tag: string
 }
 
@@ -128,4 +130,42 @@ export function dismissAlertQueueItem(queue: readonly InPageAlertItem[], id: num
 export function dismissAlertQueueByTag(queue: readonly InPageAlertItem[], tag: string): InPageAlertItem[] {
   if (!tag) return [...queue]
   return queue.filter((x) => x.tag !== tag)
+}
+
+export function normalizeAlertTargets(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined
+  const out: string[] = []
+  for (const x of raw) {
+    if (typeof x === 'string' && x.trim()) out.push(x.trim())
+  }
+  return out.length > 0 ? out : undefined
+}
+
+// isAlertCoveredByTargets reports whether an alert is fully covered by the
+// currently viewed page or waiting-subagent banner. For rate-limit summary
+// alerts that carry a complete list of covered targets, ALL targets must be
+// covered to suppress the pill; partial coverage still displays the summary.
+export function isAlertCoveredByTargets(
+  url: string,
+  targets: readonly string[] | undefined,
+  isCovered: (targetUrl: string) => boolean,
+): boolean {
+  if (targets && targets.length > 0) {
+    return targets.every((u) => !!u && isCovered(u))
+  }
+  return isCovered(url)
+}
+
+export interface AutoDismissPauseState {
+  hovered: boolean
+  focused: boolean
+  menuOpen: boolean
+}
+
+// shouldPauseAutoDismiss pauses the 10s auto-dismiss timer while either mouse
+// hover, keyboard focus inside the pill/dropdown region, or the +N dropdown is
+// active. Hover and focus are tracked independently so moving the pointer away
+// while keyboard focus stays inside the capsule keeps the timer paused.
+export function shouldPauseAutoDismiss(state: AutoDismissPauseState): boolean {
+  return state.hovered || state.focused || state.menuOpen
 }

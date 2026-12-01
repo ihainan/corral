@@ -1006,3 +1006,74 @@ func TestHeldItemUpgradedToFailedShipsInSummaryAndWebhook(t *testing.T) {
 		t.Fatalf("replace already-sent tag outcome = %v, want SendSent", out)
 	}
 }
+
+// TestSummaryNoteCarriesTargets verifies that rate-limit summary notes include
+// the deduplicated URLs of all covered targets (and omit Targets if any item
+// lacks a URL), and that DropHeld removes a held item without flushing a
+// phantom summary.
+func TestSummaryNoteCarriesTargets(t *testing.T) {
+	note := buildSummaryNote([]SummaryItem{
+		{Tag: "t1", URL: "/agents?s=s1&pane=w1%3Ap2", NameEn: "A", NameZh: "A", Kind: SummaryNeeds, Subagent: true},
+		{Tag: "t2", URL: "/agents?s=s1&pane=w1%3Ap3", NameEn: "B", NameZh: "B", Kind: SummaryNeeds, Subagent: true},
+		{Tag: "t3", URL: "/agents?s=s1&pane=w1%3Ap2", NameEn: "A2", NameZh: "A2", Kind: SummaryFailed, Subagent: true},
+	})
+	want := []string{"/agents?s=s1&pane=w1%3Ap2", "/agents?s=s1&pane=w1%3Ap3"}
+	if len(note.Targets) != len(want) || note.Targets[0] != want[0] || note.Targets[1] != want[1] {
+		t.Fatalf("summary Targets = %v, want %v", note.Targets, want)
+	}
+
+	// Missing URL on any item omits Targets so the client will not wrongly suppress.
+	incomplete := buildSummaryNote([]SummaryItem{
+		{Tag: "t1", URL: "/agents?s=s1&pane=w1%3Ap2", NameEn: "A", NameZh: "A", Kind: SummaryNeeds},
+		{Tag: "t2", URL: "", NameEn: "B", NameZh: "B", Kind: SummaryNeeds},
+	})
+	if len(incomplete.Targets) != 0 {
+		t.Fatalf("incomplete summary Targets = %v, want empty", incomplete.Targets)
+	}
+
+	// End-to-end DropHeld cancels a pending held item without delivering a summary.
+	ctx := context.Background()
+	var pushes atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pushes.Add(1)
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer srv.Close()
+
+	n, st := newTestNotifier(t, Options{
+		ExtraPushHosts: []string{"127.0.0.1"},
+		LoginValid:     func(context.Context, string) (bool, error) { return true, nil },
+	})
+	n.http.Transport = srv.Client().Transport
+	n.rateMax = 1
+	n.rateWindow = 120 * time.Millisecond
+
+	u, err := st.CreateUser(ctx, "dropheld", "", "x", store.RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateLoginSession(ctx, "lh", u.ID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	s := testSubscription(t, srv.URL+"/push")
+	s.UserID, s.LoginHash = u.ID, "lh"
+	if _, err := st.SavePushSubscription(ctx, s, 10); err != nil {
+		t.Fatal(err)
+	}
+
+	if out := n.SendWithOutcome(ctx, u.ID, Note{
+		Title: "A", URL: "/agents?s=s1&pane=p1", Tag: "t0", SummaryKind: SummaryNeeds, Kind: "needs",
+	}); out != SendSent {
+		t.Fatalf("initial = %v, want SendSent", out)
+	}
+	if out := n.SendWithOutcome(ctx, u.ID, Note{
+		Title: "B", URL: "/agents?s=s1&pane=p2", Tag: "t1", SummaryKind: SummaryNeeds, Kind: "needs",
+	}); out != SendHeld {
+		t.Fatalf("held = %v, want SendHeld", out)
+	}
+	n.DropHeld(u.ID, "t1")
+	time.Sleep(220 * time.Millisecond)
+	if got := pushes.Load(); got != 1 {
+		t.Fatalf("pushes after DropHeld = %d, want 1 (no phantom summary)", got)
+	}
+}

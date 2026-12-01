@@ -30,8 +30,9 @@ type Note struct {
 	// The same in Chinese: each device shows the language it uses.
 	TitleZh string `json:"title_zh,omitempty"`
 	BodyZh  string `json:"body_zh,omitempty"`
-	URL     string `json:"url"`            // path inside Corral to open on tap
-	Tag     string `json:"tag"`            // same tag replaces the previous alert on the device
+	URL     string   `json:"url"`               // path inside Corral to open on tap
+	Targets []string `json:"targets,omitempty"` // covered target URLs for rate-limit summary alerts
+	Tag     string   `json:"tag"`               // same tag replaces the previous alert on the device
 	Quiet   bool   `json:"quiet"`          // informational: no banner on platforms that support it
 	Kind    string `json:"kind,omitempty"` // "needs", "failed", "done", "handled", "session_ended", "test"
 	// Buttons, on the platforms that show them (not iOS): each answers with
@@ -290,6 +291,7 @@ const (
 // summary (passed to the SetSummaryFilter callback before flushing).
 type SummaryItem struct {
 	Tag      string
+	URL      string
 	NameEn   string
 	NameZh   string
 	Kind     SummaryKind
@@ -442,12 +444,30 @@ func buildSummaryNote(items []SummaryItem) Note {
 	if allFailed {
 		noteKind = "failed"
 	}
+	var targets []string
+	seenTarget := make(map[string]struct{}, len(items))
+	targetsComplete := len(items) > 0
+	for _, it := range items {
+		u := strings.TrimSpace(it.URL)
+		if u == "" {
+			targetsComplete = false
+			break
+		}
+		if _, dup := seenTarget[u]; !dup {
+			seenTarget[u] = struct{}{}
+			targets = append(targets, u)
+		}
+	}
+	if !targetsComplete || len(targets) > 50 {
+		targets = nil
+	}
 	return Note{
 		Title:   titleEn,
 		TitleZh: titleZh,
 		Body:    "Tap to view agents needing your attention.",
 		BodyZh:  "点击查看需要你处理的智能体。",
 		URL:     "/agents?group=needs",
+		Targets: targets,
 		Tag:     "summary",
 		Quiet:   false,
 		Kind:    noteKind,
@@ -517,6 +537,9 @@ func (n *Notifier) SendWithOutcome(ctx context.Context, userID int64, note Note)
 						nameEn, nameZh := noteSummaryNames(note)
 						h.items[i].Kind = SummaryFailed
 						h.items[i].Subagent = note.Subagent
+						if note.URL != "" {
+							h.items[i].URL = note.URL
+						}
 						if nameEn != "" {
 							h.items[i].NameEn = nameEn
 						}
@@ -586,6 +609,33 @@ func (n *Notifier) SendWithOutcome(ctx context.Context, userID int64, note Note)
 	return SendSent
 }
 
+// DropHeld removes any pending rate-limited summary item for (userID, tag)
+// without sending a push (used when a replacement alert is suppressed
+// server-side because the user has a focused Corral page).
+func (n *Notifier) DropHeld(userID int64, tag string) {
+	if n == nil || tag == "" {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	h := n.held[userID]
+	if h == nil {
+		return
+	}
+	for i, it := range h.items {
+		if it.Tag == tag {
+			h.items = append(h.items[:i:i], h.items[i+1:]...)
+			if len(h.items) == 0 && !h.flushing {
+				if h.timer != nil {
+					h.timer.Stop()
+				}
+				delete(n.held, userID)
+			}
+			return
+		}
+	}
+}
+
 // holdRateLimitedLocked records a rate-limited SummaryNeeds/SummaryFailed note
 // for the end-of-window summary (n.mu held).
 func (n *Notifier) holdRateLimitedLocked(userID int64, note Note, now, windowEnd time.Time) bool {
@@ -604,6 +654,7 @@ func (n *Notifier) holdRateLimitedLocked(userID int64, note Note, now, windowEnd
 	}
 	item := SummaryItem{
 		Tag:      note.Tag,
+		URL:      note.URL,
 		NameEn:   nameEn,
 		NameZh:   nameZh,
 		Kind:     note.SummaryKind,

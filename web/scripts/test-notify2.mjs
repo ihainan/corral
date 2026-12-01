@@ -159,7 +159,7 @@ function loadSw({
     await waited
   }
 
-  return { emitPush, emitClick, shown, openedWindows, cacheStore }
+  return { emitPush, emitClick, shown, openedWindows, cacheStore, selfObj }
 }
 
 // Mirror of InPageAlerts.tsx shouldAcceptHandoff(deadline, now).
@@ -506,6 +506,57 @@ for (const path of ['/login', '/w/abc123']) {
   assert.equal(postedFail[0].t, 'inpage-alert')
   assert.equal(postedFail[0].alert.kind, 'failed')
   assert.equal(swFail.shown.length, 0)
+
+  // Summary notification forwards targets array in handoffToPage.
+  const postedSum = []
+  const focusedSum = makeAckingClient('https://corral.test/agents', postedSum, { ack: true })
+  const swSum = loadSw({ clients: [focusedSum] })
+  await swSum.emitPush({
+    title: '2 agents need you: A, B',
+    title_zh: '2 个智能体需要你：A、B',
+    body: 'Tap to view',
+    body_zh: '点击查看',
+    url: '/agents?group=needs',
+    targets: ['/agents?s=s1&pane=w1%3Ap2', '/agents?s=s1&pane=w1%3Ap3'],
+    tag: 'summary',
+    kind: 'needs',
+    seq: 603,
+  })
+  assert.equal(postedSum.length, 1)
+  assert.deepEqual(postedSum[0].alert.targets, ['/agents?s=s1&pane=w1%3Ap2', '/agents?s=s1&pane=w1%3Ap3'])
+
+  // Defense-in-depth: if an in-flight done alert reaches focused Safari or
+  // Firefox, sw.js satisfies userVisibleOnly with silent: true and immediately
+  // closes the notification.
+  for (const [label, ua] of [
+    ['Safari', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15'],
+    ['Firefox', 'Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0'],
+  ]) {
+    const postedSF = []
+    const focusedSF = makeAckingClient('https://corral.test/agents', postedSF, { ack: true })
+    let closedCount = 0
+    const activeNotes = []
+    const swSF = loadSw({ userAgent: ua, clients: [focusedSF], existingNotifications: activeNotes })
+    // Override showNotification / getNotifications tracking so close() is observable.
+    const origShow = swSF.selfObj.registration.showNotification
+    swSF.selfObj.registration.showNotification = async (title, options) => {
+      await origShow(title, options)
+      activeNotes.push({ tag: options.tag, close: () => { closedCount++ } })
+    }
+    await swSF.emitPush({
+      title: 'Done: Build',
+      title_zh: '已完成：Build',
+      body: 'web · Claude Code',
+      body_zh: 'web · Claude Code',
+      url: '/agents?s=s1&pane=p2',
+      tag: 'tag-done-sf',
+      kind: 'done',
+      seq: 604,
+    })
+    assert.equal(swSF.shown.length, 1, `${label}: calls showNotification for userVisibleOnly`)
+    assert.equal(swSF.shown[0].options.silent, true, `${label}: silent=true`)
+    assert.equal(closedCount, 1, `${label}: immediately closes done notification`)
+  }
 }
 
 // 8. Static contract checks: webhook hidden when info.webhooks is falsy,
