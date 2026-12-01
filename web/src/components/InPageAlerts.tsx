@@ -99,11 +99,13 @@ export function InPageAlerts({ userId }: { userId?: number }) {
   )
 
   const pushAlert = useCallback(
-    (raw: InPageAlertPayload) => {
+    (raw: InPageAlertPayload): boolean => {
       const title = (raw.title || '').trim()
-      if (!title) return
+      if (!title) return false
       const url = typeof raw.url === 'string' && raw.url ? raw.url : '/'
-      if (isSameAlertTarget(location.href, url)) return
+      // User is already looking at this exact agent/terminal: ack as handled
+      // without showing a redundant card or OS banner.
+      if (isSameAlertTarget(location.href, url)) return true
       const tag = typeof raw.tag === 'string' ? raw.tag : ''
       const body = typeof raw.body === 'string' ? raw.body : ''
       const quiet = !!raw.quiet
@@ -124,6 +126,7 @@ export function InPageAlerts({ userId }: { userId?: number }) {
         return [...next, { id, title, body, url, tag, quiet }]
       })
       armTimer(id, quiet)
+      return true
     },
     [armTimer, clearTimer],
   )
@@ -140,8 +143,12 @@ export function InPageAlerts({ userId }: { userId?: number }) {
     const onSwMessage = (e: MessageEvent) => {
       const d = e.data as { t?: string; alert?: InPageAlertPayload; tag?: string } | null
       if (!d) return
-      if (d.t === 'inpage-alert' && d.alert) pushAlert(d.alert)
-      else if (d.t === 'inpage-alert-dismiss' && typeof d.tag === 'string') dismissByTag(d.tag)
+      if (d.t === 'inpage-alert' && d.alert) {
+        const ack = pushAlert(d.alert)
+        e.ports?.[0]?.postMessage(ack)
+      } else if (d.t === 'inpage-alert-dismiss' && typeof d.tag === 'string') {
+        dismissByTag(d.tag)
+      }
     }
     const onCustomAlert = (e: Event) => {
       const detail = (e as CustomEvent<InPageAlertPayload>).detail

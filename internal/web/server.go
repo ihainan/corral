@@ -172,6 +172,7 @@ func New(d Deps) *Server {
 	}
 	if s.notifier != nil {
 		s.notifier.SetBadges(s.agentsWaiting) // (the app icon's number: agents waiting)
+		s.notifier.SetSummaryFilter(s.allowSummaryItem)
 	}
 	s.fwd.wg.Add(1)
 	go s.fwd.reap()

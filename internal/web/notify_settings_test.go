@@ -2,9 +2,12 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -445,4 +448,216 @@ func TestTerminalAlertFormatBelAndHerdrDedup(t *testing.T) {
 		t.Fatalf("herdr OSC 9 past 3s: got %+v", *notes)
 	}
 	mu.Unlock()
+}
+
+// Item 6: blocked -> done via replaceAlert must also record herdrAlertAt so
+// an OSC 9 alert within 3s on the same herdr session is dropped.
+func TestReplacementDoneUpdatesHerdrBellDedup(t *testing.T) {
+	approvalScreen := "──────────────\nBash command\nnpm test\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n"
+	notes, mu := withNotifyTestTiming(t, func(_ *term.Session, _ string) (string, string, bool) {
+		return approvalScreen, "dig-rep", true
+	})
+
+	curNow := time.Date(2026, 12, 1, 11, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	notifyTimingMu.Lock()
+	origNowFn := notifyNowFn
+	notifyNowFn = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+	notifyTimingMu.Unlock()
+	t.Cleanup(func() {
+		notifyTimingMu.Lock()
+		notifyNowFn = origNowFn
+		notifyTimingMu.Unlock()
+	})
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		curNow = curNow.Add(d)
+		nowMu.Unlock()
+	}
+
+	h := newHarness(t)
+	admin := h.admin()
+	uid := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+
+	sessID := "1234567890abcdef"
+	pane := herdr.Pane{ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusBlocked, Label: "修复登录"}
+	snap := &herdr.Snapshot{Workspaces: []herdr.Workspace{{ID: "w1", Label: "Proj"}}, Panes: []herdr.Pane{pane}}
+	h.srv.herdrSocks.path = map[string]string{sessID: "/tmp/herdr.sock"}
+	h.srv.herdrSocks.setServer(sessID, "srv1", uid, func() (*herdr.Snapshot, time.Time) { return snap, time.Now() }, nil)
+	sess := &term.Session{ID: sessID, OwnerID: uid, HostID: 1, HostName: "101", Persistence: "herdr", DisplayName: "工作区"}
+	host := &store.Host{ID: 1, Name: "101"}
+
+	// Initial blocked wait alert.
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	_ = waitForNotes(t, notes, mu, 1, time.Second)
+
+	// Move clock well past 3s so the initial wait alert's dedup window has expired.
+	advance(10 * time.Second)
+	mu.Lock()
+	*notes = nil
+	mu.Unlock()
+
+	// blocked -> done goes through replaceAlert (upgraded to alertDone).
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Proj", From: herdr.StatusBlocked, To: herdr.StatusDone})
+	got := waitForNotes(t, notes, mu, 1, time.Second)
+	if len(got) != 1 || !got[0].Replace || !strings.HasPrefix(got[0].TitleZh, "已完成：") {
+		t.Fatalf("expected upgraded done replacement, got %+v", got)
+	}
+	mu.Lock()
+	*notes = nil
+	mu.Unlock()
+
+	// OSC 9 arriving 1.5s after the replacement must be dropped.
+	advance(1500 * time.Millisecond)
+	h.srv.onTerminalAlert(sess, term.Alert{Message: "Duplicate OSC after replace"})
+	mu.Lock()
+	if len(*notes) != 0 {
+		t.Fatalf("OSC 9 within 3s of blocked->done replacement pushed %+v, want 0", *notes)
+	}
+	mu.Unlock()
+
+	// Past 3s from replacement -> allowed again.
+	advance(2 * time.Second)
+	h.srv.onTerminalAlert(sess, term.Alert{Message: "Allowed OSC"})
+	mu.Lock()
+	if len(*notes) != 1 || (*notes)[0].TitleZh != "终端提醒：工作区" {
+		t.Fatalf("OSC 9 past 3s of replacement = %+v", *notes)
+	}
+	mu.Unlock()
+}
+
+// Items 2 & 4: rate-limited wait alert is registered in waitAlerts so a
+// subsequent blocked -> working replacement removes it from the pending summary,
+// and user settings changed before flushHeld filter the summary via allowSummaryItem.
+func TestHeldWaitRemovedByReplaceAndFilteredBySettings(t *testing.T) {
+	approvalScreen := "──────────────\nBash command\nnpm test\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n"
+	notifyTimingMu.Lock()
+	origScreen := waitScreenDelay
+	origSub := subagentNotifyDelay
+	origScreenHook := waitScreenHook
+	origSendHook := sendAlertHook
+	waitScreenDelay = 10 * time.Millisecond
+	subagentNotifyDelay = 10 * time.Millisecond
+	waitScreenHook = func(_ *term.Session, _ string) (string, string, bool) {
+		return approvalScreen, "dig-held", true
+	}
+	sendAlertHook = nil // use real Notifier end-to-end
+	notifyTimingMu.Unlock()
+	t.Cleanup(func() {
+		notifyTimingMu.Lock()
+		waitScreenDelay = origScreen
+		subagentNotifyDelay = origSub
+		waitScreenHook = origScreenHook
+		sendAlertHook = origSendHook
+		notifyTimingMu.Unlock()
+	})
+
+	type hookPayload struct {
+		Title string `json:"title"`
+		URL   string `json:"url"`
+	}
+	var hookMu sync.Mutex
+	var delivered []hookPayload
+	plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p hookPayload
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		hookMu.Lock()
+		delivered = append(delivered, p)
+		hookMu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer plainSrv.Close()
+
+	h := newHarness(t)
+	admin := h.admin()
+	uid := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+
+	n, err := notify.New(context.Background(), h.store, slog.New(slog.NewTextHandler(io.Discard, nil)), notify.Options{
+		WebhookPrefixes: []string{plainSrv.URL + "/"},
+		WebhookChinese:  true,
+		RateMax:         1,
+		RateWindow:      180 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(n.Stop)
+	n.SetBadges(h.srv.agentsWaiting)
+	n.SetSummaryFilter(h.srv.allowSummaryItem)
+	h.srv.notifier = n
+	if err := h.store.SaveUserSettings(context.Background(), uid, `{"webhook":"`+plainSrv.URL+`/hook"}`); err != nil {
+		t.Fatal(err)
+	}
+	h.srv.invalidateNotifyPrefs(uid)
+
+	sessID := "abcdef0123456789"
+	p1 := herdr.Pane{ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusBlocked, Label: "任务一"}
+	p2 := herdr.Pane{ID: "w1:p2", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusBlocked, Label: "任务二"}
+	p3 := herdr.Pane{ID: "w1:p3", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusBlocked, Label: "任务三"}
+	snap := &herdr.Snapshot{Workspaces: []herdr.Workspace{{ID: "w1", Label: "Proj"}}, Panes: []herdr.Pane{p1, p2, p3}}
+	h.srv.herdrSocks.path = map[string]string{sessID: "/tmp/herdr.sock"}
+	h.srv.herdrSocks.setServer(sessID, "srv1", uid, func() (*herdr.Snapshot, time.Time) { return snap, time.Now() }, nil)
+	sess := &term.Session{ID: sessID, OwnerID: uid, HostID: 1, HostName: "101", Persistence: "herdr"}
+	host := &store.Host{ID: 1, Name: "101"}
+
+	// Part A: p1 fills rateMax=1; p2 is held in summary; p2 recovers before window
+	// ends -> replaceAlert removes p2 from held -> NO summary delivered!
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: p1, Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		hookMu.Lock()
+		c := len(delivered)
+		hookMu.Unlock()
+		if c >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: p2, Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	// Wait for p2's alertWaiting goroutine to queue p2 into held & register waitAlerts.
+	time.Sleep(50 * time.Millisecond)
+	// p2 is handled (blocked -> working): must remove p2 from held summary.
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: p2, Workspace: "Proj", From: herdr.StatusBlocked, To: herdr.StatusWorking})
+
+	// Wait past rateWindow: no summary should arrive.
+	time.Sleep(240 * time.Millisecond)
+	hookMu.Lock()
+	if len(delivered) != 1 {
+		got := append([]hookPayload(nil), delivered...)
+		hookMu.Unlock()
+		t.Fatalf("held wait removed by replace still produced summary: %+v", got)
+	}
+	delivered = nil
+	hookMu.Unlock()
+
+	// Part B: p1 fills new window; p3 is held; user disables notifyNeeds via PATCH
+	// before window ends -> allowSummaryItem filters p3 out -> NO summary sent!
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: p1, Workspace: "Proj", From: herdr.StatusBlocked, To: herdr.StatusWorking})
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: p1, Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		hookMu.Lock()
+		c := len(delivered)
+		hookMu.Unlock()
+		if c >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: p3, Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	time.Sleep(50 * time.Millisecond)
+	mustStatus(t, admin.do("PATCH", "/api/me/settings", map[string]any{
+		"user": uid, "writer": "filter-test", "seq": 1, "set": map[string]any{"notifyNeeds": false},
+	}), http.StatusOK, "disable notifyNeeds before flushHeld")
+
+	time.Sleep(240 * time.Millisecond)
+	hookMu.Lock()
+	defer hookMu.Unlock()
+	if len(delivered) != 1 {
+		t.Fatalf("disabled notifyNeeds still sent summary: %+v", delivered)
+	}
 }

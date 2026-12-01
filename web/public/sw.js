@@ -87,7 +87,17 @@ const micro = (seq) => (seq > 1e17 ? Math.floor(seq / 1000) : seq)
 async function newest(pushed) {
   if (!pushed.tag || typeof pushed.seq !== 'number') return pushed
   const n = { ...pushed, seq: micro(pushed.seq) }
-  const keep = { title: n.title, title_zh: n.title_zh, body: n.body, body_zh: n.body_zh, tag: n.tag, url: n.url, seq: n.seq, at: Date.now() }
+  const keep = {
+    title: n.title,
+    title_zh: n.title_zh,
+    body: n.body,
+    body_zh: n.body_zh,
+    tag: n.tag,
+    url: n.url,
+    seq: n.seq,
+    replace: !!n.replace,
+    at: Date.now(),
+  }
   for (const [tag, v] of seen) if (Date.now() - v.at > KEEP_MS) seen.delete(tag)
   let prev = seen.get(n.tag)
   try {
@@ -104,7 +114,7 @@ async function newest(pushed) {
   } catch {
     /* no storage: what this worker remembers */
   }
-  if (prev && prev.seq > n.seq) return { ...prev, quiet: true }
+  if (prev && prev.seq > n.seq) return { ...prev, quiet: true, stale: true }
   seen.delete(n.tag)
   seen.set(n.tag, keep)
   if (seen.size > ALERTS_KEPT) seen.delete(seen.keys().next().value)
@@ -182,6 +192,33 @@ function isEligibleFocusedClient(c) {
   return true
 }
 
+const INPAGE_HANDOFF_MS = 1000
+
+// Send an in-page alert to a focused client and wait for an explicit ack
+// over MessageChannel. If the client is running an older bundle without the
+// listener, still loading, or does not ack within INPAGE_HANDOFF_MS, returns
+// false so showAlert falls back to a normal OS notification.
+function handoffToPage(client, alert) {
+  if (typeof MessageChannel !== 'function') return Promise.resolve(false)
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (ok) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(ok)
+    }
+    const ch = new MessageChannel()
+    const timer = setTimeout(() => finish(false), INPAGE_HANDOFF_MS)
+    ch.port1.onmessage = (e) => finish(e.data === true)
+    try {
+      client.postMessage({ t: 'inpage-alert', alert }, [ch.port2])
+    } catch {
+      finish(false)
+    }
+  })
+}
+
 async function showAlert(pushed) {
   const n = await newest(pushed)
   const zh = await chinese()
@@ -198,8 +235,9 @@ async function showAlert(pushed) {
     list = []
   }
 
-  // A replacement alert ("Handled" / "Session ended") dismisses any matching
-  // in-page alert across open windows.
+  // A replacement alert ("Handled" / "Session ended") — or a late older push
+  // superseded by a cached replacement — dismisses any matching in-page alert
+  // and never recreates a card.
   if (n.replace && tag) {
     for (const c of list) {
       try {
@@ -223,29 +261,35 @@ async function showAlert(pushed) {
     }
   }
 
-  // User at computer (non-phone device with a focused visible Corral window):
-  // hand off to the focused page to render in the bottom-right in-page alert.
-  if (!n.replace && !isPhoneDevice(self.navigator)) {
-    const focused = list.find(isEligibleFocusedClient)
-    if (focused) {
+  // Late older push superseded by a newer non-replace alert: never recreate a
+  // card in-page; on focused Chromium without an existing OS notification, skip.
+  if (n.stale && !n.replace) {
+    if (!isPhoneDevice(self.navigator) && list.some(isEligibleFocusedClient) && !requiresSystemNotificationWhenFocused(self.navigator)) {
+      let existing = []
       try {
-        focused.postMessage({
-          t: 'inpage-alert',
-          alert: { title, body, url, tag, quiet: !!n.quiet },
-        })
+        if (tag && typeof self.registration.getNotifications === 'function') {
+          existing = await self.registration.getNotifications({ tag })
+        }
       } catch {
-        /* fall through to system notification if postMessage fails */
-        return self.registration.showNotification(title, {
-          body,
-          tag: tag || undefined,
-          renotify: !!tag && !n.quiet,
-          silent: !!n.quiet,
-          icon: '/icons/icon-192.png',
-          badge: '/icons/icon-192.png',
-          actions,
-          data: { url, answer: n.answer || null },
-        })
+        existing = []
       }
+      if (!existing.length) return
+    }
+  }
+
+  // User at computer (non-phone device with a focused visible Corral window):
+  // hand off to the focused page and require an explicit MessageChannel ack
+  // before suppressing/silencing the OS notification.
+  if (!n.replace && !n.stale && !isPhoneDevice(self.navigator)) {
+    const focusedClients = list.filter(isEligibleFocusedClient)
+    let handedOff = false
+    for (const focused of focusedClients) {
+      if (await handoffToPage(focused, { title, body, url, tag, quiet: !!n.quiet })) {
+        handedOff = true
+        break
+      }
+    }
+    if (handedOff) {
       if (!requiresSystemNotificationWhenFocused(self.navigator)) {
         return
       }

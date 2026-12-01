@@ -420,17 +420,33 @@ func TestRateLimitSummaryDeliversAllNames(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// First 2 pass immediately; next 3 (A, B, C) are rate-limited and held.
-	if !n.Send(ctx, u.ID, Note{Title: "Approval needed: X1", TitleZh: "需要批准：X1", Task: "X1", TaskZh: "X1", Tag: "t1", URL: "/agents?s=s1&pane=p1"}) {
-		t.Fatal("first note should pass")
+	// First 2 pass immediately; next 3 (A needs, B failed, C needs) are held.
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Approval needed: X1", TitleZh: "需要批准：X1", Task: "X1", TaskZh: "X1", SummaryKind: SummaryNeeds, Tag: "t1", URL: "/agents?s=s1&pane=p1"}); out != SendSent {
+		t.Fatalf("first note outcome = %v, want SendSent", out)
 	}
-	if !n.Send(ctx, u.ID, Note{Title: "Approval needed: X2", TitleZh: "需要批准：X2", Task: "X2", TaskZh: "X2", Tag: "t2", URL: "/agents?s=s1&pane=p2"}) {
-		t.Fatal("second note should pass")
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Approval needed: X2", TitleZh: "需要批准：X2", Task: "X2", TaskZh: "X2", SummaryKind: SummaryNeeds, Tag: "t2", URL: "/agents?s=s1&pane=p2"}); out != SendSent {
+		t.Fatalf("second note outcome = %v, want SendSent", out)
 	}
-	for _, name := range []string{"A", "B", "C"} {
-		if n.Send(ctx, u.ID, Note{Title: "Approval needed: " + name, TitleZh: "需要批准：" + name, Task: name, TaskZh: name, Tag: "tag-" + name, URL: "/agents?s=s1&pane=" + name}) {
-			t.Fatalf("note %s should have been rate-limited", name)
+	for _, item := range []struct {
+		name string
+		kind SummaryKind
+	}{
+		{"A", SummaryNeeds},
+		{"B", SummaryFailed},
+		{"C", SummaryNeeds},
+	} {
+		out := n.SendWithOutcome(ctx, u.ID, Note{
+			Title: "Approval needed: " + item.name, TitleZh: "需要批准：" + item.name,
+			Task: item.name, TaskZh: item.name, SummaryKind: item.kind,
+			Tag: "tag-" + item.name, URL: "/agents?s=s1&pane=" + item.name,
+		})
+		if out != SendHeld {
+			t.Fatalf("note %s outcome = %v, want SendHeld", item.name, out)
 		}
+	}
+	// Low-priority done / terminal alerts (SummaryNone) are dropped, NOT held.
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Done: D", TitleZh: "已完成：D", Task: "D", TaskZh: "D", Tag: "tag-D", Quiet: true}); out != SendDropped {
+		t.Fatalf("done note outcome = %v, want SendDropped", out)
 	}
 
 	deadline := time.Now().Add(2 * time.Second)
@@ -449,30 +465,178 @@ func TestRateLimitSummaryDeliversAllNames(t *testing.T) {
 		t.Fatalf("got %d delivered notes (%+v), want 3 (2 immediate + 1 summary)", len(got), got)
 	}
 	summary := got[2]
-	if summary.Title != "3 个智能体在等你：A、B、C" {
-		t.Fatalf("summary title = %q, want %q", summary.Title, "3 个智能体在等你：A、B、C")
+	if summary.Title != "3 个智能体需要你：A、B（出错停止）、C" {
+		t.Fatalf("summary title = %q, want %q", summary.Title, "3 个智能体需要你：A、B（出错停止）、C")
 	}
 	if summary.URL != "/agents?group=needs" {
 		t.Fatalf("summary URL = %q, want /agents?group=needs", summary.URL)
 	}
 }
 
-func TestRateLimitSummaryTruncatesManyNames(t *testing.T) {
-	items := make([]heldItem, 0, 8)
+func TestRateLimitSummaryTruncatesManyNamesAndDedupsDisplayNames(t *testing.T) {
+	items := make([]SummaryItem, 0, 8)
 	for _, name := range []string{"A", "B", "C", "D", "E", "F", "G", "H"} {
-		items = append(items, heldItem{tag: "t-" + name, nameEn: name, nameZh: name})
+		items = append(items, SummaryItem{Tag: "t-" + name, NameEn: name, NameZh: name, Kind: SummaryNeeds})
 	}
 	note := buildSummaryNote(items)
 	if note.Tag != "summary" || note.URL != "/agents?group=needs" {
 		t.Fatalf("unexpected summary metadata: tag=%q url=%q", note.Tag, note.URL)
 	}
-	wantZh := "8 个智能体在等你：A、B、C、D、E 等 8 个"
+	wantZh := "8 个智能体需要你：A、B、C、D、E 等 8 个"
 	if note.TitleZh != wantZh {
 		t.Fatalf("TitleZh = %q, want %q", note.TitleZh, wantZh)
 	}
-	wantEn := "8 agents waiting: A, B, C, D, E and 3 more"
+	wantEn := "8 agents need you: A, B, C, D, E and 3 more"
 	if note.Title != wantEn {
 		t.Fatalf("Title = %q, want %q", note.Title, wantEn)
+	}
+
+	// Mixed needs + failed bilingual formatting.
+	mixed := buildSummaryNote([]SummaryItem{
+		{Tag: "t1", NameEn: "A", NameZh: "A", Kind: SummaryNeeds},
+		{Tag: "t2", NameEn: "B", NameZh: "B", Kind: SummaryFailed},
+		{Tag: "t3", NameEn: "C", NameZh: "C", Kind: SummaryNeeds},
+	})
+	if mixed.TitleZh != "3 个智能体需要你：A、B（出错停止）、C" || mixed.Title != "3 agents need you: A, B (error), C" {
+		t.Fatalf("mixed summary = (%q, %q)", mixed.TitleZh, mixed.Title)
+	}
+
+	// All-failed formatting.
+	failedOnly := buildSummaryNote([]SummaryItem{
+		{Tag: "f1", NameEn: "Alpha", NameZh: "Alpha", Kind: SummaryFailed},
+		{Tag: "f2", NameEn: "Beta", NameZh: "Beta", Kind: SummaryFailed},
+	})
+	if failedOnly.TitleZh != "2 个智能体出错停止：Alpha、Beta" || failedOnly.Title != "2 agents stopped with an error: Alpha, Beta" {
+		t.Fatalf("failed-only summary = (%q, %q)", failedOnly.TitleZh, failedOnly.Title)
+	}
+
+	// Same display name across different panes is deduplicated and does not consume slots.
+	dupNames := buildSummaryNote([]SummaryItem{
+		{Tag: "p1", NameEn: "Proj", NameZh: "Proj", Kind: SummaryNeeds},
+		{Tag: "p2", NameEn: "Proj", NameZh: "Proj", Kind: SummaryNeeds},
+		{Tag: "p3", NameEn: "Proj", NameZh: "Proj", Kind: SummaryNeeds},
+		{Tag: "p4", NameEn: "Other", NameZh: "Other", Kind: SummaryNeeds},
+	})
+	if dupNames.TitleZh != "4 个智能体需要你：Proj、Other" || dupNames.Title != "4 agents need you: Proj, Other" {
+		t.Fatalf("deduped summary = (%q, %q)", dupNames.TitleZh, dupNames.Title)
+	}
+	sixWithDup := buildSummaryNote([]SummaryItem{
+		{Tag: "p1", NameEn: "A", NameZh: "A", Kind: SummaryNeeds},
+		{Tag: "p2", NameEn: "A", NameZh: "A", Kind: SummaryNeeds},
+		{Tag: "p3", NameEn: "B", NameZh: "B", Kind: SummaryNeeds},
+		{Tag: "p4", NameEn: "C", NameZh: "C", Kind: SummaryNeeds},
+		{Tag: "p5", NameEn: "D", NameZh: "D", Kind: SummaryNeeds},
+		{Tag: "p6", NameEn: "E", NameZh: "E", Kind: SummaryNeeds},
+	})
+	if strings.Contains(sixWithDup.TitleZh, "等") || sixWithDup.TitleZh != "6 个智能体需要你：A、B、C、D、E" {
+		t.Fatalf("duplicate name consumed display slot: %q", sixWithDup.TitleZh)
+	}
+}
+
+func TestRateLimitSummaryDropsSilentOnlyAndReappliesFilter(t *testing.T) {
+	type hookPayload struct {
+		Title string `json:"title"`
+		URL   string `json:"url"`
+	}
+	var mu sync.Mutex
+	var got []hookPayload
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var b hookPayload
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		mu.Lock()
+		got = append(got, b)
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	n, st := newTestNotifier(t, Options{WebhookPrefixes: []string{srv.URL + "/"}, WebhookChinese: true})
+	n.http.Transport = srv.Client().Transport
+	n.rateMax = 1
+	n.rateWindow = 70 * time.Millisecond
+
+	ctx := context.Background()
+	u, _ := st.CreateUser(ctx, "silent-user", "", "x", store.RoleMember)
+	_ = st.SaveUserSettings(ctx, u.ID, `{"webhook":"`+srv.URL+`/hook"}`)
+
+	// Only SummaryNone (done / terminal) alerts exceed rate limit -> NO summary sent.
+	n.SendWithOutcome(ctx, u.ID, Note{Title: "First", TitleZh: "第一", Tag: "s0"})
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Done: X", TitleZh: "已完成：X", Task: "X", TaskZh: "X", Tag: "s1", Quiet: true}); out != SendDropped {
+		t.Fatalf("done overflow outcome = %v, want SendDropped", out)
+	}
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Terminal alert: T", TitleZh: "终端提醒：T", Task: "T", TaskZh: "T", Tag: "s2"}); out != SendDropped {
+		t.Fatalf("terminal overflow outcome = %v, want SendDropped", out)
+	}
+	time.Sleep(130 * time.Millisecond)
+	mu.Lock()
+	if len(got) != 1 {
+		mu.Unlock()
+		t.Fatalf("silent/non-summary overflow sent summary: got %+v, want only 1 initial note", got)
+	}
+	got = nil
+	mu.Unlock()
+
+	// Filter callback disables all held items during the window -> NO summary sent.
+	var allowAll atomic.Bool
+	allowAll.Store(true)
+	n.SetSummaryFilter(func(_ int64, item SummaryItem) bool {
+		return allowAll.Load() && !item.Subagent
+	})
+	n.SendWithOutcome(ctx, u.ID, Note{Title: "Window2", TitleZh: "窗口2", Tag: "w2-0"})
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Need: Sub", TitleZh: "子智能体需要批准：Sub", Task: "Sub", TaskZh: "Sub", SummaryKind: SummaryNeeds, Subagent: true, Tag: "w2-sub"}); out != SendHeld {
+		t.Fatalf("subagent note outcome = %v, want SendHeld", out)
+	}
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Need: Top", TitleZh: "需要批准：Top", Task: "Top", TaskZh: "Top", SummaryKind: SummaryNeeds, Tag: "w2-top"}); out != SendHeld {
+		t.Fatalf("top note outcome = %v, want SendHeld", out)
+	}
+	// Disable needs before window ends -> everything filtered out.
+	allowAll.Store(false)
+	time.Sleep(130 * time.Millisecond)
+	mu.Lock()
+	if len(got) != 1 {
+		mu.Unlock()
+		t.Fatalf("filtered-out summary still delivered: got %+v, want only 1 initial note", got)
+	}
+	mu.Unlock()
+}
+
+func TestRateLimitSummaryOldTimerDoesNotFlushNewSummary(t *testing.T) {
+	n, _ := newTestNotifier(t, Options{})
+	ctx := context.Background()
+	n.rateMax = 1
+	n.rateWindow = time.Hour // keep real timers from firing during the test
+
+	// Fill window and create held summary #1.
+	n.SendWithOutcome(ctx, 42, Note{Title: "First", Tag: "t0"})
+	if out := n.SendWithOutcome(ctx, 42, Note{Title: "Need: Old", Task: "Old", TaskZh: "Old", SummaryKind: SummaryNeeds, Tag: "t-old"}); out != SendHeld {
+		t.Fatalf("old held outcome = %v, want SendHeld", out)
+	}
+	n.mu.Lock()
+	oldSummary := n.held[42]
+	n.mu.Unlock()
+	if oldSummary == nil {
+		t.Fatal("expected oldSummary")
+	}
+
+	// Clear summary #1 via Replace, then create brand-new summary #2.
+	n.SendWithOutcome(ctx, 42, Note{Title: "Handled: Old", Tag: "t-old", Replace: true, Quiet: true})
+	if out := n.SendWithOutcome(ctx, 42, Note{Title: "Need: New", Task: "New", TaskZh: "New", SummaryKind: SummaryNeeds, Tag: "t-new"}); out != SendHeld {
+		t.Fatalf("new held outcome = %v, want SendHeld", out)
+	}
+	n.mu.Lock()
+	newSummary := n.held[42]
+	n.mu.Unlock()
+	if newSummary == nil || newSummary == oldSummary || newSummary.id == oldSummary.id {
+		t.Fatalf("expected distinct newSummary instance: old=%+v new=%+v", oldSummary, newSummary)
+	}
+
+	// Simulate the stale timer callback for oldSummary running now.
+	n.flushHeld(42, oldSummary)
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.held[42] != newSummary || len(n.held[42].items) != 1 || n.held[42].items[0].Tag != "t-new" {
+		t.Fatalf("old timer flushed or corrupted newSummary: held=%+v", n.held[42])
 	}
 }
 
@@ -502,14 +666,14 @@ func TestRateLimitSummaryDedupsAndClearsOnReplaceAndRevoke(t *testing.T) {
 	u, _ := st.CreateUser(ctx, "bob", "", "x", store.RoleMember)
 	_ = st.SaveUserSettings(ctx, u.ID, `{"webhook":"`+srv.URL+`/hook"}`)
 
-	n.Send(ctx, u.ID, Note{Title: "First", TitleZh: "第一", Task: "First", TaskZh: "第一", Tag: "t0"})
+	n.SendWithOutcome(ctx, u.ID, Note{Title: "First", TitleZh: "第一", Task: "First", TaskZh: "第一", SummaryKind: SummaryNeeds, Tag: "t0"})
 	// Held: Alpha (twice with same tag -> deduped), Beta (then replaced -> removed), Gamma.
-	n.Send(ctx, u.ID, Note{Title: "Approval needed: Alpha", TitleZh: "需要批准：Alpha", Task: "Alpha", TaskZh: "Alpha", Tag: "t-a"})
-	n.Send(ctx, u.ID, Note{Title: "Approval needed: Alpha", TitleZh: "需要批准：Alpha", Task: "Alpha", TaskZh: "Alpha", Tag: "t-a"})
-	n.Send(ctx, u.ID, Note{Title: "Approval needed: Beta", TitleZh: "需要批准：Beta", Task: "Beta", TaskZh: "Beta", Tag: "t-b"})
-	n.Send(ctx, u.ID, Note{Title: "Approval needed: Gamma", TitleZh: "需要批准：Gamma", Task: "Gamma", TaskZh: "Gamma", Tag: "t-g"})
+	n.SendWithOutcome(ctx, u.ID, Note{Title: "Approval needed: Alpha", TitleZh: "需要批准：Alpha", Task: "Alpha", TaskZh: "Alpha", SummaryKind: SummaryNeeds, Tag: "t-a"})
+	n.SendWithOutcome(ctx, u.ID, Note{Title: "Approval needed: Alpha", TitleZh: "需要批准：Alpha", Task: "Alpha", TaskZh: "Alpha", SummaryKind: SummaryNeeds, Tag: "t-a"})
+	n.SendWithOutcome(ctx, u.ID, Note{Title: "Approval needed: Beta", TitleZh: "需要批准：Beta", Task: "Beta", TaskZh: "Beta", SummaryKind: SummaryNeeds, Tag: "t-b"})
+	n.SendWithOutcome(ctx, u.ID, Note{Title: "Approval needed: Gamma", TitleZh: "需要批准：Gamma", Task: "Gamma", TaskZh: "Gamma", SummaryKind: SummaryNeeds, Tag: "t-g"})
 	// Beta gets handled before the window ends.
-	n.Send(ctx, u.ID, Note{Title: "Handled: Beta", TitleZh: "已处理：Beta", Tag: "t-b", Replace: true, Quiet: true})
+	n.SendWithOutcome(ctx, u.ID, Note{Title: "Handled: Beta", TitleZh: "已处理：Beta", Tag: "t-b", Replace: true, Quiet: true})
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -526,18 +690,18 @@ func TestRateLimitSummaryDedupsAndClearsOnReplaceAndRevoke(t *testing.T) {
 		mu.Unlock()
 		t.Fatalf("got %d webhook notes (%+v), want 2", len(got), got)
 	}
-	if got[1].Title != "2 个智能体在等你：Alpha、Gamma" {
+	if got[1].Title != "2 个智能体需要你：Alpha、Gamma" {
 		title := got[1].Title
 		mu.Unlock()
-		t.Fatalf("summary title = %q, want %q", title, "2 个智能体在等你：Alpha、Gamma")
+		t.Fatalf("summary title = %q, want %q", title, "2 个智能体需要你：Alpha、Gamma")
 	}
 	mu.Unlock()
 
 	// Verify Revoke cancels any pending summary.
 	u2, _ := st.CreateUser(ctx, "carol", "", "x", store.RoleMember)
 	_ = st.SaveUserSettings(ctx, u2.ID, `{"webhook":"`+srv.URL+`/hook"}`)
-	n.Send(ctx, u2.ID, Note{Title: "One", Tag: "c0"})
-	n.Send(ctx, u2.ID, Note{Title: "Held", Task: "Held", TaskZh: "Held", Tag: "c1"})
+	n.SendWithOutcome(ctx, u2.ID, Note{Title: "One", SummaryKind: SummaryNeeds, Tag: "c0"})
+	n.SendWithOutcome(ctx, u2.ID, Note{Title: "Held", Task: "Held", TaskZh: "Held", SummaryKind: SummaryNeeds, Tag: "c1"})
 	n.Revoke(u2.ID)
 	time.Sleep(150 * time.Millisecond)
 	n.mu.Lock()

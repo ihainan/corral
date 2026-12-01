@@ -8,11 +8,36 @@ const settingsSource = readFileSync(fileURLToPath(new URL('../src/pages/Settings
 const appCssSource = readFileSync(fileURLToPath(new URL('../src/styles/app.css', import.meta.url)), 'utf8')
 const inPageSource = readFileSync(fileURLToPath(new URL('../src/components/InPageAlerts.tsx', import.meta.url)), 'utf8')
 
-function loadSw({ userAgent = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36', userAgentData, language = 'zh-CN', clients = [], existingNotifications = [] } = {}) {
+// Lightweight MessageChannel polyfill for VM sandbox tests.
+class MockMessageChannel {
+  constructor() {
+    this.port1 = {
+      onmessage: null,
+      postMessage: (data) => {
+        if (this.port2.onmessage) this.port2.onmessage({ data })
+      },
+    }
+    this.port2 = {
+      onmessage: null,
+      postMessage: (data) => {
+        if (this.port1.onmessage) this.port1.onmessage({ data })
+      },
+    }
+  }
+}
+
+function loadSw({
+  userAgent = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+  userAgentData,
+  language = 'zh-CN',
+  clients = [],
+  existingNotifications = [],
+  sharedCaches = null,
+} = {}) {
   const listeners = new Map()
   const shown = []
   const openedWindows = []
-  const cacheStore = new Map()
+  const cacheStore = sharedCaches ?? new Map()
 
   const makeCache = (name) => {
     if (!cacheStore.has(name)) cacheStore.set(name, new Map())
@@ -75,6 +100,7 @@ function loadSw({ userAgent = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) A
     Object,
     String,
     Number,
+    MessageChannel: MockMessageChannel,
     encodeURIComponent,
     setTimeout,
     clearTimeout,
@@ -129,19 +155,29 @@ function loadSw({ userAgent = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) A
     await waited
   }
 
-  return { emitPush, emitClick, shown, openedWindows }
+  return { emitPush, emitClick, shown, openedWindows, cacheStore }
 }
 
-// 1. Focused desktop Chromium window: hands off to page, does NOT show OS notification.
+function makeAckingClient(url, posted, { focused = true, visibilityState = 'visible', ack = true } = {}) {
+  const c = {
+    url,
+    focused,
+    visibilityState,
+    postMessage(msg, transfer = []) {
+      posted.push(msg)
+      if (msg && msg.t === 'inpage-alert' && ack !== null && transfer[0]) {
+        transfer[0].postMessage(ack)
+      }
+    },
+    focus: async () => c,
+  }
+  return c
+}
+
+// 1a. Focused desktop Chromium window that ACKs via MessageChannel: skips OS notification.
 {
   const posted = []
-  const focusedClient = {
-    url: 'https://corral.test/agents?s=sess1&pane=w1:p1',
-    focused: true,
-    visibilityState: 'visible',
-    postMessage: (msg) => posted.push(msg),
-    focus: async () => focusedClient,
-  }
+  const focusedClient = makeAckingClient('https://corral.test/agents?s=sess1&pane=w1:p1', posted, { ack: true })
   const sw = loadSw({ clients: [focusedClient] })
   await sw.emitPush({
     title: 'Approval needed: Fix bug',
@@ -156,18 +192,41 @@ function loadSw({ userAgent = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) A
   assert.equal(posted[0].t, 'inpage-alert')
   assert.equal(posted[0].alert.title, '需要批准：修复问题')
   assert.equal(posted[0].alert.url, '/agents?s=sess1&pane=w1:p2')
-  assert.equal(sw.shown.length, 0, 'focused desktop Chromium skips redundant OS notification')
+  assert.equal(sw.shown.length, 0, 'acked desktop Chromium handoff skips OS notification')
 }
 
-// 2. Unfocused window (or no windows): shows OS notification normally.
+// 1b. Focused desktop window that DOES NOT ACK (old frontend / loading): falls back to OS notification after ~1s with original sound settings.
 {
   const posted = []
-  const unfocusedClient = {
-    url: 'https://corral.test/agents',
-    focused: false,
-    visibilityState: 'hidden',
-    postMessage: (msg) => posted.push(msg),
-  }
+  const silentOldClient = makeAckingClient('https://corral.test/agents', posted, { ack: null })
+  const sw = loadSw({ clients: [silentOldClient] })
+  const started = Date.now()
+  await sw.emitPush({
+    title: 'Approval needed: Fix bug',
+    title_zh: '需要批准：未确认回退',
+    body: 'Run npm test',
+    body_zh: '运行 npm test',
+    url: '/agents?s=sess1&pane=w1:p2',
+    tag: 'herdr-sess1-noack',
+    quiet: false,
+    actions: [{ action: '1', title: 'Yes', title_zh: '允许' }],
+    answer: 'tok123',
+    seq: 105,
+  })
+  const elapsed = Date.now() - started
+  assert.ok(elapsed >= 900, `unacked handoff waited ~1s (elapsed=${elapsed}ms)`)
+  assert.equal(posted.length, 1, 'attempted handoff to focused client')
+  assert.equal(sw.shown.length, 1, 'unacked handoff fell back to OS notification')
+  assert.equal(sw.shown[0].title, '需要批准：未确认回退')
+  assert.equal(sw.shown[0].options.silent, false, 'preserves original non-silent sound setting')
+  assert.equal(sw.shown[0].options.renotify, true, 'preserves original renotify setting')
+  assert.equal(sw.shown[0].options.actions.length, 1, 'preserves original action buttons')
+}
+
+// 2. Unfocused window (or no windows): shows OS notification normally without waiting.
+{
+  const posted = []
+  const unfocusedClient = makeAckingClient('https://corral.test/agents', posted, { focused: false, visibilityState: 'hidden', ack: true })
   const sw = loadSw({ clients: [unfocusedClient] })
   await sw.emitPush({
     title: 'Approval needed: Fix bug',
@@ -184,18 +243,13 @@ function loadSw({ userAgent = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) A
   assert.equal(sw.shown[0].options.silent, false)
 }
 
-// 3. Focused desktop Safari & Firefox: hands off to page AND falls back to silent OS notification.
+// 3. Focused desktop Safari & Firefox with ack: hands off to page AND falls back to silent OS notification.
 for (const [label, ua] of [
   ['Safari', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15'],
   ['Firefox', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:132.0) Gecko/20100101 Firefox/132.0'],
 ]) {
   const posted = []
-  const focusedClient = {
-    url: 'https://corral.test/agents',
-    focused: true,
-    visibilityState: 'visible',
-    postMessage: (msg) => posted.push(msg),
-  }
+  const focusedClient = makeAckingClient('https://corral.test/agents', posted, { ack: true })
   const sw = loadSw({ userAgent: ua, clients: [focusedClient] })
   await sw.emitPush({
     title: 'Approval needed: A',
@@ -219,12 +273,7 @@ for (const [label, opt] of [
   ['UA-CH mobile', { userAgentData: { mobile: true } }],
 ]) {
   const posted = []
-  const focusedClient = {
-    url: 'https://corral.test/agents',
-    focused: true,
-    visibilityState: 'visible',
-    postMessage: (msg) => posted.push(msg),
-  }
+  const focusedClient = makeAckingClient('https://corral.test/agents', posted, { ack: true })
   const sw = loadSw({ ...opt, clients: [focusedClient] })
   await sw.emitPush({
     title: 'Approval needed: A',
@@ -243,28 +292,21 @@ for (const [label, opt] of [
 // 5. Focused /login or /w/ watch window is NOT eligible for in-page handoff.
 for (const path of ['/login', '/w/abc123']) {
   const posted = []
-  const client = {
-    url: 'https://corral.test' + path,
-    focused: true,
-    visibilityState: 'visible',
-    postMessage: (msg) => posted.push(msg),
-  }
+  const client = makeAckingClient('https://corral.test' + path, posted, { ack: true })
   const sw = loadSw({ clients: [client] })
   await sw.emitPush({ title: 'T', title_zh: '标题', body: 'B', body_zh: '正文', url: '/agents', tag: 'tag-ineligible', seq: 400 })
   assert.equal(posted.length, 0, `${path}: ineligible window skipped`)
   assert.equal(sw.shown.length, 1, `${path}: falls back to OS notification`)
 }
 
-// 6. Replacement ("Handled") alert broadcasts inpage-alert-dismiss and skips redundant OS notification when none exists.
+// 6. Replacement ("Handled") alert broadcasts inpage-alert-dismiss; late older
+// push arriving afterwards (even after SW restart from Cache Storage) MUST NOT
+// rebuild the dismissed in-page card.
 {
   const posted = []
-  const focusedClient = {
-    url: 'https://corral.test/agents',
-    focused: true,
-    visibilityState: 'visible',
-    postMessage: (msg) => posted.push(msg),
-  }
-  const sw = loadSw({ clients: [focusedClient], existingNotifications: [] })
+  const focusedClient = makeAckingClient('https://corral.test/agents', posted, { ack: true })
+  const sharedCaches = new Map()
+  const sw = loadSw({ clients: [focusedClient], existingNotifications: [], sharedCaches })
   await sw.emitPush({
     title: 'Handled: A',
     title_zh: '已处理：A',
@@ -280,6 +322,37 @@ for (const path of ['/login', '/w/abc123']) {
   assert.equal(posted[0].t, 'inpage-alert-dismiss')
   assert.equal(posted[0].tag, 'tag-handled')
   assert.equal(sw.shown.length, 0, 'no redundant OS notification when handled in-page only')
+
+  // Late older push (seq 450 < 500) arrives in the same worker: must NOT recreate card.
+  await sw.emitPush({
+    title: 'Approval needed: A',
+    title_zh: '需要批准：A',
+    body: 'Old prompt',
+    body_zh: '旧问题',
+    url: '/agents?s=s1&pane=p2',
+    tag: 'tag-handled',
+    quiet: false,
+    seq: 450,
+  })
+  assert.ok(!posted.some((m) => m.t === 'inpage-alert'), 'late older push in same SW must not recreate dismissed card')
+  assert.equal(sw.shown.length, 0, 'late older push after in-page handled replacement stays silent/skipped')
+
+  // Simulate SW restart (empty in-memory seen Map, reading replace=true from Cache Storage).
+  const postedAfterRestart = []
+  const client2 = makeAckingClient('https://corral.test/agents', postedAfterRestart, { ack: true })
+  const swRestarted = loadSw({ clients: [client2], existingNotifications: [], sharedCaches })
+  await swRestarted.emitPush({
+    title: 'Approval needed: A',
+    title_zh: '需要批准：A',
+    body: 'Even older prompt',
+    body_zh: '更旧问题',
+    url: '/agents?s=s1&pane=p2',
+    tag: 'tag-handled',
+    quiet: false,
+    seq: 400,
+  })
+  assert.ok(!postedAfterRestart.some((m) => m.t === 'inpage-alert'), 'late older push after SW restart must not recreate dismissed card')
+  assert.ok(postedAfterRestart.some((m) => m.t === 'inpage-alert-dismiss' && m.tag === 'tag-handled'), 'cached replace=true preserved across SW restart')
 }
 
 // 7. Summary notification click opens /agents?group=needs (not terminal page).
@@ -309,11 +382,16 @@ for (const path of ['/login', '/w/abc123']) {
   assert.deepEqual(sw2.openedWindows, ['https://corral.test/agents?group=needs'])
 }
 
-// 8. Static contract checks: webhook hidden when info.webhooks is falsy, responsive & safe-area rules present.
+// 8. Static contract checks: webhook hidden when info.webhooks is falsy,
+// responsive & safe-area rules present, input pages avoid bottom composer at
+// 390 / 820 / 1180 / 1440 widths, and InPageAlerts sends MessageChannel ack.
 assert.ok(settingsSource.includes('{info?.webhooks && ('), 'Settings hides webhook input when webhooks are not enabled')
 assert.ok(appCssSource.includes('.push-webhook-input') && appCssSource.includes('overflow-wrap: anywhere'), 'Long webhook URL wraps cleanly')
 assert.ok(appCssSource.includes('.inpage-alerts') && appCssSource.includes('env(safe-area-inset-bottom'), 'In-page alerts respect safe areas')
-assert.ok(appCssSource.includes('html.term-mode .inpage-alerts'), 'In-page alerts avoid phone bottom composer/keybar')
+assert.ok(appCssSource.includes('html.term-mode .inpage-alerts {\n  top: calc(env(safe-area-inset-top, 0px) + 88px);'), 'Desktop/tablet term-mode in-page alerts sit top-right below top bars to avoid composer/send button')
+assert.ok(appCssSource.includes('@media (pointer: coarse) and (min-width: 760px) {\n  html.term-mode .inpage-alerts {\n    top: calc(env(safe-area-inset-top, 0px) + 104px);'), 'Coarse tablet term-mode in-page alerts clear taller touch header bars')
+assert.ok(appCssSource.includes('top: calc(env(safe-area-inset-top, 0px) + 52px);'), 'Phone term-mode in-page alerts avoid bottom composer/keybar')
+assert.ok(inPageSource.includes('e.ports?.[0]?.postMessage(ack)'), 'InPageAlerts sends explicit MessageChannel ack back to sw.js')
 assert.ok(inPageSource.includes('isSameAlertTarget'), 'InPageAlerts guards against redundant same-target alerts')
 
 console.log('notify2 tests passed')
