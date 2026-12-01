@@ -17,6 +17,7 @@ import (
 	"github.com/ihainan/corral/internal/netguard"
 	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/store"
+	"github.com/ihainan/corral/internal/vault"
 )
 
 // A host's connection, checked from its form before it is saved (POST
@@ -43,17 +44,18 @@ type hostCheckBody struct {
 // first connect). LoginTested: signing in was tried (not for a host whose
 // password is asked each time); Open: such a host let it in with nothing.
 type hostCheck struct {
-	OK          bool        `json:"ok"`
-	Stage       string      `json:"stage,omitempty"`
-	Reason      string      `json:"reason,omitempty"`
-	Field       string      `json:"field,omitempty"`
-	Fingerprint string      `json:"fingerprint,omitempty"`
-	Expected    string      `json:"expected,omitempty"`
-	LoginTested bool        `json:"login_tested"`
-	Open        bool        `json:"open,omitempty"`
-	Installed   string      `json:"installed,omitempty"` // (install-key: "added" or "present")
-	Switched    bool        `json:"switched,omitempty"`  // (install-key with switch_to_key: host updated to key auth)
-	Host        *store.Host `json:"host,omitempty"`      // (updated host when Switched is true)
+	OK           bool                    `json:"ok"`
+	Stage        string                  `json:"stage,omitempty"`
+	Reason       string                  `json:"reason,omitempty"`
+	Field        string                  `json:"field,omitempty"`
+	Fingerprint  string                  `json:"fingerprint,omitempty"`
+	Expected     string                  `json:"expected,omitempty"`
+	LoginTested  bool                    `json:"login_tested"`
+	Open         bool                    `json:"open,omitempty"`
+	Installed    string                  `json:"installed,omitempty"` // (install-key: "added" or "present")
+	Switched     bool                    `json:"switched,omitempty"`  // (install-key with switch_to_key: host updated to key auth)
+	Host         *store.Host             `json:"host,omitempty"`      // (updated host when Switched is true)
+	Capabilities *store.HostCapabilities `json:"capabilities,omitempty"`
 }
 
 // hostCheckTarget is what reaching the form's host takes, as dialForOpen
@@ -88,6 +90,10 @@ func (s *Server) hostCheckTarget(ctx context.Context, w http.ResponseWriter, r *
 	case store.AuthKey:
 		_, sec, err := s.openCredential(ctx, u.ID, *b.CredentialID)
 		if err != nil {
+			if errors.Is(err, vault.ErrDecrypt) {
+				writeErrorExtra(w, http.StatusConflict, "credential_unreadable", "stored credential cannot be decrypted; please re-enter it", map[string]string{"field": "credential_id"})
+				return t, nil, false
+			}
 			s.internalError(w, r, err)
 			return t, nil, false
 		}
@@ -101,6 +107,10 @@ func (s *Server) hostCheckTarget(ctx context.Context, w http.ResponseWriter, r *
 		case h != nil && h.Auth == store.AuthPassword && h.CredentialID != nil && h.Address == b.Address && h.Port == b.Port && sameID(h.JumpHostID, b.JumpHostID):
 			_, sec, err := s.openCredential(ctx, u.ID, *h.CredentialID)
 			if err != nil {
+				if errors.Is(err, vault.ErrDecrypt) {
+					writeErrorExtra(w, http.StatusConflict, "credential_unreadable", "stored credential cannot be decrypted; please re-enter it", map[string]string{"field": "password"})
+					return t, nil, false
+				}
 				s.internalError(w, r, err)
 				return t, nil, false
 			}
@@ -162,8 +172,14 @@ func (s *Server) checkDial(ctx context.Context, form *store.Host, t sshx.Target)
 	}
 	t.Jump = jt
 	res, err := sshx.Dial(ctx, s.guard, t)
+	var caps *store.HostCapabilities
 	if res != nil && res.Client != nil {
-		res.Client.Close() // (signed in: closed, no session nor channel opened on it)
+		if err == nil && !t.ProbeOnly {
+			// Reuse the already-authenticated SSH connection to inspect host
+			// capabilities (tmux/herdr versions, OS/arch) before closing it.
+			caps = probeHostCapabilities(ctx, res.Client, time.Now().Unix())
+		}
+		res.Client.Close()
 	}
 	seen := ""
 	if res != nil && res.SeenKey != nil {
@@ -172,7 +188,7 @@ func (s *Server) checkDial(ctx context.Context, form *store.Host, t sshx.Target)
 	switch {
 	case err == nil:
 		// (Probing a host whose password is asked each time, and let in with none: said.)
-		return hostCheck{OK: true, Fingerprint: seen, LoginTested: !t.ProbeOnly, Open: t.ProbeOnly}, nil
+		return hostCheck{OK: true, Fingerprint: seen, LoginTested: !t.ProbeOnly, Open: t.ProbeOnly, Capabilities: caps}, nil
 	case errors.Is(err, sshx.ErrProbed):
 		return hostCheck{OK: true, Fingerprint: seen}, nil
 	}
@@ -214,8 +230,27 @@ func (s *Server) apiTestHost(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
 		return
 	}
+	if c.OK && c.Capabilities != nil && b.ID != 0 {
+		s.maybeCacheHostCapabilities(ctx, currentUser(r).ID, b.ID, form, c.Capabilities)
+	}
 	s.audit(r, "host.test", hostTarget(form), checkDetail(b.ID, c))
 	writeJSON(w, http.StatusOK, c)
+}
+
+// maybeCacheHostCapabilities persists probed capabilities on a saved host only
+// when the form's target (address, port, username, jump host) still matches
+// what is stored for that host.
+func (s *Server) maybeCacheHostCapabilities(ctx context.Context, ownerID, hostID int64, form *store.Host, caps *store.HostCapabilities) {
+	if caps == nil || hostID == 0 {
+		return
+	}
+	saved, err := s.store.Host(ctx, ownerID, hostID)
+	if err != nil {
+		return
+	}
+	if saved.Address == form.Address && saved.Port == form.Port && saved.Username == form.Username && sameID(saved.JumpHostID, form.JumpHostID) {
+		_ = s.store.SaveHostCapabilities(ctx, ownerID, hostID, caps)
+	}
 }
 
 func checkDetail(id int64, c hostCheck) map[string]any {
@@ -401,6 +436,15 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if c.OK && c.Capabilities != nil && b.ID != 0 {
+		s.maybeCacheHostCapabilities(ctx, u.ID, b.ID, form, c.Capabilities)
+		if c.Host != nil {
+			if refreshed, err := s.store.Host(ctx, u.ID, b.ID); err == nil {
+				s.enrichHosts(ctx, u.ID, refreshed)
+				c.Host = refreshed
+			}
+		}
+	}
 	s.audit(r, "host.install_key", hostTarget(form), checkDetail(b.ID, c))
 	writeJSON(w, http.StatusOK, c)
 }
@@ -481,6 +525,7 @@ func (s *Server) switchHostToKey(w http.ResponseWriter, r *http.Request, u *stor
 			_ = s.store.ForgetHostKey(bg, u.ID, h.ID)
 		}
 		if endpointChanged || usernameChanged {
+			_ = s.store.ClearHostCapabilities(bg, u.ID, h.ID)
 			_ = s.store.MarkCorraldRebind(bg, h.ID)
 			if s.corrald != nil {
 				s.corrald.DetachHost(h.ID)
@@ -494,6 +539,7 @@ func (s *Server) switchHostToKey(w http.ResponseWriter, r *http.Request, u *stor
 			s.picks.dropHost(u.ID, h.ID)
 		}
 		updated, _ := s.store.Host(bg, u.ID, h.ID)
+		s.enrichHosts(bg, u.ID, updated)
 		switchedHost = updated
 	})
 	if err != nil {

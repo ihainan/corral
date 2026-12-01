@@ -102,21 +102,175 @@ export function dismissPlainHintHost(hostId: number, store: StorageLike = browse
   return next
 }
 
+export function restorePlainHintHost(hostId: number, store: StorageLike = browserStorage): number[] {
+  if (!Number.isInteger(hostId) || hostId <= 0) return readDismissedPlainHosts(store)
+  memoryDismissedHosts.delete(hostId)
+  const cur = readDismissedPlainHosts(store)
+  const next = cur.filter((id) => id !== hostId)
+  try {
+    store.set(PLAIN_HINT_STORAGE_KEY, JSON.stringify(next))
+  } catch {
+    /* ignore */
+  }
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof Event === 'function') {
+    window.dispatchEvent(new Event(PLAIN_HINT_EVENT))
+  }
+  return next
+}
+
 export interface PlainHintSession {
   host_id: number
   persistence?: 'none' | 'tmux' | 'herdr'
   no_mux?: boolean
 }
 
+export type ExperienceLevel = 'full' | 'standard' | 'basic' | ''
+export type InstallHintsMode = 'ask' | 'never'
+export type CapState = 'installed' | 'missing' | 'unknown'
+
+export const HERDR_INSTALL_CMD = 'curl -fsSL https://herdr.dev/install.sh | sh'
+
+export function tmuxInstallCommand(os?: string): string {
+  if (os && /darwin|mac/i.test(os)) return 'brew install tmux'
+  return 'sudo apt install tmux'
+}
+
+export interface HostTierInput {
+  auth?: 'password' | 'key' | 'ask'
+  credential_unreadable?: boolean
+  capabilities?: { tmux?: string; herdr?: string } | null
+  corrald_running?: boolean
+  experience_level?: ExperienceLevel
+}
+
+// Compute the highest experience tier a host can reach. Mirrors Go's
+// HostExperienceLevel (internal/web/host_caps.go) so server and client agree.
+export function hostExperienceLevel(h: HostTierInput | null | undefined): ExperienceLevel {
+  if (!h) return ''
+  if (h.auth === 'ask' || h.credential_unreadable) return 'basic'
+  const caps = h.capabilities
+  if (!caps) return h.experience_level ?? ''
+  if (caps.herdr === 'installed' && h.corrald_running) return 'full'
+  if (caps.herdr === 'installed' || caps.tmux === 'installed') return 'standard'
+  if (caps.tmux === 'missing' && caps.herdr === 'missing') return 'basic'
+  return ''
+}
+
+// Compute the active experience tier of an opened terminal session from how
+// it was actually opened plus the host's credential and helper daemon state.
+export function sessionExperienceLevel(opts: {
+  persistence?: 'none' | 'tmux' | 'herdr'
+  auth?: 'password' | 'key' | 'ask'
+  credential_unreadable?: boolean
+  corrald_running?: boolean
+}): ExperienceLevel {
+  if (opts.auth === 'ask' || opts.credential_unreadable || !opts.persistence || opts.persistence === 'none') {
+    return 'basic'
+  }
+  if (opts.persistence === 'herdr' && opts.corrald_running) return 'full'
+  if (opts.persistence === 'tmux' || opts.persistence === 'herdr') return 'standard'
+  return 'basic'
+}
+
+// Badge text key for Hosts list, OpenPicker, and Terminal tabs:
+// full / unknown -> null (not shown), standard -> 'tmux', basic -> '基础' / 'Basic'.
+export function tierBadgeKey(level: ExperienceLevel): 'access.badge.standard' | 'access.badge.basic' | null {
+  if (level === 'standard') return 'access.badge.standard'
+  if (level === 'basic') return 'access.badge.basic'
+  return null
+}
+
+export type TierMissingAction = 'edit_auth' | 'reenter_cred' | 'install_herdr' | 'install_mux' | 'enable_corrald'
+
+export type TierMissingDescKey =
+  | 'access.missing.unreadableCred'
+  | 'access.missing.askAuth'
+  | 'access.missing.noMux'
+  | 'access.missing.plainSession'
+  | 'access.missing.noHerdr'
+  | 'access.missing.noCorrald'
+
+export interface TierMissingItem {
+  id: string
+  descKey: TierMissingDescKey
+  action: TierMissingAction
+}
+
+// Single source of truth for what is missing compared to the next tier up,
+// shared across Hosts list, OpenPicker, and Terminal plain-shell hints.
+export function tierMissingItems(ctx: {
+  level: ExperienceLevel
+  auth?: 'password' | 'key' | 'ask'
+  credential_unreadable?: boolean
+  tmux?: string
+  herdr?: string
+  corrald_running?: boolean
+  isPlainSession?: boolean
+}): TierMissingItem[] {
+  if (ctx.level === 'full' || ctx.level === '') return []
+  const items: TierMissingItem[] = []
+  if (ctx.credential_unreadable) {
+    items.push({ id: 'unreadable', descKey: 'access.missing.unreadableCred', action: 'reenter_cred' })
+  } else if (ctx.auth === 'ask') {
+    items.push({ id: 'ask', descKey: 'access.missing.askAuth', action: 'edit_auth' })
+  }
+  if (ctx.level === 'basic') {
+    if (ctx.isPlainSession && (ctx.tmux === 'installed' || ctx.herdr === 'installed')) {
+      items.push({ id: 'plain_session', descKey: 'access.missing.plainSession', action: 'install_mux' })
+    } else if (ctx.tmux !== 'installed' && ctx.herdr !== 'installed') {
+      items.push({ id: 'no_mux', descKey: 'access.missing.noMux', action: 'install_mux' })
+    }
+  }
+  if (ctx.level === 'standard') {
+    if (ctx.herdr !== 'installed') {
+      items.push({ id: 'no_herdr', descKey: 'access.missing.noHerdr', action: 'install_herdr' })
+    }
+    if (!ctx.corrald_running) {
+      items.push({ id: 'no_corrald', descKey: 'access.missing.noCorrald', action: 'enable_corrald' })
+    }
+  }
+  return items
+}
+
+export function shouldShowInstallSuggestions(
+  opts: { hostId: number; globalMode?: InstallHintsMode; hostMuted?: boolean },
+  store: StorageLike = browserStorage,
+): boolean {
+  if (opts.globalMode === 'never') return false
+  if (opts.hostMuted) return false
+  if (!Number.isInteger(opts.hostId) || opts.hostId <= 0) return false
+  return !isPlainHintDismissed(opts.hostId, store)
+}
+
 export function shouldShowPlainHint(
   info: PlainHintSession | null | undefined,
-  opts: { watch?: boolean; ended?: boolean } = {},
+  opts: { watch?: boolean; ended?: boolean; globalMode?: InstallHintsMode; hostMuted?: boolean } = {},
   store: StorageLike = browserStorage,
 ): boolean {
   if (!info || opts.watch || opts.ended) return false
   if (info.persistence !== 'none' || !info.no_mux) return false
-  if (!Number.isInteger(info.host_id) || info.host_id <= 0) return false
-  return !isPlainHintDismissed(info.host_id, store)
+  return shouldShowInstallSuggestions(
+    { hostId: info.host_id, globalMode: opts.globalMode, hostMuted: opts.hostMuted },
+    store,
+  )
+}
+
+export function shouldShowPickerHerdrHint(
+  opts: {
+    tmux?: boolean
+    herdr?: boolean
+    unknown?: boolean
+    hostId: number
+    globalMode?: InstallHintsMode
+    hostMuted?: boolean
+  },
+  store: StorageLike = browserStorage,
+): boolean {
+  if (!opts.tmux || opts.herdr || opts.unknown) return false
+  return shouldShowInstallSuggestions(
+    { hostId: opts.hostId, globalMode: opts.globalMode, hostMuted: opts.hostMuted },
+    store,
+  )
 }
 
 export type AgentsEmptyKind = 'none' | 'plain_only' | 'mux_empty'

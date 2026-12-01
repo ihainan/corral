@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { CheckCircle2, ChevronLeft, ChevronRight, FileKey, KeyRound, PlugZap, TriangleAlert, Upload } from 'lucide-react'
-import { api, ApiError, errorText, type Host, type KeyCred } from '../api'
+import { api, ApiError, errorText, type Host, type HostCapabilities, type KeyCred } from '../api'
 import { hasKey, t } from '../i18n'
 import { navigate } from '../router'
 import { CopyButton, Dialog, DialogHead, Field, LoadError, useToast } from '../components/ui'
@@ -8,7 +8,7 @@ import { AppLink } from '../components/AppLink'
 import { checkText, hostFormErrors, type HostCheck } from './pageText'
 import { ASK_AUTH_MISSING_KEYS, generatedKeyName } from '../terminal/accessHint'
 import { AskHookRow, BellHookRow } from '../terminal/askHook'
-import { CorraldSection } from '../components/CorraldSection'
+import { HostCapabilitiesSection } from '../components/AccessTierBadge'
 import { ImportDialog } from './Keys'
 
 type Auth = Host['auth']
@@ -38,6 +38,10 @@ export function HostEditPage({ id }: { id?: number }) {
   // elsewhere since (stale), and the form can then be opened again.
   const [version, setVersion] = useState<number | undefined>(undefined)
   const [sharedAccount, setSharedAccount] = useState(false)
+  const [credentialUnreadable, setCredentialUnreadable] = useState(false)
+  const [capabilities, setCapabilities] = useState<HostCapabilities | null>(null)
+  const [corraldRunning, setCorraldRunning] = useState(false)
+  const [installHintsMuted, setInstallHintsMuted] = useState(false)
   const [stale, setStale] = useState(false)
   // The connection as it was loaded: Save checks it first where it is new or
   // any of it changed (address, port, user, how it signs in, its key or
@@ -68,12 +72,16 @@ export function HostEditPage({ id }: { id?: number }) {
     setUsername(h.username)
     setAuth(h.auth)
     setPassword('')
-    setHadPassword(h.auth === 'password')
+    setHadPassword(h.auth === 'password' && !h.credential_unreadable)
     setCredentialId(h.auth === 'key' ? h.credential_id : null)
     setJumpId(h.jump_host_id ?? null)
     if (h.jump_host_id) setAdvOpen(true)
     setVersion(h.version)
     setSharedAccount(!!h.shared_account)
+    setCredentialUnreadable(!!h.credential_unreadable)
+    setCapabilities(h.capabilities ?? null)
+    setCorraldRunning(!!h.corrald_running)
+    setInstallHintsMuted(!!h.install_hints_muted)
     orig.current = { address: h.address, port: String(h.port), username: h.username, auth: h.auth, credentialId: h.auth === 'key' ? h.credential_id : null, jumpId: h.jump_host_id ?? null }
     setLoaded(true)
   }, [])
@@ -187,6 +195,9 @@ export function HostEditPage({ id }: { id?: number }) {
   // all of it in the box by the buttons.
   const showCheck = (c: HostCheck, forSave: boolean, body: Record<string, unknown>) => {
     setCheck({ c, forSave, body })
+    if (c.ok && c.capabilities) {
+      setCapabilities(c.capabilities)
+    }
     if (!c.ok && c.field) {
       setErrors({ [c.field]: checkText(c, auth, false) })
       requestAnimationFrame(() => focusField(c.field!))
@@ -357,6 +368,16 @@ export function HostEditPage({ id }: { id?: number }) {
             </p>
           )}
         </div>
+
+        {editing && credentialUnreadable && auth !== 'ask' && (
+          <div className="host-check is-bad" role="alert">
+            <TriangleAlert size={18} aria-hidden="true" />
+            <div className="host-check-text">
+              <p>{t('host.credentialUnreadable')}</p>
+              <p className="hint">{t('host.credentialUnreadableHint')}</p>
+            </div>
+          </div>
+        )}
 
         {auth === 'password' && (
           <>
@@ -554,7 +575,22 @@ export function HostEditPage({ id }: { id?: number }) {
           onClose={() => setSwitchingKey(false)}
         />
       )}
-      {editing && loaded && <CorraldSection hostId={id} hostName={name} />}
+      {(editing ? loaded : capabilities !== null) && (
+        <HostCapabilitiesSection
+          hostId={id}
+          hostName={name}
+          editing={editing}
+          auth={auth}
+          credentialUnreadable={credentialUnreadable}
+          caps={capabilities}
+          corraldRunning={corraldRunning}
+          onCorraldRunningChange={setCorraldRunning}
+          installHintsMuted={installHintsMuted}
+          onInstallHintsMutedChange={setInstallHintsMuted}
+          checking={checking}
+          onRecheck={() => void testOnly()}
+        />
+      )}
       {editing && loaded && <AskHookRow hostId={id} hostName={name} />}
       {editing && loaded && <BellHookRow hostId={id} hostName={name} />}
     </main>

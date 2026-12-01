@@ -31,7 +31,8 @@ type Config struct {
 	// setup link, forwarded ports, VS Code) still use PublicURL.
 	ExtraOrigins []string
 
-	MasterKey []byte
+	MasterKey         []byte
+	PreviousMasterKey []byte
 
 	// OIDC: single sign-on with one OpenID Connect provider (nil: none).
 	OIDC *OIDCConfig
@@ -354,6 +355,9 @@ func Load() (*Config, error) {
 	if c.MasterKey, err = loadMasterKey(); err != nil {
 		return nil, err
 	}
+	if c.PreviousMasterKey, err = loadPreviousMasterKey(); err != nil {
+		return nil, err
+	}
 
 	// (Blank, as unset: not a list that allows nothing.)
 	allowed := os.Getenv("CORRAL_ALLOWED_NETWORKS")
@@ -559,6 +563,59 @@ func loadMasterKey() ([]byte, error) {
 		return nil, errors.New("master key must be exactly 32 bytes, base64-encoded")
 	}
 	return key, nil
+}
+
+// loadPreviousMasterKey loads the optional previous master key used during
+// master key rotation (CORRAL_MASTER_KEY_PREVIOUS or CORRAL_MASTER_KEY_PREVIOUS_FILE).
+// Symmetric with loadMasterKey: if both are set, the file wins.
+func loadPreviousMasterKey() ([]byte, error) {
+	val := os.Getenv("CORRAL_MASTER_KEY_PREVIOUS")
+	fromFile := false
+	if path := os.Getenv("CORRAL_MASTER_KEY_PREVIOUS_FILE"); path != "" {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("CORRAL_MASTER_KEY_PREVIOUS_FILE: %w", err)
+		}
+		val = strings.TrimSpace(string(b))
+		fromFile = true
+	}
+	if val == "" {
+		if fromFile {
+			return nil, errors.New("CORRAL_MASTER_KEY_PREVIOUS_FILE is empty; must contain 32 bytes, base64-encoded")
+		}
+		return nil, nil
+	}
+	key, err := base64.StdEncoding.DecodeString(val)
+	if err != nil || len(key) != 32 {
+		return nil, errors.New("CORRAL_MASTER_KEY_PREVIOUS must be exactly 32 bytes, base64-encoded")
+	}
+	return key, nil
+}
+
+// RekeyConfig holds the minimal configuration needed by `corral rekey`
+// (data directory + current and optional previous master keys).
+type RekeyConfig struct {
+	DataDir           string
+	MasterKey         []byte
+	PreviousMasterKey []byte
+}
+
+// LoadRekey loads only CORRAL_DATA_DIR and the master key variables so
+// `corral rekey` can run without requiring web-server settings like CORRAL_PUBLIC_URL.
+func LoadRekey() (*RekeyConfig, error) {
+	mk, err := loadMasterKey()
+	if err != nil {
+		return nil, err
+	}
+	prev, err := loadPreviousMasterKey()
+	if err != nil {
+		return nil, err
+	}
+	return &RekeyConfig{
+		DataDir:           env("CORRAL_DATA_DIR", "./data"),
+		MasterKey:         mk,
+		PreviousMasterKey: prev,
+	}, nil
 }
 
 func parsePrefixes(s string) ([]netip.Prefix, error) {

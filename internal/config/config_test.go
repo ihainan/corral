@@ -2,6 +2,7 @@ package config
 
 import (
 	"net/netip"
+	"os"
 	"strings"
 	"testing"
 )
@@ -329,5 +330,87 @@ func TestOIDCConfig(t *testing.T) {
 	c, err := loadOIDC()
 	if err != nil || strings.Join(c.Scopes, " ") != "openid profile email groups" || c.GroupsClaim != "groups" {
 		t.Errorf("%+v %v", c, err)
+	}
+}
+
+func TestPreviousMasterKeyConfig(t *testing.T) {
+	k1 := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	k2 := "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+	k3 := "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
+
+	t.Setenv("CORRAL_PUBLIC_URL", "https://ssh.example.com")
+	t.Setenv("CORRAL_MASTER_KEY", k1)
+	t.Setenv("CORRAL_MASTER_KEY_FILE", "")
+	t.Setenv("CORRAL_MASTER_KEY_PREVIOUS", "")
+	t.Setenv("CORRAL_MASTER_KEY_PREVIOUS_FILE", "")
+
+	// Unset previous key is optional.
+	c, err := Load()
+	if err != nil {
+		t.Fatalf("load without previous key: %v", err)
+	}
+	if c.PreviousMasterKey != nil {
+		t.Fatalf("want nil PreviousMasterKey, got %d bytes", len(c.PreviousMasterKey))
+	}
+
+	// Env variable loads 32-byte previous key.
+	t.Setenv("CORRAL_MASTER_KEY_PREVIOUS", k2)
+	c, err = Load()
+	if err != nil {
+		t.Fatalf("load with previous env: %v", err)
+	}
+	if len(c.PreviousMasterKey) != 32 || c.PreviousMasterKey[0] != 1 {
+		t.Fatalf("unexpected PreviousMasterKey: %v", c.PreviousMasterKey)
+	}
+
+	// File wins over env (symmetric with CORRAL_MASTER_KEY_FILE).
+	f := t.TempDir() + "/prev.key"
+	if err := os.WriteFile(f, []byte(k3+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CORRAL_MASTER_KEY_PREVIOUS_FILE", f)
+	c, err = Load()
+	if err != nil {
+		t.Fatalf("load with previous file: %v", err)
+	}
+	if len(c.PreviousMasterKey) != 32 || c.PreviousMasterKey[0] != 2 {
+		t.Fatalf("expected file key to win, got byte 0 = %d", c.PreviousMasterKey[0])
+	}
+
+	// Empty previous key file is rejected cleanly without leaking anything.
+	emptyFile := t.TempDir() + "/empty.key"
+	if err := os.WriteFile(emptyFile, []byte("  \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CORRAL_MASTER_KEY_PREVIOUS_FILE", emptyFile)
+	if _, err := Load(); err == nil {
+		t.Fatal("expected error for empty CORRAL_MASTER_KEY_PREVIOUS_FILE")
+	}
+
+	// Invalid previous key env is rejected and error never echoes the raw value.
+	badSecret := "not-valid-base64-secret-value-xyz"
+	t.Setenv("CORRAL_MASTER_KEY_PREVIOUS_FILE", "")
+	t.Setenv("CORRAL_MASTER_KEY_PREVIOUS", badSecret)
+	if _, err := Load(); err == nil || strings.Contains(err.Error(), badSecret) {
+		t.Fatalf("bad previous key: err=%v", err)
+	}
+
+	// Missing current master key still refuses to start even if previous is set.
+	t.Setenv("CORRAL_MASTER_KEY", "")
+	t.Setenv("CORRAL_MASTER_KEY_PREVIOUS", k2)
+	if _, err := Load(); err == nil {
+		t.Fatal("missing CORRAL_MASTER_KEY must still fail even when previous key is set")
+	}
+
+	// LoadRekey works without CORRAL_PUBLIC_URL.
+	t.Setenv("CORRAL_PUBLIC_URL", "")
+	t.Setenv("CORRAL_MASTER_KEY", k1)
+	t.Setenv("CORRAL_MASTER_KEY_PREVIOUS", k2)
+	rc, err := LoadRekey()
+	if err != nil {
+		t.Fatalf("LoadRekey without PUBLIC_URL: %v", err)
+	}
+	if len(rc.MasterKey) != 32 || len(rc.PreviousMasterKey) != 32 {
+		t.Fatalf("LoadRekey keys missing: %+v", rc)
 	}
 }

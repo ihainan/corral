@@ -82,8 +82,13 @@ type runningServer struct {
 
 func startHelperServer(t *testing.T, dataDir, listenAddr, masterKey string) (*runningServer, error) {
 	t.Helper()
+	return runHelperWithEnv(t, cleanServerEnv(dataDir, listenAddr, masterKey))
+}
+
+func runHelperWithEnv(t *testing.T, env []string) (*runningServer, error) {
+	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperCorralServer$")
-	cmd.Env = cleanServerEnv(dataDir, listenAddr, masterKey)
+	cmd.Env = env
 
 	pr, pw := io.Pipe()
 	var buf bytes.Buffer

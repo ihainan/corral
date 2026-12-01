@@ -320,6 +320,7 @@ var settingRules = map[string]func(json.RawMessage) bool{
 	"keysFirst":    oneOf("terminal", "corral"),
 	"confirmLeave": isBool,
 	"corraldHints": isBool,
+	"installHints": oneOf("ask", "never"),
 }
 
 // validSetting is true for a known setting with a valid value. null is no

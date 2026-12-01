@@ -55,7 +55,8 @@ import { useComposerFit } from '../terminal/autosize'
 import { useSession, VERSION_EVENT } from '../app'
 import { Rail, StatusBar, StatusItem, useWorkbench } from '../workbench'
 import { CorraldStatusBarItem } from '../components/CorraldStatusBarItem'
-import { applySessionFallbackMeta, createSessionInfoGuard, dismissPlainHintHost, isSessionFallbackMeta, PLAIN_HINT_EVENT, shouldShowPlainHint, type SessionInfoGuard } from '../terminal/accessHint'
+import { AccessTierBadge } from '../components/AccessTierBadge'
+import { applySessionFallbackMeta, createSessionInfoGuard, dismissPlainHintHost, HERDR_INSTALL_CMD, isSessionFallbackMeta, PLAIN_HINT_EVENT, sessionExperienceLevel, shouldShowPlainHint, tmuxInstallCommand, type SessionInfoGuard } from '../terminal/accessHint'
 import { geminiPath, shellPath } from '../terminal/paths'
 import { agentWho, BellFilter, ChimeCounter, chime, oscNotice } from '../terminal/chime'
 import { keyboardIsUp } from '../keyboard'
@@ -2801,6 +2802,22 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   const [plainHintRev, setPlainHintRev] = useState(0)
   const [plainInstallOpen, setPlainInstallOpen] = useState(false)
   const [plainCopied, setPlainCopied] = useState<'herdr' | 'tmux' | null>(null)
+  const [hostMeta, setHostMeta] = useState<Host | null>(null)
+  useEffect(() => {
+    if (watch || !info?.host_id) {
+      setHostMeta(null)
+      return
+    }
+    let alive = true
+    api<Host>('GET', '/api/hosts/' + info.host_id)
+      .then((h) => {
+        if (alive) setHostMeta(h)
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [watch, info?.host_id])
   useEffect(() => {
     const sync = () => setPlainHintRev((n) => n + 1)
     window.addEventListener(PLAIN_HINT_EVENT, sync)
@@ -2810,7 +2827,29 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       window.removeEventListener('storage', sync)
     }
   }, [])
-  const showPlainHint = useMemo(() => shouldShowPlainHint(info, { watch, ended }), [info, watch, ended, plainHintRev])
+  const showPlainHint = useMemo(
+    () =>
+      shouldShowPlainHint(info, {
+        watch,
+        ended,
+        globalMode: prefs.installHints,
+        hostMuted: hostMeta?.install_hints_muted,
+      }),
+    [info, watch, ended, prefs.installHints, hostMeta?.install_hints_muted, plainHintRev],
+  )
+  const sessionTier = useMemo(
+    () =>
+      info
+        ? sessionExperienceLevel({
+            persistence: info.persistence,
+            auth: hostMeta?.auth,
+            credential_unreadable: hostMeta?.credential_unreadable,
+            corrald_running: hostMeta?.corrald_running,
+          })
+        : '',
+    [info, hostMeta],
+  )
+  const plainTmuxCmd = tmuxInstallCommand(hostMeta?.capabilities?.os)
   const copyPlainInstallCmd = async (which: 'herdr' | 'tmux', cmd: string) => {
     if (await copyToClipboard(cmd)) {
       setPlainCopied(which)
@@ -2935,6 +2974,24 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
             )}
           />
         )}
+        {!ended && !watch && info && (
+          <AccessTierBadge
+            ctx={{
+              hostId: info.host_id,
+              hostName: info.host_name,
+              level: sessionTier,
+              auth: hostMeta?.auth,
+              credentialUnreadable: hostMeta?.credential_unreadable,
+              tmux: info.persistence === 'tmux' ? 'installed' : hostMeta?.capabilities?.tmux,
+              herdr: info.persistence === 'herdr' ? 'installed' : hostMeta?.capabilities?.herdr,
+              os: hostMeta?.capabilities?.os,
+              corraldRunning: hostMeta?.corrald_running,
+              isPlainSession: info.persistence === 'none',
+              installHintsMuted: hostMeta?.install_hints_muted,
+            }}
+            onMuted={() => setHostMeta((h) => (h ? { ...h, install_hints_muted: true } : h))}
+          />
+        )}
         {!ended && !watch && (
           <button className="icon-btn" aria-pressed={composer} onClick={toggleComposer} aria-label={t('term.composer')} title={t('term.composer') + (isTouch ? '' : isMac ? ' (⇧⌘↩)' : ' (Ctrl+Shift+Enter)')}>
             <SquarePen size={19} />
@@ -2982,6 +3039,8 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
                 onClick={() => {
                   setPlainInstallOpen(false)
                   dismissPlainHintHost(info.host_id)
+                  setHostMeta((h) => (h ? { ...h, install_hints_muted: true } : h))
+                  void api('PUT', '/api/hosts/' + info.host_id + '/install-hints', { muted: true }).catch(() => {})
                 }}
               >
                 <X size={16} aria-hidden="true" />
@@ -2995,13 +3054,13 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
                 <div className="term-plain-hint-cmd">
                   <span className="term-plain-hint-cmd-label">{t('term.plainHint.herdrLabel')}</span>
                   <div className="term-plain-hint-cmd-box">
-                    <code>curl -fsSL https://herdr.dev/install.sh | sh</code>
+                    <code>{HERDR_INSTALL_CMD}</code>
                     <button
                       type="button"
                       className="term-plain-hint-copy"
                       aria-label={plainCopied === 'herdr' ? t('common.copied') : t('common.copy')}
                       title={plainCopied === 'herdr' ? t('common.copied') : t('common.copy')}
-                      onClick={() => void copyPlainInstallCmd('herdr', 'curl -fsSL https://herdr.dev/install.sh | sh')}
+                      onClick={() => void copyPlainInstallCmd('herdr', HERDR_INSTALL_CMD)}
                     >
                       {plainCopied === 'herdr' ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
                     </button>
@@ -3010,13 +3069,13 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
                 <div className="term-plain-hint-cmd">
                   <span className="term-plain-hint-cmd-label">{t('term.plainHint.tmuxLabel')}</span>
                   <div className="term-plain-hint-cmd-box">
-                    <code>sudo apt install tmux</code>
+                    <code>{plainTmuxCmd}</code>
                     <button
                       type="button"
                       className="term-plain-hint-copy"
                       aria-label={plainCopied === 'tmux' ? t('common.copied') : t('common.copy')}
                       title={plainCopied === 'tmux' ? t('common.copied') : t('common.copy')}
-                      onClick={() => void copyPlainInstallCmd('tmux', 'sudo apt install tmux')}
+                      onClick={() => void copyPlainInstallCmd('tmux', plainTmuxCmd)}
                     >
                       {plainCopied === 'tmux' ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
                     </button>

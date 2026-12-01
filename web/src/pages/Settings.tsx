@@ -595,6 +595,20 @@ function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; in
                     })
                   }}
                 />
+                <Setting label={t('settings.installHints')} hint={t('settings.installHintsHint')}>
+                  <div className="seg" role="group" aria-label={t('settings.installHints')}>
+                    {(['ask', 'never'] as const).map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        aria-pressed={prefs.installHints === m}
+                        onClick={() => void setPrefsNow({ installHints: m })}
+                      >
+                        {t(m === 'ask' ? 'settings.installHints.ask' : 'settings.installHints.never')}
+                      </button>
+                    ))}
+                  </div>
+                </Setting>
               </div>
             </section>
             <section className="section">
@@ -948,6 +962,20 @@ export function SettingsPage() {
               })
             }}
           />
+          <Setting label={t('settings.installHints')} hint={t('settings.installHintsHint')}>
+            <div className="seg" role="group" aria-label={t('settings.installHints')}>
+              {(['ask', 'never'] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  aria-pressed={prefs.installHints === m}
+                  onClick={() => void setPrefsNow({ installHints: m })}
+                >
+                  {t(m === 'ask' ? 'settings.installHints.ask' : 'settings.installHints.never')}
+                </button>
+              ))}
+            </div>
+          </Setting>
           {/* Phones have no sidebar: sign-out is the account's last row. (Not
               in red: signing out loses nothing — ux1101 PG-56.) */}
           <button className="setting setting-link phone-only" onClick={() => signOut(setMe, toast)}>

@@ -68,11 +68,76 @@ func (s *Server) openCredential(ctx context.Context, ownerID, id int64) (*store.
 	if err != nil {
 		return nil, nil, err
 	}
+	defer clear(plain)
 	var sec secret
 	if err := json.Unmarshal(plain, &sec); err != nil {
 		return nil, nil, err
 	}
 	return c, &sec, nil
+}
+
+// credentialUnreadable reports whether c cannot be decrypted under the active
+// or previous master key.
+func (s *Server) credentialUnreadable(c *store.Credential) bool {
+	if c == nil || s.vault == nil {
+		return false
+	}
+	return !s.vault.CanOpen(vaultSealed(c), credAAD(c.OwnerID, c.ID))
+}
+
+// enrichHosts sets computed API fields on each host: CredentialUnreadable,
+// CorraldRunning, and ExperienceLevel.
+func (s *Server) enrichHosts(ctx context.Context, ownerID int64, hosts ...*store.Host) {
+	if len(hosts) == 0 {
+		return
+	}
+	s.markHostCredentialState(ctx, ownerID, hosts...)
+	runningCorrald, _ := s.store.ListCorraldRunningHostIDs(ctx, ownerID)
+	for _, h := range hosts {
+		if h == nil {
+			continue
+		}
+		h.CorraldRunning = runningCorrald[h.ID]
+		h.ExperienceLevel = HostExperienceLevel(h.Auth, h.CredentialUnreadable, h.Capabilities, h.CorraldRunning)
+	}
+}
+
+// markHostCredentialState sets CredentialUnreadable on each host in hosts by
+// checking its saved credential against the vault once per credential.
+func (s *Server) markHostCredentialState(ctx context.Context, ownerID int64, hosts ...*store.Host) {
+	if s.vault == nil || len(hosts) == 0 {
+		return
+	}
+	need := false
+	for _, h := range hosts {
+		if h != nil && h.Auth != store.AuthAsk && h.CredentialID != nil {
+			need = true
+			break
+		}
+	}
+	if !need {
+		return
+	}
+	if len(hosts) == 1 {
+		h := hosts[0]
+		if c, err := s.store.Credential(ctx, ownerID, *h.CredentialID); err == nil {
+			h.CredentialUnreadable = s.credentialUnreadable(c)
+		}
+		return
+	}
+	creds, err := s.store.ListCredentials(ctx, ownerID)
+	if err != nil {
+		return
+	}
+	unreadable := make(map[int64]bool, len(creds))
+	for _, c := range creds {
+		unreadable[c.ID] = s.credentialUnreadable(c)
+	}
+	for _, h := range hosts {
+		if h != nil && h.Auth != store.AuthAsk && h.CredentialID != nil {
+			h.CredentialUnreadable = unreadable[*h.CredentialID]
+		}
+	}
 }
 
 // Hosts --------------------------------------------------------------------
@@ -226,11 +291,13 @@ func writeFieldError(w http.ResponseWriter, err error) bool {
 }
 
 func (s *Server) apiListHosts(w http.ResponseWriter, r *http.Request) {
-	hosts, err := s.store.ListHosts(r.Context(), currentUser(r).ID)
+	uid := currentUser(r).ID
+	hosts, err := s.store.ListHosts(r.Context(), uid)
 	if err != nil {
 		s.internalError(w, r, err)
 		return
 	}
+	s.enrichHosts(r.Context(), uid, hosts...)
 	writeJSON(w, http.StatusOK, hosts)
 }
 
@@ -239,6 +306,7 @@ func (s *Server) apiGetHost(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	s.enrichHosts(r.Context(), h.OwnerID, h)
 	shared, _ := s.store.HasSharedHostAccount(r.Context(), h.OwnerID, h.ID)
 	writeJSON(w, http.StatusOK, struct {
 		*store.Host
@@ -247,6 +315,31 @@ func (s *Server) apiGetHost(w http.ResponseWriter, r *http.Request) {
 		Host:          h,
 		SharedAccount: shared,
 	})
+}
+
+// PUT /api/hosts/{id}/install-hints toggles per-host install suggestions without
+// bumping host version or connection version.
+func (s *Server) apiSetHostInstallHints(w http.ResponseWriter, r *http.Request) {
+	h, ok := s.ownedHost(w, r)
+	if !ok {
+		return
+	}
+	var b struct {
+		Muted bool `json:"muted"`
+	}
+	if err := readJSON(r, &b); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if err := s.store.SetHostInstallHintsMuted(r.Context(), h.OwnerID, h.ID, b.Muted); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "no such host")
+			return
+		}
+		s.internalError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"install_hints_muted": b.Muted})
 }
 
 func (s *Server) ownedHost(w http.ResponseWriter, r *http.Request) (*store.Host, bool) {
@@ -305,6 +398,7 @@ func (s *Server) apiCreateHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "host.create", hostTarget(created), nil)
+	s.enrichHosts(r.Context(), u.ID, created)
 	writeJSON(w, http.StatusCreated, created)
 }
 
@@ -430,6 +524,7 @@ func (s *Server) updateHost(w http.ResponseWriter, r *http.Request, b *hostBody)
 		_ = s.store.ForgetHostKey(bg, u.ID, h.ID) // a different machine is verified afresh
 	}
 	if endpointChanged || usernameChanged {
+		_ = s.store.ClearHostCapabilities(bg, u.ID, h.ID)
 		_ = s.store.MarkCorraldRebind(bg, h.ID)
 		if s.corrald != nil {
 			s.corrald.DetachHost(h.ID)
@@ -446,6 +541,7 @@ func (s *Server) updateHost(w http.ResponseWriter, r *http.Request, b *hostBody)
 	}
 	s.audit(r, "host.update", hostTarget(h), map[string]any{"endpoint_changed": endpointChanged, "connection_changed": connChanged})
 	updated, _ := s.store.Host(bg, u.ID, h.ID)
+	s.enrichHosts(bg, u.ID, updated)
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -622,6 +718,7 @@ type credentialView struct {
 	PublicKey   string `json:"public_key"`
 	Fingerprint string `json:"fingerprint"` // as ssh-keygen -l shows it: SHA256:…
 	CreatedAt   int64  `json:"created_at"`
+	Unreadable  bool   `json:"unreadable,omitempty"`
 }
 
 // keyFingerprint is an authorized_keys line's SHA256 fingerprint, "" for one not parsed.
@@ -643,7 +740,15 @@ func (s *Server) apiListCredentials(w http.ResponseWriter, r *http.Request) {
 	out := []credentialView{}
 	for _, c := range creds {
 		if c.Kind == store.CredPrivateKey {
-			out = append(out, credentialView{ID: c.ID, Name: c.Name, Kind: c.Kind, PublicKey: c.PublicKey, Fingerprint: keyFingerprint(c.PublicKey), CreatedAt: c.CreatedAt})
+			out = append(out, credentialView{
+				ID:          c.ID,
+				Name:        c.Name,
+				Kind:        c.Kind,
+				PublicKey:   c.PublicKey,
+				Fingerprint: keyFingerprint(c.PublicKey),
+				CreatedAt:   c.CreatedAt,
+				Unreadable:  s.credentialUnreadable(c),
+			})
 		}
 	}
 	writeJSON(w, http.StatusOK, out)

@@ -52,6 +52,7 @@ export interface Prefs {
   keysFirst: 'terminal' | 'corral'
   confirmLeave: boolean // confirm before closing/refreshing with open terminals or unsent drafts
   corraldHints: boolean // show a one-time contextual helper daemon hint when a host hits a solvable SSH issue
+  installHints: 'ask' | 'never' // whether to show herdr/tmux install suggestions when missing
 }
 
 // A key of one's own: what it is called on the key bar, and what it sends
@@ -65,7 +66,7 @@ export const maxPinned = 20 // (as the server's maxPinned)
 
 // Phones get a slightly smaller default so common output fits without wrapping.
 const phone = window.matchMedia('(pointer: coarse) and (max-width: 599px)').matches
-const defaults: Prefs = { theme: 'system', termTheme: 'corral-dark', termThemeDark: 'corral-dark', termThemeLight: 'corral-light', fontSize: phone ? 13 : 14, keybar: true, optionIsMeta: true, webgl: false, remoteClipboard: true, tapKeyboard: false, composerEnter: 'send', customKeys: [], keyLayout: null, pinnedAgents: [], sidebarGroup: 'status', sidebarSort: 'recent', pinFixedOrder: false, sidebarNestChildren: true, chime: 'all', chimeTone: 'bell', chimeBells: true, notifyNeeds: true, notifyFailed: true, notifyDone: true, notifyDoneSound: false, notifySubagents: 'needs', notifySubagentDelay: 30, notifyBells: true, webhook: '', keysFirst: 'terminal', confirmLeave: true, corraldHints: true }
+const defaults: Prefs = { theme: 'system', termTheme: 'corral-dark', termThemeDark: 'corral-dark', termThemeLight: 'corral-light', fontSize: phone ? 13 : 14, keybar: true, optionIsMeta: true, webgl: false, remoteClipboard: true, tapKeyboard: false, composerEnter: 'send', customKeys: [], keyLayout: null, pinnedAgents: [], sidebarGroup: 'status', sidebarSort: 'recent', pinFixedOrder: false, sidebarNestChildren: true, chime: 'all', chimeTone: 'bell', chimeBells: true, notifyNeeds: true, notifyFailed: true, notifyDone: true, notifyDoneSound: false, notifySubagents: 'needs', notifySubagentDelay: 30, notifyBells: true, webhook: '', keysFirst: 'terminal', confirmLeave: true, corraldHints: true, installHints: 'ask' }
 
 // The local copy is kept per account (several people may share a device);
 // until the account is known the last one used here paints the first frame.
@@ -363,6 +364,7 @@ function sanitize(raw: unknown): Partial<Prefs> {
   if (Number.isInteger(o.fontSize) && (o.fontSize as number) >= 9 && (o.fontSize as number) <= 28) out.fontSize = o.fontSize as number
   if (o.composerEnter === 'send' || o.composerEnter === 'newline') out.composerEnter = o.composerEnter
   if (o.keysFirst === 'terminal' || o.keysFirst === 'corral') out.keysFirst = o.keysFirst
+  if (o.installHints === 'ask' || o.installHints === 'never') out.installHints = o.installHints
   if (o.chime === 'off' || o.chime === 'done' || o.chime === 'all') out.chime = o.chime
   if (o.chimeTone === 'bell' || o.chimeTone === 'soft' || o.chimeTone === 'ping') out.chimeTone = o.chimeTone
   if (o.notifySubagents === 'needs' || o.notifySubagents === 'all' || o.notifySubagents === 'off') out.notifySubagents = o.notifySubagents

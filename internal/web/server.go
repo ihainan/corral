@@ -289,6 +289,7 @@ func (s *Server) registerRoutes() {
 	s.handle("PUT /api/hosts/{id}", SignedIn, s.apiUpdateHost)
 	s.handle("DELETE /api/hosts/{id}", SignedIn, s.apiDeleteHost)
 	s.handle("GET /api/hosts/{id}/hostkey", SignedIn, s.apiGetHostKey)
+	s.handle("PUT /api/hosts/{id}/install-hints", SignedIn, s.apiSetHostInstallHints)
 
 	s.handle("GET /api/credentials", SignedIn, s.apiListCredentials)
 	s.handle("POST /api/credentials", SignedIn, s.apiCreateCredential)

@@ -508,6 +508,7 @@ func TestRemoteExecCallSitesAreReviewed(t *testing.T) {
 		"corrald/agent/tmux_exec.go: if err := cmd.Run(); err != nil {":                                    true, // single allowlisted host tmux executor: runs tmux directly (never sh) from fixed paths with args passed individually and strictly validated against read-only display-message subcommand
 		"corrald/gw/dist.go: return cmd.Output()":                                                          true, // gateway startup: executes bundled local corrald binary with fixed subcommand ("version" or "manifest") to read metadata
 		"web/corrald_agent.go: return sshx.Output(ctx, sess.Client(), convoTailsCommand(logs), maxBytes)":  true, // fixed read-only tail script fallback when corrald convo.tails is unavailable; quoted paths of discovered agent logs
+		"web/host_caps.go: out, err := sshx.Exec(pctx, c, hostCapsCommand(nonce), 16<<10, sshx.ExecOptions{": true, // fixed read-only POSIX script probing uname -s/-m, tmux -V, and herdr --version over an existing test-connection SSH client; only argument is a gateway-generated hex nonce, shell-quoted
 		"corrald/gw/exec.go: res, err := sshx.Exec(ctx, c, cmd, limit, opt)":                               true, // corrald gateway installer/lifecycle: single exec helper running only fixed scripts from corrald/gw/commands.go with sshx.QuoteShell arguments
 	}
 	re := regexp.MustCompile(`\.(Start|Run|Output|CombinedOutput|Exec|StartProcess)\(|SendRequest\("exec"`)

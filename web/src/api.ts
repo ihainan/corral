@@ -39,6 +39,20 @@ export interface Bootstrap {
   local_login?: 'all' | 'admins' | 'off' // who may sign in with a password
 }
 
+export type CapState = 'installed' | 'missing' | 'unknown'
+export type ExperienceLevel = 'full' | 'standard' | 'basic' | ''
+
+export interface HostCapabilities {
+  tmux: CapState
+  tmux_version?: string
+  herdr: CapState
+  herdr_version?: string
+  os?: string
+  arch?: string
+  machine?: string
+  checked_at?: number
+}
+
 export interface Host {
   id: number
   name: string
@@ -56,6 +70,11 @@ export interface Host {
   last_connected_at: number
   version: number // changes with every saved edit; sent back with an edit
   shared_account?: boolean // true when another Corral user binds the same host account
+  capabilities?: HostCapabilities
+  install_hints_muted?: boolean
+  credential_unreadable?: boolean
+  corrald_running?: boolean
+  experience_level?: ExperienceLevel
 }
 
 export interface KeyCred {
@@ -65,6 +84,7 @@ export interface KeyCred {
   public_key: string
   fingerprint: string // SHA256:…, as ssh-keygen -l shows it ('' for one not parsed)
   created_at: number
+  unreadable?: boolean
 }
 
 export interface SessionMetaNotice {
@@ -116,6 +136,8 @@ export interface HostChoices {
     herdr: boolean
     herdr_sessions: { name: string; display_name?: string; default: boolean; running: boolean }[]
     unknown?: boolean
+    corrald_running?: boolean
+    experience_level?: ExperienceLevel
   }
   running: { id: string; kind: 'shell' | 'tmux' | 'herdr'; name: string; display_name?: string; title: string; created_at: number }[]
   pending: string

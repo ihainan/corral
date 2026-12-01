@@ -1,0 +1,292 @@
+package web
+
+import (
+	"context"
+	"regexp"
+	"strings"
+	"time"
+	"unicode"
+
+	"golang.org/x/crypto/ssh"
+
+	"github.com/ihainan/corral/internal/sshx"
+	"github.com/ihainan/corral/internal/store"
+)
+
+// Experience levels (shared semantics with web/src/terminal/accessHint.ts).
+const (
+	LevelFull     = "full"     // herdr + saved credential + helper daemon running
+	LevelStandard = "standard" // tmux (or herdr without helper daemon) + saved credential
+	LevelBasic    = "basic"    // plain shell or ask-password authentication
+	LevelUnknown  = ""         // saved credential, capabilities not yet checked
+)
+
+// hostCapsScript inspects remote OS, architecture, tmux, and herdr in a single
+// POSIX sh command with a per-run hex nonce ($1) prefix so login banners or
+// profile output cannot confuse parsing. Contains no single quotes or
+// backslashes so it runs identically under sh, bash, zsh, dash, and fish.
+const hostCapsScript = `N=$1
+PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+say() { echo; echo "$N $1=$2"; }
+os=$(uname -s 2>/dev/null)
+[ -n "$os" ] && say os "$os"
+mach=$(uname -m 2>/dev/null)
+[ -n "$mach" ] && say machine "$mach"
+if command -v tmux >/dev/null 2>&1; then
+  say tmux installed
+  tv=$(tmux -V 2>/dev/null | head -n 1)
+  [ -n "$tv" ] && say tmux_ver "$tv"
+else
+  say tmux missing
+fi
+if command -v herdr >/dev/null 2>&1; then
+  say herdr installed
+  hv=$(herdr --version 2>/dev/null | head -n 1)
+  [ -n "$hv" ] || hv=$(herdr version 2>/dev/null | head -n 1)
+  [ -n "$hv" ] && say herdr_ver "$hv"
+else
+  say herdr missing
+fi
+`
+
+// hostCapsCommand returns the exact remote command executed during a host
+// capability check.
+func hostCapsCommand(nonce string) string {
+	return "sh -c " + sshx.QuoteShell(hostCapsScript) + " corral " + sshx.QuoteShell(nonce)
+}
+
+// probeHostCapabilities checks tmux/herdr presence & versions and OS/arch over
+// an existing authenticated SSH client, without opening any extra long-lived
+// connection. On timeout or error, unreadable items stay CapUnknown / "".
+func probeHostCapabilities(ctx context.Context, c *ssh.Client, checkedAt int64) *store.HostCapabilities {
+	if checkedAt == 0 {
+		checkedAt = time.Now().Unix()
+	}
+	nonce := installNonce()
+	pctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	out, err := sshx.Exec(pctx, c, hostCapsCommand(nonce), 16<<10, sshx.ExecOptions{
+		Interactive: true,
+		AwaitSlot:   2 * time.Second,
+	})
+	if err != nil && len(out.Out) == 0 {
+		return &store.HostCapabilities{
+			Tmux:      store.CapUnknown,
+			Herdr:     store.CapUnknown,
+			CheckedAt: checkedAt,
+		}
+	}
+	return parseHostCapabilities(string(out.Out), nonce, checkedAt)
+}
+
+var (
+	tmuxVerRE  = regexp.MustCompile(`(?i)\btmux\s+([^\s]+)`)
+	herdrVerRE = regexp.MustCompile(`(?i)\bv?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?)\b`)
+)
+
+func cleanField(s string, maxLen int) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+		if b.Len() >= maxLen {
+			break
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// parseTmuxVersion extracts the version token from `tmux -V` output
+// (e.g. "tmux 3.4", "tmux 3.3a", "tmux next-3.5"). Returns "" if unreadable.
+func parseTmuxVersion(raw string) string {
+	s := cleanField(raw, 64)
+	if s == "" {
+		return ""
+	}
+	if m := tmuxVerRE.FindStringSubmatch(s); len(m) == 2 {
+		v := m[1]
+		// Must contain at least one digit so error text like "tmux usage:" is rejected.
+		if strings.ContainsAny(v, "0123456789") {
+			return v
+		}
+		return ""
+	}
+	if m := herdrVerRE.FindStringSubmatch(s); len(m) == 2 {
+		return m[1]
+	}
+	return ""
+}
+
+// parseHerdrVersion extracts a semver-like version token from `herdr --version`
+// or `herdr version` output (e.g. "herdr 0.9.5", "herdr v0.10.2 (abc)").
+// Returns "" if unreadable.
+func parseHerdrVersion(raw string) string {
+	s := cleanField(raw, 64)
+	if s == "" {
+		return ""
+	}
+	if m := herdrVerRE.FindStringSubmatch(s); len(m) == 2 {
+		return m[1]
+	}
+	return ""
+}
+
+// normalizeArch maps `uname -m` machine strings to canonical architecture names.
+// Unknown but valid non-empty strings are lowercased and preserved; empty stays "".
+func normalizeArch(machine string) string {
+	m := strings.ToLower(cleanField(machine, 32))
+	switch m {
+	case "":
+		return ""
+	case "x86_64", "amd64", "x64":
+		return "amd64"
+	case "aarch64", "arm64", "arm64e":
+		return "arm64"
+	case "i386", "i486", "i586", "i686", "x86":
+		return "386"
+	case "armv7l", "armv7", "armv6l", "armhf", "arm":
+		return "arm"
+	case "riscv64":
+		return "riscv64"
+	case "ppc64le":
+		return "ppc64le"
+	case "s390x":
+		return "s390x"
+	default:
+		return m
+	}
+}
+
+func parseCapState(raw string) string {
+	switch strings.TrimSpace(raw) {
+	case store.CapInstalled:
+		return store.CapInstalled
+	case store.CapMissing:
+		return store.CapMissing
+	default:
+		return store.CapUnknown
+	}
+}
+
+// parseHostCapabilities parses nonce-tagged key=value lines emitted by
+// hostCapsScript. Any missing or unrecognized item stays CapUnknown / "".
+func parseHostCapabilities(out, nonce string, checkedAt int64) *store.HostCapabilities {
+	kv := map[string]string{}
+	prefix := nonce + " "
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimRight(line, "\r")
+		rest, ok := strings.CutPrefix(line, prefix)
+		if !ok {
+			continue
+		}
+		k, v, hasEq := strings.Cut(rest, "=")
+		if !hasEq {
+			continue
+		}
+		kv[k] = v
+	}
+	caps := &store.HostCapabilities{
+		Tmux:      parseCapState(kv["tmux"]),
+		Herdr:     parseCapState(kv["herdr"]),
+		OS:        cleanField(kv["os"], 32),
+		Machine:   cleanField(kv["machine"], 32),
+		CheckedAt: checkedAt,
+	}
+	caps.Arch = normalizeArch(caps.Machine)
+	if caps.Tmux == store.CapInstalled {
+		caps.TmuxVersion = parseTmuxVersion(kv["tmux_ver"])
+	}
+	if caps.Herdr == store.CapInstalled {
+		caps.HerdrVersion = parseHerdrVersion(kv["herdr_ver"])
+	}
+	return caps
+}
+
+// HostExperienceLevel computes the highest experience tier a host can reach
+// given its auth mode, credential readability, cached/live capabilities, and
+// whether the helper daemon (corrald) is currently running.
+//
+// Rules:
+//   - Ask-password (or unreadable saved credential) -> LevelBasic (even with herdr + corrald).
+//   - Saved credential + herdr installed + corrald running -> LevelFull.
+//   - Saved credential + (tmux installed OR herdr installed) -> LevelStandard.
+//   - Saved credential + both tmux and herdr confirmed missing -> LevelBasic.
+//   - Saved credential + capabilities unknown/unchecked -> LevelUnknown ("").
+func HostExperienceLevel(auth string, credUnreadable bool, caps *store.HostCapabilities, corraldRunning bool) string {
+	if auth == store.AuthAsk || credUnreadable {
+		return LevelBasic
+	}
+	if caps == nil {
+		return LevelUnknown
+	}
+	if caps.Herdr == store.CapInstalled && corraldRunning {
+		return LevelFull
+	}
+	if caps.Herdr == store.CapInstalled || caps.Tmux == store.CapInstalled {
+		return LevelStandard
+	}
+	if caps.Tmux == store.CapMissing && caps.Herdr == store.CapMissing {
+		return LevelBasic
+	}
+	return LevelUnknown
+}
+
+// SessionExperienceLevel computes the active experience tier of an opened
+// terminal session from how it was actually opened plus the host's credential
+// and helper daemon state.
+func SessionExperienceLevel(persistence, auth string, credUnreadable, corraldRunning bool) string {
+	if auth == store.AuthAsk || credUnreadable || persistence == store.PersistNone || persistence == "" {
+		return LevelBasic
+	}
+	if persistence == store.PersistHerdr && corraldRunning {
+		return LevelFull
+	}
+	if persistence == store.PersistTmux || persistence == store.PersistHerdr {
+		return LevelStandard
+	}
+	return LevelBasic
+}
+
+// mergeChoicesIntoCapabilities updates a host's cached capabilities with live
+// tmux/herdr probe results from OpenPicker (`probeHost`), preserving OS, arch,
+// and previously read versions when the tool is still installed.
+func mergeChoicesIntoCapabilities(existing *store.HostCapabilities, hc hostChoices, checkedAt int64) *store.HostCapabilities {
+	next := store.HostCapabilities{
+		Tmux:      store.CapUnknown,
+		Herdr:     store.CapUnknown,
+		CheckedAt: checkedAt,
+	}
+	if existing != nil {
+		next = *existing
+		next.CheckedAt = checkedAt
+	}
+	if hc.Unknown {
+		// Partial probe failure: update anything affirmatively detected, keep rest as-is/unknown.
+		if hc.Tmux {
+			next.Tmux = store.CapInstalled
+		}
+		if hc.Herdr {
+			next.Herdr = store.CapInstalled
+		}
+		return &next
+	}
+	if hc.Tmux {
+		next.Tmux = store.CapInstalled
+	} else {
+		next.Tmux = store.CapMissing
+		next.TmuxVersion = ""
+	}
+	if hc.Herdr {
+		next.Herdr = store.CapInstalled
+	} else {
+		next.Herdr = store.CapMissing
+		next.HerdrVersion = ""
+	}
+	return &next
+}

@@ -147,6 +147,9 @@ type hostChoices struct {
 	// The host could not be asked (it took too long, or failed): a new tmux
 	// session and a plain shell are offered.
 	Unknown bool `json:"unknown,omitempty"`
+	// Experience level summary computed from this probe, host auth, and corrald state.
+	CorraldRunning  bool   `json:"corrald_running,omitempty"`
+	ExperienceLevel string `json:"experience_level,omitempty"`
 }
 
 const probeTimeout = 6 * time.Second

@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Check, ChevronDown, CircleStop, Code2, MoreHorizontal, Pencil, Plus, Search, Server, SquareTerminal, Trash2, X, Eye } from 'lucide-react'
+import { Check, ChevronDown, CircleStop, Code2, MoreHorizontal, Pencil, Plus, Search, Server, SquareTerminal, Trash2, TriangleAlert, X, Eye } from 'lucide-react'
 import { api, authGen, type Host, type SessionInfo, type SharedSession } from '../api'
 import { relTime, t } from '../i18n'
 import { navigate } from '../router'
 import { Confirm, EmptyState, LoadError, Menu } from '../components/ui'
 import { AppLink } from '../components/AppLink'
+import { AccessTierBadge, type AccessTierContext } from '../components/AccessTierBadge'
 import { DeleteHostAlert } from '../components/CorraldDialogs'
+import { hostExperienceLevel } from '../terminal/accessHint'
 import { useConnect } from '../connect'
 import { useFlip } from '../flip'
 import { useSession } from '../app'
@@ -196,6 +198,18 @@ export function HostsPage() {
     { label: t('host.delete'), icon: <Trash2 size={16} />, danger: true, separator: true, onSelect: () => deleteHost(h) },
   ]
   const hostAddr = (h: Host) => `${h.username}@${h.address}${h.port !== 22 ? ':' + h.port : ''}${h.jump_host_id ? ' · ' + t('host.via', { name: hosts?.find((x) => x.id === h.jump_host_id)?.name ?? '?' }) : ''}`
+  const hostTierCtx = (h: Host): AccessTierContext => ({
+    hostId: h.id,
+    hostName: h.name,
+    level: hostExperienceLevel(h),
+    auth: h.auth,
+    credentialUnreadable: h.credential_unreadable,
+    tmux: h.capabilities?.tmux,
+    herdr: h.capabilities?.herdr,
+    os: h.capabilities?.os,
+    corraldRunning: h.corrald_running,
+    installHintsMuted: h.install_hints_muted,
+  })
   // Others' sessions this user may watch: under the running ones, not past
   // all the hosts (pages-1105 2.6) — and shown with no host of one's own too.
   const sharedSection = (
@@ -357,17 +371,25 @@ export function HostsPage() {
                     <td className="desk-col-name">
                       <span className="desk-name">
                         <HostMark name={h.name} hue={hues.get(h.id)} />
-                        <span className="desk-ellipsis">{h.name}</span>
+                        <span className="desk-name-wrap">
+                          <span className="desk-ellipsis">{h.name}</span>
+                          <AccessTierBadge ctx={hostTierCtx(h)} onMuted={load} />
+                        </span>
                       </span>
                     </td>
                     <td className="desk-col-addr desk-mono"><span className="desk-ellipsis">{hostAddr(h)}</span></td>
                     <td className="desk-col-state">
-                      {st && (
+                      {h.credential_unreadable ? (
+                        <AppLink className="host-cred-warn" href={`/hosts/${h.id}/edit`} onClick={(e) => e.stopPropagation()}>
+                          <TriangleAlert size={14} aria-hidden="true" />
+                          <span>{t('host.credentialUnreadable')}</span>
+                        </AppLink>
+                      ) : st ? (
                         <span className={'host-card-state ' + (st.wait ? 'is-wait' : 'is-run')}>
                           <span className={'dot ' + (st.wait ? 'warn' : 'ok')} aria-hidden="true" />
                           {st.text}
                         </span>
-                      )}
+                      ) : null}
                     </td>
                     <td className="desk-col-recent desk-dim">{busyHost === h.id ? t('hosts.connecting') : h.last_connected_at ? relTime(h.last_connected_at) : ''}</td>
                     <td className="desk-col-menu" onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
@@ -497,27 +519,51 @@ export function HostsPage() {
               const st = hostState(h.id)
               return (
                 <li key={h.id} className="host-card">
-                  <button className="host-card-main" onClick={() => connect(h)} disabled={busyHost === h.id} aria-label={`${t('hosts.connect')} ${h.name}`} aria-describedby={'hs-' + h.id}>
-                    <span className="host-card-top">
-                      <HostMark name={h.name} hue={hues.get(h.id)} />
-                      <span className="host-card-name">{h.name}</span>
-                    </span>
-                    <span className="host-card-addr" id={'hs-' + h.id}>
-                      {h.username}@{h.address}
-                      {h.port !== 22 ? ':' + h.port : ''}
-                      {h.jump_host_id ? ' · ' + t('host.via', { name: hosts?.find((x) => x.id === h.jump_host_id)?.name ?? '?' }) : ''}
-                    </span>
-                    <span className="host-card-foot">
-                      {st && (
-                        <span className={'host-card-state ' + (st.wait ? 'is-wait' : 'is-run')}>
-                          <span className={'dot ' + (st.wait ? 'warn' : 'ok')} aria-hidden="true" />
-                          {st.text}
-                        </span>
-                      )}
-                      {/* ("8 天前连接": which time it is — ux1101 PG-11.) */}
-                      <span className="host-card-when">{busyHost === h.id ? t('hosts.connecting') : h.last_connected_at ? t('hosts.lastConnected', { when: relTime(h.last_connected_at) }) : ''}</span>
-                    </span>
-                  </button>
+                  <div className="host-card-surface">
+                    <div className="host-card-top">
+                      <button
+                        type="button"
+                        className="host-card-title-btn"
+                        onClick={() => connect(h)}
+                        disabled={busyHost === h.id}
+                        aria-label={`${t('hosts.connect')} ${h.name}`}
+                        aria-describedby={'hs-' + h.id}
+                      >
+                        <HostMark name={h.name} hue={hues.get(h.id)} />
+                        <span className="host-card-name">{h.name}</span>
+                      </button>
+                      <AccessTierBadge ctx={hostTierCtx(h)} onMuted={load} />
+                    </div>
+                    <button
+                      type="button"
+                      className="host-card-body-btn"
+                      onClick={() => connect(h)}
+                      disabled={busyHost === h.id}
+                      tabIndex={-1}
+                    >
+                      <span className="host-card-addr" id={'hs-' + h.id}>
+                        {h.username}@{h.address}
+                        {h.port !== 22 ? ':' + h.port : ''}
+                        {h.jump_host_id ? ' · ' + t('host.via', { name: hosts?.find((x) => x.id === h.jump_host_id)?.name ?? '?' }) : ''}
+                      </span>
+                      <span className="host-card-foot">
+                        {st && (
+                          <span className={'host-card-state ' + (st.wait ? 'is-wait' : 'is-run')}>
+                            <span className={'dot ' + (st.wait ? 'warn' : 'ok')} aria-hidden="true" />
+                            {st.text}
+                          </span>
+                        )}
+                        {/* ("8 天前连接": which time it is — ux1101 PG-11.) */}
+                        <span className="host-card-when">{busyHost === h.id ? t('hosts.connecting') : h.last_connected_at ? t('hosts.lastConnected', { when: relTime(h.last_connected_at) }) : ''}</span>
+                      </span>
+                    </button>
+                    {h.credential_unreadable && (
+                      <AppLink className="host-card-cred-err" href={`/hosts/${h.id}/edit`}>
+                        <TriangleAlert size={14} aria-hidden="true" />
+                        <span>{t('host.credentialUnreadable')}</span>
+                      </AppLink>
+                    )}
+                  </div>
                   <div className="host-card-menu">
                     <Menu
                       label={h.name}

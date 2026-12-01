@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"strings"
 )
@@ -15,7 +16,24 @@ const (
 	PersistNone  = "none"
 	PersistTmux  = "tmux"
 	PersistHerdr = "herdr"
+
+	CapUnknown   = "unknown"
+	CapMissing   = "missing"
+	CapInstalled = "installed"
 )
+
+// HostCapabilities holds cached remote capability probe results for a host.
+// Any item that could not be read stays empty / CapUnknown rather than CapMissing.
+type HostCapabilities struct {
+	Tmux         string `json:"tmux"`
+	TmuxVersion  string `json:"tmux_version,omitempty"`
+	Herdr        string `json:"herdr"`
+	HerdrVersion string `json:"herdr_version,omitempty"`
+	OS           string `json:"os,omitempty"`
+	Arch         string `json:"arch,omitempty"`
+	Machine      string `json:"machine,omitempty"`
+	CheckedAt    int64  `json:"checked_at,omitempty"`
+}
 
 type Host struct {
 	ID              int64  `json:"id"`
@@ -39,15 +57,26 @@ type Host struct {
 	// ConnVersion changes with every edit to what a connection to the host
 	// is (target, user, authentication, saved password) or the key it trusts.
 	ConnVersion int64 `json:"-"`
+	// Cached host capability check result (JSON + checked_at in hosts table).
+	Capabilities      *HostCapabilities `json:"capabilities,omitempty"`
+	InstallHintsMuted bool              `json:"install_hints_muted,omitempty"`
+	// Computed by the web layer (not stored in SQLite):
+	CredentialUnreadable bool   `json:"credential_unreadable,omitempty"`
+	CorraldRunning       bool   `json:"corrald_running,omitempty"`
+	ExperienceLevel      string `json:"experience_level,omitempty"`
 }
 
-const hostCols = `id, owner_id, name, address, port, username, auth, credential_id, persistence, tmux_session, herdr_session, created_at, updated_at, last_connected_at, conn_version, version, jump_host_id`
+const hostCols = `id, owner_id, name, address, port, username, auth, credential_id, persistence, tmux_session, herdr_session, created_at, updated_at, last_connected_at, conn_version, version, jump_host_id, capabilities_json, capabilities_checked_at, install_hints_muted`
 
 func scanHost(row interface{ Scan(...any) error }) (*Host, error) {
 	h := &Host{}
 	var cred, jump sql.NullInt64
+	var capsJSON string
+	var capsCheckedAt int64
+	var hintsMuted int
 	err := row.Scan(&h.ID, &h.OwnerID, &h.Name, &h.Address, &h.Port, &h.Username, &h.Auth, &cred,
-		&h.Persistence, &h.TmuxSession, &h.HerdrSession, &h.CreatedAt, &h.UpdatedAt, &h.LastConnectedAt, &h.ConnVersion, &h.Version, &jump)
+		&h.Persistence, &h.TmuxSession, &h.HerdrSession, &h.CreatedAt, &h.UpdatedAt, &h.LastConnectedAt, &h.ConnVersion, &h.Version, &jump,
+		&capsJSON, &capsCheckedAt, &hintsMuted)
 	if err != nil {
 		return nil, notFound(err)
 	}
@@ -56,6 +85,16 @@ func scanHost(row interface{ Scan(...any) error }) (*Host, error) {
 	}
 	if jump.Valid {
 		h.JumpHostID = &jump.Int64
+	}
+	h.InstallHintsMuted = hintsMuted != 0
+	if capsJSON != "" {
+		var caps HostCapabilities
+		if json.Unmarshal([]byte(capsJSON), &caps) == nil {
+			if capsCheckedAt > 0 {
+				caps.CheckedAt = capsCheckedAt
+			}
+			h.Capabilities = &caps
+		}
 	}
 	return h, nil
 }
@@ -492,4 +531,66 @@ func (s *Store) AskHookCreated(ctx context.Context, ownerID, hostID int64) (int6
 func (s *Store) SetAskHookCreated(ctx context.Context, ownerID, hostID, version int64) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE hosts SET ask_hook_created = ? WHERE owner_id = ? AND id = ?`, version, ownerID, hostID)
 	return err
+}
+
+// SaveHostCapabilities caches capability probe results on a host record.
+// Passing nil clears the cached capabilities.
+func (s *Store) SaveHostCapabilities(ctx context.Context, ownerID, hostID int64, caps *HostCapabilities) error {
+	if caps == nil {
+		return s.ClearHostCapabilities(ctx, ownerID, hostID)
+	}
+	cp := *caps
+	if cp.CheckedAt == 0 {
+		cp.CheckedAt = s.unix()
+	}
+	b, err := json.Marshal(&cp)
+	if err != nil {
+		return err
+	}
+	return affectedOrNotFound(s.db.ExecContext(ctx,
+		`UPDATE hosts SET capabilities_json = ?, capabilities_checked_at = ? WHERE owner_id = ? AND id = ?`,
+		string(b), cp.CheckedAt, ownerID, hostID))
+}
+
+// ClearHostCapabilities drops cached capabilities when a host's endpoint or user changes.
+func (s *Store) ClearHostCapabilities(ctx context.Context, ownerID, hostID int64) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE hosts SET capabilities_json = '', capabilities_checked_at = 0 WHERE owner_id = ? AND id = ?`,
+		ownerID, hostID)
+	return err
+}
+
+// SetHostInstallHintsMuted sets or clears the per-host install suggestion mute flag.
+func (s *Store) SetHostInstallHintsMuted(ctx context.Context, ownerID, hostID int64, muted bool) error {
+	m := 0
+	if muted {
+		m = 1
+	}
+	return affectedOrNotFound(s.db.ExecContext(ctx,
+		`UPDATE hosts SET install_hints_muted = ? WHERE owner_id = ? AND id = ?`,
+		m, ownerID, hostID))
+}
+
+// ListCorraldRunningHostIDs returns the set of host IDs owned by ownerID whose
+// helper daemon (corrald) is currently in the 'running' state.
+func (s *Store) ListCorraldRunningHostIDs(ctx context.Context, ownerID int64) (map[int64]bool, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT ch.host_id
+		 FROM corrald_hosts ch
+		 JOIN hosts h ON h.id = ch.host_id
+		 WHERE h.owner_id = ? AND ch.state = 'running'`,
+		ownerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]bool{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
 }

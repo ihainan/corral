@@ -1,0 +1,393 @@
+import { useState } from 'react'
+import { Check, Copy, Layers, PlugZap, Settings2, Terminal } from 'lucide-react'
+import { api, type HostCapabilities } from '../api'
+import { relTime, t } from '../i18n'
+import { navigate } from '../router'
+import { usePrefs } from '../prefs'
+import { copyText, Dialog, useToast } from './ui'
+import { CorraldSection } from './CorraldSection'
+import {
+  dismissPlainHintHost,
+  HERDR_INSTALL_CMD,
+  hostExperienceLevel,
+  restorePlainHintHost,
+  tierBadgeKey,
+  tierMissingItems,
+  tmuxInstallCommand,
+  type ExperienceLevel,
+} from '../terminal/accessHint'
+
+export interface AccessTierContext {
+  hostId?: number
+  hostName?: string
+  level: ExperienceLevel
+  auth?: 'password' | 'key' | 'ask'
+  credentialUnreadable?: boolean
+  tmux?: string
+  herdr?: string
+  os?: string
+  corraldRunning?: boolean
+  isPlainSession?: boolean
+  installHintsMuted?: boolean
+}
+
+export function AccessTierBadge({
+  ctx,
+  mode = 'dialog',
+  expanded,
+  onToggle,
+  onHostEdit,
+  onMuted,
+  className,
+}: {
+  ctx: AccessTierContext
+  mode?: 'dialog' | 'inline'
+  expanded?: boolean
+  onToggle?: () => void
+  onHostEdit?: () => void
+  onMuted?: () => void
+  className?: string
+}) {
+  const [open, setOpen] = useState(false)
+  const badgeKey = tierBadgeKey(ctx.level)
+  if (!badgeKey) return null
+
+  const label = t(badgeKey)
+  const isBasic = ctx.level === 'basic'
+  const isOpen = mode === 'inline' ? !!expanded : open
+
+  return (
+    <>
+      <button
+        type="button"
+        className={'access-tier-badge ' + (isBasic ? 'is-basic' : 'is-standard') + (className ? ' ' + className : '')}
+        aria-expanded={isOpen}
+        aria-label={t('access.badge.aria', { level: label })}
+        onClick={(e) => {
+          e.preventDefault()
+          e.stopPropagation()
+          if (mode === 'inline') {
+            onToggle?.()
+          } else {
+            setOpen(true)
+          }
+        }}
+      >
+        {label}
+      </button>
+      {mode === 'dialog' && open && (
+        <Dialog
+          title={t(isBasic ? 'access.detail.basicTitle' : 'access.detail.standardTitle')}
+          sub={ctx.hostName}
+          icon={isBasic ? <Terminal size={18} /> : <Layers size={18} />}
+          onClose={() => setOpen(false)}
+          className="access-tier-dialog"
+        >
+          <AccessTierDetails
+            ctx={ctx}
+            onActionDone={() => setOpen(false)}
+            onHostEdit={onHostEdit}
+            onMuted={onMuted}
+          />
+          <div className="dialog-actions">
+            <button type="button" className="btn" onClick={() => setOpen(false)}>
+              {t('common.close')}
+            </button>
+          </div>
+        </Dialog>
+      )}
+    </>
+  )
+}
+
+export function AccessTierDetails({
+  ctx,
+  onActionDone,
+  onHostEdit,
+  onMuted,
+}: {
+  ctx: AccessTierContext
+  onActionDone?: () => void
+  onHostEdit?: () => void
+  onMuted?: () => void
+}) {
+  const [copied, setCopied] = useState<'herdr' | 'tmux' | null>(null)
+  const [muting, setMuting] = useState(false)
+  const items = tierMissingItems({
+    level: ctx.level,
+    auth: ctx.auth,
+    credential_unreadable: ctx.credentialUnreadable,
+    tmux: ctx.tmux,
+    herdr: ctx.herdr,
+    corrald_running: ctx.corraldRunning,
+    isPlainSession: ctx.isPlainSession,
+  })
+  const tmuxCmd = tmuxInstallCommand(ctx.os)
+
+  const copyCmd = async (which: 'herdr' | 'tmux', cmd: string) => {
+    if (await copyText(cmd)) {
+      setCopied(which)
+      window.setTimeout(() => setCopied((cur) => (cur === which ? null : cur)), 1500)
+    }
+  }
+
+  const goHostSettings = () => {
+    onActionDone?.()
+    if (onHostEdit) {
+      onHostEdit()
+    } else if (ctx.hostId) {
+      navigate(`/hosts/${ctx.hostId}/edit`)
+    }
+  }
+
+  const muteHost = async () => {
+    if (!ctx.hostId || muting) return
+    setMuting(true)
+    dismissPlainHintHost(ctx.hostId)
+    try {
+      await api('PUT', `/api/hosts/${ctx.hostId}/install-hints`, { muted: true })
+    } catch {
+      /* local dismissal already persisted */
+    } finally {
+      setMuting(false)
+      onMuted?.()
+      onActionDone?.()
+    }
+  }
+
+  return (
+    <div className="access-tier-detail">
+      <p className="access-tier-lead">
+        {t(ctx.level === 'standard' ? 'access.detail.nextFull' : 'access.detail.nextStandard')}
+      </p>
+      <ul className="access-tier-list">
+        {items.map((item) => (
+          <li key={item.id} className="access-tier-item">
+            <p className="access-tier-desc">{t(item.descKey)}</p>
+            {(item.action === 'install_herdr' || item.action === 'install_mux') && (
+              <div className="access-tier-cmds">
+                <div className="access-tier-cmd">
+                  <span className="access-tier-cmd-label">{t('term.plainHint.herdrLabel')}</span>
+                  <div className="access-tier-cmd-box">
+                    <code>{HERDR_INSTALL_CMD}</code>
+                    <button
+                      type="button"
+                      className="btn access-tier-copy"
+                      aria-label={t('common.copy')}
+                      onClick={() => void copyCmd('herdr', HERDR_INSTALL_CMD)}
+                    >
+                      {copied === 'herdr' ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+                    </button>
+                  </div>
+                </div>
+                {item.action === 'install_mux' && (
+                  <div className="access-tier-cmd">
+                    <span className="access-tier-cmd-label">{t('term.plainHint.tmuxLabel')}</span>
+                    <div className="access-tier-cmd-box">
+                      <code>{tmuxCmd}</code>
+                      <button
+                        type="button"
+                        className="btn access-tier-copy"
+                        aria-label={t('common.copy')}
+                        onClick={() => void copyCmd('tmux', tmuxCmd)}
+                      >
+                        {copied === 'tmux' ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+            {(item.action === 'edit_auth' || item.action === 'reenter_cred' || item.action === 'enable_corrald') && ctx.hostId && (
+              <div className="access-tier-acts">
+                <button type="button" className="btn" onClick={goHostSettings}>
+                  <Settings2 size={15} aria-hidden="true" />
+                  {t(
+                    item.action === 'reenter_cred'
+                      ? 'access.act.reenterCred'
+                      : item.action === 'enable_corrald'
+                        ? 'access.act.enableCorrald'
+                        : 'access.act.hostSettings',
+                  )}
+                </button>
+              </div>
+            )}
+          </li>
+        ))}
+      </ul>
+      {ctx.hostId && !ctx.installHintsMuted && items.some((i) => i.action === 'install_herdr' || i.action === 'install_mux') && (
+        <div className="access-tier-foot">
+          <button type="button" className="link-btn access-tier-mute" disabled={muting} onClick={() => void muteHost()}>
+            {t('access.act.muteHost')}
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function capChipStatus(state: string | undefined): 'ok' | 'missing' | 'unknown' {
+  if (state === 'installed') return 'ok'
+  if (state === 'missing') return 'missing'
+  return 'unknown'
+}
+
+function capValueText(state: string | undefined, version: string | undefined): string {
+  if (state === 'installed') {
+    return version ? version : t('hostCaps.installedNoVer')
+  }
+  if (state === 'missing') return t('hostCaps.missing')
+  return t('hostCaps.unknown')
+}
+
+function osArchText(caps: HostCapabilities | null | undefined): string {
+  if (!caps) return t('hostCaps.unknown')
+  const os = caps.os?.trim() || ''
+  const arch = caps.arch?.trim() || caps.machine?.trim() || ''
+  if (!os && !arch) return t('hostCaps.unknown')
+  return `${os || t('hostCaps.unknown')} · ${arch || t('hostCaps.unknown')}`
+}
+
+export function HostCapabilitiesSection({
+  hostId,
+  hostName,
+  editing,
+  auth,
+  credentialUnreadable,
+  caps,
+  corraldRunning,
+  onCorraldRunningChange,
+  installHintsMuted,
+  onInstallHintsMutedChange,
+  checking,
+  onRecheck,
+}: {
+  hostId?: number
+  hostName: string
+  editing: boolean
+  auth: 'password' | 'key' | 'ask'
+  credentialUnreadable?: boolean
+  caps: HostCapabilities | null
+  corraldRunning: boolean
+  onCorraldRunningChange: (running: boolean) => void
+  installHintsMuted: boolean
+  onInstallHintsMutedChange: (muted: boolean) => void
+  checking: boolean
+  onRecheck: () => void
+}) {
+  const toast = useToast()
+  const prefs = usePrefs()
+  const [savingMute, setSavingMute] = useState(false)
+
+  const level = hostExperienceLevel({
+    auth,
+    credential_unreadable: credentialUnreadable,
+    capabilities: caps,
+    corrald_running: corraldRunning,
+  })
+  const tierLabel =
+    level === 'full'
+      ? t('access.tier.full')
+      : level === 'standard'
+        ? t('access.tier.standard')
+        : level === 'basic'
+          ? t('access.tier.basic')
+          : t('access.tier.unknown')
+
+  const toggleHostHints = async (enabled: boolean) => {
+    if (!editing || !hostId || savingMute) return
+    const nextMuted = !enabled
+    setSavingMute(true)
+    onInstallHintsMutedChange(nextMuted)
+    if (nextMuted) dismissPlainHintHost(hostId)
+    else restorePlainHintHost(hostId)
+    try {
+      await api('PUT', `/api/hosts/${hostId}/install-hints`, { muted: nextMuted })
+    } catch {
+      onInstallHintsMutedChange(!nextMuted)
+      toast(t('error.internal'), true)
+    } finally {
+      setSavingMute(false)
+    }
+  }
+
+  return (
+    <section className="host-caps-sec" aria-labelledby="host-caps-title">
+      <div className="host-caps-head">
+        <div className="host-caps-head-text">
+          <h3 id="host-caps-title">{t('hostCaps.title')}</h3>
+          <span className="host-caps-checked">
+            {caps?.checked_at ? t('hostCaps.checkedAt', { when: relTime(caps.checked_at) }) : t('hostCaps.neverChecked')}
+          </span>
+        </div>
+        <button type="button" className="btn host-caps-recheck" onClick={onRecheck} disabled={checking}>
+          <PlugZap size={16} aria-hidden="true" />
+          {checking ? t('hostCaps.checking') : t('hostCaps.checkNow')}
+        </button>
+      </div>
+
+      <div className="host-caps-group">
+        <div className="host-caps-row">
+          <span className="host-caps-k">{t('access.tier.label')}</span>
+          <span className={'host-caps-tier is-' + (level || 'unknown')}>{tierLabel}</span>
+        </div>
+
+        <div className="host-caps-row is-chips">
+          <div className="host-cap-chips">
+            <span className={'host-cap-chip is-' + capChipStatus(caps?.herdr)}>
+              <span className="host-cap-dot" aria-hidden="true" />
+              <span className="host-cap-name">herdr</span>
+              <span className="host-cap-val">{capValueText(caps?.herdr, caps?.herdr_version)}</span>
+            </span>
+            <span className={'host-cap-chip is-' + capChipStatus(caps?.tmux)}>
+              <span className="host-cap-dot" aria-hidden="true" />
+              <span className="host-cap-name">tmux</span>
+              <span className="host-cap-val">{capValueText(caps?.tmux, caps?.tmux_version)}</span>
+            </span>
+            <span className={'host-cap-chip is-' + (caps?.os || caps?.arch || caps?.machine ? 'info' : 'unknown')}>
+              <span className="host-cap-name">{t('hostCaps.sysArch')}</span>
+              <span className="host-cap-val">{osArchText(caps)}</span>
+            </span>
+          </div>
+        </div>
+
+        {editing && hostId !== undefined && (
+          <div className="host-caps-row is-switch">
+            <label className="setting">
+              <span className="setting-label">
+                <span>{t('hostCaps.installHints')}</span>
+                <span className="hint">
+                  {prefs.installHints === 'never' ? t('hostCaps.globalOff') : t('hostCaps.installHintsHint')}
+                </span>
+              </span>
+              <span className="setting-control">
+                <input
+                  type="checkbox"
+                  role="switch"
+                  className="switch"
+                  checked={!installHintsMuted}
+                  disabled={savingMute}
+                  onChange={(e) => void toggleHostHints(e.target.checked)}
+                />
+              </span>
+            </label>
+            {prefs.installHints === 'never' && (
+              <button type="button" className="btn host-caps-settings-btn" onClick={() => navigate('/settings')}>
+                {t('hostCaps.openSettings')}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {editing && hostId !== undefined && (
+        <CorraldSection
+          hostId={hostId}
+          hostName={hostName}
+          embedded
+          onRunningChange={onCorraldRunningChange}
+        />
+      )}
+    </section>
+  )
+}

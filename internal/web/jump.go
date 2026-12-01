@@ -12,6 +12,7 @@ import (
 	"github.com/ihainan/corral/internal/netguard"
 	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/store"
+	"github.com/ihainan/corral/internal/vault"
 )
 
 var (
@@ -68,6 +69,9 @@ func (s *Server) jumpTarget(ctx context.Context, h *store.Host) (*sshx.Target, i
 	}
 	_, sec, err := s.openCredential(ctx, j.OwnerID, *j.CredentialID)
 	if err != nil {
+		if errors.Is(err, vault.ErrDecrypt) {
+			return nil, 0, errJumpNoCredential
+		}
 		return nil, 0, err
 	}
 	k, err := s.store.HostKey(ctx, j.OwnerID, j.ID)

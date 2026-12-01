@@ -25,7 +25,6 @@ import (
 	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
-	"github.com/ihainan/corral/internal/vault"
 	"github.com/ihainan/corral/internal/web"
 	webui "github.com/ihainan/corral/web"
 )
@@ -46,9 +45,16 @@ func main() {
 		case "version":
 			fmt.Println(version)
 			return
+		case "rekey":
+			log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+			if err := runRekey(context.Background(), os.Stdout, log); err != nil {
+				log.Error("rekey failed", "err", err)
+				os.Exit(1)
+			}
+			return
 		case "serve":
 		default:
-			fmt.Fprintf(os.Stderr, "usage: corral [serve|genkey|version]\n")
+			fmt.Fprintf(os.Stderr, "usage: corral [serve|genkey|rekey|version]\n")
 			os.Exit(2)
 		}
 	}
@@ -81,10 +87,11 @@ func run(log *slog.Logger) error {
 	}
 	defer st.Close()
 
-	v, err := vault.New(cfg.MasterKey)
+	v, err := newVault(cfg.MasterKey, cfg.PreviousMasterKey)
 	if err != nil {
 		return err
 	}
+	auditSecretsAtStartup(context.Background(), st, v, log)
 	authSvc := auth.NewService(st, cfg.LoginIdleTimeout, cfg.LoginAbsoluteLimit)
 	terms := term.NewManager(cfg.DetachTimeout, cfg.MaxSessionsPerUser)
 	terms.OnEnd = func(s *term.Session, state string, d time.Duration) {

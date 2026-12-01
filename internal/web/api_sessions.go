@@ -215,6 +215,14 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 			writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
 			return
 		}
+		mergedCaps := mergeChoicesIntoCapabilities(h.Capabilities, hc, time.Now().Unix())
+		_ = s.store.SaveHostCapabilities(ctx, u.ID, h.ID, mergedCaps)
+		corraldRunning := false
+		if runningMap, err := s.store.ListCorraldRunningHostIDs(ctx, u.ID); err == nil {
+			corraldRunning = runningMap[h.ID]
+		}
+		hc.CorraldRunning = corraldRunning
+		hc.ExperienceLevel = HostExperienceLevel(h.Auth, false, mergedCaps, corraldRunning)
 		if !hc.any() {
 			choice = &openChoice{Kind: openShell}
 			noMux = true
@@ -456,6 +464,10 @@ func (s *Server) dialForOpen(ctx context.Context, w http.ResponseWriter, r *http
 		}
 		_, sec, err := s.openCredential(ctx, u.ID, *h.CredentialID)
 		if err != nil {
+			if errors.Is(err, vault.ErrDecrypt) {
+				writeError(w, http.StatusConflict, "credential_unreadable", "stored credential cannot be decrypted; please re-enter it")
+				return nil, cfg, false
+			}
 			s.internalError(w, r, err)
 			return nil, cfg, false
 		}
