@@ -17,6 +17,9 @@ export function updateComposerTop() {
   let top = Infinity
   for (const el of tracked) {
     if (!el.isConnected) continue
+    // A tab kept in the back (.term-root.inactive) is visibility:hidden but
+    // keeps its size and place: it must not decide where alerts sit.
+    if (el.closest('[inert]') || window.getComputedStyle(el).visibility === 'hidden') continue
     const r = el.getBoundingClientRect()
     if (r.height <= 0 || r.width <= 0 || r.bottom <= 0) continue
     if (r.right <= rightZoneLeft) continue
@@ -36,7 +39,12 @@ function startListeners() {
   window.addEventListener('resize', updateComposerTop)
   window.visualViewport?.addEventListener('resize', updateComposerTop)
   window.visualViewport?.addEventListener('scroll', updateComposerTop)
-  offNav = onNavigate(updateComposerTop)
+  // (On a tab switch the URL changes before React swaps which tab is shown:
+  // measure again once that has been drawn.)
+  offNav = onNavigate(() => {
+    updateComposerTop()
+    window.requestAnimationFrame(() => window.requestAnimationFrame(updateComposerTop))
+  })
 }
 
 function stopListeners() {
