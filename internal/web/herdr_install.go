@@ -1,0 +1,472 @@
+package web
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ihainan/corral/internal/herdr"
+	"github.com/ihainan/corral/internal/netguard"
+	"github.com/ihainan/corral/internal/sshx"
+	"github.com/ihainan/corral/internal/store"
+	"github.com/ihainan/corral/internal/vault"
+)
+
+const (
+	herdrInstallIdle      = "idle"
+	herdrInstallRunning   = "running"
+	herdrInstallSucceeded = "succeeded"
+	herdrInstallFailed    = "failed"
+)
+
+var herdrInstallTimeout = 3 * time.Minute
+
+// herdrInstallStatus is returned by GET and POST /api/hosts/{id}/install-herdr.
+type herdrInstallStatus struct {
+	Available        bool                    `json:"available"`
+	BundledVersion   string                  `json:"bundled_version,omitempty"`
+	State            string                  `json:"state"`
+	Step             string                  `json:"step,omitempty"`
+	OpID             string                  `json:"op_id,omitempty"`
+	InstalledVersion string                  `json:"installed_version,omitempty"`
+	InstalledPath    string                  `json:"installed_path,omitempty"`
+	Error            string                  `json:"error,omitempty"`
+	Detail           string                  `json:"detail,omitempty"`
+	OS               string                  `json:"os,omitempty"`
+	Arch             string                  `json:"arch,omitempty"`
+	Machine          string                  `json:"machine,omitempty"`
+	Distro           string                  `json:"distro,omitempty"`
+	ExistingVersion  string                  `json:"existing_version,omitempty"`
+	CanReplace       bool                    `json:"can_replace,omitempty"`
+	Expected         string                  `json:"expected,omitempty"`
+	Got              string                  `json:"got,omitempty"`
+	Host             *store.Host             `json:"host,omitempty"`
+	Capabilities     *store.HostCapabilities `json:"capabilities,omitempty"`
+	UpdatedAt        int64                   `json:"updated_at,omitempty"`
+}
+
+type herdrInstallJob struct {
+	status  herdrInstallStatus
+	running bool
+	cancel  context.CancelFunc
+}
+
+type herdrInstallManager struct {
+	mu     sync.Mutex
+	jobs   map[[2]int64]*herdrInstallJob
+	closed bool
+	wg     sync.WaitGroup
+}
+
+func (m *herdrInstallManager) forget(match func([2]int64) bool) {
+	m.mu.Lock()
+	var cancels []context.CancelFunc
+	for k, j := range m.jobs {
+		if match(k) {
+			if j.cancel != nil {
+				cancels = append(cancels, j.cancel)
+			}
+			delete(m.jobs, k)
+		}
+	}
+	m.mu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+}
+
+func (m *herdrInstallManager) shutdown() {
+	m.mu.Lock()
+	m.closed = true
+	var cancels []context.CancelFunc
+	for _, j := range m.jobs {
+		if j.cancel != nil {
+			cancels = append(cancels, j.cancel)
+		}
+	}
+	m.mu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+	m.wg.Wait()
+}
+
+func (s *Server) forgetHostHerdrInstall(ownerID, hostID int64) {
+	s.herdrInstall.forget(func(k [2]int64) bool { return k == [2]int64{ownerID, hostID} })
+}
+
+func (s *Server) forgetUserHerdrInstall(ownerID int64) {
+	s.herdrInstall.forget(func(k [2]int64) bool { return k[0] == ownerID })
+}
+
+func (s *Server) initHerdrDist() {
+	if s.cfg == nil || s.cfg.HerdrDir == "" {
+		return
+	}
+	d, err := herdr.LoadDist(s.cfg.HerdrDir)
+	if err != nil {
+		if s.log != nil {
+			s.log.Info("herdr binaries unavailable; one-click herdr installation disabled", "dir", s.cfg.HerdrDir, "err", err)
+		}
+		return
+	}
+	s.herdrDist = d
+}
+
+// SetHerdrDist sets the bundled herdr distribution (for tests).
+func (s *Server) SetHerdrDist(d *herdr.Dist) {
+	s.herdrDist = d
+}
+
+func (s *Server) herdrInstallBaseStatus() herdrInstallStatus {
+	st := herdrInstallStatus{
+		Available: s.herdrDist != nil,
+		State:     herdrInstallIdle,
+	}
+	if s.herdrDist != nil {
+		st.BundledVersion = s.herdrDist.Version
+	}
+	return st
+}
+
+// GET /api/hosts/{id}/install-herdr
+func (s *Server) apiGetHerdrInstall(w http.ResponseWriter, r *http.Request) {
+	h, ok := s.ownedHost(w, r)
+	if !ok {
+		return
+	}
+	u := currentUser(r)
+	key := [2]int64{u.ID, h.ID}
+
+	s.herdrInstall.mu.Lock()
+	j := s.herdrInstall.jobs[key]
+	var st herdrInstallStatus
+	if j != nil {
+		st = j.status
+		st.Available = s.herdrDist != nil
+		if s.herdrDist != nil {
+			st.BundledVersion = s.herdrDist.Version
+		}
+	} else {
+		st = s.herdrInstallBaseStatus()
+	}
+	s.herdrInstall.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, st)
+}
+
+type installHerdrBody struct {
+	Password          string `json:"password,omitempty"`
+	AcceptFingerprint string `json:"accept_fingerprint,omitempty"`
+	Replace           bool   `json:"replace,omitempty"`
+}
+
+// POST /api/hosts/{id}/install-herdr
+func (s *Server) apiInstallHerdr(w http.ResponseWriter, r *http.Request) {
+	h, ok := s.ownedHost(w, r)
+	if !ok {
+		return
+	}
+	var b installHerdrBody
+	if r.ContentLength != 0 {
+		if err := readJSON(r, &b); err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request", "the request could not be read")
+			return
+		}
+	}
+	dist := s.herdrDist
+	if dist == nil {
+		writeError(w, http.StatusServiceUnavailable, herdr.ErrCodeUnavailable, "herdr installer packages are not available on this gateway")
+		return
+	}
+
+	u := currentUser(r)
+	ctx := r.Context()
+
+	// Build SSH target credentials before launching the background installation.
+	// Temporary passwords for auth="ask" hosts are never persisted or audited.
+	target := sshx.Target{Address: h.Address, Port: h.Port, User: h.Username}
+	switch h.Auth {
+	case store.AuthAsk:
+		if b.Password == "" {
+			writeError(w, http.StatusConflict, "password_required", "enter the password for this host")
+			return
+		}
+		target.Password = b.Password
+	case store.AuthPassword, store.AuthKey:
+		if h.CredentialID == nil {
+			writeError(w, http.StatusConflict, "credential_missing", "this host has no saved credential; edit the host")
+			return
+		}
+		_, sec, err := s.openCredential(ctx, u.ID, *h.CredentialID)
+		if err != nil {
+			if errors.Is(err, vault.ErrDecrypt) {
+				writeError(w, http.StatusConflict, "credential_unreadable", "stored credential cannot be decrypted; please re-enter it")
+				return
+			}
+			s.internalError(w, r, err)
+			return
+		}
+		target.Password = sec.Password
+		target.PrivateKey = []byte(sec.PrivateKey)
+		target.Passphrase = []byte(sec.Passphrase)
+	}
+
+	key := [2]int64{u.ID, h.ID}
+	opID := installNonce()
+
+	s.herdrInstall.mu.Lock()
+	if s.herdrInstall.closed {
+		s.herdrInstall.mu.Unlock()
+		writeError(w, http.StatusServiceUnavailable, "restarting", "the gateway is restarting; try again in a moment")
+		return
+	}
+	if cur := s.herdrInstall.jobs[key]; cur != nil && cur.running {
+		s.herdrInstall.mu.Unlock()
+		writeError(w, http.StatusConflict, "install_in_progress", "herdr installation is already in progress for this host")
+		return
+	}
+	if s.herdrInstall.jobs == nil {
+		s.herdrInstall.jobs = map[[2]int64]*herdrInstallJob{}
+	}
+	jobCtx, cancel := context.WithTimeout(context.Background(), herdrInstallTimeout)
+	initial := herdrInstallStatus{
+		Available:      true,
+		BundledVersion: dist.Version,
+		State:          herdrInstallRunning,
+		Step:           "connecting",
+		OpID:           opID,
+		UpdatedAt:      time.Now().Unix(),
+	}
+	job := &herdrInstallJob{
+		status:  initial,
+		running: true,
+		cancel:  cancel,
+	}
+	s.herdrInstall.jobs[key] = job
+	s.herdrInstall.wg.Add(1)
+	s.herdrInstall.mu.Unlock()
+
+	hostCopy := *h
+	auditIP := s.clientIP(r)
+	auditTarget := hostTarget(h)
+	acceptFP := strings.TrimSpace(b.AcceptFingerprint)
+	replace := b.Replace
+	userID := u.ID
+
+	s.audit(r, "host.install_herdr", auditTarget, map[string]any{
+		"host":           h.ID,
+		"op_id":          opID,
+		"phase":          "start",
+		"replace":        replace,
+		"target_version": dist.Version,
+	})
+
+	go func() {
+		defer s.herdrInstall.wg.Done()
+		defer cancel()
+		s.runHerdrInstallJob(jobCtx, key, job, &hostCopy, userID, auditIP, auditTarget, target, dist, opID, acceptFP, replace)
+	}()
+
+	writeJSON(w, http.StatusAccepted, initial)
+}
+
+func (s *Server) updateHerdrJob(key [2]int64, job *herdrInstallJob, fn func(*herdrInstallStatus)) {
+	s.herdrInstall.mu.Lock()
+	defer s.herdrInstall.mu.Unlock()
+	if s.herdrInstall.jobs[key] != job {
+		return
+	}
+	fn(&job.status)
+	job.status.UpdatedAt = time.Now().Unix()
+}
+
+func (s *Server) finishHerdrJob(key [2]int64, job *herdrInstallJob, fn func(*herdrInstallStatus)) {
+	s.herdrInstall.mu.Lock()
+	defer s.herdrInstall.mu.Unlock()
+	if s.herdrInstall.jobs[key] != job {
+		return
+	}
+	fn(&job.status)
+	job.status.UpdatedAt = time.Now().Unix()
+	job.running = false
+	job.cancel = nil
+}
+
+func (s *Server) auditHerdrDone(userID int64, ip, target string, detail map[string]any) {
+	actx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	uid := userID
+	_ = s.store.Audit(actx, &uid, "", "host.install_herdr", target, ip, detail)
+}
+
+func (s *Server) runHerdrInstallJob(
+	ctx context.Context,
+	key [2]int64,
+	job *herdrInstallJob,
+	h *store.Host,
+	userID int64,
+	auditIP, auditTarget string,
+	target sshx.Target,
+	dist *herdr.Dist,
+	opID, acceptFP string,
+	replace bool,
+) {
+	// Resolve jump host if configured.
+	jt, _, err := s.jumpTarget(ctx, h)
+	if err != nil {
+		code := "jump_failed"
+		detail := jumpProblem(err)
+		if detail == "" {
+			detail = err.Error()
+		}
+		s.finishHerdrJob(key, job, func(st *herdrInstallStatus) {
+			st.State = herdrInstallFailed
+			st.Error = code
+			st.Detail = detail
+		})
+		s.auditHerdrDone(userID, auditIP, auditTarget, map[string]any{
+			"host": h.ID, "op_id": opID, "phase": "done", "ok": false, "error": code,
+		})
+		return
+	}
+	target.Jump = jt
+	target.Verify = func(seen *sshx.Pinned) error {
+		ok, _, err := s.trustHostKey(ctx, h, seen, acceptFP)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return errHostKeyRejected
+		}
+		return nil
+	}
+
+	dialed, err := sshx.Dial(ctx, s.guard, target)
+	// Wipe in-memory credentials immediately after dialing.
+	target.Password = ""
+	clear(target.PrivateKey)
+	clear(target.Passphrase)
+
+	if err != nil {
+		code, detail, expected, got := classifyHerdrDialError(err)
+		s.finishHerdrJob(key, job, func(st *herdrInstallStatus) {
+			st.State = herdrInstallFailed
+			st.Error = code
+			st.Detail = detail
+			st.Expected = expected
+			st.Got = got
+		})
+		s.auditHerdrDone(userID, auditIP, auditTarget, map[string]any{
+			"host": h.ID, "op_id": opID, "phase": "done", "ok": false, "error": code,
+		})
+		return
+	}
+	defer dialed.Client.Close()
+
+	res, ierr := herdr.Install(ctx, dialed.Client, dist, herdr.InstallOptions{
+		Replace: replace,
+		OnStep: func(step string) {
+			s.updateHerdrJob(key, job, func(st *herdrInstallStatus) {
+				st.Step = step
+			})
+		},
+	})
+	if ierr != nil {
+		s.finishHerdrJob(key, job, func(st *herdrInstallStatus) {
+			st.State = herdrInstallFailed
+			st.Error = ierr.Code
+			st.Detail = ierr.Detail
+			st.OS = ierr.OS
+			st.Arch = ierr.Arch
+			st.Machine = ierr.Machine
+			st.ExistingVersion = ierr.ExistingVersion
+			st.CanReplace = ierr.CanReplace
+		})
+		s.auditHerdrDone(userID, auditIP, auditTarget, map[string]any{
+			"host": h.ID, "op_id": opID, "phase": "done", "ok": false,
+			"error": ierr.Code, "os": ierr.OS, "arch": ierr.Arch,
+		})
+		return
+	}
+
+	// Refresh cached host capabilities over the same SSH connection so the host's
+	// experience level updates immediately and OpenPicker sees herdr.
+	s.updateHerdrJob(key, job, func(st *herdrInstallStatus) {
+		st.Step = "refreshing"
+	})
+	caps := probeHostCapabilities(ctx, dialed.Client, time.Now().Unix())
+	if caps == nil {
+		caps = &store.HostCapabilities{CheckedAt: time.Now().Unix()}
+	}
+	caps.Herdr = store.CapInstalled
+	if caps.HerdrVersion == "" {
+		caps.HerdrVersion = res.InstalledVersion
+	}
+	if caps.OS == "" {
+		caps.OS = res.OS
+	}
+	if caps.Arch == "" {
+		caps.Arch = res.Arch
+	}
+	if caps.Machine == "" {
+		caps.Machine = res.Machine
+	}
+	if caps.Distro == "" {
+		caps.Distro = res.Distro
+	}
+
+	bg, cancelBg := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancelBg()
+	s.maybeCacheHostCapabilities(bg, userID, h.ID, h, caps)
+	s.picks.dropHost(userID, h.ID)
+
+	var updatedHost *store.Host
+	if reloaded, rerr := s.store.Host(bg, userID, h.ID); rerr == nil {
+		s.enrichHosts(bg, userID, reloaded)
+		updatedHost = reloaded
+	}
+
+	s.finishHerdrJob(key, job, func(st *herdrInstallStatus) {
+		st.State = herdrInstallSucceeded
+		st.Step = "done"
+		st.InstalledVersion = res.InstalledVersion
+		st.InstalledPath = res.InstalledPath
+		st.OS = res.OS
+		st.Arch = res.Arch
+		st.Machine = res.Machine
+		st.Distro = res.Distro
+		st.Capabilities = caps
+		st.Host = updatedHost
+	})
+	s.auditHerdrDone(userID, auditIP, auditTarget, map[string]any{
+		"host":     h.ID,
+		"op_id":    opID,
+		"phase":    "done",
+		"ok":       true,
+		"version":  res.InstalledVersion,
+		"os":       res.OS,
+		"arch":     res.Arch,
+		"replaced": res.Replaced,
+	})
+}
+
+func classifyHerdrDialError(err error) (code, detail, expected, got string) {
+	var hk *sshx.HostKeyChangedError
+	var je *sshx.JumpError
+	switch {
+	case errors.As(err, &je):
+		return "jump_failed", jumpReason(err), "", ""
+	case errors.As(err, &hk):
+		return "host_key_changed", "host key changed", hk.Expected, hk.Got
+	case errors.Is(err, netguard.ErrForbidden):
+		return "target_forbidden", "host address is outside allowed networks", "", ""
+	case errors.Is(err, sshx.ErrAuthFailed) || errors.Is(err, sshx.ErrAuthNotOffered):
+		return "auth_failed", "authentication failed", "", ""
+	default:
+		return "connect_failed", failureReason(err), "", ""
+	}
+}

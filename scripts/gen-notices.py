@@ -80,6 +80,12 @@ def render():
         lines += ['', 'File icons', '==========', '',
                   'From material-icon-theme 5.40.0, https://github.com/material-extensions/vscode-material-icon-theme',
                   '(some of its icons, unchanged).', '', f.read().strip()]
+    # Bundled host binary: herdr (Apache-2.0, same license text as repository LICENSE).
+    with open(os.path.join(ROOT, 'scripts', 'herdr-notice.txt'), encoding='utf-8') as f:
+        herdr_header = f.read().strip()
+    with open(os.path.join(ROOT, 'LICENSE'), encoding='utf-8') as f:
+        apache_text = f.read().strip()
+    lines += ['', herdr_header, '', apache_text]
     return '\n'.join(lines) + '\n'
 
 text = render()

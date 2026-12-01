@@ -213,15 +213,24 @@ export function HostsPage() {
   const hostTierCtx = (h: Host): AccessTierContext => ({
     hostId: h.id,
     hostName: h.name,
+    hostTarget: `${h.username}@${h.address}`,
     level: hostExperienceLevel(h),
     auth: h.auth,
     credentialUnreadable: h.credential_unreadable,
     tmux: h.capabilities?.tmux,
     herdr: h.capabilities?.herdr,
     os: h.capabilities?.os,
+    distro: h.capabilities?.distro,
     corraldRunning: h.corrald_running,
     installHintsMuted: h.install_hints_muted,
   })
+  const applyHostUpdate = (hostId: number, updated?: Host) => {
+    if (updated) {
+      setHosts((cur) => cur?.map((x) => (x.id === hostId ? updated : x)) ?? cur)
+    } else {
+      void load()
+    }
+  }
   // Others' sessions this user may watch: under the running ones, not past
   // all the hosts (pages-1105 2.6) — and shown with no host of one's own too.
   const sharedSection = (
@@ -385,7 +394,12 @@ export function HostsPage() {
                         <HostMark name={h.name} hue={hues.get(h.id)} />
                         <span className="desk-name-wrap">
                           <span className="desk-ellipsis">{h.name}</span>
-                          <AccessTierBadge ctx={hostTierCtx(h)} onMuted={() => markHostMuted(h.id)} />
+                          <AccessTierBadge
+                            ctx={hostTierCtx(h)}
+                            onHerdrInstalled={(st) => applyHostUpdate(h.id, st.host)}
+                            onReopen={(kind) => connect(h, kind === 'herdr' ? { kind: 'herdr_new' } : undefined)}
+                            onMuted={() => markHostMuted(h.id)}
+                          />
                         </span>
                       </span>
                     </td>
@@ -544,7 +558,12 @@ export function HostsPage() {
                         <HostMark name={h.name} hue={hues.get(h.id)} />
                         <span className="host-card-name">{h.name}</span>
                       </button>
-                      <AccessTierBadge ctx={hostTierCtx(h)} onMuted={() => markHostMuted(h.id)} />
+                      <AccessTierBadge
+                        ctx={hostTierCtx(h)}
+                        onHerdrInstalled={(st) => applyHostUpdate(h.id, st.host)}
+                        onReopen={(kind) => connect(h, kind === 'herdr' ? { kind: 'herdr_new' } : undefined)}
+                        onMuted={() => markHostMuted(h.id)}
+                      />
                     </div>
                     <button
                       type="button"

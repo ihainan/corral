@@ -210,8 +210,31 @@ export function useConnect(onOpen: (s: SessionInfo) => void): {
         busy={busyHost === p.host.id}
         error={p.error}
         onClearError={() => setPending((cur) => (cur?.kind === 'choose' && cur.error ? { ...cur, error: undefined } : cur))}
+        onHerdrInstalled={(st) => {
+          const updatedHost = st.host ?? p.host
+          // Update picker choices immediately so herdr appears even before re-probing.
+          setPending((cur) =>
+            cur?.kind === 'choose'
+              ? {
+                  ...cur,
+                  host: updatedHost,
+                  found: {
+                    ...cur.found,
+                    pending: '',
+                    choose: {
+                      ...cur.found.choose,
+                      herdr: true,
+                      unknown: false,
+                      experience_level: updatedHost.experience_level ?? cur.found.choose.experience_level,
+                    },
+                  },
+                }
+              : cur,
+          )
+        }}
+        onOpenHerdr={() => void open(p.host, undefined, undefined, { kind: 'herdr_new' })}
         onClose={cancel}
-        onPick={(choice) => void open(p.host, undefined, undefined, choice, p.found.pending)}
+        onPick={(choice) => void open(p.host, undefined, undefined, choice, p.found.pending || undefined)}
       />
     )
   }

@@ -91,6 +91,10 @@ type Config struct {
 	GatewayID               string
 	CorraldAdminDisabled    bool
 	CorraldAdminDisabledEnv bool // true when CORRAL_CORRALD_DISABLED was explicitly set in env
+
+	// Bundled herdr binaries directory for one-click host installation
+	// (<os>-<arch>/herdr, default: herdr/ beside the executable).
+	HerdrDir string
 }
 
 const (
@@ -706,6 +710,14 @@ func (c *Config) loadCorrald() error {
 			c.CorraldDir = filepath.Join(filepath.Dir(exe), "corrald")
 		} else {
 			c.CorraldDir = "corrald"
+		}
+	}
+	c.HerdrDir = env("CORRAL_HERDR_DIR", "")
+	if c.HerdrDir == "" {
+		if exe, err := os.Executable(); err == nil {
+			c.HerdrDir = filepath.Join(filepath.Dir(exe), "herdr")
+		} else {
+			c.HerdrDir = "herdr"
 		}
 	}
 	c.GatewayID = strings.TrimSpace(env("CORRAL_GATEWAY_ID", ""))

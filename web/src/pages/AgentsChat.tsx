@@ -13,6 +13,7 @@ import { heldOpen, onHeldOpen, onOpenRequest, takeHeld } from '../notifyopen'
 import { isDark, maxPinned, setChromeColor, setPrefs, usePrefs } from '../prefs'
 import { local } from '../storage'
 import { CLOSE_MENUS, Confirm, copyText, Menu, useToast, type MenuItem, type ToastAction } from '../components/ui'
+import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
 import { CorraldSideBannerContext, useCorraldHintController } from '../components/CorraldHintBanner'
 import { chromeVars, corralDark, corralLight } from '../terminal/themes'
 import { HostHistoryDialog } from '../terminal/hostHistory'
@@ -557,6 +558,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // its first message waiting in its composer.
   const [newAgent, setNewAgent] = useState<boolean | NewSubagentParent>(false)
   const [reopening, setReopening] = useState(false)
+  const [installHerdrHost, setInstallHerdrHost] = useState<Host | null>(null)
+  const [emptyHosts, setEmptyHosts] = useState<Host[]>([])
   const reopenConnect = useConnect((s) => {
     if (s.persistence === 'tmux' || s.persistence === 'herdr') {
       readSessionsNow()
@@ -578,6 +581,28 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     } finally {
       setReopening(false)
     }
+  }
+  const hasMuxSession = !!sessions && canCreateAgentInSessions(sessions)
+  useEffect(() => {
+    if (!active || sessions === null || hasMuxSession) return
+    let alive = true
+    void api<Host[]>('GET', '/api/hosts')
+      .then((list) => {
+        if (alive) setEmptyHosts(list)
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [active, sessions === null, hasMuxSession])
+  const pickInstallHerdrTarget = (): Host | null => {
+    if (!emptyHosts.length) return null
+    const plainHostIds = [...new Set((sessions ?? []).map((x) => x.host_id).filter((id) => id > 0))]
+    if (plainHostIds.length === 1) {
+      const found = emptyHosts.find((h) => h.id === plainHostIds[0])
+      if (found) return found
+    }
+    return emptyHosts.find((h) => h.capabilities?.herdr !== 'installed') ?? emptyHosts[0] ?? null
   }
   useEffect(() => {
     const on = () => {
@@ -1396,7 +1421,19 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
                 {t('agents.reopenMux')}
               </button>
             )}
-            <button type="button" className={canNew || emptyKind === 'plain_only' ? 'btn btn-ghost' : 'btn btn-primary'} onClick={() => navigate('/')}>
+            {!canNew && pickInstallHerdrTarget() && (
+              <button
+                type="button"
+                className={emptyKind === 'plain_only' ? 'btn' : 'btn btn-primary'}
+                onClick={() => {
+                  const target = pickInstallHerdrTarget()
+                  if (target) setInstallHerdrHost(target)
+                }}
+              >
+                {t('agents.installHerdr')}
+              </button>
+            )}
+            <button type="button" className={canNew || emptyKind === 'plain_only' || !!pickInstallHerdrTarget() ? 'btn btn-ghost' : 'btn btn-primary'} onClick={() => navigate('/')}>
               {t('agents.toHosts')}
             </button>
           </div>
@@ -1639,7 +1676,30 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           parent={typeof newAgent === 'object' ? newAgent : undefined}
           onDone={started}
           onOpen={(s, pane) => (setNewAgent(false), choose({ s, pane, key: agentKey(s, pane) }, 'tab'))}
+          onInstallHerdr={(host) => {
+            setNewAgent(false)
+            setInstallHerdrHost(host)
+          }}
           onClose={() => setNewAgent(false)}
+        />
+      )}
+      {installHerdrHost && (
+        <HerdrInstallDialog
+          hostId={installHerdrHost.id}
+          hostName={installHerdrHost.name}
+          auth={installHerdrHost.auth}
+          hostTarget={`${installHerdrHost.username}@${installHerdrHost.address}`}
+          onInstalled={(st) => {
+            if (st.host) {
+              setEmptyHosts((list) => list.map((h) => (h.id === st.host!.id ? st.host! : h)))
+            }
+          }}
+          onOpenHerdr={() => {
+            const h = installHerdrHost
+            setInstallHerdrHost(null)
+            reopenConnect.connect(h, { kind: 'herdr_new' })
+          }}
+          onClose={() => setInstallHerdrHost(null)}
         />
       )}
       {fallbackClosing?.row && (

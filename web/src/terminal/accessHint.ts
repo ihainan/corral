@@ -149,8 +149,13 @@ export type CapState = 'installed' | 'missing' | 'unknown'
 
 export const HERDR_INSTALL_CMD = 'curl -fsSL https://herdr.dev/install.sh | sh'
 
-export function tmuxInstallCommand(os?: string): string {
+export function tmuxInstallCommand(os?: string, distro?: string): string {
   if (os && /darwin|mac/i.test(os)) return 'brew install tmux'
+  const d = (distro ?? '').toLowerCase()
+  if (/\b(alpine)\b/.test(d)) return 'sudo apk add tmux'
+  if (/\b(arch|manjaro|endeavouros|garuda)\b/.test(d)) return 'sudo pacman -S tmux'
+  if (/\b(fedora|rhel|centos|rocky|almalinux|alma|ol|amzn)\b/.test(d)) return 'sudo dnf install tmux'
+  if (/\b(opensuse|suse|sles)\b/.test(d)) return 'sudo zypper install tmux'
   return 'sudo apt install tmux'
 }
 

@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
-import { Bot, ChevronDown, Folder, GitFork, History, Search, X } from 'lucide-react'
-import { api, ApiError, errorText, type SessionInfo } from '../api'
+import { Bot, ChevronDown, Download, Folder, GitFork, History, Search, X } from 'lucide-react'
+import { api, ApiError, errorText, type Host, type SessionInfo } from '../api'
 import { t } from '../i18n'
 import { Dialog } from '../components/ui'
+import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
 import { local } from '../storage'
 import { AgentGlyph } from './agentIcons'
 
@@ -108,16 +109,40 @@ export function NewAgentDialog({
   parent,
   onDone,
   onOpen,
+  onInstallHerdr,
   onClose,
 }: {
   sessions: SessionInfo[]
   parent?: NewSubagentParent
   onDone: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent) => void
   onOpen: (s: SessionInfo, pane: string) => void
+  onInstallHerdr?: (host: Host) => void
   onClose: () => void
 }) {
   // (Where one may be started: herdr's sessions, and tmux's — locked to parent's herdr session for subagents.)
   const herdrs = parent ? sessions.filter((s) => s.id === parent.sessionId && herdrOf(s)) : sessions.filter((s) => herdrOf(s) || s.persistence === 'tmux')
+  const [availHosts, setAvailHosts] = useState<Host[]>([])
+  const [installHostId, setInstallHostId] = useState<number>(0)
+  const [inlineInstallHost, setInlineInstallHost] = useState<Host | null>(null)
+  useEffect(() => {
+    if (herdrs.length > 0 || parent) return
+    let alive = true
+    void api<Host[]>('GET', '/api/hosts')
+      .then((list) => {
+        if (!alive) return
+        setAvailHosts(list)
+        const plainIds = new Set(sessions.map((s) => s.host_id).filter((id) => id > 0))
+        const preferred =
+          list.find((h) => plainIds.has(h.id) && h.capabilities?.herdr !== 'installed') ??
+          list.find((h) => h.capabilities?.herdr !== 'installed') ??
+          list[0]
+        if (preferred) setInstallHostId(preferred.id)
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [herdrs.length, parent, sessions])
   const [sid, setSid] = useState(parent?.sessionId ?? herdrs[0]?.id ?? '')
   const sess = herdrs.find((s) => s.id === sid)
   // (Folders the agents there work in, then the ones started from here lately.)
@@ -249,13 +274,65 @@ export function NewAgentDialog({
   const moreSummary = moreParts.join(' · ')
 
   if (!herdrs.length) {
+    if (inlineInstallHost) {
+      return (
+        <HerdrInstallDialog
+          hostId={inlineInstallHost.id}
+          hostName={inlineInstallHost.name}
+          auth={inlineInstallHost.auth}
+          hostTarget={`${inlineInstallHost.username}@${inlineInstallHost.address}`}
+          onClose={() => {
+            setInlineInstallHost(null)
+            onClose()
+          }}
+        />
+      )
+    }
+    const chosenHost = availHosts.find((h) => h.id === installHostId) ?? availHosts[0] ?? null
     return (
       <Dialog title={t(parent ? 'newAgent.subagentTitle' : 'newAgent.title')} onClose={onClose} icon={parent ? <GitFork size={18} /> : <Bot size={18} />}>
         <p className="lead">{t('newAgent.noHerdr')}</p>
+        {!parent && availHosts.length > 0 && (
+          <div className="new-agent-herdr-box">
+            <p className="hint">{t('newAgent.installHerdrLead')}</p>
+            {availHosts.length > 1 && (
+              <label className="field">
+                <span>{t('herdrInstall.selectHost')}</span>
+                <select
+                  className="select"
+                  value={chosenHost?.id ?? ''}
+                  onChange={(e) => setInstallHostId(Number(e.target.value))}
+                >
+                  {availHosts.map((h) => (
+                    <option key={h.id} value={h.id}>
+                      {h.name} ({h.username}@{h.address})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+          </div>
+        )}
         <div className="dialog-actions">
-          <button className="btn" onClick={onClose}>
+          <button type="button" className="btn" onClick={onClose}>
             {t('common.close')}
           </button>
+          {!parent && chosenHost && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => {
+                if (onInstallHerdr) {
+                  onInstallHerdr(chosenHost)
+                } else {
+                  setInlineInstallHost(chosenHost)
+                }
+              }}
+            >
+              <Download size={15} aria-hidden="true" />
+              {t('herdrInstall.btn')}
+            </button>
+          )}
         </div>
       </Dialog>
     )

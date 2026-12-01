@@ -57,7 +57,8 @@ import { Rail, StatusBar, StatusItem, useWorkbench } from '../workbench'
 import { CorraldStatusBarItem } from '../components/CorraldStatusBarItem'
 import { readCachedCorrald, subscribeAdminCorraldPolicy, subscribeHostCorrald } from '../corraldApi'
 import { AccessTierBadge } from '../components/AccessTierBadge'
-import { applySessionFallbackMeta, createSessionInfoGuard, dismissPlainHintHost, HERDR_INSTALL_CMD, installHintSyncSeq, isCorraldEffectivelyRunning, isSessionFallbackMeta, PLAIN_HINT_EVENT, plainTerminalBannerModel, sessionExperienceLevel, syncHostInstallHintMuted, tmuxInstallCommand, type SessionInfoGuard } from '../terminal/accessHint'
+import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
+import { applySessionFallbackMeta, createSessionInfoGuard, dismissPlainHintHost, installHintSyncSeq, isCorraldEffectivelyRunning, isSessionFallbackMeta, PLAIN_HINT_EVENT, plainTerminalBannerModel, sessionExperienceLevel, syncHostInstallHintMuted, tmuxInstallCommand, type SessionInfoGuard } from '../terminal/accessHint'
 import { geminiPath, shellPath } from '../terminal/paths'
 import { agentWho, BellFilter, ChimeCounter, chime, oscNotice } from '../terminal/chime'
 import { keyboardIsUp } from '../keyboard'
@@ -2913,7 +2914,8 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       if (!pageGone.current) toast(errorText(e), true)
     }
   }
-  const plainTmuxCmd = tmuxInstallCommand(hostMeta?.capabilities?.os)
+  const [herdrInstallOpen, setHerdrInstallOpen] = useState(false)
+  const plainTmuxCmd = tmuxInstallCommand(hostMeta?.capabilities?.os, hostMeta?.capabilities?.distro)
   const copyPlainInstallCmd = async (which: 'herdr' | 'tmux', cmd: string) => {
     if (await copyToClipboard(cmd)) {
       setPlainCopied(which)
@@ -3043,12 +3045,14 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
             ctx={{
               hostId: info.host_id,
               hostName: info.host_name,
+              hostTarget: hostMeta ? `${hostMeta.username}@${hostMeta.address}` : undefined,
               level: sessionTier,
               auth: hostMeta?.auth,
               credentialUnreadable: hostMeta?.credential_unreadable,
               tmux: info.persistence === 'tmux' ? 'installed' : hostMeta?.capabilities?.tmux,
               herdr: info.persistence === 'herdr' ? 'installed' : hostMeta?.capabilities?.herdr,
               os: hostMeta?.capabilities?.os,
+              distro: hostMeta?.capabilities?.distro,
               corraldRunning: effectiveCorraldRunning,
               sessionPersistence: info.persistence,
               isPlainSession: info.persistence === 'none',
@@ -3057,6 +3061,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
             onCheckHost={() => navigate(`/hosts/${info.host_id}/edit?check=1`)}
             onSwitchToKey={() => navigate(`/hosts/${info.host_id}/edit?switchKey=1`)}
             onReopen={(kind) => void reopenSession(kind)}
+            onInstallHerdr={() => setHerdrInstallOpen(true)}
             onMuted={() => setHostMeta((h) => (h ? { ...h, install_hints_muted: true } : h))}
           />
         )}
@@ -3091,15 +3096,24 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
             <p className="term-plain-hint-text">{t(plainBanner.item.descKey)}</p>
             <div className="term-plain-hint-acts">
               {plainBanner.item.action === 'install_mux' && (
-                <button
-                  type="button"
-                  className="term-plain-hint-toggle"
-                  aria-expanded={plainInstallOpen}
-                  onClick={() => setPlainInstallOpen((o) => !o)}
-                >
-                  <span>{t(plainInstallOpen ? 'term.plainHint.hideInstall' : 'term.plainHint.howInstall')}</span>
-                  <ChevronDown size={14} className={'term-plain-hint-chev' + (plainInstallOpen ? ' is-open' : '')} aria-hidden="true" />
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className="term-plain-hint-toggle"
+                    onClick={() => setHerdrInstallOpen(true)}
+                  >
+                    <span>{t('herdrInstall.btn')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="term-plain-hint-toggle"
+                    aria-expanded={plainInstallOpen}
+                    onClick={() => setPlainInstallOpen((o) => !o)}
+                  >
+                    <span>{t(plainInstallOpen ? 'term.plainHint.hideInstall' : 'term.plainHint.howInstall')}</span>
+                    <ChevronDown size={14} className={'term-plain-hint-chev' + (plainInstallOpen ? ' is-open' : '')} aria-hidden="true" />
+                  </button>
+                </>
               )}
               {plainBanner.item.action === 'reopen_herdr' && (
                 <button
@@ -3168,16 +3182,13 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
               <div className="term-plain-hint-cmds">
                 <div className="term-plain-hint-cmd">
                   <span className="term-plain-hint-cmd-label">{t('term.plainHint.herdrLabel')}</span>
-                  <div className="term-plain-hint-cmd-box">
-                    <code>{HERDR_INSTALL_CMD}</code>
+                  <div className="access-tier-acts">
                     <button
                       type="button"
-                      className="term-plain-hint-copy"
-                      aria-label={plainCopied === 'herdr' ? t('common.copied') : t('common.copy')}
-                      title={plainCopied === 'herdr' ? t('common.copied') : t('common.copy')}
-                      onClick={() => void copyPlainInstallCmd('herdr', HERDR_INSTALL_CMD)}
+                      className="btn btn-primary"
+                      onClick={() => setHerdrInstallOpen(true)}
                     >
-                      {plainCopied === 'herdr' ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+                      {t('herdrInstall.btn')}
                     </button>
                   </div>
                 </div>
@@ -3377,6 +3388,23 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
           {info?.host_id ? <CorraldStatusBarItem hostId={info.host_id} hostName={info.host_name} /> : null}
           {statusClass !== 's-open' && <span>{statusText}</span>}
         </StatusBar>
+      )}
+      {herdrInstallOpen && info && (
+        <HerdrInstallDialog
+          hostId={info.host_id}
+          hostName={info.host_name}
+          auth={hostMeta?.auth}
+          hostTarget={hostMeta ? `${hostMeta.username}@${hostMeta.address}` : undefined}
+          onInstalled={(st) => {
+            if (st.host) {
+              setHostMeta(st.host)
+            } else if (st.capabilities) {
+              setHostMeta((h) => (h ? { ...h, capabilities: st.capabilities } : h))
+            }
+          }}
+          onOpenHerdr={() => void reopenSession('herdr')}
+          onClose={() => setHerdrInstallOpen(false)}
+        />
       )}
     </div>
   )

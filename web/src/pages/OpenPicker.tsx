@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
-import { Check, ChevronDown, Copy, CornerDownRight, Layers, LayoutGrid, Plus, SquareTerminal, X } from 'lucide-react'
-import { api, type Host, type HostChoices, type OpenChoice } from '../api'
+import { ChevronDown, CornerDownRight, Download, Layers, LayoutGrid, Plus, SquareTerminal, X } from 'lucide-react'
+import { api, type HerdrInstallStatus, type Host, type HostChoices, type OpenChoice } from '../api'
 import { relTime, t } from '../i18n'
 import { navigate } from '../router'
 import { usePrefs } from '../prefs'
 import { local } from '../storage'
-import { copyText, Dialog } from '../components/ui'
+import { Dialog } from '../components/ui'
 import { AccessTierBadge, AccessTierDetails, type AccessTierContext } from '../components/AccessTierBadge'
-import { dismissPlainHintHost, HERDR_INSTALL_CMD, hostExperienceLevel, shouldShowPickerHerdrHint, syncHostInstallHintMuted } from '../terminal/accessHint'
+import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
+import { dismissPlainHintHost, hostExperienceLevel, shouldShowPickerHerdrHint, syncHostInstallHintMuted } from '../terminal/accessHint'
 import { isDuplicateMuxName, validateMuxSessionName } from '../terminal/sessionRenamePolicy'
 
 // The last thing opened on a host, on this device: it is shown selected the
@@ -40,6 +41,8 @@ export function OpenPicker(props: {
   busy: boolean
   error?: string
   onClearError?: () => void
+  onHerdrInstalled?: (st: HerdrInstallStatus) => void
+  onOpenHerdr?: () => void
   onClose: () => void
   onPick: (c: OpenChoice) => void
 }) {
@@ -53,7 +56,7 @@ export function OpenPicker(props: {
   const [localErr, setLocalErr] = useState('')
   const [tierOpen, setTierOpen] = useState(false)
   const [herdrSuggestOpen, setHerdrSuggestOpen] = useState(false)
-  const [herdrCopied, setHerdrCopied] = useState(false)
+  const [installHerdrOpen, setInstallHerdrOpen] = useState(false)
   const [hostHintsMuted, setHostHintsMuted] = useState(!!host.install_hints_muted)
   useEffect(() => {
     setHostHintsMuted(syncHostInstallHintMuted(host.id, !!host.install_hints_muted, syncSeq))
@@ -74,12 +77,14 @@ export function OpenPicker(props: {
   const tierCtx: AccessTierContext = {
     hostId: host.id,
     hostName: host.name,
+    hostTarget: `${host.username}@${host.address}`,
     level,
     auth: host.auth,
     credentialUnreadable: host.credential_unreadable,
     tmux: tmuxState,
     herdr: herdrState,
     os: host.capabilities?.os,
+    distro: host.capabilities?.distro,
     corraldRunning,
     installHintsMuted: hostHintsMuted,
   }
@@ -99,12 +104,6 @@ export function OpenPicker(props: {
       await api('PUT', `/api/hosts/${host.id}/install-hints`, { muted: true })
     } catch {
       /* local dismissal already persisted */
-    }
-  }
-  const copyHerdr = async () => {
-    if (await copyText(HERDR_INSTALL_CMD)) {
-      setHerdrCopied(true)
-      window.setTimeout(() => setHerdrCopied(false), 1500)
     }
   }
   // Focus starts on the remembered choice, else the first one (not on the
@@ -219,6 +218,10 @@ export function OpenPicker(props: {
               props.onClose()
               navigate(`/hosts/${host.id}/edit?switchKey=1`)
             }}
+            onInstallHerdr={() => {
+              setTierOpen(false)
+              setInstallHerdrOpen(true)
+            }}
             onMuted={() => setHostHintsMuted(true)}
           />
         </div>
@@ -324,18 +327,14 @@ export function OpenPicker(props: {
             </button>
             {herdrSuggestOpen && (
               <div className="pick-herdr-suggest-body">
-                <span className="access-tier-cmd-label">{t('term.plainHint.herdrLabel')}</span>
-                <div className="access-tier-cmd-box">
-                  <code>{HERDR_INSTALL_CMD}</code>
-                  <button
-                    type="button"
-                    className="btn access-tier-copy"
-                    aria-label={t('common.copy')}
-                    onClick={() => void copyHerdr()}
-                  >
-                    {herdrCopied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => setInstallHerdrOpen(true)}
+                >
+                  <Download size={15} aria-hidden="true" />
+                  {t('herdrInstall.btn')}
+                </button>
                 <div className="pick-herdr-suggest-acts">
                   <button type="button" className="link-btn" onClick={() => void muteForHost()}>
                     {t('access.act.muteHost')}
@@ -351,6 +350,17 @@ export function OpenPicker(props: {
         <p className="sr-only" role="status">
           {t('hosts.connecting')}
         </p>
+      )}
+      {installHerdrOpen && (
+        <HerdrInstallDialog
+          hostId={host.id}
+          hostName={host.name}
+          auth={host.auth}
+          hostTarget={`${host.username}@${host.address}`}
+          onInstalled={(st) => props.onHerdrInstalled?.(st)}
+          onOpenHerdr={props.onOpenHerdr}
+          onClose={() => setInstallHerdrOpen(false)}
+        />
       )}
     </Dialog>
   )

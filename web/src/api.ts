@@ -37,6 +37,8 @@ export interface Bootstrap {
   user: Me | null
   oidc?: { enabled: boolean; button: string } // single sign-on is set up
   local_login?: 'all' | 'admins' | 'off' // who may sign in with a password
+  herdr_install?: boolean // gateway bundles herdr binaries for one-click install
+  herdr_version?: string // bundled herdr version (e.g. "0.9.5")
 }
 
 export type CapState = 'installed' | 'missing' | 'unknown'
@@ -50,7 +52,31 @@ export interface HostCapabilities {
   os?: string
   arch?: string
   machine?: string
+  distro?: string
   checked_at?: number
+}
+
+export interface HerdrInstallStatus {
+  available: boolean
+  bundled_version?: string
+  state: 'idle' | 'running' | 'succeeded' | 'failed'
+  step?: string
+  op_id?: string
+  installed_version?: string
+  installed_path?: string
+  error?: string
+  detail?: string
+  os?: string
+  arch?: string
+  machine?: string
+  distro?: string
+  existing_version?: string
+  can_replace?: boolean
+  expected?: string
+  got?: string
+  host?: Host
+  capabilities?: HostCapabilities
+  updated_at?: number
 }
 
 export interface Host {

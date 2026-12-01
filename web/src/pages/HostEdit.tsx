@@ -611,6 +611,7 @@ export function HostEditPage({ id }: { id?: number }) {
         <HostCapabilitiesSection
           hostId={id}
           hostName={name}
+          hostTarget={username && address ? `${username}@${address}` : undefined}
           editing={editing}
           auth={auth}
           credentialUnreadable={credentialUnreadable}
@@ -622,6 +623,10 @@ export function HostEditPage({ id }: { id?: number }) {
           checking={checking}
           onRecheck={() => void testOnly()}
           onSwitchToKey={openSwitchToKey}
+          onCapsChange={(nextCaps, nextHost) => {
+            setCapabilities(nextCaps)
+            if (nextHost) setCorraldRunning(!!nextHost.corrald_running)
+          }}
         />
       )}
       {editing && loaded && <AskHookRow hostId={id} hostName={name} />}

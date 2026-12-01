@@ -47,6 +47,18 @@ if command -v herdr >/dev/null 2>&1; then
 else
   say herdr missing
 fi
+if [ -r /etc/os-release ]; then
+  did=
+  dlike=
+  while IFS= read -r l; do
+    case "$l" in
+      ID=*) [ -z "$did" ] && did=${l#ID=} ;;
+      ID_LIKE=*) [ -z "$dlike" ] && dlike=${l#ID_LIKE=} ;;
+    esac
+  done < /etc/os-release
+  [ -n "$did" ] && say distro "$did"
+  [ -n "$dlike" ] && say distro_like "$dlike"
+fi
 `
 
 // hostCapsCommand returns the exact remote command executed during a host
@@ -191,11 +203,16 @@ func parseHostCapabilities(out, nonce string, checkedAt int64) *store.HostCapabi
 		}
 		kv[k] = v
 	}
+	distro := strings.Trim(cleanField(kv["distro"], 32), "\"'")
+	if distro == "" {
+		distro = strings.Trim(cleanField(kv["distro_like"], 32), "\"'")
+	}
 	caps := &store.HostCapabilities{
 		Tmux:      parseCapState(kv["tmux"]),
 		Herdr:     parseCapState(kv["herdr"]),
 		OS:        cleanField(kv["os"], 32),
 		Machine:   cleanField(kv["machine"], 32),
+		Distro:    distro,
 		CheckedAt: checkedAt,
 	}
 	caps.Arch = normalizeArch(caps.Machine)

@@ -579,6 +579,7 @@ func (s *Server) Close() {
 	s.stopRecordings()
 	s.files.shutdown()
 	s.code.shutdown()
+	s.herdrInstall.shutdown()
 	s.fwd.shutdown()
 	s.picks.shutdown()
 }

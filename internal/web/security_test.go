@@ -56,6 +56,8 @@ func TestRouteTableIsExplicit(t *testing.T) {
 		"GET /api/hosts/{id}/code":                  false,
 		"POST /api/hosts/{id}/code":                 false,
 		"POST /api/hosts/{id}/code/stop":            false,
+		"GET /api/hosts/{id}/install-herdr":         false,
+		"POST /api/hosts/{id}/install-herdr":        false,
 		"GET /api/corrald/readme":                   false,
 		"GET /api/corrald/changelog":                false,
 		"POST /api/corrald/changelog/seen":          false,
@@ -125,6 +127,8 @@ func TestCrossUserAccessIsNotFound(t *testing.T) {
 		{"DELETE", hostPath, nil},
 		{"GET", hostPath + "/hostkey", nil},
 		{"DELETE", hostPath + "/hostkey", nil},
+		{"GET", hostPath + "/install-herdr", nil},
+		{"POST", hostPath + "/install-herdr", nil},
 		{"GET", hostPath + "/corrald", nil},
 		{"POST", hostPath + "/corrald/hint/shown", nil},
 		{"POST", hostPath + "/corrald/hint/dismiss", nil},
@@ -509,7 +513,8 @@ func TestRemoteExecCallSitesAreReviewed(t *testing.T) {
 		"corrald/gw/dist.go: return cmd.Output()":                                                          true, // gateway startup: executes bundled local corrald binary with fixed subcommand ("version" or "manifest") to read metadata
 		"web/corrald_agent.go: return sshx.Output(ctx, sess.Client(), convoTailsCommand(logs), maxBytes)":  true, // fixed read-only tail script fallback when corrald convo.tails is unavailable; quoted paths of discovered agent logs
 		"web/host_caps.go: out, err := sshx.Exec(pctx, c, hostCapsCommand(nonce), 16<<10, sshx.ExecOptions{": true, // fixed read-only POSIX script probing uname -s/-m, tmux -V, and herdr --version over an existing test-connection SSH client; only argument is a gateway-generated hex nonce, shell-quoted
-		"corrald/gw/exec.go: res, err := sshx.Exec(ctx, c, cmd, limit, opt)":                               true, // corrald gateway installer/lifecycle: single exec helper running only fixed scripts from corrald/gw/commands.go with sshx.QuoteShell arguments
+		"herdr/installer.go: return sshx.Exec(ctx, c, cmd, limit, sshx.ExecOptions{":                         true, // herdr gateway installer: single exec helper running only fixed POSIX scripts in internal/herdr/installer.go (probe, prepare dirs, verify --version, atomic mv, cleanup temp) with gateway-generated arguments quoted via sshx.QuoteShell
+		"corrald/gw/exec.go: res, err := sshx.Exec(ctx, c, cmd, limit, opt)":                                 true, // corrald gateway installer/lifecycle: single exec helper running only fixed scripts from corrald/gw/commands.go with sshx.QuoteShell arguments
 	}
 	re := regexp.MustCompile(`\.(Start|Run|Output|CombinedOutput|Exec|StartProcess)\(|SendRequest\("exec"`)
 	root, _ := filepath.Abs("..")

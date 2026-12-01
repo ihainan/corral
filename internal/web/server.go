@@ -22,6 +22,7 @@ import (
 	"github.com/ihainan/corral/internal/auth"
 	"github.com/ihainan/corral/internal/config"
 	"github.com/ihainan/corral/internal/corrald/gw"
+	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/netguard"
 	"github.com/ihainan/corral/internal/notify"
 	"github.com/ihainan/corral/internal/perf"
@@ -132,6 +133,8 @@ type Server struct {
 	perfDaily    *corraldPerfDaily
 	corrald      *gw.Manager
 	corraldHints corraldHintTracker
+	herdrDist    *herdr.Dist
+	herdrInstall herdrInstallManager
 	events       *eventHub
 }
 
@@ -198,6 +201,7 @@ func New(d Deps) *Server {
 		s.cancelRestores(userID, 0)
 		s.closeUserForwards(userID)
 		s.forgetUserCode(userID)
+		s.forgetUserHerdrInstall(userID)
 		s.corraldHints.forgetUser(userID)
 		s.invalidateNotifyPrefs(userID)
 		if s.notifier != nil {
@@ -224,6 +228,7 @@ func New(d Deps) *Server {
 	}
 	s.perfDaily = newCorraldPerfDaily(s.store, s.log, 0, nil)
 	s.initCorrald()
+	s.initHerdrDist()
 	if s.cfg.DataDir != "" {
 		if err := s.startRecordings(); err != nil {
 			s.log.Error("cannot prepare session recordings; sessions are not recorded", "err", err)
@@ -290,6 +295,8 @@ func (s *Server) registerRoutes() {
 	s.handle("DELETE /api/hosts/{id}", SignedIn, s.apiDeleteHost)
 	s.handle("GET /api/hosts/{id}/hostkey", SignedIn, s.apiGetHostKey)
 	s.handle("PUT /api/hosts/{id}/install-hints", SignedIn, s.apiSetHostInstallHints)
+	s.handle("GET /api/hosts/{id}/install-herdr", SignedIn, s.apiGetHerdrInstall)
+	s.handle("POST /api/hosts/{id}/install-herdr", SignedIn, s.apiInstallHerdr)
 
 	s.handle("GET /api/credentials", SignedIn, s.apiListCredentials)
 	s.handle("POST /api/credentials", SignedIn, s.apiCreateCredential)

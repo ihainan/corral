@@ -83,6 +83,14 @@ If any stored secret cannot be decrypted by either key, the gateway still starts
 | `CORRAL_GATEWAY_ID` | hostname of `CORRAL_PUBLIC_URL` | Stable gateway identifier written into per-host `corrald` authorization bindings. Set explicitly if the gateway's public hostname may change while keeping existing host authorizations. |
 | `CORRAL_CORRALD_DISABLED` | `off` | Administrator kill-switch (`on`/`true`/`1` or `off`/`false`/`0`) that disables installing or using `corrald` across all hosts. |
 
+## Bundled `herdr` installer
+
+See [One-click `herdr` installation](herdr-install.md) for bundled versions, SHA-256 verification, install paths, and uninstallation.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CORRAL_HERDR_DIR` | `herdr/` next to the `corral` executable (`/usr/local/share/corral/herdr` in the container image) | Directory containing `<os>-<arch>/herdr` binaries (`linux-amd64`, `linux-arm64`, `darwin-amd64`, `darwin-arm64`) and `version.json`. If missing or empty, one-click installation falls back to manual install instructions. |
+
 ## Single sign-on
 
 See [Single sign-on](single-sign-on.md) for setup instructions, security behavior, and provider examples.

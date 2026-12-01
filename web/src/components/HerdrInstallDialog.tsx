@@ -1,0 +1,465 @@
+import { useCallback, useEffect, useRef, useState, type FormEvent, type SyntheticEvent } from 'react'
+import { Check, CheckCircle2, Copy, Download, Loader2, ShieldAlert, TriangleAlert } from 'lucide-react'
+import { api, ApiError, errorText, type HerdrInstallStatus } from '../api'
+import { t } from '../i18n'
+import { copyText, Dialog, Field } from './ui'
+import { HERDR_INSTALL_CMD } from '../terminal/accessHint'
+import {
+  classifyHerdrInstallView,
+  HERDR_MIN_VERSION,
+  herdrErrorKey,
+  herdrStepIndex,
+  herdrStepLabelKey,
+} from '../terminal/herdrInstallLogic'
+
+export interface HerdrInstallDialogProps {
+  hostId: number
+  hostName: string
+  auth?: 'password' | 'key' | 'ask'
+  hostTarget?: string
+  onInstalled?: (status: HerdrInstallStatus) => void
+  onOpenHerdr?: () => void
+  onClose: () => void
+}
+
+const stopPortalEvent = (e: SyntheticEvent) => {
+  e.stopPropagation()
+}
+
+export function HerdrInstallDialog({
+  hostId,
+  hostName,
+  auth,
+  hostTarget,
+  onInstalled,
+  onOpenHerdr,
+  onClose,
+}: HerdrInstallDialogProps) {
+  const [status, setStatus] = useState<HerdrInstallStatus | null>(null)
+  const [loadErr, setLoadErr] = useState('')
+  const [submitting, setSubmitting] = useState(false)
+  const [forceConfirm, setForceConfirm] = useState(false)
+  const [needPassword, setNeedPassword] = useState(auth === 'ask')
+  const [password, setPassword] = useState('')
+  const [passwordErr, setPasswordErr] = useState('')
+  const [copiedManual, setCopiedManual] = useState(false)
+
+  const mountedRef = useRef(true)
+  const notifiedOpRef = useRef<string>('')
+  const onInstalledRef = useRef(onInstalled)
+  onInstalledRef.current = onInstalled
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    if (auth === 'ask') setNeedPassword(true)
+  }, [auth])
+
+  const notifyIfSucceeded = useCallback((next: HerdrInstallStatus) => {
+    if (next.state !== 'succeeded') return
+    const key = next.op_id || String(next.updated_at || 'done')
+    if (notifiedOpRef.current === key) return
+    notifiedOpRef.current = key
+    onInstalledRef.current?.(next)
+  }, [])
+
+  const fetchStatus = useCallback(async () => {
+    try {
+      const st = await api<HerdrInstallStatus>('GET', `/api/hosts/${hostId}/install-herdr`)
+      if (!mountedRef.current) return
+      setLoadErr('')
+      setStatus(st)
+      notifyIfSucceeded(st)
+    } catch (e) {
+      if (!mountedRef.current) return
+      setLoadErr(errorText(e))
+    }
+  }, [hostId, notifyIfSucceeded])
+
+  // Load current status on mount so returning mid-install or after completion
+  // immediately displays live progress or the final result.
+  useEffect(() => {
+    notifiedOpRef.current = ''
+    setStatus(null)
+    setLoadErr('')
+    setForceConfirm(false)
+    setPassword('')
+    setPasswordErr('')
+    void fetchStatus()
+  }, [fetchStatus])
+
+  // Poll while installation is running in the background on the gateway.
+  useEffect(() => {
+    if (status?.state !== 'running') return
+    const timer = window.setInterval(() => {
+      void fetchStatus()
+    }, 500)
+    return () => window.clearInterval(timer)
+  }, [status?.state, fetchStatus])
+
+  const startInstall = async (opts?: { replace?: boolean; acceptFingerprint?: string; pw?: string }) => {
+    if (submitting) return
+    const usePassword = opts?.pw !== undefined ? opts.pw : password
+    if (needPassword && !usePassword) {
+      setPasswordErr(t('herdrInstall.askPasswordHint'))
+      return
+    }
+    setSubmitting(true)
+    setPasswordErr('')
+    setLoadErr('')
+    setForceConfirm(false)
+    try {
+      const body: Record<string, unknown> = {}
+      if (usePassword) body.password = usePassword
+      if (opts?.replace) body.replace = true
+      if (opts?.acceptFingerprint) body.accept_fingerprint = opts.acceptFingerprint
+      const next = await api<HerdrInstallStatus>('POST', `/api/hosts/${hostId}/install-herdr`, body)
+      if (!mountedRef.current) return
+      // Never retain temporary password in component state after sending once.
+      setPassword('')
+      setStatus(next)
+      notifyIfSucceeded(next)
+    } catch (e) {
+      if (!mountedRef.current) return
+      if (e instanceof ApiError) {
+        if (e.code === 'password_required') {
+          setNeedPassword(true)
+          setPasswordErr('')
+          setForceConfirm(true)
+          setSubmitting(false)
+          return
+        }
+        if (e.code === 'install_in_progress') {
+          void fetchStatus()
+          setSubmitting(false)
+          return
+        }
+        setStatus((prev) => ({
+          available: e.code !== 'herdr_unavailable' && (prev?.available ?? true),
+          bundled_version: prev?.bundled_version,
+          state: 'failed',
+          error: e.code,
+          detail: e.human,
+        }))
+      } else {
+        setLoadErr(errorText(e))
+      }
+    } finally {
+      if (mountedRef.current) setSubmitting(false)
+    }
+  }
+
+  const copyManual = async () => {
+    if (await copyText(HERDR_INSTALL_CMD)) {
+      setCopiedManual(true)
+      window.setTimeout(() => setCopiedManual(false), 1500)
+    }
+  }
+
+  const view = classifyHerdrInstallView(status, { forceConfirm, loadFailed: !!loadErr })
+  const bundledVersion = status?.bundled_version || HERDR_MIN_VERSION
+  const stepInfo = herdrStepIndex(status?.step)
+  const stepText = t('herdrInstall.stepCounter', {
+    step: t(herdrStepLabelKey(status?.step)),
+    i: stepInfo.current,
+    n: stepInfo.total,
+  })
+  const platformText = [status?.os, status?.arch || status?.machine].filter(Boolean).join(' · ')
+
+  const title =
+    view === 'running'
+      ? t('herdrInstall.installing')
+      : view === 'succeeded'
+        ? t('herdrInstall.doneTitle')
+        : view === 'conflict'
+          ? t('herdrInstall.conflictTitle')
+          : view === 'unsupported'
+            ? t('herdrInstall.unsupportedTitle')
+            : view === 'unavailable'
+              ? t('herdrInstall.unavailableTitle')
+              : view === 'hostkey'
+                ? t('hostkey.title')
+                : view === 'error'
+                  ? t('herdrInstall.failedTitle')
+                  : t('herdrInstall.title')
+
+  const icon =
+    view === 'succeeded' ? (
+      <CheckCircle2 size={18} />
+    ) : view === 'conflict' || view === 'hostkey' ? (
+      <ShieldAlert size={18} />
+    ) : view === 'error' || view === 'unsupported' || view === 'unavailable' ? (
+      <TriangleAlert size={18} />
+    ) : view === 'running' ? (
+      <Loader2 size={18} className="herdr-install-spin" />
+    ) : (
+      <Download size={18} />
+    )
+
+  const tone =
+    view === 'conflict' || view === 'hostkey' || view === 'unsupported' || view === 'unavailable'
+      ? 'warn'
+      : view === 'error'
+        ? 'danger'
+        : undefined
+
+  const passwordSection = needPassword ? (
+    <div className="herdr-install-pw">
+      <p className="hint">
+        {hostTarget
+          ? t('connect.passwordBody', { target: hostTarget })
+          : t('herdrInstall.askPasswordHint')}
+      </p>
+      <Field label={t('host.password')} htmlFor="herdr-install-pw" error={passwordErr}>
+        <input
+          id="herdr-install-pw"
+          className="input"
+          type="password"
+          autoComplete="off"
+          value={password}
+          disabled={submitting}
+          onChange={(e) => {
+            setPassword(e.target.value)
+            if (passwordErr) setPasswordErr('')
+          }}
+          required
+        />
+      </Field>
+    </div>
+  ) : null
+
+  const manualBox = (
+    <div className="access-tier-cmd">
+      <span className="access-tier-cmd-label">{t('herdrInstall.manualLabel')}</span>
+      <div className="access-tier-cmd-box">
+        <code>{HERDR_INSTALL_CMD}</code>
+        <button
+          type="button"
+          className="btn access-tier-copy"
+          aria-label={copiedManual ? t('common.copied') : t('common.copy')}
+          title={copiedManual ? t('common.copied') : t('common.copy')}
+          onClick={() => void copyManual()}
+        >
+          {copiedManual ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+        </button>
+      </div>
+    </div>
+  )
+
+  const submitForm = (e: FormEvent, opts?: { replace?: boolean; acceptFingerprint?: string }) => {
+    e.preventDefault()
+    void startInstall(opts)
+  }
+
+  return (
+    <span
+      className="access-tier-portal-stop"
+      onClick={stopPortalEvent}
+      onDoubleClick={stopPortalEvent}
+      onPointerDown={stopPortalEvent}
+      onPointerUp={stopPortalEvent}
+      onMouseDown={stopPortalEvent}
+      onKeyDown={stopPortalEvent}
+    >
+      <Dialog
+        title={title}
+        sub={hostName}
+        icon={icon}
+        tone={tone}
+        onClose={onClose}
+        className="herdr-install-dialog"
+      >
+        {view === 'loading' && <p className="loading">{t('common.loading')}</p>}
+
+        {view === 'unavailable' && (
+          <>
+            <p className="lead">{t('herdrInstall.unavailableBody')}</p>
+            {manualBox}
+            <div className="dialog-actions">
+              <button type="button" className="btn btn-primary" onClick={onClose}>
+                {t('common.close')}
+              </button>
+            </div>
+          </>
+        )}
+
+        {view === 'confirm' && (
+          <form className="herdr-install-form" onSubmit={(e) => submitForm(e)}>
+            <p className="lead">{t('herdrInstall.lead')}</p>
+            <ul className="herdr-install-facts">
+              <li>{t('herdrInstall.factPath')}</li>
+              <li>{t('herdrInstall.factNoRoot')}</li>
+              <li>{t('herdrInstall.factOffline')}</li>
+              <li>{t('herdrInstall.factVersion', { version: bundledVersion })}</li>
+            </ul>
+            {passwordSection}
+            <p className="hint">{t('herdrInstall.uninstallHint')}</p>
+            <div className="dialog-actions">
+              <button type="button" className="btn" onClick={onClose} disabled={submitting}>
+                {t('common.cancel')}
+              </button>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={submitting || (needPassword && !password)}
+              >
+                {submitting ? t('herdrInstall.starting') : t('herdrInstall.confirm')}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {view === 'running' && (
+          <>
+            <div className="herdr-install-progress" role="status" aria-live="polite">
+              <div className="herdr-install-step-row">
+                <span className="herdr-install-step-text">{stepText}</span>
+              </div>
+              <div className="herdr-install-bar" aria-hidden="true">
+                <span
+                  className="herdr-install-bar-fill"
+                  style={{ width: `${Math.round((stepInfo.current / stepInfo.total) * 100)}%` }}
+                />
+              </div>
+              <p className="hint">{t('herdrInstall.backgroundNote')}</p>
+            </div>
+            <div className="dialog-actions">
+              <button type="button" className="btn" onClick={onClose}>
+                {t('herdrInstall.hideBackground')}
+              </button>
+            </div>
+          </>
+        )}
+
+        {view === 'conflict' && (
+          <form className="herdr-install-form" onSubmit={(e) => submitForm(e, { replace: true })}>
+            <p className="lead">
+              {t('herdrInstall.conflictBody', {
+                ver: status?.existing_version
+                  ? t('herdrInstall.conflictVer', { version: status.existing_version })
+                  : '',
+              })}
+            </p>
+            {passwordSection}
+            <div className="dialog-actions">
+              <button type="button" className="btn" onClick={onClose} disabled={submitting}>
+                {t('common.cancel')}
+              </button>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={submitting || (needPassword && !password)}
+              >
+                {submitting
+                  ? t('herdrInstall.starting')
+                  : t('herdrInstall.replaceBtn', { version: bundledVersion })}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {view === 'unsupported' && (
+          <>
+            <p className="lead">
+              {status?.error === 'unknown_platform' || !platformText
+                ? t('herdrInstall.unknownPlatformBody')
+                : t('herdrInstall.unsupportedBody', { platform: platformText })}
+            </p>
+            {manualBox}
+            <div className="dialog-actions">
+              <button type="button" className="btn btn-primary" onClick={onClose}>
+                {t('common.close')}
+              </button>
+            </div>
+          </>
+        )}
+
+        {view === 'hostkey' && (
+          <form
+            className="herdr-install-form"
+            onSubmit={(e) => submitForm(e, { acceptFingerprint: status?.got })}
+          >
+            <p className="lead">{t('hostkey.body', { name: hostName })}</p>
+            <dl className="hostkey-compare">
+              <dt>{t('hostkey.expected')}</dt>
+              <dd className="mono">{status?.expected}</dd>
+              <dt>{t('hostkey.got')}</dt>
+              <dd className="mono">{status?.got}</dd>
+            </dl>
+            {passwordSection}
+            <div className="dialog-actions">
+              <button type="button" className="btn" onClick={onClose} disabled={submitting}>
+                {t('common.cancel')}
+              </button>
+              <button
+                type="submit"
+                className="btn btn-danger"
+                disabled={submitting || (needPassword && !password)}
+              >
+                {t('hostkey.trust')}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {view === 'error' && (
+          <form className="herdr-install-form" onSubmit={(e) => submitForm(e)}>
+            <p className="lead herdr-install-err-body" role="alert">
+              {loadErr || t(herdrErrorKey(status?.error))}
+            </p>
+            {status?.detail && status.detail !== loadErr && (
+              <p className="herdr-install-detail">{status.detail}</p>
+            )}
+            {passwordSection}
+            <div className="dialog-actions">
+              <button type="button" className="btn" onClick={onClose} disabled={submitting}>
+                {t('common.close')}
+              </button>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={submitting || (needPassword && !password)}
+              >
+                {submitting ? t('herdrInstall.starting') : t('herdrInstall.retry')}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {view === 'succeeded' && (
+          <>
+            <p className="lead" role="status">
+              {t('herdrInstall.doneBody', {
+                version: status?.installed_version || bundledVersion,
+                path: status?.installed_path || '~/.local/bin/herdr',
+              })}
+            </p>
+            <p className="hint">{t('herdrInstall.uninstallHint')}</p>
+            <div className="dialog-actions">
+              <button type="button" className="btn" onClick={onClose}>
+                {t('common.close')}
+              </button>
+              {onOpenHerdr && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => {
+                    onClose()
+                    onOpenHerdr()
+                  }}
+                >
+                  {t('herdrInstall.openHerdr')}
+                </button>
+              )}
+            </div>
+          </>
+        )}
+      </Dialog>
+    </span>
+  )
+}

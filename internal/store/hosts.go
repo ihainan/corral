@@ -33,6 +33,7 @@ type HostCapabilities struct {
 	OS           string `json:"os,omitempty"`
 	Arch         string `json:"arch,omitempty"`
 	Machine      string `json:"machine,omitempty"`
+	Distro       string `json:"distro,omitempty"`
 	CheckedAt    int64  `json:"checked_at,omitempty"`
 }
 

@@ -1,0 +1,527 @@
+package web
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/pkg/sftp"
+	"golang.org/x/crypto/ssh"
+
+	"github.com/ihainan/corral/internal/herdr"
+	"github.com/ihainan/corral/internal/store"
+	"github.com/ihainan/corral/internal/testutil"
+)
+
+func makeFakeHerdrDist(t *testing.T, scriptBody string, platforms ...string) *herdr.Dist {
+	t.Helper()
+	dir := t.TempDir()
+	if len(platforms) == 0 {
+		platforms = []string{"linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64"}
+	}
+	for _, plat := range platforms {
+		pdir := filepath.Join(dir, plat)
+		if err := os.MkdirAll(pdir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pdir, "herdr"), []byte(scriptBody), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "version.json"), []byte(`{"version":"0.9.5"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dist, err := herdr.LoadDist(dir)
+	if err != nil {
+		t.Fatalf("LoadDist: %v", err)
+	}
+	return dist
+}
+
+const fakeHerdrOKScript = `#!/bin/sh
+if [ "$1" = "--version" ] || [ "$1" = "version" ]; then
+  echo "herdr 0.9.5"
+  exit 0
+fi
+if [ "$1" = "session" ] && [ "$2" = "list" ]; then
+  echo '{"sessions":[]}'
+  exit 0
+fi
+exit 0
+`
+
+func dialHerdrTestSSH(t *testing.T, srv *testutil.SSHServer) *ssh.Client {
+	t.Helper()
+	cfg := &ssh.ClientConfig{
+		User:            "alice",
+		Auth:            []ssh.AuthMethod{ssh.Password("alice-pass")},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         5 * time.Second,
+	}
+	c, err := ssh.Dial("tcp", srv.Addr.String(), cfg)
+	if err != nil {
+		t.Fatalf("ssh.Dial: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return c
+}
+
+// 1. Platform selection: linux amd64/arm64, unknown arch, macOS (present & absent), unreadable arch/OS.
+func TestHerdrDistPlatformSelection(t *testing.T) {
+	fullDist := makeFakeHerdrDist(t, fakeHerdrOKScript, "linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64")
+	linuxOnlyDist := makeFakeHerdrDist(t, fakeHerdrOKScript, "linux-amd64", "linux-arm64")
+
+	cases := []struct {
+		name     string
+		dist     *herdr.Dist
+		rawOS    string
+		rawMach  string
+		wantOS   string
+		wantArch string
+		wantCode string
+	}{
+		{"linux amd64", fullDist, "Linux", "x86_64", "linux", "amd64", ""},
+		{"linux arm64", fullDist, "Linux", "aarch64", "linux", "arm64", ""},
+		{"macos arm64 bundled", fullDist, "Darwin", "arm64", "darwin", "arm64", ""},
+		{"macos amd64 bundled", fullDist, "Darwin", "x86_64", "darwin", "amd64", ""},
+		{"macos unsupported when linux-only", linuxOnlyDist, "Darwin", "arm64", "", "", herdr.ErrCodeUnsupportedPlatform},
+		{"unknown arch riscv64", fullDist, "Linux", "riscv64", "", "", herdr.ErrCodeUnsupportedPlatform},
+		{"unknown os freebsd", fullDist, "FreeBSD", "amd64", "", "", herdr.ErrCodeUnsupportedPlatform},
+		{"unreadable empty arch", fullDist, "Linux", "", "", "", herdr.ErrCodeUnknownPlatform},
+		{"unreadable empty os", fullDist, "", "x86_64", "", "", herdr.ErrCodeUnknownPlatform},
+		{"unreadable both empty", fullDist, "", "", "", "", herdr.ErrCodeUnknownPlatform},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bin, ierr := tc.dist.Select(tc.rawOS, tc.rawMach)
+			if tc.wantCode != "" {
+				if ierr == nil {
+					t.Fatalf("expected error %q, got binary %+v", tc.wantCode, bin)
+				}
+				if ierr.Code != tc.wantCode {
+					t.Fatalf("error code = %q, want %q (detail=%q)", ierr.Code, tc.wantCode, ierr.Detail)
+				}
+				return
+			}
+			if ierr != nil {
+				t.Fatalf("unexpected error: %v", ierr)
+			}
+			if bin.OS != tc.wantOS || bin.Arch != tc.wantArch {
+				t.Fatalf("selected %s/%s, want %s/%s", bin.OS, bin.Arch, tc.wantOS, tc.wantArch)
+			}
+		})
+	}
+}
+
+// 2. Upload & atomic placement:
+//   - mid-upload disconnect/failure leaves no partial file and no temp residue
+//   - existing non-Corral binary is never overwritten unless Replace=true
+//   - Corral-managed binary can be upgraded automatically
+//   - version verification failure rejects and cleans up temp file
+func TestHerdrInstallUploadSafetyAndPolicies(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("uses local POSIX sh execution")
+	}
+
+	t.Run("mid-upload failure leaves no half file or temp file", func(t *testing.T) {
+		home := t.TempDir()
+		srv := testutil.StartSSHServer(t, "alice", "alice-pass", home)
+		srv.HandleExec(testutil.ShellExec(home, func(string) bool { return true }))
+		c := dialHerdrTestSSH(t, srv)
+		dist := makeFakeHerdrDist(t, fakeHerdrOKScript)
+
+		_, ierr := herdr.Install(context.Background(), c, dist, herdr.InstallOptions{
+			TestHookAfterWrite: func(sc *sftp.Client, tmpPath string) error {
+				return errors.New("simulated connection drop mid-upload")
+			},
+		})
+		if ierr == nil {
+			t.Fatal("expected install failure on simulated mid-upload drop")
+		}
+		// Neither ~/.local/bin/herdr nor any .herdr.tmp.* file may remain.
+		if _, err := os.Stat(filepath.Join(home, ".local", "bin", "herdr")); !os.IsNotExist(err) {
+			t.Fatalf("expected no ~/.local/bin/herdr after failed upload, err=%v", err)
+		}
+		entries, _ := os.ReadDir(filepath.Join(home, ".local", "bin"))
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".herdr.tmp.") {
+				t.Fatalf("leftover temp file after failed upload: %s", e.Name())
+			}
+		}
+	})
+
+	t.Run("existing non-Corral herdr is not overwritten unless Replace=true", func(t *testing.T) {
+		home := t.TempDir()
+		binDir := filepath.Join(home, ".local", "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		userScript := "#!/bin/sh\necho 'herdr 0.9.4'\n"
+		finalPath := filepath.Join(binDir, "herdr")
+		if err := os.WriteFile(finalPath, []byte(userScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		srv := testutil.StartSSHServer(t, "alice", "alice-pass", home)
+		srv.HandleExec(testutil.ShellExec(home, func(string) bool { return true }))
+		c := dialHerdrTestSSH(t, srv)
+		dist := makeFakeHerdrDist(t, fakeHerdrOKScript)
+
+		// Default (Replace: false) must refuse and keep user's file intact.
+		_, ierr := herdr.Install(context.Background(), c, dist, herdr.InstallOptions{Replace: false})
+		if ierr == nil || ierr.Code != herdr.ErrCodeExistingBinary || !ierr.CanReplace {
+			t.Fatalf("want existing_binary with can_replace=true, got %+v", ierr)
+		}
+		if ierr.ExistingVersion != "0.9.4" {
+			t.Fatalf("existing_version = %q, want 0.9.4", ierr.ExistingVersion)
+		}
+		raw, _ := os.ReadFile(finalPath)
+		if string(raw) != userScript {
+			t.Fatalf("user binary was modified without Replace=true!")
+		}
+
+		// With Replace: true, it replaces atomically and writes Corral metadata.
+		res, ierr := herdr.Install(context.Background(), c, dist, herdr.InstallOptions{Replace: true})
+		if ierr != nil {
+			t.Fatalf("Install(Replace=true) failed: %+v", ierr)
+		}
+		if res.InstalledVersion != "0.9.5" || !res.Replaced {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		raw, _ = os.ReadFile(finalPath)
+		if string(raw) != fakeHerdrOKScript {
+			t.Fatalf("expected replaced script content")
+		}
+
+		// Subsequent Corral install succeeds WITHOUT Replace=true because it is now Corral-managed.
+		res2, ierr2 := herdr.Install(context.Background(), c, dist, herdr.InstallOptions{Replace: false})
+		if ierr2 != nil {
+			t.Fatalf("re-install over Corral-managed binary should succeed, got %+v", ierr2)
+		}
+		if res2.InstalledVersion != "0.9.5" {
+			t.Fatalf("unexpected re-install result: %+v", res2)
+		}
+	})
+
+	t.Run("version check failure reports error, cleans temp, preserves existing file", func(t *testing.T) {
+		home := t.TempDir()
+		srv := testutil.StartSSHServer(t, "alice", "alice-pass", home)
+		srv.HandleExec(testutil.ShellExec(home, func(string) bool { return true }))
+		c := dialHerdrTestSSH(t, srv)
+
+		// Bundled binary outputs an unsupported old version (< 0.9.5).
+		oldDist := makeFakeHerdrDist(t, "#!/bin/sh\necho 'herdr 0.9.1'\n")
+		_, ierr := herdr.Install(context.Background(), c, oldDist, herdr.InstallOptions{})
+		if ierr == nil || ierr.Code != herdr.ErrCodeVersionCheckFailed {
+			t.Fatalf("want version_check_failed for old version, got %+v", ierr)
+		}
+		if _, err := os.Stat(filepath.Join(home, ".local", "bin", "herdr")); !os.IsNotExist(err) {
+			t.Fatalf("broken binary should not have been placed at ~/.local/bin/herdr")
+		}
+		entries, _ := os.ReadDir(filepath.Join(home, ".local", "bin"))
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".herdr.tmp.") {
+				t.Fatalf("leftover temp file after version check failure: %s", e.Name())
+			}
+		}
+
+		// Bundled binary exits non-zero.
+		brokenDist := makeFakeHerdrDist(t, "#!/bin/sh\necho 'exec format error' >&2\nexit 126\n")
+		_, ierr = herdr.Install(context.Background(), c, brokenDist, herdr.InstallOptions{})
+		if ierr == nil || ierr.Code != herdr.ErrCodeVersionCheckFailed {
+			t.Fatalf("want version_check_failed for failing binary, got %+v", ierr)
+		}
+		entries, _ = os.ReadDir(filepath.Join(home, ".local", "bin"))
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".herdr.tmp.") {
+				t.Fatalf("leftover temp file after exec failure: %s", e.Name())
+			}
+		}
+	})
+}
+
+func waitHerdrInstallDone(t *testing.T, c *client, hostID int64) map[string]any {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	path := fmt.Sprintf("/api/hosts/%d/install-herdr", hostID)
+	for time.Now().Before(deadline) {
+		r := c.do("GET", path, nil)
+		mustStatus(t, r, http.StatusOK, "poll install-herdr")
+		j := r.json()
+		st, _ := j["state"].(string)
+		if st == herdrInstallSucceeded || st == herdrInstallFailed {
+			return j
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for herdr install to finish")
+	return nil
+}
+
+func makeCleanSysPath(t *testing.T) string {
+	t.Helper()
+	sys := filepath.Join(t.TempDir(), "sys")
+	if err := os.MkdirAll(sys, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, bin := range []string{"sh", "uname", "id", "mkdir", "chmod", "mv", "rm", "head"} {
+		if p, err := exec.LookPath(bin); err == nil {
+			_ = os.Symlink(p, filepath.Join(sys, bin))
+		}
+	}
+	return sys
+}
+
+// 3. HTTP API end-to-end:
+//   - non-owner rejected (404 per Corral ownership isolation)
+//   - concurrent install on same host rejected (409 install_in_progress)
+//   - install refreshes host capability cache & experience_level, and OpenPicker sees herdr
+//   - ask-password host requires temporary password, never persists or audits it
+//   - audit log records start & completion without leaking password
+func TestHerdrInstallAPIAndRefreshAndConcurrency(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("uses local POSIX sh execution")
+	}
+
+	h := newHarness(t)
+	h.srv.SetHerdrDist(makeFakeHerdrDist(t, fakeHerdrOKScript))
+	admin := h.admin()
+	alice := h.member(admin, "alice")
+	bob := h.member(admin, "bob")
+
+	home := t.TempDir()
+	srv := h.sshServer(home)
+	// Clean PATH without host tmux/herdr so probe sees only what Corral installs in ~/.local/bin.
+	cleanPath := makeCleanSysPath(t)
+	srv.HandleExec(testutil.ShellExec(home, func(string) bool { return true }, "PATH="+cleanPath))
+
+	// Create saved-password host for Alice.
+	r := alice.do("POST", "/api/hosts", map[string]any{
+		"name": "install-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass",
+	})
+	mustStatus(t, r, http.StatusCreated, "create host")
+	hostID := int64(r.json()["id"].(float64))
+
+	// Pre-seed capabilities as missing both tmux & herdr -> experience_level="basic".
+	aliceID := int64(alice.do("GET", "/api/me", nil).json()["id"].(float64))
+	if err := h.store.SaveHostCapabilities(context.Background(), aliceID, hostID, &store.HostCapabilities{
+		Tmux: store.CapMissing, Herdr: store.CapMissing, OS: "Linux", Arch: "amd64", CheckedAt: 1700000000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r = alice.do("GET", fmt.Sprintf("/api/hosts/%d", hostID), nil)
+	mustStatus(t, r, http.StatusOK, "get host before install")
+	if r.json()["experience_level"] != LevelBasic {
+		t.Fatalf("before install: experience_level=%v, want basic", r.json()["experience_level"])
+	}
+
+	// Non-owner (Bob) is rejected (404 per Corral's ownedHost policy).
+	r = bob.do("POST", fmt.Sprintf("/api/hosts/%d/install-herdr", hostID), nil)
+	if r.Status != http.StatusNotFound {
+		t.Fatalf("bob POST install-herdr: status=%d, want 404: %s", r.Status, r.Body)
+	}
+	r = bob.do("GET", fmt.Sprintf("/api/hosts/%d/install-herdr", hostID), nil)
+	if r.Status != http.StatusNotFound {
+		t.Fatalf("bob GET install-herdr: status=%d, want 404: %s", r.Status, r.Body)
+	}
+
+	// Start install via POST /api/hosts/{id}/install-herdr.
+	r = alice.do("POST", fmt.Sprintf("/api/hosts/%d/install-herdr", hostID), map[string]any{})
+	mustStatus(t, r, http.StatusAccepted, "start install-herdr")
+	done := waitHerdrInstallDone(t, alice, hostID)
+	if done["state"] != herdrInstallSucceeded {
+		t.Fatalf("install did not succeed: %+v", done)
+	}
+	if done["installed_version"] != "0.9.5" {
+		t.Fatalf("installed_version = %v, want 0.9.5", done["installed_version"])
+	}
+
+	// Capability cache & experience level refreshed immediately (basic -> standard).
+	r = alice.do("GET", fmt.Sprintf("/api/hosts/%d", hostID), nil)
+	mustStatus(t, r, http.StatusOK, "get host after install")
+	hj := r.json()
+	if hj["experience_level"] != LevelStandard {
+		t.Fatalf("after install: experience_level=%v, want standard", hj["experience_level"])
+	}
+	caps := hj["capabilities"].(map[string]any)
+	if caps["herdr"] != store.CapInstalled || caps["herdr_version"] != "0.9.5" {
+		t.Fatalf("unexpected refreshed capabilities: %+v", caps)
+	}
+
+	// Opening host now shows herdr in OpenPicker choices!
+	r = alice.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "cols": 80, "rows": 24, "open": nil})
+	mustStatus(t, r, http.StatusOK, "open picker after herdr install")
+	choose, ok := r.json()["choose"].(map[string]any)
+	if !ok || choose["herdr"] != true {
+		t.Fatalf("expected OpenPicker choose.herdr=true after install, got: %s", r.Body)
+	}
+
+	// Concurrency test: block SSH auth briefly so first install stays in-flight and second is rejected with 409.
+	var gateOnce sync.Once
+	inAuth := make(chan struct{})
+	releaseAuth := make(chan struct{})
+	srv.BeforeAuth(func() {
+		gateOnce.Do(func() {
+			close(inAuth)
+			<-releaseAuth
+		})
+	})
+	r1 := alice.do("POST", fmt.Sprintf("/api/hosts/%d/install-herdr", hostID), map[string]any{})
+	mustStatus(t, r1, http.StatusAccepted, "first concurrent install")
+	<-inAuth
+	r2 := alice.do("POST", fmt.Sprintf("/api/hosts/%d/install-herdr", hostID), map[string]any{})
+	if r2.Status != http.StatusConflict || r2.code() != "install_in_progress" {
+		close(releaseAuth)
+		t.Fatalf("second concurrent install: status=%d code=%q, want 409 install_in_progress", r2.Status, r2.code())
+	}
+	close(releaseAuth)
+	done2 := waitHerdrInstallDone(t, alice, hostID)
+	if done2["state"] != herdrInstallSucceeded {
+		t.Fatalf("first concurrent install failed: %+v", done2)
+	}
+
+	// Ask-password host: missing password -> 409 password_required; with temp password -> succeeds and never stored/audited.
+	const tempSecret = "alice-pass"
+	homeAsk := t.TempDir()
+	srvAsk := h.sshServer(homeAsk)
+	srvAsk.HandleExec(testutil.ShellExec(homeAsk, func(string) bool { return true }, "PATH="+cleanPath))
+	r = alice.do("POST", "/api/hosts", map[string]any{
+		"name": "ask-box", "address": "127.0.0.1", "port": srvAsk.Addr.Port,
+		"username": "alice", "auth": "ask",
+	})
+	mustStatus(t, r, http.StatusCreated, "create ask host")
+	askHostID := int64(r.json()["id"].(float64))
+
+	r = alice.do("POST", fmt.Sprintf("/api/hosts/%d/install-herdr", askHostID), map[string]any{})
+	if r.Status != http.StatusConflict || r.code() != "password_required" {
+		t.Fatalf("ask host without password: status=%d code=%q, want 409 password_required", r.Status, r.code())
+	}
+
+	r = alice.do("POST", fmt.Sprintf("/api/hosts/%d/install-herdr", askHostID), map[string]any{"password": tempSecret})
+	mustStatus(t, r, http.StatusAccepted, "ask host with temp password")
+	doneAsk := waitHerdrInstallDone(t, alice, askHostID)
+	if doneAsk["state"] != herdrInstallSucceeded {
+		t.Fatalf("ask host install failed: %+v", doneAsk)
+	}
+	// Verify password was NOT saved on the host.
+	askHostRec, err := h.store.Host(context.Background(), aliceID, askHostID)
+	if err != nil || askHostRec.Auth != store.AuthAsk || askHostRec.CredentialID != nil {
+		t.Fatalf("ask host should not save credential: %+v err=%v", askHostRec, err)
+	}
+
+	// Verify audit logs recorded host.install_herdr and contain zero password leaks.
+	auditResp := admin.do("GET", "/api/admin/audit", nil)
+	mustStatus(t, auditResp, http.StatusOK, "list audit")
+	auditBody := string(auditResp.Body)
+	if !strings.Contains(auditBody, "host.install_herdr") {
+		t.Fatalf("audit log missing host.install_herdr event: %s", auditBody)
+	}
+	if strings.Contains(auditBody, tempSecret) {
+		t.Fatalf("audit log leaked temporary password!")
+	}
+	// Also verify GET /api/hosts/{id}/install-herdr response contains no password.
+	stResp := alice.do("GET", fmt.Sprintf("/api/hosts/%d/install-herdr", askHostID), nil)
+	if strings.Contains(string(stResp.Body), tempSecret) {
+		t.Fatalf("status response leaked temporary password!")
+	}
+}
+
+// 4. Build script verification: mismatched SHA-256 MUST fail scripts/fetch-herdr.sh
+// and leave no output binary or temp file behind.
+func TestFetchHerdrScriptRejectsBadSHA256(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	repoRoot, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	scriptPath := filepath.Join(repoRoot, "scripts", "fetch-herdr.sh")
+	rawScript, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatalf("read fetch-herdr.sh: %v", err)
+	}
+	// Verify hardcoded version and 64-hex digests are present for all 4 platforms.
+	scriptText := string(rawScript)
+	if !strings.Contains(scriptText, `HERDR_VERSION="0.9.5"`) {
+		t.Fatalf("fetch-herdr.sh missing pinned HERDR_VERSION=0.9.5")
+	}
+	for _, key := range []string{"SHA256_linux_amd64=", "SHA256_linux_arm64=", "SHA256_darwin_amd64=", "SHA256_darwin_arm64="} {
+		if !strings.Contains(scriptText, key) {
+			t.Fatalf("fetch-herdr.sh missing hardcoded digest %s", key)
+		}
+	}
+
+	// Provide a tampered local asset over file:// and confirm script fails non-zero.
+	mirrorDir := t.TempDir()
+	outDir := t.TempDir()
+	tampered := []byte("tampered-herdr-binary")
+	if err := os.WriteFile(filepath.Join(mirrorDir, "herdr-linux-x86_64"), tampered, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wantGot := sha256.Sum256(tampered)
+	wantGotHex := hex.EncodeToString(wantGot[:])
+
+	cmd := exec.Command("sh", scriptPath, "--out", outDir, "--platforms", "linux-amd64")
+	cmd.Env = append(os.Environ(), "HERDR_BASE_URL=file://"+mirrorDir)
+	out, runErr := cmd.CombinedOutput()
+	if runErr == nil {
+		t.Fatalf("expected fetch-herdr.sh to fail on sha256 mismatch, but it succeeded:\n%s", out)
+	}
+	if !strings.Contains(string(out), "sha256 mismatch") || !strings.Contains(string(out), wantGotHex) {
+		t.Fatalf("expected sha256 mismatch message with got digest %s, got:\n%s", wantGotHex, out)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "linux-amd64", "herdr")); !os.IsNotExist(err) {
+		t.Fatalf("tampered binary should not exist at output path")
+	}
+	entries, _ := os.ReadDir(filepath.Join(outDir, "linux-amd64"))
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".herdr.download.") {
+			t.Fatalf("leftover download temp file: %s", e.Name())
+		}
+	}
+}
+
+// Verify herdr version parsing and comparison helpers directly.
+func TestHerdrVersionParsing(t *testing.T) {
+	if got := herdr.ParseVersion("herdr 0.9.5"); got != "0.9.5" {
+		t.Fatalf("ParseVersion = %q, want 0.9.5", got)
+	}
+	if got := herdr.ParseVersion("herdr v0.10.2 (abc1234)"); got != "0.10.2" {
+		t.Fatalf("ParseVersion = %q, want 0.10.2", got)
+	}
+	if got := herdr.ParseVersion("garbage"); got != "" {
+		t.Fatalf("ParseVersion(garbage) = %q, want empty", got)
+	}
+	if !herdr.VersionAtLeast("0.9.5", "0.9.5") || !herdr.VersionAtLeast("0.10.0", "0.9.5") || !herdr.VersionAtLeast("1.0.0", "0.9.5") {
+		t.Fatalf("expected >= 0.9.5 to pass")
+	}
+	if herdr.VersionAtLeast("0.9.4", "0.9.5") || herdr.VersionAtLeast("0.8.9", "0.9.5") || herdr.VersionAtLeast("", "0.9.5") {
+		t.Fatalf("expected < 0.9.5 or empty to fail")
+	}
+	// Verify distro parsing in hostCapsScript.
+	const nonce = "abc123"
+	caps := parseHostCapabilities(
+		nonce+" os=Linux\n"+nonce+" machine=x86_64\n"+nonce+" distro=\"fedora\"\n"+nonce+" tmux=missing\n"+nonce+" herdr=missing\n",
+		nonce, 1700000000,
+	)
+	if caps.Distro != "fedora" {
+		t.Fatalf("parsed distro = %q, want fedora", caps.Distro)
+	}
+	// Avoid unused import warning for strconv.
+	_ = strconv.Itoa(0)
+}

@@ -71,6 +71,10 @@ func (s *Server) apiBootstrap(w http.ResponseWriter, r *http.Request) {
 		"recording":        s.cfg.Recording,
 		"user":             nil,
 		"local_login":      s.cfg.LocalLogin,
+		"herdr_install":    s.herdrDist != nil,
+	}
+	if s.herdrDist != nil {
+		out["herdr_version"] = s.herdrDist.Version
 	}
 	if s.oidc != nil {
 		out["oidc"] = map[string]any{"enabled": true, "button": s.oidc.Button()}
