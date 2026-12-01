@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
@@ -908,5 +909,110 @@ func TestAdminRevokeInviteAuditsAfterRequestCancel(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("expected invite.revoke audit entry after canceled request context, entries=%d", len(entries))
+	}
+}
+
+func TestAdminAuditExportConcurrentBusy(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	ctx := context.Background()
+	for i := 0; i < 5; i++ {
+		_ = h.store.Audit(ctx, nil, "alice", "host.test", "busy-"+strconv.Itoa(i), "127.0.0.1", nil)
+	}
+
+	bw := &blockingResponseWriter{
+		hdr:     http.Header{},
+		started: make(chan struct{}),
+		unblock: make(chan struct{}),
+	}
+	req1 := httptest.NewRequest("GET", h.ts.URL+"/api/admin/audit/export", nil)
+	req1.Header.Set("Origin", h.cfg.Origin())
+	req1.AddCookie(&http.Cookie{Name: h.srv.cookieName(), Value: admin.cookie})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.srv.Handler().ServeHTTP(bw, req1)
+	}()
+
+	select {
+	case <-bw.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first export to start writing")
+	}
+
+	// Second concurrent export must be rejected with 409 export_busy.
+	r2 := admin.do("GET", "/api/admin/audit/export", nil)
+	if r2.Status != http.StatusConflict || r2.code() != "export_busy" {
+		close(bw.unblock)
+		t.Fatalf("concurrent export: status=%d code=%q body=%s", r2.Status, r2.code(), r2.Body)
+	}
+
+	// Unblock first export and wait for completion.
+	close(bw.unblock)
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first export did not finish after unblock")
+	}
+	if bw.status != http.StatusOK {
+		t.Fatalf("first export status = %d, want 200", bw.status)
+	}
+
+	// Once first export completes, a subsequent export succeeds.
+	res3 := admin.doRaw("GET", "/api/admin/audit/export", nil)
+	raw3, _ := io.ReadAll(res3.Body)
+	res3.Body.Close()
+	if res3.StatusCode != http.StatusOK || !bytes.HasPrefix(raw3, []byte{0xEF, 0xBB, 0xBF}) {
+		t.Fatalf("post-completion export failed: status=%d len=%d", res3.StatusCode, len(raw3))
+	}
+}
+
+type failingResponseWriter struct {
+	hdr     http.Header
+	status  int
+	written int
+	err     error
+}
+
+func (f *failingResponseWriter) Header() http.Header { return f.hdr }
+func (f *failingResponseWriter) WriteHeader(code int) {
+	if f.status == 0 {
+		f.status = code
+	}
+}
+func (f *failingResponseWriter) Write(p []byte) (int, error) {
+	n := f.written
+	if n > len(p) {
+		n = len(p)
+	}
+	return n, f.err
+}
+
+func TestAdminAuditExportWriteFailureLogsError(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	_ = h.store.Audit(context.Background(), nil, "alice", "host.test", "fail-write", "127.0.0.1", nil)
+
+	var logBuf bytes.Buffer
+	prevLog := h.srv.log
+	h.srv.log = slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelError}))
+	t.Cleanup(func() { h.srv.log = prevLog })
+
+	fw := &failingResponseWriter{
+		hdr:     http.Header{},
+		written: 12,
+		err:     errors.New("broken pipe"),
+	}
+	req := httptest.NewRequest("GET", h.ts.URL+"/api/admin/audit/export", nil)
+	req.Header.Set("Origin", h.cfg.Origin())
+	req.AddCookie(&http.Cookie{Name: h.srv.cookieName(), Value: admin.cookie})
+	h.srv.Handler().ServeHTTP(fw, req)
+
+	logged := logBuf.String()
+	for _, want := range []string{"level=ERROR", "audit export write failed", "bytes=12", "rows=", "broken pipe"} {
+		if !strings.Contains(logged, want) {
+			t.Fatalf("expected error log containing %q, got: %s", want, logged)
+		}
 	}
 }

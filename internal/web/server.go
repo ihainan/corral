@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ihainan/corral/internal/auth"
@@ -117,6 +118,7 @@ type Server struct {
 	locateMissLogs         locateMissLogger                                                                                 // per-pane rate limit for herdr Claude locate-miss WARN logs
 	locateNowFn            func() time.Time                                                                                 // optional test clock shared by locate TTL, locating timeout, and throttles
 	afterRevokeInvite      func()                                                                                           // optional test hook called right after RevokeInvite commits, before audit
+	auditExportBusy        atomic.Bool                                                                                      // at most one audit CSV export in flight at a time
 	peers                  peerLocateCache                                                                                  // latest locate scan's live (pid, procStart) -> Corral agent map per session
 	askHook                askHooks                                                                                         // Claude Code's question hook in hosts' settings: changes under way, what was read (askhook.go)
 

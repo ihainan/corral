@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/csv"
 	"errors"
@@ -283,15 +284,46 @@ func (s *Server) apiAdminAuditExport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid", "unknown kind")
 		return
 	}
+	if !s.auditExportBusy.CompareAndSwap(false, true) {
+		writeError(w, http.StatusConflict, "export_busy", "another audit export is already in progress")
+		return
+	}
+	defer s.auditExportBusy.Store(false)
+
 	limit := auditExportMaxRows
 	if limit <= 0 {
 		limit = 100_000
 	}
-	// Read all matching rows (up to limit+1) into memory first via keyset-paged
-	// batches so the single SQLite connection is never held while writing to
-	// the network, and truncation headers match the exported rows from the same
-	// snapshot.
-	entries, truncated, err := s.store.ListAuditForExport(r.Context(), q, limit)
+	// Stream keyset-paged batches straight into a CSV buffer (closing SQLite rows
+	// after each batch) so we never retain the full []*AuditEntry slice in memory
+	// and never hold the single SQLite connection while writing to the network.
+	var buf bytes.Buffer
+	// UTF-8 BOM so Excel opens non-ASCII text (e.g. Chinese) cleanly.
+	buf.Write([]byte{0xEF, 0xBB, 0xBF})
+	cw := csv.NewWriter(&buf)
+	_ = cw.Write([]string{"id", "time", "user_id", "username", "action", "target", "ip", "detail"})
+	rowCount, truncated, err := s.store.VisitAuditBatches(r.Context(), q, limit, func(batch []*store.AuditEntry) error {
+		for _, e := range batch {
+			uid := ""
+			if e.UserID != nil {
+				uid = strconv.FormatInt(*e.UserID, 10)
+			}
+			if err := cw.Write([]string{
+				strconv.FormatInt(e.ID, 10),
+				time.Unix(e.TS, 0).UTC().Format(time.RFC3339),
+				uid,
+				csvSafeCell(e.Username),
+				csvSafeCell(e.Action),
+				csvSafeCell(e.Target),
+				csvSafeCell(e.IP),
+				csvSafeCell(string(e.Detail)),
+			}); err != nil {
+				return err
+			}
+		}
+		cw.Flush()
+		return cw.Error()
+	})
 	if err != nil {
 		if r.Context().Err() != nil {
 			return
@@ -299,8 +331,13 @@ func (s *Server) apiAdminAuditExport(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
+	cw.Flush()
+	if err := cw.Error(); err != nil {
+		s.internalError(w, r, err)
+		return
+	}
 	detail := map[string]any{
-		"rows":      len(entries),
+		"rows":      rowCount,
 		"truncated": truncated,
 	}
 	if q.UserID != nil {
@@ -315,7 +352,7 @@ func (s *Server) apiAdminAuditExport(w http.ResponseWriter, r *http.Request) {
 	if q.To > 0 {
 		detail["to"] = q.To
 	}
-	// Record the export right after the snapshot is read (before writing to a
+	// Record the export right after the snapshot is encoded (before writing to a
 	// potentially stalled client); s.audit detaches cancellation internally.
 	s.audit(r, "admin.audit_export", "", detail)
 
@@ -327,30 +364,7 @@ func (s *Server) apiAdminAuditExport(w http.ResponseWriter, r *http.Request) {
 	h.Set("X-Corral-Audit-Limit", strconv.Itoa(limit))
 	h.Set("X-Corral-Audit-Truncated", strconv.FormatBool(truncated))
 	w.WriteHeader(http.StatusOK)
-	// UTF-8 BOM so Excel opens non-ASCII text (e.g. Chinese) cleanly.
-	_, _ = w.Write([]byte{0xEF, 0xBB, 0xBF})
-	cw := csv.NewWriter(w)
-	_ = cw.Write([]string{"id", "time", "user_id", "username", "action", "target", "ip", "detail"})
-	for _, e := range entries {
-		uid := ""
-		if e.UserID != nil {
-			uid = strconv.FormatInt(*e.UserID, 10)
-		}
-		if err := cw.Write([]string{
-			strconv.FormatInt(e.ID, 10),
-			time.Unix(e.TS, 0).UTC().Format(time.RFC3339),
-			uid,
-			csvSafeCell(e.Username),
-			csvSafeCell(e.Action),
-			csvSafeCell(e.Target),
-			csvSafeCell(e.IP),
-			csvSafeCell(string(e.Detail)),
-		}); err != nil {
-			return
-		}
-	}
-	cw.Flush()
-	if err := cw.Error(); err != nil && r.Context().Err() == nil {
-		s.log.Error("audit export write failed", "err", err)
+	if n, err := w.Write(buf.Bytes()); err != nil {
+		s.log.Error("audit export write failed", "bytes", n, "rows", rowCount, "err", err)
 	}
 }

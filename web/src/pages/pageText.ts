@@ -233,16 +233,14 @@ export function sessionModeKey(persistence: string): I18nKey {
 export const INVITES_PAGE_SIZE = 20
 
 // Visible slice of admin invites: default shows only active ("unused") invites;
-// "showAll" shows all statuses ordered newest-first, paginated 20 at a time.
+// "showAll" shows all statuses ordered newest-first. Both modes paginate 20 at a time.
 export function sliceInvites<T extends { status: string }>(
   invites: T[],
   showAll: boolean,
   visibleCount: number,
 ): { items: T[]; hasMore: boolean; unusedCount: number } {
   const unusedCount = invites.reduce((n, i) => n + (i.status === 'unused' ? 1 : 0), 0)
-  if (!showAll) {
-    return { items: invites.filter((i) => i.status === 'unused'), hasMore: false, unusedCount }
-  }
+  const list = showAll ? invites : invites.filter((i) => i.status === 'unused')
   const cap = Math.max(INVITES_PAGE_SIZE, visibleCount)
-  return { items: invites.slice(0, cap), hasMore: invites.length > cap, unusedCount }
+  return { items: list.slice(0, cap), hasMore: list.length > cap, unusedCount }
 }

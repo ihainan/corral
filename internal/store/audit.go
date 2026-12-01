@@ -129,47 +129,57 @@ func (s *Store) ListAudit(ctx context.Context, q AuditQuery) ([]*AuditEntry, err
 // the single SQLite connection for during a large export.
 var auditExportBatchSize = 2000
 
-// ListAuditForExport reads up to limit matching audit entries (newest first)
-// into memory using keyset pagination so the single SQLite connection is
-// released between batches and is never held while writing to the network.
-// Returns the entries and whether more than limit rows matched the snapshot.
-func (s *Store) ListAuditForExport(ctx context.Context, q AuditQuery, limit int) ([]*AuditEntry, bool, error) {
+// VisitAuditBatches reads up to limit matching audit entries (newest first) in
+// keyset-paginated batches and invokes fn with each batch after closing its
+// rows, so the single SQLite connection is released between batches and callers
+// do not need to retain all AuditEntry structs in memory at once.
+// Returns the total rows passed to fn and whether more than limit rows matched.
+func (s *Store) VisitAuditBatches(ctx context.Context, q AuditQuery, limit int, fn func(batch []*AuditEntry) error) (int, bool, error) {
 	if limit <= 0 {
-		return []*AuditEntry{}, false, nil
+		return 0, false, nil
 	}
 	batchSize := auditExportBatchSize
 	if batchSize <= 0 {
 		batchSize = 2000
 	}
 	want := limit + 1
-	out := []*AuditEntry{}
+	total := 0
 	cur := q
-	for len(out) < want {
+	for total < want {
 		if err := ctx.Err(); err != nil {
-			return nil, false, err
+			return total, false, err
 		}
-		batchLimit := want - len(out)
+		batchLimit := want - total
 		if batchLimit > batchSize {
 			batchLimit = batchSize
 		}
 		batch, err := s.listAuditBatch(ctx, cur, batchLimit)
 		if err != nil {
-			return nil, false, err
+			return total, false, err
 		}
 		if len(batch) == 0 {
 			break
 		}
-		if len(out)+len(batch) > limit {
-			out = append(out, batch[:limit-len(out)]...)
-			return out, true, nil
+		if total+len(batch) > limit {
+			keep := batch[:limit-total]
+			if len(keep) > 0 {
+				if err := fn(keep); err != nil {
+					return total, false, err
+				}
+				total += len(keep)
+			}
+			return total, true, nil
 		}
-		out = append(out, batch...)
+		if err := fn(batch); err != nil {
+			return total, false, err
+		}
+		total += len(batch)
 		if len(batch) < batchLimit {
 			break
 		}
 		cur.BeforeID = batch[len(batch)-1].ID
 	}
-	return out, false, nil
+	return total, false, nil
 }
 
 func (s *Store) listAuditBatch(ctx context.Context, q AuditQuery, limit int) ([]*AuditEntry, error) {

@@ -1280,7 +1280,12 @@ export function AdminAuditPage() {
       const res = await fetch('/api/admin/audit/export' + (q.toString() ? '?' + q : ''), { credentials: 'same-origin' })
       if (!res.ok) {
         if (res.status === 401) unauthorized(sentAt)
-        toast(t('audit.exportFailed'), true)
+        const body = await res.json().catch(() => null) as { error?: string } | null
+        if (body?.error === 'export_busy') {
+          toast(t('error.export_busy'), true)
+        } else {
+          toast(t('audit.exportFailed'), true)
+        }
         return
       }
       const truncated = res.headers.get('X-Corral-Audit-Truncated') === 'true'

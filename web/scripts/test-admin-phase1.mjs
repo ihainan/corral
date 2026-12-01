@@ -62,6 +62,7 @@ const pageText = await import(pageTextUrl)
     'term.ended.admin',
     'error.bad_invite',
     'error.invite_not_active',
+    'error.export_busy',
     'admin.logoutAll',
     'admin.sessions.title',
     'admin.sessions.end',
@@ -87,6 +88,7 @@ const pageText = await import(pageTextUrl)
   }
   assert.ok(i18n.t('term.ended.admin').includes('管理员结束了这个会话'))
   assert.ok(i18n.t('error.bad_invite').includes('邀请已失效'))
+  assert.ok(i18n.t('error.export_busy').includes('已有导出在进行'))
   assert.equal(pageText.auditAction('session.admin_end'), '管理员结束会话')
   assert.equal(pageText.auditAction('invite.revoke'), '撤销邀请链接')
   assert.equal(pageText.auditAction('user.logout_all'), '退出所有设备')
@@ -97,9 +99,10 @@ const pageText = await import(pageTextUrl)
     assert.ok(i18n.hasKey(k), `missing en key ${k}`)
   }
   assert.ok(i18n.t('term.ended.admin').toLowerCase().includes('administrator'))
+  assert.ok(i18n.t('error.export_busy').toLowerCase().includes('already in progress'))
 }
 
-// 5. Invite filtering & pagination (default unused only; showAll shows all, 20/page).
+// 5. Invite filtering & pagination (both default unused and showAll paginate 20/page).
 {
   assert.equal(pageText.INVITES_PAGE_SIZE, 20)
   const sample = []
@@ -109,12 +112,28 @@ const pageText = await import(pageTextUrl)
     sample.push({ id: `inv-${i}`, status })
   }
 
-  // Default: only unused invites shown, count equals active count, no pagination button.
+  // Default: only unused invites shown, count equals active count, no pagination button when <= 20.
   const def = pageText.sliceInvites(sample, false, 20)
   assert.equal(def.unusedCount, 3)
   assert.equal(def.items.length, 3)
   assert.ok(def.items.every((x) => x.status === 'unused'))
   assert.equal(def.hasMore, false)
+
+  // Default: > 20 unused invites also paginate 20 at a time with hasMore.
+  const manyUnused = []
+  for (let i = 0; i < 30; i++) {
+    manyUnused.push({ id: `u-${i}`, status: i < 25 ? 'unused' : 'expired' })
+  }
+  const u1 = pageText.sliceInvites(manyUnused, false, 20)
+  assert.equal(u1.unusedCount, 25)
+  assert.equal(u1.items.length, 20)
+  assert.ok(u1.items.every((x) => x.status === 'unused'))
+  assert.equal(u1.hasMore, true)
+  const u2 = pageText.sliceInvites(manyUnused, false, 40)
+  assert.equal(u2.unusedCount, 25)
+  assert.equal(u2.items.length, 25)
+  assert.ok(u2.items.every((x) => x.status === 'unused'))
+  assert.equal(u2.hasMore, false)
 
   // Empty active invites when only history exists.
   const onlyHistory = sample.filter((x) => x.status !== 'unused')

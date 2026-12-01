@@ -86,7 +86,7 @@ func TestInvitesListAndRevokeStore(t *testing.T) {
 	}
 }
 
-func TestListAuditForExportBatchedAndBoundary(t *testing.T) {
+func TestVisitAuditBatchesBoundaryAndOrder(t *testing.T) {
 	s, err := OpenMemory()
 	if err != nil {
 		t.Fatal(err)
@@ -103,29 +103,45 @@ func TestListAuditForExportBatchedAndBoundary(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Exact boundary: 10 rows vs limit 10 -> not truncated.
-	rows, truncated, err := s.ListAuditForExport(ctx, AuditQuery{}, 10)
-	if err != nil || len(rows) != 10 || truncated {
-		t.Fatalf("limit=10: len=%d truncated=%v err=%v", len(rows), truncated, err)
+	collect := func(limit int) ([]int64, int, int, bool, error) {
+		var ids []int64
+		batches := 0
+		n, truncated, err := s.VisitAuditBatches(ctx, AuditQuery{}, limit, func(batch []*AuditEntry) error {
+			batches++
+			if len(batch) > auditExportBatchSize {
+				t.Fatalf("batch len %d exceeded batchSize %d", len(batch), auditExportBatchSize)
+			}
+			for _, e := range batch {
+				ids = append(ids, e.ID)
+			}
+			return nil
+		})
+		return ids, n, batches, truncated, err
 	}
-	for i := 1; i < len(rows); i++ {
-		if rows[i].ID >= rows[i-1].ID {
-			t.Fatalf("expected strictly descending IDs across batches, got %d after %d", rows[i].ID, rows[i-1].ID)
+
+	// Exact boundary: 10 rows vs limit 10 -> not truncated, multiple batches, descending IDs.
+	ids, n, batches, truncated, err := collect(10)
+	if err != nil || n != 10 || len(ids) != 10 || truncated || batches < 4 {
+		t.Fatalf("limit=10: n=%d len=%d batches=%d truncated=%v err=%v", n, len(ids), batches, truncated, err)
+	}
+	for i := 1; i < len(ids); i++ {
+		if ids[i] >= ids[i-1] {
+			t.Fatalf("expected strictly descending IDs across batches, got %d after %d", ids[i], ids[i-1])
 		}
 	}
 	// Limit + 1: 10 rows vs limit 9 -> 9 rows, truncated=true.
-	rows, truncated, err = s.ListAuditForExport(ctx, AuditQuery{}, 9)
-	if err != nil || len(rows) != 9 || !truncated {
-		t.Fatalf("limit=9: len=%d truncated=%v err=%v", len(rows), truncated, err)
+	ids, n, _, truncated, err = collect(9)
+	if err != nil || n != 9 || len(ids) != 9 || !truncated {
+		t.Fatalf("limit=9: n=%d len=%d truncated=%v err=%v", n, len(ids), truncated, err)
 	}
 	// Exact multiple of batchSize (6 = 2*3) with more rows remaining -> 6 rows, truncated=true.
-	rows, truncated, err = s.ListAuditForExport(ctx, AuditQuery{}, 6)
-	if err != nil || len(rows) != 6 || !truncated {
-		t.Fatalf("limit=6: len=%d truncated=%v err=%v", len(rows), truncated, err)
+	ids, n, _, truncated, err = collect(6)
+	if err != nil || n != 6 || len(ids) != 6 || !truncated {
+		t.Fatalf("limit=6: n=%d len=%d truncated=%v err=%v", n, len(ids), truncated, err)
 	}
 	// Limit larger than total rows -> all 10 rows, truncated=false.
-	rows, truncated, err = s.ListAuditForExport(ctx, AuditQuery{}, 15)
-	if err != nil || len(rows) != 10 || truncated {
-		t.Fatalf("limit=15: len=%d truncated=%v err=%v", len(rows), truncated, err)
+	ids, n, _, truncated, err = collect(15)
+	if err != nil || n != 10 || len(ids) != 10 || truncated {
+		t.Fatalf("limit=15: n=%d len=%d truncated=%v err=%v", n, len(ids), truncated, err)
 	}
 }
