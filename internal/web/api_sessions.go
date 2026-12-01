@@ -750,7 +750,10 @@ func (s *Server) apiEndSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
 		return
 	}
-	persistence := sess.CurrentPersistence()
+	// (One snapshot: a late plain-shell fallback between reading the mode and
+	// the herdr name would leave an empty name, which means the default herdr
+	// session, and stop that one instead.)
+	persistence, snapMux := sess.MuxSnapshot()
 	auditEnd := func(name, result, reason string) {
 		actx, acancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
 		defer acancel()
@@ -866,6 +869,11 @@ func (s *Server) apiEndSession(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadGateway, "end_failed", "could not end the session on the host")
 				return
 			}
+			if !sess.StillMux(store.PersistTmux, muxName) {
+				auditEnd(muxName, "failed", "session_changed")
+				writeError(w, http.StatusConflict, "session_changed", "the session changed while ending it; try again")
+				return
+			}
 			// Step 2: schedule detached kill strictly by bound session_id so the
 			// attached terminal disconnect does not abort this SSH exec.
 			ectx, ecancel := context.WithTimeout(ctx, 10*time.Second)
@@ -905,7 +913,7 @@ func (s *Server) apiEndSession(w http.ResponseWriter, r *http.Request) {
 		}
 
 	case store.PersistHerdr:
-		muxName := sess.CurrentHerdrSession()
+		muxName := snapMux
 		if muxName != "" && !tmuxNameRE.MatchString(muxName) {
 			writeError(w, http.StatusBadRequest, "invalid_session_name", "invalid herdr session name")
 			return
@@ -941,6 +949,11 @@ func (s *Server) apiEndSession(w http.ResponseWriter, r *http.Request) {
 			}
 			auditEnd(auditName, "failed", "verify_failed")
 			writeError(w, http.StatusBadGateway, "end_failed", "could not end the session on the host")
+			return
+		}
+		if !sess.StillMux(store.PersistHerdr, muxName) {
+			auditEnd(auditName, "failed", "session_changed")
+			writeError(w, http.StatusConflict, "session_changed", "the session changed while ending it; try again")
 			return
 		}
 		var target *herdr.SessionInfo

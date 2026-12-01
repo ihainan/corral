@@ -264,6 +264,31 @@ function memoryStore(initial = {}) {
   assert.equal(guard.acceptFetch(seqBefore), false)
   const seqAfter = guard.beginFetch()
   assert.equal(guard.acceptFetch(seqAfter), true)
+
+  // Review #4: queries slower than the 30 s poll. Each response arrives after
+  // the next request has started; they must still be applied in order.
+  const slow = createSessionInfoGuard()
+  const a = slow.beginFetch() // t=0
+  const b = slow.beginFetch() // t=30, a still in flight
+  assert.equal(slow.acceptFetch(a), true) // t=35
+  const c = slow.beginFetch() // t=60, b still in flight
+  assert.equal(slow.acceptFetch(b), true) // t=65
+  assert.equal(slow.acceptFetch(c), true) // t=95
+  // An older response arriving after a newer one was applied is stale.
+  const d = slow.beginFetch()
+  const e = slow.beginFetch()
+  assert.equal(slow.acceptFetch(e), true)
+  assert.equal(slow.acceptFetch(d), false)
+  // Fallback still cuts everything sent before it, even with no newer apply.
+  const f = slow.beginFetch()
+  slow.applyFallback()
+  const g = slow.beginFetch()
+  assert.equal(slow.acceptFetch(f), false)
+  assert.equal(slow.acceptFetch(g), true)
+  // Unmount: nothing in flight is applied afterwards.
+  const h = slow.beginFetch()
+  slow.invalidate()
+  assert.equal(slow.acceptFetch(h), false)
 }
 
 // 6. Plain-terminal banner CSS constraints: 44x44 close touch target, dvh height

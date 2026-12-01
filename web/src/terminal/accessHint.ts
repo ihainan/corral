@@ -193,25 +193,33 @@ export interface SessionInfoGuard {
   invalidate(): void
 }
 
-// Monotonic sequence guard for session metadata queries: only the latest
-// request is accepted, and receiving a fallback notice bumps the sequence so
-// any earlier in-flight GET /api/sessions response is discarded.
+// Sequence guard for session metadata queries. A response is accepted when
+// it was sent after the last plain-shell fallback notice (or unmount) and is
+// newer than the last response applied. A newer request still in flight does
+// not discard it: when every query takes longer than the poll interval, each
+// response arrives after the next request has started, and dropping those
+// would leave the page never updating. acceptFetch records the accepted
+// response, so call it once per response.
 export function createSessionInfoGuard(): SessionInfoGuard {
-  let latest = 0
+  let latest = 0 // last sequence handed out
+  let cut = 0 // responses at or below this were sent before a fallback
+  let applied = 0 // last sequence whose response was applied
   return {
     beginFetch() {
       latest += 1
       return latest
     },
     acceptFetch(seq: number) {
-      return seq === latest
+      if (seq <= cut || seq <= applied) return false
+      applied = seq
+      return true
     },
     applyFallback() {
-      latest += 1
-      return latest
+      cut = latest
+      return cut
     },
     invalidate() {
-      latest += 1
+      cut = latest
     },
   }
 }

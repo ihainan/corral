@@ -522,9 +522,9 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   }, [])
   const activeMods = (): Mods => ({ ctrl: mods.current.ctrl !== 'off', alt: mods.current.alt !== 'off', shift: false })
 
-  // Session metadata (host name, host id for reconnect). Guarded by a
-  // monotonic sequence number so an older in-flight response never overwrites
-  // a newer refresh or a WebSocket plain-shell fallback notice.
+  // Session metadata (host name, host id for reconnect). Guarded so an older
+  // response never overwrites a newer one or a WebSocket plain-shell fallback
+  // notice, while slow responses that overlap the next poll still apply.
   const infoGuardRef = useRef<SessionInfoGuard | null>(null)
   if (!infoGuardRef.current) infoGuardRef.current = createSessionInfoGuard()
   const loadInfo = useCallback(() => {

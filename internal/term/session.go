@@ -201,23 +201,23 @@ type Session struct {
 	finished  chan struct{}    // closed when the session reached a final state
 	grants    map[int64]*grant // users the owner let watch, read-only
 
-	onEnd   func(*Session)
-	ends    *sync.WaitGroup // the manager's: counts onEnd calls under way (see Manager.WaitEnds); nil in tests
-	rec     Recorder        // nil when the session is not recorded; fixed before output starts
-	uploads chan struct{}   // limits concurrent file transfers on this connection
-	meta    []byte          // latest side information, replayed to new viewers
-	preview *Preview        // what a window last showed; nil until one sent it
-	prevRev int64           // previews kept so far
-	winSeqs []winSeq        // the windows that sent previews (the latest last), and their numbers for them
-	alerts  alertScanner
-	onAlert func(*Session, Alert) // from Manager.OnAlert, fixed before output starts
-	alertq  chan<- *Session       // the manager's alert queue
-	spill   func(*Session)        // the manager's overflow list, for when alertq is full
-	alert      *Alert         // waiting for the alert worker; later alerts merge into it
-	queued     bool           // the session is in alertq
-	mux        *muxProbe      // startup mux-vs-fallback detector (non-AttachOnly tmux/herdr)
-	published  bool           // true once Manager.Start registered & published the session (under mu)
-	onFallback func(*Session) // called asynchronously if plain fallback is detected after publish
+	onEnd      func(*Session)
+	ends       *sync.WaitGroup // the manager's: counts onEnd calls under way (see Manager.WaitEnds); nil in tests
+	rec        Recorder        // nil when the session is not recorded; fixed before output starts
+	uploads    chan struct{}   // limits concurrent file transfers on this connection
+	meta       []byte          // latest side information, replayed to new viewers
+	preview    *Preview        // what a window last showed; nil until one sent it
+	prevRev    int64           // previews kept so far
+	winSeqs    []winSeq        // the windows that sent previews (the latest last), and their numbers for them
+	alerts     alertScanner
+	onAlert    func(*Session, Alert) // from Manager.OnAlert, fixed before output starts
+	alertq     chan<- *Session       // the manager's alert queue
+	spill      func(*Session)        // the manager's overflow list, for when alertq is full
+	alert      *Alert                // waiting for the alert worker; later alerts merge into it
+	queued     bool                  // the session is in alertq
+	mux        *muxProbe             // startup mux-vs-fallback detector (non-AttachOnly tmux/herdr)
+	published  bool                  // true once Manager.Start registered & published the session (under mu)
+	onFallback func(*Session)        // called asynchronously if plain fallback is detected after publish
 }
 
 // muxProbe watches the PTY's initial output for the per-session random nonce
@@ -1037,6 +1037,24 @@ func (s *Session) CurrentHerdrSession() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.HerdrSession
+}
+
+// MuxSnapshot returns the persistence mode and the mux session it is attached
+// to, read under one lock, so a late plain-shell fallback cannot fall between
+// the two reads (a herdr mode with the name already cleared).
+func (s *Session) MuxSnapshot() (persistence, muxName string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Persistence, s.muxSession()
+}
+
+// StillMux reports whether the session is still in persistence mode p and
+// attached to mux session name; checked again right before a destructive
+// action on the host.
+func (s *Session) StillMux(p, name string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Persistence == p && s.muxSession() == name
 }
 
 // muxSession is the tmux or herdr session the shell is attached to; called with mu held.
