@@ -75,10 +75,22 @@ export function DeleteUserDialog({
     setBusy(true)
     setError('')
     try {
-      const res = await api<{ recordings_failed?: number }>('DELETE', '/api/admin/users/' + user.id)
-      const failedN = res?.recordings_failed ?? 0
-      if (failedN > 0) {
-        toast(t('admin.deleteDoneRecordingsFailed', { name, n: failedN }), true)
+      const res = await api<{
+        recordings_failed?: number
+        sessions_end_requested?: number
+        sessions_end_failed?: number
+      }>('DELETE', '/api/admin/users/' + user.id)
+      const recFailed = res?.recordings_failed ?? 0
+      const sessRequested = res?.sessions_end_requested ?? 0
+      const sessFailed = res?.sessions_end_failed ?? 0
+      if (recFailed > 0 && sessFailed > 0) {
+        toast(t('admin.deleteDonePartialFailed', { name, rec: recFailed, sess: sessFailed }), true)
+      } else if (recFailed > 0) {
+        toast(t('admin.deleteDoneRecordingsFailed', { name, n: recFailed }), true)
+      } else if (sessFailed > 0) {
+        toast(t('admin.deleteDoneSessionsFailed', { name, n: sessFailed }), true)
+      } else if (sessRequested > 0) {
+        toast(t('admin.deleteDoneWithSessions', { name, n: sessRequested }))
       } else {
         toast(t('admin.deleteDone', { name }))
       }
@@ -118,6 +130,7 @@ export function DeleteUserDialog({
             <li>{t('admin.deleteItemAccount')}</li>
           </ul>
         )}
+        <p className="hint">{t('admin.deleteRemoteSessionsNote')}</p>
         <p className="hint">{t('admin.deleteAuditKeep', { username: user.username })}</p>
         <Field label={t('admin.deleteTypeLabel', { username: user.username })} htmlFor="del-user-confirm" error={error || undefined}>
           <input

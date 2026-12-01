@@ -162,17 +162,34 @@ func (s *Server) apiAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 	}
 	actor := currentUser(r)
 
-	// Snapshot host SSH targets and any open_tabs before DeleteUserGuarded
-	// removes hosts and credentials from SQLite. Zero network I/O happens here,
-	// so rejected deletes (409/404) never touch remote hosts.
-	userHosts, _ := s.store.ListHosts(r.Context(), id)
-	dialTargets := make(map[int64]*sshx.Target, len(userHosts))
-	for _, h := range userHosts {
-		if t, err := s.storedTarget(r.Context(), h); err == nil {
-			dialTargets[h.ID] = t
+	// Snapshot SSH targets ONLY for hosts that have a closed tmux session in
+	// memory still bound to an exact immutable session_id (boundID). Zero
+	// network I/O happens here, so rejected deletes (409/404) never touch
+	// remote hosts, and unverified/expired/host-default remote sessions are
+	// never guessed or touched.
+	dialTargets := map[int64]*sshx.Target{}
+	for _, sess := range s.terms.ForUser(id) {
+		if sess.State() == term.StateRunning {
+			continue
+		}
+		persistence, _ := sess.MuxSnapshot()
+		if persistence != store.PersistTmux || sess.Snapshot().Reason == term.ReasonAdminEnded {
+			continue
+		}
+		boundID := sess.CurrentTmuxSessionID()
+		muxName := sess.CurrentTmuxSession()
+		if !tmuxSessionIDRE.MatchString(boundID) || !tmuxNameRE.MatchString(muxName) {
+			continue
+		}
+		if _, exists := dialTargets[sess.HostID]; exists {
+			continue
+		}
+		if h, herr := s.store.Host(r.Context(), id, sess.HostID); herr == nil {
+			if t, terr := s.storedTarget(r.Context(), h); terr == nil {
+				dialTargets[sess.HostID] = t
+			}
 		}
 	}
-	userTabs, _ := s.store.OpenTabsOf(r.Context(), id)
 
 	summary, err := s.store.DeleteUserGuarded(r.Context(), id, actor.ID)
 	if err != nil {
@@ -195,11 +212,11 @@ func (s *Server) apiAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 20*time.Second)
 	defer cancel()
 
-	// End running sessions and any remaining remote persistent sessions
-	// (tmux/herdr) left behind after disabling the account, using Phase 1 A's
-	// remote-end semantics. Unreachable hosts do not block deletion; failures
-	// are counted and recorded in the audit log.
-	endedSessionIDs, sessionsEnded, sessionsEndFailed := s.endUserSessionsForDelete(ctx, id, userHosts, dialTargets, userTabs)
+	// Request termination only for sessions this gateway can positively
+	// attribute to the deleted user: live in-memory sessions and closed
+	// in-memory tmux sessions that still carry an exact bound session_id.
+	// Unverified or expired remote tmux/herdr sessions are left untouched.
+	endedSessionIDs, sessionsEndRequested, sessionsEndFailed := s.endUserSessionsForDelete(ctx, id, dialTargets)
 
 	// Clean up all in-memory connections/state for this user.
 	s.closeSockets(id, "")
@@ -251,13 +268,13 @@ func (s *Server) apiAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	auditDetail := map[string]any{
-		"user_id":             id,
-		"username":            summary.Username,
-		"hosts_deleted":       summary.HostCount,
-		"recordings_deleted":  len(summary.RecordingIDs),
-		"recordings_failed":   failedRecordingCount,
-		"sessions_ended":      sessionsEnded,
-		"sessions_end_failed": sessionsEndFailed,
+		"user_id":                id,
+		"username":               summary.Username,
+		"hosts_deleted":          summary.HostCount,
+		"recordings_deleted":     len(summary.RecordingIDs),
+		"recordings_failed":      failedRecordingCount,
+		"sessions_end_requested": sessionsEndRequested,
+		"sessions_end_failed":    sessionsEndFailed,
 	}
 	if failedRecordingCount > 0 {
 		auditDetail["failed_recording_paths"] = failedRecordingPaths
@@ -268,57 +285,52 @@ func (s *Server) apiAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 	s.audit(r.WithContext(ctx), "admin.user.delete", summary.Username, auditDetail)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":                  true,
-		"username":            summary.Username,
-		"hosts_deleted":       summary.HostCount,
-		"recordings_deleted":  len(summary.RecordingIDs),
-		"recordings_failed":   failedRecordingCount,
-		"sessions_ended":      sessionsEnded,
-		"sessions_end_failed": sessionsEndFailed,
+		"ok":                     true,
+		"username":               summary.Username,
+		"hosts_deleted":          summary.HostCount,
+		"recordings_deleted":     len(summary.RecordingIDs),
+		"recordings_failed":      failedRecordingCount,
+		"sessions_end_requested": sessionsEndRequested,
+		"sessions_end_failed":    sessionsEndFailed,
 	})
 }
 
-type remoteKillOutcome int
+type remoteEndOutcome int
 
 const (
-	remoteKillGone remoteKillOutcome = iota
-	remoteKillEnded
-	remoteKillFailed
+	remoteEndSkipped remoteEndOutcome = iota // already gone or replaced/unverified
+	remoteEndRequested
+	remoteEndFailed // failed to dispatch the end request itself
 )
 
-type deleteMuxKey struct {
-	hostID      int64
-	persistence string
-	muxKey      string
+type deleteBoundTmuxKey struct {
+	hostID  int64
+	boundID string
 }
 
-type deleteRemoteSpec struct {
-	key         deleteMuxKey
-	muxName     string
-	boundID     string
-	requireHost bool
+type deleteBoundTmuxSpec struct {
+	key     deleteBoundTmuxKey
+	muxName string
 }
 
-func deleteMuxKeyFor(hostID int64, persistence, muxName string) deleteMuxKey {
-	k := muxName
-	if persistence == store.PersistHerdr {
-		k = herdrDisplayKey(muxName)
-	}
-	return deleteMuxKey{hostID: hostID, persistence: persistence, muxKey: k}
-}
-
-// endUserSessionsForDelete terminates any still-running terminal sessions
-// belonging to userID (closing locally with term.ReasonAdminEnded) AND ends
-// remote persistent sessions (tmux/herdr) that remained on hosts after the
-// account was disabled. Unreachable hosts never block deletion; failed remote
-// terminations are counted and returned so they are recorded in the audit log.
+// endUserSessionsForDelete ends only sessions this gateway can positively
+// attribute to userID:
+//  1. Live in-memory sessions (closed locally with term.ReasonAdminEnded; remote
+//     tmux end is only dispatched when boundID is present and verified against
+//     muxName; live herdr sessions use Phase 1 A's Discover + stop path).
+//  2. Closed in-memory tmux sessions that still carry an exact immutable
+//     boundID (e.g. closed locally when the account was disabled right before
+//     deletion), verified via tmuxVerifySessionCommand before dispatching
+//     tmuxKillSessionCommand(boundID).
+//
+// It never resolves tmux sessions by name and never falls back to host-default
+// tmux/herdr configs. Only failures in issuing the end request itself (e.g.
+// unreachable host or SSH exec failure) increment sessionsEndFailed.
 func (s *Server) endUserSessionsForDelete(
 	ctx context.Context,
 	userID int64,
-	userHosts []*store.Host,
 	dialTargets map[int64]*sshx.Target,
-	userTabs []*store.OpenTab,
-) (endedSessionIDs []string, sessionsEnded int, sessionsEndFailed int) {
+) (endedSessionIDs []string, sessionsEndRequested int, sessionsEndFailed int) {
 	dialed := map[int64]*ssh.Client{}
 	dialFailed := map[int64]bool{}
 	defer func() {
@@ -350,228 +362,164 @@ func (s *Server) endUserSessionsForDelete(
 		return res.Client
 	}
 
-	seen := map[deleteMuxKey]bool{}
-	hostsWithSessions := map[int64]bool{}
-	var remoteSpecs []deleteRemoteSpec
+	seenTmux := map[deleteBoundTmuxKey]bool{}
+	var closedBoundTmux []deleteBoundTmuxSpec
 
-	// 1. Inspect all sessions tracked in memory for this user: both running
-	// sessions and closed sessions (such as those closed locally on disable).
 	for _, sess := range s.terms.ForUser(userID) {
-		hostsWithSessions[sess.HostID] = true
 		persistence, snapMux := sess.MuxSnapshot()
-		muxName := snapMux
-		if persistence == store.PersistTmux {
-			muxName = sess.CurrentTmuxSession()
-		}
 		if sess.State() == term.StateRunning {
-			if persistence == store.PersistTmux || persistence == store.PersistHerdr {
-				key := deleteMuxKeyFor(sess.HostID, persistence, muxName)
-				seen[key] = true
-				client := sess.Client()
-				if client == nil {
-					client = clientForHost(sess.HostID)
+			switch persistence {
+			case store.PersistTmux:
+				muxName := sess.CurrentTmuxSession()
+				boundID := sess.CurrentTmuxSessionID()
+				if tmuxSessionIDRE.MatchString(boundID) && tmuxNameRE.MatchString(muxName) {
+					seenTmux[deleteBoundTmuxKey{hostID: sess.HostID, boundID: boundID}] = true
+					client := sess.Client()
+					if client == nil {
+						sessionsEndFailed++
+					} else if s.requestRemoteTmuxEnd(ctx, client, muxName, boundID) == remoteEndFailed {
+						sessionsEndFailed++
+					}
 				}
-				if client == nil {
-					sessionsEndFailed++
-				} else if s.killRemotePersistentSession(ctx, client, persistence, muxName, sess.CurrentTmuxSessionID()) == remoteKillFailed {
-					sessionsEndFailed++
+			case store.PersistHerdr:
+				if snapMux == "" || tmuxNameRE.MatchString(snapMux) {
+					client := sess.Client()
+					if client == nil {
+						sessionsEndFailed++
+					} else if s.requestRemoteHerdrEnd(ctx, client, snapMux) == remoteEndFailed {
+						sessionsEndFailed++
+					}
 				}
 			}
 			sess.Close(term.ReasonAdminEnded)
 			endedSessionIDs = append(endedSessionIDs, sess.ID)
-			sessionsEnded++
+			sessionsEndRequested++
 			continue
 		}
-		if persistence != store.PersistTmux && persistence != store.PersistHerdr {
+
+		// Closed in-memory session: only touch remote tmux when we still hold
+		// its exact immutable boundID and it was not already admin-ended.
+		if persistence != store.PersistTmux {
 			continue
 		}
-		key := deleteMuxKeyFor(sess.HostID, persistence, muxName)
+		boundID := sess.CurrentTmuxSessionID()
+		muxName := sess.CurrentTmuxSession()
+		if !tmuxSessionIDRE.MatchString(boundID) || !tmuxNameRE.MatchString(muxName) {
+			continue
+		}
+		key := deleteBoundTmuxKey{hostID: sess.HostID, boundID: boundID}
 		if sess.Snapshot().Reason == term.ReasonAdminEnded {
-			// Already ended remotely by an administrator.
-			seen[key] = true
+			seenTmux[key] = true
 			continue
 		}
-		if !seen[key] {
-			seen[key] = true
-			remoteSpecs = append(remoteSpecs, deleteRemoteSpec{
-				key:         key,
-				muxName:     muxName,
-				boundID:     sess.CurrentTmuxSessionID(),
-				requireHost: true,
+		if !seenTmux[key] {
+			seenTmux[key] = true
+			closedBoundTmux = append(closedBoundTmux, deleteBoundTmuxSpec{
+				key:     key,
+				muxName: muxName,
 			})
 		}
 	}
 
-	// 2. Include any remaining open_tabs records snapshotted before DB delete.
-	for _, tab := range userTabs {
-		hostsWithSessions[tab.HostID] = true
-		if tab.Kind != store.PersistTmux && tab.Kind != store.PersistHerdr {
-			continue
-		}
-		muxName := tab.Name
-		if tab.Kind == store.PersistHerdr && tab.HerdrDefault {
-			muxName = ""
-		}
-		key := deleteMuxKeyFor(tab.HostID, tab.Kind, muxName)
-		if !seen[key] {
-			seen[key] = true
-			remoteSpecs = append(remoteSpecs, deleteRemoteSpec{
-				key:         key,
-				muxName:     muxName,
-				requireHost: true,
-			})
-		}
-	}
-
-	// 3. Fallback for persistent hosts that were previously connected and have
-	// no in-memory session or open_tabs record (e.g. ended sessions already
-	// expired or the gateway restarted between disable and delete).
-	for _, h := range userHosts {
-		if h.LastConnectedAt <= 0 || hostsWithSessions[h.ID] {
-			continue
-		}
-		if h.Persistence != store.PersistTmux && h.Persistence != store.PersistHerdr {
-			continue
-		}
-		muxName := h.TmuxSession
-		if h.Persistence == store.PersistHerdr {
-			muxName = h.HerdrSession
-		}
-		key := deleteMuxKeyFor(h.ID, h.Persistence, muxName)
-		if !seen[key] {
-			seen[key] = true
-			remoteSpecs = append(remoteSpecs, deleteRemoteSpec{
-				key:         key,
-				muxName:     muxName,
-				requireHost: h.Auth != store.AuthAsk,
-			})
-		}
-	}
-
-	for _, spec := range remoteSpecs {
+	for _, spec := range closedBoundTmux {
 		client := clientForHost(spec.key.hostID)
 		if client == nil {
-			if spec.requireHost {
-				sessionsEndFailed++
-			}
+			sessionsEndFailed++
 			continue
 		}
-		switch s.killRemotePersistentSession(ctx, client, spec.key.persistence, spec.muxName, spec.boundID) {
-		case remoteKillEnded:
-			sessionsEnded++
-		case remoteKillFailed:
+		switch s.requestRemoteTmuxEnd(ctx, client, spec.muxName, spec.key.boundID) {
+		case remoteEndRequested:
+			sessionsEndRequested++
+		case remoteEndFailed:
 			sessionsEndFailed++
 		}
 	}
-	return endedSessionIDs, sessionsEnded, sessionsEndFailed
+	return endedSessionIDs, sessionsEndRequested, sessionsEndFailed
 }
 
-// killRemotePersistentSession ends one remote tmux or herdr session using the
-// same validated scripts and semantics as Phase 1 A's endSession.
-func (s *Server) killRemotePersistentSession(ctx context.Context, client *ssh.Client, persistence, muxName, boundID string) remoteKillOutcome {
-	switch persistence {
-	case store.PersistTmux:
-		if !tmuxNameRE.MatchString(muxName) {
-			return remoteKillGone
+// requestRemoteTmuxEnd verifies that muxName still maps to the exact immutable
+// boundID (matching Phase 1 A's endSession) and dispatches tmuxKillSessionCommand.
+// Missing or renamed/replaced (mismatch) sessions are left untouched and never
+// resolved by name.
+func (s *Server) requestRemoteTmuxEnd(ctx context.Context, client *ssh.Client, muxName, boundID string) remoteEndOutcome {
+	if !tmuxNameRE.MatchString(muxName) || !tmuxSessionIDRE.MatchString(boundID) {
+		return remoteEndSkipped
+	}
+	vctx, vcancel := context.WithTimeout(ctx, 3*time.Second)
+	vRes, err := sshx.Exec(vctx, client, tmuxVerifySessionCommand(muxName, boundID), 256, sshx.ExecOptions{Interactive: true, AwaitSlot: time.Second})
+	vcancel()
+	if err != nil {
+		var xe *sshx.ExitError
+		if errors.As(err, &xe) {
+			out := strings.TrimSpace(string(vRes.Out))
+			if xe.Status == 11 || xe.Status == 127 || out == "missing" || xe.Status == 12 || out == "mismatch" {
+				return remoteEndSkipped
+			}
 		}
-		if boundID != "" {
-			vctx, vcancel := context.WithTimeout(ctx, 3*time.Second)
-			vRes, err := sshx.Exec(vctx, client, tmuxVerifySessionCommand(muxName, boundID), 256, sshx.ExecOptions{Interactive: true, AwaitSlot: time.Second})
-			vcancel()
-			if err != nil {
-				var xe *sshx.ExitError
-				if errors.As(err, &xe) {
-					out := strings.TrimSpace(string(vRes.Out))
-					if xe.Status == 11 || xe.Status == 127 || out == "missing" {
-						return remoteKillGone
-					}
-					if xe.Status == 12 || out == "mismatch" {
-						return remoteKillFailed
-					}
-				}
-				return remoteKillFailed
-			}
-		} else {
-			rctx, rcancel := context.WithTimeout(ctx, 3*time.Second)
-			idRes, err := sshx.Exec(rctx, client, tmuxResolveSessionIDCommand(muxName), 256, sshx.ExecOptions{Interactive: true, AwaitSlot: time.Second})
-			rcancel()
-			if err != nil {
-				var xe *sshx.ExitError
-				if errors.As(err, &xe) {
-					out := strings.TrimSpace(string(idRes.Out))
-					if xe.Status == 11 || xe.Status == 127 || out == "missing" {
-						return remoteKillGone
-					}
-				}
-				return remoteKillFailed
-			}
-			resolved := strings.TrimSpace(string(idRes.Out))
-			if !tmuxSessionIDRE.MatchString(resolved) {
-				return remoteKillGone
-			}
-			boundID = resolved
+		return remoteEndFailed
+	}
+	kctx, kcancel := context.WithTimeout(ctx, 5*time.Second)
+	kRes, err := sshx.Exec(kctx, client, tmuxKillSessionCommand(boundID), 256, sshx.ExecOptions{Interactive: true, AwaitSlot: time.Second})
+	kcancel()
+	if err != nil {
+		var xe *sshx.ExitError
+		if errors.As(err, &xe) && (xe.Status == 127 || remoteSessionAlreadyGone(store.PersistTmux, kRes.Out)) {
+			return remoteEndSkipped
 		}
-		kctx, kcancel := context.WithTimeout(ctx, 5*time.Second)
-		kRes, err := sshx.Exec(kctx, client, tmuxKillSessionCommand(boundID), 256, sshx.ExecOptions{Interactive: true, AwaitSlot: time.Second})
-		kcancel()
-		if err != nil {
-			var xe *sshx.ExitError
-			if errors.As(err, &xe) && (xe.Status == 127 || remoteSessionAlreadyGone(store.PersistTmux, kRes.Out)) {
-				return remoteKillGone
-			}
-			return remoteKillFailed
-		}
-		return remoteKillEnded
+		return remoteEndFailed
+	}
+	return remoteEndRequested
+}
 
-	case store.PersistHerdr:
-		if muxName != "" && !tmuxNameRE.MatchString(muxName) {
-			return remoteKillGone
-		}
-		vctx, vcancel := context.WithTimeout(ctx, 3*time.Second)
-		remote, derr := herdr.Discover(vctx, client)
-		vcancel()
-		if derr != nil {
-			return remoteKillFailed
-		}
-		var target *herdr.SessionInfo
-		for i := range remote {
-			si := &remote[i]
-			if muxName == "" {
-				if si.Default || si.Name == "default" {
-					target = si
-					break
-				}
-			} else if si.Name == muxName {
+// requestRemoteHerdrEnd requests termination of a live attached herdr session
+// using the same Discover + stop scripts as Phase 1 A's endSession.
+func (s *Server) requestRemoteHerdrEnd(ctx context.Context, client *ssh.Client, muxName string) remoteEndOutcome {
+	if muxName != "" && !tmuxNameRE.MatchString(muxName) {
+		return remoteEndSkipped
+	}
+	vctx, vcancel := context.WithTimeout(ctx, 3*time.Second)
+	remote, derr := herdr.Discover(vctx, client)
+	vcancel()
+	if derr != nil {
+		return remoteEndFailed
+	}
+	var target *herdr.SessionInfo
+	for i := range remote {
+		si := &remote[i]
+		if muxName == "" {
+			if si.Default || si.Name == "default" {
 				target = si
 				break
 			}
+		} else if si.Name == muxName {
+			target = si
+			break
 		}
-		if target == nil || !target.Running {
-			sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
-			sRes, serr := sshx.Exec(sctx, client, herdrStopSessionSyncCommand(muxName), 4096, sshx.ExecOptions{Interactive: true, AwaitSlot: time.Second})
-			scancel()
-			if serr != nil {
-				var xe *sshx.ExitError
-				if errors.As(serr, &xe) && (xe.Status == 127 || remoteSessionAlreadyGone(store.PersistHerdr, sRes.Out)) {
-					return remoteKillGone
-				}
-				return remoteKillFailed
-			}
-			return remoteKillEnded
-		}
-		kctx, kcancel := context.WithTimeout(ctx, 5*time.Second)
-		kRes, err := sshx.Exec(kctx, client, herdrStopSessionCommand(muxName), 256, sshx.ExecOptions{Interactive: true, AwaitSlot: time.Second})
-		kcancel()
-		if err != nil {
-			var xe *sshx.ExitError
-			if errors.As(err, &xe) && (xe.Status == 127 || remoteSessionAlreadyGone(store.PersistHerdr, kRes.Out)) {
-				return remoteKillGone
-			}
-			return remoteKillFailed
-		}
-		return remoteKillEnded
 	}
-	return remoteKillGone
+	if target == nil || !target.Running {
+		sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
+		sRes, serr := sshx.Exec(sctx, client, herdrStopSessionSyncCommand(muxName), 4096, sshx.ExecOptions{Interactive: true, AwaitSlot: time.Second})
+		scancel()
+		if serr != nil {
+			var xe *sshx.ExitError
+			if errors.As(serr, &xe) && (xe.Status == 127 || remoteSessionAlreadyGone(store.PersistHerdr, sRes.Out)) {
+				return remoteEndSkipped
+			}
+			return remoteEndFailed
+		}
+		return remoteEndRequested
+	}
+	kctx, kcancel := context.WithTimeout(ctx, 5*time.Second)
+	kRes, err := sshx.Exec(kctx, client, herdrStopSessionCommand(muxName), 256, sshx.ExecOptions{Interactive: true, AwaitSlot: time.Second})
+	kcancel()
+	if err != nil {
+		var xe *sshx.ExitError
+		if errors.As(err, &xe) && (xe.Status == 127 || remoteSessionAlreadyGone(store.PersistHerdr, kRes.Out)) {
+			return remoteEndSkipped
+		}
+		return remoteEndFailed
+	}
+	return remoteEndRequested
 }
 
 func (s *Server) waitRecordingsInactive(ids map[string]struct{}, maxWait time.Duration) {

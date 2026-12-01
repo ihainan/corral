@@ -224,8 +224,11 @@ func TestAdminDeleteUserGuardsCascadeRecordingsAndAudit(t *testing.T) {
 	// Now delete alice.
 	r = admin.do("DELETE", "/api/admin/users/"+strconv.FormatInt(aliceUser.ID, 10), nil)
 	mustStatus(t, r, 200, "delete alice")
-	if r.json()["username"] != "alice" || int(r.json()["hosts_deleted"].(float64)) != 1 || int(r.json()["recordings_deleted"].(float64)) != 1 || int(r.json()["sessions_ended"].(float64)) != 1 {
+	if r.json()["username"] != "alice" || int(r.json()["hosts_deleted"].(float64)) != 1 || int(r.json()["recordings_deleted"].(float64)) != 1 || int(r.json()["sessions_end_requested"].(float64)) != 1 {
 		t.Fatalf("unexpected delete response: %s", r.Body)
+	}
+	if _, hasOld := r.json()["sessions_ended"]; hasOld {
+		t.Fatalf("legacy field sessions_ended must not appear in response: %s", r.Body)
 	}
 
 	// Verify live session ended with Phase 1 A ReasonAdminEnded.
@@ -807,15 +810,29 @@ func TestSecurityPolicyRequireTOTPWithMustChangePasswordNoDeadlock(t *testing.T)
 	completePasswordThenTOTP("password-reset user", "resetme", "reset-temp-pw-1", "resetme-final-pw-1")
 }
 
-func TestAdminDeleteUserEndsRemotePersistentSessionsAfterDisable(t *testing.T) {
+func TestAdminDeleteUserEndsOnlyBoundSessionsAndNeverGuesses(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no sh")
 	}
 	h := newHarness(t)
 	admin := h.admin()
 
-	// Part A: Disabled user with reachable host — both tmux and herdr remote
-	// persistent sessions must be ended when the user is deleted.
+	waitBoundID := func(uid int64, sid string) string {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if s, err := h.terms.Get(uid, sid); err == nil && s.CurrentTmuxSessionID() != "" {
+				return s.CurrentTmuxSessionID()
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for tmux boundID on session %s", sid)
+		return ""
+	}
+
+	// Part A: Disabled user with reachable host — closed tmux session with exact
+	// boundID ($7) IS requested to end, while closed herdr session (no immutable
+	// boundID) is left untouched. Response & audit use sessions_end_requested.
 	bob := h.member(admin, "bob")
 	bobUser, _ := h.store.UserByName(context.Background(), "bob")
 	fx := fakeMuxEndHost(t, h, bob)
@@ -826,6 +843,9 @@ func TestAdminDeleteUserEndsRemotePersistentSessionsAfterDisable(t *testing.T) {
 	})
 	mustStatus(t, r, 201, "bob open tmux")
 	tmuxSID := r.json()["id"].(string)
+	if got := waitBoundID(bobUser.ID, tmuxSID); got != "$7" {
+		t.Fatalf("expected boundID $7, got %q", got)
+	}
 
 	r = bob.do("POST", "/api/sessions", map[string]any{
 		"host_id": fx.hostID,
@@ -833,15 +853,6 @@ func TestAdminDeleteUserEndsRemotePersistentSessionsAfterDisable(t *testing.T) {
 	})
 	mustStatus(t, r, 201, "bob open herdr")
 	herdrSID := r.json()["id"].(string)
-
-	// Wait briefly for attach-time tmux session_id bind so boundID is populated.
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if s, err := h.terms.Get(bobUser.ID, tmuxSID); err == nil && s.CurrentTmuxSessionID() != "" {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
 
 	// Normal disable closes local sessions (making them StateClosed).
 	mustStatus(t, admin.do("PUT", "/api/admin/users/"+strconv.FormatInt(bobUser.ID, 10), map[string]any{"disabled": true}), 200, "disable bob")
@@ -852,17 +863,116 @@ func TestAdminDeleteUserEndsRemotePersistentSessionsAfterDisable(t *testing.T) {
 		t.Fatalf("expected herdr session closed after disable, got err=%v state=%v", err, s)
 	}
 
-	// Delete bob: must dial host and dispatch remote kill/stop commands.
 	r = admin.do("DELETE", "/api/admin/users/"+strconv.FormatInt(bobUser.ID, 10), nil)
 	mustStatus(t, r, 200, "delete bob")
-	if int(r.json()["sessions_ended"].(float64)) != 2 || int(r.json()["sessions_end_failed"].(float64)) != 0 {
-		t.Fatalf("expected sessions_ended=2 sessions_end_failed=0, got %s", r.Body)
+	if int(r.json()["sessions_end_requested"].(float64)) != 1 || int(r.json()["sessions_end_failed"].(float64)) != 0 {
+		t.Fatalf("expected sessions_end_requested=1 sessions_end_failed=0, got %s", r.Body)
+	}
+	if _, hasOld := r.json()["sessions_ended"]; hasOld {
+		t.Fatalf("unexpected legacy sessions_ended field: %s", r.Body)
 	}
 	waitForLogContains(t, fx.logFile, "tmux kill-session -t $7")
-	waitForLogContains(t, fx.logFile, "herdr session=lab server stop")
+	time.Sleep(600 * time.Millisecond)
+	if b, _ := os.ReadFile(fx.logFile); strings.Contains(string(b), "herdr") {
+		t.Fatalf("closed herdr session without boundID must not be stopped: %s", string(b))
+	}
 
-	// Part B: Unreachable host must NOT block deletion, and audit detail must
-	// record sessions_end_failed > 0.
+	// Part B1: Same-named replacement tmux session ($7 replaced by $8) must NOT be killed.
+	dave := h.member(admin, "dave")
+	daveUser, _ := h.store.UserByName(context.Background(), "dave")
+	fxDave := fakeMuxEndHost(t, h, dave)
+	r = dave.do("POST", "/api/sessions", map[string]any{
+		"host_id": fxDave.hostID,
+		"open":    map[string]any{"kind": "tmux", "name": "work"},
+	})
+	mustStatus(t, r, 201, "dave open tmux")
+	if got := waitBoundID(daveUser.ID, r.json()["id"].(string)); got != "$7" {
+		t.Fatalf("expected dave boundID $7, got %q", got)
+	}
+	mustStatus(t, admin.do("PUT", "/api/admin/users/"+strconv.FormatInt(daveUser.ID, 10), map[string]any{"disabled": true}), 200, "disable dave")
+	// Replace remote tmux session "work" with a different immutable session_id ($8).
+	if err := os.WriteFile(fxDave.tmuxMap, []byte("work $8\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r = admin.do("DELETE", "/api/admin/users/"+strconv.FormatInt(daveUser.ID, 10), nil)
+	mustStatus(t, r, 200, "delete dave")
+	if int(r.json()["sessions_end_requested"].(float64)) != 0 || int(r.json()["sessions_end_failed"].(float64)) != 0 {
+		t.Fatalf("expected replaced tmux skipped (0 requested, 0 failed), got %s", r.Body)
+	}
+	time.Sleep(600 * time.Millisecond)
+	if b, _ := os.ReadFile(fxDave.logFile); strings.Contains(string(b), "kill-session") {
+		t.Fatalf("same-named replacement tmux session must not be killed: %s", string(b))
+	}
+
+	// Part B2: Tmux session with NO boundID (attach bind did not succeed) must
+	// NEVER resolve by name and kill a same-named replacement ($8).
+	erin := h.member(admin, "erin")
+	erinUser, _ := h.store.UserByName(context.Background(), "erin")
+	fxErin := fakeMuxEndHost(t, h, erin)
+	if err := os.WriteFile(fxErin.tmuxMap, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r = erin.do("POST", "/api/sessions", map[string]any{
+		"host_id": fxErin.hostID,
+		"open":    map[string]any{"kind": "tmux", "name": "work"},
+	})
+	mustStatus(t, r, 201, "erin open tmux without boundID")
+	erinSID := r.json()["id"].(string)
+	mustStatus(t, admin.do("PUT", "/api/admin/users/"+strconv.FormatInt(erinUser.ID, 10), map[string]any{"disabled": true}), 200, "disable erin")
+	if s, err := h.terms.Get(erinUser.ID, erinSID); err != nil || s.CurrentTmuxSessionID() != "" {
+		t.Fatalf("expected erin session without boundID, got err=%v boundID=%q", err, s.CurrentTmuxSessionID())
+	}
+	// A new same-named session "work" ($8) now exists on the host.
+	if err := os.WriteFile(fxErin.tmuxMap, []byte("work $8\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r = admin.do("DELETE", "/api/admin/users/"+strconv.FormatInt(erinUser.ID, 10), nil)
+	mustStatus(t, r, 200, "delete erin")
+	if int(r.json()["sessions_end_requested"].(float64)) != 0 || int(r.json()["sessions_end_failed"].(float64)) != 0 {
+		t.Fatalf("expected unbound tmux untouched (0 requested, 0 failed), got %s", r.Body)
+	}
+	time.Sleep(600 * time.Millisecond)
+	if b, _ := os.ReadFile(fxErin.logFile); strings.Contains(string(b), "kill-session") {
+		t.Fatalf("unbound tmux must never resolve by name and kill replacement: %s", string(b))
+	}
+
+	// Part C: User who only opened a plain shell on a host configured with
+	// persistence=herdr must NEVER trigger any herdr/tmux stop command on delete
+	// (even after the plain shell session has been removed from memory).
+	frank := h.member(admin, "frank")
+	frankUser, _ := h.store.UserByName(context.Background(), "frank")
+	fxFrank := fakeMuxEndHost(t, h, frank)
+	fHost, err := h.store.Host(context.Background(), frankUser.ID, int64(fxFrank.hostID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fHost.Persistence = store.PersistHerdr
+	fHost.HerdrSession = ""
+	if err := h.store.UpdateHost(context.Background(), fHost, false); err != nil {
+		t.Fatal(err)
+	}
+	r = frank.do("POST", "/api/sessions", map[string]any{
+		"host_id": fxFrank.hostID,
+		"open":    map[string]any{"kind": "shell"},
+	})
+	mustStatus(t, r, 201, "frank open plain shell")
+	frankSID := r.json()["id"].(string)
+	// Remove the plain shell from memory so only LastConnectedAt > 0 and host
+	// persistence=herdr remain (reproducing the old host-fallback bug).
+	_ = h.terms.Remove(frankUser.ID, frankSID)
+	mustStatus(t, admin.do("PUT", "/api/admin/users/"+strconv.FormatInt(frankUser.ID, 10), map[string]any{"disabled": true}), 200, "disable frank")
+	r = admin.do("DELETE", "/api/admin/users/"+strconv.FormatInt(frankUser.ID, 10), nil)
+	mustStatus(t, r, 200, "delete frank")
+	if int(r.json()["sessions_end_requested"].(float64)) != 0 || int(r.json()["sessions_end_failed"].(float64)) != 0 {
+		t.Fatalf("expected plain-shell user delete 0 requested 0 failed, got %s", r.Body)
+	}
+	time.Sleep(600 * time.Millisecond)
+	if b, _ := os.ReadFile(fxFrank.logFile); len(strings.TrimSpace(string(b))) != 0 {
+		t.Fatalf("plain-shell user delete must not invoke any tmux/herdr stop command, got log: %q", string(b))
+	}
+
+	// Part D: Unreachable host for a boundID tmux session must NOT block
+	// deletion, and audit detail must record sessions_end_failed=1.
 	carol := h.member(admin, "carol")
 	carolUser, _ := h.store.UserByName(context.Background(), "carol")
 	fx2 := fakeMuxEndHost(t, h, carol)
@@ -872,6 +982,9 @@ func TestAdminDeleteUserEndsRemotePersistentSessionsAfterDisable(t *testing.T) {
 		"open":    map[string]any{"kind": "tmux", "name": "work"},
 	})
 	mustStatus(t, r, 201, "carol open tmux")
+	if got := waitBoundID(carolUser.ID, r.json()["id"].(string)); got != "$7" {
+		t.Fatalf("expected carol boundID $7, got %q", got)
+	}
 	mustStatus(t, admin.do("PUT", "/api/admin/users/"+strconv.FormatInt(carolUser.ID, 10), map[string]any{"disabled": true}), 200, "disable carol")
 
 	// Point carol's host to an immediately-refused closed local port so dialing fails fast.
@@ -892,29 +1005,41 @@ func TestAdminDeleteUserEndsRemotePersistentSessionsAfterDisable(t *testing.T) {
 
 	r = admin.do("DELETE", "/api/admin/users/"+strconv.FormatInt(carolUser.ID, 10), nil)
 	mustStatus(t, r, 200, "delete carol with unreachable host")
-	if int(r.json()["sessions_end_failed"].(float64)) != 1 {
-		t.Fatalf("expected sessions_end_failed=1, got %s", r.Body)
+	if int(r.json()["sessions_end_requested"].(float64)) != 0 || int(r.json()["sessions_end_failed"].(float64)) != 1 {
+		t.Fatalf("expected sessions_end_requested=0 sessions_end_failed=1, got %s", r.Body)
 	}
 
-	// Verify audit detail records sessions_end_failed=1.
-	auditRes := admin.do("GET", "/api/admin/audit?action=admin.user.delete", nil)
-	mustStatus(t, auditRes, 200, "audit delete carol")
+	// Verify audit detail records sessions_end_requested and sessions_end_failed (and no sessions_ended).
+	auditRes := admin.do("GET", "/api/admin/audit", nil)
+	mustStatus(t, auditRes, 200, "audit delete entries")
 	var entries []map[string]any
 	if err := json.Unmarshal(auditRes.Body, &entries); err != nil {
 		t.Fatal(err)
 	}
-	foundCarol := false
+	foundBob, foundCarol := false, false
 	for _, e := range entries {
-		if e["action"] == "admin.user.delete" && e["target"] == "carol" {
+		if e["action"] != "admin.user.delete" {
+			continue
+		}
+		det := e["detail"].(map[string]any)
+		if _, hasOld := det["sessions_ended"]; hasOld {
+			t.Fatalf("audit detail still has legacy sessions_ended: %+v", det)
+		}
+		switch e["target"] {
+		case "bob":
+			foundBob = true
+			if int(det["sessions_end_requested"].(float64)) != 1 || int(det["sessions_end_failed"].(float64)) != 0 {
+				t.Fatalf("bob audit detail mismatch: %+v", det)
+			}
+		case "carol":
 			foundCarol = true
-			det := e["detail"].(map[string]any)
-			if int(det["sessions_end_failed"].(float64)) != 1 {
-				t.Fatalf("expected audit detail sessions_end_failed=1, got %+v", det)
+			if int(det["sessions_end_requested"].(float64)) != 0 || int(det["sessions_end_failed"].(float64)) != 1 {
+				t.Fatalf("carol audit detail mismatch: %+v", det)
 			}
 		}
 	}
-	if !foundCarol {
-		t.Fatalf("missing admin.user.delete audit entry for carol: %s", auditRes.Body)
+	if !foundBob || !foundCarol {
+		t.Fatalf("missing admin.user.delete audit entries (bob=%v carol=%v): %s", foundBob, foundCarol, auditRes.Body)
 	}
 }
 

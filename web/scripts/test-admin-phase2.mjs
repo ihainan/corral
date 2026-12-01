@@ -90,10 +90,15 @@ const pageText = await import(pageTextUrl)
     'admin.deleteTitle',
     'admin.deleteTypeLabel',
     'admin.deleteConfirm',
+    'admin.deleteRemoteSessionsNote',
     'admin.deleteDone',
+    'admin.deleteDoneWithSessions',
     'admin.deleteDoneRecordingsFailed',
+    'admin.deleteDoneSessionsFailed',
+    'admin.deleteDonePartialFailed',
     'auditKey.recordings_failed',
     'auditKey.failed_recording_paths',
+    'auditKey.sessions_end_requested',
     'auditKey.sessions_end_failed',
     'admin.security.title',
     'admin.security.requireTotp',
@@ -145,14 +150,31 @@ const pageText = await import(pageTextUrl)
   assert.ok(css.includes('.totp-secret .link-btn') && css.includes('overflow-wrap: anywhere'), 'manual TOTP secret wraps without overflow')
 }
 
-// 6. Recording deletion failure toast wording in both zh-CN and en.
+// 6. Delete user confirmation notice, renamed audit keys, and toast wording in zh-CN and en.
 {
   i18n.setLang('zh-CN')
+  assert.equal(i18n.hasKey('auditKey.sessions_ended'), false, 'legacy auditKey.sessions_ended must be removed')
+  const zhRemoteNote = i18n.t('admin.deleteRemoteSessionsNote')
+  assert.ok(zhRemoteNote.includes('tmux') && zhRemoteNote.includes('herdr') && zhRemoteNote.includes('不会结束'), `unexpected zh-CN remote sessions note: ${zhRemoteNote}`)
   const zhMsg = i18n.t('admin.deleteDoneRecordingsFailed', { name: 'bob', n: 3 })
   assert.ok(zhMsg.includes('3 个录像文件未能删除') && zhMsg.includes('审计日志'), `unexpected zh-CN toast: ${zhMsg}`)
+  const zhSessReq = i18n.t('admin.deleteDoneWithSessions', { name: 'bob', n: 2 })
+  assert.ok(zhSessReq.includes('已请求结束 2 个会话'), `unexpected zh-CN sessions requested toast: ${zhSessReq}`)
+  const zhAudit = pageText.auditDetail({ sessions_end_requested: 2, sessions_end_failed: 1 })
+  assert.ok(zhAudit.some((line) => line.includes('已请求结束会话') && line.includes('2')), `unexpected zh-CN auditDetail: ${zhAudit}`)
+  assert.ok(zhAudit.some((line) => line.includes('请求结束会话失败') && line.includes('1')), `unexpected zh-CN auditDetail: ${zhAudit}`)
+
   i18n.setLang('en')
+  assert.equal(i18n.hasKey('auditKey.sessions_ended'), false, 'legacy auditKey.sessions_ended must be removed (en)')
+  const enRemoteNote = i18n.t('admin.deleteRemoteSessionsNote')
+  assert.ok(enRemoteNote.includes('tmux') && enRemoteNote.includes('herdr') && enRemoteNote.includes('will not end'), `unexpected en remote sessions note: ${enRemoteNote}`)
   const enMsg = i18n.t('admin.deleteDoneRecordingsFailed', { name: 'bob', n: 3 })
   assert.ok(enMsg.includes('3 recording file(s)') && enMsg.includes('audit log'), `unexpected en toast: ${enMsg}`)
+  const enSessReq = i18n.t('admin.deleteDoneWithSessions', { name: 'bob', n: 2 })
+  assert.ok(enSessReq.includes('requested ending 2'), `unexpected en sessions requested toast: ${enSessReq}`)
+  const enAudit = pageText.auditDetail({ sessions_end_requested: 2, sessions_end_failed: 1 })
+  assert.ok(enAudit.some((line) => line.includes('Session end requests') && line.includes('2')), `unexpected en auditDetail: ${enAudit}`)
+  assert.ok(enAudit.some((line) => line.includes('Session end requests failed') && line.includes('1')), `unexpected en auditDetail: ${enAudit}`)
 }
 
 console.log('admin phase 2: all tests passed')
