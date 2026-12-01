@@ -30,71 +30,130 @@ func isPiAgent(name string) bool {
 	return s == "pi" || strings.HasPrefix(s, "pi-") || strings.HasPrefix(s, "pi_")
 }
 
-// piLstatSafe verifies before every pi SFTP read that the target session file
-// itself and every directory component below the user's home directory (or
-// below the sessions directory when home is prefixed differently) is a real
-// non-symlink directory/regular file. It returns the Lstat FileInfo of p.
-func piLstatSafe(c *sftplite.Client, p string) (os.FileInfo, error) {
+// piPathUnder reports whether child is strictly beneath parent (both cleaned
+// absolute paths with trailing slashes removed except "/").
+func piPathUnder(child, parent string) bool {
+	if child == "" || parent == "" || !strings.HasPrefix(child, "/") || !strings.HasPrefix(parent, "/") {
+		return false
+	}
+	if parent == "/" {
+		return child != "/" && strings.HasPrefix(child, "/")
+	}
+	return strings.HasPrefix(child, parent+"/")
+}
+
+// sftpEvalSymlinks resolves the canonical real path of p on the remote host
+// over SFTP, returning both the resolved path and the leaf FileInfo.
+//
+// It calls SFTP RealPath first (which resolves symlinks in one hop on OpenSSH)
+// and then walks path components with Lstat/ReadLink so servers whose RealPath
+// only cleans paths (such as pkg/sftp) still resolve symlinks faithfully.
+func sftpEvalSymlinks(c *sftplite.Client, p string) (string, os.FileInfo, error) {
+	if p == "" || !strings.HasPrefix(p, "/") || strings.ContainsRune(p, '\x00') {
+		return "", nil, fmt.Errorf("unsafe pi session path: %w", fs.ErrPermission)
+	}
+	rp, err := c.RealPath(p)
+	if err != nil {
+		return "", nil, err
+	}
+	if !strings.HasPrefix(rp, "/") || strings.ContainsRune(rp, '\x00') {
+		return "", nil, fmt.Errorf("invalid resolved pi path: %w", fs.ErrPermission)
+	}
+	cur := path.Clean(rp)
+	const maxLinks = 40
+	hops := 0
+	for {
+		segs := strings.Split(strings.TrimPrefix(cur, "/"), "/")
+		built := ""
+		restarted := false
+		var lastFI os.FileInfo
+		for i, seg := range segs {
+			if seg == "" {
+				continue
+			}
+			next := built + "/" + seg
+			fi, err := c.Lstat(next)
+			if err != nil {
+				return "", nil, err
+			}
+			if fi.Mode()&fs.ModeSymlink != 0 {
+				hops++
+				if hops > maxLinks {
+					return "", nil, fmt.Errorf("too many symlinks resolving pi path: %w", fs.ErrPermission)
+				}
+				target, err := c.ReadLink(next)
+				if err != nil {
+					return "", nil, err
+				}
+				if target == "" || strings.ContainsRune(target, '\x00') {
+					return "", nil, fmt.Errorf("invalid symlink target: %w", fs.ErrPermission)
+				}
+				var joined string
+				if strings.HasPrefix(target, "/") {
+					joined = target
+				} else if built == "" {
+					joined = "/" + target
+				} else {
+					joined = built + "/" + target
+				}
+				if i+1 < len(segs) {
+					joined += "/" + strings.Join(segs[i+1:], "/")
+				}
+				cur = path.Clean(joined)
+				restarted = true
+				break
+			}
+			built = next
+			lastFI = fi
+		}
+		if !restarted {
+			if built == "" {
+				fi, err := c.Lstat("/")
+				if err != nil {
+					return "", nil, err
+				}
+				return "/", fi, nil
+			}
+			return built, lastFI, nil
+		}
+	}
+}
+
+// piVerifyRealPath verifies before every pi SFTP read that p still resolves to
+// the same real path recorded at locate/first-read time and is a regular
+// non-symlink file. It never inspects $HOME or any path component above the
+// session directory.
+func piVerifyRealPath(c *sftplite.Client, st *convoState, p string) (os.FileInfo, error) {
 	if p == "" || !strings.HasPrefix(p, "/") || strings.ContainsRune(p, '\x00') || path.Clean(p) != p {
 		return nil, fmt.Errorf("unsafe pi session path: %w", fs.ErrPermission)
 	}
-	// Collect intermediate directories to Lstat from top to bottom.
-	var dirs []string
-	home, herr := c.Getwd()
-	if herr == nil && home != "" && strings.HasPrefix(home, "/") {
-		home = path.Clean(home)
-	} else {
-		home = ""
-	}
-	parent := path.Dir(p)
-	switch {
-	case home != "" && home != "/" && (parent == home || strings.HasPrefix(parent, home+"/")):
-		if parent != home {
-			rel := strings.TrimPrefix(parent, home+"/")
-			cur := home
-			for _, seg := range strings.Split(rel, "/") {
-				if seg == "" {
-					continue
-				}
-				cur += "/" + seg
-				dirs = append(dirs, cur)
-			}
-		}
-	case strings.Contains(p, "/sessions/"):
-		idx := strings.Index(p, "/sessions/")
-		base := p[:idx+len("/sessions")]
-		dirs = append(dirs, base)
-		if parent != base && strings.HasPrefix(parent, base+"/") {
-			rel := strings.TrimPrefix(parent, base+"/")
-			cur := base
-			for _, seg := range strings.Split(rel, "/") {
-				if seg == "" {
-					continue
-				}
-				cur += "/" + seg
-				dirs = append(dirs, cur)
-			}
-		}
-	default:
-		if parent != "/" {
-			dirs = append(dirs, parent)
-		}
-	}
-	for _, d := range dirs {
-		di, err := c.Lstat(d)
-		if err != nil {
-			return nil, err
-		}
-		if di.Mode()&fs.ModeSymlink != 0 || !di.IsDir() {
-			return nil, fmt.Errorf("pi session directory %q is a symlink or not a directory: %w", d, fs.ErrPermission)
-		}
-	}
-	fi, err := c.Lstat(p)
+	lfi, err := c.Lstat(p)
 	if err != nil {
 		return nil, err
 	}
-	if fi.Mode()&fs.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+	if lfi.Mode()&fs.ModeSymlink != 0 || !lfi.Mode().IsRegular() {
 		return nil, fmt.Errorf("pi session file %q is a symlink or not a regular file: %w", p, fs.ErrPermission)
+	}
+	curReal, fi, err := sftpEvalSymlinks(c, p)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("pi session target %q is not a regular file: %w", curReal, fs.ErrPermission)
+	}
+	if st.piRealLog == "" {
+		dirReal, dirFI, err := sftpEvalSymlinks(c, path.Dir(p))
+		if err != nil {
+			return nil, err
+		}
+		if !dirFI.IsDir() || !piPathUnder(curReal, dirReal) {
+			return nil, fmt.Errorf("pi session file %q resolves outside its session directory %q: %w", curReal, dirReal, fs.ErrPermission)
+		}
+		st.piRealLog = curReal
+		return fi, nil
+	}
+	if curReal != st.piRealLog {
+		return nil, fmt.Errorf("pi session real path changed (%q != %q): %w", curReal, st.piRealLog, fs.ErrPermission)
 	}
 	return fi, nil
 }
@@ -114,15 +173,31 @@ func piLstatSafe(c *sftplite.Client, p string) (os.FileInfo, error) {
 // CLI --session-dir cannot be observed because pi rewrites /proc/PID/cmdline
 // to "pi".
 //
-// Path security: only regular non-symlink files owned by the user strictly
-// under $HOME, with no symlinks along the path under $HOME, and filenames
-// matching <timestamp>_<uuid>.jsonl.
+// Path security: resolve real paths of $HOME, the session directory, and the
+// session file (via readlink -f / realpath); require the real session directory
+// under the real $HOME, the real session file strictly under the real session
+// directory, non-symlink regular file owned by the user, and filename matching
+// <timestamp>_<uuid>.jsonl. Emit the resolved real file path so subsequent SFTP
+// reads pin and re-verify it.
 const piFdsSh = `
 pi_exe_ok() {
   _pe=$(readlink "$1/exe" 2>/dev/null) || return 1
   _pe=${_pe% (deleted)}
   case ${_pe##*/} in node|bun|pi) return 0;; esac
   return 1
+}
+pi_realpath() { # path -> preal
+  preal=$(readlink -f "$1" 2>/dev/null) || preal=$(realpath "$1" 2>/dev/null) || return 1
+  [ -n "$preal" ] || return 1
+  while [ "$preal" != / ] && [ "${preal%/}" != "$preal" ]; do preal=${preal%/}; done
+}
+pi_under_dir() { # child parent
+  [ -n "$1" ] && [ -n "$2" ] || return 1
+  if [ "$2" = / ]; then
+    case $1 in /*) [ "$1" != / ];; *) return 1;; esac
+  else
+    case $1 in "$2"/*) return 0;; *) return 1;; esac
+  fi
 }
 pi_norm_path() { # raw cwd home -> pnorm
   pnorm=
@@ -148,29 +223,6 @@ pi_norm_path() { # raw cwd home -> pnorm
   case "/$_pr/" in */../*|*/./*) return 1;; esac
   pnorm=$_pr
   return 0
-}
-pi_safe_under_home() { # path home want_dir(1|0)
-  _ps=$1 _ph=$2 _pd=$3
-  while [ "$_ph" != / ] && [ "${_ph%/}" != "$_ph" ]; do _ph=${_ph%/}; done
-  [ -n "$_ph" ] || return 1
-  case $_ps in
-  "$_ph"/*) ;;
-  *) return 1;;
-  esac
-  _prel=${_ps#"$_ph"/}
-  [ -n "$_prel" ] || return 1
-  _pcur=$_ph
-  _poifs=$IFS; IFS=/; set -f; set -- $_prel; set +f; IFS=$_poifs
-  for _pseg in "$@"; do
-    case $_pseg in ''|.|..) return 1;; esac
-    _pcur="$_pcur/$_pseg"
-    [ ! -L "$_pcur" ] || return 1
-  done
-  if [ "$_pd" = 1 ]; then
-    [ -d "$_ps" ] && [ -O "$_ps" ]
-  else
-    [ -f "$_ps" ] && [ -O "$_ps" ]
-  fi
 }
 pi_proj_dir() { # cwd -> pdir
   _pc=$1
@@ -208,19 +260,33 @@ pi_file_sid() { # path -> pisid
   esac
   return 1
 }
-pi_header_cwd() { # file -> hcwd
-  hcwd=
+pi_json_escape() { # raw -> pje
+  pje=$(printf '%s\n' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')
+}
+pi_header_cwd_ok() { # file escaped_cwd
+  [ -n "$2" ] || return 1
   c=$(head -n 1 "$1" 2>/dev/null | head -c 8192 | tr -d '\r\n')
   json_str type; [ "$v" = session ] || return 1
-  json_str cwd; hcwd=$v
-  while [ "$hcwd" != / ] && [ "${hcwd%/}" != "$hcwd" ]; do hcwd=${hcwd%/}; done
-  [ -n "$hcwd" ]
+  json_after cwd; [ -n "$r" ] || return 1
+  case $r in '"'*) r=${r#\"};; *) return 1;; esac
+  _prest=${r#"$2"}
+  [ "$_prest" != "$r" ] || return 1
+  if [ "$2" != / ]; then
+    while [ "${_prest#/}" != "$_prest" ]; do _prest=${_prest#/}; done
+  fi
+  case $_prest in '"'*) return 0;; *) return 1;; esac
 }
 pi_settings_session_dir() { # agentDir cwd home -> psdir
   psdir=
+  pi_realpath "$3" || return 1; _prh=$preal
+  [ -d "$1" ] && [ -O "$1" ] || return 1
+  pi_realpath "$1" || return 1; _pra=$preal
+  pi_under_dir "$_pra" "$_prh" || return 1
   _psf="$1/settings.json"
-  pi_safe_under_home "$_psf" "$3" 0 || return 1
-  c=$(head -c 65536 "$_psf" 2>/dev/null | tr '\r\n\t' '   ')
+  [ ! -L "$_psf" ] && [ -f "$_psf" ] && [ -O "$_psf" ] || return 1
+  pi_realpath "$_psf" || return 1
+  pi_under_dir "$preal" "$_pra" || return 1
+  c=$(head -c 65536 "$preal" 2>/dev/null | tr '\r\n\t' '   ')
   json_str sessionDir
   [ -n "$v" ] || return 1
   case $v in *\\*) return 1;; esac
@@ -265,16 +331,22 @@ CORRAL_PI_ENV
 }
 pi_newest_file() { # sessDir flat cwd home -> pbestf pbestsid pbestms
   pbestf= pbestsid= pbestms=
-  pi_safe_under_home "$1" "$4" 1 || return 0
+  [ -d "$1" ] && [ -O "$1" ] || return 0
+  pi_realpath "$4" || return 0; _prhome=$preal
+  pi_realpath "$1" || return 0; _prdir=$preal
+  pi_under_dir "$_prdir" "$_prhome" || return 0
   _pbests=0 _pbestm=0 _pbestb=
   _pncwd=$3
   while [ "$_pncwd" != / ] && [ "${_pncwd%/}" != "$_pncwd" ]; do _pncwd=${_pncwd%/}; done
+  [ -n "$_pncwd" ] || return 0
+  pi_json_escape "$_pncwd"; _pjcwd=$pje
   for _pf in "$1"/*.jsonl; do
     [ ! -L "$_pf" ] && [ -f "$_pf" ] && [ -O "$_pf" ] || continue
     pi_file_sid "$_pf" || continue
-    pi_header_cwd "$_pf" || continue
-    [ "$hcwd" = "$_pncwd" ] || continue
-    _pstat=$(stat -c '%Y %y' "$_pf" 2>/dev/null) || continue
+    pi_realpath "$_pf" || continue; _prf=$preal
+    pi_under_dir "$_prf" "$_prdir" || continue
+    pi_header_cwd_ok "$_prf" "$_pjcwd" || continue
+    _pstat=$(stat -c '%Y %y' "$_prf" 2>/dev/null) || continue
     _psec=${_pstat%% *}
     case $_psec in ''|*[!0-9]*) continue;; esac
     _pms=000
@@ -296,7 +368,7 @@ pi_newest_file() { # sessDir flat cwd home -> pbestf pbestsid pbestms
       fi
     fi
     if [ "$_ptake" = 1 ]; then
-      pbestf=$_pf pbestsid=$pisid _pbests=$_psec _pbestm=$_pms1 pbestms="${_psec}${_pms}" _pbestb=$_pbname
+      pbestf=$_prf pbestsid=$pisid _pbests=$_psec _pbestm=$_pms1 pbestms="${_psec}${_pms}" _pbestb=$_pbname
     fi
   done
 }

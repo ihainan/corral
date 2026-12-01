@@ -428,7 +428,7 @@ func TestPiRetainedNodeMemoryAndByteCap(t *testing.T) {
 	}
 }
 
-func TestPiEvictionPreservesActiveBranchAncestors(t *testing.T) {
+func TestPiEvictionMissingAncestorSetsTrimmed(t *testing.T) {
 	makeUser := func(id, parent, text string) string {
 		var p any
 		if parent != "" {
@@ -443,65 +443,94 @@ func TestPiEvictionPreservesActiveBranchAncestors(t *testing.T) {
 		return string(b) + "\n"
 	}
 
-	// 1. Review scenario in a single Feed: root + 20,010 custom nodes + newbranch -> root.
-	var b strings.Builder
-	b.WriteString(makeUser("root", "", "ROOT ON CURRENT BRANCH"))
+	// Scenario 1 (review): root + 180 x 60,000-byte abandoned messages (> 8 MiB
+	// maxPiNodeBytes) + branch switch back to root. Both single-Feed and
+	// multi-batch Feeds must mark Trimmed=true and emit only "NEW" (no abandoned rows).
+	bigAbandoned := "ABANDONED-" + strings.Repeat("x", 60000)
+	var b1 strings.Builder
+	b1.WriteString(makeUser("root", "", "ROOT"))
 	prev := "root"
-	for i := 0; i < maxPiNodes+10; i++ {
-		id := fmt.Sprintf("hidden%05d", i)
-		fmt.Fprintf(&b, "{\"type\":\"custom\",\"id\":%q,\"parentId\":%q}\n", id, prev)
+	for i := 0; i < 180; i++ {
+		id := fmt.Sprintf("old%04d", i)
+		b1.WriteString(makeUser(id, prev, bigAbandoned))
 		prev = id
 	}
-	b.WriteString(makeUser("newbranch", "root", "NEW BRANCH"))
+	b1.WriteString(makeUser("newbranch", "root", "NEW"))
 
-	p := NewPi()
-	p.Feed([]byte(b.String()))
-	entries := p.Since(0)
-	if len(entries) != 2 {
-		t.Fatalf("single-feed: got %d entries, want 2 (root + newbranch)", len(entries))
+	p1 := NewPi()
+	p1.Feed([]byte(b1.String()))
+	if !p1.Trimmed() {
+		t.Fatalf("scenario 1 (single feed): Trimmed() = false, want true")
 	}
-	if entries[0].Parts[0].Text != "ROOT ON CURRENT BRANCH" || entries[1].Parts[0].Text != "NEW BRANCH" {
-		t.Fatalf("single-feed entries = %+v", entries)
+	e1 := p1.Since(0)
+	if len(e1) != 1 || e1[0].Parts[0].Text != "NEW" {
+		t.Fatalf("scenario 1 (single feed): got %d entries (%+v), want only [NEW]", len(e1), e1)
 	}
 
-	// 2. Same scenario fed incrementally in batches so eviction triggers BEFORE newbranch arrives.
-	pInc := NewPi()
-	pInc.Feed([]byte(makeUser("root", "", "ROOT ON CURRENT BRANCH")))
+	// Same scenario fed in multiple batches (simulating multi-chunk reload).
+	p1m := NewPi()
+	p1m.Feed([]byte(makeUser("root", "", "ROOT")))
 	prev = "root"
-	for start := 0; start < maxPiNodes+10; start += 2000 {
+	for start := 0; start < 180; start += 30 {
 		var chunk strings.Builder
-		end := min(start+2000, maxPiNodes+10)
-		for i := start; i < end; i++ {
+		for i := start; i < start+30; i++ {
+			id := fmt.Sprintf("old%04d", i)
+			chunk.WriteString(makeUser(id, prev, bigAbandoned))
+			prev = id
+		}
+		p1m.Feed([]byte(chunk.String()))
+	}
+	p1m.Feed([]byte(makeUser("newbranch", "root", "NEW")))
+	if !p1m.Trimmed() {
+		t.Fatalf("scenario 1 (multi batch): Trimmed() = false, want true")
+	}
+	e1m := p1m.Since(0)
+	if len(e1m) != 1 || e1m[0].Parts[0].Text != "NEW" {
+		t.Fatalf("scenario 1 (multi batch): got %d entries (%+v), want only [NEW]", len(e1m), e1m)
+	}
+
+	// Scenario 2 (review): root + 25,000 hidden custom nodes (> maxPiNodes) +
+	// branch switch back to an early branch point ("hidden00001").
+	var b2 strings.Builder
+	b2.WriteString(makeUser("root", "", "ROOT"))
+	prev = "root"
+	for i := 0; i < 25000; i++ {
+		id := fmt.Sprintf("hidden%05d", i)
+		fmt.Fprintf(&b2, "{\"type\":\"custom\",\"id\":%q,\"parentId\":%q}\n", id, prev)
+		prev = id
+	}
+	b2.WriteString(makeUser("newbranch", "hidden00001", "NEW"))
+
+	p2 := NewPi()
+	p2.Feed([]byte(b2.String()))
+	if !p2.Trimmed() {
+		t.Fatalf("scenario 2 (single feed): Trimmed() = false, want true")
+	}
+	e2 := p2.Since(0)
+	if len(e2) != 1 || e2[0].Parts[0].Text != "NEW" {
+		t.Fatalf("scenario 2 (single feed): got %d entries (%+v), want only [NEW]", len(e2), e2)
+	}
+
+	// Same scenario 2 fed incrementally in batches.
+	p2m := NewPi()
+	p2m.Feed([]byte(makeUser("root", "", "ROOT")))
+	prev = "root"
+	for start := 0; start < 25000; start += 2500 {
+		var chunk strings.Builder
+		for i := start; i < start+2500; i++ {
 			id := fmt.Sprintf("hidden%05d", i)
 			fmt.Fprintf(&chunk, "{\"type\":\"custom\",\"id\":%q,\"parentId\":%q}\n", id, prev)
 			prev = id
 		}
-		pInc.Feed([]byte(chunk.String()))
+		p2m.Feed([]byte(chunk.String()))
 	}
-	pInc.Feed([]byte(makeUser("newbranch", "root", "NEW BRANCH")))
-	incEntries := pInc.Since(0)
-	if len(incEntries) != 2 {
-		t.Fatalf("incremental: got %d entries, want 2 (root + newbranch)", len(incEntries))
+	p2m.Feed([]byte(makeUser("newbranch", "hidden00001", "NEW")))
+	if !p2m.Trimmed() {
+		t.Fatalf("scenario 2 (multi batch): Trimmed() = false, want true")
 	}
-	if incEntries[0].Parts[0].Text != "ROOT ON CURRENT BRANCH" || incEntries[1].Parts[0].Text != "NEW BRANCH" {
-		t.Fatalf("incremental entries = %+v", incEntries)
-	}
-
-	// 3. Abandoned branch of > maxPiNodes real user messages + newbranch -> root in one Feed.
-	var b2 strings.Builder
-	b2.WriteString(makeUser("root", "", "ROOT REAL"))
-	prev = "root"
-	for i := 0; i < maxPiNodes+10; i++ {
-		id := fmt.Sprintf("u%05d", i)
-		b2.WriteString(makeUser(id, prev, "abandoned"))
-		prev = id
-	}
-	b2.WriteString(makeUser("newbranch", "root", "ACTIVE LEAF"))
-	p3 := NewPi()
-	p3.Feed([]byte(b2.String()))
-	e3 := p3.Since(0)
-	if len(e3) != 2 || e3[0].Parts[0].Text != "ROOT REAL" || e3[1].Parts[0].Text != "ACTIVE LEAF" {
-		t.Fatalf("abandoned user branch: got %d entries (%+v), want 2", len(e3), e3)
+	e2m := p2m.Since(0)
+	if len(e2m) != 1 || e2m[0].Parts[0].Text != "NEW" {
+		t.Fatalf("scenario 2 (multi batch): got %d entries (%+v), want only [NEW]", len(e2m), e2m)
 	}
 }
 

@@ -2148,6 +2148,7 @@ type convoState struct {
 	locatingSince     time.Time // when this pane continuously entered convoLocating (zero when not locating)
 	locatingMissBegan time.Time // began time of the last scan that missed this active Claude pane
 	sid, log          string
+	piRealLog         string     // (pi) pinned canonical realpath verified on every read
 	gen               int64      // changes when another log is read: what was shown does not apply
 	bind              *convoBind // the process the log is of, while there is one
 	parser            convo.Parser
@@ -2797,6 +2798,9 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	}
 	ans.AgentStatus = shellWord(ans.AgentStatus)
 	ans.OlderCut = st.older && (st.parser.Trimmed() || st.from < 0)
+	if st.agent == "pi" && st.parser.Trimmed() {
+		ans.Older, ans.OlderCut = true, true
+	}
 	activeRewind := s.syncClaudeRewind(sess, st)
 	ans.Gen = st.gen
 	if gen != st.gen {
@@ -3544,6 +3548,9 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 	// alone, it is shown, weak — no word on where keys go.)
 	st.weak = st.guessed && !(st.screenSID != "" && st.screenSID == sid)
 	st.adopt(sid, log, agent, reason)
+	if agent == "pi" && log != "" && st.piRealLog == "" {
+		st.piRealLog = log
+	}
 	if sess.CurrentPersistence() == "herdr" && pane != "" && log != "" && !st.sub {
 		if lt := s.herdrSocks.lineageOf(sess.ID); lt != nil {
 			lt.notePaneLog(pane, agent, sid, log)
@@ -3571,6 +3578,7 @@ func (st *convoState) adopt(sid, log, agent, reason string) {
 	if sid != st.sid || log != st.log || agent != st.agent {
 		st.gen = convoGens.Add(1)
 		st.sid, st.log, st.agent = sid, log, agent
+		st.piRealLog = ""
 		st.parser = convo.New(agent)
 		st.lineage, st.lineageAgent, st.lineageSocket = nil, "", ""
 		st.offset, st.size, st.mtime, st.older, st.skipping, st.from = 0, -1, time.Time{}, false, false, 0
@@ -3632,7 +3640,7 @@ func (s *Server) readConvoWith(sess *term.Session, st *convoState, interactive b
 		var fi fs.FileInfo
 		var err error
 		if st.agent == "pi" {
-			fi, err = piLstatSafe(c, st.log)
+			fi, err = piVerifyRealPath(c, st, st.log)
 		} else {
 			fi, err = c.Stat(st.log)
 		}
@@ -3762,7 +3770,7 @@ func (s *Server) readConvoWith(sess *term.Session, st *convoState, interactive b
 				// Pi switched branches (new entry's parentId != previous leaf, or
 				// context_edit): verify the path is still non-symlink, then reset
 				// and re-read from the beginning, honoring the per-read cap.
-				if _, lerr := piLstatSafe(c, st.log); lerr != nil {
+				if _, lerr := piVerifyRealPath(c, st, st.log); lerr != nil {
 					return lerr
 				}
 				st.gen = convoGens.Add(1)
@@ -3900,7 +3908,7 @@ func (s *Server) readOlder(sess *term.Session, st *convoState) error {
 			log = st.olderLog
 		}
 		if st.agent == "pi" {
-			if _, err := piLstatSafe(c, log); err != nil {
+			if _, err := piVerifyRealPath(c, st, log); err != nil {
 				return err
 			}
 		}
@@ -6873,6 +6881,9 @@ func (s *Server) subagentAnswer(w http.ResponseWriter, r *http.Request, sess *te
 	}
 	ans := convoAnswer{Available: true, Gen: st.gen, Rev: st.parser.Rev(), Older: st.older, More: more}
 	ans.OlderCut = st.older && (st.parser.Trimmed() || st.from < 0)
+	if st.agent == "pi" && st.parser.Trimmed() {
+		ans.Older, ans.OlderCut = true, true
+	}
 	if gen != st.gen {
 		ans.Reset = true
 		rev = 0

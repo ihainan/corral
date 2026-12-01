@@ -290,13 +290,11 @@ func (c *Pi) Feed(lines []byte) {
 		return
 	}
 
-	targetLeaf := batch[len(batch)-1].nodeID
-
 	if wasEmpty {
 		for _, n := range batch {
 			c.appendNode(n)
 		}
-		c.evictNodes(targetLeaf)
+		c.evictNodes()
 		c.rebuildFromNodes()
 		c.trim()
 		return
@@ -317,7 +315,7 @@ func (c *Pi) Feed(lines []byte) {
 		prevLeaf = n.nodeID
 	}
 
-	c.evictNodes(targetLeaf)
+	c.evictNodes()
 
 	if !linear {
 		c.branchSwitched = true
@@ -589,18 +587,6 @@ func piNodeSize(n *piNode) int {
 	return sz
 }
 
-func isPiInvisible(n *piNode) bool {
-	switch n.Type {
-	case "custom", "label", "usage":
-		return true
-	case "custom_message":
-		return !n.display
-	case "message":
-		return n.role == "system"
-	}
-	return false
-}
-
 func (c *Pi) appendNode(n *piNode) {
 	if c.byID == nil {
 		c.byID = map[string]int{}
@@ -610,90 +596,27 @@ func (c *Pi) appendNode(n *piNode) {
 	c.nodeBytes += n.size
 }
 
-// evictNodes enforces maxPiNodes and maxPiNodeBytes while preserving the active
-// branch from keepLeafID back to root:
-//  1. Drop oldest off-branch nodes first.
-//  2. If still over budget, drop oldest invisible nodes on the active path and
-//     reparent their children so the active ancestor chain stays unbroken.
-//  3. If still over budget, drop oldest remaining active-path nodes and mark
-//     Trimmed. Exceeding maxPiNodeBytes always marks Trimmed.
-func (c *Pi) evictNodes(keepLeafID string) {
+// evictNodes enforces maxPiNodes and maxPiNodeBytes by dropping the oldest
+// nodes in file order. Exceeding maxPiNodeBytes sets Trimmed immediately, and
+// any missing ancestor encountered while tracing the active branch after
+// eviction also sets Trimmed.
+func (c *Pi) evictNodes() {
 	if len(c.nodes) <= maxPiNodes && c.nodeBytes <= maxPiNodeBytes {
 		return
 	}
 	overBytes := c.nodeBytes > maxPiNodeBytes
-	if keepLeafID == "" && len(c.nodes) > 0 {
-		keepLeafID = c.nodes[len(c.nodes)-1].nodeID
-	}
-	activePath, _ := c.tracePath(keepLeafID)
-	activeSet := make(map[string]bool, len(activePath))
-	for _, nd := range activePath {
-		activeSet[nd.nodeID] = true
-	}
-
-	drop := make([]bool, len(c.nodes))
+	drop := 0
 	remCount := len(c.nodes)
 	remBytes := c.nodeBytes
-	droppedActive := false
-
-	// Pass 1: drop oldest off-branch nodes.
-	for i, nd := range c.nodes {
-		if remCount <= maxPiNodes && remBytes <= maxPiNodeBytes {
-			break
-		}
-		if !activeSet[nd.nodeID] {
-			drop[i] = true
-			remCount--
-			remBytes -= nd.size
-		}
+	for drop < len(c.nodes)-1 && (remCount > maxPiNodes || remBytes > maxPiNodeBytes) {
+		remCount--
+		remBytes -= c.nodes[drop].size
+		drop++
 	}
-
-	// Pass 2: drop oldest invisible nodes on the active path, reparenting children.
-	var reparent map[string]string
-	if remCount > maxPiNodes || remBytes > maxPiNodeBytes {
-		reparent = map[string]string{}
-		for i, nd := range c.nodes {
-			if remCount <= maxPiNodes && remBytes <= maxPiNodeBytes {
-				break
-			}
-			if !drop[i] && nd.nodeID != keepLeafID && isPiInvisible(nd) {
-				drop[i] = true
-				reparent[nd.nodeID] = nd.parentID
-				remCount--
-				remBytes -= nd.size
-			}
-		}
+	if drop == 0 {
+		return
 	}
-
-	// Pass 3: drop oldest remaining active-path nodes if still over budget.
-	if remCount > maxPiNodes || remBytes > maxPiNodeBytes {
-		for i, nd := range c.nodes {
-			if remCount <= maxPiNodes && remBytes <= maxPiNodeBytes {
-				break
-			}
-			if !drop[i] && nd.nodeID != keepLeafID {
-				drop[i] = true
-				droppedActive = true
-				remCount--
-				remBytes -= nd.size
-			}
-		}
-	}
-
-	kept := make([]*piNode, 0, remCount)
-	for i, nd := range c.nodes {
-		if drop[i] {
-			continue
-		}
-		if len(reparent) > 0 {
-			steps := 0
-			for p, ok := reparent[nd.parentID]; ok && steps <= len(reparent); p, ok = reparent[nd.parentID] {
-				nd.parentID = p
-				steps++
-			}
-		}
-		kept = append(kept, nd)
-	}
+	kept := append([]*piNode(nil), c.nodes[drop:]...)
 	c.nodes = kept
 	c.byID = make(map[string]int, len(kept)+1)
 	c.nodeBytes = 0
@@ -702,7 +625,7 @@ func (c *Pi) evictNodes(keepLeafID string) {
 		c.nodeBytes += nd.size
 	}
 	c.evicted = true
-	if overBytes || droppedActive {
+	if overBytes {
 		c.trimmed = true
 	}
 }

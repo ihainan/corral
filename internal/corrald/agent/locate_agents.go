@@ -1437,43 +1437,27 @@ func piNormPath(raw, cwd, home string) (string, bool) {
 	return p, true
 }
 
-// piSafeUnderHome mirrors pi_safe_under_home in piFdsSh: p must be strictly
-// under l.home, have no symlink components below l.home, be owned by l.uid,
-// and be a directory (wantDir=true) or regular file (wantDir=false).
-func (l *Locator) piSafeUnderHome(p string, wantDir bool) bool {
-	home := piTrimTrailingSlash(l.home)
-	if home == "" || !strings.HasPrefix(p, home+"/") {
+// piRealPath resolves p's canonical path (following symlinks via EvalSymlinks)
+// and strips trailing slashes except "/".
+func (l *Locator) piRealPath(p string) (string, bool) {
+	if p == "" {
+		return "", false
+	}
+	real, err := l.rd.evalSymlinks(proto.ReadAgentLogsPi, p)
+	if err != nil || real == "" || !strings.HasPrefix(real, "/") {
+		return "", false
+	}
+	return piTrimTrailingSlash(real), true
+}
+
+func piPathUnder(child, parent string) bool {
+	if child == "" || parent == "" || !strings.HasPrefix(child, "/") || !strings.HasPrefix(parent, "/") {
 		return false
 	}
-	rel := strings.TrimPrefix(p, home+"/")
-	if rel == "" {
-		return false
+	if parent == "/" {
+		return child != "/" && strings.HasPrefix(child, "/")
 	}
-	cur := home
-	for _, seg := range strings.Split(rel, "/") {
-		if seg == "" || seg == "." || seg == ".." {
-			return false
-		}
-		cur += "/" + seg
-		info, err := l.rd.lstat(proto.ReadAgentLogsPi, cur)
-		if err != nil || info.Mode()&os.ModeSymlink != 0 {
-			return false
-		}
-	}
-	info, err := l.rd.lstat(proto.ReadAgentLogsPi, p)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 {
-		return false
-	}
-	if wantDir {
-		if !info.IsDir() {
-			return false
-		}
-	} else {
-		if !info.Mode().IsRegular() {
-			return false
-		}
-	}
-	return l.rd.ownedByUID(proto.ReadAgentLogsPi, p, l.uid)
+	return strings.HasPrefix(child, parent+"/")
 }
 
 // piProjDir mirrors pi_proj_dir in piFdsSh and session-manager.ts:595.
@@ -1502,11 +1486,14 @@ func (l *Locator) piHeaderCwd(filePath string) (string, bool) {
 	if i := bytes.IndexByte(head, '\n'); i >= 0 {
 		head = head[:i]
 	}
-	c := strings.ReplaceAll(string(head), "\r", "")
-	if jsonStr(c, "type") != "session" {
+	var hdr struct {
+		Type string `json:"type"`
+		Cwd  string `json:"cwd"`
+	}
+	if json.Unmarshal(head, &hdr) != nil || hdr.Type != "session" {
 		return "", false
 	}
-	cwd := piTrimTrailingSlash(jsonStr(c, "cwd"))
+	cwd := piTrimTrailingSlash(hdr.Cwd)
 	if cwd == "" {
 		return "", false
 	}
@@ -1514,11 +1501,28 @@ func (l *Locator) piHeaderCwd(filePath string) (string, bool) {
 }
 
 func (l *Locator) piSettingsSessionDir(agentDir, cwd string) (string, bool) {
-	sf := agentDir + "/settings.json"
-	if !l.piSafeUnderHome(sf, false) {
+	realHome, ok := l.piRealPath(l.home)
+	if !ok {
 		return "", false
 	}
-	raw, err := l.rd.readFileLimit(proto.ReadAgentLogsPi, sf, 65536)
+	dirInfo, err := l.rd.stat(proto.ReadAgentLogsPi, agentDir)
+	if err != nil || !dirInfo.IsDir() || !l.rd.ownedByUID(proto.ReadAgentLogsPi, agentDir, l.uid) {
+		return "", false
+	}
+	realAgent, ok := l.piRealPath(agentDir)
+	if !ok || !piPathUnder(realAgent, realHome) {
+		return "", false
+	}
+	sf := agentDir + "/settings.json"
+	info, err := l.rd.lstat(proto.ReadAgentLogsPi, sf)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || !l.rd.ownedByUID(proto.ReadAgentLogsPi, sf, l.uid) {
+		return "", false
+	}
+	realSF, ok := l.piRealPath(sf)
+	if !ok || !piPathUnder(realSF, realAgent) {
+		return "", false
+	}
+	raw, err := l.rd.readFileLimit(proto.ReadAgentLogsPi, realSF, 65536)
 	if err != nil || len(raw) == 0 {
 		return "", false
 	}
@@ -1563,7 +1567,16 @@ func (l *Locator) piResolveDir(pidDir, cwd string) (sessDir string, flat bool) {
 }
 
 func (l *Locator) piNewestFile(sessDir string, flat bool, cwd string) (bestPath, bestSID, bestMsStr string) {
-	if !l.piSafeUnderHome(sessDir, true) {
+	dirInfo, err := l.rd.stat(proto.ReadAgentLogsPi, sessDir)
+	if err != nil || !dirInfo.IsDir() || !l.rd.ownedByUID(proto.ReadAgentLogsPi, sessDir, l.uid) {
+		return "", "", ""
+	}
+	realHome, ok := l.piRealPath(l.home)
+	if !ok {
+		return "", "", ""
+	}
+	realDir, ok := l.piRealPath(sessDir)
+	if !ok || !piPathUnder(realDir, realHome) {
 		return "", "", ""
 	}
 	names, err := l.rd.readDirNames(proto.ReadAgentLogsPi, sessDir)
@@ -1572,6 +1585,9 @@ func (l *Locator) piNewestFile(sessDir string, flat bool, cwd string) (bestPath,
 	}
 	sort.Strings(names)
 	normCwd := piTrimTrailingSlash(cwd)
+	if normCwd == "" {
+		return "", "", ""
+	}
 
 	var bestSec int64
 	var bestMs int
@@ -1589,7 +1605,11 @@ func (l *Locator) piNewestFile(sessDir string, flat bool, cwd string) (bestPath,
 		if !l.rd.ownedByUID(proto.ReadAgentLogsPi, full, l.uid) {
 			continue
 		}
-		hcwd, ok := l.piHeaderCwd(full)
+		realFile, ok := l.piRealPath(full)
+		if !ok || !piPathUnder(realFile, realDir) {
+			continue
+		}
+		hcwd, ok := l.piHeaderCwd(realFile)
 		if !ok || hcwd != normCwd {
 			continue
 		}
@@ -1597,7 +1617,7 @@ func (l *Locator) piNewestFile(sessDir string, flat bool, cwd string) (bestPath,
 		sec := mt.Unix()
 		ms := mt.Nanosecond() / 1e6
 		if bestPath == "" || sec > bestSec || (sec == bestSec && ms > bestMs) || (sec == bestSec && ms == bestMs && name > bestName) {
-			bestPath = full
+			bestPath = realFile
 			bestSID = sid
 			bestSec = sec
 			bestMs = ms
