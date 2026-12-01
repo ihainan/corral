@@ -124,17 +124,64 @@ async function newest(pushed) {
   return n
 }
 
-// The page says which account is signed in (null: none). What is kept of
-// alerts belongs to the account it was kept for: for any other (or when that
-// is not known) it goes. In the same line as the pushes, so a push being
-// handled finishes first and none can bring it back.
+// The page says which account is signed in (null: none), or forwards a
+// server-side alert_dismiss ({t:'alert_dismiss', tag, seq}) when a replacement
+// push was skipped for this focused browser. Both run in the same serialized
+// queue as pushes so ordering is preserved.
 self.addEventListener('message', (e) => {
   const d = e.data
-  if (!d || d.t !== 'account' || (d.id !== null && typeof d.id !== 'number')) return
-  const run = pushes.then(() => setAccount(d.id))
-  pushes = run.catch(() => {})
-  e.waitUntil?.(run)
+  if (!d) return
+  if (d.t === 'account' && (d.id === null || typeof d.id === 'number')) {
+    const run = pushes.then(() => setAccount(d.id))
+    pushes = run.catch(() => {})
+    e.waitUntil?.(run)
+  } else if (d.t === 'alert_dismiss' && typeof d.tag === 'string' && d.tag && typeof d.seq === 'number') {
+    const run = pushes.then(() => recordDismiss(d.tag, d.seq))
+    pushes = run.catch(() => {})
+    e.waitUntil?.(run)
+  }
 })
+
+// recordDismiss marks tag as handled up to rawSeq in both in-memory seen and
+// Cache Storage (identical to receiving a replacement push), so any delayed
+// older push with seq < rawSeq arriving later is ignored.
+async function recordDismiss(tag, rawSeq) {
+  if (!tag || typeof rawSeq !== 'number') return
+  const seq = micro(rawSeq)
+  const keep = {
+    title: '',
+    title_zh: '',
+    body: '',
+    body_zh: '',
+    tag,
+    url: '',
+    seq,
+    replace: true,
+    kind: 'handled',
+    dismissed: true,
+    at: Date.now(),
+  }
+  for (const [t, v] of seen) if (Date.now() - v.at > KEEP_MS) seen.delete(t)
+  let prev = seen.get(tag)
+  try {
+    const c = await caches.open(ALERTS)
+    const key = '/tag/' + encodeURIComponent(tag)
+    const r = await c.match(key)
+    const stored = r ? await r.json() : null
+    if (stored && typeof stored.seq === 'number' && Date.now() - (stored.at || 0) < KEEP_MS && (!prev || micro(stored.seq) > prev.seq)) {
+      prev = { ...stored, seq: micro(stored.seq) }
+    }
+    if (prev && prev.seq > seq) return
+    await c.put(key, new Response(JSON.stringify(keep)))
+    const keys = (await c.keys()).filter((k) => new URL(k.url, location.origin).pathname.startsWith('/tag/'))
+    for (const k of keys.slice(0, Math.max(0, keys.length - ALERTS_KEPT))) await c.delete(k)
+  } catch {
+    if (prev && prev.seq > seq) return
+  }
+  seen.delete(tag)
+  seen.set(tag, keep)
+  if (seen.size > ALERTS_KEPT) seen.delete(seen.keys().next().value)
+}
 
 async function setAccount(id) {
   const me = id === null ? '' : String(id)
@@ -275,10 +322,11 @@ async function showAlert(pushed) {
   }
 
   // A replacement alert ("Handled" / "Session ended" / "Done") — or a late
-  // older push superseded by a cached replacement — dismisses any matching
-  // in-page alert and never recreates a pill. An upgraded "failed" alert
-  // (replace: true, kind: 'failed') is not a silent dismissal and still hands
-  // off to the focused page so the pill updates in-place to "Stopped with an error".
+  // older push superseded by a cached replacement or WS alert_dismiss —
+  // dismisses any matching in-page alert and never recreates a pill. An
+  // upgraded "failed" alert (replace: true, kind: 'failed') is not a silent
+  // dismissal and still hands off to the focused page so the pill updates
+  // in-place to "Stopped with an error".
   const isDismissReplace = !!n.replace && n.kind !== 'failed'
   if (isDismissReplace && tag) {
     for (const c of list) {
@@ -287,6 +335,29 @@ async function showAlert(pushed) {
       } catch {
         /* ignore closed client */
       }
+    }
+    if (n.dismissed) {
+      // Late older push superseded by a WS alert_dismiss recorded from the
+      // focused page: close any existing OS notification and never display it
+      // again (on Safari/Firefox, satisfy userVisibleOnly with silent+close).
+      try {
+        if (typeof self.registration.getNotifications === 'function') {
+          const existing = await self.registration.getNotifications({ tag })
+          for (const item of existing) {
+            try {
+              item.close()
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+      } catch {
+        /* ignore */
+      }
+      if (requiresSystemNotificationWhenFocused(self.navigator)) {
+        return showSilentAndClose(title, '', tag, url)
+      }
+      return
     }
     if (!isPhoneDevice(self.navigator) && list.some(isEligibleFocusedClient)) {
       let existing = []

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -110,34 +111,59 @@ type eventSub struct {
 	watchedHosts map[int64]struct{}
 	lastCover    []int64
 	coverSent    bool
+	subHash      string // SHA-256 hex of this browser's Web Push subscription endpoint (empty if none)
 	focused      bool
 	focusedUntil time.Time
 }
 
-func (sub *eventSub) setFocused(focused bool, now time.Time, ttl time.Duration) {
+func validSubHash(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if len(s) != 64 {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return ""
+		}
+	}
+	return s
+}
+
+func (sub *eventSub) setFocused(focused bool, subHash string, now time.Time, ttl time.Duration) {
 	sub.mu.Lock()
-	sub.focused = focused
-	if focused {
+	if h := validSubHash(subHash); h != "" {
+		sub.subHash = h
+	} else if focused && subHash == "" {
+		// Explicit focused report without a push subscription hash clears any
+		// stale hash (e.g., user disabled push on this browser).
+		sub.subHash = ""
+	}
+	if focused && sub.subHash != "" {
+		sub.focused = true
 		sub.focusedUntil = now.Add(ttl)
 	} else {
+		sub.focused = false
 		sub.focusedUntil = time.Time{}
 	}
 	sub.mu.Unlock()
 }
 
-func (sub *eventSub) refreshFocus(now time.Time, ttl time.Duration) {
-	sub.mu.Lock()
-	if sub.focused {
-		sub.focusedUntil = now.Add(ttl)
+func (sub *eventSub) isFocusedForSubAt(endpointHash string, now time.Time) bool {
+	if endpointHash == "" {
+		return false
 	}
-	sub.mu.Unlock()
-}
-
-func (sub *eventSub) isFocusedAt(now time.Time) bool {
 	sub.mu.Lock()
-	ok := sub.focused && now.Before(sub.focusedUntil)
+	ok := sub.focused && sub.subHash == endpointHash && now.Before(sub.focusedUntil)
 	sub.mu.Unlock()
 	return ok
+}
+
+func (sub *eventSub) getSubHash() string {
+	sub.mu.Lock()
+	h := sub.subHash
+	sub.mu.Unlock()
+	return h
 }
 
 func newEventSub(userID int64) *eventSub {
@@ -270,11 +296,11 @@ func (h *eventHub) SetNowForTest(fn func() time.Time) {
 	h.mu.Unlock()
 }
 
-// HasFocusedClient reports whether userID currently has at least one connected
-// /api/events/ws browser tab whose reported focused+visible state has not
-// expired.
-func (h *eventHub) HasFocusedClient(userID int64) bool {
-	if h == nil || userID <= 0 {
+// IsSubscriptionFocused reports whether userID currently has at least one
+// connected /api/events/ws tab bound to endpointHash whose explicitly reported
+// focused+visible+active state has not expired.
+func (h *eventHub) IsSubscriptionFocused(userID int64, endpointHash string) bool {
+	if h == nil || userID <= 0 || endpointHash == "" {
 		return false
 	}
 	now := h.now()
@@ -289,25 +315,26 @@ func (h *eventHub) HasFocusedClient(userID int64) bool {
 	}
 	h.mu.Unlock()
 	for _, sub := range subs {
-		if sub.isFocusedAt(now) {
+		if sub.isFocusedForSubAt(endpointHash, now) {
 			return true
 		}
 	}
 	return false
 }
 
-// BroadcastAlertDismiss notifies all connected /api/events/ws tabs for userID
-// to dismiss any open in-page alert matching tag (used when a Handled or
-// SessionEnded replacement push is suppressed server-side because the user has
-// a focused page).
-func (h *eventHub) BroadcastAlertDismiss(userID int64, tag string) {
+// BroadcastAlertDismiss notifies connected /api/events/ws tabs for userID
+// matching endpointHash (or all tabs if endpointHash is empty) to dismiss any
+// open in-page alert for tag and inform their Service Worker that tag has been
+// handled up to seq so delayed older pushes do not re-appear.
+func (h *eventHub) BroadcastAlertDismiss(userID int64, endpointHash, tag string, seq int64) {
 	if h == nil || userID <= 0 || tag == "" {
 		return
 	}
 	payload, err := json.Marshal(struct {
 		T   string `json:"t"`
 		Tag string `json:"tag"`
-	}{T: "alert_dismiss", Tag: tag})
+		Seq int64  `json:"seq"`
+	}{T: "alert_dismiss", Tag: tag, Seq: seq})
 	if err != nil {
 		return
 	}
@@ -322,6 +349,9 @@ func (h *eventHub) BroadcastAlertDismiss(userID int64, tag string) {
 	}
 	h.mu.Unlock()
 	for _, sub := range subs {
+		if endpointHash != "" && sub.getSubHash() != endpointHash {
+			continue
+		}
 		sub.trySendHint(payload)
 	}
 }
@@ -1428,8 +1458,8 @@ func (h *eventHub) deliverHint(key coalesceKey) {
 //
 // Browser -> gateway:
 //   - {"t":"watch","hosts":[<id>,...]}
-//   - {"t":"focus","focused":true|false}
-//   - {"t":"ping"} -> {"t":"pong"}
+//   - {"t":"focus","focused":true|false,"sub":"<sha256-hex>"}
+//   - {"t":"ping","focused":true|false,"sub":"<sha256-hex>"} -> {"t":"pong"}
 func (s *Server) apiEventsSocket(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	hash := loginHash(r)
@@ -1530,7 +1560,7 @@ func (s *Server) apiEventsSocket(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	// Read loop for {"t":"watch","hosts":[...]}, {"t":"focus","focused":bool}, and {"t":"ping"}.
+	// Read loop for {"t":"watch","hosts":[...]}, {"t":"focus","focused":bool,"sub":"..."}, and {"t":"ping"}.
 	for {
 		typ, data, rerr := c.Read(ctx)
 		if rerr != nil {
@@ -1545,16 +1575,17 @@ func (s *Server) apiEventsSocket(w http.ResponseWriter, r *http.Request) {
 			T       string  `json:"t"`
 			Hosts   []int64 `json:"hosts"`
 			Focused *bool   `json:"focused"`
+			Sub     string  `json:"sub"`
 		}
 		if json.Unmarshal(data, &msg) != nil {
 			continue
 		}
 		switch msg.T {
 		case "ping":
+			// Plain heartbeat pings do NOT extend focus; only an explicit
+			// focused field from the active page refreshes or clears focus.
 			if msg.Focused != nil {
-				sub.setFocused(*msg.Focused, s.events.now(), s.events.getFocusTTL())
-			} else {
-				sub.refreshFocus(s.events.now(), s.events.getFocusTTL())
+				sub.setFocused(*msg.Focused, msg.Sub, s.events.now(), s.events.getFocusTTL())
 			}
 			if err := writeRaw([]byte(`{"t":"pong"}`)); err != nil {
 				cancel()
@@ -1563,7 +1594,7 @@ func (s *Server) apiEventsSocket(w http.ResponseWriter, r *http.Request) {
 			}
 		case "focus":
 			if msg.Focused != nil {
-				sub.setFocused(*msg.Focused, s.events.now(), s.events.getFocusTTL())
+				sub.setFocused(*msg.Focused, msg.Sub, s.events.now(), s.events.getFocusTTL())
 			}
 		case "watch":
 			owned := s.filterOwnedHosts(ctx, u.ID, msg.Hosts)

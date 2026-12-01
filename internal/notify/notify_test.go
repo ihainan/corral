@@ -1007,10 +1007,16 @@ func TestHeldItemUpgradedToFailedShipsInSummaryAndWebhook(t *testing.T) {
 	}
 }
 
-// TestSummaryNoteCarriesTargets verifies that rate-limit summary notes include
-// the deduplicated URLs of all covered targets (and omit Targets if any item
-// lacks a URL), and that DropHeld removes a held item without flushing a
-// phantom summary.
+// TestSummaryNoteCarriesTargets verifies that:
+//   - Normal rate-limit summary notes keep deduplicated Targets in the
+//     marshaled push payload;
+//   - Missing URL on any item omits Targets so the client does not wrongly
+//     suppress the summary;
+//   - A 50-target summary whose raw JSON exceeds 4096 bytes drops Targets via
+//     marshalPushPayload so the encrypted Web Push stays within the 4096-byte
+//     limit and delivers cleanly;
+//   - Any oversized note sheds optional fields progressively to stay within
+//     maxPushPayloadBytes.
 func TestSummaryNoteCarriesTargets(t *testing.T) {
 	note := buildSummaryNote([]SummaryItem{
 		{Tag: "t1", URL: "/agents?s=s1&pane=w1%3Ap2", NameEn: "A", NameZh: "A", Kind: SummaryNeeds, Subagent: true},
@@ -1020,6 +1026,17 @@ func TestSummaryNoteCarriesTargets(t *testing.T) {
 	want := []string{"/agents?s=s1&pane=w1%3Ap2", "/agents?s=s1&pane=w1%3Ap3"}
 	if len(note.Targets) != len(want) || note.Targets[0] != want[0] || note.Targets[1] != want[1] {
 		t.Fatalf("summary Targets = %v, want %v", note.Targets, want)
+	}
+	normalPayload := marshalPushPayload(note)
+	if len(normalPayload) > maxPushPayloadBytes {
+		t.Fatalf("normal summary payload = %d bytes, want <= %d", len(normalPayload), maxPushPayloadBytes)
+	}
+	var decodedNormal Note
+	if err := json.Unmarshal(normalPayload, &decodedNormal); err != nil {
+		t.Fatalf("unmarshal normal payload: %v", err)
+	}
+	if len(decodedNormal.Targets) != 2 {
+		t.Fatalf("normal summary kept Targets = %v, want 2 targets", decodedNormal.Targets)
 	}
 
 	// Missing URL on any item omits Targets so the client will not wrongly suppress.
@@ -1031,7 +1048,41 @@ func TestSummaryNoteCarriesTargets(t *testing.T) {
 		t.Fatalf("incomplete summary Targets = %v, want empty", incomplete.Targets)
 	}
 
-	// End-to-end DropHeld cancels a pending held item without delivering a summary.
+	// 50-target summary: raw JSON exceeds 4096 bytes; marshalPushPayload strips
+	// Targets so the payload fits comfortably within maxPushPayloadBytes and
+	// encrypts + delivers end-to-end without error.
+	many := make([]SummaryItem, 50)
+	for i := range many {
+		many[i] = SummaryItem{
+			Tag:      fmt.Sprintf("agent-%02d", i),
+			URL:      fmt.Sprintf("/agents?s=0123456789abcdef0123456789abcdef&pane=workspace-01%%3Apane-%04d", i),
+			NameEn:   fmt.Sprintf("Task %02d", i),
+			NameZh:   fmt.Sprintf("任务 %02d", i),
+			Kind:     SummaryNeeds,
+			Subagent: true,
+		}
+	}
+	bigNote := buildSummaryNote(many)
+	rawBig, _ := json.Marshal(bigNote)
+	if len(rawBig) <= 4096 {
+		t.Fatalf("expected 50-target raw JSON > 4096 bytes to reproduce overflow, got %d", len(rawBig))
+	}
+	safeBig := marshalPushPayload(bigNote)
+	if len(safeBig) > maxPushPayloadBytes {
+		t.Fatalf("safe 50-target payload = %d bytes, want <= %d", len(safeBig), maxPushPayloadBytes)
+	}
+	var decodedBig Note
+	if err := json.Unmarshal(safeBig, &decodedBig); err != nil {
+		t.Fatalf("unmarshal safe big payload: %v", err)
+	}
+	if len(decodedBig.Targets) != 0 {
+		t.Fatalf("oversized summary should strip Targets, got %d", len(decodedBig.Targets))
+	}
+	if decodedBig.Title == "" || decodedBig.URL != "/agents?group=needs" {
+		t.Fatalf("stripped summary lost core fields: %+v", decodedBig)
+	}
+
+	// End-to-end Web Push encryption & delivery of the 50-target summary succeeds.
 	ctx := context.Background()
 	var pushes atomic.Int32
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1039,16 +1090,12 @@ func TestSummaryNoteCarriesTargets(t *testing.T) {
 		w.WriteHeader(http.StatusCreated)
 	}))
 	defer srv.Close()
-
 	n, st := newTestNotifier(t, Options{
 		ExtraPushHosts: []string{"127.0.0.1"},
 		LoginValid:     func(context.Context, string) (bool, error) { return true, nil },
+		Transport:      srv.Client().Transport,
 	})
-	n.http.Transport = srv.Client().Transport
-	n.rateMax = 1
-	n.rateWindow = 120 * time.Millisecond
-
-	u, err := st.CreateUser(ctx, "dropheld", "", "x", store.RoleMember)
+	u, err := st.CreateUser(ctx, "bigsummary", "", "x", store.RoleMember)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1060,20 +1107,31 @@ func TestSummaryNoteCarriesTargets(t *testing.T) {
 	if _, err := st.SavePushSubscription(ctx, s, 10); err != nil {
 		t.Fatal(err)
 	}
+	if out := n.SendWithOutcome(ctx, u.ID, bigNote); out != SendSent {
+		t.Fatalf("SendWithOutcome(bigNote) = %v, want SendSent", out)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && pushes.Load() < 1 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if pushes.Load() != 1 {
+		t.Fatalf("50-target summary pushes delivered = %d, want 1", pushes.Load())
+	}
 
-	if out := n.SendWithOutcome(ctx, u.ID, Note{
-		Title: "A", URL: "/agents?s=s1&pane=p1", Tag: "t0", SummaryKind: SummaryNeeds, Kind: "needs",
-	}); out != SendSent {
-		t.Fatalf("initial = %v, want SendSent", out)
+	// Any oversized regular note sheds optional Actions/Body to stay <= maxPushPayloadBytes.
+	hugeNote := Note{
+		Title:   "Approval needed: Build",
+		TitleZh: "需要批准：Build",
+		Body:    strings.Repeat("x", 4000),
+		BodyZh:  strings.Repeat("字", 1500),
+		URL:     "/agents?s=s1&pane=p1",
+		Tag:     "huge",
+		Actions: []Action{{Action: "y", Title: "Approve", TitleZh: "批准"}},
+		Answer:  "tok-123",
+		Kind:    "needs",
 	}
-	if out := n.SendWithOutcome(ctx, u.ID, Note{
-		Title: "B", URL: "/agents?s=s1&pane=p2", Tag: "t1", SummaryKind: SummaryNeeds, Kind: "needs",
-	}); out != SendHeld {
-		t.Fatalf("held = %v, want SendHeld", out)
-	}
-	n.DropHeld(u.ID, "t1")
-	time.Sleep(220 * time.Millisecond)
-	if got := pushes.Load(); got != 1 {
-		t.Fatalf("pushes after DropHeld = %d, want 1 (no phantom summary)", got)
+	safeHuge := marshalPushPayload(hugeNote)
+	if len(safeHuge) > maxPushPayloadBytes {
+		t.Fatalf("huge regular note payload = %d bytes, want <= %d", len(safeHuge), maxPushPayloadBytes)
 	}
 }

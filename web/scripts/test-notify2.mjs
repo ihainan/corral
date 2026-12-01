@@ -159,7 +159,20 @@ function loadSw({
     await waited
   }
 
-  return { emitPush, emitClick, shown, openedWindows, cacheStore, selfObj }
+  async function emitMessage(data) {
+    let waited = Promise.resolve()
+    const fn = listeners.get('message')
+    assert.ok(fn, 'message listener registered')
+    fn({
+      data,
+      waitUntil: (p) => {
+        waited = p
+      },
+    })
+    await waited
+  }
+
+  return { emitPush, emitClick, emitMessage, shown, openedWindows, cacheStore, selfObj }
 }
 
 // Mirror of InPageAlerts.tsx shouldAcceptHandoff(deadline, now).
@@ -556,6 +569,63 @@ for (const path of ['/login', '/w/abc123']) {
     assert.equal(swSF.shown.length, 1, `${label}: calls showNotification for userVisibleOnly`)
     assert.equal(swSF.shown[0].options.silent, true, `${label}: silent=true`)
     assert.equal(closedCount, 1, `${label}: immediately closes done notification`)
+  }
+
+  // 7c. WS alert_dismiss forwarded from the focused page to sw.js records
+  // (tag, seq) in seen + Cache Storage so a delayed older "needs" push with
+  // smaller seq does NOT reappear (even across SW restart), while a newer wait
+  // with higher seq still displays normally.
+  {
+    const sharedCaches = new Map()
+    const posted = []
+    const focused = makeAckingClient('https://corral.test/agents', posted, { ack: true })
+    const sw = loadSw({ clients: [focused], sharedCaches })
+
+    await sw.emitMessage({ t: 'alert_dismiss', tag: 'tag-race', seq: 2000 })
+
+    // Delayed older "needs" push arrives after alert_dismiss -> must NOT show.
+    await sw.emitPush({
+      title: 'Approval needed: A',
+      title_zh: '需要批准：A',
+      body: 'Run rm -rf',
+      body_zh: '运行命令',
+      url: '/agents?s=s1&pane=p2',
+      tag: 'tag-race',
+      kind: 'needs',
+      seq: 1500,
+    })
+    assert.ok(!posted.some((m) => m.t === 'inpage-alert'), 'delayed older push after alert_dismiss must not recreate pill')
+    assert.equal(sw.shown.length, 0, 'delayed older push after alert_dismiss must not show OS banner on Chromium')
+
+    // Simulate SW restart (empty in-memory seen Map, reads from Cache Storage).
+    const postedRestart = []
+    const focused2 = makeAckingClient('https://corral.test/agents', postedRestart, { ack: true })
+    const sw2 = loadSw({ clients: [focused2], sharedCaches })
+    await sw2.emitPush({
+      title: 'Approval needed: A',
+      title_zh: '需要批准：A',
+      body: 'Even older push',
+      body_zh: '更旧的推送',
+      url: '/agents?s=s1&pane=p2',
+      tag: 'tag-race',
+      kind: 'needs',
+      seq: 1200,
+    })
+    assert.ok(!postedRestart.some((m) => m.t === 'inpage-alert'), 'delayed older push after SW restart must not recreate pill')
+    assert.equal(sw2.shown.length, 0)
+
+    // A brand-new wait with seq > 2000 still displays normally.
+    await sw2.emitPush({
+      title: 'Approval needed: A',
+      title_zh: '需要批准：A',
+      body: 'New wait',
+      body_zh: '新的等待',
+      url: '/agents?s=s1&pane=p2',
+      tag: 'tag-race',
+      kind: 'needs',
+      seq: 3000,
+    })
+    assert.ok(postedRestart.some((m) => m.t === 'inpage-alert' && m.alert.tag === 'tag-race'), 'newer seq > handled seq still displays')
   }
 }
 

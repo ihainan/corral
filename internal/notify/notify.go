@@ -8,6 +8,8 @@ package notify
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +24,89 @@ import (
 
 	"github.com/ihainan/corral/internal/store"
 )
+
+// maxPushPayloadBytes caps plaintext JSON payloads before RFC 8291 aes128gcm
+// encryption. Web Push services (Apple APNs, FCM, Mozilla Autopush) enforce a
+// 4096-byte encrypted body limit; aes128gcm adds ~86 bytes of salt/header plus
+// a 16-byte AEAD tag and padding, so 3000 bytes guarantees safe headroom and
+// prevents oversized optional fields (such as summary Targets) from making an
+// entire alert undeliverable.
+const maxPushPayloadBytes = 3000
+
+// EndpointHash returns the canonical lowercase SHA-256 hex digest of a Web Push
+// subscription endpoint, used to identify a browser subscription when matching
+// per-device focus state without passing raw push endpoint URLs around.
+func EndpointHash(endpoint string) string {
+	if endpoint == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(endpoint))
+	return hex.EncodeToString(sum[:])
+}
+
+func isDoneOrQuietKind(kind string) bool {
+	switch kind {
+	case "done", "handled", "session_ended":
+		return true
+	default:
+		return false
+	}
+}
+
+// marshalPushPayload marshals note to JSON while guaranteeing the plaintext
+// stays within maxPushPayloadBytes so Web Push encryption never fails with a
+// 4096-byte overflow. When over budget, optional fields are shed first
+// (Targets -> Actions/Answer -> Body truncation -> Title truncation).
+func marshalPushPayload(note Note) []byte {
+	payload, _ := json.Marshal(note)
+	if len(payload) <= maxPushPayloadBytes {
+		return payload
+	}
+	trimmed := note
+	if len(trimmed.Targets) > 0 {
+		trimmed.Targets = nil
+		payload, _ = json.Marshal(trimmed)
+		if len(payload) <= maxPushPayloadBytes {
+			return payload
+		}
+	}
+	if len(trimmed.Actions) > 0 || trimmed.Answer != "" {
+		trimmed.Actions = nil
+		trimmed.Answer = ""
+		payload, _ = json.Marshal(trimmed)
+		if len(payload) <= maxPushPayloadBytes {
+			return payload
+		}
+	}
+	for _, limit := range []int{200, 80, 0} {
+		if limit == 0 {
+			trimmed.Body, trimmed.BodyZh = "", ""
+		} else {
+			trimmed.Body = clipRunes(trimmed.Body, limit)
+			trimmed.BodyZh = clipRunes(trimmed.BodyZh, limit)
+		}
+		payload, _ = json.Marshal(trimmed)
+		if len(payload) <= maxPushPayloadBytes {
+			return payload
+		}
+	}
+	for _, limit := range []int{120, 60} {
+		trimmed.Title = clipRunes(trimmed.Title, limit)
+		trimmed.TitleZh = clipRunes(trimmed.TitleZh, limit)
+		payload, _ = json.Marshal(trimmed)
+		if len(payload) <= maxPushPayloadBytes {
+			return payload
+		}
+	}
+	trimmed.TitleZh, trimmed.BodyZh = "", ""
+	payload, _ = json.Marshal(trimmed)
+	if len(payload) <= maxPushPayloadBytes {
+		return payload
+	}
+	trimmed.URL = "/"
+	payload, _ = json.Marshal(trimmed)
+	return payload
+}
 
 // Note is one alert.
 type Note struct {
@@ -109,6 +194,8 @@ type Notifier struct {
 	sending       map[*sending]struct{}
 	badgeOf       func(userID int64) int                        // (SetBadges; nil: no badge said)
 	summaryFilter func(userID int64, item SummaryItem) bool     // (SetSummaryFilter; nil: keep all)
+	skipSub       func(userID int64, endpointHash string) bool  // (SetSkipFocusedSubscription; nil: never skip)
+	onSkipReplace func(userID int64, endpointHash, tag string, seq int64)
 	loginValid    func(ctx context.Context, loginHash string) (bool, error)
 }
 
@@ -139,6 +226,9 @@ type Options struct {
 	// (10 alerts per minute) when > 0.
 	RateMax    int
 	RateWindow time.Duration
+	// Transport optionally overrides the HTTP transport used for push and
+	// webhook requests (primarily for TLS test servers).
+	Transport http.RoundTripper
 }
 
 func New(ctx context.Context, st *store.Store, log *slog.Logger, opt Options) (*Notifier, error) {
@@ -158,13 +248,17 @@ func New(ctx context.Context, st *store.Store, log *slog.Logger, opt Options) (*
 	if rateWin <= 0 {
 		rateWin = defaultRateWindow
 	}
+	tr := opt.Transport
+	if tr == nil {
+		tr = &http.Transport{Proxy: http.ProxyFromEnvironment}
+	}
 	return &Notifier{
 		webhookZh: opt.WebhookChinese,
 		store:     st, log: log, vapidPublic: pub, vapidPrivate: priv, subscriber: opt.Subscriber,
 		pushHosts: append(append([]string{}, defaultPushHosts...), opt.ExtraPushHosts...), webhookPrefix: prefixes,
 		// Never follow redirects, for push and webhooks alike: an allowed
 		// endpoint must not be able to bounce the gateway to another address.
-		http: &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{Proxy: http.ProxyFromEnvironment},
+		http: &http.Client{Timeout: 15 * time.Second, Transport: tr,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		recent: map[string]time.Time{}, minGap: 20 * time.Second, sent: map[int64][]time.Time{}, rateMax: rateMax, rateWindow: rateWin, held: map[int64]*heldSummary{}, revoked: map[int64]uint64{}, sending: map[*sending]struct{}{}, loginValid: opt.LoginValid,
 	}, nil
@@ -458,7 +552,7 @@ func buildSummaryNote(items []SummaryItem) Note {
 			targets = append(targets, u)
 		}
 	}
-	if !targetsComplete || len(targets) > 50 {
+	if !targetsComplete {
 		targets = nil
 	}
 	return Note{
@@ -493,6 +587,23 @@ func (n *Notifier) SetBadges(count func(userID int64) int) { n.badgeOf = count }
 func (n *Notifier) SetSummaryFilter(fn func(userID int64, item SummaryItem) bool) {
 	n.mu.Lock()
 	n.summaryFilter = fn
+	n.mu.Unlock()
+}
+
+// SetSkipFocusedSubscription configures per-device suppression for completion
+// and quiet replacement alerts ("done", "handled", "session_ended"): when
+// skip(userID, EndpointHash(endpoint)) returns true, that single subscription
+// is skipped while all other devices of the user still receive the push.
+// Whenever a Replace alert is skipped for a subscription, onSkipReplace is
+// invoked with (userID, endpointHash, tag, seq) so the focused browser can
+// dismiss its pill and inform its Service Worker not to show older pushes.
+func (n *Notifier) SetSkipFocusedSubscription(
+	skip func(userID int64, endpointHash string) bool,
+	onSkipReplace func(userID int64, endpointHash, tag string, seq int64),
+) {
+	n.mu.Lock()
+	n.skipSub = skip
+	n.onSkipReplace = onSkipReplace
 	n.mu.Unlock()
 }
 
@@ -607,33 +718,6 @@ func (n *Notifier) SendWithOutcome(ctx context.Context, userID int64, note Note)
 	n.mu.Unlock()
 	n.startDrains(userID, pushIdle, hookIdle)
 	return SendSent
-}
-
-// DropHeld removes any pending rate-limited summary item for (userID, tag)
-// without sending a push (used when a replacement alert is suppressed
-// server-side because the user has a focused Corral page).
-func (n *Notifier) DropHeld(userID int64, tag string) {
-	if n == nil || tag == "" {
-		return
-	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	h := n.held[userID]
-	if h == nil {
-		return
-	}
-	for i, it := range h.items {
-		if it.Tag == tag {
-			h.items = append(h.items[:i:i], h.items[i+1:]...)
-			if len(h.items) == 0 && !h.flushing {
-				if h.timer != nil {
-					h.timer.Stop()
-				}
-				delete(n.held, userID)
-			}
-			return
-		}
-	}
 }
 
 // holdRateLimitedLocked records a rate-limited SummaryNeeds/SummaryFailed note
@@ -990,15 +1074,30 @@ func (n *Notifier) stale(userID int64, gen uint64) bool {
 }
 
 func (n *Notifier) deliver(ctx context.Context, userID int64, gen uint64, note Note) {
-	payload, _ := json.Marshal(note)
+	payload := marshalPushPayload(note)
 	subs, err := n.store.PushSubscriptions(ctx, userID)
 	if err != nil {
 		n.log.Error("push: list subscriptions", "err", err)
 	}
+	n.mu.Lock()
+	skipSub := n.skipSub
+	onSkipReplace := n.onSkipReplace
+	n.mu.Unlock()
+	checkSkip := skipSub != nil && isDoneOrQuietKind(note.Kind)
+
 	// The devices at once: a note takes as long as its slowest device, not
 	// their sum. (The webhook goes in its own line, see Send.)
 	var wg sync.WaitGroup
 	for _, s := range subs {
+		if checkSkip {
+			subHash := EndpointHash(s.Endpoint)
+			if subHash != "" && skipSub(userID, subHash) {
+				if note.Replace && note.Tag != "" && onSkipReplace != nil {
+					onSkipReplace(userID, subHash, note.Tag, note.Seq)
+				}
+				continue
+			}
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

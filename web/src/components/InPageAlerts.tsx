@@ -231,7 +231,22 @@ export function InPageAlerts({ userId }: { userId?: number }) {
     const offSuppress = onSuppressedAlertTargetsChange(() => {
       setItems((xs) => xs.filter((x) => !isAlertCoveredByTargets(x.url, x.targets, (u) => isSameAlertTarget(location.href, u) || isAlertTargetSuppressed(u))))
     })
-    const offPushDismiss = onPushAlertDismiss(dismissByTag)
+    const offPushDismiss = onPushAlertDismiss((tag, seq) => {
+      dismissByTag(tag)
+      // Forward handled (tag, seq) to the Service Worker so a delayed older
+      // push for the same tag (seq < handled seq) cannot recreate the pill.
+      if (typeof seq === 'number' && Number.isFinite(seq) && 'serviceWorker' in navigator) {
+        const msg = { t: 'alert_dismiss', tag, seq }
+        if (navigator.serviceWorker.controller) {
+          navigator.serviceWorker.controller.postMessage(msg)
+        } else {
+          void navigator.serviceWorker
+            .getRegistration()
+            .then((reg) => reg?.active?.postMessage(msg))
+            .catch(() => {})
+        }
+      }
+    })
     const sw = 'serviceWorker' in navigator ? navigator.serviceWorker : null
     sw?.addEventListener('message', onSwMessage)
     window.addEventListener(INPAGE_ALERT_EVENT, onCustomAlert)

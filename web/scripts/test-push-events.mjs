@@ -17,6 +17,7 @@ const {
   CONVO_POLL_COVERED,
   CONVO_POLL_DEFAULT,
   CONVO_POLL_MORE,
+  PUSH_FOCUS_IDLE_MS,
   PUSH_PING_EVERY,
   PUSH_PONG_TIMEOUT,
   PUSH_RECONNECT_BACKOFFS,
@@ -571,11 +572,13 @@ function makeFakeSocket() {
   )
 }
 
-// Focus presence reporting & alert_dismiss dispatch.
+// Focus presence reporting (per-subscription hash + 5m user-input idle) & alert_dismiss(tag, seq).
 {
   const clock = makeClock()
   const sockets = []
   let pageFocused = true
+  let subHash = 'a'.repeat(64)
+  let lastInputAt = 0
   const dismissed = []
   const client = new PushEventClient({
     createSocket: () => {
@@ -584,38 +587,55 @@ function makeFakeSocket() {
       return s
     },
     isFocused: () => pageFocused,
+    getSubHash: () => subHash,
+    getLastInputAt: () => lastInputAt,
+    now: () => clock.now(),
+    focusIdleMs: PUSH_FOCUS_IDLE_MS,
     timers: clock.timers,
     pingEveryMs: PUSH_PING_EVERY,
     pongTimeoutMs: PUSH_PONG_TIMEOUT,
   })
-  client.onAlertDismiss((tag) => dismissed.push(tag))
+  client.onAlertDismiss((tag, seq) => dismissed.push({ tag, seq }))
 
   client.setActive(true)
   sockets[0].emitOpen()
-  assert.deepEqual(sockets[0].sent, ['{"t":"focus","focused":true}'])
+  assert.deepEqual(sockets[0].sent, [JSON.stringify({ t: 'focus', focused: true, sub: subHash })])
 
   // Redundant syncFocus with no state change does not spam messages.
   client.syncFocus()
   assert.equal(sockets[0].sent.length, 1)
+
+  // Heartbeat ping while active (< 5m idle) carries explicit focused:true + sub.
+  clock.advance(PUSH_PING_EVERY)
+  assert.equal(sockets[0].sent.at(-1), JSON.stringify({ t: 'ping', focused: true, sub: subHash }))
+  sockets[0].emitMsg({ t: 'pong' })
 
   // Blur / hide immediately reports focused=false.
   pageFocused = false
   client.syncFocus()
   assert.equal(sockets[0].sent.at(-1), '{"t":"focus","focused":false}')
 
-  // Re-focus immediately reports focused=true.
+  // Re-focus immediately reports focused=true + sub.
   pageFocused = true
   client.syncFocus()
-  assert.equal(sockets[0].sent.at(-1), '{"t":"focus","focused":true}')
+  assert.equal(sockets[0].sent.at(-1), JSON.stringify({ t: 'focus', focused: true, sub: subHash }))
 
-  // Server-sent alert_dismiss message dispatches to listeners.
-  sockets[0].emitMsg({ t: 'alert_dismiss', tag: 'agent-tag-1' })
-  assert.deepEqual(dismissed, ['agent-tag-1'])
+  // After 5 minutes without user input, next ping reports focused=false (no sub).
+  for (let i = 0; i < 9; i++) {
+    clock.advance(PUSH_PING_EVERY)
+    sockets[0].emitMsg({ t: 'pong' })
+  }
+  assert.equal(clock.now() - lastInputAt >= PUSH_FOCUS_IDLE_MS, true)
+  assert.equal(sockets[0].sent.at(-1), '{"t":"ping","focused":false}')
 
-  // If focus state drifted without an event, ping syncs focus before pinging.
-  pageFocused = false
-  clock.advance(PUSH_PING_EVERY)
-  assert.deepEqual(sockets[0].sent.slice(-2), ['{"t":"focus","focused":false}', '{"t":"ping"}'])
+  // User input resumes -> syncFocus immediately sends focused=true + sub again.
+  lastInputAt = clock.now()
+  client.syncFocus()
+  assert.equal(sockets[0].sent.at(-1), JSON.stringify({ t: 'focus', focused: true, sub: subHash }))
+
+  // Server-sent alert_dismiss message dispatches both tag and seq to listeners.
+  sockets[0].emitMsg({ t: 'alert_dismiss', tag: 'agent-tag-1', seq: 98765 })
+  assert.deepEqual(dismissed, [{ tag: 'agent-tag-1', seq: 98765 }])
 
   client.setActive(false)
 }
