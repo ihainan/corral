@@ -306,6 +306,7 @@ export function ConversationView({
   composer,
   onSendNow,
   sendNow,
+  sendNowKey,
   mode,
   model,
   effort,
@@ -355,6 +356,7 @@ export function ConversationView({
   composer?: ReactNode // (the terminal's composer, while it is open)
   onSendNow?: () => void // (messages wait to be taken in: Claude Code's "send now")
   sendNow?: string // what became of the last "send now", to say
+  sendNowKey?: string // active keyboard shortcut for "send now" (omitted on touch devices)
   mode?: ModeSwitch // (its permission mode can be switched from here)
   more?: () => (MenuItem | null)[] // (a menu at the bar's end: what else is done with it)
   query?: string // what the side list is searched for, kept by the page (it outlives this view)
@@ -2581,7 +2583,7 @@ export function ConversationView({
         {/* (Not of one at rest, which would have taken them in: not when its state is not known.) */}
         {convo.status === 'ready' && agent?.status !== 'idle' && agent?.status !== 'done' && convo.queued && (
           <PeerCtx.Provider value={peerCtx}>
-            <Queue items={convo.queued} onSendNow={working ? onSendNow : undefined} said={sendNow} />
+            <Queue items={convo.queued} onSendNow={working ? onSendNow : undefined} said={sendNow} sendNowKey={sendNowKey} />
           </PeerCtx.Provider>
         )}
         {waits && !ask && convo.status === 'ready' && (
@@ -2615,6 +2617,7 @@ export function ConversationView({
           <PanelWindow
             key={'main ' + convo.of + ' ' + bindIdent}
             sid={convo.of.split(' ')[0]}
+            agent={convo.bind?.agent}
             active={active && termKeep.visible}
             keys={kActive && termKeep.visible}
             press={dockTerminal.press}
@@ -2945,10 +2948,10 @@ function WorkStep({ nav }: { nav: WorkNav }) {
   return (
     <span className="convo-sub-step">
       <button type="button" className="icon-btn" onClick={nav.prev} aria-label={t('convo.workPrev')} title={t('convo.workPrev')}>
-        <ChevronLeft size={18} aria-hidden="true" />
+        <ChevronLeft size={16} strokeWidth={1.75} aria-hidden="true" />
       </button>
       <button type="button" className="icon-btn" onClick={nav.next} aria-label={t('convo.workNext')} title={t('convo.workNext')}>
-        <ChevronRight size={18} aria-hidden="true" />
+        <ChevronRight size={16} strokeWidth={1.75} aria-hidden="true" />
       </button>
     </span>
   )
@@ -3190,7 +3193,7 @@ function queueWords(text: string): string {
   return n ? t('convo.queuedPics', { n }) + text.replace(/\[Image #\d+\]\s*/g, '') : text
 }
 
-function Queue({ items, onSendNow, said }: { items: ConvoQueued[]; onSendNow?: () => void; said?: string }) {
+function Queue({ items, onSendNow, said, sendNowKey }: { items: ConvoQueued[]; onSendNow?: () => void; said?: string; sendNowKey?: string }) {
   // The person's own, and what another session (or the system) sent: told
   // apart (11-14) — the others' not the person's to hurry, nor counted as
   // theirs; shown as from where they came, a few lines, the whole at a tap.
@@ -3205,7 +3208,7 @@ function Queue({ items, onSendNow, said }: { items: ConvoQueued[]; onSendNow?: (
         ) : (
           onSendNow &&
           mine.length > 0 && (
-            <button type="button" className="btn btn-ghost convo-queue-now" onClick={onSendNow} title={t('convo.sendNowHint')}>
+            <button type="button" className="btn btn-ghost convo-queue-now" onClick={onSendNow} title={t('convo.sendNowHint') + (sendNowKey ? ` (${sendNowKey})` : '')}>
               {t('convo.sendNow')}
             </button>
           )
@@ -6048,6 +6051,7 @@ function PageKeysHelp({ onClose, side }: { onClose: () => void; side: boolean })
       [
         [mac ? ['Return', '⌘Return'] : ['Enter', 'Ctrl+Enter'], 'pageKeys.send'],
         [['Shift+' + (mac ? 'Return' : 'Enter')], 'pageKeys.newline'],
+        [mac ? ['⌘Return', 'Shift+⌘Return'] : ['Ctrl+Enter', 'Ctrl+Shift+Enter'], 'pageKeys.sendNow'],
         [['↑', '↓'], 'pageKeys.history'],
         [['Tab'], 'pageKeys.suggestion'],
         [['Esc'], 'pageKeys.stop'],
@@ -7169,77 +7173,83 @@ function SubPanel({ of, sub, depth, live, nav, onOpen, onBack, onClose, active, 
   }, [onBack, onClose, active, depth])
   const cliEyebrow = isCli ? t('sub.cliReadOnly', { cli: agentName(sub.cli) }) : ''
   const cliSince = isCli && sub.since ? since(new Date(sub.since).toISOString()) : ''
+  const kindLabel = nav ? t('convo.workOf', { what: isCli ? cliEyebrow : t('sub.kind'), i: nav.i + 1, n: nav.n }) : isCli ? cliEyebrow : t('sub.kind')
+  const stateLabel =
+    going || report || isCli
+      ? going
+        ? [t('sub.going'), isCli ? cliSince : since(scanned?.ts), isCli ? '' : scanTokens(scanned)].filter(Boolean).join(t('convo.sep'))
+        : isCli
+          ? t('sub.cliEnded')
+          : t('sub.handedBack')
+      : ''
+  const subMeta = [kindLabel, stateLabel].filter(Boolean).join(' · ')
   return (
     <aside className={'convo-panel convo-sub' + (isCli ? ' is-cli' : '')} data-bg-cli={sub.cli || undefined} aria-label={t('sub.title')} tabIndex={-1} ref={panel}>
-      <div className="convo-panel-head">
+      <div className="convo-panel-head convo-sub-head">
         {depth > 1 && (
           <button type="button" className="icon-btn" onClick={onBack} aria-label={t('common.back')} title={t('common.back')}>
-            <ChevronRight size={16} className="is-back" />
+            <ChevronRight size={16} strokeWidth={1.75} className="is-back" />
           </button>
         )}
         {isCli && (
           <span className="convo-sub-head-ic" aria-hidden="true">
-            <AgentIcon program={sub.cli} size={18} bare />
+            <AgentIcon program={sub.cli} size={16} bare />
           </span>
         )}
-        {/* (As the changes panel's head: a small word for what it is, its name, how it goes.) */}
         <div className="convo-panel-headtext">
-          <span className="convo-panel-eyebrow">{nav ? t('convo.workOf', { what: isCli ? cliEyebrow : t('sub.kind'), i: nav.i + 1, n: nav.n }) : isCli ? cliEyebrow : t('sub.title')}</span>
-          <h2 className="convo-panel-title is-one" title={sub.title}>
+          <h2 className="convo-bar-name convo-sub-title" title={sub.title}>
             {sub.title || t('sub.title')}
           </h2>
-          {(going || report || isCli) && (
-            <span className="convo-panel-sub convo-sub-state">
-              {going
-                ? [t('sub.going'), isCli ? cliSince : since(scanned?.ts), isCli ? '' : scanTokens(scanned)].filter(Boolean).join(t('convo.sep'))
-                : isCli
-                  ? t('sub.cliEnded')
-                  : t('sub.handedBack')}
-            </span>
-          )}
+          <span className="convo-panel-sub convo-sub-state" title={subMeta}>
+            {subMeta}
+          </span>
         </div>
         {nav && <WorkStep nav={nav} />}
         {/* (Read again every few seconds while it goes on: by hand, where a read failed or it has ended — not a phone's room for it.) */}
         <button type="button" className="icon-btn convo-sub-refresh" onClick={c.read} disabled={c.loading} aria-label={t('sub.refresh')} title={t('sub.refresh')}>
-          <RotateCw size={16} className={c.loading ? 'convo-running-spin' : ''} />
+          <RotateCw size={16} strokeWidth={1.75} className={c.loading ? 'convo-running-spin' : ''} />
         </button>
         <button type="button" className="icon-btn" onClick={onClose} aria-label={t('common.close')} title={t('common.close') + ' (Esc)'}>
-          <X size={18} />
+          <X size={16} strokeWidth={1.75} />
         </button>
       </div>
       {going && scanNow(scanned) && <p className="convo-sub-now" title={scanNow(scanned)}>{scanNow(scanned)}</p>}
-      <div className="convo-panel-body convo-sub-body" ref={body} onScroll={onScroll}>
-        {c.older && (
-          <p className="convo-older">
-            {c.olderCut ? (
-              t('convo.olderCut')
-            ) : (
-              <button type="button" className="link-btn" onClick={c.readOlder} disabled={c.loading}>
-                {t('sub.older')}
-              </button>
-            )}
-          </p>
-        )}
-        {c.failed && <LoadErrorLine onRetry={c.read} />}
-        {!c.failed && !c.loading && list.length === 0 && <p className="convo-older">{t('sub.empty')}</p>}
-        <PeerCtx.Provider value={subPeerCtx}>
-        <OpenSub.Provider value={isCli ? undefined : onOpen}>
-          <SubReadOnlyHint.Provider value={cliNestedHint}>
-          <WordsAsWritten.Provider value={true}>
-          {list.map((it) => (
-            <ListItem key={itemKey(it)} it={it} copy={copy} open={it.kind === 'work' ? !!opened[it.key] : false} onToggle={toggle} onShow={noShow} />
-          ))}
-          </WordsAsWritten.Provider>
-          {report && (
-            <section className="convo-sub-report" aria-label={t('sub.report')}>
-              <h3 className="convo-sub-report-head">{t('sub.report')}</h3>
-              <Markdown text={report.text} onCopyCode={copy} copyLabel={t('common.copy')} />
-              {report.cut && <p className="convo-older">{t('sub.reportCut')}</p>}
-            </section>
+      <div className="convo-scroll" ref={body} onScroll={onScroll}>
+        <div className="convo-col convo-sub-body">
+          {c.older && (
+            <p className="convo-older">
+              {c.olderCut ? (
+                t('convo.olderCut')
+              ) : (
+                <button type="button" className="link-btn" onClick={c.readOlder} disabled={c.loading}>
+                  {t('sub.older')}
+                </button>
+              )}
+            </p>
           )}
-          </SubReadOnlyHint.Provider>
-        </OpenSub.Provider>
-        </PeerCtx.Provider>
+          {c.failed && <LoadErrorLine onRetry={c.read} />}
+          {!c.failed && !c.loading && list.length === 0 && <p className="convo-older">{t('sub.empty')}</p>}
+          <PeerCtx.Provider value={subPeerCtx}>
+          <OpenSub.Provider value={isCli ? undefined : onOpen}>
+            <SubReadOnlyHint.Provider value={cliNestedHint}>
+            <WordsAsWritten.Provider value={true}>
+            {list.map((it) => (
+              <ListItem key={itemKey(it)} it={it} copy={copy} open={it.kind === 'work' ? !!opened[it.key] : false} onToggle={toggle} onShow={noShow} />
+            ))}
+            </WordsAsWritten.Provider>
+            {report && (
+              <section className="convo-sub-report" aria-label={t('sub.report')}>
+                <h3 className="convo-sub-report-head">{t('sub.report')}</h3>
+                <div className="convo-md">
+                  <Markdown text={report.text} onCopyCode={copy} copyLabel={t('common.copy')} />
+                </div>
+                {report.cut && <p className="convo-older">{t('sub.reportCut')}</p>}
+              </section>
+            )}
+            </SubReadOnlyHint.Provider>
+          </OpenSub.Provider>
+          </PeerCtx.Provider>
+        </div>
       </div>
       {going && c.running.length > 0 && (
         <div className="convo-sub-foot">
@@ -7744,7 +7754,7 @@ function UserTurn({ e, onCopy }: { e: ConvoEntry; onCopy: (s: string) => void })
     <div className={'convo-user' + (e.mid ? ' is-mid' : '')}>
       {grid && <PicGrid paths={grid} thumb={acts!.thumb!} onOpen={(p) => acts!.view(p, group)} />}
       {(text.trim() || !grid) && (
-      <div className={'convo-user-text' + (shell ? ' is-shell' : '') + (written ? ' is-written' : '')}>
+      <div className={'convo-user-text' + (shell ? ' is-shell' : '') + (written ? ' convo-md is-written' : '')}>
         {long && !whole ? <span className="convo-user-fold">{words}</span> : words}
         {long && (
           <button type="button" className="link-btn convo-user-more" aria-expanded={whole} onClick={() => setWhole(!whole)}>

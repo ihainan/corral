@@ -872,6 +872,7 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
         <PanelWindow
           key={target.key}
           sid={target.live.sid}
+          agent={target.agent}
           press={target.live.press}
           active={active}
           onSettled={() => void load()}

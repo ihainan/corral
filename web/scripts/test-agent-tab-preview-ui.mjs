@@ -806,6 +806,7 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
   const paneTermFile = parseTsx('../src/terminal/PaneTerminal.tsx')
   const paneWsSrc = readSrc('../src/terminal/paneWsMsg.ts')
   const termKeepSrc = readSrc('../src/terminal/termViewKeep.ts')
+  const sendNowSrc = readSrc('../src/terminal/sendNowKeys.ts')
   const paneWsMod = await import(
     `data:text/javascript;base64,${Buffer.from(
       ts.transpileModule(paneWsSrc, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText,
@@ -814,6 +815,11 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
   const termKeepMod = await import(
     `data:text/javascript;base64,${Buffer.from(
       ts.transpileModule(termKeepSrc, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText,
+    ).toString('base64')}`
+  )
+  const sendNowMod = await import(
+    `data:text/javascript;base64,${Buffer.from(
+      ts.transpileModule(sendNowSrc, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText,
     ).toString('base64')}`
   )
   assert.equal('isUserTerminalInput' in paneWsMod, false, 'paneWsMsg.ts must not classify PTY bytes')
@@ -911,6 +917,7 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     isActiveTerminalStatus: () => true,
     setLeaveGuardTerminal: () => {},
     classifyPaneWsMessage: paneWsMod.classifyPaneWsMessage,
+    terminalCtrlEnterBytes: sendNowMod.terminalCtrlEnterBytes,
     createTerminalKeyGate: termKeepMod.createTerminalKeyGate,
     isTerminalBeforeInput: termKeepMod.isTerminalBeforeInput,
     paneFocusAction: () => 'none',

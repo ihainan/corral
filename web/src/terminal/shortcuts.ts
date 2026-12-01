@@ -53,7 +53,7 @@ export const shortcuts: Record<PanelPage, ShortcutGroup[]> = {
         { label: '⇧Tab', desc: 'sc.mode', keys: 'BTab' },
         { label: 'Esc', desc: 'sc.stop', keys: 'Esc' },
         { label: 'Esc Esc', desc: 'sc.rewind', keys: 'Esc Esc' },
-        { label: '^↵', desc: 'sc.sendNow', keys: 'C-Enter' },
+        { label: '^X ^S', desc: 'sc.sendNow', keys: 'C-x C-s' },
         { label: '^O', desc: 'sc.expand', keys: 'C-o' },
         { label: '^B', desc: 'sc.background', keys: 'C-b' },
         { label: '^T', desc: 'sc.tasks', keys: 'C-t' },

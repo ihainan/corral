@@ -2,6 +2,8 @@ package convo
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"html"
 	"regexp"
@@ -948,12 +950,94 @@ type claudeBlock struct {
 	Type      string          `json:"type"`
 	Text      string          `json:"text"`
 	Thinking  string          `json:"thinking"`
+	Signature string          `json:"signature"`
 	ID        string          `json:"id"`
 	Name      string          `json:"name"`
 	Input     json.RawMessage `json:"input"`
 	ToolUseID string          `json:"tool_use_id"`
 	Content   json.RawMessage `json:"content"`
 	IsError   bool            `json:"is_error"`
+}
+
+// ClaudeThinkingTag extracts the thinking-block kind ("narration", "thinking",
+// etc.) from a Claude Code thinking block's base64-encoded protobuf signature:
+// field 2 (length-delimited) -> field 1 (length-delimited) -> field 8 (string).
+// Any missing, malformed, truncated, or unparseable input returns "".
+func ClaudeThinkingTag(sig string) string {
+	sig = strings.TrimSpace(sig)
+	if sig == "" {
+		return ""
+	}
+	b, err := base64.StdEncoding.DecodeString(sig)
+	if err != nil {
+		b, err = base64.RawStdEncoding.DecodeString(strings.TrimRight(sig, "="))
+		if err != nil {
+			return ""
+		}
+	}
+	f2, ok := protoLengthDelimited(b, 2)
+	if !ok {
+		return ""
+	}
+	f1, ok := protoLengthDelimited(f2, 1)
+	if !ok {
+		return ""
+	}
+	f8, ok := protoLengthDelimited(f1, 8)
+	if !ok || !utf8.Valid(f8) {
+		return ""
+	}
+	return string(f8)
+}
+
+// protoLengthDelimited scans a protobuf message for the first length-delimited
+// field with field number want, returning its payload bytes without panicking
+// on truncated, overflowed, or malformed wire input.
+func protoLengthDelimited(b []byte, want uint64) ([]byte, bool) {
+	for len(b) > 0 {
+		tag, n := binary.Uvarint(b)
+		if n <= 0 {
+			return nil, false
+		}
+		b = b[n:]
+		fieldNum := tag >> 3
+		wireType := tag & 7
+		if fieldNum == 0 {
+			return nil, false
+		}
+		switch wireType {
+		case 0: // varint
+			_, n := binary.Uvarint(b)
+			if n <= 0 {
+				return nil, false
+			}
+			b = b[n:]
+		case 1: // 64-bit
+			if len(b) < 8 {
+				return nil, false
+			}
+			b = b[8:]
+		case 2: // length-delimited
+			ln, n := binary.Uvarint(b)
+			if n <= 0 || ln > uint64(len(b)-n) {
+				return nil, false
+			}
+			b = b[n:]
+			val := b[:ln]
+			b = b[ln:]
+			if fieldNum == want {
+				return val, true
+			}
+		case 5: // 32-bit
+			if len(b) < 4 {
+				return nil, false
+			}
+			b = b[4:]
+		default:
+			return nil, false
+		}
+	}
+	return nil, false
 }
 
 func (c *Claude) line(b []byte) {
@@ -2204,7 +2288,11 @@ func (c *Claude) assistant(r *claudeRow) {
 				parts = append(parts, textPart(KindText, b.Text))
 			}
 		case "thinking":
-			if strings.TrimSpace(b.Thinking) != "" {
+			if ClaudeThinkingTag(b.Signature) == "narration" {
+				if t := strings.TrimSpace(b.Thinking); t != "" && t != "(no content)" {
+					parts = append(parts, textPart(KindText, b.Thinking))
+				}
+			} else if strings.TrimSpace(b.Thinking) != "" {
 				parts = append(parts, textPart(KindThinking, b.Thinking))
 			}
 		case "tool_use", "server_tool_use":

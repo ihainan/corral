@@ -2,6 +2,7 @@ import { useTaskAsked } from '../terminal/bgTaskOpen'
 import { useCallback, Activity, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react'
 import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, ChevronLeft, CircleStop, Code2, Columns2, Copy, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Unlink, X, Zap } from 'lucide-react'
 import { isBusyErrorCode, NOTHING_PRESSED } from '../terminal/busyCode'
+import { composerEnterAction, sendNowShortcutLabel } from '../terminal/sendNowKeys'
 import { api, ApiError, authGen, errorText, onAuthChange, uploadFile, type Host, type SessionInfo } from '../api'
 import { useConnect } from '../connect'
 import { agentsEmptyMessageKey, canCreateAgentInSessions, classifyAgentsEmptyState } from '../terminal/accessHint'
@@ -3568,6 +3569,27 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
         // (Queued: said so once it is — Tab pressed — not before: review q-2.)
         mark({ state: 'waiting', ...(queue && b.agent === 'codex' ? { queued: true } : {}) })
         convo.refresh() // (it is in its log already: read now, not at the next tick)
+        // Claude Code "send now" with text: only after the message is confirmed
+        // queued in Claude Code do we trigger Ctrl+X Ctrl+S to interrupt the step
+        // and deliver it immediately. Errors here never put back the sent draft.
+        if (queue && (b.agent ?? 'claude') === 'claude') {
+          const n = ++saidN.current
+          const bind = bindKey
+          setSaid({ what: 'now', text: t('convo.sendingNow'), busy: true, n, bind })
+          const settle = (msg: string) => setSaid((cur) => (cur?.n === n ? { what: 'now', text: msg, busy: false, n, bind } : cur))
+          return api('POST', `/api/sessions/${sid}/conversation/send-now`, { pane: b.pane, pid: b.pid, start: b.start, session: b.session }, { timeoutMs: PRESS_MS })
+            .then(() => {
+              if (authGen() !== account) return
+              settle(t('convo.sentNow'))
+              convo.refresh()
+            })
+            .catch((e) => {
+              if (authGen() !== account) return
+              const msg = refusal(e)
+              settle(msg)
+              toast(msg, true)
+            })
+        }
       })
       .catch((e) => {
         if (authGen() !== account) {
@@ -3631,6 +3653,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
   const enterKey = isMac ? 'Return' : 'Enter'
   const modEnter = isMac ? '⌘Return' : 'Ctrl+Enter'
   const sendKey = composerEnter === 'send' ? enterKey : modEnter
+  const sendNowKey = sendNowShortcutLabel(isMac, composerEnter)
   const composer = (
     // (A question over it: the box kept to a line, its tools back when it is typed in.)
     // (The card asking is up: the box gives its room to the card — one line says why — rather than stand empty under it, as on a small phone it pushed the card's own buttons out of sight.)
@@ -3678,7 +3701,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
       )}
       {/* (Something written while it works: what will become of it, said while it is typed — the placeholder that said so is gone by then.) */}
       {!blocked && draft.trim() && agent?.status === 'working' && <p className="agents-chat-why is-note">{t(steers ? 'convo.steerNote' : 'convo.queueNote')}</p>}
-      {panelOpen && <PanelWindow key={bindKey} sid={sid} active={active} press={pressBody} onSettled={convo.refresh} onInput={onInteract} onFull={() => openTerminal()} toast={toast} />}
+      {panelOpen && <PanelWindow key={bindKey} sid={sid} agent={convo.bind?.agent} active={active} press={pressBody} onSettled={convo.refresh} onInput={onInteract} onFull={() => openTerminal()} toast={toast} />}
       {showDraftCard && activeBlocker?.draft && (
         <DraftCard
           draft={activeBlocker.draft}
@@ -3694,6 +3717,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
         <PanelWindow
           key={'live ' + bindKey}
           sid={sid}
+          agent={convo.bind?.agent}
           active={active}
           press={pressBody}
           onSettled={() => {
@@ -3797,15 +3821,32 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
               e.preventDefault()
             } else if (plain && e.key === 'ArrowDown' && el.selectionEnd === el.value.length && historyStep(1)) {
               e.preventDefault()
-            } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-              e.preventDefault()
-              send()
-            } else if (agy && working && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === 'm' && draft.trim()) {
-              e.preventDefault()
-              send(true)
-            } else if (e.key === 'Enter' && hasKeyboardPointer() && composerEnter === 'send' && !e.shiftKey && !e.altKey) {
-              e.preventDefault()
-              send()
+            } else {
+              const act = composerEnterAction({
+                key: e.key,
+                ctrlKey: e.ctrlKey,
+                metaKey: e.metaKey,
+                shiftKey: e.shiftKey,
+                altKey: e.altKey,
+                isMac,
+                hasKeyboard: hasKeyboardPointer(),
+                composerEnter,
+                agent: !notClaude ? 'claude' : agy ? 'agy' : 'other',
+                working,
+                hasDraft: !!draft.trim(),
+                hasUpload: !!up,
+                hasQueuedMine: !!convo.queued?.some((q) => !q.note),
+              })
+              if (act === 'send') {
+                e.preventDefault()
+                send()
+              } else if (act === 'sendNow') {
+                e.preventDefault()
+                send(true)
+              } else if (act === 'sendNowQueued') {
+                e.preventDefault()
+                if (canPress) press('now')
+              }
             }
           }}
         />
@@ -3922,9 +3963,27 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
                   <ListPlus size={16} strokeWidth={2} aria-hidden="true" />
                 </button>
               )}
-              {/* (An Antigravity CLI at work: Alt+M sends immediately into the current turn instead of queuing.) */}
+              {/* (Claude Code at work: queue this message and interrupt the step to deliver it immediately.) */}
+              {!notClaude && working && !!draft.trim() && !sending && !blocked && !up && (
+                <button
+                  type="button"
+                  className="composer-send is-alt"
+                  onClick={() => send(true)}
+                  aria-label={t('convo.claudeSendNow')}
+                  title={t('convo.claudeSendNowHint') + (isTouch ? '' : ' (' + sendNowKey + ')')}
+                >
+                  <Zap size={16} strokeWidth={2} aria-hidden="true" />
+                </button>
+              )}
+              {/* (An Antigravity CLI at work: Alt+M or sendNowKey sends immediately into the current turn instead of queuing.) */}
               {agy && working && !!draft.trim() && !sending && !blocked && !up && (
-                <button type="button" className="composer-send is-alt" onClick={() => send(true)} aria-label={t('convo.agySendNow')} title={t('convo.agySendNowHint')}>
+                <button
+                  type="button"
+                  className="composer-send is-alt"
+                  onClick={() => send(true)}
+                  aria-label={t('convo.agySendNow')}
+                  title={t('convo.agySendNowHint') + (isTouch ? '' : ' (' + sendNowKey + ')')}
+                >
                   <Zap size={16} strokeWidth={2} aria-hidden="true" />
                 </button>
               )}
@@ -4561,6 +4620,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
       composer={composer}
       onSendNow={canPress && (!notClaude || agy) ? () => press('now') : undefined}
       sendNow={said?.what === 'now' && said.bind === bindKey ? said.text : undefined}
+      sendNowKey={!isTouch && !notClaude ? sendNowKey : undefined}
       mode={{ now: modeNow?.bind === bindKey ? modeNow.mode : undefined, busy: modeBusy, onPick: canMode ? pickMode : undefined, codex, agy, opencode }}
       model={
         canModel || modelBusy

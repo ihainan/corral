@@ -663,8 +663,10 @@ func lastSaidIn(lines [][]byte) string {
 			continue
 		}
 		var blocks []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
+			Type      string `json:"type"`
+			Text      string `json:"text"`
+			Thinking  string `json:"thinking"`
+			Signature string `json:"signature"`
 		}
 		var words string
 		if json.Unmarshal(r.Message.Content, &words) != nil {
@@ -692,6 +694,8 @@ func lastSaidIn(lines [][]byte) string {
 		for _, b := range blocks {
 			if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
 				parts = append(parts, b.Text)
+			} else if b.Type == "thinking" && convo.ClaudeThinkingTag(b.Signature) == "narration" && strings.TrimSpace(b.Thinking) != "" {
+				parts = append(parts, b.Thinking)
 			}
 		}
 		if len(parts) == 0 {

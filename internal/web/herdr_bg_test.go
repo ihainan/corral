@@ -2,6 +2,8 @@ package web
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"strconv"
 	"strings"
@@ -78,6 +80,29 @@ func TestParseBgTailsSaid(t *testing.T) {
 	long := parseBgTails([]byte("\n@@corral-bg " + bgSid1 + "\n" + `{"type":"assistant","uuid":"a","message":{"content":[{"type":"text","text":"` + strings.Repeat("长", 900) + `"}]}}` + "\n" + `{"type":"system","subtype":"turn_duration","uuid":"t"}`))
 	if n := len([]rune(long[bgSid1].said)); n != maxSaid {
 		t.Errorf("long: %d letters", n)
+	}
+
+	// Narration thinking blocks are visible assistant text, so lastSaidIn
+	// should pick them up while skipping private thinking blocks.
+	pb := func(field uint64, payload []byte) []byte {
+		var b []byte
+		b = binary.AppendUvarint(b, (field<<3)|2)
+		b = binary.AppendUvarint(b, uint64(len(payload)))
+		return append(b, payload...)
+	}
+	sigOf := func(tag string) string {
+		return base64.StdEncoding.EncodeToString(pb(2, pb(1, pb(8, []byte(tag)))))
+	}
+	narOut := strings.Join([]string{
+		"",
+		"@@corral-bg " + bgSid1,
+		`{"type":"user","uuid":"u1","message":{"content":"好了吗"}}`,
+		`{"type":"assistant","uuid":"a1","message":{"content":[{"type":"thinking","thinking":"已经处理完，无需改动。","signature":"` + sigOf("narration") + `"}]}}`,
+		`{"type":"assistant","uuid":"a2","message":{"content":[{"type":"thinking","thinking":"private reflection","signature":"` + sigOf("thinking") + `"}]}}`,
+		`{"type":"system","subtype":"turn_duration","uuid":"t1"}`,
+	}, "\n")
+	if s := parseBgTails([]byte(narOut))[bgSid1].said; s != "已经处理完，无需改动。" {
+		t.Errorf("narration said: %q", s)
 	}
 }
 

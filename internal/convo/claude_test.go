@@ -2,6 +2,8 @@ package convo
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -2015,5 +2017,124 @@ func TestClaudeMetaVersion(t *testing.T) {
 	later.Prepend(older)
 	if got := later.Meta().Version; got != "2.1.284" {
 		t.Fatalf("after prepend without newer version = %q, want 2.1.284", got)
+	}
+}
+
+func makeProtoBytes(fieldNum uint64, payload []byte) []byte {
+	var out []byte
+	out = binary.AppendUvarint(out, (fieldNum<<3)|2)
+	out = binary.AppendUvarint(out, uint64(len(payload)))
+	return append(out, payload...)
+}
+
+func makeThinkingSignature(tag string, withSiblings bool) []byte {
+	var inner []byte
+	if withSiblings {
+		// Preceding varint (field 1), fixed64 (field 2), length-delimited (field 3), fixed32 (field 4)
+		inner = binary.AppendUvarint(inner, (1<<3)|0)
+		inner = binary.AppendUvarint(inner, 42)
+		inner = binary.AppendUvarint(inner, (2<<3)|1)
+		inner = append(inner, 1, 2, 3, 4, 5, 6, 7, 8)
+		inner = append(inner, makeProtoBytes(3, []byte("skip"))...)
+		inner = binary.AppendUvarint(inner, (4<<3)|5)
+		inner = append(inner, 1, 2, 3, 4)
+	}
+	inner = append(inner, makeProtoBytes(8, []byte(tag))...)
+	f1 := makeProtoBytes(1, inner)
+	var outer []byte
+	if withSiblings {
+		outer = append(outer, makeProtoBytes(1, []byte("header"))...)
+	}
+	outer = append(outer, makeProtoBytes(2, f1)...)
+	return outer
+}
+
+func TestClaudeThinkingTag(t *testing.T) {
+	narrationRaw := makeThinkingSignature("narration", true)
+	narrationSig := base64.StdEncoding.EncodeToString(narrationRaw)
+	narrationUnpadded := base64.RawStdEncoding.EncodeToString(narrationRaw)
+	thinkingSig := base64.StdEncoding.EncodeToString(makeThinkingSignature("thinking", false))
+	otherSig := base64.StdEncoding.EncodeToString(makeThinkingSignature("summary", false))
+
+	if got := ClaudeThinkingTag(narrationSig); got != "narration" {
+		t.Fatalf("narration = %q, want narration", got)
+	}
+	if got := ClaudeThinkingTag(narrationUnpadded); got != "narration" {
+		t.Fatalf("narration (unpadded) = %q, want narration", got)
+	}
+	if got := ClaudeThinkingTag(thinkingSig); got != "thinking" {
+		t.Fatalf("thinking = %q, want thinking", got)
+	}
+	if got := ClaudeThinkingTag(otherSig); got != "summary" {
+		t.Fatalf("other = %q, want summary", got)
+	}
+
+	// Missing, bad base64, empty, invalid protobuf wire inputs must return "" without panicking.
+	badInputs := []string{
+		"",
+		"   ",
+		"!!!not-base64!!!",
+		"====",
+		base64.StdEncoding.EncodeToString([]byte{0x00}),                                                 // fieldNum 0
+		base64.StdEncoding.EncodeToString([]byte{0x13}),                                                 // wire type 3 (start group)
+		base64.StdEncoding.EncodeToString([]byte{0x16}),                                                 // wire type 6 (invalid)
+		base64.StdEncoding.EncodeToString([]byte{0x12, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f}), // huge length
+		base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x80}, 12)),                               // varint overflow
+		base64.StdEncoding.EncodeToString(makeProtoBytes(2, makeProtoBytes(1, makeProtoBytes(8, []byte{0xff, 0xfe})))),
+	}
+	for _, in := range badInputs {
+		if got := ClaudeThinkingTag(in); got != "" {
+			t.Fatalf("ClaudeThinkingTag(%q) = %q, want empty", in, got)
+		}
+	}
+
+	// Every truncated prefix of a valid narration signature must fail cleanly and not return "narration".
+	for n := 0; n < len(narrationRaw); n++ {
+		trunc := base64.StdEncoding.EncodeToString(narrationRaw[:n])
+		if got := ClaudeThinkingTag(trunc); got != "" {
+			t.Fatalf("truncated(%d/%d) = %q, want empty", n, len(narrationRaw), got)
+		}
+	}
+}
+
+func TestClaudeNarrationAsText(t *testing.T) {
+	narrationSig := base64.StdEncoding.EncodeToString(makeThinkingSignature("narration", true))
+	thinkingSig := base64.StdEncoding.EncodeToString(makeThinkingSignature("thinking", false))
+	otherSig := base64.StdEncoding.EncodeToString(makeThinkingSignature("other", false))
+
+	c := NewClaude()
+	c.Feed(lines(
+		`{"type":"user","uuid":"u1","timestamp":"2026-12-01T01:00:00Z","message":{"role":"user","content":"Check the logs"}}`,
+		`{"type":"assistant","uuid":"a1","timestamp":"2026-12-01T01:00:01Z","message":{"content":[{"type":"thinking","thinking":"Private chain of thought.","signature":"`+thinkingSig+`"}]}}`,
+		`{"type":"assistant","uuid":"a2","timestamp":"2026-12-01T01:00:02Z","message":{"content":[{"type":"thinking","thinking":"Checking the logs now.","signature":"`+narrationSig+`"}]}}`,
+		`{"type":"assistant","uuid":"a3","timestamp":"2026-12-01T01:00:03Z","message":{"content":[{"type":"thinking","thinking":"Unsigned thought."}]}}`,
+		`{"type":"assistant","uuid":"a4","timestamp":"2026-12-01T01:00:04Z","message":{"content":[{"type":"thinking","thinking":"Corrupt sig thought.","signature":"!!!bad!!!"}]}}`,
+		`{"type":"assistant","uuid":"a5","timestamp":"2026-12-01T01:00:05Z","message":{"content":[{"type":"thinking","thinking":"Unknown tag thought.","signature":"`+otherSig+`"}]}}`,
+		`{"type":"assistant","uuid":"a6","timestamp":"2026-12-01T01:00:06Z","message":{"content":[{"type":"text","text":"All clear."}]}}`,
+	))
+
+	got := c.Since(0)
+	want := []struct {
+		id   string
+		role string
+		kind string
+		text string
+	}{
+		{"u1", RoleUser, KindText, "Check the logs"},
+		{"a1", RoleAssistant, KindThinking, "Private chain of thought."},
+		{"a2", RoleAssistant, KindText, "Checking the logs now."},
+		{"a3", RoleAssistant, KindThinking, "Unsigned thought."},
+		{"a4", RoleAssistant, KindThinking, "Corrupt sig thought."},
+		{"a5", RoleAssistant, KindThinking, "Unknown tag thought."},
+		{"a6", RoleAssistant, KindText, "All clear."},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d entries, want %d: %+v", len(got), len(want), got)
+	}
+	for i, w := range want {
+		e := got[i]
+		if e.ID != w.id || e.Role != w.role || len(e.Parts) != 1 || e.Parts[0].Kind != w.kind || e.Parts[0].Text != w.text {
+			t.Fatalf("entry[%d] = {ID:%q Role:%q Parts:%+v}, want {ID:%q Role:%q Kind:%q Text:%q}", i, e.ID, e.Role, e.Parts, w.id, w.role, w.kind, w.text)
+		}
 	}
 }

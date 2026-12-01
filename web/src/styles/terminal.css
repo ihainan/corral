@@ -2994,18 +2994,29 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-event.is-limit .convo-trouble-head { color: var(--term-fg-2); }
 .convo-event.is-limit.is-warn .convo-step-ic, .convo-event.is-limit.is-warn .convo-trouble-head { color: var(--term-warn-text); }
 
-/* A subagent's own conversation, in the panel beside */
-.convo-sub-body { padding: 12px 16px 24px; display: flex; flex-direction: column; gap: 12px; }
-.convo-sub-now { flex: none; margin: 0; padding: 6px 14px; border-bottom: 1px solid var(--term-line); color: var(--term-fg-2); font-size: var(--fs-sub); line-height: var(--lh-sub); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.convo-sub-foot { flex: none; padding: 8px 12px; border-top: 1px solid var(--term-line); }
+/* A subagent's own conversation, in the panel beside: reuses .convo-scroll +
+   .convo-col for identical body typography/padding and matches .convo-bar's
+   compact header scale and button size. */
+.convo-sub-head { gap: 8px; padding: 6px max(12px, env(safe-area-inset-right, 0px)) 6px max(16px, env(safe-area-inset-left, 0px)); }
+.convo-sub-head .convo-panel-headtext { gap: 0; }
+.convo-sub-title { margin: 0; flex: none; }
+.agents-chat.is-stack.is-chat .convo-sub-head { padding-top: calc(env(safe-area-inset-top, 0px) + 6px); }
+@media (pointer: fine) {
+  .convo-sub-head { gap: 6px; min-height: 40px; box-sizing: border-box; padding: 4px 12px 4px 16px; }
+  .convo-sub-head .icon-btn { width: 28px; height: 28px; border-radius: var(--r-sm); }
+}
+.convo-sub-now { flex: none; margin: 0; padding: 6px 16px; border-bottom: 1px solid var(--term-line); color: var(--term-fg-2); font-size: var(--fs-sub); line-height: var(--lh-sub); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.convo-sub-foot { flex: none; padding: 8px max(16px, env(safe-area-inset-right, 0px)) max(8px, env(safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left, 0px)); border-top: 1px solid var(--term-line); }
 .convo-sub-step { flex: none; display: flex; gap: 2px; }
 /* (Read again by itself every few seconds while it goes on: a phone's head keeps its room for going from one to the next.) */
 @media (max-width: 640px) { .convo-sub-refresh { display: none; } .convo-panel-head { gap: 8px; } }
 .convo-sub-report { margin-top: 8px; padding-top: 16px; border-top: 1px solid var(--term-line); min-width: 0; }
 .convo-sub-report-head { margin: 0 0 8px; color: var(--term-fg-2); font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 500; }
+.convo-user-text.is-written { white-space: normal; }
 .convo-user-text.is-written p { margin: 0 0 8px; }
+.convo-user-fold > :first-child { margin-top: 0; }
 .convo-user-text.is-written > :last-child, .convo-user-fold > :last-child { margin-bottom: 0; }
-.convo-sub-state { font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-3); }
+.convo-sub-state { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-3); }
 .convo-sub-open { align-self: flex-start; margin: 4px 0 6px; font-size: var(--fs-sub); line-height: var(--lh-sub); }
 .convo-sub .is-back { transform: rotate(180deg); }
 /* A command's details (the shared dialog head, app.css .dlg-*): what it is

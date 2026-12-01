@@ -12,6 +12,7 @@ import { modalShown } from '../shown'
 import { darkTheme } from './themes'
 import type { PanelLive } from './PanelWindow'
 import { classifyPaneWsMessage } from './paneWsMsg'
+import { terminalCtrlEnterBytes } from './sendNowKeys'
 import { createTerminalKeyGate, isTerminalBeforeInput, paneFocusAction, shouldResizePty, type TermDims } from './termViewKeep'
 
 const FONT_STACK = "'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', monospace"
@@ -46,6 +47,7 @@ const TOUCH_KEYS: [string, string, string][] = [
 export function PaneTerminal({
   sid,
   pane,
+  agent,
   active,
   live,
   fullAction,
@@ -56,6 +58,7 @@ export function PaneTerminal({
 }: {
   sid: string
   pane: string
+  agent?: string
   active: boolean
   live?: PanelLive
   fullAction?: () => void
@@ -84,6 +87,8 @@ export function PaneTerminal({
   onInputRef.current = onInput
   const liveRef = useRef(live)
   liveRef.current = live
+  const agentRef = useRef(agent)
+  agentRef.current = agent
   const activeRef = useRef(active)
   activeRef.current = active
   const prevActiveRef = useRef(false)
@@ -127,7 +132,7 @@ export function PaneTerminal({
       for (let off = 0; off < encoded.byteLength; off += MAX_INPUT_CHUNK) {
         ws.send(encoded.subarray(off, Math.min(off + MAX_INPUT_CHUNK, encoded.byteLength)))
       }
-      if (s.includes('\r') || s.includes('\x1b') || s.includes('\x03') || s.includes('\x7f')) scheduleSettle()
+      if (s.includes('\r') || s.includes('\x1b') || s.includes('\x03') || s.includes('\x7f') || s.includes('\x18\x13')) scheduleSettle()
     },
     [scheduleSettle],
   )
@@ -172,6 +177,24 @@ export function PaneTerminal({
 
     const keyGate = createTerminalKeyGate()
     term.attachCustomKeyEventHandler((e) => {
+      if (e.type === 'keydown' && !e.isComposing) {
+        const sendNowBytes = terminalCtrlEnterBytes({
+          key: e.key,
+          ctrlKey: e.ctrlKey,
+          altKey: e.altKey,
+          metaKey: e.metaKey,
+          shiftKey: e.shiftKey,
+          keysApart: null,
+          claudeFocused: agentRef.current === 'claude',
+        })
+        if (sendNowBytes) {
+          e.preventDefault()
+          e.stopPropagation()
+          onInputRef.current?.()
+          sendBytesRef.current(sendNowBytes)
+          return false
+        }
+      }
       if (e.type === 'keydown' && e.key === 'Enter' && e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
         e.preventDefault()
         e.stopPropagation()

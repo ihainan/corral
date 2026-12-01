@@ -27,6 +27,7 @@ import { useCompletion } from '../terminal/Completion'
 import { SchemeDialog } from '../terminal/SchemePicker'
 import { ShortcutPanel, lastPanelPage } from '../terminal/ShortcutPanel'
 import { panelPages, type Shortcut } from '../terminal/shortcuts'
+import { isHerdrClaudeFocused, terminalCtrlEnterBytes } from '../terminal/sendNowKeys'
 import { layoutIn } from '../terminal/layout'
 import { atCursor, inPromptBox } from '../terminal/prompt'
 import { ReplyDialog } from '../terminal/ReplyDialog'
@@ -340,6 +341,8 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   const [sessionsFailed, setSessionsFailed] = useState(false)
   // False from a disconnect until this connection sends a new herdr summary.
   const [herdrFresh, setHerdrFresh] = useState(true)
+  const claudeFocusedRef = useRef(false)
+  claudeFocusedRef.current = isHerdrClaudeFocused(herdr, herdrFresh)
   // The agent being answered, and the pane a notification asked to answer
   // (?reply=<pane>), opened once this connection's summary has come.
   const [replyTo, setReplyTo] = useState<HerdrAgent | null>(null)
@@ -1561,6 +1564,25 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         takeOverRef.current()
         settleRef.current()
         out(specialKey('Enter', { ctrl: true, alt: false, shift: e.shiftKey }, false, keysApart()))
+        return false
+      }
+      // Ctrl+Enter fallback when keysApart is null (e.g. inside herdr where kitty
+      // keyboard protocol does not reach the browser): send Claude Code's Ctrl+X Ctrl+S
+      // only when Claude Code is confirmed in the focused pane.
+      const sendNowBytes = terminalCtrlEnterBytes({
+        key: e.key,
+        ctrlKey: e.ctrlKey,
+        altKey: e.altKey,
+        metaKey: e.metaKey,
+        shiftKey: e.shiftKey,
+        keysApart: keysApart(),
+        claudeFocused: claudeFocusedRef.current,
+      })
+      if (sendNowBytes) {
+        e.preventDefault()
+        takeOverRef.current()
+        settleRef.current()
+        out(sendNowBytes)
         return false
       }
       if (e.key === 'Enter' && e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
