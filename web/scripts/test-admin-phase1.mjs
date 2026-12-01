@@ -16,7 +16,7 @@ function loadTs(relPath, extraImports = {}) {
 
 // Stub localStorage / window for i18n.ts in Node.
 globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
-globalThis.navigator = { language: 'zh-CN' }
+Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' }, configurable: true, writable: true })
 globalThis.document = { documentElement: { lang: 'zh-CN' } }
 
 const i18nUrl = loadTs('../src/i18n.ts')
