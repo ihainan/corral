@@ -87,6 +87,10 @@ export const isCommand = (text: string) => /^\/[\w:.-]+(?:\s|$)/.test(text.trimS
 
 export const squeezed = (t: string) => t.replace(/\s+/g, ' ').trim()
 
+// Normalize leading "!" shell commands so "!echo ..." (as typed in chat) and
+// "! echo ..." (as parsed from Claude Code's <bash-input>) compare equal.
+const pairWords = (t: string) => squeezed(t).replace(/^!\s*/, '!')
+
 // Oldest message first, each the first submission since it went that no other
 // has: which ones the log now shows gone, and with what.
 export function pairSent<P extends Waiting>(waiting: P[], subs: Submission[], used: Set<number>): { p: P; s: Submission }[] {
@@ -97,8 +101,8 @@ export function pairSent<P extends Waiting>(waiting: P[], subs: Submission[], us
     // (Queued after a turn, it comes after what was sent into that turn later:
     // its own words only, not the next in the log — review q-1; put back
     // in its input, the same: another sent into that turn may come later — p14-1.)
-    const words = p.queued || p.unqueued ? squeezed(p.text).slice(0, 40) : ''
-    const s = subs.find((x) => !used.has(x.key) && !taken.has(x.key) && camesAfter(x, p) && (!command || x.text.trimStart().split(/\s/, 1)[0] === command) && (!words || squeezed(x.text).startsWith(words)))
+    const words = p.queued || p.unqueued ? pairWords(p.text).slice(0, 40) : ''
+    const s = subs.find((x) => !used.has(x.key) && !taken.has(x.key) && camesAfter(x, p) && (!command || x.text.trimStart().split(/\s/, 1)[0] === command) && (!words || pairWords(x.text).startsWith(words)))
     if (!s) continue
     taken.add(s.key)
     out.push({ p, s })

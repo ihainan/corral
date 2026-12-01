@@ -84,15 +84,18 @@ func claudeOwner(screen string, after bool) string {
 
 // claudeOwnerFor is claudeOwner with the message text being sent (want).
 // Only when after is true and want begins with "!" (Claude Code's shell mode:
-// the prompt switches from "❯" to "!" with "! for shell mode" in the footer)
-// does it accept a shell-mode input box — and only when the box's squeezed
-// contents match want. Any other message (or after=false) still refuses a
-// shell-mode input box.
+// the prompt switches from "❯" to "!" with "! for shell mode" or "paste again
+// to expand" in the footer) does it accept a shell-mode input box — and only
+// when the box's squeezed contents match want or hold a folded paste
+// placeholder ("! [Pasted text #N +M lines]") whose line count matches want.
+// Any other message (or after=false) still refuses a shell-mode input box.
 func claudeOwnerFor(screen string, after bool, want string) string {
 	bang := after && strings.HasPrefix(want, "!")
 	wantSq := ""
+	wantNL := 0
 	if bang {
 		wantSq = claudeBoxSqueeze(want)
+		wantNL = strings.Count(strings.TrimRight(strings.ReplaceAll(want, "\r", ""), "\n"), "\n")
 	}
 	// (As the awk reads it: a CR only at a line's end taken off; blank, a
 	// line of spaces, tabs and no-break spaces only — review551-3.)
@@ -122,7 +125,7 @@ func claudeOwnerFor(screen string, after bool, want string) string {
 		}
 		foot := lines[end+1 : n]
 		said := ownerSqueeze(strings.Join(foot, ""))
-		if isShell && !strings.Contains(said, "!forshellmode") {
+		if isShell && !ownerShellFooter(said) {
 			continue
 		}
 		for _, l := range foot {
@@ -143,7 +146,7 @@ func claudeOwnerFor(screen string, after bool, want string) string {
 		// terminal), not the list's cursor — that one takes the status line's
 		// place with its keys. Read as the cursor, it refused every message
 		// once main's row had been tapped to go back to it — agent-view.md.)
-		hover := ownerBoxStatus(foot, agents) || (isShell && strings.HasPrefix(ownerSqueeze(ownerKeysLine(foot, agents)), "!forshellmode"))
+		hover := ownerBoxStatus(foot, agents) || (isShell && ownerShellFootLine(ownerKeysLine(foot, agents)))
 		for k, l := range foot {
 			if ownerListCursor.MatchString(l) && !(hover && agents[k]) {
 				return "list"
@@ -180,10 +183,17 @@ func claudeOwnerFor(screen string, after bool, want string) string {
 			for j := i; j < end; j++ {
 				box.WriteString(ownerSqueeze(lines[j]))
 			}
-			if box.String() != wantSq {
-				return "none"
+			got := box.String()
+			if got == wantSq {
+				return "main"
 			}
-			return "main"
+			if m := ownerShellPasted.FindStringSubmatch(got); m != nil {
+				pn, _ := strconv.Atoi(m[1])
+				if wantNL > 0 && (pn == wantNL || pn == wantNL+1) {
+					return "main"
+				}
+			}
+			return "none"
 		}
 		// (The list showing main as the one shown ("● main"): the box is the
 		// conversation's, what it holds a draft of the person's whatever its
@@ -407,7 +417,7 @@ END {
     if (sh) {
       f = ""
       for (j = e + 1; j <= NR; j++) f = f squeeze(L[j])
-      if (!index(f, "!forshellmode")) continue
+      if (!index(f, "!forshellmode") && !index(f, "pasteagaintoexpand")) continue
     }
     b = ""
     for (j = i; j < e; j++) {
@@ -443,10 +453,20 @@ func claudeBoxSqueeze(s string) string {
 	}, s)
 }
 
+func ownerShellFooter(said string) bool {
+	return strings.Contains(said, "!forshellmode") || strings.Contains(said, "pasteagaintoexpand")
+}
+
+func ownerShellFootLine(l string) bool {
+	sq := ownerSqueeze(l)
+	return strings.HasPrefix(sq, "!forshellmode") || strings.HasPrefix(sq, "pasteagaintoexpand")
+}
+
 var (
 	ownerRule        = regexp.MustCompile(`^[ \t]*(?:[─]{8}|[━]{8})`)
 	ownerPrompt      = regexp.MustCompile(`^[ \t]*❯`)
 	ownerShellPrompt = regexp.MustCompile(`^[ \t]*!(?:[ \t\x{00a0}]|$)`)
+	ownerShellPasted = regexp.MustCompile(`^!\[Pastedtext#[0-9]+\+([0-9]+)lines?\]$`)
 	ownerOtherMain   = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?◯ main(?:[ \t]|$)`)
 	ownerListCursor  = regexp.MustCompile(`^[ \t]*❯[ \t]+[◯●] `)
 	ownerAgentRow    = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?[◯●] [^ \t]+(?:[ \t][ \t]+.*|[ \t]*)$`)
@@ -461,12 +481,14 @@ var (
 // as bytes: ❯ ◯ ● ─ ━ ↑ ↓, and the no-break space put in by the gateway,
 // NBSP below.)
 var claudeOwnerAwk = strings.ReplaceAll(`BEGIN {
-  bang = 0; want = ""
+  bang = 0; want = ""; wnl = 0
   if (haswant == 1 && ARGC > 1) {
     wf = ARGV[1]; ARGV[1] = ""
-    first = 1
+    first = 1; wtot = 0; wlast = 0
     while ((getline wl < wf) > 0) {
+      wtot++
       gsub(/\r/, "", wl)
+      if (wl != "") wlast = wtot
       if (first) {
         if (substr(wl, 1, 1) == "!") bang = 1
         first = 0
@@ -474,12 +496,14 @@ var claudeOwnerAwk = strings.ReplaceAll(`BEGIN {
       want = want squeeze(wl)
     }
     close(wf)
+    if (wlast > 1) wnl = wlast - 1
   }
   if (after != 1) bang = 0
 }
 function isrule(s) { sub(/^[ \t]*/, "", s); return index(s, "────────") == 1 || index(s, "━━━━━━━━") == 1 }
 function isprompt(s) { sub(/^[ \t]*/, "", s); return index(s, "❯") == 1 }
 function isshellprompt(s) { sub(/^[ \t]*/, "", s); return s ~ /^!([ \t]|NBSP|$)/ }
+function isshellfoot(f) { return index(f, "!forshellmode") || index(f, "pasteagaintoexpand") }
 function squeeze(s) { gsub(/[ \t]/, "", s); gsub(/NBSP/, "", s); return s }
 function agentrow(s) { return s ~ /^[ \t]*(❯[ \t]+)?(◯|●) [^ \t]+([ \t][ \t]+.*|[ \t]*)$/ }
 function mainrow(s) { return s ~ /^[ \t]*(❯[ \t]+)?(◯|●) main[ \t]*$/ }
@@ -501,7 +525,7 @@ END {
     if (!e) continue
     f = ""
     for (j = e + 1; j <= n; j++) f = f squeeze(L[j])
-    if (shbox && !index(f, "!forshellmode")) continue
+    if (shbox && !isshellfoot(f)) continue
     for (j = e + 1; j <= n; j++) if (L[j] ~ /^[ \t]*(❯[ \t]+)?◯ main([ \t]|$)/) { print "subagent"; exit }
     for (j = e + 1; j <= n; j++) A[j] = 0
     j = e + 1
@@ -514,7 +538,7 @@ END {
     }
     hv = 0; kl = ""
     for (j = e + 1; j <= n; j++) {
-      if (A[j]) { hv = modeline(kl) || (shbox && index(squeeze(kl), "!forshellmode") == 1); break }
+      if (A[j]) { hv = modeline(kl) || (shbox && (index(squeeze(kl), "!forshellmode") == 1 || index(squeeze(kl), "pasteagaintoexpand") == 1)); break }
       if (squeeze(L[j]) != "") kl = L[j]
     }
     for (j = e + 1; j <= n; j++) {
@@ -533,8 +557,15 @@ END {
       if (!bang) { print "none"; exit }
       b = ""
       for (j = i; j < e; j++) b = b squeeze(L[j])
-      if (b != want) { print "none"; exit }
-      print "main"; exit
+      if (b == want) { print "main"; exit }
+      if (b ~ /^!\[Pastedtext#[0-9]+\+[0-9]+lines?\]$/) {
+        pn = b
+        sub(/^!\[Pastedtext#[0-9]+\+/, "", pn)
+        sub(/lines?\]$/, "", pn)
+        pn = pn + 0
+        if (wnl > 0 && (pn == wnl || pn == wnl + 1)) { print "main"; exit }
+      }
+      print "none"; exit
     }
     sh = 0
     for (j = e + 1; j <= n; j++) if (A[j] && mainrow(L[j]) && L[j] ~ /●/) sh = 1

@@ -677,9 +677,13 @@ func TestConvoGatedBangShellMode(t *testing.T) {
 	afterScreen := readFixture("shell-02-after.txt")
 	longPastedScreen := readFixture("shell-03-long-pasted.txt")
 	tamperedScreen := []byte(strings.Replace(string(pastedScreen), "echo hello-bang && pwd", "echo tampered && pwd", 1))
+	rule80 := strings.Repeat("─", 80)
+	folded6Screen := []byte(rule80 + "\n!\u00a0[Pasted text #1 +5 lines]\n" + rule80 + "\n  paste again to expand\n")
+	foldedWrongScreen := []byte(rule80 + "\n!\u00a0[Pasted text #1 +9 lines]\n" + rule80 + "\n  paste again to expand\n")
 
 	shortCmd := "!echo hello-bang && pwd"
 	longCmd := `!(umask 077; read "u?Keycloak 管理员用户名："; read -s "p?密码："; echo; printf "KC_ADMIN_USER=%s\nKC_ADMIN_PASS=%s\n" "$u" "$p" > /dev/null; echo 已保存)`
+	sixLineCmd := "!printf a\nprintf b\nprintf c\nprintf d\nprintf e\nprintf f"
 
 	// Start one foreground pty process carrying both HERDR_PANE_ID and TMUX_PANE
 	// so front() succeeds for both herdr and tmux paths.
@@ -761,6 +765,8 @@ while True:
 		}{
 			{"short bang sends enter", shortCmd, pastedScreen, 0, true},
 			{"long wrapped bang sends enter", longCmd, longPastedScreen, 0, true},
+			{"folded 6-line bang sends enter", sixLineCmd, folded6Screen, 0, true},
+			{"folded wrong line count refuses enter", sixLineCmd, foldedWrongScreen, exitOwnerTyped, false},
 			{"modified content refuses enter", shortCmd, tamperedScreen, exitOwnerTyped, false},
 		} {
 			t.Run(mode+"/"+tc.name, func(t *testing.T) {

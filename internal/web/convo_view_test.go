@@ -269,6 +269,24 @@ func TestClaudeOwnerShellMode(t *testing.T) {
 		{"shell box with quoted ❯ above, mismatch must not fall through", "──────────\n❯ old\n──────────\nsome answer\n──────────\n! echo hi\n──────────\n  ! for shell mode\n", true, "!echo other", "none"},
 		{"shell box with quoted ❯ above, non-bang must not fall through", "──────────\n❯ old\n──────────\nsome answer\n──────────\n! echo hi\n──────────\n  ! for shell mode\n", true, "hello", "none"},
 		{"bare bang command", "──────────\n!\u00a0\n──────────\n  ! for shell mode\n", true, "!", "main"},
+
+		// Multi-line "!" commands: 3-line stays expanded; 6-line folds to
+		// "! [Pasted text #N +M lines]" with "paste again to expand" footer.
+		{"3-line expanded bang", "──────────\n!\u00a0echo 1\n  echo 2\n  echo 3\n──────────\n  ! for shell mode\n", true, "!echo 1\necho 2\necho 3", "main"},
+		{"6-line folded bang matching +5 lines", "                  tmux focus-events off\n──────────\n!\u00a0[Pasted text #1 +5 lines]\n──────────\n  paste again to expand\n", true, "!printf a\nprintf b\nprintf c\nprintf d\nprintf e\nprintf f", "main"},
+		{"6-line folded bang matching +6 lines (nl+1)", "──────────\n!\u00a0[Pasted text #1 +6 lines]\n──────────\n  paste again to expand\n", true, "!printf a\nprintf b\nprintf c\nprintf d\nprintf e\nprintf f", "main"},
+		{"6-line folded bang with trailing newline", "──────────\n!\u00a0[Pasted text #1 +5 lines]\n──────────\n  paste again to expand\n", true, "!printf a\nprintf b\nprintf c\nprintf d\nprintf e\nprintf f\n", "main"},
+		{"6-line folded bang with ! for shell mode footer", "──────────\n!\u00a0[Pasted text #1 +5 lines]\n──────────\n  ! for shell mode\n", true, "!printf a\nprintf b\nprintf c\nprintf d\nprintf e\nprintf f", "main"},
+		{"folded bang wrong line count", "──────────\n!\u00a0[Pasted text #1 +9 lines]\n──────────\n  paste again to expand\n", true, "!printf a\nprintf b\nprintf c\nprintf d\nprintf e\nprintf f", "none"},
+		{"folded bang vs 3-line want", "──────────\n!\u00a0[Pasted text #1 +5 lines]\n──────────\n  paste again to expand\n", true, "!echo 1\necho 2\necho 3", "none"},
+		{"folded bang vs single-line want", "──────────\n!\u00a0[Pasted text #1 +5 lines]\n──────────\n  paste again to expand\n", true, "!echo hi", "none"},
+		{"folded bang before paste rejected", "──────────\n!\u00a0[Pasted text #1 +5 lines]\n──────────\n  paste again to expand\n", false, "!printf a\nprintf b\nprintf c\nprintf d\nprintf e\nprintf f", "none"},
+		{"folded bang non-bang want rejected", "──────────\n!\u00a0[Pasted text #1 +5 lines]\n──────────\n  paste again to expand\n", true, "printf a\nprintf b\nprintf c\nprintf d\nprintf e\nprintf f", "none"},
+		{"folded bang extra appended text rejected", "──────────\n!\u00a0[Pasted text #1 +5 lines] && rm -rf /\n──────────\n  paste again to expand\n", true, "!printf a\nprintf b\nprintf c\nprintf d\nprintf e\nprintf f", "none"},
+		{"folded bang with subagent footer", "──────────\n!\u00a0[Pasted text #1 +5 lines]\n──────────\n  paste again to expand\n  ◯ main\n  ● Explore  reading\n", true, "!printf a\nprintf b\nprintf c\nprintf d\nprintf e\nprintf f", "subagent"},
+		{"folded bang with list focus", "──────────\n!\u00a0[Pasted text #1 +5 lines]\n──────────\n  paste again to expand\n  ↑/↓ to select\n", true, "!printf a\nprintf b\nprintf c\nprintf d\nprintf e\nprintf f", "list"},
+		{"folded bang with permission choice", "──────────\n!\u00a0[Pasted text #1 +5 lines]\n──────────\n  paste again to expand\n  1. Yes\n  2. No\n", true, "!printf a\nprintf b\nprintf c\nprintf d\nprintf e\nprintf f", "none"},
+		{"folded bang mismatch with quoted ❯ above must not fall through", "──────────\n❯ old\n──────────\nsome answer\n──────────\n!\u00a0[Pasted text #1 +9 lines]\n──────────\n  paste again to expand\n", true, "!printf a\nprintf b\nprintf c\nprintf d\nprintf e\nprintf f", "none"},
 	}
 
 	for _, loc := range []string{"C", "C.UTF-8"} {

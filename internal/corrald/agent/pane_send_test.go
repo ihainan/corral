@@ -1144,17 +1144,23 @@ func TestPaneSenderClaudeBangShellMode(t *testing.T) {
 	idleScreen := rule + "\n❯\u00a0\n" + rule + "\n  ⏸ manual mode on · ? for shortcuts\n"
 	pastedScreen := rule + "\n!\u00a0echo hello-bang && pwd\n" + rule + "\n  ! for shell mode\n"
 	tamperedScreen := rule + "\n!\u00a0echo tampered && pwd\n" + rule + "\n  ! for shell mode\n"
+	folded6Screen := rule + "\n!\u00a0[Pasted text #1 +5 lines]\n" + rule + "\n  paste again to expand\n"
+	foldedWrongScreen := rule + "\n!\u00a0[Pasted text #1 +9 lines]\n" + rule + "\n  paste again to expand\n"
 	afterScreen := "! echo hello-bang && pwd\n  ⎿  hello-bang\n\n" + rule + "\n❯\u00a0\n" + rule + "\n  ⏸ manual mode on · ? for shortcuts\n"
 	msg := "!echo hello-bang && pwd"
+	sixLineMsg := "!printf a\nprintf b\nprintf c\nprintf d\nprintf e\nprintf f"
 
 	for _, tc := range []struct {
 		name        string
+		msg         string
 		afterPaste  string
 		wantExit    int
 		wantEntered bool
 	}{
-		{"matching bang sends enter", pastedScreen, 0, true},
-		{"modified content refuses enter", tamperedScreen, 16, false},
+		{"matching bang sends enter", msg, pastedScreen, 0, true},
+		{"folded 6-line bang sends enter", sixLineMsg, folded6Screen, 0, true},
+		{"folded wrong line count refuses enter", sixLineMsg, foldedWrongScreen, 16, false},
+		{"modified content refuses enter", msg, tamperedScreen, 16, false},
 	} {
 		t.Run("herdr/"+tc.name, func(t *testing.T) {
 			home := t.TempDir()
@@ -1204,8 +1210,8 @@ func TestPaneSenderClaudeBangShellMode(t *testing.T) {
 				PID:     pid,
 				Start:   start,
 				SID:     sid,
-				LenSpec: fmt.Sprintf("%d", len(msg)),
-				Text:    []byte(msg),
+				LenSpec: fmt.Sprintf("%d", len(tc.msg)),
+				Text:    []byte(tc.msg),
 				Gate:    "free",
 			})
 			if res.Exit != tc.wantExit {
@@ -1326,8 +1332,8 @@ func main() {
 				PID:     pid,
 				Start:   start,
 				SID:     sid,
-				LenSpec: fmt.Sprintf("%d", len(msg)),
-				Text:    []byte(msg),
+				LenSpec: fmt.Sprintf("%d", len(tc.msg)),
+				Text:    []byte(tc.msg),
 				Gate:    "free",
 			})
 			if res.Exit != tc.wantExit {

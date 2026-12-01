@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -21,6 +22,7 @@ var (
 	ownerRuleRe        = regexp.MustCompile(`^[ \t]*(?:────────|━━━━━━━━)`)
 	ownerPromptRe      = regexp.MustCompile(`^[ \t]*❯`)
 	ownerShellPromptRe = regexp.MustCompile(`^[ \t]*!(?:[ \t\x{00a0}]|$)`)
+	ownerShellPastedRe = regexp.MustCompile(`^!\[Pastedtext#[0-9]+\+([0-9]+)lines?\]$`)
 	ownerOtherMainRe   = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?◯ main(?:[ \t]|$)`)
 	ownerStopMainRe    = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?◯ main[ \t]*$`)
 	ownerListCursorRe  = regexp.MustCompile(`^[ \t]*❯[ \t]+(?:◯|●) `)
@@ -191,13 +193,24 @@ func claudeOwner(osStr string, after bool) string {
 	return claudeOwnerFor(osStr, after, "")
 }
 
+func ownerShellFooter(said string) bool {
+	return strings.Contains(said, "!forshellmode") || strings.Contains(said, "pasteagaintoexpand")
+}
+
+func ownerShellFootLine(l string) bool {
+	sq := ownerSqueeze(l)
+	return strings.HasPrefix(sq, "!forshellmode") || strings.HasPrefix(sq, "pasteagaintoexpand")
+}
+
 // claudeOwnerFor mirrors claudeOwnerAwk with optional want text for "!"
 // shell-mode matching (convo_view.go).
 func claudeOwnerFor(osStr string, after bool, want string) string {
 	bang := after && strings.HasPrefix(want, "!")
 	wantSq := ""
+	wantNL := 0
 	if bang {
 		wantSq = claudeBoxSqueeze(want)
+		wantNL = strings.Count(strings.TrimRight(strings.ReplaceAll(want, "\r", ""), "\n"), "\n")
 	}
 	lines := strings.Split(osStr, "\n")
 	for k, l := range lines {
@@ -229,7 +242,7 @@ func claudeOwnerFor(osStr string, after bool, want string) string {
 			saidB.WriteString(ownerSqueeze(l))
 		}
 		said := saidB.String()
-		if isShell && !strings.Contains(said, "!forshellmode") {
+		if isShell && !ownerShellFooter(said) {
 			continue
 		}
 		for _, l := range foot {
@@ -238,7 +251,7 @@ func claudeOwnerFor(osStr string, after bool, want string) string {
 			}
 		}
 		agents := ownerAgents(foot)
-		hover := ownerBoxStatus(foot, agents) || (isShell && strings.HasPrefix(ownerSqueeze(ownerKeysLine(foot, agents)), "!forshellmode"))
+		hover := ownerBoxStatus(foot, agents) || (isShell && ownerShellFootLine(ownerKeysLine(foot, agents)))
 		for k, l := range foot {
 			if ownerListCursorRe.MatchString(l) && !(hover && agents[k]) {
 				return "list"
@@ -273,10 +286,17 @@ func claudeOwnerFor(osStr string, after bool, want string) string {
 			for j := i; j < end; j++ {
 				boxB.WriteString(ownerSqueeze(lines[j]))
 			}
-			if boxB.String() != wantSq {
-				return "none"
+			got := boxB.String()
+			if got == wantSq {
+				return "main"
 			}
-			return "main"
+			if m := ownerShellPastedRe.FindStringSubmatch(got); m != nil {
+				pn, _ := strconv.Atoi(m[1])
+				if wantNL > 0 && (pn == wantNL || pn == wantNL+1) {
+					return "main"
+				}
+			}
+			return "none"
 		}
 		shown := false
 		for k, l := range foot {
@@ -395,7 +415,7 @@ func claudeBoxTextFor(bs string, bang bool) (string, bool) {
 			for j := end + 1; j < len(lines); j++ {
 				footB.WriteString(ownerSqueeze(lines[j]))
 			}
-			if !strings.Contains(footB.String(), "!forshellmode") {
+			if !ownerShellFooter(footB.String()) {
 				continue
 			}
 		}
