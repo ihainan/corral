@@ -3284,6 +3284,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-quota-plan { font-weight: 500; color: var(--term-fg, var(--fg)); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .convo-quota-group + .convo-quota-group { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--term-line, var(--line)); }
 .convo-quota-ghead { display: flex; align-items: center; gap: 6px; margin: 0 0 2px; font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; color: var(--term-fg, var(--fg)); }
+.convo-quota-ghead > span { min-width: 0; overflow-wrap: anywhere; }
 .convo-cost-total { font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg); font-variant-numeric: tabular-nums; }
 .convo-cost-model { padding: 1px 0; }
 .convo-cost-row {

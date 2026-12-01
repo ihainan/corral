@@ -1,10 +1,12 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"strconv"
@@ -58,6 +60,12 @@ type quotaCredits struct {
 	ResetsAt int64   `json:"resets_at,omitempty"` // unix seconds
 }
 
+type quotaGroup struct {
+	Name     string       `json:"name"`
+	FiveHour *quotaWindow `json:"five_hour,omitempty"`
+	Weekly   *quotaWindow `json:"weekly,omitempty"`
+}
+
 type quotaInfo struct {
 	Known        bool               `json:"known"`
 	UpdatedAt    int64              `json:"updated_at,omitempty"` // unix seconds
@@ -67,6 +75,7 @@ type quotaInfo struct {
 	Weekly       *quotaWindow       `json:"weekly,omitempty"`
 	Monthly      *quotaWindow       `json:"monthly,omitempty"`
 	WeeklyScoped []quotaScopedLimit `json:"weekly_scoped,omitempty"` // per-model weekly limits (Claude)
+	Groups       []quotaGroup       `json:"groups,omitempty"`        // per-model-group quota (agy)
 	Credits      *quotaCredits      `json:"credits,omitempty"`       // credits/ACU/spend allowance (Devin)
 }
 
@@ -587,7 +596,433 @@ func (s *Server) fetchClaudeAuthInfo(ctx context.Context, sess *term.Session) (s
 	return plan, email, nil
 }
 
-// GET /api/sessions/{id}/conversation/quota?session=<session id>
+const (
+	agyQuotaEvery      = quotaEvery // 15 * time.Minute — minimum interval per account on a host
+	agyQuotaFetchLimit = 25 * time.Second
+)
+
+type agyQuotaEntry struct {
+	q  quotaInfo
+	at time.Time
+}
+
+type agyQuotaFlight struct {
+	done      chan struct{}
+	q         quotaInfo
+	throttled bool
+	nextAt    time.Time
+	err       error
+}
+
+// agyQuotaCache caches on-demand Antigravity quota per (owner, host) with
+// singleflight deduplication and a strict 15-minute minimum interval between
+// invocations of `agy -p`. It has no background ticker or warm-up loop: nothing
+// runs unless someone opens the conversation quota popover or the Subscriptions
+// page / clicks Refresh.
+type agyQuotaCache struct {
+	mu     sync.Mutex
+	cache  map[string]agyQuotaEntry
+	last   map[string]time.Time
+	flight map[string]*agyQuotaFlight
+	nowFn  func() time.Time
+}
+
+func (c *agyQuotaCache) now() time.Time {
+	if c.nowFn != nil {
+		return c.nowFn()
+	}
+	return time.Now()
+}
+
+func (c *agyQuotaCache) getCached(key string) (agyQuotaEntry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ent, ok := c.cache[key]
+	return ent, ok
+}
+
+func (c *agyQuotaCache) putCached(key string, q quotaInfo, at time.Time) {
+	if !q.Known {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cache == nil {
+		c.cache = map[string]agyQuotaEntry{}
+	}
+	c.cache[key] = agyQuotaEntry{q: q, at: at}
+}
+
+func (c *agyQuotaCache) lastRun(key string) time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.last[key]
+}
+
+func (c *agyQuotaCache) nextAllowed(key string, now time.Time) time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if t, ok := c.last[key]; ok && now.Sub(t) < agyQuotaEvery {
+		return t.Add(agyQuotaEvery)
+	}
+	return time.Time{}
+}
+
+// reset clears in-memory cache and throttle timestamps (used in tests to
+// simulate a gateway restart while keeping on-host marker files intact).
+func (c *agyQuotaCache) reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cache = nil
+	c.last = nil
+}
+
+func newerQuota(a quotaInfo, aAt time.Time, b *quotaInfo) (quotaInfo, time.Time) {
+	best := a
+	bestAt := aAt
+	if best.Known && best.UpdatedAt > 0 {
+		bestAt = time.Unix(best.UpdatedAt, 0)
+	}
+	if b != nil && b.Known {
+		bAt := time.Unix(b.UpdatedAt, 0)
+		if !best.Known || (b.UpdatedAt > 0 && bAt.After(bestAt)) {
+			best = *b
+			bestAt = bAt
+		}
+	}
+	return best, bestAt
+}
+
+// getOrFetch returns cached quota directly if fresher than agyQuotaEvery
+// (15 minutes). Otherwise, if gateway memory throttle permits, it runs a single
+// deduplicated fetch; if throttled, it returns the best known cached quota
+// without invoking fetch.
+func (c *agyQuotaCache) getOrFetch(
+	ctx context.Context,
+	key string,
+	persisted *quotaInfo,
+	fetch func(context.Context) (q quotaInfo, throttled bool, hostLastRun time.Time, err error),
+) (quotaInfo, bool, time.Time, error) {
+	now := c.now()
+	c.mu.Lock()
+	ent, hasMem := c.cache[key]
+	var memQ quotaInfo
+	if hasMem {
+		memQ = ent.q
+	}
+	best, bestAt := newerQuota(memQ, ent.at, persisted)
+	if best.Known && !bestAt.IsZero() && now.Sub(bestAt) < agyQuotaEvery {
+		c.mu.Unlock()
+		return best, false, bestAt.Add(agyQuotaEvery), nil
+	}
+	if fl, ok := c.flight[key]; ok {
+		c.mu.Unlock()
+		select {
+		case <-fl.done:
+			return fl.q, fl.throttled, fl.nextAt, fl.err
+		case <-ctx.Done():
+			return best, false, time.Time{}, ctx.Err()
+		}
+	}
+	if lastRun, ok := c.last[key]; ok && now.Sub(lastRun) < agyQuotaEvery {
+		c.mu.Unlock()
+		return best, true, lastRun.Add(agyQuotaEvery), nil
+	}
+	if c.last == nil {
+		c.last = map[string]time.Time{}
+	}
+	if len(c.last) > 64 {
+		for k, t := range c.last {
+			if now.Sub(t) >= agyQuotaEvery {
+				delete(c.last, k)
+			}
+		}
+	}
+	c.last[key] = now
+	if c.flight == nil {
+		c.flight = map[string]*agyQuotaFlight{}
+	}
+	fl := &agyQuotaFlight{done: make(chan struct{})}
+	c.flight[key] = fl
+	c.mu.Unlock()
+
+	go func() {
+		fctx, cancel := context.WithTimeout(context.Background(), agyQuotaFetchLimit)
+		q, throttled, hostLastRun, err := fetch(fctx)
+		cancel()
+		doneAt := c.now()
+		c.mu.Lock()
+		if throttled {
+			if !hostLastRun.IsZero() && !hostLastRun.After(doneAt) && doneAt.Sub(hostLastRun) < agyQuotaEvery {
+				c.last[key] = hostLastRun
+			}
+			fl.q = best
+			fl.throttled = true
+			fl.nextAt = c.last[key].Add(agyQuotaEvery)
+		} else if err == nil && q.Known {
+			if c.cache == nil {
+				c.cache = map[string]agyQuotaEntry{}
+			}
+			c.cache[key] = agyQuotaEntry{q: q, at: doneAt}
+			fl.q = q
+			fl.nextAt = c.last[key].Add(agyQuotaEvery)
+		} else {
+			fl.q = best
+			fl.err = err
+			fl.nextAt = c.last[key].Add(agyQuotaEvery)
+		}
+		delete(c.flight, key)
+		close(fl.done)
+		c.mu.Unlock()
+	}()
+
+	select {
+	case <-fl.done:
+		return fl.q, fl.throttled, fl.nextAt, fl.err
+	case <-ctx.Done():
+		return best, false, time.Time{}, ctx.Err()
+	}
+}
+
+// agyQuotaCommand runs the unmodified `agy -p /usage --output-format json`
+// followed by `agy -p /credits --output-format json`, both official read-only
+// print-mode slash commands that print quota buckets and plan_name as JSON
+// without starting a turn or spending any tokens. A `/credits` failure is
+// ignored so quota display never degrades on older builds or API-key setups.
+//
+// Like quotaRefreshCommand, it enforces the 15-minute minimum interval on the
+// host via ~/.cache/corral/agy-usage-asked so restarts or multiple gateways
+// sharing the host never exceed the limit. It never reads token or credential
+// files and passes no flags or environment variables that alter agy's behavior.
+// If agy is absent (exit 127) or ~/.gemini/antigravity-cli does not exist,
+// nothing is run. Fixed script.
+func agyQuotaCommand() string {
+	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+command -v agy >/dev/null 2>&1 || exit 127
+[ -d "$HOME/.gemini/antigravity-cli" ] || exit 0
+cd "$HOME" || exit 1
+mkdir -p .cache/corral 2>/dev/null
+s=.cache/corral/agy-usage-asked
+if [ -n "$(find "$s" -mmin -` + strconv.Itoa(int(agyQuotaEvery/time.Minute)) + ` 2>/dev/null)" ]; then
+  mt=$(stat -c %Y "$s" 2>/dev/null || stat -f %m "$s" 2>/dev/null || true)
+  printf 'throttled %s\n' "$mt"
+  exit 0
+fi
+touch "$s" 2>/dev/null
+agy -p /usage --output-format json </dev/null 2>/dev/null || exit $?
+printf '\n'
+agy -p /credits --output-format json </dev/null 2>/dev/null || true`
+	return "sh -c " + sshx.QuoteShell(script)
+}
+
+func parseAgyThrottled(raw []byte, now time.Time) (time.Time, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if !bytes.Equal(trimmed, []byte("throttled")) && !bytes.HasPrefix(trimmed, []byte("throttled ")) {
+		return time.Time{}, false
+	}
+	fields := strings.Fields(string(trimmed))
+	if len(fields) >= 2 {
+		if ts, err := strconv.ParseInt(fields[1], 10, 64); err == nil && ts > 0 {
+			at := time.Unix(ts, 0)
+			if !at.After(now) && now.Sub(at) < agyQuotaEvery {
+				return at, true
+			}
+		}
+	}
+	return time.Time{}, true
+}
+
+// quotaOfAgyUsage parses the JSON output of `agy -p /usage --output-format json`
+// (and optional trailing `agy -p /credits --output-format json` for plan_name).
+func quotaOfAgyUsage(raw []byte, now time.Time) (quotaInfo, bool) {
+	type agyDoc struct {
+		Status  string `json:"status"`
+		Command *struct {
+			Name string `json:"name"`
+			Data *struct {
+				PlanName string `json:"plan_name"`
+				Groups   []struct {
+					Name    string `json:"name"`
+					Buckets []struct {
+						Window            string   `json:"window"`
+						RemainingFraction *float64 `json:"remaining_fraction"`
+						ResetTime         string   `json:"reset_time"`
+					} `json:"buckets"`
+				} `json:"groups"`
+			} `json:"data"`
+		} `json:"command"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	var q quotaInfo
+	var gotUsage bool
+	var usagePlan string
+	for {
+		var doc agyDoc
+		if err := dec.Decode(&doc); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			// Trailing garbage after a valid /usage object (e.g. /credits warning)
+			// must not discard the quota we already parsed.
+			break
+		}
+		if doc.Command == nil || doc.Command.Data == nil {
+			continue
+		}
+		switch doc.Command.Name {
+		case "credits":
+			if p := cleanPlanName(doc.Command.Data.PlanName); p != "" {
+				q.Plan = p
+			}
+		case "usage", "":
+			gotUsage = true
+			if p := cleanPlanName(doc.Command.Data.PlanName); p != "" {
+				usagePlan = p
+			}
+			for _, g := range doc.Command.Data.Groups {
+				name := g.Name
+				if name == "" {
+					continue
+				}
+				var qg quotaGroup
+				qg.Name = name
+				for _, b := range g.Buckets {
+					if b.RemainingFraction == nil || math.IsNaN(*b.RemainingFraction) {
+						continue
+					}
+					rem := *b.RemainingFraction
+					if rem < 0 {
+						rem = 0
+					} else if rem > 1 {
+						rem = 1
+					}
+					used := math.Round((1-rem)*1000) / 10
+					var resetSec int64
+					if b.ResetTime != "" {
+						if at, err := time.Parse(time.RFC3339Nano, b.ResetTime); err == nil {
+							resetSec = at.Unix()
+						}
+					}
+					w := &quotaWindow{Used: used, ResetsAt: resetSec}
+					switch b.Window {
+					case "5h":
+						qg.FiveHour = w
+					case "weekly":
+						qg.Weekly = w
+					}
+				}
+				if qg.FiveHour != nil || qg.Weekly != nil {
+					q.Groups = append(q.Groups, qg)
+				}
+			}
+		}
+	}
+	if !gotUsage {
+		return quotaInfo{}, false
+	}
+	if q.Plan == "" {
+		q.Plan = usagePlan
+	}
+	if len(q.Groups) > 0 {
+		q.Known = true
+		q.UpdatedAt = now.Unix()
+	}
+	return q, true
+}
+
+func (s *Server) loadPersistedAgyQuota(ctx context.Context, ownerID, hostID int64) *quotaInfo {
+	if s.store == nil || ownerID <= 0 || hostID <= 0 {
+		return nil
+	}
+	sn, err := s.store.GetSubscriptionSnapshot(ctx, ownerID, "agy", fmt.Sprintf("host:%d", hostID))
+	if err != nil {
+		return nil
+	}
+	var q quotaInfo
+	if json.Unmarshal(sn.QuotaJSON, &q) != nil {
+		return nil
+	}
+	if q.Plan == "" {
+		q.Plan = sn.Plan
+	}
+	if q.UpdatedAt == 0 {
+		q.UpdatedAt = sn.UpdatedAt
+	}
+	if !q.Known {
+		return nil
+	}
+	return &q
+}
+
+// cachedAgyQuota returns the newest known Antigravity quota from gateway memory
+// or SQLite without ever executing a remote command on the host.
+func (s *Server) cachedAgyQuota(ctx context.Context, ownerID, hostID int64) quotaInfo {
+	key := fmt.Sprintf("%d\x00%d", ownerID, hostID)
+	ent, hasMem := s.agyQuota.getCached(key)
+	var memQ quotaInfo
+	if hasMem {
+		memQ = ent.q
+	}
+	best, _ := newerQuota(memQ, ent.at, s.loadPersistedAgyQuota(ctx, ownerID, hostID))
+	return best
+}
+
+func (s *Server) fetchAgyQuotaHost(ctx context.Context, sess *term.Session) (quotaInfo, bool, time.Time, error) {
+	if sess == nil || sess.State() != term.StateRunning {
+		return quotaInfo{}, false, time.Time{}, errors.New("session not running")
+	}
+	res, err := sshx.Exec(ctx, sess.Client(), agyQuotaCommand(), quotaReadMax, sshx.ExecOptions{})
+	if err != nil {
+		var exitErr *sshx.ExitError
+		if errors.As(err, &exitErr) && exitErr.Status == 127 {
+			// agy is not installed on the host: treat as unavailable, not a transport failure.
+			return quotaInfo{}, false, time.Time{}, nil
+		}
+		return quotaInfo{}, false, time.Time{}, err
+	}
+	now := s.agyQuota.now()
+	if hostLast, throttled := parseAgyThrottled(res.Out, now); throttled {
+		return quotaInfo{}, true, hostLast, nil
+	}
+	if len(bytes.TrimSpace(res.Out)) == 0 {
+		// Host has no ~/.gemini/antigravity-cli (not signed in / never initialized).
+		return quotaInfo{}, false, time.Time{}, nil
+	}
+	q, ok := quotaOfAgyUsage(res.Out, now)
+	if !ok {
+		return quotaInfo{}, false, time.Time{}, errors.New("quota parse failed")
+	}
+	if q.Known {
+		s.recordSubscriptionSnapshot(sess.OwnerID, "agy", fmt.Sprintf("host:%d", sess.HostID), "", sess.HostID, sess.HostName, q)
+		if s.store != nil && sess.OwnerID > 0 && sess.HostID > 0 {
+			rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_, _, _, _ = s.store.TryClaimSubscriptionHostRefresh(rctx, sess.OwnerID, sess.HostID, "agy", int64(agyQuotaEvery/time.Second))
+			rcancel()
+		}
+	}
+	return q, false, time.Time{}, nil
+}
+
+// readAgyQuotaOnDemand serves cached Antigravity quota when within 15 minutes,
+// or fetches once on demand subject to both gateway memory and on-host marker
+// rate limits.
+func (s *Server) readAgyQuotaOnDemand(ctx context.Context, sess *term.Session, auditReq *http.Request) (quotaInfo, bool, time.Time, error) {
+	if sess == nil || sess.State() != term.StateRunning {
+		return quotaInfo{}, false, time.Time{}, errors.New("session not running")
+	}
+	cacheKey := fmt.Sprintf("%d\x00%d", sess.OwnerID, sess.HostID)
+	persisted := s.loadPersistedAgyQuota(ctx, sess.OwnerID, sess.HostID)
+	return s.agyQuota.getOrFetch(ctx, cacheKey, persisted, func(fctx context.Context) (quotaInfo, bool, time.Time, error) {
+		if auditReq != nil {
+			actx, acancel := context.WithTimeout(context.WithoutCancel(auditReq.Context()), 5*time.Second)
+			s.audit(auditReq.WithContext(actx), "convo.quota_refresh", sess.HostName, map[string]any{"session": sess.ID, "provider": "agy"})
+			acancel()
+		}
+		return s.fetchAgyQuotaHost(fctx, sess)
+	})
+}
+
+// GET /api/sessions/{id}/conversation/quota?session=<session id>[&agent=agy[&cached=1]]
 // → quotaInfo ({"known": false} where the host has no such record).
 func (s *Server) apiConversationQuota(w http.ResponseWriter, r *http.Request) {
 	sess, ok := s.runningSession(w, r)
@@ -600,8 +1035,25 @@ func (s *Server) apiConversationQuota(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Query().Get("agent") == "agy" {
-		// Antigravity quota is not fetched (never runs agy -p).
-		writeJSON(w, http.StatusOK, quotaInfo{})
+		if r.URL.Query().Get("cached") == "1" {
+			writeJSON(w, http.StatusOK, s.cachedAgyQuota(r.Context(), sess.OwnerID, sess.HostID))
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), agyQuotaFetchLimit)
+		defer cancel()
+		q, _, _, err := s.readAgyQuotaOnDemand(ctx, sess, r)
+		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				return
+			}
+			if q.Known {
+				writeJSON(w, http.StatusOK, q)
+				return
+			}
+			writeError(w, http.StatusBadGateway, "no_quota", "Antigravity's quota could not be read")
+			return
+		}
+		writeJSON(w, http.StatusOK, q)
 		return
 	}
 	now := time.Now()

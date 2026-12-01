@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +17,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/store"
 )
 
@@ -83,15 +87,17 @@ func TestSubscriptionsOverviewReadOnlyDedupAndCooldown(t *testing.T) {
 		Plan:      "OpenCode Go",
 		FiveHour:  &quotaWindow{Used: 10, ResetsAt: now - 100},
 	})
-	// Legacy Agy row already sitting in SQLite must never be returned or refreshed.
+	// Record an Antigravity snapshot updated 5 minutes ago (within its 15-minute cooldown).
 	h.srv.recordSubscriptionSnapshot(aliceUser.ID, "agy", "host:102", "", 102, "gpu-2", quotaInfo{
 		Known:     true,
 		UpdatedAt: now - 300,
 		Plan:      "Google AI Ultra",
-		FiveHour:  &quotaWindow{Used: 10, ResetsAt: now + 3600},
+		Groups: []quotaGroup{
+			{Name: "Gemini Models", FiveHour: &quotaWindow{Used: 10, ResetsAt: now + 3600}},
+		},
 	})
 
-	// 1. GET /api/subscriptions returns cached snapshots only (excluding legacy agy) and triggers zero refresh calls.
+	// 1. GET /api/subscriptions returns cached snapshots (including agy) and triggers zero refresh calls.
 	r := alice.do("GET", "/api/subscriptions", nil)
 	mustStatus(t, r, http.StatusOK, "list subscriptions")
 	if refreshCalls.Load() != 0 {
@@ -101,13 +107,17 @@ func TestSubscriptionsOverviewReadOnlyDedupAndCooldown(t *testing.T) {
 	if err := json.Unmarshal(r.Body, &listResp); err != nil {
 		t.Fatal(err)
 	}
-	if len(listResp.Items) != 3 {
-		t.Fatalf("expected 3 deduplicated items (claude, codex, opencode; excluding agy), got %d: %+v", len(listResp.Items), listResp.Items)
+	if len(listResp.Items) != 4 {
+		t.Fatalf("expected 4 deduplicated items (claude, codex, opencode, agy), got %d: %+v", len(listResp.Items), listResp.Items)
 	}
-	for _, it := range listResp.Items {
-		if it.Provider == "agy" {
-			t.Fatalf("legacy agy snapshot must not be returned by GET /api/subscriptions: %+v", it)
+	var agyItem *subscriptionItem
+	for i := range listResp.Items {
+		if listResp.Items[i].Provider == "agy" {
+			agyItem = &listResp.Items[i]
 		}
+	}
+	if agyItem == nil || len(agyItem.Quota.Groups) != 1 || agyItem.NextRefreshAt <= now {
+		t.Fatalf("expected agy snapshot with 15-min next_refresh_at in future, got %+v", agyItem)
 	}
 	if listResp.CooldownSeconds != 300 {
 		t.Fatalf("expected cooldown_seconds=300, got %d", listResp.CooldownSeconds)
@@ -208,29 +218,49 @@ func TestSubscriptionsOverviewReadOnlyDedupAndCooldown(t *testing.T) {
 		t.Fatalf("unexpected retry_after: %+v", extra)
 	}
 
-	// 6. Legacy agy manual refresh returns 200 with an empty snapshot (no DB read or host command); refreshing opencode is independent and succeeds.
-	rAgy := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
+	// 6. Fresh Antigravity snapshot (5 min old < 15 min) is rejected with 429 rate_limited;
+	// stale Antigravity snapshot (> 15 min old) refreshes once and then enforces 15-min cooldown.
+	rAgyBlocked := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
 		"provider":    "agy",
 		"account_key": "host:102",
 	})
-	mustStatus(t, rAgy, http.StatusOK, "legacy agy refresh returns 200 empty")
-	var agyRefResp subscriptionRefreshResponse
-	if err := json.Unmarshal(rAgy.Body, &agyRefResp); err != nil {
-		t.Fatal(err)
-	}
-	if agyRefResp.Item.Provider != "agy" || agyRefResp.Item.Quota.Known {
-		t.Fatalf("expected empty agy response, got %+v", agyRefResp)
-	}
+	mustStatus(t, rAgyBlocked, http.StatusTooManyRequests, "fresh agy refresh blocked within 15 min")
 	if refreshCalls.Load() != 1 {
-		t.Fatalf("legacy agy refresh must not invoke provider refresh, got %d calls", refreshCalls.Load())
+		t.Fatalf("fresh agy refresh must not invoke provider refresh, got %d calls", refreshCalls.Load())
+	}
+	h.srv.recordSubscriptionSnapshot(aliceUser.ID, "agy", "host:103", "", 103, "gpu-3", quotaInfo{
+		Known:     true,
+		UpdatedAt: now - 1000, // > 15 minutes old
+		Plan:      "Google AI Pro",
+		Groups: []quotaGroup{
+			{Name: "Gemini Models", FiveHour: &quotaWindow{Used: 20, ResetsAt: now + 3600}},
+		},
+	})
+	rAgyOk := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
+		"provider":    "agy",
+		"account_key": "host:103",
+	})
+	mustStatus(t, rAgyOk, http.StatusOK, "stale agy refresh allowed")
+	if refreshCalls.Load() != 2 {
+		t.Fatalf("expected 2 total refresh calls after stale agy refresh, got %d", refreshCalls.Load())
+	}
+	rAgyRepeat := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
+		"provider":    "agy",
+		"account_key": "host:103",
+	})
+	mustStatus(t, rAgyRepeat, http.StatusTooManyRequests, "repeat agy refresh blocked for 15 min")
+	jAgy := rAgyRepeat.json()
+	agyExtra, _ := jAgy["extra"].(map[string]any)
+	if retryAfter, _ := agyExtra["retry_after"].(float64); retryAfter <= 800 || retryAfter > 900 {
+		t.Fatalf("expected agy 15-min retry_after in (800, 900], got %+v", agyExtra)
 	}
 	r3 := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
 		"provider":    "opencode",
 		"account_key": "ws:oc1",
 	})
 	mustStatus(t, r3, http.StatusOK, "different account refresh allowed")
-	if refreshCalls.Load() != 2 {
-		t.Fatalf("expected 2 total refresh calls, got %d", refreshCalls.Load())
+	if refreshCalls.Load() != 3 {
+		t.Fatalf("expected 3 total refresh calls, got %d", refreshCalls.Load())
 	}
 
 	// 7. Without test hook and with no active session on host, refresh returns 409 host_offline.
@@ -736,5 +766,221 @@ func TestSubscriptionsDevinOpenCodeAndClaudeScopedFlows(t *testing.T) {
 	mustStatus(t, rHostBlocked, http.StatusTooManyRequests, "host-level cooldown must block another workspace card on same host")
 	if opencodeCalls.Load() != callsBeforeSwitch+1 {
 		t.Fatalf("host-level cooldown did not prevent SSH call! calls=%d", opencodeCalls.Load()-callsBeforeSwitch)
+	}
+}
+
+func TestAgyQuotaOnDemandNoBackgroundAndHostMarker(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	alice := h.member(admin, "alice")
+
+	aliceUser, err := h.store.UserByName(context.Background(), "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var clockMu sync.Mutex
+	curTime := time.Now().Truncate(time.Second)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		curTime = curTime.Add(d)
+		clockMu.Unlock()
+	}
+	h.srv.agyQuota.nowFn = clock
+	h.store.SetClock(clock)
+
+	// Prepare a real temporary $HOME on the simulated host with fake `agy` binary
+	// and ~/.gemini/antigravity-cli so agyQuotaCommand runs its real shell logic
+	// including the ~/.cache/corral/agy-usage-asked host marker file.
+	hostHome := t.TempDir()
+	binDir := filepath.Join(hostHome, ".local", "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(hostHome, ".gemini", "antigravity-cli"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	usageLog := filepath.Join(hostHome, "agy-invocations.log")
+	usageCount := func() int {
+		b, _ := os.ReadFile(usageLog)
+		n := 0
+		for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+			if strings.Contains(line, "/usage") {
+				n++
+			}
+		}
+		return n
+	}
+
+	reset5h := curTime.Add(4 * time.Hour).UTC().Format(time.RFC3339)
+	resetWk := curTime.Add(96 * time.Hour).UTC().Format(time.RFC3339)
+	fakeAgy := filepath.Join(binDir, "agy")
+	fakeScript := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+if [ "$2" = "/usage" ]; then
+  printf '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"g-5h","window":"5h","remaining_fraction":0.8,"reset_time":%q},{"id":"g-wk","window":"weekly","remaining_fraction":0.6,"reset_time":%q}]}]}}}\n'
+elif [ "$2" = "/credits" ]; then
+  printf '{"status":"SUCCESS","command":{"name":"credits","data":{"remaining_credits":12000,"plan_name":"Google AI Ultra"}}}\n'
+fi
+`, usageLog, reset5h, resetWk)
+	if err := os.WriteFile(fakeAgy, []byte(fakeScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var execHits atomic.Int32
+	srv := h.sshServer(t.TempDir())
+	srv.HandleExec(func(cmd string) func(ssh.Channel) {
+		if strings.Contains(cmd, "agy-usage-asked") {
+			execHits.Add(1)
+			return func(ch ssh.Channel) {
+				c := exec.Command("sh", "-c", cmd)
+				c.Env = []string{"HOME=" + hostHome, "PATH=/usr/bin:/bin"}
+				out, runErr := c.Output()
+				var exitCode uint32
+				if runErr != nil {
+					var ee *exec.ExitError
+					if errors.As(runErr, &ee) {
+						exitCode = uint32(ee.ExitCode())
+					} else {
+						exitCode = 1
+					}
+				}
+				if len(out) > 0 {
+					_, _ = ch.Write(out)
+				}
+				_ = ch.CloseWrite()
+				_, _ = ch.SendRequest("exit-status", false, []byte{
+					byte(exitCode >> 24), byte(exitCode >> 16), byte(exitCode >> 8), byte(exitCode),
+				})
+			}
+		}
+		return nil
+	})
+
+	rHost := alice.do("POST", "/api/hosts", map[string]any{
+		"name": "agy-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "none",
+	})
+	mustStatus(t, rHost, http.StatusCreated, "create agy host")
+	hostID := int64(rHost.json()["id"].(float64))
+
+	rSess := alice.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+	mustStatus(t, rSess, http.StatusCreated, "open session")
+	sessID := rSess.json()["id"].(string)
+
+	// Register an active agy pane on the open session (simulating an open agy pane).
+	h.srv.herdrSocks.setServer(sessID, "srv-agy", aliceUser.ID, func() (*herdr.Snapshot, time.Time) {
+		return &herdr.Snapshot{Panes: []herdr.Pane{{ID: "p1", Agent: "agy"}}}, clock()
+	}, nil)
+	h.srv.agyPanes.Store(sessID+"\x00p1", true)
+
+	const convoSID = "11111111-1111-4111-8111-111111111111"
+
+	// 1. Nobody viewing the popover or Subscriptions page: even with an agy pane open
+	//    and hours passing (plus cached-only status-bar reads), agy -p runs 0 times.
+	for i := 0; i < 36; i++ {
+		advance(5 * time.Minute)
+		rc := alice.do("GET", "/api/sessions/"+sessID+"/conversation/quota?session="+convoSID+"&agent=agy&cached=1", nil)
+		mustStatus(t, rc, http.StatusOK, "cached-only status bar read")
+		var q quotaInfo
+		if err := json.Unmarshal(rc.Body, &q); err != nil {
+			t.Fatal(err)
+		}
+		if q.Known {
+			t.Fatalf("expected unknown before any viewer opens popover, got %+v", q)
+		}
+	}
+	if usageCount() != 0 || execHits.Load() != 0 {
+		t.Fatalf("with no viewer for 3 hours, agy -p must run 0 times (usage=%d exec=%d)", usageCount(), execHits.Load())
+	}
+
+	// 2. First viewer opens the conversation quota popover -> runs agy -p exactly once.
+	r1 := alice.do("GET", "/api/sessions/"+sessID+"/conversation/quota?session="+convoSID+"&agent=agy", nil)
+	mustStatus(t, r1, http.StatusOK, "first popover view")
+	var q1 quotaInfo
+	if err := json.Unmarshal(r1.Body, &q1); err != nil {
+		t.Fatal(err)
+	}
+	if !q1.Known || q1.Plan != "Google AI Ultra" || len(q1.Groups) != 1 || q1.UpdatedAt != clock().Unix() {
+		t.Fatalf("unexpected first popover quota: %+v", q1)
+	}
+	if usageCount() != 1 {
+		t.Fatalf("first view must run agy -p once, got %d", usageCount())
+	}
+
+	// 3. Within 15 minutes (+5 min): popover, Subscriptions open, and manual Refresh
+	//    must NOT run agy -p again.
+	advance(5 * time.Minute)
+	r2 := alice.do("GET", "/api/sessions/"+sessID+"/conversation/quota?session="+convoSID+"&agent=agy", nil)
+	mustStatus(t, r2, http.StatusOK, "second popover view within 15m")
+	if usageCount() != 1 {
+		t.Fatalf("popover view within 15m must use cache, got %d runs", usageCount())
+	}
+
+	rSub := alice.do("GET", "/api/subscriptions", nil)
+	mustStatus(t, rSub, http.StatusOK, "subscriptions list within 15m")
+	var listResp subscriptionsListResponse
+	if err := json.Unmarshal(rSub.Body, &listResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(listResp.Items) != 1 || listResp.Items[0].Provider != "agy" || listResp.Items[0].NextRefreshAt <= clock().Unix() {
+		t.Fatalf("expected 1 agy subscription item with future next_refresh_at, got %+v", listResp.Items)
+	}
+	if usageCount() != 1 {
+		t.Fatalf("opening subscriptions within 15m must use cache, got %d runs", usageCount())
+	}
+
+	rMan := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
+		"provider":    "agy",
+		"account_key": fmt.Sprintf("host:%d", hostID),
+	})
+	mustStatus(t, rMan, http.StatusTooManyRequests, "manual refresh within 15m blocked")
+	if usageCount() != 1 {
+		t.Fatalf("manual refresh within 15m must not run agy -p, got %d runs", usageCount())
+	}
+
+	// 4. Simulate gateway restart (clear in-memory cache/throttle AND remove SQLite row
+	//    as if another gateway with fresh state connected within 15 min): on-host marker
+	//    ~/.cache/corral/agy-usage-asked must prevent agy -p from running.
+	h.srv.agyQuota.reset()
+	_ = h.store.DeleteSubscriptionSnapshot(context.Background(), aliceUser.ID, "agy", fmt.Sprintf("host:%d", hostID))
+	rRestart := alice.do("GET", "/api/sessions/"+sessID+"/conversation/quota?session="+convoSID+"&agent=agy", nil)
+	mustStatus(t, rRestart, http.StatusOK, "post-restart popover view blocked by host marker")
+	if usageCount() != 1 {
+		t.Fatalf("host marker must block agy -p after gateway memory reset within 15m, got %d runs", usageCount())
+	}
+
+	// 5. Advance past 15 minutes (both clock and host marker mtime): opening Subscriptions
+	//    triggers an on-demand refresh once, and immediate manual Refresh is then blocked for 15 min.
+	advance(16 * time.Minute)
+	markerPath := filepath.Join(hostHome, ".cache", "corral", "agy-usage-asked")
+	oldMtime := time.Now().Add(-agyQuotaEvery - time.Minute)
+	if err := os.Chtimes(markerPath, oldMtime, oldMtime); err != nil {
+		t.Fatal(err)
+	}
+	rSubAfter := alice.do("GET", "/api/subscriptions", nil)
+	mustStatus(t, rSubAfter, http.StatusOK, "subscriptions list after 15m")
+	var listAfter subscriptionsListResponse
+	if err := json.Unmarshal(rSubAfter.Body, &listAfter); err != nil {
+		t.Fatal(err)
+	}
+	if len(listAfter.Items) != 1 || listAfter.Items[0].Provider != "agy" || !listAfter.Items[0].Quota.Known {
+		t.Fatalf("expected refreshed agy item after 15m, got %+v", listAfter.Items)
+	}
+	if usageCount() != 2 {
+		t.Fatalf("expected 2nd agy -p run after >15m, got %d", usageCount())
+	}
+	rManAfter := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
+		"provider":    "agy",
+		"account_key": fmt.Sprintf("host:%d", hostID),
+	})
+	mustStatus(t, rManAfter, http.StatusTooManyRequests, "manual refresh immediately after subscriptions refresh blocked for 15m")
+	if usageCount() != 2 {
+		t.Fatalf("manual refresh right after subscriptions refresh must not run agy -p, got %d", usageCount())
 	}
 }

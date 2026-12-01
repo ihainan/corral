@@ -41,6 +41,7 @@ Terminals end when the gateway stops, while `tmux` and `herdr` sessions keep run
 - Personal AI subscriptions (such as Claude Pro/Max, ChatGPT/Codex, or Google AI) are licensed for individual use only.
 - On multi-user deployments, each person should use their own Linux host account or their own CLI login. Teams sharing hosts should use team or enterprise plans, or API keys, rather than sharing a personal subscription login.
 - Corral does not read, extract, or forward provider login tokens or OAuth credentials.
+- Subscription quota checks never poll Antigravity in the background: Corral runs the unmodified official CLI (`agy -p /usage` and `/credits`) on demand only when someone opens the conversation quota popover or the Subscriptions page / clicks Refresh, capped at once every 15 minutes per account on each host.
 
 ## Host helper daemon (`corrald`)
 

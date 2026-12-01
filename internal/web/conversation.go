@@ -2382,6 +2382,31 @@ func (c *convoStates) claudeVersions(sessIDs map[string]bool) []string {
 	return versions
 }
 
+// hasAgy reports whether any active conversation state on termID is bound to agy.
+func (c *convoStates) hasAgy(termID string) bool {
+	if termID == "" {
+		return false
+	}
+	prefix := termID + "\x00"
+	c.mu.Lock()
+	var states []*convoState
+	for k, st := range c.m {
+		if strings.HasPrefix(k, prefix) && !st.idle() {
+			states = append(states, st)
+		}
+	}
+	c.mu.Unlock()
+	for _, st := range states {
+		st.mu.Lock()
+		isAgy := st.agent == "agy"
+		st.mu.Unlock()
+		if isAgy {
+			return true
+		}
+	}
+	return false
+}
+
 // claudePID returns the foreground Claude Code process PID currently bound to
 // terminal session termID (preferring the conversation matching convoSID when
 // given), or 0 if none is known. Used to honor the session's

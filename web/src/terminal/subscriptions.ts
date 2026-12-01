@@ -23,6 +23,12 @@ export interface SubQuotaCredits {
   resets_at?: number
 }
 
+export interface SubQuotaGroup {
+  name: string
+  five_hour?: SubQuotaWindow
+  weekly?: SubQuotaWindow
+}
+
 export interface SubQuota {
   known: boolean
   updated_at?: number
@@ -32,6 +38,7 @@ export interface SubQuota {
   weekly?: SubQuotaWindow
   monthly?: SubQuotaWindow
   weekly_scoped?: SubQuotaScopedLimit[]
+  groups?: SubQuotaGroup[]
   credits?: SubQuotaCredits
 }
 
@@ -136,6 +143,20 @@ export function formatCooldownShort(sec: number, lang: string): string {
   return `${r}s`
 }
 
+// Formats the disabled Refresh button label while a cooldown is active so users
+// see explicitly how much wait remains before the next refresh is allowed.
+export function formatRefreshWaitButton(sec: number, lang: string): string {
+  if (!Number.isFinite(sec) || sec <= 0) return ''
+  const d = formatCooldownShort(sec, lang)
+  if (lang === 'zh-CN') return `${d}后可刷新`
+  return `Wait ${d}`
+}
+
+// Minimum manual refresh interval in minutes per provider.
+export function subscriptionRefreshCooldownMinutes(provider: string): number {
+  return provider === 'agy' ? 15 : 5
+}
+
 export function formatResetCountdown(resetsAt: number, nowSec: number, lang: string): string {
   const diff = Math.max(0, Math.floor(resetsAt - nowSec))
   if (diff < 60) return lang === 'zh-CN' ? '不到 1 分钟' : '<1m'
@@ -174,6 +195,8 @@ export function providerDisplayName(provider: string): string {
       return 'Claude Code'
     case 'codex':
       return 'Codex'
+    case 'agy':
+      return 'Antigravity'
     case 'devin':
       return 'Devin'
     case 'opencode':
@@ -189,6 +212,8 @@ export function providerIconProgram(provider: string): string {
       return 'claude'
     case 'codex':
       return 'codex'
+    case 'agy':
+      return 'antigravity'
     case 'devin':
       return 'devin'
     case 'opencode':

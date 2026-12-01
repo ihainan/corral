@@ -10,6 +10,7 @@ import { whenText } from './pageText'
 import {
   formatCooldownShort,
   formatCreditsAmount,
+  formatRefreshWaitButton,
   formatResetCountdown,
   isSubscriptionStale,
   isSubscriptionUnfetched,
@@ -143,6 +144,7 @@ function SubscriptionCard({
   const hosts = subscriptionHostsSummary(item)
   const cooldownLeft = refreshCooldownRemaining(item.next_refresh_at, nowSec)
   const scopedWeekly = validWeeklyScoped(item.quota.weekly_scoped)
+  const hasGroups = (item.quota.groups?.length ?? 0) > 0
   const hasWindows =
     !!item.quota.five_hour ||
     !!item.quota.daily ||
@@ -188,7 +190,9 @@ function SubscriptionCard({
                   ? t('subs.hostOfflineHint')
                   : cooldownLeft > 0
                     ? t('subs.cooldownWait', { d: formatCooldownShort(cooldownLeft, lang) })
-                    : t('subs.refreshTip')
+                    : item.provider === 'agy'
+                      ? t('subs.refreshTipAgy')
+                      : t('subs.refreshTip')
               }
               onClick={() => onRefresh(item)}
             >
@@ -197,7 +201,7 @@ function SubscriptionCard({
                 {refreshing
                   ? t('subs.refreshing')
                   : cooldownLeft > 0
-                    ? formatCooldownShort(cooldownLeft, lang)
+                    ? formatRefreshWaitButton(cooldownLeft, lang)
                     : t('subs.refresh')}
               </span>
             </button>
@@ -208,7 +212,15 @@ function SubscriptionCard({
       {stale && <p className="subs-stale-note">{t('subs.staleNote', { at: updatedWhen })}</p>}
 
       <div className="subs-windows">
-        {hasWindows ? (
+        {hasGroups ? (
+          item.quota.groups!.map((g) => (
+            <div key={g.name} className="subs-group">
+              <div className="subs-group-name">{g.name}</div>
+              {g.five_hour && <WindowRow label={t('quota.fiveHour')} win={g.five_hour} nowSec={nowSec} stale={stale} />}
+              {g.weekly && <WindowRow label={t('quota.weekly')} win={g.weekly} nowSec={nowSec} stale={stale} />}
+            </div>
+          ))
+        ) : hasWindows ? (
           <>
             {item.quota.five_hour && <WindowRow label={t('quota.fiveHour')} win={item.quota.five_hour} nowSec={nowSec} stale={stale} />}
             {item.quota.daily && <WindowRow label={t('subs.windowDaily')} win={item.quota.daily} nowSec={nowSec} stale={stale} />}
@@ -261,7 +273,8 @@ export function SubscriptionsSection({ heading = true }: { heading?: boolean } =
     return () => window.clearInterval(id)
   }, [])
 
-  // Read cached snapshots once on mount. Never triggers provider API calls.
+  // Load subscription snapshots on mount (for Antigravity, the server refreshes
+  // online hosts on demand only if cached data is missing or older than 15 min).
   const load = useCallback(async () => {
     setFailed(false)
     try {
@@ -277,10 +290,7 @@ export function SubscriptionsSection({ heading = true }: { heading?: boolean } =
     void load()
   }, [load])
 
-  const sorted = useMemo(
-    () => (items ? sortSubscriptions(items.filter((x) => x.provider !== 'agy'), nowSec) : []),
-    [items, nowSec],
-  )
+  const sorted = useMemo(() => (items ? sortSubscriptions(items, nowSec) : []), [items, nowSec])
 
   const onRefresh = async (item: SubscriptionItem) => {
     const key = `${item.provider}\0${item.account_key}`

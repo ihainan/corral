@@ -175,16 +175,22 @@ function makeHarness({ hidden = false, nowMs = 1_000_000 } = {}) {
   stop2()
 }
 
-// 4. Context popover QuotaPart keeps original 680649a polling behavior, while Dock & SessionCard use passive mode.
+// 4. Context popover QuotaPart keeps original 680649a polling behavior, while Dock & SessionCard use passive mode
+// and QuotaChip reads Antigravity cached-only so keeping an agy pane open never runs `agy -p`.
 assert.match(
   convoSrc,
-  /function QuotaPart\(\{ sid, session \}: \{ sid: string; session: string \}\) \{[\s\S]*?useRedraw\(30000\)[\s\S]*?const timer = setInterval\(\(\) => look\(false\), QUOTA_EVERY\)/,
-  'context popover QuotaPart must preserve original 1-min polling while open',
+  /function QuotaPart\(\{ sid, session, agent \}: \{ sid: string; session: string; agent\?: 'agy' \}\) \{[\s\S]*?useRedraw\(30000\)[\s\S]*?const timer = setInterval\(\(\) => look\(false\), QUOTA_EVERY\)/,
+  'context popover QuotaPart must preserve original 1-min polling while open and support agy',
 )
-assert.doesNotMatch(
+assert.match(
   convoSrc,
-  /agent:\s*'agy'/,
-  'Antigravity must not be wired into conversation quota fetching',
+  /askQuota\(of\.sid, of\.session, key, of\.agent, of\.agent === 'agy'\)/,
+  'QuotaChip must pass cachedOnly=true for agy so idle open panes never trigger agy -p',
+)
+assert.match(
+  convoSrc,
+  /t\('quota\.updatedAt', \{ at: relTime\(shown\.updated_at!\) \}\)/,
+  'QuotaSeenView must show data timestamp for Antigravity quota',
 )
 assert.match(
   convoSrc,
@@ -203,7 +209,7 @@ assert.match(
 )
 assert.match(
   convoSrc,
-  /const going = quotaAsked\.get\(key\)\s*if \(going\) return going/,
+  /const going = quotaAsked\.get\(reqKey\)\s*if \(going\) return going/,
   'askQuota must keep in-flight deduplication',
 )
 

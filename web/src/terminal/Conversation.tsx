@@ -3,7 +3,7 @@ import { DRAFTS_EVENT, hasAgentDraft } from './drafts'
 import { createContext, Fragment, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { Activity, ArrowDown, History, ArrowDownAZ, ArrowUp, ArrowUpDown, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, PencilLine, GitBranch, GitFork, Hand, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageCircleQuestion, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareTerminal, Target, TextCursorInput, TriangleAlert, WifiOff, X } from 'lucide-react'
-import { t, getLang, type I18nKey } from '../i18n'
+import { t, getLang, relTime, type I18nKey } from '../i18n'
 import { api } from '../api'
 import { setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/Settings'
@@ -1987,9 +1987,11 @@ export function ConversationView({
     convo.status === 'ready' && convo.meta
       ? convo.bind?.agent === 'codex'
         ? { codex: true as const, said: convo.meta.quota }
-        : convo.of && convo.bind?.agent === 'claude' && convo.bind.session && !convo.bind.via && convo.bind.auth !== 'bedrock' && convo.bind.auth !== 'vertex'
-          ? { sid: convo.of.split(' ')[0], session: convo.bind.session }
-          : undefined
+        : convo.of && convo.bind?.agent === 'agy' && convo.bind.session
+          ? { sid: convo.of.split(' ')[0], session: convo.bind.session, agent: 'agy' as const }
+          : convo.of && convo.bind?.agent === 'claude' && convo.bind.session && !convo.bind.via && convo.bind.auth !== 'bedrock' && convo.bind.auth !== 'vertex'
+            ? { sid: convo.of.split(' ')[0], session: convo.bind.session }
+            : undefined
       : undefined
   const sessionCardActs: CardActs = {
     onFolder: files?.open ? (dir) => files.open!(dir) : undefined,
@@ -4401,74 +4403,102 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
 // the host (plans/3c-quota.md): read when the popover opens and each minute
 // while it is open (that program writes it once a minute), kept a minute
 // across openings. The account's, whichever session says it.
+interface QuotaGroup {
+  name: string
+  five_hour?: { used: number; resets_at: number }
+  weekly?: { used: number; resets_at: number }
+}
 interface Quota {
   known: boolean
   updated_at?: number // (unix seconds)
   plan?: string
   five_hour?: { used: number; resets_at: number }
   weekly?: { used: number; resets_at: number }
+  groups?: QuotaGroup[]
 }
-// (Whence it is: a Claude Code session's, read from the host; a Codex
+// (Whence it is: a Claude Code or agy session's, read from the host; a Codex
 // session's, as its log said it: meta.quota.)
-type QuotaOf = { sid: string; session: string } | { codex: true; said?: ConvoQuota }
+type QuotaOf = { sid: string; session: string; agent?: 'agy' } | { codex: true; said?: ConvoQuota }
 const QUOTA_EVERY = 60000
-type QuotaSeen = { at: number; q: Quota | 'failed'; last?: Quota; lastAt?: number; n: number }
+type QuotaSeen = { at: number; q: Quota | 'failed'; last?: Quota; lastAt?: number; n: number; cachedOnly?: boolean }
 const quotaSeen = new Map<string, QuotaSeen>()
 // (One read at a time for a session, whoever asks; each numbered, so that
 // one answered late never stands over a later one.)
 const quotaAsked = new Map<string, Promise<QuotaSeen>>()
 let quotaN = 0
-function askQuota(sid: string, session: string, key: string): Promise<QuotaSeen> {
-  const going = quotaAsked.get(key)
+function askQuota(sid: string, session: string, key: string, agent?: 'agy', cachedOnly = false): Promise<QuotaSeen> {
+  const reqKey = cachedOnly ? key + ' cached' : key
+  const going = quotaAsked.get(reqKey)
   if (going) return going
   const n = ++quotaN
   const keep = (v: Omit<QuotaSeen, 'n'>) => {
     const was = quotaSeen.get(key)
     if (!was || was.n < n) {
+      if (cachedOnly && was && !was.cachedOnly && v.q !== 'failed' && !v.q.known) {
+        return was
+      }
       quotaSeen.set(key, { ...v, n })
       if (quotaSeen.size > 50) quotaSeen.delete(quotaSeen.keys().next().value!)
     }
     return quotaSeen.get(key)!
   }
-  const p = api<Quota>('GET', `/api/sessions/${encodeURIComponent(sid)}/conversation/quota?session=${encodeURIComponent(session)}`, undefined, { timeoutMs: 25000 })
+  const qAgent = agent ? '&agent=' + encodeURIComponent(agent) : ''
+  const qCached = cachedOnly ? '&cached=1' : ''
+  const p = api<Quota>('GET', `/api/sessions/${encodeURIComponent(sid)}/conversation/quota?session=${encodeURIComponent(session)}${qAgent}${qCached}`, undefined, { timeoutMs: 25000 })
     .then(
-      (q) => keep({ at: Date.now(), q, last: q.known ? q : undefined, lastAt: q.known ? Date.now() : undefined }),
+      (q) =>
+        keep({
+          at: Date.now(),
+          q,
+          last: q.known ? q : cachedOnly ? quotaSeen.get(key)?.last : undefined,
+          lastAt: q.known ? Date.now() : cachedOnly ? quotaSeen.get(key)?.lastAt : undefined,
+          cachedOnly,
+        }),
       // (Failed: what was read before, as it is now, still shown, said to be of then.)
-      () => keep({ at: Date.now(), q: 'failed', last: quotaSeen.get(key)?.last, lastAt: quotaSeen.get(key)?.lastAt }),
+      () => keep({ at: Date.now(), q: 'failed', last: quotaSeen.get(key)?.last, lastAt: quotaSeen.get(key)?.lastAt, cachedOnly }),
     )
-    .finally(() => quotaAsked.delete(key))
-  quotaAsked.set(key, p)
+    .finally(() => quotaAsked.delete(reqKey))
+  quotaAsked.set(reqKey, p)
   return p
 }
 
-function QuotaSeenView({ seen }: { seen?: QuotaSeen }) {
+function QuotaSeenView({ seen, agent }: { seen?: QuotaSeen; agent?: 'agy' }) {
   const shown = !seen ? undefined : seen.q === 'failed' ? seen.last : seen.q.known ? seen.q : undefined
   const plan = pickQuotaPlan(shown, seen && seen.q !== 'failed' ? seen.q.plan : undefined)
   const now = Date.now() / 1000
   const stale = shown?.updated_at && now - shown.updated_at > 1200 ? now - shown.updated_at : 0 // (seconds; said as a span: "3d 6h", not "4689 minutes")
+  const showAge = !!shown?.updated_at && !stale && (agent === 'agy' || !!(shown.groups && shown.groups.length > 0))
   return (
     <QuotaView shown={shown} plan={plan}>
       {!seen && <p className="convo-runs-note">{t('quota.reading')}</p>}
       {seen && !shown && <p className="convo-runs-note">{t(seen.q === 'failed' ? 'quota.failed' : 'quota.none')}</p>}
       {seen?.q === 'failed' && shown && <p className="convo-runs-note">{t('quota.failedKept', { at: quotaClock((seen.lastAt ?? 0) / 1000) })}</p>}
       {!!stale && <p className="convo-runs-note">{t('quota.stale', { d: untilShort(stale) })}</p>}
+      {showAge && (
+        <p className="convo-runs-note" title={quotaClock(shown.updated_at!)}>
+          {t('quota.updatedAt', { at: relTime(shown.updated_at!) })}
+        </p>
+      )}
     </QuotaView>
   )
 }
 
 // (Keyed by its session where it is drawn: another session, another one.)
 // Context popover: reads when opened (reusing non-failed cache < 1 min) and every minute while open.
-function QuotaPart({ sid, session }: { sid: string; session: string }) {
+function QuotaPart({ sid, session, agent }: { sid: string; session: string; agent?: 'agy' }) {
   useRedraw(30000)
-  const key = sid + ' ' + session
-  const [seen, setSeen] = useState(() => quotaSeen.get(key))
+  const key = sid + ' ' + session + (agent ? ' ' + agent : '')
+  const [seen, setSeen] = useState(() => {
+    const was = quotaSeen.get(key)
+    return was && !was.cachedOnly ? was : undefined
+  })
   useEffect(() => {
     let live = true
     // (Opened: what was read in the last minute, if any; each minute after, read.)
     const look = (opened: boolean) => {
       const was = quotaSeen.get(key)
-      if (opened && was && was.q !== 'failed' && Date.now() - was.at < QUOTA_EVERY) return setSeen(was)
-      void askQuota(sid, session, key).then((v) => live && setSeen(v))
+      if (opened && was && !was.cachedOnly && was.q !== 'failed' && Date.now() - was.at < QUOTA_EVERY) return setSeen(was)
+      void askQuota(sid, session, key, agent).then((v) => live && setSeen(v))
     }
     look(true)
     const timer = setInterval(() => look(false), QUOTA_EVERY)
@@ -4476,8 +4506,8 @@ function QuotaPart({ sid, session }: { sid: string; session: string }) {
       live = false
       clearInterval(timer)
     }
-  }, [key, sid, session])
-  return <QuotaSeenView seen={seen} />
+  }, [key, sid, session, agent])
+  return <QuotaSeenView seen={seen} agent={agent} />
 }
 
 // Passive quota observer for Dock Info and SessionCard: no timers; reads at most
@@ -4522,20 +4552,26 @@ export function attachPassiveQuota<T extends { at: number }>(opts: {
   }
 }
 
-function QuotaPassivePart({ sid, session, active }: { sid: string; session: string; active: boolean }) {
-  const key = sid + ' ' + session
-  const [seen, setSeen] = useState(() => quotaSeen.get(key))
+function QuotaPassivePart({ sid, session, agent, active }: { sid: string; session: string; agent?: 'agy'; active: boolean }) {
+  const key = sid + ' ' + session + (agent ? ' ' + agent : '')
+  const [seen, setSeen] = useState(() => {
+    const was = quotaSeen.get(key)
+    return was && !was.cachedOnly ? was : undefined
+  })
   useEffect(
     () =>
       attachPassiveQuota({
         active,
-        readCached: () => quotaSeen.get(key),
+        readCached: () => {
+          const was = quotaSeen.get(key)
+          return was && !was.cachedOnly ? was : undefined
+        },
         onSeen: setSeen,
-        fetchQuota: () => askQuota(sid, session, key),
+        fetchQuota: () => askQuota(sid, session, key, agent),
       }),
-    [key, sid, session, active],
+    [key, sid, session, agent, active],
   )
-  return <QuotaSeenView seen={seen} />
+  return <QuotaSeenView seen={seen} agent={agent} />
 }
 
 // A Codex session's quota, as its log last said it (each request's
@@ -4557,11 +4593,11 @@ function QuotaSaid({ quota, redraw = true }: { quota?: ConvoQuota; redraw?: bool
 function QuotaSection({ quota, where, passive = false, active = true }: { quota?: QuotaOf; where?: string; passive?: boolean; active?: boolean }) {
   if (quota) {
     if ('codex' in quota) return <QuotaSaid quota={quota.said} redraw={!passive} />
-    const k = quota.sid + ' ' + quota.session
+    const k = quota.sid + ' ' + quota.session + ' ' + (quota.agent ?? '')
     return passive ? (
-      <QuotaPassivePart key={k} sid={quota.sid} session={quota.session} active={active} />
+      <QuotaPassivePart key={k} sid={quota.sid} session={quota.session} agent={quota.agent} active={active} />
     ) : (
-      <QuotaPart key={k} sid={quota.sid} session={quota.session} />
+      <QuotaPart key={k} sid={quota.sid} session={quota.session} agent={quota.agent} />
     )
   }
   if (where) return <p className="convo-runs-note convo-pop-sec">{t('convo.viaNote', { host: where })}</p>
@@ -4574,12 +4610,13 @@ const quotaTone = (used: number) => (used >= 95 ? ' is-danger' : used >= 80 ? ' 
 // The quota on the workbench's status bar: the two windows' use, short,
 // coloured as their bars are. Read as the details read it, less often (a
 // read is the host's): what the details read meanwhile is taken. Not read
-// behind another tab. (A Codex's: as its log said it, nothing read.)
+// behind another tab. (A Codex's: as its log said it, nothing read; an agy's:
+// cached-only so keeping a pane open never triggers `agy -p`.)
 const QUOTA_BAR_EVERY = 5 * 60000
 export function QuotaChip({ of }: { of: QuotaOf }) {
   useRedraw(30000)
   const codex = 'codex' in of
-  const key = codex ? '' : of.sid + ' ' + of.session
+  const key = codex ? '' : of.sid + ' ' + of.session + (of.agent ? ' ' + of.agent : '')
   const [seen, setSeen] = useState(() => (key ? quotaSeen.get(key) : undefined))
   useEffect(() => {
     if (codex) return
@@ -4589,7 +4626,8 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
       if (document.hidden) return
       const was = quotaSeen.get(key)
       if (was && Date.now() - was.at < QUOTA_BAR_EVERY) return setSeen(was) // (failed too: not asked again sooner)
-      void askQuota(of.sid, of.session, key).then((v) => live && setSeen(v))
+      // Antigravity status-bar chip reads cache only (never triggers `agy -p`).
+      void askQuota(of.sid, of.session, key, of.agent, of.agent === 'agy').then((v) => live && setSeen(v))
     }
     look()
     const timer = setInterval(look, QUOTA_EVERY)
@@ -4603,10 +4641,15 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
   const failed = !codex && seen?.q === 'failed'
   const shown = codex ? of.said : !seen ? undefined : seen.q === 'failed' ? seen.last : seen.q.known ? seen.q : undefined
   const now = Date.now() / 1000
+  // (agy's by model family: of each window, the family that has used the most.)
+  const groups = shown && 'groups' in shown ? shown.groups : undefined
+  const most = (pick: (g: QuotaGroup) => ConvoQuotaWindow | undefined) =>
+    // (One past its reset counts as 0: so said, not left out — 11-23.)
+    groups?.map(pick).filter((w): w is ConvoQuotaWindow => !!w).sort((a, b) => (b.resets_at > now ? b.used : 0) - (a.resets_at > now ? a.used : 0))[0]
   const wins = (
     [
-      ['quota.fiveHour', shown?.five_hour],
-      ['quota.weekly', shown?.weekly],
+      ['quota.fiveHour', shown?.five_hour ?? most((g) => g.five_hour)],
+      ['quota.weekly', shown?.weekly ?? most((g) => g.weekly)],
     ] as const
   )
     // (A window past its reset: 0% now, said so — left out, the bar jumped between panes, 11-23.)
@@ -4626,7 +4669,7 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
       <span className={'wb-quota' + (failed ? ' is-stale' : '')}>
         <span className="wb-quota-label">
           {t('wb.quotaLabel')}
-          <AgentIcon program={codex ? 'codex' : 'claude'} size={12} bare />
+          <AgentIcon program={codex ? 'codex' : 'agent' in of && of.agent === 'agy' ? 'antigravity' : 'claude'} size={12} bare />
         </span>
         {wins.map(([name, used, end]) => (
           <span key={name} className={'wb-quota-win' + quotaTone(used)}>
@@ -4752,7 +4795,8 @@ function resetClock(sec: number) {
 }
 
 // The two windows' use, bars at 80% and 95% coloured; then what is said of it.
-function QuotaView({ shown, plan, children }: { shown?: { plan?: string; five_hour?: ConvoQuotaWindow; weekly?: ConvoQuotaWindow }; plan?: string; children?: ReactNode }) {
+// For agy (groups), each model family shows its remaining quota percentage and reset time.
+function QuotaView({ shown, plan, children }: { shown?: { plan?: string; five_hour?: ConvoQuotaWindow; weekly?: ConvoQuotaWindow; groups?: QuotaGroup[] }; plan?: string; children?: ReactNode }) {
   const clock = resetClock
   const now = Date.now() / 1000
   const tier = quotaPlanLabel(plan ?? shown?.plan)
@@ -4766,27 +4810,60 @@ function QuotaView({ shown, plan, children }: { shown?: { plan?: string; five_ho
           </span>
         )}
       </h3>
-      {shown &&
-        (
-          [
-            ['quota.fiveHour', shown.five_hour],
-            ['quota.weekly', shown.weekly],
-          ] as const
-        ).map(([name, w]) =>
-          !w ? null : (
-            <div key={name} className="convo-runs-win">
-              <div className="convo-runs-row">
-                <span>{t(name)}</span>
-                <span>{w.resets_at <= now ? t('quota.reset') : t('quota.used', { n: Math.round(w.used), at: clock(w.resets_at) })}</span>
+      {shown?.groups?.length
+        ? shown.groups.map((g) => (
+            <div key={g.name} className="convo-quota-group">
+              <div className="convo-quota-ghead">
+                <ModelGlyph model={g.name} size={12} />
+                <span>{g.name}</span>
               </div>
-              {w.resets_at > now && (
-                <div className={'convo-runs-bar' + quotaTone(w.used)}>
-                  <i style={{ width: Math.min(100, w.used) + '%' }} />
-                </div>
-              )}
+              {(
+                [
+                  ['quota.fiveHour', g.five_hour],
+                  ['quota.weekly', g.weekly],
+                ] as const
+              ).map(([name, w]) => {
+                if (!w) return null
+                const left = Math.max(0, Math.min(100, Math.round(100 - w.used)))
+                const full = left >= 100
+                const expired = !full && w.resets_at > 0 && w.resets_at <= now
+                return (
+                  <div key={name} className="convo-runs-win">
+                    <div className="convo-runs-row">
+                      <span>{t(name)}</span>
+                      <span>{full ? t('quota.full') : expired ? t('quota.reset') : t('quota.left', { n: left, at: clock(w.resets_at) })}</span>
+                    </div>
+                    {!expired && (
+                      <div className={'convo-runs-bar' + (left <= 5 ? ' is-danger' : left <= 20 ? ' is-warn' : '')}>
+                        <i style={{ width: left + '%' }} />
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
             </div>
-          ),
-        )}
+          ))
+        : shown &&
+          (
+            [
+              ['quota.fiveHour', shown.five_hour],
+              ['quota.weekly', shown.weekly],
+            ] as const
+          ).map(([name, w]) =>
+            !w ? null : (
+              <div key={name} className="convo-runs-win">
+                <div className="convo-runs-row">
+                  <span>{t(name)}</span>
+                  <span>{w.resets_at <= now ? t('quota.reset') : t('quota.used', { n: Math.round(w.used), at: clock(w.resets_at) })}</span>
+                </div>
+                {w.resets_at > now && (
+                  <div className={'convo-runs-bar' + quotaTone(w.used)}>
+                    <i style={{ width: Math.min(100, w.used) + '%' }} />
+                  </div>
+                )}
+              </div>
+            ),
+          )}
       {children}
     </section>
   )

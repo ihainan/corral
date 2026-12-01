@@ -18,6 +18,8 @@ const {
   subscriptionCreditsState,
   refreshCooldownRemaining,
   formatCooldownShort,
+  formatRefreshWaitButton,
+  subscriptionRefreshCooldownMinutes,
   formatResetCountdown,
   subscriptionWindowState,
   providerDisplayName,
@@ -43,6 +45,19 @@ assert.equal(formatCooldownShort(125, 'zh-CN'), '2 分 5 秒')
 assert.equal(formatCooldownShort(125, 'en'), '2m 5s')
 assert.equal(formatCooldownShort(300, 'en'), '5m')
 
+// Refresh wait button copy ("how long until next refresh") and provider cooldown cadence.
+assert.equal(formatRefreshWaitButton(0, 'zh-CN'), '')
+assert.equal(formatRefreshWaitButton(-10, 'en'), '')
+assert.equal(formatRefreshWaitButton(45, 'zh-CN'), '45 秒后可刷新')
+assert.equal(formatRefreshWaitButton(45, 'en'), 'Wait 45s')
+assert.equal(formatRefreshWaitButton(900, 'zh-CN'), '15 分钟后可刷新')
+assert.equal(formatRefreshWaitButton(900, 'en'), 'Wait 15m')
+assert.equal(formatRefreshWaitButton(865, 'zh-CN'), '14 分 25 秒后可刷新')
+assert.equal(formatRefreshWaitButton(865, 'en'), 'Wait 14m 25s')
+assert.equal(subscriptionRefreshCooldownMinutes('agy'), 15)
+assert.equal(subscriptionRefreshCooldownMinutes('claude'), 5)
+assert.equal(subscriptionRefreshCooldownMinutes('opencode'), 5)
+
 // Reset countdown formatting.
 assert.equal(formatResetCountdown(now + 37 * 3600, now, 'en'), '1d 13h')
 assert.equal(formatResetCountdown(now + 37 * 3600, now, 'zh-CN'), '1 天 13 小时')
@@ -55,11 +70,13 @@ assert.deepEqual(subscriptionWindowState({ used: 97, resets_at: now + 3600 }, no
 assert.deepEqual(subscriptionWindowState({ used: 97, resets_at: now + 3600 }, now, true), { usedPct: 97, expired: false, tone: 'stale' })
 assert.deepEqual(subscriptionWindowState({ used: 90, resets_at: now - 10 }, now, false), { usedPct: 90, expired: true, tone: 'stale' })
 
-// Provider display & icons (Antigravity quota is no longer collected).
+// Provider display & icons.
 assert.equal(providerDisplayName('claude'), 'Claude Code')
 assert.equal(providerDisplayName('codex'), 'Codex')
+assert.equal(providerDisplayName('agy'), 'Antigravity')
 assert.equal(providerDisplayName('devin'), 'Devin')
 assert.equal(providerDisplayName('opencode'), 'OpenCode')
+assert.equal(providerIconProgram('agy'), 'antigravity')
 assert.equal(providerIconProgram('devin'), 'devin')
 assert.equal(providerIconProgram('opencode'), 'opencode')
 
