@@ -1,0 +1,136 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import ts from 'typescript'
+
+function loadTs(relPath, extraImports = {}) {
+  let src = readFileSync(fileURLToPath(new URL(relPath, import.meta.url)), 'utf8')
+  for (const [spec, url] of Object.entries(extraImports)) {
+    src = src.replaceAll(`'${spec}'`, `'${url}'`).replaceAll(`"${spec}"`, `"${url}"`)
+  }
+  const { outputText } = ts.transpileModule(src, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  })
+  return `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
+}
+
+// Stub localStorage / window for i18n.ts in Node.
+globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
+Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' }, configurable: true, writable: true })
+globalThis.document = { documentElement: { lang: 'zh-CN' } }
+
+const i18nUrl = loadTs('../src/i18n.ts')
+const i18n = await import(i18nUrl)
+const pageTextUrl = loadTs('../src/pages/pageText.ts', { '../i18n': i18nUrl })
+const pageText = await import(pageTextUrl)
+
+// 1. Deleted-user audit label never conflates with live/recreated users.
+{
+  i18n.setLang('zh-CN')
+  assert.equal(pageText.auditUserLabel({ username: 'bob', user_deleted: false }), 'bob')
+  assert.equal(pageText.auditUserLabel({ username: 'bob', user_deleted: true }), '已删除的用户（bob）')
+  assert.equal(pageText.auditUserLabel({ username: '', user_deleted: false }), '—')
+
+  i18n.setLang('en')
+  assert.equal(pageText.auditUserLabel({ username: 'bob', user_deleted: false }), 'bob')
+  assert.equal(pageText.auditUserLabel({ username: 'bob', user_deleted: true }), 'Deleted user (bob)')
+}
+
+// 2. Login methods text (password, SSO, both).
+{
+  i18n.setLang('zh-CN')
+  assert.equal(pageText.userAuthMethodsText({ has_password: true, sso: [] }), '密码')
+  assert.equal(pageText.userAuthMethodsText({ has_password: false, sso: [{}] }), '单点登录')
+  assert.equal(pageText.userAuthMethodsText({ has_password: true, sso: [{}] }), '密码、单点登录')
+
+  i18n.setLang('en')
+  assert.equal(pageText.userAuthMethodsText({ has_password: true, sso: [] }), 'Password')
+  assert.equal(pageText.userAuthMethodsText({ has_password: false, sso: [{}] }), 'Single sign-on')
+  assert.equal(pageText.userAuthMethodsText({ has_password: true, sso: [{}] }), 'Password, Single sign-on')
+}
+
+// 3. Policy timeout duration formatting.
+{
+  i18n.setLang('zh-CN')
+  assert.equal(pageText.formatPolicyDuration(7 * 86400), '7 天')
+  assert.equal(pageText.formatPolicyDuration(30 * 86400), '30 天')
+  assert.equal(pageText.formatPolicyDuration(86400 + 3 * 3600), '1 天 3 小时')
+  assert.equal(pageText.formatPolicyDuration(12 * 3600), '12 小时')
+  assert.equal(pageText.formatPolicyDuration(30 * 60), '30 分钟')
+  assert.equal(pageText.formatPolicyDuration(45), '45 秒')
+
+  i18n.setLang('en')
+  assert.equal(pageText.formatPolicyDuration(7 * 86400), '7 d')
+  assert.equal(pageText.formatPolicyDuration(30 * 86400), '30 d')
+  assert.equal(pageText.formatPolicyDuration(12 * 3600), '12 h')
+}
+
+// 4. Both zh-CN and en translations exist for all admin phase 2 keys.
+{
+  const requiredKeys = [
+    'error.mfa_required',
+    'error.admin_totp_required',
+    'error.saved_password_forbidden',
+    'error.cannot_delete_self',
+    'error.user_not_disabled',
+    'audit.deletedUser',
+    'auditAction.admin.user.delete',
+    'auditAction.admin.security_policy',
+    'admin.detail.title',
+    'admin.detail.status',
+    'admin.detail.loginMethods',
+    'admin.detail.twoStep',
+    'admin.detail.lastLogin',
+    'admin.detail.lastLoginIP',
+    'admin.detail.hosts',
+    'admin.detail.onlineSessions',
+    'admin.detail.recentAudit',
+    'admin.detail.viewAllAudit',
+    'admin.delete',
+    'admin.deleteTitle',
+    'admin.deleteTypeLabel',
+    'admin.deleteConfirm',
+    'admin.security.title',
+    'admin.security.requireTotp',
+    'admin.security.requireTotpDesc',
+    'admin.security.requireTotpUnsetCount',
+    'admin.security.requireTotpSelfNeed',
+    'admin.security.forbidPw',
+    'admin.security.forbidPwConfirmTitle',
+    'admin.security.forbidPwJumpTitle',
+    'admin.security.timeoutsTitle',
+    'admin.security.envReadonly',
+    'totp.requiredTitle',
+    'totp.requiredIntro',
+    'totp.requiredByAdmin',
+    'totp.continueApp',
+    'host.savedPasswordForbiddenHint',
+  ]
+  i18n.setLang('zh-CN')
+  for (const k of requiredKeys) {
+    assert.ok(i18n.hasKey(k), `missing zh-CN key ${k}`)
+  }
+  assert.equal(pageText.auditAction('admin.user.delete'), '删除用户')
+  assert.equal(pageText.auditAction('admin.security_policy'), '修改安全策略')
+
+  i18n.setLang('en')
+  for (const k of requiredKeys) {
+    assert.ok(i18n.hasKey(k), `missing en key ${k}`)
+  }
+  assert.equal(pageText.auditAction('admin.user.delete'), 'Delete user')
+  assert.equal(pageText.auditAction('admin.security_policy'), 'Update security policy')
+}
+
+// 5. Responsive CSS & touch target checks across phone (390), tablet (820/1180), desktop (1440).
+{
+  const css = readFileSync(fileURLToPath(new URL('../src/styles/app.css', import.meta.url)), 'utf8')
+  assert.ok(css.includes('.desk-aside.admin-user-aside { width: 380px; max-width: 44%; }'), 'aside caps width to avoid horizontal overflow')
+  assert.ok(css.includes('.admin-security-item { flex-direction: column; align-items: stretch; gap: 12px; }'), 'security policy stacks vertically on phone')
+  assert.ok(css.includes('.admin-security-seg > button { flex: 1 1 0; min-height: 44px; min-width: 44px; }'), 'security policy toggles >= 44px on phone')
+  assert.ok(css.includes('.admin-delete-dialog .dialog-actions > .btn'), 'delete dialog buttons >= 44px on coarse')
+  assert.ok(css.includes('.admin-detail-page { min-width: 0; max-width: 100%; }'), 'user detail page prevents horizontal overflow')
+  assert.ok(css.includes('.qr { width: 184px; height: 184px;'), 'QR code fits comfortably within 390px phone viewport')
+  assert.ok(css.includes('.totp-secret .link-btn') && css.includes('overflow-wrap: anywhere'), 'manual TOTP secret wraps without overflow')
+}
+
+console.log('admin phase 2: all tests passed')

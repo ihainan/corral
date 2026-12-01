@@ -425,7 +425,9 @@ func (s *Server) registerRoutes() {
 
 	// Admin
 	s.handle("GET /api/admin/users", AdminOnly, s.apiAdminListUsers)
+	s.handle("GET /api/admin/users/{id}", AdminOnly, s.apiAdminGetUser)
 	s.handle("PUT /api/admin/users/{id}", AdminOnly, s.apiAdminUpdateUser)
+	s.handle("DELETE /api/admin/users/{id}", AdminOnly, s.apiAdminDeleteUser)
 	s.handle("POST /api/admin/users/{id}/password", AdminOnly, s.apiAdminResetPassword)
 	s.handle("POST /api/admin/users/{id}/totp/reset", AdminOnly, s.apiAdminResetTOTP)
 	s.handle("POST /api/admin/users/{id}/logout", AdminOnly, s.apiAdminLogoutUser)
@@ -441,6 +443,8 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /api/admin/perf", AdminOnly, s.apiAdminPerf)
 	s.handle("GET /api/admin/corrald", AdminOnly, s.apiAdminGetCorrald)
 	s.handle("PUT /api/admin/corrald", AdminOnly, s.apiAdminPutCorrald)
+	s.handle("GET /api/admin/security-policy", AdminOnly, s.apiAdminGetSecurityPolicy)
+	s.handle("PUT /api/admin/security-policy", AdminOnly, s.apiAdminPutSecurityPolicy)
 
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
 	s.mux.Handle("/api/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -501,6 +505,13 @@ func (s *Server) guardRequest(access Access, h http.HandlerFunc) http.Handler {
 			writeError(w, http.StatusForbidden, "password_change_required", "choose your own password first")
 			return
 		}
+		// Security policy requires two-step sign-in for password logins: only
+		// setting up TOTP, checking /api/me and signing out are allowed until
+		// two-step sign-in is enabled. SSO logins are exempt.
+		if err == nil && access != Public && !u.TOTP && !mfaSetupAllowed[r.Pattern] && s.mfaRequiredFor(r.Context(), u, hash) {
+			writeError(w, http.StatusForbidden, "mfa_required", "two-step sign-in is required by your administrator")
+			return
+		}
 		switch access {
 		case SignedIn:
 			if err != nil {
@@ -526,6 +537,35 @@ var mustChangeAllowed = map[string]bool{
 	"GET /api/me":           true,
 	"POST /api/me/password": true,
 	"POST /api/logout":      true,
+}
+
+// The routes a password-signed-in account without TOTP may use while the
+// require_totp security policy is active.
+var mfaSetupAllowed = map[string]bool{
+	"GET /api/me":              true,
+	"POST /api/logout":         true,
+	"GET /api/me/totp":         true,
+	"POST /api/me/totp/begin":  true,
+	"POST /api/me/totp/enable": true,
+}
+
+// mfaRequiredFor reports whether the given signed-in user and login session
+// must set up two-step sign-in before accessing regular endpoints.
+// SSO sessions (recorded in oidc_logins) are exempt.
+func (s *Server) mfaRequiredFor(ctx context.Context, u *store.User, sessionHash string) bool {
+	if u == nil || u.TOTP {
+		return false
+	}
+	pol, err := s.store.SecurityPolicy(ctx)
+	if err != nil || !pol.RequireTOTP {
+		return false
+	}
+	if sessionHash != "" {
+		if _, _, _, isSSO, err := s.store.OIDCLoginOf(ctx, sessionHash); err == nil && isSSO {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) bodyLimit(r *http.Request) int64 {

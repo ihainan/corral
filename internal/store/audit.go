@@ -2,19 +2,22 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"strings"
 )
 
 type AuditEntry struct {
-	ID       int64           `json:"id"`
-	TS       int64           `json:"ts"`
-	UserID   *int64          `json:"user_id"`
-	Username string          `json:"username"`
-	Action   string          `json:"action"`
-	Target   string          `json:"target"`
-	IP       string          `json:"ip"`
-	Detail   json.RawMessage `json:"detail"`
+	ID          int64           `json:"id"`
+	TS          int64           `json:"ts"`
+	UserID      *int64          `json:"user_id"`
+	Username    string          `json:"username"`
+	UserDeleted bool            `json:"user_deleted,omitempty"`
+	Action      string          `json:"action"`
+	Target      string          `json:"target"`
+	IP          string          `json:"ip"`
+	Detail      json.RawMessage `json:"detail"`
 }
 
 // Audit appends one entry. Detail must never contain secrets; callers pass
@@ -40,6 +43,11 @@ type AuditQuery struct {
 	// failed (or were locked): no one's yet, with no id — the name tried is
 	// their target (review cd07bb9).
 	SignInAs string
+	// SignInSince: when set with SignInAs, only include anonymous login.*
+	// failures at or after this unix timestamp (prevents attributing a
+	// previously deleted account's failed logins to a newly created account
+	// that reused the same username).
+	SignInSince int64
 	// Heads: actions whose first part ("login" of "login.failed") is one of
 	// these; NotHeads: none of these (what no kind takes in).
 	Heads, NotHeads []string
@@ -49,7 +57,7 @@ type AuditQuery struct {
 }
 
 // (An action's first part: the whole of one with no dot.)
-const auditHead = `substr(action, 1, instr(action || '.', '.') - 1)`
+const auditHead = `substr(a.action, 1, instr(a.action || '.', '.') - 1)`
 
 func placeholders(n int) string {
 	return strings.TrimSuffix(strings.Repeat("?, ", n), ", ")
@@ -63,10 +71,18 @@ func buildAuditWhere(q AuditQuery) (string, []any) {
 			// (As sign-in finds the name: its spaces round it trimmed, its case not minded.)
 			// (The name as sign-in looked it up, kept with the entry ("as");
 			// older entries: their target trimmed of plain spaces, any case.)
-			sqlq += ` AND (user_id = ? OR (user_id IS NULL AND action LIKE 'login.%' AND (CASE WHEN json_valid(detail) THEN json_extract(detail, '$.as') END = lower(?) OR trim(target, ' ' || char(9) || char(10) || char(13)) = ? COLLATE NOCASE)))`
-			args = append(args, *q.UserID, q.SignInAs, q.SignInAs)
+			sinceCond := ""
+			if q.SignInSince > 0 {
+				sinceCond = ` AND a.ts >= ?`
+			}
+			sqlq += ` AND (a.user_id = ? OR (a.user_id IS NULL AND a.action LIKE 'login.%'` + sinceCond + ` AND (CASE WHEN json_valid(a.detail) THEN json_extract(a.detail, '$.as') END = lower(?) OR trim(a.target, ' ' || char(9) || char(10) || char(13)) = ? COLLATE NOCASE)))`
+			args = append(args, *q.UserID)
+			if q.SignInSince > 0 {
+				args = append(args, q.SignInSince)
+			}
+			args = append(args, q.SignInAs, q.SignInAs)
 		} else {
-			sqlq += ` AND user_id = ?`
+			sqlq += ` AND a.user_id = ?`
 			args = append(args, *q.UserID)
 		}
 	}
@@ -83,15 +99,15 @@ func buildAuditWhere(q AuditQuery) (string, []any) {
 		}
 	}
 	if q.From > 0 {
-		sqlq += ` AND ts >= ?`
+		sqlq += ` AND a.ts >= ?`
 		args = append(args, q.From)
 	}
 	if q.To > 0 {
-		sqlq += ` AND ts < ?`
+		sqlq += ` AND a.ts < ?`
 		args = append(args, q.To)
 	}
 	if q.BeforeID > 0 {
-		sqlq += ` AND id < ?`
+		sqlq += ` AND a.id < ?`
 		args = append(args, q.BeforeID)
 	}
 	return sqlq, args
@@ -102,7 +118,9 @@ func (s *Store) ListAudit(ctx context.Context, q AuditQuery) ([]*AuditEntry, err
 		q.Limit = 100
 	}
 	where, args := buildAuditWhere(q)
-	sqlq := `SELECT id, ts, user_id, username, action, target, ip, detail FROM audit_log` + where + ` ORDER BY id DESC LIMIT ?`
+	sqlq := `SELECT a.id, a.ts, a.user_id, a.username, (a.user_id IS NOT NULL AND u.id IS NULL), a.action, a.target, a.ip, a.detail
+		 FROM audit_log a
+		 LEFT JOIN users u ON u.id = a.user_id` + where + ` ORDER BY a.id DESC LIMIT ?`
 	args = append(args, q.Limit)
 	rows, err := s.db.QueryContext(ctx, sqlq, args...)
 	if err != nil {
@@ -113,9 +131,11 @@ func (s *Store) ListAudit(ctx context.Context, q AuditQuery) ([]*AuditEntry, err
 	for rows.Next() {
 		e := &AuditEntry{}
 		var detail string
-		if err := rows.Scan(&e.ID, &e.TS, &e.UserID, &e.Username, &e.Action, &e.Target, &e.IP, &detail); err != nil {
+		var deleted int
+		if err := rows.Scan(&e.ID, &e.TS, &e.UserID, &e.Username, &deleted, &e.Action, &e.Target, &e.IP, &detail); err != nil {
 			return nil, err
 		}
+		e.UserDeleted = deleted != 0
 		if detail == "" {
 			detail = "{}"
 		}
@@ -184,7 +204,9 @@ func (s *Store) VisitAuditBatches(ctx context.Context, q AuditQuery, limit int, 
 
 func (s *Store) listAuditBatch(ctx context.Context, q AuditQuery, limit int) ([]*AuditEntry, error) {
 	where, args := buildAuditWhere(q)
-	sqlq := `SELECT id, ts, user_id, username, action, target, ip, detail FROM audit_log` + where + ` ORDER BY id DESC LIMIT ?`
+	sqlq := `SELECT a.id, a.ts, a.user_id, a.username, (a.user_id IS NOT NULL AND u.id IS NULL), a.action, a.target, a.ip, a.detail
+		 FROM audit_log a
+		 LEFT JOIN users u ON u.id = a.user_id` + where + ` ORDER BY a.id DESC LIMIT ?`
 	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, sqlq, args...)
 	if err != nil {
@@ -195,9 +217,11 @@ func (s *Store) listAuditBatch(ctx context.Context, q AuditQuery, limit int) ([]
 	for rows.Next() {
 		e := &AuditEntry{}
 		var detail string
-		if err := rows.Scan(&e.ID, &e.TS, &e.UserID, &e.Username, &e.Action, &e.Target, &e.IP, &detail); err != nil {
+		var deleted int
+		if err := rows.Scan(&e.ID, &e.TS, &e.UserID, &e.Username, &deleted, &e.Action, &e.Target, &e.IP, &detail); err != nil {
 			return nil, err
 		}
+		e.UserDeleted = deleted != 0
 		if detail == "" {
 			detail = "{}"
 		}
@@ -205,4 +229,34 @@ func (s *Store) listAuditBatch(ctx context.Context, q AuditQuery, limit int) ([]
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// LastLoginOf returns the timestamp and source IP of a user's most recent
+// successful sign-in, preferring the append-only audit log (login.success /
+// auth.sso.login) and falling back to login_sessions (for accounts created via
+// setup or invite redemption before a separate sign-in).
+func (s *Store) LastLoginOf(ctx context.Context, userID int64) (int64, string, error) {
+	var ts int64
+	var ip string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT ts, ip FROM audit_log
+		 WHERE user_id = ? AND action IN ('login.success', 'auth.sso.login')
+		 ORDER BY ts DESC, id DESC LIMIT 1`, userID).Scan(&ts, &ip)
+	if err == nil {
+		return ts, ip, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return 0, "", err
+	}
+	err = s.db.QueryRowContext(ctx,
+		`SELECT created_at, ip FROM login_sessions
+		 WHERE user_id = ?
+		 ORDER BY created_at DESC LIMIT 1`, userID).Scan(&ts, &ip)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, "", nil
+	}
+	if err != nil {
+		return 0, "", err
+	}
+	return ts, ip, nil
 }

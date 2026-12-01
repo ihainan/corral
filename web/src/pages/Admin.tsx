@@ -1,16 +1,20 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
-import { ChevronRight, Download, KeyRound, KeySquare, LogOut, MoreHorizontal, RotateCw, ScrollText, Search, Send, Shield, Smartphone, Unlink, UserCheck, UserPlus, UserX, X } from 'lucide-react'
-import { api, ApiError, authGen, errorText, unauthorized, type AdminInvite, type AdminSession, type AdminUser, type AuditEntry } from '../api'
+import { ChevronRight, Download, KeyRound, KeySquare, LogOut, MoreHorizontal, RotateCw, ScrollText, Search, Send, Shield, Smartphone, Trash2, Unlink, UserCheck, UserPlus, UserX, X } from 'lucide-react'
+import { api, ApiError, authGen, errorText, unauthorized, type AdminInvite, type AdminSession, type AdminUser, type AdminUserDetail, type AuditEntry } from '../api'
 import { getAdminCorraldPolicy, setAdminCorraldPolicy, type CorraldAdminPolicy } from '../corraldApi'
 import { t } from '../i18n'
 import { PhoneBack, useSession } from '../app'
 import { resetPrefsSession } from '../prefs'
 import { navigate } from '../router'
 import { saveFile } from '../saveFile'
-import { auditAction, auditDetail, auditExportFilename, auditTarget, byDay, clockText, dateRangeBounds, INVITES_PAGE_SIZE, sessionHosts, sessionModeKey, shortDateTime, sliceInvites, whenText } from './pageText'
+import { auditAction, auditDetail, auditExportFilename, auditTarget, auditUserLabel, byDay, clockText, dateRangeBounds, INVITES_PAGE_SIZE, sessionHosts, sessionModeKey, shortDateTime, sliceInvites, whenText } from './pageText'
 import { Confirm, CopyButton, Dialog, EmptyState, Field, LoadError, Menu, useToast } from '../components/ui'
 import { deskRowKey, useDeskPages } from '../workbench'
 import { Avatar } from '../components/Avatar'
+import { AppLink } from '../components/AppLink'
+import { AdminUserDetailPage, DeleteUserDialog, SecurityPolicyPanel, UserDetailAside } from './AdminPhase2'
+
+export { AdminUserDetailPage }
 
 type UserFilter = 'all' | 'admin' | 'disabled' | 'no2fa'
 const USER_FILTERS: UserFilter[] = ['all', 'admin', 'disabled', 'no2fa']
@@ -94,11 +98,14 @@ export function AdminUsersPage() {
   const [unusedInviteCount, setUnusedInviteCount] = useState<number | null>(null)
   const invitesGen = useRef(0)
   const [dialog, setDialog] = useState<React.ReactNode>(null)
+  const [detailRefreshKey, setDetailRefreshKey] = useState(0)
+  const bumpDetail = () => setDetailRefreshKey((n) => n + 1)
   const load = () =>
     api<AdminUser[]>('GET', '/api/admin/users')
       .then((u) => {
         setUsers(u)
         setFailed(false)
+        bumpDetail()
       })
       .catch(() => setFailed(true))
   const loadSessions = () =>
@@ -174,6 +181,21 @@ export function AdminUsersPage() {
     }
     load()
   }
+
+  const openDeleteUser = (u: AdminUser, initialDetail?: AdminUserDetail | null) =>
+    setDialog(
+      <DeleteUserDialog
+        user={u}
+        initialDetail={initialDetail}
+        onClose={() => setDialog(null)}
+        onDeleted={() => {
+          setSel((cur) => (cur === u.id ? null : cur))
+          load()
+          loadSessions()
+          void loadInvites()
+        }}
+      />,
+    )
 
   const userMenu = (u: AdminUser) => [
     // One's own role and account are not one's own to take
@@ -306,6 +328,14 @@ export function AdminUsersPage() {
               />,
             ),
         },
+    u.disabled && u.id !== me?.id
+      ? {
+          label: t('admin.delete'),
+          icon: <Trash2 size={16} />,
+          danger: true,
+          onSelect: () => openDeleteUser(u),
+        }
+      : null,
   ]
   const create = () => setDialog(<CreateUserDialog onClose={() => setDialog(null)} onCreated={load} />)
   const invite = () => setDialog(<InviteDialog onClose={() => setDialog(null)} onCreated={() => void loadInvites()} />)
@@ -502,54 +532,14 @@ export function AdminUsersPage() {
           </table>
           </div>
           {chosen && (
-            <aside className="desk-aside" aria-label={chosen.display_name || chosen.username}>
-              <div className="desk-aside-head">
-                <h2>{chosen.display_name || chosen.username}</h2>
-                <button type="button" className="icon-btn" onClick={closeAside} aria-label={t('common.close')} title={t('common.close')}>
-                  <X size={16} />
-                </button>
-              </div>
-              <div className="desk-aside-who">
-                <Avatar id={chosen.id} at={chosen.avatar_at} name={chosen.display_name || chosen.username} className="desk-avatar is-large" />
-                <div className="desk-aside-who-t">
-                  <span className="desk-mono">{chosen.username}</span>
-                  <span className="desk-dim">
-                    {chosen.role === 'admin' ? t('admin.roleAdmin') : t('admin.roleMember')}
-                    {chosen.disabled && <> · <span className="state-danger">{t('admin.disabled')}</span></>}
-                  </span>
-                </div>
-              </div>
-              <dl className="desk-aside-list">
-                <div>
-                  <dt>{t('admin.aside.signIn')}</dt>
-                  <dd>{[chosen.has_password ? t('admin.state.password') : '', ...waysOf(chosen)].filter(Boolean).join(' · ')}</dd>
-                </div>
-                {!!chosen.sso?.length && (
-                  <div>
-                    <dt>{t('admin.aside.sso')}</dt>
-                    <dd>
-                      <ul className="desk-aside-links">
-                        {chosen.sso.map((x) => (
-                          <li key={x.subject}>{[x.name, x.email || x.username_hint].filter(Boolean).join(' · ') || x.subject}</li>
-                        ))}
-                      </ul>
-                    </dd>
-                  </div>
-                )}
-                <div>
-                  <dt>{t('admin.col.sessions')}</dt>
-                  <dd>{chosen.open_sessions || t('admin.aside.none')}</dd>
-                </div>
-                <div>
-                  <dt>{t('admin.col.active')}</dt>
-                  <dd>{chosen.last_seen_at ? new Date(chosen.last_seen_at * 1000).toLocaleString() : t('admin.aside.notSeen')}</dd>
-                </div>
-                <div>
-                  <dt>{t('admin.col.created')}</dt>
-                  <dd>{new Date(chosen.created_at * 1000).toLocaleString()}</dd>
-                </div>
-              </dl>
-            </aside>
+            <UserDetailAside
+              user={chosen}
+              onClose={closeAside}
+              onEndSession={confirmEndSession}
+              canDelete={chosen.disabled && chosen.id !== me?.id}
+              onDelete={(d) => openDeleteUser(chosen, d)}
+              refreshKey={detailRefreshKey}
+            />
           )}
           </div>
         )}
@@ -573,6 +563,7 @@ export function AdminUsersPage() {
           onCreate={invite}
           onRevoke={confirmRevokeInvite}
         />
+        <SecurityPolicyPanel desk onDialog={setDialog} />
         {dialog}
       </main>
     )
@@ -622,7 +613,7 @@ export function AdminUsersPage() {
         <ul className="rows">
           {shownUsers.map((u) => (
             <li className="row" key={u.id}>
-              <div className="row-main has-avatar">
+              <AppLink className="row-main has-avatar admin-user-row-link" href={`/admin/users/${u.id}`}>
                 <Avatar id={u.id} at={u.avatar_at} name={u.display_name || u.username} className="desk-avatar row-avatar" />
                 <span className="row-title">
                   {u.display_name || u.username}
@@ -647,7 +638,7 @@ export function AdminUsersPage() {
                   parts.push(t('admin.createdAt', { when: whenText(u.created_at) }))
                   return <span className="row-sub">{parts.flatMap((x, i) => (i ? [' · ', x] : [x]))}</span>
                 })()}
-              </div>
+              </AppLink>
               <div className="row-actions">
                 <Menu
                   label={u.display_name || u.username}
@@ -682,6 +673,7 @@ export function AdminUsersPage() {
         onCreate={invite}
         onRevoke={confirmRevokeInvite}
       />
+      <SecurityPolicyPanel onDialog={setDialog} />
       {dialog}
     </main>
   )
@@ -1230,7 +1222,10 @@ export function AdminAuditPage() {
   // Narrowed (pages-1105 3.2) by who did it, the kind of action, and the date
   // range; the gateway narrows the whole log. A new choice starts the list
   // again: what an older one was still reading is dropped when it comes.
-  const [filter, setFilter] = useState<AuditFilter>(EMPTY_AUDIT_FILTER)
+  const [filter, setFilter] = useState<AuditFilter>(() => {
+    const rawUser = Number(new URLSearchParams(location.search).get('user') || '0')
+    return { ...EMPTY_AUDIT_FILTER, user: Number.isInteger(rawUser) && rawUser > 0 ? rawUser : 0 }
+  })
   const [users, setUsers] = useState<AdminUser[]>([])
   useEffect(() => {
     api<AdminUser[]>('GET', '/api/admin/users').then(setUsers, () => {})
@@ -1367,7 +1362,7 @@ export function AdminAuditPage() {
       const target = auditTarget(e.target, hosts)
       return [
         [t('audit.time'), new Date(e.ts * 1000).toLocaleString()],
-        [t('audit.user'), e.username || '—'],
+        [t('audit.user'), auditUserLabel(e)],
         [t('audit.action'), auditAction(e.action) + (auditAction(e.action) !== e.action ? `（${e.action}）` : '')],
         [t('audit.target'), [target, target !== e.target ? e.target : ''].filter(Boolean).join('\n') || '—'],
         [t('audit.detail'), auditDetail(e.detail, true).join('\n') || '—'],
@@ -1439,7 +1434,7 @@ export function AdminAuditPage() {
                       return (
                         <tr key={e.id} data-entry={e.id} className={on ? 'is-sel' : undefined} aria-selected={on} tabIndex={on || (at < 0 && e.id === flat[0].id) ? 0 : -1} onClick={() => setSel(e.id)} onFocus={() => setSel(e.id)}>
                           <td className="tnum desk-dim" title={new Date(e.ts * 1000).toLocaleString()}>{clockText(e.ts)}</td>
-                          <td><span className="desk-ellipsis" title={e.username}>{e.username || '—'}</span></td>
+                          <td><span className="desk-ellipsis" title={auditUserLabel(e)}>{auditUserLabel(e)}</span></td>
                           <td><span className="desk-ellipsis" title={e.action}>{auditAction(e.action)}</span></td>
                           <td><span className="desk-ellipsis" title={e.target}>{target || '—'}</span></td>
                           <td className="desk-dim"><span className="desk-ellipsis" title={auditDetail(e.detail, true).join('\n') || undefined}>{detail.join(' · ')}</span></td>
@@ -1535,7 +1530,7 @@ export function AdminAuditPage() {
                 return (
                   <tr key={e.id}>
                     <td className="tnum" title={new Date(e.ts * 1000).toLocaleString()}>{clockText(e.ts)}</td>
-                    <td title={e.username}>{e.username || '—'}</td>
+                    <td title={auditUserLabel(e)}>{auditUserLabel(e)}</td>
                     <td title={e.action}>{auditAction(e.action)}</td>
                     <td title={[e.target, ...auditDetail(e.detail, true)].filter(Boolean).join('\n')}>
                       {target || '—'}
@@ -1563,7 +1558,7 @@ export function AdminAuditPage() {
                       <ChevronRight className="audit-chev" size={16} aria-hidden="true" />
                     </span>
                     <span className="hint">
-                      {e.username || '—'}
+                      {auditUserLabel(e)}
                       {target ? ' · ' + target : ''}
                     </span>
                   </summary>

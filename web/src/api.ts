@@ -7,6 +7,7 @@ export interface Me {
   role: 'admin' | 'member'
   totp?: boolean // two-step sign-in is on
   must_change_password?: boolean // an administrator set the password: choose one's own first
+  mfa_required?: boolean // security policy requires setting up two-step sign-in first
   has_password?: boolean // false: single sign-on is its only way in
   sso?: SSOIdentity[] // its bindings to single sign-on (GET /api/me)
   avatar_at?: number // when its picture was set (none: it has none — its initial is shown)
@@ -39,6 +40,8 @@ export interface Bootstrap {
   local_login?: 'all' | 'admins' | 'off' // who may sign in with a password
   herdr_install?: boolean // gateway bundles herdr binaries for one-click install
   herdr_version?: string // bundled herdr version (e.g. "0.9.5")
+  require_totp?: boolean // security policy: require two-step sign-in for password logins
+  forbid_saved_password?: boolean // security policy: forbid saving host passwords
 }
 
 export type CapState = 'installed' | 'missing' | 'unknown'
@@ -227,10 +230,74 @@ export interface AuditEntry {
   ts: number
   user_id: number | null
   username: string
+  user_deleted?: boolean
   action: string
   target: string
   ip: string
   detail: Record<string, unknown>
+}
+
+export interface AdminUserDetail {
+  id: number
+  username: string
+  display_name: string
+  role: 'admin' | 'member'
+  disabled: boolean
+  has_password: boolean
+  sso?: SSOIdentity[]
+  totp: boolean
+  created_at: number
+  last_login_at?: number
+  last_login_ip?: string
+  last_seen_at?: number
+  avatar_at?: number
+  host_count: number
+  recording_count: number
+  open_sessions: number
+  sessions: AdminSession[]
+  recent_audit: AuditEntry[]
+}
+
+export interface SavedPasswordUserImpact {
+  user_id: number
+  username: string
+  display_name: string
+  count: number
+}
+
+export interface SavedPasswordJumpHostImpact {
+  host_id: number
+  host_name: string
+  owner_id: number
+  owner_username: string
+  owner_display_name: string
+  dependent_count: number
+  dependent_names: string[]
+}
+
+export interface SavedPasswordImpact {
+  total_hosts: number
+  by_user: SavedPasswordUserImpact[]
+  jump_hosts: SavedPasswordJumpHostImpact[]
+}
+
+export interface ClearedPasswordsSummary {
+  hosts_cleared: number
+  credentials_deleted: number
+  jump_hosts?: SavedPasswordJumpHostImpact[]
+}
+
+export interface AdminSecurityPolicy {
+  require_totp: boolean
+  forbid_saved_password: boolean
+  updated_at?: number
+  users_without_totp: number
+  current_admin_can_require_totp: boolean
+  current_login_is_sso: boolean
+  login_idle_timeout_seconds: number
+  login_max_age_seconds: number
+  saved_password_impact?: SavedPasswordImpact
+  cleared?: ClearedPasswordsSummary
 }
 
 export class ApiError extends Error {
@@ -268,6 +335,10 @@ export class ApiError extends Error {
 let onUnauthorized: (() => void) | null = null
 export function setUnauthorizedHandler(fn: () => void) {
   onUnauthorized = fn
+}
+let onMFARequired: (() => void) | null = null
+export function setMFARequiredHandler(fn: () => void) {
+  onMFARequired = fn
 }
 
 // Counts sign-ins and sign-outs on this page. A 401 only signs the page out
@@ -313,6 +384,9 @@ function takeEarly(path: string): Early | undefined {
 }
 export function unauthorized(sentAt: number) {
   if (sentAt === authGeneration && onUnauthorized) onUnauthorized()
+}
+export function mfaRequired(sentAt: number) {
+  if (sentAt === authGeneration && onMFARequired) onMFARequired()
 }
 
 export interface ApiOptions {
@@ -365,6 +439,7 @@ export async function api<T>(method: string, path: string, body?: unknown, opts:
   }
   if (!res.ok) {
     if (res.status === 401 && path !== '/api/login') unauthorized(sentAt)
+    if (res.status === 403 && data?.error === 'mfa_required' && path !== '/api/me/totp/disable') mfaRequired(sentAt)
     throw new ApiError(res.status, data?.error ?? data?.code ?? 'internal', data?.message ?? '', data?.extra)
   }
   return data as T
@@ -396,6 +471,7 @@ export async function postFile<T = { path: string }>(url: string, file: Blob, on
       }
       if (xhr.status >= 200 && xhr.status < 300) return resolve(data)
       if (xhr.status === 401) unauthorized(sentAt)
+      if (xhr.status === 403 && data?.error === 'mfa_required') mfaRequired(sentAt)
       reject(new ApiError(xhr.status, data?.error ?? data?.code ?? 'internal', data?.message ?? '', data?.extra))
     }
     xhr.onerror = () => reject(new ApiError(0, 'network', t('error.network')))

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { CheckCircle2, ChevronLeft, ChevronRight, FileKey, KeyRound, PlugZap, TriangleAlert, Upload } from 'lucide-react'
 import { api, ApiError, errorText, type Host, type HostCapabilities, type KeyCred } from '../api'
+import { useSession } from '../app'
 import { hasKey, t } from '../i18n'
 import { navigate } from '../router'
 import { CopyButton, Dialog, DialogHead, Field, LoadError, useToast } from '../components/ui'
@@ -14,6 +15,8 @@ import { ImportDialog } from './Keys'
 type Auth = Host['auth']
 
 export function HostEditPage({ id }: { id?: number }) {
+  const { boot } = useSession()
+  const forbidSavedPassword = !!boot?.forbid_saved_password
   const toast = useToast()
   const editing = id !== undefined
   const [loaded, setLoaded] = useState(!editing)
@@ -21,7 +24,7 @@ export function HostEditPage({ id }: { id?: number }) {
   const [address, setAddress] = useState('')
   const [port, setPort] = useState('22')
   const [username, setUsername] = useState('')
-  const [auth, setAuth] = useState<Auth>('password')
+  const [auth, setAuth] = useState<Auth>(() => (forbidSavedPassword ? 'key' : 'password'))
   const [password, setPassword] = useState('')
   const [hadPassword, setHadPassword] = useState(false)
   const [credentialId, setCredentialId] = useState<number | null>(null)
@@ -383,11 +386,18 @@ export function HostEditPage({ id }: { id?: number }) {
           <span className="field-label" id="auth-label">{t('host.auth')}</span>
           <div className="seg" role="group" aria-labelledby="auth-label">
             {(['password', 'key', 'ask'] as Auth[]).map((a) => (
-              <button type="button" key={a} aria-pressed={auth === a} onClick={() => setAuth(a)}>
+              <button
+                type="button"
+                key={a}
+                aria-pressed={auth === a}
+                disabled={a === 'password' && forbidSavedPassword}
+                onClick={() => setAuth(a)}
+              >
                 {a === 'password' ? t('host.authPassword') : a === 'key' ? t('host.authKey') : t('host.authAsk')}
               </button>
             ))}
           </div>
+          {forbidSavedPassword && <p className="hint">{t('host.savedPasswordForbiddenHint')}</p>}
           {fe('auth') && (
             <p className="err" role="alert">
               {fe('auth')}

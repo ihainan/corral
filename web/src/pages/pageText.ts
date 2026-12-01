@@ -244,3 +244,35 @@ export function sliceInvites<T extends { status: string }>(
   const cap = Math.max(INVITES_PAGE_SIZE, visibleCount)
   return { items: list.slice(0, cap), hasMore: list.length > cap, unusedCount }
 }
+
+// Display name for an audit entry's actor: deleted users render with the
+// preserved original username so reused usernames never conflate old records.
+export function auditUserLabel(e: { username: string; user_deleted?: boolean }): string {
+  if (e.user_deleted) return t('audit.deletedUser', { name: e.username || '—' })
+  return e.username || '—'
+}
+
+// Human-readable login method summary for a user (password, SSO, or both).
+export function userAuthMethodsText(u: { has_password: boolean; sso?: unknown[] }): string {
+  const hasSSO = !!u.sso?.length
+  if (u.has_password && hasSSO) return t('admin.detail.methodBoth')
+  if (hasSSO) return t('admin.detail.methodSSO')
+  return t('admin.detail.methodPassword')
+}
+
+// Human-readable duration for read-only login timeout policy values.
+export function formatPolicyDuration(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds))
+  if (s >= 86400) {
+    const d = Math.floor(s / 86400)
+    const h = Math.floor((s % 86400) / 3600)
+    return h > 0 ? t('dur.dh', { d, h }) : t('dur.d', { d })
+  }
+  if (s >= 3600) {
+    const h = Math.floor(s / 3600)
+    const m = Math.floor((s % 3600) / 60)
+    return m > 0 ? t('dur.hm', { h, m }) : t('dur.h', { h })
+  }
+  if (s >= 60) return t('dur.m', { m: Math.floor(s / 60) })
+  return t('dur.s', { s })
+}

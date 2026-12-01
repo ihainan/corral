@@ -5,7 +5,7 @@ import { setPushEventsActive } from './terminal/pushEvents'
 import { forgetColours } from './terminal/Code'
 import { forgetCorraldCache } from './corraldApi'
 import { Bot, ChevronLeft, Film, KeyRound, LogOut, ScrollText, Server, Settings, SquareTerminal, Users } from 'lucide-react'
-import { api, ApiError, bumpAuthGen, setUnauthorizedHandler, type Bootstrap, type Me } from './api'
+import { api, ApiError, bumpAuthGen, setMFARequiredHandler, setUnauthorizedHandler, type Bootstrap, type Me } from './api'
 import { applyDefaultLanguage, t } from './i18n'
 import { installLeaveGuard, reloadPage } from './leaveGuard'
 import { freezePrefs, getPrefs, resetPrefsSession, sendPendingPrefs, syncPrefsFromServer } from './prefs'
@@ -23,7 +23,8 @@ import { HostEditPage } from './pages/HostEdit'
 import { KeysPage } from './pages/Keys'
 import { isDesktopSettings, OPEN_SETTINGS, openSettingsModal, SettingsDialog, SettingsPage, type SettingsCatId } from './pages/Settings'
 import { SubscriptionsPage } from './pages/Subscriptions'
-import { AdminUsersPage, AdminAuditPage } from './pages/Admin'
+import { AdminUsersPage, AdminUserDetailPage, AdminAuditPage } from './pages/Admin'
+import { RequireTwoStepPage } from './pages/TwoStep'
 import { preloadTerminal, RecordingPlayerPage, RecordingsPage, TerminalPage } from './pages/lazyPages'
 import { TERMINALS, TerminalTabs, useTabsMode } from './pages/TerminalTabs'
 import { draftsFor } from './terminal/drafts'
@@ -32,6 +33,7 @@ import { PaletteHost } from './palette'
 
 interface Session {
   boot: Bootstrap
+  patchBoot: (p: Partial<Bootstrap>) => void
   me: Me | null
   setMe: (m: Me | null) => void
   // patchMe: some fields of the signed-in account, over what is known of it now — an answer
@@ -85,6 +87,9 @@ export function App() {
     },
     [setMe],
   )
+  const patchBoot = useCallback((p: Partial<Bootstrap>) => {
+    setBoot((prev) => (prev ? { ...prev, ...p } : prev))
+  }, [])
   useEffect(() => {
     const onStorage = (e: StorageEvent) => e.key === AUTH_EVENT && reloadPage()
     window.addEventListener('storage', onStorage)
@@ -102,6 +107,9 @@ export function App() {
       setMe(null)
       if (!location.pathname.startsWith('/login')) navigate('/login?next=' + encodeURIComponent(location.pathname + location.search), true)
     })
+    setMFARequiredHandler(() => {
+      patchMe({ mfa_required: true })
+    })
     api<Bootstrap>('GET', '/api/bootstrap', undefined, { timeoutMs: 20000 })
       .then((b) => {
         applyDefaultLanguage(b.default_language)
@@ -117,8 +125,8 @@ export function App() {
           if (idle) idle(() => void preloadTerminal().catch(() => {}), { timeout: 3000 })
           else setTimeout(() => void preloadTerminal().catch(() => {}), 1500)
         }
-        bootUser.current = b.user ? `${b.user.id} ${!!b.user.must_change_password}` : ''
-        if (b.user && !b.user.must_change_password) syncPrefsFromServer(b.user.id)
+        bootUser.current = b.user ? `${b.user.id} ${!!b.user.must_change_password} ${!!b.user.mfa_required}` : ''
+        if (b.user && !b.user.must_change_password && !b.user.mfa_required) syncPrefsFromServer(b.user.id)
       })
       .catch(() => setError(true))
   }, [])
@@ -139,7 +147,7 @@ export function App() {
 
   // Per-tab /api/events/ws hint push channel: active only while signed in.
   useEffect(() => {
-    const on = !!(me && !me.must_change_password)
+    const on = !!(me && !me.must_change_password && !me.mfa_required)
     if (!on) {
       setPushEventsActive(false)
       return
@@ -147,14 +155,14 @@ export function App() {
     setPushEventsActive(false)
     setPushEventsActive(true)
     return () => setPushEventsActive(false)
-  }, [me?.id, me?.must_change_password])
+  }, [me?.id, me?.must_change_password, me?.mfa_required])
 
   // What the start-up answer says about the user (such as whether there are
   // recordings to see) is learnt again after signing in.
   useEffect(() => {
     if (!booted.current || !me) return
     // (The user the start-up answer came with: known already, once.)
-    const who = `${me.id} ${!!me.must_change_password}`
+    const who = `${me.id} ${!!me.must_change_password} ${!!me.mfa_required}`
     if (who === bootUser.current) return void (bootUser.current = '')
     bootUser.current = ''
     api<Bootstrap>('GET', '/api/bootstrap')
@@ -163,7 +171,7 @@ export function App() {
         window.dispatchEvent(new CustomEvent(VERSION_EVENT, { detail: b.version }))
       })
       .catch(() => {})
-  }, [me?.id, me?.must_change_password]) // (also once a required password change is done: it was not told before)
+  }, [me?.id, me?.must_change_password, me?.mfa_required]) // (also once a required password change or two-step setup is done)
 
   if (error) {
     return (
@@ -177,15 +185,17 @@ export function App() {
   }
   if (!boot) return <Booting />
 
+  const activeUserId = me && !me.must_change_password && !me.mfa_required ? me.id : undefined
+
   return (
-    <SessionCtx.Provider value={{ boot, me, setMe, patchMe }}>
+    <SessionCtx.Provider value={{ boot, patchBoot, me, setMe, patchMe }}>
       <ToastProvider>
-        <PushSync userId={me?.must_change_password ? undefined : me?.id} />
-        <CorraldUpdateNotices userId={me?.must_change_password ? undefined : me?.id} />
-        <InPageAlerts userId={me?.must_change_password ? undefined : me?.id} />
+        <PushSync userId={activeUserId} />
+        <CorraldUpdateNotices userId={activeUserId} />
+        <InPageAlerts userId={activeUserId} />
         <UpdateNotice loaded={loadedVersion.current} />
-        {me && !me.must_change_password && <SettingsModalHost />}
-        {me && !me.must_change_password && <PaletteHost />}
+        {activeUserId && <SettingsModalHost />}
+        {activeUserId && <PaletteHost />}
         {route(path, boot, me, tabs)}
       </ToastProvider>
     </SessionCtx.Provider>
@@ -263,6 +273,8 @@ function route(path: string, boot: Bootstrap, me: Me | null, tabs: boolean): Rea
   if (path === '/setup') return boot.setup_needed ? <SetupPage /> : <Redirect to="/login" />
   // A password an administrator set: the user's own first, wherever they were going.
   if (me?.must_change_password) return <NewPasswordPage />
+  // Security policy requires two-step sign-in on password logins before continuing.
+  if (me?.mfa_required) return <RequireTwoStepPage />
   let m = match('/invite/:token', path)
   if (m) return <InvitePage token={m.token} />
   if (path === '/login') return me ? <Redirect to={nextPath()} /> : <LoginPage />
@@ -284,6 +296,7 @@ function route(path: string, boot: Bootstrap, me: Me | null, tabs: boolean): Rea
   if (path === '/subscriptions') return <Shell active="settings"><SubscriptionsPage /></Shell>
   if (me.role === 'admin') {
     if (path === '/admin/users') return <Shell active="users"><AdminUsersPage /></Shell>
+    if ((m = match('/admin/users/:id', path))) return <Shell active="users"><AdminUserDetailPage id={Number(m.id)} /></Shell>
     if (path === '/admin/audit') return <Shell active="audit"><AdminAuditPage /></Shell>
   }
   return <Redirect to="/" />

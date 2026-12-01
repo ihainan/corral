@@ -42,6 +42,9 @@ type meView struct {
 	// The password was set by an administrator: nothing but changing it (and
 	// signing out) is allowed until then.
 	MustChangePassword bool `json:"must_change_password,omitempty"`
+	// Security policy requires two-step sign-in on this password login: only
+	// TOTP setup, /api/me and /api/logout are allowed until enabled.
+	MFARequired bool `json:"mfa_required,omitempty"`
 	// HasPassword: false for an account single sign-on is the only way into.
 	HasPassword bool `json:"has_password"`
 	// SSO: its bindings to single sign-on (where asked for: Settings).
@@ -52,6 +55,12 @@ type meView struct {
 
 func viewMe(u *store.User) *meView {
 	return &meView{ID: u.ID, Username: u.Username, DisplayName: u.DisplayName, Role: u.Role, TOTP: u.TOTP, MustChangePassword: u.MustChangePassword, HasPassword: u.HasPassword(), AvatarAt: u.AvatarAt}
+}
+
+func (s *Server) viewMeFor(ctx context.Context, u *store.User, sessionHash string) *meView {
+	v := viewMe(u)
+	v.MFARequired = s.mfaRequiredFor(ctx, u, sessionHash)
+	return v
 }
 
 func (s *Server) apiBootstrap(w http.ResponseWriter, r *http.Request) {
@@ -79,11 +88,16 @@ func (s *Server) apiBootstrap(w http.ResponseWriter, r *http.Request) {
 	if s.oidc != nil {
 		out["oidc"] = map[string]any{"enabled": true, "button": s.oidc.Button()}
 	}
+	if pol, perr := s.store.SecurityPolicy(r.Context()); perr == nil {
+		out["require_totp"] = pol.RequireTOTP
+		out["forbid_saved_password"] = pol.ForbidSavedPassword
+	}
 	if u := currentUser(r); u != nil {
-		out["user"] = viewMe(u)
+		me := s.viewMeFor(r.Context(), u, loginHash(r))
+		out["user"] = me
 		// Recordings stay reachable after recording was turned off. (Not said
-		// to an account that must choose its password first.)
-		if !s.cfg.Recording && !u.MustChangePassword {
+		// to an account that must choose its password or set up two-step first.)
+		if !s.cfg.Recording && !u.MustChangePassword && !me.MFARequired {
 			owner := u.ID
 			if u.IsAdmin() {
 				owner = 0
@@ -167,7 +181,7 @@ func (s *Server) apiLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auditAs(r, u, "login.success", u.Username, nil)
 	s.setSessionCookie(w, tok)
-	writeJSON(w, http.StatusOK, map[string]any{"user": viewMe(u)})
+	writeJSON(w, http.StatusOK, map[string]any{"user": s.viewMeFor(r.Context(), u, auth.HashToken(tok))})
 }
 
 func (s *Server) signIn(w http.ResponseWriter, r *http.Request, u *store.User) {
@@ -177,7 +191,7 @@ func (s *Server) signIn(w http.ResponseWriter, r *http.Request, u *store.User) {
 		return
 	}
 	s.setSessionCookie(w, tok)
-	writeJSON(w, http.StatusOK, map[string]any{"user": viewMe(u)})
+	writeJSON(w, http.StatusOK, map[string]any{"user": s.viewMeFor(r.Context(), u, auth.HashToken(tok))})
 }
 
 func (s *Server) apiLogout(w http.ResponseWriter, r *http.Request) {
@@ -205,7 +219,7 @@ func (s *Server) apiLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) apiMe(w http.ResponseWriter, r *http.Request) {
-	me := viewMe(currentUser(r))
+	me := s.viewMeFor(r.Context(), currentUser(r), loginHash(r))
 	if s.oidc != nil {
 		ids, err := s.store.IdentitiesOf(r.Context(), me.ID)
 		if err != nil {
@@ -806,6 +820,10 @@ func (s *Server) apiAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	// One transaction: the change is refused if it would leave no active administrator.
 	if err := s.store.UpdateUserGuarded(r.Context(), id, b.Role, b.Disabled); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "no such user")
+			return
+		}
 		if errors.Is(err, store.ErrLastAdmin) {
 			writeError(w, http.StatusConflict, "last_admin", "at least one active administrator must remain")
 			return
@@ -952,6 +970,7 @@ func (s *Server) parseAuditQuery(r *http.Request, allowBefore bool) (store.Audit
 			// (Their name too: a failed sign-in as them has no id — it is shown with theirs.)
 			if u, err := s.store.UserByID(r.Context(), n); err == nil {
 				q.SignInAs = u.Username
+				q.SignInSince = u.CreatedAt
 			}
 		}
 	}

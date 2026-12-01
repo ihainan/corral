@@ -148,6 +148,13 @@ func (s *Store) HasRecordings(ctx context.Context, owner int64) (bool, error) {
 	return ok, err
 }
 
+// CountRecordings returns the number of recordings owned by ownerID.
+func (s *Store) CountRecordings(ctx context.Context, ownerID int64) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM recordings WHERE owner_id = ?`, ownerID).Scan(&n)
+	return n, err
+}
+
 func (s *Store) DeleteRecording(ctx context.Context, id string) error {
 	return affectedOrNotFound(s.db.ExecContext(ctx, `DELETE FROM recordings WHERE id = ?`, id))
 }

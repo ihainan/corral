@@ -132,6 +132,17 @@ var ErrJumpConflict = errors.New("the jump host cannot be used")
 // does not exist (e.g. deleted concurrently) or does not belong to the owner.
 var ErrCredentialMissing = errors.New("credential not found")
 
+// ErrSavedPasswordForbidden: the administrator security policy forbids saving
+// host passwords.
+var ErrSavedPasswordForbidden = errors.New("saving host passwords is disabled by administrator policy")
+
+// CountHosts returns the number of hosts owned by ownerID.
+func (s *Store) CountHosts(ctx context.Context, ownerID int64) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM hosts WHERE owner_id = ?`, ownerID).Scan(&n)
+	return n, err
+}
+
 // jumpOK is the SQL condition (with its arguments) that a host (id; 0 for a
 // new one) with jump host jump and authentication auth keeps jump hosts one
 // level deep, each with a saved credential.
@@ -147,14 +158,23 @@ func jumpOK(ownerID, id int64, jump *int64, auth string) (string, []any) {
 func (s *Store) CreateHost(ctx context.Context, h *Host) (*Host, error) {
 	now := s.unix()
 	cond, args := jumpOK(h.OwnerID, 0, h.JumpHostID, h.Auth)
+	policyCond := ""
+	if h.Auth == AuthPassword {
+		policyCond = ` AND NOT EXISTS (SELECT 1 FROM security_policy WHERE id = 1 AND forbid_saved_password = 1)`
+	}
 	res, err := s.db.ExecContext(ctx,
 		`INSERT INTO hosts (owner_id, name, address, port, username, auth, credential_id, persistence, tmux_session, herdr_session, created_at, updated_at, jump_host_id)
-		 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE `+cond,
+		 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE `+cond+policyCond,
 		append([]any{h.OwnerID, h.Name, h.Address, h.Port, h.Username, h.Auth, h.CredentialID, h.Persistence, h.TmuxSession, h.HerdrSession, now, now, h.JumpHostID}, args...)...)
 	if err != nil {
 		return nil, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
+		if h.Auth == AuthPassword {
+			if pol, perr := s.SecurityPolicy(ctx); perr == nil && pol.ForbidSavedPassword {
+				return nil, ErrSavedPasswordForbidden
+			}
+		}
 		return nil, ErrJumpConflict
 	}
 	// Saved: from here on a host is returned, also if reading it back fails.
@@ -192,20 +212,31 @@ func (s *Store) UpdateHost(ctx context.Context, h *Host, newConn bool) error {
 		credCond = ` AND EXISTS (SELECT 1 FROM credentials WHERE owner_id = ? AND id = ? AND kind = ?)`
 		queryArgs = append(queryArgs, h.OwnerID, *h.CredentialID, CredPrivateKey)
 	}
+	policyCond := ""
+	if h.Auth == AuthPassword {
+		policyCond = ` AND NOT EXISTS (SELECT 1 FROM security_policy WHERE id = 1 AND forbid_saved_password = 1)`
+	}
 	res, err := tx.ExecContext(ctx,
 		`UPDATE hosts SET name = ?, address = ?, port = ?, username = ?, auth = ?, credential_id = ?, persistence = ?, tmux_session = ?,
 		   herdr_session = ?, jump_host_id = ?, updated_at = ?, conn_version = conn_version + ?, version = version + 1
-		 WHERE owner_id = ? AND id = ? AND version = ? AND `+cond+credCond,
+		 WHERE owner_id = ? AND id = ? AND version = ? AND `+cond+credCond+policyCond,
 		queryArgs...)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		// Changed or gone since (ErrNotFound), credential vanished concurrently
-		// (ErrCredentialMissing), or the jump hosts no longer allow it.
+		// Changed or gone since (ErrNotFound), policy forbade passwords,
+		// credential vanished concurrently (ErrCredentialMissing), or the jump
+		// hosts no longer allow it.
 		var v int64
 		if err := tx.QueryRowContext(ctx, `SELECT version FROM hosts WHERE owner_id = ? AND id = ?`, h.OwnerID, h.ID).Scan(&v); err != nil || v != h.Version {
 			return ErrNotFound
+		}
+		if h.Auth == AuthPassword {
+			var forbid int
+			if err := tx.QueryRowContext(ctx, `SELECT forbid_saved_password FROM security_policy WHERE id = 1`).Scan(&forbid); err == nil && forbid != 0 {
+				return ErrSavedPasswordForbidden
+			}
 		}
 		if h.Auth == AuthKey {
 			var ok int

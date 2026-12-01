@@ -157,7 +157,7 @@ func (s *Server) handleForwardOpen(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/login?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusFound)
 		return
 	}
-	if u.MustChangePassword { // (the app asks for the password first)
+	if u.MustChangePassword || s.mfaRequiredFor(r.Context(), u, hash) { // (the app asks for password / two-step setup first)
 		http.Redirect(w, r, "/", http.StatusFound)
 		return
 	}

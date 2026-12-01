@@ -380,8 +380,9 @@ func (s *Store) CreateInvite(ctx context.Context, tokenHash, role, note string, 
 		return "", err
 	}
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO invites (id, token_hash, role, note, created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		id, tokenHash, role, note, createdBy, s.unix(), expiresAt)
+		`INSERT INTO invites (id, token_hash, role, note, created_by, created_by_username, created_at, expires_at)
+		 VALUES (?, ?, ?, ?, ?, COALESCE((SELECT username FROM users WHERE id = ?), ''), ?, ?)`,
+		id, tokenHash, role, note, createdBy, createdBy, s.unix(), expiresAt)
 	if err != nil {
 		return "", err
 	}
@@ -391,8 +392,8 @@ func (s *Store) CreateInvite(ctx context.Context, tokenHash, role, note string, 
 func (s *Store) InviteByHash(ctx context.Context, tokenHash string) (*Invite, error) {
 	inv := &Invite{TokenHash: tokenHash}
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, role, note, created_by, created_at, expires_at, used_at, used_by, revoked_at FROM invites WHERE token_hash = ?`, tokenHash).
-		Scan(&inv.ID, &inv.Role, &inv.Note, &inv.CreatedBy, &inv.CreatedAt, &inv.ExpiresAt, &inv.UsedAt, &inv.UsedBy, &inv.RevokedAt)
+		`SELECT id, role, note, COALESCE(created_by, 0), created_by_username, created_at, expires_at, used_at, used_by, used_by_username, revoked_at FROM invites WHERE token_hash = ?`, tokenHash).
+		Scan(&inv.ID, &inv.Role, &inv.Note, &inv.CreatedBy, &inv.CreatedByUsername, &inv.CreatedAt, &inv.ExpiresAt, &inv.UsedAt, &inv.UsedBy, &inv.UsedByUsername, &inv.RevokedAt)
 	if err != nil {
 		return nil, notFound(err)
 	}
@@ -402,7 +403,7 @@ func (s *Store) InviteByHash(ctx context.Context, tokenHash string) (*Invite, er
 func (s *Store) InviteByID(ctx context.Context, id string) (*Invite, error) {
 	inv := &Invite{}
 	err := s.db.QueryRowContext(ctx,
-		`SELECT i.id, i.role, i.note, i.created_by, COALESCE(c.username, ''), COALESCE(c.display_name, ''), i.created_at, i.expires_at, i.used_at, i.used_by, COALESCE(u.username, ''), i.revoked_at
+		`SELECT i.id, i.role, i.note, COALESCE(i.created_by, 0), COALESCE(c.username, i.created_by_username, ''), COALESCE(c.display_name, ''), i.created_at, i.expires_at, i.used_at, i.used_by, COALESCE(u.username, i.used_by_username, ''), i.revoked_at
 		 FROM invites i
 		 LEFT JOIN users c ON c.id = i.created_by
 		 LEFT JOIN users u ON u.id = i.used_by
@@ -426,7 +427,7 @@ func (s *Store) ListInvites(ctx context.Context, q InviteQuery) ([]*Invite, erro
 	if limit <= 0 || limit > 500 {
 		limit = 500
 	}
-	sqlq := `SELECT i.id, i.role, i.note, i.created_by, COALESCE(c.username, ''), COALESCE(c.display_name, ''), i.created_at, i.expires_at, i.used_at, i.used_by, COALESCE(u.username, ''), i.revoked_at
+	sqlq := `SELECT i.id, i.role, i.note, COALESCE(i.created_by, 0), COALESCE(c.username, i.created_by_username, ''), COALESCE(c.display_name, ''), i.created_at, i.expires_at, i.used_at, i.used_by, COALESCE(u.username, i.used_by_username, ''), i.revoked_at
 		 FROM invites i
 		 LEFT JOIN users c ON c.id = i.created_by
 		 LEFT JOIN users u ON u.id = i.used_by
@@ -476,8 +477,8 @@ func (s *Store) RevokeInvite(ctx context.Context, id string) (*Invite, error) {
 	now := s.unix()
 	inv := &Invite{}
 	err = tx.QueryRowContext(ctx,
-		`SELECT id, role, note, created_by, created_at, expires_at, used_at, used_by, revoked_at FROM invites WHERE id = ?`, id).
-		Scan(&inv.ID, &inv.Role, &inv.Note, &inv.CreatedBy, &inv.CreatedAt, &inv.ExpiresAt, &inv.UsedAt, &inv.UsedBy, &inv.RevokedAt)
+		`SELECT id, role, note, COALESCE(created_by, 0), created_by_username, created_at, expires_at, used_at, used_by, used_by_username, revoked_at FROM invites WHERE id = ?`, id).
+		Scan(&inv.ID, &inv.Role, &inv.Note, &inv.CreatedBy, &inv.CreatedByUsername, &inv.CreatedAt, &inv.ExpiresAt, &inv.UsedAt, &inv.UsedBy, &inv.UsedByUsername, &inv.RevokedAt)
 	if err != nil {
 		return nil, notFound(err)
 	}
@@ -523,7 +524,7 @@ func (s *Store) RedeemInvite(ctx context.Context, tokenHash, username, displayNa
 		return nil, err
 	}
 	id, _ := res.LastInsertId()
-	if _, err := tx.ExecContext(ctx, `UPDATE invites SET used_at = ?, used_by = ? WHERE token_hash = ?`, now, id, tokenHash); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE invites SET used_at = ?, used_by = ?, used_by_username = ? WHERE token_hash = ?`, now, id, username, tokenHash); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {

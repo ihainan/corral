@@ -8,7 +8,7 @@ import { useSession } from '../app'
 import { Eye, EyeOff, KeyRound } from 'lucide-react'
 import { BrandMark, Field, isCoarse } from '../components/ui'
 
-function AuthFrame({ title, titleHidden, intro, children }: { title: string; titleHidden?: boolean; intro?: string; children: React.ReactNode }) {
+export function AuthFrame({ title, titleHidden, intro, children }: { title: string; titleHidden?: boolean; intro?: string; children: React.ReactNode }) {
   return (
     <div className="auth-wrap">
       <main className="auth">
@@ -72,7 +72,7 @@ export function LoginPage() {
   const [challenge, setChallenge] = useState('') // set once the password was right and a code is due
   const signedIn = (user: Me) => {
     setMe(user)
-    if (!user.must_change_password) syncPrefsFromServer(user.id)
+    if (!user.must_change_password && !user.mfa_required) syncPrefsFromServer(user.id)
     navigate(nextPath(), true)
   }
   const submit = async (e: FormEvent) => {

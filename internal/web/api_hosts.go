@@ -377,6 +377,12 @@ func (s *Server) apiCreateHost(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
+	if b.Auth == store.AuthPassword {
+		if pol, perr := s.store.SecurityPolicy(r.Context()); perr == nil && pol.ForbidSavedPassword {
+			writeErrorExtra(w, http.StatusUnprocessableEntity, "saved_password_forbidden", "saving host passwords is disabled by administrator policy", map[string]string{"field": "auth"})
+			return
+		}
+	}
 	if err := s.validateHost(r.Context(), u, 0, &b); err != nil {
 		writeFieldError(w, err)
 		return
@@ -402,6 +408,10 @@ func (s *Server) apiCreateHost(w http.ResponseWriter, r *http.Request) {
 	if err != nil && created == nil && b.Auth == store.AuthPassword && h.CredentialID != nil {
 		// Not saved: the password made for it goes too.
 		_ = s.store.DeleteCredential(context.WithoutCancel(r.Context()), u.ID, *h.CredentialID)
+	}
+	if errors.Is(err, store.ErrSavedPasswordForbidden) {
+		writeErrorExtra(w, http.StatusUnprocessableEntity, "saved_password_forbidden", "saving host passwords is disabled by administrator policy", map[string]string{"field": "auth"})
+		return
 	}
 	if errors.Is(err, store.ErrJumpConflict) {
 		writeError(w, http.StatusConflict, "jump_conflict", "the jump host cannot be used; it was changed meanwhile")
@@ -458,6 +468,12 @@ func (s *Server) updateHost(w http.ResponseWriter, r *http.Request, b *hostBody)
 	// settings are kept as they are when an edit leaves them out.
 	if b.Persistence == "" {
 		b.Persistence, b.TmuxSession, b.HerdrSession = h.Persistence, h.TmuxSession, h.HerdrSession
+	}
+	if b.Auth == store.AuthPassword {
+		if pol, perr := s.store.SecurityPolicy(r.Context()); perr == nil && pol.ForbidSavedPassword {
+			writeErrorExtra(w, http.StatusUnprocessableEntity, "saved_password_forbidden", "saving host passwords is disabled by administrator policy", map[string]string{"field": "auth"})
+			return
+		}
 	}
 	if err := s.validateHost(r.Context(), u, h.ID, b); err != nil {
 		writeFieldError(w, err)
@@ -522,6 +538,8 @@ func (s *Server) updateHost(w http.ResponseWriter, r *http.Request, b *hostBody)
 		switch {
 		case errors.Is(err, store.ErrNotFound):
 			writeHostChanged(w) // changed or deleted since it was read
+		case errors.Is(err, store.ErrSavedPasswordForbidden):
+			writeErrorExtra(w, http.StatusUnprocessableEntity, "saved_password_forbidden", "saving host passwords is disabled by administrator policy", map[string]string{"field": "auth"})
 		case errors.Is(err, store.ErrCredentialMissing):
 			writeErrorExtra(w, http.StatusUnprocessableEntity, "invalid_field", "choose one of your keys", map[string]string{"field": "credential_id"})
 		case errors.Is(err, store.ErrJumpConflict):
