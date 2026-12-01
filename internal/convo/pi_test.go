@@ -8,9 +8,9 @@ import (
 )
 
 func TestPiSampleSession(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", ".brief", "samples", "session.jsonl"))
+	raw, err := os.ReadFile(filepath.Join("testdata", "pi", "session.jsonl"))
 	if err != nil {
-		t.Fatalf("read sample session.jsonl: %v", err)
+		t.Fatalf("read testdata/pi/session.jsonl: %v", err)
 	}
 	if !strings.HasSuffix(string(raw), "\n") {
 		raw = append(raw, '\n')
