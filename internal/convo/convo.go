@@ -361,6 +361,12 @@ type Tool struct {
 	// AgentID: (Agent, Task) the subagent it sent off, whose own log can be
 	// read (see NewClaudeSub).
 	AgentID string `json:"agent_id,omitempty"`
+	// SubStatus: (Agent, Task) terminal state reported by an async subagent
+	// completion notification ("done", "failed", "interrupted"), when known.
+	SubStatus string `json:"sub_status,omitempty"`
+	// EndedAt: (Agent, Task) RFC3339 timestamp when the subagent finished (from
+	// its synchronous tool_result or async completion notification), when known.
+	EndedAt string `json:"ended_at,omitempty"`
 	// Plan: (ExitPlanMode) the plan put to the person, as Claude Code
 	// wrote it in the call (PlanCut: only its start), and its file.
 	Plan     string `json:"plan,omitempty"`

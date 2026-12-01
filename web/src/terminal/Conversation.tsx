@@ -8,7 +8,7 @@ import { api } from '../api'
 import { setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/Settings'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
-import { asHeld, buildAgentGroups, childProgressOf, dayStart, FOLDED, foldAt, hasBgCli, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, pinned, rowMatchesQuery, showMobileChildProgress, splitIdleChildren, splitRowTasks, visibleCliAgents, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
+import { allChildrenByParent, asHeld, buildAgentGroups, childProgressOf, dayStart, FOLDED, foldAt, hasBgCli, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, pinned, rowMatchesQuery, showMobileChildProgress, splitIdleChildren, splitRowTasks, visibleCliAgents, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
 import { agentStatusMark, conversationRunningItems, filterHostCmds, stampAgeMs } from './sideState'
 import { copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
 import { setSuppressedAlertTargets } from '../components/inPageAlertSuppress'
@@ -19,7 +19,7 @@ import { composing, foldAllKey, helpKey, jumpKey, onMac, pickKey, RAIL_KEYS, sid
 import { PanelWindow } from './PanelWindow'
 import { onPaneTerminalClaim, resolveTermViewKeep } from './termViewKeep'
 import { firstShown, isShown, modalShown, useEffectOnChange, useOnHide } from '../shown'
-import { keepNames, keptNames, local } from '../storage'
+import { keepNames, keptNames, local, subscribeKeptNames, toggleKeptName } from '../storage'
 import { useFlip } from '../flip'
 import { CodeSpanOf, FileLinkOf, Markdown } from './markdown'
 import { codeRef, type LineSpan } from './paths'
@@ -29,7 +29,7 @@ import { SideQuestion } from './sideQuestion'
 import { Dock, dockKept, keepDock, type DockSink, type DockTab, type FilesAsk } from './dock'
 import { useSubConvo } from './subagent'
 import { useSubScan, type SubScanAgent } from './subscan'
-import { summarizeDispatchedSubagents } from './subagentSummary'
+import { collectTurnSubagentBatches, deduplicateSubagentTools, isPureSubagentWorkGroup, summarizeDispatchedSubagents, type TurnSubagentBatch } from './subagentSummary'
 import { NEW_AGENT } from './newAgent'
 import { Code } from './Code'
 import { ConvoSearchPanel } from './convoSearchPanel'
@@ -712,6 +712,7 @@ export function ConversationView({
     return () => window.removeEventListener('keydown', onKey, true)
   }, [active])
   const list = useMemo(() => items(convo.entries, working || waits, working), [convo.entries, working, waits])
+  const turnBatches = useMemo(() => collectTurnSubagentBatches(list, (p) => partTime.get(p)), [list])
   // A compaction and the summary it wrote, next to each other: one line, the
   // summary opened from it (not a line for each).
   const compactSum = useMemo(() => {
@@ -1837,7 +1838,16 @@ export function ConversationView({
             {compactSum.taken.has(it) || foldShut(folds.of.get(it)) ? (
               <div className="convo-held" aria-hidden="true" />
             ) : (
-              <ListItem it={it} sum={compactSum.sum.get(it)} copy={copy} open={it.kind === 'work' ? (opened[it.key] ?? (allOpen >= 1)) : false} onToggle={toggle} onShow={show} />
+              <ListItem
+                it={it}
+                sum={compactSum.sum.get(it)}
+                copy={copy}
+                open={it.kind === 'work' ? (opened[it.key] ?? (allOpen >= 1)) : false}
+                onToggle={toggle}
+                onShow={show}
+                turnBatch={it.kind === 'work' ? turnBatches.byWorkKey.get(it.key) : undefined}
+                subagentAbsorbed={it.kind === 'work' && turnBatches.absorbedWorkKeys.has(it.key)}
+              />
             )}
           </Fragment>
         ))}
@@ -5257,6 +5267,18 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
   const [parentFolded, setParentFoldedNow] = useState<string[]>(() => keptNames(SIDE_PARENT_FOLD_KEY))
   // Which expanded parent rows have their excess idle children expanded out.
   const [idleExpanded, setIdleExpandedNow] = useState<string[]>(() => keptNames(SIDE_IDLE_OPEN_KEY))
+  // Keep fold/expand states synced with localStorage across mounted tabs/lists
+  // so switching to a previously mounted agent tab never restores stale state.
+  useEffect(() => {
+    const unsubs = [
+      subscribeKeptNames(SIDE_FOLD_KEY, setFoldedNow),
+      subscribeKeptNames(SIDE_PARENT_FOLD_KEY, setParentFoldedNow),
+      subscribeKeptNames(SIDE_IDLE_OPEN_KEY, setIdleExpandedNow),
+    ]
+    return () => {
+      for (const unsub of unsubs) unsub()
+    }
+  }, [])
   // Track narrow phone viewport (< 760px) for parent row subagent progress badge.
   const [narrowScreen, setNarrowScreen] = useState(() => (typeof window !== 'undefined' ? window.matchMedia('(max-width: 759.98px)').matches : false))
   useEffect(() => {
@@ -5317,12 +5339,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
       keepNames(SIDE_OPEN_KEY, now)
       return now
     })
-  const toggleFolded = (id: string) =>
-    setFoldedNow((f) => {
-      const next = f.includes(id) ? f.filter((x) => x !== id) : [...f, id]
-      keepNames(SIDE_FOLD_KEY, next)
-      return next
-    })
+  const toggleFolded = (id: string) => setFoldedNow(toggleKeptName(SIDE_FOLD_KEY, id))
   // (Background tasks hung under an agent's row: shut by default, opened out by a tap — UI item 8, 11-25.)
   const [tasksOpen, setTasksOpenNow] = useState<string[]>(() => keptNames(SIDE_TASKS_OPEN_KEY))
   const [tasksAll, setTasksAll] = useState<string[]>([])
@@ -5332,18 +5349,8 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
       keepNames(SIDE_TASKS_OPEN_KEY, next)
       return next
     })
-  const toggleParentFolded = (key: string) =>
-    setParentFoldedNow((f) => {
-      const next = f.includes(key) ? f.filter((x) => x !== key) : [...f, key]
-      keepNames(SIDE_PARENT_FOLD_KEY, next)
-      return next
-    })
-  const toggleIdleExpanded = (key: string) =>
-    setIdleExpandedNow((f) => {
-      const next = f.includes(key) ? f.filter((x) => x !== key) : [...f, key]
-      keepNames(SIDE_IDLE_OPEN_KEY, next)
-      return next
-    })
+  const toggleParentFolded = (key: string) => setParentFoldedNow(toggleKeptName(SIDE_PARENT_FOLD_KEY, key))
+  const toggleIdleExpanded = (key: string) => setIdleExpandedNow(toggleKeptName(SIDE_IDLE_OPEN_KEY, key))
   // What it is searched for (by its title, where it is, its program, project or session): the
   // rest goes, and no group is folded.
   const [own, setOwn] = useState('')
@@ -5355,7 +5362,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
   // is pinned, as it is now; liveStatus stays real-time so approvals always surface.)
   const at = (r: ConvoListRow): ConvoListRow => {
     const p = placed?.get(r.key)
-    return p ? { ...p, liveStatus: r.liveStatus ?? r.status, pinned: r.pinned, parentKey: r.parentKey, lineageSource: r.lineageSource, createdAt: r.createdAt } : asHeld(r)
+    return p ? { ...p, liveStatus: r.liveStatus ?? r.status, pinned: r.pinned, failed: r.failed, inSplit: r.inSplit, parentKey: r.parentKey, lineageSource: r.lineageSource, createdAt: r.createdAt } : asHeld(r)
   }
   // (Placed: in their order then, ties too; new ones after.)
   const first = placed ? [...placed.keys()] : []
@@ -5366,39 +5373,9 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
   const hiddenBlocked = query.trim() ? rows.filter((r) => isLiveBlocked(r) && !foundKeys.has(r.key)) : []
   const inOrder = placed ? [...found].sort((a, b) => place(a) - place(b)) : found
   const groups = buildAgentGroups(inOrder.map(at), { ...orderOpts, allKeys: rows.map((r) => r.key) })
-  // Direct/descendant children per parent from all rows, used on narrow (< 760px)
-  // phone lists even when sidebarNestChildren is turned off.
-  const allKidsByParent = useMemo(() => {
-    const map = new Map<string, ConvoListRow[]>()
-    if (!showPhoneProgress) return map
-    const byKey = new Map<string, ConvoListRow>()
-    for (const r of rows) byKey.set(r.key, r)
-    for (const r of rows) {
-      if (!r.parentKey || r.parentKey === r.key) continue
-      let cur: string | undefined = r.parentKey
-      let root: string | undefined
-      const seen = new Set<string>([r.key])
-      let steps = 0
-      while (cur && steps < 16) {
-        if (seen.has(cur)) {
-          root = undefined
-          break
-        }
-        seen.add(cur)
-        const p = byKey.get(cur)
-        if (!p) break
-        root = p.key
-        cur = p.parentKey
-        steps++
-      }
-      if (root) {
-        const list = map.get(root) ?? []
-        list.push(r)
-        map.set(root, list)
-      }
-    }
-    return map
-  }, [rows, showPhoneProgress])
+  // Direct/descendant children per parent from all unfiltered rows, used on
+  // narrow (< 760px) phone lists so search filtering never alters parent progress.
+  const allKidsByParent = useMemo(() => (showPhoneProgress ? allChildrenByParent(rows) : new Map<string, ConvoListRow[]>()), [rows, showPhoneProgress])
   const showBar = rows.length > SEARCH_FROM || !!query || !!search || !!showSearch
   const showOrder = rows.length > 1
   // Up and Down from its search box go through the rows as they are shown, Return opens the one marked — the
@@ -5936,14 +5913,14 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
               i++
             }
             const allKids = childMap.get(r.key) ?? kidsInList
-            const progressKids = allKids.length > 0 ? allKids : allKidsByParent.get(r.key)
+            const progressKids = allKidsByParent.get(r.key)
             const { cliAgents } = splitRowTasks(r.tasks)
             const totalKids = kidsInList.length + cliAgents.length
             const isParentCollapsed = !query.trim() && parentFolded.includes(r.key)
             const isIdleOpen = idleExpanded.includes(r.key)
             const idleSplit = !isParentCollapsed && !query.trim() ? splitIdleChildren(kidsInList, isIdleOpen) : null
             const visibleKids = isParentCollapsed
-              ? kidsInList.filter((k) => k.current || isLiveBlocked(k))
+              ? kidsInList.filter((k) => k.current || k.inSplit || isLiveBlocked(k))
               : idleSplit
                 ? idleSplit.visible
                 : kidsInList
@@ -6857,10 +6834,54 @@ function ShellOut({ sh, onCopy }: { sh: ConvoShell; onCopy: (s: string) => void 
   )
 }
 
+function sameTurnBatch(a?: TurnSubagentBatch, b?: TurnSubagentBatch): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  if (a.anchorWorkKey !== b.anchorWorkKey || a.live !== b.live || a.turnEndMs !== b.turnEndMs || a.tools.length !== b.tools.length) return false
+  for (let i = 0; i < a.tools.length; i++) {
+    const ta = a.tools[i]
+    const tb = b.tools[i]
+    if (ta !== tb) {
+      if (
+        ta.id !== tb.id ||
+        ta.title !== tb.title ||
+        ta.agent_id !== tb.agent_id ||
+        ta.done !== tb.done ||
+        ta.error !== tb.error ||
+        ta.sub_status !== tb.sub_status ||
+        ta.ended_at !== tb.ended_at ||
+        ta.result !== tb.result
+      ) {
+        return false
+      }
+    }
+    if (a.startTimes.get(ta) !== b.startTimes.get(tb)) return false
+  }
+  return true
+}
+
 // One item of the list. Memoised: a poll that changed one entry renders
 // that one (the others keep their objects, see conversation.ts).
 const ListItem = memo(
-  function ListItem({ it, sum, copy, open, onToggle, onShow }: { it: Item; sum?: ConvoEntry; copy: (s: string) => void; open: boolean; onToggle: (key: string, open: boolean) => void; onShow: (key: string, path?: string) => void }) {
+  function ListItem({
+    it,
+    sum,
+    copy,
+    open,
+    onToggle,
+    onShow,
+    turnBatch,
+    subagentAbsorbed,
+  }: {
+    it: Item
+    sum?: ConvoEntry
+    copy: (s: string) => void
+    open: boolean
+    onToggle: (key: string, open: boolean) => void
+    onShow: (key: string, path?: string) => void
+    turnBatch?: TurnSubagentBatch
+    subagentAbsorbed?: boolean
+  }) {
     switch (it.kind) {
       case 'user':
         return <UserTurn e={it.e} onCopy={copy} />
@@ -6894,12 +6915,20 @@ const ListItem = memo(
           </div>
         )
       case 'work':
-        return <Work it={it} open={open} onToggle={onToggle} onCopy={copy} />
+        return <Work it={it} open={open} onToggle={onToggle} onCopy={copy} turnBatch={turnBatch} subagentAbsorbed={subagentAbsorbed} />
       case 'gone':
         return <Gone it={it} copy={copy} />
     }
   },
-  (a, b) => a.copy === b.copy && a.open === b.open && a.onToggle === b.onToggle && a.onShow === b.onShow && a.sum === b.sum && sameItem(a.it, b.it),
+  (a, b) =>
+    a.copy === b.copy &&
+    a.open === b.open &&
+    a.onToggle === b.onToggle &&
+    a.onShow === b.onShow &&
+    a.sum === b.sum &&
+    a.subagentAbsorbed === b.subagentAbsorbed &&
+    sameTurnBatch(a.turnBatch, b.turnBatch) &&
+    sameItem(a.it, b.it),
 )
 
 function sameItem(a: Item, b: Item): boolean {
@@ -7374,6 +7403,7 @@ function SubPanel({ of, sub, depth, live, nav, onOpen, onBack, onClose, active, 
   // What it handed back is its answer, shown as one, not a step among the steps.
   const { steps, report } = useMemo(() => subReport(c.entries), [c.entries])
   const list = useMemo(() => items(steps, going, going), [steps, going])
+  const subTurnBatches = useMemo(() => collectTurnSubagentBatches(list, (p) => partTime.get(p)), [list])
   const subPanelSummaryCtx = useMemo(() => ({ running: c.running, scanOf: undefined }), [c.running])
   // (How it stands now, while it goes on: read off its log with the others': subscan.ts — native Claude subagents only.)
   const scanned = useSubScan(active && !isCli ? of : undefined, going, true).find((a) => a.id === sub.agent)
@@ -7493,7 +7523,16 @@ function SubPanel({ of, sub, depth, live, nav, onOpen, onBack, onClose, active, 
             <SubReadOnlyHint.Provider value={cliNestedHint}>
             <WordsAsWritten.Provider value={true}>
             {list.map((it) => (
-              <ListItem key={itemKey(it)} it={it} copy={copy} open={it.kind === 'work' ? !!opened[it.key] : false} onToggle={toggle} onShow={noShow} />
+              <ListItem
+                key={itemKey(it)}
+                it={it}
+                copy={copy}
+                open={it.kind === 'work' ? !!opened[it.key] : false}
+                onToggle={toggle}
+                onShow={noShow}
+                turnBatch={it.kind === 'work' ? subTurnBatches.byWorkKey.get(it.key) : undefined}
+                subagentAbsorbed={it.kind === 'work' && subTurnBatches.absorbedWorkKeys.has(it.key)}
+              />
             ))}
             </WordsAsWritten.Provider>
             {report && (
@@ -7715,6 +7754,7 @@ function Gone({ it, copy }: { it: Extract<Item, { kind: 'gone' }>; copy: (s: str
   const toggle = useCallback((key: string, o: boolean) => setOpened((m) => ({ ...m, [key]: o })), [])
   // (Shown as they showed: as entries not taken back, or they would fold into this line again.)
   const inner = useMemo(() => (open ? items(it.entries.map((e) => ({ ...e, gone: false })), false, false) : []), [open, it.entries])
+  const innerBatches = useMemo(() => collectTurnSubagentBatches(inner, (p) => partTime.get(p)), [inner])
   const said = it.entries.filter((e) => e.role === 'user').length
   return (
     <div className="convo-gone">
@@ -7725,7 +7765,16 @@ function Gone({ it, copy }: { it: Extract<Item, { kind: 'gone' }>; copy: (s: str
       {open && (
         <div className="convo-gone-body">
           {inner.map((x) => (
-            <ListItem key={itemKey(x)} it={x} copy={copy} open={!!opened[itemKey(x)]} onToggle={toggle} onShow={noShow} />
+            <ListItem
+              key={itemKey(x)}
+              it={x}
+              copy={copy}
+              open={!!opened[itemKey(x)]}
+              onToggle={toggle}
+              onShow={noShow}
+              turnBatch={x.kind === 'work' ? innerBatches.byWorkKey.get(x.key) : undefined}
+              subagentAbsorbed={x.kind === 'work' && innerBatches.absorbedWorkKeys.has(x.key)}
+            />
           ))}
         </div>
       )}
@@ -8237,7 +8286,19 @@ function LiveFigures({ secs, live, thinking }: { secs: string; live: boolean; th
   return said ? <span className="convo-live-time">{said}</span> : null
 }
 
-function SubagentBatch({ tools, live, startTimes }: { tools: ConvoTool[]; live: boolean; startTimes: Map<ConvoTool, number> }) {
+function SubagentBatch({
+  tools,
+  live,
+  startTimes,
+  turnEndMs,
+  flush,
+}: {
+  tools: ConvoTool[]
+  live: boolean
+  startTimes: Map<ConvoTool, number>
+  turnEndMs?: number
+  flush?: boolean
+}) {
   const [expanded, setExpanded] = useState(false)
   const { running, scanOf } = useContext(SubSummaryCtx)
   const openSub = useContext(OpenSub)
@@ -8247,16 +8308,27 @@ function SubagentBatch({ tools, live, startTimes }: { tools: ConvoTool[]; live: 
   // Request detail-level subscan ONLY while expanded and at least one native subagent is running.
   const scan = useSubScan(scanOf, expanded && hasRunningNative, true)
   const now = useTick(hasRunning)
+  // Remember the completion timestamp when a live batch transitions to all-ended
+  // so final duration stays visible even if the log omits explicit ended_at.
+  const prevRunningRef = useRef(hasRunning)
+  const observedEndMsRef = useRef(0)
+  if (hasRunning) {
+    observedEndMsRef.current = 0
+  } else if (prevRunningRef.current && observedEndMsRef.current === 0) {
+    observedEndMsRef.current = Math.max(now, Date.now())
+  }
+  prevRunningRef.current = hasRunning
   const summary = summarizeDispatchedSubagents(tools, {
     live,
     running,
     scanned: expanded ? scan : undefined,
     startTimes,
+    batchEndMs: observedEndMsRef.current || turnEndMs,
     now,
   })
   if (!summary) return null
   return (
-    <div className={'convo-subbatch' + (expanded ? ' is-open' : '')}>
+    <div className={'convo-subbatch' + (expanded ? ' is-open' : '') + (flush ? ' is-flush' : '')}>
       <button
         type="button"
         className="convo-subbatch-head"
@@ -8282,6 +8354,12 @@ function SubagentBatch({ tools, live, startTimes }: { tools: ConvoTool[]; live: 
             <>
               <span className="convo-subbatch-sep" aria-hidden="true"> · </span>
               <span className="convo-subbatch-stat is-failed">{t('convo.subBatch.failed', { n: summary.failedCount })}</span>
+            </>
+          )}
+          {summary.interruptedCount > 0 && (
+            <>
+              <span className="convo-subbatch-sep" aria-hidden="true"> · </span>
+              <span className="convo-subbatch-stat is-interrupted">{t('convo.subBatch.interrupted', { n: summary.interruptedCount })}</span>
             </>
           )}
           {summary.totalDurationMs !== undefined && (
@@ -8352,7 +8430,21 @@ function SubagentBatch({ tools, live, startTimes }: { tools: ConvoTool[]; live: 
   )
 }
 
-function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work' }>; open: boolean; onToggle: (key: string, open: boolean) => void; onCopy: (s: string) => void }) {
+function Work({
+  it,
+  open,
+  onToggle,
+  onCopy,
+  turnBatch,
+  subagentAbsorbed,
+}: {
+  it: Extract<Item, { kind: 'work' }>
+  open: boolean
+  onToggle: (key: string, open: boolean) => void
+  onCopy: (s: string) => void
+  turnBatch?: TurnSubagentBatch
+  subagentAbsorbed?: boolean
+}) {
   const [workEl, setWorkEl] = useState<HTMLDivElement | null>(null)
   const seen = useSeen(workEl)
   const tools = it.steps.flatMap((s) => (!isNote(s) && s.tool ? [s.tool] : []))
@@ -8390,18 +8482,11 @@ function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work'
   // thought, a line (at most one for a run, however long it thought).
   const openSub = useContext(OpenSub)
   const subReadOnlyHint = useContext(SubReadOnlyHint)
-  const sent = tools.filter((tl) => category(tl.name) === 'agent' && tl.title)
-  const sentStartTimes = useMemo(() => {
-    const map = new Map<ConvoTool, number>()
-    if (sent.length < 2) return map
-    for (const s of it.steps) {
-      if (!isNote(s) && s.tool && category(s.tool.name) === 'agent') {
-        const at = ms(partTime.get(s))
-        if (at > 0) map.set(s.tool, at)
-      }
-    }
-    return map
-  }, [it.steps, sent.length])
+  const sent = useMemo(
+    () => deduplicateSubagentTools(tools.filter((tl) => category(tl.name) === 'agent' && tl.title)).map((x) => x.tool),
+    [it.steps],
+  )
+  const pureSubagent = isPureSubagentWorkGroup(it.steps)
   const lastThought = tools.length
     ? it.steps.findLast((x): x is ConvoPart => !isNote(x) && x.kind === 'thinking' && !!x.text?.trim())
     : undefined
@@ -8413,6 +8498,27 @@ function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work'
   // on); thinking; else the kind its counts name first.
   const first = order.find((c) => counts.has(c))
   const Mark = busy ? (busy.tool ? stepIcon(busy.tool) : ThinkIcon) : thought ? ThinkIcon : first ? categoryIcon(first) : WorkIcon
+  // Later pure-subagent dispatch groups in the same turn are folded into the
+  // anchor batch card at the turn's first dispatch position.
+  if (subagentAbsorbed && pureSubagent && !open && !asks) {
+    return <div className="convo-held" aria-hidden="true" />
+  }
+  // When a work group contains only subagent dispatches for a multi-subagent
+  // turn, omit the redundant outer group header and render the summary card
+  // flush left, aligned with other tool rows.
+  if (turnBatch && pureSubagent && !open && !asks) {
+    return (
+      <div ref={setWorkEl} className="convo-work is-subbatch-only" data-work={it.key}>
+        <SubagentBatch
+          tools={turnBatch.tools}
+          live={turnBatch.live}
+          startTimes={turnBatch.startTimes}
+          turnEndMs={turnBatch.turnEndMs}
+          flush
+        />
+      </div>
+    )
+  }
   // One step, done, nothing else in it: the step itself — not a line saying
   // it, opened on the same line again (11-14: "清理并类型检查 ⌄", then
   // "清理并类型检查" under it). Hooks above it all run first.
@@ -8490,8 +8596,15 @@ function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work'
         )}
       </button>
       {!open && lastThought && <p className="convo-work-said" title={shownLastThoughtText}>{thoughtTitle(shownLastThoughtText)}</p>}
-      {!open && sent.length >= 2 && <SubagentBatch tools={sent} live={!!it.live} startTimes={sentStartTimes} />}
-      {!open && sent.length === 1 && (
+      {!open && turnBatch && (
+        <SubagentBatch
+          tools={turnBatch.tools}
+          live={turnBatch.live}
+          startTimes={turnBatch.startTimes}
+          turnEndMs={turnBatch.turnEndMs}
+        />
+      )}
+      {!open && !turnBatch && !subagentAbsorbed && sent.length === 1 && (
         <ul className="convo-work-sent">
           {sent.slice(0, SENT_SHOWN).map((tl, i) => (
             <li key={tl.id ?? i}>

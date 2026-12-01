@@ -9,7 +9,19 @@ const { outputText } = ts.transpileModule(src, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 })
 const mod = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
-const { buildAgentGroups, listOrder, normalizeProjectPath, projectLabels, reorderPinned, visibleNestedChildKeys } = mod
+const {
+  buildAgentGroups,
+  childProgressOf,
+  isFoldableIdleChild,
+  listOrder,
+  normalizeProjectPath,
+  projectLabels,
+  reorderPinned,
+  rowFailedOf,
+  splitIdleChildren,
+  visibleNavEntries,
+  visibleNestedChildKeys,
+} = mod
 
 function row(partial) {
   return {
@@ -318,6 +330,98 @@ assert.equal(labels.get('~'), '~')
   }
   const projFiltered = buildAgentGroups(searchedOnlyChild, { group: 'project', sort: 'recent', nestChildren: true, allKeys })
   assert.equal(projFiltered.find((g) => g.label === 'a').doneCount, 0)
+}
+
+// 13. fix6_stable_child_tiebreak_when_createdAt_equal_or_missing
+{
+  // Repro from browser acceptance: 6 children recorded with identical createdAt (1000)
+  // while upstream listAgents pre-sorts working rows ahead of idle rows on each poll.
+  const wave1 = [
+    row({ key: 'p', title: 'Parent', status: 'idle', since: 100 }),
+    row({ key: 'c2', title: 'C2', status: 'working', since: 500, parentKey: 'p', createdAt: 1000 }),
+    row({ key: 'c1', title: 'C1', status: 'idle', since: 400, parentKey: 'p', createdAt: 1000 }),
+    row({ key: 'c4', title: 'C4', status: 'idle', since: 300, parentKey: 'p', createdAt: 1000 }),
+    row({ key: 'c3', title: 'C3', status: 'idle', since: 200, parentKey: 'p', createdAt: 1000 }),
+  ]
+  // Next poll: c1 starts working and c2 becomes idle, so upstream puts c1 ahead of c2.
+  const wave2 = [
+    row({ key: 'p', title: 'Parent', status: 'idle', since: 100 }),
+    row({ key: 'c1', title: 'C1', status: 'working', since: 600, parentKey: 'p', createdAt: 1000 }),
+    row({ key: 'c2', title: 'C2', status: 'idle', since: 550, parentKey: 'p', createdAt: 1000 }),
+    row({ key: 'c3', title: 'C3', status: 'idle', since: 200, parentKey: 'p', createdAt: 1000 }),
+    row({ key: 'c4', title: 'C4', status: 'idle', since: 300, parentKey: 'p', createdAt: 1000 }),
+  ]
+  const g1 = buildAgentGroups(wave1, { group: 'status', sort: 'recent', nestChildren: true })
+  const g2 = buildAgentGroups(wave2, { group: 'status', sort: 'recent', nestChildren: true })
+  assert.deepEqual(g1[0].rows.map((r) => r.key), ['p', 'c1', 'c2', 'c3', 'c4'])
+  assert.deepEqual(g2[0].rows.map((r) => r.key), ['p', 'c1', 'c2', 'c3', 'c4'])
+
+  // Same guarantee when createdAt is missing on all children.
+  const noTs1 = wave1.map((r) => ({ ...r, createdAt: undefined }))
+  const noTs2 = wave2.map((r) => ({ ...r, createdAt: undefined }))
+  assert.deepEqual(
+    buildAgentGroups(noTs1, { group: 'status', sort: 'recent', nestChildren: true })[0].rows.map((r) => r.key),
+    ['p', 'c1', 'c2', 'c3', 'c4'],
+  )
+  assert.deepEqual(
+    buildAgentGroups(noTs2, { group: 'status', sort: 'recent', nestChildren: true })[0].rows.map((r) => r.key),
+    ['p', 'c1', 'c2', 'c3', 'c4'],
+  )
+}
+
+// 14. fix7_failed_child_preserved_after_read
+{
+  // Backend/poller failure tag stays attached when status transitions from done -> idle after read.
+  assert.equal(rowFailedOf({ a: { failed: 'rate_limit' } }, 'done'), 'rate_limit')
+  assert.equal(rowFailedOf({ a: { failed: 'rate_limit' } }, 'idle'), 'rate_limit')
+  assert.equal(rowFailedOf({ a: { failed: 'rate_limit' } }, 'working'), undefined)
+
+  const readFailed = row({ key: 'f1', title: 'Read Failed', status: 'idle', failed: 'rate_limit', parentKey: 'p', createdAt: 10 })
+  const idleKids = [
+    row({ key: 'i1', title: 'Idle 1', status: 'idle', parentKey: 'p', createdAt: 20 }),
+    row({ key: 'i2', title: 'Idle 2', status: 'idle', parentKey: 'p', createdAt: 30 }),
+    row({ key: 'i3', title: 'Idle 3', status: 'idle', parentKey: 'p', createdAt: 40 }),
+  ]
+  // Progress MUST NOT count readFailed as completed: 3 idle done out of 4 total.
+  assert.deepEqual(childProgressOf([readFailed, ...idleKids], 0), { done: 3, total: 4 })
+  // Read failed child MUST NOT be foldable into idle children.
+  assert.equal(isFoldableIdleChild(readFailed), false)
+  const sp = splitIdleChildren([readFailed, ...idleKids], false)
+  assert.deepEqual(sp.visible.map((r) => r.key), ['f1', 'i1', 'i2'])
+  assert.deepEqual(sp.folded.map((r) => r.key), ['i3'])
+}
+
+// 15. fix8_inSplit_child_never_folded_or_hidden
+{
+  const rows = [
+    row({ key: 'p', title: 'Parent', status: 'idle', since: 100 }),
+    row({ key: 'i1', title: 'Idle 1', status: 'idle', since: 200, parentKey: 'p', createdAt: 10 }),
+    row({ key: 'i2', title: 'Idle 2', status: 'idle', since: 210, parentKey: 'p', createdAt: 20 }),
+    row({ key: 'i3', title: 'Idle 3', status: 'idle', since: 220, parentKey: 'p', createdAt: 30 }),
+    row({ key: 'splitKid', title: 'Right Split Child', status: 'idle', inSplit: true, since: 230, parentKey: 'p', createdAt: 40 }),
+  ]
+
+  assert.equal(isFoldableIdleChild(rows[4]), false)
+  const sp = splitIdleChildren(rows.slice(1), false)
+  assert.deepEqual(sp.visible.map((r) => r.key), ['i1', 'i2', 'splitKid'])
+  assert.deepEqual(sp.folded.map((r) => r.key), ['i3'])
+
+  // Expanded parent with idle folding: splitKid remains in listOrder and visibleNavEntries.
+  assert.deepEqual(
+    listOrder(rows, { group: 'status', sort: 'recent', nestChildren: true }).map((r) => r.key),
+    ['p', 'i1', 'i2', 'splitKid'],
+  )
+  const nav = visibleNavEntries(rows, { group: 'status', sort: 'recent', nestChildren: true })
+  assert.deepEqual(
+    nav.map((e) => (e.kind === 'row' ? e.key : `fold:${e.count}`)),
+    ['p', 'i1', 'i2', 'splitKid', 'fold:1'],
+  )
+
+  // Collapsed parent: splitKid stays visible just like current.
+  assert.deepEqual(
+    listOrder(rows, { group: 'status', sort: 'recent', nestChildren: true, collapsedParents: ['p'] }).map((r) => r.key),
+    ['p', 'splitKid'],
+  )
 }
 
 console.log('agentOrder: all tests passed')

@@ -45,6 +45,8 @@ export interface ConvoTool {
   asks?: ConvoAsk[]
   answers?: string[]
   agent_id?: string // (Agent, Task) the subagent it sent off: its own conversation can be read
+  sub_status?: string // (Agent, Task) terminal state from async completion notice ('done' | 'failed' | 'interrupted')
+  ended_at?: string // (Agent, Task) RFC3339 timestamp when the subagent finished
   report?: string // (a subagent's last call) what it hands back
   report_cut?: boolean
   // (ExitPlanMode) the plan put to the person (plan_cut: only its start), its file

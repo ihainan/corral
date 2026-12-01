@@ -1515,6 +1515,9 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
   background: color-mix(in srgb, var(--term-fg) 3%, var(--term-bg));
   overflow: hidden;
 }
+.convo-subbatch.is-flush {
+  margin: 2px 0 0 0; max-width: 100%;
+}
 .convo-subbatch-head {
   display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0;
   padding: 6px 10px; border: 0; background: none; color: var(--term-fg-2);
@@ -1535,6 +1538,7 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 .convo-subbatch-stat.is-running { color: var(--term-accent-text); }
 .convo-subbatch-stat.is-done { color: var(--term-ok-text); }
 .convo-subbatch-stat.is-failed { color: var(--term-danger-text); }
+.convo-subbatch-stat.is-interrupted { color: var(--term-warn-text); }
 .convo-subbatch-time { color: var(--term-fg-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .convo-subbatch-list {
   list-style: none; margin: 0; padding: 4px 0;
@@ -1557,6 +1561,7 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 .convo-subbatch-dot.is-running { background: var(--term-accent-text); animation: agent-dot 1.6s ease-in-out infinite; }
 .convo-subbatch-dot.is-done { background: var(--term-ok-text); }
 .convo-subbatch-dot.is-failed { background: var(--term-danger-text); }
+.convo-subbatch-dot.is-interrupted { background: var(--term-warn-text); }
 .convo-subbatch-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .convo-subbatch-top { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
 .convo-subbatch-title {
@@ -1586,6 +1591,7 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
   .convo-subbatch-dot, .convo-subbatch-dot.is-done { forced-color-adjust: none; background: CanvasText; animation: none; }
   .convo-subbatch-dot.is-running { background: none; box-shadow: inset 0 0 0 1.5px CanvasText; }
   .convo-subbatch-dot.is-failed { border-radius: 0; transform: rotate(45deg); }
+  .convo-subbatch-dot.is-interrupted { border-radius: 0; }
 }
 @media (pointer: coarse) { .convo-work-head, .convo-step-head { padding: 8px 0; } }
 .convo-work-head:hover, .convo-step-head:hover { color: var(--term-fg); }

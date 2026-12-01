@@ -46,7 +46,7 @@ import { attach, ATTACH_LABEL, AttachStrip, PICTURE_PATH, takeOut, type Going } 
 import { answerable, asking, callOut, useConversation, type ConvoEntry } from '../terminal/conversation'
 import { composerUnboundCopyKey } from '../terminal/convoLocateState'
 import { ackBg, answeredHerdr, convoTitles, expectSession, paneWaits, waitingTitle, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, paneTitle, readSessionsNow, readsLog, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
-import { normalizeProjectPath, reorderPinned, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type RowCmds, type RowTask } from '../terminal/agentOrder'
+import { normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type RowCmds, type RowTask } from '../terminal/agentOrder'
 import { agentStatusMark, convoLastUserMs, keepTmuxBg, mergeRowTasks, readTmuxBg, reconcileAgentStatus, type AgentStatusMark, type TmuxBgCacheEntry } from '../terminal/sideState'
 import { conversationReadable, prefetchConversation } from '../terminal/conversation'
 import { holdTermMode, tmuxKey } from '../terminal/chatSend'
@@ -150,7 +150,7 @@ const PASTE_LINES = 12
 const standalone = window.matchMedia('(display-mode: standalone)').matches || (navigator as { standalone?: boolean }).standalone === true
 // A finished one not seen yet whose turn ended on an API error (a rate
 // limit, the server's error): told apart from one that finished well.
-const failedOf = (r: AgentRow, st: AgentStatus) => (!r.lost && !r.bg && st === 'done' && r.a.failed) || undefined
+const failedOf = (r: AgentRow, st: AgentStatus) => rowFailedOf(r, st)
 // Someone at the window: it has the focus, and was touched — a key, the
 // pointer, a scroll — in the last minute. A finished agent shown on a screen
 // nobody is at is not looked at (workbench 11-23: a page left open on a

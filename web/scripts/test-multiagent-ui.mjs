@@ -16,8 +16,14 @@ const subMod = await loadTs('../src/terminal/subagentSummary.ts')
 const orderMod = await loadTs('../src/terminal/agentOrder.ts')
 const storageMod = await loadTs('../src/storage.ts')
 
-const { summarizeDispatchedSubagents, extractSubagentResultLine } = subMod
 const {
+  collectTurnSubagentBatches,
+  extractSubagentResultLine,
+  isPureSubagentWorkGroup,
+  summarizeDispatchedSubagents,
+} = subMod
+const {
+  allChildrenByParent,
   buildAgentGroups,
   childProgressOf,
   IDLE_CHILDREN_KEEP,
@@ -28,7 +34,7 @@ const {
   splitIdleChildren,
   visibleNavEntries,
 } = orderMod
-const { keptNames, keepNames } = storageMod
+const { keptNames, keepNames, subscribeKeptNames, toggleKeptName } = storageMod
 
 function row(partial) {
   return {
@@ -299,6 +305,273 @@ function row(partial) {
   assert.match(css, /\.convo-subbatch-head \{ min-height: 44px;/)
   assert.match(css, /\.convo-subbatch-row \{ min-height: 44px;/)
   assert.match(css, /\.convo-list-row\.is-child,\s*\.convo-list-row\.is-idle-fold \{ min-height: 44px;/)
+}
+
+// =============================================================================
+// 6. Round-1 Review Regressions (Fixes 1, 2, 3, 4, 5, 9, 10)
+// =============================================================================
+
+// fix1_terminal_states_and_count_invariant
+{
+  const tools = [
+    { id: 'c1', name: 'Agent', title: 'Codex errored', agent_id: 'a1', done: true, sub_status: 'errored', error: true, result: 'boom' },
+    { id: 'c2', name: 'Agent', title: 'Codex not_found', agent_id: 'a2', done: true, sub_status: 'not_found', error: true },
+    { id: 'c3', name: 'Agent', title: 'Codex shutdown', agent_id: 'a3', done: true, sub_status: 'shutdown' },
+    { id: 'c4', name: 'Agent', title: 'Codex completed', agent_id: 'a4', done: true, sub_status: 'completed', result: 'all good' },
+    // Claude sync subagent interrupted before tool_result returned (!done, turn no longer live).
+    { id: 'c5', name: 'Agent', title: 'Claude interrupted sync', done: false },
+  ]
+  const sum = summarizeDispatchedSubagents(tools, { live: false })
+  assert.ok(sum)
+  assert.equal(sum.total, 5)
+  assert.equal(sum.runningCount, 0)
+  assert.equal(sum.doneCount, 1)
+  assert.equal(sum.failedCount, 2)
+  assert.equal(sum.interruptedCount, 2)
+  assert.equal(sum.runningCount + sum.doneCount + sum.failedCount + sum.interruptedCount, sum.total)
+  assert.deepEqual(
+    sum.items.map((x) => x.status),
+    ['failed', 'failed', 'interrupted', 'done', 'interrupted'],
+  )
+
+  // Both Claude sync calls interrupted before returning: must NOT produce total=2 with 0/0/0 counts.
+  const interruptedPair = [
+    { id: 's1', name: 'Agent', title: 'Sync A', done: false },
+    { id: 's2', name: 'Agent', title: 'Sync B', done: false },
+  ]
+  const sumPair = summarizeDispatchedSubagents(interruptedPair, { live: false })
+  assert.ok(sumPair)
+  assert.equal(sumPair.total, 2)
+  assert.equal(sumPair.interruptedCount, 2)
+  assert.equal(sumPair.runningCount + sumPair.doneCount + sumPair.failedCount + sumPair.interruptedCount, sumPair.total)
+
+  // Both zh and en i18n keys must exist for interrupted state.
+  const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
+  assert.match(i18nSrc, /'convo\.subBatch\.interrupted':\s*'\{n\} 个已中断'/)
+  assert.match(i18nSrc, /'convo\.subBatch\.interrupted':\s*'\{n\} interrupted'/)
+  assert.match(i18nSrc, /'convo\.subBatch\.status\.interrupted':\s*'已中断'/)
+  assert.match(i18nSrc, /'convo\.subBatch\.status\.interrupted':\s*'Interrupted'/)
+}
+
+// fix2_dedup_replayed_call_id
+{
+  const replayedSingle = [
+    { id: 'call_same', name: 'Agent', title: 'Check build', agent_id: 'a1', done: false },
+    { id: 'call_same', name: 'Agent', title: 'Check build', agent_id: 'a1', done: true, result: 'OK' },
+  ]
+  // Single subagent replayed twice must NOT be counted as 2 dispatches!
+  assert.equal(summarizeDispatchedSubagents(replayedSingle, { live: false }), null)
+
+  const t0 = Date.parse('2026-12-02T05:00:00.000Z')
+  const t1 = Date.parse('2026-12-02T05:00:10.000Z')
+  const t2 = Date.parse('2026-12-02T05:00:25.000Z')
+  const aFirst = { id: 'call_1', name: 'Agent', title: 'Task 1', agent_id: 'a1', done: false }
+  const aReplay = { id: 'call_1', name: 'Agent', title: 'Task 1', agent_id: 'a1', done: true, result: 'Done 1', ended_at: '2026-12-02T05:00:30.000Z' }
+  const bOnly = { id: 'call_2', name: 'Agent', title: 'Task 2', agent_id: 'a2', done: true, result: 'Done 2', ended_at: '2026-12-02T05:00:40.000Z' }
+  const starts = new Map([
+    [aFirst, t0],
+    [aReplay, t1],
+    [bOnly, t2],
+  ])
+  const sum = summarizeDispatchedSubagents([aFirst, aReplay, bOnly], { live: false, startTimes: starts })
+  assert.ok(sum)
+  assert.equal(sum.total, 2)
+  assert.equal(sum.doneCount, 2)
+  assert.equal(sum.items[0].startMs, t0) // earliest start kept
+  assert.equal(sum.items[0].resultLine, 'Done 1') // freshest result kept
+  assert.equal(sum.totalDurationMs, 40000) // t0 -> 05:00:40
+}
+
+// fix3_monotonic_and_retained_duration
+{
+  const t0 = Date.parse('2026-12-02T05:00:00.000Z')
+  const t30 = Date.parse('2026-12-02T05:00:30.000Z')
+  const t60 = Date.parse('2026-12-02T05:01:00.000Z')
+  const t65 = Date.parse('2026-12-02T05:01:05.000Z')
+  const t80 = Date.parse('2026-12-02T05:01:20.000Z')
+
+  const taskA = { id: 'a', name: 'Agent', title: 'Early Task', agent_id: 'subA', done: true }
+  const taskB = { id: 'b', name: 'Agent', title: 'Later Task', agent_id: 'subB', done: true }
+  const starts = new Map([
+    [taskA, t0],
+    [taskB, t30],
+  ])
+
+  // T=60s: both running -> 60s
+  const s1 = summarizeDispatchedSubagents([taskA, taskB], {
+    live: true,
+    startTimes: starts,
+    running: [
+      { id: 'subA', what: 'Early Task', kind: 'agent', ts: '2026-12-02T05:00:00.000Z' },
+      { id: 'subB', what: 'Later Task', kind: 'agent', ts: '2026-12-02T05:00:30.000Z' },
+    ],
+    now: t60,
+  })
+  assert.equal(s1.totalDurationMs, 60000)
+
+  // T=65s: earlier-started taskA finishes, taskB still running -> MUST stay monotonic at 65s (NOT drop to 35s!)
+  const taskADone = { ...taskA, ended_at: '2026-12-02T05:01:05.000Z' }
+  const starts2 = new Map([
+    [taskADone, t0],
+    [taskB, t30],
+  ])
+  const s2 = summarizeDispatchedSubagents([taskADone, taskB], {
+    live: true,
+    startTimes: starts2,
+    running: [{ id: 'subB', what: 'Later Task', kind: 'agent', ts: '2026-12-02T05:00:30.000Z' }],
+    now: t65,
+  })
+  assert.equal(s2.totalDurationMs, 65000)
+
+  // T=80s: all finished -> final duration retained as earliestStart -> latestEnd (80s), NOT undefined!
+  const taskBDone = { ...taskB, ended_at: '2026-12-02T05:01:20.000Z' }
+  const starts3 = new Map([
+    [taskADone, t0],
+    [taskBDone, t30],
+  ])
+  const s3 = summarizeDispatchedSubagents([taskADone, taskBDone], {
+    live: false,
+    startTimes: starts3,
+    running: [],
+    now: t80 + 10000,
+  })
+  assert.equal(s3.hasRunning, false)
+  assert.equal(s3.totalDurationMs, 80000)
+
+  // Legacy log without ended_at falls back to batchEndMs and still retains final duration.
+  const sFallback = summarizeDispatchedSubagents([taskA, taskB], {
+    live: false,
+    startTimes: starts,
+    batchEndMs: t80,
+    now: t80 + 10000,
+  })
+  assert.equal(sFallback.totalDurationMs, 80000)
+}
+
+// fix4_turn_level_batch_across_interleaved_text
+{
+  const p1 = { kind: 'tool', tool: { id: 'k1', name: 'Agent', title: 'First sub', agent_id: 'a1', done: true } }
+  const p2 = { kind: 'tool', tool: { id: 'k2', name: 'Agent', title: 'Second sub', agent_id: 'a2', done: true } }
+  const p3 = { kind: 'tool', tool: { id: 'k3', name: 'Agent', title: 'Next turn sub', agent_id: 'a3', done: true } }
+  const times = new Map([
+    [p1, '2026-12-02T05:00:00.000Z'],
+    [p2, '2026-12-02T05:00:05.000Z'],
+    [p3, '2026-12-02T05:01:00.000Z'],
+  ])
+  const list = [
+    { kind: 'user', e: { id: 'u1', role: 'user', parts: [] } },
+    { kind: 'work', key: 'w1', steps: [p1], live: false },
+    { kind: 'text', key: 'txt1' },
+    { kind: 'work', key: 'w2', steps: [p2], live: false },
+    { kind: 'answer', key: 'ans1', ts: '2026-12-02T05:00:40.000Z' },
+    // Next turn has only 1 subagent -> must NOT produce a batch.
+    { kind: 'user', e: { id: 'u2', role: 'user', parts: [] } },
+    { kind: 'work', key: 'w3', steps: [p3], live: false },
+    { kind: 'answer', key: 'ans2', ts: '2026-12-02T05:01:20.000Z' },
+  ]
+  const batches = collectTurnSubagentBatches(list, (p) => times.get(p))
+  assert.equal(batches.byWorkKey.has('w1'), true)
+  assert.equal(batches.byWorkKey.get('w1').tools.length, 2)
+  assert.deepEqual(batches.byWorkKey.get('w1').tools.map((x) => x.id), ['k1', 'k2'])
+  assert.equal(batches.byWorkKey.get('w1').turnEndMs, Date.parse('2026-12-02T05:00:40.000Z'))
+  assert.equal(batches.absorbedWorkKeys.has('w2'), true)
+  assert.equal(batches.byWorkKey.has('w3'), false)
+  assert.equal(batches.absorbedWorkKeys.has('w3'), false)
+}
+
+// fix5_cross_tab_fold_state_merge_and_sync
+{
+  const store = new Map()
+  const listeners = new Map()
+  globalThis.window = {
+    localStorage: {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+      removeItem: (k) => store.delete(k),
+    },
+    addEventListener: (type, fn) => {
+      if (!listeners.has(type)) listeners.set(type, new Set())
+      listeners.get(type).add(fn)
+    },
+    removeEventListener: (type, fn) => {
+      listeners.get(type)?.delete(fn)
+    },
+    dispatchEvent: (ev) => {
+      for (const fn of listeners.get(ev.type) ?? []) fn(ev)
+      return true
+    },
+  }
+  const KEY = 'corral.convo.idleOpen'
+  let tabAState = keptNames(KEY)
+  let tabBState = keptNames(KEY)
+  const unsubA = subscribeKeptNames(KEY, (next) => {
+    tabAState = next
+  })
+  const unsubB = subscribeKeptNames(KEY, (next) => {
+    tabBState = next
+  })
+
+  // Tab A opens p1 -> Tab B syncs immediately.
+  tabAState = toggleKeptName(KEY, 'p1')
+  assert.deepEqual(tabAState, ['p1'])
+  assert.deepEqual(tabBState, ['p1'])
+
+  // Tab B opens p2 -> merges with storage instead of overwriting p1!
+  tabBState = toggleKeptName(KEY, 'p2')
+  assert.deepEqual(keptNames(KEY), ['p1', 'p2'])
+  assert.deepEqual(tabAState, ['p1', 'p2'])
+  assert.deepEqual(tabBState, ['p1', 'p2'])
+
+  // Cross-window storage event updates both tabs.
+  store.set(KEY, JSON.stringify(['p2', 'p3']))
+  globalThis.window.dispatchEvent({ type: 'storage', key: KEY })
+  assert.deepEqual(tabAState, ['p2', 'p3'])
+  assert.deepEqual(tabBState, ['p2', 'p3'])
+
+  unsubA()
+  unsubB()
+  delete globalThis.window
+}
+
+// fix9_phone_progress_unaffected_by_search
+{
+  const fullRows = [
+    row({ key: 'p', title: 'Parent Orchestrator', status: 'idle', since: 100 }),
+    row({ key: 'c1', title: 'Match Alpha', status: 'idle', parentKey: 'p', createdAt: 1 }),
+    row({ key: 'c2', title: 'Beta', status: 'idle', parentKey: 'p', createdAt: 2 }),
+    row({ key: 'c3', title: 'Gamma', status: 'idle', parentKey: 'p', createdAt: 3 }),
+    row({ key: 'c4', title: 'Delta', status: 'working', parentKey: 'p', createdAt: 4 }),
+    row({ key: 'c5', title: 'Epsilon', status: 'working', parentKey: 'p', createdAt: 5 }),
+  ]
+  const byParent = allChildrenByParent(fullRows)
+  assert.deepEqual(childProgressOf(byParent.get('p'), 0), { done: 3, total: 5 })
+
+  // Guard: Conversation.tsx must compute progressKids from unfiltered allKidsByParent, not search-filtered allKids.
+  const convoSrc = readFileSync(fileURLToPath(new URL('../src/terminal/Conversation.tsx', import.meta.url)), 'utf8')
+  assert.match(convoSrc, /const progressKids = allKidsByParent\.get\(r\.key\)/)
+}
+
+// fix10_no_duplicate_outer_header_on_pure_subagent_group
+{
+  const a1 = { kind: 'tool', tool: { id: '1', name: 'Agent', title: 'Sub 1', done: true } }
+  const a2 = { kind: 'tool', tool: { id: '2', name: 'Task', title: 'Sub 2', done: true } }
+  const readTool = { kind: 'tool', tool: { id: '3', name: 'Read', title: 'Read foo.ts', done: true } }
+  const thinking = { kind: 'thinking', text: 'Plan next step' }
+  const inlineNote = { id: 'n1', role: 'note', parts: [{ kind: 'text', text: 'Note' }] }
+
+  assert.equal(isPureSubagentWorkGroup([a1, a2]), true)
+  assert.equal(isPureSubagentWorkGroup([a1]), true)
+  assert.equal(isPureSubagentWorkGroup([readTool, a1, a2]), false)
+  assert.equal(isPureSubagentWorkGroup([thinking, a1, a2]), false)
+  assert.equal(isPureSubagentWorkGroup([inlineNote, a1, a2]), false)
+  assert.equal(isPureSubagentWorkGroup([]), false)
+
+  // Source & CSS guard: pure subagent batch omits outer .convo-work-head and renders flush left.
+  const convoSrc = readFileSync(fileURLToPath(new URL('../src/terminal/Conversation.tsx', import.meta.url)), 'utf8')
+  const css = readFileSync(fileURLToPath(new URL('../src/styles/terminal.css', import.meta.url)), 'utf8')
+  assert.match(convoSrc, /if \(turnBatch && pureSubagent && !open && !asks\)/)
+  assert.match(convoSrc, /className="convo-work is-subbatch-only"/)
+  assert.match(css, /\.convo-subbatch\.is-flush \{\s*margin: 2px 0 0 0; max-width: 100%;\s*\}/)
 }
 
 console.log('multiagent-ui: all tests passed')

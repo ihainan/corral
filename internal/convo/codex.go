@@ -103,6 +103,18 @@ type Codex struct {
 	// provs: code-mode calls out whose commands are shown meanwhile, by
 	// call id: the entry that has them.
 	provs map[string]*Entry
+	// subTools / subEnded: spawn_agent tools and terminal subagent_notification
+	// results keyed by Codex agent UUID, so errored / not_found / shutdown /
+	// completed notifications update the originating dispatch tool (even across
+	// Prepend).
+	subTools map[string]*Tool
+	subEnded map[string]codexSubEnd
+}
+
+type codexSubEnd struct {
+	status string
+	at     string
+	text   string
 }
 
 type codexPlan struct {
@@ -276,8 +288,9 @@ func (c *Codex) leftGoing(r *codexRow, ts []*Tool, out codexOut) {
 
 // subagentEnded: what Codex tells the conversation of a subagent of its
 // (a "user" message of its own, not the person's): one that has ended —
-// any state but still running — is no longer running.
-func (c *Codex) subagentEnded(text string) {
+// any state but still running — is no longer running, and its terminal state
+// ("done", "failed", "interrupted") is recorded back onto its spawn_agent tool.
+func (c *Codex) subagentEnded(text, at string) {
 	text = strings.TrimSpace(text)
 	if !strings.HasPrefix(text, "<subagent_notification>") || !strings.HasSuffix(text, "</subagent_notification>") {
 		return
@@ -310,7 +323,57 @@ func (c *Codex) subagentEnded(text string) {
 			return
 		}
 	}
+	termStatus := "done"
+	var msg string
+	for _, k := range states {
+		if len(of) > 0 {
+			var s string
+			if json.Unmarshal(of[k], &s) == nil && strings.TrimSpace(s) != "" && msg == "" {
+				msg = s
+			}
+		}
+		switch k {
+		case "errored", "not_found", "failed":
+			termStatus = "failed"
+		case "shutdown", "stopped", "cancelled", "canceled", "interrupted":
+			if termStatus != "failed" {
+				termStatus = "interrupted"
+			}
+		}
+	}
+	end := codexSubEnd{status: termStatus, at: at, text: msg}
+	if c.subEnded == nil {
+		c.subEnded = map[string]codexSubEnd{}
+	}
+	if _, had := c.subEnded[n.Agent]; !had && len(c.subEnded) >= maxRunning*4 {
+		for k := range c.subEnded {
+			delete(c.subEnded, k)
+			break
+		}
+	}
+	c.subEnded[n.Agent] = end
+	if t := c.subTools[n.Agent]; t != nil {
+		c.applyCodexSubEnd(t, end)
+	}
 	c.endRun(n.Agent)
+}
+
+func (c *Codex) applyCodexSubEnd(t *Tool, end codexSubEnd) {
+	if t == nil {
+		return
+	}
+	t.SubStatus = end.status
+	if end.status == "failed" {
+		t.Error = true
+	}
+	if end.at != "" {
+		t.EndedAt = end.at
+	}
+	if end.text != "" && (t.Result == "" || strings.HasPrefix(strings.TrimSpace(t.Result), `{"agent_id"`)) {
+		t.setResult(clean(end.text))
+		t.ResultLines = lineCount(end.text)
+	}
+	c.touch([]*Tool{t})
 }
 
 // Status is "busy" while a turn goes on, "idle" after it, "" when no row
@@ -511,6 +574,25 @@ func (c *Codex) Prepend(other Parser) {
 		}
 		if _, there := c.seen[id]; !there {
 			c.seen[id] = t
+		}
+	}
+	for id, t := range o.subTools {
+		if end, ok := c.subEnded[id]; ok {
+			c.applyCodexSubEnd(t, end)
+		}
+		if c.subTools == nil {
+			c.subTools = map[string]*Tool{}
+		}
+		if _, there := c.subTools[id]; !there && len(c.subTools) < maxRunning*4 {
+			c.subTools[id] = t
+		}
+	}
+	for id, end := range o.subEnded {
+		if c.subEnded == nil {
+			c.subEnded = map[string]codexSubEnd{}
+		}
+		if _, there := c.subEnded[id]; !there && len(c.subEnded) < maxRunning*4 {
+			c.subEnded[id] = end
 		}
 	}
 	if o.title != "" { // (its first message is the session's first)
@@ -1380,7 +1462,7 @@ func (c *Codex) item(r *codexRow, p *codexPayload) {
 	case "message":
 		if p.Role == "user" {
 			for _, b := range codexContent(p.Content) {
-				c.subagentEnded(b.Text)
+				c.subagentEnded(b.Text, r.Timestamp)
 			}
 		}
 		if p.Role != "assistant" {
@@ -1615,7 +1697,18 @@ func (c *Codex) answer(ts []*Tool, out codexOut) {
 				if n := clean(sent.Nickname); n != "" && !strings.HasPrefix(t.Title, n) {
 					t.Title = clip(strings.TrimSuffix(n+": "+t.Title, ": "), maxTitle)
 				}
+				if c.subTools == nil {
+					c.subTools = map[string]*Tool{}
+				}
+				if len(c.subTools) < maxRunning*4 {
+					c.subTools[t.AgentID] = t
+				}
+				if end, ok := c.subEnded[t.AgentID]; ok {
+					c.applyCodexSubEnd(t, end)
+				}
 			}
+		} else if t.Name == "Agent" && failed && out.at != "" && t.EndedAt == "" {
+			t.EndedAt = out.at
 		}
 		if failed && t.Name == "TodoWrite" {
 			for j := len(c.plans) - 1; j >= 0; j-- {

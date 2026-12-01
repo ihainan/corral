@@ -268,30 +268,41 @@ export function sortRows(rows: ConvoListRow[], sort: SidebarSort = 'recent'): Co
 // Stable child ordering under a parent: children waiting for the user
 // (live-blocked) come first; the rest are ordered by creation time ascending
 // so switching between working and idle never causes rows to jump around.
+// Ties (identical or missing createdAt) break by stable row key (never input
+// index, because upstream lists are pre-sorted by live status).
 export function sortChildren(kids: ConvoListRow[]): ConvoListRow[] {
-  return kids
-    .map((r, i) => [r, i] as const)
-    .sort(([a, i], [b, j]) => {
-      const ab = isLiveBlocked(a) ? 0 : 1
-      const bb = isLiveBlocked(b) ? 0 : 1
-      if (ab !== bb) return ab - bb
-      const ac = a.createdAt && a.createdAt > 0 ? a.createdAt : Number.MAX_SAFE_INTEGER
-      const bc = b.createdAt && b.createdAt > 0 ? b.createdAt : Number.MAX_SAFE_INTEGER
-      if (ac !== bc) return ac - bc
-      return i - j
-    })
-    .map(([r]) => r)
+  return [...kids].sort((a, b) => {
+    const ab = isLiveBlocked(a) ? 0 : 1
+    const bb = isLiveBlocked(b) ? 0 : 1
+    if (ab !== bb) return ab - bb
+    const ac = a.createdAt && a.createdAt > 0 ? a.createdAt : Number.MAX_SAFE_INTEGER
+    const bc = b.createdAt && b.createdAt > 0 ? b.createdAt : Number.MAX_SAFE_INTEGER
+    if (ac !== bc) return ac - bc
+    return a.key.localeCompare(b.key, undefined, { numeric: true })
+  })
+}
+
+// Preserves the last-turn API failure marker across `done` -> `idle` (after the
+// user views the failed agent) until the agent runs again or leaves failed
+// state, so failed children are never miscounted as completed or folded into
+// idle rows. (Unread red-dot styling in agentStatusMark checks `done` separately.)
+export function rowFailedOf(
+  r: { lost?: boolean; bg?: string; a: { failed?: string } },
+  st: string,
+): string | undefined {
+  return (!r.lost && !r.bg && (st === 'done' || st === 'idle') && r.a.failed) || undefined
 }
 
 // Idle child row folding under an expanded parent: when more than 2 idle,
-// non-current, non-pinned, non-failed, non-working, non-blocked children exist,
-// keep the first 2 individually and fold the excess into one expandable row.
+// non-current, non-split, non-pinned, non-failed, non-working, non-blocked
+// children exist, keep the first 2 individually and fold the excess into one
+// expandable row.
 export const IDLE_CHILDREN_KEEP = 2
 
 export const idleFoldKey = (parentKey: string) => `idle-fold:${parentKey}`
 
 export function isFoldableIdleChild(r: ConvoListRow): boolean {
-  if (r.current || pinned(r)) return false
+  if (r.current || r.inSplit || pinned(r)) return false
   if (isLiveBlocked(r) || isStaleBlocked(r)) return false
   if (working(r) || r.bg === 'running') return false
   if (r.failed) return false
@@ -350,6 +361,40 @@ export function childProgressOf(children: readonly ConvoListRow[], cliRunningCou
 
 export function showMobileChildProgress(viewportWidth: number, isFlat: boolean): boolean {
   return isFlat && viewportWidth < 760
+}
+
+// Maps each root parent key to all of its live descendants from the full
+// unfiltered row list (so mobile progress badges always reflect true completion
+// counts regardless of search filtering or sidebarNestChildren).
+export function allChildrenByParent(rows: readonly ConvoListRow[]): Map<string, ConvoListRow[]> {
+  const map = new Map<string, ConvoListRow[]>()
+  const byKey = new Map<string, ConvoListRow>()
+  for (const r of rows) byKey.set(r.key, r)
+  for (const r of rows) {
+    if (!r.parentKey || r.parentKey === r.key) continue
+    let cur: string | undefined = r.parentKey
+    let root: string | undefined
+    const seen = new Set<string>([r.key])
+    let steps = 0
+    while (cur && steps < 16) {
+      if (seen.has(cur)) {
+        root = undefined
+        break
+      }
+      seen.add(cur)
+      const p = byKey.get(cur)
+      if (!p) break
+      root = p.key
+      cur = p.parentKey
+      steps++
+    }
+    if (root) {
+      const list = map.get(root) ?? []
+      list.push(r)
+      map.set(root, list)
+    }
+  }
+  return map
 }
 
 // A group's rows in their order: the latest to change first (those waiting
@@ -848,7 +893,7 @@ export function visibleNavEntries(rows: ConvoListRow[], opts?: OrderOpts): NavEn
       const r = list[i]
       if (seen.has(r.key)) continue
       if (r.nestDepth === 1) {
-        if (collapsed && r.nestedParentKey && collapsed.has(r.nestedParentKey) && !r.current && !isLiveBlocked(r)) {
+        if (collapsed && r.nestedParentKey && collapsed.has(r.nestedParentKey) && !r.current && !r.inSplit && !isLiveBlocked(r)) {
           continue
         }
         seen.add(r.key)
@@ -867,7 +912,7 @@ export function visibleNavEntries(rows: ConvoListRow[], opts?: OrderOpts): NavEn
       if (isParentCollapsed) {
         for (const k of kids) {
           if (seen.has(k.key)) continue
-          if (!k.current && !isLiveBlocked(k)) continue
+          if (!k.current && !k.inSplit && !isLiveBlocked(k)) continue
           seen.add(k.key)
           out.push({ kind: 'row', key: k.key, row: k })
         }
