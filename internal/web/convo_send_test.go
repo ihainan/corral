@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -646,5 +647,225 @@ taken
 				}
 			}
 		})
+	}
+}
+
+// End-to-end send tests for Claude Code "!" shell-mode commands across both
+// tmux and herdr paths using the full convoGatedCommand script and fake pane
+// stubs: matching pasted shell-mode box sends Enter and exits 0; modified
+// content in the box refuses Enter and exits 16 (exitOwnerTyped).
+func TestConvoGatedBangShellMode(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("no python3")
+	}
+	if _, err := os.Stat("/proc/self/stat"); err != nil {
+		t.Skip("no /proc")
+	}
+
+	readFixture := func(name string) []byte {
+		b, err := os.ReadFile(filepath.Join("testdata", "view", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	idleScreen := readFixture("shell-00-idle.txt")
+	pastedScreen := readFixture("shell-01-pasted.txt")
+	afterScreen := readFixture("shell-02-after.txt")
+	longPastedScreen := readFixture("shell-03-long-pasted.txt")
+	tamperedScreen := []byte(strings.Replace(string(pastedScreen), "echo hello-bang && pwd", "echo tampered && pwd", 1))
+
+	shortCmd := "!echo hello-bang && pwd"
+	longCmd := `!(umask 077; read "u?Keycloak 管理员用户名："; read -s "p?密码："; echo; printf "KC_ADMIN_USER=%s\nKC_ADMIN_PASS=%s\n" "$u" "$p" > /dev/null; echo 已保存)`
+
+	// Start one foreground pty process carrying both HERDR_PANE_ID and TMUX_PANE
+	// so front() succeeds for both herdr and tmux paths.
+	homeDir := t.TempDir()
+	child := exec.Command("python3", "-c", `
+import os, pty, signal, sys, time
+m, s = pty.openpty()
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    import fcntl, termios
+    fcntl.ioctl(s, termios.TIOCSCTTY, 0)
+    os.dup2(s, 0); os.dup2(s, 1); os.dup2(s, 2)
+    os.close(m); os.close(s)
+    os.write(3, f"{os.getpid()}\n".encode())
+    os.close(3)
+    while True:
+        time.sleep(10)
+os.close(s)
+signal.signal(signal.SIGTERM, lambda *_: (os.kill(pid, signal.SIGTERM), sys.exit(0)))
+while True:
+    time.sleep(10)
+`)
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child.ExtraFiles = []*os.File{pw}
+	child.Env = append(os.Environ(), "HERDR_PANE_ID=p1", "TMUX_PANE=%1", "HOME="+homeDir)
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pw.Close()
+	defer func() {
+		_ = child.Process.Kill()
+		_ = child.Wait()
+	}()
+	buf := make([]byte, 32)
+	n, err := pr.Read(buf)
+	pr.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(buf[:n])))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = syscall.Kill(pid, syscall.SIGKILL) }()
+
+	statBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		t.Skip("no /proc")
+	}
+	rest := strings.Fields(string(statBytes)[strings.LastIndex(string(statBytes), ") ")+2:])
+	start, err := strconv.ParseInt(rest[19], 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ttyPath, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/0", pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessDir := filepath.Join(homeDir, ".claude", "sessions")
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sessBody := fmt.Sprintf(`{"sessionId":"%s","status":"idle"}`, sidA)
+	if err := os.WriteFile(filepath.Join(sessDir, fmt.Sprintf("%d.json", pid)), []byte(sessBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, mode := range []string{"tmux", "herdr"} {
+		for _, tc := range []struct {
+			name        string
+			msg         string
+			afterPaste  []byte
+			wantExit    int
+			wantEntered bool
+		}{
+			{"short bang sends enter", shortCmd, pastedScreen, 0, true},
+			{"long wrapped bang sends enter", longCmd, longPastedScreen, 0, true},
+			{"modified content refuses enter", shortCmd, tamperedScreen, exitOwnerTyped, false},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				idleFile := filepath.Join(dir, "idle.txt")
+				pastedFile := filepath.Join(dir, "pasted.txt")
+				afterFile := filepath.Join(dir, "after.txt")
+				stateFile := filepath.Join(dir, "state")
+				logFile := filepath.Join(dir, "ops.log")
+				_ = os.WriteFile(idleFile, idleScreen, 0o600)
+				_ = os.WriteFile(pastedFile, tc.afterPaste, 0o600)
+				_ = os.WriteFile(afterFile, afterScreen, 0o600)
+				_ = os.WriteFile(stateFile, []byte("idle"), 0o600)
+
+				if mode == "tmux" {
+					tmuxStub := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = -u ]; then shift; fi
+case "$1" in
+  display-message)
+    case "$*" in
+      *pane_tty*) printf '%%s\n' %q ;;
+      *session_name*) printf 's1\n' ;;
+    esac
+    exit 0 ;;
+  capture-pane)
+    st=$(cat %q)
+    case "$st" in
+      idle) cat %q ;;
+      pasted) cat %q ;;
+      after) cat %q ;;
+    esac
+    exit 0 ;;
+  load-buffer)
+    printf 'load-buffer\n' >> %q
+    exit 0 ;;
+  paste-buffer)
+    printf 'paste-buffer\n' >> %q
+    printf pasted > %q
+    exit 0 ;;
+  delete-buffer)
+    exit 0 ;;
+  send-keys)
+    printf 'send-keys %%s\n' "$*" >> %q
+    printf after > %q
+    exit 0 ;;
+esac
+exit 0
+`, ttyPath, stateFile, idleFile, pastedFile, afterFile, logFile, logFile, stateFile, logFile, stateFile)
+					if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(tmuxStub), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					herdrStub := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = pane ] && [ "$2" = read ]; then
+  st=$(cat %q)
+  case "$st" in
+    idle) cat %q ;;
+    pasted) cat %q ;;
+    after) cat %q ;;
+  esac
+  exit 0
+fi
+if [ "$1" = pane ] && [ "$2" = send-text ]; then
+  printf 'send-text\n' >> %q
+  printf pasted > %q
+  exit 0
+fi
+if [ "$1" = pane ] && [ "$2" = send-keys ]; then
+  printf 'send-keys %%s\n' "$*" >> %q
+  printf after > %q
+  exit 0
+fi
+exit 0
+`, stateFile, idleFile, pastedFile, afterFile, logFile, stateFile, logFile, stateFile)
+					if err := os.WriteFile(filepath.Join(dir, "herdr"), []byte(herdrStub), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				pane, sess, sock := "%1", "s1", ""
+				if mode == "herdr" {
+					pane, sess, sock = "p1", "", "/run/x.sock"
+				}
+				cmd := convoGatedCommand("free", mode, sess, pane, sock, int64(pid), start, sidA, len(tc.msg), nil, 0)
+				c := exec.Command("sh", "-c", cmd)
+				c.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "XDG_RUNTIME_DIR="+dir, "HOME="+homeDir)
+				c.Stdin = strings.NewReader(tc.msg)
+				out, err := c.CombinedOutput()
+				code := 0
+				var ee *exec.ExitError
+				if errors.As(err, &ee) {
+					code = ee.ExitCode()
+				} else if err != nil {
+					t.Fatalf("unexpected err: %v (%s)", err, out)
+				}
+				if code != tc.wantExit {
+					t.Fatalf("exit = %d, want %d (out=%q)", code, tc.wantExit, out)
+				}
+				opsBytes, _ := os.ReadFile(logFile)
+				ops := string(opsBytes)
+				enterSent := strings.Contains(ops, "Enter") || strings.Contains(ops, "enter")
+				if enterSent != tc.wantEntered {
+					t.Fatalf("enterSent = %v, want %v (ops=%q)", enterSent, tc.wantEntered, ops)
+				}
+			})
+		}
 	}
 }

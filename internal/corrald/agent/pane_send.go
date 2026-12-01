@@ -495,7 +495,11 @@ func (r *gatedRun) owner(after bool) {
 	}
 	r.orOK = true
 	r.osStr = strings.TrimRight(string(raw), "\n")
-	r.oVal = claudeOwner(r.osStr, after)
+	want := ""
+	if after && r.cmd1 == '!' && !r.ls.isKeys {
+		want = string(r.p.Text)
+	}
+	r.oVal = claudeOwnerFor(r.osStr, after, want)
 }
 
 func (r *gatedRun) owned(after, typed bool) int {
@@ -966,7 +970,7 @@ func (r *gatedRun) boxRead() (string, bool) {
 		return "", false
 	}
 	bs := strings.TrimRight(string(raw), "\n")
-	txt, _ := claudeBoxText(bs)
+	txt, _ := claudeBoxTextFor(bs, r.cmd1 == '!')
 	return txt, true
 }
 
@@ -985,7 +989,7 @@ func (r *gatedRun) boxBefore() {
 	}
 	r.b0, _ = claudeBoxText(r.osStr)
 	r.cc = true
-	if r.b0 != "" && !r.ls.haspic {
+	if r.b0 != "" && !r.ls.haspic && r.cmd1 != '!' {
 		bs0 := claudeBoxSqueeze(r.b0)
 		bsw := claudeBoxSqueeze(string(r.p.Text))
 		if bs0 != "" && bs0 == bsw {

@@ -3582,6 +3582,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 /* (The card is the composer there: "answer the question above first" under it says it twice.) */
 .term-root.wb-on .convo-dock .composer.is-asked .agents-chat-why { display: none; }
 .term-root .agents-chat-why.is-note { color: var(--term-fg-3); }
+.term-root .agents-chat-why.is-below { margin: 6px 0 0; }
 /* The send and stop circle on a touch screen: 44 to touch, the circle 38 inside it, no ring drawn round it */
 @media (pointer: coarse) {
   .convo-dock .composer-send, .convo-dock .composer-send:hover { padding: 3px; box-shadow: none; background: var(--accent); background-clip: content-box; }

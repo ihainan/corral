@@ -35,6 +35,9 @@ var ownerCases = []struct {
 	{"list-focus-from-sub.txt", "subagent", "subagent"}, // (main not the one shown: subagent first)
 	{"list-focus-hover-sub.txt", "list", "list"},
 	{"list-focus-main-hover.txt", "list", "list"},
+	// Real Claude Code 2.1.333 shell-mode idle/after screens (normal ❯ prompt unchanged).
+	{"shell-00-idle.txt", "main", "main"},
+	{"shell-02-after.txt", "main", "main"},
 }
 
 // Screens made up for what the real ones above have not shown.
@@ -99,12 +102,25 @@ var ownerMade = []struct {
 var ownerLocale = "C"
 
 func runOwnerAwk(t *testing.T, awk, screen string, after bool) string {
+	return runOwnerAwkWant(t, awk, screen, after, "", false)
+}
+
+func runOwnerAwkWant(t *testing.T, awk, screen string, after bool, want string, passWant bool) string {
 	t.Helper()
 	a := "0"
 	if after {
 		a = "1"
 	}
-	args := []string{"-v", "after=" + a, claudeOwnerAwk}
+	args := []string{"-v", "after=" + a}
+	if passWant {
+		wf := filepath.Join(t.TempDir(), "want")
+		if err := os.WriteFile(wf, []byte(want), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		args = append(args, "-v", "haswant=1", claudeOwnerAwk, wf, "-")
+	} else {
+		args = append(args, claudeOwnerAwk)
+	}
 	if awk == "busybox" {
 		args = append([]string{"awk"}, args...)
 	}
@@ -166,11 +182,98 @@ func runOwnerCases(t *testing.T, check func(name, screen, before, after string))
 func TestAwkHoldsNoQuote(t *testing.T) {
 	for name, prog := range map[string]string{
 		"claudeOwnerAwk":      claudeOwnerAwk,
+		"claudeBoxAwk":        claudeBoxAwk,
 		"claudeBoxSqueezeAwk": claudeBoxSqueezeAwk,
 		"cardRegionAwk":       cardRegionAwk,
 	} {
 		if strings.Contains(prog, "'") {
 			t.Fatalf("%s holds a single quote: the script around it breaks", name)
+		}
+	}
+}
+
+// Claude Code "!" shell mode: pre-Enter (after=true) accepts a "!" prompt box
+// with "! for shell mode" in the footer ONLY when the message being sent starts
+// with "!" and its squeezed text matches the box. Tested against real Claude
+// Code 2.1.333 captures and synthetic guard cases in Go and across all awks.
+func TestClaudeOwnerShellMode(t *testing.T) {
+	var awks []string
+	for _, a := range []string{"gawk", "mawk", "busybox"} {
+		if _, err := exec.LookPath(a); err == nil {
+			awks = append(awks, a)
+		}
+	}
+	readFixture := func(name string) string {
+		b, err := os.ReadFile(filepath.Join("testdata", "view", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	idleScreen := readFixture("shell-00-idle.txt")
+	pastedScreen := readFixture("shell-01-pasted.txt")
+	afterScreen := readFixture("shell-02-after.txt")
+	longPastedScreen := readFixture("shell-03-long-pasted.txt")
+
+	shortCmd := "!echo hello-bang && pwd"
+	shortCmdSpaced := "! echo hello-bang && pwd"
+	longCmd := `!(umask 077; read "u?Keycloak 管理员用户名："; read -s "p?密码："; echo; printf "KC_ADMIN_USER=%s\nKC_ADMIN_PASS=%s\n" "$u" "$p" > /dev/null; echo 已保存)`
+	longCmdSpaced := `! (umask 077; read "u?Keycloak 管理员用户名："; read -s "p?密码："; echo; printf "KC_ADMIN_USER=%s\nKC_ADMIN_PASS=%s\n" "$u" "$p" > /dev/null; echo 已保存)`
+
+	cases := []struct {
+		name     string
+		screen   string
+		after    bool
+		wantText string
+		want     string
+	}{
+		// 01-pasted: matching "!" message on after=true -> main.
+		{"01-pasted matching bang", pastedScreen, true, shortCmd, "main"},
+		{"01-pasted matching bang with space", pastedScreen, true, shortCmdSpaced, "main"},
+		// 01-pasted: rejected before paste, without leading "!", or mismatched content.
+		{"01-pasted before paste", pastedScreen, false, shortCmd, "none"},
+		{"01-pasted non-bang want", pastedScreen, true, "echo hello-bang && pwd", "none"},
+		{"01-pasted leading space before bang", pastedScreen, true, " " + shortCmd, "none"},
+		{"01-pasted empty want", pastedScreen, true, "", "none"},
+		{"01-pasted mismatched content", pastedScreen, true, "!echo other && pwd", "none"},
+
+		// 03-long-pasted (wrapped 2 lines, CJK, quotes, literal \n): matching vs rejected.
+		{"03-long-pasted matching bang", longPastedScreen, true, longCmd, "main"},
+		{"03-long-pasted matching bang with space", longPastedScreen, true, longCmdSpaced, "main"},
+		{"03-long-pasted before paste", longPastedScreen, false, longCmd, "none"},
+		{"03-long-pasted non-bang want", longPastedScreen, true, longCmd[1:], "none"},
+		{"03-long-pasted modified content", longPastedScreen, true, strings.Replace(longCmd, "/dev/null", "/tmp/out", 1), "none"},
+
+		// 00-idle and 02-after: existing judgments unchanged regardless of want.
+		{"00-idle before empty", idleScreen, false, "", "main"},
+		{"00-idle after empty", idleScreen, true, "", "main"},
+		{"00-idle before bang", idleScreen, false, shortCmd, "main"},
+		{"00-idle after bang", idleScreen, true, shortCmd, "main"},
+		{"02-after before empty", afterScreen, false, "", "main"},
+		{"02-after after empty", afterScreen, true, "", "main"},
+		{"02-after after bang", afterScreen, true, shortCmd, "main"},
+
+		// Synthetic guards: footer & view checks stay enforced on shell-mode boxes.
+		{"shell box without shell-mode footer", "──────────\n! echo hi\n──────────\n  ⏸ manual mode on\n", true, "!echo hi", "none"},
+		{"shell box with subagent footer", "──────────\n! echo hi\n──────────\n  ! for shell mode\n  ◯ main\n  ● Explore  reading\n", true, "!echo hi", "subagent"},
+		{"shell box with list focus", "──────────\n! echo hi\n──────────\n  ! for shell mode\n  ↑/↓ to select\n", true, "!echo hi", "list"},
+		{"shell box with permission choice", "──────────\n! echo hi\n──────────\n  ! for shell mode\n  1. Yes\n  2. No\n", true, "!echo hi", "none"},
+		{"shell box with quoted ❯ above, mismatch must not fall through", "──────────\n❯ old\n──────────\nsome answer\n──────────\n! echo hi\n──────────\n  ! for shell mode\n", true, "!echo other", "none"},
+		{"shell box with quoted ❯ above, non-bang must not fall through", "──────────\n❯ old\n──────────\nsome answer\n──────────\n! echo hi\n──────────\n  ! for shell mode\n", true, "hello", "none"},
+		{"bare bang command", "──────────\n!\u00a0\n──────────\n  ! for shell mode\n", true, "!", "main"},
+	}
+
+	for _, loc := range []string{"C", "C.UTF-8"} {
+		ownerLocale = loc
+		for _, tc := range cases {
+			if got := claudeOwnerFor(tc.screen, tc.after, tc.wantText); got != tc.want {
+				t.Errorf("[%s] %s: claudeOwnerFor = %q, want %q", loc, tc.name, got, tc.want)
+			}
+			for _, a := range awks {
+				if got := runOwnerAwkWant(t, a, tc.screen, tc.after, tc.wantText, tc.wantText != ""); got != tc.want {
+					t.Errorf("[%s] %s: %s = %q, want %q", loc, tc.name, a, got, tc.want)
+				}
+			}
 		}
 	}
 }

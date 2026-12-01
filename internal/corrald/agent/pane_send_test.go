@@ -1096,3 +1096,248 @@ func TestCorraldHerdrDevinAltEnterFallbackPolicy(t *testing.T) {
 		}
 	})
 }
+
+func makeFakeClaudeProcRoot(t *testing.T, home, mode, pane, sid, tty string) (procRoot string, pid, start int64) {
+	t.Helper()
+	procRoot = t.TempDir()
+	pid = 5151
+	start = 54321
+
+	pdir := filepath.Join(procRoot, "5151")
+	if err := os.MkdirAll(filepath.Join(pdir, "fd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pdir, "comm"), []byte("claude\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	statRest := "S 1 5151 5151 0 5151 0 0 0 0 0 0 0 0 0 0 0 0 0 54321 0\n"
+	if err := os.WriteFile(filepath.Join(pdir, "stat"), []byte("5151 (claude) "+statRest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	envKey := "HERDR_PANE_ID"
+	if mode == "tmux" {
+		envKey = "TMUX_PANE"
+	}
+	envData := fmt.Sprintf("HOME=%s\x00%s=%s\x00", home, envKey, pane)
+	if err := os.WriteFile(filepath.Join(pdir, "environ"), []byte(envData), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if tty != "" {
+		if err := os.Symlink(tty, filepath.Join(pdir, "fd", "0")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sessDir := filepath.Join(home, ".claude", "sessions")
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sessBody := fmt.Sprintf(`{"sessionId":"%s","status":"idle"}`, sid)
+	if err := os.WriteFile(filepath.Join(sessDir, "5151.json"), []byte(sessBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return procRoot, pid, start
+}
+
+func TestPaneSenderClaudeBangShellMode(t *testing.T) {
+	const sid = "11111111-2222-4333-8444-555555555501"
+	rule := strings.Repeat("─", 80)
+	idleScreen := rule + "\n❯\u00a0\n" + rule + "\n  ⏸ manual mode on · ? for shortcuts\n"
+	pastedScreen := rule + "\n!\u00a0echo hello-bang && pwd\n" + rule + "\n  ! for shell mode\n"
+	tamperedScreen := rule + "\n!\u00a0echo tampered && pwd\n" + rule + "\n  ! for shell mode\n"
+	afterScreen := "! echo hello-bang && pwd\n  ⎿  hello-bang\n\n" + rule + "\n❯\u00a0\n" + rule + "\n  ⏸ manual mode on · ? for shortcuts\n"
+	msg := "!echo hello-bang && pwd"
+
+	for _, tc := range []struct {
+		name        string
+		afterPaste  string
+		wantExit    int
+		wantEntered bool
+	}{
+		{"matching bang sends enter", pastedScreen, 0, true},
+		{"modified content refuses enter", tamperedScreen, 16, false},
+	} {
+		t.Run("herdr/"+tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			uid := uint32(os.Geteuid())
+			procRoot, pid, start := makeFakeClaudeProcRoot(t, home, "herdr", "w1:p1", sid, "")
+			loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
+			if err != nil {
+				t.Fatal(err)
+			}
+			val := NewPathValidator(home, uid, procRoot)
+
+			var mu sync.Mutex
+			state := "idle"
+			enterSent := false
+			sock := startFakeHerdrSocketServer(t, func(method string, params map[string]any) (any, *struct{ Code, Message string }) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch method {
+				case "pane.read":
+					txt := idleScreen
+					if state == "pasted" {
+						txt = tc.afterPaste
+					} else if state == "after" {
+						txt = afterScreen
+					}
+					return map[string]any{"read": map[string]any{"text": txt}}, nil
+				case "pane.send_text":
+					state = "pasted"
+					return map[string]any{"ok": true}, nil
+				case "pane.send_keys":
+					enterSent = true
+					state = "after"
+					return map[string]any{"ok": true}, nil
+				}
+				return map[string]any{"ok": true}, nil
+			})
+			val.UpdateHerdrSockets(LocateScopeFull, []string{sock})
+			ps := NewPaneSender(loc, val, NewTmuxExecutor(home), NewHerdrExecutor(uid, newCapReader(procRoot), val))
+			ps.SetRuntimeDirForTest(t.TempDir())
+			ps.sleepFn = func(ctx context.Context, d time.Duration) error { return nil }
+
+			res := ps.Send(context.Background(), proto.PaneSendParams{
+				OpID:    proto.NewOpID(time.Now()),
+				Mode:    "herdr",
+				Pane:    "w1:p1",
+				Socket:  sock,
+				PID:     pid,
+				Start:   start,
+				SID:     sid,
+				LenSpec: fmt.Sprintf("%d", len(msg)),
+				Text:    []byte(msg),
+				Gate:    "free",
+			})
+			if res.Exit != tc.wantExit {
+				t.Fatalf("exit = %d, want %d", res.Exit, tc.wantExit)
+			}
+			if enterSent != tc.wantEntered {
+				t.Fatalf("enterSent = %v, want %v", enterSent, tc.wantEntered)
+			}
+		})
+
+		t.Run("tmux/"+tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			defer daemon.SetTrustedTmuxCheckRootForTest(home)()
+			uid := uint32(os.Geteuid())
+			const fakeTTY = "/dev/pts/99"
+			procRoot, pid, start := makeFakeClaudeProcRoot(t, home, "tmux", "%1", sid, fakeTTY)
+			loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
+			if err != nil {
+				t.Fatal(err)
+			}
+			val := NewPathValidator(home, uid, procRoot)
+
+			binDir := filepath.Join(home, ".local", "bin")
+			if err := os.MkdirAll(binDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			for _, d := range []string{home, filepath.Join(home, ".local"), binDir} {
+				if err := os.Chmod(d, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stateDir := t.TempDir()
+			idleFile := filepath.Join(stateDir, "idle.txt")
+			pastedFile := filepath.Join(stateDir, "pasted.txt")
+			afterFile := filepath.Join(stateDir, "after.txt")
+			stateFile := filepath.Join(stateDir, "state")
+			enterFile := filepath.Join(stateDir, "enter")
+			_ = os.WriteFile(idleFile, []byte(idleScreen), 0o600)
+			_ = os.WriteFile(pastedFile, []byte(tc.afterPaste), 0o600)
+			_ = os.WriteFile(afterFile, []byte(afterScreen), 0o600)
+			_ = os.WriteFile(stateFile, []byte("idle"), 0o600)
+
+			fakeTmux := filepath.Join(binDir, "tmux")
+			tmuxSrc := filepath.Join(stateDir, "tmux_fake.go")
+			tmuxGo := fmt.Sprintf(`package main
+import (
+	"fmt"
+	"io"
+	"os"
+	"strings"
+)
+func main() {
+	args := os.Args[1:]
+	if len(args) > 0 && args[0] == "-u" {
+		args = args[1:]
+	}
+	if len(args) == 0 {
+		return
+	}
+	switch args[0] {
+	case "display-message":
+		all := strings.Join(args, " ")
+		if strings.Contains(all, "pane_tty") {
+			fmt.Println(%q)
+		} else if strings.Contains(all, "session_name") {
+			fmt.Println("s1")
+		}
+	case "capture-pane":
+		st, _ := os.ReadFile(%q)
+		var p string
+		switch strings.TrimSpace(string(st)) {
+		case "pasted":
+			p = %q
+		case "after":
+			p = %q
+		default:
+			p = %q
+		}
+		b, _ := os.ReadFile(p)
+		os.Stdout.Write(b)
+	case "load-buffer":
+		_, _ = io.Copy(io.Discard, os.Stdin)
+	case "paste-buffer":
+		_ = os.WriteFile(%q, []byte("pasted"), 0o600)
+	case "send-keys":
+		f, _ := os.OpenFile(%q, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if f != nil {
+			fmt.Fprintln(f, strings.Join(args, " "))
+			f.Close()
+		}
+		_ = os.WriteFile(%q, []byte("after"), 0o600)
+	}
+}
+`, fakeTTY, stateFile, pastedFile, afterFile, idleFile, stateFile, enterFile, stateFile)
+			if err := os.WriteFile(tmuxSrc, []byte(tmuxGo), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := exec.Command("go", "build", "-o", fakeTmux, tmuxSrc).CombinedOutput(); err != nil {
+				t.Fatalf("build fake tmux: %v %s", err, out)
+			}
+			if err := os.Chmod(fakeTmux, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			tmuxExec := NewTmuxExecutorWithPath(home, fakeTmux, uid)
+			if gotTTY, err := tmuxExec.QueryPaneTTY(context.Background(), "%1"); err != nil {
+				t.Fatalf("fake tmux QueryPaneTTY failed: %v (out=%q)", err, gotTTY)
+			}
+
+			ps := NewPaneSender(loc, val, tmuxExec, NewHerdrExecutor(uid, newCapReader(procRoot), val))
+			ps.SetRuntimeDirForTest(t.TempDir())
+			ps.sleepFn = func(ctx context.Context, d time.Duration) error { return nil }
+
+			res := ps.Send(context.Background(), proto.PaneSendParams{
+				OpID:    proto.NewOpID(time.Now()),
+				Mode:    "tmux",
+				Session: "s1",
+				Pane:    "%1",
+				PID:     pid,
+				Start:   start,
+				SID:     sid,
+				LenSpec: fmt.Sprintf("%d", len(msg)),
+				Text:    []byte(msg),
+				Gate:    "free",
+			})
+			if res.Exit != tc.wantExit {
+				t.Fatalf("exit = %d, want %d", res.Exit, tc.wantExit)
+			}
+			enterBytes, _ := os.ReadFile(enterFile)
+			enterSent := strings.Contains(string(enterBytes), "Enter")
+			if enterSent != tc.wantEntered {
+				t.Fatalf("enterSent = %v, want %v (log=%q)", enterSent, tc.wantEntered, string(enterBytes))
+			}
+		})
+	}
+}

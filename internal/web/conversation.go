@@ -4372,7 +4372,11 @@ owner() {
   if [ "$mode" = tmux ]; then os=$(tmux -u capture-pane -p -t "$p" 2>/dev/null 9>&-) || { os=; o=none; return 0; }
   else os=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || { os=; o=none; return 0; }; fi
   or=1
-  o=$(printf '%s\n' "$os" | awk -v after="$1" 'OWNERAWK' 2>/dev/null) || o=none
+  if [ "$1" = 1 ] && [ "${cmd1:-}" = '!' ] && [ -n "${f:-}" ] && [ -f "$f" ]; then
+    o=$(printf '%s\n' "$os" | awk -v after=1 -v haswant=1 'OWNERAWK' "$f" - 2>/dev/null) || o=none
+  else
+    o=$(printf '%s\n' "$os" | awk -v after="$1" 'OWNERAWK' 2>/dev/null) || o=none
+  fi
 }
 # (Claude Code's own: a text typed only where its input box is plainly the
 # conversation's — not a subagent's shown in front, nor a list holding the
@@ -4747,7 +4751,11 @@ cc= b0= b1=
 boxread() {
   if [ "$mode" = tmux ]; then bs=$(tmux -u capture-pane -p -t "$p" 2>/dev/null 9>&-) || return 1
   else bs=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || return 1; fi
-  bx=$(printf '%s\n' "$bs" | awk 'BOXAWK')
+  if [ "${cmd1:-}" = '!' ]; then
+    bx=$(printf '%s\n' "$bs" | awk -v bang=1 'BOXAWK')
+  else
+    bx=$(printf '%s\n' "$bs" | awk 'BOXAWK')
+  fi
 }
 # (Before the paste: its box as it was, empty or a greyed suggestion — only
 # where the screen shows Claude Code's own conversation box. When the greyed
@@ -4759,7 +4767,7 @@ boxbefore() {
   owner 0
   [ "$o" = main ] || return 0
   b0=$(printf '%s\n' "$os" | awk 'BOXAWK') && cc=1
-  if [ -n "$b0" ] && [ -z "$haspic" ]; then
+  if [ -n "$b0" ] && [ -z "$haspic" ] && [ "${cmd1:-}" != '!' ]; then
     bs0=$(printf '%s' "$b0" | awk 'SQUEEZEAWK')
     bsw=$(awk 'SQUEEZEAWK' "$f")
     [ -n "$bs0" ] && [ "$bs0" = "$bsw" ] && b1=$b0

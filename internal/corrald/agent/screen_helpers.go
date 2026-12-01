@@ -20,6 +20,7 @@ var (
 	// Claude owner / box / palette patterns (convo_view.go).
 	ownerRuleRe        = regexp.MustCompile(`^[ \t]*(?:────────|━━━━━━━━)`)
 	ownerPromptRe      = regexp.MustCompile(`^[ \t]*❯`)
+	ownerShellPromptRe = regexp.MustCompile(`^[ \t]*!(?:[ \t\x{00a0}]|$)`)
 	ownerOtherMainRe   = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?◯ main(?:[ \t]|$)`)
 	ownerStopMainRe    = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?◯ main[ \t]*$`)
 	ownerListCursorRe  = regexp.MustCompile(`^[ \t]*❯[ \t]+(?:◯|●) `)
@@ -155,17 +156,21 @@ func ownerModeLine(l string) bool {
 	return strings.HasPrefix(t, "⏵") || strings.HasPrefix(t, "⏸") || strings.HasPrefix(ownerSqueeze(l), "?forshortcuts")
 }
 
-func ownerBoxStatus(foot []string, agents []bool) bool {
+func ownerKeysLine(foot []string, agents []bool) string {
 	last := ""
 	for k, l := range foot {
 		if agents[k] {
-			return ownerModeLine(last)
+			return last
 		}
 		if ownerSqueeze(l) != "" {
 			last = l
 		}
 	}
-	return false
+	return ""
+}
+
+func ownerBoxStatus(foot []string, agents []bool) bool {
+	return ownerModeLine(ownerKeysLine(foot, agents))
 }
 
 func ownerPlaceholder(box []string) bool {
@@ -183,6 +188,17 @@ func ownerPlaceholder(box []string) bool {
 
 // claudeOwner mirrors claudeOwnerAwk on `printf '%s\n' "$os"`.
 func claudeOwner(osStr string, after bool) string {
+	return claudeOwnerFor(osStr, after, "")
+}
+
+// claudeOwnerFor mirrors claudeOwnerAwk with optional want text for "!"
+// shell-mode matching (convo_view.go).
+func claudeOwnerFor(osStr string, after bool, want string) string {
+	bang := after && strings.HasPrefix(want, "!")
+	wantSq := ""
+	if bang {
+		wantSq = claudeBoxSqueeze(want)
+	}
 	lines := strings.Split(osStr, "\n")
 	for k, l := range lines {
 		lines[k] = strings.TrimSuffix(l, "\r")
@@ -192,7 +208,9 @@ func claudeOwner(osStr string, after bool) string {
 		n--
 	}
 	for i := n - 1; i >= 1; i-- {
-		if !ownerPromptRe.MatchString(lines[i]) || !ownerRuleRe.MatchString(lines[i-1]) {
+		isMain := ownerPromptRe.MatchString(lines[i])
+		isShell := !isMain && ownerShellPromptRe.MatchString(lines[i])
+		if (!isMain && !isShell) || !ownerRuleRe.MatchString(lines[i-1]) {
 			continue
 		}
 		end := -1
@@ -206,18 +224,21 @@ func claudeOwner(osStr string, after bool) string {
 			continue
 		}
 		foot := lines[end+1 : n]
+		var saidB strings.Builder
+		for _, l := range foot {
+			saidB.WriteString(ownerSqueeze(l))
+		}
+		said := saidB.String()
+		if isShell && !strings.Contains(said, "!forshellmode") {
+			continue
+		}
 		for _, l := range foot {
 			if ownerOtherMainRe.MatchString(l) {
 				return "subagent"
 			}
 		}
 		agents := ownerAgents(foot)
-		var saidB strings.Builder
-		for _, l := range foot {
-			saidB.WriteString(ownerSqueeze(l))
-		}
-		said := saidB.String()
-		hover := ownerBoxStatus(foot, agents)
+		hover := ownerBoxStatus(foot, agents) || (isShell && strings.HasPrefix(ownerSqueeze(ownerKeysLine(foot, agents)), "!forshellmode"))
 		for k, l := range foot {
 			if ownerListCursorRe.MatchString(l) && !(hover && agents[k]) {
 				return "list"
@@ -243,6 +264,19 @@ func claudeOwner(osStr string, after bool) string {
 		}
 		if other > claudeOwnerFoot {
 			return "none"
+		}
+		if isShell {
+			if !bang {
+				return "none"
+			}
+			var boxB strings.Builder
+			for j := i; j < end; j++ {
+				boxB.WriteString(ownerSqueeze(lines[j]))
+			}
+			if boxB.String() != wantSq {
+				return "none"
+			}
+			return "main"
 		}
 		shown := false
 		for k, l := range foot {
@@ -330,12 +364,20 @@ func firstNonSpaceByte(s string) int {
 // had trailing newlines stripped by shell command substitution).
 // Returns (textWithoutTrailingNewline, found).
 func claudeBoxText(bs string) (string, bool) {
+	return claudeBoxTextFor(bs, false)
+}
+
+// claudeBoxTextFor mirrors claudeBoxAwk with optional bang=true (for "!"
+// shell-mode boxes in boxRead after pasting a "!" command).
+func claudeBoxTextFor(bs string, bang bool) (string, bool) {
 	lines := strings.Split(bs, "\n")
 	for k, l := range lines {
 		lines[k] = strings.TrimSuffix(l, "\r")
 	}
 	for i := len(lines) - 1; i >= 1; i-- {
-		if !ownerPromptRe.MatchString(lines[i]) || !ownerRuleRe.MatchString(lines[i-1]) {
+		isMain := ownerPromptRe.MatchString(lines[i])
+		isShell := !isMain && bang && ownerShellPromptRe.MatchString(lines[i])
+		if (!isMain && !isShell) || !ownerRuleRe.MatchString(lines[i-1]) {
 			continue
 		}
 		end := -1
@@ -348,18 +390,35 @@ func claudeBoxText(bs string) (string, bool) {
 		if end < 0 {
 			continue
 		}
+		if isShell {
+			var footB strings.Builder
+			for j := end + 1; j < len(lines); j++ {
+				footB.WriteString(ownerSqueeze(lines[j]))
+			}
+			if !strings.Contains(footB.String(), "!forshellmode") {
+				continue
+			}
+		}
 		var b strings.Builder
 		for j := i; j < end; j++ {
 			t := lines[j]
 			if j == i {
-				t = ownerPromptRe.ReplaceAllString(t, "")
+				if isShell {
+					t = strings.TrimPrefix(strings.TrimLeft(t, " \t"), "!")
+				} else {
+					t = ownerPromptRe.ReplaceAllString(t, "")
+				}
 			}
 			if j > i {
 				b.WriteByte('\n')
 			}
-			b.WriteString(strings.Join(strings.FieldsFunc(t, func(r rune) bool {
+			norm := strings.Join(strings.FieldsFunc(t, func(r rune) bool {
 				return r == ' ' || r == '\t' || r == '\u00a0'
-			}), " "))
+			}), " ")
+			if j == i && isShell {
+				b.WriteString("\t!")
+			}
+			b.WriteString(norm)
 		}
 		return b.String(), true
 	}
