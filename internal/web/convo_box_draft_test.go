@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -229,6 +230,11 @@ while True:
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The forked child leads its own session, outside the job's process group;
+	// killing the python parent (SIGKILL: its SIGTERM handler never runs) ends it
+	// only by the hangup of the pty, which did not come in a sandboxed run (two
+	// left behind, 12-01). Ended by its pid as well.
+	defer func() { _ = syscall.Kill(pid, syscall.SIGKILL) }()
 	statBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
 		t.Skip("no /proc")
