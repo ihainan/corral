@@ -168,6 +168,19 @@ export function shouldOfferHerdrInstall(caps?: { herdr?: string; herdr_version?:
   return false
 }
 
+// Format a known allowlisted platform label ("Linux · riscv64"), returning ""
+// when OS or architecture is missing or "other" so the UI shows a generic
+// unsupported-OS message instead of raw remote strings or "other".
+export function formatHerdrPlatform(
+  status?: Pick<HerdrInstallStatusLike, 'os' | 'arch' | 'machine'> | null,
+): string {
+  const os = status?.os && status.os !== 'other' ? status.os : ''
+  const arch = status?.arch && status.arch !== 'other' ? status.arch : ''
+  const machine = status?.machine && status.machine !== 'other' ? status.machine : ''
+  if (!os || (!arch && !machine)) return ''
+  return `${os} · ${arch || machine}`
+}
+
 // Clear temporary password state unconditionally as soon as a POST request is
 // dispatched, so network failures or API errors never retain the password in
 // component state or the input field.

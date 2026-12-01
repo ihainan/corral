@@ -16,6 +16,7 @@ async function loadTS(rel) {
 
 const {
   classifyHerdrInstallView,
+  formatHerdrPlatform,
   herdrErrorKey,
   herdrStepIndex,
   herdrStepLabelKey,
@@ -198,6 +199,21 @@ const { tmuxInstallCommand } = await loadTS('src/terminal/accessHint.ts')
   assert.ok(
     dlgSrc.includes('submitHerdrInstallRequest') && dlgSrc.includes("clearPassword: () => setPassword('')"),
     'HerdrInstallDialog must clear password unconditionally via submitHerdrInstallRequest',
+  )
+}
+
+// 9. Regression (fix2 #1): allowlisted "other" platform values never display "other" or raw strings.
+{
+  assert.equal(formatHerdrPlatform({ os: 'Linux', arch: 'riscv64', machine: 'riscv64' }), 'Linux · riscv64')
+  assert.equal(formatHerdrPlatform({ os: 'macOS', arch: 'arm64' }), 'macOS · arm64')
+  assert.equal(formatHerdrPlatform({ os: 'other', arch: 'other', machine: 'other' }), '')
+  assert.equal(formatHerdrPlatform({ os: 'Linux', arch: 'other', machine: 'other' }), '')
+  assert.equal(formatHerdrPlatform({ os: 'other', arch: 'amd64', machine: 'x86_64' }), '')
+  assert.equal(formatHerdrPlatform({ os: '', arch: '' }), '')
+  const dlgSrc = readSrc('src/components/HerdrInstallDialog.tsx')
+  assert.ok(
+    dlgSrc.includes('formatHerdrPlatform(status)') && dlgSrc.includes("t('herdrInstall.unsupportedOtherBody')"),
+    'HerdrInstallDialog must use formatHerdrPlatform and unsupportedOtherBody for allowlisted other values',
   )
 }
 

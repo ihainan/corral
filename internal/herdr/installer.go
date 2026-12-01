@@ -211,8 +211,27 @@ if [ "$M" = "replace" ]; then
   exit 0
 fi
 if ln "$T" "$F" 2>/dev/null; then
-  rm -f -- "$T" 2>/dev/null || true
-  say result ok
+  if [ -d "$F" ]; then
+    b=${T##*/}
+    if [ -n "$b" ] && [ -f "$F/$b" ] && [ ! -L "$F/$b" ] && [ "$F/$b" -ef "$T" ]; then
+      rm -f -- "$F/$b" 2>/dev/null || true
+    fi
+    say error target_invalid
+    say detail "target is a directory"
+    exit 0
+  fi
+  if [ -f "$F" ] && [ ! -L "$F" ] && [ "$F" -ef "$T" ]; then
+    rm -f -- "$T" 2>/dev/null || true
+    say result ok
+    exit 0
+  fi
+  say error place_failed
+  say detail "atomic link failed"
+  exit 0
+fi
+if [ -d "$F" ]; then
+  say error target_invalid
+  say detail "target is a directory"
   exit 0
 fi
 if [ -e "$F" ] || [ -L "$F" ]; then
@@ -246,9 +265,14 @@ find "$D" -maxdepth 1 -type f -name ".herdr.tmp.*" -mmin "+$M" -exec rm -f -- {}
 say result ok
 `
 
-// StaleTempAgeMinutes is the minimum age (in minutes) of leftover .herdr.tmp.*
-// files in ~/.local/bin before a new installation run prunes them.
-var StaleTempAgeMinutes = 10
+// StaleTempAgeMinutes is passed to `find -mmin +N` when pruning leftover
+// .herdr.tmp.* files in ~/.local/bin before a new install run.
+// We use +9 rather than +10 because BusyBox truncates file age to whole minutes
+// (+10 misses files aged 10-11 minutes), macOS rounds up, and GNU compares in
+// seconds. +9 guarantees every file older than 10 minutes is pruned; at worst
+// a 9-10 minute leftover temp file is removed, which is safe because per-host
+// install locking prevents a concurrent install's temp file.
+var StaleTempAgeMinutes = 9
 
 // ProbeInstallCommand builds the remote pre-install probe command.
 func ProbeInstallCommand(nonce string) string {
@@ -384,8 +408,8 @@ func ParseInstallProbe(out, nonce string) *HostProbe {
 		distro = strings.Trim(SanitizePrintableASCII(kv["distro_like"], 32), "\"'")
 	}
 	return &HostProbe{
-		OS:           SanitizePrintableASCII(kv["os"], 32),
-		Machine:      SanitizePrintableASCII(kv["machine"], 32),
+		OS:           FriendlyOS(kv["os"]),
+		Machine:      AllowlistedMachine(kv["machine"]),
 		Home:         cleanLine(kv["home"], 512),
 		UID:          uid,
 		HomeWritable: kv["home_writable"] == "1",

@@ -130,7 +130,7 @@ func (d *Dist) Select(rawOS, rawMachine string) (*PlatformBinary, *InstallError)
 			Code:    ErrCodeUnknownPlatform,
 			OS:      FriendlyOS(rawOS),
 			Arch:    arch,
-			Machine: SanitizePrintableASCII(rawMachine, 32),
+			Machine: AllowlistedMachine(rawMachine),
 			Detail:  "could not determine host operating system or architecture",
 		}
 	}
@@ -140,7 +140,7 @@ func (d *Dist) Select(rawOS, rawMachine string) (*PlatformBinary, *InstallError)
 			Code:    ErrCodeUnsupportedPlatform,
 			OS:      FriendlyOS(rawOS),
 			Arch:    arch,
-			Machine: SanitizePrintableASCII(rawMachine, 32),
+			Machine: AllowlistedMachine(rawMachine),
 			Detail:  "no bundled herdr binary for this platform",
 		}
 	}
@@ -201,26 +201,20 @@ func AuditArch(raw string) string {
 	}
 }
 
-// NormalizeOS maps `uname -s` output to a canonical lowercase OS token.
+// NormalizeOS maps `uname -s` output strictly to an allowlisted lowercase OS
+// token, "" if empty, or "other" for anything unrecognized.
 func NormalizeOS(raw string) string {
+	return AuditOS(raw)
+}
+
+// FriendlyOS maps raw `uname -s` strictly to an allowlisted user-facing OS name
+// ("Linux", "macOS", "FreeBSD", "OpenBSD", "NetBSD", "Windows"), "" if empty,
+// or "other" for anything unrecognized.
+func FriendlyOS(raw string) string {
 	s := strings.ToLower(SanitizePrintableASCII(raw, 32))
 	switch s {
 	case "":
 		return ""
-	case "linux":
-		return "linux"
-	case "darwin", "macos":
-		return "darwin"
-	default:
-		return s
-	}
-}
-
-// FriendlyOS turns raw `uname -s` into an allowlisted user-friendly OS name,
-// or printable ASCII truncated to 32 bytes for unknown OS values.
-func FriendlyOS(raw string) string {
-	s := SanitizePrintableASCII(raw, 32)
-	switch strings.ToLower(s) {
 	case "darwin", "macos":
 		return "macOS"
 	case "linux":
@@ -234,12 +228,13 @@ func FriendlyOS(raw string) string {
 	case "windows":
 		return "Windows"
 	default:
-		return s
+		return "other"
 	}
 }
 
-// NormalizeArch maps `uname -m` output to a canonical architecture name
-// (printable ASCII truncated to 32 bytes for unknown architectures).
+// NormalizeArch maps `uname -m` output strictly to an allowlisted canonical
+// architecture name ("amd64", "arm64", "386", "arm", "riscv64", "ppc64le",
+// "s390x"), "" if empty, or "other" for anything unrecognized.
 func NormalizeArch(machine string) string {
 	m := strings.ToLower(SanitizePrintableASCII(machine, 32))
 	switch m {
@@ -260,7 +255,25 @@ func NormalizeArch(machine string) string {
 	case "s390x":
 		return "s390x"
 	default:
+		return "other"
+	}
+}
+
+// AllowlistedMachine maps raw `uname -m` strictly to an allowlisted machine
+// token, "" if empty, or "other" for anything unrecognized.
+func AllowlistedMachine(raw string) string {
+	m := strings.ToLower(SanitizePrintableASCII(raw, 32))
+	switch m {
+	case "":
+		return ""
+	case "x86_64", "amd64", "x64",
+		"aarch64", "arm64", "arm64e",
+		"i386", "i486", "i586", "i686", "x86",
+		"armv7l", "armv7", "armv6l", "armhf", "arm",
+		"riscv64", "ppc64le", "s390x":
 		return m
+	default:
+		return "other"
 	}
 }
 

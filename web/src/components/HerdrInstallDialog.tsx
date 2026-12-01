@@ -6,6 +6,7 @@ import { copyText, Dialog, Field } from './ui'
 import { HERDR_INSTALL_CMD } from '../terminal/accessHint'
 import {
   classifyHerdrInstallView,
+  formatHerdrPlatform,
   HERDR_MIN_VERSION,
   herdrErrorKey,
   herdrStepIndex,
@@ -170,7 +171,7 @@ export function HerdrInstallDialog({
     i: stepInfo.current,
     n: stepInfo.total,
   })
-  const platformText = [status?.os, status?.arch || status?.machine].filter(Boolean).join(' · ')
+  const platformText = formatHerdrPlatform(status)
 
   const title =
     view === 'running'
@@ -367,9 +368,11 @@ export function HerdrInstallDialog({
         {view === 'unsupported' && (
           <>
             <p className="lead">
-              {status?.error === 'unknown_platform' || !platformText
+              {status?.error === 'unknown_platform'
                 ? t('herdrInstall.unknownPlatformBody')
-                : t('herdrInstall.unsupportedBody', { platform: platformText })}
+                : !platformText
+                  ? t('herdrInstall.unsupportedOtherBody')
+                  : t('herdrInstall.unsupportedBody', { platform: platformText })}
             </p>
             {manualBox}
             <div className="dialog-actions">

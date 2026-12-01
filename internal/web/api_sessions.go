@@ -209,6 +209,7 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 	noMux := false
 	if choice == nil {
 		// What the host has. Nothing to choose from: a plain shell.
+		probeStartedAt := time.Now()
 		hc := probeHost(ctx, client)
 		if ctx.Err() != nil {
 			client.Close()
@@ -218,7 +219,7 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 		// Use the picker probe only for this dialog's display — do NOT persist
 		// un-nonced probe output into the host's cached capabilities.
 		if !hc.Unknown && !hc.Herdr {
-			s.clearStaleSucceededHerdrInstall(u.ID, h.ID)
+			s.clearStaleSucceededHerdrInstall(u.ID, h.ID, probeStartedAt)
 		}
 		liveCaps := mergeChoicesIntoCapabilities(h.Capabilities, hc, time.Now().Unix())
 		corraldRunning := s.corraldRunningHosts(ctx, u.ID)[h.ID]

@@ -572,20 +572,42 @@ func TestHerdrInstallSanitizesRemoteOutputInAuditAndStatus(t *testing.T) {
 		t.Fatalf("want failed unsupported_platform, got %+v", done)
 	}
 
-	// Status os/machine must be printable ASCII <= 32 bytes; detail must be fixed gateway text.
+	// Status os/arch/machine must strictly be allowlisted ("other" for unknown
+	// values, never echoing raw remote strings); detail must be fixed gateway text.
+	statusResp := alice.do("GET", fmt.Sprintf("/api/hosts/%d/install-herdr", hostID), nil)
+	mustStatus(t, statusResp, http.StatusOK, "get sanitized failed status")
 	for _, field := range []string{"os", "arch", "machine"} {
 		val, _ := done[field].(string)
-		if len(val) > 32 {
-			t.Fatalf("status.%s length %d > 32: %q", field, len(val), val)
+		if val != "other" {
+			t.Fatalf("status.%s = %q, want %q", field, val, "other")
 		}
-		for i := 0; i < len(val); i++ {
-			if val[i] < 0x20 || val[i] > 0x7e {
-				t.Fatalf("status.%s contains non-printable/non-ASCII byte 0x%x: %q", field, val[i], val)
-			}
-		}
+	}
+	if strings.Contains(string(statusResp.Body), "EvilOS") || strings.Contains(string(statusResp.Body), "weird") || strings.Contains(string(statusResp.Body), "script") {
+		t.Fatalf("status response leaked raw remote string: %s", string(statusResp.Body))
 	}
 	if detail, _ := done["detail"].(string); detail != "no bundled herdr binary for this platform" {
 		t.Fatalf("unexpected status detail (must be fixed text): %q", detail)
+	}
+
+	// Known allowlisted but unsupported platform (e.g. Linux + riscv64) keeps
+	// its allowlisted values, while unknown values map to "other".
+	if got := herdr.FriendlyOS("EvilOS"); got != "other" {
+		t.Fatalf("FriendlyOS(EvilOS) = %q, want other", got)
+	}
+	if got := herdr.NormalizeArch("mips64el"); got != "other" {
+		t.Fatalf("NormalizeArch(mips64el) = %q, want other", got)
+	}
+	if got := herdr.AllowlistedMachine("mips64el"); got != "other" {
+		t.Fatalf("AllowlistedMachine(mips64el) = %q, want other", got)
+	}
+	if got := herdr.FriendlyOS("Linux"); got != "Linux" {
+		t.Fatalf("FriendlyOS(Linux) = %q, want Linux", got)
+	}
+	if got := herdr.NormalizeArch("riscv64"); got != "riscv64" {
+		t.Fatalf("NormalizeArch(riscv64) = %q, want riscv64", got)
+	}
+	if got := herdr.AllowlistedMachine("x86_64"); got != "x86_64" {
+		t.Fatalf("AllowlistedMachine(x86_64) = %q, want x86_64", got)
 	}
 
 	// Audit log must ONLY contain allowlisted os="other" and arch="other" (zero hostile strings).
@@ -667,10 +689,20 @@ func TestHerdrInstallPrunesStaleTempFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if herdr.StaleTempAgeMinutes != 9 {
+		t.Fatalf("StaleTempAgeMinutes = %d, want 9", herdr.StaleTempAgeMinutes)
+	}
+	staleCmd := herdr.CleanStaleTempCommand("nonce123", binDir, herdr.StaleTempAgeMinutes)
+	if !strings.Contains(staleCmd, `-mmin "+$M"`) || !strings.HasSuffix(staleCmd, " '9'") {
+		t.Fatalf("CleanStaleTempCommand should pass +9 via -mmin \"+$M\" and arg '9', got: %s", staleCmd)
+	}
+
 	oldTime := time.Now().Add(-20 * time.Minute)
+	borderlineOldTime := time.Now().Add(-10*time.Minute - 30*time.Second)
 	freshTime := time.Now().Add(-1 * time.Minute)
 
 	staleTmp := filepath.Join(binDir, ".herdr.tmp.stale111")
+	borderlineTmp := filepath.Join(binDir, ".herdr.tmp.stale10m30s")
 	freshTmp := filepath.Join(binDir, ".herdr.tmp.fresh222")
 	unrelatedOld := filepath.Join(binDir, "other-tool")
 	symlinkTarget := filepath.Join(home, "keep-me")
@@ -681,6 +713,7 @@ func TestHerdrInstallPrunesStaleTempFiles(t *testing.T) {
 		t time.Time
 	}{
 		{staleTmp, oldTime},
+		{borderlineTmp, borderlineOldTime},
 		{freshTmp, freshTime},
 		{unrelatedOld, oldTime},
 		{symlinkTarget, oldTime},
@@ -711,6 +744,9 @@ func TestHerdrInstallPrunesStaleTempFiles(t *testing.T) {
 
 	if _, err := os.Stat(staleTmp); !os.IsNotExist(err) {
 		t.Fatalf("stale temp file %s should have been deleted, err=%v", staleTmp, err)
+	}
+	if _, err := os.Stat(borderlineTmp); !os.IsNotExist(err) {
+		t.Fatalf("10m30s temp file %s should have been deleted under +9, err=%v", borderlineTmp, err)
 	}
 	if _, err := os.Stat(freshTmp); err != nil {
 		t.Fatalf("fresh temp file %s should NOT have been deleted: %v", freshTmp, err)
@@ -788,5 +824,244 @@ func TestHerdrInstallReinstallAfterUninstallAndRefresh(t *testing.T) {
 	done2 := waitHerdrInstallDone(t, alice, hostID)
 	if done2["state"] != herdrInstallSucceeded || done2["installed_version"] != "0.9.5" {
 		t.Fatalf("reinstall failed: %+v", done2)
+	}
+}
+
+// Regression (fix2 #2): when ~/.local/bin/herdr turns into a directory (or
+// symlink to a directory) before placement — including right at the moment `ln`
+// runs — placement must report target_invalid, leave zero leftover files inside
+// the directory, preserve any existing files inside it, and clean up the temp
+// file in ~/.local/bin.
+func TestHerdrInstallRaceTargetBecomesDirectory(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("uses local POSIX sh execution")
+	}
+
+	t.Run("directory created before placement", func(t *testing.T) {
+		home := t.TempDir()
+		srv := testutil.StartSSHServer(t, "alice", "alice-pass", home)
+		srv.HandleExec(testutil.ShellExec(home, func(string) bool { return true }))
+		c := dialHerdrTestSSH(t, srv)
+		dist := makeFakeHerdrDist(t, fakeHerdrOKScript)
+
+		finalPath := filepath.Join(home, ".local", "bin", "herdr")
+		_, ierr := herdr.Install(context.Background(), c, dist, herdr.InstallOptions{
+			TestHookBeforePlace: func() error {
+				return os.Mkdir(finalPath, 0o755)
+			},
+		})
+		if ierr == nil || ierr.Code != herdr.ErrCodeTargetInvalid {
+			t.Fatalf("want target_invalid, got %+v", ierr)
+		}
+		dirEntries, err := os.ReadDir(finalPath)
+		if err != nil {
+			t.Fatalf("readdir %s: %v", finalPath, err)
+		}
+		if len(dirEntries) != 0 {
+			t.Fatalf("expected directory %s to have no leftover files, got %v", finalPath, dirEntries)
+		}
+		binEntries, _ := os.ReadDir(filepath.Join(home, ".local", "bin"))
+		for _, e := range binEntries {
+			if strings.HasPrefix(e.Name(), ".herdr.tmp.") {
+				t.Fatalf("leftover temp file in ~/.local/bin: %s", e.Name())
+			}
+		}
+	})
+
+	t.Run("TOCTOU directory created right as ln runs", func(t *testing.T) {
+		home := t.TempDir()
+		realLn, err := exec.LookPath("ln")
+		if err != nil {
+			t.Skip("ln not found in PATH")
+		}
+		// Wrap `ln` in PATH so `[ ! -d "$F" ]` passes first, then `$F` becomes
+		// a directory containing an existing user file right before real `ln`
+		// executes — forcing `ln "$T" "$F"` to create `$F/$(basename "$T")`.
+		wrapDir := t.TempDir()
+		wrapLn := filepath.Join(wrapDir, "ln")
+		script := fmt.Sprintf("#!/bin/sh\nmkdir -p \"$2\"\necho keep > \"$2/user-keep.txt\"\nexec %q \"$@\"\n", realLn)
+		if err := os.WriteFile(wrapLn, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		origPath := os.Getenv("PATH")
+		srv := testutil.StartSSHServer(t, "alice", "alice-pass", home)
+		srv.HandleExec(testutil.ShellExec(home, func(string) bool { return true }, "PATH="+wrapDir+":"+origPath))
+		c := dialHerdrTestSSH(t, srv)
+		dist := makeFakeHerdrDist(t, fakeHerdrOKScript)
+
+		finalPath := filepath.Join(home, ".local", "bin", "herdr")
+		_, ierr := herdr.Install(context.Background(), c, dist, herdr.InstallOptions{})
+		if ierr == nil || ierr.Code != herdr.ErrCodeTargetInvalid {
+			t.Fatalf("want target_invalid on TOCTOU directory race, got %+v", ierr)
+		}
+		dirEntries, err := os.ReadDir(finalPath)
+		if err != nil {
+			t.Fatalf("readdir %s: %v", finalPath, err)
+		}
+		if len(dirEntries) != 1 || dirEntries[0].Name() != "user-keep.txt" {
+			t.Fatalf("expected only user-keep.txt inside %s (no .herdr.tmp.* residue), got %v", finalPath, dirEntries)
+		}
+		binEntries, _ := os.ReadDir(filepath.Join(home, ".local", "bin"))
+		for _, e := range binEntries {
+			if strings.HasPrefix(e.Name(), ".herdr.tmp.") {
+				t.Fatalf("leftover temp file in ~/.local/bin: %s", e.Name())
+			}
+		}
+	})
+
+	t.Run("TOCTOU symlink to directory created right as ln runs", func(t *testing.T) {
+		home := t.TempDir()
+		realDir := filepath.Join(home, "some-real-dir")
+		if err := os.MkdirAll(realDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		realLn, err := exec.LookPath("ln")
+		if err != nil {
+			t.Skip("ln not found in PATH")
+		}
+		wrapDir := t.TempDir()
+		wrapLn := filepath.Join(wrapDir, "ln")
+		script := fmt.Sprintf("#!/bin/sh\nln_real=%q\n\"$ln_real\" -s %q \"$2\" 2>/dev/null || true\nexec \"$ln_real\" \"$@\"\n", realLn, realDir)
+		if err := os.WriteFile(wrapLn, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		origPath := os.Getenv("PATH")
+		srv := testutil.StartSSHServer(t, "alice", "alice-pass", home)
+		srv.HandleExec(testutil.ShellExec(home, func(string) bool { return true }, "PATH="+wrapDir+":"+origPath))
+		c := dialHerdrTestSSH(t, srv)
+		dist := makeFakeHerdrDist(t, fakeHerdrOKScript)
+
+		_, ierr := herdr.Install(context.Background(), c, dist, herdr.InstallOptions{})
+		if ierr == nil || ierr.Code != herdr.ErrCodeTargetInvalid {
+			t.Fatalf("want target_invalid on symlink-to-directory race, got %+v", ierr)
+		}
+		dirEntries, err := os.ReadDir(realDir)
+		if err != nil {
+			t.Fatalf("readdir %s: %v", realDir, err)
+		}
+		if len(dirEntries) != 0 {
+			t.Fatalf("expected symlink target dir %s to have zero residue, got %v", realDir, dirEntries)
+		}
+	})
+}
+
+// Regression (fix2 #3): a "herdr missing" probe that STARTED BEFORE installation
+// completed must NOT clear the newly succeeded install status when it finishes
+// late; only a missing probe started AFTER installation completed clears it.
+func TestHerdrInstallEarlierMissingProbeDoesNotClearSucceeded(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("uses local POSIX sh execution")
+	}
+
+	h := newHarness(t)
+	h.srv.SetHerdrDist(makeFakeHerdrDist(t, fakeHerdrOKScript))
+	alice := h.member(h.admin(), "alice")
+
+	home := t.TempDir()
+	srv := h.sshServer(home)
+	cleanPath := makeCleanSysPath(t)
+	srv.HandleExec(testutil.ShellExec(home, func(string) bool { return true }, "PATH="+cleanPath))
+
+	r := alice.do("POST", "/api/hosts", map[string]any{
+		"name": "race-probe-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass",
+	})
+	mustStatus(t, r, http.StatusCreated, "create host")
+	hostID := int64(r.json()["id"].(float64))
+
+	// Capture a timestamp strictly before the install finishes, simulating a
+	// probe that started before installation completed.
+	earlierProbeStartedAt := time.Now().Add(-2 * time.Second)
+
+	r = alice.do("POST", fmt.Sprintf("/api/hosts/%d/install-herdr", hostID), map[string]any{})
+	mustStatus(t, r, http.StatusAccepted, "start install")
+	done := waitHerdrInstallDone(t, alice, hostID)
+	if done["state"] != herdrInstallSucceeded {
+		t.Fatalf("install failed: %+v", done)
+	}
+
+	// Look up the owner & host record so we can exercise maybeCacheHostCapabilities
+	// directly with the earlier-started probe returning late after install succeeded.
+	users, err := h.store.ListUsers(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var aliceID int64
+	for _, u := range users {
+		if u.Username == "alice" {
+			aliceID = u.ID
+			break
+		}
+	}
+	hostRec, err := h.store.Host(context.Background(), aliceID, hostID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Late-arriving missing probe that started BEFORE completion must NOT clear succeeded.
+	h.srv.maybeCacheHostCapabilities(context.Background(), aliceID, hostID, hostRec, &store.HostCapabilities{
+		Herdr:     store.CapMissing,
+		CheckedAt: earlierProbeStartedAt.Unix(),
+	}, earlierProbeStartedAt)
+
+	r = alice.do("GET", fmt.Sprintf("/api/hosts/%d/install-herdr", hostID), nil)
+	mustStatus(t, r, http.StatusOK, "get status after earlier probe returns late")
+	if r.json()["state"] != herdrInstallSucceeded {
+		t.Fatalf("earlier-started missing probe must NOT clear succeeded state, got %+v", r.json())
+	}
+
+	// Also verify same-second (<= completedAt) cached missing capabilities on GET do not clear it.
+	h.srv.herdrInstall.mu.Lock()
+	completedAt := h.srv.herdrInstall.jobs[[2]int64{aliceID, hostID}].completedAt
+	h.srv.herdrInstall.mu.Unlock()
+	if completedAt.IsZero() {
+		t.Fatal("expected completedAt to be recorded on succeeded job")
+	}
+	sameSecEarly := completedAt.Add(-time.Millisecond)
+	h.srv.maybeCacheHostCapabilities(context.Background(), aliceID, hostID, hostRec, &store.HostCapabilities{
+		Herdr:     store.CapMissing,
+		CheckedAt: completedAt.Unix(),
+	}, sameSecEarly)
+
+	r = alice.do("GET", fmt.Sprintf("/api/hosts/%d/install-herdr", hostID), nil)
+	mustStatus(t, r, http.StatusOK, "get status after same-second earlier probe")
+	if r.json()["state"] != herdrInstallSucceeded {
+		t.Fatalf("same-second earlier missing probe must NOT clear succeeded state, got %+v", r.json())
+	}
+
+	// 2. A missing probe that started AFTER install completed MUST clear succeeded.
+	afterProbeStartedAt := completedAt.Add(time.Millisecond)
+	h.srv.maybeCacheHostCapabilities(context.Background(), aliceID, hostID, hostRec, &store.HostCapabilities{
+		Herdr:     store.CapMissing,
+		CheckedAt: afterProbeStartedAt.Unix(),
+	}, afterProbeStartedAt)
+
+	r = alice.do("GET", fmt.Sprintf("/api/hosts/%d/install-herdr", hostID), nil)
+	mustStatus(t, r, http.StatusOK, "get status after later missing probe")
+	if r.json()["state"] != herdrInstallIdle {
+		t.Fatalf("missing probe started after install completed must clear succeeded to idle, got %+v", r.json())
+	}
+
+	// 3. Verify GET's cached-capability check also clears when CheckedAt is
+	// strictly later than completedAt (without calling clearStaleSucceededHerdrInstall).
+	r = alice.do("POST", fmt.Sprintf("/api/hosts/%d/install-herdr", hostID), map[string]any{})
+	mustStatus(t, r, http.StatusAccepted, "second install")
+	done2 := waitHerdrInstallDone(t, alice, hostID)
+	if done2["state"] != herdrInstallSucceeded {
+		t.Fatalf("second install failed: %+v", done2)
+	}
+	h.srv.herdrInstall.mu.Lock()
+	completedAt2 := h.srv.herdrInstall.jobs[[2]int64{aliceID, hostID}].completedAt
+	h.srv.herdrInstall.mu.Unlock()
+	if _, err := h.store.SaveHostCapabilitiesIfMatch(context.Background(), aliceID, hostID, hostRec.Address, hostRec.Port, hostRec.Username, hostRec.JumpHostID, &store.HostCapabilities{
+		Herdr:     store.CapMissing,
+		CheckedAt: completedAt2.Unix() + 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r = alice.do("GET", fmt.Sprintf("/api/hosts/%d/install-herdr", hostID), nil)
+	mustStatus(t, r, http.StatusOK, "get status with strictly newer cached missing capabilities")
+	if r.json()["state"] != herdrInstallIdle {
+		t.Fatalf("GET with newer cached missing capabilities must clear succeeded to idle, got %+v", r.json())
 	}
 }

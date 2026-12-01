@@ -55,9 +55,10 @@ type hostCheck struct {
 	Installed    string                  `json:"installed,omitempty"` // (install-key: "added" or "present")
 	Switched     bool                    `json:"switched,omitempty"`  // (install-key with switch_to_key: host updated to key auth)
 	Host         *store.Host             `json:"host,omitempty"`      // (updated host when Switched is true)
-	Capabilities *store.HostCapabilities `json:"capabilities,omitempty"`
-	JumpHostID   int64                   `json:"jump_host_id,omitempty"`
-	JumpHostName string                  `json:"jump_host_name,omitempty"`
+	Capabilities   *store.HostCapabilities `json:"capabilities,omitempty"`
+	JumpHostID     int64                   `json:"jump_host_id,omitempty"`
+	JumpHostName   string                  `json:"jump_host_name,omitempty"`
+	probeStartedAt time.Time
 }
 
 // hostCheckTarget is what reaching the form's host takes, as dialForOpen
@@ -180,11 +181,16 @@ func (s *Server) checkDial(ctx context.Context, form *store.Host, t sshx.Target)
 	t.Jump = jt
 	res, err := sshx.Dial(ctx, s.guard, t)
 	var caps *store.HostCapabilities
+	var probeStartedAt time.Time
 	if res != nil && res.Client != nil {
 		if err == nil && !t.ProbeOnly {
 			// Reuse the already-authenticated SSH connection to inspect host
 			// capabilities (tmux/herdr versions, OS/arch) before closing it.
-			caps = probeHostCapabilities(ctx, res.Client, time.Now().Unix())
+			// Record probe start time before running the remote check so a
+			// probe started before a herdr install succeeded cannot later wipe
+			// the succeeded install state.
+			probeStartedAt = time.Now()
+			caps = probeHostCapabilities(ctx, res.Client, probeStartedAt.Unix())
 		}
 		res.Client.Close()
 	}
@@ -195,7 +201,7 @@ func (s *Server) checkDial(ctx context.Context, form *store.Host, t sshx.Target)
 	switch {
 	case err == nil:
 		// (Probing a host whose password is asked each time, and let in with none: said.)
-		return hostCheck{OK: true, Fingerprint: seen, LoginTested: !t.ProbeOnly, Open: t.ProbeOnly, Capabilities: caps}, nil
+		return hostCheck{OK: true, Fingerprint: seen, LoginTested: !t.ProbeOnly, Open: t.ProbeOnly, Capabilities: caps, probeStartedAt: probeStartedAt}, nil
 	case errors.Is(err, sshx.ErrProbed):
 		return hostCheck{OK: true, Fingerprint: seen}, nil
 	}
@@ -238,7 +244,7 @@ func (s *Server) apiTestHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if c.OK && c.Capabilities != nil && b.ID != 0 {
-		s.maybeCacheHostCapabilities(ctx, currentUser(r).ID, b.ID, form, c.Capabilities)
+		s.maybeCacheHostCapabilities(ctx, currentUser(r).ID, b.ID, form, c.Capabilities, c.probeStartedAt)
 	}
 	s.audit(r, "host.test", hostTarget(form), checkDetail(b.ID, c))
 	writeJSON(w, http.StatusOK, c)
@@ -246,12 +252,12 @@ func (s *Server) apiTestHost(w http.ResponseWriter, r *http.Request) {
 
 // maybeCacheHostCapabilities atomically persists probed capabilities on a saved
 // host only if its endpoint and username still match what was just checked.
-func (s *Server) maybeCacheHostCapabilities(ctx context.Context, ownerID, hostID int64, form *store.Host, caps *store.HostCapabilities) {
+func (s *Server) maybeCacheHostCapabilities(ctx context.Context, ownerID, hostID int64, form *store.Host, caps *store.HostCapabilities, probeStartedAt time.Time) {
 	if caps == nil || hostID == 0 {
 		return
 	}
 	if updated, err := s.store.SaveHostCapabilitiesIfMatch(ctx, ownerID, hostID, form.Address, form.Port, form.Username, form.JumpHostID, caps); err == nil && updated && caps.Herdr == store.CapMissing {
-		s.clearStaleSucceededHerdrInstall(ownerID, hostID)
+		s.clearStaleSucceededHerdrInstall(ownerID, hostID, probeStartedAt)
 	}
 }
 
@@ -439,7 +445,7 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if c.OK && c.Capabilities != nil && b.ID != 0 {
-		s.maybeCacheHostCapabilities(ctx, u.ID, b.ID, form, c.Capabilities)
+		s.maybeCacheHostCapabilities(ctx, u.ID, b.ID, form, c.Capabilities, c.probeStartedAt)
 		if c.Host != nil {
 			if refreshed, err := s.store.Host(ctx, u.ID, b.ID); err == nil {
 				s.enrichHosts(ctx, u.ID, refreshed)

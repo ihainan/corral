@@ -49,9 +49,10 @@ type herdrInstallStatus struct {
 }
 
 type herdrInstallJob struct {
-	status  herdrInstallStatus
-	running bool
-	cancel  context.CancelFunc
+	status      herdrInstallStatus
+	running     bool
+	completedAt time.Time
+	cancel      context.CancelFunc
 }
 
 type herdrInstallManager struct {
@@ -103,12 +104,16 @@ func (s *Server) forgetUserHerdrInstall(ownerID int64) {
 }
 
 // clearStaleSucceededHerdrInstall drops a completed succeeded install record
-// when a subsequent host capability refresh or live probe observes that herdr
-// is no longer installed on the host, so the user can reinstall cleanly.
-func (s *Server) clearStaleSucceededHerdrInstall(ownerID, hostID int64) {
+// only when a herdr-missing probe that started AFTER the install completed
+// observes that herdr is no longer installed on the host, so an earlier-started
+// probe finishing late cannot wipe out a newly succeeded install.
+func (s *Server) clearStaleSucceededHerdrInstall(ownerID, hostID int64, probeStartedAt time.Time) {
+	if probeStartedAt.IsZero() {
+		return
+	}
 	key := [2]int64{ownerID, hostID}
 	s.herdrInstall.mu.Lock()
-	if j := s.herdrInstall.jobs[key]; j != nil && !j.running && j.status.State == herdrInstallSucceeded {
+	if j := s.herdrInstall.jobs[key]; j != nil && !j.running && j.status.State == herdrInstallSucceeded && !j.completedAt.IsZero() && probeStartedAt.After(j.completedAt) {
 		delete(s.herdrInstall.jobs, key)
 	}
 	s.herdrInstall.mu.Unlock()
@@ -155,11 +160,15 @@ func (s *Server) apiGetHerdrInstall(w http.ResponseWriter, r *http.Request) {
 
 	s.herdrInstall.mu.Lock()
 	j := s.herdrInstall.jobs[key]
-	// If the host's cached capabilities report herdr is missing after a
-	// previous install succeeded (e.g. user uninstalled herdr and refreshed
-	// capabilities), discard the stale succeeded record so installation is
-	// offered again instead of staying stuck on "herdr installed".
-	if j != nil && !j.running && j.status.State == herdrInstallSucceeded && h.Capabilities != nil && h.Capabilities.Herdr == store.CapMissing {
+	// If the host's cached capabilities report herdr is missing from a probe
+	// strictly newer than this install's completion time, discard the stale
+	// succeeded record so installation is offered again instead of staying stuck
+	// on "herdr installed". Earlier-started probes (CheckedAt <= completedAt) do
+	// not clear it.
+	if j != nil && !j.running && j.status.State == herdrInstallSucceeded &&
+		!j.completedAt.IsZero() &&
+		h.Capabilities != nil && h.Capabilities.Herdr == store.CapMissing &&
+		h.Capabilities.CheckedAt > j.completedAt.Unix() {
 		delete(s.herdrInstall.jobs, key)
 		j = nil
 	}
@@ -311,7 +320,11 @@ func (s *Server) finishHerdrJob(key [2]int64, job *herdrInstallJob, fn func(*her
 		return
 	}
 	fn(&job.status)
-	job.status.UpdatedAt = time.Now().Unix()
+	now := time.Now()
+	job.status.UpdatedAt = now.Unix()
+	if job.status.State == herdrInstallSucceeded {
+		job.completedAt = now
+	}
 	job.running = false
 	job.cancel = nil
 }
@@ -398,7 +411,7 @@ func (s *Server) runHerdrInstallJob(
 	if ierr != nil {
 		safeOS := herdr.FriendlyOS(ierr.OS)
 		safeArch := herdr.NormalizeArch(ierr.Arch)
-		safeMachine := herdr.SanitizePrintableASCII(ierr.Machine, 32)
+		safeMachine := herdr.AllowlistedMachine(ierr.Machine)
 		s.finishHerdrJob(key, job, func(st *herdrInstallStatus) {
 			st.State = herdrInstallFailed
 			st.Error = ierr.Code
@@ -451,7 +464,7 @@ func (s *Server) runHerdrInstallJob(
 
 	bg, cancelBg := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancelBg()
-	s.maybeCacheHostCapabilities(bg, userID, h.ID, h, caps)
+	s.maybeCacheHostCapabilities(bg, userID, h.ID, h, caps, time.Time{})
 	s.picks.dropHost(userID, h.ID)
 
 	var updatedHost *store.Host
@@ -462,7 +475,7 @@ func (s *Server) runHerdrInstallJob(
 
 	safeOS := herdr.FriendlyOS(res.OS)
 	safeArch := herdr.NormalizeArch(res.Arch)
-	safeMachine := herdr.SanitizePrintableASCII(res.Machine, 32)
+	safeMachine := herdr.AllowlistedMachine(res.Machine)
 	s.finishHerdrJob(key, job, func(st *herdrInstallStatus) {
 		st.State = herdrInstallSucceeded
 		st.Step = "done"
