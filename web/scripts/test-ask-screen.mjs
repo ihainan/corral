@@ -1046,6 +1046,282 @@ await run('narrow333-answerOption2AndOffscreenOption3', async () => {
   }
 })
 
+// 24. Preview AskUserQuestion (with right-side preview box) in both wide (134-col)
+// and narrow (71-col, scrolled header "↑ 3 more lines") herdr panes.
+const widePreviewTerm = [
+  '❯ ask me with previews',
+  '',
+  '──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────',
+  ' ☐ 范围',
+  '',
+  '生产镜像落后 main 共 23 个提交。这次上线要带哪些？',
+  '',
+  '❯ 1. 只上我这 3 个修复（推荐）    ┌──────────────────────────────────────────┐',
+  '  2. 从 main 构建，全部一起上     │ a                                        │',
+  '  3. 先只上 3 个修复，deck        │ b                                        │',
+  '    compose 另约时间              └──────────────────────────────────────────┘',
+  '',
+  '                                  Notes: press n to add notes',
+  '',
+  '──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────',
+  '  Chat about this',
+  '',
+  'Enter to select · ↑/↓ to navigate · n to add notes · Esc to cancel',
+].join('\n')
+
+const narrowPreviewTerm = [
+  '生产镜像落后 main 共 23 个提交。这次上线要带哪些？',
+  '',
+  '❯ 1. 只上我这 3 个修复（推荐）    ┌───────────────────────────────────┐',
+  '  2. 从 main 构建，全部一起上     │ a                                 │',
+  '  3. 先只上 3 个修复，deck        │ b                                 │',
+  '    compose 另约时间              └───────────────────────────────────┘',
+  '',
+  '                                  Notes: press n to add notes',
+  '',
+  '───────────────────────────────────────────────────────────────────────',
+  '  Chat about this',
+  ' ↑ 3 more lines',
+  'Enter to select · ↑/↓ to navigate · n to add notes · Esc to cancel',
+].join('\n')
+
+const previewCall = {
+  id: 'toolu_preview01',
+  name: 'AskUserQuestion',
+  asks: [
+    {
+      header: '范围',
+      question: '生产镜像落后 main 共 23 个提交。这次上线要带哪些？',
+      multi: false,
+      options: [
+        { label: '只上我这 3 个修复（推荐）', preview: 'a\nb' },
+        { label: '从 main 构建，全部一起上', preview: 'all' },
+        { label: '先只上 3 个修复，deck compose 另约时间', preview: 'split' },
+      ],
+    },
+  ],
+}
+
+await run('previewHerdr-wideAndNarrowPartial', () => {
+  const sWide = readAskScreen(widePreviewTerm)
+  assert.equal(sWide.kind, 'question', `expected wide preview question, got ${sWide.kind}`)
+  assert.equal(sWide.beside, true)
+  assert.equal(sWide.partial, undefined)
+  assert.equal(askOn(previewCall, sWide), 0, 'wide preview screen must match log call')
+
+  const sNarrow = readAskScreen(narrowPreviewTerm)
+  assert.equal(sNarrow.kind, 'question', `expected narrow preview question, got ${sNarrow.kind}`)
+  assert.equal(sNarrow.beside, true)
+  assert.equal(sNarrow.partial, true)
+  assert.equal(askOn(previewCall, sNarrow), 0, 'narrow 71-col partial preview screen must match log call')
+  assert.equal(screenCall(sNarrow), undefined, 'partial narrow preview screen must not fabricate screenCall')
+
+  // Wrapped right-column "Notes: press n to add\nnotes" must not corrupt option 3's wrapped label.
+  const wrappedNotes = narrowPreviewTerm.replace(
+    '                                  Notes: press n to add notes',
+    '                                  Notes: press n to add\n                                  notes',
+  )
+  const sWrappedNotes = readAskScreen(wrappedNotes)
+  assert.equal(sWrappedNotes.kind, 'question')
+  assert.equal(askOn(previewCall, sWrappedNotes), 0, 'wrapped right-column Notes line must not break label match')
+
+  // Mismatched preview options must not match.
+  assert.equal(askOn(narrow333Call, sNarrow), -1, 'narrow preview screen must not match unrelated log call')
+})
+
+// 25. Reflow during answer (71↔134 cols): pre-send 409 screen_changed re-reads,
+// strictly verifies same question, re-locates cursor, and succeeds; a genuine
+// question change still refuses without sending any key to the new screen.
+const wide318Term = [
+  '❯ ask me a long one',
+  '──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────',
+  ' ☐ 额度来源',
+  '',
+  '│ Corral 要去掉对 cc-statusline 的依赖，自己获取 5 小时和周额度，用哪个来源？已查明：Claude Code',
+  '│ 自己的日志里没有额度；它有额度缓存，但只在打开面板这类操作时更新（今天上午之后就没再变过，已超过 2',
+  '│ 小时）。要拿到实时数据，只能调用内部用的额度接口，这需要用到主机上的登录令牌。',
+  '',
+  '❯ 1. 接口 + 缓存兜底 (Recommended)',
+  '     主机上运行一段固定脚本，请求额度接口，每分钟最多一次，请求失败时退回读缓存，并标明数据时间。主机上运行一段固定脚本，请求额度接口',
+  '     ，每分钟最多一次，请求失败时退回读缓存，并标明数据时间。主机上运行一段固定脚本，请求额度接口，每分钟最多一次，请求失败时退回读缓',
+  '     存，并标明数据时间。',
+  '  2. 只读缓存',
+  '     只读缓存并显示更新时间',
+  '  3. 先不改',
+  '     这批先按现状上线',
+  '  4. Type something.',
+  '──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────',
+  '  5. Chat about this',
+  '',
+  'Enter to select · ↑/↓ to navigate · Esc to cancel',
+].join('\n')
+
+await run('reflow-sameQuestionContinuesAfterScreenChanged', async () => {
+  const sNarrow = readAskScreen(narrow333Term)
+  assert.equal(sNarrow.kind, 'question')
+  const sWide = readAskScreen(wide318Term)
+  assert.equal(sWide.kind, 'question')
+  const log = { call: narrow333Call, index: 0 }
+  const afterAnswered = '❯ ask me a long one\n● answer one'
+
+  // Case A: Card held 71-col screen (d-71), then pane restored to 134-col (d-134)
+  // before the first key -> 409 screen_changed -> re-read wide screen -> down -> enter!
+  const wideAt2 = wide318Term
+    .replace('❯ 1. 接口 + 缓存兜底 (Recommended)', '  1. 接口 + 缓存兜底 (Recommended)')
+    .replace('  2. 只读缓存', '❯ 2. 只读缓存')
+  {
+    const sent = []
+    let cur = { text: wide318Term, digest: 'd-134' }
+    const target = {
+      key: 'reflow-71-to-134',
+      agent: 'claude',
+      screen: async () => cur,
+      reply: async (b) => {
+        sent.push({ digest: b.digest, keys: b.keys })
+        if (b.digest !== cur.digest) throw new ApiError(409, 'screen_changed', 'the screen changed')
+        if (b.keys?.join(',') === 'down') cur = { text: wideAt2, digest: 'd-134-2' }
+        else if (b.keys?.join(',') === 'enter') cur = { text: afterAnswered, digest: 'd-done' }
+      },
+    }
+    const end = await pickWithEnter(target, { text: narrow333Term, digest: 'd-71' }, sNarrow, 2, log)
+    assert.deepEqual(sent, [
+      { digest: 'd-71', keys: ['down'] },
+      { digest: 'd-134', keys: ['down'] },
+      { digest: 'd-134-2', keys: ['enter'] },
+    ])
+    assert.equal(end.digest, 'd-done')
+  }
+
+  // Case B: Card held 134-col screen (directDigit=true for option 3), pane shrank to
+  // 71-col (partial, option 3 off-screen) -> 409 screen_changed -> re-read 71-col ->
+  // switches to down,down -> scrolled option 3 verified -> enter!
+  const scrolledTo3 = [
+    '↑ 2. 只读缓存',
+    '     只读缓存并显示更新时间',
+    '❯ 3. 先不改',
+    '     这批先按现状上线',
+    '  4. Type something.',
+    '───────────────────────────────────────────────────────────────────────',
+    '  5. Chat about this',
+    ' ↑ 10 more lines',
+    'Enter to select · ↑/↓ to navigate · Esc to cancel',
+  ].join('\n')
+  {
+    const sent = []
+    let cur = { text: narrow333Term, digest: 'd-71' }
+    const target = {
+      key: 'reflow-134-to-71',
+      agent: 'claude',
+      screen: async () => cur,
+      reply: async (b) => {
+        sent.push({ digest: b.digest, keys: b.keys })
+        if (b.digest !== cur.digest) throw new ApiError(409, 'screen_changed', 'the screen changed')
+        if (b.keys?.join(',') === 'down,down') cur = { text: scrolledTo3, digest: 'd-71-3' }
+        else if (b.keys?.join(',') === 'enter') cur = { text: afterAnswered, digest: 'd-done' }
+      },
+    }
+    const end = await pickWithEnter(target, { text: wide318Term, digest: 'd-134' }, sWide, 3, log, true)
+    assert.deepEqual(sent, [
+      { digest: 'd-134', keys: ['3'] },
+      { digest: 'd-71', keys: ['down', 'down'] },
+      { digest: 'd-71-3', keys: ['enter'] },
+    ])
+    assert.equal(end.digest, 'd-done')
+  }
+
+  // Case C: Narrow preview -> down succeeds at 71-col -> reflows to 134-col BEFORE enter ->
+  // enter hits 409 screen_changed -> re-reads 134-col preview (cursor still on 2) -> retries enter!
+  const sNarrowPrev = readAskScreen(narrowPreviewTerm)
+  assert.equal(sNarrowPrev.kind, 'question')
+  const narrowPrevAt2 = narrowPreviewTerm
+    .replace('❯ 1. 只上我这 3 个修复（推荐）', '  1. 只上我这 3 个修复（推荐）')
+    .replace('  2. 从 main 构建，全部一起上', '❯ 2. 从 main 构建，全部一起上')
+  const widePrevAt2 = widePreviewTerm
+    .replace('❯ 1. 只上我这 3 个修复（推荐）', '  1. 只上我这 3 个修复（推荐）')
+    .replace('  2. 从 main 构建，全部一起上', '❯ 2. 从 main 构建，全部一起上')
+  {
+    const sent = []
+    let cur = { text: narrowPreviewTerm, digest: 'p-71-1' }
+    let enterOnce = false
+    const target = {
+      key: 'reflow-preview-midstep',
+      agent: 'claude',
+      screen: async () => cur,
+      reply: async (b) => {
+        sent.push({ digest: b.digest, keys: b.keys })
+        if (b.keys?.join(',') === 'down') {
+          cur = { text: narrowPrevAt2, digest: 'p-71-2' }
+          return
+        }
+        if (b.keys?.join(',') === 'enter' && !enterOnce) {
+          enterOnce = true
+          // Pane reflowed to 134 cols right before Enter arrived on host.
+          cur = { text: widePrevAt2, digest: 'p-134-2' }
+          throw new ApiError(409, 'screen_changed', 'the screen changed')
+        }
+        if (b.digest !== cur.digest) throw new ApiError(409, 'screen_changed', 'the screen changed')
+        if (b.keys?.join(',') === 'enter') cur = { text: '❯ ask me with previews\n● done', digest: 'p-done' }
+      },
+    }
+    const end = await pickWithEnter(target, cur, sNarrowPrev, 2, { call: previewCall, index: 0 })
+    assert.deepEqual(sent, [
+      { digest: 'p-71-1', keys: ['down'] },
+      { digest: 'p-71-2', keys: ['enter'] },
+      { digest: 'p-134-2', keys: ['enter'] },
+    ])
+    assert.equal(end.digest, 'p-done')
+  }
+})
+
+await run('reflow-differentQuestionRejectedAfterScreenChanged', async () => {
+  const sNarrow = readAskScreen(narrow333Term)
+  assert.equal(sNarrow.kind, 'question')
+  const log = { call: narrow333Call, index: 0 }
+
+  // Screen changed to a DIFFERENT question (preview question) -> MUST refuse, no second reply!
+  {
+    const sent = []
+    const cur = { text: narrowPreviewTerm, digest: 'd-other-q' }
+    const target = {
+      key: 'reflow-changed-to-other-q',
+      agent: 'claude',
+      screen: async () => cur,
+      reply: async (b) => {
+        sent.push({ digest: b.digest, keys: b.keys })
+        throw new ApiError(409, 'screen_changed', 'the screen changed')
+      },
+    }
+    await assert.rejects(
+      () => pickWithEnter(target, { text: narrow333Term, digest: 'd-71' }, sNarrow, 2, log),
+      (e) => e instanceof ApiError && e.code === 'screen_changed',
+      'must reject with screen_changed when screen replaced by a different question',
+    )
+    assert.deepEqual(sent, [{ digest: 'd-71', keys: ['down'] }], 'must not retry keys on a different question')
+  }
+
+  // Screen changed to a Bash permission prompt -> MUST refuse, no second reply!
+  {
+    const sent = []
+    const bashPerm = '────────────────\n Bash command\n   rm -rf /tmp/x\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel'
+    const cur = { text: bashPerm, digest: 'd-perm' }
+    const target = {
+      key: 'reflow-changed-to-perm',
+      agent: 'claude',
+      screen: async () => cur,
+      reply: async (b) => {
+        sent.push({ digest: b.digest, keys: b.keys })
+        throw new ApiError(409, 'screen_changed', 'the screen changed')
+      },
+    }
+    await assert.rejects(
+      () => pickWithEnter(target, { text: narrow333Term, digest: 'd-71' }, sNarrow, 2, log),
+      (e) => e instanceof ApiError && e.code === 'screen_changed',
+      'must reject with screen_changed when screen replaced by permission prompt',
+    )
+    assert.deepEqual(sent, [{ digest: 'd-71', keys: ['down'] }], 'must not retry keys on permission prompt')
+  }
+})
+
 if (failures.length) {
   console.error(`askScreen: ${failures.length} test(s) failed:`)
   for (const f of failures) console.error(' -', f)

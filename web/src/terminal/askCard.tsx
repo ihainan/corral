@@ -123,11 +123,12 @@ export function screenCall(s: Q): ConvoTool | undefined {
 }
 
 // The screen shows the same question as q (the same words, choices, ways).
-// On a scrolled/partial prompt backed by a log call, moving the cursor shifts
-// which choices are visible on screen, so identity is verified via askOn.
+// When backed by an unfinished log call, verify identity against the log via
+// askOn so pane-width reflows (e.g. 71↔134 cols) or scrolling never cause a
+// false mismatch while a real question change is still rejected.
 const sameQ = (x: AskScreen, q: Q, log?: AskLog): x is Q =>
   x.kind === 'question' &&
-  ((q.partial || x.partial) && log
+  (log
     ? askOn(log.call, x) === log.index
     : sameWords(x.question, q.question) &&
       x.multi === q.multi &&
@@ -241,82 +242,160 @@ export function useDrive(screen: Screen | null, set: (s: Screen) => void, reload
 }
 
 const at = (s: Screen) => readAskScreen(s.text)
+const isScreenChanged = (e: unknown): e is ApiError => e instanceof ApiError && e.status === 409 && e.code === 'screen_changed'
+const MAX_REFLOW_RETRIES = 3
 
-// Moves to choice n (by ↑↓, at most four keys a time), then Enter.
-// (Each step from a screen that still shows the question answered, as it
-// was: another one drawn meanwhile, alike or not, is not answered.)
-export async function pickWithEnter(target: ReplyTarget, now: Screen, q0: Q, n: number, log?: AskLog): Promise<Screen> {
+// Moves to choice n (by ↑↓, at most four keys a time), then Enter — or presses
+// digit n directly when directDigit is true and the full lone prompt is shown.
+// On a pre-send 409 screen_changed (e.g. pane resized/reflowed between read and
+// keypress), re-reads the screen, strictly verifies it still shows the exact
+// same question, re-locates the cursor on the reflowed layout, and continues;
+// if the question actually changed or cannot be identified, refuses immediately.
+export async function pickWithEnter(target: ReplyTarget, now: Screen, q0: Q, n: number, log?: AskLog, directDigit = false): Promise<Screen> {
   let s = now
-  for (let guard = 0; guard < 4; guard++) {
+  let reflows = 0
+  let moves = 0
+  const rereadOnReflow = async (e: unknown): Promise<boolean> => {
+    if (!isScreenChanged(e) || reflows >= MAX_REFLOW_RETRIES) return false
+    reflows++
+    await sleep(150)
+    let fresh: Screen
+    try {
+      fresh = await target.screen()
+    } catch {
+      throw new Unsure()
+    }
+    if (!sameQ(at(fresh), q0, log)) return false
+    s = fresh
+    return true
+  }
+  for (;;) {
     const q = at(s)
     if (!sameQ(q, q0, log)) throw new Unsure()
+    if (directDigit && !q.partial && q.tabs.length === 0 && !q.beside) {
+      try {
+        return await step(target, s, [String(n)], (x) => !sameQ(x, q0, log))
+      } catch (e) {
+        if (await rereadOnReflow(e)) continue
+        throw e
+      }
+    }
     const cur = q.options.find((o) => o.cursor)?.n
-    if (cur === n) break
     if (cur === undefined) throw new Unsure()
+    if (cur === n) {
+      try {
+        return await step(target, s, ['enter'], (x) => !sameQ(x, q0, log))
+      } catch (e) {
+        if (await rereadOnReflow(e)) continue
+        throw e
+      }
+    }
+    if (moves >= 4) throw new Unsure()
     const d = n - cur
     const keys = Array(Math.min(4, Math.abs(d))).fill(d > 0 ? 'down' : 'up')
     const want = cur + (d > 0 ? keys.length : -keys.length)
-    s = await step(target, s, keys, (x) => sameQ(x, q0, log) && x.options.find((o) => o.cursor)?.n === want)
+    try {
+      s = await step(target, s, keys, (x) => sameQ(x, q0, log) && x.options.find((o) => o.cursor)?.n === want)
+      moves++
+    } catch (e) {
+      if (await rereadOnReflow(e)) continue
+      throw e
+    }
   }
-  const q = at(s)
-  if (!sameQ(q, q0, log) || q.options.find((o) => o.cursor)?.n !== n) throw new Unsure()
-  return step(target, s, ['enter'], (x) => !sameQ(x, q0, log))
 }
 
 // Ticks as wanted (a digit each, read again after each), then the Submit line, Enter.
 async function tickAndGo(target: ReplyTarget, now: Screen, q0: Q, want: Set<number>, log?: AskLog): Promise<Screen> {
   let s = now
-  const total = q0.partial && log ? log.call.asks![log.index].options.length : 0
+  let reflows = 0
+  const rereadOnReflow = async (e: unknown): Promise<boolean> => {
+    if (!isScreenChanged(e) || reflows >= MAX_REFLOW_RETRIES) return false
+    reflows++
+    await sleep(150)
+    let fresh: Screen
+    try {
+      fresh = await target.screen()
+    } catch {
+      throw new Unsure()
+    }
+    if (!sameQ(at(fresh), q0, log)) return false
+    s = fresh
+    return true
+  }
+  const total = log ? log.call.asks![log.index].options.length : 0
   const nums = total > 0 ? Array.from({ length: total }, (_, i) => i + 1) : q0.options.filter((o) => o.n !== q0.own).map((o) => o.n)
   for (const n of nums) {
-    let q = at(s)
-    if (!sameQ(q, q0, log)) throw new Unsure()
-    let was = q.options.find((p) => p.n === n)
-    if (!was && q0.partial && log) {
-      for (let guard = 0; guard < 4; guard++) {
+    let moves = 0
+    for (;;) {
+      const q = at(s)
+      if (!sameQ(q, q0, log)) throw new Unsure()
+      const was = q.options.find((p) => p.n === n)
+      if (!was) {
+        if (!log || moves >= 4) throw new Unsure()
         const cur = q.options.find((o) => o.cursor)?.n
-        if (cur === undefined) throw new Unsure()
-        if (cur === n) break
+        if (cur === undefined || cur === n) throw new Unsure()
         const d = n - cur
         const keys = Array(Math.min(4, Math.abs(d))).fill(d > 0 ? 'down' : 'up')
         const targetN = cur + (d > 0 ? keys.length : -keys.length)
-        s = await step(target, s, keys, (x) => sameQ(x, q0, log) && x.options.find((o) => o.cursor)?.n === targetN)
-        q = at(s) as Q
-        was = q.options.find((p) => p.n === n)
-        if (was) break
+        try {
+          s = await step(target, s, keys, (x) => sameQ(x, q0, log) && x.options.find((o) => o.cursor)?.n === targetN)
+          moves++
+        } catch (e) {
+          if (await rereadOnReflow(e)) continue
+          throw e
+        }
+        continue
+      }
+      if (want.has(n) === !!was.ticked) break
+      // (That tick turned, the others as they were.)
+      const prevOpts = q.options
+      try {
+        s = await step(
+          target,
+          s,
+          [String(n)],
+          (x) =>
+            sameQ(x, q0, log) &&
+            (q.partial || x.partial
+              ? x.options.find((p) => p.n === n)?.ticked === want.has(n)
+              : x.options.every((p, i) => p.n === x.own || !!p.ticked === (p.n === n ? want.has(n) : !!prevOpts[i]?.ticked))),
+        )
+        break
+      } catch (e) {
+        if (await rereadOnReflow(e)) continue
+        throw e
       }
     }
-    if (!was) throw new Unsure()
-    if (want.has(n) === !!was.ticked) continue
-    // (That tick turned, the others as they were.)
-    const prevOpts = q.options
-    s = await step(
-      target,
-      s,
-      [String(n)],
-      (x) =>
-        sameQ(x, q0, log) &&
-        (q0.partial && log
-          ? x.options.find((p) => p.n === n)?.ticked === want.has(n)
-          : x.options.every((p, i) => p.n === q0.own || !!p.ticked === (p.n === n ? want.has(n) : !!prevOpts[i].ticked))),
-    )
   }
-  const q = at(s)
-  if (!sameQ(q, q0, log)) throw new Unsure()
   // (Submit: the line after the last choice; the cursor on it already, or on a choice.)
-  if (!q.submit?.cursor) {
+  let subMoves = 0
+  for (;;) {
+    const q = at(s)
+    if (!sameQ(q, q0, log)) throw new Unsure()
+    if (q.submit?.cursor) {
+      try {
+        return await step(target, s, ['enter'], (x) => !sameQ(x, q0, log))
+      } catch (e) {
+        if (await rereadOnReflow(e)) continue
+        throw e
+      }
+    }
+    if (subMoves >= 4) throw new Unsure()
     const cur = q.options.find((o) => o.cursor)?.n
     if (cur === undefined) throw new Unsure()
-    const totalRows = q0.partial && log ? total + 1 : q.options.length
-    let left = totalRows - cur + 1
-    while (left > 0) {
-      const n = Math.min(4, left)
-      left -= n
-      const last = left === 0
-      s = await step(target, s, Array(n).fill('down'), (x) => sameQ(x, q0, log) && (last ? !!x.submit?.cursor : true))
+    const totalRows = q.partial && total > 0 ? total + 1 : q.options.length
+    const left = totalRows - cur + 1
+    if (left <= 0) throw new Unsure()
+    const stepN = Math.min(4, left)
+    const last = stepN === left
+    try {
+      s = await step(target, s, Array(stepN).fill('down'), (x) => sameQ(x, q0, log) && (last ? !!x.submit?.cursor : true))
+      subMoves++
+    } catch (e) {
+      if (await rereadOnReflow(e)) continue
+      throw e
     }
   }
-  return step(target, s, ['enter'], (x) => !sameQ(x, q0, log))
 }
 
 // lead: what it said before asking, where only its screen shows it (see screenCall).
@@ -340,9 +419,8 @@ export function AskPanel({ call, index, shown, target, drive, busy, alive, lead,
   const pick = (n: number) =>
     drive((now) => {
       if (!sameQ(at(now), shown, logRef)) throw new Unsure()
-      return !shown.partial && call.asks!.length === 1 && shown.tabs.length === 0 && !shown.beside
-        ? step(withAlive(target, alive), now, [String(n)], (x) => !sameQ(x, shown, logRef))
-        : pickWithEnter(withAlive(target, alive), now, shown, n, logRef)
+      const direct = !shown.partial && call.asks!.length === 1 && shown.tabs.length === 0 && !shown.beside
+      return pickWithEnter(withAlive(target, alive), now, shown, n, logRef, direct)
     })
   return (
     <div className="convo-ask-structured">
@@ -509,20 +587,47 @@ export async function pickReview(target: ReplyTarget, now: Screen, n: number, ex
   const r0 = expected ?? (initial.kind === 'review' ? initial : null)
   if (!r0 || !sameReview(initial, r0)) throw new Unsure()
   let s = now
-  for (let guard = 0; guard < 4; guard++) {
+  let reflows = 0
+  let moves = 0
+  const rereadOnReflow = async (e: unknown): Promise<boolean> => {
+    if (!isScreenChanged(e) || reflows >= MAX_REFLOW_RETRIES) return false
+    reflows++
+    await sleep(150)
+    let fresh: Screen
+    try {
+      fresh = await target.screen()
+    } catch {
+      throw new Unsure()
+    }
+    if (!sameReview(at(fresh), r0)) return false
+    s = fresh
+    return true
+  }
+  for (;;) {
     const r = at(s)
     if (!sameReview(r, r0)) throw new Unsure()
     const cur = r.options.find((o) => o.cursor)?.n
-    if (cur === n) break
     if (cur === undefined) throw new Unsure()
+    if (cur === n) {
+      try {
+        return await step(target, s, ['enter'], (x) => !sameReview(x, r0))
+      } catch (e) {
+        if (await rereadOnReflow(e)) continue
+        throw e
+      }
+    }
+    if (moves >= 4) throw new Unsure()
     const d = n - cur
     const keys = Array(Math.min(4, Math.abs(d))).fill(d > 0 ? 'down' : 'up')
     const want = cur + (d > 0 ? keys.length : -keys.length)
-    s = await step(target, s, keys, (x) => sameReview(x, r0) && x.options.find((o) => o.cursor)?.n === want)
+    try {
+      s = await step(target, s, keys, (x) => sameReview(x, r0) && x.options.find((o) => o.cursor)?.n === want)
+      moves++
+    } catch (e) {
+      if (await rereadOnReflow(e)) continue
+      throw e
+    }
   }
-  const r = at(s)
-  if (!sameReview(r, r0) || r.options.find((o) => o.cursor)?.n !== n) throw new Unsure()
-  return step(target, s, ['enter'], (x) => !sameReview(x, r0))
 }
 
 // The page that reviews the answers before they go: as the screen says it.

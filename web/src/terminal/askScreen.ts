@@ -107,15 +107,31 @@ function lastLines(text: string): string[] {
 // ran to the column's edge, and is then known by its start: see askCard.)
 function options(lines: string[], beside = false): ScreenOption[] {
   const out: ScreenOption[] = []
+  let optIndent = -1
   for (const l of lines) {
     const m = optionLine.exec(besideAt(l))
     if (!m) {
       const last = out[out.length - 1]
-      const words = besideAt(l).trim()
-      // (Its own hint, under the last choice, is no choice's.)
-      if (beside && last && words && !/^[\u2500-\u257f]/.test(words) && !/^Notes: press n/.test(words) && !scrollNote.test(words)) last.under = (last.under ?? '') + words
+      const left = besideAt(l)
+      const words = left.trim()
+      const indent = left.search(/\S/)
+      // (Its own hint, under the last choice, is no choice's; in a beside layout,
+      // ignore right-column lines indented far past the option label column, such
+      // as a wrapped "Notes: press n to add notes" line.)
+      if (
+        beside &&
+        last &&
+        words &&
+        !/^[\u2500-\u257f]/.test(words) &&
+        !/^Notes: press n/.test(words) &&
+        !scrollNote.test(words) &&
+        (optIndent < 0 || indent <= optIndent + 8)
+      ) {
+        last.under = (last.under ?? '') + words
+      }
       continue
     }
+    if (optIndent < 0) optIndent = l.indexOf(m[2] + '.')
     out.push({ n: Number(m[2]), label: m[4], cursor: !!m[1], ...(m[3] !== undefined ? { ticked: m[3] === '✔' } : {}), ...(beside && edge(l) ? { cut: true } : {}) })
   }
   return out

@@ -826,21 +826,68 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
     // (Its end: what it asks is drawn last, at the bottom of the screen.)
     if (pre.current) pre.current.scrollTop = pre.current.scrollHeight
   }, [screen, shown, !block])
-  // (Shown as the terminal: read now and then here too, the card coming back
-  // where the screen, half drawn when first read, turns out to be one it knows.)
-  const liveNow = needScreen && !!target.live && !structured && !failed && sent === null
+  // When the log already has an unfinished AskUserQuestion/ExitPlanMode, Claude
+  // Code may briefly show "Waiting for permission…" or its bare input box before
+  // painting the dialog. Hold off mounting PanelWindow briefly while fast-polling
+  // so herdr's direct pane attach does not trigger a 134->71->134 resize storm.
+  const waitingPaint =
+    !!screen &&
+    !structured &&
+    !failed &&
+    sent === null &&
+    (logAsks || (!!call && !call.done && call.name === 'ExitPlanMode')) &&
+    opts.length === 0 &&
+    !/Enter to (?:select|confirm)|Esc to cancel|Review your answers|Would you like to proceed\?/i.test(screen.text)
+  const [paintGaveUp, setPaintGaveUp] = useState(false)
+  const paintKey = call?.id ?? ''
+  useEffect(() => {
+    setPaintGaveUp(false)
+  }, [paintKey])
+  const settlingAsk = waitingPaint && !paintGaveUp
   const loadNow = useRef(load)
   loadNow.current = load
   useEffect(() => {
+    if (!settlingAsk || !active) return
+    let stopped = false
+    const reread = () => {
+      if (!stopped && !document.hidden) void loadNow.current()
+    }
+    const t1 = setTimeout(reread, 250)
+    const t2 = setTimeout(reread, 650)
+    const giveUp = setTimeout(() => {
+      if (!stopped) setPaintGaveUp(true)
+    }, 1200)
+    return () => {
+      stopped = true
+      clearTimeout(t1)
+      clearTimeout(t2)
+      clearTimeout(giveUp)
+    }
+  }, [settlingAsk, active])
+  // (Shown as the terminal: read quickly at first, then every 3s, so a screen
+  // half drawn when first read turns back into the card without a 3s lag.)
+  const liveNow = needScreen && !!target.live && !structured && !failed && sent === null && !settlingAsk
+  useEffect(() => {
     if (!liveNow || !active) return
     // (One at a time: a slow host's each read would end the one before it, and none be seen.)
-    let reading = false
-    const timer = setInterval(() => {
-      if (document.hidden || reading) return
-      reading = true
-      void Promise.resolve(loadNow.current()).finally(() => (reading = false))
-    }, 3000)
-    return () => clearInterval(timer)
+    let stopped = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const delays = [350, 650, 1000, 1500, 3000]
+    let stepIdx = 0
+    const next = () => {
+      const ms = delays[Math.min(stepIdx, delays.length - 1)]
+      stepIdx++
+      timer = setTimeout(() => {
+        if (stopped) return
+        if (document.hidden) return next()
+        void Promise.resolve(loadNow.current()).finally(() => !stopped && next())
+      }, ms)
+    }
+    next()
+    return () => {
+      stopped = true
+      clearTimeout(timer)
+    }
   }, [liveNow, active])
   // Keys answer only the screen the card was taken in hand on (touched,
   // or its focus come in): another screen, read meanwhile, is looked at
@@ -854,14 +901,15 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
   const cardRef = useRef<HTMLDivElement>(null)
   // (Not while the terminal itself is shown for it: its keys are the terminal's
   // — taken here first, a digit or Esc pressed there went nowhere.)
-  const shownLive = needScreen && !!target.live && !failed && !structured
-  useAnswerKeys(active && !structured && !shownLive, ready, [...opts.map((o) => o.key), 'esc'], held, cardRef, (k) => {
+  const shownLive = needScreen && !!target.live && !failed && !structured && !settlingAsk
+  useAnswerKeys(active && !structured && !shownLive && !settlingAsk, ready, [...opts.map((o) => o.key), 'esc'], held, cardRef, (k) => {
     act?.()
     if (k === 'esc') void send({ keys: [k] })
     else if (cxWords) codexOwn(Number(k), cxWords)
     else confirm.choose(k)
   })
   if (sent !== null) return <p className="convo-ask-sent" role="status">{t('convo.answeredHere')}</p>
+  if (settlingAsk) return <p className="convo-ask-sent" role="status">{t('common.loading')}</p>
   // (What it asks not made out: the terminal itself, with its colours and its
   // layout, keys going to it. Not the words of a screen and two buttons: that
   // was a third way of showing it, worse than either.)
