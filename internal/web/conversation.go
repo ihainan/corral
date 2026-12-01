@@ -3629,7 +3629,13 @@ func (s *Server) readConvoWith(sess *term.Session, st *convoState, interactive b
 				st.status = pi.Status()
 			}
 		}()
-		fi, err := c.Stat(st.log)
+		var fi fs.FileInfo
+		var err error
+		if st.agent == "pi" {
+			fi, err = piLstatSafe(c, st.log)
+		} else {
+			fi, err = c.Stat(st.log)
+		}
 		if err != nil {
 			return err
 		}
@@ -3745,11 +3751,20 @@ func (s *Server) readConvoWith(sess *term.Session, st *convoState, interactive b
 			st.offset += int64(pos) // (the last line is still being written)
 		}
 		if pi, ok := st.parser.(*convo.Pi); ok && pi.BranchSwitched() {
-			if !wasIncremental {
+			if !wasIncremental && st.from == 0 {
+				// Mid-reload multi-chunk feed switched branches: st.parser has
+				// already rebuilt its active branch from all nodes since byte 0.
+				// Bump st.gen so clients drop entries from earlier chunks and
+				// replace with the rebuilt active branch.
+				st.gen = convoGens.Add(1)
 				pi.ClearBranchSwitched()
 			} else {
-				// Pi switched branches (new entry's parentId != previous leaf):
-				// reset and re-read from the beginning, honoring the per-read cap.
+				// Pi switched branches (new entry's parentId != previous leaf, or
+				// context_edit): verify the path is still non-symlink, then reset
+				// and re-read from the beginning, honoring the per-read cap.
+				if _, lerr := piLstatSafe(c, st.log); lerr != nil {
+					return lerr
+				}
 				st.gen = convoGens.Add(1)
 				st.parser = st.newParser()
 				st.offset, st.older, st.skipping, st.from = 0, false, false, 0
@@ -3883,6 +3898,11 @@ func (s *Server) readOlder(sess *term.Session, st *convoState) error {
 		log := st.log
 		if st.olderLog != "" {
 			log = st.olderLog
+		}
+		if st.agent == "pi" {
+			if _, err := piLstatSafe(c, log); err != nil {
+				return err
+			}
 		}
 		start := max(0, st.from-convoOlderStep)
 		data, err := c.ReadRange(log, start, int(st.from-start))

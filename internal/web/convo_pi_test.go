@@ -5,6 +5,9 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/agent"
 )
 
@@ -459,5 +463,315 @@ func TestAgentSessionsSearchPi(t *testing.T) {
 	got2 := parseAgentSessions(out2)
 	if len(got2) != 1 || got2[0].ID != sid2 || got2[0].Kind != "pi" || got2[0].First != "inspect memory leak" {
 		t.Fatalf("search by first msg got %s -> %+v", out2, got2)
+	}
+}
+
+func piTestUserRow(id, parent, text string) string {
+	var p any
+	if parent != "" {
+		p = parent
+	}
+	b, _ := json.Marshal(map[string]any{
+		"type":     "message",
+		"id":       id,
+		"parentId": p,
+		"message":  map[string]any{"role": "user", "content": text},
+	})
+	return string(b) + "\n"
+}
+
+func TestPiReadRefusesSymlinkFileAndParentDirAfterLocate(t *testing.T) {
+	e := newFileEnv(t)
+	sess, err := e.h.terms.Get(e.h.userID(e.c), e.sess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.Persistence = "tmux"
+
+	sid := "11111111-1111-7111-8111-111111111111"
+	sessDir := filepath.Join(e.root, ".pi", "agent", "sessions", "--home-user-proj--")
+	if err := os.MkdirAll(sessDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(sessDir, "2026-12-01T10-00-00-000Z_"+sid+".jsonl")
+	initial := piTestUserRow("u1", "", "first")
+	if err := os.WriteFile(log, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st := &convoState{}
+	st.adopt(sid, log, "pi", "")
+	if _, err := e.h.srv.readConvo(sess, st); err != nil {
+		t.Fatalf("initial read failed: %v", err)
+	}
+
+	// Case A: Swap the session file itself to a symlink pointing outside home.
+	targetFile := filepath.Join(e.other, "outside.jsonl")
+	if err := os.WriteFile(targetFile, []byte(initial+piTestUserRow("u2", "u1", "OUTSIDE FILE SECRET")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(log); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(targetFile, log); err != nil {
+		t.Fatal(err)
+	}
+	_, err = e.h.srv.readConvo(sess, st)
+	if !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("swapped file symlink: err = %v, want fs.ErrPermission", err)
+	}
+	for _, entry := range st.parser.Since(0) {
+		for _, part := range entry.Parts {
+			if strings.Contains(part.Text, "OUTSIDE FILE SECRET") {
+				t.Fatalf("followed swapped file symlink and exposed outside content")
+			}
+		}
+	}
+
+	// Case B: Restore a real file, then swap its parent directory under sessions/ to a symlink.
+	if err := os.Remove(log); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(log, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st2 := &convoState{}
+	st2.adopt(sid, log, "pi", "")
+	if _, err := e.h.srv.readConvo(sess, st2); err != nil {
+		t.Fatalf("initial read before dir swap failed: %v", err)
+	}
+
+	outsideDir := filepath.Join(e.other, "fake-proj")
+	if err := os.MkdirAll(outsideDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideDir, filepath.Base(log)), []byte(initial+piTestUserRow("u2", "u1", "OUTSIDE DIR SECRET")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(sessDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, sessDir); err != nil {
+		t.Fatal(err)
+	}
+	_, err = e.h.srv.readConvo(sess, st2)
+	if !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("swapped parent dir symlink: err = %v, want fs.ErrPermission", err)
+	}
+	for _, entry := range st2.parser.Since(0) {
+		for _, part := range entry.Parts {
+			if strings.Contains(part.Text, "OUTSIDE DIR SECRET") {
+				t.Fatalf("followed swapped parent dir symlink and exposed outside content")
+			}
+		}
+	}
+}
+
+func TestPiMultiChunkBranchReloadReplacesBrowserEntries(t *testing.T) {
+	e := newFileEnv(t)
+	sess, err := e.h.terms.Get(e.h.userID(e.c), e.sess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.Persistence = "tmux"
+
+	sid := "11111111-1111-7111-8111-111111111111"
+	log := filepath.Join(e.root, "2026-12-01T10-00-00-000Z_"+sid+".jsonl")
+	var b strings.Builder
+	b.WriteString(piTestUserRow("root", "", "ROOT"))
+	prev := "root"
+	for i := 0; i < 140; i++ {
+		id := fmt.Sprintf("old%04d", i)
+		b.WriteString(piTestUserRow(id, prev, "ABANDONED"+strings.Repeat("x", 50000)))
+		prev = id
+	}
+	if err := os.WriteFile(log, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st := &convoState{}
+	st.adopt(sid, log, "pi", "")
+	if _, err := e.h.srv.readConvo(sess, st); err != nil {
+		t.Fatalf("initial tail read: %v", err)
+	}
+
+	// Append a branch switch pointing back to root, triggering multi-chunk reload from byte 0.
+	f, err := os.OpenFile(log, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(piTestUserRow("newbranch", "root", "NEW BRANCH")); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := e.h.srv.readConvo(sess, st); err != nil {
+		t.Fatalf("branch switch chunk 1: %v", err)
+	}
+	if !st.more {
+		t.Fatalf("expected multi-chunk reload (st.more=true) for ~7 MiB log")
+	}
+
+	// Simulate frontend gen/rev entry merge across every remaining chunk.
+	browser := map[int]convo.Entry{}
+	gen := st.gen
+	for _, entry := range st.parser.Since(0) {
+		browser[entry.Seq] = entry
+	}
+	rev := st.parser.Rev()
+	chunks := 1
+	for st.more {
+		chunks++
+		if _, err := e.h.srv.readConvo(sess, st); err != nil {
+			t.Fatalf("reload chunk %d: %v", chunks, err)
+		}
+		if st.gen != gen {
+			browser = map[int]convo.Entry{}
+			gen = st.gen
+			rev = 0
+		}
+		for _, entry := range st.parser.Since(rev) {
+			browser[entry.Seq] = entry
+		}
+		rev = st.parser.Rev()
+	}
+
+	serverEntries := st.parser.Since(0)
+	if len(serverEntries) != 2 {
+		t.Fatalf("server entries = %d, want 2 (root + newbranch)", len(serverEntries))
+	}
+	if len(browser) != len(serverEntries) {
+		t.Fatalf("browser merged entries = %d, server entries = %d (abandoned rows leaked after %d chunks)", len(browser), len(serverEntries), chunks)
+	}
+	if browser[1].Parts[0].Text != "ROOT" || browser[2].Parts[0].Text != "NEW BRANCH" {
+		t.Fatalf("unexpected browser entries: %+v", browser)
+	}
+}
+
+func TestPiLocateCwdEncodingCollision(t *testing.T) {
+	piBin := buildFakePiBinary(t)
+	home := t.TempDir()
+	cwd1 := filepath.Join(home, "a-b", "c")
+	cwd2 := filepath.Join(home, "a", "b-c")
+	for _, d := range []string{cwd1, cwd2} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	encodeCwd := func(cwd string) string {
+		s := strings.TrimPrefix(cwd, "/")
+		return "--" + strings.NewReplacer("/", "-", `\`, "-", ":", "-").Replace(s) + "--"
+	}
+	if encodeCwd(cwd1) != encodeCwd(cwd2) {
+		t.Fatalf("expected colliding encodings, got %q vs %q", encodeCwd(cwd1), encodeCwd(cwd2))
+	}
+
+	pid := startFakeProc(t, piBin, cwd1, []string{"HOME=" + home})
+	time.Sleep(50 * time.Millisecond)
+	now := time.Now().Add(2 * time.Second)
+	sharedDir := filepath.Join(home, ".pi", "agent", "sessions", encodeCwd(cwd1))
+
+	// 1. Only a newer session from colliding project cwd2 exists -> must NOT be selected.
+	sidOther := "11111111-1111-7111-8111-111111111112"
+	otherLog := writePiSessionFile(t, sharedDir, "2026-12-01T10-05-00-000Z_"+sidOther+".jsonl", sidOther, cwd2, "OTHER PROJECT", "", now.Add(2*time.Second))
+	rows := runBothLocates(t, home, pid)
+	if p := rows[int64(pid)]; p.log != "" || p.sid != convoNoSession {
+		t.Fatalf("selected colliding project's session: got %+v (otherLog=%q)", p, otherLog)
+	}
+
+	// 2. Add an older session whose header cwd matches cwd1 -> must select cwd1's session, skipping newer cwd2's.
+	sidOwn := "11111111-1111-7111-8111-111111111111"
+	ownLog := writePiSessionFile(t, sharedDir, "2026-12-01T10-00-00-000Z_"+sidOwn+".jsonl", sidOwn, cwd1, "OWN PROJECT", "", now)
+	rows2 := runBothLocates(t, home, pid)
+	if p := rows2[int64(pid)]; p.log != ownLog || p.sid != sidOwn {
+		t.Fatalf("expected ownLog=%q sid=%q, got %+v", ownLog, sidOwn, p)
+	}
+}
+
+func TestPiFilenameUUIDParityShellAndCorrald(t *testing.T) {
+	cases := []struct {
+		name string
+		file string
+		want string // expected SID, or "" if rejected
+	}{
+		{"valid_lower", "2026-12-01T10-00-00-000Z_11111111-2222-7333-8444-555555555555.jsonl", "11111111-2222-7333-8444-555555555555"},
+		{"valid_upper", "2026-12-01T10-00-00Z_ABCDEF01-2345-6789-ABCD-EF0123456789.jsonl", "ABCDEF01-2345-6789-ABCD-EF0123456789"},
+		{"all_hyphens", "2026-12-01T10-00-00-001Z_" + strings.Repeat("-", 36) + ".jsonl", ""},
+		{"consecutive_hyphens", "2026-12-01T10-00-00-001Z_1111111--111-1111-1111-111111111111.jsonl", ""},
+		{"extra_hyphen_in_tail", "2026-12-01T10-00-00-001Z_11111111-1111-1111-1111-111111-11111.jsonl", ""},
+		{"leading_hyphen", "2026-12-01T10-00-00-001Z_-1111111-1111-1111-1111-111111111111.jsonl", ""},
+		{"non_hex", "2026-12-01T10-00-00-001Z_1111111g-1111-1111-1111-111111111111.jsonl", ""},
+		{"short_uuid", "2026-12-01T10-00-00-001Z_11111111-1111-1111-1111-11111111111.jsonl", ""},
+	}
+
+	shells := []string{"sh"}
+	if dash, err := exec.LookPath("dash"); err == nil {
+		shells = append(shells, dash)
+	}
+	for _, tc := range cases {
+		m := piSessionFileRe.FindStringSubmatch(tc.file)
+		goSID := ""
+		if m != nil {
+			goSID = m[1]
+		}
+		if goSID != tc.want {
+			t.Errorf("Go piSessionFileRe(%s): got %q, want %q", tc.name, goSID, tc.want)
+		}
+		for _, sh := range shells {
+			cmd := exec.Command(sh, "-c", piFdsSh+"\nif pi_file_sid \"$1\"; then printf '%s' \"$pisid\"; fi", "sh", tc.file)
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("%s(%s): %v", sh, tc.name, err)
+			}
+			if string(out) != goSID {
+				t.Errorf("%s vs Go mismatch on %s (%q): shell=%q go=%q", sh, tc.name, tc.file, string(out), goSID)
+			}
+		}
+	}
+
+	// End-to-end locate parity: newer malformed-UUID files alongside a valid session file.
+	piBin := buildFakePiBinary(t)
+	home := t.TempDir()
+	cwd := filepath.Join(home, "project")
+	if err := os.MkdirAll(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pid := startFakeProc(t, piBin, cwd, []string{"HOME=" + home})
+	time.Sleep(50 * time.Millisecond)
+	now := time.Now().Add(2 * time.Second)
+	enc := "--" + strings.ReplaceAll(strings.TrimPrefix(cwd, "/"), "/", "-") + "--"
+	dir := filepath.Join(home, ".pi", "agent", "sessions", enc)
+
+	validSID := "11111111-1111-7111-8111-111111111111"
+	validLog := writePiSessionFile(t, dir, "2026-12-01T10-00-00-000Z_"+validSID+".jsonl", validSID, cwd, "valid", "", now)
+	bad1 := strings.Repeat("-", 36)
+	bad2 := "1111111--111-1111-1111-111111111111"
+	bad3 := "11111111-1111-1111-1111-111111-11111"
+	writePiSessionFile(t, dir, "2026-12-01T10-00-00-001Z_"+bad1+".jsonl", bad1, cwd, "bad1", "", now.Add(time.Second))
+	writePiSessionFile(t, dir, "2026-12-01T10-00-00-002Z_"+bad2+".jsonl", bad2, cwd, "bad2", "", now.Add(2*time.Second))
+	writePiSessionFile(t, dir, "2026-12-01T10-00-00-003Z_"+bad3+".jsonl", bad3, cwd, "bad3", "", now.Add(3*time.Second))
+
+	rows := runBothLocates(t, home, pid)
+	if p := rows[int64(pid)]; p.sid != validSID || p.log != validLog {
+		t.Fatalf("end-to-end malformed UUID parity failed: got %+v, want sid=%q log=%q", p, validSID, validLog)
+	}
+}
+
+func TestPiSearchResumeRejectedWithExplicitErrorCode(t *testing.T) {
+	e := newFileEnv(t)
+	res := e.c.do("POST", "/api/sessions/"+e.sess+"/agents", map[string]any{
+		"kind":   "pi",
+		"dir":    e.root,
+		"key":    "pi-resume-test",
+		"resume": "11111111-1111-7111-8111-111111111111",
+	})
+	if res.Status != 409 {
+		t.Fatalf("POST /agents with kind=pi resume: HTTP %d body=%s, want 409", res.Status, res.Body)
+	}
+	if got := res.json()["error"]; got != "read_only_agent" {
+		t.Fatalf("POST /agents with kind=pi resume: error=%v body=%s, want read_only_agent", got, res.Body)
 	}
 }

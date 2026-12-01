@@ -1,6 +1,8 @@
 package convo
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -346,5 +348,191 @@ func TestPiPrependPairsOrphansAndFollowsBranch(t *testing.T) {
 	}
 	if tail.Meta().Model != "mock/m-old" {
 		t.Errorf("Model = %q, want mock/m-old", tail.Meta().Model)
+	}
+}
+
+func TestPiRetainedNodeMemoryAndByteCap(t *testing.T) {
+	// 1. 64 user messages each containing a 512 KiB base64 image (32 MiB raw):
+	// only image placeholders should be retained, keeping node memory tiny.
+	p := NewPi()
+	imgData := strings.Repeat("A", 512<<10)
+	prev := ""
+	for i := 0; i < 64; i++ {
+		id := fmt.Sprintf("img%04d", i)
+		var parent any
+		if prev != "" {
+			parent = prev
+		}
+		row, err := json.Marshal(map[string]any{
+			"type":     "message",
+			"id":       id,
+			"parentId": parent,
+			"message": map[string]any{
+				"role": "user",
+				"content": []any{
+					map[string]any{"type": "image", "mimeType": "image/png", "data": imgData},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.Feed(append(row, '\n'))
+		prev = id
+	}
+	if got := p.RetainedBytes(); got > 128<<10 {
+		t.Fatalf("retained node bytes for 64x512KiB images = %d, want < 128 KiB", got)
+	}
+	if len(p.Since(0)) != 64 {
+		t.Fatalf("got %d displayed entries, want 64", len(p.Since(0)))
+	}
+	if p.Trimmed() {
+		t.Fatalf("Trimmed() = true for 64 image placeholder messages, want false")
+	}
+
+	// 2. Exceeding maxPiNodeBytes with long texts truncates each text at parse time,
+	// enforces the total byte cap via eviction, and marks Trimmed().
+	p2 := NewPi()
+	bigText := strings.Repeat("z", maxText+10000)
+	prev = ""
+	for i := 0; i < 180; i++ {
+		id := fmt.Sprintf("big%04d", i)
+		var parent any
+		if prev != "" {
+			parent = prev
+		}
+		row, err := json.Marshal(map[string]any{
+			"type":     "message",
+			"id":       id,
+			"parentId": parent,
+			"message":  map[string]any{"role": "user", "content": bigText},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p2.Feed(append(row, '\n'))
+		prev = id
+	}
+	if got := p2.RetainedBytes(); got > maxPiNodeBytes {
+		t.Fatalf("RetainedBytes = %d, exceeds maxPiNodeBytes=%d", got, maxPiNodeBytes)
+	}
+	if !p2.Trimmed() {
+		t.Fatalf("expected Trimmed()=true after exceeding maxPiNodeBytes")
+	}
+	for _, nd := range p2.nodes {
+		for _, pt := range nd.parts {
+			if len(pt.Text) > maxText {
+				t.Fatalf("stored node text not truncated: len=%d > maxText=%d", len(pt.Text), maxText)
+			}
+		}
+	}
+}
+
+func TestPiEvictionPreservesActiveBranchAncestors(t *testing.T) {
+	makeUser := func(id, parent, text string) string {
+		var p any
+		if parent != "" {
+			p = parent
+		}
+		b, _ := json.Marshal(map[string]any{
+			"type":     "message",
+			"id":       id,
+			"parentId": p,
+			"message":  map[string]any{"role": "user", "content": text},
+		})
+		return string(b) + "\n"
+	}
+
+	// 1. Review scenario in a single Feed: root + 20,010 custom nodes + newbranch -> root.
+	var b strings.Builder
+	b.WriteString(makeUser("root", "", "ROOT ON CURRENT BRANCH"))
+	prev := "root"
+	for i := 0; i < maxPiNodes+10; i++ {
+		id := fmt.Sprintf("hidden%05d", i)
+		fmt.Fprintf(&b, "{\"type\":\"custom\",\"id\":%q,\"parentId\":%q}\n", id, prev)
+		prev = id
+	}
+	b.WriteString(makeUser("newbranch", "root", "NEW BRANCH"))
+
+	p := NewPi()
+	p.Feed([]byte(b.String()))
+	entries := p.Since(0)
+	if len(entries) != 2 {
+		t.Fatalf("single-feed: got %d entries, want 2 (root + newbranch)", len(entries))
+	}
+	if entries[0].Parts[0].Text != "ROOT ON CURRENT BRANCH" || entries[1].Parts[0].Text != "NEW BRANCH" {
+		t.Fatalf("single-feed entries = %+v", entries)
+	}
+
+	// 2. Same scenario fed incrementally in batches so eviction triggers BEFORE newbranch arrives.
+	pInc := NewPi()
+	pInc.Feed([]byte(makeUser("root", "", "ROOT ON CURRENT BRANCH")))
+	prev = "root"
+	for start := 0; start < maxPiNodes+10; start += 2000 {
+		var chunk strings.Builder
+		end := min(start+2000, maxPiNodes+10)
+		for i := start; i < end; i++ {
+			id := fmt.Sprintf("hidden%05d", i)
+			fmt.Fprintf(&chunk, "{\"type\":\"custom\",\"id\":%q,\"parentId\":%q}\n", id, prev)
+			prev = id
+		}
+		pInc.Feed([]byte(chunk.String()))
+	}
+	pInc.Feed([]byte(makeUser("newbranch", "root", "NEW BRANCH")))
+	incEntries := pInc.Since(0)
+	if len(incEntries) != 2 {
+		t.Fatalf("incremental: got %d entries, want 2 (root + newbranch)", len(incEntries))
+	}
+	if incEntries[0].Parts[0].Text != "ROOT ON CURRENT BRANCH" || incEntries[1].Parts[0].Text != "NEW BRANCH" {
+		t.Fatalf("incremental entries = %+v", incEntries)
+	}
+
+	// 3. Abandoned branch of > maxPiNodes real user messages + newbranch -> root in one Feed.
+	var b2 strings.Builder
+	b2.WriteString(makeUser("root", "", "ROOT REAL"))
+	prev = "root"
+	for i := 0; i < maxPiNodes+10; i++ {
+		id := fmt.Sprintf("u%05d", i)
+		b2.WriteString(makeUser(id, prev, "abandoned"))
+		prev = id
+	}
+	b2.WriteString(makeUser("newbranch", "root", "ACTIVE LEAF"))
+	p3 := NewPi()
+	p3.Feed([]byte(b2.String()))
+	e3 := p3.Since(0)
+	if len(e3) != 2 || e3[0].Parts[0].Text != "ROOT REAL" || e3[1].Parts[0].Text != "ACTIVE LEAF" {
+		t.Fatalf("abandoned user branch: got %d entries (%+v), want 2", len(e3), e3)
+	}
+}
+
+func TestPiBashExitMarkerOnlyAtEnd(t *testing.T) {
+	// 1. Marker appearing in the middle of a successful command's output must NOT
+	// mark the tool as failed or truncate following lines.
+	p := NewPi()
+	p.Feed([]byte(
+		`{"type":"message","id":"a1","parentId":null,"message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"call1","name":"bash","arguments":{"command":"printf output"}}]}}` + "\n" +
+			`{"type":"message","id":"r1","parentId":"a1","message":{"role":"toolResult","toolName":"bash","toolCallId":"call1","isError":false,"content":[{"type":"text","text":"before\nCommand exited with code 2\nafter"}]}}` + "\n",
+	))
+	tool := p.Since(0)[0].Parts[0].Tool
+	if tool == nil {
+		t.Fatalf("missing tool")
+	}
+	if tool.Error {
+		t.Errorf("successful bash tool with mid-output marker falsely marked Error=true: result=%q", tool.Result)
+	}
+	if !strings.Contains(tool.Result, "before") || !strings.Contains(tool.Result, "Command exited with code 2") || !strings.Contains(tool.Result, "after") {
+		t.Errorf("mid-output marker altered or truncated result: %q", tool.Result)
+	}
+
+	// 2. Trailing marker (with trailing whitespace/newlines) IS parsed, while any
+	// earlier occurrence inside the body is preserved verbatim.
+	p2 := NewPi()
+	p2.Feed([]byte(
+		`{"type":"message","id":"a1","parentId":null,"message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"call1","name":"bash","arguments":{"command":"sh -c ..."}}]}}` + "\n" +
+			`{"type":"message","id":"r1","parentId":"a1","message":{"role":"toolResult","toolName":"bash","toolCallId":"call1","isError":true,"content":[{"type":"text","text":"fake\nCommand exited with code 2\nmore\nCommand exited with code 5  \n\n"}]}}` + "\n",
+	))
+	t2 := p2.Since(0)[0].Parts[0].Tool
+	if !t2.Error || t2.Result != "Exit code 5\nfake\nCommand exited with code 2\nmore" {
+		t.Errorf("trailing marker parsing unexpected: Error=%v Result=%q", t2.Error, t2.Result)
 	}
 }

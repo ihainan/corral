@@ -1589,11 +1589,9 @@ func (l *Locator) piNewestFile(sessDir string, flat bool, cwd string) (bestPath,
 		if !l.rd.ownedByUID(proto.ReadAgentLogsPi, full, l.uid) {
 			continue
 		}
-		if flat {
-			hcwd, ok := l.piHeaderCwd(full)
-			if !ok || hcwd != normCwd {
-				continue
-			}
+		hcwd, ok := l.piHeaderCwd(full)
+		if !ok || hcwd != normCwd {
+			continue
 		}
 		mt := info.ModTime()
 		sec := mt.Unix()

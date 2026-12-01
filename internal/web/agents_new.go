@@ -101,6 +101,10 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 		Key            string `json:"key"`
 	}
 	err := readJSON(r, &b)
+	if err == nil && b.Kind == "pi" {
+		writeError(w, http.StatusConflict, "read_only_agent", "pi is read-only here; start or resume it in the terminal")
+		return
+	}
 	prompt := ""
 	promptOK := true
 	if b.Prompt != "" {

@@ -32,9 +32,11 @@ type Pi struct {
 	trimmed bool
 	Skipped int
 
-	// Raw tree nodes kept for branch tracing and incremental branch-switch detection.
-	nodes []*piNode
-	byID  map[string]int
+	// Compact tree nodes kept for branch tracing and incremental branch-switch detection.
+	nodes     []*piNode
+	byID      map[string]int
+	nodeBytes int
+	evicted   bool // true once any node has been evicted by count or byte cap
 
 	leafID         string // id of the last tree node seen on the active branch
 	rootParentID   string // parentId of the earliest node on the active branch (for Prepend)
@@ -47,7 +49,7 @@ type Pi struct {
 	// Pending tool calls awaiting toolResult by toolCallId.
 	calls map[string]piCall
 	// Leading toolResults read before their toolCall (from tail read), paired in Prepend.
-	orphans []piOrphan
+	orphans []piParsedResult
 
 	// Status tracking: "busy", "idle", or "" before any status-bearing row.
 	status string
@@ -61,16 +63,79 @@ type piCall struct {
 	t *Tool
 }
 
-type piOrphan struct {
-	toolCallID string
-	toolName   string
-	resText    string
-	images     int
-	isError    bool
-	details    map[string]any
+// piParsedResult holds bounded, display-ready fields extracted from a toolResult
+// message at parse time so raw tool outputs, images, and metadata are never
+// retained in memory.
+type piParsedResult struct {
+	toolCallID   string
+	toolName     string
+	isError      bool
+	images       int
+	result       string
+	resultTail   string
+	resultLines  int
+	omitted      int
+	truncated    bool
+	// Optional bash exit-code variant when toolName was empty on the toolResult
+	// row (applied only if the paired toolCall is Bash).
+	bashErr      bool
+	bashRes      string
+	bashResTail  string
+	bashResLines int
+	bashOmitted  int
+	bashTrunc    bool
+	// Parsed diff from details.diff (applied only to Edit tools).
+	hasDiff  bool
+	patch    []Hunk
+	patchCut bool
+	add      int
+	del      int
 }
 
+// piNode is a compact, display-bounded tree node retained in memory. Raw JSON
+// payloads (base64 images, long texts, system prompts, custom data) are
+// discarded during parseLine.
 type piNode struct {
+	Type     string
+	nodeID   string
+	parentID string
+	ts       string
+	size     int // estimated retained bytes for maxPiNodeBytes cap
+
+	model         string
+	thinkingLevel string
+	name          string
+	tokensBefore  int64
+	summary       string
+	summaryCut    bool
+
+	// context_edit
+	targetID   string
+	omitTarget bool // true when replacement == null
+	hasReplace bool // true when replacement != null and non-empty
+
+	// custom_message (display == true) or message
+	display    bool
+	role       string
+	parts      []Part
+	firstText  string // user fallback title (clipped to maxTitle)
+	stopReason string
+	errText    string
+	errCut     bool
+	durationMs int64
+	usage      *piUsage
+
+	// toolResult
+	toolResult *piParsedResult
+
+	// bashExecution
+	bashCmd   string
+	bashShell *Shell
+}
+
+// piRawNode and piRawMessage are transient JSON-decoding structs discarded
+// immediately after parseLine builds a compact piNode.
+type piRawNode struct {
 	Type          string          `json:"type"`
 	ID            string          `json:"id"`
 	ParentID      *string         `json:"parentId"`
@@ -87,14 +152,10 @@ type piNode struct {
 	CustomType    string          `json:"customType"`
 	Content       json.RawMessage `json:"content"`
 	Display       bool            `json:"display"`
-	Message       *piMessage      `json:"message"`
-
-	// Normalized id/parentId used by the tree index.
-	nodeID   string
-	parentID string
+	Message       *piRawMessage   `json:"message"`
 }
 
-type piMessage struct {
+type piRawMessage struct {
 	Role         string          `json:"role"`
 	Content      json.RawMessage `json:"content"`
 	Provider     string          `json:"provider"`
@@ -134,13 +195,14 @@ type piBlock struct {
 }
 
 const (
-	maxPiNodes   = 20000
-	maxPiCalls   = 4096
-	maxPiOrphans = 64
+	maxPiNodes     = 20000
+	maxPiNodeBytes = 8 << 20 // 8 MiB retained compact node budget per parser
+	maxPiCalls     = 4096
+	maxPiOrphans   = 64
 )
 
 var (
-	piBashExitRe     = regexp.MustCompile(`(?m)(?:\r?\n\r?\n|\r?\n|^)Command exited with code (-?\d+)\s*$`)
+	piBashExitLineRe = regexp.MustCompile(`^Command exited with code (-?\d+)$`)
 	piUnifiedHunkRe  = regexp.MustCompile(`^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
 	piNumberedDiffRe = regexp.MustCompile(`^([ +-])(\d+)(?:\s|$)(.*)$`)
 )
@@ -201,18 +263,26 @@ func (c *Pi) BranchSwitched() bool { return c.branchSwitched }
 // full reloads).
 func (c *Pi) ClearBranchSwitched() { c.branchSwitched = false }
 
+// RetainedBytes reports the estimated retained byte size of stored compact nodes.
+func (c *Pi) RetainedBytes() int { return c.nodeBytes }
+
 func (c *Pi) Feed(lines []byte) {
 	c.rev++
 	wasEmpty := c.leafID == ""
 	var batch []*piNode
+	prevNodeID := ""
+	if len(c.nodes) > 0 {
+		prevNodeID = c.nodes[len(c.nodes)-1].nodeID
+	}
 
 	for len(lines) > 0 {
 		i := bytes.IndexByte(lines, '\n')
 		if i < 0 {
 			break
 		}
-		if n := c.parseLine(lines[:i]); n != nil {
+		if n := c.parseLine(lines[:i], prevNodeID); n != nil {
 			batch = append(batch, n)
+			prevNodeID = n.nodeID
 		}
 		lines = lines[i+1:]
 	}
@@ -220,10 +290,13 @@ func (c *Pi) Feed(lines []byte) {
 		return
 	}
 
+	targetLeaf := batch[len(batch)-1].nodeID
+
 	if wasEmpty {
 		for _, n := range batch {
-			c.storeNode(n)
+			c.appendNode(n)
 		}
+		c.evictNodes(targetLeaf)
 		c.rebuildFromNodes()
 		c.trim()
 		return
@@ -240,9 +313,11 @@ func (c *Pi) Feed(lines []byte) {
 		if n.Type == "context_edit" {
 			linear = false
 		}
-		c.storeNode(n)
+		c.appendNode(n)
 		prevLeaf = n.nodeID
 	}
+
+	c.evictNodes(targetLeaf)
 
 	if !linear {
 		c.branchSwitched = true
@@ -258,17 +333,17 @@ func (c *Pi) Feed(lines []byte) {
 	c.trim()
 }
 
-func (c *Pi) parseLine(raw []byte) *piNode {
+func (c *Pi) parseLine(raw []byte, prevNodeID string) *piNode {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 {
 		return nil
 	}
-	var n piNode
-	if json.Unmarshal(raw, &n) != nil || n.Type == "" {
+	var rn piRawNode
+	if json.Unmarshal(raw, &rn) != nil || rn.Type == "" {
 		c.Skipped++
 		return nil
 	}
-	if n.Type == "session" {
+	if rn.Type == "session" {
 		// Session header: valid metadata line, not a tree node.
 		c.known = true
 		if c.status == "" {
@@ -276,37 +351,360 @@ func (c *Pi) parseLine(raw []byte) *piNode {
 		}
 		return nil
 	}
-	id := clip(strings.TrimSpace(n.ID), maxID)
+	n := &piNode{
+		Type: rn.Type,
+		ts:   clip(rn.Timestamp, 64),
+	}
+	id := clip(strings.TrimSpace(rn.ID), maxID)
 	if id == "" {
 		c.synthN++
-		id = fmt.Sprintf("v1-%d", c.synthN)
-		n.nodeID = id
-		if len(c.nodes) > 0 {
-			n.parentID = c.nodes[len(c.nodes)-1].nodeID
-		}
+		n.nodeID = fmt.Sprintf("v1-%d", c.synthN)
+		n.parentID = prevNodeID
 	} else {
 		n.nodeID = id
-		if n.ParentID != nil {
-			n.parentID = clip(strings.TrimSpace(*n.ParentID), maxID)
+		if rn.ParentID != nil {
+			n.parentID = clip(strings.TrimSpace(*rn.ParentID), maxID)
 		}
 	}
-	return &n
+
+	switch rn.Type {
+	case "model_change":
+		if m := piFormatModel(rn.Provider, rn.ModelID); m != "" {
+			n.model = clip(m, maxMeta)
+		}
+	case "thinking_level_change":
+		if lv := strings.TrimSpace(rn.ThinkingLevel); lv != "" {
+			n.thinkingLevel = clip(lv, maxMeta)
+		}
+	case "session_info":
+		if t := clip(clean(firstLineOf(strings.TrimSpace(rn.Name))), maxTitle); t != "" {
+			n.name = t
+		}
+	case "compaction":
+		n.tokensBefore = max(rn.TokensBefore, 0)
+		if txt := strings.TrimSpace(rn.Summary); txt != "" {
+			p := textPart(KindText, txt)
+			n.summary, n.summaryCut = p.Text, p.Truncated
+		}
+	case "branch_summary":
+		if txt := strings.TrimSpace(rn.Summary); txt != "" {
+			p := textPart(KindText, txt)
+			n.summary, n.summaryCut = p.Text, p.Truncated
+		}
+	case "context_edit":
+		n.targetID = clip(strings.TrimSpace(rn.TargetID), maxID)
+		if isJSONNull(rn.Replacement) {
+			n.omitTarget = true
+		} else if len(bytes.TrimSpace(rn.Replacement)) > 0 {
+			n.hasReplace = true
+		}
+	case "custom_message":
+		n.display = rn.Display
+		if rn.Display {
+			n.parts = piNoteContentParts(rn.Content)
+		}
+	case "custom", "label", "usage":
+		// Invisible metadata/extension rows: keep only tree linkage.
+	case "message":
+		if rn.Message != nil {
+			piCompactMessage(n, rn.Message)
+		}
+	}
+	n.size = piNodeSize(n)
+	return n
 }
 
-func (c *Pi) storeNode(n *piNode) {
+func piCompactMessage(n *piNode, msg *piRawMessage) {
+	n.role = msg.Role
+	switch msg.Role {
+	case "system":
+		// System prompt / tool loadout patches: not displayed; drop payload.
+	case "user":
+		parts, firstText := piUserContentParts(msg.Content)
+		n.parts = parts
+		if firstText != "" {
+			n.firstText = clip(clean(firstLineOf(firstText)), maxTitle)
+		}
+	case "assistant":
+		if m := piFormatModel(msg.Provider, msg.Model); m != "" {
+			n.model = clip(m, maxMeta)
+		}
+		if msg.Usage != nil {
+			u := *msg.Usage
+			n.usage = &u
+		}
+		n.durationMs = max(msg.DurationMs, 0)
+		n.stopReason = clip(strings.TrimSpace(msg.StopReason), 32)
+		if n.stopReason == "error" || n.stopReason == "length" {
+			n.errText, n.errCut = cut(clean(strings.TrimSpace(msg.ErrorMessage)), maxTrouble)
+		}
+		var blocks []piBlock
+		if len(msg.Content) > 0 {
+			_ = json.Unmarshal(msg.Content, &blocks)
+		}
+		var parts []Part
+		for _, b := range blocks {
+			if len(parts) >= maxParts {
+				break
+			}
+			switch b.Type {
+			case "thinking":
+				if th := strings.TrimSpace(b.Thinking); th != "" {
+					parts = append(parts, textPart(KindThinking, th))
+				}
+			case "text":
+				if tx := strings.TrimSpace(b.Text); tx != "" {
+					parts = append(parts, textPart(KindText, tx))
+				}
+			case "toolCall":
+				parts = append(parts, Part{Kind: KindTool, Tool: piTool(b)})
+			}
+		}
+		n.parts = parts
+	case "toolResult":
+		n.toolResult = piParseToolResult(msg)
+	case "bashExecution":
+		cmd := strings.TrimSpace(clean(msg.Command))
+		if cmd != "" {
+			p := textPart(KindText, "! "+cmd)
+			n.bashCmd = p.Text
+		}
+		out := strings.TrimRight(clean(msg.Output), "\n")
+		var as Tool
+		as.setResult(out)
+		sh := &Shell{
+			Out:       as.Result,
+			OutTail:   as.ResultTail,
+			Omitted:   as.Omitted,
+			Truncated: as.Truncated || msg.Truncated,
+		}
+		if msg.ExitCode != nil {
+			code := *msg.ExitCode
+			sh.ExitCode = &code
+		}
+		if msg.Cancelled {
+			sh.Err = "(command cancelled)"
+		}
+		n.bashShell = sh
+	}
+}
+
+func piParseToolResult(msg *piRawMessage) *piParsedResult {
+	resText, images := piToolResultContent(msg.Content)
+	pr := &piParsedResult{
+		toolCallID: clip(msg.ToolCallID, maxID),
+		toolName:   clip(msg.ToolName, 128),
+		isError:    msg.IsError,
+		images:     images,
+	}
+	if strings.EqualFold(pr.toolName, "bash") {
+		if body, code, ok := piParseBashExit(resText); ok {
+			if code != 0 {
+				pr.isError = true
+				if body != "" {
+					resText = fmt.Sprintf("Exit code %d\n%s", code, body)
+				} else {
+					resText = fmt.Sprintf("Exit code %d", code)
+				}
+			} else {
+				resText = body
+			}
+		}
+	} else if pr.toolName == "" {
+		// toolName omitted: precompute bounded bash exit variant in case paired call is Bash.
+		if body, code, ok := piParseBashExit(resText); ok {
+			alt := body
+			if code != 0 {
+				pr.bashErr = true
+				if body != "" {
+					alt = fmt.Sprintf("Exit code %d\n%s", code, body)
+				} else {
+					alt = fmt.Sprintf("Exit code %d", code)
+				}
+			}
+			var bt Tool
+			bc := clean(alt)
+			bt.setResult(bc)
+			pr.bashRes = bt.Result
+			pr.bashResTail = bt.ResultTail
+			pr.bashResLines = lineCount(bc)
+			pr.bashOmitted = bt.Omitted
+			pr.bashTrunc = bt.Truncated
+		}
+	}
+	if msg.Details != nil {
+		if diffStr, ok := msg.Details["diff"].(string); ok && strings.TrimSpace(diffStr) != "" {
+			if hunks, add, del, cutPatch := piParseDiff(diffStr); len(hunks) > 0 {
+				pr.hasDiff = true
+				pr.patch = hunks
+				pr.patchCut = cutPatch
+				pr.add = add
+				pr.del = del
+			}
+		}
+	}
+	var as Tool
+	cleaned := clean(resText)
+	as.setResult(cleaned)
+	pr.result = as.Result
+	pr.resultTail = as.ResultTail
+	pr.resultLines = lineCount(cleaned)
+	pr.omitted = as.Omitted
+	pr.truncated = as.Truncated
+	return pr
+}
+
+func piNodeSize(n *piNode) int {
+	sz := 128 + len(n.Type) + len(n.nodeID) + len(n.parentID) + len(n.ts) +
+		len(n.model) + len(n.thinkingLevel) + len(n.name) + len(n.summary) +
+		len(n.targetID) + len(n.role) + len(n.firstText) + len(n.stopReason) +
+		len(n.errText) + len(n.bashCmd)
+	for _, p := range n.parts {
+		sz += 64 + len(p.Text)
+		if p.Tool != nil {
+			t := p.Tool
+			sz += 128 + len(t.ID) + len(t.Name) + len(t.Title) + len(t.Detail) +
+				len(t.Old) + len(t.New) + len(t.Result) + len(t.ResultTail)
+			for _, h := range t.Patch {
+				sz += 32
+				for _, l := range h.Lines {
+					sz += len(l) + 16
+				}
+			}
+		}
+	}
+	if pr := n.toolResult; pr != nil {
+		sz += 128 + len(pr.toolCallID) + len(pr.toolName) + len(pr.result) +
+			len(pr.resultTail) + len(pr.bashRes) + len(pr.bashResTail)
+		for _, h := range pr.patch {
+			sz += 32
+			for _, l := range h.Lines {
+				sz += len(l) + 16
+			}
+		}
+	}
+	if sh := n.bashShell; sh != nil {
+		sz += 64 + len(sh.Out) + len(sh.OutTail) + len(sh.Err)
+	}
+	return sz
+}
+
+func isPiInvisible(n *piNode) bool {
+	switch n.Type {
+	case "custom", "label", "usage":
+		return true
+	case "custom_message":
+		return !n.display
+	case "message":
+		return n.role == "system"
+	}
+	return false
+}
+
+func (c *Pi) appendNode(n *piNode) {
 	if c.byID == nil {
 		c.byID = map[string]int{}
 	}
-	if len(c.nodes) >= maxPiNodes {
-		drop := maxPiNodes / 6
-		c.nodes = append([]*piNode(nil), c.nodes[drop:]...)
-		c.byID = make(map[string]int, len(c.nodes)+1)
-		for i, nd := range c.nodes {
-			c.byID[nd.nodeID] = i
-		}
-	}
 	c.byID[n.nodeID] = len(c.nodes)
 	c.nodes = append(c.nodes, n)
+	c.nodeBytes += n.size
+}
+
+// evictNodes enforces maxPiNodes and maxPiNodeBytes while preserving the active
+// branch from keepLeafID back to root:
+//  1. Drop oldest off-branch nodes first.
+//  2. If still over budget, drop oldest invisible nodes on the active path and
+//     reparent their children so the active ancestor chain stays unbroken.
+//  3. If still over budget, drop oldest remaining active-path nodes and mark
+//     Trimmed. Exceeding maxPiNodeBytes always marks Trimmed.
+func (c *Pi) evictNodes(keepLeafID string) {
+	if len(c.nodes) <= maxPiNodes && c.nodeBytes <= maxPiNodeBytes {
+		return
+	}
+	overBytes := c.nodeBytes > maxPiNodeBytes
+	if keepLeafID == "" && len(c.nodes) > 0 {
+		keepLeafID = c.nodes[len(c.nodes)-1].nodeID
+	}
+	activePath, _ := c.tracePath(keepLeafID)
+	activeSet := make(map[string]bool, len(activePath))
+	for _, nd := range activePath {
+		activeSet[nd.nodeID] = true
+	}
+
+	drop := make([]bool, len(c.nodes))
+	remCount := len(c.nodes)
+	remBytes := c.nodeBytes
+	droppedActive := false
+
+	// Pass 1: drop oldest off-branch nodes.
+	for i, nd := range c.nodes {
+		if remCount <= maxPiNodes && remBytes <= maxPiNodeBytes {
+			break
+		}
+		if !activeSet[nd.nodeID] {
+			drop[i] = true
+			remCount--
+			remBytes -= nd.size
+		}
+	}
+
+	// Pass 2: drop oldest invisible nodes on the active path, reparenting children.
+	var reparent map[string]string
+	if remCount > maxPiNodes || remBytes > maxPiNodeBytes {
+		reparent = map[string]string{}
+		for i, nd := range c.nodes {
+			if remCount <= maxPiNodes && remBytes <= maxPiNodeBytes {
+				break
+			}
+			if !drop[i] && nd.nodeID != keepLeafID && isPiInvisible(nd) {
+				drop[i] = true
+				reparent[nd.nodeID] = nd.parentID
+				remCount--
+				remBytes -= nd.size
+			}
+		}
+	}
+
+	// Pass 3: drop oldest remaining active-path nodes if still over budget.
+	if remCount > maxPiNodes || remBytes > maxPiNodeBytes {
+		for i, nd := range c.nodes {
+			if remCount <= maxPiNodes && remBytes <= maxPiNodeBytes {
+				break
+			}
+			if !drop[i] && nd.nodeID != keepLeafID {
+				drop[i] = true
+				droppedActive = true
+				remCount--
+				remBytes -= nd.size
+			}
+		}
+	}
+
+	kept := make([]*piNode, 0, remCount)
+	for i, nd := range c.nodes {
+		if drop[i] {
+			continue
+		}
+		if len(reparent) > 0 {
+			steps := 0
+			for p, ok := reparent[nd.parentID]; ok && steps <= len(reparent); p, ok = reparent[nd.parentID] {
+				nd.parentID = p
+				steps++
+			}
+		}
+		kept = append(kept, nd)
+	}
+	c.nodes = kept
+	c.byID = make(map[string]int, len(kept)+1)
+	c.nodeBytes = 0
+	for i, nd := range kept {
+		c.byID[nd.nodeID] = i
+		c.nodeBytes += nd.size
+	}
+	c.evicted = true
+	if overBytes || droppedActive {
+		c.trimmed = true
+	}
 }
 
 // tracePath walks back from targetID along parentId in c.nodes/c.byID,
@@ -354,17 +752,13 @@ func (c *Pi) tracePath(targetID string) (path []*piNode, rootParent string) {
 func collectOmitted(path []*piNode, extra map[string]bool) map[string]bool {
 	out := map[string]bool{}
 	for _, nd := range path {
-		if nd.Type != "context_edit" {
+		if nd.Type != "context_edit" || nd.targetID == "" {
 			continue
 		}
-		tid := clip(strings.TrimSpace(nd.TargetID), maxID)
-		if tid == "" {
-			continue
-		}
-		if isJSONNull(nd.Replacement) {
-			out[tid] = true
-		} else if len(bytes.TrimSpace(nd.Replacement)) > 0 {
-			delete(out, tid)
+		if nd.omitTarget {
+			out[nd.targetID] = true
+		} else if nd.hasReplace {
+			delete(out, nd.targetID)
 		}
 	}
 	for k, v := range extra {
@@ -403,6 +797,9 @@ func (c *Pi) rebuildFromNodes() {
 	path, rootParent := c.tracePath(leaf)
 	c.leafID = leaf
 	c.rootParentID = rootParent
+	if c.evicted && rootParent != "" {
+		c.trimmed = true
+	}
 	c.omitted = collectOmitted(path, nil)
 	for _, nd := range path {
 		c.applyNode(nd, c.omitted)
@@ -434,25 +831,45 @@ func (c *Pi) setStatus(s string) {
 	c.known = true
 }
 
+func clonePiParts(src []Part) ([]Part, []*Tool) {
+	if len(src) == 0 {
+		return nil, nil
+	}
+	out := make([]Part, len(src))
+	var tools []*Tool
+	for i, p := range src {
+		out[i] = p
+		if p.Tool != nil {
+			cp := *p.Tool
+			if len(p.Tool.Patch) > 0 {
+				cp.Patch = append([]Hunk(nil), p.Tool.Patch...)
+			}
+			out[i].Tool = &cp
+			tools = append(tools, &cp)
+		}
+	}
+	return out, tools
+}
+
 func (c *Pi) applyNode(n *piNode, omitted map[string]bool) {
 	c.known = true
 	if omitted[n.nodeID] {
 		return
 	}
-	ts := clip(n.Timestamp, 64)
+	ts := n.ts
 	switch n.Type {
 	case "model_change":
-		if m := piFormatModel(n.Provider, n.ModelID); m != "" {
-			c.meta.Model = clip(m, maxMeta)
+		if n.model != "" {
+			c.meta.Model = n.model
 		}
 	case "thinking_level_change":
-		if lv := strings.TrimSpace(n.ThinkingLevel); lv != "" {
-			c.meta.Effort = clip(lv, maxMeta)
+		if n.thinkingLevel != "" {
+			c.meta.Effort = n.thinkingLevel
 			c.hasEff = true
 		}
 	case "session_info":
-		if t := clip(clean(firstLineOf(strings.TrimSpace(n.Name))), maxTitle); t != "" {
-			c.title = t
+		if n.name != "" {
+			c.title = n.name
 			c.named = true
 		}
 	case "compaction":
@@ -461,34 +878,31 @@ func (c *Pi) applyNode(n *piNode, omitted map[string]bool) {
 			ID:    n.nodeID + "-ev",
 			Role:  RoleNote,
 			Time:  ts,
-			Parts: []Part{{Kind: KindEvent, Event: &Event{Kind: EventCompact, Pre: max(n.TokensBefore, 0)}}},
+			Parts: []Part{{Kind: KindEvent, Event: &Event{Kind: EventCompact, Pre: n.tokensBefore}}},
 		}, n.nodeID)
-		if txt := strings.TrimSpace(n.Summary); txt != "" {
+		if n.summary != "" {
 			c.add(&Entry{
 				ID:    n.nodeID,
 				Role:  RoleSummary,
 				Time:  ts,
-				Parts: []Part{textPart(KindText, txt)},
+				Parts: []Part{{Kind: KindText, Text: n.summary, Truncated: n.summaryCut}},
 			}, n.nodeID)
 		}
 	case "branch_summary":
 		c.setStatus("idle")
-		if txt := strings.TrimSpace(n.Summary); txt != "" {
+		if n.summary != "" {
 			c.add(&Entry{
 				ID:    n.nodeID,
 				Role:  RoleSummary,
 				Time:  ts,
-				Parts: []Part{textPart(KindText, txt)},
+				Parts: []Part{{Kind: KindText, Text: n.summary, Truncated: n.summaryCut}},
 			}, n.nodeID)
 		}
 	case "custom_message":
-		if !n.Display {
+		if !n.display || len(n.parts) == 0 {
 			return
 		}
-		parts := piNoteContentParts(n.Content)
-		if len(parts) == 0 {
-			return
-		}
+		parts, _ := clonePiParts(n.parts)
 		c.add(&Entry{
 			ID:    n.nodeID,
 			Role:  RoleNote,
@@ -498,7 +912,7 @@ func (c *Pi) applyNode(n *piNode, omitted map[string]bool) {
 	case "custom", "label", "usage", "context_edit":
 		// Valid pi entries that are not displayed.
 	case "message":
-		if n.Message == nil {
+		if n.role == "" {
 			return
 		}
 		c.applyMessage(n, ts)
@@ -508,23 +922,22 @@ func (c *Pi) applyNode(n *piNode, omitted map[string]bool) {
 }
 
 func (c *Pi) applyMessage(n *piNode, ts string) {
-	msg := n.Message
-	switch msg.Role {
+	switch n.role {
 	case "system":
 		// System prompt / tool loadout patches: not displayed.
 	case "user":
 		c.setStatus("busy")
-		parts, firstText := piUserContentParts(msg.Content)
-		if len(parts) == 0 {
+		if len(n.parts) == 0 {
 			return
 		}
 		if !c.named && c.title == "" {
-			if firstText != "" {
-				c.title = clip(clean(firstLineOf(firstText)), maxTitle)
+			if n.firstText != "" {
+				c.title = n.firstText
 			} else {
 				c.title = "[图片]"
 			}
 		}
+		parts, _ := clonePiParts(n.parts)
 		c.add(&Entry{
 			ID:    n.nodeID,
 			Role:  RoleUser,
@@ -532,63 +945,38 @@ func (c *Pi) applyMessage(n *piNode, ts string) {
 			Parts: parts,
 		}, n.nodeID)
 	case "assistant":
-		c.applyAssistant(n, msg, ts)
+		c.applyAssistant(n, ts)
 	case "toolResult":
-		c.applyToolResult(msg)
+		c.applyToolResult(n.toolResult)
 	case "bashExecution":
-		c.applyBashExecution(n, msg, ts)
+		c.applyBashExecution(n, ts)
 	default:
 		c.Skipped++
 	}
 }
 
-func (c *Pi) applyAssistant(n *piNode, msg *piMessage, ts string) {
-	if m := piFormatModel(msg.Provider, msg.Model); m != "" {
-		c.meta.Model = clip(m, maxMeta)
+func (c *Pi) applyAssistant(n *piNode, ts string) {
+	if n.model != "" {
+		c.meta.Model = n.model
 	}
-	if msg.Usage != nil {
-		ctx := msg.Usage.Input + msg.Usage.CacheRead + msg.Usage.CacheWrite
+	if n.usage != nil {
+		ctx := n.usage.Input + n.usage.CacheRead + n.usage.CacheWrite
 		if ctx > 0 {
 			c.meta.Context = ctx
 		}
-		if msg.Usage.Output > 0 {
-			c.meta.Answer = &Answer{Out: msg.Usage.Output, Ms: max(msg.DurationMs, 0)}
+		if n.usage.Output > 0 {
+			c.meta.Answer = &Answer{Out: n.usage.Output, Ms: n.durationMs}
 		}
 	}
 
-	switch msg.StopReason {
+	switch n.stopReason {
 	case "toolUse", "pending":
 		c.setStatus("busy")
 	default:
 		c.setStatus("idle")
 	}
 
-	var blocks []piBlock
-	if len(msg.Content) > 0 {
-		_ = json.Unmarshal(msg.Content, &blocks)
-	}
-	var parts []Part
-	var made []*Tool
-	for _, b := range blocks {
-		if len(parts) >= maxParts {
-			break
-		}
-		switch b.Type {
-		case "thinking":
-			if th := strings.TrimSpace(b.Thinking); th != "" {
-				parts = append(parts, textPart(KindThinking, th))
-			}
-		case "text":
-			if tx := strings.TrimSpace(b.Text); tx != "" {
-				parts = append(parts, textPart(KindText, tx))
-			}
-		case "toolCall":
-			t := piTool(b)
-			parts = append(parts, Part{Kind: KindTool, Tool: t})
-			made = append(made, t)
-		}
-	}
-
+	parts, made := clonePiParts(n.parts)
 	if len(parts) > 0 {
 		e := &Entry{
 			ID:    n.nodeID,
@@ -615,75 +1003,62 @@ func (c *Pi) applyAssistant(n *piNode, msg *piMessage, ts string) {
 	}
 
 	// On error or length stopReason, show the trouble note visibly in the thread.
-	switch msg.StopReason {
+	switch n.stopReason {
 	case "error":
-		errTxt, cutErr := cut(clean(strings.TrimSpace(msg.ErrorMessage)), maxTrouble)
 		c.add(&Entry{
 			ID:    n.nodeID + "-err",
 			Role:  RoleNote,
 			Time:  ts,
-			Parts: []Part{{Kind: KindTrouble, Trouble: &Trouble{Kind: TroubleAPI, Text: errTxt, Cut: cutErr}}},
+			Parts: []Part{{Kind: KindTrouble, Trouble: &Trouble{Kind: TroubleAPI, Text: n.errText, Cut: n.errCut}}},
 		}, n.nodeID)
 	case "length":
-		errTxt, cutErr := cut(clean(strings.TrimSpace(msg.ErrorMessage)), maxTrouble)
 		c.add(&Entry{
 			ID:    n.nodeID + "-err",
 			Role:  RoleNote,
 			Time:  ts,
-			Parts: []Part{{Kind: KindTrouble, Trouble: &Trouble{Kind: TroubleCut, Text: errTxt, Cut: cutErr}}},
+			Parts: []Part{{Kind: KindTrouble, Trouble: &Trouble{Kind: TroubleCut, Text: n.errText, Cut: n.errCut}}},
 		}, n.nodeID)
 	}
 }
 
-func (c *Pi) applyToolResult(msg *piMessage) {
+func (c *Pi) applyToolResult(pr *piParsedResult) {
 	c.setStatus("busy")
-	resText, images := piToolResultContent(msg.Content)
-	id := clip(msg.ToolCallID, maxID)
+	if pr == nil {
+		return
+	}
+	id := pr.toolCallID
 	call, ok := c.calls[id]
 	if !ok {
 		if id != "" && len(c.orphans) < maxPiOrphans {
-			c.orphans = append(c.orphans, piOrphan{
-				toolCallID: id,
-				toolName:   clip(msg.ToolName, 128),
-				resText:    resText,
-				images:     images,
-				isError:    msg.IsError,
-				details:    msg.Details,
-			})
+			c.orphans = append(c.orphans, *pr)
 		}
 		return
 	}
 	delete(c.calls, id)
-	piApplyResult(call.t, msg.ToolName, resText, images, msg.IsError, msg.Details)
+	piApplyParsedResult(call.t, pr)
 	call.e.Rev = c.rev
 }
 
-func (c *Pi) applyBashExecution(n *piNode, msg *piMessage, ts string) {
+func (c *Pi) applyBashExecution(n *piNode, ts string) {
 	c.setStatus("idle")
-	cmd := strings.TrimSpace(clean(msg.Command))
-	if cmd != "" {
+	if n.bashCmd != "" {
 		c.add(&Entry{
 			ID:    n.nodeID + "-cmd",
 			Role:  RoleUser,
 			Time:  ts,
-			Parts: []Part{textPart(KindText, "! "+cmd)},
+			Parts: []Part{{Kind: KindText, Text: n.bashCmd}},
 		}, n.nodeID)
 	}
-	out := strings.TrimRight(clean(msg.Output), "\n")
-	var as Tool
-	as.setResult(out)
-	sh := &Shell{
-		Out:       as.Result,
-		OutTail:   as.ResultTail,
-		Omitted:   as.Omitted,
-		Truncated: as.Truncated || msg.Truncated,
-	}
-	if msg.ExitCode != nil {
-		code := *msg.ExitCode
-		sh.ExitCode = &code
-	}
-	if msg.Cancelled {
-		sh.Err = "(command cancelled)"
+	var sh *Shell
+	if n.bashShell != nil {
+		cp := *n.bashShell
+		if n.bashShell.ExitCode != nil {
+			code := *n.bashShell.ExitCode
+			cp.ExitCode = &code
+		}
+		sh = &cp
+	} else {
+		sh = &Shell{}
 	}
 	c.add(&Entry{
 		ID:    n.nodeID,
@@ -915,52 +1290,59 @@ func piApplyEditArgs(t *Tool, a map[string]any, d func(string) string) {
 	}
 }
 
-func piApplyResult(t *Tool, toolName, resText string, images int, isError bool, details map[string]any) {
+func piApplyParsedResult(t *Tool, pr *piParsedResult) {
 	t.Done = true
-	t.Error = isError
-	t.Images += images
+	t.Error = pr.isError
+	t.Images += pr.images
 
-	if t.Name == "Bash" || strings.EqualFold(toolName, "bash") {
-		if body, code, ok := piParseBashExit(resText); ok {
-			if code != 0 {
-				t.Error = true
-				if body != "" {
-					resText = fmt.Sprintf("Exit code %d\n%s", code, body)
-				} else {
-					resText = fmt.Sprintf("Exit code %d", code)
-				}
-			} else {
-				resText = body
-			}
+	if t.Name == "Bash" && pr.toolName == "" && (pr.bashErr || pr.bashRes != "") {
+		if pr.bashErr {
+			t.Error = true
 		}
+		t.Result = pr.bashRes
+		t.ResultTail = pr.bashResTail
+		t.ResultLines = pr.bashResLines
+		t.Omitted = pr.bashOmitted
+		t.Truncated = pr.bashTrunc
+	} else {
+		t.Result = pr.result
+		t.ResultTail = pr.resultTail
+		t.ResultLines = pr.resultLines
+		t.Omitted = pr.omitted
+		t.Truncated = pr.truncated
 	}
 
-	if (t.Name == "Edit" || strings.EqualFold(toolName, "edit")) && details != nil {
-		if diffStr, ok := details["diff"].(string); ok && strings.TrimSpace(diffStr) != "" {
-			if hunks, add, del, cutPatch := piParseDiff(diffStr); len(hunks) > 0 {
-				t.Patch = hunks
-				t.PatchCut = cutPatch
-				t.Add, t.Del = add, del
-				t.Old, t.New = "", ""
-			}
-		}
+	if (t.Name == "Edit" || strings.EqualFold(pr.toolName, "edit")) && pr.hasDiff {
+		t.Patch = append([]Hunk(nil), pr.patch...)
+		t.PatchCut = pr.patchCut
+		t.Add, t.Del = pr.add, pr.del
+		t.Old, t.New = "", ""
 	}
-
-	cleaned := clean(resText)
-	t.setResult(cleaned)
-	t.ResultLines = lineCount(cleaned)
 }
 
+// piParseBashExit recognizes pi's trailing "Command exited with code N" marker
+// only when it is the final non-blank line of the entire result. Intermediate
+// occurrences inside command output are preserved verbatim.
 func piParseBashExit(text string) (body string, code int, ok bool) {
-	loc := piBashExitRe.FindStringSubmatchIndex(text)
-	if loc == nil {
+	trimmed := strings.TrimRight(text, " \t\r\n")
+	if trimmed == "" {
 		return text, 0, false
 	}
-	n, err := strconv.Atoi(text[loc[2]:loc[3]])
+	lastLine := trimmed
+	prefix := ""
+	if i := strings.LastIndexByte(trimmed, '\n'); i >= 0 {
+		lastLine = trimmed[i+1:]
+		prefix = trimmed[:i]
+	}
+	m := piBashExitLineRe.FindStringSubmatch(lastLine)
+	if m == nil {
+		return text, 0, false
+	}
+	n, err := strconv.Atoi(m[1])
 	if err != nil {
 		return text, 0, false
 	}
-	return strings.TrimRight(text[:loc[0]], "\r\n"), n, true
+	return strings.TrimRight(prefix, "\r\n"), n, true
 }
 
 // piParseDiff parses either unified diff (@@ -a,b +c,d @@) or pi's numbered
@@ -1088,16 +1470,17 @@ func (c *Pi) Prepend(other Parser) {
 	}
 
 	// Pair c's orphan toolResults with calls found in tmp.
-	var left []piOrphan
-	for _, orph := range c.orphans {
+	var left []piParsedResult
+	for i := range c.orphans {
+		orph := &c.orphans[i]
 		if call, found := tmp.calls[orph.toolCallID]; found {
 			delete(tmp.calls, orph.toolCallID)
-			piApplyResult(call.t, orph.toolName, orph.resText, orph.images, orph.isError, orph.details)
+			piApplyParsedResult(call.t, orph)
 		} else {
-			left = append(left, orph)
+			left = append(left, *orph)
 		}
 	}
-	c.orphans = append(append([]piOrphan(nil), tmp.orphans...), left...)
+	c.orphans = append(append([]piParsedResult(nil), tmp.orphans...), left...)
 	if len(c.orphans) > maxPiOrphans {
 		c.orphans = c.orphans[:maxPiOrphans]
 	}

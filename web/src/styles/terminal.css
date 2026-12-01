@@ -1422,7 +1422,7 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 /* (Nothing hovers: the words behind one small button, 44 to touch) */
 @media (hover: none) {
   .convo-meta-acts { display: none; }
-  .convo-meta-more { display: inline-flex; padding: 12px 14px; margin: -12px -14px; width: auto; height: auto; box-sizing: content-box; }
+  .convo-meta-more { display: inline-flex; padding: 14px; margin: -14px; width: auto; height: auto; box-sizing: content-box; }
 }
 .convo-pending { opacity: 0.72; }
 /* (While it is being typed on the host: fainter still, so the wait shows) */

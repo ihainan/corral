@@ -36,9 +36,16 @@ export interface NewSubagentParent {
 }
 
 type Kind = 'claude' | 'codex' | 'opencode' | 'agy' | 'devin'
+type SearchKind = Kind | 'pi'
 type Placement = 'split' | 'workspace'
 type TabMode = 'new' | 'resume'
-type OldSession = { id: string; kind: Kind; dir: string; modified: number; title?: string; first?: string }
+type OldSession = { id: string; kind: SearchKind; dir: string; modified: number; title?: string; first?: string }
+
+// pi is read-only in phase 1: a searched pi session can only be opened if it is
+// already running; closed pi sessions cannot be resumed from this dialog.
+export function canResumeOldSession(kind: string, isRunning: boolean): boolean {
+  return kind !== 'pi' || isRunning
+}
 
 const RECENT = 'corral.newAgentDirs'
 const recentDirs = (): string[] => {
@@ -165,9 +172,9 @@ export function NewAgentDialog({
   const [first, setFirst] = useState('')
   const [moreOpen, setMoreOpen] = useState(false)
 
-  // Search & resume closed conversations state (all folders & all 4 agent kinds).
+  // Search & resume closed conversations state (all folders & all agent kinds).
   const [searchQ, setSearchQ] = useState('')
-  const [kindFilter, setKindFilter] = useState<'all' | Kind>('all')
+  const [kindFilter, setKindFilter] = useState<'all' | SearchKind>('all')
   const [scope, setScope] = useState<'all' | 'folder'>('all')
   const [closedOnly, setClosedOnly] = useState(true)
   const [pool, setPool] = useState<OldSession[] | null>(null)
@@ -256,7 +263,7 @@ export function NewAgentDialog({
     }
   }, [tab, visibleOlds, picked])
 
-  const activeKind: Kind = tab === 'resume' && picked ? picked.kind : kind
+  const activeKind: SearchKind = tab === 'resume' && picked ? picked.kind : kind
   const activeDir = tab === 'resume' && picked ? picked.dir : dir.trim()
   const activeResume = tab === 'resume' && picked ? picked.id : ''
   const canFork = activeKind === 'claude' || activeKind === 'codex'
@@ -348,9 +355,11 @@ export function NewAgentDialog({
         onOpen(open.s, open.pane)
         return
       }
+      if (target.kind === 'pi') return
     }
     const useDir = target ? target.dir : dir.trim()
-    const useKind: Kind = target ? target.kind : kind
+    if (target && target.kind === 'pi') return
+    const useKind: Kind = target && target.kind !== 'pi' ? target.kind : kind
     const useResume = target ? target.id : ''
     const useFork = !!(target && fork && (useKind === 'claude' || useKind === 'codex'))
     if (!useDir) return
@@ -391,6 +400,7 @@ export function NewAgentDialog({
       onDone(sess, r.pane ?? '', said, parent)
     } catch (err) {
       if (err instanceof ApiError && err.code === 'bad_folder') setError(t('newAgent.badFolder'))
+      else if (err instanceof ApiError && err.code === 'read_only_agent') setError(t('newAgent.piReadOnly'))
       else if (err instanceof ApiError && err.code === 'no_session') setError(t('fork.noSession'))
       else if (err instanceof ApiError && err.code === 'start_failed') {
         const notClosedKey = parent && placement === 'split' ? 'newAgent.notClosedPane' : 'newAgent.notClosed'
@@ -415,12 +425,13 @@ export function NewAgentDialog({
       setPicked(visibleOlds[next])
     } else if (e.key === 'Enter' && picked) {
       e.preventDefault()
-      void startSession(picked)
+      if (canResumeOldSession(picked.kind, !!running.get(picked.id))) void startSession(picked)
     }
   }
 
   const close = () => !busy && onClose()
   const pickedRunning = picked ? running.get(picked.id) : undefined
+  const pickedPiReadOnly = tab === 'resume' && !!picked && !canResumeOldSession(picked.kind, !!pickedRunning)
 
   const dirField = (
     <label className="field">
@@ -602,7 +613,7 @@ export function NewAgentDialog({
             </div>
             <div className="new-agent-filters">
               <div className="new-agent-chips" role="group" aria-label={t('newAgent.kind')}>
-                {(['all', 'claude', 'codex', 'opencode', 'agy', 'devin'] as const).map((k) => (
+                {(['all', 'claude', 'codex', 'opencode', 'agy', 'devin', 'pi'] as const).map((k) => (
                   <button key={k} type="button" className={'new-agent-chip' + (kindFilter === k ? ' is-on' : '')} onClick={() => setKindFilter(k)}>
                     {k !== 'all' && <AgentGlyph program={k} />}
                     <span>{k === 'all' ? t('newAgent.filterAll') : t(`newAgent.kind.${k}`)}</span>
@@ -639,7 +650,9 @@ export function NewAgentDialog({
                       aria-selected={selected}
                       className={'new-agent-resrow' + (selected ? ' on' : '')}
                       onClick={() => setPicked(o)}
-                      onDoubleClick={() => void startSession(o)}
+                      onDoubleClick={() => {
+                        if (canResumeOldSession(o.kind, !!open)) void startSession(o)
+                      }}
                     >
                       <span className="new-agent-res-ic">
                         <AgentGlyph program={o.kind} />
@@ -664,6 +677,7 @@ export function NewAgentDialog({
                 })
               )}
             </div>
+            {pickedPiReadOnly && <p className="hint">{t('newAgent.piReadOnly')}</p>}
             {picked && canFork && (
               <div className="field">
                 <label className="check">
@@ -685,21 +699,23 @@ export function NewAgentDialog({
         {error && <p className="err">{error}</p>}
         <div className="dialog-actions">
           <button type="button" className="btn" onClick={close} disabled={busy}>
-            {t('common.cancel')}
+            {t(pickedPiReadOnly ? 'common.close' : 'common.cancel')}
           </button>
-          <button type="submit" className="btn btn-primary" disabled={busy || !activeDir || (tab === 'resume' && !picked)}>
-            {t(
-              busy
-                ? 'newAgent.starting'
-                : tab === 'resume' && pickedRunning && !copying
-                  ? 'newAgent.openRunning'
-                  : copying
-                    ? 'newAgent.forkGo'
-                    : activeResume
-                      ? 'newAgent.resume'
-                      : 'newAgent.start',
-            )}
-          </button>
+          {!pickedPiReadOnly && (
+            <button type="submit" className="btn btn-primary" disabled={busy || !activeDir || (tab === 'resume' && !picked)}>
+              {t(
+                busy
+                  ? 'newAgent.starting'
+                  : tab === 'resume' && pickedRunning && !copying
+                    ? 'newAgent.openRunning'
+                    : copying
+                      ? 'newAgent.forkGo'
+                      : activeResume
+                        ? 'newAgent.resume'
+                        : 'newAgent.start',
+              )}
+            </button>
+          )}
         </div>
       </form>
     </Dialog>

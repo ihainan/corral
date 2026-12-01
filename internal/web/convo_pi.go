@@ -1,9 +1,14 @@
 package web
 
 import (
+	"fmt"
+	"io/fs"
+	"os"
 	"path"
 	"regexp"
 	"strings"
+
+	"github.com/ihainan/corral/internal/sftplite"
 )
 
 // piSessionFileRe matches pi coding agent's session log filenames:
@@ -23,6 +28,75 @@ func piLogFileOK(l, sid string) bool {
 func isPiAgent(name string) bool {
 	s := strings.ToLower(strings.TrimSpace(name))
 	return s == "pi" || strings.HasPrefix(s, "pi-") || strings.HasPrefix(s, "pi_")
+}
+
+// piLstatSafe verifies before every pi SFTP read that the target session file
+// itself and every directory component below the user's home directory (or
+// below the sessions directory when home is prefixed differently) is a real
+// non-symlink directory/regular file. It returns the Lstat FileInfo of p.
+func piLstatSafe(c *sftplite.Client, p string) (os.FileInfo, error) {
+	if p == "" || !strings.HasPrefix(p, "/") || strings.ContainsRune(p, '\x00') || path.Clean(p) != p {
+		return nil, fmt.Errorf("unsafe pi session path: %w", fs.ErrPermission)
+	}
+	// Collect intermediate directories to Lstat from top to bottom.
+	var dirs []string
+	home, herr := c.Getwd()
+	if herr == nil && home != "" && strings.HasPrefix(home, "/") {
+		home = path.Clean(home)
+	} else {
+		home = ""
+	}
+	parent := path.Dir(p)
+	switch {
+	case home != "" && home != "/" && (parent == home || strings.HasPrefix(parent, home+"/")):
+		if parent != home {
+			rel := strings.TrimPrefix(parent, home+"/")
+			cur := home
+			for _, seg := range strings.Split(rel, "/") {
+				if seg == "" {
+					continue
+				}
+				cur += "/" + seg
+				dirs = append(dirs, cur)
+			}
+		}
+	case strings.Contains(p, "/sessions/"):
+		idx := strings.Index(p, "/sessions/")
+		base := p[:idx+len("/sessions")]
+		dirs = append(dirs, base)
+		if parent != base && strings.HasPrefix(parent, base+"/") {
+			rel := strings.TrimPrefix(parent, base+"/")
+			cur := base
+			for _, seg := range strings.Split(rel, "/") {
+				if seg == "" {
+					continue
+				}
+				cur += "/" + seg
+				dirs = append(dirs, cur)
+			}
+		}
+	default:
+		if parent != "/" {
+			dirs = append(dirs, parent)
+		}
+	}
+	for _, d := range dirs {
+		di, err := c.Lstat(d)
+		if err != nil {
+			return nil, err
+		}
+		if di.Mode()&fs.ModeSymlink != 0 || !di.IsDir() {
+			return nil, fmt.Errorf("pi session directory %q is a symlink or not a directory: %w", d, fs.ErrPermission)
+		}
+	}
+	fi, err := c.Lstat(p)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Mode()&fs.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("pi session file %q is a symlink or not a regular file: %w", p, fs.ErrPermission)
+	}
+	return fi, nil
 }
 
 // piFdsSh holds the POSIX shell helpers used by convoLocateWith to recognize
@@ -120,8 +194,16 @@ pi_file_sid() { # path -> pisid
     *) return 1;;
     esac
     case $_pid in
-    *[!0-9a-fA-F-]*) return 1;;
-    ????????-????-????-????-????????????) pisid=$_pid; return 0;;
+    *[!0123456789abcdefABCDEF-]*) return 1;;
+    ????????-????-????-????-????????????)
+      _p1=${_pid%%-*}; _pr=${_pid#*-}
+      _p2=${_pr%%-*}; _pr=${_pr#*-}
+      _p3=${_pr%%-*}; _pr=${_pr#*-}
+      _p4=${_pr%%-*}; _p5=${_pr#*-}
+      case "$_p1/$_p2/$_p3/$_p4/$_p5" in
+      *-*) return 1;;
+      ????????/????/????/????/????????????) pisid=$_pid; return 0;;
+      esac ;;
     esac ;;
   esac
   return 1
@@ -190,10 +272,8 @@ pi_newest_file() { # sessDir flat cwd home -> pbestf pbestsid pbestms
   for _pf in "$1"/*.jsonl; do
     [ ! -L "$_pf" ] && [ -f "$_pf" ] && [ -O "$_pf" ] || continue
     pi_file_sid "$_pf" || continue
-    if [ "$2" = 1 ]; then
-      pi_header_cwd "$_pf" || continue
-      [ "$hcwd" = "$_pncwd" ] || continue
-    fi
+    pi_header_cwd "$_pf" || continue
+    [ "$hcwd" = "$_pncwd" ] || continue
     _pstat=$(stat -c '%Y %y' "$_pf" 2>/dev/null) || continue
     _psec=${_pstat%% *}
     case $_psec in ''|*[!0-9]*) continue;; esac
