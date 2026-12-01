@@ -11,7 +11,6 @@ import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { asHeld, buildAgentGroups, dayStart, FOLDED, foldAt, hasBgCli, isLiveBlocked, listOrder, pinned, rowMatchesQuery, splitRowTasks, visibleCliAgents, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
 import { agentStatusMark, conversationRunningItems, filterHostCmds, stampAgeMs } from './sideState'
 import { copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
-import { trackComposerElement } from '../components/composerTop'
 import { setSuppressedAlertTargets } from '../components/inPageAlertSuppress'
 import { useCorraldSideBanner } from '../components/CorraldHintBanner'
 import { saveFile } from '../saveFile'
@@ -2604,7 +2603,7 @@ export function ConversationView({
         )}
       </div>
       {!termShown && (
-      <div className="convo-dock" ref={trackComposerElement}>
+      <div className="convo-dock">
         {convo.status === 'ready' && convo.tasks && <Tasks tasks={convo.tasks} fold={!!ask} />}
         {/* (Asked from the screen: also where its log is not read.) */}
         {(convo.status === 'ready' || convo.status === 'none') && ask && (

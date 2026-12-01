@@ -978,7 +978,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 			note := notify.Note{
 				Title: tEn, TitleZh: tZh, Body: bEn, BodyZh: bZh,
 				Task: maskSecrets(normalizeSpace(taskEn)), TaskZh: maskSecrets(normalizeSpace(taskZh)),
-				URL: addr, Tag: tag, Replace: true, Quiet: true,
+				URL: addr, Tag: tag, Replace: true, Quiet: true, Kind: "handled",
 			}
 			prefs := s.notifyPrefs(sess.OwnerID)
 			if tr.To != herdr.StatusDone || (al.subagent && prefs.NotifySubagents != "all") {
@@ -1039,7 +1039,10 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 						note.Quiet = quiet
 						note.Subagent = sub
 						if kind == alertFailed {
+							note.Kind = "failed"
 							note.SummaryKind = notify.SummaryFailed
+						} else {
+							note.Kind = "done"
 						}
 						upgraded = true
 					}
@@ -1122,7 +1125,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 					Title: tEn, TitleZh: tZh, Body: bEn, BodyZh: bZh,
 					Task: maskSecrets(normalizeSpace(taskEn)), TaskZh: maskSecrets(normalizeSpace(taskZh)),
 					SummaryKind: notify.SummaryFailed, Subagent: isSub,
-					URL: addr, Tag: tag, Quiet: false,
+					URL: addr, Tag: tag, Quiet: false, Kind: "failed",
 				}
 			} else {
 				if !prefs.NotifyDone {
@@ -1133,7 +1136,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				note = notify.Note{
 					Title: tEn, TitleZh: tZh, Body: bEn, BodyZh: bZh,
 					Task: maskSecrets(normalizeSpace(taskEn)), TaskZh: maskSecrets(normalizeSpace(taskZh)),
-					URL: addr, Tag: tag, Quiet: !prefs.NotifyDoneSound,
+					URL: addr, Tag: tag, Quiet: !prefs.NotifyDoneSound, Kind: "done",
 				}
 			}
 			// (The last look, after all that is read on the host: meanwhile at
@@ -1307,7 +1310,7 @@ func (s *Server) endSessionAlerts(sess *term.Session) {
 			taskEn, taskZh = sess.HostName, sess.HostName
 		}
 		tEn, tZh, bEn, bZh := alertText(alertSessionEnded, false, taskEn, taskZh, "", "", al.ctxEn, al.ctxZh)
-		note := notify.Note{Title: tEn, TitleZh: tZh, Body: bEn, BodyZh: bZh, URL: "/", Tag: al.tag, Quiet: true, Replace: true}
+		note := notify.Note{Title: tEn, TitleZh: tZh, Body: bEn, BodyZh: bZh, URL: "/", Tag: al.tag, Quiet: true, Replace: true, Kind: "session_ended"}
 		s.replaceAlert(sess.OwnerID, al, note, false)
 	}
 }
@@ -1510,6 +1513,7 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 		Tag:         tag,
 		Distinct:    true, // (another wait than the last alert of this pane)
 		Quiet:       false,
+		Kind:        "needs",
 	}
 	al := &waitAlert{
 		tag:      tag,
@@ -1702,6 +1706,7 @@ func (s *Server) onTerminalAlert(sess *term.Session, a term.Alert) {
 		TaskZh:  maskSecrets(normalizeSpace(sessName)),
 		URL:     "/t/" + sess.ID,
 		Tag:     tag,
+		Kind:    "needs",
 	})
 }
 
@@ -1797,7 +1802,7 @@ func (s *Server) apiPushTest(w http.ResponseWriter, r *http.Request) {
 	}
 	s.notifier.Send(r.Context(), currentUser(r).ID, notify.Note{
 		Title: "Corral", Body: "This is a test notification.", TitleZh: "Corral", BodyZh: "这是一条测试通知。", URL: "/settings",
-		Tag: fmt.Sprintf("test-%d", time.Now().Unix()),
+		Tag: fmt.Sprintf("test-%d", time.Now().Unix()), Kind: "test",
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

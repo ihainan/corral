@@ -30,9 +30,10 @@ type Note struct {
 	// The same in Chinese: each device shows the language it uses.
 	TitleZh string `json:"title_zh,omitempty"`
 	BodyZh  string `json:"body_zh,omitempty"`
-	URL     string `json:"url"`   // path inside Corral to open on tap
-	Tag     string `json:"tag"`   // same tag replaces the previous alert on the device
-	Quiet   bool   `json:"quiet"` // informational: no banner on platforms that support it
+	URL     string `json:"url"`            // path inside Corral to open on tap
+	Tag     string `json:"tag"`            // same tag replaces the previous alert on the device
+	Quiet   bool   `json:"quiet"`          // informational: no banner on platforms that support it
+	Kind    string `json:"kind,omitempty"` // "needs", "failed", "done", "handled", "session_ended", "test"
 	// Buttons, on the platforms that show them (not iOS): each answers with
 	// its Action, using Answer.
 	Actions []Action `json:"actions,omitempty"`
@@ -437,6 +438,10 @@ func buildSummaryNote(items []SummaryItem) Note {
 	} else {
 		titleZh = fmt.Sprintf("%s：%s 等 %d 个", prefixZh, strings.Join(uniqueZh[:summaryMaxNames], "、"), n)
 	}
+	noteKind := "needs"
+	if allFailed {
+		noteKind = "failed"
+	}
 	return Note{
 		Title:   titleEn,
 		TitleZh: titleZh,
@@ -445,6 +450,7 @@ func buildSummaryNote(items []SummaryItem) Note {
 		URL:     "/agents?group=needs",
 		Tag:     "summary",
 		Quiet:   false,
+		Kind:    noteKind,
 	}
 }
 

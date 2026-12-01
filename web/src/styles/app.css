@@ -2092,126 +2092,225 @@ details.adv > .form { margin-top: 16px; }
 }
 
 /* In-page agent alerts when a Corral window is focused ---------------------- */
-/* Non-input pages (hosts, keys, settings): bottom-right above the status bar.
-   Input pages (html.term-mode: agents chat & terminal): bottom-right directly
-   above the input area via --composer-top (updated live by ResizeObserver), so
-   only scrollable content sits behind the card and no input, send button, or
-   header control is ever covered. */
+/* Positioned at the top-right corner of the active main content area via
+   --inpage-top / --inpage-right / --inpage-left (live-measured from the active
+   content container below headers, tab bars, banners, and lineage bars). Only
+   "needs you" and "stopped with an error" alerts appear; phones (< 760px) keep
+   OS notifications instead of an in-page pill. */
+@keyframes inpage-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes inpage-fade-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
 .inpage-alerts {
   position: fixed;
-  right: calc(env(safe-area-inset-right, 0px) + 16px);
-  bottom: calc(var(--wb-status) + 12px);
+  top: calc(var(--inpage-top, 0px) + 10px);
+  right: calc(var(--inpage-right, 0px) + env(safe-area-inset-right, 0px) + 12px);
   z-index: 310;
-  width: min(360px, calc(100vw - 32px));
+  max-width: min(360px, calc(100vw - var(--inpage-right, 0px) - var(--inpage-left, 0px) - 24px));
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  align-items: flex-end;
+  gap: 6px;
   pointer-events: none;
 }
-html.term-mode .inpage-alerts {
-  bottom: max(calc(var(--wb-status) + 12px), calc(100dvh - var(--composer-top, 100dvh) + 12px));
-}
-.inpage-alert {
-  pointer-events: auto;
-  display: grid;
-  grid-template-columns: 28px minmax(0, 1fr) auto;
-  gap: 10px;
-  align-items: start;
-  padding: 12px;
-  border: 1px solid var(--line-strong);
-  border-radius: var(--r-lg);
-  background: color-mix(in srgb, var(--surface) 95%, transparent);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
-  box-shadow: var(--shadow-pop);
-  color: var(--fg);
-  animation: pop 0.16s var(--ease);
-}
-.inpage-alert-icon {
-  display: inline-grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 50%;
-  background: var(--bg-active);
-  color: var(--accent);
-  flex: none;
-}
-.inpage-alert-text {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.inpage-alert-title {
-  font-size: var(--fs-sub);
-  line-height: var(--lh-sub);
-  font-weight: 600;
-  color: var(--fg);
-  overflow-wrap: anywhere;
-}
-.inpage-alert-body {
-  font-size: var(--fs-note);
-  line-height: var(--lh-note);
-  color: var(--fg-2);
-  overflow-wrap: anywhere;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-.inpage-alert-ctx {
-  font-size: var(--fs-note);
-  line-height: var(--lh-note);
-  color: var(--fg-3);
-  overflow-wrap: anywhere;
-}
-.inpage-alert-acts {
+.inpage-pill-row {
   display: flex;
   align-items: center;
-  gap: 4px;
-  flex: none;
+  justify-content: flex-end;
+  gap: 6px;
+  max-width: 100%;
 }
-.inpage-alert-open {
-  min-height: 28px;
-  padding: 0 10px;
+.inpage-pill {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  height: 34px;
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface) 96%, transparent);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: 0 2px 10px rgba(16, 18, 24, 0.08), 0 1px 2px rgba(16, 18, 24, 0.05);
+  color: var(--fg);
+  animation: inpage-fade-in 0.14s var(--ease);
+}
+:root[data-theme='dark'] .inpage-pill,
+:root[data-theme='dark'] .inpage-pill-more {
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4), 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .inpage-pill,
+  :root:not([data-theme='light']) .inpage-pill-more {
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4), 0 1px 2px rgba(0, 0, 0, 0.25);
+  }
+}
+.inpage-pill.is-leaving {
+  animation: inpage-fade-out 0.14s var(--ease) forwards;
+  pointer-events: none;
+}
+.inpage-pill-main {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  padding: 0 8px 0 12px;
   border: 0;
-  border-radius: var(--r-xs);
-  background: var(--accent);
-  color: var(--accent-fg);
-  font-size: var(--fs-note);
-  line-height: var(--lh-note);
+  border-radius: 999px 0 0 999px;
+  background: transparent;
+  color: var(--fg);
+  font-size: var(--fs-sub);
+  line-height: var(--lh-sub);
   font-weight: 500;
   cursor: pointer;
+  text-align: left;
+}
+.inpage-pill-main:hover { background: var(--bg-hover); }
+.inpage-pill-main:focus-visible { outline: none; box-shadow: var(--focus); }
+.inpage-pill-ic {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  color: var(--accent-text);
+}
+.inpage-pill.is-failed .inpage-pill-ic,
+.inpage-pill-item.is-failed .inpage-pill-ic {
+  color: var(--danger);
+}
+.inpage-pill-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
-.inpage-alert-open:hover { background: var(--accent-hover); }
-.inpage-alert-close {
+.inpage-pill-close {
+  position: relative;
   display: inline-grid;
   place-items: center;
+  flex: none;
   width: 28px;
   height: 28px;
+  margin-right: 3px;
   border: 0;
-  border-radius: var(--r-xs);
+  border-radius: 50%;
   background: transparent;
   color: var(--fg-3);
   cursor: pointer;
 }
-.inpage-alert-close:hover { background: var(--bg-hover); color: var(--fg); }
+.inpage-pill-close:hover { background: var(--bg-hover); color: var(--fg); }
+.inpage-pill-close:focus-visible { outline: none; box-shadow: var(--focus); }
+.inpage-pill-more {
+  pointer-events: auto;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface) 96%, transparent);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: 0 2px 10px rgba(16, 18, 24, 0.08), 0 1px 2px rgba(16, 18, 24, 0.05);
+  color: var(--fg-2);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  white-space: nowrap;
+  animation: inpage-fade-in 0.14s var(--ease);
+}
+.inpage-pill-more:hover { background: var(--bg-hover); color: var(--fg); }
+.inpage-pill-more:focus-visible { outline: none; box-shadow: var(--focus); }
+.inpage-pill-menu {
+  pointer-events: auto;
+  width: min(360px, calc(100vw - var(--inpage-right, 0px) - var(--inpage-left, 0px) - 24px));
+  padding: 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: color-mix(in srgb, var(--surface) 98%, transparent);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: var(--shadow-pop);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  animation: inpage-fade-in 0.12s var(--ease);
+}
+.inpage-pill-item {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  border-radius: var(--r-sm);
+}
+.inpage-pill-item:hover { background: var(--bg-hover); }
+.inpage-pill-item-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 32px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--fg);
+  font-size: var(--fs-sub);
+  line-height: var(--lh-sub);
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+}
+.inpage-pill-item-btn:focus-visible { outline: none; box-shadow: var(--focus); }
+.inpage-pill-item-close {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  margin-right: 3px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--fg-3);
+  cursor: pointer;
+}
+.inpage-pill-item-close:hover { background: var(--bg-active); color: var(--fg); }
+.inpage-pill-item-close:focus-visible { outline: none; box-shadow: var(--focus); }
 @media (max-width: 759.98px) {
-  .inpage-alerts {
-    left: calc(env(safe-area-inset-left, 0px) + 12px);
-    right: calc(env(safe-area-inset-right, 0px) + 12px);
-    bottom: calc(49px + 12px + env(safe-area-inset-bottom, 0px));
-    width: auto;
-  }
-  html.term-mode .inpage-alerts {
-    bottom: max(calc(12px + env(safe-area-inset-bottom, 0px)), calc(100dvh - var(--composer-top, 100dvh) + 12px));
-  }
+  .inpage-alerts { display: none; }
 }
 @media (pointer: coarse) {
-  .inpage-alert-open { min-height: 44px; padding: 0 14px; }
-  .inpage-alert-close { min-width: 44px; min-height: 44px; }
+  /* Expand touch hit areas to >= 44px transparently without enlarging the pill. */
+  .inpage-pill-main::after { content: ''; position: absolute; inset: -6px 0; }
+  .inpage-pill-close::after { content: ''; position: absolute; inset: -8px; }
+  .inpage-pill-more::after { content: ''; position: absolute; inset: -6px -4px; }
+  .inpage-pill-item-btn::after { content: ''; position: absolute; inset: -6px 0; }
+  .inpage-pill-item-close::after { content: ''; position: absolute; inset: -9px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .inpage-pill,
+  .inpage-pill.is-leaving,
+  .inpage-pill-more,
+  .inpage-pill-menu {
+    animation: none;
+    transition: none;
+  }
 }
 
 /* Host helper daemon section (HostEdit -> CorraldSection) -------------------- */

@@ -7,7 +7,7 @@ const swSource = readFileSync(fileURLToPath(new URL('../public/sw.js', import.me
 const settingsSource = readFileSync(fileURLToPath(new URL('../src/pages/Settings.tsx', import.meta.url)), 'utf8')
 const appCssSource = readFileSync(fileURLToPath(new URL('../src/styles/app.css', import.meta.url)), 'utf8')
 const inPageSource = readFileSync(fileURLToPath(new URL('../src/components/InPageAlerts.tsx', import.meta.url)), 'utf8')
-const composerTopSource = readFileSync(fileURLToPath(new URL('../src/components/composerTop.ts', import.meta.url)), 'utf8')
+const anchorSource = readFileSync(fileURLToPath(new URL('../src/components/inPageAlertAnchor.ts', import.meta.url)), 'utf8')
 const conversationSource = readFileSync(fileURLToPath(new URL('../src/terminal/Conversation.tsx', import.meta.url)), 'utf8')
 const terminalPageSource = readFileSync(fileURLToPath(new URL('../src/pages/Terminal.tsx', import.meta.url)), 'utf8')
 const keyBarSource = readFileSync(fileURLToPath(new URL('../src/terminal/KeyBar.tsx', import.meta.url)), 'utf8')
@@ -451,30 +451,81 @@ for (const path of ['/login', '/w/abc123']) {
   assert.deepEqual(sw2.openedWindows, ['https://corral.test/agents?group=needs'])
 }
 
+// 7b. Done alert with focused window hands off with kind='done'; once the page
+// ACKs (without showing a pill), sw.js must NOT fall back to an OS notification.
+// With no focused window, sw.js still delivers the OS notification as usual.
+{
+  const posted = []
+  const focusedClient = makeAckingClient('https://corral.test/agents', posted, { ack: true })
+  const swFocused = loadSw({ clients: [focusedClient] })
+  await swFocused.emitPush({
+    title: 'Done: Build',
+    title_zh: '已完成：Build',
+    body: 'web · Claude Code',
+    body_zh: 'web · Claude Code',
+    url: '/agents?s=s1&pane=p2',
+    tag: 'tag-done-focused',
+    kind: 'done',
+    seq: 600,
+  })
+  assert.equal(posted.length, 1, 'focused window receives done alert handoff')
+  assert.equal(posted[0].t, 'inpage-alert')
+  assert.equal(posted[0].alert.kind, 'done', 'sw.js forwards kind to in-page handler')
+  assert.equal(swFocused.shown.length, 0, 'acknowledged done alert suppresses OS notification when focused')
+
+  const swUnfocused = loadSw({ clients: [] })
+  await swUnfocused.emitPush({
+    title: 'Done: Build',
+    title_zh: '已完成：Build',
+    body: 'web · Claude Code',
+    body_zh: 'web · Claude Code',
+    url: '/agents?s=s1&pane=p2',
+    tag: 'tag-done-unfocused',
+    kind: 'done',
+    seq: 601,
+  })
+  assert.equal(swUnfocused.shown.length, 1, 'done alert still delivers OS notification when no window is focused')
+
+  // Upgraded failure replacement (replace: true, kind: 'failed') still hands off
+  // to the focused page instead of silently dismissing.
+  const postedFail = []
+  const focusedFail = makeAckingClient('https://corral.test/agents', postedFail, { ack: true })
+  const swFail = loadSw({ clients: [focusedFail] })
+  await swFail.emitPush({
+    title: 'Stopped with an error: Build',
+    title_zh: '出错停止：Build',
+    body: 'Rate limit reached',
+    body_zh: '已触发限流',
+    url: '/agents?s=s1&pane=p2',
+    tag: 'tag-fail-replace',
+    kind: 'failed',
+    replace: true,
+    seq: 602,
+  })
+  assert.equal(postedFail.length, 1)
+  assert.equal(postedFail[0].t, 'inpage-alert')
+  assert.equal(postedFail[0].alert.kind, 'failed')
+  assert.equal(swFail.shown.length, 0)
+}
+
 // 8. Static contract checks: webhook hidden when info.webhooks is falsy,
-// responsive & safe-area rules present, input pages position in-page alerts
-// above the live composer via --composer-top (no hardcoded 88px/104px/52px top
-// offsets), and InPageAlerts enforces the handoff deadline before acking.
+// responsive & safe-area rules present, in-page pill anchors to the top-right
+// of the active main content area via live-measured --inpage-top/--inpage-right
+// (no hardcoded header pixel offsets and no dead --composer-top code), and
+// InPageAlerts enforces the handoff deadline before acking.
 assert.ok(settingsSource.includes('{info?.webhooks && ('), 'Settings hides webhook input when webhooks are not enabled')
 assert.ok(appCssSource.includes('.push-webhook-input') && appCssSource.includes('overflow-wrap: anywhere'), 'Long webhook URL wraps cleanly')
-assert.ok(appCssSource.includes('.inpage-alerts') && appCssSource.includes('env(safe-area-inset-bottom'), 'In-page alerts respect safe areas')
+assert.ok(appCssSource.includes('.inpage-alerts') && appCssSource.includes('env(safe-area-inset-right'), 'In-page alerts respect safe areas')
 assert.ok(
-  appCssSource.includes('html.term-mode .inpage-alerts {\n  bottom: max(calc(var(--wb-status) + 12px), calc(100dvh - var(--composer-top, 100dvh) + 12px));'),
-  'Desktop/tablet input pages position in-page alerts directly above the composer via --composer-top',
+  appCssSource.includes('top: calc(var(--inpage-top, 0px) + 10px);') &&
+    appCssSource.includes('right: calc(var(--inpage-right, 0px) + env(safe-area-inset-right, 0px) + 12px);'),
+  'In-page alerts anchor to top-right of active main content area via live CSS vars',
 )
-assert.ok(
-  appCssSource.includes('bottom: max(calc(12px + env(safe-area-inset-bottom, 0px)), calc(100dvh - var(--composer-top, 100dvh) + 12px));'),
-  'Phone input pages position in-page alerts above composer/keybar and safe area via --composer-top',
-)
-// Verify all hardcoded top offsets (88px / 104px / 52px) were removed from .inpage-alerts rules.
-const inpageCssSection = appCssSource.slice(appCssSource.indexOf('.inpage-alerts {'))
-assert.ok(!inpageCssSection.includes('top: calc('), 'No hardcoded top offsets remain in .inpage-alerts CSS')
-assert.ok(!inpageCssSection.includes('88px') && !inpageCssSection.includes('104px') && !inpageCssSection.includes('52px'), '88px/104px/52px hardcoded offsets removed')
-assert.ok(composerTopSource.includes('new ResizeObserver(updateComposerTop)'), 'composerTop uses ResizeObserver')
-assert.ok(composerTopSource.includes("setProperty('--composer-top'"), 'composerTop writes --composer-top CSS variable')
-assert.ok(conversationSource.includes('trackComposerElement'), 'Conversation tracks .convo-dock with trackComposerElement')
-assert.ok(terminalPageSource.includes('trackComposerElement'), 'Terminal tracks .composer with trackComposerElement')
-assert.ok(keyBarSource.includes('trackComposerElement'), 'KeyBar tracks .keybar with trackComposerElement')
+assert.ok(!appCssSource.includes('--composer-top'), 'Dead --composer-top CSS rules removed')
+assert.ok(!conversationSource.includes('trackComposerElement'), 'Conversation no longer imports composerTop')
+assert.ok(!terminalPageSource.includes('trackComposerElement'), 'Terminal no longer imports composerTop')
+assert.ok(!keyBarSource.includes('trackComposerElement'), 'KeyBar no longer imports composerTop')
+assert.ok(anchorSource.includes('new ResizeObserver('), 'inPageAlertAnchor observes live header/content layout changes')
 assert.ok(inPageSource.includes('shouldAcceptHandoff(d.deadline)'), 'InPageAlerts enforces handoff deadline before displaying/acking')
 assert.ok(inPageSource.includes('e.ports?.[0]?.postMessage(ack)'), 'InPageAlerts sends explicit MessageChannel ack back to sw.js')
 assert.ok(inPageSource.includes('isSameAlertTarget'), 'InPageAlerts guards against redundant same-target alerts')

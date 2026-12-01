@@ -1,37 +1,36 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import { Bell, X } from 'lucide-react'
-import { t } from '../i18n'
+import { getLang, t } from '../i18n'
 import { openAlertDestination } from '../notifyopen'
 import { onNavigate } from '../router'
-import { updateComposerTop } from './composerTop'
+import { observeMainContentAnchor, type MainContentAnchor } from './inPageAlertAnchor'
+import {
+  classifyInPageAlert,
+  dismissAlertQueueByTag,
+  dismissAlertQueueItem,
+  formatPillLabel,
+  formatPillTooltip,
+  INPAGE_AUTO_DISMISS_MS,
+  pushAlertQueue,
+  type InPageAlertItem,
+  type InPageAlertPayload,
+} from './inPageAlertsLogic'
 import { isAlertTargetSuppressed, onSuppressedAlertTargetsChange } from './inPageAlertSuppress'
 
-export interface InPageAlertPayload {
-  title: string
-  body?: string
-  url?: string
-  tag?: string
-  quiet?: boolean
-}
-
-interface InPageAlertItem {
-  id: number
-  title: string
-  body: string
-  url: string
-  tag: string
-  quiet: boolean
-}
+export type { InPageAlertPayload }
 
 export const INPAGE_ALERT_EVENT = 'corral:inpage-alert'
 export const INPAGE_ALERT_DISMISS_EVENT = 'corral:inpage-alert-dismiss'
 
-const MAX_ITEMS = 3
-const AUTO_DISMISS_MS = 15000
-const AUTO_DISMISS_QUIET_MS = 8000
+const PHONE_MAX_W = 760
+const LEAVE_MS = 140
+
+function prefersReducedMotion(): boolean {
+  return typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+}
 
 // shouldAcceptHandoff checks whether a sw.js in-page handoff arrived before
-// its deadline; expired handoffs are ignored without showing a card or acking
+// its deadline; expired handoffs are ignored without showing a pill or acking
 // because sw.js will fall back to an OS notification.
 export function shouldAcceptHandoff(deadline: unknown, now = Date.now()): boolean {
   return typeof deadline !== 'number' || now < deadline
@@ -57,96 +56,131 @@ export function isSameAlertTarget(currentHref: string, targetUrl: string): boole
   }
 }
 
-// Bottom-right (desktop/tablet) in-page alert stack fed by sw.js when the user
-// has a focused Corral window ("at the computer"). On phones, sw.js continues
-// to deliver OS notifications directly; any in-page card shown on narrow screens
-// still avoids bottom navigation and composer inputs via safe-area offsets.
+// Top-right main-content single-line alert pill for focused tablet/desktop
+// Corral windows. Only "needs you" and "stopped with an error" alerts appear;
+// completed/quiet alerts are silently acknowledged to sw.js without rendering.
+// New alerts replace the visible pill while up to 5 previous unseen alerts
+// fold behind a "+N" toggle dropdown.
 export function InPageAlerts({ userId }: { userId?: number }) {
   const [items, setItems] = useState<InPageAlertItem[]>([])
-  const timers = useRef(new Map<number, ReturnType<typeof setTimeout>>())
+  const [leaving, setLeaving] = useState<InPageAlertItem | null>(null)
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [paused, setPaused] = useState(false)
+  const [anchor, setAnchor] = useState<MainContentAnchor>({ top: 0, right: 0, left: 0 })
+  const rootRef = useRef<HTMLDivElement>(null)
   const seqRef = useRef(0)
+  const leaveTimerRef = useRef<number | null>(null)
 
-  const clearTimer = useCallback((id: number) => {
-    const tm = timers.current.get(id)
-    if (tm !== undefined) {
-      clearTimeout(tm)
-      timers.current.delete(id)
+  const clearLeaving = useCallback(() => {
+    if (leaveTimerRef.current !== null) {
+      window.clearTimeout(leaveTimerRef.current)
+      leaveTimerRef.current = null
     }
+    setLeaving(null)
   }, [])
 
-  const dismiss = useCallback(
-    (id: number) => {
-      clearTimer(id)
-      setItems((xs) => xs.filter((x) => x.id !== id))
-    },
-    [clearTimer],
-  )
+  const startLeaving = useCallback((item: InPageAlertItem) => {
+    if (prefersReducedMotion()) return
+    if (leaveTimerRef.current !== null) window.clearTimeout(leaveTimerRef.current)
+    setLeaving(item)
+    leaveTimerRef.current = window.setTimeout(() => {
+      leaveTimerRef.current = null
+      setLeaving(null)
+    }, LEAVE_MS)
+  }, [])
 
-  const armTimer = useCallback(
-    (id: number, quiet: boolean) => {
-      clearTimer(id)
-      const ms = quiet ? AUTO_DISMISS_QUIET_MS : AUTO_DISMISS_MS
-      timers.current.set(
-        id,
-        setTimeout(() => dismiss(id), ms),
-      )
-    },
-    [clearTimer, dismiss],
-  )
+  const dismiss = useCallback((id: number, animate = true) => {
+    setItems((xs) => {
+      const next = dismissAlertQueueItem(xs, id)
+      if (animate && xs.length === 1 && next.length === 0 && xs[0].id === id) {
+        startLeaving(xs[0])
+      }
+      return next
+    })
+  }, [startLeaving])
 
-  const dismissByTag = useCallback(
-    (tag: string) => {
-      if (!tag) return
-      setItems((xs) => {
-        const drop = xs.filter((x) => x.tag === tag)
-        if (!drop.length) return xs
-        for (const d of drop) clearTimer(d.id)
-        return xs.filter((x) => x.tag !== tag)
-      })
-    },
-    [clearTimer],
-  )
+  const dismissByTag = useCallback((tag: string) => {
+    if (!tag) return
+    setItems((xs) => dismissAlertQueueByTag(xs, tag))
+  }, [])
 
-  const pushAlert = useCallback(
-    (raw: InPageAlertPayload): boolean => {
-      const title = (raw.title || '').trim()
-      if (!title) return false
-      const url = typeof raw.url === 'string' && raw.url ? raw.url : '/'
-      // User is already looking at this exact agent/terminal — or at its parent
-      // conversation where the waiting-subagent banner already covers it: ack
-      // as handled without showing a redundant card or OS banner.
-      if (isSameAlertTarget(location.href, url) || isAlertTargetSuppressed(url)) return true
-      const tag = typeof raw.tag === 'string' ? raw.tag : ''
-      const body = typeof raw.body === 'string' ? raw.body : ''
-      const quiet = !!raw.quiet
-      const id = ++seqRef.current
-      setItems((xs) => {
-        let next = xs
-        if (tag) {
-          for (const old of next) {
-            if (old.tag === tag) clearTimer(old.id)
-          }
-          next = next.filter((x) => x.tag !== tag)
-        }
-        if (next.length >= MAX_ITEMS) {
-          const dropped = next.slice(0, next.length - MAX_ITEMS + 1)
-          for (const d of dropped) clearTimer(d.id)
-          next = next.slice(next.length - MAX_ITEMS + 1)
-        }
-        return [...next, { id, title, body, url, tag, quiet }]
-      })
-      armTimer(id, quiet)
-      return true
-    },
-    [armTimer, clearTimer],
-  )
+  const pushAlert = useCallback((raw: InPageAlertPayload): boolean => {
+    const title = (raw.title || '').trim()
+    if (!title) return false
+
+    const disposition = classifyInPageAlert(raw)
+    if (disposition === 'passthrough') return false
+    // Completed / handled / session-ended / quiet alerts: never show an in-page
+    // pill, and ACK sw.js immediately so it does not fall back to an OS banner.
+    if (disposition === 'suppress') return true
+
+    // Phone widths do not show in-page pills; let sw.js deliver OS notifications.
+    if (typeof window !== 'undefined' && window.innerWidth < PHONE_MAX_W) return false
+
+    const url = typeof raw.url === 'string' && raw.url ? raw.url : '/'
+    // Already viewing this exact agent/terminal — or viewing its parent
+    // conversation where the waiting-subagent banner already covers it.
+    if (isSameAlertTarget(location.href, url) || isAlertTargetSuppressed(url)) return true
+
+    const tag = typeof raw.tag === 'string' ? raw.tag : ''
+    const body = typeof raw.body === 'string' ? raw.body : ''
+    const id = ++seqRef.current
+    clearLeaving()
+    setItems((xs) => pushAlertQueue(xs, { id, kind: disposition, title, body, url, tag }))
+    return true
+  }, [clearLeaving])
 
   // Clear alerts when the signed-in account changes or signs out.
   useEffect(() => {
-    for (const tm of timers.current.values()) clearTimeout(tm)
-    timers.current.clear()
+    clearLeaving()
     setItems([])
-  }, [userId])
+    setMenuOpen(false)
+    setPaused(false)
+  }, [userId, clearLeaving])
+
+  useEffect(() => () => {
+    if (leaveTimerRef.current !== null) window.clearTimeout(leaveTimerRef.current)
+  }, [])
+
+  useEffect(() => {
+    if (items.length <= 1) setMenuOpen(false)
+    if (items.length === 0) setPaused(false)
+  }, [items.length])
+
+  // Auto-dismiss the currently visible pill after 10s; pause while hovered,
+  // focused, or while the +N dropdown is open.
+  const headId = items[0]?.id
+  useEffect(() => {
+    if (headId === undefined || paused || menuOpen) return
+    const tm = window.setTimeout(() => dismiss(headId, true), INPAGE_AUTO_DISMISS_MS)
+    return () => window.clearTimeout(tm)
+  }, [headId, paused, menuOpen, dismiss])
+
+  // Track the active main content area's top-right corner only while visible.
+  const visible = items.length > 0 || leaving !== null
+  useEffect(() => {
+    if (!visible) return
+    return observeMainContentAnchor(setAnchor)
+  }, [visible])
+
+  // Close the +N dropdown on outside click or Escape.
+  useEffect(() => {
+    if (!menuOpen) return
+    const onPointerDown = (e: PointerEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setMenuOpen(false)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenuOpen(false)
+    }
+    window.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [menuOpen])
 
   useEffect(() => {
     if (!userId) return
@@ -170,20 +204,10 @@ export function InPageAlerts({ userId }: { userId?: number }) {
       if (tag) dismissByTag(tag)
     }
     const offNav = onNavigate(() => {
-      setItems((xs) => {
-        const drop = xs.filter((x) => isSameAlertTarget(location.href, x.url) || isAlertTargetSuppressed(x.url))
-        if (!drop.length) return xs
-        for (const d of drop) clearTimer(d.id)
-        return xs.filter((x) => !isSameAlertTarget(location.href, x.url) && !isAlertTargetSuppressed(x.url))
-      })
+      setItems((xs) => xs.filter((x) => !isSameAlertTarget(location.href, x.url) && !isAlertTargetSuppressed(x.url)))
     })
     const offSuppress = onSuppressedAlertTargetsChange(() => {
-      setItems((xs) => {
-        const drop = xs.filter((x) => isAlertTargetSuppressed(x.url))
-        if (!drop.length) return xs
-        for (const d of drop) clearTimer(d.id)
-        return xs.filter((x) => !isAlertTargetSuppressed(x.url))
-      })
+      setItems((xs) => xs.filter((x) => !isAlertTargetSuppressed(x.url)))
     })
     const sw = 'serviceWorker' in navigator ? navigator.serviceWorker : null
     sw?.addEventListener('message', onSwMessage)
@@ -196,69 +220,130 @@ export function InPageAlerts({ userId }: { userId?: number }) {
       offNav()
       offSuppress()
     }
-  }, [userId, pushAlert, dismissByTag, clearTimer])
+  }, [userId, pushAlert, dismissByTag])
 
-  useEffect(() => {
-    return () => {
-      for (const tm of timers.current.values()) clearTimeout(tm)
-      timers.current.clear()
-    }
-  }, [])
+  const head = items[0] ?? leaving
+  if (!head) return null
 
-  useLayoutEffect(() => {
-    if (items.length > 0) updateComposerTop()
-  }, [items.length])
-
-  if (!items.length) return null
+  const isLeaving = items.length === 0 && leaving !== null
+  const overflow = isLeaving ? [] : items.slice(1)
+  const lang = getLang()
+  const headLabel = formatPillLabel(head.title, head.kind, lang)
+  const headTip = formatPillTooltip(head.title, head.body)
+  const anchorStyle = {
+    '--inpage-top': `${anchor.top}px`,
+    '--inpage-right': `${anchor.right}px`,
+    '--inpage-left': `${anchor.left}px`,
+  } as CSSProperties
 
   return (
-    <div className="inpage-alerts" role="region" aria-label={t('push.inpageRegion')} aria-live="polite">
-      {items.map((item) => {
-        const lines = item.body ? item.body.split('\n') : []
-        const line1 = lines[0] ?? ''
-        const line2 = lines.slice(1).join(' · ')
-        return (
-          <div
-            key={item.id}
-            className="inpage-alert"
-            role="status"
-            onMouseEnter={() => clearTimer(item.id)}
-            onMouseLeave={() => armTimer(item.id, item.quiet)}
-            onFocus={() => clearTimer(item.id)}
-            onBlur={() => armTimer(item.id, item.quiet)}
+    <div
+      ref={rootRef}
+      className="inpage-alerts"
+      style={anchorStyle}
+      role="region"
+      aria-label={t('push.inpageRegion')}
+      aria-live="polite"
+      onMouseEnter={() => setPaused(true)}
+      onMouseLeave={() => setPaused(false)}
+      onFocus={() => setPaused(true)}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setPaused(false)
+        }
+      }}
+    >
+      <div className="inpage-pill-row">
+        <div
+          key={head.id}
+          className={'inpage-pill' + (head.kind === 'failed' ? ' is-failed' : '') + (isLeaving ? ' is-leaving' : '')}
+          role="status"
+        >
+          <button
+            type="button"
+            className="inpage-pill-main"
+            title={headTip}
+            tabIndex={isLeaving ? -1 : undefined}
+            onClick={() => {
+              if (isLeaving) return
+              setMenuOpen(false)
+              dismiss(head.id, false)
+              openAlertDestination(head.url)
+            }}
           >
-            <span className="inpage-alert-icon" aria-hidden="true">
-              <Bell size={16} strokeWidth={1.9} />
+            <span className="inpage-pill-ic" aria-hidden="true">
+              <Bell size={14} strokeWidth={1.9} />
             </span>
-            <div className="inpage-alert-text">
-              <strong className="inpage-alert-title">{item.title}</strong>
-              {line1 && <span className="inpage-alert-body">{line1}</span>}
-              {line2 && <span className="inpage-alert-ctx">{line2}</span>}
-            </div>
-            <div className="inpage-alert-acts">
-              <button
-                type="button"
-                className="inpage-alert-open"
-                onClick={() => {
-                  dismiss(item.id)
-                  openAlertDestination(item.url)
-                }}
-              >
-                {t('push.inpageOpen')}
-              </button>
-              <button
-                type="button"
-                className="inpage-alert-close"
-                onClick={() => dismiss(item.id)}
-                aria-label={t('common.close')}
-                title={t('common.close')}
-              >
-                <X size={14} />
-              </button>
-            </div>
-          </div>
-        )
-      })}
+            <span className="inpage-pill-label">{headLabel}</span>
+          </button>
+          <button
+            type="button"
+            className="inpage-pill-close"
+            tabIndex={isLeaving ? -1 : undefined}
+            onClick={() => {
+              if (isLeaving) return
+              setMenuOpen(false)
+              dismiss(head.id, true)
+            }}
+            aria-label={t('common.close')}
+            title={t('common.close')}
+          >
+            <X size={14} aria-hidden="true" />
+          </button>
+        </div>
+
+        {overflow.length > 0 && (
+          <button
+            type="button"
+            className="inpage-pill-more"
+            aria-expanded={menuOpen}
+            aria-haspopup="menu"
+            aria-label={t('push.inpageMore', { n: overflow.length })}
+            title={t('push.inpageMore', { n: overflow.length })}
+            onClick={() => setMenuOpen((v) => !v)}
+          >
+            +{overflow.length}
+          </button>
+        )}
+      </div>
+
+      {menuOpen && overflow.length > 0 && (
+        <div className="inpage-pill-menu" role="menu" aria-label={t('push.inpageMore', { n: overflow.length })}>
+          {overflow.map((item) => {
+            const label = formatPillLabel(item.title, item.kind, lang)
+            const tip = formatPillTooltip(item.title, item.body)
+            return (
+              <div key={item.id} className={'inpage-pill-item' + (item.kind === 'failed' ? ' is-failed' : '')}>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="inpage-pill-item-btn"
+                  title={tip}
+                  onClick={() => {
+                    setMenuOpen(false)
+                    dismiss(item.id, false)
+                    openAlertDestination(item.url)
+                  }}
+                >
+                  <span className="inpage-pill-ic" aria-hidden="true">
+                    <Bell size={13} strokeWidth={1.9} />
+                  </span>
+                  <span className="inpage-pill-label">{label}</span>
+                </button>
+                <button
+                  type="button"
+                  className="inpage-pill-item-close"
+                  onClick={() => dismiss(item.id, false)}
+                  aria-label={t('common.close')}
+                  title={t('common.close')}
+                >
+                  <X size={13} aria-hidden="true" />
+                </button>
+              </div>
+            )
+          })}
+        </div>
+      )}
     </div>
   )
 }

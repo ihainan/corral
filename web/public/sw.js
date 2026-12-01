@@ -96,6 +96,7 @@ async function newest(pushed) {
     url: n.url,
     seq: n.seq,
     replace: !!n.replace,
+    kind: n.kind || '',
     at: Date.now(),
   }
   for (const [tag, v] of seen) if (Date.now() - v.at > KEEP_MS) seen.delete(tag)
@@ -238,10 +239,13 @@ async function showAlert(pushed) {
     list = []
   }
 
-  // A replacement alert ("Handled" / "Session ended") — or a late older push
-  // superseded by a cached replacement — dismisses any matching in-page alert
-  // and never recreates a card.
-  if (n.replace && tag) {
+  // A replacement alert ("Handled" / "Session ended" / "Done") — or a late
+  // older push superseded by a cached replacement — dismisses any matching
+  // in-page alert and never recreates a pill. An upgraded "failed" alert
+  // (replace: true, kind: 'failed') is not a silent dismissal and still hands
+  // off to the focused page so the pill updates in-place to "Stopped with an error".
+  const isDismissReplace = !!n.replace && n.kind !== 'failed'
+  if (isDismissReplace && tag) {
     for (const c of list) {
       try {
         c.postMessage({ t: 'inpage-alert-dismiss', tag })
@@ -264,9 +268,9 @@ async function showAlert(pushed) {
     }
   }
 
-  // Late older push superseded by a newer non-replace alert: never recreate a
-  // card in-page; on focused Chromium without an existing OS notification, skip.
-  if (n.stale && !n.replace) {
+  // Late older push superseded by a newer non-dismiss alert: never recreate a
+  // pill in-page; on focused Chromium without an existing OS notification, skip.
+  if (n.stale && !isDismissReplace) {
     if (!isPhoneDevice(self.navigator) && list.some(isEligibleFocusedClient) && !requiresSystemNotificationWhenFocused(self.navigator)) {
       let existing = []
       try {
@@ -283,11 +287,11 @@ async function showAlert(pushed) {
   // User at computer (non-phone device with a focused visible Corral window):
   // hand off to the focused page and require an explicit MessageChannel ack
   // before suppressing/silencing the OS notification.
-  if (!n.replace && !n.stale && !isPhoneDevice(self.navigator)) {
+  if (!isDismissReplace && !n.stale && !isPhoneDevice(self.navigator)) {
     const focusedClients = list.filter(isEligibleFocusedClient)
     let handedOff = false
     for (const focused of focusedClients) {
-      if (await handoffToPage(focused, { title, body, url, tag, quiet: !!n.quiet })) {
+      if (await handoffToPage(focused, { title, body, url, tag, quiet: !!n.quiet, kind: n.kind || '' })) {
         handedOff = true
         break
       }
