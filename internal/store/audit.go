@@ -125,59 +125,74 @@ func (s *Store) ListAudit(ctx context.Context, q AuditQuery) ([]*AuditEntry, err
 	return out, rows.Err()
 }
 
-// AuditExceedsLimit reports whether more than limit rows match q.
-func (s *Store) AuditExceedsLimit(ctx context.Context, q AuditQuery, limit int) (bool, error) {
-	if limit <= 0 {
-		return false, nil
-	}
-	where, args := buildAuditWhere(q)
-	sqlq := `SELECT id FROM audit_log` + where + ` ORDER BY id DESC LIMIT 1 OFFSET ?`
-	args = append(args, limit)
-	var id int64
-	err := s.db.QueryRowContext(ctx, sqlq, args...).Scan(&id)
-	if err != nil {
-		if notFound(err) == ErrNotFound {
-			return false, nil
-		}
-		return false, err
-	}
-	return true, nil
-}
+// auditExportBatchSize bounds how many rows each keyset-paginated query holds
+// the single SQLite connection for during a large export.
+var auditExportBatchSize = 2000
 
-// StreamAudit visits up to limit matching audit entries (newest first).
-// Returns the number of entries visited and whether more than limit matched.
-func (s *Store) StreamAudit(ctx context.Context, q AuditQuery, limit int, fn func(*AuditEntry) error) (int, bool, error) {
+// ListAuditForExport reads up to limit matching audit entries (newest first)
+// into memory using keyset pagination so the single SQLite connection is
+// released between batches and is never held while writing to the network.
+// Returns the entries and whether more than limit rows matched the snapshot.
+func (s *Store) ListAuditForExport(ctx context.Context, q AuditQuery, limit int) ([]*AuditEntry, bool, error) {
 	if limit <= 0 {
-		return 0, false, nil
+		return []*AuditEntry{}, false, nil
 	}
-	where, args := buildAuditWhere(q)
-	sqlq := `SELECT id, ts, user_id, username, action, target, ip, detail FROM audit_log` + where + ` ORDER BY id DESC LIMIT ?`
-	args = append(args, limit+1)
-	rows, err := s.db.QueryContext(ctx, sqlq, args...)
-	if err != nil {
-		return 0, false, err
+	batchSize := auditExportBatchSize
+	if batchSize <= 0 {
+		batchSize = 2000
 	}
-	defer rows.Close()
-	count := 0
-	truncated := false
-	for rows.Next() {
-		if count >= limit {
-			truncated = true
+	want := limit + 1
+	out := []*AuditEntry{}
+	cur := q
+	for len(out) < want {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		batchLimit := want - len(out)
+		if batchLimit > batchSize {
+			batchLimit = batchSize
+		}
+		batch, err := s.listAuditBatch(ctx, cur, batchLimit)
+		if err != nil {
+			return nil, false, err
+		}
+		if len(batch) == 0 {
 			break
 		}
+		if len(out)+len(batch) > limit {
+			out = append(out, batch[:limit-len(out)]...)
+			return out, true, nil
+		}
+		out = append(out, batch...)
+		if len(batch) < batchLimit {
+			break
+		}
+		cur.BeforeID = batch[len(batch)-1].ID
+	}
+	return out, false, nil
+}
+
+func (s *Store) listAuditBatch(ctx context.Context, q AuditQuery, limit int) ([]*AuditEntry, error) {
+	where, args := buildAuditWhere(q)
+	sqlq := `SELECT id, ts, user_id, username, action, target, ip, detail FROM audit_log` + where + ` ORDER BY id DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, sqlq, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]*AuditEntry, 0, min(limit, 256))
+	for rows.Next() {
 		e := &AuditEntry{}
 		var detail string
 		if err := rows.Scan(&e.ID, &e.TS, &e.UserID, &e.Username, &e.Action, &e.Target, &e.IP, &detail); err != nil {
-			return count, truncated, err
+			return nil, err
 		}
 		if detail == "" {
 			detail = "{}"
 		}
 		e.Detail = json.RawMessage(detail)
-		if err := fn(e); err != nil {
-			return count, truncated, err
-		}
-		count++
+		out = append(out, e)
 	}
-	return count, truncated, rows.Err()
+	return out, rows.Err()
 }

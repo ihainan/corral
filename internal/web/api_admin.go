@@ -199,6 +199,9 @@ func (s *Server) apiAdminRevokeInvite(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	if s.afterRevokeInvite != nil {
+		s.afterRevokeInvite()
+	}
 	s.audit(r, "invite.revoke", inv.Role, map[string]any{"invite": inv.ID, "note": inv.Note})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "revoked_at": inv.RevokedAt})
 }
@@ -284,50 +287,21 @@ func (s *Server) apiAdminAuditExport(w http.ResponseWriter, r *http.Request) {
 	if limit <= 0 {
 		limit = 100_000
 	}
-	exceeds, err := s.store.AuditExceedsLimit(r.Context(), q, limit)
+	// Read all matching rows (up to limit+1) into memory first via keyset-paged
+	// batches so the single SQLite connection is never held while writing to
+	// the network, and truncation headers match the exported rows from the same
+	// snapshot.
+	entries, truncated, err := s.store.ListAuditForExport(r.Context(), q, limit)
 	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
 		s.internalError(w, r, err)
 		return
 	}
-	filename := "corral-audit-" + time.Now().UTC().Format("2006-01-02") + ".csv"
-	h := w.Header()
-	h.Set("Content-Type", "text/csv; charset=utf-8")
-	h.Set("Content-Disposition", `attachment; filename="`+filename+`"`)
-	h.Set("Cache-Control", "no-store")
-	h.Set("X-Corral-Audit-Limit", strconv.Itoa(limit))
-	if exceeds {
-		h.Set("X-Corral-Audit-Truncated", "true")
-	} else {
-		h.Set("X-Corral-Audit-Truncated", "false")
-	}
-	w.WriteHeader(http.StatusOK)
-	// UTF-8 BOM so Excel opens non-ASCII text (e.g. Chinese) cleanly.
-	_, _ = w.Write([]byte{0xEF, 0xBB, 0xBF})
-	cw := csv.NewWriter(w)
-	_ = cw.Write([]string{"id", "time", "user_id", "username", "action", "target", "ip", "detail"})
-	count, truncated, streamErr := s.store.StreamAudit(r.Context(), q, limit, func(e *store.AuditEntry) error {
-		uid := ""
-		if e.UserID != nil {
-			uid = strconv.FormatInt(*e.UserID, 10)
-		}
-		return cw.Write([]string{
-			strconv.FormatInt(e.ID, 10),
-			time.Unix(e.TS, 0).UTC().Format(time.RFC3339),
-			uid,
-			csvSafeCell(e.Username),
-			csvSafeCell(e.Action),
-			csvSafeCell(e.Target),
-			csvSafeCell(e.IP),
-			csvSafeCell(string(e.Detail)),
-		})
-	})
-	cw.Flush()
-	if streamErr != nil {
-		s.log.Error("audit export stream failed", "err", streamErr)
-	}
 	detail := map[string]any{
-		"rows":      count,
-		"truncated": exceeds || truncated,
+		"rows":      len(entries),
+		"truncated": truncated,
 	}
 	if q.UserID != nil {
 		detail["user_id"] = *q.UserID
@@ -341,7 +315,42 @@ func (s *Server) apiAdminAuditExport(w http.ResponseWriter, r *http.Request) {
 	if q.To > 0 {
 		detail["to"] = q.To
 	}
-	actx, acancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
-	defer acancel()
-	s.audit(r.WithContext(actx), "admin.audit_export", "", detail)
+	// Record the export right after the snapshot is read (before writing to a
+	// potentially stalled client); s.audit detaches cancellation internally.
+	s.audit(r, "admin.audit_export", "", detail)
+
+	filename := "corral-audit-" + time.Now().UTC().Format("2006-01-02") + ".csv"
+	h := w.Header()
+	h.Set("Content-Type", "text/csv; charset=utf-8")
+	h.Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Corral-Audit-Limit", strconv.Itoa(limit))
+	h.Set("X-Corral-Audit-Truncated", strconv.FormatBool(truncated))
+	w.WriteHeader(http.StatusOK)
+	// UTF-8 BOM so Excel opens non-ASCII text (e.g. Chinese) cleanly.
+	_, _ = w.Write([]byte{0xEF, 0xBB, 0xBF})
+	cw := csv.NewWriter(w)
+	_ = cw.Write([]string{"id", "time", "user_id", "username", "action", "target", "ip", "detail"})
+	for _, e := range entries {
+		uid := ""
+		if e.UserID != nil {
+			uid = strconv.FormatInt(*e.UserID, 10)
+		}
+		if err := cw.Write([]string{
+			strconv.FormatInt(e.ID, 10),
+			time.Unix(e.TS, 0).UTC().Format(time.RFC3339),
+			uid,
+			csvSafeCell(e.Username),
+			csvSafeCell(e.Action),
+			csvSafeCell(e.Target),
+			csvSafeCell(e.IP),
+			csvSafeCell(string(e.Detail)),
+		}); err != nil {
+			return
+		}
+	}
+	cw.Flush()
+	if err := cw.Error(); err != nil && r.Context().Err() == nil {
+		s.log.Error("audit export write failed", "err", err)
+	}
 }

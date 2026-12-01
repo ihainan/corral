@@ -86,7 +86,7 @@ func TestInvitesListAndRevokeStore(t *testing.T) {
 	}
 }
 
-func TestStreamAuditAndLimit(t *testing.T) {
+func TestListAuditForExportBatchedAndBoundary(t *testing.T) {
 	s, err := OpenMemory()
 	if err != nil {
 		t.Fatal(err)
@@ -94,21 +94,38 @@ func TestStreamAuditAndLimit(t *testing.T) {
 	defer s.Close()
 	ctx := context.Background()
 
+	prevBatch := auditExportBatchSize
+	auditExportBatchSize = 3
+	t.Cleanup(func() { auditExportBatchSize = prevBatch })
+
 	for i := 0; i < 10; i++ {
 		if err := s.Audit(ctx, nil, "u", "host.test", "t", "127.0.0.1", nil); err != nil {
 			t.Fatal(err)
 		}
 	}
-	exceeds, err := s.AuditExceedsLimit(ctx, AuditQuery{}, 10)
-	if err != nil || exceeds {
-		t.Fatalf("10 rows vs limit 10: exceeds=%v err=%v", exceeds, err)
+	// Exact boundary: 10 rows vs limit 10 -> not truncated.
+	rows, truncated, err := s.ListAuditForExport(ctx, AuditQuery{}, 10)
+	if err != nil || len(rows) != 10 || truncated {
+		t.Fatalf("limit=10: len=%d truncated=%v err=%v", len(rows), truncated, err)
 	}
-	exceeds, err = s.AuditExceedsLimit(ctx, AuditQuery{}, 9)
-	if err != nil || !exceeds {
-		t.Fatalf("10 rows vs limit 9: exceeds=%v err=%v", exceeds, err)
+	for i := 1; i < len(rows); i++ {
+		if rows[i].ID >= rows[i-1].ID {
+			t.Fatalf("expected strictly descending IDs across batches, got %d after %d", rows[i].ID, rows[i-1].ID)
+		}
 	}
-	count, truncated, err := s.StreamAudit(ctx, AuditQuery{}, 6, func(*AuditEntry) error { return nil })
-	if err != nil || count != 6 || !truncated {
-		t.Fatalf("StreamAudit(6): count=%d truncated=%v err=%v", count, truncated, err)
+	// Limit + 1: 10 rows vs limit 9 -> 9 rows, truncated=true.
+	rows, truncated, err = s.ListAuditForExport(ctx, AuditQuery{}, 9)
+	if err != nil || len(rows) != 9 || !truncated {
+		t.Fatalf("limit=9: len=%d truncated=%v err=%v", len(rows), truncated, err)
+	}
+	// Exact multiple of batchSize (6 = 2*3) with more rows remaining -> 6 rows, truncated=true.
+	rows, truncated, err = s.ListAuditForExport(ctx, AuditQuery{}, 6)
+	if err != nil || len(rows) != 6 || !truncated {
+		t.Fatalf("limit=6: len=%d truncated=%v err=%v", len(rows), truncated, err)
+	}
+	// Limit larger than total rows -> all 10 rows, truncated=false.
+	rows, truncated, err = s.ListAuditForExport(ctx, AuditQuery{}, 15)
+	if err != nil || len(rows) != 10 || truncated {
+		t.Fatalf("limit=15: len=%d truncated=%v err=%v", len(rows), truncated, err)
 	}
 }

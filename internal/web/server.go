@@ -116,6 +116,7 @@ type Server struct {
 	forceRescans           locateThrottle                                                                                   // per-host 10s rate limit for forced full rescans on active Claude miss
 	locateMissLogs         locateMissLogger                                                                                 // per-pane rate limit for herdr Claude locate-miss WARN logs
 	locateNowFn            func() time.Time                                                                                 // optional test clock shared by locate TTL, locating timeout, and throttles
+	afterRevokeInvite      func()                                                                                           // optional test hook called right after RevokeInvite commits, before audit
 	peers                  peerLocateCache                                                                                  // latest locate scan's live (pid, procStart) -> Corral agent map per session
 	askHook                askHooks                                                                                         // Claude Code's question hook in hosts' settings: changes under way, what was read (askhook.go)
 
@@ -807,13 +808,20 @@ func pathID(r *http.Request) (int64, bool) {
 	return id, err == nil && id > 0
 }
 
+const auditWriteTimeout = 5 * time.Second
+
+// audit records an already-completed action using a context detached from
+// request cancellation (with a short timeout) so a client disconnecting right
+// after a state change commits cannot drop the audit record.
 func (s *Server) audit(r *http.Request, action, target string, detail map[string]any) {
 	var uid *int64
 	name := ""
 	if u := currentUser(r); u != nil {
 		uid, name = &u.ID, u.Username
 	}
-	if err := s.store.Audit(r.Context(), uid, name, action, target, s.clientIP(r), detail); err != nil {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), auditWriteTimeout)
+	defer cancel()
+	if err := s.store.Audit(ctx, uid, name, action, target, s.clientIP(r), detail); err != nil {
 		s.log.Error("audit write failed", "action", action, "err", err)
 	}
 }
@@ -824,7 +832,9 @@ func (s *Server) auditAs(r *http.Request, u *store.User, action, target string, 
 	if u != nil {
 		uid, name = &u.ID, u.Username
 	}
-	if err := s.store.Audit(r.Context(), uid, name, action, target, s.clientIP(r), detail); err != nil {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), auditWriteTimeout)
+	defer cancel()
+	if err := s.store.Audit(ctx, uid, name, action, target, s.clientIP(r), detail); err != nil {
 		s.log.Error("audit write failed", "action", action, "err", err)
 	}
 }

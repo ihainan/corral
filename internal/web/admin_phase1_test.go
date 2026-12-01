@@ -8,9 +8,11 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -652,5 +654,259 @@ func TestAdminAuditTimeFilterAndCSVExport(t *testing.T) {
 	mustStatus(t, r, 200, "audit list")
 	if !strings.Contains(string(r.Body), `"admin.audit_export"`) {
 		t.Fatalf("audit missing admin.audit_export: %s", r.Body)
+	}
+}
+
+type blockingResponseWriter struct {
+	hdr     http.Header
+	status  int
+	buf     bytes.Buffer
+	once    sync.Once
+	started chan struct{}
+	unblock chan struct{}
+}
+
+func (b *blockingResponseWriter) Header() http.Header { return b.hdr }
+func (b *blockingResponseWriter) WriteHeader(code int) {
+	if b.status == 0 {
+		b.status = code
+	}
+}
+func (b *blockingResponseWriter) Write(p []byte) (int, error) {
+	b.once.Do(func() {
+		close(b.started)
+		<-b.unblock
+	})
+	return b.buf.Write(p)
+}
+
+func TestAdminAuditExportDoesNotBlockDBWhileWritingResponse(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	ctx := context.Background()
+	for i := 0; i < 20; i++ {
+		_ = h.store.Audit(ctx, nil, "alice", "host.test", "box-"+strconv.Itoa(i), "127.0.0.1", nil)
+	}
+
+	bw := &blockingResponseWriter{
+		hdr:     http.Header{},
+		started: make(chan struct{}),
+		unblock: make(chan struct{}),
+	}
+	req := httptest.NewRequest("GET", h.ts.URL+"/api/admin/audit/export", nil)
+	req.Header.Set("Origin", h.cfg.Origin())
+	req.AddCookie(&http.Cookie{Name: h.srv.cookieName(), Value: admin.cookie})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.srv.Handler().ServeHTTP(bw, req)
+	}()
+
+	select {
+	case <-bw.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for export to begin writing response")
+	}
+
+	// While the export response writer is blocked, DB reads, DB writes, and
+	// authenticated HTTP requests must not be blocked on the single SQLite conn.
+	qctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := h.store.ListUsers(qctx); err != nil {
+		close(bw.unblock)
+		t.Fatalf("ListUsers blocked during export write: %v", err)
+	}
+	if err := h.store.Audit(qctx, nil, "concurrent", "host.test", "live", "127.0.0.1", nil); err != nil {
+		close(bw.unblock)
+		t.Fatalf("Audit write blocked during export write: %v", err)
+	}
+	mustStatus(t, admin.do("GET", "/api/me", nil), 200, "GET /api/me during blocked export")
+
+	close(bw.unblock)
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("export handler did not finish after unblock")
+	}
+	if bw.status != 200 {
+		t.Fatalf("export status = %d, want 200", bw.status)
+	}
+	rows, err := csv.NewReader(bytes.NewReader(bytes.TrimPrefix(bw.buf.Bytes(), []byte{0xEF, 0xBB, 0xBF}))).ReadAll()
+	if err != nil || len(rows) < 21 {
+		t.Fatalf("unexpected CSV rows after unblock: err=%v len=%d", err, len(rows))
+	}
+}
+
+func TestAdminAuditExportExactBoundaryAndConcurrentInsert(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	ctx := context.Background()
+
+	prevMax := auditExportMaxRows
+	auditExportMaxRows = 5
+	t.Cleanup(func() { auditExportMaxRows = prevMax })
+
+	winStart := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
+	h.store.SetClock(func() time.Time { return winStart })
+	for i := 0; i < 5; i++ {
+		_ = h.store.Audit(ctx, nil, "alice", "host.test", "exact-"+strconv.Itoa(i), "10.0.0.1", nil)
+	}
+	h.store.SetClock(nil)
+
+	from := strconv.FormatInt(winStart.Add(-time.Minute).Unix(), 10)
+	to := strconv.FormatInt(winStart.Add(time.Minute).Unix(), 10)
+	exportPath := "/api/admin/audit/export?from=" + from + "&to=" + to
+
+	latestExportAudit := func() map[string]any {
+		t.Helper()
+		entries, err := h.store.ListAudit(ctx, storeAuditQuery())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if e.Action == "admin.audit_export" {
+				var d map[string]any
+				_ = json.Unmarshal(e.Detail, &d)
+				return d
+			}
+		}
+		t.Fatal("missing admin.audit_export audit entry")
+		return nil
+	}
+
+	// 1. Exactly equal to limit (5 rows): truncated=false in header & audit, 5 CSV data rows.
+	res := admin.doRaw("GET", exportPath, nil)
+	raw, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != 200 || res.Header.Get("X-Corral-Audit-Truncated") != "false" {
+		t.Fatalf("exact limit: status=%d truncated=%q", res.StatusCode, res.Header.Get("X-Corral-Audit-Truncated"))
+	}
+	rows, err := csv.NewReader(bytes.NewReader(bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF}))).ReadAll()
+	if err != nil || len(rows) != 6 {
+		t.Fatalf("exact limit CSV: err=%v len=%d", err, len(rows))
+	}
+	d := latestExportAudit()
+	if d["truncated"] != false || d["rows"].(float64) != 5 {
+		t.Fatalf("exact limit audit mismatch: %v", d)
+	}
+
+	// 2. Limit + 1 (6 rows): truncated=true in header & audit, 5 CSV data rows.
+	h.store.SetClock(func() time.Time { return winStart })
+	_ = h.store.Audit(ctx, nil, "alice", "host.test", "overflow-6", "10.0.0.1", nil)
+	h.store.SetClock(nil)
+
+	res = admin.doRaw("GET", exportPath, nil)
+	raw, _ = io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != 200 || res.Header.Get("X-Corral-Audit-Truncated") != "true" {
+		t.Fatalf("limit+1: status=%d truncated=%q", res.StatusCode, res.Header.Get("X-Corral-Audit-Truncated"))
+	}
+	rows, err = csv.NewReader(bytes.NewReader(bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF}))).ReadAll()
+	if err != nil || len(rows) != 6 {
+		t.Fatalf("limit+1 CSV: err=%v len=%d", err, len(rows))
+	}
+	d = latestExportAudit()
+	if d["truncated"] != true || d["rows"].(float64) != 5 {
+		t.Fatalf("limit+1 audit mismatch: %v", d)
+	}
+
+	// 3. Concurrent inserts while exporting: header must never report truncated=false
+	// when older matching rows exist beyond the exported 5 rows.
+	winConc := time.Date(2026, 10, 2, 10, 0, 0, 0, time.UTC)
+	fromC := strconv.FormatInt(winConc.Add(-time.Minute).Unix(), 10)
+	toC := strconv.FormatInt(winConc.Add(time.Minute).Unix(), 10)
+	concPath := "/api/admin/audit/export?from=" + fromC + "&to=" + toC
+	h.store.SetClock(func() time.Time { return winConc })
+	defer h.store.SetClock(nil)
+
+	for i := 0; i < 4; i++ {
+		_ = h.store.Audit(ctx, nil, "alice", "host.test", "seed-"+strconv.Itoa(i), "10.0.0.1", nil)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 30; i++ {
+			_ = h.store.Audit(ctx, nil, "alice", "host.test", "conc-"+strconv.Itoa(i), "10.0.0.1", nil)
+		}
+	}()
+	for i := 0; i < 15; i++ {
+		resC := admin.doRaw("GET", concPath, nil)
+		rawC, _ := io.ReadAll(resC.Body)
+		resC.Body.Close()
+		if resC.StatusCode != 200 {
+			t.Fatalf("concurrent export %d: status=%d", i, resC.StatusCode)
+		}
+		truncHdr := resC.Header.Get("X-Corral-Audit-Truncated") == "true"
+		csvRows, err := csv.NewReader(bytes.NewReader(bytes.TrimPrefix(rawC, []byte{0xEF, 0xBB, 0xBF}))).ReadAll()
+		if err != nil {
+			t.Fatalf("concurrent export %d csv: %v", i, err)
+		}
+		dataRows := csvRows[1:]
+		if len(dataRows) > 5 {
+			t.Fatalf("concurrent export %d exceeded cap: %d rows", i, len(dataRows))
+		}
+		if len(dataRows) == 5 {
+			oldestID, _ := strconv.ParseInt(dataRows[len(dataRows)-1][0], 10, 64)
+			older, err := h.store.ListAudit(ctx, storeAuditQuery())
+			if err != nil {
+				t.Fatal(err)
+			}
+			hasOlderInWin := false
+			for _, e := range older {
+				if e.TS >= winConc.Add(-time.Minute).Unix() && e.TS < winConc.Add(time.Minute).Unix() && e.ID < oldestID {
+					hasOlderInWin = true
+					break
+				}
+			}
+			if hasOlderInWin != truncHdr {
+				t.Fatalf("concurrent export %d mismatch: hasOlderInWin=%v header truncated=%v", i, hasOlderInWin, truncHdr)
+			}
+		}
+	}
+	wg.Wait()
+}
+
+func TestAdminRevokeInviteAuditsAfterRequestCancel(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+
+	r := admin.do("POST", "/api/admin/invites", map[string]any{"role": "member", "note": "cancel-after-commit", "ttl_hours": 24})
+	mustStatus(t, r, 200, "create invite")
+	invID := r.json()["id"].(string)
+
+	reqCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.srv.afterRevokeInvite = func() {
+		cancel()
+	}
+	t.Cleanup(func() { h.srv.afterRevokeInvite = nil })
+
+	req := httptest.NewRequest("POST", h.ts.URL+"/api/admin/invites/"+invID+"/revoke", nil).WithContext(reqCtx)
+	req.Header.Set("Origin", h.cfg.Origin())
+	req.AddCookie(&http.Cookie{Name: h.srv.cookieName(), Value: admin.cookie})
+	rec := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(rec, req)
+
+	// Invite must be revoked in DB, and audit record must have been persisted
+	// despite the request context being canceled right after commit.
+	inv, err := h.store.InviteByID(context.Background(), invID)
+	if err != nil || inv.RevokedAt == 0 {
+		t.Fatalf("expected invite revoked, got inv=%+v err=%v", inv, err)
+	}
+	entries, err := h.store.ListAudit(context.Background(), storeAuditQuery())
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, e := range entries {
+		if e.Action == "invite.revoke" && strings.Contains(string(e.Detail), invID) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected invite.revoke audit entry after canceled request context, entries=%d", len(entries))
 	}
 }
