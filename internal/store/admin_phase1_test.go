@@ -1,0 +1,85 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+)
+
+func TestInvitesListAndRevokeStore(t *testing.T) {
+	s, err := OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	s.SetClock(func() time.Time { return now })
+
+	u, err := s.CreateUser(ctx, "admin", "Admin", "hash", RoleAdmin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id1, err := s.CreateInvite(ctx, "hash-1", RoleMember, "first", u.ID, now.Add(time.Hour).Unix())
+	if err != nil || id1 == "" {
+		t.Fatalf("CreateInvite: id=%q err=%v", id1, err)
+	}
+	id2, err := s.CreateInvite(ctx, "hash-2", RoleAdmin, "second", u.ID, now.Add(-time.Minute).Unix())
+	if err != nil || id2 == "" {
+		t.Fatalf("CreateInvite 2: id=%q err=%v", id2, err)
+	}
+
+	list, err := s.ListInvites(ctx)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("ListInvites: len=%d err=%v", len(list), err)
+	}
+	if list[0].CreatedByUsername != "admin" {
+		t.Fatalf("expected creator username admin, got %q", list[0].CreatedByUsername)
+	}
+
+	// Revoking expired invite fails with ErrInviteNotActive.
+	if _, err := s.RevokeInvite(ctx, id2); !errors.Is(err, ErrInviteNotActive) {
+		t.Fatalf("revoke expired: got %v, want ErrInviteNotActive", err)
+	}
+	// Revoking unknown invite fails with ErrNotFound.
+	if _, err := s.RevokeInvite(ctx, "no-such-id"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("revoke unknown: got %v, want ErrNotFound", err)
+	}
+	// Revoking active invite succeeds and blocks redemption.
+	inv, err := s.RevokeInvite(ctx, id1)
+	if err != nil || inv.RevokedAt != now.Unix() {
+		t.Fatalf("revoke active: inv=%+v err=%v", inv, err)
+	}
+	if _, err := s.RedeemInvite(ctx, "hash-1", "bob", "Bob", "pw"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("redeem revoked: got %v, want ErrNotFound", err)
+	}
+}
+
+func TestStreamAuditAndLimit(t *testing.T) {
+	s, err := OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	for i := 0; i < 10; i++ {
+		if err := s.Audit(ctx, nil, "u", "host.test", "t", "127.0.0.1", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exceeds, err := s.AuditExceedsLimit(ctx, AuditQuery{}, 10)
+	if err != nil || exceeds {
+		t.Fatalf("10 rows vs limit 10: exceeds=%v err=%v", exceeds, err)
+	}
+	exceeds, err = s.AuditExceedsLimit(ctx, AuditQuery{}, 9)
+	if err != nil || !exceeds {
+		t.Fatalf("10 rows vs limit 9: exceeds=%v err=%v", exceeds, err)
+	}
+	count, truncated, err := s.StreamAudit(ctx, AuditQuery{}, 6, func(*AuditEntry) error { return nil })
+	if err != nil || count != 6 || !truncated {
+		t.Fatalf("StreamAudit(6): count=%d truncated=%v err=%v", count, truncated, err)
+	}
+}

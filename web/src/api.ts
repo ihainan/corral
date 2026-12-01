@@ -166,6 +166,36 @@ export interface AdminUser {
   sso?: SSOIdentity[] // its bindings to single sign-on
 }
 
+// Metadata only: never includes terminal content, window title, screen preview, or agent state.
+export interface AdminSession {
+  id: string
+  user_id: number
+  username: string
+  user_display_name: string
+  user_avatar_at?: number
+  host_name: string
+  persistence: 'none' | 'tmux' | 'herdr'
+  created_at: number
+  last_activity_at: number
+}
+
+export type AdminInviteStatus = 'unused' | 'used' | 'expired' | 'revoked'
+
+export interface AdminInvite {
+  id: string
+  role: 'admin' | 'member'
+  note: string
+  created_by: number
+  created_by_username: string
+  created_by_display_name: string
+  created_at: number
+  expires_at: number
+  used_at?: number
+  used_by_username?: string
+  revoked_at?: number
+  status: AdminInviteStatus
+}
+
 export interface AuditEntry {
   id: number
   ts: number

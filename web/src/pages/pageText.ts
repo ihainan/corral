@@ -185,3 +185,47 @@ export function clockText(unix: number): string {
   const d = new Date(unix * 1000)
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
+
+// A compact local timestamp ("12-01 14:05", with year when not this year),
+// suitable for both past and future timestamps such as invite expiration.
+export function shortDateTime(unix: number, now = Date.now()): string {
+  if (!unix) return '—'
+  const d = new Date(unix * 1000)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const day = `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+  const year = d.getFullYear() !== new Date(now).getFullYear() ? d.getFullYear() + '-' : ''
+  return `${year}${day} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+// Local calendar date bounds [from, to) in unix seconds for YYYY-MM-DD inputs.
+// End date is inclusive of that whole local day (to = next day's local midnight).
+export function dateRangeBounds(fromDate: string, toDate: string): { from: number; to: number } {
+  const parse = (s: string): [number, number, number] | null => {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s.trim())
+    if (!m) return null
+    return [Number(m[1]), Number(m[2]) - 1, Number(m[3])]
+  }
+  const f = parse(fromDate)
+  const e = parse(toDate)
+  const from = f ? Math.floor(new Date(f[0], f[1], f[2], 0, 0, 0, 0).getTime() / 1000) : 0
+  const to = e ? Math.floor(new Date(e[0], e[1], e[2] + 1, 0, 0, 0, 0).getTime() / 1000) : 0
+  return { from, to }
+}
+
+// Export filename carrying today's local date (or the chosen date range).
+export function auditExportFilename(fromDate: string, toDate: string, now = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const today = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`
+  if (fromDate && toDate) {
+    return fromDate === toDate ? `corral-audit-${fromDate}.csv` : `corral-audit-${fromDate}_${toDate}.csv`
+  }
+  if (fromDate) return `corral-audit-from-${fromDate}.csv`
+  if (toDate) return `corral-audit-to-${toDate}.csv`
+  return `corral-audit-${today}.csv`
+}
+
+export function sessionModeKey(persistence: string): I18nKey {
+  if (persistence === 'tmux') return 'admin.sessions.mode.tmux'
+  if (persistence === 'herdr') return 'admin.sessions.mode.herdr'
+  return 'admin.sessions.mode.none'
+}

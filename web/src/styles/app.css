@@ -2657,3 +2657,103 @@ html.term-mode .inpage-alerts {
 .host-caps-sec .corrald-btn { min-height: 44px; min-width: 44px; padding: 8px 12px; }
 .corrald-embedded { display: flex; flex-direction: column; gap: 8px; max-width: 100%; min-width: 0; }
 .corrald-embedded h4 { margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 600; color: var(--fg-2); }
+
+/* Admin phase 1: online sessions, invites, audit date range & CSV export */
+.btn-danger-ghost { color: var(--danger); border-color: var(--line-strong); background: var(--bg); }
+.btn-danger-ghost:hover { background: var(--danger-soft); border-color: var(--danger); }
+
+.admin-desk-section { margin-top: 24px; border-top: 1px solid var(--line); min-width: 0; }
+.admin-desk-section .admin-section-head {
+  display: flex; align-items: center; gap: 8px; padding: 12px 16px; min-width: 0; flex-wrap: wrap;
+}
+.admin-desk-section .admin-section-head h2 { font-size: var(--fs-ui); line-height: var(--lh-ui); font-weight: 600; }
+.admin-desk-body { padding: 0 16px 12px; }
+.admin-desk-table th { position: static; }
+
+.admin-section { margin-top: 8px; min-width: 0; }
+.admin-section-head { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.admin-section-head h2 { font-size: var(--fs-h3); line-height: var(--lh-h3); font-weight: 600; color: var(--fg); }
+
+.admin-table {
+  width: 100%; border-collapse: collapse; table-layout: fixed;
+  font-size: var(--fs-sub); line-height: var(--lh-sub);
+}
+.admin-table th {
+  text-align: left; font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500;
+  color: var(--fg-3); padding: 8px; border-bottom: 1px solid var(--line); white-space: nowrap;
+}
+.admin-table td {
+  padding: 8px; border-bottom: 1px solid var(--line);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; vertical-align: middle;
+}
+
+.admin-sessions-table .admin-col-user { width: 20%; }
+.admin-sessions-table .admin-col-host { width: 20%; }
+.admin-sessions-table .admin-col-mode { width: 12%; }
+.admin-sessions-table .admin-col-when { width: 16%; }
+.admin-sessions-table .admin-col-action { width: 116px; text-align: right; }
+
+.admin-invites-table .admin-col-note { width: 20%; }
+.admin-invites-table .admin-col-role { width: 10%; }
+.admin-invites-table .admin-col-creator { width: 14%; }
+.admin-invites-table .admin-col-when { width: 15%; }
+.admin-invites-table .admin-col-status { width: 12%; }
+.admin-invites-table .admin-col-action { width: 92px; text-align: right; }
+
+.admin-desk-table td.admin-col-action,
+.admin-table td.admin-col-action { overflow: visible; text-align: right; }
+.admin-row-btn { height: 28px; padding: 0 10px; font-size: var(--fs-note); line-height: var(--lh-note); white-space: nowrap; }
+
+.admin-badge {
+  flex: none; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line);
+  background: var(--bg); color: var(--fg-2); font-size: var(--fs-note); line-height: var(--lh-note);
+}
+.admin-invite-status { font-weight: 500; font-size: var(--fs-note); line-height: var(--lh-note); }
+.admin-invite-status.is-unused { color: var(--ok); }
+.admin-invite-status.is-used { color: var(--fg-2); }
+.admin-invite-status.is-expired { color: var(--fg-3); }
+.admin-invite-status.is-revoked { color: var(--danger); }
+
+.admin-cards { display: none; list-style: none; margin: 0; padding: 0; flex-direction: column; gap: 12px; }
+.admin-card {
+  display: flex; flex-direction: column; gap: 8px; padding: 12px;
+  border: 1px solid var(--line); border-radius: var(--r); background: var(--bg-subtle);
+  max-width: 100%; min-width: 0;
+}
+.admin-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.admin-card-title { font-weight: 600; font-size: var(--fs-ui); line-height: var(--lh-ui); min-width: 0; overflow-wrap: anywhere; }
+.admin-card-meta { margin: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 12px; }
+.admin-card-meta > div { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.admin-card-meta dt { font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3); }
+.admin-card-meta dd { margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--fg); overflow-wrap: anywhere; }
+.admin-card-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 4px; }
+.admin-card-actions .btn { min-height: 44px; min-width: 44px; }
+
+@media (max-width: 759.98px) {
+  .admin-table { display: none; }
+  .admin-cards { display: flex; }
+  .admin-section-head .btn { min-height: 44px; min-width: 44px; }
+}
+@media (pointer: coarse), (max-width: 899.98px) {
+  .admin-row-btn { min-height: 44px; min-width: 44px; height: auto; padding: 6px 12px; }
+  .admin-desk-table .admin-row-btn { min-height: 44px; min-width: 44px; height: auto; }
+}
+
+/* Audit date range filter & export toolbar */
+.audit-desk-bar { height: auto; min-height: var(--desk-bar-h); padding-top: 6px; padding-bottom: 6px; flex-wrap: wrap; }
+.audit-desk-bar .desk-filters { flex-wrap: wrap; }
+.audit-date-range { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.audit-date { width: auto; min-width: 0; max-width: 100%; }
+.audit-date-sep { color: var(--fg-3); flex: none; }
+.desk-filters .audit-date {
+  height: 28px; width: 136px; padding: 0 8px; border-color: var(--line); border-radius: var(--r-sm);
+  font-size: var(--fs-sub); line-height: var(--lh-sub);
+}
+@media (pointer: coarse) {
+  .desk-filters .audit-date { height: 36px; min-height: 44px; width: 148px; }
+}
+@media (max-width: 759.98px) {
+  .audit-tools { flex-wrap: wrap; }
+  .audit-date-range { flex: 1 1 100%; width: 100%; }
+  .audit-date-range .audit-date { flex: 1 1 0; min-height: 44px; height: 44px; padding: 0 8px; }
+}

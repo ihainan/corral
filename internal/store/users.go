@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"strings"
 )
@@ -346,30 +348,127 @@ func (s *Store) PruneLoginSessions(ctx context.Context, idleBefore, createdBefor
 
 // Invites ------------------------------------------------------------------
 
+var ErrInviteNotActive = errors.New("invite is no longer active")
+
 type Invite struct {
-	TokenHash string `json:"-"`
-	Role      string `json:"role"`
-	Note      string `json:"note"`
-	CreatedBy int64  `json:"created_by"`
-	CreatedAt int64  `json:"created_at"`
-	ExpiresAt int64  `json:"expires_at"`
-	UsedAt    int64  `json:"used_at"`
+	ID                   string `json:"id"`
+	TokenHash            string `json:"-"`
+	Role                 string `json:"role"`
+	Note                 string `json:"note"`
+	CreatedBy            int64  `json:"created_by"`
+	CreatedByUsername    string `json:"created_by_username,omitempty"`
+	CreatedByDisplayName string `json:"created_by_display_name,omitempty"`
+	CreatedAt            int64  `json:"created_at"`
+	ExpiresAt            int64  `json:"expires_at"`
+	UsedAt               int64  `json:"used_at"`
+	UsedBy               *int64 `json:"used_by,omitempty"`
+	UsedByUsername       string `json:"used_by_username,omitempty"`
+	RevokedAt            int64  `json:"revoked_at"`
 }
 
-func (s *Store) CreateInvite(ctx context.Context, tokenHash, role, note string, createdBy, expiresAt int64) error {
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO invites (token_hash, role, note, created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)`,
-		tokenHash, role, note, createdBy, s.unix(), expiresAt)
-	return err
+func newInviteID() (string, error) {
+	b := make([]byte, 12)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func (s *Store) CreateInvite(ctx context.Context, tokenHash, role, note string, createdBy, expiresAt int64) (string, error) {
+	id, err := newInviteID()
+	if err != nil {
+		return "", err
+	}
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO invites (id, token_hash, role, note, created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		id, tokenHash, role, note, createdBy, s.unix(), expiresAt)
+	if err != nil {
+		return "", err
+	}
+	return id, nil
 }
 
 func (s *Store) InviteByHash(ctx context.Context, tokenHash string) (*Invite, error) {
 	inv := &Invite{TokenHash: tokenHash}
 	err := s.db.QueryRowContext(ctx,
-		`SELECT role, note, created_by, created_at, expires_at, used_at FROM invites WHERE token_hash = ?`, tokenHash).
-		Scan(&inv.Role, &inv.Note, &inv.CreatedBy, &inv.CreatedAt, &inv.ExpiresAt, &inv.UsedAt)
+		`SELECT id, role, note, created_by, created_at, expires_at, used_at, used_by, revoked_at FROM invites WHERE token_hash = ?`, tokenHash).
+		Scan(&inv.ID, &inv.Role, &inv.Note, &inv.CreatedBy, &inv.CreatedAt, &inv.ExpiresAt, &inv.UsedAt, &inv.UsedBy, &inv.RevokedAt)
 	if err != nil {
 		return nil, notFound(err)
+	}
+	return inv, nil
+}
+
+func (s *Store) InviteByID(ctx context.Context, id string) (*Invite, error) {
+	inv := &Invite{}
+	err := s.db.QueryRowContext(ctx,
+		`SELECT i.id, i.role, i.note, i.created_by, COALESCE(c.username, ''), COALESCE(c.display_name, ''), i.created_at, i.expires_at, i.used_at, i.used_by, COALESCE(u.username, ''), i.revoked_at
+		 FROM invites i
+		 LEFT JOIN users c ON c.id = i.created_by
+		 LEFT JOIN users u ON u.id = i.used_by
+		 WHERE i.id = ?`, id).
+		Scan(&inv.ID, &inv.Role, &inv.Note, &inv.CreatedBy, &inv.CreatedByUsername, &inv.CreatedByDisplayName, &inv.CreatedAt, &inv.ExpiresAt, &inv.UsedAt, &inv.UsedBy, &inv.UsedByUsername, &inv.RevokedAt)
+	if err != nil {
+		return nil, notFound(err)
+	}
+	return inv, nil
+}
+
+// ListInvites returns all invites (newest first) without token_hash.
+func (s *Store) ListInvites(ctx context.Context) ([]*Invite, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT i.id, i.role, i.note, i.created_by, COALESCE(c.username, ''), COALESCE(c.display_name, ''), i.created_at, i.expires_at, i.used_at, i.used_by, COALESCE(u.username, ''), i.revoked_at
+		 FROM invites i
+		 LEFT JOIN users c ON c.id = i.created_by
+		 LEFT JOIN users u ON u.id = i.used_by
+		 ORDER BY i.created_at DESC, i.rowid DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*Invite{}
+	for rows.Next() {
+		inv := &Invite{}
+		if err := rows.Scan(&inv.ID, &inv.Role, &inv.Note, &inv.CreatedBy, &inv.CreatedByUsername, &inv.CreatedByDisplayName, &inv.CreatedAt, &inv.ExpiresAt, &inv.UsedAt, &inv.UsedBy, &inv.UsedByUsername, &inv.RevokedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, inv)
+	}
+	return out, rows.Err()
+}
+
+// RevokeInvite atomically revokes an unused, unexpired, unrevoked invite.
+// Returns ErrNotFound if id does not exist, or ErrInviteNotActive if already
+// used, expired, or revoked.
+func (s *Store) RevokeInvite(ctx context.Context, id string) (*Invite, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	now := s.unix()
+	inv := &Invite{}
+	err = tx.QueryRowContext(ctx,
+		`SELECT id, role, note, created_by, created_at, expires_at, used_at, used_by, revoked_at FROM invites WHERE id = ?`, id).
+		Scan(&inv.ID, &inv.Role, &inv.Note, &inv.CreatedBy, &inv.CreatedAt, &inv.ExpiresAt, &inv.UsedAt, &inv.UsedBy, &inv.RevokedAt)
+	if err != nil {
+		return nil, notFound(err)
+	}
+	if inv.UsedAt != 0 || inv.RevokedAt != 0 || inv.ExpiresAt <= now {
+		return nil, ErrInviteNotActive
+	}
+	res, err := tx.ExecContext(ctx,
+		`UPDATE invites SET revoked_at = ? WHERE id = ? AND used_at = 0 AND revoked_at = 0 AND expires_at > ?`,
+		now, id, now)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, ErrInviteNotActive
+	}
+	inv.RevokedAt = now
+	if err := tx.Commit(); err != nil {
+		return nil, err
 	}
 	return inv, nil
 }
@@ -383,7 +482,7 @@ func (s *Store) RedeemInvite(ctx context.Context, tokenHash, username, displayNa
 	defer tx.Rollback()
 	now := s.unix()
 	var role string
-	err = tx.QueryRowContext(ctx, `SELECT role FROM invites WHERE token_hash = ? AND used_at = 0 AND expires_at > ?`, tokenHash, now).Scan(&role)
+	err = tx.QueryRowContext(ctx, `SELECT role FROM invites WHERE token_hash = ? AND used_at = 0 AND revoked_at = 0 AND expires_at > ?`, tokenHash, now).Scan(&role)
 	if err != nil {
 		return nil, notFound(err)
 	}

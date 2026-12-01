@@ -2352,8 +2352,9 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   hostRef.current = hostIdForReconnect
   // (A tab in the back opened again stays in the back: its new session shows up as a tab.)
   const { connect, cancel: cancelConnect, busyHost, dialogs } = useConnect((s) => activeRef.current && navigate('/t/' + s.id, true))
-  // Closed as the gateway stopped (internal/term: ReasonShutdown).
+  // Closed as the gateway stopped (internal/term: ReasonShutdown) or ended by an administrator (ReasonAdminEnded).
   const gatewayStopped = end?.state === 'closed' && end.reason === 'server shutting down'
+  const adminEnded = end?.state === 'closed' && end.reason === 'ended by administrator'
   // What this terminal was opened as, again (no choosing).
   const againChoice = (): OpenChoice | undefined => {
     const c = info ? choiceOf(info) : undefined
@@ -2533,7 +2534,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   }, [onInfo, id, statusClass, statusText, waiting.length, doneCount, workingCount, probing, autoIn, autoWaiting, connecting])
 
   const endText = status === 'revoked' ? t('watch.revoked') : status === 'gone' ? (watch ? t('watch.gone') : t('term.ended.gone')) :
-    end ? (end.state === 'exited' ? t('term.ended.exited', { code: end.code }) : end.state === 'lost' ? t('term.ended.lost') : gatewayStopped ? t('term.ended.restart') : t('term.ended.closed')) :
+    end ? (end.state === 'exited' ? t('term.ended.exited', { code: end.code }) : end.state === 'lost' ? t('term.ended.lost') : gatewayStopped ? t('term.ended.restart') : adminEnded ? t('term.ended.admin') : t('term.ended.closed')) :
     ended ? t('term.ended.closed') : ''
 
   const loadSessions = () => {

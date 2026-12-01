@@ -55,11 +55,8 @@ func placeholders(n int) string {
 	return strings.TrimSuffix(strings.Repeat("?, ", n), ", ")
 }
 
-func (s *Store) ListAudit(ctx context.Context, q AuditQuery) ([]*AuditEntry, error) {
-	if q.Limit <= 0 || q.Limit > 500 {
-		q.Limit = 100
-	}
-	sqlq := `SELECT id, ts, user_id, username, action, target, ip, detail FROM audit_log WHERE 1 = 1`
+func buildAuditWhere(q AuditQuery) (string, []any) {
+	sqlq := ` WHERE 1 = 1`
 	var args []any
 	if q.UserID != nil {
 		if q.SignInAs != "" {
@@ -97,7 +94,15 @@ func (s *Store) ListAudit(ctx context.Context, q AuditQuery) ([]*AuditEntry, err
 		sqlq += ` AND id < ?`
 		args = append(args, q.BeforeID)
 	}
-	sqlq += ` ORDER BY id DESC LIMIT ?`
+	return sqlq, args
+}
+
+func (s *Store) ListAudit(ctx context.Context, q AuditQuery) ([]*AuditEntry, error) {
+	if q.Limit <= 0 || q.Limit > 500 {
+		q.Limit = 100
+	}
+	where, args := buildAuditWhere(q)
+	sqlq := `SELECT id, ts, user_id, username, action, target, ip, detail FROM audit_log` + where + ` ORDER BY id DESC LIMIT ?`
 	args = append(args, q.Limit)
 	rows, err := s.db.QueryContext(ctx, sqlq, args...)
 	if err != nil {
@@ -118,4 +123,61 @@ func (s *Store) ListAudit(ctx context.Context, q AuditQuery) ([]*AuditEntry, err
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// AuditExceedsLimit reports whether more than limit rows match q.
+func (s *Store) AuditExceedsLimit(ctx context.Context, q AuditQuery, limit int) (bool, error) {
+	if limit <= 0 {
+		return false, nil
+	}
+	where, args := buildAuditWhere(q)
+	sqlq := `SELECT id FROM audit_log` + where + ` ORDER BY id DESC LIMIT 1 OFFSET ?`
+	args = append(args, limit)
+	var id int64
+	err := s.db.QueryRowContext(ctx, sqlq, args...).Scan(&id)
+	if err != nil {
+		if notFound(err) == ErrNotFound {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// StreamAudit visits up to limit matching audit entries (newest first).
+// Returns the number of entries visited and whether more than limit matched.
+func (s *Store) StreamAudit(ctx context.Context, q AuditQuery, limit int, fn func(*AuditEntry) error) (int, bool, error) {
+	if limit <= 0 {
+		return 0, false, nil
+	}
+	where, args := buildAuditWhere(q)
+	sqlq := `SELECT id, ts, user_id, username, action, target, ip, detail FROM audit_log` + where + ` ORDER BY id DESC LIMIT ?`
+	args = append(args, limit+1)
+	rows, err := s.db.QueryContext(ctx, sqlq, args...)
+	if err != nil {
+		return 0, false, err
+	}
+	defer rows.Close()
+	count := 0
+	truncated := false
+	for rows.Next() {
+		if count >= limit {
+			truncated = true
+			break
+		}
+		e := &AuditEntry{}
+		var detail string
+		if err := rows.Scan(&e.ID, &e.TS, &e.UserID, &e.Username, &e.Action, &e.Target, &e.IP, &detail); err != nil {
+			return count, truncated, err
+		}
+		if detail == "" {
+			detail = "{}"
+		}
+		e.Detail = json.RawMessage(detail)
+		if err := fn(e); err != nil {
+			return count, truncated, err
+		}
+		count++
+	}
+	return count, truncated, rows.Err()
 }

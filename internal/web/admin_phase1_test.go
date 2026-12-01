@@ -1,0 +1,573 @@
+package web
+
+import (
+	"bytes"
+	"context"
+	"encoding/csv"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"os/exec"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/ihainan/corral/internal/auth"
+	"github.com/ihainan/corral/internal/term"
+)
+
+func (c *client) doRaw(method, path string, body any) *http.Response {
+	c.h.t.Helper()
+	var rd io.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		rd = bytes.NewReader(b)
+	}
+	req, _ := http.NewRequest(method, c.h.ts.URL+path, rd)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Origin", c.h.cfg.Origin())
+	if c.cookie != "" {
+		req.AddCookie(&http.Cookie{Name: c.h.srv.cookieName(), Value: c.cookie})
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		c.h.t.Fatal(err)
+	}
+	return res
+}
+
+func (c *client) dialWS(t *testing.T, path string) *websocket.Conn {
+	t.Helper()
+	wsURL := "ws" + strings.TrimPrefix(c.h.ts.URL, "http") + path
+	hdr := http.Header{
+		"Origin": {c.h.cfg.Origin()},
+		"Cookie": {c.h.srv.cookieName() + "=" + c.cookie},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: hdr})
+	if err != nil {
+		t.Fatalf("dial %s: %v", path, err)
+	}
+	t.Cleanup(func() { _ = conn.Close(websocket.StatusNormalClosure, "") })
+	return conn
+}
+
+func readUntilState(t *testing.T, conn *websocket.Conn, timeout time.Duration) map[string]any {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	for {
+		typ, data, err := conn.Read(ctx)
+		if err != nil {
+			t.Fatalf("waiting for state frame: %v", err)
+		}
+		if typ != websocket.MessageText {
+			continue
+		}
+		var m map[string]any
+		if json.Unmarshal(data, &m) == nil && m["t"] == "state" {
+			return m
+		}
+	}
+}
+
+func TestAdminPhase1AccessControl(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	bob := h.member(admin, "bob")
+	anon := &client{h: h}
+
+	endpoints := []struct{ method, path string }{
+		{"GET", "/api/admin/sessions"},
+		{"POST", "/api/admin/sessions/fake-id/end"},
+		{"GET", "/api/admin/invites"},
+		{"POST", "/api/admin/invites/fake-id/revoke"},
+		{"POST", "/api/admin/users/1/logout"},
+		{"GET", "/api/admin/audit/export"},
+	}
+	for _, ep := range endpoints {
+		mustStatus(t, anon.do(ep.method, ep.path, nil), http.StatusUnauthorized, "anon "+ep.method+" "+ep.path)
+		mustStatus(t, bob.do(ep.method, ep.path, nil), http.StatusForbidden, "member "+ep.method+" "+ep.path)
+	}
+}
+
+func TestAdminOnlineSessionsMetadataAndEnd(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	bob := h.member(admin, "bob")
+	srv := h.sshServer(t.TempDir())
+
+	r := bob.do("POST", "/api/hosts", map[string]any{
+		"name": "bob-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass",
+		"persistence": "none",
+	})
+	mustStatus(t, r, 201, "create host")
+	hostID := r.json()["id"].(float64)
+
+	r = bob.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "shell"}})
+	mustStatus(t, r, 201, "open bob session")
+	sid := r.json()["id"].(string)
+
+	// Upload a screen preview to make sure admin session list never leaks it.
+	mustStatus(t, bob.do("PUT", "/api/sessions/"+sid+"/preview", map[string]any{
+		"cols": 80, "lines": []string{"SECRET_TERMINAL_OUTPUT_LINE"},
+	}), 204, "put preview")
+
+	// Admin must NOT be able to view or attach to bob's terminal content.
+	mustStatus(t, admin.do("GET", "/api/sessions/"+sid+"/preview", nil), 404, "admin cannot read preview")
+	mustStatus(t, admin.do("GET", "/api/sessions/"+sid+"/ws", nil), 404, "admin cannot open ws")
+
+	// List online sessions: strictly metadata only, zero terminal content fields.
+	r = admin.do("GET", "/api/admin/sessions", nil)
+	mustStatus(t, r, 200, "admin list sessions")
+	if strings.Contains(string(r.Body), "SECRET_TERMINAL_OUTPUT_LINE") {
+		t.Fatalf("admin sessions leaked terminal content: %s", r.Body)
+	}
+	var list []map[string]any
+	if err := json.Unmarshal(r.Body, &list); err != nil {
+		t.Fatalf("decode sessions: %v", err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("expected 1 online session, got %d: %s", len(list), r.Body)
+	}
+	allowed := map[string]bool{
+		"id": true, "user_id": true, "username": true, "user_display_name": true,
+		"user_avatar_at": true, "host_name": true, "persistence": true,
+		"created_at": true, "last_activity_at": true,
+	}
+	for k := range list[0] {
+		if !allowed[k] {
+			t.Errorf("unexpected field %q in admin session metadata (must not leak terminal content): %s", k, r.Body)
+		}
+	}
+	if list[0]["username"] != "bob" || list[0]["host_name"] != "bob-box" || list[0]["persistence"] != "none" {
+		t.Fatalf("unexpected session metadata: %v", list[0])
+	}
+	if list[0]["created_at"].(float64) <= 0 || list[0]["last_activity_at"].(float64) <= 0 {
+		t.Fatalf("missing timestamps in session metadata: %v", list[0])
+	}
+
+	// Connect bob's terminal WebSocket, then have admin end bob's session.
+	conn := bob.dialWS(t, "/api/sessions/"+sid+"/ws")
+	// Wait for initial live marker before ending.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	for {
+		typ, data, err := conn.Read(ctx)
+		if err != nil {
+			cancel()
+			t.Fatalf("waiting for live: %v", err)
+		}
+		if typ == websocket.MessageText && strings.Contains(string(data), `"t":"live"`) {
+			break
+		}
+	}
+	cancel()
+
+	mustStatus(t, admin.do("POST", "/api/admin/sessions/"+sid+"/end", nil), 200, "admin end session")
+
+	state := readUntilState(t, conn, 5*time.Second)
+	if state["state"] != term.StateClosed || state["reason"] != term.ReasonAdminEnded {
+		t.Fatalf("expected closed with %q, got %v", term.ReasonAdminEnded, state)
+	}
+
+	// Returning tab also sees ReasonAdminEnded.
+	conn2 := bob.dialWS(t, "/api/sessions/"+sid+"/ws")
+	state2 := readUntilState(t, conn2, 5*time.Second)
+	if state2["state"] != term.StateClosed || state2["reason"] != term.ReasonAdminEnded {
+		t.Fatalf("returning tab expected %q, got %v", term.ReasonAdminEnded, state2)
+	}
+
+	// No longer listed as online, and ending again returns 404.
+	r = admin.do("GET", "/api/admin/sessions", nil)
+	mustStatus(t, r, 200, "list sessions after end")
+	if strings.TrimSpace(string(r.Body)) != "[]" {
+		t.Fatalf("expected empty online sessions after end, got %s", r.Body)
+	}
+	mustStatus(t, admin.do("POST", "/api/admin/sessions/"+sid+"/end", nil), 404, "end already-ended session")
+
+	// Audit log records session.admin_end.
+	r = admin.do("GET", "/api/admin/audit", nil)
+	mustStatus(t, r, 200, "audit")
+	if !strings.Contains(string(r.Body), `"session.admin_end"`) || !strings.Contains(string(r.Body), `"bob"`) {
+		t.Fatalf("audit missing session.admin_end: %s", r.Body)
+	}
+}
+
+func TestAdminEndTmuxAndHerdrSessions(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	h := newHarness(t)
+	admin := h.admin()
+	bob := h.member(admin, "bob")
+	fx := fakeMuxEndHost(t, h, bob)
+
+	// Bob opens tmux "work" and herdr "lab".
+	r := bob.do("POST", "/api/sessions", map[string]any{
+		"host_id": fx.hostID,
+		"open":    map[string]any{"kind": "tmux", "name": "work"},
+	})
+	mustStatus(t, r, 201, "bob open tmux")
+	tmuxSID := r.json()["id"].(string)
+
+	r = bob.do("POST", "/api/sessions", map[string]any{
+		"host_id": fx.hostID,
+		"open":    map[string]any{"kind": "herdr", "name": "lab"},
+	})
+	mustStatus(t, r, 201, "bob open herdr")
+	herdrSID := r.json()["id"].(string)
+
+	tmuxConn := bob.dialWS(t, "/api/sessions/"+tmuxSID+"/ws")
+	herdrConn := bob.dialWS(t, "/api/sessions/"+herdrSID+"/ws")
+
+	mustStatus(t, admin.do("POST", "/api/admin/sessions/"+tmuxSID+"/end", nil), 200, "admin end tmux")
+	waitForLogContains(t, fx.logFile, "tmux kill-session -t $7")
+	st1 := readUntilState(t, tmuxConn, 5*time.Second)
+	if st1["reason"] != term.ReasonAdminEnded {
+		t.Fatalf("tmux ws reason = %v, want %q", st1, term.ReasonAdminEnded)
+	}
+
+	mustStatus(t, admin.do("POST", "/api/admin/sessions/"+herdrSID+"/end", nil), 200, "admin end herdr")
+	waitForLogContains(t, fx.logFile, "herdr session=lab server stop")
+	st2 := readUntilState(t, herdrConn, 5*time.Second)
+	if st2["reason"] != term.ReasonAdminEnded {
+		t.Fatalf("herdr ws reason = %v, want %q", st2, term.ReasonAdminEnded)
+	}
+}
+
+func TestAdminInvitesListAndRevoke(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+
+	// 1. Create an invite and redeem it ("used").
+	r := admin.do("POST", "/api/admin/invites", map[string]any{"role": "member", "note": "used-one", "ttl_hours": 24})
+	mustStatus(t, r, 200, "create used invite")
+	usedID := r.json()["id"].(string)
+	usedURL := r.json()["url"].(string)
+	usedTok := usedURL[strings.LastIndex(usedURL, "/")+1:]
+	usedClient := &client{h: h}
+	mustStatus(t, usedClient.do("POST", "/api/invites/"+usedTok+"/redeem", map[string]string{
+		"username": "carol", "password": "carol-password-1",
+	}), 200, "redeem invite")
+
+	// 2. Create an invite that will expire ("expired") by inserting directly with past expiry.
+	expTok, expHash, err := auth.NewToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminID := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+	expID, err := h.store.CreateInvite(context.Background(), expHash, "member", "expired-one", adminID, time.Now().Add(-time.Hour).Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Create an active invite ("unused") and then revoke it ("revoked").
+	r = admin.do("POST", "/api/admin/invites", map[string]any{"role": "admin", "note": "revoke-me", "ttl_hours": 72})
+	mustStatus(t, r, 200, "create active invite")
+	activeID := r.json()["id"].(string)
+	activeURL := r.json()["url"].(string)
+	activeTok := activeURL[strings.LastIndex(activeURL, "/")+1:]
+
+	// List invites: tokens and hashes must NEVER appear.
+	r = admin.do("GET", "/api/admin/invites", nil)
+	mustStatus(t, r, 200, "list invites")
+	body := string(r.Body)
+	for _, secret := range []string{usedTok, auth.HashToken(usedTok), expTok, expHash, activeTok, auth.HashToken(activeTok)} {
+		if strings.Contains(body, secret) {
+			t.Fatalf("invite list leaked token/hash %q: %s", secret, body)
+		}
+	}
+	var listed []map[string]any
+	if err := json.Unmarshal(r.Body, &listed); err != nil {
+		t.Fatalf("decode invites: %v", err)
+	}
+	byID := map[string]map[string]any{}
+	for _, item := range listed {
+		byID[item["id"].(string)] = item
+	}
+	if byID[usedID]["status"] != "used" || byID[expID]["status"] != "expired" || byID[activeID]["status"] != "unused" {
+		t.Fatalf("unexpected statuses: used=%v exp=%v active=%v", byID[usedID]["status"], byID[expID]["status"], byID[activeID]["status"])
+	}
+
+	// Cannot revoke used, expired, or missing invites.
+	mustStatus(t, admin.do("POST", "/api/admin/invites/"+usedID+"/revoke", nil), 409, "revoke used")
+	mustStatus(t, admin.do("POST", "/api/admin/invites/"+expID+"/revoke", nil), 409, "revoke expired")
+	mustStatus(t, admin.do("POST", "/api/admin/invites/nonexistent/revoke", nil), 404, "revoke missing")
+
+	// Before revoke, active invite info works.
+	anon := &client{h: h}
+	mustStatus(t, anon.do("GET", "/api/invites/"+activeTok, nil), 200, "active invite info")
+
+	// Revoke active invite.
+	mustStatus(t, admin.do("POST", "/api/admin/invites/"+activeID+"/revoke", nil), 200, "revoke active")
+	// Revoking again returns 409.
+	mustStatus(t, admin.do("POST", "/api/admin/invites/"+activeID+"/revoke", nil), 409, "revoke twice")
+
+	// After revoke, info and redeem both fail with bad_invite.
+	r = anon.do("GET", "/api/invites/"+activeTok, nil)
+	if r.Status != 404 || r.code() != "bad_invite" {
+		t.Fatalf("revoked invite info: %d %s", r.Status, r.Body)
+	}
+	r = anon.do("POST", "/api/invites/"+activeTok+"/redeem", map[string]string{
+		"username": "lateuser", "password": "late-password-1",
+	})
+	if r.Status != 404 || r.code() != "bad_invite" {
+		t.Fatalf("revoked invite redeem: %d %s", r.Status, r.Body)
+	}
+
+	// Status in list is now "revoked".
+	r = admin.do("GET", "/api/admin/invites", nil)
+	mustStatus(t, r, 200, "list after revoke")
+	listed = nil
+	_ = json.Unmarshal(r.Body, &listed)
+	for _, item := range listed {
+		if item["id"] == activeID && item["status"] != "revoked" {
+			t.Fatalf("expected revoked status, got %v", item["status"])
+		}
+	}
+
+	// Audit log contains invite.revoke.
+	r = admin.do("GET", "/api/admin/audit", nil)
+	mustStatus(t, r, 200, "audit")
+	if !strings.Contains(string(r.Body), `"invite.revoke"`) {
+		t.Fatalf("audit missing invite.revoke: %s", r.Body)
+	}
+}
+
+func TestAdminLogoutAllDevicesKeepsSessionsAlive(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	bob1 := h.member(admin, "bob")
+	bobID := int64(bob1.do("GET", "/api/me", nil).json()["id"].(float64))
+
+	// Bob signs in on a second device.
+	bob2 := &client{h: h}
+	mustStatus(t, bob2.do("POST", "/api/login", map[string]string{"username": "bob", "password": "bob-password-1"}), 200, "bob2 login")
+
+	// Bob opens a terminal session and connects a WebSocket.
+	srv := h.sshServer(t.TempDir())
+	r := bob1.do("POST", "/api/hosts", map[string]any{
+		"name": "bob-dev", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass",
+		"persistence": "none",
+	})
+	mustStatus(t, r, 201, "bob host")
+	hostID := r.json()["id"].(float64)
+	r = bob1.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "shell"}})
+	mustStatus(t, r, 201, "bob session")
+	sid := r.json()["id"].(string)
+
+	wsConn := bob1.dialWS(t, "/api/sessions/"+sid+"/ws")
+	// Wait for hello/live so the socket is tracked.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	for {
+		typ, data, err := wsConn.Read(ctx)
+		if err != nil {
+			cancel()
+			t.Fatalf("ws read before logout: %v", err)
+		}
+		if typ == websocket.MessageText && strings.Contains(string(data), `"t":"live"`) {
+			break
+		}
+	}
+	cancel()
+
+	// Admin signs bob out of all devices.
+	r = admin.do("POST", "/api/admin/users/"+strconv.FormatInt(bobID, 10)+"/logout", nil)
+	mustStatus(t, r, 200, "admin logout bob")
+	if r.json()["revoked"].(float64) < 2 {
+		t.Fatalf("expected >= 2 logins revoked, got %s", r.Body)
+	}
+
+	// Both old cookies immediately fail with 401.
+	mustStatus(t, bob1.do("GET", "/api/me", nil), 401, "bob1 invalidated")
+	mustStatus(t, bob2.do("GET", "/api/me", nil), 401, "bob2 invalidated")
+
+	// Existing WS closes (detached), NOT session-ended.
+	// Drain any already-buffered frames (such as size/output) until close.
+	rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
+	var wsErr error
+	for {
+		typ, data, err := wsConn.Read(rctx)
+		if err != nil {
+			wsErr = err
+			break
+		}
+		if typ == websocket.MessageText && strings.Contains(string(data), `"t":"state"`) {
+			rcancel()
+			t.Fatalf("unexpected session-end state frame on logout-all: %s", data)
+		}
+	}
+	rcancel()
+	if wsErr == nil || errors.Is(wsErr, context.DeadlineExceeded) {
+		t.Fatalf("expected bob1 websocket to close after logout-all, err=%v", wsErr)
+	}
+
+	// Account is NOT disabled, and running session is STILL running!
+	sess, err := h.terms.Get(bobID, sid)
+	if err != nil || sess.State() != term.StateRunning {
+		t.Fatalf("expected bob's session to stay running after logout-all, err=%v state=%v", err, sess)
+	}
+
+	// Bob signs back in and reattaches to the exact same running session.
+	bob3 := &client{h: h}
+	mustStatus(t, bob3.do("POST", "/api/login", map[string]string{"username": "bob", "password": "bob-password-1"}), 200, "bob re-login")
+	r = bob3.do("GET", "/api/sessions", nil)
+	mustStatus(t, r, 200, "bob list sessions")
+	if !strings.Contains(string(r.Body), sid) {
+		t.Fatalf("bob cannot see running session %s after re-login: %s", sid, r.Body)
+	}
+
+	// Audit log contains user.logout_all.
+	r = admin.do("GET", "/api/admin/audit", nil)
+	mustStatus(t, r, 200, "audit")
+	if !strings.Contains(string(r.Body), `"user.logout_all"`) {
+		t.Fatalf("audit missing user.logout_all: %s", r.Body)
+	}
+
+	// Admin executes logout-all on self: current cookie is invalidated too,
+	// while admin's own session stays running and admin can sign back in.
+	adminID := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+	res := admin.doRaw("POST", "/api/admin/users/"+strconv.FormatInt(adminID, 10)+"/logout", nil)
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("admin self logout: %d", res.StatusCode)
+	}
+	mustStatus(t, admin.do("GET", "/api/me", nil), 401, "admin old cookie invalidated after self logout")
+}
+
+func TestAdminAuditTimeFilterAndCSVExport(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	ctx := context.Background()
+
+	// Seed audit rows at controlled timestamps plus formula-injection payloads.
+	t1 := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
+	t3 := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
+
+	h.store.SetClock(func() time.Time { return t1 })
+	_ = h.store.Audit(ctx, nil, "=evil_user", "login.failed", "=CMD|' /C calc'!A0", "1.2.3.4", map[string]any{"as": "test"})
+
+	h.store.SetClock(func() time.Time { return t2 })
+	for i := 0; i < 110; i++ {
+		target := "host-" + strconv.Itoa(i)
+		switch i {
+		case 0:
+			target = "+1+1"
+		case 1:
+			target = "-2+3"
+		case 2:
+			target = "@SUM(A1:A2)"
+		case 3:
+			target = " =leading_space"
+		case 4:
+			target = "\t=tab_prefix"
+		}
+		_ = h.store.Audit(ctx, nil, "alice", "host.test", target, "10.0.0.1", map[string]any{"i": i})
+	}
+
+	h.store.SetClock(func() time.Time { return t3 })
+	_ = h.store.Audit(ctx, nil, "bob", "session.open", "prod-box", "10.0.0.2", nil)
+	h.store.SetClock(nil)
+
+	// 1. Time range filter on JSON list: only t2 rows (100 per page).
+	from := strconv.FormatInt(t2.Add(-time.Hour).Unix(), 10)
+	to := strconv.FormatInt(t2.Add(time.Hour).Unix(), 10)
+	r := admin.do("GET", "/api/admin/audit?from="+from+"&to="+to, nil)
+	mustStatus(t, r, 200, "audit list time range")
+	var page []map[string]any
+	if err := json.Unmarshal(r.Body, &page); err != nil {
+		t.Fatalf("decode audit: %v", err)
+	}
+	if len(page) != 100 {
+		t.Fatalf("expected 100 rows on page 1, got %d", len(page))
+	}
+
+	// 2. CSV export returns ALL 110 matching rows (not capped at 100-row page),
+	// with UTF-8 BOM, dated filename, and formula injection escaping.
+	res := admin.doRaw("GET", "/api/admin/audit/export?from="+from+"&to="+to, nil)
+	raw, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("export status %d: %s", res.StatusCode, raw)
+	}
+	if !strings.HasPrefix(res.Header.Get("Content-Type"), "text/csv") {
+		t.Fatalf("unexpected content-type: %s", res.Header.Get("Content-Type"))
+	}
+	cd := res.Header.Get("Content-Disposition")
+	if !strings.Contains(cd, "corral-audit-") || !strings.Contains(cd, ".csv") {
+		t.Fatalf("unexpected content-disposition: %s", cd)
+	}
+	if res.Header.Get("X-Corral-Audit-Truncated") != "false" {
+		t.Fatalf("expected X-Corral-Audit-Truncated=false, got %q", res.Header.Get("X-Corral-Audit-Truncated"))
+	}
+	if !bytes.HasPrefix(raw, []byte{0xEF, 0xBB, 0xBF}) {
+		t.Fatal("expected UTF-8 BOM at start of CSV")
+	}
+	rows, err := csv.NewReader(bytes.NewReader(raw[3:])).ReadAll()
+	if err != nil {
+		t.Fatalf("parse csv: %v", err)
+	}
+	if len(rows) != 111 { // 1 header + 110 data rows
+		t.Fatalf("expected 111 csv rows (header + 110), got %d", len(rows))
+	}
+	seen := map[string]bool{}
+	for _, row := range rows[1:] {
+		seen[row[5]] = true // target column
+	}
+	for _, want := range []string{"'+1+1", "'-2+3", "'@SUM(A1:A2)", "' =leading_space", "'\t=tab_prefix"} {
+		if !seen[want] {
+			t.Errorf("CSV missing formula-escaped target %q", want)
+		}
+	}
+
+	// Also verify '=' in username and target is escaped on full export.
+	resEq := admin.doRaw("GET", "/api/admin/audit/export?from="+strconv.FormatInt(t1.Add(-time.Minute).Unix(), 10)+"&to="+strconv.FormatInt(t1.Add(time.Minute).Unix(), 10), nil)
+	rawEq, _ := io.ReadAll(resEq.Body)
+	resEq.Body.Close()
+	rowsEq, err := csv.NewReader(bytes.NewReader(rawEq[3:])).ReadAll()
+	if err != nil || len(rowsEq) != 2 {
+		t.Fatalf("parse t1 csv: err=%v rows=%v", err, rowsEq)
+	}
+	if rowsEq[1][3] != "'=evil_user" || rowsEq[1][5] != "'=CMD|' /C calc'!A0" {
+		t.Fatalf("expected '=' cells escaped, got user=%q target=%q", rowsEq[1][3], rowsEq[1][5])
+	}
+
+	// 3. Export row limit truncation check.
+	prevMax := auditExportMaxRows
+	auditExportMaxRows = 5
+	t.Cleanup(func() { auditExportMaxRows = prevMax })
+
+	resLim := admin.doRaw("GET", "/api/admin/audit/export?from="+from+"&to="+to, nil)
+	rawLim, _ := io.ReadAll(resLim.Body)
+	resLim.Body.Close()
+	if resLim.StatusCode != 200 {
+		t.Fatalf("limited export status: %d", resLim.StatusCode)
+	}
+	if resLim.Header.Get("X-Corral-Audit-Truncated") != "true" || resLim.Header.Get("X-Corral-Audit-Limit") != "5" {
+		t.Fatalf("unexpected truncation headers: truncated=%q limit=%q", resLim.Header.Get("X-Corral-Audit-Truncated"), resLim.Header.Get("X-Corral-Audit-Limit"))
+	}
+	rowsLim, err := csv.NewReader(bytes.NewReader(rawLim[3:])).ReadAll()
+	if err != nil {
+		t.Fatalf("parse limited csv: %v", err)
+	}
+	if len(rowsLim) != 6 { // 1 header + 5 rows
+		t.Fatalf("expected 6 rows (header + 5), got %d", len(rowsLim))
+	}
+
+	// 4. Audit log records admin.audit_export.
+	r = admin.do("GET", "/api/admin/audit", nil)
+	mustStatus(t, r, 200, "audit list")
+	if !strings.Contains(string(r.Body), `"admin.audit_export"`) {
+		t.Fatalf("audit missing admin.audit_export: %s", r.Body)
+	}
+}

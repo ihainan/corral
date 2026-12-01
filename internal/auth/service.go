@@ -19,7 +19,7 @@ var (
 	ErrRateLimited   = errors.New("too many attempts from this address")
 	ErrSetupDone     = errors.New("setup already completed")
 	ErrBadSetupToken = errors.New("invalid setup token")
-	ErrBadInvite     = errors.New("invite is invalid, used or expired")
+	ErrBadInvite     = errors.New("invite is invalid, used, revoked or expired")
 	ErrBadUsername   = errors.New("username must be 2–32 characters: letters, digits, dot, dash or underscore")
 	ErrUnauthorized  = errors.New("not signed in")
 	ErrSamePassword  = errors.New("choose a password other than the one you were given")
@@ -462,6 +462,13 @@ func (s *Service) ResetPassword(ctx context.Context, userID int64, next string, 
 	return nil
 }
 
+// LogoutAll revokes all login sessions of a user without disabling their
+// account or closing their running terminal sessions. Returns how many
+// login sessions were removed.
+func (s *Service) LogoutAll(ctx context.Context, userID int64) (int64, error) {
+	return s.store.DeleteAllUserLoginsTx(context.WithoutCancel(ctx), userID)
+}
+
 // EndAccess signs a user out everywhere and closes everything they had open.
 // It keeps going if the caller's request is cancelled: half-revoked access is
 // worse than a slow response.
@@ -508,25 +515,27 @@ func (s *Service) CreateUser(ctx context.Context, username, displayName, passwor
 	return s.store.CreateUserWith(ctx, username, displayName, hash, role, mustChange)
 }
 
-// CreateInvite returns the raw invite token; only its hash is stored.
-func (s *Service) CreateInvite(ctx context.Context, by *store.User, role, note string, ttl time.Duration) (string, int64, error) {
+// CreateInvite returns the invite's opaque id, raw invite token (shown once),
+// and expiry timestamp; only the token hash is stored.
+func (s *Service) CreateInvite(ctx context.Context, by *store.User, role, note string, ttl time.Duration) (string, string, int64, error) {
 	if role != store.RoleAdmin && role != store.RoleMember {
-		return "", 0, errors.New("invalid role")
+		return "", "", 0, errors.New("invalid role")
 	}
 	tok, hash, err := NewToken()
 	if err != nil {
-		return "", 0, err
+		return "", "", 0, err
 	}
 	exp := s.now().Add(ttl).Unix()
-	if err := s.store.CreateInvite(ctx, hash, role, note, by.ID, exp); err != nil {
-		return "", 0, err
+	id, err := s.store.CreateInvite(ctx, hash, role, note, by.ID, exp)
+	if err != nil {
+		return "", "", 0, err
 	}
-	return tok, exp, nil
+	return id, tok, exp, nil
 }
 
 func (s *Service) InviteInfo(ctx context.Context, token string) (*store.Invite, error) {
 	inv, err := s.store.InviteByHash(ctx, HashToken(token))
-	if err != nil || inv.UsedAt != 0 || inv.ExpiresAt <= s.now().Unix() {
+	if err != nil || inv.UsedAt != 0 || inv.RevokedAt != 0 || inv.ExpiresAt <= s.now().Unix() {
 		return nil, ErrBadInvite
 	}
 	return inv, nil
