@@ -278,6 +278,8 @@ func inferLogCap(p string) string {
 		return proto.ReadAgentLogsAgy
 	case strings.Contains(p, "/sessions/") && strings.Contains(filepath.Base(p), "rollout-"):
 		return proto.ReadAgentLogsCodex
+	case piSessionFileRe.MatchString(filepath.Base(p)):
+		return proto.ReadAgentLogsPi
 	default:
 		return proto.ReadAgentLogsClaude
 	}
@@ -292,6 +294,7 @@ func (v *PathValidator) allowedRootsLocked() []allowedRoot {
 			allowedRoot{dir: filepath.Join(v.home, ".gemini", "antigravity-cli", "brain"), cap: proto.ReadAgentLogsAgy},
 			allowedRoot{dir: filepath.Join(v.home, ".local", "share", "opencode"), cap: proto.ReadAgentLogsOpenCode},
 			allowedRoot{dir: filepath.Join(v.home, ".local", "share", "devin", "cli"), cap: proto.ReadAgentLogsDevin},
+			allowedRoot{dir: filepath.Join(v.home, ".pi", "agent", "sessions"), cap: proto.ReadAgentLogsPi},
 		)
 	}
 	if v.selfClaudeDir != "" {

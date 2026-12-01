@@ -224,7 +224,7 @@ func sanitizePeerLabel(s string, maxRunes int) string {
 }
 
 var (
-	peerLaunchCmdRe = regexp.MustCompile(`^(?:claude|codex|opencode|gemini|agy|devin)(?:\s+-\S+(?:\s+[^-\s]\S*)?)*$`)
+	peerLaunchCmdRe = regexp.MustCompile(`^(?:claude|codex|opencode|gemini|agy|devin|pi)(?:\s+-\S+(?:\s+[^-\s]\S*)?)*$`)
 	peerHomeDirRe   = regexp.MustCompile(`^(?:/home/[^/]+|/Users/[^/]+|/root)$`)
 )
 
@@ -278,6 +278,8 @@ func normalizePeerProgram(agent string) string {
 		return "agy"
 	case strings.HasPrefix(a, "devin"):
 		return "devin"
+	case a == "pi" || strings.HasPrefix(a, "pi-") || strings.HasPrefix(a, "pi_"):
+		return "pi"
 	default:
 		return a
 	}

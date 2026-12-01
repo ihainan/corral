@@ -105,7 +105,7 @@ assert.match(i18nSrc, /'agents\.notFoundSend':\s*'找不到这个会话对应的
 assert.match(i18nSrc, /'agents\.notFoundSend':\s*'Could not find the Claude Code process for this session\. Type in the terminal for now\.'/)
 
 const convoViewSrc = readFileSync(fileURLToPath(new URL('../src/terminal/Conversation.tsx', import.meta.url)), 'utf8')
-assert.match(convoViewSrc, /convoNoneCopy\(convo\.reason,\s*agent\)/)
+assert.match(convoViewSrc, /convoNoneCopy\(convo\.reason,\s*agent(?:,\s*convo\.bind\?\.agent)?\)/)
 
 const agentsChatSrc = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx', import.meta.url)), 'utf8')
 assert.match(agentsChatSrc, /composerUnboundCopyKey\(convo\.status,\s*convo\.reason,\s*agent\)/)

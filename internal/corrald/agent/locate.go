@@ -242,7 +242,7 @@ func (l *Locator) LocateWith(ctx context.Context, mode, tmuxName, tmuxPane, time
 		return true
 	}
 
-	var codexes, opencodes, agys, devins []string
+	var codexes, opencodes, agys, devins, pis []string
 
 	if strings.HasPrefix(only, "tree:") {
 		// Fast path: single herdr pane subtree verification.
@@ -331,6 +331,12 @@ func (l *Locator) LocateWith(ctx context.Context, mode, tmuxName, tmuxPane, time
 				agys = append(agys, pid)
 			case comm == "devin":
 				devins = append(devins, pid)
+			case comm == "pi":
+				if only != "opencode" {
+					if exe, err := l.rd.readLink(proto.ReadProc, filepath.Join(pidDir, "exe")); err == nil && isPiExePath(exe) {
+						pis = append(pis, pid)
+					}
+				}
 			case comm == "claude":
 				if only != "opencode" {
 					claudes = append(claudes, pid)
@@ -369,6 +375,7 @@ func (l *Locator) LocateWith(ctx context.Context, mode, tmuxName, tmuxPane, time
 			codexes = nil
 			agys = nil
 			devins = nil
+			pis = nil
 		}
 	}
 
@@ -557,6 +564,58 @@ func (l *Locator) LocateWith(ctx context.Context, mode, tmuxName, tmuxPane, time
 		emitRec(pid, st.start, st.fg, st.start, sid, logPath, "devin", "")
 	}
 
+	// 9. pi coding agent processes.
+	if len(pis) > 0 {
+		type piProcRow struct {
+			pid     string
+			st      procStat
+			cwd     string
+			sessDir string
+			flat    bool
+			bucket  string
+		}
+		rows := make([]piProcRow, 0, len(pis))
+		bucketCnt := map[string]int{}
+		for _, pid := range pis {
+			st, ok := l.readProcStat(pid)
+			if !ok {
+				continue
+			}
+			pidDir := filepath.Join(l.procRoot, pid)
+			cwd := l.linkOf(filepath.Join(pidDir, "cwd"), 1024)
+			if strings.ContainsRune(cwd, '\x1f') {
+				cwd = ""
+			}
+			normCwd := piTrimTrailingSlash(cwd)
+			sessDir, flat := l.piResolveDir(pidDir, normCwd)
+			bucket := ""
+			if sessDir != "" {
+				if flat {
+					bucket = sessDir + "|" + normCwd
+				} else {
+					bucket = sessDir
+				}
+				bucketCnt[bucket]++
+			}
+			rows = append(rows, piProcRow{pid: pid, st: st, cwd: normCwd, sessDir: sessDir, flat: flat, bucket: bucket})
+		}
+		for _, r := range rows {
+			if r.bucket != "" && bucketCnt[r.bucket] > 1 {
+				emitRec(r.pid, r.st.start, r.st.fg, r.st.start, zeroSessionID, "", "pi", "ambiguous")
+				continue
+			}
+			bestPath, bestSID, bestMs := "", "", ""
+			if r.sessDir != "" {
+				bestPath, bestSID, bestMs = l.piNewestFile(r.sessDir, r.flat, r.cwd)
+			}
+			if bestPath != "" && bestSID != "" {
+				emitRec(r.pid, r.st.start, r.st.fg, r.st.start, bestSID, bestPath, "pi", "mtime:"+bestMs)
+			} else {
+				emitRec(r.pid, r.st.start, r.st.fg, r.st.start, zeroSessionID, "", "pi", "")
+			}
+		}
+	}
+
 	if l.onDiscovered != nil || l.onHerdrSockets != nil {
 		if scope, ok := locateScopeForOnly(only); ok {
 			if l.onDiscovered != nil {
@@ -740,7 +799,7 @@ func (l *Locator) locateTree(
 						fastInc = true
 					}
 				}
-			case "codex", "opencode", "devin":
+			case "codex", "opencode", "devin", "pi":
 				fastInc = true
 			}
 			if fastInc {

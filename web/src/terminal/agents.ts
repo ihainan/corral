@@ -73,8 +73,9 @@ export const isCodex = (name?: string) => !!name && /codex/i.test(name)
 export const isOpenCode = (name?: string) => !!name && /opencode/i.test(name)
 export const isAgy = (name?: string) => !!name && /^(?:agy|antigravity)/i.test(name)
 export const isDevin = (name?: string) => !!name && /^devin/i.test(name)
-// (Whose conversation is read: Claude Code's, Codex's and Antigravity's logs, OpenCode's and Devin's databases.)
-export const readsLog = (name?: string) => isClaude(name) || isCodex(name) || isOpenCode(name) || isAgy(name) || isDevin(name)
+export const isPi = (name?: string) => !!name && /^pi(?:[-_]|$)/i.test(name.trim())
+// (Whose conversation is read: Claude Code's, Codex's, Antigravity's, and pi's logs, OpenCode's and Devin's databases.)
+export const readsLog = (name?: string) => isClaude(name) || isCodex(name) || isOpenCode(name) || isAgy(name) || isDevin(name) || isPi(name)
 
 // A pane's title without the mark Claude Code puts before it (its spinner's
 // frames, ◐ and the like while it works, ✳ when idle).
@@ -86,7 +87,7 @@ export const paneTitle = (s: string) => s.replace(/^[\s·✢✳✶✻✽*⠀-⣿
 // folder (a row says that already, or need not); else the pane's title.
 // (Nor where it is only the command the agent was started by — "claude
 // --enable-auto-mode" — as its pane shows it till the agent names it: 11-15.)
-const LAUNCH = /^(?:claude|codex|opencode|gemini|agy|devin)(?:\s+-\S+(?:\s+[^-\s]\S*)?)*$/
+const LAUNCH = /^(?:claude|codex|opencode|gemini|agy|devin|pi)(?:\s+-\S+(?:\s+[^-\s]\S*)?)*$/
 export const paneName = (a: HerdrAgent) => {
   if (a.thread_title) return a.thread_title
   // (Devin titles its pane "devin: <its session's title>", the folder's name till it has one.)

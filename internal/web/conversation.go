@@ -244,7 +244,7 @@ printf 'hostnow=%s\0' "$(date +%s 2>/dev/null)"
 nl=$(printf '\nx'); nl=${nl%x}
 btime=$(sed -n 's/^btime \([0-9]*\)$/\1/p' /proc/stat 2>/dev/null); hz=$(getconf CLK_TCK 2>/dev/null)
 case $hz in ''|*[!0-9]*|0) hz=;; esac
-` + codexFdsSh + agyFdsSh + devinFdsSh + `
+` + codexFdsSh + agyFdsSh + devinFdsSh + piFdsSh + `
 # Codex's subcommand ($1 its pid): its first word after options and their
 # values ("codex -p exec" is no exec; "codex -c x=1 exec" is), none after
 # "--". Those that do not converse (exec, review, …) are no agent to type to.
@@ -412,7 +412,7 @@ emit_claude() { # pid sessionfile cfgdir
   rec "$_ecpid" "$st" "$fg" "$ps" "$sid" "$log" claude
   return 0
 }
-codexes= opencodes= agys= devins=
+codexes= opencodes= agys= devins= pis=
 case $only in
 tree:*)
   _t=${only#tree:}
@@ -512,7 +512,7 @@ tree:*)
             _fast_inc=1; break
           fi
         fi ;;
-      codex|opencode|devin) _fast_inc=1; break;;
+      codex|opencode|devin|pi) _fast_inc=1; break;;
       esac
     done
   fi
@@ -564,6 +564,7 @@ tree:*)
     opencode) opencodes="$opencodes $d";;
     agy) agys="$agys $d";;
     devin) devins="$devins $d";;
+    pi) [ "$only" = opencode ] || { pi_exe_ok "$d" && pis="$pis $d"; };;
     claude) [ "$only" = opencode ] || claudes="$claudes $d";;
     node|bun) [ "$only" = opencode ] || { grep -q 'claude' "$d/cmdline" 2>/dev/null && claudes="$claudes $d"; };;
     [0-9]*.[0-9]*) [ "$only" = opencode ] || { case $(readlink "$d/exe" 2>/dev/null) in */claude/*) claudes="$claudes $d";; esac; };;
@@ -576,7 +577,7 @@ tree:*)
     claude_cfg_dir "$d"
     [ -f "$clcfg/sessions/$pid.json" ] && emit_claude "$pid" "$clcfg/sessions/$pid.json" "$clcfg" || true
   done
-  [ "$only" = opencode ] && codexes= agys= devins=
+  [ "$only" = opencode ] && codexes= agys= devins= pis=
   ;;
 esac
 # What a log says of itself, from its head: where it was begun and when.
@@ -717,7 +718,8 @@ for d in $agys; do
   stat_of "$pid" || continue
   rec "$pid" "$st" "$fg" "$st" "$sid" "$log" agy
 done
-# Devin CLI: see devinLocateSh.` + devinLocateSh + `exit 0`
+# Devin CLI: see devinLocateSh.` + devinLocateSh + `
+# pi coding agent: see piLocateSh.` + piLocateSh + `exit 0`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(tmuxName) + " " + sshx.QuoteShell(tmuxPane) + " " + sshx.QuoteShell(times) + " " + sshx.QuoteShell(only)
 }
 
@@ -824,12 +826,14 @@ type convoProc struct {
 	wrote      int64 // when its log was last written, unix milliseconds (0: not known)
 	wroteTold  bool  // wrote is its last record's time (not the file's)
 	sid, log   string
-	agent      string // "claude" (Claude Code), "codex", "opencode", "agy" or "devin"
+	agent      string // "claude" (Claude Code), "codex", "opencode", "agy", "devin" or "pi"
 	// ocService: an OpenCode 2's, whose database its background service
 	// holds (opencode serve --service, found by the port it talks to):
 	// what herdr says of its session may be another pane's (the service
 	// tells herdr, as the pane that began it), not taken.
-	ocService     bool
+	ocService   bool
+	piAmbiguous bool  // (pi) multiple pi processes share the same session directory
+	piMtime     int64 // (pi) latest session file mtime in unix ms (for comparison with started)
 	herdrPane     string
 	herdrSocket   string
 	tmuxSocket    string // (TMUX is "<socket>,<server pid>,<session index>")
@@ -1112,6 +1116,13 @@ func parseConvoLocate(out string) (l convoLocated) {
 				p.agent = v
 			case "via":
 				p.ocService = v == "service"
+				if v == "ambiguous" {
+					p.piAmbiguous = true
+				} else if ms, ok := strings.CutPrefix(v, "mtime:"); ok {
+					if n, err := strconv.ParseInt(ms, 10, 64); err == nil && n > 0 {
+						p.piMtime = n
+					}
+				}
 			case "ep":
 				p.ep = convoEPOf(v)
 			case "auth":
@@ -1156,6 +1167,15 @@ func parseConvoLocate(out string) (l convoLocated) {
 		}
 		switch p.agent {
 		case "codex", "agy", "devin":
+		case "pi":
+			if p.piAmbiguous {
+				p.log, p.sid = "", convoNoSession
+			} else if p.log != "" && p.started > 0 && p.piMtime > 0 && p.piMtime < p.started {
+				// Latest session file predates this pi process: no messages written yet.
+				p.log, p.sid = "", convoNoSession
+			} else if p.log != "" && p.piMtime > 0 && !p.wroteTold {
+				p.wrote = p.piMtime
+			}
 		case "opencode":
 			// (Its session is told after: by herdr, or by where it runs.)
 			if p.sid != convoNoSession {
@@ -1194,6 +1214,9 @@ func convoLogOf(agent, log, sid string) bool {
 	}
 	if agent == "agy" {
 		return sid != "" && sid != convoNoSession && strings.HasSuffix(l, "/brain/"+sid+"/.system_generated/logs/transcript_full.jsonl")
+	}
+	if agent == "pi" {
+		return sid != "" && sid != convoNoSession && piLogFileOK(l, sid)
 	}
 	return strings.HasSuffix(l, "/"+sid+".jsonl")
 }
@@ -3385,6 +3408,9 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 		var refused bool
 		held := p != nil && p.agent == "codex" && p.log == "" // (its log, if any, its daemon's)
 		guessed, refused = s.daemonLogFor(hostKey, p, l)
+		if p != nil && p.agent == "pi" && p.piAmbiguous {
+			refused = true
+		}
 		// What the pane shows has the last word on which conversation it
 		// is at: a Codex that has begun another (/new), or resumed one,
 		// shows that one's words, as does one of two Codexes there that
@@ -3593,12 +3619,14 @@ func (s *Server) readConvoWith(sess *term.Session, st *convoState, interactive b
 				st.status = herdrProcStatus(convoProcStatus(c, st))
 			}
 		}
-		// (Codex's and Agy's logs say whether they work.)
+		// (Codex's, Agy's and Pi's logs say whether they work.)
 		defer func() {
 			if cx, ok := st.parser.(*convo.Codex); ok {
 				st.status = cx.Status()
 			} else if ag, ok := st.parser.(*convo.Agy); ok {
 				st.status = ag.Status()
+			} else if pi, ok := st.parser.(*convo.Pi); ok {
+				st.status = pi.Status()
 			}
 		}()
 		fi, err := c.Stat(st.log)
@@ -3609,6 +3637,7 @@ func (s *Server) readConvoWith(sess *term.Session, st *convoState, interactive b
 		if size == st.size && fi.ModTime().Equal(st.mtime) && !st.more {
 			return nil
 		}
+		wasIncremental := st.size >= 0 && !st.more
 		if size < st.offset || size < st.size {
 			st.gen = convoGens.Add(1)
 			st.parser = st.newParser()
@@ -3641,6 +3670,12 @@ func (s *Server) readConvoWith(sess *term.Session, st *convoState, interactive b
 						tmp := convo.NewAgy()
 						tmp.Feed(head)
 						ag.SetTitle(tmp.Title())
+					}
+				} else if pi, ok := st.parser.(*convo.Pi); ok && !st.sub {
+					if head, herr := c.ReadRange(st.log, 0, 128<<10); herr == nil {
+						tmp := convo.NewPi()
+						tmp.Feed(head)
+						pi.SetTitle(tmp.Title())
 					}
 				}
 			}
@@ -3708,6 +3743,34 @@ func (s *Server) readConvoWith(sess *term.Session, st *convoState, interactive b
 			st.offset += int64(len(data))
 		default:
 			st.offset += int64(pos) // (the last line is still being written)
+		}
+		if pi, ok := st.parser.(*convo.Pi); ok && pi.BranchSwitched() {
+			if !wasIncremental {
+				pi.ClearBranchSwitched()
+			} else {
+				// Pi switched branches (new entry's parentId != previous leaf):
+				// reset and re-read from the beginning, honoring the per-read cap.
+				st.gen = convoGens.Add(1)
+				st.parser = st.newParser()
+				st.offset, st.older, st.skipping, st.from = 0, false, false, 0
+				st.long, st.strip = nil, b64Strip{}
+				rn := min(size, int64(convoTail))
+				if rdata, rerr := c.ReadRange(st.log, 0, int(rn)); rerr == nil {
+					if rend := bytes.LastIndexByte(rdata, '\n'); rend >= 0 {
+						st.parser.Feed(rdata[:rend+1])
+						st.offset = int64(rend + 1)
+					} else if int64(len(rdata)) >= int64(convoTail) {
+						st.long = st.strip.write(make([]byte, 0, 64<<10), rdata)
+						st.offset = int64(len(rdata))
+					}
+					if np, ok := st.parser.(*convo.Pi); ok {
+						np.ClearBranchSwitched()
+					}
+					st.more = st.offset < size
+				} else {
+					return rerr
+				}
+			}
 		}
 		return nil
 	})
@@ -5789,6 +5852,11 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	devinModel := front.agent == "devin" && (what == "models" || what == "model" || what == "effort")
 	devinLook := front.agent == "devin" && (what == "sent_missing" || what == "sent_enter")
 	ocLive := (front.agent == "opencode" || front.agent == "codex" || front.agent == "agy" || front.agent == "devin") && (what == "panel_screen" || (what == "panel" && b.Live)) // (and Codex's / Agy's / Devin's: terminal as it is, a key only on the screen shown)
+	if front.agent == "pi" {
+		reason = "unsupported"
+		writeError(w, http.StatusConflict, "unsupported", "pi is read-only")
+		return
+	}
 	if (front.agent == "codex" || front.agent == "opencode" || front.agent == "agy" || front.agent == "devin") && what != "send" && what != "interrupt" && !codexAnswer && !codexCommand && !codexModel && !codexLook && !ocLive && !ocMode && !ocModel && !agyAnswer && !agyCommand && !agyMode && !agyModel && !agyLook && !devinAnswer && !devinModel && !devinLook {
 		reason = "unsupported"
 		writeError(w, http.StatusConflict, "unsupported", "not for this agent")

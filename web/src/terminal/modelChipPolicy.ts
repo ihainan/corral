@@ -8,11 +8,12 @@ export function canSwitchModel(opts: {
   agy: boolean
   opencode: boolean
   devin?: boolean
+  pi?: boolean
   convoStatus?: string
   agentStatus?: string
   other?: boolean
 }): boolean {
-  if (!opts.bound || opts.other) return false
+  if (!opts.bound || opts.other || opts.pi) return false
   if (opts.agentStatus !== 'idle' && opts.agentStatus !== 'done') return false
   // OpenCode only creates a session record (ses_...) when the first prompt is
   // submitted; Devin requires a verified session lock backed by sessions.db.
@@ -39,12 +40,13 @@ export function canSwitchEffort(opts: {
   agy: boolean
   opencode: boolean
   devin?: boolean
+  pi?: boolean
   convoStatus?: string
   metaEffort?: string
   agentStatus?: string
   other?: boolean
 }): boolean {
-  if (!opts.bound || opts.other) return false
+  if (!opts.bound || opts.other || opts.pi) return false
   if (opts.agentStatus !== 'idle' && opts.agentStatus !== 'done') return false
   if (opts.opencode || opts.devin) return opts.convoStatus === 'ready'
   return (!opts.notClaude && !!opts.metaEffort) || opts.agy

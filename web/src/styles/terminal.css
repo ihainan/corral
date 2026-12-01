@@ -3787,3 +3787,18 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   .convo-list-kids { position: relative; height: 22px; padding: 0 6px; }
   .convo-list-kids::after { content: ''; position: absolute; inset: -11px -6px; }
 }
+
+/* Read-only agent notice bar in place of the composer (e.g. pi phase 1). */
+.composer-readonly {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px;
+  box-sizing: border-box; width: 100%; max-width: 100%; min-width: 0;
+  padding: 8px 12px; border: 1px solid var(--term-line); border-radius: var(--r-lg);
+  background: var(--term-chrome); color: var(--term-fg-2);
+  font-size: var(--fs-sub); line-height: var(--lh-sub);
+}
+.composer-readonly-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.composer-readonly-btn { flex: none; white-space: nowrap; min-height: 32px; padding: 4px 12px; }
+@media (pointer: coarse) {
+  .composer-readonly-btn { min-height: 44px; min-width: 44px; padding: 8px 14px; }
+}
+.convo-shell-code { margin: 4px 0 0; font-size: var(--fs-sub); line-height: var(--lh-sub); }

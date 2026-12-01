@@ -1773,7 +1773,7 @@ export function ConversationView({
   if (convo.status === 'loading') body = <p className="convo-state">{t('convo.loading')}</p>
   else if (convo.status === 'error') body = <p className="convo-state">{t('convo.error')}</p>
   else if (convo.status === 'none') {
-    const noneCopy = convoNoneCopy(convo.reason, agent)
+    const noneCopy = convoNoneCopy(convo.reason, agent, convo.bind?.agent)
     body = (
       <div className="convo-state">
         <p role={convo.reason === 'locating' ? 'status' : undefined}>
@@ -3470,13 +3470,15 @@ export function named(o: ModelOpt): [string, string] {
 const effortName = (e: string) =>
   e === 'default'
     ? t('convo.effort.default')
-    : e === 'none'
-      ? t('convo.effort.none')
-      : e === 'minimal'
-        ? t('convo.effort.minimal')
-        : (EFFORTS as readonly string[]).includes(e)
-          ? t(`convo.effort.${e}` as I18nKey)
-          : e
+    : e === 'off'
+      ? t('convo.effort.off')
+      : e === 'none'
+        ? t('convo.effort.none')
+        : e === 'minimal'
+          ? t('convo.effort.minimal')
+          : (EFFORTS as readonly string[]).includes(e)
+            ? t(`convo.effort.${e}` as I18nKey)
+            : e
 
 // What the session runs with, under the composer: its permission mode on
 // the left (a tap: a menu of them); its branch, model and how
@@ -6732,6 +6734,11 @@ function ShellOut({ sh, onCopy }: { sh: ConvoShell; onCopy: (s: string) => void 
             </button>
           )}
         </div>
+      )}
+      {sh.exit_code !== undefined && sh.exit_code !== 0 && (
+        <p className="convo-shell-code">
+          <span className="convo-failed">{t('convo.exitCode', { n: String(sh.exit_code) })}</span>
+        </p>
       )}
       {!full && over && (
         <button type="button" className="link-btn" onClick={() => setFull(true)}>

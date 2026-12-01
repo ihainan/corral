@@ -18,9 +18,11 @@ export function isActiveHerdrStatus(status?: string): boolean {
 export function convoNoneCopy(
   reason: string | undefined,
   agent?: ConvoNoneAgent | null,
+  bindAgent?: string,
 ): { key: I18nKey; params?: Record<string, string> } {
-  if (reason === 'not_told') return { key: 'convo.notTold' }
-  if (reason === 'no_log') return { key: 'convo.noLog' }
+  const isPi = bindAgent === 'pi' || (!!agent?.program && /^pi(?:[-_]|$)/i.test(agent.program.trim()))
+  if (reason === 'not_told') return { key: isPi ? 'convo.piAmbiguous' : 'convo.notTold' }
+  if (reason === 'no_log') return { key: isPi ? 'convo.piNoLog' : 'convo.noLog' }
   if (reason === 'unsupported') return { key: 'convo.unsupported' }
   if (reason === 'no_reader') return { key: 'convo.noReader' }
   if (reason === 'locating') return { key: 'convo.locating' }

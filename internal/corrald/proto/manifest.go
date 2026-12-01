@@ -20,6 +20,7 @@ const (
 	ReadAgentLogsOpenCode = "agent-logs:opencode"
 	ReadAgentLogsDevin    = "agent-logs:devin"
 	ReadAgentLogsAgy      = "agent-logs:agy"
+	ReadAgentLogsPi       = "agent-logs:pi"
 	ReadPaneScreenTmux    = "pane-screen:tmux"
 	ReadPaneScreenHerdr   = "pane-screen:herdr"
 
@@ -42,6 +43,8 @@ const (
 	ReadEnvClaudeAutoCompactPctOverride = "env:CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"
 	ReadEnvOpenAIBaseURL                = "env:OPENAI_BASE_URL"
 	ReadEnvXDGDataHome                  = "env:XDG_DATA_HOME"
+	ReadEnvPiCodingAgentDir             = "env:PI_CODING_AGENT_DIR"
+	ReadEnvPiCodingAgentSessionDir      = "env:PI_CODING_AGENT_SESSION_DIR"
 
 	ActionPaneInput  = "pane-input"
 	ActionAnswerCard = "answer-card"
@@ -82,6 +85,7 @@ func DefaultManifest() Manifest {
 			ReadAgentLogsOpenCode,
 			ReadAgentLogsDevin,
 			ReadAgentLogsAgy,
+			ReadAgentLogsPi,
 			ReadPaneScreenTmux,
 			ReadPaneScreenHerdr,
 			ReadEnvClaudeConfigDir,
@@ -99,6 +103,8 @@ func DefaultManifest() Manifest {
 			ReadEnvClaudeAutoCompactPctOverride,
 			ReadEnvOpenAIBaseURL,
 			ReadEnvXDGDataHome,
+			ReadEnvPiCodingAgentDir,
+			ReadEnvPiCodingAgentSessionDir,
 		},
 		Actions: []string{
 			ActionPaneInput,

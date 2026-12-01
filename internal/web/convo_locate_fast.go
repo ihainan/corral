@@ -292,14 +292,14 @@ func planHerdrFastLocate(pi *herdr.PaneProcessInfoResult, pane string, hp herdr.
 	if hasHP && isOpenCodeAgent(hp.Agent) {
 		fallback.mode = herdrFastOpenCode
 	}
-	if hasHP && (isCodexAgent(hp.Agent) || isDevinAgent(hp.Agent)) {
+	if hasHP && (isCodexAgent(hp.Agent) || isDevinAgent(hp.Agent) || isPiAgent(hp.Agent)) {
 		return herdrFastPlan{mode: herdrFastFull}
 	}
 	if pi == nil || pane == "" || (pi.PaneID != "" && pi.PaneID != pane) || pi.ShellPID <= 0 || len(pi.ForegroundProcesses) == 0 {
 		return fallback
 	}
 	for _, pr := range pi.ForegroundProcesses {
-		if isCodexProc(pr) || strings.EqualFold(pr.Name, "devin") {
+		if isCodexProc(pr) || strings.EqualFold(pr.Name, "devin") || strings.EqualFold(pr.Name, "pi") {
 			return herdrFastPlan{mode: herdrFastFull}
 		}
 		if isOpenCodeProc(pr) {

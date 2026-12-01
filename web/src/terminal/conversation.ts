@@ -102,6 +102,7 @@ export interface ConvoShell {
   truncated?: boolean
   err?: string
   err_cut?: boolean
+  exit_code?: number
 }
 
 // Something that happened to the session itself (internal/convo/convo.go

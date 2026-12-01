@@ -45,7 +45,7 @@ import { IMAGE_EXT, TextPreview } from '../terminal/textPreview'
 import { attach, ATTACH_LABEL, AttachStrip, PICTURE_PATH, takeOut, type Going } from '../terminal/attach'
 import { answerable, asking, callOut, useConversation, type ConvoEntry } from '../terminal/conversation'
 import { composerUnboundCopyKey } from '../terminal/convoLocateState'
-import { ackBg, answeredHerdr, convoTitles, expectSession, paneWaits, waitingTitle, isAgy, isCodex, isDevin, isOpenCode, listAgents, matchQuery, paneName, paneTitle, readSessionsNow, readsLog, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
+import { ackBg, answeredHerdr, convoTitles, expectSession, paneWaits, waitingTitle, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, paneTitle, readSessionsNow, readsLog, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
 import { normalizeProjectPath, reorderPinned, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type RowCmds, type RowTask } from '../terminal/agentOrder'
 import { agentStatusMark, convoLastUserMs, keepTmuxBg, mergeRowTasks, readTmuxBg, reconcileAgentStatus, type AgentStatusMark, type TmuxBgCacheEntry } from '../terminal/sideState'
 import { conversationReadable, prefetchConversation } from '../terminal/conversation'
@@ -2519,8 +2519,9 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
   const agy = convo.bind?.agent ? convo.bind.agent === 'agy' : !!row && isAgy(row.a.agent)
   const opencode = convo.bind?.agent ? convo.bind.agent === 'opencode' : !!row && isOpenCode(row.a.agent)
   const devin = convo.bind?.agent ? convo.bind.agent === 'devin' : !!row && isDevin(row.a.agent)
-  // (Claude Code's own keys and pickers: not Codex's, OpenCode's, Antigravity's, nor Devin's.)
-  const notClaude = convo.bind?.agent ? convo.bind.agent !== 'claude' : !!row && (isCodex(row.a.agent) || isOpenCode(row.a.agent) || isAgy(row.a.agent) || isDevin(row.a.agent))
+  const pi = convo.bind?.agent ? convo.bind.agent === 'pi' : !!row && isPi(row.a.agent)
+  // (Claude Code's own keys and pickers: not Codex's, OpenCode's, Antigravity's, Devin's, nor pi's.)
+  const notClaude = convo.bind?.agent ? convo.bind.agent !== 'claude' : !!row && (isCodex(row.a.agent) || isOpenCode(row.a.agent) || isAgy(row.a.agent) || isDevin(row.a.agent) || isPi(row.a.agent))
 
   // The permission mode, switched from here: Shift+Tab pressed in its pane,
   // the mode it went to read off its screen (the log says it only with the
@@ -2586,7 +2587,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
   }, [convo.defaultChanged, toast])
   const [modelNow, setModelNow] = useState<{ model: string; bind: string; was?: string } | null>(null)
   if (modelNow && (modelNow.bind !== bindKey || convo.meta?.model !== modelNow.was)) setModelNow(null)
-  const canModel = canSwitchModel({ bound, notClaude, codex, agy, opencode, devin, convoStatus: convo.status, agentStatus: agent?.status, other: !!agent?.other })
+  const canModel = canSwitchModel({ bound, notClaude, codex, agy, opencode, devin, pi, convoStatus: convo.status, agentStatus: agent?.status, other: !!agent?.other })
   const ocPendingModel = isOpenCodeModelPendingSession({ bound, opencode, convoStatus: convo.status, reason: convo.reason, other: !!agent?.other })
   // How hard it is asked to think, set through Claude Code's /effort (or agy's /effort, or OpenCode's model variant, or Devin's /model effort),
   // for this session only. Offered where Claude's log has said one, or on agy/opencode/devin.
@@ -2596,7 +2597,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
   const [effortNow, setEffortNow] = useState<{ effort: string; bind: string; was?: string } | null>(null)
   const [effortBusy, setEffortBusy] = useState(false)
   if (effortNow && (effortNow.bind !== bindKey || convo.meta?.effort !== effortNow.was)) setEffortNow(null)
-  const canEffort = canSwitchEffort({ bound, notClaude, agy, opencode, devin, convoStatus: convo.status, metaEffort: convo.meta?.effort, agentStatus: agent?.status, other: !!agent?.other })
+  const canEffort = canSwitchEffort({ bound, notClaude, agy, opencode, devin, pi, convoStatus: convo.status, metaEffort: convo.meta?.effort, agentStatus: agent?.status, other: !!agent?.other })
   const pressBody = () => {
     const b = convo.bind!
     return { pane: b.pane, pid: b.pid, start: b.start, session: b.session }
@@ -3760,7 +3761,18 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
   const modEnter = isMac ? '⌘Return' : 'Ctrl+Enter'
   const sendKey = composerEnter === 'send' ? enterKey : modEnter
   const sendNowKey = sendNowShortcutLabel(isMac, composerEnter)
-  const composer = (
+  const terminalOf = (e: Entry) => () => navigate(`/t/${e.s.id}` + (e.pane ? '?pane=' + encodeURIComponent(e.pane) : ''))
+  const openTerminal = terminalOf(cur)
+  const composer = pi ? (
+    <div className="composer is-readonly">
+      <div className="composer-readonly" role="note">
+        <span className="composer-readonly-text">{t('convo.piReadOnly')}</span>
+        <button type="button" className="btn btn-ghost composer-readonly-btn" onClick={openTerminal}>
+          {t('convo.openTerminal')}
+        </button>
+      </div>
+    </div>
+  ) : (
     // (A question over it: the box kept to a line, its tools back when it is typed in.)
     // (The card asking is up: the box gives its room to the card — one line says why — rather than stand empty under it, as on a small phone it pushed the card's own buttons out of sight.)
     <div className={'composer' + (waits && agent?.status === 'blocked' ? ' is-held' : '') + (askHides ? ' is-asked' : '') + (panelOpen ? ' is-paneled' : '')}>
@@ -4106,8 +4118,6 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     </div>
   )
 
-  const terminalOf = (e: Entry) => () => navigate(`/t/${e.s.id}` + (e.pane ? '?pane=' + encodeURIComponent(e.pane) : ''))
-  const openTerminal = terminalOf(cur)
   // Closing one: its herdr pane, asked first (what runs there ends; its
   // conversation stays on the host, to be taken up again in a terminal).
   // Not a tmux one's: its entry is the whole tmux session, other windows too.
@@ -4635,8 +4645,8 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
         </button>
       </>
     ) : undefined
-  // (Files dropped on the conversation go up as picked ones do.)
-  const dropping = (e: React.DragEvent) => e.dataTransfer.types.includes('Files')
+  // (Files dropped on the conversation go up as picked ones do; disabled for read-only agents.)
+  const dropping = (e: React.DragEvent) => !pi && e.dataTransfer.types.includes('Files')
   return (
     <div
       className="agents-chat-drop"
@@ -4682,7 +4692,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
       // in the box make it send, or a question's card stands in its place —
       // 11-04. A phone: the composer's button stops it, the bar keeps the room
       // for the name.)
-      onStop={canPress && !lead && (!!draft.trim() || !!up || askHides) ? () => press('stop') : undefined}
+      onStop={!pi && canPress && !lead && (!!draft.trim() || !!up || askHides) ? () => press('stop') : undefined}
       stop={said?.what === 'stop' && said.bind === bindKey ? said.text : undefined}
       side={isSecondary ? undefined : { rows }}
       peerTitles={peerTitles}
@@ -4746,7 +4756,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
       onLook={liveFor(convo.bind?.agent) && convo.bind ? () => setLiveOf(bindKey) : undefined}
       onCopied={() => toast(t('common.copied'))}
       composer={composer}
-      onSendNow={canPress && (!notClaude || agy) ? () => press('now') : undefined}
+      onSendNow={!pi && canPress && (!notClaude || agy) ? () => press('now') : undefined}
       sendNow={said?.what === 'now' && said.bind === bindKey ? said.text : undefined}
       sendNowKey={!isTouch && !notClaude ? sendNowKey : undefined}
       mode={{ now: modeNow?.bind === bindKey ? modeNow.mode : undefined, busy: modeBusy, onPick: canMode ? pickMode : undefined, codex, agy, opencode, devin }}
@@ -4765,7 +4775,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
       answered={answered}
       files={fileActs}
       // (The session card's request of the agent: in the composer to be read and sent — after a draft there, never over it.)
-      onDraft={(text) => {
+      onDraft={pi ? undefined : (text) => {
         onInteract?.()
         const d = field.current ? field.current.value : draft
         setDraft(d.trim() ? d.replace(/\s*$/, '\n\n') + text : text)

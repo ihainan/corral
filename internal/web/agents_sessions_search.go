@@ -24,8 +24,11 @@ type agentOldSession struct {
 
 // GET /api/sessions/{id}/agent-sessions?q=…&kind=…&dir=…
 // Searches past conversations across all folders (or one optional dir) and all
-// 5 agent kinds (claude, codex, opencode, agy, devin) so the New Agent dialog can
-// search and resume closed conversations without first knowing their folder.
+// supported agent kinds (claude, codex, opencode, agy, devin, pi).
+func isSearchAgentKind(kind string) bool {
+	return agentKinds[kind] || kind == "pi"
+}
+
 func (s *Server) apiAgentSessions(w http.ResponseWriter, r *http.Request) {
 	sess, ok := s.runningSession(w, r)
 	if !ok {
@@ -36,7 +39,7 @@ func (s *Server) apiAgentSessions(w http.ResponseWriter, r *http.Request) {
 		q = q[:120]
 	}
 	kind := strings.TrimSpace(r.URL.Query().Get("kind"))
-	if kind != "" && !agentKinds[kind] {
+	if kind != "" && !isSearchAgentKind(kind) {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid agent kind")
 		return
 	}
@@ -344,6 +347,165 @@ if want_kind in ('', 'opencode'):
         except sqlite3.Error:
             pass
 
+# 6. pi (~/.pi/agent/sessions, or PI_CODING_AGENT_SESSION_DIR / PI_CODING_AGENT_DIR / settings.json sessionDir)
+if want_kind in ('', 'pi'):
+    pi_file_re = re.compile(r'^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}(?:-[0-9]{1,9})?Z_([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.jsonl$')
+    home_dir = os.path.expanduser('~').rstrip('/') or '/'
+    my_uid = os.geteuid() if hasattr(os, 'geteuid') else None
+
+    def pi_safe_under_home(p, want_dir):
+        if not p or '\n' in p or '\x00' in p:
+            return False
+        if p == '~':
+            p = home_dir
+        elif p.startswith('~/'):
+            p = home_dir + p[1:]
+        if not os.path.isabs(p):
+            return False
+        p = os.path.normpath(p)
+        if not (p.startswith(home_dir + '/') if home_dir != '/' else p.startswith('/')):
+            return False
+        rel = p[len(home_dir) + 1:] if home_dir != '/' else p[1:]
+        cur = home_dir
+        for seg in rel.split('/'):
+            if not seg or seg in ('.', '..'):
+                return False
+            cur = os.path.join(cur, seg)
+            try:
+                if os.path.islink(cur):
+                    return False
+            except OSError:
+                return False
+        try:
+            st = os.lstat(p)
+        except OSError:
+            return False
+        if my_uid is not None and st.st_uid != my_uid:
+            return False
+        return os.path.isdir(p) if want_dir else os.path.isfile(p)
+
+    def pi_resolve_root():
+        senv = (os.environ.get('PI_CODING_AGENT_SESSION_DIR') or '').strip()
+        if senv:
+            p = os.path.normpath(os.path.expanduser(senv))
+            return (p, True) if pi_safe_under_home(p, True) else (None, True)
+        aenv = (os.environ.get('PI_CODING_AGENT_DIR') or '').strip()
+        adir = os.path.normpath(os.path.expanduser(aenv)) if aenv else os.path.join(home_dir, '.pi', 'agent')
+        sf = os.path.join(adir, 'settings.json')
+        if pi_safe_under_home(sf, False):
+            try:
+                with open(sf, 'rb') as f:
+                    cfg = json.loads(f.read(65536).decode('utf-8', 'ignore'))
+                if isinstance(cfg, dict) and isinstance(cfg.get('sessionDir'), str) and cfg['sessionDir'].strip():
+                    sd = os.path.normpath(os.path.expanduser(cfg['sessionDir'].strip()))
+                    return (sd, True) if pi_safe_under_home(sd, True) else (None, True)
+            except Exception:
+                pass
+        sdir = os.path.join(adir, 'sessions')
+        return (sdir, False) if pi_safe_under_home(sdir, True) else (None, False)
+
+    pi_root, pi_flat = pi_resolve_root()
+    if pi_root:
+        pi_files = []
+        def collect_pi_dir(d):
+            try:
+                for ent in os.scandir(d):
+                    if ent.is_symlink() or not ent.is_file(follow_symlinks=False):
+                        continue
+                    m = pi_file_re.match(ent.name)
+                    if not m:
+                        continue
+                    try:
+                        st = ent.stat(follow_symlinks=False)
+                        if my_uid is not None and st.st_uid != my_uid:
+                            continue
+                        if st.st_size > 0:
+                            pi_files.append((st.st_mtime, ent.path, m.group(1)))
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+
+        if pi_flat:
+            collect_pi_dir(pi_root)
+        else:
+            try:
+                for proj in os.scandir(pi_root):
+                    if proj.is_symlink() or not proj.is_dir(follow_symlinks=False):
+                        continue
+                    collect_pi_dir(proj.path)
+            except OSError:
+                pass
+
+        pi_files.sort(reverse=True)
+        scan_limit = 300 if tokens else 120
+        for mtime, path, sid in pi_files[:scan_limit]:
+            cwd = ''
+            title = ''
+            first = ''
+            try:
+                with open(path, 'rb') as f:
+                    head = f.read(131072).decode('utf-8', 'ignore')
+                for line in head.splitlines()[:120]:
+                    if not line or line[0] != '{':
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    typ = obj.get('type')
+                    if typ == 'session' and not cwd and isinstance(obj.get('cwd'), str) and obj['cwd']:
+                        cwd = norm_dir(obj['cwd'])
+                    elif typ == 'session_info' and isinstance(obj.get('name'), str) and obj['name'].strip():
+                        title = clean(obj['name'], 120)
+                    elif typ == 'message' and not first:
+                        msg = obj.get('message') or {}
+                        if isinstance(msg, dict) and msg.get('role') == 'user':
+                            c = msg.get('content')
+                            if isinstance(c, str):
+                                t = clean(c, 200)
+                                if t:
+                                    first = t
+                            elif isinstance(c, list):
+                                has_img = False
+                                for part in c:
+                                    if not isinstance(part, dict):
+                                        continue
+                                    if part.get('type') == 'text' and isinstance(part.get('text'), str):
+                                        t = clean(part['text'], 200)
+                                        if t:
+                                            first = t
+                                            break
+                                    elif part.get('type') == 'image':
+                                        has_img = True
+                                if not first and has_img:
+                                    first = '[图片]'
+                try:
+                    sz = os.path.getsize(path)
+                    if sz > 131072:
+                        with open(path, 'rb') as f:
+                            f.seek(max(0, sz - 16384))
+                            tail = f.read(16384).decode('utf-8', 'ignore')
+                        for line in tail.splitlines():
+                            if '"session_info"' in line:
+                                try:
+                                    obj = json.loads(line)
+                                    if obj.get('type') == 'session_info' and isinstance(obj.get('name'), str) and obj['name'].strip():
+                                        title = clean(obj['name'], 120)
+                                except Exception:
+                                    pass
+                except OSError:
+                    pass
+            except OSError:
+                continue
+            if not cwd or not dir_ok(cwd):
+                continue
+            if not (title or first):
+                continue
+            if not match_query('pi', cwd, title, first, sid):
+                continue
+            results.append({'id': sid, 'kind': 'pi', 'dir': cwd, 'ms': int(mtime * 1000), 'title': title, 'first': first})
+
 results.sort(key=lambda r: r.get('ms', 0), reverse=True)
 sys.stdout.write(json.dumps(results[:80], ensure_ascii=False))
 `
@@ -358,7 +520,7 @@ func parseAgentSessions(out []byte) []agentOldSession {
 	}
 	res := make([]agentOldSession, 0, len(rows))
 	for _, r := range rows {
-		if !agentKinds[r.Kind] {
+		if !isSearchAgentKind(r.Kind) {
 			continue
 		}
 		if r.Kind == "opencode" {

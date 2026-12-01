@@ -1248,7 +1248,7 @@ func titleSays(title, program string) bool {
 	// Told by its first word, the program's: "修复 --help 输出格式" is words.)
 	first := strings.ToLower(path.Base(strings.Fields(t)[0]))
 	switch first {
-	case strings.ToLower(program), "agy", "claude", "codex", "opencode", "gemini", "devin":
+	case strings.ToLower(program), "agy", "claude", "codex", "opencode", "gemini", "devin", "pi":
 		return false
 	}
 	return true
@@ -1271,6 +1271,8 @@ func agentProgram(a string) (string, string) {
 		return "Antigravity CLI", "Antigravity CLI"
 	case "devin", "devin-cli":
 		return "Devin", "Devin"
+	case "pi", "pi-coding-agent":
+		return "pi", "pi"
 	}
 	return a, a
 }

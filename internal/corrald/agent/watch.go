@@ -972,6 +972,14 @@ func (w *Watcher) agentLogSignature(pid, pidDir, kind string) string {
 			return ""
 		}
 		return sid + "\x00" + db
+	case "pi":
+		cwd := piTrimTrailingSlash(w.loc.linkOf(filepath.Join(pidDir, "cwd"), 1024))
+		sessDir, flat := w.loc.piResolveDir(pidDir, cwd)
+		if sessDir == "" {
+			return ""
+		}
+		bestPath, bestSID, _ := w.loc.piNewestFile(sessDir, flat, cwd)
+		return sessDir + "\x00" + bestSID + "\x00" + bestPath
 	default:
 		return ""
 	}
@@ -998,6 +1006,10 @@ func (w *Watcher) inspectOwnedPID(pid string) (procEntry, bool) {
 	switch {
 	case comm == "codex" || comm == "opencode" || comm == "agy" || comm == "devin" || comm == "claude":
 		agentKind = comm
+	case comm == "pi":
+		if isPiExePath(exe) {
+			agentKind = "pi"
+		}
 	case comm == "node" || comm == "bun":
 		if raw, err := w.rd.readFile(proto.ReadProc, filepath.Join(pidDir, "cmdline")); err == nil {
 			cmdHash = sha256.Sum256(raw)

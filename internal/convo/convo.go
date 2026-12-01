@@ -31,7 +31,8 @@ type Parser interface {
 
 // New is the parser for an agent's log: "codex", "opencode" (its session's
 // rows, see OpenCode), "agy" (Antigravity CLI's full transcript), "devin"
-// (Devin CLI's messages, as read from its database: see Devin), else Claude Code's.
+// (Devin CLI's messages, as read from its database: see Devin), "pi" (pi
+// coding agent's JSONL session tree: see Pi), else Claude Code's.
 func New(agent string) Parser {
 	switch agent {
 	case "codex":
@@ -42,6 +43,8 @@ func New(agent string) Parser {
 		return NewAgy()
 	case "devin":
 		return NewDevin()
+	case "pi":
+		return NewPi()
 	}
 	return NewClaude()
 }
@@ -211,6 +214,7 @@ type Shell struct {
 	Truncated bool   `json:"truncated,omitempty"`
 	Err       string `json:"err,omitempty"`
 	ErrCut    bool   `json:"err_cut,omitempty"`
+	ExitCode  *int   `json:"exit_code,omitempty"`
 }
 
 // Event is something that happened to the session itself, not said by

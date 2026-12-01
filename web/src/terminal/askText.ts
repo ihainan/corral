@@ -98,6 +98,8 @@ export function agentName(agent?: string): string {
       return 'Antigravity'
     case 'devin':
       return 'Devin'
+    case 'pi':
+      return 'pi'
   }
   return t('convo.agentAny')
 }
