@@ -219,17 +219,18 @@ assert.equal(labels.get('~'), '~')
     // being detached into todo (collapsed UI surfaces live-blocked children in place).
     assert.equal(todoGrp, undefined, `mode=${group}`)
     assert.equal(pinnedGrp.blockedCount, 1, `mode=${group}`)
-    // pinA stays first (pinFixed), with subBlocked at top of its subtree, then sub2, sub1, then pinB.
-    assert.deepEqual(pinnedGrp.rows.map((r) => r.key), ['pinA', 'subBlocked', 'sub2', 'sub1', 'pinB'])
-    assert.deepEqual(pinnedGrp.rows[0].childKeys, ['subBlocked', 'sub2', 'sub1'])
+    // pinA stays first (pinFixed), with subBlocked at top of its subtree, then sub1, sub2 (stable creation order), then pinB.
+    assert.deepEqual(pinnedGrp.rows.map((r) => r.key), ['pinA', 'subBlocked', 'sub1', 'sub2', 'pinB'])
+    assert.deepEqual(pinnedGrp.rows[0].childKeys, ['subBlocked', 'sub1', 'sub2'])
     assert.equal(pinnedGrp.rows[1].nestDepth, 1)
     assert.equal(pinnedGrp.rows[1].nestedParentKey, 'pinA')
     assert.equal(pinnedGrp.rows[1].viaParentTitle, undefined)
     assert.equal(pinnedGrp.rows[2].nestDepth, 1)
     assert.equal(pinnedGrp.rows[2].nestedParentKey, 'pinA')
-    assert.equal(pinnedGrp.rows[2].viaParentTitle, 'antigravity')
+    assert.equal(pinnedGrp.rows[2].viaParentTitle, undefined)
     assert.equal(pinnedGrp.rows[3].nestDepth, 1)
     assert.equal(pinnedGrp.rows[3].nestedParentKey, 'pinA')
+    assert.equal(pinnedGrp.rows[3].viaParentTitle, 'antigravity')
     // Descendants must NOT be duplicated in any other group.
     const allKeys = groups.flatMap((g) => g.rows.map((r) => r.key))
     assert.equal(allKeys.length, new Set(allKeys).size)

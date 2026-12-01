@@ -15,6 +15,10 @@ export interface OrderOpts {
   // Optional collapsed parent keys: used by listOrder so Alt+Up/Down follows
   // the exact visible projection (keeping current and live-blocked rows visible).
   collapsedParents?: Set<string> | string[]
+  // Optional parent keys whose folded idle children are expanded (persisted in localStorage).
+  expandedIdleParents?: Set<string> | string[]
+  // Set false (e.g. during search) to disable idle-child folding.
+  foldIdleChildren?: boolean
   // Optional full (pre-search) live agent keys so subagent identity is preserved
   // even when a search filter excludes the parent row.
   allKeys?: Set<string> | string[]
@@ -42,6 +46,7 @@ export interface ConvoListRow {
   cmds?: RowCmds // (its turn over: commands it left running in the background)
   tasks?: RowTask[] // (what it set going in the background, at work or not: hung under its row — UI item 8, 11-25)
   since?: number // (unix ms) when its status last changed
+  createdAt?: number // (unix ms) when this pane or its confirmed lineage edge was created
   current: boolean
   inSplit?: boolean // currently shown in the right split pane
   placeAs?: { status: ConvoListRow['status']; since?: number; cmds?: RowCmds } // (the one shown: where it is placed meanwhile, see asHeld)
@@ -260,6 +265,93 @@ export function sortRows(rows: ConvoListRow[], sort: SidebarSort = 'recent'): Co
   return byRecent(rows)
 }
 
+// Stable child ordering under a parent: children waiting for the user
+// (live-blocked) come first; the rest are ordered by creation time ascending
+// so switching between working and idle never causes rows to jump around.
+export function sortChildren(kids: ConvoListRow[]): ConvoListRow[] {
+  return kids
+    .map((r, i) => [r, i] as const)
+    .sort(([a, i], [b, j]) => {
+      const ab = isLiveBlocked(a) ? 0 : 1
+      const bb = isLiveBlocked(b) ? 0 : 1
+      if (ab !== bb) return ab - bb
+      const ac = a.createdAt && a.createdAt > 0 ? a.createdAt : Number.MAX_SAFE_INTEGER
+      const bc = b.createdAt && b.createdAt > 0 ? b.createdAt : Number.MAX_SAFE_INTEGER
+      if (ac !== bc) return ac - bc
+      return i - j
+    })
+    .map(([r]) => r)
+}
+
+// Idle child row folding under an expanded parent: when more than 2 idle,
+// non-current, non-pinned, non-failed, non-working, non-blocked children exist,
+// keep the first 2 individually and fold the excess into one expandable row.
+export const IDLE_CHILDREN_KEEP = 2
+
+export const idleFoldKey = (parentKey: string) => `idle-fold:${parentKey}`
+
+export function isFoldableIdleChild(r: ConvoListRow): boolean {
+  if (r.current || pinned(r)) return false
+  if (isLiveBlocked(r) || isStaleBlocked(r)) return false
+  if (working(r) || r.bg === 'running') return false
+  if (r.failed) return false
+  const st = groupStatus(r)
+  return st === 'idle' || st === 'done'
+}
+
+export function splitIdleChildren(
+  kids: readonly ConvoListRow[],
+  expanded: boolean,
+): { visible: ConvoListRow[]; folded: ConvoListRow[]; foldableCount: number } {
+  let foldableCount = 0
+  for (const k of kids) if (isFoldableIdleChild(k)) foldableCount++
+  if (expanded || foldableCount <= IDLE_CHILDREN_KEEP) {
+    return { visible: [...kids], folded: [], foldableCount }
+  }
+  const visible: ConvoListRow[] = []
+  const folded: ConvoListRow[] = []
+  let keptIdle = 0
+  for (const k of kids) {
+    if (!isFoldableIdleChild(k)) {
+      visible.push(k)
+    } else if (keptIdle < IDLE_CHILDREN_KEEP) {
+      visible.push(k)
+      keptIdle++
+    } else {
+      folded.push(k)
+    }
+  }
+  return { visible, folded, foldableCount }
+}
+
+// Mobile (< 760px) flat-list parent progress badge ("Subagents done/total").
+export const PHONE_PROGRESS_MAX_WIDTH = 759
+
+export interface ChildProgress {
+  done: number
+  total: number
+}
+
+export function isChildCompleted(r: ConvoListRow): boolean {
+  if (isLiveBlocked(r) || isStaleBlocked(r)) return false
+  if (working(r) || r.bg === 'running') return false
+  if (r.failed) return false
+  const st = groupStatus(r)
+  return st === 'done' || st === 'idle'
+}
+
+export function childProgressOf(children: readonly ConvoListRow[], cliRunningCount = 0): ChildProgress | null {
+  const total = children.length + cliRunningCount
+  if (total === 0) return null
+  let done = 0
+  for (const k of children) if (isChildCompleted(k)) done++
+  return { done, total }
+}
+
+export function showMobileChildProgress(viewportWidth: number, isFlat: boolean): boolean {
+  return isFlat && viewportWidth < 760
+}
+
 // A group's rows in their order: the latest to change first (those waiting
 // before those done, in the first). Kept for status-mode callers and tests.
 export const inGroup = (g: (typeof GROUPS)[number], rows: ConvoListRow[], opts?: OrderOpts) => {
@@ -379,7 +471,7 @@ function projectNestedBucket(
   // Build tree entries with aggregated sort keys (so an idle parent with an active
   // child stays ordered near recent/smart activity).
   const trees = roots.map((root, idx) => {
-    const rawKids = sortRows(childrenByRoot.get(root.key) ?? [], sort)
+    const rawKids = sortChildren(childrenByRoot.get(root.key) ?? [])
     const kids = rawKids.map((kid): ConvoListRow => {
       const directKey = directParentOf.get(kid.key)
       const viaParentTitle = directKey && directKey !== root.key ? inBucket.get(directKey)?.title : undefined
@@ -516,10 +608,7 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
     const pBase = pinFixed ? byPinOrder(pinnedRows) : sortRows(pinnedRows, sort)
     const pProjected: ConvoListRow[] = []
     for (const p of pBase) {
-      const sortedKids = nestChildren ? sortRows(pinnedChildrenByRoot.get(p.key) ?? [], sort) : []
-      // Keep live-blocked subagents at the top of their parent's subtree so
-      // approval requests are immediately noticeable right under their parent.
-      const rawKids = [...sortedKids.filter(isLiveBlocked), ...sortedKids.filter((k) => !isLiveBlocked(k))]
+      const rawKids = nestChildren ? sortChildren(pinnedChildrenByRoot.get(p.key) ?? []) : []
       const kids = rawKids.map((kid): ConvoListRow => ({
         ...kid,
         nestDepth: 1,
@@ -731,26 +820,86 @@ export function buildAgentGroups(rows: ConvoListRow[], opts: OrderOpts = {}): Ag
   return out
 }
 
-// The agents in their visible order on the list (for the list, the switcher and
-// Alt+Up/Down alike), deduplicated by key and respecting collapsedParents while
-// always keeping current and live-blocked rows reachable.
-export function listOrder(rows: ConvoListRow[], opts?: OrderOpts): ConvoListRow[] {
+export type NavEntry =
+  | { kind: 'row'; key: string; row: ConvoListRow }
+  | { kind: 'idle-fold'; key: string; parentKey: string; count: number; hiddenKeys: string[] }
+
+// Keyboard-navigable entries in visible sidebar order: skips rows hidden under
+// collapsed parents and excess folded idle children, while emitting a selectable
+// `idle-fold` entry for each parent with folded idle children so Up/Down can
+// select it and Enter can expand it.
+export function visibleNavEntries(rows: ConvoListRow[], opts?: OrderOpts): NavEntry[] {
   const collapsed = opts?.collapsedParents
     ? opts.collapsedParents instanceof Set
       ? opts.collapsedParents
       : new Set(opts.collapsedParents)
     : null
+  const expandedIdle = opts?.expandedIdleParents
+    ? opts.expandedIdleParents instanceof Set
+      ? opts.expandedIdleParents
+      : new Set(opts.expandedIdleParents)
+    : null
+  const foldIdle = opts?.foldIdleChildren !== false
   const seen = new Set<string>()
-  const out: ConvoListRow[] = []
+  const out: NavEntry[] = []
   for (const g of buildAgentGroups(rows.map(asHeld), opts)) {
-    for (const r of g.rows) {
+    const list = g.rows
+    for (let i = 0; i < list.length; i++) {
+      const r = list[i]
       if (seen.has(r.key)) continue
-      if (collapsed && r.nestDepth === 1 && r.nestedParentKey && collapsed.has(r.nestedParentKey) && !r.current && !isLiveBlocked(r)) {
+      if (r.nestDepth === 1) {
+        if (collapsed && r.nestedParentKey && collapsed.has(r.nestedParentKey) && !r.current && !isLiveBlocked(r)) {
+          continue
+        }
+        seen.add(r.key)
+        out.push({ kind: 'row', key: r.key, row: r })
         continue
       }
       seen.add(r.key)
-      out.push(r)
+      out.push({ kind: 'row', key: r.key, row: r })
+      const kids: ConvoListRow[] = []
+      while (i + 1 < list.length && list[i + 1].nestDepth === 1 && list[i + 1].nestedParentKey === r.key) {
+        kids.push(list[i + 1])
+        i++
+      }
+      if (!kids.length) continue
+      const isParentCollapsed = !!collapsed?.has(r.key)
+      if (isParentCollapsed) {
+        for (const k of kids) {
+          if (seen.has(k.key)) continue
+          if (!k.current && !isLiveBlocked(k)) continue
+          seen.add(k.key)
+          out.push({ kind: 'row', key: k.key, row: k })
+        }
+        continue
+      }
+      const { visible, folded } = foldIdle ? splitIdleChildren(kids, !!expandedIdle?.has(r.key)) : { visible: kids, folded: [] }
+      for (const k of visible) {
+        if (seen.has(k.key)) continue
+        seen.add(k.key)
+        out.push({ kind: 'row', key: k.key, row: k })
+      }
+      if (folded.length > 0) {
+        out.push({
+          kind: 'idle-fold',
+          key: idleFoldKey(r.key),
+          parentKey: r.key,
+          count: folded.length,
+          hiddenKeys: folded.map((k) => k.key),
+        })
+      }
     }
+  }
+  return out
+}
+
+// The agents in their visible order on the list (for the list, the switcher and
+// Alt+Up/Down alike), deduplicated by key and respecting collapsedParents and
+// folded idle children while always keeping current and live-blocked rows reachable.
+export function listOrder(rows: ConvoListRow[], opts?: OrderOpts): ConvoListRow[] {
+  const out: ConvoListRow[] = []
+  for (const entry of visibleNavEntries(rows, opts)) {
+    if (entry.kind === 'row') out.push(entry.row)
   }
   return out
 }

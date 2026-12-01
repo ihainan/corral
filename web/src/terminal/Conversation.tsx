@@ -8,7 +8,7 @@ import { api } from '../api'
 import { setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/Settings'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
-import { asHeld, buildAgentGroups, dayStart, FOLDED, foldAt, hasBgCli, isLiveBlocked, listOrder, pinned, rowMatchesQuery, splitRowTasks, visibleCliAgents, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
+import { asHeld, buildAgentGroups, childProgressOf, dayStart, FOLDED, foldAt, hasBgCli, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, pinned, rowMatchesQuery, showMobileChildProgress, splitIdleChildren, splitRowTasks, visibleCliAgents, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
 import { agentStatusMark, conversationRunningItems, filterHostCmds, stampAgeMs } from './sideState'
 import { copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
 import { setSuppressedAlertTargets } from '../components/inPageAlertSuppress'
@@ -29,6 +29,7 @@ import { SideQuestion } from './sideQuestion'
 import { Dock, dockKept, keepDock, type DockSink, type DockTab, type FilesAsk } from './dock'
 import { useSubConvo } from './subagent'
 import { useSubScan, type SubScanAgent } from './subscan'
+import { summarizeDispatchedSubagents } from './subagentSummary'
 import { NEW_AGENT } from './newAgent'
 import { Code } from './Code'
 import { ConvoSearchPanel } from './convoSearchPanel'
@@ -691,7 +692,12 @@ export function ConversationView({
       const q = shownQuery.current
       const list = listOrder(
         (sideRef.current?.rows ?? []).filter((r) => !q.trim() || matchQuery(q, r.title, r.where, r.program, r.projectKey, r.sessionGroup)),
-        { ...orderRef.current, collapsedParents: q.trim() ? undefined : keptNames(SIDE_PARENT_FOLD_KEY) },
+        {
+          ...orderRef.current,
+          collapsedParents: q.trim() ? undefined : keptNames(SIDE_PARENT_FOLD_KEY),
+          expandedIdleParents: q.trim() ? undefined : keptNames(SIDE_IDLE_OPEN_KEY),
+          foldIdleChildren: !q.trim(),
+        },
       )
       // (Searched, the one shown may not be among them: one found is gone to.)
       if (!list.length || (list.length === 1 && list[0].current)) return
@@ -2061,6 +2067,10 @@ export function ConversationView({
       : []
   const canSplitNow = !!lineageBar?.canSplit && (viewW === 0 || viewW >= SPLIT_MIN_W)
   const waitingChildren = selectWaitingConfirmedChildren(lineageChildren)
+  const subSummaryCtx = useMemo(
+    () => ({ running: runningItems, scanOf: active && (!convo.bind?.agent || convo.bind.agent === 'claude') ? convo.of : undefined }),
+    [runningItems, active, convo.bind?.agent, convo.of],
+  )
   const suppressOwner = useId()
   const waitingAlertTargetsKey = active && !termShown ? collectWaitingAlertTargets(waitingChildren).join('\n') : ''
   useEffect(() => {
@@ -2544,7 +2554,9 @@ export function ConversationView({
             <PeerCtx.Provider value={peerCtx}>
               <ShowTerminal.Provider value={onShowTerminal}>
                 <OpenSub.Provider value={openSub}>
-                  <TurnLive.Provider value={turnLive}>{body}</TurnLive.Provider>
+                  <SubSummaryCtx.Provider value={subSummaryCtx}>
+                    <TurnLive.Provider value={turnLive}>{body}</TurnLive.Provider>
+                  </SubSummaryCtx.Provider>
                 </OpenSub.Provider>
               </ShowTerminal.Provider>
             </PeerCtx.Provider>
@@ -5097,6 +5109,7 @@ function stamp(r: ConvoListRow, now: number): string {
 const SIDE_OPEN_KEY = 'corral.convo.sideOpen'
 const SIDE_FOLD_KEY = 'corral.convo.sideFold'
 const SIDE_PARENT_FOLD_KEY = 'corral.convo.parentFold'
+const SIDE_IDLE_OPEN_KEY = 'corral.convo.idleOpen'
 // Which agents' background tasks are opened out under their rows (UI item 8): kept on this device.
 const SIDE_TASKS_OPEN_KEY = 'corral.convo.tasksOpen'
 const TASKS_SHOWN = 6 // listed opened out, before "N more"
@@ -5242,6 +5255,19 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
   const [folded, setFoldedNow] = useState<string[]>(() => keptNames(SIDE_FOLD_KEY))
   // Which parent rows have their nested children folded shut.
   const [parentFolded, setParentFoldedNow] = useState<string[]>(() => keptNames(SIDE_PARENT_FOLD_KEY))
+  // Which expanded parent rows have their excess idle children expanded out.
+  const [idleExpanded, setIdleExpandedNow] = useState<string[]>(() => keptNames(SIDE_IDLE_OPEN_KEY))
+  // Track narrow phone viewport (< 760px) for parent row subagent progress badge.
+  const [narrowScreen, setNarrowScreen] = useState(() => (typeof window !== 'undefined' ? window.matchMedia('(max-width: 759.98px)').matches : false))
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const mq = window.matchMedia('(max-width: 759.98px)')
+    const on = () => setNarrowScreen(mq.matches)
+    on()
+    mq.addEventListener('change', on)
+    return () => mq.removeEventListener('change', on)
+  }, [])
+  const showPhoneProgress = showMobileChildProgress(narrowScreen ? 390 : 820, flat)
   // Hover preview card for desktop pointers (replaces the raw multi-line OS title tooltip).
   // (Which have words typed and not sent: told by drafts.ts as one comes or goes.)
   const [, setDraftsSeen] = useState(0)
@@ -5312,18 +5338,24 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
       keepNames(SIDE_PARENT_FOLD_KEY, next)
       return next
     })
+  const toggleIdleExpanded = (key: string) =>
+    setIdleExpandedNow((f) => {
+      const next = f.includes(key) ? f.filter((x) => x !== key) : [...f, key]
+      keepNames(SIDE_IDLE_OPEN_KEY, next)
+      return next
+    })
   // What it is searched for (by its title, where it is, its program, project or session): the
   // rest goes, and no group is folded.
   const [own, setOwn] = useState('')
   const query = given ?? own
   const setQuery = onQuery ?? setOwn
   // (Not a group opened or shut by a tap, nor a search typed or order switched: the change is the person's own.)
-  useFlip(groupsEl, query.trim() + '|' + open.join() + '|' + folded.join() + '|' + parentFolded.join() + '|' + prefs.sidebarGroup + '|' + prefs.sidebarSort + '|' + (prefs.pinFixedOrder ? '1' : '0') + '|' + (prefs.sidebarNestChildren ? '1' : '0'))
+  useFlip(groupsEl, query.trim() + '|' + open.join() + '|' + folded.join() + '|' + parentFolded.join() + '|' + idleExpanded.join() + '|' + prefs.sidebarGroup + '|' + prefs.sidebarSort + '|' + (prefs.pinFixedOrder ? '1' : '0') + '|' + (prefs.sidebarNestChildren ? '1' : '0'))
   // (Held as it was when the switcher opened: its status and time; whether it
   // is pinned, as it is now; liveStatus stays real-time so approvals always surface.)
   const at = (r: ConvoListRow): ConvoListRow => {
     const p = placed?.get(r.key)
-    return p ? { ...p, liveStatus: r.liveStatus ?? r.status, pinned: r.pinned, parentKey: r.parentKey, lineageSource: r.lineageSource } : asHeld(r)
+    return p ? { ...p, liveStatus: r.liveStatus ?? r.status, pinned: r.pinned, parentKey: r.parentKey, lineageSource: r.lineageSource, createdAt: r.createdAt } : asHeld(r)
   }
   // (Placed: in their order then, ties too; new ones after.)
   const first = placed ? [...placed.keys()] : []
@@ -5334,6 +5366,39 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
   const hiddenBlocked = query.trim() ? rows.filter((r) => isLiveBlocked(r) && !foundKeys.has(r.key)) : []
   const inOrder = placed ? [...found].sort((a, b) => place(a) - place(b)) : found
   const groups = buildAgentGroups(inOrder.map(at), { ...orderOpts, allKeys: rows.map((r) => r.key) })
+  // Direct/descendant children per parent from all rows, used on narrow (< 760px)
+  // phone lists even when sidebarNestChildren is turned off.
+  const allKidsByParent = useMemo(() => {
+    const map = new Map<string, ConvoListRow[]>()
+    if (!showPhoneProgress) return map
+    const byKey = new Map<string, ConvoListRow>()
+    for (const r of rows) byKey.set(r.key, r)
+    for (const r of rows) {
+      if (!r.parentKey || r.parentKey === r.key) continue
+      let cur: string | undefined = r.parentKey
+      let root: string | undefined
+      const seen = new Set<string>([r.key])
+      let steps = 0
+      while (cur && steps < 16) {
+        if (seen.has(cur)) {
+          root = undefined
+          break
+        }
+        seen.add(cur)
+        const p = byKey.get(cur)
+        if (!p) break
+        root = p.key
+        cur = p.parentKey
+        steps++
+      }
+      if (root) {
+        const list = map.get(root) ?? []
+        list.push(r)
+        map.set(root, list)
+      }
+    }
+    return map
+  }, [rows, showPhoneProgress])
   const showBar = rows.length > SEARCH_FROM || !!query || !!search || !!showSearch
   const showOrder = rows.length > 1
   // Up and Down from its search box go through the rows as they are shown, Return opens the one marked — the
@@ -5557,7 +5622,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
             </button>
           </div>
         )
-        const renderRow = (r: ConvoListRow, sub?: { count: number; collapsed: boolean; dot: string; onToggle: () => void }) => {
+        const renderRow = (r: ConvoListRow, sub?: { count: number; collapsed: boolean; dot: string; onToggle: () => void }, progressKids?: ConvoListRow[]) => {
           const isChild = r.nestDepth === 1
           const isNestedVisual = !!g.tree || isChild
           const { cliAgents, bgTasks: otherTasks } = splitRowTasks(r.tasks)
@@ -5589,10 +5654,16 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
           // (Words typed to it and not sent, it not in front: "Draft" where its time was, a pencil
           // before — as a chat app marks one; no more weight than its time had. Doc UI item 20, 11-26.)
           const drafted = !r.current && hasAgentDraft(r.key)
+          const mobileProgress = showPhoneProgress && !isChild ? childProgressOf(progressKids ?? [], cliAgents.length) : null
           const whenEl =
-            since || bgWords || drafted || (!flat && mark) ? (
+            since || bgWords || drafted || mobileProgress || (!flat && mark) ? (
               <span className="convo-list-when">
                 {!flat && mark && <span className={'convo-list-sdot is-' + mark} aria-hidden="true" />}
+                {mobileProgress && (
+                  <span className="convo-list-subprog">
+                    {t('convo.lineage.mobileProgress', { done: mobileProgress.done, total: mobileProgress.total })}
+                  </span>
+                )}
                 {/* (The words in their own span: a single-line row's menu button
                     takes their place on hover or focus, and its mark stays.) */}
                 {(bgWords || since || drafted) && (
@@ -5865,10 +5936,20 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
               i++
             }
             const allKids = childMap.get(r.key) ?? kidsInList
+            const progressKids = allKids.length > 0 ? allKids : allKidsByParent.get(r.key)
             const { cliAgents } = splitRowTasks(r.tasks)
             const totalKids = kidsInList.length + cliAgents.length
             const isParentCollapsed = !query.trim() && parentFolded.includes(r.key)
-            const visibleKids = isParentCollapsed ? kidsInList.filter((k) => k.current || isLiveBlocked(k)) : kidsInList
+            const isIdleOpen = idleExpanded.includes(r.key)
+            const idleSplit = !isParentCollapsed && !query.trim() ? splitIdleChildren(kidsInList, isIdleOpen) : null
+            const visibleKids = isParentCollapsed
+              ? kidsInList.filter((k) => k.current || isLiveBlocked(k))
+              : idleSplit
+                ? idleSplit.visible
+                : kidsInList
+            const foldedIdleCount = idleSplit ? idleSplit.folded.length : 0
+            const canCollapseIdle = !!idleSplit && isIdleOpen && idleSplit.foldableCount > IDLE_CHILDREN_KEEP
+            const foldRowKey = idleFoldKey(r.key)
             const visibleCli = visibleCliAgents(r, query, isParentCollapsed, matchQuery)
             const subDot = isParentCollapsed
               ? allKids.some(isLiveBlocked)
@@ -5884,11 +5965,38 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                   totalKids > 0
                     ? { count: totalKids, collapsed: isParentCollapsed, dot: subDot, onToggle: () => toggleParentFolded(r.key) }
                     : undefined,
+                  progressKids,
                 )}
-                {(visibleCli.length > 0 || visibleKids.length > 0) && (
+                {(visibleCli.length > 0 || visibleKids.length > 0 || foldedIdleCount > 0 || canCollapseIdle) && (
                   <div className="convo-list-children">
                     {visibleCli.map((x) => renderCliChild(r, x))}
                     {visibleKids.map((k) => renderRow(k))}
+                    {(foldedIdleCount > 0 || canCollapseIdle) && (
+                      <div key={foldRowKey} className="convo-list-item is-nested is-child is-single is-idle-fold">
+                        <button
+                          type="button"
+                          className={'convo-list-row is-nested is-child is-idle-fold' + (canCollapseIdle ? ' is-open' : '') + (hi === foldRowKey ? ' is-hi' : '')}
+                          data-row={foldRowKey}
+                          aria-expanded={canCollapseIdle}
+                          onClick={() => {
+                            clearRowTip()
+                            toggleIdleExpanded(r.key)
+                          }}
+                          onKeyDown={rowNav}
+                        >
+                          {canCollapseIdle ? (
+                            <ChevronDown size={14} className="convo-idle-fold-chev" aria-hidden="true" />
+                          ) : (
+                            <ChevronRight size={14} className="convo-idle-fold-chev" aria-hidden="true" />
+                          )}
+                          <span className="convo-idle-fold-label">
+                            {canCollapseIdle
+                              ? t('convo.lineage.idleFoldLess')
+                              : t(foldedIdleCount === 1 ? 'convo.lineage.idleFold1' : 'convo.lineage.idleFold', { n: foldedIdleCount })}
+                          </span>
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
               </Fragment>,
@@ -7122,6 +7230,7 @@ export const recapText = (s: string) => s.replace(/\s*\((?:disable|turn off)[^()
 type Sub = { agent: string; title?: string; cli?: string; since?: number }
 const OpenSub = createContext<((s: Sub) => void) | undefined>(undefined)
 const SubReadOnlyHint = createContext<string | undefined>(undefined)
+const SubSummaryCtx = createContext<{ running: ConvoRunning[]; scanOf?: string }>({ running: [] })
 // The turn under way, as Claude Code's spinner line says it beside its seconds — "(9s · ↓ 1.2k tokens · thinking
 // with high effort)": the tokens written so far and how hard it thinks, for the line of the step under way (doc UI 30).
 const TurnLive = createContext<{ out?: number; effort?: string }>({})
@@ -7265,6 +7374,7 @@ function SubPanel({ of, sub, depth, live, nav, onOpen, onBack, onClose, active, 
   // What it handed back is its answer, shown as one, not a step among the steps.
   const { steps, report } = useMemo(() => subReport(c.entries), [c.entries])
   const list = useMemo(() => items(steps, going, going), [steps, going])
+  const subPanelSummaryCtx = useMemo(() => ({ running: c.running, scanOf: undefined }), [c.running])
   // (How it stands now, while it goes on: read off its log with the others': subscan.ts — native Claude subagents only.)
   const scanned = useSubScan(active && !isCli ? of : undefined, going, true).find((a) => a.id === sub.agent)
   useTick(going) // (its time said goes on)
@@ -7379,6 +7489,7 @@ function SubPanel({ of, sub, depth, live, nav, onOpen, onBack, onClose, active, 
           {!c.failed && !c.loading && list.length === 0 && <p className="convo-older">{t('sub.empty')}</p>}
           <PeerCtx.Provider value={subPeerCtx}>
           <OpenSub.Provider value={isCli ? undefined : onOpen}>
+            <SubSummaryCtx.Provider value={subPanelSummaryCtx}>
             <SubReadOnlyHint.Provider value={cliNestedHint}>
             <WordsAsWritten.Provider value={true}>
             {list.map((it) => (
@@ -7395,6 +7506,7 @@ function SubPanel({ of, sub, depth, live, nav, onOpen, onBack, onClose, active, 
               </section>
             )}
             </SubReadOnlyHint.Provider>
+            </SubSummaryCtx.Provider>
           </OpenSub.Provider>
           </PeerCtx.Provider>
         </div>
@@ -8125,6 +8237,121 @@ function LiveFigures({ secs, live, thinking }: { secs: string; live: boolean; th
   return said ? <span className="convo-live-time">{said}</span> : null
 }
 
+function SubagentBatch({ tools, live, startTimes }: { tools: ConvoTool[]; live: boolean; startTimes: Map<ConvoTool, number> }) {
+  const [expanded, setExpanded] = useState(false)
+  const { running, scanOf } = useContext(SubSummaryCtx)
+  const openSub = useContext(OpenSub)
+  const subReadOnlyHint = useContext(SubReadOnlyHint)
+  const hasRunning = tools.some((tl) => (!!tl.agent_id && running.some((r) => r.kind === 'agent' && r.id === tl.agent_id)) || (!tl.done && live))
+  const hasRunningNative = hasRunning && tools.some((tl) => !!tl.agent_id && running.some((r) => r.kind === 'agent' && !r.agent && r.id === tl.agent_id))
+  // Request detail-level subscan ONLY while expanded and at least one native subagent is running.
+  const scan = useSubScan(scanOf, expanded && hasRunningNative, true)
+  const now = useTick(hasRunning)
+  const summary = summarizeDispatchedSubagents(tools, {
+    live,
+    running,
+    scanned: expanded ? scan : undefined,
+    startTimes,
+    now,
+  })
+  if (!summary) return null
+  return (
+    <div className={'convo-subbatch' + (expanded ? ' is-open' : '')}>
+      <button
+        type="button"
+        className="convo-subbatch-head"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((v) => !v)}
+      >
+        <ChevronRight size={14} className="convo-subbatch-chev" aria-hidden="true" />
+        <span className="convo-subbatch-sum">
+          <span className="convo-subbatch-lead">{t('convo.subBatch.dispatched', { n: summary.total })}</span>
+          {summary.runningCount > 0 && (
+            <>
+              <span className="convo-subbatch-sep" aria-hidden="true"> · </span>
+              <span className="convo-subbatch-stat is-running">{t('convo.subBatch.running', { n: summary.runningCount })}</span>
+            </>
+          )}
+          {summary.doneCount > 0 && (
+            <>
+              <span className="convo-subbatch-sep" aria-hidden="true"> · </span>
+              <span className="convo-subbatch-stat is-done">{t('convo.subBatch.done', { n: summary.doneCount })}</span>
+            </>
+          )}
+          {summary.failedCount > 0 && (
+            <>
+              <span className="convo-subbatch-sep" aria-hidden="true"> · </span>
+              <span className="convo-subbatch-stat is-failed">{t('convo.subBatch.failed', { n: summary.failedCount })}</span>
+            </>
+          )}
+          {summary.totalDurationMs !== undefined && (
+            <>
+              <span className="convo-subbatch-sep" aria-hidden="true"> · </span>
+              <span className="convo-subbatch-time">{duration(summary.totalDurationMs)}</span>
+            </>
+          )}
+          {summary.totalTokens !== undefined && (
+            <>
+              <span className="convo-subbatch-sep" aria-hidden="true"> · </span>
+              <span className="convo-subbatch-time">{t('convo.bgTokens', { n: tokens(summary.totalTokens) })}</span>
+            </>
+          )}
+        </span>
+      </button>
+      {expanded && (
+        <ul className="convo-subbatch-list">
+          {summary.items.map((item, i) => {
+            const canOpen = !!(item.agentId && openSub)
+            const meta = [
+              item.tokens ? t('convo.bgTokens', { n: tokens(item.tokens) }) : '',
+              item.durationMs !== undefined ? duration(item.durationMs) : '',
+            ]
+              .filter(Boolean)
+              .join(' · ')
+            const preview = item.resultLine || (item.status === 'running' ? scanNow(item.scan) : '')
+            const statusLabel = t(`convo.subBatch.status.${item.status}` as I18nKey)
+            const inner = (
+              <>
+                <span className={'convo-subbatch-dot is-' + item.status} aria-hidden="true" />
+                <span className="sr-only">{statusLabel}</span>
+                <span className="convo-subbatch-body">
+                  <span className="convo-subbatch-top">
+                    <span className="convo-subbatch-title">{item.title}</span>
+                    {meta && <span className="convo-subbatch-meta">{meta}</span>}
+                  </span>
+                  {preview && (
+                    <span className="convo-subbatch-res" title={preview}>
+                      {preview}
+                    </span>
+                  )}
+                </span>
+              </>
+            )
+            return (
+              <li key={item.tool.id ?? i} className="convo-subbatch-item">
+                {canOpen ? (
+                  <button
+                    type="button"
+                    className="convo-subbatch-row"
+                    title={t('sub.open')}
+                    onClick={() => openSub!({ agent: item.agentId!, title: item.title })}
+                  >
+                    {inner}
+                  </button>
+                ) : (
+                  <div className="convo-subbatch-row is-static" title={item.agentId && subReadOnlyHint ? subReadOnlyHint : undefined}>
+                    {inner}
+                  </div>
+                )}
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </div>
+  )
+}
+
 function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work' }>; open: boolean; onToggle: (key: string, open: boolean) => void; onCopy: (s: string) => void }) {
   const [workEl, setWorkEl] = useState<HTMLDivElement | null>(null)
   const seen = useSeen(workEl)
@@ -8164,6 +8391,17 @@ function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work'
   const openSub = useContext(OpenSub)
   const subReadOnlyHint = useContext(SubReadOnlyHint)
   const sent = tools.filter((tl) => category(tl.name) === 'agent' && tl.title)
+  const sentStartTimes = useMemo(() => {
+    const map = new Map<ConvoTool, number>()
+    if (sent.length < 2) return map
+    for (const s of it.steps) {
+      if (!isNote(s) && s.tool && category(s.tool.name) === 'agent') {
+        const at = ms(partTime.get(s))
+        if (at > 0) map.set(s.tool, at)
+      }
+    }
+    return map
+  }, [it.steps, sent.length])
   const lastThought = tools.length
     ? it.steps.findLast((x): x is ConvoPart => !isNote(x) && x.kind === 'thinking' && !!x.text?.trim())
     : undefined
@@ -8252,7 +8490,8 @@ function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work'
         )}
       </button>
       {!open && lastThought && <p className="convo-work-said" title={shownLastThoughtText}>{thoughtTitle(shownLastThoughtText)}</p>}
-      {!open && sent.length > 0 && (
+      {!open && sent.length >= 2 && <SubagentBatch tools={sent} live={!!it.live} startTimes={sentStartTimes} />}
+      {!open && sent.length === 1 && (
         <ul className="convo-work-sent">
           {sent.slice(0, SENT_SHOWN).map((tl, i) => (
             <li key={tl.id ?? i}>

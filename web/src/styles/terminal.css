@@ -1508,6 +1508,85 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 .convo-work-sent .link-btn { color: inherit; font: inherit; }
 .convo-work-sent .link-btn:hover { color: var(--term-fg); }
 .convo-work-sent-more { color: var(--term-fg-way); }
+/* Multi-subagent dispatch summary card (shown when a turn dispatches >= 2 subagents). */
+.convo-subbatch {
+  margin: 4px 0 0 24px; max-width: calc(100% - 24px); min-width: 0;
+  border: 1px solid var(--term-line); border-radius: var(--r);
+  background: color-mix(in srgb, var(--term-fg) 3%, var(--term-bg));
+  overflow: hidden;
+}
+.convo-subbatch-head {
+  display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0;
+  padding: 6px 10px; border: 0; background: none; color: var(--term-fg-2);
+  font-family: inherit; font-size: var(--fs-note); line-height: var(--lh-note);
+  text-align: left; cursor: pointer;
+}
+.convo-subbatch-head:hover { background: var(--term-row-hover); color: var(--term-fg); }
+.convo-subbatch-head:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: -2px; border-radius: var(--r); }
+.convo-subbatch-chev { flex: none; color: var(--term-fg-3); transition: transform 0.15s var(--ease); }
+.convo-subbatch.is-open .convo-subbatch-chev { transform: rotate(90deg); }
+.convo-subbatch-sum {
+  flex: 1 1 auto; min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 0;
+  overflow-wrap: anywhere;
+}
+.convo-subbatch-lead { font-weight: 500; color: var(--term-fg); }
+.convo-subbatch-sep { color: var(--term-fg-3); white-space: pre; }
+.convo-subbatch-stat { font-weight: 500; white-space: nowrap; }
+.convo-subbatch-stat.is-running { color: var(--term-accent-text); }
+.convo-subbatch-stat.is-done { color: var(--term-ok-text); }
+.convo-subbatch-stat.is-failed { color: var(--term-danger-text); }
+.convo-subbatch-time { color: var(--term-fg-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.convo-subbatch-list {
+  list-style: none; margin: 0; padding: 4px 0;
+  border-top: 1px solid var(--term-line); display: flex; flex-direction: column;
+}
+.convo-subbatch-item { min-width: 0; }
+.convo-subbatch-row {
+  display: flex; align-items: flex-start; gap: 8px; width: 100%; min-width: 0;
+  padding: 6px 10px; border: 0; background: none; color: var(--term-fg);
+  font-family: inherit; font-size: var(--fs-note); line-height: var(--lh-note);
+  text-align: left; cursor: pointer;
+}
+.convo-subbatch-row:hover:not(.is-static) { background: var(--term-row-hover); }
+.convo-subbatch-row:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: -2px; }
+.convo-subbatch-row.is-static { cursor: default; }
+.convo-subbatch-dot {
+  flex: none; width: 6px; height: 6px; margin-top: 6px; border-radius: 50%;
+  background: var(--term-fg-3);
+}
+.convo-subbatch-dot.is-running { background: var(--term-accent-text); animation: agent-dot 1.6s ease-in-out infinite; }
+.convo-subbatch-dot.is-done { background: var(--term-ok-text); }
+.convo-subbatch-dot.is-failed { background: var(--term-danger-text); }
+.convo-subbatch-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.convo-subbatch-top { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.convo-subbatch-title {
+  flex: 1 1 auto; min-width: 0; font-weight: 500; color: var(--term-fg);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.convo-subbatch-meta {
+  flex: none; color: var(--term-fg-3); font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.convo-subbatch-res {
+  min-width: 0; color: var(--term-fg-way);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+@media (max-width: 640px) {
+  .convo-subbatch { margin-left: 0; max-width: 100%; }
+}
+@media (pointer: coarse) {
+  .convo-subbatch-head { min-height: 44px; padding: 10px 12px; }
+  .convo-subbatch-row { min-height: 44px; padding: 10px 12px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .convo-subbatch-chev { transition: none; }
+  .convo-subbatch-dot.is-running { animation: none; }
+}
+@media (forced-colors: active) {
+  .convo-subbatch { border-color: CanvasText; }
+  .convo-subbatch-dot, .convo-subbatch-dot.is-done { forced-color-adjust: none; background: CanvasText; animation: none; }
+  .convo-subbatch-dot.is-running { background: none; box-shadow: inset 0 0 0 1.5px CanvasText; }
+  .convo-subbatch-dot.is-failed { border-radius: 0; transform: rotate(45deg); }
+}
 @media (pointer: coarse) { .convo-work-head, .convo-step-head { padding: 8px 0; } }
 .convo-work-head:hover, .convo-step-head:hover { color: var(--term-fg); }
 /* (A run with nothing yet to open: a line, not a button.) */
@@ -2421,6 +2500,16 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-list-row.is-child { padding: 4px 8px; gap: 8px; }
 .convo-list-row.is-child .agent-icon { margin-top: 0; }
 .convo-list-row.is-child .convo-list-title { font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 500; }
+.convo-list-row.is-idle-fold {
+  align-items: center; color: var(--term-fg-3);
+  font-size: var(--fs-note); line-height: var(--lh-note);
+}
+.convo-list-row.is-idle-fold:hover, .convo-list-row.is-idle-fold:focus-visible { color: var(--term-fg-2); }
+.convo-idle-fold-chev { flex: none; color: inherit; }
+.convo-idle-fold-label {
+  flex: 1 1 auto; min-width: 0; font-weight: 400;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .convo-list-item.is-child.is-single > .convo-list-row { align-items: center; }
 .convo-list-item.is-child.is-single .convo-list-line { align-items: center; }
 .convo-list-item.is-child.is-single > .convo-list-actions { top: 2px; right: 4px; }
@@ -2657,6 +2746,17 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 /* (Its time beside it in the plain grey: one colour of meaning in the line, not the background's and a status's.) */
 .convo-list-row .convo-list-when:has(.convo-list-bg) { color: var(--term-fg-3); font-weight: 400; }
 .convo-list-draft { display: inline-flex; align-items: center; gap: 3px; color: var(--term-fg-2); font-weight: 400; }
+/* Mobile (< 760px) flat-list parent progress pill beside timestamp. */
+.convo-list-subprog {
+  flex: none; display: inline-flex; align-items: center;
+  padding: 0 6px; border-radius: 999px;
+  background: color-mix(in srgb, var(--term-fg) 7%, transparent);
+  color: var(--term-fg-2);
+  font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500;
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+@media (min-width: 760px) { .convo-list-subprog { display: none; } }
+@media (forced-colors: active) { .convo-list-subprog { border: 1px solid CanvasText; } }
 .convo-list-meta { display: flex; align-items: baseline; gap: 8px; min-width: 0; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-3); }
 .convo-list-meta .convo-list-where { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* The one being read: a shade and heavier letters, no colour (its title is
@@ -2775,7 +2875,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-spin.is-small { width: 9px; height: 9px; margin: 0; border-width: 1.5px; flex: none; }
 @media (pointer: coarse) {
   .convo-list-row { padding: 10px 12px; }
-  .convo-list-row.is-child { min-height: 44px; padding: 10px 10px; }
+  .convo-list-row.is-child, .convo-list-row.is-idle-fold { min-height: 44px; padding: 10px 10px; }
   .convo-list-item.is-child.is-single > .convo-list-actions { top: 8px; }
   .convo-list-actions { top: 8px; right: 10px; }
   .convo-list-subpill { position: relative; height: 22px; padding: 0 8px; }

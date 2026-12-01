@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/store"
@@ -489,5 +490,150 @@ func TestLineageExtractorHeredocAndForLoop(t *testing.T) {
 	// 3. Unterminated heredoc must be rejected.
 	if intent := ex.classifyHerdrCommand("cat <<'EOF'\nhello\nherdr pane split --json"); intent.valid {
 		t.Fatalf("unterminated heredoc must be rejected, got %+v", intent)
+	}
+}
+
+func TestLineageDecorateCreatedAt(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	// Use recent timestamps so active-aware 30-day TTL pruning keeps all seeded rows.
+	base := time.Now().UnixMilli() - 60_000
+	tC1Edge, tC1Born := base+10_000, base+12_000
+	tC2Born, tC2Edge := base+15_000, base+25_000
+	tC3Edge := base + 30_000
+	tSoloBorn := base + 18_000
+
+	// Seed persisted lineage rows with explicit created_at timestamps:
+	// - child1: corral_spawn earlier than in-memory born
+	// - child2: tool_log later than in-memory born
+	// - child3: persisted with no in-memory born (simulating post-restart)
+	edges := []store.AgentLineage{
+		{
+			OwnerID: 1, HostID: 10, Server: "srv-created",
+			ChildPane: "w1:p2", ChildTermID: "term-c1",
+			ParentPane: "w1:p1", ParentTermID: "term-p",
+			Source: store.LineageCorralSpawn, State: store.LineageConfirmed,
+			CreatedAt: tC1Edge, UpdatedAt: tC1Edge,
+		},
+		{
+			OwnerID: 1, HostID: 10, Server: "srv-created",
+			ChildPane: "w1:p3", ChildTermID: "term-c2",
+			ParentPane: "w1:p1", ParentTermID: "term-p",
+			Source: store.LineageToolLog, State: store.LineageConfirmed,
+			CreatedAt: tC2Edge, UpdatedAt: tC2Edge,
+		},
+		{
+			OwnerID: 1, HostID: 10, Server: "srv-created",
+			ChildPane: "w1:p4", ChildTermID: "term-c3",
+			ParentPane: "w1:p1", ParentTermID: "term-p",
+			Source: store.LineageMetadata, State: store.LineageConfirmed,
+			CreatedAt: tC3Edge, UpdatedAt: tC3Edge,
+		},
+	}
+	for _, e := range edges {
+		if _, err := h.srv.store.UpsertAgentLineage(ctx, e); err != nil {
+			t.Fatalf("upsert edge %s: %v", e.ChildPane, err)
+		}
+	}
+
+	lt := &lineageTracker{
+		srv:          h.srv,
+		ownerID:      1,
+		hostID:       10,
+		server:       "srv-created",
+		socket:       "/run/herdr/sc.sock",
+		herdrSession: "default",
+		live:         map[string]livePaneInfo{},
+		termToPane:   map[string]string{},
+		knownPanes:   map[string]bool{},
+		paneLogs:     map[string]knownPaneLog{},
+		probedSize:   map[string]int64{},
+	}
+
+	// Initial snapshot: parent and child3 were already running before the gateway
+	// began watching, so neither gets an in-memory born timestamp.
+	snapInit := &herdr.Snapshot{
+		Version:    "0.8.0",
+		Workspaces: []herdr.Workspace{{ID: "w1", Label: "main", Number: 1}},
+		Agents: []herdr.Pane{
+			{ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", AgentStatus: "idle", TerminalID: "term-p"},
+			{ID: "w1:p4", WorkspaceID: "w1", Agent: "claude", AgentStatus: "idle", TerminalID: "term-c3"},
+		},
+	}
+	lt.OnSnapshot(ctx, snapInit)
+
+	// Second snapshot: child1, child2, and solo appear while watching.
+	snap := &herdr.Snapshot{
+		Version:    "0.8.0",
+		Workspaces: []herdr.Workspace{{ID: "w1", Label: "main", Number: 1}},
+		Agents: []herdr.Pane{
+			{ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", AgentStatus: "idle", TerminalID: "term-p"},
+			{ID: "w1:p2", WorkspaceID: "w1", Agent: "claude", AgentStatus: "idle", TerminalID: "term-c1"},
+			{ID: "w1:p3", WorkspaceID: "w1", Agent: "claude", AgentStatus: "working", TerminalID: "term-c2"},
+			{ID: "w1:p4", WorkspaceID: "w1", Agent: "claude", AgentStatus: "idle", TerminalID: "term-c3"},
+			{ID: "w1:p5", WorkspaceID: "w1", Agent: "claude", AgentStatus: "idle", TerminalID: "term-solo"},
+		},
+	}
+	lt.OnSnapshot(ctx, snap)
+
+	// Override in-memory born timestamps deterministically to test min(born, edge.created_at).
+	lt.mu.Lock()
+	lt.born["term-c1"] = tC1Born
+	lt.born["term-c2"] = tC2Born
+	lt.born["term-solo"] = tSoloBorn
+	lt.mu.Unlock()
+
+	sum := summarize("default", snap, &agentTimes{at: map[string]agentTime{}}, false)
+	lt.decorate(&sum)
+
+	byPane := map[string]herdrAgent{}
+	for _, a := range sum.Workspaces[0].Agents {
+		byPane[a.PaneID] = a
+	}
+
+	// Parent was pre-existing and has no born entry -> CreatedAt stays 0 (omitted in JSON).
+	if byPane["w1:p1"].CreatedAt != 0 {
+		t.Fatalf("expected parent created_at=0, got %d", byPane["w1:p1"].CreatedAt)
+	}
+	// child1: persisted edge created_at < born -> tC1Edge.
+	if byPane["w1:p2"].CreatedAt != tC1Edge {
+		t.Fatalf("expected child1 created_at=%d, got %d", tC1Edge, byPane["w1:p2"].CreatedAt)
+	}
+	// child2: born < delayed tool_log edge created_at -> tC2Born.
+	if byPane["w1:p3"].CreatedAt != tC2Born {
+		t.Fatalf("expected child2 created_at=%d, got %d", tC2Born, byPane["w1:p3"].CreatedAt)
+	}
+	// child3: no in-memory born -> falls back to persisted agent_lineage.created_at.
+	if byPane["w1:p4"].CreatedAt != tC3Edge {
+		t.Fatalf("expected child3 created_at=%d, got %d", tC3Edge, byPane["w1:p4"].CreatedAt)
+	}
+	// non-child pane with born -> tSoloBorn.
+	if byPane["w1:p5"].CreatedAt != tSoloBorn {
+		t.Fatalf("expected solo pane created_at=%d, got %d", tSoloBorn, byPane["w1:p5"].CreatedAt)
+	}
+
+	// Verify wire JSON format: created_at present for populated agents, omitted when 0.
+	raw, err := json.Marshal(sum)
+	if err != nil {
+		t.Fatalf("marshal summary: %v", err)
+	}
+	var decoded struct {
+		Workspaces []struct {
+			Agents []map[string]any `json:"agents"`
+		} `json:"workspaces"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal summary: %v", err)
+	}
+	agents := decoded.Workspaces[0].Agents
+	if _, has := agents[0]["created_at"]; has {
+		t.Fatalf("expected parent created_at omitted from JSON, got %v", agents[0])
+	}
+	if got := int64(agents[1]["created_at"].(float64)); got != tC1Edge {
+		t.Fatalf("expected child1 JSON created_at=%d, got %d", tC1Edge, got)
+	}
+	if got := int64(agents[3]["created_at"].(float64)); got != tC3Edge {
+		t.Fatalf("expected child3 JSON created_at=%d, got %d", tC3Edge, got)
 	}
 }

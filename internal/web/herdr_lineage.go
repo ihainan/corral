@@ -777,6 +777,7 @@ type lineageEdge struct {
 	parentTermID  string
 	parentSession string
 	source        string
+	createdAt     int64
 }
 
 // resolveLineageEdges computes valid, cycle-free confirmed parent-child edges
@@ -810,6 +811,7 @@ func resolveLineageEdges(rows []store.AgentLineage, live map[string]livePaneInfo
 			parentTermID:  r.ParentTermID,
 			parentSession: r.ParentSession,
 			source:        r.Source,
+			createdAt:     r.CreatedAt,
 		}
 	}
 	if len(byChild) == 0 {
@@ -911,8 +913,8 @@ func (t *lineageTracker) waitParent(ctx context.Context, pane string) (string, b
 }
 
 // decorate populates ParentPane, ParentTermID, ParentSession, LineageSource,
-// and TerminalID on each live herdrAgent in sum, enforcing symmetric occupant
-// identity binding for both child and parent.
+// TerminalID, and CreatedAt on each live herdrAgent in sum, enforcing symmetric
+// occupant identity binding for both child and parent.
 func (t *lineageTracker) decorate(sum *herdrSummary) {
 	if t == nil || sum == nil {
 		return
@@ -922,6 +924,10 @@ func (t *lineageTracker) decorate(sum *herdrSummary) {
 	live := make(map[string]livePaneInfo, len(t.live))
 	for k, v := range t.live {
 		live[k] = v
+	}
+	born := make(map[string]int64, len(t.born))
+	for k, v := range t.born {
+		born[k] = v
 	}
 	t.mu.Unlock()
 
@@ -941,14 +947,25 @@ func (t *lineageTracker) decorate(sum *herdrSummary) {
 	for wi := range sum.Workspaces {
 		for ai := range sum.Workspaces[wi].Agents {
 			a := &sum.Workspaces[wi].Agents[ai]
-			if info, ok := live[a.PaneID]; ok && info.TerminalID != "" {
-				a.TerminalID = info.TerminalID
+			var bornAt int64
+			if info, ok := live[a.PaneID]; ok {
+				if info.TerminalID != "" {
+					a.TerminalID = info.TerminalID
+				}
+				bornAt = born[bornKey(info)]
 			}
 			if e, ok := safe[a.PaneID]; ok {
 				a.ParentPane = e.parentPane
 				a.ParentTermID = e.parentTermID
 				a.ParentSession = e.parentSession
 				a.LineageSource = e.source
+				if e.createdAt > 0 && (bornAt <= 0 || e.createdAt <= bornAt) {
+					a.CreatedAt = e.createdAt
+				} else if bornAt > 0 {
+					a.CreatedAt = bornAt
+				}
+			} else if bornAt > 0 {
+				a.CreatedAt = bornAt
 			}
 		}
 	}

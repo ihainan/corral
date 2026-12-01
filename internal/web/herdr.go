@@ -102,6 +102,11 @@ type herdrAgent struct {
 	ParentTermID  string `json:"parent_term_id,omitempty"`
 	ParentSession string `json:"parent_session,omitempty"`
 	LineageSource string `json:"lineage_source,omitempty"`
+	// CreatedAt is when this pane's agent (or its confirmed lineage edge) was
+	// created (unix milliseconds): for a confirmed child, the earlier of its
+	// tracked pane birth time and its persisted agent_lineage.created_at; for a
+	// non-child pane born while watched, its tracked birth time. 0 when unknown.
+	CreatedAt int64 `json:"created_at,omitempty"`
 	// WaitKind: when Status is "blocked", the classified wait kind
 	// ("approve", "question", "plan", "confirm", "relogin", "waiting") matching
 	// the shared askTextData.json table; "" when not yet read.
