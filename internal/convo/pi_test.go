@@ -351,6 +351,38 @@ func TestPiPrependPairsOrphansAndFollowsBranch(t *testing.T) {
 	}
 }
 
+func TestPiPrependPropagatesTrimmedWhenOlderEvictedAncestor(t *testing.T) {
+	// 1. Older chunk evicted root via > maxPiNodes hidden nodes; tail links to the
+	// last hidden node -> tracePath in older hits missing parent -> Trimmed()=true.
+	var older strings.Builder
+	older.WriteString(`{"type":"message","id":"root","parentId":null,"message":{"role":"user","content":"ROOT"}}` + "\n")
+	prev := "root"
+	for i := 0; i < 25000; i++ {
+		id := fmt.Sprintf("h%05d", i)
+		fmt.Fprintf(&older, "{\"type\":\"custom\",\"id\":%q,\"parentId\":%q}\n", id, prev)
+		prev = id
+	}
+	newer := fmt.Sprintf(`{"type":"message","id":"tail1","parentId":%q,"message":{"role":"user","content":"TAIL"}}`+"\n", prev)
+
+	tail := NewPi()
+	tail.Feed([]byte(newer))
+	head := NewPi()
+	head.Feed([]byte(older.String()))
+	tail.Prepend(head)
+
+	if !tail.Trimmed() {
+		t.Fatalf("Prepend after older eviction (unresolved olderRootParent): Trimmed() = false, want true")
+	}
+
+	// 2. Older chunk evicted target itself (target not found in head.byID) -> Trimmed()=true.
+	tail2 := NewPi()
+	tail2.Feed([]byte(`{"type":"message","id":"tail2","parentId":"root","message":{"role":"user","content":"TAIL2"}}` + "\n"))
+	tail2.Prepend(head)
+	if !tail2.Trimmed() {
+		t.Fatalf("Prepend after older eviction (target evicted from head): Trimmed() = false, want true")
+	}
+}
+
 func TestPiRetainedNodeMemoryAndByteCap(t *testing.T) {
 	// 1. 64 user messages each containing a 512 KiB base64 image (32 MiB raw):
 	// only image placeholders should be retained, keeping node memory tiny.

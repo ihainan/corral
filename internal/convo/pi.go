@@ -1373,15 +1373,24 @@ func (c *Pi) Prepend(other Parser) {
 		// c's active branch already reached a root (parentId == null).
 		return
 	} else if _, found := o.byID[target]; !found {
-		// The parent is even earlier in the file; nothing from this slice is on the branch.
+		// The parent is even earlier in the file (or was evicted from o).
+		if o.evicted {
+			c.trimmed = true
+		}
 		return
 	}
 
 	olderPath, olderRootParent := o.tracePath(target)
 	if len(olderPath) == 0 {
+		if o.evicted && target != "" {
+			c.trimmed = true
+		}
 		return
 	}
 	c.rootParentID = olderRootParent
+	if o.evicted && olderRootParent != "" {
+		c.trimmed = true
+	}
 
 	// Project only the active-branch segment from o, honoring any context_edit
 	// from c that hides entries in o.

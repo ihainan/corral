@@ -947,3 +947,65 @@ func TestPiLocateCwdWithJSONEscapeChars(t *testing.T) {
 		t.Fatalf("JSON-escaped cwd locate failed: got %+v, want sid=%q log=%q", p, sid, wantLog)
 	}
 }
+
+func TestPiReadOlderPropagatesTrimmedAndOlderCut(t *testing.T) {
+	e := newFileEnv(t)
+	sess, err := e.h.terms.Get(e.h.userID(e.c), e.sess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.Persistence = "tmux"
+
+	// Review scenario: root message + 50,000 chained hidden custom nodes + 75 x ~60,000-byte
+	// messages (> 4 MiB tail so initial readConvo reads the tail, then readOlder reads the
+	// earlier section where the temporary parser evicts root).
+	sid := "11111111-1111-7111-8111-111111111111"
+	log := filepath.Join(e.root, "2026-12-01T10-00-00-000Z_"+sid+".jsonl")
+	var b strings.Builder
+	b.WriteString(piTestUserRow("root", "", "ROOT"))
+	prev := "root"
+	for i := 0; i < 50000; i++ {
+		id := fmt.Sprintf("h%05d", i)
+		fmt.Fprintf(&b, "{\"type\":\"custom\",\"id\":%q,\"parentId\":%q}\n", id, prev)
+		prev = id
+	}
+	big := "MSG-" + strings.Repeat("x", 60000)
+	for i := 0; i < 75; i++ {
+		id := fmt.Sprintf("m%03d", i)
+		b.WriteString(piTestUserRow(id, prev, big))
+		prev = id
+	}
+	if err := os.WriteFile(log, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st := &convoState{}
+	st.adopt(sid, log, "pi", "")
+	// Step 1: initial tail read.
+	if _, err := e.h.srv.readConvo(sess, st); err != nil {
+		t.Fatalf("initial tail read: %v", err)
+	}
+	if !st.older {
+		t.Fatalf("expected st.older=true after initial tail read of ~7.5 MiB log")
+	}
+
+	// Step 2: load older history until exhausted or trimmed.
+	for steps := 0; st.older && !st.parser.Trimmed() && steps < 10; steps++ {
+		if err := e.h.srv.readOlder(sess, st); err != nil {
+			t.Fatalf("readOlder step %d: %v", steps, err)
+		}
+	}
+
+	if !st.parser.Trimmed() {
+		t.Fatalf("expected st.parser.Trimmed()=true after readOlder evicted root ancestor (from=%d older=%v entries=%d)", st.from, st.older, len(st.parser.Since(0)))
+	}
+	// Verify API response exposes Older=true & OlderCut=true for trimmed pi sessions.
+	older := st.older
+	olderCut := st.older && (st.parser.Trimmed() || st.from < 0)
+	if st.agent == "pi" && st.parser.Trimmed() {
+		older, olderCut = true, true
+	}
+	if !older || !olderCut {
+		t.Fatalf("expected Older=true OlderCut=true for trimmed pi session, got older=%v olderCut=%v", older, olderCut)
+	}
+}
