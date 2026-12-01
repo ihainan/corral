@@ -822,7 +822,7 @@ func (s *Server) invalidateFreshMeta(sess *term.Session, pane string, pid, start
 		return
 	}
 	p := ""
-	if sess.Persistence == "herdr" {
+	if sess.CurrentPersistence() == "herdr" {
 		p = pane
 	}
 	s.convos.invalidateFreshMeta(sess.ID, p, pid, start)
@@ -832,7 +832,7 @@ func (s *Server) readFreshAgentScreen(ctx context.Context, sess *term.Session, b
 	if b.Pane == "" {
 		return "", false
 	}
-	if sess.Persistence == "herdr" {
+	if sess.CurrentPersistence() == "herdr" {
 		socket := s.herdrSocks.get(sess.ID)
 		if socket == "" {
 			return "", false
@@ -869,19 +869,19 @@ func (s *Server) readFreshAgentScreen(ctx context.Context, sess *term.Session, b
 	}
 	switch b.Agent {
 	case "agy":
-		res, err := sshx.Exec(ctx, sess.Client(), agyScreenCommand(sess.Persistence, b.Pane, ""), 256<<10, sshx.ExecOptions{})
+		res, err := sshx.Exec(ctx, sess.Client(), agyScreenCommand(sess.CurrentPersistence(), b.Pane, ""), 256<<10, sshx.ExecOptions{})
 		if err != nil {
 			return "", false
 		}
 		return string(res.Out), true
 	case "codex":
-		res, err := sshx.Exec(ctx, sess.Client(), convoColorScreenCommand(sess.Persistence, b.Pane, ""), 256<<10, sshx.ExecOptions{})
+		res, err := sshx.Exec(ctx, sess.Client(), convoColorScreenCommand(sess.CurrentPersistence(), b.Pane, ""), 256<<10, sshx.ExecOptions{})
 		if err != nil {
 			return "", false
 		}
 		return string(res.Out), true
 	default:
-		res, err := sshx.Exec(ctx, sess.Client(), convoScreenCommand(sess.Persistence, b.Pane, ""), 256<<10, sshx.ExecOptions{})
+		res, err := sshx.Exec(ctx, sess.Client(), convoScreenCommand(sess.CurrentPersistence(), b.Pane, ""), 256<<10, sshx.ExecOptions{})
 		if err != nil {
 			return "", false
 		}
