@@ -689,7 +689,7 @@ var errSettingsTooLarge = errors.New("settings too large")
 func (s *Server) apiInviteInfo(w http.ResponseWriter, r *http.Request) {
 	inv, err := s.auth.InviteInfo(r.Context(), r.PathValue("token"))
 	if err != nil {
-		writeError(w, http.StatusNotFound, "bad_invite", "this invite link is invalid, used or expired")
+		writeError(w, http.StatusNotFound, "bad_invite", "this invite link is invalid, used, revoked or expired")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"role": inv.Role, "expires_at": inv.ExpiresAt})
@@ -900,13 +900,14 @@ func (s *Server) apiAdminCreateInvite(w http.ResponseWriter, r *http.Request) {
 	if b.TTLHours <= 0 || b.TTLHours > 24*30 {
 		b.TTLHours = 72
 	}
-	tok, exp, err := s.auth.CreateInvite(r.Context(), currentUser(r), b.Role, truncate(strings.TrimSpace(b.Note), 120), time.Duration(b.TTLHours)*time.Hour)
+	id, tok, exp, err := s.auth.CreateInvite(r.Context(), currentUser(r), b.Role, truncate(strings.TrimSpace(b.Note), 120), time.Duration(b.TTLHours)*time.Hour)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid", err.Error())
 		return
 	}
-	s.audit(r, "invite.create", b.Role, map[string]any{"note": b.Note, "expires_at": exp})
+	s.audit(r, "invite.create", b.Role, map[string]any{"invite": id, "note": b.Note, "expires_at": exp})
 	writeJSON(w, http.StatusOK, map[string]any{
+		"id": id,
 		// (By the way it was asked from: one made from outside opens from outside.)
 		"url":        s.originOf(r) + "/invite/" + tok,
 		"expires_at": exp,
@@ -936,11 +937,13 @@ var auditKinds = map[string][]string{
 	"agents":   {"convo", "agents", "herdr"},
 }
 
-func (s *Server) apiAdminAudit(w http.ResponseWriter, r *http.Request) {
+func (s *Server) parseAuditQuery(r *http.Request, allowBefore bool) (store.AuditQuery, bool) {
 	q := store.AuditQuery{Limit: 100}
-	if v := r.URL.Query().Get("before"); v != "" {
-		if n, err := parseInt(v); err == nil {
-			q.BeforeID = n
+	if allowBefore {
+		if v := r.URL.Query().Get("before"); v != "" {
+			if n, err := parseInt(v); err == nil {
+				q.BeforeID = n
+			}
 		}
 	}
 	if v := r.URL.Query().Get("user"); v != "" {
@@ -963,8 +966,7 @@ func (s *Server) apiAdminAudit(w http.ResponseWriter, r *http.Request) {
 	default:
 		heads, ok := auditKinds[k]
 		if !ok {
-			writeError(w, http.StatusBadRequest, "invalid", "unknown kind")
-			return
+			return q, false
 		}
 		q.Heads = heads
 	}
@@ -974,6 +976,15 @@ func (s *Server) apiAdminAudit(w http.ResponseWriter, r *http.Request) {
 				*p = n
 			}
 		}
+	}
+	return q, true
+}
+
+func (s *Server) apiAdminAudit(w http.ResponseWriter, r *http.Request) {
+	q, ok := s.parseAuditQuery(r, true)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid", "unknown kind")
+		return
 	}
 	entries, err := s.store.ListAudit(r.Context(), q)
 	if err != nil {

@@ -287,18 +287,31 @@ func deleteUserTabs(ctx context.Context, tx *sql.Tx, userID int64) error {
 // EndAccessTx removes every login of the user and every record of their
 // sessions, in one transaction (access ended: nothing opened again for them).
 func (s *Store) EndAccessTx(ctx context.Context, userID int64) error {
+	_, err := s.DeleteAllUserLoginsTx(ctx, userID)
+	return err
+}
+
+// DeleteAllUserLoginsTx removes every login of the user and every open_tabs
+// record in one transaction, returning how many login sessions were deleted.
+// Used both when revoking access and when signing a user out of all devices.
+func (s *Store) DeleteAllUserLoginsTx(ctx context.Context, userID int64) (int64, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM login_sessions WHERE user_id = ?`, userID); err != nil {
-		return err
+	res, err := tx.ExecContext(ctx, `DELETE FROM login_sessions WHERE user_id = ?`, userID)
+	if err != nil {
+		return 0, err
 	}
+	n, _ := res.RowsAffected()
 	if err := deleteUserTabs(ctx, tx, userID); err != nil {
-		return err
+		return 0, err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // LogoutTx removes a login and, where its user has no other valid one left

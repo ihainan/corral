@@ -67,6 +67,9 @@ func (s *Store) SetClock(fn func() time.Time) {
 	s.now = fn
 }
 
+// Now returns the store's current time (respects SetClock in tests).
+func (s *Store) Now() time.Time { return s.now() }
+
 func (s *Store) unix() int64      { return s.now().Unix() }
 func (s *Store) unixMilli() int64 { return s.now().UnixMilli() }
 

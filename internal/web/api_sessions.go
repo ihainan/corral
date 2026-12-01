@@ -748,6 +748,12 @@ func remoteSessionAlreadyGone(persistence string, out []byte) bool {
 	}
 }
 
+type endSessionOpts struct {
+	auditAction string
+	extraAudit  map[string]any
+	closeLocal  func()
+}
+
 // POST /api/sessions/{id}/end
 // Terminates the underlying remote tmux or herdr session on the host (for
 // plain SSH sessions, closes the gateway session directly) and closes the
@@ -764,6 +770,13 @@ func (s *Server) apiEndSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
 		return
 	}
+	s.endSession(w, r, sess, endSessionOpts{
+		auditAction: "session.end",
+		closeLocal:  func() { _ = s.terms.Remove(u.ID, id) },
+	})
+}
+
+func (s *Server) endSession(w http.ResponseWriter, r *http.Request, sess *term.Session, opts endSessionOpts) {
 	// (One snapshot: a late plain-shell fallback between reading the mode and
 	// the herdr name would leave an empty name, which means the default herdr
 	// session, and stop that one instead.)
@@ -778,10 +791,13 @@ func (s *Server) apiEndSession(w http.ResponseWriter, r *http.Request) {
 			"persistence": persistence,
 			"result":      result,
 		}
+		for k, v := range opts.extraAudit {
+			detail[k] = v
+		}
 		if reason != "" {
 			detail["reason"] = reason
 		}
-		s.audit(r.WithContext(actx), "session.end", sess.HostName, detail)
+		s.audit(r.WithContext(actx), opts.auditAction, sess.HostName, detail)
 	}
 
 	switch persistence {
@@ -797,7 +813,7 @@ func (s *Server) apiEndSession(w http.ResponseWriter, r *http.Request) {
 		}
 		ctx, cancel := context.WithDeadline(r.Context(), expiry)
 		defer cancel()
-		resp, err := s.underHostGate(ctx, u.ID, sess.HostID, func(w http.ResponseWriter) {
+		resp, err := s.underHostGate(ctx, sess.OwnerID, sess.HostID, func(w http.ResponseWriter) {
 			if _, err := s.auth.CheckLogin(ctx, loginHash(r)); err != nil {
 				writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
 				return
@@ -824,7 +840,7 @@ func (s *Server) apiEndSession(w http.ResponseWriter, r *http.Request) {
 					if errors.As(err, &xe) {
 						out := strings.TrimSpace(string(idRes.Out))
 						if xe.Status == 11 || out == "missing" {
-							_ = s.terms.Remove(u.ID, id)
+							opts.closeLocal()
 							auditEnd(muxName, "gone", "")
 							writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 							return
@@ -841,7 +857,7 @@ func (s *Server) apiEndSession(w http.ResponseWriter, r *http.Request) {
 				}
 				resolvedID := strings.TrimSpace(string(idRes.Out))
 				if !tmuxSessionIDRE.MatchString(resolvedID) {
-					_ = s.terms.Remove(u.ID, id)
+					opts.closeLocal()
 					auditEnd(muxName, "gone", "")
 					writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 					return
@@ -868,7 +884,7 @@ func (s *Server) apiEndSession(w http.ResponseWriter, r *http.Request) {
 						writeError(w, http.StatusConflict, "session_mismatch", "the tmux session was renamed or replaced on the host")
 						return
 					case xe.Status == 11 || out == "missing":
-						_ = s.terms.Remove(u.ID, id)
+						opts.closeLocal()
 						auditEnd(muxName, "gone", "")
 						writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 						return
@@ -901,7 +917,7 @@ func (s *Server) apiEndSession(w http.ResponseWriter, r *http.Request) {
 				}
 				var xe *sshx.ExitError
 				if errors.As(err, &xe) && remoteSessionAlreadyGone(store.PersistTmux, kRes.Out) {
-					_ = s.terms.Remove(u.ID, id)
+					opts.closeLocal()
 					auditEnd(muxName, "gone", "")
 					writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 					return
@@ -910,7 +926,7 @@ func (s *Server) apiEndSession(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadGateway, "end_failed", "could not end the session on the host")
 				return
 			}
-			_ = s.terms.Remove(u.ID, id)
+			opts.closeLocal()
 			// Because kill-session runs in a detached delayed subshell so it
 			// survives SSH teardown of the attached terminal, its final exit
 			// code is not observed; record "dispatched" rather than "ok".
@@ -936,7 +952,7 @@ func (s *Server) apiEndSession(w http.ResponseWriter, r *http.Request) {
 		if auditName == "" {
 			auditName = "default"
 		}
-		unlock := s.herdrRenameMu.lock([2]int64{u.ID, sess.HostID})
+		unlock := s.herdrRenameMu.lock([2]int64{sess.OwnerID, sess.HostID})
 		defer unlock()
 		if sess.State() != term.StateRunning || sess.Client() == nil {
 			writeError(w, http.StatusConflict, "not_connected", "not connected to the host; cannot end the session on the host")
@@ -1000,7 +1016,7 @@ func (s *Server) apiEndSession(w http.ResponseWriter, r *http.Request) {
 				}
 				var xe *sshx.ExitError
 				if errors.As(serr, &xe) && remoteSessionAlreadyGone(store.PersistHerdr, sRes.Out) {
-					_ = s.terms.Remove(u.ID, id)
+					opts.closeLocal()
 					auditEnd(auditName, "gone", "")
 					writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 					return
@@ -1009,7 +1025,7 @@ func (s *Server) apiEndSession(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadGateway, "end_failed", "could not end the session on the host")
 				return
 			}
-			_ = s.terms.Remove(u.ID, id)
+			opts.closeLocal()
 			auditEnd(auditName, "ok", "")
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 			return
@@ -1028,7 +1044,7 @@ func (s *Server) apiEndSession(w http.ResponseWriter, r *http.Request) {
 			}
 			var xe *sshx.ExitError
 			if errors.As(err, &xe) && remoteSessionAlreadyGone(store.PersistHerdr, res.Out) {
-				_ = s.terms.Remove(u.ID, id)
+				opts.closeLocal()
 				auditEnd(auditName, "gone", "")
 				writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 				return
@@ -1037,7 +1053,7 @@ func (s *Server) apiEndSession(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadGateway, "end_failed", "could not end the session on the host")
 			return
 		}
-		_ = s.terms.Remove(u.ID, id)
+		opts.closeLocal()
 		// Detached delayed stop does not report final exit status back to the
 		// gateway; record "dispatched" rather than "ok".
 		auditEnd(auditName, "dispatched", "")
@@ -1045,7 +1061,7 @@ func (s *Server) apiEndSession(w http.ResponseWriter, r *http.Request) {
 
 	default:
 		auditEnd("", "requested", "")
-		_ = s.terms.Remove(u.ID, id)
+		opts.closeLocal()
 		auditEnd("", "ok", "")
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	}

@@ -376,6 +376,7 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 		if !opt.IdleSince.IsZero() {
 			s.idleSince = opt.IdleSince
 		}
+		s.lastActivity.Store(s.Created.Unix())
 		if m.NewRecorder != nil {
 			s.rec = m.NewRecorder(s)
 		}
@@ -613,6 +614,19 @@ func (m *Manager) Get(owner int64, id string) (*Session, error) {
 	defer m.mu.Unlock()
 	s, ok := m.sessions[id]
 	if !ok || s.OwnerID != owner {
+		return nil, ErrNotFound
+	}
+	return s, nil
+}
+
+// GetAny returns a session by id regardless of owner. Intended strictly for
+// administrator metadata and session termination — never use it to expose
+// terminal streams, output buffers, or previews.
+func (m *Manager) GetAny(id string) (*Session, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[id]
+	if !ok {
 		return nil, ErrNotFound
 	}
 	return s, nil

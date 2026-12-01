@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
-import { ChevronRight, X, KeyRound, KeySquare, MoreHorizontal, ScrollText, Search, Send, Shield, Smartphone, Unlink, UserCheck, UserPlus, UserX } from 'lucide-react'
-import { api, ApiError, errorText, type AdminUser, type AuditEntry } from '../api'
+import { ChevronRight, Download, KeyRound, KeySquare, LogOut, MoreHorizontal, RotateCw, ScrollText, Search, Send, Shield, Smartphone, Unlink, UserCheck, UserPlus, UserX, X } from 'lucide-react'
+import { api, ApiError, authGen, errorText, unauthorized, type AdminInvite, type AdminSession, type AdminUser, type AuditEntry } from '../api'
 import { getAdminCorraldPolicy, setAdminCorraldPolicy, type CorraldAdminPolicy } from '../corraldApi'
 import { t } from '../i18n'
 import { PhoneBack, useSession } from '../app'
-import { auditAction, auditDetail, auditTarget, byDay, clockText, sessionHosts, spanFrom, whenText, type DaySpan } from './pageText'
+import { resetPrefsSession } from '../prefs'
+import { navigate } from '../router'
+import { saveFile } from '../saveFile'
+import { auditAction, auditDetail, auditExportFilename, auditTarget, byDay, clockText, dateRangeBounds, INVITES_PAGE_SIZE, sessionHosts, sessionModeKey, shortDateTime, sliceInvites, whenText } from './pageText'
 import { Confirm, CopyButton, Dialog, EmptyState, Field, LoadError, Menu, useToast } from '../components/ui'
 import { deskRowKey, useDeskPages } from '../workbench'
 import { Avatar } from '../components/Avatar'
@@ -78,10 +81,18 @@ function CorraldPolicyPanel({ compact }: { compact?: boolean }) {
 }
 
 export function AdminUsersPage() {
-  const { me, boot } = useSession()
+  const { me, boot, setMe } = useSession()
   const toast = useToast()
   const [users, setUsers] = useState<AdminUser[] | null>(null)
   const [failed, setFailed] = useState(false)
+  const [sessions, setSessions] = useState<AdminSession[] | null>(null)
+  const [sessionsFailed, setSessionsFailed] = useState(false)
+  const [invites, setInvites] = useState<AdminInvite[] | null>(null)
+  const [invitesFailed, setInvitesFailed] = useState(false)
+  const [invitesShowAll, setInvitesShowAll] = useState(false)
+  const [invitesVisible, setInvitesVisible] = useState(INVITES_PAGE_SIZE)
+  const [unusedInviteCount, setUnusedInviteCount] = useState<number | null>(null)
+  const invitesGen = useRef(0)
   const [dialog, setDialog] = useState<React.ReactNode>(null)
   const load = () =>
     api<AdminUser[]>('GET', '/api/admin/users')
@@ -90,8 +101,50 @@ export function AdminUsersPage() {
         setFailed(false)
       })
       .catch(() => setFailed(true))
+  const loadSessions = () =>
+    api<AdminSession[]>('GET', '/api/admin/sessions')
+      .then((l) => {
+        setSessions(l)
+        setSessionsFailed(false)
+      })
+      .catch(() => setSessionsFailed(true))
+  const loadInvites = (all = invitesShowAll) => {
+    const mine = ++invitesGen.current
+    const path = all ? '/api/admin/invites' : '/api/admin/invites?status=unused'
+    const req = api<AdminInvite[]>('GET', path)
+      .then((l) => {
+        if (mine !== invitesGen.current) return
+        setInvites(l)
+        setInvitesFailed(false)
+        if (!all) setUnusedInviteCount(l.length)
+        else if (l.length < 500) setUnusedInviteCount(l.filter((x) => x.status === 'unused').length)
+      })
+      .catch(() => {
+        if (mine !== invitesGen.current) return
+        setInvitesFailed(true)
+      })
+    if (all) {
+      // Keep the active invite count accurate even when history exceeds the 500-row cap.
+      void api<AdminInvite[]>('GET', '/api/admin/invites?status=unused')
+        .then((u) => {
+          if (mine === invitesGen.current) setUnusedInviteCount(u.length)
+        })
+        .catch(() => {})
+    }
+    return req
+  }
+  const toggleInvitesShowAll = () => {
+    const next = !invitesShowAll
+    setInvitesShowAll(next)
+    setInvitesVisible(INVITES_PAGE_SIZE)
+    setInvites(null)
+    setInvitesFailed(false)
+    void loadInvites(next)
+  }
   useEffect(() => {
     load()
+    loadSessions()
+    loadInvites(false)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -203,6 +256,31 @@ export function AdminUsersPage() {
             ),
           }
       : null,
+    {
+      label: t('admin.logoutAll'),
+      icon: <LogOut size={16} />,
+      onSelect: () =>
+        setDialog(
+          <Confirm
+            title={t('admin.logoutAll')}
+            body={u.id === me?.id ? t('admin.logoutAllSelfBody') : t('admin.logoutAllBody', { name: u.display_name || u.username })}
+            confirm={t('admin.logoutAll')}
+            danger
+            onClose={() => setDialog(null)}
+            onConfirm={async () => {
+              await api('POST', '/api/admin/users/' + u.id + '/logout')
+              if (u.id === me?.id) {
+                resetPrefsSession()
+                setMe(null)
+                navigate('/login', true)
+                return
+              }
+              toast(t('admin.logoutAllDone', { name: u.display_name || u.username }))
+              load()
+            }}
+          />,
+        ),
+    },
     u.disabled
       ? { label: t('admin.enable'), icon: <UserCheck size={16} />, separator: true, onSelect: () => update(u, { disabled: false }) }
       : u.id === me?.id
@@ -223,13 +301,49 @@ export function AdminUsersPage() {
                 onConfirm={async () => {
                   await api('PUT', '/api/admin/users/' + u.id, { disabled: true })
                   load()
+                  loadSessions()
                 }}
               />,
             ),
         },
   ]
   const create = () => setDialog(<CreateUserDialog onClose={() => setDialog(null)} onCreated={load} />)
-  const invite = () => setDialog(<InviteDialog onClose={() => setDialog(null)} />)
+  const invite = () => setDialog(<InviteDialog onClose={() => setDialog(null)} onCreated={() => void loadInvites()} />)
+  const confirmEndSession = (s: AdminSession) =>
+    setDialog(
+      <Confirm
+        title={t('admin.sessions.endConfirmTitle')}
+        body={t('admin.sessions.endConfirmBody', {
+          user: s.user_display_name || s.username,
+          host: s.host_name,
+          mode: t(sessionModeKey(s.persistence)),
+        })}
+        confirm={t('admin.sessions.end')}
+        danger
+        onClose={() => setDialog(null)}
+        onConfirm={async () => {
+          await api('POST', '/api/admin/sessions/' + encodeURIComponent(s.id) + '/end')
+          toast(t('admin.sessions.endDone'))
+          loadSessions()
+          load()
+        }}
+      />,
+    )
+  const confirmRevokeInvite = (inv: AdminInvite) =>
+    setDialog(
+      <Confirm
+        title={t('admin.invites.revokeConfirmTitle')}
+        body={t('admin.invites.revokeConfirmBody')}
+        confirm={t('admin.invites.revoke')}
+        danger
+        onClose={() => setDialog(null)}
+        onConfirm={async () => {
+          await api('POST', '/api/admin/invites/' + encodeURIComponent(inv.id) + '/revoke')
+          toast(t('admin.invites.revokeDone'))
+          loadInvites()
+        }}
+      />,
+    )
 
   // A desktop's (UI 12): the search, the filter, creating and inviting in the toolbar; the users a table — user name,
   // display name, role, open sessions, created, how they sign in —; a row chosen by a click or ↑↓, its menu at its ⋯
@@ -439,6 +553,26 @@ export function AdminUsersPage() {
           )}
           </div>
         )}
+        <OnlineSessionsPanel
+          desk
+          sessions={sessions}
+          failed={sessionsFailed}
+          onRetry={loadSessions}
+          onEnd={confirmEndSession}
+        />
+        <InvitesPanel
+          desk
+          invites={invites}
+          unusedCount={unusedInviteCount}
+          showAll={invitesShowAll}
+          visibleCount={invitesVisible}
+          failed={invitesFailed}
+          onRetry={() => void loadInvites()}
+          onToggleShowAll={toggleInvitesShowAll}
+          onShowMore={() => setInvitesVisible((n) => n + INVITES_PAGE_SIZE)}
+          onCreate={invite}
+          onRevoke={confirmRevokeInvite}
+        />
         {dialog}
       </main>
     )
@@ -449,11 +583,11 @@ export function AdminUsersPage() {
         <PhoneBack />
         <h1>{t('admin.users')}</h1>
         <div className="spacer" />
-        <button className="btn" onClick={() => setDialog(<CreateUserDialog onClose={() => setDialog(null)} onCreated={load} />)}>
+        <button className="btn" onClick={create}>
           <UserPlus size={16} />
           {t('admin.create')}
         </button>
-        <button className="btn" onClick={() => setDialog(<InviteDialog onClose={() => setDialog(null)} />)}>
+        <button className="btn" onClick={invite}>
           <Send size={16} />
           {t('admin.invite')}
         </button>
@@ -530,12 +664,366 @@ export function AdminUsersPage() {
         </ul>
         </>
       )}
+      <OnlineSessionsPanel
+        sessions={sessions}
+        failed={sessionsFailed}
+        onRetry={loadSessions}
+        onEnd={confirmEndSession}
+      />
+      <InvitesPanel
+        invites={invites}
+        unusedCount={unusedInviteCount}
+        showAll={invitesShowAll}
+        visibleCount={invitesVisible}
+        failed={invitesFailed}
+        onRetry={() => void loadInvites()}
+        onToggleShowAll={toggleInvitesShowAll}
+        onShowMore={() => setInvitesVisible((n) => n + INVITES_PAGE_SIZE)}
+        onCreate={invite}
+        onRevoke={confirmRevokeInvite}
+      />
       {dialog}
     </main>
   )
 }
 
-function InviteDialog({ onClose }: { onClose: () => void }) {
+function OnlineSessionsPanel({
+  desk,
+  sessions,
+  failed,
+  onRetry,
+  onEnd,
+}: {
+  desk?: boolean
+  sessions: AdminSession[] | null
+  failed: boolean
+  onRetry: () => void
+  onEnd: (s: AdminSession) => void
+}) {
+  const modeLabel = (p: AdminSession['persistence']) => t(sessionModeKey(p))
+  return (
+    <section className={desk ? 'admin-desk-section' : 'section admin-section'} aria-labelledby="admin-sessions-title">
+      <div className="admin-section-head">
+        <h2 id="admin-sessions-title">{t('admin.sessions.title')}</h2>
+        {sessions && <span className="desk-n">{sessions.length}</span>}
+        <div className="spacer" />
+        <button type="button" className={desk ? 'btn desk-btn' : 'btn'} onClick={onRetry}>
+          <RotateCw size={15} />
+          {t('admin.sessions.refresh')}
+        </button>
+      </div>
+      {failed ? (
+        <div className={desk ? 'admin-desk-body' : undefined}>
+          <LoadError onRetry={onRetry} />
+        </div>
+      ) : sessions === null ? (
+        <p className={desk ? 'loading admin-desk-body' : 'loading'}>{t('common.loading')}</p>
+      ) : sessions.length === 0 ? (
+        <p className={desk ? 'hint admin-desk-body' : 'hint'}>{t('admin.sessions.empty')}</p>
+      ) : desk ? (
+        <table className="desk-table admin-desk-table admin-sessions-table" aria-label={t('admin.sessions.title')}>
+          <thead>
+            <tr>
+              <th className="admin-col-user">{t('admin.sessions.col.user')}</th>
+              <th className="admin-col-host">{t('admin.sessions.col.host')}</th>
+              <th className="admin-col-mode">{t('admin.sessions.col.mode')}</th>
+              <th className="admin-col-when">{t('admin.sessions.col.started')}</th>
+              <th className="admin-col-when">{t('admin.sessions.col.activity')}</th>
+              <th className="admin-col-action">{t('admin.sessions.col.action')}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {sessions.map((s) => {
+              const named = !!s.user_display_name && s.user_display_name !== s.username
+              return (
+                <tr key={s.id}>
+                  <td>
+                    <span className="desk-name">
+                      <Avatar id={s.user_id} at={s.user_avatar_at} name={s.user_display_name || s.username} className="desk-avatar" />
+                      <span className="desk-ellipsis">
+                        {named && <span className="desk-user-name">{s.user_display_name}</span>}
+                        <span className={'desk-mono' + (named ? ' desk-user-login' : '')}>{s.username}</span>
+                      </span>
+                    </span>
+                  </td>
+                  <td><span className="desk-ellipsis" title={s.host_name}>{s.host_name}</span></td>
+                  <td className="desk-dim">{modeLabel(s.persistence)}</td>
+                  <td className="tnum desk-dim" title={new Date(s.created_at * 1000).toLocaleString()}>{whenText(s.created_at)}</td>
+                  <td className="tnum desk-dim" title={new Date(s.last_activity_at * 1000).toLocaleString()}>{whenText(s.last_activity_at)}</td>
+                  <td className="admin-col-action">
+                    <button type="button" className="btn btn-danger-ghost admin-row-btn" onClick={() => onEnd(s)}>
+                      {t('admin.sessions.end')}
+                    </button>
+                  </td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      ) : (
+        <>
+          <table className="admin-table admin-sessions-table" aria-label={t('admin.sessions.title')}>
+            <thead>
+              <tr>
+                <th className="admin-col-user">{t('admin.sessions.col.user')}</th>
+                <th className="admin-col-host">{t('admin.sessions.col.host')}</th>
+                <th className="admin-col-mode">{t('admin.sessions.col.mode')}</th>
+                <th className="admin-col-when">{t('admin.sessions.col.started')}</th>
+                <th className="admin-col-when">{t('admin.sessions.col.activity')}</th>
+                <th className="admin-col-action">{t('admin.sessions.col.action')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {sessions.map((s) => (
+                <tr key={s.id}>
+                  <td title={s.username}>{s.user_display_name || s.username}</td>
+                  <td title={s.host_name}>{s.host_name}</td>
+                  <td className="desk-dim">{modeLabel(s.persistence)}</td>
+                  <td className="tnum desk-dim" title={new Date(s.created_at * 1000).toLocaleString()}>{whenText(s.created_at)}</td>
+                  <td className="tnum desk-dim" title={new Date(s.last_activity_at * 1000).toLocaleString()}>{whenText(s.last_activity_at)}</td>
+                  <td className="admin-col-action">
+                    <button type="button" className="btn btn-danger-ghost admin-row-btn" onClick={() => onEnd(s)}>
+                      {t('admin.sessions.end')}
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <ul className="admin-cards" aria-label={t('admin.sessions.title')}>
+            {sessions.map((s) => (
+              <li className="admin-card" key={s.id}>
+                <div className="admin-card-top">
+                  <span className="admin-card-title">{s.host_name}</span>
+                  <span className="admin-badge">{modeLabel(s.persistence)}</span>
+                </div>
+                <dl className="admin-card-meta">
+                  <div>
+                    <dt>{t('admin.sessions.col.user')}</dt>
+                    <dd>{s.user_display_name && s.user_display_name !== s.username ? `${s.user_display_name} (${s.username})` : s.username}</dd>
+                  </div>
+                  <div>
+                    <dt>{t('admin.sessions.col.started')}</dt>
+                    <dd className="tnum">{whenText(s.created_at)}</dd>
+                  </div>
+                  <div>
+                    <dt>{t('admin.sessions.col.activity')}</dt>
+                    <dd className="tnum">{whenText(s.last_activity_at)}</dd>
+                  </div>
+                </dl>
+                <div className="admin-card-actions">
+                  <button type="button" className="btn btn-danger-ghost" onClick={() => onEnd(s)}>
+                    {t('admin.sessions.end')}
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </section>
+  )
+}
+
+function InvitesPanel({
+  desk,
+  invites,
+  unusedCount,
+  showAll,
+  visibleCount,
+  failed,
+  onRetry,
+  onToggleShowAll,
+  onShowMore,
+  onCreate,
+  onRevoke,
+}: {
+  desk?: boolean
+  invites: AdminInvite[] | null
+  unusedCount: number | null
+  showAll: boolean
+  visibleCount: number
+  failed: boolean
+  onRetry: () => void
+  onToggleShowAll: () => void
+  onShowMore: () => void
+  onCreate: () => void
+  onRevoke: (inv: AdminInvite) => void
+}) {
+  const creatorOf = (inv: AdminInvite) => inv.created_by_display_name || inv.created_by_username || '—'
+  const statusLabel = (st: AdminInvite['status']) => t(`admin.invites.status.${st}` as const)
+  const sliced = invites ? sliceInvites(invites, showAll, visibleCount) : null
+  const shown = sliced?.items ?? []
+  const hasMore = sliced?.hasMore ?? false
+  const activeCount = unusedCount ?? sliced?.unusedCount ?? null
+  return (
+    <section className={desk ? 'admin-desk-section' : 'section admin-section'} aria-labelledby="admin-invites-title">
+      <div className="admin-section-head">
+        <h2 id="admin-invites-title">{t('admin.invites.title')}</h2>
+        {activeCount !== null && <span className="desk-n">{activeCount}</span>}
+        <div className="spacer" />
+        <button
+          type="button"
+          className={desk ? 'btn desk-btn' : 'btn'}
+          aria-pressed={showAll}
+          onClick={onToggleShowAll}
+        >
+          {showAll ? t('admin.invites.showUnused') : t('admin.invites.showAll')}
+        </button>
+        <button type="button" className={desk ? 'btn desk-btn' : 'btn'} onClick={onCreate}>
+          <Send size={15} />
+          {t('admin.invite')}
+        </button>
+      </div>
+      {failed ? (
+        <div className={desk ? 'admin-desk-body' : undefined}>
+          <LoadError onRetry={onRetry} />
+        </div>
+      ) : invites === null ? (
+        <p className={desk ? 'loading admin-desk-body' : 'loading'}>{t('common.loading')}</p>
+      ) : shown.length === 0 ? (
+        <p className={desk ? 'hint admin-desk-body' : 'hint'}>
+          {showAll ? t('admin.invites.empty') : t('admin.invites.emptyUnused')}
+        </p>
+      ) : desk ? (
+        <>
+          <table className="desk-table admin-desk-table admin-invites-table" aria-label={t('admin.invites.title')}>
+            <thead>
+              <tr>
+                <th className="admin-col-note">{t('admin.invites.col.note')}</th>
+                <th className="admin-col-role">{t('admin.invites.col.role')}</th>
+                <th className="admin-col-creator">{t('admin.invites.col.creator')}</th>
+                <th className="admin-col-when">{t('admin.invites.col.created')}</th>
+                <th className="admin-col-when">{t('admin.invites.col.expires')}</th>
+                <th className="admin-col-status">{t('admin.invites.col.status')}</th>
+                <th className="admin-col-action">{t('admin.invites.col.action')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {shown.map((inv) => (
+                <tr key={inv.id}>
+                  <td>
+                    <span className={'desk-ellipsis' + (inv.note ? '' : ' desk-dim')} title={inv.note || undefined}>
+                      {inv.note || t('admin.invites.noNote')}
+                    </span>
+                  </td>
+                  <td className={inv.role === 'admin' ? undefined : 'desk-dim'}>
+                    {inv.role === 'admin' ? t('admin.roleAdmin') : t('admin.roleMember')}
+                  </td>
+                  <td><span className="desk-ellipsis" title={inv.created_by_username}>{creatorOf(inv)}</span></td>
+                  <td className="tnum desk-dim" title={new Date(inv.created_at * 1000).toLocaleString()}>{whenText(inv.created_at)}</td>
+                  <td className="tnum desk-dim" title={new Date(inv.expires_at * 1000).toLocaleString()}>{shortDateTime(inv.expires_at)}</td>
+                  <td><span className={`admin-invite-status is-${inv.status}`}>{statusLabel(inv.status)}</span></td>
+                  <td className="admin-col-action">
+                    {inv.status === 'unused' ? (
+                      <button type="button" className="btn btn-danger-ghost admin-row-btn" onClick={() => onRevoke(inv)}>
+                        {t('admin.invites.revoke')}
+                      </button>
+                    ) : (
+                      <span className="desk-dim">—</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {hasMore && (
+            <div className="desk-more">
+              <button type="button" className="btn desk-btn" onClick={onShowMore}>
+                {t('admin.invites.showMore')}
+              </button>
+            </div>
+          )}
+        </>
+      ) : (
+        <>
+          <table className="admin-table admin-invites-table" aria-label={t('admin.invites.title')}>
+            <thead>
+              <tr>
+                <th className="admin-col-note">{t('admin.invites.col.note')}</th>
+                <th className="admin-col-role">{t('admin.invites.col.role')}</th>
+                <th className="admin-col-creator">{t('admin.invites.col.creator')}</th>
+                <th className="admin-col-when">{t('admin.invites.col.created')}</th>
+                <th className="admin-col-when">{t('admin.invites.col.expires')}</th>
+                <th className="admin-col-status">{t('admin.invites.col.status')}</th>
+                <th className="admin-col-action">{t('admin.invites.col.action')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {shown.map((inv) => (
+                <tr key={inv.id}>
+                  <td className={inv.note ? undefined : 'desk-dim'} title={inv.note || undefined}>
+                    {inv.note || t('admin.invites.noNote')}
+                  </td>
+                  <td className={inv.role === 'admin' ? undefined : 'desk-dim'}>
+                    {inv.role === 'admin' ? t('admin.roleAdmin') : t('admin.roleMember')}
+                  </td>
+                  <td title={inv.created_by_username}>{creatorOf(inv)}</td>
+                  <td className="tnum desk-dim" title={new Date(inv.created_at * 1000).toLocaleString()}>{whenText(inv.created_at)}</td>
+                  <td className="tnum desk-dim" title={new Date(inv.expires_at * 1000).toLocaleString()}>{shortDateTime(inv.expires_at)}</td>
+                  <td><span className={`admin-invite-status is-${inv.status}`}>{statusLabel(inv.status)}</span></td>
+                  <td className="admin-col-action">
+                    {inv.status === 'unused' ? (
+                      <button type="button" className="btn btn-danger-ghost admin-row-btn" onClick={() => onRevoke(inv)}>
+                        {t('admin.invites.revoke')}
+                      </button>
+                    ) : (
+                      <span className="desk-dim">—</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <ul className="admin-cards" aria-label={t('admin.invites.title')}>
+            {shown.map((inv) => (
+              <li className="admin-card" key={inv.id}>
+                <div className="admin-card-top">
+                  <span className={'admin-card-title' + (inv.note ? '' : ' desk-dim')}>{inv.note || t('admin.invites.noNote')}</span>
+                  <span className={`admin-invite-status is-${inv.status}`}>{statusLabel(inv.status)}</span>
+                </div>
+                <dl className="admin-card-meta">
+                  <div>
+                    <dt>{t('admin.invites.col.role')}</dt>
+                    <dd>{inv.role === 'admin' ? t('admin.roleAdmin') : t('admin.roleMember')}</dd>
+                  </div>
+                  <div>
+                    <dt>{t('admin.invites.col.creator')}</dt>
+                    <dd>{creatorOf(inv)}</dd>
+                  </div>
+                  <div>
+                    <dt>{t('admin.invites.col.created')}</dt>
+                    <dd className="tnum">{whenText(inv.created_at)}</dd>
+                  </div>
+                  <div>
+                    <dt>{t('admin.invites.col.expires')}</dt>
+                    <dd className="tnum">{shortDateTime(inv.expires_at)}</dd>
+                  </div>
+                </dl>
+                {inv.status === 'unused' && (
+                  <div className="admin-card-actions">
+                    <button type="button" className="btn btn-danger-ghost" onClick={() => onRevoke(inv)}>
+                      {t('admin.invites.revoke')}
+                    </button>
+                  </div>
+                )}
+              </li>
+            ))}
+          </ul>
+          {hasMore && (
+            <div className="admin-more">
+              <button type="button" className="btn" onClick={onShowMore}>
+                {t('admin.invites.showMore')}
+              </button>
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  )
+}
+
+function InviteDialog({ onClose, onCreated }: { onClose: () => void; onCreated?: () => void }) {
   const [role, setRole] = useState<'member' | 'admin'>('member')
   const [note, setNote] = useState('')
   const [ttl, setTtl] = useState(72)
@@ -548,6 +1036,7 @@ function InviteDialog({ onClose }: { onClose: () => void }) {
     setBusy(true)
     try {
       setLink(await api('POST', '/api/admin/invites', { role, note, ttl_hours: ttl }))
+      onCreated?.()
     } catch (err) {
       setError(errorText(err))
       setBusy(false)
@@ -717,7 +1206,19 @@ function ResetDialog({ user, onClose, onDone }: { user: AdminUser; onClose: () =
 
 type AuditKind = '' | 'account' | 'hosts' | 'sessions' | 'agents' | 'other'
 const AUDIT_KINDS: AuditKind[] = ['', 'account', 'hosts', 'sessions', 'agents', 'other']
-type AuditFilter = { user: number; kind: AuditKind; span: DaySpan }
+type AuditFilter = { user: number; kind: AuditKind; fromDate: string; toDate: string }
+const EMPTY_AUDIT_FILTER: AuditFilter = { user: 0, kind: '', fromDate: '', toDate: '' }
+
+function auditQueryParams(f: AuditFilter, before?: number): URLSearchParams {
+  const q = new URLSearchParams()
+  if (before) q.set('before', String(before))
+  if (f.user) q.set('user', String(f.user))
+  if (f.kind) q.set('kind', f.kind)
+  const { from, to } = dateRangeBounds(f.fromDate, f.toDate)
+  if (from) q.set('from', String(from))
+  if (to) q.set('to', String(to))
+  return q
+}
 
 export function AdminAuditPage() {
   const toast = useToast()
@@ -725,10 +1226,11 @@ export function AdminAuditPage() {
   const [failed, setFailed] = useState(false)
   const [more, setMore] = useState(true)
   const [loading, setLoading] = useState(false)
-  // Narrowed (pages-1105 3.2) by who did it, the kind of action, the days
-  // back; the gateway narrows the whole log. A new choice starts the list
+  const [exporting, setExporting] = useState(false)
+  // Narrowed (pages-1105 3.2) by who did it, the kind of action, and the date
+  // range; the gateway narrows the whole log. A new choice starts the list
   // again: what an older one was still reading is dropped when it comes.
-  const [filter, setFilter] = useState<AuditFilter>({ user: 0, kind: '', span: 'all' })
+  const [filter, setFilter] = useState<AuditFilter>(EMPTY_AUDIT_FILTER)
   const [users, setUsers] = useState<AdminUser[]>([])
   useEffect(() => {
     api<AdminUser[]>('GET', '/api/admin/users').then(setUsers, () => {})
@@ -741,12 +1243,7 @@ export function AdminAuditPage() {
     setLoading(true)
     const mine = ++gen.current
     try {
-      const q = new URLSearchParams()
-      if (before) q.set('before', String(before))
-      if (f.user) q.set('user', String(f.user))
-      if (f.kind) q.set('kind', f.kind)
-      const from = spanFrom(f.span)
-      if (from) q.set('from', String(from))
+      const q = auditQueryParams(f, before)
       const rows = await api<AuditEntry[]>('GET', '/api/admin/audit' + (q.toString() ? '?' + q : ''))
       if (mine !== gen.current) return
       setEntries((prev) => {
@@ -773,7 +1270,49 @@ export function AdminAuditPage() {
     setFailed(false)
     void load(undefined, f)
   }
-  const filtered = filter.user !== 0 || filter.kind !== '' || filter.span !== 'all'
+  const filtered = filter.user !== 0 || filter.kind !== '' || filter.fromDate !== '' || filter.toDate !== ''
+  const exportCsv = async () => {
+    if (exporting) return
+    setExporting(true)
+    const sentAt = authGen()
+    try {
+      const q = auditQueryParams(filter)
+      const res = await fetch('/api/admin/audit/export' + (q.toString() ? '?' + q : ''), { credentials: 'same-origin' })
+      if (!res.ok) {
+        if (res.status === 401) unauthorized(sentAt)
+        const body = await res.json().catch(() => null) as { error?: string } | null
+        if (body?.error === 'export_busy') {
+          toast(t('error.export_busy'), true)
+        } else {
+          toast(t('audit.exportFailed'), true)
+        }
+        return
+      }
+      const truncated = res.headers.get('X-Corral-Audit-Truncated') === 'true'
+      const limit = Number(res.headers.get('X-Corral-Audit-Limit') || '100000')
+      const blob = await res.blob()
+      const name = auditExportFilename(filter.fromDate, filter.toDate)
+      const saved = await saveFile(name, blob)
+      if (saved.how === 'cancelled') return
+      if (saved.how === 'failed') {
+        toast(t('audit.exportFailed'), true)
+        return
+      }
+      if (truncated) {
+        toast(t('audit.exportTruncated', { limit }), true)
+      } else if (saved.how === 'saved') {
+        toast(t('file.saved', { name: saved.as }))
+      } else if (saved.how === 'shared') {
+        toast(t('audit.exportShared', { name }))
+      } else {
+        toast(t('audit.exportStarted', { name }))
+      }
+    } catch {
+      toast(t('audit.exportFailed'), true)
+    } finally {
+      setExporting(false)
+    }
+  }
   useEffect(() => {
     load()
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -791,9 +1330,25 @@ export function AdminAuditPage() {
         <select className="select" value={filter.kind} onChange={(e) => narrow({ ...filter, kind: e.target.value as AuditKind })} aria-label={t('audit.byKind')}>
           {AUDIT_KINDS.map((k) => <option key={k} value={k}>{t(`audit.kind.${k || 'all'}` as const)}</option>)}
         </select>
-        <select className="select" value={filter.span} onChange={(e) => narrow({ ...filter, span: e.target.value as DaySpan })} aria-label={t('audit.bySpan')}>
-          {(['all', 'today', '7d', '30d'] as const).map((sp) => <option key={sp} value={sp}>{t(`span.${sp}` as const)}</option>)}
-        </select>
+        <div className="audit-date-range">
+          <input
+            type="date"
+            className="input audit-date"
+            value={filter.fromDate}
+            max={filter.toDate || undefined}
+            onChange={(e) => narrow({ ...filter, fromDate: e.target.value })}
+            aria-label={t('audit.fromDate')}
+          />
+          <span className="audit-date-sep" aria-hidden="true">–</span>
+          <input
+            type="date"
+            className="input audit-date"
+            value={filter.toDate}
+            min={filter.fromDate || undefined}
+            onChange={(e) => narrow({ ...filter, toDate: e.target.value })}
+            aria-label={t('audit.toDate')}
+          />
+        </div>
     </>
   )
   // A desktop's (UI 12): the filters in the toolbar, one line an entry — its details a column of their own, cut
@@ -821,10 +1376,14 @@ export function AdminAuditPage() {
     }
     return (
       <main className="page page-desk" ref={pageEl}>
-        <div className="desk-bar">
+        <div className="desk-bar audit-desk-bar">
           <h1>{t('admin.audit')}</h1>
           <div className="spacer" />
           <div className="desk-filters">{filters}</div>
+          <button type="button" className="btn desk-btn" disabled={exporting} onClick={() => void exportCsv()}>
+            <Download size={15} />
+            {exporting ? t('audit.exporting') : t('audit.export')}
+          </button>
         </div>
         <div className="desk-body">
           {entries === null && failed ? (
@@ -834,7 +1393,7 @@ export function AdminAuditPage() {
           ) : entries.length === 0 && filtered ? (
             <p className="page-none">
               {t('audit.noMatch')}{' '}
-              <button type="button" className="link-btn" onClick={() => narrow({ user: 0, kind: '', span: 'all' })}>{t('common.clearFilters')}</button>
+              <button type="button" className="link-btn" onClick={() => narrow(EMPTY_AUDIT_FILTER)}>{t('common.clearFilters')}</button>
             </p>
           ) : entries.length === 0 ? (
             <EmptyState icon={<ScrollText size={20} strokeWidth={1.75} />} title={t('admin.auditEmpty')} />
@@ -925,6 +1484,11 @@ export function AdminAuditPage() {
       <div className="page-head">
         <PhoneBack />
         <h1>{t('admin.audit')}</h1>
+        <div className="spacer" />
+        <button type="button" className="btn" disabled={exporting} onClick={() => void exportCsv()}>
+          <Download size={16} />
+          {exporting ? t('audit.exporting') : t('audit.export')}
+        </button>
       </div>
       <div className="page-tools audit-tools">{filters}</div>
       {entries === null && failed ? (
@@ -934,7 +1498,7 @@ export function AdminAuditPage() {
       ) : entries.length === 0 && filtered ? (
         <p className="page-none">
           {t('audit.noMatch')}{' '}
-          <button type="button" className="link-btn" onClick={() => narrow({ user: 0, kind: '', span: 'all' })}>{t('common.clearFilters')}</button>
+          <button type="button" className="link-btn" onClick={() => narrow(EMPTY_AUDIT_FILTER)}>{t('common.clearFilters')}</button>
         </p>
       ) : entries.length === 0 ? (
         <EmptyState icon={<ScrollText size={20} strokeWidth={1.75} />} title={t('admin.auditEmpty')} />

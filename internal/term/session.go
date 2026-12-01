@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -35,6 +36,8 @@ const (
 	// The reason of sessions closed because the gateway is stopping (an
 	// update): the browser opens tmux and herdr sessions again by itself.
 	ReasonShutdown = "server shutting down"
+	// The reason of sessions ended by an administrator from the admin page.
+	ReasonAdminEnded = "ended by administrator"
 )
 
 var (
@@ -217,7 +220,21 @@ type Session struct {
 	queued     bool                  // the session is in alertq
 	mux        *muxProbe             // startup mux-vs-fallback detector (non-AttachOnly tmux/herdr)
 	published  bool                  // true once Manager.Start registered & published the session (under mu)
-	onFallback func(*Session)        // called asynchronously if plain fallback is detected after publish
+	onFallback   func(*Session) // called asynchronously if plain fallback is detected after publish
+	lastActivity atomic.Int64   // unix seconds of last input, output or owner attach
+}
+
+// LastActivityAt returns the unix timestamp (seconds) of the last observed
+// activity (output, input, or owner attach), falling back to Created.
+func (s *Session) LastActivityAt() int64 {
+	if v := s.lastActivity.Load(); v > 0 {
+		return v
+	}
+	return s.Created.Unix()
+}
+
+func (s *Session) touchActivity() {
+	s.lastActivity.Store(time.Now().Unix())
 }
 
 // muxProbe watches the PTY's initial output for the per-session random nonce
@@ -363,6 +380,7 @@ func (s *Session) writeOutputLocked(p []byte) {
 	if len(p) == 0 {
 		return
 	}
+	s.touchActivity()
 	off := s.buf.end()
 	s.buf.write(p)
 	if s.rec != nil {
@@ -670,6 +688,7 @@ func (s *Session) attach(viewer string, watcher int64, fromOffset uint64, haveOf
 	s.subs[sub] = struct{}{}
 	if watcher == 0 {
 		s.idleSince = time.Time{}
+		s.touchActivity()
 	}
 	return
 }
@@ -773,6 +792,7 @@ func (s *Session) Write(ctx context.Context, p []byte) error {
 		select {
 		case s.input <- chunk:
 			t.Stop()
+			s.touchActivity()
 		case <-s.finished:
 			t.Stop()
 			return ErrClosed
