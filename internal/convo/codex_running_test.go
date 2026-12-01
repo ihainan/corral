@@ -107,30 +107,12 @@ func TestCodexRunningAcrossPrepend(t *testing.T) {
 
 // review502: the subagent's state a word, not an object.
 func TestCodexRunningStateWord(t *testing.T) {
-	want := map[string]struct {
-		subStatus string
-		err       bool
-	}{
-		"shutdown":  {"interrupted", false},
-		"not_found": {"failed", true},
-		"errored":   {"failed", true},
-	}
-	for st, exp := range want {
+	for _, st := range []string{"shutdown", "not_found", "errored"} {
 		c := feedAll(subCall, subOut)
 		c.Feed([]byte(strings.Replace(subDone, `{\"completed\":\"这里有几个文件。\"}`, `\"`+st+`\"`, 1)))
 		if got := runningIDs(c); got != "" {
 			t.Errorf("%s: %q", st, got)
 		}
-		ts := toolsOf(c)
-		if len(ts) != 1 || ts[0].SubStatus != exp.subStatus || ts[0].Error != exp.err || ts[0].EndedAt == "" {
-			t.Errorf("%s: tool=%+v", st, ts)
-		}
-	}
-	// Completed notification records SubStatus="done", EndedAt, and final message text.
-	c := feedAll(subCall, subOut, subDone)
-	ts := toolsOf(c)
-	if len(ts) != 1 || ts[0].SubStatus != "done" || ts[0].Error || ts[0].EndedAt != "2026-10-31T06:18:04.000Z" || ts[0].Result != "这里有几个文件。" {
-		t.Errorf("completed: tool=%+v", ts)
 	}
 }
 

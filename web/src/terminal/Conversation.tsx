@@ -29,7 +29,7 @@ import { SideQuestion } from './sideQuestion'
 import { Dock, dockKept, keepDock, type DockSink, type DockTab, type FilesAsk } from './dock'
 import { useSubConvo } from './subagent'
 import { useSubScan, type SubScanAgent } from './subscan'
-import { collectTurnSubagentBatches, deduplicateSubagentTools, isPureSubagentWorkGroup, summarizeDispatchedSubagents, type TurnSubagentBatch } from './subagentSummary'
+import { deduplicateSubagentTools, isPureSubagentWorkGroup, isSubagentDispatchTool, isSubBatchExpanded, setSubBatchExpanded, subBatchExpandKey, summarizeDispatchedSubagents } from './subagentSummary'
 import { NEW_AGENT } from './newAgent'
 import { Code } from './Code'
 import { ConvoSearchPanel } from './convoSearchPanel'
@@ -712,7 +712,6 @@ export function ConversationView({
     return () => window.removeEventListener('keydown', onKey, true)
   }, [active])
   const list = useMemo(() => items(convo.entries, working || waits, working), [convo.entries, working, waits])
-  const turnBatches = useMemo(() => collectTurnSubagentBatches(list, (p) => partTime.get(p)), [list])
   // A compaction and the summary it wrote, next to each other: one line, the
   // summary opened from it (not a line for each).
   const compactSum = useMemo(() => {
@@ -1838,16 +1837,7 @@ export function ConversationView({
             {compactSum.taken.has(it) || foldShut(folds.of.get(it)) ? (
               <div className="convo-held" aria-hidden="true" />
             ) : (
-              <ListItem
-                it={it}
-                sum={compactSum.sum.get(it)}
-                copy={copy}
-                open={it.kind === 'work' ? (opened[it.key] ?? (allOpen >= 1)) : false}
-                onToggle={toggle}
-                onShow={show}
-                turnBatch={it.kind === 'work' ? turnBatches.byWorkKey.get(it.key) : undefined}
-                subagentAbsorbed={it.kind === 'work' && turnBatches.absorbedWorkKeys.has(it.key)}
-              />
+              <ListItem it={it} sum={compactSum.sum.get(it)} copy={copy} open={it.kind === 'work' ? (opened[it.key] ?? (allOpen >= 1)) : false} onToggle={toggle} onShow={show} />
             )}
           </Fragment>
         ))}
@@ -2078,7 +2068,7 @@ export function ConversationView({
   const canSplitNow = !!lineageBar?.canSplit && (viewW === 0 || viewW >= SPLIT_MIN_W)
   const waitingChildren = selectWaitingConfirmedChildren(lineageChildren)
   const subSummaryCtx = useMemo(
-    () => ({ running: runningItems, scanOf: active && (!convo.bind?.agent || convo.bind.agent === 'claude') ? convo.of : undefined }),
+    () => ({ running: runningItems, scanOf: active && (!convo.bind?.agent || convo.bind.agent === 'claude') ? convo.of : undefined, scope: convo.of }),
     [runningItems, active, convo.bind?.agent, convo.of],
   )
   const suppressOwner = useId()
@@ -6834,54 +6824,10 @@ function ShellOut({ sh, onCopy }: { sh: ConvoShell; onCopy: (s: string) => void 
   )
 }
 
-function sameTurnBatch(a?: TurnSubagentBatch, b?: TurnSubagentBatch): boolean {
-  if (a === b) return true
-  if (!a || !b) return false
-  if (a.anchorWorkKey !== b.anchorWorkKey || a.live !== b.live || a.turnEndMs !== b.turnEndMs || a.tools.length !== b.tools.length) return false
-  for (let i = 0; i < a.tools.length; i++) {
-    const ta = a.tools[i]
-    const tb = b.tools[i]
-    if (ta !== tb) {
-      if (
-        ta.id !== tb.id ||
-        ta.title !== tb.title ||
-        ta.agent_id !== tb.agent_id ||
-        ta.done !== tb.done ||
-        ta.error !== tb.error ||
-        ta.sub_status !== tb.sub_status ||
-        ta.ended_at !== tb.ended_at ||
-        ta.result !== tb.result
-      ) {
-        return false
-      }
-    }
-    if (a.startTimes.get(ta) !== b.startTimes.get(tb)) return false
-  }
-  return true
-}
-
 // One item of the list. Memoised: a poll that changed one entry renders
 // that one (the others keep their objects, see conversation.ts).
 const ListItem = memo(
-  function ListItem({
-    it,
-    sum,
-    copy,
-    open,
-    onToggle,
-    onShow,
-    turnBatch,
-    subagentAbsorbed,
-  }: {
-    it: Item
-    sum?: ConvoEntry
-    copy: (s: string) => void
-    open: boolean
-    onToggle: (key: string, open: boolean) => void
-    onShow: (key: string, path?: string) => void
-    turnBatch?: TurnSubagentBatch
-    subagentAbsorbed?: boolean
-  }) {
+  function ListItem({ it, sum, copy, open, onToggle, onShow }: { it: Item; sum?: ConvoEntry; copy: (s: string) => void; open: boolean; onToggle: (key: string, open: boolean) => void; onShow: (key: string, path?: string) => void }) {
     switch (it.kind) {
       case 'user':
         return <UserTurn e={it.e} onCopy={copy} />
@@ -6915,20 +6861,12 @@ const ListItem = memo(
           </div>
         )
       case 'work':
-        return <Work it={it} open={open} onToggle={onToggle} onCopy={copy} turnBatch={turnBatch} subagentAbsorbed={subagentAbsorbed} />
+        return <Work it={it} open={open} onToggle={onToggle} onCopy={copy} />
       case 'gone':
         return <Gone it={it} copy={copy} />
     }
   },
-  (a, b) =>
-    a.copy === b.copy &&
-    a.open === b.open &&
-    a.onToggle === b.onToggle &&
-    a.onShow === b.onShow &&
-    a.sum === b.sum &&
-    a.subagentAbsorbed === b.subagentAbsorbed &&
-    sameTurnBatch(a.turnBatch, b.turnBatch) &&
-    sameItem(a.it, b.it),
+  (a, b) => a.copy === b.copy && a.open === b.open && a.onToggle === b.onToggle && a.onShow === b.onShow && a.sum === b.sum && sameItem(a.it, b.it),
 )
 
 function sameItem(a: Item, b: Item): boolean {
@@ -7259,7 +7197,7 @@ export const recapText = (s: string) => s.replace(/\s*\((?:disable|turn off)[^()
 type Sub = { agent: string; title?: string; cli?: string; since?: number }
 const OpenSub = createContext<((s: Sub) => void) | undefined>(undefined)
 const SubReadOnlyHint = createContext<string | undefined>(undefined)
-const SubSummaryCtx = createContext<{ running: ConvoRunning[]; scanOf?: string }>({ running: [] })
+const SubSummaryCtx = createContext<{ running: ConvoRunning[]; scanOf?: string; scope?: string }>({ running: [] })
 // The turn under way, as Claude Code's spinner line says it beside its seconds — "(9s · ↓ 1.2k tokens · thinking
 // with high effort)": the tokens written so far and how hard it thinks, for the line of the step under way (doc UI 30).
 const TurnLive = createContext<{ out?: number; effort?: string }>({})
@@ -7403,8 +7341,7 @@ function SubPanel({ of, sub, depth, live, nav, onOpen, onBack, onClose, active, 
   // What it handed back is its answer, shown as one, not a step among the steps.
   const { steps, report } = useMemo(() => subReport(c.entries), [c.entries])
   const list = useMemo(() => items(steps, going, going), [steps, going])
-  const subTurnBatches = useMemo(() => collectTurnSubagentBatches(list, (p) => partTime.get(p)), [list])
-  const subPanelSummaryCtx = useMemo(() => ({ running: c.running, scanOf: undefined }), [c.running])
+  const subPanelSummaryCtx = useMemo(() => ({ running: c.running, scanOf: undefined, scope: `${of}:${sub.agent}` }), [c.running, of, sub.agent])
   // (How it stands now, while it goes on: read off its log with the others': subscan.ts — native Claude subagents only.)
   const scanned = useSubScan(active && !isCli ? of : undefined, going, true).find((a) => a.id === sub.agent)
   useTick(going) // (its time said goes on)
@@ -7523,16 +7460,7 @@ function SubPanel({ of, sub, depth, live, nav, onOpen, onBack, onClose, active, 
             <SubReadOnlyHint.Provider value={cliNestedHint}>
             <WordsAsWritten.Provider value={true}>
             {list.map((it) => (
-              <ListItem
-                key={itemKey(it)}
-                it={it}
-                copy={copy}
-                open={it.kind === 'work' ? !!opened[it.key] : false}
-                onToggle={toggle}
-                onShow={noShow}
-                turnBatch={it.kind === 'work' ? subTurnBatches.byWorkKey.get(it.key) : undefined}
-                subagentAbsorbed={it.kind === 'work' && subTurnBatches.absorbedWorkKeys.has(it.key)}
-              />
+              <ListItem key={itemKey(it)} it={it} copy={copy} open={it.kind === 'work' ? !!opened[it.key] : false} onToggle={toggle} onShow={noShow} />
             ))}
             </WordsAsWritten.Provider>
             {report && (
@@ -7754,7 +7682,6 @@ function Gone({ it, copy }: { it: Extract<Item, { kind: 'gone' }>; copy: (s: str
   const toggle = useCallback((key: string, o: boolean) => setOpened((m) => ({ ...m, [key]: o })), [])
   // (Shown as they showed: as entries not taken back, or they would fold into this line again.)
   const inner = useMemo(() => (open ? items(it.entries.map((e) => ({ ...e, gone: false })), false, false) : []), [open, it.entries])
-  const innerBatches = useMemo(() => collectTurnSubagentBatches(inner, (p) => partTime.get(p)), [inner])
   const said = it.entries.filter((e) => e.role === 'user').length
   return (
     <div className="convo-gone">
@@ -7765,16 +7692,7 @@ function Gone({ it, copy }: { it: Extract<Item, { kind: 'gone' }>; copy: (s: str
       {open && (
         <div className="convo-gone-body">
           {inner.map((x) => (
-            <ListItem
-              key={itemKey(x)}
-              it={x}
-              copy={copy}
-              open={!!opened[itemKey(x)]}
-              onToggle={toggle}
-              onShow={noShow}
-              turnBatch={x.kind === 'work' ? innerBatches.byWorkKey.get(x.key) : undefined}
-              subagentAbsorbed={x.kind === 'work' && innerBatches.absorbedWorkKeys.has(x.key)}
-            />
+            <ListItem key={itemKey(x)} it={x} copy={copy} open={!!opened[itemKey(x)]} onToggle={toggle} onShow={noShow} />
           ))}
         </div>
       )}
@@ -8287,43 +8205,35 @@ function LiveFigures({ secs, live, thinking }: { secs: string; live: boolean; th
 }
 
 function SubagentBatch({
+  workKey,
   tools,
-  live,
-  startTimes,
-  turnEndMs,
   flush,
 }: {
+  workKey: string
   tools: ConvoTool[]
-  live: boolean
-  startTimes: Map<ConvoTool, number>
-  turnEndMs?: number
   flush?: boolean
 }) {
-  const [expanded, setExpanded] = useState(false)
-  const { running, scanOf } = useContext(SubSummaryCtx)
+  const { running, scanOf, scope } = useContext(SubSummaryCtx)
+  const expandKey = subBatchExpandKey(workKey, scope)
+  const [expanded, setExpanded] = useState(() => isSubBatchExpanded(expandKey))
+  useEffect(() => {
+    setExpanded(isSubBatchExpanded(expandKey))
+  }, [expandKey])
+  const toggleExpanded = () => {
+    const next = !expanded
+    setSubBatchExpanded(expandKey, next)
+    setExpanded(next)
+  }
   const openSub = useContext(OpenSub)
   const subReadOnlyHint = useContext(SubReadOnlyHint)
-  const hasRunning = tools.some((tl) => (!!tl.agent_id && running.some((r) => r.kind === 'agent' && r.id === tl.agent_id)) || (!tl.done && live))
+  const hasRunning = tools.some((tl) => !!tl.agent_id && running.some((r) => r.kind === 'agent' && r.id === tl.agent_id))
   const hasRunningNative = hasRunning && tools.some((tl) => !!tl.agent_id && running.some((r) => r.kind === 'agent' && !r.agent && r.id === tl.agent_id))
   // Request detail-level subscan ONLY while expanded and at least one native subagent is running.
   const scan = useSubScan(scanOf, expanded && hasRunningNative, true)
   const now = useTick(hasRunning)
-  // Remember the completion timestamp when a live batch transitions to all-ended
-  // so final duration stays visible even if the log omits explicit ended_at.
-  const prevRunningRef = useRef(hasRunning)
-  const observedEndMsRef = useRef(0)
-  if (hasRunning) {
-    observedEndMsRef.current = 0
-  } else if (prevRunningRef.current && observedEndMsRef.current === 0) {
-    observedEndMsRef.current = Math.max(now, Date.now())
-  }
-  prevRunningRef.current = hasRunning
   const summary = summarizeDispatchedSubagents(tools, {
-    live,
     running,
     scanned: expanded ? scan : undefined,
-    startTimes,
-    batchEndMs: observedEndMsRef.current || turnEndMs,
     now,
   })
   if (!summary) return null
@@ -8333,7 +8243,7 @@ function SubagentBatch({
         type="button"
         className="convo-subbatch-head"
         aria-expanded={expanded}
-        onClick={() => setExpanded((v) => !v)}
+        onClick={toggleExpanded}
       >
         <ChevronRight size={14} className="convo-subbatch-chev" aria-hidden="true" />
         <span className="convo-subbatch-sum">
@@ -8344,54 +8254,31 @@ function SubagentBatch({
               <span className="convo-subbatch-stat is-running">{t('convo.subBatch.running', { n: summary.runningCount })}</span>
             </>
           )}
-          {summary.doneCount > 0 && (
-            <>
-              <span className="convo-subbatch-sep" aria-hidden="true"> · </span>
-              <span className="convo-subbatch-stat is-done">{t('convo.subBatch.done', { n: summary.doneCount })}</span>
-            </>
-          )}
-          {summary.failedCount > 0 && (
-            <>
-              <span className="convo-subbatch-sep" aria-hidden="true"> · </span>
-              <span className="convo-subbatch-stat is-failed">{t('convo.subBatch.failed', { n: summary.failedCount })}</span>
-            </>
-          )}
-          {summary.interruptedCount > 0 && (
-            <>
-              <span className="convo-subbatch-sep" aria-hidden="true"> · </span>
-              <span className="convo-subbatch-stat is-interrupted">{t('convo.subBatch.interrupted', { n: summary.interruptedCount })}</span>
-            </>
-          )}
-          {summary.totalDurationMs !== undefined && (
-            <>
-              <span className="convo-subbatch-sep" aria-hidden="true"> · </span>
-              <span className="convo-subbatch-time">{duration(summary.totalDurationMs)}</span>
-            </>
-          )}
-          {summary.totalTokens !== undefined && (
-            <>
-              <span className="convo-subbatch-sep" aria-hidden="true"> · </span>
-              <span className="convo-subbatch-time">{t('convo.bgTokens', { n: tokens(summary.totalTokens) })}</span>
-            </>
-          )}
         </span>
       </button>
       {expanded && (
         <ul className="convo-subbatch-list">
           {summary.items.map((item, i) => {
             const canOpen = !!(item.agentId && openSub)
-            const meta = [
-              item.tokens ? t('convo.bgTokens', { n: tokens(item.tokens) }) : '',
-              item.durationMs !== undefined ? duration(item.durationMs) : '',
-            ]
-              .filter(Boolean)
-              .join(' · ')
-            const preview = item.resultLine || (item.status === 'running' ? scanNow(item.scan) : '')
-            const statusLabel = t(`convo.subBatch.status.${item.status}` as I18nKey)
+            const meta = item.isRunning
+              ? [
+                  item.tokens ? t('convo.bgTokens', { n: tokens(item.tokens) }) : '',
+                  item.runningDurationMs !== undefined ? duration(item.runningDurationMs) : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ')
+              : ''
+            const preview = item.resultLine || (item.isRunning ? scanNow(item.scan) : '')
+            const dotClass = item.isRunning ? ' is-running' : item.tool.error ? ' is-failed' : ''
+            const statusLabel = item.isRunning
+              ? t('convo.subBatch.status.running')
+              : item.tool.error
+                ? t('convo.toolFailed')
+                : ''
             const inner = (
               <>
-                <span className={'convo-subbatch-dot is-' + item.status} aria-hidden="true" />
-                <span className="sr-only">{statusLabel}</span>
+                <span className={'convo-subbatch-dot' + dotClass} aria-hidden="true" />
+                {statusLabel && <span className="sr-only">{statusLabel}</span>}
                 <span className="convo-subbatch-body">
                   <span className="convo-subbatch-top">
                     <span className="convo-subbatch-title">{item.title}</span>
@@ -8430,21 +8317,7 @@ function SubagentBatch({
   )
 }
 
-function Work({
-  it,
-  open,
-  onToggle,
-  onCopy,
-  turnBatch,
-  subagentAbsorbed,
-}: {
-  it: Extract<Item, { kind: 'work' }>
-  open: boolean
-  onToggle: (key: string, open: boolean) => void
-  onCopy: (s: string) => void
-  turnBatch?: TurnSubagentBatch
-  subagentAbsorbed?: boolean
-}) {
+function Work({ it, open, onToggle, onCopy }: { it: Extract<Item, { kind: 'work' }>; open: boolean; onToggle: (key: string, open: boolean) => void; onCopy: (s: string) => void }) {
   const [workEl, setWorkEl] = useState<HTMLDivElement | null>(null)
   const seen = useSeen(workEl)
   const tools = it.steps.flatMap((s) => (!isNote(s) && s.tool ? [s.tool] : []))
@@ -8483,9 +8356,10 @@ function Work({
   const openSub = useContext(OpenSub)
   const subReadOnlyHint = useContext(SubReadOnlyHint)
   const sent = useMemo(
-    () => deduplicateSubagentTools(tools.filter((tl) => category(tl.name) === 'agent' && tl.title)).map((x) => x.tool),
+    () => deduplicateSubagentTools(tools.filter((tl) => isSubagentDispatchTool(tl))),
     [it.steps],
   )
+  const hasSubBatch = sent.length >= 2
   const pureSubagent = isPureSubagentWorkGroup(it.steps)
   const lastThought = tools.length
     ? it.steps.findLast((x): x is ConvoPart => !isNote(x) && x.kind === 'thinking' && !!x.text?.trim())
@@ -8498,24 +8372,13 @@ function Work({
   // on); thinking; else the kind its counts name first.
   const first = order.find((c) => counts.has(c))
   const Mark = busy ? (busy.tool ? stepIcon(busy.tool) : ThinkIcon) : thought ? ThinkIcon : first ? categoryIcon(first) : WorkIcon
-  // Later pure-subagent dispatch groups in the same turn are folded into the
-  // anchor batch card at the turn's first dispatch position.
-  if (subagentAbsorbed && pureSubagent && !open && !asks) {
-    return <div className="convo-held" aria-hidden="true" />
-  }
-  // When a work group contains only subagent dispatches for a multi-subagent
-  // turn, omit the redundant outer group header and render the summary card
-  // flush left, aligned with other tool rows.
-  if (turnBatch && pureSubagent && !open && !asks) {
+  // When a contiguous work group contains only subagent dispatches (>= 2),
+  // omit the redundant outer group header and render the summary card flush
+  // left, aligned with other tool rows.
+  if (hasSubBatch && pureSubagent && !open && !asks) {
     return (
       <div ref={setWorkEl} className="convo-work is-subbatch-only" data-work={it.key}>
-        <SubagentBatch
-          tools={turnBatch.tools}
-          live={turnBatch.live}
-          startTimes={turnBatch.startTimes}
-          turnEndMs={turnBatch.turnEndMs}
-          flush
-        />
+        <SubagentBatch workKey={it.key} tools={sent} flush />
       </div>
     )
   }
@@ -8596,15 +8459,8 @@ function Work({
         )}
       </button>
       {!open && lastThought && <p className="convo-work-said" title={shownLastThoughtText}>{thoughtTitle(shownLastThoughtText)}</p>}
-      {!open && turnBatch && (
-        <SubagentBatch
-          tools={turnBatch.tools}
-          live={turnBatch.live}
-          startTimes={turnBatch.startTimes}
-          turnEndMs={turnBatch.turnEndMs}
-        />
-      )}
-      {!open && !turnBatch && !subagentAbsorbed && sent.length === 1 && (
+      {!open && hasSubBatch && <SubagentBatch workKey={it.key} tools={sent} />}
+      {!open && !hasSubBatch && sent.length === 1 && (
         <ul className="convo-work-sent">
           {sent.slice(0, SENT_SHOWN).map((tl, i) => (
             <li key={tl.id ?? i}>

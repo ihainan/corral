@@ -1536,10 +1536,6 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 .convo-subbatch-sep { color: var(--term-fg-3); white-space: pre; }
 .convo-subbatch-stat { font-weight: 500; white-space: nowrap; }
 .convo-subbatch-stat.is-running { color: var(--term-accent-text); }
-.convo-subbatch-stat.is-done { color: var(--term-ok-text); }
-.convo-subbatch-stat.is-failed { color: var(--term-danger-text); }
-.convo-subbatch-stat.is-interrupted { color: var(--term-warn-text); }
-.convo-subbatch-time { color: var(--term-fg-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .convo-subbatch-list {
   list-style: none; margin: 0; padding: 4px 0;
   border-top: 1px solid var(--term-line); display: flex; flex-direction: column;
@@ -1559,9 +1555,7 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
   background: var(--term-fg-3);
 }
 .convo-subbatch-dot.is-running { background: var(--term-accent-text); animation: agent-dot 1.6s ease-in-out infinite; }
-.convo-subbatch-dot.is-done { background: var(--term-ok-text); }
 .convo-subbatch-dot.is-failed { background: var(--term-danger-text); }
-.convo-subbatch-dot.is-interrupted { background: var(--term-warn-text); }
 .convo-subbatch-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .convo-subbatch-top { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
 .convo-subbatch-title {
@@ -1588,10 +1582,9 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 }
 @media (forced-colors: active) {
   .convo-subbatch { border-color: CanvasText; }
-  .convo-subbatch-dot, .convo-subbatch-dot.is-done { forced-color-adjust: none; background: CanvasText; animation: none; }
+  .convo-subbatch-dot { forced-color-adjust: none; background: CanvasText; animation: none; }
   .convo-subbatch-dot.is-running { background: none; box-shadow: inset 0 0 0 1.5px CanvasText; }
   .convo-subbatch-dot.is-failed { border-radius: 0; transform: rotate(45deg); }
-  .convo-subbatch-dot.is-interrupted { border-radius: 0; }
 }
 @media (pointer: coarse) { .convo-work-head, .convo-step-head { padding: 8px 0; } }
 .convo-work-head:hover, .convo-step-head:hover { color: var(--term-fg); }
@@ -3870,10 +3863,11 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
    always shown (nothing hovers) with its time kept before it, the subagents' hairline hung from the bigger icon. */
 @media (pointer: coarse) {
   .list-toolbar { min-height: 44px; gap: 4px; }
-  .list-toolbar .list-order-btn, .list-toolbar .list-new-btn { flex: none; width: 40px; height: 40px; border: 0; border-radius: var(--r); background: none; color: var(--term-fg-2); }
+  .list-toolbar .list-order-btn, .list-toolbar .list-new-btn { flex: none; width: 44px; height: 44px; border: 0; border-radius: var(--r); background: none; color: var(--term-fg-2); }
   .list-toolbar .list-new-btn { color: var(--term-accent-text); }
   .list-toolbar .list-order-btn.is-active { background: var(--term-hover); color: var(--term-fg); }
   .list-toolbar :is(.list-order-btn, .list-new-btn):focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: -2px; }
+  .convo-list-head.is-section, .convo-list-head.is-tree, .convo-list-groups.is-flat .convo-list-head { min-height: 44px; }
   .convo-list-groups.is-flat .convo-list-head { padding: 14px 10px 6px; }
   .convo-list-groups.is-flat .convo-list-head.is-section .convo-list-chev { opacity: 1; }
   .convo-list-groups.is-flat .convo-list-row { min-height: 44px; padding: 12px 10px; gap: 10px; }

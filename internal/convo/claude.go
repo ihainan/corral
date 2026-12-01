@@ -143,20 +143,6 @@ type Claude struct {
 	taskOpsFull bool              // more were made than are kept: the list is not made again (see Prepend)
 	late        map[string]taskOp // (while Prepend pairs results: their changes, to be made in their turn)
 	tree        rowTree           // what each row hangs on, to tell what a rewind took back (see rewound)
-	// subTools / subEnded: async Agent/Task tools and their terminal
-	// task-notification / task_status results keyed by agentId.
-	subTools map[string]claudeSubRef
-	subEnded map[string]claudeSubEnd
-}
-
-type claudeSubRef struct {
-	e *Entry
-	t *Tool
-}
-
-type claudeSubEnd struct {
-	status string
-	at     string
 }
 
 // taskOp is a change made to the task list; or (orphan: the result's call
@@ -635,25 +621,6 @@ func (c *Claude) Prepend(other Parser) {
 				op.f(c)
 			}
 			c.taskSaid(op)
-		}
-	}
-	for id, ref := range o.subTools {
-		if end, ok := c.subEnded[id]; ok {
-			c.applyClaudeSubEnd(ref, end)
-		}
-		if c.subTools == nil {
-			c.subTools = map[string]claudeSubRef{}
-		}
-		if _, there := c.subTools[id]; !there && len(c.subTools) < maxRunning*4 {
-			c.subTools[id] = ref
-		}
-	}
-	for id, end := range o.subEnded {
-		if c.subEnded == nil {
-			c.subEnded = map[string]claudeSubEnd{}
-		}
-		if _, there := c.subEnded[id]; !there && len(c.subEnded) < maxRunning*4 {
-			c.subEnded[id] = end
 		}
 	}
 	// (What the session ran with, as the part before last said it, where
@@ -1446,7 +1413,7 @@ func (c *Claude) user(r *claudeRow) {
 		c.rewound()
 		n, notice := noticeOf(s)
 		if notice {
-			c.ended(n, r.Timestamp)
+			c.ended(n)
 		}
 		if r.IsCompactSummary {
 			c.compacted()
@@ -1523,7 +1490,7 @@ func (c *Claude) user(r *claudeRow) {
 			}
 		case "text":
 			if n, notice := noticeOf(b.Text); notice {
-				c.ended(n, r.Timestamp)
+				c.ended(n)
 				if ev := taskEnded(n); ev != nil {
 					notes = append(notes, Part{Kind: KindEvent, Event: ev})
 					continue
@@ -2051,7 +2018,7 @@ func (c *Claude) queued(r *claudeRow) {
 			if n, notice := noticeOf(s); notice {
 				s = n
 			}
-			c.ended(s, r.Timestamp) // (what it says of work set going: ended, or at it still)
+			c.ended(s) // (what it says of work set going: ended, or at it still)
 			if ev := taskEnded(s); ev != nil {
 				c.add(r, RoleNote, []Part{{Kind: KindEvent, Event: ev}})
 				return
@@ -2162,7 +2129,7 @@ func (c *Claude) attached(r *claudeRow) bool {
 		return c.noted(r, "changed", p, "")
 	case "task_status":
 		// What Claude Code says of background work of its own accord.
-		c.taskStatusSaid(a.TaskID, a.Status, a.DeltaSummary, r.Timestamp)
+		c.taskStatusSaid(a.TaskID, a.Status, a.DeltaSummary)
 		return true // (read; nothing of it to show in the thread, the bar says it)
 	case "file", "directory":
 		whole := a.Filename
@@ -2620,21 +2587,6 @@ func (c *Claude) result(b claudeBlock, account json.RawMessage) {
 	}
 	ref.t.Done = true
 	ref.t.Error = b.IsError
-	if ref.t.Name == "Agent" || ref.t.Name == "Task" {
-		if ref.t.AgentID != "" && (c.running[ref.t.AgentID].Kind == "agent" || c.ranOut[ref.t.AgentID] > 0) {
-			if c.subTools == nil {
-				c.subTools = map[string]claudeSubRef{}
-			}
-			if len(c.subTools) < maxRunning*4 {
-				c.subTools[ref.t.AgentID] = claudeSubRef{e: ref.e, t: ref.t}
-			}
-			if end, ok := c.subEnded[ref.t.AgentID]; ok {
-				c.applyClaudeSubEnd(claudeSubRef{e: ref.e, t: ref.t}, end)
-			}
-		} else if c.resultAt != "" {
-			ref.t.EndedAt = c.resultAt
-		}
-	}
 	ref.t.ResultLines = strings.Count(strings.TrimRight(text, "\n"), "\n") + 1
 	if text == "" {
 		ref.t.ResultLines = 0
@@ -2876,7 +2828,7 @@ func (c *Claude) setGoing(t *Tool, account json.RawMessage, at, said string, cal
 
 // ended: what the agent was told of work it set going — that it has ended
 // (a status), or what it said of itself meanwhile (an event).
-func (c *Claude) ended(s, at string) {
+func (c *Claude) ended(s string) {
 	// The file the work writes as it goes is the agent's own, however
 	// Claude Code later reports that file as changed (see attached).
 	if f := taskOutFile.FindStringSubmatch(s); f != nil {
@@ -2891,12 +2843,7 @@ func (c *Claude) ended(s, at string) {
 	if ids == nil {
 		return
 	}
-	stMatch := taskStatus.FindStringSubmatch(s)
-	over := stMatch != nil
-	termStatus := ""
-	if stMatch != nil {
-		termStatus = normalizeSubEndStatus(stMatch[1])
-	}
+	over := taskStatus.MatchString(s)
 	var note string
 	if ev := taskEvent.FindStringSubmatch(s); ev != nil {
 		note = clip(clean(strings.TrimSpace(ev[1])), maxTitle)
@@ -2910,9 +2857,6 @@ func (c *Claude) ended(s, at string) {
 			continue
 		}
 		if over {
-			if termStatus != "" {
-				c.noteClaudeSubEnd(id, termStatus, at)
-			}
 			c.endRun(id)
 			continue
 		}
@@ -2920,52 +2864,6 @@ func (c *Claude) ended(s, at string) {
 			r.Note = note
 			c.running[id] = r
 		}
-	}
-}
-
-func normalizeSubEndStatus(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "failed", "error", "errored", "not_found":
-		return "failed"
-	case "stopped", "killed", "shutdown", "cancelled", "canceled", "interrupted":
-		return "interrupted"
-	case "completed", "done", "finished", "success", "succeeded":
-		return "done"
-	default:
-		return "done"
-	}
-}
-
-func (c *Claude) noteClaudeSubEnd(id, status, at string) {
-	end := claudeSubEnd{status: status, at: at}
-	if c.subEnded == nil {
-		c.subEnded = map[string]claudeSubEnd{}
-	}
-	if _, had := c.subEnded[id]; !had && len(c.subEnded) >= maxRunning*4 {
-		for k := range c.subEnded {
-			delete(c.subEnded, k)
-			break
-		}
-	}
-	c.subEnded[id] = end
-	if ref, ok := c.subTools[id]; ok {
-		c.applyClaudeSubEnd(ref, end)
-	}
-}
-
-func (c *Claude) applyClaudeSubEnd(ref claudeSubRef, end claudeSubEnd) {
-	if ref.t == nil {
-		return
-	}
-	ref.t.SubStatus = end.status
-	if end.status == "failed" {
-		ref.t.Error = true
-	}
-	if end.at != "" {
-		ref.t.EndedAt = end.at
-	}
-	if ref.e != nil {
-		ref.e.Rev = c.rev
 	}
 }
 
@@ -3019,13 +2917,12 @@ func (c *Claude) endRun(id string) {
 // accord (a "task_status" attachment): that it has ended, or what it has
 // said of itself since. Without this, work the agent stopped itself stays
 // on the list as going for as long as the conversation is read.
-func (c *Claude) taskStatusSaid(id, status, note, at string) {
+func (c *Claude) taskStatusSaid(id, status, note string) {
 	id = clip(id, maxID)
 	if id == "" {
 		return
 	}
 	if status != "" && status != "running" && status != "pending" {
-		c.noteClaudeSubEnd(id, normalizeSubEndStatus(status), at)
 		c.endRun(id)
 		return
 	}

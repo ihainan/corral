@@ -51,22 +51,65 @@ export const session = {
 }
 
 // A list of names kept on this device (as JSON): none when unset, unreadable,
-// or not a list of strings.
-export function keptNames(key: string): string[] {
+// or not a list of strings. In-memory state is authoritative within a window
+// so localStorage write failures (e.g. QuotaExceededError) never stall toggling;
+// localStorage is written best-effort and external changes (e.g. another browser
+// tab) are detected via the last observed raw storage snapshot.
+interface KeptMemEntry {
+  names: string[]
+  raw: string | null
+}
+
+let keptMemStorage: unknown = null
+const keptMem = new Map<string, KeptMemEntry>()
+
+function currentLocalStorage(): unknown {
   try {
-    const v: unknown = JSON.parse(local.get(key) ?? '[]')
+    return typeof window !== 'undefined' ? window.localStorage : null
+  } catch {
+    return null
+  }
+}
+
+function syncKeptMemHost(): void {
+  const host = currentLocalStorage()
+  if (host !== keptMemStorage) {
+    keptMem.clear()
+    keptMemStorage = host
+  }
+}
+
+function parseKeptRaw(raw: string | null): string[] {
+  try {
+    const v: unknown = JSON.parse(raw ?? '[]')
     return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []
   } catch {
     return []
   }
 }
-export const keepNames = (key: string, names: string[]) => local.set(key, JSON.stringify(names))
+
+export function keptNames(key: string): string[] {
+  syncKeptMemHost()
+  const raw = local.get(key)
+  const mem = keptMem.get(key)
+  if (mem && mem.raw === raw) return [...mem.names]
+  const parsed = parseKeptRaw(raw)
+  keptMem.set(key, { names: parsed, raw })
+  return [...parsed]
+}
+
+export function keepNames(key: string, names: string[]): void {
+  syncKeptMemHost()
+  const copy = [...names]
+  local.set(key, JSON.stringify(copy))
+  keptMem.set(key, { names: copy, raw: local.get(key) })
+}
 
 const KEPT_NAMES_EVENT = 'corral:kept-names'
 
-// Toggles `name` inside the persisted string list at `key` by always reading
-// the latest value from storage first (merging instead of overwriting with
-// stale in-memory React state from another mounted tab) and notifying listeners.
+// Toggles `name` inside the list at `key` using the authoritative in-memory
+// state (synced with any external storage changes), best-effort persists to
+// localStorage, and notifies other mounted lists in the same window.
 export function toggleKeptName(key: string, name: string): string[] {
   const cur = keptNames(key)
   const next = cur.includes(name) ? cur.filter((x) => x !== name) : [...cur, name]
@@ -83,10 +126,16 @@ export function subscribeKeptNames(key: string, onChange: (names: string[]) => v
   if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return () => {}
   const onLocal = (e: Event) => {
     const detail = (e as CustomEvent<{ key?: string; names?: string[] }>).detail
-    if (detail?.key === key) onChange(detail.names ?? keptNames(key))
+    if (detail?.key === key) onChange(detail.names ? [...detail.names] : keptNames(key))
   }
   const onStorage = (e: StorageEvent) => {
-    if (e.key === null || e.key === key) onChange(keptNames(key))
+    if (e.key === null || e.key === key) {
+      syncKeptMemHost()
+      const raw = local.get(key)
+      const fresh = parseKeptRaw(raw)
+      keptMem.set(key, { names: fresh, raw })
+      onChange([...fresh])
+    }
   }
   window.addEventListener(KEPT_NAMES_EVENT, onLocal)
   window.addEventListener('storage', onStorage)
