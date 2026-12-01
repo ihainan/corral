@@ -193,6 +193,22 @@ export function InPageAlerts({ userId }: { userId?: number }) {
     return observeMainContentAnchor(setAnchor)
   }, [visible])
 
+  // A press anywhere else ends the focus pause. Not every surface takes focus
+  // on a press (the terminal does not), so without this a pill whose +N was
+  // tapped once would stay paused, and never leave, until the next Tab.
+  useEffect(() => {
+    if (!focused) return
+    const onPointerDown = (e: PointerEvent) => {
+      const root = rootRef.current
+      if (!root || root.contains(e.target as Node)) return
+      const el = document.activeElement
+      if (el instanceof HTMLElement && root.contains(el)) el.blur()
+      setFocused(false)
+    }
+    window.addEventListener('pointerdown', onPointerDown, true)
+    return () => window.removeEventListener('pointerdown', onPointerDown, true)
+  }, [focused])
+
   // Close the +N dropdown on outside click or Escape.
   useEffect(() => {
     if (!menuOpen) return
