@@ -704,18 +704,33 @@ func (m *Manager) RunningAll() []*Session {
 	return out
 }
 
-// ForUser returns every session currently tracked for owner, including both
-// running sessions and recently closed sessions still retained in memory.
-func (m *Manager) ForUser(owner int64) []*Session {
+// DropUser closes every session owned by owner and removes all of owner's
+// sessions (running and already closed) from gateway memory. It returns the IDs
+// of sessions that were still running when dropped.
+func (m *Manager) DropUser(owner int64, reason string) []string {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	var out []*Session
-	for _, s := range m.sessions {
+	var hit []*Session
+	var runningIDs []string
+	for id, s := range m.sessions {
 		if s.OwnerID == owner {
-			out = append(out, s)
+			hit = append(hit, s)
+			if s.State() == StateRunning {
+				runningIDs = append(runningIDs, id)
+			}
+			delete(m.sessions, id)
 		}
 	}
-	return out
+	m.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, s := range hit {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.Close(reason)
+		}()
+	}
+	wg.Wait()
+	return runningIDs
 }
 
 func (m *Manager) closeMatching(match func(*Session) bool, reason string) {

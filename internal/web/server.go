@@ -788,16 +788,19 @@ func (s *Server) closeOtherLogins(userID int64, keep string) {
 	}
 }
 
-// closeSockets closes a user's open terminal sockets and cancels connections
-// being set up; with loginHash set, only those of that browser login.
-func (s *Server) closeSockets(userID int64, loginHash string) {
+// closeSockets closes a user's open terminal, watch, pane, and events sockets
+// and cancels in-flight connections/transfers; with loginHash set, only those
+// of that browser login. Returns the number of tracked connections cancelled.
+func (s *Server) closeSockets(userID int64, loginHash string) int {
 	s.picks.dropLogins(userID, func(l string) bool { return loginHash == "" || l == loginHash })
 	s.sockMu.Lock()
 	defer s.sockMu.Unlock()
+	closed := 0
 	for _, set := range []map[*liveSocket]struct{}{s.socks[userID], s.pending[userID]} {
 		for ls := range set {
 			if loginHash == "" || ls.loginHash == loginHash {
 				ls.cancel()
+				closed++
 			}
 		}
 	}
@@ -807,6 +810,7 @@ func (s *Server) closeSockets(userID int64, loginHash string) {
 			s.notifier.RevokeLogin(userID, loginHash)
 		}
 	}
+	return closed
 }
 
 // helpers ------------------------------------------------------------------

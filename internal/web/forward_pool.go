@@ -469,9 +469,10 @@ func (f *forwarder) reap() {
 
 // revoke ends forwarding access: tickets, grants and requests in flight whose
 // use matches, and, when conn is set, the forwarding connections (and dials)
-// to matching owner/host pairs.
-func (f *forwarder) revoke(use func(fwdUse) bool, conn func(ownerID, hostID int64) bool) {
+// to matching owner/host pairs. Returns the number of active streams cancelled.
+func (f *forwarder) revoke(use func(fwdUse) bool, conn func(ownerID, hostID int64) bool) int {
 	var later []func()
+	closed := 0
 	f.mu.Lock()
 	for k, g := range f.tickets {
 		if use(g.fwdUse) {
@@ -486,6 +487,7 @@ func (f *forwarder) revoke(use func(fwdUse) bool, conn func(ownerID, hostID int6
 	for st := range f.streams {
 		if use(st.fwdUse) {
 			st.cancel()
+			closed++
 		}
 	}
 	if conn != nil {
@@ -503,6 +505,7 @@ func (f *forwarder) revoke(use func(fwdUse) bool, conn func(ownerID, hostID int6
 	}
 	f.mu.Unlock()
 	runAll(later)
+	return closed
 }
 
 // shutdown ends every request, dial and connection, stops the reaper and
@@ -547,8 +550,9 @@ func (s *Server) endForwardOtherLogins(userID int64, keep string) {
 
 // closeUserForwards ends a user's forwarding: what they use, and everything
 // on forwards they own (shared ones included), with the connections behind it.
-func (s *Server) closeUserForwards(userID int64) {
-	s.fwd.revoke(func(u fwdUse) bool { return u.userID == userID || u.ownerID == userID },
+// Returns the number of active forwarded streams cancelled.
+func (s *Server) closeUserForwards(userID int64) int {
+	return s.fwd.revoke(func(u fwdUse) bool { return u.userID == userID || u.ownerID == userID },
 		func(ownerID, _ int64) bool { return ownerID == userID })
 }
 

@@ -35,7 +35,7 @@ export function DeleteUserDialog({
   onClose,
   onDeleted,
 }: {
-  user: Pick<AdminUser, 'id' | 'username' | 'display_name' | 'open_sessions'>
+  user: Pick<AdminUser, 'id' | 'username' | 'display_name'>
   initialDetail?: AdminUserDetail | null
   onClose: () => void
   onDeleted: () => void
@@ -77,20 +77,11 @@ export function DeleteUserDialog({
     try {
       const res = await api<{
         recordings_failed?: number
-        sessions_end_requested?: number
-        sessions_end_failed?: number
+        connections_disconnected?: number
       }>('DELETE', '/api/admin/users/' + user.id)
       const recFailed = res?.recordings_failed ?? 0
-      const sessRequested = res?.sessions_end_requested ?? 0
-      const sessFailed = res?.sessions_end_failed ?? 0
-      if (recFailed > 0 && sessFailed > 0) {
-        toast(t('admin.deleteDonePartialFailed', { name, rec: recFailed, sess: sessFailed }), true)
-      } else if (recFailed > 0) {
+      if (recFailed > 0) {
         toast(t('admin.deleteDoneRecordingsFailed', { name, n: recFailed }), true)
-      } else if (sessFailed > 0) {
-        toast(t('admin.deleteDoneSessionsFailed', { name, n: sessFailed }), true)
-      } else if (sessRequested > 0) {
-        toast(t('admin.deleteDoneWithSessions', { name, n: sessRequested }))
       } else {
         toast(t('admin.deleteDone', { name }))
       }
@@ -104,7 +95,6 @@ export function DeleteUserDialog({
 
   const hostCount = detail?.host_count ?? 0
   const recCount = detail?.recording_count ?? 0
-  const sessCount = detail?.open_sessions ?? user.open_sessions ?? 0
 
   return (
     <Dialog
@@ -126,7 +116,6 @@ export function DeleteUserDialog({
           <ul className="admin-impact-list">
             <li>{t('admin.deleteItemHosts', { n: hostCount })}</li>
             <li>{t('admin.deleteItemRecordings', { n: recCount })}</li>
-            {sessCount > 0 && <li>{t('admin.deleteItemSessions', { n: sessCount })}</li>}
             <li>{t('admin.deleteItemAccount')}</li>
           </ul>
         )}
