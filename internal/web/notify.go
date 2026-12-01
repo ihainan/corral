@@ -875,6 +875,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 						tEn, tZh, bEn, bZh = alertText(kind, sub, taskEn, taskZh, reasonEn, reasonZh, ctxEn, ctxZh)
 						note.Title, note.TitleZh = tEn, tZh
 						note.Body, note.BodyZh = bEn, bZh
+						note.Task, note.TaskZh = maskSecrets(normalizeSpace(taskEn)), maskSecrets(normalizeSpace(taskZh))
 						note.Quiet = quiet
 						note.Subagent = sub
 						if kind == alertFailed {

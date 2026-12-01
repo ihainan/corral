@@ -7,6 +7,10 @@ const swSource = readFileSync(fileURLToPath(new URL('../public/sw.js', import.me
 const settingsSource = readFileSync(fileURLToPath(new URL('../src/pages/Settings.tsx', import.meta.url)), 'utf8')
 const appCssSource = readFileSync(fileURLToPath(new URL('../src/styles/app.css', import.meta.url)), 'utf8')
 const inPageSource = readFileSync(fileURLToPath(new URL('../src/components/InPageAlerts.tsx', import.meta.url)), 'utf8')
+const composerTopSource = readFileSync(fileURLToPath(new URL('../src/components/composerTop.ts', import.meta.url)), 'utf8')
+const conversationSource = readFileSync(fileURLToPath(new URL('../src/terminal/Conversation.tsx', import.meta.url)), 'utf8')
+const terminalPageSource = readFileSync(fileURLToPath(new URL('../src/pages/Terminal.tsx', import.meta.url)), 'utf8')
+const keyBarSource = readFileSync(fileURLToPath(new URL('../src/terminal/KeyBar.tsx', import.meta.url)), 'utf8')
 
 // Lightweight MessageChannel polyfill for VM sandbox tests.
 class MockMessageChannel {
@@ -158,15 +162,34 @@ function loadSw({
   return { emitPush, emitClick, shown, openedWindows, cacheStore }
 }
 
-function makeAckingClient(url, posted, { focused = true, visibilityState = 'visible', ack = true } = {}) {
+// Mirror of InPageAlerts.tsx shouldAcceptHandoff(deadline, now).
+function shouldAcceptHandoff(deadline, now = Date.now()) {
+  return typeof deadline !== 'number' || now < deadline
+}
+
+function makeAckingClient(
+  url,
+  posted,
+  { focused = true, visibilityState = 'visible', ack = true, delayMs = 0, displayed = null } = {},
+) {
   const c = {
     url,
     focused,
     visibilityState,
     postMessage(msg, transfer = []) {
       posted.push(msg)
-      if (msg && msg.t === 'inpage-alert' && ack !== null && transfer[0]) {
-        transfer[0].postMessage(ack)
+      if (msg && msg.t === 'inpage-alert') {
+        const handle = () => {
+          if (ack === null) return
+          if (!shouldAcceptHandoff(msg.deadline, Date.now())) return
+          if (displayed) displayed.push(msg.alert)
+          if (transfer[0]) transfer[0].postMessage(ack)
+        }
+        if (delayMs > 0) {
+          setTimeout(handle, delayMs)
+        } else {
+          handle()
+        }
       }
     },
     focus: async () => c,
@@ -174,11 +197,14 @@ function makeAckingClient(url, posted, { focused = true, visibilityState = 'visi
   return c
 }
 
-// 1a. Focused desktop Chromium window that ACKs via MessageChannel: skips OS notification.
+// 1a. Focused desktop Chromium window that handles message BEFORE deadline:
+// card shown + ACK sent, OS notification skipped.
 {
   const posted = []
-  const focusedClient = makeAckingClient('https://corral.test/agents?s=sess1&pane=w1:p1', posted, { ack: true })
+  const displayed = []
+  const focusedClient = makeAckingClient('https://corral.test/agents?s=sess1&pane=w1:p1', posted, { ack: true, displayed })
   const sw = loadSw({ clients: [focusedClient] })
+  const before = Date.now()
   await sw.emitPush({
     title: 'Approval needed: Fix bug',
     title_zh: '需要批准：修复问题',
@@ -190,12 +216,55 @@ function makeAckingClient(url, posted, { focused = true, visibilityState = 'visi
   })
   assert.equal(posted.length, 1, 'focused desktop page receives in-page alert')
   assert.equal(posted[0].t, 'inpage-alert')
+  assert.equal(typeof posted[0].deadline, 'number', 'handoff carries numeric deadline')
+  assert.ok(
+    posted[0].deadline >= before + 700 && posted[0].deadline <= before + 950,
+    `deadline is ~800ms after send (got ${posted[0].deadline - before}ms)`,
+  )
   assert.equal(posted[0].alert.title, '需要批准：修复问题')
   assert.equal(posted[0].alert.url, '/agents?s=sess1&pane=w1:p2')
+  assert.equal(displayed.length, 1, 'card displayed before deadline')
   assert.equal(sw.shown.length, 0, 'acked desktop Chromium handoff skips OS notification')
 }
 
-// 1b. Focused desktop window that DOES NOT ACK (old frontend / loading): falls back to OS notification after ~1s with original sound settings.
+// 1b. Focused desktop window whose main thread is busy PAST deadline (850ms > 800ms):
+// page drops the expired message (no card, no ack), sw.js falls back to OS notification
+// at 1000ms -> ONLY OS notification, NO card (no duplicate).
+{
+  const posted = []
+  const displayed = []
+  const busyClient = makeAckingClient('https://corral.test/agents?s=sess1&pane=w1:p1', posted, {
+    ack: true,
+    delayMs: 850,
+    displayed,
+  })
+  const sw = loadSw({ clients: [busyClient] })
+  const started = Date.now()
+  await sw.emitPush({
+    title: 'Approval needed: Busy',
+    title_zh: '需要批准：主线程卡顿',
+    body: 'Run npm test',
+    body_zh: '运行 npm test',
+    url: '/agents?s=sess1&pane=w1:p2',
+    tag: 'herdr-sess1-busy',
+    quiet: false,
+    seq: 103,
+  })
+  const elapsed = Date.now() - started
+  assert.ok(elapsed >= 900, `expired handoff waited for 1s fallback (elapsed=${elapsed}ms)`)
+  assert.equal(posted.length, 1, 'handoff message was sent')
+  assert.equal(displayed.length, 0, 'page dropped expired handoff without showing card')
+  assert.equal(sw.shown.length, 1, 'sw.js fell back to OS notification')
+  assert.equal(sw.shown[0].title, '需要批准：主线程卡顿')
+  assert.equal(sw.shown[0].options.silent, false)
+
+  // Boundary check for shouldAcceptHandoff.
+  assert.equal(shouldAcceptHandoff(1000, 999), true)
+  assert.equal(shouldAcceptHandoff(1000, 1000), false)
+  assert.equal(shouldAcceptHandoff(1000, 1001), false)
+}
+
+// 1c. Focused desktop window that DOES NOT ACK (old frontend / loading): falls back to OS notification after ~1s with original sound settings.
 {
   const posted = []
   const silentOldClient = makeAckingClient('https://corral.test/agents', posted, { ack: null })
@@ -383,14 +452,30 @@ for (const path of ['/login', '/w/abc123']) {
 }
 
 // 8. Static contract checks: webhook hidden when info.webhooks is falsy,
-// responsive & safe-area rules present, input pages avoid bottom composer at
-// 390 / 820 / 1180 / 1440 widths, and InPageAlerts sends MessageChannel ack.
+// responsive & safe-area rules present, input pages position in-page alerts
+// above the live composer via --composer-top (no hardcoded 88px/104px/52px top
+// offsets), and InPageAlerts enforces the handoff deadline before acking.
 assert.ok(settingsSource.includes('{info?.webhooks && ('), 'Settings hides webhook input when webhooks are not enabled')
 assert.ok(appCssSource.includes('.push-webhook-input') && appCssSource.includes('overflow-wrap: anywhere'), 'Long webhook URL wraps cleanly')
 assert.ok(appCssSource.includes('.inpage-alerts') && appCssSource.includes('env(safe-area-inset-bottom'), 'In-page alerts respect safe areas')
-assert.ok(appCssSource.includes('html.term-mode .inpage-alerts {\n  top: calc(env(safe-area-inset-top, 0px) + 88px);'), 'Desktop/tablet term-mode in-page alerts sit top-right below top bars to avoid composer/send button')
-assert.ok(appCssSource.includes('@media (pointer: coarse) and (min-width: 760px) {\n  html.term-mode .inpage-alerts {\n    top: calc(env(safe-area-inset-top, 0px) + 104px);'), 'Coarse tablet term-mode in-page alerts clear taller touch header bars')
-assert.ok(appCssSource.includes('top: calc(env(safe-area-inset-top, 0px) + 52px);'), 'Phone term-mode in-page alerts avoid bottom composer/keybar')
+assert.ok(
+  appCssSource.includes('html.term-mode .inpage-alerts {\n  bottom: max(calc(var(--wb-status) + 12px), calc(100dvh - var(--composer-top, 100dvh) + 12px));'),
+  'Desktop/tablet input pages position in-page alerts directly above the composer via --composer-top',
+)
+assert.ok(
+  appCssSource.includes('bottom: max(calc(12px + env(safe-area-inset-bottom, 0px)), calc(100dvh - var(--composer-top, 100dvh) + 12px));'),
+  'Phone input pages position in-page alerts above composer/keybar and safe area via --composer-top',
+)
+// Verify all hardcoded top offsets (88px / 104px / 52px) were removed from .inpage-alerts rules.
+const inpageCssSection = appCssSource.slice(appCssSource.indexOf('.inpage-alerts {'))
+assert.ok(!inpageCssSection.includes('top: calc('), 'No hardcoded top offsets remain in .inpage-alerts CSS')
+assert.ok(!inpageCssSection.includes('88px') && !inpageCssSection.includes('104px') && !inpageCssSection.includes('52px'), '88px/104px/52px hardcoded offsets removed')
+assert.ok(composerTopSource.includes('new ResizeObserver(updateComposerTop)'), 'composerTop uses ResizeObserver')
+assert.ok(composerTopSource.includes("setProperty('--composer-top'"), 'composerTop writes --composer-top CSS variable')
+assert.ok(conversationSource.includes('trackComposerElement'), 'Conversation tracks .convo-dock with trackComposerElement')
+assert.ok(terminalPageSource.includes('trackComposerElement'), 'Terminal tracks .composer with trackComposerElement')
+assert.ok(keyBarSource.includes('trackComposerElement'), 'KeyBar tracks .keybar with trackComposerElement')
+assert.ok(inPageSource.includes('shouldAcceptHandoff(d.deadline)'), 'InPageAlerts enforces handoff deadline before displaying/acking')
 assert.ok(inPageSource.includes('e.ports?.[0]?.postMessage(ack)'), 'InPageAlerts sends explicit MessageChannel ack back to sw.js')
 assert.ok(inPageSource.includes('isSameAlertTarget'), 'InPageAlerts guards against redundant same-target alerts')
 

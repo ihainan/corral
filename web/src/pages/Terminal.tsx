@@ -14,6 +14,7 @@ import { navigate } from '../router'
 import { getPrefs, prefsConfirmed, setChromeColor, setPrefs, termScheme, usePrefs } from '../prefs'
 import { local } from '../storage'
 import { CLOSE_MENUS, Confirm, Menu, copyText as copyToClipboard, keysInUse, useFocusTrap, useToast, type MenuItem } from '../components/ui'
+import { trackComposerElement } from '../components/composerTop'
 import { useConnect } from '../connect'
 import { clampSize, TermConnection, type EndInfo, type Status } from '../terminal/connection'
 import { applyMods, specialKey, type KeysApart, type Mods, type SpecialKey } from '../terminal/keys'
@@ -2662,7 +2663,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
 
   // The composer, under the terminal.
   const composerEl = (
-    <div className="composer composer-term">
+    <div className="composer composer-term" ref={trackComposerElement}>
       {completion.list}
       <div className="composer-box">
         <AttachStrip

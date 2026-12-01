@@ -193,11 +193,13 @@ function isEligibleFocusedClient(c) {
 }
 
 const INPAGE_HANDOFF_MS = 1000
+const INPAGE_DEADLINE_MS = 800
 
-// Send an in-page alert to a focused client and wait for an explicit ack
-// over MessageChannel. If the client is running an older bundle without the
-// listener, still loading, or does not ack within INPAGE_HANDOFF_MS, returns
-// false so showAlert falls back to a normal OS notification.
+// Send an in-page alert to a focused client with a deadline and wait for an
+// explicit ack over MessageChannel. If the page's main thread is busy past
+// deadline (800ms), the page drops the message without showing a card or
+// acking, and sw.js falls back to showNotification at 1000ms — preventing
+// duplicate notifications.
 function handoffToPage(client, alert) {
   if (typeof MessageChannel !== 'function') return Promise.resolve(false)
   return new Promise((resolve) => {
@@ -210,9 +212,10 @@ function handoffToPage(client, alert) {
     }
     const ch = new MessageChannel()
     const timer = setTimeout(() => finish(false), INPAGE_HANDOFF_MS)
+    const deadline = Date.now() + INPAGE_DEADLINE_MS
     ch.port1.onmessage = (e) => finish(e.data === true)
     try {
-      client.postMessage({ t: 'inpage-alert', alert }, [ch.port2])
+      client.postMessage({ t: 'inpage-alert', alert, deadline }, [ch.port2])
     } catch {
       finish(false)
     }

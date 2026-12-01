@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Bell, X } from 'lucide-react'
 import { t } from '../i18n'
 import { openAlertDestination } from '../notifyopen'
 import { onNavigate } from '../router'
+import { updateComposerTop } from './composerTop'
 
 export interface InPageAlertPayload {
   title: string
@@ -27,6 +28,13 @@ export const INPAGE_ALERT_DISMISS_EVENT = 'corral:inpage-alert-dismiss'
 const MAX_ITEMS = 3
 const AUTO_DISMISS_MS = 15000
 const AUTO_DISMISS_QUIET_MS = 8000
+
+// shouldAcceptHandoff checks whether a sw.js in-page handoff arrived before
+// its deadline; expired handoffs are ignored without showing a card or acking
+// because sw.js will fall back to an OS notification.
+export function shouldAcceptHandoff(deadline: unknown, now = Date.now()): boolean {
+  return typeof deadline !== 'number' || now < deadline
+}
 
 // isSameAlertTarget reports whether the current browser location already shows
 // the exact target of an alert (so redundant or already-opened alerts clear).
@@ -141,9 +149,10 @@ export function InPageAlerts({ userId }: { userId?: number }) {
   useEffect(() => {
     if (!userId) return
     const onSwMessage = (e: MessageEvent) => {
-      const d = e.data as { t?: string; alert?: InPageAlertPayload; tag?: string } | null
+      const d = e.data as { t?: string; alert?: InPageAlertPayload; tag?: string; deadline?: number } | null
       if (!d) return
       if (d.t === 'inpage-alert' && d.alert) {
+        if (!shouldAcceptHandoff(d.deadline)) return
         const ack = pushAlert(d.alert)
         e.ports?.[0]?.postMessage(ack)
       } else if (d.t === 'inpage-alert-dismiss' && typeof d.tag === 'string') {
@@ -184,6 +193,10 @@ export function InPageAlerts({ userId }: { userId?: number }) {
       timers.current.clear()
     }
   }, [])
+
+  useLayoutEffect(() => {
+    if (items.length > 0) updateComposerTop()
+  }, [items.length])
 
   if (!items.length) return null
 

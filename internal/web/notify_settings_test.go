@@ -661,3 +661,129 @@ func TestHeldWaitRemovedByReplaceAndFilteredBySettings(t *testing.T) {
 		t.Fatalf("disabled notifyNeeds still sent summary: %+v", delivered)
 	}
 }
+
+// Fix2 #4 end-to-end: a rate-limited wait alert held in the summary that then
+// transitions blocked -> done with a failed reason upgrades its held entry to
+// SummaryFailed instead of pushing a standalone replacement (which bypassed
+// rate-limiting and skipped webhook); the end-of-window summary delivered to
+// webhook reports the error stop.
+func TestHeldWaitUpgradedToFailedEndToEnd(t *testing.T) {
+	approvalScreen := "──────────────\nBash command\nnpm test\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n"
+	notifyTimingMu.Lock()
+	origScreen := waitScreenDelay
+	origSub := subagentNotifyDelay
+	origScreenHook := waitScreenHook
+	origSendHook := sendAlertHook
+	waitScreenDelay = 10 * time.Millisecond
+	subagentNotifyDelay = 10 * time.Millisecond
+	waitScreenHook = func(_ *term.Session, _ string) (string, string, bool) {
+		return approvalScreen, "dig-upgrade", true
+	}
+	sendAlertHook = nil
+	notifyTimingMu.Unlock()
+	t.Cleanup(func() {
+		notifyTimingMu.Lock()
+		waitScreenDelay = origScreen
+		subagentNotifyDelay = origSub
+		waitScreenHook = origScreenHook
+		sendAlertHook = origSendHook
+		notifyTimingMu.Unlock()
+	})
+
+	type hookPayload struct {
+		Title string `json:"title"`
+		URL   string `json:"url"`
+	}
+	var hookMu sync.Mutex
+	var delivered []hookPayload
+	plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p hookPayload
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		hookMu.Lock()
+		delivered = append(delivered, p)
+		hookMu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer plainSrv.Close()
+
+	h := newHarness(t)
+	admin := h.admin()
+	uid := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+
+	n, err := notify.New(context.Background(), h.store, slog.New(slog.NewTextHandler(io.Discard, nil)), notify.Options{
+		WebhookPrefixes: []string{plainSrv.URL + "/"},
+		WebhookChinese:  true,
+		RateMax:         1,
+		RateWindow:      180 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(n.Stop)
+	n.SetBadges(h.srv.agentsWaiting)
+	n.SetSummaryFilter(h.srv.allowSummaryItem)
+	h.srv.notifier = n
+	if err := h.store.SaveUserSettings(context.Background(), uid, `{"webhook":"`+plainSrv.URL+`/hook"}`); err != nil {
+		t.Fatal(err)
+	}
+	h.srv.invalidateNotifyPrefs(uid)
+
+	sessID := "fedcba9876543210"
+	p1 := herdr.Pane{ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusBlocked, Label: "任务一"}
+	p2 := herdr.Pane{ID: "w1:p2", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusBlocked, Label: "任务二"}
+	snap := &herdr.Snapshot{Workspaces: []herdr.Workspace{{ID: "w1", Label: "Proj"}}, Panes: []herdr.Pane{p1, p2}}
+	h.srv.herdrSocks.path = map[string]string{sessID: "/tmp/herdr.sock"}
+	h.srv.herdrSocks.setServer(sessID, "srv1", uid, func() (*herdr.Snapshot, time.Time) { return snap, time.Now() }, nil)
+	settled := make(chan struct{})
+	close(settled)
+	bg := newBgProber(nil)
+	bg.panes["w1:p2"] = &bgPane{
+		round:       0,
+		state:       bgNone,
+		settled:     settled,
+		failed:      "rate_limit",
+		failedFresh: true,
+	}
+	h.srv.herdrSocks.setBg(sessID, bg)
+	sess := &term.Session{ID: sessID, OwnerID: uid, HostID: 1, HostName: "101", Persistence: "herdr"}
+	host := &store.Host{ID: 1, Name: "101"}
+
+	// p1 fills rateMax=1.
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: p1, Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		hookMu.Lock()
+		c := len(delivered)
+		hookMu.Unlock()
+		if c >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// p2 is held in summary as SummaryNeeds, then immediately fails (blocked -> done).
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: p2, Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	time.Sleep(50 * time.Millisecond)
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: p2, Workspace: "Proj", From: herdr.StatusBlocked, To: herdr.StatusDone})
+
+	// Wait past rateWindow: webhook receives p1 (initial) + 1 error-stop summary for p2.
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		hookMu.Lock()
+		c := len(delivered)
+		hookMu.Unlock()
+		if c >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	time.Sleep(60 * time.Millisecond)
+	hookMu.Lock()
+	defer hookMu.Unlock()
+	if len(delivered) != 2 {
+		t.Fatalf("delivered = %+v, want 2 (initial p1 + failed summary for p2)", delivered)
+	}
+	if delivered[1].Title != "1 个智能体出错停止：任务二" || delivered[1].URL != "/agents?group=needs" {
+		t.Fatalf("summary webhook = %+v, want 1 个智能体出错停止：任务二", delivered[1])
+	}
+}

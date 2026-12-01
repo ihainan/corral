@@ -303,10 +303,11 @@ const (
 )
 
 type heldSummary struct {
-	id    uint64
-	items []SummaryItem
-	gen   uint64
-	timer *time.Timer
+	id       uint64
+	items    []SummaryItem
+	gen      uint64
+	flushing bool
+	timer    *time.Timer
 }
 
 func clipRunes(s string, max int) string {
@@ -365,26 +366,47 @@ func buildSummaryNote(items []SummaryItem) Note {
 	}
 	allFailed := hasFailed && !hasNeeds
 
-	// Deduplicate by rendered display label so multiple panes sharing the same
-	// task name never produce "A、A、A" or consume extra display slots.
-	uniqueEn := make([]string, 0, n)
-	uniqueZh := make([]string, 0, n)
-	seenEn := make(map[string]bool, n)
-	seenZh := make(map[string]bool, n)
-	for _, it := range items {
-		enLabel, zhLabel := it.NameEn, it.NameZh
-		if !allFailed && it.Kind == SummaryFailed {
-			enLabel += " (error)"
-			zhLabel += "（出错停止）"
+	// Deduplicate by raw display name (without type suffix). When the same
+	// display name has both SummaryNeeds and SummaryFailed, merge into one
+	// entry whose kind is SummaryFailed.
+	type nameEntry struct {
+		name string
+		kind SummaryKind
+	}
+	mergeNames := func(pick func(SummaryItem) string) []nameEntry {
+		out := make([]nameEntry, 0, n)
+		idx := make(map[string]int, n)
+		for _, it := range items {
+			name := pick(it)
+			if pos, ok := idx[name]; ok {
+				if it.Kind == SummaryFailed {
+					out[pos].kind = SummaryFailed
+				}
+				continue
+			}
+			idx[name] = len(out)
+			out = append(out, nameEntry{name: name, kind: it.Kind})
 		}
-		if !seenEn[enLabel] {
-			seenEn[enLabel] = true
-			uniqueEn = append(uniqueEn, enLabel)
+		return out
+	}
+	mergedEn := mergeNames(func(it SummaryItem) string { return it.NameEn })
+	mergedZh := mergeNames(func(it SummaryItem) string { return it.NameZh })
+
+	uniqueEn := make([]string, 0, len(mergedEn))
+	for _, e := range mergedEn {
+		label := e.name
+		if !allFailed && e.kind == SummaryFailed {
+			label += " (error)"
 		}
-		if !seenZh[zhLabel] {
-			seenZh[zhLabel] = true
-			uniqueZh = append(uniqueZh, zhLabel)
+		uniqueEn = append(uniqueEn, label)
+	}
+	uniqueZh := make([]string, 0, len(mergedZh))
+	for _, e := range mergedZh {
+		label := e.name
+		if !allFailed && e.kind == SummaryFailed {
+			label += "（出错停止）"
 		}
+		uniqueZh = append(uniqueZh, label)
 	}
 
 	var prefixEn, prefixZh string
@@ -476,29 +498,39 @@ func (n *Notifier) SendWithOutcome(ctx context.Context, userID int64, note Note)
 	now := time.Now()
 	win := n.window()
 	if note.Replace {
-		// If this tag was held for a summary (never pushed to devices), remove
-		// it from the summary. For plain "Handled" / "Session ended" / silent
-		// replacements (SummaryNone), nothing was ever shown on devices so we
-		// skip pushing a phantom replacement.
-		removedFromHeld := false
+		// If this tag is still held in the pending summary (never pushed to
+		// devices), do NOT send a replacement push:
+		// - SummaryFailed upgrade: update the held item's kind in place and
+		//   return SendHeld so it ships with the summary (push + webhook).
+		// - Plain Handled / Done / SessionEnded (SummaryNone): remove from the
+		//   pending summary and drop without pushing a phantom replacement.
 		if h := n.held[userID]; h != nil && note.Tag != "" {
 			for i, it := range h.items {
 				if it.Tag == note.Tag {
+					if note.SummaryKind == SummaryFailed {
+						nameEn, nameZh := noteSummaryNames(note)
+						h.items[i].Kind = SummaryFailed
+						h.items[i].Subagent = note.Subagent
+						if nameEn != "" {
+							h.items[i].NameEn = nameEn
+						}
+						if nameZh != "" {
+							h.items[i].NameZh = nameZh
+						}
+						n.mu.Unlock()
+						return SendHeld
+					}
 					h.items = append(h.items[:i:i], h.items[i+1:]...)
-					removedFromHeld = true
-					break
+					if len(h.items) == 0 && !h.flushing {
+						if h.timer != nil {
+							h.timer.Stop()
+						}
+						delete(n.held, userID)
+					}
+					n.mu.Unlock()
+					return SendDropped
 				}
 			}
-			if len(h.items) == 0 {
-				if h.timer != nil {
-					h.timer.Stop()
-				}
-				delete(n.held, userID)
-			}
-		}
-		if removedFromHeld && note.SummaryKind == SummaryNone {
-			n.mu.Unlock()
-			return SendDropped
 		}
 	} else {
 		if last, ok := n.recent[key]; ok && now.Sub(last) < n.minGap && !note.Distinct {
@@ -599,51 +631,121 @@ func (n *Notifier) holdRateLimitedLocked(userID int64, note Note, now, windowEnd
 
 // flushHeld sends the end-of-window summary note for userID if target is still
 // the active heldSummary instance, the user was not revoked meanwhile, and at
-// least one item passes the current summaryFilter.
+// least one item passes the current summaryFilter. Items stay in n.held[userID]
+// while summaryFilter runs outside n.mu so concurrent replacements still remove
+// or upgrade their held items cleanly without pushing phantom replacements.
 func (n *Notifier) flushHeld(userID int64, target *heldSummary) {
 	n.mu.Lock()
 	h := n.held[userID]
-	if n.stopped || h == nil || h != target || h.id != target.id || n.revoked[userID] != target.gen || len(h.items) == 0 {
+	if n.stopped || h == nil || h != target || h.id != target.id || h.flushing || n.revoked[userID] != target.gen || len(h.items) == 0 {
 		n.mu.Unlock()
 		return
 	}
-	items := append([]SummaryItem(nil), h.items...)
+	h.flushing = true
 	gen := target.gen
 	filter := n.summaryFilter
-	delete(n.held, userID)
+	snap := append([]SummaryItem(nil), h.items...)
 	n.mu.Unlock()
 
-	if filter != nil {
-		kept := items[:0]
-		for _, it := range items {
-			if filter(userID, it) {
-				kept = append(kept, it)
+	type filterKey struct {
+		tag      string
+		kind     SummaryKind
+		subagent bool
+	}
+	filterRes := map[filterKey]bool{}
+	runFilter := func(list []SummaryItem) {
+		if filter == nil {
+			return
+		}
+		for _, it := range list {
+			k := filterKey{tag: it.Tag, kind: it.Kind, subagent: it.Subagent}
+			if _, done := filterRes[k]; !done {
+				filterRes[k] = filter(userID, it)
 			}
 		}
-		items = kept
 	}
-	if len(items) == 0 {
-		return
+	runFilter(snap)
+
+	snapTags := make(map[string]bool, len(snap))
+	for _, it := range snap {
+		snapTags[it.Tag] = true
 	}
 
-	n.mu.Lock()
-	if n.stopped || n.revoked[userID] != gen {
+	for {
+		n.mu.Lock()
+		if n.stopped || n.held[userID] != target || target.id != h.id || n.revoked[userID] != gen {
+			n.mu.Unlock()
+			return
+		}
+		// If a concurrent replacement upgraded an item in-place to SummaryFailed
+		// while we were outside n.mu, filter the updated item before committing.
+		var needFilter []SummaryItem
+		if filter != nil {
+			for _, cur := range target.items {
+				if !snapTags[cur.Tag] {
+					continue
+				}
+				k := filterKey{tag: cur.Tag, kind: cur.Kind, subagent: cur.Subagent}
+				if _, done := filterRes[k]; !done {
+					needFilter = append(needFilter, cur)
+				}
+			}
+		}
+		if len(needFilter) > 0 {
+			n.mu.Unlock()
+			runFilter(needFilter)
+			continue
+		}
+
+		var final []SummaryItem
+		var leftover []SummaryItem
+		for _, cur := range target.items {
+			if !snapTags[cur.Tag] {
+				leftover = append(leftover, cur)
+				continue
+			}
+			if filter == nil || filterRes[filterKey{tag: cur.Tag, kind: cur.Kind, subagent: cur.Subagent}] {
+				final = append(final, cur)
+			}
+		}
+		delete(n.held, userID)
+
+		now := time.Now()
+		win := n.window()
+		if len(leftover) > 0 && !n.stopped {
+			n.nextHeldID++
+			next := &heldSummary{id: n.nextHeldID, items: leftover, gen: gen}
+			n.held[userID] = next
+			delay := win
+			if len(n.sent[userID]) > 0 {
+				if d := n.sent[userID][0].Add(win).Sub(now); d > 0 {
+					delay = d
+				}
+			}
+			if delay < time.Millisecond {
+				delay = time.Millisecond
+			}
+			next.timer = time.AfterFunc(delay, func() {
+				n.flushHeld(userID, next)
+			})
+		}
+		if len(final) == 0 {
+			n.mu.Unlock()
+			return
+		}
+		recent := n.sent[userID][:0]
+		for _, t := range n.sent[userID] {
+			if now.Sub(t) < win {
+				recent = append(recent, t)
+			}
+		}
+		n.sent[userID] = append(recent, now)
+		note := buildSummaryNote(final)
+		pushIdle, hookIdle := n.enqueueLocked(context.Background(), userID, gen, now, note)
 		n.mu.Unlock()
+		n.startDrains(userID, pushIdle, hookIdle)
 		return
 	}
-	now := time.Now()
-	win := n.window()
-	recent := n.sent[userID][:0]
-	for _, t := range n.sent[userID] {
-		if now.Sub(t) < win {
-			recent = append(recent, t)
-		}
-	}
-	n.sent[userID] = append(recent, now)
-	note := buildSummaryNote(items)
-	pushIdle, hookIdle := n.enqueueLocked(context.Background(), userID, gen, now, note)
-	n.mu.Unlock()
-	n.startDrains(userID, pushIdle, hookIdle)
 }
 
 func (n *Notifier) enqueueLocked(ctx context.Context, userID int64, gen uint64, now time.Time, note Note) (pushIdle, hookIdle bool) {

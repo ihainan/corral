@@ -2077,9 +2077,10 @@ details.adv > .form { margin-top: 16px; }
 
 /* In-page agent alerts when a Corral window is focused ---------------------- */
 /* Non-input pages (hosts, keys, settings): bottom-right above the status bar.
-   Input pages (html.term-mode: agents chat & terminal): top-right below the
-   tab/header bars so the bottom composer, send button, and terminal prompt are
-   never covered at tablet (820/1180) or desktop (1440+) widths. */
+   Input pages (html.term-mode: agents chat & terminal): bottom-right directly
+   above the input area via --composer-top (updated live by ResizeObserver), so
+   only scrollable content sits behind the card and no input, send button, or
+   header control is ever covered. */
 .inpage-alerts {
   position: fixed;
   right: calc(env(safe-area-inset-right, 0px) + 16px);
@@ -2092,13 +2093,7 @@ details.adv > .form { margin-top: 16px; }
   pointer-events: none;
 }
 html.term-mode .inpage-alerts {
-  top: calc(env(safe-area-inset-top, 0px) + 88px);
-  bottom: auto;
-}
-@media (pointer: coarse) and (min-width: 760px) {
-  html.term-mode .inpage-alerts {
-    top: calc(env(safe-area-inset-top, 0px) + 104px);
-  }
+  bottom: max(calc(var(--wb-status) + 12px), calc(100dvh - var(--composer-top, 100dvh) + 12px));
 }
 .inpage-alert {
   pointer-events: auto;
@@ -2195,8 +2190,7 @@ html.term-mode .inpage-alerts {
     width: auto;
   }
   html.term-mode .inpage-alerts {
-    top: calc(env(safe-area-inset-top, 0px) + 52px);
-    bottom: auto;
+    bottom: max(calc(12px + env(safe-area-inset-bottom, 0px)), calc(100dvh - var(--composer-top, 100dvh) + 12px));
   }
 }
 @media (pointer: coarse) {

@@ -531,6 +531,37 @@ func TestRateLimitSummaryTruncatesManyNamesAndDedupsDisplayNames(t *testing.T) {
 	if strings.Contains(sixWithDup.TitleZh, "等") || sixWithDup.TitleZh != "6 个智能体需要你：A、B、C、D、E" {
 		t.Fatalf("duplicate name consumed display slot: %q", sixWithDup.TitleZh)
 	}
+
+	// Same display name with both SummaryNeeds and SummaryFailed merges into a
+	// single entry whose kind is SummaryFailed (regardless of order), without
+	// consuming two display slots.
+	sameNameBothKinds := buildSummaryNote([]SummaryItem{
+		{Tag: "p1", NameEn: "A", NameZh: "A", Kind: SummaryNeeds},
+		{Tag: "p2", NameEn: "A", NameZh: "A", Kind: SummaryFailed},
+		{Tag: "p3", NameEn: "B", NameZh: "B", Kind: SummaryNeeds},
+	})
+	if sameNameBothKinds.TitleZh != "3 个智能体需要你：A（出错停止）、B" || sameNameBothKinds.Title != "3 agents need you: A (error), B" {
+		t.Fatalf("same-name mixed kinds = (%q, %q)", sameNameBothKinds.TitleZh, sameNameBothKinds.Title)
+	}
+	sameNameRevOrder := buildSummaryNote([]SummaryItem{
+		{Tag: "p1", NameEn: "A", NameZh: "A", Kind: SummaryFailed},
+		{Tag: "p2", NameEn: "A", NameZh: "A", Kind: SummaryNeeds},
+		{Tag: "p3", NameEn: "B", NameZh: "B", Kind: SummaryNeeds},
+	})
+	if sameNameRevOrder.TitleZh != "3 个智能体需要你：A（出错停止）、B" || sameNameRevOrder.Title != "3 agents need you: A (error), B" {
+		t.Fatalf("same-name reverse order = (%q, %q)", sameNameRevOrder.TitleZh, sameNameRevOrder.Title)
+	}
+	sixWithSameNameBothKinds := buildSummaryNote([]SummaryItem{
+		{Tag: "p1", NameEn: "A", NameZh: "A", Kind: SummaryNeeds},
+		{Tag: "p2", NameEn: "A", NameZh: "A", Kind: SummaryFailed},
+		{Tag: "p3", NameEn: "B", NameZh: "B", Kind: SummaryNeeds},
+		{Tag: "p4", NameEn: "C", NameZh: "C", Kind: SummaryNeeds},
+		{Tag: "p5", NameEn: "D", NameZh: "D", Kind: SummaryNeeds},
+		{Tag: "p6", NameEn: "E", NameZh: "E", Kind: SummaryNeeds},
+	})
+	if strings.Contains(sixWithSameNameBothKinds.TitleZh, "等") || sixWithSameNameBothKinds.TitleZh != "6 个智能体需要你：A（出错停止）、B、C、D、E" {
+		t.Fatalf("same-name mixed kinds consumed two slots: %q", sixWithSameNameBothKinds.TitleZh)
+	}
 }
 
 func TestRateLimitSummaryDropsSilentOnlyAndReappliesFilter(t *testing.T) {
@@ -710,4 +741,268 @@ func TestRateLimitSummaryDedupsAndClearsOnReplaceAndRevoke(t *testing.T) {
 		t.Fatal("revoked user still had held summary")
 	}
 	n.mu.Unlock()
+}
+
+// Fix2 #3: flushHeld keeps items in n.held[userID] while running summaryFilter
+// outside n.mu; a concurrent replacement removes its item from h.items without
+// pushing a phantom "Handled" notification to devices, and the flushed summary
+// omits that item (or is skipped entirely when nothing remains).
+func TestFlushHeldConcurrentReplaceRemovesItemWithoutPushingHandled(t *testing.T) {
+	type hookPayload struct {
+		Title string `json:"title"`
+		URL   string `json:"url"`
+	}
+	var mu sync.Mutex
+	var hooks []hookPayload
+	var pushes atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/hook") {
+			var b hookPayload
+			_ = json.NewDecoder(r.Body).Decode(&b)
+			mu.Lock()
+			hooks = append(hooks, b)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		pushes.Add(1)
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer srv.Close()
+
+	n, st := newTestNotifier(t, Options{
+		ExtraPushHosts:  []string{"127.0.0.1"},
+		WebhookPrefixes: []string{srv.URL + "/hook"},
+		WebhookChinese:  true,
+		LoginValid:      func(context.Context, string) (bool, error) { return true, nil },
+	})
+	n.http.Transport = srv.Client().Transport
+	n.rateMax = 1
+	n.rateWindow = 60 * time.Millisecond
+
+	ctx := context.Background()
+	u, err := st.CreateUser(ctx, "flush-race", "", "x", store.RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateLoginSession(ctx, "live", u.ID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	s := testSubscription(t, srv.URL+"/push")
+	s.UserID, s.LoginHash = u.ID, "live"
+	if _, err := st.SavePushSubscription(ctx, s, 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveUserSettings(ctx, u.ID, `{"webhook":"`+srv.URL+`/hook/a"}`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Part A: two held items (A, B); B is replaced while summaryFilter runs ->
+	// no "Handled" pushed, summary contains only A.
+	filterEntered := make(chan struct{})
+	filterRelease := make(chan struct{})
+	var enteredOnce sync.Once
+	n.SetSummaryFilter(func(_ int64, item SummaryItem) bool {
+		if item.Tag == "t-b" {
+			enteredOnce.Do(func() { close(filterEntered) })
+			<-filterRelease
+		}
+		return true
+	})
+
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Init", TitleZh: "初始", SummaryKind: SummaryNeeds, Tag: "t0"}); out != SendSent {
+		t.Fatalf("t0 outcome = %v, want SendSent", out)
+	}
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Need: A", TitleZh: "需要批准：A", Task: "A", TaskZh: "A", SummaryKind: SummaryNeeds, Tag: "t-a"}); out != SendHeld {
+		t.Fatalf("t-a outcome = %v, want SendHeld", out)
+	}
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Need: B", TitleZh: "需要批准：B", Task: "B", TaskZh: "B", SummaryKind: SummaryNeeds, Tag: "t-b"}); out != SendHeld {
+		t.Fatalf("t-b outcome = %v, want SendHeld", out)
+	}
+
+	select {
+	case <-filterEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("flushHeld did not enter summaryFilter in time")
+	}
+
+	// Replace B while flushHeld is outside n.mu running summaryFilter.
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Handled: B", TitleZh: "已处理：B", Tag: "t-b", Replace: true, Quiet: true}); out != SendDropped {
+		t.Fatalf("replace during flushHeld filter outcome = %v, want SendDropped", out)
+	}
+	close(filterRelease)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		c := len(hooks)
+		mu.Unlock()
+		if c >= 2 && pushes.Load() >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	time.Sleep(60 * time.Millisecond)
+	mu.Lock()
+	if len(hooks) != 2 {
+		t.Fatalf("hooks = %+v, want 2 (initial + summary)", hooks)
+	}
+	if hooks[1].Title != "1 个智能体需要你：A" {
+		t.Fatalf("summary title = %q, want %q", hooks[1].Title, "1 个智能体需要你：A")
+	}
+	mu.Unlock()
+	if p := pushes.Load(); p != 2 {
+		t.Fatalf("device pushes = %d, want 2 (no phantom Handled push)", p)
+	}
+
+	// Part B: single held item removed during summaryFilter -> neither summary
+	// nor "Handled" is pushed.
+	time.Sleep(80 * time.Millisecond) // expire previous rate window
+	mu.Lock()
+	hooks = nil
+	mu.Unlock()
+	pushes.Store(0)
+
+	entered2 := make(chan struct{})
+	release2 := make(chan struct{})
+	var once2 sync.Once
+	n.SetSummaryFilter(func(_ int64, item SummaryItem) bool {
+		if item.Tag == "t-only" {
+			once2.Do(func() { close(entered2) })
+			<-release2
+		}
+		return true
+	})
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Init2", TitleZh: "初始2", SummaryKind: SummaryNeeds, Tag: "t0-2"}); out != SendSent {
+		t.Fatalf("t0-2 outcome = %v, want SendSent", out)
+	}
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Need: Only", TitleZh: "需要批准：Only", Task: "Only", TaskZh: "Only", SummaryKind: SummaryNeeds, Tag: "t-only"}); out != SendHeld {
+		t.Fatalf("t-only outcome = %v, want SendHeld", out)
+	}
+	select {
+	case <-entered2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second flushHeld did not enter summaryFilter in time")
+	}
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Handled: Only", TitleZh: "已处理：Only", Tag: "t-only", Replace: true, Quiet: true}); out != SendDropped {
+		t.Fatalf("replace single item during filter outcome = %v, want SendDropped", out)
+	}
+	close(release2)
+
+	time.Sleep(120 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(hooks) != 1 {
+		t.Fatalf("hooks after removing sole held item during filter = %+v, want 1 (init only)", hooks)
+	}
+	if p := pushes.Load(); p != 1 {
+		t.Fatalf("device pushes after removing sole held item = %d, want 1 (init only)", p)
+	}
+}
+
+// Fix2 #4: When a tag is still held in the pending summary and a replacement
+// arrives with SummaryFailed, it upgrades the held item in place (returns
+// SendHeld without pushing separately) so the summary carries the error and
+// both devices and webhook receive it. A replacement for an already-sent tag
+// still goes through the normal replacement path (SendSent).
+func TestHeldItemUpgradedToFailedShipsInSummaryAndWebhook(t *testing.T) {
+	type hookPayload struct {
+		Title string `json:"title"`
+		URL   string `json:"url"`
+	}
+	var mu sync.Mutex
+	var hooks []hookPayload
+	var pushes atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/hook") {
+			var b hookPayload
+			_ = json.NewDecoder(r.Body).Decode(&b)
+			mu.Lock()
+			hooks = append(hooks, b)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		pushes.Add(1)
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer srv.Close()
+
+	n, st := newTestNotifier(t, Options{
+		ExtraPushHosts:  []string{"127.0.0.1"},
+		WebhookPrefixes: []string{srv.URL + "/hook"},
+		WebhookChinese:  true,
+		LoginValid:      func(context.Context, string) (bool, error) { return true, nil },
+	})
+	n.http.Transport = srv.Client().Transport
+	n.rateMax = 1
+	n.rateWindow = 100 * time.Millisecond
+
+	ctx := context.Background()
+	u, err := st.CreateUser(ctx, "upgrade-fail", "", "x", store.RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateLoginSession(ctx, "live", u.ID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	s := testSubscription(t, srv.URL+"/push")
+	s.UserID, s.LoginHash = u.ID, "live"
+	if _, err := st.SavePushSubscription(ctx, s, 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveUserSettings(ctx, u.ID, `{"webhook":"`+srv.URL+`/hook/a"}`); err != nil {
+		t.Fatal(err)
+	}
+
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "First", TitleZh: "第一", SummaryKind: SummaryNeeds, Tag: "t0"}); out != SendSent {
+		t.Fatalf("t0 outcome = %v, want SendSent", out)
+	}
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Need: A", TitleZh: "需要批准：A", Task: "A", TaskZh: "A", SummaryKind: SummaryNeeds, Tag: "t-a"}); out != SendHeld {
+		t.Fatalf("t-a outcome = %v, want SendHeld", out)
+	}
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Need: B", TitleZh: "需要批准：B", Task: "B", TaskZh: "B", SummaryKind: SummaryNeeds, Tag: "t-b"}); out != SendHeld {
+		t.Fatalf("t-b outcome = %v, want SendHeld", out)
+	}
+
+	// Upgrade held t-b to SummaryFailed: must stay in summary (SendHeld) and NOT push separately.
+	if out := n.SendWithOutcome(ctx, u.ID, Note{
+		Title: "Stopped with an error: B", TitleZh: "出错停止：B",
+		Task: "B", TaskZh: "B",
+		SummaryKind: SummaryFailed, Tag: "t-b", Replace: true, Quiet: false,
+	}); out != SendHeld {
+		t.Fatalf("upgrade held item to failed outcome = %v, want SendHeld", out)
+	}
+
+	// Wait for summary flush at end of window.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		c := len(hooks)
+		mu.Unlock()
+		if c >= 2 && pushes.Load() >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	time.Sleep(60 * time.Millisecond)
+	mu.Lock()
+	if len(hooks) != 2 {
+		t.Fatalf("hooks = %+v, want 2 (initial + upgraded summary)", hooks)
+	}
+	if hooks[1].Title != "2 个智能体需要你：A、B（出错停止）" || hooks[1].URL != "/agents?group=needs" {
+		t.Fatalf("summary webhook = %+v, want A + B(出错停止)", hooks[1])
+	}
+	mu.Unlock()
+	if p := pushes.Load(); p != 2 {
+		t.Fatalf("device pushes = %d, want 2 (no separate failed replacement push)", p)
+	}
+
+	// Replacing an already-sent tag (not in held) still takes the normal replacement path.
+	if out := n.SendWithOutcome(ctx, u.ID, Note{
+		Title: "Stopped with an error: First", TitleZh: "出错停止：第一",
+		SummaryKind: SummaryFailed, Tag: "t0", Replace: true, Quiet: false,
+	}); out != SendSent {
+		t.Fatalf("replace already-sent tag outcome = %v, want SendSent", out)
+	}
 }
