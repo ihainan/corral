@@ -21,22 +21,27 @@ import { withAlive } from './steadyReply'
 
 type Screen = { text: string; digest: string; cut?: boolean }
 type Q = Extract<AskScreen, { kind: 'question' }>
+type AskLog = { call: ConvoTool; index: number }
 
 // Which of the call's questions the screen shows: the same words, the
 // same choices in the same order, ticks or not as asked; else none (the
-// card that reads the screen is shown instead).
+// card that reads the screen is shown instead). When the prompt scrolled on
+// a narrow pane (s.partial), match by the visible choices' numbers and
+// labels, and require a unique match across all questions in the call.
 export function askOn(call: ConvoTool | undefined, s: AskScreen): number {
   if (!call || call.name !== 'AskUserQuestion' || call.done || !call.asks?.length || s.kind !== 'question') return -1
   const asks = call.asks
   if (asks.some((a) => a.cut)) return -1
   if (s.tabs.length > 0 && (s.tabs.length !== asks.length || s.tabs.some((tab, i) => !!asks[i].header && !sameLabel(tab.label, asks[i].header!, [])))) return -1
-  if (s.tabs.length === 0 && asks.length !== 1) return -1
+  if (s.tabs.length === 0 && (!s.partial || !!s.question) && asks.length !== 1) return -1
   // (Spaces not counted, as the screen may break a word: only where no two
   // of what it could be are alike so — else the words as they are.)
   const loose = (all: string[]) => new Set(all.map((x) => x.replace(/\s+/g, ''))).size === all.length
-  const sameQ = loose(asks.map((a) => a.question)) ? sameLoose : sameWords
-  const at = asks.findIndex((a: ConvoAsk) => {
-    if (!sameQ(a.question, s.question) || !!a.multi !== s.multi) return false
+  const sameQuestion = loose(asks.map((a) => a.question)) ? sameLoose : sameWords
+  const matchesAsk = (a: ConvoAsk) => {
+    if (!!a.multi !== s.multi) return false
+    if ((!s.partial || !!s.question) && !sameQuestion(a.question, s.question)) return false
+    if (s.own !== undefined && s.own !== a.options.length + 1) return false
     const shown = s.options.filter((o) => o.n !== s.own)
     const labels = a.options.map((o) => o.label)
     // (Previews beside: a long label goes on under it, in its column, and nothing
@@ -46,21 +51,32 @@ export function askOn(call: ConvoTool | undefined, s: AskScreen): number {
     const nos = (x: string) => x.replace(/\s+/g, '')
     const whole = (o: (typeof shown)[number], asked: string) => !!nos(asked) && nos(o.label + (o.under ?? '')) === nos(asked)
     const wrappedLabel = (o: (typeof shown)[number], asked: ConvoAsk['options'][number]) => {
-      const a = nos(asked.label)
+      const aLbl = nos(asked.label)
       const l = nos(o.label)
-      if (!l || !o.desc || !a.startsWith(l)) return false
+      if (!l || !o.desc || !aLbl.startsWith(l)) return false
       const combined = nos(o.label + o.desc)
-      if (!combined.startsWith(a) || labels.filter((x) => nos(x).startsWith(l)).length !== 1) return false
-      const tail = combined.slice(a.length)
+      if (!combined.startsWith(aLbl) || labels.filter((x) => nos(x).startsWith(l)).length !== 1) return false
+      const tail = combined.slice(aLbl.length)
       const desc = nos(asked.description ?? '')
-      if (!tail) return !desc
+      if (!tail) return !desc || !!s.partial
       const cleanTail = tail.endsWith('…') ? tail.slice(0, -1) : tail
       return !!desc && !!cleanTail && (tail === desc || desc.startsWith(cleanTail))
     }
-    return shown.length === a.options.length && shown.every((o, i) => o.n === i + 1 && (s.beside ? whole(o, labels[i]) : sameLabel(o.label, labels[i], labels, o.cut) || wrappedLabel(o, a.options[i])))
+    const optOK = (o: (typeof shown)[number], asked: ConvoAsk['options'][number]) =>
+      s.beside ? whole(o, asked.label) : sameLabel(o.label, asked.label, labels, o.cut) || wrappedLabel(o, asked)
+    if (s.partial) {
+      return shown.length > 0 && shown.length <= a.options.length && shown.every((o) => o.n >= 1 && o.n <= a.options.length && optOK(o, a.options[o.n - 1]))
+    }
+    return shown.length === a.options.length && shown.every((o, i) => o.n === i + 1 && optOK(o, a.options[i]))
+  }
+  const matches: number[] = []
+  asks.forEach((a, i) => {
+    if (matchesAsk(a)) matches.push(i)
   })
+  if (matches.length !== 1) return -1
   // (Two questions alike: which one this is cannot be told.)
-  return at >= 0 && asks.filter((a) => sameQ(a.question, s.question)).length === 1 ? at : -1
+  if (s.question && asks.filter((a) => sameQuestion(a.question, s.question)).length !== 1) return -1
+  return matches[0]
 }
 
 // (The screen may cut a long label short: then only where the start it
@@ -97,7 +113,7 @@ function sameLabel(shown: string, asked: string, all: string[], cut = false): bo
 // its words, not carried over).
 // review528-3/4
 export function screenCall(s: Q): ConvoTool | undefined {
-  if (s.own === undefined || s.own !== s.options.length || s.options.filter((o) => /^Type something\.?$/.test(o.label)).length !== 1) return undefined
+  if (s.partial || s.own === undefined || s.own !== s.options.length || s.options.filter((o) => /^Type something\.?$/.test(o.label)).length !== 1) return undefined
   return {
     // (Not which tabs are answered, nor ticks or the cursor: those change as it is answered. review529-1)
     id: 'screen:' + JSON.stringify([s.question, s.multi, s.tabs.map((x) => x.label), s.options.map((o) => [o.label, o.desc ?? ''])]),
@@ -107,15 +123,19 @@ export function screenCall(s: Q): ConvoTool | undefined {
 }
 
 // The screen shows the same question as q (the same words, choices, ways).
-const sameQ = (x: AskScreen, q: Q): x is Q =>
+// On a scrolled/partial prompt backed by a log call, moving the cursor shifts
+// which choices are visible on screen, so identity is verified via askOn.
+const sameQ = (x: AskScreen, q: Q, log?: AskLog): x is Q =>
   x.kind === 'question' &&
-  sameWords(x.question, q.question) &&
-  x.multi === q.multi &&
-  x.beside === q.beside &&
-  x.tabs.length === q.tabs.length &&
-  x.tabs.every((tab, i) => sameWords(tab.label, q.tabs[i].label)) &&
-  x.options.length === q.options.length &&
-  x.options.every((o, i) => o.n === q.options[i].n && sameWords(o.label, q.options[i].label) && sameWords(o.desc ?? '', q.options[i].desc ?? ''))
+  ((q.partial || x.partial) && log
+    ? askOn(log.call, x) === log.index
+    : sameWords(x.question, q.question) &&
+      x.multi === q.multi &&
+      x.beside === q.beside &&
+      x.tabs.length === q.tabs.length &&
+      x.tabs.every((tab, i) => sameWords(tab.label, q.tabs[i].label)) &&
+      x.options.length === q.options.length &&
+      x.options.every((o, i) => o.n === q.options[i].n && sameWords(o.label, q.options[i].label) && sameWords(o.desc ?? '', q.options[i].desc ?? '')))
 // (Descriptions too: two questions of the same words and first lines are
 // told apart by them, between a key and the next read. review528-2. Not
 // which tabs are answered: ticking a choice of many marks its own tab
@@ -225,50 +245,78 @@ const at = (s: Screen) => readAskScreen(s.text)
 // Moves to choice n (by ↑↓, at most four keys a time), then Enter.
 // (Each step from a screen that still shows the question answered, as it
 // was: another one drawn meanwhile, alike or not, is not answered.)
-async function pickWithEnter(target: ReplyTarget, now: Screen, q0: Q, n: number): Promise<Screen> {
+export async function pickWithEnter(target: ReplyTarget, now: Screen, q0: Q, n: number, log?: AskLog): Promise<Screen> {
   let s = now
   for (let guard = 0; guard < 4; guard++) {
     const q = at(s)
-    if (!sameQ(q, q0)) throw new Unsure()
+    if (!sameQ(q, q0, log)) throw new Unsure()
     const cur = q.options.find((o) => o.cursor)?.n
     if (cur === n) break
     if (cur === undefined) throw new Unsure()
     const d = n - cur
     const keys = Array(Math.min(4, Math.abs(d))).fill(d > 0 ? 'down' : 'up')
     const want = cur + (d > 0 ? keys.length : -keys.length)
-    s = await step(target, s, keys, (x) => sameQ(x, q0) && x.options.find((o) => o.cursor)?.n === want)
+    s = await step(target, s, keys, (x) => sameQ(x, q0, log) && x.options.find((o) => o.cursor)?.n === want)
   }
   const q = at(s)
-  if (!sameQ(q, q0) || q.options.find((o) => o.cursor)?.n !== n) throw new Unsure()
-  return step(target, s, ['enter'], (x) => !sameQ(x, q0))
+  if (!sameQ(q, q0, log) || q.options.find((o) => o.cursor)?.n !== n) throw new Unsure()
+  return step(target, s, ['enter'], (x) => !sameQ(x, q0, log))
 }
 
 // Ticks as wanted (a digit each, read again after each), then the Submit line, Enter.
-async function tickAndGo(target: ReplyTarget, now: Screen, q0: Q, want: Set<number>): Promise<Screen> {
+async function tickAndGo(target: ReplyTarget, now: Screen, q0: Q, want: Set<number>, log?: AskLog): Promise<Screen> {
   let s = now
-  for (const o of q0.options) {
-    const q = at(s)
-    if (!sameQ(q, q0)) throw new Unsure()
-    const was = q.options.find((p) => p.n === o.n)!
-    if (o.n === q0.own || want.has(o.n) === !!was.ticked) continue
+  const total = q0.partial && log ? log.call.asks![log.index].options.length : 0
+  const nums = total > 0 ? Array.from({ length: total }, (_, i) => i + 1) : q0.options.filter((o) => o.n !== q0.own).map((o) => o.n)
+  for (const n of nums) {
+    let q = at(s)
+    if (!sameQ(q, q0, log)) throw new Unsure()
+    let was = q.options.find((p) => p.n === n)
+    if (!was && q0.partial && log) {
+      for (let guard = 0; guard < 4; guard++) {
+        const cur = q.options.find((o) => o.cursor)?.n
+        if (cur === undefined) throw new Unsure()
+        if (cur === n) break
+        const d = n - cur
+        const keys = Array(Math.min(4, Math.abs(d))).fill(d > 0 ? 'down' : 'up')
+        const targetN = cur + (d > 0 ? keys.length : -keys.length)
+        s = await step(target, s, keys, (x) => sameQ(x, q0, log) && x.options.find((o) => o.cursor)?.n === targetN)
+        q = at(s) as Q
+        was = q.options.find((p) => p.n === n)
+        if (was) break
+      }
+    }
+    if (!was) throw new Unsure()
+    if (want.has(n) === !!was.ticked) continue
     // (That tick turned, the others as they were.)
-    s = await step(target, s, [String(o.n)], (x) => sameQ(x, q0) && x.options.every((p, i) => p.n === q0.own || !!p.ticked === (p.n === o.n ? want.has(o.n) : !!q.options[i].ticked)))
+    const prevOpts = q.options
+    s = await step(
+      target,
+      s,
+      [String(n)],
+      (x) =>
+        sameQ(x, q0, log) &&
+        (q0.partial && log
+          ? x.options.find((p) => p.n === n)?.ticked === want.has(n)
+          : x.options.every((p, i) => p.n === q0.own || !!p.ticked === (p.n === n ? want.has(n) : !!prevOpts[i].ticked))),
+    )
   }
   const q = at(s)
-  if (!sameQ(q, q0)) throw new Unsure()
+  if (!sameQ(q, q0, log)) throw new Unsure()
   // (Submit: the line after the last choice; the cursor on it already, or on a choice.)
   if (!q.submit?.cursor) {
     const cur = q.options.find((o) => o.cursor)?.n
     if (cur === undefined) throw new Unsure()
-    let left = q.options.length - cur + 1
+    const totalRows = q0.partial && log ? total + 1 : q.options.length
+    let left = totalRows - cur + 1
     while (left > 0) {
       const n = Math.min(4, left)
       left -= n
       const last = left === 0
-      s = await step(target, s, Array(n).fill('down'), (x) => sameQ(x, q0) && (last ? !!x.submit?.cursor : true))
+      s = await step(target, s, Array(n).fill('down'), (x) => sameQ(x, q0, log) && (last ? !!x.submit?.cursor : true))
     }
   }
-  return step(target, s, ['enter'], (x) => !sameQ(x, q0))
+  return step(target, s, ['enter'], (x) => !sameQ(x, q0, log))
 }
 
 // lead: what it said before asking, where only its screen shows it (see screenCall).
@@ -285,11 +333,16 @@ export function AskPanel({ call, index, shown, target, drive, busy, alive, lead,
     })
   const ticked = ticks ?? new Set(shown.options.filter((o) => o.ticked).map((o) => o.n))
   const [preview, setPreview] = useState(-1)
-  // (A lone question with nothing beside: a digit answers it at once.)
+  const logRef = call.id?.startsWith('screen:') ? undefined : { call, index }
+  // (A lone question shown whole with nothing beside: a digit answers it at once.
+  // Scrolled/partial prompts navigate with ↑/↓ and Enter so off-screen choices
+  // scroll into view and are verified on screen before confirming.)
   const pick = (n: number) =>
     drive((now) => {
-      if (!sameQ(at(now), shown)) throw new Unsure()
-      return shown.tabs.length === 0 && !shown.beside ? step(withAlive(target, alive), now, [String(n)], (x) => !sameQ(x, shown)) : pickWithEnter(withAlive(target, alive), now, shown, n)
+      if (!sameQ(at(now), shown, logRef)) throw new Unsure()
+      return !shown.partial && call.asks!.length === 1 && shown.tabs.length === 0 && !shown.beside
+        ? step(withAlive(target, alive), now, [String(n)], (x) => !sameQ(x, shown, logRef))
+        : pickWithEnter(withAlive(target, alive), now, shown, n, logRef)
     })
   return (
     <div className="convo-ask-structured">
@@ -346,12 +399,12 @@ export function AskPanel({ call, index, shown, target, drive, busy, alive, lead,
         })}
       </div>
       {ask.multi && (
-        <button type="button" className="btn btn-primary convo-ask-go" disabled={busy} onClick={() => drive((now) => tickAndGo(withAlive(target, alive), now, shown, ticked))}>
+        <button type="button" className="btn btn-primary convo-ask-go" disabled={busy} onClick={() => drive((now) => tickAndGo(withAlive(target, alive), now, shown, ticked, logRef))}>
           {t('ask.goOn')}
         </button>
       )}
-      {shown.own !== undefined &&
-        (!ask.multi && target.fill ? (
+      {(shown.own !== undefined || shown.partial) &&
+        (!ask.multi && !shown.partial && shown.own !== undefined && target.fill ? (
           <OwnBox label={t('own.answer')} keep={call.id ? `${target.key} ${call.id} ${index} own` : undefined} busy={busy} onTyped={onTyped} onGo={(text) => drive((now) => ownWords(target, now, questionOwn(shown.own!), text, alive))} />
         ) : (
           <p className="convo-ask-hint">
