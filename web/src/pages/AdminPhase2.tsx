@@ -75,8 +75,13 @@ export function DeleteUserDialog({
     setBusy(true)
     setError('')
     try {
-      await api('DELETE', '/api/admin/users/' + user.id)
-      toast(t('admin.deleteDone', { name }))
+      const res = await api<{ recordings_failed?: number }>('DELETE', '/api/admin/users/' + user.id)
+      const failedN = res?.recordings_failed ?? 0
+      if (failedN > 0) {
+        toast(t('admin.deleteDoneRecordingsFailed', { name, n: failedN }), true)
+      } else {
+        toast(t('admin.deleteDone', { name }))
+      }
       onDeleted()
       onClose()
     } catch (err) {
@@ -682,7 +687,6 @@ export function AdminUserDetailPage({ id }: { id: number }) {
           <ChevronLeft size={20} />
         </AppLink>
         <h1>{detail ? detail.display_name || detail.username : t('admin.detail.title')}</h1>
-        <div className="spacer" />
         {canDelete && (
           <button type="button" className="btn btn-danger-ghost" onClick={openDelete}>
             <Trash2 size={16} />

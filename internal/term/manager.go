@@ -704,6 +704,20 @@ func (m *Manager) RunningAll() []*Session {
 	return out
 }
 
+// ForUser returns every session currently tracked for owner, including both
+// running sessions and recently closed sessions still retained in memory.
+func (m *Manager) ForUser(owner int64) []*Session {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []*Session
+	for _, s := range m.sessions {
+		if s.OwnerID == owner {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 func (m *Manager) closeMatching(match func(*Session) bool, reason string) {
 	m.mu.Lock()
 	var hit []*Session

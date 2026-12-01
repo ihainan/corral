@@ -157,7 +157,7 @@ func (s *Server) handleForwardOpen(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/login?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusFound)
 		return
 	}
-	if u.MustChangePassword || s.mfaRequiredFor(r.Context(), u, hash) { // (the app asks for password / two-step setup first)
+	if s.sessionGate(r.Context(), u, hash) != "" { // (the app asks for password / two-step setup first)
 		http.Redirect(w, r, "/", http.StatusFound)
 		return
 	}
@@ -188,6 +188,20 @@ func (s *Server) serveForward(w http.ResponseWriter, r *http.Request, port int, 
 	if r.URL.Path == fwdAuthPath {
 		g := s.fwd.takeTicket(auth.HashToken(r.URL.Query().Get("ticket")))
 		if g == nil || time.Now().After(g.expires) || g.forwardID != id {
+			http.Error(w, "This link has expired. Open the port again from Corral.", http.StatusForbidden)
+			return
+		}
+		f, err := s.store.ForwardByID(r.Context(), id)
+		if err != nil || f.Port != port || (f.Kind == store.KindCode) != (port == 0) {
+			http.Error(w, "This forwarded port no longer exists.", http.StatusNotFound)
+			return
+		}
+		switch s.forwardCheck(r.Context(), g.fwdUse, f) {
+		case fwdAllow:
+		case fwdDenyPolicy:
+			s.forwardPolicyBlocked(w, r)
+			return
+		default:
 			http.Error(w, "This link has expired. Open the port again from Corral.", http.StatusForbidden)
 			return
 		}
@@ -233,9 +247,16 @@ func (s *Server) serveForward(w http.ResponseWriter, r *http.Request, port int, 
 	}
 	code := f.Kind == store.KindCode
 	s.fwd.setForward(st, f.OwnerID, f.HostID)
-	// Sign-in, sharing and the owner's account are checked on every request:
-	// ending any of them takes effect at once.
-	if !s.forwardAllowed(ctx, g, f) {
+	// Sign-in, sharing, the owner's account, and account security gates
+	// (must-change-password / require-two-step) are checked on every request
+	// (including WebSocket upgrades): ending access or enabling a policy takes
+	// effect at once.
+	switch s.forwardCheck(ctx, g, f) {
+	case fwdAllow:
+	case fwdDenyPolicy:
+		s.forwardPolicyBlocked(w, r)
+		return
+	default:
 		s.fwd.dropGrant(tokHash)
 		s.forwardLoginRedirect(w, r, mainLogin)
 		return
@@ -366,14 +387,34 @@ func recheckEvery(ctx context.Context, d time.Duration, check func() bool, fail 
 	}
 }
 
-// forwardAllowed re-checks a grant: the login is live and is still the
-// user's, the forward is theirs or shared, and its owner is not disabled.
-func (s *Server) forwardAllowed(ctx context.Context, g fwdUse, f *store.Forward) bool {
+type fwdDecision int
+
+const (
+	fwdDenyAuth fwdDecision = iota
+	fwdDenyPolicy
+	fwdAllow
+)
+
+// forwardCheck re-checks a grant: the login is live and is still the user's,
+// the forward is theirs or shared, its owner is not disabled, and the accessor
+// is not blocked by password-change or require-two-step policy.
+func (s *Server) forwardCheck(ctx context.Context, g fwdUse, f *store.Forward) fwdDecision {
 	u, err := s.auth.CheckLogin(ctx, g.loginHash)
 	if err != nil || u.ID != g.userID || !canUseForward(u, f) {
-		return false
+		return fwdDenyAuth
 	}
-	return f.OwnerID == u.ID || s.ownerActive(ctx, f.OwnerID)
+	if f.OwnerID != u.ID && !s.ownerActive(ctx, f.OwnerID) {
+		return fwdDenyAuth
+	}
+	if s.sessionGate(ctx, u, g.loginHash) != "" {
+		return fwdDenyPolicy
+	}
+	return fwdAllow
+}
+
+// forwardAllowed re-checks a grant using forwardCheck.
+func (s *Server) forwardAllowed(ctx context.Context, g fwdUse, f *store.Forward) bool {
+	return s.forwardCheck(ctx, g, f) == fwdAllow
 }
 
 // ownerActive: a disabled user's forwards, shared ones included, stop working.
@@ -389,6 +430,20 @@ func (s *Server) forwardLoginRedirect(w http.ResponseWriter, r *http.Request, ta
 		return
 	}
 	http.Error(w, "Sign in to Corral to use this forwarded port.", http.StatusUnauthorized)
+}
+
+// forwardPolicyBlocked answers forwarded requests when the accessor must change
+// their password or set up two-step sign-in first. Browser HTML navigations are
+// sent to the main app's setup page (matching /fwd/{id}); non-HTML requests and
+// WebSocket upgrades are refused with 403.
+func (s *Server) forwardPolicyBlocked(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet &&
+		!strings.EqualFold(r.Header.Get("Upgrade"), "websocket") &&
+		strings.Contains(r.Header.Get("Accept"), "text/html") {
+		http.Redirect(w, r, s.cfg.Origin()+"/", http.StatusFound)
+		return
+	}
+	http.Error(w, "Two-step sign-in or password update is required before using this forwarded port.", http.StatusForbidden)
 }
 
 // forwardConn returns an SSH connection to the forward's host, with a

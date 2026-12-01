@@ -90,6 +90,11 @@ const pageText = await import(pageTextUrl)
     'admin.deleteTitle',
     'admin.deleteTypeLabel',
     'admin.deleteConfirm',
+    'admin.deleteDone',
+    'admin.deleteDoneRecordingsFailed',
+    'auditKey.recordings_failed',
+    'auditKey.failed_recording_paths',
+    'auditKey.sessions_end_failed',
     'admin.security.title',
     'admin.security.requireTotp',
     'admin.security.requireTotpDesc',
@@ -129,8 +134,25 @@ const pageText = await import(pageTextUrl)
   assert.ok(css.includes('.admin-security-seg > button { flex: 1 1 0; min-height: 44px; min-width: 44px; }'), 'security policy toggles >= 44px on phone')
   assert.ok(css.includes('.admin-delete-dialog .dialog-actions > .btn'), 'delete dialog buttons >= 44px on coarse')
   assert.ok(css.includes('.admin-detail-page { min-width: 0; max-width: 100%; }'), 'user detail page prevents horizontal overflow')
+  assert.ok(css.includes('.page-head h1 { font-size: var(--fs-title); line-height: var(--lh-title); font-weight: 600; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }'), 'page-head h1 wraps long unbroken display names')
+  assert.ok(css.includes('.admin-detail-page .page-head h1 { flex: 1 1 0; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }'), 'detail page title shrinks and wraps without horizontal overflow')
+  assert.ok(css.includes('.admin-detail-name > span { min-width: 0; overflow-wrap: anywhere; }'), 'detail summary name wraps long unbroken strings')
+  assert.ok(css.includes('.desk-aside-head h2 { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;'), 'aside drawer title truncates long display names with ellipsis')
+  assert.ok(css.includes('.desk-aside-who-t { flex: 1 1 0; display: flex; flex-direction: column; min-width: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); overflow-wrap: anywhere; }'), 'aside drawer username wraps without overflow')
+  assert.ok(css.includes('.dialog .dialog-head h2 { font-size: var(--fs-head); line-height: var(--lh-head); min-width: 0; overflow-wrap: anywhere; }'), 'delete confirm dialog title wraps long display names')
+  assert.ok(css.includes('.admin-delete-dialog .field label'), 'delete confirm dialog text wraps long usernames')
   assert.ok(css.includes('.qr { width: 184px; height: 184px;'), 'QR code fits comfortably within 390px phone viewport')
   assert.ok(css.includes('.totp-secret .link-btn') && css.includes('overflow-wrap: anywhere'), 'manual TOTP secret wraps without overflow')
+}
+
+// 6. Recording deletion failure toast wording in both zh-CN and en.
+{
+  i18n.setLang('zh-CN')
+  const zhMsg = i18n.t('admin.deleteDoneRecordingsFailed', { name: 'bob', n: 3 })
+  assert.ok(zhMsg.includes('3 个录像文件未能删除') && zhMsg.includes('审计日志'), `unexpected zh-CN toast: ${zhMsg}`)
+  i18n.setLang('en')
+  const enMsg = i18n.t('admin.deleteDoneRecordingsFailed', { name: 'bob', n: 3 })
+  assert.ok(enMsg.includes('3 recording file(s)') && enMsg.includes('audit log'), `unexpected en toast: ${enMsg}`)
 }
 
 console.log('admin phase 2: all tests passed')

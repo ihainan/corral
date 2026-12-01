@@ -4,8 +4,13 @@ import (
 	"context"
 	"encoding/base32"
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -572,5 +577,413 @@ func TestSecurityPolicyForbidSavedPasswordAndJumpHosts(t *testing.T) {
 	mustStatus(t, r, 200, "list audit")
 	if !strings.Contains(string(r.Body), "admin.security_policy") || !strings.Contains(string(r.Body), `"cleared_hosts":2`) {
 		t.Fatalf("expected admin.security_policy audit entry with cleared_hosts:2, got %s", r.Body)
+	}
+}
+
+func TestSecurityPolicyRequireTOTPBlocksExistingForwardCookieAndWS(t *testing.T) {
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ws" {
+			c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			if err != nil {
+				return
+			}
+			_, m, _ := c.Read(r.Context())
+			_ = c.Write(r.Context(), websocket.MessageText, append([]byte("echo:"), m...))
+			_ = c.Close(websocket.StatusNormalClosure, "")
+			return
+		}
+		fmt.Fprint(w, "forward-ok")
+	}))
+	defer app.Close()
+	appPort := app.Listener.Addr().(*net.TCPAddr).Port
+
+	h := newHarness(t, func(c *config.Config) { c.ForwardDomain = "fwd.test" })
+	admin := h.admin()
+	bob := h.member(admin, "bob")     // password login, no TOTP
+	carol := h.member(admin, "carol") // password login, has TOTP
+	dave := h.member(admin, "dave")   // SSO login, no TOTP
+
+	// Enable TOTP on admin and carol.
+	enableTOTP := func(c *client, pw string) {
+		t.Helper()
+		r := c.do("POST", "/api/me/totp/begin", map[string]any{"password": pw})
+		mustStatus(t, r, 200, "totp begin")
+		sec, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(r.json()["secret"].(string))
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustStatus(t, c.do("POST", "/api/me/totp/enable", map[string]any{"code": auth.TOTPCode(sec, time.Now())}), 200, "totp enable")
+	}
+	enableTOTP(admin, "root-password-1")
+	enableTOTP(carol, "carol-password-1")
+
+	// Mark dave's current login session as SSO.
+	if err := h.store.RecordOIDCLogin(context.Background(), auth.HashToken(dave.cookie), "https://idp.example", "sub-dave", ""); err != nil {
+		t.Fatalf("RecordOIDCLogin: %v", err)
+	}
+
+	srv := h.sshServer(t.TempDir())
+	// Admin's shared forward and bob's own forward, both created before policy.
+	adminHostID := h.hostFor(admin, srv.Addr.Port)
+	mustStatus(t, admin.do("POST", "/api/sessions", map[string]any{"host_id": adminHostID}), 201, "admin pin host")
+	r := admin.do("POST", "/api/forwards", map[string]any{"host_id": adminHostID, "port": appPort})
+	mustStatus(t, r, 200, "admin create forward")
+	sharedFwdID := r.json()["id"].(string)
+	mustStatus(t, admin.do("PUT", "/api/forwards/"+sharedFwdID, map[string]any{"sharing": "users"}), 200, "share forward")
+
+	bobHostID := h.hostFor(bob, srv.Addr.Port)
+	mustStatus(t, bob.do("POST", "/api/sessions", map[string]any{"host_id": bobHostID}), 201, "bob pin host")
+	r = bob.do("POST", "/api/forwards", map[string]any{"host_id": bobHostID, "port": appPort})
+	mustStatus(t, r, 200, "bob create forward")
+	bobFwdID := r.json()["id"].(string)
+
+	// Acquire forwarding cookies for everyone BEFORE require_totp is turned on.
+	bobOwn, st := h.openForward(bob, bobFwdID)
+	if st != http.StatusFound {
+		t.Fatalf("bob open own forward before policy: %d", st)
+	}
+	bobShared, st := h.openForward(bob, sharedFwdID)
+	if st != http.StatusFound {
+		t.Fatalf("bob open shared forward before policy: %d", st)
+	}
+	carolShared, st := h.openForward(carol, sharedFwdID)
+	if st != http.StatusFound {
+		t.Fatalf("carol open shared forward before policy: %d", st)
+	}
+	daveShared, st := h.openForward(dave, sharedFwdID)
+	if st != http.StatusFound {
+		t.Fatalf("dave open shared forward before policy: %d", st)
+	}
+
+	// Helper to test WS upgrade through a forwarding client.
+	dialFwdWS := func(fc *fwdClient) (*websocket.Conn, *http.Response, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		hdr := http.Header{}
+		hdr.Set("Cookie", "corral_fwd="+fc.cookie)
+		hdr.Set("Host", fc.host)
+		return websocket.Dial(ctx, strings.Replace(h.ts.URL, "http", "ws", 1)+"/ws", &websocket.DialOptions{HTTPHeader: hdr, Host: fc.host})
+	}
+
+	// Sanity check: bob works before policy.
+	if res, body := bobOwn.get("/hello", nil); res.StatusCode != 200 || body != "forward-ok" {
+		t.Fatalf("bob own forward before policy: %d %q", res.StatusCode, body)
+	}
+	ws, _, err := dialFwdWS(bobOwn)
+	if err != nil {
+		t.Fatalf("bob ws before policy: %v", err)
+	}
+	_ = ws.CloseNow()
+
+	// Enable require_totp!
+	mustStatus(t, admin.do("PUT", "/api/admin/security-policy", map[string]any{"require_totp": true}), 200, "enable require_totp")
+
+	// Bob's pre-existing cookies (both own forward and shared forward) must be blocked.
+	for name, fc := range map[string]*fwdClient{"bob own": bobOwn, "bob shared": bobShared} {
+		// Non-HTML HTTP request -> 403 Forbidden.
+		if code := fc.send("GET", "/hello", map[string]string{"Accept": "application/json"}); code != http.StatusForbidden {
+			t.Fatalf("%s non-HTML HTTP after require_totp: got %d, want 403", name, code)
+		}
+		// Browser HTML GET navigation -> 302 redirect to setup page (consistent with /fwd).
+		res, _ := fc.get("/hello", nil)
+		if res.StatusCode != http.StatusFound || res.Header.Get("Location") != h.srv.cfg.Origin()+"/" {
+			t.Fatalf("%s HTML GET after require_totp: status=%d location=%q", name, res.StatusCode, res.Header.Get("Location"))
+		}
+		// New WebSocket upgrade -> refused with 403 (never 101).
+		ws, wsRes, err := dialFwdWS(fc)
+		if err == nil {
+			_ = ws.CloseNow()
+			t.Fatalf("%s WS upgrade unexpectedly succeeded after require_totp", name)
+		}
+		if wsRes == nil || wsRes.StatusCode != http.StatusForbidden {
+			stCode := 0
+			if wsRes != nil {
+				stCode = wsRes.StatusCode
+			}
+			t.Fatalf("%s WS upgrade after require_totp: got status=%d err=%v, want 403", name, stCode, err)
+		}
+	}
+
+	// Shared forward allows TOTP-enabled user (carol) and SSO user (dave) on both HTTP and WS.
+	for name, fc := range map[string]*fwdClient{"carol (TOTP)": carolShared, "dave (SSO)": daveShared} {
+		if res, body := fc.get("/hello", nil); res.StatusCode != 200 || body != "forward-ok" {
+			t.Fatalf("%s HTTP after require_totp: %d %q", name, res.StatusCode, body)
+		}
+		ws, _, err := dialFwdWS(fc)
+		if err != nil {
+			t.Fatalf("%s WS after require_totp: %v", name, err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = ws.Write(ctx, websocket.MessageText, []byte("hi"))
+		_, msg, err := ws.Read(ctx)
+		cancel()
+		_ = ws.CloseNow()
+		if err != nil || string(msg) != "echo:hi" {
+			t.Fatalf("%s WS echo: msg=%q err=%v", name, msg, err)
+		}
+	}
+}
+
+func TestSecurityPolicyRequireTOTPWithMustChangePasswordNoDeadlock(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+
+	// Enable TOTP on admin and activate require_totp policy.
+	r := admin.do("POST", "/api/me/totp/begin", map[string]any{"password": "root-password-1"})
+	mustStatus(t, r, 200, "admin totp begin")
+	sec, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(r.json()["secret"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustStatus(t, admin.do("POST", "/api/me/totp/enable", map[string]any{"code": auth.TOTPCode(sec, time.Now())}), 200, "admin totp enable")
+	mustStatus(t, admin.do("PUT", "/api/admin/security-policy", map[string]any{"require_totp": true}), 200, "enable require_totp")
+
+	completePasswordThenTOTP := func(label, username, tempPw, finalPw string) {
+		t.Helper()
+		c := &client{h: h}
+		r := c.do("POST", "/api/login", map[string]any{"username": username, "password": tempPw})
+		mustStatus(t, r, 200, label+" login")
+
+		// Step 1: Must change password first; regular API and TOTP setup both yield password_change_required.
+		meRes := c.do("GET", "/api/me", nil)
+		mustStatus(t, meRes, 200, label+" GET /api/me before pw change")
+		if meRes.json()["must_change_password"] != true {
+			t.Fatalf("%s: expected must_change_password=true, got %s", label, meRes.Body)
+		}
+		if res := c.do("GET", "/api/hosts", nil); res.Status != 403 || res.code() != "password_change_required" {
+			t.Fatalf("%s: /api/hosts expected 403 password_change_required, got %d %s", label, res.Status, res.Body)
+		}
+		if res := c.do("POST", "/api/me/totp/begin", map[string]any{"password": tempPw}); res.Status != 403 || res.code() != "password_change_required" {
+			t.Fatalf("%s: /api/me/totp/begin expected 403 password_change_required before pw change, got %d %s", label, res.Status, res.Body)
+		}
+
+		// Password change must NOT be blocked by mfa_required.
+		mustStatus(t, c.do("POST", "/api/me/password", map[string]any{"current": tempPw, "next": finalPw}), 200, label+" change password")
+
+		// Step 2: Now must_change_password is false (omitted) and mfa_required is active.
+		meRes = c.do("GET", "/api/me", nil)
+		mustStatus(t, meRes, 200, label+" GET /api/me after pw change")
+		if meRes.json()["must_change_password"] == true || meRes.json()["mfa_required"] != true {
+			t.Fatalf("%s: expected must_change_password=false mfa_required=true, got %s", label, meRes.Body)
+		}
+		if res := c.do("GET", "/api/hosts", nil); res.Status != 403 || res.code() != "mfa_required" {
+			t.Fatalf("%s: /api/hosts expected 403 mfa_required after pw change, got %d %s", label, res.Status, res.Body)
+		}
+
+		// Complete TOTP setup with the newly chosen password.
+		beginRes := c.do("POST", "/api/me/totp/begin", map[string]any{"password": finalPw})
+		mustStatus(t, beginRes, 200, label+" totp begin")
+		uSec, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(beginRes.json()["secret"].(string))
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustStatus(t, c.do("POST", "/api/me/totp/enable", map[string]any{"code": auth.TOTPCode(uSec, time.Now())}), 200, label+" totp enable")
+
+		// Step 3: Full access restored.
+		meRes = c.do("GET", "/api/me", nil)
+		mustStatus(t, meRes, 200, label+" GET /api/me after totp")
+		if meRes.json()["mfa_required"] == true || meRes.json()["totp"] != true {
+			t.Fatalf("%s: expected mfa_required=false totp=true, got %s", label, meRes.Body)
+		}
+		mustStatus(t, c.do("GET", "/api/hosts", nil), 200, label+" /api/hosts after totp")
+	}
+
+	// Case A: Admin creates a brand-new user with initial password (must_change_password=true).
+	r = admin.do("POST", "/api/admin/users", map[string]any{
+		"username": "newbie", "display_name": "Newbie", "password": "temp-password-1", "role": "member",
+	})
+	mustStatus(t, r, 201, "create newbie")
+	completePasswordThenTOTP("admin-created user", "newbie", "temp-password-1", "newbie-final-pw-1")
+
+	// Case B: Admin resets an existing user's password (sets must_change_password=true).
+	r = admin.do("POST", "/api/admin/users", map[string]any{
+		"username": "resetme", "display_name": "Reset Me", "password": "init-password-1", "role": "member",
+	})
+	mustStatus(t, r, 201, "create resetme")
+	resetID := int64(r.json()["id"].(float64))
+	mustStatus(t, admin.do("POST", "/api/admin/users/"+strconv.FormatInt(resetID, 10)+"/password", map[string]any{
+		"password": "reset-temp-pw-1",
+	}), 200, "reset password")
+	completePasswordThenTOTP("password-reset user", "resetme", "reset-temp-pw-1", "resetme-final-pw-1")
+}
+
+func TestAdminDeleteUserEndsRemotePersistentSessionsAfterDisable(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	h := newHarness(t)
+	admin := h.admin()
+
+	// Part A: Disabled user with reachable host — both tmux and herdr remote
+	// persistent sessions must be ended when the user is deleted.
+	bob := h.member(admin, "bob")
+	bobUser, _ := h.store.UserByName(context.Background(), "bob")
+	fx := fakeMuxEndHost(t, h, bob)
+
+	r := bob.do("POST", "/api/sessions", map[string]any{
+		"host_id": fx.hostID,
+		"open":    map[string]any{"kind": "tmux", "name": "work"},
+	})
+	mustStatus(t, r, 201, "bob open tmux")
+	tmuxSID := r.json()["id"].(string)
+
+	r = bob.do("POST", "/api/sessions", map[string]any{
+		"host_id": fx.hostID,
+		"open":    map[string]any{"kind": "herdr", "name": "lab"},
+	})
+	mustStatus(t, r, 201, "bob open herdr")
+	herdrSID := r.json()["id"].(string)
+
+	// Wait briefly for attach-time tmux session_id bind so boundID is populated.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if s, err := h.terms.Get(bobUser.ID, tmuxSID); err == nil && s.CurrentTmuxSessionID() != "" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Normal disable closes local sessions (making them StateClosed).
+	mustStatus(t, admin.do("PUT", "/api/admin/users/"+strconv.FormatInt(bobUser.ID, 10), map[string]any{"disabled": true}), 200, "disable bob")
+	if s, err := h.terms.Get(bobUser.ID, tmuxSID); err != nil || s.State() != term.StateClosed {
+		t.Fatalf("expected tmux session closed after disable, got err=%v state=%v", err, s)
+	}
+	if s, err := h.terms.Get(bobUser.ID, herdrSID); err != nil || s.State() != term.StateClosed {
+		t.Fatalf("expected herdr session closed after disable, got err=%v state=%v", err, s)
+	}
+
+	// Delete bob: must dial host and dispatch remote kill/stop commands.
+	r = admin.do("DELETE", "/api/admin/users/"+strconv.FormatInt(bobUser.ID, 10), nil)
+	mustStatus(t, r, 200, "delete bob")
+	if int(r.json()["sessions_ended"].(float64)) != 2 || int(r.json()["sessions_end_failed"].(float64)) != 0 {
+		t.Fatalf("expected sessions_ended=2 sessions_end_failed=0, got %s", r.Body)
+	}
+	waitForLogContains(t, fx.logFile, "tmux kill-session -t $7")
+	waitForLogContains(t, fx.logFile, "herdr session=lab server stop")
+
+	// Part B: Unreachable host must NOT block deletion, and audit detail must
+	// record sessions_end_failed > 0.
+	carol := h.member(admin, "carol")
+	carolUser, _ := h.store.UserByName(context.Background(), "carol")
+	fx2 := fakeMuxEndHost(t, h, carol)
+
+	r = carol.do("POST", "/api/sessions", map[string]any{
+		"host_id": fx2.hostID,
+		"open":    map[string]any{"kind": "tmux", "name": "work"},
+	})
+	mustStatus(t, r, 201, "carol open tmux")
+	mustStatus(t, admin.do("PUT", "/api/admin/users/"+strconv.FormatInt(carolUser.ID, 10), map[string]any{"disabled": true}), 200, "disable carol")
+
+	// Point carol's host to an immediately-refused closed local port so dialing fails fast.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedPort := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	cHost, err := h.store.Host(context.Background(), carolUser.ID, int64(fx2.hostID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cHost.Port = closedPort
+	if err := h.store.UpdateHost(context.Background(), cHost, false); err != nil {
+		t.Fatal(err)
+	}
+
+	r = admin.do("DELETE", "/api/admin/users/"+strconv.FormatInt(carolUser.ID, 10), nil)
+	mustStatus(t, r, 200, "delete carol with unreachable host")
+	if int(r.json()["sessions_end_failed"].(float64)) != 1 {
+		t.Fatalf("expected sessions_end_failed=1, got %s", r.Body)
+	}
+
+	// Verify audit detail records sessions_end_failed=1.
+	auditRes := admin.do("GET", "/api/admin/audit?action=admin.user.delete", nil)
+	mustStatus(t, auditRes, 200, "audit delete carol")
+	var entries []map[string]any
+	if err := json.Unmarshal(auditRes.Body, &entries); err != nil {
+		t.Fatal(err)
+	}
+	foundCarol := false
+	for _, e := range entries {
+		if e["action"] == "admin.user.delete" && e["target"] == "carol" {
+			foundCarol = true
+			det := e["detail"].(map[string]any)
+			if int(det["sessions_end_failed"].(float64)) != 1 {
+				t.Fatalf("expected audit detail sessions_end_failed=1, got %+v", det)
+			}
+		}
+	}
+	if !foundCarol {
+		t.Fatalf("missing admin.user.delete audit entry for carol: %s", auditRes.Body)
+	}
+}
+
+func TestAdminDeleteUserRecordingDeleteFailureAuditAndResponse(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) {
+		c.DataDir = t.TempDir()
+		c.Recording = true
+		c.RecordingMaxBytes = 1 << 20
+	})
+	admin := h.admin()
+	bob := h.member(admin, "bob")
+	bobUser, _ := h.store.UserByName(context.Background(), "bob")
+	_ = bob
+
+	// Create 22 recordings whose on-disk paths are non-empty directories so
+	// os.Remove fails deterministically (even if running as root).
+	const totalFailed = 22
+	for i := 0; i < totalFailed; i++ {
+		rid := fmt.Sprintf("recfail%02d0000000000000000000000", i)
+		if err := h.store.CreateRecording(context.Background(), &store.Recording{
+			ID:        rid,
+			OwnerID:   bobUser.ID,
+			HostName:  "box",
+			StartedAt: time.Now().Unix(),
+		}); err != nil {
+			t.Fatalf("CreateRecording %d: %v", i, err)
+		}
+		p := h.srv.recordingPath(rid)
+		if err := os.MkdirAll(filepath.Join(p, "keep"), 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", p, err)
+		}
+	}
+
+	mustStatus(t, admin.do("PUT", "/api/admin/users/"+strconv.FormatInt(bobUser.ID, 10), map[string]any{"disabled": true}), 200, "disable bob")
+	r := admin.do("DELETE", "/api/admin/users/"+strconv.FormatInt(bobUser.ID, 10), nil)
+	mustStatus(t, r, 200, "delete bob with undeletable recordings")
+	if int(r.json()["recordings_failed"].(float64)) != totalFailed {
+		t.Fatalf("expected recordings_failed=%d, got %s", totalFailed, r.Body)
+	}
+
+	// Verify audit detail has recordings_failed=22, capped 20 paths, and truncated=2.
+	auditRes := admin.do("GET", "/api/admin/audit?action=admin.user.delete", nil)
+	mustStatus(t, auditRes, 200, "audit delete bob")
+	var entries []map[string]any
+	if err := json.Unmarshal(auditRes.Body, &entries); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, e := range entries {
+		if e["action"] == "admin.user.delete" && e["target"] == "bob" {
+			found = true
+			det := e["detail"].(map[string]any)
+			if int(det["recordings_failed"].(float64)) != totalFailed {
+				t.Fatalf("audit detail recordings_failed = %v, want %d", det["recordings_failed"], totalFailed)
+			}
+			paths, ok := det["failed_recording_paths"].([]any)
+			if !ok || len(paths) != 20 {
+				t.Fatalf("audit detail failed_recording_paths len = %d (%v), want 20", len(paths), det["failed_recording_paths"])
+			}
+			if int(det["failed_recording_paths_truncated"].(float64)) != totalFailed-20 {
+				t.Fatalf("audit detail failed_recording_paths_truncated = %v, want %d", det["failed_recording_paths_truncated"], totalFailed-20)
+			}
+			firstPath := paths[0].(string)
+			if !strings.HasSuffix(firstPath, ".cast.gz") {
+				t.Fatalf("unexpected failed recording path %q", firstPath)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("missing admin.user.delete audit entry for bob: %s", auditRes.Body)
 	}
 }

@@ -392,11 +392,11 @@ code, .mono { font-family: var(--font-mono); font-size: var(--fs-sub); }
    title where every page's is, not moved to the middle of a narrower column (11-13: 352, 492 and 586
    from the left, across the pages). */
 .page-form > * { width: 100%; max-width: 560px; }
-.page-head { display: flex; align-items: center; gap: 8px; min-height: 36px; flex-wrap: wrap; }
+.page-head { display: flex; align-items: center; gap: 8px; min-height: 36px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
 @media (pointer: coarse) { .page-head { min-height: 44px; } } /* (its buttons' height: the title does not move as they come and go) */
 /* (A page's buttons as high as its fields beside them: not a 32 beside a 36 — pages-1113.) */
 .page { --h-btn: var(--h-input); }
-.page-head h1 { font-size: var(--fs-title); line-height: var(--lh-title); font-weight: 600; }
+.page-head h1 { font-size: var(--fs-title); line-height: var(--lh-title); font-weight: 600; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .page-head > .icon-btn:first-child { margin-left: -10px; }
 /* Back to Settings, on phones only (where these pages are opened from it). */
 .page-head > .phone-back { display: none; }
@@ -704,7 +704,7 @@ html.modal-open, html.modal-open body { overflow: hidden; }
 .dialog-icon.is-danger { background: var(--danger-soft); color: var(--danger); }
 .dialog-icon.is-warn { background: color-mix(in srgb, var(--warn) 14%, var(--surface)); color: var(--warn); }
 .dialog-head-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.dialog .dialog-head h2 { font-size: var(--fs-head); line-height: var(--lh-head); }
+.dialog .dialog-head h2 { font-size: var(--fs-head); line-height: var(--lh-head); min-width: 0; overflow-wrap: anywhere; }
 .dialog-sub { font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--fg-2); overflow-wrap: anywhere; }
 /* Its buttons set off by a rule from edge to edge (a dialog of the usual inset only). */
 .dialog:not(.dlg):not(.files-dialog) > .dialog-actions:last-child,
@@ -1974,7 +1974,7 @@ details.adv > .form { margin-top: 16px; }
 .desk-user-name { color: var(--fg); }
 .desk-user-login { margin-left: 8px; color: var(--fg-3); }
 .desk-aside-who { display: flex; align-items: center; gap: 12px; padding: 12px 16px 0; min-width: 0; }
-.desk-aside-who-t { display: flex; flex-direction: column; min-width: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); }
+.desk-aside-who-t { flex: 1 1 0; display: flex; flex-direction: column; min-width: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); overflow-wrap: anywhere; }
 .desk-users .desk-col-role { width: 96px; }
 .desk-users .desk-col-sessions { width: 80px; }
 .desk-users .desk-col-created { width: 140px; }
@@ -2975,17 +2975,22 @@ details.adv > .form { margin-top: 16px; }
 }
 
 .admin-detail-page { min-width: 0; max-width: 100%; }
+.admin-detail-page .page-head h1 { flex: 1 1 0; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .admin-detail-summary {
   display: flex; flex-direction: column; gap: 16px; padding: 16px;
   border: 1px solid var(--line); border-radius: var(--r); background: var(--bg-subtle); min-width: 0;
 }
 .admin-detail-who { display: flex; align-items: center; gap: 12px; min-width: 0; }
-.admin-detail-who-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.admin-detail-who-text { flex: 1 1 0; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .admin-detail-name {
-  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0;
   font-size: var(--fs-head); line-height: var(--lh-head); font-weight: 600; color: var(--fg); overflow-wrap: anywhere;
 }
+.admin-detail-name > span { min-width: 0; overflow-wrap: anywhere; }
 .admin-detail-sub { font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--fg-2); overflow-wrap: anywhere; }
+.admin-delete-dialog .field label,
+.admin-delete-dialog .hint,
+.admin-delete-dialog .lead { overflow-wrap: anywhere; }
 .admin-detail-grid {
   margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px 16px; min-width: 0;
 }
@@ -3069,4 +3074,3 @@ details.adv > .form { margin-top: 16px; }
   .admin-delete-dialog .dialog-actions > .btn,
   .admin-policy-dialog .dialog-actions > .btn { min-height: 44px; min-width: 44px; }
 }
-

@@ -173,6 +173,24 @@ func (s *Store) OpenTabs(ctx context.Context, limit int) ([]*OpenTab, error) {
 	return out, rows.Err()
 }
 
+// OpenTabsOf returns every open_tabs record belonging to ownerID.
+func (s *Store) OpenTabsOf(ctx context.Context, ownerID int64) ([]*OpenTab, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+tabCols+` FROM open_tabs WHERE owner_id = ? ORDER BY alive_at DESC`, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*OpenTab
+	for rows.Next() {
+		t, err := scanTab(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
 // DeleteTab removes the record of one session (of its owner).
 func (s *Store) DeleteTab(ctx context.Context, ownerID int64, id string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM open_tabs WHERE session_id = ? AND owner_id = ?`, id, ownerID)

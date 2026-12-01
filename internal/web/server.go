@@ -499,18 +499,22 @@ func (s *Server) guardRequest(access Access, h http.HandlerFunc) http.Handler {
 			ctx = context.WithValue(ctx, loginKey, hash)
 			r = r.WithContext(ctx)
 		}
-		// A password someone else set: only changing it, seeing who one is and
-		// signing out, until it is changed.
-		if err == nil && access != Public && u.MustChangePassword && !mustChangeAllowed[r.Pattern] {
-			writeError(w, http.StatusForbidden, "password_change_required", "choose your own password first")
-			return
-		}
-		// Security policy requires two-step sign-in for password logins: only
-		// setting up TOTP, checking /api/me and signing out are allowed until
-		// two-step sign-in is enabled. SSO logins are exempt.
-		if err == nil && access != Public && !u.TOTP && !mfaSetupAllowed[r.Pattern] && s.mfaRequiredFor(r.Context(), u, hash) {
-			writeError(w, http.StatusForbidden, "mfa_required", "two-step sign-in is required by your administrator")
-			return
+		// Enforce account-setup gates in order: a forced password change runs
+		// before required two-step sign-in so an account needing both never
+		// deadlocks. SSO logins are exempt from require_totp.
+		if err == nil && access != Public {
+			switch s.sessionGate(r.Context(), u, hash) {
+			case "password_change_required":
+				if !mustChangeAllowed[r.Pattern] {
+					writeError(w, http.StatusForbidden, "password_change_required", "choose your own password first")
+					return
+				}
+			case "mfa_required":
+				if !mfaSetupAllowed[r.Pattern] {
+					writeError(w, http.StatusForbidden, "mfa_required", "two-step sign-in is required by your administrator")
+					return
+				}
+			}
 		}
 		switch access {
 		case SignedIn:
@@ -547,6 +551,23 @@ var mfaSetupAllowed = map[string]bool{
 	"GET /api/me/totp":         true,
 	"POST /api/me/totp/begin":  true,
 	"POST /api/me/totp/enable": true,
+}
+
+// sessionGate returns the active setup gate ("password_change_required" or
+// "mfa_required") that blocks a signed-in session from accessing normal APIs,
+// terminals, and forwarded ports. Password change always takes precedence over
+// two-step setup so an account requiring both can complete them in order.
+func (s *Server) sessionGate(ctx context.Context, u *store.User, sessionHash string) string {
+	if u == nil {
+		return ""
+	}
+	if u.MustChangePassword {
+		return "password_change_required"
+	}
+	if s.mfaRequiredFor(ctx, u, sessionHash) {
+		return "mfa_required"
+	}
+	return ""
 }
 
 // mfaRequiredFor reports whether the given signed-in user and login session
