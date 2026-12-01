@@ -1,13 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
-import { Download, FileCode2, BookOpen, RotateCw } from 'lucide-react'
+import { Download, Eye, FileCode2, BookOpen, RotateCw } from 'lucide-react'
 import { api, ApiError, errorText } from '../api'
 import { t } from '../i18n'
 import { Dialog, DialogHead, HeadTool } from '../components/ui'
 import { isDark, usePrefs } from '../prefs'
-import { useEffectOnChange } from '../shown'
 import { Code } from './Code'
 import { Markdown } from './markdown'
-import { FileTools, fileWhere, useDownload } from './picture'
+import { FileTools, fileWhere, useDownload, useObjectURL } from './picture'
 import { FileTypeIcon } from './fileIcons'
 import { formatSize } from './FilesDialog'
 import type { LineSpan } from './paths'
@@ -15,14 +14,42 @@ import type { LineSpan } from './paths'
 // A text file of the host looked at in the page (GET …/files/text: its
 // words as JSON, up to a megabyte — a longer one's beginning, said so).
 // Code coloured by its language where it is known; Markdown drawn, its
-// source a tap away; anything else as it is. HTML and SVG only as their
-// source: nothing of a file runs here.
+// source a tap away; anything else as it is. HTML and SVG open as source
+// by default, with an opt-in preview: HTML via a sandboxed iframe
+// (sandbox="allow-scripts", no allow-same-origin, served from …/files/html
+// under a strict CSP), and SVG via <img src="blob:..."> so scripts never run.
 
 export const IMAGE_EXT = /\.(png|jpe?g|gif|webp)$/i
+export const HTML_EXT = /\.html?$/i
+export const SVG_EXT = /\.svg$/i
+export const HTML_PREVIEW_MAX = 2 << 20 // 2 MB, matches gateway htmlMaxBytes
 // (What is surely no text: offered for download, not for a look.)
 const NOT_TEXT = /\.(zip|gz|tgz|tar|bz2|xz|7z|rar|zst|jar|war|whl|deb|rpm|dmg|iso|img|exe|dll|so|dylib|a|o|class|pyc|wasm|bin|dat|db|sqlite3?|pdf|docx?|xlsx?|pptx?|odt|ods|key|numbers|pages|ico|bmp|tiff?|psd|heic|avif|mp[34]|m4a|wav|flac|ogg|mov|avi|mkv|webm|ttf|otf|woff2?|eot|pt|pth|safetensors|onnx|gguf|parquet|npy|npz|pkl)$/i
 
 const baseName = (p: string) => p.slice(p.lastIndexOf('/') + 1)
+
+// Whether an HTML document contains src=/href= attributes referencing relative
+// or external resources (not data:, blob:, #, mailto:, tel:, javascript:, about:).
+// Under the preview sandbox CSP (default-src 'none'), those resources will not load.
+export function htmlHasExternalRefs(html: string): boolean {
+  const cleaned = html
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/(<(?:script|style)\b[^>]*>)[\s\S]*?(<\/(?:script|style)\s*>)/gi, '$1$2')
+  const tagRe = /<[a-zA-Z](?:[^>"']|"[^"]*"|'[^']*')*>/g
+  const attrRe = /\s(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi
+  let tag: RegExpExecArray | null
+  while ((tag = tagRe.exec(cleaned))) {
+    attrRe.lastIndex = 0
+    let attr: RegExpExecArray | null
+    while ((attr = attrRe.exec(tag[0]))) {
+      const val = (attr[1] ?? attr[2] ?? attr[3] ?? '').trim()
+      if (!val || val.startsWith('#')) continue
+      if (/^(?:data|blob|javascript|mailto|tel|about):/i.test(val)) continue
+      return true
+    }
+  }
+  return false
+}
 
 // Whether a file of this name is looked at in the page: a picture, or what
 // may be text (the host says for sure).
@@ -98,16 +125,21 @@ export function TextPreview({ sid, path, tail = false, lines: at0, onClose, onRe
   const lang = langOf(path)
   const name0 = baseName(path)
   const at = tail ? undefined : at0
-  const [source, setSource] = useState(!!at) // (Markdown: its source shown, not drawn)
-  // (Another file or other lines asked for in the same view: as it opens.)
+  const isHtml = !tail && HTML_EXT.test(name0)
+  const isSvg = !tail && SVG_EXT.test(name0)
   const atFrom = at?.from
   const atTo = at?.to
-  const first = useRef(true)
-  // (Not as shown again from a tab behind: as it was left, drawn or its source — review 6.)
-  useEffectOnChange(() => {
-    if (first.current) first.current = false
-    else setSource(atFrom !== undefined)
-  }, [path, atFrom, atTo, asked]) // (asked again: lines asked are lines of its source — a Markdown file drawn shows its source again)
+  // (Another file, refresh, or lines asked for in the same view: reset immediately on
+  // render so an HTML preview iframe never flashes for the new path; returning from a
+  // background tab keeps the same key and preserves the user's mode — review 6.)
+  const modeKey = [sid, path, atFrom ?? '', atTo ?? '', asked, again].join('\0')
+  const defaultSource = at !== undefined || isHtml || isSvg
+  const [mode, setMode] = useState<{ key: string; source: boolean }>(() => ({ key: modeKey, source: defaultSource }))
+  const source = mode.key === modeKey ? mode.source : defaultSource
+  const setSource = (next: boolean) => setMode({ key: modeKey, source: next })
+  const svgErrKey = [sid, path, again, source ? '1' : '0'].join('\0')
+  const [svgFailed, setSvgFailed] = useState('')
+  const svgErr = svgFailed === svgErrKey
   const readOf = useRef('')
   useEffect(() => {
     const ctl = new AbortController()
@@ -132,12 +164,24 @@ export function TextPreview({ sid, path, tail = false, lines: at0, onClose, onRe
   const Frame = docked ? DockedFrame : Dialog
   // (Markdown drawn up to so long; a longer one shown as its source: drawing it would hold the page.)
   const md = lang === 'markdown' && (!read || read.text.length <= MD_DRAWN_MAX)
+  const canToggle = md || isHtml || isSvg
+  const htmlPreview = isHtml && !source && !!read && read.text !== '' && read.size <= HTML_PREVIEW_MAX
+  const htmlTooLarge = isHtml && !source && !!read && read.size > HTML_PREVIEW_MAX
+  const svgPreview = isSvg && !source && !!read && read.text !== '' && !read.cut
+  const svgTooLarge = isSvg && !source && !!read && read.cut
+  const htmlExternalRefs = useMemo(() => (htmlPreview && read ? htmlHasExternalRefs(read.text) : false), [htmlPreview, read])
+  const svgBlob = useMemo(
+    () => (svgPreview && read ? new Blob([read.text], { type: 'image/svg+xml;charset=utf-8' }) : null),
+    [svgPreview, read],
+  )
+  const svgUrl = useObjectURL(svgBlob)
   // (Its lines' numbers, beside them: as many as it has.)
   const lines = useMemo(() => (read ? read.text.split('\n').length - (read.text.endsWith('\n') ? 1 : 0) : 0), [read])
   // The lines asked for that it has (a file changed since, or cut at a
   // megabyte, may have fewer); marked, and scrolled to with a few above.
   const marked = at && at.from <= lines ? { from: at.from, to: Math.min(at.to, lines) } : null
-  const asSource = !!read && read.text !== '' && !(md && !source)
+  const previewing = (md && !source) || htmlPreview || htmlTooLarge || svgPreview || svgTooLarge
+  const asSource = !!read && read.text !== '' && !previewing
   const band = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const b = box.current
@@ -160,7 +204,7 @@ export function TextPreview({ sid, path, tail = false, lines: at0, onClose, onRe
     if (docked) box.current?.closest<HTMLElement>('.text-preview-docked')?.focus()
   }, [docked, asked])
   return (
-    <Frame title={name} onClose={onClose} wide hideTitle className={'dlg text-preview-dialog' + (docked ? ' is-docked' : '')}>
+    <Frame title={name} onClose={onClose} wide hideTitle className={'dlg text-preview-dialog' + (docked ? ' is-docked' : '') + (htmlPreview ? ' is-html-preview' : '')}>
       <DialogHead
         icon={<FileTypeIcon name={name} />}
         title={name}
@@ -185,10 +229,10 @@ export function TextPreview({ sid, path, tail = false, lines: at0, onClose, onRe
                     <RotateCw size={16} />
                   </HeadTool>
                 )}
-                {/* (Drawn or its source: words, not an icon — a touch screen shows no hint.) */}
-                {md && read && (
-                  <button type="button" className="btn btn-ghost text-preview-mode" aria-pressed={source} onClick={() => setSource(!source)}>
-                    {source ? <BookOpen size={15} /> : <FileCode2 size={15} />} {t(source ? 'preview.drawn' : 'preview.source')}
+                {/* (Drawn/preview or its source: words, not an icon — a touch screen shows no hint.) */}
+                {canToggle && read && (
+                  <button type="button" className="btn btn-ghost text-preview-mode" aria-pressed={md ? source : !source} onClick={() => setSource(!source)}>
+                    {source ? (md ? <BookOpen size={15} /> : <Eye size={15} />) : <FileCode2 size={15} />} {t(source ? (md ? 'preview.drawn' : 'preview.view') : 'preview.source')}
                   </button>
                 )}
               </>
@@ -197,7 +241,7 @@ export function TextPreview({ sid, path, tail = false, lines: at0, onClose, onRe
         }
         onClose={onClose}
       />
-      <div className={'text-preview term-vars ' + (isDark() ? 'dark' : 'light')} ref={box}>
+      <div className={'text-preview term-vars ' + (isDark() ? 'dark' : 'light') + (htmlPreview ? ' is-html-preview' : '')} ref={box}>
         {/* (Its end shown: what is left out is above.) */}
         {tail && read?.cut && <p className="text-preview-cut">{t('preview.cutTail', { all: formatSize(read.size) })}</p>}
         {error ? (
@@ -214,6 +258,47 @@ export function TextPreview({ sid, path, tail = false, lines: at0, onClose, onRe
           <p className="picture-note hint">{t('preview.empty')}</p>
         ) : md && !source ? (
           <div className="text-preview-md convo-md"><Markdown text={read.text} soft /></div>
+        ) : htmlTooLarge ? (
+          <div className="picture-note" role="alert">
+            <p>{t('preview.htmlTooLarge')}</p>
+            <span className="picture-acts">
+              <button type="button" className="btn" onClick={() => setSource(true)}><FileCode2 size={15} /> {t('preview.source')}</button>
+              <button type="button" className="btn" onClick={() => download(sid, path)}><Download size={15} /> {t('convo.path.download')}</button>
+            </span>
+          </div>
+        ) : htmlPreview ? (
+          <>
+            {htmlExternalRefs && <p className="text-preview-html-note">{t('preview.htmlRefs')}</p>}
+            <iframe
+              key={`${sid}\0${path}\0${again}`}
+              className="text-preview-html-frame"
+              title={name}
+              sandbox="allow-scripts"
+              referrerPolicy="no-referrer"
+              src={`/api/sessions/${sid}/files/html?path=${encodeURIComponent(path)}`}
+            />
+          </>
+        ) : svgTooLarge ? (
+          <div className="picture-note" role="alert">
+            <p>{t('preview.svgTooLarge')}</p>
+            <span className="picture-acts">
+              <button type="button" className="btn" onClick={() => setSource(true)}><FileCode2 size={15} /> {t('preview.source')}</button>
+              <button type="button" className="btn" onClick={() => download(sid, path)}><Download size={15} /> {t('convo.path.download')}</button>
+            </span>
+          </div>
+        ) : svgPreview ? (
+          svgErr ? (
+            <div className="picture-note" role="alert">
+              <p>{t('preview.svgInvalid')}</p>
+              <span className="picture-acts">
+                <button type="button" className="btn" onClick={() => setSource(true)}><FileCode2 size={15} /> {t('preview.source')}</button>
+              </span>
+            </div>
+          ) : (
+            <div className="text-preview-svg">
+              {svgUrl && <img className="text-preview-svg-img" src={svgUrl} alt={name} onError={() => setSvgFailed(svgErrKey)} />}
+            </div>
+          )
         ) : (
           <div className="text-preview-code">
             {/* (Lines counted from a cut-off start would not be the file's: none then.) */}
@@ -223,7 +308,7 @@ export function TextPreview({ sid, path, tail = false, lines: at0, onClose, onRe
             <pre className="text-preview-text"><Code text={read.text} lang={lang} /></pre>
           </div>
         )}
-        {!tail && read?.cut && <p className="text-preview-cut is-end">{t('preview.cut', { all: formatSize(read.size) })}</p>}
+        {!tail && read?.cut && !htmlPreview && !htmlTooLarge && !svgTooLarge && <p className="text-preview-cut is-end">{t('preview.cut', { all: formatSize(read.size) })}</p>}
       </div>
     </Frame>
   )

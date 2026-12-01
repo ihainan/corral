@@ -75,6 +75,7 @@ func TestRouteTableIsExplicit(t *testing.T) {
 		"POST /api/hosts/{id}/corrald/remove":       false,
 		"POST /api/hosts/{id}/corrald/update":       false,
 		"POST /api/hosts/{id}/corrald/retry":        false,
+		"GET /api/sessions/{id}/files/html":         false,
 		"GET /api/sessions/{id}/pane-env":           false,
 		"POST /api/sessions/{id}/pane-env/reveal":   false,
 		"GET /api/subscriptions":                    false,

@@ -1150,9 +1150,18 @@ details.adv > .form { margin-top: 16px; }
    width in the middle. In the terminal's colours (term-vars), as code in a
    conversation is. The body takes what height the dialog has (no foot). */
 .dialog.text-preview-dialog { max-width: min(1100px, calc(100vw - 32px)); width: 100%; }
+.dialog.text-preview-dialog.is-html-preview { height: min(900px, calc(var(--vv-h, 100dvh) - 32px)); }
 .text-preview-dialog.text-preview-docked { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .text-preview-mode { flex: none; gap: 6px; }
+@media (max-width: 520px), (pointer: coarse) {
+  .text-preview-mode { min-height: 44px; min-width: 44px; }
+}
 .text-preview { position: relative; flex: 1 1 auto; min-height: 160px; overflow: auto; overscroll-behavior: contain; background: var(--term-bg); color: var(--term-fg); border-top: 1px solid var(--line); }
+.text-preview.is-html-preview { display: flex; flex-direction: column; overflow: hidden; min-width: 0; }
+.text-preview-html-note { flex: none; margin: 0; padding: 8px 16px; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-2); background: var(--term-chrome); border-bottom: 1px solid var(--term-line); }
+.text-preview-html-frame { display: block; flex: 1 1 auto; width: 100%; max-width: 100%; min-width: 0; min-height: 0; border: 0; background: #ffffff; }
+.text-preview-svg { min-height: 100%; padding: 20px; display: grid; place-items: center; }
+.text-preview-svg-img { display: block; max-width: 100%; max-height: calc(var(--vv-h, 100dvh) - 160px); object-fit: contain; border-radius: var(--r-sm); background: repeating-conic-gradient(var(--bg-hover) 0 25%, transparent 0 50%) 0 0 / 16px 16px; }
 .text-preview-code { position: relative; display: grid; grid-template-columns: auto 1fr; min-width: max-content; font: var(--fs-sub)/var(--lh-sub) var(--font-mono); }
 .text-preview-nums { position: sticky; left: 0; margin: 0; padding: 12px 10px 12px 16px; text-align: right; color: var(--term-fg-3); background: var(--term-bg); border-right: 1px solid var(--term-line); user-select: none; }
 .text-preview-text { position: relative; margin: 0; padding: 12px 16px; white-space: pre; tab-size: 4; }
@@ -1191,10 +1200,12 @@ details.adv > .form { margin-top: 16px; }
 .dialog.gch-dialog { max-width: min(1100px, calc(100vw - 32px)); width: 100%; height: min(900px, calc(var(--vv-h, 100dvh) - 32px)); }
 @media (max-width: 520px) {
   .sheet-mode .dialog.text-preview-dialog { max-width: none; }
+  .sheet-mode .dialog.text-preview-dialog.is-html-preview { height: calc(var(--vv-h, 100dvh) - 24px); }
   .sheet-mode .dialog.gch-dialog { max-width: none; }
   /* (Its one action, refresh, beside the close as on a wide screen: not a row of its own.) */
   .gch-dialog .dlg-tools { order: 2; flex: none; margin-top: 0; }
   .text-preview-md { padding: 16px 16px 24px; }
+  .text-preview-svg { padding: 16px; }
 }
 
 /* File panel */
