@@ -2535,8 +2535,9 @@ html.term-mode .inpage-alerts {
 .host-cred-warn:hover { text-decoration: underline; }
 .host-cred-warn svg { flex: none; }
 
+.access-tier-portal-stop { display: contents; }
 .access-tier-badge {
-  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  position: relative; flex: none; display: inline-flex; align-items: center; justify-content: center;
   padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line-strong);
   background: var(--bg-subtle); color: var(--fg-2);
   font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500;
@@ -2555,6 +2556,13 @@ html.term-mode .inpage-alerts {
 }
 @media (pointer: coarse) {
   .access-tier-badge { min-height: 28px; padding: 4px 10px; }
+  .access-tier-badge::after {
+    content: ''; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    width: max(100%, 44px); height: max(100%, 44px);
+  }
+  .access-tier-copy { min-width: 44px; min-height: 44px; }
+  .access-tier-mute { min-height: 44px; min-width: 44px; display: inline-flex; align-items: center; }
+  .pick-herdr-suggest-acts .link-btn { min-height: 44px; min-width: 44px; display: inline-flex; align-items: center; }
 }
 
 .access-tier-detail { display: flex; flex-direction: column; gap: 12px; }

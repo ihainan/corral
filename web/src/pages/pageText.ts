@@ -41,6 +41,8 @@ export type HostCheck = {
   open?: boolean
   installed?: 'added' | 'present'
   capabilities?: HostCapabilities
+  jump_host_id?: number
+  jump_host_name?: string
 }
 
 // A check's finding in words. auth: how the form signs in (a refusal is of

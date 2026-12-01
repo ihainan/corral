@@ -22,14 +22,17 @@ const {
   dismissPlainHintHost,
   generatedKeyName,
   hostExperienceLevel,
+  isCorraldEffectivelyRunning,
   isPlainHintDismissed,
   isSessionFallbackMeta,
+  plainTerminalBannerModel,
   readDismissedPlainHosts,
   restorePlainHintHost,
   sessionExperienceLevel,
   shouldShowInstallSuggestions,
   shouldShowPickerHerdrHint,
   shouldShowPlainHint,
+  syncHostInstallHintMuted,
   tierBadgeKey,
   tierMissingItems,
   tmuxInstallCommand,
@@ -381,7 +384,7 @@ function memoryStore(initial = {}) {
   )
   assert.deepEqual(
     tierMissingItems({ level: 'basic', auth: 'key', tmux: 'installed', herdr: 'missing', isPlainSession: true }).map((x) => x.id),
-    ['plain_session'],
+    ['plain_session_mux'],
   )
 
   // Install commands helper.
@@ -421,9 +424,13 @@ function memoryStore(initial = {}) {
     false,
   )
   dismissPlainHintHost(10, store)
-  assert.equal(shouldShowInstallSuggestions({ hostId: 10, globalMode: 'ask', hostMuted: false }, store), false)
-  restorePlainHintHost(10, store)
+  // Item 11: server-authoritative hostMuted=false overrides stale local dismissal;
+  // hostMuted=undefined still respects local dismissal before host metadata loads.
+  assert.equal(shouldShowInstallSuggestions({ hostId: 10, globalMode: 'ask', hostMuted: undefined }, store), false)
   assert.equal(shouldShowInstallSuggestions({ hostId: 10, globalMode: 'ask', hostMuted: false }, store), true)
+  syncHostInstallHintMuted(10, false, store)
+  assert.equal(isPlainHintDismissed(10, store), false)
+  assert.equal(shouldShowInstallSuggestions({ hostId: 10, globalMode: 'ask', hostMuted: undefined }, store), true)
   clearPlainHintMemory()
 
   // Bilingual copy completeness and <= 2 sentence check on access.missing.*.
@@ -515,6 +522,180 @@ function memoryStore(initial = {}) {
   assert.match(appCss, /\.host-caps-recheck\s*\{[^}]*min-height:\s*44px;[^}]*min-width:\s*44px;/)
   assert.match(appCss, /\.host-caps-settings-btn\s*\{[^}]*min-height:\s*44px;[^}]*min-width:\s*44px;/)
   assert.match(appCss, /\.host-caps-sec\s+\.corrald-btn\s*\{[^}]*min-height:\s*44px;[^}]*min-width:\s*44px;/)
+}
+
+// 8. fix1 regressions (Items 5, 7, 8, 9, 10, 11, 12, 13):
+{
+  // Item 5: AccessTierBadge stops synthetic event bubbling on both trigger button
+  // and portaled Dialog so tablet/desktop row click/dblclick never connects host.
+  const badgeSrc = readFileSync(fileURLToPath(new URL('../src/components/AccessTierBadge.tsx', import.meta.url)), 'utf8')
+  assert.match(badgeSrc, /className="access-tier-portal-stop"/)
+  assert.match(badgeSrc, /onClick=\{stopPortalEvent\}/)
+  assert.match(badgeSrc, /onDoubleClick=\{stopPortalEvent\}/)
+  assert.match(badgeSrc, /onPointerDown=\{stopPortalEvent\}/)
+
+  // Item 7 & 8: effective corrald running state excludes paused and admin_disabled,
+  // and Terminal subscribes to live corrald updates.
+  assert.equal(isCorraldEffectivelyRunning({ state: 'running', admin_disabled: false }), true)
+  assert.equal(isCorraldEffectivelyRunning({ state: 'paused', admin_disabled: false }), false)
+  assert.equal(isCorraldEffectivelyRunning({ state: 'running', admin_disabled: true }), false)
+  assert.equal(isCorraldEffectivelyRunning({ state: 'off', admin_disabled: false }), false)
+  assert.equal(isCorraldEffectivelyRunning(null), false)
+  const termSrc = readFileSync(fileURLToPath(new URL('../src/pages/Terminal.tsx', import.meta.url)), 'utf8')
+  assert.match(termSrc, /subscribeHostCorrald\(hostId/)
+  assert.match(termSrc, /subscribeAdminCorraldPolicy\(/)
+  assert.match(termSrc, /plainTerminalBannerModel\(info/)
+
+  // Item 9: unknown or missing capabilities NEVER claim "not installed" or show install commands.
+  for (const input of [
+    { level: 'basic', auth: 'key', tmux: 'unknown', herdr: 'unknown' },
+    { level: 'basic', auth: 'key', tmux: undefined, herdr: undefined },
+    { level: 'basic', auth: 'key', tmux: 'missing', herdr: 'unknown' },
+    { level: 'basic', auth: 'key', tmux: 'unknown', herdr: 'missing', isPlainSession: true },
+    { level: 'standard', auth: 'key', tmux: 'installed', herdr: 'unknown', corrald_running: true },
+    { level: 'standard', auth: 'key', tmux: 'installed', herdr: undefined, corrald_running: true },
+  ]) {
+    const items = tierMissingItems(input)
+    assert.ok(items.some((i) => i.id === 'unchecked_caps' && i.action === 'check_host'), `expected unchecked_caps for ${JSON.stringify(input)}, got ${JSON.stringify(items)}`)
+    assert.ok(!items.some((i) => i.action === 'install_herdr' || i.action === 'install_mux'), `must not suggest install for unknown caps: ${JSON.stringify(items)}`)
+  }
+  // Only explicit 'missing' suggests install.
+  assert.deepEqual(
+    tierMissingItems({ level: 'basic', auth: 'key', tmux: 'missing', herdr: 'missing' }).map((i) => i.action),
+    ['install_mux'],
+  )
+  assert.deepEqual(
+    tierMissingItems({ level: 'standard', auth: 'key', tmux: 'installed', herdr: 'missing', corrald_running: true }).map((i) => i.action),
+    ['install_herdr'],
+  )
+
+  // Item 10: current session upgrade guidance follows actual open method.
+  assert.deepEqual(
+    tierMissingItems({
+      level: 'standard',
+      auth: 'key',
+      tmux: 'installed',
+      herdr: 'installed',
+      corrald_running: true,
+      sessionPersistence: 'tmux',
+    }),
+    [{ id: 'tmux_on_herdr_host', descKey: 'access.missing.tmuxOnHerdrHost', action: 'reopen_herdr' }],
+  )
+  assert.deepEqual(
+    tierMissingItems({
+      level: 'basic',
+      auth: 'key',
+      tmux: 'installed',
+      herdr: 'installed',
+      corrald_running: true,
+      sessionPersistence: 'none',
+      isPlainSession: true,
+    }),
+    [{ id: 'plain_session_herdr', descKey: 'access.missing.plainSessionHerdr', action: 'reopen_herdr' }],
+  )
+  assert.deepEqual(
+    tierMissingItems({
+      level: 'basic',
+      auth: 'key',
+      tmux: 'installed',
+      herdr: 'missing',
+      corrald_running: false,
+      sessionPersistence: 'none',
+      isPlainSession: true,
+    }),
+    [{ id: 'plain_session_mux', descKey: 'access.missing.plainSessionMux', action: 'reopen_mux' }],
+  )
+
+  // Item 12: plainTerminalBannerModel shares tierMissingItems judgment and copy.
+  clearPlainHintMemory()
+  const store = memoryStore()
+  const fallbackSession = { host_id: 42, persistence: 'none', no_mux: true }
+  const onHerdrHost = plainTerminalBannerModel(
+    fallbackSession,
+    { auth: 'key', tmux: 'installed', herdr: 'installed', corrald_running: true, globalMode: 'ask', hostMuted: false },
+    store,
+  )
+  assert.equal(onHerdrHost.show, true)
+  assert.deepEqual(onHerdrHost.item, {
+    id: 'plain_session_herdr',
+    descKey: 'access.missing.plainSessionHerdr',
+    action: 'reopen_herdr',
+  })
+  const onNoMuxHost = plainTerminalBannerModel(
+    fallbackSession,
+    { auth: 'key', tmux: 'missing', herdr: 'missing', globalMode: 'ask', hostMuted: false },
+    store,
+  )
+  assert.equal(onNoMuxHost.show, true)
+  assert.deepEqual(onNoMuxHost.item, {
+    id: 'no_mux',
+    descKey: 'access.missing.noMux',
+    action: 'install_mux',
+  })
+  const onUncheckedHost = plainTerminalBannerModel(
+    fallbackSession,
+    { auth: 'key', tmux: 'unknown', herdr: 'unknown', globalMode: 'ask', hostMuted: false },
+    store,
+  )
+  assert.equal(onUncheckedHost.show, true)
+  assert.deepEqual(onUncheckedHost.item, {
+    id: 'unchecked_caps',
+    descKey: 'access.missing.uncheckedCaps',
+    action: 'check_host',
+  })
+  assert.equal(
+    plainTerminalBannerModel(fallbackSession, { auth: 'key', tmux: 'missing', herdr: 'missing', globalMode: 'never' }, store).show,
+    false,
+  )
+
+  // Item 13: >= 44px touch targets on coarse pointer in app.css and terminal.css.
+  const appCss = readFileSync(fileURLToPath(new URL('../src/styles/app.css', import.meta.url)), 'utf8')
+  const termCss = readFileSync(fileURLToPath(new URL('../src/styles/terminal.css', import.meta.url)), 'utf8')
+  assert.match(appCss, /\.access-tier-badge::after\s*\{[^}]*width:\s*max\(100%,\s*44px\);[^}]*height:\s*max\(100%,\s*44px\);/)
+  assert.match(appCss, /\.access-tier-copy\s*\{\s*min-width:\s*44px;\s*min-height:\s*44px;\s*\}/)
+  assert.match(appCss, /\.access-tier-mute\s*\{[^}]*min-height:\s*44px;\s*min-width:\s*44px;/)
+  assert.match(appCss, /\.pick-herdr-suggest-acts\s+\.link-btn\s*\{[^}]*min-height:\s*44px;\s*min-width:\s*44px;/)
+  assert.match(termCss, /@media\s*\(pointer:\s*coarse\)\s*\{[\s\S]{0,400}\.term-plain-hint-copy\s*\{\s*width:\s*44px;\s*height:\s*44px;\s*min-width:\s*44px;\s*min-height:\s*44px;\s*\}/)
+
+  // Bilingual copy & <= 2 sentence checks for all newly added fix1 i18n keys.
+  const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
+  const zhStart = i18nSrc.indexOf('const zh = {')
+  const enStart = i18nSrc.indexOf('const en: Record<Key, string> = {')
+  const zhBlock = i18nSrc.slice(zhStart, enStart)
+  const enBlock = i18nSrc.slice(enStart)
+  const readEntry = (block, key) => {
+    const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const m = new RegExp(`'${escaped}'\\s*:\\s*(['"])((?:\\\\.|(?!\\1).)*)\\1`).exec(block)
+    return m ? m[2] : null
+  }
+  const newKeys = [
+    'error.jump_credential_unreadable_named',
+    'host.check.jump.credential_unreadable',
+    'host.check.jump.editBtn',
+    'access.missing.plainSessionHerdr',
+    'access.missing.plainSessionMux',
+    'access.missing.tmuxOnHerdrHost',
+    'access.missing.uncheckedCaps',
+    'access.act.checkHost',
+    'access.act.reopenHerdr',
+    'access.act.reopenInHerdr',
+    'access.act.reopenMux',
+  ]
+  for (const key of newKeys) {
+    assert.ok(readEntry(zhBlock, key), `missing zh key ${key}`)
+    assert.ok(readEntry(enBlock, key), `missing en key ${key}`)
+  }
+  for (const key of [
+    'access.missing.plainSessionHerdr',
+    'access.missing.plainSessionMux',
+    'access.missing.tmuxOnHerdrHost',
+    'access.missing.uncheckedCaps',
+  ]) {
+    const zhSentences = readEntry(zhBlock, key).split('。').filter((s) => s.trim().length > 0)
+    assert.ok(zhSentences.length <= 2, `zh ${key} has ${zhSentences.length} sentences (max 2)`)
+    const enSentences = readEntry(enBlock, key).split('.').filter((s) => s.trim().length > 0)
+    assert.ok(enSentences.length <= 2, `en ${key} has ${enSentences.length} sentences (max 2)`)
+  }
 }
 
 console.log('access-hint: all tests passed')

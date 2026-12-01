@@ -59,7 +59,8 @@ func (s *Store) TranslateConfigOf(ctx context.Context, userID int64) (*Translate
 	return c, nil
 }
 
-// SaveTranslateConfig upserts the user's thinking-translation config.
+// SaveTranslateConfig upserts the user's thinking-translation config including
+// the sealed API key columns (used when the API key is set or cleared).
 func (s *Store) SaveTranslateConfig(ctx context.Context, c *TranslateConfig) error {
 	now := time.Now().Unix()
 	enabled := 0
@@ -84,6 +85,33 @@ func (s *Store) SaveTranslateConfig(ctx context.Context, c *TranslateConfig) err
 		   key_id = excluded.key_id,
 		   updated_at = excluded.updated_at`,
 		c.UserID, enabled, mode, c.TargetLang, c.BaseURL, c.Model, c.Ciphertext, c.WrappedKey, c.KeyID, now)
+	return err
+}
+
+// SaveTranslateConfigKeepKey upserts the user's non-secret thinking-translation
+// settings without touching ciphertext, wrapped_key, or key_id on an existing
+// row so concurrent `corral rekey` writes are never reverted by a stale read.
+func (s *Store) SaveTranslateConfigKeepKey(ctx context.Context, c *TranslateConfig) error {
+	now := time.Now().Unix()
+	enabled := 0
+	if c.Enabled {
+		enabled = 1
+	}
+	mode := c.Mode
+	if mode != "summarize" {
+		mode = DefaultTranslateMode
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO user_translate_config (user_id, enabled, mode, target_lang, base_url, model, ciphertext, wrapped_key, key_id, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, '', ?)
+		 ON CONFLICT(user_id) DO UPDATE SET
+		   enabled = excluded.enabled,
+		   mode = excluded.mode,
+		   target_lang = excluded.target_lang,
+		   base_url = excluded.base_url,
+		   model = excluded.model,
+		   updated_at = excluded.updated_at`,
+		c.UserID, enabled, mode, c.TargetLang, c.BaseURL, c.Model, now)
 	return err
 }
 

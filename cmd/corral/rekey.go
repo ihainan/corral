@@ -17,6 +17,7 @@ type rekeySummary struct {
 	Rekeyed   int // rows rewritten with the current master key
 	Skipped   int // rows already sealed with the current master key (verified readable)
 	Failed    int // rows that could not be decrypted or updated
+	Remaining int // post-run verification count of rows still not sealed under the current master key
 }
 
 // newVault builds a Vault with the current master key and optional previous key.
@@ -76,10 +77,10 @@ func runRekey(ctx context.Context, stdout io.Writer, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "rekey complete: processed=%d rekeyed=%d skipped=%d failed=%d\n",
-		sum.Processed, sum.Rekeyed, sum.Skipped, sum.Failed)
-	if sum.Failed > 0 {
-		return fmt.Errorf("rekey finished with %d failed secret(s)", sum.Failed)
+	fmt.Fprintf(stdout, "rekey complete: processed=%d rekeyed=%d skipped=%d failed=%d remaining=%d\n",
+		sum.Processed, sum.Rekeyed, sum.Skipped, sum.Failed, sum.Remaining)
+	if sum.Failed > 0 || sum.Remaining > 0 {
+		return fmt.Errorf("rekey incomplete: failed=%d remaining=%d (do not remove CORRAL_MASTER_KEY_PREVIOUS until remaining=0)", sum.Failed, sum.Remaining)
 	}
 	return nil
 }
@@ -151,6 +152,18 @@ func rekeyStore(
 			continue
 		}
 		sum.Rekeyed++
+	}
+
+	// Final verification pass: ensure no secret remains on a non-current key_id
+	// (e.g., skipped due to concurrent change or failed write) before reporting success.
+	after, err := st.ListAllSealedSecrets(ctx)
+	if err != nil {
+		return sum, fmt.Errorf("post-rekey verification scan: %w", err)
+	}
+	for _, sec := range after {
+		if !v.IsCurrent(sec.KeyID) {
+			sum.Remaining++
+		}
 	}
 	return sum, nil
 }

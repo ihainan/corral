@@ -24,6 +24,7 @@ import {
   type CorraldRemoveOutcome,
 } from '../corraldLogic'
 import { hasKey, relTime, t, type I18nKey } from '../i18n'
+import { isCorraldEffectivelyRunning } from '../terminal/accessHint'
 import { navigate } from '../router'
 import { copyText, useToast } from './ui'
 import {
@@ -97,7 +98,7 @@ export function CorraldSection({
       prevRef.current = next
       setAvailable(true)
       setStatus(next)
-      onRunningChange?.(next.state === 'running')
+      onRunningChange?.(isCorraldEffectivelyRunning(next))
       publishHostCorrald(hostId, next, false)
 
       const tr = detectCorraldTransition(prev, next)

@@ -7,7 +7,7 @@ import { usePrefs } from '../prefs'
 import { local } from '../storage'
 import { copyText, Dialog } from '../components/ui'
 import { AccessTierBadge, AccessTierDetails, type AccessTierContext } from '../components/AccessTierBadge'
-import { dismissPlainHintHost, HERDR_INSTALL_CMD, hostExperienceLevel, shouldShowPickerHerdrHint } from '../terminal/accessHint'
+import { dismissPlainHintHost, HERDR_INSTALL_CMD, hostExperienceLevel, shouldShowPickerHerdrHint, syncHostInstallHintMuted } from '../terminal/accessHint'
 import { isDuplicateMuxName, validateMuxSessionName } from '../terminal/sessionRenamePolicy'
 
 // The last thing opened on a host, on this device: it is shown selected the
@@ -54,6 +54,9 @@ export function OpenPicker(props: {
   const [herdrSuggestOpen, setHerdrSuggestOpen] = useState(false)
   const [herdrCopied, setHerdrCopied] = useState(false)
   const [hostHintsMuted, setHostHintsMuted] = useState(!!host.install_hints_muted)
+  useEffect(() => {
+    syncHostInstallHintMuted(host.id, !!host.install_hints_muted)
+  }, [host.id, host.install_hints_muted])
   const nameErr = localErr || props.error || ''
 
   const tmuxState = c.tmux ? 'installed' : c.unknown ? 'unknown' : 'missing'
@@ -206,6 +209,10 @@ export function OpenPicker(props: {
             onHostEdit={() => {
               props.onClose()
               navigate(`/hosts/${host.id}/edit`)
+            }}
+            onCheckHost={() => {
+              props.onClose()
+              navigate(`/hosts/${host.id}/edit?check=1`)
             }}
             onMuted={() => setHostHintsMuted(true)}
           />

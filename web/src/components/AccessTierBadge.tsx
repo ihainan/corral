@@ -1,5 +1,5 @@
-import { useState } from 'react'
-import { Check, Copy, Layers, PlugZap, Settings2, Terminal } from 'lucide-react'
+import { useState, type SyntheticEvent } from 'react'
+import { Check, Copy, Layers, PlugZap, RotateCw, Settings2, Terminal } from 'lucide-react'
 import { api, type HostCapabilities } from '../api'
 import { relTime, t } from '../i18n'
 import { navigate } from '../router'
@@ -27,8 +27,15 @@ export interface AccessTierContext {
   herdr?: string
   os?: string
   corraldRunning?: boolean
+  sessionPersistence?: 'none' | 'tmux' | 'herdr'
   isPlainSession?: boolean
   installHintsMuted?: boolean
+}
+
+// Stop React synthetic events fired inside a portaled Dialog from bubbling up
+// the React component tree into clickable ancestor rows (e.g. Hosts table rows).
+const stopPortalEvent = (e: SyntheticEvent) => {
+  e.stopPropagation()
 }
 
 export function AccessTierBadge({
@@ -37,6 +44,8 @@ export function AccessTierBadge({
   expanded,
   onToggle,
   onHostEdit,
+  onCheckHost,
+  onReopen,
   onMuted,
   className,
 }: {
@@ -45,6 +54,8 @@ export function AccessTierBadge({
   expanded?: boolean
   onToggle?: () => void
   onHostEdit?: () => void
+  onCheckHost?: () => void
+  onReopen?: (kind: 'herdr' | 'mux') => void
   onMuted?: () => void
   className?: string
 }) {
@@ -63,6 +74,9 @@ export function AccessTierBadge({
         className={'access-tier-badge ' + (isBasic ? 'is-basic' : 'is-standard') + (className ? ' ' + className : '')}
         aria-expanded={isOpen}
         aria-label={t('access.badge.aria', { level: label })}
+        onPointerDown={stopPortalEvent}
+        onMouseDown={stopPortalEvent}
+        onDoubleClick={stopPortalEvent}
         onClick={(e) => {
           e.preventDefault()
           e.stopPropagation()
@@ -76,25 +90,37 @@ export function AccessTierBadge({
         {label}
       </button>
       {mode === 'dialog' && open && (
-        <Dialog
-          title={t(isBasic ? 'access.detail.basicTitle' : 'access.detail.standardTitle')}
-          sub={ctx.hostName}
-          icon={isBasic ? <Terminal size={18} /> : <Layers size={18} />}
-          onClose={() => setOpen(false)}
-          className="access-tier-dialog"
+        <span
+          className="access-tier-portal-stop"
+          onClick={stopPortalEvent}
+          onDoubleClick={stopPortalEvent}
+          onPointerDown={stopPortalEvent}
+          onPointerUp={stopPortalEvent}
+          onMouseDown={stopPortalEvent}
+          onKeyDown={stopPortalEvent}
         >
-          <AccessTierDetails
-            ctx={ctx}
-            onActionDone={() => setOpen(false)}
-            onHostEdit={onHostEdit}
-            onMuted={onMuted}
-          />
-          <div className="dialog-actions">
-            <button type="button" className="btn" onClick={() => setOpen(false)}>
-              {t('common.close')}
-            </button>
-          </div>
-        </Dialog>
+          <Dialog
+            title={t(isBasic ? 'access.detail.basicTitle' : 'access.detail.standardTitle')}
+            sub={ctx.hostName}
+            icon={isBasic ? <Terminal size={18} /> : <Layers size={18} />}
+            onClose={() => setOpen(false)}
+            className="access-tier-dialog"
+          >
+            <AccessTierDetails
+              ctx={ctx}
+              onActionDone={() => setOpen(false)}
+              onHostEdit={onHostEdit}
+              onCheckHost={onCheckHost}
+              onReopen={onReopen}
+              onMuted={onMuted}
+            />
+            <div className="dialog-actions">
+              <button type="button" className="btn" onClick={() => setOpen(false)}>
+                {t('common.close')}
+              </button>
+            </div>
+          </Dialog>
+        </span>
       )}
     </>
   )
@@ -104,11 +130,15 @@ export function AccessTierDetails({
   ctx,
   onActionDone,
   onHostEdit,
+  onCheckHost,
+  onReopen,
   onMuted,
 }: {
   ctx: AccessTierContext
   onActionDone?: () => void
   onHostEdit?: () => void
+  onCheckHost?: () => void
+  onReopen?: (kind: 'herdr' | 'mux') => void
   onMuted?: () => void
 }) {
   const [copied, setCopied] = useState<'herdr' | 'tmux' | null>(null)
@@ -120,6 +150,7 @@ export function AccessTierDetails({
     tmux: ctx.tmux,
     herdr: ctx.herdr,
     corrald_running: ctx.corraldRunning,
+    sessionPersistence: ctx.sessionPersistence,
     isPlainSession: ctx.isPlainSession,
   })
   const tmuxCmd = tmuxInstallCommand(ctx.os)
@@ -138,6 +169,20 @@ export function AccessTierDetails({
     } else if (ctx.hostId) {
       navigate(`/hosts/${ctx.hostId}/edit`)
     }
+  }
+
+  const goCheckHost = () => {
+    onActionDone?.()
+    if (onCheckHost) {
+      onCheckHost()
+    } else if (ctx.hostId) {
+      navigate(`/hosts/${ctx.hostId}/edit?check=1`)
+    }
+  }
+
+  const triggerReopen = (kind: 'herdr' | 'mux') => {
+    onActionDone?.()
+    onReopen?.(kind)
   }
 
   const muteHost = async () => {
@@ -196,6 +241,32 @@ export function AccessTierDetails({
                     </div>
                   </div>
                 )}
+              </div>
+            )}
+            {item.action === 'check_host' && (ctx.hostId || onCheckHost) && (
+              <div className="access-tier-acts">
+                <button type="button" className="btn" onClick={goCheckHost}>
+                  <PlugZap size={15} aria-hidden="true" />
+                  {t('access.act.checkHost')}
+                </button>
+              </div>
+            )}
+            {(item.action === 'reopen_herdr' || item.action === 'reopen_mux') && onReopen && (
+              <div className="access-tier-acts">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => triggerReopen(item.action === 'reopen_herdr' ? 'herdr' : 'mux')}
+                >
+                  <RotateCw size={15} aria-hidden="true" />
+                  {t(
+                    item.id === 'plain_session_herdr'
+                      ? 'access.act.reopenInHerdr'
+                      : item.action === 'reopen_herdr'
+                        ? 'access.act.reopenHerdr'
+                        : 'access.act.reopenMux',
+                  )}
+                </button>
               </div>
             )}
             {(item.action === 'edit_auth' || item.action === 'reenter_cred' || item.action === 'enable_corrald') && ctx.hostId && (

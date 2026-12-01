@@ -85,6 +85,20 @@ func (s *Server) credentialUnreadable(c *store.Credential) bool {
 	return !s.vault.CanOpen(vaultSealed(c), credAAD(c.OwnerID, c.ID))
 }
 
+// corraldRunningHosts returns the host IDs where corrald is effectively
+// running for ownerID (not admin-disabled, and not paused by ownerID), using
+// the same policy as GET /api/hosts/{id}/corrald.
+func (s *Server) corraldRunningHosts(ctx context.Context, ownerID int64) map[int64]bool {
+	if s.corraldAdminDisabled() {
+		return nil
+	}
+	running, err := s.store.ListCorraldRunningHostIDs(ctx, ownerID)
+	if err != nil {
+		return nil
+	}
+	return running
+}
+
 // enrichHosts sets computed API fields on each host: CredentialUnreadable,
 // CorraldRunning, and ExperienceLevel.
 func (s *Server) enrichHosts(ctx context.Context, ownerID int64, hosts ...*store.Host) {
@@ -92,7 +106,7 @@ func (s *Server) enrichHosts(ctx context.Context, ownerID int64, hosts ...*store
 		return
 	}
 	s.markHostCredentialState(ctx, ownerID, hosts...)
-	runningCorrald, _ := s.store.ListCorraldRunningHostIDs(ctx, ownerID)
+	runningCorrald := s.corraldRunningHosts(ctx, ownerID)
 	for _, h := range hosts {
 		if h == nil {
 			continue

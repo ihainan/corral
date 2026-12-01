@@ -7,7 +7,7 @@ import { Confirm, EmptyState, LoadError, Menu } from '../components/ui'
 import { AppLink } from '../components/AppLink'
 import { AccessTierBadge, type AccessTierContext } from '../components/AccessTierBadge'
 import { DeleteHostAlert } from '../components/CorraldDialogs'
-import { hostExperienceLevel } from '../terminal/accessHint'
+import { hostExperienceLevel, syncHostInstallHintMuted } from '../terminal/accessHint'
 import { useConnect } from '../connect'
 import { useFlip } from '../flip'
 import { useSession } from '../app'
@@ -84,6 +84,7 @@ export function HostsPage() {
     api<Host[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000 })
       .then((h) => {
         if (!alive.current || gen !== authGen()) return
+        for (const item of h) syncHostInstallHintMuted(item.id, !!item.install_hints_muted)
         setHosts(h)
         setFailed(false)
         noteVisibleHosts(h.map((x) => x.id))

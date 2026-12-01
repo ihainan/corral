@@ -55,8 +55,9 @@ import { useComposerFit } from '../terminal/autosize'
 import { useSession, VERSION_EVENT } from '../app'
 import { Rail, StatusBar, StatusItem, useWorkbench } from '../workbench'
 import { CorraldStatusBarItem } from '../components/CorraldStatusBarItem'
+import { readCachedCorrald, subscribeAdminCorraldPolicy, subscribeHostCorrald } from '../corraldApi'
 import { AccessTierBadge } from '../components/AccessTierBadge'
-import { applySessionFallbackMeta, createSessionInfoGuard, dismissPlainHintHost, HERDR_INSTALL_CMD, isSessionFallbackMeta, PLAIN_HINT_EVENT, sessionExperienceLevel, shouldShowPlainHint, tmuxInstallCommand, type SessionInfoGuard } from '../terminal/accessHint'
+import { applySessionFallbackMeta, createSessionInfoGuard, dismissPlainHintHost, HERDR_INSTALL_CMD, isCorraldEffectivelyRunning, isSessionFallbackMeta, PLAIN_HINT_EVENT, plainTerminalBannerModel, sessionExperienceLevel, syncHostInstallHintMuted, tmuxInstallCommand, type SessionInfoGuard } from '../terminal/accessHint'
 import { geminiPath, shellPath } from '../terminal/paths'
 import { agentWho, BellFilter, ChimeCounter, chime, oscNotice } from '../terminal/chime'
 import { keyboardIsUp } from '../keyboard'
@@ -2803,19 +2804,58 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   const [plainInstallOpen, setPlainInstallOpen] = useState(false)
   const [plainCopied, setPlainCopied] = useState<'herdr' | 'tmux' | null>(null)
   const [hostMeta, setHostMeta] = useState<Host | null>(null)
+  const [liveCorrald, setLiveCorrald] = useState<boolean | null>(null)
   useEffect(() => {
     if (watch || !info?.host_id) {
       setHostMeta(null)
+      setLiveCorrald(null)
       return
     }
+    const hostId = info.host_id
     let alive = true
-    api<Host>('GET', '/api/hosts/' + info.host_id)
-      .then((h) => {
-        if (alive) setHostMeta(h)
-      })
-      .catch(() => {})
+    let pubSeq = 0
+    const cached = readCachedCorrald(hostId)
+    setLiveCorrald(cached !== undefined ? !cached.unavailable && isCorraldEffectivelyRunning(cached.status) : null)
+
+    const fetchHostMeta = () => {
+      const reqSeq = pubSeq
+      api<Host>('GET', '/api/hosts/' + hostId)
+        .then((h) => {
+          if (!alive) return
+          syncHostInstallHintMuted(h.id, !!h.install_hints_muted)
+          setHostMeta(h)
+          if (reqSeq === pubSeq) setLiveCorrald(null)
+        })
+        .catch(() => {})
+    }
+    fetchHostMeta()
+
+    const unsubHost = subscribeHostCorrald(hostId, (st, unavailable) => {
+      if (!alive) return
+      pubSeq++
+      const running = !unavailable && isCorraldEffectivelyRunning(st)
+      setLiveCorrald(running)
+      setHostMeta((h) => (h && h.id === hostId ? { ...h, corrald_running: running } : h))
+    })
+    const unsubPolicy = subscribeAdminCorraldPolicy((adminDisabled) => {
+      if (!alive) return
+      pubSeq++
+      if (adminDisabled) {
+        setLiveCorrald(false)
+        setHostMeta((h) => (h && h.id === hostId ? { ...h, corrald_running: false } : h))
+      } else {
+        fetchHostMeta()
+      }
+    })
+    const onVis = () => {
+      if (document.visibilityState === 'visible') fetchHostMeta()
+    }
+    document.addEventListener('visibilitychange', onVis)
     return () => {
       alive = false
+      unsubHost()
+      unsubPolicy()
+      document.removeEventListener('visibilitychange', onVis)
     }
   }, [watch, info?.host_id])
   useEffect(() => {
@@ -2827,15 +2867,21 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       window.removeEventListener('storage', sync)
     }
   }, [])
-  const showPlainHint = useMemo(
+  const effectiveCorraldRunning = liveCorrald !== null ? liveCorrald : !!hostMeta?.corrald_running
+  const plainBanner = useMemo(
     () =>
-      shouldShowPlainHint(info, {
+      plainTerminalBannerModel(info, {
         watch,
         ended,
         globalMode: prefs.installHints,
         hostMuted: hostMeta?.install_hints_muted,
+        auth: hostMeta?.auth,
+        credential_unreadable: hostMeta?.credential_unreadable,
+        tmux: hostMeta?.capabilities?.tmux,
+        herdr: hostMeta?.capabilities?.herdr,
+        corrald_running: effectiveCorraldRunning,
       }),
-    [info, watch, ended, prefs.installHints, hostMeta?.install_hints_muted, plainHintRev],
+    [info, watch, ended, prefs.installHints, hostMeta, effectiveCorraldRunning, plainHintRev],
   )
   const sessionTier = useMemo(
     () =>
@@ -2844,11 +2890,28 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
             persistence: info.persistence,
             auth: hostMeta?.auth,
             credential_unreadable: hostMeta?.credential_unreadable,
-            corrald_running: hostMeta?.corrald_running,
+            corrald_running: effectiveCorraldRunning,
           })
         : '',
-    [info, hostMeta],
+    [info, hostMeta, effectiveCorraldRunning],
   )
+  const reopenSession = async (kind: 'herdr' | 'mux') => {
+    if (!info?.host_id) return
+    stopAuto()
+    reconnectGen.current++
+    cancelConnect()
+    try {
+      const h = hostMeta && hostMeta.id === info.host_id ? hostMeta : await api<Host>('GET', '/api/hosts/' + info.host_id)
+      if (pageGone.current) return
+      if (kind === 'herdr') {
+        fresh.connect(h, { kind: 'herdr_new' })
+      } else {
+        fresh.connect(h)
+      }
+    } catch (e) {
+      if (!pageGone.current) toast(errorText(e), true)
+    }
+  }
   const plainTmuxCmd = tmuxInstallCommand(hostMeta?.capabilities?.os)
   const copyPlainInstallCmd = async (which: 'herdr' | 'tmux', cmd: string) => {
     if (await copyToClipboard(cmd)) {
@@ -2985,10 +3048,13 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
               tmux: info.persistence === 'tmux' ? 'installed' : hostMeta?.capabilities?.tmux,
               herdr: info.persistence === 'herdr' ? 'installed' : hostMeta?.capabilities?.herdr,
               os: hostMeta?.capabilities?.os,
-              corraldRunning: hostMeta?.corrald_running,
+              corraldRunning: effectiveCorraldRunning,
+              sessionPersistence: info.persistence,
               isPlainSession: info.persistence === 'none',
               installHintsMuted: hostMeta?.install_hints_muted,
             }}
+            onCheckHost={() => navigate(`/hosts/${info.host_id}/edit?check=1`)}
+            onReopen={(kind) => void reopenSession(kind)}
             onMuted={() => setHostMeta((h) => (h ? { ...h, install_hints_muted: true } : h))}
           />
         )}
@@ -3017,20 +3083,58 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         />
       </header>
 
-      {showPlainHint && info && (
-        <div className={'term-plain-hint' + (plainInstallOpen ? ' is-open' : '')} role="region" aria-label={t('term.plainHint.region')}>
+      {plainBanner.show && plainBanner.item && info && (
+        <div className={'term-plain-hint' + (plainInstallOpen && plainBanner.item.action === 'install_mux' ? ' is-open' : '')} role="region" aria-label={t('term.plainHint.region')}>
           <div className="term-plain-hint-row">
-            <p className="term-plain-hint-text">{t('term.plainHint.summary')}</p>
+            <p className="term-plain-hint-text">{t(plainBanner.item.descKey)}</p>
             <div className="term-plain-hint-acts">
-              <button
-                type="button"
-                className="term-plain-hint-toggle"
-                aria-expanded={plainInstallOpen}
-                onClick={() => setPlainInstallOpen((o) => !o)}
-              >
-                <span>{t(plainInstallOpen ? 'term.plainHint.hideInstall' : 'term.plainHint.howInstall')}</span>
-                <ChevronDown size={14} className={'term-plain-hint-chev' + (plainInstallOpen ? ' is-open' : '')} aria-hidden="true" />
-              </button>
+              {plainBanner.item.action === 'install_mux' && (
+                <button
+                  type="button"
+                  className="term-plain-hint-toggle"
+                  aria-expanded={plainInstallOpen}
+                  onClick={() => setPlainInstallOpen((o) => !o)}
+                >
+                  <span>{t(plainInstallOpen ? 'term.plainHint.hideInstall' : 'term.plainHint.howInstall')}</span>
+                  <ChevronDown size={14} className={'term-plain-hint-chev' + (plainInstallOpen ? ' is-open' : '')} aria-hidden="true" />
+                </button>
+              )}
+              {plainBanner.item.action === 'reopen_herdr' && (
+                <button
+                  type="button"
+                  className="term-plain-hint-toggle"
+                  onClick={() => void reopenSession('herdr')}
+                >
+                  <span>{t('access.act.reopenInHerdr')}</span>
+                </button>
+              )}
+              {plainBanner.item.action === 'reopen_mux' && (
+                <button
+                  type="button"
+                  className="term-plain-hint-toggle"
+                  onClick={() => void reopenSession('mux')}
+                >
+                  <span>{t('access.act.reopenMux')}</span>
+                </button>
+              )}
+              {plainBanner.item.action === 'check_host' && (
+                <button
+                  type="button"
+                  className="term-plain-hint-toggle"
+                  onClick={() => navigate(`/hosts/${info.host_id}/edit?check=1`)}
+                >
+                  <span>{t('access.act.checkHost')}</span>
+                </button>
+              )}
+              {(plainBanner.item.action === 'reenter_cred' || plainBanner.item.action === 'edit_auth') && (
+                <button
+                  type="button"
+                  className="term-plain-hint-toggle"
+                  onClick={() => navigate(`/hosts/${info.host_id}/edit`)}
+                >
+                  <span>{t(plainBanner.item.action === 'reenter_cred' ? 'access.act.reenterCred' : 'access.act.hostSettings')}</span>
+                </button>
+              )}
               <button
                 type="button"
                 className="term-plain-hint-close"
@@ -3047,7 +3151,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
               </button>
             </div>
           </div>
-          {plainInstallOpen && (
+          {plainInstallOpen && plainBanner.item.action === 'install_mux' && (
             <div className="term-plain-hint-detail">
               <p className="term-plain-hint-why">{t('term.plainHint.impact')}</p>
               <div className="term-plain-hint-cmds">

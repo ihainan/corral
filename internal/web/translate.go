@@ -535,8 +535,10 @@ func (s *Server) apiPutTranslateConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		cfg.Model = m
 	}
+	keyChanged := false
 	if b.ClearKey {
 		cfg.Ciphertext, cfg.WrappedKey, cfg.KeyID = nil, nil, ""
+		keyChanged = true
 	} else if b.APIKey != nil {
 		key := strings.TrimSpace(*b.APIKey)
 		if len(key) > translateMaxKeyLen {
@@ -552,10 +554,17 @@ func (s *Server) apiPutTranslateConfig(w http.ResponseWriter, r *http.Request) {
 			cfg.Ciphertext = sealed.Ciphertext
 			cfg.WrappedKey = sealed.WrappedKey
 			cfg.KeyID = sealed.KeyID
+			keyChanged = true
 		}
 	}
-	if err := s.store.SaveTranslateConfig(r.Context(), cfg); err != nil {
-		s.internalError(w, r, err)
+	var saveErr error
+	if keyChanged {
+		saveErr = s.store.SaveTranslateConfig(r.Context(), cfg)
+	} else {
+		saveErr = s.store.SaveTranslateConfigKeepKey(r.Context(), cfg)
+	}
+	if saveErr != nil {
+		s.internalError(w, r, saveErr)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")

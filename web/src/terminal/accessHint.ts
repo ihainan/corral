@@ -180,13 +180,48 @@ export function tierBadgeKey(level: ExperienceLevel): 'access.badge.standard' | 
   return null
 }
 
-export type TierMissingAction = 'edit_auth' | 'reenter_cred' | 'install_herdr' | 'install_mux' | 'enable_corrald'
+// Effective helper daemon running state, shared between CorraldSection,
+// Terminal live updates, and backend ListCorraldRunningHostIDs (admin_disabled
+// or per-user paused -> not running).
+export function isCorraldEffectivelyRunning(
+  status: { state?: string; admin_disabled?: boolean } | null | undefined,
+): boolean {
+  return !!status && !status.admin_disabled && status.state === 'running'
+}
+
+// Reconcile server-authoritative install_hints_muted with legacy local storage:
+// when the server reports false (re-enabled on another device), clear any stale
+// local dismissal for this host so suggestions resume across all devices.
+export function syncHostInstallHintMuted(
+  hostId: number,
+  muted: boolean,
+  store: StorageLike = browserStorage,
+): void {
+  if (!Number.isInteger(hostId) || hostId <= 0) return
+  if (!muted && isPlainHintDismissed(hostId, store)) {
+    restorePlainHintHost(hostId, store)
+  }
+}
+
+export type TierMissingAction =
+  | 'edit_auth'
+  | 'reenter_cred'
+  | 'install_herdr'
+  | 'install_mux'
+  | 'enable_corrald'
+  | 'check_host'
+  | 'reopen_herdr'
+  | 'reopen_mux'
 
 export type TierMissingDescKey =
   | 'access.missing.unreadableCred'
   | 'access.missing.askAuth'
   | 'access.missing.noMux'
   | 'access.missing.plainSession'
+  | 'access.missing.plainSessionHerdr'
+  | 'access.missing.plainSessionMux'
+  | 'access.missing.tmuxOnHerdrHost'
+  | 'access.missing.uncheckedCaps'
   | 'access.missing.noHerdr'
   | 'access.missing.noCorrald'
 
@@ -196,49 +231,82 @@ export interface TierMissingItem {
   action: TierMissingAction
 }
 
-// Single source of truth for what is missing compared to the next tier up,
-// shared across Hosts list, OpenPicker, and Terminal plain-shell hints.
-export function tierMissingItems(ctx: {
+export interface TierMissingInput {
   level: ExperienceLevel
   auth?: 'password' | 'key' | 'ask'
   credential_unreadable?: boolean
   tmux?: string
   herdr?: string
   corrald_running?: boolean
+  sessionPersistence?: 'none' | 'tmux' | 'herdr'
   isPlainSession?: boolean
-}): TierMissingItem[] {
+}
+
+// Single source of truth for what is missing compared to the next tier up,
+// shared across Hosts list, OpenPicker, and Terminal (both badge and banner).
+// Never treats unknown/unchecked capabilities as missing; never suggests
+// installing a multiplexer when one is already installed and the current
+// session simply opened in a lower mode.
+export function tierMissingItems(ctx: TierMissingInput): TierMissingItem[] {
   if (ctx.level === 'full' || ctx.level === '') return []
   const items: TierMissingItem[] = []
+  const isPlain = ctx.isPlainSession || ctx.sessionPersistence === 'none'
+
   if (ctx.credential_unreadable) {
     items.push({ id: 'unreadable', descKey: 'access.missing.unreadableCred', action: 'reenter_cred' })
   } else if (ctx.auth === 'ask') {
     items.push({ id: 'ask', descKey: 'access.missing.askAuth', action: 'edit_auth' })
   }
+
   if (ctx.level === 'basic') {
-    if (ctx.isPlainSession && (ctx.tmux === 'installed' || ctx.herdr === 'installed')) {
-      items.push({ id: 'plain_session', descKey: 'access.missing.plainSession', action: 'install_mux' })
-    } else if (ctx.tmux !== 'installed' && ctx.herdr !== 'installed') {
-      items.push({ id: 'no_mux', descKey: 'access.missing.noMux', action: 'install_mux' })
+    if (isPlain) {
+      if (ctx.herdr === 'installed') {
+        items.push({ id: 'plain_session_herdr', descKey: 'access.missing.plainSessionHerdr', action: 'reopen_herdr' })
+      } else if (ctx.tmux === 'installed') {
+        items.push({ id: 'plain_session_mux', descKey: 'access.missing.plainSessionMux', action: 'reopen_mux' })
+      } else if (ctx.tmux === 'missing' && ctx.herdr === 'missing') {
+        items.push({ id: 'no_mux', descKey: 'access.missing.noMux', action: 'install_mux' })
+      } else {
+        items.push({ id: 'unchecked_caps', descKey: 'access.missing.uncheckedCaps', action: 'check_host' })
+      }
+    } else {
+      if (ctx.tmux === 'missing' && ctx.herdr === 'missing') {
+        items.push({ id: 'no_mux', descKey: 'access.missing.noMux', action: 'install_mux' })
+      } else if (ctx.tmux !== 'installed' && ctx.herdr !== 'installed') {
+        items.push({ id: 'unchecked_caps', descKey: 'access.missing.uncheckedCaps', action: 'check_host' })
+      }
     }
   }
+
   if (ctx.level === 'standard') {
-    if (ctx.herdr !== 'installed') {
+    if (ctx.sessionPersistence === 'tmux' && ctx.herdr === 'installed') {
+      items.push({ id: 'tmux_on_herdr_host', descKey: 'access.missing.tmuxOnHerdrHost', action: 'reopen_herdr' })
+    } else if (ctx.herdr === 'missing') {
       items.push({ id: 'no_herdr', descKey: 'access.missing.noHerdr', action: 'install_herdr' })
+    } else if (ctx.herdr !== 'installed') {
+      items.push({ id: 'unchecked_caps', descKey: 'access.missing.uncheckedCaps', action: 'check_host' })
     }
     if (!ctx.corrald_running) {
       items.push({ id: 'no_corrald', descKey: 'access.missing.noCorrald', action: 'enable_corrald' })
     }
   }
+
   return items
 }
 
+// Server-authoritative install suggestion gating:
+// - globalMode === 'never' -> hidden
+// - hostMuted === true -> hidden
+// - hostMuted === false -> shown (server explicitly re-enabled, overrides stale local dismissal)
+// - hostMuted === undefined -> fall back to local dismissal cache until host metadata loads
 export function shouldShowInstallSuggestions(
   opts: { hostId: number; globalMode?: InstallHintsMode; hostMuted?: boolean },
   store: StorageLike = browserStorage,
 ): boolean {
   if (opts.globalMode === 'never') return false
-  if (opts.hostMuted) return false
   if (!Number.isInteger(opts.hostId) || opts.hostId <= 0) return false
+  if (opts.hostMuted === true) return false
+  if (opts.hostMuted === false) return true
   return !isPlainHintDismissed(opts.hostId, store)
 }
 
@@ -253,6 +321,61 @@ export function shouldShowPlainHint(
     { hostId: info.host_id, globalMode: opts.globalMode, hostMuted: opts.hostMuted },
     store,
   )
+}
+
+export interface PlainTerminalBannerModel {
+  show: boolean
+  item: TierMissingItem | null
+}
+
+// Unified model for the plain-terminal top banner: delegates directly to
+// shouldShowPlainHint + sessionExperienceLevel + tierMissingItems so the banner
+// and the tier badge share one judgment and one set of copy.
+export function plainTerminalBannerModel(
+  info: PlainHintSession | null | undefined,
+  opts: {
+    watch?: boolean
+    ended?: boolean
+    globalMode?: InstallHintsMode
+    hostMuted?: boolean
+    auth?: 'password' | 'key' | 'ask'
+    credential_unreadable?: boolean
+    tmux?: string
+    herdr?: string
+    corrald_running?: boolean
+  } = {},
+  store: StorageLike = browserStorage,
+): PlainTerminalBannerModel {
+  if (!shouldShowPlainHint(info, opts, store) || !info) {
+    return { show: false, item: null }
+  }
+  const level = sessionExperienceLevel({
+    persistence: info.persistence,
+    auth: opts.auth,
+    credential_unreadable: opts.credential_unreadable,
+    corrald_running: opts.corrald_running,
+  })
+  const items = tierMissingItems({
+    level,
+    auth: opts.auth,
+    credential_unreadable: opts.credential_unreadable,
+    tmux: opts.tmux,
+    herdr: opts.herdr,
+    corrald_running: opts.corrald_running,
+    sessionPersistence: 'none',
+    isPlainSession: true,
+  })
+  const primary =
+    items.find(
+      (i) =>
+        i.id === 'plain_session_herdr' ||
+        i.id === 'plain_session_mux' ||
+        i.id === 'no_mux' ||
+        i.id === 'unchecked_caps',
+    ) ??
+    items[0] ??
+    null
+  return { show: primary !== null, item: primary }
 }
 
 export function shouldShowPickerHerdrHint(

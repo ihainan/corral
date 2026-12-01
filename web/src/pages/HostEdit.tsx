@@ -6,7 +6,7 @@ import { navigate } from '../router'
 import { CopyButton, Dialog, DialogHead, Field, LoadError, useToast } from '../components/ui'
 import { AppLink } from '../components/AppLink'
 import { checkText, hostFormErrors, type HostCheck } from './pageText'
-import { ASK_AUTH_MISSING_KEYS, generatedKeyName } from '../terminal/accessHint'
+import { ASK_AUTH_MISSING_KEYS, generatedKeyName, syncHostInstallHintMuted } from '../terminal/accessHint'
 import { AskHookRow, BellHookRow } from '../terminal/askHook'
 import { HostCapabilitiesSection } from '../components/AccessTierBadge'
 import { ImportDialog } from './Keys'
@@ -82,6 +82,7 @@ export function HostEditPage({ id }: { id?: number }) {
     setCapabilities(h.capabilities ?? null)
     setCorraldRunning(!!h.corrald_running)
     setInstallHintsMuted(!!h.install_hints_muted)
+    syncHostInstallHintMuted(h.id, !!h.install_hints_muted)
     orig.current = { address: h.address, port: String(h.port), username: h.username, auth: h.auth, credentialId: h.auth === 'key' ? h.credential_id : null, jumpId: h.jump_host_id ?? null }
     setLoaded(true)
   }, [])
@@ -269,6 +270,22 @@ export function HostEditPage({ id }: { id?: number }) {
       showRefusal(err)
     }
   }
+  // Auto-run capability check once when opened via "Check host" (?check=1).
+  const autoChecked = useRef(false)
+  const testOnlyRef = useRef(testOnly)
+  testOnlyRef.current = testOnly
+  useEffect(() => {
+    if (!editing || !loaded || autoChecked.current) return
+    const params = new URLSearchParams(window.location.search)
+    if (params.get('check') !== '1') return
+    autoChecked.current = true
+    params.delete('check')
+    const qs = params.toString()
+    window.history.replaceState(null, '', window.location.pathname + (qs ? '?' + qs : '') + window.location.hash)
+    if (auth !== 'ask' && !credentialUnreadable) {
+      void testOnlyRef.current()
+    }
+  }, [editing, loaded, auth, credentialUnreadable])
   // (What was checked, as it was: the form cannot change meanwhile — it is held while a check runs, and a change after drops the check.)
   const saveAnyway = () => {
     if (busy || checking || !check) return
@@ -608,6 +625,13 @@ function CheckNote({ c, auth, onSaveAnyway, busy }: { c: HostCheck; auth: Auth; 
         {/* (A reason on a field: said there; here, that it is, and what more there is to it.) */}
         <p>{c.ok || !c.field ? checkText(c, auth) : t('host.check.seeField')}</p>
         {!c.ok && c.field && c.stage === 'hostkey' && c.expected && <p className="host-check-fp">{t('host.check.hostkeyDetail', { expected: c.expected, got: c.fingerprint ?? '' })}</p>}
+        {!c.ok && c.stage === 'jump' && c.reason === 'credential_unreadable' && c.jump_host_id && (
+          <div className="host-check-acts">
+            <AppLink className="btn" href={`/hosts/${c.jump_host_id}/edit`}>
+              {t('host.check.jump.editBtn', { name: c.jump_host_name || `#${c.jump_host_id}` })}
+            </AppLink>
+          </div>
+        )}
         {c.ok && c.fingerprint && <p className="host-check-fp">{t('host.check.fingerprint', { fp: c.fingerprint })}</p>}
         {onSaveAnyway && (
           <div className="host-check-acts">

@@ -196,6 +196,9 @@ export class ApiError extends Error {
       const why = 'reason.' + String(this.extra.reason ?? '')
       return t('error.jump_failed') + (hasKey(why) ? t('reason.wrap', { reason: t(why as Parameters<typeof t>[0]) }) : '')
     }
+    if (this.code === 'credential_unreadable' && typeof this.extra.jump_host_name === 'string' && this.extra.jump_host_name) {
+      return t('error.jump_credential_unreadable_named', { name: this.extra.jump_host_name })
+    }
     const key = 'error.' + this.code
     if (hasKey(key)) return t(key)
     if (this.code === 'network') return t('error.network')

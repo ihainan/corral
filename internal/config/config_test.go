@@ -413,4 +413,19 @@ func TestPreviousMasterKeyConfig(t *testing.T) {
 	if len(rc.MasterKey) != 32 || len(rc.PreviousMasterKey) != 32 {
 		t.Fatalf("LoadRekey keys missing: %+v", rc)
 	}
+
+	// Identical current and previous master keys must be rejected by both Load and LoadRekey.
+	t.Setenv("CORRAL_PUBLIC_URL", "https://ssh.example.com")
+	t.Setenv("CORRAL_MASTER_KEY", k1)
+	t.Setenv("CORRAL_MASTER_KEY_PREVIOUS", k1)
+	if _, err := Load(); err == nil {
+		t.Fatal("Load must reject identical current and previous master key")
+	} else if strings.Contains(err.Error(), k1) {
+		t.Fatalf("error leaked master key: %v", err)
+	}
+	if _, err := LoadRekey(); err == nil {
+		t.Fatal("LoadRekey must reject identical current and previous master key")
+	} else if strings.Contains(err.Error(), k1) {
+		t.Fatalf("LoadRekey error leaked master key: %v", err)
+	}
 }

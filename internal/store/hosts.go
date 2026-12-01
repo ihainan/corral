@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 )
 
@@ -552,6 +553,43 @@ func (s *Store) SaveHostCapabilities(ctx context.Context, ownerID, hostID int64,
 		string(b), cp.CheckedAt, ownerID, hostID))
 }
 
+// SaveHostCapabilitiesIfMatch atomically caches capability probe results on a
+// host record only when its endpoint and username still match what was probed,
+// eliminating TOCTOU races with concurrent host edits.
+func (s *Store) SaveHostCapabilitiesIfMatch(
+	ctx context.Context,
+	ownerID, hostID int64,
+	address string,
+	port int,
+	username string,
+	jumpHostID *int64,
+	caps *HostCapabilities,
+) (bool, error) {
+	if caps == nil {
+		return false, nil
+	}
+	cp := *caps
+	if cp.CheckedAt == 0 {
+		cp.CheckedAt = s.unix()
+	}
+	b, err := json.Marshal(&cp)
+	if err != nil {
+		return false, err
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE hosts
+		 SET capabilities_json = ?, capabilities_checked_at = ?
+		 WHERE owner_id = ? AND id = ?
+		   AND address = ? AND port = ? AND username = ?
+		   AND jump_host_id IS ?`,
+		string(b), cp.CheckedAt, ownerID, hostID, address, port, username, jumpHostID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
 // ClearHostCapabilities drops cached capabilities when a host's endpoint or user changes.
 func (s *Store) ClearHostCapabilities(ctx context.Context, ownerID, hostID int64) error {
 	_, err := s.db.ExecContext(ctx,
@@ -572,10 +610,11 @@ func (s *Store) SetHostInstallHintsMuted(ctx context.Context, ownerID, hostID in
 }
 
 // ListCorraldRunningHostIDs returns the set of host IDs owned by ownerID whose
-// helper daemon (corrald) is currently in the 'running' state.
+// helper daemon (corrald) is effectively running for ownerID (state == 'running'
+// and ownerID is NOT in paused_users_json, matching gw.EffectiveUserState).
 func (s *Store) ListCorraldRunningHostIDs(ctx context.Context, ownerID int64) (map[int64]bool, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT ch.host_id
+		`SELECT ch.host_id, ch.paused_users_json
 		 FROM corrald_hosts ch
 		 JOIN hosts h ON h.id = ch.host_id
 		 WHERE h.owner_id = ? AND ch.state = 'running'`,
@@ -587,8 +626,15 @@ func (s *Store) ListCorraldRunningHostIDs(ctx context.Context, ownerID int64) (m
 	out := map[int64]bool{}
 	for rows.Next() {
 		var id int64
-		if err := rows.Scan(&id); err != nil {
+		var pausedJSON string
+		if err := rows.Scan(&id, &pausedJSON); err != nil {
 			return nil, err
+		}
+		if pausedJSON != "" && pausedJSON != "[]" {
+			var paused []int64
+			if json.Unmarshal([]byte(pausedJSON), &paused) == nil && slices.Contains(paused, ownerID) {
+				continue
+			}
 		}
 		out[id] = true
 	}

@@ -73,3 +73,10 @@ func TestOpenDoesNotLeakPlaintextOrKeysInErrors(t *testing.T) {
 		t.Fatalf("error leaked secret material: %v", err)
 	}
 }
+
+func TestNewRejectsIdenticalPreviousKey(t *testing.T) {
+	k := bytes.Repeat([]byte{0x55}, 32)
+	if _, err := New(k, append([]byte(nil), k...)); err == nil {
+		t.Fatal("expected vault.New to reject identical current and previous master key")
+	}
+}

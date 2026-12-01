@@ -56,6 +56,8 @@ type hostCheck struct {
 	Switched     bool                    `json:"switched,omitempty"`  // (install-key with switch_to_key: host updated to key auth)
 	Host         *store.Host             `json:"host,omitempty"`      // (updated host when Switched is true)
 	Capabilities *store.HostCapabilities `json:"capabilities,omitempty"`
+	JumpHostID   int64                   `json:"jump_host_id,omitempty"`
+	JumpHostName string                  `json:"jump_host_name,omitempty"`
 }
 
 // hostCheckTarget is what reaching the form's host takes, as dialForOpen
@@ -168,7 +170,12 @@ func (s *Server) checkDial(ctx context.Context, form *store.Host, t sshx.Target)
 		if ctx.Err() != nil {
 			return hostCheck{}, ctx.Err()
 		}
-		return hostCheck{Stage: "jump", Reason: jumpProblem(err), Field: "jump_host_id"}, nil
+		hc := hostCheck{Stage: "jump", Reason: jumpProblem(err), Field: "jump_host_id"}
+		var jcu *jumpCredentialUnreadableError
+		if errors.As(err, &jcu) {
+			hc.JumpHostID, hc.JumpHostName = jcu.HostID, jcu.HostName
+		}
+		return hc, nil
 	}
 	t.Jump = jt
 	res, err := sshx.Dial(ctx, s.guard, t)
@@ -237,20 +244,13 @@ func (s *Server) apiTestHost(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, c)
 }
 
-// maybeCacheHostCapabilities persists probed capabilities on a saved host only
-// when the form's target (address, port, username, jump host) still matches
-// what is stored for that host.
+// maybeCacheHostCapabilities atomically persists probed capabilities on a saved
+// host only if its endpoint and username still match what was just checked.
 func (s *Server) maybeCacheHostCapabilities(ctx context.Context, ownerID, hostID int64, form *store.Host, caps *store.HostCapabilities) {
 	if caps == nil || hostID == 0 {
 		return
 	}
-	saved, err := s.store.Host(ctx, ownerID, hostID)
-	if err != nil {
-		return
-	}
-	if saved.Address == form.Address && saved.Port == form.Port && saved.Username == form.Username && sameID(saved.JumpHostID, form.JumpHostID) {
-		_ = s.store.SaveHostCapabilities(ctx, ownerID, hostID, caps)
-	}
+	_, _ = s.store.SaveHostCapabilitiesIfMatch(ctx, ownerID, hostID, form.Address, form.Port, form.Username, form.JumpHostID, caps)
 }
 
 func checkDetail(id int64, c hostCheck) map[string]any {
@@ -573,7 +573,12 @@ func (s *Server) installKey(ctx context.Context, form *store.Host, keyed sshx.Ta
 		if ctx.Err() != nil {
 			return hostCheck{}, ctx.Err()
 		}
-		return hostCheck{Stage: "jump", Reason: jumpProblem(err), Field: "jump_host_id"}, nil
+		hc := hostCheck{Stage: "jump", Reason: jumpProblem(err), Field: "jump_host_id"}
+		var jcu *jumpCredentialUnreadableError
+		if errors.As(err, &jcu) {
+			hc.JumpHostID, hc.JumpHostName = jcu.HostID, jcu.HostName
+		}
+		return hc, nil
 	}
 	pw.Jump = jt
 	res, err := sshx.Dial(ctx, s.guard, pw)

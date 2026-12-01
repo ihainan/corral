@@ -154,7 +154,7 @@ func TestMasterKeyRotationEndToEnd(t *testing.T) {
 	if err := runRekey(ctx, &outBuf, log); err != nil {
 		t.Fatalf("runRekey: %v\nlogs: %s", err, logBuf.String())
 	}
-	if !strings.Contains(outBuf.String(), "processed=4") || !strings.Contains(outBuf.String(), "rekeyed=4") || !strings.Contains(outBuf.String(), "failed=0") {
+	if !strings.Contains(outBuf.String(), "processed=4") || !strings.Contains(outBuf.String(), "rekeyed=4") || !strings.Contains(outBuf.String(), "failed=0") || !strings.Contains(outBuf.String(), "remaining=0") {
 		t.Fatalf("unexpected rekey output: %q", outBuf.String())
 	}
 	forbidden := append([]string{oldB64, newB64, "pw-secret-rot1-XYZ", "key-secret-rot1", "totp-secret-rot1-ABC", "sk-translate-secret-rot1-999"}, plains...)
@@ -241,7 +241,7 @@ func TestRekeyMidRunFailureNoDataLossAndResume(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rekeyStore returned fatal error: %v", err)
 	}
-	if sum1.Processed != 4 || sum1.Rekeyed != 3 || sum1.Failed != 1 {
+	if sum1.Processed != 4 || sum1.Rekeyed != 3 || sum1.Failed != 1 || sum1.Remaining != 1 {
 		t.Fatalf("unexpected first run summary: %+v", sum1)
 	}
 
@@ -261,7 +261,7 @@ func TestRekeyMidRunFailureNoDataLossAndResume(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second rekeyStore: %v", err)
 	}
-	if sum2.Processed != 4 || sum2.Rekeyed != 1 || sum2.Skipped != 3 || sum2.Failed != 0 {
+	if sum2.Processed != 4 || sum2.Rekeyed != 1 || sum2.Skipped != 3 || sum2.Failed != 0 || sum2.Remaining != 0 {
 		t.Fatalf("unexpected resume summary: %+v", sum2)
 	}
 
@@ -316,4 +316,80 @@ func startHelperServerWithEnv(t *testing.T, dataDir, listenAddr, masterKey, prev
 		env = append(env, "CORRAL_MASTER_KEY_PREVIOUS="+prevMasterKey)
 	}
 	return runHelperWithEnv(t, env)
+}
+
+func TestRekeyReportsRemainingAndRejectsIdenticalKeys(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	oldB64 := randomMasterKey(t)
+	newB64 := randomMasterKey(t)
+	oldKey := mustDecodeKey(t, oldB64)
+	newKey := mustDecodeKey(t, newB64)
+
+	st, err := store.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vOld, _ := vault.New(oldKey)
+	uid, _, _ := seedAllSecretTypes(t, st, vOld, "rem")
+
+	// Simulate an interleaved SaveTranslateConfigKeepKey after rekey:
+	// user saves translate metadata (without changing API key) and must not
+	// revert the newly rekeyed ciphertext or leave any old key_id remaining.
+	vBoth, _ := newVault(newKey, oldKey)
+	var logBuf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	sum, err := rekeyStore(ctx, st, vBoth, log, nil)
+	if err != nil {
+		t.Fatalf("rekeyStore: %v", err)
+	}
+	if sum.Failed != 0 || sum.Remaining != 0 {
+		t.Fatalf("want failed=0 remaining=0, got %+v", sum)
+	}
+	if err := st.SaveTranslateConfigKeepKey(ctx, &store.TranslateConfig{
+		UserID: uid, Enabled: false, Mode: "polish", TargetLang: "en",
+		BaseURL: "https://api.example.com/v1", Model: "m2",
+	}); err != nil {
+		t.Fatalf("SaveTranslateConfigKeepKey: %v", err)
+	}
+	tc, err := st.TranslateConfigOf(ctx, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !vBoth.IsCurrent(tc.KeyID) {
+		t.Fatalf("SaveTranslateConfigKeepKey reverted key_id to %q", tc.KeyID)
+	}
+	vNewOnly, _ := newVault(newKey, nil)
+	gotKey, err := vNewOnly.Open(vault.Sealed{Ciphertext: tc.Ciphertext, WrappedKey: tc.WrappedKey, KeyID: tc.KeyID},
+		(store.SealedSecret{Table: store.SealedKindTranslate, ID: uid, OwnerID: uid}).AAD())
+	if err != nil || string(gotKey) != "sk-translate-secret-rem-999" {
+		t.Fatalf("new-only open after SaveTranslateConfigKeepKey failed: %q %v", gotKey, err)
+	}
+
+	// Now seed a row under an unknown key so runRekey finishes with remaining > 0
+	// and exits non-zero.
+	unknownKey := mustDecodeKey(t, randomMasterKey(t))
+	vUnknown, _ := vault.New(unknownKey)
+	seedAllSecretTypes(t, st, vUnknown, "stuck")
+	_ = st.Close()
+
+	t.Setenv("CORRAL_DATA_DIR", dataDir)
+	t.Setenv("CORRAL_MASTER_KEY", newB64)
+	t.Setenv("CORRAL_MASTER_KEY_FILE", "")
+	t.Setenv("CORRAL_MASTER_KEY_PREVIOUS", oldB64)
+	t.Setenv("CORRAL_MASTER_KEY_PREVIOUS_FILE", "")
+	var outBuf bytes.Buffer
+	if err := runRekey(ctx, &outBuf, log); err == nil {
+		t.Fatalf("expected runRekey to exit non-zero when secrets remain under old/unknown keys; out=%q", outBuf.String())
+	}
+	if !strings.Contains(outBuf.String(), "remaining=4") {
+		t.Fatalf("expected remaining=4 in output, got %q", outBuf.String())
+	}
+
+	// Identical current and previous master keys must be rejected by runRekey.
+	t.Setenv("CORRAL_MASTER_KEY_PREVIOUS", newB64)
+	outBuf.Reset()
+	if err := runRekey(ctx, &outBuf, log); err == nil {
+		t.Fatal("expected runRekey to reject identical current and previous master key")
+	}
 }

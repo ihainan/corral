@@ -318,8 +318,8 @@ html.term-mode body { position: fixed; inset: 0; }
   .term-plain-hint-detail { padding: 8px 12px 10px; }
   .term-plain-hint-cmds { grid-template-columns: minmax(0, 1fr); }
   .term-plain-hint-close { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
-  .term-plain-hint-toggle { min-height: 36px; padding: 6px 8px; }
-  .term-plain-hint-copy { width: 36px; height: 36px; }
+  .term-plain-hint-toggle { min-height: 44px; padding: 6px 8px; }
+  .term-plain-hint-copy { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
 }
 @media (max-height: 560px) {
   .term-plain-hint {
@@ -377,8 +377,8 @@ html.term-mode body { position: fixed; inset: 0; }
 @media (pointer: coarse) {
   .term-plain-hint { min-height: 45px; }
   .term-plain-hint-close { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
-  .term-plain-hint-toggle { min-height: 36px; padding: 6px 10px; }
-  .term-plain-hint-copy { width: 36px; height: 36px; }
+  .term-plain-hint-toggle { min-height: 44px; padding: 6px 10px; }
+  .term-plain-hint-copy { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
 }
 
 /* Terminal */

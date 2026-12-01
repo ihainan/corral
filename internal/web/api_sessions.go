@@ -215,14 +215,12 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 			writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
 			return
 		}
-		mergedCaps := mergeChoicesIntoCapabilities(h.Capabilities, hc, time.Now().Unix())
-		_ = s.store.SaveHostCapabilities(ctx, u.ID, h.ID, mergedCaps)
-		corraldRunning := false
-		if runningMap, err := s.store.ListCorraldRunningHostIDs(ctx, u.ID); err == nil {
-			corraldRunning = runningMap[h.ID]
-		}
+		// Use the picker probe only for this dialog's display — do NOT persist
+		// un-nonced probe output into the host's cached capabilities.
+		liveCaps := mergeChoicesIntoCapabilities(h.Capabilities, hc, time.Now().Unix())
+		corraldRunning := s.corraldRunningHosts(ctx, u.ID)[h.ID]
 		hc.CorraldRunning = corraldRunning
-		hc.ExperienceLevel = HostExperienceLevel(h.Auth, false, mergedCaps, corraldRunning)
+		hc.ExperienceLevel = HostExperienceLevel(h.Auth, false, liveCaps, corraldRunning)
 		if !hc.any() {
 			choice = &openChoice{Kind: openShell}
 			noMux = true

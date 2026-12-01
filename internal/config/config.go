@@ -5,6 +5,7 @@
 package config
 
 import (
+	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -358,6 +359,9 @@ func Load() (*Config, error) {
 	if c.PreviousMasterKey, err = loadPreviousMasterKey(); err != nil {
 		return nil, err
 	}
+	if len(c.PreviousMasterKey) > 0 && subtle.ConstantTimeCompare(c.MasterKey, c.PreviousMasterKey) == 1 {
+		return nil, errors.New("CORRAL_MASTER_KEY_PREVIOUS must differ from CORRAL_MASTER_KEY: previous master key is identical to current master key")
+	}
 
 	// (Blank, as unset: not a list that allows nothing.)
 	allowed := os.Getenv("CORRAL_ALLOWED_NETWORKS")
@@ -610,6 +614,9 @@ func LoadRekey() (*RekeyConfig, error) {
 	prev, err := loadPreviousMasterKey()
 	if err != nil {
 		return nil, err
+	}
+	if len(prev) > 0 && subtle.ConstantTimeCompare(mk, prev) == 1 {
+		return nil, errors.New("CORRAL_MASTER_KEY_PREVIOUS must differ from CORRAL_MASTER_KEY: previous master key is identical to current master key")
 	}
 	return &RekeyConfig{
 		DataDir:           env("CORRAL_DATA_DIR", "./data"),

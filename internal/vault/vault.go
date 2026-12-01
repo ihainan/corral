@@ -12,6 +12,7 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -65,6 +66,12 @@ func New(master []byte, older ...[]byte) (*Vault, error) {
 	for _, k := range older {
 		if len(k) == 0 {
 			continue
+		}
+		if len(k) != 32 {
+			return nil, errors.New("vault: master key must be 32 bytes")
+		}
+		if subtle.ConstantTimeCompare(master, k) == 1 {
+			return nil, errors.New("vault: previous master key must differ from current master key")
 		}
 		if err := add(k); err != nil {
 			return nil, err

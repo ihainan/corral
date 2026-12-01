@@ -1,6 +1,8 @@
 package web
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -280,4 +282,171 @@ func TestHostTestProbesCachesCapabilitiesAndInstallHints(t *testing.T) {
 		"set": map[string]any{"installHints": "invalid"},
 	})
 	mustStatus(t, r, http.StatusBadRequest, "reject invalid installHints")
+}
+
+// Item 6: OpenPicker's un-nonced probeHost must NOT write into hosts.capabilities_json.
+func TestPickerProbeDoesNotWriteCapabilityCache(t *testing.T) {
+	h := newHarness(t)
+	a := h.member(h.admin(), "alice")
+	srv := h.sshServer(t.TempDir())
+	// Shell startup prints a noisy line "tmux" and a pipe-delimited session line
+	// so picker returns 200 choose=true even though nothing was probed with a nonce.
+	srv.HandleExec(func(cmd string) func(ssh.Channel) {
+		return func(ch ssh.Channel) {
+			fmt.Fprintln(ch, "tmux")
+			fmt.Fprintln(ch, "work|1|0")
+			ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+			ch.Close()
+		}
+	})
+
+	r := a.do("POST", "/api/hosts", checkForm(srv.Addr.Port, map[string]any{"name": "picker-nocache"}))
+	mustStatus(t, r, http.StatusCreated, "create host")
+	hostID := int64(r.json()["id"].(float64))
+
+	// Open with open=null triggers picker probeHost and returns choose=true.
+	r = a.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "cols": 80, "rows": 24, "open": nil})
+	mustStatus(t, r, http.StatusOK, "picker probe")
+	choose, _ := r.json()["choose"].(map[string]any)
+	if choose == nil || choose["tmux"] != true {
+		t.Fatalf("expected picker choose.tmux=true, got %v", r.json())
+	}
+
+	// Cached capabilities on the host MUST remain empty (nil).
+	r = a.do("GET", "/api/hosts/"+strconv.FormatInt(hostID, 10), nil)
+	mustStatus(t, r, http.StatusOK, "get host after picker")
+	if r.json()["capabilities"] != nil {
+		t.Fatalf("picker probe must not persist capabilities cache, got %v", r.json()["capabilities"])
+	}
+}
+
+// Item 7: Per-user paused corrald and admin-disabled corrald both downgrade
+// corrald_running to false and host experience_level from full to standard.
+func TestPausedOrAdminDisabledCorraldDowngradesHostTier(t *testing.T) {
+	h := newHarness(t)
+	adm := h.admin()
+	a := h.member(adm, "alice")
+	srv := h.sshServer(t.TempDir())
+	ctx := context.Background()
+
+	r := a.do("POST", "/api/hosts", checkForm(srv.Addr.Port, map[string]any{"name": "corrald-tier-box"}))
+	mustStatus(t, r, http.StatusCreated, "create host")
+	hostID := int64(r.json()["id"].(float64))
+	me := a.do("GET", "/api/me", nil).json()
+	uid := int64(me["id"].(float64))
+
+	// Seed cached herdr=installed and corrald_hosts.state='running'.
+	if err := h.srv.store.SaveHostCapabilities(ctx, uid, hostID, &store.HostCapabilities{
+		Tmux: store.CapInstalled, Herdr: store.CapInstalled, OS: "Linux", Arch: "amd64", CheckedAt: 1700000000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.srv.store.UpsertCorraldHost(ctx, &store.CorraldHost{
+		HostID: hostID, State: "running",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	checkHost := func(label string, wantRunning bool, wantLevel string) {
+		t.Helper()
+		gr := a.do("GET", "/api/hosts/"+strconv.FormatInt(hostID, 10), nil)
+		mustStatus(t, gr, http.StatusOK, label+" get")
+		if gotRun, _ := gr.json()["corrald_running"].(bool); gotRun != wantRunning {
+			t.Fatalf("%s GET host corrald_running=%v want %v", label, gotRun, wantRunning)
+		}
+		if gotLvl, _ := gr.json()["experience_level"].(string); gotLvl != wantLevel {
+			t.Fatalf("%s GET host experience_level=%q want %q", label, gotLvl, wantLevel)
+		}
+		lr := a.do("GET", "/api/hosts", nil)
+		mustStatus(t, lr, http.StatusOK, label+" list")
+		var items []map[string]any
+		if err := json.Unmarshal(lr.Body, &items); err != nil {
+			t.Fatal(err)
+		}
+		for _, it := range items {
+			if int64(it["id"].(float64)) == hostID {
+				if gotRun, _ := it["corrald_running"].(bool); gotRun != wantRunning {
+					t.Fatalf("%s list corrald_running=%v want %v", label, gotRun, wantRunning)
+				}
+				if gotLvl, _ := it["experience_level"].(string); gotLvl != wantLevel {
+					t.Fatalf("%s list experience_level=%q want %q", label, gotLvl, wantLevel)
+				}
+				return
+			}
+		}
+		t.Fatalf("%s host %d missing from list", label, hostID)
+	}
+
+	checkHost("running", true, LevelFull)
+
+	// Per-user pause downgrades host to standard.
+	if _, err := h.srv.store.SetCorraldUserPaused(ctx, hostID, uid, true); err != nil {
+		t.Fatal(err)
+	}
+	checkHost("user paused", false, LevelStandard)
+
+	// Resume restores full.
+	if _, err := h.srv.store.SetCorraldUserPaused(ctx, hostID, uid, false); err != nil {
+		t.Fatal(err)
+	}
+	checkHost("user resumed", true, LevelFull)
+
+	// Admin disable downgrades to standard.
+	r = adm.do("PUT", "/api/admin/corrald", map[string]any{"allowed": false})
+	mustStatus(t, r, http.StatusOK, "admin disable corrald")
+	checkHost("admin disabled", false, LevelStandard)
+}
+
+// Item 14: Atomic SQL WHERE check prevents writing stale capability cache
+// after host address/port/username/jump_host_id changes concurrently.
+func TestCapabilityCacheWriteChecksHostIdentity(t *testing.T) {
+	h := newHarness(t)
+	a := h.member(h.admin(), "alice")
+	srv := h.sshServer(t.TempDir())
+	ctx := context.Background()
+
+	r := a.do("POST", "/api/hosts", checkForm(srv.Addr.Port, map[string]any{"name": "race-box"}))
+	mustStatus(t, r, http.StatusCreated, "create host")
+	hostID := int64(r.json()["id"].(float64))
+	me := a.do("GET", "/api/me", nil).json()
+	uid := int64(me["id"].(float64))
+
+	host, err := h.srv.store.Host(ctx, uid, hostID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capsA := &store.HostCapabilities{Tmux: store.CapInstalled, Herdr: store.CapMissing, OS: "Linux", Arch: "amd64", CheckedAt: 1700000001}
+	capsB := &store.HostCapabilities{Tmux: store.CapMissing, Herdr: store.CapInstalled, OS: "Darwin", Arch: "arm64", CheckedAt: 1700000002}
+
+	// Matching identity writes cache.
+	if updated, err := h.srv.store.SaveHostCapabilitiesIfMatch(ctx, uid, hostID, host.Address, host.Port, host.Username, host.JumpHostID, capsA); err != nil || !updated {
+		t.Fatalf("SaveHostCapabilitiesIfMatch match: updated=%v err=%v", updated, err)
+	}
+	got, err := h.srv.store.Host(ctx, uid, hostID)
+	if err != nil || got.Capabilities == nil || got.Capabilities.Tmux != store.CapInstalled {
+		t.Fatalf("expected capsA saved, got %+v %v", got, err)
+	}
+
+	// Mismatched address, port, username, or jump_host_id must NOT overwrite capsA.
+	otherJump := int64(999)
+	mismatches := []struct {
+		addr string
+		port int
+		user string
+		jump *int64
+	}{
+		{"10.9.9.9", host.Port, host.Username, host.JumpHostID},
+		{host.Address, host.Port + 1, host.Username, host.JumpHostID},
+		{host.Address, host.Port, "other-user", host.JumpHostID},
+		{host.Address, host.Port, host.Username, &otherJump},
+	}
+	for i, m := range mismatches {
+		if updated, err := h.srv.store.SaveHostCapabilitiesIfMatch(ctx, uid, hostID, m.addr, m.port, m.user, m.jump, capsB); err != nil || updated {
+			t.Fatalf("mismatch %d: updated=%v err=%v, want updated=false err=nil", i, updated, err)
+		}
+		got, err = h.srv.store.Host(ctx, uid, hostID)
+		if err != nil || got.Capabilities == nil || got.Capabilities.OS != "Linux" {
+			t.Fatalf("mismatch %d overwrote cached capabilities: %+v %v", i, got.Capabilities, err)
+		}
+	}
 }
