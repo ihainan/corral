@@ -39,15 +39,38 @@ type DevinApproval struct {
 	CanEdit  bool                  `json:"can_edit,omitempty"`
 }
 
+// DevinModelRow is one selectable model row parsed from Devin's /model picker screen.
+type DevinModelRow struct {
+	Name            string `json:"name"`
+	Selected        bool   `json:"selected"`
+	Effort          string `json:"effort,omitempty"`
+	EffortTotal     int    `json:"effort_total,omitempty"`
+	EffortFilled    int    `json:"effort_filled,omitempty"`
+	HasEffortArrows bool   `json:"has_effort_arrows,omitempty"`
+	FastMode        string `json:"fast_mode,omitempty"`
+}
+
+// DevinModelPicker describes an open Devin /model picker parsed from screen capture.
+type DevinModelPicker struct {
+	Open          bool            `json:"open"`
+	Query         string          `json:"query,omitempty"`
+	Rows          []DevinModelRow `json:"rows,omitempty"`
+	Selected      int             `json:"selected"` // index in Rows, or -1 if none / ambiguous
+	MoreAbove     bool            `json:"more_above,omitempty"`
+	MoreBelow     bool            `json:"more_below,omitempty"`
+	HasSessionKey bool            `json:"has_session_key,omitempty"`
+}
+
 // DevinScreen is the structured state parsed from a Devin CLI screen capture
 // (plain text or ANSI SGR coloured).
 type DevinScreen struct {
-	State       DevinScreenState `json:"state"`
-	Interrupted bool             `json:"interrupted,omitempty"`
-	EscOnce     bool             `json:"esc_once,omitempty"`
-	Draft       string           `json:"draft,omitempty"`
-	DraftLines  []string         `json:"draft_lines,omitempty"`
-	Approval    *DevinApproval   `json:"approval,omitempty"`
+	State       DevinScreenState  `json:"state"`
+	Interrupted bool              `json:"interrupted,omitempty"`
+	EscOnce     bool              `json:"esc_once,omitempty"`
+	Draft       string            `json:"draft,omitempty"`
+	DraftLines  []string          `json:"draft_lines,omitempty"`
+	Approval    *DevinApproval    `json:"approval,omitempty"`
+	Picker      *DevinModelPicker `json:"picker,omitempty"`
 }
 
 var (
@@ -218,8 +241,8 @@ func ParseDevinScreen(screen string) DevinScreen {
 	if top, bot, ok := DevinBoxBounds(plainLines); ok {
 		return parseDevinBoxed(plainLines, rawLines, top, bot, useANSI)
 	}
-	if isDevinModelPicker(plainLines) {
-		return DevinScreen{State: DevinStatePicker}
+	if pk := parseDevinModelPickerLines(plainLines, rawLines, useANSI); pk.Open {
+		return DevinScreen{State: DevinStatePicker, Picker: &pk}
 	}
 	if app := parseDevinApproval(plainLines); app != nil {
 		return DevinScreen{State: DevinStateApproval, Approval: app}
@@ -298,19 +321,284 @@ func parseDevinBoxed(plainLines, rawLines []string, top, bot int, useANSI bool) 
 	return out
 }
 
-func isDevinModelPicker(lines []string) bool {
+var (
+	dvPickerSquaresRe  = regexp.MustCompile(`◼+`)
+	dvPickerFastModeRe = regexp.MustCompile(`(?i)\bFast Mode\s+(On|Off)\b`)
+	dvPickerSections   = map[string]bool{
+		"recently used": true,
+		"recommended":   true,
+		"pinned":        true,
+		"favorites":     true,
+		"all models":    true,
+		"other models":  true,
+		"more models":   true,
+		"custom":        true,
+		"providers":     true,
+	}
+)
+
+// ParseDevinModelPicker parses Devin CLI's interactive /model picker from a
+// plain text or ANSI-coloured screen capture (wide or narrow terminal width,
+// unfiltered or with an active search query).
+func ParseDevinModelPicker(screen string) DevinModelPicker {
+	cleanANSI := strings.NewReplacer("\x00", "", "\r", "").Replace(screen)
+	hasANSI := strings.Contains(cleanANSI, "\x1b[")
+	plain := dvSGRRe.ReplaceAllString(cleanANSI, "")
+	rawLines := strings.Split(strings.TrimRight(cleanANSI, "\n"), "\n")
+	plainLines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
+	useANSI := hasANSI && len(rawLines) == len(plainLines)
+	return parseDevinModelPickerLines(plainLines, rawLines, useANSI)
+}
+
+func isDevinPickerFooter(line string) (ok, hasSessionKey bool) {
+	l := strings.ToLower(strings.TrimSpace(line))
+	if !strings.Contains(l, "↑↓ select") || !strings.Contains(l, "↵ confirm") || !strings.Contains(l, "esc cancel") {
+		return false, false
+	}
+	hasSessionKey = strings.Contains(l, "alt+↵ this session only") || strings.Contains(l, "this session only")
+	return true, hasSessionKey
+}
+
+// NormalizeDevinEffort normalizes a Devin picker effort label ("Low", "Medium",
+// "High", "XHigh", "Max", "None", "Minimal", "No Thinking") to a canonical
+// lowercase effort token.
+func NormalizeDevinEffort(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "no thinking", "none":
+		return "none"
+	case "minimal":
+		return "minimal"
+	case "low":
+		return "low"
+	case "medium":
+		return "medium"
+	case "high":
+		return "high"
+	case "xhigh", "extra high", "extra-high":
+		return "xhigh"
+	case "max":
+		return "max"
+	default:
+		return ""
+	}
+}
+
+func parseDevinModelPickerLines(plainLines, rawLines []string, useANSI bool) DevinModelPicker {
+	// 1. Locate picker footer in the last 4 non-blank lines.
+	footerIdx := -1
+	hasSessionKey := false
 	seen := 0
-	for i := len(lines) - 1; i >= 0 && seen < 32; i-- {
-		t := strings.TrimSpace(lines[i])
-		if t == "" {
+	for i := len(plainLines) - 1; i >= 0 && seen < 4; i-- {
+		if strings.TrimSpace(plainLines[i]) == "" {
 			continue
 		}
 		seen++
-		if t == "/ Type to search" || strings.Contains(t, "tab fast mode") || strings.Contains(t, "←→ reasoning effort") {
-			return true
+		if ok, sessKey := isDevinPickerFooter(plainLines[i]); ok {
+			footerIdx = i
+			hasSessionKey = sessKey
+			break
 		}
 	}
-	return false
+	if footerIdx < 3 {
+		return DevinModelPicker{Selected: -1}
+	}
+
+	// 2. Locate the search bar bounded by two equal-width full horizontal rules:
+	//    ──────────
+	//    / Type to search   (or "/ <query>")
+	//    ──────────
+	botRule := -1
+	query := ""
+	for i := footerIdx - 1; i >= 2 && footerIdx-i <= 36; i-- {
+		if !isDevinBottomRule(plainLines[i]) {
+			continue
+		}
+		botW := len(strings.TrimRight(plainLines[i], " \t")) / 3
+		if !isDevinBottomRule(plainLines[i-2]) {
+			continue
+		}
+		topW := len(strings.TrimRight(plainLines[i-2], " \t")) / 3
+		if topW != botW {
+			continue
+		}
+		searchLine := strings.TrimSpace(plainLines[i-1])
+		if !strings.HasPrefix(searchLine, "/") {
+			continue
+		}
+		botRule = i
+		rest := strings.TrimSpace(strings.TrimPrefix(searchLine, "/"))
+		if strings.EqualFold(rest, "Type to search") {
+			query = ""
+		} else {
+			query = rest
+		}
+		break
+	}
+	if botRule < 0 {
+		return DevinModelPicker{Selected: -1}
+	}
+
+	// 3. Parse selectable model rows below botRule until blank line / legend / footer.
+	pk := DevinModelPicker{
+		Open:          true,
+		Query:         query,
+		Selected:      -1,
+		HasSessionKey: hasSessionKey,
+	}
+	selectedCount := 0
+	for i := botRule + 1; i < footerIdx; i++ {
+		raw := strings.TrimRight(plainLines[i], " \t")
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			break
+		}
+		if strings.HasPrefix(trimmed, "↓") && strings.Contains(strings.ToLower(trimmed), "more below") {
+			pk.MoreBelow = true
+			continue
+		}
+		if strings.HasPrefix(trimmed, "↑") && strings.Contains(strings.ToLower(trimmed), "more above") {
+			pk.MoreAbove = true
+			continue
+		}
+		lowTrim := strings.ToLower(trimmed)
+		if strings.HasPrefix(trimmed, "✱") || strings.Contains(lowTrim, "no quota consumed") ||
+			strings.HasPrefix(lowTrim, "no matching") || strings.HasPrefix(lowTrim, "no models") {
+			break
+		}
+
+		var body string
+		var selected bool
+		if m := dvSelectedOptRe.FindStringSubmatch(raw); m != nil {
+			body = m[1]
+			selected = true
+		} else if m := dvPlainOptRe.FindStringSubmatch(raw); m != nil {
+			body = m[1]
+		} else {
+			// Indented detail lines (e.g. narrow-mode "    Fast Mode Off") sit below the row list.
+			break
+		}
+
+		if !selected {
+			lowBody := strings.ToLower(strings.TrimSpace(body))
+			if dvPickerSections[lowBody] {
+				continue
+			}
+			// In ANSI captures, section headers are rendered entirely grey without effort squares.
+			if useANSI && !strings.ContainsRune(body, '◼') && devinLineAllGrey(rawLines[i], false) {
+				continue
+			}
+		}
+
+		row := parseDevinModelRow(body, selected)
+		if row.Name == "" {
+			continue
+		}
+		if useANSI && row.EffortTotal > 0 {
+			row.EffortFilled = countDevinFilledSquares(rawLines[i])
+		}
+		if selected {
+			selectedCount++
+			pk.Selected = len(pk.Rows)
+		}
+		pk.Rows = append(pk.Rows, row)
+	}
+	if selectedCount != 1 {
+		pk.Selected = -1
+	}
+	return pk
+}
+
+func parseDevinModelRow(body string, selected bool) DevinModelRow {
+	row := DevinModelRow{Selected: selected}
+	if fm := dvPickerFastModeRe.FindStringSubmatch(body); fm != nil {
+		row.FastMode = strings.ToLower(fm[1])
+	}
+	if loc := dvPickerSquaresRe.FindStringIndex(body); loc != nil {
+		before := strings.TrimSpace(body[:loc[0]])
+		if b, hadArrow := strings.CutSuffix(before, "←"); hadArrow {
+			row.HasEffortArrows = true
+			before = strings.TrimSpace(b)
+		}
+		if b, hadBadge := strings.CutSuffix(before, "✱"); hadBadge {
+			before = strings.TrimSpace(b)
+		}
+		row.Name = strings.TrimSpace(before)
+		row.EffortTotal = len([]rune(body[loc[0]:loc[1]]))
+
+		after := strings.TrimSpace(body[loc[1]:])
+		if a, hadArrow := strings.CutPrefix(after, "→"); hadArrow {
+			row.HasEffortArrows = true
+			after = strings.TrimSpace(a)
+		}
+		// Match two-word "No Thinking" before single-word effort labels.
+		if strings.HasPrefix(strings.ToLower(after), "no thinking") {
+			row.Effort = "none"
+		} else if fields := strings.Fields(after); len(fields) > 0 {
+			row.Effort = NormalizeDevinEffort(fields[0])
+		}
+		return row
+	}
+
+	// Row without effort squares (e.g. "Adaptive", "Kimi K2.6").
+	name := body
+	if loc := dvScopeSplitRe.FindStringIndex(name); loc != nil {
+		name = strings.TrimSpace(name[:loc[0]])
+	}
+	if b, hadBadge := strings.CutSuffix(strings.TrimSpace(name), "✱"); hadBadge {
+		name = strings.TrimSpace(b)
+	}
+	row.Name = strings.TrimSpace(name)
+	return row
+}
+
+// countDevinFilledSquares counts bright/accent-coloured '◼' squares in an ANSI
+// picker row (unfilled squares use dim grey 38;2;68;68;68 / SGR 2 / 90).
+func countDevinFilledSquares(rawLine string) int {
+	dim := false
+	filled := 0
+	line := rawLine
+	for len(line) > 0 {
+		if loc := dvSGRRe.FindStringIndex(line); loc != nil && loc[0] == 0 {
+			params := strings.Split(strings.TrimSuffix(strings.TrimPrefix(line[:loc[1]], "\x1b["), "m"), ";")
+			for i := 0; i < len(params); i++ {
+				switch params[i] {
+				case "", "0", "22", "39":
+					dim = false
+				case "2", "90":
+					dim = true
+				case "38":
+					if i+2 < len(params) && params[i+1] == "5" {
+						n, err := strconv.Atoi(params[i+2])
+						dim = err == nil && (n == 8 || (n >= 236 && n <= 244))
+						i += 2
+					} else if i+4 < len(params) && params[i+1] == "2" {
+						r, e1 := strconv.Atoi(params[i+2])
+						g, e2 := strconv.Atoi(params[i+3])
+						b, e3 := strconv.Atoi(params[i+4])
+						dim = e1 == nil && e2 == nil && e3 == nil && r == g && g == b && r <= 100
+						i += 4
+					}
+				case "30", "31", "32", "33", "34", "35", "36", "37", "91", "92", "93", "94", "95", "96", "97":
+					dim = false
+				}
+			}
+			line = line[loc[1]:]
+			continue
+		}
+		var r rune
+		var size int
+		for _, ch := range line {
+			r = ch
+			size = len(string(ch))
+			break
+		}
+		line = line[size:]
+		if r == '◼' && !dim {
+			filled++
+		}
+	}
+	return filled
 }
 
 func isDevinApprovalFooter(line string) bool {

@@ -7,6 +7,7 @@ export function canSwitchModel(opts: {
   codex: boolean
   agy: boolean
   opencode: boolean
+  devin?: boolean
   convoStatus?: string
   agentStatus?: string
   other?: boolean
@@ -14,9 +15,8 @@ export function canSwitchModel(opts: {
   if (!opts.bound || opts.other) return false
   if (opts.agentStatus !== 'idle' && opts.agentStatus !== 'done') return false
   // OpenCode only creates a session record (ses_...) when the first prompt is
-  // submitted; until then POST /api/session/{id}/model has no target session,
-  // so model switching is enabled once the session is ready.
-  if (opts.opencode) return opts.convoStatus === 'ready'
+  // submitted; Devin requires a verified session lock backed by sessions.db.
+  if (opts.opencode || opts.devin) return opts.convoStatus === 'ready'
   return !opts.notClaude || opts.codex || opts.agy
 }
 
@@ -38,6 +38,7 @@ export function canSwitchEffort(opts: {
   notClaude: boolean
   agy: boolean
   opencode: boolean
+  devin?: boolean
   convoStatus?: string
   metaEffort?: string
   agentStatus?: string
@@ -45,7 +46,7 @@ export function canSwitchEffort(opts: {
 }): boolean {
   if (!opts.bound || opts.other) return false
   if (opts.agentStatus !== 'idle' && opts.agentStatus !== 'done') return false
-  if (opts.opencode) return opts.convoStatus === 'ready'
+  if (opts.opencode || opts.devin) return opts.convoStatus === 'ready'
   return (!opts.notClaude && !!opts.metaEffort) || opts.agy
 }
 

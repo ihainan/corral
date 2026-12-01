@@ -198,7 +198,7 @@ func TestDevinQueryTail(t *testing.T) {
 		t.Fatalf("read:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 	m := p.Meta()
-	if p.Title() != "Fix the greeting" || m.Model != "swe-test-low" || m.Mode != "bypass" || m.Context != 1014 || p.Status() != "idle" {
+	if p.Title() != "Fix the greeting" || m.Model != "swe-test-low" || m.Effort != "low" || m.Mode != "bypassPermissions" || m.Context != 1014 || p.Status() != "idle" {
 		t.Errorf("title %q meta %+v status %q", p.Title(), m, p.Status())
 	}
 	// (Nothing since: nothing printed but where it is.)

@@ -40,9 +40,10 @@ type Devin struct {
 	orphans []dvRow
 	// last: the kind of the last row read ("u", "a", "r"), and of an
 	// answer, why it stopped: whether it works on.
-	last, lastFin string
-	known         bool
-	floor         int64 // the first node read: what is before it is read back
+	last, lastFin   string
+	known           bool
+	hasSessionModel bool  // sessions.model seen: authoritative over per-message generation_model
+	floor           int64 // the first node read: what is before it is read back
 }
 
 type dvCall struct {
@@ -191,11 +192,13 @@ func (c *Devin) line(raw []byte) {
 		if t := clip(firstLineOf(strings.TrimSpace(r.Title)), maxTitle); t != "" {
 			c.title, c.named = t, true
 		}
-		if c.meta.Model == "" && r.Model != "" {
+		if r.Model != "" {
 			c.meta.Model = clip(r.Model, maxMeta)
+			c.meta.Effort = DevinEffortOfModel(r.Model)
+			c.hasSessionModel = true
 		}
 		if r.Mode != "" {
-			c.meta.Mode = clip(r.Mode, maxMeta)
+			c.meta.Mode = clip(DevinPermissionMode(r.Mode), maxMeta)
 		}
 		if r.ACU != nil || r.Credits != nil {
 			cost := &Cost{}
@@ -270,8 +273,9 @@ func (c *Devin) user(r dvRow) {
 
 func (c *Devin) answer(r dvRow) {
 	c.mark("a", r.Fin)
-	if r.Model != "" {
+	if !c.hasSessionModel && r.Model != "" {
 		c.meta.Model = clip(r.Model, maxMeta)
+		c.meta.Effort = DevinEffortOfModel(r.Model)
 	}
 	if r.Ctx > 0 {
 		c.meta.Context = r.Ctx
@@ -497,8 +501,10 @@ func (c *Devin) Prepend(other Parser) {
 	if c.title == "" {
 		c.title, c.named = o.title, o.named
 	}
-	if c.meta.Model == "" {
+	if c.meta.Model == "" && o.meta.Model != "" {
 		c.meta.Model = o.meta.Model
+		c.meta.Effort = o.meta.Effort
+		c.hasSessionModel = o.hasSessionModel
 	}
 	if c.meta.Mode == "" {
 		c.meta.Mode = o.meta.Mode
@@ -542,4 +548,51 @@ func (c *Devin) Prepend(other Parser) {
 		e.Rev = c.rev
 	}
 	c.entries = append(append(make([]*Entry, 0, len(take)+len(c.entries)), take...), c.entries...)
+}
+
+// DevinPermissionMode maps Devin CLI's database sessions.agent_mode values
+// (normal, accept-edits, autonomous, bypass, ...) and CLI --permission-mode
+// names (auto, accept-edits, smart, dangerous) to Corral's canonical mode IDs.
+func DevinPermissionMode(raw string) string {
+	s := strings.TrimSpace(raw)
+	switch strings.ToLower(s) {
+	case "":
+		return ""
+	case "normal", "default":
+		return "default"
+	case "accept-edits", "accept_edits", "acceptedits":
+		return "acceptEdits"
+	case "smart", "auto":
+		return "auto"
+	case "autonomous", "dangerous", "bypass", "bypass-permissions", "bypass_permissions", "bypasspermissions":
+		return "bypassPermissions"
+	case "plan":
+		return "plan"
+	default:
+		return s
+	}
+}
+
+// DevinEffortOfModel extracts the normalized reasoning effort encoded in a
+// Devin CLI model slug (e.g. "swe-2-high" -> "high",
+// "gemini-4-argon-low" -> "low", "swe-2-high-lightning" -> "high",
+// "fusion-claude-opus-5-5-medium-sidekick-swe-2-medium" -> "medium",
+// "adaptive" -> "").
+func DevinEffortOfModel(model string) string {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if m == "" {
+		return ""
+	}
+	if i := strings.Index(m, "-sidekick-"); i > 0 {
+		m = m[:i]
+	}
+	for _, tail := range []string{"-lightning", "-priority", "-fast", "-1m"} {
+		m = strings.TrimSuffix(m, tail)
+	}
+	for _, suf := range []string{"-xhigh", "-high", "-medium", "-low", "-max", "-minimal", "-none"} {
+		if strings.HasSuffix(m, suf) {
+			return suf[1:]
+		}
+	}
+	return ""
 }

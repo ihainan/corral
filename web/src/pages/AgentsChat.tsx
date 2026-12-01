@@ -2455,7 +2455,8 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     if (e.code === 'agent_waiting' && agent?.dialog) return t('agents.dialogOpen')
     // (Of these the gateway says only in English: said here.)
     if (e.code === 'refused') return t('convo.err.refused')
-    if (e.code === 'picker') return t(codex ? 'convo.err.codexPicker' : 'convo.err.picker')
+    if (e.code === 'picker') return t(codex ? 'convo.err.codexPicker' : devin ? 'convo.err.devinPicker' : 'convo.err.picker')
+    if (e.code === 'timeout' && devin) return t('convo.err.devinModelTimeout')
     if (e.code === 'default_changed') return t('convo.err.defaultChanged')
     if (e.code === 'default_settling') return t('convo.err.defaultSettling')
     if (e.code === 'default_pending') return t('convo.err.defaultPending')
@@ -2514,6 +2515,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
   const codex = convo.bind?.agent ? convo.bind.agent === 'codex' : !!row && isCodex(row.a.agent)
   const agy = convo.bind?.agent ? convo.bind.agent === 'agy' : !!row && isAgy(row.a.agent)
   const opencode = convo.bind?.agent ? convo.bind.agent === 'opencode' : !!row && isOpenCode(row.a.agent)
+  const devin = convo.bind?.agent ? convo.bind.agent === 'devin' : !!row && isDevin(row.a.agent)
   // (Claude Code's own keys and pickers: not Codex's, OpenCode's, Antigravity's, nor Devin's.)
   const notClaude = convo.bind?.agent ? convo.bind.agent !== 'claude' : !!row && (isCodex(row.a.agent) || isOpenCode(row.a.agent) || isAgy(row.a.agent) || isDevin(row.a.agent))
 
@@ -2581,17 +2583,17 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
   }, [convo.defaultChanged, toast])
   const [modelNow, setModelNow] = useState<{ model: string; bind: string; was?: string } | null>(null)
   if (modelNow && (modelNow.bind !== bindKey || convo.meta?.model !== modelNow.was)) setModelNow(null)
-  const canModel = canSwitchModel({ bound, notClaude, codex, agy, opencode, convoStatus: convo.status, agentStatus: agent?.status, other: !!agent?.other })
+  const canModel = canSwitchModel({ bound, notClaude, codex, agy, opencode, devin, convoStatus: convo.status, agentStatus: agent?.status, other: !!agent?.other })
   const ocPendingModel = isOpenCodeModelPendingSession({ bound, opencode, convoStatus: convo.status, reason: convo.reason, other: !!agent?.other })
-  // How hard it is asked to think, set through Claude Code's /effort (or agy's /effort, or OpenCode's model variant),
-  // for this session only. Offered where Claude's log has said one, or on agy/opencode (including new sessions).
+  // How hard it is asked to think, set through Claude Code's /effort (or agy's /effort, or OpenCode's model variant, or Devin's /model effort),
+  // for this session only. Offered where Claude's log has said one, or on agy/opencode/devin.
   // (effortNow: what a switch took, until the log says it — an answer
   // names the level, and /effort writes no row of its own. Dropped when
   // the conversation changes under it, or the log says another.)
   const [effortNow, setEffortNow] = useState<{ effort: string; bind: string; was?: string } | null>(null)
   const [effortBusy, setEffortBusy] = useState(false)
   if (effortNow && (effortNow.bind !== bindKey || convo.meta?.effort !== effortNow.was)) setEffortNow(null)
-  const canEffort = canSwitchEffort({ bound, notClaude, agy, opencode, convoStatus: convo.status, metaEffort: convo.meta?.effort, agentStatus: agent?.status, other: !!agent?.other })
+  const canEffort = canSwitchEffort({ bound, notClaude, agy, opencode, devin, convoStatus: convo.status, metaEffort: convo.meta?.effort, agentStatus: agent?.status, other: !!agent?.other })
   const pressBody = () => {
     const b = convo.bind!
     return { pane: b.pane, pid: b.pid, start: b.start, session: b.session }
@@ -2646,7 +2648,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
   // same host may use different CODEX_HOME or provider paths while sharing the
   // same via hostname and empty auth, and the gateway already serves Codex
   // lists in one fast path (server cache or models_cache.json).
-  const modelCacheKey = agy ? `agy:${cur.s.host_id}` : opencode ? `oc:${cur.s.host_id}` : bindKey
+  const modelCacheKey = agy ? `agy:${cur.s.host_id}` : opencode ? `oc:${cur.s.host_id}` : devin ? `devin:${cur.s.host_id}` : bindKey
   const openModels = (force = false) => {
     if (!convo.bind || modelBusy) return
     const now = Date.now()
@@ -2654,7 +2656,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     if (force) keptModelCache.delete(modelCacheKey)
     const hit = !force && !codex ? keptModelCache.get(modelCacheKey) : undefined
     if (hit && now - hit.at < MODEL_CACHE_MS) {
-      setModels({ list: hit.list, bind: bindKey, at: hit.at, byLog: hit.byLog || agy || opencode })
+      setModels({ list: hit.list, bind: bindKey, at: hit.at, byLog: hit.byLog || agy || opencode || devin })
       return
     }
     const bind = bindKey
@@ -2669,7 +2671,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
         const at = Date.now()
         if (!codex && r.models?.length) keptModelCache.set(ckey, { list: r.models, at, byLog: !!r.kept })
         setModels((m) => (m?.bind === bind ? { list: r.models, bind, at, byLog: !!r.kept } : m))
-        if (agy && r.effort !== undefined) setEffortNow({ effort: r.effort, bind, was: convo.meta?.effort })
+        if ((agy || devin) && r.effort !== undefined) setEffortNow({ effort: r.effort, bind, was: convo.meta?.effort })
       })
       .catch((e) => {
         // (Said in the menu as well as in the toast: left on "reading" it
@@ -2703,9 +2705,9 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
             if (!codex && next?.length) keptModelCache.set(ckey, { list: next, at: Date.now(), byLog: !!m.byLog })
             return { ...m, list: next }
           })
-          if (agy || opencode || !wasModel || convo.status !== 'ready') {
+          if (agy || opencode || devin || !wasModel || convo.status !== 'ready') {
             setModelNow({ model: r.model || label, bind, was: wasModel })
-            if (agy || opencode || r.effort || effort) {
+            if (agy || opencode || devin || r.effort || effort) {
               setEffortNow({ effort: r.effort ?? effort ?? '', bind, was: wasEffort })
             }
           }
@@ -4741,7 +4743,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
       onSendNow={canPress && (!notClaude || agy) ? () => press('now') : undefined}
       sendNow={said?.what === 'now' && said.bind === bindKey ? said.text : undefined}
       sendNowKey={!isTouch && !notClaude ? sendNowKey : undefined}
-      mode={{ now: modeNow?.bind === bindKey ? modeNow.mode : undefined, busy: modeBusy, onPick: canMode ? pickMode : undefined, codex, agy, opencode }}
+      mode={{ now: modeNow?.bind === bindKey ? modeNow.mode : undefined, busy: modeBusy, onPick: canMode ? pickMode : undefined, codex, agy, opencode, devin }}
       model={
         canModel || modelBusy
           ? { list: models?.bind === bindKey ? models.list : null, now: modelNow?.bind === bindKey ? modelNow.model : undefined, unread: models?.bind === bindKey && !!models.unread, error: models?.bind === bindKey ? models.error : undefined, byLog: models?.bind === bindKey && !!models.byLog, fresh: !!models?.at && Date.now() - models.at < 60000, busy: modelBusy, can: canModel, onOpen: () => openModels(false), onRetry: () => openModels(true), onPick: pickModel, of: bindKey, ...(codex ? { efforts: CODEX_EFFORTS } : {}) }

@@ -351,3 +351,244 @@ func TestDevinBoxDigest(t *testing.T) {
 		t.Error("model picker screen should not report an input box")
 	}
 }
+
+func TestParseDevinModelPickerWideAndNarrow(t *testing.T) {
+	wantNames := []string{
+		"Adaptive",
+		"Fusion",
+		"SWE-2",
+		"SWE-2.1",
+		"Gemini 4 Argon",
+		"SWE-2 Flash",
+		"Claude Fable 5.2",
+		"Claude Opus 5.5",
+	}
+	wantEfforts := []string{"", "medium", "high", "medium", "medium", "medium", "medium", "medium"}
+	wantTotals := []int{0, 5, 3, 5, 3, 3, 5, 5}
+
+	for _, tc := range []struct {
+		file       string
+		hasSessKey bool
+		ansi       bool
+	}{
+		{"10-model-picker.txt", true, false},
+		{"10-model-picker.ansi", true, true},
+		{"10b-model-picker-narrow.txt", false, false},
+		{"10b-model-picker-narrow.ansi", false, true},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			raw := readDevinScreen(t, tc.file)
+			pk := ParseDevinModelPicker(raw)
+			if !pk.Open {
+				t.Fatalf("Open = false, want true")
+			}
+			if pk.Query != "" {
+				t.Errorf("Query = %q, want empty", pk.Query)
+			}
+			if pk.HasSessionKey != tc.hasSessKey {
+				t.Errorf("HasSessionKey = %v, want %v", pk.HasSessionKey, tc.hasSessKey)
+			}
+			if !pk.MoreBelow {
+				t.Errorf("MoreBelow = false, want true")
+			}
+			if len(pk.Rows) != len(wantNames) {
+				t.Fatalf("len(Rows) = %d (%+v), want %d", len(pk.Rows), pk.Rows, len(wantNames))
+			}
+			if pk.Selected != 2 {
+				t.Errorf("Selected = %d, want 2 (SWE-2)", pk.Selected)
+			}
+			for i, r := range pk.Rows {
+				if r.Name != wantNames[i] {
+					t.Errorf("row[%d].Name = %q, want %q", i, r.Name, wantNames[i])
+				}
+				if r.Effort != wantEfforts[i] {
+					t.Errorf("row[%d].Effort = %q, want %q", i, r.Effort, wantEfforts[i])
+				}
+				if r.EffortTotal != wantTotals[i] {
+					t.Errorf("row[%d].EffortTotal = %d, want %d", i, r.EffortTotal, wantTotals[i])
+				}
+				if r.Selected != (i == 2) {
+					t.Errorf("row[%d].Selected = %v, want %v", i, r.Selected, i == 2)
+				}
+			}
+			if !pk.Rows[2].HasEffortArrows {
+				t.Errorf("selected SWE-2 row should report HasEffortArrows = true")
+			}
+			if tc.ansi {
+				if pk.Rows[2].EffortFilled != 2 {
+					t.Errorf("ANSI SWE-2 EffortFilled = %d, want 2", pk.Rows[2].EffortFilled)
+				}
+				if pk.Rows[5].EffortFilled != 1 {
+					t.Errorf("ANSI SWE-2 Flash EffortFilled = %d, want 1", pk.Rows[5].EffortFilled)
+				}
+				if pk.Rows[6].EffortFilled != 2 {
+					t.Errorf("ANSI Claude Fable 5.2 EffortFilled = %d, want 2", pk.Rows[6].EffortFilled)
+				}
+			}
+			// ParseDevinScreen should also classify it as DevinStatePicker with populated Picker.
+			scr := ParseDevinScreen(raw)
+			if scr.State != DevinStatePicker || scr.Picker == nil || !scr.Picker.Open || scr.Picker.Selected != 2 {
+				t.Errorf("ParseDevinScreen = %+v, want DevinStatePicker with Selected=2", scr)
+			}
+		})
+	}
+}
+
+func TestParseDevinModelPickerFilteredAndEdgeCases(t *testing.T) {
+	ruleW := strings.Repeat("─", 80)
+	filteredWide := strings.Join([]string{
+		ruleW,
+		"/ Gemini 4 Argon",
+		ruleW,
+		"❭ Gemini 4 Argon         ✱ ← ◼◼◼    → High",
+		"",
+		"↑↓ select · tab fast mode · ←→ reasoning effort · alt+p pin · ↵ confirm · alt+↵ this session only · esc cancel",
+	}, "\n") + "\n"
+	pk := ParseDevinModelPicker(filteredWide)
+	if !pk.Open || pk.Query != "Gemini 4 Argon" || len(pk.Rows) != 1 || pk.Selected != 0 {
+		t.Fatalf("filteredWide = %+v", pk)
+	}
+	if pk.Rows[0].Name != "Gemini 4 Argon" || pk.Rows[0].Effort != "high" || pk.Rows[0].EffortTotal != 3 || !pk.Rows[0].HasEffortArrows {
+		t.Errorf("filteredWide row[0] = %+v", pk.Rows[0])
+	}
+
+	ruleN := strings.Repeat("─", 44)
+	filteredNarrow := strings.Join([]string{
+		ruleN,
+		"/ SWE-2",
+		ruleN,
+		"  SWE-2                 ◼◼◼      High",
+		"❭ SWE-2.1           ✱ ← ◼◼◼◼◼  → XHigh",
+		"  SWE-2 Flash       ✱   ◼◼◼      Medium",
+		"",
+		"    Fast Mode Off",
+		"",
+		"↑↓ select · ↵ confirm · esc cancel",
+	}, "\n") + "\n"
+	pkn := ParseDevinModelPicker(filteredNarrow)
+	if !pkn.Open || pkn.Query != "SWE-2" || len(pkn.Rows) != 3 || pkn.Selected != 1 {
+		t.Fatalf("filteredNarrow = %+v", pkn)
+	}
+	if pkn.Rows[1].Name != "SWE-2.1" || pkn.Rows[1].Effort != "xhigh" || pkn.Rows[1].EffortTotal != 5 {
+		t.Errorf("filteredNarrow row[1] = %+v", pkn.Rows[1])
+	}
+	if scr := ParseDevinScreen(filteredNarrow); scr.State != DevinStatePicker {
+		t.Errorf("ParseDevinScreen(filteredNarrow).State = %q, want picker", scr.State)
+	}
+
+	// Empty filtered results: still Open=true (so Esc closes it) with Selected=-1.
+	emptyFiltered := strings.Join([]string{
+		ruleN,
+		"/ nonexistent-model",
+		ruleN,
+		"  No matching models",
+		"",
+		"↑↓ select · ↵ confirm · esc cancel",
+	}, "\n") + "\n"
+	pke := ParseDevinModelPicker(emptyFiltered)
+	if !pke.Open || pke.Query != "nonexistent-model" || len(pke.Rows) != 0 || pke.Selected != -1 {
+		t.Fatalf("emptyFiltered = %+v", pke)
+	}
+
+	// Two cursors -> Selected must be -1 (refuse ambiguous cursor).
+	twoCursors := strings.Join([]string{
+		ruleN,
+		"/ SWE-2",
+		ruleN,
+		"❭ SWE-2                 ◼◼◼      High",
+		"❭ SWE-2.1           ✱   ◼◼◼◼◼    Medium",
+		"",
+		"↑↓ select · ↵ confirm · esc cancel",
+	}, "\n") + "\n"
+	if pkt := ParseDevinModelPicker(twoCursors); !pkt.Open || pkt.Selected != -1 {
+		t.Fatalf("twoCursors = %+v, want Open=true Selected=-1", pkt)
+	}
+}
+
+func TestParseDevinModelPickerRejectsNonPickerScreens(t *testing.T) {
+	nonPickers := []string{
+		"01-start.txt", "01-start.ansi",
+		"02-draft.txt", "02-draft.ansi",
+		"03-working.txt", "03-working.ansi",
+		"04-approve-exec.txt", "04-approve-exec.ansi",
+		"04b-approve-exec-narrow.txt", "04b-approve-exec-narrow.ansi",
+		"06-done.txt", "06-done.ansi",
+		"07-approve-edit.txt", "07-approve-edit.ansi",
+		"07b-approve-edit-deny-selected.txt", "07b-approve-edit-deny-selected.ansi",
+		"08-after-deny.txt", "08-after-deny.ansi",
+		"09-slash-model-typed.txt", "09-slash-model-typed.ansi",
+		"11-after-esc-picker.txt", "11-after-esc-picker.ansi",
+		"12-working-long.txt", "12-working-long.ansi",
+		"12b-esc-once.txt", "12b-esc-once.ansi",
+		"13-interrupted.txt", "13-interrupted.ansi",
+	}
+	for _, f := range nonPickers {
+		if pk := ParseDevinModelPicker(readDevinScreen(t, f)); pk.Open {
+			t.Errorf("%s wrongly parsed as open model picker: %+v", f, pk)
+		}
+	}
+}
+
+func TestDevinPermissionModeMapping(t *testing.T) {
+	cases := map[string]string{
+		"":                   "",
+		"normal":             "default",
+		"NORMAL":             "default",
+		"default":            "default",
+		"accept-edits":       "acceptEdits",
+		"accept_edits":       "acceptEdits",
+		"acceptEdits":        "acceptEdits",
+		"smart":              "auto",
+		"auto":               "auto",
+		"autonomous":         "bypassPermissions",
+		"dangerous":          "bypassPermissions",
+		"bypass":             "bypassPermissions",
+		"bypass-permissions": "bypassPermissions",
+		"plan":               "plan",
+		"custom-mode":        "custom-mode",
+	}
+	for in, want := range cases {
+		if got := DevinPermissionMode(in); got != want {
+			t.Errorf("DevinPermissionMode(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestDevinSessionModelAuthorityAndEffort(t *testing.T) {
+	d := NewDevin()
+	d.Feed([]byte(strings.Join([]string{
+		`{"k":"s","tip":2,"title":"Demo","model":"gemini-4-argon-high","mode":"accept-edits"}`,
+		`{"k":"u","n":1,"id":"u1","c":"hi"}`,
+		`{"k":"a","n":2,"id":"a1","c":"hello","model":"swe-2-medium","fin":"stop"}`,
+	}, "\n") + "\n"))
+	m := d.Meta()
+	if m.Model != "gemini-4-argon-high" || m.Effort != "high" || m.Mode != "acceptEdits" {
+		t.Fatalf("after initial feed: meta = %+v, want gemini-4-argon-high / high / acceptEdits", m)
+	}
+	// Subsequent "s" row reflecting a /model switch updates model, effort, and mode immediately.
+	d.Feed([]byte(`{"k":"s","tip":2,"model":"swe-2-medium","mode":"autonomous"}` + "\n"))
+	m = d.Meta()
+	if m.Model != "swe-2-medium" || m.Effort != "medium" || m.Mode != "bypassPermissions" {
+		t.Fatalf("after switch feed: meta = %+v, want swe-2-medium / medium / bypassPermissions", m)
+	}
+	// Switching to a model with no effort clears Effort.
+	d.Feed([]byte(`{"k":"s","tip":2,"model":"adaptive","mode":"normal"}` + "\n"))
+	m = d.Meta()
+	if m.Model != "adaptive" || m.Effort != "" || m.Mode != "default" {
+		t.Fatalf("after adaptive feed: meta = %+v, want adaptive / '' / default", m)
+	}
+	// DevinEffortOfModel handles fast-mode and fusion suffixes.
+	for slug, want := range map[string]string{
+		"swe-2-high":                                         "high",
+		"swe-2-high-lightning":                               "high",
+		"claude-opus-5-5-xhigh-fast":                         "xhigh",
+		"gpt-6-sol-none-priority":                            "none",
+		"muse-wonder-1-0-minimal":                            "minimal",
+		"fusion-claude-opus-5-5-medium-sidekick-swe-2-high":  "medium",
+		"adaptive":                                           "",
+	} {
+		if got := DevinEffortOfModel(slug); got != want {
+			t.Errorf("DevinEffortOfModel(%q) = %q, want %q", slug, got, want)
+		}
+	}
+}

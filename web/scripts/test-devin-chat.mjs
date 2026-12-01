@@ -128,4 +128,29 @@ assert.match(replySrc, /disabled=\{!screen \|\| busy \|\| changed === 'menu'\}/,
 assert.match(termCSS, /\.convo-ask-conflict\s*\{[^}]*flex-wrap:\s*wrap;[^}]*min-width:\s*0;[^}]*max-width:\s*100%;/, 'conflict banner must wrap cleanly without horizontal overflow on 390/820/1180 viewports')
 assert.match(termCSS, /\.convo-dock > \.convo-dock-ask\s*\{[^}]*flex:\s*0 1 auto;/, 'approval card dock must stay above composer without covering it')
 
-console.log('devin chat & approval tests: ok')
+// 7. Devin Phase 2: model & reasoning effort switching, read-only permission mode,
+//    and 4-viewport responsive layout (390px phone bottom sheet; 820px/1180px/desktop popover;
+//    >= 44px touch targets; no horizontal overflow; no hover dependence).
+const convoSrc = readFileSync(fileURLToPath(new URL('../src/terminal/Conversation.tsx', import.meta.url)), 'utf8')
+assert.match(chatSrc, /canSwitchModel\(\{[^}]*\bdevin\b/, 'AgentsChat must pass devin to canSwitchModel')
+assert.match(chatSrc, /canSwitchEffort\(\{[^}]*\bdevin\b/, 'AgentsChat must pass devin to canSwitchEffort')
+assert.doesNotMatch(chatSrc, /const canMode\s*=\s*bound && \(!notClaude \|\| codex \|\| agy \|\| opencode \|\| devin\)/, 'Devin permission mode must stay read-only (not in canMode)')
+assert.match(chatSrc, /devin \? `devin:\$\{cur\.s\.host_id\}`/, 'AgentsChat must cache Devin model list per host')
+assert.match(convoSrc, /\(mode\?\.agy \|\| mode\?\.opencode \|\| mode\?\.devin\) && !modelMoved && effortMoved/, 'Conversation apply() must route Devin effort-only switches to effort.onPick')
+assert.match(convoSrc, /\(mode\?\.agy \|\| mode\?\.opencode \|\| mode\?\.devin\) && toModel/, 'Conversation apply() must route Devin model+effort switches to model.onPick')
+assert.match(i18nSrc, /'convo\.err\.devinPicker':/, 'zh/en i18n must include Devin picker error text')
+assert.match(i18nSrc, /'convo\.err\.devinModelTimeout':/, 'zh/en i18n must include Devin timeout error text')
+assert.match(i18nSrc, /'convo\.effort\.none':/, 'i18n must include none effort label')
+assert.match(i18nSrc, /'convo\.effort\.minimal':/, 'i18n must include minimal effort label')
+
+// Mobile 390px uses bottom sheet (<= 640px); tablet 820/1180 and desktop use popover (> 640px).
+assert.match(convoSrc, /setSheet\(matchMedia\('\(max-width: 640px\)'\)\.matches\)/, 'phone 390px must open bottom sheet while 820/1180/desktop open popover')
+assert.match(termCSS, /\.convo-runs-pop\.is-portal:not\(\.is-sheet\)\s*\{[^}]*width:\s*320px;\s*max-width:\s*calc\(100vw - 24px\);/, 'popover on tablet/desktop must stay bounded within viewport')
+assert.match(termCSS, /\.convo-runs-pop\.is-sheet\s*\{[^}]*width:\s*100%;\s*max-width:\s*100vw;\s*box-sizing:\s*border-box;[^}]*overflow-x:\s*hidden;/, 'mobile bottom sheet must never horizontally overflow 390px viewport')
+assert.match(termCSS, /\.convo-models-label\s*\{[^}]*min-width:\s*0;\s*overflow-wrap:\s*anywhere;/, 'model labels must wrap cleanly without horizontal overflow')
+assert.match(termCSS, /\.convo-models-desc\s*\{[^}]*min-width:\s*0;\s*overflow-wrap:\s*anywhere;/, 'model descriptions must wrap cleanly without horizontal overflow')
+assert.match(termCSS, /\.convo-effort-track\s*\{[^}]*height:\s*44px;/, 'effort slider track must have >= 44px touch height')
+assert.match(termCSS, /\.convo-runs-pop\.is-sheet \.convo-models-item,[\s\S]{0,160}min-height:\s*44px;/, 'bottom sheet model options and actions must be >= 44px tall')
+assert.match(termCSS, /@media \(pointer: coarse\)\s*\{\s*\.convo-models-item,[\s\S]{0,160}min-height:\s*44px;/, 'touch devices (tablet/phone) must enforce >= 44px model picker tap targets')
+
+console.log('devin chat, approval & model tests: ok')

@@ -1279,6 +1279,12 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 				if err := r.ps.herdr.SendText(r.ctx, r.actionCap, r.p.Socket, r.p.Pane, "\x1b[Z"); err != nil {
 					return proto.PaneSendResult{Exit: 6}
 				}
+			} else if k == "alt+enter" {
+				if err := r.ps.herdr.SendKeys(r.ctx, r.actionCap, r.p.Socket, r.p.Pane, []string{"alt+enter"}); err != nil {
+					if err2 := r.ps.herdr.SendText(r.ctx, r.actionCap, r.p.Socket, r.p.Pane, "\x1b\r"); err2 != nil {
+						return proto.PaneSendResult{Exit: 6}
+					}
+				}
 			} else {
 				if err := r.ps.herdr.SendKeys(r.ctx, r.actionCap, r.p.Socket, r.p.Pane, []string{k}); err != nil {
 					return proto.PaneSendResult{Exit: 6}

@@ -4940,6 +4940,7 @@ if [ "$mode" = tmux ]; then
   screen
 else
   e=$(printf '\033')
+  cr=$(printf '\r')
   if [ "$len" = keys ]; then
     front || exit 3
     [ $# -gt 0 ] && typing=1
@@ -4952,6 +4953,9 @@ else
         sleep 0.3
       elif [ "$k" = shift+tab ]; then
         HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "$e[Z" >/dev/null 2>&1 9>&- || exit 6
+        dv_moved=1
+      elif [ "$k" = alt+enter ]; then
+        HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" alt+enter >/dev/null 2>&1 9>&- || HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "${e}${cr}" >/dev/null 2>&1 9>&- || exit 6
         dv_moved=1
       else
         if [ "$dv" = reply ] && { [ "$k" = enter ] || [ "$k" = Enter ]; }; then dv_check_enter; fi
@@ -5343,7 +5347,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	if what == "model" && (b.Model == "" || len(b.Model) > 128 || strings.ContainsFunc(b.Model, func(r rune) bool { return r < 0x20 || r == 0x7f })) {
 		textOK = false
 	}
-	if what == "effort" && effortLevel(b.Effort) < 0 && b.Effort != "default" {
+	if what == "effort" && effortLevel(b.Effort) < 0 && b.Effort != "default" && b.Effort != "none" && b.Effort != "minimal" {
 		textOK = false
 	}
 	// (A Codex's effort, with its model: a label its picker shows, compared, never typed.)
@@ -5764,14 +5768,20 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	ocMode := front.agent == "opencode" && what == "mode" && ocModes[b.Mode]
 	ocModel := front.agent == "opencode" && (what == "models" || what == "model" || what == "effort")
 	devinAnswer := front.agent == "devin" && (what == "screen" || what == "reply")
+	devinModel := front.agent == "devin" && (what == "models" || what == "model" || what == "effort")
 	devinLook := front.agent == "devin" && (what == "sent_missing" || what == "sent_enter")
 	ocLive := (front.agent == "opencode" || front.agent == "codex" || front.agent == "agy" || front.agent == "devin") && (what == "panel_screen" || (what == "panel" && b.Live)) // (and Codex's / Agy's / Devin's: terminal as it is, a key only on the screen shown)
-	if (front.agent == "codex" || front.agent == "opencode" || front.agent == "agy" || front.agent == "devin") && what != "send" && what != "interrupt" && !codexAnswer && !codexCommand && !codexModel && !codexLook && !ocLive && !ocMode && !ocModel && !agyAnswer && !agyCommand && !agyMode && !agyModel && !agyLook && !devinAnswer && !devinLook {
+	if (front.agent == "codex" || front.agent == "opencode" || front.agent == "agy" || front.agent == "devin") && what != "send" && what != "interrupt" && !codexAnswer && !codexCommand && !codexModel && !codexLook && !ocLive && !ocMode && !ocModel && !agyAnswer && !agyCommand && !agyMode && !agyModel && !agyLook && !devinAnswer && !devinModel && !devinLook {
 		reason = "unsupported"
 		writeError(w, http.StatusConflict, "unsupported", "not for this agent")
 		return
 	}
 	if what == "effort" && b.Effort == "default" && front.agent != "opencode" {
+		reason = "bad_request"
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid effort level")
+		return
+	}
+	if what == "effort" && (b.Effort == "none" || b.Effort == "minimal") && front.agent != "opencode" && front.agent != "devin" {
 		reason = "bad_request"
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid effort level")
 		return
@@ -5818,6 +5828,14 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			}
 			return
 		}
+		if front.agent == "devin" {
+			if what == "models" {
+				s.convoDevinModels(w, ctx, sess, b.Pane, socket, b.PID, b.Start, b.Session, front.log, &outcome, &reason, release)
+			} else {
+				s.convoDevinModel(w, ctx, sess, b.Pane, socket, b.PID, b.Start, b.Session, front.log, b.Model, b.Effort, &outcome, &reason, release)
+			}
+			return
+		}
 		if front.agent == "codex" {
 			noteCodexModelFront(modelFrontKey(sess.ID, b.Pane, b.PID, b.Start, b.Session), codexModelFront{hostID: sess.HostID, via: front.ep, auth: front.auth, at: time.Now()})
 		} else {
@@ -5836,6 +5854,10 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		}
 		if front.agent == "agy" {
 			s.convoAgyEffort(w, ctx, sess, b.Pane, socket, b.PID, b.Start, b.Session, b.Effort, &outcome, &reason, release)
+			return
+		}
+		if front.agent == "devin" {
+			s.convoDevinEffort(w, ctx, sess, b.Pane, socket, b.PID, b.Start, b.Session, front.log, b.Effort, &outcome, &reason, release)
 			return
 		}
 		s.convoEffort(w, ctx, sess, b.Pane, socket, b.PID, b.Start, b.Session, b.Effort, &outcome, &reason, release)

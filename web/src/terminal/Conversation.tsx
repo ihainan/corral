@@ -3318,14 +3318,18 @@ function QueuedNote({ q }: { q: ConvoQueued }) {
 // A model's id as people call it: claude-opus-5-5 is Opus 5.5;
 // agy's ids carry their effort suffix (gemini-4-neon-high -> Gemini 4 Neon).
 export function modelName(id: string): string {
-  const base = id.replace(/-(?:low|medium|high|xhigh|max)$/i, '')
+  const base = id.replace(/-(?:lightning|priority|fast|1m)$/i, '').replace(/-(?:none|minimal|low|medium|high|xhigh|max)$/i, '')
   const m = /^claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?(?:\[.*\])?$/.exec(base)
   if (m) return m[1][0].toUpperCase() + m[1].slice(1) + ' ' + m[2] + (m[3] ? '.' + m[3] : '')
   if (id === 'gemini-pro-orchestrator-neon') return 'Orchestrator (Neon)'
   if (id === 'gemini-pro-orchestrator-g1-pro') return 'Orchestrator (Argon)'
   if (/^gpt-oss-(\d+b)$/i.test(base)) return 'GPT-OSS ' + base.slice(8).toUpperCase()
-  const gm = /^gemini-(\d+(?:\.\d+)?)-([a-z]+)$/i.exec(base)
-  if (gm) return 'Gemini ' + gm[1] + ' ' + gm[2][0].toUpperCase() + gm[2].slice(1)
+  const gm = /^gemini-(\d+(?:[.-]\d+)?)-([a-z]+)$/i.exec(base)
+  if (gm) return 'Gemini ' + gm[1].replace('-', '.') + ' ' + gm[2][0].toUpperCase() + gm[2].slice(1)
+  if (/^adaptive$/i.test(base)) return 'Adaptive'
+  if (/^fusion(?:-|$)/i.test(id)) return 'Fusion'
+  const sm = /^swe-(\d+(?:-\d+)?)(?:-([a-z]+))?$/i.exec(base)
+  if (sm) return 'SWE-' + sm[1].replace('-', '.') + (sm[2] ? ' ' + sm[2][0].toUpperCase() + sm[2].slice(1) : '')
   return id
 }
 
@@ -3375,7 +3379,7 @@ function goalSaid(g: string): string {
 // (Shift+Tab until it is there, on the host): now, what the last switch went
 // to (the log says it only with the next message); busy, one on its way.
 // (codex: a Codex's — its collaboration mode, plan or default, what is switched; its approval policy shown otherwise.)
-export type ModeSwitch = { now?: string; busy: boolean; onPick?: (mode: string) => void; codex?: boolean; agy?: boolean; opencode?: boolean }
+export type ModeSwitch = { now?: string; busy: boolean; onPick?: (mode: string) => void; codex?: boolean; agy?: boolean; opencode?: boolean; devin?: boolean }
 // (A Codex's collaboration modes, in Shift+Tab's order.)
 const CODEX_MODES = ['default', 'plan'] as const
 // (Antigravity CLI's execution modes, in Shift+Tab's order.)
@@ -3435,13 +3439,19 @@ export function rowByLog(list: ModelOpt[], model: string | undefined): string | 
   const hits = list.filter((o) => named(o)[0].toLowerCase() === said)
   if (hits.length === 1) return hits[0].label
   const low = model.toLowerCase()
-  const bySlug = list.filter((o) => !!o.slug && o.slug.toLowerCase() === low)
+  const base = low.replace(/-(?:lightning|priority|fast|1m)$/i, '').replace(/-(?:none|minimal|low|medium|high|xhigh|max)$/i, '')
+  const bySlug = list.filter((o) => !!o.slug && (o.slug.toLowerCase() === low || o.slug.toLowerCase() === base))
   if (bySlug.length === 1) return bySlug[0].label
   const bySuffix = list.filter((o) => {
     const l = o.label.toLowerCase()
     return l === low || l.endsWith('/' + low)
   })
   if (bySuffix.length === 1) return bySuffix[0].label
+  const byDescExact = list.filter((o) => {
+    const d = (o.desc ?? '').toLowerCase()
+    return !!d && (d === low || d === base || (d === 'fusion' && low.startsWith('fusion-')))
+  })
+  if (byDescExact.length === 1) return byDescExact[0].label
   const byDesc = list.filter((o) => {
     const d = (o.desc ?? '').toLowerCase()
     return !!d && (d === low || low.startsWith(d + '-'))
@@ -3457,7 +3467,16 @@ export function named(o: ModelOpt): [string, string] {
   const word = o.label.split(/\s+/)[0]
   return head && !head.includes('\n') && word && head.toLowerCase().startsWith(word.toLowerCase()) ? [head, desc.slice(at + separator![0].length)] : [o.label, desc]
 }
-const effortName = (e: string) => (e === 'default' ? t('convo.effort.default') : (EFFORTS as readonly string[]).includes(e) ? t(`convo.effort.${e}` as I18nKey) : e)
+const effortName = (e: string) =>
+  e === 'default'
+    ? t('convo.effort.default')
+    : e === 'none'
+      ? t('convo.effort.none')
+      : e === 'minimal'
+        ? t('convo.effort.minimal')
+        : (EFFORTS as readonly string[]).includes(e)
+          ? t(`convo.effort.${e}` as I18nKey)
+          : e
 
 // What the session runs with, under the composer: its permission mode on
 // the left (a tap: a menu of them); its branch, model and how
@@ -3809,8 +3828,8 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
     modelBtn.current?.focus()
     setGoing(toSaid)
     if (model.efforts) model.onPick(toModel!, stage.effort)
-    else if ((mode?.agy || mode?.opencode) && !modelMoved && effortMoved && toEffort) effort?.onPick(toEffort)
-    else if ((mode?.agy || mode?.opencode) && toModel) model.onPick(toModel, toEffort)
+    else if ((mode?.agy || mode?.opencode || mode?.devin) && !modelMoved && effortMoved && toEffort) effort?.onPick(toEffort)
+    else if ((mode?.agy || mode?.opencode || mode?.devin) && toModel) model.onPick(toModel, toEffort)
     else if (effortMoved && toModel) model.onPick(toModel, stage.effort)
     else if (effortMoved) effort?.onPick(stage.effort!)
     else model.onPick(toModel!)
@@ -3898,6 +3917,10 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
     hasModelSwitch: !!(model && !model.lockedNote),
     hasLockedNote: !!model?.lockedNote,
   })
+  const chipModelLabel = (raw: string) => {
+    const cleaned = modelShowsEffort && shownEffort ? raw.replace(new RegExp(`-${shownEffort}$`, 'i'), '') : raw
+    return shortModelName(cleaned)
+  }
   const modelChips = (
     <>
       {chipView.visible &&
@@ -3931,7 +3954,7 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
               <span className="convo-runs-model-name">{t('convo.defaultModel')}</span>
             ) : (
               <span className="convo-runs-model-label">
-                <span className="convo-runs-model-name">{shortModelName(chipView.model!)}</span>
+                <span className="convo-runs-model-name">{chipModelLabel(chipView.model!)}</span>
                 {modelShowsEffort && <span className="convo-runs-model-effort">{effortName(shownEffort!)}</span>}
               </span>
             )}
@@ -3944,7 +3967,7 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
           >
             <ModelGlyph model={chipView.model!} size={13} />
             <span className="convo-runs-model-label">
-              <span className="convo-runs-model-name">{shortModelName(chipView.model!)}</span>
+              <span className="convo-runs-model-name">{chipModelLabel(chipView.model!)}</span>
               {modelShowsEffort && <span className="convo-runs-model-effort">{effortName(shownEffort!)}</span>}
             </span>
           </span>

@@ -14,24 +14,25 @@ const { canSwitchModel, canSwitchEffort, isOpenCodeModelPendingSession, shouldSh
 
 // 1. New/unmessaged sessions (bound, idle/done, no meta.model yet):
 // - Claude Code, Codex, Antigravity can switch models before the first message.
-// - OpenCode creates its session record only on the first message, so switching
-//   requires convoStatus === 'ready'; before that it shows the locked default chip.
-// - Devin is read-only in chat mode.
+// - OpenCode creates its session record only on the first message, and Devin
+//   requires a verified session lock backed by sessions.db, so switching
+//   requires convoStatus === 'ready'.
 for (const tc of [
-  { name: 'opencode-no_log', notClaude: true, codex: false, agy: false, opencode: true, convoStatus: 'none', want: false },
-  { name: 'opencode-ready', notClaude: true, codex: false, agy: false, opencode: true, convoStatus: 'ready', want: true },
-  { name: 'claude-no_log', notClaude: false, codex: false, agy: false, opencode: false, convoStatus: 'none', want: true },
-  { name: 'codex-no_log', notClaude: true, codex: true, agy: false, opencode: false, convoStatus: 'none', want: true },
-  { name: 'agy-no_log', notClaude: true, codex: false, agy: true, opencode: false, convoStatus: 'none', want: true },
-  { name: 'devin', notClaude: true, codex: false, agy: false, opencode: false, convoStatus: 'none', want: false },
+  { name: 'opencode-no_log', notClaude: true, codex: false, agy: false, opencode: true, devin: false, convoStatus: 'none', want: false },
+  { name: 'opencode-ready', notClaude: true, codex: false, agy: false, opencode: true, devin: false, convoStatus: 'ready', want: true },
+  { name: 'claude-no_log', notClaude: false, codex: false, agy: false, opencode: false, devin: false, convoStatus: 'none', want: true },
+  { name: 'codex-no_log', notClaude: true, codex: true, agy: false, opencode: false, devin: false, convoStatus: 'none', want: true },
+  { name: 'agy-no_log', notClaude: true, codex: false, agy: true, opencode: false, devin: false, convoStatus: 'none', want: true },
+  { name: 'devin-no_log', notClaude: true, codex: false, agy: false, opencode: false, devin: true, convoStatus: 'none', want: false },
+  { name: 'devin-ready', notClaude: true, codex: false, agy: false, opencode: false, devin: true, convoStatus: 'ready', want: true },
 ]) {
   assert.equal(
-    canSwitchModel({ bound: true, notClaude: tc.notClaude, codex: tc.codex, agy: tc.agy, opencode: tc.opencode, convoStatus: tc.convoStatus, agentStatus: 'idle', other: false }),
+    canSwitchModel({ bound: true, notClaude: tc.notClaude, codex: tc.codex, agy: tc.agy, opencode: tc.opencode, devin: tc.devin, convoStatus: tc.convoStatus, agentStatus: 'idle', other: false }),
     tc.want,
     `${tc.name} idle`,
   )
   assert.equal(
-    canSwitchModel({ bound: true, notClaude: tc.notClaude, codex: tc.codex, agy: tc.agy, opencode: tc.opencode, convoStatus: tc.convoStatus, agentStatus: 'done', other: false }),
+    canSwitchModel({ bound: true, notClaude: tc.notClaude, codex: tc.codex, agy: tc.agy, opencode: tc.opencode, devin: tc.devin, convoStatus: tc.convoStatus, agentStatus: 'done', other: false }),
     tc.want,
     `${tc.name} done`,
   )
@@ -49,9 +50,12 @@ assert.equal(canSwitchModel({ bound: true, notClaude: true, codex: false, agy: f
 assert.equal(canSwitchModel({ bound: false, notClaude: true, codex: false, agy: false, opencode: true, convoStatus: 'ready', agentStatus: 'idle' }), false)
 assert.equal(canSwitchModel({ bound: true, notClaude: true, codex: false, agy: false, opencode: true, convoStatus: 'ready', agentStatus: 'idle', other: true }), false)
 
-// 3. Effort switching: OpenCode requires ready session; Antigravity works on fresh sessions too.
+// 3. Effort switching: OpenCode & Devin require ready session; Antigravity works on fresh sessions too.
 assert.equal(canSwitchEffort({ bound: true, notClaude: true, agy: false, opencode: true, convoStatus: 'none', agentStatus: 'idle' }), false)
 assert.equal(canSwitchEffort({ bound: true, notClaude: true, agy: false, opencode: true, convoStatus: 'ready', agentStatus: 'idle' }), true)
+assert.equal(canSwitchEffort({ bound: true, notClaude: true, agy: false, opencode: false, devin: true, convoStatus: 'none', agentStatus: 'idle' }), false)
+assert.equal(canSwitchEffort({ bound: true, notClaude: true, agy: false, opencode: false, devin: true, convoStatus: 'ready', agentStatus: 'idle' }), true)
+assert.equal(canSwitchEffort({ bound: true, notClaude: true, agy: false, opencode: false, devin: true, convoStatus: 'ready', agentStatus: 'working' }), false)
 assert.equal(canSwitchEffort({ bound: true, notClaude: true, agy: true, opencode: false, convoStatus: 'none', agentStatus: 'idle' }), true)
 assert.equal(canSwitchEffort({ bound: true, notClaude: false, agy: false, opencode: false, metaEffort: undefined, agentStatus: 'idle' }), false)
 assert.equal(canSwitchEffort({ bound: true, notClaude: false, agy: false, opencode: false, metaEffort: 'high', agentStatus: 'idle' }), true)

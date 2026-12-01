@@ -1165,13 +1165,13 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 .convo-runs-model { display: inline-flex; align-items: center; gap: 3px; }
 .convo-runs-model > .convo-model-ic { opacity: 1; margin-right: 1px; }
 .convo-models-item {
-  display: grid; grid-template-columns: 1fr auto; align-items: center; column-gap: 8px; width: 100%; padding: 6px 8px;
+  display: grid; grid-template-columns: 1fr auto; align-items: center; column-gap: 8px; width: 100%; min-width: 0; padding: 6px 8px;
   border: 0; border-radius: var(--r-sm); background: none; color: var(--term-fg); font: inherit; text-align: left; cursor: pointer;
 }
 .convo-models-item:hover, .convo-models-item:focus-visible { background: var(--term-hover); outline: none; }
 .convo-models-item[aria-checked='true'] { color: var(--term-accent-text); }
-.convo-models-label { grid-column: 1; font-weight: 500; }
-.convo-models-desc { grid-column: 1; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-3); }
+.convo-models-label { grid-column: 1; min-width: 0; overflow-wrap: anywhere; font-weight: 500; }
+.convo-models-desc { grid-column: 1; min-width: 0; overflow-wrap: anywhere; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-3); }
 .convo-models-item svg { grid-column: 2; grid-row: 1 / span 2; }
 .convo-models .convo-runs-note { margin: 4px 8px 2px; }
 .convo-models .convo-models-default-note { margin: 2px 8px 6px; padding-bottom: 6px; border-bottom: 1px solid var(--term-line); }
@@ -1197,12 +1197,12 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 .convo-models-level { margin-left: 6px; color: var(--term-accent-text); font-weight: 600; }
 .convo-runs-model-effort { flex: none; white-space: nowrap; margin-left: 0.35em; color: var(--term-accent-text); font-weight: 600; }
 /* (The level as a slider under the models, its stops named under it; the chosen part of the rail in the accent, no gradient.) */
-.convo-effort { margin: 6px 8px 2px; padding: 10px 12px 6px; border-radius: var(--r); background: color-mix(in srgb, var(--term-accent-text) 7%, transparent); }
+.convo-effort { margin: 6px 8px 2px; padding: 10px 12px 6px; border-radius: var(--r); background: color-mix(in srgb, var(--term-accent-text) 7%, transparent); overflow: hidden; }
 .convo-effort-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 500; color: var(--term-fg); }
 .convo-effort-said { display: inline-flex; align-items: baseline; gap: 8px; }
 .convo-effort-was { color: var(--term-fg-3); font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 400; }
 .convo-effort-value { color: var(--term-accent-text); font-weight: 600; }
-.convo-effort-track { position: relative; height: 38px; margin: 6px 10px 0; cursor: pointer; touch-action: none; outline: none; }
+.convo-effort-track { position: relative; height: 44px; margin: 6px 16px 0; cursor: pointer; touch-action: none; outline: none; }
 .convo-effort-track:focus-visible .convo-effort-thumb { box-shadow: 0 0 0 2px var(--term-bg), 0 0 0 4px var(--term-accent-text); }
 .convo-effort-rail, .convo-effort-fill { position: absolute; left: 0; top: 8px; height: 4px; border-radius: 999px; }
 .convo-effort-rail { right: 0; background: var(--term-line); }
@@ -1235,11 +1235,11 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 .convo-models-err .convo-runs-note { margin: 0; }
 .convo-models-retry { flex: none; }
 .convo-runs-pop {
-  position: absolute; right: 0; bottom: calc(100% + 6px); z-index: 3; width: min(320px, 100%); padding: 12px 14px;
+  position: absolute; right: 0; bottom: calc(100% + 6px); z-index: 3; width: min(320px, 100%); box-sizing: border-box; padding: 12px 14px;
   border: 1px solid var(--term-line-strong, var(--term-line)); border-radius: var(--r-lg); background: var(--term-pop, var(--term-bg)); color: var(--term-fg);
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22); font-size: var(--fs-sub); line-height: var(--lh-sub);
   /* (Long, as with a session's usage by many models: it scrolls, never past the top of the view.) */
-  max-height: min(70vh, calc(100dvh - 140px)); overflow-y: auto; overscroll-behavior: contain;
+  max-height: min(70vh, calc(100dvh - 140px)); overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain;
   /* (Its own wrapping and weight, whatever it is put in: from the status bar, which keeps to one line,
      the modes' descriptions ran out of it uncut — 11-23.) */
   white-space: normal; font-weight: 400; text-align: start;
@@ -3599,8 +3599,19 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-runs-back { position: fixed; inset: 0; z-index: 20; background: rgba(0, 0, 0, 0.28); cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent; outline: none; }
 .term-root.dark .convo-runs-back { background: rgba(0, 0, 0, 0.55); }
 .convo-runs-pop.is-sheet {
-  position: fixed; left: 0; right: 0; bottom: 0; z-index: 21; width: 100%; border-radius: var(--r-xl) var(--r-xl) 0 0; border-bottom: 0;
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 21; width: 100%; max-width: 100vw; box-sizing: border-box;
+  border-radius: var(--r-xl) var(--r-xl) 0 0; border-bottom: 0; overflow-x: hidden;
   padding: 14px 16px max(16px, env(safe-area-inset-bottom, 0px)); font-size: var(--fs-ui); line-height: var(--lh-ui);
+}
+.convo-runs-pop.is-sheet .convo-models-item,
+.convo-runs-pop.is-sheet .convo-models-effort,
+.convo-runs-pop.is-sheet .convo-models-usage,
+.convo-runs-pop.is-sheet .convo-models-apply { min-height: 44px; }
+@media (pointer: coarse) {
+  .convo-models-item,
+  .convo-models-effort,
+  .convo-models-usage,
+  .convo-models-apply { min-height: 44px; }
 }
 html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
 /* The switcher over a dark page: the page behind dimmed as much as over a light one */
