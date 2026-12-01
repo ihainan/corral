@@ -77,6 +77,8 @@ export function langOf(path: string): string | undefined {
 
 type Read = { text: string; size: number; cut: boolean }
 
+export const HTML_ERR_MSG = 'corral-html-preview-error'
+
 export function readError(e: unknown): string {
   switch (e instanceof ApiError ? e.code : '') {
     case 'not_text':
@@ -91,6 +93,17 @@ export function readError(e: unknown): string {
       return t('preview.ended')
   }
   return errorText(e)
+}
+
+export function htmlPreviewError(status: number, code: string): string {
+  switch (code) {
+    case 'too_large':
+      return t('preview.htmlTooLarge')
+    case 'not_html':
+      return t('preview.notHtml')
+    default:
+      return readError(new ApiError(status, code, ''))
+  }
 }
 
 const MD_DRAWN_MAX = 300_000
@@ -136,10 +149,16 @@ export function TextPreview({ sid, path, tail = false, lines: at0, onClose, onRe
   const defaultSource = at !== undefined || isHtml || isSvg
   const [mode, setMode] = useState<{ key: string; source: boolean }>(() => ({ key: modeKey, source: defaultSource }))
   const source = mode.key === modeKey ? mode.source : defaultSource
-  const setSource = (next: boolean) => setMode({ key: modeKey, source: next })
-  const svgErrKey = [sid, path, again, source ? '1' : '0'].join('\0')
-  const [svgFailed, setSvgFailed] = useState('')
-  const svgErr = svgFailed === svgErrKey
+  const [htmlTry, setHtmlTry] = useState(0)
+  const htmlErrKey = [sid, path, again, htmlTry].join('\0')
+  const [htmlFailed, setHtmlFailed] = useState<{ key: string; text: string } | null>(null)
+  const htmlErr = htmlFailed?.key === htmlErrKey ? htmlFailed.text : ''
+  const setSource = (next: boolean) => {
+    setMode({ key: modeKey, source: next })
+    setHtmlFailed(null)
+  }
+  const [svgFailedBlob, setSvgFailedBlob] = useState<Blob | null>(null)
+  const htmlFrame = useRef<HTMLIFrameElement>(null)
   const readOf = useRef('')
   useEffect(() => {
     const ctl = new AbortController()
@@ -166,15 +185,32 @@ export function TextPreview({ sid, path, tail = false, lines: at0, onClose, onRe
   const md = lang === 'markdown' && (!read || read.text.length <= MD_DRAWN_MAX)
   const canToggle = md || isHtml || isSvg
   const htmlPreview = isHtml && !source && !!read && read.text !== '' && read.size <= HTML_PREVIEW_MAX
+  const htmlFrameActive = htmlPreview && !htmlErr
   const htmlTooLarge = isHtml && !source && !!read && read.size > HTML_PREVIEW_MAX
   const svgPreview = isSvg && !source && !!read && read.text !== '' && !read.cut
   const svgTooLarge = isSvg && !source && !!read && read.cut
-  const htmlExternalRefs = useMemo(() => (htmlPreview && read ? htmlHasExternalRefs(read.text) : false), [htmlPreview, read])
+  const htmlExternalRefs = useMemo(() => (htmlFrameActive && read ? htmlHasExternalRefs(read.text) : false), [htmlFrameActive, read])
   const svgBlob = useMemo(
     () => (svgPreview && read ? new Blob([read.text], { type: 'image/svg+xml;charset=utf-8' }) : null),
     [svgPreview, read],
   )
-  const svgUrl = useObjectURL(svgBlob)
+  // (Tied to the Blob created for this read: when the file is re-read with new
+  // content or toggled back into preview, a new Blob clears the stale error.)
+  const svgErr = !!svgBlob && svgFailedBlob === svgBlob
+  const svgUrl = useObjectURL(svgErr ? null : svgBlob)
+  useEffect(() => {
+    if (!htmlFrameActive) return
+    const onMsg = (e: MessageEvent) => {
+      const win = htmlFrame.current?.contentWindow
+      if (!win || e.source !== win) return
+      const d = e.data
+      if (!d || typeof d !== 'object' || d.type !== HTML_ERR_MSG || typeof d.code !== 'string') return
+      const status = typeof d.status === 'number' ? d.status : 0
+      setHtmlFailed({ key: htmlErrKey, text: htmlPreviewError(status, d.code) })
+    }
+    window.addEventListener('message', onMsg)
+    return () => window.removeEventListener('message', onMsg)
+  }, [htmlFrameActive, htmlErrKey])
   // (Its lines' numbers, beside them: as many as it has.)
   const lines = useMemo(() => (read ? read.text.split('\n').length - (read.text.endsWith('\n') ? 1 : 0) : 0), [read])
   // The lines asked for that it has (a file changed since, or cut at a
@@ -204,7 +240,7 @@ export function TextPreview({ sid, path, tail = false, lines: at0, onClose, onRe
     if (docked) box.current?.closest<HTMLElement>('.text-preview-docked')?.focus()
   }, [docked, asked])
   return (
-    <Frame title={name} onClose={onClose} wide hideTitle className={'dlg text-preview-dialog' + (docked ? ' is-docked' : '') + (htmlPreview ? ' is-html-preview' : '')}>
+    <Frame title={name} onClose={onClose} wide hideTitle className={'dlg text-preview-dialog' + (docked ? ' is-docked' : '') + (htmlFrameActive ? ' is-html-preview' : '')}>
       <DialogHead
         icon={<FileTypeIcon name={name} />}
         title={name}
@@ -241,7 +277,7 @@ export function TextPreview({ sid, path, tail = false, lines: at0, onClose, onRe
         }
         onClose={onClose}
       />
-      <div className={'text-preview term-vars ' + (isDark() ? 'dark' : 'light') + (htmlPreview ? ' is-html-preview' : '')} ref={box}>
+      <div className={'text-preview term-vars ' + (isDark() ? 'dark' : 'light') + (htmlFrameActive ? ' is-html-preview' : '')} ref={box}>
         {/* (Its end shown: what is left out is above.) */}
         {tail && read?.cut && <p className="text-preview-cut">{t('preview.cutTail', { all: formatSize(read.size) })}</p>}
         {error ? (
@@ -266,11 +302,21 @@ export function TextPreview({ sid, path, tail = false, lines: at0, onClose, onRe
               <button type="button" className="btn" onClick={() => download(sid, path)}><Download size={15} /> {t('convo.path.download')}</button>
             </span>
           </div>
+        ) : htmlPreview && htmlErr ? (
+          <div className="picture-note" role="alert">
+            <p>{htmlErr}</p>
+            <span className="picture-acts">
+              <button type="button" className="btn" onClick={() => setHtmlTry((n) => n + 1)}>{t('common.retry')}</button>
+              <button type="button" className="btn" onClick={() => setSource(true)}><FileCode2 size={15} /> {t('preview.source')}</button>
+              <button type="button" className="btn" onClick={() => download(sid, path)}><Download size={15} /> {t('convo.path.download')}</button>
+            </span>
+          </div>
         ) : htmlPreview ? (
           <>
             {htmlExternalRefs && <p className="text-preview-html-note">{t('preview.htmlRefs')}</p>}
             <iframe
-              key={`${sid}\0${path}\0${again}`}
+              ref={htmlFrame}
+              key={`${sid}\0${path}\0${again}\0${htmlTry}`}
               className="text-preview-html-frame"
               title={name}
               sandbox="allow-scripts"
@@ -296,7 +342,7 @@ export function TextPreview({ sid, path, tail = false, lines: at0, onClose, onRe
             </div>
           ) : (
             <div className="text-preview-svg">
-              {svgUrl && <img className="text-preview-svg-img" src={svgUrl} alt={name} onError={() => setSvgFailed(svgErrKey)} />}
+              {svgUrl && <img className="text-preview-svg-img" src={svgUrl} alt={name} onError={() => setSvgFailedBlob(svgBlob)} />}
             </div>
           )
         ) : (
