@@ -67,11 +67,11 @@ func (s *Server) sentMissing(w http.ResponseWriter, ctx context.Context, sess *t
 		writeJSON(w, http.StatusOK, map[string]any{"went": went})
 		return
 	}
-	scrCmd := convoScreenCommand(sess.Persistence, pane, socket)
+	scrCmd := convoScreenCommand(sess.CurrentPersistence(), pane, socket)
 	if agent == "agy" {
-		scrCmd = agyScreenCommand(sess.Persistence, pane, socket)
+		scrCmd = agyScreenCommand(sess.CurrentPersistence(), pane, socket)
 	} else if agent == "devin" {
-		scrCmd = devinColorScreenCommand(sess.Persistence, pane, socket)
+		scrCmd = devinColorScreenCommand(sess.CurrentPersistence(), pane, socket)
 	}
 	res, err := sshx.Exec(ctx, sess.Client(), scrCmd, 256<<10, sshx.ExecOptions{Release: release})
 	if err != nil {
@@ -138,11 +138,11 @@ func (s *Server) sentEnter(w http.ResponseWriter, ctx context.Context, sess *ter
 			release()
 		}()
 	}()
-	scrCmd := convoScreenCommand(sess.Persistence, pane, socket)
+	scrCmd := convoScreenCommand(sess.CurrentPersistence(), pane, socket)
 	if agent == "agy" {
-		scrCmd = agyScreenCommand(sess.Persistence, pane, socket)
+		scrCmd = agyScreenCommand(sess.CurrentPersistence(), pane, socket)
 	} else if agent == "devin" {
-		scrCmd = devinColorScreenCommand(sess.Persistence, pane, socket)
+		scrCmd = devinColorScreenCommand(sess.CurrentPersistence(), pane, socket)
 	}
 	res, err := sshx.Exec(ctx, sess.Client(), scrCmd, 256<<10, sshx.ExecOptions{Release: held.Done, Interactive: true, AwaitSlot: 2 * time.Second})
 	if err != nil {
@@ -169,7 +169,7 @@ func (s *Server) sentEnter(w http.ResponseWriter, ctx context.Context, sess *ter
 		return
 	}
 	enter := []string{"enter"}
-	if sess.Persistence == "tmux" {
+	if sess.CurrentPersistence() == "tmux" {
 		enter = []string{"Enter"}
 	}
 	freeGate := "enter" // (as "free", the box not brought back in front: the words in it are ours, where they are — agent-view.md)
@@ -195,7 +195,7 @@ func (s *Server) sentEnter(w http.ResponseWriter, ctx context.Context, sess *ter
 	// user may have edited the input box.
 	_, err = s.runGated(ctx, sess, gatedReq{
 		Gate:    freeGate,
-		Mode:    sess.Persistence,
+		Mode:    sess.CurrentPersistence(),
 		Session: sess.CurrentTmuxSession(),
 		Pane:    pane,
 		Socket:  socket,

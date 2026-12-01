@@ -957,7 +957,7 @@ func (s *Server) convoModel(w http.ResponseWriter, ctx context.Context, sess *te
 			press = []string{} // (none: the screen only)
 		}
 		for _, k := range keys {
-			if sess.Persistence == "herdr" {
+			if sess.CurrentPersistence() == "herdr" {
 				press = append(press, modelKeys[k][0])
 			} else {
 				press = append(press, modelKeys[k][1])
@@ -981,7 +981,7 @@ func (s *Server) convoModel(w http.ResponseWriter, ctx context.Context, sess *te
 		// busy connection refuses immediately rather than pressing against a stale picker state.
 		outBytes, err := s.runGated(ctx, sess, gatedReq{
 			Gate:    gate,
-			Mode:    sess.Persistence,
+			Mode:    sess.CurrentPersistence(),
 			Session: sess.CurrentTmuxSession(),
 			Pane:    pane,
 			Socket:  socket,
@@ -1011,7 +1011,7 @@ func (s *Server) convoModel(w http.ResponseWriter, ctx context.Context, sess *te
 	}
 	// (Codex's: the screen whole and its digest; keys pressed only on it.)
 	look := func() (string, string, error) {
-		if sess.Persistence == "herdr" && socket != "" {
+		if sess.CurrentPersistence() == "herdr" && socket != "" {
 			if c, derr := herdr.DialWait(ctx, sess.Client(), socket, 2*time.Second); derr == nil {
 				text, rerr := c.ReadPaneSource(ctx, pane, "visible", 0)
 				c.Close()
@@ -1022,7 +1022,7 @@ func (s *Server) convoModel(w http.ResponseWriter, ctx context.Context, sess *te
 			}
 		}
 		running.Add(1)
-		res, err := sshx.Exec(ctx, sess.Client(), convoScreenCommand(sess.Persistence, pane, socket), 512<<10, sshx.ExecOptions{Release: running.Done, Interactive: true, AwaitSlot: 2 * time.Second})
+		res, err := sshx.Exec(ctx, sess.Client(), convoScreenCommand(sess.CurrentPersistence(), pane, socket), 512<<10, sshx.ExecOptions{Release: running.Done, Interactive: true, AwaitSlot: 2 * time.Second})
 		if err != nil {
 			return "", "", err
 		}
@@ -1036,7 +1036,7 @@ func (s *Server) convoModel(w http.ResponseWriter, ctx context.Context, sess *te
 			lctx, lcancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
 			defer lcancel()
 			running.Add(1)
-			res, err := sshx.Exec(lctx, sess.Client(), convoScreenCommand(sess.Persistence, pane, socket), 512<<10, sshx.ExecOptions{Release: running.Done, Interactive: true, AwaitSlot: 2 * time.Second})
+			res, err := sshx.Exec(lctx, sess.Client(), convoScreenCommand(sess.CurrentPersistence(), pane, socket), 512<<10, sshx.ExecOptions{Release: running.Done, Interactive: true, AwaitSlot: 2 * time.Second})
 			if err != nil {
 				return "", "", err
 			}

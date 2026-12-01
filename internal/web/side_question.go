@@ -271,11 +271,11 @@ func (s *Server) apiConversationSide(w http.ResponseWriter, r *http.Request) {
 	q, qOK := sideQuestionText(b.Question)
 	if err != nil || !qOK || (b.Model != "" && !sideModel.MatchString(b.Model)) || b.PID <= 0 || b.Start <= 0 ||
 		!convoUUID.MatchString(b.Session) || b.Session == convoNoSession ||
-		(sess.Persistence == "herdr" && !herdrPane.MatchString(b.Pane)) || (sess.Persistence == "tmux" && !tmuxPane.MatchString(b.Pane)) {
+		(sess.CurrentPersistence() == "herdr" && !herdrPane.MatchString(b.Pane)) || (sess.CurrentPersistence() == "tmux" && !tmuxPane.MatchString(b.Pane)) {
 		writeError(w, http.StatusBadRequest, "bad_request", "the pane, the process, its session and a question are required")
 		return
 	}
-	if sess.Persistence != "herdr" && sess.Persistence != "tmux" {
+	if sess.CurrentPersistence() != "herdr" && sess.CurrentPersistence() != "tmux" {
 		writeError(w, http.StatusConflict, "unsupported", "only in tmux and herdr sessions")
 		return
 	}
@@ -321,21 +321,21 @@ func (s *Server) apiConversationSide(w http.ResponseWriter, r *http.Request) {
 	// The pane's agent is that process, a Claude Code, at that session — as
 	// the pane's conversation is read and a press checks it.
 	tmuxTarget := ""
-	if sess.Persistence == "tmux" {
+	if sess.CurrentPersistence() == "tmux" {
 		tmuxTarget = b.Pane
 	}
 	socket := s.herdrSocks.get(sess.ID)
 	wantSID := s.herdrSocks.sid(sess.ID, b.Pane)
 	var fastPlan herdrFastPlan
-	if sess.Persistence == "herdr" && b.Pane != "" && socket != "" {
+	if sess.CurrentPersistence() == "herdr" && b.Pane != "" && socket != "" {
 		hp, hasHP := s.herdrSocks.paneOf(sess.ID, b.Pane)
 		fastPlan = planHerdrFastLocate(s.herdrPaneProcessInfo(ctx, sess, socket, b.Pane), b.Pane, hp, hasHP)
 	}
 	var front *convoProc
 	for attempt := 0; attempt < 2; attempt++ {
 		tmuxName := sess.CurrentTmuxSession()
-		params := proto.AgentLocateParams{Mode: sess.Persistence, TmuxName: tmuxName, TmuxPane: tmuxTarget}
-		cmd := convoLocateCommand(sess.Persistence, tmuxName, tmuxTarget)
+		params := proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: tmuxName, TmuxPane: tmuxTarget}
+		cmd := convoLocateCommand(sess.CurrentPersistence(), tmuxName, tmuxTarget)
 		fastTry := attempt == 0 && fastPlan.mode == herdrFastPIDs
 		if fastTry {
 			params = proto.AgentLocateParams{Mode: "herdr", ShellPID: fastPlan.shellPID, PIDs: fastPlan.pids}
@@ -393,7 +393,7 @@ func (s *Server) apiConversationSide(w http.ResponseWriter, r *http.Request) {
 			}
 			continue
 		}
-		front = pickConvoProc(l.procs, sess.Persistence, b.Pane, socket, l.tmuxPID, l.paneTTY, wantSID)
+		front = pickConvoProc(l.procs, sess.CurrentPersistence(), b.Pane, socket, l.tmuxPID, l.paneTTY, wantSID)
 		break
 	}
 	if front == nil || front.agent != "claude" || front.pid != b.PID || front.start != b.Start || front.sid != b.Session {

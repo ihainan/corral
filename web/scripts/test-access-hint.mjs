@@ -17,6 +17,7 @@ const {
   canCreateAgentInSessions,
   classifyAgentsEmptyState,
   clearPlainHintMemory,
+  createSessionInfoGuard,
   dismissPlainHintHost,
   generatedKeyName,
   isPlainHintDismissed,
@@ -213,7 +214,9 @@ function memoryStore(initial = {}) {
   }
 }
 
-// 5. Late fallback WebSocket meta notice updates SessionInfo so plain banner appears.
+// 5. Late fallback WebSocket meta notice updates SessionInfo and monotonic
+// sequence guard prevents an older GET /api/sessions response from reverting
+// none -> tmux.
 {
   clearPlainHintMemory()
   const store = memoryStore()
@@ -226,6 +229,41 @@ function memoryStore(initial = {}) {
   const updated = applySessionFallbackMeta(initial, { t: 'meta', persistence: 'none', mux_session: '', no_mux: true })
   assert.deepEqual(updated, { id: 's1', host_id: 99, persistence: 'none', mux_session: '', no_mux: true })
   assert.equal(shouldShowPlainHint(updated, {}, store), true)
+
+  // Reproduce review #3 race: pre-fallback loadInfo (#1) finishes AFTER fallback
+  // notice and post-fallback loadInfo (#2); stale response must not revert none -> tmux.
+  const guard = createSessionInfoGuard()
+  let info = initial
+  let savedOpen = { kind: 'tmux', name: 'work' }
+  const applyFetched = (seq, fetched) => {
+    if (!guard.acceptFetch(seq)) return false
+    info = fetched
+    savedOpen = fetched.persistence === 'none' ? { kind: 'shell' } : { kind: fetched.persistence, name: fetched.mux_session }
+    return true
+  }
+
+  // Step 1: initial loadInfo starts before fallback.
+  const seqPreFallback = guard.beginFetch()
+  // Step 2: WS late fallback arrives, bumps sequence, updates state, triggers fresh loadInfo.
+  guard.applyFallback()
+  info = applySessionFallbackMeta(info, { t: 'meta', persistence: 'none', mux_session: '', no_mux: true })
+  savedOpen = { kind: 'shell' }
+  const seqPostFallback = guard.beginFetch()
+  // Step 3: fresh loadInfo (#2) resolves first.
+  assert.equal(applyFetched(seqPostFallback, { id: 's1', host_id: 99, persistence: 'none', mux_session: '', no_mux: true }), true)
+  // Step 4: stale loadInfo (#1) resolves late with old tmux payload -> MUST be discarded.
+  assert.equal(applyFetched(seqPreFallback, { id: 's1', host_id: 99, persistence: 'tmux', mux_session: 'work', no_mux: false }), false)
+  assert.equal(info.persistence, 'none')
+  assert.equal(info.no_mux, true)
+  assert.equal(shouldShowPlainHint(info, {}, store), true)
+  assert.deepEqual(savedOpen, { kind: 'shell' })
+
+  // Also verify stale fetch arriving after applyFallback (even before a new fetch) is discarded.
+  const seqBefore = guard.beginFetch()
+  guard.applyFallback()
+  assert.equal(guard.acceptFetch(seqBefore), false)
+  const seqAfter = guard.beginFetch()
+  assert.equal(guard.acceptFetch(seqAfter), true)
 }
 
 // 6. Plain-terminal banner CSS constraints: 44x44 close touch target, dvh height

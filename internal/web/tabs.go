@@ -60,10 +60,12 @@ func (s *Server) registerOpened(owner, host int64, cfg, login string) func(conte
 }
 
 // onSessionFallback handles a tmux/herdr session whose PTY fallback marker
-// arrived after Manager.Start's initial wait: remove any open_tabs entry
-// written before fallback and notify connected viewers over the existing
-// session meta channel so the plain-terminal hint banner shows right away.
+// arrived after Manager.Start's initial wait: stop any herdr watcher and clear
+// its state, remove any open_tabs entry written before fallback, and notify
+// connected viewers over the existing session meta channel so the plain-terminal
+// hint banner shows right away.
 func (s *Server) onSessionFallback(sess *term.Session) {
+	s.stopHerdrWatch(sess)
 	ctx, cancel := s.endCtx()
 	defer cancel()
 	if err := s.store.DeleteTab(ctx, sess.OwnerID, sess.ID); err != nil {

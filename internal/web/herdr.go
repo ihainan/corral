@@ -424,6 +424,13 @@ type herdrSockets struct {
 	lineage   map[string]*lineageTracker
 	titles    map[string]*codexTitler
 	agyTitles map[string]*agyTitler
+	// watches: terminal session → active watchHerdr cancellation handle.
+	watches map[string]*herdrWatchHandle
+}
+
+type herdrWatchHandle struct {
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 type watchedServer struct {
@@ -804,16 +811,88 @@ func (h *herdrSockets) get(id string) string {
 	return h.path[id]
 }
 
-// watchHerdr runs for the life of a herdr-attached session.
+func (h *herdrSockets) registerWatch(id string, cancel context.CancelFunc) *herdrWatchHandle {
+	wh := &herdrWatchHandle{cancel: cancel, done: make(chan struct{})}
+	h.mu.Lock()
+	if h.watches == nil {
+		h.watches = map[string]*herdrWatchHandle{}
+	}
+	prev := h.watches[id]
+	h.watches[id] = wh
+	h.mu.Unlock()
+	if prev != nil {
+		prev.cancel()
+	}
+	return wh
+}
+
+func (h *herdrSockets) clearWatch(id string, wh *herdrWatchHandle) {
+	h.mu.Lock()
+	if h.watches[id] == wh {
+		delete(h.watches, id)
+	}
+	h.mu.Unlock()
+	close(wh.done)
+}
+
+func (h *herdrSockets) cancelWatch(id string) *herdrWatchHandle {
+	h.mu.Lock()
+	wh := h.watches[id]
+	delete(h.watches, id)
+	h.mu.Unlock()
+	if wh != nil {
+		wh.cancel()
+	}
+	return wh
+}
+
+func (h *herdrSockets) setIfWatching(id string, wh *herdrWatchHandle, path string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.watches[id] != wh {
+		return false
+	}
+	h.path[id] = path
+	return true
+}
+
+func (h *herdrSockets) watching(id string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.watches[id] != nil
+}
+
+// stopHerdrWatch cancels any active watchHerdr for sess and clears its socket,
+// background prober mappings, and waiting-agent alert state immediately.
+func (s *Server) stopHerdrWatch(sess *term.Session) {
+	s.herdrSocks.cancelWatch(sess.ID)
+	s.herdrSocks.set(sess.ID, "")
+	s.codexPanes.forget(sess.ID)
+	s.endSessionAlerts(sess)
+}
+
+// watchHerdr runs for the life of a herdr-attached session (or until cancelled
+// by a late fallback to a plain shell).
 func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	wh := s.herdrSocks.registerWatch(sess.ID, cancel)
+	defer s.herdrSocks.clearWatch(sess.ID, wh)
 	go func() {
-		<-sess.Finished()
-		cancel()
+		select {
+		case <-sess.Finished():
+			cancel()
+		case <-ctx.Done():
+		}
 	}()
-	defer s.herdrSocks.set(sess.ID, "")
-	defer s.codexPanes.forget(sess.ID)
+	defer func() {
+		s.herdrSocks.set(sess.ID, "") // (before the alerts' end: their count is without it)
+		s.codexPanes.forget(sess.ID)
+		s.endSessionAlerts(sess) // (its agents wait no more)
+	}()
+	if sess.CurrentPersistence() != store.PersistHerdr {
+		return
+	}
 
 	// herdr starts its server when the session attaches; give it a moment.
 	var socket string
@@ -842,10 +921,12 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 		case <-time.After(time.Duration(attempt+1) * time.Second):
 		}
 	}
-	if socket == "" || sess.CurrentPersistence() != store.PersistHerdr {
+	if socket == "" || ctx.Err() != nil || sess.CurrentPersistence() != store.PersistHerdr {
 		return
 	}
-	s.herdrSocks.set(sess.ID, socket)
+	if !s.herdrSocks.setIfWatching(sess.ID, wh, socket) {
+		return
+	}
 	name := sess.CurrentHerdrSession()
 	if name == "" {
 		name = "default"
@@ -888,10 +969,10 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 		tLoc := time.Now()
 		var locOut []byte
 		var locErr error
-		if cout, ok := s.tryCorraldLocate(lctx, sess, proto.AgentLocateParams{Mode: sess.Persistence, TmuxName: sess.CurrentTmuxSession()}); ok {
+		if cout, ok := s.tryCorraldLocate(lctx, sess, proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: sess.CurrentTmuxSession()}); ok {
 			locOut = cout
 		} else {
-			locOut, locErr = sshx.Output(lctx, sess.Client(), convoLocateCommand(sess.Persistence, sess.CurrentTmuxSession(), "")+"; "+hostNowCommand, convoLocateMax)
+			locOut, locErr = sshx.Output(lctx, sess.Client(), convoLocateCommand(sess.CurrentPersistence(), sess.CurrentTmuxSession(), "")+"; "+hostNowCommand, convoLocateMax)
 		}
 		if locErr != nil {
 			s.recordCorraldHintSessionError(sess, HintOpStatus, locErr)
@@ -976,10 +1057,10 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 			var locOut []byte
 			var locErr error
 			tmuxName := sess.CurrentTmuxSession()
-			if cout, ok := s.tryCorraldLocate(lctx, sess, proto.AgentLocateParams{Mode: sess.Persistence, TmuxName: tmuxName, Times: true}); ok {
+			if cout, ok := s.tryCorraldLocate(lctx, sess, proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: tmuxName, Times: true}); ok {
 				locOut = cout
 			} else {
-				out, err := sshx.Output(lctx, sess.Client(), convoLocateTimesCommand(sess.Persistence, tmuxName)+"; "+hostNowCommand, convoLocateMax)
+				out, err := sshx.Output(lctx, sess.Client(), convoLocateTimesCommand(sess.CurrentPersistence(), tmuxName)+"; "+hostNowCommand, convoLocateMax)
 				locOut, locErr = out, err
 			}
 			out, err := locOut, locErr
@@ -1041,7 +1122,7 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	)
 	var lastPublished []byte
 	send := func(sum herdrSummary) { // (with mu held: none goes out of order)
-		if sess.CurrentPersistence() != store.PersistHerdr {
+		if ctx.Err() != nil || sess.CurrentPersistence() != store.PersistHerdr {
 			return
 		}
 		sum.Keys, sum.KeysUnknown = keys, !keysRead
@@ -1089,6 +1170,9 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	var latest func() *herdr.Snapshot // (the watcher's, once made)
 	w := herdr.NewWatcher(sess.Client(), socket,
 		func(snap *herdr.Snapshot) {
+			if ctx.Err() != nil || sess.CurrentPersistence() != store.PersistHerdr {
+				return
+			}
 			s.herdrSocks.setSids(sess.ID, snap)
 			s.herdrSocks.setView(sess.ID, snap)
 			lineage.OnSnapshot(ctx, snap)
@@ -1119,6 +1203,9 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 		},
 		// (A change is told before the snapshot that has it.)
 		func(tr herdr.Transition) {
+			if ctx.Err() != nil || sess.CurrentPersistence() != store.PersistHerdr {
+				return
+			}
 			// (What herdr shows as of the snapshot that has this change, not
 			// the one before: the focus may have moved in the same reading.)
 			if snap := latest(); snap != nil {
@@ -1164,6 +1251,9 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	agyTitles.setPoke(again)
 	lineage.setPoke(again)
 	w.OnEvent = func(event string, data json.RawMessage) {
+		if ctx.Err() != nil || sess.CurrentPersistence() != store.PersistHerdr {
+			return
+		}
 		lineage.OnEvent(ctx, event, data)
 		s.noteHerdrPaneEvent(sess.ID, event, data)
 	}
@@ -1172,6 +1262,9 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	// "finished" held back goes, as for a turn ending now, if it is done
 	// still (see onHerdrTransition).
 	bg.setBack(func(pane string) {
+		if ctx.Err() != nil || sess.CurrentPersistence() != store.PersistHerdr {
+			return
+		}
 		snap := w.Latest()
 		if snap == nil {
 			return
@@ -1198,6 +1291,9 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	// The browser holds the last summary as current until told otherwise;
 	// it keeps it (a page opened meanwhile gets it too), marked as old.
 	w.OnLost = func() {
+		if ctx.Err() != nil || sess.CurrentPersistence() != store.PersistHerdr {
+			return
+		}
 		rounds.lostHerdr()
 		snap := w.Latest()
 		if snap == nil {
@@ -1221,11 +1317,12 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 		s.perf.Observe("herdr.watch_reconnect", downFor, "ok", sess.HostID, "")
 	}
 	w.Run(ctx)
-	s.herdrSocks.set(sess.ID, "") // (before the alerts' end: their count is without it)
-	s.endSessionAlerts(sess)      // (its agents wait no more)
 }
 
 func (s *Server) onAgentTransition(sess *term.Session, h *store.Host, tr herdr.Transition) {
+	if sess.CurrentPersistence() == store.PersistNone {
+		return
+	}
 	s.chimeOn(sess, tr)
 	s.onHerdrTransition(sess, h, tr)
 }

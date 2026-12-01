@@ -14,6 +14,8 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/ihainan/corral/internal/config"
+	"github.com/ihainan/corral/internal/herdr"
+	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
 	"github.com/ihainan/corral/internal/testutil"
 )
@@ -613,5 +615,212 @@ func TestLateFallbackSlowShellRecordsPlainRemovesTabAndNotifiesFrontend(t *testi
 				t.Fatalf("replay missing bilingual notice %q: %q", tc.wantNotice, string(replay))
 			}
 		})
+	}
+}
+
+// After a slow tmux session downgrades to a plain shell via late fallback,
+// renaming it must behave identically to a session that started as a plain
+// shell: Chinese and ASCII display names both succeed locally without calling
+// remote tmux rename commands.
+func TestLateFallbackRenameMatchesPlainShell(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	srv, hostID := pickerHost(t, h, admin, false, "password")
+	home := t.TempDir()
+	sys := filepath.Join(t.TempDir(), "sys")
+	os.MkdirAll(sys, 0o755)
+	if sh, err := exec.LookPath("sh"); err == nil {
+		os.Symlink(sh, filepath.Join(sys, "sh"))
+	}
+	fakeShell := filepath.Join(sys, "fake-shell")
+	os.WriteFile(fakeShell, []byte("#!/bin/sh\nread _x\n"), 0o755)
+	realExec := testutil.ShellExec(home, func(cmd string) bool {
+		return strings.HasPrefix(cmd, "sh -c ")
+	}, "PATH="+sys, "SHELL="+fakeShell)
+
+	releaseFallback := make(chan struct{})
+	remoteTmuxRenameCalled := false
+	srv.HandleExec(func(cmd string) func(ch ssh.Channel) {
+		if strings.Contains(cmd, "rename-session") {
+			remoteTmuxRenameCalled = true
+		}
+		if strings.Contains(cmd, "corral-fallback") {
+			return func(ch ssh.Channel) {
+				_, _ = ch.Write([]byte("slow profile...\r\n"))
+				<-releaseFallback
+				if fn := realExec(cmd); fn != nil {
+					fn(ch)
+					return
+				}
+				ch.Close()
+			}
+		}
+		return realExec(cmd)
+	})
+
+	// 1. Open as tmux -> Wait past 400ms -> release late fallback.
+	r := admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "tmux", "name": "work"}})
+	mustStatus(t, r, 201, "open slow tmux")
+	fbID := r.json()["id"].(string)
+	close(releaseFallback)
+
+	uid := h.userID(admin)
+	sess, err := h.terms.Get(uid, fbID)
+	if err != nil {
+		t.Fatalf("get fallback session: %v", err)
+	}
+	eventually(t, "session never downgraded to plain shell", func() bool {
+		return sess.CurrentPersistence() == store.PersistNone && sess.CurrentNoMux()
+	})
+
+	// 2. Open a native plain shell on the same host for comparison.
+	r = admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "shell"}})
+	mustStatus(t, r, 201, "open native plain shell")
+	plainID := r.json()["id"].(string)
+
+	// 3. Rename both with a Chinese name ("开发") and an ASCII name ("plain-dev").
+	for _, wantName := range []string{"开发", "plain-dev"} {
+		rFb := admin.do("PUT", "/api/sessions/"+fbID+"/name", map[string]any{"name": wantName})
+		mustStatus(t, rFb, 200, "rename downgraded session to "+wantName)
+		rPlain := admin.do("PUT", "/api/sessions/"+plainID+"/name", map[string]any{"name": wantName})
+		mustStatus(t, rPlain, 200, "rename native plain session to "+wantName)
+
+		jFb, jPlain := rFb.json(), rPlain.json()
+		for _, k := range []string{"persistence", "display_name"} {
+			if jFb[k] != jPlain[k] {
+				t.Fatalf("rename %q field %s mismatch: fallback=%v native=%v", wantName, k, jFb[k], jPlain[k])
+			}
+		}
+		if jFb["persistence"] != "none" || jFb["display_name"] != wantName || jFb["no_mux"] != true {
+			t.Fatalf("unexpected renamed fallback session: %s", rFb.Body)
+		}
+		if mux, ok := jFb["mux_session"]; ok && mux != "" {
+			t.Fatalf("downgraded session kept mux_session=%v after rename", mux)
+		}
+	}
+	if remoteTmuxRenameCalled {
+		t.Fatal("renaming a downgraded plain shell invoked remote tmux rename-session")
+	}
+}
+
+// When a side-channel herdr probe has already established watchHerdr before the
+// PTY wrapper emits a late fallback marker, downgrading must cancel watchHerdr,
+// clear socket/prober/alert mappings, and suppress any further agent alerts.
+func TestLateFallbackStopsActiveHerdrWatchAndAlerts(t *testing.T) {
+	notes, notesMu := withNotifyTestTiming(t, nil)
+	h := newHarness(t)
+	admin := h.admin()
+	home := t.TempDir()
+	srv := h.sshServer(home)
+	sys := filepath.Join(t.TempDir(), "sys")
+	os.MkdirAll(sys, 0o755)
+	if sh, err := exec.LookPath("sh"); err == nil {
+		os.Symlink(sh, filepath.Join(sys, "sh"))
+	}
+	fakeShell := filepath.Join(sys, "fake-shell")
+	os.WriteFile(fakeShell, []byte("#!/bin/sh\nread _x\n"), 0o755)
+	realExec := testutil.ShellExec(home, func(cmd string) bool {
+		return strings.HasPrefix(cmd, "sh -c ")
+	}, "PATH="+sys, "SHELL="+fakeShell)
+
+	releaseFallback := make(chan struct{})
+	srv.HandleExec(func(cmd string) func(ch ssh.Channel) {
+		if cmd == herdr.KeysCommand {
+			return noHerdrConfig
+		}
+		if cmd == herdr.DiscoverCommand {
+			return func(ch ssh.Channel) {
+				_, _ = ch.Write([]byte(`{"sessions":[{"name":"default","default":true,"running":true,"socket_path":"/run/herdr-late.sock"}]}`))
+				ch.CloseWrite()
+				_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+			}
+		}
+		if strings.Contains(cmd, "corral-fallback") {
+			return func(ch ssh.Channel) {
+				_, _ = ch.Write([]byte("slow profile...\r\n"))
+				<-releaseFallback
+				if fn := realExec(cmd); fn != nil {
+					fn(ch)
+					return
+				}
+				ch.Close()
+			}
+		}
+		return realExec(cmd)
+	})
+
+	r := admin.do("POST", "/api/hosts", map[string]any{
+		"name": "herdr-slow-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "herdr",
+	})
+	mustStatus(t, r, 201, "create herdr host")
+	hostID := int64(r.json()["id"].(float64))
+
+	r = admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "herdr", "name": ""}})
+	mustStatus(t, r, 201, "open slow herdr session")
+	sessID := r.json()["id"].(string)
+
+	// Confirm watchHerdr established its socket and background probers first.
+	eventually(t, "watchHerdr did not establish before late fallback", func() bool {
+		return h.srv.herdrSocks.watching(sessID) &&
+			h.srv.herdrSocks.get(sessID) == "/run/herdr-late.sock" &&
+			h.srv.herdrSocks.bgOf(sessID) != nil &&
+			h.srv.herdrSocks.cmdsOf(sessID) != nil
+	})
+
+	// Seed a waiting-agent alert for this session to verify fallback clears it.
+	uid := h.userID(admin)
+	waitTag := waitTagPrefix(sessID) + "w1:p1"
+	waitSeq := h.srv.waitAlerts.begin(waitTag)
+	if !h.srv.waitAlerts.send(&waitAlert{
+		tag: waitTag, wait: waitSeq, user: uid, session: sessID, pane: "w1:p1",
+		taskEn: "Claude", taskZh: "Claude",
+	}, func() bool { return true }) {
+		t.Fatal("could not seed waiting alert")
+	}
+
+	// Trigger the delayed PTY fallback marker.
+	close(releaseFallback)
+
+	sess, err := h.terms.Get(uid, sessID)
+	if err != nil {
+		t.Fatalf("get session: %v", err)
+	}
+	eventually(t, "watchHerdr did not stop and clean up after late fallback", func() bool {
+		return sess.CurrentPersistence() == store.PersistNone &&
+			sess.CurrentNoMux() &&
+			!h.srv.herdrSocks.watching(sessID) &&
+			h.srv.herdrSocks.get(sessID) == "" &&
+			h.srv.herdrSocks.bgOf(sessID) == nil &&
+			h.srv.herdrSocks.cmdsOf(sessID) == nil &&
+			!h.srv.waitAlerts.current(waitTag, waitSeq) &&
+			len(h.tabs()) == 0
+	})
+
+	// Waiting-agent alerts for the session must have been cleared by stopHerdrWatch.
+	if rem := h.srv.waitAlerts.endSession(sessID); len(rem) != 0 {
+		t.Fatalf("stale waiting alerts remained after fallback: %+v", rem)
+	}
+
+	// Any further agent transition must not emit notifications.
+	notesMu.Lock()
+	before := len(*notes)
+	notesMu.Unlock()
+	host, err := h.store.Host(t.Context(), uid, hostID)
+	if err != nil {
+		t.Fatalf("get host: %v", err)
+	}
+	h.srv.onAgentTransition(sess, host, herdr.Transition{
+		Pane:      herdr.Pane{ID: "w1:p1", Agent: "claude", AgentStatus: herdr.StatusBlocked},
+		Workspace: "main",
+		From:      herdr.StatusWorking,
+		To:        herdr.StatusBlocked,
+	})
+	time.Sleep(100 * time.Millisecond)
+	notesMu.Lock()
+	after := len(*notes)
+	notesMu.Unlock()
+	if after != before {
+		t.Fatalf("agent transition after late fallback emitted %d new alerts, want 0", after-before)
 	}
 }

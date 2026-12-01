@@ -145,7 +145,7 @@ func (s *Server) agyRunningOnHost(sess *term.Session, st *convoState) {
 		return
 	}
 	var p *cmdProber
-	switch sess.Persistence {
+	switch sess.CurrentPersistence() {
 	case "herdr":
 		p = s.herdrSocks.cmdsOf(sess.ID)
 	case "tmux":

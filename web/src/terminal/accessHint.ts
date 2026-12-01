@@ -185,3 +185,33 @@ export function applySessionFallbackMeta<T extends PlainHintSession & { mux_sess
     no_mux: m.no_mux ?? true,
   }
 }
+
+export interface SessionInfoGuard {
+  beginFetch(): number
+  acceptFetch(seq: number): boolean
+  applyFallback(): number
+  invalidate(): void
+}
+
+// Monotonic sequence guard for session metadata queries: only the latest
+// request is accepted, and receiving a fallback notice bumps the sequence so
+// any earlier in-flight GET /api/sessions response is discarded.
+export function createSessionInfoGuard(): SessionInfoGuard {
+  let latest = 0
+  return {
+    beginFetch() {
+      latest += 1
+      return latest
+    },
+    acceptFetch(seq: number) {
+      return seq === latest
+    },
+    applyFallback() {
+      latest += 1
+      return latest
+    },
+    invalidate() {
+      latest += 1
+    },
+  }
+}

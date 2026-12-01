@@ -750,7 +750,7 @@ func (s *Server) apiEndSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
 		return
 	}
-	persistence := sess.Persistence
+	persistence := sess.CurrentPersistence()
 	auditEnd := func(name, result, reason string) {
 		actx, acancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
 		defer acancel()
@@ -905,7 +905,7 @@ func (s *Server) apiEndSession(w http.ResponseWriter, r *http.Request) {
 		}
 
 	case store.PersistHerdr:
-		muxName := sess.HerdrSession
+		muxName := sess.CurrentHerdrSession()
 		if muxName != "" && !tmuxNameRE.MatchString(muxName) {
 			writeError(w, http.StatusBadRequest, "invalid_session_name", "invalid herdr session name")
 			return
@@ -1052,7 +1052,7 @@ func (s *Server) apiRenameSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "ended", "the session has ended")
 		return
 	}
-	switch sess.Persistence {
+	switch sess.CurrentPersistence() {
 	case store.PersistTmux:
 		name := b.Name
 		if !tmuxNameRE.MatchString(name) {
@@ -1075,13 +1075,22 @@ func (s *Server) apiRenameSession(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusConflict, "ended", "the session has ended")
 				return
 			}
+			if sess.CurrentPersistence() != store.PersistTmux {
+				oldDisplay := sess.CurrentDisplayName()
+				sess.SetDisplayName(name)
+				s.audit(r, "session.rename", sess.HostName, map[string]any{
+					"session": sess.ID, "persistence": sess.CurrentPersistence(), "from": oldDisplay, "to": name, "remote": false,
+				})
+				writeJSON(w, http.StatusOK, sess.Info())
+				return
+			}
 			oldName := sess.CurrentTmuxSession()
 			if name == oldName {
 				writeJSON(w, http.StatusOK, sess.Info())
 				return
 			}
 			for _, rs := range s.terms.Running(u.ID, sess.HostID) {
-				if rs.ID != sess.ID && rs.HostConfig == sess.HostConfig && rs.Persistence == store.PersistTmux && rs.CurrentTmuxSession() == name {
+				if rs.ID != sess.ID && rs.HostConfig == sess.HostConfig && rs.CurrentPersistence() == store.PersistTmux && rs.CurrentTmuxSession() == name {
 					writeError(w, http.StatusConflict, "session_name_taken", "a tmux session with that name already exists")
 					return
 				}
@@ -1156,7 +1165,7 @@ func (s *Server) apiRenameSession(w http.ResponseWriter, r *http.Request) {
 				s.log.Warn("open tabs: rename not recorded", "session", sess.ID, "err", err)
 			}
 			for _, rs := range s.terms.Running(u.ID, sess.HostID) {
-				if rs.ID != sess.ID && rs.HostConfig == sess.HostConfig && rs.Persistence == store.PersistTmux && rs.CurrentTmuxSession() == oldName {
+				if rs.ID != sess.ID && rs.HostConfig == sess.HostConfig && rs.CurrentPersistence() == store.PersistTmux && rs.CurrentTmuxSession() == oldName {
 					if peerID := rs.CurrentTmuxSessionID(); peerID != "" && renamedID != "" && peerID != renamedID {
 						continue
 					}
@@ -1170,7 +1179,7 @@ func (s *Server) apiRenameSession(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			s.audit(r, "session.rename", sess.HostName, map[string]any{
-				"session": sess.ID, "persistence": sess.Persistence, "from": oldName, "to": name, "remote": true,
+				"session": sess.ID, "persistence": sess.CurrentPersistence(), "from": oldName, "to": name, "remote": true,
 			})
 			writeJSON(w, http.StatusOK, sess.Info())
 		})
@@ -1194,10 +1203,19 @@ func (s *Server) apiRenameSession(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "ended", "the session has ended")
 			return
 		}
-		muxKey := herdrDisplayKey(sess.HerdrSession)
+		if sess.CurrentPersistence() != store.PersistHerdr {
+			oldDisplay := sess.CurrentDisplayName()
+			sess.SetDisplayName(name)
+			s.audit(r, "session.rename", sess.HostName, map[string]any{
+				"session": sess.ID, "persistence": sess.CurrentPersistence(), "from": oldDisplay, "to": name, "remote": false,
+			})
+			writeJSON(w, http.StatusOK, sess.Info())
+			return
+		}
+		muxKey := herdrDisplayKey(sess.CurrentHerdrSession())
 		oldDisplay := sess.CurrentDisplayName()
 		if oldDisplay == "" {
-			oldDisplay = sess.HerdrSession
+			oldDisplay = sess.CurrentHerdrSession()
 		}
 		aliases, err := s.store.ListSessionDisplayNames(r.Context(), u.ID, sess.HostID, sess.HostConfig, store.PersistHerdr)
 		if err != nil {
@@ -1211,16 +1229,16 @@ func (s *Server) apiRenameSession(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		for _, rs := range s.terms.Running(u.ID, sess.HostID) {
-			if rs.HostConfig != sess.HostConfig || rs.Persistence != store.PersistHerdr {
+			if rs.HostConfig != sess.HostConfig || rs.CurrentPersistence() != store.PersistHerdr {
 				continue
 			}
-			rk := herdrDisplayKey(rs.HerdrSession)
+			rk := herdrDisplayKey(rs.CurrentHerdrSession())
 			if rk == muxKey {
 				continue
 			}
 			other := rs.CurrentDisplayName()
 			if other == "" {
-				other = rs.HerdrSession
+				other = rs.CurrentHerdrSession()
 			}
 			if other == name || (rs.CurrentDisplayName() == "" && rk == name) {
 				writeError(w, http.StatusConflict, "session_name_taken", "another session on this host already uses that name")
@@ -1255,12 +1273,12 @@ func (s *Server) apiRenameSession(w http.ResponseWriter, r *http.Request) {
 		}
 		sess.SetDisplayName(name)
 		for _, rs := range s.terms.Running(u.ID, sess.HostID) {
-			if rs.ID != sess.ID && rs.HostConfig == sess.HostConfig && rs.Persistence == store.PersistHerdr && herdrDisplayKey(rs.HerdrSession) == muxKey {
+			if rs.ID != sess.ID && rs.HostConfig == sess.HostConfig && rs.CurrentPersistence() == store.PersistHerdr && herdrDisplayKey(rs.CurrentHerdrSession()) == muxKey {
 				rs.SetDisplayName(name)
 			}
 		}
 		s.audit(r, "session.rename", sess.HostName, map[string]any{
-			"session": sess.ID, "persistence": sess.Persistence, "mux_session": muxKey, "from": oldDisplay, "to": name, "remote": false,
+			"session": sess.ID, "persistence": sess.CurrentPersistence(), "mux_session": muxKey, "from": oldDisplay, "to": name, "remote": false,
 		})
 		writeJSON(w, http.StatusOK, sess.Info())
 	default:
@@ -1272,7 +1290,7 @@ func (s *Server) apiRenameSession(w http.ResponseWriter, r *http.Request) {
 		oldDisplay := sess.CurrentDisplayName()
 		sess.SetDisplayName(name)
 		s.audit(r, "session.rename", sess.HostName, map[string]any{
-			"session": sess.ID, "persistence": sess.Persistence, "from": oldDisplay, "to": name, "remote": false,
+			"session": sess.ID, "persistence": sess.CurrentPersistence(), "from": oldDisplay, "to": name, "remote": false,
 		})
 		writeJSON(w, http.StatusOK, sess.Info())
 	}

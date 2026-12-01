@@ -427,14 +427,9 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 		case <-ctx.Done():
 		}
 		s.mu.Lock()
-		if s.plainFallback.Load() {
+		if s.Persistence == "none" && s.NoMux {
 			earlyFallback = true
-			s.Persistence = "none"
-			s.TmuxSession = ""
-			s.TmuxSessionID = ""
-			s.HerdrSession = ""
-			s.NoMux = true
-		} else if s.mux != nil && !s.mux.done {
+		} else if !s.mux.done {
 			// Timeout only releases Start so output streams to the user; keep
 			// muxProbe alive until fallbackLateWindow / fallbackLateMaxBytes.
 			if rem := time.Until(s.mux.deadline); rem <= 0 {
@@ -490,7 +485,7 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 	var lateFallback func(*Session)
 	s.mu.Lock()
 	s.published = true
-	if !earlyFallback && s.plainFallback.Load() && s.onFallback != nil {
+	if s.mux != nil && !earlyFallback && s.Persistence == "none" && s.NoMux && s.onFallback != nil {
 		lateFallback = s.onFallback
 	}
 	s.mu.Unlock()

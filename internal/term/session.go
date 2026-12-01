@@ -14,7 +14,6 @@ import (
 	"slices"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -214,12 +213,11 @@ type Session struct {
 	onAlert func(*Session, Alert) // from Manager.OnAlert, fixed before output starts
 	alertq  chan<- *Session       // the manager's alert queue
 	spill   func(*Session)        // the manager's overflow list, for when alertq is full
-	alert         *Alert                // waiting for the alert worker; later alerts merge into it
-	queued        bool                  // the session is in alertq
-	mux           *muxProbe             // startup mux-vs-fallback detector (non-AttachOnly tmux/herdr)
-	plainFallback atomic.Bool           // flipped when the PTY emits the late/early fallback marker
-	published     bool                  // true once Manager.Start registered & published the session (under mu)
-	onFallback    func(*Session)        // called asynchronously if plain fallback is detected after publish
+	alert      *Alert         // waiting for the alert worker; later alerts merge into it
+	queued     bool           // the session is in alertq
+	mux        *muxProbe      // startup mux-vs-fallback detector (non-AttachOnly tmux/herdr)
+	published  bool           // true once Manager.Start registered & published the session (under mu)
+	onFallback func(*Session) // called asynchronously if plain fallback is detected after publish
 }
 
 // muxProbe watches the PTY's initial output for the per-session random nonce
@@ -462,7 +460,7 @@ func (s *Session) Info() Info {
 	}
 	return Info{ID: s.ID, HostID: s.HostID, HostName: s.HostName, State: s.state, CreatedAt: s.Created.Unix(),
 		Viewers: own, Watching: watching, Cols: s.cols, Rows: s.rows, Title: s.title, Recording: s.rec != nil && s.rec.Active(),
-		Persistence: s.CurrentPersistence(), MuxSession: s.muxSession(), NoMux: s.CurrentNoMux(), DisplayName: s.DisplayName,
+		Persistence: s.Persistence, MuxSession: s.muxSession(), NoMux: s.NoMux, DisplayName: s.DisplayName,
 		Meta: append(json.RawMessage(nil), s.meta...), PreviewRev: s.prevRev}
 }
 
@@ -556,9 +554,12 @@ func (s *Session) pump(r io.Reader) {
 				var fellBack bool
 				data, fellBack = s.mux.filter(data, time.Now())
 				if fellBack {
-					first := !s.plainFallback.Swap(true)
+					first := s.Persistence != "none" || !s.NoMux
+					s.Persistence = "none"
 					s.TmuxSession = ""
 					s.TmuxSessionID = ""
+					s.HerdrSession = ""
+					s.NoMux = true
 					if first && s.published && s.onFallback != nil {
 						notifyFallback = s.onFallback
 					}
@@ -1016,31 +1017,31 @@ func (s *Session) scanTitle(p []byte) {
 }
 
 // CurrentPersistence returns the session's active persistence mode ("none",
-// "tmux", or "herdr"), reflecting any late fallback to a plain shell safely.
+// "tmux", or "herdr") safely under mu.
 func (s *Session) CurrentPersistence() string {
-	if s.plainFallback.Load() {
-		return "none"
-	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.Persistence
 }
 
 // CurrentNoMux reports whether the session fell back to (or was opened as) a
 // plain shell because tmux/herdr is unavailable on the host.
 func (s *Session) CurrentNoMux() bool {
-	return s.NoMux || s.plainFallback.Load()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.NoMux
 }
 
 // CurrentHerdrSession returns the session's active herdr session name safely.
 func (s *Session) CurrentHerdrSession() string {
-	if s.plainFallback.Load() {
-		return ""
-	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.HerdrSession
 }
 
 // muxSession is the tmux or herdr session the shell is attached to; called with mu held.
 func (s *Session) muxSession() string {
-	switch s.CurrentPersistence() {
+	switch s.Persistence {
 	case "tmux":
 		return s.TmuxSession
 	case "herdr":
@@ -1053,9 +1054,6 @@ func (s *Session) muxSession() string {
 func (s *Session) CurrentTmuxSession() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.plainFallback.Load() {
-		return ""
-	}
 	return s.TmuxSession
 }
 

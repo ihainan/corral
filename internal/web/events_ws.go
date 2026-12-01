@@ -1475,7 +1475,7 @@ func (s *Server) recordConvoHintBinding(sess *term.Session, pane string, st *con
 		return
 	}
 	keyPane := ""
-	if sess.Persistence == "herdr" {
+	if sess.CurrentPersistence() == "herdr" {
 		keyPane = pane
 	}
 	bindPane := keyPane

@@ -1370,7 +1370,7 @@ func clipLineageSession(s string) string {
 // (zero extra SSH) and forwards confirmed child-creation discoveries to the
 // session's lineageTracker.
 func (s *Server) feedConvoLineage(sess *term.Session, st *convoState, raw []byte) {
-	if sess == nil || sess.Persistence != "herdr" || st == nil || st.sub || st.pane == "" || len(raw) == 0 {
+	if sess == nil || sess.CurrentPersistence() != "herdr" || st == nil || st.sub || st.pane == "" || len(raw) == 0 {
 		return
 	}
 	if st.agent != "claude" && st.agent != "codex" && st.agent != "agy" {

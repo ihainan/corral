@@ -563,7 +563,7 @@ func (s *Server) agyWaits(ctx context.Context, sess *term.Session, st *convoStat
 	defer cancel()
 	var screen string
 	var err error
-	if sess.Persistence == "herdr" {
+	if sess.CurrentPersistence() == "herdr" {
 		socket := s.herdrSocks.get(sess.ID)
 		if socket != "" {
 			var c *herdr.Client
@@ -583,7 +583,7 @@ func (s *Server) agyWaits(ctx context.Context, sess *term.Session, st *convoStat
 		}
 	} else {
 		var res sshx.ExecResult
-		res, err = sshx.Exec(rctx, sess.Client(), agyScreenCommand(sess.Persistence, b.Pane, ""), 256<<10, sshx.ExecOptions{})
+		res, err = sshx.Exec(rctx, sess.Client(), agyScreenCommand(sess.CurrentPersistence(), b.Pane, ""), 256<<10, sshx.ExecOptions{})
 		if err == nil {
 			screen = string(res.Out)
 		}

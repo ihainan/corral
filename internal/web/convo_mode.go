@@ -113,9 +113,9 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
 	ended.Add(1)
-	scrCmd := convoScreenCommand(sess.Persistence, pane, socket)
+	scrCmd := convoScreenCommand(sess.CurrentPersistence(), pane, socket)
 	if agent == "agy" {
-		scrCmd = agyScreenCommand(sess.Persistence, pane, socket)
+		scrCmd = agyScreenCommand(sess.CurrentPersistence(), pane, socket)
 	}
 	res, err := sshx.Exec(ctx, sess.Client(), scrCmd, 256<<10, sshx.ExecOptions{Release: ended.Done, Interactive: true, AwaitSlot: 2 * time.Second})
 	if err != nil {
@@ -147,7 +147,7 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 		// so a busy connection refuses immediately rather than pressing against a stale screen.
 		outBytes, err := s.runGated(ctx, sess, gatedReq{
 			Gate:    gate,
-			Mode:    sess.Persistence,
+			Mode:    sess.CurrentPersistence(),
 			Session: sess.CurrentTmuxSession(),
 			Pane:    pane,
 			Socket:  socket,

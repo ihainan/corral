@@ -232,7 +232,7 @@ func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess
 			release()
 		}()
 	}()
-	res, err := sshx.Exec(ctx, sess.Client(), convoColorScreenCommand(sess.Persistence, pane, socket), 512<<10, sshx.ExecOptions{Release: held.Done, Interactive: true, AwaitSlot: 2 * time.Second})
+	res, err := sshx.Exec(ctx, sess.Client(), convoColorScreenCommand(sess.CurrentPersistence(), pane, socket), 512<<10, sshx.ExecOptions{Release: held.Done, Interactive: true, AwaitSlot: 2 * time.Second})
 	if err != nil {
 		if errors.Is(err, sshx.ErrBusy) {
 			*outcome, *reason = "refused", "ssh_channels_busy"
@@ -311,7 +311,7 @@ func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess
 	if action == "clear" {
 		keys = []string{"ctrl+c"}
 	}
-	if sess.Persistence == "tmux" {
+	if sess.CurrentPersistence() == "tmux" {
 		if action == "clear" {
 			keys = []string{"C-c"}
 		} else {
@@ -333,7 +333,7 @@ func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess
 	// Enter or Ctrl+C after the user may have edited the input box.
 	_, err = s.runGated(ctx, sess, gatedReq{
 		Gate:      gate,
-		Mode:      sess.Persistence,
+		Mode:      sess.CurrentPersistence(),
 		Session:   sess.CurrentTmuxSession(),
 		Pane:      pane,
 		Socket:    socket,

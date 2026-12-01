@@ -354,7 +354,7 @@ exec python3 -I -c ` + sshx.QuoteShell(dvQueryScript) + ` "$@"`
 // integration for Devin), else none yet (no log: a new one, or one whose
 // agent runs elsewhere, Devin's background daemon).
 func (s *Server) devinSessionOf(sess *term.Session, p *convoProc, pane string) {
-	if p.sid == convoNoSession && sess.Persistence == "herdr" && p.log != "" {
+	if p.sid == convoNoSession && sess.CurrentPersistence() == "herdr" && p.log != "" {
 		if v := s.herdrSocks.sid(sess.ID, pane); devinSessionID.MatchString(v) {
 			p.sid = v
 		}

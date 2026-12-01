@@ -360,7 +360,7 @@ func (s *Server) apiConversationTurns(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	key := sess.ID + "\x00"
-	if sess.Persistence == "herdr" {
+	if sess.CurrentPersistence() == "herdr" {
 		key += pane
 	}
 	main := s.convos.peek(key)

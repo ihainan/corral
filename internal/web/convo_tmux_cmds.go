@@ -51,7 +51,7 @@ func (s *Server) tmuxCmdsOf(sess *term.Session) *cmdProber {
 // convoProcStatus says it) is told to its prober; what it left running, if
 // that is known (plain background commands and recognized CLI subagents).
 func (s *Server) tmuxCmdsTell(sess *term.Session, st *convoState) ([]bgCmd, []bgAgent) {
-	if sess.Persistence != "tmux" || (st.agent != "claude" && st.agent != "codex" && st.agent != "agy") || st.sub || st.bind == nil {
+	if sess.CurrentPersistence() != "tmux" || (st.agent != "claude" && st.agent != "codex" && st.agent != "agy") || st.sub || st.bind == nil {
 		return nil, nil
 	}
 	p := s.tmuxCmdsOf(sess)

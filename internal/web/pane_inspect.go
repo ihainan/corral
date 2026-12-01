@@ -227,7 +227,7 @@ func (s *Server) apiPaneInspect(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
-	switch sess.Persistence {
+	switch sess.CurrentPersistence() {
 	case "herdr":
 		if !herdrPaneID.MatchString(pane) {
 			writeError(w, http.StatusBadRequest, "bad_request", "valid pane id is required")
@@ -345,6 +345,6 @@ func (s *Server) apiPaneInspect(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, parsed)
 
 	default:
-		writeJSON(w, http.StatusOK, paneInspectResponse{Mode: sess.Persistence})
+		writeJSON(w, http.StatusOK, paneInspectResponse{Mode: sess.CurrentPersistence()})
 	}
 }

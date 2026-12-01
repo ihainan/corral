@@ -395,7 +395,7 @@ func gitPane(sess *term.Session, pane string) (string, bool) {
 	if len(pane) > gitPaneMax {
 		return "", false
 	}
-	if sess.Persistence != "herdr" {
+	if sess.CurrentPersistence() != "herdr" {
 		// (A tmux pane of its form is asked of — paneCwd; anything else, as none: its active one.)
 		if tmuxPaneID.MatchString(pane) {
 			return pane, true

@@ -611,7 +611,7 @@ func (s *Server) convoAgyModels(w http.ResponseWriter, ctx context.Context, sess
 		defer wg.Done()
 		sctx, scancel := context.WithTimeout(ctx, 8*time.Second)
 		defer scancel()
-		scrRes, serr := sshx.Exec(sctx, sess.Client(), agyScreenCommand(sess.Persistence, pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		scrRes, serr := sshx.Exec(sctx, sess.Client(), agyScreenCommand(sess.CurrentPersistence(), pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 		scr := scrRes.Out
 		if serr == nil {
 			liveModel, liveEffort = agyStatusModelEffort(string(scr))
@@ -664,7 +664,7 @@ func (s *Server) convoAgyModel(w http.ResponseWriter, ctx context.Context, sess 
 	}
 	// Read live colored screen once to verify idle + empty input AND learn current effort.
 	sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
-	rawRes, err := sshx.Exec(sctx, sess.Client(), agyColorScreenCommand(sess.Persistence, pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+	rawRes, err := sshx.Exec(sctx, sess.Client(), agyColorScreenCommand(sess.CurrentPersistence(), pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 	rawAnsi := rawRes.Out
 	scancel()
 	if err != nil {
@@ -737,7 +737,7 @@ func (s *Server) convoAgyEffort(w http.ResponseWriter, ctx context.Context, sess
 	defer func() { doneLock(); release() }()
 
 	sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
-	rawRes, err := sshx.Exec(sctx, sess.Client(), agyColorScreenCommand(sess.Persistence, pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+	rawRes, err := sshx.Exec(sctx, sess.Client(), agyColorScreenCommand(sess.CurrentPersistence(), pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 	rawAnsi := rawRes.Out
 	scancel()
 	if err != nil {
@@ -856,7 +856,7 @@ func (s *Server) runAgySlashSwitch(
 	}
 	_, err = s.runGated(ctx, sess, gatedReq{
 		Gate:      "afree:" + digest,
-		Mode:      sess.Persistence,
+		Mode:      sess.CurrentPersistence(),
 		Session:   sess.CurrentTmuxSession(),
 		Pane:      pane,
 		Socket:    socket,
@@ -916,7 +916,7 @@ poll:
 		// Fast 200ms confirmation poll inside the 3.5s deadline: intentionally
 		// AwaitSlot: 0 so a busy connection skips this tick and retries on the
 		// next iteration instead of burning 2s of the confirmation window.
-		scrRes, serr := sshx.Exec(pctx, sess.Client(), agyScreenCommand(sess.Persistence, pane, socket), 512<<10, sshx.ExecOptions{Interactive: true})
+		scrRes, serr := sshx.Exec(pctx, sess.Client(), agyScreenCommand(sess.CurrentPersistence(), pane, socket), 512<<10, sshx.ExecOptions{Interactive: true})
 		scr := scrRes.Out
 		pcancel()
 		if serr != nil {

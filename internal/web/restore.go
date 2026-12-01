@@ -474,10 +474,10 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 		out.outcome = "cancelled:revoked"
 		return
 	}
-	if sess.Persistence == store.PersistHerdr {
+	if sess.CurrentPersistence() == store.PersistHerdr {
 		go s.watchHerdr(sess, h)
 	}
-	if sess.Persistence == store.PersistTmux {
+	if sess.CurrentPersistence() == store.PersistTmux {
 		s.bindTmuxSessionIDOnAttach(parent, sess)
 	}
 	{

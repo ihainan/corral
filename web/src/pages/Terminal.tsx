@@ -53,7 +53,7 @@ import { useComposerFit } from '../terminal/autosize'
 import { useSession, VERSION_EVENT } from '../app'
 import { Rail, StatusBar, StatusItem, useWorkbench } from '../workbench'
 import { CorraldStatusBarItem } from '../components/CorraldStatusBarItem'
-import { applySessionFallbackMeta, dismissPlainHintHost, isSessionFallbackMeta, PLAIN_HINT_EVENT, shouldShowPlainHint } from '../terminal/accessHint'
+import { applySessionFallbackMeta, createSessionInfoGuard, dismissPlainHintHost, isSessionFallbackMeta, PLAIN_HINT_EVENT, shouldShowPlainHint, type SessionInfoGuard } from '../terminal/accessHint'
 import { geminiPath, shellPath } from '../terminal/paths'
 import { agentWho, BellFilter, ChimeCounter, chime, oscNotice } from '../terminal/chime'
 import { keyboardIsUp } from '../keyboard'
@@ -522,11 +522,18 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   }, [])
   const activeMods = (): Mods => ({ ctrl: mods.current.ctrl !== 'off', alt: mods.current.alt !== 'off', shift: false })
 
-  // Session metadata (host name, host id for reconnect).
+  // Session metadata (host name, host id for reconnect). Guarded by a
+  // monotonic sequence number so an older in-flight response never overwrites
+  // a newer refresh or a WebSocket plain-shell fallback notice.
+  const infoGuardRef = useRef<SessionInfoGuard | null>(null)
+  if (!infoGuardRef.current) infoGuardRef.current = createSessionInfoGuard()
   const loadInfo = useCallback(() => {
+    const guard = infoGuardRef.current!
+    const seq = guard.beginFetch()
     if (watch) {
       api<SessionInfo & { owner_name: string }>('GET', '/api/shared/' + id)
         .then((s) => {
+          if (!guard.acceptFetch(seq)) return
           setInfo(s)
           setOwner(s.owner_name)
         })
@@ -535,6 +542,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     }
     api<SessionInfo[]>('GET', '/api/sessions')
       .then((list) => {
+        if (!guard.acceptFetch(seq)) return
         const s = list.find((x) => x.id === id)
         if (s) {
           setInfo(s)
@@ -546,7 +554,10 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       })
       .catch(() => {})
   }, [id, watch])
-  useEffect(loadInfo, [loadInfo])
+  useEffect(() => {
+    loadInfo()
+    return () => infoGuardRef.current?.invalidate()
+  }, [loadInfo])
   const loadInfoRef = useRef(loadInfo)
   loadInfoRef.current = loadInfo
   // Kept current: a recording stops at its size limit, and others start or
@@ -1076,6 +1087,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       onMeta: (m) => {
         if (watch) return // herdr / session meta belongs to the owner
         if (isSessionFallbackMeta(m)) {
+          infoGuardRef.current?.applyFallback()
           setHerdr(null)
           setHerdrFresh(false)
           setInfo((cur) => applySessionFallbackMeta(cur, m))

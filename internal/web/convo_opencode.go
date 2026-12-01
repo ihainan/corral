@@ -454,7 +454,7 @@ func ocTitleFromPane(raw string) (string, bool) {
 // herdr/tmux and does not collide with another live OpenCode pane in the same
 // directory.
 func (s *Server) ocPaneTitle(sess *term.Session, pane, cwd string, l convoLocated) (string, bool) {
-	if sess.Persistence == "herdr" {
+	if sess.CurrentPersistence() == "herdr" {
 		snap, ok := s.herdrSocks.snapshotOf(sess.ID)
 		if !ok || snap == nil {
 			return "", false
@@ -497,7 +497,7 @@ func (s *Server) ocPaneTitle(sess *term.Session, pane, cwd string, l convoLocate
 		}
 		return title, true
 	}
-	if sess.Persistence == "tmux" && pane == l.tmuxActive {
+	if sess.CurrentPersistence() == "tmux" && pane == l.tmuxActive {
 		return ocTitleFromPane(l.tmuxTitle)
 	}
 	return "", false
@@ -518,7 +518,7 @@ func (s *Server) ocSessionOf(ctx context.Context, sess *term.Session, p *convoPr
 func (s *Server) ocSessionOfInteractive(ctx context.Context, sess *term.Session, p *convoProc, pane string, l convoLocated, interactive bool) (sid, why string, err error) {
 	// (OpenCode 2's: herdr is told by its background service, as the pane
 	// that began it — another's session, maybe: not taken.)
-	if sess.Persistence == "herdr" && !p.ocService {
+	if sess.CurrentPersistence() == "herdr" && !p.ocService {
 		if v := s.herdrSocks.sid(sess.ID, pane); ocSessionID.MatchString(v) {
 			return v, "", nil
 		}

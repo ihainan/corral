@@ -312,7 +312,7 @@ func (s *Server) devinSessionVerify(sess *term.Session, front *convoProc, pane s
 	if !devinSessionID.MatchString(front.sid) {
 		return "cannot_verify", "cannot verify Devin's session (no session lock held by this pane's process, e.g. daemon mode): reply in its terminal", false
 	}
-	if sess != nil && sess.Persistence == "herdr" && pane != "" && s != nil {
+	if sess != nil && sess.CurrentPersistence() == "herdr" && pane != "" && s != nil {
 		if herdrSID := s.herdrSocks.sid(sess.ID, pane); herdrSID != "" && herdrSID != front.sid {
 			return "cannot_verify", "Devin's session lock conflicts with herdr's session for this pane: reply in its terminal", false
 		}
@@ -384,7 +384,7 @@ func (s *Server) devinWaits(ctx context.Context, sess *term.Session, st *convoSt
 	defer cancel()
 	var screen string
 	var err error
-	if sess.Persistence == "herdr" {
+	if sess.CurrentPersistence() == "herdr" {
 		socket := s.herdrSocks.get(sess.ID)
 		if socket != "" {
 			var c *herdr.Client
@@ -404,7 +404,7 @@ func (s *Server) devinWaits(ctx context.Context, sess *term.Session, st *convoSt
 		}
 	} else {
 		var res sshx.ExecResult
-		res, err = sshx.Exec(rctx, sess.Client(), devinScreenCommand(sess.Persistence, b.Pane, ""), 256<<10, sshx.ExecOptions{})
+		res, err = sshx.Exec(rctx, sess.Client(), devinScreenCommand(sess.CurrentPersistence(), b.Pane, ""), 256<<10, sshx.ExecOptions{})
 		if err == nil {
 			screen = string(res.Out)
 		}
@@ -441,7 +441,7 @@ func (s *Server) notifyDevinWait(sess *term.Session, st *convoState, app *convo.
 	if title == "" && st.parser != nil {
 		title = st.parser.Title()
 	}
-	if sess.Persistence == "herdr" {
+	if sess.CurrentPersistence() == "herdr" {
 		if hp, ok := s.herdrSocks.paneOf(sess.ID, paneID); ok {
 			// If herdr itself already reports blocked, herdr's watcher already
 			// dispatched onHerdrTransition for this wait.

@@ -431,7 +431,7 @@ func (s *Server) cardPress(w http.ResponseWriter, ctx context.Context, sess *ter
 		*outcome, *reason = "refused", code
 		writeError(w, http.StatusConflict, code, why)
 	}
-	res, err := sshx.Exec(ctx, sess.Client(), convoColorScreenCommand(sess.Persistence, pane, socket), 512<<10, sshx.ExecOptions{Release: held.Done, Interactive: true, AwaitSlot: 2 * time.Second})
+	res, err := sshx.Exec(ctx, sess.Client(), convoColorScreenCommand(sess.CurrentPersistence(), pane, socket), 512<<10, sshx.ExecOptions{Release: held.Done, Interactive: true, AwaitSlot: 2 * time.Second})
 	if err != nil {
 		if errors.Is(err, sshx.ErrBusy) {
 			*outcome, *reason = "refused", "ssh_channels_busy"
@@ -493,14 +493,14 @@ func (s *Server) cardPress(w http.ResponseWriter, ctx context.Context, sess *ter
 	// so a busy connection refuses immediately rather than queuing a keystroke.
 	_, err = s.runGated(ctx, sess, gatedReq{
 		Gate:    "card:" + c.digest,
-		Mode:    sess.Persistence,
+		Mode:    sess.CurrentPersistence(),
 		Session: sess.CurrentTmuxSession(),
 		Pane:    pane,
 		Socket:  socket,
 		PID:     pid,
 		Start:   start,
 		SID:     sid,
-		Keys:    replyPress(sess.Persistence, []string{key}),
+		Keys:    replyPress(sess.CurrentPersistence(), []string{key}),
 		MaxOut:  sendOut,
 		Release: held.Done,
 		What:    "card",

@@ -166,7 +166,7 @@ func (s *Server) apiConversationImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := sess.ID + "\x00"
-	if sess.Persistence == "herdr" {
+	if sess.CurrentPersistence() == "herdr" {
 		key += pane
 	}
 	main := s.convos.peek(key)

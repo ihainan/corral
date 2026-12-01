@@ -42,7 +42,7 @@ func (s *Server) apiConversationReply(w http.ResponseWriter, r *http.Request) {
 func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *term.Session, pane, socket string, outcome, reason *string, release func()) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	res, err := sshx.Exec(ctx, sess.Client(), convoScreenJoinedCommand(sess.Persistence, pane, socket), 512<<10+unwrapMax+64, sshx.ExecOptions{Release: release, Interactive: true, AwaitSlot: 2 * time.Second})
+	res, err := sshx.Exec(ctx, sess.Client(), convoScreenJoinedCommand(sess.CurrentPersistence(), pane, socket), 512<<10+unwrapMax+64, sshx.ExecOptions{Release: release, Interactive: true, AwaitSlot: 2 * time.Second})
 	var shown []byte
 	var joined string
 	if err == nil {
@@ -152,7 +152,7 @@ func replyPress(mode string, keys []string) []string {
 // id is its server's, of that user on that host; a herdr pane's, its
 // server's (its socket on that host).
 func (s *Server) convoReplyKey(sess *term.Session, pane string) string {
-	if sess.Persistence == "tmux" {
+	if sess.CurrentPersistence() == "tmux" {
 		return fmt.Sprintf("tmux\x00%d\x00%d\x00%s", sess.OwnerID, sess.HostID, pane)
 	}
 	return fmt.Sprintf("herdr\x00%d\x00%d\x00%s\x00%s", sess.OwnerID, sess.HostID, s.herdrSocks.get(sess.ID), pane)
