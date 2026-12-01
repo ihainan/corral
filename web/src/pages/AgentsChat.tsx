@@ -974,16 +974,55 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cur?.key, cur?.s.id, pick?.s, pick?.pane, screen, active, holding])
+  // Summary notification jump (/agents?group=needs): show the agents list
+  // (on phone: list screen; on desktop/tablet: sidebar/picker), clear any
+  // search filter, and scroll to the "For you / 需要你" group once.
+  const [needsJump, setNeedsJump] = useState(() => (new URLSearchParams(location.search).get('group') === 'needs' ? 1 : 0))
+  const pendingNeedsScroll = useRef(needsJump > 0)
+  useEffect(() => {
+    if (!needsJump) return
+    pendingNeedsScroll.current = true
+    setSideQuery('')
+    if (stack) {
+      setScreen('list')
+    } else if (window.innerWidth >= 900) {
+      local.set('corral.convoSide', '1')
+      window.dispatchEvent(new Event('corral:convo-side'))
+    } else {
+      window.dispatchEvent(new Event(OPEN_PICKER))
+    }
+  }, [needsJump, stack])
+  useEffect(() => {
+    if (!pendingNeedsScroll.current) return
+    if (stack && screen !== 'list') return
+    const raf = requestAnimationFrame(() => {
+      const root = rootRef.current ?? document
+      const todo =
+        root.querySelector<HTMLElement>('[data-group="convo.group.todo"]') ??
+        root.querySelector<HTMLElement>('.convo-list-row.is-blocked') ??
+        root.querySelector<HTMLElement>('.convo-list-groups')
+      if (todo) {
+        todo.scrollIntoView({ block: 'start' })
+        if (entries.length > 0 || sessions !== null) pendingNeedsScroll.current = false
+      }
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [needsJump, stack, screen, entries.length, sessions])
+
   // The address says which (and, on a phone, which screen): back and
   // forward, a link within the app, a notification tapped.
   useEffect(() => {
     const follow = () => {
       if (location.pathname !== '/agents') return
-      named.current = !!new URLSearchParams(location.search).get('s')
+      const q = new URLSearchParams(location.search)
+      named.current = !!q.get('s')
+      if (q.get('group') === 'needs') {
+        setNeedsJump((n) => n + 1)
+      }
       const p = readPick(frontPick())
       setPick((was) => (was && p && was.s === p.s && (was.pane ?? '') === (p.pane ?? '') ? was : p))
       setGaveUp(false)
-      if (stack) setScreen(new URLSearchParams(location.search).get('s') ? 'chat' : 'list')
+      if (stack) setScreen(q.get('s') ? 'chat' : 'list')
     }
     const a = onNavigate(follow)
     // A notification tapped on a phone's list: the address it wrote in place

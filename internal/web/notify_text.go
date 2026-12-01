@@ -30,6 +30,7 @@ const (
 	alertDone         alertKind = "done"
 	alertHandled      alertKind = "handled"
 	alertSessionEnded alertKind = "session_ended"
+	alertTerminal     alertKind = "terminal"
 )
 
 type alertActionLabel struct {
@@ -49,6 +50,7 @@ var alertActions = map[alertKind]alertActionLabel{
 	alertDone:         {en: "Done", zh: "已完成", subEn: "Sub-agent done", subZh: "子智能体已完成"},
 	alertHandled:      {en: "Handled", zh: "已处理", subEn: "Sub-agent handled", subZh: "子智能体已处理"},
 	alertSessionEnded: {en: "Session ended", zh: "会话已结束", subEn: "Session ended", subZh: "会话已结束"},
+	alertTerminal:     {en: "Terminal alert", zh: "终端提醒", subEn: "Terminal alert", subZh: "终端提醒"},
 }
 
 const (
@@ -296,6 +298,18 @@ func cwdDirName(cwd string) string {
 		return ""
 	}
 	return path.Base(p)
+}
+
+// terminalSessionName chooses the human-readable name for a terminal alert:
+// Corral display name > named mux session > host display name.
+func terminalSessionName(info term.Info) string {
+	if s := strings.TrimSpace(info.DisplayName); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(info.MuxSession); s != "" && s != "default" {
+		return s
+	}
+	return strings.TrimSpace(info.HostName)
 }
 
 func alertContextLine(prog, progZh, host, workspace, taskEn, taskZh string) (string, string) {

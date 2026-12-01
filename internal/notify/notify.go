@@ -39,11 +39,16 @@ type Note struct {
 	Answer  string   `json:"answer,omitempty"` // a single-use token the buttons answer with
 	// Replace takes the place of an earlier alert with the same tag that is
 	// no longer true (an agent that stopped waiting): devices only, never
-	// collapsed or limited.
-	Replace bool `json:"-"`
+	// collapsed or limited. Serialized only when true so sw.js can dismiss
+	// any matching in-page alert.
+	Replace bool `json:"replace,omitempty"`
 	// Distinct is not collapsed with the last alert of its tag (another
 	// wait of the same agent); it still counts against the limit.
 	Distinct bool `json:"-"`
+	// Task / TaskZh optionally carry the agent or session display name for
+	// rate-limit summary notifications (not serialized to push payloads).
+	Task   string `json:"-"`
+	TaskZh string `json:"-"`
 	// Seq orders the alerts of a tag (set by Send): a device that gets an
 	// older one after a newer one (pushes can overtake each other) keeps
 	// showing the newer.
@@ -81,7 +86,10 @@ type Notifier struct {
 	minGap        time.Duration
 	sent          map[int64][]time.Time // per user, the alerts of the last rateWindow
 	rateMax       int                   // at most this many per user in rateWindow
-	lastSeq       int64                 // the last Note.Seq given
+	rateWindow    time.Duration         // sliding window for per-user rate limit
+	held          map[int64]*heldSummary // per user, alerts held past rateMax until window ends
+	stopped       bool
+	lastSeq       int64 // the last Note.Seq given
 	// Per user, the notes waiting to be delivered, in the order sent: one
 	// at a time, so a push service that keeps only the last note of a
 	// topic for an offline device keeps the newest. Webhooks have a line of
@@ -135,7 +143,7 @@ func New(ctx context.Context, st *store.Store, log *slog.Logger, opt Options) (*
 		// endpoint must not be able to bounce the gateway to another address.
 		http: &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{Proxy: http.ProxyFromEnvironment},
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-		recent: map[string]time.Time{}, minGap: 20 * time.Second, sent: map[int64][]time.Time{}, rateMax: 10, revoked: map[int64]uint64{}, sending: map[*sending]struct{}{}, loginValid: opt.LoginValid,
+		recent: map[string]time.Time{}, minGap: 20 * time.Second, sent: map[int64][]time.Time{}, rateMax: 10, rateWindow: defaultRateWindow, held: map[int64]*heldSummary{}, revoked: map[int64]uint64{}, sending: map[*sending]struct{}{}, loginValid: opt.LoginValid,
 	}, nil
 }
 
@@ -237,8 +245,105 @@ func (n *Notifier) CheckWebhook(raw string) error {
 	return ErrWebhookNotAllowed
 }
 
-// rateWindow is the window of the per-user limit (rateMax alerts in it).
-const rateWindow = time.Minute
+// defaultRateWindow is the window of the per-user limit (rateMax alerts in it).
+const (
+	defaultRateWindow = time.Minute
+	summaryMaxNames   = 5
+	summaryNameMax    = 24
+)
+
+type heldItem struct {
+	tag    string
+	nameEn string
+	nameZh string
+}
+
+type heldSummary struct {
+	items []heldItem
+	gen   uint64
+	timer *time.Timer
+}
+
+func clipRunes(s string, max int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= max || max <= 0 {
+		return string(r)
+	}
+	if max == 1 {
+		return "…"
+	}
+	return string(r[:max-1]) + "…"
+}
+
+func splitTitleTask(title string) string {
+	title = strings.TrimSpace(title)
+	if _, rest, ok := strings.Cut(title, "："); ok && strings.TrimSpace(rest) != "" {
+		return strings.TrimSpace(rest)
+	}
+	if _, rest, ok := strings.Cut(title, ": "); ok && strings.TrimSpace(rest) != "" {
+		return strings.TrimSpace(rest)
+	}
+	return title
+}
+
+func noteSummaryNames(note Note) (en, zh string) {
+	en = strings.TrimSpace(note.Task)
+	if en == "" {
+		en = splitTitleTask(note.Title)
+	}
+	if en == "" {
+		en = strings.TrimSpace(note.Tag)
+	}
+	zh = strings.TrimSpace(note.TaskZh)
+	if zh == "" {
+		zh = splitTitleTask(note.TitleZh)
+	}
+	if zh == "" {
+		zh = en
+	}
+	if en == "" {
+		en = zh
+	}
+	return clipRunes(en, summaryNameMax), clipRunes(zh, summaryNameMax)
+}
+
+func buildSummaryNote(items []heldItem) Note {
+	n := len(items)
+	namesEn := make([]string, 0, min(n, summaryMaxNames))
+	namesZh := make([]string, 0, min(n, summaryMaxNames))
+	for i := 0; i < n && i < summaryMaxNames; i++ {
+		namesEn = append(namesEn, items[i].nameEn)
+		namesZh = append(namesZh, items[i].nameZh)
+	}
+	var titleEn, titleZh string
+	if n <= summaryMaxNames {
+		if n == 1 {
+			titleEn = fmt.Sprintf("1 agent waiting: %s", namesEn[0])
+		} else {
+			titleEn = fmt.Sprintf("%d agents waiting: %s", n, strings.Join(namesEn, ", "))
+		}
+		titleZh = fmt.Sprintf("%d 个智能体在等你：%s", n, strings.Join(namesZh, "、"))
+	} else {
+		titleEn = fmt.Sprintf("%d agents waiting: %s and %d more", n, strings.Join(namesEn, ", "), n-summaryMaxNames)
+		titleZh = fmt.Sprintf("%d 个智能体在等你：%s 等 %d 个", n, strings.Join(namesZh, "、"), n)
+	}
+	return Note{
+		Title:   titleEn,
+		TitleZh: titleZh,
+		Body:    "Tap to view agents waiting for you.",
+		BodyZh:  "点击查看需要你处理的智能体。",
+		URL:     "/agents?group=needs",
+		Tag:     "summary",
+		Quiet:   false,
+	}
+}
+
+func (n *Notifier) window() time.Duration {
+	if n.rateWindow > 0 {
+		return n.rateWindow
+	}
+	return defaultRateWindow
+}
 
 // SetBadges tells how many agents wait for a person: each note sent says
 // it (Note.Badge). Set once, before any is sent. It is called under n.mu
@@ -258,27 +363,46 @@ func (n *Notifier) stampBadge(userID int64, note *Note) {
 // Send delivers a note to every channel the user set up, and says whether it
 // is on its way: bursts with the same tag inside minGap are collapsed, and a
 // user gets at most rateMax alerts a minute, so chatty programs cannot flood
-// a phone. A note that replaces an earlier one passes both; a distinct one
-// passes the first.
+// a phone. Notes past rateMax are held and collapsed into a single summary
+// alert when the window ends. A note that replaces an earlier one passes both;
+// a distinct one passes the first.
 func (n *Notifier) Send(ctx context.Context, userID int64, note Note) bool {
 	key := fmt.Sprintf("%d|%s", userID, note.Tag)
 	n.mu.Lock()
 	now := time.Now()
-	if !note.Replace {
+	win := n.window()
+	if note.Replace {
+		// If this tag was held for a summary, remove it: it is no longer waiting.
+		if h := n.held[userID]; h != nil && note.Tag != "" {
+			for i, it := range h.items {
+				if it.tag == note.Tag {
+					h.items = append(h.items[:i:i], h.items[i+1:]...)
+					break
+				}
+			}
+			if len(h.items) == 0 {
+				if h.timer != nil {
+					h.timer.Stop()
+				}
+				delete(n.held, userID)
+			}
+		}
+	} else {
 		if last, ok := n.recent[key]; ok && now.Sub(last) < n.minGap && !note.Distinct {
 			n.mu.Unlock()
 			return false
 		}
 		recent := n.sent[userID][:0]
 		for _, t := range n.sent[userID] {
-			if now.Sub(t) < rateWindow {
+			if now.Sub(t) < win {
 				recent = append(recent, t)
 			}
 		}
 		if len(recent) >= n.rateMax {
 			n.sent[userID] = recent
+			n.holdRateLimitedLocked(userID, note, now, recent[0].Add(win))
 			n.mu.Unlock()
-			n.log.Info("push: rate limited", "user", userID, "tag", note.Tag)
+			n.log.Info("push: rate limited, queued for summary", "user", userID, "tag", note.Tag)
 			return false
 		}
 		n.sent[userID] = append(recent, now)
@@ -291,12 +415,88 @@ func (n *Notifier) Send(ctx context.Context, userID int64, note Note) bool {
 			}
 		}
 		for u, ts := range n.sent {
-			if len(ts) == 0 || now.Sub(ts[len(ts)-1]) > rateWindow {
+			if len(ts) == 0 || now.Sub(ts[len(ts)-1]) > win {
 				delete(n.sent, u)
 			}
 		}
 	}
 	gen := n.revoked[userID]
+	pushIdle, hookIdle := n.enqueueLocked(ctx, userID, gen, now, note)
+	n.mu.Unlock()
+	n.startDrains(userID, pushIdle, hookIdle)
+	return true
+}
+
+// holdRateLimitedLocked records a rate-limited note for the end-of-window
+// summary (n.mu held).
+func (n *Notifier) holdRateLimitedLocked(userID int64, note Note, now, windowEnd time.Time) {
+	if n.stopped {
+		return
+	}
+	if n.held == nil {
+		n.held = map[int64]*heldSummary{}
+	}
+	nameEn, nameZh := noteSummaryNames(note)
+	h := n.held[userID]
+	if h == nil {
+		h = &heldSummary{gen: n.revoked[userID]}
+		n.held[userID] = h
+	}
+	updated := false
+	if note.Tag != "" {
+		for i := range h.items {
+			if h.items[i].tag == note.Tag {
+				h.items[i].nameEn, h.items[i].nameZh = nameEn, nameZh
+				updated = true
+				break
+			}
+		}
+	}
+	if !updated {
+		h.items = append(h.items, heldItem{tag: note.Tag, nameEn: nameEn, nameZh: nameZh})
+	}
+	if h.timer == nil {
+		delay := windowEnd.Sub(now)
+		if delay < time.Millisecond {
+			delay = time.Millisecond
+		}
+		gen := h.gen
+		h.timer = time.AfterFunc(delay, func() {
+			n.flushHeld(userID, gen)
+		})
+	}
+}
+
+// flushHeld sends the end-of-window summary note for userID if any alerts were
+// held back and the user was not revoked meanwhile.
+func (n *Notifier) flushHeld(userID int64, gen uint64) {
+	n.mu.Lock()
+	h := n.held[userID]
+	if n.stopped || h == nil || h.gen != gen || n.revoked[userID] != gen || len(h.items) == 0 {
+		if h != nil && h.gen == gen {
+			delete(n.held, userID)
+		}
+		n.mu.Unlock()
+		return
+	}
+	items := h.items
+	delete(n.held, userID)
+	now := time.Now()
+	win := n.window()
+	recent := n.sent[userID][:0]
+	for _, t := range n.sent[userID] {
+		if now.Sub(t) < win {
+			recent = append(recent, t)
+		}
+	}
+	n.sent[userID] = append(recent, now)
+	note := buildSummaryNote(items)
+	pushIdle, hookIdle := n.enqueueLocked(context.Background(), userID, gen, now, note)
+	n.mu.Unlock()
+	n.startDrains(userID, pushIdle, hookIdle)
+}
+
+func (n *Notifier) enqueueLocked(ctx context.Context, userID int64, gen uint64, now time.Time, note Note) (pushIdle, hookIdle bool) {
 	// (Under the lock: the alerts get increasing numbers, in microseconds,
 	// which a browser's numbers hold exactly.)
 	if t := now.UnixMicro(); t > n.lastSeq {
@@ -307,9 +507,12 @@ func (n *Notifier) Send(ctx context.Context, userID int64, note Note) bool {
 	note.Seq = n.lastSeq
 	n.stampBadge(userID, &note) // (with its number: a later note says a count no older)
 	item := queued{ctx: context.WithoutCancel(ctx), gen: gen, note: note}
-	pushIdle := n.pushes.add(userID, item)
-	hookIdle := !note.Replace && n.hooks.add(userID, item) // (a replacement is for devices only)
-	n.mu.Unlock()
+	pushIdle = n.pushes.add(userID, item)
+	hookIdle = !note.Replace && n.hooks.add(userID, item) // (a replacement is for devices only)
+	return pushIdle, hookIdle
+}
+
+func (n *Notifier) startDrains(userID int64, pushIdle, hookIdle bool) {
 	if pushIdle {
 		go n.drain(&n.pushes, userID, func(q queued) { n.deliver(q.ctx, userID, q.gen, q.note) })
 	}
@@ -320,7 +523,19 @@ func (n *Notifier) Send(ctx context.Context, userID int64, note Note) bool {
 			}
 		})
 	}
-	return true
+}
+
+// Stop cancels pending end-of-window summary timers (used on shutdown and in tests).
+func (n *Notifier) Stop() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.stopped = true
+	for u, h := range n.held {
+		if h.timer != nil {
+			h.timer.Stop()
+		}
+		delete(n.held, u)
+	}
 }
 
 // lines are the notes waiting per user, oldest first (guarded by n.mu); a
@@ -393,6 +608,12 @@ func (n *Notifier) Revoke(userID int64) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.revoked[userID]++
+	if h := n.held[userID]; h != nil {
+		if h.timer != nil {
+			h.timer.Stop()
+		}
+		delete(n.held, userID)
+	}
 	n.cancelSending(func(sd *sending) bool { return sd.userID == userID })
 }
 

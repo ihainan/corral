@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"sort"
@@ -305,6 +306,13 @@ var settingRules = map[string]func(json.RawMessage) bool{
 	"pinFixedOrder":       isBool,
 	"sidebarNestChildren": isBool,
 	"webhook":             webhookURL,
+	"notifyNeeds":         isBool,
+	"notifyFailed":        isBool,
+	"notifyDone":          isBool,
+	"notifyDoneSound":     isBool,
+	"notifySubagents":     oneOf("needs", "all", "off"),
+	"notifySubagentDelay": intOneOf(0, 30, 60, 120),
+	"notifyBells":         isBool,
 	"chime":               oneOf("off", "done", "all"),
 	"chimeTone":           oneOf("bell", "soft", "ping"),
 	"chimeBells":          isBool,
@@ -342,14 +350,29 @@ func intRange(lo, hi int) func(json.RawMessage) bool {
 	}
 }
 
-// webhookURL is empty (off) or an https URL without spaces; whether its
-// prefix is allowed is checked when sending.
+func intOneOf(vals ...int) func(json.RawMessage) bool {
+	return func(raw json.RawMessage) bool {
+		var v int
+		return json.Unmarshal(raw, &v) == nil && slices.Contains(vals, v) && strings.TrimSpace(string(raw)) == strconv.Itoa(v)
+	}
+}
+
+// webhookURL is empty (off) or an http(s) URL without spaces or control
+// characters; whether webhooks are enabled and the prefix is allowed is
+// checked in apiPatchSettings and when sending.
 func webhookURL(raw json.RawMessage) bool {
 	var v string
 	if json.Unmarshal(raw, &v) != nil || len(v) > 2048 {
 		return false
 	}
-	return v == "" || (strings.HasPrefix(v, "https://") && len(v) > len("https://") && !strings.ContainsAny(v, " \t\r\n"))
+	if v == "" {
+		return true
+	}
+	if strings.ContainsAny(v, " \t\r\n") || strings.ContainsFunc(v, unicode.IsControl) {
+		return false
+	}
+	u, err := url.Parse(v)
+	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && u.User == nil && u.Opaque == ""
 }
 
 // customKeys are the user's own keys on the key bar: at most maxCustomKeys
@@ -502,8 +525,12 @@ func (s *Server) apiGetSettings(w http.ResponseWriter, r *http.Request) {
 	if json.Unmarshal([]byte(data), &obj) != nil || obj == nil {
 		obj = map[string]json.RawMessage{}
 	}
+	webhooksOn := s.notifier != nil && s.notifier.WebhooksEnabled()
 	out := map[string]json.RawMessage{}
 	for k, v := range obj {
+		if k == "webhook" && !webhooksOn {
+			continue
+		}
 		if validSetting(k, v) { // stored before validation existed: skip what no longer passes
 			out[k] = v
 		}
@@ -535,6 +562,18 @@ func (s *Server) apiPatchSettings(w http.ResponseWriter, r *http.Request) {
 		if !validSetting(k, v) {
 			writeError(w, http.StatusBadRequest, "bad_setting", "unknown setting or invalid value: "+k)
 			return
+		}
+		if k == "webhook" {
+			if s.notifier == nil || !s.notifier.WebhooksEnabled() {
+				writeError(w, http.StatusForbidden, "webhooks_disabled", "webhooks are not enabled by the administrator")
+				return
+			}
+			var rawURL string
+			_ = json.Unmarshal(v, &rawURL)
+			if rawURL != "" && s.notifier.CheckWebhook(rawURL) != nil {
+				writeError(w, http.StatusUnprocessableEntity, "webhook_not_allowed", "webhook URL is not allowed by the administrator")
+				return
+			}
 		}
 	}
 	var accepted, superseded []string
@@ -634,6 +673,7 @@ func (s *Server) apiPatchSettings(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
+	s.invalidateNotifyPrefs(currentUser(r).ID)
 	sort.Strings(accepted)
 	sort.Strings(superseded)
 	writeJSON(w, http.StatusOK, map[string]any{"accepted": accepted, "superseded": superseded})

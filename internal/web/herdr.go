@@ -505,31 +505,50 @@ func (h *herdrSockets) setServer(id, key string, owner int64, latest func() (*he
 	h.server[id] = watchedServer{key, owner, latest, again}
 }
 
-// snapshotsOf: the last snapshot of each herdr server a person's sessions
-// watch now, each server once (the one its watchers read last: another may
-// be behind, reconnecting say).
-func (h *herdrSockets) snapshotsOf(owner int64) []*herdr.Snapshot {
+type snapshotWithLineage struct {
+	snap *herdr.Snapshot
+	lt   *lineageTracker
+}
+
+func (h *herdrSockets) snapshotsOfWithLineage(owner int64) []snapshotWithLineage {
 	h.mu.Lock()
-	var ws []watchedServer
-	for _, w := range h.server {
+	type entry struct {
+		w  watchedServer
+		lt *lineageTracker
+	}
+	var ws []entry
+	for sid, w := range h.server {
 		if w.owner == owner {
-			ws = append(ws, w)
+			ws = append(ws, entry{w: w, lt: h.lineage[sid]})
 		}
 	}
 	h.mu.Unlock()
 	type read struct {
 		snap *herdr.Snapshot
+		lt   *lineageTracker
 		at   time.Time
 	}
 	best := map[string]read{}
-	for _, w := range ws {
-		if snap, at := w.latest(); snap != nil && (best[w.key].snap == nil || at.After(best[w.key].at)) {
-			best[w.key] = read{snap, at}
+	for _, e := range ws {
+		if snap, at := e.w.latest(); snap != nil && (best[e.w.key].snap == nil || at.After(best[e.w.key].at)) {
+			best[e.w.key] = read{snap: snap, lt: e.lt, at: at}
 		}
 	}
-	out := make([]*herdr.Snapshot, 0, len(best))
+	out := make([]snapshotWithLineage, 0, len(best))
 	for _, r := range best {
-		out = append(out, r.snap)
+		out = append(out, snapshotWithLineage{snap: r.snap, lt: r.lt})
+	}
+	return out
+}
+
+// snapshotsOf: the last snapshot of each herdr server a person's sessions
+// watch now, each server once (the one its watchers read last: another may
+// be behind, reconnecting say).
+func (h *herdrSockets) snapshotsOf(owner int64) []*herdr.Snapshot {
+	items := h.snapshotsOfWithLineage(owner)
+	out := make([]*herdr.Snapshot, 0, len(items))
+	for _, item := range items {
+		out = append(out, item.snap)
 	}
 	return out
 }

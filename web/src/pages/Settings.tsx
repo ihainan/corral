@@ -1,10 +1,10 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { ArrowLeft, Bot, Brain, ChevronDown, ChevronRight, Film, Gauge, Keyboard, KeyRound, Languages, LogOut, Minus, Plus, ScrollText, Search, SlidersHorizontal, SquareTerminal, User, Users, X } from 'lucide-react'
 import { disablePush, enablePush, pushState, syncPush, type PushState } from '../push'
 import { api, ApiError, authGen, errorText, type Me } from '../api'
 import { getLang, hasKey, setLang, t, type I18nKey, type Lang } from '../i18n'
 import { reloadPage } from '../leaveGuard'
-import { setPrefs, setPrefsNow, usePrefs } from '../prefs'
+import { savePrefStrict, setPrefs, setPrefsNow, usePrefs } from '../prefs'
 import { triggerCorraldHintsCheck } from '../corraldApi'
 import { navigate } from '../router'
 import { rememberSettingsScroll, signOut, takeSettingsScroll, useSession } from '../app'
@@ -55,7 +55,7 @@ interface SettingsCatDef {
 
 const SETTINGS_CATS: SettingsCatDef[] = [
   { id: 'general', group: 'general', labelKey: 'settings.cat.general', keywords: 'appearance theme dark light system language confirm leave close tab cmd+w ctrl+w 中文 english 外观 主题 深色 浅色 语言 关闭 离开 确认 误关', icon: (p) => <SlidersHorizontal {...p} /> },
-  { id: 'chat', group: 'general', labelKey: 'settings.cat.chat', keywords: 'chat mode agents composer enter send newline pinned thought thinking translate summarize model api key chime sound bell tone notification push alert 对话 智能体 回车 换行 置顶 思考 翻译 总结 模型 密钥 提示音 铃声 推送 通知', icon: (p) => <Bot {...p} /> },
+  { id: 'chat', group: 'general', labelKey: 'settings.cat.chat', keywords: 'chat mode agents composer enter send newline pinned thought thinking translate summarize model api key chime sound bell tone notification push alert subagent delay webhook failed done 对话 智能体 回车 换行 置顶 思考 翻译 总结 模型 密钥 提示音 铃声 推送 通知 子智能体 延迟 出错 完成 终端 响铃', icon: (p) => <Bot {...p} /> },
   { id: 'terminal', group: 'terminal', labelKey: 'settings.cat.terminal', keywords: 'terminal theme scheme color font size webgl screen reader clipboard option meta alt 终端 配色 字体 剪贴板 读屏', icon: (p) => <SquareTerminal {...p} /> },
   { id: 'touch', group: 'terminal', labelKey: 'settings.cat.touch', keywords: 'touch keybar keyboard custom keys macro 触控 键栏 按键 自定义 快捷键', icon: (p) => <Keyboard {...p} /> },
   { id: 'account', group: 'account', labelKey: 'settings.cat.account', keywords: 'account profile display name password sso oidc 2fa totp two step sign out logout notices helper daemon corrald hint 账户 密码 登录 两步验证 退出 声明 辅助进程 提示', icon: (p) => <User {...p} /> },
@@ -1529,18 +1529,50 @@ function PasswordDialog({ onClose }: { onClose: () => void }) {
   )
 }
 
-type PushInfo = { enabled: boolean; public_key?: string; devices?: { id: number; user_agent: string; created_at: number }[] }
+type PushInfo = {
+  enabled: boolean
+  public_key?: string
+  webhooks?: boolean
+  devices?: { id: number; user_agent: string; created_at: number }[]
+}
 
 // What the notification section shows: a server-side reason it cannot work,
 // a browser state, or "registered" only once the server has confirmed it.
 type PushView = PushState | 'loading' | 'load-failed' | 'unregistered'
 
+function validWebhookInput(raw: string): boolean {
+  if (raw === '') return true
+  if (raw.length > 2048 || /\s/.test(raw)) return false
+  try {
+    const u = new URL(raw)
+    return (u.protocol === 'https:' || u.protocol === 'http:') && !!u.hostname && !u.username && !u.password
+  } catch {
+    return false
+  }
+}
+
 function PushSection() {
   const toast = useToast()
+  const prefs = usePrefs()
+  const subagentsId = useId()
+  const subdelayId = useId()
+  const webhookId = useId()
   const [info, setInfo] = useState<PushInfo | null>(null)
   const [view, setView] = useState<PushView>('loading')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [webhookDraft, setWebhookDraft] = useState(prefs.webhook)
+  const [webhookBusy, setWebhookBusy] = useState(false)
+  const [webhookErr, setWebhookErr] = useState('')
+  const syncedWebhookRef = useRef(prefs.webhook)
+
+  useEffect(() => {
+    if (prefs.webhook !== syncedWebhookRef.current) {
+      syncedWebhookRef.current = prefs.webhook
+      setWebhookDraft(prefs.webhook)
+      setWebhookErr('')
+    }
+  }, [prefs.webhook])
 
   const refresh = async () => {
     setError('')
@@ -1576,31 +1608,53 @@ function PushSection() {
     }
   }
 
-  let body: ReactNode = null
-  if (view === 'loading') body = <p className="loading">{t('common.loading')}</p>
-  else if (view === 'load-failed')
-    body = (
-      <p className="inline-error" role="alert">
-        <span>{t('common.loadFailed')}</span>
-        <button className="link-btn" onClick={refresh}>{t('common.retry')}</button>
-      </p>
-    )
-  else if (info && !info.enabled) body = <p className="hint">{t('push.unavailable')}</p>
-  else if (view === 'needs-home-screen') body = <p className="hint">{t('push.needsHomeScreen')}</p>
-  else if (view === 'unsupported') body = <p className="hint">{t('push.unsupported')}</p>
+  const submitWebhook = async (raw: string) => {
+    if (webhookBusy) return
+    const next = raw.replace(/[\r\n]+/g, '').trim()
+    if (!validWebhookInput(next)) {
+      setWebhookErr(t('push.webhookInvalid'))
+      return
+    }
+    setWebhookBusy(true)
+    setWebhookErr('')
+    try {
+      await savePrefStrict('webhook', next)
+      syncedWebhookRef.current = next
+      setWebhookDraft(next)
+      toast(t(next ? 'push.webhookSaved' : 'push.webhookCleared'))
+    } catch (e) {
+      if (e instanceof ApiError) {
+        if (e.code === 'webhooks_disabled') setWebhookErr(t('push.webhookDisabled'))
+        else if (e.code === 'webhook_not_allowed') setWebhookErr(t('push.webhookNotAllowed'))
+        else if (e.code === 'bad_setting') setWebhookErr(t('push.webhookInvalid'))
+        else setWebhookErr(errorText(e))
+      } else {
+        setWebhookErr(errorText(e))
+      }
+    } finally {
+      setWebhookBusy(false)
+    }
+  }
+
+  const webhookTrimmed = webhookDraft.replace(/[\r\n]+/g, '').trim()
+  const webhookDirty = webhookTrimmed !== prefs.webhook
+
+  let deviceBody: ReactNode = null
+  if (view === 'needs-home-screen') deviceBody = <p className="hint push-device-note">{t('push.needsHomeScreen')}</p>
+  else if (view === 'unsupported') deviceBody = <p className="hint push-device-note">{t('push.unsupported')}</p>
   // Blocked in the browser: said plainly, with a way to look again once
   // allowed there (not as an error of ours — ux1101 PG-22).
   else if (view === 'denied')
-    body = (
-      <p className="hint push-denied">
+    deviceBody = (
+      <p className="hint push-denied push-device-note">
         <span>{t('push.denied')}</span>{' '}
         <button type="button" className="link-btn" onClick={() => void refresh()}>{t('push.recheck')}</button>
       </p>
     )
   else {
     const on = view === 'on'
-    body = (
-      <div className="settings-group">
+    deviceBody = (
+      <>
         <label className="setting">
           <span className="setting-label">
             <span>{t('push.thisDevice')}</span>
@@ -1628,6 +1682,7 @@ function PushSection() {
         {on && (
           <Setting label={t('push.test')} hint={t('push.testHint')}>
             <button
+              type="button"
               className="btn"
               disabled={busy}
               onClick={() =>
@@ -1640,6 +1695,135 @@ function PushSection() {
               {t('push.testSend')}
             </button>
           </Setting>
+        )}
+      </>
+    )
+  }
+
+  let body: ReactNode = null
+  if (view === 'loading') body = <p className="loading">{t('common.loading')}</p>
+  else if (view === 'load-failed')
+    body = (
+      <p className="inline-error" role="alert">
+        <span>{t('common.loadFailed')}</span>
+        <button type="button" className="link-btn" onClick={refresh}>{t('common.retry')}</button>
+      </p>
+    )
+  else if (info && !info.enabled) body = <p className="hint">{t('push.unavailable')}</p>
+  else {
+    body = (
+      <div className="settings-group">
+        {deviceBody}
+        <Switch
+          label={t('push.notifyNeeds')}
+          hint={t('push.notifyNeedsHint')}
+          checked={prefs.notifyNeeds}
+          onChange={(v) => setPrefs({ notifyNeeds: v })}
+        />
+        <Switch
+          label={t('push.notifyFailed')}
+          hint={t('push.notifyFailedHint')}
+          checked={prefs.notifyFailed}
+          onChange={(v) => setPrefs({ notifyFailed: v })}
+        />
+        <Switch
+          label={t('push.notifyDone')}
+          hint={t('push.notifyDoneHint')}
+          checked={prefs.notifyDone}
+          onChange={(v) => setPrefs({ notifyDone: v })}
+        />
+        {prefs.notifyDone && (
+          <Switch
+            label={t('push.notifyDoneSound')}
+            hint={t('push.notifyDoneSoundHint')}
+            checked={prefs.notifyDoneSound}
+            onChange={(v) => setPrefs({ notifyDoneSound: v })}
+          />
+        )}
+        <Setting label={t('push.subagents')} hint={t('push.subagentsHint')} id={subagentsId}>
+          <Seg
+            labelledBy={subagentsId}
+            value={prefs.notifySubagents}
+            options={[
+              ['needs', t('push.subagentsNeeds')],
+              ['all', t('push.subagentsAll')],
+              ['off', t('push.subagentsOff')],
+            ]}
+            onChange={(v) => setPrefs({ notifySubagents: v })}
+          />
+        </Setting>
+        {prefs.notifySubagents !== 'off' && (
+          <Setting label={t('push.subagentDelay')} hint={t('push.subagentDelayHint')} id={subdelayId}>
+            <Seg
+              labelledBy={subdelayId}
+              value={String(prefs.notifySubagentDelay)}
+              options={[
+                ['0', t('push.delay0')],
+                ['30', t('push.delay30')],
+                ['60', t('push.delay60')],
+                ['120', t('push.delay120')],
+              ]}
+              onChange={(v) => setPrefs({ notifySubagentDelay: Number(v) as 0 | 30 | 60 | 120 })}
+            />
+          </Setting>
+        )}
+        <Switch
+          label={t('push.notifyBells')}
+          hint={t('push.notifyBellsHint')}
+          checked={prefs.notifyBells}
+          onChange={(v) => setPrefs({ notifyBells: v })}
+        />
+        {info?.webhooks && (
+          <div className="setting setting-stack">
+            <div className="setting-label">
+              <label htmlFor={webhookId}>{t('push.webhook')}</label>
+              <span className="hint">{t('push.webhookHint')}</span>
+            </div>
+            <div className="push-webhook-wrap">
+              <textarea
+                id={webhookId}
+                className="input mono push-webhook-input"
+                rows={2}
+                value={webhookDraft}
+                onChange={(e) => {
+                  setWebhookDraft(e.target.value.replace(/[\r\n]+/g, ''))
+                  setWebhookErr('')
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    if (webhookDirty) void submitWebhook(webhookDraft)
+                  }
+                }}
+                placeholder={t('push.webhookPlaceholder')}
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                aria-invalid={!!webhookErr}
+              />
+              <div className="push-webhook-acts">
+                {(prefs.webhook || webhookDraft) && (
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={webhookBusy}
+                    onClick={() => void submitWebhook('')}
+                  >
+                    {t('push.webhookClear')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={webhookBusy || !webhookDirty}
+                  onClick={() => void submitWebhook(webhookDraft)}
+                >
+                  {t(webhookBusy ? 'common.saving' : 'common.save')}
+                </button>
+              </div>
+              {webhookErr && <p className="err push-webhook-err" role="alert">{webhookErr}</p>}
+            </div>
+          </div>
         )}
       </div>
     )

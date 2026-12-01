@@ -5840,7 +5840,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
           return items
         }
         return (
-          <div key={g.id} className={'convo-list-group' + (g.tree ? ' is-tree' : '')} role="group" aria-label={label}>
+          <div key={g.id} data-group={g.id} className={'convo-list-group' + (g.tree ? ' is-tree' : '')} role="group" aria-label={label}>
             {g.tree ? (
               <button
                 type="button"

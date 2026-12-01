@@ -46,6 +46,9 @@ func (s *Server) lastAnswer(sess *term.Session, tr herdr.Transition, round int64
 			return t
 		}
 	}
+	if sess == nil || sess.Client() == nil {
+		return ""
+	}
 	if a := strings.ToLower(tr.Pane.Agent); a == "agy" || strings.Contains(a, "antigravity") {
 		return s.agyLastAnswer(sess, tr.Pane)
 	}

@@ -142,6 +142,9 @@ func (s *Server) chimeOn(sess *term.Session, tr herdr.Transition) {
 		// (Waiting for the person: what comes after it is news, as after
 		// work — review592-1.)
 		c.working(tr.Pane.ID)
+		if _, isSub := s.paneParent(sess.ID, tr.Pane.ID); isSub && s.notifyPrefs(sess.OwnerID).NotifySubagents == "off" {
+			return
+		}
 		c.add(tr.Pane.ID, true)
 	// (Idle, not done: it finished in sight in herdr — the agents page shows
 	// it there, say. Finished all the same. From waiting for the person:
@@ -184,13 +187,16 @@ func (s *Server) chimeOn(sess *term.Session, tr herdr.Transition) {
 				}
 				round = x.n
 			}
-			// Subagent completion does not chime (only updates the sidebar).
+			// Subagent completion does not chime unless notifySubagents == "all".
 			// If lineage is not yet confirmed, wait up to lineageConfirmWait
 			// (bound to the session's lifetime so closing it aborts cleanly).
 			sctx, scancel := sessionCtx(sess)
 			_, isSub := s.paneParentWait(sctx, sess.ID, tr.Pane.ID)
 			scancel()
-			if isSub || !sessRunning(sess) {
+			if !sessRunning(sess) {
+				return
+			}
+			if isSub && s.notifyPrefs(sess.OwnerID).NotifySubagents != "all" {
 				return
 			}
 			c.addRound(tr.Pane.ID, sid, round)

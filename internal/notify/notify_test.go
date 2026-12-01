@@ -33,6 +33,7 @@ func newTestNotifier(t *testing.T, opt Options) (*Notifier, *store.Store) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(n.Stop)
 	return n, st
 }
 
@@ -385,4 +386,164 @@ func TestNotesSayTheBadge(t *testing.T) {
 			t.Fatalf("user %d: %s, want %s in it", u, b, want)
 		}
 	}
+}
+
+func TestRateLimitSummaryDeliversAllNames(t *testing.T) {
+	type hookPayload struct {
+		Title string `json:"title"`
+		Body  string `json:"body"`
+		URL   string `json:"url"`
+	}
+	var mu sync.Mutex
+	var got []hookPayload
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var b hookPayload
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		mu.Lock()
+		got = append(got, b)
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	n, st := newTestNotifier(t, Options{WebhookPrefixes: []string{srv.URL + "/"}, WebhookChinese: true})
+	n.http.Transport = srv.Client().Transport
+	n.rateMax = 2
+	n.rateWindow = 80 * time.Millisecond
+
+	ctx := context.Background()
+	u, err := st.CreateUser(ctx, "alice", "", "x", store.RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveUserSettings(ctx, u.ID, `{"webhook":"`+srv.URL+`/hook"}`); err != nil {
+		t.Fatal(err)
+	}
+
+	// First 2 pass immediately; next 3 (A, B, C) are rate-limited and held.
+	if !n.Send(ctx, u.ID, Note{Title: "Approval needed: X1", TitleZh: "需要批准：X1", Task: "X1", TaskZh: "X1", Tag: "t1", URL: "/agents?s=s1&pane=p1"}) {
+		t.Fatal("first note should pass")
+	}
+	if !n.Send(ctx, u.ID, Note{Title: "Approval needed: X2", TitleZh: "需要批准：X2", Task: "X2", TaskZh: "X2", Tag: "t2", URL: "/agents?s=s1&pane=p2"}) {
+		t.Fatal("second note should pass")
+	}
+	for _, name := range []string{"A", "B", "C"} {
+		if n.Send(ctx, u.ID, Note{Title: "Approval needed: " + name, TitleZh: "需要批准：" + name, Task: name, TaskZh: name, Tag: "tag-" + name, URL: "/agents?s=s1&pane=" + name}) {
+			t.Fatalf("note %s should have been rate-limited", name)
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		count := len(got)
+		mu.Unlock()
+		if count >= 3 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 3 {
+		t.Fatalf("got %d delivered notes (%+v), want 3 (2 immediate + 1 summary)", len(got), got)
+	}
+	summary := got[2]
+	if summary.Title != "3 个智能体在等你：A、B、C" {
+		t.Fatalf("summary title = %q, want %q", summary.Title, "3 个智能体在等你：A、B、C")
+	}
+	if summary.URL != "/agents?group=needs" {
+		t.Fatalf("summary URL = %q, want /agents?group=needs", summary.URL)
+	}
+}
+
+func TestRateLimitSummaryTruncatesManyNames(t *testing.T) {
+	items := make([]heldItem, 0, 8)
+	for _, name := range []string{"A", "B", "C", "D", "E", "F", "G", "H"} {
+		items = append(items, heldItem{tag: "t-" + name, nameEn: name, nameZh: name})
+	}
+	note := buildSummaryNote(items)
+	if note.Tag != "summary" || note.URL != "/agents?group=needs" {
+		t.Fatalf("unexpected summary metadata: tag=%q url=%q", note.Tag, note.URL)
+	}
+	wantZh := "8 个智能体在等你：A、B、C、D、E 等 8 个"
+	if note.TitleZh != wantZh {
+		t.Fatalf("TitleZh = %q, want %q", note.TitleZh, wantZh)
+	}
+	wantEn := "8 agents waiting: A, B, C, D, E and 3 more"
+	if note.Title != wantEn {
+		t.Fatalf("Title = %q, want %q", note.Title, wantEn)
+	}
+}
+
+func TestRateLimitSummaryDedupsAndClearsOnReplaceAndRevoke(t *testing.T) {
+	type hookPayload struct {
+		Title string `json:"title"`
+		URL   string `json:"url"`
+	}
+	var mu sync.Mutex
+	var got []hookPayload
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var b hookPayload
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		mu.Lock()
+		got = append(got, b)
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	n, st := newTestNotifier(t, Options{WebhookPrefixes: []string{srv.URL + "/"}, WebhookChinese: true})
+	n.http.Transport = srv.Client().Transport
+	n.rateMax = 1
+	n.rateWindow = 80 * time.Millisecond
+
+	ctx := context.Background()
+	u, _ := st.CreateUser(ctx, "bob", "", "x", store.RoleMember)
+	_ = st.SaveUserSettings(ctx, u.ID, `{"webhook":"`+srv.URL+`/hook"}`)
+
+	n.Send(ctx, u.ID, Note{Title: "First", TitleZh: "第一", Task: "First", TaskZh: "第一", Tag: "t0"})
+	// Held: Alpha (twice with same tag -> deduped), Beta (then replaced -> removed), Gamma.
+	n.Send(ctx, u.ID, Note{Title: "Approval needed: Alpha", TitleZh: "需要批准：Alpha", Task: "Alpha", TaskZh: "Alpha", Tag: "t-a"})
+	n.Send(ctx, u.ID, Note{Title: "Approval needed: Alpha", TitleZh: "需要批准：Alpha", Task: "Alpha", TaskZh: "Alpha", Tag: "t-a"})
+	n.Send(ctx, u.ID, Note{Title: "Approval needed: Beta", TitleZh: "需要批准：Beta", Task: "Beta", TaskZh: "Beta", Tag: "t-b"})
+	n.Send(ctx, u.ID, Note{Title: "Approval needed: Gamma", TitleZh: "需要批准：Gamma", Task: "Gamma", TaskZh: "Gamma", Tag: "t-g"})
+	// Beta gets handled before the window ends.
+	n.Send(ctx, u.ID, Note{Title: "Handled: Beta", TitleZh: "已处理：Beta", Tag: "t-b", Replace: true, Quiet: true})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		count := len(got)
+		mu.Unlock()
+		if count >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	if len(got) != 2 {
+		mu.Unlock()
+		t.Fatalf("got %d webhook notes (%+v), want 2", len(got), got)
+	}
+	if got[1].Title != "2 个智能体在等你：Alpha、Gamma" {
+		title := got[1].Title
+		mu.Unlock()
+		t.Fatalf("summary title = %q, want %q", title, "2 个智能体在等你：Alpha、Gamma")
+	}
+	mu.Unlock()
+
+	// Verify Revoke cancels any pending summary.
+	u2, _ := st.CreateUser(ctx, "carol", "", "x", store.RoleMember)
+	_ = st.SaveUserSettings(ctx, u2.ID, `{"webhook":"`+srv.URL+`/hook"}`)
+	n.Send(ctx, u2.ID, Note{Title: "One", Tag: "c0"})
+	n.Send(ctx, u2.ID, Note{Title: "Held", Task: "Held", TaskZh: "Held", Tag: "c1"})
+	n.Revoke(u2.ID)
+	time.Sleep(150 * time.Millisecond)
+	n.mu.Lock()
+	if _, still := n.held[u2.ID]; still {
+		n.mu.Unlock()
+		t.Fatal("revoked user still had held summary")
+	}
+	n.mu.Unlock()
 }

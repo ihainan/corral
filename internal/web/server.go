@@ -88,8 +88,11 @@ type Server struct {
 	fwd                    *forwarder
 	code                   codeServers
 	vis                    visibility
-	looks                  paneLooks  // (agents shown on an agents page now: see paneWatched)
-	waitAlerts             waitAlerts // "needs you" alerts shown, to replace when no longer true
+	looks                  paneLooks        // (agents shown on an agents page now: see paneWatched)
+	waitAlerts             waitAlerts       // "needs you" alerts shown, to replace when no longer true
+	notifyPrefsCache       notifyPrefsCache // per-user cached notification preferences (invalidated on settings write)
+	herdrAlertMu           sync.Mutex
+	herdrAlertAt           map[string]time.Time // session ID → last agent notification time (for 3s bell dedup)
 	translateFlight        translateFlightState
 	translateClient        *http.Client // test hook; nil uses translateDefaultClient
 	translateClientOnce    sync.Once
@@ -195,6 +198,7 @@ func New(d Deps) *Server {
 		s.closeUserForwards(userID)
 		s.forgetUserCode(userID)
 		s.corraldHints.forgetUser(userID)
+		s.invalidateNotifyPrefs(userID)
 		if s.notifier != nil {
 			s.notifier.Revoke(userID)
 		}

@@ -142,20 +142,139 @@ async function setAccount(id) {
   }
 }
 
+// "At the computer" in-page handoff does NOT apply on phones: phones always
+// receive OS notifications even if a Corral page happens to be focused.
+// Tablets (iPad / Android tablets without "Mobile") and desktop browsers are
+// eligible to display alerts in-page when a Corral window is focused.
+function isPhoneDevice(nav) {
+  if (!nav) return false
+  if (nav.userAgentData && typeof nav.userAgentData.mobile === 'boolean') {
+    return nav.userAgentData.mobile
+  }
+  const ua = String(nav.userAgent || '')
+  return /iPhone|iPod|Android.*Mobile|Windows Phone|Mobile Safari/i.test(ua) && !/iPad/i.test(ua)
+}
+
+// Web Push subscriptions require userVisibleOnly: true.
+// - Chromium desktop/tablet exempts a push when a window client of this origin
+//   is focused and visible (no forced background-update banner).
+// - Safari (WebKit) and Firefox strictly require showNotification() on every
+//   push even when focused (Safari revokes permission after 3 silent pushes).
+//   On those browsers we still hand off to the focused page and also show a
+//   silent fallback notification so the subscription stays valid.
+function requiresSystemNotificationWhenFocused(nav) {
+  const ua = String((nav && nav.userAgent) || '')
+  if (!ua) return false
+  if (/Firefox\//i.test(ua)) return true
+  if (/Safari\//i.test(ua) && !/Chrome\/|Chromium\/|Edg\/|OPR\/|CriOS\//i.test(ua)) return true
+  return false
+}
+
+function isEligibleFocusedClient(c) {
+  if (!c || !c.focused) return false
+  if (c.visibilityState && c.visibilityState !== 'visible') return false
+  try {
+    const p = new URL(c.url, self.location.origin).pathname
+    if (p === '/login' || p === '/setup' || p.startsWith('/invite/') || p.startsWith('/w/')) return false
+  } catch {
+    /* allow relative or mock client URLs */
+  }
+  return true
+}
+
 async function showAlert(pushed) {
   const n = await newest(pushed)
   const zh = await chinese()
-  return self.registration.showNotification((zh && n.title_zh) || n.title || 'Corral', {
-    body: (zh && n.body_zh) || n.body || '',
-    tag: n.tag || undefined,
+  const title = (zh && n.title_zh) || n.title || 'Corral'
+  const body = (zh && n.body_zh) || n.body || ''
+  const url = n.url || '/'
+  const tag = n.tag || ''
+  const actions = Array.isArray(n.actions) && n.answer ? n.actions.map((a) => ({ action: a.action, title: (zh && a.title_zh) || a.title })) : []
+
+  let list = []
+  try {
+    list = await self.clients.matchAll({ type: 'window', includeUncontrolled: true })
+  } catch {
+    list = []
+  }
+
+  // A replacement alert ("Handled" / "Session ended") dismisses any matching
+  // in-page alert across open windows.
+  if (n.replace && tag) {
+    for (const c of list) {
+      try {
+        c.postMessage({ t: 'inpage-alert-dismiss', tag })
+      } catch {
+        /* ignore closed client */
+      }
+    }
+    if (!isPhoneDevice(self.navigator) && list.some(isEligibleFocusedClient) && !requiresSystemNotificationWhenFocused(self.navigator)) {
+      let existing = []
+      try {
+        if (typeof self.registration.getNotifications === 'function') {
+          existing = await self.registration.getNotifications({ tag })
+        }
+      } catch {
+        existing = []
+      }
+      // No OS notification was shown for this tag (it was handled in-page):
+      // skip showing a redundant "Handled" OS notification.
+      if (!existing.length) return
+    }
+  }
+
+  // User at computer (non-phone device with a focused visible Corral window):
+  // hand off to the focused page to render in the bottom-right in-page alert.
+  if (!n.replace && !isPhoneDevice(self.navigator)) {
+    const focused = list.find(isEligibleFocusedClient)
+    if (focused) {
+      try {
+        focused.postMessage({
+          t: 'inpage-alert',
+          alert: { title, body, url, tag, quiet: !!n.quiet },
+        })
+      } catch {
+        /* fall through to system notification if postMessage fails */
+        return self.registration.showNotification(title, {
+          body,
+          tag: tag || undefined,
+          renotify: !!tag && !n.quiet,
+          silent: !!n.quiet,
+          icon: '/icons/icon-192.png',
+          badge: '/icons/icon-192.png',
+          actions,
+          data: { url, answer: n.answer || null },
+        })
+      }
+      if (!requiresSystemNotificationWhenFocused(self.navigator)) {
+        return
+      }
+      // Browser strictly enforces userVisibleOnly even when focused: downgrade
+      // to a single silent notification without renotify/sound.
+      return self.registration.showNotification(title, {
+        body,
+        tag: tag || undefined,
+        renotify: false,
+        silent: true,
+        icon: '/icons/icon-192.png',
+        badge: '/icons/icon-192.png',
+        actions: [],
+        data: { url, answer: null },
+      })
+    }
+  }
+
+  return self.registration.showNotification(title, {
+    body,
+    tag: tag || undefined,
     // A quiet one (an agent that stopped waiting) replaces without a sound.
-    renotify: !!n.tag && !n.quiet,
+    renotify: !!tag && !n.quiet,
     silent: !!n.quiet,
     icon: '/icons/icon-192.png',
     badge: '/icons/icon-192.png',
     // Buttons where the platform shows them (not iOS): an agent's choices.
-    actions: Array.isArray(n.actions) && n.answer ? n.actions.map((a) => ({ action: a.action, title: (zh && a.title_zh) || a.title })) : [],
-    data: { url: n.url || '/', answer: n.answer || null },
+    actions,
+    data: { url, answer: n.answer || null },
   })
 }
 

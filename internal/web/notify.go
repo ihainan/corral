@@ -173,10 +173,16 @@ func (s *Server) paneWatched(session, pane string) bool {
 // of that reading.) Only leaf locks: it is counted while alerts are sent
 // under others.
 func (s *Server) agentsWaiting(user int64) int {
+	skipSub := s.notifyPrefsPeek(user).NotifySubagents == "off"
 	n := 0
-	for _, snap := range s.herdrSocks.snapshotsOf(user) {
-		for _, p := range snap.Panes {
+	for _, item := range s.herdrSocks.snapshotsOfWithLineage(user) {
+		for _, p := range item.snap.Panes {
 			if p.AgentStatus == herdr.StatusBlocked {
+				if skipSub && item.lt != nil {
+					if _, isSub := item.lt.parentOf(p.ID); isSub {
+						continue
+					}
+				}
 				n++
 			}
 		}
@@ -428,25 +434,31 @@ func randomToken() string {
 }
 
 // Timing parameters for alert screen reads, confirmation waits, subagent
-// delays, and lineage confirmation (package vars so tests can shorten them).
+// delays, lineage confirmation, and terminal bell dedup (package vars so tests
+// can shorten or inject them).
 var (
-	notifyTimingMu      sync.RWMutex
-	waitScreenDelay     = 700 * time.Millisecond
-	waitConfirmDelays   = []time.Duration{2300 * time.Millisecond, 3000 * time.Millisecond} // cumulative ~3s, ~6s
-	waitScreenTimeout   = 5 * time.Second
-	subagentNotifyDelay = 30 * time.Second
-	lineageConfirmWait  = 3 * time.Second
+	notifyTimingMu       sync.RWMutex
+	waitScreenDelay      = 700 * time.Millisecond
+	waitConfirmDelays    = []time.Duration{2300 * time.Millisecond, 3000 * time.Millisecond} // cumulative ~3s, ~6s
+	waitScreenTimeout    = 5 * time.Second
+	subagentNotifyDelay  = 30 * time.Second
+	lineageConfirmWait   = 3 * time.Second
+	herdrBellDedupWindow = 3 * time.Second
 
 	// Test hooks (nil in production).
-	waitScreenHook func(sess *term.Session, pane string) (text, digest string, ok bool)
-	sendAlertHook  func(userID int64, note notify.Note) bool
+	waitScreenHook  func(sess *term.Session, pane string) (text, digest string, ok bool)
+	sendAlertHook   func(userID int64, note notify.Note) bool
+	subagentDelayFn func(seconds int) time.Duration
+	notifyNowFn     func() time.Time
 )
 
 type notifyTimingCfg struct {
 	screenDelay   time.Duration
 	confirmDelays []time.Duration
 	subDelay      time.Duration
+	subDelayFn    func(seconds int) time.Duration
 	lineageWait   time.Duration
+	bellDedup     time.Duration
 }
 
 func readNotifyTiming() notifyTimingCfg {
@@ -456,8 +468,74 @@ func readNotifyTiming() notifyTimingCfg {
 		screenDelay:   waitScreenDelay,
 		confirmDelays: append([]time.Duration(nil), waitConfirmDelays...),
 		subDelay:      subagentNotifyDelay,
+		subDelayFn:    subagentDelayFn,
 		lineageWait:   lineageConfirmWait,
+		bellDedup:     herdrBellDedupWindow,
 	}
+}
+
+func (cfg notifyTimingCfg) subagentDelay(seconds int) time.Duration {
+	if seconds <= 0 {
+		return 0
+	}
+	if cfg.subDelayFn != nil {
+		return cfg.subDelayFn(seconds)
+	}
+	return time.Duration(seconds) * cfg.subDelay / 30
+}
+
+func notifyNow() time.Time {
+	notifyTimingMu.RLock()
+	fn := notifyNowFn
+	notifyTimingMu.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+	return time.Now()
+}
+
+func (s *Server) noteHerdrAgentAlert(sessionID string) {
+	if s == nil || sessionID == "" {
+		return
+	}
+	now := notifyNow()
+	s.herdrAlertMu.Lock()
+	defer s.herdrAlertMu.Unlock()
+	if s.herdrAlertAt == nil {
+		s.herdrAlertAt = map[string]time.Time{}
+	}
+	if len(s.herdrAlertAt) > 2048 {
+		for k, at := range s.herdrAlertAt {
+			if now.Sub(at) > time.Minute {
+				delete(s.herdrAlertAt, k)
+			}
+		}
+	}
+	s.herdrAlertAt[sessionID] = now
+}
+
+func (s *Server) recentHerdrAgentAlert(sessionID string) bool {
+	if s == nil || sessionID == "" {
+		return false
+	}
+	win := readNotifyTiming().bellDedup
+	if win <= 0 {
+		return false
+	}
+	now := notifyNow()
+	s.herdrAlertMu.Lock()
+	at, ok := s.herdrAlertAt[sessionID]
+	s.herdrAlertMu.Unlock()
+	return ok && now.Sub(at) < win
+}
+
+func (s *Server) forgetHerdrAgentAlert(sessionID string) {
+	if s == nil || sessionID == "" {
+		return
+	}
+	s.herdrAlertMu.Lock()
+	delete(s.herdrAlertAt, sessionID)
+	s.herdrAlertMu.Unlock()
 }
 
 func getSendAlertHook() func(userID int64, note notify.Note) bool {
@@ -696,8 +774,13 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				ctxEn, ctxZh = al.ctxEn, al.ctxZh
 			}
 			tEn, tZh, bEn, bZh := alertText(alertHandled, al.subagent, taskEn, taskZh, "", "", ctxEn, ctxZh)
-			note := notify.Note{Title: tEn, TitleZh: tZh, Body: bEn, BodyZh: bZh, URL: addr, Tag: tag, Replace: true, Quiet: true}
-			if tr.To != herdr.StatusDone || al.subagent {
+			note := notify.Note{
+				Title: tEn, TitleZh: tZh, Body: bEn, BodyZh: bZh,
+				Task: maskSecrets(normalizeSpace(taskEn)), TaskZh: maskSecrets(normalizeSpace(taskZh)),
+				URL: addr, Tag: tag, Replace: true, Quiet: true,
+			}
+			prefs := s.notifyPrefs(sess.OwnerID)
+			if tr.To != herdr.StatusDone || (al.subagent && prefs.NotifySubagents != "all") {
 				s.replaceAlert(sess.OwnerID, al, note)
 				return
 			}
@@ -711,12 +794,13 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 					return
 				}
 				sctx, scancel := sessionCtx(sess)
-				_, isSub := s.paneParentWait(sctx, sess.ID, tr.Pane.ID)
+				pPane, isSub := s.paneParentWait(sctx, sess.ID, tr.Pane.ID)
 				scancel()
 				if !sessRunning(sess) || moved() {
 					return
 				}
-				if isSub {
+				prefs := s.notifyPrefs(sess.OwnerID)
+				if isSub && prefs.NotifySubagents != "all" {
 					s.replaceAlert(sess.OwnerID, al, note)
 					return
 				}
@@ -725,10 +809,14 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 					failKind := s.paneFailed(sess.ID, tr.Pane.ID, round)
 					var reasonEn, reasonZh string
 					kind := alertDone
+					allow := prefs.NotifyDone
+					quiet := !prefs.NotifyDoneSound
 					if failKind != "" {
 						kind = alertFailed
+						allow = prefs.NotifyFailed
+						quiet = false
 						reasonEn, reasonZh = failedReason(failKind)
-					} else {
+					} else if allow {
 						reason := s.doneReason(sess, tr, round)
 						reasonEn, reasonZh = reason, reason
 					}
@@ -737,10 +825,15 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 					if moved() {
 						return
 					}
-					if still() {
-						tEn, tZh, bEn, bZh = alertText(kind, false, taskEn, taskZh, reasonEn, reasonZh, ctxEn, ctxZh)
+					if allow && still() {
+						sub := al.subagent || isSub
+						if sub && pPane != "" && !al.subagent {
+							taskEn, taskZh, ctxEn, ctxZh = s.alertWho(sess, h, tr, pPane)
+						}
+						tEn, tZh, bEn, bZh = alertText(kind, sub, taskEn, taskZh, reasonEn, reasonZh, ctxEn, ctxZh)
 						note.Title, note.TitleZh = tEn, tZh
 						note.Body, note.BodyZh = bEn, bZh
+						note.Quiet = quiet
 					}
 				}
 				s.replaceAlert(sess.OwnerID, al, note)
@@ -750,7 +843,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 	}
 	if tr.To == herdr.StatusBlocked {
 		wait := s.waitAlerts.begin(tag) // (also while looked at: a later alert must not be for this wait)
-		if !s.paneWatched(sess.ID, tr.Pane.ID) {
+		if !s.paneWatched(sess.ID, tr.Pane.ID) && s.notifyPrefs(sess.OwnerID).NotifyNeeds {
 			go s.alertWaiting(sess, h, tr, wait, tag)
 		}
 		return
@@ -759,6 +852,9 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 		return
 	}
 	if tr.To == herdr.StatusDone && tr.From == herdr.StatusWorking {
+		if p := s.notifyPrefs(sess.OwnerID); !p.NotifyDone && !p.NotifyFailed {
+			return
+		}
 		doneAt := time.Now().UnixMilli()
 		// Not while subagents it sent off are out (it works on once they
 		// are back); and only if, once that is known, it is done still, in
@@ -769,13 +865,17 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 			if st := s.bgAwait(sess.ID, tr.Pane.ID, round); st == bgRunning || st == bgMoved {
 				return
 			}
-			// Subagent completion (and subagent errors) do not send push alerts;
-			// wait up to lineageConfirmWait bound to session lifetime when
-			// lineage is not yet decided.
+			// Subagent completion (and subagent errors) do not send push alerts
+			// unless notifySubagents == "all"; wait up to lineageConfirmWait
+			// bound to session lifetime when lineage is not yet decided.
 			sctx, scancel := sessionCtx(sess)
-			_, isSub := s.paneParentWait(sctx, sess.ID, tr.Pane.ID)
+			parentPane, isSub := s.paneParentWait(sctx, sess.ID, tr.Pane.ID)
 			scancel()
-			if isSub || !sessRunning(sess) {
+			if !sessRunning(sess) {
+				return
+			}
+			prefs := s.notifyPrefs(sess.OwnerID)
+			if isSub && prefs.NotifySubagents != "all" {
 				return
 			}
 			if !still() || s.paneWatched(sess.ID, tr.Pane.ID) {
@@ -791,24 +891,43 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 					return
 				}
 			}
-			taskEn, taskZh, ctxEn, ctxZh := s.alertWho(sess, h, tr, "")
+			if !isSub {
+				parentPane = ""
+			}
+			taskEn, taskZh, ctxEn, ctxZh := s.alertWho(sess, h, tr, parentPane)
 			failKind := s.paneFailed(sess.ID, tr.Pane.ID, round)
 			var note notify.Note
 			if failKind != "" {
+				if !prefs.NotifyFailed {
+					return
+				}
 				reasonEn, reasonZh := failedReason(failKind)
-				tEn, tZh, bEn, bZh := alertText(alertFailed, false, taskEn, taskZh, reasonEn, reasonZh, ctxEn, ctxZh)
-				note = notify.Note{Title: tEn, TitleZh: tZh, Body: bEn, BodyZh: bZh, URL: addr, Tag: tag, Quiet: false}
+				tEn, tZh, bEn, bZh := alertText(alertFailed, isSub, taskEn, taskZh, reasonEn, reasonZh, ctxEn, ctxZh)
+				note = notify.Note{
+					Title: tEn, TitleZh: tZh, Body: bEn, BodyZh: bZh,
+					Task: maskSecrets(normalizeSpace(taskEn)), TaskZh: maskSecrets(normalizeSpace(taskZh)),
+					URL: addr, Tag: tag, Quiet: false,
+				}
 			} else {
+				if !prefs.NotifyDone {
+					return
+				}
 				reason := s.doneReason(sess, tr, round)
-				tEn, tZh, bEn, bZh := alertText(alertDone, false, taskEn, taskZh, reason, reason, ctxEn, ctxZh)
-				note = notify.Note{Title: tEn, TitleZh: tZh, Body: bEn, BodyZh: bZh, URL: addr, Tag: tag, Quiet: true}
+				tEn, tZh, bEn, bZh := alertText(alertDone, isSub, taskEn, taskZh, reason, reason, ctxEn, ctxZh)
+				note = notify.Note{
+					Title: tEn, TitleZh: tZh, Body: bEn, BodyZh: bZh,
+					Task: maskSecrets(normalizeSpace(taskEn)), TaskZh: maskSecrets(normalizeSpace(taskZh)),
+					URL: addr, Tag: tag, Quiet: !prefs.NotifyDoneSound,
+				}
 			}
 			// (The last look, after all that is read on the host: meanwhile at
 			// work again, waiting, or looked at — none goes. review r2a-8, r2b-4.)
 			if !still() || s.paneWatched(sess.ID, tr.Pane.ID) {
 				return
 			}
-			s.sendNote(context.Background(), sess.OwnerID, note)
+			if s.sendNote(context.Background(), sess.OwnerID, note) {
+				s.noteHerdrAgentAlert(sess.ID)
+			}
 		}()
 	}
 }
@@ -956,6 +1075,7 @@ func (s *Server) replaceAlert(user int64, al *waitAlert, note notify.Note) {
 // endSessionAlerts cleans up all wait state for a session that ended and
 // replaces any already-sent "needs you" alerts.
 func (s *Server) endSessionAlerts(sess *term.Session) {
+	s.forgetHerdrAgentAlert(sess.ID)
 	ended := s.waitAlerts.endSession(sess.ID)
 	if s.notifier == nil && getSendAlertHook() == nil {
 		return
@@ -1004,11 +1124,14 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 		}
 	}
 	// waitSubagentDelay records initial (t0, d0) and arms a single timer for
-	// t0 + subagentNotifyDelay. When it fires, it re-reads the screen (d1) and
+	// t0 + delay. When it fires, it re-reads the screen (d1) and
 	// lastInput: if status left waiting it aborts; if lastInput > t0 or d1 != d0
 	// it re-arms from the latest change time with d0 = d1; otherwise it returns
 	// true to send the alert.
-	waitSubagentDelay := func(t0 time.Time) bool {
+	waitSubagentDelay := func(t0 time.Time, delay time.Duration) bool {
+		if delay <= 0 {
+			return s.waitAlerts.current(tag, wait) && !s.paneWatched(sess.ID, tr.Pane.ID) && sessRunning(sess)
+		}
 		_, d0, hasD0 := s.readPaneScreen(sess, tr.Pane.ID)
 		if !s.waitAlerts.current(tag, wait) || s.paneWatched(sess.ID, tr.Pane.ID) || !sessRunning(sess) {
 			return false
@@ -1017,7 +1140,7 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 			t0 = li
 		}
 		for {
-			if rem := time.Until(t0.Add(timing.subDelay)); rem > 0 {
+			if rem := time.Until(t0.Add(delay)); rem > 0 {
 				if !sleepWait(rem) {
 					return false
 				}
@@ -1061,13 +1184,21 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 		return
 	}
 
+	prefs := s.notifyPrefs(sess.OwnerID)
+	if !prefs.NotifyNeeds {
+		return
+	}
 	parentPane, isSub := s.paneParent(sess.ID, tr.Pane.ID)
+	if isSub && prefs.NotifySubagents == "off" {
+		return
+	}
 	var (
 		w      waitAsk
 		digest string
 	)
-	if isSub {
-		if !waitSubagentDelay(waitStart) {
+	subDelay := timing.subagentDelay(prefs.NotifySubagentDelay)
+	if isSub && subDelay > 0 {
+		if !waitSubagentDelay(waitStart, subDelay) {
 			return
 		}
 		parentPane, isSub = s.paneParent(sess.ID, tr.Pane.ID)
@@ -1083,14 +1214,23 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 					return
 				}
 				// Re-check lineage in case this pane was confirmed as a subagent meanwhile.
-				if p, sub := s.paneParent(sess.ID, tr.Pane.ID); sub {
-					parentPane, isSub = p, true
-					if !waitSubagentDelay(waitStart) {
-						return
+				if !isSub {
+					if p, sub := s.paneParent(sess.ID, tr.Pane.ID); sub {
+						parentPane, isSub = p, true
+						prefs = s.notifyPrefs(sess.OwnerID)
+						if !prefs.NotifyNeeds || prefs.NotifySubagents == "off" {
+							return
+						}
+						subDelay = timing.subagentDelay(prefs.NotifySubagentDelay)
+						if subDelay > 0 {
+							if !waitSubagentDelay(waitStart, subDelay) {
+								return
+							}
+							parentPane, isSub = s.paneParent(sess.ID, tr.Pane.ID)
+							w, digest = s.readWaitAsk(sess, tr.Pane)
+							break
+						}
 					}
-					parentPane, isSub = s.paneParent(sess.ID, tr.Pane.ID)
-					w, digest = s.readWaitAsk(sess, tr.Pane)
-					break
 				}
 				w, digest = s.readWaitAsk(sess, tr.Pane)
 				if w.kind != waitKindUnknown {
@@ -1100,8 +1240,12 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 		}
 	}
 
-	// Looked at or session ended meanwhile: no alert.
+	// Looked at, settings changed, or session ended meanwhile: no alert.
 	if !s.waitAlerts.current(tag, wait) || s.paneWatched(sess.ID, tr.Pane.ID) || !sessRunning(sess) {
+		return
+	}
+	prefs = s.notifyPrefs(sess.OwnerID)
+	if !prefs.NotifyNeeds || (isSub && prefs.NotifySubagents == "off") {
 		return
 	}
 
@@ -1113,6 +1257,8 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 		TitleZh:  tZh,
 		Body:     bEn,
 		BodyZh:   bZh,
+		Task:     maskSecrets(normalizeSpace(taskEn)),
+		TaskZh:   maskSecrets(normalizeSpace(taskZh)),
 		URL:      agentAddress(sess.ID, tr.Pane.ID),
 		Tag:      tag,
 		Distinct: true, // (another wait than the last alert of this pane)
@@ -1160,7 +1306,9 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 			note.Answer = al.token
 		}
 	}
-	s.waitAlerts.send(al, func() bool { return s.sendNote(context.Background(), sess.OwnerID, note) })
+	if s.waitAlerts.send(al, func() bool { return s.sendNote(context.Background(), sess.OwnerID, note) }) {
+		s.noteHerdrAgentAlert(sess.ID)
+	}
 }
 
 // readWaitAsk reads what a waiting agent is asking.
@@ -1266,16 +1414,46 @@ func clip(s string, n int) string {
 }
 
 // onTerminalAlert handles bells and OSC 9/777 notifications from programs.
+// Plain BEL (empty message) rings in-page only and never sends a push alert;
+// OSC 9/777 notifications with a message push when notifyBells is enabled,
+// unless suppressed in a herdr session within herdrBellDedupWindow (3s) of an
+// agent notification for the same session.
 func (s *Server) onTerminalAlert(sess *term.Session, a term.Alert) {
-	if s.notifier == nil || s.vis.watched(sess.ID) {
+	if (s.notifier == nil && getSendAlertHook() == nil) || s.vis.watched(sess.ID) {
 		return
 	}
-	body, bodyZh := a.Message, a.Message
-	if body == "" {
-		body, bodyZh = "The terminal rang the bell.", "终端发出了提醒。"
+	msg := strings.TrimSpace(a.Message)
+	if msg == "" {
+		// Plain BEL: in-page chime only (never pushed).
+		return
 	}
-	s.notifier.Send(context.Background(), sess.OwnerID, notify.Note{
-		Title: sess.HostName, TitleZh: sess.HostName, Body: body, BodyZh: bodyZh, URL: "/t/" + sess.ID, Tag: "term-" + sess.ID[:8],
+	if !s.notifyPrefs(sess.OwnerID).NotifyBells {
+		return
+	}
+	info := sess.Info()
+	isHerdr := info.Persistence == "herdr" || s.herdrSocks.get(sess.ID) != ""
+	if isHerdr && s.recentHerdrAgentAlert(sess.ID) {
+		return
+	}
+	sessName := terminalSessionName(info)
+	ctx := ""
+	if h := strings.TrimSpace(info.HostName); h != "" && h != sessName {
+		ctx = h
+	}
+	tEn, tZh, bEn, bZh := alertText(alertTerminal, false, sessName, sessName, msg, msg, ctx, ctx)
+	tag := "term-" + sess.ID
+	if len(sess.ID) > 8 {
+		tag = "term-" + sess.ID[:8]
+	}
+	s.sendNote(context.Background(), sess.OwnerID, notify.Note{
+		Title:   tEn,
+		TitleZh: tZh,
+		Body:    bEn,
+		BodyZh:  bZh,
+		Task:    maskSecrets(normalizeSpace(sessName)),
+		TaskZh:  maskSecrets(normalizeSpace(sessName)),
+		URL:     "/t/" + sess.ID,
+		Tag:     tag,
 	})
 }
 

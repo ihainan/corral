@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api, type HerdrAgent, type Host, type SessionInfo } from '../api'
+import { getPrefs, usePrefs } from '../prefs'
 import { isPushConnected, isPushHostCovered, onPushAgents, onPushStateChange, watchPushHosts } from './pushEvents'
 import { agentsNextPollDelay, allVisibleHostsCovered, createAgentsHintCoalescer } from './pushEventsLogic'
 import { agentKey } from './sessionName'
@@ -266,10 +267,14 @@ export function renamedHerdr(s: SessionInfo, ws?: { id: string; label: string },
 // (several tabs may show one herdr session), as herdr's summaries say; a
 // summary herdr lost since counts for nothing (it was so then, not now).
 export function waitingAgents(list: SessionInfo[]): number {
+  const skipSub = getPrefs().notifySubagents === 'off'
   const seen = new Set<string>()
   for (const s of list) {
     if (s.meta?.t !== 'herdr' || s.meta.lost) continue
-    for (const w of s.meta.workspaces) for (const a of w.agents) if (a.status === 'blocked') seen.add(agentKey(s, a.pane_id))
+    for (const w of s.meta.workspaces)
+      for (const a of w.agents) {
+        if (a.status === 'blocked' && !(skipSub && a.parent_pane)) seen.add(agentKey(s, a.pane_id))
+      }
   }
   return seen.size
 }
@@ -311,10 +316,22 @@ export function sessionAgents(s: SessionInfo): { waiting: number; working: numbe
   // (A herdr session herdr has said nothing of yet, as it starts: not known —
   // told so, not as all well — review b006ffd.)
   if (s.meta?.t !== 'herdr') return s.persistence === 'herdr' ? { waiting: 0, working: 0, done: 0, lost: true } : null
-  // Subagent completion is excluded from done badge counts by default.
+  // Subagent completion is excluded from done badge counts unless notifySubagents === 'all';
+  // subagent waiting is excluded when notifySubagents === 'off'.
+  const subMode = getPrefs().notifySubagents
   const n = (st: string) =>
     s.meta!.t === 'herdr'
-      ? s.meta!.workspaces.reduce((k, w) => k + w.agents.filter((a) => a.status === st && (st !== 'done' || !a.parent_pane)).length, 0)
+      ? s.meta!.workspaces.reduce(
+          (k, w) =>
+            k +
+            w.agents.filter((a) => {
+              if (a.status !== st) return false
+              if (st === 'done' && a.parent_pane && subMode !== 'all') return false
+              if (st === 'blocked' && a.parent_pane && subMode === 'off') return false
+              return true
+            }).length,
+          0,
+        )
       : 0
   return { waiting: n('blocked'), working: n('working'), done: n('done'), lost: !!s.meta.lost }
 }
@@ -333,6 +350,7 @@ const sessionHostIds = (list: SessionInfo[] | null): number[] => {
 }
 
 export function useWaitingCount(poll: boolean): { n: number | null; working: number | null; stale: boolean } {
+  const { notifySubagents } = usePrefs()
   const read = () => ({ n: lastList ? waitingAgents(lastList) : null, working: lastList ? workingAgents(lastList) : null, stale: listFailed })
   const [v, setV] = useState(read)
   useEffect(() => {
@@ -343,7 +361,7 @@ export function useWaitingCount(poll: boolean): { n: number | null; working: num
     listeners.add(f)
     f()
     return () => void listeners.delete(f)
-  }, [])
+  }, [notifySubagents])
   useEffect(() => {
     if (!poll) return
     let stopped = false

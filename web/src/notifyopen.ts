@@ -86,6 +86,20 @@ export function takeHeld(drop = false) {
   listeners.forEach((l) => l())
 }
 
+// openAlertDestination opens a same-origin Corral alert URL in-app (reusing
+// TerminalTabs' tab taker when mounted so open terminals are not disturbed).
+export function openAlertDestination(rawUrl: string) {
+  let u: URL
+  try {
+    u = new URL(rawUrl, location.origin)
+  } catch {
+    return
+  }
+  if (u.origin !== location.origin) return
+  if (tabTaker && tabTaker(u)) return
+  navigate(u.pathname + u.search)
+}
+
 // onOpenRequest calls f when such a request has been written into the
 // address of the page the window shows.
 export function onOpenRequest(f: () => void): () => void {

@@ -1,0 +1,448 @@
+package web
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"net/http"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ihainan/corral/internal/herdr"
+	"github.com/ihainan/corral/internal/notify"
+	"github.com/ihainan/corral/internal/store"
+	"github.com/ihainan/corral/internal/term"
+)
+
+func TestNotifyPrefsDefaultsMatchDesign(t *testing.T) {
+	p := parseNotifyPrefs("")
+	if !p.NotifyNeeds || !p.NotifyFailed || !p.NotifyDone || p.NotifyDoneSound ||
+		p.NotifySubagents != "needs" || p.NotifySubagentDelay != 30 || !p.NotifyBells {
+		t.Fatalf("unexpected default notifyPrefs: %+v", p)
+	}
+	// Invalid values in stored JSON fall back to defaults.
+	p2 := parseNotifyPrefs(`{"notifySubagents":"bogus","notifySubagentDelay":999}`)
+	if p2.NotifySubagents != "needs" || p2.NotifySubagentDelay != 30 {
+		t.Fatalf("invalid stored values did not fall back to defaults: %+v", p2)
+	}
+}
+
+func TestNotifySettingsAPIValidationAndWebhookGate(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	uid := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+	patch := func(seq int, set map[string]any) resp {
+		return admin.do("PATCH", "/api/me/settings", map[string]any{"user": uid, "writer": "notify-test", "seq": seq, "set": set})
+	}
+
+	// Valid notification settings save and read back.
+	mustStatus(t, patch(1, map[string]any{
+		"notifyNeeds":         false,
+		"notifyFailed":        false,
+		"notifyDone":          false,
+		"notifyDoneSound":     true,
+		"notifySubagents":     "all",
+		"notifySubagentDelay": 120,
+		"notifyBells":         false,
+	}), http.StatusOK, "valid notify settings")
+	got := admin.do("GET", "/api/me/settings", nil).json()
+	if got["notifyNeeds"] != false || got["notifyFailed"] != false || got["notifyDone"] != false ||
+		got["notifyDoneSound"] != true || got["notifySubagents"] != "all" ||
+		got["notifySubagentDelay"] != float64(120) || got["notifyBells"] != false {
+		t.Fatalf("saved settings mismatch: %v", got)
+	}
+
+	// All allowed delay values and subagent modes pass.
+	for i, d := range []int{0, 30, 60, 120} {
+		mustStatus(t, patch(10+i, map[string]any{"notifySubagentDelay": d}), http.StatusOK, "allowed delay")
+	}
+	for i, m := range []string{"needs", "all", "off"} {
+		mustStatus(t, patch(20+i, map[string]any{"notifySubagents": m}), http.StatusOK, "allowed subagents")
+	}
+
+	// Invalid values are rejected with 400.
+	badCases := []map[string]any{
+		{"notifyNeeds": "yes"},
+		{"notifyFailed": 1},
+		{"notifyDone": nil},
+		{"notifyDoneSound": "true"},
+		{"notifySubagents": "always"},
+		{"notifySubagentDelay": 15},
+		{"notifySubagentDelay": "30"},
+		{"notifyBells": 0},
+	}
+	for i, set := range badCases {
+		mustStatus(t, patch(30+i, set), http.StatusBadRequest, "invalid notify setting")
+	}
+
+	// Without webhooks enabled on the server, PATCH webhook is rejected (403)
+	// and GET /api/push reports webhooks=false (when notifier is present).
+	nNoHook, err := notify.New(context.Background(), h.store, slog.New(slog.NewTextHandler(io.Discard, nil)), notify.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nNoHook.Stop)
+	h.srv.notifier = nNoHook
+
+	pushInfo := admin.do("GET", "/api/push", nil).json()
+	if pushInfo["webhooks"] != false {
+		t.Fatalf("GET /api/push webhooks = %v, want false", pushInfo["webhooks"])
+	}
+	mustStatus(t, patch(50, map[string]any{"webhook": "https://hooks.example.com/a"}), http.StatusForbidden, "webhook rejected when disabled")
+	mustStatus(t, patch(51, map[string]any{"webhook": ""}), http.StatusForbidden, "webhook clear rejected when disabled")
+
+	// With webhooks enabled for an allowed prefix, allowed URL saves,
+	// disallowed prefix is rejected (422), and empty string clears (200).
+	nWithHook, err := notify.New(context.Background(), h.store, slog.New(slog.NewTextHandler(io.Discard, nil)), notify.Options{
+		WebhookPrefixes: []string{"https://hooks.example.com/team/"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nWithHook.Stop)
+	h.srv.notifier = nWithHook
+
+	pushInfo = admin.do("GET", "/api/push", nil).json()
+	if pushInfo["webhooks"] != true {
+		t.Fatalf("GET /api/push webhooks = %v, want true", pushInfo["webhooks"])
+	}
+	mustStatus(t, patch(60, map[string]any{"webhook": "https://evil.example.com/team/x"}), http.StatusUnprocessableEntity, "disallowed webhook prefix")
+	mustStatus(t, patch(61, map[string]any{"webhook": "https://hooks.example.com/team/abc?token=1"}), http.StatusOK, "allowed webhook prefix")
+	if got := admin.do("GET", "/api/me/settings", nil).json(); got["webhook"] != "https://hooks.example.com/team/abc?token=1" {
+		t.Fatalf("saved webhook = %v", got["webhook"])
+	}
+	mustStatus(t, patch(62, map[string]any{"webhook": ""}), http.StatusOK, "clear webhook")
+	if got := admin.do("GET", "/api/me/settings", nil).json(); got["webhook"] != "" {
+		t.Fatalf("cleared webhook = %v", got["webhook"])
+	}
+
+	// Disabling webhooks again hides any stored webhook from GET /api/me/settings.
+	mustStatus(t, patch(63, map[string]any{"webhook": "https://hooks.example.com/team/saved"}), http.StatusOK, "save before disable")
+	h.srv.notifier = nNoHook
+	if got := admin.do("GET", "/api/me/settings", nil).json(); got["webhook"] != nil {
+		t.Fatalf("webhook leaked in GET /api/me/settings while disabled: %v", got["webhook"])
+	}
+}
+
+func TestNotifySettingsTakeEffectImmediately(t *testing.T) {
+	approvalScreen := "──────────────\nBash command\nnpm test\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n"
+	notes, mu := withNotifyTestTiming(t, func(_ *term.Session, _ string) (string, string, bool) {
+		return approvalScreen, "dig-1", true
+	})
+
+	var recordedDelays []int
+	var delayMu sync.Mutex
+	notifyTimingMu.Lock()
+	origSubDelayFn := subagentDelayFn
+	subagentDelayFn = func(sec int) time.Duration {
+		delayMu.Lock()
+		recordedDelays = append(recordedDelays, sec)
+		delayMu.Unlock()
+		return 20 * time.Millisecond
+	}
+	notifyTimingMu.Unlock()
+	t.Cleanup(func() {
+		notifyTimingMu.Lock()
+		subagentDelayFn = origSubDelayFn
+		notifyTimingMu.Unlock()
+	})
+
+	h := newHarness(t)
+	admin := h.admin()
+	uid := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+	seq := 0
+	patch := func(set map[string]any) {
+		seq++
+		mustStatus(t, admin.do("PATCH", "/api/me/settings", map[string]any{
+			"user": uid, "writer": "live-notify", "seq": seq, "set": set,
+		}), http.StatusOK, "patch settings")
+	}
+
+	sessID := "fedcba9876543210"
+	snap := &herdr.Snapshot{
+		Workspaces: []herdr.Workspace{{ID: "w1", Label: "Proj"}},
+		Panes: []herdr.Pane{
+			{ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusBlocked, Label: "Main Task", TerminalID: "t-parent"},
+			{ID: "w1:p2", WorkspaceID: "w1", Agent: "codex", AgentStatus: herdr.StatusBlocked, Label: "Sub Task", TerminalID: "t-child"},
+		},
+	}
+	lt := makeLineageTracker(
+		map[string]livePaneInfo{
+			"w1:p1": {PaneID: "w1:p1", WorkspaceID: "w1", TerminalID: "t-parent", Agent: "claude", Status: herdr.StatusBlocked},
+			"w1:p2": {PaneID: "w1:p2", WorkspaceID: "w1", TerminalID: "t-child", Agent: "codex", Status: herdr.StatusBlocked},
+		},
+		[]store.AgentLineage{
+			{ChildPane: "w1:p2", ChildTermID: "t-child", ParentPane: "w1:p1", ParentTermID: "t-parent", State: store.LineageConfirmed, Source: store.LineageMetadata},
+		},
+	)
+	h.srv.herdrSocks.path = map[string]string{sessID: "/tmp/herdr.sock"}
+	h.srv.herdrSocks.setServer(sessID, "srv1", uid, func() (*herdr.Snapshot, time.Time) { return snap, time.Now() }, nil)
+	h.srv.herdrSocks.setLineage(sessID, lt)
+	chimes := newChimeCounts()
+	h.srv.herdrSocks.setChimes(sessID, chimes)
+	sess := &term.Session{ID: sessID, OwnerID: uid, HostID: 1, HostName: "101", Persistence: "herdr"}
+	host := &store.Host{ID: 1, Name: "101"}
+
+	resetNotes := func() {
+		mu.Lock()
+		*notes = nil
+		mu.Unlock()
+	}
+
+	// 1. Default: done notification is Quiet=true; failed is Quiet=false.
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[0], Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusDone})
+	got := waitForNotes(t, notes, mu, 1, time.Second)
+	if len(got) != 1 || !got[0].Quiet {
+		t.Fatalf("default done alert: got %+v, want 1 quiet alert", got)
+	}
+
+	// 2. Enable notifyDoneSound -> next done notification immediately has Quiet=false.
+	resetNotes()
+	patch(map[string]any{"notifyDoneSound": true})
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[0], Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusDone})
+	got = waitForNotes(t, notes, mu, 1, time.Second)
+	if len(got) != 1 || got[0].Quiet {
+		t.Fatalf("notifyDoneSound=true: got %+v, want Quiet=false", got)
+	}
+
+	// 3. Disable notifyDone -> next done notification is suppressed immediately.
+	resetNotes()
+	patch(map[string]any{"notifyDone": false})
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[0], Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusDone})
+	time.Sleep(80 * time.Millisecond)
+	mu.Lock()
+	if len(*notes) != 0 {
+		t.Fatalf("notifyDone=false still sent %d notes", len(*notes))
+	}
+	mu.Unlock()
+
+	// 4. Disable notifyNeeds -> waiting alert suppressed immediately; re-enable -> sent.
+	resetNotes()
+	patch(map[string]any{"notifyNeeds": false})
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[0], Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	time.Sleep(80 * time.Millisecond)
+	mu.Lock()
+	if len(*notes) != 0 {
+		t.Fatalf("notifyNeeds=false still sent %d notes", len(*notes))
+	}
+	mu.Unlock()
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[0], Workspace: "Proj", From: herdr.StatusBlocked, To: herdr.StatusWorking})
+
+	patch(map[string]any{"notifyNeeds": true})
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[0], Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	got = waitForNotes(t, notes, mu, 1, time.Second)
+	if len(got) != 1 || got[0].Quiet {
+		t.Fatalf("notifyNeeds=true: got %+v, want 1 loud wait alert", got)
+	}
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[0], Workspace: "Proj", From: herdr.StatusBlocked, To: herdr.StatusWorking})
+
+	// 5. Subagent delay setting (60s -> injected via subagentDelayFn; 0 -> immediate).
+	resetNotes()
+	patch(map[string]any{"notifySubagentDelay": 60})
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	got = waitForNotes(t, notes, mu, 1, time.Second)
+	if len(got) != 1 {
+		t.Fatalf("subagent blocked with delay=60: got %d notes, want 1", len(got))
+	}
+	delayMu.Lock()
+	if len(recordedDelays) == 0 || recordedDelays[len(recordedDelays)-1] != 60 {
+		delayMu.Unlock()
+		t.Fatalf("expected subagentDelayFn called with 60, got %v", recordedDelays)
+	}
+	delayMu.Unlock()
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "Proj", From: herdr.StatusBlocked, To: herdr.StatusWorking})
+
+	// delay=0 ("立即"): subagentDelayFn is not even called; sends immediately.
+	resetNotes()
+	delayMu.Lock()
+	beforeCalls := len(recordedDelays)
+	delayMu.Unlock()
+	patch(map[string]any{"notifySubagentDelay": 0})
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	got = waitForNotes(t, notes, mu, 1, time.Second)
+	if len(got) != 1 {
+		t.Fatalf("subagent blocked with delay=0: got %d notes, want 1", len(got))
+	}
+	delayMu.Lock()
+	if len(recordedDelays) != beforeCalls {
+		delayMu.Unlock()
+		t.Fatalf("delay=0 should not invoke delay wait, calls %v", recordedDelays)
+	}
+	delayMu.Unlock()
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "Proj", From: herdr.StatusBlocked, To: herdr.StatusWorking})
+
+	// 6. notifySubagents = "all": subagent completion notifies and chimes.
+	resetNotes()
+	patch(map[string]any{"notifyDone": true, "notifySubagents": "all"})
+	h.srv.onAgentTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusDone})
+	got = waitForNotes(t, notes, mu, 1, time.Second)
+	if len(got) != 1 {
+		t.Fatalf("notifySubagents=all subagent done: got %d notes, want 1", len(got))
+	}
+	chimes.mu.Lock()
+	subDoneChime := chimes.n["w1:p2"].done
+	chimes.mu.Unlock()
+	if subDoneChime != 1 {
+		t.Fatalf("notifySubagents=all subagent done chime = %d, want 1", subDoneChime)
+	}
+
+	// 7. notifySubagents = "off": subagent waiting alert suppressed AND excluded from badge.
+	resetNotes()
+	patch(map[string]any{"notifySubagents": "off"})
+	// Warm the cache via notifyPrefs so agentsWaiting's leaf-lock peek sees "off".
+	_ = h.srv.notifyPrefs(uid)
+	if badge := h.srv.agentsWaiting(uid); badge != 1 {
+		t.Fatalf("agentsWaiting with notifySubagents=off = %d, want 1 (only top-level)", badge)
+	}
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusBlocked})
+	time.Sleep(80 * time.Millisecond)
+	mu.Lock()
+	if len(*notes) != 0 {
+		t.Fatalf("notifySubagents=off still sent %d subagent wait notes", len(*notes))
+	}
+	mu.Unlock()
+
+	// 8. notifyFailed = false suppresses error stop alerts.
+	resetNotes()
+	settled := make(chan struct{})
+	close(settled)
+	bg := newBgProber(nil)
+	bg.panes["w1:p1"] = &bgPane{
+		round:       0,
+		state:       bgNone,
+		settled:     settled,
+		failed:      "rate_limit",
+		failedFresh: true,
+	}
+	h.srv.herdrSocks.setBg(sessID, bg)
+
+	patch(map[string]any{"notifyFailed": false})
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[0], Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusDone})
+	time.Sleep(80 * time.Millisecond)
+	mu.Lock()
+	if len(*notes) != 0 {
+		t.Fatalf("notifyFailed=false still sent %d failed notes", len(*notes))
+	}
+	mu.Unlock()
+
+	patch(map[string]any{"notifyFailed": true})
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[0], Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusDone})
+	got = waitForNotes(t, notes, mu, 1, time.Second)
+	if len(got) != 1 || got[0].Quiet {
+		t.Fatalf("notifyFailed=true: got %+v, want 1 loud failed alert", got)
+	}
+}
+
+func TestTerminalAlertFormatBelAndHerdrDedup(t *testing.T) {
+	notes, mu := withNotifyTestTiming(t, nil)
+
+	curNow := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	notifyTimingMu.Lock()
+	origNowFn := notifyNowFn
+	notifyNowFn = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+	notifyTimingMu.Unlock()
+	t.Cleanup(func() {
+		notifyTimingMu.Lock()
+		notifyNowFn = origNowFn
+		notifyTimingMu.Unlock()
+	})
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		curNow = curNow.Add(d)
+		nowMu.Unlock()
+	}
+
+	h := newHarness(t)
+	admin := h.admin()
+	uid := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+
+	// Plain BEL (empty message) is in-page only and never pushed.
+	sess := &term.Session{
+		ID:          "1122334455667788",
+		OwnerID:     uid,
+		HostID:      1,
+		HostName:    "101",
+		Persistence: "tmux",
+		TmuxSession: "deploy",
+	}
+	h.srv.onTerminalAlert(sess, term.Alert{Message: ""})
+	mu.Lock()
+	if len(*notes) != 0 {
+		t.Fatalf("plain BEL pushed %d notes, want 0", len(*notes))
+	}
+	mu.Unlock()
+
+	// OSC 9 with message pushes with title "终端提醒：{会话名}" / "Terminal alert: {session}".
+	h.srv.onTerminalAlert(sess, term.Alert{Message: "Build finished"})
+	mu.Lock()
+	if len(*notes) != 1 {
+		t.Fatalf("OSC 9 pushed %d notes, want 1", len(*notes))
+	}
+	n0 := (*notes)[0]
+	*notes = nil
+	mu.Unlock()
+	if n0.TitleZh != "终端提醒：deploy" || n0.Title != "Terminal alert: deploy" {
+		t.Fatalf("terminal alert titles = (%q, %q), want (终端提醒：deploy, Terminal alert: deploy)", n0.TitleZh, n0.Title)
+	}
+	if n0.Body != "Build finished\n101" || n0.BodyZh != "Build finished\n101" {
+		t.Fatalf("terminal alert body = (%q, %q)", n0.Body, n0.BodyZh)
+	}
+
+	// DisplayName takes priority over MuxSession and HostName.
+	sess.DisplayName = "生产发布"
+	h.srv.onTerminalAlert(sess, term.Alert{Message: "Done"})
+	mu.Lock()
+	if len(*notes) != 1 || (*notes)[0].TitleZh != "终端提醒：生产发布" {
+		t.Fatalf("DisplayName title = %+v", *notes)
+	}
+	*notes = nil
+	mu.Unlock()
+
+	// notifyBells=false suppresses OSC 9 alerts too.
+	mustStatus(t, admin.do("PATCH", "/api/me/settings", map[string]any{
+		"user": uid, "writer": "bell-test", "seq": 1, "set": map[string]any{"notifyBells": false},
+	}), http.StatusOK, "disable notifyBells")
+	h.srv.onTerminalAlert(sess, term.Alert{Message: "Muted OSC 9"})
+	mu.Lock()
+	if len(*notes) != 0 {
+		t.Fatalf("notifyBells=false pushed %d notes, want 0", len(*notes))
+	}
+	mu.Unlock()
+	mustStatus(t, admin.do("PATCH", "/api/me/settings", map[string]any{
+		"user": uid, "writer": "bell-test", "seq": 2, "set": map[string]any{"notifyBells": true},
+	}), http.StatusOK, "re-enable notifyBells")
+
+	// Herdr session: OSC 9 within 3s of an agent alert for the same session is dropped;
+	// past 3s it is sent normally.
+	herdrSess := &term.Session{
+		ID:          "aabbccddeeff0011",
+		OwnerID:     uid,
+		HostID:      1,
+		HostName:    "101",
+		Persistence: "herdr",
+		DisplayName: "工作区",
+	}
+	h.srv.noteHerdrAgentAlert(herdrSess.ID)
+	advance(2 * time.Second)
+	h.srv.onTerminalAlert(herdrSess, term.Alert{Message: "Codex duplicate OSC 9"})
+	mu.Lock()
+	if len(*notes) != 0 {
+		t.Fatalf("herdr OSC 9 within 3s pushed %d notes, want 0", len(*notes))
+	}
+	mu.Unlock()
+
+	// Advance past 3 seconds -> now allowed.
+	advance(1100 * time.Millisecond)
+	h.srv.onTerminalAlert(herdrSess, term.Alert{Message: "Later OSC 9"})
+	mu.Lock()
+	if len(*notes) != 1 || (*notes)[0].TitleZh != "终端提醒：工作区" {
+		t.Fatalf("herdr OSC 9 past 3s: got %+v", *notes)
+	}
+	mu.Unlock()
+}
