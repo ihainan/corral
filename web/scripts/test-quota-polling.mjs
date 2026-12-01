@@ -194,6 +194,11 @@ assert.match(
 )
 assert.match(
   convoSrc,
+  /readFailed && shown && <p className="convo-runs-note">\{t\('quota\.failedKept'/,
+  'QuotaSeenView must show failedKept prompt when serving cached quota after read failure',
+)
+assert.match(
+  convoSrc,
   /<QuotaSection quota=\{quotaOf\} where=\{quotaWhere\} passive active=\{active && !!card\} \/>/,
   'SessionCard must use passive QuotaSection',
 )

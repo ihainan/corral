@@ -20,13 +20,15 @@ import (
 // POST /api/subscriptions/refresh
 //
 // The Subscriptions overview displays quota snapshots collected across the
-// user's hosts and persisted in SQLite. For Antigravity, opening the page
-// triggers an on-demand `agy -p /usage` & `/credits` refresh only when a host's
-// cached snapshot is older than 15 minutes (or missing for an active agy host),
-// strictly capped at once every 15 minutes per host both in gateway memory and
-// via an on-host marker file. Manual refresh is opt-in (user click only) and
-// rate-limited per (user, provider, account) in SQLite (15 minutes for
-// Antigravity, 5 minutes for Claude Code and OpenCode).
+// user's hosts and persisted in SQLite. For Antigravity, GET /api/subscriptions
+// returns cached snapshots immediately without waiting on SSH; if an online
+// host's Antigravity snapshot is missing (active agy pane) or older than
+// 15 minutes and limits allow, it launches a background singleflight
+// `agy -p /usage` & `/credits` fetch and sets `refreshing: true` on the
+// response (and on affected items) so the UI can poll until completion.
+// Manual refresh is opt-in (user click only) and rate-limited per
+// (user, provider, account) in SQLite (15 minutes for Antigravity, 5 minutes
+// for Claude Code and OpenCode).
 
 const (
 	subscriptionRefreshCooldown = 5 * time.Minute
@@ -62,12 +64,14 @@ type subscriptionItem struct {
 	CanRefresh    bool                     `json:"can_refresh"`
 	RefreshReason string                   `json:"refresh_reason,omitempty"`
 	NextRefreshAt int64                    `json:"next_refresh_at,omitempty"`
+	Refreshing    bool                     `json:"refreshing,omitempty"` // true while an on-demand background refresh is in flight
 }
 
 type subscriptionsListResponse struct {
 	Items           []subscriptionItem `json:"items"`
 	ServerTime      int64              `json:"server_time"`
 	CooldownSeconds int64              `json:"cooldown_seconds"`
+	Refreshing      bool               `json:"refreshing,omitempty"` // true while any on-demand background refresh is in flight
 }
 
 type subscriptionRefreshRequest struct {
@@ -312,14 +316,15 @@ func (s *Server) sessionHasAgyPane(sessID string) bool {
 	return s.convos.hasAgy(sessID)
 }
 
-// refreshStaleAgyOnSubscriptionsView triggers on-demand Antigravity quota
-// refreshes when a user opens the Subscriptions page, strictly only for online
-// hosts whose cached snapshot is missing (with an active agy pane) or older
-// than 15 minutes, and only when both gateway memory and SQLite host cooldowns
-// allow. Never runs in the background.
-func (s *Server) refreshStaleAgyOnSubscriptionsView(ctx context.Context, ownerID int64, snaps []*store.SubscriptionSnapshot, nowTime time.Time) bool {
+// refreshStaleAgyOnSubscriptionsView starts non-blocking on-demand Antigravity
+// quota refreshes when a user opens the Subscriptions page, strictly only for
+// online hosts whose cached snapshot is missing (with an active agy pane) or
+// older than 15 minutes, and only when both gateway memory and SQLite host
+// cooldowns allow. Never waits for SSH; returns the set of host IDs that have
+// an in-flight refresh (newly started or already running).
+func (s *Server) refreshStaleAgyOnSubscriptionsView(ctx context.Context, ownerID int64, snaps []*store.SubscriptionSnapshot, nowTime time.Time) map[int64]bool {
 	if s.terms == nil {
-		return false
+		return nil
 	}
 	nowSec := nowTime.Unix()
 	agyCooldownSec := int64(agyQuotaEvery / time.Second)
@@ -360,15 +365,21 @@ func (s *Server) refreshStaleAgyOnSubscriptionsView(ctx context.Context, ownerID
 		}
 	}
 	if len(targets) == 0 {
-		return false
+		return nil
 	}
-	var (
-		wg        sync.WaitGroup
-		mu        sync.Mutex
-		refreshed bool
-	)
+	var refreshing map[int64]bool
+	markRefreshing := func(hid int64) {
+		if refreshing == nil {
+			refreshing = map[int64]bool{}
+		}
+		refreshing[hid] = true
+	}
 	for _, sess := range targets {
 		cacheKey := fmt.Sprintf("%d\x00%d", ownerID, sess.HostID)
+		if s.agyQuota.isInFlight(cacheKey) {
+			markRefreshing(sess.HostID)
+			continue
+		}
 		if !s.agyQuota.nextAllowed(cacheKey, nowTime).IsZero() {
 			continue
 		}
@@ -380,27 +391,18 @@ func (s *Server) refreshStaleAgyOnSubscriptionsView(ctx context.Context, ownerID
 				continue
 			}
 		}
-		sess := sess
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			fctx, fcancel := context.WithTimeout(ctx, agyQuotaFetchLimit)
-			defer fcancel()
-			q, _, _, err := s.readAgyQuotaOnDemand(fctx, sess, nil)
-			if err == nil && q.Known {
-				mu.Lock()
-				refreshed = true
-				mu.Unlock()
-			}
-		}()
+		if s.startAgyQuotaAsync(ctx, sess) {
+			markRefreshing(sess.HostID)
+		}
 	}
-	wg.Wait()
-	return refreshed
+	return refreshing
 }
 
-// GET /api/subscriptions — returns all cached subscription snapshots owned by
-// the signed-in user. For Antigravity, refreshes online hosts on demand only if
-// cached data is missing or older than 15 minutes (subject to 15-minute limits).
+// GET /api/subscriptions — immediately returns all cached subscription snapshots
+// owned by the signed-in user. For Antigravity, kicks off a background
+// singleflight refresh only when an online host's cached data is missing or
+// older than 15 minutes (subject to 15-minute limits), marking `refreshing: true`
+// on the response and affected items until the background fetch finishes.
 func (s *Server) apiListSubscriptions(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	snaps, err := s.store.ListSubscriptionSnapshots(r.Context(), u.ID)
@@ -409,21 +411,30 @@ func (s *Server) apiListSubscriptions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nowTime := s.agyQuota.now()
-	if s.refreshStaleAgyOnSubscriptionsView(r.Context(), u.ID, snaps, nowTime) {
-		if updated, uerr := s.store.ListSubscriptionSnapshots(r.Context(), u.ID); uerr == nil {
-			snaps = updated
-		}
-		nowTime = s.agyQuota.now()
-	}
+	refreshingHosts := s.refreshStaleAgyOnSubscriptionsView(r.Context(), u.ID, snaps, nowTime)
 	now := nowTime.Unix()
 	items := make([]subscriptionItem, 0, len(snaps))
 	for _, sn := range snaps {
-		items = append(items, s.subscriptionItemOf(sn, u.ID, now))
+		item := s.subscriptionItemOf(sn, u.ID, now)
+		if sn.Provider == "agy" && len(refreshingHosts) > 0 {
+			if refreshingHosts[sn.HostID] {
+				item.Refreshing = true
+			} else {
+				for _, h := range sn.Hosts {
+					if refreshingHosts[h.HostID] {
+						item.Refreshing = true
+						break
+					}
+				}
+			}
+		}
+		items = append(items, item)
 	}
 	writeJSON(w, http.StatusOK, subscriptionsListResponse{
 		Items:           items,
 		ServerTime:      now,
 		CooldownSeconds: int64(subscriptionRefreshCooldown / time.Second),
+		Refreshing:      len(refreshingHosts) > 0,
 	})
 }
 

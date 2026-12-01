@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -592,6 +593,17 @@ func TestQuotaOfAgyUsageWithCreditsPlan(t *testing.T) {
 	if _, ok := quotaOfAgyUsage([]byte(creditsUltra), now); ok {
 		t.Error("credits without usage should fail")
 	}
+	// Real agy output where /credits has only remaining_credits (no plan_name) and
+	// a 100%-remaining bucket uses epoch reset_time.
+	realUsage := `{"conversation_id":"","status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.2320464551448822,"reset_time":"2026-12-03T07:01:52Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.9241782426834106,"reset_time":"2026-12-01T07:14:17Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},{"id":"3p-5h","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}`
+	realCredits := `{"conversation_id":"","status":"SUCCESS","command":{"name":"credits","data":{"remaining_credits":0}}}`
+	q, ok = quotaOfAgyUsage([]byte(realUsage+"\n\n"+realCredits), now)
+	if !ok || !q.Known || q.Plan != "" || len(q.Groups) != 2 {
+		t.Fatalf("real agy output: ok=%v q=%+v", ok, q)
+	}
+	if q.Groups[0].Weekly == nil || q.Groups[0].Weekly.Used < 76.5 || q.Groups[0].Weekly.Used > 77.0 {
+		t.Fatalf("real agy gemini weekly used = %+v, want ~76.8", q.Groups[0].Weekly)
+	}
 }
 
 func TestAgyQuotaCommandHostMarkerAndLoginChecks(t *testing.T) {
@@ -698,6 +710,122 @@ func TestAgyQuotaCommandHostMarkerAndLoginChecks(t *testing.T) {
 	if b, _ := os.ReadFile(logFile); strings.Count(string(b), "\n") != 4 {
 		t.Fatalf("expected 4 total agy invocations after 15m, got %q", b)
 	}
+}
+
+func TestAgyQuotaCommandParallelAndCleanupOnFailure(t *testing.T) {
+	shCheck := exec.Command("sh", "-n")
+	shCheck.Stdin = strings.NewReader(agyQuotaClearMarkerCommand())
+	if out, err := shCheck.CombinedOutput(); err != nil {
+		t.Fatalf("agyQuotaClearMarkerCommand sh -n failed: %v\n%s", err, out)
+	}
+
+	usageJSON := `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.8,"reset_time":"2026-12-02T17:00:00Z"}]}]}}}`
+	creditsJSON := `{"status":"SUCCESS","command":{"name":"credits","data":{"remaining_credits":500,"plan_name":"Google AI Pro"}}}`
+
+	home := t.TempDir()
+	bin := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".gemini", "antigravity-cli"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fakeAgy := filepath.Join(bin, "agy")
+	markerPath := filepath.Join(home, ".cache", "corral", "agy-usage-asked")
+	corralCache := filepath.Join(home, ".cache", "corral")
+
+	runCmd := func() ([]byte, error) {
+		c := exec.Command("sh", "-c", agyQuotaCommand())
+		c.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+		return c.Output()
+	}
+
+	assertNoTempFiles := func(label string) {
+		t.Helper()
+		entries, _ := os.ReadDir(corralCache)
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), "agy-usage.") || strings.HasPrefix(e.Name(), "agy-credits.") {
+				t.Fatalf("%s: leftover temp file %q in %s", label, e.Name(), corralCache)
+			}
+		}
+	}
+
+	// 1. /usage and /credits run in parallel: two 300ms calls finish well under 600ms,
+	//    preserve usage-then-credits output order, and clean up temp files.
+	parallelScript := "#!/bin/sh\nsleep 0.3\nif [ \"$2\" = \"/usage\" ]; then\n  printf '%s\\n' '" + usageJSON + "'\nelif [ \"$2\" = \"/credits\" ]; then\n  printf '%s\\n' '" + creditsJSON + "'\nfi\n"
+	if err := os.WriteFile(fakeAgy, []byte(parallelScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	out, err := runCmd()
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("parallel run failed: %v", err)
+	}
+	if elapsed >= 550*time.Millisecond {
+		t.Fatalf("expected /usage and /credits to run in parallel (<550ms), took %v", elapsed)
+	}
+	if q, ok := quotaOfAgyUsage(out, time.Now()); !ok || !q.Known || q.Plan != "Google AI Pro" {
+		t.Fatalf("parallel output parse failed: ok=%v q=%+v out=%q", ok, q, out)
+	}
+	assertNoTempFiles("parallel success")
+	// Remove marker before testing failure scenarios.
+	_ = os.Remove(markerPath)
+
+	// 2. Non-zero /usage exit removes marker and temp files so host is not locked out.
+	failScript := "#!/bin/sh\nif [ \"$2\" = \"/usage\" ]; then\n  exit 2\nelse\n  sleep 0.5\nfi\n"
+	if err := os.WriteFile(fakeAgy, []byte(failScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runCmd(); err == nil {
+		t.Fatal("expected error when /usage exits 2")
+	}
+	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+		t.Fatalf("marker must be deleted when /usage exits non-zero")
+	}
+	assertNoTempFiles("non-zero usage")
+
+	// 3. Invalid /usage payload (missing "groups") removes marker and temp files.
+	badJSONScript := "#!/bin/sh\nif [ \"$2\" = \"/usage\" ]; then\n  printf 'not json\\n'\nfi\n"
+	if err := os.WriteFile(fakeAgy, []byte(badJSONScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runCmd(); err == nil {
+		t.Fatal("expected error when /usage returns unparseable output")
+	}
+	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+		t.Fatalf("marker must be deleted when /usage output has no groups")
+	}
+	assertNoTempFiles("invalid usage")
+
+	// 4. Signal termination (SIGTERM, simulating timeout) interrupts wait immediately
+	//    and removes marker + temp files via trap.
+	slowScript := "#!/bin/sh\nexec sleep 10\n"
+	if err := os.WriteFile(fakeAgy, []byte(slowScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c := exec.Command("sh", "-c", "exec "+agyQuotaCommand())
+	c.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(markerPath); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	tSig := time.Now()
+	_ = c.Process.Signal(syscall.SIGTERM)
+	_ = c.Wait()
+	if time.Since(tSig) >= 2*time.Second {
+		t.Fatalf("SIGTERM cleanup took %v, expected immediate trap exit", time.Since(tSig))
+	}
+	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+		t.Fatalf("marker must be deleted on SIGTERM")
+	}
+	assertNoTempFiles("signal termination")
 }
 
 func TestAgyQuotaCacheRateLimitAndSingleflight(t *testing.T) {

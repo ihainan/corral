@@ -4415,6 +4415,7 @@ interface Quota {
   five_hour?: { used: number; resets_at: number }
   weekly?: { used: number; resets_at: number }
   groups?: QuotaGroup[]
+  read_failed?: boolean
 }
 // (Whence it is: a Claude Code or agy session's, read from the host; a Codex
 // session's, as its log said it: meta.quota.)
@@ -4444,14 +4445,20 @@ function askQuota(sid: string, session: string, key: string, agent?: 'agy', cach
   }
   const qAgent = agent ? '&agent=' + encodeURIComponent(agent) : ''
   const qCached = cachedOnly ? '&cached=1' : ''
-  const p = api<Quota>('GET', `/api/sessions/${encodeURIComponent(sid)}/conversation/quota?session=${encodeURIComponent(session)}${qAgent}${qCached}`, undefined, { timeoutMs: 25000 })
+  const p = api<Quota>('GET', `/api/sessions/${encodeURIComponent(sid)}/conversation/quota?session=${encodeURIComponent(session)}${qAgent}${qCached}`, undefined, { timeoutMs: 36000 })
     .then(
       (q) =>
         keep({
           at: Date.now(),
           q,
           last: q.known ? q : cachedOnly ? quotaSeen.get(key)?.last : undefined,
-          lastAt: q.known ? Date.now() : cachedOnly ? quotaSeen.get(key)?.lastAt : undefined,
+          lastAt: q.known
+            ? q.read_failed
+              ? (q.updated_at ? q.updated_at * 1000 : quotaSeen.get(key)?.lastAt)
+              : Date.now()
+            : cachedOnly
+              ? quotaSeen.get(key)?.lastAt
+              : undefined,
           cachedOnly,
         }),
       // (Failed: what was read before, as it is now, still shown, said to be of then.)
@@ -4464,15 +4471,17 @@ function askQuota(sid: string, session: string, key: string, agent?: 'agy', cach
 
 function QuotaSeenView({ seen, agent }: { seen?: QuotaSeen; agent?: 'agy' }) {
   const shown = !seen ? undefined : seen.q === 'failed' ? seen.last : seen.q.known ? seen.q : undefined
+  const readFailed = seen?.q === 'failed' || (seen !== undefined && seen.q !== 'failed' && !!seen.q.read_failed)
+  const failedAt = shown?.updated_at || (seen?.lastAt ?? 0) / 1000
   const plan = pickQuotaPlan(shown, seen && seen.q !== 'failed' ? seen.q.plan : undefined)
   const now = Date.now() / 1000
   const stale = shown?.updated_at && now - shown.updated_at > 1200 ? now - shown.updated_at : 0 // (seconds; said as a span: "3d 6h", not "4689 minutes")
-  const showAge = !!shown?.updated_at && !stale && (agent === 'agy' || !!(shown.groups && shown.groups.length > 0))
+  const showAge = !!shown?.updated_at && !stale && !readFailed && (agent === 'agy' || !!(shown.groups && shown.groups.length > 0))
   return (
     <QuotaView shown={shown} plan={plan}>
       {!seen && <p className="convo-runs-note">{t('quota.reading')}</p>}
-      {seen && !shown && <p className="convo-runs-note">{t(seen.q === 'failed' ? 'quota.failed' : 'quota.none')}</p>}
-      {seen?.q === 'failed' && shown && <p className="convo-runs-note">{t('quota.failedKept', { at: quotaClock((seen.lastAt ?? 0) / 1000) })}</p>}
+      {seen && !shown && <p className="convo-runs-note">{t(readFailed ? 'quota.failed' : 'quota.none')}</p>}
+      {readFailed && shown && <p className="convo-runs-note">{t('quota.failedKept', { at: quotaClock(failedAt) })}</p>}
       {!!stale && <p className="convo-runs-note">{t('quota.stale', { d: untilShort(stale) })}</p>}
       {showAge && (
         <p className="convo-runs-note" title={quotaClock(shown.updated_at!)}>
@@ -4638,7 +4647,7 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
       document.removeEventListener('visibilitychange', look)
     }
   }, [key]) // eslint-disable-line react-hooks/exhaustive-deps
-  const failed = !codex && seen?.q === 'failed'
+  const failed = !codex && (seen?.q === 'failed' || (seen !== undefined && seen.q !== 'failed' && !!seen.q.read_failed))
   const shown = codex ? of.said : !seen ? undefined : seen.q === 'failed' ? seen.last : seen.q.known ? seen.q : undefined
   const now = Date.now() / 1000
   // (agy's by model family: of each window, the family that has used the most.)

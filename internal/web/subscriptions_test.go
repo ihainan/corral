@@ -956,7 +956,8 @@ fi
 	}
 
 	// 5. Advance past 15 minutes (both clock and host marker mtime): opening Subscriptions
-	//    triggers an on-demand refresh once, and immediate manual Refresh is then blocked for 15 min.
+	//    returns immediately with refreshing=true, triggers the 2nd agy -p in the background,
+	//    and once complete returns the fresh item and blocks immediate manual Refresh for 15 min.
 	advance(16 * time.Minute)
 	markerPath := filepath.Join(hostHome, ".cache", "corral", "agy-usage-asked")
 	oldMtime := time.Now().Add(-agyQuotaEvery - time.Minute)
@@ -969,8 +970,24 @@ fi
 	if err := json.Unmarshal(rSubAfter.Body, &listAfter); err != nil {
 		t.Fatal(err)
 	}
-	if len(listAfter.Items) != 1 || listAfter.Items[0].Provider != "agy" || !listAfter.Items[0].Quota.Known {
-		t.Fatalf("expected refreshed agy item after 15m, got %+v", listAfter.Items)
+	if !listAfter.Refreshing {
+		t.Fatalf("expected refreshing=true when stale/missing agy host starts background fetch, got %+v", listAfter)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		rPoll := alice.do("GET", "/api/subscriptions", nil)
+		mustStatus(t, rPoll, http.StatusOK, "poll subscriptions list")
+		listAfter = subscriptionsListResponse{}
+		if err := json.Unmarshal(rPoll.Body, &listAfter); err != nil {
+			t.Fatal(err)
+		}
+		if !listAfter.Refreshing && len(listAfter.Items) == 1 && listAfter.Items[0].Quota.Known {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if listAfter.Refreshing || len(listAfter.Items) != 1 || listAfter.Items[0].Provider != "agy" || !listAfter.Items[0].Quota.Known {
+		t.Fatalf("expected refreshed agy item with refreshing=false after 15m, got %+v", listAfter)
 	}
 	if usageCount() != 2 {
 		t.Fatalf("expected 2nd agy -p run after >15m, got %d", usageCount())
@@ -982,5 +999,391 @@ fi
 	mustStatus(t, rManAfter, http.StatusTooManyRequests, "manual refresh immediately after subscriptions refresh blocked for 15m")
 	if usageCount() != 2 {
 		t.Fatalf("manual refresh right after subscriptions refresh must not run agy -p, got %d", usageCount())
+	}
+}
+
+func TestSubscriptionsListDoesNotBlockOnSlowAgyRefresh(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	alice := h.member(admin, "alice")
+
+	aliceUser, err := h.store.UserByName(context.Background(), "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().Truncate(time.Second)
+	h.srv.agyQuota.nowFn = func() time.Time { return now }
+	h.store.SetClock(func() time.Time { return now })
+
+	gate := make(chan struct{})
+	started := make(chan struct{}, 4)
+	var fetchCalls atomic.Int32
+	reset5h := now.Add(4 * time.Hour).UTC().Format(time.RFC3339)
+
+	srv := h.sshServer(t.TempDir())
+	srv.HandleExec(func(cmd string) func(ssh.Channel) {
+		if strings.Contains(cmd, "agy-usage-asked") {
+			fetchCalls.Add(1)
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			return func(ch ssh.Channel) {
+				<-gate
+				out := fmt.Sprintf(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"g-5h","window":"5h","remaining_fraction":0.88,"reset_time":%q}]}]}}}`+"\n"+`{"status":"SUCCESS","command":{"name":"credits","data":{"remaining_credits":100,"plan_name":"Google AI Ultra"}}}`+"\n", reset5h)
+				_, _ = ch.Write([]byte(out))
+				_ = ch.CloseWrite()
+				_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+			}
+		}
+		return nil
+	})
+
+	rHost := alice.do("POST", "/api/hosts", map[string]any{
+		"name": "slow-agy-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "none",
+	})
+	mustStatus(t, rHost, http.StatusCreated, "create slow agy host")
+	hostID := int64(rHost.json()["id"].(float64))
+
+	rSess := alice.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+	mustStatus(t, rSess, http.StatusCreated, "open session")
+
+	// Seed a stale (>15 min) Antigravity snapshot so opening Subscriptions triggers background refresh.
+	h.srv.recordSubscriptionSnapshot(aliceUser.ID, "agy", fmt.Sprintf("host:%d", hostID), "", hostID, "slow-agy-box", quotaInfo{
+		Known:     true,
+		UpdatedAt: now.Add(-30 * time.Minute).Unix(),
+		Plan:      "Google AI Pro",
+		Groups:    []quotaGroup{{Name: "Gemini Models", FiveHour: &quotaWindow{Used: 50, ResetsAt: now.Add(time.Hour).Unix()}}},
+	})
+
+	// 1. First GET must return immediately (< 1s) with stale snapshot and refreshing=true.
+	t0 := time.Now()
+	r1 := alice.do("GET", "/api/subscriptions", nil)
+	elapsed1 := time.Since(t0)
+	mustStatus(t, r1, http.StatusOK, "first non-blocking GET")
+	if elapsed1 >= time.Second {
+		t.Fatalf("GET /api/subscriptions blocked for %v; must return immediately without waiting for agy", elapsed1)
+	}
+	var resp1 subscriptionsListResponse
+	if err := json.Unmarshal(r1.Body, &resp1); err != nil {
+		t.Fatal(err)
+	}
+	if !resp1.Refreshing || len(resp1.Items) != 1 || !resp1.Items[0].Refreshing {
+		t.Fatalf("expected refreshing=true on response and agy item, got %+v", resp1)
+	}
+	if resp1.Items[0].Quota.Groups[0].FiveHour.Used != 50 {
+		t.Fatalf("expected cached snapshot (50%%) immediately, got %+v", resp1.Items[0].Quota)
+	}
+
+	// Wait until the background SSH command has actually started.
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background agy fetch did not start")
+	}
+
+	// 2. Repeated GETs while still in flight must also return immediately, keep refreshing=true,
+	//    and NEVER start a second agy fetch.
+	for i := 0; i < 3; i++ {
+		tRep := time.Now()
+		rRep := alice.do("GET", "/api/subscriptions", nil)
+		mustStatus(t, rRep, http.StatusOK, "repeated poll GET")
+		if time.Since(tRep) >= time.Second {
+			t.Fatalf("repeated GET blocked for %v", time.Since(tRep))
+		}
+		var rep subscriptionsListResponse
+		if err := json.Unmarshal(rRep.Body, &rep); err != nil {
+			t.Fatal(err)
+		}
+		if !rep.Refreshing || len(rep.Items) != 1 || !rep.Items[0].Refreshing {
+			t.Fatalf("expected refreshing=true during in-flight fetch, got %+v", rep)
+		}
+	}
+	if fetchCalls.Load() != 1 {
+		t.Fatalf("repeated GETs must not trigger a second fetch, got %d calls", fetchCalls.Load())
+	}
+
+	// 3. Unblock slow fetch; once completed, GET returns the fresh quota with refreshing=false.
+	close(gate)
+	deadline := time.Now().Add(3 * time.Second)
+	var finalResp subscriptionsListResponse
+	for time.Now().Before(deadline) {
+		rDone := alice.do("GET", "/api/subscriptions", nil)
+		mustStatus(t, rDone, http.StatusOK, "post-completion GET")
+		finalResp = subscriptionsListResponse{}
+		if err := json.Unmarshal(rDone.Body, &finalResp); err != nil {
+			t.Fatal(err)
+		}
+		if !finalResp.Refreshing && len(finalResp.Items) == 1 && !finalResp.Items[0].Refreshing {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if finalResp.Refreshing || len(finalResp.Items) != 1 || finalResp.Items[0].Refreshing {
+		t.Fatalf("expected refreshing=false after completion, got %+v", finalResp)
+	}
+	if finalResp.Items[0].Plan != "Google AI Ultra" || finalResp.Items[0].Quota.Groups[0].FiveHour.Used != 12 {
+		t.Fatalf("expected refreshed quota (Google AI Ultra, 12%%), got %+v", finalResp.Items[0])
+	}
+	if fetchCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 total fetch call, got %d", fetchCalls.Load())
+	}
+}
+
+func TestAgyQuotaFailureRemovesHostMarker(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	alice := h.member(admin, "alice")
+
+	var clockMu sync.Mutex
+	curTime := time.Now().Truncate(time.Second)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		curTime = curTime.Add(d)
+		clockMu.Unlock()
+	}
+	h.srv.agyQuota.nowFn = clock
+	h.store.SetClock(clock)
+
+	hostHome := t.TempDir()
+	binDir := filepath.Join(hostHome, ".local", "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(hostHome, ".gemini", "antigravity-cli"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	markerPath := filepath.Join(hostHome, ".cache", "corral", "agy-usage-asked")
+	usageLog := filepath.Join(hostHome, "agy-calls.log")
+	usageCount := func() int {
+		b, _ := os.ReadFile(usageLog)
+		n := 0
+		for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+			if strings.Contains(line, "/usage") {
+				n++
+			}
+		}
+		return n
+	}
+	fakeAgy := filepath.Join(binDir, "agy")
+
+	// Start with a hanging fake agy so fetch times out at fetchLimit.
+	if err := os.WriteFile(fakeAgy, []byte(fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nexec sleep 10\n", usageLog)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h.srv.agyQuota.fetchLimit = 250 * time.Millisecond
+
+	srv := h.sshServer(t.TempDir())
+	srv.HandleExec(func(cmd string) func(ssh.Channel) {
+		if strings.Contains(cmd, "agy-usage-asked") {
+			return func(ch ssh.Channel) {
+				c := exec.Command("sh", "-c", cmd)
+				c.Env = []string{"HOME=" + hostHome, "PATH=/usr/bin:/bin"}
+				out, runErr := c.Output()
+				var exitCode uint32
+				if runErr != nil {
+					var ee *exec.ExitError
+					if errors.As(runErr, &ee) {
+						exitCode = uint32(ee.ExitCode())
+					} else {
+						exitCode = 1
+					}
+				}
+				if len(out) > 0 {
+					_, _ = ch.Write(out)
+				}
+				_ = ch.CloseWrite()
+				_, _ = ch.SendRequest("exit-status", false, []byte{
+					byte(exitCode >> 24), byte(exitCode >> 16), byte(exitCode >> 8), byte(exitCode),
+				})
+			}
+		}
+		return nil
+	})
+
+	rHost := alice.do("POST", "/api/hosts", map[string]any{
+		"name": "timeout-agy-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "none",
+	})
+	mustStatus(t, rHost, http.StatusCreated, "create host")
+	hostID := int64(rHost.json()["id"].(float64))
+
+	rSess := alice.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+	mustStatus(t, rSess, http.StatusCreated, "open session")
+	sessID := rSess.json()["id"].(string)
+
+	const convoSID = "22222222-2222-4222-8222-222222222222"
+
+	// 1. Timeout during popover fetch -> fails with 502 AND removes the host marker.
+	rFail := alice.do("GET", "/api/sessions/"+sessID+"/conversation/quota?session="+convoSID+"&agent=agy", nil)
+	mustStatus(t, rFail, http.StatusBadGateway, "timed-out fetch returns 502")
+	if usageCount() != 1 {
+		t.Fatalf("expected 1 agy /usage call on timeout, got %d", usageCount())
+	}
+	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+		t.Fatalf("host marker must be removed after timeout")
+	}
+
+	// 2. Within 15 minutes after failure on the same gateway: even though host marker was removed
+	//    and fake agy is now healthy, repeated popover requests MUST NOT run agy and still return 502.
+	h.srv.agyQuota.fetchLimit = 5 * time.Second
+	reset5h := clock().Add(4 * time.Hour).UTC().Format(time.RFC3339)
+	okScript := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nif [ \"$2\" = \"/usage\" ]; then\n  printf '{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[{\"name\":\"Gemini Models\",\"buckets\":[{\"id\":\"g-5h\",\"window\":\"5h\",\"remaining_fraction\":0.9,\"reset_time\":%q}]}]}}}\\n'\nfi\n", usageLog, reset5h)
+	if err := os.WriteFile(fakeAgy, []byte(okScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []time.Duration{time.Minute, 5 * time.Minute, 8 * time.Minute} {
+		advance(step) // total +14m < 15m
+		rWithin := alice.do("GET", "/api/sessions/"+sessID+"/conversation/quota?session="+convoSID+"&agent=agy", nil)
+		mustStatus(t, rWithin, http.StatusBadGateway, "failed popover within 15m stays 502 when no cached quota")
+		if usageCount() != 1 {
+			t.Fatalf("failed attempt must still enforce 15-min gateway limit; got %d calls", usageCount())
+		}
+	}
+
+	// 3. Advance clock past 15 minutes -> malformed JSON parse failure runs once, removes host marker,
+	//    and consecutive failure is AGAIN limited to 15 minutes on the popover path.
+	advance(2 * time.Minute) // total +16m > 15m
+	parseFailScript := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nif [ \"$2\" = \"/usage\" ]; then printf '{\"groups\":[broken\\n'; fi\n", usageLog)
+	if err := os.WriteFile(fakeAgy, []byte(parseFailScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rParseFail := alice.do("GET", "/api/sessions/"+sessID+"/conversation/quota?session="+convoSID+"&agent=agy", nil)
+	mustStatus(t, rParseFail, http.StatusBadGateway, "parse failure returns 502")
+	if usageCount() != 2 {
+		t.Fatalf("expected 2nd agy call after >15m, got %d", usageCount())
+	}
+	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+		t.Fatalf("host marker must be removed after parse failure")
+	}
+	advance(5 * time.Minute)
+	rConsecFail := alice.do("GET", "/api/sessions/"+sessID+"/conversation/quota?session="+convoSID+"&agent=agy", nil)
+	mustStatus(t, rConsecFail, http.StatusBadGateway, "consecutive failure within 15m stays 502")
+	if usageCount() != 2 {
+		t.Fatalf("consecutive popover failure within 15m must not re-run agy, got %d calls", usageCount())
+	}
+
+	// 4. Advance clock past 15 minutes with healthy agy -> executes once and succeeds, writing marker + SQLite snapshot.
+	advance(11 * time.Minute) // total +16m since 2nd call
+	if err := os.WriteFile(fakeAgy, []byte(okScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rOk := alice.do("GET", "/api/sessions/"+sessID+"/conversation/quota?session="+convoSID+"&agent=agy", nil)
+	mustStatus(t, rOk, http.StatusOK, "request after >15m succeeds")
+	var qOk quotaInfo
+	if err := json.Unmarshal(rOk.Body, &qOk); err != nil {
+		t.Fatal(err)
+	}
+	if !qOk.Known || qOk.ReadFailed || len(qOk.Groups) != 1 {
+		t.Fatalf("expected valid quota after recovery, got %+v", qOk)
+	}
+	if usageCount() != 3 {
+		t.Fatalf("expected 3rd agy call after >15m, got %d", usageCount())
+	}
+	if _, err := os.Stat(markerPath); err != nil {
+		t.Fatalf("host marker should be present after successful fetch: %v", err)
+	}
+
+	// 5. After >15m when a prior known quota exists in cache/SQLite, a failing popover fetch
+	//    returns 200 with the last known quota + read_failed=true, and stays 15-min limited.
+	advance(16 * time.Minute)
+	oldMtime := time.Now().Add(-agyQuotaEvery - time.Minute)
+	if err := os.Chtimes(markerPath, oldMtime, oldMtime); err != nil {
+		t.Fatal(err)
+	}
+	exitFailScript := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nexit 1\n", usageLog)
+	if err := os.WriteFile(fakeAgy, []byte(exitFailScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rFailCached := alice.do("GET", "/api/sessions/"+sessID+"/conversation/quota?session="+convoSID+"&agent=agy", nil)
+	mustStatus(t, rFailCached, http.StatusOK, "failing fetch with prior known quota serves cached with read_failed")
+	var qCachedFail quotaInfo
+	if err := json.Unmarshal(rFailCached.Body, &qCachedFail); err != nil {
+		t.Fatal(err)
+	}
+	if !qCachedFail.Known || !qCachedFail.ReadFailed || len(qCachedFail.Groups) != 1 {
+		t.Fatalf("expected cached quota with read_failed=true, got %+v", qCachedFail)
+	}
+	if usageCount() != 4 {
+		t.Fatalf("expected 4th agy call, got %d", usageCount())
+	}
+	advance(5 * time.Minute)
+	rFailCached2 := alice.do("GET", "/api/sessions/"+sessID+"/conversation/quota?session="+convoSID+"&agent=agy", nil)
+	mustStatus(t, rFailCached2, http.StatusOK, "within 15m still serves cached with read_failed")
+	var qCachedFail2 quotaInfo
+	if err := json.Unmarshal(rFailCached2.Body, &qCachedFail2); err != nil {
+		t.Fatal(err)
+	}
+	if !qCachedFail2.Known || !qCachedFail2.ReadFailed {
+		t.Fatalf("expected cached quota with read_failed=true during failure window, got %+v", qCachedFail2)
+	}
+	if usageCount() != 4 {
+		t.Fatalf("must not re-run agy within 15m of failed cached read, got %d", usageCount())
+	}
+
+	// 6. Subscriptions GET path: consecutive failures are ALSO capped at once per 15 minutes
+	//    and polling stops (refreshing=false) as soon as the failed background fetch finishes.
+	advance(11 * time.Minute) // total +16m since 4th call
+	rSub1 := alice.do("GET", "/api/subscriptions", nil)
+	mustStatus(t, rSub1, http.StatusOK, "subscriptions GET triggers failed bg fetch")
+	deadline := time.Now().Add(3 * time.Second)
+	var subResp subscriptionsListResponse
+	for time.Now().Before(deadline) {
+		rPoll := alice.do("GET", "/api/subscriptions", nil)
+		mustStatus(t, rPoll, http.StatusOK, "subscriptions poll after failure")
+		subResp = subscriptionsListResponse{}
+		if err := json.Unmarshal(rPoll.Body, &subResp); err != nil {
+			t.Fatal(err)
+		}
+		if !subResp.Refreshing && usageCount() >= 5 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if subResp.Refreshing || usageCount() != 5 {
+		t.Fatalf("expected 5th agy call and refreshing=false after bg failure, got refreshing=%v calls=%d", subResp.Refreshing, usageCount())
+	}
+	// Repeated GET /api/subscriptions across 14 minutes must NOT re-trigger agy (stays at 5).
+	for _, step := range []time.Duration{time.Minute, 5 * time.Minute, 8 * time.Minute} {
+		advance(step)
+		rSubWithin := alice.do("GET", "/api/subscriptions", nil)
+		mustStatus(t, rSubWithin, http.StatusOK, "subscriptions GET within 15m of failure")
+		var withinResp subscriptionsListResponse
+		if err := json.Unmarshal(rSubWithin.Body, &withinResp); err != nil {
+			t.Fatal(err)
+		}
+		if withinResp.Refreshing {
+			t.Fatalf("subscriptions GET within 15m of failure must not start refreshing")
+		}
+		if usageCount() != 5 {
+			t.Fatalf("subscriptions GET within 15m of failure must not re-run agy, got %d calls", usageCount())
+		}
+	}
+	// After >15 minutes, GET /api/subscriptions triggers once more (6th call) and stops again.
+	advance(2 * time.Minute) // total +16m since 5th call
+	rSub2 := alice.do("GET", "/api/subscriptions", nil)
+	mustStatus(t, rSub2, http.StatusOK, "subscriptions GET after >15m retries once")
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		rPoll := alice.do("GET", "/api/subscriptions", nil)
+		mustStatus(t, rPoll, http.StatusOK, "subscriptions poll after 2nd failure")
+		subResp = subscriptionsListResponse{}
+		if err := json.Unmarshal(rPoll.Body, &subResp); err != nil {
+			t.Fatal(err)
+		}
+		if !subResp.Refreshing && usageCount() >= 6 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if subResp.Refreshing || usageCount() != 6 {
+		t.Fatalf("expected 6th agy call after >15m and refreshing=false, got refreshing=%v calls=%d", subResp.Refreshing, usageCount())
 	}
 }

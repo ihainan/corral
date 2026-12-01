@@ -62,12 +62,137 @@ export interface SubscriptionItem {
   can_refresh: boolean
   refresh_reason?: string
   next_refresh_at?: number
+  refreshing?: boolean
 }
 
 export interface SubscriptionsListResponse {
   items: SubscriptionItem[]
   server_time: number
   cooldown_seconds: number
+  refreshing?: boolean
+}
+
+export const SUBSCRIPTION_POLL_EVERY_MS = 3000
+export const SUBSCRIPTION_POLL_MAX_MS = 40000
+
+export function hasRefreshingSubscriptions(
+  res: Pick<SubscriptionsListResponse, 'refreshing' | 'items'> | null | undefined,
+): boolean {
+  if (!res) return false
+  if (res.refreshing) return true
+  return (res.items ?? []).some((x) => !!x.refreshing)
+}
+
+export interface SubscriptionPollOpts {
+  active: boolean
+  intervalMs?: number
+  maxMs?: number
+  onPoll: () => Promise<boolean> // resolves true to continue polling, false to stop
+  onStop?: () => void
+  isHidden?: () => boolean
+  addVisibilityListener?: (fn: () => void) => () => void
+  setTimer?: (fn: () => void, ms: number) => unknown
+  clearTimer?: (id: unknown) => void
+  now?: () => number
+}
+
+// Polls GET /api/subscriptions every 3s while active and visible, stopping
+// once no items are refreshing, after maxMs (40s) elapsed, when hidden, or on
+// unmount. No requests run while hidden; if the tab returns before maxMs,
+// polling resumes for the remaining window.
+export function startSubscriptionRefreshPoll(opts: SubscriptionPollOpts): () => void {
+  if (!opts.active) return () => {}
+  const intervalMs = opts.intervalMs ?? SUBSCRIPTION_POLL_EVERY_MS
+  const maxMs = opts.maxMs ?? SUBSCRIPTION_POLL_MAX_MS
+  const isHidden = opts.isHidden ?? (() => typeof document !== 'undefined' && document.hidden)
+  const addVis =
+    opts.addVisibilityListener ??
+    ((fn) => {
+      if (typeof document === 'undefined') return () => {}
+      document.addEventListener('visibilitychange', fn)
+      return () => document.removeEventListener('visibilitychange', fn)
+    })
+  const setTimer = opts.setTimer ?? ((fn, ms) => window.setTimeout(fn, ms))
+  const clearTimer = opts.clearTimer ?? ((id) => window.clearTimeout(id as number))
+  const now = opts.now ?? (() => Date.now())
+
+  const startedAt = now()
+  let stopped = false
+  let inFlight = false
+  let timerId: unknown = null
+
+  const clearScheduled = () => {
+    if (timerId !== null) {
+      clearTimer(timerId)
+      timerId = null
+    }
+  }
+
+  const stop = (notify = false) => {
+    if (stopped) return
+    stopped = true
+    clearScheduled()
+    removeVis()
+    if (notify) opts.onStop?.()
+  }
+
+  const schedule = () => {
+    if (stopped || inFlight || isHidden()) return
+    const elapsed = now() - startedAt
+    if (elapsed >= maxMs) {
+      stop(true)
+      return
+    }
+    const wait = Math.min(intervalMs, maxMs - elapsed)
+    clearScheduled()
+    timerId = setTimer(() => {
+      timerId = null
+      if (stopped || isHidden()) return
+      if (now() - startedAt >= maxMs) {
+        stop(true)
+        return
+      }
+      inFlight = true
+      void opts.onPoll().then(
+        (keepGoing) => {
+          inFlight = false
+          if (stopped) return
+          if (!keepGoing || now() - startedAt >= maxMs) {
+            stop(true)
+          } else {
+            schedule()
+          }
+        },
+        () => {
+          inFlight = false
+          if (stopped) return
+          if (now() - startedAt >= maxMs) {
+            stop(true)
+          } else {
+            schedule()
+          }
+        },
+      )
+    }, wait)
+  }
+
+  const onVis = () => {
+    if (stopped) return
+    if (isHidden()) {
+      clearScheduled()
+    } else if (now() - startedAt >= maxMs) {
+      stop(true)
+    } else {
+      schedule()
+    }
+  }
+
+  const removeVis = addVis(onVis)
+  if (!isHidden()) {
+    schedule()
+  }
+
+  return () => stop(false)
 }
 
 // Snapshots older than 24 hours are flagged as stale so historical figures are
