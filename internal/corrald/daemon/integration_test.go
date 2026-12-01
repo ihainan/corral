@@ -33,9 +33,10 @@ type builtBinaries struct {
 }
 
 var (
-	buildOnce sync.Once
-	built     builtBinaries
-	buildErr  error
+	buildOnce  sync.Once
+	testBinDir string // removed by TestMain
+	built      builtBinaries
+	buildErr   error
 )
 
 func getTestBinaries(t *testing.T) builtBinaries {
@@ -51,6 +52,7 @@ func getTestBinaries(t *testing.T) builtBinaries {
 			buildErr = err
 			return
 		}
+		testBinDir = dir
 
 		buildOne := func(outPath, version, release, commit string, testTag bool) error {
 			args := []string{"build", "-trimpath"}

@@ -38,7 +38,7 @@ func buildTestCorraldDist(t *testing.T) (v1Dir, v2Dir string) {
 		t.Skip("corrald E2E tests require Linux")
 	}
 	corraldBinOnce.Do(func() {
-		base, err := os.MkdirTemp("", "corrald-e2e-bins-*")
+		base, err := sharedTestDir("corrald-e2e-bins-*")
 		if err != nil {
 			corraldBinErr = err
 			return
