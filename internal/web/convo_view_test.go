@@ -214,6 +214,10 @@ func TestClaudeOwnerShellMode(t *testing.T) {
 	pastedScreen := readFixture("shell-01-pasted.txt")
 	afterScreen := readFixture("shell-02-after.txt")
 	longPastedScreen := readFixture("shell-03-long-pasted.txt")
+	// Claude Code 2.1.333 after a bracketed paste through tmux: a focus-events notice above the box,
+	// quotes, CJK, < > & in the command.
+	realScreen := readFixture("shell-04-real-special.txt")
+	realCmd := "!echo \"hello-bang\" && printf '%s\\n' 中文 '<a>&b' && pwd"
 
 	shortCmd := "!echo hello-bang && pwd"
 	shortCmdSpaced := "! echo hello-bang && pwd"
@@ -243,6 +247,10 @@ func TestClaudeOwnerShellMode(t *testing.T) {
 		{"03-long-pasted before paste", longPastedScreen, false, longCmd, "none"},
 		{"03-long-pasted non-bang want", longPastedScreen, true, longCmd[1:], "none"},
 		{"03-long-pasted modified content", longPastedScreen, true, strings.Replace(longCmd, "/dev/null", "/tmp/out", 1), "none"},
+
+		{"04-real matching bang", realScreen, true, realCmd, "main"},
+		{"04-real mismatched content", realScreen, true, "!echo \"hello-bang\" && pwd", "none"},
+		{"04-real before paste", realScreen, false, realCmd, "none"},
 
 		// 00-idle and 02-after: existing judgments unchanged regardless of want.
 		{"00-idle before empty", idleScreen, false, "", "main"},

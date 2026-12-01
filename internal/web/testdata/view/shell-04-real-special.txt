@@ -1,0 +1,40 @@
+
+ ▐▛███▛█   Claude Code v2.1.333
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   ~/tmp/corral-devtools/research/bang-1202/proj2
+
+  Updated: 62 features, 469 fixes, 170 other changes
+  code.claude.com/docs/en/changelog for details
+
+
+! echo "hello-bang" && printf '%s\n' 中文 '<a>&b' && pwd
+  ⎿  hello-bang
+     中文
+     <a>&b
+     /home/ihainan/tmp/corral-devtools/research/bang-1202/proj2
+
+● Noted the command output.
+
+✻ Sautéed for 0s · done 4:13 AM
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+! echo "hello-bang" && printf '%s\n' 中文 '<a>&b' && pwd
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ! for shell mode
