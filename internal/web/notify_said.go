@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -14,15 +15,35 @@ import (
 	"github.com/ihainan/corral/internal/term"
 )
 
-// What an agent said last, for its "finished" alert (doneBody).
+// What an agent said last, and whether its turn ended in an explicit error,
+// for "Done" vs "Stopped with an error" notifications.
 //
 // Claude Code: the end of its log is read once at its turn's end already
-// (bgProber); what it said last comes with that read. Codex: its log (the
-// thread's rollout) is read for it, its end only, once, as the alert is
-// about to go (no one looking at the pane): where the conversation's own
-// reading has its log, that one; else where a short look at the host's
-// Codexes tells the pane's for sure (codexPaneSure). Codex writes, as a
-// turn ends, what it said last (task_complete's last_agent_message).
+// (bgProber); what it said last and any isApiErrorMessage error kind come
+// with that read.
+//
+// Codex: its thread rollout JSONL (~/.codex/sessions/.../rollout-*.jsonl) is
+// read once at the tail when the alert is about to go (no one looking at the
+// pane). Explicit error signals (never scanning assistant prose):
+//   - Codex 0.146+: event_msg with payload.type == "task_complete" and
+//     non-null payload.error ({message, codex_error_info}), matching
+//     internal/convo/codex.go (codexTrouble).
+//   - Older Codex (seen to 0.128): event_msg with payload.type == "error" and
+//     non-empty payload.message / codex_error_info in the current turn with no
+//     subsequent assistant reply or normal task_complete.
+//
+// Antigravity CLI (agy): its transcript_full.jsonl tail and per-conversation
+// SQLite database (~/.gemini/antigravity-cli/conversations/<sid>.db) are read
+// once at turn end. Explicit error signals (never scanning assistant prose):
+//   - conversations/<sid>.db steps row with step_type = 17 (ERROR_MESSAGE,
+//     decoded by convo.DecodeAgyErrorStep: f24.f3.{f1,f2,f7,f10}) occurring
+//     after the latest transcript step_index (or within agyWrittenWithin when
+//     transcript_full.jsonl was not written recently), because agy omits
+//     ERROR_MESSAGE steps from transcript_full.jsonl.
+//   - transcript_full.jsonl row with type == "ERROR_MESSAGE", or
+//     type == "PLANNER_RESPONSE" with status == "ERROR" or non-empty error
+//     field, after the last USER_INPUT and not followed by a normal reply.
+//     Tool result rows (type == "GENERIC", status == "ERROR") are ignored.
 
 const (
 	saidCodexWait = 2 * time.Second // (all of it: finding the log, reading its end)
@@ -30,42 +51,64 @@ const (
 	saidAgyTail   = 256 << 10 // (its log carries tool results whole: a turn's end further back)
 )
 
-// Antigravity CLI (11-26, its alert said only its command line): its
-// transcript, where the conversation's own reading has it, its end read
-// as Codex's is, the last of its words since the person's last message.
-// Where no page has read it (none open, the gateway started since) none
-// is looked for: the alert says where, as before.
+// turnOutcome summarizes the end of an agent's turn for notifications:
+// failKind is non-empty only when an explicit structured error ended the turn
+// ("rate_limit", "authentication_failed", "billing_error", "server_error",
+// "invalid_request", or "unknown").
+type turnOutcome struct {
+	said     string
+	failKind string
+}
+
+// turnOutcomeFor returns what tr's agent said last or the explicit error kind
+// its turn ended on (Claude Code via bgProber, Codex via rollout JSONL,
+// Antigravity via transcript_full.jsonl + conversations/<sid>.db). After bgAwait.
+func (s *Server) turnOutcomeFor(sess *term.Session, tr herdr.Transition, round int64) turnOutcome {
+	if hook := getTurnOutcomeHook(); hook != nil {
+		if out, ok := hook(sess, tr, round); ok {
+			return out
+		}
+	}
+	if p := s.herdrSocks.bgOf(sess.ID); p != nil {
+		if fk := p.failed(tr.Pane.ID, round); fk != "" {
+			return turnOutcome{failKind: fk}
+		}
+		if t := p.said(tr.Pane.ID, round); t != "" {
+			return turnOutcome{said: t}
+		}
+	}
+	if sess == nil || sess.Client() == nil {
+		return turnOutcome{}
+	}
+	if isAgyAgent(tr.Pane.Agent) {
+		return s.agyTurnOutcomeForPane(sess, tr.Pane)
+	}
+	if isCodexAgent(tr.Pane.Agent) {
+		return s.codexTurnOutcomeForPane(sess, tr.Pane)
+	}
+	return turnOutcome{}
+}
 
 // lastAnswer: what tr's agent said last in the turn of round, its
 // whitespace made single, at most maxSaid letters; "" where not known (not
 // read in time, not found for sure, nothing said since the person's
 // message). After bgAwait.
 func (s *Server) lastAnswer(sess *term.Session, tr herdr.Transition, round int64) string {
-	if p := s.herdrSocks.bgOf(sess.ID); p != nil {
-		if t := p.said(tr.Pane.ID, round); t != "" {
-			return t
-		}
-	}
-	if sess == nil || sess.Client() == nil {
-		return ""
-	}
-	if a := strings.ToLower(tr.Pane.Agent); a == "agy" || strings.Contains(a, "antigravity") {
-		return s.agyLastAnswer(sess, tr.Pane)
-	}
-	if !strings.Contains(strings.ToLower(tr.Pane.Agent), "codex") {
-		return ""
-	}
+	return s.turnOutcomeFor(sess, tr, round).said
+}
+
+func (s *Server) codexTurnOutcomeForPane(sess *term.Session, pane herdr.Pane) turnOutcome {
 	ctx, cancel := context.WithTimeout(context.Background(), saidCodexWait)
 	defer cancel()
-	log := s.codexLogOfPane(ctx, sess, tr.Pane)
+	log := s.codexLogOfPane(ctx, sess, pane)
 	if log == "" {
-		return ""
+		return turnOutcome{}
 	}
 	out, err := sshx.Output(ctx, sess.Client(), codexTailCommand(log, saidCodexTail), saidCodexTail+1024)
 	if err != nil {
-		return ""
+		return turnOutcome{}
 	}
-	return codexLastSaid(out)
+	return codexTurnOutcome(out)
 }
 
 // codexLogOfPane: the log of the Codex thread pane is at, where that is
@@ -104,8 +147,107 @@ func codexTailCommand(log string, n int) string {
 // last turn's end (task_complete) with words; before that, its last
 // message; none of either since the person's last message, "".
 func codexLastSaid(tail []byte) string {
+	return codexTurnOutcome(tail).said
+}
+
+var errHTTPStatusRe = regexp.MustCompile(`(?i)\b(?:status|code|http)\s*[:=]?\s*(\d{3})\b`)
+
+func httpStatusFailKind(status int) string {
+	switch {
+	case status == 429:
+		return "rate_limit"
+	case status == 401 || status == 403:
+		return "authentication_failed"
+	case status == 402:
+		return "billing_error"
+	case status >= 500 && status <= 599:
+		return "server_error"
+	case status == 400 || status == 422:
+		return "invalid_request"
+	default:
+		return ""
+	}
+}
+
+func extractErrHTTPStatus(s string) int {
+	if m := errHTTPStatusRe.FindStringSubmatch(s); m != nil {
+		if n, err := strconv.Atoi(m[1]); err == nil && n >= 100 && n <= 599 {
+			return n
+		}
+	}
+	return 0
+}
+
+// codexErrorInfoFailKind maps an explicit Codex error object's structured
+// codex_error_info / HTTP status (NEVER assistant prose) to a canonical
+// failKind consumed by failedReason().
+func codexErrorInfoFailKind(msg string, info json.RawMessage) string {
+	var word string
+	status := 0
+	if len(info) > 0 {
+		if json.Unmarshal(info, &word) != nil {
+			var tagged map[string]struct {
+				Status int `json:"http_status_code"`
+			}
+			if json.Unmarshal(info, &tagged) == nil && len(tagged) == 1 {
+				for k, v := range tagged {
+					word, status = k, v.Status
+				}
+			}
+		}
+	}
+	msg = strings.TrimSpace(msg)
+	word = strings.TrimSpace(word)
+	if msg == "" && word == "" && status == 0 {
+		return ""
+	}
+	switch strings.ToLower(word) {
+	case "usage_limit_exceeded":
+		return "billing_error"
+	case "server_overloaded":
+		return "server_error"
+	case "unauthorized":
+		return "authentication_failed"
+	case "cyber_policy", "context_window_exceeded", "bad_request":
+		return "invalid_request"
+	}
+	if fk := httpStatusFailKind(status); fk != "" {
+		return fk
+	}
+	if fk := httpStatusFailKind(extractErrHTTPStatus(msg)); fk != "" {
+		return fk
+	}
+	return "unknown"
+}
+
+// codexFailKind extracts a canonical failKind from a task_complete.error JSON
+// value (Codex 0.146+: {"message": "...", "codex_error_info": ...}).
+func codexFailKind(raw json.RawMessage) string {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return ""
+	}
+	var e struct {
+		Message string          `json:"message"`
+		Info    json.RawMessage `json:"codex_error_info"`
+	}
+	if json.Unmarshal(raw, &e) != nil {
+		return ""
+	}
+	return codexErrorInfoFailKind(e.Message, e.Info)
+}
+
+// codexTurnOutcome inspects the tail of a Codex rollout JSONL file for the
+// latest turn's outcome (either an explicit error stop or the last assistant
+// words). Only structured error records (task_complete.error or event_msg
+// type="error") trigger failKind; assistant message text is never scanned.
+func codexTurnOutcome(tail []byte) turnOutcome {
 	lines := bytes.Split(tail, []byte("\n"))
-	var said string
+	var (
+		said         string
+		seenComplete bool
+		userAborted  bool
+	)
 	for i := len(lines) - 1; i >= 0; i-- {
 		l := lines[i]
 		if len(l) == 0 || !bytes.Contains(l, []byte(`"payload"`)) {
@@ -114,9 +256,16 @@ func codexLastSaid(tail []byte) string {
 		var r struct {
 			Type    string `json:"type"`
 			Payload struct {
-				Type    string `json:"type"`
-				Role    string `json:"role"`
-				Last    string `json:"last_agent_message"`
+				Type      string          `json:"type"`
+				Role      string          `json:"role"`
+				Last      string          `json:"last_agent_message"`
+				Reason    string          `json:"reason"`
+				Message   string          `json:"message"`
+				Error     json.RawMessage `json:"error"`
+				ErrorInfo json.RawMessage `json:"codex_error_info"`
+				Item      *struct {
+					Type string `json:"type"`
+				} `json:"item"`
 				Content []struct {
 					Type string `json:"type"`
 					Text string `json:"text"`
@@ -128,10 +277,35 @@ func codexLastSaid(tail []byte) string {
 		}
 		p := r.Payload
 		switch {
-		case r.Type == "event_msg" && p.Type == "task_complete" && strings.TrimSpace(p.Last) != "":
-			return oneLineSaid(p.Last)
-		case r.Type == "event_msg" && p.Type == "user_message":
-			return said
+		case r.Type == "event_msg" && p.Type == "task_complete":
+			if seenComplete {
+				// Reached an earlier turn's completion.
+				return turnOutcome{said: said}
+			}
+			seenComplete = true
+			if fk := codexFailKind(p.Error); fk != "" {
+				return turnOutcome{failKind: fk}
+			}
+			if strings.TrimSpace(p.Last) != "" {
+				return turnOutcome{said: oneLineSaid(p.Last)}
+			}
+		case r.Type == "event_msg" && p.Type == "turn_aborted":
+			if seenComplete {
+				return turnOutcome{said: said}
+			}
+			if p.Reason == "interrupted" {
+				userAborted = true
+			}
+		case r.Type == "event_msg" && p.Type == "error":
+			if !userAborted && said == "" {
+				if fk := codexErrorInfoFailKind(p.Message, p.ErrorInfo); fk != "" {
+					return turnOutcome{failKind: fk}
+				}
+			}
+		case r.Type == "event_msg" && (p.Type == "task_started" || p.Type == "user_message"):
+			return turnOutcome{said: said}
+		case r.Type == "event_msg" && p.Type == "item_completed" && p.Item != nil && p.Item.Type == "UserMessage":
+			return turnOutcome{said: said}
 		case r.Type == "response_item" && p.Type == "message" && p.Role == "assistant" && said == "":
 			var parts []string
 			for _, c := range p.Content {
@@ -144,7 +318,7 @@ func codexLastSaid(tail []byte) string {
 			}
 		}
 	}
-	return said
+	return turnOutcome{said: said}
 }
 
 // oneLineSaid: words with their whitespace made single, at most maxSaid letters.
@@ -156,32 +330,71 @@ func oneLineSaid(t string) string {
 	return t
 }
 
-// agyLastAnswer: what an Antigravity CLI said last, from the end of the
-// transcript its conversation reads ("" where that is not had, not read
-// in time, or nothing said since the person's last message).
-func (s *Server) agyLastAnswer(sess *term.Session, pane herdr.Pane) string {
-	st := s.convos.peek(sess.ID + "\x00" + pane.ID)
-	if st == nil {
-		return ""
+// agyLogOfPane returns the verified transcript_full.jsonl path and session UUID
+// for an Antigravity CLI pane from in-memory conversation state or the
+// periodic locate scan recorded on lineageTracker (zero extra SSH).
+func (s *Server) agyLogOfPane(sess *term.Session, pane herdr.Pane) (logPath, sid string) {
+	check := func(l, id string) (string, string, bool) {
+		cl, ok := cleanRemotePath(l)
+		if !ok || !convoLogOf("agy", cl, id) {
+			return "", "", false
+		}
+		if as := pane.AgentSession; as != nil && as.Value != "" && !strings.Contains(as.Value, id) {
+			return "", "", false
+		}
+		return cl, id, true
 	}
-	st.mu.Lock()
-	log, sid, agent, reason, sub := st.log, st.sid, st.agent, st.reason, st.sub
-	st.mu.Unlock()
-	l, ok := cleanRemotePath(log)
-	if agent != "agy" || reason != "" || sub || !ok || !convoLogOf("agy", l, sid) {
-		return ""
+	if st := s.convos.peek(sess.ID + "\x00" + pane.ID); st != nil {
+		st.mu.Lock()
+		log, id, agent, reason, sub := st.log, st.sid, st.agent, st.reason, st.sub
+		st.mu.Unlock()
+		if agent == "agy" && reason == "" && !sub {
+			if cl, cid, ok := check(log, id); ok {
+				return cl, cid
+			}
+		}
 	}
-	// (The pane's another conversation's now — herdr says whose it runs —: not this one's words. Review b5-2.)
-	if as := pane.AgentSession; as != nil && as.Value != "" && !strings.Contains(as.Value, sid) {
-		return ""
+	if lt := s.herdrSocks.lineageOf(sess.ID); lt != nil {
+		if agent, id, log, ok := lt.paneLogOf(pane.ID); ok && agent == "agy" {
+			if cl, cid, ok := check(log, id); ok {
+				return cl, cid
+			}
+		}
+	}
+	return "", ""
+}
+
+// agyTurnOutcomeForPane reads the tail of an Antigravity pane's
+// transcript_full.jsonl and any step_type=17 ERROR_MESSAGE rows from
+// conversations/<sid>.db that occurred after the latest transcript step.
+func (s *Server) agyTurnOutcomeForPane(sess *term.Session, pane herdr.Pane) turnOutcome {
+	l, sid := s.agyLogOfPane(sess, pane)
+	if l == "" {
+		return turnOutcome{}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), saidCodexWait)
 	defer cancel()
 	out, err := sshx.Output(ctx, sess.Client(), agyTailCommand(l, saidAgyTail), saidAgyTail+1024)
 	if err != nil {
-		return ""
+		out = nil
 	}
-	return agyLastSaid(out)
+	maxStep := agyTranscriptMaxStep(out)
+	var dbErrs []convo.AgyErrorStep
+	if dbPath := agyDBPathFromLog(l, sid); dbPath != "" {
+		minIdx := 0
+		if maxStep > 0 {
+			minIdx = maxStep + 1
+		}
+		dbErrs = s.readAgyDBErrors(ctx, sess, dbPath, minIdx)
+	}
+	return agyTurnOutcome(out, dbErrs, notifyNow())
+}
+
+// agyLastAnswer: what an Antigravity CLI said last, from the end of the
+// transcript its conversation reads ("" where that is not had, not read
+// in time, or nothing said since the person's last message).
+func (s *Server) agyLastAnswer(sess *term.Session, pane herdr.Pane) string {
+	return s.agyTurnOutcomeForPane(sess, pane).said
 }
 
 // agyTailCommand prints the end of an Antigravity transcript — its last n
@@ -205,25 +418,155 @@ const agyWrittenWithin = 2 // minutes
 // person's last message ("" none). The first line, cut by the tail's
 // start, is skipped by the parser.
 func agyLastSaid(tail []byte) string {
-	p := convo.NewAgy()
-	p.Feed(tail)
-	es := p.Since(0)
-	for i := len(es) - 1; i >= 0; i-- {
-		e := es[i]
-		if e.Gone {
+	return agyTurnOutcome(tail, nil, time.Time{}).said
+}
+
+func agyTranscriptMaxStep(tail []byte) int {
+	maxStep := 0
+	for _, raw := range bytes.Split(tail, []byte("\n")) {
+		raw = bytes.TrimSpace(raw)
+		if len(raw) == 0 {
 			continue
 		}
-		if e.Role == convo.RoleUser {
-			return ""
+		var r struct {
+			StepIndex int    `json:"step_index"`
+			Type      string `json:"type"`
 		}
-		if e.Role != convo.RoleAssistant {
+		if json.Unmarshal(raw, &r) == nil && r.Type != "" && r.StepIndex > maxStep {
+			maxStep = r.StepIndex
+		}
+	}
+	return maxStep
+}
+
+// agyErrorStepFailKind classifies an explicit Antigravity ERROR_MESSAGE step
+// (step_type = 17 from conversations/<sid>.db, or ERROR_MESSAGE / status=ERROR
+// PLANNER_RESPONSE in transcript_full.jsonl) into a canonical failKind.
+func agyErrorStepFailKind(reason, msg, detail string, httpStatus int) string {
+	reasonUp := strings.ToUpper(strings.TrimSpace(reason))
+	switch reasonUp {
+	case "QUOTA_EXHAUSTED":
+		return "billing_error"
+	case "RATE_LIMIT_EXCEEDED", "MODEL_CAPACITY_EXHAUSTED", "RESOURCE_EXHAUSTED":
+		return "rate_limit"
+	case "UNAUTHENTICATED", "PERMISSION_DENIED", "API_KEY_INVALID", "AUTH_ERROR":
+		return "authentication_failed"
+	case "UNAVAILABLE", "INTERNAL", "DEADLINE_EXCEEDED", "DATA_LOSS", "ABORTED":
+		return "server_error"
+	case "INVALID_ARGUMENT", "FAILED_PRECONDITION", "OUT_OF_RANGE", "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT":
+		return "invalid_request"
+	}
+	if httpStatus < 100 || httpStatus > 599 {
+		httpStatus = extractErrHTTPStatus(detail)
+		if httpStatus == 0 {
+			httpStatus = extractErrHTTPStatus(msg)
+		}
+	}
+	combined := strings.ToLower(msg + " " + detail)
+	if httpStatus == 429 {
+		if strings.Contains(combined, "quota reached") || strings.Contains(combined, "quota exceeded") || strings.Contains(combined, "usage limit") {
+			return "billing_error"
+		}
+		return "rate_limit"
+	}
+	if fk := httpStatusFailKind(httpStatus); fk != "" {
+		return fk
+	}
+	switch {
+	case strings.Contains(combined, "quota reached") || strings.Contains(combined, "quota exceeded") || strings.Contains(combined, "usage limit"):
+		return "billing_error"
+	case strings.Contains(combined, "rate limit") || strings.Contains(combined, "resource_exhausted"):
+		return "rate_limit"
+	}
+	return "unknown"
+}
+
+// agyTurnOutcome determines whether an Antigravity turn ended in an explicit
+// error or a normal assistant answer. It checks:
+//  1. Explicit step_type=17 (ERROR_MESSAGE) rows from conversations/<sid>.db
+//     whose step_index is strictly greater than the latest transcript_full.jsonl
+//     step_index (or created within agyWrittenWithin when no transcript tail
+//     was read).
+//  2. Explicit transcript_full.jsonl error rows (type=="ERROR_MESSAGE", or
+//     type=="PLANNER_RESPONSE" with status=="ERROR" or non-empty error field)
+//     after the latest USER_INPUT and not superseded by a later normal
+//     PLANNER_RESPONSE.
+//
+// Tool errors (type=="GENERIC", status=="ERROR") and assistant prose in
+// PLANNER_RESPONSE.content are never treated as turn-ending API failures.
+func agyTurnOutcome(transcriptTail []byte, dbErrors []convo.AgyErrorStep, now time.Time) turnOutcome {
+	var (
+		maxStep         int
+		lastTurnSaid    string
+		lastTurnErrKind string
+	)
+	for _, raw := range bytes.Split(transcriptTail, []byte("\n")) {
+		raw = bytes.TrimSpace(raw)
+		if len(raw) == 0 {
 			continue
 		}
-		for j := len(e.Parts) - 1; j >= 0; j-- {
-			if x := e.Parts[j]; x.Kind == convo.KindText && x.Tool == nil && strings.TrimSpace(x.Text) != "" {
-				return oneLineSaid(x.Text)
+		var r struct {
+			StepIndex int    `json:"step_index"`
+			Type      string `json:"type"`
+			Status    string `json:"status"`
+			Content   string `json:"content"`
+			Error     string `json:"error"`
+		}
+		if json.Unmarshal(raw, &r) != nil || r.Type == "" {
+			continue
+		}
+		if r.StepIndex > maxStep {
+			maxStep = r.StepIndex
+		}
+		switch r.Type {
+		case "USER_INPUT":
+			lastTurnSaid = ""
+			lastTurnErrKind = ""
+		case "ERROR_MESSAGE":
+			msg := strings.TrimSpace(r.Error)
+			if msg == "" {
+				msg = strings.TrimSpace(r.Content)
+			}
+			lastTurnErrKind = agyErrorStepFailKind("", msg, "", 0)
+			lastTurnSaid = ""
+		case "PLANNER_RESPONSE":
+			if r.Status == "ERROR" || strings.TrimSpace(r.Error) != "" {
+				lastTurnErrKind = agyErrorStepFailKind("", strings.TrimSpace(r.Error), "", 0)
+				lastTurnSaid = ""
+			} else {
+				lastTurnErrKind = ""
+				if txt := strings.TrimSpace(r.Content); txt != "" {
+					lastTurnSaid = oneLineSaid(txt)
+				}
 			}
 		}
 	}
-	return ""
+
+	// Check DB step_type=17 ERROR_MESSAGE rows (which agy omits from
+	// transcript_full.jsonl).
+	var latestDB *convo.AgyErrorStep
+	for i := range dbErrors {
+		e := &dbErrors[i]
+		if e.Idx <= 0 {
+			continue
+		}
+		if latestDB == nil || e.Idx > latestDB.Idx {
+			latestDB = e
+		}
+	}
+	if latestDB != nil {
+		isAfterTranscript := maxStep > 0 && latestDB.Idx > maxStep
+		isRecentWithoutTranscript := maxStep == 0 && latestDB.CreatedAt > 0 && !now.IsZero() &&
+			now.Unix()-latestDB.CreatedAt <= int64(agyWrittenWithin*60) &&
+			latestDB.CreatedAt <= now.Unix()+60
+		if isAfterTranscript || isRecentWithoutTranscript {
+			return turnOutcome{
+				failKind: agyErrorStepFailKind(latestDB.Reason, latestDB.Message, latestDB.Detail, latestDB.HTTPStatus),
+			}
+		}
+	}
+	if lastTurnErrKind != "" {
+		return turnOutcome{failKind: lastTurnErrKind}
+	}
+	return turnOutcome{said: lastTurnSaid}
 }

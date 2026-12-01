@@ -448,6 +448,7 @@ var (
 	// Test hooks (nil in production).
 	waitScreenHook  func(sess *term.Session, pane string) (text, digest string, ok bool)
 	sendAlertHook   func(userID int64, note notify.Note) bool
+	turnOutcomeHook func(sess *term.Session, tr herdr.Transition, round int64) (turnOutcome, bool)
 	subagentDelayFn func(seconds int) time.Duration
 	notifyNowFn     func() time.Time
 )
@@ -548,6 +549,12 @@ func getWaitScreenHook() func(sess *term.Session, pane string) (text, digest str
 	notifyTimingMu.RLock()
 	defer notifyTimingMu.RUnlock()
 	return waitScreenHook
+}
+
+func getTurnOutcomeHook() func(sess *term.Session, tr herdr.Transition, round int64) (turnOutcome, bool) {
+	notifyTimingMu.RLock()
+	defer notifyTimingMu.RUnlock()
+	return turnOutcomeHook
 }
 
 // sessRunning reports whether sess is still active (not exited/closed/lost and
@@ -733,6 +740,143 @@ func (s *Server) paneParentWait(ctx context.Context, sessionID, pane string) (st
 	return lt.waitParent(wctx, pane)
 }
 
+// waitKindTracker keeps the classified waitKind of currently-blocked herdr
+// panes so herdr summaries (and parent conversations' waiting-subagent banners)
+// display the exact same wait type as push notifications, without waiting for
+// subagent notification delays.
+type waitKindTracker struct {
+	mu    sync.Mutex
+	kinds map[string]string
+	poke  func()
+}
+
+func newWaitKindTracker() *waitKindTracker {
+	return &waitKindTracker{kinds: map[string]string{}}
+}
+
+func (w *waitKindTracker) setPoke(fn func()) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.poke = fn
+	w.mu.Unlock()
+}
+
+func normalizeWaitKindWire(kind waitKind) string {
+	switch kind {
+	case waitKindApprove, waitKindQuestion, waitKindPlan, waitKindConfirm, waitKindRelogin:
+		return string(kind)
+	default:
+		return string(alertWaiting)
+	}
+}
+
+func (w *waitKindTracker) set(pane string, kind waitKind) {
+	if w == nil || pane == "" {
+		return
+	}
+	v := normalizeWaitKindWire(kind)
+	w.mu.Lock()
+	if w.kinds == nil {
+		w.kinds = map[string]string{}
+	}
+	changed := w.kinds[pane] != v
+	if changed {
+		w.kinds[pane] = v
+	}
+	poke := w.poke
+	w.mu.Unlock()
+	if changed && poke != nil {
+		poke()
+	}
+}
+
+func (w *waitKindTracker) clear(pane string) {
+	if w == nil || pane == "" {
+		return
+	}
+	w.mu.Lock()
+	_, had := w.kinds[pane]
+	if had {
+		delete(w.kinds, pane)
+	}
+	poke := w.poke
+	w.mu.Unlock()
+	if had && poke != nil {
+		poke()
+	}
+}
+
+func (w *waitKindTracker) decorate(sum *herdrSummary) {
+	if w == nil || sum == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.kinds) == 0 {
+		return
+	}
+	for wi := range sum.Workspaces {
+		for ai := range sum.Workspaces[wi].Agents {
+			a := &sum.Workspaces[wi].Agents[ai]
+			if a.Status == herdr.StatusBlocked {
+				if k := w.kinds[a.PaneID]; k != "" {
+					a.WaitKind = k
+				}
+			} else {
+				delete(w.kinds, a.PaneID)
+			}
+		}
+	}
+}
+
+func (s *Server) setPaneWaitKind(sessionID, paneID string, kind waitKind) {
+	if s == nil || sessionID == "" || paneID == "" {
+		return
+	}
+	if wt := s.herdrSocks.waitKindsOf(sessionID); wt != nil {
+		wt.set(paneID, kind)
+	}
+}
+
+func (s *Server) clearPaneWaitKind(sessionID, paneID string) {
+	if s == nil || sessionID == "" || paneID == "" {
+		return
+	}
+	if wt := s.herdrSocks.waitKindsOf(sessionID); wt != nil {
+		wt.clear(paneID)
+	}
+}
+
+// probeSubagentWaitKind reads a blocked confirmed subagent's screen/log once
+// after waitScreenDelay to classify its wait_kind for the parent conversation
+// banner, even when push alerts are disabled or suppressed by preferences.
+func (s *Server) probeSubagentWaitKind(sess *term.Session, tr herdr.Transition, wait uint64, tag string) {
+	timing := readNotifyTiming()
+	doneCh := s.waitAlerts.doneCh(tag, wait)
+	finishedCh := sess.Finished()
+	if timing.screenDelay > 0 {
+		tm := time.NewTimer(timing.screenDelay)
+		defer tm.Stop()
+		select {
+		case <-tm.C:
+		case <-doneCh:
+			return
+		case <-finishedCh:
+			return
+		}
+	}
+	if !s.waitAlerts.current(tag, wait) || !sessRunning(sess) {
+		return
+	}
+	w, _ := s.readWaitAsk(sess, tr.Pane)
+	if !s.waitAlerts.current(tag, wait) || !sessRunning(sess) {
+		return
+	}
+	s.setPaneWaitKind(sess.ID, tr.Pane.ID, w.kind)
+}
+
 func (s *Server) paneFailed(sessionID, pane string, round int64) string {
 	if s == nil {
 		return ""
@@ -747,15 +891,31 @@ func (s *Server) paneFailed(sessionID, pane string, round int64) string {
 // and replaces a "needs you" alert once the agent no longer waits.
 func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.Transition) {
 	tag := waitTagPrefix(sess.ID) + strings.ReplaceAll(tr.Pane.ID, ":", "-")
+	if tr.From == herdr.StatusBlocked && tr.To != herdr.StatusBlocked {
+		s.clearPaneWaitKind(sess.ID, tr.Pane.ID)
+	}
 	if tr.To == herdr.StatusGone {
+		s.clearPaneWaitKind(sess.ID, tr.Pane.ID)
 		s.waitAlerts.forgetPane(tag)
 		if tr.From != herdr.StatusBlocked {
 			s.waitAlerts.end(tag)
 		}
 	}
 	if s.notifier == nil && getSendAlertHook() == nil {
+		if tr.From == herdr.StatusBlocked && tr.To != herdr.StatusBlocked {
+			s.waitAlerts.end(tag)
+		}
 		if tr.To == herdr.StatusGone {
 			s.waitAlerts.end(tag)
+		}
+		if tr.To == herdr.StatusBlocked {
+			wait := s.waitAlerts.begin(tag)
+			if logAsk, ok := s.pendingLogAsk(sess.ID, tr.Pane); ok {
+				s.setPaneWaitKind(sess.ID, tr.Pane.ID, logAsk.kind)
+			}
+			if _, isSub := s.paneParent(sess.ID, tr.Pane.ID); isSub {
+				go s.probeSubagentWaitKind(sess, tr, wait, tag)
+			}
 		}
 		return
 	}
@@ -847,19 +1007,19 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				}
 				// (Not known in time: finished, as before there was any reading.)
 				upgraded := false
-				if st != bgRunning && st != bgMoved && still() {
-					failKind := s.paneFailed(sess.ID, tr.Pane.ID, round)
+				if st != bgRunning && st != bgMoved && still() && (prefs.NotifyDone || prefs.NotifyFailed) {
+					outcome := s.turnOutcomeFor(sess, tr, round)
 					var reasonEn, reasonZh string
 					kind := alertDone
 					allow := prefs.NotifyDone
 					quiet := !prefs.NotifyDoneSound
-					if failKind != "" {
+					if outcome.failKind != "" {
 						kind = alertFailed
 						allow = prefs.NotifyFailed
 						quiet = false
-						reasonEn, reasonZh = failedReason(failKind)
+						reasonEn, reasonZh = failedReason(outcome.failKind)
 					} else if allow {
-						reason := s.doneReason(sess, tr, round)
+						reason := doneReasonFromSaid(outcome.said, tr.Pane.Title, tr.Pane.Agent)
 						reasonEn, reasonZh = reason, reason
 					}
 					// (Looked at again after that read on the host: another round
@@ -891,8 +1051,15 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 	}
 	if tr.To == herdr.StatusBlocked {
 		wait := s.waitAlerts.begin(tag) // (also while looked at: a later alert must not be for this wait)
-		if !s.paneWatched(sess.ID, tr.Pane.ID) && s.notifyPrefs(sess.OwnerID).NotifyNeeds {
+		if logAsk, ok := s.pendingLogAsk(sess.ID, tr.Pane); ok {
+			s.setPaneWaitKind(sess.ID, tr.Pane.ID, logAsk.kind)
+		}
+		prefs := s.notifyPrefs(sess.OwnerID)
+		_, isSub := s.paneParent(sess.ID, tr.Pane.ID)
+		if !s.paneWatched(sess.ID, tr.Pane.ID) && prefs.NotifyNeeds && !(isSub && prefs.NotifySubagents == "off") {
 			go s.alertWaiting(sess, h, tr, wait, tag)
+		} else if isSub {
+			go s.probeSubagentWaitKind(sess, tr, wait, tag)
 		}
 		return
 	}
@@ -943,13 +1110,13 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				parentPane = ""
 			}
 			taskEn, taskZh, ctxEn, ctxZh := s.alertWho(sess, h, tr, parentPane)
-			failKind := s.paneFailed(sess.ID, tr.Pane.ID, round)
+			outcome := s.turnOutcomeFor(sess, tr, round)
 			var note notify.Note
-			if failKind != "" {
+			if outcome.failKind != "" {
 				if !prefs.NotifyFailed {
 					return
 				}
-				reasonEn, reasonZh := failedReason(failKind)
+				reasonEn, reasonZh := failedReason(outcome.failKind)
 				tEn, tZh, bEn, bZh := alertText(alertFailed, isSub, taskEn, taskZh, reasonEn, reasonZh, ctxEn, ctxZh)
 				note = notify.Note{
 					Title: tEn, TitleZh: tZh, Body: bEn, BodyZh: bZh,
@@ -961,7 +1128,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				if !prefs.NotifyDone {
 					return
 				}
-				reason := s.doneReason(sess, tr, round)
+				reason := doneReasonFromSaid(outcome.said, tr.Pane.Title, tr.Pane.Agent)
 				tEn, tZh, bEn, bZh := alertText(alertDone, isSub, taskEn, taskZh, reason, reason, ctxEn, ctxZh)
 				note = notify.Note{
 					Title: tEn, TitleZh: tZh, Body: bEn, BodyZh: bZh,
@@ -979,15 +1146,19 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 	}
 }
 
+func doneReasonFromSaid(rawSaid, title, agent string) string {
+	said := plainWords(rawSaid)
+	if said == "" && titleSays(title, agent) {
+		said = clipWords(maskSecrets(title), alertReasonMax)
+	}
+	return said
+}
+
 // doneReason returns body line 1 for a finished alert — the agent's last words
 // (stripped of Markdown), else its terminal title when meaningful, else "".
 // Read after bgAwait (lastAnswer's read is that one's).
 func (s *Server) doneReason(sess *term.Session, tr herdr.Transition, round int64) string {
-	said := plainWords(s.lastAnswer(sess, tr, round))
-	if said == "" && titleSays(tr.Pane.Title, tr.Pane.Agent) {
-		said = clipWords(maskSecrets(tr.Pane.Title), alertReasonMax)
-	}
-	return said
+	return doneReasonFromSaid(s.lastAnswer(sess, tr, round), tr.Pane.Title, tr.Pane.Agent)
 }
 
 const doneSaidMax = 120
@@ -1182,8 +1353,20 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 		if delay <= 0 {
 			return s.waitAlerts.current(tag, wait) && !s.paneWatched(sess.ID, tr.Pane.ID) && sessRunning(sess)
 		}
-		_, d0, hasD0 := s.readPaneScreen(sess, tr.Pane.ID)
-		if !s.waitAlerts.current(tag, wait) || s.paneWatched(sess.ID, tr.Pane.ID) || !sessRunning(sess) {
+		text0, d0, hasD0 := s.readPaneScreen(sess, tr.Pane.ID)
+		if !s.waitAlerts.current(tag, wait) || !sessRunning(sess) {
+			return false
+		}
+		if hasD0 {
+			w0 := waitQuestionFor(tr.Pane.Agent, text0)
+			if w0.kind == waitKindUnknown {
+				if logAsk, hasLog := s.pendingLogAsk(sess.ID, tr.Pane); hasLog {
+					w0 = logAsk
+				}
+			}
+			s.setPaneWaitKind(sess.ID, tr.Pane.ID, w0.kind)
+		}
+		if s.paneWatched(sess.ID, tr.Pane.ID) {
 			return false
 		}
 		if li := s.waitAlerts.lastInputAt(tag); li.After(t0) {
@@ -1253,8 +1436,14 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 		}
 		parentPane, isSub = s.paneParent(sess.ID, tr.Pane.ID)
 		w, digest = s.readWaitAsk(sess, tr.Pane)
+		if s.waitAlerts.current(tag, wait) {
+			s.setPaneWaitKind(sess.ID, tr.Pane.ID, w.kind)
+		}
 	} else {
 		w, digest = s.readWaitAsk(sess, tr.Pane)
+		if s.waitAlerts.current(tag, wait) {
+			s.setPaneWaitKind(sess.ID, tr.Pane.ID, w.kind)
+		}
 		if w.kind == waitKindUnknown {
 			for _, d := range timing.confirmDelays {
 				if !sleepWait(d) {
@@ -1278,11 +1467,17 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 							}
 							parentPane, isSub = s.paneParent(sess.ID, tr.Pane.ID)
 							w, digest = s.readWaitAsk(sess, tr.Pane)
+							if s.waitAlerts.current(tag, wait) {
+								s.setPaneWaitKind(sess.ID, tr.Pane.ID, w.kind)
+							}
 							break
 						}
 					}
 				}
 				w, digest = s.readWaitAsk(sess, tr.Pane)
+				if s.waitAlerts.current(tag, wait) {
+					s.setPaneWaitKind(sess.ID, tr.Pane.ID, w.kind)
+				}
 				if w.kind != waitKindUnknown {
 					break
 				}

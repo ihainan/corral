@@ -30,7 +30,8 @@ import { type CodexRewind, ForkDialog, LinkParentDialog, type LinkPane, RenameDi
 import { isRewindIdle } from '../terminal/rewindIdle'
 import { rewindEditedFiles } from '../terminal/rewindFiles'
 import { agentWho, ChimeCounter, chime, countsOf } from '../terminal/chime'
-import { AgentList, AgentSidePane, CODEX_EFFORTS, ComposerModelSlot, ConversationView, glanceOf, holdSideScroll, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoSplitPane, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
+import { AgentList, AgentSidePane, CODEX_EFFORTS, ComposerModelSlot, ConversationView, glanceOf, holdSideScroll, waitKindOfKept, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoSplitPane, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
+import { formatAgentTargetKey } from '../components/inPageAlertSuppress'
 import { canSwitchEffort, canSwitchModel, isOpenCodeModelPendingSession } from '../terminal/modelChipPolicy'
 import { saveTranslateConfig, useTranslateConfig } from '../terminal/thoughtTranslate'
 import { FilesDialog } from '../terminal/FilesDialog'
@@ -2242,7 +2243,8 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
         const tasks = current ? mergeRowTasks(tasksOf(r), liveConvoRunning, { blocked: st === 'blocked', lost: r.lost }) : tasksOf(r)
         const parentKey = r.lost || !r.a.parent_pane ? undefined : agentKey(e.s, r.a.parent_pane)
         const sameWsParent = !!parentKey && wsByKey.get(parentKey) === r.wsId
-        return { key: e.key, ...labelOf(e, said, hosts, !!named, sameWsParent), now: r.lost || bg || st !== 'blocked' ? undefined : glanceOf(e.s.id, e.pane, st, r.a.since) || undefined /* (said only of one waiting on the person) */, program: r.a.agent, status: st, liveStatus: st, lost: r.lost, lastStatus: r.lost && r.last && r.last !== 'unknown' ? r.last : undefined, lostAt: r.lost ? r.lostAt : undefined, bg, failed: failedOf(r, st), model: r.lost ? undefined : r.a.model, glance: r.lost || bg ? undefined : () => glanceOf(e.s.id, e.pane, st, r.a.since), cmds: cmdsOf(r), tasks, since, current, inSplit: !isSecondary && !!splitKey && e.key === splitKey, pinned: pinAt(e.key), projectKey: normalizeProjectPath(r.a.cwd), sessionGroup: sessionGroupOf(e, all), parentKey, lineageSource: r.lost ? undefined : r.a.lineage_source, onPick: (how) => onPick(e, how), menu: () => rowMenu.current(e) }
+        const waitKind = r.lost || bg || st !== 'blocked' ? undefined : r.a.wait_kind || waitKindOfKept(e.s.id, e.pane, r.a.since)
+        return { key: e.key, ...labelOf(e, said, hosts, !!named, sameWsParent), now: r.lost || bg || st !== 'blocked' ? undefined : glanceOf(e.s.id, e.pane, st, r.a.since) || undefined /* (said only of one waiting on the person) */, program: r.a.agent, status: st, liveStatus: st, lost: r.lost, lastStatus: r.lost && r.last && r.last !== 'unknown' ? r.last : undefined, lostAt: r.lost ? r.lostAt : undefined, bg, failed: failedOf(r, st), model: r.lost ? undefined : r.a.model, glance: r.lost || bg ? undefined : () => glanceOf(e.s.id, e.pane, st, r.a.since), cmds: cmdsOf(r), tasks, since, current, inSplit: !isSecondary && !!splitKey && e.key === splitKey, pinned: pinAt(e.key), projectKey: normalizeProjectPath(r.a.cwd), sessionGroup: sessionGroupOf(e, all), parentKey, lineageSource: r.lost ? undefined : r.a.lineage_source, waitKind, onPick: (how) => onPick(e, how), menu: () => rowMenu.current(e) }
       }
       const title = (current && agent?.title) || keptTitle(titles, e) || `${e.s.host_name} · ${sessionWhich(e.s, all)}`
       const tmuxStatus = current && agent ? agent.status : 'unknown'
@@ -4502,13 +4504,32 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
                 onPick: parentLineageRow.onPick,
               }
             : undefined,
-          children: childLineageRows.map((c) => ({
-            key: c.key,
-            title: c.title,
-            where: c.where,
-            status: c.liveStatus ?? c.status,
-            onPick: c.onPick,
-          })),
+          children: childLineageRows.map((c) => {
+            const entry = entries.find((e) => e.key === c.key)
+            const alertTargets: string[] = []
+            if (entry?.pane) {
+              const mux = !entry.s.mux_session || entry.s.mux_session === 'default' ? '' : entry.s.mux_session
+              alertTargets.push(formatAgentTargetKey(entry.s.id, entry.pane))
+              for (const s of all) {
+                if (s.persistence !== 'herdr' || s.host_id !== entry.s.host_id) continue
+                const sMux = !s.mux_session || s.mux_session === 'default' ? '' : s.mux_session
+                if (sMux === mux && s.id !== entry.s.id) {
+                  alertTargets.push(formatAgentTargetKey(s.id, entry.pane))
+                }
+              }
+            }
+            return {
+              key: c.key,
+              title: c.title,
+              where: c.where,
+              status: c.liveStatus ?? c.status,
+              lost: c.lost,
+              waitKind: c.waitKind,
+              lineageSource: c.lineageSource,
+              alertTargets,
+              onPick: c.onPick,
+            }
+          }),
           splitKey: isSecondary ? primaryKey : (splitKey ?? undefined),
           canSplit: !isSecondary && !!onSplitOpen,
           onSplitChild:

@@ -4,6 +4,7 @@ import { t } from '../i18n'
 import { openAlertDestination } from '../notifyopen'
 import { onNavigate } from '../router'
 import { updateComposerTop } from './composerTop'
+import { isAlertTargetSuppressed, onSuppressedAlertTargetsChange } from './inPageAlertSuppress'
 
 export interface InPageAlertPayload {
   title: string
@@ -111,9 +112,10 @@ export function InPageAlerts({ userId }: { userId?: number }) {
       const title = (raw.title || '').trim()
       if (!title) return false
       const url = typeof raw.url === 'string' && raw.url ? raw.url : '/'
-      // User is already looking at this exact agent/terminal: ack as handled
-      // without showing a redundant card or OS banner.
-      if (isSameAlertTarget(location.href, url)) return true
+      // User is already looking at this exact agent/terminal — or at its parent
+      // conversation where the waiting-subagent banner already covers it: ack
+      // as handled without showing a redundant card or OS banner.
+      if (isSameAlertTarget(location.href, url) || isAlertTargetSuppressed(url)) return true
       const tag = typeof raw.tag === 'string' ? raw.tag : ''
       const body = typeof raw.body === 'string' ? raw.body : ''
       const quiet = !!raw.quiet
@@ -169,10 +171,18 @@ export function InPageAlerts({ userId }: { userId?: number }) {
     }
     const offNav = onNavigate(() => {
       setItems((xs) => {
-        const drop = xs.filter((x) => isSameAlertTarget(location.href, x.url))
+        const drop = xs.filter((x) => isSameAlertTarget(location.href, x.url) || isAlertTargetSuppressed(x.url))
         if (!drop.length) return xs
         for (const d of drop) clearTimer(d.id)
-        return xs.filter((x) => !isSameAlertTarget(location.href, x.url))
+        return xs.filter((x) => !isSameAlertTarget(location.href, x.url) && !isAlertTargetSuppressed(x.url))
+      })
+    })
+    const offSuppress = onSuppressedAlertTargetsChange(() => {
+      setItems((xs) => {
+        const drop = xs.filter((x) => isAlertTargetSuppressed(x.url))
+        if (!drop.length) return xs
+        for (const d of drop) clearTimer(d.id)
+        return xs.filter((x) => !isAlertTargetSuppressed(x.url))
       })
     })
     const sw = 'serviceWorker' in navigator ? navigator.serviceWorker : null
@@ -184,6 +194,7 @@ export function InPageAlerts({ userId }: { userId?: number }) {
       window.removeEventListener(INPAGE_ALERT_EVENT, onCustomAlert)
       window.removeEventListener(INPAGE_ALERT_DISMISS_EVENT, onCustomDismiss)
       offNav()
+      offSuppress()
     }
   }, [userId, pushAlert, dismissByTag, clearTimer])
 

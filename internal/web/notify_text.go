@@ -39,13 +39,10 @@ type alertActionLabel struct {
 }
 
 // alertActions is the single source of truth for bilingual notification titles.
+// The waiting kinds (approve, question, plan, confirm, relogin, waiting) are
+// loaded in init() from web/src/terminal/askTextData.json so push alerts and
+// in-page waiting-subagent banners share one bilingual table.
 var alertActions = map[alertKind]alertActionLabel{
-	alertApprove:      {en: "Approval needed", zh: "需要批准", subEn: "Sub-agent approval needed", subZh: "子智能体需要批准"},
-	alertQuestion:     {en: "Question", zh: "需要回答", subEn: "Sub-agent question", subZh: "子智能体需要回答"},
-	alertPlan:         {en: "Plan to approve", zh: "计划待批准", subEn: "Sub-agent plan to approve", subZh: "子智能体计划待批准"},
-	alertConfirm:      {en: "Confirm needed", zh: "需要确认", subEn: "Sub-agent confirm needed", subZh: "子智能体需要确认"},
-	alertRelogin:      {en: "Sign-in needed", zh: "需要重新登录", subEn: "Sub-agent sign-in needed", subZh: "子智能体需要重新登录"},
-	alertWaiting:      {en: "Waiting for you", zh: "等你回复", subEn: "Sub-agent waiting for you", subZh: "子智能体等你回复"},
 	alertFailed:       {en: "Stopped with an error", zh: "出错停止", subEn: "Sub-agent stopped with an error", subZh: "子智能体出错停止"},
 	alertDone:         {en: "Done", zh: "已完成", subEn: "Sub-agent done", subZh: "子智能体已完成"},
 	alertHandled:      {en: "Handled", zh: "已处理", subEn: "Sub-agent handled", subZh: "子智能体已处理"},
@@ -373,9 +370,27 @@ func init() {
 	var raw struct {
 		Choices   []struct{ Pattern, Zh string } `json:"choices"`
 		Questions []struct{ Pattern, Zh string } `json:"questions"`
+		WaitKinds map[string]struct {
+			En    string `json:"en"`
+			Zh    string `json:"zh"`
+			SubEn string `json:"subEn"`
+			SubZh string `json:"subZh"`
+		} `json:"waitKinds"`
 	}
 	if err := json.Unmarshal(asktext.Data, &raw); err != nil {
 		panic("invalid askTextData.json: " + err.Error())
+	}
+	for _, k := range []alertKind{alertApprove, alertQuestion, alertPlan, alertConfirm, alertRelogin, alertWaiting} {
+		entry, ok := raw.WaitKinds[string(k)]
+		if !ok || entry.En == "" || entry.Zh == "" || entry.SubEn == "" || entry.SubZh == "" {
+			panic("askTextData.json missing waitKinds entry: " + string(k))
+		}
+		alertActions[k] = alertActionLabel{
+			en:    entry.En,
+			zh:    entry.Zh,
+			subEn: entry.SubEn,
+			subZh: entry.SubZh,
+		}
 	}
 	compile := func(in []struct{ Pattern, Zh string }) []askTextRule {
 		out := make([]askTextRule, 0, len(in))
