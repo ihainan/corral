@@ -125,7 +125,7 @@ func TestTmuxCopyCodexSh(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer parent.Process.Kill()
-	time.Sleep(300 * time.Millisecond)
+	waitChildren(t, parent.Process.Pid, 1)
 	if got := strings.Fields(run(parent.Process.Pid)); len(got) != 3 || got[0] == strconv.Itoa(parent.Process.Pid) || got[2] != id {
 		t.Errorf("a child of the pane's process: %q", got)
 	}
@@ -135,10 +135,24 @@ func TestTmuxCopyCodexSh(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer two.Process.Kill()
-	time.Sleep(300 * time.Millisecond)
+	waitChildren(t, two.Process.Pid, 2)
 	if got := run(two.Process.Pid); got != "" {
 		t.Errorf("two children taken: %q", got)
 	}
+}
+
+// waitChildren waits (up to 3 s) until pid has n children named codex: a
+// fixed sleep let a busy build machine read the tree before the child had
+// started (integ1202 gate, 12-02).
+func waitChildren(t *testing.T, pid, n int) {
+	t.Helper()
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		out, _ := exec.Command("pgrep", "-P", strconv.Itoa(pid), "-x", "codex").Output()
+		if len(strings.Fields(string(out))) >= n {
+			return
+		}
+	}
+	t.Fatalf("pid %d: fewer than %d children named codex after 3s", pid, n)
 }
 
 // A status line's moving figures set aside, alone or in a row, whatever
