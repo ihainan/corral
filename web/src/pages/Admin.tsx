@@ -7,7 +7,7 @@ import { PhoneBack, useSession } from '../app'
 import { resetPrefsSession } from '../prefs'
 import { navigate } from '../router'
 import { saveFile } from '../saveFile'
-import { auditAction, auditDetail, auditExportFilename, auditTarget, byDay, clockText, dateRangeBounds, sessionHosts, sessionModeKey, shortDateTime, whenText } from './pageText'
+import { auditAction, auditDetail, auditExportFilename, auditTarget, byDay, clockText, dateRangeBounds, INVITES_PAGE_SIZE, sessionHosts, sessionModeKey, shortDateTime, sliceInvites, whenText } from './pageText'
 import { Confirm, CopyButton, Dialog, EmptyState, Field, LoadError, Menu, useToast } from '../components/ui'
 import { deskRowKey, useDeskPages } from '../workbench'
 import { Avatar } from '../components/Avatar'
@@ -89,6 +89,10 @@ export function AdminUsersPage() {
   const [sessionsFailed, setSessionsFailed] = useState(false)
   const [invites, setInvites] = useState<AdminInvite[] | null>(null)
   const [invitesFailed, setInvitesFailed] = useState(false)
+  const [invitesShowAll, setInvitesShowAll] = useState(false)
+  const [invitesVisible, setInvitesVisible] = useState(INVITES_PAGE_SIZE)
+  const [unusedInviteCount, setUnusedInviteCount] = useState<number | null>(null)
+  const invitesGen = useRef(0)
   const [dialog, setDialog] = useState<React.ReactNode>(null)
   const load = () =>
     api<AdminUser[]>('GET', '/api/admin/users')
@@ -104,17 +108,43 @@ export function AdminUsersPage() {
         setSessionsFailed(false)
       })
       .catch(() => setSessionsFailed(true))
-  const loadInvites = () =>
-    api<AdminInvite[]>('GET', '/api/admin/invites')
+  const loadInvites = (all = invitesShowAll) => {
+    const mine = ++invitesGen.current
+    const path = all ? '/api/admin/invites' : '/api/admin/invites?status=unused'
+    const req = api<AdminInvite[]>('GET', path)
       .then((l) => {
+        if (mine !== invitesGen.current) return
         setInvites(l)
         setInvitesFailed(false)
+        if (!all) setUnusedInviteCount(l.length)
+        else if (l.length < 500) setUnusedInviteCount(l.filter((x) => x.status === 'unused').length)
       })
-      .catch(() => setInvitesFailed(true))
+      .catch(() => {
+        if (mine !== invitesGen.current) return
+        setInvitesFailed(true)
+      })
+    if (all) {
+      // Keep the active invite count accurate even when history exceeds the 500-row cap.
+      void api<AdminInvite[]>('GET', '/api/admin/invites?status=unused')
+        .then((u) => {
+          if (mine === invitesGen.current) setUnusedInviteCount(u.length)
+        })
+        .catch(() => {})
+    }
+    return req
+  }
+  const toggleInvitesShowAll = () => {
+    const next = !invitesShowAll
+    setInvitesShowAll(next)
+    setInvitesVisible(INVITES_PAGE_SIZE)
+    setInvites(null)
+    setInvitesFailed(false)
+    void loadInvites(next)
+  }
   useEffect(() => {
     load()
     loadSessions()
-    loadInvites()
+    loadInvites(false)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -278,7 +308,7 @@ export function AdminUsersPage() {
         },
   ]
   const create = () => setDialog(<CreateUserDialog onClose={() => setDialog(null)} onCreated={load} />)
-  const invite = () => setDialog(<InviteDialog onClose={() => setDialog(null)} onCreated={loadInvites} />)
+  const invite = () => setDialog(<InviteDialog onClose={() => setDialog(null)} onCreated={() => void loadInvites()} />)
   const confirmEndSession = (s: AdminSession) =>
     setDialog(
       <Confirm
@@ -533,8 +563,13 @@ export function AdminUsersPage() {
         <InvitesPanel
           desk
           invites={invites}
+          unusedCount={unusedInviteCount}
+          showAll={invitesShowAll}
+          visibleCount={invitesVisible}
           failed={invitesFailed}
-          onRetry={loadInvites}
+          onRetry={() => void loadInvites()}
+          onToggleShowAll={toggleInvitesShowAll}
+          onShowMore={() => setInvitesVisible((n) => n + INVITES_PAGE_SIZE)}
           onCreate={invite}
           onRevoke={confirmRevokeInvite}
         />
@@ -637,8 +672,13 @@ export function AdminUsersPage() {
       />
       <InvitesPanel
         invites={invites}
+        unusedCount={unusedInviteCount}
+        showAll={invitesShowAll}
+        visibleCount={invitesVisible}
         failed={invitesFailed}
-        onRetry={loadInvites}
+        onRetry={() => void loadInvites()}
+        onToggleShowAll={toggleInvitesShowAll}
+        onShowMore={() => setInvitesVisible((n) => n + INVITES_PAGE_SIZE)}
         onCreate={invite}
         onRevoke={confirmRevokeInvite}
       />
@@ -788,26 +828,48 @@ function OnlineSessionsPanel({
 function InvitesPanel({
   desk,
   invites,
+  unusedCount,
+  showAll,
+  visibleCount,
   failed,
   onRetry,
+  onToggleShowAll,
+  onShowMore,
   onCreate,
   onRevoke,
 }: {
   desk?: boolean
   invites: AdminInvite[] | null
+  unusedCount: number | null
+  showAll: boolean
+  visibleCount: number
   failed: boolean
   onRetry: () => void
+  onToggleShowAll: () => void
+  onShowMore: () => void
   onCreate: () => void
   onRevoke: (inv: AdminInvite) => void
 }) {
   const creatorOf = (inv: AdminInvite) => inv.created_by_display_name || inv.created_by_username || '—'
   const statusLabel = (st: AdminInvite['status']) => t(`admin.invites.status.${st}` as const)
+  const sliced = invites ? sliceInvites(invites, showAll, visibleCount) : null
+  const shown = sliced?.items ?? []
+  const hasMore = sliced?.hasMore ?? false
+  const activeCount = unusedCount ?? sliced?.unusedCount ?? null
   return (
     <section className={desk ? 'admin-desk-section' : 'section admin-section'} aria-labelledby="admin-invites-title">
       <div className="admin-section-head">
         <h2 id="admin-invites-title">{t('admin.invites.title')}</h2>
-        {invites && <span className="desk-n">{invites.length}</span>}
+        {activeCount !== null && <span className="desk-n">{activeCount}</span>}
         <div className="spacer" />
+        <button
+          type="button"
+          className={desk ? 'btn desk-btn' : 'btn'}
+          aria-pressed={showAll}
+          onClick={onToggleShowAll}
+        >
+          {showAll ? t('admin.invites.showUnused') : t('admin.invites.showAll')}
+        </button>
         <button type="button" className={desk ? 'btn desk-btn' : 'btn'} onClick={onCreate}>
           <Send size={15} />
           {t('admin.invite')}
@@ -819,49 +881,60 @@ function InvitesPanel({
         </div>
       ) : invites === null ? (
         <p className={desk ? 'loading admin-desk-body' : 'loading'}>{t('common.loading')}</p>
-      ) : invites.length === 0 ? (
-        <p className={desk ? 'hint admin-desk-body' : 'hint'}>{t('admin.invites.empty')}</p>
+      ) : shown.length === 0 ? (
+        <p className={desk ? 'hint admin-desk-body' : 'hint'}>
+          {showAll ? t('admin.invites.empty') : t('admin.invites.emptyUnused')}
+        </p>
       ) : desk ? (
-        <table className="desk-table admin-desk-table admin-invites-table" aria-label={t('admin.invites.title')}>
-          <thead>
-            <tr>
-              <th className="admin-col-note">{t('admin.invites.col.note')}</th>
-              <th className="admin-col-role">{t('admin.invites.col.role')}</th>
-              <th className="admin-col-creator">{t('admin.invites.col.creator')}</th>
-              <th className="admin-col-when">{t('admin.invites.col.created')}</th>
-              <th className="admin-col-when">{t('admin.invites.col.expires')}</th>
-              <th className="admin-col-status">{t('admin.invites.col.status')}</th>
-              <th className="admin-col-action">{t('admin.invites.col.action')}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {invites.map((inv) => (
-              <tr key={inv.id}>
-                <td>
-                  <span className={'desk-ellipsis' + (inv.note ? '' : ' desk-dim')} title={inv.note || undefined}>
-                    {inv.note || t('admin.invites.noNote')}
-                  </span>
-                </td>
-                <td className={inv.role === 'admin' ? undefined : 'desk-dim'}>
-                  {inv.role === 'admin' ? t('admin.roleAdmin') : t('admin.roleMember')}
-                </td>
-                <td><span className="desk-ellipsis" title={inv.created_by_username}>{creatorOf(inv)}</span></td>
-                <td className="tnum desk-dim" title={new Date(inv.created_at * 1000).toLocaleString()}>{whenText(inv.created_at)}</td>
-                <td className="tnum desk-dim" title={new Date(inv.expires_at * 1000).toLocaleString()}>{shortDateTime(inv.expires_at)}</td>
-                <td><span className={`admin-invite-status is-${inv.status}`}>{statusLabel(inv.status)}</span></td>
-                <td className="admin-col-action">
-                  {inv.status === 'unused' ? (
-                    <button type="button" className="btn btn-danger-ghost admin-row-btn" onClick={() => onRevoke(inv)}>
-                      {t('admin.invites.revoke')}
-                    </button>
-                  ) : (
-                    <span className="desk-dim">—</span>
-                  )}
-                </td>
+        <>
+          <table className="desk-table admin-desk-table admin-invites-table" aria-label={t('admin.invites.title')}>
+            <thead>
+              <tr>
+                <th className="admin-col-note">{t('admin.invites.col.note')}</th>
+                <th className="admin-col-role">{t('admin.invites.col.role')}</th>
+                <th className="admin-col-creator">{t('admin.invites.col.creator')}</th>
+                <th className="admin-col-when">{t('admin.invites.col.created')}</th>
+                <th className="admin-col-when">{t('admin.invites.col.expires')}</th>
+                <th className="admin-col-status">{t('admin.invites.col.status')}</th>
+                <th className="admin-col-action">{t('admin.invites.col.action')}</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {shown.map((inv) => (
+                <tr key={inv.id}>
+                  <td>
+                    <span className={'desk-ellipsis' + (inv.note ? '' : ' desk-dim')} title={inv.note || undefined}>
+                      {inv.note || t('admin.invites.noNote')}
+                    </span>
+                  </td>
+                  <td className={inv.role === 'admin' ? undefined : 'desk-dim'}>
+                    {inv.role === 'admin' ? t('admin.roleAdmin') : t('admin.roleMember')}
+                  </td>
+                  <td><span className="desk-ellipsis" title={inv.created_by_username}>{creatorOf(inv)}</span></td>
+                  <td className="tnum desk-dim" title={new Date(inv.created_at * 1000).toLocaleString()}>{whenText(inv.created_at)}</td>
+                  <td className="tnum desk-dim" title={new Date(inv.expires_at * 1000).toLocaleString()}>{shortDateTime(inv.expires_at)}</td>
+                  <td><span className={`admin-invite-status is-${inv.status}`}>{statusLabel(inv.status)}</span></td>
+                  <td className="admin-col-action">
+                    {inv.status === 'unused' ? (
+                      <button type="button" className="btn btn-danger-ghost admin-row-btn" onClick={() => onRevoke(inv)}>
+                        {t('admin.invites.revoke')}
+                      </button>
+                    ) : (
+                      <span className="desk-dim">—</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {hasMore && (
+            <div className="desk-more">
+              <button type="button" className="btn desk-btn" onClick={onShowMore}>
+                {t('admin.invites.showMore')}
+              </button>
+            </div>
+          )}
+        </>
       ) : (
         <>
           <table className="admin-table admin-invites-table" aria-label={t('admin.invites.title')}>
@@ -877,7 +950,7 @@ function InvitesPanel({
               </tr>
             </thead>
             <tbody>
-              {invites.map((inv) => (
+              {shown.map((inv) => (
                 <tr key={inv.id}>
                   <td className={inv.note ? undefined : 'desk-dim'} title={inv.note || undefined}>
                     {inv.note || t('admin.invites.noNote')}
@@ -903,7 +976,7 @@ function InvitesPanel({
             </tbody>
           </table>
           <ul className="admin-cards" aria-label={t('admin.invites.title')}>
-            {invites.map((inv) => (
+            {shown.map((inv) => (
               <li className="admin-card" key={inv.id}>
                 <div className="admin-card-top">
                   <span className={'admin-card-title' + (inv.note ? '' : ' desk-dim')}>{inv.note || t('admin.invites.noNote')}</span>
@@ -937,6 +1010,13 @@ function InvitesPanel({
               </li>
             ))}
           </ul>
+          {hasMore && (
+            <div className="admin-more">
+              <button type="button" className="btn" onClick={onShowMore}>
+                {t('admin.invites.showMore')}
+              </button>
+            </div>
+          )}
         </>
       )}
     </section>

@@ -31,7 +31,7 @@ func TestInvitesListAndRevokeStore(t *testing.T) {
 		t.Fatalf("CreateInvite 2: id=%q err=%v", id2, err)
 	}
 
-	list, err := s.ListInvites(ctx)
+	list, err := s.ListInvites(ctx, InviteQuery{})
 	if err != nil || len(list) != 2 {
 		t.Fatalf("ListInvites: len=%d err=%v", len(list), err)
 	}
@@ -54,6 +54,35 @@ func TestInvitesListAndRevokeStore(t *testing.T) {
 	}
 	if _, err := s.RedeemInvite(ctx, "hash-1", "bob", "Bob", "pw"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("redeem revoked: got %v, want ErrNotFound", err)
+	}
+
+	// Status filter & limit checks.
+	id3, err := s.CreateInvite(ctx, "hash-3", RoleMember, "active", u.ID, now.Add(time.Hour).Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id4, err := s.CreateInvite(ctx, "hash-4", RoleMember, "used", u.ID, now.Add(time.Hour).Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RedeemInvite(ctx, "hash-4", "carol", "Carol", "pw"); err != nil {
+		t.Fatal(err)
+	}
+	checkStatus := func(status, wantID string) {
+		t.Helper()
+		got, err := s.ListInvites(ctx, InviteQuery{Status: status})
+		if err != nil || len(got) != 1 || got[0].ID != wantID {
+			t.Fatalf("ListInvites(status=%q): got %+v err=%v, want [%s]", status, got, err, wantID)
+		}
+	}
+	checkStatus("unused", id3)
+	checkStatus("used", id4)
+	checkStatus("expired", id2)
+	checkStatus("revoked", id1)
+
+	limited, err := s.ListInvites(ctx, InviteQuery{Limit: 2})
+	if err != nil || len(limited) != 2 {
+		t.Fatalf("ListInvites(limit=2): len=%d err=%v", len(limited), err)
 	}
 }
 

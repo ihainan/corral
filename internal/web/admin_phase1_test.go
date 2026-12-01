@@ -342,6 +342,89 @@ func TestAdminInvitesListAndRevoke(t *testing.T) {
 	}
 }
 
+func TestAdminInvitesStatusFilterAndCap(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	ctx := context.Background()
+	adminID := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+
+	// Create one older unused invite first, then 6 newer expired invites, 1 used, 1 revoked.
+	_, uHash, _ := auth.NewToken()
+	unusedID, err := h.store.CreateInvite(ctx, uHash, "member", "old-unused", adminID, time.Now().Add(24*time.Hour).Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r := admin.do("POST", "/api/admin/invites", map[string]any{"role": "member", "note": "to-revoke", "ttl_hours": 24})
+	mustStatus(t, r, 200, "create revoke target")
+	revokedID := r.json()["id"].(string)
+	mustStatus(t, admin.do("POST", "/api/admin/invites/"+revokedID+"/revoke", nil), 200, "revoke")
+
+	r = admin.do("POST", "/api/admin/invites", map[string]any{"role": "member", "note": "to-use", "ttl_hours": 24})
+	mustStatus(t, r, 200, "create used target")
+	usedID := r.json()["id"].(string)
+	usedURL := r.json()["url"].(string)
+	usedTok := usedURL[strings.LastIndex(usedURL, "/")+1:]
+	mustStatus(t, (&client{h: h}).do("POST", "/api/invites/"+usedTok+"/redeem", map[string]string{
+		"username": "dana", "password": "dana-password-1",
+	}), 200, "redeem")
+
+	for i := 0; i < 6; i++ {
+		_, eHash, _ := auth.NewToken()
+		if _, err := h.store.CreateInvite(ctx, eHash, "member", "exp-"+strconv.Itoa(i), adminID, time.Now().Add(-time.Hour).Unix()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Invalid query parameters rejected.
+	mustStatus(t, admin.do("GET", "/api/admin/invites?status=bogus", nil), 400, "bad status")
+	mustStatus(t, admin.do("GET", "/api/admin/invites?limit=0", nil), 400, "zero limit")
+	mustStatus(t, admin.do("GET", "/api/admin/invites?limit=abc", nil), 400, "non-int limit")
+
+	// Status filters return exact sets.
+	decode := func(path string) []map[string]any {
+		t.Helper()
+		res := admin.do("GET", path, nil)
+		mustStatus(t, res, 200, path)
+		var out []map[string]any
+		if err := json.Unmarshal(res.Body, &out); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+		return out
+	}
+	if got := decode("/api/admin/invites?status=unused"); len(got) != 1 || got[0]["id"] != unusedID {
+		t.Fatalf("status=unused: got %v, want [%s]", got, unusedID)
+	}
+	if got := decode("/api/admin/invites?status=used"); len(got) != 1 || got[0]["id"] != usedID {
+		t.Fatalf("status=used: got %v, want [%s]", got, usedID)
+	}
+	if got := decode("/api/admin/invites?status=revoked"); len(got) != 1 || got[0]["id"] != revokedID {
+		t.Fatalf("status=revoked: got %v, want [%s]", got, revokedID)
+	}
+	if got := decode("/api/admin/invites?status=expired"); len(got) != 6 {
+		t.Fatalf("status=expired: got %d, want 6", len(got))
+	}
+
+	// Cap enforcement: lower adminInvitesMaxRows to 5; total list caps at 5 even
+	// if client asks for limit=100, while status=unused still finds the older unused row.
+	prevCap := adminInvitesMaxRows
+	adminInvitesMaxRows = 5
+	t.Cleanup(func() { adminInvitesMaxRows = prevCap })
+
+	if got := decode("/api/admin/invites"); len(got) != 5 {
+		t.Fatalf("capped list: got %d, want 5", len(got))
+	}
+	if got := decode("/api/admin/invites?limit=100"); len(got) != 5 {
+		t.Fatalf("capped limit=100: got %d, want 5", len(got))
+	}
+	if got := decode("/api/admin/invites?limit=2"); len(got) != 2 {
+		t.Fatalf("smaller limit=2: got %d, want 2", len(got))
+	}
+	if got := decode("/api/admin/invites?status=unused"); len(got) != 1 || got[0]["id"] != unusedID {
+		t.Fatalf("status=unused under cap: got %v, want [%s]", got, unusedID)
+	}
+}
+
 func TestAdminLogoutAllDevicesKeepsSessionsAlive(t *testing.T) {
 	h := newHarness(t)
 	admin := h.admin()

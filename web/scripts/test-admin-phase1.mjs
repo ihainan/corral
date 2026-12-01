@@ -66,6 +66,11 @@ const pageText = await import(pageTextUrl)
     'admin.sessions.title',
     'admin.sessions.end',
     'admin.invites.title',
+    'admin.invites.empty',
+    'admin.invites.emptyUnused',
+    'admin.invites.showAll',
+    'admin.invites.showUnused',
+    'admin.invites.showMore',
     'admin.invites.revoke',
     'audit.fromDate',
     'audit.toDate',
@@ -94,14 +99,103 @@ const pageText = await import(pageTextUrl)
   assert.ok(i18n.t('term.ended.admin').toLowerCase().includes('administrator'))
 }
 
-// 5. CSS layout invariants for 390 / 820 / 1180 / desktop & 44px touch targets.
+// 5. Invite filtering & pagination (default unused only; showAll shows all, 20/page).
+{
+  assert.equal(pageText.INVITES_PAGE_SIZE, 20)
+  const sample = []
+  for (let i = 0; i < 45; i++) {
+    const statuses = ['expired', 'used', 'revoked', 'expired', 'used']
+    const status = i === 2 || i === 17 || i === 40 ? 'unused' : statuses[i % statuses.length]
+    sample.push({ id: `inv-${i}`, status })
+  }
+
+  // Default: only unused invites shown, count equals active count, no pagination button.
+  const def = pageText.sliceInvites(sample, false, 20)
+  assert.equal(def.unusedCount, 3)
+  assert.equal(def.items.length, 3)
+  assert.ok(def.items.every((x) => x.status === 'unused'))
+  assert.equal(def.hasMore, false)
+
+  // Empty active invites when only history exists.
+  const onlyHistory = sample.filter((x) => x.status !== 'unused')
+  const emptyDef = pageText.sliceInvites(onlyHistory, false, 20)
+  assert.equal(emptyDef.unusedCount, 0)
+  assert.equal(emptyDef.items.length, 0)
+  assert.equal(emptyDef.hasMore, false)
+
+  // Show all: newest first, paginated 20 at a time, includes all statuses.
+  const p1 = pageText.sliceInvites(sample, true, 20)
+  assert.equal(p1.unusedCount, 3)
+  assert.equal(p1.items.length, 20)
+  assert.equal(p1.hasMore, true)
+  assert.ok(p1.items.some((x) => x.status === 'expired'))
+  assert.ok(p1.items.some((x) => x.status === 'used'))
+  assert.ok(p1.items.some((x) => x.status === 'revoked'))
+
+  const p2 = pageText.sliceInvites(sample, true, 40)
+  assert.equal(p2.items.length, 40)
+  assert.equal(p2.hasMore, true)
+
+  const p3 = pageText.sliceInvites(sample, true, 60)
+  assert.equal(p3.items.length, 45)
+  assert.equal(p3.hasMore, false)
+}
+
+// 6. CSS layout & coarse-pointer 44px hit-area math (without visual bloat or overlap).
 {
   const css = readFileSync(fileURLToPath(new URL('../src/styles/app.css', import.meta.url)), 'utf8')
   assert.ok(css.includes('.admin-table { display: none; }'), 'phone hides admin-table')
   assert.ok(css.includes('.admin-cards { display: flex; }'), 'phone shows admin-cards')
   assert.ok(css.includes('.admin-card-actions .btn { min-height: 44px; min-width: 44px; }'), 'card action button >= 44px')
-  assert.ok(css.includes('.admin-row-btn { min-height: 44px; min-width: 44px;'), 'touch row button >= 44px')
   assert.ok(css.includes('table-layout: fixed'), 'admin table uses fixed layout to prevent overflow')
+
+  function findCoarseBlock(needle) {
+    const idx = css.indexOf(needle)
+    assert.ok(idx >= 0, `expected ${needle} in app.css`)
+    const start = css.lastIndexOf('@media (pointer: coarse)', idx)
+    assert.ok(start >= 0, `expected @media (pointer: coarse) enclosing ${needle}`)
+    const open = css.indexOf('{', start)
+    let depth = 0
+    for (let i = open; i < css.length; i++) {
+      if (css[i] === '{') depth++
+      else if (css[i] === '}') {
+        depth--
+        if (depth === 0) return css.slice(start, i + 1)
+      }
+    }
+    assert.fail('unclosed @media block')
+  }
+
+  function parseInset(block, selector) {
+    const re = new RegExp(`${selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\{[^}]*inset:\\s*(-?\\d+)px(?:\\s+(-?\\d+)px)?`)
+    const m = re.exec(block)
+    assert.ok(m, `expected inset on ${selector}`)
+    const v = Number(m[1])
+    const h = Number(m[2] ?? m[1])
+    return { v, h }
+  }
+
+  // .desk-btn: border-box 36px (padding-box 34px) under @media (pointer: coarse).
+  const deskBlock = findCoarseBlock('.desk-btn::after')
+  assert.match(deskBlock, /\.page\.page-desk\s*\{[^}]*--h-btn:\s*36px/)
+  assert.match(deskBlock, /\.desk-btn\s*\{[^}]*position:\s*relative;[^}]*min-width:\s*44px/)
+  const deskInset = parseInset(deskBlock, '.desk-btn::after')
+  const deskHitH = 34 - 2 * deskInset.v
+  const deskOutwardX = -(deskInset.h + 1) // 1px border -> 0px outward horizontal spill
+  assert.ok(deskHitH >= 44, `expected .desk-btn coarse hit height >= 44px, got ${deskHitH}`)
+  assert.ok(deskOutwardX <= 0, `expected .desk-btn horizontal spill <= 0px (no overlap with gap: 8px), got ${deskOutwardX}`)
+
+  // .admin-row-btn: visual border-box 28px (padding-box 26px) inside 44px coarse row.
+  const rowBlock = findCoarseBlock('.admin-row-btn::after')
+  assert.match(rowBlock, /\.admin-table td\s*\{[^}]*height:\s*44px/)
+  assert.match(rowBlock, /\.admin-row-btn\s*\{[^}]*min-width:\s*44px/)
+  const rowInset = parseInset(rowBlock, '.admin-row-btn::after')
+  const rowHitH = 26 - 2 * rowInset.v
+  const rowOutwardY = -(rowInset.v + 1) // beyond 1px border
+  const rowOutwardX = -(rowInset.h + 1)
+  assert.ok(rowHitH >= 44, `expected .admin-row-btn coarse hit height >= 44px, got ${rowHitH}`)
+  assert.ok(rowOutwardY <= 8, `expected .admin-row-btn vertical spill <= 8px (inside 44px row), got ${rowOutwardY}`)
+  assert.ok(rowOutwardX <= 0, `expected .admin-row-btn horizontal spill <= 0px, got ${rowOutwardX}`)
 }
 
 console.log('admin phase 1: all tests passed')

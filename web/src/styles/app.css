@@ -1905,6 +1905,10 @@ details.adv > .form { margin-top: 16px; }
 /* (A touch screen on wide desktop-table pages: keep controls >= 36–44px to tap.) */
 @media (pointer: coarse) {
   .page.page-desk { --h-btn: 36px; --desk-bar-h: 48px; }
+  /* Expand .desk-btn hit area vertically to 44px (34px padding box + 2×5px)
+     without enlarging it visually or overlapping adjacent buttons (gap: 8px). */
+  .desk-btn { position: relative; min-width: 44px; }
+  .desk-btn::after { content: ''; position: absolute; inset: -5px -1px; }
   .desk-search.page-search, .desk-filters .select { height: 36px; }
   .desk-sort { min-height: 36px; padding: 8px; margin: -8px; }
   .desk-table .desk-col-menu { padding: 0; }
@@ -2702,7 +2706,8 @@ html.term-mode .inpage-alerts {
 
 .admin-desk-table td.admin-col-action,
 .admin-table td.admin-col-action { overflow: visible; text-align: right; }
-.admin-row-btn { height: 28px; padding: 0 10px; font-size: var(--fs-note); line-height: var(--lh-note); white-space: nowrap; }
+.admin-row-btn { position: relative; height: 28px; padding: 0 10px; font-size: var(--fs-note); line-height: var(--lh-note); white-space: nowrap; }
+.admin-more { padding-top: 12px; }
 
 .admin-badge {
   flex: none; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line);
@@ -2734,9 +2739,13 @@ html.term-mode .inpage-alerts {
   .admin-cards { display: flex; }
   .admin-section-head .btn { min-height: 44px; min-width: 44px; }
 }
-@media (pointer: coarse), (max-width: 899.98px) {
-  .admin-row-btn { min-height: 44px; min-width: 44px; height: auto; padding: 6px 12px; }
-  .admin-desk-table .admin-row-btn { min-height: 44px; min-width: 44px; height: auto; }
+@media (pointer: coarse) {
+  .admin-table td { height: 44px; padding: 0 8px; }
+  /* Keep .admin-row-btn visually 28px; expand its transparent hit area to 44px
+     (26px padding box + 2×9px) so it fills its 44px row with zero row overlap. */
+  .admin-row-btn { min-width: 44px; }
+  .admin-row-btn::after { content: ''; position: absolute; inset: -9px -1px; }
+  .audit-desk-bar { row-gap: 10px; }
 }
 
 /* Audit date range filter & export toolbar */

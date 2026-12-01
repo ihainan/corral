@@ -414,14 +414,41 @@ func (s *Store) InviteByID(ctx context.Context, id string) (*Invite, error) {
 	return inv, nil
 }
 
-// ListInvites returns all invites (newest first) without token_hash.
-func (s *Store) ListInvites(ctx context.Context) ([]*Invite, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT i.id, i.role, i.note, i.created_by, COALESCE(c.username, ''), COALESCE(c.display_name, ''), i.created_at, i.expires_at, i.used_at, i.used_by, COALESCE(u.username, ''), i.revoked_at
+type InviteQuery struct {
+	Status string // "", "unused", "used", "expired", "revoked"
+	Limit  int    // <= 0 defaults to 500; clamped to 500 max
+}
+
+// ListInvites returns matching invites (newest first, capped at q.Limit, max 500)
+// without token_hash.
+func (s *Store) ListInvites(ctx context.Context, q InviteQuery) ([]*Invite, error) {
+	limit := q.Limit
+	if limit <= 0 || limit > 500 {
+		limit = 500
+	}
+	sqlq := `SELECT i.id, i.role, i.note, i.created_by, COALESCE(c.username, ''), COALESCE(c.display_name, ''), i.created_at, i.expires_at, i.used_at, i.used_by, COALESCE(u.username, ''), i.revoked_at
 		 FROM invites i
 		 LEFT JOIN users c ON c.id = i.created_by
 		 LEFT JOIN users u ON u.id = i.used_by
-		 ORDER BY i.created_at DESC, i.rowid DESC`)
+		 WHERE 1 = 1`
+	var args []any
+	now := s.unix()
+	switch q.Status {
+	case "":
+	case "unused":
+		sqlq += ` AND i.used_at = 0 AND i.revoked_at = 0 AND i.expires_at > ?`
+		args = append(args, now)
+	case "used":
+		sqlq += ` AND i.used_at > 0`
+	case "revoked":
+		sqlq += ` AND i.used_at = 0 AND i.revoked_at > 0`
+	case "expired":
+		sqlq += ` AND i.used_at = 0 AND i.revoked_at = 0 AND i.expires_at <= ?`
+		args = append(args, now)
+	}
+	sqlq += ` ORDER BY i.created_at DESC, i.rowid DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, sqlq, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -128,8 +128,34 @@ func inviteStatus(inv *store.Invite, now int64) string {
 	}
 }
 
+// adminInvitesMaxRows caps GET /api/admin/invites so historical invite growth
+// never yields unbounded payloads; tests may override it.
+var adminInvitesMaxRows = 500
+
 func (s *Server) apiAdminListInvites(w http.ResponseWriter, r *http.Request) {
-	invs, err := s.store.ListInvites(r.Context())
+	status := strings.TrimSpace(r.URL.Query().Get("status"))
+	switch status {
+	case "", "unused", "used", "expired", "revoked":
+	default:
+		writeError(w, http.StatusBadRequest, "invalid", "unknown invite status")
+		return
+	}
+	capLimit := adminInvitesMaxRows
+	if capLimit <= 0 || capLimit > 500 {
+		capLimit = 500
+	}
+	limit := capLimit
+	if v := r.URL.Query().Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			writeError(w, http.StatusBadRequest, "invalid", "invalid limit")
+			return
+		}
+		if n < limit {
+			limit = n
+		}
+	}
+	invs, err := s.store.ListInvites(r.Context(), store.InviteQuery{Status: status, Limit: limit})
 	if err != nil {
 		s.internalError(w, r, err)
 		return
