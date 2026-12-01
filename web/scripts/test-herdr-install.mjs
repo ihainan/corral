@@ -21,6 +21,7 @@ const {
   herdrStepLabelKey,
   isHerdrVersionSupported,
   shouldOfferHerdrInstall,
+  submitHerdrInstallRequest,
 } = await loadTS('src/terminal/herdrInstallLogic.ts')
 const { tmuxInstallCommand } = await loadTS('src/terminal/accessHint.ts')
 
@@ -155,6 +156,49 @@ const { tmuxInstallCommand } = await loadTS('src/terminal/accessHint.ts')
   assert.ok(css.includes('.herdr-install-dialog .dialog-actions > .btn { min-height: 44px; min-width: 44px; }'), 'missing 44px touch target rule for installer dialog buttons')
   assert.ok(css.includes('.herdr-install-detail') && css.includes('overflow-wrap: anywhere'), 'missing wrapping for installer error details')
   assert.ok(css.includes('.host-caps-herdr-btn { flex: none; min-height: 44px; min-width: 44px; }'), 'missing 44px touch target for host capabilities herdr button')
+}
+
+// 8. Regression (fix1 #4): password input is ALWAYS cleared when POST fails (network error or API error).
+{
+  let pwState = 'super-secret-once'
+  let sentBody = null
+  await assert.rejects(
+    submitHerdrInstallRequest({
+      password: pwState,
+      clearPassword: () => {
+        pwState = ''
+      },
+      post: async (body) => {
+        sentBody = body
+        throw new TypeError('Failed to fetch')
+      },
+    }),
+    /Failed to fetch/,
+  )
+  assert.equal(sentBody?.password, 'super-secret-once', 'POST body should still send the entered password once')
+  assert.equal(pwState, '', 'password input must be cleared even when POST fails with network error')
+
+  let pwState2 = 'another-secret'
+  await assert.rejects(
+    submitHerdrInstallRequest({
+      password: pwState2,
+      replace: true,
+      clearPassword: () => {
+        pwState2 = ''
+      },
+      post: async () => {
+        throw new Error('500 internal error')
+      },
+    }),
+    /500 internal error/,
+  )
+  assert.equal(pwState2, '', 'password input must be cleared even when POST fails with server error')
+
+  const dlgSrc = readSrc('src/components/HerdrInstallDialog.tsx')
+  assert.ok(
+    dlgSrc.includes('submitHerdrInstallRequest') && dlgSrc.includes("clearPassword: () => setPassword('')"),
+    'HerdrInstallDialog must clear password unconditionally via submitHerdrInstallRequest',
+  )
 }
 
 console.log('herdr-install tests: ok')

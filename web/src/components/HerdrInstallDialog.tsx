@@ -10,6 +10,7 @@ import {
   herdrErrorKey,
   herdrStepIndex,
   herdrStepLabelKey,
+  submitHerdrInstallRequest,
 } from '../terminal/herdrInstallLogic'
 
 export interface HerdrInstallDialogProps {
@@ -114,14 +115,14 @@ export function HerdrInstallDialog({
     setLoadErr('')
     setForceConfirm(false)
     try {
-      const body: Record<string, unknown> = {}
-      if (usePassword) body.password = usePassword
-      if (opts?.replace) body.replace = true
-      if (opts?.acceptFingerprint) body.accept_fingerprint = opts.acceptFingerprint
-      const next = await api<HerdrInstallStatus>('POST', `/api/hosts/${hostId}/install-herdr`, body)
+      const next = await submitHerdrInstallRequest({
+        password: usePassword,
+        replace: opts?.replace,
+        acceptFingerprint: opts?.acceptFingerprint,
+        clearPassword: () => setPassword(''),
+        post: (body) => api<HerdrInstallStatus>('POST', `/api/hosts/${hostId}/install-herdr`, body),
+      })
       if (!mountedRef.current) return
-      // Never retain temporary password in component state after sending once.
-      setPassword('')
       setStatus(next)
       notifyIfSucceeded(next)
     } catch (e) {

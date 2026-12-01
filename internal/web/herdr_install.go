@@ -102,6 +102,18 @@ func (s *Server) forgetUserHerdrInstall(ownerID int64) {
 	s.herdrInstall.forget(func(k [2]int64) bool { return k[0] == ownerID })
 }
 
+// clearStaleSucceededHerdrInstall drops a completed succeeded install record
+// when a subsequent host capability refresh or live probe observes that herdr
+// is no longer installed on the host, so the user can reinstall cleanly.
+func (s *Server) clearStaleSucceededHerdrInstall(ownerID, hostID int64) {
+	key := [2]int64{ownerID, hostID}
+	s.herdrInstall.mu.Lock()
+	if j := s.herdrInstall.jobs[key]; j != nil && !j.running && j.status.State == herdrInstallSucceeded {
+		delete(s.herdrInstall.jobs, key)
+	}
+	s.herdrInstall.mu.Unlock()
+}
+
 func (s *Server) initHerdrDist() {
 	if s.cfg == nil || s.cfg.HerdrDir == "" {
 		return
@@ -143,6 +155,14 @@ func (s *Server) apiGetHerdrInstall(w http.ResponseWriter, r *http.Request) {
 
 	s.herdrInstall.mu.Lock()
 	j := s.herdrInstall.jobs[key]
+	// If the host's cached capabilities report herdr is missing after a
+	// previous install succeeded (e.g. user uninstalled herdr and refreshed
+	// capabilities), discard the stale succeeded record so installation is
+	// offered again instead of staying stuck on "herdr installed".
+	if j != nil && !j.running && j.status.State == herdrInstallSucceeded && h.Capabilities != nil && h.Capabilities.Herdr == store.CapMissing {
+		delete(s.herdrInstall.jobs, key)
+		j = nil
+	}
 	var st herdrInstallStatus
 	if j != nil {
 		st = j.status
@@ -321,7 +341,7 @@ func (s *Server) runHerdrInstallJob(
 		code := "jump_failed"
 		detail := jumpProblem(err)
 		if detail == "" {
-			detail = err.Error()
+			detail = "jump host unavailable"
 		}
 		s.finishHerdrJob(key, job, func(st *herdrInstallStatus) {
 			st.State = herdrInstallFailed
@@ -376,20 +396,30 @@ func (s *Server) runHerdrInstallJob(
 		},
 	})
 	if ierr != nil {
+		safeOS := herdr.FriendlyOS(ierr.OS)
+		safeArch := herdr.NormalizeArch(ierr.Arch)
+		safeMachine := herdr.SanitizePrintableASCII(ierr.Machine, 32)
 		s.finishHerdrJob(key, job, func(st *herdrInstallStatus) {
 			st.State = herdrInstallFailed
 			st.Error = ierr.Code
 			st.Detail = ierr.Detail
-			st.OS = ierr.OS
-			st.Arch = ierr.Arch
-			st.Machine = ierr.Machine
+			st.OS = safeOS
+			st.Arch = safeArch
+			st.Machine = safeMachine
 			st.ExistingVersion = ierr.ExistingVersion
 			st.CanReplace = ierr.CanReplace
 		})
-		s.auditHerdrDone(userID, auditIP, auditTarget, map[string]any{
+		auditDetail := map[string]any{
 			"host": h.ID, "op_id": opID, "phase": "done", "ok": false,
-			"error": ierr.Code, "os": ierr.OS, "arch": ierr.Arch,
-		})
+			"error": ierr.Code,
+		}
+		if aos := herdr.AuditOS(ierr.OS); aos != "" {
+			auditDetail["os"] = aos
+		}
+		if aarch := herdr.AuditArch(ierr.Arch); aarch != "" {
+			auditDetail["arch"] = aarch
+		}
+		s.auditHerdrDone(userID, auditIP, auditTarget, auditDetail)
 		return
 	}
 
@@ -430,14 +460,17 @@ func (s *Server) runHerdrInstallJob(
 		updatedHost = reloaded
 	}
 
+	safeOS := herdr.FriendlyOS(res.OS)
+	safeArch := herdr.NormalizeArch(res.Arch)
+	safeMachine := herdr.SanitizePrintableASCII(res.Machine, 32)
 	s.finishHerdrJob(key, job, func(st *herdrInstallStatus) {
 		st.State = herdrInstallSucceeded
 		st.Step = "done"
 		st.InstalledVersion = res.InstalledVersion
 		st.InstalledPath = res.InstalledPath
-		st.OS = res.OS
-		st.Arch = res.Arch
-		st.Machine = res.Machine
+		st.OS = safeOS
+		st.Arch = safeArch
+		st.Machine = safeMachine
 		st.Distro = res.Distro
 		st.Capabilities = caps
 		st.Host = updatedHost
@@ -448,8 +481,8 @@ func (s *Server) runHerdrInstallJob(
 		"phase":    "done",
 		"ok":       true,
 		"version":  res.InstalledVersion,
-		"os":       res.OS,
-		"arch":     res.Arch,
+		"os":       herdr.AuditOS(res.OS),
+		"arch":     herdr.AuditArch(res.Arch),
 		"replaced": res.Replaced,
 	})
 }

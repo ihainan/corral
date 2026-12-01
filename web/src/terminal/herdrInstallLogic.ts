@@ -167,3 +167,21 @@ export function shouldOfferHerdrInstall(caps?: { herdr?: string; herdr_version?:
   if (caps.herdr_version && !isHerdrVersionSupported(caps.herdr_version)) return true
   return false
 }
+
+// Clear temporary password state unconditionally as soon as a POST request is
+// dispatched, so network failures or API errors never retain the password in
+// component state or the input field.
+export async function submitHerdrInstallRequest<T>(opts: {
+  password: string
+  replace?: boolean
+  acceptFingerprint?: string
+  clearPassword: () => void
+  post: (body: Record<string, unknown>) => Promise<T>
+}): Promise<T> {
+  const body: Record<string, unknown> = {}
+  if (opts.password) body.password = opts.password
+  if (opts.replace) body.replace = true
+  if (opts.acceptFingerprint) body.accept_fingerprint = opts.acceptFingerprint
+  opts.clearPassword()
+  return opts.post(body)
+}

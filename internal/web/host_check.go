@@ -250,7 +250,9 @@ func (s *Server) maybeCacheHostCapabilities(ctx context.Context, ownerID, hostID
 	if caps == nil || hostID == 0 {
 		return
 	}
-	_, _ = s.store.SaveHostCapabilitiesIfMatch(ctx, ownerID, hostID, form.Address, form.Port, form.Username, form.JumpHostID, caps)
+	if updated, err := s.store.SaveHostCapabilitiesIfMatch(ctx, ownerID, hostID, form.Address, form.Port, form.Username, form.JumpHostID, caps); err == nil && updated && caps.Herdr == store.CapMissing {
+		s.clearStaleSucceededHerdrInstall(ownerID, hostID)
+	}
 }
 
 func checkDetail(id int64, c hostCheck) map[string]any {

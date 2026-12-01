@@ -277,7 +277,7 @@ func makeCleanSysPath(t *testing.T) string {
 	if err := os.MkdirAll(sys, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, bin := range []string{"sh", "uname", "id", "mkdir", "chmod", "mv", "rm", "head"} {
+	for _, bin := range []string{"sh", "uname", "id", "mkdir", "chmod", "mv", "ln", "rm", "head", "find"} {
 		if p, err := exec.LookPath(bin); err == nil {
 			_ = os.Symlink(p, filepath.Join(sys, bin))
 		}
@@ -524,4 +524,269 @@ func TestHerdrVersionParsing(t *testing.T) {
 	}
 	// Avoid unused import warning for strconv.
 	_ = strconv.Itoa(0)
+}
+
+// Regression (fix1 #1): hostile/arbitrary remote os, machine, and binary error
+// output must never leak raw into audit logs or status detail; audit logs must
+// contain only allowlisted os/arch tokens ("other" for unknown), and status
+// fields are strictly printable ASCII <= 32 bytes with fixed detail text.
+func TestHerdrInstallSanitizesRemoteOutputInAuditAndStatus(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("uses local POSIX sh execution")
+	}
+
+	h := newHarness(t)
+	h.srv.SetHerdrDist(makeFakeHerdrDist(t, fakeHerdrOKScript))
+	admin := h.admin()
+	alice := h.member(admin, "alice")
+
+	home := t.TempDir()
+	srv := h.sshServer(home)
+	const hostileOS = "EvilOS\x1b[31m<script>VERY_LONG_HOSTILE_OS_STRING_OVER_32"
+	const hostileMach = "weird\x07arch_中文_VERY_LONG_HOSTILE_MACHINE_NAME_OVER_32"
+	srv.HandleExec(func(cmd string) func(ssh.Channel) {
+		if !strings.Contains(cmd, "uname -s") {
+			return nil
+		}
+		parts := strings.Split(cmd, " ")
+		nonce := strings.Trim(parts[len(parts)-1], "'")
+		return func(ch ssh.Channel) {
+			fmt.Fprintf(ch, "%s os=%s\n%s machine=%s\n%s home=%s\n%s uid=1000\n%s home_writable=1\n%s bin_state=missing\n",
+				nonce, hostileOS, nonce, hostileMach, nonce, home, nonce, nonce, nonce)
+			ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+			ch.Close()
+		}
+	})
+
+	r := alice.do("POST", "/api/hosts", map[string]any{
+		"name": "evil-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass",
+	})
+	mustStatus(t, r, http.StatusCreated, "create host")
+	hostID := int64(r.json()["id"].(float64))
+
+	r = alice.do("POST", fmt.Sprintf("/api/hosts/%d/install-herdr", hostID), map[string]any{})
+	mustStatus(t, r, http.StatusAccepted, "start install")
+	done := waitHerdrInstallDone(t, alice, hostID)
+	if done["state"] != herdrInstallFailed || done["error"] != herdr.ErrCodeUnsupportedPlatform {
+		t.Fatalf("want failed unsupported_platform, got %+v", done)
+	}
+
+	// Status os/machine must be printable ASCII <= 32 bytes; detail must be fixed gateway text.
+	for _, field := range []string{"os", "arch", "machine"} {
+		val, _ := done[field].(string)
+		if len(val) > 32 {
+			t.Fatalf("status.%s length %d > 32: %q", field, len(val), val)
+		}
+		for i := 0; i < len(val); i++ {
+			if val[i] < 0x20 || val[i] > 0x7e {
+				t.Fatalf("status.%s contains non-printable/non-ASCII byte 0x%x: %q", field, val[i], val)
+			}
+		}
+	}
+	if detail, _ := done["detail"].(string); detail != "no bundled herdr binary for this platform" {
+		t.Fatalf("unexpected status detail (must be fixed text): %q", detail)
+	}
+
+	// Audit log must ONLY contain allowlisted os="other" and arch="other" (zero hostile strings).
+	auditResp := admin.do("GET", "/api/admin/audit", nil)
+	mustStatus(t, auditResp, http.StatusOK, "list audit")
+	auditBody := string(auditResp.Body)
+	if strings.Contains(auditBody, "EvilOS") || strings.Contains(auditBody, "script") || strings.Contains(auditBody, "weird") {
+		t.Fatalf("audit log leaked raw remote os/machine string: %s", auditBody)
+	}
+	if !strings.Contains(auditBody, `"os":"other"`) || !strings.Contains(auditBody, `"arch":"other"`) {
+		t.Fatalf("audit log missing allowlisted other values: %s", auditBody)
+	}
+
+	// Verify failing remote binary stderr/stdout is never echoed into InstallError.Detail.
+	home2 := t.TempDir()
+	srv2 := testutil.StartSSHServer(t, "alice", "alice-pass", home2)
+	srv2.HandleExec(testutil.ShellExec(home2, func(string) bool { return true }))
+	c2 := dialHerdrTestSSH(t, srv2)
+	hostileBinDist := makeFakeHerdrDist(t, "#!/bin/sh\necho 'HOSTILE_STDERR_PAYLOAD_12345' >&2\nexit 1\n")
+	_, ierr := herdr.Install(context.Background(), c2, hostileBinDist, herdr.InstallOptions{})
+	if ierr == nil || ierr.Code != herdr.ErrCodeVersionCheckFailed {
+		t.Fatalf("want version_check_failed, got %+v", ierr)
+	}
+	if strings.Contains(ierr.Detail, "HOSTILE_STDERR_PAYLOAD") || ierr.Detail != "exec failed" {
+		t.Fatalf("InstallError.Detail leaked remote output or wasn't fixed: %q", ierr.Detail)
+	}
+}
+
+// Regression (fix1 #2): when ~/.local/bin/herdr is created AFTER probing and
+// BEFORE placement in non-replace mode, atomic placement must NOT overwrite it,
+// must return existing_binary, and must clean up the temporary file.
+func TestHerdrInstallRaceDoesNotOverwriteConcurrentTarget(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("uses local POSIX sh execution")
+	}
+	home := t.TempDir()
+	srv := testutil.StartSSHServer(t, "alice", "alice-pass", home)
+	srv.HandleExec(testutil.ShellExec(home, func(string) bool { return true }))
+	c := dialHerdrTestSSH(t, srv)
+	dist := makeFakeHerdrDist(t, fakeHerdrOKScript)
+
+	finalPath := filepath.Join(home, ".local", "bin", "herdr")
+	const concurrentUserContent = "#!/bin/sh\necho 'user-custom-herdr 0.9.9'\n"
+
+	_, ierr := herdr.Install(context.Background(), c, dist, herdr.InstallOptions{
+		Replace: false,
+		TestHookBeforePlace: func() error {
+			return os.WriteFile(finalPath, []byte(concurrentUserContent), 0o755)
+		},
+	})
+	if ierr == nil || ierr.Code != herdr.ErrCodeExistingBinary || !ierr.CanReplace {
+		t.Fatalf("want existing_binary with can_replace=true, got %+v", ierr)
+	}
+	got, err := os.ReadFile(finalPath)
+	if err != nil {
+		t.Fatalf("read finalPath: %v", err)
+	}
+	if string(got) != concurrentUserContent {
+		t.Fatalf("concurrently created target was overwritten! got %q", string(got))
+	}
+	entries, _ := os.ReadDir(filepath.Join(home, ".local", "bin"))
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".herdr.tmp.") {
+			t.Fatalf("leftover temp file after race rejection: %s", e.Name())
+		}
+	}
+}
+
+// Regression (fix1 #3): leftover .herdr.tmp.* regular files older than 10 min
+// are pruned on the next install run, while fresh temp files, symlinks, and
+// unrelated files are untouched.
+func TestHerdrInstallPrunesStaleTempFiles(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("uses local POSIX sh execution")
+	}
+	home := t.TempDir()
+	binDir := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	oldTime := time.Now().Add(-20 * time.Minute)
+	freshTime := time.Now().Add(-1 * time.Minute)
+
+	staleTmp := filepath.Join(binDir, ".herdr.tmp.stale111")
+	freshTmp := filepath.Join(binDir, ".herdr.tmp.fresh222")
+	unrelatedOld := filepath.Join(binDir, "other-tool")
+	symlinkTarget := filepath.Join(home, "keep-me")
+	staleSymlink := filepath.Join(binDir, ".herdr.tmp.link333")
+
+	for _, f := range []struct {
+		p string
+		t time.Time
+	}{
+		{staleTmp, oldTime},
+		{freshTmp, freshTime},
+		{unrelatedOld, oldTime},
+		{symlinkTarget, oldTime},
+	} {
+		if err := os.WriteFile(f.p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(f.p, f.t, f.t); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(symlinkTarget, staleSymlink); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := testutil.StartSSHServer(t, "alice", "alice-pass", home)
+	srv.HandleExec(testutil.ShellExec(home, func(string) bool { return true }))
+	c := dialHerdrTestSSH(t, srv)
+	dist := makeFakeHerdrDist(t, fakeHerdrOKScript)
+
+	res, ierr := herdr.Install(context.Background(), c, dist, herdr.InstallOptions{})
+	if ierr != nil {
+		t.Fatalf("Install failed: %+v", ierr)
+	}
+	if res.InstalledVersion != "0.9.5" {
+		t.Fatalf("unexpected installed version: %+v", res)
+	}
+
+	if _, err := os.Stat(staleTmp); !os.IsNotExist(err) {
+		t.Fatalf("stale temp file %s should have been deleted, err=%v", staleTmp, err)
+	}
+	if _, err := os.Stat(freshTmp); err != nil {
+		t.Fatalf("fresh temp file %s should NOT have been deleted: %v", freshTmp, err)
+	}
+	if _, err := os.Stat(unrelatedOld); err != nil {
+		t.Fatalf("unrelated old file %s should NOT have been deleted: %v", unrelatedOld, err)
+	}
+	if _, err := os.Lstat(staleSymlink); err != nil {
+		t.Fatalf("symlink %s should NOT have been deleted: %v", staleSymlink, err)
+	}
+}
+
+// Regression (fix1 #5): after a successful install, if herdr is uninstalled on
+// the host and capabilities are refreshed, GET /api/hosts/{id}/install-herdr
+// resets from succeeded back to idle so the user can install again.
+func TestHerdrInstallReinstallAfterUninstallAndRefresh(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("uses local POSIX sh execution")
+	}
+
+	h := newHarness(t)
+	h.srv.SetHerdrDist(makeFakeHerdrDist(t, fakeHerdrOKScript))
+	alice := h.member(h.admin(), "alice")
+
+	home := t.TempDir()
+	srv := h.sshServer(home)
+	cleanPath := makeCleanSysPath(t)
+	srv.HandleExec(testutil.ShellExec(home, func(string) bool { return true }, "PATH="+cleanPath))
+
+	r := alice.do("POST", "/api/hosts", map[string]any{
+		"name": "reinstall-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass",
+	})
+	mustStatus(t, r, http.StatusCreated, "create host")
+	hostID := int64(r.json()["id"].(float64))
+
+	// 1. First install succeeds; GET reports succeeded.
+	r = alice.do("POST", fmt.Sprintf("/api/hosts/%d/install-herdr", hostID), map[string]any{})
+	mustStatus(t, r, http.StatusAccepted, "first install")
+	done := waitHerdrInstallDone(t, alice, hostID)
+	if done["state"] != herdrInstallSucceeded {
+		t.Fatalf("first install failed: %+v", done)
+	}
+	r = alice.do("GET", fmt.Sprintf("/api/hosts/%d/install-herdr", hostID), nil)
+	mustStatus(t, r, http.StatusOK, "get succeeded state")
+	if r.json()["state"] != herdrInstallSucceeded {
+		t.Fatalf("expected succeeded state before uninstall, got %+v", r.json())
+	}
+
+	// 2. User uninstalls herdr on the host, then refreshes host capabilities.
+	if err := os.Remove(filepath.Join(home, ".local", "bin", "herdr")); err != nil {
+		t.Fatalf("remove herdr: %v", err)
+	}
+	_ = os.Remove(filepath.Join(home, ".local", "state", "corral", "herdr-install.json"))
+
+	r = alice.do("POST", "/api/hosts/test", map[string]any{
+		"id": hostID, "name": "reinstall-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "",
+	})
+	mustStatus(t, r, http.StatusOK, "re-check host capabilities after uninstall")
+	if caps, _ := r.json()["capabilities"].(map[string]any); caps["herdr"] != store.CapMissing {
+		t.Fatalf("expected herdr=missing after uninstall refresh, got %+v", caps)
+	}
+
+	// 3. GET /api/hosts/{id}/install-herdr now returns idle (reinstallable!).
+	r = alice.do("GET", fmt.Sprintf("/api/hosts/%d/install-herdr", hostID), nil)
+	mustStatus(t, r, http.StatusOK, "get state after uninstall refresh")
+	if r.json()["state"] != herdrInstallIdle || r.json()["available"] != true {
+		t.Fatalf("expected state=idle available=true after uninstall+refresh, got %+v", r.json())
+	}
+
+	// 4. Reinstalling succeeds cleanly.
+	r = alice.do("POST", fmt.Sprintf("/api/hosts/%d/install-herdr", hostID), map[string]any{})
+	mustStatus(t, r, http.StatusAccepted, "second install after uninstall")
+	done2 := waitHerdrInstallDone(t, alice, hostID)
+	if done2["state"] != herdrInstallSucceeded || done2["installed_version"] != "0.9.5" {
+		t.Fatalf("reinstall failed: %+v", done2)
+	}
 }

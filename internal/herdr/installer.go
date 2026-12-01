@@ -72,6 +72,9 @@ type InstallOptions struct {
 	// file and before closing/verifying, allowing tests to simulate mid-upload
 	// corruption or disconnects.
 	TestHookAfterWrite func(sc *sftp.Client, tmpPath string) error
+	// TestHookBeforePlace, if set (tests only), runs after pre-placement version
+	// verification and right before placing the temp file at ~/.local/bin/herdr.
+	TestHookBeforePlace func() error
 }
 
 // InstallResult describes a completed herdr installation.
@@ -188,7 +191,7 @@ fi
 line=$(echo "$out" | head -n 1)
 if [ "$rc" -ne 0 ]; then
   say error exec_failed
-  [ -n "$line" ] && say detail "$line"
+  say detail "exec failed"
   exit 0
 fi
 say result ok
@@ -198,11 +201,27 @@ say version "$line"
 const atomicPlaceScript = `N=$1
 T=$2
 F=$3
+M=$4
 say() { echo; echo "$N $1=$2"; }
 [ -f "$T" ] && [ ! -L "$T" ] || { say error place_failed; say detail "temp file missing"; exit 0; }
 [ ! -d "$F" ] || { say error target_invalid; say detail "target is a directory"; exit 0; }
-mv -f "$T" "$F" 2>/dev/null || { say error place_failed; say detail "atomic rename failed"; exit 0; }
-say result ok
+if [ "$M" = "replace" ]; then
+  mv -f "$T" "$F" 2>/dev/null || { say error place_failed; say detail "atomic rename failed"; exit 0; }
+  say result ok
+  exit 0
+fi
+if ln "$T" "$F" 2>/dev/null; then
+  rm -f -- "$T" 2>/dev/null || true
+  say result ok
+  exit 0
+fi
+if [ -e "$F" ] || [ -L "$F" ]; then
+  say error existing_binary
+  say detail "target already exists"
+  exit 0
+fi
+say error place_failed
+say detail "atomic link failed"
 `
 
 const cleanupTempScript = `N=$1
@@ -217,6 +236,19 @@ case "$T" in
     ;;
 esac
 `
+
+const cleanStaleTempScript = `N=$1
+D=$2
+M=$3
+say() { echo; echo "$N $1=$2"; }
+[ -d "$D" ] && [ ! -L "$D" ] || { say result ok; exit 0; }
+find "$D" -maxdepth 1 -type f -name ".herdr.tmp.*" -mmin "+$M" -exec rm -f -- {} + 2>/dev/null || true
+say result ok
+`
+
+// StaleTempAgeMinutes is the minimum age (in minutes) of leftover .herdr.tmp.*
+// files in ~/.local/bin before a new installation run prunes them.
+var StaleTempAgeMinutes = 10
 
 // ProbeInstallCommand builds the remote pre-install probe command.
 func ProbeInstallCommand(nonce string) string {
@@ -233,14 +265,29 @@ func VerifyBinaryCommand(nonce, binPath string) string {
 	return "sh -c " + sshx.QuoteShell(verifyBinaryScript) + " corral " + sshx.QuoteShell(nonce) + " " + sshx.QuoteShell(binPath)
 }
 
-// AtomicPlaceCommand builds the command that atomically renames temp file into finalPath.
-func AtomicPlaceCommand(nonce, tmpPath, finalPath string) string {
-	return "sh -c " + sshx.QuoteShell(atomicPlaceScript) + " corral " + sshx.QuoteShell(nonce) + " " + sshx.QuoteShell(tmpPath) + " " + sshx.QuoteShell(finalPath)
+// AtomicPlaceCommand builds the command that atomically places tmpPath at finalPath.
+// When allowReplace is false, it uses hard-link + unlink so an existing target
+// created after probing is never overwritten.
+func AtomicPlaceCommand(nonce, tmpPath, finalPath string, allowReplace bool) string {
+	mode := "create"
+	if allowReplace {
+		mode = "replace"
+	}
+	return "sh -c " + sshx.QuoteShell(atomicPlaceScript) + " corral " + sshx.QuoteShell(nonce) + " " + sshx.QuoteShell(tmpPath) + " " + sshx.QuoteShell(finalPath) + " " + sshx.QuoteShell(mode)
 }
 
 // CleanupTempCommand builds the command that deletes a gateway-created .herdr.tmp.* file.
 func CleanupTempCommand(nonce, tmpPath string) string {
 	return "sh -c " + sshx.QuoteShell(cleanupTempScript) + " corral " + sshx.QuoteShell(nonce) + " " + sshx.QuoteShell(tmpPath)
+}
+
+// CleanStaleTempCommand builds the command that removes regular .herdr.tmp.*
+// files in binDir older than olderThanMinutes.
+func CleanStaleTempCommand(nonce, binDir string, olderThanMinutes int) string {
+	if olderThanMinutes < 1 {
+		olderThanMinutes = 1
+	}
+	return "sh -c " + sshx.QuoteShell(cleanStaleTempScript) + " corral " + sshx.QuoteShell(nonce) + " " + sshx.QuoteShell(binDir) + " " + sshx.QuoteShell(strconv.Itoa(olderThanMinutes))
 }
 
 var (
@@ -286,6 +333,45 @@ func newHexNonce() string {
 	return hex.EncodeToString(b)
 }
 
+// allowedScriptDetails restricts remote script `detail` lines strictly to fixed
+// strings emitted by our own POSIX scripts so untrusted remote output is never
+// echoed into status responses or logs.
+var allowedScriptDetails = map[string]bool{
+	"symlink in path":              true,
+	"non-directory in path":        true,
+	"cannot create ~/.local/bin":   true,
+	"~/.local/bin is not writable": true,
+	"binary missing":               true,
+	"chmod failed":                 true,
+	"exec failed":                  true,
+	"temp file missing":            true,
+	"target is a directory":        true,
+	"target already exists":        true,
+	"atomic rename failed":         true,
+	"atomic link failed":           true,
+}
+
+func fixedScriptDetail(raw, fallback string) string {
+	s := strings.TrimSpace(raw)
+	if allowedScriptDetails[s] {
+		return s
+	}
+	return fallback
+}
+
+func fixedUploadDetail(code string) string {
+	switch code {
+	case ErrCodeNoSpace:
+		return "not enough disk space on host"
+	case ErrCodeHomeReadonly:
+		return "home directory is not writable"
+	case ErrCodeDisconnected:
+		return "connection lost during transfer"
+	default:
+		return "upload failed"
+	}
+}
+
 // ParseInstallProbe parses output from ProbeInstallCommand.
 func ParseInstallProbe(out, nonce string) *HostProbe {
 	kv := parseNonceKV(out, nonce)
@@ -293,17 +379,17 @@ func ParseInstallProbe(out, nonce string) *HostProbe {
 	if v, err := strconv.ParseInt(strings.TrimSpace(kv["uid"]), 10, 64); err == nil && v >= 0 {
 		uid = v
 	}
-	distro := strings.Trim(cleanLine(kv["distro"], 32), "\"'")
+	distro := strings.Trim(SanitizePrintableASCII(kv["distro"], 32), "\"'")
 	if distro == "" {
-		distro = strings.Trim(cleanLine(kv["distro_like"], 32), "\"'")
+		distro = strings.Trim(SanitizePrintableASCII(kv["distro_like"], 32), "\"'")
 	}
 	return &HostProbe{
-		OS:           cleanLine(kv["os"], 32),
-		Machine:      cleanLine(kv["machine"], 32),
+		OS:           SanitizePrintableASCII(kv["os"], 32),
+		Machine:      SanitizePrintableASCII(kv["machine"], 32),
 		Home:         cleanLine(kv["home"], 512),
 		UID:          uid,
 		HomeWritable: kv["home_writable"] == "1",
-		BinState:     cleanLine(kv["bin_state"], 16),
+		BinState:     SanitizePrintableASCII(kv["bin_state"], 16),
 		LocalVersion: ParseVersion(kv["local_ver"]),
 		PathHerdr:    cleanLine(kv["path_herdr"], 512),
 		PathVersion:  ParseVersion(kv["path_ver"]),
@@ -332,9 +418,9 @@ func Install(ctx context.Context, c *ssh.Client, dist *Dist, opts InstallOptions
 	pRes, pErr := runInstallSSH(ctx, c, ProbeInstallCommand(probeNonce), 16<<10)
 	if pErr != nil && len(pRes.Out) == 0 {
 		if !pRes.Ended {
-			return nil, &InstallError{Code: ErrCodeDisconnected, Detail: pErr.Error()}
+			return nil, &InstallError{Code: ErrCodeDisconnected, Detail: "connection lost during host probe"}
 		}
-		return nil, &InstallError{Code: ErrCodeUnknownPlatform, Detail: pErr.Error()}
+		return nil, &InstallError{Code: ErrCodeUnknownPlatform, Detail: "host probe failed"}
 	}
 	probe := ParseInstallProbe(string(pRes.Out), probeNonce)
 
@@ -353,7 +439,8 @@ func Install(ctx context.Context, c *ssh.Client, dist *Dist, opts InstallOptions
 		}
 	}
 
-	finalPath := path.Join(probe.Home, ".local", "bin", "herdr")
+	binDir := path.Join(probe.Home, ".local", "bin")
+	finalPath := path.Join(binDir, "herdr")
 	metaPath := path.Join(probe.Home, ".local", "state", "corral", "herdr-install.json")
 
 	// 3. Check existing file at ~/.local/bin/herdr (never overwrite user-installed
@@ -395,11 +482,11 @@ func Install(ctx context.Context, c *ssh.Client, dist *Dist, opts InstallOptions
 	prepRes, prepErr := runInstallSSH(ctx, c, PrepareDirsCommand(prepNonce), 8<<10)
 	prepKV := parseNonceKV(string(prepRes.Out), prepNonce)
 	if prepErr != nil && !prepRes.Ended {
-		return nil, &InstallError{Code: ErrCodeDisconnected, OS: FriendlyOS(probe.OS), Arch: bin.Arch, Machine: probe.Machine, Detail: prepErr.Error()}
+		return nil, &InstallError{Code: ErrCodeDisconnected, OS: FriendlyOS(probe.OS), Arch: bin.Arch, Machine: probe.Machine, Detail: "connection lost while preparing directories"}
 	}
 	if prepKV["result"] != "ok" {
 		code := prepKV["error"]
-		if code == "" {
+		if code != ErrCodeHomeReadonly && code != ErrCodeTargetInvalid {
 			code = ErrCodeHomeReadonly
 		}
 		return nil, &InstallError{
@@ -407,13 +494,17 @@ func Install(ctx context.Context, c *ssh.Client, dist *Dist, opts InstallOptions
 			OS:      FriendlyOS(probe.OS),
 			Arch:    bin.Arch,
 			Machine: probe.Machine,
-			Detail:  prepKV["detail"],
+			Detail:  fixedScriptDetail(prepKV["detail"], "cannot prepare ~/.local/bin"),
 		}
 	}
 
+	// 4b. Best-effort cleanup of stale .herdr.tmp.* files older than 10 minutes
+	// left behind by previously disconnected installs.
+	_, _ = runInstallSSH(ctx, c, CleanStaleTempCommand(newHexNonce(), binDir, StaleTempAgeMinutes), 4096)
+
 	// 5. Upload to a unique temporary file in ~/.local/bin over SFTP.
 	step("uploading")
-	tmpPath := path.Join(probe.Home, ".local", "bin", ".herdr.tmp."+newHexNonce())
+	tmpPath := path.Join(binDir, ".herdr.tmp."+newHexNonce())
 	cleanupTmp := func() {
 		cctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
@@ -422,12 +513,13 @@ func Install(ctx context.Context, c *ssh.Client, dist *Dist, opts InstallOptions
 
 	if err := sftpUploadTempBinary(ctx, c, bin.Path, probe.Home, probe.UID, tmpPath, opts.TestHookAfterWrite); err != nil {
 		cleanupTmp()
+		code := classifyUploadErr(err)
 		return nil, &InstallError{
-			Code:    classifyUploadErr(err),
+			Code:    code,
 			OS:      FriendlyOS(probe.OS),
 			Arch:    bin.Arch,
 			Machine: probe.Machine,
-			Detail:  err.Error(),
+			Detail:  fixedUploadDetail(code),
 		}
 	}
 
@@ -436,12 +528,13 @@ func Install(ctx context.Context, c *ssh.Client, dist *Dist, opts InstallOptions
 	gotSHA, rerr := sftpReadbackSHA256(ctx, c, tmpPath)
 	if rerr != nil {
 		cleanupTmp()
+		code := classifyUploadErr(rerr)
 		return nil, &InstallError{
-			Code:    classifyUploadErr(rerr),
+			Code:    code,
 			OS:      FriendlyOS(probe.OS),
 			Arch:    bin.Arch,
 			Machine: probe.Machine,
-			Detail:  rerr.Error(),
+			Detail:  fixedUploadDetail(code),
 		}
 	}
 	if !strings.EqualFold(gotSHA, bin.SHA256) {
@@ -451,23 +544,23 @@ func Install(ctx context.Context, c *ssh.Client, dist *Dist, opts InstallOptions
 			OS:      FriendlyOS(probe.OS),
 			Arch:    bin.Arch,
 			Machine: probe.Machine,
-			Detail:  fmt.Sprintf("uploaded sha256 mismatch: got %s, want %s", gotSHA, bin.SHA256),
+			Detail:  "uploaded binary sha256 mismatch",
 		}
 	}
 
-	// Execute temp binary `--version` BEFORE replacing ~/.local/bin/herdr so a
+	// Execute temp binary `--version` BEFORE placing ~/.local/bin/herdr so a
 	// broken or incompatible binary never clobbers the host.
 	preNonce := newHexNonce()
 	preRes, preErr := runInstallSSH(ctx, c, VerifyBinaryCommand(preNonce, tmpPath), 8<<10)
 	preKV := parseNonceKV(string(preRes.Out), preNonce)
 	if preErr != nil && !preRes.Ended {
 		cleanupTmp()
-		return nil, &InstallError{Code: ErrCodeDisconnected, OS: FriendlyOS(probe.OS), Arch: bin.Arch, Machine: probe.Machine, Detail: preErr.Error()}
+		return nil, &InstallError{Code: ErrCodeDisconnected, OS: FriendlyOS(probe.OS), Arch: bin.Arch, Machine: probe.Machine, Detail: "connection lost during version check"}
 	}
 	preVer := ParseVersion(preKV["version"])
 	if preKV["result"] != "ok" || preVer == "" || !VersionAtLeast(preVer, MinVersion) {
 		cleanupTmp()
-		detail := preKV["detail"]
+		detail := fixedScriptDetail(preKV["detail"], "")
 		if detail == "" {
 			if preVer != "" {
 				detail = fmt.Sprintf("version %s is older than required %s", preVer, MinVersion)
@@ -484,18 +577,47 @@ func Install(ctx context.Context, c *ssh.Client, dist *Dist, opts InstallOptions
 		}
 	}
 
-	// 7. Atomically move temp file into ~/.local/bin/herdr.
+	if opts.TestHookBeforePlace != nil {
+		if err := opts.TestHookBeforePlace(); err != nil {
+			cleanupTmp()
+			return nil, &InstallError{
+				Code:    ErrCodePlaceFailed,
+				OS:      FriendlyOS(probe.OS),
+				Arch:    bin.Arch,
+				Machine: probe.Machine,
+				Detail:  "placement aborted",
+			}
+		}
+	}
+
+	// 7. Atomically place temp file into ~/.local/bin/herdr.
+	// In non-replace mode (fresh install where target was absent at probe time),
+	// use hard-link + unlink so any target created concurrently is never overwritten.
+	allowReplace := replaced || opts.Replace
 	placeNonce := newHexNonce()
-	placeRes, placeErr := runInstallSSH(ctx, c, AtomicPlaceCommand(placeNonce, tmpPath, finalPath), 8<<10)
+	placeRes, placeErr := runInstallSSH(ctx, c, AtomicPlaceCommand(placeNonce, tmpPath, finalPath, allowReplace), 8<<10)
 	placeKV := parseNonceKV(string(placeRes.Out), placeNonce)
 	if placeErr != nil && !placeRes.Ended {
 		cleanupTmp()
-		return nil, &InstallError{Code: ErrCodeDisconnected, OS: FriendlyOS(probe.OS), Arch: bin.Arch, Machine: probe.Machine, Detail: placeErr.Error()}
+		return nil, &InstallError{Code: ErrCodeDisconnected, OS: FriendlyOS(probe.OS), Arch: bin.Arch, Machine: probe.Machine, Detail: "connection lost during placement"}
 	}
 	if placeKV["result"] != "ok" {
 		cleanupTmp()
 		code := placeKV["error"]
-		if code == "" {
+		switch code {
+		case ErrCodeExistingBinary:
+			return nil, &InstallError{
+				Code:          ErrCodeExistingBinary,
+				OS:            FriendlyOS(probe.OS),
+				Arch:          bin.Arch,
+				Machine:       probe.Machine,
+				ExistingPath:  finalPath,
+				TargetVersion: dist.Version,
+				CanReplace:    true,
+				Detail:        fixedScriptDetail(placeKV["detail"], "target already exists"),
+			}
+		case ErrCodeTargetInvalid, ErrCodePlaceFailed:
+		default:
 			code = ErrCodePlaceFailed
 		}
 		return nil, &InstallError{
@@ -503,7 +625,7 @@ func Install(ctx context.Context, c *ssh.Client, dist *Dist, opts InstallOptions
 			OS:      FriendlyOS(probe.OS),
 			Arch:    bin.Arch,
 			Machine: probe.Machine,
-			Detail:  placeKV["detail"],
+			Detail:  fixedScriptDetail(placeKV["detail"], "atomic placement failed"),
 		}
 	}
 
@@ -512,11 +634,11 @@ func Install(ctx context.Context, c *ssh.Client, dist *Dist, opts InstallOptions
 	postRes, postErr := runInstallSSH(ctx, c, VerifyBinaryCommand(postNonce, finalPath), 8<<10)
 	postKV := parseNonceKV(string(postRes.Out), postNonce)
 	if postErr != nil && !postRes.Ended {
-		return nil, &InstallError{Code: ErrCodeDisconnected, OS: FriendlyOS(probe.OS), Arch: bin.Arch, Machine: probe.Machine, Detail: postErr.Error()}
+		return nil, &InstallError{Code: ErrCodeDisconnected, OS: FriendlyOS(probe.OS), Arch: bin.Arch, Machine: probe.Machine, Detail: "connection lost during post-install check"}
 	}
 	postVer := ParseVersion(postKV["version"])
 	if postKV["result"] != "ok" || postVer == "" || !VersionAtLeast(postVer, MinVersion) {
-		detail := postKV["detail"]
+		detail := fixedScriptDetail(postKV["detail"], "")
 		if detail == "" {
 			detail = "post-install herdr --version check failed"
 		}

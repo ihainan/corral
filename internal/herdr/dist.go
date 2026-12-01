@@ -130,7 +130,7 @@ func (d *Dist) Select(rawOS, rawMachine string) (*PlatformBinary, *InstallError)
 			Code:    ErrCodeUnknownPlatform,
 			OS:      FriendlyOS(rawOS),
 			Arch:    arch,
-			Machine: cleanLine(rawMachine, 32),
+			Machine: SanitizePrintableASCII(rawMachine, 32),
 			Detail:  "could not determine host operating system or architecture",
 		}
 	}
@@ -140,16 +140,70 @@ func (d *Dist) Select(rawOS, rawMachine string) (*PlatformBinary, *InstallError)
 			Code:    ErrCodeUnsupportedPlatform,
 			OS:      FriendlyOS(rawOS),
 			Arch:    arch,
-			Machine: cleanLine(rawMachine, 32),
-			Detail:  fmt.Sprintf("no bundled herdr binary for %s/%s", osName, arch),
+			Machine: SanitizePrintableASCII(rawMachine, 32),
+			Detail:  "no bundled herdr binary for this platform",
 		}
 	}
 	return bin, nil
 }
 
+// SanitizePrintableASCII keeps only printable ASCII characters (0x20..0x7E),
+// trims whitespace, and truncates to at most maxLen bytes.
+func SanitizePrintableASCII(s string, maxLen int) string {
+	s = strings.TrimSpace(s)
+	if s == "" || maxLen <= 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if r < 0x20 || r > 0x7e {
+			continue
+		}
+		b.WriteByte(byte(r))
+		if b.Len() >= maxLen {
+			break
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// AuditOS maps a raw or friendly OS string strictly to an allowlisted lowercase
+// value for audit logs ("linux", "darwin", "freebsd", "openbsd", "netbsd",
+// "windows"), "" if empty, or "other" for anything unrecognized.
+func AuditOS(raw string) string {
+	s := strings.ToLower(SanitizePrintableASCII(raw, 32))
+	switch s {
+	case "":
+		return ""
+	case "linux":
+		return "linux"
+	case "darwin", "macos":
+		return "darwin"
+	case "freebsd", "openbsd", "netbsd", "windows":
+		return s
+	default:
+		return "other"
+	}
+}
+
+// AuditArch maps a raw machine/arch string strictly to an allowlisted canonical
+// architecture for audit logs ("amd64", "arm64", "386", "arm", "riscv64",
+// "ppc64le", "s390x"), "" if empty, or "other" for anything unrecognized.
+func AuditArch(raw string) string {
+	a := NormalizeArch(raw)
+	switch a {
+	case "":
+		return ""
+	case "amd64", "arm64", "386", "arm", "riscv64", "ppc64le", "s390x":
+		return a
+	default:
+		return "other"
+	}
+}
+
 // NormalizeOS maps `uname -s` output to a canonical lowercase OS token.
 func NormalizeOS(raw string) string {
-	s := strings.ToLower(cleanLine(raw, 32))
+	s := strings.ToLower(SanitizePrintableASCII(raw, 32))
 	switch s {
 	case "":
 		return ""
@@ -162,22 +216,32 @@ func NormalizeOS(raw string) string {
 	}
 }
 
-// FriendlyOS turns raw `uname -s` into a user-friendly OS name.
+// FriendlyOS turns raw `uname -s` into an allowlisted user-friendly OS name,
+// or printable ASCII truncated to 32 bytes for unknown OS values.
 func FriendlyOS(raw string) string {
-	s := cleanLine(raw, 32)
+	s := SanitizePrintableASCII(raw, 32)
 	switch strings.ToLower(s) {
-	case "darwin":
+	case "darwin", "macos":
 		return "macOS"
 	case "linux":
 		return "Linux"
+	case "freebsd":
+		return "FreeBSD"
+	case "openbsd":
+		return "OpenBSD"
+	case "netbsd":
+		return "NetBSD"
+	case "windows":
+		return "Windows"
 	default:
 		return s
 	}
 }
 
-// NormalizeArch maps `uname -m` output to a canonical architecture name.
+// NormalizeArch maps `uname -m` output to a canonical architecture name
+// (printable ASCII truncated to 32 bytes for unknown architectures).
 func NormalizeArch(machine string) string {
-	m := strings.ToLower(cleanLine(machine, 32))
+	m := strings.ToLower(SanitizePrintableASCII(machine, 32))
 	switch m {
 	case "":
 		return ""
