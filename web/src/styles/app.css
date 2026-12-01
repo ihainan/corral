@@ -2713,7 +2713,7 @@ html.term-mode .inpage-alerts {
   flex: none; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line);
   background: var(--bg); color: var(--fg-2); font-size: var(--fs-note); line-height: var(--lh-note);
 }
-.admin-invite-status { font-weight: 500; font-size: var(--fs-note); line-height: var(--lh-note); }
+.admin-invite-status { font-weight: 500; font-size: var(--fs-note); line-height: var(--lh-note); white-space: nowrap; flex: none; }
 .admin-invite-status.is-unused { color: var(--ok); }
 .admin-invite-status.is-used { color: var(--fg-2); }
 .admin-invite-status.is-expired { color: var(--fg-3); }
