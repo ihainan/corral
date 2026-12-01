@@ -2554,16 +2554,6 @@ html.term-mode .inpage-alerts {
 .access-tier-badge.is-basic:hover {
   background: color-mix(in oklab, var(--warn) 16%, var(--bg));
 }
-@media (pointer: coarse) {
-  .access-tier-badge { min-height: 28px; padding: 4px 10px; }
-  .access-tier-badge::after {
-    content: ''; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
-    width: max(100%, 44px); height: max(100%, 44px);
-  }
-  .access-tier-copy { min-width: 44px; min-height: 44px; }
-  .access-tier-mute { min-height: 44px; min-width: 44px; display: inline-flex; align-items: center; }
-  .pick-herdr-suggest-acts .link-btn { min-height: 44px; min-width: 44px; display: inline-flex; align-items: center; }
-}
 
 .access-tier-detail { display: flex; flex-direction: column; gap: 12px; }
 .access-tier-lead { margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--fg-2); }
@@ -2613,6 +2603,16 @@ html.term-mode .inpage-alerts {
   display: flex; flex-direction: column; gap: 8px; padding: 0 12px 12px;
 }
 .pick-herdr-suggest-acts { display: flex; justify-content: flex-end; }
+@media (pointer: coarse) {
+  .access-tier-badge { min-height: 28px; padding: 4px 10px; }
+  .access-tier-badge::after {
+    content: ''; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    width: max(100%, 44px); height: max(100%, 44px);
+  }
+  .access-tier-copy { min-width: 44px; min-height: 44px; }
+  .access-tier-mute { min-height: 44px; min-width: 44px; display: inline-flex; align-items: center; }
+  .pick-herdr-suggest-acts .link-btn { min-height: 44px; min-width: 44px; display: inline-flex; align-items: center; }
+}
 
 /* HostEdit unified "Host capabilities" section (capabilities + embedded corrald) */
 .host-caps-sec {

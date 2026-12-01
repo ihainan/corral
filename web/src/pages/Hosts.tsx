@@ -7,7 +7,7 @@ import { Confirm, EmptyState, LoadError, Menu } from '../components/ui'
 import { AppLink } from '../components/AppLink'
 import { AccessTierBadge, type AccessTierContext } from '../components/AccessTierBadge'
 import { DeleteHostAlert } from '../components/CorraldDialogs'
-import { hostExperienceLevel, syncHostInstallHintMuted } from '../terminal/accessHint'
+import { hostExperienceLevel, installHintSyncSeq, syncHostInstallHintMuted } from '../terminal/accessHint'
 import { useConnect } from '../connect'
 import { useFlip } from '../flip'
 import { useSession } from '../app'
@@ -81,13 +81,17 @@ export function HostsPage() {
   }, [runRefreshSessionsOnce])
   const load = useCallback(() => {
     const gen = authGen()
+    const hintSeq = installHintSyncSeq()
     api<Host[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000 })
       .then((h) => {
         if (!alive.current || gen !== authGen()) return
-        for (const item of h) syncHostInstallHintMuted(item.id, !!item.install_hints_muted)
-        setHosts(h)
+        const synced = h.map((item) => ({
+          ...item,
+          install_hints_muted: syncHostInstallHintMuted(item.id, !!item.install_hints_muted, hintSeq),
+        }))
+        setHosts(synced)
         setFailed(false)
-        noteVisibleHosts(h.map((x) => x.id))
+        noteVisibleHosts(synced.map((x) => x.id))
       })
       .catch(() => {
         if (!alive.current || gen !== authGen()) return
@@ -95,6 +99,13 @@ export function HostsPage() {
       })
     void refreshSessions()
   }, [refreshSessions])
+  const markHostMuted = useCallback(
+    (hostId: number) => {
+      setHosts((list) => list?.map((x) => (x.id === hostId ? { ...x, install_hints_muted: true } : x)) ?? null)
+      load()
+    },
+    [load],
+  )
 
   useEffect(() => {
     load()
@@ -374,7 +385,7 @@ export function HostsPage() {
                         <HostMark name={h.name} hue={hues.get(h.id)} />
                         <span className="desk-name-wrap">
                           <span className="desk-ellipsis">{h.name}</span>
-                          <AccessTierBadge ctx={hostTierCtx(h)} onMuted={load} />
+                          <AccessTierBadge ctx={hostTierCtx(h)} onMuted={() => markHostMuted(h.id)} />
                         </span>
                       </span>
                     </td>
@@ -533,7 +544,7 @@ export function HostsPage() {
                         <HostMark name={h.name} hue={hues.get(h.id)} />
                         <span className="host-card-name">{h.name}</span>
                       </button>
-                      <AccessTierBadge ctx={hostTierCtx(h)} onMuted={load} />
+                      <AccessTierBadge ctx={hostTierCtx(h)} onMuted={() => markHostMuted(h.id)} />
                     </div>
                     <button
                       type="button"

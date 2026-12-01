@@ -22,6 +22,7 @@ const {
   dismissPlainHintHost,
   generatedKeyName,
   hostExperienceLevel,
+  installHintSyncSeq,
   isCorraldEffectivelyRunning,
   isPlainHintDismissed,
   isSessionFallbackMeta,
@@ -428,7 +429,7 @@ function memoryStore(initial = {}) {
   // hostMuted=undefined still respects local dismissal before host metadata loads.
   assert.equal(shouldShowInstallSuggestions({ hostId: 10, globalMode: 'ask', hostMuted: undefined }, store), false)
   assert.equal(shouldShowInstallSuggestions({ hostId: 10, globalMode: 'ask', hostMuted: false }, store), true)
-  syncHostInstallHintMuted(10, false, store)
+  syncHostInstallHintMuted(10, false, undefined, store)
   assert.equal(isPlainHintDismissed(10, store), false)
   assert.equal(shouldShowInstallSuggestions({ hostId: 10, globalMode: 'ask', hostMuted: undefined }, store), true)
   clearPlainHintMemory()
@@ -648,16 +649,96 @@ function memoryStore(initial = {}) {
     false,
   )
 
-  // Item 13: >= 44px touch targets on coarse pointer in app.css and terminal.css.
+  // Item 13 + fix2 #3: verify FINAL effective CSS rules under pointer: coarse
+  // in document cascade order (not just regex presence), so a later base rule
+  // overriding min-width back to 32px fails immediately.
+  function effectiveCoarseProps(cssText, targetSelector) {
+    const clean = cssText.replace(/\/\*[\s\S]*?\*\//g, '')
+    const props = {}
+    const normSel = (s) => s.trim().replace(/\s+/g, ' ')
+    const want = normSel(targetSelector)
+
+    function walk(src, active) {
+      let i = 0
+      while (i < src.length) {
+        while (i < src.length && /\s/.test(src[i])) i++
+        if (i >= src.length) break
+        const brace = src.indexOf('{', i)
+        if (brace < 0) break
+        const header = src.slice(i, brace).trim()
+        // Find matching closing brace.
+        let depth = 1
+        let j = brace + 1
+        while (j < src.length && depth > 0) {
+          if (src[j] === '{') depth++
+          else if (src[j] === '}') depth--
+          j++
+        }
+        const body = src.slice(brace + 1, j - 1)
+        i = j
+
+        if (header.startsWith('@media')) {
+          const cond = header.slice(6).trim()
+          const appliesToCoarse =
+            cond === '(pointer: coarse)' ||
+            (cond.includes('pointer: coarse') && !cond.includes('pointer: fine') && !cond.includes('hover: hover'))
+          if (active && appliesToCoarse) walk(body, true)
+        } else if (header.startsWith('@')) {
+          // Skip other at-rules (@keyframes, @supports, etc.).
+        } else if (active) {
+          const selectors = header.split(',').map(normSel)
+          if (selectors.includes(want)) {
+            for (const decl of body.split(';')) {
+              const colon = decl.indexOf(':')
+              if (colon < 0) continue
+              const k = decl.slice(0, colon).trim().toLowerCase()
+              const v = decl.slice(colon + 1).trim()
+              if (k && v) props[k] = v
+            }
+          }
+        }
+      }
+    }
+    walk(clean, true)
+    return props
+  }
+  const parsePx = (v) => {
+    const m = /^(\d+(?:\.\d+)?)px$/.exec(v ?? '')
+    return m ? Number(m[1]) : NaN
+  }
+
+  // Self-test: prove effectiveCoarseProps catches a later overriding rule.
+  assert.equal(
+    effectiveCoarseProps('@media (pointer: coarse) { .x { min-width: 44px; } } .x { min-width: 32px; }', '.x')['min-width'],
+    '32px',
+  )
+
   const appCss = readFileSync(fileURLToPath(new URL('../src/styles/app.css', import.meta.url)), 'utf8')
   const termCss = readFileSync(fileURLToPath(new URL('../src/styles/terminal.css', import.meta.url)), 'utf8')
-  assert.match(appCss, /\.access-tier-badge::after\s*\{[^}]*width:\s*max\(100%,\s*44px\);[^}]*height:\s*max\(100%,\s*44px\);/)
-  assert.match(appCss, /\.access-tier-copy\s*\{\s*min-width:\s*44px;\s*min-height:\s*44px;\s*\}/)
-  assert.match(appCss, /\.access-tier-mute\s*\{[^}]*min-height:\s*44px;\s*min-width:\s*44px;/)
-  assert.match(appCss, /\.pick-herdr-suggest-acts\s+\.link-btn\s*\{[^}]*min-height:\s*44px;\s*min-width:\s*44px;/)
-  assert.match(termCss, /@media\s*\(pointer:\s*coarse\)\s*\{[\s\S]{0,400}\.term-plain-hint-copy\s*\{\s*width:\s*44px;\s*height:\s*44px;\s*min-width:\s*44px;\s*min-height:\s*44px;\s*\}/)
 
-  // Bilingual copy & <= 2 sentence checks for all newly added fix1 i18n keys.
+  const copyProps = effectiveCoarseProps(appCss, '.access-tier-copy')
+  assert.ok(parsePx(copyProps['min-width']) >= 44, `.access-tier-copy coarse min-width=${copyProps['min-width']} (< 44px)`)
+  assert.ok(parsePx(copyProps['min-height']) >= 44, `.access-tier-copy coarse min-height=${copyProps['min-height']} (< 44px)`)
+
+  const muteProps = effectiveCoarseProps(appCss, '.access-tier-mute')
+  assert.ok(parsePx(muteProps['min-width']) >= 44, `.access-tier-mute coarse min-width=${muteProps['min-width']} (< 44px)`)
+  assert.ok(parsePx(muteProps['min-height']) >= 44, `.access-tier-mute coarse min-height=${muteProps['min-height']} (< 44px)`)
+
+  const pickMuteProps = effectiveCoarseProps(appCss, '.pick-herdr-suggest-acts .link-btn')
+  assert.ok(parsePx(pickMuteProps['min-width']) >= 44, `.pick-herdr-suggest-acts .link-btn coarse min-width=${pickMuteProps['min-width']} (< 44px)`)
+  assert.ok(parsePx(pickMuteProps['min-height']) >= 44, `.pick-herdr-suggest-acts .link-btn coarse min-height=${pickMuteProps['min-height']} (< 44px)`)
+
+  const badgeAfterProps = effectiveCoarseProps(appCss, '.access-tier-badge::after')
+  assert.equal(badgeAfterProps.width, 'max(100%, 44px)')
+  assert.equal(badgeAfterProps.height, 'max(100%, 44px)')
+
+  const termCopyProps = effectiveCoarseProps(termCss, '.term-plain-hint-copy')
+  assert.ok(parsePx(termCopyProps['min-width']) >= 44 && parsePx(termCopyProps['min-height']) >= 44, `.term-plain-hint-copy coarse=${JSON.stringify(termCopyProps)}`)
+
+  const termCloseProps = effectiveCoarseProps(termCss, '.term-plain-hint-close')
+  assert.ok(parsePx(termCloseProps['min-width']) >= 44 && parsePx(termCloseProps['min-height']) >= 44, `.term-plain-hint-close coarse=${JSON.stringify(termCloseProps)}`)
+
+  // Bilingual copy & <= 2 sentence checks for all newly added fix1 + fix2 i18n keys.
   const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
   const zhStart = i18nSrc.indexOf('const zh = {')
   const enStart = i18nSrc.indexOf('const en: Record<Key, string> = {')
@@ -676,6 +757,7 @@ function memoryStore(initial = {}) {
     'access.missing.plainSessionMux',
     'access.missing.tmuxOnHerdrHost',
     'access.missing.uncheckedCaps',
+    'access.missing.askUncheckedCaps',
     'access.act.checkHost',
     'access.act.reopenHerdr',
     'access.act.reopenInHerdr',
@@ -685,17 +767,89 @@ function memoryStore(initial = {}) {
     assert.ok(readEntry(zhBlock, key), `missing zh key ${key}`)
     assert.ok(readEntry(enBlock, key), `missing en key ${key}`)
   }
+  assert.equal(
+    readEntry(zhBlock, 'access.missing.askUncheckedCaps'),
+    '这台主机每次连接都要输入密码，Corral 无法自行检查装了什么；改为保存密钥后可以检查。',
+  )
   for (const key of [
     'access.missing.plainSessionHerdr',
     'access.missing.plainSessionMux',
     'access.missing.tmuxOnHerdrHost',
     'access.missing.uncheckedCaps',
+    'access.missing.askUncheckedCaps',
   ]) {
     const zhSentences = readEntry(zhBlock, key).split('。').filter((s) => s.trim().length > 0)
     assert.ok(zhSentences.length <= 2, `zh ${key} has ${zhSentences.length} sentences (max 2)`)
     const enSentences = readEntry(enBlock, key).split('.').filter((s) => s.trim().length > 0)
     assert.ok(enSentences.length <= 2, `en ${key} has ${enSentences.length} sentences (max 2)`)
   }
+}
+
+// 9. fix2 regressions (Item 1 stale sync race, Item 2 auth='ask' no check button):
+{
+  // fix2 #1: a GET that started BEFORE a local dismiss must NOT clear local
+  // dismissal or flip muted back to false when its stale response arrives.
+  clearPlainHintMemory()
+  const store = memoryStore()
+  const staleReqSeq = installHintSyncSeq()
+  dismissPlainHintHost(77, store)
+  assert.equal(isPlainHintDismissed(77, store), true)
+
+  const staleResult = syncHostInstallHintMuted(77, false, staleReqSeq, store)
+  assert.equal(staleResult, true, 'stale GET muted=false must not override newer local dismiss')
+  assert.equal(isPlainHintDismissed(77, store), true, 'stale GET must not clear local dismissal')
+
+  // A subsequent GET started AFTER the local dismiss DOES adopt server muted=false.
+  const freshReqSeq = installHintSyncSeq()
+  const freshResult = syncHostInstallHintMuted(77, false, freshReqSeq, store)
+  assert.equal(freshResult, false, 'fresh GET started after local dismiss should adopt server muted=false')
+  assert.equal(isPlainHintDismissed(77, store), false, 'fresh GET muted=false should clear local dismissal')
+
+  // Reverse race: stale GET muted=true arriving after a local restore must not flip back to true.
+  const staleMutedSeq = installHintSyncSeq()
+  restorePlainHintHost(77, store)
+  assert.equal(syncHostInstallHintMuted(77, true, staleMutedSeq, store), false)
+  clearPlainHintMemory()
+
+  // All four sync entry points pass a request sequence to syncHostInstallHintMuted.
+  for (const rel of ['../src/pages/Hosts.tsx', '../src/pages/HostEdit.tsx', '../src/pages/OpenPicker.tsx', '../src/pages/Terminal.tsx']) {
+    const src = readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
+    assert.match(src, /syncHostInstallHintMuted\([^,]+,\s*[^,]+,\s*(?:hintSeq|syncSeq)\)/, `${rel} must pass sync sequence`)
+  }
+
+  // fix2 #2: auth='ask' hosts never show check_host; they explain why and offer switch_to_key.
+  for (const input of [
+    { level: 'basic', auth: 'ask', tmux: 'unknown', herdr: 'unknown' },
+    { level: 'basic', auth: 'ask', tmux: undefined, herdr: undefined },
+    { level: 'basic', auth: 'ask', tmux: 'unknown', herdr: 'unknown', isPlainSession: true },
+    { level: 'basic', auth: 'ask', tmux: undefined, herdr: undefined, sessionPersistence: 'none', isPlainSession: true },
+  ]) {
+    const items = tierMissingItems(input)
+    assert.ok(!items.some((i) => i.action === 'check_host'), `auth='ask' must not offer check_host: ${JSON.stringify(items)}`)
+    assert.ok(
+      items.some((i) => i.id === 'ask_unchecked_caps' && i.descKey === 'access.missing.askUncheckedCaps' && i.action === 'switch_to_key'),
+      `auth='ask' with unknown caps must offer switch_to_key: ${JSON.stringify(items)}`,
+    )
+  }
+  const askBanner = plainTerminalBannerModel(
+    { host_id: 88, persistence: 'none', no_mux: true },
+    { auth: 'ask', tmux: 'unknown', herdr: 'unknown', globalMode: 'ask', hostMuted: false },
+    store,
+  )
+  assert.equal(askBanner.show, true)
+  assert.deepEqual(askBanner.item, {
+    id: 'ask_unchecked_caps',
+    descKey: 'access.missing.askUncheckedCaps',
+    action: 'switch_to_key',
+  })
+
+  // HostEdit supports ?switchKey=1 and AccessTierBadge hides check_host for auth='ask'.
+  const hostEditSrc = readFileSync(fileURLToPath(new URL('../src/pages/HostEdit.tsx', import.meta.url)), 'utf8')
+  assert.match(hostEditSrc, /params\.get\('switchKey'\)\s*===\s*'1'/)
+  assert.match(hostEditSrc, /onSwitchToKey=\{openSwitchToKey\}/)
+  const badgeSrc = readFileSync(fileURLToPath(new URL('../src/components/AccessTierBadge.tsx', import.meta.url)), 'utf8')
+  assert.match(badgeSrc, /item\.action === 'check_host' && ctx\.auth !== 'ask'/)
+  assert.match(badgeSrc, /item\.action === 'switch_to_key'/)
 }
 
 console.log('access-hint: all tests passed')

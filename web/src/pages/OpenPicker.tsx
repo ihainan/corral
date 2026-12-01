@@ -36,13 +36,14 @@ const same = (a: OpenChoice | null, b: OpenChoice) => !!a && a.kind === b.kind &
 export function OpenPicker(props: {
   host: Host
   found: HostChoices
+  syncSeq?: number
   busy: boolean
   error?: string
   onClearError?: () => void
   onClose: () => void
   onPick: (c: OpenChoice) => void
 }) {
-  const { host, found } = props
+  const { host, found, syncSeq } = props
   const c = found.choose
   const prefs = usePrefs()
   const last = lastChoice(host.id)
@@ -55,8 +56,8 @@ export function OpenPicker(props: {
   const [herdrCopied, setHerdrCopied] = useState(false)
   const [hostHintsMuted, setHostHintsMuted] = useState(!!host.install_hints_muted)
   useEffect(() => {
-    syncHostInstallHintMuted(host.id, !!host.install_hints_muted)
-  }, [host.id, host.install_hints_muted])
+    setHostHintsMuted(syncHostInstallHintMuted(host.id, !!host.install_hints_muted, syncSeq))
+  }, [host.id, host.install_hints_muted, syncSeq])
   const nameErr = localErr || props.error || ''
 
   const tmuxState = c.tmux ? 'installed' : c.unknown ? 'unknown' : 'missing'
@@ -213,6 +214,10 @@ export function OpenPicker(props: {
             onCheckHost={() => {
               props.onClose()
               navigate(`/hosts/${host.id}/edit?check=1`)
+            }}
+            onSwitchToKey={() => {
+              props.onClose()
+              navigate(`/hosts/${host.id}/edit?switchKey=1`)
             }}
             onMuted={() => setHostHintsMuted(true)}
           />

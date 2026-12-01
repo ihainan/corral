@@ -1,5 +1,5 @@
 import { useState, type SyntheticEvent } from 'react'
-import { Check, Copy, Layers, PlugZap, RotateCw, Settings2, Terminal } from 'lucide-react'
+import { Check, Copy, KeyRound, Layers, PlugZap, RotateCw, Settings2, Terminal } from 'lucide-react'
 import { api, type HostCapabilities } from '../api'
 import { relTime, t } from '../i18n'
 import { navigate } from '../router'
@@ -45,6 +45,7 @@ export function AccessTierBadge({
   onToggle,
   onHostEdit,
   onCheckHost,
+  onSwitchToKey,
   onReopen,
   onMuted,
   className,
@@ -55,6 +56,7 @@ export function AccessTierBadge({
   onToggle?: () => void
   onHostEdit?: () => void
   onCheckHost?: () => void
+  onSwitchToKey?: () => void
   onReopen?: (kind: 'herdr' | 'mux') => void
   onMuted?: () => void
   className?: string
@@ -111,6 +113,7 @@ export function AccessTierBadge({
               onActionDone={() => setOpen(false)}
               onHostEdit={onHostEdit}
               onCheckHost={onCheckHost}
+              onSwitchToKey={onSwitchToKey}
               onReopen={onReopen}
               onMuted={onMuted}
             />
@@ -131,6 +134,7 @@ export function AccessTierDetails({
   onActionDone,
   onHostEdit,
   onCheckHost,
+  onSwitchToKey,
   onReopen,
   onMuted,
 }: {
@@ -138,6 +142,7 @@ export function AccessTierDetails({
   onActionDone?: () => void
   onHostEdit?: () => void
   onCheckHost?: () => void
+  onSwitchToKey?: () => void
   onReopen?: (kind: 'herdr' | 'mux') => void
   onMuted?: () => void
 }) {
@@ -177,6 +182,15 @@ export function AccessTierDetails({
       onCheckHost()
     } else if (ctx.hostId) {
       navigate(`/hosts/${ctx.hostId}/edit?check=1`)
+    }
+  }
+
+  const goSwitchToKey = () => {
+    onActionDone?.()
+    if (onSwitchToKey) {
+      onSwitchToKey()
+    } else if (ctx.hostId) {
+      navigate(`/hosts/${ctx.hostId}/edit?switchKey=1`)
     }
   }
 
@@ -243,11 +257,19 @@ export function AccessTierDetails({
                 )}
               </div>
             )}
-            {item.action === 'check_host' && (ctx.hostId || onCheckHost) && (
+            {item.action === 'check_host' && ctx.auth !== 'ask' && (ctx.hostId || onCheckHost) && (
               <div className="access-tier-acts">
                 <button type="button" className="btn" onClick={goCheckHost}>
                   <PlugZap size={15} aria-hidden="true" />
                   {t('access.act.checkHost')}
+                </button>
+              </div>
+            )}
+            {item.action === 'switch_to_key' && (ctx.hostId || onSwitchToKey) && (
+              <div className="access-tier-acts">
+                <button type="button" className="btn" onClick={goSwitchToKey}>
+                  <KeyRound size={15} aria-hidden="true" />
+                  {t('host.switchKeyBtn')}
                 </button>
               </div>
             )}
@@ -332,6 +354,7 @@ export function HostCapabilitiesSection({
   onInstallHintsMutedChange,
   checking,
   onRecheck,
+  onSwitchToKey,
 }: {
   hostId?: number
   hostName: string
@@ -345,6 +368,7 @@ export function HostCapabilitiesSection({
   onInstallHintsMutedChange: (muted: boolean) => void
   checking: boolean
   onRecheck: () => void
+  onSwitchToKey?: () => void
 }) {
   const toast = useToast()
   const prefs = usePrefs()
@@ -376,6 +400,8 @@ export function HostCapabilitiesSection({
       await api('PUT', `/api/hosts/${hostId}/install-hints`, { muted: nextMuted })
     } catch {
       onInstallHintsMutedChange(!nextMuted)
+      if (nextMuted) restorePlainHintHost(hostId)
+      else dismissPlainHintHost(hostId)
       toast(t('error.internal'), true)
     } finally {
       setSavingMute(false)
@@ -388,13 +414,26 @@ export function HostCapabilitiesSection({
         <div className="host-caps-head-text">
           <h3 id="host-caps-title">{t('hostCaps.title')}</h3>
           <span className="host-caps-checked">
-            {caps?.checked_at ? t('hostCaps.checkedAt', { when: relTime(caps.checked_at) }) : t('hostCaps.neverChecked')}
+            {caps?.checked_at
+              ? t('hostCaps.checkedAt', { when: relTime(caps.checked_at) })
+              : auth === 'ask'
+                ? t('access.missing.askUncheckedCaps')
+                : t('hostCaps.neverChecked')}
           </span>
         </div>
-        <button type="button" className="btn host-caps-recheck" onClick={onRecheck} disabled={checking}>
-          <PlugZap size={16} aria-hidden="true" />
-          {checking ? t('hostCaps.checking') : t('hostCaps.checkNow')}
-        </button>
+        {auth === 'ask' ? (
+          onSwitchToKey ? (
+            <button type="button" className="btn host-caps-recheck" onClick={onSwitchToKey} disabled={checking}>
+              <KeyRound size={16} aria-hidden="true" />
+              {t('host.switchKeyBtn')}
+            </button>
+          ) : null
+        ) : (
+          <button type="button" className="btn host-caps-recheck" onClick={onRecheck} disabled={checking}>
+            <PlugZap size={16} aria-hidden="true" />
+            {checking ? t('hostCaps.checking') : t('hostCaps.checkNow')}
+          </button>
+        )}
       </div>
 
       <div className="host-caps-group">

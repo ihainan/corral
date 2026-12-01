@@ -20,9 +20,22 @@ const MAX_DISMISSED_HOSTS = 200
 // In-memory mirror so dismissing the banner keeps working within the current
 // page session even when localStorage is blocked or throws QuotaExceededError.
 const memoryDismissedHosts = new Set<number>()
+// Monotonic sequence tracking local dismiss/restore operations and server GET
+// start epochs so a stale host GET response that started BEFORE a local mute or
+// unmute cannot overwrite the user's newer local action.
+let installHintSeq = 0
+const localInstallHintOps = new Map<number, { seq: number; muted: boolean }>()
 
 export function clearPlainHintMemory() {
   memoryDismissedHosts.clear()
+  localInstallHintOps.clear()
+  installHintSeq = 0
+}
+
+// Capture a monotonic sequence number right before issuing a server fetch whose
+// response will later be reconciled via syncHostInstallHintMuted.
+export function installHintSyncSeq(): number {
+  return ++installHintSeq
 }
 
 const browserStorage: StorageLike = {
@@ -88,6 +101,7 @@ export function isPlainHintDismissed(hostId: number, store: StorageLike = browse
 
 export function dismissPlainHintHost(hostId: number, store: StorageLike = browserStorage): number[] {
   if (!Number.isInteger(hostId) || hostId <= 0) return readDismissedPlainHosts(store)
+  localInstallHintOps.set(hostId, { seq: ++installHintSeq, muted: true })
   rememberInMemory(hostId)
   const cur = readDismissedPlainHosts(store)
   const next = [...cur.filter((id) => id !== hostId), hostId].slice(-MAX_DISMISSED_HOSTS)
@@ -102,8 +116,7 @@ export function dismissPlainHintHost(hostId: number, store: StorageLike = browse
   return next
 }
 
-export function restorePlainHintHost(hostId: number, store: StorageLike = browserStorage): number[] {
-  if (!Number.isInteger(hostId) || hostId <= 0) return readDismissedPlainHosts(store)
+function clearLocalDismissal(hostId: number, store: StorageLike): number[] {
   memoryDismissedHosts.delete(hostId)
   const cur = readDismissedPlainHosts(store)
   const next = cur.filter((id) => id !== hostId)
@@ -116,6 +129,12 @@ export function restorePlainHintHost(hostId: number, store: StorageLike = browse
     window.dispatchEvent(new Event(PLAIN_HINT_EVENT))
   }
   return next
+}
+
+export function restorePlainHintHost(hostId: number, store: StorageLike = browserStorage): number[] {
+  if (!Number.isInteger(hostId) || hostId <= 0) return readDismissedPlainHosts(store)
+  localInstallHintOps.set(hostId, { seq: ++installHintSeq, muted: false })
+  return clearLocalDismissal(hostId, store)
 }
 
 export interface PlainHintSession {
@@ -189,22 +208,36 @@ export function isCorraldEffectivelyRunning(
   return !!status && !status.admin_disabled && status.state === 'running'
 }
 
-// Reconcile server-authoritative install_hints_muted with legacy local storage:
-// when the server reports false (re-enabled on another device), clear any stale
-// local dismissal for this host so suggestions resume across all devices.
+// Reconcile server-authoritative install_hints_muted with local storage and
+// in-flight local mutations:
+// - If a local dismiss/restore happened AFTER this server request started
+//   (requestedAtSeq < localOp.seq), ignore the stale server value and return
+//   the newer local muted state so callers do not flip UI state backwards.
+// - Otherwise accept the server value: when false, clear any stale local
+//   dismissal so suggestions re-enabled on another device resume here too.
 export function syncHostInstallHintMuted(
   hostId: number,
   muted: boolean,
+  requestedAtSeq?: number,
   store: StorageLike = browserStorage,
-): void {
-  if (!Number.isInteger(hostId) || hostId <= 0) return
-  if (!muted && isPlainHintDismissed(hostId, store)) {
-    restorePlainHintHost(hostId, store)
+): boolean {
+  if (!Number.isInteger(hostId) || hostId <= 0) return muted
+  const localOp = localInstallHintOps.get(hostId)
+  if (localOp && requestedAtSeq !== undefined && requestedAtSeq < localOp.seq) {
+    return localOp.muted
   }
+  if (localOp) {
+    localInstallHintOps.delete(hostId)
+  }
+  if (!muted && isPlainHintDismissed(hostId, store)) {
+    clearLocalDismissal(hostId, store)
+  }
+  return muted
 }
 
 export type TierMissingAction =
   | 'edit_auth'
+  | 'switch_to_key'
   | 'reenter_cred'
   | 'install_herdr'
   | 'install_mux'
@@ -216,6 +249,7 @@ export type TierMissingAction =
 export type TierMissingDescKey =
   | 'access.missing.unreadableCred'
   | 'access.missing.askAuth'
+  | 'access.missing.askUncheckedCaps'
   | 'access.missing.noMux'
   | 'access.missing.plainSession'
   | 'access.missing.plainSessionHerdr'
@@ -266,6 +300,8 @@ export function tierMissingItems(ctx: TierMissingInput): TierMissingItem[] {
         items.push({ id: 'plain_session_mux', descKey: 'access.missing.plainSessionMux', action: 'reopen_mux' })
       } else if (ctx.tmux === 'missing' && ctx.herdr === 'missing') {
         items.push({ id: 'no_mux', descKey: 'access.missing.noMux', action: 'install_mux' })
+      } else if (ctx.auth === 'ask') {
+        items.push({ id: 'ask_unchecked_caps', descKey: 'access.missing.askUncheckedCaps', action: 'switch_to_key' })
       } else {
         items.push({ id: 'unchecked_caps', descKey: 'access.missing.uncheckedCaps', action: 'check_host' })
       }
@@ -273,7 +309,11 @@ export function tierMissingItems(ctx: TierMissingInput): TierMissingItem[] {
       if (ctx.tmux === 'missing' && ctx.herdr === 'missing') {
         items.push({ id: 'no_mux', descKey: 'access.missing.noMux', action: 'install_mux' })
       } else if (ctx.tmux !== 'installed' && ctx.herdr !== 'installed') {
-        items.push({ id: 'unchecked_caps', descKey: 'access.missing.uncheckedCaps', action: 'check_host' })
+        if (ctx.auth === 'ask') {
+          items.push({ id: 'ask_unchecked_caps', descKey: 'access.missing.askUncheckedCaps', action: 'switch_to_key' })
+        } else {
+          items.push({ id: 'unchecked_caps', descKey: 'access.missing.uncheckedCaps', action: 'check_host' })
+        }
       }
     }
   }
@@ -371,6 +411,7 @@ export function plainTerminalBannerModel(
         i.id === 'plain_session_herdr' ||
         i.id === 'plain_session_mux' ||
         i.id === 'no_mux' ||
+        i.id === 'ask_unchecked_caps' ||
         i.id === 'unchecked_caps',
     ) ??
     items[0] ??

@@ -109,9 +109,9 @@ func (v *Vault) Seal(plaintext, aad []byte) (Sealed, error) {
 }
 
 func (v *Vault) Open(s Sealed, aad []byte) ([]byte, error) {
-	// Try matching key(s) with current key prioritized first, then older keys.
-	// If KeyID does not match any entry, also fall back to trying current then
-	// older keys in case a caller rotated keys without an exact id match.
+	// Select the key matching s.KeyID first; if that key does not decrypt the
+	// wrapped DEK (or s.KeyID matches no configured key), fall back to trying
+	// the remaining configured keys in order.
 	unwrapAAD := []byte("dek:" + s.KeyID)
 	var dek []byte
 	var err error

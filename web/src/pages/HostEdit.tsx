@@ -6,7 +6,7 @@ import { navigate } from '../router'
 import { CopyButton, Dialog, DialogHead, Field, LoadError, useToast } from '../components/ui'
 import { AppLink } from '../components/AppLink'
 import { checkText, hostFormErrors, type HostCheck } from './pageText'
-import { ASK_AUTH_MISSING_KEYS, generatedKeyName, syncHostInstallHintMuted } from '../terminal/accessHint'
+import { ASK_AUTH_MISSING_KEYS, generatedKeyName, installHintSyncSeq, syncHostInstallHintMuted } from '../terminal/accessHint'
 import { AskHookRow, BellHookRow } from '../terminal/askHook'
 import { HostCapabilitiesSection } from '../components/AccessTierBadge'
 import { ImportDialog } from './Keys'
@@ -65,7 +65,7 @@ export function HostEditPage({ id }: { id?: number }) {
       .catch(() => setHostsFailed(true))
   }, [])
 
-  const fill = useCallback((h: Host) => {
+  const fill = useCallback((h: Host, hintSeq?: number) => {
     setName(h.name)
     setAddress(h.address)
     setPort(String(h.port))
@@ -81,8 +81,8 @@ export function HostEditPage({ id }: { id?: number }) {
     setCredentialUnreadable(!!h.credential_unreadable)
     setCapabilities(h.capabilities ?? null)
     setCorraldRunning(!!h.corrald_running)
-    setInstallHintsMuted(!!h.install_hints_muted)
-    syncHostInstallHintMuted(h.id, !!h.install_hints_muted)
+    const muted = syncHostInstallHintMuted(h.id, !!h.install_hints_muted, hintSeq)
+    setInstallHintsMuted(muted)
     orig.current = { address: h.address, port: String(h.port), username: h.username, auth: h.auth, credentialId: h.auth === 'key' ? h.credential_id : null, jumpId: h.jump_host_id ?? null }
     setLoaded(true)
   }, [])
@@ -97,8 +97,9 @@ export function HostEditPage({ id }: { id?: number }) {
     loadKeys()
     loadHosts()
     if (!editing) return
+    const hintSeq = installHintSyncSeq()
     api<Host>('GET', '/api/hosts/' + id)
-      .then(fill)
+      .then((h) => fill(h, hintSeq))
       .catch((e) => {
         toast(errorText(e), true)
         navigate('/', true)
@@ -109,7 +110,8 @@ export function HostEditPage({ id }: { id?: number }) {
     if (busy) return
     setBusy(true)
     try {
-      fill(await api<Host>('GET', '/api/hosts/' + id))
+      const hintSeq = installHintSyncSeq()
+      fill(await api<Host>('GET', '/api/hosts/' + id), hintSeq)
       setErrors({})
       setStale(false)
     } catch (e) {
@@ -270,19 +272,25 @@ export function HostEditPage({ id }: { id?: number }) {
       showRefusal(err)
     }
   }
-  // Auto-run capability check once when opened via "Check host" (?check=1).
+  // Auto-run capability check (?check=1) or open the switch-to-key dialog (?switchKey=1) once on load.
   const autoChecked = useRef(false)
   const testOnlyRef = useRef(testOnly)
   testOnlyRef.current = testOnly
+  const openSwitchToKeyRef = useRef<() => void>(() => {})
   useEffect(() => {
     if (!editing || !loaded || autoChecked.current) return
     const params = new URLSearchParams(window.location.search)
-    if (params.get('check') !== '1') return
+    const wantCheck = params.get('check') === '1'
+    const wantSwitchKey = params.get('switchKey') === '1'
+    if (!wantCheck && !wantSwitchKey) return
     autoChecked.current = true
     params.delete('check')
+    params.delete('switchKey')
     const qs = params.toString()
     window.history.replaceState(null, '', window.location.pathname + (qs ? '?' + qs : '') + window.location.hash)
-    if (auth !== 'ask' && !credentialUnreadable) {
+    if (wantSwitchKey) {
+      openSwitchToKeyRef.current()
+    } else if (wantCheck && auth !== 'ask' && !credentialUnreadable) {
       void testOnlyRef.current()
     }
   }, [editing, loaded, auth, credentialUnreadable])
@@ -322,6 +330,7 @@ export function HostEditPage({ id }: { id?: number }) {
     setErrors({})
     setSwitchingKey(true)
   }
+  openSwitchToKeyRef.current = openSwitchToKey
 
   const fe = (f: string) => errors[f] || undefined
   const portLong = !!check && !check.c.ok && check.c.field === 'port' && !!fe('port')
@@ -425,6 +434,12 @@ export function HostEditPage({ id }: { id?: number }) {
                 <li key={k}>{t(k)}</li>
               ))}
             </ul>
+            <div className="host-key-guide-acts">
+              <button type="button" id="h-switch-key-btn" className="btn" onClick={openSwitchToKey} disabled={busy || checking || generating}>
+                <Upload size={16} />
+                {t('host.switchKeyBtn')}
+              </button>
+            </div>
           </div>
         )}
         {auth === 'key' && (
@@ -606,6 +621,7 @@ export function HostEditPage({ id }: { id?: number }) {
           onInstallHintsMutedChange={setInstallHintsMuted}
           checking={checking}
           onRecheck={() => void testOnly()}
+          onSwitchToKey={openSwitchToKey}
         />
       )}
       {editing && loaded && <AskHookRow hostId={id} hostName={name} />}

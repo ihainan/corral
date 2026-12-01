@@ -57,7 +57,7 @@ import { Rail, StatusBar, StatusItem, useWorkbench } from '../workbench'
 import { CorraldStatusBarItem } from '../components/CorraldStatusBarItem'
 import { readCachedCorrald, subscribeAdminCorraldPolicy, subscribeHostCorrald } from '../corraldApi'
 import { AccessTierBadge } from '../components/AccessTierBadge'
-import { applySessionFallbackMeta, createSessionInfoGuard, dismissPlainHintHost, HERDR_INSTALL_CMD, isCorraldEffectivelyRunning, isSessionFallbackMeta, PLAIN_HINT_EVENT, plainTerminalBannerModel, sessionExperienceLevel, syncHostInstallHintMuted, tmuxInstallCommand, type SessionInfoGuard } from '../terminal/accessHint'
+import { applySessionFallbackMeta, createSessionInfoGuard, dismissPlainHintHost, HERDR_INSTALL_CMD, installHintSyncSeq, isCorraldEffectivelyRunning, isSessionFallbackMeta, PLAIN_HINT_EVENT, plainTerminalBannerModel, sessionExperienceLevel, syncHostInstallHintMuted, tmuxInstallCommand, type SessionInfoGuard } from '../terminal/accessHint'
 import { geminiPath, shellPath } from '../terminal/paths'
 import { agentWho, BellFilter, ChimeCounter, chime, oscNotice } from '../terminal/chime'
 import { keyboardIsUp } from '../keyboard'
@@ -2819,11 +2819,12 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
 
     const fetchHostMeta = () => {
       const reqSeq = pubSeq
+      const hintSeq = installHintSyncSeq()
       api<Host>('GET', '/api/hosts/' + hostId)
         .then((h) => {
           if (!alive) return
-          syncHostInstallHintMuted(h.id, !!h.install_hints_muted)
-          setHostMeta(h)
+          const muted = syncHostInstallHintMuted(h.id, !!h.install_hints_muted, hintSeq)
+          setHostMeta({ ...h, install_hints_muted: muted })
           if (reqSeq === pubSeq) setLiveCorrald(null)
         })
         .catch(() => {})
@@ -3054,6 +3055,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
               installHintsMuted: hostMeta?.install_hints_muted,
             }}
             onCheckHost={() => navigate(`/hosts/${info.host_id}/edit?check=1`)}
+            onSwitchToKey={() => navigate(`/hosts/${info.host_id}/edit?switchKey=1`)}
             onReopen={(kind) => void reopenSession(kind)}
             onMuted={() => setHostMeta((h) => (h ? { ...h, install_hints_muted: true } : h))}
           />
@@ -3117,13 +3119,22 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
                   <span>{t('access.act.reopenMux')}</span>
                 </button>
               )}
-              {plainBanner.item.action === 'check_host' && (
+              {plainBanner.item.action === 'check_host' && hostMeta?.auth !== 'ask' && (
                 <button
                   type="button"
                   className="term-plain-hint-toggle"
                   onClick={() => navigate(`/hosts/${info.host_id}/edit?check=1`)}
                 >
                   <span>{t('access.act.checkHost')}</span>
+                </button>
+              )}
+              {plainBanner.item.action === 'switch_to_key' && (
+                <button
+                  type="button"
+                  className="term-plain-hint-toggle"
+                  onClick={() => navigate(`/hosts/${info.host_id}/edit?switchKey=1`)}
+                >
+                  <span>{t('host.switchKeyBtn')}</span>
                 </button>
               )}
               {(plainBanner.item.action === 'reenter_cred' || plainBanner.item.action === 'edit_auth') && (
