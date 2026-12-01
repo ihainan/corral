@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ihainan/corral/internal/convo"
+	"github.com/ihainan/corral/internal/corrald/gw"
 	"github.com/ihainan/corral/internal/sshx"
 )
 
@@ -300,6 +301,7 @@ func withFastDevinTimers(t *testing.T) {
 func TestDevinListPickerFlowFallback(t *testing.T) {
 	withFastDevinTimers(t)
 	idleScr := readDevinSampleScreen(t, "11-after-esc-picker.ansi")
+	typedScr := readDevinSampleScreen(t, "09-slash-model-typed.ansi")
 	pickerScr := readDevinSampleScreen(t, "10-model-picker.ansi")
 
 	curScr := idleScr
@@ -308,17 +310,21 @@ func TestDevinListPickerFlowFallback(t *testing.T) {
 		look: func() (string, string, error) {
 			return curScr, lookDigest([]byte(curScr)), nil
 		},
-		openPicker: func(boxDigest string) error {
-			ops = append(ops, "open")
-			curScr = pickerScr
+		pasteModel: func(boxDigest string) error {
+			ops = append(ops, "paste:/model")
+			curScr = typedScr
 			return nil
 		},
 		pressKeys: func(keys []string, screenDigest string) error {
 			if screenDigest != lookDigest([]byte(curScr)) {
 				return &sshx.ExitError{Status: 10}
 			}
-			ops = append(ops, strings.Join(keys, ","))
-			if len(keys) == 1 && keys[0] == "esc" {
+			k := strings.Join(keys, ",")
+			ops = append(ops, k)
+			switch k {
+			case "enter":
+				curScr = pickerScr
+			case "esc":
 				curScr = idleScr
 			}
 			return nil
@@ -332,14 +338,15 @@ func TestDevinListPickerFlowFallback(t *testing.T) {
 	if len(groups) != 8 || groups[2].Name != "SWE-2" || groups[4].Name != "Gemini 4 Argon" {
 		t.Fatalf("unexpected groups: %+v", groups)
 	}
-	if !reflect.DeepEqual(ops, []string{"open", "esc"}) {
-		t.Errorf("ops = %v, want [open esc]", ops)
+	if !reflect.DeepEqual(ops, []string{"paste:/model", "enter", "esc"}) {
+		t.Errorf("ops = %v, want [paste:/model enter esc]", ops)
 	}
 }
 
 func TestDevinModelFlowSuccessFilterEffortAndConfirm(t *testing.T) {
 	withFastDevinTimers(t)
 	idleScr := readDevinSampleScreen(t, "11-after-esc-picker.ansi")
+	typedScr := readDevinSampleScreen(t, "09-slash-model-typed.ansi")
 	pickerWide := readDevinSampleScreen(t, "10-model-picker.ansi")
 	rule := strings.Repeat("─", 80)
 	filteredMedium := strings.Join([]string{
@@ -366,13 +373,13 @@ func TestDevinModelFlowSuccessFilterEffortAndConfirm(t *testing.T) {
 		look: func() (string, string, error) {
 			return curScr, lookDigest([]byte(curScr)), nil
 		},
-		openPicker: func(boxDigest string) error {
+		pasteModel: func(boxDigest string) error {
 			wantBox, ok := convo.DevinBoxDigest([]byte(panelSGR.ReplaceAllString(idleScr, "")))
 			if !ok || boxDigest != wantBox {
 				t.Fatalf("boxDigest mismatch: got %q want %q", boxDigest, wantBox)
 			}
-			ops = append(ops, "open:/model")
-			curScr = pickerWide
+			ops = append(ops, "paste:/model")
+			curScr = typedScr
 			return nil
 		},
 		typeFilter: func(query, screenDigest string) error {
@@ -390,6 +397,8 @@ func TestDevinModelFlowSuccessFilterEffortAndConfirm(t *testing.T) {
 			k := strings.Join(keys, ",")
 			ops = append(ops, "keys:"+k)
 			switch k {
+			case "enter":
+				curScr = pickerWide
 			case "right":
 				curScr = filteredHigh
 			case "alt+enter":
@@ -417,7 +426,7 @@ func TestDevinModelFlowSuccessFilterEffortAndConfirm(t *testing.T) {
 	if got != "gemini-4-argon-high" {
 		t.Errorf("got model = %q, want gemini-4-argon-high", got)
 	}
-	wantOps := []string{"open:/model", "filter:Gemini 4 Argon", "keys:right", "keys:alt+enter"}
+	wantOps := []string{"paste:/model", "keys:enter", "filter:Gemini 4 Argon", "keys:right", "keys:alt+enter"}
 	if !reflect.DeepEqual(ops, wantOps) {
 		t.Errorf("ops = %v, want %v", ops, wantOps)
 	}
@@ -426,6 +435,7 @@ func TestDevinModelFlowSuccessFilterEffortAndConfirm(t *testing.T) {
 func TestDevinModelFlowEffortOnlyOnCurrentAndNarrowPicker(t *testing.T) {
 	withFastDevinTimers(t)
 	idleScr := readDevinSampleScreen(t, "11-after-esc-picker.ansi")
+	typedScr := readDevinSampleScreen(t, "09-slash-model-typed.ansi")
 	narrowPicker := readDevinSampleScreen(t, "10b-model-picker-narrow.ansi")
 	// SWE-2 is ALREADY selected at High in 10b-model-picker-narrow.ansi!
 	narrowMedium := strings.Replace(narrowPicker, "High", "Medium", 1)
@@ -437,9 +447,9 @@ func TestDevinModelFlowEffortOnlyOnCurrentAndNarrowPicker(t *testing.T) {
 		look: func() (string, string, error) {
 			return curScr, lookDigest([]byte(curScr)), nil
 		},
-		openPicker: func(boxDigest string) error {
-			ops = append(ops, "open")
-			curScr = narrowPicker
+		pasteModel: func(boxDigest string) error {
+			ops = append(ops, "paste:/model")
+			curScr = typedScr
 			return nil
 		},
 		typeFilter: func(query, screenDigest string) error {
@@ -453,6 +463,8 @@ func TestDevinModelFlowEffortOnlyOnCurrentAndNarrowPicker(t *testing.T) {
 			k := strings.Join(keys, ",")
 			ops = append(ops, k)
 			switch k {
+			case "enter":
+				curScr = narrowPicker
 			case "left":
 				curScr = narrowMedium
 			case "alt+enter":
@@ -481,7 +493,7 @@ func TestDevinModelFlowEffortOnlyOnCurrentAndNarrowPicker(t *testing.T) {
 		t.Errorf("got = %q, want swe-2-medium", got)
 	}
 	// Since SWE-2 was already on the cursor, no search filter was needed.
-	wantOps := []string{"open", "left", "alt+enter"}
+	wantOps := []string{"paste:/model", "enter", "left", "alt+enter"}
 	if !reflect.DeepEqual(ops, wantOps) {
 		t.Errorf("ops = %v, want %v", ops, wantOps)
 	}
@@ -490,6 +502,7 @@ func TestDevinModelFlowEffortOnlyOnCurrentAndNarrowPicker(t *testing.T) {
 func TestDevinModelFlowMultiMatchMovesCursor(t *testing.T) {
 	withFastDevinTimers(t)
 	idleScr := readDevinSampleScreen(t, "11-after-esc-picker.ansi")
+	typedScr := readDevinSampleScreen(t, "09-slash-model-typed.ansi")
 	pickerWide := readDevinSampleScreen(t, "10-model-picker.ansi")
 	rule := strings.Repeat("─", 60)
 	filtered0 := strings.Join([]string{
@@ -518,9 +531,9 @@ func TestDevinModelFlowMultiMatchMovesCursor(t *testing.T) {
 		look: func() (string, string, error) {
 			return curScr, lookDigest([]byte(curScr)), nil
 		},
-		openPicker: func(boxDigest string) error {
-			ops = append(ops, "open")
-			curScr = pickerWide
+		pasteModel: func(boxDigest string) error {
+			ops = append(ops, "paste:/model")
+			curScr = typedScr
 			return nil
 		},
 		typeFilter: func(query, screenDigest string) error {
@@ -535,6 +548,8 @@ func TestDevinModelFlowMultiMatchMovesCursor(t *testing.T) {
 			k := strings.Join(keys, ",")
 			ops = append(ops, k)
 			switch k {
+			case "enter":
+				curScr = pickerWide
 			case "down":
 				curScr = filtered1
 			case "alt+enter":
@@ -557,7 +572,7 @@ func TestDevinModelFlowMultiMatchMovesCursor(t *testing.T) {
 	if err != nil || got != "swe-2-1-medium" {
 		t.Fatalf("got=(%q, %v), want swe-2-1-medium", got, err)
 	}
-	wantOps := []string{"open", "filter:SWE-2.1", "down", "alt+enter"}
+	wantOps := []string{"paste:/model", "enter", "filter:SWE-2.1", "down", "alt+enter"}
 	if !reflect.DeepEqual(ops, wantOps) {
 		t.Errorf("ops = %v, want %v", ops, wantOps)
 	}
@@ -566,6 +581,7 @@ func TestDevinModelFlowMultiMatchMovesCursor(t *testing.T) {
 func TestDevinModelFlowTimeout(t *testing.T) {
 	withFastDevinTimers(t)
 	idleScr := readDevinSampleScreen(t, "11-after-esc-picker.ansi")
+	typedScr := readDevinSampleScreen(t, "09-slash-model-typed.ansi")
 	pickerWide := readDevinSampleScreen(t, "10-model-picker.ansi")
 	pickerMed := strings.Replace(pickerWide, "High", "Medium", 1)
 
@@ -574,12 +590,14 @@ func TestDevinModelFlowTimeout(t *testing.T) {
 		look: func() (string, string, error) {
 			return curScr, lookDigest([]byte(curScr)), nil
 		},
-		openPicker: func(boxDigest string) error {
-			curScr = pickerWide
+		pasteModel: func(boxDigest string) error {
+			curScr = typedScr
 			return nil
 		},
 		pressKeys: func(keys []string, screenDigest string) error {
-			if keys[0] == "left" {
+			if keys[0] == "enter" {
+				curScr = pickerWide
+			} else if keys[0] == "left" {
 				curScr = pickerMed
 			} else if keys[0] == "alt+enter" {
 				curScr = idleScr
@@ -608,6 +626,7 @@ func TestDevinModelFlowTimeout(t *testing.T) {
 func TestDevinModelFlowMidwayScreenChangeExitsWithEsc(t *testing.T) {
 	withFastDevinTimers(t)
 	idleScr := readDevinSampleScreen(t, "11-after-esc-picker.ansi")
+	typedScr := readDevinSampleScreen(t, "09-slash-model-typed.ansi")
 	pickerWide := readDevinSampleScreen(t, "10-model-picker.ansi")
 	rule := strings.Repeat("─", 80)
 	// After filtering, cursor unexpectedly lands on a different model and does not move.
@@ -627,9 +646,9 @@ func TestDevinModelFlowMidwayScreenChangeExitsWithEsc(t *testing.T) {
 		look: func() (string, string, error) {
 			return curScr, lookDigest([]byte(curScr)), nil
 		},
-		openPicker: func(boxDigest string) error {
-			ops = append(ops, "open")
-			curScr = pickerWide
+		pasteModel: func(boxDigest string) error {
+			ops = append(ops, "paste:/model")
+			curScr = typedScr
 			return nil
 		},
 		typeFilter: func(query, screenDigest string) error {
@@ -643,7 +662,10 @@ func TestDevinModelFlowMidwayScreenChangeExitsWithEsc(t *testing.T) {
 			}
 			k := strings.Join(keys, ",")
 			ops = append(ops, k)
-			if k == "esc" {
+			switch k {
+			case "enter":
+				curScr = pickerWide
+			case "esc":
 				curScr = idleScr
 			}
 			// Simulate "down" failing to move the cursor (screen stays wrongCursor).
@@ -696,7 +718,7 @@ func TestDevinModelFlowRefusesUnsafeStartScreens(t *testing.T) {
 				look: func() (string, string, error) {
 					return scr, lookDigest([]byte(scr)), nil
 				},
-				openPicker: func(boxDigest string) error {
+				pasteModel: func(boxDigest string) error {
 					pressed = true
 					return nil
 				},
@@ -722,13 +744,578 @@ func TestDevinModelFlowRefusesUnsafeStartScreens(t *testing.T) {
 	}
 }
 
+func TestDevinModelFlowPasteThenEnterVerification(t *testing.T) {
+	withFastDevinTimers(t)
+	idleScr := readDevinSampleScreen(t, "11-after-esc-picker.ansi")
+	typedScr := readDevinSampleScreen(t, "09-slash-model-typed.ansi")
+	if !devinHasExactSlashModel(typedScr) {
+		t.Fatalf("expected 09-slash-model-typed.ansi to satisfy devinHasExactSlashModel")
+	}
+
+	target := devinSwitchTarget{
+		GroupName:   "Gemini 4 Argon",
+		BaseSlug:    "gemini-4-argon",
+		Effort:      "high",
+		AllowedEffs: []string{"low", "medium", "high"},
+		WantSlugs:   []string{"gemini-4-argon-high"},
+	}
+
+	t.Run("draft_modified_after_paste_blocks_enter", func(t *testing.T) {
+		mutatedScr := strings.Replace(typedScr, "/model", "/model rm -rf", 1)
+		if devinHasExactSlashModel(mutatedScr) {
+			t.Fatalf("mutated draft must not satisfy devinHasExactSlashModel")
+		}
+		curScr := idleScr
+		var pressed []string
+		io := devinIO{
+			look: func() (string, string, error) { return curScr, lookDigest([]byte(curScr)), nil },
+			pasteModel: func(boxDigest string) error {
+				curScr = mutatedScr
+				return nil
+			},
+			pressKeys: func(keys []string, screenDigest string) error {
+				pressed = append(pressed, strings.Join(keys, ","))
+				return nil
+			},
+			readSessionModel: func() (string, error) { return "swe-2-high", nil },
+		}
+		_, err := devinModelFlow(io, io, target)
+		if !errors.Is(err, errDevinCheckTerminal) {
+			t.Fatalf("err = %v, want errDevinCheckTerminal", err)
+		}
+		if len(pressed) != 0 {
+			t.Fatalf("must not press enter or esc when draft was mutated: pressed=%v", pressed)
+		}
+	})
+
+	t.Run("identity_lost_before_enter_blocks_enter_and_reports_check_terminal", func(t *testing.T) {
+		curScr := idleScr
+		var attempted []string
+		io := devinIO{
+			look: func() (string, string, error) { return curScr, lookDigest([]byte(curScr)), nil },
+			pasteModel: func(boxDigest string) error {
+				curScr = typedScr
+				return nil
+			},
+			pressKeys: func(keys []string, screenDigest string) error {
+				attempted = append(attempted, strings.Join(keys, ","))
+				// Process PID/start/session identity vanished before Enter (and stays gone on Esc).
+				return &sshx.ExitError{Status: 3}
+			},
+			readSessionModel: func() (string, error) { return "swe-2-high", nil },
+		}
+		_, err := devinModelFlow(io, io, target)
+		if !errors.Is(err, errDevinCheckTerminal) {
+			t.Fatalf("err = %v, want errDevinCheckTerminal", err)
+		}
+		// Enter was rejected by identity check (exit 3), cleanup attempted gated Esc (also exit 3),
+		// and NEVER proceeded to filter/arrows/alt+enter.
+		if !reflect.DeepEqual(attempted, []string{"enter", "esc"}) {
+			t.Fatalf("attempted = %v, want [enter esc]", attempted)
+		}
+	})
+}
+
+func TestDevinModelFlowSingleStepArrows(t *testing.T) {
+	withFastDevinTimers(t)
+	idleScr := readDevinSampleScreen(t, "11-after-esc-picker.ansi")
+	typedScr := readDevinSampleScreen(t, "09-slash-model-typed.ansi")
+	pickerWide := readDevinSampleScreen(t, "10-model-picker.ansi")
+	workingScr := readDevinSampleScreen(t, "03-working.ansi")
+
+	rule := strings.Repeat("─", 64)
+	makeMulti := func(sel int) string {
+		names := []string{"Model A", "Model B", "Model C", "Target Model"}
+		lines := []string{rule, "/ Target Model", rule}
+		for i, n := range names {
+			if i == sel {
+				lines = append(lines, "❭ "+n+"           ← ◼◼◼    → High")
+			} else {
+				lines = append(lines, "  "+n+"             ◼◼◼      High")
+			}
+		}
+		lines = append(lines, "", "↑↓ select · ↵ confirm · alt+↵ this session only · esc cancel")
+		return strings.Join(lines, "\n") + "\n"
+	}
+
+	target := devinSwitchTarget{
+		GroupName:   "Target Model",
+		BaseSlug:    "target-model",
+		Effort:      "high",
+		AllowedEffs: []string{"low", "medium", "high"},
+		WantSlugs:   []string{"target-model-high"},
+	}
+
+	t.Run("multi_row_moves_one_key_per_call", func(t *testing.T) {
+		curScr := idleScr
+		sel := 0
+		dbModel := "swe-2-high"
+		var calls [][]string
+		io := devinIO{
+			look: func() (string, string, error) { return curScr, lookDigest([]byte(curScr)), nil },
+			pasteModel: func(boxDigest string) error {
+				curScr = typedScr
+				return nil
+			},
+			typeFilter: func(query, screenDigest string) error {
+				sel = 0
+				curScr = makeMulti(sel)
+				return nil
+			},
+			pressKeys: func(keys []string, screenDigest string) error {
+				if screenDigest != lookDigest([]byte(curScr)) {
+					return &sshx.ExitError{Status: 10}
+				}
+				if len(keys) != 1 {
+					t.Fatalf("pressKeys must send single key per call, got %v", keys)
+				}
+				calls = append(calls, append([]string(nil), keys...))
+				switch keys[0] {
+				case "enter":
+					curScr = pickerWide
+				case "down":
+					sel++
+					curScr = makeMulti(sel)
+				case "alt+enter":
+					curScr = idleScr
+					dbModel = "target-model-high"
+				}
+				return nil
+			},
+			readSessionModel: func() (string, error) { return dbModel, nil },
+		}
+		got, err := devinModelFlow(io, io, target)
+		if err != nil || got != "target-model-high" {
+			t.Fatalf("got=(%q, %v), want target-model-high", got, err)
+		}
+		want := [][]string{{"enter"}, {"down"}, {"down"}, {"down"}, {"alt+enter"}}
+		if !reflect.DeepEqual(calls, want) {
+			t.Fatalf("calls = %v, want %v", calls, want)
+		}
+	})
+
+	t.Run("picker_closes_mid_move_stops_without_extra_keys", func(t *testing.T) {
+		curScr := idleScr
+		var downCount int
+		var keysSent []string
+		io := devinIO{
+			look: func() (string, string, error) { return curScr, lookDigest([]byte(curScr)), nil },
+			pasteModel: func(boxDigest string) error {
+				curScr = typedScr
+				return nil
+			},
+			typeFilter: func(query, screenDigest string) error {
+				curScr = makeMulti(0)
+				return nil
+			},
+			pressKeys: func(keys []string, screenDigest string) error {
+				if screenDigest != lookDigest([]byte(curScr)) {
+					return &sshx.ExitError{Status: 10}
+				}
+				keysSent = append(keysSent, strings.Join(keys, ","))
+				switch keys[0] {
+				case "enter":
+					curScr = pickerWide
+				case "down":
+					downCount++
+					// Picker closes unexpectedly after 1st down (e.g. agent started working).
+					curScr = workingScr
+				}
+				return nil
+			},
+			readSessionModel: func() (string, error) { return "swe-2-high", nil },
+		}
+		_, err := devinModelFlow(io, io, target)
+		if !errors.Is(err, errDevinCheckTerminal) {
+			t.Fatalf("err = %v, want errDevinCheckTerminal", err)
+		}
+		if downCount != 1 {
+			t.Fatalf("downCount = %d, want 1 (must stop immediately when picker closes); keys=%v", downCount, keysSent)
+		}
+		if !reflect.DeepEqual(keysSent, []string{"enter", "down"}) {
+			t.Fatalf("keysSent = %v, want [enter down]", keysSent)
+		}
+	})
+
+	t.Run("identity_vanishes_mid_move_stops_without_extra_keys", func(t *testing.T) {
+		curScr := idleScr
+		sel := 0
+		var downAttempts int
+		var keysSent []string
+		io := devinIO{
+			look: func() (string, string, error) { return curScr, lookDigest([]byte(curScr)), nil },
+			pasteModel: func(boxDigest string) error {
+				curScr = typedScr
+				return nil
+			},
+			typeFilter: func(query, screenDigest string) error {
+				sel = 0
+				curScr = makeMulti(sel)
+				return nil
+			},
+			pressKeys: func(keys []string, screenDigest string) error {
+				keysSent = append(keysSent, strings.Join(keys, ","))
+				switch keys[0] {
+				case "enter":
+					curScr = pickerWide
+					return nil
+				case "down":
+					downAttempts++
+					if downAttempts == 1 {
+						sel++
+						curScr = makeMulti(sel)
+						return nil
+					}
+					// Identity disappears on 2nd down.
+					return &sshx.ExitError{Status: 3}
+				case "esc":
+					// Identity still gone during cleanup.
+					return &sshx.ExitError{Status: 3}
+				}
+				return nil
+			},
+			readSessionModel: func() (string, error) { return "swe-2-high", nil },
+		}
+		_, err := devinModelFlow(io, io, target)
+		if !errors.Is(err, errDevinCheckTerminal) {
+			t.Fatalf("err = %v, want errDevinCheckTerminal", err)
+		}
+		if downAttempts != 2 {
+			t.Fatalf("downAttempts = %d, want 2 (must stop after 2nd down fails identity); keys=%v", downAttempts, keysSent)
+		}
+		if !reflect.DeepEqual(keysSent, []string{"enter", "down", "down", "esc"}) {
+			t.Fatalf("keysSent = %v, want [enter down down esc]", keysSent)
+		}
+	})
+}
+
+func TestDevinModelFlowAltEnterUncertainError(t *testing.T) {
+	withFastDevinTimers(t)
+	idleScr := readDevinSampleScreen(t, "11-after-esc-picker.ansi")
+	typedScr := readDevinSampleScreen(t, "09-slash-model-typed.ansi")
+	pickerWide := readDevinSampleScreen(t, "10-model-picker.ansi")
+	pickerMed := strings.Replace(pickerWide, "High", "Medium", 1)
+
+	target := devinSwitchTarget{
+		GroupName:   "SWE-2",
+		BaseSlug:    "swe-2",
+		Effort:      "medium",
+		AllowedEffs: []string{"medium", "high", "max"},
+		WantSlugs:   []string{"swe-2-medium"},
+	}
+
+	t.Run("picker_still_open_runs_cleanup_without_resending", func(t *testing.T) {
+		curScr := idleScr
+		altEnterCalls := 0
+		var keysSent []string
+		io := devinIO{
+			look: func() (string, string, error) { return curScr, lookDigest([]byte(curScr)), nil },
+			pasteModel: func(boxDigest string) error {
+				curScr = typedScr
+				return nil
+			},
+			pressKeys: func(keys []string, screenDigest string) error {
+				if screenDigest != lookDigest([]byte(curScr)) {
+					return &sshx.ExitError{Status: 10}
+				}
+				keysSent = append(keysSent, strings.Join(keys, ","))
+				switch keys[0] {
+				case "enter":
+					curScr = pickerWide
+				case "left":
+					curScr = pickerMed
+				case "alt+enter":
+					altEnterCalls++
+					// Uncertain error while picker stays open on screen.
+					return gw.ErrUnknownResult
+				case "esc":
+					curScr = idleScr
+				}
+				return nil
+			},
+			readSessionModel: func() (string, error) { return "swe-2-high", nil },
+		}
+		_, err := devinModelFlow(io, io, target)
+		if !errors.Is(err, gw.ErrUnknownResult) {
+			t.Fatalf("err = %v, want gw.ErrUnknownResult", err)
+		}
+		if altEnterCalls != 1 {
+			t.Fatalf("altEnterCalls = %d, want 1 (must NEVER resend)", altEnterCalls)
+		}
+		if !reflect.DeepEqual(keysSent, []string{"enter", "left", "alt+enter", "esc"}) {
+			t.Fatalf("keysSent = %v, want [enter left alt+enter esc]", keysSent)
+		}
+		if devinIdleInput(curScr) != nil {
+			t.Fatalf("expected picker cleaned up back to idle")
+		}
+	})
+
+	t.Run("picker_closed_and_db_updated_succeeds_without_resending", func(t *testing.T) {
+		curScr := idleScr
+		dbModel := "swe-2-high"
+		altEnterCalls := 0
+		io := devinIO{
+			look: func() (string, string, error) { return curScr, lookDigest([]byte(curScr)), nil },
+			pasteModel: func(boxDigest string) error {
+				curScr = typedScr
+				return nil
+			},
+			pressKeys: func(keys []string, screenDigest string) error {
+				switch keys[0] {
+				case "enter":
+					curScr = pickerWide
+				case "left":
+					curScr = pickerMed
+				case "alt+enter":
+					altEnterCalls++
+					// Key actually took effect before transport dropped!
+					curScr = idleScr
+					dbModel = "swe-2-medium"
+					return gw.ErrUnknownResult
+				}
+				return nil
+			},
+			readSessionModel: func() (string, error) { return dbModel, nil },
+		}
+		got, err := devinModelFlow(io, io, target)
+		if err != nil || got != "swe-2-medium" {
+			t.Fatalf("got=(%q, %v), want (swe-2-medium, nil)", got, err)
+		}
+		if altEnterCalls != 1 {
+			t.Fatalf("altEnterCalls = %d, want 1 (must NEVER resend)", altEnterCalls)
+		}
+	})
+
+	t.Run("picker_closed_and_db_unchanged_reports_uncertain", func(t *testing.T) {
+		curScr := idleScr
+		altEnterCalls := 0
+		io := devinIO{
+			look: func() (string, string, error) { return curScr, lookDigest([]byte(curScr)), nil },
+			pasteModel: func(boxDigest string) error {
+				curScr = typedScr
+				return nil
+			},
+			pressKeys: func(keys []string, screenDigest string) error {
+				switch keys[0] {
+				case "enter":
+					curScr = pickerWide
+				case "left":
+					curScr = pickerMed
+				case "alt+enter":
+					altEnterCalls++
+					curScr = idleScr
+					return &sshx.ExitError{Status: 6}
+				}
+				return nil
+			},
+			readSessionModel: func() (string, error) { return "swe-2-high", nil },
+		}
+		_, err := devinModelFlow(io, io, target)
+		if !errors.Is(err, errDevinConfirmUncertain) {
+			t.Fatalf("err = %v, want errDevinConfirmUncertain", err)
+		}
+		if altEnterCalls != 1 {
+			t.Fatalf("altEnterCalls = %d, want 1 (must NEVER resend)", altEnterCalls)
+		}
+	})
+}
+
+func TestDevinModelFlowCleanupOnPostSendFailures(t *testing.T) {
+	withFastDevinTimers(t)
+	idleScr := readDevinSampleScreen(t, "11-after-esc-picker.ansi")
+	typedScr := readDevinSampleScreen(t, "09-slash-model-typed.ansi")
+	pickerWide := readDevinSampleScreen(t, "10-model-picker.ansi")
+
+	target := devinSwitchTarget{
+		GroupName:   "Gemini 4 Argon",
+		BaseSlug:    "gemini-4-argon",
+		Effort:      "high",
+		AllowedEffs: []string{"low", "medium", "high"},
+		WantSlugs:   []string{"gemini-4-argon-high"},
+	}
+
+	t.Run("exit5_on_paste_cleans_leftover_slash_model", func(t *testing.T) {
+		curScr := idleScr
+		var keysSent []string
+		io := devinIO{
+			look: func() (string, string, error) { return curScr, lookDigest([]byte(curScr)), nil },
+			pasteModel: func(boxDigest string) error {
+				// Text reached the terminal (09-slash-model-typed.ansi), then exit 5 occurred.
+				curScr = typedScr
+				return &sshx.ExitError{Status: 5}
+			},
+			pressKeys: func(keys []string, screenDigest string) error {
+				if screenDigest != lookDigest([]byte(curScr)) {
+					return &sshx.ExitError{Status: 10}
+				}
+				keysSent = append(keysSent, strings.Join(keys, ","))
+				if keys[0] == "esc" {
+					curScr = idleScr
+				}
+				return nil
+			},
+			readSessionModel: func() (string, error) { return "swe-2-high", nil },
+		}
+		_, err := devinModelFlow(io, io, target)
+		var ee *sshx.ExitError
+		if !errors.As(err, &ee) || ee.Status != 5 {
+			t.Fatalf("err = %v, want exit 5 after successful cleanup", err)
+		}
+		if !reflect.DeepEqual(keysSent, []string{"esc"}) {
+			t.Fatalf("keysSent = %v, want [esc]", keysSent)
+		}
+		if devinIdleInput(curScr) != nil {
+			t.Fatalf("expected terminal cleaned back to idle")
+		}
+	})
+
+	t.Run("enter_fails_leaves_slash_model_and_cleans_up", func(t *testing.T) {
+		curScr := idleScr
+		var keysSent []string
+		io := devinIO{
+			look: func() (string, string, error) { return curScr, lookDigest([]byte(curScr)), nil },
+			pasteModel: func(boxDigest string) error {
+				curScr = typedScr
+				return nil
+			},
+			pressKeys: func(keys []string, screenDigest string) error {
+				if screenDigest != lookDigest([]byte(curScr)) {
+					return &sshx.ExitError{Status: 10}
+				}
+				keysSent = append(keysSent, strings.Join(keys, ","))
+				switch keys[0] {
+				case "enter":
+					return &sshx.ExitError{Status: 6}
+				case "esc":
+					curScr = idleScr
+					return nil
+				}
+				return nil
+			},
+			readSessionModel: func() (string, error) { return "swe-2-high", nil },
+		}
+		_, err := devinModelFlow(io, io, target)
+		var ee *sshx.ExitError
+		if !errors.As(err, &ee) || ee.Status != 6 {
+			t.Fatalf("err = %v, want exit 6 after successful cleanup", err)
+		}
+		if !reflect.DeepEqual(keysSent, []string{"enter", "esc"}) {
+			t.Fatalf("keysSent = %v, want [enter esc]", keysSent)
+		}
+		if devinIdleInput(curScr) != nil {
+			t.Fatalf("expected terminal cleaned back to idle")
+		}
+	})
+
+	t.Run("exit5_after_picker_open_cleans_up_picker", func(t *testing.T) {
+		curScr := idleScr
+		var keysSent []string
+		io := devinIO{
+			look: func() (string, string, error) { return curScr, lookDigest([]byte(curScr)), nil },
+			pasteModel: func(boxDigest string) error {
+				curScr = typedScr
+				return nil
+			},
+			typeFilter: func(query, screenDigest string) error {
+				return &sshx.ExitError{Status: 5}
+			},
+			pressKeys: func(keys []string, screenDigest string) error {
+				if screenDigest != lookDigest([]byte(curScr)) {
+					return &sshx.ExitError{Status: 10}
+				}
+				keysSent = append(keysSent, strings.Join(keys, ","))
+				switch keys[0] {
+				case "enter":
+					curScr = pickerWide
+				case "esc":
+					curScr = idleScr
+				}
+				return nil
+			},
+			readSessionModel: func() (string, error) { return "swe-2-high", nil },
+		}
+		_, err := devinModelFlow(io, io, target)
+		var ee *sshx.ExitError
+		if !errors.As(err, &ee) || ee.Status != 5 {
+			t.Fatalf("err = %v, want exit 5 after successful picker cleanup", err)
+		}
+		if !reflect.DeepEqual(keysSent, []string{"enter", "esc"}) {
+			t.Fatalf("keysSent = %v, want [enter esc]", keysSent)
+		}
+		if devinIdleInput(curScr) != nil {
+			t.Fatalf("expected picker cleaned back to idle")
+		}
+	})
+
+	t.Run("cleanup_stuck_returns_check_terminal", func(t *testing.T) {
+		curScr := idleScr
+		io := devinIO{
+			look: func() (string, string, error) { return curScr, lookDigest([]byte(curScr)), nil },
+			pasteModel: func(boxDigest string) error {
+				curScr = typedScr
+				return nil
+			},
+			typeFilter: func(query, screenDigest string) error {
+				return &sshx.ExitError{Status: 6}
+			},
+			pressKeys: func(keys []string, screenDigest string) error {
+				if keys[0] == "enter" {
+					curScr = pickerWide
+				}
+				// Esc has no visible effect: picker stays open.
+				return nil
+			},
+			readSessionModel: func() (string, error) { return "swe-2-high", nil },
+		}
+		_, err := devinModelFlow(io, io, target)
+		if !errors.Is(err, errDevinCheckTerminal) {
+			t.Fatalf("err = %v, want errDevinCheckTerminal when cleanup cannot restore idle", err)
+		}
+	})
+
+	t.Run("pre_send_refusal_skips_cleanup", func(t *testing.T) {
+		curScr := idleScr
+		var keysSent []string
+		io := devinIO{
+			look: func() (string, string, error) { return curScr, lookDigest([]byte(curScr)), nil },
+			pasteModel: func(boxDigest string) error {
+				return &sshx.ExitError{Status: 17}
+			},
+			pressKeys: func(keys []string, screenDigest string) error {
+				keysSent = append(keysSent, strings.Join(keys, ","))
+				return nil
+			},
+			readSessionModel: func() (string, error) { return "swe-2-high", nil },
+		}
+		_, err := devinModelFlow(io, io, target)
+		var ee *sshx.ExitError
+		if !errors.As(err, &ee) || ee.Status != 17 {
+			t.Fatalf("err = %v, want exit 17", err)
+		}
+		if len(keysSent) != 0 {
+			t.Fatalf("pre-send refusal must not run cleanup: keysSent=%v", keysSent)
+		}
+	})
+}
+
 func TestDevinAltEnterCommandGeneration(t *testing.T) {
 	tmuxCmd := convoGated("look:abc123", "tmux", "main", "%1", "", 100, 200, "brave-otter", "keys", []string{devinKeyName("tmux", "alt+enter")}, 0)
 	if !strings.Contains(tmuxCmd, "M-Enter") {
 		t.Errorf("tmux command missing M-Enter: %s", tmuxCmd)
 	}
 	herdrCmd := convoGated("look:abc123", "herdr", "", "w1:p1", "/tmp/h.sock", 100, 200, "brave-otter", "keys", []string{devinKeyName("herdr", "alt+enter")}, 0)
-	if !strings.Contains(herdrCmd, "herdr pane send-keys \"$p\" alt+enter") || !strings.Contains(herdrCmd, "${e}${cr}") {
-		t.Errorf("herdr command missing alt+enter fallback: %s", herdrCmd)
+	for _, want := range []string{
+		`herdr pane send-keys "$p" alt+enter`,
+		`*invalid_key*|*unsupported_key*|*unknown_key*`,
+		`front || exit 3`,
+		`herdr pane send-text "$p" "${e}${cr}"`,
+	} {
+		if !strings.Contains(herdrCmd, want) {
+			t.Errorf("herdr command missing %q: %s", want, herdrCmd)
+		}
+	}
+	// Must NOT have unconditional `|| HERDR_SOCKET_PATH=... send-text` fallback on alt+enter.
+	if strings.Contains(herdrCmd, `alt+enter >/dev/null 2>&1 9>&- || HERDR_SOCKET_PATH`) {
+		t.Errorf("herdr command must not unconditionally resend ESC+CR on arbitrary alt+enter errors: %s", herdrCmd)
 	}
 }

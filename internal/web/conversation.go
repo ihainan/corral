@@ -4955,7 +4955,17 @@ else
         HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "$e[Z" >/dev/null 2>&1 9>&- || exit 6
         dv_moved=1
       elif [ "$k" = alt+enter ]; then
-        HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" alt+enter >/dev/null 2>&1 9>&- || HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "${e}${cr}" >/dev/null 2>&1 9>&- || exit 6
+        _kerr=$(HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" alt+enter 2>&1 9>&-)
+        _krc=$?
+        if [ "$_krc" -ne 0 ]; then
+          case $(printf '%s' "$_kerr" | tr 'A-Z' 'a-z') in
+            *invalid_key*|*unsupported_key*|*unknown_key*|*"invalid key"*|*"unsupported key"*|*"unknown key"*)
+              front || exit 3
+              HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "${e}${cr}" >/dev/null 2>&1 9>&- || exit 6 ;;
+            *)
+              exit 6 ;;
+          esac
+        fi
         dv_moved=1
       else
         if [ "$dv" = reply ] && { [ "$k" = enter ] || [ "$k" = Enter ]; }; then dv_check_enter; fi

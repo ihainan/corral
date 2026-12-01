@@ -35,6 +35,7 @@ func TestValidateTmuxArgsStrictAllowlist(t *testing.T) {
 		{"send-keys", "-t", "%0", "Enter"},
 		{"send-keys", "-t", "%0", "BTab"},
 		{"send-keys", "-t", "%0", "M-m"},
+		{"send-keys", "-t", "%0", "M-Enter"},
 		{"send-keys", "-t", "%0", "1"},
 		{"send-keys", "-t", "%0", "y"},
 		{"load-buffer", "-b", "corral-send-123-1", "-"},
@@ -53,6 +54,7 @@ func TestValidateTmuxArgsStrictAllowlist(t *testing.T) {
 		{"-u", "capture-pane", "-p", "-S", "-100", "-t", "%0"},
 		{"send-keys", "-t", "%0", "-l", "rm -rf /"},
 		{"send-keys", "-t", "%0", "rm -rf /"},
+		{"send-keys", "-t", "%0", "M-x"},
 		{"send-keys", "-t", "badpane", "Enter"},
 		{"load-buffer", "-b", "corral-send-123-1", "/etc/passwd"},
 		{"load-buffer", "-b", "../evil", "-"},
@@ -813,4 +815,284 @@ func TestDevinBoxStrictBorderAndDigestGate(t *testing.T) {
 	if res.Exit != 17 || sentAny {
 		t.Fatalf("edited draft dfree gate: exit=%d sentAny=%v, want exit=17 sentAny=false", res.Exit, sentAny)
 	}
+}
+
+func TestCorraldTmuxDevinMEnterAllowed(t *testing.T) {
+	home := t.TempDir()
+	defer daemon.SetTrustedTmuxCheckRootForTest(home)()
+	uid := uint32(os.Geteuid())
+	tty := "/dev/pts/88"
+	procRoot, pid, start := makeFakeDevinProcRoot(t, home, "tmux", "%1", "cuddly-dime", tty)
+	loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	val := NewPathValidator(home, uid, procRoot)
+
+	rule := strings.Repeat("─", 60)
+	pickerScreen := strings.Join([]string{
+		rule,
+		"/ SWE-2",
+		rule,
+		"❭ SWE-2                 ← ◼◼◼    → High",
+		"",
+		"↑↓ select · ↵ confirm · alt+↵ this session only · esc cancel",
+	}, "\n") + "\n"
+	lookDig := steadyDigest([]byte(pickerScreen))
+
+	stateDir := t.TempDir()
+	screenFile := filepath.Join(stateDir, "screen.txt")
+	logFile := filepath.Join(stateDir, "keys.log")
+	if err := os.WriteFile(screenFile, []byte(pickerScreen), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	binDir := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{home, filepath.Join(home, ".local"), binDir} {
+		if err := os.Chmod(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fakeTmux := filepath.Join(binDir, "tmux")
+	tmuxSrc := filepath.Join(stateDir, "tmux_fake.go")
+	tmuxGo := fmt.Sprintf(`package main
+import (
+	"fmt"
+	"os"
+	"strings"
+)
+func main() {
+	joined := strings.Join(os.Args[1:], " ")
+	switch {
+	case strings.Contains(joined, "#{pane_tty}"):
+		fmt.Println(%q)
+	case strings.Contains(joined, "#{session_name}"):
+		fmt.Println("main")
+	case strings.Contains(joined, "capture-pane"):
+		b, _ := os.ReadFile(%q)
+		os.Stdout.Write(b)
+	case strings.Contains(joined, "send-keys"):
+		last := os.Args[len(os.Args)-1]
+		f, _ := os.OpenFile(%q, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		_, _ = f.WriteString(last + "\n")
+		_ = f.Close()
+	}
+}
+`, tty, screenFile, logFile)
+	if err := os.WriteFile(tmuxSrc, []byte(tmuxGo), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("go", "build", "-o", fakeTmux, tmuxSrc).CombinedOutput(); err != nil {
+		t.Fatalf("build fake tmux: %v %s", err, out)
+	}
+	if err := os.Chmod(fakeTmux, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	tmuxExec := NewTmuxExecutorWithPath(home, fakeTmux, uid)
+	ps := NewPaneSender(loc, val, tmuxExec, NewHerdrExecutor(uid, newCapReader(procRoot), val))
+	ps.SetRuntimeDirForTest(t.TempDir())
+	ps.sleepFn = func(context.Context, time.Duration) error { return nil }
+
+	res := ps.Send(context.Background(), proto.PaneSendParams{
+		OpID:    proto.NewOpID(time.Now()),
+		Mode:    "tmux",
+		Session: "main",
+		Pane:    "%1",
+		PID:     pid,
+		Start:   start,
+		SID:     "cuddly-dime",
+		LenSpec: "keys",
+		Keys:    []string{"M-Enter"},
+		Gate:    "look:" + lookDig,
+	})
+	loggedBytes, _ := os.ReadFile(logFile)
+	logged := strings.TrimSpace(string(loggedBytes))
+	if res.Exit != 0 || logged != "M-Enter" {
+		t.Fatalf("corrald+tmux M-Enter: exit=%d logged=%q, want exit=0 logged=\"M-Enter\"", res.Exit, logged)
+	}
+}
+
+func TestCorraldHerdrDevinAltEnterFallbackPolicy(t *testing.T) {
+	rule := strings.Repeat("─", 60)
+	pickerScreen := strings.Join([]string{
+		rule,
+		"/ SWE-2",
+		rule,
+		"❭ SWE-2                 ← ◼◼◼    → High",
+		"",
+		"↑↓ select · ↵ confirm · alt+↵ this session only · esc cancel",
+	}, "\n") + "\n"
+	lookDig := steadyDigest([]byte(pickerScreen))
+
+	t.Run("unsupported_key_falls_back_to_esc_cr", func(t *testing.T) {
+		home := t.TempDir()
+		uid := uint32(os.Geteuid())
+		procRoot, pid, start := makeFakeDevinProcRoot(t, home, "herdr", "w1:p1", "cuddly-dime", "")
+		loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		val := NewPathValidator(home, uid, procRoot)
+		var mu sync.Mutex
+		var sendTextCalls []string
+		sock := startFakeHerdrSocketServer(t, func(method string, params map[string]any) (any, *struct{ Code, Message string }) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch method {
+			case "pane.read":
+				return map[string]any{"read": map[string]any{"text": pickerScreen}}, nil
+			case "pane.send_keys":
+				return nil, &struct{ Code, Message string }{Code: "invalid_key", Message: "unknown key: alt+enter"}
+			case "pane.send_text":
+				sendTextCalls = append(sendTextCalls, fmt.Sprint(params["text"]))
+				return map[string]any{"ok": true}, nil
+			default:
+				return map[string]any{"ok": true}, nil
+			}
+		})
+		val.UpdateHerdrSockets(LocateScopeFull, []string{sock})
+		ps := NewPaneSender(loc, val, NewTmuxExecutor(home), NewHerdrExecutor(uid, newCapReader(procRoot), val))
+		ps.SetRuntimeDirForTest(t.TempDir())
+		res := ps.Send(context.Background(), proto.PaneSendParams{
+			OpID:    proto.NewOpID(time.Now()),
+			Mode:    "herdr",
+			Pane:    "w1:p1",
+			Socket:  sock,
+			PID:     pid,
+			Start:   start,
+			SID:     "cuddly-dime",
+			LenSpec: "keys",
+			Keys:    []string{"alt+enter"},
+			Gate:    "look:" + lookDig,
+		})
+		if res.Exit != 0 || len(sendTextCalls) != 1 || sendTextCalls[0] != "\x1b\r" {
+			t.Fatalf("unsupported key fallback: exit=%d sendTextCalls=%q, want exit=0 [\"\\x1b\\r\"]", res.Exit, sendTextCalls)
+		}
+	})
+
+	t.Run("uncertain_api_error_does_not_resend", func(t *testing.T) {
+		home := t.TempDir()
+		uid := uint32(os.Geteuid())
+		procRoot, pid, start := makeFakeDevinProcRoot(t, home, "herdr", "w1:p1", "cuddly-dime", "")
+		loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		val := NewPathValidator(home, uid, procRoot)
+		var mu sync.Mutex
+		var sendTextCalls []string
+		sock := startFakeHerdrSocketServer(t, func(method string, params map[string]any) (any, *struct{ Code, Message string }) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch method {
+			case "pane.read":
+				return map[string]any{"read": map[string]any{"text": pickerScreen}}, nil
+			case "pane.send_keys":
+				return nil, &struct{ Code, Message string }{Code: "internal_error", Message: "write timeout"}
+			case "pane.send_text":
+				sendTextCalls = append(sendTextCalls, fmt.Sprint(params["text"]))
+				return map[string]any{"ok": true}, nil
+			default:
+				return map[string]any{"ok": true}, nil
+			}
+		})
+		val.UpdateHerdrSockets(LocateScopeFull, []string{sock})
+		ps := NewPaneSender(loc, val, NewTmuxExecutor(home), NewHerdrExecutor(uid, newCapReader(procRoot), val))
+		ps.SetRuntimeDirForTest(t.TempDir())
+		res := ps.Send(context.Background(), proto.PaneSendParams{
+			OpID:    proto.NewOpID(time.Now()),
+			Mode:    "herdr",
+			Pane:    "w1:p1",
+			Socket:  sock,
+			PID:     pid,
+			Start:   start,
+			SID:     "cuddly-dime",
+			LenSpec: "keys",
+			Keys:    []string{"alt+enter"},
+			Gate:    "look:" + lookDig,
+		})
+		if res.Exit != 6 || len(sendTextCalls) != 0 {
+			t.Fatalf("uncertain API error: exit=%d sendTextCalls=%q, want exit=6 []", res.Exit, sendTextCalls)
+		}
+	})
+
+	t.Run("disconnect_error_does_not_resend", func(t *testing.T) {
+		home := t.TempDir()
+		uid := uint32(os.Geteuid())
+		procRoot, pid, start := makeFakeDevinProcRoot(t, home, "herdr", "w1:p1", "cuddly-dime", "")
+		loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		val := NewPathValidator(home, uid, procRoot)
+
+		dir, err := os.MkdirTemp("", "corral-hd-drop-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		sock := filepath.Join(dir, "h.sock")
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		var sendTextCount int32
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer conn.Close()
+					sc := bufio.NewScanner(conn)
+					if !sc.Scan() {
+						return
+					}
+					var req struct {
+						ID     string `json:"id"`
+						Method string `json:"method"`
+					}
+					if json.Unmarshal(sc.Bytes(), &req) != nil {
+						return
+					}
+					switch req.Method {
+					case "pane.read":
+						b, _ := json.Marshal(map[string]any{"id": req.ID, "result": map[string]any{"read": map[string]any{"text": pickerScreen}}})
+						_, _ = conn.Write(append(b, '\n'))
+					case "pane.send_keys":
+						// Drop connection abruptly without response (uncertain delivery).
+						return
+					case "pane.send_text":
+						atomic.AddInt32(&sendTextCount, 1)
+						b, _ := json.Marshal(map[string]any{"id": req.ID, "result": map[string]any{"ok": true}})
+						_, _ = conn.Write(append(b, '\n'))
+					}
+				}(c)
+			}
+		}()
+
+		val.UpdateHerdrSockets(LocateScopeFull, []string{sock})
+		ps := NewPaneSender(loc, val, NewTmuxExecutor(home), NewHerdrExecutor(uid, newCapReader(procRoot), val))
+		ps.SetRuntimeDirForTest(t.TempDir())
+		res := ps.Send(context.Background(), proto.PaneSendParams{
+			OpID:    proto.NewOpID(time.Now()),
+			Mode:    "herdr",
+			Pane:    "w1:p1",
+			Socket:  sock,
+			PID:     pid,
+			Start:   start,
+			SID:     "cuddly-dime",
+			LenSpec: "keys",
+			Keys:    []string{"alt+enter"},
+			Gate:    "look:" + lookDig,
+		})
+		if res.Exit != 6 || atomic.LoadInt32(&sendTextCount) != 0 {
+			t.Fatalf("disconnect error: exit=%d sendTextCount=%d, want exit=6 sendTextCount=0", res.Exit, atomic.LoadInt32(&sendTextCount))
+		}
+	})
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -13,7 +14,6 @@ import (
 	"time"
 
 	"github.com/ihainan/corral/internal/convo"
-	"github.com/ihainan/corral/internal/corrald/gw"
 	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/term"
 )
@@ -41,6 +41,7 @@ const (
 	devinModelCacheOutMax = 512 << 10
 	maxDevinPickerMove    = 20
 	maxDevinEffortSteps   = 6
+	maxDevinCleanupSteps  = 4
 )
 
 var (
@@ -49,7 +50,9 @@ var (
 	devinVerifyTimeout = 5 * time.Second
 	devinVerifyPollGap = 250 * time.Millisecond
 
-	errDevinVerifyTimeout = errors.New("timed out waiting for Devin's session model to update")
+	errDevinVerifyTimeout    = errors.New("timed out waiting for Devin's session model to update")
+	errDevinCheckTerminal    = errors.New("could not confirm Devin's terminal returned to an idle state; please check the terminal")
+	errDevinConfirmUncertain = errors.New("not sure whether Devin switched models; please check the terminal")
 )
 
 var devinEffortCanonOrder = map[string]int{
@@ -944,7 +947,7 @@ func findDevinModelRow(pk convo.DevinModelPicker, targetName string) int {
 // unit-tested against sample screens and synthetic databases.
 type devinIO struct {
 	look             func() (rawScreen string, digest string, err error)
-	openPicker       func(boxDigest string) error
+	pasteModel       func(boxDigest string) error
 	typeFilter       func(query, screenDigest string) error
 	pressKeys        func(keys []string, screenDigest string) error
 	readSessionModel func() (string, error)
@@ -964,6 +967,143 @@ func (io devinIO) settle(ok func(string) bool) (string, string, error) {
 	return scr, d, nil
 }
 
+// devinPreSendRefused reports whether err proves that ZERO bytes or keys were
+// delivered to the terminal pane (e.g. identity check exit 3, initial gate
+// refusal exit 9/10/11/17, busy lock exit 7 / sshx.ErrBusy, bad args exit 4).
+// Exit 5 (pasted text, then enter gate failed), exit 6, ErrUnknownResult, and
+// transport/timeout errors intentionally return false so callers always run
+// screen-verified cleanup.
+func devinPreSendRefused(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, sshx.ErrBusy) {
+		return true
+	}
+	var e *sshx.ExitError
+	if !errors.As(err, &e) {
+		return false
+	}
+	switch e.Status {
+	case 3, 4, 7, 9, 10, 11, 17:
+		return true
+	default:
+		return false
+	}
+}
+
+// devinHasExactSlashModel reports whether Devin's input box currently holds
+// strictly "/model" (one line, no extra text, not idle, not working).
+func devinHasExactSlashModel(screen string) bool {
+	s := convo.ParseDevinScreen(screen)
+	return s.State == convo.DevinStateDraft && len(s.DraftLines) == 1 && s.DraftLines[0] == "/model" && s.Draft == "/model"
+}
+
+// cleanupDevin restores a Devin pane to an idle empty input box after any
+// failure once at least one paste or keypress has been attempted. Before every
+// Esc press it re-reads the screen and gates on PID + start time + session +
+// exact screen digest; it presses Esc ONLY when the model picker is open or
+// the input box holds leftover "/model". If the terminal cannot be safely
+// confirmed back to idle, returns errDevinCheckTerminal wrapping origErr.
+func cleanupDevin(undo devinIO, origErr error) error {
+	for step := 0; step < maxDevinCleanupSteps; step++ {
+		scr, d, lerr := undo.look()
+		if lerr != nil {
+			return fmt.Errorf("%w: %w", errDevinCheckTerminal, origErr)
+		}
+		if devinIdleInput(scr) == nil {
+			return origErr
+		}
+		pickerOpen := convo.ParseDevinModelPicker(scr).Open
+		hasSlashModel := devinHasExactSlashModel(scr)
+		if !pickerOpen && !hasSlashModel {
+			return fmt.Errorf("%w: %w", errDevinCheckTerminal, origErr)
+		}
+		if perr := undo.pressKeys([]string{"esc"}, d); perr != nil {
+			if screenRefused(perr) {
+				// Screen changed right before Esc; re-read on next iteration.
+				continue
+			}
+			return fmt.Errorf("%w: %w", errDevinCheckTerminal, origErr)
+		}
+		nextScr, nextDigest, serr := undo.settle(func(s string) bool {
+			return devinIdleInput(s) == nil || lookDigest([]byte(s)) != d
+		})
+		if serr != nil {
+			return fmt.Errorf("%w: %w", errDevinCheckTerminal, origErr)
+		}
+		if devinIdleInput(nextScr) == nil {
+			return origErr
+		}
+		if nextDigest == d {
+			// Esc had no visible effect; stop rather than looping blindly.
+			return fmt.Errorf("%w: %w", errDevinCheckTerminal, origErr)
+		}
+	}
+	if scr, _, lerr := undo.look(); lerr == nil && devinIdleInput(scr) == nil {
+		return origErr
+	}
+	return fmt.Errorf("%w: %w", errDevinCheckTerminal, origErr)
+}
+
+// openDevinModelPicker opens Devin's /model picker via TWO separate verified
+// gated sends:
+//  1. Paste "/model" (noenter) gated by dfree:<boxDigest> (PID + start + session + empty box)
+//  2. Read screen and verify input box holds strictly "/model"
+//  3. Send single "enter" gated by look:<screenDigest> (PID + start + session + exact /model screen)
+//  4. Wait until the /model picker is visibly open on screen.
+func openDevinModelPicker(do devinIO, boxDigest string, sentAny *bool) (convo.DevinModelPicker, string, error) {
+	if err := do.pasteModel(boxDigest); err != nil {
+		if !devinPreSendRefused(err) {
+			*sentAny = true
+		}
+		return convo.DevinModelPicker{}, "", err
+	}
+	*sentAny = true
+
+	scr, digest, err := do.settle(func(s string) bool {
+		if devinHasExactSlashModel(s) || convo.ParseDevinModelPicker(s).Open {
+			return true
+		}
+		st := convo.ParseDevinScreen(s).State
+		return st == convo.DevinStateApproval || st == convo.DevinStateWorking
+	})
+	if err != nil {
+		return convo.DevinModelPicker{}, "", err
+	}
+	if !devinHasExactSlashModel(scr) {
+		return convo.DevinModelPicker{}, "", errScreen
+	}
+	if err := do.pressKeys([]string{"enter"}, digest); err != nil {
+		return convo.DevinModelPicker{}, "", err
+	}
+	scr, digest, err = do.settle(func(s string) bool { return convo.ParseDevinModelPicker(s).Open })
+	if err != nil {
+		return convo.DevinModelPicker{}, "", err
+	}
+	pk := convo.ParseDevinModelPicker(scr)
+	if !pk.Open {
+		return convo.DevinModelPicker{}, "", errNoPicker
+	}
+	return pk, digest, nil
+}
+
+func pollDevinSessionModel(read func() (string, error), target devinSwitchTarget) (string, bool) {
+	if read == nil {
+		return "", false
+	}
+	deadline := time.Now().Add(devinVerifyTimeout)
+	for {
+		if got, rerr := read(); rerr == nil && devinSessionModelMatches(got, target) {
+			return got, true
+		}
+		if !time.Now().Before(deadline) {
+			return "", false
+		}
+		time.Sleep(devinVerifyPollGap)
+	}
+}
+
 // devinListPickerFlow opens /model on an idle Devin pane, reads visible rows,
 // and closes the picker with Esc. Used as fallback source 2 when
 // model_configs_v7.*.bin is absent or unreadable.
@@ -980,53 +1120,38 @@ func devinListPickerFlow(do, undo devinIO) ([]devinModelGroup, error) {
 	if !ok || boxDigest == "" {
 		return nil, errScreen
 	}
-	closePicker := func(e error) ([]devinModelGroup, error) {
-		if errors.Is(e, gw.ErrUnknownResult) {
+	sentAny := false
+	fail := func(e error) ([]devinModelGroup, error) {
+		if !sentAny {
 			return nil, e
 		}
-		scr, d, lerr := undo.look()
-		for i := 0; i < 2 && lerr == nil && convo.ParseDevinModelPicker(scr).Open; i++ {
-			if perr := undo.pressKeys([]string{"esc"}, d); perr != nil {
-				if errors.Is(perr, gw.ErrUnknownResult) {
-					return nil, perr
-				}
-				break
-			}
-			scr, d, lerr = undo.settle(func(s string) bool { return !convo.ParseDevinModelPicker(s).Open })
-		}
-		return nil, e
+		return nil, cleanupDevin(undo, e)
 	}
-	if err := do.openPicker(boxDigest); err != nil {
-		if gateRefused(err) || screenRefused(err) {
-			return nil, err
-		}
-		return closePicker(err)
-	}
-	scr, digest, err := do.settle(func(s string) bool { return convo.ParseDevinModelPicker(s).Open })
+	pk, digest, err := openDevinModelPicker(do, boxDigest, &sentAny)
 	if err != nil {
-		return closePicker(err)
+		return fail(err)
 	}
-	pk := convo.ParseDevinModelPicker(scr)
-	if !pk.Open || len(pk.Rows) == 0 {
-		return closePicker(errNoPicker)
+	if len(pk.Rows) == 0 {
+		return fail(errNoPicker)
 	}
 	groups := devinGroupsFromPicker(pk)
 	if err := do.pressKeys([]string{"esc"}, digest); err != nil {
-		return closePicker(err)
+		return fail(err)
 	}
-	after, _, aerr := do.settle(func(s string) bool { return !convo.ParseDevinModelPicker(s).Open })
+	after, _, aerr := do.settle(func(s string) bool { return devinIdleInput(s) == nil })
 	if aerr != nil {
-		return closePicker(aerr)
+		return fail(aerr)
 	}
-	if convo.ParseDevinModelPicker(after).Open {
-		return closePicker(errScreen)
+	if devinIdleInput(after) != nil {
+		return fail(errScreen)
 	}
 	return groups, nil
 }
 
 // devinModelFlow switches Devin's active model and reasoning effort via /model
-// using Alt+Enter (this session only), verifying the live screen before every
-// keypress and confirming the resulting sessions.model in SQLite.
+// using Alt+Enter (this session only), verifying the live screen and process
+// identity before every single paste or keypress and confirming the resulting
+// sessions.model in SQLite.
 func devinModelFlow(do, undo devinIO, target devinSwitchTarget) (string, error) {
 	// If the session DB already holds the requested model & effort, do nothing.
 	if do.readSessionModel != nil {
@@ -1048,50 +1173,31 @@ func devinModelFlow(do, undo devinIO, target devinSwitchTarget) (string, error) 
 		return "", errScreen
 	}
 
-	// On any failure after opening /model, verify the picker is still open and
-	// exit cleanly with Esc (never pressing blindly on a closed picker).
+	sentAny := false
 	out := func(e error) (string, error) {
-		if errors.Is(e, gw.ErrUnknownResult) {
+		if !sentAny {
 			return "", e
 		}
-		scr, d, lerr := undo.look()
-		for i := 0; i < 2 && lerr == nil && convo.ParseDevinModelPicker(scr).Open; i++ {
-			if perr := undo.pressKeys([]string{"esc"}, d); perr != nil {
-				if errors.Is(perr, gw.ErrUnknownResult) {
-					return "", perr
-				}
-				break
-			}
-			scr, d, lerr = undo.settle(func(s string) bool { return !convo.ParseDevinModelPicker(s).Open })
-		}
-		return "", e
+		return "", cleanupDevin(undo, e)
 	}
 
-	if err := do.openPicker(boxDigest); err != nil {
-		if gateRefused(err) || screenRefused(err) {
-			return "", err
-		}
-		return out(err)
-	}
-
-	scr, digest, err := do.settle(func(s string) bool { return convo.ParseDevinModelPicker(s).Open })
+	// Step 1: Paste "/model", verify input holds strictly "/model", then press Enter.
+	pk, digest, err := openDevinModelPicker(do, boxDigest, &sentAny)
 	if err != nil {
 		return out(err)
-	}
-	pk := convo.ParseDevinModelPicker(scr)
-	if !pk.Open {
-		return out(errNoPicker)
 	}
 
 	onTarget := func(p convo.DevinModelPicker) bool {
 		return p.Open && p.Selected >= 0 && p.Selected < len(p.Rows) && strings.EqualFold(p.Rows[p.Selected].Name, target.GroupName)
 	}
 
-	// Step 2: Filter via the search box if cursor is not already on target model.
+	// Step 2: Filter via the search box if cursor is not already on target model,
+	// then step cursor one arrow key at a time with full screen verification.
 	if !onTarget(pk) {
 		if err := do.typeFilter(target.GroupName, digest); err != nil {
 			return out(err)
 		}
+		var scr string
 		scr, digest, err = do.settle(func(s string) bool {
 			p := convo.ParseDevinModelPicker(s)
 			return p.Open && (strings.EqualFold(p.Query, target.GroupName) || findDevinModelRow(p, target.GroupName) >= 0)
@@ -1103,35 +1209,49 @@ func devinModelFlow(do, undo devinIO, target devinSwitchTarget) (string, error) 
 		if !pk.Open {
 			return out(errScreen)
 		}
-		idx := findDevinModelRow(pk, target.GroupName)
-		if idx < 0 {
+		if findDevinModelRow(pk, target.GroupName) < 0 {
 			return out(errNoModel)
 		}
-		if pk.Selected < 0 {
+		if pk.Selected < 0 || pk.Selected >= len(pk.Rows) {
 			return out(errNotThere)
 		}
-		if idx != pk.Selected {
-			d := idx - pk.Selected
-			key := "down"
-			if d < 0 {
-				key, d = "up", -d
-			}
-			if d > maxDevinPickerMove {
+		for step := 0; step < maxDevinPickerMove && !onTarget(pk); step++ {
+			idx := findDevinModelRow(pk, target.GroupName)
+			if idx < 0 {
 				return out(errNoModel)
 			}
-			keys := make([]string, d)
-			for i := range keys {
-				keys[i] = key
+			if pk.Selected < 0 || pk.Selected >= len(pk.Rows) {
+				return out(errNotThere)
 			}
-			if err := do.pressKeys(keys, digest); err != nil {
+			if idx == pk.Selected {
+				break
+			}
+			key := "down"
+			wantIdx := pk.Selected + 1
+			if idx < pk.Selected {
+				key = "up"
+				wantIdx = pk.Selected - 1
+			}
+			if wantIdx < 0 || wantIdx >= len(pk.Rows) {
+				return out(errNotThere)
+			}
+			prevIdx := pk.Selected
+			wantName := pk.Rows[wantIdx].Name
+			if err := do.pressKeys([]string{key}, digest); err != nil {
 				return out(err)
 			}
-			scr, digest, err = do.settle(func(s string) bool { return onTarget(convo.ParseDevinModelPicker(s)) })
+			scr, digest, err = do.settle(func(s string) bool {
+				p := convo.ParseDevinModelPicker(s)
+				if !p.Open {
+					return true
+				}
+				return p.Selected != prevIdx
+			})
 			if err != nil {
 				return out(err)
 			}
 			pk = convo.ParseDevinModelPicker(scr)
-			if !onTarget(pk) {
+			if !pk.Open || pk.Selected != wantIdx || wantIdx >= len(pk.Rows) || !strings.EqualFold(pk.Rows[wantIdx].Name, wantName) {
 				return out(errNotThere)
 			}
 		}
@@ -1161,6 +1281,7 @@ func devinModelFlow(do, undo devinIO, target devinSwitchTarget) (string, error) 
 			if err := do.pressKeys([]string{key}, digest); err != nil {
 				return out(err)
 			}
+			var scr string
 			scr, digest, err = do.settle(func(s string) bool {
 				p := convo.ParseDevinModelPicker(s)
 				if !onTarget(p) {
@@ -1190,25 +1311,31 @@ func devinModelFlow(do, undo devinIO, target devinSwitchTarget) (string, error) 
 		return out(errNotThere)
 	}
 	if err := do.pressKeys([]string{"alt+enter"}, digest); err != nil {
-		return out(err)
+		if devinPreSendRefused(err) {
+			return out(err)
+		}
+		// Uncertain delivery (disconnect, timeout, exit 6, ErrUnknownResult):
+		// NEVER resend alt+enter. Inspect screen and sessions.db instead.
+		if scr, _, lerr := undo.look(); lerr == nil && convo.ParseDevinModelPicker(scr).Open {
+			return out(err)
+		}
+		readFn := undo.readSessionModel
+		if readFn == nil {
+			readFn = do.readSessionModel
+		}
+		if got, ok := pollDevinSessionModel(readFn, target); ok {
+			return got, nil
+		}
+		return "", fmt.Errorf("%w: %w", errDevinConfirmUncertain, err)
 	}
 
 	// Step 5: Verify sessions.model in SQLite matches the target value.
-	deadline := time.Now().Add(devinVerifyTimeout)
-	for {
-		if do.readSessionModel != nil {
-			if got, rerr := do.readSessionModel(); rerr == nil && devinSessionModelMatches(got, target) {
-				return got, nil
-			}
-		}
-		if !time.Now().Before(deadline) {
-			break
-		}
-		time.Sleep(devinVerifyPollGap)
+	if got, ok := pollDevinSessionModel(do.readSessionModel, target); ok {
+		return got, nil
 	}
 
 	// Timed out without seeing the target model in sessions.db.
-	if scr, _, lerr := undo.look(); lerr == nil && convo.ParseDevinModelPicker(scr).Open {
+	if scr, _, lerr := undo.look(); lerr == nil && (convo.ParseDevinModelPicker(scr).Open || devinHasExactSlashModel(scr)) {
 		return out(errNotTaken)
 	}
 	return "", errDevinVerifyTimeout
@@ -1403,7 +1530,7 @@ func (s *Server) makeDevinIO(ctx context.Context, sess *term.Session, pane, sock
 			Release: running.Done,
 			What:    "model",
 		})
-		if err == nil && len(mapped) > 0 {
+		if !devinPreSendRefused(err) && len(mapped) > 0 {
 			*typed = true
 			s.devinPressed(sess, pane)
 		}
@@ -1414,7 +1541,7 @@ func (s *Server) makeDevinIO(ctx context.Context, sess *term.Session, pane, sock
 		look: func() (string, string, error) {
 			return readScreen(ctx)
 		},
-		openPicker: func(boxDigest string) error {
+		pasteModel: func(boxDigest string) error {
 			running.Add(1)
 			_, err := s.runGated(ctx, sess, gatedReq{
 				Gate:    "dfree:" + boxDigest,
@@ -1425,13 +1552,14 @@ func (s *Server) makeDevinIO(ctx context.Context, sess *term.Session, pane, sock
 				PID:     pid,
 				Start:   start,
 				SID:     sid,
+				LenSpec: strconv.Itoa(len("/model")) + "-",
 				Text:    "/model",
 				Read:    0,
 				MaxOut:  64 << 10,
 				Release: running.Done,
 				What:    "model",
 			})
-			if err == nil {
+			if !devinPreSendRefused(err) {
 				*typed = true
 				s.devinPressed(sess, pane)
 			}
@@ -1455,7 +1583,7 @@ func (s *Server) makeDevinIO(ctx context.Context, sess *term.Session, pane, sock
 				Release: running.Done,
 				What:    "model",
 			})
-			if err == nil {
+			if !devinPreSendRefused(err) {
 				*typed = true
 				s.devinPressed(sess, pane)
 			}
@@ -1481,6 +1609,12 @@ func (s *Server) makeDevinIO(ctx context.Context, sess *term.Session, pane, sock
 			lctx, lcancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
 			defer lcancel()
 			return press(lctx, keys, screenDigest)
+		},
+		readSessionModel: func() (string, error) {
+			running.Wait()
+			lctx, lcancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer lcancel()
+			return s.readDevinCurrentModel(lctx, sess, db, sid)
 		},
 	}
 	return do, undo
@@ -1627,6 +1761,12 @@ func (s *Server) convoDevinEffort(w http.ResponseWriter, ctx context.Context, se
 
 func writeDevinSwitchError(w http.ResponseWriter, err error, typed bool, outcome, reason *string) {
 	switch {
+	case errors.Is(err, errDevinCheckTerminal):
+		*outcome, *reason = "unknown", "cleanup_failed"
+		writeError(w, http.StatusConflict, "devin_check_terminal", err.Error())
+	case errors.Is(err, errDevinConfirmUncertain):
+		*outcome, *reason = "unknown", "confirm_uncertain"
+		writeError(w, http.StatusBadGateway, "devin_confirm_uncertain", err.Error())
 	case errors.Is(err, errDevinAsks):
 		*outcome, *reason = said(typed), "agent_waiting"
 		writeError(w, http.StatusConflict, "agent_waiting", err.Error())

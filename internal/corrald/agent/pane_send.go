@@ -5,6 +5,7 @@ package agent
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ihainan/corral/internal/corrald/proto"
+	"github.com/ihainan/corral/internal/herdr/wire"
 )
 
 const (
@@ -1281,6 +1283,15 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 				}
 			} else if k == "alt+enter" {
 				if err := r.ps.herdr.SendKeys(r.ctx, r.actionCap, r.p.Socket, r.p.Pane, []string{"alt+enter"}); err != nil {
+					// Fallback to ESC+CR ONLY when herdr explicitly rejected the key name
+					// before execution (unsupported/invalid key); transport/timeout/unknown
+					// errors are uncertain and MUST NOT resend.
+					if !isHerdrUnsupportedKeyErr(err) {
+						return proto.PaneSendResult{Exit: 6}
+					}
+					if !r.front() {
+						return proto.PaneSendResult{Exit: 3}
+					}
 					if err2 := r.ps.herdr.SendText(r.ctx, r.actionCap, r.p.Socket, r.p.Pane, "\x1b\r"); err2 != nil {
 						return proto.PaneSendResult{Exit: 6}
 					}
@@ -1356,4 +1367,20 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 	}
 	out, rc := r.readFinalScreen()
 	return proto.PaneSendResult{Exit: rc, Out: out}
+}
+
+// isHerdrUnsupportedKeyErr reports whether err is an explicit herdr API
+// rejection proving the named key was unsupported and NOT delivered to the
+// pane. Any transport, timeout, or unknown error returns false so callers never
+// blindly resend a key whose delivery is uncertain.
+func isHerdrUnsupportedKeyErr(err error) bool {
+	var apiErr *wire.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(apiErr.Code)) {
+	case "invalid_key", "unsupported_key", "unknown_key":
+		return true
+	}
+	return false
 }

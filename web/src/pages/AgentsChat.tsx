@@ -2457,6 +2457,8 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     if (e.code === 'refused') return t('convo.err.refused')
     if (e.code === 'picker') return t(codex ? 'convo.err.codexPicker' : devin ? 'convo.err.devinPicker' : 'convo.err.picker')
     if (e.code === 'timeout' && devin) return t('convo.err.devinModelTimeout')
+    if (e.code === 'devin_check_terminal') return t('convo.err.devinCheckTerminal')
+    if (e.code === 'devin_confirm_uncertain') return t('convo.err.devinConfirmUncertain')
     if (e.code === 'default_changed') return t('convo.err.defaultChanged')
     if (e.code === 'default_settling') return t('convo.err.defaultSettling')
     if (e.code === 'default_pending') return t('convo.err.defaultPending')
