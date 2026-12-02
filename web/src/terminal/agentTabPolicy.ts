@@ -1173,8 +1173,8 @@ export function resolvePaneHeader<
       program: opts.agent?.program ?? row.program ?? opts.tabProgram,
     }
   }
-  const tabTitle = opts.tabTitle?.trim() || ''
-  const tabProgram = opts.tabProgram?.trim() || undefined
+  const tabTitle = (typeof opts.tabTitle === 'string' ? opts.tabTitle.trim() : '') || ''
+  const tabProgram = (typeof opts.tabProgram === 'string' ? opts.tabProgram.trim() : '') || undefined
   if (tabTitle || tabProgram) {
     const title = tabTitle || opts.agent?.title || ''
     const rawWhere = opts.agent?.where ?? ''
