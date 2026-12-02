@@ -1735,14 +1735,18 @@ details.adv > .form { margin-top: 16px; }
   font-weight: 500; color: var(--fg-3);
 }
 .sm-nav-item {
-  width: 100%; height: 32px; display: flex; align-items: center; gap: 8px; padding: 0 10px;
+  width: 100%; min-height: 32px; display: flex; align-items: center; gap: 8px; padding: 0 10px;
   border: 0; border-radius: var(--r-sm); background: none; color: var(--fg-2);
   font: inherit; font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 500;
-  text-align: left; cursor: pointer;
+  text-align: left; text-decoration: none; cursor: pointer;
 }
 .sm-nav-item svg { flex: none; color: var(--fg-3); }
-.sm-nav-item:hover { background: var(--bg-hover); color: var(--fg); }
+.sm-nav-item > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sm-nav-item .sm-nav-chev { margin-left: auto; color: var(--fg-4); }
+.sm-nav-item:hover { background: var(--bg-hover); color: var(--fg); text-decoration: none; }
 .sm-nav-item:hover svg { color: var(--fg-2); }
+.sm-nav-item:hover .sm-nav-chev { color: var(--fg-3); }
+@media (pointer: coarse) { .sm-nav-item { min-height: 44px; min-width: 44px; } }
 /* (The one open: a tint and its words darker, as every list's current one — not a card set on the list: redesign 11-23.) */
 .sm-nav-item[aria-current='page'] { background: var(--bg-active); color: var(--fg); }
 .sm-nav-item[aria-current='page'] svg { color: var(--fg); }
@@ -1811,6 +1815,7 @@ details.adv > .form { margin-top: 16px; }
   .sm-group { display: contents; }
   .sm-group-label { display: none; }
   .sm-nav-item { width: auto; flex: none; white-space: nowrap; }
+  .sm-nav-item .sm-nav-chev { display: none; }
   .sm-head { padding: 0 12px 0 16px; }
   .sm-body { padding: 16px 16px 24px; }
 }
@@ -2527,10 +2532,12 @@ details.adv > .form { margin-top: 16px; }
 .admin-policy-sub {
   margin: 2px 0 0; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-2);
 }
-.admin-policy-seg { flex: none; }
-.admin-policy.is-desk .admin-policy-seg { width: auto; }
+.admin-policy-seg { flex: none; width: auto; }
 .admin-policy.is-desk .admin-policy-seg button { padding-inline: 14px; }
 .admin-policy-seg button:disabled { opacity: 0.6; cursor: default; }
+@media (max-width: 759.98px) {
+  .admin-policy-seg { width: 100%; }
+}
 
 /* Session card: environment variables (on-demand) ---------------------------- */
 .scard-env { display: flex; flex-direction: column; gap: 6px; padding: 4px 10px 2px; min-width: 0; }
@@ -3055,7 +3062,8 @@ details.adv > .form { margin-top: 16px; }
 .admin-security-warn {
   margin: 4px 0 0; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--warn); overflow-wrap: anywhere;
 }
-.admin-security-seg { flex: none; align-self: center; }
+.admin-security-seg { flex: none; width: auto; align-self: center; }
+.admin-security-seg > button { padding-inline: 14px; }
 .admin-security-kv {
   margin: 0; display: flex; gap: 20px; flex-wrap: wrap; flex: none; align-self: center;
 }
@@ -3068,7 +3076,7 @@ details.adv > .form { margin-top: 16px; }
 @media (max-width: 759.98px) {
   .admin-security-item { flex-direction: column; align-items: stretch; gap: 12px; }
   .admin-security-text { flex: none; }
-  .admin-security-seg { align-self: stretch; display: flex; }
+  .admin-security-seg { align-self: stretch; display: flex; width: 100%; }
   .admin-security-seg > button { flex: 1 1 0; min-height: 44px; min-width: 44px; }
   .admin-security-kv { align-self: stretch; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
   .admin-detail-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -3161,7 +3169,7 @@ details.adv > .form { margin-top: 16px; }
   flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 8px;
   min-width: 0;
 }
-.admin-sys-seg { flex: none; }
+.admin-sys-seg { flex: none; width: auto; }
 .admin-sys-seg > button:disabled { opacity: 0.6; cursor: default; }
 .admin-sys-num-wrap,
 .admin-sys-dur-wrap {

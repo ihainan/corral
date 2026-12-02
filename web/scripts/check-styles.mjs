@@ -10,6 +10,7 @@
 import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { checkSegFlexRules } from './seg-style-guard.mjs'
 
 const web = fileURLToPath(new URL('..', import.meta.url))
 const RULES = [
@@ -201,3 +202,17 @@ if (linkSaves.length) {
   process.exit(1)
 }
 console.log('saves: through saveFile.ts only')
+
+// A .seg modifier class given `flex: none` or `flex: 0 0 auto` must also set
+// `width: auto` so it does not inherit `.seg`'s `width: 100%` and crush
+// sibling text in a horizontal flex row (12-02, .admin-security-seg).
+const segFailures = checkSegFlexRules(
+  ['app.css', 'terminal.css'].map((f) => ({ name: f, content: readFileSync(join(web, 'src/styles', f), 'utf8') })),
+  files.filter((f) => f.endsWith('.tsx')).map((f) => readFileSync(f, 'utf8')),
+)
+if (segFailures.length) {
+  console.error(segFailures.join('\n'))
+  console.error('every .seg modifier with flex: none / 0 0 auto must also set width: auto (override to width: 100% in narrow @media if needed)')
+  process.exit(1)
+}
+console.log('styles: .seg modifiers with flex: none / 0 0 auto set width: auto')

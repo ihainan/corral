@@ -4,7 +4,7 @@ import { appBadge, forgetSessions, useWaitingCount } from './terminal/agents'
 import { setPushEventsActive } from './terminal/pushEvents'
 import { forgetColours } from './terminal/Code'
 import { forgetCorraldCache } from './corraldApi'
-import { Bot, ChevronLeft, Film, KeyRound, LogOut, ScrollText, Server, Settings, SlidersHorizontal, SquareTerminal, Users } from 'lucide-react'
+import { Bot, ChevronLeft, Film, KeyRound, LogOut, ScrollText, Server, ServerCog, Settings, SquareTerminal, Users } from 'lucide-react'
 import { api, ApiError, bumpAuthGen, setMFARequiredHandler, setUnauthorizedHandler, type Bootstrap, type Me } from './api'
 import { applyDefaultLanguage, subscribeLang, t } from './i18n'
 import { installLeaveGuard, reloadPage } from './leaveGuard'
@@ -372,7 +372,7 @@ function Shell({ active, children }: { active: NavKey; children: ReactNode }) {
     ? [
         { key: 'users', href: '/admin/users', label: t('nav.users'), icon: <Users size={17} strokeWidth={1.75} /> },
         { key: 'audit', href: '/admin/audit', label: t('nav.audit'), icon: <ScrollText size={17} strokeWidth={1.75} /> },
-        { key: 'sysconf', href: '/admin/settings', label: t('nav.systemSettings'), icon: <SlidersHorizontal size={17} strokeWidth={1.75} /> },
+        { key: 'sysconf', href: '/admin/settings', label: t('nav.systemSettings'), icon: <ServerCog size={17} strokeWidth={1.75} /> },
       ]
     : []
   // Agents waiting for the user, on the way to them: wherever one is in the

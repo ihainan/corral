@@ -1,0 +1,194 @@
+import assert from 'node:assert/strict'
+import { readFileSync, readdirSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import ts from 'typescript'
+import { checkSegFlexRules } from './seg-style-guard.mjs'
+
+function loadTs(relPath, extraImports = {}) {
+  let src = readFileSync(fileURLToPath(new URL(relPath, import.meta.url)), 'utf8')
+  for (const [spec, url] of Object.entries(extraImports)) {
+    src = src.replaceAll(`'${spec}'`, `'${url}'`).replaceAll(`"${spec}"`, `"${url}"`)
+  }
+  const { outputText } = ts.transpileModule(src, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  })
+  return `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
+}
+
+// Stub localStorage / window / document for i18n.ts in Node.
+globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
+Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' }, configurable: true, writable: true })
+globalThis.document = { documentElement: { lang: 'zh-CN' } }
+
+const i18nUrl = loadTs('../src/i18n.ts')
+const i18n = await import(i18nUrl)
+const settingsNavUrl = loadTs('../src/pages/settingsNav.ts', { '../i18n': i18nUrl })
+const settingsNav = await import(settingsNavUrl)
+
+// 1. Admin group visibility: visible only to admins; exact 3 links with correct hrefs.
+{
+  i18n.setLang('zh-CN')
+  assert.equal(i18n.t('settings.group.admin'), '管理')
+
+  const memberNav = settingsNav.filterSettingsNav({ query: '', isAdmin: false, hasRecordings: false })
+  assert.equal(memberNav.groups.some((g) => g.id === 'admin'), false, 'non-admin must not see Administration group')
+  assert.equal(memberNav.links.length, 0, 'non-admin without recordings has no page links')
+
+  const memberSearch = settingsNav.filterSettingsNav({ query: '系统设置', isAdmin: false, hasRecordings: false })
+  assert.equal(memberSearch.links.length, 0, 'non-admin search must not reveal admin links')
+
+  const memberRecNav = settingsNav.filterSettingsNav({ query: '', isAdmin: false, hasRecordings: true })
+  assert.equal(memberRecNav.groups.some((g) => g.id === 'admin'), false, 'non-admin with recordings still has no Administration group')
+  assert.deepEqual(
+    memberRecNav.links.map((l) => ({ id: l.id, group: l.group, href: l.href })),
+    [{ id: 'recordings', group: 'terminal', href: '/recordings' }],
+    'recordings link appears under Terminal when enabled',
+  )
+
+  const adminNav = settingsNav.filterSettingsNav({ query: '', isAdmin: true, hasRecordings: false })
+  const adminGroup = adminNav.groups.find((g) => g.id === 'admin')
+  assert.ok(adminGroup, 'admin must see Administration group')
+  assert.equal(adminGroup.labelKey, 'settings.group.admin')
+  assert.deepEqual(
+    adminGroup.links.map((l) => ({ id: l.id, href: l.href, iconKey: l.iconKey })),
+    [
+      { id: 'users', href: '/admin/users', iconKey: 'users' },
+      { id: 'audit', href: '/admin/audit', iconKey: 'scroll' },
+      { id: 'sysconf', href: '/admin/settings', iconKey: 'serverCog' },
+    ],
+    'admin group exposes Users, Audit log, and System settings with exact hrefs and icons',
+  )
+
+  // zh-CN search finds each admin entry and the group itself.
+  assert.ok(
+    settingsNav.filterSettingsNav({ query: '用户', isAdmin: true, hasRecordings: false }).links.some((l) => l.href === '/admin/users'),
+    'zh-CN search finds Users',
+  )
+  assert.ok(
+    settingsNav.filterSettingsNav({ query: '审计日志', isAdmin: true, hasRecordings: false }).links.some((l) => l.href === '/admin/audit'),
+    'zh-CN search finds Audit log',
+  )
+  assert.ok(
+    settingsNav.filterSettingsNav({ query: '系统设置', isAdmin: true, hasRecordings: false }).links.some((l) => l.href === '/admin/settings'),
+    'zh-CN search finds System settings',
+  )
+  assert.equal(
+    settingsNav.filterSettingsNav({ query: '管理', isAdmin: true, hasRecordings: false }).links.length,
+    3,
+    'zh-CN search for 管理 matches all 3 admin items',
+  )
+
+  // en copy & search.
+  i18n.setLang('en')
+  assert.equal(i18n.t('settings.group.admin'), 'Administration')
+  assert.ok(
+    settingsNav.filterSettingsNav({ query: 'users', isAdmin: true, hasRecordings: false }).links.some((l) => l.href === '/admin/users'),
+    'en search finds Users',
+  )
+  assert.ok(
+    settingsNav.filterSettingsNav({ query: 'audit', isAdmin: true, hasRecordings: false }).links.some((l) => l.href === '/admin/audit'),
+    'en search finds Audit log',
+  )
+  assert.ok(
+    settingsNav.filterSettingsNav({ query: 'system settings', isAdmin: true, hasRecordings: false }).links.some((l) => l.href === '/admin/settings'),
+    'en search finds System settings',
+  )
+  assert.equal(
+    settingsNav.filterSettingsNav({ query: 'administration', isAdmin: true, hasRecordings: false }).links.length,
+    3,
+    'en search for Administration matches all 3 admin items',
+  )
+  assert.ok(
+    settingsNav.filterSettingsNav({ query: 'recordings', isAdmin: false, hasRecordings: true }).links.some((l) => l.href === '/recordings'),
+    'en search finds Recordings when enabled',
+  )
+}
+
+// 2. Icon consistency across left icon rail, sidebar, Settings modal admin group, and phone More section.
+{
+  const workbenchSrc = readFileSync(fileURLToPath(new URL('../src/workbench.tsx', import.meta.url)), 'utf8')
+  const appSrc = readFileSync(fileURLToPath(new URL('../src/app.tsx', import.meta.url)), 'utf8')
+  const settingsSrc = readFileSync(fileURLToPath(new URL('../src/pages/Settings.tsx', import.meta.url)), 'utf8')
+
+  assert.match(workbenchSrc, /key:\s*'sysconf'[^}]*href:\s*'\/admin\/settings'[^}]*<ServerCog\b/, 'left icon rail uses ServerCog for System settings')
+  assert.equal(workbenchSrc.includes('SlidersHorizontal'), false, 'workbench rail no longer uses SlidersHorizontal for System settings')
+
+  assert.match(appSrc, /key:\s*'sysconf'[^}]*href:\s*'\/admin\/settings'[^}]*<ServerCog\b/, 'Shell sidebar uses ServerCog for System settings')
+  assert.equal(appSrc.includes('SlidersHorizontal'), false, 'app Shell no longer uses SlidersHorizontal for System settings')
+
+  assert.match(settingsSrc, /case 'serverCog':\s*return <ServerCog\b/, 'Settings modal maps serverCog to ServerCog')
+  assert.match(settingsSrc, /case 'sliders':\s*return <SlidersHorizontal\b/, 'Settings modal General keeps SlidersHorizontal (distinct from ServerCog)')
+  assert.match(settingsSrc, /href="\/admin\/settings"[^>]*>\s*<ServerCog\b/, 'phone Settings More section uses ServerCog for System settings')
+
+  // Clicking a link item in SettingsWorkbench closes the dialog on plain primary click.
+  assert.match(settingsSrc, /className="sm-nav-item sm-nav-link"[\s\S]*?if \(isPlainPrimaryClick\(e\)\) onClose\?\.\(\)/, 'clicking admin nav link closes Settings modal')
+}
+
+// 3. Responsive CSS & touch targets >= 44px & .seg width: auto fixes.
+{
+  const css = readFileSync(fileURLToPath(new URL('../src/styles/app.css', import.meta.url)), 'utf8')
+  assert.ok(css.includes('.seg { display: inline-flex; padding: 2px; gap: 2px; border-radius: var(--r); background: var(--bg-subtle); box-shadow: inset 0 0 0 1px var(--line); width: 100%; max-width: 100%; }'), 'global .seg default width: 100% preserved')
+  assert.ok(css.includes('.admin-security-seg { flex: none; width: auto; align-self: center; }'), 'security policy .seg sets width: auto on desktop/tablet')
+  assert.ok(css.includes('.admin-security-seg { align-self: stretch; display: flex; width: 100%; }'), 'security policy .seg stretches full width below 760px')
+  assert.ok(css.includes('.admin-sys-seg { flex: none; width: auto; }'), 'system settings .seg sets width: auto on desktop/tablet')
+  assert.ok(css.includes('.admin-policy-seg { flex: none; width: auto; }'), 'corrald policy .seg sets width: auto on desktop/tablet')
+  assert.ok(css.includes('@media (pointer: coarse) { .sm-nav-item { min-height: 44px; min-width: 44px; } }'), 'Settings modal nav entries meet 44px touch target minimum')
+}
+
+// 4. Style guard: passes on real codebase and catches flex: none / flex: 0 0 auto without width: auto.
+{
+  const webRoot = fileURLToPath(new URL('..', import.meta.url))
+  const tsxSources = []
+  const walk = (d) => {
+    for (const n of readdirSync(d)) {
+      const p = join(d, n)
+      if (statSync(p).isDirectory()) walk(p)
+      else if (n.endsWith('.tsx')) tsxSources.push(readFileSync(p, 'utf8'))
+    }
+  }
+  walk(join(webRoot, 'src'))
+  const realCss = ['app.css', 'terminal.css'].map((f) => ({
+    name: f,
+    content: readFileSync(join(webRoot, 'src/styles', f), 'utf8'),
+  }))
+  assert.deepEqual(checkSegFlexRules(realCss, tsxSources), [], 'real stylesheets satisfy .seg flex+width guard')
+
+  // Synthetic regressions must fail.
+  const badFlexNone = checkSegFlexRules(
+    [{ name: 'test.css', content: '.demo-seg { flex: none; align-self: center; }' }],
+    ['<div className="seg demo-seg" />'],
+  )
+  assert.equal(badFlexNone.length, 1, 'guard catches flex: none without width: auto')
+
+  const badFlexZero = checkSegFlexRules(
+    [{ name: 'test.css', content: '.seg.inline-pick { flex: 0 0 auto; }' }],
+    [],
+  )
+  assert.equal(badFlexZero.length, 1, 'guard catches flex: 0 0 auto on .seg.<mod> without width: auto')
+
+  const badOnlyScopedWidth = checkSegFlexRules(
+    [{ name: 'test.css', content: '.panel-seg { flex: none; } .panel.is-desk .panel-seg { width: auto; }' }],
+    ['<div className="seg panel-seg" />'],
+  )
+  assert.equal(badOnlyScopedWidth.length, 1, 'guard rejects width: auto that only applies under .is-desk')
+
+  // Valid patterns must pass.
+  const validCases = checkSegFlexRules(
+    [
+      {
+        name: 'test.css',
+        content: [
+          '.demo-seg { flex: none; width: auto; }',
+          '.seg.inline-pick { flex: 0 0 auto; width: auto; }',
+          '.seg-marks .agent-glyph { flex: none; }',
+          '@media (max-width: 759.98px) { .demo-seg { width: 100%; } }',
+        ].join('\n'),
+      },
+    ],
+    ['<div className="seg demo-seg" />', '<div className="seg seg-marks" />'],
+  )
+  assert.deepEqual(validCases, [], 'guard accepts valid width: auto rules and descendant flex: none')
+}
+
+console.log('admin-ux: all tests passed')

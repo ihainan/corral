@@ -1,8 +1,8 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { ArrowLeft, Bot, Brain, ChevronDown, ChevronRight, Film, Gauge, Keyboard, KeyRound, Languages, LogOut, Minus, Plus, ScrollText, Search, SlidersHorizontal, SquareTerminal, User, Users, X } from 'lucide-react'
+import { ArrowLeft, Bot, Brain, ChevronDown, ChevronRight, Film, Gauge, Keyboard, KeyRound, Languages, LogOut, Minus, Plus, ScrollText, Search, ServerCog, SlidersHorizontal, SquareTerminal, User, Users, X } from 'lucide-react'
 import { disablePush, enablePush, pushState, syncPush, type PushState } from '../push'
 import { api, ApiError, authGen, errorText, type Me } from '../api'
-import { getLang, hasKey, setLang, t, type I18nKey, type Lang } from '../i18n'
+import { getLang, hasKey, setLang, t, type Lang } from '../i18n'
 import { reloadPage } from '../leaveGuard'
 import { savePrefStrict, setPrefs, setPrefsNow, usePrefs } from '../prefs'
 import { triggerCorraldHintsCheck } from '../corraldApi'
@@ -10,6 +10,8 @@ import { navigate } from '../router'
 import { rememberSettingsScroll, signOut, takeSettingsScroll, useSession } from '../app'
 import { Confirm, Dialog, DialogHead, Field, isCoarse, LoadError, useToast } from '../components/ui'
 import { AppLink } from '../components/AppLink'
+import { isPlainPrimaryClick } from '../linkPolicy'
+import { filterSettingsNav, SETTINGS_CATS, type SettingsCatId, type SettingsIconKey } from './settingsNav'
 import { CurrentScheme, SchemeDialog } from '../terminal/SchemePicker'
 import { TwoStepSetting } from './TwoStep'
 import { ssoErrorText } from './Auth'
@@ -44,28 +46,32 @@ function useDesktopSettings(): boolean {
   return ok
 }
 
-export type SettingsCatId = 'general' | 'chat' | 'terminal' | 'touch' | 'account' | 'subscriptions'
-interface SettingsCatDef {
-  id: SettingsCatId
-  group: 'general' | 'terminal' | 'account'
-  labelKey: I18nKey
-  keywords: string
-  icon: (p: { size: number; strokeWidth: number; 'aria-hidden': true }) => ReactNode
-}
+export type { SettingsCatId } from './settingsNav'
 
-const SETTINGS_CATS: SettingsCatDef[] = [
-  { id: 'general', group: 'general', labelKey: 'settings.cat.general', keywords: 'appearance theme dark light system language confirm leave close tab cmd+w ctrl+w 中文 english 外观 主题 深色 浅色 语言 关闭 离开 确认 误关', icon: (p) => <SlidersHorizontal {...p} /> },
-  { id: 'chat', group: 'general', labelKey: 'settings.cat.chat', keywords: 'chat mode agents composer enter send newline pinned thought thinking translate summarize model api key chime sound bell tone notification push alert subagent delay webhook failed done 对话 智能体 回车 换行 置顶 思考 翻译 总结 模型 密钥 提示音 铃声 推送 通知 子智能体 延迟 出错 完成 终端 响铃', icon: (p) => <Bot {...p} /> },
-  { id: 'terminal', group: 'terminal', labelKey: 'settings.cat.terminal', keywords: 'terminal theme scheme color font size webgl screen reader clipboard option meta alt 终端 配色 字体 剪贴板 读屏', icon: (p) => <SquareTerminal {...p} /> },
-  { id: 'touch', group: 'terminal', labelKey: 'settings.cat.touch', keywords: 'touch keybar keyboard custom keys macro 触控 键栏 按键 自定义 快捷键', icon: (p) => <Keyboard {...p} /> },
-  { id: 'account', group: 'account', labelKey: 'settings.cat.account', keywords: 'account profile display name password sso oidc 2fa totp two step sign out logout notices helper daemon corrald hint 账户 密码 登录 两步验证 退出 声明 辅助进程 提示', icon: (p) => <User {...p} /> },
-  { id: 'subscriptions', group: 'account', labelKey: 'settings.cat.subscriptions', keywords: 'subscriptions quota usage limit plan claude codex antigravity gemini weekly five hour reset 订阅 额度 用量 套餐 重置', icon: (p) => <Gauge {...p} /> },
-]
-const SETTINGS_GROUPS: { id: 'general' | 'terminal' | 'account'; labelKey: I18nKey }[] = [
-  { id: 'general', labelKey: 'settings.group.general' },
-  { id: 'terminal', labelKey: 'settings.group.terminal' },
-  { id: 'account', labelKey: 'settings.group.account' },
-]
+function renderSettingsIcon(key: SettingsIconKey, p: { size: number; strokeWidth: number; 'aria-hidden': true; className?: string }): ReactNode {
+  switch (key) {
+    case 'sliders':
+      return <SlidersHorizontal {...p} />
+    case 'bot':
+      return <Bot {...p} />
+    case 'terminal':
+      return <SquareTerminal {...p} />
+    case 'keyboard':
+      return <Keyboard {...p} />
+    case 'film':
+      return <Film {...p} />
+    case 'user':
+      return <User {...p} />
+    case 'gauge':
+      return <Gauge {...p} />
+    case 'users':
+      return <Users {...p} />
+    case 'scroll':
+      return <ScrollText {...p} />
+    case 'serverCog':
+      return <ServerCog {...p} />
+  }
+}
 
 // As the terminal's menu sets it (one point at a time).
 const FONT_MIN = 9
@@ -351,14 +357,16 @@ function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; in
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
-  const q = query.trim().toLowerCase()
-  const matchedCats = useMemo(() => {
-    if (!q) return SETTINGS_CATS
-    return SETTINGS_CATS.filter((c) => t(c.labelKey).toLowerCase().includes(q) || c.keywords.toLowerCase().includes(q))
-  }, [q])
+  const isAdmin = me?.role === 'admin'
+  const hasRecordings = !!boot?.recordings
+  const { cats: matchedCats, links: matchedLinks, groups: navGroups } = useMemo(
+    () => filterSettingsNav({ query, isAdmin, hasRecordings }),
+    [query, isAdmin, hasRecordings],
+  )
 
   const activeCat = matchedCats.some((c) => c.id === cat) ? cat : (matchedCats[0]?.id ?? cat)
   const activeDef = SETTINGS_CATS.find((c) => c.id === activeCat) ?? SETTINGS_CATS[0]
+  const crumbLabel = matchedCats.length > 0 ? t(activeDef.labelKey) : navGroups[0] ? t(navGroups[0].labelKey) : t(activeDef.labelKey)
 
   const selectCat = (id: SettingsCatId) => {
     setCat(id)
@@ -671,28 +679,38 @@ function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; in
           </label>
         </div>
         <nav className="sm-nav" aria-label={t('settings.title')}>
-          {SETTINGS_GROUPS.map((g) => {
-            const items = matchedCats.filter((c) => c.group === g.id)
-            if (!items.length) return null
-            return (
-              <div key={g.id} className="sm-group">
-                <div className="sm-group-label">{t(g.labelKey)}</div>
-                {items.map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    className="sm-nav-item"
-                    aria-current={activeCat === item.id ? 'page' : undefined}
-                    onClick={() => selectCat(item.id)}
-                  >
-                    {item.icon({ size: 15, strokeWidth: 1.75, 'aria-hidden': true })}
-                    <span>{t(item.labelKey)}</span>
-                  </button>
-                ))}
-              </div>
-            )
-          })}
-          {matchedCats.length === 0 && <p className="sm-empty">{t('settings.searchNone')}</p>}
+          {navGroups.map((g) => (
+            <div key={g.id} className="sm-group">
+              <div className="sm-group-label">{t(g.labelKey)}</div>
+              {g.cats.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className="sm-nav-item"
+                  aria-current={matchedCats.length > 0 && activeCat === item.id ? 'page' : undefined}
+                  onClick={() => selectCat(item.id)}
+                >
+                  {renderSettingsIcon(item.iconKey, { size: 15, strokeWidth: 1.75, 'aria-hidden': true })}
+                  <span>{t(item.labelKey)}</span>
+                </button>
+              ))}
+              {g.links.map((link) => (
+                <AppLink
+                  key={link.id}
+                  href={link.href}
+                  className="sm-nav-item sm-nav-link"
+                  onClick={(e) => {
+                    if (isPlainPrimaryClick(e)) onClose?.()
+                  }}
+                >
+                  {renderSettingsIcon(link.iconKey, { size: 15, strokeWidth: 1.75, 'aria-hidden': true })}
+                  <span>{t(link.labelKey)}</span>
+                  <ChevronRight size={13} className="sm-nav-chev" aria-hidden="true" />
+                </AppLink>
+              ))}
+            </div>
+          ))}
+          {matchedCats.length === 0 && matchedLinks.length === 0 && <p className="sm-empty">{t('settings.searchNone')}</p>}
         </nav>
       </aside>
       <div className="sm-main">
@@ -700,7 +718,7 @@ function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; in
           <div className="sm-crumb">
             <span className="sm-crumb-root">{t('settings.title')}</span>
             <span className="sm-crumb-sep" aria-hidden="true">/</span>
-            <span className="sm-crumb-cur">{t(activeDef.labelKey)}</span>
+            <span className="sm-crumb-cur">{crumbLabel}</span>
           </div>
           {modal && onClose && (
             <button type="button" className="icon-btn sm-close" onClick={onClose} aria-label={t('common.close')} title={t('common.close')}>
@@ -709,7 +727,35 @@ function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; in
           )}
         </header>
         <div className="sm-body" ref={bodyRef}>
-          {matchedCats.length > 0 ? renderCategory(activeCat) : <p className="sm-empty">{t('settings.searchNone')}</p>}
+          {matchedCats.length > 0 ? (
+            renderCategory(activeCat)
+          ) : matchedLinks.length > 0 ? (
+            navGroups
+              .filter((g) => g.links.length > 0)
+              .map((g) => (
+                <section key={g.id} className="section">
+                  <h2>{t(g.labelKey)}</h2>
+                  <div className="settings-group">
+                    {g.links.map((link) => (
+                      <AppLink
+                        key={link.id}
+                        href={link.href}
+                        className="setting setting-link"
+                        onClick={(e) => {
+                          if (isPlainPrimaryClick(e)) onClose?.()
+                        }}
+                      >
+                        {renderSettingsIcon(link.iconKey, { size: 16, strokeWidth: 1.75, 'aria-hidden': true, className: 'row-icon' })}
+                        <span className="setting-label"><span>{t(link.labelKey)}</span></span>
+                        <ChevronRight size={15} className="chev" aria-hidden="true" />
+                      </AppLink>
+                    ))}
+                  </div>
+                </section>
+              ))
+          ) : (
+            <p className="sm-empty">{t('settings.searchNone')}</p>
+          )}
         </div>
       </div>
       {schemesOpen && <SchemeDialog onClose={() => setSchemesOpen(false)} />}
@@ -793,7 +839,7 @@ export function SettingsPage() {
                   <ChevronRight size={16} className="chev" />
                 </AppLink>
                 <AppLink className="setting setting-link" href="/admin/settings" onClick={morePage}>
-                  <SlidersHorizontal size={18} strokeWidth={1.75} className="row-icon" />
+                  <ServerCog size={18} strokeWidth={1.75} className="row-icon" />
                   <span className="setting-label">{t('nav.systemSettings')}</span>
                   <ChevronRight size={16} className="chev" />
                 </AppLink>
