@@ -2079,7 +2079,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     // is no name.)
     const title = ((isCodex(row.a.agent) || isAgy(row.a.agent)) && row.a.thread_title) || (convo.bind?.pane === row.a.pane_id && convoTitle) || paneName(row.a) || dirName(row.a.cwd)
     const tasks = mergeRowTasks(tasksOf(row), liveConvoRunning, { blocked: reconciled.sideStatus === 'blocked', lost: row.lost })
-    return { where: row.ws === '~' ? '' : row.ws, title, status: reconciled.viewStatus, bg: reconciled.bg, dialog: reconciled.dialog, cmds: cmdsOf(row), tasks, other: readsLog(row.a.agent) ? undefined : row.a.agent, program: row.a.agent }
+    return { where: row.ws === '~' ? '' : row.ws, cwd: row.a.cwd, title, status: reconciled.viewStatus, bg: reconciled.bg, dialog: reconciled.dialog, cmds: cmdsOf(row), tasks, other: readsLog(row.a.agent) ? undefined : row.a.agent, program: row.a.agent }
   }, [herdr, row, reconciled, convo.bind, convo.agentStatus, convo.waitingFor, convo.bgCmds, convo.bgAgents, convo.failing, convoTitle, convo.entries, liveConvoRunning])
   // (The tab of the agents' page says which conversation is in front.)
   useEffect(() => {

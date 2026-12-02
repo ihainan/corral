@@ -179,6 +179,7 @@ type Running struct {
 	// Claude Code said when it set it going), to be looked at.
 	Cmd       string `json:"cmd,omitempty"`
 	CmdCut    bool   `json:"cmd_cut,omitempty"` // true when Cmd was truncated/incomplete (disables synthetic CLI upgrade)
+	Cwd       string `json:"cwd,omitempty"`     // working directory recorded in the conversation log when started
 	Out       string `json:"out,omitempty"`
 	Output    string `json:"output,omitempty"`     // recent output captured from the conversation log (e.g. BashOutput/TaskOutput)
 	OutputCut bool   `json:"output_cut,omitempty"` // true when Output was truncated to its tail
@@ -258,6 +259,7 @@ type Event struct {
 	// (task) what it was ("cmd", "agent", "monitor"), how it ended
 	// ("done", "failed", "stopped", "waiting") and its exit code, if said.
 	Task   string `json:"task,omitempty"`
+	TaskID string `json:"task_id,omitempty"`
 	Status string `json:"status,omitempty"`
 	Code   *int   `json:"code,omitempty"`
 }

@@ -23,7 +23,7 @@ const {
   visibleChildTasks,
   splitIdleChildRows,
 } = order
-const { mergeRowTasks, findBgCmdLogOutput, resolveBgCmdPanel } = side
+const { mergeRowTasks, findBgCmdLogOutput, findBgCmdExitInfo, extractRedirectFiles, resolveBgCmdPanel } = side
 
 const matchQuery = (q, ...fields) => {
   const needle = q.trim().toLowerCase()
@@ -248,14 +248,127 @@ function makeRow(partial) {
   for (const key of [
     'convo.readOnly',
     'convo.bgStartedLabel',
+    'convo.bgCwdLabel',
     'convo.bgStatusLabel',
     'convo.bgOutUnreadable',
+    'convo.bgOutEmptyRunning',
+    'convo.bgOutEmptyEnded',
+    'convo.bgOutRedirects',
     'convo.bgStatusRunning',
     'convo.bgStatusEnded',
+    'convo.bgStatusEndedCode',
+    'convo.bgStatusFailed',
+    'convo.bgStatusFailedCode',
+    'convo.bgStatusStopped',
+    'convo.bgTook',
   ]) {
     const rx = new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g')
     assert.equal(i18nTs.match(rx)?.length, 2, `i18n.ts must define ${key} in both zh and en`)
   }
+
+  // Open-whole button is gated on non-empty output file (never shown for 0-byte empty files).
+  assert.ok(bgFn.includes('const hasNonEmptyOutFile = !!out && !!read && read.size > 0 && !!read.text && !readErr'), 'must guard bgOpenWhole on read.size > 0')
+  assert.ok(bgFn.includes('hasNonEmptyOutFile && acts?.tail'), 'bgOpenWhole must only show for non-empty output files')
+
+  // Responsive CSS guards: mobile full-screen file preview + mobile code block sizing & no overflow.
+  const appCss = readFileSync(fileURLToPath(new URL('../src/styles/app.css', import.meta.url)), 'utf8')
+  const termCss = readFileSync(fileURLToPath(new URL('../src/styles/terminal.css', import.meta.url)), 'utf8')
+  assert.match(
+    appCss,
+    /@media\s*\(max-width:\s*520px\)\s*\{[\s\S]*?\.sheet-mode\s+\.dialog\.text-preview-dialog\s*\{[^}]*height:\s*var\(--vv-h,\s*100dvh\)[^}]*border-radius:\s*0/,
+    'mobile text preview dialog must be full-screen so half of BgPanel is not left behind a gray scrim',
+  )
+  assert.match(
+    termCss,
+    /@media\s*\(max-width:\s*640px\)\s*\{[\s\S]*?\.bg-cmd-text\s*\{[^}]*font-size:\s*var\(--fs-note\)/,
+    'mobile command code block must adapt typography on narrow viewports',
+  )
+}
+
+// 6. extractRedirectFiles: detects >, >>, tee files while ignoring /dev/null,
+// 2>&1, dynamic vars, heredoc script creation, non-shell heredocs, and unresolvable relative paths.
+{
+  const heredocScript = [
+    "cd /home/alice/work/scan && cat <<'EOF' > /tmp/run-scan.sh",
+    ': > all.txt',
+    'for h in a b; do',
+    '  probe "$h" >> all.txt 2>&1',
+    '  echo "done $h" >> scan.log',
+    '  noise > /dev/null 2>&1',
+    '  echo "$h" > "$DYNAMIC_FILE"',
+    'done',
+    'EOF',
+    'bash /tmp/run-scan.sh',
+  ].join('\n')
+  const files = extractRedirectFiles(heredocScript)
+  assert.deepEqual(
+    files.map((f) => [f.name, f.path, f.display]),
+    [
+      ['all.txt', '/home/alice/work/scan/all.txt', 'all.txt'],
+      ['scan.log', '/home/alice/work/scan/scan.log', 'scan.log'],
+    ],
+  )
+
+  // tee with flags + sequential cd segments on one line.
+  const teeAndCd = 'echo start > first.log && cd sub && ./run | tee -a second.log /tmp/third.log > /dev/null'
+  assert.deepEqual(
+    extractRedirectFiles(teeAndCd, '/srv/app').map((f) => f.path),
+    ['/srv/app/first.log', '/srv/app/sub/second.log', '/tmp/third.log'],
+  )
+
+  // Relative path with NO cd and NO sessionCwd must NOT be guessed.
+  assert.deepEqual(extractRedirectFiles('echo hi > rel.txt'), [])
+  // Absolute path works even without sessionCwd.
+  assert.deepEqual(extractRedirectFiles('echo hi > /tmp/out.log').map((f) => f.path), ['/tmp/out.log'])
+
+  // Non-shell heredoc (Python comparison `if x > 0:`) and `[[ a > b ]]` must not produce bogus files.
+  const pyCmd = [
+    "python3 - <<'PY'",
+    'if x > 0:',
+    '    y = a >> 1',
+    'PY',
+    'if [[ foo > bar ]]; then echo ok > /dev/null; fi',
+  ].join('\n')
+  assert.deepEqual(extractRedirectFiles(pyCmd, '/srv/app'), [])
+}
+
+// 7. findBgCmdExitInfo & resolveBgCmdPanel capture cwd, exit code, and duration after ending.
+{
+  const entries = [
+    {
+      ts: '2026-12-02T10:15:30.000Z',
+      parts: [
+        {
+          kind: 'event',
+          event: { kind: 'task', task: 'cmd', task_id: 'b42', status: 'failed', code: 2, text: 'Run scan' },
+        },
+      ],
+    },
+  ]
+  const exit = findBgCmdExitInfo(entries, 'b42', 'Run scan', 'bash scan.sh', '2026-12-02T10:00:00.000Z')
+  assert.deepEqual(exit, {
+    status: 'failed',
+    code: 2,
+    endedAt: '2026-12-02T10:15:30.000Z',
+    durationMs: 15 * 60 * 1000 + 30 * 1000,
+  })
+
+  const res = resolveBgCmdPanel({
+    bgCmd: {
+      id: 'b42',
+      kind: 'cmd',
+      what: 'Run scan',
+      cmd: 'bash scan.sh >> scan.log 2>&1',
+      ts: '2026-12-02T10:00:00.000Z',
+    },
+    running: [],
+    entries,
+    sessionCwd: '/home/alice/repo',
+  })
+  assert.equal(res.gone, true)
+  assert.equal(res.cwd, '/home/alice/repo')
+  assert.deepEqual(res.exitInfo, exit)
+  assert.deepEqual(res.redirectFiles.map((f) => f.path), ['/home/alice/repo/scan.log'])
 }
 
 console.log('test-bg-cmd-rows: ok')

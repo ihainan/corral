@@ -36,6 +36,7 @@ export interface RunningTaskLike {
   note?: string
   cmd?: string
   cmd_cut?: boolean
+  cwd?: string
   out?: string
   output?: string
   output_cut?: boolean
@@ -46,18 +47,42 @@ export interface RunningTaskLike {
 export interface LogToolPartLike {
   kind: string
   tool?: {
+    id?: string
     name: string
     detail?: string
+    done?: boolean
     error?: boolean
     result?: string
     result_tail?: string
     truncated?: boolean
   }
+  event?: {
+    kind: string
+    task?: string
+    task_id?: string
+    status?: string
+    code?: number
+    text?: string
+  }
 }
 
 export interface LogEntryLike {
   gone?: boolean
+  ts?: string
   parts: readonly LogToolPartLike[]
+}
+
+export interface RedirectFile {
+  name: string
+  path: string
+  display: string
+}
+
+export interface BgCmdExitInfo {
+  status: 'done' | 'failed' | 'stopped'
+  code?: number
+  endedAt?: string
+  durationMs?: number
 }
 
 export interface EntryLike {
@@ -636,6 +661,208 @@ export interface AgentMarkInput {
 
 const BG_LOG_OUTPUT_TAG = /<output>([\s\S]*?)<\/output>/
 const BG_LOG_OUTPUT_MAX = 16 * 1024
+const MAX_REDIRECT_FILES = 8
+
+const IGNORED_REDIRECT_PATHS = new Set(['/dev/null', '/dev/stdout', '/dev/stderr', '/dev/stdin', '/dev/tty'])
+const UNSAFE_SHELL_TOKEN = /[$`*?[\]{}()<>|;&\n\r]/
+const VALID_REDIRECT_PATH = /^[~./A-Za-z0-9_+-][~./A-Za-z0-9_@%+=:,.-]*$/
+const NON_SHELL_HEREDOC = /\b(?:python[23]?|node|perl|ruby|awk|gawk|jq|sqlite3|psql|mysql)\b|>\s*[^\s;|&]+\.(?:py|js|ts|mjs|cjs|rb|pl|awk|sql|json|yaml|yml|toml|md|txt)\b/i
+
+function normalizePosixPath(p: string): string {
+  const isHome = p === '~' || p.startsWith('~/')
+  const isAbs = p.startsWith('/')
+  const body = isHome ? p.slice(2) : isAbs ? p.slice(1) : p
+  const segs: string[] = []
+  for (const s of body.split('/')) {
+    if (!s || s === '.') continue
+    if (s === '..') {
+      if (segs.length && segs[segs.length - 1] !== '..') segs.pop()
+      else if (!isAbs && !isHome) segs.push('..')
+    } else {
+      segs.push(s)
+    }
+  }
+  if (isHome) return segs.length ? '~/' + segs.join('/') : '~'
+  if (isAbs) return '/' + segs.join('/')
+  return segs.join('/')
+}
+
+function resolveAgainstDir(raw: string, baseDir: string | undefined): string | null {
+  if (raw.startsWith('/')) return normalizePosixPath(raw)
+  if (raw === '~' || raw.startsWith('~/')) return normalizePosixPath(raw)
+  if (!baseDir) return null
+  const base = baseDir.trim()
+  if (!base || (!base.startsWith('/') && base !== '~' && !base.startsWith('~/'))) return null
+  return normalizePosixPath(base.replace(/\/+$/, '') + '/' + raw)
+}
+
+function unquoteShellArg(token: string): string | null {
+  const t = token.trim()
+  if (!t) return null
+  if ((t.startsWith("'") && t.endsWith("'") && t.length >= 2) || (t.startsWith('"') && t.endsWith('"') && t.length >= 2)) {
+    const inner = t.slice(1, -1)
+    if (t.startsWith('"') && /[$`]/.test(inner)) return null
+    return inner.trim() || null
+  }
+  return t
+}
+
+function cleanRedirectTarget(rawToken: string): string | null {
+  const unq = unquoteShellArg(rawToken)
+  if (!unq) return null
+  if (unq === '-' || unq.startsWith('-')) return null
+  if (unq.startsWith('&') || /^https?:\/\//i.test(unq)) return null
+  if (IGNORED_REDIRECT_PATHS.has(unq) || unq.startsWith('/dev/fd/')) return null
+  if (UNSAFE_SHELL_TOKEN.test(unq)) return null
+  if (/^\d+$/.test(unq)) return null
+  // Unquoted tokens must look like a plain file path (no stray trailing punctuation).
+  const wasQuoted = rawToken.startsWith("'") || rawToken.startsWith('"')
+  if (!wasQuoted && (!VALID_REDIRECT_PATH.test(unq) || /[:,]$/.test(unq))) return null
+  return unq
+}
+
+function splitShellSegments(line: string): string[] {
+  const segs: string[] = []
+  let cur = ''
+  let quote: "'" | '"' | '' = ''
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]
+    if (quote) {
+      cur += ch
+      if (ch === '\\' && quote === '"' && i + 1 < line.length) {
+        cur += line[++i]
+      } else if (ch === quote) {
+        quote = ''
+      }
+      continue
+    }
+    if (ch === '\\' && i + 1 < line.length) {
+      cur += ch + line[++i]
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      cur += ch
+      continue
+    }
+    if (ch === '#') {
+      if (i === 0 || /\s/.test(line[i - 1])) break
+    }
+    if (ch === ';') {
+      segs.push(cur)
+      cur = ''
+      continue
+    }
+    if ((ch === '&' && line[i + 1] === '&') || (ch === '|' && line[i + 1] === '|')) {
+      segs.push(cur)
+      cur = ''
+      i++
+      continue
+    }
+    cur += ch
+  }
+  if (cur) segs.push(cur)
+  return segs
+}
+
+// extractRedirectFiles conservatively extracts concrete files that a shell
+// command writes to via output redirection (>, >>, >|, &>, &>>, 1>, 2>) or
+// `tee`, resolving relative paths against `cd` directives in the command or
+// sessionCwd. Unresolvable, dynamic ($VAR), /dev/null, and FD targets (2>&1)
+// are skipped so we never guess.
+export function extractRedirectFiles(cmd: string | undefined, sessionCwd?: string): RedirectFile[] {
+  if (!cmd || !cmd.trim()) return []
+  let baseDir = sessionCwd?.trim() ? normalizePosixPath(sessionCwd.trim()) : undefined
+  if (baseDir && !baseDir.startsWith('/') && baseDir !== '~' && !baseDir.startsWith('~/')) baseDir = undefined
+  const seen = new Set<string>()
+  const out: RedirectFile[] = []
+
+  const addFile = (rawToken: string) => {
+    if (out.length >= MAX_REDIRECT_FILES) return
+    const cleaned = cleanRedirectTarget(rawToken)
+    if (!cleaned) return
+    const resolved = resolveAgainstDir(cleaned, baseDir)
+    if (!resolved || seen.has(resolved)) return
+    seen.add(resolved)
+    const slash = resolved.lastIndexOf('/')
+    const name = slash >= 0 ? resolved.slice(slash + 1) : resolved
+    if (!name || name === '.' || name === '..') return
+    const display = !cleaned.startsWith('/') && !cleaned.startsWith('~/') ? cleaned : resolved.replace(/^\/(?:home|Users)\/[^/]+(?=\/|$)|^\/root(?=\/|$)/, '~')
+    out.push({ name, path: resolved, display })
+  }
+
+  const lines = cmd.split(/\r?\n/)
+  let skipHeredocDelim: string | null = null
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim()
+    if (skipHeredocDelim !== null) {
+      if (trimmed === skipHeredocDelim) skipHeredocDelim = null
+      continue
+    }
+    if (!trimmed || trimmed.startsWith('#')) continue
+
+    // Check for heredoc start (<<EOF / <<'EOF' / <<-EOF), not <<< here-string.
+    const hd = /(?:^|[^<])<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_-]*)['"]?/.exec(rawLine)
+    if (hd) {
+      if (NON_SHELL_HEREDOC.test(rawLine)) {
+        skipHeredocDelim = hd[1]
+      }
+      // Track `cd <dir>` before the heredoc on the same line, but do not treat
+      // the heredoc's own `> script.sh` target as command output.
+      const beforeHd = rawLine.slice(0, hd.index)
+      const cdBefore = /(?:^|[;&|]\s*|\s)cd\s+('[^']+'|"[^"]+"|[^\s;|&]+)/g
+      for (const m of beforeHd.matchAll(cdBefore)) {
+        const dir = unquoteShellArg(m[1])
+        if (dir && dir !== '-' && !UNSAFE_SHELL_TOKEN.test(dir)) {
+          const next = resolveAgainstDir(dir, baseDir)
+          if (next) baseDir = next
+        }
+      }
+      continue
+    }
+
+    for (const seg of splitShellSegments(rawLine)) {
+      const s = seg.trim()
+      if (!s) continue
+
+      const cdMatch = /^(?:cd)\s+('[^']+'|"[^"]+"|[^\s;|&]+)/.exec(s)
+      if (cdMatch) {
+        const dir = unquoteShellArg(cdMatch[1])
+        if (dir && dir !== '-' && !UNSAFE_SHELL_TOKEN.test(dir)) {
+          const next = resolveAgainstDir(dir, baseDir)
+          if (next) baseDir = next
+        }
+        continue
+      }
+
+      // Output redirections: >, >>, >|, &>, &>>, 1>, 1>>, 2>, 2>>
+      // Must follow start/whitespace/shell separator (never =, -, <, >) and not inside [[ ... ]].
+      const redirRe = /(?:^|[\s;|&():])(?:[12]?>>|[12]?>\||[12]?>|&>>|&>)\s*('[^']+'|"[^"]+"|[^\s;|&()<>#]+)/g
+      for (const m of s.matchAll(redirRe)) {
+        const before = s.slice(0, m.index ?? 0)
+        if (/\[\[[^\]]*$/.test(before)) continue
+        addFile(m[1])
+      }
+
+      // `tee [-a|-i|-p|--append]* <file>...`
+      const teeRe = /(?:^|[|(]\s*|\s)tee\b([^|)#\n]*)/g
+      for (const m of s.matchAll(teeRe)) {
+        const rest = m[1]
+        const tokRe = /'[^']+'|"[^"]+"|[^\s]+/g
+        for (const tm of rest.matchAll(tokRe)) {
+          const tok = tm[0]
+          if (tok === '--') continue
+          if (tok.startsWith('-')) continue
+          if (/^[12]?[<>]/.test(tok)) break
+          addFile(tok)
+        }
+      }
+    }
+  }
+
+  return out
+}
 
 function trimTail(text: string, max: number): { text: string; cut: boolean } {
   if (text.length <= max) return { text, cut: false }
@@ -673,18 +900,74 @@ export function findBgCmdLogOutput(
   return null
 }
 
+// findBgCmdExitInfo looks up the ended background command's exit status, exit
+// code, and elapsed duration from already-loaded conversation entries.
+export function findBgCmdExitInfo(
+  entries: readonly LogEntryLike[] | undefined,
+  taskId: string | undefined,
+  what?: string,
+  cmd?: string,
+  startTs?: string,
+): BgCmdExitInfo | null {
+  if (!entries?.length) return null
+  const id = (taskId ?? '').trim()
+  const startMs = startTs ? Date.parse(startTs) : NaN
+  const durationOf = (endTs?: string): number | undefined => {
+    const endMs = endTs ? Date.parse(endTs) : NaN
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) return undefined
+    return endMs - startMs
+  }
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i]
+    if (e.gone) continue
+    for (let j = e.parts.length - 1; j >= 0; j--) {
+      const p = e.parts[j]
+      if (p.kind === 'event' && p.event?.kind === 'task' && (p.event.task === 'cmd' || p.event.task === 'monitor')) {
+        const ev = p.event
+        if (ev.status !== 'done' && ev.status !== 'failed' && ev.status !== 'stopped') continue
+        const byId = !!id && !!ev.task_id && ev.task_id === id
+        const byText = !ev.task_id && !!ev.text && ((!!what && ev.text === what) || (!!cmd && ev.text === cmd))
+        if (!byId && !byText) continue
+        return {
+          status: ev.status,
+          code: ev.code,
+          endedAt: e.ts,
+          durationMs: durationOf(e.ts),
+        }
+      }
+      if (p.kind === 'tool' && p.tool && id && p.tool.id === id && p.tool.done) {
+        return {
+          status: p.tool.error ? 'failed' : 'done',
+          endedAt: e.ts,
+          durationMs: durationOf(e.ts),
+        }
+      }
+    }
+  }
+  return null
+}
+
 // resolveBgCmdPanel merges the opened background command snapshot with live
 // convo.running, hostCmds, agentTasks, and already-loaded conversation entries
 // so the read-only command panel always shows the richest available data
-// (full command, start time, running/ended state, and recent log output).
+// (full command, start time, working directory, running/ended state, exit info,
+// recent log output, and any detected redirected output files).
 export function resolveBgCmdPanel(opts: {
   bgCmd: RunningTaskLike
   running?: readonly RunningTaskLike[]
   hostCmds?: RowCmds
   agentTasks?: readonly RowTask[]
   entries?: readonly LogEntryLike[]
-}): { item: RunningTaskLike; gone: boolean; logOut: { text: string; cut: boolean } | null } {
-  const { bgCmd, running, hostCmds, agentTasks, entries } = opts
+  sessionCwd?: string
+}): {
+  item: RunningTaskLike
+  gone: boolean
+  logOut: { text: string; cut: boolean } | null
+  exitInfo: BgCmdExitInfo | null
+  cwd?: string
+  redirectFiles: RedirectFile[]
+} {
+  const { bgCmd, running, hostCmds, agentTasks, entries, sessionCwd } = opts
   const liveRun =
     running?.find((x) => x.kind === 'cmd' && x.id === bgCmd.id) ??
     (isSyntheticHostCmd(bgCmd.id)
@@ -696,6 +979,7 @@ export function resolveBgCmdPanel(opts: {
   const id = liveRun?.id ?? bgCmd.id
   const what = liveRun?.what || bgCmd.what || hostHit?.desc || hostHit?.title || ''
   const cmd = liveRun?.cmd || bgCmd.cmd || hostHit?.title || undefined
+  const cwd = liveRun?.cwd || bgCmd.cwd || sessionCwd || undefined
   const out = liveRun?.out || bgCmd.out || hostHit?.out || taskHit?.out || undefined
   const ts = liveRun?.ts || bgCmd.ts || (hostHit?.since ? new Date(hostHit.since).toISOString() : undefined) || (taskHit?.since ? new Date(taskHit.since).toISOString() : undefined)
   const note = liveRun?.note || bgCmd.note || undefined
@@ -704,6 +988,8 @@ export function resolveBgCmdPanel(opts: {
 
   const logOut = output ? { text: output, cut: outputCut } : findBgCmdLogOutput(entries, id)
   const gone = !liveRun && !hostHit && !(taskHit && taskHit.live !== false)
+  const exitInfo = gone ? findBgCmdExitInfo(entries, id, what, cmd, ts) : null
+  const redirectFiles = extractRedirectFiles(cmd, cwd)
 
   return {
     item: {
@@ -713,6 +999,7 @@ export function resolveBgCmdPanel(opts: {
       kind: 'cmd',
       what,
       cmd,
+      cwd,
       out,
       ts,
       note,
@@ -721,6 +1008,9 @@ export function resolveBgCmdPanel(opts: {
     },
     gone,
     logOut,
+    exitInfo,
+    cwd,
+    redirectFiles,
   }
 }
 

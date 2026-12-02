@@ -75,10 +75,12 @@ type Claude struct {
 	// running: work set going and left to itself (a command in the
 	// background, a subagent on its own), until it is told to have ended;
 	// runOrder keeps them as they were set going.
-	running  map[string]Running
-	bgOut    map[string]bgOutputEntry // latest log-captured output per background task ID
-	resultAt string                   // the time of the row whose results are being read
-	runOrder []string
+	running   map[string]Running
+	bgOut     map[string]bgOutputEntry // latest log-captured output per background task ID
+	resultAt  string                   // the time of the row whose results are being read
+	resultCwd string                   // the cwd of the row whose results are being read
+	lastCwd   string                   // latest cwd observed in the conversation log
+	runOrder  []string
 	// ranOut: told to have ended before what set it going was read (the
 	// log read from its middle, or a notice that came first), with the
 	// line it was told on (ranBefore: in a part of the log before this one).
@@ -166,6 +168,7 @@ type orphan struct {
 	b       claudeBlock
 	account json.RawMessage
 	at      string // (the time of the row it came in)
+	cwd     string // (the cwd of the row it came in)
 }
 
 type toolRef struct {
@@ -524,8 +527,10 @@ func (c *Claude) Prepend(other Parser) {
 	for id, r := range c.orphans {
 		if _, ok := o.tools[id]; ok {
 			o.resultAt = r.at
+			o.resultCwd = r.cwd
 			o.result(r.b, r.account)
 			o.resultAt = ""
+			o.resultCwd = ""
 			delete(c.orphans, id)
 		}
 	}
@@ -817,6 +822,7 @@ type claudeRow struct {
 	LogicalParent    string          `json:"logicalParentUuid"` // (across a compaction, where parentUuid is empty)
 	Retracted        []string        `json:"retractedMessageUuids"`
 	Timestamp        string          `json:"timestamp"`
+	Cwd              string          `json:"cwd"`
 	IsMeta           bool            `json:"isMeta"`
 	IsSidechain      bool            `json:"isSidechain"`
 	IsCompactSummary bool            `json:"isCompactSummary"`
@@ -1495,8 +1501,12 @@ func (c *Claude) user(r *claudeRow) {
 	}
 	var parts, notes []Part
 	pics := 0 // (the pictures of the row so far: which one each is, to be had again, ImageOf)
+	if cwd := strings.TrimSpace(clip(clean(r.Cwd), maxDetail)); cwd != "" {
+		c.lastCwd = cwd
+	}
 	c.resultAt = clip(r.Timestamp, 64)
-	defer func() { c.resultAt = "" }()
+	c.resultCwd = strings.TrimSpace(clip(clean(r.Cwd), maxDetail))
+	defer func() { c.resultAt, c.resultCwd = "", "" }()
 	for _, b := range blocks {
 		switch b.Type {
 		case "tool_result":
@@ -2267,6 +2277,9 @@ func (c *Claude) wroteFile(path string) {
 }
 
 func (c *Claude) assistant(r *claudeRow) {
+	if cwd := strings.TrimSpace(clip(clean(r.Cwd), maxDetail)); cwd != "" {
+		c.lastCwd = cwd
+	}
 	if ev := limitOf(r); ev != nil {
 		c.add(r, RoleNote, []Part{{Kind: KindEvent, Event: ev}})
 		return
@@ -2531,7 +2544,7 @@ func (c *Claude) result(b claudeBlock, account json.RawMessage) {
 			c.orphans = map[string]orphan{}
 		}
 		if len(c.orphans) < maxOrphans && b.ToolUseID != "" {
-			c.orphans[b.ToolUseID] = orphan{b, append(json.RawMessage(nil), account...), c.resultAt}
+			c.orphans[b.ToolUseID] = orphan{b, append(json.RawMessage(nil), account...), c.resultAt, c.resultCwd}
 			if !b.IsError {
 				c.taskSaid(taskOp{orphan: b.ToolUseID})
 			}
@@ -2842,6 +2855,11 @@ func (c *Claude) setGoing(t *Tool, account json.RawMessage, at, said string, cal
 		var ccut bool
 		r.Cmd, ccut = cut(clean(t.Detail), maxDetail)
 		r.CmdCut = t.detailCut || ccut
+		if cwd := c.resultCwd; cwd != "" {
+			r.Cwd = cwd
+		} else if c.lastCwd != "" {
+			r.Cwd = c.lastCwd
+		}
 		if m := bgOutFile.FindStringSubmatch(said); m != nil {
 			r.Out = clip(clean(m[1]), maxDetail)
 		}
@@ -3438,6 +3456,11 @@ func taskEnded(s string) *Event {
 		return nil
 	}
 	ev := &Event{Kind: EventTask, Task: map[string]string{"Background command": "cmd", "Agent": "agent", "Monitor": "monitor"}[m[1]]}
+	if idm := taskID.FindStringSubmatch(t); idm != nil {
+		if id := clip(strings.TrimSpace(idm[1]), maxID); id != "" && !strings.HasPrefix(id, "__orphan_summary") {
+			ev.TaskID = id
+		}
+	}
 	how := m[3]
 	switch {
 	case taskDone.MatchString(how):

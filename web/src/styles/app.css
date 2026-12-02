@@ -1211,8 +1211,8 @@ details.adv > .form { margin-top: 16px; }
 }
 .dialog.gch-dialog { max-width: min(1100px, calc(100vw - 32px)); width: 100%; height: min(900px, calc(var(--vv-h, 100dvh) - 32px)); }
 @media (max-width: 520px) {
-  .sheet-mode .dialog.text-preview-dialog { max-width: none; }
-  .sheet-mode .dialog.text-preview-dialog.is-html-preview { height: calc(var(--vv-h, 100dvh) - 24px); }
+  .sheet-mode .dialog.text-preview-dialog { max-width: none; height: var(--vv-h, 100dvh); max-height: var(--vv-h, 100dvh); border-radius: 0; padding-top: env(safe-area-inset-top, 0px); }
+  .sheet-mode .dialog.text-preview-dialog.is-html-preview { height: var(--vv-h, 100dvh); }
   .sheet-mode .dialog.gch-dialog { max-width: none; }
   /* (Its one action, refresh, beside the close as on a wide screen: not a row of its own.) */
   .gch-dialog .dlg-tools { order: 2; flex: none; margin-top: 0; }

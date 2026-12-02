@@ -2141,15 +2141,15 @@ func TestClaudeNarrationAsText(t *testing.T) {
 }
 
 func TestClaudeRunningBgOutput(t *testing.T) {
-	// 1. Background Bash with initial stdout, followed by BashOutput and TaskOutput updates.
+	// 1. Background Bash with initial stdout + cwd, followed by BashOutput and TaskOutput updates.
 	c := NewClaude()
 	c.Feed(lines(
-		`{"type":"assistant","uuid":"a1","timestamp":"2026-12-01T01:00:00Z","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"tail -f app.log","description":"Watch app log","run_in_background":true}}]}}`,
-		`{"type":"user","uuid":"r1","timestamp":"2026-12-01T01:00:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"Command running in background with ID: b42."}]},"toolUseResult":{"backgroundTaskId":"b42","stdout":"booting...\n"}}`,
+		`{"type":"assistant","uuid":"a1","timestamp":"2026-12-01T01:00:00Z","cwd":"/home/dev/project","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"tail -f app.log","description":"Watch app log","run_in_background":true}}]}}`,
+		`{"type":"user","uuid":"r1","timestamp":"2026-12-01T01:00:01Z","cwd":"/home/dev/project","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"Command running in background with ID: b42."}]},"toolUseResult":{"backgroundTaskId":"b42","stdout":"booting...\n"}}`,
 	))
 	got := c.Running()
-	if len(got) != 1 || got[0].ID != "b42" || got[0].Output != "booting..." || got[0].OutputCut {
-		t.Fatalf("initial bg output: %+v", got)
+	if len(got) != 1 || got[0].ID != "b42" || got[0].Cwd != "/home/dev/project" || got[0].Output != "booting..." || got[0].OutputCut {
+		t.Fatalf("initial bg output/cwd: %+v", got)
 	}
 
 	// BashOutput with structured stdout + stderr replaces recent output.
@@ -2198,5 +2198,25 @@ func TestClaudeRunningBgOutput(t *testing.T) {
 	got = later.Running()
 	if len(got) != 1 || got[0].ID != "b99" || got[0].Output != "latest chunk output" {
 		t.Fatalf("prepend kept newer BashOutput: %+v", got)
+	}
+
+	// 4. Task-notification end event preserves TaskID, Status, and exit Code.
+	c.Feed(lines(
+		`{"type":"user","uuid":"end1","timestamp":"2026-12-01T01:05:01Z","message":{"content":"<task-notification>\n<task-id>b42</task-id>\n<status>completed</status>\n<summary>Background command \"Watch app log\" completed (exit code 0)</summary>\n</task-notification>"}}`,
+	))
+	if r := c.Running(); len(r) != 0 {
+		t.Fatalf("expected b42 ended, got %+v", r)
+	}
+	entries := c.Since(0)
+	var endEv *Event
+	for _, e := range entries {
+		for _, p := range e.Parts {
+			if p.Kind == KindEvent && p.Event != nil && p.Event.Kind == EventTask {
+				endEv = p.Event
+			}
+		}
+	}
+	if endEv == nil || endEv.TaskID != "b42" || endEv.Status != "done" || endEv.Code == nil || *endEv.Code != 0 {
+		t.Fatalf("expected task end event with TaskID=b42 status=done code=0, got %+v", endEv)
 	}
 }

@@ -137,6 +137,7 @@ export interface ConvoEvent {
   resets_at?: number // (limit) when it resets, Unix seconds
   limit_kind?: string // (limit) "five_hour", "seven_day"…
   task?: 'cmd' | 'agent' | 'monitor' // (task) work set going in the background, ended or waiting: what it was,
+  task_id?: string // (task) background task ID when reported in <task-notification>
   status?: 'done' | 'failed' | 'stopped' | 'waiting' // how it ended,
   code?: number // its exit code, if said (text: its name, a command whole where it had no description)
 }
@@ -200,6 +201,7 @@ export interface ConvoRunning {
   note?: string // (the latest it has said of itself)
   cmd?: string // (a command: the whole of it)
   cmd_cut?: boolean // (true when cmd is truncated/incomplete)
+  cwd?: string // (a command: working directory recorded in the log when started)
   out?: string // (a command: the file its output goes to, on the host)
   output?: string // (a command: recent output captured from the conversation log)
   output_cut?: boolean // (true when output was truncated to its tail)

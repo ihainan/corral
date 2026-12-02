@@ -9,7 +9,7 @@ import { setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/Settings'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { allChildrenByParent, asHeld, buildAgentGroups, childProgressOf, dayStart, FOLDED, foldAt, hasBgCli, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, pinned, rowMatchesQuery, showMobileChildProgress, splitIdleChildRows, splitRowTasks, visibleChildTasks, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
-import { agentStatusMark, conversationRunningItems, filterHostCmds, resolveBgCmdPanel, stampAgeMs } from './sideState'
+import { agentStatusMark, conversationRunningItems, filterHostCmds, resolveBgCmdPanel, stampAgeMs, type BgCmdExitInfo, type RedirectFile } from './sideState'
 import { copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
 import { setSuppressedAlertTargets } from '../components/inPageAlertSuppress'
 import { useCorraldSideBanner } from '../components/CorraldHintBanner'
@@ -131,6 +131,7 @@ function said(cat: Category, tools: ConvoTool[]): string {
 // it is doing (unknown when that cannot be trusted now).
 export interface ConvoAgent {
   where?: string // herdr: the workspace
+  cwd?: string // herdr: working directory
   title?: string // the session's title (Claude Code's own), else the pane's
   status: 'working' | 'blocked' | 'done' | 'idle' | 'unknown'
   bg?: 'running' | 'stale' | 'checking' // (its turn over: subagents still out, or that being read for; see agents.ts)
@@ -2807,6 +2808,7 @@ export function ConversationView({
           hostCmds,
           agentTasks: agent?.tasks,
           entries: convo.entries,
+          sessionCwd: agent?.cwd ?? currentRow?.projectKey,
         })
         return (
           <ForkAtOf.Provider value={undefined}>
@@ -2817,6 +2819,9 @@ export function ConversationView({
             r={resolved.item}
             gone={resolved.gone}
             logOut={resolved.logOut}
+            exitInfo={resolved.exitInfo}
+            cwd={resolved.cwd}
+            redirectFiles={resolved.redirectFiles}
             nav={workNav(resolved.item.id) ?? workNav(bgCmd.id)}
             onClose={() => setBgCmd(null)}
             active={active}
@@ -3019,7 +3024,7 @@ function RunningWork({ scanOf, items, waiting, openSub, openCmd, subsOk = true, 
 // its output — the file Claude Code writes it to, on the host, looked at from
 // its end on asking (read once each time, no polling). gone: it has ended
 // since the dialog opened (its output stays to be looked at).
-const BG_CMD_SHUT = 8 // (lines of the command shown before "show all")
+const BG_CMD_SHUT = 6 // (lines of the command shown before "show all")
 const BG_WHAT_LONG = 80 // (characters of what it is for past which the title, two lines, may not hold it)
 // One way through the work going on, from whichever panel shows one of it.
 type WorkNav = { i: number; n: number; prev: () => void; next: () => void }
@@ -3110,8 +3115,31 @@ const BG_OUT_EVERY = 3000 // (its output's end read again so often, while it run
 // A command left running in the background, or a Monitor, beside the thread
 // sharing the exact same read-only panel shell and header as SubPanel.
 // Strictly read-only: no composer, no stop button, no state-changing actions.
-function BgPanel({ of, r, gone, logOut, nav, onClose, active }: { of: string; r: ConvoRunning; gone: boolean; logOut: { text: string; cut: boolean } | null; nav?: WorkNav; onClose: () => void; active: boolean }) {
+function BgPanel({
+  of,
+  r,
+  gone,
+  logOut,
+  exitInfo,
+  cwd,
+  redirectFiles,
+  nav,
+  onClose,
+  active,
+}: {
+  of: string
+  r: ConvoRunning
+  gone: boolean
+  logOut: { text: string; cut: boolean } | null
+  exitInfo: BgCmdExitInfo | null
+  cwd?: string
+  redirectFiles: RedirectFile[]
+  nav?: WorkNav
+  onClose: () => void
+  active: boolean
+}) {
   const sid = of.split(' ')[0]
+  const acts = useContext(FileActsOf)
   const toast = useToast()
   useTick(!gone && !!r.ts)
   const panel = useRef<HTMLElement>(null)
@@ -3210,15 +3238,32 @@ function BgPanel({ of, r, gone, logOut, nav, onClose, active }: { of: string; r:
   const title = r.what || r.cmd || t('convo.bgCmds1')
   const kindLabel = nav ? t('convo.workOf', { what: t('convo.bgCmds1'), i: nav.i + 1, n: nav.n }) : t('convo.bgCmds1')
   const elapsed = !gone && r.ts ? since(r.ts) : ''
-  const stateLabel = gone ? t('sub.cliEnded') : elapsed ? t('convo.bgFor', { for: elapsed }) : t('convo.bgRunning')
+  const exitFailed = !!gone && (exitInfo?.status === 'failed' || (exitInfo?.code !== undefined && exitInfo.code !== 0))
+  const exitBaseLabel = !gone
+    ? ''
+    : exitFailed
+      ? exitInfo?.code !== undefined
+        ? t('convo.bgStatusFailedCode', { code: exitInfo.code })
+        : t('convo.bgStatusFailed')
+      : exitInfo?.status === 'stopped'
+        ? t('convo.bgStatusStopped')
+        : exitInfo?.code !== undefined
+          ? t('convo.bgStatusEndedCode', { code: exitInfo.code })
+          : t('convo.bgStatusEnded')
+  const exitDurLabel = gone && exitInfo?.durationMs !== undefined ? t('convo.bgTook', { for: duration(exitInfo.durationMs) }) : ''
+  const endedSummary = [exitBaseLabel, exitDurLabel].filter(Boolean).join(' · ')
+  const stateLabel = gone ? endedSummary || t('sub.cliEnded') : elapsed ? t('convo.bgFor', { for: elapsed }) : t('convo.bgRunning')
   const bgMeta = [kindLabel, t('convo.readOnly'), stateLabel].filter(Boolean).join(' · ')
   const started = formatStartedTime(r.ts)
+  const shortCwd = cwd ? cwd.replace(/^\/(?:home|Users)\/[^/]+(?=\/|$)|^\/root(?=\/|$)/, '~') : ''
   const statusText = gone
-    ? t('convo.bgStatusEnded')
+    ? endedSummary || t('convo.bgStatusEnded')
     : elapsed
       ? `${t('convo.bgStatusRunning')} · ${t('convo.bgFor', { for: elapsed })}`
       : t('convo.bgStatusRunning')
-  const shownOutput = out && read?.text ? { text: read.text, cut: read.cut } : logOut && logOut.text ? logOut : null
+  const hasNonEmptyOutFile = !!out && !!read && read.size > 0 && !!read.text && !readErr
+  const shownOutput = hasNonEmptyOutFile ? { text: read!.text, cut: read!.cut } : logOut && logOut.text ? logOut : null
+  const isEmptyOutFile = !!out && !!read && !readErr && (!read.text || read.size === 0)
   return (
     <aside className="convo-panel convo-sub convo-bg" data-bg-cmd={r.id} aria-label={title} tabIndex={-1} ref={panel}>
       <ReadOnlyPanelHead
@@ -3238,7 +3283,7 @@ function BgPanel({ of, r, gone, logOut, nav, onClose, active }: { of: string; r:
           <div className="bg-cmd-meta-item">
             <dt className="bg-cmd-label">{t('convo.bgStatusLabel')}</dt>
             <dd className="bg-cmd-meta-val">
-              <span className={'bg-cmd-live' + (gone ? ' is-ended' : '')} aria-hidden="true" />
+              <span className={'bg-cmd-live' + (exitFailed ? ' is-failed' : gone ? ' is-ended' : '')} aria-hidden="true" />
               <span>{statusText}</span>
             </dd>
           </div>
@@ -3247,6 +3292,14 @@ function BgPanel({ of, r, gone, logOut, nav, onClose, active }: { of: string; r:
               <dt className="bg-cmd-label">{t('convo.bgStartedLabel')}</dt>
               <dd className="bg-cmd-meta-val is-time" title={started.full}>
                 {started.text}
+              </dd>
+            </div>
+          )}
+          {shortCwd && (
+            <div className="bg-cmd-meta-item is-wide">
+              <dt className="bg-cmd-label">{t('convo.bgCwdLabel')}</dt>
+              <dd className="bg-cmd-meta-val is-mono" title={cwd}>
+                {shortCwd}
               </dd>
             </div>
           )}
@@ -3289,6 +3342,11 @@ function BgPanel({ of, r, gone, logOut, nav, onClose, active }: { of: string; r:
           <div className="bg-cmd-label bg-out-head">
             <span>{t('convo.bgOutLabel')}</span>
             {outName && <span className="bg-out-file" title={r.out}>{outName}</span>}
+            {hasNonEmptyOutFile && acts?.tail && (
+              <button type="button" className="link-btn bg-out-whole" onClick={() => acts.tail!(r.out!)}>
+                {t('convo.bgOpenWhole')}
+              </button>
+            )}
           </div>
           {shownOutput ? (
             <pre className="bg-out" ref={outBox} onScroll={onScroll}>
@@ -3297,10 +3355,38 @@ function BgPanel({ of, r, gone, logOut, nav, onClose, active }: { of: string; r:
             </pre>
           ) : out && !read && !readErr ? (
             <p className="bg-out-note">{t('common.loading')}</p>
-          ) : out && read && !read.text && !readErr ? (
-            <p className="bg-out-note">{t('convo.bgOutEmpty')}</p>
           ) : (
-            <p className="bg-out-note">{t('convo.bgOutUnreadable')}</p>
+            <div className="bg-out-empty">
+              <p className="bg-out-note">
+                {isEmptyOutFile
+                  ? t(gone ? 'convo.bgOutEmptyEnded' : 'convo.bgOutEmptyRunning')
+                  : t('convo.bgOutUnreadable')}
+              </p>
+              {redirectFiles.length > 0 && (
+                <div className="bg-out-redirects">
+                  <p className="bg-out-redirects-hint">{t('convo.bgOutRedirects')}</p>
+                  <div className="bg-out-redirects-list">
+                    {redirectFiles.map((f) => (
+                      <button
+                        key={f.path}
+                        type="button"
+                        className="bg-cmd-file"
+                        onClick={acts?.view ? () => acts.view(f.path) : undefined}
+                        disabled={!acts?.view}
+                        title={f.path}
+                      >
+                        <FileText size={16} className="bg-cmd-file-ic" aria-hidden="true" />
+                        <span className="bg-cmd-file-text">
+                          <span className="bg-cmd-file-name">{f.name}</span>
+                          {f.display !== f.name && <span className="bg-cmd-file-dir">{f.display}</span>}
+                        </span>
+                        {acts?.view && <ChevronRight size={15} className="bg-cmd-file-ic" aria-hidden="true" />}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
           )}
         </section>
       </div>
