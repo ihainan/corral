@@ -114,14 +114,99 @@ export function sortPaletteAgents<T extends PaletteAgentSortable>(rows: readonly
   })
 }
 
+export type PaletteGroup = 'agents' | 'hosts' | 'commands'
+
 export const PALETTE_CAPS = {
   all: { agents: 6, hosts: 4, commands: 6 },
   single: { agents: 20, hosts: 20, commands: 20 },
 } as const
 
-export function capGroupItems<T>(items: readonly T[], cap: number, expanded: boolean): { shown: T[]; more: number } {
-  if (expanded || items.length <= cap) return { shown: [...items], more: 0 }
-  return { shown: items.slice(0, cap), more: items.length - cap }
+export const moreItemKey = (group: PaletteGroup): string => `more:${group}`
+
+export function capGroupItems<T>(items: readonly T[], cap: number, expanded: boolean): { shown: T[]; more: number; firstMore: T | null } {
+  if (expanded || items.length <= cap) return { shown: [...items], more: 0, firstMore: null }
+  return { shown: items.slice(0, cap), more: items.length - cap, firstMore: items[cap] ?? null }
+}
+
+export interface PaletteTabLike {
+  id: string
+  key: string
+  s: string
+  pane?: string
+  split?: string
+  focus?: 'primary' | 'secondary'
+  preview?: boolean
+}
+
+export interface PaletteRowRef {
+  key: string
+  s: { id: string }
+  a: { pane_id: string }
+}
+
+// Resolve which agent conversation is currently focused, accounting for split
+// tabs where `frontTab.focus === 'secondary'` focuses `frontTab.split` even
+// though the browser URL stays on the primary pane.
+export function resolveFocusedAgentKey(opts: {
+  path: string
+  search: string
+  wide700: boolean
+  frontTab: PaletteTabLike | null
+  rows: readonly PaletteRowRef[]
+}): string | null {
+  if (opts.path !== '/agents') return null
+  const params = new URLSearchParams(opts.search)
+  const sParam = params.get('s')
+  const paneParam = params.get('pane')
+  const { frontTab, wide700, rows } = opts
+  const urlMatchesFront =
+    !sParam || (!!frontTab && sParam === frontTab.s && (!paneParam || paneParam === (frontTab.pane ?? '')))
+
+  if (wide700 && frontTab && urlMatchesFront && frontTab.split && frontTab.focus === 'secondary') {
+    if (!rows.length || rows.some((r) => r.key === frontTab.split)) {
+      return frontTab.split
+    }
+  }
+  if (sParam) {
+    const hit = rows.find((r) => r.s.id === sParam && (!paneParam || r.a.pane_id === paneParam))
+    if (hit) return hit.key
+  }
+  if (!wide700 && !sParam) return null
+  return frontTab?.key ?? null
+}
+
+// Resolve the tab owning the focused conversation so tab commands (close,
+// pin/unpin) always target the same session as copy-link and files/changes.
+export function resolveActiveAgentTab<T extends PaletteTabLike>(
+  tabs: readonly T[],
+  frontTab: T | null,
+  focusedKey: string | null,
+): T | null {
+  if (focusedKey) {
+    if (frontTab && (frontTab.key === focusedKey || frontTab.split === focusedKey)) return frontTab
+    const owner = tabs.find((x) => x.key === focusedKey || x.split === focusedKey)
+    if (owner) return owner
+  }
+  return frontTab ?? null
+}
+
+// Resolve the initial session for NewAgentDialog. When opened for a specific
+// host (e.g. "New agent on Host B"), never silently fall back to another host
+// if Host B has no running mux session.
+export function resolveInitialAgentSession(opts: {
+  herdrs: readonly { id: string; host_id: number }[]
+  parentSessionId?: string
+  initialHostId?: number
+}): { sid: string; hostMissing: boolean } {
+  if (opts.parentSessionId) {
+    return { sid: opts.parentSessionId, hostMissing: false }
+  }
+  if (opts.initialHostId) {
+    const hit = opts.herdrs.find((s) => s.host_id === opts.initialHostId)
+    if (hit) return { sid: hit.id, hostMissing: false }
+    return { sid: '', hostMissing: true }
+  }
+  return { sid: opts.herdrs[0]?.id ?? '', hostMissing: false }
 }
 
 // Initial selection index when the list or query changes:
@@ -216,10 +301,10 @@ export function noteRecentAgent(
 }
 
 export type PaletteAction =
-  | { type: 'close-tab' }
-  | { type: 'pin-tab' }
-  | { type: 'unpin-tab' }
-  | { type: 'open-dock'; tab: 'files' | 'changes' }
+  | { type: 'close-tab'; tabId?: string; targetKey?: string }
+  | { type: 'pin-tab'; tabId?: string; targetKey?: string }
+  | { type: 'unpin-tab'; tabId?: string; targetKey?: string }
+  | { type: 'open-dock'; tab: 'files' | 'changes'; targetKey?: string }
 
 export const PALETTE_ACTION_EVENT = 'corral:palette-action'
 

@@ -1,12 +1,27 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
-import { SEND_TIP_LONG_PRESS_MS } from './composerSendTip'
+import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import {
+  computeComposerTipBottomPx,
+  createTouchPressState,
+  SEND_TIP_AUTO_DISMISS_MS,
+  SEND_TIP_LONG_PRESS_MS,
+  touchPressCancel,
+  touchPressConsumeClick,
+  touchPressDown,
+  touchPressExpireSuppress,
+  touchPressLongFire,
+  touchPressMove,
+  touchPressUp,
+  type TouchPressState,
+} from './composerSendTip'
 
 // Composer action button with an instant custom tooltip (never uses the OS
 // native title delay):
 // - Pointer hover (mouse/trackpad) and keyboard focus reveal the tip immediately.
 // - On touch/pen (e.g. phone or portrait tablet compact icon button), holding
-//   for SEND_TIP_LONG_PRESS_MS opens the tip without firing the send action,
-//   keeping it visible until the user taps outside or taps the button again.
+//   for SEND_TIP_LONG_PRESS_MS opens the tip above the composer box (never
+//   covering draft text) without firing send, and auto-dismisses 2s after release.
+// - Drifting beyond the threshold or cancelling a touch press also suppresses
+//   the trailing click so an aborted hold never sends by mistake.
 export function ComposerActionBtn({
   className,
   ariaLabel,
@@ -24,23 +39,63 @@ export function ComposerActionBtn({
 }) {
   const tipId = useId()
   const [openMode, setOpenMode] = useState<'' | 'hover' | 'focus' | 'touch'>('')
+  const [tipBottom, setTipBottom] = useState<number | null>(null)
   const wrapRef = useRef<HTMLSpanElement>(null)
-  const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
-  const startPos = useRef<{ x: number; y: number } | null>(null)
-  const suppressClick = useRef(false)
+  const pressRef = useRef<TouchPressState>(createTouchPressState())
+  const longTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const dismissTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const suppressTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
-  const clearLongPress = () => {
-    if (timerRef.current !== undefined) {
-      clearTimeout(timerRef.current)
-      timerRef.current = undefined
+  const clearLongTimer = () => {
+    if (longTimerRef.current !== undefined) {
+      clearTimeout(longTimerRef.current)
+      longTimerRef.current = undefined
     }
-    startPos.current = null
   }
 
-  useEffect(() => clearLongPress, [])
+  const clearDismissTimer = () => {
+    if (dismissTimerRef.current !== undefined) {
+      clearTimeout(dismissTimerRef.current)
+      dismissTimerRef.current = undefined
+    }
+  }
+
+  const clearSuppressTimer = () => {
+    if (suppressTimerRef.current !== undefined) {
+      clearTimeout(suppressTimerRef.current)
+      suppressTimerRef.current = undefined
+    }
+  }
+
+  const scheduleSuppressReset = () => {
+    clearSuppressTimer()
+    suppressTimerRef.current = setTimeout(() => {
+      suppressTimerRef.current = undefined
+      pressRef.current = touchPressExpireSuppress(pressRef.current)
+    }, 450)
+  }
+
+  const scheduleAutoDismiss = () => {
+    clearDismissTimer()
+    dismissTimerRef.current = setTimeout(() => {
+      dismissTimerRef.current = undefined
+      setOpenMode((cur) => (cur === 'touch' ? '' : cur))
+    }, SEND_TIP_AUTO_DISMISS_MS)
+  }
 
   useEffect(() => {
-    if (openMode !== 'touch') return
+    return () => {
+      clearLongTimer()
+      clearDismissTimer()
+      clearSuppressTimer()
+    }
+  }, [])
+
+  useEffect(() => {
+    if (openMode !== 'touch') {
+      clearDismissTimer()
+      return
+    }
     const onDown = (e: PointerEvent) => {
       if (wrapRef.current?.contains(e.target as Node)) return
       setOpenMode('')
@@ -57,6 +112,29 @@ export function ComposerActionBtn({
   }, [openMode])
 
   const shown = openMode !== '' && !!tip
+
+  useLayoutEffect(() => {
+    if (!shown || !openMode) {
+      setTipBottom(null)
+      return
+    }
+    const wrap = wrapRef.current
+    if (!wrap) return
+    const update = () => {
+      const box = wrap.closest('.composer-box')
+      const wrapRect = wrap.getBoundingClientRect()
+      const boxRect = box ? box.getBoundingClientRect() : null
+      setTipBottom(computeComposerTipBottomPx(wrapRect, boxRect, openMode))
+    }
+    update()
+    const box = wrap.closest('.composer-box')
+    if (!box || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(update)
+    ro.observe(box)
+    return () => ro.disconnect()
+  }, [shown, openMode])
+
+  const tipStyle: CSSProperties | undefined = tipBottom !== null ? { bottom: tipBottom } : undefined
 
   return (
     <span
@@ -83,34 +161,51 @@ export function ComposerActionBtn({
         onBlur={() => setOpenMode((cur) => (cur === 'focus' ? '' : cur))}
         onPointerDown={(e) => {
           if (e.pointerType !== 'touch' && e.pointerType !== 'pen') return
-          suppressClick.current = false
-          clearLongPress()
-          startPos.current = { x: e.clientX, y: e.clientY }
-          timerRef.current = setTimeout(() => {
-            timerRef.current = undefined
-            suppressClick.current = true
-            setOpenMode('touch')
+          clearLongTimer()
+          clearDismissTimer()
+          clearSuppressTimer()
+          pressRef.current = touchPressDown(e.clientX, e.clientY)
+          longTimerRef.current = setTimeout(() => {
+            longTimerRef.current = undefined
+            const res = touchPressLongFire(pressRef.current)
+            pressRef.current = res.state
+            if (res.opened) setOpenMode('touch')
           }, SEND_TIP_LONG_PRESS_MS)
         }}
         onPointerMove={(e) => {
-          if (!startPos.current || timerRef.current === undefined) return
-          if (Math.hypot(e.clientX - startPos.current.x, e.clientY - startPos.current.y) > 10) {
-            clearLongPress()
-          }
+          if (e.pointerType !== 'touch' && e.pointerType !== 'pen') return
+          const res = touchPressMove(pressRef.current, e.clientX, e.clientY)
+          pressRef.current = res.state
+          if (res.cancelledTimer) clearLongTimer()
         }}
-        onPointerUp={clearLongPress}
-        onPointerCancel={clearLongPress}
+        onPointerUp={(e) => {
+          if (e.pointerType !== 'touch' && e.pointerType !== 'pen') return
+          clearLongTimer()
+          const res = touchPressUp(pressRef.current)
+          pressRef.current = res.state
+          if (res.startAutoDismiss) scheduleAutoDismiss()
+          if (res.scheduleSuppressReset) scheduleSuppressReset()
+        }}
+        onPointerCancel={(e) => {
+          if (e.pointerType !== 'touch' && e.pointerType !== 'pen') return
+          clearLongTimer()
+          pressRef.current = touchPressCancel(pressRef.current)
+          scheduleSuppressReset()
+        }}
         onContextMenu={(e) => {
           // Keep touch long-press clean instead of triggering browser context menu.
-          if (openMode === 'touch' || timerRef.current !== undefined) e.preventDefault()
+          if (openMode === 'touch' || longTimerRef.current !== undefined || pressRef.current.active) e.preventDefault()
         }}
         onClick={(e) => {
-          if (suppressClick.current) {
-            suppressClick.current = false
+          const res = touchPressConsumeClick(pressRef.current)
+          pressRef.current = res.state
+          clearSuppressTimer()
+          if (!res.allow) {
             e.preventDefault()
             e.stopPropagation()
             return
           }
+          clearDismissTimer()
           setOpenMode('')
           onClick()
         }}
@@ -118,7 +213,7 @@ export function ComposerActionBtn({
         {children}
       </button>
       {shown && (
-        <span id={tipId} role="tooltip" className={'composer-tip' + (openMode === 'touch' ? ' is-touch' : '')}>
+        <span id={tipId} role="tooltip" className={'composer-tip' + (openMode === 'touch' ? ' is-touch' : '')} style={tipStyle}>
           {tip}
         </span>
       )}

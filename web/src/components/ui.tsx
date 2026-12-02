@@ -79,8 +79,11 @@ export function useFocusTrap<T extends HTMLElement>(onClose: () => void) {
     const root = ref.current
     leaveField()
     const focusables = () =>
-      [...(root?.querySelectorAll<HTMLElement>('a[href], button:not([disabled]), input:not([disabled]), select, textarea, [tabindex]:not([tabindex="-1"])') ?? [])]
-        .filter((el) => el.offsetParent !== null || el === document.activeElement)
+      [
+        ...(root?.querySelectorAll<HTMLElement>(
+          'a[href]:not([tabindex="-1"]), button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])',
+        ) ?? []),
+      ].filter((el) => el.offsetParent !== null || el === document.activeElement)
     // Fields marked data-touch-nofocus are skipped on touch screens, where
     // focusing them would pop the keyboard over the content.
     const skip = isCoarse() ? ':not([data-touch-nofocus])' : ''
@@ -405,8 +408,11 @@ export function Alert(props: {
     leaveField()
     titleRef.current?.focus()
     const focusables = () =>
-      [...(root?.querySelectorAll<HTMLElement>('a[href], button:not([disabled]), input:not([disabled]), select, textarea, [tabindex]:not([tabindex="-1"])') ?? [])]
-        .filter((el) => el.offsetParent !== null || el === document.activeElement)
+      [
+        ...(root?.querySelectorAll<HTMLElement>(
+          'a[href]:not([tabindex="-1"]), button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])',
+        ) ?? []),
+      ].filter((el) => el.offsetParent !== null || el === document.activeElement)
     const onKey = (e: KeyboardEvent) => {
       if (!isTop()) return
       if (e.key === 'Escape') {

@@ -1,7 +1,8 @@
 // Pure policy helpers for the conversation composer's primary Send and
 // secondary Send-Now / Queue-After buttons and their instant custom tooltips.
 // Kept free of React/DOM imports so Node test scripts can verify every agent,
-// working state, viewport width, and keyboard/touch combination directly.
+// working state, viewport width, touch long-press / drift guard, tooltip
+// placement, and keyboard/touch combination directly.
 
 export type ComposerTipAgent = 'claude' | 'agy' | 'codex' | 'other'
 
@@ -27,6 +28,16 @@ export const SEND_NOW_LABEL_MIN_W = 900
 
 // Hold duration (ms) for revealing the custom tooltip on touch without firing click.
 export const SEND_TIP_LONG_PRESS_MS = 380
+
+// Finger movement threshold (px) that cancels a pending long-press and suppresses click.
+export const SEND_TIP_MOVE_PX = 10
+
+// Duration (ms) after finger release before a touch-opened tooltip auto-dismisses.
+export const SEND_TIP_AUTO_DISMISS_MS = 2000
+
+// Max distance (px) from button bottom to composer-box top where desktop hover
+// tooltips also clear the composer box; touch tooltips always clear the box.
+export const SEND_TIP_DESKTOP_CLEAR_MAX_PX = 160
 
 export function shouldShowSendNowLabel(viewportWidth: number): boolean {
   return viewportWidth >= SEND_NOW_LABEL_MIN_W
@@ -113,4 +124,143 @@ export function resolveComposerSendTips(opts: {
     primaryShortcut,
     alt: null,
   }
+}
+
+// Pure touch-press state machine for ComposerActionBtn:
+// - Short tap without drift -> allows click.
+// - Long-press firing -> opens touch tip and swallows the subsequent click.
+// - Drift beyond SEND_TIP_MOVE_PX or pointercancel -> cancels pending timer AND
+//   swallows the subsequent click so releasing after drift never sends by mistake.
+// - If no synthetic click arrives after pointerup (e.g. finger lifted outside
+//   the button), `expireSuppress()` clears suppression so the next tap works.
+export interface TouchPressState {
+  active: boolean
+  startX: number
+  startY: number
+  longPressed: boolean
+  moved: boolean
+  cancelled: boolean
+  suppressClick: boolean
+}
+
+export function createTouchPressState(): TouchPressState {
+  return {
+    active: false,
+    startX: 0,
+    startY: 0,
+    longPressed: false,
+    moved: false,
+    cancelled: false,
+    suppressClick: false,
+  }
+}
+
+export function touchPressDown(x: number, y: number): TouchPressState {
+  return {
+    active: true,
+    startX: x,
+    startY: y,
+    longPressed: false,
+    moved: false,
+    cancelled: false,
+    suppressClick: false,
+  }
+}
+
+export function touchPressMove(
+  state: TouchPressState,
+  x: number,
+  y: number,
+  threshold = SEND_TIP_MOVE_PX,
+): { state: TouchPressState; cancelledTimer: boolean } {
+  if (!state.active || state.moved) return { state, cancelledTimer: false }
+  if (Math.hypot(x - state.startX, y - state.startY) <= threshold) {
+    return { state, cancelledTimer: false }
+  }
+  return {
+    state: {
+      ...state,
+      moved: true,
+      suppressClick: true,
+    },
+    cancelledTimer: !state.longPressed,
+  }
+}
+
+export function touchPressLongFire(state: TouchPressState): { state: TouchPressState; opened: boolean } {
+  if (!state.active || state.moved || state.cancelled) return { state, opened: false }
+  return {
+    state: {
+      ...state,
+      longPressed: true,
+      suppressClick: true,
+    },
+    opened: true,
+  }
+}
+
+export function touchPressCancel(state: TouchPressState): TouchPressState {
+  if (!state.active) return state
+  return {
+    ...state,
+    active: false,
+    cancelled: true,
+    suppressClick: true,
+  }
+}
+
+export function touchPressUp(state: TouchPressState): {
+  state: TouchPressState
+  startAutoDismiss: boolean
+  scheduleSuppressReset: boolean
+} {
+  if (!state.active) {
+    return { state, startAutoDismiss: false, scheduleSuppressReset: false }
+  }
+  const suppressed = state.longPressed || state.moved || state.cancelled || state.suppressClick
+  return {
+    state: {
+      ...state,
+      active: false,
+      suppressClick: suppressed,
+    },
+    startAutoDismiss: state.longPressed,
+    scheduleSuppressReset: suppressed,
+  }
+}
+
+export function touchPressConsumeClick(state: TouchPressState): { state: TouchPressState; allow: boolean } {
+  if (state.suppressClick) {
+    return {
+      state: { ...state, suppressClick: false },
+      allow: false,
+    }
+  }
+  return { state, allow: true }
+}
+
+export function touchPressExpireSuppress(state: TouchPressState): TouchPressState {
+  if (state.active || !state.suppressClick) return state
+  return { ...state, suppressClick: false }
+}
+
+// Compute CSS `bottom` offset (px) for `.composer-tip` relative to `.composer-tip-wrap`
+// so touch tooltips (and compact desktop boxes) sit cleanly above the top edge of
+// `.composer-box` instead of covering draft text inside `.composer-input`.
+export function computeComposerTipBottomPx(
+  wrapRect: { bottom: number; height: number },
+  boxRect: { top: number } | null,
+  mode: 'hover' | 'focus' | 'touch',
+  gap = 8,
+): number {
+  const base = Math.round(wrapRect.height) + gap
+  if (!boxRect) return base
+  const clearBox = Math.round(wrapRect.bottom - boxRect.top) + gap
+  if (mode === 'touch') {
+    return Math.max(base, clearBox)
+  }
+  if (clearBox <= SEND_TIP_DESKTOP_CLEAR_MAX_PX) {
+    return Math.max(base, clearBox)
+  }
+  return base
 }

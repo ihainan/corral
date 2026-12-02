@@ -46,12 +46,16 @@ import {
   dispatchPaletteAction,
   highlightMatches,
   initialPaletteSelection,
+  moreItemKey,
   noteRecentAgent,
   PALETTE_CAPS,
   parsePaletteQuery,
   readRecentAgents,
+  resolveActiveAgentTab,
+  resolveFocusedAgentKey,
   sortPaletteAgents,
   stepPaletteSelection,
+  type PaletteGroup,
   type PalettePrefix,
   type PaletteStatusTone,
 } from './paletteLogic'
@@ -65,11 +69,12 @@ export const openPalette = () => window.dispatchEvent(new Event(OPEN_PALETTE))
 const mac = /Mac|iPhone|iPad/.test(navigator.platform)
 export const PALETTE_KEY = mac ? '⌘K' : ''
 
-type Group = 'agents' | 'hosts' | 'commands'
+type Group = PaletteGroup
 
 type Item = {
   key: string
   group: Group
+  kind?: 'more'
   icon: ReactNode
   title: string
   sub?: string
@@ -182,22 +187,26 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
 
   const rows: AgentRow[] = useMemo(() => (sessions ? listAgents(sessions).rows : []), [sessions])
 
-  const currentAgentKey = useMemo(() => {
-    if (path !== '/agents') return null
-    const params = new URLSearchParams(location.search)
-    const sParam = params.get('s')
-    const paneParam = params.get('pane')
-    if (sParam) {
-      const hit = rows.find((r) => r.s.id === sParam && (!paneParam || r.a.pane_id === paneParam))
-      if (hit) return hit.key
-    }
-    if (!wide700 && !sParam) return null
-    return frontTab?.key ?? null
-  }, [path, rows, frontTab, wide700])
+  const currentAgentKey = useMemo(
+    () =>
+      resolveFocusedAgentKey({
+        path,
+        search: location.search,
+        wide700,
+        frontTab,
+        rows,
+      }),
+    [path, rows, frontTab, wide700],
+  )
+
+  const activeTab = useMemo(
+    () => resolveActiveAgentTab(tabs, frontTab, currentAgentKey),
+    [tabs, frontTab, currentAgentKey],
+  )
 
   const currentItemKey = currentAgentKey ? 'a ' + currentAgentKey : null
   const currentRow = useMemo(() => (currentAgentKey ? rows.find((r) => r.key === currentAgentKey) ?? null : null), [rows, currentAgentKey])
-  const inAgentConvo = path === '/agents' && (!!currentAgentKey || (wide700 && !!frontTab))
+  const inAgentConvo = path === '/agents' && (!!currentAgentKey || (wide700 && !!activeTab))
 
   // Compute rail shortcut index map matching workbench.tsx Rail order.
   const railShortcut = useMemo(() => {
@@ -212,7 +221,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
     return map
   }, [wb, boot.recordings, me?.role])
 
-  const { items, moreByGroup, totalByGroup } = useMemo(() => {
+  const { items, totalByGroup } = useMemo(() => {
     const go = (f: () => void) => () => {
       onClose()
       f()
@@ -276,8 +285,8 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
       const nextLang = lang === 'zh-CN' ? 'en' : 'zh-CN'
       const nextLangLabel = nextLang === 'en' ? 'English' : '中文'
 
-      const openNewAgent = (hostId?: number) => {
-        askNewAgent(hostId ? { hostId } : undefined)
+      const openNewAgent = (host?: { id: number; name: string }) => {
+        askNewAgent(host ? { hostId: host.id, hostName: host.name } : undefined)
         if (path !== '/agents') navigate('/agents')
       }
 
@@ -296,9 +305,9 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
         if (currentRow) {
           return location.origin + '/agents?' + new URLSearchParams({ s: currentRow.s.id, pane: currentRow.a.pane_id })
         }
-        if (frontTab && path === '/agents') {
-          const p = new URLSearchParams({ s: frontTab.s })
-          if (frontTab.pane) p.set('pane', frontTab.pane)
+        if (activeTab && path === '/agents' && (!currentAgentKey || activeTab.key === currentAgentKey)) {
+          const p = new URLSearchParams({ s: activeTab.s })
+          if (activeTab.pane) p.set('pane', activeTab.pane)
           return location.origin + '/agents?' + p
         }
         if (path.startsWith('/t/')) return location.origin + location.pathname + location.search
@@ -322,7 +331,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
                 icon: <FolderOpen size={16} strokeWidth={1.75} aria-hidden="true" />,
                 title: t('palette.openFiles'),
                 keywords: 'files folder explorer dock 文件 面板',
-                go: go(() => dispatchPaletteAction({ type: 'open-dock', tab: 'files' })),
+                go: go(() => dispatchPaletteAction({ type: 'open-dock', tab: 'files', targetKey: currentAgentKey ?? undefined })),
               },
               {
                 key: 'c changes',
@@ -330,7 +339,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
                 icon: <FileDiff size={16} strokeWidth={1.75} aria-hidden="true" />,
                 title: t('palette.openChanges'),
                 keywords: 'changes diff git dock 改动 变更 面板',
-                go: go(() => dispatchPaletteAction({ type: 'open-dock', tab: 'changes' })),
+                go: go(() => dispatchPaletteAction({ type: 'open-dock', tab: 'changes', targetKey: currentAgentKey ?? undefined })),
               },
               ...(curLink
                 ? [
@@ -344,15 +353,21 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
                     },
                   ]
                 : []),
-              ...(wide700 && frontTab
+              ...(wide700 && activeTab
                 ? [
                     {
                       key: 'c pintab',
                       group: 'commands' as const,
-                      icon: frontTab.preview ? <Pin size={16} strokeWidth={1.75} aria-hidden="true" /> : <PinOff size={16} strokeWidth={1.75} aria-hidden="true" />,
-                      title: t(frontTab.preview ? 'palette.pinTab' : 'palette.unpinTab'),
+                      icon: activeTab.preview ? <Pin size={16} strokeWidth={1.75} aria-hidden="true" /> : <PinOff size={16} strokeWidth={1.75} aria-hidden="true" />,
+                      title: t(activeTab.preview ? 'palette.pinTab' : 'palette.unpinTab'),
                       keywords: 'pin unpin tab preview 固定 取消固定 标签',
-                      go: go(() => dispatchPaletteAction({ type: frontTab.preview ? 'pin-tab' : 'unpin-tab' })),
+                      go: go(() =>
+                        dispatchPaletteAction({
+                          type: activeTab.preview ? 'pin-tab' : 'unpin-tab',
+                          tabId: activeTab.id,
+                          targetKey: currentAgentKey ?? undefined,
+                        }),
+                      ),
                     },
                     {
                       key: 'c closetab',
@@ -360,7 +375,13 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
                       icon: <X size={16} strokeWidth={1.75} aria-hidden="true" />,
                       title: t('palette.closeTab'),
                       keywords: 'close tab 关闭 当前 标签',
-                      go: go(() => dispatchPaletteAction({ type: 'close-tab' })),
+                      go: go(() =>
+                        dispatchPaletteAction({
+                          type: 'close-tab',
+                          tabId: activeTab.id,
+                          targetKey: currentAgentKey ?? undefined,
+                        }),
+                      ),
                     },
                   ]
                 : []),
@@ -536,7 +557,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
             icon: <Plus size={16} aria-hidden="true" />,
             title: t('palette.newAgentOn', { name: h.name }),
             keywords: `new agent host ${h.name} 新建 智能体 主机`,
-            go: go(() => openNewAgent(h.id)),
+            go: go(() => openNewAgent(h)),
           }),
         ),
         ...(hosts ?? []).map(
@@ -559,13 +580,35 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
     const cappedHosts = capGroupItems(allHosts, caps.hosts, !!expanded.hosts)
     const cappedCommands = capGroupItems(allCommands, caps.commands, !!expanded.commands)
 
+    const withMore = (group: Group, capped: { shown: Item[]; more: number; firstMore: Item | null }): Item[] => {
+      if (capped.more <= 0) return capped.shown
+      const nextKey = capped.firstMore?.key ?? null
+      return [
+        ...capped.shown,
+        {
+          key: moreItemKey(group),
+          group,
+          kind: 'more',
+          icon: null,
+          title: t('palette.more', { n: capped.more }),
+          go: () => {
+            setExpanded((prev) => ({ ...prev, [group]: true }))
+            if (nextKey) {
+              setUserMoved(true)
+              setPickedKey(nextKey)
+            }
+            inputRef.current?.focus()
+          },
+        },
+      ]
+    }
+
     return {
-      items: [...cappedAgents.shown, ...cappedHosts.shown, ...cappedCommands.shown],
-      moreByGroup: {
-        agents: cappedAgents.more,
-        hosts: cappedHosts.more,
-        commands: cappedCommands.more,
-      } satisfies Record<Group, number>,
+      items: [
+        ...withMore('agents', cappedAgents),
+        ...withMore('hosts', cappedHosts),
+        ...withMore('commands', cappedCommands),
+      ],
       totalByGroup: {
         agents: allAgents.length,
         hosts: allHosts.length,
@@ -588,7 +631,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
     inAgentConvo,
     wide700,
     wide900,
-    frontTab,
+    activeTab,
     prefs.theme,
     railShortcut,
     boot.recordings,
@@ -624,6 +667,10 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
 
   const onKey = (e: React.KeyboardEvent) => {
     if (composing(e.nativeEvent)) return // (an input method's Enter takes its word, not a row)
+    if (e.key === 'Tab') {
+      e.preventDefault()
+      return
+    }
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault()
       if (!items.length) return
@@ -765,8 +812,6 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
         {!items.length && emptyBlock}
         {items.map((it, i) => {
           const isGroupStart = i === 0 || items[i - 1].group !== it.group
-          const isGroupEnd = i === items.length - 1 || items[i + 1].group !== it.group
-          const more = isGroupEnd ? moreByGroup[it.group] : 0
           return (
             <div key={it.key} className="palette-group-item">
               {isGroupStart && (
@@ -775,57 +820,63 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
                   <span className="palette-head-count">{totalByGroup[it.group]}</span>
                 </div>
               )}
-              <div
-                id={'pal-' + i}
-                role="option"
-                aria-selected={i === sel}
-                className={'palette-row' + (it.badge === 'current' && it.group === 'agents' ? ' is-current' : '')}
-                onPointerMove={(e) => {
-                  if (e.pointerType === 'touch') return
-                  if (i !== sel) {
-                    setUserMoved(true)
-                    setPickedKey(it.key)
-                  }
-                }}
-                onClick={() => it.go()}
-              >
-                <span className="palette-ic">{it.icon}</span>
-                <span className="palette-text">
-                  <span className="palette-title-line">
-                    <span className="palette-title">
-                      <Highlight text={it.title} query={search} />
-                    </span>
-                    {it.badge === 'current' && <span className="palette-badge is-current">{t('palette.current')}</span>}
-                    {it.badge === 'open' && <span className="palette-badge is-open">{t('palette.opened')}</span>}
-                  </span>
-                  {it.sub && (
-                    <span className="palette-sub">
-                      <Highlight text={it.sub} query={search} />
-                    </span>
-                  )}
-                </span>
-                <span className="palette-trail">
-                  {it.statusLabel && (
-                    <span className={'palette-status' + (it.statusTone ? ' is-' + it.statusTone : '')}>
-                      <span className="palette-sdot" aria-hidden="true" />
-                      <span>{it.statusLabel}</span>
-                    </span>
-                  )}
-                  {showShortcuts && it.shortcut && <kbd className="palette-kbd">{it.shortcut}</kbd>}
-                </span>
-              </div>
-              {more > 0 && (
-                <button
-                  type="button"
-                  tabIndex={-1}
+              {it.kind === 'more' ? (
+                <div
+                  id={'pal-' + i}
+                  role="option"
+                  aria-selected={i === sel}
                   className="palette-more"
-                  onClick={() => {
-                    setExpanded((prev) => ({ ...prev, [it.group]: true }))
-                    inputRef.current?.focus()
+                  onPointerMove={(e) => {
+                    if (e.pointerType === 'touch') return
+                    if (i !== sel) {
+                      setUserMoved(true)
+                      setPickedKey(it.key)
+                    }
                   }}
+                  onClick={() => it.go()}
                 >
-                  {t('palette.more', { n: more })}
-                </button>
+                  {it.title}
+                </div>
+              ) : (
+                <div
+                  id={'pal-' + i}
+                  role="option"
+                  aria-selected={i === sel}
+                  className={'palette-row' + (it.badge === 'current' && it.group === 'agents' ? ' is-current' : '')}
+                  onPointerMove={(e) => {
+                    if (e.pointerType === 'touch') return
+                    if (i !== sel) {
+                      setUserMoved(true)
+                      setPickedKey(it.key)
+                    }
+                  }}
+                  onClick={() => it.go()}
+                >
+                  <span className="palette-ic">{it.icon}</span>
+                  <span className="palette-text">
+                    <span className="palette-title-line">
+                      <span className="palette-title">
+                        <Highlight text={it.title} query={search} />
+                      </span>
+                      {it.badge === 'current' && <span className="palette-badge is-current">{t('palette.current')}</span>}
+                      {it.badge === 'open' && <span className="palette-badge is-open">{t('palette.opened')}</span>}
+                    </span>
+                    {it.sub && (
+                      <span className="palette-sub">
+                        <Highlight text={it.sub} query={search} />
+                      </span>
+                    )}
+                  </span>
+                  <span className="palette-trail">
+                    {it.statusLabel && (
+                      <span className={'palette-status' + (it.statusTone ? ' is-' + it.statusTone : '')}>
+                        <span className="palette-sdot" aria-hidden="true" />
+                        <span>{it.statusLabel}</span>
+                      </span>
+                    )}
+                    {showShortcuts && it.shortcut && <kbd className="palette-kbd">{it.shortcut}</kbd>}
+                  </span>
+                </div>
               )}
             </div>
           )

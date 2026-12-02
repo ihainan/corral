@@ -569,7 +569,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // A new agent (or subagent) asked from the list or row menu: once started, it
   // is gone to (or opened in split view when spawned under the active parent on desktop),
   // its first message waiting in its composer.
-  const [newAgent, setNewAgent] = useState<boolean | NewSubagentParent | { hostId?: number }>(false)
+  const [newAgent, setNewAgent] = useState<boolean | NewSubagentParent | { hostId?: number; hostName?: string }>(false)
   const [reopening, setReopening] = useState(false)
   const [installHerdrHost, setInstallHerdrHost] = useState<Host | null>(null)
   const [emptyHosts, setEmptyHosts] = useState<Host[]>([])
@@ -621,10 +621,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const on = () => {
       if (!active) return
       const ask = takeNewAgentAsk()
-      setNewAgent(ask?.hostId ? { hostId: ask.hostId } : true)
+      setNewAgent(ask?.hostId ? { hostId: ask.hostId, hostName: ask.hostName } : true)
     }
     const pending = active ? takeNewAgentAsk() : null
-    if (pending) setNewAgent(pending.hostId ? { hostId: pending.hostId } : true) // (asked before this page was there, or in front)
+    if (pending) setNewAgent(pending.hostId ? { hostId: pending.hostId, hostName: pending.hostName } : true) // (asked before this page was there, or in front)
     window.addEventListener(NEW_AGENT, on)
     return () => window.removeEventListener(NEW_AGENT, on)
   }, [active])
@@ -793,10 +793,12 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }, [])
   const paletteActRef = useRef<(a: PaletteAction) => void>(() => {})
   paletteActRef.current = (a) => {
-    if (!activeRef.current || stack) return
-    if (a.type === 'close-tab' && frontRef.current) closeTabs(new Set([frontRef.current]))
-    else if (a.type === 'pin-tab' && frontRef.current) pinTab(frontRef.current)
-    else if (a.type === 'unpin-tab' && frontRef.current) unpinTab(frontRef.current)
+    if (!activeRef.current || stack || a.type === 'open-dock') return
+    const targetId = a.tabId && tabsRef.current.some((x) => x.id === a.tabId) ? a.tabId : frontRef.current
+    if (!targetId) return
+    if (a.type === 'close-tab') closeTabs(new Set([targetId]))
+    else if (a.type === 'pin-tab') pinTab(targetId)
+    else if (a.type === 'unpin-tab') unpinTab(targetId)
   }
   useEffect(() => {
     if (!active) return
@@ -1706,6 +1708,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           sessions={sessions}
           parent={typeof newAgent === 'object' && 'sessionId' in newAgent ? newAgent : undefined}
           initialHostId={typeof newAgent === 'object' && 'hostId' in newAgent ? newAgent.hostId : undefined}
+          initialHostName={typeof newAgent === 'object' && 'hostName' in newAgent ? newAgent.hostName : undefined}
           onDone={started}
           onOpen={(s, pane) => (setNewAgent(false), choose({ s, pane, key: agentKey(s, pane) }, 'tab'))}
           onInstallHerdr={(host) => {

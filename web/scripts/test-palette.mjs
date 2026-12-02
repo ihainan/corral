@@ -18,11 +18,15 @@ const {
   highlightMatches,
   sortPaletteAgents,
   capGroupItems,
+  moreItemKey,
   initialPaletteSelection,
   stepPaletteSelection,
   agentPaletteStatus,
   readRecentAgents,
   noteRecentAgent,
+  resolveFocusedAgentKey,
+  resolveActiveAgentTab,
+  resolveInitialAgentSession,
   PALETTE_CAPS,
 } = await loadTs('../src/paletteLogic.ts')
 
@@ -84,13 +88,78 @@ assert.deepEqual(
   ['blocked-newer', 'blocked-1', 'working-1', 'done-recent', 'lost-blocked', 'idle-mid', 'idle-old'],
 )
 
-// 5. Group capping + "N more"
+// 5. Group capping + "N more" navigable option & expansion focus handoff
 const capped = capGroupItems([1, 2, 3, 4, 5, 6, 7, 8], PALETTE_CAPS.all.agents, false)
 assert.deepEqual(capped.shown, [1, 2, 3, 4, 5, 6])
 assert.equal(capped.more, 2)
+assert.equal(capped.firstMore, 7)
 const expanded = capGroupItems([1, 2, 3, 4, 5, 6, 7, 8], PALETTE_CAPS.all.agents, true)
 assert.equal(expanded.shown.length, 8)
 assert.equal(expanded.more, 0)
+assert.equal(expanded.firstMore, null)
+
+// 5b. "N more" entry participates in ArrowDown/ArrowUp navigation
+const singleKeys = Array.from({ length: 20 }, (_, i) => `a k${i}`)
+const withMoreKeys = [...singleKeys, moreItemKey('agents')]
+assert.equal(stepPaletteSelection(withMoreKeys, 19, null, 1), 20) // lands on more:agents
+assert.equal(withMoreKeys[20], 'more:agents')
+assert.equal(stepPaletteSelection(withMoreKeys, 20, null, 1), 0) // wraps back to first
+assert.equal(stepPaletteSelection(withMoreKeys, 0, null, -1), 20) // ArrowUp reaches more:agents
+
+// 5c. Split-view focused current session resolution & active tab consistency
+const splitRows = [
+  { key: 'k0', s: { id: 's0' }, a: { pane_id: 'p0' } },
+  { key: 'k1', s: { id: 's1' }, a: { pane_id: 'p1' } },
+  { key: 'k2', s: { id: 's2' }, a: { pane_id: 'p2' } },
+]
+const splitTabSec = { id: 'tab1', key: 'k0', s: 's0', pane: 'p0', split: 'k1', focus: 'secondary' }
+const splitTabPri = { id: 'tab1', key: 'k0', s: 's0', pane: 'p0', split: 'k1', focus: 'primary' }
+const otherTab = { id: 'tab2', key: 'k2', s: 's2', pane: 'p2' }
+// Secondary pane focused -> current session is k1 even though URL stays on s0/p0
+assert.equal(
+  resolveFocusedAgentKey({ path: '/agents', search: '?s=s0&pane=p0', wide700: true, frontTab: splitTabSec, rows: splitRows }),
+  'k1',
+)
+assert.equal(
+  resolveFocusedAgentKey({ path: '/agents', search: '', wide700: true, frontTab: splitTabSec, rows: splitRows }),
+  'k1',
+)
+// Primary pane focused -> current session is k0
+assert.equal(
+  resolveFocusedAgentKey({ path: '/agents', search: '?s=s0&pane=p0', wide700: true, frontTab: splitTabPri, rows: splitRows }),
+  'k0',
+)
+// Explicit URL pointing to another session overrides frontTab
+assert.equal(
+  resolveFocusedAgentKey({ path: '/agents', search: '?s=s2&pane=p2', wide700: true, frontTab: splitTabSec, rows: splitRows }),
+  'k2',
+)
+// resolveActiveAgentTab matches the owning tab for both primary, secondary split, and URL-addressed tabs
+assert.equal(resolveActiveAgentTab([splitTabSec, otherTab], splitTabSec, 'k1')?.id, 'tab1')
+assert.equal(resolveActiveAgentTab([splitTabSec, otherTab], splitTabSec, 'k2')?.id, 'tab2')
+assert.equal(resolveFocusedAgentKey({ path: '/keys', search: '', wide700: true, frontTab: splitTabSec, rows: splitRows }), null)
+
+// 5d. "New agent on Host B": never silently fall back to Host A when Host B has no mux session
+const hostSessions = [
+  { id: 'sess-a', host_id: 10 },
+  { id: 'sess-c', host_id: 30 },
+]
+assert.deepEqual(resolveInitialAgentSession({ herdrs: hostSessions, initialHostId: 10 }), {
+  sid: 'sess-a',
+  hostMissing: false,
+})
+assert.deepEqual(resolveInitialAgentSession({ herdrs: hostSessions, initialHostId: 20 }), {
+  sid: '',
+  hostMissing: true,
+})
+assert.deepEqual(resolveInitialAgentSession({ herdrs: hostSessions }), {
+  sid: 'sess-a',
+  hostMissing: false,
+})
+assert.deepEqual(resolveInitialAgentSession({ herdrs: hostSessions, parentSessionId: 'sess-c', initialHostId: 20 }), {
+  sid: 'sess-c',
+  hostMissing: false,
+})
 
 // 6. Current session in list: not pre-selected when query empty, arrows step from current session
 const keys = ['a 1', 'a 2', 'a 3', 'h 1']
@@ -144,10 +213,22 @@ assert.match(paletteSrc, /me\?\.role === 'admin'/)
 assert.match(paletteSrc, /showShortcuts/)
 assert.match(paletteSrc, /palette-modes/)
 assert.match(paletteSrc, /palette-more/)
+// Tab must not move focus out of palette search input
+assert.match(paletteSrc, /e\.key === 'Tab'[\s\S]*e\.preventDefault\(\)/)
+// "N more" is rendered as an aria-selected listbox option
+assert.match(paletteSrc, /it\.kind === 'more'[\s\S]*role="option"[\s\S]*className="palette-more"/)
+
+const uiSrc = readFileSync(fileURLToPath(new URL('../src/components/ui.tsx', import.meta.url)), 'utf8')
+assert.match(uiSrc, /button:not\(\[disabled\]\):not\(\[tabindex="-1"\]\)/)
+
+const newAgentSrc = readFileSync(fileURLToPath(new URL('../src/terminal/newAgent.tsx', import.meta.url)), 'utf8')
+assert.match(newAgentSrc, /resolveInitialAgentSession/)
+assert.match(newAgentSrc, /newAgent\.hostNoSession/)
 
 const appCss = readFileSync(fileURLToPath(new URL('../src/styles/app.css', import.meta.url)), 'utf8')
 assert.match(appCss, /@media \(max-width: 599\.98px\)[\s\S]*\.overlay:has\(> \.dialog\.palette\)/)
 assert.match(appCss, /max-height:\s*var\(--vv-h,\s*100dvh\)/)
+assert.match(appCss, /\.palette-more\[aria-selected='true'\]/)
 
 const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
 for (const key of [
@@ -174,6 +255,8 @@ for (const key of [
   'palette.adminUsers',
   'palette.adminAudit',
   'palette.adminSettings',
+  'newAgent.hostNoSession',
+  'newAgent.chooseOtherHost',
 ]) {
   const hits = i18nSrc.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g'))
   assert.equal(hits?.length, 2, `expected zh and en entries for ${key}`)
