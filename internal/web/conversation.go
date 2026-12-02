@@ -2742,6 +2742,14 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	if st.parser != nil {
 		prevRev = st.parser.Rev()
 	}
+	var roundBeforeRead int64
+	if sess.CurrentPersistence() == "herdr" && pane != "" {
+		if rs := s.herdrSocks.roundsOf(sess.ID); rs != nil {
+			if cur, ok := rs.current(pane); ok {
+				roundBeforeRead = cur.n
+			}
+		}
+	}
 	readStage := "read"
 	more, err := s.readConvoWithCtx(ctx, sess, st, older)
 	if err == nil && older && gen == st.gen {
@@ -2799,8 +2807,9 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 		}
 		if d, ok := st.parser.(*convo.Devin); ok && d.LastCanceled() && sess.CurrentPersistence() == "herdr" && st.bind.Pane != "" {
 			paneID := st.bind.Pane
+			roundAt := roundBeforeRead
 			postUnlock = append(postUnlock, func() {
-				s.markPaneInterrupted(sess.ID, paneID)
+				s.markPaneInterruptedRound(sess.ID, paneID, roundAt)
 			})
 		}
 	}

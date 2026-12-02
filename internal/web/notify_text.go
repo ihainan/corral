@@ -618,6 +618,20 @@ func waitQuestion(text string) waitAsk {
 // agent-specific status bars and never falling back to echoing arbitrary screen
 // lines.
 func waitQuestionFor(agent, text string) waitAsk {
+	return waitQuestionForMode(agent, text, true)
+}
+
+// isStartupPromptScreen reports whether text currently shows a structured
+// startup card (folder trust, CLI update available, or login/re-auth menu).
+// Unlike waitQuestionFor, it NEVER falls back to plain-text trailing question
+// lines (fallbackQuestionOnly), so normal assistant prose containing phrases
+// like "Do you trust this folder?" is never mistaken for a startup dialog.
+func isStartupPromptScreen(agent, text string) bool {
+	w := waitQuestionForMode(agent, text, false)
+	return w.kind == waitKindConfirm || w.kind == waitKindRelogin
+}
+
+func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 	plain := sgr.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(text), "")
 	lines := strings.Split(plain, "\n")
 	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
@@ -668,6 +682,9 @@ func waitQuestionFor(agent, text string) waitAsk {
 		// or Claude Code's "❯ No, exit / Yes, I trust this folder").
 		if w, ok := cursorTrustWaitAsk(lines); ok {
 			return w
+		}
+		if !allowFallback {
+			return waitAsk{kind: waitKindUnknown}
 		}
 		// No selectable menu: do NOT echo the last 3 lines. Strip input box /
 		// status bars and only accept a trailing genuine question sentence.

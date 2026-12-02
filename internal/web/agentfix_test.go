@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1116,5 +1117,442 @@ func TestRound4Fix2_TmuxStartFailedClosedTrue(t *testing.T) {
 	extra4, _ := r4.json()["extra"].(map[string]any)
 	if r4.code() != "start_failed" || (extra4 != nil && extra4["closed"] == true) {
 		t.Fatalf("ssh drop uncertain: code=%q extra=%v, want start_failed without closed=true", r4.code(), extra4)
+	}
+}
+
+func TestRound5Item1_CodexUncertainBindingDoesNotSuppressDone(t *testing.T) {
+	sshSrv := testutil.StartSSHServer(t, "alice", "pass", t.TempDir())
+	var scanOut atomic.Value
+	var tailOut atomic.Value
+	scanOut.Store("")
+	tailOut.Store("")
+	sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+		return func(ch ssh.Channel) {
+			defer ch.Close()
+			_, _ = io.Copy(io.Discard, ch)
+			if strings.Contains(cmd, "tail -c ") {
+				_, _ = ch.Write([]byte(tailOut.Load().(string)))
+			} else {
+				_, _ = ch.Write([]byte(scanOut.Load().(string)))
+			}
+			_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+		}
+	})
+	sshClient, err := ssh.Dial("tcp", sshSrv.Addr.String(), &ssh.ClientConfig{
+		User:            "alice",
+		Auth:            []ssh.AuthMethod{ssh.Password("pass")},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("dial ssh: %v", err)
+	}
+	t.Cleanup(func() { _ = sshClient.Close() })
+
+	h := newHarness(t)
+	sess := newTestTermSession(t, 1, 1, "herdr", sshClient)
+	sess.Persistence = "herdr"
+	h.srv.herdrSocks.set(sess.ID, "/tmp/test-herdr.sock")
+	pane := herdr.Pane{ID: "w1:p1", Agent: "codex", Title: "demo", AgentStatus: herdr.StatusDone}
+
+	// Build a real 17-field codexPanesScript record:
+	// [0]pane [1]pid [2]start [3]started [4]cwd [5]thread [6]path [7]name
+	// [8]title [9]first [10]fg [11]fresh [12]src [13]unexplained [14]via
+	// [15]same_name [16]title_now
+	makeRec := func(thread, path, fresh, src, unexplained string) string {
+		fields := []string{
+			"w1:p1", "1234", "5678", "1700000000000", "/home/alice/demo",
+			thread, path, "", "", "",
+			"1", fresh, src, unexplained, "", "0", "\x02",
+		}
+		return strings.Join(fields, "\x1f") + "\x00"
+	}
+
+	// 1. Review #1 repro: daemon Codex, unnamed thread, Fresh=false, Src="db",
+	//    has real thread UUID & rollout path, no cached convo -> codexPaneSure rejects.
+	//    Binding is UNCERTAIN -> checkedNoUser MUST be false and Done MUST NOT be suppressed!
+	tid := "11111111-1111-4111-8111-111111111111"
+	logPath := "/home/alice/.codex/sessions/2026/01/01/rollout-2026-01-01T00-00-00-" + tid + ".jsonl"
+	scanOut.Store(makeRec(tid, logPath, "0", "db", "0"))
+	out1 := h.srv.codexTurnOutcomeForPane(sess, pane)
+	if out1.checkedNoUser {
+		t.Fatalf("uncertain daemon Codex binding must NOT set checkedNoUser=true: %+v", out1)
+	}
+	setStartupDoneProbeHook(func(_ *term.Session, _ herdr.Pane) (string, int, bool) {
+		return "OpenAI Codex\n› \n", 0, true
+	})
+	defer setStartupDoneProbeHook(nil)
+	if h.srv.shouldSuppressStartupDone(context.Background(), sess, pane, out1) {
+		t.Fatal("uncertain daemon Codex binding MUST NOT suppress Done notification")
+	}
+
+	// 2. Confirmed fresh Codex (Fresh=true, no thread/log, unexplained=0) ->
+	//    checkedNoUser=true so startup skip does not flash Done.
+	h.srv.codexPanes.forget(sess.ID)
+	scanOut.Store(makeRec("", "", "1", "", "0"))
+	out2 := h.srv.codexTurnOutcomeForPane(sess, pane)
+	if !out2.checkedNoUser {
+		t.Fatalf("confirmed fresh Codex with no conversation must set checkedNoUser=true: %+v", out2)
+	}
+	if !h.srv.shouldSuppressStartupDone(context.Background(), sess, pane, out2) {
+		t.Fatal("confirmed fresh Codex with zero user turns must suppress startup Done")
+	}
+
+	// 3. Bound Codex log (Src="fd") whose 64 KiB tail is truncated and contains no
+	//    user_message record -> uncertain -> checkedNoUser MUST be false.
+	h.srv.codexPanes.forget(sess.ID)
+	scanOut.Store(makeRec(tid, logPath, "0", "fd", "0"))
+	// Fill >= saidCodexTail bytes of non-user tool output lines so tail is truncated.
+	padLine := `{"type":"event_msg","payload":{"type":"agent_reasoning","text":"` + strings.Repeat("x", 1000) + `"}}` + "\n"
+	tailOut.Store(strings.Repeat(padLine, (saidCodexTail/len(padLine))+2))
+	out3 := h.srv.codexTurnOutcomeForPane(sess, pane)
+	if out3.checkedNoUser {
+		t.Fatalf("truncated 64KiB Codex tail must NOT set checkedNoUser=true: %+v", out3)
+	}
+}
+
+func TestRound5Item1_DevinCompactionSummarizedFromAndIncompleteWalk(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available")
+	}
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "sessions.db")
+
+	// Build a real-format Devin SQLite DB with four sessions:
+	//  - s-compacted: user(1) -> asst(2) <-[summarized_from]- summary(3, parent=NULL) -> asst(4)
+	//  - s-broken-sf: summary(3, parent=NULL, summarized_from=999 missing) -> asst(4)
+	//  - s-broken-parent: asst(4, parent=888 missing)
+	//  - s-empty: main_chain_id=NULL (truly no messages yet)
+	buildPy := `import sqlite3, json, sys
+db = sys.argv[1]
+c = sqlite3.connect(db)
+c.execute('create table sessions (id text primary key, title text, model text, agent_mode text, main_chain_id integer, metadata text)')
+c.execute('create table message_nodes (row_id integer, session_id text, node_id integer, parent_node_id integer, created_at integer, metadata text, chat_message text)')
+
+u1 = json.dumps({'message_id': 'u-comp-1', 'role': 'user', 'content': 'Refactor storage layer', 'metadata': {'is_user_input': True}})
+a2 = json.dumps({'message_id': 'a-comp-2', 'role': 'assistant', 'content': 'Reading files...', 'metadata': {}})
+s3 = json.dumps({'message_id': 's-comp-3', 'role': 'system', 'content': 'Compacted summary of earlier work', 'metadata': {}})
+a4 = json.dumps({'message_id': 'a-comp-4', 'role': 'assistant', 'content': 'Compacted turn finished!', 'metadata': {'finish_reason': 'stop'}})
+
+# 1. Valid compaction chain
+c.execute('insert into sessions values (?, ?, ?, ?, ?, ?)', ('s-compacted', 'Compacted', 'swe-2-1-medium', 'normal', 4, '{}'))
+c.execute('insert into message_nodes values (1, ?, 1, NULL, 100, "null", ?)', ('s-compacted', u1))
+c.execute('insert into message_nodes values (2, ?, 2, 1, 101, "null", ?)', ('s-compacted', a2))
+c.execute('insert into message_nodes values (3, ?, 3, NULL, 102, ?, ?)', ('s-compacted', json.dumps({'summarized_from': 2}), s3))
+c.execute('insert into message_nodes values (4, ?, 4, 3, 103, "null", ?)', ('s-compacted', a4))
+
+# 2. Broken summarized_from pointing to missing node 999
+c.execute('insert into sessions values (?, ?, ?, ?, ?, ?)', ('s-broken-sf', 'BrokenSF', 'swe-2-1-medium', 'normal', 4, '{}'))
+c.execute('insert into message_nodes values (10, ?, 3, NULL, 102, ?, ?)', ('s-broken-sf', json.dumps({'summarized_from': 999}), s3))
+c.execute('insert into message_nodes values (11, ?, 4, 3, 103, "null", ?)', ('s-broken-sf', a4))
+
+# 3. Broken parent_node_id pointing to missing node 888
+c.execute('insert into sessions values (?, ?, ?, ?, ?, ?)', ('s-broken-parent', 'BrokenParent', 'swe-2-1-medium', 'normal', 4, '{}'))
+c.execute('insert into message_nodes values (20, ?, 4, 888, 103, "null", ?)', ('s-broken-parent', a4))
+
+# 4. Brand-new empty session (main_chain_id = NULL)
+c.execute('insert into sessions values (?, ?, ?, ?, ?, ?)', ('s-empty', 'Empty', 'swe-2-1-medium', 'normal', None, '{}'))
+
+c.commit()
+`
+	if out, err := exec.Command("python3", "-I", "-c", buildPy, dbPath).CombinedOutput(); err != nil {
+		t.Fatalf("build devin compaction db failed: %v (%s)", err, out)
+	}
+
+	runTurn := func(sid string) devinTurnInfo {
+		t.Helper()
+		out, err := exec.Command("python3", "-I", "-c", dvTurnQueryScript, dbPath, sid).CombinedOutput()
+		if err != nil {
+			t.Fatalf("dvTurnQueryScript(%s) failed: %v (%s)", sid, err, out)
+		}
+		var info devinTurnInfo
+		if err := json.Unmarshal(bytes.TrimSpace(out), &info); err != nil {
+			t.Fatalf("unmarshal(%s): %v (%s)", sid, err, out)
+		}
+		return info
+	}
+
+	// 1. Valid compaction: dvTurnQueryScript MUST follow summarized_from, matching
+	//    convo.Devin.HasUserTurn()==true, and return has_user=true & said.
+	qOut, err := exec.Command("python3", "-I", "-c", dvQueryScript, dbPath, "tail", "s-compacted", "50").CombinedOutput()
+	if err != nil {
+		t.Fatalf("dvQueryScript failed: %v (%s)", err, qOut)
+	}
+	rows, _, _, ok := dvRows(qOut)
+	if !ok {
+		t.Fatalf("dvRows failed: %s", qOut)
+	}
+	d := convo.NewDevin()
+	d.Feed(rows.lines)
+	if !d.HasUserTurn() {
+		t.Fatal("expected convo.Devin.HasUserTurn()==true on compacted chain")
+	}
+	infoComp := runTurn("s-compacted")
+	if !infoComp.OK || !infoComp.Complete || !infoComp.HasUser || infoComp.UserID != "u-comp-1" || infoComp.Said != "Compacted turn finished!" {
+		t.Fatalf("compacted turn info = %+v, want ok=true complete=true has_user=true user_id=u-comp-1 said='Compacted turn finished!'", infoComp)
+	}
+
+	// 2. Broken summarized_from: complete MUST be false, has_user=false, said preserved ->
+	//    devinTurnOutcomeForPane treats as uncertain (checkedNoUser=false) and NEVER suppresses!
+	infoBrokenSF := runTurn("s-broken-sf")
+	if !infoBrokenSF.OK || infoBrokenSF.Complete || infoBrokenSF.HasUser || infoBrokenSF.Said != "Compacted turn finished!" {
+		t.Fatalf("broken summarized_from info = %+v, want ok=true complete=false has_user=false said preserved", infoBrokenSF)
+	}
+
+	// 3. Broken parent_node_id: complete MUST be false -> uncertain, NEVER suppresses!
+	infoBrokenP := runTurn("s-broken-parent")
+	if !infoBrokenP.OK || infoBrokenP.Complete || infoBrokenP.HasUser {
+		t.Fatalf("broken parent info = %+v, want ok=true complete=false has_user=false", infoBrokenP)
+	}
+
+	// 4. Empty brand-new session: complete=true, has_user=false -> suppresses startup Done.
+	infoEmpty := runTurn("s-empty")
+	if !infoEmpty.OK || !infoEmpty.Complete || infoEmpty.HasUser {
+		t.Fatalf("empty session info = %+v, want ok=true complete=true has_user=false", infoEmpty)
+	}
+
+	// Verify end-to-end through devinTurnOutcomeForPane + shouldSuppressStartupDone for s-broken-sf.
+	sshSrv := testutil.StartSSHServer(t, "alice", "pass", dir)
+	sshSrv.HandleExec(testutil.ShellExec(dir, func(cmd string) bool { return strings.HasPrefix(cmd, "sh -c ") }))
+	sshClient, err := ssh.Dial("tcp", sshSrv.Addr.String(), &ssh.ClientConfig{
+		User:            "alice",
+		Auth:            []ssh.AuthMethod{ssh.Password("pass")},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("dial ssh: %v", err)
+	}
+	t.Cleanup(func() { _ = sshClient.Close() })
+
+	h := newHarness(t)
+	sess := newTestTermSession(t, 1, 1, "herdr", sshClient)
+	sess.Persistence = "herdr"
+	stDv := h.srv.convos.get(sess.ID + "\x00w1:p1")
+	stDv.agent = "devin"
+	stDv.sid = "s-broken-sf"
+	stDv.log = dbPath
+	setStartupDoneProbeHook(func(_ *term.Session, _ herdr.Pane) (string, int, bool) {
+		return "Devin\n› \n", 0, true
+	})
+	defer setStartupDoneProbeHook(nil)
+
+	pane := herdr.Pane{ID: "w1:p1", Agent: "devin", AgentStatus: herdr.StatusDone}
+	outcome := h.srv.devinTurnOutcomeForPane(sess, pane, 2)
+	if outcome.checkedNoUser {
+		t.Fatalf("broken summarized_from must NOT set checkedNoUser=true: %+v", outcome)
+	}
+	if h.srv.shouldSuppressStartupDone(context.Background(), sess, pane, outcome) {
+		t.Fatal("broken summarized_from MUST NOT suppress Done notification")
+	}
+}
+
+func TestRound5Item2_StartupSuppressionStructuredCardsOnlyAndNeverOverridesUserTurn(t *testing.T) {
+	h := newHarness(t)
+	sess := &term.Session{ID: "sess-r5-item2", OwnerID: 1, HostName: "devbox", Persistence: "herdr"}
+	defer setStartupDoneProbeHook(nil)
+
+	// 1. Review #4 repro: normal assistant reply ending in "Do you trust this folder?"
+	//    above an empty Codex input prompt (no startup menu) MUST NOT be classified
+	//    as a startup prompt, even when user-turn state is unknown.
+	proseScreen := strings.Join([]string{
+		"• The configuration is ready. Do you trust this folder?",
+		"",
+		"› ",
+		"  gpt-5.4 · 95% left · ~/demo",
+	}, "\n")
+	if isStartupPromptScreen("codex", proseScreen) {
+		t.Fatal("normal assistant prose containing 'Do you trust this folder?' must NOT match isStartupPromptScreen")
+	}
+	setStartupDoneProbeHook(func(_ *term.Session, _ herdr.Pane) (string, int, bool) {
+		return proseScreen, 0, true
+	})
+	pane := herdr.Pane{ID: "w1:p1", Agent: "codex", AgentStatus: herdr.StatusDone}
+	if h.srv.shouldSuppressStartupDone(context.Background(), sess, pane, turnOutcome{}) {
+		t.Fatal("normal assistant prose ending with trust question must NOT suppress Done (even with empty outcome)")
+	}
+	if h.srv.shouldSuppressStartupDone(context.Background(), sess, pane, turnOutcome{hasUserTurn: true}) {
+		t.Fatal("normal assistant prose with hasUserTurn=true must NOT suppress Done")
+	}
+
+	// 2. Real structured startup cards (trust, update, relogin) DO match when no user turn yet.
+	codexTrust := "  Folder access\n  /home/user/demo\n  Trust this folder?\n› 1. Trust and continue\n  2. Back to Agent Command Center\n  enter continue · esc back\n"
+	codexUpdate := "✨ Update available! 0.172.0 -> 0.173.0\n› 1. Update now (runs npm install -g @openai/codex)\n  2. Skip\n  3. Skip until next version\n"
+	agyTrust := "Do you trust the contents of this project?\n\n> Yes, I trust this folder\n  No, exit\n\n↑/↓ Navigate · enter Confirm\n"
+	for name, scr := range map[string]string{
+		"codex-trust":  codexTrust,
+		"codex-update": codexUpdate,
+		"agy-trust":    agyTrust,
+	} {
+		if !isStartupPromptScreen("codex", scr) {
+			t.Fatalf("%s must match isStartupPromptScreen", name)
+		}
+		setStartupDoneProbeHook(func(_ *term.Session, _ herdr.Pane) (string, int, bool) {
+			return scr, 0, true
+		})
+		if !h.srv.shouldSuppressStartupDone(context.Background(), sess, pane, turnOutcome{}) {
+			t.Fatalf("%s with zero user turns must suppress startup Done", name)
+		}
+		// 3. Once a user turn already exists (outcome.hasUserTurn OR cached convo),
+		//    NO startup check may override it!
+		if h.srv.shouldSuppressStartupDone(context.Background(), sess, pane, turnOutcome{hasUserTurn: true}) {
+			t.Fatalf("%s must NOT override existing outcome.hasUserTurn=true", name)
+		}
+	}
+
+	// Verify cached conversation user turn also cannot be overridden by a startup screen.
+	st := h.srv.convos.get(sess.ID + "\x00" + pane.ID)
+	c := convo.NewClaude()
+	c.Feed([]byte(`{"type":"user","uuid":"u1","message":{"role":"user","content":"hello"}}` + "\n"))
+	st.agent = "claude"
+	st.parser = c
+	setStartupDoneProbeHook(func(_ *term.Session, _ herdr.Pane) (string, int, bool) {
+		return codexTrust, 0, true
+	})
+	if h.srv.shouldSuppressStartupDone(context.Background(), sess, pane, turnOutcome{}) {
+		t.Fatal("existing user turn in cached conversation MUST NOT be overridden by startup screen check")
+	}
+}
+
+func TestRound5Item3_StaleInterruptProbeDiscardedOnNewRound(t *testing.T) {
+	h := newHarness(t)
+	sess := &term.Session{ID: "sess-r5-item3", OwnerID: 1, HostName: "devbox", Persistence: "herdr"}
+	host := &store.Host{ID: 1, Name: "devbox"}
+	rs := newSeenRounds(nil, nil)
+	h.srv.herdrSocks.setRounds(sess.ID, rs)
+
+	// Real-format Codex rollout JSONL for interrupted round 2 vs completed round 4.
+	interruptedCodex := codexTurnOutcome([]byte(strings.Join([]string{
+		`{"type":"event_msg","payload":{"type":"user_message","message":"Long task"}}`,
+		`{"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}`,
+	}, "\n") + "\n"))
+	if !interruptedCodex.interrupted {
+		t.Fatalf("expected real Codex turn_aborted(interrupted) to parse as interrupted=true: %+v", interruptedCodex)
+	}
+	completedCodex := codexTurnOutcome([]byte(strings.Join([]string{
+		`{"type":"event_msg","payload":{"type":"user_message","message":"Quick fix"}}`,
+		`{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Turn 4 finished cleanly"}}`,
+	}, "\n") + "\n"))
+	if completedCodex.interrupted || completedCodex.said != "Turn 4 finished cleanly" {
+		t.Fatalf("expected real Codex task_complete to parse cleanly: %+v", completedCodex)
+	}
+
+	var sentMu sync.Mutex
+	var sent []notify.Note
+	r2ProbeStarted := make(chan struct{}, 1)
+	releaseR2Probe := make(chan struct{})
+	r2ProbeDone := make(chan struct{}, 1)
+
+	notifyTimingMu.Lock()
+	origSendAlert := sendAlertHook
+	origTurnOutcome := turnOutcomeHook
+	sendAlertHook = func(_ int64, n notify.Note) bool {
+		sentMu.Lock()
+		sent = append(sent, n)
+		sentMu.Unlock()
+		return true
+	}
+	notifyTimingMu.Unlock()
+	defer func() {
+		notifyTimingMu.Lock()
+		sendAlertHook = origSendAlert
+		turnOutcomeHook = origTurnOutcome
+		notifyTimingMu.Unlock()
+		setStartupDoneProbeHook(nil)
+	}()
+	setStartupDoneProbeHook(func(_ *term.Session, _ herdr.Pane) (string, int, bool) {
+		return "OpenAI Codex\n› \n", 0, true
+	})
+
+	// Round 1 (working) -> Round 2 (done, interrupted).
+	rs.changed("w1:p1", herdr.StatusWorking, "codex-s1")
+	rs.changed("w1:p1", herdr.StatusDone, "codex-s1")
+	r2Cur, _ := rs.current("w1:p1")
+	round2 := r2Cur.n
+
+	notifyTimingMu.Lock()
+	turnOutcomeHook = func(_ *term.Session, _ herdr.Transition, round int64) (turnOutcome, bool) {
+		if round == round2 {
+			select {
+			case r2ProbeStarted <- struct{}{}:
+			default:
+			}
+			<-releaseR2Probe
+			defer func() {
+				select {
+				case r2ProbeDone <- struct{}{}:
+				default:
+				}
+			}()
+			return interruptedCodex, true
+		}
+		return completedCodex, true
+	}
+	notifyTimingMu.Unlock()
+
+	// Kick off round 2's notification goroutine (blocks in turnOutcomeHook).
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{
+		Pane: herdr.Pane{ID: "w1:p1", Agent: "codex", AgentStatus: herdr.StatusDone, Label: "Demo"},
+		From: herdr.StatusWorking,
+		To:   herdr.StatusDone,
+	})
+	select {
+	case <-r2ProbeStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("round 2 probe never started")
+	}
+
+	// Meanwhile, pane starts Round 3 (working) and completes Round 4 (done)!
+	rs.changed("w1:p1", herdr.StatusWorking, "codex-s1")
+	rs.changed("w1:p1", herdr.StatusDone, "codex-s1")
+	r4Cur, _ := rs.current("w1:p1")
+	round4 := r4Cur.n
+	if round4 == round2 {
+		t.Fatalf("expected round4 (%d) != round2 (%d)", round4, round2)
+	}
+
+	// Release stale round 2 interrupted probe BEFORE round 4's transition fires
+	// (the exact race from Review #2 where stale round 2 used to corrupt round 4
+	// before round 4 even checked isPaneDoneSuppressed!).
+	close(releaseR2Probe)
+	select {
+	case <-r2ProbeDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("round 2 probe did not finish")
+	}
+	time.Sleep(40 * time.Millisecond)
+
+	// Stale round 2 probe MUST have been discarded: round 4 MUST NOT be suppressed or interrupted!
+	if rs.isSuppressed("w1:p1", round4) {
+		t.Fatalf("stale round %d interrupt probe MUST NOT suppress round %d", round2, round4)
+	}
+	sumBefore := rs.withSeen(herdrSummary{
+		Workspaces: []herdrWorkspace{{
+			Agents: []herdrAgent{{PaneID: "w1:p1", Status: herdr.StatusDone, Round: round4, Session: "codex-s1"}},
+		}},
+	})
+	ag := sumBefore.Workspaces[0].Agents[0]
+	if ag.Status != herdr.StatusDone || ag.Interrupted {
+		t.Fatalf("round 4 polluted by stale round 2 probe: got status=%q interrupted=%v, want done/false", ag.Status, ag.Interrupted)
+	}
+
+	// Now Round 4's own completion notification MUST fire cleanly!
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{
+		Pane: herdr.Pane{ID: "w1:p1", Agent: "codex", AgentStatus: herdr.StatusDone, Label: "Demo"},
+		From: herdr.StatusWorking,
+		To:   herdr.StatusDone,
+	})
+	eventually(t, "round 4 Done notification must fire without being suppressed by stale round 2 probe", func() bool {
+		sentMu.Lock()
+		defer sentMu.Unlock()
+		return len(sent) == 1 && sent[0].Kind == "done"
+	})
+
+	// Direct unit check on markInterruptedRound: stale round rejected, current round accepted.
+	if rs.markInterruptedRound("w1:p1", round2) {
+		t.Fatalf("markInterruptedRound with stale round %d must return false at round %d", round2, round4)
+	}
+	if !rs.markInterruptedRound("w1:p1", round4) {
+		t.Fatalf("markInterruptedRound with matching current round %d must return true", round4)
 	}
 }

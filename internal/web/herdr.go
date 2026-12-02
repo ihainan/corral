@@ -1283,19 +1283,28 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 					if tr.From == herdr.StatusWorking || tr.From == herdr.StatusBlocked {
 						pane := tr.Pane
 						toStatus := tr.To
+						roundN := r.n
 						go func() {
 							parsed, _, ok := s.probeDevinScreen(ctx, sess, pane.ID)
+							if cur, okCur := rounds.current(pane.ID); !okCur || (roundN > 0 && cur.n != roundN) {
+								return
+							}
 							if ok && parsed.State == convo.DevinStateApproval {
 								waitKinds.setOverrideBlocked(pane.ID, waitKindApprove)
 								return
 							}
 							waitKinds.clearOverrideBlocked(pane.ID)
 							if toStatus == herdr.StatusDone {
-								outcome := s.devinTurnOutcomeForPane(sess, pane)
+								outcome := s.devinTurnOutcomeForPane(sess, pane, roundN)
+								if cur, okCur := rounds.current(pane.ID); !okCur || (roundN > 0 && cur.n != roundN) {
+									return
+								}
 								if outcome.interrupted {
-									rounds.markCurrentInterrupted(pane.ID)
+									if outcome.round == roundN {
+										rounds.markInterruptedRound(pane.ID, roundN)
+									}
 								} else if s.shouldSuppressStartupDone(ctx, sess, pane, outcome) {
-									rounds.suppressCurrentDone(pane.ID)
+									rounds.suppressDoneRound(pane.ID, roundN)
 								}
 							}
 						}()
@@ -1311,10 +1320,15 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 				trCopy := tr
 				go func() {
 					outcome := s.turnOutcomeFor(sess, trCopy, roundN)
+					if cur, okCur := rounds.current(pane.ID); !okCur || (roundN > 0 && cur.n != roundN) {
+						return
+					}
 					if outcome.interrupted {
-						rounds.markCurrentInterrupted(pane.ID)
+						if outcome.round == roundN {
+							rounds.markInterruptedRound(pane.ID, roundN)
+						}
 					} else if s.shouldSuppressStartupDone(ctx, sess, pane, outcome) {
-						rounds.suppressCurrentDone(pane.ID)
+						rounds.suppressDoneRound(pane.ID, roundN)
 					}
 				}()
 			}

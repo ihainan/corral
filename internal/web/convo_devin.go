@@ -373,12 +373,16 @@ exec python3 -I -c ` + sshx.QuoteShell(dvQueryScript) + ` "$@"`
 }
 
 // dvTurnQueryScript inspects ONLY the current turn of a Devin session (from
-// sessions.main_chain_id back to the latest is_user_input=true user message)
-// and prints one JSON line:
+// sessions.main_chain_id back to the latest is_user_input=true user message,
+// following metadata.summarized_from across compaction summaries) and prints
+// one JSON line:
 //
-//	{"ok":true,"has_user":bool,"user_id":"...","interrupted":bool,"said":"..."}
+//	{"ok":true,"complete":bool,"has_user":bool,"user_id":"...","interrupted":bool,"said":"..."}
 //
 // Read-only (mode=ro); never inspects earlier turns for interrupt markers.
+// complete is true ONLY when the backward chain walk either found a user
+// message or cleanly reached root without missing nodes, cycles, unreadable
+// rows, or unfollowable summarized_from pointers.
 const dvTurnQueryScript = `import sqlite3, json, os, sys
 from urllib.parse import quote
 db, sid = sys.argv[1], sys.argv[2]
@@ -400,24 +404,47 @@ try:
         out({'ok': False}); sys.exit()
     tip = num(r[0])
     if tip is None:
-        out({'ok': True, 'has_user': False, 'user_id': '', 'interrupted': False, 'said': ''}); sys.exit()
-    parents = {}
-    for n, p in c.execute('select node_id, parent_node_id from message_nodes where session_id = ?', (sid,)):
-        parents[n] = num(p)
+        out({'ok': True, 'complete': True, 'has_user': False, 'user_id': '', 'interrupted': False, 'said': ''}); sys.exit()
+    nodes = {}
+    for n, p, md in c.execute('select node_id, parent_node_id, metadata from message_nodes where session_id = ?', (sid,)):
+        sf = None
+        sf_bad = False
+        if isinstance(md, str) and 'summarized_from' in md:
+            try:
+                mobj = json.loads(md)
+                if isinstance(mobj, dict):
+                    raw_sf = mobj.get('summarized_from')
+                    if raw_sf is not None:
+                        sf = num(raw_sf)
+                        if sf is None:
+                            sf_bad = True
+                else:
+                    sf_bad = True
+            except (ValueError, TypeError, AttributeError):
+                sf_bad = True
+        nodes[n] = (num(p), sf, sf_bad)
     turn = []
     seen = set()
     n = tip
     user_id = ''
     has_user = False
-    while n is not None and n in parents and n not in seen and len(seen) < 50000:
+    complete = True
+    while n is not None:
+        if n not in nodes or n in seen or len(seen) >= 50000:
+            complete = False
+            break
         seen.add(n)
         row = c.execute('select chat_message from message_nodes where session_id = ? and node_id = ?', (sid, n)).fetchone()
-        if row and isinstance(row[0], str):
+        if not row or not isinstance(row[0], str):
+            complete = False
+        else:
             try:
                 m = json.loads(row[0])
             except ValueError:
                 m = None
-            if isinstance(m, dict):
+            if not isinstance(m, dict):
+                complete = False
+            else:
                 role = m.get('role')
                 md = m.get('metadata') if isinstance(m.get('metadata'), dict) else {}
                 if role == 'user' and md.get('is_user_input') is True:
@@ -426,7 +453,17 @@ try:
                     user_id = mid[:128] if isinstance(mid, str) and mid else str(n)
                     break
                 turn.append((n, m))
-        n = parents[n]
+        p, sf, sf_bad = nodes[n]
+        if sf_bad:
+            complete = False
+        if sf is not None:
+            if sf in nodes and sf not in seen:
+                n = sf
+            else:
+                complete = False
+                break
+        else:
+            n = p
     turn.reverse()
     interrupted = False
     said = ''
@@ -451,7 +488,13 @@ try:
                 interrupted = False
                 if content.strip():
                     said = content.strip()[:1024]
-    out({'ok': True, 'has_user': has_user, 'user_id': user_id, 'interrupted': interrupted, 'said': '' if interrupted else said})
+    elif not complete:
+        for _, m in turn:
+            if m.get('role') == 'assistant':
+                content = m.get('content') if isinstance(m.get('content'), str) else ''
+                if content.strip():
+                    said = content.strip()[:1024]
+    out({'ok': True, 'complete': complete, 'has_user': has_user, 'user_id': user_id, 'interrupted': interrupted, 'said': '' if interrupted else said})
 except sqlite3.Error:
     out({'ok': False})
 `
@@ -464,6 +507,7 @@ exec python3 -I -c ` + sshx.QuoteShell(dvTurnQueryScript) + ` "$@"`
 
 type devinTurnInfo struct {
 	OK          bool   `json:"ok"`
+	Complete    bool   `json:"complete"`
 	HasUser     bool   `json:"has_user"`
 	UserID      string `json:"user_id"`
 	Interrupted bool   `json:"interrupted"`

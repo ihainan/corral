@@ -61,6 +61,8 @@ type turnOutcome struct {
 	interrupted   bool
 	hasUserTurn   bool
 	checkedNoUser bool
+	round         int64
+	userID        string
 }
 
 // turnOutcomeFor returns what tr's agent said last or the explicit error kind
@@ -69,33 +71,36 @@ type turnOutcome struct {
 func (s *Server) turnOutcomeFor(sess *term.Session, tr herdr.Transition, round int64) turnOutcome {
 	if hook := getTurnOutcomeHook(); hook != nil {
 		if out, ok := hook(sess, tr, round); ok {
+			if out.round == 0 {
+				out.round = round
+			}
 			return out
 		}
 	}
 	if p := s.herdrSocks.bgOf(sess.ID); p != nil {
 		if p.interrupted(tr.Pane.ID, round) {
-			return turnOutcome{interrupted: true}
+			return turnOutcome{interrupted: true, round: round}
 		}
 		if fk := p.failed(tr.Pane.ID, round); fk != "" {
-			return turnOutcome{failKind: fk}
+			return turnOutcome{failKind: fk, round: round}
 		}
 		if t := p.said(tr.Pane.ID, round); t != "" {
-			return turnOutcome{said: t}
+			return turnOutcome{said: t, round: round}
 		}
 	}
 	if sess == nil || sess.Client() == nil {
-		return turnOutcome{}
+		return turnOutcome{round: round}
 	}
+	var out turnOutcome
 	if isAgyAgent(tr.Pane.Agent) {
-		return s.agyTurnOutcomeForPane(sess, tr.Pane)
+		out = s.agyTurnOutcomeForPane(sess, tr.Pane)
+	} else if isCodexAgent(tr.Pane.Agent) {
+		out = s.codexTurnOutcomeForPane(sess, tr.Pane)
+	} else if isDevinAgent(tr.Pane.Agent) {
+		out = s.devinTurnOutcomeForPane(sess, tr.Pane, round)
 	}
-	if isCodexAgent(tr.Pane.Agent) {
-		return s.codexTurnOutcomeForPane(sess, tr.Pane)
-	}
-	if isDevinAgent(tr.Pane.Agent) {
-		return s.devinTurnOutcomeForPane(sess, tr.Pane)
-	}
-	return turnOutcome{}
+	out.round = round
+	return out
 }
 
 func (s *Server) devinDBAndSIDOfPane(sess *term.Session, pane herdr.Pane) (db, sid string) {
@@ -143,26 +148,29 @@ func (s *Server) devinTurnInfoForPane(ctx context.Context, sess *term.Session, p
 	return info, true
 }
 
-func (s *Server) devinTurnOutcomeForPane(sess *term.Session, pane herdr.Pane) turnOutcome {
+func (s *Server) devinTurnOutcomeForPane(sess *term.Session, pane herdr.Pane, round int64) turnOutcome {
 	if info, ok := s.devinTurnInfoForPane(context.Background(), sess, pane); ok {
 		if !info.HasUser {
-			return turnOutcome{checkedNoUser: true}
+			// Only suppress as "no user turn yet" when the backward walk
+			// cleanly reached root; any broken parent/summarized_from link or
+			// unreadable row is uncertain and must NOT suppress notifications.
+			if info.Complete {
+				return turnOutcome{checkedNoUser: true, round: round}
+			}
+			return turnOutcome{said: oneLineSaid(info.Said), round: round}
 		}
 		if info.Interrupted || (info.UserID != "" && s.devinConvoLastCanceled(sess.ID, pane.ID, info.UserID)) {
-			s.markPaneInterrupted(sess.ID, pane.ID)
-			return turnOutcome{interrupted: true, hasUserTurn: true}
+			return turnOutcome{interrupted: true, hasUserTurn: true, round: round, userID: info.UserID}
 		}
 		if _, raw, sok := s.probeDevinScreen(context.Background(), sess, pane.ID); sok && convo.DevinScreenCanceled(raw) {
-			s.markPaneInterrupted(sess.ID, pane.ID)
-			return turnOutcome{interrupted: true, hasUserTurn: true}
+			return turnOutcome{interrupted: true, hasUserTurn: true, round: round, userID: info.UserID}
 		}
-		return turnOutcome{said: oneLineSaid(info.Said), hasUserTurn: true}
+		return turnOutcome{said: oneLineSaid(info.Said), hasUserTurn: true, round: round, userID: info.UserID}
 	}
 	if _, raw, ok := s.probeDevinScreen(context.Background(), sess, pane.ID); ok && convo.DevinScreenCanceled(raw) {
-		s.markPaneInterrupted(sess.ID, pane.ID)
-		return turnOutcome{interrupted: true}
+		return turnOutcome{interrupted: true, round: round}
 	}
-	return turnOutcome{}
+	return turnOutcome{round: round}
 }
 
 // lastAnswer: what tr's agent said last in the turn of round, its
@@ -176,15 +184,21 @@ func (s *Server) lastAnswer(sess *term.Session, tr herdr.Transition, round int64
 func (s *Server) codexTurnOutcomeForPane(sess *term.Session, pane herdr.Pane) turnOutcome {
 	ctx, cancel := context.WithTimeout(context.Background(), saidCodexWait)
 	defer cancel()
-	log, checked := s.codexLogOfPaneChecked(ctx, sess, pane)
+	log, confirmedFresh := s.codexLogOfPaneChecked(ctx, sess, pane)
 	if log == "" {
-		return turnOutcome{checkedNoUser: checked}
+		return turnOutcome{checkedNoUser: confirmedFresh}
 	}
 	out, err := sshx.Output(ctx, sess.Client(), codexTailCommand(log, saidCodexTail), saidCodexTail+1024)
 	if err != nil {
 		return turnOutcome{}
 	}
-	return codexTurnOutcome(out)
+	res := codexTurnOutcome(out)
+	if len(out) >= saidCodexTail {
+		// Truncated tail: absence of a user message in the last 64 KiB does not
+		// prove there has never been a user turn.
+		res.checkedNoUser = false
+	}
+	return res
 }
 
 // codexLogOfPane: the log of the Codex thread pane is at, where that is
@@ -194,13 +208,19 @@ func (s *Server) codexLogOfPane(ctx context.Context, sess *term.Session, pane he
 	return log
 }
 
+// codexLogOfPaneChecked returns the pane's verified Codex rollout log path, or
+// ("", true) ONLY when the host scan explicitly confirms a single fresh Codex
+// process with no thread/log and no unexplained folder conversations yet.
+// Whenever binding is uncertain (e.g. codexPaneSure rejects an unnamed daemon
+// thread with Fresh=false), it returns ("", false) so notifications are never
+// suppressed on uncertainty.
 func (s *Server) codexLogOfPaneChecked(ctx context.Context, sess *term.Session, pane herdr.Pane) (string, bool) {
 	if st := s.convos.peek(sess.ID + "\x00" + pane.ID); st != nil {
 		st.mu.Lock()
 		log, agent, reason, sub := st.log, st.agent, st.reason, st.sub
 		st.mu.Unlock()
 		if agent == "codex" && reason == "" && !sub && codexLogName.MatchString(log) {
-			return log, true
+			return log, false
 		}
 	}
 	socket := s.herdrSocks.get(sess.ID)
@@ -212,9 +232,12 @@ func (s *Server) codexLogOfPaneChecked(ctx context.Context, sess *term.Session, 
 		return "", false
 	}
 	if c, ok := codexPaneSure(panes, pane.ID, pane); ok && codexLogName.MatchString(c.Path) {
-		return c.Path, true
+		return c.Path, false
 	}
-	return "", true
+	if c, ok := panes[pane.ID]; ok && c.Fresh && !c.Several && c.Thread == "" && c.Path == "" && c.Unexplained == 0 {
+		return "", true
+	}
+	return "", false
 }
 
 // codexTailCommand prints the end of a Codex log: its last n bytes. Fixed
@@ -457,9 +480,6 @@ func (s *Server) agyLogOfPane(sess *term.Session, pane herdr.Pane) (logPath, sid
 func (s *Server) agyTurnOutcomeForPane(sess *term.Session, pane herdr.Pane) turnOutcome {
 	l, sid := s.agyLogOfPane(sess, pane)
 	if l == "" {
-		if agentSession(pane) == "" {
-			return turnOutcome{checkedNoUser: true}
-		}
 		return turnOutcome{}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), saidCodexWait)
@@ -477,7 +497,11 @@ func (s *Server) agyTurnOutcomeForPane(sess *term.Session, pane herdr.Pane) turn
 		}
 		dbErrs = s.readAgyDBErrors(ctx, sess, dbPath, minIdx)
 	}
-	return agyTurnOutcome(out, dbErrs, notifyNow())
+	res := agyTurnOutcome(out, dbErrs, notifyNow())
+	if len(out) >= saidAgyTail {
+		res.checkedNoUser = false
+	}
+	return res
 }
 
 // agyLastAnswer: what an Antigravity CLI said last, from the end of the
