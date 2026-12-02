@@ -7,7 +7,7 @@ const src = readFileSync(fileURLToPath(new URL('../src/terminal/interruptDraft.t
 const js = ts.transpileModule(src, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 }).outputText
-const { isInterruptedReturnedDraft, shouldShowLocalInterruptNote } = await import(
+const { isInterruptedReturnedDraft, isInterruptedTurn, shouldShowLocalInterruptNote } = await import(
   `data:text/javascript;base64,${Buffer.from(js).toString('base64')}`
 )
 
@@ -194,5 +194,35 @@ assert.equal(
   false,
   'explicit normal turn completion (turnCompleted=true) MUST hide interrupted note',
 )
+
+// 9. Design C: isInterruptedTurn detects explicit interrupt notes at end of turn
+//    and clears once a new user/assistant entry follows.
+assert.equal(
+  isInterruptedTurn([
+    { seq: 1, role: 'user', parts: [{ text: 'write essay' }] },
+    { seq: 2, role: 'assistant', parts: [{ text: 'partial...' }] },
+    { seq: 3, role: 'note', parts: [{ text: '[Request interrupted by user]' }] },
+  ]),
+  true,
+  'trailing [Request interrupted by user] note must mark turn as interrupted',
+)
+assert.equal(
+  isInterruptedTurn([
+    { seq: 1, role: 'user', parts: [{ text: 'write essay' }] },
+    { seq: 2, role: 'note', parts: [{ text: '[Request interrupted by user]' }] },
+    { seq: 3, role: 'user', parts: [{ text: 'next turn' }] },
+    { seq: 4, role: 'assistant', parts: [{ text: 'finished' }] },
+  ]),
+  false,
+  'subsequent completed turn must NOT be marked interrupted',
+)
+
+// Verify header/sidebar i18n and UI wiring for "已中断" status.
+const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
+const convoSrc = readFileSync(fileURLToPath(new URL('../src/terminal/Conversation.tsx', import.meta.url)), 'utf8')
+const chatSrc = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx', import.meta.url)), 'utf8')
+assert.match(i18nSrc, /'convo\.status\.interrupted':\s*'已中断'/, 'zh i18n must include convo.status.interrupted')
+assert.match(convoSrc, /convo\.status\.interrupted/, 'Conversation header/sidebar must render convo.status.interrupted')
+assert.match(chatSrc, /isInterruptedTurn\(/, 'AgentsChat must derive interrupted status from conversation entries')
 
 console.log('interrupt draft & marker tests: ok')

@@ -517,9 +517,12 @@ func (s *Server) probeDevinApprovalScreen(ctx context.Context, sess *term.Sessio
 }
 
 // devinConvoLastCanceled reports whether the cached Devin conversation parser
-// for (sessID, paneID) currently ends on a user-canceled tool result.
-func (s *Server) devinConvoLastCanceled(sessID, paneID string) bool {
-	if s == nil || sessID == "" || paneID == "" {
+// for (sessID, paneID) currently ends on a user-canceled/interrupted turn
+// strictly bound to wantUserID (the current turn's user message ID). Returns
+// false whenever wantUserID is empty or differs from the cached turn's user ID
+// so a prior turn's cancel never taints a newer turn.
+func (s *Server) devinConvoLastCanceled(sessID, paneID, wantUserID string) bool {
+	if s == nil || sessID == "" || paneID == "" || wantUserID == "" {
 		return false
 	}
 	st := s.convos.peek(sessID + "\x00" + paneID)
@@ -532,7 +535,7 @@ func (s *Server) devinConvoLastCanceled(sessID, paneID string) bool {
 		return false
 	}
 	d, ok := st.parser.(*convo.Devin)
-	return ok && d.LastCanceled()
+	return ok && d.LastCanceled() && d.LastUserID() == wantUserID && d.CanceledUserID() == wantUserID
 }
 
 // prepareDevinWaitNotify captures Devin transition metadata from st (which may

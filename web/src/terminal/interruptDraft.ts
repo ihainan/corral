@@ -59,6 +59,19 @@ export function isInterruptedReturnedDraft(input: {
 const isInterruptNoteText = (s?: string) =>
   s === '[Request interrupted by user]' || s === '[Request interrupted by user for tool use]'
 
+// isInterruptedTurn reports whether the latest non-gone entry of a conversation
+// is an explicit user-interrupt marker (e.g. Devin's [Response interrupted by
+// user] mapped to [Request interrupted by user], canceled tool approval, or
+// local interrupt note). Any subsequent user/assistant entry clears it.
+export function isInterruptedTurn(entries: EntryLikeForInterrupt[]): boolean {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i]
+    if (e.gone) continue
+    return e.role === 'note' && e.parts.some((p) => isInterruptNoteText(p.text))
+  }
+  return false
+}
+
 export interface EntryLikeForInterrupt {
   seq: number
   role: string

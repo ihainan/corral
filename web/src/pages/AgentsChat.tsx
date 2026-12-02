@@ -52,7 +52,7 @@ import { conversationReadable, prefetchConversation } from '../terminal/conversa
 import { holdTermMode, tmuxKey } from '../terminal/chatSend'
 import { camesAfter, containedInMessage, isCommand, pairSent, sameMessage, squeezed, type Submission } from '../terminal/sentSeen'
 import { MAX_SEND_TEXT, needsPasteNormalize, normalizeSendText } from '../terminal/sendText'
-import { isInterruptedReturnedDraft, shouldShowLocalInterruptNote, type RecentInterrupt } from '../terminal/interruptDraft'
+import { isInterruptedReturnedDraft, isInterruptedTurn, shouldShowLocalInterruptNote, type RecentInterrupt } from '../terminal/interruptDraft'
 import { viewRefusal } from '../terminal/sendView'
 import {
   composerBlockKey,
@@ -2059,6 +2059,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
       convoWorkingSince,
     })
   }, [herdr, row, convo.failing, convo.bind, convo.agentStatus, convo.waitingFor, convoWorkingSince])
+  const convoEndedInterrupted = useMemo(() => isInterruptedTurn(convo.entries), [convo.entries])
   // What the bar says of it: reconciled from herdr and the live conversation
   // for a herdr agent; a tmux one's from its process file / log.
   const agent = useMemo((): ConvoAgent | null => {
@@ -2072,7 +2073,8 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
       const status = asks ? 'blocked' : st === 'busy' ? 'working' : st === 'idle' || dialog ? 'idle' : 'unknown'
       const cmds = st && st !== 'waiting' ? convo.bgCmds : undefined
       const bgAgents = st && st !== 'waiting' ? convo.bgAgents : undefined
-      return { title: convoTitle || convo.bind.title, status, dialog, cmds, tasks: mergeRowTasks(rowTasks(bgAgents, cmds), liveConvoRunning, { blocked: status === 'blocked' }), program: convo.bind.agent }
+      const interrupted = status === 'idle' && convoEndedInterrupted
+      return { title: convoTitle || convo.bind.title, status, interrupted, dialog, cmds, tasks: mergeRowTasks(rowTasks(bgAgents, cmds), liveConvoRunning, { blocked: status === 'blocked' }), program: convo.bind.agent }
     }
     if (!row || !reconciled) return null
     // (A Codex's: its thread's name, as the gateway has it, before its log's
@@ -2080,13 +2082,34 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     // is no name.)
     const title = ((isCodex(row.a.agent) || isAgy(row.a.agent)) && row.a.thread_title) || (convo.bind?.pane === row.a.pane_id && convoTitle) || paneName(row.a) || dirName(row.a.cwd)
     const tasks = mergeRowTasks(tasksOf(row), liveConvoRunning, { blocked: reconciled.sideStatus === 'blocked', lost: row.lost })
-    return { where: row.ws === '~' ? '' : row.ws, title, status: reconciled.viewStatus, bg: reconciled.bg, dialog: reconciled.dialog, cmds: cmdsOf(row), tasks, other: readsLog(row.a.agent) ? undefined : row.a.agent, program: row.a.agent }
-  }, [herdr, row, reconciled, convo.bind, convo.agentStatus, convo.waitingFor, convo.bgCmds, convo.bgAgents, convo.failing, convoTitle, convo.entries, liveConvoRunning])
+    const logBound = !row.lost && !convo.failing && convo.bind?.pane === row.a.pane_id
+    const interrupted =
+      !row.lost &&
+      !reconciled.bg &&
+      reconciled.viewStatus !== 'working' &&
+      reconciled.viewStatus !== 'blocked' &&
+      (!!row.a.interrupted || (logBound && convoEndedInterrupted))
+    const viewStatus = interrupted && reconciled.viewStatus === 'done' ? 'idle' : reconciled.viewStatus
+    return { where: row.ws === '~' ? '' : row.ws, title, status: viewStatus, interrupted, bg: reconciled.bg, dialog: reconciled.dialog, cmds: cmdsOf(row), tasks, other: readsLog(row.a.agent) ? undefined : row.a.agent, program: row.a.agent }
+  }, [herdr, row, reconciled, convo.bind, convo.agentStatus, convo.waitingFor, convo.bgCmds, convo.bgAgents, convo.failing, convoTitle, convo.entries, liveConvoRunning, convoEndedInterrupted])
   // (The tab of the agents' page says which conversation is in front.)
   useEffect(() => {
-    onHead?.(agent ? { title: agent.title ?? '', program: agent.program, status: agent.bg && agent.status !== 'blocked' ? 'bg' : agent.status } : null)
+    onHead?.(
+      agent
+        ? {
+            title: agent.title ?? '',
+            program: agent.program,
+            status:
+              agent.bg && agent.status !== 'blocked'
+                ? 'bg'
+                : agent.interrupted && agent.status !== 'working' && agent.status !== 'blocked'
+                  ? 'interrupted'
+                  : agent.status,
+          }
+        : null,
+    )
     return () => onHead?.(null) // (none in front any more — the last closed, its session gone: the tab says so)
-  }, [onHead, agent?.title, agent?.program, agent?.status, agent?.bg]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [onHead, agent?.title, agent?.program, agent?.status, agent?.bg, agent?.interrupted]) // eslint-disable-line react-hooks/exhaustive-deps
   // (Report the reconciled front-agent status mark back to AgentsChat so the front tab always matches its sidebar row.)
   const liveRowStatus = row ? (reconciled ? reconciled.sideStatus : row.status) : (agent?.status ?? 'unknown')
   const liveRowMark: AgentStatusMark = row
@@ -2301,20 +2324,27 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
         const r = e.row
         const named = ((isCodex(r.a.agent) || isAgy(r.a.agent)) && r.a.thread_title) || (current && convo.bind?.pane === r.a.pane_id && convoTitle) || keptTitle(titles, e) || paneName(r.a)
         const said = named || dirName(r.a.cwd) || r.a.agent
-        const st = current && reconciled ? reconciled.sideStatus : r.status
+        const rawSt = current && reconciled ? reconciled.sideStatus : r.status
         const bg = current && reconciled ? reconciled.bg : (r.lost ? undefined : r.bg)
+        const interrupted =
+          !r.lost &&
+          !bg &&
+          rawSt !== 'working' &&
+          rawSt !== 'blocked' &&
+          (!!r.a.interrupted || (current && !!agent?.interrupted))
+        const st = interrupted && rawSt === 'done' ? 'idle' : rawSt
         const since = current && reconciled ? reconciled.since : (r.lost ? r.a.since : r.bg ? r.a.bg_since : r.a.since)
         const tasks = current ? mergeRowTasks(tasksOf(r), liveConvoRunning, { blocked: st === 'blocked', lost: r.lost }) : tasksOf(r)
         const parentKey = r.lost || !r.a.parent_pane ? undefined : agentKey(e.s, r.a.parent_pane)
         const sameWsParent = !!parentKey && wsByKey.get(parentKey) === r.wsId
         const waitKind = r.lost || bg || st !== 'blocked' ? undefined : r.a.wait_kind || waitKindOfKept(e.s.id, e.pane, r.a.since)
-        return { key: e.key, ...labelOf(e, said, hosts, !!named, sameWsParent), now: r.lost || bg || st !== 'blocked' ? undefined : glanceOf(e.s.id, e.pane, st, r.a.since) || undefined /* (said only of one waiting on the person) */, program: r.a.agent, status: st, liveStatus: st, lost: r.lost, lastStatus: r.lost && r.last && r.last !== 'unknown' ? r.last : undefined, lostAt: r.lost ? r.lostAt : undefined, bg, failed: failedOf(r, st), model: r.lost ? undefined : r.a.model, glance: r.lost || bg ? undefined : () => glanceOf(e.s.id, e.pane, st, r.a.since), cmds: cmdsOf(r), tasks, since, createdAt: r.a.created_at, current, inSplit: !isSecondary && !!splitKey && e.key === splitKey, pinned: pinAt(e.key), projectKey: normalizeProjectPath(r.a.cwd), sessionGroup: sessionGroupOf(e, all), parentKey, lineageSource: r.lost ? undefined : r.a.lineage_source, waitKind, onPick: (how) => onPick(e, how), menu: () => rowMenu.current(e) }
+        return { key: e.key, ...labelOf(e, said, hosts, !!named, sameWsParent), now: r.lost || bg || st !== 'blocked' ? undefined : glanceOf(e.s.id, e.pane, st, r.a.since) || undefined /* (said only of one waiting on the person) */, program: r.a.agent, status: st, liveStatus: st, lost: r.lost, lastStatus: r.lost && r.last && r.last !== 'unknown' ? r.last : undefined, lostAt: r.lost ? r.lostAt : undefined, bg, failed: failedOf(r, st), interrupted, model: r.lost ? undefined : r.a.model, glance: r.lost || bg ? undefined : () => glanceOf(e.s.id, e.pane, st, r.a.since), cmds: cmdsOf(r), tasks, since, createdAt: r.a.created_at, current, inSplit: !isSecondary && !!splitKey && e.key === splitKey, pinned: pinAt(e.key), projectKey: normalizeProjectPath(r.a.cwd), sessionGroup: sessionGroupOf(e, all), parentKey, lineageSource: r.lost ? undefined : r.a.lineage_source, waitKind, onPick: (how) => onPick(e, how), menu: () => rowMenu.current(e) }
       }
       const title = (current && agent?.title) || keptTitle(titles, e) || `${e.s.host_name} · ${sessionWhich(e.s, all)}`
       const tmuxStatus = current && agent ? agent.status : 'unknown'
       const tmuxBg = current ? { cmds: agent?.cmds, agents: convo.bgAgents } : tmuxBgOf(e)
       const tmuxTasks = current ? mergeRowTasks(rowTasks(tmuxBg.agents, tmuxBg.cmds), liveConvoRunning, { blocked: tmuxStatus === 'blocked' }) : rowTasks(tmuxBg.agents, tmuxBg.cmds)
-      return { key: e.key, title, where: whereOf(e, hosts), program: current ? agent?.program : undefined, status: tmuxStatus, liveStatus: tmuxStatus, cmds: tmuxBg.cmds, tasks: tmuxTasks, since: current && tmuxStatus === 'working' ? convoWorkingSince : undefined, current, inSplit: !isSecondary && !!splitKey && e.key === splitKey, pinned: pinAt(e.key), sessionGroup: sessionGroupOf(e, all), onPick: (how) => onPick(e, how), menu: () => rowMenu.current(e) }
+      return { key: e.key, title, where: whereOf(e, hosts), program: current ? agent?.program : undefined, status: tmuxStatus, liveStatus: tmuxStatus, interrupted: current ? agent?.interrupted : undefined, cmds: tmuxBg.cmds, tasks: tmuxTasks, since: current && tmuxStatus === 'working' ? convoWorkingSince : undefined, current, inSplit: !isSecondary && !!splitKey && e.key === splitKey, pinned: pinAt(e.key), sessionGroup: sessionGroupOf(e, all), onPick: (how) => onPick(e, how), menu: () => rowMenu.current(e) }
     })
     return placedAs ? out.map((r) => (r.current ? { ...r, placeAs: placedAs } : r)) : out
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -5121,7 +5151,9 @@ function PhoneList({ entries, all, titles, query, onQuery, onPick }: { entries: 
         const said = named || dirName(r.a.cwd) || r.a.agent
         const parentKey = r.lost || !r.a.parent_pane ? undefined : agentKey(e.s, r.a.parent_pane)
         const sameWsParent = !!parentKey && wsByKey.get(parentKey) === r.wsId
-        return { key: e.key, ...labelOf(e, said, hosts, !!named, sameWsParent), now: r.lost || r.bg || r.status !== 'blocked' ? undefined : glanceOf(e.s.id, e.pane, r.status, r.a.since) || undefined, program: r.a.agent, status: r.status, liveStatus: r.status, lost: r.lost, lastStatus: r.lost && r.last && r.last !== 'unknown' ? r.last : undefined, lostAt: r.lost ? r.lostAt : undefined, bg: r.lost ? undefined : r.bg, failed: failedOf(r, r.status), model: r.lost ? undefined : r.a.model, glance: r.lost || r.bg ? undefined : () => glanceOf(e.s.id, e.pane, r.status, r.a.since), cmds: cmdsOf(r), tasks: tasksOf(r), since: r.lost ? r.a.since : r.bg ? r.a.bg_since : r.a.since, createdAt: r.a.created_at, current: false, pinned: pinAt(e.key), projectKey: normalizeProjectPath(r.a.cwd), sessionGroup: sessionGroupOf(e, all), parentKey, lineageSource: r.lost ? undefined : r.a.lineage_source, onPick: () => onPick(e) }
+        const phoneInterrupted = !r.lost && !r.bg && r.status !== 'working' && r.status !== 'blocked' && !!r.a.interrupted
+        const phoneSt = phoneInterrupted && r.status === 'done' ? 'idle' : r.status
+        return { key: e.key, ...labelOf(e, said, hosts, !!named, sameWsParent), now: r.lost || r.bg || phoneSt !== 'blocked' ? undefined : glanceOf(e.s.id, e.pane, phoneSt, r.a.since) || undefined, program: r.a.agent, status: phoneSt, liveStatus: phoneSt, lost: r.lost, lastStatus: r.lost && r.last && r.last !== 'unknown' ? r.last : undefined, lostAt: r.lost ? r.lostAt : undefined, bg: r.lost ? undefined : r.bg, failed: failedOf(r, phoneSt), interrupted: phoneInterrupted, model: r.lost ? undefined : r.a.model, glance: r.lost || r.bg ? undefined : () => glanceOf(e.s.id, e.pane, phoneSt, r.a.since), cmds: cmdsOf(r), tasks: tasksOf(r), since: r.lost ? r.a.since : r.bg ? r.a.bg_since : r.a.since, createdAt: r.a.created_at, current: false, pinned: pinAt(e.key), projectKey: normalizeProjectPath(r.a.cwd), sessionGroup: sessionGroupOf(e, all), parentKey, lineageSource: r.lost ? undefined : r.a.lineage_source, onPick: () => onPick(e) }
       }
       const title = keptTitle(titles, e) || `${e.s.host_name} · ${sessionWhich(e.s, all)}`
       const tmuxBg = tmuxBgOf(e)

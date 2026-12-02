@@ -21,6 +21,7 @@ import (
 
 	"github.com/ihainan/corral/internal/corrald/daemon"
 	"github.com/ihainan/corral/internal/corrald/gw"
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/proto"
 )
 
@@ -1534,5 +1535,68 @@ func TestParseGateUnifiedReplyMenuTargetAllAgents(t *testing.T) {
 	bad := parseGate("creply:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:not-hex")
 	if !bad.menuWantBad {
 		t.Fatalf("invalid hex target must set menuWantBad: %+v", bad)
+	}
+}
+
+func TestPaneSendReplyEnterEmptyTargetFailsClosed(t *testing.T) {
+	origPause := convo.MenuEnterRepaintPause
+	convo.MenuEnterRepaintPause = 0
+	defer func() { convo.MenuEnterRepaintPause = origPause }()
+
+	home := t.TempDir()
+	uid := uint32(os.Geteuid())
+	procRoot, pid, start := makeFakeDevinProcRoot(t, home, "herdr", "w1:p1", "cuddly-dime", "")
+	loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	val := NewPathValidator(home, uid, procRoot)
+
+	screenText := "Do you want to proceed?\n❯ 1. Yes\n  2. No\n\nEsc to cancel\n"
+	dig := steadyDigest([]byte(screenText))
+
+	var mu sync.Mutex
+	var sentKeys []string
+	sock := startFakeHerdrSocketServer(t, func(method string, params map[string]any) (any, *struct{ Code, Message string }) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch method {
+		case "pane.read":
+			return map[string]any{"read": map[string]any{"text": screenText}}, nil
+		case "pane.send_keys":
+			if ks, ok := params["keys"].([]any); ok {
+				for _, k := range ks {
+					sentKeys = append(sentKeys, fmt.Sprint(k))
+				}
+			}
+			return map[string]any{"ok": true}, nil
+		default:
+			return map[string]any{"ok": true}, nil
+		}
+	})
+	val.UpdateHerdrSockets(LocateScopeFull, []string{sock})
+	ps := NewPaneSender(loc, val, NewTmuxExecutor(home), NewHerdrExecutor(uid, newCapReader(procRoot), val))
+	ps.SetRuntimeDirForTest(t.TempDir())
+	ps.sleepFn = func(context.Context, time.Duration) error { return nil }
+
+	// reply:<digest> with NO target hex and Keys=["enter"] MUST fail closed with exit 21
+	// and NEVER send Enter.
+	res := ps.Send(context.Background(), proto.PaneSendParams{
+		OpID:    proto.NewOpID(time.Now()),
+		Mode:    "herdr",
+		Socket:  sock,
+		Pane:    "w1:p1",
+		PID:     pid,
+		Start:   start,
+		SID:     "cuddly-dime",
+		LenSpec: "keys",
+		Keys:    []string{"enter"},
+		Gate:    "areply:" + dig,
+	})
+	if res.Exit != 21 {
+		t.Fatalf("empty-target reply Enter exit = %d, want 21 (ErrMenuUnreadable)", res.Exit)
+	}
+	if len(sentKeys) > 0 {
+		t.Fatalf("empty-target reply Enter must NOT send any keys, got %v", sentKeys)
 	}
 }

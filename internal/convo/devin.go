@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -38,11 +39,13 @@ type Devin struct {
 	// orphans: results read before their call (read back from the end: the
 	// call is in what is read before), paired in Prepend.
 	orphans []dvRow
-	// last: the kind of the last row read ("u", "a", "r"), and of an
+	// last: the kind of the last row read ("u", "a", "r", "int"), and of an
 	// answer, why it stopped: whether it works on.
 	last, lastFin   string
-	lastCanceled    bool // true when the latest tool result was canceled by user interrupt
-	lastRejected    bool // true when the latest tool result was rejected/denied by the user
+	lastCanceled    bool   // true when the latest row was a user-canceled tool result or response_interrupted
+	lastRejected    bool   // true when the latest tool result was rejected/denied by the user
+	lastUserID      string // message_id (or node_id) of the latest is_user_input user message
+	canceledUserID  string // lastUserID at the time lastCanceled was recorded (invalidated on next user message)
 	known           bool
 	hasSessionModel bool  // sessions.model seen: authoritative over per-message generation_model
 	floor           int64 // the first node read: what is before it is read back
@@ -169,11 +172,31 @@ func (c *Devin) Status() string {
 	return "idle"
 }
 
-// LastKind returns the kind of the most recent row ("u", "a", "r", "sum", or "").
+// LastKind returns the kind of the most recent row ("u", "a", "r", "int", "sum", or "").
 func (c *Devin) LastKind() string { return c.last }
 
-// LastCanceled reports whether the most recent row was a user-canceled tool result.
-func (c *Devin) LastCanceled() bool { return c.last == "r" && c.lastCanceled }
+// LastUserID returns the message_id (or node_id fallback) of the most recent
+// user input message ("u" row), or "" if none has been seen yet.
+func (c *Devin) LastUserID() string { return c.lastUserID }
+
+// HasUserTurn reports whether this conversation has seen at least one user
+// message turn.
+func (c *Devin) HasUserTurn() bool { return c.lastUserID != "" || c.trimmed }
+
+// CanceledUserID returns the user message ID whose turn was canceled, or "".
+func (c *Devin) CanceledUserID() string { return c.canceledUserID }
+
+// LastCanceled reports whether the current turn (bound to lastUserID) ended on
+// a user-canceled tool result or [Response interrupted by user] system marker.
+func (c *Devin) LastCanceled() bool {
+	if !(c.last == "int" || (c.last == "r" && c.lastCanceled)) {
+		return false
+	}
+	if c.lastUserID != "" && c.canceledUserID != c.lastUserID {
+		return false
+	}
+	return true
+}
 
 // LastRejected reports whether the most recent row was a user-rejected tool result.
 func (c *Devin) LastRejected() bool { return c.last == "r" && c.lastRejected }
@@ -234,6 +257,8 @@ func (c *Devin) line(raw []byte) {
 		c.answer(r)
 	case "r":
 		c.result(r)
+	case "int":
+		c.interrupted(r)
 	case "sum":
 		c.summary(r)
 	case "big":
@@ -275,6 +300,14 @@ func (c *Devin) big(r dvRow) {
 
 func (c *Devin) user(r dvRow) {
 	c.mark("u", "")
+	uid := clip(r.ID, maxID)
+	if uid == "" && r.N > 0 {
+		uid = strconv.FormatInt(r.N, 10)
+	}
+	if uid != "" {
+		c.lastUserID = uid
+	}
+	c.canceledUserID = ""
 	text := strings.TrimSpace(r.C)
 	if text == "" {
 		return
@@ -283,6 +316,17 @@ func (c *Devin) user(r dvRow) {
 		c.title = clip(firstLineOf(text), maxTitle)
 	}
 	c.add(&Entry{ID: clip(r.ID, maxID), Role: RoleUser, Time: clip(r.T, 64), Parts: []Part{textPart(KindText, text)}})
+}
+
+func (c *Devin) interrupted(r dvRow) {
+	c.mark("int", "")
+	c.lastCanceled = true
+	c.canceledUserID = c.lastUserID
+	id := clip(r.ID, maxID)
+	if id == "" && r.N > 0 {
+		id = "dv-int-" + strconv.FormatInt(r.N, 10)
+	}
+	c.add(&Entry{ID: id, Role: RoleNote, Time: clip(r.T, 64), Parts: []Part{textPart(KindText, "[Request interrupted by user]")}})
 }
 
 func (c *Devin) answer(r dvRow) {
@@ -372,6 +416,9 @@ func (c *Devin) result(r dvRow) {
 	rejected := !canceled && isDevinRejectedResult(r)
 	c.lastCanceled = canceled
 	c.lastRejected = rejected
+	if canceled {
+		c.canceledUserID = c.lastUserID
+	}
 	id := clip(r.Call, maxID)
 	call, ok := c.calls[id]
 	if !ok {
@@ -570,7 +617,10 @@ func (c *Devin) Prepend(other Parser) {
 		c.tasks = o.tasks
 	}
 	if !c.known && o.known {
-		c.last, c.lastFin, c.known = o.last, o.lastFin, true
+		c.last, c.lastFin, c.lastCanceled, c.lastRejected, c.lastUserID, c.canceledUserID, c.known =
+			o.last, o.lastFin, o.lastCanceled, o.lastRejected, o.lastUserID, o.canceledUserID, true
+	} else if c.lastUserID == "" && o.lastUserID != "" {
+		c.lastUserID = o.lastUserID
 	}
 	c.SetFloor(o.floor)
 	if len(o.entries) == 0 {

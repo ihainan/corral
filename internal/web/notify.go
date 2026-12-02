@@ -661,9 +661,6 @@ func (s *Server) noteHerdrPaneEvent(sessionID, event string, data json.RawMessag
 	}
 	if isInput {
 		s.notePaneInput(sessionID, pid)
-		if rs := s.herdrSocks.roundsOf(sessionID); rs != nil {
-			rs.noteTerminalInput(pid)
-		}
 	} else if isClosed {
 		s.forgetPaneWait(sessionID, pid)
 	}
@@ -926,39 +923,6 @@ func (s *Server) setPaneWaitKind(sessionID, paneID string, kind waitKind) {
 	if wt := s.herdrSocks.waitKindsOf(sessionID); wt != nil {
 		wt.set(paneID, kind)
 	}
-	switch kind {
-	case waitKindConfirm, waitKindRelogin:
-		s.notePaneStartupWait(sessionID, paneID)
-	case waitKindApprove, waitKindQuestion, waitKindPlan:
-		s.clearPaneStartupWait(sessionID, paneID)
-	}
-}
-
-func (s *Server) clearPaneStartupWait(sessionID, paneID string) {
-	if s == nil || sessionID == "" || paneID == "" {
-		return
-	}
-	if rs := s.herdrSocks.roundsOf(sessionID); rs != nil {
-		rs.clearStartupWait(paneID)
-	}
-}
-
-func (s *Server) notePaneStartupWait(sessionID, paneID string) {
-	if s == nil || sessionID == "" || paneID == "" {
-		return
-	}
-	if rs := s.herdrSocks.roundsOf(sessionID); rs != nil {
-		rs.noteStartupWait(paneID)
-	}
-}
-
-func (s *Server) notePaneStartupAnswered(sessionID, paneID string) {
-	if s == nil || sessionID == "" || paneID == "" {
-		return
-	}
-	if rs := s.herdrSocks.roundsOf(sessionID); rs != nil {
-		rs.noteStartupAnswered(paneID)
-	}
 }
 
 func (s *Server) suppressCurrentPaneDone(sessionID, paneID string) {
@@ -968,6 +932,146 @@ func (s *Server) suppressCurrentPaneDone(sessionID, paneID string) {
 	if rs := s.herdrSocks.roundsOf(sessionID); rs != nil {
 		rs.suppressCurrentDone(paneID)
 	}
+}
+
+func (s *Server) markPaneInterrupted(sessionID, paneID string) {
+	if s == nil || sessionID == "" || paneID == "" {
+		return
+	}
+	if rs := s.herdrSocks.roundsOf(sessionID); rs != nil {
+		rs.markCurrentInterrupted(paneID)
+	}
+}
+
+// startupDoneProbeHook is an optional test seam returning the live pane screen
+// and an optional hasUser override (+1 has user turn, -1 confirmed no user turn,
+// 0 unknown) for shouldSuppressStartupDone.
+var (
+	startupDoneProbeMu sync.RWMutex
+	startupDoneProbeFn func(sess *term.Session, pane herdr.Pane) (screen string, hasUser int, ok bool)
+)
+
+func setStartupDoneProbeHook(fn func(sess *term.Session, pane herdr.Pane) (screen string, hasUser int, ok bool)) {
+	startupDoneProbeMu.Lock()
+	startupDoneProbeFn = fn
+	startupDoneProbeMu.Unlock()
+}
+
+func getStartupDoneProbeHook() func(sess *term.Session, pane herdr.Pane) (screen string, hasUser int, ok bool) {
+	startupDoneProbeMu.RLock()
+	fn := startupDoneProbeFn
+	startupDoneProbeMu.RUnlock()
+	return fn
+}
+
+func convoHasUserTurn(p convo.Parser) bool {
+	if p == nil {
+		return false
+	}
+	if d, ok := p.(*convo.Devin); ok {
+		return d.HasUserTurn()
+	}
+	if p.Trimmed() && p.First() > 0 {
+		return true
+	}
+	for _, e := range p.Since(0) {
+		if e.Role == convo.RoleUser {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) readPaneScreenForStartupCheck(ctx context.Context, sess *term.Session, pane herdr.Pane) string {
+	if s == nil || sess == nil || sess.Client() == nil || pane.ID == "" {
+		return ""
+	}
+	socket := s.herdrSocks.get(sess.ID)
+	if socket == "" {
+		return ""
+	}
+	pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	c, err := herdr.DialWait(pctx, sess.Client(), socket, time.Second)
+	if err != nil {
+		return ""
+	}
+	defer c.Close()
+	shown, _, _, err := paneScreenCutFor(pctx, c, pane.ID, isAgyAgent(pane.Agent))
+	if err != nil {
+		return ""
+	}
+	return shown
+}
+
+// shouldSuppressStartupDone decides at the exact moment a Done notification or
+// "done" badge is evaluated whether it belongs to startup (never relying on
+// keystroke timing windows or sticky startup flags):
+//   1. The live screen currently shows a startup prompt (trust / update / login).
+//   2. The agent has not yet had any user message turn.
+func (s *Server) shouldSuppressStartupDone(ctx context.Context, sess *term.Session, pane herdr.Pane, outcome turnOutcome) bool {
+	if s == nil || sess == nil {
+		return false
+	}
+	var liveScreen string
+	hookHasUser := 0
+	if hook := getStartupDoneProbeHook(); hook != nil {
+		if scr, hu, ok := hook(sess, pane); ok {
+			liveScreen = scr
+			hookHasUser = hu
+		}
+	} else {
+		liveScreen = s.readPaneScreenForStartupCheck(ctx, sess, pane)
+	}
+	if strings.TrimSpace(liveScreen) != "" {
+		w := waitQuestionFor(pane.Agent, liveScreen)
+		if w.kind == waitKindConfirm || w.kind == waitKindRelogin {
+			return true
+		}
+	}
+	if hookHasUser > 0 {
+		return false
+	}
+	if hookHasUser < 0 {
+		return true
+	}
+	if outcome.said != "" || outcome.failKind != "" || outcome.hasUserTurn {
+		return false
+	}
+	if st := s.convos.peek(sess.ID + "\x00" + pane.ID); st != nil {
+		st.mu.Lock()
+		hasUser := st.parser != nil && st.reason == "" && convoHasUserTurn(st.parser)
+		st.mu.Unlock()
+		if hasUser {
+			return false
+		}
+	}
+	if outcome.checkedNoUser {
+		return true
+	}
+	if sess.Client() == nil {
+		return false
+	}
+	// Claude Code / OpenCode with no session and no discovered log yet have not
+	// processed any user message turn.
+	if isClaudeAgent(pane.Agent) {
+		if agentSession(pane) == "" {
+			hasLog := false
+			if lt := s.herdrSocks.lineageOf(sess.ID); lt != nil {
+				if _, _, l, ok := lt.paneLogOf(pane.ID); ok && l != "" {
+					hasLog = true
+				}
+			}
+			if !hasLog {
+				return true
+			}
+		}
+	} else if isOpenCodeAgent(pane.Agent) {
+		if agentSession(pane) == "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) suppressPaneDone(sessionID, paneID string, ttl time.Duration) {
@@ -1168,6 +1272,12 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				if st != bgRunning && st != bgMoved && still() && !s.isPaneDoneSuppressed(sess.ID, tr.Pane.ID, round) && (prefs.NotifyDone || prefs.NotifyFailed) {
 					outcome := s.turnOutcomeFor(sess, tr, round)
 					if outcome.interrupted {
+						s.markPaneInterrupted(sess.ID, tr.Pane.ID)
+						s.replaceAlert(sess.OwnerID, al, note, false)
+						return
+					}
+					if s.shouldSuppressStartupDone(context.Background(), sess, tr.Pane, outcome) {
+						s.suppressCurrentPaneDone(sess.ID, tr.Pane.ID)
 						s.replaceAlert(sess.OwnerID, al, note, false)
 						return
 					}
@@ -1295,7 +1405,15 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 			}
 			taskEn, taskZh, ctxEn, ctxZh := s.alertWho(sess, h, tr, parentPane)
 			outcome := s.turnOutcomeFor(sess, tr, round)
-			if outcome.interrupted || s.isPaneDoneSuppressed(sess.ID, tr.Pane.ID, round) {
+			if outcome.interrupted {
+				s.markPaneInterrupted(sess.ID, tr.Pane.ID)
+				return
+			}
+			if s.isPaneDoneSuppressed(sess.ID, tr.Pane.ID, round) {
+				return
+			}
+			if s.shouldSuppressStartupDone(context.Background(), sess, tr.Pane, outcome) {
+				s.suppressCurrentPaneDone(sess.ID, tr.Pane.ID)
 				return
 			}
 			var note notify.Note
@@ -1831,7 +1949,7 @@ func (s *Server) apiAlertAnswer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "herdr_unavailable", "herdr is not available in this session")
 		return
 	}
-	s.replyToPane(w, r, sess, socket, al.pane, al.digest, []string{b.Key}, "", func() bool { return s.waitAlerts.current(al.tag, al.wait) })
+	s.replyToPane(w, r, sess, socket, al.pane, al.digest, []string{b.Key}, "", "", func() bool { return s.waitAlerts.current(al.tag, al.wait) })
 }
 
 type waitChoice struct{ key, label string }

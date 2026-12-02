@@ -124,7 +124,7 @@ assert.match(i18nSrc, /'reply\.rechoose':\s*'Choose again'/, 'en i18n must inclu
 
 assert.match(replySrc, /e\.code === 'menu_changed'[\s\S]{0,60}setChanged\('menu'\)/, 'useReply must transition to menu conflict state on menu_changed')
 assert.match(replySrc, /changed === 'menu'[\s\S]{0,260}reply\.menuChanged[\s\S]{0,260}onClick=\{\(\) => void load\(\)\}[\s\S]{0,120}reply\.rechoose/, 'approval card must show conflict prompt and reload menu when rechoose is clicked')
-assert.match(replySrc, /disabled=\{!screen \|\| busy \|\| changed === 'menu'\}/, 'stale approval buttons must be disabled until user clicks rechoose')
+assert.match(replySrc, /disabled=\{!screen \|\| busy \|\| changed === 'menu' \|\| changed === 'unreadable'\}/, 'stale or unreadable approval buttons must be disabled until user clicks rechoose')
 assert.match(termCSS, /\.convo-ask-conflict\s*\{[^}]*flex-wrap:\s*wrap;[^}]*min-width:\s*0;[^}]*max-width:\s*100%;/, 'conflict banner must wrap cleanly without horizontal overflow on 390/820/1180 viewports')
 assert.match(termCSS, /\.convo-dock > \.convo-dock-ask\s*\{[^}]*flex:\s*0 1 auto;/, 'approval card dock must stay above composer without covering it')
 

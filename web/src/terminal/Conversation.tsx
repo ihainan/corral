@@ -139,6 +139,7 @@ export interface ConvoAgent {
   tasks?: RowTask[] // (what it set going in the background, as the gateway found on the host: its side-list row's)
   other?: string // the program in the pane, when it is not Claude Code
   program?: string // the program in the pane, for its icon
+  interrupted?: boolean // latest ended turn was interrupted by the user
 }
 
 // A message sent from the composer while the conversation shows: "waiting"
@@ -1871,7 +1872,7 @@ export function ConversationView({
       </>
     )
 
-  let status = agent ? t(`convo.status.${agent.status}` as I18nKey) : ''
+  let status = agent ? t(agent.interrupted && agent.status !== 'working' && agent.status !== 'blocked' ? 'convo.status.interrupted' : (`convo.status.${agent.status}` as I18nKey)) : ''
   let workedFor = ''
   // (Not while compacting idle: the time since the person's last word is not how long that takes.)
   if (working && lastUser && now >= lastUser && !compactIdle) workedFor = duration(now - lastUser)
@@ -5356,7 +5357,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
   // is pinned, as it is now; liveStatus stays real-time so approvals always surface.)
   const at = (r: ConvoListRow): ConvoListRow => {
     const p = placed?.get(r.key)
-    return p ? { ...p, liveStatus: r.liveStatus ?? r.status, pinned: r.pinned, failed: r.failed, inSplit: r.inSplit, parentKey: r.parentKey, lineageSource: r.lineageSource, createdAt: r.createdAt } : asHeld(r)
+    return p ? { ...p, liveStatus: r.liveStatus ?? r.status, pinned: r.pinned, failed: r.failed, interrupted: r.interrupted, inSplit: r.inSplit, parentKey: r.parentKey, lineageSource: r.lineageSource, createdAt: r.createdAt } : asHeld(r)
   }
   // (Placed: in their order then, ties too; new ones after.)
   const first = placed ? [...placed.keys()] : []
@@ -5598,8 +5599,11 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
           const isNestedVisual = !!g.tree || isChild
           const { cliAgents, bgTasks: otherTasks } = splitRowTasks(r.tasks)
           const hasBgWork = !!r.cmds || cliAgents.length > 0
-          // (At rest, nothing to say of it but when.)
-          const said = r.status === 'blocked' || r.status === 'working' || r.status === 'done'
+          // (Its state by one mark — shared with the top agent tabs via agentStatusMark.)
+          const failed = r.status === 'done' && !r.bg ? r.failed : undefined
+          const interrupted = !r.lost && !failed && !r.bg && !hasBgWork && r.status !== 'blocked' && r.status !== 'working' && !!r.interrupted
+          // (At rest, nothing to say of it but when; interrupted turns explicitly say "已中断".)
+          const said = r.status === 'blocked' || r.status === 'working' || r.status === 'done' || interrupted
           const since = stamp(r, now)
           // (Its turn over, work of its left going — subagents, commands —: said in
           // words by its time, as its hollow dot alone did not say it; what goes on,
@@ -5615,8 +5619,6 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
           // (A child's model first: what tells a parent's helpers apart — workbench 11-23.)
           const childSub = isChild ? [r.model ? shortModelName(r.model) : '', r.where, parentRef ? '↳ ' + parentRef : ''].filter(Boolean).join(' · ') : ''
           const isSingleChild = isChild && !childSub
-          // (Its state by one mark — shared with the top agent tabs via agentStatusMark.)
-          const failed = r.status === 'done' && !r.bg ? r.failed : undefined
           const mark = agentStatusMark(r)
           // (One line a row, with a mouse: its state the dot on its icon's corner, and
           // "Background" said in its hover card, not in the line — workbench 11-23, plan 2.)
@@ -5776,7 +5778,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                 {/* (Its status by its dot only, and its group: in words for a screen
                     reader, and shown where the system's colours take the dot's away.) */}
                 {/* (Commands it left running: at work in the background, as its group says — review batch4.) */}
-                {(said || r.bg || hasBgWork) && <span className={'convo-list-status is-' + (hasBgWork && r.status !== 'blocked' && !failed ? 'working' : r.status)}>{t(failed ? 'convo.status.failed' : r.bg === 'running' ? 'convo.status.bg' : r.bg === 'stale' ? 'convo.status.bgStale' : hasBgWork && r.status !== 'blocked' ? 'convo.status.bg' : (`convo.status.${r.status}` as I18nKey))}</span>}
+                {(said || r.bg || hasBgWork) && <span className={'convo-list-status is-' + (hasBgWork && r.status !== 'blocked' && !failed ? 'working' : interrupted ? 'idle' : r.status)}>{t(failed ? 'convo.status.failed' : interrupted ? 'convo.status.interrupted' : r.bg === 'running' ? 'convo.status.bg' : r.bg === 'stale' ? 'convo.status.bgStale' : hasBgWork && r.status !== 'blocked' ? 'convo.status.bg' : (`convo.status.${r.status}` as I18nKey))}</span>}
                 {r.status === 'blocked' && r.now && <span className="convo-list-now is-blocked">{r.now}</span>}
                 {failed && <span className="convo-list-now is-failed">{failedWhy(failed)}</span>}
               </span>
@@ -6099,7 +6101,9 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                     ? 'convo.status.failed'
                     : tipMark === 'done'
                       ? 'convo.status.done'
-                      : null
+                      : !tipRow.lost && tipRow.interrupted
+                        ? 'convo.status.interrupted'
+                        : null
         const tipStatusTone = tipMark
         const tipParent = tipRow.parentKey ? rows.find((p) => p.key === tipRow.parentKey)?.title : ''
         const cmds = tipRow.cmds?.list ?? []

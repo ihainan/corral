@@ -2,6 +2,7 @@ package convo
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -159,6 +160,10 @@ func TestPressMenuEnterUnifiedAllAgentsAndScopes(t *testing.T) {
 }
 
 func TestDevinScreenCanceledAndRejected(t *testing.T) {
+	interrupted, err := os.ReadFile(filepath.Join("testdata", "devin-screens", "13-interrupted.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	canceled, err := os.ReadFile(filepath.Join("testdata", "devin-screens", "13-canceled-idle.txt"))
 	if err != nil {
 		t.Fatal(err)
@@ -171,8 +176,11 @@ func TestDevinScreenCanceledAndRejected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !DevinScreenCanceled(string(canceled)) {
-		t.Fatal("13-canceled-idle.txt must be detected as DevinScreenCanceled")
+	if !ParseDevinScreen(string(interrupted)).Interrupted || !DevinScreenCanceled(string(interrupted)) {
+		t.Fatal("13-interrupted.txt (✱ Canceled. What should Devin do?) must be detected by both ParseDevinScreen and DevinScreenCanceled")
+	}
+	if !ParseDevinScreen(string(canceled)).Interrupted || !DevinScreenCanceled(string(canceled)) {
+		t.Fatal("13-canceled-idle.txt must be detected by both ParseDevinScreen and DevinScreenCanceled")
 	}
 	if DevinScreenCanceled(string(rejected)) {
 		t.Fatal("12-rejected-idle.txt must NOT be detected as DevinScreenCanceled")
@@ -204,5 +212,118 @@ func TestDevinScreenCanceledAndRejected(t *testing.T) {
 	}, "\n") + "\n"))
 	if d2.Status() != "idle" || !d2.LastRejected() {
 		t.Fatalf("Devin content-only rejection = (status=%q, rejected=%v), want (idle, true)", d2.Status(), d2.LastRejected())
+	}
+
+	// Devin response_interrupted system row ("int"): idle, LastCanceled=true bound to user ID,
+	// and a subsequent user turn invalidates the previous turn's cancel state.
+	d3 := NewDevin()
+	d3.Feed([]byte(strings.Join([]string{
+		`{"k":"u","n":51,"id":"u-turn-1","c":"Write an essay"}`,
+		`{"k":"a","n":53,"id":"a-turn-1","c":"Partial essay..."}`,
+		`{"k":"int","n":54,"id":"sys-int-1","c":"[Response interrupted by user]"}`,
+	}, "\n") + "\n"))
+	if d3.Status() != "idle" || !d3.LastCanceled() || d3.LastUserID() != "u-turn-1" || d3.CanceledUserID() != "u-turn-1" {
+		t.Fatalf("Devin after int row = (status=%q, canceled=%v, uid=%q, cuid=%q)", d3.Status(), d3.LastCanceled(), d3.LastUserID(), d3.CanceledUserID())
+	}
+	all := d3.Since(0)
+	if len(all) != 3 || all[2].Role != RoleNote || len(all[2].Parts) == 0 || all[2].Parts[0].Text != "[Request interrupted by user]" {
+		t.Fatalf("Devin int row entries = %+v, want trailing [Request interrupted by user] note", all)
+	}
+	// New user turn invalidates previous cancel.
+	d3.Feed([]byte(strings.Join([]string{
+		`{"k":"u","n":55,"id":"u-turn-2","c":"Next question"}`,
+		`{"k":"a","n":56,"id":"a-turn-2","c":"All done."}`,
+	}, "\n") + "\n"))
+	if d3.LastCanceled() || d3.LastUserID() != "u-turn-2" || d3.CanceledUserID() != "" {
+		t.Fatalf("new user turn must invalidate prior cancel: canceled=%v uid=%q cuid=%q", d3.LastCanceled(), d3.LastUserID(), d3.CanceledUserID())
+	}
+}
+
+func TestMenuParitySharedFixtures(t *testing.T) {
+	type parityCase struct {
+		Name     string   `json:"name"`
+		Agent    string   `json:"agent"`
+		File     string   `json:"file"`
+		Selected int      `json:"selected"`
+		Labels   []string `json:"labels"`
+	}
+	raw, err := os.ReadFile(filepath.Join("testdata", "menu-parity", "cases.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []parityCase
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatal(err)
+	}
+	if len(cases) < 6 {
+		t.Fatalf("expected >= 6 parity cases, got %d", len(cases))
+	}
+	for _, tc := range cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			screenBytes, err := os.ReadFile(filepath.Join("testdata", "menu-parity", tc.File))
+			if err != nil {
+				t.Fatal(err)
+			}
+			m, ok := ParseChoiceMenuFor(tc.Agent, string(screenBytes))
+			if !ok {
+				t.Fatalf("ParseChoiceMenuFor(%q, %s) failed", tc.Agent, tc.File)
+			}
+			if m.Selected != tc.Selected {
+				t.Fatalf("selected = %d, want %d", m.Selected, tc.Selected)
+			}
+			if len(m.Options) != len(tc.Labels) {
+				t.Fatalf("options len = %d (%+v), want %d (%v)", len(m.Options), m.Options, len(tc.Labels), tc.Labels)
+			}
+			for i, want := range tc.Labels {
+				if m.Options[i].Label != want {
+					t.Fatalf("option[%d].Label = %q, want %q", i, m.Options[i].Label, want)
+				}
+			}
+		})
+	}
+}
+
+func TestResolveMenuEnterTargetFailClosed(t *testing.T) {
+	origPause := MenuEnterRepaintPause
+	MenuEnterRepaintPause = 0
+	defer func() { MenuEnterRepaintPause = origPause }()
+
+	narrowClaude, err := os.ReadFile(filepath.Join("testdata", "menu-parity", "claude-narrow-60-permanent-allow.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Unreadable screen (no cursor item) -> ErrMenuUnreadable.
+	if _, err := ResolveMenuEnterTarget("claude", "plain terminal output\nwith no menu\n", []string{"enter"}, "Yes"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("unreadable screen err = %v, want ErrMenuUnreadable", err)
+	}
+
+	// 2. Out-of-bounds navigation (unresolvable target) -> ErrMenuUnreadable.
+	if _, err := ResolveMenuEnterTarget("claude", string(narrowClaude), []string{"down", "down", "down", "enter"}, "No"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("out-of-bounds target err = %v, want ErrMenuUnreadable", err)
+	}
+
+	// 3. Target name disagrees with frontend clicked choice -> ErrMenuUnreadable.
+	if _, err := ResolveMenuEnterTarget("claude", string(narrowClaude), []string{"enter"}, "No"); !errors.Is(err, ErrMenuUnreadable) {
+		t.Fatalf("choice name mismatch err = %v, want ErrMenuUnreadable", err)
+	}
+
+	// 4. Matching narrow 60-col permanent-allow choice resolves cleanly.
+	got, err := ResolveMenuEnterTarget("claude", string(narrowClaude), []string{"down", "down", "enter"}, "No")
+	if err != nil || got != "3. No" {
+		t.Fatalf("matching narrow-60 No = (%q, %v), want (3. No, nil)", got, err)
+	}
+
+	// 5. Empty target NEVER passes through PressMenuEnterFor.
+	sent := false
+	if err := PressMenuEnterFor(
+		context.Background(),
+		"claude",
+		"",
+		false,
+		func(context.Context) (string, error) { return string(narrowClaude), nil },
+		func(context.Context) error { sent = true; return nil },
+	); !errors.Is(err, ErrMenuUnreadable) || sent {
+		t.Fatalf("empty wantTarget must fail closed with ErrMenuUnreadable without sending Enter: err=%v sent=%v", err, sent)
 	}
 }

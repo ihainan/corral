@@ -2800,7 +2800,7 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 		if d, ok := st.parser.(*convo.Devin); ok && d.LastCanceled() && sess.CurrentPersistence() == "herdr" && st.bind.Pane != "" {
 			paneID := st.bind.Pane
 			postUnlock = append(postUnlock, func() {
-				s.suppressCurrentPaneDone(sess.ID, paneID)
+				s.markPaneInterrupted(sess.ID, paneID)
 			})
 		}
 	}
@@ -5563,6 +5563,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		// pressed (of replyKeys, up to 4) or the text typed and Enter.)
 		Digest string   `json:"digest"`
 		Keys   []string `json:"keys"`
+		Choice string   `json:"choice"`
 		// (reply, Claude Code's: the text pasted into the row its prompt
 		// lets the person write in — a question's "Type something.", a
 		// permission's amend, a plan's "Tell Claude what to change" — and
@@ -6323,7 +6324,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 				writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 				return
 			}
-			wantTarget, code, msg, ok := replyMenuTargetForScreen(front.agent, res.Out, b.Digest, b.Keys)
+			wantTarget, code, msg, ok := replyMenuTargetForScreen(front.agent, res.Out, b.Digest, b.Keys, b.Choice)
 			if !ok {
 				ended.Done()
 				reason = code
@@ -6674,6 +6675,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		Release:   done,
 		AwaitSlot: pressSlotWait(what),
 		What:      what,
+		Agent:     front.agent,
 		MenuWant:  menuWant,
 	})
 	var exitErr *sshx.ExitError
@@ -6688,9 +6690,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			case "send", "command", "send_now":
 				s.clearPaneDoneSuppress(sess.ID, b.Pane)
 			case "reply":
-				if b.Session == convoNoSession || (front != nil && front.log == "") {
-					s.notePaneStartupAnswered(sess.ID, b.Pane)
-				} else if front != nil && front.agent == "devin" && len(b.Keys) == 1 && b.Keys[0] == "esc" {
+				if front != nil && front.agent == "devin" && len(b.Keys) == 1 && b.Keys[0] == "esc" {
 					s.suppressPaneDone(sess.ID, b.Pane, 20*time.Second)
 				}
 			}
@@ -6741,6 +6741,10 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	case errors.As(err, &exitErr) && exitErr.Status == 20:
 		reason = "menu_changed"
 		writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
+		return
+	case errors.As(err, &exitErr) && exitErr.Status == 21:
+		reason = "menu_unreadable"
+		writeError(w, http.StatusConflict, "menu_unreadable", convo.ErrMenuUnreadable.Error())
 		return
 	case errors.As(err, &exitErr) && exitErr.Status == exitOwnerUnread:
 		reason = "no_screen"

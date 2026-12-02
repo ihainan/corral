@@ -45,7 +45,8 @@ type gatedReq struct {
 	Release   func() // invoked once when host execution completes
 	AwaitSlot time.Duration
 	What      string // perf label ("send", "reply", "card", "mode", "model", "effort", "sent_enter", "model_line", ...)
-	MenuWant  string // canonical menu option target (label + scope) verified via convo.PressMenuEnter before Enter
+	Agent     string // optional agent hint ("claude", "codex", "agy", "devin") for unified menu Enter verification
+	MenuWant  string // canonical menu option target (label + scope) verified via convo.PressMenuEnterFor before Enter
 }
 
 func gatedCapName(gate string) string {
@@ -131,14 +132,34 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 	}
 
 	sshFallback := func() ([]byte, error) {
-		if lenSpec == "keys" && isReplyGate(req.Gate) && keysHasEnter(req.Keys) && (req.MenuWant != "" || strings.HasPrefix(req.Gate, "dreply:")) {
-			defer release()
+		if lenSpec == "keys" && isReplyGate(req.Gate) && keysHasEnter(req.Keys) {
+			// Hold the pane lock until EVERY remote SSH channel started in
+			// this multi-step reply (nav keys, live screen re-read, Enter) has
+			// actually closed or failed to start (matching single-step SSH and
+			// herdr paths so a canceled request never releases the lock early).
+			var steps sync.WaitGroup
+			steps.Add(1)
+			defer func() {
+				steps.Done()
+				go func() {
+					steps.Wait()
+					release()
+				}()
+			}()
+			if strings.TrimSpace(req.MenuWant) == "" {
+				enterErr := &sshx.ExitError{Status: 21}
+				if req.What != "" {
+					s.perfGatedVia(req.What, "ssh", t0, enterErr, sess.HostID)
+				}
+				return nil, enterErr
+			}
 			enterKey := req.Keys[len(req.Keys)-1]
 			navKeys := req.Keys[:len(req.Keys)-1]
 			moved := len(navKeys) > 0
 			if moved {
 				navCmd := convoGated(stripReplyGateTarget(req.Gate), req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, "keys", navKeys, 0)
-				navOut, navErr := execGatedSSH(ctx, navCmd, "", nil)
+				steps.Add(1)
+				navOut, navErr := execGatedSSH(ctx, navCmd, "", steps.Done)
 				if navErr != nil {
 					if req.What != "" {
 						s.perfGatedVia(req.What, "ssh", t0, navErr, sess.HostID)
@@ -148,14 +169,27 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 			}
 			var freshDigest string
 			var finalOut []byte
-			enterErr := convo.PressMenuEnter(
+			agentKind := req.Agent
+			if agentKind == "" {
+				switch {
+				case strings.HasPrefix(req.Gate, "dreply:"):
+					agentKind = "devin"
+				case strings.HasPrefix(req.Gate, "creply:"), strings.HasPrefix(req.Gate, "preply:"):
+					agentKind = "codex"
+				case strings.HasPrefix(req.Gate, "areply:"):
+					agentKind = "agy"
+				}
+			}
+			enterErr := convo.PressMenuEnterFor(
 				ctx,
+				agentKind,
 				req.MenuWant,
 				moved,
 				func(pctx context.Context) (string, error) {
-					scrRes, serr := sshx.Exec(pctx, sess.Client(), convoScreenCommand(req.Mode, req.Pane, req.Socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: req.AwaitSlot})
+					steps.Add(1)
+					scrRes, serr := sshx.Exec(pctx, sess.Client(), convoScreenCommand(req.Mode, req.Pane, req.Socket), 512<<10, sshx.ExecOptions{Release: steps.Done, Interactive: true, AwaitSlot: req.AwaitSlot})
 					if serr != nil {
-						return "", convo.ErrMenuChanged
+						return "", convo.ErrMenuUnreadable
 					}
 					_, dig, _ := screenOf(scrRes.Out)
 					freshDigest = dig
@@ -167,12 +201,16 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 						enterGate += ":" + hex.EncodeToString([]byte(req.MenuWant))
 					}
 					cmd := convoGated(enterGate, req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, "keys", []string{enterKey}, readLines)
-					out, err := execGatedSSH(pctx, cmd, "", nil)
+					steps.Add(1)
+					out, err := execGatedSSH(pctx, cmd, "", steps.Done)
 					finalOut = out
 					return err
 				},
 			)
-			if errors.Is(enterErr, convo.ErrMenuChanged) {
+			switch {
+			case errors.Is(enterErr, convo.ErrMenuUnreadable):
+				enterErr = &sshx.ExitError{Status: 21}
+			case errors.Is(enterErr, convo.ErrMenuChanged):
 				enterErr = &sshx.ExitError{Status: 20}
 			}
 			if req.What != "" {

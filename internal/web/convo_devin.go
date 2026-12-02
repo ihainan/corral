@@ -173,7 +173,7 @@ def main():
         out.write(line({'k': 'cur', 'tip': tip})); sys.exit()
     ROLE = re.compile(r'"role"\s*:\s*"([a-z_]+)"')
     nodes = {}
-    for n, p, md, head in c.execute('select node_id, parent_node_id, metadata, substr(chat_message, 1, 200) from message_nodes where session_id = ?', (sid,)):
+    for n, p, md, head in c.execute('select node_id, parent_node_id, metadata, substr(chat_message, 1, 512) from message_nodes where session_id = ?', (sid,)):
         sf = None
         if isinstance(md, str) and 'summarized_from' in md:
             try:
@@ -181,18 +181,20 @@ def main():
             except (ValueError, AttributeError):
                 pass
         m = ROLE.search(head or '')
-        nodes[n] = (num(p), sf, m.group(1) if m else '')
+        role_s = m.group(1) if m else ''
+        is_int = role_s == 'system' and ('[Response interrupted by user]' in (head or '') or 'response_interrupted' in (head or ''))
+        nodes[n] = (num(p), sf, role_s, is_int)
     # The session's line, from its start: from its tip back by each node's
     # parent, and from a summary to what it summed up.
     chain, seen, n = [], set(), tip
     while n is not None and n in nodes and n not in seen and len(chain) < 500000:
         seen.add(n); chain.append(n)
-        p, sf, _ = nodes[n]
+        p, sf, _, _ = nodes[n]
         n = sf if sf is not None and sf in nodes and sf not in seen else p
     chain.reverse()
     def shown(n):
-        p, sf, role = nodes[n]
-        return role in ('user', 'assistant', 'tool') or (role == 'system' and sf is not None)
+        p, sf, role, is_int = nodes[n]
+        return role in ('user', 'assistant', 'tool') or (role == 'system' and (sf is not None or is_int))
     rows = [n for n in chain if shown(n)]
     def back(i):
         # (Not from a tool's result: from the answer whose call it is.)
@@ -223,7 +225,13 @@ def main():
                 return None
             return dict(base, k='u', c=cut(m.get('content'), 65536))
         if role == 'system':
-            return dict(base, k='sum', c=cut(m.get('content'), 65536))
+            tel = md.get('telemetry') if isinstance(md.get('telemetry'), dict) else {}
+            content = m.get('content') if isinstance(m.get('content'), str) else ''
+            if tel.get('source') == 'response_interrupted' and content.strip() == '[Response interrupted by user]':
+                return dict(base, k='int', c=cut(content, 256))
+            if nodes.get(n, (None, None, '', False))[1] is not None:
+                return dict(base, k='sum', c=cut(content, 65536))
+            return None
         if role == 'assistant':
             o = dict(base, k='a', c=cut(m.get('content'), 65536))
             th = m.get('thinking')
@@ -298,7 +306,7 @@ def main():
         ls = []
         for n, size, m in fetch(ids):
             if m is None:
-                o = {'k': 'big', 'n': n, 'bytes': size, 'role': nodes.get(n, (None, None, ''))[2]}
+                o = {'k': 'big', 'n': n, 'bytes': size, 'role': nodes.get(n, (None, None, '', False))[2]}
             else:
                 o = row(n, m)
             if o is not None:
@@ -362,6 +370,104 @@ exec python3 -I -c ` + sshx.QuoteShell(dvQueryScript) + ` "$@"`
 		cmd += " " + sshx.QuoteShell(a)
 	}
 	return cmd
+}
+
+// dvTurnQueryScript inspects ONLY the current turn of a Devin session (from
+// sessions.main_chain_id back to the latest is_user_input=true user message)
+// and prints one JSON line:
+//
+//	{"ok":true,"has_user":bool,"user_id":"...","interrupted":bool,"said":"..."}
+//
+// Read-only (mode=ro); never inspects earlier turns for interrupt markers.
+const dvTurnQueryScript = `import sqlite3, json, os, sys
+from urllib.parse import quote
+db, sid = sys.argv[1], sys.argv[2]
+if not db:
+    base = os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share')
+    db = os.path.join(base, 'devin', 'cli', 'sessions.db')
+def out(o):
+    sys.stdout.write(json.dumps(o, ensure_ascii=False, separators=(',', ':')) + '\n')
+def num(x):
+    return x if isinstance(x, int) and not isinstance(x, bool) else None
+if not os.path.exists(db):
+    out({'ok': False}); sys.exit()
+try:
+    c = sqlite3.connect('file:' + quote(db) + '?mode=ro', uri=True, timeout=5, isolation_level=None)
+    c.execute('PRAGMA busy_timeout = 5000')
+    c.execute('begin')
+    r = c.execute('select main_chain_id from sessions where id = ?', (sid,)).fetchone()
+    if not r:
+        out({'ok': False}); sys.exit()
+    tip = num(r[0])
+    if tip is None:
+        out({'ok': True, 'has_user': False, 'user_id': '', 'interrupted': False, 'said': ''}); sys.exit()
+    parents = {}
+    for n, p in c.execute('select node_id, parent_node_id from message_nodes where session_id = ?', (sid,)):
+        parents[n] = num(p)
+    turn = []
+    seen = set()
+    n = tip
+    user_id = ''
+    has_user = False
+    while n is not None and n in parents and n not in seen and len(seen) < 50000:
+        seen.add(n)
+        row = c.execute('select chat_message from message_nodes where session_id = ? and node_id = ?', (sid, n)).fetchone()
+        if row and isinstance(row[0], str):
+            try:
+                m = json.loads(row[0])
+            except ValueError:
+                m = None
+            if isinstance(m, dict):
+                role = m.get('role')
+                md = m.get('metadata') if isinstance(m.get('metadata'), dict) else {}
+                if role == 'user' and md.get('is_user_input') is True:
+                    has_user = True
+                    mid = m.get('message_id')
+                    user_id = mid[:128] if isinstance(mid, str) and mid else str(n)
+                    break
+                turn.append((n, m))
+        n = parents[n]
+    turn.reverse()
+    interrupted = False
+    said = ''
+    if has_user:
+        for _, m in turn:
+            role = m.get('role')
+            md = m.get('metadata') if isinstance(m.get('metadata'), dict) else {}
+            ext = md.get('extensions') if isinstance(md.get('extensions'), dict) else {}
+            content = m.get('content') if isinstance(m.get('content'), str) else ''
+            if role == 'system':
+                tel = md.get('telemetry') if isinstance(md.get('telemetry'), dict) else {}
+                if tel.get('source') == 'response_interrupted' and content.strip() == '[Response interrupted by user]':
+                    interrupted = True
+            elif role == 'tool':
+                fail = ext.get('chisel/tool_failure')
+                reason = fail.get('reason').strip().lower() if isinstance(fail, dict) and isinstance(fail.get('reason'), str) else ''
+                if reason in ('canceled', 'cancelled') or content.strip().startswith('Canceled due to user interrupt'):
+                    interrupted = True
+                else:
+                    interrupted = False
+            elif role == 'assistant':
+                interrupted = False
+                if content.strip():
+                    said = content.strip()[:1024]
+    out({'ok': True, 'has_user': has_user, 'user_id': user_id, 'interrupted': interrupted, 'said': '' if interrupted else said})
+except sqlite3.Error:
+    out({'ok': False})
+`
+
+func dvTurnCommand(db, sid string) string {
+	sh := `command -v python3 >/dev/null 2>&1 || { printf '{"ok":false}\n'; exit 0; }
+exec python3 -I -c ` + sshx.QuoteShell(dvTurnQueryScript) + ` "$@"`
+	return "sh -c " + sshx.QuoteShell(sh) + " corral " + sshx.QuoteShell(db) + " " + sshx.QuoteShell(sid)
+}
+
+type devinTurnInfo struct {
+	OK          bool   `json:"ok"`
+	HasUser     bool   `json:"has_user"`
+	UserID      string `json:"user_id"`
+	Interrupted bool   `json:"interrupted"`
+	Said        string `json:"said"`
 }
 
 // devinSessionOf settles which session the Devin p runs in pane is at: the
@@ -538,7 +644,7 @@ func dvRows(out []byte) (r dvRead, tip int64, reset, ok bool) {
 			r.older, r.hasOlder = x.N, true
 		case "s":
 			head = append(append([]byte(nil), l...), '\n')
-		case "u", "a", "r", "sum", "big":
+		case "u", "a", "r", "int", "sum", "big":
 			b.Write(l)
 			b.WriteByte('\n')
 		}

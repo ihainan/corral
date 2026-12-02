@@ -258,11 +258,25 @@ func stripReplyGateTarget(gate string) string {
 
 // replyMenuTargetForScreen validates that rawScreen still matches wantDigest
 // and resolves the exact menu target (label + scope when present) that keys
-// will confirm. For Devin it requires an active Devin approval menu; for
-// Claude/Codex/agy it verifies any recognized approval/choice menu on screen.
-func replyMenuTargetForScreen(agent string, rawScreen []byte, wantDigest string, keys []string) (wantTarget, code, msg string, ok bool) {
+// will confirm. Fail-closed for every Enter reply across all agents: if the
+// cursor option or target option cannot be read, or if wantChoice from the
+// frontend disagrees with the backend target, refuses with 409 menu_unreadable
+// without sending any keys.
+func replyMenuTargetForScreen(agent string, rawScreen []byte, wantDigest string, keys []string, wantChoice string) (wantTarget, code, msg string, ok bool) {
 	if agent == "devin" {
-		return devinReplyMatchesScreen(rawScreen, wantDigest, keys)
+		target, c, m, matched := devinReplyMatchesScreen(rawScreen, wantDigest, keys)
+		if !matched {
+			return "", c, m, false
+		}
+		if keysHasEnter(keys) {
+			if target == "" {
+				return "", "menu_unreadable", convo.ErrMenuUnreadable.Error(), false
+			}
+			if strings.TrimSpace(wantChoice) != "" && !convo.MenuChoiceMatchesTarget(wantChoice, target) {
+				return "", "menu_unreadable", convo.ErrMenuUnreadable.Error(), false
+			}
+		}
+		return target, "", "", true
 	}
 	_, curDigest, _ := screenOf(rawScreen)
 	if curDigest != wantDigest {
@@ -272,12 +286,9 @@ func replyMenuTargetForScreen(agent string, rawScreen []byte, wantDigest string,
 		return "", "", "", true
 	}
 	plain := panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(string(rawScreen)), "")
-	target, hasMenu, valid := convo.MenuTargetForKeys(plain, keys)
-	if !hasMenu {
-		return "", "", "", true
-	}
-	if !valid {
-		return "", "screen_changed", "the approval menu selection changed; look again before answering", false
+	target, err := convo.ResolveMenuEnterTarget(agent, plain, keys, wantChoice)
+	if err != nil || target == "" {
+		return "", "menu_unreadable", convo.ErrMenuUnreadable.Error(), false
 	}
 	return target, "", "", true
 }

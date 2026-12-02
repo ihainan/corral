@@ -1128,12 +1128,23 @@ func (r *gatedRun) nextBufName() string {
 var errMenuNotInFront = errors.New("pane agent not in front")
 
 // sendReplyMenuEnter routes every approval/choice-menu Enter through the single
-// unified convo.PressMenuEnter verifier: re-checks front process, re-reads the
-// live screen, verifies the highlighted item's exact name + scope matches
-// r.pg.menuWant, and only then invokes sendEnter.
+// unified convo.PressMenuEnterFor verifier: re-checks front process, re-reads
+// the live screen, verifies the highlighted item's exact name + scope matches
+// r.pg.menuWant (never allowing an empty target), and only then invokes
+// sendEnter.
 func (r *gatedRun) sendReplyMenuEnter(moved bool, sendEnter func(context.Context) error) int {
-	err := convo.PressMenuEnter(
+	agentKind := ""
+	switch {
+	case r.pg.dv == "reply":
+		agentKind = "devin"
+	case r.pg.cx || r.pg.cxplan:
+		agentKind = "codex"
+	case r.pg.agy == "reply":
+		agentKind = "agy"
+	}
+	err := convo.PressMenuEnterFor(
 		r.ctx,
+		agentKind,
 		r.pg.menuWant,
 		moved,
 		func(ctx context.Context) (string, error) {
@@ -1142,7 +1153,7 @@ func (r *gatedRun) sendReplyMenuEnter(moved bool, sendEnter func(context.Context
 			}
 			raw, ok := r.readPlainScreen(false)
 			if !ok {
-				return "", convo.ErrMenuChanged
+				return "", convo.ErrMenuUnreadable
 			}
 			return string(raw), nil
 		},
@@ -1153,6 +1164,8 @@ func (r *gatedRun) sendReplyMenuEnter(moved bool, sendEnter func(context.Context
 		return 0
 	case errors.Is(err, errMenuNotInFront):
 		return 3
+	case errors.Is(err, convo.ErrMenuUnreadable):
+		return 21
 	case errors.Is(err, convo.ErrMenuChanged):
 		return 20
 	default:
@@ -1181,7 +1194,7 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 				}
 				continue
 			}
-			if strings.HasPrefix(r.pg.gate, "reply:") && (k == "Enter" || k == "enter") && (r.pg.menuWant != "" || r.pg.dv == "reply") {
+			if strings.HasPrefix(r.pg.gate, "reply:") && (k == "Enter" || k == "enter") {
 				if code := r.sendReplyMenuEnter(moved, func(ctx context.Context) error {
 					return r.ps.tmux.SendKey(ctx, r.actionCap, r.p.Pane, k)
 				}); code != 0 {
@@ -1289,7 +1302,7 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 				}
 				continue
 			}
-			if strings.HasPrefix(r.pg.gate, "reply:") && (k == "enter" || k == "Enter") && (r.pg.menuWant != "" || r.pg.dv == "reply") {
+			if strings.HasPrefix(r.pg.gate, "reply:") && (k == "enter" || k == "Enter") {
 				if code := r.sendReplyMenuEnter(moved, func(ctx context.Context) error {
 					return r.ps.herdr.SendKeys(ctx, r.actionCap, r.p.Socket, r.p.Pane, []string{k})
 				}); code != 0 {

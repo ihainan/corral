@@ -20,10 +20,13 @@ const keyHint = /^[\s│|]*(?:(?:esc|enter|tab|ctrl|shift|space)\b|[↑↓←→
 const choiceHead = /^[\s│|]*(?:[❯›>▶→●◉])?\s*[1-9][.)]\s+/
 const lead = (l: string) => /^[\s│|]*/.exec(l)![0].length
 
+const maxContLines = 12
+const menuFooterLimit = 6
+
 // Whether line i goes on with the choice above it.
 function goesOn(lines: string[], i: number): boolean {
   if (!moreLine.test(lines[i]) || keyHint.test(lines[i])) return false
-  for (let j = i - 1; j >= 0 && i - j <= 4; j--) {
+  for (let j = i - 1; j >= 0 && i - j <= maxContLines; j--) {
     const head = choiceHead.exec(lines[j])
     if (head && menuLine.test(lines[j])) return lead(lines[i]) === head[0].length
     if (!moreLine.test(lines[j])) return false
@@ -39,7 +42,7 @@ function goesBetween(lines: string[], i: number, nextKey: number): boolean {
   if (nextKey <= 1) return false
   const trimmed = lines[i].trim()
   if (!trimmed || keyHint.test(lines[i]) || between.test(lines[i]) || /[?？]$/.test(trimmed)) return false
-  for (let j = i - 1; j >= 0 && i - j <= 4; j--) {
+  for (let j = i - 1; j >= 0 && i - j <= maxContLines; j--) {
     const m = menuLine.exec(lines[j])
     if (m) return Number(m[2]) === nextKey - 1
     const t = lines[j].trim()
@@ -65,7 +68,7 @@ const between = /^[\s│|]*[─━]{4,}[\s─━]*$/
 const describes = /to navigate/i
 const ownAnswer = /^(?:Type something\.?|Chat about this)$/
 
-export type Choice = { key: string; label: string; desc?: string; keys?: string[] } // (keys: what chooses it, where not its number: cursorMenu)
+export type Choice = { key: string; label: string; rawLabel?: string; desc?: string; keys?: string[] } // (keys: what chooses it, where not its number: cursorMenu; rawLabel: full unclipped option text for backend menu verification)
 
 // footerSupportsDigitKeys reports whether a menu's footer explicitly advertises
 // digit-key selection for its options (e.g. "1-4 to select", "press number to
@@ -111,7 +114,7 @@ function cursorMenu(lines: string[]): { out: Choice[]; top: number } {
   }
   if (footerIdx <= 0) return none
   let e = footerIdx
-  while (e > 0 && !lines[e - 1].trim()) e--
+  while (e > 0 && /^[\s│|]*$/.test(lines[e - 1])) e--
   const rows: { text: string; marked: boolean }[] = []
   let col = -1
   let i = e - 1
@@ -125,7 +128,7 @@ function cursorMenu(lines: string[]): { out: Choice[]; top: number } {
   }
   if (rows.length < 2 || rows.length > 4 || rows.filter((r) => r.marked).length !== 1 || rows.some((r) => /^\d+[.)]\s/.test(r.text))) return none
   const at = rows.findIndex((r) => r.marked)
-  const out = rows.map((r, k) => ({ key: String(k + 1), label: r.text.length > maxLabel ? r.text.slice(0, maxLabel - 1) + '…' : r.text, keys: [...Array<string>(Math.abs(k - at)).fill(k > at ? 'down' : 'up'), 'enter'] }))
+  const out = rows.map((r, k) => ({ key: String(k + 1), label: r.text.length > maxLabel ? r.text.slice(0, maxLabel - 1) + '…' : r.text, rawLabel: r.text, keys: [...Array<string>(Math.abs(k - at)).fill(k > at ? 'down' : 'up'), 'enter'] }))
   return { out, top: i + 1 }
 }
 
@@ -133,10 +136,10 @@ function cursorMenu(lines: string[]): { out: Choice[]; top: number } {
 // begins on (told: read as a question of Claude Code's).
 function readMenu(lines: string[], told: boolean, codex = false, wideLabel = false, rawFooter?: string): { out: Choice[]; top: number } {
   let end = lines.length
-  while (end > 0 && !menuLine.test(lines[end - 1]) && hintLine.test(lines[end - 1]) && !goesOn(lines, end - 1) && lines.length - end < 4) end--
+  while (end > 0 && !menuLine.test(lines[end - 1]) && hintLine.test(lines[end - 1]) && !goesOn(lines, end - 1) && lines.length - end < menuFooterLimit) end--
   const footer = rawFooter ?? lines.slice(end).join(' ')
   const useDigits = footerSupportsDigitKeys(footer)
-  const rows: { key: string; label: string; desc?: string; selected: boolean }[] = []
+  const rows: { key: string; label: string; rawLabel: string; desc?: string; selected: boolean }[] = []
   let marked = 0
   let top = -1
   let more: string[] = [] // (lines going on from the choice above them)
@@ -169,7 +172,8 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
     more = []
     top = i
     const selected = !!m[1]
-    rows.unshift({ key: m[2], label: clipped(label), ...(desc ? { desc } : {}), selected })
+    const fullLabel = label.replace(/\s+/g, ' ').trim()
+    rows.unshift({ key: m[2], label: clipped(label), rawLabel: fullLabel, ...(desc ? { desc } : {}), selected })
     if (selected) marked++
   }
   const inOrder = rows.every((c, i) => c.key === String(i + 1))
@@ -178,6 +182,7 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
   const out: Choice[] = rows.map((r, k) => ({
     key: r.key,
     label: r.label,
+    rawLabel: r.rawLabel,
     ...(r.desc ? { desc: r.desc } : {}),
     ...(!useDigits ? { keys: [...Array<string>(Math.abs(k - at)).fill(k > at ? 'down' : 'up'), 'enter'] } : {}),
   }))
@@ -249,7 +254,7 @@ function isDevinApprovalFooter(line: string): boolean {
   return true
 }
 
-function splitDevinScope(body: string): { label: string; scope?: string; scopeLevel?: string; scopeRule?: string } {
+function splitDevinScope(body: string): { label: string; scope?: string; rawScope?: string; scopeLevel?: string; scopeRule?: string } {
   const sp = /  +/.exec(body)
   const ar = /[ \t]+←/.exec(body)
   let splitAt = -1
@@ -265,14 +270,15 @@ function splitDevinScope(body: string): { label: string; scope?: string; scopeLe
   if (splitAt < 0) return { label: body }
   const label = body.slice(0, splitAt).trim()
   const rawScope = body.slice(scopeStart).trim()
+  const normRawScope = rawScope.replace(/\s+/g, ' ').trim()
   const bar = dvScopeBar.exec(rawScope)
   if (bar) {
     const scopeLevel = bar[1].trim()
     const scopeRule = (bar[2] ?? '').trim()
     const desc = scopeLevel && scopeRule ? `${scopeLevel} · ${scopeRule}` : scopeRule || scopeLevel
-    return { label, scope: desc || undefined, scopeLevel, ...(scopeRule ? { scopeRule } : {}) }
+    return { label, scope: desc || undefined, rawScope: normRawScope || undefined, scopeLevel, ...(scopeRule ? { scopeRule } : {}) }
   }
-  return { label, ...(rawScope ? { scope: rawScope, scopeRule: rawScope } : {}) }
+  return { label, ...(rawScope ? { scope: rawScope, rawScope: normRawScope, scopeRule: rawScope } : {}) }
 }
 
 export function devinAsk(text: string): DevinAsk | null {
@@ -307,7 +313,7 @@ export function devinAsk(text: string): DevinAsk | null {
   while (optEnd >= 0 && !lines[optEnd].trim()) optEnd--
   if (optEnd < 0) return null
 
-  const rows: { label: string; scope?: string; scopeLevel?: string; selected: boolean }[] = []
+  const rows: { label: string; scope?: string; rawScope?: string; scopeLevel?: string; selected: boolean }[] = []
   let cont: string[] = []
   let optStart = optEnd
   let marked = 0
@@ -340,7 +346,7 @@ export function devinAsk(text: string): DevinAsk | null {
     }
     const parsed = splitDevinScope(body)
     if (parsed.scopeLevel) hasScopeSelector = true
-    rows.unshift({ label: parsed.label, ...(parsed.scope ? { scope: parsed.scope } : {}), ...(parsed.scopeLevel ? { scopeLevel: parsed.scopeLevel } : {}), selected })
+    rows.unshift({ label: parsed.label, ...(parsed.scope ? { scope: parsed.scope } : {}), ...(parsed.rawScope ? { rawScope: parsed.rawScope } : {}), ...(parsed.scopeLevel ? { scopeLevel: parsed.scopeLevel } : {}), selected })
     optStart = i
   }
   if (rows.length < 2 || marked !== 1) return null
@@ -389,6 +395,7 @@ export function devinAsk(text: string): DevinAsk | null {
     return {
       key: String(k + 1),
       label: rawLabel.length > maxLabel ? rawLabel.slice(0, maxLabel - 1) + '…' : rawLabel,
+      rawLabel: r.rawScope ? `${r.label}\t${r.rawScope}` : r.label,
       ...(r.scope ? { desc: r.scope } : {}),
       keys: [...Array<string>(Math.abs(k - at)).fill(k > at ? 'down' : 'up'), 'enter'],
     }

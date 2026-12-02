@@ -326,11 +326,30 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		}
 		if err != nil || !strings.HasSuffix(strings.TrimSpace(string(out)), "started") {
 			keep = false
-			why := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(out)), "exited"))
+			trimmed := strings.TrimSpace(string(out))
+			why := strings.TrimSpace(strings.TrimPrefix(trimmed, "exited"))
 			if why == "" && err != nil {
 				why = err.Error()
 			}
-			writeError(w, http.StatusUnprocessableEntity, "start_failed", truncate(maskSecrets(why), 600))
+			var exitErr *sshx.ExitError
+			var extra map[string]any
+			if res.Ended && errors.As(err, &exitErr) {
+				switch exitErr.Status {
+				case 1:
+					extra = map[string]any{"closed": true}
+				case 3:
+					if strings.HasPrefix(trimmed, "exited") {
+						extra = map[string]any{"closed": true}
+					}
+				case 4:
+					extra = map[string]any{"closed": false}
+				}
+			}
+			if extra != nil {
+				writeErrorExtra(w, http.StatusUnprocessableEntity, "start_failed", truncate(maskSecrets(why), 600), extra)
+			} else {
+				writeError(w, http.StatusUnprocessableEntity, "start_failed", truncate(maskSecrets(why), 600))
+			}
 			return
 		}
 		out2 := map[string]any{"tmux": name}
@@ -563,7 +582,7 @@ dead() {
   [ "$(tmux list-panes -t ` + t + ` -F '#{pane_dead}' 2>/dev/null | head -n 1)" != 0 ] || return 1
   echo exited
   tmux capture-pane -p -t ` + t + ` 2>/dev/null | grep -v '^$' | tail -n 8
-  tmux kill-session -t ` + q("="+name) + ` 2>/dev/null
+  tmux kill-session -t ` + q("="+name) + ` 2>/dev/null || ! tmux has-session -t ` + q("="+name) + ` 2>/dev/null || exit 4
   exit 3
 }
 # (Its login shell's profile read first, however long that takes (10 s
