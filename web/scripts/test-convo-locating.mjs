@@ -13,6 +13,7 @@ const {
   convoNoneCopy,
   composerUnboundCopyKey,
   convoNonePollDelay,
+  shouldHideConvoNoneForAsk,
 } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
 
 // 1. Active herdr status helper.
@@ -92,6 +93,15 @@ assert.equal(convoNonePollDelay('not_found', false, 2000, 10000), 2000)
 assert.equal(convoNonePollDelay('not_found', true, 2000, 10000), 10000)
 assert.equal(convoNonePollDelay('no_agent', false, 2000, 10000), 2000)
 assert.equal(convoNonePollDelay('no_agent', true, 2000, 10000), 10000)
+
+// 4b. Hide contradictory not_found/locating/no_agent notice when trust/reply card (`ask`) is shown.
+assert.equal(shouldHideConvoNoneForAsk('not_found', true), true)
+assert.equal(shouldHideConvoNoneForAsk('locating', true), true)
+assert.equal(shouldHideConvoNoneForAsk('no_agent', true), true)
+assert.equal(shouldHideConvoNoneForAsk('no_log', true, 0), true)
+assert.equal(shouldHideConvoNoneForAsk('no_log', true, 1), false)
+assert.equal(shouldHideConvoNoneForAsk('unsupported', true), false)
+assert.equal(shouldHideConvoNoneForAsk('not_found', false), false)
 
 // 5. Verify both zh and en i18n strings exist and are wired in components.
 const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')

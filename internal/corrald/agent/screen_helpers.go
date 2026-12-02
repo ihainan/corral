@@ -1127,9 +1127,11 @@ func devinBoxDigest(dvs string) (string, bool) {
 }
 
 var (
-	dvSelectedOptRe = regexp.MustCompile(`^❭[ \t]+(\S.*?)[ \t]*$`)
+	dvSelectedOptRe = regexp.MustCompile(`^[ \t]?❭[ \t]+(\S.*?)[ \t]*$`)
 	dvPlainOptRe    = regexp.MustCompile(`^  (\S.*?)[ \t]*$`)
+	dvOptContRe     = regexp.MustCompile(`^ {4,}(\S.*?)[ \t]*$`)
 	dvScopeSplitRe  = regexp.MustCompile(`  +`)
+	dvScopeArrowRe  = regexp.MustCompile(`[ \t]+←`)
 )
 
 func isDevinApprovalFooter(line string) bool {
@@ -1143,8 +1145,14 @@ func isDevinApprovalFooter(line string) bool {
 	return true
 }
 
+func isDevinApprovalChrome(s string) bool {
+	return strings.HasPrefix(s, "●") || strings.HasPrefix(s, "│") || strings.HasPrefix(s, "└") ||
+		strings.HasPrefix(s, "✓") || strings.HasPrefix(s, "✗") || strings.HasPrefix(s, "─") ||
+		strings.HasPrefix(s, "✱") || strings.HasPrefix(s, "↓")
+}
+
 // devinApprovalSelectedLabel extracts the currently highlighted option's label
-// (stripped of any trailing two-space scope) from a Devin approval screen.
+// (stripped of any trailing two-space or arrow scope) from a Devin approval screen.
 // Mirrors convo.DevinApprovalSelectedLabel and devinApprovalSelectedPipe.
 func devinApprovalSelectedLabel(raw []byte) (string, bool) {
 	s := strings.NewReplacer("\x00", "", "\r", "").Replace(string(raw))
@@ -1152,14 +1160,22 @@ func devinApprovalSelectedLabel(raw []byte) (string, bool) {
 	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
 	footerIdx := -1
 	seen := 0
-	for i := len(lines) - 1; i >= 0 && seen < 4; i-- {
-		if strings.TrimSpace(lines[i]) == "" {
+	for i := len(lines) - 1; i >= 0 && seen < 8; i-- {
+		cur := strings.TrimSpace(lines[i])
+		if cur == "" {
 			continue
 		}
 		seen++
-		if isDevinApprovalFooter(lines[i]) {
+		if isDevinApprovalFooter(cur) {
 			footerIdx = i
 			break
+		}
+		if i > 0 {
+			prev := strings.TrimSpace(lines[i-1])
+			if prev != "" && isDevinApprovalFooter(prev+" "+cur) {
+				footerIdx = i - 1
+				break
+			}
 		}
 	}
 	if footerIdx < 0 {
@@ -1176,6 +1192,7 @@ func devinApprovalSelectedLabel(raw []byte) (string, bool) {
 	selectedCount := 0
 	selectedLabel := ""
 	hasAllowOrDeny := false
+	contCount := 0
 	for i := optEnd; i >= 0 && optCount < 8; i-- {
 		row := strings.TrimRight(lines[i], " \t")
 		if row == "" {
@@ -1187,19 +1204,29 @@ func devinApprovalSelectedLabel(raw []byte) (string, bool) {
 			text = m[1]
 			selected = true
 			selectedCount++
+			contCount = 0
 		} else if m := dvPlainOptRe.FindStringSubmatch(row); m != nil {
-			if strings.HasPrefix(m[1], "●") || strings.HasPrefix(m[1], "│") || strings.HasPrefix(m[1], "└") ||
-				strings.HasPrefix(m[1], "✓") || strings.HasPrefix(m[1], "✗") || strings.HasPrefix(m[1], "─") ||
-				strings.HasPrefix(m[1], "✱") || strings.HasPrefix(m[1], "↓") {
+			if isDevinApprovalChrome(m[1]) {
 				break
 			}
 			text = m[1]
+			contCount = 0
+		} else if m := dvOptContRe.FindStringSubmatch(row); m != nil && !isDevinApprovalChrome(m[1]) && contCount < 2 {
+			contCount++
+			continue
 		} else {
 			break
 		}
 		label := text
+		splitAt := -1
 		if loc := dvScopeSplitRe.FindStringIndex(text); loc != nil {
-			label = strings.TrimSpace(text[:loc[0]])
+			splitAt = loc[0]
+		}
+		if aloc := dvScopeArrowRe.FindStringIndex(text); aloc != nil && (splitAt < 0 || aloc[0] < splitAt) {
+			splitAt = aloc[0]
+		}
+		if splitAt >= 0 {
+			label = strings.TrimSpace(text[:splitAt])
 		}
 		low := strings.ToLower(label)
 		if low == "allow" || low == "deny" || strings.HasPrefix(low, "allow ") {

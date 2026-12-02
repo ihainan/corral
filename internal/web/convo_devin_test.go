@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1041,6 +1042,95 @@ func TestDevinReplyMatchesScreen(t *testing.T) {
 	// Invalid key sequence (e.g. 1 up when cursor is already on top option Allow).
 	if _, code, _, ok := devinReplyMatchesScreen(execRaw, execDigest, []string{"up", "enter"}); ok || code != "screen_changed" {
 		t.Fatalf("invalid key seq: got ok=%v code=%q, want screen_changed", ok, code)
+	}
+
+	// Devin 3000.16.11 (Allow ← ◼◼◼◼ → Once Exec(touch) / Bypass mode / Deny).
+	exec16Raw := readDevinScreenFixture(t, "10-approve-exec-3000.16.11.txt")
+	_, exec16Digest, _ := screenOf(exec16Raw)
+	if lbl, code, msg, ok := devinReplyMatchesScreen(exec16Raw, exec16Digest, []string{"enter"}); !ok || lbl != "Allow" {
+		t.Fatalf("3000.16.11 Allow: got lbl=%q code=%q msg=%q ok=%v", lbl, code, msg, ok)
+	}
+	if lbl, code, msg, ok := devinReplyMatchesScreen(exec16Raw, exec16Digest, []string{"down", "enter"}); !ok || lbl != "Bypass mode" {
+		t.Fatalf("3000.16.11 Bypass mode: got lbl=%q code=%q msg=%q ok=%v", lbl, code, msg, ok)
+	}
+	if lbl, code, msg, ok := devinReplyMatchesScreen(exec16Raw, exec16Digest, []string{"down", "down", "enter"}); !ok || lbl != "Deny" {
+		t.Fatalf("3000.16.11 Deny: got lbl=%q code=%q msg=%q ok=%v", lbl, code, msg, ok)
+	}
+	if lbl, code, msg, ok := devinReplyMatchesScreen(exec16Raw, exec16Digest, []string{"esc"}); !ok || lbl != "" {
+		t.Fatalf("3000.16.11 Esc: got lbl=%q code=%q msg=%q ok=%v", lbl, code, msg, ok)
+	}
+}
+
+func TestDevinWaitKindTrackerOverridesDoneToBlocked(t *testing.T) {
+	wt := newWaitKindTracker()
+	wt.setOverrideBlocked("w1:p1", waitKindApprove)
+	sum := herdrSummary{
+		Workspaces: []herdrWorkspace{{
+			ID: "w1",
+			Agents: []herdrAgent{
+				{PaneID: "w1:p1", Agent: "devin", Status: herdr.StatusDone},
+				{PaneID: "w1:p2", Agent: "devin", Status: herdr.StatusIdle},
+			},
+		}},
+	}
+	wt.decorate(&sum)
+	if got := sum.Workspaces[0].Agents[0]; got.Status != herdr.StatusBlocked || got.WaitKind != "approve" {
+		t.Fatalf("p1 after override: got status=%q waitKind=%q, want blocked/approve", got.Status, got.WaitKind)
+	}
+	if got := sum.Workspaces[0].Agents[1]; got.Status != herdr.StatusIdle || got.WaitKind != "" {
+		t.Fatalf("p2 untouched: got status=%q waitKind=%q, want idle/''", got.Status, got.WaitKind)
+	}
+	// Working clears the override so a resumed turn does not stay stuck blocked.
+	sum.Workspaces[0].Agents[0].Status = herdr.StatusWorking
+	sum.Workspaces[0].Agents[0].WaitKind = ""
+	wt.decorate(&sum)
+	if got := sum.Workspaces[0].Agents[0]; got.Status != herdr.StatusWorking || got.WaitKind != "" {
+		t.Fatalf("p1 working: got status=%q waitKind=%q, want working/''", got.Status, got.WaitKind)
+	}
+}
+
+func TestDevinCanceledToolResultIdleAndWarnLogging(t *testing.T) {
+	// 1. After Esc cancels a Devin command approval (node 39: ok=false, fail="Canceled"),
+	// Devin.Status() must become "idle" (not stuck "busy") and emit an interrupted note.
+	d := convo.NewDevin()
+	d.Feed([]byte(strings.Join([]string{
+		`{"k":"s","tip":39,"title":"Approve test","model":"swe-2-flash-medium","mode":"normal"}`,
+		`{"k":"u","n":36,"id":"u1","c":"run touch approved-by-devin.txt"}`,
+		`{"k":"a","n":38,"id":"a1","fin":"tool_calls","tc":[{"id":"call_1","name":"exec","a":{"command":"touch approved-by-devin.txt"}}]}`,
+		`{"k":"r","n":39,"id":"r1","call":"call_1","c":"Canceled due to user interrupt","ok":false,"fail":"Canceled"}`,
+	}, "\n") + "\n"))
+	if got := d.Status(); got != "idle" {
+		t.Fatalf("status after canceled tool approval = %q, want idle", got)
+	}
+	entries := d.Since(0)
+	foundNote := false
+	for _, e := range entries {
+		if e.Role == convo.RoleNote && len(e.Parts) > 0 && e.Parts[0].Text == "[Request interrupted by user]" {
+			foundNote = true
+		}
+	}
+	if !foundNote {
+		t.Fatalf("expected [Request interrupted by user] note after canceled approval, got entries=%+v", entries)
+	}
+
+	// 2. dvRows surfaces SQLite errors as errCode instead of empty conversation.
+	r, _, _, ok := dvRows([]byte("{\"k\":\"err\",\"code\":\"OperationalError\"}\n"))
+	if !ok || r.errCode != "OperationalError" {
+		t.Fatalf("dvRows err = (ok=%v, errCode=%q), want (true, OperationalError)", ok, r.errCode)
+	}
+
+	// 3. logConvoReadWarn emits a structured WARN without leaking session content.
+	var buf bytes.Buffer
+	s := &Server{log: slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn}))}
+	secretErr := errors.New("secret user prompt text should never appear in logs")
+	s.logConvoReadWarn(&term.Session{ID: "sess-1", HostID: 7}, "w1:p1", "devin", "read", time.Now().Add(-150*time.Millisecond), &devinDBError{code: "OperationalError"})
+	s.logConvoReadWarn(&term.Session{ID: "sess-1", HostID: 7}, "w1:p1", "devin", "read", time.Now(), secretErr)
+	logged := buf.String()
+	if !strings.Contains(logged, "level=WARN") || !strings.Contains(logged, "conversation read failed") || !strings.Contains(logged, "err_kind=devin_db:OperationalError") {
+		t.Fatalf("unexpected WARN log: %s", logged)
+	}
+	if strings.Contains(logged, "secret user prompt text") {
+		t.Fatalf("WARN log leaked error content: %s", logged)
 	}
 }
 

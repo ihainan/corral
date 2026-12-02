@@ -56,8 +56,9 @@ const (
 // ("rate_limit", "authentication_failed", "billing_error", "server_error",
 // "invalid_request", or "unknown").
 type turnOutcome struct {
-	said     string
-	failKind string
+	said        string
+	failKind    string
+	interrupted bool
 }
 
 // turnOutcomeFor returns what tr's agent said last or the explicit error kind
@@ -70,6 +71,9 @@ func (s *Server) turnOutcomeFor(sess *term.Session, tr herdr.Transition, round i
 		}
 	}
 	if p := s.herdrSocks.bgOf(sess.ID); p != nil {
+		if p.interrupted(tr.Pane.ID, round) {
+			return turnOutcome{interrupted: true}
+		}
 		if fk := p.failed(tr.Pane.ID, round); fk != "" {
 			return turnOutcome{failKind: fk}
 		}
@@ -306,9 +310,9 @@ func codexTurnOutcome(tail []byte) turnOutcome {
 				}
 			}
 		case r.Type == "event_msg" && (p.Type == "task_started" || p.Type == "user_message"):
-			return turnOutcome{said: said}
+			return turnOutcome{said: said, interrupted: userAborted && !seenComplete}
 		case r.Type == "event_msg" && p.Type == "item_completed" && p.Item != nil && p.Item.Type == "UserMessage":
-			return turnOutcome{said: said}
+			return turnOutcome{said: said, interrupted: userAborted && !seenComplete}
 		case r.Type == "response_item" && p.Type == "message" && p.Role == "assistant" && said == "":
 			var parts []string
 			for _, c := range p.Content {
@@ -321,7 +325,7 @@ func codexTurnOutcome(tail []byte) turnOutcome {
 			}
 		}
 	}
-	return turnOutcome{said: said}
+	return turnOutcome{said: said, interrupted: userAborted && !seenComplete}
 }
 
 // oneLineSaid: words with their whitespace made single, at most maxSaid letters.

@@ -189,12 +189,16 @@ export interface DevinAsk {
   options: Choice[]
   selected: number
   canEdit: boolean
+  hasScopeSelector?: boolean
 }
 
-const dvSelectedOpt = /^❭[ \t]+(\S.*?)[ \t]*$/
+const dvSelectedOpt = /^[ \t]?❭[ \t]+(\S.*?)[ \t]*$/
 const dvPlainOpt = /^  (\S.*?)[ \t]*$/
+const dvOptCont = /^ {4,}(\S.*?)[ \t]*$/
 const dvTreeLine = /^[ \t]*[│└](?: (.*)|$)/
 const dvToolHead = /^[ \t]*●[ \t]+(.+?)[ \t]*$/
+const dvScopeBar = /^←[ \t]*[◼◻■□]+[ \t]*→[ \t]*(\S+)(?:[ \t]+(.*))?$/
+const dvChrome = /^[●│└✓✗─✱↓]/
 
 function isDevinModelPicker(lines: string[]): boolean {
   let seen = 0
@@ -214,26 +218,66 @@ function isDevinApprovalFooter(line: string): boolean {
   return true
 }
 
+function splitDevinScope(body: string): { label: string; scope?: string; scopeLevel?: string; scopeRule?: string } {
+  const sp = /  +/.exec(body)
+  const ar = /[ \t]+←/.exec(body)
+  let splitAt = -1
+  let scopeStart = -1
+  if (sp) {
+    splitAt = sp.index
+    scopeStart = sp.index + sp[0].length
+  }
+  if (ar && (splitAt < 0 || ar.index < splitAt)) {
+    splitAt = ar.index
+    scopeStart = body.indexOf('←', ar.index)
+  }
+  if (splitAt < 0) return { label: body }
+  const label = body.slice(0, splitAt).trim()
+  const rawScope = body.slice(scopeStart).trim()
+  const bar = dvScopeBar.exec(rawScope)
+  if (bar) {
+    const scopeLevel = bar[1].trim()
+    const scopeRule = (bar[2] ?? '').trim()
+    const desc = scopeLevel && scopeRule ? `${scopeLevel} · ${scopeRule}` : scopeRule || scopeLevel
+    return { label, scope: desc || undefined, scopeLevel, ...(scopeRule ? { scopeRule } : {}) }
+  }
+  return { label, ...(rawScope ? { scope: rawScope, scopeRule: rawScope } : {}) }
+}
+
 export function devinAsk(text: string): DevinAsk | null {
   const lines = text.replace(/\r/g, '').replace(/\x1b\[[0-9;:]*m/g, '').split('\n')
   if (isDevinModelPicker(lines)) return null
   let footerIdx = -1
+  let footerText = ''
   let seen = 0
-  for (let i = lines.length - 1; i >= 0 && seen < 4; i--) {
-    if (!lines[i].trim()) continue
+  for (let i = lines.length - 1; i >= 0 && seen < 8; i--) {
+    const cur = lines[i].trim()
+    if (!cur) continue
     seen++
-    if (isDevinApprovalFooter(lines[i])) {
+    if (isDevinApprovalFooter(cur)) {
       footerIdx = i
+      footerText = cur
       break
+    }
+    if (i > 0) {
+      const prev = lines[i - 1].trim()
+      if (prev && isDevinApprovalFooter(`${prev} ${cur}`)) {
+        footerIdx = i - 1
+        footerText = `${prev} ${cur}`
+        break
+      }
     }
   }
   if (footerIdx < 0) return null
-  const canEdit = lines[footerIdx].toLowerCase().includes('e edit')
+  const lowFooter = footerText.toLowerCase()
+  const canEdit = lowFooter.includes('e edit')
+  let hasScopeSelector = lowFooter.includes('1-4 scope') || (lowFooter.includes('←→') && lowFooter.includes('scope'))
   let optEnd = footerIdx - 1
   while (optEnd >= 0 && !lines[optEnd].trim()) optEnd--
   if (optEnd < 0) return null
 
-  const rows: { label: string; scope?: string; selected: boolean }[] = []
+  const rows: { label: string; scope?: string; scopeLevel?: string; selected: boolean }[] = []
+  let cont: string[] = []
   let optStart = optEnd
   let marked = 0
   for (let i = optEnd; i >= 0 && rows.length < 8; i--) {
@@ -248,13 +292,24 @@ export function devinAsk(text: string): DevinAsk | null {
       marked++
     } else {
       const pm = dvPlainOpt.exec(raw)
-      if (!pm || /^[●│└✓✗─✱↓]/.test(pm[1])) break
-      body = pm[1]
+      if (pm && !dvChrome.test(pm[1])) {
+        body = pm[1]
+      } else {
+        const cm = dvOptCont.exec(raw)
+        if (cm && !dvChrome.test(cm[1]) && cont.length < 2) {
+          cont.unshift(cm[1])
+          continue
+        }
+        break
+      }
     }
-    const split = /  +/.exec(body)
-    const label = split ? body.slice(0, split.index).trim() : body
-    const scope = split ? body.slice(split.index + split[0].length).trim() : undefined
-    rows.unshift({ label, ...(scope ? { scope } : {}), selected })
+    if (cont.length) {
+      body = `${body}  ${cont.join(' ')}`
+      cont = []
+    }
+    const parsed = splitDevinScope(body)
+    if (parsed.scopeLevel) hasScopeSelector = true
+    rows.unshift({ label: parsed.label, ...(parsed.scope ? { scope: parsed.scope } : {}), ...(parsed.scopeLevel ? { scopeLevel: parsed.scopeLevel } : {}), selected })
     optStart = i
   }
   if (rows.length < 2 || marked !== 1) return null
@@ -292,7 +347,7 @@ export function devinAsk(text: string): DevinAsk | null {
     ...(r.scope ? { desc: r.scope } : {}),
     keys: [...Array<string>(Math.abs(k - at)).fill(k > at ? 'down' : 'up'), 'enter'],
   }))
-  return { kind, title, lines: bodyLines, options, selected: at, canEdit }
+  return { kind, title, lines: bodyLines, options, selected: at, canEdit, ...(hasScopeSelector ? { hasScopeSelector: true } : {}) }
 }
 
 // codexLines: the screen's lines without what Codex draws under its menu:
@@ -318,8 +373,8 @@ function codexLines(text: string): string[] | null {
   const rest = tail.replace(codexHint, ' ').replace(/[|·\s]+|\bor\b/gi, '')
   return !rest ? lines.slice(0, end) : null
 }
-// (0.167's: "enter select · esc back", no "to", "·" between.)
-const codexHint = /(?:press\s+)?(?:tab|enter|esc|space|←\/→|↑\/↓)\s+(?:to\s+)?(?:add\s+notes|submit(?:\s+(?:all|answer))?|navigate(?:\s+questions)?|interrupt|confirm|cancel|go\s+back|back|select(?:\s+(?!or\b)(?!esc\b)[a-z]+){0,3})\b/gi
+// (0.167's: "enter select · esc back", 0.172's: "enter continue · esc back", no "to", "·" between.)
+const codexHint = /(?:press\s+)?(?:tab|enter|esc|space|←\/→|↑\/↓)\s+(?:to\s+)?(?:add\s+notes|submit(?:\s+(?:all|answer))?|navigate(?:\s+questions)?|interrupt|confirm|continue|cancel|go\s+back|back|select(?:\s+(?!or\b)(?!esc\b)[a-z]+){0,3})\b/gi
 
 // The question asked over a menu on the screen: the line above it that
 // asks (ends in a question mark), else "".
@@ -329,14 +384,26 @@ const codexHint = /(?:press\s+)?(?:tab|enter|esc|space|←\/→|↑\/↓)\s+(?:t
 // such a question's line wrapped is taken with the lines it goes on from.
 // Another menu's question is its own line and what it goes on from wrapped
 // (not a permission's words above it).
+const trustQuestionRe = /^(?:Do you trust (?:the contents of this project|the files in this folder|this folder|this workspace)\?|Trust this folder\?)/i
+
 export function question(text: string): string {
   const lines = text.split('\n')
   const { top, asks } = menuAt(lines)
   const strip = (l: string) => l.replace(/^[\s│|╭╮╰╯─━┌┐└┘]+|[\s│|╭╮╰╯─━┌┐└┘]+$/g, '')
-  for (let i = top - 1, n = 0; top > 0 && i >= 0 && n < 4; i--, n++) {
+  for (let i = top - 1, n = 0; top > 0 && i >= 0 && n < 6; i--, n++) {
     const l = strip(lines[i])
     if (!l || (asks && /^[(（].*[)）]$/.test(l))) continue // (a question's "(Choose one)" under it)
-    if (!/[?？]$/.test(l)) return ''
+    if (!/[?？]$/.test(l)) {
+      // Allow 1-2 explanation lines directly below a folder/project trust question
+      // (e.g. Antigravity's "Antigravity CLI requires permission to read, edit, and execute files here.").
+      for (let k = i - 1; k >= 0 && i - k <= 3; k--) {
+        const above = strip(lines[k])
+        if (!above) break
+        const tm = trustQuestionRe.exec(above)
+        if (tm) return tm[0]
+      }
+      return ''
+    }
     const quoted = asks && /^\s*│/.test(lines[i])
     const parts = [l]
     // (cut: the lines it may take taken, and more of it above them.)
@@ -374,13 +441,55 @@ export const dashedRule = /^[\s╌┄┈]*[╌┄┈]{8,}[\s╌┄┈]*$/
 const promptHead = /^(?:Bash command|Edit file|Create file|Write file|Overwrite file|Read file|Edit notebook|Fetch|Web fetch|Web search|Requesting permission for:?)$/i
 const agyReqHead = /^Requesting permission for:?$/i
 const agyReasonHead = /^(?:Reason|Safety check|Warning):/i
+const trustWorkspaceHead = /^(?:Accessing workspace:?|Folder access:?)$/i
+
+function trustPromptBlock(lines: string[], top: number): { head: string; lines: string[]; reason?: string } | null {
+  let qIdx = -1
+  for (let i = top - 1; i >= 0 && top - i <= 8; i--) {
+    const t = lines[i].trim()
+    if (!t) continue
+    if (trustQuestionRe.test(t)) {
+      qIdx = i
+      break
+    }
+  }
+  if (qIdx < 0) return null
+  const reasonParts: string[] = []
+  for (let i = qIdx + 1; i < top; i++) {
+    const t = lines[i].trim()
+    if (t) reasonParts.push(t)
+  }
+  let headIdx = -1
+  let head = 'Accessing workspace'
+  for (let i = qIdx - 1; i >= 0 && qIdx - i <= 10; i--) {
+    const t = lines[i].trim()
+    if (trustWorkspaceHead.test(t)) {
+      headIdx = i
+      head = t.replace(/:$/, '')
+      break
+    }
+    if (solidRule.test(lines[i])) {
+      headIdx = i
+      break
+    }
+  }
+  if (headIdx < 0) return null
+  const pathLines = lines
+    .slice(headIdx + 1, qIdx)
+    .map((l) => l.trim())
+    .filter(Boolean)
+  if (!pathLines.length) return null
+  const reason = reasonParts.join(' ')
+  return { head, lines: pathLines, ...(reason ? { reason } : {}) }
+}
+
 export function promptBlock(text: string): { head: string; lines: string[]; reason?: string } | null {
   const lines = text.split('\n')
   const { top } = menuAt(lines)
   if (top < 0) return null
   let q = top - 1
   while (q >= 0 && !lines[q].trim()) q--
-  if (q < 1 || !/[?？]\s*$/.test(lines[q])) return null
+  if (q < 1 || !/[?？]\s*$/.test(lines[q])) return trustPromptBlock(lines, top)
   let start = -1
   for (let i = q - 1; i >= 0 && q - i <= 200; i--) {
     if (solidRule.test(lines[i])) {
@@ -407,7 +516,7 @@ export function promptBlock(text: string): { head: string; lines: string[]; reas
       }
     }
   }
-  if (start < 0) return null
+  if (start < 0) return trustPromptBlock(lines, top)
   let body = lines.slice(start, q).map((l) => l.replace(/\s+$/, ''))
   while (body.length && !body[0].trim()) body.shift()
   while (body.length && !body[body.length - 1].trim()) body.pop()
@@ -441,7 +550,7 @@ export function promptBlock(text: string): { head: string; lines: string[]; reas
 // request_user_input's ("Question i/n", its words). Looked for only within
 // the menu's own block: a line of the conversation above it ("• …", the
 // person's "› …") ends the search. Null: not told apart.
-export type CodexAsk = { kind: 'run' | 'edits'; question: string; lines: string[] } | { kind: 'question'; question: string; index: number; total: number }
+export type CodexAsk = { kind: 'run' | 'edits' | 'trust'; question: string; lines: string[]; reason?: string } | { kind: 'question'; question: string; index: number; total: number }
 export function codexAsk(text: string): CodexAsk | null {
   const lines = codexLines(text)
   if (!lines) return null
@@ -472,6 +581,24 @@ export function codexAsk(text: string): CodexAsk | null {
     if (q) {
       const words = body(i + 1).map((x) => x.trim()).filter(Boolean).join(' ')
       if (words) found = { kind: 'question', question: words, index: +q[1], total: +q[2] }
+      continue
+    }
+    // Codex 0.172 folder trust dialog:
+    //   Folder access
+    //   <path>
+    //   Trust this folder? Codex can read, edit, and run files here…
+    const tr = /^(Trust this folder\?)(?:\s+(.*))?$/i.exec(l)
+    if (tr) {
+      const after = [tr[2]?.trim() ?? '', ...body(i + 1).map((x) => x.trim())].filter(Boolean).join(' ')
+      const pathLines: string[] = []
+      for (let k = i - 1; k >= 0 && i - k <= 8; k--) {
+        const above = lines[k].trim()
+        if (!above) continue
+        if (/^Folder access:?$/i.test(above)) break
+        if (/^[•■›]\s/.test(lines[k])) break
+        pathLines.unshift(above)
+      }
+      found = { kind: 'trust', question: tr[1], lines: pathLines, ...(after ? { reason: after } : {}) }
     }
   }
   return found

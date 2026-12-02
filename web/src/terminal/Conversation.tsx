@@ -43,7 +43,7 @@ import { exportMarkdown } from './convoExport'
 import { AgentIcon, ModelGlyph } from './agentIcons'
 import { matchQuery } from './agents'
 import { callOut, keptEntries } from './conversation'
-import { convoNoneCopy } from './convoLocateState'
+import { convoNoneCopy, shouldHideConvoNoneForAsk } from './convoLocateState'
 import { collectWaitingAlertTargets, selectWaitingConfirmedChildren } from './waitingSubagents'
 import { WaitingSubagentsBar } from './WaitingSubagentsBar'
 import { ShowTerminal } from './showTerminal'
@@ -1779,16 +1779,20 @@ export function ConversationView({
   if (convo.status === 'loading') body = <p className="convo-state">{t('convo.loading')}</p>
   else if (convo.status === 'error') body = <p className="convo-state">{t('convo.error')}</p>
   else if (convo.status === 'none') {
-    const noneCopy = convoNoneCopy(convo.reason, agent, convo.bind?.agent)
-    body = (
-      <div className="convo-state">
-        <p role={convo.reason === 'locating' ? 'status' : undefined}>
-          {t(noneCopy.key, noneCopy.params)}
-        </p>
-        <button type="button" className="btn btn-ghost" onClick={onShowTerminal}>{t('convo.showTerminal')}</button>
-        {convo.reason === 'no_log' && pending.length > 0 && <div className="convo-state-pending">{pendingList}</div>}
-      </div>
-    )
+    if (shouldHideConvoNoneForAsk(convo.reason, !!ask, pending.length)) {
+      body = null
+    } else {
+      const noneCopy = convoNoneCopy(convo.reason, agent, convo.bind?.agent)
+      body = (
+        <div className="convo-state">
+          <p role={convo.reason === 'locating' ? 'status' : undefined}>
+            {t(noneCopy.key, noneCopy.params)}
+          </p>
+          <button type="button" className="btn btn-ghost" onClick={onShowTerminal}>{t('convo.showTerminal')}</button>
+          {convo.reason === 'no_log' && pending.length > 0 && <div className="convo-state-pending">{pendingList}</div>}
+        </div>
+      )
+    }
   }
   else
     body = (

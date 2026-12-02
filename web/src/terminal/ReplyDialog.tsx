@@ -11,7 +11,7 @@ import { agentName, choiceText, lasting, questionText } from './askText'
 import { askLead, readAskScreen, reviewAsDrawn } from './askScreen'
 import { PanelWindow } from './PanelWindow'
 import { ShowTerminal } from './showTerminal'
-import { askOn, AskPanel, OwnBox, planOn, PlanPanel, ReviewPanel, screenCall, useDrive } from './askCard'
+import { AmendBox, askOn, AskPanel, planOn, PlanPanel, ReviewPanel, screenCall, useDrive } from './askCard'
 import { Filled, MaybeSent, NotAsShown, ownWords, permissionAmend } from './ownWords'
 import type { ConvoTool } from './conversation'
 import { AskHookHint, asksFromScreen } from './askHook'
@@ -254,12 +254,13 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
     if (pre.current) pre.current.scrollTop = whole ? 0 : pre.current.scrollHeight
   }, [screen, screenOpen])
 
+  const asked = screen && agent.agent === 'codex' ? codexAsk(screen.text) : null
   // (What is asked not read off it, all of it: a long patch's start is above its last lines.)
-  const whole = !!screen && !promptBlock(screen.text) && !folds(screen)
+  const whole = !!screen && !promptBlock(screen.text) && !asked && !folds(screen)
   const shown = screen ? (whole ? screen.text : screen.text.split('\n').slice(-shownLines).join('\n')) : ''
   const title = agent.agent || t('reply.terminal')
   const dv = screen && agent.agent === 'devin' ? devinAsk(screen.text) : null
-  const q = dv ? dv.title : screen ? question(screen.text) : ''
+  const q = asked ? asked.question : dv ? dv.title : screen ? question(screen.text) : ''
   // (Only a question of Claude Code's is all its choices: anything else, what
   // it asks to be allowed shows first, as read, else the screen.)
   const block = screen ? promptBlock(screen.text) : null
@@ -269,7 +270,6 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
   const target = herdrTarget(sessionId, agent)
   const [own, setOwn] = useState<{ busy: boolean; error: string; stuck: string }>({ busy: false, error: '', stuck: '' })
   const busy = replying || own.busy // (Enter, Esc and the rest wait for it too — review p11-5)
-  const asked = screen && agent.agent === 'codex' ? codexAsk(screen.text) : null
   const askedKey = screen && agent.agent === 'codex' ? codexQuestionKey(screen.text) : null
   // (Not known what came of the last on a question: the words go nowhere from
   // here — not as a note to whichever choice the cursor is on — while no other
@@ -1015,7 +1015,7 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
           <pre className="convo-ask-block">{logged.what}</pre>
         </div>
       )}
-      {cx && cx.kind !== 'question' && cx.lines.length > 0 && <Asked lines={cx.lines} />}
+      {cx && cx.kind !== 'question' && (cx.lines.length > 0 || !!cx.reason) && <Asked lines={cx.lines} reason={cx.reason} />}
       {dv && dv.lines.length > 0 && <Asked lines={dv.lines} head={dv.kind === 'exec' ? 'Bash command' : undefined} />}
       {/* (Not where its choices were read, as an arrow list's rows: the screen is there for what the question is about, not as a warning — 11-15.) */}
       {((needScreen && !(opts.length > 0 && opts.every((o) => o.keys))) || !!screen?.cut) && !failed && <p className="convo-ask-unread">{t(screen?.cut ? 'reply.cut' : 'convo.askUnread')}</p>}
@@ -1062,54 +1062,60 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
             </div>
           )}
           {(() => {
-            // (Claude Code's permission, amend offered: Yes and No with the person's words.)
-            if (!target.fill || !screen || !/Tab to amend/.test(screen.text) || amendStuck) return null
-            const yes = opts.find((o) => /^Yes$/.test(o.label))
-            const no = opts.find((o) => /^No$/.test(o.label))
-            if (!yes && !no) return null
+            // (Claude Code's permission, amend offered: one note input + explicit Deny/Allow buttons,
+            // replacing the redundant third free-text form below.)
+            const canAmend = !!target.fill && !!screen && /Tab to amend/.test(screen.text) && !amendStuck
+            const amendYes = canAmend ? opts.find((o) => /^Yes$/.test(o.label)) : undefined
+            const amendNo = canAmend ? opts.find((o) => /^No$/.test(o.label)) : undefined
+            const showAmend = !!(amendYes || amendNo)
+            if (showAmend) {
+              return (
+                <AmendBox
+                  keep={call?.id ? `${target.key} ${call.id} amend` : undefined}
+                  busy={busy}
+                  onTyped={onTyped}
+                  onNo={amendNo ? (w) => amend(Number(amendNo.key), false, w) : undefined}
+                  onYes={amendYes ? (w) => amend(Number(amendYes.key), true, w) : undefined}
+                />
+              )
+            }
+            if (dv) return null
             return (
-              <>
-                {/* (No with words first: the usual way to steer it — workbench 11-23.) */}
-                {no && <OwnBox label={t('own.noWith')} keep={call?.id ? `${target.key} ${call.id} no` : undefined} busy={busy} onTyped={onTyped} onGo={(w) => amend(Number(no.key), false, w)} />}
-                {yes && <OwnBox label={t('own.yesWith')} keep={call?.id ? `${target.key} ${call.id} yes` : undefined} busy={busy} onTyped={onTyped} onGo={(w) => amend(Number(yes.key), true, w)} />}
-              </>
+              <form
+                className="convo-ask-text"
+                onSubmit={
+                  cxq
+                    ? (e) => {
+                        e.preventDefault()
+                        if (cxOther && cxWords) codexOwn(Number(cxOther.key), cxWords)
+                      }
+                    : submit
+                }
+              >
+                <input
+                  className="input"
+                  value={text}
+                  maxLength={2000}
+                  disabled={cxStuck}
+                  placeholder={t(cxq && !cxOther ? 'convo.askCodexNote' : opts.length > 0 ? 'convo.askOwnText' : 'convo.askText')}
+                  aria-label={t(cxq && !cxOther ? 'convo.askCodexNote' : opts.length > 0 ? 'convo.askOwnText' : 'convo.askText')}
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  onChange={(e) => {
+                    const v = normalizeInlineText(e.target.value)
+                    setText(v)
+                    // (Typing an answer is using the conversation: a preview tab is kept open, as the box's.)
+                    if (v.trim()) onTyped?.()
+                  }}
+                />
+                {!(cxq && !cxOther) && (
+                  <button className="btn" disabled={!screen || busy || cxStuck || !cleanText}>
+                    {t('reply.send')}
+                  </button>
+                )}
+              </form>
             )
           })()}
-          {!dv && (
-          <form
-            className="convo-ask-text"
-            onSubmit={
-              cxq
-                ? (e) => {
-                    e.preventDefault()
-                    if (cxOther && cxWords) codexOwn(Number(cxOther.key), cxWords)
-                  }
-                : submit
-            }
-          >
-            <input
-              className="input"
-              value={text}
-              maxLength={2000}
-              disabled={cxStuck}
-              placeholder={t(cxq && !cxOther ? 'convo.askCodexNote' : opts.length > 0 ? 'convo.askOwnText' : 'convo.askText')}
-              aria-label={t(cxq && !cxOther ? 'convo.askCodexNote' : opts.length > 0 ? 'convo.askOwnText' : 'convo.askText')}
-              autoCapitalize="none"
-              autoCorrect="off"
-              onChange={(e) => {
-                const v = normalizeInlineText(e.target.value)
-                setText(v)
-                // (Typing an answer is using the conversation: a preview tab is kept open, as the box's.)
-                if (v.trim()) onTyped?.()
-              }}
-            />
-            {!(cxq && !cxOther) && (
-              <button className="btn" disabled={!screen || busy || cxStuck || !cleanText}>
-                {t('reply.send')}
-              </button>
-            )}
-          </form>
-          )}
           {cxq && cxWords && <p className="convo-ask-hint">{t(cxOther ? 'convo.askCodexOwn' : 'convo.askCodexNoteHint')}</p>}
           {/* (The keys, on a line of their own: words, not to be taken for buttons. Only
               once the card is in hand do they answer it: said so till then.) */}

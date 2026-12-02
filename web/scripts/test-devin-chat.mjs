@@ -157,4 +157,41 @@ assert.match(termCSS, /\.convo-effort-track\s*\{[^}]*height:\s*44px;/, 'effort s
 assert.match(termCSS, /\.convo-runs-pop\.is-sheet \.convo-models-item,[\s\S]{0,160}min-height:\s*44px;/, 'bottom sheet model options and actions must be >= 44px tall')
 assert.match(termCSS, /@media \(pointer: coarse\)\s*\{\s*\.convo-models-item,[\s\S]{0,160}min-height:\s*44px;/, 'touch devices (tablet/phone) must enforce >= 44px model picker tap targets')
 
+// Devin 3000.16.11 command approval menu (wide & narrow wrapped footer/scope).
+const exec16 = fixture('10-approve-exec-3000.16.11.txt')
+const dv16 = devinAsk(exec16)
+assert.ok(dv16, '3000.16.11 approval fixture must be parsed by devinAsk')
+assert.equal(dv16.kind, 'exec')
+assert.equal(dv16.title, 'Running command')
+assert.equal(dv16.hasScopeSelector, true)
+assert.deepEqual(dv16.lines, ['$ touch approved-by-devin.txt && ls -la approved-by-devin.txt'])
+assert.deepEqual(
+  dv16.options.map((o) => ({ label: o.label, desc: o.desc, keys: o.keys })),
+  [
+    { label: 'Allow', desc: 'Once · Exec(touch)', keys: ['enter'] },
+    { label: 'Bypass mode', desc: undefined, keys: ['down', 'enter'] },
+    { label: 'Deny', desc: undefined, keys: ['down', 'down', 'enter'] },
+  ],
+)
+assert.equal(lasting('Bypass mode'), 'danger')
+
+const narrow16 = [
+  ' ● Running command',
+  ' │ $ touch approved-by-devin.txt && ls -la',
+  ' └ approved-by-devin.txt',
+  '',
+  '❭ Allow ← ◼◼◼◼ → Once',
+  '    Exec(touch)',
+  '  Bypass mode',
+  '  Deny',
+  '',
+  '↑↓ select · ←→ 1-4 scope · e edit · ↵ confirm',
+  '· esc cancel',
+].join('\n')
+const dvNarrow16 = devinAsk(narrow16)
+assert.ok(dvNarrow16, 'narrow wrapped 3000.16.11 approval menu must be parsed')
+assert.equal(dvNarrow16.options.length, 3)
+assert.equal(dvNarrow16.options[0].label, 'Allow')
+assert.equal(dvNarrow16.options[0].desc, 'Once · Exec(touch)')
+
 console.log('devin chat, approval & model tests: ok')

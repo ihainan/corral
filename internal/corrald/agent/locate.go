@@ -548,6 +548,8 @@ func (l *Locator) LocateWith(ctx context.Context, mode, tmuxName, tmuxPane, time
 		}
 		if sid == "" {
 			sid = zeroSessionID
+		}
+		if logPath == "" {
 			xdg := l.xdgDataHome()
 			if xdg == "" {
 				xdg = l.home + "/.local/share"

@@ -52,6 +52,7 @@ import { conversationReadable, prefetchConversation } from '../terminal/conversa
 import { holdTermMode, tmuxKey } from '../terminal/chatSend'
 import { camesAfter, containedInMessage, isCommand, pairSent, sameMessage, squeezed, type Submission } from '../terminal/sentSeen'
 import { MAX_SEND_TEXT, needsPasteNormalize, normalizeSendText } from '../terminal/sendText'
+import { isInterruptedReturnedDraft, shouldShowLocalInterruptNote, type RecentInterrupt } from '../terminal/interruptDraft'
 import { viewRefusal } from '../terminal/sendView'
 import {
   composerBlockKey,
@@ -2483,16 +2484,34 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     if (res?.decision === 'draft_card') return
     toast(refusal(e, false), true, res?.action)
   }
+  const [recentInterrupt, setRecentInterrupt] = useState<RecentInterrupt | null>(null)
+  const recentInterruptRef = useRef<RecentInterrupt | null>(null)
+  recentInterruptRef.current = recentInterrupt
+  const autoClearedDraftRef = useRef<string>('')
+
   const press = (what: 'stop' | 'now') => {
     const b = convo.bind
     if (!b || (said?.busy && said.bind === bindKey)) return
     onInteract?.()
     const n = ++saidN.current
     const bind = bindKey // (what becomes of it is of that process: another in the pane shows none of it)
+    const lastSentText =
+      sent.findLast((p) => ofThis(p.bind))?.text ??
+      convo.entries.findLast((e) => !e.gone && e.role === 'user')?.parts.map((p) => p.text ?? '').join('\n').trim() ??
+      ''
+    const afterSeq = convo.entries[convo.entries.length - 1]?.seq ?? 0
     setSaid({ what, text: t(what === 'stop' ? 'convo.stopping' : 'convo.sendingNow'), busy: true, n, bind })
     const settle = (text: string) => setSaid((cur) => (cur?.n === n ? { what, text, busy: false, n, bind } : cur))
     api('POST', `/api/sessions/${sid}/conversation/${what === 'stop' ? 'interrupt' : 'send-now'}`, { pane: b.pane, pid: b.pid, start: b.start, session: b.session }, { timeoutMs: PRESS_MS })
-      .then(() => settle(t(what === 'stop' ? 'convo.stopped' : 'convo.sentNow')))
+      .then(() => {
+        if (what === 'stop') {
+          const rec: RecentInterrupt = { bind, text: lastSentText, at: Date.now(), afterSeq }
+          recentInterruptRef.current = rec
+          setRecentInterrupt(rec)
+          autoClearedDraftRef.current = ''
+        }
+        settle(t(what === 'stop' ? 'convo.stopped' : 'convo.sentNow'))
+      })
       .catch((e) => settle(refusal(e)))
   }
   const canPress = bound && working
@@ -2526,6 +2545,16 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
   const opencode = convo.bind?.agent ? convo.bind.agent === 'opencode' : !!row && isOpenCode(row.a.agent)
   const devin = convo.bind?.agent ? convo.bind.agent === 'devin' : !!row && isDevin(row.a.agent)
   const pi = convo.bind?.agent ? convo.bind.agent === 'pi' : !!row && isPi(row.a.agent)
+  const prevHerdrStatusRef = useRef<{ pane: string; status: string }>({ pane: '', status: '' })
+  useEffect(() => {
+    const pane = row?.a.pane_id ?? ''
+    const st = row?.a.status ?? ''
+    const prev = prevHerdrStatusRef.current
+    prevHerdrStatusRef.current = { pane, status: st }
+    if (herdr && active && pane && prev.pane === pane && prev.status === 'working' && (st === 'done' || st === 'idle') && (devin || agy)) {
+      convo.refresh()
+    }
+  }, [herdr, active, row?.a.pane_id, row?.a.status, devin, agy, convo.refresh])
   // (Claude Code's own keys and pickers: not Codex's, OpenCode's, Antigravity's, Devin's, nor pi's.)
   const notClaude = convo.bind?.agent ? convo.bind.agent !== 'claude' : !!row && (isCodex(row.a.agent) || isOpenCode(row.a.agent) || isAgy(row.a.agent) || isDevin(row.a.agent) || isPi(row.a.agent))
 
@@ -3515,6 +3544,14 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
               done(r.suggestion)
               if (!live) return
               if (r.box_draft?.text && r.box_draft?.digest) {
+                if (isInterruptedReturnedDraft({ agent: convo.bind?.agent, bind: bindKey, draft: r.box_draft.text, recent: recentInterruptRef.current })) {
+                  const clearKey = `${bindKey}:${r.box_draft.digest}`
+                  if (autoClearedDraftRef.current !== clearKey) {
+                    autoClearedDraftRef.current = clearKey
+                    void api('POST', `/api/sessions/${sid}/conversation/box-draft`, { ...pressBody(), action: 'clear', digest: r.box_draft.digest }, { timeoutMs: PRESS_MS }).catch(() => {})
+                  }
+                  return
+                }
                 const dismissed = dismissedLiveRef.current.get(bindKey) ?? null
                 if (!sameBlockerReason(dismissed, 'box_draft') && !liveUiNow.current.waits && !liveUiNow.current.panelOpen) {
                   setBlocker((cur) => {
@@ -3680,6 +3717,8 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
         if (authGen() !== account) return drop()
         // (The same words were in its box already — put back there by a stop: Enter only.)
         if (r?.in_box) toast(t('convo.inBoxSent'))
+        recentInterruptRef.current = null
+        setRecentInterrupt(null)
         remember(shown)
         // (Queued: said so once it is — Tab pressed — not before: review q-2.)
         mark({ state: 'waiting', ...(queue && b.agent === 'codex' ? { queued: true } : {}) })
@@ -4657,6 +4696,29 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
         </button>
       </>
     ) : undefined
+  const showLocalInterrupt = useMemo(
+    () => shouldShowLocalInterruptNote({ bind: bindKey, recent: recentInterrupt, entries: convo.entries, working }),
+    [bindKey, recentInterrupt, convo.entries, working],
+  )
+  const shownConvo = useMemo(
+    () =>
+      showLocalInterrupt && convo.status === 'ready'
+        ? {
+            ...convo,
+            entries: [
+              ...convo.entries,
+              {
+                seq: (convo.entries[convo.entries.length - 1]?.seq ?? 0) + 0.5,
+                rev: 0,
+                id: `local-interrupt-${recentInterrupt?.at ?? 0}`,
+                role: 'note' as const,
+                parts: [{ kind: 'text' as const, text: '[Request interrupted by user]' }],
+              },
+            ],
+          }
+        : convo,
+    [convo, showLocalInterrupt, recentInterrupt?.at],
+  )
   // (Files dropped on the conversation go up as picked ones do; disabled for read-only agents.)
   const dropping = (e: React.DragEvent) => !pi && e.dataTransfer.types.includes('Files')
   return (
@@ -4681,7 +4743,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     {dragOver && <div className="term-drop">{t('term.dropHint')}</div>}
     <ConversationView
       onHostHistory={() => setHostHistory(true)}
-      convo={convo}
+      convo={shownConvo}
       agent={agent}
       taskAsked={taskAsked}
       compacting={compacting}

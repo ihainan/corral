@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"math"
 	"net/http"
@@ -2636,8 +2637,13 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	}
 	st := s.convos.get(key)
 	defer st.done()
+	reqStart := time.Now()
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	if err := r.Context().Err(); err != nil {
+		s.logConvoReadWarn(sess, pane, st.agent, "lock", reqStart, err)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 
@@ -2674,6 +2680,7 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil {
 			s.recordCorraldHintSessionError(sess, HintOpStatus, err)
+			s.logConvoReadWarn(sess, pane, st.agent, "locate", reqStart, err)
 			if errors.Is(err, sshx.ErrBusy) {
 				perfOutcome = "busy"
 				writeSSHChannelsBusy(w)
@@ -2724,13 +2731,16 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	if st.parser != nil {
 		prevRev = st.parser.Rev()
 	}
-	more, err := s.readConvoWith(sess, st, older)
+	readStage := "read"
+	more, err := s.readConvoWithCtx(ctx, sess, st, older)
 	if err == nil && older && gen == st.gen {
-		err = s.readOlder(sess, st)
+		readStage = "older"
+		err = s.readOlderCtx(ctx, sess, st)
 	}
 	if err != nil {
 		s.recordCorraldHintSessionError(sess, HintOpLog, err)
 		perfOutcome = convoReadErrOutcome(err)
+		s.logConvoReadWarn(sess, pane, st.agent, readStage, reqStart, err)
 		writeFileError(w, err)
 		return
 	}
@@ -2839,6 +2849,58 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	}
 	ans.Peers = s.resolveConvoPeers(sess, st)
 	writeJSONCompressed(w, r, http.StatusOK, ans)
+}
+
+// safeConvoErrKind maps a conversation read/locate failure to a stable,
+// content-free diagnostic category suitable for WARN logs (never echoing
+// arbitrary error messages or session content).
+func safeConvoErrKind(err error) string {
+	if err == nil {
+		return ""
+	}
+	var dbErr *devinDBError
+	var exitErr *sshx.ExitError
+	switch {
+	case errors.Is(err, sshx.ErrBusy):
+		return "ssh_channels_busy"
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, errFileTimeout):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, errSFTPUnavailable):
+		return "sftp_unavailable"
+	case errors.Is(err, fs.ErrNotExist):
+		return "not_found"
+	case errors.Is(err, fs.ErrPermission):
+		return "permission_denied"
+	case errors.As(err, &dbErr):
+		return "devin_db:" + dbErr.code
+	case errors.As(err, &exitErr):
+		return fmt.Sprintf("exit_status:%d", exitErr.Status)
+	default:
+		return fmt.Sprintf("%T", err)
+	}
+}
+
+func (s *Server) logConvoReadWarn(sess *term.Session, pane, agent, stage string, started time.Time, err error) {
+	if s == nil || s.log == nil || err == nil {
+		return
+	}
+	var sessID string
+	var hostID int64
+	if sess != nil {
+		sessID = sess.ID
+		hostID = sess.HostID
+	}
+	s.log.Warn("conversation read failed",
+		"session_id", sessID,
+		"host_id", hostID,
+		"pane", pane,
+		"agent", agent,
+		"stage", stage,
+		"elapsed_ms", max(0, time.Since(started).Milliseconds()),
+		"err_kind", safeConvoErrKind(err),
+	)
 }
 
 // convoScans: the scans of a host's processes (the locate script) that
@@ -3117,8 +3179,9 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 	// back to the full scan with identical behavior.)
 	socket := s.herdrSocks.get(sess.ID)
 	hp, hasHP := s.herdrSocks.paneOf(sess.ID, pane)
+	claudeStartupConfirm := hasHP && hp.AgentStatus == herdr.StatusBlocked && s.herdrSocks.waitKindsOf(sess.ID).isStartupConfirm(pane)
 	hostKey := convoClaimHostKey(sess)
-	locatingRetry := !hasScanAfter && sess.CurrentPersistence() == "herdr" && pane != "" && pane == st.pane && st.reason == convoLocating && herdrClaudeActive(hp, hasHP)
+	locatingRetry := !hasScanAfter && sess.CurrentPersistence() == "herdr" && pane != "" && pane == st.pane && st.reason == convoLocating && herdrClaudeActive(hp, hasHP) && !claudeStartupConfirm
 	var out []byte
 	var at, looked time.Time
 	var err error
@@ -3307,7 +3370,7 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 		missReason := convoNoAgent
 		if p == nil && sess.CurrentPersistence() == "herdr" && pane != "" && hasHP && isClaudeAgent(hp.Agent) {
 			missMode, missAt, missBegan, missProcs := scanMode, at, looked, len(l.procs)
-			claudeActiveMiss = herdrClaudeActive(hp, hasHP)
+			claudeActiveMiss = herdrClaudeActive(hp, hasHP) && !claudeStartupConfirm
 			rescanOutcome := "skipped"
 			if claudeActiveMiss {
 				alreadyUncachedFull := !fastHit && !ocOnly && (scanMode == "full" || (fullInFlight && now.Sub(missBegan) < time.Second))
@@ -3603,17 +3666,24 @@ func (st *convoState) adopt(sid, log, agent, reason string) {
 // first, then forward. A log that got shorter was replaced and is read
 // again. more says one request did not take all there is.
 func (s *Server) readConvo(sess *term.Session, st *convoState) (more bool, err error) {
-	return s.readConvoWith(sess, st, false)
+	return s.readConvoWithCtx(context.Background(), sess, st, false)
 }
 
 func (s *Server) readConvoWith(sess *term.Session, st *convoState, interactive bool) (more bool, err error) {
+	return s.readConvoWithCtx(context.Background(), sess, st, interactive)
+}
+
+func (s *Server) readConvoWithCtx(parentCtx context.Context, sess *term.Session, st *convoState, interactive bool) (more bool, err error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	if st.agent == "opencode" {
-		return false, s.readOpenCodeWith(sess, st, interactive)
+		return false, s.readOpenCodeWithCtx(parentCtx, sess, st, interactive)
 	}
 	if st.agent == "devin" {
-		return false, s.readDevinWith(sess, st, interactive)
+		return false, s.readDevinWithCtx(parentCtx, sess, st, interactive)
 	}
-	err = s.withSFTPPriority(context.Background(), sess, interactive, convoReadLimit, func(c *sftplite.Client) error {
+	err = s.withSFTPPriority(parentCtx, sess, interactive, convoReadLimit, func(c *sftplite.Client) error {
 		if sess.CurrentPersistence() == "tmux" && st.agent == "claude" && !st.sub {
 			st.status = convoProcStatus(c, st)
 		}
@@ -3884,16 +3954,23 @@ func convoTitleCommand(log, sid string, upto int64) string {
 // next request goes on before it. Nothing once entries were dropped as too
 // many.
 func (s *Server) readOlder(sess *term.Session, st *convoState) error {
+	return s.readOlderCtx(context.Background(), sess, st)
+}
+
+func (s *Server) readOlderCtx(parentCtx context.Context, sess *term.Session, st *convoState) error {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	if st.agent == "opencode" {
-		return s.readOlderOpenCode(sess, st)
+		return s.readOlderOpenCodeCtx(parentCtx, sess, st)
 	}
 	if st.agent == "devin" {
-		return s.readOlderDevin(sess, st)
+		return s.readOlderDevinCtx(parentCtx, sess, st)
 	}
 	if !st.older || st.parser.Trimmed() || (st.from <= 0 && !codexChains(st)) {
 		return nil
 	}
-	return s.withSFTP(context.Background(), sess, convoReadLimit, func(c *sftplite.Client) error {
+	return s.withSFTP(parentCtx, sess, convoReadLimit, func(c *sftplite.Client) error {
 		if st.from <= 0 {
 			switch went, err := s.codexHop(c, st); {
 			case err != nil:
@@ -6574,6 +6651,16 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		outcome = "typed"
 		if b.Pane != "" {
 			s.notePaneInput(sess.ID, b.Pane)
+			switch what {
+			case "interrupt":
+				s.suppressPaneDone(sess.ID, b.Pane, 20*time.Second)
+			case "send":
+				s.clearPaneDoneSuppress(sess.ID, b.Pane)
+			case "reply":
+				if b.Session == convoNoSession || (front != nil && front.log == "") {
+					s.suppressPaneDone(sess.ID, b.Pane, 20*time.Second)
+				}
+			}
 		}
 	case errors.Is(err, gw.ErrUnknownResult):
 		outcome = "unknown"

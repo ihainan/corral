@@ -69,3 +69,19 @@ export function convoNonePollDelay(
   if (reason === 'locating') return pollMs
   return covered ? coveredMs : pollMs
 }
+
+/**
+ * When a startup/trust/reply card (`ask`) is already rendered for an unbound
+ * agent that has no session file yet, hide the contradictory empty-state box
+ * (e.g. "Could not find the Claude Code process for this session").
+ */
+export function shouldHideConvoNoneForAsk(
+  reason: string | undefined,
+  hasAsk: boolean,
+  pendingCount = 0,
+): boolean {
+  if (!hasAsk) return false
+  if (reason === 'not_found' || reason === 'locating' || reason === 'no_agent') return true
+  if (reason === 'no_log' && pendingCount === 0) return true
+  return false
+}

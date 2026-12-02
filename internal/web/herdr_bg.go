@@ -74,6 +74,7 @@ type bgPane struct {
 	said        string        // what the agent said last in the turn read (see lastSaidIn)
 	failed      string        // the API error the turn read ended on (see failedIn)
 	failedFresh bool          // true only when failed is proven to belong to this turn (via prior UUID or turnStart baseline)
+	interrupted bool          // true when the latest turn ended via user interrupt ("[Request interrupted by user...]")
 }
 
 // bgProber is one herdr watcher's: of its Claude panes, what each left
@@ -104,9 +105,10 @@ type bgRecord struct {
 	said      string    // (the agent's last words before the record: lastSaidIn)
 	failed    string    // (the API error the turn ended on: failedIn)
 	model     string    // (the model its last answer was of: modelIn)
-	ts        time.Time // (the turn_duration record's timestamp, when present)
-	afterTurn bool      // (true when non-sidechain turn messages exist after the turn_duration record)
-	readErr   bool      // (an existing log failed to read on the host; distinct from missing)
+	ts          time.Time // (the turn_duration record's timestamp, when present)
+	afterTurn   bool      // (true when non-sidechain turn messages exist after the turn_duration record)
+	interrupted bool      // (true when the latest turn ended via user interrupt)
+	readErr     bool      // (an existing log failed to read on the host; distinct from missing)
 }
 
 type paneModel struct{ session, model string }
@@ -225,6 +227,17 @@ func (p *bgProber) failed(pane string, round int64) string {
 	return b.failed
 }
 
+// interrupted reports whether the turn of round ended via user interrupt. After await.
+func (p *bgProber) interrupted(pane string, round int64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	b := p.panes[pane]
+	if b == nil || (round != 0 && b.round != round) || b.state == bgChecking {
+		return false
+	}
+	return b.interrupted
+}
+
 func (p *bgProber) setBack(f func(pane string)) {
 	p.mu.Lock()
 	p.back = f
@@ -251,6 +264,9 @@ func (p *bgProber) decorate(sum *herdrSummary) {
 				a.Bg, a.BgN, a.BgSince = b.state, b.n, b.since
 				if b.state == bgNone {
 					a.Failed = b.failed // (with subagents out, its turn is not over: not failed yet)
+				}
+				if b.interrupted && a.Status == herdr.StatusDone {
+					a.Status = herdr.StatusIdle
 				}
 			}
 		}
@@ -351,6 +367,13 @@ func (p *bgProber) once(ctx context.Context) {
 		was, have := p.taken[b.session]
 		switch {
 		case err != nil || !ok || r.readErr || r.uuid == "":
+			if err == nil && ok && !r.readErr && r.interrupted {
+				changed = changed || !b.interrupted || b.state != bgNone
+				b.state, b.n, b.said, b.failed, b.failedFresh, b.interrupted = bgNone, 0, "", "", false, true
+				b.due = now.Add(bgRecheck)
+				b.settle()
+				continue
+			}
 			if err == nil && ok && !r.readErr {
 				b.far = true // (none near the end: further back next)
 			}
@@ -367,6 +390,13 @@ func (p *bgProber) once(ctx context.Context) {
 				b.due = now.Add(bgRetry)
 			}
 		case b.state == bgChecking && have && r.uuid == was:
+			if r.interrupted {
+				changed = changed || !b.interrupted || b.state != bgNone
+				b.state, b.n, b.said, b.failed, b.failedFresh, b.interrupted = bgNone, 0, "", "", false, true
+				b.due = now.Add(bgRecheck)
+				b.settle()
+				continue
+			}
 			b.tries++ // (the last turn's: this one's not written yet)
 			if b.tries >= bgTries {
 				b.state = bgUnknown
@@ -392,8 +422,8 @@ func (p *bgProber) once(ctx context.Context) {
 			// or we recorded turnStart and the record carries a timestamp at/after it,
 			// AND no newer turn messages appear after the turn_duration record.
 			fresh := !r.afterTurn && ((have && r.uuid != was) || (!b.turnStart.IsZero() && !r.ts.IsZero() && !r.ts.Before(b.turnStart)))
-			changed = changed || state != b.state || r.n != b.n || r.failed != b.failed
-			b.state, b.n, b.said, b.failed, b.failedFresh = state, r.n, r.said, r.failed, fresh
+			changed = changed || state != b.state || r.n != b.n || r.failed != b.failed || r.interrupted != b.interrupted
+			b.state, b.n, b.said, b.failed, b.failedFresh, b.interrupted = state, r.n, r.said, r.failed, fresh, r.interrupted
 			b.due = now.Add(bgRecheck)
 			b.settle()
 		}
@@ -600,6 +630,7 @@ func parseBgTails(out []byte) map[string]bgRecord {
 			}
 			rec.n = max(rec.n-len(back), 0)
 		}
+		rec.interrupted = interruptedIn(lines)
 		rec.model = modelIn(lines)
 		got[sid] = rec
 	}
@@ -810,7 +841,61 @@ func failedIn(lines [][]byte) string {
 	return ""
 }
 
-// errorKind: the kind of an API error as Claude Code names them.
+// interruptedIn reports whether the latest non-sidechain conversational event
+// in lines is a Claude Code user-interrupt marker ("[Request interrupted by
+// user...]"), stopping at the latest normal assistant reply or user prompt.
+func interruptedIn(lines [][]byte) bool {
+	for i := len(lines) - 1; i >= 0; i-- {
+		l := lines[i]
+		isUser := bytes.Contains(l, []byte(`"type":"user"`))
+		if !isUser && !bytes.Contains(l, []byte(`"type":"assistant"`)) {
+			continue
+		}
+		var r struct {
+			Type    string `json:"type"`
+			Side    bool   `json:"isSidechain"`
+			Meta    bool   `json:"isMeta"`
+			Message struct {
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(l, &r) != nil || r.Side {
+			continue
+		}
+		if r.Type == "assistant" {
+			return false
+		}
+		var words string
+		var texts []string
+		if json.Unmarshal(r.Message.Content, &words) == nil {
+			if strings.TrimSpace(words) != "" {
+				texts = append(texts, words)
+			}
+		} else {
+			var blocks []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			}
+			if json.Unmarshal(r.Message.Content, &blocks) == nil {
+				for _, b := range blocks {
+					if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
+						texts = append(texts, b.Text)
+					}
+				}
+			}
+		}
+		for _, tx := range texts {
+			t := strings.TrimSpace(tx)
+			if strings.HasPrefix(t, "[Request interrupted by user") && strings.HasSuffix(t, "]") && len(t) < 80 {
+				return true
+			}
+		}
+		if !r.Meta && len(texts) > 0 {
+			return false
+		}
+	}
+	return false
+}
 var errorKind = regexp.MustCompile(`^[a-z][a-z0-9_]{0,39}$`)
 
 // endedIn is the subagents a log's line says ended (their task ids): a notice of

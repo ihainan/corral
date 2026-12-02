@@ -525,11 +525,11 @@ var (
 	// common words like "select" or "queue").
 	waitKeyHint = regexp.MustCompile(`(?i)^(?:` +
 		`(?:press\s+)?esc(?:\s+to\s+\S.*|\s+or\s+\S.*)?|` +
-		`(?:press\s+)?enter\s+to\s+(?:confirm|select|submit|continue|send|accept)\b.*|` +
-		`(?:press\s+)?tab\s+to\s+(?:queue|amend|switch|cycle|navigate|complete|edit)\b.*|` +
+		`(?:press\s+)?enter\s+(?:to\s+)?(?:confirm|select|submit|continue|send|accept)\b.*|` +
+		`(?:press\s+)?tab\s+(?:to\s+)?(?:queue|amend|switch|cycle|navigate|complete|edit)\b.*|` +
 		`shift\+tab\s+to\s+\S.*|` +
 		`ctrl\+[a-z](?:\s+to\s+\S.*)?|` +
-		`(?:↑/?↓|↑↓|←/?→|←→)\s+to\s+(?:navigate|select|switch|move)\b.*|` +
+		`(?:↑/?↓|↑↓|←/?→|←→)\s+(?:to\s+)?(?:navigate|select|switch|move)\b.*|` +
 		`\?\s+for\s+shortcuts\b.*|` +
 		`notes:\s+press\s+n\b.*` +
 		`)$`)
@@ -661,6 +661,12 @@ func waitQuestionFor(agent, text string) waitAsk {
 	trimmed := func(i int) string { return strings.Trim(lines[i], " \t│|╭╮╰╯─━╌┌┐└┘") }
 
 	if len(menu) < 2 || !inOrder || marked != 1 {
+		// Check for unnumbered cursor-selected trust prompts (e.g. Antigravity's
+		// "> Yes, I trust this folder / No, exit / ↑/↓ Navigate · enter Confirm",
+		// or Claude Code's "❯ No, exit / Yes, I trust this folder").
+		if w, ok := cursorTrustWaitAsk(lines); ok {
+			return w
+		}
 		// No selectable menu: do NOT echo the last 3 lines. Strip input box /
 		// status bars and only accept a trailing genuine question sentence.
 		return fallbackQuestionOnly(agent, lines)
@@ -704,6 +710,66 @@ func waitQuestionFor(agent, text string) waitAsk {
 	rawEn, rawZh := w.reasonFor(agent)
 	w.complete = top && len(q) > 0 && exactAlertDisplay(rawEn, rawZh, shownAlertLine(rawEn), shownAlertLine(rawZh))
 	return w
+}
+
+// cursorTrustWaitAsk detects unnumbered cursor-selected workspace/folder trust
+// prompts (e.g. Antigravity's "Do you trust the contents of this project?"
+// with "> Yes, I trust this folder / No, exit / ↑/↓ Navigate · enter Confirm").
+var cursorTrustFooterRe = regexp.MustCompile(`(?i)^\s*(?:enter\s+to\s+confirm\b|↑/?↓\s+navigate\s*·\s*enter\s+confirm\b)`)
+var cursorTrustRowRe = regexp.MustCompile(`^(\s*)([❯>]\s+)?(\S.*?)\s*$`)
+
+func cursorTrustWaitAsk(lines []string) (waitAsk, bool) {
+	end := len(lines)
+	for end > 0 && strings.TrimSpace(lines[end-1]) == "" {
+		end--
+	}
+	if end < 3 || !cursorTrustFooterRe.MatchString(lines[end-1]) {
+		return waitAsk{}, false
+	}
+	e := end - 1
+	for e > 0 && strings.TrimSpace(lines[e-1]) == "" {
+		e--
+	}
+	var rows []string
+	marked := 0
+	col := -1
+	top := e
+	for i := e - 1; i >= 0 && len(rows) <= 4; i-- {
+		m := cursorTrustRowRe.FindStringSubmatch(lines[i])
+		if m == nil {
+			break
+		}
+		at := len(m[1]) + len(m[2])
+		if col < 0 {
+			col = at
+		}
+		if at != col || (m[2] == "" && len(m[1]) < 2) {
+			break
+		}
+		rows = append([]string{m[3]}, rows...)
+		if m[2] != "" {
+			marked++
+		}
+		top = i
+	}
+	if len(rows) < 2 || len(rows) > 4 || marked != 1 {
+		return waitAsk{}, false
+	}
+	for i := top - 1; i >= 0 && top-i <= 10; i-- {
+		t := strings.TrimSpace(lines[i])
+		if t == "" {
+			continue
+		}
+		if reConfirmText.MatchString(t) {
+			zh := translateQuestionZh(t)
+			return waitAsk{
+				kind:       waitKindConfirm,
+				question:   clipWords(t, waitQuestionMax),
+				questionZh: clipWords(zh, waitQuestionMax),
+			}, true
+		}
+	}
+	return waitAsk{}, false
 }
 
 // fallbackQuestionOnly handles screens with no numbered menu: strips agy's

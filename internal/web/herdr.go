@@ -1236,6 +1236,9 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 					} else if isOpenCodeAgent(a.Agent) {
 						hasOpenCode = true
 					}
+					if a.Status == herdr.StatusBlocked && a.Session == "" {
+						rounds.noteStartupWait(a.PaneID)
+					}
 					sid := s.bgSession(sess, a.PaneID, a.Session)
 					bg.consider(a.PaneID, a.Agent, a.Status, sid, a.Round)
 					cmds.consider(a.PaneID, a.Agent, a.Status, s.cmdSession(sess, a.PaneID, a.Agent, a.Title, sid))
@@ -1260,6 +1263,9 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 				s.herdrSocks.setView(sess.ID, snap)
 			}
 			times.changed(tr.Pane.ID, tr.To)
+			if tr.To == herdr.StatusBlocked && agentSession(tr.Pane) == "" {
+				rounds.noteStartupWait(tr.Pane.ID)
+			}
 			rounds.changed(tr.Pane.ID, tr.To, agentSession(tr.Pane))
 			r, _ := rounds.current(tr.Pane.ID)
 			sid := s.bgSession(sess, tr.Pane.ID, r.session)
@@ -1267,6 +1273,26 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 			cmds.consider(tr.Pane.ID, tr.Pane.Agent, tr.To, s.cmdSession(sess, tr.Pane.ID, tr.Pane.Agent, tr.Pane.Title, sid))
 			if isAgyAgent(tr.Pane.Agent) && (tr.To == herdr.StatusWorking || tr.To == herdr.StatusDone || tr.To == herdr.StatusIdle) {
 				agyTitles.nudge(tr.Pane.ID)
+			}
+			if isDevinAgent(tr.Pane.Agent) {
+				switch tr.To {
+				case herdr.StatusWorking, herdr.StatusGone:
+					waitKinds.clearOverrideBlocked(tr.Pane.ID)
+				case herdr.StatusDone, herdr.StatusIdle:
+					// Herdr may misclassify Devin 3000.16+ approval menus as done/idle.
+					// Probe the pane screen right away so the sidebar & header flip to
+					// blocked immediately even before the conversation view polls.
+					if tr.From == herdr.StatusWorking {
+						paneID := tr.Pane.ID
+						go func() {
+							if _, waits := s.probeDevinApprovalScreen(ctx, sess, paneID); waits {
+								waitKinds.setOverrideBlocked(paneID, waitKindApprove)
+							} else {
+								waitKinds.clearOverrideBlocked(paneID)
+							}
+						}()
+					}
+				}
 			}
 			s.onAgentTransition(sess, h, tr)
 		},
@@ -2213,6 +2239,13 @@ func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.
 	if outcome != "refused" {
 		lock.digest, lock.at = digest, time.Now()
 		s.notePaneInput(sess.ID, pane)
+		var agentHint string
+		if hp, ok := s.herdrSocks.paneOf(sess.ID, pane); ok {
+			agentHint = hp.Agent
+		}
+		if wk := waitQuestionFor(agentHint, fullShown).kind; wk == waitKindConfirm || wk == waitKindRelogin {
+			s.suppressPaneDone(sess.ID, pane, 20*time.Second)
+		}
 	}
 	typer.Close()
 	if err == nil {

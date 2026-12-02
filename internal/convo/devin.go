@@ -41,6 +41,7 @@ type Devin struct {
 	// last: the kind of the last row read ("u", "a", "r"), and of an
 	// answer, why it stopped: whether it works on.
 	last, lastFin   string
+	lastCanceled    bool // true when the latest tool result was canceled by user interrupt
 	known           bool
 	hasSessionModel bool  // sessions.model seen: authoritative over per-message generation_model
 	floor           int64 // the first node read: what is before it is read back
@@ -152,12 +153,15 @@ func (c *Devin) SetFloor(n int64) {
 func (c *Devin) Floor() int64 { return c.floor }
 
 // Status is "busy" while a turn goes on (the last row read the person's
-// message, a tool's result, or an answer that called tools), "idle" after
-// an answer that ended the turn, "" before any row was read.
+// message, a tool's result unless canceled by user interrupt, or an answer
+// that called tools), "idle" after an answer that ended the turn or a
+// user-canceled tool approval, "" before any row was read.
 func (c *Devin) Status() string {
 	switch {
 	case !c.known:
 		return ""
+	case c.last == "r" && c.lastCanceled:
+		return "idle"
 	case c.last == "u" || c.last == "r" || (c.last == "a" && c.lastFin == "tool_calls"):
 		return "busy"
 	}
@@ -244,7 +248,7 @@ func (c *Devin) trim() {
 }
 
 func (c *Devin) mark(kind, fin string) {
-	c.last, c.lastFin, c.known = kind, fin, true
+	c.last, c.lastFin, c.lastCanceled, c.known = kind, fin, false, true
 }
 
 func (c *Devin) big(r dvRow) {
@@ -328,19 +332,35 @@ func (c *Devin) answer(r dvRow) {
 	}
 }
 
+func isDevinCanceledResult(r dvRow) bool {
+	fail := strings.TrimSpace(r.Fail)
+	if strings.EqualFold(fail, "canceled") || strings.EqualFold(fail, "cancelled") {
+		return true
+	}
+	return strings.HasPrefix(strings.TrimSpace(r.C), "Canceled due to user interrupt")
+}
+
 func (c *Devin) result(r dvRow) {
 	c.mark("r", "")
+	canceled := isDevinCanceledResult(r)
+	c.lastCanceled = canceled
 	id := clip(r.Call, maxID)
 	call, ok := c.calls[id]
 	if !ok {
 		if len(c.orphans) < maxDvOrphans {
 			c.orphans = append(c.orphans, r)
 		}
+		if canceled {
+			c.add(&Entry{ID: clip(r.ID, maxID) + "-int", Role: RoleNote, Time: clip(r.T, 64), Parts: []Part{textPart(KindText, "[Request interrupted by user]")}})
+		}
 		return
 	}
 	delete(c.calls, id)
 	dvApply(call.t, r)
 	call.e.Rev = c.rev
+	if canceled {
+		c.add(&Entry{ID: clip(r.ID, maxID) + "-int", Role: RoleNote, Time: clip(r.T, 64), Parts: []Part{textPart(KindText, "[Request interrupted by user]")}})
+	}
 }
 
 func (c *Devin) summary(r dvRow) {

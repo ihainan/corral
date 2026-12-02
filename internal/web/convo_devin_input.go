@@ -255,11 +255,15 @@ END {
   want = hex2str(want_hex)
   if (want == "") exit 1
   footer = 0; seen = 0
-  for (i = NR; i >= 1 && seen < 4; i--) {
+  for (i = NR; i >= 1 && seen < 8; i--) {
     t = a[i]; gsub(/^[ 	]+/, "", t)
     if (t == "") continue
     seen++
     if (is_footer(t)) { footer = i; break }
+    if (i > 1) {
+      prev = a[i - 1]; gsub(/^[ 	]+/, "", prev)
+      if (prev != "" && is_footer(prev " " t)) { footer = i - 1; break }
+    }
   }
   if (!footer) exit 1
   opt_end = footer - 1
@@ -269,7 +273,7 @@ END {
     opt_end--
   }
   if (opt_end < 1) exit 1
-  opt_n = 0; sel_n = 0; sel_label = ""; has_ad = 0
+  opt_n = 0; sel_n = 0; sel_label = ""; has_ad = 0; cont_n = 0
   for (i = opt_end; i >= 1 && opt_n < 8; i--) {
     row = a[i]
     if (row == "") break
@@ -280,14 +284,32 @@ END {
       if (text == "") break
       selected = 1
       sel_n++
+      cont_n = 0
+    } else if (substr(row, 1, 1) ~ /^[ 	]$/ && substr(row, 2, 3) == "\342\235\255" && substr(row, 5, 1) ~ /^[ 	]$/) {
+      text = substr(row, 5)
+      sub(/^[ 	]+/, "", text)
+      if (text == "") break
+      selected = 1
+      sel_n++
+      cont_n = 0
     } else if (substr(row, 1, 2) == "  " && substr(row, 3, 1) != " " && substr(row, 3, 1) != "\t" && substr(row, 3, 1) != "") {
       text = substr(row, 3)
       if (is_chrome(text)) break
+      cont_n = 0
+    } else if (substr(row, 1, 4) == "    " && cont_n < 2) {
+      ct = row; sub(/^    +/, "", ct)
+      if (ct == "" || is_chrome(ct)) break
+      cont_n++
+      continue
     } else {
       break
     }
     label = text
     p = index(text, "  ")
+    pa = index(text, " \342\206\220")
+    pt = index(text, "\t\342\206\220")
+    if (pa > 0 && (p == 0 || pa < p)) p = pa
+    if (pt > 0 && (p == 0 || pt < p)) p = pt
     if (p > 0) {
       label = substr(text, 1, p - 1)
       sub(/[ 	]+$/, "", label)
@@ -416,12 +438,57 @@ func (s *Server) devinWaits(ctx context.Context, sess *term.Session, st *convoSt
 	waits := err == nil && parsed.State == convo.DevinStateApproval
 	st.dvWaitAt, st.dvWaitFor, st.dvWait, st.dvWaitFail, st.dvWaitFailAt = began, who, waits, err != nil, time.Now()
 	if err == nil {
+		if sess.CurrentPersistence() == "herdr" && b.Pane != "" {
+			if waits {
+				s.setPaneBlockedOverride(sess.ID, b.Pane, waitKindApprove)
+			} else {
+				s.clearPaneBlockedOverride(sess.ID, b.Pane)
+			}
+		}
 		wasWaiting := prevWho == who && prevWait
 		if waits != wasWaiting {
 			s.notifyDevinWait(sess, st, parsed.Approval, wasWaiting, waits)
 		}
 	}
 	return waits
+}
+
+// probeDevinApprovalScreen reads a Devin herdr pane's recent screen and returns
+// its parsed approval menu when Devin is currently showing an approval prompt.
+// Used when herdr reports done/idle for a Devin pane whose new approval layout
+// herdr did not recognize as blocked.
+func (s *Server) probeDevinApprovalScreen(ctx context.Context, sess *term.Session, pane string) (*convo.DevinApproval, bool) {
+	if s == nil || sess == nil || sess.Client() == nil || pane == "" || sess.CurrentPersistence() != "herdr" {
+		return nil, false
+	}
+	socket := s.herdrSocks.get(sess.ID)
+	if socket == "" {
+		return nil, false
+	}
+	rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	c, err := herdr.DialWait(rctx, sess.Client(), socket, 2*time.Second)
+	if err != nil {
+		return nil, false
+	}
+	screen, err := c.ReadPaneSource(rctx, pane, "recent", 60)
+	c.Close()
+	if err != nil {
+		c2, derr := herdr.DialWait(rctx, sess.Client(), socket, 2*time.Second)
+		if derr != nil {
+			return nil, false
+		}
+		screen, err = c2.ReadPane(rctx, pane, 0)
+		c2.Close()
+		if err != nil {
+			return nil, false
+		}
+	}
+	parsed := convo.ParseDevinScreen(screen)
+	if parsed.State != convo.DevinStateApproval || parsed.Approval == nil {
+		return nil, false
+	}
+	return parsed.Approval, true
 }
 
 // notifyDevinWait routes Devin screen-detected approval transitions through
