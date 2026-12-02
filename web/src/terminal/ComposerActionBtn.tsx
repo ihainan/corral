@@ -189,7 +189,9 @@ export function ComposerActionBtn({
         onPointerCancel={(e) => {
           if (e.pointerType !== 'touch' && e.pointerType !== 'pen') return
           clearLongTimer()
-          pressRef.current = touchPressCancel(pressRef.current)
+          const res = touchPressCancel(pressRef.current)
+          pressRef.current = res.state
+          if (res.startAutoDismiss || openMode === 'touch') scheduleAutoDismiss()
           scheduleSuppressReset()
         }}
         onContextMenu={(e) => {

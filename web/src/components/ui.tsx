@@ -69,10 +69,15 @@ function useLayer() {
 
 // Focus handling for modal layers: focus moves in on open, Tab stays inside,
 // Escape closes, and focus returns to where it was afterwards.
-export function useFocusTrap<T extends HTMLElement>(onClose: () => void) {
+// pinFocus: optional selector for a single control that Tab/Shift+Tab must
+// keep focus pinned to (e.g. command palette's combobox, where list items are
+// navigated with Arrow keys instead of Tab).
+export function useFocusTrap<T extends HTMLElement>(onClose: () => void, pinFocus?: string) {
   const ref = useRef<T>(null)
   const closeRef = useRef(onClose)
   closeRef.current = onClose
+  const pinRef = useRef(pinFocus)
+  pinRef.current = pinFocus
   const isTop = useLayer()
   useEffect(() => {
     const prev = document.activeElement as HTMLElement | null
@@ -88,7 +93,10 @@ export function useFocusTrap<T extends HTMLElement>(onClose: () => void) {
     // focusing them would pop the keyboard over the content.
     const skip = isCoarse() ? ':not([data-touch-nofocus])' : ''
     // (Not a dialog's close in its corner: Enter there would shut it — 11-14.)
-    const first = root?.querySelector<HTMLElement>(`input${skip}, textarea${skip}, select${skip}`) ?? focusables().find((el) => !el.classList.contains('dialog-x') && !(isCoarse() && el.hasAttribute('data-touch-nofocus')))
+    const first =
+      (pinRef.current ? root?.querySelector<HTMLElement>(pinRef.current) : null) ??
+      root?.querySelector<HTMLElement>(`input${skip}, textarea${skip}, select${skip}`) ??
+      focusables().find((el) => !el.classList.contains('dialog-x') && !(isCoarse() && el.hasAttribute('data-touch-nofocus')))
     first?.focus()
     const onKey = (e: KeyboardEvent) => {
       if (!isTop()) return
@@ -98,6 +106,14 @@ export function useFocusTrap<T extends HTMLElement>(onClose: () => void) {
         return
       }
       if (e.key !== 'Tab') return
+      if (pinRef.current) {
+        const pinned = root?.querySelector<HTMLElement>(pinRef.current)
+        if (pinned) {
+          e.preventDefault()
+          if (document.activeElement !== pinned) pinned.focus()
+          return
+        }
+      }
       const list = focusables()
       if (list.length === 0) {
         e.preventDefault()
@@ -148,9 +164,9 @@ export function swallowNextClick() {
 
 let openDialogs = 0
 
-export function Dialog(props: { title: string; onClose: () => void; children: ReactNode; sheet?: boolean; hideTitle?: boolean; wide?: boolean; seeThrough?: boolean; guard?: boolean; busy?: boolean; icon?: ReactNode; tone?: 'danger' | 'warn'; sub?: ReactNode; className?: string; dialogProps?: React.HTMLAttributes<HTMLDivElement> }) {
+export function Dialog(props: { title: string; onClose: () => void; children: ReactNode; sheet?: boolean; hideTitle?: boolean; wide?: boolean; seeThrough?: boolean; guard?: boolean; busy?: boolean; icon?: ReactNode; tone?: 'danger' | 'warn'; sub?: ReactNode; className?: string; pinFocus?: string; dialogProps?: React.HTMLAttributes<HTMLDivElement> }) {
   const dismiss = () => !props.guard && !props.busy && props.onClose()
-  const ref = useFocusTrap<HTMLDivElement>(dismiss)
+  const ref = useFocusTrap<HTMLDivElement>(dismiss, props.pinFocus)
   const backDown = useRef(false)
   useEffect(() => {
     if (++openDialogs === 1) document.documentElement.classList.add('modal-open')

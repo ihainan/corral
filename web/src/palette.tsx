@@ -747,7 +747,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
   ]
 
   return (
-    <Dialog title={t('palette.title')} onClose={onClose} sheet={false} hideTitle className="palette">
+    <Dialog title={t('palette.title')} onClose={onClose} sheet={false} hideTitle pinFocus='[role="combobox"]' className="palette">
       <div className="palette-search">
         <Search size={16} className="palette-search-ic" aria-hidden="true" />
         {/* (Focused by the dialog's trap, which first notes where the focus was, to give it back.) */}
@@ -783,7 +783,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
         {showShortcuts ? (
           <kbd className="palette-esc">Esc</kbd>
         ) : (
-          <button type="button" className="palette-close-btn" onClick={onClose} aria-label={t('common.close')}>
+          <button type="button" className="palette-close-btn" tabIndex={-1} onClick={onClose} aria-label={t('common.close')}>
             {t('common.close')}
           </button>
         )}

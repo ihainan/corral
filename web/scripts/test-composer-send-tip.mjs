@@ -187,11 +187,23 @@ assert.equal(SEND_TIP_AUTO_DISMISS_MS, 2000)
   assert.equal(touchPressConsumeClick(st).allow, true)
 }
 
-// pointercancel -> swallows any trailing click
+// pointercancel before long-press -> swallows trailing click, no tip auto-dismiss needed
 {
   let st = touchPressDown(100, 100)
-  st = touchPressCancel(st)
-  assert.equal(touchPressConsumeClick(st).allow, false)
+  const cancelled = touchPressCancel(st)
+  assert.equal(cancelled.startAutoDismiss, false)
+  assert.equal(touchPressConsumeClick(cancelled.state).allow, false)
+}
+
+// pointercancel AFTER long-press opened the tip (e.g. user scrolls page while holding)
+// -> must start 2s auto-dismiss timer AND swallow any trailing click
+{
+  let st = touchPressDown(100, 100)
+  const fired = touchPressLongFire(st)
+  assert.equal(fired.opened, true)
+  const cancelled = touchPressCancel(fired.state)
+  assert.equal(cancelled.startAutoDismiss, true)
+  assert.equal(touchPressConsumeClick(cancelled.state).allow, false)
 }
 
 // 6c. Tooltip vertical placement clears .composer-box top edge on touch so draft text is never covered
@@ -220,6 +232,8 @@ assert.match(btnSrc, /aria-describedby/)
 assert.match(btnSrc, /SEND_TIP_AUTO_DISMISS_MS/)
 assert.match(btnSrc, /computeComposerTipBottomPx/)
 assert.match(btnSrc, /touchPressMove/)
+assert.match(btnSrc, /onPointerCancel[\s\S]*touchPressCancel[\s\S]*scheduleAutoDismiss/)
+assert.match(btnSrc, /clearLongTimer\(\)[\s\S]*clearDismissTimer\(\)[\s\S]*clearSuppressTimer\(\)/)
 
 const termCss = readFileSync(fileURLToPath(new URL('../src/styles/terminal.css', import.meta.url)), 'utf8')
 assert.match(termCss, /\.composer-send\.is-alt\.is-labeled/)

@@ -213,13 +213,16 @@ assert.match(paletteSrc, /me\?\.role === 'admin'/)
 assert.match(paletteSrc, /showShortcuts/)
 assert.match(paletteSrc, /palette-modes/)
 assert.match(paletteSrc, /palette-more/)
-// Tab must not move focus out of palette search input
+// Tab / Shift+Tab must not move focus out of palette search input (even on touch with Close button + hardware keyboard)
+assert.match(paletteSrc, /pinFocus='\[role="combobox"\]'/)
+assert.match(paletteSrc, /className="palette-close-btn"\s+tabIndex=\{-1\}/)
 assert.match(paletteSrc, /e\.key === 'Tab'[\s\S]*e\.preventDefault\(\)/)
 // "N more" is rendered as an aria-selected listbox option
 assert.match(paletteSrc, /it\.kind === 'more'[\s\S]*role="option"[\s\S]*className="palette-more"/)
 
 const uiSrc = readFileSync(fileURLToPath(new URL('../src/components/ui.tsx', import.meta.url)), 'utf8')
 assert.match(uiSrc, /button:not\(\[disabled\]\):not\(\[tabindex="-1"\]\)/)
+assert.match(uiSrc, /pinRef\.current[\s\S]*e\.preventDefault\(\)[\s\S]*pinned\.focus\(\)/)
 
 const newAgentSrc = readFileSync(fileURLToPath(new URL('../src/terminal/newAgent.tsx', import.meta.url)), 'utf8')
 assert.match(newAgentSrc, /resolveInitialAgentSession/)

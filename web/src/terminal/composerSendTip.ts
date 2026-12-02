@@ -199,13 +199,19 @@ export function touchPressLongFire(state: TouchPressState): { state: TouchPressS
   }
 }
 
-export function touchPressCancel(state: TouchPressState): TouchPressState {
-  if (!state.active) return state
+export function touchPressCancel(state: TouchPressState): {
+  state: TouchPressState
+  startAutoDismiss: boolean
+} {
+  if (!state.active) return { state, startAutoDismiss: false }
   return {
-    ...state,
-    active: false,
-    cancelled: true,
-    suppressClick: true,
+    state: {
+      ...state,
+      active: false,
+      cancelled: true,
+      suppressClick: true,
+    },
+    startAutoDismiss: state.longPressed,
   }
 }
 
