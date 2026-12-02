@@ -3744,15 +3744,136 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-draft-card-stat { margin: 0; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-2); }
 .convo-draft-card-stat.is-bad { color: var(--term-warn-text); }
 @media (pointer: coarse) { .convo-draft-card-act { min-height: 40px; padding: 8px 14px; } }
-.convo-panelwin-keys { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px; }
-.convo-panelwin-key { flex: 1 0 calc(25% - 6px); min-height: 44px; border: 1px solid var(--term-line); border-radius: var(--r); background: var(--term-key, var(--term-chrome)); color: var(--term-fg); font-size: 14px; cursor: pointer; }
-.convo-panelwin-key:active { background: var(--term-hover); }
+/* Single-row touch key bar flush with the terminal bottom, themed to the terminal surface. */
+.convo-panelwin-keys {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 12px;
+  background: var(--term-chrome);
+  border-top: 1px solid var(--term-line);
+  user-select: none;
+  -webkit-user-select: none;
+}
+.convo-panelwin.is-main .convo-panelwin-keys {
+  padding: 2px max(12px, env(safe-area-inset-right, 0px)) calc(2px + env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
+}
+.term-root.wb-on .convo-panelwin.is-main .convo-panelwin-keys,
+html.kb-open .convo-panelwin.is-main .convo-panelwin-keys {
+  padding-bottom: 2px;
+}
+.convo-panelwin-keyrow {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  max-width: 760px;
+  min-width: 0;
+  margin: 0 auto;
+  padding: 1px 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  touch-action: pan-x;
+}
+.convo-panelwin-keyrow::-webkit-scrollbar { display: none; }
+.convo-panelwin-keygrp {
+  flex: none;
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+}
+.convo-panelwin-keygrp.is-arrows { gap: 3px; }
+.convo-panelwin-key {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 40px;
+  min-height: 40px;
+  min-width: 44px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: var(--term-key, var(--term-chrome));
+  color: var(--term-fg);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 1px 0 rgba(0, 0, 0, 0.35);
+  transition: background-color 0.08s var(--ease), transform 0.06s var(--ease), box-shadow 0.06s var(--ease);
+}
+.convo-panelwin-key svg { display: block; flex: none; }
+.convo-panelwin-keygrp.is-arrows .convo-panelwin-key { min-width: 40px; padding: 0 8px; }
+.convo-panelwin-key[data-key='space'] { min-width: 76px; padding: 0 14px; }
+.convo-panelwin-key[data-key='enter'] { min-width: 58px; padding: 0 12px; }
+.convo-panelwin-key:active {
+  background: var(--term-key-active, var(--term-hover));
+  transform: translateY(1px);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+.convo-panelwin-key:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: -2px; }
+.convo-panelwin-keys.light .convo-panelwin-key {
+  box-shadow: 0 0 0 1px var(--term-line), 0 1px 0 rgba(0, 0, 0, 0.06);
+}
+.convo-panelwin-keys.light .convo-panelwin-key:active {
+  box-shadow: 0 0 0 1px var(--term-line), inset 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+@media (min-width: 900px) {
+  .convo-panelwin-key { min-width: 52px; padding: 0 12px; }
+  .convo-panelwin-keygrp.is-arrows .convo-panelwin-key { min-width: 44px; padding: 0 10px; }
+  .convo-panelwin-key[data-key='space'] { min-width: 96px; padding: 0 16px; }
+  .convo-panelwin-key[data-key='enter'] { min-width: 68px; padding: 0 14px; }
+}
+@media (max-width: 520px) {
+  .convo-panelwin-keys { padding: 2px 6px; }
+  .convo-panelwin.is-main .convo-panelwin-keys {
+    padding: 2px max(6px, env(safe-area-inset-right, 0px)) calc(2px + env(safe-area-inset-bottom, 0px)) max(6px, env(safe-area-inset-left, 0px));
+  }
+  .term-root.wb-on .convo-panelwin.is-main .convo-panelwin-keys,
+  html.kb-open .convo-panelwin.is-main .convo-panelwin-keys {
+    padding-bottom: 2px;
+  }
+  .convo-panelwin-keyrow { gap: 8px; }
+  .convo-panelwin-keygrp { gap: 3px; }
+  .convo-panelwin-keygrp.is-arrows { gap: 2px; }
+  .convo-panelwin-key { min-width: 38px; padding: 0 6px; font-size: 12px; }
+  .convo-panelwin-key svg { width: 15px; height: 15px; }
+  .convo-panelwin-keygrp.is-arrows .convo-panelwin-key { min-width: 36px; padding: 0 6px; }
+  .convo-panelwin-key[data-key='space'] { min-width: 60px; padding: 0 8px; }
+  .convo-panelwin-key[data-key='enter'] { min-width: 50px; padding: 0 8px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .convo-panelwin-key { transition: none; }
+  .convo-panelwin-key:active { transform: none; }
+}
+@media (forced-colors: active) {
+  .convo-panelwin-key { border: 1px solid ButtonBorder; }
+}
 /* (A desk's: one row of small keys, what became of the last one beside them.) */
-.convo-panelwin-keys.is-compact { flex-wrap: wrap; align-items: center; gap: 4px; padding: 6px 8px; border-top: 1px solid var(--term-line); }
-.convo-panelwin-keys.is-compact .convo-panelwin-key { flex: none; min-width: 32px; min-height: 26px; padding: 0 8px; font-size: 12px; }
-.convo-panelwin-keys.is-compact .convo-panelwin-key:hover { background: var(--term-hover); }
+.convo-panelwin-keys.is-compact { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 10px; }
+.convo-panelwin-keys.is-compact .convo-panelwin-keyrow { width: auto; max-width: none; margin: 0; padding: 0; justify-content: flex-start; gap: 10px; overflow: visible; }
+.convo-panelwin-keys.is-compact .convo-panelwin-keygrp { gap: 4px; }
+.convo-panelwin-keys.is-compact .convo-panelwin-keygrp.is-arrows { gap: 2px; }
+.convo-panelwin-keys.is-compact .convo-panelwin-key { height: 26px; min-height: 26px; min-width: 30px; padding: 0 8px; font-size: 12px; }
+.convo-panelwin-keys.is-compact .convo-panelwin-key svg { width: 14px; height: 14px; }
+.convo-panelwin-keys.is-compact .convo-panelwin-key[data-key='space'] { min-width: 52px; padding: 0 10px; }
+.convo-panelwin-keys.is-compact .convo-panelwin-key[data-key='enter'] { min-width: 44px; padding: 0 8px; }
+.convo-panelwin-keys.is-compact .convo-panelwin-key:hover { background: var(--term-key-active, var(--term-hover)); }
 .convo-panelwin-keys.is-compact .convo-panelwin-stat { margin-left: 4px; }
-.convo-panelwin-keys:not(.is-compact) .convo-panelwin-stat { flex-basis: 100%; }
+.convo-panelwin-keys:not(.is-compact) .convo-panelwin-stat { flex-basis: auto; }
 .convo-panelwin-keys:not(.is-compact) .convo-panelwin-stat:empty { display: none; }
 /* (Its room taken back by the card: as tall as the screen allows, not cut to a scroll of its own.) */
 .convo-dock:has(.composer.is-asked) > .convo-dock-ask { max-height: min(64vh, 600px); }
