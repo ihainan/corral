@@ -8,6 +8,7 @@ import { api } from '../api'
 import { setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/Settings'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
+import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { allChildrenByParent, asHeld, buildAgentGroups, childProgressOf, dayStart, FOLDED, foldAt, hasBgCli, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, showMobileChildProgress, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
 import { agentStatusMark, buildWorkItems, conversationRunningItems, filterHostCmds, isHostTitleCut, resolveBgCmdPanel, stampAgeMs, type BgCmdExitInfo, type RedirectFile } from './sideState'
 import { copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
@@ -43,7 +44,7 @@ import { exportMarkdown } from './convoExport'
 import { AgentIcon, ModelGlyph } from './agentIcons'
 import { matchQuery } from './agents'
 import { callOut, keptEntries } from './conversation'
-import { convoNoneCopy } from './convoLocateState'
+import { convoNoneCopy, shouldHideConvoNoneForAsk } from './convoLocateState'
 import { collectWaitingAlertTargets, selectWaitingConfirmedChildren } from './waitingSubagents'
 import { WaitingSubagentsBar } from './WaitingSubagentsBar'
 import { ShowTerminal } from './showTerminal'
@@ -140,6 +141,7 @@ export interface ConvoAgent {
   tasks?: RowTask[] // (what it set going in the background, as the gateway found on the host: its side-list row's)
   other?: string // the program in the pane, when it is not Claude Code
   program?: string // the program in the pane, for its icon
+  interrupted?: boolean // latest ended turn was interrupted by the user
 }
 
 // A message sent from the composer while the conversation shows: "waiting"
@@ -172,6 +174,11 @@ const SIDE_MIN = 900 // (px) the view's width from which the list goes beside th
 // browser; never past half the view.
 const SIDE_W_KEY = 'corral.convoSideWidth'
 const SIDE_CHANGE_EVENT = 'corral:convo-side'
+export function toggleConvoSidebar() {
+  const folded = local.get(SIDE_KEY) === '0'
+  local.set(SIDE_KEY, folded ? '1' : '0')
+  window.dispatchEvent(new Event(SIDE_CHANGE_EVENT))
+}
 // (The agents left in their terminal view, this device: the last so many. UI 14.)
 const TERM_VIEWS_KEY = 'corral.termViews'
 const TERM_VIEWS_MAX = 100
@@ -341,6 +348,9 @@ export function ConversationView({
   retrying,
   reviewing,
   onHostHistory,
+  starting,
+  sendError,
+  onClearSendError,
 }: {
   convo: Convo
   agent: ConvoAgent | null
@@ -369,6 +379,8 @@ export function ConversationView({
   dockSink?: { set: (s: DockSink | null) => void; insert: (path: string) => void } // (the page's file acts given to the dock's Files tab, while there is one; a path put in the composer from it)
   onCopied: () => void
   composer?: ReactNode // (the terminal's composer, while it is open)
+  sendError?: string // persistent send refusal shown above the composer until dismissed or retried
+  onClearSendError?: () => void
   onSendNow?: () => void // (messages wait to be taken in: Claude Code's "send now")
   sendNow?: string // what became of the last "send now", to say
   sendNowKey?: string // active keyboard shortcut for "send now" (omitted on touch devices)
@@ -391,6 +403,7 @@ export function ConversationView({
   retrying?: { n: number; of: number; why?: string } | null // (a Codex's screen says its request failed and is tried again: its log silent meanwhile)
   reviewing?: string // (a Codex's approvals reviewer looks at this command now: its screen's word)
   onHostHistory?: () => void // (what was sent anywhere on the host: in the header's menu — the composer's history button is a touch screen's only)
+  starting?: boolean // (just launched from NewAgentDialog, waiting for herdr / conversation bind)
 }) {
   const kActive = keysActive ?? active
   const working = agent?.status === 'working'
@@ -1759,6 +1772,40 @@ export function ConversationView({
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [kActive])
+  const paletteDockRef = useRef<(tab: 'files' | 'changes') => void>(() => {})
+  paletteDockRef.current = (tab) => {
+    if (tab === 'files') {
+      if (dockHere) {
+        setChanges(null)
+        setSubs(null)
+        setBgCmd(null)
+        setDockTab('files')
+        setDockOpen(true)
+      } else {
+        files?.open?.('.')
+      }
+      return
+    }
+    if (!dockable) {
+      setGitChanges({ against: 'work' })
+      return
+    }
+    setChanges(null)
+    setSubs(null)
+    setBgCmd(null)
+    setDockStart({ against: 'work', n: ++dockTaps })
+    setDockTab('changes')
+    setDockOpen(true)
+  }
+  useEffect(() => {
+    if (!active || !kActive) return
+    const onAct = (e: Event) => {
+      const detail = (e as CustomEvent<PaletteAction>).detail
+      if (detail?.type === 'open-dock') paletteDockRef.current(detail.tab)
+    }
+    window.addEventListener(PALETTE_ACTION_EVENT, onAct)
+    return () => window.removeEventListener(PALETTE_ACTION_EVENT, onAct)
+  }, [active, kActive])
 
   // What was sent, not in the log yet (also before a new conversation's log is written).
   const pendingList = pending.map((p) => {
@@ -1777,21 +1824,43 @@ export function ConversationView({
     )
   })
   let body: ReactNode
-  if (convo.status === 'loading') body = <p className="convo-state">{t('convo.loading')}</p>
-  else if (convo.status === 'error') body = <p className="convo-state">{t('convo.error')}</p>
-  else if (convo.status === 'none') {
-    const noneCopy = convoNoneCopy(convo.reason, agent, convo.bind?.agent)
+  if (starting && (convo.status === 'loading' || (convo.status === 'none' && !convo.bind)))
     body = (
       <div className="convo-state">
-        <p role={convo.reason === 'locating' ? 'status' : undefined}>
-          {t(noneCopy.key, noneCopy.params)}
-        </p>
+        <p role="status">{t('convo.startingAgent')}</p>
         <button type="button" className="btn btn-ghost" onClick={onShowTerminal}>{t('convo.showTerminal')}</button>
-        {convo.reason === 'no_log' && pending.length > 0 && <div className="convo-state-pending">{pendingList}</div>}
+        {pending.length > 0 && <div className="convo-state-pending">{pendingList}</div>}
       </div>
     )
-  }
-  else
+  else if (convo.status === 'loading') body = <p className="convo-state">{t('convo.loading')}</p>
+  else if (convo.status === 'error') body = <p className="convo-state">{t('convo.error')}</p>
+  else if (convo.status === 'none') {
+    if (shouldHideConvoNoneForAsk(convo.reason, !!ask, pending.length)) {
+      body = null
+    } else {
+      const noneCopy = convoNoneCopy(convo.reason, agent, convo.bind?.agent)
+      body = (
+        <div className="convo-state">
+          <p role={convo.reason === 'locating' ? 'status' : undefined}>
+            {t(noneCopy.key, noneCopy.params)}
+          </p>
+          <button type="button" className="btn btn-ghost" onClick={onShowTerminal}>{t('convo.showTerminal')}</button>
+          {convo.reason === 'no_log' && pending.length > 0 && <div className="convo-state-pending">{pendingList}</div>}
+        </div>
+      )
+    }
+  } else if (list.length === 0 && !convo.older) {
+    // An agent whose session record exists before the first message (e.g. Devin)
+    // reports status === 'ready' with zero entries: show the same new-conversation
+    // prompt and terminal shortcut instead of a blank screen.
+    body = (
+      <div className="convo-state">
+        <p>{t('convo.noLog')}</p>
+        <button type="button" className="btn btn-ghost" onClick={onShowTerminal}>{t('convo.showTerminal')}</button>
+        {pending.length > 0 && <div className="convo-state-pending">{pendingList}</div>}
+      </div>
+    )
+  } else
     body = (
       <>
         {convo.older ? (
@@ -1868,7 +1937,7 @@ export function ConversationView({
       </>
     )
 
-  let status = agent ? t(`convo.status.${agent.status}` as I18nKey) : ''
+  let status = agent ? t(agent.interrupted && agent.status !== 'working' && agent.status !== 'blocked' ? 'convo.status.interrupted' : (`convo.status.${agent.status}` as I18nKey)) : ''
   let workedFor = ''
   // (Not while compacting idle: the time since the person's last word is not how long that takes.)
   if (working && lastUser && now >= lastUser && !compactIdle) workedFor = duration(now - lastUser)
@@ -2661,6 +2730,32 @@ export function ConversationView({
             openSub={openSub}
             subsOk={subsOk}
           />
+        )}
+        {sendError && (
+          <div className="convo-model-err-banner convo-send-err-banner" role="alert">
+            <span>
+              <TriangleAlert size={14} aria-hidden="true" />
+              {sendError}
+            </span>
+            {onClearSendError && (
+              <button type="button" className="link-btn" onClick={onClearSendError}>
+                {t('common.close')}
+              </button>
+            )}
+          </div>
+        )}
+        {model?.switchError && (
+          <div className="convo-model-err-banner" role="alert">
+            <span>
+              <TriangleAlert size={14} aria-hidden="true" />
+              {model.switchError}
+            </span>
+            {model.onClearSwitchError && (
+              <button type="button" className="link-btn" onClick={model.onClearSwitchError}>
+                {t('common.close')}
+              </button>
+            )}
+          </div>
         )}
         <ComposerSlotOf.Provider value={inWb ? setModelSlot : null}>{composer}</ComposerSlotOf.Provider>
         {!inWb && runsAt(false)}
@@ -3504,19 +3599,29 @@ function QueuedNote({ q }: { q: ConvoQueued }) {
 // A model's id as people call it: claude-opus-5-5 is Opus 5.5;
 // agy's ids carry their effort suffix (gemini-4-neon-high -> Gemini 4 Neon).
 export function modelName(id: string): string {
-  const base = id.replace(/-(?:lightning|priority|fast|1m)$/i, '').replace(/-(?:none|minimal|low|medium|high|xhigh|max)$/i, '')
+  const cleaned = id
+    .replace(/\s+with\s+(?:minimal|low|medium|high|xhigh|max|ultra)\s+effort(?:\s*\(default\))?\s*$/i, '')
+    .replace(/\s*\(default\)\s*$/i, '')
+    .trim()
+  const base = cleaned.replace(/-(?:lightning|priority|fast|1m)$/i, '').replace(/-(?:none|minimal|low|medium|high|xhigh|max)$/i, '')
   const m = /^claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?(?:\[.*\])?$/.exec(base)
   if (m) return m[1][0].toUpperCase() + m[1].slice(1) + ' ' + m[2] + (m[3] ? '.' + m[3] : '')
-  if (id === 'gemini-pro-orchestrator-neon') return 'Orchestrator (Neon)'
-  if (id === 'gemini-pro-orchestrator-g1-pro') return 'Orchestrator (Argon)'
+  if (cleaned === 'gemini-pro-orchestrator-neon') return 'Orchestrator (Neon)'
+  if (cleaned === 'gemini-pro-orchestrator-g1-pro') return 'Orchestrator (Argon)'
   if (/^gpt-oss-(\d+b)$/i.test(base)) return 'GPT-OSS ' + base.slice(8).toUpperCase()
+  const gpt = /^gpt-(\d+(?:\.\d+)?)(?:-([a-z0-9-]+))?$/i.exec(base)
+  if (gpt && cleaned === cleaned.toLowerCase()) {
+    const cap = (tok: string) => (/^[a-z]/.test(tok) ? tok[0].toUpperCase() + tok.slice(1) : tok)
+    const rest = gpt[2] ? '-' + gpt[2].split('-').map(cap).join('-') : ''
+    return 'GPT-' + gpt[1] + rest
+  }
   const gm = /^gemini-(\d+(?:[.-]\d+)?)-([a-z]+)$/i.exec(base)
   if (gm) return 'Gemini ' + gm[1].replace('-', '.') + ' ' + gm[2][0].toUpperCase() + gm[2].slice(1)
   if (/^adaptive$/i.test(base)) return 'Adaptive'
-  if (/^fusion(?:-|$)/i.test(id)) return 'Fusion'
+  if (/^fusion(?:-|$)/i.test(cleaned)) return 'Fusion'
   const sm = /^swe-(\d+(?:-\d+)?)(?:-([a-z]+))?$/i.exec(base)
   if (sm) return 'SWE-' + sm[1].replace('-', '.') + (sm[2] ? ' ' + sm[2][0].toUpperCase() + sm[2].slice(1) : '')
-  return id
+  return cleaned
 }
 
 // Compact chip label: strips provider prefixes like "opencode-go/" or "magpie/devin/"
@@ -3597,7 +3702,7 @@ export const CODEX_EFFORTS = Object.keys(EFFORT_WORDS)
 // that never arrives leaves the menu saying it is still reading, for as
 // long as it is left open.
 // (byLog: the list is one the gateway kept, with no word of which it is on — marked by the log's model, see rowByLog.)
-export type ModelSwitch = { list: ModelOpt[] | null; now?: string; fresh: boolean; busy: boolean; can: boolean; unread?: boolean; error?: string; byLog?: boolean; lockedNote?: string; onOpen: () => void; onRetry?: () => void; onPick: (label: string, effort?: string) => void; efforts?: string[]; of?: string }
+export type ModelSwitch = { list: ModelOpt[] | null; now?: string; displayName?: string; fresh: boolean; busy: boolean; can: boolean; unread?: boolean; error?: string; switchError?: string; onClearSwitchError?: () => void; byLog?: boolean; lockedNote?: string; onOpen: () => void; onRetry?: () => void; onPick: (label: string, effort?: string) => void; efforts?: string[]; of?: string }
 
 // How hard the agent is asked to think (Claude Code's /effort), for the
 // session only. The levels are its slider's, in its order.
@@ -3962,39 +4067,60 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
   // agent must not already choose the two together (a Codex's picker
   // does: its efforts hang under each model instead).
   const merged = !!model?.can && !!effort?.can && !model?.efforts
-  const shownModel = model?.now || meta.model
-  const shownModelSource = model?.now ? undefined : meta.model_source
+  const explicitModel = model?.now || meta.model
+  const pickerCurrent = !explicitModel && model?.fresh ? model.list?.find((x) => x.current)?.label : undefined
+  const shownModel = explicitModel || pickerCurrent
+  const shownModelSource = model?.now || pickerCurrent ? undefined : meta.model_source
   const shownEffort = effort?.now !== undefined ? effort.now : meta.effort
   // (The one it is on, as the rows tick it; and how hard it thinks now.)
   // When no confirmed model is known yet (unknown or speculative config default
   // before the first message), never mark a picker row as current so picking
-  // any model enables Apply.
+  // any model enables Apply. When explicitModel is known (from a switch or
+  // live conversation meta), match against it rather than a possibly stale
+  // o.current cached up to 60s earlier.
+  const matchesModelRow = (o: ModelOpt, target: string) =>
+    o.label === rowByLog(model!.list!, target) ||
+    o.label.toLowerCase() === target.toLowerCase() ||
+    modelName(target).toLowerCase() === o.label.toLowerCase() ||
+    (!!o.slug && target.toLowerCase() === o.slug.toLowerCase())
   const nowOf = (o: ModelOpt) =>
     !canMarkModelAsCurrent(shownModel, shownModelSource)
       ? false
       : model!.byLog
         ? o.label === rowByLog(model!.list!, shownModel!)
-        : model!.fresh && model!.list!.some((x) => x.current)
-          ? !!o.current
-          : modelName(shownModel!).toLowerCase() === o.label.toLowerCase() || (!!o.slug && shownModel!.toLowerCase() === o.slug.toLowerCase())
+        : explicitModel
+          ? matchesModelRow(o, explicitModel)
+          : model!.fresh && model!.list!.some((x) => x.current)
+            ? !!o.current
+            : matchesModelRow(o, shownModel!)
   const nowRow = model?.list ? model.list.find(nowOf) : undefined
   const nowEffort = merged ? shownEffort : meta.effort?.toLowerCase()
   const toModel = stage.model ?? nowRow?.label
   const toRow = model?.list?.find((o) => o.label === toModel)
-  const hasPerModelEfforts = !!model?.list?.some((o) => o.efforts?.length)
+  const hasPerModelEfforts = !!mode?.opencode || !!model?.list?.some((o) => o.efforts?.length)
   const mergedEfforts: readonly string[] = hasPerModelEfforts ? (toRow?.efforts ?? []) : EFFORTS
-  const rawToEffort = stage.effort ?? (merged ? nowEffort : undefined)
+  const modelMoved = !!toModel && toModel !== nowRow?.label
+  // When switching to another model without explicitly changing effort, do NOT
+  // invent or default an effort (e.g. "max"); models with no variants hide the
+  // effort selector completely and send no effort at all.
+  const rawToEffort = stage.effort ?? (merged && !modelMoved ? nowEffort : undefined)
   const toEffort =
     merged && hasPerModelEfforts
       ? mergedEfforts.length === 0
         ? undefined
         : rawToEffort && mergedEfforts.includes(rawToEffort)
           ? rawToEffort
-          : mergedEfforts[mergedEfforts.length - 1]
+          : undefined
       : rawToEffort
-  const modelMoved = !!toModel && toModel !== nowRow?.label
-  const effortMoved = !!toEffort && (model?.efforts ? !!stage.effort && (effortWord(stage.effort) !== nowEffort || modelMoved) : hasPerModelEfforts ? toEffort !== nowEffort : !!stage.effort && stage.effort !== nowEffort)
+  const effortMoved =
+    !!toEffort &&
+    (model?.efforts
+      ? !!stage.effort && (effortWord(stage.effort) !== nowEffort || modelMoved)
+      : !!stage.effort && stage.effort !== nowEffort)
   const toShortModel = (() => {
+    if (mode?.opencode && toRow?.desc && toRow.desc !== toRow.label.split('/')[0]) {
+      return toRow.desc
+    }
     const raw = toRow ? named(toRow)[0] : toModel
     if (!raw) return ''
     const slash = raw.lastIndexOf('/')
@@ -4015,9 +4141,10 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
     setOpen(false)
     modelBtn.current?.focus()
     setGoing(toSaid)
+    const explicitEffort = stage.effort && (!hasPerModelEfforts || mergedEfforts.includes(stage.effort)) ? stage.effort : undefined
     if (model.efforts) model.onPick(toModel!, stage.effort)
     else if ((mode?.agy || mode?.opencode || mode?.devin) && !modelMoved && effortMoved && toEffort) effort?.onPick(toEffort)
-    else if ((mode?.agy || mode?.opencode || mode?.devin) && toModel) model.onPick(toModel, toEffort)
+    else if ((mode?.agy || mode?.opencode || mode?.devin) && toModel) model.onPick(toModel, explicitEffort)
     else if (effortMoved && toModel) model.onPick(toModel, stage.effort)
     else if (effortMoved) effort?.onPick(stage.effort!)
     else model.onPick(toModel!)
@@ -4102,10 +4229,27 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
   const chipView = modelChipView({
     metaModel: meta.model,
     modelNow: model?.now,
+    pickerCurrent,
     hasModelSwitch: !!(model && !model.lockedNote),
     hasLockedNote: !!model?.lockedNote,
   })
   const chipModelLabel = (raw: string) => {
+    if (model?.now && model.displayName) {
+      return model.displayName
+    }
+    if (nowRow) {
+      if (mode?.opencode && nowRow.desc && nowRow.desc !== nowRow.label.split('/')[0]) {
+        return nowRow.desc
+      }
+      const [disp] = named(nowRow)
+      if (disp) {
+        const slash = disp.lastIndexOf('/')
+        return slash > 0 && slash < disp.length - 1 ? modelName(disp.slice(slash + 1)) : disp
+      }
+    }
+    if (!model?.now && meta.model_name) {
+      return meta.model_name
+    }
     const cleaned = modelShowsEffort && shownEffort ? raw.replace(new RegExp(`-${shownEffort}$`, 'i'), '') : raw
     return shortModelName(cleaned)
   }
@@ -4287,7 +4431,7 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
               const level = chosen && rowEffort && (merged || model.efforts) ? (model.efforts ? t(EFFORT_WORDS[rowEffort] ?? 'convo.effort') : effortName(rowEffort)) : ''
               // (Chosen, not taken: the button under the list takes it — the focus goes there.)
               const pick = (effort?: string) => {
-                setStage((st) => ({ model: o.label, effort: effort ?? (model.efforts ? undefined : st.effort) }))
+                setStage((st) => ({ model: o.label, effort: effort ?? (model.efforts || hasPerModelEfforts ? undefined : st.effort) }))
                 requestAnimationFrame(() => applyBtn.current?.focus())
               }
               return (
@@ -5526,7 +5670,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
   // is pinned, as it is now; liveStatus stays real-time so approvals always surface.)
   const at = (r: ConvoListRow): ConvoListRow => {
     const p = placed?.get(r.key)
-    return p ? { ...p, liveStatus: r.liveStatus ?? r.status, pinned: r.pinned, failed: r.failed, inSplit: r.inSplit, parentKey: r.parentKey, lineageSource: r.lineageSource, createdAt: r.createdAt } : asHeld(r)
+    return p ? { ...p, liveStatus: r.liveStatus ?? r.status, pinned: r.pinned, failed: r.failed, interrupted: r.interrupted, inSplit: r.inSplit, parentKey: r.parentKey, lineageSource: r.lineageSource, createdAt: r.createdAt } : asHeld(r)
   }
   // (Placed: in their order then, ties too; new ones after.)
   const first = placed ? [...placed.keys()] : []
@@ -5775,8 +5919,11 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
           const isNestedVisual = !!g.tree || isChild
           const { cliAgents, bgCmds, bgTasks: otherTasks } = splitRowTasks(r.tasks)
           const hasBgWork = !!r.cmds || cliAgents.length > 0 || bgCmds.some((c) => c.live !== false)
-          // (At rest, nothing to say of it but when.)
-          const said = r.status === 'blocked' || r.status === 'working' || r.status === 'done'
+          // (Its state by one mark — shared with the top agent tabs via agentStatusMark.)
+          const failed = r.status === 'done' && !r.bg ? r.failed : undefined
+          const interrupted = !r.lost && !failed && !r.bg && !hasBgWork && r.status !== 'blocked' && r.status !== 'working' && !!r.interrupted
+          // (At rest, nothing to say of it but when; interrupted turns explicitly say "已中断".)
+          const said = r.status === 'blocked' || r.status === 'working' || r.status === 'done' || interrupted
           const since = stamp(r, now)
           // (Its turn over, work of its left going — subagents, commands —: said in
           // words by its time, as its hollow dot alone did not say it; what goes on,
@@ -5792,8 +5939,6 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
           // (A child's model first: what tells a parent's helpers apart — workbench 11-23.)
           const childSub = isChild ? [r.model ? shortModelName(r.model) : '', r.where, parentRef ? '↳ ' + parentRef : ''].filter(Boolean).join(' · ') : ''
           const isSingleChild = isChild && !childSub
-          // (Its state by one mark — shared with the top agent tabs via agentStatusMark.)
-          const failed = r.status === 'done' && !r.bg ? r.failed : undefined
           const mark = agentStatusMark(r)
           // (One line a row, with a mouse: its state the dot on its icon's corner, and
           // "Background" said in its hover card, not in the line — workbench 11-23, plan 2.)
@@ -5953,7 +6098,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                 {/* (Its status by its dot only, and its group: in words for a screen
                     reader, and shown where the system's colours take the dot's away.) */}
                 {/* (Commands it left running: at work in the background, as its group says — review batch4.) */}
-                {(said || r.bg || hasBgWork) && <span className={'convo-list-status is-' + (hasBgWork && r.status !== 'blocked' && !failed ? 'working' : r.status)}>{t(failed ? 'convo.status.failed' : r.bg === 'running' ? 'convo.status.bg' : r.bg === 'stale' ? 'convo.status.bgStale' : hasBgWork && r.status !== 'blocked' ? 'convo.status.bg' : (`convo.status.${r.status}` as I18nKey))}</span>}
+                {(said || r.bg || hasBgWork) && <span className={'convo-list-status is-' + (hasBgWork && r.status !== 'blocked' && !failed ? 'working' : interrupted ? 'idle' : r.status)}>{t(failed ? 'convo.status.failed' : interrupted ? 'convo.status.interrupted' : r.bg === 'running' ? 'convo.status.bg' : r.bg === 'stale' ? 'convo.status.bgStale' : hasBgWork && r.status !== 'blocked' ? 'convo.status.bg' : (`convo.status.${r.status}` as I18nKey))}</span>}
                 {r.status === 'blocked' && r.now && <span className="convo-list-now is-blocked">{r.now}</span>}
                 {failed && <span className="convo-list-now is-failed">{failedWhy(failed)}</span>}
               </span>
@@ -6283,7 +6428,9 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                     ? 'convo.status.failed'
                     : tipMark === 'done'
                       ? 'convo.status.done'
-                      : null
+                      : !tipRow.lost && tipRow.interrupted
+                        ? 'convo.status.interrupted'
+                        : null
         const tipStatusTone = tipMark
         const tipParent = tipRow.parentKey ? rows.find((p) => p.key === tipRow.parentKey)?.title : ''
         const cmds = tipRow.cmds?.list ?? []
@@ -7256,7 +7403,7 @@ function EventNote({ ev, idle, sum }: { ev: ConvoEvent; idle?: boolean; sum?: Co
       <div className="convo-event is-limit is-model">
         <Cpu size={16} strokeWidth={1.75} className="convo-step-ic" aria-hidden="true" />
         <div className="convo-trouble-body">
-          <p className="convo-trouble-head">{t(ev.kept ? 'convo.model.kept' : ev.session ? 'convo.model.setSession' : ev.saved ? 'convo.model.setSaved' : 'convo.model.set', { m: what })}</p>
+          <p className="convo-trouble-head">{t(ev.kept ? 'convo.model.kept' : ev.session || ev.saved ? 'convo.model.setSession' : 'convo.model.set', { m: what })}</p>
         </div>
       </div>
     )

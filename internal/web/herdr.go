@@ -111,6 +111,9 @@ type herdrAgent struct {
 	// ("approve", "question", "plan", "confirm", "relogin", "waiting") matching
 	// the shared askTextData.json table; "" when not yet read.
 	WaitKind string `json:"wait_kind,omitempty"`
+	// Interrupted: true when the pane's latest ended turn was interrupted by
+	// the user so the sidebar and header show "已中断" instead of "已完成".
+	Interrupted bool `json:"interrupted,omitempty"`
 }
 
 // statusMark names a pane's status as herdr counts them: its terminal and
@@ -1268,6 +1271,63 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 			if isAgyAgent(tr.Pane.Agent) && (tr.To == herdr.StatusWorking || tr.To == herdr.StatusDone || tr.To == herdr.StatusIdle) {
 				agyTitles.nudge(tr.Pane.ID)
 			}
+			if isDevinAgent(tr.Pane.Agent) {
+				switch tr.To {
+				case herdr.StatusWorking, herdr.StatusGone:
+					waitKinds.clearOverrideBlocked(tr.Pane.ID)
+				case herdr.StatusDone, herdr.StatusIdle:
+					// Herdr may misclassify Devin 3000.16+ approval menus as done/idle,
+					// or report done after an interrupted stream or canceled approval.
+					// Probe the screen & DB turn state right away to flip approvals to
+					// blocked, interrupted turns to "已中断", and startup/no-user turns to idle.
+					if tr.From == herdr.StatusWorking || tr.From == herdr.StatusBlocked {
+						pane := tr.Pane
+						toStatus := tr.To
+						roundN := r.n
+						go func() {
+							parsed, _, ok := s.probeDevinScreen(ctx, sess, pane.ID)
+							if cur, okCur := rounds.current(pane.ID); !okCur || (roundN > 0 && cur.n != roundN) {
+								return
+							}
+							if ok && parsed.State == convo.DevinStateApproval {
+								waitKinds.setOverrideBlocked(pane.ID, waitKindApprove)
+								return
+							}
+							waitKinds.clearOverrideBlocked(pane.ID)
+							if toStatus == herdr.StatusDone {
+								outcome := s.devinTurnOutcomeForPane(sess, pane, roundN)
+								if cur, okCur := rounds.current(pane.ID); !okCur || roundN <= 0 || cur.n != roundN {
+									return
+								}
+								if outcome.interrupted {
+									s.mayMarkRoundInterrupted(sess.ID, pane.ID, roundN, outcome.interruptEv)
+								} else if ev := s.startupSuppressEvidence(ctx, sess, pane, roundN, outcome); ev.allowedFor(roundN) {
+									s.maySuppressDone(sess.ID, pane.ID, roundN, ev)
+								}
+							}
+						}()
+					}
+				}
+			} else if tr.To == herdr.StatusDone && (tr.From == herdr.StatusWorking || tr.From == herdr.StatusBlocked) &&
+				(s.paneWatched(sess.ID, tr.Pane.ID) || (s.notifier == nil && getSendAlertHook() == nil)) {
+				// For watched panes (or when push notifications are disabled),
+				// run the same screen/user-turn check so startup dialogs never
+				// flash "已完成" in the sidebar/header.
+				pane := tr.Pane
+				roundN := r.n
+				trCopy := tr
+				go func() {
+					outcome := s.turnOutcomeFor(sess, trCopy, roundN)
+					if cur, okCur := rounds.current(pane.ID); !okCur || roundN <= 0 || cur.n != roundN {
+						return
+					}
+					if outcome.interrupted {
+						s.mayMarkRoundInterrupted(sess.ID, pane.ID, roundN, outcome.interruptEv)
+					} else if ev := s.startupSuppressEvidence(ctx, sess, pane, roundN, outcome); ev.allowedFor(roundN) {
+						s.maySuppressDone(sess.ID, pane.ID, roundN, ev)
+					}
+				}()
+			}
 			s.onAgentTransition(sess, h, tr)
 		},
 	)
@@ -1276,6 +1336,65 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	w.ServerName = name
 	w.Log = s.log
 	go s.recheckSeen(ctx, sess, rounds, w.Latest) // (see recheck)
+	// Fast Devin 3000.16+ approval prober: herdr leaves Devin in StatusWorking
+	// (~15-20s) while Devin sits on a new approval menu. Probing working Devin
+	// panes every 2s over the local herdr Unix socket (~1ms, zero SSH execs)
+	// surfaces the approval card and push alert within seconds without relaxing
+	// any reply verification.
+	go func() {
+		tick := time.NewTicker(2 * time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
+			snap := w.Latest()
+			if snap == nil || sess.CurrentPersistence() != store.PersistHerdr {
+				continue
+			}
+			wsLabels := map[string]string{}
+			for _, ws := range snap.Workspaces {
+				wsLabels[ws.ID] = ws.Label
+			}
+			seenDevin := map[string]bool{}
+			for _, list := range [][]herdr.Pane{snap.Agents, snap.Panes} {
+				for _, p := range list {
+					if !isDevinAgent(p.Agent) || seenDevin[p.ID] {
+						continue
+					}
+					seenDevin[p.ID] = true
+					hadOverride := waitKinds.hasOverrideBlocked(p.ID)
+					if p.AgentStatus != herdr.StatusWorking && !hadOverride {
+						continue
+					}
+					parsed, _, ok := s.probeDevinScreen(ctx, sess, p.ID)
+					if !ok {
+						continue
+					}
+					if parsed.State == convo.DevinStateApproval && parsed.Approval != nil {
+						if !hadOverride {
+							waitKinds.setOverrideBlocked(p.ID, waitKindApprove)
+							bp := p
+							bp.AgentStatus = herdr.StatusBlocked
+							if title := convo.DevinApprovalSummary(parsed.Approval); title != "" {
+								bp.Title = title
+							}
+							s.onHerdrTransition(sess, h, herdr.Transition{
+								Pane:      bp,
+								Workspace: wsLabels[p.WorkspaceID],
+								From:      herdr.StatusWorking,
+								To:        herdr.StatusBlocked,
+							})
+						}
+					} else if hadOverride {
+						waitKinds.clearOverrideBlocked(p.ID)
+					}
+				}
+			}
+		}
+	}()
 	s.herdrSocks.setServer(sess.ID, server, sess.OwnerID, w.LatestAt, w.Again)
 	// An agent looked at: the last summary goes again, with it no longer
 	// "done"; or what one left running told.
@@ -2004,6 +2123,7 @@ func (s *Server) apiHerdrReply(w http.ResponseWriter, r *http.Request) {
 		Digest string   `json:"digest"`
 		Keys   []string `json:"keys"`
 		Text   string   `json:"text"`
+		Choice string   `json:"choice"`
 	}
 	if err := readJSON(r, &b); err != nil || !herdrPaneID.MatchString(pane) || len(b.Digest) != 64 {
 		writeError(w, http.StatusBadRequest, "bad_request", "pane, digest and an answer are required")
@@ -2025,12 +2145,16 @@ func (s *Server) apiHerdrReply(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		text = norm
-	case b.Text == "" && len(b.Keys) >= 1 && len(b.Keys) <= 4:
+	case b.Text == "" && len(b.Keys) >= 1:
 		for _, k := range b.Keys {
 			if !replyKeys[k] {
 				writeError(w, http.StatusBadRequest, "bad_request", "key not allowed: "+k)
 				return
 			}
+		}
+		if !validReplyKeys(b.Keys) {
+			writeError(w, http.StatusBadRequest, "bad_request", "too many keys")
+			return
 		}
 	default:
 		writeError(w, http.StatusBadRequest, "bad_request", "send either keys or text")
@@ -2040,7 +2164,7 @@ func (s *Server) apiHerdrReply(w http.ResponseWriter, r *http.Request) {
 	if sess == nil {
 		return
 	}
-	s.replyToPane(w, r, sess, socket, pane, b.Digest, b.Keys, text, nil)
+	s.replyToPane(w, r, sess, socket, pane, b.Digest, b.Keys, text, b.Choice, nil)
 }
 
 // answerSettle is how long a pane's turn is held after an answer that may
@@ -2054,7 +2178,7 @@ var herdrDialWaitFn = herdr.DialWait
 // replyToPane types an answer (keys, or text and Enter) into a herdr pane if
 // its screen is still the one named by digest (and, with still, while it
 // says so: checked right before typing), and writes the outcome.
-func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.Session, socket, pane, digest string, keys []string, text string, still func() bool) {
+func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.Session, socket, pane, digest string, keys []string, text, wantChoice string, still func() bool) {
 	// Bound to the login: signing out (or being signed out) cancels an
 	// answer still waiting or connecting, and it is checked once more right
 	// before typing.
@@ -2126,13 +2250,21 @@ func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.
 		writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
 		return
 	}
-	var devinWantLabel string
-	if devinPane && text == "" && len(keys) > 0 {
+	var menuWant string
+	var agentHint string
+	if hp, ok := s.herdrSocks.paneOf(sess.ID, pane); ok {
+		agentHint = hp.Agent
+	}
+	agentKind := agentHint
+	if devinPane {
+		agentKind = "devin"
+	}
+	if text == "" && len(keys) > 0 && (devinPane || keysHasEnter(keys)) {
 		var code, msg string
 		var ok bool
 		// Verify against the same full screen input whose digest was served to
 		// the page, so >64 KiB truncated screens do not fail digest re-checking.
-		devinWantLabel, code, msg, ok = devinReplyMatchesScreen([]byte(fullShown), digest, keys)
+		menuWant, code, msg, ok = replyMenuTargetForScreen(agentKind, []byte(fullShown), digest, keys, wantChoice)
 		if !ok {
 			writeErrorExtra(w, http.StatusConflict, code, msg, screen)
 			return
@@ -2140,55 +2272,79 @@ func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.
 	}
 	if text != "" {
 		err = typer.SendInput(ctx, pane, text, []string{"enter"})
-	} else if devinPane && devinWantLabel != "" && len(keys) > 0 && keys[len(keys)-1] == "enter" {
-		// Send arrow keys first (if any), pause briefly for repaint, dial the
-		// Enter connection FIRST (so any dial wait completes before the final
-		// check), then re-read the live screen and verify the highlighted
-		// option label matches devinWantLabel before immediately sending Enter.
-		// On dial failure or cursor mismatch, abort without sending Enter or Esc.
-		if len(keys) > 1 {
+	} else if keysHasEnter(keys) {
+		// All approval/choice-menu Enter replies go through the single unified
+		// convo.PressMenuEnterFor verifier (never allowing an empty target):
+		// send arrow keys first (if any), pause briefly for repaint, dial the
+		// Enter connection BEFORE the final check, re-read the live screen, and
+		// verify highlighted name + scope match menuWant before pressing Enter.
+		moved := len(keys) > 1
+		if moved {
 			err = typer.SendKeys(ctx, pane, keys[:len(keys)-1])
 			typer.Close()
-			if err == nil {
-				select {
-				case <-ctx.Done():
-					err = ctx.Err()
-				case <-time.After(150 * time.Millisecond):
-				}
-			}
-			if err == nil {
-				enterTyper, terr := herdrDialWaitFn(ctx, sess.Client(), socket, 2*time.Second)
-				if terr != nil {
-					err = terr
-				} else {
-					reReader, rerr := herdrDialWaitFn(ctx, sess.Client(), socket, 2*time.Second)
-					if rerr != nil {
-						enterTyper.Close()
-						s.devinPressed(sess, pane)
-						writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
-						return
+		}
+		if err == nil {
+			var enterTyper *herdr.Client
+			err = convo.PressMenuEnterFor(
+				ctx,
+				agentKind,
+				menuWant,
+				moved,
+				func(pctx context.Context) (string, error) {
+					if moved {
+						var terr error
+						enterTyper, terr = herdrDialWaitFn(pctx, sess.Client(), socket, 2*time.Second)
+						if terr != nil {
+							return "", terr
+						}
+					} else {
+						enterTyper = typer
 					}
-					afterShown, _, _, rerr := paneScreenCutFor(ctx, reReader, pane, false)
+					reReader, rerr := herdrDialWaitFn(pctx, sess.Client(), socket, 2*time.Second)
+					if rerr != nil {
+						if moved && enterTyper != nil {
+							enterTyper.Close()
+							enterTyper = nil
+						}
+						return "", convo.ErrMenuUnreadable
+					}
+					afterShown, _, _, rerr := paneScreenCutFor(pctx, reReader, pane, agyPane)
 					reReader.Close()
 					if rerr != nil {
-						enterTyper.Close()
-						s.devinPressed(sess, pane)
-						writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
-						return
+						if moved && enterTyper != nil {
+							enterTyper.Close()
+							enterTyper = nil
+						}
+						return "", convo.ErrMenuUnreadable
 					}
-					sel, ok := convo.DevinApprovalSelectedLabel(afterShown)
-					if !ok || sel != devinWantLabel {
+					return afterShown, nil
+				},
+				func(pctx context.Context) error {
+					sendErr := enterTyper.SendKeys(pctx, pane, []string{"enter"})
+					if moved && enterTyper != nil {
 						enterTyper.Close()
-						s.devinPressed(sess, pane)
-						writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
-						return
+						enterTyper = nil
 					}
-					err = enterTyper.SendKeys(ctx, pane, []string{"enter"})
-					enterTyper.Close()
-				}
+					return sendErr
+				},
+			)
+			if moved && enterTyper != nil {
+				enterTyper.Close()
 			}
-		} else {
-			err = typer.SendKeys(ctx, pane, []string{"enter"})
+			if errors.Is(err, convo.ErrMenuUnreadable) {
+				if devinPane {
+					s.devinPressed(sess, pane)
+				}
+				writeError(w, http.StatusConflict, "menu_unreadable", convo.ErrMenuUnreadable.Error())
+				return
+			}
+			if errors.Is(err, convo.ErrMenuChanged) {
+				if devinPane {
+					s.devinPressed(sess, pane)
+				}
+				writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
+				return
+			}
 		}
 	} else {
 		err = typer.SendKeys(ctx, pane, keys)
@@ -2213,6 +2369,9 @@ func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.
 	if outcome != "refused" {
 		lock.digest, lock.at = digest, time.Now()
 		s.notePaneInput(sess.ID, pane)
+		if devinPane && len(keys) == 1 && keys[0] == "esc" {
+			s.armDirectUserInterrupt(sess.ID, pane, 20*time.Second)
+		}
 	}
 	typer.Close()
 	if err == nil {

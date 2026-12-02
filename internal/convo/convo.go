@@ -506,6 +506,9 @@ const (
 // empty (zero) until a row says it.
 type Meta struct {
 	Model string `json:"model,omitempty"` // the model's id, as the API named it
+	// ModelName is an optional human-readable display name for Model (e.g.
+	// OpenCode's catalog name "Kimi K3" for "opencode-go/kimi-k3").
+	ModelName string `json:"model_name,omitempty"`
 	// ModelSource says where Model came from before the first message is logged:
 	// "screen" (live terminal UI) or "cmdline" (process argv). Empty once
 	// recorded in the log.

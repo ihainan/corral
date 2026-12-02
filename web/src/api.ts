@@ -45,6 +45,7 @@ export interface Bootstrap {
 }
 
 export type CapState = 'installed' | 'missing' | 'unknown'
+export type AgentCapKind = 'claude' | 'codex' | 'opencode' | 'agy' | 'devin' | 'pi'
 export type ExperienceLevel = 'full' | 'standard' | 'basic' | ''
 
 export interface HostCapabilities {
@@ -56,6 +57,8 @@ export interface HostCapabilities {
   arch?: string
   machine?: string
   distro?: string
+  agents?: Partial<Record<AgentCapKind, CapState>>
+  agent_versions?: Partial<Record<AgentCapKind, string>>
   checked_at?: number
 }
 
@@ -579,6 +582,8 @@ export interface HerdrAgent {
   created_at?: number // (unix ms) when this pane or its lineage edge was created
   // When status === 'blocked', the classified wait kind matching askTextData.json.
   wait_kind?: 'approve' | 'question' | 'plan' | 'confirm' | 'relogin' | 'waiting'
+  // True when the pane's latest ended turn was interrupted by the user.
+  interrupted?: boolean
 }
 
 export interface HerdrWorkspace {

@@ -79,8 +79,9 @@ type fakeCodexPicker struct {
 	wrap    bool // (its "Model changed…" wrapped, as in a narrow pane)
 	queue   bool // (keys taken in a read late, the screen as it was meanwhile — its digest too)
 	pending [][]string
-	page    int  // models visible at once, zero: the whole list
-	stuck   bool // a movement ignored by the terminal
+	page         int    // models visible at once, zero: the whole list
+	stuck        bool   // a movement ignored by the terminal
+	footerEffort string // optional effort word shown on the idle status footer (e.g. "high", "xhigh")
 }
 
 var fakeModels = []string{"GPT-6.1-Sol", "GPT-6-Astra", "GPT-6-Sol", "GPT-6-Luna"}
@@ -98,7 +99,11 @@ func (f *fakeCodexPicker) screen() string {
 	}
 	switch f.step {
 	case 0:
-		b.WriteString("\n› Ask Codex to do anything\n\n  gpt-mock default · ~/p\n")
+		foot := "gpt-mock default"
+		if f.footerEffort != "" {
+			foot = "gpt-mock " + f.footerEffort
+		}
+		b.WriteString("\n› Ask Codex to do anything\n\n  " + foot + " · ~/p\n")
 	default:
 		list := fakeModels
 		if f.step == 1 {
@@ -591,6 +596,249 @@ func TestCodexModelsCacheHostClockSkew(t *testing.T) {
 	for _, bad := range []string{"now=x\n{}", "now=123", "now=-5\n{}"} {
 		if _, _, ok := parseCodexModelsCacheAt([]byte(bad), gw); ok {
 			t.Fatalf("%q taken", bad)
+		}
+	}
+}
+
+func TestParseCodexPicker0172(t *testing.T) {
+	p := parseCodexPicker(cxScreen(t, "model-0172"))
+	if !p.ok || p.effort || !p.below {
+		t.Fatalf("model-0172 parse failed: %+v", p)
+	}
+	if len(p.options) != 8 {
+		t.Fatalf("model-0172 options = %d, want 8", len(p.options))
+	}
+	c, ok := p.cursor()
+	if !ok || c.N != 4 || c.Label != "GPT-6.1-Sol" || !c.Current {
+		t.Fatalf("model-0172 cursor = %+v (ok=%v), want N=4 GPT-6.1-Sol Current=true", c, ok)
+	}
+	if p.options[0].Label != "GPT-6.2-Sol" || p.options[2].Label != "GPT-6.1 Terra" {
+		t.Fatalf("model-0172 labels = [%q, %q, %q]", p.options[0].Label, p.options[1].Label, p.options[2].Label)
+	}
+}
+
+func TestCodexModelFlowEmptyEffortAndSlugMatch(t *testing.T) {
+	origTries, origGap := codexSettleTries, codexSettleGap
+	codexSettleTries, codexSettleGap = 2, time.Millisecond
+	t.Cleanup(func() { codexSettleTries, codexSettleGap = origTries, origGap })
+
+	origModels := fakeModels
+	fakeModels = []string{"GPT-6.2-Sol", "GPT-6.2-Astra", "GPT-6.1 Terra", "GPT-6.1-Sol (current)"}
+	t.Cleanup(func() { fakeModels = origModels })
+
+	// 1. Clicking "Switch to GPT-6.2-Sol" without selecting a new effort (effort == "")
+	//    must succeed using Codex's cursor default effort instead of returning errNoModel.
+	f := &fakeCodexPicker{t: t}
+	io1 := codexIO{f.look, f.press}
+	got, err := codexModelFlow(io1, io1, "GPT-6.2-Sol", "")
+	if err != nil {
+		t.Fatalf("codexModelFlow empty effort failed: %v", err)
+	}
+	if len(got) != 1 || got[0].Label != "GPT-6.2-Sol" || got[0].Desc != "medium" {
+		t.Fatalf("codexModelFlow empty effort = %+v, want [{Label:GPT-6.2-Sol Desc:medium}]", got)
+	}
+
+	// 2. Lowercase slug "gpt-6.1-terra" matches display name "GPT-6.1 Terra" and xhigh matches "Extra high".
+	f2 := &fakeCodexPicker{t: t}
+	io2 := codexIO{f2.look, f2.press}
+	got2, err := codexModelFlow(io2, io2, "gpt-6.1-terra", "xhigh")
+	if err != nil {
+		t.Fatalf("codexModelFlow slug + xhigh failed: %v", err)
+	}
+	if len(got2) != 1 || got2[0].Label != "GPT-6.1 Terra" || got2[0].Desc != "xhigh" {
+		t.Fatalf("codexModelFlow slug + xhigh = %+v, want [{Label:GPT-6.1 Terra Desc:xhigh}]", got2)
+	}
+}
+
+func TestCodexModelFlowPreservesEffortAndFallback(t *testing.T) {
+	origTries, origGap := codexSettleTries, codexSettleGap
+	codexSettleTries, codexSettleGap = 2, time.Millisecond
+	t.Cleanup(func() { codexSettleTries, codexSettleGap = origTries, origGap })
+
+	origModels := fakeModels
+	fakeModels = []string{"GPT-6.2-Sol", "GPT-6.1-Sol (current)"}
+	t.Cleanup(func() { fakeModels = origModels })
+
+	// 1. Model-only switch (effort == "") preserves the live effort read directly
+	//    from Codex's terminal footer (e.g. "xhigh" -> "Extra high") even when
+	//    step 2 starts its cursor on Low/Medium.
+	f := &fakeCodexPicker{t: t, footerEffort: "xhigh"}
+	io1 := codexIO{f.look, f.press}
+	got, err := codexModelFlow(io1, io1, "GPT-6.2-Sol", "")
+	if err != nil {
+		t.Fatalf("preserve live xhigh effort failed: %v", err)
+	}
+	if len(got) != 1 || got[0].Label != "GPT-6.2-Sol" || got[0].Desc != "xhigh" {
+		t.Fatalf("got = %+v, want GPT-6.2-Sol / xhigh", got)
+	}
+
+	// 2. When target model does NOT support live footer effort ("max"), falls back to
+	//    the target model's (default) option ("medium") and reports it explicitly.
+	f2 := &fakeCodexPicker{t: t, footerEffort: "max"}
+	io2 := codexIO{f2.look, f2.press}
+	got2, err := codexModelFlow(io2, io2, "GPT-6.2-Sol", "")
+	if err != nil {
+		t.Fatalf("fallback default effort failed: %v", err)
+	}
+	if len(got2) != 1 || got2[0].Label != "GPT-6.2-Sol" || got2[0].Desc != "medium" {
+		t.Fatalf("got2 = %+v, want GPT-6.2-Sol / medium", got2)
+	}
+
+	// 3. codexFooterEffort extracts effort directly from Codex's idle status footer.
+	if eff := codexFooterEffort("› Ask Codex\n\n  gpt-6.1-sol high · 98% left · ~/proj\n"); eff != "high" {
+		t.Fatalf("codexFooterEffort = %q, want high", eff)
+	}
+
+	// 4. codexAnyDialogOpen detects pickers and confirmation dialogs without false positives on idle/working prompts
+	//    or assistant prose containing "Press enter to confirm the installation path." above an active input box.
+	if !codexAnyDialogOpen(cxScreen(t, "model")) {
+		t.Fatalf("codexAnyDialogOpen must detect model picker")
+	}
+	if !codexAnyDialogOpen("  Approve action?\n  › 1. Yes\n  2. No\n  Press enter to confirm or esc to go back\n") {
+		t.Fatalf("codexAnyDialogOpen must detect confirmation dialog replacing input box")
+	}
+	if codexAnyDialogOpen(cxScreen(t, "prose-press-enter")) {
+		t.Fatalf("codexAnyDialogOpen must NOT trigger on prose-press-enter.txt when input box is present")
+	}
+	if codexAnyDialogOpen("› Ask Codex to do anything\n\n  gpt-6.1-sol high · ~/proj\n  ← for agents · ? for shortcuts\n") {
+		t.Fatalf("codexAnyDialogOpen must not trigger on idle screen")
+	}
+	if codexAnyDialogOpen("• Working (5s · esc to interrupt)\n") {
+		t.Fatalf("codexAnyDialogOpen must not trigger on working spinner")
+	}
+}
+
+func TestCodexHerdrModelIdentityParityAndSameDirFreshPanes(t *testing.T) {
+	// Round 5 #9: model/models/mode/effort/command on herdr must use the exact same
+	// codexFront identity path as send/interrupt so named threads do not fail with
+	// spurious 409 agent_changed on model switches.
+	for _, act := range []string{"send", "send_now", "interrupt", "model", "models", "mode", "effort", "command"} {
+		if !codexFrontAction(act) {
+			t.Fatalf("codexFrontAction(%q) = false, want true", act)
+		}
+	}
+	for _, act := range []string{"screen", "panel", "panel_screen", "suggest"} {
+		if codexFrontAction(act) {
+			t.Fatalf("codexFrontAction(%q) = true, want false", act)
+		}
+	}
+
+	// Round 6 #1: on herdr (not tmux), a newly started fresh Codex pane in a folder
+	// that already has another live Codex thread is marked fresh='1' ONLY when every
+	// other live conversation can correspond to another running interactive daemon-backed
+	// Codex process (live_other <= other_daemon) AND unexplained == 0. Resuming an old
+	// daemon-held thread in this TUI (unexplained > 0 and/or live_other > other_daemon)
+	// MUST return fresh='0' (matching baseline).
+	if !strings.Contains(codexPanesScript, "other_daemon = len([o for o in procs if o is not q and o['home'] == q['home'] and o['cwd'] == q['cwd'] and o['sub'] == '' and not o['own_fd']])") {
+		t.Fatalf("codexPanesScript missing other_daemon count")
+	}
+	if !strings.Contains(codexPanesScript, "begun_unowned = None if begun is None else [x for x in begun if (q['home'], x) not in others]") {
+		t.Fatalf("codexPanesScript missing begun_unowned exclusion of threads owned by other Codex processes")
+	}
+	if !strings.Contains(codexPanesScript, "live_ok = (live_other == 0) if tmux else (live_other is not None and live_other <= other_daemon)") {
+		t.Fatalf("codexPanesScript missing bounded live_other check")
+	}
+	if !strings.Contains(codexPanesScript, "unexplained == 0 and begun_unowned is not None and len(begun_unowned) == 0 and live_ok") {
+		t.Fatalf("codexPanesScript must require unexplained == 0 for fresh='1'")
+	}
+
+	// codexStillFresh (via codexPaneStillFresh) must also reject Unexplained > 0.
+	panesFresh := map[string]codexPane{
+		"w2:p1": {PID: 100, Start: 200, Fresh: true, Unexplained: 0},
+	}
+	if !codexPaneStillFresh(panesFresh, "w2:p1", 100, 200) {
+		t.Fatalf("codexPaneStillFresh rejected clean fresh pane")
+	}
+	panesUnexp := map[string]codexPane{
+		"w2:p1": {PID: 100, Start: 200, Fresh: true, Unexplained: 1},
+	}
+	if codexPaneStillFresh(panesUnexp, "w2:p1", 100, 200) {
+		t.Fatalf("codexPaneStillFresh must reject pane with Unexplained > 0")
+	}
+
+	if _, err := exec.LookPath("python3"); err == nil {
+		// Verify the exact Python freshness predicate against an in-memory SQLite
+		// Codex threads table covering both the review regression scenario and
+		// same-directory multi-Codex fresh sending.
+		py := `
+import sqlite3
+
+TALKED = "1=1"
+
+def eval_fresh(tmux, procs, q_idx, held, rows):
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE threads (id TEXT, cwd TEXT, created_at INT, updated_at INT)")
+    con.executemany("INSERT INTO threads VALUES (?,?,?,?)", rows)
+    q = procs[q_idx]
+    tid = ''
+    since = q['started'] // 1000 - 5
+    touched = [r[0] for r in con.execute('SELECT id, created_at FROM threads WHERE cwd = ? AND (created_at >= ? OR updated_at >= ?) AND ' + TALKED, (q['cwd'], since, since))]
+    begun = [r[0] for r in con.execute('SELECT id FROM threads WHERE cwd = ? AND created_at >= ? AND ' + TALKED, (q['cwd'], since))]
+    others, others_sure = set(), set()
+    for o in procs:
+        if o is not q:
+            others |= o['own']
+            others_sure |= o['own_fd']
+    if not tid and begun is not None and len(begun) == 1 and (q['home'], begun[0]) not in others:
+        tid = begun[0]
+    unexplained = 99 if touched is None else len([x for x in touched if x != tid and (q['home'], x) not in others and (q['home'], x) in held])
+    live_other = 0
+    for h, x in held:
+        if h == q['home'] and x != tid and (h, x) not in others_sure:
+            r = con.execute('SELECT cwd FROM threads WHERE id = ? AND ' + TALKED, (x,)).fetchone()
+            if r and r[0] == q['cwd']:
+                live_other += 1
+    other_daemon = len([o for o in procs if o is not q and o['home'] == q['home'] and o['cwd'] == q['cwd'] and o['sub'] == '' and not o['own_fd']])
+    begun_unowned = None if begun is None else [x for x in begun if (q['home'], x) not in others]
+    live_ok = (live_other == 0) if tmux else (live_other is not None and live_other <= other_daemon)
+    fresh = '1' if q['sub'] == '' and not q['any'] and not tid and unexplained == 0 and begun_unowned is not None and len(begun_unowned) == 0 and live_ok else '0'
+    return fresh, unexplained, live_other, other_daemon
+
+# 1. Review #1 regression case (MUST be fresh='0', matching baseline):
+#    Single Codex started at t=2000s; user /resumes an older thread created at t=1000s,
+#    whose log is held by app-server daemon and updated at t=2010s.
+p_single = [{'home': '/h', 'cwd': '/proj', 'started': 2000000, 'sub': '', 'any': False, 'own': set(), 'own_fd': set()}]
+f, unexp, lo, od = eval_fresh(False, p_single, 0, {('/h', 't-old')}, [('t-old', '/proj', 1000, 2010)])
+assert f == '0' and unexp == 1 and lo == 1 and od == 0, (f, unexp, lo, od)
+
+# 1b. Same single-Codex /resume even before updated_at advances: live_other=1 > other_daemon=0 -> fresh='0'.
+f, unexp, lo, od = eval_fresh(False, p_single, 0, {('/h', 't-old')}, [('t-old', '/proj', 1000, 1500)])
+assert f == '0' and lo == 1 and od == 0, (f, unexp, lo, od)
+
+# 2. Same-dir 2nd fresh Codex on herdr (MUST be fresh='1'):
+#    Existing daemon-backed Codex runs thread t-existing (created 1000, updated 1500);
+#    2nd fresh Codex starts at t=2000s. Every live_other thread maps to the other running Codex
+#    and unexplained == 0.
+p_two = [
+    {'home': '/h', 'cwd': '/proj', 'started': 1000000, 'sub': '', 'any': False, 'own': set(), 'own_fd': set()},
+    {'home': '/h', 'cwd': '/proj', 'started': 2000000, 'sub': '', 'any': False, 'own': set(), 'own_fd': set()},
+]
+f, unexp, lo, od = eval_fresh(False, p_two, 1, {('/h', 't-existing')}, [('t-existing', '/proj', 1000, 1500)])
+assert f == '1' and unexp == 0 and lo == 1 and od == 1, (f, unexp, lo, od)
+# On tmux, same setup still requires live_other == 0 -> fresh='0'.
+f_tmux, _, _, _ = eval_fresh(True, p_two, 1, {('/h', 't-existing')}, [('t-existing', '/proj', 1000, 1500)])
+assert f_tmux == '0', f_tmux
+
+# 3. 2nd Codex in same dir ALSO /resumes an older thread t-old -> live_other=2 > other_daemon=1
+#    and unexplained=1 -> fresh='0'.
+f, unexp, lo, od = eval_fresh(False, p_two, 1, {('/h', 't-existing'), ('/h', 't-old')},
+                              [('t-existing', '/proj', 1000, 1500), ('t-old', '/proj', 900, 2005)])
+assert f == '0' and unexp == 1 and lo == 2 and od == 1, (f, unexp, lo, od)
+
+# 4. 1st Codex holds its own rollout fd (own_fd): live_other=0, fresh='1' for 2nd Codex,
+#    but if 2nd Codex /resumes a daemon-held old thread -> live_other=1 > other_daemon=0 -> fresh='0'.
+p_fd = [
+    {'home': '/h', 'cwd': '/proj', 'started': 1000000, 'sub': '', 'any': False, 'own': {('/h', 't-fd')}, 'own_fd': {('/h', 't-fd')}},
+    {'home': '/h', 'cwd': '/proj', 'started': 2000000, 'sub': '', 'any': False, 'own': set(), 'own_fd': set()},
+]
+f_ok, _, lo_ok, od_ok = eval_fresh(False, p_fd, 1, {('/h', 't-fd')}, [('t-fd', '/proj', 1000, 2005)])
+assert f_ok == '1' and lo_ok == 0 and od_ok == 0, (f_ok, lo_ok, od_ok)
+f_bad, _, lo_bad, od_bad = eval_fresh(False, p_fd, 1, {('/h', 't-fd'), ('/h', 't-old')},
+                                      [('t-fd', '/proj', 1000, 1500), ('t-old', '/proj', 900, 1500)])
+assert f_bad == '0' and lo_bad == 1 and od_bad == 0, (f_bad, lo_bad, od_bad)
+`
+		if out, err := exec.Command("python3", "-I", "-c", py).CombinedOutput(); err != nil {
+			t.Fatalf("python3 fresh check failed: %v (%s)", err, out)
 		}
 	}
 }

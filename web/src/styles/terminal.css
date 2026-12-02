@@ -413,7 +413,7 @@ html.term-mode body { position: fixed; inset: 0; }
    extra spacing after it and a line of Chinese runs past its last column.
    Spacing that depends on neighbours is turned off here: every character is
    as wide as its cells. */
-.xterm { text-spacing-trim: space-all; text-autospace: no-autospace; }
+.xterm { text-spacing-trim: space-all; text-autospace: no-autospace; font-variant-ligatures: none; font-kerning: none; letter-spacing: 0; }
 /* Text an input method is composing (pinyin before it is committed), shown
    at the cursor as input methods mark it elsewhere: the terminal's own
    colours, underlined, over whatever follows the cursor (xterm's default is
@@ -545,6 +545,31 @@ html.term-mode body { position: fixed; inset: 0; }
 .composer-send.is-stop, .composer-send.is-stop:hover { background: var(--term-fg); color: var(--term-bg); }
 .composer-send.is-alt { background: color-mix(in srgb, var(--accent) 14%, var(--term-bg)); color: var(--term-accent-text); }
 .composer-send.is-alt:hover { background: color-mix(in srgb, var(--accent) 22%, var(--term-bg)); }
+.composer-send.is-alt.is-labeled {
+  width: auto; height: 32px; padding: 0 10px; border-radius: 999px;
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; white-space: nowrap;
+}
+.composer-send-label { white-space: nowrap; }
+@media (max-width: 899.98px) {
+  .composer-send-label { display: none; }
+  .composer-send.is-alt.is-labeled { width: 32px; padding: 0; border-radius: 50%; display: grid; place-items: center; gap: 0; }
+}
+.composer-tip-wrap { position: relative; display: inline-flex; align-items: center; flex: none; }
+.composer-tip-wrap + .composer-tip-wrap,
+.composer-send + .composer-tip-wrap,
+.composer-tip-wrap + .composer-send { margin-left: 6px; }
+.composer-tip {
+  position: absolute; bottom: calc(100% + 8px); right: 0; z-index: 30; pointer-events: none;
+  width: max-content; max-width: min(300px, calc(100vw - 24px)); padding: 6px 10px;
+  border-radius: var(--r); border: 1px solid var(--wb-hint-border);
+  background: var(--wb-hint-bg); color: var(--wb-hint-fg); box-shadow: var(--wb-hint-shadow);
+  font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 400; text-align: left;
+  white-space: normal; animation: fade 0.08s var(--ease);
+}
+@media (max-width: 599.98px) {
+  .composer-tip { max-width: min(280px, calc(100vw - 68px)); }
+}
 /* Nothing to send, or not now: a grey circle, not the accent's */
 .composer-send:disabled, .composer-send:disabled:hover { background: var(--term-line); color: var(--term-fg-3); cursor: default; }
 .composer-send + .composer-send { margin-left: 6px; }
@@ -555,8 +580,23 @@ html.term-mode body { position: fixed; inset: 0; }
   .composer-send:hover { background: none; }
   .composer-send.is-stop, .composer-send.is-stop:hover { background: none; box-shadow: inset 0 0 0 3px var(--term-key), inset 0 0 0 22px var(--term-fg); }
   .composer-send.is-alt, .composer-send.is-alt:hover { background: none; box-shadow: inset 0 0 0 3px var(--term-key), inset 0 0 0 22px color-mix(in srgb, var(--accent) 14%, var(--term-bg)); color: var(--term-accent-text); }
+  .composer-send.is-alt.is-labeled, .composer-send.is-alt.is-labeled:hover {
+    position: relative; width: auto; height: 36px; padding: 0 12px; margin: 0; border-radius: 999px;
+    box-shadow: none; background: color-mix(in srgb, var(--accent) 14%, var(--term-bg));
+  }
+  .composer-send.is-alt.is-labeled::after { content: ''; position: absolute; inset: -4px 0; }
   .composer-send:disabled, .composer-send:disabled:hover { background: none; box-shadow: inset 0 0 0 3px var(--term-key), inset 0 0 0 22px var(--term-line); }
-  .composer-send + .composer-send { margin-left: 2px; }
+  .composer-send + .composer-send,
+  .composer-tip-wrap + .composer-tip-wrap,
+  .composer-send + .composer-tip-wrap,
+  .composer-tip-wrap + .composer-send { margin-left: 2px; }
+}
+@media (pointer: coarse) and (max-width: 899.98px) {
+  .composer-send.is-alt.is-labeled, .composer-send.is-alt.is-labeled:hover {
+    width: 44px; height: 44px; padding: 0; margin: 0 -2px 0 0; border-radius: 50%;
+    background: none; box-shadow: inset 0 0 0 3px var(--term-key), inset 0 0 0 22px color-mix(in srgb, var(--accent) 14%, var(--term-bg));
+  }
+  .composer-send.is-alt.is-labeled::after { content: none; }
 }
 /* The terminal's composer: the terminal's colours throughout, its accent the
    scheme's (ux1101 T11); the agents page's composer keeps its own. */
@@ -2196,7 +2236,15 @@ button.gch-ut:hover { background: var(--term-hover); }
    where it would take the room the words are written in.) */
 .convo-ask-own { flex-wrap: wrap; }
 .convo-ask-own > .convo-ask-hint { flex: 1 0 100%; }
-.convo-ask-more { display: flex; flex-wrap: wrap; gap: 8px; font-size: var(--fs-sub); line-height: var(--lh-sub); }
+.convo-ask-amend { flex-direction: column; gap: 8px; }
+.convo-ask-amend .input { flex: none; width: 100%; min-height: 36px; }
+.convo-ask-amend-acts { display: flex; flex-wrap: wrap; gap: 8px; }
+.convo-ask-amend-acts .btn { flex: 1 1 11em; min-height: 36px; justify-content: center; }
+@media (pointer: coarse) {
+  .convo-ask-amend .input { min-height: 44px; }
+  .convo-ask-amend-acts .btn { min-height: 44px; }
+}
+.convo-ask-more { flex: none; display: flex; flex-wrap: wrap; gap: 8px; font-size: var(--fs-sub); line-height: var(--lh-sub); }
 /* (What the card's foot does: buttons that look it, each saying what it presses) */
 .term-root .convo-ask-act { height: 30px; padding: 0 10px; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg); border: 1px solid var(--term-line); background: var(--term-bg); }
 .term-root .convo-ask-act:hover:not(:disabled) { background: var(--term-hover); border-color: var(--term-fg-3); }
@@ -2221,6 +2269,7 @@ button.gch-ut:hover { background: var(--term-hover); }
 .convo-ask-sent { margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg-3); }
 /* The card over the composer, its own scroll where the screen is short */
 .convo-dock-ask { display: flex; flex-direction: column; max-height: min(58vh, 520px); overflow-y: auto; overscroll-behavior: contain; border-radius: var(--r-lg); }
+.convo-dock-ask > * { flex: none; }
 .convo-dock-ask.has-more:not(:focus-within) { -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 36px), transparent); mask-image: linear-gradient(to bottom, #000 calc(100% - 36px), transparent); }
 /* Short of room (a phone's keyboard up): the question gives way, scrolled
    in itself, and the composer stays in view; the thread above has gone to
@@ -3386,14 +3435,44 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
    dialog overlay carries sheet-mode whatever the width. */
 .dialog.new-agent-dialog { max-width: min(560px, calc(100vw - 32px)); }
 @media (max-width: 520px) { .sheet-mode .dialog.new-agent-dialog { max-width: none; } }
-.new-agent-kinds { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
-.new-agent-kinds button { display: inline-flex; align-items: center; justify-content: center; gap: 4px; padding: 0 4px; font-size: var(--fs-note); line-height: var(--lh-note); }
-.new-agent-kinds button > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.new-agent-kinds .agent-glyph { flex: none; }
-@container new-agent (max-width: 480px) {
-  .new-agent-kinds { grid-auto-flow: row; grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .new-agent-kinds button { padding: 0 6px; }
+.new-agent-kinds { display: grid; grid-auto-flow: row; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+.new-agent-kinds[data-count='1'] { grid-template-columns: minmax(0, 1fr); }
+.new-agent-kinds[data-count='2'],
+.new-agent-kinds[data-count='4'] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.new-agent-kinds button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 6px 8px; font-size: var(--fs-note); line-height: var(--lh-note);
+  white-space: normal; text-align: center;
 }
+.new-agent-kinds button > span { min-width: 0; }
+.new-agent-kinds .agent-glyph { flex: none; }
+.new-agent-none-box {
+  margin: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r);
+  background: var(--bg-subtle); color: var(--fg-2); font-size: var(--fs-sub); line-height: var(--lh-sub);
+}
+.new-agent-err {
+  margin: 0; padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
+  border-radius: var(--r); background: color-mix(in srgb, var(--danger) 8%, transparent);
+  overflow-wrap: anywhere;
+}
+.new-agent-model-custom { margin-top: 6px; }
+.new-agent .seg-marks[data-count='1'] { grid-template-columns: minmax(0, 1fr); }
+@container new-agent (max-width: 420px) {
+  .new-agent-kinds { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .new-agent-kinds[data-count='1'] { grid-template-columns: minmax(0, 1fr); }
+  .new-agent-kinds button { padding: 6px 6px; }
+}
+@media (pointer: coarse) {
+  .new-agent-kinds button, .new-agent-more-toggle { min-height: 44px; }
+}
+.convo-model-err-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  margin: 0 0 8px; padding: 8px 12px; border: 1px solid var(--term-danger);
+  border-radius: var(--r); background: color-mix(in srgb, var(--term-danger) 10%, var(--term-bg));
+  color: var(--term-fg); font-size: var(--fs-sub); line-height: var(--lh-sub);
+}
+.convo-model-err-banner > span { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.convo-model-err-banner > span svg { flex: none; color: var(--term-danger); }
 .new-agent-more { display: flex; flex-direction: column; gap: 10px; }
 .new-agent-more-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .new-agent-more-toggle {
@@ -3618,7 +3697,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-notice-stat { margin: 0; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-2); }
 .convo-notice-stat.is-bad { color: var(--term-warn-text); }
 @media (pointer: coarse) { .convo-notice-act { min-height: 40px; padding: 8px 14px; } }
-.convo-panelwin-screen { margin: 0; padding: 10px 12px; max-height: min(56vh, 520px); overflow: auto; background: var(--panel-bg); color: var(--panel-fg); font-family: var(--font-mono, ui-monospace, Menlo, Consolas, monospace); font-size: 12.5px; line-height: 1.35; white-space: pre; outline: none; }
+.convo-panelwin-screen { margin: 0; padding: 10px 12px; max-height: min(56vh, 520px); overflow: auto; background: var(--panel-bg); color: var(--panel-fg); font-family: var(--font-mono, ui-monospace, Menlo, Consolas, monospace); font-size: 12.5px; line-height: 1.35; font-variant-ligatures: none; font-kerning: none; letter-spacing: 0; text-spacing-trim: space-all; text-autospace: no-autospace; white-space: pre; outline: none; }
 .convo-panelwin-screen:focus-visible { box-shadow: inset 0 0 0 2px var(--term-accent-text); }
 /* (A live screen: its keys taken shown on any focus, a click's too — not the keyboard's alone.) */
 .convo-panelwin-head.is-live { flex-wrap: wrap; row-gap: 2px; }
@@ -3704,7 +3783,13 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   .convo-dock .composer-send, .convo-dock .composer-send:hover { padding: 3px; box-shadow: none; background: var(--accent); background-clip: content-box; }
   .convo-dock .composer-send.is-stop, .convo-dock .composer-send.is-stop:hover { box-shadow: none; background: var(--term-fg); background-clip: content-box; }
   .convo-dock .composer-send.is-alt, .convo-dock .composer-send.is-alt:hover { box-shadow: none; background: color-mix(in srgb, var(--accent) 14%, var(--term-bg)); background-clip: content-box; color: var(--term-accent-text); }
+  .convo-dock .composer-send.is-alt.is-labeled, .convo-dock .composer-send.is-alt.is-labeled:hover { padding: 0 12px; background-clip: border-box; }
   .convo-dock .composer-send:disabled, .convo-dock .composer-send:disabled:hover { box-shadow: none; background: var(--term-line); background-clip: content-box; }
+}
+@media (pointer: coarse) and (max-width: 899.98px) {
+  .convo-dock .composer-send.is-alt.is-labeled, .convo-dock .composer-send.is-alt.is-labeled:hover {
+    width: 44px; height: 44px; padding: 3px; border-radius: 50%; background-clip: content-box;
+  }
 }
 /* What the session runs with, on a touch screen: pressed, shaded as high as the line, not to the screen's edge */
 @media (pointer: coarse) {

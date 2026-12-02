@@ -1,9 +1,11 @@
 import { useTaskAsked } from '../terminal/bgTaskOpen'
 import { useCallback, Activity, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react'
-import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, ChevronLeft, CircleStop, Code2, Columns2, Copy, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Unlink, X, Zap } from 'lucide-react'
+import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, ChevronLeft, CircleStop, Code2, Columns2, Copy, CornerRightUp, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Unlink, X } from 'lucide-react'
 import { isBusyErrorCode, NOTHING_PRESSED } from '../terminal/busyCode'
 import { showClaudeBangHint } from '../terminal/bangHint'
 import { composerEnterAction, sendNowShortcutLabel } from '../terminal/sendNowKeys'
+import { resolveComposerSendTips } from '../terminal/composerSendTip'
+import { ComposerActionBtn } from '../terminal/ComposerActionBtn'
 import { api, ApiError, authGen, errorText, onAuthChange, uploadFile, type Host, type SessionInfo } from '../api'
 import { useConnect } from '../connect'
 import { agentsEmptyMessageKey, canCreateAgentInSessions, classifyAgentsEmptyState } from '../terminal/accessHint'
@@ -52,6 +54,7 @@ import { conversationReadable, prefetchConversation } from '../terminal/conversa
 import { holdTermMode, tmuxKey } from '../terminal/chatSend'
 import { camesAfter, containedInMessage, isCommand, pairSent, sameMessage, squeezed, type Submission } from '../terminal/sentSeen'
 import { MAX_SEND_TEXT, needsPasteNormalize, normalizeSendText } from '../terminal/sendText'
+import { isInterruptedReturnedDraft, isInterruptedTurn, shouldShowLocalInterruptNote, type RecentInterrupt } from '../terminal/interruptDraft'
 import { viewRefusal } from '../terminal/sendView'
 import {
   composerBlockKey,
@@ -74,7 +77,9 @@ import { Rail, StatusBar, StatusItem, useWorkbench } from '../workbench'
 import { CorraldStatusBarItem } from '../components/CorraldStatusBarItem'
 import { isCorraldUnknownResult } from '../corraldLogic'
 import { AgentTabBar, askPickInTab, isTabsKey, newTabId, OPEN_PICKER, readFront, readTabs, takePickInTab, writeFront, writeTabs, type AgentTab, type PickHow, type TabView } from './agentTabs'
-import { AGENT_CLOSED_EVENT, closeAgentTabs, expandSplitAgentTab, migrateAgentTabsKey, moveAgentTab, openAgentTab, pinAgentTab, pinAgentTabByKey } from '../terminal/agentTabPolicy'
+import { AGENT_CLOSED_EVENT, closeAgentTabs, expandSplitAgentTab, migrateAgentTabsKey, moveAgentTab, openAgentTab, pinAgentTab, pinAgentTabByKey, unpinAgentTab } from '../terminal/agentTabPolicy'
+import { resolveProvisionalEntry, type ArrivingAgentState, type NewAgentStartMeta } from '../terminal/newAgentPolicy'
+import { noteRecentAgent, PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { SESSION_RENAMED_EVENT, tmuxEntryKey, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
 import { agentMark } from '../terminal/agentIcons'
 import { useComposerFit } from '../terminal/autosize'
@@ -459,6 +464,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     }
     return out
   }, [sessions, gone])
+  // A newly started agent (before herdr's summary / sessions poll includes it).
+  const [arriving, setArriving] = useState<ArrivingAgentState<SessionInfo> | null>(null)
   // The one shown: the one picked while it is there (a session without a
   // pane, from an older address: the agent herdr has in front there, else
   // its first), else the first (one waiting for an answer comes first).
@@ -498,7 +505,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     return () => clearTimeout(timer)
   }, [waiting, holding, pick?.s, pick?.pane]) // (another waited for: its own while)
   // (The first only where no tab ever was: once there were, none open is an empty page, and one ended stays so.)
-  const cur = picked ?? kept ?? (sessions && !waiting && !holding && !hadTabs.current && !tabs.length ? entries[0] : undefined)
+  const provisional = resolveProvisionalEntry(pick, picked, arriving) as Entry | undefined
+  const cur = picked ?? provisional ?? kept ?? (sessions && !waiting && !holding && !hadTabs.current && !tabs.length ? entries[0] : undefined)
   // The pick not found, nor waited for: of the tab in front, it ended (said so,
   // the tab kept till closed); else (an address naming one gone) the tab in front again.
   const unresolved = !!sessions && !!pick && !cur && !waiting && !holding
@@ -508,11 +516,18 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   shownNow.current = cur?.key
   useEffect(() => {
     lastCur.current = cur
-    if (cur && !(stack && screen === 'list')) shownKey.current = cur.key // (a phone's list: none of them is in front)
+    if (cur && !(stack && screen === 'list')) {
+      shownKey.current = cur.key // (a phone's list: none of them is in front)
+      noteRecentAgent(cur.key)
+    }
   })
   // Promote a preview tab to a normal (pinned) tab by id or hosted agent key.
   const pinTab = (id: string | null) => {
     const res = pinAgentTab(tabsRef.current, id)
+    if (res.changed) putTabs(res.tabs)
+  }
+  const unpinTab = (id: string | null) => {
+    const res = unpinAgentTab(tabsRef.current, id)
     if (res.changed) putTabs(res.tabs)
   }
   const pinTabByKey = (key: string) => {
@@ -559,7 +574,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // A new agent (or subagent) asked from the list or row menu: once started, it
   // is gone to (or opened in split view when spawned under the active parent on desktop),
   // its first message waiting in its composer.
-  const [newAgent, setNewAgent] = useState<boolean | NewSubagentParent>(false)
+  const [newAgent, setNewAgent] = useState<boolean | NewSubagentParent | { hostId?: number; hostName?: string }>(false)
   const [reopening, setReopening] = useState(false)
   const [installHerdrHost, setInstallHerdrHost] = useState<Host | null>(null)
   const [emptyHosts, setEmptyHosts] = useState<Host[]>([])
@@ -610,10 +625,11 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   useEffect(() => {
     const on = () => {
       if (!active) return
-      takeNewAgentAsk()
-      setNewAgent(true)
+      const ask = takeNewAgentAsk()
+      setNewAgent(ask?.hostId ? { hostId: ask.hostId, hostName: ask.hostName } : true)
     }
-    if (active && takeNewAgentAsk()) setNewAgent(true) // (asked before this page was there, or in front)
+    const pending = active ? takeNewAgentAsk() : null
+    if (pending) setNewAgent(pending.hostId ? { hostId: pending.hostId, hostName: pending.hostName } : true) // (asked before this page was there, or in front)
     window.addEventListener(NEW_AGENT, on)
     return () => window.removeEventListener(NEW_AGENT, on)
   }, [active])
@@ -735,6 +751,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const closeTabs = (ids: ReadonlySet<string>) => {
     holdSideScroll()
     const l = tabsRef.current
+    const closedKeys = new Set(l.filter((x) => ids.has(x.id)).map((x) => x.key))
+    setArriving((a) => (a && closedKeys.has(a.key) ? null : a))
     const at = l.findIndex((x) => x.id === frontRef.current)
     putTabs(l.filter((x) => !ids.has(x.id)))
     if (!frontRef.current || !ids.has(frontRef.current)) return
@@ -752,6 +770,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // tab) and keep the sidebar scroll position intact.
   const handleAgentClosedRef = useRef<(key: string) => void>(() => {})
   const handleAgentClosed = (key: string) => {
+    setArriving((a) => (a && a.key === key ? null : a))
     setGone((g) => new Set(g).add(key))
     if (splitKey === key) closeSplit()
     if (stack) {
@@ -780,6 +799,24 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     window.addEventListener(AGENT_CLOSED_EVENT, onClosedEv)
     return () => window.removeEventListener(AGENT_CLOSED_EVENT, onClosedEv)
   }, [])
+  const paletteActRef = useRef<(a: PaletteAction) => void>(() => {})
+  paletteActRef.current = (a) => {
+    if (!activeRef.current || stack || a.type === 'open-dock') return
+    const targetId = a.tabId && tabsRef.current.some((x) => x.id === a.tabId) ? a.tabId : frontRef.current
+    if (!targetId) return
+    if (a.type === 'close-tab') closeTabs(new Set([targetId]))
+    else if (a.type === 'pin-tab') pinTab(targetId)
+    else if (a.type === 'unpin-tab') unpinTab(targetId)
+  }
+  useEffect(() => {
+    if (!active) return
+    const onAct = (e: Event) => {
+      const detail = (e as CustomEvent<PaletteAction>).detail
+      if (detail) paletteActRef.current(detail)
+    }
+    window.addEventListener(PALETTE_ACTION_EVENT, onAct)
+    return () => window.removeEventListener(PALETTE_ACTION_EVENT, onAct)
+  }, [active])
   // When a tmux session is renamed, migrate open agent tabs, current pick,
   // split key, and pinned agent keys so associations stay intact.
   const onSessionRenamedRef = useRef<(d: SessionRenamedPayload) => void>(() => {})
@@ -942,17 +979,31 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // An alert tapped while a dialog was up here: held, said over the page, gone to when asked.
   const [held, setHeld] = useState(() => !!heldOpen())
   useEffect(() => onHeldOpen(() => setHeld(!!heldOpen())), [])
-  // (Gone to once the list has it: before, the list of before would put another in front.)
-  const [arriving, setArriving] = useState<{ s: SessionInfo; pane: string; key: string; until: number; late?: boolean; openInSplit?: boolean } | null>(null)
-  const started = (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent) => {
+  // Switch immediately to a newly started agent (in a provisional tab until
+  // herdr's summary catches up) and poll sessions every 1s while arriving.
+  const started = (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => {
     setNewAgent(false)
     const key = s.persistence === 'tmux' ? tmuxKey(s) : agentKey(s, pane) // (a tmux session of its own: its row)
     if (first) keepDraft('agents ' + key, first)
     const openInSplit = !stack && !!parent && !!cur && cur.s.id === parent.sessionId && cur.pane === parent.pane
-    setArriving({ s, pane, key, until: Date.now() + 30000, openInSplit })
-    // (Read again at once and in a second — herdr's summary takes a moment to have it: not at the next read, seconds on. 11-14.)
+    const nextArriving: ArrivingAgentState<SessionInfo> = {
+      s,
+      pane,
+      key,
+      until: Date.now() + 30000,
+      openInSplit,
+      kind: meta?.kind,
+      label: meta?.label,
+      dir: meta?.dir,
+    }
+    setArriving(nextArriving)
+    if (!openInSplit) {
+      const existing = entries.find((x) => x.key === key)
+      choose(existing ?? { key, s, pane: pane || undefined }, 'tab')
+      setFocusedPane('primary')
+    }
+    // Poll immediately and continue polling every 1s in the arriving effect until found.
     readSessionsNow()
-    setTimeout(readSessionsNow, 1000)
   }
   useEffect(() => {
     if (!arriving) return
@@ -964,14 +1015,17 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         pinTab(frontRef.current)
         setSplitKey(e.key)
         setFocusedPane('secondary')
-      } else {
+      } else if (cur?.key !== e.key) {
         choose(e, 'tab')
       }
       return
     }
     // (Not there in time: said so, with a way to look again or to its terminal — not dropped without a word.)
     if (arriving.late) return
-    const tm = setTimeout(() => setArriving((a) => (a && Date.now() > a.until ? { ...a, late: true } : a ? { ...a } : a)), 1000)
+    const tm = setTimeout(() => {
+      readSessionsNow()
+      setArriving((a) => (a && Date.now() > a.until ? { ...a, late: true } : a ? { ...a } : a))
+    }, 1000)
     return () => clearTimeout(tm)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [arriving, entries])
@@ -1204,11 +1258,13 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const tabViews: TabView[] = tabs.map((x) => {
     const e = entries.find((en) => en.key === x.key)
     const r = e?.row
+    const isArrivingTab = !e && !!arriving && arriving.key === x.key
     let title = x.title ?? ''
     if (e && r) {
       const named = ((isCodex(r.a.agent) || isAgy(r.a.agent)) && r.a.thread_title) || keptTitle(titles.current, e) || paneName(r.a)
       title = labelOf(e, named || dirName(r.a.cwd) || r.a.agent, hostCount(entries), !!named).title
     } else if (e) title = keptTitle(titles.current, e) || x.title || `${e.s.host_name} · ${sessionWhich(e.s, sessions ?? [])}` // (a tmux agent out of front: no title in the list, so as last shown)
+    else if (isArrivingTab) title = arriving.label || dirName(arriving.dir) || (arriving.kind ? agentMark(arriving.kind)?.name ?? arriving.kind : '') || title
     const inFront = x.id === front
     const live = cur && x.key === cur.key && frontLive?.key === x.key ? frontLive : null
     const status = live ? live.status : (r?.status ?? 'unknown')
@@ -1233,10 +1289,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     return {
       tab: x,
       title: title || t('nav.agents'),
-      program: r?.a.agent ?? x.program,
+      program: r?.a.agent ?? (isArrivingTab ? arriving.kind : undefined) ?? x.program,
       status,
       mark,
-      ended: inFront ? ended : !e && !!sessions && !summariesMissing && longMissing(x.key), // (in front: as its page says, waited for as one shown)
+      ended: isArrivingTab ? false : inFront ? ended : !e && !!sessions && !summariesMissing && longMissing(x.key), // (in front: as its page says, waited for as one shown)
       address: chatAddress(x),
     }
   })
@@ -1546,6 +1602,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         onQuery={setSideQuery}
         onStarted={started}
         onClosed={handleAgentClosed}
+        starting={arriving && arriving.key === cur.key ? arriving : undefined}
         lead={
           stack ? (
             <button type="button" className="icon-btn agents-chat-back" onClick={toList} aria-label={t('agents.backToList')} title={t('agents.backToList')}>
@@ -1695,7 +1752,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       {newAgent && sessions && (
         <NewAgentDialog
           sessions={sessions}
-          parent={typeof newAgent === 'object' ? newAgent : undefined}
+          parent={typeof newAgent === 'object' && 'sessionId' in newAgent ? newAgent : undefined}
+          initialHostId={typeof newAgent === 'object' && 'hostId' in newAgent ? newAgent.hostId : undefined}
+          initialHostName={typeof newAgent === 'object' && 'hostName' in newAgent ? newAgent.hostName : undefined}
           onDone={started}
           onOpen={(s, pane) => (setNewAgent(false), choose({ s, pane, key: agentKey(s, pane) }, 'tab'))}
           onInstallHerdr={(host) => {
@@ -1927,7 +1986,7 @@ const tmuxBgOf = (e: Entry) => (e.row || e.pane ? {} : readTmuxBg(tmuxCmds, e.ke
 
 // The conversation of one agent, and what is sent to it. Keyed by the
 // agent: nothing of another's (its draft, what was sent, a stop) carries over.
-function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey, onPinTab, onInteract, active, keysActive, isSecondary, primaryKey, splitPane, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, toast, composerEnter, sent, setSent, sending, setSending, draft: shownDraft, setDraftShown, used, lead, onClosed, onStarted, query, onQuery }: {
+function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey, onPinTab, onInteract, active, keysActive, isSecondary, primaryKey, splitPane, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, toast, composerEnter, sent, setSent, sending, setSending, draft: shownDraft, setDraftShown, used, lead, onClosed, onStarted, starting, query, onQuery }: {
   onHead?: (h: AgentsHead | null) => void
   onLiveMark?: (m: { key: string; status: string; mark: AgentStatusMark } | null) => void
   cur: Entry
@@ -1943,7 +2002,8 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
   used: Map<string, Set<number>> // per reading: the turns that confirmed one
   lead?: ReactNode
   onClosed: (key: string) => void // (a pane closed from here: this one's, or another's from its row's menu)
-  onStarted: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent) => void // (a copy of one started: gone to, its first message in its composer)
+  onStarted: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => void // (a copy of one started: gone to, its first message in its composer)
+  starting?: ArrivingAgentState<SessionInfo>
   query: string // the side list's search
   onQuery: (q: string) => void
   onPick: (e: Entry, how?: PickHow) => void
@@ -2081,6 +2141,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
       convoWorkingSince,
     })
   }, [herdr, row, convo.failing, convo.bind, convo.agentStatus, convo.waitingFor, convoWorkingSince])
+  const convoEndedInterrupted = useMemo(() => isInterruptedTurn(convo.entries), [convo.entries])
   // What the bar says of it: reconciled from herdr and the live conversation
   // for a herdr agent; a tmux one's from its process file / log.
   const agent = useMemo((): ConvoAgent | null => {
@@ -2096,22 +2157,65 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
       const bgAgents = st && st !== 'waiting' ? convo.bgAgents : undefined
       const tasks = mergeRowTasks(rowTasks(bgAgents, rawCmds), liveConvoRunning, { blocked: status === 'blocked', endedCmds: liveConvoEndedCmds })
       const cmds = liveRowCmds(tasks, { rawCmds, endedCmds: liveConvoEndedCmds, turnOver: !!st && st !== 'waiting' && status !== 'working', blocked: status === 'blocked' })
-      return { title: convoTitle || convo.bind.title, status, dialog, cmds, tasks, program: convo.bind.agent }
+      const interrupted = status === 'idle' && convoEndedInterrupted
+      return { title: convoTitle || convo.bind.title, status, interrupted, dialog, cmds, tasks, program: convo.bind.agent }
     }
-    if (!row || !reconciled) return null
+    if (!row || !reconciled) {
+      const fallbackProg = convo.bind?.agent || starting?.kind
+      if (!fallbackProg) return null
+      const st = !convo.failing && convo.agentStatus
+      const asks = st === 'waiting' ? answerable(convo.waitingFor) : !!st && asking(convo.entries)
+      const dialog = st === 'waiting' && !asks
+      const status = asks ? 'blocked' : st === 'busy' ? 'working' : st === 'idle' || dialog ? 'idle' : 'unknown'
+      const fallbackTitle =
+        convoTitle ||
+        convo.bind?.title ||
+        starting?.label ||
+        dirName(starting?.dir) ||
+        agentMark(fallbackProg)?.name ||
+        fallbackProg
+      return {
+        title: fallbackTitle,
+        status,
+        dialog,
+        other: readsLog(fallbackProg) ? undefined : fallbackProg,
+        program: fallbackProg,
+      }
+    }
     // (A Codex's: its thread's name, as the gateway has it, before its log's
     // first message, which a session imported or compacted begins with what
     // is no name.)
-    const title = ((isCodex(row.a.agent) || isAgy(row.a.agent)) && row.a.thread_title) || (convo.bind?.pane === row.a.pane_id && convoTitle) || paneName(row.a) || dirName(row.a.cwd)
+    const title = ((isCodex(row.a.agent) || isAgy(row.a.agent)) && row.a.thread_title) || (convo.bind?.pane === row.a.pane_id && convoTitle) || paneName(row.a) || dirName(row.a.cwd) || agentMark(row.a.agent)?.name || row.a.agent
     const tasks = mergeRowTasks(tasksOf(row), liveConvoRunning, { blocked: reconciled.sideStatus === 'blocked', lost: row.lost, endedCmds: liveConvoEndedCmds })
+    const logBound = !row.lost && !convo.failing && convo.bind?.pane === row.a.pane_id
+    const interrupted =
+      !row.lost &&
+      !reconciled.bg &&
+      reconciled.viewStatus !== 'working' &&
+      reconciled.viewStatus !== 'blocked' &&
+      (!!row.a.interrupted || (logBound && convoEndedInterrupted))
+    const viewStatus = interrupted && reconciled.viewStatus === 'done' ? 'idle' : reconciled.viewStatus
     const cmds = liveRowCmds(tasks, { rawCmds: cmdsOf(row), endedCmds: liveConvoEndedCmds, turnOver: reconciled.sideStatus === 'done' || reconciled.sideStatus === 'idle', blocked: reconciled.sideStatus === 'blocked', lost: row.lost })
-    return { where: row.ws === '~' ? '' : row.ws, cwd: row.a.cwd, title, status: reconciled.viewStatus, bg: reconciled.bg, dialog: reconciled.dialog, cmds, tasks, other: readsLog(row.a.agent) ? undefined : row.a.agent, program: row.a.agent }
-  }, [herdr, row, reconciled, convo.bind, convo.agentStatus, convo.waitingFor, convo.bgCmds, convo.bgAgents, convo.failing, convoTitle, convo.entries, liveConvoRunning, liveConvoEndedCmds])
+    return { where: row.ws === '~' ? '' : row.ws, cwd: row.a.cwd, title, status: viewStatus, interrupted, bg: reconciled.bg, dialog: reconciled.dialog, cmds, tasks, other: readsLog(row.a.agent) ? undefined : row.a.agent, program: row.a.agent }
+  }, [herdr, row, reconciled, convo.bind, convo.agentStatus, convo.waitingFor, convo.bgCmds, convo.bgAgents, convo.failing, convoTitle, convo.entries, liveConvoRunning, liveConvoEndedCmds, starting, convoEndedInterrupted])
   // (The tab of the agents' page says which conversation is in front.)
   useEffect(() => {
-    onHead?.(agent ? { title: agent.title ?? '', program: agent.program, status: agent.bg && agent.status !== 'blocked' ? 'bg' : agent.status } : null)
+    onHead?.(
+      agent
+        ? {
+            title: agent.title ?? '',
+            program: agent.program,
+            status:
+              agent.bg && agent.status !== 'blocked'
+                ? 'bg'
+                : agent.interrupted && agent.status !== 'working' && agent.status !== 'blocked'
+                  ? 'interrupted'
+                  : agent.status,
+          }
+        : null,
+    )
     return () => onHead?.(null) // (none in front any more — the last closed, its session gone: the tab says so)
-  }, [onHead, agent?.title, agent?.program, agent?.status, agent?.bg]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [onHead, agent?.title, agent?.program, agent?.status, agent?.bg, agent?.interrupted]) // eslint-disable-line react-hooks/exhaustive-deps
   // (Report the reconciled front-agent status mark back to AgentsChat so the front tab always matches its sidebar row.)
   const liveRowStatus = row ? (reconciled ? reconciled.sideStatus : row.status) : (agent?.status ?? 'unknown')
   const liveRowMark: AgentStatusMark = row
@@ -2330,8 +2434,15 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
         const r = e.row
         const named = ((isCodex(r.a.agent) || isAgy(r.a.agent)) && r.a.thread_title) || (current && convo.bind?.pane === r.a.pane_id && convoTitle) || keptTitle(titles, e) || paneName(r.a)
         const said = named || dirName(r.a.cwd) || r.a.agent
-        const st = current && reconciled ? reconciled.sideStatus : r.status
+        const rawSt = current && reconciled ? reconciled.sideStatus : r.status
         const bg = current && reconciled ? reconciled.bg : (r.lost ? undefined : r.bg)
+        const interrupted =
+          !r.lost &&
+          !bg &&
+          rawSt !== 'working' &&
+          rawSt !== 'blocked' &&
+          (!!r.a.interrupted || (current && !!agent?.interrupted))
+        const st = interrupted && rawSt === 'done' ? 'idle' : rawSt
         const since = current && reconciled ? reconciled.since : (r.lost ? r.a.since : r.bg ? r.a.bg_since : r.a.since)
         const endedForRow = current ? liveConvoEndedCmds : keptEndedCmds(e.s.id, e.pane)
         const tasks = current
@@ -2341,7 +2452,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
         const parentKey = r.lost || !r.a.parent_pane ? undefined : agentKey(e.s, r.a.parent_pane)
         const sameWsParent = !!parentKey && wsByKey.get(parentKey) === r.wsId
         const waitKind = r.lost || bg || st !== 'blocked' ? undefined : r.a.wait_kind || waitKindOfKept(e.s.id, e.pane, r.a.since)
-        return { key: e.key, ...labelOf(e, said, hosts, !!named, sameWsParent), now: r.lost || bg || st !== 'blocked' ? undefined : glanceOf(e.s.id, e.pane, st, r.a.since) || undefined /* (said only of one waiting on the person) */, program: r.a.agent, status: st, liveStatus: st, lost: r.lost, lastStatus: r.lost && r.last && r.last !== 'unknown' ? r.last : undefined, lostAt: r.lost ? r.lostAt : undefined, bg, failed: failedOf(r, st), model: r.lost ? undefined : r.a.model, glance: r.lost || bg ? undefined : () => glanceOf(e.s.id, e.pane, st, r.a.since), cmds, tasks, since, createdAt: r.a.created_at, current, inSplit: !isSecondary && !!splitKey && e.key === splitKey, pinned: pinAt(e.key), projectKey: normalizeProjectPath(r.a.cwd), sessionGroup: sessionGroupOf(e, all), parentKey, lineageSource: r.lost ? undefined : r.a.lineage_source, waitKind, onPick: (how) => onPick(e, how), menu: () => rowMenu.current(e) }
+        return { key: e.key, ...labelOf(e, said, hosts, !!named, sameWsParent), now: r.lost || bg || st !== 'blocked' ? undefined : glanceOf(e.s.id, e.pane, st, r.a.since) || undefined /* (said only of one waiting on the person) */, program: r.a.agent, status: st, liveStatus: st, lost: r.lost, lastStatus: r.lost && r.last && r.last !== 'unknown' ? r.last : undefined, lostAt: r.lost ? r.lostAt : undefined, bg, failed: failedOf(r, st), interrupted, model: r.lost ? undefined : r.a.model, glance: r.lost || bg ? undefined : () => glanceOf(e.s.id, e.pane, st, r.a.since), cmds, tasks, since, createdAt: r.a.created_at, current, inSplit: !isSecondary && !!splitKey && e.key === splitKey, pinned: pinAt(e.key), projectKey: normalizeProjectPath(r.a.cwd), sessionGroup: sessionGroupOf(e, all), parentKey, lineageSource: r.lost ? undefined : r.a.lineage_source, waitKind, onPick: (how) => onPick(e, how), menu: () => rowMenu.current(e) }
       }
       const title = (current && agent?.title) || keptTitle(titles, e) || `${e.s.host_name} · ${sessionWhich(e.s, all)}`
       const tmuxStatus = current && agent ? agent.status : 'unknown'
@@ -2351,7 +2462,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
         ? mergeRowTasks(rowTasks(tmuxBg.agents, tmuxBg.cmds), liveConvoRunning, { blocked: tmuxStatus === 'blocked', endedCmds: endedForRow })
         : mergeRowTasks(rowTasks(tmuxBg.agents, tmuxBg.cmds), undefined, { blocked: tmuxStatus === 'blocked', endedCmds: endedForRow })
       const tmuxCmds = liveRowCmds(tmuxTasks, { rawCmds: tmuxBg.cmds, endedCmds: endedForRow, turnOver: tmuxStatus !== 'working' && tmuxStatus !== 'blocked', blocked: tmuxStatus === 'blocked' })
-      return { key: e.key, title, where: whereOf(e, hosts), program: current ? agent?.program : undefined, status: tmuxStatus, liveStatus: tmuxStatus, cmds: tmuxCmds, tasks: tmuxTasks, since: current && tmuxStatus === 'working' ? convoWorkingSince : undefined, current, inSplit: !isSecondary && !!splitKey && e.key === splitKey, pinned: pinAt(e.key), sessionGroup: sessionGroupOf(e, all), onPick: (how) => onPick(e, how), menu: () => rowMenu.current(e) }
+      return { key: e.key, title, where: whereOf(e, hosts), program: current ? agent?.program : undefined, status: tmuxStatus, liveStatus: tmuxStatus, interrupted: current ? agent?.interrupted : undefined, cmds: tmuxCmds, tasks: tmuxTasks, since: current && tmuxStatus === 'working' ? convoWorkingSince : undefined, current, inSplit: !isSecondary && !!splitKey && e.key === splitKey, pinned: pinAt(e.key), sessionGroup: sessionGroupOf(e, all), onPick: (how) => onPick(e, how), menu: () => rowMenu.current(e) }
     })
     return placedAs ? out.map((r) => (r.current ? { ...r, placeAs: placedAs } : r)) : out
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2482,7 +2593,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     }
     return { decision }
   }
-  const refusal = (e: unknown, apply = true) => {
+  const refusal = (e: unknown, apply = true, forModel = false) => {
     if (!(e instanceof ApiError)) return errorText(e)
     if (apply) applyLive(e.code, convo.bind?.agent, e.extra)
     // (Claude Code's input box not this conversation's: said what to do in the terminal.)
@@ -2490,13 +2601,20 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     if (v) return v
     if (e.code === 'agent_changed') {
       convo.refresh() // (read at once: the gateway looks again for what the pane runs)
-      return t('convo.stopChanged')
+      return t(forModel ? 'convo.err.modelAgentChanged' : 'convo.stopChanged')
     }
     if (e.code === 'not_in_front') return t('convo.notFront')
     if (e.code === 'agent_waiting' && agent?.dialog) return t('agents.dialogOpen')
     // (Of these the gateway says only in English: said here.)
     if (e.code === 'refused') return t('convo.err.refused')
-    if (e.code === 'picker') return t(codex ? 'convo.err.codexPicker' : devin ? 'convo.err.devinPicker' : 'convo.err.picker')
+    if (e.code === 'picker') return t(codex ? 'convo.err.codexPicker' : opencode ? 'convo.err.opencodePicker' : devin ? 'convo.err.devinPicker' : 'convo.err.picker')
+    if (e.code === 'opencode_picker_open') return t('convo.err.opencodePickerOpen')
+    if (e.code === 'dialog_open') return t('convo.err.dialogOpen')
+    if (e.code === 'no_effort') return t('convo.err.noEffort')
+    if (e.code === 'no_model') return t('convo.err.noModel')
+    if (e.code === 'not_taken') return t('convo.err.notTaken')
+    if (e.code === 'cannot_verify') return t('convo.err.noInput')
+    if (e.code === 'no_screen') return t('convo.err.noScreen')
     if (e.code === 'timeout' && devin) return t('convo.err.devinModelTimeout')
     if (e.code === 'devin_check_terminal') return t('convo.err.devinCheckTerminal')
     if (e.code === 'devin_confirm_uncertain') return t('convo.err.devinConfirmUncertain')
@@ -2516,21 +2634,58 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     if (e.code === 'host_error') return t('convo.err.other')
     return errorText(e)
   }
-  const toastRefusal = (e: unknown) => {
+  const toastRefusal = (e: unknown, forModel = false) => {
     const res = e instanceof ApiError ? applyLive(e.code, convo.bind?.agent, e.extra) : undefined
     if (res?.decision === 'draft_card') return
-    toast(refusal(e, false), true, res?.action)
+    toast(refusal(e, false, forModel), true, res?.action)
   }
+  const [recentInterrupt, setRecentInterrupt] = useState<RecentInterrupt | null>(null)
+  const recentInterruptRef = useRef<RecentInterrupt | null>(null)
+  recentInterruptRef.current = recentInterrupt
+  const autoClearedDraftRef = useRef<string>('')
+  // Clear a previous interrupt marker once the agent finishes stopping and
+  // later begins a brand-new working turn (e.g. started directly in terminal).
+  const interruptIdleSeenRef = useRef<{ at: number; idle: boolean }>({ at: 0, idle: false })
+  useEffect(() => {
+    if (!recentInterrupt) {
+      interruptIdleSeenRef.current = { at: 0, idle: false }
+      return
+    }
+    if (interruptIdleSeenRef.current.at !== recentInterrupt.at) {
+      interruptIdleSeenRef.current = { at: recentInterrupt.at, idle: !working }
+      return
+    }
+    if (!working) {
+      interruptIdleSeenRef.current.idle = true
+    } else if (interruptIdleSeenRef.current.idle) {
+      recentInterruptRef.current = null
+      setRecentInterrupt(null)
+    }
+  }, [recentInterrupt, working])
+
   const press = (what: 'stop' | 'now') => {
     const b = convo.bind
     if (!b || (said?.busy && said.bind === bindKey)) return
     onInteract?.()
     const n = ++saidN.current
     const bind = bindKey // (what becomes of it is of that process: another in the pane shows none of it)
+    const lastSentText =
+      sent.findLast((p) => ofThis(p.bind))?.text ??
+      convo.entries.findLast((e) => !e.gone && e.role === 'user')?.parts.map((p) => p.text ?? '').join('\n').trim() ??
+      ''
+    const afterSeq = convo.entries[convo.entries.length - 1]?.seq ?? 0
     setSaid({ what, text: t(what === 'stop' ? 'convo.stopping' : 'convo.sendingNow'), busy: true, n, bind })
     const settle = (text: string) => setSaid((cur) => (cur?.n === n ? { what, text, busy: false, n, bind } : cur))
     api('POST', `/api/sessions/${sid}/conversation/${what === 'stop' ? 'interrupt' : 'send-now'}`, { pane: b.pane, pid: b.pid, start: b.start, session: b.session }, { timeoutMs: PRESS_MS })
-      .then(() => settle(t(what === 'stop' ? 'convo.stopped' : 'convo.sentNow')))
+      .then(() => {
+        if (what === 'stop') {
+          const rec: RecentInterrupt = { bind, text: lastSentText, at: Date.now(), afterSeq }
+          recentInterruptRef.current = rec
+          setRecentInterrupt(rec)
+          autoClearedDraftRef.current = ''
+        }
+        settle(t(what === 'stop' ? 'convo.stopped' : 'convo.sentNow'))
+      })
       .catch((e) => settle(refusal(e)))
   }
   const canPress = bound && working
@@ -2564,6 +2719,16 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
   const opencode = convo.bind?.agent ? convo.bind.agent === 'opencode' : !!row && isOpenCode(row.a.agent)
   const devin = convo.bind?.agent ? convo.bind.agent === 'devin' : !!row && isDevin(row.a.agent)
   const pi = convo.bind?.agent ? convo.bind.agent === 'pi' : !!row && isPi(row.a.agent)
+  const prevHerdrStatusRef = useRef<{ pane: string; status: string }>({ pane: '', status: '' })
+  useEffect(() => {
+    const pane = row?.a.pane_id ?? ''
+    const st = row?.a.status ?? ''
+    const prev = prevHerdrStatusRef.current
+    prevHerdrStatusRef.current = { pane, status: st }
+    if (herdr && active && pane && prev.pane === pane && prev.status === 'working' && (st === 'done' || st === 'idle') && (devin || agy)) {
+      convo.refresh()
+    }
+  }, [herdr, active, row?.a.pane_id, row?.a.status, devin, agy, convo.refresh])
   // (Claude Code's own keys and pickers: not Codex's, OpenCode's, Antigravity's, Devin's, nor pi's.)
   const notClaude = convo.bind?.agent ? convo.bind.agent !== 'claude' : !!row && (isCodex(row.a.agent) || isOpenCode(row.a.agent) || isAgy(row.a.agent) || isDevin(row.a.agent) || isPi(row.a.agent))
 
@@ -2579,7 +2744,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
   // (A Codex's: its collaboration mode, plan or default — Shift+Tab goes from one to the other; its log says it at once.)
   const modeWas = codex ? convo.meta?.collab : convo.meta?.mode
   if (modeNow && (modeNow.bind !== bindKey || modeWas !== modeNow.was || lastSeq > modeNow.last || convo.gen !== modeNow.gen)) setModeNow(null)
-  const canMode = bound && (!notClaude || codex || agy || opencode) && convo.status === 'ready' && !!convo.meta && agent?.status !== 'blocked' && !agent?.other
+  const canMode = bound && (!notClaude || codex || agy || opencode) && (convo.status === 'ready' || (agy && convo.status === 'none' && convo.reason === 'no_log')) && !!convo.meta && agent?.status !== 'blocked' && !agent?.other
   // To the mode picked: Shift+Tab on the host until its screen shows it
   // (one it was not started with is not there: it is left as it was).
   // (The log as it is when a switch is answered: what it says by then is
@@ -2621,6 +2786,10 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
   // only. Only while it is at rest: the picker takes over its input.
   const [models, setModels] = useState<{ list: ModelOpt[] | null; bind: string; at?: number; unread?: boolean; error?: string; byLog?: boolean } | null>(null)
   const [modelBusy, setModelBusy] = useState(false)
+  const [modelSwitchErr, setModelSwitchErr] = useState<{ bind: string; text: string } | null>(null)
+  const [sendErr, setSendErr] = useState<{ bind: string; text: string } | null>(null)
+  if (sendErr && sendErr.bind !== bindKey) setSendErr(null)
+  if (modelSwitchErr && modelSwitchErr.bind !== bindKey) setModelSwitchErr(null)
   // (Said once: a switch here left the default of new sessions changed, as
   // where its request was given up and it was found after.)
   const warnedDefault = useRef(false)
@@ -2629,7 +2798,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     warnedDefault.current = true
     toast(t('convo.err.defaultChanged'), true)
   }, [convo.defaultChanged, toast])
-  const [modelNow, setModelNow] = useState<{ model: string; bind: string; was?: string } | null>(null)
+  const [modelNow, setModelNow] = useState<{ model: string; displayName?: string; bind: string; was?: string } | null>(null)
   if (modelNow && (modelNow.bind !== bindKey || convo.meta?.model !== modelNow.was)) setModelNow(null)
   const canModel = canSwitchModel({ bound, notClaude, codex, agy, opencode, devin, pi, convoStatus: convo.status, agentStatus: agent?.status, other: !!agent?.other })
   const ocPendingModel = isOpenCodeModelPendingSession({ bound, opencode, convoStatus: convo.status, reason: convo.reason, other: !!agent?.other })
@@ -2681,6 +2850,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     onInteract?.()
     const bind = bindKey
     const was = convo.meta?.effort
+    setModelSwitchErr(null)
     setEffortBusy(true)
     own(api<{ effort?: string }>('POST', `/api/sessions/${sid}/conversation/effort`, { ...pressBody(), effort: level }, { timeoutMs: MODEL_MS }))
       .then((r) => {
@@ -2688,7 +2858,11 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
         setEffortNow({ effort: took, bind, was })
         toast(t('convo.effortSet', { e: t(`convo.effort.${took}` as I18nKey) }))
       })
-      .catch((e) => toastRefusal(e))
+      .catch((e) => {
+        const why = refusal(e, false, true)
+        setModelSwitchErr({ bind, text: why })
+        toastRefusal(e, true)
+      })
       .finally(() => setEffortBusy(false))
   }
 
@@ -2697,6 +2871,19 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
   // same via hostname and empty auth, and the gateway already serves Codex
   // lists in one fast path (server cache or models_cache.json).
   const modelCacheKey = agy ? `agy:${cur.s.host_id}` : opencode ? `oc:${cur.s.host_id}` : devin ? `devin:${cur.s.host_id}` : bindKey
+  const retryOnBusy = async <T,>(fn: () => Promise<T>, tries = 2): Promise<T> => {
+    let lastErr: unknown
+    for (let i = 0; i <= tries; i++) {
+      try {
+        return await fn()
+      } catch (e) {
+        lastErr = e
+        if (!(e instanceof ApiError && e.code === 'busy') || i === tries) throw e
+        await new Promise((r) => setTimeout(r, 600 * (i + 1)))
+      }
+    }
+    throw lastErr
+  }
   const openModels = (force = false) => {
     if (!convo.bind || modelBusy) return
     const now = Date.now()
@@ -2714,18 +2901,23 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     // (kept: the list as the gateway kept it, its picker not opened — which
     // of them it is on is not said with it, and is marked by the
     // conversation's own log as that goes: see rowByLog.)
-    own(api<{ models: ModelOpt[]; kept?: boolean; effort?: string }>('POST', `/api/sessions/${sid}/conversation/models`, pressBody(), { timeoutMs: MODEL_MS }))
+    own(retryOnBusy(() => api<{ models: ModelOpt[]; kept?: boolean; effort?: string }>('POST', `/api/sessions/${sid}/conversation/models`, pressBody(), { timeoutMs: MODEL_MS })))
       .then((r) => {
         const at = Date.now()
         if (!codex && r.models?.length) keptModelCache.set(ckey, { list: r.models, at, byLog: !!r.kept })
         setModels((m) => (m?.bind === bind ? { list: r.models, bind, at, byLog: !!r.kept } : m))
+        const liveCur = !r.kept ? r.models?.find((o) => o.current) : undefined
+        if (liveCur && !convo.meta?.model) {
+          const disp = opencode && liveCur.desc && liveCur.desc !== liveCur.label.split('/')[0] ? liveCur.desc : undefined
+          setModelNow((cur) => (cur && cur.bind === bind ? cur : { model: liveCur.label, displayName: disp, bind, was: convo.meta?.model }))
+        }
         if ((agy || devin) && r.effort !== undefined) setEffortNow({ effort: r.effort, bind, was: convo.meta?.effort })
       })
       .catch((e) => {
         // (Said in the menu as well as in the toast: left on "reading" it
         // would look as though the picker were still being waited for.)
         const liveRes = e instanceof ApiError ? applyLive(e.code, convo.bind?.agent, e.extra) : undefined
-        const why = refusal(e, false)
+        const why = refusal(e, false, true)
         setModels((m) => (m?.bind === bind ? { list: null, bind, unread: true, error: why } : m))
         if (liveRes?.decision !== 'draft_card') toast(why, true, liveRes?.action)
       })
@@ -2738,10 +2930,26 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     const ckey = modelCacheKey
     const wasModel = convo.meta?.model
     const wasEffort = convo.meta?.effort
+    const knownDisplay = opencode ? models?.list?.find((o) => o.label === label)?.desc : undefined
+    setModelSwitchErr(null)
     setModelBusy(true)
-    own(api<{ model?: string; effort?: string; restored?: boolean; unconfirmed?: boolean }>('POST', `/api/sessions/${sid}/conversation/model`, { ...pressBody(), model: label, ...(effort ? { effort } : {}) }, { timeoutMs: MODEL_MS }))
+    own(
+      retryOnBusy(() =>
+        api<{ model?: string; display_name?: string; effort?: string; restored?: boolean; unconfirmed?: boolean }>(
+          'POST',
+          `/api/sessions/${sid}/conversation/model`,
+          { ...pressBody(), model: label, ...(effort ? { effort } : {}) },
+          { timeoutMs: MODEL_MS },
+        ),
+      ),
+    )
       .then((r) => {
-        toast(t('convo.modelSet', { m: effort ? `${label} · ${effort}` : label }) + (r.restored ? t('convo.modelRestored') : '') + (r.unconfirmed ? t('convo.modelUnconfirmed') : ''))
+        const effVal = r.effort || effort || ''
+        const effKey = effVal ? (`convo.effort.${effVal.toLowerCase()}` as I18nKey) : null
+        const effShown = effVal ? (['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(effVal.toLowerCase()) ? t(effKey!) : effVal) : ''
+        const displayName = r.display_name || (knownDisplay && knownDisplay !== label.split('/')[0] ? knownDisplay : undefined)
+        const modelShown = displayName || r.model || label
+        toast(t('convo.modelSet', { m: effShown ? `${modelShown} · ${effShown}` : modelShown }) + (r.restored ? t('convo.modelRestored') : '') + (r.unconfirmed ? t('convo.modelUnconfirmed') : ''))
         // (Not said by its log: the list's mark is left where it was, not moved by a guess.)
         // (A list marked by the log — see rowByLog — is marked by it alone: read at once, not at the next tick,
         // for what was just switched to. Nothing is kept here of what was clicked: the log says it, as it says a
@@ -2753,16 +2961,20 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
             if (!codex && next?.length) keptModelCache.set(ckey, { list: next, at: Date.now(), byLog: !!m.byLog })
             return { ...m, list: next }
           })
-          if (agy || opencode || devin || !wasModel || convo.status !== 'ready') {
-            setModelNow({ model: r.model || label, bind, was: wasModel })
-            if (agy || opencode || devin || r.effort || effort) {
+          if (codex || agy || opencode || devin || !wasModel || convo.status !== 'ready') {
+            setModelNow({ model: r.model || label, displayName, bind, was: wasModel })
+            if (codex || agy || opencode || devin || r.effort || effort) {
               setEffortNow({ effort: r.effort ?? effort ?? '', bind, was: wasEffort })
             }
           }
         }
         convo.refresh()
       })
-      .catch((e) => toastRefusal(e))
+      .catch((e) => {
+        const why = refusal(e, false, true)
+        setModelSwitchErr({ bind, text: why })
+        toastRefusal(e, true)
+      })
       .finally(() => setModelBusy(false))
   }
 
@@ -3547,12 +3759,20 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
             if (!at.text) [...at.views][0]?.next() // (any left: looked for again, by a view still there)
           }
           const card = claudeCard.shared() // (the card above its box, read off the same screen)
-          api<{ suggestion: string; card?: ClaudeCard; box_draft?: { text: string; digest: string } }>('POST', `/api/sessions/${sid}/conversation/suggestion`, pressBody(), { timeoutMs: PRESS_MS }).then(
+          api<{ suggestion: string; card?: ClaudeCard; box_draft?: { text: string; digest: string; truncated?: boolean } }>('POST', `/api/sessions/${sid}/conversation/suggestion`, pressBody(), { timeoutMs: PRESS_MS }).then(
             (r) => {
               card?.took(r.card ?? null)
               done(r.suggestion)
               if (!live) return
               if (r.box_draft?.text && r.box_draft?.digest) {
+                if (isInterruptedReturnedDraft({ agent: convo.bind?.agent, bind: bindKey, draft: r.box_draft.text, truncated: r.box_draft.truncated, recent: recentInterruptRef.current })) {
+                  const clearKey = `${bindKey}:${r.box_draft.digest}`
+                  if (autoClearedDraftRef.current !== clearKey) {
+                    autoClearedDraftRef.current = clearKey
+                    void api('POST', `/api/sessions/${sid}/conversation/box-draft`, { ...pressBody(), action: 'clear', digest: r.box_draft.digest }, { timeoutMs: PRESS_MS }).catch(() => {})
+                  }
+                  return
+                }
                 const dismissed = dismissedLiveRef.current.get(bindKey) ?? null
                 if (!sameBlockerReason(dismissed, 'box_draft') && !liveUiNow.current.waits && !liveUiNow.current.panelOpen) {
                   setBlocker((cur) => {
@@ -3667,6 +3887,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     const was = draft // (what is typed meanwhile is a new draft: it stays)
     const shown = normalizeSendText(was)
     onInteract?.()
+    setSendErr(null)
     setSending(true)
     setSentAt(Date.now())
     const last = convo.entries.length ? convo.entries[convo.entries.length - 1] : undefined
@@ -3718,6 +3939,8 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
         if (authGen() !== account) return drop()
         // (The same words were in its box already — put back there by a stop: Enter only.)
         if (r?.in_box) toast(t('convo.inBoxSent'))
+        recentInterruptRef.current = null
+        setRecentInterrupt(null)
         remember(shown)
         // (Queued: said so once it is — Tab pressed — not before: review q-2.)
         mark({ state: 'waiting', ...(queue && b.agent === 'codex' ? { queued: true } : {}) })
@@ -3771,29 +3994,41 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
         }
         if (e instanceof ApiError && (e.code === 'unknown' || e.code === 'network')) {
           // (It is looked for as one sent; the draft comes back until it is seen.)
-          toast(t('agents.sendUnknown'), true, liveHint)
+          const msg = t('agents.sendUnknown')
+          setSendErr({ bind: bindKey, text: msg })
+          toast(msg, true, liveHint)
           putBack()
           mark({ state: 'waiting', was })
         } else {
-          putBack() // (it never went: what was typed comes back, to be sent again)
           drop()
+          putBack() // (it never went: what was typed comes back, to be sent again)
           if (liveRes?.decision === 'draft_card') return
           // (A Codex read with no log, which has begun one since — its first
           // message: not typed to the one it began, which the page has not
           // read yet; read now, to be sent again there.)
           if (e instanceof ApiError && e.code === 'agent_changed' && (b.agent === 'codex' || b.agent === 'agy') && b.session === NO_SESSION) {
             convo.refresh()
-            return toast(t('agents.codexBegun'), true)
+            const msg = t('agents.codexBegun')
+            setSendErr({ bind: bindKey, text: msg })
+            return toast(msg, true)
           }
           // (Words typed in its terminal input: not sent onto them — what to do, said.)
-          if (e instanceof ApiError && e.code === 'draft' && (b.agent === 'codex' || b.agent === 'agy' || b.agent === 'devin')) return toast(t('agents.codexDraft'), true, liveHint)
+          if (e instanceof ApiError && e.code === 'draft' && (b.agent === 'codex' || b.agent === 'agy' || b.agent === 'devin')) {
+            const msg = t('agents.codexDraft')
+            setSendErr({ bind: bindKey, text: msg })
+            return toast(msg, true, liveHint)
+          }
           // (Another agent in the pane now: the page reads it at once — the
           // gateway looks again for it — to be seen before sending there.)
           if (e instanceof ApiError && e.code === 'agent_changed') {
             convo.refresh()
-            return toast(t('agents.changedRefresh'), true)
+            const msg = t('agents.changedRefresh')
+            setSendErr({ bind: bindKey, text: msg })
+            return toast(msg, true)
           }
-          toast(refusal(e, false), true, liveHint)
+          const msg = refusal(e, false)
+          setSendErr({ bind: bindKey, text: msg })
+          toast(msg, true, liveHint)
         }
       })
       .finally(() => {
@@ -4123,43 +4358,50 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
             <button type="button" className="composer-send is-stop" onClick={() => press('stop')} aria-label={t('convo.stop')} title={t('convo.stop') + (isTouch ? '' : ' (Esc)')}>
               <Square size={14} fill="currentColor" strokeWidth={0} />
             </button>
-          ) : (
-            <>
-              {/* (A Codex at work: a message queued after its turn, besides one into it.) */}
-              {codex && working && !!draft.trim() && !sending && !blocked && !up && (
-                <button type="button" className="composer-send is-alt" onClick={() => send(true)} aria-label={t('convo.queueAfter')} title={t('convo.queueAfterHint')}>
-                  <ListPlus size={16} strokeWidth={2} aria-hidden="true" />
-                </button>
-              )}
-              {/* (Claude Code at work: queue this message and interrupt the step to deliver it immediately.) */}
-              {!notClaude && working && !!draft.trim() && !sending && !blocked && !up && (
-                <button
-                  type="button"
-                  className="composer-send is-alt"
-                  onClick={() => send(true)}
-                  aria-label={t('convo.claudeSendNow')}
-                  title={t('convo.claudeSendNowHint') + (isTouch ? '' : ' (' + sendNowKey + ')')}
+          ) : (() => {
+            const tipAgent = codex ? 'codex' : agy ? 'agy' : !notClaude ? 'claude' : 'other'
+            const tipPlan = resolveComposerSendTips({
+              agent: tipAgent,
+              working,
+              hasDraft: !!draft.trim(),
+              canShowAlt: !sending && !blocked && !up,
+              showShortcut: !isTouch,
+              sendKey,
+              sendNowKey,
+            })
+            const fmtTip = (key: I18nKey, shortcut?: string) =>
+              t(key) + (shortcut ? t('convo.sendTip.keyWrap', { key: shortcut }) : '')
+            return (
+              <>
+                {tipPlan.alt && (
+                  <ComposerActionBtn
+                    className={'composer-send is-alt' + (tipPlan.alt.showTextOnWide ? ' is-labeled' : '')}
+                    ariaLabel={t(tipPlan.alt.labelKey)}
+                    tip={fmtTip(tipPlan.alt.tipKey, tipPlan.alt.shortcut)}
+                    onClick={() => send(true)}
+                  >
+                    {tipPlan.alt.kind === 'queueAfter' ? (
+                      <ListPlus size={16} strokeWidth={2} aria-hidden="true" />
+                    ) : (
+                      <>
+                        <CornerRightUp size={15} strokeWidth={2} aria-hidden="true" />
+                        <span className="composer-send-label">{t(tipPlan.alt.labelKey)}</span>
+                      </>
+                    )}
+                  </ComposerActionBtn>
+                )}
+                <ComposerActionBtn
+                  className="composer-send"
+                  ariaLabel={t(tipPlan.primaryLabelKey)}
+                  tip={fmtTip(tipPlan.primaryTipKey, tipPlan.primaryShortcut)}
+                  disabled={sending || !!blocked || (!draft.trim() && !up)}
+                  onClick={() => send()}
                 >
-                  <Zap size={16} strokeWidth={2} aria-hidden="true" />
-                </button>
-              )}
-              {/* (An Antigravity CLI at work: Alt+M or sendNowKey sends immediately into the current turn instead of queuing.) */}
-              {agy && working && !!draft.trim() && !sending && !blocked && !up && (
-                <button
-                  type="button"
-                  className="composer-send is-alt"
-                  onClick={() => send(true)}
-                  aria-label={t('convo.agySendNow')}
-                  title={t('convo.agySendNowHint') + (isTouch ? '' : ' (' + sendNowKey + ')')}
-                >
-                  <Zap size={16} strokeWidth={2} aria-hidden="true" />
-                </button>
-              )}
-            <button type="button" className="composer-send" onClick={() => send()} disabled={sending || !!blocked || (!draft.trim() && !up)} aria-label={t('term.send')} title={t('term.send') + (isTouch ? '' : ' (' + sendKey + ')')}>
-              <ArrowUp size={18} strokeWidth={2} />
-            </button>
-            </>
-          )}
+                  <ArrowUp size={18} strokeWidth={2} />
+                </ComposerActionBtn>
+              </>
+            )
+          })()}
         </div>
       </div>
       {showClaudeBangHint({ draft, isClaude: !notClaude }) && (
@@ -4695,6 +4937,36 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
         </button>
       </>
     ) : undefined
+  const showLocalInterrupt = useMemo(
+    () =>
+      shouldShowLocalInterruptNote({
+        bind: bindKey,
+        recent: recentInterrupt,
+        entries: convo.entries,
+        working,
+        turnCompleted: !!herdr && !!row && !row.lost && row.a.status === 'done',
+      }),
+    [bindKey, recentInterrupt, convo.entries, working, herdr, row],
+  )
+  const shownConvo = useMemo(
+    () =>
+      showLocalInterrupt && convo.status === 'ready'
+        ? {
+            ...convo,
+            entries: [
+              ...convo.entries,
+              {
+                seq: (convo.entries[convo.entries.length - 1]?.seq ?? 0) + 0.5,
+                rev: 0,
+                id: `local-interrupt-${recentInterrupt?.at ?? 0}`,
+                role: 'note' as const,
+                parts: [{ kind: 'text' as const, text: '[Request interrupted by user]' }],
+              },
+            ],
+          }
+        : convo,
+    [convo, showLocalInterrupt, recentInterrupt?.at],
+  )
   // (Files dropped on the conversation go up as picked ones do; disabled for read-only agents.)
   const dropping = (e: React.DragEvent) => !pi && e.dataTransfer.types.includes('Files')
   return (
@@ -4719,7 +4991,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     {dragOver && <div className="term-drop">{t('term.dropHint')}</div>}
     <ConversationView
       onHostHistory={() => setHostHistory(true)}
-      convo={convo}
+      convo={shownConvo}
       agent={agent}
       taskAsked={taskAsked}
       compacting={compacting}
@@ -4806,17 +5078,40 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
       onLook={liveFor(convo.bind?.agent) && convo.bind ? () => setLiveOf(bindKey) : undefined}
       onCopied={() => toast(t('common.copied'))}
       composer={composer}
+      sendError={sendErr?.bind === bindKey ? sendErr.text : undefined}
+      onClearSendError={() => setSendErr(null)}
       onSendNow={!pi && canPress && (!notClaude || agy) ? () => press('now') : undefined}
       sendNow={said?.what === 'now' && said.bind === bindKey ? said.text : undefined}
       sendNowKey={!isTouch && !notClaude ? sendNowKey : undefined}
       mode={{ now: modeNow?.bind === bindKey ? modeNow.mode : undefined, busy: modeBusy, onPick: canMode ? pickMode : undefined, codex, agy, opencode, devin }}
       model={
         canModel || modelBusy
-          ? { list: models?.bind === bindKey ? models.list : null, now: modelNow?.bind === bindKey ? modelNow.model : undefined, unread: models?.bind === bindKey && !!models.unread, error: models?.bind === bindKey ? models.error : undefined, byLog: models?.bind === bindKey && !!models.byLog, fresh: !!models?.at && Date.now() - models.at < 60000, busy: modelBusy, can: canModel, onOpen: () => openModels(false), onRetry: () => openModels(true), onPick: pickModel, of: bindKey, ...(codex ? { efforts: CODEX_EFFORTS } : {}) }
+          ? {
+              list: models?.bind === bindKey ? models.list : null,
+              now: modelNow?.bind === bindKey ? modelNow.model : undefined,
+              displayName: modelNow?.bind === bindKey ? modelNow.displayName : undefined,
+              unread: models?.bind === bindKey && !!models.unread,
+              error: models?.bind === bindKey ? models.error : undefined,
+              switchError: modelSwitchErr?.bind === bindKey ? modelSwitchErr.text : undefined,
+              onClearSwitchError: () => setModelSwitchErr(null),
+              byLog: models?.bind === bindKey && !!models.byLog,
+              fresh: !!models?.at && Date.now() - models.at < 60000,
+              busy: modelBusy,
+              can: canModel,
+              onOpen: () => {
+                setModelSwitchErr(null)
+                openModels(false)
+              },
+              onRetry: () => openModels(true),
+              onPick: pickModel,
+              of: bindKey,
+              ...(codex ? { efforts: CODEX_EFFORTS } : {}),
+            }
           : ocPendingModel
             ? { list: null, fresh: false, busy: false, can: false, lockedNote: t('convo.opencodeModelAfterFirst'), onOpen: () => {}, onPick: () => {}, of: bindKey }
             : undefined
       }
+      starting={!!starting && !row && !convo.bind}
       effort={{ now: effortNow?.bind === bindKey ? effortNow.effort : undefined, busy: effortBusy, can: canEffort, onPick: pickEffort }}
       lead={lead}
       more={more}
@@ -5071,10 +5366,12 @@ function PhoneList({ entries, all, titles, query, onQuery, onPick }: { entries: 
         const said = named || dirName(r.a.cwd) || r.a.agent
         const parentKey = r.lost || !r.a.parent_pane ? undefined : agentKey(e.s, r.a.parent_pane)
         const sameWsParent = !!parentKey && wsByKey.get(parentKey) === r.wsId
+        const phoneInterrupted = !r.lost && !r.bg && r.status !== 'working' && r.status !== 'blocked' && !!r.a.interrupted
+        const phoneSt = phoneInterrupted && r.status === 'done' ? 'idle' : r.status
         const endedForRow = keptEndedCmds(e.s.id, e.pane)
-        const tasks = mergeRowTasks(tasksOf(r), undefined, { blocked: r.status === 'blocked', lost: r.lost, endedCmds: endedForRow })
-        const cmds = liveRowCmds(tasks, { rawCmds: cmdsOf(r), endedCmds: endedForRow, turnOver: r.status === 'done' || r.status === 'idle', blocked: r.status === 'blocked', lost: r.lost })
-        return { key: e.key, ...labelOf(e, said, hosts, !!named, sameWsParent), now: r.lost || r.bg || r.status !== 'blocked' ? undefined : glanceOf(e.s.id, e.pane, r.status, r.a.since) || undefined, program: r.a.agent, status: r.status, liveStatus: r.status, lost: r.lost, lastStatus: r.lost && r.last && r.last !== 'unknown' ? r.last : undefined, lostAt: r.lost ? r.lostAt : undefined, bg: r.lost ? undefined : r.bg, failed: failedOf(r, r.status), model: r.lost ? undefined : r.a.model, glance: r.lost || r.bg ? undefined : () => glanceOf(e.s.id, e.pane, r.status, r.a.since), cmds, tasks, since: r.lost ? r.a.since : r.bg ? r.a.bg_since : r.a.since, createdAt: r.a.created_at, current: false, pinned: pinAt(e.key), projectKey: normalizeProjectPath(r.a.cwd), sessionGroup: sessionGroupOf(e, all), parentKey, lineageSource: r.lost ? undefined : r.a.lineage_source, onPick: () => onPick(e) }
+        const tasks = mergeRowTasks(tasksOf(r), undefined, { blocked: phoneSt === 'blocked', lost: r.lost, endedCmds: endedForRow })
+        const cmds = liveRowCmds(tasks, { rawCmds: cmdsOf(r), endedCmds: endedForRow, turnOver: phoneSt === 'done' || phoneSt === 'idle', blocked: phoneSt === 'blocked', lost: r.lost })
+        return { key: e.key, ...labelOf(e, said, hosts, !!named, sameWsParent), now: r.lost || r.bg || phoneSt !== 'blocked' ? undefined : glanceOf(e.s.id, e.pane, phoneSt, r.a.since) || undefined, program: r.a.agent, status: phoneSt, liveStatus: phoneSt, lost: r.lost, lastStatus: r.lost && r.last && r.last !== 'unknown' ? r.last : undefined, lostAt: r.lost ? r.lostAt : undefined, bg: r.lost ? undefined : r.bg, failed: failedOf(r, phoneSt), interrupted: phoneInterrupted, model: r.lost ? undefined : r.a.model, glance: r.lost || r.bg ? undefined : () => glanceOf(e.s.id, e.pane, phoneSt, r.a.since), cmds, tasks, since: r.lost ? r.a.since : r.bg ? r.a.bg_since : r.a.since, createdAt: r.a.created_at, current: false, pinned: pinAt(e.key), projectKey: normalizeProjectPath(r.a.cwd), sessionGroup: sessionGroupOf(e, all), parentKey, lineageSource: r.lost ? undefined : r.a.lineage_source, onPick: () => onPick(e) }
       }
       const title = keptTitle(titles, e) || `${e.s.host_name} · ${sessionWhich(e.s, all)}`
       const tmuxBg = tmuxBgOf(e)

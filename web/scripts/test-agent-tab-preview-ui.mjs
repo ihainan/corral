@@ -258,6 +258,7 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
   const ReviewPanelStub = (p) => React.createElement('ReviewPanelStub', p)
   const PlanPanelStub = (p) => React.createElement('PlanPanelStub', p)
   const OwnBoxStub = (p) => React.createElement('OwnBoxStub', p)
+  const AmendBoxStub = (p) => React.createElement('AmendBoxStub', p)
   const askHooks = makeHooks()
   const { useDrive } = loadAskCardFns(askHooks)
   const env = {
@@ -299,6 +300,7 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     ReviewPanel: ReviewPanelStub,
     PlanPanel: PlanPanelStub,
     OwnBox: OwnBoxStub,
+    AmendBox: AmendBoxStub,
     PanelWindow: (p) => React.createElement('PanelWindowStub', p),
     AskHookHint: () => null,
     LoadError: () => null,
@@ -330,7 +332,7 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     'env',
     `with (env) {\n${code}\nreturn { useReply, useConfirm, InlineReply }\n}`,
   )(env)
-  return { ...fns, AskPanelStub, OwnBoxStub, PlanPanelStub, ReviewPanelStub, target, screen }
+  return { ...fns, AskPanelStub, OwnBoxStub, AmendBoxStub, PlanPanelStub, ReviewPanelStub, target, screen }
 }
 
 {
@@ -384,12 +386,14 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
   })
   assert.ok(setScreenRef)
 
-  // 1d. Permission card's Yes/No OwnBoxes must receive onTyped!
-  const permOwnBoxes = findAll(tree, (el) => el.type === env2.OwnBoxStub)
-  assert.equal(permOwnBoxes.length, 2, 'permission card should render No and Yes OwnBox')
-  for (const ob of permOwnBoxes) {
-    assert.equal(typeof ob.props.onTyped, 'function', 'permission OwnBox must receive onTyped')
-  }
+  // 1d. Permission card renders a single AmendBox (with onTyped, onNo, onYes) and hides the redundant convo-ask-text form!
+  const permAmendBoxes = findAll(tree, (el) => el.type === env2.AmendBoxStub)
+  assert.equal(permAmendBoxes.length, 1, 'permission card should render one combined AmendBox')
+  assert.equal(typeof permAmendBoxes[0].props.onTyped, 'function', 'permission AmendBox must receive onTyped')
+  assert.equal(typeof permAmendBoxes[0].props.onNo, 'function', 'permission AmendBox must receive onNo')
+  assert.equal(typeof permAmendBoxes[0].props.onYes, 'function', 'permission AmendBox must receive onYes')
+  const extraForms = findAll(tree, (el) => el.type === 'form' && el.props.className?.includes('convo-ask-text'))
+  assert.equal(extraForms.length, 0, 'permission card with AmendBox must not render redundant third convo-ask-text form')
 
   // 2a. Clicking option "1. Yes" while reply request is still pending must pin A IMMEDIATELY!
   const optBtns = findAll(tree, (el) => el.type === 'button' && el.props.className?.includes('convo-ask-opt'))
@@ -418,6 +422,27 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
   capturedKeys[capturedKeys.length - 1]('1')
   assert.ok(interactCalls >= 1, 'pressing answer key must pin immediately')
   assert.equal(tabs[0].preview, undefined)
+
+  // 2c-bis. While screen is still null (loading) or unpainted (no choices/footer yet),
+  //         InlineReply must render common.loading instead of fallback "Press Enter / Esc" buttons!
+  {
+    const loadingHooks = makeHooks()
+    const loadEnv = loadInlineReplyEnv(loadingHooks, { screen: null, opts: [], readState: { kind: 'unknown' }, target })
+    const loadTree = loadEnv.InlineReply({ target, onAnswered: () => {} })
+    assert.equal(loadTree.props.className, 'convo-ask-sent', 'unloaded screen must show loading status, not fallback buttons')
+    assert.equal(loadTree.props.children, 'common.loading')
+  }
+  {
+    const unpaintedScreen = { text: '● Creating empty file approved-2.txt\n  ⎿  $ touch approved-2.txt', digest: 'dig-unpainted' }
+    const unpaintedHooks = makeHooks()
+    const uOrig = unpaintedHooks.useState.bind(unpaintedHooks)
+    let uIdx = 0
+    unpaintedHooks.useState = (init) => (uIdx++ === 2 ? uOrig(unpaintedScreen) : uOrig(init))
+    const uEnv = loadInlineReplyEnv(unpaintedHooks, { screen: unpaintedScreen, opts: [], readState: { kind: 'unknown' }, target })
+    const uTree = uEnv.InlineReply({ target, onAnswered: () => {} })
+    assert.equal(uTree.props.className, 'convo-ask-sent', 'unpainted approval screen must stay in loading state while settling')
+    assert.equal(uTree.props.children, 'common.loading')
+  }
 }
 
 {
@@ -932,6 +957,7 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     setLeaveGuardTerminal: () => {},
     classifyPaneWsMessage: paneWsMod.classifyPaneWsMessage,
     terminalCtrlEnterBytes: sendNowMod.terminalCtrlEnterBytes,
+    remeasureTerminalOnFontLoad: () => () => {},
     createTerminalKeyGate: termKeepMod.createTerminalKeyGate,
     isTerminalBeforeInput: termKeepMod.isTerminalBeforeInput,
     paneFocusAction: () => 'none',

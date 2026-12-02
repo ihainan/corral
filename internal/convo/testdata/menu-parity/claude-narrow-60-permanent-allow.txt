@@ -1,0 +1,18 @@
+────────────────────────────────────────────────────────────
+ Bash command
+
+   touch /home/demo/projects/corral-gateway/internal/web/
+   handlers/out.txt
+   Create output file
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and always allow access to
+      /home/demo/projects/corral-gateway/internal/web/
+      handlers/very-long-workspace-subdir/extra-nested-
+      directory-level/target-config-folder/subpath
+      from this project (permanent rule for all future
+      commands in this directory)
+   3. No
+
+ Esc to cancel · Tab to amend · ctrl+e to explain

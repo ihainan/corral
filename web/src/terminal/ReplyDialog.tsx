@@ -11,7 +11,7 @@ import { agentName, choiceText, lasting, questionText } from './askText'
 import { askLead, readAskScreen, reviewAsDrawn } from './askScreen'
 import { PanelWindow } from './PanelWindow'
 import { ShowTerminal } from './showTerminal'
-import { askOn, AskPanel, OwnBox, planOn, PlanPanel, ReviewPanel, screenCall, useDrive } from './askCard'
+import { AmendBox, askOn, AskPanel, planOn, PlanPanel, ReviewPanel, screenCall, useDrive } from './askCard'
 import { Filled, MaybeSent, NotAsShown, ownWords, permissionAmend } from './ownWords'
 import type { ConvoTool } from './conversation'
 import { AskHookHint, asksFromScreen } from './askHook'
@@ -71,7 +71,7 @@ export interface ReplyTarget {
   // (alive: the one answering still there — else an answer refused as only
   // a countdown went on is not sent again: steadyReply.ts.)
   // once: not sent again so at all.)
-  reply: (body: { digest: string; alive?: () => boolean; once?: boolean } & ({ keys: string[] } | { text: string })) => Promise<unknown>
+  reply: (body: { digest: string; choice?: string; alive?: () => boolean; once?: boolean } & ({ keys: string[] } | { text: string })) => Promise<unknown>
   // (A text only pasted into a prompt's row that takes words, no Enter:
   // the conversation's only — see ownWords.ts.)
   fill?: (body: { digest: string; text: string }) => Promise<unknown>
@@ -120,7 +120,7 @@ export function useReply(target: ReplyTarget, { onLoaded, resizedAt, onSent, onS
   const [screen, setScreen] = useState<Screen | null>(null)
   const [failed, setFailed] = useState(false)
   const [reading, setReading] = useState(false) // the screen is being read (again)
-  const [changed, setChanged] = useState<'' | 'changed' | 'answered' | 'menu'>('')
+  const [changed, setChanged] = useState<'' | 'changed' | 'answered' | 'menu' | 'unreadable'>('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   // What is typed stays with the pane while the dialog is closed or its tab
@@ -187,7 +187,7 @@ export function useReply(target: ReplyTarget, { onLoaded, resizedAt, onSent, onS
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resizedAt])
 
-  const send = async (body: { keys: string[] } | { text: string }) => {
+  const send = async (body: ({ keys: string[]; choice?: string } | { text: string })) => {
     if (!screen || busy) return
     startRef.current?.()
     setBusy(true)
@@ -211,6 +211,8 @@ export function useReply(target: ReplyTarget, { onLoaded, resizedAt, onSent, onS
         setError(t('corrald.unknownResult'))
       } else if (e instanceof ApiError && e.code === 'menu_changed') {
         setChanged('menu')
+      } else if (e instanceof ApiError && e.code === 'menu_unreadable') {
+        setChanged('unreadable')
       } else if (e instanceof ApiError && (e.code === 'screen_changed' || e.code === 'already_answered')) {
         // (herdr's answer says the screen as it is now; the conversation's is read anew.)
         if (typeof e.extra.digest === 'string') setScreen(keepShown({ text: String(e.extra.text ?? ''), digest: e.extra.digest, cut: e.extra.cut === true }))
@@ -245,7 +247,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
       openNow.current = false
     }
   }, [])
-  const confirm = useConfirm(screen, opts, (keys) => void send({ keys }))
+  const confirm = useConfirm(screen, opts, (keys, choice) => void send(choice ? { keys, choice } : { keys }))
   const pre = useRef<HTMLPreElement>(null)
   const [screenOpen, setScreenOpen] = useState(false) // (a menu read off it: the screen behind a button)
   // The end of the screen is where the question is; where the screen is
@@ -254,12 +256,13 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
     if (pre.current) pre.current.scrollTop = whole ? 0 : pre.current.scrollHeight
   }, [screen, screenOpen])
 
+  const asked = screen && agent.agent === 'codex' ? codexAsk(screen.text) : null
   // (What is asked not read off it, all of it: a long patch's start is above its last lines.)
-  const whole = !!screen && !promptBlock(screen.text) && !folds(screen)
+  const whole = !!screen && !promptBlock(screen.text) && !asked && !folds(screen)
   const shown = screen ? (whole ? screen.text : screen.text.split('\n').slice(-shownLines).join('\n')) : ''
   const title = agent.agent || t('reply.terminal')
   const dv = screen && agent.agent === 'devin' ? devinAsk(screen.text) : null
-  const q = dv ? dv.title : screen ? question(screen.text) : ''
+  const q = asked ? asked.question : dv ? dv.title : screen ? question(screen.text) : ''
   // (Only a question of Claude Code's is all its choices: anything else, what
   // it asks to be allowed shows first, as read, else the screen.)
   const block = screen ? promptBlock(screen.text) : null
@@ -269,7 +272,6 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
   const target = herdrTarget(sessionId, agent)
   const [own, setOwn] = useState<{ busy: boolean; error: string; stuck: string }>({ busy: false, error: '', stuck: '' })
   const busy = replying || own.busy // (Enter, Esc and the rest wait for it too — review p11-5)
-  const asked = screen && agent.agent === 'codex' ? codexAsk(screen.text) : null
   const askedKey = screen && agent.agent === 'codex' ? codexQuestionKey(screen.text) : null
   // (Not known what came of the last on a question: the words go nowhere from
   // here — not as a note to whichever choice the cursor is on — while no other
@@ -325,9 +327,9 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
               </button>
             </div>
           )}
-          {changed === 'menu' ? (
+          {changed === 'menu' || changed === 'unreadable' ? (
             <div className="convo-ask-conflict" role="alert">
-              <p className="convo-ask-conflict-text">{t('reply.menuChanged')}</p>
+              <p className="convo-ask-conflict-text">{t(changed === 'unreadable' ? 'reply.menuUnreadable' : 'reply.menuChanged')}</p>
               <button type="button" className="btn btn-sm convo-ask-act" onClick={() => void load()} disabled={busy || reading}>
                 {t('reply.rechoose')}
               </button>
@@ -344,7 +346,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
                 const lasts = lasting(o.label)
                 const danger = lasts === 'danger'
                 return (
-                  <button key={o.key} type="button" className={'reply-choice' + (danger ? ' is-danger' : '') + (confirm.asked === o.key ? ' is-confirm' : '')} disabled={!screen || busy || changed === 'menu'} onClick={() => (cxWords ? codexOwn(Number(o.key), cxWords) : confirm.choose(o.key))}>
+                  <button key={o.key} type="button" className={'reply-choice' + (danger ? ' is-danger' : '') + (confirm.asked === o.key ? ' is-confirm' : '')} disabled={!screen || busy || changed === 'menu' || changed === 'unreadable'} onClick={() => (cxWords ? codexOwn(Number(o.key), cxWords) : confirm.choose(o.key))}>
                     <span className="reply-key" aria-hidden="true">{o.key}</span>
                     {/* (Its words as Claude Code wrote them, where shown in Chinese: on a pointer's rest.) */}
                     <span className="reply-what" title={c.original || undefined}>
@@ -352,7 +354,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
                       {o.desc && <span className="reply-desc">{o.desc}</span>}
                       {lasts && (
                         <span className={'reply-desc ' + (danger ? 'is-danger' : 'is-lasting')}>
-                          {t(confirm.asked === o.key ? (danger ? 'convo.askDangerConfirm' : 'convo.askConfirm') : danger ? 'convo.askDanger' : lasts === 'rule' ? 'convo.askRule' : 'convo.askMode')}
+                          {t(confirm.asked === o.key ? (danger ? 'convo.askDangerConfirm' : 'convo.askConfirm') : danger ? 'convo.askDanger' : lasts === 'rule' ? 'convo.askRule' : lasts === 'install' ? 'convo.askInstall' : 'convo.askMode')}
                         </span>
                       )}
                     </span>
@@ -428,7 +430,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
 // (Of this screen only: another screen's choice of the same number is
 // another choice, asked anew. Enter takes the choice marked on the screen,
 // so it asks as that one does.)
-function useConfirm(screen: { text: string; digest: string } | null, opts: { key: string; label: string; keys?: string[] }[], send: (keys: string[]) => void, onStart?: () => void) {
+function useConfirm(screen: { text: string; digest: string } | null, opts: { key: string; label: string; rawLabel?: string; keys?: string[] }[], send: (keys: string[], choice?: string) => void, onStart?: () => void) {
   const [asked, setAsked] = useState<{ key: string; digest: string } | null>(null)
   const digest = screen?.digest ?? ''
   useEffect(() => {
@@ -442,7 +444,7 @@ function useConfirm(screen: { text: string; digest: string } | null, opts: { key
     const keys = given ?? o?.keys ?? [key] // (a row chosen by the arrows: its own keys — cursorMenu)
     if (o && lasting(o.label) && !(asked?.key === key && asked.digest === digest)) return setAsked({ key, digest })
     setAsked(null)
-    send(keys)
+    send(keys, keys.includes('enter') ? (o?.rawLabel ?? o?.label) : undefined)
   }
   // Enter: the choice marked ("❯ 2."), the last marked on the screen (the
   // menu is at its end; one before it is of earlier output). None told,
@@ -834,20 +836,24 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
     // (Its end: what it asks is drawn last, at the bottom of the screen.)
     if (pre.current) pre.current.scrollTop = pre.current.scrollHeight
   }, [screen, shown, !block])
-  // When the log already has an unfinished AskUserQuestion/ExitPlanMode, Claude
-  // Code may briefly show "Waiting for permission…" or its bare input box before
-  // painting the dialog. Hold off mounting PanelWindow briefly while fast-polling
-  // so herdr's direct pane attach does not trigger a 134->71->134 resize storm.
+  // While an approval/question/trust dialog is first opening, the agent's
+  // session file or herdr status may flip to waiting before the terminal screen
+  // has finished painting the prompt and its choices. Hold off showing raw
+  // terminal fallback (and dangerous bare "Press Enter" buttons) briefly while
+  // fast-polling until choices or a settled dialog footer appear.
   const waitingPaint =
     !!screen &&
     !structured &&
+    !block &&
+    !cx &&
+    !dv &&
+    !folds(screen) &&
     !failed &&
     sent === null &&
-    (logAsks || (!!call && !call.done && call.name === 'ExitPlanMode')) &&
     opts.length === 0 &&
-    !/Enter to (?:select|confirm)|Esc to cancel|Review your answers|Would you like to proceed\?/i.test(screen.text)
+    !/Enter to (?:select|confirm|continue)|Esc to cancel|Esc to skip|Review your answers|Would you like to proceed\?|Tab to amend|↑↓ select|↑\/↓ Navigate/i.test(screen.text)
   const [paintGaveUp, setPaintGaveUp] = useState(false)
-  const paintKey = call?.id ?? ''
+  const paintKey = waitSince ? `@${waitSince}` : (call?.id ?? pending?.id ?? target.key)
   useEffect(() => {
     setPaintGaveUp(false)
   }, [paintKey])
@@ -860,15 +866,13 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
     const reread = () => {
       if (!stopped && !document.hidden) void loadNow.current()
     }
-    const t1 = setTimeout(reread, 250)
-    const t2 = setTimeout(reread, 650)
+    const timers = [250, 600, 1100, 1800, 2600].map((ms) => setTimeout(reread, ms))
     const giveUp = setTimeout(() => {
       if (!stopped) setPaintGaveUp(true)
-    }, 1200)
+    }, 3500)
     return () => {
       stopped = true
-      clearTimeout(t1)
-      clearTimeout(t2)
+      for (const tm of timers) clearTimeout(tm)
       clearTimeout(giveUp)
     }
   }, [settlingAsk, active])
@@ -903,9 +907,9 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
   const [armedFor, setArmedFor] = useState('')
   const arm = () => setArmedFor(screen?.digest ?? '')
   const armed = !!screen && armedFor === screen.digest
-  const confirm = useConfirm(screen, opts, (keys) => void send({ keys }), act)
+  const confirm = useConfirm(screen, opts, (keys, choice) => void send(choice ? { keys, choice } : { keys }), act)
   // (The card drawn from the log answers by its own steps: no keys here.)
-  const ready = sent === null && !!screen && !busy && !failed && changed !== 'menu' && armedFor === screen.digest && !structured
+  const ready = sent === null && !!screen && !busy && !failed && changed !== 'menu' && changed !== 'unreadable' && armedFor === screen.digest && !structured
   const cardRef = useRef<HTMLDivElement>(null)
   // (Not while the terminal itself is shown for it: its keys are the terminal's
   // — taken here first, a digit or Esc pressed there went nowhere.)
@@ -917,7 +921,7 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
     else confirm.choose(k)
   })
   if (sent !== null) return <p className="convo-ask-sent" role="status">{t('convo.answeredHere')}</p>
-  if (settlingAsk) return <p className="convo-ask-sent" role="status">{t('common.loading')}</p>
+  if (settlingAsk || (!screen && !failed)) return <p className="convo-ask-sent" role="status">{t('common.loading')}</p>
   // (What it asks not made out: the terminal itself, with its colours and its
   // layout, keys going to it. Not the words of a screen and two buttons: that
   // was a third way of showing it, worse than either.)
@@ -1015,7 +1019,7 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
           <pre className="convo-ask-block">{logged.what}</pre>
         </div>
       )}
-      {cx && cx.kind !== 'question' && cx.lines.length > 0 && <Asked lines={cx.lines} />}
+      {cx && cx.kind !== 'question' && (cx.lines.length > 0 || !!cx.reason) && <Asked lines={cx.lines} reason={cx.reason} />}
       {dv && dv.lines.length > 0 && <Asked lines={dv.lines} head={dv.kind === 'exec' ? 'Bash command' : undefined} />}
       {/* (Not where its choices were read, as an arrow list's rows: the screen is there for what the question is about, not as a warning — 11-15.) */}
       {((needScreen && !(opts.length > 0 && opts.every((o) => o.keys))) || !!screen?.cut) && !failed && <p className="convo-ask-unread">{t(screen?.cut ? 'reply.cut' : 'convo.askUnread')}</p>}
@@ -1024,9 +1028,9 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
         <LoadError onRetry={() => void load()} />
       ) : (
         <>
-          {changed === 'menu' ? (
+          {changed === 'menu' || changed === 'unreadable' ? (
             <div className="convo-ask-conflict" role="alert">
-              <p className="convo-ask-conflict-text">{t('reply.menuChanged')}</p>
+              <p className="convo-ask-conflict-text">{t(changed === 'unreadable' ? 'reply.menuUnreadable' : 'reply.menuChanged')}</p>
               <button type="button" className="btn btn-sm convo-ask-act" onClick={() => void load()} disabled={busy || reading}>
                 {t('reply.rechoose')}
               </button>
@@ -1044,7 +1048,7 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
                 const lasts = lasting(o.label)
                 const danger = lasts === 'danger'
                 return (
-                  <button key={o.key} type="button" className={'convo-ask-opt' + (danger ? ' is-danger' : '') + (confirm.asked === o.key ? ' is-confirm' : '')} disabled={!screen || busy || changed === 'menu'} onClick={() => (cxWords ? codexOwn(Number(o.key), cxWords) : confirm.choose(o.key))}>
+                  <button key={o.key} type="button" className={'convo-ask-opt' + (danger ? ' is-danger' : '') + (confirm.asked === o.key ? ' is-confirm' : '')} disabled={!screen || busy || changed === 'menu' || changed === 'unreadable'} onClick={() => (cxWords ? codexOwn(Number(o.key), cxWords) : confirm.choose(o.key))}>
                     <span className="convo-ask-key is-num" aria-hidden="true">{o.key}</span>
                     {/* (Its words as Claude Code wrote them, where shown in Chinese: on a pointer's rest.) */}
                     <span className="convo-ask-what" title={c.original || undefined}>
@@ -1052,7 +1056,7 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
                       {o.desc && <span className="convo-ask-desc">{o.desc}</span>}
                       {lasts && (
                         <span className={'convo-ask-desc ' + (danger ? 'is-danger' : 'is-lasting')}>
-                          {t(confirm.asked === o.key ? (danger ? 'convo.askDangerConfirm' : 'convo.askConfirm') : danger ? 'convo.askDanger' : lasts === 'rule' ? 'convo.askRule' : 'convo.askMode')}
+                          {t(confirm.asked === o.key ? (danger ? 'convo.askDangerConfirm' : 'convo.askConfirm') : danger ? 'convo.askDanger' : lasts === 'rule' ? 'convo.askRule' : lasts === 'install' ? 'convo.askInstall' : 'convo.askMode')}
                         </span>
                       )}
                     </span>
@@ -1062,54 +1066,60 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
             </div>
           )}
           {(() => {
-            // (Claude Code's permission, amend offered: Yes and No with the person's words.)
-            if (!target.fill || !screen || !/Tab to amend/.test(screen.text) || amendStuck) return null
-            const yes = opts.find((o) => /^Yes$/.test(o.label))
-            const no = opts.find((o) => /^No$/.test(o.label))
-            if (!yes && !no) return null
+            // (Claude Code's permission, amend offered: one note input + explicit Deny/Allow buttons,
+            // replacing the redundant third free-text form below.)
+            const canAmend = !!target.fill && !!screen && /Tab to amend/.test(screen.text) && !amendStuck
+            const amendYes = canAmend ? opts.find((o) => /^Yes$/.test(o.label)) : undefined
+            const amendNo = canAmend ? opts.find((o) => /^No$/.test(o.label)) : undefined
+            const showAmend = !!(amendYes || amendNo)
+            if (showAmend) {
+              return (
+                <AmendBox
+                  keep={call?.id ? `${target.key} ${call.id} amend` : undefined}
+                  busy={busy}
+                  onTyped={onTyped}
+                  onNo={amendNo ? (w) => amend(Number(amendNo.key), false, w) : undefined}
+                  onYes={amendYes ? (w) => amend(Number(amendYes.key), true, w) : undefined}
+                />
+              )
+            }
+            if (dv) return null
             return (
-              <>
-                {/* (No with words first: the usual way to steer it — workbench 11-23.) */}
-                {no && <OwnBox label={t('own.noWith')} keep={call?.id ? `${target.key} ${call.id} no` : undefined} busy={busy} onTyped={onTyped} onGo={(w) => amend(Number(no.key), false, w)} />}
-                {yes && <OwnBox label={t('own.yesWith')} keep={call?.id ? `${target.key} ${call.id} yes` : undefined} busy={busy} onTyped={onTyped} onGo={(w) => amend(Number(yes.key), true, w)} />}
-              </>
+              <form
+                className="convo-ask-text"
+                onSubmit={
+                  cxq
+                    ? (e) => {
+                        e.preventDefault()
+                        if (cxOther && cxWords) codexOwn(Number(cxOther.key), cxWords)
+                      }
+                    : submit
+                }
+              >
+                <input
+                  className="input"
+                  value={text}
+                  maxLength={2000}
+                  disabled={cxStuck}
+                  placeholder={t(cxq && !cxOther ? 'convo.askCodexNote' : opts.length > 0 ? 'convo.askOwnText' : 'convo.askText')}
+                  aria-label={t(cxq && !cxOther ? 'convo.askCodexNote' : opts.length > 0 ? 'convo.askOwnText' : 'convo.askText')}
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  onChange={(e) => {
+                    const v = normalizeInlineText(e.target.value)
+                    setText(v)
+                    // (Typing an answer is using the conversation: a preview tab is kept open, as the box's.)
+                    if (v.trim()) onTyped?.()
+                  }}
+                />
+                {!(cxq && !cxOther) && (
+                  <button className="btn" disabled={!screen || busy || cxStuck || !cleanText}>
+                    {t('reply.send')}
+                  </button>
+                )}
+              </form>
             )
           })()}
-          {!dv && (
-          <form
-            className="convo-ask-text"
-            onSubmit={
-              cxq
-                ? (e) => {
-                    e.preventDefault()
-                    if (cxOther && cxWords) codexOwn(Number(cxOther.key), cxWords)
-                  }
-                : submit
-            }
-          >
-            <input
-              className="input"
-              value={text}
-              maxLength={2000}
-              disabled={cxStuck}
-              placeholder={t(cxq && !cxOther ? 'convo.askCodexNote' : opts.length > 0 ? 'convo.askOwnText' : 'convo.askText')}
-              aria-label={t(cxq && !cxOther ? 'convo.askCodexNote' : opts.length > 0 ? 'convo.askOwnText' : 'convo.askText')}
-              autoCapitalize="none"
-              autoCorrect="off"
-              onChange={(e) => {
-                const v = normalizeInlineText(e.target.value)
-                setText(v)
-                // (Typing an answer is using the conversation: a preview tab is kept open, as the box's.)
-                if (v.trim()) onTyped?.()
-              }}
-            />
-            {!(cxq && !cxOther) && (
-              <button className="btn" disabled={!screen || busy || cxStuck || !cleanText}>
-                {t('reply.send')}
-              </button>
-            )}
-          </form>
-          )}
           {cxq && cxWords && <p className="convo-ask-hint">{t(cxOther ? 'convo.askCodexOwn' : 'convo.askCodexNoteHint')}</p>}
           {/* (The keys, on a line of their own: words, not to be taken for buttons. Only
               once the card is in hand do they answer it: said so till then.) */}

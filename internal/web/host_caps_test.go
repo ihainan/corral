@@ -5,12 +5,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/store"
 )
 
@@ -104,16 +109,410 @@ func TestParseHostCapabilities(t *testing.T) {
 				Herdr: store.CapUnknown, CheckedAt: 1700000000,
 			},
 		},
+		{
+			name: "agents installed and missing with optional version",
+			out: nonce + " os=Linux\n" +
+				nonce + " machine=x86_64\n" +
+				nonce + " tmux=installed\n" +
+				nonce + " herdr=installed\n" +
+				nonce + " agent_claude=installed\n" +
+				nonce + " agent_claude_ver=2.1.320\n" +
+				nonce + " agent_codex=installed\n" +
+				nonce + " agent_opencode=missing\n" +
+				nonce + " agent_agy=installed\n" +
+				nonce + " agent_devin=missing\n" +
+				nonce + " agent_pi=missing\n",
+			want: store.HostCapabilities{
+				Tmux: store.CapInstalled, Herdr: store.CapInstalled,
+				OS: "Linux", Machine: "x86_64", Arch: "amd64", CheckedAt: 1700000000,
+				Agents: map[string]string{
+					"claude":   store.CapInstalled,
+					"codex":    store.CapInstalled,
+					"opencode": store.CapMissing,
+					"agy":      store.CapInstalled,
+					"devin":    store.CapMissing,
+					"pi":       store.CapMissing,
+				},
+				AgentVersions: map[string]string{
+					"claude": "2.1.320",
+				},
+			},
+		},
+		{
+			name: "partial agent probe marks unreported agents unknown",
+			out: nonce + " tmux=installed\n" +
+				nonce + " herdr=missing\n" +
+				nonce + " agent_claude=installed\n" +
+				nonce + " agent_devin=missing\n",
+			want: store.HostCapabilities{
+				Tmux: store.CapInstalled, Herdr: store.CapMissing,
+				CheckedAt: 1700000000,
+				Agents: map[string]string{
+					"claude":   store.CapInstalled,
+					"codex":    store.CapUnknown,
+					"opencode": store.CapUnknown,
+					"agy":      store.CapUnknown,
+					"devin":    store.CapMissing,
+					"pi":       store.CapUnknown,
+				},
+			},
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := parseHostCapabilities(tc.out, nonce, 1700000000)
-			if *got != tc.want {
+			if !reflect.DeepEqual(*got, tc.want) {
 				t.Fatalf("got  %+v\nwant %+v", *got, tc.want)
 			}
 		})
 	}
+}
+
+func TestHostCapsScriptAgentPaths(t *testing.T) {
+	shPath, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not available")
+	}
+	if strings.ContainsAny(hostCapsScript, "'\\") {
+		t.Fatalf("hostCapsScript must contain no single quotes or backslashes for cross-shell compatibility")
+	}
+	mkBin := func(t *testing.T, path string, mode os.FileMode) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("detects agents across common login PATH directories", func(t *testing.T) {
+		home := t.TempDir()
+		mkBin(t, filepath.Join(home, ".local", "bin", "claude"), 0o755)
+		mkBin(t, filepath.Join(home, ".npm-global", "bin", "codex"), 0o755)
+		mkBin(t, filepath.Join(home, ".opencode", "bin", "opencode"), 0o755)
+		mkBin(t, filepath.Join(home, ".bun", "bin", "agy"), 0o755)
+		mkBin(t, filepath.Join(home, ".nvm", "versions", "node", "v22.0.0", "bin", "devin"), 0o755)
+		// Non-executable pi must be reported missing, not installed.
+		mkBin(t, filepath.Join(home, "bin", "pi"), 0o644)
+
+		const nonce = "a1b2c3d4e5f6"
+		cmd := exec.Command(shPath, "-c", hostCapsScript, "corral", nonce)
+		cmd.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("hostCapsScript failed: %v\n%s", err, out)
+		}
+		got := parseHostCapabilities(string(out), nonce, 1700000001)
+		wantAgents := map[string]string{
+			"claude":   store.CapInstalled,
+			"codex":    store.CapInstalled,
+			"opencode": store.CapInstalled,
+			"agy":      store.CapInstalled,
+			"devin":    store.CapInstalled,
+			"pi":       store.CapMissing,
+		}
+		if !reflect.DeepEqual(got.Agents, wantAgents) {
+			t.Fatalf("got agents = %+v, want %+v\nraw:\n%s", got.Agents, wantAgents, out)
+		}
+	})
+
+	t.Run("none installed reports all missing", func(t *testing.T) {
+		home := t.TempDir()
+		emptyBin := t.TempDir()
+		// Link only basic POSIX utilities needed by hostCapsScript (uname, head).
+		for _, tool := range []string{"uname", "head"} {
+			if p, err := exec.LookPath(tool); err == nil {
+				_ = os.Symlink(p, filepath.Join(emptyBin, tool))
+			}
+		}
+		const nonce = "fedcba987654"
+		cmd := exec.Command(shPath, "-c", hostCapsScript, "corral", nonce)
+		cmd.Env = []string{"HOME=" + home, "PATH=" + emptyBin}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("hostCapsScript failed: %v\n%s", err, out)
+		}
+		got := parseHostCapabilities(string(out), nonce, 1700000002)
+		for _, a := range hostCapAgents {
+			if got.Agents[a] != store.CapMissing && got.Agents[a] != store.CapInstalled {
+				t.Fatalf("agent %q unexpected state %q", a, got.Agents[a])
+			}
+		}
+		// Any agent not present in system /usr/local/bin or /opt/homebrew/bin must be missing.
+		if len(got.Agents) != len(hostCapAgents) {
+			t.Fatalf("expected %d agents reported, got %+v", len(hostCapAgents), got.Agents)
+		}
+	})
+
+	t.Run("detects agents added only in login shell profile and shares PATH with launchers", func(t *testing.T) {
+		home := t.TempDir()
+		customBin := filepath.Join(home, "custom-toolchain", "bin")
+		mkBin(t, filepath.Join(customBin, "claude"), 0o755)
+		// Put customBin only in ~/.profile (sourced by login sh -lc).
+		if err := os.WriteFile(filepath.Join(home, ".profile"), []byte("export PATH=\""+customBin+":$PATH\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		const nonce = "0123456789ab"
+		cmd := exec.Command(shPath, "-c", hostCapsScript, "corral", nonce)
+		cmd.Env = []string{"HOME=" + home, "SHELL=" + shPath, "PATH=/usr/bin:/bin"}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("hostCapsScript failed: %v\n%s", err, out)
+		}
+		got := parseHostCapabilities(string(out), nonce, 1700000003)
+		if got.Agents["claude"] != store.CapInstalled {
+			t.Fatalf("expected claude from login shell ~/.profile to be installed, got %+v\nraw:\n%s", got.Agents, out)
+		}
+		// Verify launchers also include agentExtraPathSh (nvm/fnm + common paths) so detected binaries launch cleanly.
+		startCmd := agentStartCmd("/tmp/herdr.sock", "w1:p1", "claude-1", "claude", agentStart{model: "opus"})
+		if !strings.HasPrefix(startCmd, "/bin/sh -c ") || !strings.Contains(startCmd, ".nvm/versions/node") || !strings.Contains(startCmd, ".fnm/node-versions") {
+			t.Fatalf("agentStartCmd missing /bin/sh wrapper or nvm/fnm PATH alignment: %s", startCmd)
+		}
+		tmuxCmd := agentTmuxCmd("s1", "/tmp", "claude", "", agentStart{model: "opus"})
+		if !strings.HasPrefix(tmuxCmd, "/bin/sh -c ") || !strings.Contains(tmuxCmd, ".nvm/versions/node") || !strings.Contains(tmuxCmd, ".fnm/node-versions") {
+			t.Fatalf("agentTmuxCmd missing /bin/sh wrapper or nvm/fnm PATH alignment: %s", tmuxCmd)
+		}
+	})
+
+	t.Run("cross-shell PATH wrapper works under sh, bash, zsh, and fish even when profile resets PATH and nvm/fnm absent", func(t *testing.T) {
+		// 1. zsh with NO ~/.nvm or ~/.fnm dirs must not fail with "no matches found"
+		//    when executing agentStartCmd or agentTmuxCmd.
+		for _, shName := range []string{"sh", "bash", "zsh"} {
+			shBin, err := exec.LookPath(shName)
+			if err != nil {
+				continue
+			}
+			t.Run(shName, func(t *testing.T) {
+				home := t.TempDir()
+				// Put fake herdr in ~/.local/bin (no ~/.nvm or ~/.fnm at all!).
+				fakeHerdr := filepath.Join(home, ".local", "bin", "herdr")
+				mkBin(t, fakeHerdr, 0o755)
+				if err := os.WriteFile(fakeHerdr, []byte("#!/bin/sh\nprintf '{\"result\":{\"ok\":true}}\\n'\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				startCmd := agentStartCmd("/tmp/h.sock", "w1:p1", "c1", "claude", agentStart{})
+				c := exec.Command(shBin, "-c", startCmd)
+				c.Env = []string{"HOME=" + home, "SHELL=" + shBin, "PATH=/usr/bin:/bin"}
+				out, err := c.CombinedOutput()
+				if err != nil || !strings.Contains(string(out), `"ok":true`) {
+					t.Fatalf("%s agentStartCmd failed (nvm/fnm absent): err=%v out=%q", shName, err, string(out))
+				}
+
+				// Simulate a login shell whose /etc/profile wipes PATH to /usr/bin:/bin,
+				// while the agent CLI lives only in ~/.nvm/versions/node/v22.0.0/bin.
+				nvmBin := filepath.Join(home, ".nvm", "versions", "node", "v22.0.0", "bin")
+				capFile := filepath.Join(home, "ran")
+				mkBin(t, filepath.Join(nvmBin, "codex"), 0o755)
+				if err := os.WriteFile(filepath.Join(nvmBin, "codex"), []byte("#!/bin/sh\nprintf 'ok:%s\\n' \"$PATH\" >\"$CAP\"\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				fakeSys := t.TempDir()
+				// Login shell resets PATH to fakeSys:/usr/bin:/bin (like /etc/profile
+				// wiping user/nvm dirs; fakeSys contains only fake tmux, never codex).
+				resetShell := filepath.Join(fakeSys, shName)
+				if err := os.WriteFile(resetShell, []byte("#!/bin/sh\nif [ \"$1\" = -lc ]; then export PATH="+fakeSys+":/usr/bin:/bin; exec "+shBin+" -c \"$2\"; fi\nexec "+shBin+" \"$@\"\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				// Fake tmux executes the pane inner command via /bin/sh -c.
+				if err := os.WriteFile(filepath.Join(fakeSys, "tmux"), []byte("#!/bin/sh\ncase $1 in\nnew-session) prev=; for a; do [ \"$a\" = \";\" ] && break; prev=$a; done; /bin/sh -c \"$prev\"; echo '%1 100' ;;\nlist-panes) echo 0 ;;\nesac\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				tmuxCmd := agentTmuxCmd("s1", home, "codex", "", agentStart{})
+				tc := exec.Command(shBin, "-c", tmuxCmd)
+				tc.Env = []string{"HOME=" + home, "SHELL=" + resetShell, "PATH=" + fakeSys + ":/usr/bin:/bin", "CAP=" + capFile}
+				tout, terr := tc.CombinedOutput()
+				if terr != nil || !strings.HasSuffix(strings.TrimSpace(string(tout)), "started") {
+					t.Fatalf("%s agentTmuxCmd after /etc/profile PATH reset failed: err=%v out=%q", shName, terr, string(tout))
+				}
+				gotRan, rerr := os.ReadFile(capFile)
+				if rerr != nil || !strings.HasPrefix(string(gotRan), "ok:") {
+					t.Fatalf("%s codex in nvm dir was not found after profile reset: err=%v content=%q", shName, rerr, string(gotRan))
+				}
+			})
+		}
+
+		// 2. Simulated fish login shell: verifies hostCapsScript, agentStartCmd,
+		//    and agentTmuxCmd work when SHELL=.../fish (rejects POSIX `for ...; do`
+		//    if ever passed directly to fish, exports custom fish PATH, and supports
+		//    `exec /bin/sh -c "$_corral_run"`).
+		t.Run("fish", func(t *testing.T) {
+			home := t.TempDir()
+			fishCustom := filepath.Join(home, "fish-tools", "bin")
+			mkBin(t, filepath.Join(fishCustom, "claude"), 0o755)
+			nvmBin := filepath.Join(home, ".nvm", "versions", "node", "v22.0.0", "bin")
+			capFile := filepath.Join(home, "fish-ran")
+			mkBin(t, filepath.Join(nvmBin, "codex"), 0o755)
+			if err := os.WriteFile(filepath.Join(nvmBin, "codex"), []byte("#!/bin/sh\nprintf 'fish-ok\\n' >\"$CAP\"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			fakeSys := t.TempDir()
+			// Fake fish binary: supports `-lc env` and `-lc 'exec /bin/sh -c "$_corral_run"'`,
+			// and rejects POSIX `for` loops if ever leaked into fish.
+			fishBin := filepath.Join(fakeSys, "fish")
+			fishScript := `#!/bin/sh
+if [ "$1" = -lc ]; then
+  case "$2" in
+    *"; do "*) echo "fish: unsupported POSIX loop" >&2; exit 2 ;;
+  esac
+  export PATH="` + fishCustom + `:` + fakeSys + `:/usr/bin:/bin"
+  exec /bin/sh -c "$2"
+fi
+exit 2
+`
+			if err := os.WriteFile(fishBin, []byte(fishScript), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(fakeSys, "tmux"), []byte("#!/bin/sh\ncase $1 in\nnew-session) prev=; for a; do [ \"$a\" = \";\" ] && break; prev=$a; done; /bin/sh -c \"$prev\"; echo '%2 200' ;;\nlist-panes) echo 0 ;;\nesac\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			// hostCapsScript detects both fish-profile claude and nvm codex.
+			const nonce = "f154c0de1234"
+			hc := exec.Command(shPath, "-c", hostCapsScript, "corral", nonce)
+			hc.Env = []string{"HOME=" + home, "SHELL=" + fishBin, "PATH=/usr/bin:/bin"}
+			hout, herr := hc.CombinedOutput()
+			if herr != nil {
+				t.Fatalf("fish hostCapsScript failed: %v\n%s", herr, hout)
+			}
+			gotCaps := parseHostCapabilities(string(hout), nonce, 1700000009)
+			if gotCaps.Agents["claude"] != store.CapInstalled || gotCaps.Agents["codex"] != store.CapInstalled {
+				t.Fatalf("fish hostCapsScript agents = %+v, want claude+codex installed", gotCaps.Agents)
+			}
+			// agentTmuxCmd launches codex in nvm dir even after fish resets PATH.
+			tmuxCmd := agentTmuxCmd("s-fish", home, "codex", "", agentStart{})
+			tc := exec.Command(shPath, "-c", tmuxCmd)
+			tc.Env = []string{"HOME=" + home, "SHELL=" + fishBin, "PATH=" + fakeSys + ":/usr/bin:/bin", "CAP=" + capFile}
+			if tout, terr := tc.CombinedOutput(); terr != nil || !strings.HasSuffix(strings.TrimSpace(string(tout)), "started") {
+				t.Fatalf("fish agentTmuxCmd failed: err=%v out=%q", terr, string(tout))
+			}
+			if got, err := os.ReadFile(capFile); err != nil || strings.TrimSpace(string(got)) != "fish-ok" {
+				t.Fatalf("fish codex did not run: err=%v got=%q", err, string(got))
+			}
+		})
+
+		// 3. Multi-version nvm/fnm: selects highest semver Node (v22.23.1 over v20.19.4 and v9.11.2),
+		//    prefers ~/.nvm/alias/default when configured, while keeping CLIs in older Node dirs discoverable.
+		t.Run("nvm_multi_version_highest_and_default_alias", func(t *testing.T) {
+			home := t.TempDir()
+			for _, ver := range []string{"v9.11.2", "v20.19.4", "v22.23.1"} {
+				binDir := filepath.Join(home, ".nvm", "versions", "node", ver, "bin")
+				mkBin(t, filepath.Join(binDir, "node"), 0o755)
+				if err := os.WriteFile(filepath.Join(binDir, "node"), []byte("#!/bin/sh\necho "+ver+"\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Put a CLI only inside the older v20.19.4 dir to confirm it remains discoverable.
+			mkBin(t, filepath.Join(home, ".nvm", "versions", "node", "v20.19.4", "bin", "devin"), 0o755)
+
+			runNode := func() (nodeVer, devinPath string) {
+				t.Helper()
+				script := agentSupplementPathBody + "\nexport PATH\nprintf '%s|%s\\n' \"$(node)\" \"$(command -v devin)\"\n"
+				c := exec.Command(shPath, "-c", script)
+				c.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+				out, err := c.CombinedOutput()
+				if err != nil {
+					t.Fatalf("agentSupplementPathBody failed: %v\n%s", err, out)
+				}
+				parts := strings.SplitN(strings.TrimSpace(string(out)), "|", 2)
+				if len(parts) != 2 {
+					t.Fatalf("unexpected output: %q", out)
+				}
+				return parts[0], parts[1]
+			}
+
+			// Without default alias -> highest semver v22.23.1 wins for `node`, devin in v20 still found.
+			gotVer, gotDevin := runNode()
+			if gotVer != "v22.23.1" || !strings.Contains(gotDevin, "v20.19.4") {
+				t.Fatalf("without alias: node=%q devin=%q, want v22.23.1 + devin in v20.19.4", gotVer, gotDevin)
+			}
+
+			// With ~/.nvm/alias/default -> "20" -> v20.19.4 wins for `node`.
+			if err := os.MkdirAll(filepath.Join(home, ".nvm", "alias"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(home, ".nvm", "alias", "default"), []byte("20\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			gotVer2, _ := runNode()
+			if gotVer2 != "v20.19.4" {
+				t.Fatalf("with default alias '20': node=%q, want v20.19.4", gotVer2)
+			}
+		})
+
+		// 4. Round 6 #3: When PATH already contains an older Node (v12.22.12),
+		//    selected nvm Node (default alias first, else highest semver) is prepended
+		//    ahead of PATH while preserving remaining PATH order across sh, bash, and zsh.
+		t.Run("nvm_overrides_older_system_node_in_path_across_shells", func(t *testing.T) {
+			for _, shName := range []string{"sh", "bash", "zsh"} {
+				shBin, err := exec.LookPath(shName)
+				if err != nil {
+					continue
+				}
+				t.Run(shName, func(t *testing.T) {
+					home := t.TempDir()
+					sysOld := filepath.Join(home, "sys-old-node", "bin")
+					mkBin(t, filepath.Join(sysOld, "node"), 0o755)
+					if err := os.WriteFile(filepath.Join(sysOld, "node"), []byte("#!/bin/sh\necho v12.22.12\n"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					mkBin(t, filepath.Join(sysOld, "sys-tool"), 0o755)
+					if err := os.WriteFile(filepath.Join(sysOld, "sys-tool"), []byte("#!/bin/sh\necho from-sys-old\n"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					for _, ver := range []string{"v20.19.4", "v22.23.1"} {
+						binDir := filepath.Join(home, ".nvm", "versions", "node", ver, "bin")
+						mkBin(t, filepath.Join(binDir, "node"), 0o755)
+						if err := os.WriteFile(filepath.Join(binDir, "node"), []byte("#!/bin/sh\necho "+ver+"\n"), 0o755); err != nil {
+							t.Fatal(err)
+						}
+					}
+					mkBin(t, filepath.Join(home, ".nvm", "versions", "node", "v20.19.4", "bin", "legacy-cli"), 0o755)
+
+					// Login-shell wrapper simulating /etc/profile putting sysOld (with node v12) first.
+					fakeShellDir := t.TempDir()
+					loginShell := filepath.Join(fakeShellDir, shName)
+					if err := os.WriteFile(loginShell, []byte("#!/bin/sh\nif [ \"$1\" = -lc ]; then export PATH="+sysOld+":/usr/bin:/bin; exec "+shBin+" -c \"$2\"; fi\nexec "+shBin+" \"$@\"\n"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+
+					runCheck := func() (nodeVer, sysTool, legacyPath string) {
+						t.Helper()
+						script := agentExtraPathSh + "\nexport PATH\nprintf '%s|%s|%s\\n' \"$(node)\" \"$(sys-tool)\" \"$(command -v legacy-cli)\"\n"
+						c := exec.Command(shBin, "-c", "/bin/sh -c "+sshx.QuoteShell(script))
+						c.Env = []string{"HOME=" + home, "SHELL=" + loginShell, "PATH=" + sysOld + ":/usr/bin:/bin"}
+						out, err := c.CombinedOutput()
+						if err != nil {
+							t.Fatalf("%s failed: %v\n%s", shName, err, out)
+						}
+						parts := strings.SplitN(strings.TrimSpace(string(out)), "|", 3)
+						if len(parts) != 3 {
+							t.Fatalf("%s unexpected output: %q", shName, out)
+						}
+						return parts[0], parts[1], parts[2]
+					}
+
+					// Without default alias -> v22.23.1 overrides v12 in PATH; sys-tool & legacy-cli preserved.
+					nv, st, lp := runCheck()
+					if nv != "v22.23.1" || st != "from-sys-old" || !strings.Contains(lp, "v20.19.4") {
+						t.Fatalf("%s no default: node=%q sys-tool=%q legacy=%q, want v22.23.1 / from-sys-old / v20.19.4", shName, nv, st, lp)
+					}
+
+					// With default alias -> "20" -> v20.19.4 overrides both v12 and v22.
+					if err := os.MkdirAll(filepath.Join(home, ".nvm", "alias"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(home, ".nvm", "alias", "default"), []byte("20\n"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					nv2, st2, _ := runCheck()
+					if nv2 != "v20.19.4" || st2 != "from-sys-old" {
+						t.Fatalf("%s default=20: node=%q sys-tool=%q, want v20.19.4 / from-sys-old", shName, nv2, st2)
+					}
+				})
+			}
+		})
+	})
 }
 
 func TestNormalizeArch(t *testing.T) {

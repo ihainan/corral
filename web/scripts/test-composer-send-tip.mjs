@@ -1,0 +1,257 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import ts from 'typescript'
+
+const srcPath = fileURLToPath(new URL('../src/terminal/composerSendTip.ts', import.meta.url))
+const src = readFileSync(srcPath, 'utf8')
+const { outputText } = ts.transpileModule(src, {
+  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+})
+const {
+  resolveComposerSendTips,
+  shouldShowSendNowLabel,
+  SEND_NOW_LABEL_MIN_W,
+  SEND_TIP_LONG_PRESS_MS,
+  SEND_TIP_AUTO_DISMISS_MS,
+  touchPressDown,
+  touchPressMove,
+  touchPressLongFire,
+  touchPressCancel,
+  touchPressUp,
+  touchPressConsumeClick,
+  touchPressExpireSuppress,
+  computeComposerTipBottomPx,
+} = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
+
+// 1. Viewport breakpoint: desktop (1440) and landscape tablet (1180) show text;
+//    phone (390) and portrait tablet (820) use compact icon button.
+assert.equal(SEND_NOW_LABEL_MIN_W, 900)
+assert.equal(shouldShowSendNowLabel(390), false)
+assert.equal(shouldShowSendNowLabel(820), false)
+assert.equal(shouldShowSendNowLabel(1180), true)
+assert.equal(shouldShowSendNowLabel(1440), true)
+assert.ok(SEND_TIP_LONG_PRESS_MS >= 300 && SEND_TIP_LONG_PRESS_MS <= 600)
+
+// 2. Claude Code working + draft on desktop (keyboard present)
+const claudeWorking = resolveComposerSendTips({
+  agent: 'claude',
+  working: true,
+  hasDraft: true,
+  canShowAlt: true,
+  showShortcut: true,
+  sendKey: 'Enter',
+  sendNowKey: 'Ctrl+Enter',
+})
+assert.equal(claudeWorking.primaryTipKey, 'convo.sendTip.queue')
+assert.equal(claudeWorking.primaryShortcut, 'Enter')
+assert.deepEqual(claudeWorking.alt, {
+  kind: 'sendNow',
+  labelKey: 'convo.claudeSendNow',
+  tipKey: 'convo.sendTip.claudeNow',
+  shortcut: 'Ctrl+Enter',
+  showTextOnWide: true,
+})
+
+// 3. Antigravity working + draft on Mac
+const agyWorking = resolveComposerSendTips({
+  agent: 'agy',
+  working: true,
+  hasDraft: true,
+  canShowAlt: true,
+  showShortcut: true,
+  sendKey: 'Return',
+  sendNowKey: '⌘Return',
+})
+assert.equal(agyWorking.primaryTipKey, 'convo.sendTip.queue')
+assert.equal(agyWorking.primaryShortcut, 'Return')
+assert.deepEqual(agyWorking.alt, {
+  kind: 'sendNow',
+  labelKey: 'convo.agySendNow',
+  tipKey: 'convo.sendTip.agyNow',
+  shortcut: '⌘Return',
+  showTextOnWide: true,
+})
+
+// 4. Codex working + draft: primary steers, alt queues after turn
+const codexWorking = resolveComposerSendTips({
+  agent: 'codex',
+  working: true,
+  hasDraft: true,
+  canShowAlt: true,
+  showShortcut: true,
+  sendKey: 'Enter',
+  sendNowKey: 'Ctrl+Enter',
+})
+assert.equal(codexWorking.primaryTipKey, 'convo.sendTip.codexSteer')
+assert.equal(codexWorking.primaryShortcut, 'Enter')
+assert.deepEqual(codexWorking.alt, {
+  kind: 'queueAfter',
+  labelKey: 'convo.queueAfter',
+  tipKey: 'convo.sendTip.codexQueueAfter',
+  shortcut: undefined,
+  showTextOnWide: false,
+})
+
+// 5. Touch devices omit keyboard shortcuts from tooltips
+const touchClaude = resolveComposerSendTips({
+  agent: 'claude',
+  working: true,
+  hasDraft: true,
+  canShowAlt: true,
+  showShortcut: false,
+  sendKey: 'Enter',
+  sendNowKey: 'Ctrl+Enter',
+})
+assert.equal(touchClaude.primaryShortcut, undefined)
+assert.equal(touchClaude.alt?.shortcut, undefined)
+
+// 6. Empty draft or idle state hides alt button; idle primary uses normal send tip
+const claudeNoDraft = resolveComposerSendTips({
+  agent: 'claude',
+  working: true,
+  hasDraft: false,
+  canShowAlt: true,
+  showShortcut: true,
+  sendKey: 'Enter',
+  sendNowKey: 'Ctrl+Enter',
+})
+assert.equal(claudeNoDraft.alt, null)
+assert.equal(claudeNoDraft.primaryTipKey, 'convo.sendTip.queue')
+
+const claudeIdle = resolveComposerSendTips({
+  agent: 'claude',
+  working: false,
+  hasDraft: true,
+  canShowAlt: true,
+  showShortcut: true,
+  sendKey: 'Enter',
+  sendNowKey: 'Ctrl+Enter',
+})
+assert.equal(claudeIdle.alt, null)
+assert.equal(claudeIdle.primaryTipKey, 'convo.sendTip.send')
+
+// 6b. Touch press guard: short tap sends; long press, drift-cancel (>10px), and pointercancel swallow click
+assert.equal(SEND_TIP_AUTO_DISMISS_MS, 2000)
+
+// Short tap with small jitter (<=10px) -> allowed
+{
+  let st = touchPressDown(100, 100)
+  const mv = touchPressMove(st, 104, 103)
+  assert.equal(mv.cancelledTimer, false)
+  st = mv.state
+  const up = touchPressUp(st)
+  assert.equal(up.startAutoDismiss, false)
+  assert.equal(up.scheduleSuppressReset, false)
+  const clk = touchPressConsumeClick(up.state)
+  assert.equal(clk.allow, true)
+}
+
+// Long press held steady -> opens tip, swallows click, starts 2s auto-dismiss on release
+{
+  let st = touchPressDown(100, 100)
+  const fired = touchPressLongFire(st)
+  assert.equal(fired.opened, true)
+  st = fired.state
+  const up = touchPressUp(st)
+  assert.equal(up.startAutoDismiss, true)
+  assert.equal(up.scheduleSuppressReset, true)
+  const clk = touchPressConsumeClick(up.state)
+  assert.equal(clk.allow, false)
+  // Next intentional short tap works
+  const next = touchPressUp(touchPressDown(100, 100))
+  assert.equal(touchPressConsumeClick(next.state).allow, true)
+}
+
+// Finger drifts 11px before long-press fires -> cancels timer AND swallows click on release (never sends!)
+{
+  let st = touchPressDown(100, 100)
+  const mv = touchPressMove(st, 111, 100)
+  assert.equal(mv.cancelledTimer, true)
+  st = mv.state
+  // Timer must not open if somehow triggered late
+  assert.equal(touchPressLongFire(st).opened, false)
+  const up = touchPressUp(st)
+  assert.equal(up.startAutoDismiss, false)
+  assert.equal(up.scheduleSuppressReset, true)
+  const clk = touchPressConsumeClick(up.state)
+  assert.equal(clk.allow, false)
+}
+
+// Finger drifts off button and no synthetic click arrives -> expireSuppress clears suppression
+{
+  let st = touchPressDown(100, 100)
+  st = touchPressMove(st, 130, 100).state
+  st = touchPressUp(st).state
+  st = touchPressExpireSuppress(st)
+  assert.equal(touchPressConsumeClick(st).allow, true)
+}
+
+// pointercancel before long-press -> swallows trailing click, no tip auto-dismiss needed
+{
+  let st = touchPressDown(100, 100)
+  const cancelled = touchPressCancel(st)
+  assert.equal(cancelled.startAutoDismiss, false)
+  assert.equal(touchPressConsumeClick(cancelled.state).allow, false)
+}
+
+// pointercancel AFTER long-press opened the tip (e.g. user scrolls page while holding)
+// -> must start 2s auto-dismiss timer AND swallow any trailing click
+{
+  let st = touchPressDown(100, 100)
+  const fired = touchPressLongFire(st)
+  assert.equal(fired.opened, true)
+  const cancelled = touchPressCancel(fired.state)
+  assert.equal(cancelled.startAutoDismiss, true)
+  assert.equal(touchPressConsumeClick(cancelled.state).allow, false)
+}
+
+// 6c. Tooltip vertical placement clears .composer-box top edge on touch so draft text is never covered
+{
+  // Mobile 390x844 geometry from review: input y=730..790, button y=790..834, box top=730
+  const bottom = computeComposerTipBottomPx({ bottom: 834, height: 44 }, { top: 730 }, 'touch')
+  assert.equal(bottom, 112) // tip bottom sits at 834 - 112 = 722, 8px strictly above box top 730
+  // Even with a tall multi-line draft box on touch, tip still clears the top edge of .composer-box
+  const tallTouch = computeComposerTipBottomPx({ bottom: 834, height: 44 }, { top: 600 }, 'touch')
+  assert.equal(tallTouch, 242) // 834 - 242 = 592 < 600
+  // Compact desktop box also clears input; very tall desktop box stays near the button
+  assert.equal(computeComposerTipBottomPx({ bottom: 800, height: 32 }, { top: 700 }, 'hover'), 108)
+  assert.equal(computeComposerTipBottomPx({ bottom: 800, height: 32 }, { top: 500 }, 'hover'), 40)
+}
+
+// 7. UI/CSS/i18n contracts: no Zap lightning icon, no native title on ComposerActionBtn
+const chatSrc = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx', import.meta.url)), 'utf8')
+assert.doesNotMatch(chatSrc, /\bZap\b/, 'AgentsChat.tsx must not use Zap lightning icon')
+assert.match(chatSrc, /CornerRightUp/)
+assert.match(chatSrc, /ComposerActionBtn/)
+
+const btnSrc = readFileSync(fileURLToPath(new URL('../src/terminal/ComposerActionBtn.tsx', import.meta.url)), 'utf8')
+assert.doesNotMatch(btnSrc, /\btitle=/, 'ComposerActionBtn must not use native title attribute')
+assert.match(btnSrc, /role="tooltip"/)
+assert.match(btnSrc, /aria-describedby/)
+assert.match(btnSrc, /SEND_TIP_AUTO_DISMISS_MS/)
+assert.match(btnSrc, /computeComposerTipBottomPx/)
+assert.match(btnSrc, /touchPressMove/)
+assert.match(btnSrc, /onPointerCancel[\s\S]*touchPressCancel[\s\S]*scheduleAutoDismiss/)
+assert.match(btnSrc, /clearLongTimer\(\)[\s\S]*clearDismissTimer\(\)[\s\S]*clearSuppressTimer\(\)/)
+
+const termCss = readFileSync(fileURLToPath(new URL('../src/styles/terminal.css', import.meta.url)), 'utf8')
+assert.match(termCss, /\.composer-send\.is-alt\.is-labeled/)
+assert.match(termCss, /@media \(max-width: 899\.98px\)[\s\S]*\.composer-send-label\s*\{\s*display:\s*none;\s*\}/)
+assert.match(termCss, /\.composer-tip\s*\{/)
+
+const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
+for (const key of [
+  'convo.sendTip.claudeNow',
+  'convo.sendTip.agyNow',
+  'convo.sendTip.queue',
+  'convo.sendTip.codexQueueAfter',
+  'convo.sendTip.codexSteer',
+  'convo.sendTip.send',
+  'convo.sendTip.keyWrap',
+]) {
+  const hits = i18nSrc.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g'))
+  assert.equal(hits?.length, 2, `expected zh and en entries for ${key}`)
+}
+
+console.log('composer send tip tests: all passed')

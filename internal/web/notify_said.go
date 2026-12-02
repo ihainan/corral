@@ -56,8 +56,15 @@ const (
 // ("rate_limit", "authentication_failed", "billing_error", "server_error",
 // "invalid_request", or "unknown").
 type turnOutcome struct {
-	said     string
-	failKind string
+	said          string
+	failKind      string
+	interrupted   bool
+	hasUserTurn   bool
+	checkedNoUser bool
+	round         int64
+	userID        string
+	interruptEv   doneDecisionEvidence
+	noUserEv      doneDecisionEvidence
 }
 
 // turnOutcomeFor returns what tr's agent said last or the explicit error kind
@@ -66,27 +73,178 @@ type turnOutcome struct {
 func (s *Server) turnOutcomeFor(sess *term.Session, tr herdr.Transition, round int64) turnOutcome {
 	if hook := getTurnOutcomeHook(); hook != nil {
 		if out, ok := hook(sess, tr, round); ok {
+			if out.round == 0 {
+				out.round = round
+			}
+			if out.interrupted && out.interruptEv == (doneDecisionEvidence{}) {
+				out.interruptEv = doneDecisionEvidence{
+					LiveRead: true,
+					Complete: true,
+					Positive: true,
+					Round:    out.round,
+					Source:   "turn_outcome_hook",
+				}
+			}
+			if out.checkedNoUser && out.noUserEv == (doneDecisionEvidence{}) {
+				out.noUserEv = doneDecisionEvidence{
+					LiveRead: true,
+					Complete: true,
+					Positive: true,
+					Round:    out.round,
+					Source:   "turn_outcome_hook",
+				}
+			}
 			return out
 		}
 	}
 	if p := s.herdrSocks.bgOf(sess.ID); p != nil {
+		if p.interrupted(tr.Pane.ID, round) {
+			return turnOutcome{
+				interrupted: true,
+				round:       round,
+				interruptEv: doneDecisionEvidence{
+					LiveRead: true,
+					Complete: true,
+					Positive: true,
+					Round:    round,
+					Source:   "claude_bg_prober",
+				},
+			}
+		}
 		if fk := p.failed(tr.Pane.ID, round); fk != "" {
-			return turnOutcome{failKind: fk}
+			return turnOutcome{failKind: fk, round: round}
 		}
 		if t := p.said(tr.Pane.ID, round); t != "" {
-			return turnOutcome{said: t}
+			return turnOutcome{said: t, round: round}
 		}
 	}
 	if sess == nil || sess.Client() == nil {
-		return turnOutcome{}
+		return turnOutcome{round: round}
 	}
+	var out turnOutcome
 	if isAgyAgent(tr.Pane.Agent) {
-		return s.agyTurnOutcomeForPane(sess, tr.Pane)
+		out = s.agyTurnOutcomeForPane(sess, tr.Pane)
+	} else if isCodexAgent(tr.Pane.Agent) {
+		out = s.codexTurnOutcomeForPane(sess, tr.Pane, round)
+	} else if isDevinAgent(tr.Pane.Agent) {
+		out = s.devinTurnOutcomeForPane(sess, tr.Pane, round)
 	}
-	if isCodexAgent(tr.Pane.Agent) {
-		return s.codexTurnOutcomeForPane(sess, tr.Pane)
+	out.round = round
+	return out
+}
+
+func (s *Server) devinDBAndSIDOfPane(sess *term.Session, pane herdr.Pane) (db, sid string) {
+	if st := s.convos.peek(sess.ID + "\x00" + pane.ID); st != nil {
+		st.mu.Lock()
+		log, id, agent, reason, sub := st.log, st.sid, st.agent, st.reason, st.sub
+		st.mu.Unlock()
+		if agent == "devin" && reason == "" && !sub && devinSessionID.MatchString(id) && log != "" {
+			if paneSID := agentSession(pane); paneSID == "" || paneSID == id {
+				return log, id
+			}
+		}
 	}
-	return turnOutcome{}
+	if lt := s.herdrSocks.lineageOf(sess.ID); lt != nil {
+		if agent, id, log, ok := lt.paneLogOf(pane.ID); ok && agent == "devin" && devinSessionID.MatchString(id) && log != "" {
+			if paneSID := agentSession(pane); paneSID == "" || paneSID == id {
+				return log, id
+			}
+		}
+	}
+	if id := agentSession(pane); devinSessionID.MatchString(id) {
+		return "", id
+	}
+	return "", ""
+}
+
+func (s *Server) devinTurnInfoForPane(ctx context.Context, sess *term.Session, pane herdr.Pane) (devinTurnInfo, bool) {
+	if sess == nil || sess.Client() == nil {
+		return devinTurnInfo{}, false
+	}
+	db, sid := s.devinDBAndSIDOfPane(sess, pane)
+	if !devinSessionID.MatchString(sid) {
+		return devinTurnInfo{}, false
+	}
+	qctx, cancel := context.WithTimeout(ctx, saidCodexWait)
+	defer cancel()
+	out, err := sshx.Output(qctx, sess.Client(), dvTurnCommand(db, sid), 64<<10)
+	if err != nil {
+		return devinTurnInfo{}, false
+	}
+	var info devinTurnInfo
+	if json.Unmarshal(bytes.TrimSpace(out), &info) != nil || !info.OK {
+		return devinTurnInfo{}, false
+	}
+	return info, true
+}
+
+func (s *Server) devinTurnOutcomeForPane(sess *term.Session, pane herdr.Pane, round int64) turnOutcome {
+	if info, ok := s.devinTurnInfoForPane(context.Background(), sess, pane); ok {
+		if !info.HasUser {
+			// Only produce positive no-user evidence when the LIVE SQLite walk
+			// cleanly reached root; any broken parent/summarized_from link or
+			// unreadable row is incomplete and MUST NOT suppress notifications.
+			if info.Complete {
+				return turnOutcome{
+					checkedNoUser: true,
+					round:         round,
+					noUserEv: doneDecisionEvidence{
+						LiveRead: true,
+						Complete: true,
+						Positive: true,
+						Round:    round,
+						Source:   "devin_live_empty",
+					},
+				}
+			}
+			return turnOutcome{said: oneLineSaid(info.Said), round: round}
+		}
+		if info.Interrupted {
+			return turnOutcome{
+				interrupted: true,
+				hasUserTurn: true,
+				round:       round,
+				userID:      info.UserID,
+				interruptEv: doneDecisionEvidence{
+					LiveRead: true,
+					Complete: true,
+					Positive: true,
+					Round:    round,
+					Source:   "devin_live_db",
+				},
+			}
+		}
+		if _, raw, sok := s.probeDevinScreen(context.Background(), sess, pane.ID); sok && convo.DevinScreenCanceled(raw) {
+			return turnOutcome{
+				interrupted: true,
+				hasUserTurn: true,
+				round:       round,
+				userID:      info.UserID,
+				interruptEv: doneDecisionEvidence{
+					LiveRead: true,
+					Complete: true,
+					Positive: true,
+					Round:    round,
+					Source:   "devin_live_screen",
+				},
+			}
+		}
+		return turnOutcome{said: oneLineSaid(info.Said), hasUserTurn: true, round: round, userID: info.UserID}
+	}
+	if _, raw, ok := s.probeDevinScreen(context.Background(), sess, pane.ID); ok && convo.DevinScreenCanceled(raw) {
+		return turnOutcome{
+			interrupted: true,
+			round:       round,
+			interruptEv: doneDecisionEvidence{
+				LiveRead: true,
+				Complete: true,
+				Positive: true,
+				Round:    round,
+				Source:   "devin_live_screen",
+			},
+		}
+	}
+	return turnOutcome{round: round}
 }
 
 // lastAnswer: what tr's agent said last in the turn of round, its
@@ -97,22 +255,64 @@ func (s *Server) lastAnswer(sess *term.Session, tr herdr.Transition, round int64
 	return s.turnOutcomeFor(sess, tr, round).said
 }
 
-func (s *Server) codexTurnOutcomeForPane(sess *term.Session, pane herdr.Pane) turnOutcome {
+func (s *Server) codexTurnOutcomeForPane(sess *term.Session, pane herdr.Pane, round int64) turnOutcome {
 	ctx, cancel := context.WithTimeout(context.Background(), saidCodexWait)
 	defer cancel()
-	log := s.codexLogOfPane(ctx, sess, pane)
+	log, confirmedFresh, liveBinding := s.codexLogOfPaneLive(ctx, sess, pane)
 	if log == "" {
-		return turnOutcome{}
+		if confirmedFresh && liveBinding {
+			return turnOutcome{
+				checkedNoUser: true,
+				round:         round,
+				noUserEv: doneDecisionEvidence{
+					LiveRead: true,
+					Complete: true,
+					Positive: true,
+					Round:    round,
+					Source:   "codex_live_fresh",
+				},
+			}
+		}
+		return turnOutcome{round: round}
 	}
 	out, err := sshx.Output(ctx, sess.Client(), codexTailCommand(log, saidCodexTail), saidCodexTail+1024)
 	if err != nil {
-		return turnOutcome{}
+		return turnOutcome{round: round}
 	}
-	return codexTurnOutcome(out)
+	res := codexTurnOutcome(out)
+	res.round = round
+	fullRead := len(out) < saidCodexTail
+	if !fullRead {
+		// Truncated tail: absence of a user message in the last 64 KiB does not
+		// prove there has never been a user turn.
+		res.checkedNoUser = false
+	}
+	if res.interrupted && liveBinding {
+		res.interruptEv = doneDecisionEvidence{
+			LiveRead: true,
+			Complete: true,
+			Positive: true,
+			Round:    round,
+			Source:   "codex_live_tail",
+		}
+	}
+	if res.checkedNoUser && fullRead && liveBinding {
+		res.noUserEv = doneDecisionEvidence{
+			LiveRead: true,
+			Complete: true,
+			Positive: true,
+			Round:    round,
+			Source:   "codex_live_log_empty",
+		}
+	} else {
+		res.checkedNoUser = false
+	}
+	return res
 }
 
 // codexLogOfPane: the log of the Codex thread pane is at, where that is
-// known for sure ("" else).
+// known for sure ("" else). Used for passive log-mtime checks (never for
+// suppressing Done via cached Fresh).
 func (s *Server) codexLogOfPane(ctx context.Context, sess *term.Session, pane herdr.Pane) string {
 	if st := s.convos.peek(sess.ID + "\x00" + pane.ID); st != nil {
 		st.mu.Lock()
@@ -134,6 +334,40 @@ func (s *Server) codexLogOfPane(ctx context.Context, sess *term.Session, pane he
 		return c.Path
 	}
 	return ""
+}
+
+// codexLogOfPaneLive ALWAYS performs a fresh live host scan via codexPanes.run
+// (never consulting the 3-second codexPanes.of cache) so stale Fresh=true scans
+// can never swallow a user's first completion. It returns:
+//   - log: verified rollout log path (from live scan, or fallback to cached convo
+//     log ONLY with liveBinding=false so it can supply summary text but never
+//     whitelist-suppress a notification).
+//   - confirmedFresh: true ONLY when this live scan explicitly confirms a single
+//     fresh Codex process with no thread/log/unexplained folder chats.
+//   - liveBinding: true ONLY when the binding came directly from this live scan.
+func (s *Server) codexLogOfPaneLive(ctx context.Context, sess *term.Session, pane herdr.Pane) (log string, confirmedFresh, liveBinding bool) {
+	if socket := s.herdrSocks.get(sess.ID); socket != "" {
+		if panes, err := s.codexPanes.run(ctx, sess, socket, ""); err == nil {
+			if c, ok := codexPaneSure(panes, pane.ID, pane); ok && codexLogName.MatchString(c.Path) {
+				return c.Path, false, true
+			}
+			if c, ok := panes[pane.ID]; ok && c.Fresh && !c.Several && c.Thread == "" && c.Path == "" && c.Unexplained == 0 {
+				return "", true, true
+			}
+			// Live scan succeeded but binding is uncertain (e.g. daemon unnamed
+			// thread with Fresh=false): fall through ONLY to peek cached log for
+			// summary/error text, with liveBinding=false so suppression is refused.
+		}
+	}
+	if st := s.convos.peek(sess.ID + "\x00" + pane.ID); st != nil {
+		st.mu.Lock()
+		l, agent, reason, sub := st.log, st.agent, st.reason, st.sub
+		st.mu.Unlock()
+		if agent == "codex" && reason == "" && !sub && codexLogName.MatchString(l) {
+			return l, false, false
+		}
+	}
+	return "", false, false
 }
 
 // codexTailCommand prints the end of a Codex log: its last n bytes. Fixed
@@ -280,18 +514,18 @@ func codexTurnOutcome(tail []byte) turnOutcome {
 		case r.Type == "event_msg" && p.Type == "task_complete":
 			if seenComplete {
 				// Reached an earlier turn's completion.
-				return turnOutcome{said: said}
+				return turnOutcome{said: said, hasUserTurn: true}
 			}
 			seenComplete = true
 			if fk := codexFailKind(p.Error); fk != "" {
-				return turnOutcome{failKind: fk}
+				return turnOutcome{failKind: fk, hasUserTurn: true}
 			}
 			if strings.TrimSpace(p.Last) != "" {
-				return turnOutcome{said: oneLineSaid(p.Last)}
+				return turnOutcome{said: oneLineSaid(p.Last), hasUserTurn: true}
 			}
 		case r.Type == "event_msg" && p.Type == "turn_aborted":
 			if seenComplete {
-				return turnOutcome{said: said}
+				return turnOutcome{said: said, hasUserTurn: true}
 			}
 			if p.Reason == "interrupted" {
 				userAborted = true
@@ -302,13 +536,15 @@ func codexTurnOutcome(tail []byte) turnOutcome {
 			// by task_complete(error=null) was retried and succeeded).
 			if !seenComplete && !userAborted && said == "" {
 				if fk := codexErrorInfoFailKind(p.Message, p.ErrorInfo); fk != "" {
-					return turnOutcome{failKind: fk}
+					return turnOutcome{failKind: fk, hasUserTurn: true}
 				}
 			}
 		case r.Type == "event_msg" && (p.Type == "task_started" || p.Type == "user_message"):
-			return turnOutcome{said: said}
+			return turnOutcome{said: said, interrupted: userAborted && !seenComplete, hasUserTurn: true}
 		case r.Type == "event_msg" && p.Type == "item_completed" && p.Item != nil && p.Item.Type == "UserMessage":
-			return turnOutcome{said: said}
+			return turnOutcome{said: said, interrupted: userAborted && !seenComplete, hasUserTurn: true}
+		case r.Type == "response_item" && p.Type == "message" && p.Role == "user":
+			return turnOutcome{said: said, interrupted: userAborted && !seenComplete, hasUserTurn: true}
 		case r.Type == "response_item" && p.Type == "message" && p.Role == "assistant" && said == "":
 			var parts []string
 			for _, c := range p.Content {
@@ -321,7 +557,8 @@ func codexTurnOutcome(tail []byte) turnOutcome {
 			}
 		}
 	}
-	return turnOutcome{said: said}
+	hasUser := seenComplete || userAborted || said != ""
+	return turnOutcome{said: said, interrupted: userAborted && !seenComplete, hasUserTurn: hasUser, checkedNoUser: !hasUser}
 }
 
 // oneLineSaid: words with their whitespace made single, at most maxSaid letters.
@@ -390,7 +627,11 @@ func (s *Server) agyTurnOutcomeForPane(sess *term.Session, pane herdr.Pane) turn
 		}
 		dbErrs = s.readAgyDBErrors(ctx, sess, dbPath, minIdx)
 	}
-	return agyTurnOutcome(out, dbErrs, notifyNow())
+	res := agyTurnOutcome(out, dbErrs, notifyNow())
+	if len(out) >= saidAgyTail {
+		res.checkedNoUser = false
+	}
+	return res
 }
 
 // agyLastAnswer: what an Antigravity CLI said last, from the end of the
@@ -505,6 +746,7 @@ func agyTurnOutcome(transcriptTail []byte, dbErrors []convo.AgyErrorStep, now ti
 	var (
 		maxStep         = -1
 		hasTranscript   bool
+		sawUser         bool
 		lastTurnSaid    string
 		lastTurnErrKind string
 	)
@@ -529,6 +771,7 @@ func agyTurnOutcome(transcriptTail []byte, dbErrors []convo.AgyErrorStep, now ti
 		}
 		switch r.Type {
 		case "USER_INPUT":
+			sawUser = true
 			lastTurnSaid = ""
 			lastTurnErrKind = ""
 		case "ERROR_MESSAGE":
@@ -539,6 +782,7 @@ func agyTurnOutcome(transcriptTail []byte, dbErrors []convo.AgyErrorStep, now ti
 			lastTurnErrKind = agyErrorStepFailKind("", msg, "", 0)
 			lastTurnSaid = ""
 		case "PLANNER_RESPONSE":
+			sawUser = true
 			if r.Status == "ERROR" || strings.TrimSpace(r.Error) != "" {
 				lastTurnErrKind = agyErrorStepFailKind("", strings.TrimSpace(r.Error), "", 0)
 				lastTurnSaid = ""
@@ -570,12 +814,14 @@ func agyTurnOutcome(transcriptTail []byte, dbErrors []convo.AgyErrorStep, now ti
 			latestDB.CreatedAt <= now.Unix()+60
 		if isAfterTranscript || isRecentWithoutTranscript {
 			return turnOutcome{
-				failKind: agyErrorStepFailKind(latestDB.Reason, latestDB.Message, latestDB.Detail, latestDB.HTTPStatus),
+				failKind:    agyErrorStepFailKind(latestDB.Reason, latestDB.Message, latestDB.Detail, latestDB.HTTPStatus),
+				hasUserTurn: true,
 			}
 		}
 	}
 	if lastTurnErrKind != "" {
-		return turnOutcome{failKind: lastTurnErrKind}
+		return turnOutcome{failKind: lastTurnErrKind, hasUserTurn: true}
 	}
-	return turnOutcome{said: lastTurnSaid}
+	hasUser := sawUser || lastTurnSaid != ""
+	return turnOutcome{said: lastTurnSaid, hasUserTurn: hasUser, checkedNoUser: hasTranscript && !hasUser}
 }

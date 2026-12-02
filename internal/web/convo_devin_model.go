@@ -1499,7 +1499,21 @@ func devinKeyName(persistence, key string) string {
 	return key
 }
 
-func (s *Server) makeDevinIO(ctx context.Context, sess *term.Session, pane, socket string, pid, start int64, sid, db string, running *sync.WaitGroup, typed *bool) (do, undo devinIO) {
+// devinScreenModelSlug resolves the idle Devin status bar (e.g. "SWE-2 High")
+// into a catalog slug so fresh sessions without a sessions.db row can identify
+// and confirm model switches from the live screen.
+func devinScreenModelSlug(scr string, groups []devinModelGroup) (slug, effort string) {
+	model, eff := devinScreenModelEffort(scr)
+	if model == "" {
+		return "", ""
+	}
+	if sw, ok := resolveDevinSwitchTarget(groups, model, eff, ""); ok && len(sw.WantSlugs) > 0 {
+		return sw.WantSlugs[0], eff
+	}
+	return devinSlugFromName(model, eff), eff
+}
+
+func (s *Server) makeDevinIO(ctx context.Context, sess *term.Session, pane, socket string, pid, start int64, sid, db string, groups []devinModelGroup, running *sync.WaitGroup, typed *bool) (do, undo devinIO) {
 	readScreen := func(rctx context.Context) (string, string, error) {
 		running.Add(1)
 		res, err := sshx.Exec(rctx, sess.Client(), convoColorScreenCommand(sess.CurrentPersistence(), pane, socket), 512<<10, sshx.ExecOptions{Release: running.Done, Interactive: true, AwaitSlot: 2 * time.Second})
@@ -1507,6 +1521,23 @@ func (s *Server) makeDevinIO(ctx context.Context, sess *term.Session, pane, sock
 			return "", "", err
 		}
 		return string(res.Out), lookDigest(res.Out), nil
+	}
+
+	readModel := func(rctx context.Context) (string, error) {
+		if devinSessionID.MatchString(sid) && db != "" {
+			if m, err := s.readDevinCurrentModel(rctx, sess, db, sid); err == nil && m != "" {
+				return m, nil
+			}
+		}
+		// Fresh Devin sessions (either sid == convoNoSession or a session ID
+		// whose row has not been written to sessions.db before the first
+		// message) confirm the active model from the idle bottom status bar.
+		scr, _, err := readScreen(rctx)
+		if err != nil {
+			return "", err
+		}
+		slug, _ := devinScreenModelSlug(scr, groups)
+		return slug, nil
 	}
 
 	press := func(rctx context.Context, keys []string, screenDigest string) error {
@@ -1593,28 +1624,34 @@ func (s *Server) makeDevinIO(ctx context.Context, sess *term.Session, pane, sock
 			return press(ctx, keys, screenDigest)
 		},
 		readSessionModel: func() (string, error) {
-			return s.readDevinCurrentModel(ctx, sess, db, sid)
+			return readModel(ctx)
 		},
 	}
 
 	undo = devinIO{
 		look: func() (string, string, error) {
-			running.Wait()
 			lctx, lcancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
 			defer lcancel()
+			if err := waitGroupCtx(lctx, running); err != nil {
+				return "", "", err
+			}
 			return readScreen(lctx)
 		},
 		pressKeys: func(keys []string, screenDigest string) error {
-			running.Wait()
 			lctx, lcancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
 			defer lcancel()
+			if err := waitGroupCtx(lctx, running); err != nil {
+				return err
+			}
 			return press(lctx, keys, screenDigest)
 		},
 		readSessionModel: func() (string, error) {
-			running.Wait()
 			lctx, lcancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer lcancel()
-			return s.readDevinCurrentModel(lctx, sess, db, sid)
+			if err := waitGroupCtx(lctx, running); err != nil {
+				return "", err
+			}
+			return readModel(lctx)
 		},
 	}
 	return do, undo
@@ -1631,7 +1668,7 @@ func (s *Server) loadDevinCatalog(ctx context.Context, sess *term.Session, pane,
 	}
 	// Source 2: Live /model picker screen (only when requested and idle).
 	if allowPicker {
-		do, undo := s.makeDevinIO(ctx, sess, pane, socket, pid, start, sid, db, running, typed)
+		do, undo := s.makeDevinIO(ctx, sess, pane, socket, pid, start, sid, db, nil, running, typed)
 		if groups, err := devinListPickerFlow(do, undo); err == nil && len(groups) > 0 {
 			cat := devinModelCatalog{Groups: groups, Source: "picker"}
 			s.storeDevinCatalog(ctx, sess.HostID, cat)
@@ -1668,8 +1705,17 @@ func (s *Server) convoDevinModels(w http.ResponseWriter, ctx context.Context, se
 	typed := false
 	cat, ok := s.loadDevinCatalog(ctx, sess, pane, socket, pid, start, sid, db, true, &running, &typed)
 	curSlug, _ := s.readDevinCurrentModel(ctx, sess, db, sid)
+	curEffort := convo.DevinEffortOfModel(curSlug)
+	if curSlug == "" {
+		do, _ := s.makeDevinIO(ctx, sess, pane, socket, pid, start, sid, db, cat.Groups, &running, &typed)
+		if scr, _, serr := do.look(); serr == nil {
+			if m, eff := devinScreenModelEffort(scr); m != "" {
+				curSlug, curEffort = m, eff
+			}
+		}
+	}
 	if !ok && curSlug != "" {
-		cat = devinModelCatalog{Groups: devinGroupsFromDBSlugs([]string{curSlug}), Source: "db"}
+		cat = devinModelCatalog{Groups: devinGroupsFromDBSlugs([]string{devinSlugFromName(curSlug, curEffort)}), Source: "db"}
 		ok = len(cat.Groups) > 0
 	}
 	if !ok {
@@ -1678,7 +1724,6 @@ func (s *Server) convoDevinModels(w http.ResponseWriter, ctx context.Context, se
 		return
 	}
 	opts := devinModelOpts(cat.Groups, curSlug)
-	curEffort := convo.DevinEffortOfModel(curSlug)
 	*outcome, *reason = "read", "devin_"+cat.Source
 	resp := map[string]any{
 		"models": opts,
@@ -1707,6 +1752,12 @@ func (s *Server) convoDevinModel(w http.ResponseWriter, ctx context.Context, ses
 	cat, _ := s.loadDevinCatalog(ctx, sess, pane, socket, pid, start, sid, db, false, &running, &typed)
 	curSlug, _ := s.readDevinCurrentModel(ctx, sess, db, sid)
 	curEffort := convo.DevinEffortOfModel(curSlug)
+	if curSlug == "" {
+		doLook, _ := s.makeDevinIO(ctx, sess, pane, socket, pid, start, sid, db, cat.Groups, &running, &typed)
+		if scr, _, serr := doLook.look(); serr == nil {
+			_, curEffort = devinScreenModelEffort(scr)
+		}
+	}
 
 	sw, found := resolveDevinSwitchTarget(cat.Groups, target, effort, curEffort)
 	if !found {
@@ -1715,21 +1766,24 @@ func (s *Server) convoDevinModel(w http.ResponseWriter, ctx context.Context, ses
 		return
 	}
 
-	do, undo := s.makeDevinIO(ctx, sess, pane, socket, pid, start, sid, db, &running, &typed)
+	do, undo := s.makeDevinIO(ctx, sess, pane, socket, pid, start, sid, db, cat.Groups, &running, &typed)
 	gotSlug, err := devinModelFlow(do, undo, sw)
 	if err != nil {
 		writeDevinSwitchError(w, err, typed, outcome, reason)
 		return
 	}
+	resEff := convo.DevinEffortOfModel(gotSlug)
+	if resEff == "" {
+		resEff = sw.Effort
+	}
+	s.rememberFreshModel(sess, pane, pid, start, sid, gotSlug, resEff)
 	*outcome = "typed"
 	res := map[string]any{
 		"ok":    true,
 		"model": gotSlug,
 	}
-	if eff := convo.DevinEffortOfModel(gotSlug); eff != "" {
-		res["effort"] = eff
-	} else if sw.Effort != "" {
-		res["effort"] = sw.Effort
+	if resEff != "" {
+		res["effort"] = resEff
 	}
 	writeJSON(w, http.StatusOK, res)
 }
@@ -1745,6 +1799,20 @@ func (s *Server) convoDevinEffort(w http.ResponseWriter, ctx context.Context, se
 		return
 	}
 	curSlug, err := s.readDevinCurrentModel(ctx, sess, db, sid)
+	if err != nil || curSlug == "" {
+		var running sync.WaitGroup
+		typed := false
+		doLook, _ := s.makeDevinIO(ctx, sess, pane, socket, pid, start, sid, db, nil, &running, &typed)
+		scr, _, serr := doLook.look()
+		running.Wait()
+		if serr == nil {
+			if m, _ := devinScreenModelEffort(scr); m != "" {
+				curSlug, err = m, nil
+			}
+		} else if err == nil {
+			err = serr
+		}
+	}
 	if err != nil || curSlug == "" {
 		release()
 		if errors.Is(err, sshx.ErrBusy) {

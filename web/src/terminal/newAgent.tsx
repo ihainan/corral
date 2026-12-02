@@ -6,7 +6,19 @@ import { Dialog } from '../components/ui'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
 import { local } from '../storage'
 import { AgentGlyph } from './agentIcons'
+import {
+  agentSupportsStartupModel,
+  isValidStartupModel,
+  pickDefaultAgentKind,
+  readLastKindForHost,
+  resolveHostAgentKinds,
+  STARTABLE_AGENT_KINDS,
+  writeLastKindForHost,
+  type NewAgentStartMeta,
+  type StartableAgentKind,
+} from './newAgentPolicy'
 import { normalizeSendText } from './sendText'
+import { resolveInitialAgentSession } from '../paletteLogic'
 
 // A new agent from the conversation page: from a herdr session, a workspace
 // of its own in a folder, the agent started there; from a tmux session, a
@@ -17,14 +29,15 @@ import { normalizeSendText } from './sendText'
 export const NEW_AGENT = 'corral:new-agent' // (asked from the list: the page opens this)
 // Asked from elsewhere (the command palette), the agents' page perhaps not
 // there yet: kept until it is, and takes it as it comes.
-let newAgentAsked = false
-export function askNewAgent() {
-  newAgentAsked = true
+export type NewAgentAsk = { hostId?: number; hostName?: string }
+let newAgentAsked: NewAgentAsk | null = null
+export function askNewAgent(opts?: NewAgentAsk) {
+  newAgentAsked = opts ? { ...opts } : {}
   window.dispatchEvent(new Event(NEW_AGENT))
 }
-export function takeNewAgentAsk(): boolean {
+export function takeNewAgentAsk(): NewAgentAsk | null {
   const v = newAgentAsked
-  newAgentAsked = false
+  newAgentAsked = null
   return v
 }
 
@@ -36,11 +49,13 @@ export interface NewSubagentParent {
   ws?: string
 }
 
-type Kind = 'claude' | 'codex' | 'opencode' | 'agy' | 'devin'
+type Kind = StartableAgentKind
 type SearchKind = Kind | 'pi'
 type Placement = 'split' | 'workspace'
 type TabMode = 'new' | 'resume'
 type OldSession = { id: string; kind: SearchKind; dir: string; modified: number; title?: string; first?: string }
+type CachedModelChoice = { value: string; label: string; desc?: string }
+const CUSTOM_MODEL = '__custom__'
 
 // pi is read-only in phase 1: a searched pi session can only be opened if it is
 // already running; closed pi sessions cannot be resumed from this dialog.
@@ -63,13 +78,6 @@ const keepDir = (d: string) => {
   } catch {
     // (not kept: no matter)
   }
-}
-
-// The kind last started from here (this device's).
-const KIND = 'corral.newAgentKind'
-const lastKind = (): Kind => {
-  const v = local.get(KIND)
-  return v === 'codex' || v === 'opencode' || v === 'agy' || v === 'devin' ? v : 'claude'
 }
 
 const SUB_PLACEMENT = 'corral.subagentPlacement'
@@ -115,6 +123,8 @@ function sessionOptionLabel(s: SessionInfo): string {
 export function NewAgentDialog({
   sessions,
   parent,
+  initialHostId,
+  initialHostName,
   onDone,
   onOpen,
   onInstallHerdr,
@@ -122,7 +132,9 @@ export function NewAgentDialog({
 }: {
   sessions: SessionInfo[]
   parent?: NewSubagentParent
-  onDone: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent) => void
+  initialHostId?: number
+  initialHostName?: string
+  onDone: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => void
   onOpen: (s: SessionInfo, pane: string) => void
   onInstallHerdr?: (host: Host) => void
   onClose: () => void
@@ -133,26 +145,42 @@ export function NewAgentDialog({
   const [installHostId, setInstallHostId] = useState<number>(0)
   const [inlineInstallHost, setInlineInstallHost] = useState<Host | null>(null)
   useEffect(() => {
-    if (herdrs.length > 0 || parent) return
     let alive = true
     void api<Host[]>('GET', '/api/hosts')
       .then((list) => {
         if (!alive) return
         setAvailHosts(list)
-        const plainIds = new Set(sessions.map((s) => s.host_id).filter((id) => id > 0))
-        const preferred =
-          list.find((h) => plainIds.has(h.id) && h.capabilities?.herdr !== 'installed') ??
-          list.find((h) => h.capabilities?.herdr !== 'installed') ??
-          list[0]
-        if (preferred) setInstallHostId(preferred.id)
+        if (herdrs.length === 0 && !parent) {
+          const plainIds = new Set(sessions.map((s) => s.host_id).filter((id) => id > 0))
+          const preferred =
+            list.find((h) => plainIds.has(h.id) && h.capabilities?.herdr !== 'installed') ??
+            list.find((h) => h.capabilities?.herdr !== 'installed') ??
+            list[0]
+          if (preferred) setInstallHostId(preferred.id)
+        }
       })
       .catch(() => {})
     return () => {
       alive = false
     }
   }, [herdrs.length, parent, sessions])
-  const [sid, setSid] = useState(parent?.sessionId ?? herdrs[0]?.id ?? '')
+  const [hostLock, setHostLock] = useState<number | undefined>(parent ? undefined : initialHostId)
+  const [sid, setSid] = useState(
+    () =>
+      resolveInitialAgentSession({
+        herdrs,
+        parentSessionId: parent?.sessionId,
+        initialHostId,
+      }).sid,
+  )
   const sess = herdrs.find((s) => s.id === sid)
+  const currentHost = useMemo(() => (sess ? availHosts.find((h) => h.id === sess.host_id) ?? null : null), [availHosts, sess])
+  const { kinds: visibleKinds, known: kindsKnown } = useMemo(
+    () => resolveHostAgentKinds(currentHost?.capabilities?.agents),
+    [currentHost?.capabilities?.agents],
+  )
+  const noneInstalled = kindsKnown && visibleKinds.length === 0
+  const requestedHostMissing = !parent && !!hostLock && !herdrs.some((s) => s.host_id === hostLock)
   // (Folders the agents there work in, then the ones started from here lately.)
   const dirs = useMemo(() => {
     const m = sess ? herdrOf(sess) : null
@@ -162,7 +190,42 @@ export function NewAgentDialog({
 
   const [tab, setTab] = useState<TabMode>('new')
   const [dir, setDir] = useState(() => parent?.dir || dirs[0] || '~/')
-  const [kind, setKind] = useState<Kind>(lastKind)
+  const [kind, setKind] = useState<Kind>(() => pickDefaultAgentKind(STARTABLE_AGENT_KINDS, readLastKindForHost(local, sess?.host_id)) ?? 'claude')
+  const manualKindHost = useRef<number | null>(null)
+  useEffect(() => {
+    const hostId = sess?.host_id ?? 0
+    if (visibleKinds.length === 0) return
+    const manualHere = manualKindHost.current === hostId && visibleKinds.includes(kind)
+    if (manualHere) return
+    const next = pickDefaultAgentKind(visibleKinds, readLastKindForHost(local, hostId))
+    if (next && next !== kind) setKind(next)
+  }, [sess?.host_id, visibleKinds, kind])
+  const [modelChoice, setModelChoice] = useState<string>('')
+  const [customModel, setCustomModel] = useState<string>('')
+  const [cachedModels, setCachedModels] = useState<CachedModelChoice[]>([])
+  const customModelInput = useRef<HTMLInputElement>(null)
+  const sessId = sess?.id ?? ''
+  const sessHostId = sess?.host_id ?? 0
+  useEffect(() => {
+    setModelChoice('')
+    setCustomModel('')
+    if (tab !== 'new' || !sessId || noneInstalled || !agentSupportsStartupModel(kind)) {
+      setCachedModels([])
+      return
+    }
+    let alive = true
+    void api<{ models?: CachedModelChoice[] }>('GET', `/api/sessions/${sessId}/agent-models?kind=${encodeURIComponent(kind)}`)
+      .then((r) => {
+        if (!alive) return
+        setCachedModels(Array.isArray(r.models) ? r.models : [])
+      })
+      .catch(() => {
+        if (alive) setCachedModels([])
+      })
+    return () => {
+      alive = false
+    }
+  }, [tab, sessId, sessHostId, kind, noneInstalled])
   const [placement, setPlacement] = useState<Placement>(lastPlacement)
   // In a git worktree of its own: Herdr sessions support native worktree.create
   // for all 4 agent kinds (with optional custom branch), while tmux supports
@@ -187,6 +250,10 @@ export function NewAgentDialog({
 
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const errRef = useRef<HTMLParagraphElement>(null)
+  useEffect(() => {
+    if (error) errRef.current?.scrollIntoView({ block: 'nearest' })
+  }, [error])
 
   const keyFor = useState(() => ({ sig: '', key: '' }))[0]
   const keyOf = (sig: string) => {
@@ -281,6 +348,31 @@ export function NewAgentDialog({
   if (first.trim()) moreParts.push(t('newAgent.summaryFirst'))
   const moreSummary = moreParts.join(' · ')
 
+  if (requestedHostMissing && !sess) {
+    return (
+      <Dialog title={t('newAgent.title')} onClose={onClose} icon={<Bot size={18} />}>
+        <p className="lead">{t('newAgent.hostNoSession', { name: initialHostName || String(hostLock) })}</p>
+        <div className="dialog-actions">
+          <button type="button" className="btn" onClick={onClose}>
+            {t('common.close')}
+          </button>
+          {herdrs.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => {
+                setHostLock(undefined)
+                setSid(herdrs[0]?.id ?? '')
+              }}
+            >
+              {t('newAgent.chooseOtherHost')}
+            </button>
+          )}
+        </div>
+      </Dialog>
+    )
+  }
+
   if (!herdrs.length) {
     if (inlineInstallHost) {
       return (
@@ -350,6 +442,7 @@ export function NewAgentDialog({
     if (!sess || busy) return
     const target = override ?? (tab === 'resume' ? picked : null)
     if (tab === 'resume' && !target) return
+    if (tab === 'new' && noneInstalled) return
     if (target) {
       const open = running.get(target.id)
       if (open && !(fork && (target.kind === 'claude' || target.kind === 'codex'))) {
@@ -363,7 +456,12 @@ export function NewAgentDialog({
     const useKind: Kind = target && target.kind !== 'pi' ? target.kind : kind
     const useResume = target ? target.id : ''
     const useFork = !!(target && fork && (useKind === 'claude' || useKind === 'codex'))
+    const useModel = !useResume && agentSupportsStartupModel(useKind) ? (modelChoice === CUSTOM_MODEL ? customModel.trim() : modelChoice.trim()) : ''
     if (!useDir) return
+    if (useModel && !isValidStartupModel(useModel)) {
+      setError(t('newAgent.invalidModel'))
+      return
+    }
 
     setBusy(true)
     setError('')
@@ -377,11 +475,12 @@ export function NewAgentDialog({
         worktree: !useResume && inWorktree,
         ...(!useResume && inWorktree && isHerdrSess && worktreeBranch.trim() ? { worktree_branch: worktreeBranch.trim() } : {}),
         ...(parent ? { parent_pane: parent.pane, placement } : {}),
+        ...(useModel ? { model: useModel } : {}),
         ...(useKind === 'devin' && !useResume && first.trim() ? { prompt: first.trim() } : {}),
       }
       const r = await api<{ pane?: string; tmux?: string }>('POST', `/api/sessions/${sess.id}/agents`, { ...body, key: keyOf(sess.id + '\n' + JSON.stringify(body)) }, { timeoutMs: 90000 })
       keepDir(useDir)
-      local.set(KIND, useKind)
+      writeLastKindForHost(local, sess.host_id, useKind)
       if (parent) local.set(SUB_PLACEMENT, placement)
       // (Devin receives its initial prompt via startup args `devin -- <prompt>`,
       // not via composer draft/keypresses.)
@@ -395,19 +494,49 @@ export function NewAgentDialog({
           setBusy(false)
           return
         }
-        onDone(opened, '', said, parent)
+        onDone(opened, '', said, parent, { kind: useKind, label: label.trim() || undefined, dir: useDir || undefined })
         return
       }
-      onDone(sess, r.pane ?? '', said, parent)
+      onDone(sess, r.pane ?? '', said, parent, { kind: useKind, label: label.trim() || undefined, dir: useDir || undefined })
     } catch (err) {
+      // Preserve the idempotency key on network/timeout/unknown/in_progress
+      // errors so retrying retrieves the first attempt's result instead of
+      // creating a duplicate agent.
+      const keepKey =
+        !(err instanceof ApiError) ||
+        err.code === 'network' ||
+        err.code === 'aborted' ||
+        err.code === 'unknown' ||
+        err.code === 'in_progress'
+      if (!keepKey) {
+        keyFor.sig = ''
+      }
       if (err instanceof ApiError && err.code === 'bad_folder') setError(t('newAgent.badFolder'))
+      else if (err instanceof ApiError && err.code === 'invalid_model') setError(t('newAgent.invalidModel'))
       else if (err instanceof ApiError && err.code === 'read_only_agent') setError(t('newAgent.piReadOnly'))
       else if (err instanceof ApiError && err.code === 'no_session') setError(t('fork.noSession'))
+      else if (err instanceof ApiError && err.code === 'ssh_channels_busy') setError(t('newAgent.sshBusy'))
       else if (err instanceof ApiError && err.code === 'start_failed') {
+        // Only mint a fresh idempotency key when the server explicitly confirms
+        // the workspace/pane was cleaned up (closed === true). When closed is
+        // false or absent (uncertain whether the agent started, e.g. SSH drop),
+        // keep the key and advise refreshing first so we never spawn duplicates.
+        if (err.extra.closed === true) keyFor.sig = ''
         const notClosedKey = parent && placement === 'split' ? 'newAgent.notClosedPane' : 'newAgent.notClosed'
-        setError(t('newAgent.failed', { why: err.message }) + (err.extra.closed === false ? ' ' + t(notClosedKey) : ''))
+        const why = err.message || t('error.start_failed')
+        const suffix =
+          err.extra.closed === false
+            ? ' ' + t(notClosedKey)
+            : err.extra.closed !== true
+              ? ' ' + t('newAgent.checkStarted')
+              : ''
+        setError((/not an available shell/i.test(why) ? t('newAgent.shellNotReady') : t('newAgent.failed', { why })) + suffix)
       } else if (err instanceof ApiError && (err.code === 'busy' || err.code === 'in_progress')) setError(t('newAgent.busy'))
-      else setError(t('newAgent.unknown') + (err instanceof ApiError && typeof err.extra.workspace === 'string' && err.extra.workspace ? ' ' + t('newAgent.which', { w: err.extra.workspace }) : ''))
+      else if (err instanceof ApiError && err.code === 'unknown' && /herdr/i.test(err.message)) {
+        setError(t('newAgent.herdrNoAnswer') + (typeof err.extra.workspace === 'string' && err.extra.workspace ? ' ' + t('newAgent.which', { w: err.extra.workspace }) : ''))
+      } else {
+        setError(t('newAgent.unknown') + (err instanceof ApiError && typeof err.extra.workspace === 'string' && err.extra.workspace ? ' ' + t('newAgent.which', { w: err.extra.workspace }) : ''))
+      }
       setBusy(false)
     }
   }
@@ -456,16 +585,83 @@ export function NewAgentDialog({
   const kindField = (compact: boolean) => (
     <div className="field">
       <span>{t('newAgent.kind')}</span>
-      <div className={compact ? 'seg new-agent-kinds' : 'seg seg-marks'} role="radiogroup" aria-label={t('newAgent.kind')}>
-        {(['claude', 'codex', 'opencode', 'agy', 'devin'] as const).map((k) => (
-          <button key={k} type="button" role="radio" aria-checked={kind === k} aria-pressed={kind === k} title={t(`newAgent.kind.${k}`)} onClick={() => setKind(k)}>
-            <AgentGlyph program={k} size={compact ? 14 : 16} />
-            {compact ? <span>{t(`newAgent.kind.${k}`)}</span> : t(`newAgent.kind.${k}`)}
-          </button>
-        ))}
-      </div>
+      {noneInstalled ? (
+        <p className="new-agent-none-box" role="status">
+          {t('newAgent.noneInstalled')}
+        </p>
+      ) : (
+        <div
+          className={compact ? 'seg new-agent-kinds' : 'seg seg-marks'}
+          data-count={visibleKinds.length}
+          role="radiogroup"
+          aria-label={t('newAgent.kind')}
+        >
+          {visibleKinds.map((k) => (
+            <button
+              key={k}
+              type="button"
+              role="radio"
+              aria-checked={kind === k}
+              aria-pressed={kind === k}
+              title={t(`newAgent.kind.${k}`)}
+              onClick={() => {
+                manualKindHost.current = sess?.host_id ?? null
+                setKind(k)
+              }}
+            >
+              <AgentGlyph program={k} size={compact ? 14 : 16} />
+              {compact ? <span>{t(`newAgent.kind.${k}`)}</span> : t(`newAgent.kind.${k}`)}
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   )
+  const customModelInvalid = modelChoice === CUSTOM_MODEL && customModel.trim() !== '' && !isValidStartupModel(customModel)
+  const modelField =
+    !noneInstalled && agentSupportsStartupModel(kind) ? (
+      <div className="field new-agent-model">
+        <label htmlFor="new-agent-model-select">{t('newAgent.model')}</label>
+        <select
+          id="new-agent-model-select"
+          className="input"
+          value={modelChoice}
+          onChange={(e) => {
+            const v = e.target.value
+            setModelChoice(v)
+            if (v === CUSTOM_MODEL) {
+              requestAnimationFrame(() => customModelInput.current?.focus())
+            } else {
+              setCustomModel('')
+            }
+          }}
+        >
+          <option value="">{t('newAgent.modelDefault')}</option>
+          {cachedModels.map((m) => (
+            <option key={m.value} value={m.value}>
+              {m.label && m.label !== m.value ? `${m.label} (${m.value})` : m.value}
+            </option>
+          ))}
+          <option value={CUSTOM_MODEL}>{t('newAgent.modelCustom')}</option>
+        </select>
+        {modelChoice === CUSTOM_MODEL && (
+          <input
+            ref={customModelInput}
+            className="input new-agent-model-custom"
+            type="text"
+            value={customModel}
+            maxLength={128}
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            aria-invalid={customModelInvalid || undefined}
+            placeholder={t('newAgent.modelInputPlaceholder')}
+            onChange={(e) => setCustomModel(e.target.value)}
+          />
+        )}
+        {cachedModels.length === 0 && modelChoice !== CUSTOM_MODEL && <p className="hint">{t('newAgent.modelHintNoCache')}</p>}
+      </div>
+    ) : null
   const labelField = (
     <label className="field">
       <span>{t('newAgent.label')}</span>
@@ -505,7 +701,7 @@ export function NewAgentDialog({
   )
 
   return (
-    <Dialog title={t(parent ? 'newAgent.subagentTitle' : 'newAgent.title')} onClose={close} className="new-agent-dialog" icon={parent ? <GitFork size={18} /> : tab === 'resume' ? <History size={18} /> : <Bot size={18} />}>
+    <Dialog title={t(parent ? 'newAgent.subagentTitle' : 'newAgent.title')} onClose={close} busy={busy} className="new-agent-dialog" icon={parent ? <GitFork size={18} /> : tab === 'resume' ? <History size={18} /> : <Bot size={18} />}>
       <form className="new-agent" onSubmit={submit}>
         {parent && (
           <p className="new-agent-parent">
@@ -563,6 +759,7 @@ export function NewAgentDialog({
             <>
               {dirField}
               {kindField(false)}
+              {modelField}
               {worktreeField(false)}
               {labelField}
               {firstField}
@@ -571,6 +768,7 @@ export function NewAgentDialog({
             <>
               {kindField(true)}
               {dirField}
+              {modelField}
               <div className="new-agent-more">
                 <div className="new-agent-more-head">
                   <button type="button" className="new-agent-more-toggle" aria-expanded={moreOpen} aria-controls="new-agent-more-panel" onClick={() => setMoreOpen((v) => !v)}>
@@ -697,13 +895,17 @@ export function NewAgentDialog({
           </div>
         )}
 
-        {error && <p className="err">{error}</p>}
+        {error && (
+          <p ref={errRef} className="err new-agent-err" role="alert">
+            {error}
+          </p>
+        )}
         <div className="dialog-actions">
           <button type="button" className="btn" onClick={close} disabled={busy}>
             {t(pickedPiReadOnly ? 'common.close' : 'common.cancel')}
           </button>
           {!pickedPiReadOnly && (
-            <button type="submit" className="btn btn-primary" disabled={busy || !activeDir || (tab === 'resume' && !picked)}>
+            <button type="submit" className="btn btn-primary" disabled={busy || !activeDir || (tab === 'new' && (noneInstalled || customModelInvalid)) || (tab === 'resume' && !picked)}>
               {t(
                 busy
                   ? 'newAgent.starting'

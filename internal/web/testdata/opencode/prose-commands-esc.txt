@@ -1,0 +1,13 @@
+  OpenCode v2.2.6
+
+  You can open the command palette with ctrl+p. The header shows:
+  Commands  esc
+  Press escape to dismiss any overlay and return to the prompt.
+
+                              ┃
+                              ┃  Ask anything… "Fix a TODO in the codebase"
+                              ┃
+                              ┃  Build · DeepSeek V4.1 Flash 1017 OpenCode Go · high
+                              ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                              ~/proj                                    shift+tab agents  ctrl+p commands
+  ⊙ 1 plugin failed /plugins                                                                                                  2.2.6

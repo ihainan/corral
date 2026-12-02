@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 )
@@ -26,15 +27,17 @@ const (
 // HostCapabilities holds cached remote capability probe results for a host.
 // Any item that could not be read stays empty / CapUnknown rather than CapMissing.
 type HostCapabilities struct {
-	Tmux         string `json:"tmux"`
-	TmuxVersion  string `json:"tmux_version,omitempty"`
-	Herdr        string `json:"herdr"`
-	HerdrVersion string `json:"herdr_version,omitempty"`
-	OS           string `json:"os,omitempty"`
-	Arch         string `json:"arch,omitempty"`
-	Machine      string `json:"machine,omitempty"`
-	Distro       string `json:"distro,omitempty"`
-	CheckedAt    int64  `json:"checked_at,omitempty"`
+	Tmux          string            `json:"tmux"`
+	TmuxVersion   string            `json:"tmux_version,omitempty"`
+	Herdr         string            `json:"herdr"`
+	HerdrVersion  string            `json:"herdr_version,omitempty"`
+	OS            string            `json:"os,omitempty"`
+	Arch          string            `json:"arch,omitempty"`
+	Machine       string            `json:"machine,omitempty"`
+	Distro        string            `json:"distro,omitempty"`
+	Agents        map[string]string `json:"agents,omitempty"`
+	AgentVersions map[string]string `json:"agent_versions,omitempty"`
+	CheckedAt     int64             `json:"checked_at,omitempty"`
 }
 
 type Host struct {
@@ -573,6 +576,8 @@ func (s *Store) SaveHostCapabilities(ctx context.Context, ownerID, hostID int64,
 		return s.ClearHostCapabilities(ctx, ownerID, hostID)
 	}
 	cp := *caps
+	cp.Agents = maps.Clone(caps.Agents)
+	cp.AgentVersions = maps.Clone(caps.AgentVersions)
 	if cp.CheckedAt == 0 {
 		cp.CheckedAt = s.unix()
 	}
@@ -601,6 +606,8 @@ func (s *Store) SaveHostCapabilitiesIfMatch(
 		return false, nil
 	}
 	cp := *caps
+	cp.Agents = maps.Clone(caps.Agents)
+	cp.AgentVersions = maps.Clone(caps.AgentVersions)
 	if cp.CheckedAt == 0 {
 		cp.CheckedAt = s.unix()
 	}

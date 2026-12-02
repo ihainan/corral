@@ -657,15 +657,19 @@ func (c *ocContests) ended(key string, at, seen int64) {
 // readOpenCode reads what is new of the session st is of: at first its last
 // ocTail messages, then the rows written since the last look.
 func (s *Server) readOpenCode(sess *term.Session, st *convoState) error {
-	return s.readOpenCodeWith(sess, st, false)
+	return s.readOpenCodeWithCtx(context.Background(), sess, st, false)
 }
 
 func (s *Server) readOpenCodeWith(sess *term.Session, st *convoState, interactive bool) error {
+	return s.readOpenCodeWithCtx(context.Background(), sess, st, interactive)
+}
+
+func (s *Server) readOpenCodeWithCtx(parentCtx context.Context, sess *term.Session, st *convoState, interactive bool) error {
 	if !ocSessionID.MatchString(st.sid) {
 		return nil
 	}
 	if st.size < 0 {
-		return s.ocRead(sess, st, "tail", interactive, strconv.Itoa(ocTail))
+		return s.ocReadCtx(parentCtx, sess, st, "tail", true, strconv.Itoa(ocTail))
 	}
 	args := []string{strconv.FormatInt(st.ocCursor, 10), strconv.Itoa(st.ocCursorK), st.ocCursorID}
 	// (With the first message read and how many of those read are made
@@ -675,11 +679,15 @@ func (s *Server) readOpenCodeWith(sess *term.Session, st *convoState, interactiv
 			args = append(args, strconv.FormatInt(fc, 10), fid, strconv.Itoa(oc.KnownBefore(st.ocCursor)))
 		}
 	}
-	return s.ocRead(sess, st, "since", interactive, args...)
+	return s.ocReadCtx(parentCtx, sess, st, "since", interactive, args...)
 }
 
 // readOlderOpenCode reads in the messages before the first read.
 func (s *Server) readOlderOpenCode(sess *term.Session, st *convoState) error {
+	return s.readOlderOpenCodeCtx(context.Background(), sess, st)
+}
+
+func (s *Server) readOlderOpenCodeCtx(parentCtx context.Context, sess *term.Session, st *convoState) error {
 	oc, ok := st.parser.(*convo.OpenCode)
 	if !st.older || !ok || oc.Trimmed() || !ocSessionID.MatchString(st.sid) {
 		return nil
@@ -688,7 +696,7 @@ func (s *Server) readOlderOpenCode(sess *term.Session, st *convoState) error {
 	if !ok || !ocMessageID.MatchString(fid) {
 		return nil
 	}
-	return s.ocRead(sess, st, "older", true, strconv.FormatInt(fc, 10), fid, strconv.Itoa(ocTail))
+	return s.ocReadCtx(parentCtx, sess, st, "older", true, strconv.FormatInt(fc, 10), fid, strconv.Itoa(ocTail))
 }
 
 // ocMessageID: an OpenCode message's id; ocRowID: a message's or a part's.
@@ -698,9 +706,16 @@ var (
 )
 
 func (s *Server) ocRead(sess *term.Session, st *convoState, mode string, interactive bool, args ...string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), convoReadLimit)
+	return s.ocReadCtx(context.Background(), sess, st, mode, interactive, args...)
+}
+
+func (s *Server) ocReadCtx(parentCtx context.Context, sess *term.Session, st *convoState, mode string, interactive bool, args ...string) error {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, convoReadLimit)
 	defer cancel()
-	interactive = interactive || mode == "older"
+	interactive = interactive || mode == "older" || mode == "tail"
 	var await time.Duration
 	if interactive {
 		await = 2 * time.Second

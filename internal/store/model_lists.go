@@ -27,3 +27,15 @@ func (s *Store) DeleteModelList(ctx context.Context, key string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM model_lists WHERE key = ?`, key)
 	return err
 }
+
+// LatestModelListByPrefix returns the most recently stored model list whose key
+// starts with prefix (exact byte prefix match, safe with embedded NUL bytes).
+func (s *Store) LatestModelListByPrefix(ctx context.Context, prefix string) (at int64, rows []byte, found bool, err error) {
+	err = s.db.QueryRowContext(ctx,
+		`SELECT at, rows FROM model_lists WHERE hex(CAST(key AS BLOB)) LIKE hex(CAST(? AS BLOB)) || '%' ORDER BY at DESC LIMIT 1`,
+		[]byte(prefix)).Scan(&at, &rows)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil, false, nil
+	}
+	return at, rows, err == nil, err
+}

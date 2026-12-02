@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/notify"
 	"github.com/ihainan/corral/internal/store"
@@ -745,13 +746,14 @@ func (s *Server) paneParentWait(ctx context.Context, sessionID, pane string) (st
 // display the exact same wait type as push notifications, without waiting for
 // subagent notification delays.
 type waitKindTracker struct {
-	mu    sync.Mutex
-	kinds map[string]string
-	poke  func()
+	mu              sync.Mutex
+	kinds           map[string]string
+	overrideBlocked map[string]string
+	poke            func()
 }
 
 func newWaitKindTracker() *waitKindTracker {
-	return &waitKindTracker{kinds: map[string]string{}}
+	return &waitKindTracker{kinds: map[string]string{}, overrideBlocked: map[string]string{}}
 }
 
 func (w *waitKindTracker) setPoke(fn func()) {
@@ -808,18 +810,83 @@ func (w *waitKindTracker) clear(pane string) {
 	}
 }
 
+func (w *waitKindTracker) setOverrideBlocked(pane string, kind waitKind) {
+	if w == nil || pane == "" {
+		return
+	}
+	v := normalizeWaitKindWire(kind)
+	w.mu.Lock()
+	if w.overrideBlocked == nil {
+		w.overrideBlocked = map[string]string{}
+	}
+	changed := w.overrideBlocked[pane] != v
+	if changed {
+		w.overrideBlocked[pane] = v
+	}
+	poke := w.poke
+	w.mu.Unlock()
+	if changed && poke != nil {
+		poke()
+	}
+}
+
+func (w *waitKindTracker) clearOverrideBlocked(pane string) {
+	if w == nil || pane == "" {
+		return
+	}
+	w.mu.Lock()
+	_, had := w.overrideBlocked[pane]
+	if had {
+		delete(w.overrideBlocked, pane)
+	}
+	poke := w.poke
+	w.mu.Unlock()
+	if had && poke != nil {
+		poke()
+	}
+}
+
+func (w *waitKindTracker) hasOverrideBlocked(pane string) bool {
+	if w == nil || pane == "" {
+		return false
+	}
+	w.mu.Lock()
+	ok := w.overrideBlocked[pane] != ""
+	w.mu.Unlock()
+	return ok
+}
+
+func (w *waitKindTracker) isStartupConfirm(pane string) bool {
+	if w == nil || pane == "" {
+		return false
+	}
+	w.mu.Lock()
+	k := w.kinds[pane]
+	w.mu.Unlock()
+	return k == string(waitKindConfirm) || k == string(waitKindRelogin)
+}
+
 func (w *waitKindTracker) decorate(sum *herdrSummary) {
 	if w == nil || sum == nil {
 		return
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if len(w.kinds) == 0 {
+	if len(w.kinds) == 0 && len(w.overrideBlocked) == 0 {
 		return
 	}
 	for wi := range sum.Workspaces {
 		for ai := range sum.Workspaces[wi].Agents {
 			a := &sum.Workspaces[wi].Agents[ai]
+			if k := w.overrideBlocked[a.PaneID]; k != "" {
+				if a.Status == herdr.StatusWorking || a.Status == herdr.StatusDone || a.Status == herdr.StatusIdle {
+					a.Status = herdr.StatusBlocked
+					a.WaitKind = k
+					continue
+				}
+				// Real forward transitions (StatusGone) and live screen probes
+				// / devinPressed clear overrideBlocked explicitly.
+			}
 			if a.Status == herdr.StatusBlocked {
 				if k := w.kinds[a.PaneID]; k != "" {
 					a.WaitKind = k
@@ -831,6 +898,24 @@ func (w *waitKindTracker) decorate(sum *herdrSummary) {
 	}
 }
 
+func (s *Server) setPaneBlockedOverride(sessionID, paneID string, kind waitKind) {
+	if s == nil || sessionID == "" || paneID == "" {
+		return
+	}
+	if wt := s.herdrSocks.waitKindsOf(sessionID); wt != nil {
+		wt.setOverrideBlocked(paneID, kind)
+	}
+}
+
+func (s *Server) clearPaneBlockedOverride(sessionID, paneID string) {
+	if s == nil || sessionID == "" || paneID == "" {
+		return
+	}
+	if wt := s.herdrSocks.waitKindsOf(sessionID); wt != nil {
+		wt.clearOverrideBlocked(paneID)
+	}
+}
+
 func (s *Server) setPaneWaitKind(sessionID, paneID string, kind waitKind) {
 	if s == nil || sessionID == "" || paneID == "" {
 		return
@@ -838,6 +923,86 @@ func (s *Server) setPaneWaitKind(sessionID, paneID string, kind waitKind) {
 	if wt := s.herdrSocks.waitKindsOf(sessionID); wt != nil {
 		wt.set(paneID, kind)
 	}
+}
+
+// startupDoneProbeHook is an optional test seam returning the live pane screen
+// and an optional hasUser override (+1 has user turn, -1 confirmed no user turn,
+// 0 unknown) for startupSuppressEvidence.
+var (
+	startupDoneProbeMu sync.RWMutex
+	startupDoneProbeFn func(sess *term.Session, pane herdr.Pane) (screen string, hasUser int, ok bool)
+)
+
+func setStartupDoneProbeHook(fn func(sess *term.Session, pane herdr.Pane) (screen string, hasUser int, ok bool)) {
+	startupDoneProbeMu.Lock()
+	startupDoneProbeFn = fn
+	startupDoneProbeMu.Unlock()
+}
+
+func getStartupDoneProbeHook() func(sess *term.Session, pane herdr.Pane) (screen string, hasUser int, ok bool) {
+	startupDoneProbeMu.RLock()
+	fn := startupDoneProbeFn
+	startupDoneProbeMu.RUnlock()
+	return fn
+}
+
+func convoHasUserTurn(p convo.Parser) bool {
+	if p == nil {
+		return false
+	}
+	if d, ok := p.(*convo.Devin); ok {
+		return d.HasUserTurn()
+	}
+	if p.Trimmed() && p.First() > 0 {
+		return true
+	}
+	for _, e := range p.Since(0) {
+		if e.Role == convo.RoleUser {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) readPaneScreenForStartupCheck(ctx context.Context, sess *term.Session, pane herdr.Pane) string {
+	if s == nil || sess == nil || sess.Client() == nil || pane.ID == "" {
+		return ""
+	}
+	socket := s.herdrSocks.get(sess.ID)
+	if socket == "" {
+		return ""
+	}
+	pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	c, err := herdr.DialWait(pctx, sess.Client(), socket, time.Second)
+	if err != nil {
+		return ""
+	}
+	defer c.Close()
+	shown, _, _, err := paneScreenCutFor(pctx, c, pane.ID, isAgyAgent(pane.Agent))
+	if err != nil {
+		return ""
+	}
+	return shown
+}
+
+func (s *Server) clearPaneDoneSuppress(sessionID, paneID string) {
+	if s == nil || sessionID == "" || paneID == "" {
+		return
+	}
+	if rs := s.herdrSocks.roundsOf(sessionID); rs != nil {
+		rs.clearSuppress(paneID)
+	}
+}
+
+func (s *Server) isPaneDoneSuppressed(sessionID, paneID string, round int64) bool {
+	if s == nil || sessionID == "" || paneID == "" {
+		return false
+	}
+	if rs := s.herdrSocks.roundsOf(sessionID); rs != nil {
+		return rs.isSuppressed(paneID, round)
+	}
+	return false
 }
 
 func (s *Server) clearPaneWaitKind(sessionID, paneID string) {
@@ -981,7 +1146,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				URL: addr, Tag: tag, Replace: true, Quiet: true, Kind: "handled",
 			}
 			prefs := s.notifyPrefs(sess.OwnerID)
-			if tr.To != herdr.StatusDone || (al.subagent && prefs.NotifySubagents != "all") {
+			if tr.To != herdr.StatusDone || (al.subagent && prefs.NotifySubagents != "all") || s.isPaneDoneSuppressed(sess.ID, tr.Pane.ID, round) {
 				s.replaceAlert(sess.OwnerID, al, note, false)
 				return
 			}
@@ -1007,8 +1172,21 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				}
 				// (Not known in time: finished, as before there was any reading.)
 				upgraded := false
-				if st != bgRunning && st != bgMoved && still() && (prefs.NotifyDone || prefs.NotifyFailed) {
+				if st != bgRunning && st != bgMoved && still() && !s.isPaneDoneSuppressed(sess.ID, tr.Pane.ID, round) && (prefs.NotifyDone || prefs.NotifyFailed) {
 					outcome := s.turnOutcomeFor(sess, tr, round)
+					if moved() || !still() {
+						return
+					}
+					if outcome.interrupted {
+						if s.mayMarkRoundInterrupted(sess.ID, tr.Pane.ID, round, outcome.interruptEv) {
+							s.replaceAlert(sess.OwnerID, al, note, false)
+							return
+						}
+					}
+					if ev := s.startupSuppressEvidence(context.Background(), sess, tr.Pane, round, outcome); s.maySuppressDone(sess.ID, tr.Pane.ID, round, ev) {
+						s.replaceAlert(sess.OwnerID, al, note, false)
+						return
+					}
 					var reasonEn, reasonZh string
 					kind := alertDone
 					allow := prefs.NotifyDone
@@ -1070,6 +1248,9 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 		return
 	}
 	if tr.To == herdr.StatusDone && tr.From == herdr.StatusWorking {
+		if s.isPaneDoneSuppressed(sess.ID, tr.Pane.ID, round) {
+			return
+		}
 		if p := s.notifyPrefs(sess.OwnerID); !p.NotifyDone && !p.NotifyFailed {
 			return
 		}
@@ -1099,6 +1280,22 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 			if !still() || s.paneWatched(sess.ID, tr.Pane.ID) {
 				return
 			}
+			// Devin CLI 3000.16+: herdr may report "done" while Devin sits on a
+			// command/edit approval menu (e.g. "Allow ← ◼◼◼◼ → Once Exec(...)").
+			// Check the live screen before sending a false "Done" notification.
+			if isDevinAgent(tr.Pane.Agent) {
+				if app, waits := s.probeDevinApprovalScreen(context.Background(), sess, tr.Pane.ID); waits {
+					s.setPaneBlockedOverride(sess.ID, tr.Pane.ID, waitKindApprove)
+					btr := tr
+					btr.To = herdr.StatusBlocked
+					btr.Pane.AgentStatus = herdr.StatusBlocked
+					if title := convo.DevinApprovalSummary(app); title != "" {
+						btr.Pane.Title = title
+					}
+					s.onHerdrTransition(sess, h, btr)
+					return
+				}
+			}
 			// (Its log not written for a while before: herdr telling
 			// "done" again, nothing done — doneQuiet. Not known: it goes.)
 			if sess.Client() != nil {
@@ -1114,6 +1311,20 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 			}
 			taskEn, taskZh, ctxEn, ctxZh := s.alertWho(sess, h, tr, parentPane)
 			outcome := s.turnOutcomeFor(sess, tr, round)
+			if !still() {
+				return
+			}
+			if outcome.interrupted {
+				if s.mayMarkRoundInterrupted(sess.ID, tr.Pane.ID, round, outcome.interruptEv) {
+					return
+				}
+			}
+			if s.isPaneDoneSuppressed(sess.ID, tr.Pane.ID, round) {
+				return
+			}
+			if ev := s.startupSuppressEvidence(context.Background(), sess, tr.Pane, round, outcome); s.maySuppressDone(sess.ID, tr.Pane.ID, round, ev) {
+				return
+			}
 			var note notify.Note
 			if outcome.failKind != "" {
 				if !prefs.NotifyFailed {
@@ -1647,7 +1858,7 @@ func (s *Server) apiAlertAnswer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "herdr_unavailable", "herdr is not available in this session")
 		return
 	}
-	s.replyToPane(w, r, sess, socket, al.pane, al.digest, []string{b.Key}, "", func() bool { return s.waitAlerts.current(al.tag, al.wait) })
+	s.replyToPane(w, r, sess, socket, al.pane, al.digest, []string{b.Key}, "", "", func() bool { return s.waitAlerts.current(al.tag, al.wait) })
 }
 
 type waitChoice struct{ key, label string }

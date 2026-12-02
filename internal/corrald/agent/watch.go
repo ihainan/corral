@@ -80,12 +80,18 @@ type fileTrackState struct {
 	dev    uint64
 	ino    uint64
 	size   int64
+	mtime  int64
+}
+
+func isSQLiteWatchPath(p string) bool {
+	return strings.HasSuffix(p, ".db") || strings.HasSuffix(p, ".db-wal")
 }
 
 func fileTrackFromInfo(info os.FileInfo) fileTrackState {
 	st := fileTrackState{
 		exists: true,
 		size:   info.Size(),
+		mtime:  info.ModTime().UnixNano(),
 	}
 	if sys, ok := info.Sys().(*syscall.Stat_t); ok && sys != nil {
 		st.dev = uint64(sys.Dev)
@@ -332,13 +338,21 @@ func (w *Watcher) Stop() {
 
 func (w *Watcher) collectTargetLogsLocked() []string {
 	seen := make(map[string]struct{}, 16)
+	addPath := func(p string) {
+		seen[p] = struct{}{}
+		if strings.HasSuffix(p, ".db") {
+			// Also watch SQLite's companion WAL file so in-place/WAL writes
+			// (e.g. Devin sessions.db-wal) emit immediate convo change hints.
+			seen[p+"-wal"] = struct{}{}
+		}
+	}
 	for _, sub := range w.subs {
 		for p := range sub.logs {
-			seen[p] = struct{}{}
+			addPath(p)
 		}
 	}
 	for _, p := range w.val.KnownLogs() {
-		seen[p] = struct{}{}
+		addPath(p)
 	}
 	out := make([]string, 0, len(seen))
 	for p := range seen {
@@ -481,7 +495,21 @@ func (w *Watcher) emitChanged(added, removed []int, logs []string) {
 	}
 	sort.Ints(added)
 	sort.Ints(removed)
-	sort.Strings(logs)
+	if len(logs) > 0 {
+		seen := make(map[string]struct{}, len(logs))
+		norm := make([]string, 0, len(logs))
+		for _, p := range logs {
+			if strings.HasSuffix(p, ".db-wal") {
+				p = strings.TrimSuffix(p, "-wal")
+			}
+			if _, ok := seen[p]; !ok {
+				seen[p] = struct{}{}
+				norm = append(norm, p)
+			}
+		}
+		sort.Strings(norm)
+		logs = norm
+	}
 	_, _ = w.emit(proto.EventAgentChanged, proto.AgentChangedEventData{
 		AddedPIDs:   added,
 		RemovedPIDs: removed,
@@ -762,6 +790,9 @@ func (w *Watcher) checkFileGrew(path string) bool {
 	if !prev.exists || prev.dev != cur.dev || prev.ino != cur.ino {
 		return true
 	}
+	if isSQLiteWatchPath(path) {
+		return cur.size != prev.size || cur.mtime != prev.mtime
+	}
 	return cur.size > prev.size
 }
 
@@ -967,11 +998,11 @@ func (w *Watcher) agentLogSignature(pid, pidDir, kind string) string {
 		}
 		return sid + "\x00" + logPath
 	case "devin":
-		sid, db := w.loc.dvFds(pidDir)
-		if sid == "" && db == "" {
+		sid, db, dir := w.loc.dvFds(pidDir)
+		if sid == "" && db == "" && dir == "" {
 			return ""
 		}
-		return sid + "\x00" + db
+		return sid + "\x00" + db + "\x00" + dir
 	case "pi":
 		cwd := piTrimTrailingSlash(w.loc.linkOf(filepath.Join(pidDir, "cwd"), 1024))
 		sessDir, flat := w.loc.piResolveDir(pidDir, cwd)

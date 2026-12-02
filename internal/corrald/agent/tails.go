@@ -269,10 +269,11 @@ func isCleanAbsPath(p string) bool {
 }
 
 func inferLogCap(p string) string {
+	base := strings.TrimSuffix(p, "-wal")
 	switch {
-	case strings.HasSuffix(p, "/opencode/opencode.db"):
+	case strings.HasSuffix(base, "/opencode/opencode.db"):
 		return proto.ReadAgentLogsOpenCode
-	case strings.HasSuffix(p, "/devin/cli/sessions.db"):
+	case strings.HasSuffix(base, "/devin/cli/sessions.db"):
 		return proto.ReadAgentLogsDevin
 	case strings.Contains(p, "/brain/") && strings.HasSuffix(p, "/transcript_full.jsonl"):
 		return proto.ReadAgentLogsAgy
@@ -328,19 +329,30 @@ func (v *PathValidator) allowedRootsLocked() []allowedRoot {
 // authorizePathLocked determines whether literal path string p is authorized
 // without ever consulting EvalSymlinks. Returns (capability, ok).
 func (v *PathValidator) authorizePathLocked(p string) (string, bool) {
-	if v.fullBucket != nil {
-		if capCat, ok := v.fullBucket.knownLogs[p]; ok {
-			return capCat, true
+	checkKnown := func(cand string) (string, bool) {
+		if v.fullBucket != nil {
+			if capCat, ok := v.fullBucket.knownLogs[cand]; ok {
+				return capCat, true
+			}
 		}
-	}
-	if v.opencodeBucket != nil {
-		if capCat, ok := v.opencodeBucket.knownLogs[p]; ok {
-			return capCat, true
+		if v.opencodeBucket != nil {
+			if capCat, ok := v.opencodeBucket.knownLogs[cand]; ok {
+				return capCat, true
+			}
 		}
+		for _, b := range v.treeBuckets {
+			if capCat, ok := b.knownLogs[cand]; ok {
+				b.lastUsed.Store(v.useSeq.Add(1))
+				return capCat, true
+			}
+		}
+		return "", false
 	}
-	for _, b := range v.treeBuckets {
-		if capCat, ok := b.knownLogs[p]; ok {
-			b.lastUsed.Store(v.useSeq.Add(1))
+	if capCat, ok := checkKnown(p); ok {
+		return capCat, true
+	}
+	if strings.HasSuffix(p, ".db-wal") {
+		if capCat, ok := checkKnown(strings.TrimSuffix(p, "-wal")); ok {
 			return capCat, true
 		}
 	}

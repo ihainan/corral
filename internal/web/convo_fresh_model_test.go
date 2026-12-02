@@ -436,4 +436,198 @@ func TestFreshProcModelCommandCmdlineOnly(t *testing.T) {
 			t.Fatalf("model > 64 chars should be rejected, got raw=%q meta=%+v", raw, meta)
 		}
 	})
+
+	t.Run("devin and opencode cmdline flags", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			agent      string
+			args       []string
+			wantModel  string
+			wantEffort string
+		}{
+			{"devin swe-2-high", "devin", []string{"--model", "swe-2-high"}, "swe-2-high", "high"},
+			{"devin adaptive", "devin", []string{"--model", "adaptive"}, "adaptive", ""},
+			{"devin skips value flag", "devin", []string{"--prompt-file", "--model=swe-2-high", "--model", "swe-1.5"}, "swe-1.5", ""},
+			{"devin skips secret", "devin", []string{"--model", "sk-secret123456"}, "", ""},
+			{"opencode provider/id", "opencode", []string{"--model", "opencode-go/deepseek-v4-pro"}, "opencode-go/deepseek-v4-pro", ""},
+			{"opencode rejects bare word", "opencode", []string{"--model", "notaprovider"}, "", ""},
+			{"opencode rejects secret", "opencode", []string{"--model", "sk-abc/model"}, "", ""},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				pid, st, done := spawnDummyProc(t, cwd, baseEnv, tc.args...)
+				defer done()
+				raw, meta := runHostCmd(tc.agent, int64(pid), st, home)
+				if tc.wantModel == "" {
+					if meta != nil || raw != "" {
+						t.Fatalf("got raw=%q meta=%+v, want empty", raw, meta)
+					}
+					return
+				}
+				if meta == nil || meta.Model != tc.wantModel || meta.Effort != tc.wantEffort || meta.ModelSource != "cmdline" {
+					t.Fatalf("got meta=%+v raw=%q, want model=%q effort=%q source=cmdline", meta, raw, tc.wantModel, tc.wantEffort)
+				}
+			})
+		}
+	})
+}
+
+func TestDevinScreenModelEffort(t *testing.T) {
+	readFix := func(name string) string {
+		b, err := os.ReadFile(filepath.Join("..", "convo", "testdata", "devin-screens", name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		return string(b)
+	}
+	for _, f := range []string{"01-start.txt", "01-start.ansi", "06-done.txt", "11-after-esc-picker.txt", "13-interrupted.txt"} {
+		m, eff := devinScreenModelEffort(readFix(f))
+		if m != "SWE-2" || eff != "high" {
+			t.Errorf("%s: got (%q, %q), want (SWE-2, high)", f, m, eff)
+		}
+	}
+	for _, f := range []string{"02-draft.txt", "03-working.txt", "04-approve-exec.txt", "10-model-picker.txt"} {
+		m, eff := devinScreenModelEffort(readFix(f))
+		if m != "" || eff != "" {
+			t.Errorf("%s: non-idle screen must return empty, got (%q, %q)", f, m, eff)
+		}
+	}
+	// Synthetic idle status lines with different model/effort shapes.
+	rule := strings.Repeat("─", 80)
+	mkIdle := func(status string) string {
+		return rule + "\n❭ Ask Devin to build features, fix bugs, or work on your code\n" + rule + "\n" + status + "\n"
+	}
+	for _, tc := range []struct {
+		status, wantM, wantE string
+	}{
+		{"Adaptive                                                  Use /bug to report", "Adaptive", ""},
+		{"Claude Opus 5.5 Max                                       Context: 0 / 200k", "Claude Opus 5.5", "max"},
+		{"Gemini 4 Neon No Thinking                                 ctrl+o to expand", "Gemini 4 Neon", "none"},
+		{"SWE-2 High Fast                                           Use /bug to report", "SWE-2", "high"},
+		{"SWE-2 Flash Medium · alt+m                                Use /bug to report", "SWE-2 Flash", "medium"},
+	} {
+		m, eff := devinScreenModelEffort(mkIdle(tc.status))
+		if m != tc.wantM || eff != tc.wantE {
+			t.Errorf("status %q: got (%q, %q), want (%q, %q)", tc.status, m, eff, tc.wantM, tc.wantE)
+		}
+	}
+}
+
+func TestClaudeScreenModelEffortAndFallbacks(t *testing.T) {
+	rule := strings.Repeat("─", 80)
+	emptyInput := "\n" + rule + "\n❯ \n" + rule + "\n"
+
+	// 1. Claude Code 2.1.334 banner splits "Sonnet 5.5 with high effort" into model + effort.
+	banner := " ▐▛███▛█   Claude Code v2.1.334\n" +
+		"▝▜██████▀  Sonnet 5.5 with high effort · Claude Max\n" +
+		" ▝▝   ▝▝   ~/proj\n" + emptyInput
+	if m, eff := claudeScreenModelEffort(banner); m != "Sonnet 5.5" || eff != "high" {
+		t.Fatalf("banner with effort = (%q, %q), want (Sonnet 5.5, high)", m, eff)
+	}
+
+	// 2. After /model + Esc scrolled the banner off, footer "Sonnet 5.5·H" still resolves.
+	scrolled := "❯ /model\n  ⎿  Kept model as Sonnet 5.5 (default)\n" + emptyInput + "  Sonnet 5.5 · H │ Ctx 0%\n"
+	if m, eff := claudeScreenModelEffort(scrolled); m != "Sonnet 5.5" || eff != "high" {
+		t.Fatalf("after /model kept = (%q, %q), want (Sonnet 5.5, high)", m, eff)
+	}
+
+	// 3. Footer-only fallback when startup banner scrolled off without Kept/Set line.
+	footerOnly := "Some output\n" + emptyInput + "  Sonnet 5.5·H │ Ctx 0%\n"
+	if m, eff := claudeScreenModelEffort(footerOnly); m != "Sonnet 5.5" || eff != "high" {
+		t.Fatalf("footer only = (%q, %q), want (Sonnet 5.5, high)", m, eff)
+	}
+
+	// 4. convoState preserves last confirmed fresh model across transient unreadable screens.
+	st := &convoState{}
+	b := &convoBind{Agent: "claude", PID: 42, Start: 99, Session: "sid-1"}
+	st.setFreshMeta(b, st.freshMetaAt, &convo.Meta{Model: "Sonnet 5.5", ModelSource: "screen", Effort: "high"})
+	fb := st.fallbackFreshKnown(b)
+	if fb == nil || fb.Model != "Sonnet 5.5" || fb.Effort != "high" {
+		t.Fatalf("fallbackFreshKnown = %+v, want Sonnet 5.5 / high", fb)
+	}
+	// Different bind must not inherit stale known model.
+	if fb2 := st.fallbackFreshKnown(&convoBind{Agent: "claude", PID: 43, Start: 99, Session: "sid-1"}); fb2 != nil {
+		t.Fatalf("different PID got stale fallback: %+v", fb2)
+	}
+}
+
+func TestOpenCodeScreenModelEffort(t *testing.T) {
+	idle := strings.Join([]string{
+		"  OpenCode v2.2.6",
+		"",
+		"  ┃                                                                   ",
+		"  ┃  Ask anything… \"Fix a TODO in the codebase\"                      ",
+		"  ┃                                                                   ",
+		"  ┃  Build · DeepSeek V4.1 Flash 1017 OpenCode Go · high              ",
+		"  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀ ",
+		"  ~/proj                                        tab agents · ctrl+p   ",
+	}, "\n")
+	mode, rawModel, eff := ocScreenModelEffort(idle)
+	if mode != "build" || rawModel != "DeepSeek V4.1 Flash 1017 OpenCode Go" || eff != "high" {
+		t.Fatalf("ocScreenModelEffort = (%q, %q, %q)", mode, rawModel, eff)
+	}
+	catalog := []ocModelItem{
+		{ID: "deepseek-v4.1-flash-1017", ProviderID: "opencode-go", Name: "DeepSeek V4.1 Flash 1017"},
+		{ID: "claude-opus-5-5", ProviderID: "devin", Name: "Claude Opus 5.5"},
+	}
+	provs := map[string]bool{"opencode-go": true}
+	if m, ok := ocMatchScreenModel(rawModel, catalog, provs); !ok || m.ProviderID != "opencode-go" || m.ID != "deepseek-v4.1-flash-1017" {
+		t.Fatalf("ocMatchScreenModel = (%+v, %v)", m, ok)
+	}
+	if clean := ocCleanScreenModel(rawModel); clean != "DeepSeek V4.1 Flash 1017" {
+		t.Fatalf("ocCleanScreenModel = %q", clean)
+	}
+	// Draft in input box must return empty.
+	draft := strings.Replace(idle, `Ask anything… "Fix a TODO in the codebase"`, "half typed message", 1)
+	if m, mod, e := ocScreenModelEffort(draft); m != "" || mod != "" || e != "" {
+		t.Fatalf("draft should return empty, got (%q, %q, %q)", m, mod, e)
+	}
+}
+
+func TestFreshKnownSwitchedAndModeResetOnBindChange(t *testing.T) {
+	st := &convoState{}
+	ocBind := &convoBind{Agent: "opencode", PID: 101, Start: 500, Session: ""}
+	st.setFreshMeta(ocBind, st.freshMetaAt, &convo.Meta{
+		Model:       "opencode-go/deepseek-v4.1-flash-1017",
+		ModelSource: "screen",
+		Effort:      "high",
+		Mode:        "plan",
+	})
+	if st.hasSwitchedFreshModel(ocBind) {
+		t.Fatalf("initial screen read should not mark switched")
+	}
+
+	// Simulate an explicit fresh-session switch (e.g., started with --model A, switched to B).
+	st.rememberFreshModelFor(ocBind, "opencode-go/kimi-k3", "medium")
+	if !st.hasSwitchedFreshModel(ocBind) {
+		t.Fatalf("expected hasSwitchedFreshModel=true after rememberFreshModelFor")
+	}
+	fb := st.fallbackFreshKnown(ocBind)
+	if fb == nil || fb.Model != "opencode-go/kimi-k3" || fb.Effort != "medium" || fb.Mode != "plan" {
+		t.Fatalf("fallbackFreshKnown after switch = %+v, want kimi-k3/medium/plan", fb)
+	}
+
+	// Switching the pane bind to a different agent (OpenCode Plan -> Claude Code)
+	// must clear freshKnownMode, freshKnownModel, freshKnownEffort, and freshKnownSwitched
+	// so OpenCode's Plan mode never leaks onto Claude Code.
+	ccBind := &convoBind{Agent: "claude", PID: 202, Start: 600, Session: ""}
+	st.setFreshMeta(ccBind, st.freshMetaAt, &convo.Meta{
+		Model:       "Sonnet 5.5",
+		ModelSource: "screen",
+		Effort:      "high",
+	})
+	if st.hasSwitchedFreshModel(ccBind) {
+		t.Fatalf("new bind must not inherit freshKnownSwitched")
+	}
+	fbCC := st.fallbackFreshKnown(ccBind)
+	if fbCC == nil || fbCC.Model != "Sonnet 5.5" || fbCC.Mode != "" {
+		t.Fatalf("new bind inherited stale mode or wrong model: %+v", fbCC)
+	}
+
+	// Even when the new bind produces nil meta, stale mode from the previous bind must be wiped.
+	codexBind := &convoBind{Agent: "codex", PID: 303, Start: 700, Session: ""}
+	st.setFreshMeta(codexBind, st.freshMetaAt, nil)
+	if fbEmpty := st.fallbackFreshKnown(codexBind); fbEmpty != nil {
+		t.Fatalf("expected nil fallback for new bind with nil meta, got %+v", fbEmpty)
+	}
 }

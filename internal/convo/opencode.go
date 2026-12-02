@@ -121,6 +121,7 @@ type ocMsg struct {
 	data    ocMessage
 	parts   map[string]ocPart
 	e       *Entry // (nil until it has something to show)
+	aborted *Entry // (RoleNote "[Request interrupted by user]" when Error.Name == MessageAbortedError)
 }
 
 type ocPart struct {
@@ -420,6 +421,14 @@ func (c *OpenCode) goneNow(entries []*Entry) {
 			if g := c.gone(m); g != e.Gone {
 				e.Gone, e.Rev = g, c.rev
 			}
+			continue
+		}
+		if base, ok := strings.CutSuffix(e.ID, "-int"); ok {
+			if m := c.msgs[base]; m != nil && m.aborted == e {
+				if g := c.gone(m); g != e.Gone {
+					e.Gone, e.Rev = g, c.rev
+				}
+			}
 		}
 	}
 }
@@ -531,17 +540,36 @@ func (c *OpenCode) show(m *ocMsg) {
 		if m.e != nil && len(m.e.Parts) > 0 {
 			m.e.Rev, m.e.Parts = c.rev, nil
 		}
-		return
+	} else {
+		if len(parts) > maxParts {
+			parts = parts[:maxParts]
+		}
+		if m.e == nil {
+			c.seq++
+			m.e = &Entry{Seq: c.seq, ID: clip(m.id, maxID), Role: role, Time: ocTime(m.created)}
+			c.entries = append(c.entries, m.e)
+		}
+		m.e.Rev, m.e.Parts = c.rev, parts
 	}
-	if len(parts) > maxParts {
-		parts = parts[:maxParts]
+	if role == RoleAssistant && m.data.Error != nil && m.data.Error.Name == "MessageAbortedError" {
+		if m.aborted == nil {
+			c.seq++
+			ts := m.updated
+			if ts == 0 {
+				ts = m.created
+			}
+			m.aborted = &Entry{
+				Seq:   c.seq,
+				Rev:   c.rev,
+				ID:    clip(m.id, maxID) + "-int",
+				Role:  RoleNote,
+				Time:  ocTime(ts),
+				Parts: []Part{textPart(KindText, "[Request interrupted by user]")},
+				Gone:  c.gone(m),
+			}
+			c.entries = append(c.entries, m.aborted)
+		}
 	}
-	if m.e == nil {
-		c.seq++
-		m.e = &Entry{Seq: c.seq, ID: clip(m.id, maxID), Role: role, Time: ocTime(m.created)}
-		c.entries = append(c.entries, m.e)
-	}
-	m.e.Rev, m.e.Parts = c.rev, parts
 }
 
 // saw takes what an answer says of the session: its model, how full the

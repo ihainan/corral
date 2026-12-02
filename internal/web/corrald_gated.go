@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/gw"
 	"github.com/ihainan/corral/internal/corrald/proto"
 	"github.com/ihainan/corral/internal/sshx"
@@ -43,6 +45,8 @@ type gatedReq struct {
 	Release   func() // invoked once when host execution completes
 	AwaitSlot time.Duration
 	What      string // perf label ("send", "reply", "card", "mode", "model", "effort", "sent_enter", "model_line", ...)
+	Agent     string // optional agent hint ("claude", "codex", "agy", "devin") for unified menu Enter verification
+	MenuWant  string // canonical menu option target (label + scope) verified via convo.PressMenuEnterFor before Enter
 }
 
 func gatedCapName(gate string) string {
@@ -117,18 +121,109 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 		}
 	}
 
-	sshFallback := func() ([]byte, error) {
-		cmd := convoGated(req.Gate, req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, lenSpec, req.Keys, readLines)
-		res, err := sshx.Exec(ctx, sess.Client(), cmd, maxOut, sshx.ExecOptions{
-			Stdin:       strings.NewReader(req.Text),
-			Release:     release,
+	execGatedSSH := func(pctx context.Context, cmd, text string, rel func()) ([]byte, error) {
+		res, err := sshx.Exec(pctx, sess.Client(), cmd, maxOut, sshx.ExecOptions{
+			Stdin:       strings.NewReader(text),
+			Release:     rel,
 			Interactive: true,
 			AwaitSlot:   req.AwaitSlot,
 		})
+		return res.Out, err
+	}
+
+	sshFallback := func() ([]byte, error) {
+		if lenSpec == "keys" && isReplyGate(req.Gate) && keysHasEnter(req.Keys) {
+			// Hold the pane lock until EVERY remote SSH channel started in
+			// this multi-step reply (nav keys, live screen re-read, Enter) has
+			// actually closed or failed to start (matching single-step SSH and
+			// herdr paths so a canceled request never releases the lock early).
+			var steps sync.WaitGroup
+			steps.Add(1)
+			defer func() {
+				steps.Done()
+				go func() {
+					steps.Wait()
+					release()
+				}()
+			}()
+			if strings.TrimSpace(req.MenuWant) == "" {
+				enterErr := &sshx.ExitError{Status: 21}
+				if req.What != "" {
+					s.perfGatedVia(req.What, "ssh", t0, enterErr, sess.HostID)
+				}
+				return nil, enterErr
+			}
+			enterKey := req.Keys[len(req.Keys)-1]
+			navKeys := req.Keys[:len(req.Keys)-1]
+			moved := len(navKeys) > 0
+			if moved {
+				navCmd := convoGated(stripReplyGateTarget(req.Gate), req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, "keys", navKeys, 0)
+				steps.Add(1)
+				navOut, navErr := execGatedSSH(ctx, navCmd, "", steps.Done)
+				if navErr != nil {
+					if req.What != "" {
+						s.perfGatedVia(req.What, "ssh", t0, navErr, sess.HostID)
+					}
+					return navOut, navErr
+				}
+			}
+			var freshDigest string
+			var finalOut []byte
+			agentKind := req.Agent
+			if agentKind == "" {
+				switch {
+				case strings.HasPrefix(req.Gate, "dreply:"):
+					agentKind = "devin"
+				case strings.HasPrefix(req.Gate, "creply:"), strings.HasPrefix(req.Gate, "preply:"):
+					agentKind = "codex"
+				case strings.HasPrefix(req.Gate, "areply:"):
+					agentKind = "agy"
+				}
+			}
+			enterErr := convo.PressMenuEnterFor(
+				ctx,
+				agentKind,
+				req.MenuWant,
+				moved,
+				func(pctx context.Context) (string, error) {
+					steps.Add(1)
+					scrRes, serr := sshx.Exec(pctx, sess.Client(), convoScreenCommand(req.Mode, req.Pane, req.Socket), 512<<10, sshx.ExecOptions{Release: steps.Done, Interactive: true, AwaitSlot: req.AwaitSlot})
+					if serr != nil {
+						return "", convo.ErrMenuUnreadable
+					}
+					_, dig, _ := screenOf(scrRes.Out)
+					freshDigest = dig
+					return string(scrRes.Out), nil
+				},
+				func(pctx context.Context) error {
+					enterGate := replyGateWithDigest(req.Gate, freshDigest)
+					if strings.HasPrefix(req.Gate, "dreply:") && req.MenuWant != "" {
+						enterGate += ":" + hex.EncodeToString([]byte(req.MenuWant))
+					}
+					cmd := convoGated(enterGate, req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, "keys", []string{enterKey}, readLines)
+					steps.Add(1)
+					out, err := execGatedSSH(pctx, cmd, "", steps.Done)
+					finalOut = out
+					return err
+				},
+			)
+			switch {
+			case errors.Is(enterErr, convo.ErrMenuUnreadable):
+				enterErr = &sshx.ExitError{Status: 21}
+			case errors.Is(enterErr, convo.ErrMenuChanged):
+				enterErr = &sshx.ExitError{Status: 20}
+			}
+			if req.What != "" {
+				s.perfGatedVia(req.What, "ssh", t0, enterErr, sess.HostID)
+			}
+			return finalOut, enterErr
+		}
+		cmd := convoGated(req.Gate, req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, lenSpec, req.Keys, readLines)
+		out, err := execGatedSSH(ctx, cmd, req.Text, release)
 		if req.What != "" {
 			s.perfGatedVia(req.What, "ssh", t0, err, sess.HostID)
 		}
-		return res.Out, err
+		return out, err
 	}
 
 	corraldDone := func(out []byte, err error) ([]byte, error) {

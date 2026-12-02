@@ -552,6 +552,21 @@ export function HostCapabilitiesSection({
               <span className="host-cap-name">{t('hostCaps.sysArch')}</span>
               <span className="host-cap-val">{osArchText(caps)}</span>
             </span>
+            {caps?.agents && (() => {
+              const all = ['claude', 'codex', 'opencode', 'agy', 'devin', 'pi'] as const
+              const installed = all.filter((k) => caps.agents?.[k] === 'installed')
+              const known = all.some((k) => caps.agents?.[k] === 'installed' || caps.agents?.[k] === 'missing')
+              if (!known) return null
+              return (
+                <span className={'host-cap-chip is-' + (installed.length > 0 ? 'ok' : 'missing')}>
+                  <span className="host-cap-dot" aria-hidden="true" />
+                  <span className="host-cap-name">{t('hostCaps.agents')}</span>
+                  <span className="host-cap-val">
+                    {installed.length > 0 ? installed.map((k) => t(`newAgent.kind.${k}`)).join(', ') : t('hostCaps.agentsNone')}
+                  </span>
+                </span>
+              )
+            })()}
           </div>
         </div>
 

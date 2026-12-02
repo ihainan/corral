@@ -532,6 +532,7 @@ func (l *Locator) LocateWith(ctx context.Context, mode, tmuxName, tmuxPane, time
 		}
 		sid := ""
 		logPath := ""
+		lockDir := ""
 		for _, kpid := range devins {
 			if kpid == pid {
 				continue
@@ -539,20 +540,31 @@ func (l *Locator) LocateWith(ctx context.Context, mode, tmuxName, tmuxPane, time
 			if l.ppidOf(kpid) != pid {
 				continue
 			}
-			dvsid, dvdb := l.dvFds(filepath.Join(l.procRoot, kpid))
+			dvsid, dvdb, dvdir := l.dvFds(filepath.Join(l.procRoot, kpid))
 			if dvsid == "" {
 				continue
 			}
 			sid = dvsid
 			logPath = dvdb
+			lockDir = dvdir
 		}
 		if sid == "" {
 			sid = zeroSessionID
-			xdg := l.xdgDataHome()
-			if xdg == "" {
-				xdg = l.home + "/.local/share"
+			if logPath == "" {
+				xdg := l.xdgDataHome()
+				if xdg == "" {
+					xdg = l.home + "/.local/share"
+				}
+				f := xdg + "/devin/cli/sessions.db"
+				if !strings.ContainsRune(f, '\n') && l.rd.isRegularFile(proto.ReadAgentLogsDevin, f) {
+					logPath = f
+				}
 			}
-			f := xdg + "/devin/cli/sessions.db"
+		} else if logPath == "" && lockDir != "" {
+			// Only pair a lock-identified session with the sessions.db inside
+			// the same Devin data directory that holds its lock, never the
+			// scanner's default directory (which could belong to another profile).
+			f := lockDir + "/sessions.db"
 			if !strings.ContainsRune(f, '\n') && l.rd.isRegularFile(proto.ReadAgentLogsDevin, f) {
 				logPath = f
 			}

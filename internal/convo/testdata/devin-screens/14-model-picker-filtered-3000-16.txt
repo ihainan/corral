@@ -1,0 +1,19 @@
+devin
+(uv_env)
+# user @ host in ~/proj .venv [20:23:45]
+$ devin
+⠀⣴⣾⣶⡄⠀⠀⠀⠀
+⠀⠛⠿⠟⠻⣶⣾⣶⡄  Devin CLI
+⠀⣤⣶⣦⣴⠿⢿⠿⠃  v3000.16.11
+⠀⠻⢿⠿⠃⠀⠀⠀⠀
+ Max · 100% remaining (resets in 3d 19h)
+❭ /model
+ ● ~/proj
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/ SWE-2.1
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Fusion                     ◼◼◼◼◼    Medium        Lead Claude Opus…  ▾   Sidekick SWE-2.1 Medi… ▾   Fast Mode Off
+❭ SWE-2.1                ✱ ← ◼◼◼◼◼  → Medium        Fast Mode Off
+   FREE  · no quota consumed
+  ✱ New  ✱ Promotion  ✱ Beta  ✱ Use your ChatGPT plan
+↑↓ select · tab fast mode · ←→ reasoning effort · alt+p pin · ↵ confirm · alt+↵ this session only · esc clear search

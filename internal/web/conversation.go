@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"math"
 	"net/http"
@@ -1233,21 +1234,34 @@ func isDigits(s string) bool {
 	return true
 }
 
+// convoBoundWait is the maximum time convoBound waits for an in-flight
+// conversation read to release st.mu before reporting "busy".
+var convoBoundWait = 5 * time.Second
+
 // convoBound: the log and session this gateway found for that process when
 // it last read the pane's conversation, if it is still the one it reads.
-// why: "busy", a read holds it (asked again soon); "weak", what it has is no
-// proof (see convoState.weak); "" otherwise.
-func (s *Server) convoBound(sess *term.Session, pane string, pid, start int64) (log, sid, why string) {
+// why: "busy", a read still holds it past convoBoundWait; "weak", what it has
+// is no proof (see convoState.weak); "" otherwise.
+func (s *Server) convoBound(ctx context.Context, sess *term.Session, pane string, pid, start int64) (log, sid, why string) {
 	key := sess.ID + "\x00"
 	if sess.CurrentPersistence() == "herdr" {
 		key += pane
 	}
 	st := s.convos.get(key)
 	defer st.done()
-	// (Not waited for: a read holds it while it asks the host, and what is
-	// to be typed is not to wait on that. Unheld, it is read anew.)
-	if !st.mu.TryLock() {
-		return "", "", "busy"
+	// Wait up to convoBoundWait for a concurrent background conversation read
+	// to finish holding st.mu rather than failing interactive switches/sends
+	// immediately with HTTP 429 busy.
+	deadline := time.Now().Add(convoBoundWait)
+	for !st.mu.TryLock() {
+		if time.Now().After(deadline) {
+			return "", "", "busy"
+		}
+		select {
+		case <-ctx.Done():
+			return "", "", "busy"
+		case <-time.After(25 * time.Millisecond):
+		}
 	}
 	defer st.mu.Unlock()
 	if st.bind != nil && st.bind.PID == pid && st.bind.Start == start && st.log == "" && st.reason == convoNoLog {
@@ -2170,10 +2184,14 @@ type convoState struct {
 	agyQueued     []convo.Queued
 	agyWaitFail   bool
 	agyWaitFailAt time.Time
-	// (A Devin CLI pane: whether its live screen showed an approval menu.)
+	agyMode       string
+	agyModeAt     time.Time
+	agyModeFor    string
+	// (A Devin CLI pane: whether its live screen showed an approval menu or idle input.)
 	dvWaitAt     time.Time
 	dvWaitFor    string
 	dvWait       bool
+	dvIdle       bool
 	dvWaitFail   bool
 	dvWaitFailAt time.Time
 	// (An Antigravity CLI conversation: last read of step_type=17 ERROR_MESSAGE rows from conversations/<sid>.db.)
@@ -2223,6 +2241,12 @@ type convoState struct {
 	freshMetaInvalidAfter atomic.Int64 // unix ns; invalidated immediately on Corral model/effort switch
 	freshMetaPID          atomic.Int64
 	freshMetaStart        atomic.Int64
+	freshKnownMu          sync.Mutex
+	freshKnownFor         string
+	freshKnownModel       string
+	freshKnownEffort      string
+	freshKnownMode        string
+	freshKnownSwitched    bool
 }
 
 // newParser: a parser for the log read, a subagent's own as such (its
@@ -2639,8 +2663,19 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	}
 	st := s.convos.get(key)
 	defer st.done()
+	var postUnlock []func()
+	defer func() {
+		for _, fn := range postUnlock {
+			fn()
+		}
+	}()
+	reqStart := time.Now()
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	if err := r.Context().Err(); err != nil {
+		s.logConvoReadWarn(sess, pane, st.agent, "lock", reqStart, err)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 
@@ -2677,6 +2712,7 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil {
 			s.recordCorraldHintSessionError(sess, HintOpStatus, err)
+			s.logConvoReadWarn(sess, pane, st.agent, "locate", reqStart, err)
 			if errors.Is(err, sshx.ErrBusy) {
 				perfOutcome = "busy"
 				writeSSHChannelsBusy(w)
@@ -2711,13 +2747,31 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if st.reason == convoNoLog && st.bind != nil && st.agent == "devin" && !st.sub {
-			if s.devinWaits(ctx, sess, st) {
+			waits, notifyFn := s.devinWaits(ctx, sess, st)
+			if notifyFn != nil {
+				postUnlock = append(postUnlock, notifyFn)
+			}
+			if waits {
 				ans.AgentStatus, ans.WaitingFor = "waiting", "permission prompt"
 			}
 		}
 		if st.reason == convoNoLog && st.bind != nil && !st.sub {
 			if fm := s.convoFreshDefaultMeta(ctx, sess, st); fm != nil {
 				ans.Meta = fm
+				if ans.AgentStatus == "" && sess.CurrentPersistence() == "tmux" && fm.ModelSource == "screen" {
+					ans.AgentStatus = "idle"
+				}
+			}
+			if st.agent == "agy" && (ans.Meta == nil || ans.Meta.Mode == "") {
+				if mode := s.agyScreenMode(ctx, sess, st); mode != "" {
+					if ans.Meta == nil {
+						ans.Meta = &convo.Meta{Mode: mode}
+					} else {
+						cp := *ans.Meta
+						cp.Mode = mode
+						ans.Meta = &cp
+					}
+				}
 			}
 		}
 		writeJSON(w, http.StatusOK, ans)
@@ -2727,13 +2781,24 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	if st.parser != nil {
 		prevRev = st.parser.Rev()
 	}
-	more, err := s.readConvoWith(sess, st, older)
+	var roundBeforeRead int64
+	if sess.CurrentPersistence() == "herdr" && pane != "" {
+		if rs := s.herdrSocks.roundsOf(sess.ID); rs != nil {
+			if cur, ok := rs.current(pane); ok {
+				roundBeforeRead = cur.n
+			}
+		}
+	}
+	readStage := "read"
+	more, err := s.readConvoWithCtx(ctx, sess, st, older)
 	if err == nil && older && gen == st.gen {
-		err = s.readOlder(sess, st)
+		readStage = "older"
+		err = s.readOlderCtx(ctx, sess, st)
 	}
 	if err != nil {
 		s.recordCorraldHintSessionError(sess, HintOpLog, err)
 		perfOutcome = convoReadErrOutcome(err)
+		s.logConvoReadWarn(sess, pane, st.agent, readStage, reqStart, err)
 		writeFileError(w, err)
 		return
 	}
@@ -2768,8 +2833,30 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 		st.agyQueued = nil
 	}
 	if st.agent == "devin" && st.bind != nil && !st.sub && (sess.CurrentPersistence() == "herdr" || ((st.status == "busy" || st.status == "" || st.dvWait) && (st.dvWait || st.grewAt.IsZero() || time.Since(st.grewAt) >= 1500*time.Millisecond))) {
-		if s.devinWaits(ctx, sess, st) {
+		waits, notifyFn := s.devinWaits(ctx, sess, st)
+		if notifyFn != nil {
+			postUnlock = append(postUnlock, notifyFn)
+		}
+		if waits {
 			st.status = "waiting:permission prompt"
+		} else if st.dvIdle && st.status == "busy" {
+			if d, ok := st.parser.(*convo.Devin); ok && (d.LastKind() == "r" || d.LastRejected() || d.LastCanceled()) {
+				st.status = "idle"
+			}
+		}
+		if d, ok := st.parser.(*convo.Devin); ok && d.LastCanceled() && sess.CurrentPersistence() == "herdr" && st.bind.Pane != "" {
+			paneID := st.bind.Pane
+			roundAt := roundBeforeRead
+			ev := doneDecisionEvidence{
+				LiveRead: true,
+				Complete: true,
+				Positive: true,
+				Round:    roundAt,
+				Source:   "devin_convo_read",
+			}
+			postUnlock = append(postUnlock, func() {
+				s.mayMarkRoundInterrupted(sess.ID, paneID, roundAt, ev)
+			})
 		}
 	}
 	ans.Available, ans.Gen, ans.Rev, ans.Older, ans.More, ans.AgentStatus = true, st.gen, st.parser.Rev(), st.older, more, st.status
@@ -2819,6 +2906,45 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 			s.recordCodexQuotaSnapshot(sess, m.Quota)
 		}
 	}
+	if len(ans.Entries) == 0 && !st.older && st.bind != nil && !st.sub && (ans.Meta == nil || ans.Meta.Model == "") {
+		if fm := s.convoFreshDefaultMeta(ctx, sess, st); fm != nil {
+			if ans.Meta == nil {
+				cp := *fm
+				ans.Meta = &cp
+			} else {
+				cp := *ans.Meta
+				if cp.Model == "" {
+					cp.Model = fm.Model
+					cp.ModelSource = fm.ModelSource
+				}
+				if cp.Effort == "" {
+					cp.Effort = fm.Effort
+				}
+				if cp.Mode == "" {
+					cp.Mode = fm.Mode
+				}
+				ans.Meta = &cp
+			}
+		}
+	}
+	if st.agent == "opencode" && ans.Meta != nil && ans.Meta.Model != "" && ans.Meta.ModelName == "" {
+		if dn := s.ocModelDisplayName(ctx, sess.HostID, ans.Meta.Model); dn != "" {
+			cp := *ans.Meta
+			cp.ModelName = dn
+			ans.Meta = &cp
+		}
+	}
+	if st.agent == "agy" && st.bind != nil && !st.sub && (ans.Meta == nil || ans.Meta.Mode == "") {
+		if mode := s.agyScreenMode(ctx, sess, st); mode != "" {
+			if ans.Meta == nil {
+				ans.Meta = &convo.Meta{Mode: mode}
+			} else {
+				cp := *ans.Meta
+				cp.Mode = mode
+				ans.Meta = &cp
+			}
+		}
+	}
 	ans.Queued = st.parser.Queued()
 	if st.agent == "agy" && len(ans.Queued) == 0 && len(st.agyQueued) > 0 && (st.status == "busy" || st.status == "") {
 		ans.Queued = st.agyQueued
@@ -2861,6 +2987,58 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	}
 	ans.Peers = s.resolveConvoPeers(sess, st)
 	writeJSONCompressed(w, r, http.StatusOK, ans)
+}
+
+// safeConvoErrKind maps a conversation read/locate failure to a stable,
+// content-free diagnostic category suitable for WARN logs (never echoing
+// arbitrary error messages or session content).
+func safeConvoErrKind(err error) string {
+	if err == nil {
+		return ""
+	}
+	var dbErr *devinDBError
+	var exitErr *sshx.ExitError
+	switch {
+	case errors.Is(err, sshx.ErrBusy):
+		return "ssh_channels_busy"
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, errFileTimeout):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, errSFTPUnavailable):
+		return "sftp_unavailable"
+	case errors.Is(err, fs.ErrNotExist):
+		return "not_found"
+	case errors.Is(err, fs.ErrPermission):
+		return "permission_denied"
+	case errors.As(err, &dbErr):
+		return "devin_db:" + dbErr.code
+	case errors.As(err, &exitErr):
+		return fmt.Sprintf("exit_status:%d", exitErr.Status)
+	default:
+		return fmt.Sprintf("%T", err)
+	}
+}
+
+func (s *Server) logConvoReadWarn(sess *term.Session, pane, agent, stage string, started time.Time, err error) {
+	if s == nil || s.log == nil || err == nil {
+		return
+	}
+	var sessID string
+	var hostID int64
+	if sess != nil {
+		sessID = sess.ID
+		hostID = sess.HostID
+	}
+	s.log.Warn("conversation read failed",
+		"session_id", sessID,
+		"host_id", hostID,
+		"pane", pane,
+		"agent", agent,
+		"stage", stage,
+		"elapsed_ms", max(0, time.Since(started).Milliseconds()),
+		"err_kind", safeConvoErrKind(err),
+	)
 }
 
 // convoScans: the scans of a host's processes (the locate script) that
@@ -3139,8 +3317,9 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 	// back to the full scan with identical behavior.)
 	socket := s.herdrSocks.get(sess.ID)
 	hp, hasHP := s.herdrSocks.paneOf(sess.ID, pane)
+	claudeStartupConfirm := hasHP && hp.AgentStatus == herdr.StatusBlocked && s.herdrSocks.waitKindsOf(sess.ID).isStartupConfirm(pane)
 	hostKey := convoClaimHostKey(sess)
-	locatingRetry := !hasScanAfter && sess.CurrentPersistence() == "herdr" && pane != "" && pane == st.pane && st.reason == convoLocating && herdrClaudeActive(hp, hasHP)
+	locatingRetry := !hasScanAfter && sess.CurrentPersistence() == "herdr" && pane != "" && pane == st.pane && st.reason == convoLocating && herdrClaudeActive(hp, hasHP) && !claudeStartupConfirm
 	var out []byte
 	var at, looked time.Time
 	var err error
@@ -3329,7 +3508,7 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 		missReason := convoNoAgent
 		if p == nil && sess.CurrentPersistence() == "herdr" && pane != "" && hasHP && isClaudeAgent(hp.Agent) {
 			missMode, missAt, missBegan, missProcs := scanMode, at, looked, len(l.procs)
-			claudeActiveMiss = herdrClaudeActive(hp, hasHP)
+			claudeActiveMiss = herdrClaudeActive(hp, hasHP) && !claudeStartupConfirm
 			rescanOutcome := "skipped"
 			if claudeActiveMiss {
 				alreadyUncachedFull := !fastHit && !ocOnly && (scanMode == "full" || (fullInFlight && now.Sub(missBegan) < time.Second))
@@ -3625,17 +3804,24 @@ func (st *convoState) adopt(sid, log, agent, reason string) {
 // first, then forward. A log that got shorter was replaced and is read
 // again. more says one request did not take all there is.
 func (s *Server) readConvo(sess *term.Session, st *convoState) (more bool, err error) {
-	return s.readConvoWith(sess, st, false)
+	return s.readConvoWithCtx(context.Background(), sess, st, false)
 }
 
 func (s *Server) readConvoWith(sess *term.Session, st *convoState, interactive bool) (more bool, err error) {
+	return s.readConvoWithCtx(context.Background(), sess, st, interactive)
+}
+
+func (s *Server) readConvoWithCtx(parentCtx context.Context, sess *term.Session, st *convoState, interactive bool) (more bool, err error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	if st.agent == "opencode" {
-		return false, s.readOpenCodeWith(sess, st, interactive)
+		return false, s.readOpenCodeWithCtx(parentCtx, sess, st, interactive)
 	}
 	if st.agent == "devin" {
-		return false, s.readDevinWith(sess, st, interactive)
+		return false, s.readDevinWithCtx(parentCtx, sess, st, interactive)
 	}
-	err = s.withSFTPPriority(context.Background(), sess, interactive, convoReadLimit, func(c *sftplite.Client) error {
+	err = s.withSFTPPriority(parentCtx, sess, interactive, convoReadLimit, func(c *sftplite.Client) error {
 		if sess.CurrentPersistence() == "tmux" && st.agent == "claude" && !st.sub {
 			st.status = convoProcStatus(c, st)
 		}
@@ -3906,16 +4092,23 @@ func convoTitleCommand(log, sid string, upto int64) string {
 // next request goes on before it. Nothing once entries were dropped as too
 // many.
 func (s *Server) readOlder(sess *term.Session, st *convoState) error {
+	return s.readOlderCtx(context.Background(), sess, st)
+}
+
+func (s *Server) readOlderCtx(parentCtx context.Context, sess *term.Session, st *convoState) error {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	if st.agent == "opencode" {
-		return s.readOlderOpenCode(sess, st)
+		return s.readOlderOpenCodeCtx(parentCtx, sess, st)
 	}
 	if st.agent == "devin" {
-		return s.readOlderDevin(sess, st)
+		return s.readOlderDevinCtx(parentCtx, sess, st)
 	}
 	if !st.older || st.parser.Trimmed() || (st.from <= 0 && !codexChains(st)) {
 		return nil
 	}
-	return s.withSFTP(context.Background(), sess, convoReadLimit, func(c *sftplite.Client) error {
+	return s.withSFTP(parentCtx, sess, convoReadLimit, func(c *sftplite.Client) error {
 		if st.from <= 0 {
 			switch went, err := s.codexHop(c, st); {
 			case err != nil:
@@ -4155,7 +4348,7 @@ func (s *Server) convoFreshDefaultMeta(ctx context.Context, sess *term.Session, 
 	}
 	b := st.bind
 	switch b.Agent {
-	case "claude", "codex", "agy", "opencode":
+	case "claude", "codex", "agy", "opencode", "devin":
 	default:
 		return nil
 	}
@@ -4166,14 +4359,62 @@ func (s *Server) convoFreshDefaultMeta(ctx context.Context, sess *term.Session, 
 	fctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	var out *convo.Meta
-	if b.Agent == "opencode" {
-		if model := strings.TrimSpace(s.readOpenCodeDefaultModel(fctx, sess, b.cwd)); model != "" {
-			out = &convo.Meta{Model: model}
+	out = s.resolveFreshScreenMeta(fctx, sess, b)
+	// If the screen transiently failed to yield a model (e.g., user typed a
+	// draft or opened a picker), prefer a previously confirmed/switched model
+	// for this exact process over immutable startup argv (--model) or config
+	// defaults so an explicit switch is never overwritten by the old --model.
+	if out == nil || out.Model == "" {
+		if fb := st.fallbackFreshKnown(b); fb != nil && fb.Model != "" && (st.hasSwitchedFreshModel(b) || fb.ModelSource == "screen") {
+			if out == nil {
+				out = fb
+			} else {
+				out.Model, out.ModelSource = fb.Model, fb.ModelSource
+				if out.Effort == "" {
+					out.Effort = fb.Effort
+				}
+				if out.Mode == "" {
+					out.Mode = fb.Mode
+				}
+			}
 		}
-	} else {
-		out = s.resolveFreshScreenMeta(fctx, sess, b)
-		if out == nil {
-			out = s.readFreshProcModel(fctx, sess, b)
+	}
+	if out == nil || out.Model == "" {
+		if pm := s.readFreshProcModel(fctx, sess, b); pm != nil {
+			if out == nil {
+				out = pm
+			} else {
+				out.Model, out.ModelSource = pm.Model, pm.ModelSource
+				if out.Effort == "" {
+					out.Effort = pm.Effort
+				}
+			}
+		}
+	}
+	if b.Agent == "opencode" && (out == nil || out.Model == "") {
+		if model := strings.TrimSpace(s.readOpenCodeDefaultModel(fctx, sess, b.cwd)); model != "" {
+			if out == nil {
+				out = &convo.Meta{Model: model}
+			} else {
+				out.Model = model
+			}
+		}
+	}
+	if out == nil {
+		out = st.fallbackFreshKnown(b)
+	} else if out.Model == "" {
+		if fb := st.fallbackFreshKnown(b); fb != nil && fb.Model != "" {
+			out.Model, out.ModelSource = fb.Model, fb.ModelSource
+			if out.Effort == "" {
+				out.Effort = fb.Effort
+			}
+		}
+	}
+	if b.Agent == "opencode" && out != nil && out.Model != "" && out.ModelName == "" {
+		if dn := s.ocModelDisplayName(fctx, sess.HostID, out.Model); dn != "" {
+			cp := *out
+			cp.ModelName = dn
+			out = &cp
 		}
 	}
 	st.setFreshMeta(b, began, out)
@@ -4705,7 +4946,9 @@ front() {
   elif [ "$(head -c 16 "/proc/$pid/comm" 2>/dev/null)" = devin ]; then
     kind=devin
     [ -n "$(dv_inter "$pid")" ] || return 1
-    case $sid in 00000000-0000-0000-0000-000000000000|''|*[!a-z0-9-]*) return 1;; esac
+    if [ "$sid" != 00000000-0000-0000-0000-000000000000 ]; then
+      case $sid in ''|*[!a-z0-9-]*) return 1;; esac
+    fi
     _dvs= _dvn=0 _dvnl='
 '
     for _kd in /proc/[0-9]*; do
@@ -4718,7 +4961,11 @@ front() {
       [ -n "$dvsid" ] || continue
       if [ "$_dvs" != "$dvsid" ]; then _dvs=$dvsid _dvn=$((_dvn + 1)); fi
     done
-    [ "$_dvn" = 1 ] && [ "$_dvs" = "$sid" ] || return 1
+    if [ "$sid" = 00000000-0000-0000-0000-000000000000 ]; then
+      [ "$_dvn" = 0 ] || return 1
+    else
+      [ "$_dvn" = 1 ] && [ "$_dvs" = "$sid" ] || return 1
+    fi
   else
     [ -n "${clcfg:-}" ] || claude_cfg_dir "/proc/$pid"
     c=$(head -c 65536 "$clcfg/sessions/$pid.json" 2>/dev/null | tr -d '\n')
@@ -4981,6 +5228,14 @@ if [ -n "$gate" ]; then
     [ -s "$lk" ] || { rm -f "$lk"; exit 10; }
     d=$(cat "$lk" | LOOKDIGEST); rm -f "$lk"; lk=
     [ "${d%% *}" = "${gate#look:}" ] || exit 10 ;;
+  rawlook:*)
+    command -v sha256sum >/dev/null 2>&1 || exit 11
+    lk=$(mktemp) || exit 10
+    if [ "$mode" = tmux ]; then tmux -u capture-pane -p -e -t "$p" >"$lk" 2>/dev/null || { rm -f "$lk"; exit 10; }
+    else HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible --format ansi >"$lk" 2>/dev/null || { rm -f "$lk"; exit 10; }; fi
+    [ -s "$lk" ] || { rm -f "$lk"; exit 10; }
+    d=$(cat "$lk" | RAWLOOKDIGEST); rm -f "$lk"; lk=
+    [ "${d%% *}" = "${gate#rawlook:}" ] || exit 10 ;;
   reply:*)
     [ "$st" = waiting ] || exit 9
     case $wf in "permission prompt"|"input needed"|"sandbox request"|"worker request"|plan) ;; *) exit 9;; esac
@@ -5133,6 +5388,7 @@ fi`
 
 	script = strings.ReplaceAll(script, "CARDAWK", cardRegionAwk) // (see convo_card.go)
 	script = strings.ReplaceAll(script, "PANELDIGEST", panelDigestPipe)
+	script = strings.ReplaceAll(script, "RAWLOOKDIGEST", rawLookDigestPipe)
 	script = strings.ReplaceAll(script, "LOOKDIGEST", lookDigestPipe)
 	script = strings.ReplaceAll(script, "9>&-", "8>&- 9>&-")
 	script = strings.ReplaceAll(script, "STEADYSCREEN", steadyPipe)
@@ -5476,13 +5732,14 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		Start   int64  `json:"start"`
 		Session string `json:"session"`
 		Text    string `json:"text"`   // (send)
-		Model   string `json:"model"`  // (model: as the picker names it)
-		Effort  string `json:"effort"` // (effort: a level of effortLevels)
+		Model  string `json:"model"`  // (model: as the picker names it)
+		Effort string `json:"effort"` // (effort: a level of effortLevels)
 		Mode    string `json:"mode"`   // (mode: the one to go to, of convoModes; none: the next)
 		// (reply: the screen answered, as screen gave it, and the keys
 		// pressed (of replyKeys, up to 4) or the text typed and Enter.)
 		Digest string   `json:"digest"`
 		Keys   []string `json:"keys"`
+		Choice string   `json:"choice"`
 		// (reply, Claude Code's: the text pasted into the row its prompt
 		// lets the person write in — a question's "Type something.", a
 		// permission's amend, a plan's "Tell Claude what to change" — and
@@ -5758,12 +6015,14 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			turn = release
 		}
 	}
-	// (A message or a stop to a herdr pane's Codex: its process and thread
-	// told by a short look begun now (codexFront), not a scan of every
-	// process on the host — seconds a press. Where that look does not tell
-	// it for sure: the scan, as before.)
+	// (A press to a herdr pane's Codex — send, interrupt, model/models, mode,
+	// effort, command: its process and thread told by the same short look
+	// (codexFront), not a full scan of every process on the host. Using the
+	// same identity path for model switching as for sending avoids spurious
+	// 409 agent_changed when a Codex thread is bound by pane title. Where that
+	// look does not tell it for sure: the scan, as before.)
 	var front *convoProc
-	if (what == "send" || what == "interrupt") && sess.CurrentPersistence() == "herdr" {
+	if codexFrontAction(what) && sess.CurrentPersistence() == "herdr" {
 		tFast := time.Now()
 		front = s.codexFront(ctx, sess, socket, b.Pane)
 		if front != nil {
@@ -5871,7 +6130,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			if front != nil && front.agent == "codex" && front.log == "" {
 				// (Not where and when it began instead, which is no proof: where
 				// what was read is weak, or a read holds it, nothing is typed.)
-				log, sid, why := s.convoBound(sess, b.Pane, front.pid, front.start)
+				log, sid, why := s.convoBound(ctx, sess, b.Pane, front.pid, front.start)
 				switch {
 				case sid != "":
 					front.log, front.sid = log, sid
@@ -5941,8 +6200,19 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	}
 	// Devin: require a verified session lock held by this pane's devin acp child
 	// and refuse whenever herdr's reported session disagrees with the lock.
+	// Before the first message (sid == convoNoSession), model listing/switching
+	// is allowed when herdr does not report a conflicting session ID (every
+	// keypress is still verified against PID/start/no-lock + screen digest).
 	if front != nil && front.agent == "devin" && what != "panel_screen" {
-		if code, msg, ok := s.devinSessionVerify(sess, front, b.Pane); !ok {
+		if (what == "models" || what == "model" || what == "effort") && front.sid == convoNoSession {
+			if sess != nil && sess.CurrentPersistence() == "herdr" && b.Pane != "" {
+				if herdrSID := s.herdrSocks.sid(sess.ID, b.Pane); herdrSID != "" {
+					reason = "cannot_verify"
+					writeError(w, http.StatusConflict, "cannot_verify", "Devin's session lock conflicts with herdr's session for this pane: reply in its terminal")
+					return
+				}
+			}
+		} else if code, msg, ok := s.devinSessionVerify(sess, front, b.Pane); !ok {
 			reason = code
 			writeError(w, http.StatusConflict, code, msg)
 			return
@@ -6040,9 +6310,9 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		turn = func() {} // (convoModel gives it back, once its steps have ended on the host)
 		if front.agent == "opencode" {
 			if what == "models" {
-				s.convoOpenCodeModels(w, ctx, sess, b.Session, front.cwd, &outcome, &reason, release)
+				s.convoOpenCodeModels(w, ctx, sess, b.Pane, b.Session, front.cwd, &outcome, &reason, release)
 			} else {
-				s.convoOpenCodeModel(w, ctx, sess, b.Session, b.Model, b.Effort, &outcome, &reason, release)
+				s.convoOpenCodeModel(w, ctx, sess, b.Pane, socket, b.PID, b.Start, b.Session, b.Model, b.Effort, &outcome, &reason, release)
 			}
 			return
 		}
@@ -6075,7 +6345,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		release := turn
 		turn = func() {} // (convoEffort gives it back, once its steps have ended on the host)
 		if front.agent == "opencode" {
-			s.convoOpenCodeEffort(w, ctx, sess, b.Session, b.Effort, &outcome, &reason, release)
+			s.convoOpenCodeEffort(w, ctx, sess, b.Pane, socket, b.PID, b.Start, b.Session, b.Effort, &outcome, &reason, release)
 			return
 		}
 		if front.agent == "agy" {
@@ -6204,6 +6474,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	}()
 	ended.Add(1)
 	gate := ""
+	menuWant := ""
 	switch {
 	case what == "reply":
 		gate = "reply:" + b.Digest
@@ -6215,14 +6486,18 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		} else if front.agent == "agy" {
 			gate = "a" + gate // (its input box is absent while it waits for an answer)
 		} else if front.agent == "devin" {
-			// Devin CLI: re-read screen before pressing approval keys to verify
-			// the exact same approval menu, cursor, and command/diff are still shown.
 			if len(b.Keys) == 0 {
 				ended.Done()
 				reason = "bad_request"
 				writeError(w, http.StatusBadRequest, "bad_request", "Devin approval replies require option keys or esc")
 				return
 			}
+			gate = "d" + gate // (dreply:<digest>[:<hex-target>]: input box absent, screen digest unchanged, cursor re-checked before Enter)
+		}
+		// Any approval/choice-menu Enter reply (and every Devin reply) resolves
+		// the exact expected target (name + scope) from the live screen so every
+		// backend path (corrald, tmux, SSH fallback) verifies via convo.PressMenuEnter.
+		if len(b.Keys) > 0 && (front.agent == "devin" || keysHasEnter(b.Keys)) {
 			sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
 			res, err := sshx.Exec(sctx, sess.Client(), convoScreenCommand(sess.CurrentPersistence(), b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 			scancel()
@@ -6238,16 +6513,16 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 				writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 				return
 			}
-			wantLabel, code, msg, ok := devinReplyMatchesScreen(res.Out, b.Digest, b.Keys)
+			wantTarget, code, msg, ok := replyMenuTargetForScreen(front.agent, res.Out, b.Digest, b.Keys, b.Choice)
 			if !ok {
 				ended.Done()
 				reason = code
 				writeError(w, http.StatusConflict, code, msg)
 				return
 			}
-			gate = "d" + gate // (dreply:<digest>[:<hex-label>]: input box absent, screen digest unchanged, cursor re-checked before Enter)
-			if wantLabel != "" {
-				gate += ":" + hex.EncodeToString([]byte(wantLabel))
+			if wantTarget != "" {
+				menuWant = wantTarget
+				gate += ":" + hex.EncodeToString([]byte(wantTarget))
 			}
 		}
 	case front.agent == "devin" && what == "send":
@@ -6286,7 +6561,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			refuse(http.StatusConflict, "working", err.Error())
 			return
 		case errors.Is(err, errDevinPicker):
-			refuse(http.StatusConflict, "picker", err.Error())
+			refuse(http.StatusConflict, "dialog_open", err.Error())
 			return
 		case err != nil || !boxed:
 			refuse(http.StatusConflict, "cannot_verify", "its input is not seen on its screen: send it in the terminal")
@@ -6342,11 +6617,17 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		scancel()
 		if err == nil {
 			norm := strings.ReplaceAll(string(res.Out), "\r", "")
+			plain := sgr.ReplaceAllString(norm, "")
+			if codexAnyDialogOpen(plain) {
+				ended.Done()
+				reason = "dialog_open"
+				writeError(w, http.StatusConflict, "dialog_open", "a picker or dialog is open in the terminal: close it first")
+				return
+			}
 			if codexHasDraft(norm) {
 				ended.Done()
 				reason = "draft"
 				if d, ok := codexDraftText(norm); ok {
-					plain := sgr.ReplaceAllString(norm, "")
 					if _, dig, _ := screenOf([]byte(plain)); dig != "" {
 						writeErrorExtra(w, http.StatusConflict, "draft", "its input holds words typed in the terminal", map[string]any{"draft": clip(d, 200), "digest": dig})
 						return
@@ -6369,7 +6650,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			writeError(w, status, code, msg)
 		}
 		sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
-		res, err := sshx.Exec(sctx, sess.Client(), convoScreenCommand(sess.CurrentPersistence(), b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		res, err := sshx.Exec(sctx, sess.Client(), convoColorScreenCommand(sess.CurrentPersistence(), b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 		scancel()
 		if errors.Is(err, sshx.ErrBusy) {
 			ended.Done()
@@ -6381,8 +6662,14 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			refuse(http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 			return
 		}
-		shown, _, _ := screenOf(res.Out)
-		box, boxed := ocBoxDigest(res.Out)
+		rawScreen := strings.ReplaceAll(string(res.Out), "\r", "")
+		if ocAnyDialogOpen(rawScreen) {
+			refuse(http.StatusConflict, "dialog_open", errOCDialogOpen.Error())
+			return
+		}
+		plainOut := []byte(sgr.ReplaceAllString(string(res.Out), ""))
+		shown, _, _ := screenOf(plainOut)
+		box, boxed := ocBoxDigest(plainOut)
 		switch err := ocIdleInput(shown); {
 		case errors.Is(err, errOcAsks):
 			refuse(http.StatusConflict, "agent_waiting", "it asks for an answer: answer it in the terminal first")
@@ -6421,6 +6708,10 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			return
 		}
 		shown, digest, _ := screenOf(res.Out)
+		if codexAnyDialogOpen(shown) {
+			refuse(http.StatusConflict, "dialog_open", "a picker or dialog is open in the terminal: close it first")
+			return
+		}
 		switch err := codexIdleInput(shown); {
 		case errors.Is(err, errDraft):
 			ended.Done()
@@ -6589,6 +6880,8 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		Release:   done,
 		AwaitSlot: pressSlotWait(what),
 		What:      what,
+		Agent:     front.agent,
+		MenuWant:  menuWant,
 	})
 	var exitErr *sshx.ExitError
 	switch {
@@ -6596,6 +6889,16 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		outcome = "typed"
 		if b.Pane != "" {
 			s.notePaneInput(sess.ID, b.Pane)
+			switch what {
+			case "interrupt":
+				s.armDirectUserInterrupt(sess.ID, b.Pane, 20*time.Second)
+			case "send", "command", "send_now":
+				s.clearPaneDoneSuppress(sess.ID, b.Pane)
+			case "reply":
+				if front != nil && front.agent == "devin" && len(b.Keys) == 1 && b.Keys[0] == "esc" {
+					s.armDirectUserInterrupt(sess.ID, b.Pane, 20*time.Second)
+				}
+			}
 		}
 	case errors.Is(err, gw.ErrUnknownResult):
 		outcome = "unknown"
@@ -6643,6 +6946,10 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	case errors.As(err, &exitErr) && exitErr.Status == 20:
 		reason = "menu_changed"
 		writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
+		return
+	case errors.As(err, &exitErr) && exitErr.Status == 21:
+		reason = "menu_unreadable"
+		writeError(w, http.StatusConflict, "menu_unreadable", convo.ErrMenuUnreadable.Error())
 		return
 	case errors.As(err, &exitErr) && exitErr.Status == exitOwnerUnread:
 		reason = "no_screen"
@@ -7476,6 +7783,22 @@ func pressSlotWait(what string) time.Duration {
 	return 2 * time.Second
 }
 
+// codexFrontAction reports whether a convoPress action on a herdr Codex pane
+// should use the fast codexFront identity check (matching send) rather than
+// falling through to convoBound's full-host scan.
+func codexFrontAction(what string) bool {
+	switch what {
+	case "send", "send_now", "interrupt", "model", "models", "mode", "effort", "command":
+		return true
+	}
+	return false
+}
+
+func codexPaneStillFresh(panes map[string]codexPane, pane string, pid, start int64) bool {
+	c, ok := panes[pane]
+	return ok && c.Fresh && c.Unexplained == 0 && !c.Several && c.PID == pid && c.Start == start
+}
+
 // codexStillFresh: pane's Codex (pid, start) has begun no conversation yet,
 // as a look begun now finds it (Codex's own word, Fresh: of a herdr
 // server's panes, or the user's tmux server's).
@@ -7490,6 +7813,5 @@ func (s *Server) codexStillFresh(ctx context.Context, sess *term.Session, socket
 	if err != nil {
 		return false, err
 	}
-	c, ok := panes[pane]
-	return ok && c.Fresh && !c.Several && c.PID == pid && c.Start == start, nil
+	return codexPaneStillFresh(panes, pane, pid, start), nil
 }

@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"maps"
 	"regexp"
 	"strings"
 	"time"
@@ -21,12 +22,106 @@ const (
 	LevelUnknown  = ""         // saved credential, capabilities not yet checked
 )
 
-// hostCapsScript inspects remote OS, architecture, tmux, and herdr in a single
-// POSIX sh command with a per-run hex nonce ($1) prefix so login banners or
-// profile output cannot confuse parsing. Contains no single quotes or
-// backslashes so it runs identically under sh, bash, zsh, dash, and fish.
+// hostCapAgents is the canonical ordered list of agent CLIs probed by
+// hostCapsScript. Each entry is checked on the SSH account's PATH (including
+// common login-shell install directories matching agent launch PATH).
+var hostCapAgents = []string{"claude", "codex", "opencode", "agy", "devin", "pi"}
+
+// agentSearchPathPrefix lists common user/system bin directories where agent
+// CLIs, tmux, and herdr are typically installed. Shared between host
+// capability probing and agent launch commands so detection and launch agree.
+const agentSearchPathPrefix = "$HOME/.local/bin:$HOME/bin:$HOME/.opencode/bin:$HOME/.bun/bin:$HOME/.npm-global/bin:$HOME/.volta/bin:$HOME/.asdf/shims:$HOME/.local/share/pnpm:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin"
+
+// agentSupplementPathBody updates PATH with agentSearchPathPrefix and nvm/fnm
+// node bin directories: places the selected Node directory (nvm default alias
+// first, else highest semantic version across nvm/fnm) at the front of PATH
+// matching interactive nvm/fnm initialization so an older system node in PATH
+// cannot shadow it, while keeping all other PATH entries in original order and
+// appending remaining nvm/fnm directories so CLIs in older Node versions stay
+// discoverable. Must execute under POSIX /bin/sh; contains no single quotes or
+// backslashes.
+const agentSupplementPathBody = `PATH="$PATH:` + agentSearchPathPrefix + `"
+pick_node_ver() {
+  best_dir=
+  best_maj=-1
+  best_min=-1
+  best_pat=-1
+  for nd in "$@"; do
+    [ -d "$nd" ] || continue
+    ver=${nd%/bin}
+    ver=${ver%/installation}
+    ver=${ver##*/}
+    ver=${ver#v}
+    maj=${ver%%.*}
+    rest=${ver#*.}
+    min=${rest%%.*}
+    pat=${rest#*.}
+    pat=${pat%%[-+]*}
+    case "$maj:$min:$pat" in
+      *[!0-9:]*|*"::"*|:*|*:) continue ;;
+    esac
+    if [ "$maj" -gt "$best_maj" ] || { [ "$maj" -eq "$best_maj" ] && [ "$min" -gt "$best_min" ]; } || { [ "$maj" -eq "$best_maj" ] && [ "$min" -eq "$best_min" ] && [ "$pat" -gt "$best_pat" ]; }; then
+      best_maj=$maj; best_min=$min; best_pat=$pat; best_dir=$nd
+    fi
+  done
+}
+sel_node=
+nvm_use_sys=0
+if [ -r "$HOME/.nvm/alias/default" ]; then
+  nvm_def=
+  IFS= read -r nvm_def < "$HOME/.nvm/alias/default" 2>/dev/null || true
+  nvm_def=${nvm_def%% *}
+  nvm_i=0
+  while [ -n "$nvm_def" ] && [ "$nvm_i" -lt 4 ]; do
+    nvm_i=$((nvm_i + 1))
+    case "$nvm_def" in
+      *".."*) nvm_def=; break ;;
+    esac
+    if [ -r "$HOME/.nvm/alias/$nvm_def" ]; then
+      IFS= read -r nvm_def < "$HOME/.nvm/alias/$nvm_def" 2>/dev/null || true
+      nvm_def=${nvm_def%% *}
+    else
+      break
+    fi
+  done
+  case "$nvm_def" in
+    system) nvm_use_sys=1 ;;
+    ""|node|stable|*"/"*|*".."*) ;;
+    v*) pick_node_ver "$HOME"/.nvm/versions/node/"$nvm_def"/bin "$HOME"/.nvm/versions/node/"$nvm_def".*/bin; sel_node=$best_dir ;;
+    [0-9]*) pick_node_ver "$HOME"/.nvm/versions/node/v"$nvm_def"/bin "$HOME"/.nvm/versions/node/v"$nvm_def".*/bin; sel_node=$best_dir ;;
+  esac
+fi
+if [ -z "$sel_node" ] && [ "$nvm_use_sys" = 0 ]; then
+  pick_node_ver "$HOME"/.nvm/versions/node/*/bin "$HOME"/.fnm/node-versions/*/installation/bin "$HOME"/.local/share/fnm/node-versions/*/installation/bin
+  sel_node=$best_dir
+fi
+[ -n "$sel_node" ] && PATH="$sel_node:$PATH"
+for nd in "$HOME"/.nvm/versions/node/*/bin "$HOME"/.fnm/node-versions/*/installation/bin "$HOME"/.local/share/fnm/node-versions/*/installation/bin; do
+  [ -d "$nd" ] && PATH="$PATH:$nd"
+done`
+
+// agentExtraPathSh first collects the account's login-shell PATH (so
+// /etc/profile and user profile files run first), then appends
+// agentSupplementPathBody so /etc/profile cannot wipe out nvm/fnm or common
+// install directories. Must execute under POSIX /bin/sh; contains no single
+// quotes or backslashes.
+const agentExtraPathSh = `shbase=$(basename "${SHELL:-/bin/sh}" 2>/dev/null)
+lpath=
+case "$shbase" in
+  bash|zsh|sh|dash|ksh|ash|fish)
+    lpath=$("${SHELL:-/bin/sh}" -lc "env" </dev/null 2>/dev/null | sed -n "s/^PATH=//p" | tail -n 1)
+    ;;
+esac
+[ -n "$lpath" ] && PATH="$lpath:$PATH"
+` + agentSupplementPathBody
+
+// hostCapsScript inspects remote OS, architecture, tmux, herdr, and installed
+// agent CLIs in a single POSIX sh command with a per-run hex nonce ($1) prefix
+// so login banners or profile output cannot confuse parsing. Contains no single
+// quotes or backslashes so it runs identically under sh, bash, zsh, dash, and
+// fish.
 const hostCapsScript = `N=$1
-PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+` + agentExtraPathSh + `
 say() { echo; echo "$N $1=$2"; }
 os=$(uname -s 2>/dev/null)
 [ -n "$os" ] && say os "$os"
@@ -47,6 +142,14 @@ if command -v herdr >/dev/null 2>&1; then
 else
   say herdr missing
 fi
+for a in claude codex opencode agy devin pi; do
+  p=$(command -v "$a" 2>/dev/null)
+  if [ -n "$p" ] && [ -f "$p" ] && [ -x "$p" ]; then
+    say "agent_$a" installed
+  else
+    say "agent_$a" missing
+  fi
+done
 if [ -r /etc/os-release ]; then
   did=
   dlike=
@@ -59,6 +162,7 @@ if [ -r /etc/os-release ]; then
   [ -n "$did" ] && say distro "$did"
   [ -n "$dlike" ] && say distro_like "$dlike"
 fi
+exit 0
 `
 
 // hostCapsCommand returns the exact remote command executed during a host
@@ -222,6 +326,36 @@ func parseHostCapabilities(out, nonce string, checkedAt int64) *store.HostCapabi
 	if caps.Herdr == store.CapInstalled {
 		caps.HerdrVersion = parseHerdrVersion(kv["herdr_ver"])
 	}
+	var agents map[string]string
+	var agentVers map[string]string
+	for _, a := range hostCapAgents {
+		raw, ok := kv["agent_"+a]
+		if !ok {
+			continue
+		}
+		if agents == nil {
+			agents = make(map[string]string, len(hostCapAgents))
+		}
+		st := parseCapState(raw)
+		agents[a] = st
+		if st == store.CapInstalled {
+			if v := parseHerdrVersion(kv["agent_"+a+"_ver"]); v != "" {
+				if agentVers == nil {
+					agentVers = map[string]string{}
+				}
+				agentVers[a] = v
+			}
+		}
+	}
+	if len(agents) > 0 {
+		for _, a := range hostCapAgents {
+			if _, ok := agents[a]; !ok {
+				agents[a] = store.CapUnknown
+			}
+		}
+		caps.Agents = agents
+		caps.AgentVersions = agentVers
+	}
 	return caps
 }
 
@@ -281,6 +415,8 @@ func mergeChoicesIntoCapabilities(existing *store.HostCapabilities, hc hostChoic
 	}
 	if existing != nil {
 		next = *existing
+		next.Agents = maps.Clone(existing.Agents)
+		next.AgentVersions = maps.Clone(existing.AgentVersions)
 		next.CheckedAt = checkedAt
 	}
 	if hc.Unknown {

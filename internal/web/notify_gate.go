@@ -1,0 +1,152 @@
+package web
+
+import (
+	"context"
+	"strings"
+	"time"
+
+	"github.com/ihainan/corral/internal/herdr"
+	"github.com/ihainan/corral/internal/term"
+)
+
+// doneDecisionEvidence captures the provenance of positive evidence used to
+// suppress a "Done" notification or mark a round as interrupted.
+//
+// Whitelist rule: suppressing a completion notification or marking a round as
+// interrupted is ONLY permitted when ALL FOUR hold:
+//  1. LiveRead == true  — read live during this evaluation (never from any
+//     cache, including short-TTL scan caches such as codexPanes.of)
+//  2. Complete == true  — no read error, timeout, truncation, or broken chain
+//  3. Positive == true  — explicit positive evidence of interrupt or startup/no-user
+//  4. Round > 0 && Round == currentRound — explicitly bound to a known round
+//
+// Anything else (cached data, round == 0 / unknown, round mismatch, read error,
+// timeout, truncated tail, broken compaction chain) is treated as insufficient
+// evidence: completion notifications go out normally and the round is NOT
+// marked interrupted.
+type doneDecisionEvidence struct {
+	LiveRead bool
+	Complete bool
+	Positive bool
+	Round    int64
+	Source   string
+}
+
+func (ev doneDecisionEvidence) allowedFor(round int64) bool {
+	return ev.LiveRead && ev.Complete && ev.Positive && round > 0 && ev.Round == round
+}
+
+// mayMarkRoundInterrupted is the SINGLE whitelist entrypoint for marking a
+// pane's round as interrupted (suppressing its "done" badge and notification).
+// It rejects any non-live, incomplete, non-positive, unknown-round (round <= 0),
+// or stale-round evidence, and verifies under seenRounds.mu that pane is still
+// at that exact round and not working/blocked.
+func (s *Server) mayMarkRoundInterrupted(sessionID, paneID string, round int64, ev doneDecisionEvidence) bool {
+	if s == nil || sessionID == "" || paneID == "" || !ev.allowedFor(round) {
+		return false
+	}
+	rs := s.herdrSocks.roundsOf(sessionID)
+	if rs == nil {
+		return false
+	}
+	return rs.markInterruptedRound(paneID, round)
+}
+
+// maySuppressDone is the SINGLE whitelist entrypoint for suppressing a pane's
+// "done" round (keeping it idle without firing a completion notification).
+// It rejects any non-live, incomplete, non-positive, unknown-round (round <= 0),
+// or stale-round evidence, and verifies under seenRounds.mu that pane is still
+// in StatusDone at that exact round.
+func (s *Server) maySuppressDone(sessionID, paneID string, round int64, ev doneDecisionEvidence) bool {
+	if s == nil || sessionID == "" || paneID == "" || !ev.allowedFor(round) {
+		return false
+	}
+	rs := s.herdrSocks.roundsOf(sessionID)
+	if rs == nil {
+		return false
+	}
+	return rs.suppressDoneRound(paneID, round)
+}
+
+// armDirectUserInterrupt records an explicit interrupt action initiated right
+// now by the user inside Corral (clicking Stop or pressing Esc on a Devin
+// approval card) so the immediately resulting "done" transition is shown as
+// interrupted instead of "done". Cleared immediately by clearPaneDoneSuppress
+// whenever the user sends a new message or command.
+func (s *Server) armDirectUserInterrupt(sessionID, paneID string, ttl time.Duration) {
+	if s == nil || sessionID == "" || paneID == "" {
+		return
+	}
+	if rs := s.herdrSocks.roundsOf(sessionID); rs != nil {
+		rs.suppressNextDone(paneID, ttl)
+	}
+}
+
+// startupSuppressEvidence evaluates at notification time whether there is
+// live-read, complete, positive evidence that round belongs to startup (never
+// overriding an existing user turn, and never accepting cached Fresh scans or
+// incomplete/broken reads).
+func (s *Server) startupSuppressEvidence(ctx context.Context, sess *term.Session, pane herdr.Pane, round int64, outcome turnOutcome) doneDecisionEvidence {
+	if s == nil || sess == nil {
+		return doneDecisionEvidence{}
+	}
+	var liveScreen string
+	hookHasUser := 0
+	hookUsed := false
+	if hook := getStartupDoneProbeHook(); hook != nil {
+		if scr, hu, ok := hook(sess, pane); ok {
+			liveScreen = scr
+			hookHasUser = hu
+			hookUsed = true
+		}
+	}
+	// Existing user turn always wins: no startup screen check may override it.
+	if hookHasUser > 0 {
+		return doneDecisionEvidence{}
+	}
+	if outcome.said != "" || outcome.failKind != "" || outcome.hasUserTurn {
+		return doneDecisionEvidence{}
+	}
+	if st := s.convos.peek(sess.ID + "\x00" + pane.ID); st != nil {
+		st.mu.Lock()
+		hasUser := st.parser != nil && st.reason == "" && convoHasUserTurn(st.parser)
+		st.mu.Unlock()
+		if hasUser {
+			return doneDecisionEvidence{}
+		}
+	}
+	if !hookUsed {
+		liveScreen = s.readPaneScreenForStartupCheck(ctx, sess, pane)
+	}
+	if strings.TrimSpace(liveScreen) != "" && isStartupPromptScreen(pane.Agent, liveScreen) {
+		return doneDecisionEvidence{
+			LiveRead: true,
+			Complete: true,
+			Positive: true,
+			Round:    round,
+			Source:   "startup_screen_live",
+		}
+	}
+	if hookHasUser < 0 {
+		return doneDecisionEvidence{
+			LiveRead: true,
+			Complete: true,
+			Positive: true,
+			Round:    round,
+			Source:   "startup_hook_no_user",
+		}
+	}
+	if outcome.noUserEv.LiveRead && outcome.noUserEv.Complete && outcome.noUserEv.Positive && outcome.noUserEv.Round == round {
+		return outcome.noUserEv
+	}
+	return doneDecisionEvidence{}
+}
+
+// shouldSuppressStartupDone reports whether live startup/no-user evidence is
+// present for outcome (used by unit tests; production suppression always goes
+// through maySuppressDone which additionally enforces round > 0 and live round
+// matching under seenRounds.mu).
+func (s *Server) shouldSuppressStartupDone(ctx context.Context, sess *term.Session, pane herdr.Pane, outcome turnOutcome) bool {
+	ev := s.startupSuppressEvidence(ctx, sess, pane, outcome.round, outcome)
+	return ev.LiveRead && ev.Complete && ev.Positive
+}

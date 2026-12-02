@@ -1,0 +1,7 @@
+❯ 请运行 touch canceled-devin.txt
+✗ touch canceled-devin.txt · Canceled due to user interrupt
+
+────────────────────────────────────────────────────────────────────────────────
+❭ Ask Devin anything...
+────────────────────────────────────────────────────────────────────────────────
+SWE-2 Medium · normal · ~/projects/demo
