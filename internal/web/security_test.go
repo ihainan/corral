@@ -7,6 +7,9 @@ package web
 import (
 	"context"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"math/rand"
 	"net/http"
 	"net/netip"
@@ -653,16 +656,20 @@ func TestApprovalMenuEnterUsesSingleVerifier(t *testing.T) {
 	}
 }
 
-// TestDoneSuppressionAndInterruptUseWhitelistGate enforces that ALL completion
-// notification suppression and round-interrupted marking in internal/web goes
-// strictly through the whitelist gate in notify_gate.go (mayMarkRoundInterrupted
-// / maySuppressDone, which require live-read, complete, positive evidence bound
-// to round > 0 matching the pane's current round). Direct calls to legacy
-// markPaneInterrupted* / suppressPaneDone* helpers or low-level seenRounds
-// mutators outside notify_gate.go fail CI.
+// TestDoneSuppressionAndInterruptUseWhitelistGate uses Go AST parsing to
+// enforce that ALL completion notification suppression and round-interrupted
+// marking in internal/web goes strictly through the whitelist gate functions
+// mayMarkRoundInterrupted and maySuppressDone in notify_gate.go.
+//   - Forbidden legacy helpers (markPaneInterrupted*, suppressPaneDone*,
+//     suppressCurrentPaneDone, markCurrentInterrupted, suppressCurrentDone,
+//     suppressNextDone, armDirectUserInterrupt) are banned everywhere.
+//   - Calls to low-level seenRounds mutators (markInterruptedRound /
+//     suppressDoneRound) are allowed ONLY inside the bodies of
+//     mayMarkRoundInterrupted and maySuppressDone themselves in notify_gate.go
+//     — even other helper functions inside notify_gate.go fail this test.
+//   - bgProber.decorate in herdr_bg.go must never mutate StatusDone/StatusIdle.
 func TestDoneSuppressionAndInterruptUseWhitelistGate(t *testing.T) {
-	forbiddenAnywhere := regexp.MustCompile(`\b(?:markPaneInterrupted\w*|suppressPaneDone\w*|suppressCurrentPaneDone|markCurrentInterrupted|suppressCurrentDone)\s*\(`)
-	gateOnlyMutator := regexp.MustCompile(`\b(?:markInterruptedRound|suppressDoneRound|suppressNextDone)\s*\(`)
+	forbiddenAnywhere := regexp.MustCompile(`^(?:markPaneInterrupted\w*|suppressPaneDone\w*|suppressCurrentPaneDone|markCurrentInterrupted|suppressCurrentDone|suppressNextDone|armDirectUserInterrupt)$`)
 	mustUseGate := map[string]bool{
 		"notify.go":       false,
 		"herdr.go":        false,
@@ -676,46 +683,86 @@ func TestDoneSuppressionAndInterruptUseWhitelistGate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	foundGate := false
+	fset := token.NewFileSet()
+	foundMayMark := false
+	foundMaySuppress := false
+
+	callName := func(expr ast.Expr) string {
+		switch fn := expr.(type) {
+		case *ast.Ident:
+			return fn.Name
+		case *ast.SelectorExpr:
+			return fn.Sel.Name
+		}
+		return ""
+	}
+
 	for _, ent := range entries {
 		name := ent.Name()
 		if ent.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
 			continue
 		}
-		b, rerr := os.ReadFile(filepath.Join(dir, name))
-		if rerr != nil {
-			t.Fatal(rerr)
+		fullPath := filepath.Join(dir, name)
+		file, perr := parser.ParseFile(fset, fullPath, nil, 0)
+		if perr != nil {
+			t.Fatalf("parse %s: %v", name, perr)
 		}
-		src := string(b)
-		if name == "notify_gate.go" {
-			foundGate = true
-			if !strings.Contains(src, "func (s *Server) mayMarkRoundInterrupted(") || !strings.Contains(src, "func (s *Server) maySuppressDone(") {
-				t.Errorf("notify_gate.go must define both mayMarkRoundInterrupted and maySuppressDone")
-			}
-		}
-		if _, tracked := mustUseGate[name]; tracked && (strings.Contains(src, "mayMarkRoundInterrupted(") || strings.Contains(src, "maySuppressDone(")) {
-			mustUseGate[name] = true
-		}
-		for i, line := range strings.Split(src, "\n") {
-			trimmed := strings.TrimSpace(line)
-			if strings.HasPrefix(trimmed, "//") {
+		for _, decl := range file.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok {
 				continue
 			}
-			if forbiddenAnywhere.MatchString(trimmed) {
-				t.Errorf("forbidden direct suppression/interrupt helper in %s:%d (must route through mayMarkRoundInterrupted/maySuppressDone): %s", name, i+1, trimmed)
-			}
-			if gateOnlyMutator.MatchString(trimmed) {
-				// Allowed ONLY inside notify_gate.go (the whitelist gate itself)
-				// and the method declarations in herdr_seen.go.
-				isDecl := name == "herdr_seen.go" && strings.HasPrefix(trimmed, "func (r *seenRounds) ")
-				if name != "notify_gate.go" && !isDecl {
-					t.Errorf("direct seenRounds suppression/interrupt mutator outside notify_gate.go in %s:%d: %s", name, i+1, trimmed)
+			fnName := fd.Name.Name
+			if name == "notify_gate.go" {
+				if fnName == "mayMarkRoundInterrupted" {
+					foundMayMark = true
+				}
+				if fnName == "maySuppressDone" {
+					foundMaySuppress = true
 				}
 			}
+			if forbiddenAnywhere.MatchString(fnName) {
+				pos := fset.Position(fd.Pos())
+				t.Errorf("forbidden suppression/interrupt function declared at %s:%d: %s", name, pos.Line, fnName)
+			}
+			if fd.Body == nil {
+				continue
+			}
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				// Forbid bgProber.decorate from mutating StatusDone/StatusIdle directly.
+				if name == "herdr_bg.go" && fnName == "decorate" {
+					if sel, ok := n.(*ast.SelectorExpr); ok && (sel.Sel.Name == "StatusDone" || sel.Sel.Name == "StatusIdle") {
+						pos := fset.Position(sel.Pos())
+						t.Errorf("herdr_bg.go decorate must not mutate %s directly (%s:%d); route through mayMarkRoundInterrupted", sel.Sel.Name, name, pos.Line)
+					}
+				}
+				ce, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				called := callName(ce.Fun)
+				if called == "" {
+					return true
+				}
+				pos := fset.Position(ce.Pos())
+				if _, tracked := mustUseGate[name]; tracked && (called == "mayMarkRoundInterrupted" || called == "maySuppressDone") {
+					mustUseGate[name] = true
+				}
+				if forbiddenAnywhere.MatchString(called) {
+					t.Errorf("forbidden suppression/interrupt call in %s:%d (%s): %s()", name, pos.Line, fnName, called)
+				}
+				if called == "markInterruptedRound" && !(name == "notify_gate.go" && fnName == "mayMarkRoundInterrupted") {
+					t.Errorf("markInterruptedRound called outside mayMarkRoundInterrupted in %s:%d (%s)", name, pos.Line, fnName)
+				}
+				if called == "suppressDoneRound" && !(name == "notify_gate.go" && fnName == "maySuppressDone") {
+					t.Errorf("suppressDoneRound called outside maySuppressDone in %s:%d (%s)", name, pos.Line, fnName)
+				}
+				return true
+			})
 		}
 	}
-	if !foundGate {
-		t.Fatal("notify_gate.go not found in internal/web")
+	if !foundMayMark || !foundMaySuppress {
+		t.Fatalf("notify_gate.go must define both mayMarkRoundInterrupted (%v) and maySuppressDone (%v)", foundMayMark, foundMaySuppress)
 	}
 	for name, used := range mustUseGate {
 		if !used {

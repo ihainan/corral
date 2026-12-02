@@ -2230,7 +2230,8 @@ type convoState struct {
 	ocCursorK    int   // (OpenCode) and, stopped within its millisecond, the last row read in it
 	ocCursorID   string
 	noReaderAt   time.Time // (OpenCode, Devin) when reading found no python3
-	dvTip        int64     // (Devin) the node its line was at when last read: what is after it is read next
+	dvTip              int64 // (Devin) the node its line was at when last read: what is after it is read next
+	dvLastLiveCanceled bool  // (Devin) true ONLY when the latest live SQLite query fetched rows ending in canceled/interrupted
 	sub          bool      // a subagent's own log (see apiConversationSubagent)
 	sidechain    bool      // true for Claude Code's subagents/agent-*.jsonl (sidechain rows); false for standalone CLI sessions
 	rewindTarget string    // active pending rewind target message ID overlaid for this state's gen
@@ -2576,6 +2577,9 @@ type convoAnswer struct {
 	// Running is what the agent set going and left to itself: a command in
 	// the background, a subagent on its own.
 	Running []convo.Running `json:"running,omitempty"`
+	// EndedCmds are background commands from the conversation log that have
+	// finished (via <task-notification>, TaskStop, or task_status).
+	EndedCmds []convo.EndedCmd `json:"ended_cmds,omitempty"`
 	// DefaultChanged: a model switch here left the default model of new
 	// sessions changed (not put back), lately.
 	DefaultChanged bool `json:"default_changed,omitempty"`
@@ -2780,12 +2784,9 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	}
 	var roundBeforeRead int64
 	if sess.CurrentPersistence() == "herdr" && pane != "" {
-		if rs := s.herdrSocks.roundsOf(sess.ID); rs != nil {
-			if cur, ok := rs.current(pane); ok {
-				roundBeforeRead = cur.n
-			}
-		}
+		roundBeforeRead = s.paneRound(sess.ID, pane)
 	}
+	st.dvLastLiveCanceled = false
 	readStage := "read"
 	more, err := s.readConvoWithCtx(ctx, sess, st, older)
 	if err == nil && older && gen == st.gen {
@@ -2841,7 +2842,7 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 				st.status = "idle"
 			}
 		}
-		if d, ok := st.parser.(*convo.Devin); ok && d.LastCanceled() && sess.CurrentPersistence() == "herdr" && st.bind.Pane != "" {
+		if st.dvLastLiveCanceled && sess.CurrentPersistence() == "herdr" && st.bind.Pane != "" {
 			paneID := st.bind.Pane
 			roundAt := roundBeforeRead
 			ev := doneDecisionEvidence{
@@ -2950,6 +2951,25 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	ans.Running, keptCLIs = reconcileRunningWithCLIs(st.parser.Running(), cliAgents)
 	if len(keptCLIs) > 0 {
 		ans.BgAgentList = keptCLIs[:min(len(keptCLIs), maxCmdsShown)]
+	}
+	if ended := convo.EndedCmds(st.parser); len(ended) > 0 {
+		liveIDs := make(map[string]bool, len(ans.Running)+len(keptCLIs))
+		for _, r := range ans.Running {
+			liveIDs[r.ID] = true
+			if r.Task != "" {
+				liveIDs[r.Task] = true
+			}
+		}
+		for _, cli := range keptCLIs {
+			if cli.Task != "" {
+				liveIDs[cli.Task] = true
+			}
+		}
+		for _, ec := range ended {
+			if !liveIDs[ec.ID] {
+				ans.EndedCmds = append(ans.EndedCmds, ec)
+			}
+		}
 	}
 	if sess.CurrentPersistence() == "herdr" && pane != "" && !st.sub {
 		sig := runningSigOf(ans.Running)
@@ -3766,6 +3786,7 @@ func (st *convoState) adopt(sid, log, agent, reason string) {
 		st.agyDBAt, st.agyDBMinIdx = time.Time{}, 0
 		st.long, st.strip, st.ocCursor, st.ocCursorK, st.ocCursorID = nil, b64Strip{}, 0, 0, ""
 		st.dvTip = 0
+		st.dvLastLiveCanceled = false
 		st.rewindTarget = ""
 	}
 	st.reason = reason
@@ -6841,6 +6862,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	if inBox {
 		in = "" // (Enter only: nothing pasted)
 	}
+	roundBeforePress := s.paneRound(sess.ID, b.Pane)
 	outBytes, err := s.runGated(ctx, sess, gatedReq{
 		Gate:      gate,
 		Mode:      sess.CurrentPersistence(),
@@ -6869,12 +6891,26 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			s.notePaneInput(sess.ID, b.Pane)
 			switch what {
 			case "interrupt":
-				s.armDirectUserInterrupt(sess.ID, b.Pane, 20*time.Second)
+				s.mayMarkRoundInterrupted(sess.ID, b.Pane, roundBeforePress, doneDecisionEvidence{
+					LiveRead: true,
+					Complete: true,
+					Positive: true,
+					Round:    roundBeforePress,
+					ArmNext:  true,
+					Source:   "user_stop",
+				})
 			case "send", "command", "send_now":
 				s.clearPaneDoneSuppress(sess.ID, b.Pane)
 			case "reply":
 				if front != nil && front.agent == "devin" && len(b.Keys) == 1 && b.Keys[0] == "esc" {
-					s.armDirectUserInterrupt(sess.ID, b.Pane, 20*time.Second)
+					s.mayMarkRoundInterrupted(sess.ID, b.Pane, roundBeforePress, doneDecisionEvidence{
+						LiveRead: true,
+						Complete: true,
+						Positive: true,
+						Round:    roundBeforePress,
+						ArmNext:  true,
+						Source:   "user_stop",
+					})
 				}
 			}
 		}

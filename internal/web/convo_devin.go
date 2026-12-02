@@ -580,6 +580,9 @@ func (s *Server) dvReadCtx(parentCtx context.Context, sess *term.Session, st *co
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
+	if mode != "older" {
+		st.dvLastLiveCanceled = false
+	}
 	ctx, cancel := context.WithTimeout(parentCtx, convoReadLimit)
 	defer cancel()
 	interactive = interactive || mode == "older" || mode == "tail"
@@ -634,16 +637,25 @@ func (s *Server) dvReadCtx(parentCtx context.Context, sess *term.Session, st *co
 	st.dvTip, st.mtime = tip, time.Now()
 	if dv != nil {
 		st.status = dv.Status()
+		// Honest live evidence: ONLY true when THIS query found the live
+		// session in SQLite AND fetched live message rows whose tail ended in
+		// canceled/interrupted (never on {"k":"none"} or 0-row cached parser state).
+		if rows.foundSession && rows.hasRows && rows.liveCanceled && dv.LastCanceled() {
+			st.dvLastLiveCanceled = true
+		}
 	}
 	return nil
 }
 
 type dvRead struct {
-	lines    []byte
-	floor    int64
-	older    int64
-	hasOlder bool
-	errCode  string
+	lines        []byte
+	floor        int64
+	older        int64
+	hasOlder     bool
+	errCode      string
+	foundSession bool
+	hasRows      bool
+	liveCanceled bool
 }
 
 // dvRows reads dvQueryScript's output: the rows to feed, the tip, whether
@@ -652,6 +664,8 @@ func dvRows(out []byte) (r dvRead, tip int64, reset, ok bool) {
 	var b bytes.Buffer
 	var head []byte // (the session's own line: kept over a reset)
 	sawDone := false
+	sawSession := false
+	sawCur := false
 	for _, l := range bytes.Split(out, []byte("\n")) {
 		var x struct {
 			K    string `json:"k"`
@@ -676,6 +690,7 @@ func dvRows(out []byte) (r dvRead, tip int64, reset, ok bool) {
 			sawDone = true
 		case "cur":
 			sawDone = true
+			sawCur = true
 			if x.Tip >= 0 {
 				tip = x.Tip
 			}
@@ -687,6 +702,7 @@ func dvRows(out []byte) (r dvRead, tip int64, reset, ok bool) {
 		case "older":
 			r.older, r.hasOlder = x.N, true
 		case "s":
+			sawSession = true
 			head = append(append([]byte(nil), l...), '\n')
 		case "u", "a", "r", "int", "sum", "big":
 			b.Write(l)
@@ -697,6 +713,13 @@ func dvRows(out []byte) (r dvRead, tip int64, reset, ok bool) {
 		r.errCode = "empty_output"
 		return r, 0, false, true
 	}
+	r.foundSession = sawSession && sawCur
+	r.hasRows = b.Len() > 0
 	r.lines = append(head, b.Bytes()...)
+	if r.foundSession && r.hasRows {
+		tmp := convo.NewDevin()
+		tmp.Feed(r.lines)
+		r.liveCanceled = tmp.LastCanceled()
+	}
 	return r, tip, reset, true
 }

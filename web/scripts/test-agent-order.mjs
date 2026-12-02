@@ -387,8 +387,8 @@ assert.equal(labels.get('~'), '~')
   // Read failed child MUST NOT be foldable into idle children.
   assert.equal(isFoldableIdleChild(readFailed), false)
   const sp = splitIdleChildren([readFailed, ...idleKids], false)
-  assert.deepEqual(sp.visible.map((r) => r.key), ['f1', 'i1', 'i2'])
-  assert.deepEqual(sp.folded.map((r) => r.key), ['i3'])
+  assert.deepEqual(sp.visible.map((r) => r.key), ['f1', 'i2', 'i3'])
+  assert.deepEqual(sp.folded.map((r) => r.key), ['i1'])
 }
 
 // 15. fix8_inSplit_child_never_folded_or_hidden
@@ -403,18 +403,18 @@ assert.equal(labels.get('~'), '~')
 
   assert.equal(isFoldableIdleChild(rows[4]), false)
   const sp = splitIdleChildren(rows.slice(1), false)
-  assert.deepEqual(sp.visible.map((r) => r.key), ['i1', 'i2', 'splitKid'])
-  assert.deepEqual(sp.folded.map((r) => r.key), ['i3'])
+  assert.deepEqual(sp.visible.map((r) => r.key), ['i2', 'i3', 'splitKid'])
+  assert.deepEqual(sp.folded.map((r) => r.key), ['i1'])
 
   // Expanded parent with idle folding: splitKid remains in listOrder and visibleNavEntries.
   assert.deepEqual(
     listOrder(rows, { group: 'status', sort: 'recent', nestChildren: true }).map((r) => r.key),
-    ['p', 'i1', 'i2', 'splitKid'],
+    ['p', 'i2', 'i3', 'splitKid'],
   )
   const nav = visibleNavEntries(rows, { group: 'status', sort: 'recent', nestChildren: true })
   assert.deepEqual(
     nav.map((e) => (e.kind === 'row' ? e.key : `fold:${e.count}`)),
-    ['p', 'i1', 'i2', 'splitKid', 'fold:1'],
+    ['p', 'i2', 'i3', 'splitKid', 'fold:1'],
   )
 
   // Collapsed parent: splitKid stays visible just like current.

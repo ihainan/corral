@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -2136,5 +2137,228 @@ func TestClaudeNarrationAsText(t *testing.T) {
 		if e.ID != w.id || e.Role != w.role || len(e.Parts) != 1 || e.Parts[0].Kind != w.kind || e.Parts[0].Text != w.text {
 			t.Fatalf("entry[%d] = {ID:%q Role:%q Parts:%+v}, want {ID:%q Role:%q Kind:%q Text:%q}", i, e.ID, e.Role, e.Parts, w.id, w.role, w.kind, w.text)
 		}
+	}
+}
+
+func TestClaudeRunningBgOutput(t *testing.T) {
+	// 1. Background Bash with initial stdout + cwd, followed by BashOutput and TaskOutput updates.
+	c := NewClaude()
+	c.Feed(lines(
+		`{"type":"assistant","uuid":"a1","timestamp":"2026-12-01T01:00:00Z","cwd":"/home/dev/project","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"tail -f app.log","description":"Watch app log","run_in_background":true}}]}}`,
+		`{"type":"user","uuid":"r1","timestamp":"2026-12-01T01:00:01Z","cwd":"/home/dev/project","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"Command running in background with ID: b42."}]},"toolUseResult":{"backgroundTaskId":"b42","stdout":"booting...\n"}}`,
+	))
+	got := c.Running()
+	if len(got) != 1 || got[0].ID != "b42" || got[0].Cwd != "/home/dev/project" || got[0].Output != "booting..." || got[0].OutputCut {
+		t.Fatalf("initial bg output/cwd: %+v", got)
+	}
+
+	// BashOutput with structured stdout + stderr replaces recent output AND the tool entry's Result (not "ok").
+	c.Feed(lines(
+		`{"type":"assistant","uuid":"a2","timestamp":"2026-12-01T01:00:10Z","message":{"content":[{"type":"tool_use","id":"t2","name":"BashOutput","input":{"bash_id":"b42"}}]}}`,
+		`{"type":"user","uuid":"r2","timestamp":"2026-12-01T01:00:11Z","message":{"content":[{"type":"tool_result","tool_use_id":"t2","content":"ok"}]},"toolUseResult":{"stdout":"line 1\nline 2","stderr":"warn: slow"}}`,
+	))
+	got = c.Running()
+	if len(got) != 1 || got[0].Output != "line 1\nline 2\nwarn: slow" || got[0].OutputCut {
+		t.Fatalf("after BashOutput: %+v", got)
+	}
+	var bashOutRes string
+	for _, e := range c.Since(0) {
+		for _, p := range e.Parts {
+			if p.Kind == KindTool && p.Tool != nil && p.Tool.ID == "t2" {
+				bashOutRes = p.Tool.Result
+			}
+		}
+	}
+	if bashOutRes != "line 1\nline 2\nwarn: slow" {
+		t.Fatalf("BashOutput tool Result must use structured stdout/stderr, not %q", bashOutRes)
+	}
+
+	// TaskOutput with XML-wrapped <output> extracts inner output text.
+	c.Feed(lines(
+		`{"type":"assistant","uuid":"a3","timestamp":"2026-12-01T01:00:20Z","message":{"content":[{"type":"tool_use","id":"t3","name":"TaskOutput","input":{"task_id":"b42"}}]}}`,
+		`{"type":"user","uuid":"r3","timestamp":"2026-12-01T01:00:21Z","message":{"content":[{"type":"tool_result","tool_use_id":"t3","content":"<retrieval_status>success</retrieval_status>\n<task_id>b42</task_id>\n<status>running</status>\n<output>ready on :8080\n</output>"}]}}`,
+	))
+	got = c.Running()
+	if len(got) != 1 || got[0].Output != "ready on :8080" || got[0].OutputCut {
+		t.Fatalf("after TaskOutput: %+v", got)
+	}
+
+	// 2. Output larger than maxBgOutput is tail-clipped and sets OutputCut=true.
+	big := strings.Repeat("old-line-0123456789\n", 1000) + "LATEST-TAIL-MARKER"
+	c.Feed(lines(
+		`{"type":"assistant","uuid":"a4","timestamp":"2026-12-01T01:00:30Z","message":{"content":[{"type":"tool_use","id":"t4","name":"BashOutput","input":{"bash_id":"b42"}}]}}`,
+		`{"type":"user","uuid":"r4","timestamp":"2026-12-01T01:00:31Z","message":{"content":[{"type":"tool_result","tool_use_id":"t4","content":`+strconv.Quote(big)+`}]}}`,
+	))
+	got = c.Running()
+	if len(got) != 1 || !got[0].OutputCut || len(got[0].Output) > maxBgOutput || !strings.HasSuffix(got[0].Output, "LATEST-TAIL-MARKER") {
+		t.Fatalf("tail-clipped bg output: len=%d cut=%v suffix=%q", len(got[0].Output), got[0].OutputCut, got[0].Output[max(0, len(got[0].Output)-30):])
+	}
+
+	// 3. Prepend preserves newer BashOutput from later log chunk onto command started in earlier chunk.
+	later := NewClaude()
+	later.Feed(lines(
+		`{"type":"assistant","uuid":"b2","timestamp":"2026-12-01T02:00:10Z","message":{"content":[{"type":"tool_use","id":"u2","name":"BashOutput","input":{"bash_id":"b99"}}]}}`,
+		`{"type":"user","uuid":"br2","timestamp":"2026-12-01T02:00:11Z","message":{"content":[{"type":"tool_result","tool_use_id":"u2","content":"latest chunk output"}]}}`,
+	))
+	earlier := NewClaude()
+	earlier.Feed(lines(
+		`{"type":"assistant","uuid":"b1","timestamp":"2026-12-01T02:00:00Z","message":{"content":[{"type":"tool_use","id":"u1","name":"Bash","input":{"command":"sleep 999","description":"Wait","run_in_background":true}}]}}`,
+		`{"type":"user","uuid":"br1","timestamp":"2026-12-01T02:00:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"u1","content":"running"}]},"toolUseResult":{"backgroundTaskId":"b99","stdout":"early output"}}`,
+	))
+	later.Prepend(earlier)
+	got = later.Running()
+	if len(got) != 1 || got[0].ID != "b99" || got[0].Output != "latest chunk output" {
+		t.Fatalf("prepend kept newer BashOutput: %+v", got)
+	}
+
+	// 4. Task-notification end event preserves TaskID, Status, and exit Code.
+	c.Feed(lines(
+		`{"type":"user","uuid":"end1","timestamp":"2026-12-01T01:05:01Z","message":{"content":"<task-notification>\n<task-id>b42</task-id>\n<status>completed</status>\n<summary>Background command \"Watch app log\" completed (exit code 0)</summary>\n</task-notification>"}}`,
+	))
+	if r := c.Running(); len(r) != 0 {
+		t.Fatalf("expected b42 ended, got %+v", r)
+	}
+	entries := c.Since(0)
+	var endEv *Event
+	for _, e := range entries {
+		for _, p := range e.Parts {
+			if p.Kind == KindEvent && p.Event != nil && p.Event.Kind == EventTask {
+				endEv = p.Event
+			}
+		}
+	}
+	if endEv == nil || endEv.TaskID != "b42" || endEv.Status != "done" || endEv.Code == nil || *endEv.Code != 0 {
+		t.Fatalf("expected task end event with TaskID=b42 status=done code=0, got %+v", endEv)
+	}
+	ended := EndedCmds(c)
+	if len(ended) != 1 || ended[0].ID != "b42" || ended[0].What != "Watch app log" || ended[0].Cmd != "tail -f app.log" || ended[0].Cwd != "/home/dev/project" || ended[0].Time != "2026-12-01T01:00:01Z" || ended[0].EndedAt != "2026-12-01T01:05:01Z" || ended[0].Status != "done" || ended[0].Code == nil || *ended[0].Code != 0 {
+		t.Fatalf("expected ended bg cmd metadata, got %+v", ended)
+	}
+}
+
+func TestClaudeEndedBgCmds(t *testing.T) {
+	// 1. Log read from middle sees <task-notification> first, then Prepend backfills start time/cmd/cwd/desc.
+	later := NewClaude()
+	later.Feed(lines(
+		`{"type":"attachment","uuid":"att1","timestamp":"2026-12-02T10:02:00Z","attachment":{"type":"queued_command","commandMode":"task-notification","prompt":"<task-notification>\n<task-id>b77</task-id>\n<output-file>/tmp/claude/tasks/b77.output</output-file>\n<status>failed</status>\n<summary>Background command \"Print six steps\" failed with exit code 1</summary>\n</task-notification>"}}`,
+		// Duplicate notification in user row must NOT create a second ended command.
+		`{"type":"user","uuid":"uend1","timestamp":"2026-12-02T10:02:01Z","message":{"content":"<task-notification>\n<task-id>b77</task-id>\n<output-file>/tmp/claude/tasks/b77.output</output-file>\n<status>failed</status>\n<summary>Background command \"Print six steps\" failed with exit code 1</summary>\n</task-notification>"}}`,
+		// Subagent notification must NOT appear in EndedCmds.
+		`{"type":"user","uuid":"uend2","timestamp":"2026-12-02T10:02:05Z","message":{"content":"<task-notification>\n<task-id>agent-abc</task-id>\n<status>completed</status>\n<summary>Agent \"Inspect code\" completed</summary>\n</task-notification>"}}`,
+	))
+	got := EndedCmds(later)
+	if len(got) != 1 || got[0].ID != "b77" || got[0].Status != "failed" || got[0].Code == nil || *got[0].Code != 1 || got[0].Out != "/tmp/claude/tasks/b77.output" {
+		t.Fatalf("middle-read ended cmd: %+v", got)
+	}
+
+	// Prepend earlier chunk with the original Bash launch.
+	earlier := NewClaude()
+	earlier.Feed(lines(
+		`{"type":"assistant","uuid":"a1","timestamp":"2026-12-02T10:00:00Z","cwd":"/srv/repo","message":{"content":[{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"make test > build.log 2>&1","description":"Print six steps","run_in_background":true}}]}}`,
+		`{"type":"user","uuid":"r1","timestamp":"2026-12-02T10:00:01Z","cwd":"/srv/repo","message":{"content":[{"type":"tool_result","tool_use_id":"tu1","content":"Command running in background with ID: b77. Output is being written to: /tmp/claude/tasks/b77.output"}]},"toolUseResult":{"backgroundTaskId":"b77"}}`,
+	))
+	later.Prepend(earlier)
+	if len(later.Running()) != 0 {
+		t.Fatalf("ended cmd must not revive into Running on Prepend: %+v", later.Running())
+	}
+	got = EndedCmds(later)
+	if len(got) != 1 || got[0].ID != "b77" || got[0].Time != "2026-12-02T10:00:01Z" || got[0].EndedAt != "2026-12-02T10:02:00Z" || got[0].Cmd != "make test > build.log 2>&1" || got[0].CmdCut || got[0].Cwd != "/srv/repo" || got[0].Status != "failed" || got[0].Code == nil || *got[0].Code != 1 {
+		t.Fatalf("prepend backfill of ended cmd: %+v", got)
+	}
+
+	// 2. Review #2: terminal task_status preserves its timestamp (continuous AND segmented Prepend).
+	tsCont := NewClaude()
+	tsCont.Feed(lines(
+		`{"type":"assistant","uuid":"a1","timestamp":"2026-12-02T12:00:00Z","cwd":"/srv/app","message":{"content":[{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"serve","description":"Run server","run_in_background":true}}]}}`,
+		`{"type":"user","uuid":"r1","timestamp":"2026-12-02T12:00:01Z","cwd":"/srv/app","message":{"content":[{"type":"tool_result","tool_use_id":"tu1","content":"running"}]},"toolUseResult":{"backgroundTaskId":"b2"}}`,
+		`{"type":"attachment","uuid":"s1","timestamp":"2026-12-02T12:05:00Z","attachment":{"type":"task_status","taskId":"b2","status":"completed","description":"Run server"}}`,
+	))
+	if got := EndedCmds(tsCont); len(got) != 1 || got[0].ID != "b2" || got[0].EndedAt != "2026-12-02T12:05:00Z" || got[0].Status != "done" {
+		t.Fatalf("continuous task_status ended cmd: %+v", got)
+	}
+
+	tsLater := NewClaude()
+	tsLater.Feed(lines(
+		`{"type":"attachment","uuid":"s1","timestamp":"2026-12-02T12:05:00Z","attachment":{"type":"task_status","taskId":"b2","status":"completed","description":"Run server"}}`,
+	))
+	if got := EndedCmds(tsLater); len(got) != 0 {
+		t.Fatalf("unknown-kind task_status must stay pending before start row: %+v", got)
+	}
+	tsEarlier := NewClaude()
+	tsEarlier.Feed(lines(
+		`{"type":"assistant","uuid":"a1","timestamp":"2026-12-02T12:00:00Z","cwd":"/srv/app","message":{"content":[{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"serve","description":"Run server","run_in_background":true}}]}}`,
+		`{"type":"user","uuid":"r1","timestamp":"2026-12-02T12:00:01Z","cwd":"/srv/app","message":{"content":[{"type":"tool_result","tool_use_id":"tu1","content":"running"}]},"toolUseResult":{"backgroundTaskId":"b2"}}`,
+	))
+	tsLater.Prepend(tsEarlier)
+	if len(tsLater.Running()) != 0 {
+		t.Fatalf("segmented task_status must not stay running: %+v", tsLater.Running())
+	}
+	if got := EndedCmds(tsLater); len(got) != 1 || got[0].ID != "b2" || got[0].Time != "2026-12-02T12:00:01Z" || got[0].EndedAt != "2026-12-02T12:05:00Z" || got[0].Status != "done" || got[0].Cmd != "serve" {
+		t.Fatalf("segmented task_status Prepend ended cmd: %+v", got)
+	}
+
+	// 3. Review #3: TaskStop does not hardcode Task:"cmd" — stopping a subagent
+	// never produces a bogus EndedCmd, while stopping a command classifies properly
+	// both inline and after Prepend.
+	c := NewClaude()
+	c.Feed(lines(
+		`{"type":"assistant","uuid":"s1","timestamp":"2026-12-02T11:00:00Z","cwd":"/srv/app","message":{"content":[{"type":"tool_use","id":"st1","name":"Bash","input":{"command":"npm run dev","description":"Dev server","run_in_background":true}}]}}`,
+		`{"type":"user","uuid":"sr1","timestamp":"2026-12-02T11:00:01Z","cwd":"/srv/app","message":{"content":[{"type":"tool_result","tool_use_id":"st1","content":"running"}]},"toolUseResult":{"backgroundTaskId":"b88"}}`,
+		`{"type":"assistant","uuid":"s2","timestamp":"2026-12-02T11:01:00Z","message":{"content":[{"type":"tool_use","id":"st2","name":"TaskStop","input":{"task_id":"b88"}}]}}`,
+		`{"type":"user","uuid":"sr2","timestamp":"2026-12-02T11:01:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"st2","content":"stopped"}]}}`,
+	))
+	if len(c.Running()) != 0 {
+		t.Fatalf("stopped cmd still running: %+v", c.Running())
+	}
+	stopped := EndedCmds(c)
+	if len(stopped) != 1 || stopped[0].ID != "b88" || stopped[0].Status != "stopped" || stopped[0].EndedAt != "2026-12-02T11:01:01Z" || stopped[0].Cmd != "npm run dev" {
+		t.Fatalf("TaskStop ended cmd: %+v", stopped)
+	}
+
+	stopSubLater := NewClaude()
+	stopSubLater.Feed(lines(
+		`{"type":"assistant","uuid":"as2","timestamp":"2026-12-02T11:05:00Z","message":{"content":[{"type":"tool_use","id":"stsub","name":"TaskStop","input":{"task_id":"agent-sub-1"}}]}}`,
+		`{"type":"user","uuid":"asr2","timestamp":"2026-12-02T11:05:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"stsub","content":"stopped"}]}}`,
+		`{"type":"assistant","uuid":"ac2","timestamp":"2026-12-02T11:06:00Z","message":{"content":[{"type":"tool_use","id":"stcmd","name":"TaskStop","input":{"task_id":"b89"}}]}}`,
+		`{"type":"user","uuid":"acr2","timestamp":"2026-12-02T11:06:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"stcmd","content":"stopped"}]}}`,
+	))
+	if got := EndedCmds(stopSubLater); len(got) != 0 {
+		t.Fatalf("unclassified TaskStop must not create EndedCmd before start row: %+v", got)
+	}
+	stopSubEarlier := NewClaude()
+	stopSubEarlier.Feed(lines(
+		`{"type":"assistant","uuid":"as1","timestamp":"2026-12-02T11:00:00Z","message":{"content":[{"type":"tool_use","id":"ag1","name":"Agent","input":{"description":"Explore repo","prompt":"scan"}}]}}`,
+		`{"type":"user","uuid":"asr1","timestamp":"2026-12-02T11:00:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"ag1","content":"launched"}]},"toolUseResult":{"isAsync":true,"agentId":"agent-sub-1","status":"async_launched"}}`,
+		`{"type":"assistant","uuid":"ac1","timestamp":"2026-12-02T11:00:10Z","cwd":"/srv/app","message":{"content":[{"type":"tool_use","id":"cm1","name":"Bash","input":{"command":"sleep 600","description":"Wait","run_in_background":true}}]}}`,
+		`{"type":"user","uuid":"acr1","timestamp":"2026-12-02T11:00:11Z","cwd":"/srv/app","message":{"content":[{"type":"tool_result","tool_use_id":"cm1","content":"running"}]},"toolUseResult":{"backgroundTaskId":"b89"}}`,
+	))
+	stopSubLater.Prepend(stopSubEarlier)
+	if len(stopSubLater.Running()) != 0 {
+		t.Fatalf("TaskStop targets must not stay running after Prepend: %+v", stopSubLater.Running())
+	}
+	if got := EndedCmds(stopSubLater); len(got) != 1 || got[0].ID != "b89" || got[0].Status != "stopped" || got[0].EndedAt != "2026-12-02T11:06:01Z" || got[0].Cmd != "sleep 600" {
+		t.Fatalf("after Prepend, only stopped command b89 (not subagent agent-sub-1) may appear in EndedCmds: %+v", got)
+	}
+
+	// 4. Review #4: Batch <status>stopped</status> ("didn't finish") records Status="stopped", not "done".
+	batch := NewClaude()
+	batch.Feed(lines(
+		`{"type":"assistant","uuid":"ba1","timestamp":"2026-12-02T13:00:00Z","cwd":"/srv/app","message":{"content":[{"type":"tool_use","id":"bt1","name":"Bash","input":{"command":"cmd1","description":"One","run_in_background":true}},{"type":"tool_use","id":"bt2","name":"Bash","input":{"command":"cmd2","description":"Two","run_in_background":true}},{"type":"tool_use","id":"bt3","name":"Bash","input":{"command":"cmd3","description":"Three","run_in_background":true}}]}}`,
+		`{"type":"user","uuid":"br1","timestamp":"2026-12-02T13:00:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"bt1","content":"running"}]},"toolUseResult":{"backgroundTaskId":"b4"}}`,
+		`{"type":"user","uuid":"br2","timestamp":"2026-12-02T13:00:02Z","message":{"content":[{"type":"tool_result","tool_use_id":"bt2","content":"running"}]},"toolUseResult":{"backgroundTaskId":"b5"}}`,
+		`{"type":"user","uuid":"br3","timestamp":"2026-12-02T13:00:03Z","message":{"content":[{"type":"tool_result","tool_use_id":"bt3","content":"running"}]},"toolUseResult":{"backgroundTaskId":"b6"}}`,
+		`{"type":"user","uuid":"bn1","timestamp":"2026-12-02T13:10:00Z","message":{"role":"user","content":"<task-notification>\n<task-id>b4</task-id>\n<task-id>b5</task-id>\n<task-id>__orphan_summary__:shell</task-id>\n<status>stopped</status>\n<summary>2 background shell command tasks didn't finish before the previous session ended.</summary>\n</task-notification>"}}`,
+	))
+	if r := batch.Running(); len(r) != 1 || r[0].ID != "b6" {
+		t.Fatalf("expected only b6 still running, got %+v", r)
+	}
+	batchEnded := EndedCmds(batch)
+	if len(batchEnded) != 2 || batchEnded[0].ID != "b4" || batchEnded[0].Status != "stopped" || batchEnded[0].EndedAt != "2026-12-02T13:10:00Z" || batchEnded[1].ID != "b5" || batchEnded[1].Status != "stopped" {
+		t.Fatalf("batch stopped notification must record Status=stopped for b4 and b5, got %+v", batchEnded)
+	}
+
+	// 5. Review #7: Only Claude currently implements EndedCmds; Codex returns nil.
+	if got := EndedCmds(NewCodex()); got != nil {
+		t.Fatalf("Codex EndedCmds must be nil, got %+v", got)
 	}
 }

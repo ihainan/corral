@@ -3,7 +3,6 @@ package web
 import (
 	"context"
 	"strings"
-	"time"
 
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/term"
@@ -15,7 +14,8 @@ import (
 // Whitelist rule: suppressing a completion notification or marking a round as
 // interrupted is ONLY permitted when ALL FOUR hold:
 //  1. LiveRead == true  — read live during this evaluation (never from any
-//     cache, including short-TTL scan caches such as codexPanes.of)
+//     cache, including short-TTL scan caches such as codexPanes.of or reused
+//     in-memory bgProber/parser state)
 //  2. Complete == true  — no read error, timeout, truncation, or broken chain
 //  3. Positive == true  — explicit positive evidence of interrupt or startup/no-user
 //  4. Round > 0 && Round == currentRound — explicitly bound to a known round
@@ -29,18 +29,39 @@ type doneDecisionEvidence struct {
 	Complete bool
 	Positive bool
 	Round    int64
-	Source   string
+	// ArmNext is true ONLY for an explicit live user Stop/Esc action initiated
+	// while the pane is still working/blocked at Round, so the immediate next
+	// transition out of Round is marked interrupted if Round has not changed.
+	ArmNext bool
+	Source  string
 }
 
 func (ev doneDecisionEvidence) allowedFor(round int64) bool {
 	return ev.LiveRead && ev.Complete && ev.Positive && round > 0 && ev.Round == round
 }
 
+// paneRound returns the pane's current round number (> 0), or 0 if unknown.
+func (s *Server) paneRound(sessionID, paneID string) int64 {
+	if s == nil || sessionID == "" || paneID == "" {
+		return 0
+	}
+	rs := s.herdrSocks.roundsOf(sessionID)
+	if rs == nil {
+		return 0
+	}
+	if cur, ok := rs.current(paneID); ok {
+		return cur.n
+	}
+	return 0
+}
+
 // mayMarkRoundInterrupted is the SINGLE whitelist entrypoint for marking a
-// pane's round as interrupted (suppressing its "done" badge and notification).
-// It rejects any non-live, incomplete, non-positive, unknown-round (round <= 0),
-// or stale-round evidence, and verifies under seenRounds.mu that pane is still
-// at that exact round and not working/blocked.
+// pane's round as interrupted (suppressing its "done" badge and notification),
+// or arming the immediate next transition out of an active working/blocked
+// round on an explicit live user Stop/Esc (ev.ArmNext). It rejects any
+// non-live, incomplete, non-positive, unknown-round (round <= 0), or
+// stale-round evidence, and verifies under seenRounds.mu that pane is still at
+// that exact round.
 func (s *Server) mayMarkRoundInterrupted(sessionID, paneID string, round int64, ev doneDecisionEvidence) bool {
 	if s == nil || sessionID == "" || paneID == "" || !ev.allowedFor(round) {
 		return false
@@ -49,7 +70,7 @@ func (s *Server) mayMarkRoundInterrupted(sessionID, paneID string, round int64, 
 	if rs == nil {
 		return false
 	}
-	return rs.markInterruptedRound(paneID, round)
+	return rs.markInterruptedRound(paneID, round, ev.ArmNext)
 }
 
 // maySuppressDone is the SINGLE whitelist entrypoint for suppressing a pane's
@@ -66,20 +87,6 @@ func (s *Server) maySuppressDone(sessionID, paneID string, round int64, ev doneD
 		return false
 	}
 	return rs.suppressDoneRound(paneID, round)
-}
-
-// armDirectUserInterrupt records an explicit interrupt action initiated right
-// now by the user inside Corral (clicking Stop or pressing Esc on a Devin
-// approval card) so the immediately resulting "done" transition is shown as
-// interrupted instead of "done". Cleared immediately by clearPaneDoneSuppress
-// whenever the user sends a new message or command.
-func (s *Server) armDirectUserInterrupt(sessionID, paneID string, ttl time.Duration) {
-	if s == nil || sessionID == "" || paneID == "" {
-		return
-	}
-	if rs := s.herdrSocks.roundsOf(sessionID); rs != nil {
-		rs.suppressNextDone(paneID, ttl)
-	}
 }
 
 // startupSuppressEvidence evaluates at notification time whether there is

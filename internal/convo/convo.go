@@ -177,15 +177,45 @@ type Running struct {
 	Note string `json:"note,omitempty"` // the latest it has said of itself, if any
 	// Of a command: the whole of it, and the file its output goes to (as
 	// Claude Code said when it set it going), to be looked at.
-	Cmd    string `json:"cmd,omitempty"`
-	CmdCut bool   `json:"cmd_cut,omitempty"` // true when Cmd was truncated/incomplete (disables synthetic CLI upgrade)
-	Out    string `json:"out,omitempty"`
+	Cmd       string `json:"cmd,omitempty"`
+	CmdCut    bool   `json:"cmd_cut,omitempty"` // true when Cmd was truncated/incomplete (disables synthetic CLI upgrade)
+	Cwd       string `json:"cwd,omitempty"`     // working directory recorded in the conversation log when started
+	Out       string `json:"out,omitempty"`
+	Output    string `json:"output,omitempty"`     // recent output captured from the conversation log (e.g. BashOutput/TaskOutput)
+	OutputCut bool   `json:"output_cut,omitempty"` // true when Output was truncated to its tail
 	// Of a background command recognized as a known agent CLI (agy, claude,
 	// codex): the CLI kind and the parent background task ID it came from.
 	Agent string `json:"agent,omitempty"`
 	Task  string `json:"task,omitempty"`
 
 	until time.Time // (a Monitor's: past this it has run out of time; zero: none)
+}
+
+// EndedCmd is metadata for a background command recorded in the conversation
+// log that has finished (reported via <task-notification>, TaskStop, or
+// task_status). Kept strictly from the already-read conversation log without
+// output body text.
+type EndedCmd struct {
+	ID      string `json:"id"`
+	What    string `json:"what"`
+	Time    string `json:"ts,omitempty"`
+	EndedAt string `json:"ended_at,omitempty"`
+	Status  string `json:"status,omitempty"` // "done", "failed", "stopped"
+	Code    *int   `json:"code,omitempty"`
+	Cmd     string `json:"cmd,omitempty"`
+	CmdCut  bool   `json:"cmd_cut,omitempty"`
+	Cwd     string `json:"cwd,omitempty"`
+	Out     string `json:"out,omitempty"`
+}
+
+// EndedCmds returns recently finished background command metadata parsed from
+// p's conversation log. Only Claude (*Claude) currently provides EndedCmds;
+// other parsers (such as Codex and Antigravity) return nil.
+func EndedCmds(p Parser) []EndedCmd {
+	if ep, ok := p.(interface{ EndedCmds() []EndedCmd }); ok {
+		return ep.EndedCmds()
+	}
+	return nil
 }
 
 type Part struct {
@@ -256,6 +286,7 @@ type Event struct {
 	// (task) what it was ("cmd", "agent", "monitor"), how it ended
 	// ("done", "failed", "stopped", "waiting") and its exit code, if said.
 	Task   string `json:"task,omitempty"`
+	TaskID string `json:"task_id,omitempty"`
 	Status string `json:"status,omitempty"`
 	Code   *int   `json:"code,omitempty"`
 }
@@ -615,6 +646,28 @@ type ModelCost struct {
 }
 
 const maxCostModels = 8
+
+// maxBgOutput is the byte cap for recent background command output captured
+// directly from conversation log entries (e.g. BashOutput / TaskOutput).
+const maxBgOutput = 16 << 10
+
+// tailCut keeps at most max bytes from the end of s, aligned to a UTF-8 rune
+// boundary (and a line boundary when one appears in the first half).
+func tailCut(s string, max int) (string, bool) {
+	if len(s) <= max {
+		return strings.Clone(s), false
+	}
+	from := len(s) - max
+	if from > 0 && s[from-1] != '\n' {
+		if j := strings.IndexByte(s[from:], '\n'); j >= 0 && j < max/2 && from+j+1 < len(s) {
+			from += j + 1
+		}
+	}
+	for from < len(s) && !utf8.RuneStart(s[from]) {
+		from++
+	}
+	return strings.Clone(s[from:]), true
+}
 
 // Task is one item of the agent's task list (TodoWrite, or TaskCreate and
 // TaskUpdate), as it stands.

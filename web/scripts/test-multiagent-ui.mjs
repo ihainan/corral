@@ -190,9 +190,9 @@ function row(partial) {
   const collapsed = splitIdleChildren(kids, false)
   assert.deepEqual(
     collapsed.visible.map((r) => r.key),
-    ['blocked', 'working', 'failed', 'current', 'pinned', 'idle1', 'idle2'],
+    ['blocked', 'working', 'failed', 'current', 'pinned', 'idle3', 'idle4'],
   )
-  assert.deepEqual(collapsed.folded.map((r) => r.key), ['idle3', 'idle4'])
+  assert.deepEqual(collapsed.folded.map((r) => r.key), ['idle1', 'idle2'])
 
   const expanded = splitIdleChildren(kids, true)
   assert.equal(expanded.visible.length, kids.length)
@@ -213,16 +213,16 @@ function row(partial) {
 
   assert.deepEqual(
     listOrder(rows, { group: 'status', sort: 'recent', nestChildren: true }).map((r) => r.key),
-    ['p', 'w1', 'i1', 'i2', 'solo'],
+    ['p', 'w1', 'i3', 'i4', 'solo'],
   )
 
   const navCollapsed = visibleNavEntries(rows, { group: 'status', sort: 'recent', nestChildren: true })
   assert.deepEqual(
     navCollapsed.map((e) => (e.kind === 'row' ? e.key : `${e.kind}:${e.parentKey}:${e.count}`)),
-    ['p', 'w1', 'i1', 'i2', 'idle-fold:p:2', 'solo'],
+    ['p', 'w1', 'i3', 'i4', 'idle-fold:p:2', 'solo'],
   )
   assert.equal(navCollapsed[4].key, idleFoldKey('p'))
-  assert.deepEqual(navCollapsed[4].hiddenKeys, ['i3', 'i4'])
+  assert.deepEqual(navCollapsed[4].hiddenKeys, ['i1', 'i2'])
 
   assert.deepEqual(
     listOrder(rows, { group: 'status', sort: 'recent', nestChildren: true, expandedIdleParents: ['p'] }).map((r) => r.key),

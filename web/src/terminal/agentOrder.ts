@@ -89,7 +89,13 @@ export interface RowTask {
   id: string
   name: string
   cmd?: string // (a command's words, where its name is what the agent said it does)
+  cmd_cut?: boolean // (true when cmd is truncated, e.g. >= 80-rune host scan title)
+  fromHost?: boolean // (true when sourced from host process scan rather than conversation log)
+  cwd?: string
   since?: number
+  endedAt?: number
+  status?: 'done' | 'failed' | 'stopped'
+  code?: number
   out?: string
   live?: boolean
   agent?: string
@@ -128,35 +134,49 @@ export function rowTasks(agents?: BgAgentLike[], cmds?: RowCmds): RowTask[] | un
   const ownedTasks = new Set(agentList.filter((a) => a.agent && a.task).map((a) => a.task!))
   const cmdList = (cmds?.list ?? [])
     .filter((c) => c.task && !ownedTasks.has(c.task))
-    .map((c): RowTask => ({ kind: 'cmd', id: c.task!, name: c.desc || c.title || '', cmd: c.title || undefined, since: c.since, out: c.out }))
+    .map((c): RowTask => ({
+      kind: 'cmd',
+      id: c.task!,
+      name: c.desc || c.title || '',
+      cmd: c.title || undefined,
+      cmd_cut: c.title && Array.from(c.title).length >= 80 ? true : undefined,
+      fromHost: true,
+      since: c.since,
+      out: c.out,
+      live: true,
+    }))
   const l: RowTask[] = [...agentList, ...cmdList]
   return l.length ? l : undefined
 }
 
-// splitRowTasks separates recognized background CLI subagents (hung as child
-// rows with their CLI program icon under the parent) from plain background
-// commands and native Task subagents (shown in the "N in the background" pill).
-export function splitRowTasks(tasks?: RowTask[]): { cliAgents: RowTask[]; bgTasks: RowTask[] } {
+// splitRowTasks partitions background tasks into:
+// - cliAgents: recognized background CLI subagents (hung as child rows with their CLI icon)
+// - bgCmds: plain background commands (hung as child rows with a terminal icon, read-only)
+// - bgTasks: remaining background tasks such as native non-CLI Task subagents
+export function splitRowTasks(tasks?: RowTask[]): { cliAgents: RowTask[]; bgCmds: RowTask[]; bgTasks: RowTask[] } {
   const cliAgents: RowTask[] = []
+  const bgCmds: RowTask[] = []
   const bgTasks: RowTask[] = []
   for (const x of tasks ?? []) {
     if (x.kind === 'agent' && x.agent) cliAgents.push(x)
+    else if (x.kind === 'cmd') bgCmds.push(x)
     else bgTasks.push(x)
   }
-  return { cliAgents, bgTasks }
+  return { cliAgents, bgCmds, bgTasks }
 }
 
 // hasBgCli reports whether a row has recognized background CLI subagents running.
-export const hasBgCli = (r: Pick<ConvoListRow, 'tasks'>): boolean => !!r.tasks?.some((x) => x.kind === 'agent' && !!x.agent)
+export const hasBgCli = (r: Pick<ConvoListRow, 'tasks'>): boolean => !!r.tasks?.some((x) => x.kind === 'agent' && !!x.agent && x.live !== false)
 
 type QueryMatcher = (query: string, ...fields: (string | undefined)[]) => boolean
 
 // rowMatchesQuery matches a sidebar row against a search query, checking both
-// the row's own fields and any recognized background CLI sub-rows hung under it.
+// the row's own fields and any child task rows (CLI subagents and background commands) hung under it.
 export function rowMatchesQuery(r: ConvoListRow, query: string, match: QueryMatcher): boolean {
   if (!query.trim()) return true
   if (match(query, r.title, r.where, r.program, r.projectKey, r.sessionGroup)) return true
-  return splitRowTasks(r.tasks).cliAgents.some((x) => match(query, x.name, x.cmd, x.agent))
+  const { cliAgents, bgCmds } = splitRowTasks(r.tasks)
+  return [...cliAgents, ...bgCmds].some((x) => match(query, x.name, x.cmd, x.agent))
 }
 
 // visibleCliAgents returns the background CLI sub-rows to render under row r:
@@ -168,6 +188,17 @@ export function visibleCliAgents(r: ConvoListRow, query: string, collapsed: bool
   if (!query.trim() || !cliAgents.length) return cliAgents
   if (match(query, r.title, r.where, r.program, r.projectKey, r.sessionGroup)) return cliAgents
   return cliAgents.filter((x) => match(query, x.name, x.cmd, x.agent))
+}
+
+// visibleChildTasks returns all child task rows (CLI subagents followed by plain
+// background commands) to render under row r using the unified subagent child style.
+export function visibleChildTasks(r: ConvoListRow, query: string, collapsed: boolean, match: QueryMatcher): RowTask[] {
+  if (collapsed) return []
+  const { cliAgents, bgCmds } = splitRowTasks(r.tasks)
+  const all = [...cliAgents, ...bgCmds]
+  if (!query.trim() || !all.length) return all
+  if (match(query, r.title, r.where, r.program, r.projectKey, r.sessionGroup)) return all
+  return all.filter((x) => match(query, x.name, x.cmd, x.agent))
 }
 
 export interface AgentGroup {
@@ -294,10 +325,10 @@ export function rowFailedOf(
   return (!r.lost && !r.bg && (st === 'done' || st === 'idle') && r.a.failed) || undefined
 }
 
-// Idle child row folding under an expanded parent: when more than 2 idle,
+// Idle child row folding under an expanded parent: when more than 2 idle/ended,
 // non-current, non-split, non-pinned, non-failed, non-working, non-blocked
-// children exist, keep the first 2 individually and fold the excess into one
-// expandable row.
+// children exist, keep the 2 most recently finished/active ones visible and
+// fold the older ones into one expandable row.
 export const IDLE_CHILDREN_KEEP = 2
 
 export const idleFoldKey = (parentKey: string) => `idle-fold:${parentKey}`
@@ -311,29 +342,186 @@ export function isFoldableIdleChild(r: ConvoListRow): boolean {
   return st === 'idle' || st === 'done'
 }
 
+const rowFoldRecency = (r: ConvoListRow): number =>
+  r.since && r.since > 0 ? r.since : r.createdAt && r.createdAt > 0 ? r.createdAt : 0
+
+const taskFoldRecency = (t: RowTask): number =>
+  t.endedAt && t.endedAt > 0 ? t.endedAt : t.since && t.since > 0 ? t.since : 0
+
+function pickNewestFoldableIndices(foldables: readonly { index: number; recency: number }[], keep: number): Set<number> {
+  const ranked = [...foldables].sort((a, b) => b.recency - a.recency || b.index - a.index)
+  const kept = new Set<number>()
+  for (let i = 0; i < Math.min(keep, ranked.length); i++) kept.add(ranked[i].index)
+  return kept
+}
+
 export function splitIdleChildren(
   kids: readonly ConvoListRow[],
   expanded: boolean,
 ): { visible: ConvoListRow[]; folded: ConvoListRow[]; foldableCount: number } {
-  let foldableCount = 0
-  for (const k of kids) if (isFoldableIdleChild(k)) foldableCount++
+  const foldables: { index: number; recency: number }[] = []
+  for (let i = 0; i < kids.length; i++) {
+    if (isFoldableIdleChild(kids[i])) foldables.push({ index: i, recency: rowFoldRecency(kids[i]) })
+  }
+  const foldableCount = foldables.length
   if (expanded || foldableCount <= IDLE_CHILDREN_KEEP) {
     return { visible: [...kids], folded: [], foldableCount }
   }
+  const keepIdx = pickNewestFoldableIndices(foldables, IDLE_CHILDREN_KEEP)
   const visible: ConvoListRow[] = []
   const folded: ConvoListRow[] = []
-  let keptIdle = 0
-  for (const k of kids) {
-    if (!isFoldableIdleChild(k)) {
-      visible.push(k)
-    } else if (keptIdle < IDLE_CHILDREN_KEEP) {
-      visible.push(k)
-      keptIdle++
-    } else {
-      folded.push(k)
-    }
+  for (let i = 0; i < kids.length; i++) {
+    const k = kids[i]
+    if (!isFoldableIdleChild(k) || keepIdx.has(i)) visible.push(k)
+    else folded.push(k)
   }
   return { visible, folded, foldableCount }
+}
+
+// Unified child entry merging real subagent rows and background child tasks
+// (CLI subagents and background commands) into the same sortChildren ordering:
+// live-blocked rows first, then creation time ascending, then stable key.
+export type ChildRowEntry =
+  | { kind: 'row'; row: ConvoListRow }
+  | { kind: 'task'; task: RowTask }
+
+function childEntrySortKey(e: ChildRowEntry): string {
+  return e.kind === 'row' ? 'r:' + e.row.key : 't:' + e.task.kind + ':' + (e.task.agent ?? '') + ':' + e.task.id
+}
+
+export function mergeAndSortChildren(kids: readonly ConvoListRow[], tasks: readonly RowTask[]): ChildRowEntry[] {
+  const combined: ChildRowEntry[] = [
+    ...kids.map((row): ChildRowEntry => ({ kind: 'row', row })),
+    ...tasks.map((task): ChildRowEntry => ({ kind: 'task', task })),
+  ]
+  return combined.sort((a, b) => {
+    const ab = a.kind === 'row' && isLiveBlocked(a.row) ? 0 : 1
+    const bb = b.kind === 'row' && isLiveBlocked(b.row) ? 0 : 1
+    if (ab !== bb) return ab - bb
+    const ac = a.kind === 'row'
+      ? (a.row.createdAt && a.row.createdAt > 0 ? a.row.createdAt : Number.MAX_SAFE_INTEGER)
+      : (a.task.since && a.task.since > 0 ? a.task.since : Number.MAX_SAFE_INTEGER)
+    const bc = b.kind === 'row'
+      ? (b.row.createdAt && b.row.createdAt > 0 ? b.row.createdAt : Number.MAX_SAFE_INTEGER)
+      : (b.task.since && b.task.since > 0 ? b.task.since : Number.MAX_SAFE_INTEGER)
+    if (ac !== bc) return ac - bc
+    return childEntrySortKey(a).localeCompare(childEntrySortKey(b), undefined, { numeric: true })
+  })
+}
+
+export const isFoldableChildEntry = (e: ChildRowEntry): boolean =>
+  e.kind === 'row' ? isFoldableIdleChild(e.row) : isFoldableIdleTask(e.task)
+
+const childEntryFoldRecency = (e: ChildRowEntry): number =>
+  e.kind === 'row' ? rowFoldRecency(e.row) : taskFoldRecency(e.task)
+
+const isCmdChildEntry = (e: ChildRowEntry): boolean => e.kind === 'task' && e.task.kind === 'cmd'
+
+export function idleFoldLabelKey(cmdCount: number, agentCount: number, expanded: boolean): I18nKey {
+  const total = cmdCount + agentCount
+  if (cmdCount > 0 && agentCount === 0) {
+    if (expanded) return 'convo.lineage.idleFoldCmdsLess'
+    return total === 1 ? 'convo.lineage.idleFoldCmds1' : 'convo.lineage.idleFoldCmds'
+  }
+  if (cmdCount > 0 && agentCount > 0) {
+    if (expanded) return 'convo.lineage.idleFoldMixedLess'
+    return total === 1 ? 'convo.lineage.idleFoldMixed1' : 'convo.lineage.idleFoldMixed'
+  }
+  if (expanded) return 'convo.lineage.idleFoldLess'
+  return total === 1 ? 'convo.lineage.idleFold1' : 'convo.lineage.idleFold'
+}
+
+export function splitIdleChildEntries(
+  entries: readonly ChildRowEntry[],
+  expanded: boolean,
+): {
+  visible: ChildRowEntry[]
+  folded: ChildRowEntry[]
+  foldedCount: number
+  foldedCmdCount: number
+  foldedAgentCount: number
+  collapsibleCmdCount: number
+  collapsibleAgentCount: number
+  foldableCount: number
+  foldableCmdCount: number
+  foldableAgentCount: number
+} {
+  const foldables: { index: number; recency: number }[] = []
+  let foldableCmdCount = 0
+  let foldableAgentCount = 0
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i]
+    if (!isFoldableChildEntry(e)) continue
+    foldables.push({ index: i, recency: childEntryFoldRecency(e) })
+    if (isCmdChildEntry(e)) foldableCmdCount++
+    else foldableAgentCount++
+  }
+  const foldableCount = foldables.length
+  if (foldableCount <= IDLE_CHILDREN_KEEP) {
+    return {
+      visible: [...entries],
+      folded: [],
+      foldedCount: 0,
+      foldedCmdCount: 0,
+      foldedAgentCount: 0,
+      collapsibleCmdCount: 0,
+      collapsibleAgentCount: 0,
+      foldableCount,
+      foldableCmdCount,
+      foldableAgentCount,
+    }
+  }
+  const keepIdx = pickNewestFoldableIndices(foldables, IDLE_CHILDREN_KEEP)
+  const visible: ChildRowEntry[] = []
+  const folded: ChildRowEntry[] = []
+  let collapsibleCmdCount = 0
+  let collapsibleAgentCount = 0
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i]
+    if (!isFoldableChildEntry(e) || keepIdx.has(i)) {
+      visible.push(e)
+    } else {
+      if (isCmdChildEntry(e)) collapsibleCmdCount++
+      else collapsibleAgentCount++
+      if (!expanded) folded.push(e)
+      else visible.push(e)
+    }
+  }
+  return {
+    visible,
+    folded,
+    foldedCount: folded.length,
+    foldedCmdCount: expanded ? 0 : collapsibleCmdCount,
+    foldedAgentCount: expanded ? 0 : collapsibleAgentCount,
+    collapsibleCmdCount,
+    collapsibleAgentCount,
+    foldableCount,
+    foldableCmdCount,
+    foldableAgentCount,
+  }
+}
+
+// Ended background child tasks (live === false) share the exact same
+// IDLE_CHILDREN_KEEP folding threshold as idle herdr subagent children.
+export const isFoldableIdleTask = (x: RowTask): boolean => x.live === false
+
+export function splitIdleChildRows(
+  kids: readonly ConvoListRow[],
+  tasks: readonly RowTask[],
+  expanded: boolean,
+): { visibleTasks: RowTask[]; visibleKids: ConvoListRow[]; foldedCount: number; foldableCount: number } {
+  const entries: ChildRowEntry[] = [
+    ...tasks.map((task): ChildRowEntry => ({ kind: 'task', task })),
+    ...kids.map((row): ChildRowEntry => ({ kind: 'row', row })),
+  ]
+  const res = splitIdleChildEntries(entries, expanded)
+  const visibleTasks: RowTask[] = []
+  const visibleKids: ConvoListRow[] = []
+  for (const e of res.visible) {
+    if (e.kind === 'task') visibleTasks.push(e.task)
+    else visibleKids.push(e.row)
+  }
+  return { visibleTasks, visibleKids, foldedCount: res.foldedCount, foldableCount: res.foldableCount }
 }
 
 // Mobile (< 760px) flat-list parent progress badge ("Subagents done/total").

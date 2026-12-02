@@ -473,10 +473,14 @@ export function CardBody({ data, acts, quota, close }: { data: CardData; acts: C
               key={c.task || i}
               icon={<Terminal size={16} />}
               onClick={c.task ? act(() => acts.onRunning(c.task!)) : undefined}
-              title={c.title}
+              title={c.title || c.desc}
               sub={c.since ? t('convo.bgFor', { for: duration(Math.max(now - c.since, 0)) }) : undefined}
             >
-              <code className="scard-one scard-cmd">{c.title || t('convo.bgCmd')}</code>
+              {c.desc ? (
+                <span className="scard-one">{c.desc}</span>
+              ) : (
+                <code className="scard-one scard-cmd">{c.title || t('convo.bgCmd')}</code>
+              )}
             </Row>
           ))}
           {procMore > 0 && <p className="scard-dim scard-more">{t('convo.bgCmdsMore', { n: procMore })}</p>}
