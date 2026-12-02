@@ -47,7 +47,7 @@ import { answerable, asking, callOut, keptEndedCmds, useConversation, type Convo
 import { composerUnboundCopyKey } from '../terminal/convoLocateState'
 import { ackBg, answeredHerdr, convoTitles, expectSession, paneWaits, waitingTitle, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, paneTitle, readSessionsNow, readsLog, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
 import { normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type RowCmds, type RowTask } from '../terminal/agentOrder'
-import { agentStatusMark, convoLastUserMs, keepTmuxBg, mergeRowTasks, readTmuxBg, reconcileAgentStatus, type AgentStatusMark, type TmuxBgCacheEntry } from '../terminal/sideState'
+import { agentStatusMark, convoLastUserMs, keepTmuxBg, liveRowCmds, mergeRowTasks, readTmuxBg, reconcileAgentStatus, type AgentStatusMark, type TmuxBgCacheEntry } from '../terminal/sideState'
 import { conversationReadable, prefetchConversation } from '../terminal/conversation'
 import { holdTermMode, tmuxKey } from '../terminal/chatSend'
 import { camesAfter, containedInMessage, isCommand, pairSent, sameMessage, squeezed, type Submission } from '../terminal/sentSeen'
@@ -1215,9 +1215,20 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const mark: AgentStatusMark = live
       ? live.mark
       : r
-        ? agentStatusMark({ status: r.status, bg: r.lost ? undefined : r.bg, cmds: cmdsOf(r), tasks: tasksOf(r), failed: failedOf(r, r.status), lost: r.lost })
+        ? (() => {
+            const endedForRow = keptEndedCmds(e!.s.id, e!.pane)
+            const mergedTasks = mergeRowTasks(tasksOf(r), undefined, { blocked: r.status === 'blocked', lost: r.lost, endedCmds: endedForRow })
+            const mergedCmds = liveRowCmds(mergedTasks, { rawCmds: cmdsOf(r), endedCmds: endedForRow, turnOver: r.status === 'done' || r.status === 'idle', blocked: r.status === 'blocked', lost: r.lost })
+            return agentStatusMark({ status: r.status, bg: r.lost ? undefined : r.bg, cmds: mergedCmds, tasks: mergedTasks, failed: failedOf(r, r.status), lost: r.lost })
+          })()
         : e
-          ? agentStatusMark({ status: 'unknown', cmds: tmuxBgOf(e).cmds, tasks: rowTasks(tmuxBgOf(e).agents, tmuxBgOf(e).cmds) })
+          ? (() => {
+              const tbg = tmuxBgOf(e)
+              const endedForRow = keptEndedCmds(e.s.id, e.pane)
+              const mergedTasks = mergeRowTasks(rowTasks(tbg.agents, tbg.cmds), undefined, { endedCmds: endedForRow })
+              const mergedCmds = liveRowCmds(mergedTasks, { rawCmds: tbg.cmds, endedCmds: endedForRow })
+              return agentStatusMark({ status: 'unknown', cmds: mergedCmds, tasks: mergedTasks })
+            })()
           : ''
     return {
       tab: x,
@@ -1331,8 +1342,12 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           failed: failedOf(r, r.status),
           model: r.lost ? undefined : r.a.model,
           glance: r.lost || r.bg ? undefined : () => glanceOf(e.s.id, e.pane, r.status, r.a.since),
-          cmds: cmdsOf(r),
-          tasks: tasksOf(r),
+          ...(() => {
+            const endedForRow = keptEndedCmds(e.s.id, e.pane)
+            const tasks = mergeRowTasks(tasksOf(r), undefined, { blocked: r.status === 'blocked', lost: r.lost, endedCmds: endedForRow })
+            const cmds = liveRowCmds(tasks, { rawCmds: cmdsOf(r), endedCmds: endedForRow, turnOver: r.status === 'done' || r.status === 'idle', blocked: r.status === 'blocked', lost: r.lost })
+            return { cmds, tasks }
+          })(),
           since: r.lost ? r.a.since : r.bg ? r.a.bg_since : r.a.since,
           createdAt: r.a.created_at,
           current: false,
@@ -1347,13 +1362,16 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       }
       const title = keptTitle(titles.current, e) || `${e.s.host_name} · ${sessionWhich(e.s, sessions)}`
       const tmuxBg = tmuxBgOf(e)
+      const endedForRow = keptEndedCmds(e.s.id, e.pane)
+      const tmuxTasks = mergeRowTasks(rowTasks(tmuxBg.agents, tmuxBg.cmds), undefined, { endedCmds: endedForRow })
+      const tmuxCmds = liveRowCmds(tmuxTasks, { rawCmds: tmuxBg.cmds, endedCmds: endedForRow })
       return {
         key: e.key,
         title,
         where: whereOf(e, hosts),
         status: 'unknown',
-        cmds: tmuxBg.cmds,
-        tasks: rowTasks(tmuxBg.agents, tmuxBg.cmds),
+        cmds: tmuxCmds,
+        tasks: tmuxTasks,
         current: false,
         pinned: pinAt(e.key),
         sessionGroup: sessionGroupOf(e, sessions),
@@ -2074,9 +2092,11 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
       const asks = st === 'waiting' ? answerable(convo.waitingFor) : !!st && asking(convo.entries)
       const dialog = st === 'waiting' && !asks
       const status = asks ? 'blocked' : st === 'busy' ? 'working' : st === 'idle' || dialog ? 'idle' : 'unknown'
-      const cmds = st && st !== 'waiting' ? convo.bgCmds : undefined
+      const rawCmds = st && st !== 'waiting' ? convo.bgCmds : undefined
       const bgAgents = st && st !== 'waiting' ? convo.bgAgents : undefined
-      return { title: convoTitle || convo.bind.title, status, dialog, cmds, tasks: mergeRowTasks(rowTasks(bgAgents, cmds), liveConvoRunning, { blocked: status === 'blocked', endedCmds: liveConvoEndedCmds }), program: convo.bind.agent }
+      const tasks = mergeRowTasks(rowTasks(bgAgents, rawCmds), liveConvoRunning, { blocked: status === 'blocked', endedCmds: liveConvoEndedCmds })
+      const cmds = liveRowCmds(tasks, { rawCmds, endedCmds: liveConvoEndedCmds, turnOver: !!st && st !== 'waiting' && status !== 'working', blocked: status === 'blocked' })
+      return { title: convoTitle || convo.bind.title, status, dialog, cmds, tasks, program: convo.bind.agent }
     }
     if (!row || !reconciled) return null
     // (A Codex's: its thread's name, as the gateway has it, before its log's
@@ -2084,7 +2104,8 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     // is no name.)
     const title = ((isCodex(row.a.agent) || isAgy(row.a.agent)) && row.a.thread_title) || (convo.bind?.pane === row.a.pane_id && convoTitle) || paneName(row.a) || dirName(row.a.cwd)
     const tasks = mergeRowTasks(tasksOf(row), liveConvoRunning, { blocked: reconciled.sideStatus === 'blocked', lost: row.lost, endedCmds: liveConvoEndedCmds })
-    return { where: row.ws === '~' ? '' : row.ws, cwd: row.a.cwd, title, status: reconciled.viewStatus, bg: reconciled.bg, dialog: reconciled.dialog, cmds: cmdsOf(row), tasks, other: readsLog(row.a.agent) ? undefined : row.a.agent, program: row.a.agent }
+    const cmds = liveRowCmds(tasks, { rawCmds: cmdsOf(row), endedCmds: liveConvoEndedCmds, turnOver: reconciled.sideStatus === 'done' || reconciled.sideStatus === 'idle', blocked: reconciled.sideStatus === 'blocked', lost: row.lost })
+    return { where: row.ws === '~' ? '' : row.ws, cwd: row.a.cwd, title, status: reconciled.viewStatus, bg: reconciled.bg, dialog: reconciled.dialog, cmds, tasks, other: readsLog(row.a.agent) ? undefined : row.a.agent, program: row.a.agent }
   }, [herdr, row, reconciled, convo.bind, convo.agentStatus, convo.waitingFor, convo.bgCmds, convo.bgAgents, convo.failing, convoTitle, convo.entries, liveConvoRunning, liveConvoEndedCmds])
   // (The tab of the agents' page says which conversation is in front.)
   useEffect(() => {
@@ -2094,14 +2115,18 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
   // (Report the reconciled front-agent status mark back to AgentsChat so the front tab always matches its sidebar row.)
   const liveRowStatus = row ? (reconciled ? reconciled.sideStatus : row.status) : (agent?.status ?? 'unknown')
   const liveRowMark: AgentStatusMark = row
-    ? agentStatusMark({
-        status: liveRowStatus,
-        bg: reconciled ? reconciled.bg : (row.lost ? undefined : row.bg),
-        cmds: cmdsOf(row),
-        tasks: tasksOf(row),
-        failed: failedOf(row, liveRowStatus as AgentStatus),
-        lost: row.lost,
-      })
+    ? (() => {
+        const mergedTasks = agent ? agent.tasks : mergeRowTasks(tasksOf(row), liveConvoRunning, { blocked: liveRowStatus === 'blocked', lost: row.lost, endedCmds: liveConvoEndedCmds })
+        const mergedCmds = agent ? agent.cmds : liveRowCmds(mergedTasks, { rawCmds: cmdsOf(row), endedCmds: liveConvoEndedCmds, turnOver: liveRowStatus === 'done' || liveRowStatus === 'idle', blocked: liveRowStatus === 'blocked', lost: row.lost })
+        return agentStatusMark({
+          status: liveRowStatus,
+          bg: reconciled ? reconciled.bg : (row.lost ? undefined : row.bg),
+          cmds: mergedCmds,
+          tasks: mergedTasks,
+          failed: failedOf(row, liveRowStatus as AgentStatus),
+          lost: row.lost,
+        })
+      })()
     : agentStatusMark({ status: liveRowStatus, cmds: agent?.cmds ?? tmuxBgOf(cur).cmds, tasks: agent?.tasks })
   useEffect(() => {
     if (!onLiveMark) return
@@ -2308,21 +2333,25 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
         const st = current && reconciled ? reconciled.sideStatus : r.status
         const bg = current && reconciled ? reconciled.bg : (r.lost ? undefined : r.bg)
         const since = current && reconciled ? reconciled.since : (r.lost ? r.a.since : r.bg ? r.a.bg_since : r.a.since)
+        const endedForRow = current ? liveConvoEndedCmds : keptEndedCmds(e.s.id, e.pane)
         const tasks = current
-          ? mergeRowTasks(tasksOf(r), liveConvoRunning, { blocked: st === 'blocked', lost: r.lost, endedCmds: liveConvoEndedCmds })
-          : mergeRowTasks(tasksOf(r), undefined, { blocked: st === 'blocked', lost: r.lost, endedCmds: keptEndedCmds(e.s.id, e.pane) })
+          ? mergeRowTasks(tasksOf(r), liveConvoRunning, { blocked: st === 'blocked', lost: r.lost, endedCmds: endedForRow })
+          : mergeRowTasks(tasksOf(r), undefined, { blocked: st === 'blocked', lost: r.lost, endedCmds: endedForRow })
+        const cmds = liveRowCmds(tasks, { rawCmds: cmdsOf(r), endedCmds: endedForRow, turnOver: st === 'done' || st === 'idle', blocked: st === 'blocked', lost: r.lost })
         const parentKey = r.lost || !r.a.parent_pane ? undefined : agentKey(e.s, r.a.parent_pane)
         const sameWsParent = !!parentKey && wsByKey.get(parentKey) === r.wsId
         const waitKind = r.lost || bg || st !== 'blocked' ? undefined : r.a.wait_kind || waitKindOfKept(e.s.id, e.pane, r.a.since)
-        return { key: e.key, ...labelOf(e, said, hosts, !!named, sameWsParent), now: r.lost || bg || st !== 'blocked' ? undefined : glanceOf(e.s.id, e.pane, st, r.a.since) || undefined /* (said only of one waiting on the person) */, program: r.a.agent, status: st, liveStatus: st, lost: r.lost, lastStatus: r.lost && r.last && r.last !== 'unknown' ? r.last : undefined, lostAt: r.lost ? r.lostAt : undefined, bg, failed: failedOf(r, st), model: r.lost ? undefined : r.a.model, glance: r.lost || bg ? undefined : () => glanceOf(e.s.id, e.pane, st, r.a.since), cmds: cmdsOf(r), tasks, since, createdAt: r.a.created_at, current, inSplit: !isSecondary && !!splitKey && e.key === splitKey, pinned: pinAt(e.key), projectKey: normalizeProjectPath(r.a.cwd), sessionGroup: sessionGroupOf(e, all), parentKey, lineageSource: r.lost ? undefined : r.a.lineage_source, waitKind, onPick: (how) => onPick(e, how), menu: () => rowMenu.current(e) }
+        return { key: e.key, ...labelOf(e, said, hosts, !!named, sameWsParent), now: r.lost || bg || st !== 'blocked' ? undefined : glanceOf(e.s.id, e.pane, st, r.a.since) || undefined /* (said only of one waiting on the person) */, program: r.a.agent, status: st, liveStatus: st, lost: r.lost, lastStatus: r.lost && r.last && r.last !== 'unknown' ? r.last : undefined, lostAt: r.lost ? r.lostAt : undefined, bg, failed: failedOf(r, st), model: r.lost ? undefined : r.a.model, glance: r.lost || bg ? undefined : () => glanceOf(e.s.id, e.pane, st, r.a.since), cmds, tasks, since, createdAt: r.a.created_at, current, inSplit: !isSecondary && !!splitKey && e.key === splitKey, pinned: pinAt(e.key), projectKey: normalizeProjectPath(r.a.cwd), sessionGroup: sessionGroupOf(e, all), parentKey, lineageSource: r.lost ? undefined : r.a.lineage_source, waitKind, onPick: (how) => onPick(e, how), menu: () => rowMenu.current(e) }
       }
       const title = (current && agent?.title) || keptTitle(titles, e) || `${e.s.host_name} · ${sessionWhich(e.s, all)}`
       const tmuxStatus = current && agent ? agent.status : 'unknown'
-      const tmuxBg = current ? { cmds: agent?.cmds, agents: convo.bgAgents } : tmuxBgOf(e)
+      const tmuxBg = current ? { cmds: convo.bgCmds, agents: convo.bgAgents } : tmuxBgOf(e)
+      const endedForRow = current ? liveConvoEndedCmds : keptEndedCmds(e.s.id, e.pane)
       const tmuxTasks = current
-        ? mergeRowTasks(rowTasks(tmuxBg.agents, tmuxBg.cmds), liveConvoRunning, { blocked: tmuxStatus === 'blocked', endedCmds: liveConvoEndedCmds })
-        : mergeRowTasks(rowTasks(tmuxBg.agents, tmuxBg.cmds), undefined, { blocked: tmuxStatus === 'blocked', endedCmds: keptEndedCmds(e.s.id, e.pane) })
-      return { key: e.key, title, where: whereOf(e, hosts), program: current ? agent?.program : undefined, status: tmuxStatus, liveStatus: tmuxStatus, cmds: tmuxBg.cmds, tasks: tmuxTasks, since: current && tmuxStatus === 'working' ? convoWorkingSince : undefined, current, inSplit: !isSecondary && !!splitKey && e.key === splitKey, pinned: pinAt(e.key), sessionGroup: sessionGroupOf(e, all), onPick: (how) => onPick(e, how), menu: () => rowMenu.current(e) }
+        ? mergeRowTasks(rowTasks(tmuxBg.agents, tmuxBg.cmds), liveConvoRunning, { blocked: tmuxStatus === 'blocked', endedCmds: endedForRow })
+        : mergeRowTasks(rowTasks(tmuxBg.agents, tmuxBg.cmds), undefined, { blocked: tmuxStatus === 'blocked', endedCmds: endedForRow })
+      const tmuxCmds = liveRowCmds(tmuxTasks, { rawCmds: tmuxBg.cmds, endedCmds: endedForRow, turnOver: tmuxStatus !== 'working' && tmuxStatus !== 'blocked', blocked: tmuxStatus === 'blocked' })
+      return { key: e.key, title, where: whereOf(e, hosts), program: current ? agent?.program : undefined, status: tmuxStatus, liveStatus: tmuxStatus, cmds: tmuxCmds, tasks: tmuxTasks, since: current && tmuxStatus === 'working' ? convoWorkingSince : undefined, current, inSplit: !isSecondary && !!splitKey && e.key === splitKey, pinned: pinAt(e.key), sessionGroup: sessionGroupOf(e, all), onPick: (how) => onPick(e, how), menu: () => rowMenu.current(e) }
     })
     return placedAs ? out.map((r) => (r.current ? { ...r, placeAs: placedAs } : r)) : out
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -5042,11 +5071,17 @@ function PhoneList({ entries, all, titles, query, onQuery, onPick }: { entries: 
         const said = named || dirName(r.a.cwd) || r.a.agent
         const parentKey = r.lost || !r.a.parent_pane ? undefined : agentKey(e.s, r.a.parent_pane)
         const sameWsParent = !!parentKey && wsByKey.get(parentKey) === r.wsId
-        return { key: e.key, ...labelOf(e, said, hosts, !!named, sameWsParent), now: r.lost || r.bg || r.status !== 'blocked' ? undefined : glanceOf(e.s.id, e.pane, r.status, r.a.since) || undefined, program: r.a.agent, status: r.status, liveStatus: r.status, lost: r.lost, lastStatus: r.lost && r.last && r.last !== 'unknown' ? r.last : undefined, lostAt: r.lost ? r.lostAt : undefined, bg: r.lost ? undefined : r.bg, failed: failedOf(r, r.status), model: r.lost ? undefined : r.a.model, glance: r.lost || r.bg ? undefined : () => glanceOf(e.s.id, e.pane, r.status, r.a.since), cmds: cmdsOf(r), tasks: tasksOf(r), since: r.lost ? r.a.since : r.bg ? r.a.bg_since : r.a.since, createdAt: r.a.created_at, current: false, pinned: pinAt(e.key), projectKey: normalizeProjectPath(r.a.cwd), sessionGroup: sessionGroupOf(e, all), parentKey, lineageSource: r.lost ? undefined : r.a.lineage_source, onPick: () => onPick(e) }
+        const endedForRow = keptEndedCmds(e.s.id, e.pane)
+        const tasks = mergeRowTasks(tasksOf(r), undefined, { blocked: r.status === 'blocked', lost: r.lost, endedCmds: endedForRow })
+        const cmds = liveRowCmds(tasks, { rawCmds: cmdsOf(r), endedCmds: endedForRow, turnOver: r.status === 'done' || r.status === 'idle', blocked: r.status === 'blocked', lost: r.lost })
+        return { key: e.key, ...labelOf(e, said, hosts, !!named, sameWsParent), now: r.lost || r.bg || r.status !== 'blocked' ? undefined : glanceOf(e.s.id, e.pane, r.status, r.a.since) || undefined, program: r.a.agent, status: r.status, liveStatus: r.status, lost: r.lost, lastStatus: r.lost && r.last && r.last !== 'unknown' ? r.last : undefined, lostAt: r.lost ? r.lostAt : undefined, bg: r.lost ? undefined : r.bg, failed: failedOf(r, r.status), model: r.lost ? undefined : r.a.model, glance: r.lost || r.bg ? undefined : () => glanceOf(e.s.id, e.pane, r.status, r.a.since), cmds, tasks, since: r.lost ? r.a.since : r.bg ? r.a.bg_since : r.a.since, createdAt: r.a.created_at, current: false, pinned: pinAt(e.key), projectKey: normalizeProjectPath(r.a.cwd), sessionGroup: sessionGroupOf(e, all), parentKey, lineageSource: r.lost ? undefined : r.a.lineage_source, onPick: () => onPick(e) }
       }
       const title = keptTitle(titles, e) || `${e.s.host_name} · ${sessionWhich(e.s, all)}`
       const tmuxBg = tmuxBgOf(e)
-      return { key: e.key, title, where: whereOf(e, hosts), status: 'unknown', cmds: tmuxBg.cmds, tasks: rowTasks(tmuxBg.agents, tmuxBg.cmds), current: false, pinned: pinAt(e.key), sessionGroup: sessionGroupOf(e, all), onPick: () => onPick(e) }
+      const endedForRow = keptEndedCmds(e.s.id, e.pane)
+      const tmuxTasks = mergeRowTasks(rowTasks(tmuxBg.agents, tmuxBg.cmds), undefined, { endedCmds: endedForRow })
+      const tmuxCmds = liveRowCmds(tmuxTasks, { rawCmds: tmuxBg.cmds, endedCmds: endedForRow })
+      return { key: e.key, title, where: whereOf(e, hosts), status: 'unknown', cmds: tmuxCmds, tasks: tmuxTasks, current: false, pinned: pinAt(e.key), sessionGroup: sessionGroupOf(e, all), onPick: () => onPick(e) }
     })
   }, [entries, titles, all, pins, onPick])
   const liveKeys = useMemo(() => new Set(rows.map((r) => r.key)), [rows])

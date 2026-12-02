@@ -24,8 +24,12 @@ const {
   splitIdleChildRows,
   mergeAndSortChildren,
   splitIdleChildEntries,
+  buildAgentGroups,
 } = order
 const {
+  sameBgCmd,
+  isHostCmdSupersededByEnded,
+  liveRowCmds,
   mergeRowTasks,
   buildWorkItems,
   agentStatusMark,
@@ -461,6 +465,52 @@ function makeRow(partial) {
     entries: truncatedEntries,
   })
   assert.deepEqual(keepFullerTail.logOut, { text: fullOutput, cut: true }, 'shorter truncated result_tail must not overwrite fuller tail of same output')
+
+  // Round 5 #1 repro: earlier TaskOutput has complete 5519-char output, newer
+  // TaskOutput has truncated 3909-char result_tail, and ended panel opens fresh
+  // with NO snapshot -> must pick the complete 5519-char output!
+  const complete5519 = 'A'.repeat(5519)
+  const cut3909 = 'B'.repeat(3909)
+  const mixedEntries = [
+    {
+      ts: '2026-12-02T10:01:00.000Z',
+      parts: [{ kind: 'tool', tool: { name: 'TaskOutput', detail: 'b62', truncated: false, result: `<output>${complete5519}</output>` } }],
+    },
+    {
+      ts: '2026-12-02T10:02:00.000Z',
+      parts: [{ kind: 'tool', tool: { name: 'TaskOutput', detail: 'b62', truncated: true, result: '<output>HEAD...', result_tail: `${cut3909}</output>` } }],
+    },
+  ]
+  assert.deepEqual(
+    findBgCmdLogOutput(mixedEntries, 'b62'),
+    { text: complete5519, cut: false },
+    'must pick newest complete (untruncated) TaskOutput instead of stopping at latest truncated result_tail',
+  )
+  const freshEndedPanel = resolveBgCmdPanel({
+    bgCmd: { id: 'b62', kind: 'cmd', what: 'Job', cmd: 'make test' },
+    running: [],
+    entries: mixedEntries,
+  })
+  assert.deepEqual(freshEndedPanel.logOut, { text: complete5519, cut: false })
+
+  // When ALL TaskOutput/BashOutput entries are truncated, pick the longest one.
+  const cut4100 = 'C'.repeat(4100)
+  const cut2200 = 'D'.repeat(2200)
+  const allCutEntries = [
+    {
+      ts: '2026-12-02T10:01:00.000Z',
+      parts: [{ kind: 'tool', tool: { name: 'TaskOutput', detail: 'b63', truncated: true, result_tail: `${cut4100}</output>` } }],
+    },
+    {
+      ts: '2026-12-02T10:02:00.000Z',
+      parts: [{ kind: 'tool', tool: { name: 'TaskOutput', detail: 'b63', truncated: true, result_tail: `${cut2200}</output>` } }],
+    },
+  ]
+  assert.deepEqual(
+    findBgCmdLogOutput(allCutEntries, 'b63'),
+    { text: cut4100, cut: true },
+    'when all recorded outputs are truncated, must pick the longest one',
+  )
 }
 
 // 8. Review #7: Unified mergeAndSortChildren + splitIdleChildEntries merges
@@ -495,11 +545,12 @@ function makeRow(partial) {
 }
 
 // 9. Acceptance A: sidebar prefers description over raw command when merging
-// host scan tasks with live convoRunning (both synthetic monitor-* and exact IDs).
+// host scan tasks with live convoRunning (both synthetic monitor-* within 5s and exact IDs).
 {
+  const startMs = Date.parse('2026-12-02T10:00:00.000Z')
   const hostTasks = rowTasks([], {
     n: 1,
-    list: [{ task: 'monitor-4242', title: 'for i in 1 2 3 4 5 6; do echo $i; sleep 20; done > bgtest.log 2>&1', since: 1700000000000 }],
+    list: [{ task: 'monitor-4242', title: 'for i in 1 2 3 4 5 6; do echo $i; sleep 20; done > bgtest.log 2>&1', since: startMs }],
   })
   const merged = mergeRowTasks(hostTasks, [
     {
@@ -509,7 +560,7 @@ function makeRow(partial) {
       cmd: 'for i in 1 2 3 4 5 6; do echo $i; sleep 20; done > bgtest.log 2>&1',
       cmd_cut: false,
       cwd: '/work/proj',
-      ts: '2026-12-02T10:00:00.000Z',
+      ts: new Date(startMs + 2000).toISOString(),
     },
   ])
   assert.equal(merged?.length, 1)
@@ -517,10 +568,10 @@ function makeRow(partial) {
   assert.equal(merged[0].name, 'Print six steps 20 seconds apart into a log file', 'description must replace raw command fallback')
   assert.equal(merged[0].cmd_cut, false, 'full log command must clear host cmd_cut flag')
 
-  // Also works when host scan had exact task ID but empty desc.
+  // Also works when host scan had exact task ID but empty desc (no start time required for exact ID).
   const exactHostTasks = rowTasks([], {
     n: 1,
-    list: [{ task: 'b901', title: 'make build > out.log 2>&1', since: 1700000000000 }],
+    list: [{ task: 'b901', title: 'make build > out.log 2>&1', since: startMs }],
   })
   const mergedExact = mergeRowTasks(exactHostTasks, [
     { id: 'b901', kind: 'cmd', what: 'Build release binary', cmd: 'make build > out.log 2>&1', cmd_cut: false },
@@ -528,9 +579,28 @@ function makeRow(partial) {
   assert.equal(mergedExact?.[0].name, 'Build release binary')
 }
 
-// 10. Acceptance B + Review #5 (Round 4): buildWorkItems deduplicates ONLY by
-// exact task ID or exact complete untruncated command text (NO prefix matching).
+// 10. Round 5 unified identity rule sameBgCmd(a, b) + Acceptance B + Review #2 & #5:
+// - Identical task ID => same.
+// - Verbatim identical untruncated command (NO whitespace normalization!) AND both start times within 5s => same.
+// - Missing start time on either side, start times > 5s apart, whitespace diff, or truncated => different.
 {
+  const t0 = Date.parse('2026-12-02T10:00:00.000Z')
+  assert.equal(sameBgCmd({ id: 'b1' }, { id: 'b1' }), true)
+  // Same command, same start time (within 5s) -> 1 command
+  assert.equal(sameBgCmd({ id: 'b1', cmd: 'sleep 600', sinceMs: t0 }, { id: 'monitor-1', cmd: 'sleep 600', sinceMs: t0 + 3000 }), true)
+  // Same command, different start times (> 5s) -> 2 commands
+  assert.equal(sameBgCmd({ id: 'b1', cmd: 'sleep 600', sinceMs: t0 }, { id: 'monitor-1', cmd: 'sleep 600', sinceMs: t0 + 10000 }), false)
+  // Missing start time on one side -> 2 commands
+  assert.equal(sameBgCmd({ id: 'b1', cmd: 'sleep 600', sinceMs: t0 }, { id: 'monitor-1', cmd: 'sleep 600' }), false)
+  // Round 5 #2 repro: whitespace inside quotes differs -> NEVER normalized, must be false!
+  assert.equal(
+    sameBgCmd(
+      { id: 'b1', cmd: "printf 'a  b'; sleep 600", sinceMs: t0 },
+      { id: 'monitor-2', cmd: "printf 'a b'; sleep 600", sinceMs: t0 },
+    ),
+    false,
+  )
+
   const runningItems = [
     {
       id: 'b900',
@@ -538,64 +608,93 @@ function makeRow(partial) {
       what: 'Print six steps 20 seconds apart into a log file',
       cmd: 'for i in 1 2 3 4 5 6; do echo $i; sleep 20; done > bgtest.log 2>&1',
       out: '/tmp/claude/tasks/b900.output',
-      ts: '2026-12-02T10:00:00.000Z',
+      ts: new Date(t0).toISOString(),
     },
   ]
-  const hostCmds = {
+  // Same command + start time within 5s -> deduplicates to 1
+  const workSameTime = buildWorkItems(runningItems, {
     n: 1,
     list: [
       {
         task: 'monitor-4242',
         title: 'for i in 1 2 3 4 5 6; do echo $i; sleep 20; done > bgtest.log 2>&1',
-        since: 1700000000000,
+        since: t0 + 2000,
       },
     ],
-  }
-  const work = buildWorkItems(runningItems, hostCmds)
-  assert.equal(work.length, 1, 'identical complete untruncated command from runningItems + hostCmds must deduplicate to 1')
-  assert.equal(work[0].id, 'b900')
+  })
+  assert.equal(workSameTime.length, 1, 'same command with start times within 5s must deduplicate to 1')
+  assert.equal(workSameTime[0].id, 'b900')
 
-  // Round 4 #5 exact repro: "sleep 9000" vs "sleep 900" must NOT deduplicate via prefix matching!
+  // Same command + different start times (> 5s apart) -> stays 2
+  const workDiffTime = buildWorkItems(runningItems, {
+    n: 1,
+    list: [
+      {
+        task: 'monitor-4243',
+        title: 'for i in 1 2 3 4 5 6; do echo $i; sleep 20; done > bgtest.log 2>&1',
+        since: t0 + 15000,
+      },
+    ],
+  })
+  assert.equal(workDiffTime.length, 2, 'same command with different start times (>5s) must stay 2 rows')
+
+  // Round 5 #2 repro in buildWorkItems & mergeRowTasks:
+  // "printf 'a  b'; sleep 600" vs "printf 'a b'; sleep 600" with same start time -> 2 distinct items!
+  const wsWork = buildWorkItems(
+    [{ id: 'b-ws1', kind: 'cmd', what: 'Print double space', cmd: "printf 'a  b'; sleep 600", ts: new Date(t0).toISOString() }],
+    { n: 1, list: [{ task: 'monitor-50', title: "printf 'a b'; sleep 600", since: t0 }] },
+  )
+  assert.equal(wsWork.length, 2, 'commands differing only by whitespace inside quotes must NOT merge')
+
+  const wsHost = rowTasks([], { n: 1, list: [{ task: 'monitor-50', title: "printf 'a b'; sleep 600", since: t0 }] })
+  const wsMergedEnded = mergeRowTasks(wsHost, [], {
+    endedCmds: [
+      {
+        id: 'b-ws1',
+        what: 'Print double space',
+        cmd: "printf 'a  b'; sleep 600",
+        cmd_cut: false,
+        ts: new Date(t0).toISOString(),
+        ended_at: new Date(t0 + 10000).toISOString(),
+        status: 'done',
+      },
+    ],
+  })
+  assert.deepEqual(
+    wsMergedEnded?.map((x) => [x.id, x.live]),
+    [['monitor-50', true], ['b-ws1', false]],
+    'ended record with different quoted whitespace must NOT suppress the other live command',
+  )
+
+  // Prefix-similar commands ("sleep 9000" vs "sleep 900") at same time -> must NOT deduplicate!
   const noPrefix = buildWorkItems(
-    [{ id: 'b9000', kind: 'cmd', what: 'Long wait', cmd: 'sleep 9000' }],
+    [{ id: 'b9000', kind: 'cmd', what: 'Long wait', cmd: 'sleep 9000', ts: new Date(t0).toISOString() }],
     {
       n: 2,
       list: [
-        { task: 'b9000', title: 'sleep 9000' },
-        { task: 'monitor-1234', title: 'sleep 900' },
+        { task: 'b9000', title: 'sleep 9000', since: t0 },
+        { task: 'monitor-1234', title: 'sleep 900', since: t0 },
       ],
     },
   )
-  assert.deepEqual(
-    noPrefix.map((x) => x.id),
-    ['b9000', 'monitor-1234'],
-    'prefix-similar commands (sleep 9000 vs sleep 900) must NOT be deduplicated',
-  )
+  assert.deepEqual(noPrefix.map((x) => x.id), ['b9000', 'monitor-1234'])
 
   // Truncated commands (>= 80 runes host title or cmd_cut=true) must NOT deduplicate by text.
   const long80 = 'python3 ' + 'a'.repeat(72)
   const noTruncDedup = buildWorkItems(
-    [{ id: 'b-long', kind: 'cmd', what: 'Long', cmd: long80, cmd_cut: true }],
-    { n: 1, list: [{ task: 'monitor-88', title: long80 }] },
+    [{ id: 'b-long', kind: 'cmd', what: 'Long', cmd: long80, cmd_cut: true, ts: new Date(t0).toISOString() }],
+    { n: 1, list: [{ task: 'monitor-88', title: long80, since: t0 }] },
   )
   assert.equal(noTruncDedup.length, 2, 'truncated commands must not deduplicate by text')
-
-  // Two distinct real commands with distinct IDs are both kept.
-  const workTwo = buildWorkItems(runningItems, {
-    n: 2,
-    list: [
-      { task: 'b900', title: 'first', out: '/tmp/claude/tasks/b900.output' },
-      { task: 'b901', title: 'second', out: '/tmp/claude/tasks/b901.output' },
-    ],
-  })
-  assert.equal(workTwo.length, 2)
 }
 
-// 11. Acceptance C + Review #6 (Round 4): Ended background commands stay as
-// live=false sidebar child rows, take priority over stale host-scan live items
-// (both exact ID and synthetic ID with exact untruncated command), do not mark
-// parent as working/bg, and open in read-only BgPanel with exit code & duration.
+// 11. Acceptance C + Round 5 Review #3 & #4:
+// - Ended record wins over stale host item matching via sameBgCmd (exact ID or verbatim cmd + within 5s).
+// - Host item started AFTER ended_at is a new run and MUST stay live (both sidebar & work stepper).
+// - Parent row status (liveRowCmds -> agentStatusMark & buildAgentGroups) uses the exact same merged list!
 {
+  const tStart = Date.parse('2026-12-02T10:00:00.000Z')
+  const tEnd = Date.parse('2026-12-02T10:15:30.000Z')
   const endedCmds = [
     {
       id: 'b42',
@@ -603,8 +702,8 @@ function makeRow(partial) {
       cmd: 'bash scan.sh >> scan.log 2>&1',
       cmd_cut: false,
       cwd: '/home/alice/repo',
-      ts: '2026-12-02T10:00:00.000Z',
-      ended_at: '2026-12-02T10:15:30.000Z',
+      ts: new Date(tStart).toISOString(),
+      ended_at: new Date(tEnd).toISOString(),
       status: 'failed',
       code: 2,
       out: '/tmp/claude/tasks/b42.output',
@@ -613,44 +712,72 @@ function makeRow(partial) {
   const tasks = mergeRowTasks(undefined, [], { endedCmds })
   assert.equal(tasks?.length, 1)
   assert.equal(tasks[0].live, false)
-  assert.equal(tasks[0].name, 'Run scan')
-  assert.equal(tasks[0].status, 'failed')
-  assert.equal(tasks[0].code, 2)
   assert.equal(agentStatusMark({ status: 'idle', tasks }), '', 'ended bg cmd must not mark idle parent as bg/working')
 
-  // Round 4 #6a: stale host scan still carries live=true for exact task ID b42 -> ended record wins!
-  const staleExactHost = rowTasks([], {
+  // Stale host scan still carries live=true for exact task ID b42 -> ended wins AND parent cmds/mark clear!
+  const staleRawCmds = {
     n: 1,
-    list: [{ task: 'b42', title: 'bash scan.sh >> scan.log 2>&1', desc: 'Run scan', since: 1700000000000 }],
-  })
+    list: [{ task: 'b42', title: 'bash scan.sh >> scan.log 2>&1', desc: 'Run scan', since: tStart }],
+  }
+  const staleExactHost = rowTasks([], staleRawCmds)
   const mergedExactStale = mergeRowTasks(staleExactHost, [], { endedCmds })
   assert.deepEqual(
     mergedExactStale?.map((x) => [x.id, x.live, x.status, x.code]),
     [['b42', false, 'failed', 2]],
     'confirmed endedCmd must override stale host-scan live item with same task ID',
   )
+  // Round 5 #4 repro: parent row status derived from merged list (liveRowCmds) must NOT stay 'bg' or Working!
+  const effectiveCmdsAfterEnd = liveRowCmds(mergedExactStale, { rawCmds: staleRawCmds, endedCmds, turnOver: true })
+  assert.equal(effectiveCmdsAfterEnd, undefined, 'liveRowCmds must clear stale host cmds once all commands ended')
+  assert.equal(
+    agentStatusMark({ status: 'idle', cmds: effectiveCmdsAfterEnd, tasks: mergedExactStale }),
+    '',
+    'parent agentStatusMark must not show bg once its command ended',
+  )
+  const groupsAfterEnd = buildAgentGroups(
+    [makeRow({ key: 'p-end', title: 'Parent', status: 'idle', since: tEnd, cmds: effectiveCmdsAfterEnd, tasks: mergedExactStale })],
+    { group: 'status', sort: 'recent' },
+  )
+  assert.ok(!groupsAfterEnd.some((g) => g.kind === 'working'), 'parent row must leave Working group when its only command ended')
 
-  // Round 4 #6b: stale host scan uses synthetic ID monitor-77 with exact untruncated command -> drop stale host item!
+  // Stale synthetic host item with SAME verbatim command & start time within 5s (<= ended_at) -> superseded!
   const staleSynthHost = rowTasks([], {
     n: 1,
-    list: [{ task: 'monitor-77', title: 'bash scan.sh >> scan.log 2>&1', since: 1700000000000 }],
+    list: [{ task: 'monitor-77', title: 'bash scan.sh >> scan.log 2>&1', since: tStart + 1000 }],
   })
   const mergedSynthStale = mergeRowTasks(staleSynthHost, [], { endedCmds })
   assert.deepEqual(
     mergedSynthStale?.map((x) => [x.id, x.live, x.status]),
     [['b42', false, 'failed']],
-    'stale synthetic host item matching endedCmd exact complete command must be dropped (no duplicates)',
+    'stale synthetic host item matching sameBgCmd must be superseded by endedCmd',
   )
 
-  // Stale synthetic host item with a DIFFERENT/prefix command must NOT be dropped.
-  const otherSynthHost = rowTasks([], {
+  // Round 5 #3 repro: NEW run of the SAME command started AFTER ended_at -> MUST stay live in sidebar, work, and parent!
+  const newRunHostCmds = {
     n: 1,
-    list: [{ task: 'monitor-78', title: 'bash scan.sh', since: 1700000000000 }],
-  })
-  const mergedOther = mergeRowTasks(otherSynthHost, [], { endedCmds })
+    list: [{ task: 'monitor-99', title: 'bash scan.sh >> scan.log 2>&1', since: tEnd + 5000 }],
+  }
+  const mergedNewRun = mergeRowTasks(rowTasks([], newRunHostCmds), [], { endedCmds })
   assert.deepEqual(
-    mergedOther?.map((x) => [x.id, x.live]),
-    [['monitor-78', true], ['b42', false]],
+    mergedNewRun?.map((x) => [x.id, x.live]),
+    [['monitor-99', true], ['b42', false]],
+    'new run started after ended_at must be preserved as live alongside old ended row',
+  )
+  const workNewRun = buildWorkItems([], newRunHostCmds, { endedCmds })
+  assert.deepEqual(workNewRun.map((x) => x.id), ['monitor-99'], 'new run started after ended_at must stay in work navigation')
+  const cmdsNewRun = liveRowCmds(mergedNewRun, { rawCmds: newRunHostCmds, endedCmds, turnOver: true })
+  assert.equal(cmdsNewRun?.n, 1)
+  assert.equal(agentStatusMark({ status: 'idle', cmds: cmdsNewRun, tasks: mergedNewRun }), 'bg')
+
+  // Edge case: short run (started t0, ended t0+2s), brand-new run of same command starts at t0+3s
+  // (within 5s of old start, but strictly AFTER ended_at) -> MUST NOT be superseded!
+  assert.equal(
+    isHostCmdSupersededByEnded(
+      { id: 'monitor-101', cmd: 'make test', sinceMs: tStart + 3000 },
+      { id: 'b-fast', cmd: 'make test', sinceMs: tStart, endedAtMs: tStart + 2000 },
+    ),
+    false,
+    'host run starting strictly after ended_at is always a new run even if within 5s of old start',
   )
 
   // Still resolves exit code & duration from endedCmds even if entries were trimmed
@@ -661,11 +788,11 @@ function makeRow(partial) {
       kind: 'cmd',
       what: 'Run scan',
       cmd: 'bash scan.sh >> scan.log 2>&1',
-      ts: '2026-12-02T10:00:00.000Z',
+      ts: new Date(tStart).toISOString(),
     },
     running: [],
     endedCmds,
-    hostCmds: { n: 1, list: [{ task: 'b42', title: 'bash scan.sh >> scan.log 2>&1' }] },
+    hostCmds: staleRawCmds,
     entries: [],
     sessionCwd: '/home/alice/repo',
   })
@@ -674,15 +801,33 @@ function makeRow(partial) {
   assert.deepEqual(res.exitInfo, {
     status: 'failed',
     code: 2,
-    endedAt: '2026-12-02T10:15:30.000Z',
+    endedAt: new Date(tEnd).toISOString(),
     durationMs: 15 * 60 * 1000 + 30 * 1000,
   })
   assert.deepEqual(res.redirectFiles.map((f) => f.path), ['/home/alice/repo/scan.log'])
 
+  // Opening the new run (monitor-99, started after ended_at) must NOT be falsely marked gone by old b42!
+  const newRunPanel = resolveBgCmdPanel({
+    bgCmd: {
+      id: 'monitor-99',
+      kind: 'cmd',
+      what: 'bash scan.sh >> scan.log 2>&1',
+      cmd: 'bash scan.sh >> scan.log 2>&1',
+      fromHost: true,
+      ts: new Date(tEnd + 5000).toISOString(),
+    },
+    running: [],
+    endedCmds,
+    hostCmds: newRunHostCmds,
+    entries: [],
+    sessionCwd: '/home/alice/repo',
+  })
+  assert.equal(newRunPanel.gone, false, 'new run started after ended_at must stay live in BgPanel')
+
   // Also works when entries carry the EventTask directly (legacy/existing path).
   const entries = [
     {
-      ts: '2026-12-02T10:15:30.000Z',
+      ts: new Date(tEnd).toISOString(),
       parts: [
         {
           kind: 'event',
@@ -691,11 +836,11 @@ function makeRow(partial) {
       ],
     },
   ]
-  const exit = findBgCmdExitInfo(entries, 'b42', 'Run scan', 'bash scan.sh', '2026-12-02T10:00:00.000Z')
+  const exit = findBgCmdExitInfo(entries, 'b42', 'Run scan', 'bash scan.sh', new Date(tStart).toISOString())
   assert.deepEqual(exit, {
     status: 'failed',
     code: 2,
-    endedAt: '2026-12-02T10:15:30.000Z',
+    endedAt: new Date(tEnd).toISOString(),
     durationMs: 15 * 60 * 1000 + 30 * 1000,
   })
 }

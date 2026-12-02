@@ -165,22 +165,77 @@ const isSyntheticHostCmd = (id: string) => /^(?:monitor|codex|agy)-\d+$/.test(id
 const HOST_CMD_TITLE_MAX = 80
 export const isHostTitleCut = (title?: string): boolean => !!title && Array.from(title).length >= HOST_CMD_TITLE_MAX
 
-// Strict exact command text match: both sides must be non-empty, untruncated,
-// and identical after whitespace normalization (no prefix matching).
-function exactFullCmd(
-  a: string | undefined,
-  aCut: boolean | undefined,
-  b: string | undefined,
-  bCut: boolean | undefined,
-): boolean {
-  if (aCut || bCut) return false
-  const x = normCmd(a)
-  const y = normCmd(b)
-  return !!x && !!y && x === y
+// Maximum start-time difference (ms) for two background command records with
+// different IDs and verbatim-identical untruncated commands to be treated as
+// the same execution.
+export const BG_CMD_SAME_START_MS = 5000
+
+export interface BgCmdIdentity {
+  id?: string
+  cmd?: string
+  cmdCut?: boolean
+  sinceMs?: number
+}
+
+export function parseBgStartMs(ts?: string | number): number | undefined {
+  if (typeof ts === 'number') return Number.isFinite(ts) && ts > 0 ? ts : undefined
+  if (!ts) return undefined
+  const ms = Date.parse(ts)
+  return Number.isFinite(ms) && ms > 0 ? ms : undefined
 }
 
 function isTaskCmdCut(x: { id: string; cmd?: string; cmd_cut?: boolean; fromHost?: boolean }): boolean {
   return !!x.cmd_cut || ((!!x.fromHost || isSyntheticHostCmd(x.id)) && isHostTitleCut(x.cmd))
+}
+
+function taskCmdIdentity(x: RowTask): BgCmdIdentity {
+  return { id: x.id, cmd: x.cmd, cmdCut: isTaskCmdCut(x), sinceMs: parseBgStartMs(x.since) }
+}
+
+function runningCmdIdentity(r: RunningTaskLike): BgCmdIdentity {
+  return { id: r.id, cmd: r.cmd, cmdCut: isTaskCmdCut(r), sinceMs: parseBgStartMs(r.ts) }
+}
+
+function hostCmdIdentity(c: RowCmds['list'][number]): BgCmdIdentity {
+  return { id: c.task, cmd: c.title, cmdCut: isHostTitleCut(c.title), sinceMs: parseBgStartMs(c.since) }
+}
+
+function endedCmdIdentity(ec: EndedCmdLike): BgCmdIdentity & { endedAtMs?: number } {
+  return {
+    id: ec.id,
+    cmd: ec.cmd,
+    cmdCut: !!ec.cmd_cut,
+    sinceMs: parseBgStartMs(ec.ts),
+    endedAtMs: parseBgStartMs(ec.ended_at),
+  }
+}
+
+// Single identity entry point for background commands. Two records refer to
+// the same command execution if and only if:
+// - their non-empty task IDs are strictly identical; OR
+// - both have non-empty, untruncated, verbatim-identical full command strings
+//   (no whitespace normalization, no prefix matching) AND both have start times
+//   within BG_CMD_SAME_START_MS (5s). Missing start time on either side => false.
+export function sameBgCmd(a: BgCmdIdentity, b: BgCmdIdentity): boolean {
+  if (a.id && b.id && a.id === b.id) return true
+  if (a.cmdCut || b.cmdCut) return false
+  if (!a.cmd || !b.cmd || a.cmd !== b.cmd) return false
+  if (a.sinceMs === undefined || b.sinceMs === undefined) return false
+  return Math.abs(a.sinceMs - b.sinceMs) <= BG_CMD_SAME_START_MS
+}
+
+// Reports whether a host-scanned live command record is superseded by a
+// confirmed ended command from the conversation log. A host command whose start
+// time is strictly later than the ended record's end time is guaranteed to be a
+// new execution and is never superseded.
+export function isHostCmdSupersededByEnded(
+  host: BgCmdIdentity,
+  ended: BgCmdIdentity & { endedAtMs?: number },
+): boolean {
+  if (host.sinceMs !== undefined && ended.endedAtMs !== undefined && host.sinceMs > ended.endedAtMs) {
+    return false
+  }
+  return sameBgCmd(host, ended)
 }
 
 // mergeRowTasks combines herdr's periodic host-scan tasks with the live
@@ -261,9 +316,10 @@ export function mergeRowTasks(
     } else {
       if (promotedTasks.has(r.id)) continue
       liveLogCmdIds.add(r.id)
+      const rIdent = runningCmdIdentity(r)
       const hit =
         cmds.find((x) => x.id === r.id) ??
-        cmds.find((x) => isSyntheticHostCmd(x.id) && exactFullCmd(x.cmd, isTaskCmdCut(x), r.cmd, !!r.cmd_cut))
+        cmds.find((x) => sameBgCmd(taskCmdIdentity(x), rIdent))
       if (hit) {
         if (isSyntheticHostCmd(hit.id)) hit.id = r.id
         const logHasDesc = !!r.what && (!r.cmd || normCmd(r.what) !== normCmd(r.cmd))
@@ -295,18 +351,16 @@ export function mergeRowTasks(
     }
   }
   // When the conversation log has already confirmed a command ended, drop any
-  // stale host-scan live item for the same task ID (or synthetic host ID with
-  // identical untruncated full command) so the ended row wins without duplicates.
+  // stale host-scan live item that matches via sameBgCmd (unless the host item
+  // started strictly after the ended record's end time, i.e., a new run).
   const confirmedEnded = (opts?.endedCmds ?? []).filter((ec) => !!ec.id && !liveLogCmdIds.has(ec.id) && !promotedTasks.has(ec.id))
   if (confirmedEnded.length > 0) {
-    const endedIds = new Set(confirmedEnded.map((ec) => ec.id))
+    const endedIdents = confirmedEnded.map(endedCmdIdentity)
     for (let i = cmds.length - 1; i >= 0; i--) {
       const x = cmds[i]
       if (liveLogCmdIds.has(x.id)) continue
-      if (
-        endedIds.has(x.id) ||
-        (isSyntheticHostCmd(x.id) && confirmedEnded.some((ec) => exactFullCmd(x.cmd, isTaskCmdCut(x), ec.cmd, !!ec.cmd_cut)))
-      ) {
+      const xIdent = taskCmdIdentity(x)
+      if (endedIdents.some((ec) => isHostCmdSupersededByEnded(xIdent, ec))) {
         cmds.splice(i, 1)
       }
     }
@@ -343,11 +397,65 @@ export function mergeRowTasks(
   return out.length ? out : undefined
 }
 
+// liveRowCmds derives the parent row's active RowCmds from the exact same
+// merged/deduplicated task list used to render child rows, so parent bg/working
+// state, tab marks, and conversation headers stay strictly consistent when an
+// ended command supersedes a stale host-scan snapshot.
+export function liveRowCmds(
+  mergedTasks: readonly RowTask[] | undefined,
+  opts?: {
+    rawCmds?: RowCmds
+    endedCmds?: readonly EndedCmdLike[]
+    turnOver?: boolean
+    blocked?: boolean
+    lost?: boolean
+  },
+): RowCmds | undefined {
+  if (opts?.lost || opts?.blocked || opts?.turnOver === false) return undefined
+  const liveCmds = (mergedTasks ?? []).filter((x) => x.kind === 'cmd' && x.live !== false)
+  const raw = opts?.rawCmds
+  const liveIds = new Set(liveCmds.map((x) => x.id))
+  const promotedIds = new Set(
+    (mergedTasks ?? []).filter((x) => x.kind === 'agent' && !!x.agent && !!x.task).map((x) => x.task!),
+  )
+  const endedIds = new Set((opts?.endedCmds ?? []).map((e) => e.id).filter(Boolean))
+  const rawListIds = new Set((raw?.list ?? []).map((c) => c.task).filter(Boolean))
+
+  const overflowTasks: string[] = []
+  let overflowCount = 0
+  if (raw?.tasks?.length) {
+    const seenOverflow = new Set<string>()
+    for (const id of raw.tasks) {
+      if (!id || rawListIds.has(id) || liveIds.has(id) || promotedIds.has(id) || endedIds.has(id) || seenOverflow.has(id)) {
+        continue
+      }
+      seenOverflow.add(id)
+      overflowTasks.push(id)
+    }
+    overflowCount = overflowTasks.length
+  } else if (raw && raw.n > raw.list.length) {
+    overflowCount = raw.n - raw.list.length
+  }
+
+  const total = liveCmds.length + overflowCount
+  if (total === 0) return undefined
+  return {
+    n: total,
+    list: liveCmds.map((x) => ({
+      task: x.id,
+      title: x.cmd || x.name || undefined,
+      desc: x.cmd && x.name && x.name !== x.cmd ? x.name : undefined,
+      since: x.since,
+      out: x.out,
+    })),
+    ...(overflowTasks.length ? { tasks: [...liveCmds.map((x) => x.id), ...overflowTasks] } : {}),
+  }
+}
+
 // buildWorkItems builds the deduplicated list of currently running background
-// items (subagents + commands) for the panel prev/next stepper.
-// Deduplication matches ONLY by exact task ID or exact complete untruncated
-// command text (never prefix matching), and drops stale host-scanned commands
-// already confirmed ended by the conversation log.
+// items (subagents + commands) for the panel prev/next stepper using sameBgCmd
+// as the sole identity rule, and skips stale host-scanned commands superseded
+// by confirmed endedCmds (while preserving newer runs started after ended_at).
 export function buildWorkItems(
   runningItems: readonly RunningTaskLike[],
   hostCmds: RowCmds | undefined,
@@ -358,21 +466,19 @@ export function buildWorkItems(
   const base = runningItems.filter((r) => (r.kind === 'agent' && isSubId(r.id) && (subsOk || !!r.agent)) || r.kind === 'cmd')
   const seen = new Set(base.map((r) => r.id))
   const baseCmds = base.filter((r) => r.kind === 'cmd')
+  const baseCmdIdents = baseCmds.map(runningCmdIdentity)
   const matchedBase = new Set<number>()
-  const ended = (opts?.endedCmds ?? []).filter((ec) => !!ec.id && !seen.has(ec.id))
-  const endedIds = new Set(ended.map((ec) => ec.id))
+  const endedIdents = (opts?.endedCmds ?? []).filter((ec) => !!ec.id && !seen.has(ec.id)).map(endedCmdIdentity)
   for (const c of hostCmds?.list ?? []) {
     if (!c.task || seen.has(c.task)) continue
-    const cCut = isHostTitleCut(c.title)
-    if (endedIds.has(c.task) || (isSyntheticHostCmd(c.task) && ended.some((ec) => exactFullCmd(c.title, cCut, ec.cmd, !!ec.cmd_cut)))) {
+    const cIdent = hostCmdIdentity(c)
+    if (endedIdents.some((ec) => isHostCmdSupersededByEnded(cIdent, ec))) {
       continue
     }
     let dup = false
     for (let i = 0; i < baseCmds.length; i++) {
       if (matchedBase.has(i)) continue
-      const b = baseCmds[i]
-      const bCut = isTaskCmdCut(b)
-      if (exactFullCmd(c.title, cCut, b.cmd, bCut)) {
+      if (sameBgCmd(cIdent, baseCmdIdents[i])) {
         matchedBase.add(i)
         dup = true
         break
@@ -385,7 +491,7 @@ export function buildWorkItems(
       kind: 'cmd',
       what: c.desc || c.title || '',
       cmd: c.title || undefined,
-      cmd_cut: cCut || undefined,
+      cmd_cut: cIdent.cmdCut || undefined,
       fromHost: true,
       out: c.out,
       ts: c.since ? new Date(c.since).toISOString() : undefined,
@@ -970,14 +1076,16 @@ function preferNewerComplete(newer: BgOut | null, older: BgOut | null): BgOut | 
   return newer
 }
 
-// findBgCmdLogOutput searches already-loaded conversation entries (newest first)
-// for the most recent BashOutput/TaskOutput result belonging to taskId.
+// findBgCmdLogOutput searches ALL already-loaded BashOutput/TaskOutput results
+// for taskId and picks the newest complete (untruncated) output; if every
+// recorded result is truncated, returns the longest one (ties prefer newer).
 export function findBgCmdLogOutput(
   entries: readonly LogEntryLike[] | undefined,
   taskId: string | undefined,
 ): { text: string; cut: boolean } | null {
   const id = (taskId ?? '').trim()
   if (!id || !entries?.length) return null
+  let bestCut: { text: string; cut: boolean } | null = null
   for (let i = entries.length - 1; i >= 0; i--) {
     const e = entries[i]
     if (e.gone) continue
@@ -991,10 +1099,13 @@ export function findBgCmdLogOutput(
       const cleaned = stripBgOutputTags(raw)
       if (!cleaned) continue
       const trimmed = trimTail(cleaned, BG_LOG_OUTPUT_MAX)
-      return { text: trimmed.text, cut: !!t.truncated || !!t.result_tail || trimmed.cut }
+      const cut = !!t.truncated || !!t.result_tail || trimmed.cut
+      const cand = { text: trimmed.text, cut }
+      if (!cut) return cand
+      if (!bestCut || cand.text.length > bestCut.text.length) bestCut = cand
     }
   }
-  return null
+  return bestCut
 }
 
 // findBgCmdExitInfo looks up the ended background command's exit status, exit
@@ -1066,18 +1177,14 @@ export function resolveBgCmdPanel(opts: {
   redirectFiles: RedirectFile[]
 } {
   const { bgCmd, running, endedCmds, hostCmds, agentTasks, entries, sessionCwd } = opts
-  const bgCmdCut = isTaskCmdCut(bgCmd)
+  const bgIdent = runningCmdIdentity(bgCmd)
   const liveRun =
     running?.find((x) => x.kind === 'cmd' && x.id === bgCmd.id) ??
-    (isSyntheticHostCmd(bgCmd.id)
-      ? running?.find((x) => x.kind === 'cmd' && exactFullCmd(x.cmd, !!x.cmd_cut, bgCmd.cmd, bgCmdCut))
-      : undefined)
+    running?.find((x) => x.kind === 'cmd' && sameBgCmd(runningCmdIdentity(x), bgIdent))
   const endedHit =
     !liveRun
       ? endedCmds?.find((x) => x.id === bgCmd.id) ??
-        (isSyntheticHostCmd(bgCmd.id)
-          ? endedCmds?.find((x) => exactFullCmd(x.cmd, !!x.cmd_cut, bgCmd.cmd, bgCmdCut))
-          : undefined)
+        endedCmds?.find((x) => isHostCmdSupersededByEnded(bgIdent, endedCmdIdentity(x)))
       : undefined
   const hostHit = hostCmds?.list.find((c) => c.task === (liveRun?.id ?? bgCmd.id)) ?? hostCmds?.list.find((c) => c.task === bgCmd.id)
   const taskHit = agentTasks?.find((x) => x.kind === 'cmd' && (x.id === (liveRun?.id ?? endedHit?.id ?? bgCmd.id) || x.id === bgCmd.id))

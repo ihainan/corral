@@ -68,7 +68,7 @@ function makeRow(partial) {
     { id: 'sub1', what: 'Survey cluster', kind: 'agent', ts: '2026-11-26T12:30:00.000Z' },
     { id: 'sub2', what: 'Check logs', kind: 'agent', ts: '2026-11-26T12:31:00.000Z' },
     { id: 'b1', what: 'Run tests', kind: 'cmd', cmd: 'go test ./...', out: '/tmp/b1.output' },
-    { id: 'mon_abc', what: 'Watch job 99', kind: 'cmd', cmd: 'while kill -0 99; do sleep 20; done' },
+    { id: 'mon_abc', what: 'Watch job 99', kind: 'cmd', cmd: 'while kill -0 99; do sleep 20; done', ts: new Date(1700000301000).toISOString() },
   ]
   const merged = mergeRowTasks(herdrTasks, convoRunning)
   assert.ok(merged)
