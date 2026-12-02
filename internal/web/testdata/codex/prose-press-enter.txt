@@ -1,0 +1,11 @@
+  >_ OpenAI Codex (v0.172.0)
+
+• Run the installer script to set up the toolchain:
+  1. Download the package archive.
+  2. Press enter to confirm the installation path.
+  3. Verify the binary is on your PATH.
+
+› Ask Codex to do anything
+
+  gpt-6.1-sol high · 98% left · ~/proj
+  ← for agents · ? for shortcuts

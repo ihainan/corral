@@ -341,6 +341,8 @@ export function ConversationView({
   reviewing,
   onHostHistory,
   starting,
+  sendError,
+  onClearSendError,
 }: {
   convo: Convo
   agent: ConvoAgent | null
@@ -369,6 +371,8 @@ export function ConversationView({
   dockSink?: { set: (s: DockSink | null) => void; insert: (path: string) => void } // (the page's file acts given to the dock's Files tab, while there is one; a path put in the composer from it)
   onCopied: () => void
   composer?: ReactNode // (the terminal's composer, while it is open)
+  sendError?: string // persistent send refusal shown above the composer until dismissed or retried
+  onClearSendError?: () => void
   onSendNow?: () => void // (messages wait to be taken in: Claude Code's "send now")
   sendNow?: string // what became of the last "send now", to say
   sendNowKey?: string // active keyboard shortcut for "send now" (omitted on touch devices)
@@ -2669,6 +2673,19 @@ export function ConversationView({
             openSub={openSub}
             subsOk={subsOk}
           />
+        )}
+        {sendError && (
+          <div className="convo-model-err-banner convo-send-err-banner" role="alert">
+            <span>
+              <TriangleAlert size={14} aria-hidden="true" />
+              {sendError}
+            </span>
+            {onClearSendError && (
+              <button type="button" className="link-btn" onClick={onClearSendError}>
+                {t('common.close')}
+              </button>
+            )}
+          </div>
         )}
         {model?.switchError && (
           <div className="convo-model-err-banner" role="alert">

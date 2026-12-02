@@ -186,12 +186,14 @@ assert.match(agentsChatTsx, /setArriving\(\(a\) => \(a && a\.key === key \? null
 // - Stuck OpenCode picker reports explicit error instead of claiming exit.
 assert.match(agentsChatTsx, /if \(e\.code === 'opencode_picker_open'\) return t\('convo\.err\.opencodePickerOpen'\)/)
 assert.match(i18nTs, /'convo\.err\.opencodePickerOpen':/)
-// - NewAgentDialog keeps dialog open on failure, displays prominent Chinese error alert, and resets key on retryable failure.
+// - NewAgentDialog keeps dialog open on failure, displays prominent Chinese error alert,
+//   and preserves idempotency key on network/timeout/unknown/in_progress while resetting on clean retries.
 assert.match(newAgentTsx, /busy=\{busy\} className="new-agent-dialog"/)
 assert.match(newAgentTsx, /className="err new-agent-err" role="alert"/)
 assert.match(newAgentTsx, /newAgent\.shellNotReady/)
 assert.match(newAgentTsx, /newAgent\.herdrNoAnswer/)
-assert.match(newAgentTsx, /keyFor\.sig = ''/)
+assert.match(newAgentTsx, /err\.code === 'network'\s*\|\|\s*err\.code === 'aborted'\s*\|\|\s*err\.code === 'unknown'\s*\|\|\s*err\.code === 'in_progress'/)
+assert.match(newAgentTsx, /if \(!keepKey\) \{\s*keyFor\.sig = ''/)
 assert.match(i18nTs, /'newAgent\.shellNotReady':/)
 assert.match(i18nTs, /'newAgent\.herdrNoAnswer':/)
 assert.match(i18nTs, /'newAgent\.sshBusy':/)

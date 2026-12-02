@@ -184,5 +184,18 @@ assert.match(agentsChatTsx, /if \(e\.code === 'dialog_open'\) return t\('convo\.
 assert.match(agentsChatTsx, /if \(e\.code === 'no_effort'\) return t\('convo\.err\.noEffort'\)/)
 assert.match(i18nTs, /'convo\.err\.dialogOpen': '终端里有一个选单开着，请先关掉'/)
 assert.match(i18nTs, /'convo\.err\.noEffort':/)
+// - Round 5 #8: Persistent dismissible send error banner above composer for dialog_open and send failures,
+//   and send() clears sending state (drop()) before handling errors so UI never sticks on "正在发送…".
+assert.match(convoTsx, /sendError\?: string/)
+assert.match(convoTsx, /onClearSendError\?: \(\) => void/)
+assert.match(convoTsx, /className="convo-model-err-banner convo-send-err-banner" role="alert"/)
+assert.match(agentsChatTsx, /const \[sendErr, setSendErr\] = useState<\{ bind: string; text: string \} \| null>\(null\)/)
+assert.match(agentsChatTsx, /setSendErr\(\{ bind: bindKey, text: /)
+assert.match(agentsChatTsx, /sendError=\{sendErr\?\.bind === bindKey \? sendErr\.text : undefined\}/)
+// - Round 5 #9: Model switch agent_changed uses model-specific copy (never "没有发送").
+assert.match(i18nTs, /'convo\.err\.modelAgentChanged': '那个窗格里的智能体状态变了，未能切换模型，正在刷新…'/)
+assert.match(i18nTs, /'convo\.err\.modelAgentChanged': 'The agent in that pane changed; could not switch model\. Refreshing…'/)
+assert.match(agentsChatTsx, /return t\(forModel \? 'convo\.err\.modelAgentChanged' : 'convo\.stopChanged'\)/)
+assert.match(agentsChatTsx, /toastRefusal\(e, true\)/)
 
 console.log('model chip policy tests: ok')

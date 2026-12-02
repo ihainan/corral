@@ -689,17 +689,69 @@ func TestCodexModelFlowPreservesEffortAndFallback(t *testing.T) {
 		t.Fatalf("codexFooterEffort = %q, want high", eff)
 	}
 
-	// 4. codexAnyDialogOpen detects pickers and confirmation dialogs without false positives on idle/working prompts.
+	// 4. codexAnyDialogOpen detects pickers and confirmation dialogs without false positives on idle/working prompts
+	//    or assistant prose containing "Press enter to confirm the installation path." above an active input box.
 	if !codexAnyDialogOpen(cxScreen(t, "model")) {
 		t.Fatalf("codexAnyDialogOpen must detect model picker")
 	}
 	if !codexAnyDialogOpen("  Approve action?\n  › 1. Yes\n  2. No\n  Press enter to confirm or esc to go back\n") {
-		t.Fatalf("codexAnyDialogOpen must detect confirmation dialog")
+		t.Fatalf("codexAnyDialogOpen must detect confirmation dialog replacing input box")
+	}
+	if codexAnyDialogOpen(cxScreen(t, "prose-press-enter")) {
+		t.Fatalf("codexAnyDialogOpen must NOT trigger on prose-press-enter.txt when input box is present")
 	}
 	if codexAnyDialogOpen("› Ask Codex to do anything\n\n  gpt-6.1-sol high · ~/proj\n  ← for agents · ? for shortcuts\n") {
 		t.Fatalf("codexAnyDialogOpen must not trigger on idle screen")
 	}
 	if codexAnyDialogOpen("• Working (5s · esc to interrupt)\n") {
 		t.Fatalf("codexAnyDialogOpen must not trigger on working spinner")
+	}
+}
+
+func TestCodexHerdrModelIdentityParityAndSameDirFreshPanes(t *testing.T) {
+	// Round 5 #9: model/models/mode/effort/command on herdr must use the exact same
+	// codexFront identity path as send/interrupt so named threads do not fail with
+	// spurious 409 agent_changed on model switches.
+	for _, act := range []string{"send", "send_now", "interrupt", "model", "models", "mode", "effort", "command"} {
+		if !codexFrontAction(act) {
+			t.Fatalf("codexFrontAction(%q) = false, want true", act)
+		}
+	}
+	for _, act := range []string{"screen", "panel", "panel_screen", "suggest"} {
+		if codexFrontAction(act) {
+			t.Fatalf("codexFrontAction(%q) = true, want false", act)
+		}
+	}
+
+	// Round 5 #10: on herdr (not tmux), a newly started fresh Codex pane in a folder
+	// that already has another live Codex thread (live_other > 0) must still be
+	// marked fresh='1', while tmux keeps requiring live_other == 0 and begun excludes
+	// threads owned by other Codex processes.
+	if !strings.Contains(codexPanesScript, "begun_unowned = None if begun is None else [x for x in begun if (q['home'], x) not in others]") {
+		t.Fatalf("codexPanesScript missing begun_unowned exclusion of threads owned by other Codex processes")
+	}
+	if !strings.Contains(codexPanesScript, "len(begun_unowned) == 0 and (not tmux or live_other == 0)") {
+		t.Fatalf("codexPanesScript must allow herdr fresh panes when live_other > 0")
+	}
+	if _, err := exec.LookPath("python3"); err == nil {
+		// Verify the exact Python freshness predicate under both herdr (tmux=False)
+		// and tmux (tmux=True) when another Codex is live in the same directory.
+		py := `
+def is_fresh(tmux, sub, any_flag, tid, begun, others, home, live_other):
+    begun_unowned = None if begun is None else [x for x in begun if (home, x) not in others]
+    return '1' if sub == '' and not any_flag and not tid and begun_unowned is not None and len(begun_unowned) == 0 and (not tmux or live_other == 0) else '0'
+
+# Same dir has another live Codex (live_other=1): herdr fresh='1', tmux fresh='0'.
+assert is_fresh(False, '', False, '', [], set(), '/h', 1) == '1'
+assert is_fresh(True,  '', False, '', [], set(), '/h', 1) == '0'
+# Another Codex's newly begun thread owned by it does not break fresh on herdr.
+assert is_fresh(False, '', False, '', ['t1'], {('/h', 't1')}, '/h', 1) == '1'
+# Unowned newly begun thread or already-bound tid is NOT fresh.
+assert is_fresh(False, '', False, '', ['t2'], {('/h', 't1')}, '/h', 1) == '0'
+assert is_fresh(False, '', False, 't1', [], set(), '/h', 0) == '0'
+`
+		if out, err := exec.Command("python3", "-I", "-c", py).CombinedOutput(); err != nil {
+			t.Fatalf("python3 fresh check failed: %v (%s)", err, out)
+		}
 	}
 }

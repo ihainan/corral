@@ -1,0 +1,10 @@
+                                         Select variant                                   esc
+                                          Reply with which model you are without calling tools.
+                                         No results found
+                              ┃
+                              ┃  Ask anything… "Fix a TODO in the codebase"
+                              ┃
+                              ┃  Build · Kimi K3 OpenCode Go
+                              ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                              ~/proj                                    shift+tab agents  ctrl+p commands
+  ⊙ 1 plugin failed /plugins                                                                                                  2.2.6

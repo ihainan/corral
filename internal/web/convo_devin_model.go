@@ -1525,8 +1525,13 @@ func (s *Server) makeDevinIO(ctx context.Context, sess *term.Session, pane, sock
 
 	readModel := func(rctx context.Context) (string, error) {
 		if devinSessionID.MatchString(sid) && db != "" {
-			return s.readDevinCurrentModel(rctx, sess, db, sid)
+			if m, err := s.readDevinCurrentModel(rctx, sess, db, sid); err == nil && m != "" {
+				return m, nil
+			}
 		}
+		// Fresh Devin sessions (either sid == convoNoSession or a session ID
+		// whose row has not been written to sessions.db before the first
+		// message) confirm the active model from the idle bottom status bar.
 		scr, _, err := readScreen(rctx)
 		if err != nil {
 			return "", err
@@ -1625,21 +1630,27 @@ func (s *Server) makeDevinIO(ctx context.Context, sess *term.Session, pane, sock
 
 	undo = devinIO{
 		look: func() (string, string, error) {
-			running.Wait()
 			lctx, lcancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
 			defer lcancel()
+			if err := waitGroupCtx(lctx, running); err != nil {
+				return "", "", err
+			}
 			return readScreen(lctx)
 		},
 		pressKeys: func(keys []string, screenDigest string) error {
-			running.Wait()
 			lctx, lcancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
 			defer lcancel()
+			if err := waitGroupCtx(lctx, running); err != nil {
+				return err
+			}
 			return press(lctx, keys, screenDigest)
 		},
 		readSessionModel: func() (string, error) {
-			running.Wait()
 			lctx, lcancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer lcancel()
+			if err := waitGroupCtx(lctx, running); err != nil {
+				return "", err
+			}
 			return readModel(lctx)
 		},
 	}
@@ -1695,7 +1706,7 @@ func (s *Server) convoDevinModels(w http.ResponseWriter, ctx context.Context, se
 	cat, ok := s.loadDevinCatalog(ctx, sess, pane, socket, pid, start, sid, db, true, &running, &typed)
 	curSlug, _ := s.readDevinCurrentModel(ctx, sess, db, sid)
 	curEffort := convo.DevinEffortOfModel(curSlug)
-	if curSlug == "" && sid == convoNoSession {
+	if curSlug == "" {
 		do, _ := s.makeDevinIO(ctx, sess, pane, socket, pid, start, sid, db, cat.Groups, &running, &typed)
 		if scr, _, serr := do.look(); serr == nil {
 			if m, eff := devinScreenModelEffort(scr); m != "" {
@@ -1741,7 +1752,7 @@ func (s *Server) convoDevinModel(w http.ResponseWriter, ctx context.Context, ses
 	cat, _ := s.loadDevinCatalog(ctx, sess, pane, socket, pid, start, sid, db, false, &running, &typed)
 	curSlug, _ := s.readDevinCurrentModel(ctx, sess, db, sid)
 	curEffort := convo.DevinEffortOfModel(curSlug)
-	if curSlug == "" && sid == convoNoSession {
+	if curSlug == "" {
 		doLook, _ := s.makeDevinIO(ctx, sess, pane, socket, pid, start, sid, db, cat.Groups, &running, &typed)
 		if scr, _, serr := doLook.look(); serr == nil {
 			_, curEffort = devinScreenModelEffort(scr)
@@ -1761,15 +1772,18 @@ func (s *Server) convoDevinModel(w http.ResponseWriter, ctx context.Context, ses
 		writeDevinSwitchError(w, err, typed, outcome, reason)
 		return
 	}
+	resEff := convo.DevinEffortOfModel(gotSlug)
+	if resEff == "" {
+		resEff = sw.Effort
+	}
+	s.rememberFreshModel(sess, pane, pid, start, sid, gotSlug, resEff)
 	*outcome = "typed"
 	res := map[string]any{
 		"ok":    true,
 		"model": gotSlug,
 	}
-	if eff := convo.DevinEffortOfModel(gotSlug); eff != "" {
-		res["effort"] = eff
-	} else if sw.Effort != "" {
-		res["effort"] = sw.Effort
+	if resEff != "" {
+		res["effort"] = resEff
 	}
 	writeJSON(w, http.StatusOK, res)
 }
@@ -1785,7 +1799,7 @@ func (s *Server) convoDevinEffort(w http.ResponseWriter, ctx context.Context, se
 		return
 	}
 	curSlug, err := s.readDevinCurrentModel(ctx, sess, db, sid)
-	if (err != nil || curSlug == "") && sid == convoNoSession {
+	if err != nil || curSlug == "" {
 		var running sync.WaitGroup
 		typed := false
 		doLook, _ := s.makeDevinIO(ctx, sess, pane, socket, pid, start, sid, db, nil, &running, &typed)
@@ -1795,7 +1809,7 @@ func (s *Server) convoDevinEffort(w http.ResponseWriter, ctx context.Context, se
 			if m, _ := devinScreenModelEffort(scr); m != "" {
 				curSlug, err = m, nil
 			}
-		} else {
+		} else if err == nil {
 			err = serr
 		}
 	}

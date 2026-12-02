@@ -1433,4 +1433,75 @@ func TestDevinModelFlowFilteredEscClearSearchAndCleanup(t *testing.T) {
 			t.Fatalf("escCount = %d, want 2 (clear search + close picker)", escCount)
 		}
 	})
+
+	// 3. Round 5 #7: Devin 3000.16.11 fresh session before first message (sessions.db has
+	//    no row yet even if Devin assigned a session ID) confirms switch to SWE-2.1 Medium
+	//    via the idle bottom status line instead of timing out waiting on SQLite.
+	t.Run("fresh_session_empty_db_confirms_swe21_via_status_bar", func(t *testing.T) {
+		groups := []devinModelGroup{
+			{
+				Name: "SWE-2 Flash", BaseSlug: "swe-2-flash", DefaultSlug: "swe-2-flash-medium",
+				Variants: []devinModelVariant{{Slug: "swe-2-flash-medium", Effort: "medium"}},
+			},
+			{
+				Name: "SWE-2.1", BaseSlug: "swe-2-1", DefaultSlug: "swe-2-1-medium",
+				Variants: []devinModelVariant{
+					{Slug: "swe-2-1-low", Effort: "low", Alts: []string{"swe-2-1"}},
+					{Slug: "swe-2-1-medium", Effort: "medium"},
+					{Slug: "swe-2-1-high", Effort: "high"},
+				},
+			},
+		}
+		rule := strings.Repeat("─", 80)
+		idleBefore := rule + "\n❭ Ask Devin to build features, fix bugs, or work on your code\n" + rule + "\nSWE-2 Flash Medium                                    Use /bug to report\n"
+		idleAfter := rule + "\n❭ Ask Devin to build features, fix bugs, or work on your code\n" + rule + "\nSWE-2.1 Medium                                        Use /bug to report\n"
+
+		// Direct check: devinScreenModelSlug resolves "SWE-2.1 Medium" to catalog slug.
+		if slug, eff := devinScreenModelSlug(idleAfter, groups); slug != "swe-2-1-medium" || eff != "medium" {
+			t.Fatalf("devinScreenModelSlug(SWE-2.1 Medium) = (%q, %q), want (swe-2-1-medium, medium)", slug, eff)
+		}
+
+		curScr := idleBefore
+		io := devinIO{
+			look: func() (string, string, error) { return curScr, lookDigest([]byte(curScr)), nil },
+			pasteModel: func(boxDigest string) error {
+				curScr = typedScr
+				return nil
+			},
+			typeFilter: func(query, screenDigest string) error {
+				curScr = filtered300016
+				return nil
+			},
+			pressKeys: func(keys []string, screenDigest string) error {
+				if screenDigest != lookDigest([]byte(curScr)) {
+					return &sshx.ExitError{Status: 10}
+				}
+				switch keys[0] {
+				case "enter":
+					curScr = pickerWide
+				case "alt+enter":
+					curScr = idleAfter
+				}
+				return nil
+			},
+			// Simulates makeDevinIO readModel when sessions.db has no row yet (""):
+			// falls back to reading idle bottom status line via devinScreenModelSlug.
+			readSessionModel: func() (string, error) {
+				dbModel := ""
+				if dbModel != "" {
+					return dbModel, nil
+				}
+				slug, _ := devinScreenModelSlug(curScr, groups)
+				return slug, nil
+			},
+		}
+		target, ok := resolveDevinSwitchTarget(groups, "SWE-2.1", "medium", "medium")
+		if !ok {
+			t.Fatalf("resolveDevinSwitchTarget(SWE-2.1, medium) failed")
+		}
+		got, err := devinModelFlow(io, io, target)
+		if err != nil || got != "swe-2-1-medium" {
+			t.Fatalf("fresh Devin switch = (%q, %v), want (swe-2-1-medium, nil)", got, err)
+		}
+	})
 }

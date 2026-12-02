@@ -459,7 +459,16 @@ export function NewAgentDialog({
       }
       onDone(sess, r.pane ?? '', said, parent, { kind: useKind, label: label.trim() || undefined, dir: useDir || undefined })
     } catch (err) {
-      if (err instanceof ApiError && err.code !== 'unknown') {
+      // Preserve the idempotency key on network/timeout/unknown/in_progress
+      // errors so retrying retrieves the first attempt's result instead of
+      // creating a duplicate agent.
+      const keepKey =
+        !(err instanceof ApiError) ||
+        err.code === 'network' ||
+        err.code === 'aborted' ||
+        err.code === 'unknown' ||
+        err.code === 'in_progress'
+      if (!keepKey) {
         keyFor.sig = ''
       }
       if (err instanceof ApiError && err.code === 'bad_folder') setError(t('newAgent.badFolder'))

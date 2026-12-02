@@ -1,12 +1,15 @@
 package web
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/ihainan/corral/internal/sshx"
 )
@@ -154,17 +157,23 @@ func TestParseOCModelPickerRealFixtures(t *testing.T) {
 }
 
 func TestOpenCodeScreenMatchesTargetStrictProvider(t *testing.T) {
-	mkIdle := func(modelLine string) string {
+	mkIdleWithInput := func(inputText, modelLine string) string {
+		if inputText == "" {
+			inputText = "Ask anything…"
+		}
 		return strings.Join([]string{
 			"  OpenCode v2.2.6",
 			"",
 			"  ┃                                                                   ",
-			"  ┃  Ask anything…                                                    ",
+			"  ┃  " + inputText,
 			"  ┃                                                                   ",
 			"  ┃  " + modelLine,
 			"  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀ ",
 			"  ~/proj                                        tab agents · ctrl+p   ",
 		}, "\n")
+	}
+	mkIdle := func(modelLine string) string {
+		return mkIdleWithInput("", modelLine)
 	}
 	goTarget := ocModelTarget{ProviderID: "opencode-go", ProviderName: "OpenCode Go", ModelID: "kimi-k3", Name: "Kimi K3"}
 	defTarget := ocModelTarget{ProviderID: "opencode", ProviderName: "OpenCode", ModelID: "kimi-k3", Name: "Kimi K3"}
@@ -184,9 +193,9 @@ func TestOpenCodeScreenMatchesTargetStrictProvider(t *testing.T) {
 }
 
 func TestOpenCodeFreshModelPickerFlow(t *testing.T) {
-	origTries, origGap := ocSettleTries, ocSettleGap
-	ocSettleTries, ocSettleGap = 2, 0
-	t.Cleanup(func() { ocSettleTries, ocSettleGap = origTries, origGap })
+	origTries, origGap, origStable := ocSettleTries, ocSettleGap, ocCleanupStableGap
+	ocSettleTries, ocSettleGap, ocCleanupStableGap = 2, 0, 0
+	t.Cleanup(func() { ocSettleTries, ocSettleGap, ocCleanupStableGap = origTries, origGap, origStable })
 
 	kimiFixtureBytes, err := os.ReadFile(filepath.Join("testdata", "opencode", "models-kimi.txt"))
 	if err != nil {
@@ -194,17 +203,23 @@ func TestOpenCodeFreshModelPickerFlow(t *testing.T) {
 	}
 	kimiLines := strings.Split(strings.TrimRight(string(kimiFixtureBytes), "\n"), "\n")
 
-	mkIdle := func(modelLine string) string {
+	mkIdleWithInput := func(inputText, modelLine string) string {
+		if inputText == "" {
+			inputText = "Ask anything…"
+		}
 		return strings.Join([]string{
 			"  OpenCode v2.2.6",
 			"",
 			"  ┃                                                                   ",
-			"  ┃  Ask anything…                                                    ",
+			"  ┃  " + inputText,
 			"  ┃                                                                   ",
 			"  ┃  " + modelLine,
 			"  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀ ",
 			"  ~/proj                                        tab agents · ctrl+p   ",
 		}, "\n")
+	}
+	mkIdle := func(modelLine string) string {
+		return mkIdleWithInput("", modelLine)
 	}
 
 	// Render the real models-kimi.txt layout with ANSI background highlight on row sel (0..3).
@@ -242,33 +257,29 @@ func TestOpenCodeFreshModelPickerFlow(t *testing.T) {
 		sel := 0
 		var actions []string
 		render := func() string {
-			if state == "modal" {
+			switch state {
+			case "modal":
 				return mkKimiModalANSI(query, sel, false)
+			case "typed":
+				return mkIdleWithInput("/models", curModel)
+			default:
+				return mkIdle(curModel)
 			}
-			return mkIdle(curModel)
 		}
 		io := ocModelIO{
 			look: func() (string, string, error) {
 				s := render()
 				return s, rawLookDigest([]byte(s)), nil
 			},
-			command: func(text, rawDigest string) error {
-				if rawDigest == "" || rawDigest != rawLookDigest([]byte(render())) {
-					return &sshx.ExitError{Status: 10}
-				}
-				actions = append(actions, "cmd:"+text)
-				if text == "/models" {
-					state = "modal"
-					query = "Search"
-					sel = 0
-				}
-				return nil
-			},
 			typeRaw: func(text, screenDigest string) error {
 				if screenDigest == "" || screenDigest != rawLookDigest([]byte(render())) {
 					return &sshx.ExitError{Status: 10}
 				}
 				actions = append(actions, "type:"+text)
+				if state == "idle" && text == "/models" {
+					state = "typed"
+					return nil
+				}
 				query = text
 				sel = 0
 				return nil
@@ -279,6 +290,10 @@ func TestOpenCodeFreshModelPickerFlow(t *testing.T) {
 				}
 				actions = append(actions, "key:"+k)
 				switch {
+				case state == "typed" && k == "enter":
+					state = "modal"
+					query = "Search"
+					sel = 0
 				case state == "modal" && k == "down":
 					sel++
 				case state == "modal" && k == "up":
@@ -307,7 +322,7 @@ func TestOpenCodeFreshModelPickerFlow(t *testing.T) {
 		if eff != "high" || state != "idle" {
 			t.Fatalf("eff=%q state=%q actions=%v", eff, state, actions)
 		}
-		want := "cmd:/models,type:Kimi K3,key:down,key:enter,key:ctrl+t"
+		want := "type:/models,key:enter,type:Kimi K3,key:down,key:enter,key:ctrl+t"
 		if strings.Join(actions, ",") != want {
 			t.Fatalf("actions = %s, want %s", strings.Join(actions, ","), want)
 		}
@@ -321,22 +336,31 @@ func TestOpenCodeFreshModelPickerFlow(t *testing.T) {
 		enterAttempted := false
 		io := ocModelIO{
 			look: func() (string, string, error) {
-				if state == "modal" {
+				switch state {
+				case "modal":
 					s := mkKimiModalANSI(query, 1, false)
 					return s, rawLookDigest([]byte(s)), nil
+				case "typed":
+					s := mkIdleWithInput("/models", "Build · DeepSeek V4.1 Flash 1017 OpenCode Go · high")
+					return s, rawLookDigest([]byte(s)), nil
+				default:
+					s := mkIdle("Build · DeepSeek V4.1 Flash 1017 OpenCode Go · high")
+					return s, rawLookDigest([]byte(s)), nil
 				}
-				s := mkIdle("Build · DeepSeek V4.1 Flash 1017 OpenCode Go · high")
-				return s, rawLookDigest([]byte(s)), nil
-			},
-			command: func(text, boxDigest string) error {
-				state, query = "modal", "Search"
-				return nil
 			},
 			typeRaw: func(text, screenDigest string) error {
+				if state == "idle" && text == "/models" {
+					state = "typed"
+					return nil
+				}
 				query = text
 				return nil
 			},
 			key: func(k, digest string) error {
+				if state == "typed" && k == "enter" {
+					state, query = "modal", "Search"
+					return nil
+				}
 				if k == "enter" {
 					enterAttempted = true
 					// User closed modal in terminal before Enter arrived -> host gate returns exit 10.
@@ -360,22 +384,31 @@ func TestOpenCodeFreshModelPickerFlow(t *testing.T) {
 		query := ""
 		io := ocModelIO{
 			look: func() (string, string, error) {
-				if state == "modal" {
+				switch state {
+				case "modal":
 					s := mkKimiModalANSI(query, 0, strings.Contains(strings.ToLower(query), "missing"))
 					return s, rawLookDigest([]byte(s)), nil
+				case "typed":
+					s := mkIdleWithInput("/models", "Build · DeepSeek V4.1 Flash 1017 OpenCode Go · high")
+					return s, rawLookDigest([]byte(s)), nil
+				default:
+					s := mkIdle("Build · DeepSeek V4.1 Flash 1017 OpenCode Go · high")
+					return s, rawLookDigest([]byte(s)), nil
 				}
-				s := mkIdle("Build · DeepSeek V4.1 Flash 1017 OpenCode Go · high")
-				return s, rawLookDigest([]byte(s)), nil
-			},
-			command: func(text, boxDigest string) error {
-				state, query = "modal", "Search"
-				return nil
 			},
 			typeRaw: func(text, screenDigest string) error {
+				if state == "idle" && text == "/models" {
+					state = "typed"
+					return nil
+				}
 				query = text
 				return nil
 			},
 			key: func(k, digest string) error {
+				if state == "typed" && k == "enter" {
+					state, query = "modal", "Search"
+					return nil
+				}
 				// Simulate Esc having no effect so modal stays stuck open.
 				return nil
 			},
@@ -448,29 +481,39 @@ func TestOpenCodeFreshModelPickerFlow(t *testing.T) {
 		}
 	})
 
-	// 7. Transport error on /models command STILL triggers cleanupOC to close the modal.
+	// 7. Transport error on /models Enter STILL triggers cleanupOC to close the modal.
 	t.Run("command_transport_error_runs_cleanup", func(t *testing.T) {
 		state := "idle"
 		escCount := 0
 		render := func() string {
-			if state == "modal" {
+			switch state {
+			case "modal":
 				return mkKimiModalANSI("Search", 0, false)
+			case "typed":
+				return mkIdleWithInput("/models", "Build · DeepSeek V4.1 Flash 1017 OpenCode Go · high")
+			default:
+				return mkIdle("Build · DeepSeek V4.1 Flash 1017 OpenCode Go · high")
 			}
-			return mkIdle("Build · DeepSeek V4.1 Flash 1017 OpenCode Go · high")
 		}
 		io := ocModelIO{
 			look: func() (string, string, error) {
 				s := render()
 				return s, rawLookDigest([]byte(s)), nil
 			},
-			command: func(text, rawDigest string) error {
-				// Simulate /models reaching terminal and opening modal, then SSH response drops.
-				state = "modal"
-				return errors.New("ssh transport lost")
+			typeRaw: func(text, rawDigest string) error {
+				if text == "/models" {
+					state = "typed"
+				}
+				return nil
 			},
 			key: func(k, digest string) error {
 				if digest != rawLookDigest([]byte(render())) {
 					return &sshx.ExitError{Status: 10}
+				}
+				if state == "typed" && k == "enter" {
+					// Simulate Enter reaching terminal and opening modal, then SSH response drops.
+					state = "modal"
+					return errors.New("ssh transport lost")
 				}
 				if k == "esc" {
 					escCount++
@@ -545,6 +588,131 @@ func TestOpenCodeFreshModelPickerFlow(t *testing.T) {
 		// Unknown provider suffix must NOT misattribute to proxy-a.
 		if m2, ok2 := ocMatchScreenModelWithNames("Kimi K3 Unknown Cloud", catalog, provs, provNames); ok2 {
 			t.Fatalf("unknown provider suffix must not match, got %+v", m2)
+		}
+	})
+
+	// 10. Round 5 #1: Enter after pasting /models is raw-ANSI gated; if an approval
+	//     prompt replaces the input box during/after paste, Enter is NEVER sent.
+	t.Run("enter_after_models_paste_aborts_on_approval", func(t *testing.T) {
+		state := "idle"
+		enterSent := false
+		approvalScr := strings.Join([]string{
+			"  OpenCode v2.2.6",
+			"",
+			"  Permission required",
+			"  Allow running shell command?",
+			"  Allow once    Allow always    Reject",
+		}, "\n")
+		io := ocModelIO{
+			look: func() (string, string, error) {
+				if state == "approval" {
+					return approvalScr, rawLookDigest([]byte(approvalScr)), nil
+				}
+				s := mkIdle("Build · DeepSeek V4.1 Flash 1017 OpenCode Go · high")
+				return s, rawLookDigest([]byte(s)), nil
+			},
+			typeRaw: func(text, screenDigest string) error {
+				if text == "/models" {
+					// Approval dialog pops up before Enter can be sent.
+					state = "approval"
+				}
+				return nil
+			},
+			key: func(k, digest string) error {
+				if k == "enter" {
+					enterSent = true
+				}
+				return nil
+			},
+		}
+		target := ocModelTarget{ProviderID: "opencode-go", ProviderName: "OpenCode Go", ModelID: "kimi-k3", Name: "Kimi K3"}
+		_, err := ocModelPickerFlow(io, io, target, "")
+		if err == nil {
+			t.Fatalf("expected error when approval appears after /models paste")
+		}
+		if enterSent {
+			t.Fatalf("Enter must NOT be delivered when approval appeared after /models paste")
+		}
+	})
+
+	// 11. Round 5 #2: Structural dialog detection using realistic screen fixtures:
+	//     prose containing "Commands  esc" does NOT trigger ocAnyDialogOpen,
+	//     while a real centered "Select variant ... esc" modal DOES trigger it.
+	t.Run("structural_dialog_detection_fixtures", func(t *testing.T) {
+		proseRaw, err := os.ReadFile(filepath.Join("testdata", "opencode", "prose-commands-esc.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ocAnyDialogOpen(string(proseRaw)) {
+			t.Fatalf("ocAnyDialogOpen falsely triggered on prose-commands-esc.txt")
+		}
+		variantRaw, err := os.ReadFile(filepath.Join("testdata", "opencode", "variant-left-open.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ocAnyDialogOpen(string(variantRaw)) {
+			t.Fatalf("ocAnyDialogOpen failed to detect variant-left-open.txt")
+		}
+	})
+
+	// 12. Round 5 #4: waitGroupCtx respects timeout when in-flight SSH goroutine is stuck.
+	t.Run("waitGroupCtx_bounds_cleanup_wait", func(t *testing.T) {
+		var wg sync.WaitGroup
+		wg.Add(1)
+		defer wg.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		err := waitGroupCtx(ctx, &wg)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("waitGroupCtx = %v, want context.DeadlineExceeded", err)
+		}
+	})
+
+	// 13. Round 5 #5: cleanupOC double-read catches a delayed modal that paints between
+	//     the first and second idle check after a transport error.
+	t.Run("cleanup_double_read_catches_delayed_modal", func(t *testing.T) {
+		idleScr := mkIdle("Build · DeepSeek V4.1 Flash 1017 OpenCode Go · high")
+		modalScr := mkKimiModalANSI("Search", 0, false)
+		lookCount := 0
+		escCount := 0
+		modalOpen := false
+		undo := ocModelIO{
+			look: func() (string, string, error) {
+				lookCount++
+				// 1st read after transport error still looks idle; by 2nd read the delayed modal painted!
+				if lookCount == 2 && escCount == 0 {
+					modalOpen = true
+				}
+				if modalOpen {
+					return modalScr, rawLookDigest([]byte(modalScr)), nil
+				}
+				return idleScr, rawLookDigest([]byte(idleScr)), nil
+			},
+			key: func(k, digest string) error {
+				cur := idleScr
+				if modalOpen {
+					cur = modalScr
+				}
+				if digest != rawLookDigest([]byte(cur)) {
+					return &sshx.ExitError{Status: 10}
+				}
+				if k == "esc" {
+					escCount++
+					modalOpen = false
+				}
+				return nil
+			},
+		}
+		origErr := errors.New("transport dropped")
+		err := cleanupOC(undo, origErr)
+		if !errors.Is(err, origErr) || errors.Is(err, errOCPickerStuck) {
+			t.Fatalf("cleanupOC = %v, want clean origErr", err)
+		}
+		if escCount != 1 {
+			t.Fatalf("escCount = %d, want 1 (must catch delayed modal on 2nd read and close it)", escCount)
+		}
+		if lookCount < 4 {
+			t.Fatalf("lookCount = %d, want >= 4 (initial idle + delayed modal + post-esc idle + stable confirm)", lookCount)
 		}
 	})
 }

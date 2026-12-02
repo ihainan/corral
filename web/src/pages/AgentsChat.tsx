@@ -2493,7 +2493,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     }
     return { decision }
   }
-  const refusal = (e: unknown, apply = true) => {
+  const refusal = (e: unknown, apply = true, forModel = false) => {
     if (!(e instanceof ApiError)) return errorText(e)
     if (apply) applyLive(e.code, convo.bind?.agent, e.extra)
     // (Claude Code's input box not this conversation's: said what to do in the terminal.)
@@ -2501,7 +2501,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     if (v) return v
     if (e.code === 'agent_changed') {
       convo.refresh() // (read at once: the gateway looks again for what the pane runs)
-      return t('convo.stopChanged')
+      return t(forModel ? 'convo.err.modelAgentChanged' : 'convo.stopChanged')
     }
     if (e.code === 'not_in_front') return t('convo.notFront')
     if (e.code === 'agent_waiting' && agent?.dialog) return t('agents.dialogOpen')
@@ -2534,10 +2534,10 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     if (e.code === 'host_error') return t('convo.err.other')
     return errorText(e)
   }
-  const toastRefusal = (e: unknown) => {
+  const toastRefusal = (e: unknown, forModel = false) => {
     const res = e instanceof ApiError ? applyLive(e.code, convo.bind?.agent, e.extra) : undefined
     if (res?.decision === 'draft_card') return
-    toast(refusal(e, false), true, res?.action)
+    toast(refusal(e, false, forModel), true, res?.action)
   }
   const press = (what: 'stop' | 'now') => {
     const b = convo.bind
@@ -2640,6 +2640,8 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
   const [models, setModels] = useState<{ list: ModelOpt[] | null; bind: string; at?: number; unread?: boolean; error?: string; byLog?: boolean } | null>(null)
   const [modelBusy, setModelBusy] = useState(false)
   const [modelSwitchErr, setModelSwitchErr] = useState<{ bind: string; text: string } | null>(null)
+  const [sendErr, setSendErr] = useState<{ bind: string; text: string } | null>(null)
+  if (sendErr && sendErr.bind !== bindKey) setSendErr(null)
   if (modelSwitchErr && modelSwitchErr.bind !== bindKey) setModelSwitchErr(null)
   // (Said once: a switch here left the default of new sessions changed, as
   // where its request was given up and it was found after.)
@@ -2710,9 +2712,9 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
         toast(t('convo.effortSet', { e: t(`convo.effort.${took}` as I18nKey) }))
       })
       .catch((e) => {
-        const why = refusal(e, false)
+        const why = refusal(e, false, true)
         setModelSwitchErr({ bind, text: why })
-        toastRefusal(e)
+        toastRefusal(e, true)
       })
       .finally(() => setEffortBusy(false))
   }
@@ -2768,7 +2770,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
         // (Said in the menu as well as in the toast: left on "reading" it
         // would look as though the picker were still being waited for.)
         const liveRes = e instanceof ApiError ? applyLive(e.code, convo.bind?.agent, e.extra) : undefined
-        const why = refusal(e, false)
+        const why = refusal(e, false, true)
         setModels((m) => (m?.bind === bind ? { list: null, bind, unread: true, error: why } : m))
         if (liveRes?.decision !== 'draft_card') toast(why, true, liveRes?.action)
       })
@@ -2822,9 +2824,9 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
         convo.refresh()
       })
       .catch((e) => {
-        const why = refusal(e, false)
+        const why = refusal(e, false, true)
         setModelSwitchErr({ bind, text: why })
-        toastRefusal(e)
+        toastRefusal(e, true)
       })
       .finally(() => setModelBusy(false))
   }
@@ -3730,6 +3732,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     const was = draft // (what is typed meanwhile is a new draft: it stays)
     const shown = normalizeSendText(was)
     onInteract?.()
+    setSendErr(null)
     setSending(true)
     setSentAt(Date.now())
     const last = convo.entries.length ? convo.entries[convo.entries.length - 1] : undefined
@@ -3834,29 +3837,41 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
         }
         if (e instanceof ApiError && (e.code === 'unknown' || e.code === 'network')) {
           // (It is looked for as one sent; the draft comes back until it is seen.)
-          toast(t('agents.sendUnknown'), true, liveHint)
+          const msg = t('agents.sendUnknown')
+          setSendErr({ bind: bindKey, text: msg })
+          toast(msg, true, liveHint)
           putBack()
           mark({ state: 'waiting', was })
         } else {
-          putBack() // (it never went: what was typed comes back, to be sent again)
           drop()
+          putBack() // (it never went: what was typed comes back, to be sent again)
           if (liveRes?.decision === 'draft_card') return
           // (A Codex read with no log, which has begun one since — its first
           // message: not typed to the one it began, which the page has not
           // read yet; read now, to be sent again there.)
           if (e instanceof ApiError && e.code === 'agent_changed' && (b.agent === 'codex' || b.agent === 'agy') && b.session === NO_SESSION) {
             convo.refresh()
-            return toast(t('agents.codexBegun'), true)
+            const msg = t('agents.codexBegun')
+            setSendErr({ bind: bindKey, text: msg })
+            return toast(msg, true)
           }
           // (Words typed in its terminal input: not sent onto them — what to do, said.)
-          if (e instanceof ApiError && e.code === 'draft' && (b.agent === 'codex' || b.agent === 'agy' || b.agent === 'devin')) return toast(t('agents.codexDraft'), true, liveHint)
+          if (e instanceof ApiError && e.code === 'draft' && (b.agent === 'codex' || b.agent === 'agy' || b.agent === 'devin')) {
+            const msg = t('agents.codexDraft')
+            setSendErr({ bind: bindKey, text: msg })
+            return toast(msg, true, liveHint)
+          }
           // (Another agent in the pane now: the page reads it at once — the
           // gateway looks again for it — to be seen before sending there.)
           if (e instanceof ApiError && e.code === 'agent_changed') {
             convo.refresh()
-            return toast(t('agents.changedRefresh'), true)
+            const msg = t('agents.changedRefresh')
+            setSendErr({ bind: bindKey, text: msg })
+            return toast(msg, true)
           }
-          toast(refusal(e, false), true, liveHint)
+          const msg = refusal(e, false)
+          setSendErr({ bind: bindKey, text: msg })
+          toast(msg, true, liveHint)
         }
       })
       .finally(() => {
@@ -4869,6 +4884,8 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
       onLook={liveFor(convo.bind?.agent) && convo.bind ? () => setLiveOf(bindKey) : undefined}
       onCopied={() => toast(t('common.copied'))}
       composer={composer}
+      sendError={sendErr?.bind === bindKey ? sendErr.text : undefined}
+      onClearSendError={() => setSendErr(null)}
       onSendNow={!pi && canPress && (!notClaude || agy) ? () => press('now') : undefined}
       sendNow={said?.what === 'now' && said.bind === bindKey ? said.text : undefined}
       sendNowKey={!isTouch && !notClaude ? sendNowKey : undefined}

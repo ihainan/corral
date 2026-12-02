@@ -201,14 +201,19 @@ func codexPickerOpen(screen string) bool {
 	return false
 }
 
-// codexAnyDialogOpen reports whether Codex currently has any interactive
-// picker, approval menu, or command dialog open at the foot of the screen so
-// message sending never types into a stray modal.
+// codexAnyDialogOpen reports whether Codex's bottom input box has been replaced
+// by an interactive picker, approval menu, or command dialog so message sending
+// never types into a stray modal. When Codex's normal bottom input box is still
+// present (codexInputSpan ok && footed), prose above it (e.g. "Press enter to
+// confirm the installation path.") is never misclassified as an open dialog.
 func codexAnyDialogOpen(screen string) bool {
 	if codexPickerOpen(screen) {
 		return true
 	}
 	lines := strings.Split(strings.TrimRight(screen, "\n"), "\n")
+	if _, _, footed, ok := codexInputSpan(lines); ok && footed {
+		return false
+	}
 	checked := 0
 	for i := len(lines) - 1; i >= 0 && checked < 6; i-- {
 		line := strings.TrimSpace(lines[i])

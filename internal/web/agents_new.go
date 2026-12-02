@@ -596,6 +596,9 @@ func agentTmuxCmd(name, dir, kind, home string, how agentStart) string {
 	// CODEX_HOME, API keys, and login PATH), then hand off to POSIX /bin/sh to
 	// append common + nvm/fnm paths afterward (so /etc/profile cannot clear
 	// them and zsh/fish glob/syntax rules never apply).
+	//
+	// Known limitation: outer single-quote escaping when the remote SSH account's
+	// login shell is fish has not been verified on a real fish binary.
 	postProfile := agentSupplementPathBody + "\nexport PATH\nunset _corral_run\n" + run
 	inner := `/bin/sh -c 'export _corral_run="$1"; exec "${SHELL:-/bin/sh}" -lc "$2"' corral ` + q(postProfile) + ` 'exec /bin/sh -c "$_corral_run"'`
 	t := q("=" + name + ":") // (that session exactly, its window: options and panes are a window's)

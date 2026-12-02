@@ -32,11 +32,62 @@ var hostCapAgents = []string{"claude", "codex", "opencode", "agy", "devin", "pi"
 // capability probing and agent launch commands so detection and launch agree.
 const agentSearchPathPrefix = "$HOME/.local/bin:$HOME/bin:$HOME/.opencode/bin:$HOME/.bun/bin:$HOME/.npm-global/bin:$HOME/.volta/bin:$HOME/.asdf/shims:$HOME/.local/share/pnpm:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin"
 
-// agentSupplementPathBody appends agentSearchPathPrefix and any existing
-// nvm/fnm node bin directories to PATH. Must execute under POSIX /bin/sh
-// (never directly under zsh or fish) so unmatched globs do not abort the
-// script. Contains no single quotes or backslashes.
+// agentSupplementPathBody appends agentSearchPathPrefix and nvm/fnm node bin
+// directories to PATH: prefers nvm's default alias (if configured), then the
+// highest semantic version across nvm/fnm, then remaining nvm/fnm directories
+// so CLIs installed under older Node versions remain discoverable while `node`
+// resolves to default or highest. Must execute under POSIX /bin/sh; contains
+// no single quotes or backslashes.
 const agentSupplementPathBody = `PATH="$PATH:` + agentSearchPathPrefix + `"
+add_node_ver() {
+  best_dir=
+  best_maj=-1
+  best_min=-1
+  best_pat=-1
+  for nd in "$@"; do
+    [ -d "$nd" ] || continue
+    ver=${nd%/bin}
+    ver=${ver%/installation}
+    ver=${ver##*/}
+    ver=${ver#v}
+    maj=${ver%%.*}
+    rest=${ver#*.}
+    min=${rest%%.*}
+    pat=${rest#*.}
+    pat=${pat%%[-+]*}
+    case "$maj:$min:$pat" in
+      *[!0-9:]*|*"::"*|:*|*:) continue ;;
+    esac
+    if [ "$maj" -gt "$best_maj" ] || { [ "$maj" -eq "$best_maj" ] && [ "$min" -gt "$best_min" ]; } || { [ "$maj" -eq "$best_maj" ] && [ "$min" -eq "$best_min" ] && [ "$pat" -gt "$best_pat" ]; }; then
+      best_maj=$maj; best_min=$min; best_pat=$pat; best_dir=$nd
+    fi
+  done
+  [ -n "$best_dir" ] && PATH="$PATH:$best_dir"
+}
+if [ -r "$HOME/.nvm/alias/default" ]; then
+  nvm_def=
+  IFS= read -r nvm_def < "$HOME/.nvm/alias/default" 2>/dev/null || true
+  nvm_def=${nvm_def%% *}
+  nvm_i=0
+  while [ -n "$nvm_def" ] && [ "$nvm_i" -lt 4 ]; do
+    nvm_i=$((nvm_i + 1))
+    case "$nvm_def" in
+      *".."*) nvm_def=; break ;;
+    esac
+    if [ -r "$HOME/.nvm/alias/$nvm_def" ]; then
+      IFS= read -r nvm_def < "$HOME/.nvm/alias/$nvm_def" 2>/dev/null || true
+      nvm_def=${nvm_def%% *}
+    else
+      break
+    fi
+  done
+  case "$nvm_def" in
+    ""|node|stable|system|*"/"*|*".."*) ;;
+    v*) add_node_ver "$HOME"/.nvm/versions/node/"$nvm_def"/bin "$HOME"/.nvm/versions/node/"$nvm_def".*/bin ;;
+    [0-9]*) add_node_ver "$HOME"/.nvm/versions/node/v"$nvm_def"/bin "$HOME"/.nvm/versions/node/v"$nvm_def".*/bin ;;
+  esac
+fi
+add_node_ver "$HOME"/.nvm/versions/node/*/bin "$HOME"/.fnm/node-versions/*/installation/bin "$HOME"/.local/share/fnm/node-versions/*/installation/bin
 for nd in "$HOME"/.nvm/versions/node/*/bin "$HOME"/.fnm/node-versions/*/installation/bin "$HOME"/.local/share/fnm/node-versions/*/installation/bin; do
   [ -d "$nd" ] && PATH="$PATH:$nd"
 done`

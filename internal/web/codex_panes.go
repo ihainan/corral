@@ -385,7 +385,13 @@ for q in sorted(procs, key=lambda q: (q['pane'], q['pid'])):
                         live_other += 1
         except sqlite3.Error:
             live_other = None
-    fresh = '1' if q['sub'] == '' and not q['any'] and begun is not None and len(begun) == 0 and live_other == 0 else '0'
+    # On herdr, the pane's exact (pid, start) is identified via HERDR_PANE_ID
+    # so multiple fresh/active Codex instances in the same folder do not block
+    # a newly started Codex from sending its first message (do not require
+    # live_other == 0 for herdr panes). Exclude threads already owned by other
+    # Codex processes from begun.
+    begun_unowned = None if begun is None else [x for x in begun if (q['home'], x) not in others]
+    fresh = '1' if q['sub'] == '' and not q['any'] and not tid and begun_unowned is not None and len(begun_unowned) == 0 and (not tmux or live_other == 0) else '0'
     # (Of its name, other live conversations of its folder: a title is no word on which of them.)
     same = 0
     if name:

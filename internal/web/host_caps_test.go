@@ -389,6 +389,55 @@ exit 2
 				t.Fatalf("fish codex did not run: err=%v got=%q", err, string(got))
 			}
 		})
+
+		// 3. Multi-version nvm/fnm: selects highest semver Node (v22.23.1 over v20.19.4 and v9.11.2),
+		//    prefers ~/.nvm/alias/default when configured, while keeping CLIs in older Node dirs discoverable.
+		t.Run("nvm_multi_version_highest_and_default_alias", func(t *testing.T) {
+			home := t.TempDir()
+			for _, ver := range []string{"v9.11.2", "v20.19.4", "v22.23.1"} {
+				binDir := filepath.Join(home, ".nvm", "versions", "node", ver, "bin")
+				mkBin(t, filepath.Join(binDir, "node"), 0o755)
+				if err := os.WriteFile(filepath.Join(binDir, "node"), []byte("#!/bin/sh\necho "+ver+"\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Put a CLI only inside the older v20.19.4 dir to confirm it remains discoverable.
+			mkBin(t, filepath.Join(home, ".nvm", "versions", "node", "v20.19.4", "bin", "devin"), 0o755)
+
+			runNode := func() (nodeVer, devinPath string) {
+				t.Helper()
+				script := agentSupplementPathBody + "\nexport PATH\nprintf '%s|%s\\n' \"$(node)\" \"$(command -v devin)\"\n"
+				c := exec.Command(shPath, "-c", script)
+				c.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+				out, err := c.CombinedOutput()
+				if err != nil {
+					t.Fatalf("agentSupplementPathBody failed: %v\n%s", err, out)
+				}
+				parts := strings.SplitN(strings.TrimSpace(string(out)), "|", 2)
+				if len(parts) != 2 {
+					t.Fatalf("unexpected output: %q", out)
+				}
+				return parts[0], parts[1]
+			}
+
+			// Without default alias -> highest semver v22.23.1 wins for `node`, devin in v20 still found.
+			gotVer, gotDevin := runNode()
+			if gotVer != "v22.23.1" || !strings.Contains(gotDevin, "v20.19.4") {
+				t.Fatalf("without alias: node=%q devin=%q, want v22.23.1 + devin in v20.19.4", gotVer, gotDevin)
+			}
+
+			// With ~/.nvm/alias/default -> "20" -> v20.19.4 wins for `node`.
+			if err := os.MkdirAll(filepath.Join(home, ".nvm", "alias"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(home, ".nvm", "alias", "default"), []byte("20\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			gotVer2, _ := runNode()
+			if gotVer2 != "v20.19.4" {
+				t.Fatalf("with default alias '20': node=%q, want v20.19.4", gotVer2)
+			}
+		})
 	})
 }
 

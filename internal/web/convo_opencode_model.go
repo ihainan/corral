@@ -31,8 +31,10 @@ var (
 	ocModelIDRe  = regexp.MustCompile(`^[A-Za-z0-9._:/-]{1,120}$`)
 	ocVariantRe  = regexp.MustCompile(`^(?:default|none|minimal|low|medium|high|xhigh|max)$`)
 
-	ocSettleTries = 5
-	ocSettleGap   = 350 * time.Millisecond
+	ocSettleTries      = 5
+	ocSettleGap        = 350 * time.Millisecond
+	ocCleanupStableGap = 300 * time.Millisecond
+	ocCleanupTimeout   = 6 * time.Second
 
 	maxOCPickerMove  = 20
 	maxOCCleanupStep = 5
@@ -610,8 +612,7 @@ type ocModelPicker struct {
 
 type ocModelIO struct {
 	look    func() (screen, rawDigest string, err error)
-	command func(text, rawDigest string) error // gated with rawlook:<rawDigest> (submits with Enter)
-	typeRaw func(text, rawDigest string) error // gated with rawlook:<rawDigest> (paste filter text without Enter)
+	typeRaw func(text, rawDigest string) error // gated with rawlook:<rawDigest> (paste without Enter)
 	key     func(key, rawDigest string) error  // gated with rawlook:<rawDigest>
 }
 
@@ -691,6 +692,10 @@ func sliceRunes(s string, start, end int) string {
 
 // ocModalRowBGSig returns the dominant background/inverse SGR signature for
 // visible characters inside rune columns [leftCol, rightCol) of an ANSI line.
+//
+// Known limitation: `sgr` matches semicolon-separated SGR parameters (e.g.
+// `38;2;r;g;b`, `48;2;r;g;b`, `38;5;n`); colon-separated extended SGR subparams
+// (`38:2::r:g:b`) are not handled because real tested terminals emit semicolons.
 func ocModalRowBGSig(rawLine string, leftCol, rightCol int) string {
 	bg := ""
 	inv := false
@@ -989,32 +994,72 @@ func ocModelPickerOpen(screen string) bool {
 	return parseOCModelPicker(screen).Open
 }
 
-// ocAnyDialogOpen reports whether ANY OpenCode 2 modal/picker dialog
+// ocAnyDialogOpen reports whether ANY OpenCode 2 centered modal/picker dialog
 // ("Select model", "Select variant", "Commands", "Select agent", etc.) is
-// currently open on screen, checking strictly within the modal region so
-// unrelated chat history words never hide or falsely trigger a modal.
+// currently open on screen. Strictly requires OpenCode's centered modal header
+// structure (wide gap >= 8 spaces between title and right-aligned "esc",
+// nothing after "esc" on that line, positioned above the bottom input box when
+// present) plus structural modal content inside [leftCol, rightCol), so normal
+// prose like "Commands  esc" in conversation output is never misclassified.
 func ocAnyDialogOpen(screen string) bool {
 	if ocModelPickerOpen(screen) {
 		return true
 	}
 	plain := ocStripScreen(screen)
 	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
+	edge := ocEdge(lines)
 	for i, line := range lines {
+		// When the bottom input box is visible, an OpenCode modal overlays above it.
+		if edge >= 0 && i >= edge-3 {
+			continue
+		}
 		mloc := ocHeaderAnyDialogRe.FindStringIndex(line)
 		if mloc == nil {
 			continue
 		}
-		eloc := ocHeaderEscRe.FindStringIndex(line[mloc[1]:])
+		// Centered modal header: title must be preceded only by whitespace (or box edge),
+		// never mid-sentence prose.
+		lead := strings.TrimLeft(line[:mloc[0]], " \t")
+		if lead != "" && lead != "│" && lead != "┃" && lead != "╭" && lead != "┌" {
+			continue
+		}
+		afterTitle := line[mloc[1]:]
+		eloc := ocHeaderEscRe.FindStringIndex(afterTitle)
 		if eloc == nil {
+			continue
+		}
+		// Require a genuine modal-width gap (>= 8 spaces) between title and right-aligned "esc",
+		// and no prose trailing after "esc" on the header line.
+		between := afterTitle[:eloc[0]]
+		escPart := afterTitle[eloc[0]:eloc[1]]
+		trailing := strings.TrimSpace(afterTitle[eloc[1]:])
+		if trailing != "" && trailing != "│" && trailing != "┃" && trailing != "╮" && trailing != "┐" {
+			continue
+		}
+		gapSpaces := len([]rune(between)) + len([]rune(escPart)) - len([]rune(strings.TrimLeft(escPart, " \t")))
+		if gapSpaces < 8 {
 			continue
 		}
 		titleCol := len([]rune(line[:mloc[0]]))
 		escEnd := len([]rune(line[:mloc[1]+eloc[1]]))
+		if escEnd-titleCol < 24 {
+			continue
+		}
 		leftCol := max(0, titleCol-3)
 		rightCol := escEnd + 2
-		// Confirm modal body right underneath inside [leftCol, rightCol):
-		// footer, "No results", search line, or non-box option line.
-		for j := i + 1; j < len(lines) && j <= i+30; j++ {
+		// Confirm structural modal interior strictly inside [leftCol, rightCol)
+		// (above the input box edge when present).
+		limit := min(len(lines), i+32)
+		if edge >= 0 && edge-3 < limit {
+			limit = edge - 3
+		}
+		firstLine := ""
+		if i+1 < limit {
+			firstLine = strings.TrimSpace(sliceRunes(lines[i+1], leftCol, rightCol))
+		}
+		hasSearchHead := strings.EqualFold(firstLine, "search") || strings.HasPrefix(strings.ToLower(firstLine), "search:")
+		hasOptionRow := false
+		for j := i + 1; j < limit; j++ {
 			cell := strings.TrimSpace(sliceRunes(lines[j], leftCol, rightCol))
 			if cell == "" {
 				continue
@@ -1023,13 +1068,15 @@ func ocAnyDialogOpen(screen string) bool {
 			if isOCModalFooterLine(cell) ||
 				strings.Contains(low, "no results") ||
 				strings.Contains(low, "no models found") ||
-				strings.Contains(low, "no variants") ||
-				strings.EqualFold(cell, "search") ||
-				strings.HasPrefix(low, "search:") ||
-				j == i+1 && !strings.HasPrefix(cell, "┃") && !strings.HasPrefix(cell, "╹") {
+				strings.Contains(low, "no variants") {
 				return true
 			}
-			break
+			if j > i+1 && (strings.HasPrefix(cell, "●") || strings.Contains(low, "ctrl+") || len(ocColSplitRe.Split(cell, -1)) >= 2) {
+				hasOptionRow = true
+			}
+		}
+		if hasSearchHead && hasOptionRow {
+			return true
 		}
 	}
 	return false
@@ -1123,24 +1170,114 @@ func ocBuildPickerQuery(target ocModelTarget) string {
 	return q
 }
 
-// cleanupOC closes any open OpenCode modal ("Select model", "Select variant",
-// etc.) using exact raw-ANSI-gated Escape presses and verifies via screen read
-// that the modal actually closed and the prompt is idle again. If it cannot
-// confirm closure, wraps errOCPickerStuck.
-func cleanupOC(undo ocModelIO, origErr error) error {
-	for step := 0; step < maxOCCleanupStep; step++ {
-		scr, rawDigest, lerr := undo.look()
-		if lerr != nil {
-			return fmt.Errorf("%w: %w", errOCPickerStuck, origErr)
+// ocInputHoldsText reports whether OpenCode 2's bottom input box is visible
+// (not replaced by a permission/question prompt) and holds exactly wantText.
+func ocInputHoldsText(screen, wantText string) bool {
+	if ocAnyDialogOpen(screen) {
+		return false
+	}
+	plain := ocStripScreen(screen)
+	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
+	edge := ocEdge(lines)
+	if edge < 4 {
+		return false
+	}
+	width := len([]rune(strings.TrimRight(lines[edge], " ")))
+	in := func(i int) (string, bool) {
+		l := []rune(lines[i])
+		if len(l) > width {
+			l = l[:width]
 		}
+		t := strings.TrimLeft(string(l), " ")
+		if !strings.HasPrefix(t, "┃") {
+			return "", false
+		}
+		return strings.TrimSpace(strings.TrimPrefix(t, "┃")), true
+	}
+	if model, ok := in(edge - 1); !ok || !strings.Contains(model, " · ") {
+		return false
+	}
+	top := edge - 2
+	for top > 0 {
+		if _, ok := in(top - 1); !ok {
+			break
+		}
+		top--
+	}
+	if edge-2-top < 2 {
+		return false
+	}
+	var parts []string
+	for i := top; i <= edge-2; i++ {
+		t, _ := in(i)
+		if t != "" {
+			parts = append(parts, t)
+		}
+	}
+	return strings.TrimSpace(strings.Join(parts, " ")) == strings.TrimSpace(wantText)
+}
+
+func waitGroupCtx(ctx context.Context, wg *sync.WaitGroup) error {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// cleanupOC closes any open OpenCode modal ("Select model", "Select variant",
+// etc.) using exact raw-ANSI-gated Escape presses and verifies via two
+// consecutive identical idle screen reads (separated by ocCleanupStableGap)
+// that no delayed modal is still open. If it cannot confirm closure, wraps
+// errOCPickerStuck.
+func cleanupOC(undo ocModelIO, origErr error) error {
+	confirmIdle := func(scr, rawDigest string) (nextScr, nextDigest string, stable bool, err error) {
+		if ocAnyDialogOpen(scr) || ocIdleInput(ocStripScreen(scr)) != nil {
+			return scr, rawDigest, false, nil
+		}
+		time.Sleep(ocCleanupStableGap)
+		scr2, dig2, lerr := undo.look()
+		if lerr != nil {
+			return "", "", false, lerr
+		}
+		if dig2 == rawDigest && !ocAnyDialogOpen(scr2) && ocIdleInput(ocStripScreen(scr2)) == nil {
+			return scr2, dig2, true, nil
+		}
+		return scr2, dig2, false, nil
+	}
+
+	scr, rawDigest, lerr := undo.look()
+	if lerr != nil {
+		return fmt.Errorf("%w: %w", errOCPickerStuck, origErr)
+	}
+	for step := 0; step < maxOCCleanupStep; step++ {
 		if !ocAnyDialogOpen(scr) && ocIdleInput(ocStripScreen(scr)) == nil {
-			return origErr
+			var stable bool
+			scr, rawDigest, stable, lerr = confirmIdle(scr, rawDigest)
+			if lerr != nil {
+				return fmt.Errorf("%w: %w", errOCPickerStuck, origErr)
+			}
+			if stable {
+				return origErr
+			}
+			// Screen changed (e.g. delayed modal painted): re-evaluate in loop.
+			continue
 		}
 		if !ocAnyDialogOpen(scr) {
 			return fmt.Errorf("%w: %w", errOCPickerStuck, origErr)
 		}
 		if kerr := undo.key("esc", rawDigest); kerr != nil {
 			if screenRefused(kerr) {
+				scr, rawDigest, lerr = undo.look()
+				if lerr != nil {
+					return fmt.Errorf("%w: %w", errOCPickerStuck, origErr)
+				}
 				continue
 			}
 			return fmt.Errorf("%w: %w", errOCPickerStuck, origErr)
@@ -1152,14 +1289,25 @@ func cleanupOC(undo ocModelIO, origErr error) error {
 			return fmt.Errorf("%w: %w", errOCPickerStuck, origErr)
 		}
 		if !ocAnyDialogOpen(nextScr) && ocIdleInput(ocStripScreen(nextScr)) == nil {
-			return origErr
+			var stable bool
+			scr, rawDigest, stable, lerr = confirmIdle(nextScr, nextDigest)
+			if lerr != nil {
+				return fmt.Errorf("%w: %w", errOCPickerStuck, origErr)
+			}
+			if stable {
+				return origErr
+			}
+			continue
 		}
 		if nextDigest == rawDigest {
 			return fmt.Errorf("%w: %w", errOCPickerStuck, origErr)
 		}
+		scr, rawDigest = nextScr, nextDigest
 	}
-	if scr, _, lerr := undo.look(); lerr == nil && !ocAnyDialogOpen(scr) && ocIdleInput(ocStripScreen(scr)) == nil {
-		return origErr
+	if !ocAnyDialogOpen(scr) && ocIdleInput(ocStripScreen(scr)) == nil {
+		if _, _, stable, err := confirmIdle(scr, rawDigest); err == nil && stable {
+			return origErr
+		}
 	}
 	return fmt.Errorf("%w: %w", errOCPickerStuck, origErr)
 }
@@ -1181,19 +1329,36 @@ func ocModelPickerFlow(do, undo ocModelIO, target ocModelTarget, wantEffort stri
 	}
 	// Already strictly on the target model + provider? Skip opening /models.
 	if matched, curEff := ocScreenMatchesTarget(scr, target); !matched {
-		if err := do.command("/models", rawDigest); err != nil {
-			// If refused before typing (screen changed beforehand), don't send Esc
-			// into whatever the user opened; for any other error (transport, timeout,
-			// etc.) the command may have opened /models, so always run cleanup.
+		// Step 1a: Paste "/models" without Enter, gated on exact raw-ANSI idle screen.
+		if err := do.typeRaw("/models", rawDigest); err != nil {
 			if screenRefused(err) {
 				return "", err
 			}
 			return out(err)
 		}
 		var digest string
-		scr, digest, err = do.settle(ocModelPickerOpen)
+		scr, digest, err = do.settle(func(s string) bool {
+			return ocModelPickerOpen(s) || ocInputHoldsText(s, "/models")
+		})
 		if err != nil {
 			return out(err)
+		}
+		// Step 1b: Press Enter ONLY while the exact raw-ANSI screen shows "/models"
+		// in the input box (never pressing Enter if an approval/dialog appeared).
+		if !ocModelPickerOpen(scr) {
+			if !ocInputHoldsText(scr, "/models") {
+				return out(errScreen)
+			}
+			if err := do.key("enter", digest); err != nil {
+				if screenRefused(err) {
+					return "", err
+				}
+				return out(err)
+			}
+			scr, digest, err = do.settle(ocModelPickerOpen)
+			if err != nil {
+				return out(err)
+			}
 		}
 		pk := parseOCModelPicker(scr)
 		if !pk.Open {
@@ -1425,8 +1590,7 @@ func (s *Server) makeOCModelIO(ctx context.Context, sess *term.Session, pane, so
 		return err
 	}
 	do = ocModelIO{
-		look:    func() (string, string, error) { return lookWith(ctx) },
-		command: func(text, rawDigest string) error { return runWith(ctx, "rawlook:"+rawDigest, "", nil, text) },
+		look: func() (string, string, error) { return lookWith(ctx) },
 		typeRaw: func(text, rawDigest string) error {
 			return runWith(ctx, "rawlook:"+rawDigest, strconv.Itoa(len(text))+"-", nil, text)
 		},
@@ -1436,15 +1600,19 @@ func (s *Server) makeOCModelIO(ctx context.Context, sess *term.Session, pane, so
 	}
 	undo = ocModelIO{
 		look: func() (string, string, error) {
-			running.Wait()
-			lctx, lcancel := context.WithTimeout(context.WithoutCancel(ctx), 6*time.Second)
+			lctx, lcancel := context.WithTimeout(context.WithoutCancel(ctx), ocCleanupTimeout)
 			defer lcancel()
+			if err := waitGroupCtx(lctx, running); err != nil {
+				return "", "", err
+			}
 			return lookWith(lctx)
 		},
 		key: func(k, rawDigest string) error {
-			running.Wait()
-			lctx, lcancel := context.WithTimeout(context.WithoutCancel(ctx), 6*time.Second)
+			lctx, lcancel := context.WithTimeout(context.WithoutCancel(ctx), ocCleanupTimeout)
 			defer lcancel()
+			if err := waitGroupCtx(lctx, running); err != nil {
+				return err
+			}
 			return runWith(lctx, "rawlook:"+rawDigest, "", []string{keyName(k)}, "")
 		},
 	}

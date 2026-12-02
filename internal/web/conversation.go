@@ -5874,12 +5874,14 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			turn = release
 		}
 	}
-	// (A message or a stop to a herdr pane's Codex: its process and thread
-	// told by a short look begun now (codexFront), not a scan of every
-	// process on the host — seconds a press. Where that look does not tell
-	// it for sure: the scan, as before.)
+	// (A press to a herdr pane's Codex — send, interrupt, model/models, mode,
+	// effort, command: its process and thread told by the same short look
+	// (codexFront), not a full scan of every process on the host. Using the
+	// same identity path for model switching as for sending avoids spurious
+	// 409 agent_changed when a Codex thread is bound by pane title. Where that
+	// look does not tell it for sure: the scan, as before.)
 	var front *convoProc
-	if (what == "send" || what == "interrupt") && sess.CurrentPersistence() == "herdr" {
+	if codexFrontAction(what) && sess.CurrentPersistence() == "herdr" {
 		tFast := time.Now()
 		front = s.codexFront(ctx, sess, socket, b.Pane)
 		if front != nil {
@@ -7615,6 +7617,17 @@ func pressSlotWait(what string) time.Duration {
 		return 0
 	}
 	return 2 * time.Second
+}
+
+// codexFrontAction reports whether a convoPress action on a herdr Codex pane
+// should use the fast codexFront identity check (matching send) rather than
+// falling through to convoBound's full-host scan.
+func codexFrontAction(what string) bool {
+	switch what {
+	case "send", "send_now", "interrupt", "model", "models", "mode", "effort", "command":
+		return true
+	}
+	return false
 }
 
 // codexStillFresh: pane's Codex (pid, start) has begun no conversation yet,
