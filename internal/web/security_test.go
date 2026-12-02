@@ -653,6 +653,77 @@ func TestApprovalMenuEnterUsesSingleVerifier(t *testing.T) {
 	}
 }
 
+// TestDoneSuppressionAndInterruptUseWhitelistGate enforces that ALL completion
+// notification suppression and round-interrupted marking in internal/web goes
+// strictly through the whitelist gate in notify_gate.go (mayMarkRoundInterrupted
+// / maySuppressDone, which require live-read, complete, positive evidence bound
+// to round > 0 matching the pane's current round). Direct calls to legacy
+// markPaneInterrupted* / suppressPaneDone* helpers or low-level seenRounds
+// mutators outside notify_gate.go fail CI.
+func TestDoneSuppressionAndInterruptUseWhitelistGate(t *testing.T) {
+	forbiddenAnywhere := regexp.MustCompile(`\b(?:markPaneInterrupted\w*|suppressPaneDone\w*|suppressCurrentPaneDone|markCurrentInterrupted|suppressCurrentDone)\s*\(`)
+	gateOnlyMutator := regexp.MustCompile(`\b(?:markInterruptedRound|suppressDoneRound|suppressNextDone)\s*\(`)
+	mustUseGate := map[string]bool{
+		"notify.go":       false,
+		"herdr.go":        false,
+		"conversation.go": false,
+	}
+	dir, err := filepath.Abs(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundGate := false
+	for _, ent := range entries {
+		name := ent.Name()
+		if ent.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		b, rerr := os.ReadFile(filepath.Join(dir, name))
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		src := string(b)
+		if name == "notify_gate.go" {
+			foundGate = true
+			if !strings.Contains(src, "func (s *Server) mayMarkRoundInterrupted(") || !strings.Contains(src, "func (s *Server) maySuppressDone(") {
+				t.Errorf("notify_gate.go must define both mayMarkRoundInterrupted and maySuppressDone")
+			}
+		}
+		if _, tracked := mustUseGate[name]; tracked && (strings.Contains(src, "mayMarkRoundInterrupted(") || strings.Contains(src, "maySuppressDone(")) {
+			mustUseGate[name] = true
+		}
+		for i, line := range strings.Split(src, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "//") {
+				continue
+			}
+			if forbiddenAnywhere.MatchString(trimmed) {
+				t.Errorf("forbidden direct suppression/interrupt helper in %s:%d (must route through mayMarkRoundInterrupted/maySuppressDone): %s", name, i+1, trimmed)
+			}
+			if gateOnlyMutator.MatchString(trimmed) {
+				// Allowed ONLY inside notify_gate.go (the whitelist gate itself)
+				// and the method declarations in herdr_seen.go.
+				isDecl := name == "herdr_seen.go" && strings.HasPrefix(trimmed, "func (r *seenRounds) ")
+				if name != "notify_gate.go" && !isDecl {
+					t.Errorf("direct seenRounds suppression/interrupt mutator outside notify_gate.go in %s:%d: %s", name, i+1, trimmed)
+				}
+			}
+		}
+	}
+	if !foundGate {
+		t.Fatal("notify_gate.go not found in internal/web")
+	}
+	for name, used := range mustUseGate {
+		if !used {
+			t.Errorf("%s must route suppression/interrupt decisions through mayMarkRoundInterrupted / maySuppressDone", name)
+		}
+	}
+}
+
 // Cross-site requests and sockets are refused.
 func TestCrossSiteRequestsAreRefused(t *testing.T) {
 	h := newHarness(t)

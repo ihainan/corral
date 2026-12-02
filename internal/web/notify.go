@@ -925,37 +925,9 @@ func (s *Server) setPaneWaitKind(sessionID, paneID string, kind waitKind) {
 	}
 }
 
-func (s *Server) suppressCurrentPaneDone(sessionID, paneID string) {
-	s.suppressPaneDoneRound(sessionID, paneID, 0)
-}
-
-func (s *Server) suppressPaneDoneRound(sessionID, paneID string, round int64) bool {
-	if s == nil || sessionID == "" || paneID == "" {
-		return false
-	}
-	if rs := s.herdrSocks.roundsOf(sessionID); rs != nil {
-		return rs.suppressDoneRound(paneID, round)
-	}
-	return false
-}
-
-func (s *Server) markPaneInterrupted(sessionID, paneID string) {
-	s.markPaneInterruptedRound(sessionID, paneID, 0)
-}
-
-func (s *Server) markPaneInterruptedRound(sessionID, paneID string, round int64) bool {
-	if s == nil || sessionID == "" || paneID == "" {
-		return false
-	}
-	if rs := s.herdrSocks.roundsOf(sessionID); rs != nil {
-		return rs.markInterruptedRound(paneID, round)
-	}
-	return false
-}
-
 // startupDoneProbeHook is an optional test seam returning the live pane screen
 // and an optional hasUser override (+1 has user turn, -1 confirmed no user turn,
-// 0 unknown) for shouldSuppressStartupDone.
+// 0 unknown) for startupSuppressEvidence.
 var (
 	startupDoneProbeMu sync.RWMutex
 	startupDoneProbeFn func(sess *term.Session, pane herdr.Pane) (screen string, hasUser int, ok bool)
@@ -1012,69 +984,6 @@ func (s *Server) readPaneScreenForStartupCheck(ctx context.Context, sess *term.S
 		return ""
 	}
 	return shown
-}
-
-// shouldSuppressStartupDone decides at the exact moment a Done notification or
-// "done" badge is evaluated whether it belongs to startup (never relying on
-// keystroke timing windows or sticky startup flags):
-//   - If the agent already has a user turn (from outcome, cached conversation,
-//     or test hook), NEVER suppress — no startup heuristic may override it.
-//   - Otherwise suppress ONLY when the live screen shows a structured startup
-//     card (trust / update / login menu, never plain-text question fallback) OR
-//     when a deterministically bound log/fresh check confirmed zero user turns.
-//   - When uncertain (unbound log, broken chain, read failure), return false so
-//     real completion notifications are never silently dropped.
-func (s *Server) shouldSuppressStartupDone(ctx context.Context, sess *term.Session, pane herdr.Pane, outcome turnOutcome) bool {
-	if s == nil || sess == nil {
-		return false
-	}
-	var liveScreen string
-	hookHasUser := 0
-	hookUsed := false
-	if hook := getStartupDoneProbeHook(); hook != nil {
-		if scr, hu, ok := hook(sess, pane); ok {
-			liveScreen = scr
-			hookHasUser = hu
-			hookUsed = true
-		}
-	}
-	// Existing user turn always wins: no startup screen check may override it.
-	if hookHasUser > 0 {
-		return false
-	}
-	if outcome.said != "" || outcome.failKind != "" || outcome.hasUserTurn {
-		return false
-	}
-	if st := s.convos.peek(sess.ID + "\x00" + pane.ID); st != nil {
-		st.mu.Lock()
-		hasUser := st.parser != nil && st.reason == "" && convoHasUserTurn(st.parser)
-		st.mu.Unlock()
-		if hasUser {
-			return false
-		}
-	}
-	if !hookUsed {
-		liveScreen = s.readPaneScreenForStartupCheck(ctx, sess, pane)
-	}
-	if strings.TrimSpace(liveScreen) != "" && isStartupPromptScreen(pane.Agent, liveScreen) {
-		return true
-	}
-	if hookHasUser < 0 {
-		return true
-	}
-	if outcome.checkedNoUser {
-		return true
-	}
-	return false
-}
-
-func (s *Server) suppressPaneDone(sessionID, paneID string, ttl time.Duration) {
-	if s == nil || sessionID == "" || paneID == "" {
-		return
-	}
-	if rs := s.herdrSocks.roundsOf(sessionID); rs != nil {
-		rs.suppressNextDone(paneID, ttl)
-	}
 }
 
 func (s *Server) clearPaneDoneSuppress(sessionID, paneID string) {
@@ -1269,16 +1178,12 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 						return
 					}
 					if outcome.interrupted {
-						if outcome.round == round {
-							s.markPaneInterruptedRound(sess.ID, tr.Pane.ID, round)
+						if s.mayMarkRoundInterrupted(sess.ID, tr.Pane.ID, round, outcome.interruptEv) {
+							s.replaceAlert(sess.OwnerID, al, note, false)
+							return
 						}
-						s.replaceAlert(sess.OwnerID, al, note, false)
-						return
 					}
-					if s.shouldSuppressStartupDone(context.Background(), sess, tr.Pane, outcome) {
-						if !moved() && still() {
-							s.suppressPaneDoneRound(sess.ID, tr.Pane.ID, round)
-						}
+					if ev := s.startupSuppressEvidence(context.Background(), sess, tr.Pane, round, outcome); s.maySuppressDone(sess.ID, tr.Pane.ID, round, ev) {
 						s.replaceAlert(sess.OwnerID, al, note, false)
 						return
 					}
@@ -1410,18 +1315,14 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				return
 			}
 			if outcome.interrupted {
-				if outcome.round == round {
-					s.markPaneInterruptedRound(sess.ID, tr.Pane.ID, round)
+				if s.mayMarkRoundInterrupted(sess.ID, tr.Pane.ID, round, outcome.interruptEv) {
+					return
 				}
-				return
 			}
 			if s.isPaneDoneSuppressed(sess.ID, tr.Pane.ID, round) {
 				return
 			}
-			if s.shouldSuppressStartupDone(context.Background(), sess, tr.Pane, outcome) {
-				if still() {
-					s.suppressPaneDoneRound(sess.ID, tr.Pane.ID, round)
-				}
+			if ev := s.startupSuppressEvidence(context.Background(), sess, tr.Pane, round, outcome); s.maySuppressDone(sess.ID, tr.Pane.ID, round, ev) {
 				return
 			}
 			var note notify.Note
