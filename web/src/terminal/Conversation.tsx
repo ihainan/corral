@@ -9,7 +9,7 @@ import { setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/Settings'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
-import { allChildrenByParent, asHeld, buildAgentGroups, childProgressOf, dayStart, FOLDED, foldAt, hasBgCli, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, showMobileChildProgress, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
+import { allChildrenByParent, asHeld, buildAgentGroups, childProgressOf, dayStart, FOLDED, foldAt, hasBgCli, IDLE_CHILDREN_KEEP, idleFoldKey, idleFoldLabelKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, showMobileChildProgress, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
 import { agentStatusMark, buildWorkItems, conversationRunningItems, filterHostCmds, isHostTitleCut, resolveBgCmdPanel, stampAgeMs, type BgCmdExitInfo, type RedirectFile } from './sideState'
 import { copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
 import { setSuppressedAlertTargets } from '../components/inPageAlertSuppress'
@@ -6283,8 +6283,8 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                           )}
                           <span className="convo-idle-fold-label">
                             {canCollapseIdle
-                              ? t('convo.lineage.idleFoldLess')
-                              : t(foldedIdleCount === 1 ? 'convo.lineage.idleFold1' : 'convo.lineage.idleFold', { n: foldedIdleCount })}
+                              ? t(idleFoldLabelKey(idleSplit!.collapsibleCmdCount, idleSplit!.collapsibleAgentCount, true))
+                              : t(idleFoldLabelKey(idleSplit!.foldedCmdCount, idleSplit!.foldedAgentCount, false), { n: foldedIdleCount })}
                           </span>
                         </button>
                       </div>

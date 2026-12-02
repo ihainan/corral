@@ -325,10 +325,10 @@ export function rowFailedOf(
   return (!r.lost && !r.bg && (st === 'done' || st === 'idle') && r.a.failed) || undefined
 }
 
-// Idle child row folding under an expanded parent: when more than 2 idle,
+// Idle child row folding under an expanded parent: when more than 2 idle/ended,
 // non-current, non-split, non-pinned, non-failed, non-working, non-blocked
-// children exist, keep the first 2 individually and fold the excess into one
-// expandable row.
+// children exist, keep the 2 most recently finished/active ones visible and
+// fold the older ones into one expandable row.
 export const IDLE_CHILDREN_KEEP = 2
 
 export const idleFoldKey = (parentKey: string) => `idle-fold:${parentKey}`
@@ -342,27 +342,38 @@ export function isFoldableIdleChild(r: ConvoListRow): boolean {
   return st === 'idle' || st === 'done'
 }
 
+const rowFoldRecency = (r: ConvoListRow): number =>
+  r.since && r.since > 0 ? r.since : r.createdAt && r.createdAt > 0 ? r.createdAt : 0
+
+const taskFoldRecency = (t: RowTask): number =>
+  t.endedAt && t.endedAt > 0 ? t.endedAt : t.since && t.since > 0 ? t.since : 0
+
+function pickNewestFoldableIndices(foldables: readonly { index: number; recency: number }[], keep: number): Set<number> {
+  const ranked = [...foldables].sort((a, b) => b.recency - a.recency || b.index - a.index)
+  const kept = new Set<number>()
+  for (let i = 0; i < Math.min(keep, ranked.length); i++) kept.add(ranked[i].index)
+  return kept
+}
+
 export function splitIdleChildren(
   kids: readonly ConvoListRow[],
   expanded: boolean,
 ): { visible: ConvoListRow[]; folded: ConvoListRow[]; foldableCount: number } {
-  let foldableCount = 0
-  for (const k of kids) if (isFoldableIdleChild(k)) foldableCount++
+  const foldables: { index: number; recency: number }[] = []
+  for (let i = 0; i < kids.length; i++) {
+    if (isFoldableIdleChild(kids[i])) foldables.push({ index: i, recency: rowFoldRecency(kids[i]) })
+  }
+  const foldableCount = foldables.length
   if (expanded || foldableCount <= IDLE_CHILDREN_KEEP) {
     return { visible: [...kids], folded: [], foldableCount }
   }
+  const keepIdx = pickNewestFoldableIndices(foldables, IDLE_CHILDREN_KEEP)
   const visible: ConvoListRow[] = []
   const folded: ConvoListRow[] = []
-  let keptIdle = 0
-  for (const k of kids) {
-    if (!isFoldableIdleChild(k)) {
-      visible.push(k)
-    } else if (keptIdle < IDLE_CHILDREN_KEEP) {
-      visible.push(k)
-      keptIdle++
-    } else {
-      folded.push(k)
-    }
+  for (let i = 0; i < kids.length; i++) {
+    const k = kids[i]
+    if (!isFoldableIdleChild(k) || keepIdx.has(i)) visible.push(k)
+    else folded.push(k)
   }
   return { visible, folded, foldableCount }
 }
@@ -401,29 +412,93 @@ export function mergeAndSortChildren(kids: readonly ConvoListRow[], tasks: reado
 export const isFoldableChildEntry = (e: ChildRowEntry): boolean =>
   e.kind === 'row' ? isFoldableIdleChild(e.row) : isFoldableIdleTask(e.task)
 
+const childEntryFoldRecency = (e: ChildRowEntry): number =>
+  e.kind === 'row' ? rowFoldRecency(e.row) : taskFoldRecency(e.task)
+
+const isCmdChildEntry = (e: ChildRowEntry): boolean => e.kind === 'task' && e.task.kind === 'cmd'
+
+export function idleFoldLabelKey(cmdCount: number, agentCount: number, expanded: boolean): I18nKey {
+  const total = cmdCount + agentCount
+  if (cmdCount > 0 && agentCount === 0) {
+    if (expanded) return 'convo.lineage.idleFoldCmdsLess'
+    return total === 1 ? 'convo.lineage.idleFoldCmds1' : 'convo.lineage.idleFoldCmds'
+  }
+  if (cmdCount > 0 && agentCount > 0) {
+    if (expanded) return 'convo.lineage.idleFoldMixedLess'
+    return total === 1 ? 'convo.lineage.idleFoldMixed1' : 'convo.lineage.idleFoldMixed'
+  }
+  if (expanded) return 'convo.lineage.idleFoldLess'
+  return total === 1 ? 'convo.lineage.idleFold1' : 'convo.lineage.idleFold'
+}
+
 export function splitIdleChildEntries(
   entries: readonly ChildRowEntry[],
   expanded: boolean,
-): { visible: ChildRowEntry[]; foldedCount: number; foldableCount: number } {
-  let foldableCount = 0
-  for (const e of entries) if (isFoldableChildEntry(e)) foldableCount++
-  if (expanded || foldableCount <= IDLE_CHILDREN_KEEP) {
-    return { visible: [...entries], foldedCount: 0, foldableCount }
+): {
+  visible: ChildRowEntry[]
+  folded: ChildRowEntry[]
+  foldedCount: number
+  foldedCmdCount: number
+  foldedAgentCount: number
+  collapsibleCmdCount: number
+  collapsibleAgentCount: number
+  foldableCount: number
+  foldableCmdCount: number
+  foldableAgentCount: number
+} {
+  const foldables: { index: number; recency: number }[] = []
+  let foldableCmdCount = 0
+  let foldableAgentCount = 0
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i]
+    if (!isFoldableChildEntry(e)) continue
+    foldables.push({ index: i, recency: childEntryFoldRecency(e) })
+    if (isCmdChildEntry(e)) foldableCmdCount++
+    else foldableAgentCount++
   }
-  const visible: ChildRowEntry[] = []
-  let keptIdle = 0
-  let foldedCount = 0
-  for (const e of entries) {
-    if (!isFoldableChildEntry(e)) {
-      visible.push(e)
-    } else if (keptIdle < IDLE_CHILDREN_KEEP) {
-      visible.push(e)
-      keptIdle++
-    } else {
-      foldedCount++
+  const foldableCount = foldables.length
+  if (foldableCount <= IDLE_CHILDREN_KEEP) {
+    return {
+      visible: [...entries],
+      folded: [],
+      foldedCount: 0,
+      foldedCmdCount: 0,
+      foldedAgentCount: 0,
+      collapsibleCmdCount: 0,
+      collapsibleAgentCount: 0,
+      foldableCount,
+      foldableCmdCount,
+      foldableAgentCount,
     }
   }
-  return { visible, foldedCount, foldableCount }
+  const keepIdx = pickNewestFoldableIndices(foldables, IDLE_CHILDREN_KEEP)
+  const visible: ChildRowEntry[] = []
+  const folded: ChildRowEntry[] = []
+  let collapsibleCmdCount = 0
+  let collapsibleAgentCount = 0
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i]
+    if (!isFoldableChildEntry(e) || keepIdx.has(i)) {
+      visible.push(e)
+    } else {
+      if (isCmdChildEntry(e)) collapsibleCmdCount++
+      else collapsibleAgentCount++
+      if (!expanded) folded.push(e)
+      else visible.push(e)
+    }
+  }
+  return {
+    visible,
+    folded,
+    foldedCount: folded.length,
+    foldedCmdCount: expanded ? 0 : collapsibleCmdCount,
+    foldedAgentCount: expanded ? 0 : collapsibleAgentCount,
+    collapsibleCmdCount,
+    collapsibleAgentCount,
+    foldableCount,
+    foldableCmdCount,
+    foldableAgentCount,
+  }
 }
 
 // Ended background child tasks (live === false) share the exact same
@@ -435,37 +510,18 @@ export function splitIdleChildRows(
   tasks: readonly RowTask[],
   expanded: boolean,
 ): { visibleTasks: RowTask[]; visibleKids: ConvoListRow[]; foldedCount: number; foldableCount: number } {
-  let foldableCount = 0
-  for (const t of tasks) if (isFoldableIdleTask(t)) foldableCount++
-  for (const k of kids) if (isFoldableIdleChild(k)) foldableCount++
-  if (expanded || foldableCount <= IDLE_CHILDREN_KEEP) {
-    return { visibleTasks: [...tasks], visibleKids: [...kids], foldedCount: 0, foldableCount }
-  }
+  const entries: ChildRowEntry[] = [
+    ...tasks.map((task): ChildRowEntry => ({ kind: 'task', task })),
+    ...kids.map((row): ChildRowEntry => ({ kind: 'row', row })),
+  ]
+  const res = splitIdleChildEntries(entries, expanded)
   const visibleTasks: RowTask[] = []
   const visibleKids: ConvoListRow[] = []
-  let keptIdle = 0
-  let foldedCount = 0
-  for (const t of tasks) {
-    if (!isFoldableIdleTask(t)) {
-      visibleTasks.push(t)
-    } else if (keptIdle < IDLE_CHILDREN_KEEP) {
-      visibleTasks.push(t)
-      keptIdle++
-    } else {
-      foldedCount++
-    }
+  for (const e of res.visible) {
+    if (e.kind === 'task') visibleTasks.push(e.task)
+    else visibleKids.push(e.row)
   }
-  for (const k of kids) {
-    if (!isFoldableIdleChild(k)) {
-      visibleKids.push(k)
-    } else if (keptIdle < IDLE_CHILDREN_KEEP) {
-      visibleKids.push(k)
-      keptIdle++
-    } else {
-      foldedCount++
-    }
-  }
-  return { visibleTasks, visibleKids, foldedCount, foldableCount }
+  return { visibleTasks, visibleKids, foldedCount: res.foldedCount, foldableCount: res.foldableCount }
 }
 
 // Mobile (< 760px) flat-list parent progress badge ("Subagents done/total").

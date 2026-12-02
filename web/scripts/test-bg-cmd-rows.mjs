@@ -17,6 +17,7 @@ const side = await loadTs('../src/terminal/sideState.ts')
 
 const {
   IDLE_CHILDREN_KEEP,
+  idleFoldLabelKey,
   rowTasks,
   splitRowTasks,
   rowMatchesQuery,
@@ -128,12 +129,13 @@ function makeRow(partial) {
     makeRow({ key: 'k-work', title: 'Working sub', status: 'working' }),
     makeRow({ key: 'k-idle', title: 'Idle sub', status: 'idle' }),
   ]
-  // 3 ended cmds + 1 idle sub = 4 foldable; keep 2 (end1, end2) and fold 2 (end3, k-idle).
+  // 3 ended cmds + 1 idle sub = 4 foldable; with equal/missing timestamps, keep the
+  // newest (last 2 in list order: end3, k-idle) and fold the older 2 (end1, end2).
   const folded = splitIdleChildRows(kids, tasks, false)
   assert.equal(folded.foldableCount, 4)
   assert.equal(folded.foldedCount, 2)
-  assert.deepEqual(folded.visibleTasks.map((x) => x.id), ['run1', 'end1', 'end2'])
-  assert.deepEqual(folded.visibleKids.map((k) => k.key), ['k-work'])
+  assert.deepEqual(folded.visibleTasks.map((x) => x.id), ['run1', 'end3'])
+  assert.deepEqual(folded.visibleKids.map((k) => k.key), ['k-work', 'k-idle'])
 
   // Expanded reveals all without dropping any.
   const expanded = splitIdleChildRows(kids, tasks, true)
@@ -534,13 +536,19 @@ function makeRow(partial) {
     'blocked subagent sorts first, then all children (subagents + bg cmds) by creation time ascending',
   )
   // 4 foldable idle/ended entries (sub-idle-1, cmd-end-1, sub-idle-2, cmd-end-2):
-  // keep first 2 in unified sorted order and fold the other 2.
+  // keep the 2 most recent (sub-idle-2 @ 4000, cmd-end-2 @ 4500) and fold the 2 older ones.
   const folded = splitIdleChildEntries(sorted, false)
   assert.equal(folded.foldableCount, 4)
   assert.equal(folded.foldedCount, 2)
+  assert.equal(folded.foldedCmdCount, 1)
+  assert.equal(folded.foldedAgentCount, 1)
   assert.deepEqual(
     folded.visible.map((e) => (e.kind === 'row' ? e.row.key : e.task.id)),
-    ['sub-blocked', 'sub-idle-1', 'cmd-end-1', 'cmd-run', 'sub-work'],
+    ['sub-blocked', 'cmd-run', 'sub-work', 'sub-idle-2', 'cmd-end-2'],
+  )
+  assert.deepEqual(
+    folded.folded.map((e) => (e.kind === 'row' ? e.row.key : e.task.id)),
+    ['sub-idle-1', 'cmd-end-1'],
   )
 }
 
@@ -843,6 +851,108 @@ function makeRow(partial) {
     endedAt: new Date(tEnd).toISOString(),
     durationMs: 15 * 60 * 1000 + 30 * 1000,
   })
+}
+
+// 15. Fix5: Idle/ended child folding keeps the newest IDLE_CHILDREN_KEEP by
+// finish/activity time (never folding running/pending children) and chooses
+// the fold label based on what is actually folded (commands vs subagents vs mixed).
+{
+  // (a) 4 ended commands + 1 newer idle subagent + 1 running cmd + 1 blocked subagent:
+  // Recency keeps the idle subagent (since: 5000) and the command that finished latest
+  // (cmd-early-start: since 1000, endedAt 6000) even though it started earliest!
+  // The 3 folded entries are all commands -> all-commands fold label.
+  const kids = [
+    makeRow({ key: 'sub-blocked', title: 'Blocked', status: 'blocked', liveStatus: 'blocked', createdAt: 500, since: 500 }),
+    makeRow({ key: 'sub-idle-new', title: 'Recent idle sub', status: 'idle', createdAt: 4500, since: 5000 }),
+  ]
+  const tasks = [
+    { kind: 'cmd', id: 'cmd-early-start', name: 'Started early, ended last', since: 1000, endedAt: 6000, live: false },
+    { kind: 'cmd', id: 'cmd-old-1', name: 'Old 1', since: 1500, endedAt: 2000, live: false },
+    { kind: 'cmd', id: 'cmd-old-2', name: 'Old 2', since: 2000, endedAt: 3000, live: false },
+    { kind: 'cmd', id: 'cmd-old-3', name: 'Old 3', since: 2500, endedAt: 4000, live: false },
+    { kind: 'cmd', id: 'cmd-live', name: 'Still running', since: 1200, live: true },
+  ]
+  const sorted = mergeAndSortChildren(kids, tasks)
+  const collapsed = splitIdleChildEntries(sorted, false)
+  assert.deepEqual(
+    collapsed.visible.map((e) => (e.kind === 'row' ? e.row.key : e.task.id)),
+    ['sub-blocked', 'cmd-early-start', 'cmd-live', 'sub-idle-new'],
+    'keeps blocked + running + newest 2 foldable (cmd-early-start by endedAt, sub-idle-new by since)',
+  )
+  assert.deepEqual(
+    collapsed.folded.map((e) => (e.kind === 'row' ? e.row.key : e.task.id)),
+    ['cmd-old-1', 'cmd-old-2', 'cmd-old-3'],
+  )
+  assert.equal(collapsed.foldedCmdCount, 3)
+  assert.equal(collapsed.foldedAgentCount, 0)
+  assert.equal(idleFoldLabelKey(collapsed.foldedCmdCount, collapsed.foldedAgentCount, false), 'convo.lineage.idleFoldCmds')
+
+  const expanded = splitIdleChildEntries(sorted, true)
+  assert.equal(expanded.foldedCount, 0)
+  assert.equal(expanded.visible.length, sorted.length)
+  assert.equal(expanded.collapsibleCmdCount, 3)
+  assert.equal(expanded.collapsibleAgentCount, 0)
+  assert.equal(
+    idleFoldLabelKey(expanded.collapsibleCmdCount, expanded.collapsibleAgentCount, true),
+    'convo.lineage.idleFoldCmdsLess',
+  )
+
+  // (b) 4 ended commands + 1 older idle subagent:
+  // Keeps the 2 newest commands visible; folds 2 older commands + 1 idle subagent -> mixed label.
+  const mixedSorted = mergeAndSortChildren(
+    [makeRow({ key: 'sub-old', title: 'Old idle sub', status: 'idle', createdAt: 100, since: 500 })],
+    [
+      { kind: 'cmd', id: 'c1', name: 'C1', since: 1000, endedAt: 1500, live: false },
+      { kind: 'cmd', id: 'c2', name: 'C2', since: 2000, endedAt: 2500, live: false },
+      { kind: 'cmd', id: 'c3', name: 'C3', since: 3000, endedAt: 3500, live: false },
+      { kind: 'cmd', id: 'c4', name: 'C4', since: 4000, endedAt: 4500, live: false },
+    ],
+  )
+  const mixedFolded = splitIdleChildEntries(mixedSorted, false)
+  assert.deepEqual(
+    mixedFolded.visible.map((e) => (e.kind === 'row' ? e.row.key : e.task.id)),
+    ['c3', 'c4'],
+  )
+  assert.equal(mixedFolded.foldedCmdCount, 2)
+  assert.equal(mixedFolded.foldedAgentCount, 1)
+  assert.equal(idleFoldLabelKey(mixedFolded.foldedCmdCount, mixedFolded.foldedAgentCount, false), 'convo.lineage.idleFoldMixed')
+  assert.equal(idleFoldLabelKey(mixedFolded.collapsibleCmdCount, mixedFolded.collapsibleAgentCount, true), 'convo.lineage.idleFoldMixedLess')
+
+  // (c) All folded items are subagents -> keep existing subagent fold labels.
+  const agentOnlySorted = mergeAndSortChildren(
+    [
+      makeRow({ key: 'a1', title: 'A1', status: 'idle', createdAt: 100, since: 1000 }),
+      makeRow({ key: 'a2', title: 'A2', status: 'idle', createdAt: 200, since: 2000 }),
+      makeRow({ key: 'a3', title: 'A3', status: 'idle', createdAt: 300, since: 3000 }),
+    ],
+    [],
+  )
+  const agentFolded = splitIdleChildEntries(agentOnlySorted, false)
+  assert.deepEqual(agentFolded.visible.map((e) => e.row.key), ['a2', 'a3'])
+  assert.equal(agentFolded.foldedCmdCount, 0)
+  assert.equal(agentFolded.foldedAgentCount, 1)
+  assert.equal(idleFoldLabelKey(agentFolded.foldedCmdCount, agentFolded.foldedAgentCount, false), 'convo.lineage.idleFold1')
+  assert.equal(idleFoldLabelKey(0, 2, false), 'convo.lineage.idleFold')
+  assert.equal(idleFoldLabelKey(0, 2, true), 'convo.lineage.idleFoldLess')
+  assert.equal(idleFoldLabelKey(1, 0, false), 'convo.lineage.idleFoldCmds1')
+  assert.equal(idleFoldLabelKey(1, 0, true), 'convo.lineage.idleFoldCmdsLess')
+
+  // (d) Confirm both zh and en translations exist in web/src/i18n.ts.
+  const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
+  for (const key of [
+    'convo.lineage.idleFold',
+    'convo.lineage.idleFold1',
+    'convo.lineage.idleFoldLess',
+    'convo.lineage.idleFoldCmds',
+    'convo.lineage.idleFoldCmds1',
+    'convo.lineage.idleFoldCmdsLess',
+    'convo.lineage.idleFoldMixed',
+    'convo.lineage.idleFoldMixed1',
+    'convo.lineage.idleFoldMixedLess',
+  ]) {
+    const matches = i18nSrc.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g')) ?? []
+    assert.equal(matches.length, 2, `i18n key ${key} must be defined in both zh and en`)
+  }
 }
 
 console.log('test-bg-cmd-rows: ok')
