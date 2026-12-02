@@ -606,3 +606,135 @@ func TestInPageAlertsOverEventsWS(t *testing.T) {
 	waitCount("/push/B", 7)
 	rdNoSub.expectNone(t, 150*time.Millisecond)
 }
+
+// TestFocusTransitionDoesNotDropBothWSAndPush reproduces the race where a tab
+// transitions from unfocused -> focused in the window between BroadcastInPageAlert
+// and Web Push subscription dispatch. Because deliver() computes focus once and
+// skips Web Push ONLY for subscriptions that actually received WS inpage_alert,
+// the done alert is delivered via Web Push instead of being dropped by both
+// channels. Conversely, when WS did deliver to a focused tab and the tab blurs
+// immediately afterwards, Web Push is still skipped (no duplicate).
+func TestFocusTransitionDoesNotDropBothWSAndPush(t *testing.T) {
+	var hitMu sync.Mutex
+	hits := map[string]int{}
+	pushSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitMu.Lock()
+		hits[r.URL.Path]++
+		hitMu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer pushSrv.Close()
+
+	countOf := func(path string) int {
+		hitMu.Lock()
+		defer hitMu.Unlock()
+		return hits[path]
+	}
+	waitCount := func(path string, want int) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if countOf(path) >= want {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("push count for %s = %d, want >= %d", path, countOf(path), want)
+	}
+
+	h := newHarness(t)
+	admin := h.admin()
+	alice := h.member(admin, "alice-race")
+	u, err := h.srv.store.UserByName(context.Background(), "alice-race")
+	if err != nil {
+		t.Fatalf("lookup alice-race: %v", err)
+	}
+
+	n, err := notify.New(context.Background(), h.srv.store, nil, notify.Options{
+		ExtraPushHosts: []string{"127.0.0.1"},
+		LoginValid:     func(context.Context, string) (bool, error) { return true, nil },
+		Transport:      pushSrv.Client().Transport,
+	})
+	if err != nil {
+		t.Fatalf("notify.New: %v", err)
+	}
+	t.Cleanup(n.Stop)
+
+	ctx := context.Background()
+	if err := h.srv.store.CreateLoginSession(ctx, "login-race", u.ID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	epA := pushSrv.URL + "/push/race-A"
+	hashA := notify.EndpointHash(epA)
+	if _, err := h.srv.store.SavePushSubscription(ctx, makeTestPushSub(t, u.ID, "login-race", epA), 10); err != nil {
+		t.Fatal(err)
+	}
+
+	wsA, _, err := dialEventsWS(t, h, alice, h.cfg.Origin())
+	if err != nil {
+		t.Fatalf("dial wsA: %v", err)
+	}
+	defer wsA.Close(websocket.StatusNormalClosure, "")
+	rdA := startWSReader(wsA)
+	if m := rdA.read(t, 3*time.Second); m.T != "cover" {
+		t.Fatalf("first msg on wsA = %+v, want cover", m)
+	}
+
+	// Deterministic scheduling hook: between BroadcastInPageAlert and push
+	// dispatch, flip focus state so a separate second check would disagree.
+	var hookMu sync.Mutex
+	var afterBroadcast func()
+	n.SetSkipFocusedSubscription(h.srv.events.IsSubscriptionFocused, h.srv.events.BroadcastAlertDismiss)
+	n.SetInPageAlert(func(userID int64, note notify.Note) map[string]struct{} {
+		delivered := h.srv.events.BroadcastInPageAlert(userID, note)
+		hookMu.Lock()
+		fn := afterBroadcast
+		afterBroadcast = nil
+		hookMu.Unlock()
+		if fn != nil {
+			fn()
+		}
+		return delivered
+	})
+	h.srv.notifier = n
+
+	// Case 1: Unfocused during WS broadcast -> becomes focused right before push loop.
+	// WS missed (0 WS messages), so Web Push MUST still deliver (1 push, not 0).
+	hookMu.Lock()
+	afterBroadcast = func() {
+		sendFocusWithSub(t, wsA, true, hashA)
+		waitSubFocused(t, h, u.ID, hashA, true)
+	}
+	hookMu.Unlock()
+
+	if out := h.srv.sendNoteOutcome(ctx, u.ID, notify.Note{
+		Title: "Done: Race Unfocused->Focused", URL: "/agents?s=s1&pane=p1", Tag: "race-1", Kind: "done", Quiet: true,
+	}); out != notify.SendSent {
+		t.Fatalf("race-1 outcome = %v, want SendSent", out)
+	}
+	waitCount("/push/race-A", 1)
+	rdA.expectNone(t, 120*time.Millisecond)
+
+	// Case 2: Focused during WS broadcast -> blurs right before push loop.
+	// WS delivered (1 WS message), so Web Push MUST still be skipped (still 1 push).
+	hookMu.Lock()
+	afterBroadcast = func() {
+		sendFocusWithSub(t, wsA, false, hashA)
+		waitSubFocused(t, h, u.ID, hashA, false)
+	}
+	hookMu.Unlock()
+
+	if out := h.srv.sendNoteOutcome(ctx, u.ID, notify.Note{
+		Title: "Done: Race Focused->Blurred", URL: "/agents?s=s1&pane=p2", Tag: "race-2", Kind: "done", Quiet: true,
+	}); out != notify.SendSent {
+		t.Fatalf("race-2 outcome = %v, want SendSent", out)
+	}
+	gotWS := rdA.read(t, 3*time.Second)
+	if gotWS.T != "inpage_alert" || gotWS.Tag != "race-2" || gotWS.Kind != "done" {
+		t.Fatalf("wsA got %+v, want inpage_alert tag=race-2 kind=done", gotWS)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := countOf("/push/race-A"); got != 1 {
+		t.Fatalf("push count after WS-delivered done = %d, want 1", got)
+	}
+}

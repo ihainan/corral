@@ -29,6 +29,7 @@ export interface InPageAlertItem {
   url: string
   targets?: string[]
   tag: string
+  seq?: number
 }
 
 export const INPAGE_AUTO_DISMISS_MS = 10_000
@@ -218,9 +219,28 @@ export function dismissAlertQueueItem(queue: readonly InPageAlertItem[], id: num
   return queue.filter((x) => x.id !== id)
 }
 
-export function dismissAlertQueueByTag(queue: readonly InPageAlertItem[], tag: string): InPageAlertItem[] {
+// dismissAlertQueueByTag removes matching items for `tag` whose seq is <=
+// dismissSeq. Items with a strictly newer seq (> dismissSeq) are preserved so a
+// delayed older dismiss can never wipe out a newer alert. Legacy dismisses that
+// carry no seq never remove sequenced items (only unsequenced items).
+export function dismissAlertQueueByTag(
+  queue: readonly InPageAlertItem[],
+  tag: string,
+  dismissSeq?: number,
+): InPageAlertItem[] {
   if (!tag) return [...queue]
-  return queue.filter((x) => x.tag !== tag)
+  const hasDismissSeq = typeof dismissSeq === 'number' && Number.isFinite(dismissSeq)
+  const normDismiss = hasDismissSeq ? normalizeAlertSeq(dismissSeq) : undefined
+  return queue.filter((x) => {
+    if (x.tag !== tag) return true
+    const hasItemSeq = typeof x.seq === 'number' && Number.isFinite(x.seq)
+    if (hasDismissSeq) {
+      if (!hasItemSeq) return false
+      return normalizeAlertSeq(x.seq!) > normDismiss!
+    }
+    // Unsequenced dismiss: never dismiss a sequenced (newer) alert.
+    return hasItemSeq
+  })
 }
 
 export function normalizeAlertTargets(raw: unknown): string[] | undefined {
@@ -268,6 +288,7 @@ export interface InPageAlertDecision {
   dismissTag?: string
   dismissSeq?: number
   forwardSwDismiss?: { tag: string; seq: number }
+  notifySeen?: { tag: string; seq: number }
 }
 
 // evaluateInPageAlert is the unified decision function for alerts arriving
@@ -289,6 +310,7 @@ export function evaluateInPageAlert(
   const { title, body } = resolveAlertText(raw, opts.lang)
   const tag = typeof raw.tag === 'string' ? raw.tag : ''
   const seq = typeof raw.seq === 'number' && Number.isFinite(raw.seq) ? raw.seq : undefined
+  const normSeq = seq !== undefined ? normalizeAlertSeq(seq) : undefined
 
   const disposition = classifyInPageAlert({ ...raw, title })
   if (disposition === 'passthrough') {
@@ -329,7 +351,7 @@ export function evaluateInPageAlert(
     return {
       ack: true,
       action: 'ignore',
-      forwardSwDismiss: disposition === 'done' && raw.replace && tag && seq !== undefined ? { tag, seq } : undefined,
+      notifySeen: tag && seq !== undefined ? { tag, seq } : undefined,
     }
   }
 
@@ -339,7 +361,7 @@ export function evaluateInPageAlert(
   return {
     ack: true,
     action: 'show',
-    item: { kind: disposition, title, body, url, targets, tag },
-    forwardSwDismiss: disposition === 'done' && raw.replace && tag && seq !== undefined ? { tag, seq } : undefined,
+    item: { kind: disposition, title, body, url, targets, tag, seq: normSeq },
+    notifySeen: tag && seq !== undefined ? { tag, seq } : undefined,
   }
 }

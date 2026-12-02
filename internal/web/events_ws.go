@@ -150,11 +150,12 @@ func (sub *eventSub) setFocused(focused bool, subHash string, now time.Time, ttl
 	sub.mu.Unlock()
 }
 
-func (sub *eventSub) isFocusedAt(now time.Time) bool {
+func (sub *eventSub) focusedTargetAt(now time.Time) (bool, string) {
 	sub.mu.Lock()
 	ok := sub.focused && now.Before(sub.focusedUntil)
+	h := sub.subHash
 	sub.mu.Unlock()
-	return ok
+	return ok, h
 }
 
 func (sub *eventSub) isFocusedForSubAt(endpointHash string, now time.Time) bool {
@@ -366,26 +367,32 @@ func (h *eventHub) BroadcastAlertDismiss(userID int64, endpointHash, tag string,
 
 // BroadcastInPageAlert delivers an alert over /api/events/ws to every currently
 // focused tab of userID (regardless of whether the browser has a Web Push
-// subscription). Unfocused or focus-expired tabs do not receive it.
-func (h *eventHub) BroadcastInPageAlert(userID int64, note notify.Note) {
+// subscription) and returns the set of subscription endpoint hashes for which
+// at least one focused tab actually received the message. Unfocused or
+// focus-expired tabs do not receive it.
+func (h *eventHub) BroadcastInPageAlert(userID int64, note notify.Note) map[string]struct{} {
 	if h == nil || userID <= 0 {
-		return
+		return nil
 	}
 	now := h.now()
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
-		return
+		return nil
 	}
-	subs := make([]*eventSub, 0, len(h.byUser[userID]))
+	type target struct {
+		sub     *eventSub
+		subHash string
+	}
+	targets := make([]target, 0, len(h.byUser[userID]))
 	for sub := range h.byUser[userID] {
-		if sub.isFocusedAt(now) {
-			subs = append(subs, sub)
+		if ok, subHash := sub.focusedTargetAt(now); ok {
+			targets = append(targets, target{sub: sub, subHash: subHash})
 		}
 	}
 	h.mu.Unlock()
-	if len(subs) == 0 {
-		return
+	if len(targets) == 0 {
+		return nil
 	}
 	payload, err := json.Marshal(struct {
 		T       string   `json:"t"`
@@ -415,11 +422,18 @@ func (h *eventHub) BroadcastInPageAlert(userID int64, note notify.Note) {
 		Replace: note.Replace,
 	})
 	if err != nil {
-		return
+		return nil
 	}
-	for _, sub := range subs {
-		sub.trySendHint(payload)
+	var delivered map[string]struct{}
+	for _, t := range targets {
+		if t.sub.trySendHint(payload) && t.subHash != "" {
+			if delivered == nil {
+				delivered = make(map[string]struct{})
+			}
+			delivered[t.subHash] = struct{}{}
+		}
 	}
+	return delivered
 }
 
 func (h *eventHub) Close() {

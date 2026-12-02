@@ -1495,13 +1495,14 @@ func TestInPageAlertRateLimitMinGapAndSummary(t *testing.T) {
 			inPageMu.Unlock()
 		},
 	)
-	n.SetInPageAlert(func(userID int64, note Note) {
+	n.SetInPageAlert(func(userID int64, note Note) map[string]struct{} {
 		if userID != u.ID {
-			return
+			return nil
 		}
 		inPageMu.Lock()
 		inPage = append(inPage, note)
 		inPageMu.Unlock()
+		return map[string]struct{}{hash: {}}
 	})
 
 	waitInPage := func(want int) []Note {
@@ -1610,4 +1611,109 @@ func TestInPageAlertRateLimitMinGapAndSummary(t *testing.T) {
 		t.Fatalf("skippedReplaces = %v, want [pane-6] (must not fire for replace done)", skippedReplaces)
 	}
 	inPageMu.Unlock()
+}
+
+func TestPushGoneAndNotFoundLogInfoAndDeleteSubscription(t *testing.T) {
+	for _, code := range []int{http.StatusNotFound, http.StatusGone} {
+		t.Run(fmt.Sprintf("status_%d", code), func(t *testing.T) {
+			ctx := context.Background()
+			doneCh := make(chan struct{}, 1)
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(code)
+				_, _ = io.WriteString(w, "UNREGISTERED_SUBSCRIPTION_BODY")
+				select {
+				case doneCh <- struct{}{}:
+				default:
+				}
+			}))
+			defer srv.Close()
+
+			st, err := store.OpenMemory()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { st.Close() })
+
+			var logMu sync.Mutex
+			var logBuf bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&lockedWriter{mu: &logMu, w: &logBuf}, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+			n, err := New(ctx, st, logger, Options{
+				ExtraPushHosts: []string{"127.0.0.1"},
+				LoginValid:     func(context.Context, string) (bool, error) { return true, nil },
+				Transport:      srv.Client().Transport,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(n.Stop)
+
+			u, err := st.CreateUser(ctx, fmt.Sprintf("gone-%d", code), "", "x", store.RoleMember)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := st.CreateLoginSession(ctx, "lh-gone", u.ID, "", ""); err != nil {
+				t.Fatal(err)
+			}
+			ep := srv.URL + "/push/dead-endpoint-secret"
+			sub := testSubscription(t, ep)
+			sub.UserID, sub.LoginHash = u.ID, "lh-gone"
+			if _, err := st.SavePushSubscription(ctx, sub, 10); err != nil {
+				t.Fatal(err)
+			}
+
+			secretTitle := "Approval needed: SECRET_TITLE_410"
+			if !n.Send(ctx, u.ID, Note{
+				Title: secretTitle,
+				Body:  "SECRET_BODY_410",
+				URL:   "/agents?s=s1&pane=p1",
+				Tag:   "herdr-dead-p1",
+				Kind:  "needs",
+			}) {
+				t.Fatal("Send returned false")
+			}
+
+			select {
+			case <-doneCh:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for push request")
+			}
+
+			deadline := time.Now().Add(3 * time.Second)
+			var line string
+			for time.Now().Before(deadline) {
+				subs, err := st.PushSubscriptions(ctx, u.ID)
+				logMu.Lock()
+				out := logBuf.String()
+				logMu.Unlock()
+				if err == nil && len(subs) == 0 && strings.Contains(out, "push: subscription gone, deleting") {
+					line = out
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if line == "" {
+				logMu.Lock()
+				got := logBuf.String()
+				logMu.Unlock()
+				t.Fatalf("expected INFO log and deleted subscription for status %d, got log: %q", code, got)
+			}
+			for _, want := range []string{
+				"level=INFO",
+				`msg="push: subscription gone, deleting"`,
+				fmt.Sprintf("user=%d", u.ID),
+				fmt.Sprintf("status=%d", code),
+				"kind=needs",
+			} {
+				if !strings.Contains(line, want) {
+					t.Fatalf("gone log missing %q:\n%s", want, line)
+				}
+			}
+			for _, forbidden := range []string{ep, "dead-endpoint-secret", sub.P256dh, sub.Auth, n.vapidPrivate, secretTitle, "SECRET_BODY_410"} {
+				if forbidden != "" && strings.Contains(line, forbidden) {
+					t.Fatalf("gone log leaked sensitive value %q:\n%s", forbidden, line)
+				}
+			}
+		})
+	}
 }

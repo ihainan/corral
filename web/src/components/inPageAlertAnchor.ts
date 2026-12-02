@@ -50,6 +50,50 @@ export function computeTopRightAnchor(rects: readonly AnchorRect[], viewportWidt
   }
 }
 
+// Vertical clearance band occupied by the capsule (10px top gap + 34px pill +
+// 8px buffer). Any header/toolbar starting inside [top, top + PILL_BAND_PX)
+// pushes `top` strictly below that header so the capsule never covers header
+// inputs or buttons.
+export const INPAGE_PILL_BAND_PX = 52
+
+// computeContentPageAnchor resolves the top-right anchor for standard and
+// desktop-list pages (Hosts, Keys, Recordings, Users, Audit, Settings,
+// HostEdit, Subscriptions, etc.). It starts strictly below every visible
+// header/toolbar overlapping the capsule's top band (.desk-bar, .desk-strip,
+// .sm-head, .page-head, .page-tools) and stays to the left of any open right
+// inspector drawer (.desk-aside).
+export function computeContentPageAnchor(
+  contentRect: AnchorRect,
+  headerRects: readonly AnchorRect[],
+  viewportWidth: number,
+  asideRect?: AnchorRect | null,
+): MainContentAnchor {
+  let top = Math.max(0, contentRect.top)
+  const visibleHeaders = headerRects
+    .filter((h) => h.width > 0 && h.height > 0 && h.bottom > 0)
+    .sort((a, b) => a.top - b.top)
+  for (const h of visibleHeaders) {
+    if (h.top < top + INPAGE_PILL_BAND_PX && h.bottom > top) {
+      top = h.bottom
+    }
+  }
+  let rightEdge = contentRect.right
+  if (
+    asideRect &&
+    asideRect.width > 0 &&
+    asideRect.height > 0 &&
+    asideRect.left > contentRect.left &&
+    asideRect.left < rightEdge
+  ) {
+    rightEdge = asideRect.left
+  }
+  return {
+    top: Math.max(0, Math.round(top)),
+    right: Math.max(0, Math.round(viewportWidth - rightEdge)),
+    left: Math.max(0, Math.round(contentRect.left)),
+  }
+}
+
 function isElementVisible(el: HTMLElement | null): el is HTMLElement {
   if (!el || !el.isConnected) return false
   if (el.closest('[inert], .inactive')) return false
@@ -115,20 +159,38 @@ export function measureMainContentAnchor(): { anchor: MainContentAnchor; observe
   const content = [...document.querySelectorAll<HTMLElement>('.shell > .content')].find(isElementVisible)
   if (content) {
     observed.push(content)
-    const cr = content.getBoundingClientRect()
-    const head = content.querySelector<HTMLElement>('.page-head')
-    let top = cr.top
-    if (isElementVisible(head)) {
-      observed.push(head)
-      const hr = head.getBoundingClientRect()
-      if (hr.bottom > 0) top = Math.max(cr.top, hr.bottom)
+    // Desktop Settings page (.sm-shell.is-page > .sm-main): anchor inside the
+    // right-hand main column, strictly below .sm-head.
+    const smMain = [...content.querySelectorAll<HTMLElement>('.sm-shell.is-page > .sm-main')].find(isElementVisible)
+    if (smMain) {
+      observed.push(smMain)
+      const smHead = smMain.querySelector<HTMLElement>('.sm-head')
+      const headers: AnchorRect[] = []
+      if (isElementVisible(smHead)) {
+        observed.push(smHead)
+        headers.push(smHead.getBoundingClientRect())
+      }
+      return {
+        anchor: computeContentPageAnchor(smMain.getBoundingClientRect(), headers, vw),
+        observed,
+      }
     }
+
+    const headerEls = [
+      ...content.querySelectorAll<HTMLElement>('.desk-bar, .desk-strip, .page-head, .page-tools'),
+    ].filter(isElementVisible)
+    for (const el of headerEls) observed.push(el)
+
+    const asideEl = [...content.querySelectorAll<HTMLElement>('.desk-aside')].find(isElementVisible) ?? null
+    if (asideEl) observed.push(asideEl)
+
     return {
-      anchor: {
-        top: Math.max(0, Math.round(top)),
-        right: Math.max(0, Math.round(vw - cr.right)),
-        left: Math.max(0, Math.round(cr.left)),
-      },
+      anchor: computeContentPageAnchor(
+        content.getBoundingClientRect(),
+        headerEls.map((el) => el.getBoundingClientRect()),
+        vw,
+        asideEl ? asideEl.getBoundingClientRect() : null,
+      ),
       observed,
     }
   }

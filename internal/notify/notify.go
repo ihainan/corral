@@ -198,7 +198,7 @@ type Notifier struct {
 	summaryFilter func(userID int64, item SummaryItem) bool     // (SetSummaryFilter; nil: keep all)
 	skipSub       func(userID int64, endpointHash string) bool // (SetSkipFocusedSubscription; nil: never skip)
 	onSkipReplace func(userID int64, endpointHash, tag string, seq int64)
-	onInPageAlert func(userID int64, note Note) // (SetInPageAlert; nil: disabled)
+	onInPageAlert func(userID int64, note Note) map[string]struct{} // (SetInPageAlert; returns subscription hashes that received WS inpage_alert)
 	loginValid    func(ctx context.Context, loginHash string) (bool, error)
 }
 
@@ -621,7 +621,11 @@ func (n *Notifier) SetSkipFocusedSubscription(
 // SetInPageAlert registers a callback invoked on delivery (after minGap,
 // rate-limit, and summary coalescing) so focused browser tabs receive
 // real-time in-page alerts even when Web Push is skipped or unsubscribed.
-func (n *Notifier) SetInPageAlert(fn func(userID int64, note Note)) {
+// The callback returns the set of subscription endpoint hashes for which at
+// least one focused WebSocket tab actually received the in-page alert; for
+// done/handled/session_ended notes, Web Push skips ONLY those subscriptions so
+// a focus transition between WS delivery and push dispatch can never drop both.
+func (n *Notifier) SetInPageAlert(fn func(userID int64, note Note) map[string]struct{}) {
 	n.mu.Lock()
 	n.onInPageAlert = fn
 	n.mu.Unlock()
@@ -1168,24 +1172,33 @@ func (n *Notifier) deliver(ctx context.Context, userID int64, gen uint64, note N
 	onSkipReplace := n.onSkipReplace
 	onInPage := n.onInPageAlert
 	n.mu.Unlock()
+	var deliveredSubs map[string]struct{}
 	if onInPage != nil {
-		onInPage(userID, note)
+		deliveredSubs = onInPage(userID, note)
 	}
 	payload := marshalPushPayload(note)
 	subs, err := n.store.PushSubscriptions(ctx, userID)
 	if err != nil {
 		n.log.Error("push: list subscriptions", "err", err)
 	}
-	checkSkip := skipSub != nil && isDoneOrQuietKind(note.Kind)
+	isDoneKind := isDoneOrQuietKind(note.Kind)
 	isDismissReplace := note.Replace && note.Kind != "failed" && note.Kind != "done"
 
 	// The devices at once: a note takes as long as its slowest device, not
 	// their sum. (The webhook goes in its own line, see Send.)
 	var wg sync.WaitGroup
 	for _, s := range subs {
-		if checkSkip {
+		if isDoneKind {
 			subHash := EndpointHash(s.Endpoint)
-			if subHash != "" && skipSub(userID, subHash) {
+			skip := false
+			if subHash != "" {
+				if onInPage != nil {
+					_, skip = deliveredSubs[subHash]
+				} else if skipSub != nil {
+					skip = skipSub(userID, subHash)
+				}
+			}
+			if skip {
 				if isDismissReplace && note.Tag != "" && onSkipReplace != nil {
 					onSkipReplace(userID, subHash, note.Tag, note.Seq)
 				}
@@ -1239,6 +1252,11 @@ func (n *Notifier) pushOne(ctx context.Context, userID int64, gen uint64, s *sto
 	defer res.Body.Close()
 	switch {
 	case res.StatusCode == http.StatusGone || res.StatusCode == http.StatusNotFound:
+		n.log.Info("push: subscription gone, deleting",
+			"user", userID,
+			"status", res.StatusCode,
+			"kind", note.Kind,
+		)
 		_ = n.store.DeletePushSubscriptionHard(ctx, s.ID, s.Version)
 	case res.StatusCode >= 200 && res.StatusCode < 300:
 		_ = n.store.MarkPushResult(ctx, s.ID, s.Version, true)

@@ -60,9 +60,14 @@ export function isSameAlertTarget(currentHref: string, targetUrl: string): boole
   }
 }
 
-function forwardDismissToSw(tag: string, seq: number) {
-  if (!tag || typeof seq !== 'number' || !Number.isFinite(seq) || !('serviceWorker' in navigator)) return
-  const msg = { t: 'alert_dismiss', tag, seq }
+const INPAGE_SYNC_CHANNEL = 'corral-inpage-alerts'
+
+type InPageSyncMsg =
+  | { t: 'seen'; userId: number; tag: string; seq: number }
+  | { t: 'dismiss'; userId: number; tag: string; seq?: number }
+
+function postToSw(msg: Record<string, unknown>) {
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return
   if (navigator.serviceWorker.controller) {
     navigator.serviceWorker.controller.postMessage(msg)
   } else {
@@ -71,6 +76,16 @@ function forwardDismissToSw(tag: string, seq: number) {
       .then((reg) => reg?.active?.postMessage(msg))
       .catch(() => {})
   }
+}
+
+function forwardDismissToSw(tag: string, seq: number) {
+  if (!tag || typeof seq !== 'number' || !Number.isFinite(seq)) return
+  postToSw({ t: 'alert_dismiss', tag, seq })
+}
+
+function forwardSeenToSw(tag: string, seq: number) {
+  if (!tag || typeof seq !== 'number' || !Number.isFinite(seq)) return
+  postToSw({ t: 'inpage_seen', tag, seq })
 }
 
 // Top-right main-content single-line alert pill for focused tablet/desktop
@@ -92,6 +107,7 @@ export function InPageAlerts({ userId }: { userId?: number }) {
   const leaveTimerRef = useRef<number | null>(null)
   const dismissedRef = useRef(createDismissedAlertMemory())
   const seenRef = useRef(createDismissedAlertMemory({ max: 200 }))
+  const syncChannelRef = useRef<BroadcastChannel | null>(null)
   const paused = shouldPauseAutoDismiss({ hovered, focused, menuOpen })
 
   const clearLeaving = useCallback(() => {
@@ -122,9 +138,9 @@ export function InPageAlerts({ userId }: { userId?: number }) {
     })
   }, [startLeaving])
 
-  const dismissByTag = useCallback((tag: string) => {
+  const dismissByTag = useCallback((tag: string, seq?: number) => {
     if (!tag) return
-    setItems((xs) => dismissAlertQueueByTag(xs, tag))
+    setItems((xs) => dismissAlertQueueByTag(xs, tag, seq))
   }, [])
 
   const pushAlert = useCallback((raw: InPageAlertPayload): boolean => {
@@ -140,8 +156,35 @@ export function InPageAlerts({ userId }: { userId?: number }) {
     if (decision.forwardSwDismiss) {
       forwardDismissToSw(decision.forwardSwDismiss.tag, decision.forwardSwDismiss.seq)
     }
+    if (decision.notifySeen) {
+      forwardSeenToSw(decision.notifySeen.tag, decision.notifySeen.seq)
+      if (userId) {
+        try {
+          syncChannelRef.current?.postMessage({
+            t: 'seen',
+            userId,
+            tag: decision.notifySeen.tag,
+            seq: decision.notifySeen.seq,
+          } satisfies InPageSyncMsg)
+        } catch {
+          /* ignore closed channel */
+        }
+      }
+    }
     if (decision.action === 'dismiss' && decision.dismissTag) {
-      dismissByTag(decision.dismissTag)
+      dismissByTag(decision.dismissTag, decision.dismissSeq)
+      if (userId) {
+        try {
+          syncChannelRef.current?.postMessage({
+            t: 'dismiss',
+            userId,
+            tag: decision.dismissTag,
+            seq: decision.dismissSeq,
+          } satisfies InPageSyncMsg)
+        } catch {
+          /* ignore closed channel */
+        }
+      }
       return decision.ack
     }
     if (decision.action !== 'show' || !decision.item) {
@@ -151,7 +194,7 @@ export function InPageAlerts({ userId }: { userId?: number }) {
     clearLeaving()
     setItems((xs) => pushAlertQueue(xs, { id, ...decision.item! }))
     return decision.ack
-  }, [clearLeaving, dismissByTag])
+  }, [userId, clearLeaving, dismissByTag])
 
   // Clear alerts when the signed-in account changes or signs out.
   useEffect(() => {
@@ -235,6 +278,27 @@ export function InPageAlerts({ userId }: { userId?: number }) {
 
   useEffect(() => {
     if (!userId) return
+    let bc: BroadcastChannel | null = null
+    if (typeof BroadcastChannel === 'function') {
+      try {
+        bc = new BroadcastChannel(INPAGE_SYNC_CHANNEL)
+        syncChannelRef.current = bc
+        bc.onmessage = (ev: MessageEvent<InPageSyncMsg>) => {
+          const msg = ev.data
+          if (!msg || msg.userId !== userId || typeof msg.tag !== 'string' || !msg.tag) return
+          if (msg.t === 'seen' && typeof msg.seq === 'number' && Number.isFinite(msg.seq)) {
+            seenRef.current.record(msg.tag, msg.seq)
+          } else if (msg.t === 'dismiss') {
+            if (typeof msg.seq === 'number' && Number.isFinite(msg.seq)) {
+              dismissedRef.current.record(msg.tag, msg.seq)
+            }
+            dismissByTag(msg.tag, msg.seq)
+          }
+        }
+      } catch {
+        bc = null
+      }
+    }
     const onSwMessage = (e: MessageEvent) => {
       const d = e.data as { t?: string; alert?: InPageAlertPayload; tag?: string; seq?: number; deadline?: number } | null
       if (!d) return
@@ -243,10 +307,11 @@ export function InPageAlerts({ userId }: { userId?: number }) {
         const ack = pushAlert(d.alert)
         e.ports?.[0]?.postMessage(ack)
       } else if (d.t === 'inpage-alert-dismiss' && typeof d.tag === 'string') {
-        if (typeof d.seq === 'number' && Number.isFinite(d.seq)) {
-          dismissedRef.current.record(d.tag, d.seq)
+        const seq = typeof d.seq === 'number' && Number.isFinite(d.seq) ? d.seq : undefined
+        if (seq !== undefined) {
+          dismissedRef.current.record(d.tag, seq)
         }
-        dismissByTag(d.tag)
+        dismissByTag(d.tag, seq)
       }
     }
     const onCustomAlert = (e: Event) => {
@@ -256,10 +321,11 @@ export function InPageAlerts({ userId }: { userId?: number }) {
     const onCustomDismiss = (e: Event) => {
       const detail = (e as CustomEvent<{ tag?: string; seq?: number }>).detail
       if (detail?.tag) {
-        if (typeof detail.seq === 'number' && Number.isFinite(detail.seq)) {
-          dismissedRef.current.record(detail.tag, detail.seq)
+        const seq = typeof detail.seq === 'number' && Number.isFinite(detail.seq) ? detail.seq : undefined
+        if (seq !== undefined) {
+          dismissedRef.current.record(detail.tag, seq)
         }
-        dismissByTag(detail.tag)
+        dismissByTag(detail.tag, seq)
       }
     }
     const offNav = onNavigate(() => {
@@ -271,14 +337,20 @@ export function InPageAlerts({ userId }: { userId?: number }) {
       setItems((xs) => xs.filter((x) => !isAlertCoveredByTargets(x.url, x.targets, (u) => isSameAlertTarget(location.href, u) || isAlertTargetSuppressed(u))))
     })
     const offPushDismiss = onPushAlertDismiss((tag, seq) => {
-      if (typeof seq === 'number' && Number.isFinite(seq)) {
-        dismissedRef.current.record(tag, seq)
+      const validSeq = typeof seq === 'number' && Number.isFinite(seq) ? seq : undefined
+      if (validSeq !== undefined) {
+        dismissedRef.current.record(tag, validSeq)
       }
-      dismissByTag(tag)
+      dismissByTag(tag, validSeq)
+      try {
+        bc?.postMessage({ t: 'dismiss', userId, tag, seq: validSeq } satisfies InPageSyncMsg)
+      } catch {
+        /* ignore closed channel */
+      }
       // Forward handled (tag, seq) to the Service Worker so a delayed older
       // push for the same tag (seq < handled seq) cannot recreate the pill.
-      if (typeof seq === 'number' && Number.isFinite(seq)) {
-        forwardDismissToSw(tag, seq)
+      if (validSeq !== undefined) {
+        forwardDismissToSw(tag, validSeq)
       }
     })
     const offPushAlert = onPushInPageAlert((alert) => {
@@ -289,6 +361,10 @@ export function InPageAlerts({ userId }: { userId?: number }) {
     window.addEventListener(INPAGE_ALERT_EVENT, onCustomAlert)
     window.addEventListener(INPAGE_ALERT_DISMISS_EVENT, onCustomDismiss)
     return () => {
+      if (bc) {
+        if (syncChannelRef.current === bc) syncChannelRef.current = null
+        bc.close()
+      }
       sw?.removeEventListener('message', onSwMessage)
       window.removeEventListener(INPAGE_ALERT_EVENT, onCustomAlert)
       window.removeEventListener(INPAGE_ALERT_DISMISS_EVENT, onCustomDismiss)

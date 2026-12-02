@@ -103,31 +103,35 @@ async function newest(pushed) {
   }
   for (const [tag, v] of seen) if (Date.now() - v.at > KEEP_MS) seen.delete(tag)
   let prev = seen.get(n.tag)
+  let superseded = false
   try {
     const c = await caches.open(ALERTS)
     const key = '/tag/' + encodeURIComponent(n.tag)
     const r = await c.match(key)
     const stored = r ? await r.json() : null
     if (stored && typeof stored.seq === 'number' && Date.now() - (stored.at || 0) < KEEP_MS && (!prev || micro(stored.seq) > prev.seq)) prev = { ...stored, seq: micro(stored.seq) }
-    if (!(prev && prev.seq > n.seq)) {
+    superseded = !!(prev && (prev.seq > n.seq || ((prev.dismissed || prev.seenInPage) && prev.seq >= n.seq)))
+    if (!superseded) {
       await c.put(key, new Response(JSON.stringify(keep)))
       const keys = (await c.keys()).filter((k) => new URL(k.url, location.origin).pathname.startsWith('/tag/'))
       for (const k of keys.slice(0, Math.max(0, keys.length - ALERTS_KEPT))) await c.delete(k)
     }
   } catch {
-    /* no storage: what this worker remembers */
+    superseded = !!(prev && (prev.seq > n.seq || ((prev.dismissed || prev.seenInPage) && prev.seq >= n.seq)))
   }
-  if (prev && prev.seq > n.seq) return { ...prev, quiet: true, stale: true }
+  if (superseded) return { ...prev, quiet: true, stale: true }
   seen.delete(n.tag)
   seen.set(n.tag, keep)
   if (seen.size > ALERTS_KEPT) seen.delete(seen.keys().next().value)
   return n
 }
 
-// The page says which account is signed in (null: none), or forwards a
+// The page says which account is signed in (null: none), forwards a
 // server-side alert_dismiss ({t:'alert_dismiss', tag, seq}) when a replacement
-// push was skipped for this focused browser. Both run in the same serialized
-// queue as pushes so ordering is preserved.
+// push was skipped for this focused browser, or records an in-page alert
+// ({t:'inpage_seen', tag, seq}) already displayed over WS so a later push for
+// the same (tag, seq) is suppressed even after switching tabs. All run in the
+// same serialized queue as pushes so ordering is preserved.
 self.addEventListener('message', (e) => {
   const d = e.data
   if (!d) return
@@ -139,8 +143,54 @@ self.addEventListener('message', (e) => {
     const run = pushes.then(() => recordDismiss(d.tag, d.seq))
     pushes = run.catch(() => {})
     e.waitUntil?.(run)
+  } else if (d.t === 'inpage_seen' && typeof d.tag === 'string' && d.tag && typeof d.seq === 'number') {
+    const run = pushes.then(() => recordInPageSeen(d.tag, d.seq))
+    pushes = run.catch(() => {})
+    e.waitUntil?.(run)
   }
 })
+
+// recordInPageSeen marks (tag, rawSeq) as already displayed/covered in a
+// focused tab of this browser (in memory + Cache Storage) so a matching or
+// older push arriving later — even after switching tabs — is suppressed
+// without forwarding or showing an OS banner.
+async function recordInPageSeen(tag, rawSeq) {
+  if (!tag || typeof rawSeq !== 'number') return
+  const seq = micro(rawSeq)
+  const keep = {
+    title: '',
+    title_zh: '',
+    body: '',
+    body_zh: '',
+    tag,
+    url: '',
+    seq,
+    replace: false,
+    kind: '',
+    seenInPage: true,
+    at: Date.now(),
+  }
+  for (const [t, v] of seen) if (Date.now() - v.at > KEEP_MS) seen.delete(t)
+  let prev = seen.get(tag)
+  try {
+    const c = await caches.open(ALERTS)
+    const key = '/tag/' + encodeURIComponent(tag)
+    const r = await c.match(key)
+    const stored = r ? await r.json() : null
+    if (stored && typeof stored.seq === 'number' && Date.now() - (stored.at || 0) < KEEP_MS && (!prev || micro(stored.seq) > prev.seq)) {
+      prev = { ...stored, seq: micro(stored.seq) }
+    }
+    if (prev && (prev.seq > seq || (prev.dismissed && prev.seq >= seq))) return
+    await c.put(key, new Response(JSON.stringify(keep)))
+    const keys = (await c.keys()).filter((k) => new URL(k.url, location.origin).pathname.startsWith('/tag/'))
+    for (const k of keys.slice(0, Math.max(0, keys.length - ALERTS_KEPT))) await c.delete(k)
+  } catch {
+    if (prev && (prev.seq > seq || (prev.dismissed && prev.seq >= seq))) return
+  }
+  seen.delete(tag)
+  seen.set(tag, keep)
+  if (seen.size > ALERTS_KEPT) seen.delete(seen.keys().next().value)
+}
 
 // recordDismiss marks tag as handled up to rawSeq in both in-memory seen and
 // Cache Storage (identical to receiving a replacement push), so any delayed
@@ -321,12 +371,46 @@ async function showAlert(pushed) {
     list = []
   }
 
+  // A push suppressed by a page-recorded alert_dismiss (seq <= dismissedSeq)
+  // only drops the delayed push itself (closing any stale OS notification); it
+  // MUST NOT broadcast inpage-alert-dismiss back to pages, which could delete
+  // a valid pill on the page (such as an active done or newer needs alert).
+  if (n.dismissed) {
+    try {
+      if (tag && typeof self.registration.getNotifications === 'function') {
+        const existing = await self.registration.getNotifications({ tag })
+        for (const item of existing) {
+          try {
+            item.close()
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    if (requiresSystemNotificationWhenFocused(self.navigator)) {
+      return showSilentAndClose(title, '', tag, url)
+    }
+    return
+  }
+
+  // A push whose (tag, seq) was already displayed/covered in a focused tab of
+  // this browser (recorded via inpage_seen): suppress directly without
+  // forwarding to another tab or showing a duplicate OS notification.
+  if (n.seenInPage) {
+    if (requiresSystemNotificationWhenFocused(self.navigator)) {
+      return showSilentAndClose(title, '', tag, url)
+    }
+    return
+  }
+
   // A replacement alert ("Handled" / "Session ended") — or a late older push
-  // superseded by a cached replacement or WS alert_dismiss — dismisses any
-  // matching in-page alert and never recreates a pill. Upgraded "failed" and
-  // "done" alerts (replace: true, kind: 'failed' | 'done') still hand off to
-  // the focused page so the pill updates in-place (deduplicated with WS by
-  // (tag, seq)).
+  // superseded by a cached replacement push — dismisses any matching in-page
+  // alert and never recreates a pill. Upgraded "failed" and "done" alerts
+  // (replace: true, kind: 'failed' | 'done') still hand off to the focused
+  // page so the pill updates in-place (deduplicated with WS by (tag, seq)).
   const isDismissReplace = !!n.replace && n.kind !== 'failed' && n.kind !== 'done'
   if (isDismissReplace && tag) {
     for (const c of list) {
@@ -335,29 +419,6 @@ async function showAlert(pushed) {
       } catch {
         /* ignore closed client */
       }
-    }
-    if (n.dismissed) {
-      // Late older push superseded by a WS alert_dismiss recorded from the
-      // focused page: close any existing OS notification and never display it
-      // again (on Safari/Firefox, satisfy userVisibleOnly with silent+close).
-      try {
-        if (typeof self.registration.getNotifications === 'function') {
-          const existing = await self.registration.getNotifications({ tag })
-          for (const item of existing) {
-            try {
-              item.close()
-            } catch {
-              /* ignore */
-            }
-          }
-        }
-      } catch {
-        /* ignore */
-      }
-      if (requiresSystemNotificationWhenFocused(self.navigator)) {
-        return showSilentAndClose(title, '', tag, url)
-      }
-      return
     }
     if (!isPhoneDevice(self.navigator) && list.some(isEligibleFocusedClient)) {
       let existing = []
