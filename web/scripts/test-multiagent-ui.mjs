@@ -508,11 +508,12 @@ function row(partial) {
   assert.match(css, /\.convo-list-row\.is-child,\s*\.convo-list-row\.is-idle-fold \{ min-height: 44px;/)
 
   // Coarse pointer sidebar toolbar buttons & group headers meet >= 44px touch target rule.
-  const coarseIdx = css.lastIndexOf('@media (pointer: coarse)')
-  assert.ok(coarseIdx >= 0)
-  const coarseBlock = css.slice(coarseIdx)
-  assert.match(coarseBlock, /\.list-toolbar \.list-order-btn,\s*\.list-toolbar \.list-new-btn \{[^}]*width: 44px; height: 44px;/)
-  assert.match(coarseBlock, /\.convo-list-head\.is-section,\s*\.convo-list-head\.is-tree,\s*\.convo-list-groups\.is-flat \.convo-list-head \{ min-height: 44px; \}/)
+  // (Any coarse-pointer block: other features add their own, so not only the last one.)
+  const coarseBlocks = css.split('@media (pointer: coarse)').slice(1)
+  assert.ok(coarseBlocks.length > 0)
+  const inSomeCoarse = (re) => assert.ok(coarseBlocks.some((b) => re.test(b)), `no coarse-pointer block matches ${re}`)
+  inSomeCoarse(/\.list-toolbar \.list-order-btn,\s*\.list-toolbar \.list-new-btn \{[^}]*width: 44px; height: 44px;/)
+  inSomeCoarse(/\.convo-list-head\.is-section,\s*\.convo-list-head\.is-tree,\s*\.convo-list-groups\.is-flat \.convo-list-head \{ min-height: 44px; \}/)
 
   // Desktop fine-pointer mode appearance remains untouched (28x28 toolbar buttons).
   assert.match(css, /@media \(pointer: fine\) \{[\s\S]*?\.convo-side \.list-order-btn \{\s*flex: none; width: 28px; height: 28px;/)
