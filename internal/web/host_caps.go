@@ -32,10 +32,20 @@ var hostCapAgents = []string{"claude", "codex", "opencode", "agy", "devin", "pi"
 // capability probing and agent launch commands so detection and launch agree.
 const agentSearchPathPrefix = "$HOME/.local/bin:$HOME/bin:$HOME/.opencode/bin:$HOME/.bun/bin:$HOME/.npm-global/bin:$HOME/.volta/bin:$HOME/.asdf/shims:$HOME/.local/share/pnpm:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin"
 
-// agentExtraPathSh augments PATH with the account's login-shell PATH (so bins
-// configured only in .bash_profile / .zprofile / .profile / config.fish are
-// visible) plus agentSearchPathPrefix and nvm/fnm Node bin directories.
-// Contains no single quotes or backslashes for cross-shell safety.
+// agentSupplementPathBody appends agentSearchPathPrefix and any existing
+// nvm/fnm node bin directories to PATH. Must execute under POSIX /bin/sh
+// (never directly under zsh or fish) so unmatched globs do not abort the
+// script. Contains no single quotes or backslashes.
+const agentSupplementPathBody = `PATH="$PATH:` + agentSearchPathPrefix + `"
+for nd in "$HOME"/.nvm/versions/node/*/bin "$HOME"/.fnm/node-versions/*/installation/bin "$HOME"/.local/share/fnm/node-versions/*/installation/bin; do
+  [ -d "$nd" ] && PATH="$PATH:$nd"
+done`
+
+// agentExtraPathSh first collects the account's login-shell PATH (so
+// /etc/profile and user profile files run first), then appends
+// agentSupplementPathBody so /etc/profile cannot wipe out nvm/fnm or common
+// install directories. Must execute under POSIX /bin/sh; contains no single
+// quotes or backslashes.
 const agentExtraPathSh = `shbase=$(basename "${SHELL:-/bin/sh}" 2>/dev/null)
 lpath=
 case "$shbase" in
@@ -44,10 +54,7 @@ case "$shbase" in
     ;;
 esac
 [ -n "$lpath" ] && PATH="$lpath:$PATH"
-PATH="` + agentSearchPathPrefix + `:$PATH"
-for nd in "$HOME"/.nvm/versions/node/*/bin "$HOME"/.fnm/node-versions/*/installation/bin; do
-  [ -d "$nd" ] && PATH="$nd:$PATH"
-done`
+` + agentSupplementPathBody
 
 // hostCapsScript inspects remote OS, architecture, tmux, herdr, and installed
 // agent CLIs in a single POSIX sh command with a per-run hex nonce ($1) prefix

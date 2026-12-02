@@ -517,7 +517,11 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 // the kind's own flag for it (worktreeFlag).
 func agentStartCmd(socket, pane, name, kind string, how agentStart) string {
 	q := sshx.QuoteShell
-	cmd := agentExtraPathSh + "\n" + `export PATH; HERDR_SOCKET_PATH=` + q(socket) +
+	// Run PATH resolution inside an explicit /bin/sh -c wrapper so zsh
+	// unmatched-glob errors and fish syntax differences never break launch,
+	// while keeping the herdr argv intact for quoting and shell safety.
+	wrap := agentExtraPathSh + "\nexport PATH\nexec \"$@\""
+	cmd := `/bin/sh -c ` + q(wrap) + ` corral env HERDR_SOCKET_PATH=` + q(socket) +
 		` herdr agent start ` + q(name) + ` --kind ` + q(kind) + ` --pane ` + q(pane) + ` --timeout ` + strconv.FormatInt(newAgentWait.Milliseconds(), 10)
 	args := agentArgs(kind, how)
 	if len(args) > 0 {
@@ -588,9 +592,14 @@ func agentTmuxCmd(name, dir, kind, home string, how agentStart) string {
 	for _, a := range agentArgs(kind, how) {
 		run += " " + q(a)
 	}
-	inner := `for nd in "$HOME"/.nvm/versions/node/*/bin "$HOME"/.fnm/node-versions/*/installation/bin; do [ -d "$nd" ] && PATH="$PATH:$nd"; done; PATH="$PATH:` + agentSearchPathPrefix + `" exec "${SHELL:-/bin/sh}" -lc ` + q(run)
+	// Run the user's login shell first (so /etc/profile and user rc files load
+	// CODEX_HOME, API keys, and login PATH), then hand off to POSIX /bin/sh to
+	// append common + nvm/fnm paths afterward (so /etc/profile cannot clear
+	// them and zsh/fish glob/syntax rules never apply).
+	postProfile := agentSupplementPathBody + "\nexport PATH\nunset _corral_run\n" + run
+	inner := `/bin/sh -c 'export _corral_run="$1"; exec "${SHELL:-/bin/sh}" -lc "$2"' corral ` + q(postProfile) + ` 'exec /bin/sh -c "$_corral_run"'`
 	t := q("=" + name + ":") // (that session exactly, its window: options and panes are a window's)
-	return agentExtraPathSh + "\nexport PATH\n" + `made=$(tmux new-session -d -P -F '#{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -t ` + t + ` remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
+	outer := agentExtraPathSh + "\nexport PATH\n" + `made=$(tmux new-session -d -P -F '#{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -t ` + t + ` remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
 sh=$(basename "${SHELL:-/bin/sh}")
 dead() {
   [ "$(tmux list-panes -t ` + t + ` -F '#{pane_dead}' 2>/dev/null | head -n 1)" != 0 ] || return 1
@@ -615,12 +624,38 @@ tmux set-option -u -t ` + t + ` remain-on-exit 2>/dev/null
 # does not split words — review fork4b-4.)
 case $made in %*' '*) echo "pane $made";; esac
 echo started`
+	return "/bin/sh -c " + q(outer)
+}
+
+var (
+	agentShellWaitMax   = 5 * time.Second
+	agentShellRetryStep = 500 * time.Millisecond
+)
+
+func isPaneShellNotReady(why string) bool {
+	return strings.Contains(strings.ToLower(why), "not an available shell")
 }
 
 // startAgent runs herdr's own `agent start` on the host, against the
 // session's herdr: failed (with why) where herdr said it failed; why alone
-// where what became of it is not known.
+// where what became of it is not known. When a newly created pane's shell is
+// still starting ("not an available shell"), retries up to agentShellWaitMax.
 func (s *Server) startAgent(ctx context.Context, sess *term.Session, socket, pane, name, kind string, how agentStart) (failed, busy bool, why string) {
+	deadline := time.Now().Add(agentShellWaitMax)
+	for {
+		failed, busy, why = s.startAgentOnce(ctx, sess, socket, pane, name, kind, how)
+		if !failed || !isPaneShellNotReady(why) || time.Now().After(deadline) {
+			return failed, busy, why
+		}
+		select {
+		case <-ctx.Done():
+			return failed, busy, why
+		case <-time.After(agentShellRetryStep):
+		}
+	}
+}
+
+func (s *Server) startAgentOnce(ctx context.Context, sess *term.Session, socket, pane, name, kind string, how agentStart) (failed, busy bool, why string) {
 	cmd := agentStartCmd(socket, pane, name, kind, how)
 	execRes, err := sshx.Exec(ctx, sess.Client(), cmd, 64<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 	if errors.Is(err, sshx.ErrBusy) {

@@ -1440,3 +1440,19 @@ func TestPaneSendDevinFreshZeroSessionParity(t *testing.T) {
 		}
 	})
 }
+
+func TestPaneSenderRawLookGate(t *testing.T) {
+	scrRow0 := "\x1b[48;2;40;60;90mKimi K3  Default / OpenCode\x1b[0m\nKimi K3  OpenCode Go\n"
+	scrRow1 := "Kimi K3  Default / OpenCode\n\x1b[48;2;40;60;90mKimi K3  OpenCode Go\x1b[0m\n"
+	// Plain lookDigest is identical across ANSI-only highlight moves, while rawLookDigest differs.
+	if lookDigest([]byte(scrRow0)) != lookDigest([]byte(scrRow1)) {
+		t.Fatalf("expected plain lookDigest to match across ANSI-only highlight change")
+	}
+	if rawLookDigest([]byte(scrRow0)) == rawLookDigest([]byte(scrRow1)) {
+		t.Fatalf("expected rawLookDigest to differ when ANSI highlight moves")
+	}
+	// Trailing newline / CR differences are normalized without stripping ANSI.
+	if rawLookDigest([]byte(scrRow0)) != rawLookDigest([]byte(strings.ReplaceAll(scrRow0, "\n", "\r\n")+"\n")) {
+		t.Fatalf("rawLookDigest should normalize CR and trailing newlines only")
+	}
+}

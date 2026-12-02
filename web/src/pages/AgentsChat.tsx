@@ -2509,6 +2509,12 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     if (e.code === 'refused') return t('convo.err.refused')
     if (e.code === 'picker') return t(codex ? 'convo.err.codexPicker' : opencode ? 'convo.err.opencodePicker' : devin ? 'convo.err.devinPicker' : 'convo.err.picker')
     if (e.code === 'opencode_picker_open') return t('convo.err.opencodePickerOpen')
+    if (e.code === 'dialog_open') return t('convo.err.dialogOpen')
+    if (e.code === 'no_effort') return t('convo.err.noEffort')
+    if (e.code === 'no_model') return t('convo.err.noModel')
+    if (e.code === 'not_taken') return t('convo.err.notTaken')
+    if (e.code === 'cannot_verify') return t('convo.err.noInput')
+    if (e.code === 'no_screen') return t('convo.err.noScreen')
     if (e.code === 'timeout' && devin) return t('convo.err.devinModelTimeout')
     if (e.code === 'devin_check_terminal') return t('convo.err.devinCheckTerminal')
     if (e.code === 'devin_confirm_uncertain') return t('convo.err.devinConfirmUncertain')
@@ -2643,7 +2649,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     warnedDefault.current = true
     toast(t('convo.err.defaultChanged'), true)
   }, [convo.defaultChanged, toast])
-  const [modelNow, setModelNow] = useState<{ model: string; bind: string; was?: string } | null>(null)
+  const [modelNow, setModelNow] = useState<{ model: string; displayName?: string; bind: string; was?: string } | null>(null)
   if (modelNow && (modelNow.bind !== bindKey || convo.meta?.model !== modelNow.was)) setModelNow(null)
   const canModel = canSwitchModel({ bound, notClaude, codex, agy, opencode, devin, pi, convoStatus: convo.status, agentStatus: agent?.status, other: !!agent?.other })
   const ocPendingModel = isOpenCodeModelPendingSession({ bound, opencode, convoStatus: convo.status, reason: convo.reason, other: !!agent?.other })
@@ -2716,6 +2722,19 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
   // same via hostname and empty auth, and the gateway already serves Codex
   // lists in one fast path (server cache or models_cache.json).
   const modelCacheKey = agy ? `agy:${cur.s.host_id}` : opencode ? `oc:${cur.s.host_id}` : devin ? `devin:${cur.s.host_id}` : bindKey
+  const retryOnBusy = async <T,>(fn: () => Promise<T>, tries = 2): Promise<T> => {
+    let lastErr: unknown
+    for (let i = 0; i <= tries; i++) {
+      try {
+        return await fn()
+      } catch (e) {
+        lastErr = e
+        if (!(e instanceof ApiError && e.code === 'busy') || i === tries) throw e
+        await new Promise((r) => setTimeout(r, 600 * (i + 1)))
+      }
+    }
+    throw lastErr
+  }
   const openModels = (force = false) => {
     if (!convo.bind || modelBusy) return
     const now = Date.now()
@@ -2733,14 +2752,15 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     // (kept: the list as the gateway kept it, its picker not opened — which
     // of them it is on is not said with it, and is marked by the
     // conversation's own log as that goes: see rowByLog.)
-    own(api<{ models: ModelOpt[]; kept?: boolean; effort?: string }>('POST', `/api/sessions/${sid}/conversation/models`, pressBody(), { timeoutMs: MODEL_MS }))
+    own(retryOnBusy(() => api<{ models: ModelOpt[]; kept?: boolean; effort?: string }>('POST', `/api/sessions/${sid}/conversation/models`, pressBody(), { timeoutMs: MODEL_MS })))
       .then((r) => {
         const at = Date.now()
         if (!codex && r.models?.length) keptModelCache.set(ckey, { list: r.models, at, byLog: !!r.kept })
         setModels((m) => (m?.bind === bind ? { list: r.models, bind, at, byLog: !!r.kept } : m))
         const liveCur = !r.kept ? r.models?.find((o) => o.current) : undefined
         if (liveCur && !convo.meta?.model) {
-          setModelNow((cur) => (cur && cur.bind === bind ? cur : { model: liveCur.label, bind, was: convo.meta?.model }))
+          const disp = opencode && liveCur.desc && liveCur.desc !== liveCur.label.split('/')[0] ? liveCur.desc : undefined
+          setModelNow((cur) => (cur && cur.bind === bind ? cur : { model: liveCur.label, displayName: disp, bind, was: convo.meta?.model }))
         }
         if ((agy || devin) && r.effort !== undefined) setEffortNow({ effort: r.effort, bind, was: convo.meta?.effort })
       })
@@ -2761,22 +2781,25 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     const ckey = modelCacheKey
     const wasModel = convo.meta?.model
     const wasEffort = convo.meta?.effort
-    const preferEffort = codex && !effort ? (effortNow?.bind === bindKey ? effortNow.effort : undefined) || wasEffort || undefined : undefined
+    const knownDisplay = opencode ? models?.list?.find((o) => o.label === label)?.desc : undefined
     setModelSwitchErr(null)
     setModelBusy(true)
     own(
-      api<{ model?: string; effort?: string; restored?: boolean; unconfirmed?: boolean }>(
-        'POST',
-        `/api/sessions/${sid}/conversation/model`,
-        { ...pressBody(), model: label, ...(effort ? { effort } : {}), ...(preferEffort ? { prefer_effort: preferEffort } : {}) },
-        { timeoutMs: MODEL_MS },
+      retryOnBusy(() =>
+        api<{ model?: string; display_name?: string; effort?: string; restored?: boolean; unconfirmed?: boolean }>(
+          'POST',
+          `/api/sessions/${sid}/conversation/model`,
+          { ...pressBody(), model: label, ...(effort ? { effort } : {}) },
+          { timeoutMs: MODEL_MS },
+        ),
       ),
     )
       .then((r) => {
         const effVal = r.effort || effort || ''
         const effKey = effVal ? (`convo.effort.${effVal.toLowerCase()}` as I18nKey) : null
         const effShown = effVal ? (['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(effVal.toLowerCase()) ? t(effKey!) : effVal) : ''
-        const modelShown = r.model || label
+        const displayName = r.display_name || (knownDisplay && knownDisplay !== label.split('/')[0] ? knownDisplay : undefined)
+        const modelShown = displayName || r.model || label
         toast(t('convo.modelSet', { m: effShown ? `${modelShown} · ${effShown}` : modelShown }) + (r.restored ? t('convo.modelRestored') : '') + (r.unconfirmed ? t('convo.modelUnconfirmed') : ''))
         // (Not said by its log: the list's mark is left where it was, not moved by a guess.)
         // (A list marked by the log — see rowByLog — is marked by it alone: read at once, not at the next tick,
@@ -2790,7 +2813,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
             return { ...m, list: next }
           })
           if (codex || agy || opencode || devin || !wasModel || convo.status !== 'ready') {
-            setModelNow({ model: r.model || label, bind, was: wasModel })
+            setModelNow({ model: r.model || label, displayName, bind, was: wasModel })
             if (codex || agy || opencode || devin || r.effort || effort) {
               setEffortNow({ effort: r.effort ?? effort ?? '', bind, was: wasEffort })
             }
@@ -4855,6 +4878,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
           ? {
               list: models?.bind === bindKey ? models.list : null,
               now: modelNow?.bind === bindKey ? modelNow.model : undefined,
+              displayName: modelNow?.bind === bindKey ? modelNow.displayName : undefined,
               unread: models?.bind === bindKey && !!models.unread,
               error: models?.bind === bindKey ? models.error : undefined,
               switchError: modelSwitchErr?.bind === bindKey ? modelSwitchErr.text : undefined,

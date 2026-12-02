@@ -217,6 +217,7 @@ export type ConvoModelSource = 'log' | 'screen' | 'cmdline'
 // What the session runs with, as its log last said it (internal/convo Meta).
 export interface ConvoMeta {
   model?: string // the model's id, as the API named it
+  model_name?: string // optional display name (e.g. OpenCode catalog name "Kimi K3" for "opencode-go/kimi-k3")
   model_source?: ConvoModelSource // before the first message: 'screen' | 'cmdline'; omitted once logged
   mode?: string // the permission mode: default, acceptEdits, plan, auto, ...
   collab?: string // (Codex) its collaboration mode: default, plan

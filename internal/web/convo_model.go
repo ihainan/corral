@@ -782,7 +782,7 @@ var pickerEffortRe = regexp.MustCompile(`(low|medium|high|xhigh|max)effort(?:\(d
 // ended on the host, if one was given up before. target "": the list.
 // A Codex's (codex): codexModelFlow, target with effort; its config.toml,
 // which "s" leaves alone, read before and after only to say if it changed.
-func (s *Server) convoModel(w http.ResponseWriter, ctx context.Context, sess *term.Session, pane, socket string, pid, start int64, sid, target string, outcome, reason *string, release func(), codex bool, effort string, log string, via, auth string, own bool, preferEffort ...string) {
+func (s *Server) convoModel(w http.ResponseWriter, ctx context.Context, sess *term.Session, pane, socket string, pid, start int64, sid, target string, outcome, reason *string, release func(), codex bool, effort string, log string, via, auth string, own bool) {
 	var procKey, kinKey string // (Claude Code's: what is kept of its picker's list, see lineListFor)
 	if !codex && effort != "" && effortLevel(effort) < 0 {
 		release()
@@ -1104,11 +1104,7 @@ func (s *Server) convoModel(w http.ResponseWriter, ctx context.Context, sess *te
 	}
 	var opts []modelOpt
 	if codex {
-		pref := ""
-		if len(preferEffort) > 0 {
-			pref = preferEffort[0]
-		}
-		opts, err = codexModelFlowWithPrefer(codexIO{look, press}, undo, target, effort, pref)
+		opts, err = codexModelFlow(codexIO{look, press}, undo, target, effort)
 		switch {
 		case err == nil && target == "" && len(opts) > 0:
 			s.noteCodexModels(ctx, sess.HostID, via, auth, opts)

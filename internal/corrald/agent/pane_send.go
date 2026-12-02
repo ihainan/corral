@@ -934,6 +934,14 @@ func (r *gatedRun) checkInitialGate() int {
 		if lookDigest(raw) != strings.TrimPrefix(g, "look:") {
 			return 10
 		}
+	case strings.HasPrefix(g, "rawlook:"):
+		raw, ok := r.readANSIScreen(false)
+		if !ok || len(raw) == 0 {
+			return 10
+		}
+		if rawLookDigest(raw) != strings.TrimPrefix(g, "rawlook:") {
+			return 10
+		}
 	case strings.HasPrefix(g, "reply:"):
 		if r.st != "waiting" {
 			return 9

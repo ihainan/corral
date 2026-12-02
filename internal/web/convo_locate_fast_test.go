@@ -21,7 +21,6 @@ import (
 
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/sftplite"
-	"github.com/ihainan/corral/internal/sshx"
 )
 
 func TestPlanHerdrFastLocate(t *testing.T) {
@@ -966,17 +965,44 @@ func TestClaudeConfigDirsPhysicalDedupAndFork(t *testing.T) {
 		}
 	}
 
-	// Review Item 6 (tmux): agentTmuxCmd sets QuoteShell'd CLAUDE_CONFIG_DIR for Claude.
+	// Review Item 6 (tmux): agentTmuxCmd sets QuoteShell'd CLAUDE_CONFIG_DIR for Claude
+	// and runs cleanly through /bin/sh -c without breaking quoting on single quotes.
 	customDir := "/opt/user's cfg/.claude-alt"
 	tmuxCmd := agentTmuxCmd("fork-claude-1", "/work", "claude", customDir, agentStart{resume: sidA})
 	if strings.Contains(tmuxCmd, "CODEX_HOME=") {
 		t.Fatalf("agentTmuxCmd for claude must not set CODEX_HOME: %s", tmuxCmd)
 	}
-	wantRunPrefix := "CLAUDE_CONFIG_DIR=" + sshx.QuoteShell(customDir) + " exec 'claude'"
-	wantInnerPrefix := sshx.QuoteShell(`exec "${SHELL:-/bin/sh}" -lc ` + sshx.QuoteShell(wantRunPrefix))
-	// Check the quoted prefix up to the closing quotes of the inner command.
-	if !strings.Contains(tmuxCmd, strings.TrimSuffix(wantInnerPrefix, `'\'''`)) {
-		t.Fatalf("agentTmuxCmd quoting mismatch:\n got: %s\nwant contains: %s", tmuxCmd, strings.TrimSuffix(wantInnerPrefix, `'\'''`))
+	if !strings.HasPrefix(tmuxCmd, "/bin/sh -c ") {
+		t.Fatalf("agentTmuxCmd must execute inside explicit /bin/sh -c wrapper: %s", tmuxCmd)
+	}
+	// Verify by running agentTmuxCmd with a fake tmux/claude/shell that the exact
+	// CLAUDE_CONFIG_DIR (containing a single quote and space) reaches claude intact.
+	{
+		fakeBin := t.TempDir()
+		capFile := filepath.Join(fakeBin, "cap")
+		mk := func(name, body string) {
+			if err := os.WriteFile(filepath.Join(fakeBin, name), []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mk("tmux", `case $1 in
+new-session) prev=; for a; do [ "$a" = ";" ] && break; prev=$a; done; /bin/sh -c "$prev"; echo '%9 999' ;;
+list-panes) echo 0 ;;
+esac`)
+		mk("fakeshell", `[ "$1" = -lc ] && exec /bin/sh -c "$2"`)
+		mk("claude", `printf '%s\n' "$CLAUDE_CONFIG_DIR" >"$CAP"`)
+		c := exec.Command(sh, "-c", tmuxCmd)
+		c.Env = append(os.Environ(), "PATH="+fakeBin+":/usr/bin:/bin", "SHELL="+filepath.Join(fakeBin, "fakeshell"), "HOME="+fakeBin, "CAP="+capFile)
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("agentTmuxCmd execution failed: %v\n%s", err, out)
+		}
+		gotCfg, err := os.ReadFile(capFile)
+		if err != nil {
+			t.Fatalf("read captured CLAUDE_CONFIG_DIR: %v", err)
+		}
+		if strings.TrimRight(string(gotCfg), "\n") != customDir {
+			t.Fatalf("CLAUDE_CONFIG_DIR = %q, want %q", strings.TrimRight(string(gotCfg), "\n"), customDir)
+		}
 	}
 
 	// Review Item 6 (herdr): POST /api/sessions/{id}/agents with fork=true for a
@@ -1108,9 +1134,35 @@ func TestClaudeConfigDirsPhysicalDedupAndFork(t *testing.T) {
 
 	// tmux path for default ~/.claude fork: explicitly exports physical path.
 	defTmuxCmd := agentTmuxCmd("fork-claude-def", workDir, "claude", defRealDir, agentStart{resume: sidC})
-	wantDefPrefix := sshx.QuoteShell(`exec "${SHELL:-/bin/sh}" -lc ` + sshx.QuoteShell("CLAUDE_CONFIG_DIR="+sshx.QuoteShell(defRealDir)+" exec 'claude'"))
-	if !strings.Contains(defTmuxCmd, strings.TrimSuffix(wantDefPrefix, `'\'''`)) {
+	if !strings.Contains(defTmuxCmd, "CLAUDE_CONFIG_DIR=") || !strings.Contains(defTmuxCmd, defRealDir) {
 		t.Fatalf("default-dir tmux fork command missing explicit physical CLAUDE_CONFIG_DIR:\n got: %s", defTmuxCmd)
+	}
+	{
+		fakeBin := t.TempDir()
+		capFile := filepath.Join(fakeBin, "cap")
+		mk := func(name, body string) {
+			if err := os.WriteFile(filepath.Join(fakeBin, name), []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mk("tmux", `case $1 in
+new-session) prev=; for a; do [ "$a" = ";" ] && break; prev=$a; done; /bin/sh -c "$prev"; echo '%9 999' ;;
+list-panes) echo 0 ;;
+esac`)
+		mk("fakeshell", `[ "$1" = -lc ] && exec /bin/sh -c "$2"`)
+		mk("claude", `printf '%s\n' "$CLAUDE_CONFIG_DIR" >"$CAP"`)
+		c := exec.Command(sh, "-c", defTmuxCmd)
+		c.Env = append(os.Environ(), "PATH="+fakeBin+":/usr/bin:/bin", "SHELL="+filepath.Join(fakeBin, "fakeshell"), "HOME="+fakeBin, "CAP="+capFile)
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("default-dir tmux fork execution failed: %v\n%s", err, out)
+		}
+		gotCfg, err := os.ReadFile(capFile)
+		if err != nil {
+			t.Fatalf("read captured CLAUDE_CONFIG_DIR: %v", err)
+		}
+		if strings.TrimRight(string(gotCfg), "\n") != defRealDir {
+			t.Fatalf("default-dir CLAUDE_CONFIG_DIR = %q, want %q", strings.TrimRight(string(gotCfg), "\n"), defRealDir)
+		}
 	}
 }
 

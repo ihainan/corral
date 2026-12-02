@@ -79,8 +79,9 @@ type fakeCodexPicker struct {
 	wrap    bool // (its "Model changed…" wrapped, as in a narrow pane)
 	queue   bool // (keys taken in a read late, the screen as it was meanwhile — its digest too)
 	pending [][]string
-	page    int  // models visible at once, zero: the whole list
-	stuck   bool // a movement ignored by the terminal
+	page         int    // models visible at once, zero: the whole list
+	stuck        bool   // a movement ignored by the terminal
+	footerEffort string // optional effort word shown on the idle status footer (e.g. "high", "xhigh")
 }
 
 var fakeModels = []string{"GPT-6.1-Sol", "GPT-6-Astra", "GPT-6-Sol", "GPT-6-Luna"}
@@ -98,7 +99,11 @@ func (f *fakeCodexPicker) screen() string {
 	}
 	switch f.step {
 	case 0:
-		b.WriteString("\n› Ask Codex to do anything\n\n  gpt-mock default · ~/p\n")
+		foot := "gpt-mock default"
+		if f.footerEffort != "" {
+			foot = "gpt-mock " + f.footerEffort
+		}
+		b.WriteString("\n› Ask Codex to do anything\n\n  " + foot + " · ~/p\n")
 	default:
 		list := fakeModels
 		if f.step == 1 {
@@ -654,23 +659,24 @@ func TestCodexModelFlowPreservesEffortAndFallback(t *testing.T) {
 	fakeModels = []string{"GPT-6.2-Sol", "GPT-6.1-Sol (current)"}
 	t.Cleanup(func() { fakeModels = origModels })
 
-	// 1. Model-only switch (effort == "") with preferEffort="high" preserves High
-	//    even when Codex step 2 starts its cursor on Medium/Low.
-	f := &fakeCodexPicker{t: t}
+	// 1. Model-only switch (effort == "") preserves the live effort read directly
+	//    from Codex's terminal footer (e.g. "xhigh" -> "Extra high") even when
+	//    step 2 starts its cursor on Low/Medium.
+	f := &fakeCodexPicker{t: t, footerEffort: "xhigh"}
 	io1 := codexIO{f.look, f.press}
-	got, err := codexModelFlowWithPrefer(io1, io1, "GPT-6.2-Sol", "", "high")
+	got, err := codexModelFlow(io1, io1, "GPT-6.2-Sol", "")
 	if err != nil {
-		t.Fatalf("preserve high effort failed: %v", err)
+		t.Fatalf("preserve live xhigh effort failed: %v", err)
 	}
-	if len(got) != 1 || got[0].Label != "GPT-6.2-Sol" || got[0].Desc != "high" {
-		t.Fatalf("got = %+v, want GPT-6.2-Sol / high", got)
+	if len(got) != 1 || got[0].Label != "GPT-6.2-Sol" || got[0].Desc != "xhigh" {
+		t.Fatalf("got = %+v, want GPT-6.2-Sol / xhigh", got)
 	}
 
-	// 2. When target model does NOT support preferEffort ("max"), falls back to
+	// 2. When target model does NOT support live footer effort ("max"), falls back to
 	//    the target model's (default) option ("medium") and reports it explicitly.
-	f2 := &fakeCodexPicker{t: t}
+	f2 := &fakeCodexPicker{t: t, footerEffort: "max"}
 	io2 := codexIO{f2.look, f2.press}
-	got2, err := codexModelFlowWithPrefer(io2, io2, "GPT-6.2-Sol", "", "max")
+	got2, err := codexModelFlow(io2, io2, "GPT-6.2-Sol", "")
 	if err != nil {
 		t.Fatalf("fallback default effort failed: %v", err)
 	}
@@ -681,5 +687,19 @@ func TestCodexModelFlowPreservesEffortAndFallback(t *testing.T) {
 	// 3. codexFooterEffort extracts effort directly from Codex's idle status footer.
 	if eff := codexFooterEffort("› Ask Codex\n\n  gpt-6.1-sol high · 98% left · ~/proj\n"); eff != "high" {
 		t.Fatalf("codexFooterEffort = %q, want high", eff)
+	}
+
+	// 4. codexAnyDialogOpen detects pickers and confirmation dialogs without false positives on idle/working prompts.
+	if !codexAnyDialogOpen(cxScreen(t, "model")) {
+		t.Fatalf("codexAnyDialogOpen must detect model picker")
+	}
+	if !codexAnyDialogOpen("  Approve action?\n  › 1. Yes\n  2. No\n  Press enter to confirm or esc to go back\n") {
+		t.Fatalf("codexAnyDialogOpen must detect confirmation dialog")
+	}
+	if codexAnyDialogOpen("› Ask Codex to do anything\n\n  gpt-6.1-sol high · ~/proj\n  ← for agents · ? for shortcuts\n") {
+		t.Fatalf("codexAnyDialogOpen must not trigger on idle screen")
+	}
+	if codexAnyDialogOpen("• Working (5s · esc to interrupt)\n") {
+		t.Fatalf("codexAnyDialogOpen must not trigger on working spinner")
 	}
 }

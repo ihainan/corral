@@ -5,8 +5,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"github.com/ihainan/corral/internal/term"
 )
 
 func TestAgentDir(t *testing.T) {
@@ -319,5 +324,76 @@ func TestCachedAgentModelsAllKinds(t *testing.T) {
 	gotDevin := h.srv.cachedAgentModels(ctx, hostID, "devin")
 	if len(gotDevin) != 2 || gotDevin[0].Value != "swe-2-high" || gotDevin[1].Value != "swe-2-medium" {
 		t.Fatalf("devin cached models = %+v", gotDevin)
+	}
+}
+
+func TestStartAgentRetriesNotAnAvailableShell(t *testing.T) {
+	origMax, origStep := agentShellWaitMax, agentShellRetryStep
+	agentShellWaitMax = 2 * time.Second
+	agentShellRetryStep = 20 * time.Millisecond
+	t.Cleanup(func() {
+		agentShellWaitMax = origMax
+		agentShellRetryStep = origStep
+	})
+
+	h := newHarness(t)
+	adm := h.admin()
+	hd := newFakeHerdr(t)
+	var startCalls atomic.Int32
+	sessID := herdrExecEnv(t, h, adm, hd, t.TempDir(), func(cmd string) func(ssh.Channel) {
+		if strings.Contains(cmd, "herdr agent start") {
+			n := startCalls.Add(1)
+			if n <= 2 {
+				return sshExecReply(`{"error":{"code":"invalid_state","message":"agent target pane w1:p1 is not an available shell"}}`+"\n", 1)
+			}
+			return sshExecReply(`{"result":{"ok":true}}`+"\n", 0)
+		}
+		return nil
+	})
+	resp := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+		"dir":  "/tmp",
+		"kind": "claude",
+		"key":  "retry-shell-1234",
+	})
+	if resp.Status != http.StatusOK {
+		t.Fatalf("expected retry to succeed once shell is ready: status=%d body=%s", resp.Status, resp.Body)
+	}
+	if got := startCalls.Load(); got != 3 {
+		t.Fatalf("expected 3 herdr agent start attempts (2 shell-not-ready + 1 success), got %d", got)
+	}
+}
+
+func TestConvoBoundBoundedWait(t *testing.T) {
+	origWait := convoBoundWait
+	convoBoundWait = 250 * time.Millisecond
+	t.Cleanup(func() { convoBoundWait = origWait })
+
+	h := newHarness(t)
+	sess := &term.Session{ID: "sess-bound-test", Persistence: "herdr"}
+	const pane = "w1:p1"
+	key := sess.ID + "\x00" + pane
+	st := h.srv.convos.get(key)
+	st.bind = &convoBind{Agent: "codex", PID: 777, Start: 888, Pane: pane}
+	st.log = "/home/u/.codex/sessions/rollout.jsonl"
+	st.sid = "11111111-2222-4333-8444-555555555501"
+	st.done()
+
+	// 1. Background read holds st.mu briefly (< convoBoundWait): convoBound waits and succeeds.
+	st.mu.Lock()
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		st.mu.Unlock()
+	}()
+	logPath, sid, why := h.srv.convoBound(context.Background(), sess, pane, 777, 888)
+	if why != "" || logPath != st.log || sid != st.sid {
+		t.Fatalf("convoBound after brief lock = (%q, %q, %q), want (%q, %q, \"\")", logPath, sid, why, st.log, st.sid)
+	}
+
+	// 2. Lock held past convoBoundWait: returns "busy" cleanly instead of hanging.
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	_, _, why2 := h.srv.convoBound(context.Background(), sess, pane, 777, 888)
+	if why2 != "busy" {
+		t.Fatalf("convoBound when lock held past deadline = %q, want busy", why2)
 	}
 }

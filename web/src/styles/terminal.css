@@ -3384,6 +3384,11 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   margin: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r);
   background: var(--bg-subtle); color: var(--fg-2); font-size: var(--fs-sub); line-height: var(--lh-sub);
 }
+.new-agent-err {
+  margin: 0; padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
+  border-radius: var(--r); background: color-mix(in srgb, var(--danger) 8%, transparent);
+  overflow-wrap: anywhere;
+}
 .new-agent-model-custom { margin-top: 6px; }
 .new-agent .seg-marks[data-count='1'] { grid-template-columns: minmax(0, 1fr); }
 @container new-agent (max-width: 420px) {

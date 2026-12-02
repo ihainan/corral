@@ -235,6 +235,10 @@ export function NewAgentDialog({
 
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const errRef = useRef<HTMLParagraphElement>(null)
+  useEffect(() => {
+    if (error) errRef.current?.scrollIntoView({ block: 'nearest' })
+  }, [error])
 
   const keyFor = useState(() => ({ sig: '', key: '' }))[0]
   const keyOf = (sig: string) => {
@@ -455,15 +459,24 @@ export function NewAgentDialog({
       }
       onDone(sess, r.pane ?? '', said, parent, { kind: useKind, label: label.trim() || undefined, dir: useDir || undefined })
     } catch (err) {
+      if (err instanceof ApiError && err.code !== 'unknown') {
+        keyFor.sig = ''
+      }
       if (err instanceof ApiError && err.code === 'bad_folder') setError(t('newAgent.badFolder'))
       else if (err instanceof ApiError && err.code === 'invalid_model') setError(t('newAgent.invalidModel'))
       else if (err instanceof ApiError && err.code === 'read_only_agent') setError(t('newAgent.piReadOnly'))
       else if (err instanceof ApiError && err.code === 'no_session') setError(t('fork.noSession'))
+      else if (err instanceof ApiError && err.code === 'ssh_channels_busy') setError(t('newAgent.sshBusy'))
       else if (err instanceof ApiError && err.code === 'start_failed') {
         const notClosedKey = parent && placement === 'split' ? 'newAgent.notClosedPane' : 'newAgent.notClosed'
-        setError(t('newAgent.failed', { why: err.message }) + (err.extra.closed === false ? ' ' + t(notClosedKey) : ''))
+        const baseMsg = /not an available shell/i.test(err.message) ? t('newAgent.shellNotReady') : t('newAgent.failed', { why: err.message })
+        setError(baseMsg + (err.extra.closed === false ? ' ' + t(notClosedKey) : ''))
       } else if (err instanceof ApiError && (err.code === 'busy' || err.code === 'in_progress')) setError(t('newAgent.busy'))
-      else setError(t('newAgent.unknown') + (err instanceof ApiError && typeof err.extra.workspace === 'string' && err.extra.workspace ? ' ' + t('newAgent.which', { w: err.extra.workspace }) : ''))
+      else if (err instanceof ApiError && err.code === 'unknown' && /herdr/i.test(err.message)) {
+        setError(t('newAgent.herdrNoAnswer') + (typeof err.extra.workspace === 'string' && err.extra.workspace ? ' ' + t('newAgent.which', { w: err.extra.workspace }) : ''))
+      } else {
+        setError(t('newAgent.unknown') + (err instanceof ApiError && typeof err.extra.workspace === 'string' && err.extra.workspace ? ' ' + t('newAgent.which', { w: err.extra.workspace }) : ''))
+      }
       setBusy(false)
     }
   }
@@ -628,7 +641,7 @@ export function NewAgentDialog({
   )
 
   return (
-    <Dialog title={t(parent ? 'newAgent.subagentTitle' : 'newAgent.title')} onClose={close} className="new-agent-dialog" icon={parent ? <GitFork size={18} /> : tab === 'resume' ? <History size={18} /> : <Bot size={18} />}>
+    <Dialog title={t(parent ? 'newAgent.subagentTitle' : 'newAgent.title')} onClose={close} busy={busy} className="new-agent-dialog" icon={parent ? <GitFork size={18} /> : tab === 'resume' ? <History size={18} /> : <Bot size={18} />}>
       <form className="new-agent" onSubmit={submit}>
         {parent && (
           <p className="new-agent-parent">
@@ -822,7 +835,11 @@ export function NewAgentDialog({
           </div>
         )}
 
-        {error && <p className="err">{error}</p>}
+        {error && (
+          <p ref={errRef} className="err new-agent-err" role="alert">
+            {error}
+          </p>
+        )}
         <div className="dialog-actions">
           <button type="button" className="btn" onClick={close} disabled={busy}>
             {t(pickedPiReadOnly ? 'common.close' : 'common.cancel')}

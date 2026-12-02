@@ -250,11 +250,11 @@ func TestOpenCodeFreshModelPickerFlow(t *testing.T) {
 		io := ocModelIO{
 			look: func() (string, string, error) {
 				s := render()
-				return s, lookDigest([]byte(s)), nil
+				return s, rawLookDigest([]byte(s)), nil
 			},
-			command: func(text, boxDigest string) error {
-				if boxDigest == "" {
-					t.Fatalf("command %q missing boxDigest gate", text)
+			command: func(text, rawDigest string) error {
+				if rawDigest == "" || rawDigest != rawLookDigest([]byte(render())) {
+					return &sshx.ExitError{Status: 10}
 				}
 				actions = append(actions, "cmd:"+text)
 				if text == "/models" {
@@ -265,7 +265,7 @@ func TestOpenCodeFreshModelPickerFlow(t *testing.T) {
 				return nil
 			},
 			typeRaw: func(text, screenDigest string) error {
-				if screenDigest == "" || screenDigest != lookDigest([]byte(render())) {
+				if screenDigest == "" || screenDigest != rawLookDigest([]byte(render())) {
 					return &sshx.ExitError{Status: 10}
 				}
 				actions = append(actions, "type:"+text)
@@ -274,10 +274,7 @@ func TestOpenCodeFreshModelPickerFlow(t *testing.T) {
 				return nil
 			},
 			key: func(k, digest string) error {
-				if digest == "" {
-					t.Fatalf("key %q sent with empty gate", k)
-				}
-				if k != "ctrl+t" && digest != lookDigest([]byte(render())) {
+				if digest == "" || digest != rawLookDigest([]byte(render())) {
 					return &sshx.ExitError{Status: 10}
 				}
 				actions = append(actions, "key:"+k)
@@ -326,10 +323,10 @@ func TestOpenCodeFreshModelPickerFlow(t *testing.T) {
 			look: func() (string, string, error) {
 				if state == "modal" {
 					s := mkKimiModalANSI(query, 1, false)
-					return s, lookDigest([]byte(s)), nil
+					return s, rawLookDigest([]byte(s)), nil
 				}
 				s := mkIdle("Build · DeepSeek V4.1 Flash 1017 OpenCode Go · high")
-				return s, lookDigest([]byte(s)), nil
+				return s, rawLookDigest([]byte(s)), nil
 			},
 			command: func(text, boxDigest string) error {
 				state, query = "modal", "Search"
@@ -365,10 +362,10 @@ func TestOpenCodeFreshModelPickerFlow(t *testing.T) {
 			look: func() (string, string, error) {
 				if state == "modal" {
 					s := mkKimiModalANSI(query, 0, strings.Contains(strings.ToLower(query), "missing"))
-					return s, lookDigest([]byte(s)), nil
+					return s, rawLookDigest([]byte(s)), nil
 				}
 				s := mkIdle("Build · DeepSeek V4.1 Flash 1017 OpenCode Go · high")
-				return s, lookDigest([]byte(s)), nil
+				return s, rawLookDigest([]byte(s)), nil
 			},
 			command: func(text, boxDigest string) error {
 				state, query = "modal", "Search"
@@ -387,6 +384,167 @@ func TestOpenCodeFreshModelPickerFlow(t *testing.T) {
 		_, err := ocModelPickerFlow(io, io, badTarget, "")
 		if !errors.Is(err, errOCPickerStuck) {
 			t.Fatalf("stuck modal err = %v, want errOCPickerStuck", err)
+		}
+	})
+
+	// 4. Raw-ANSI gate catches ANSI-only cursor moves AND short modal appearing over unchanged input box.
+	t.Run("rawlook_rejects_ansi_cursor_move_and_short_modal", func(t *testing.T) {
+		row0 := mkKimiModalANSI("Kimi K3", 0, false)
+		row1 := mkKimiModalANSI("Kimi K3", 1, false)
+		if lookDigest([]byte(row0)) != lookDigest([]byte(row1)) {
+			t.Fatalf("sanity: plain lookDigest is identical across ANSI-only cursor move")
+		}
+		if rawLookDigest([]byte(row0)) == rawLookDigest([]byte(row1)) {
+			t.Fatalf("rawLookDigest must differ when ANSI cursor highlight moves between rows")
+		}
+		idle := mkIdle("Build · DeepSeek V4.1 Flash 1017 OpenCode Go · high")
+		if rawLookDigest([]byte(idle)) == rawLookDigest([]byte(row0)) {
+			t.Fatalf("rawLookDigest must differ between idle prompt and short modal over prompt")
+		}
+	})
+
+	// 5. Truecolor foreground SGR (38;2;0;0;0 / 38;5;0 / 38:2::0:0:0) never corrupts bg highlight cursor detection.
+	t.Run("truecolor_fg_sgr_preserves_cursor_detection", func(t *testing.T) {
+		lines := []string{
+			"                                         \x1b[48;2;20;20;20mSelect model                                     esc\x1b[0m",
+			"                                         \x1b[48;2;20;20;20mKimi K3                                             \x1b[0m",
+			"                                         \x1b[48;2;20;20;20;38;2;200;200;200mKimi K3                           Default / OpenCode\x1b[0m",
+			// Selected row has bg 48;2;60;90;140 followed by black truecolor fg 38;2;0;0;0 (contains 0!) and 38;5;40 (contains 40!).
+			"                                         \x1b[48;2;60;90;140;38;2;0;0;0mKimi K3\x1b[38;5;40m                                  OpenCode Go\x1b[0m",
+			"                                         \x1b[48;2;20;20;20mConnect an integration    Usage        Favorite\x1b[0m",
+		}
+		pk := parseOCModelPicker(strings.Join(lines, "\n") + "\n")
+		if !pk.Open || !pk.CursorKnown || pk.Selected != 1 {
+			t.Fatalf("truecolor fg corrupted cursor detection: %+v", pk)
+		}
+	})
+
+	// 6. Scoped modal detection: chat history containing "Permission required" does NOT hide Select model,
+	//    and "Select variant" dialog (when Ctrl+T opens it) IS detected by ocAnyDialogOpen.
+	t.Run("scoped_modal_detection_ignores_history_and_catches_select_variant", func(t *testing.T) {
+		withHistory := "  Assistant earlier said: Permission required — Allow once.\n" + mkKimiModalANSI("Kimi K3", 1, false)
+		pk := parseOCModelPicker(withHistory)
+		if !pk.Open || !pk.CursorKnown || pk.Selected != 1 {
+			t.Fatalf("history text hid open modal: %+v", pk)
+		}
+		if !ocAnyDialogOpen(withHistory) {
+			t.Fatalf("ocAnyDialogOpen should be true for Select model with history text")
+		}
+		variantOpen := strings.Join([]string{
+			"                                         Select variant                                   esc",
+			"                                          hello world",
+			"                                         No results found",
+			"                              ┃",
+			"                              ┃  Ask anything… \"Fix a TODO\"",
+			"                              ┃",
+			"                              ┃  Build · Kimi K3 OpenCode Go",
+			"                              ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
+		}, "\n")
+		if !ocAnyDialogOpen(variantOpen) {
+			t.Fatalf("ocAnyDialogOpen failed to detect open Select variant dialog")
+		}
+		if m, mod, e := ocScreenModelEffort(variantOpen); m != "" || mod != "" || e != "" {
+			t.Fatalf("ocScreenModelEffort must return empty when Select variant is open, got (%q,%q,%q)", m, mod, e)
+		}
+	})
+
+	// 7. Transport error on /models command STILL triggers cleanupOC to close the modal.
+	t.Run("command_transport_error_runs_cleanup", func(t *testing.T) {
+		state := "idle"
+		escCount := 0
+		render := func() string {
+			if state == "modal" {
+				return mkKimiModalANSI("Search", 0, false)
+			}
+			return mkIdle("Build · DeepSeek V4.1 Flash 1017 OpenCode Go · high")
+		}
+		io := ocModelIO{
+			look: func() (string, string, error) {
+				s := render()
+				return s, rawLookDigest([]byte(s)), nil
+			},
+			command: func(text, rawDigest string) error {
+				// Simulate /models reaching terminal and opening modal, then SSH response drops.
+				state = "modal"
+				return errors.New("ssh transport lost")
+			},
+			key: func(k, digest string) error {
+				if digest != rawLookDigest([]byte(render())) {
+					return &sshx.ExitError{Status: 10}
+				}
+				if k == "esc" {
+					escCount++
+					state = "idle"
+				}
+				return nil
+			},
+		}
+		target := ocModelTarget{ProviderID: "opencode-go", ProviderName: "OpenCode Go", ModelID: "kimi-k3", Name: "Kimi K3"}
+		_, err := ocModelPickerFlow(io, io, target, "")
+		if err == nil || errors.Is(err, errOCPickerStuck) || state != "idle" || escCount != 1 {
+			t.Fatalf("expected cleanup to close modal after command transport error: err=%v state=%q escCount=%d", err, state, escCount)
+		}
+	})
+
+	// 8. Ctrl+T opening Select variant on a variantless model cleans up the dialog cleanly.
+	t.Run("variant_cycle_cleans_up_select_variant_modal", func(t *testing.T) {
+		state := "idle"
+		escCount := 0
+		variantScr := strings.Join([]string{
+			"                                         Select variant                                   esc",
+			"                                         Search",
+			"                                         No results found",
+		}, "\n")
+		idleScr := mkIdle("Build · Kimi K3 OpenCode Go")
+		render := func() string {
+			if state == "variant" {
+				return variantScr
+			}
+			return idleScr
+		}
+		io := ocModelIO{
+			look: func() (string, string, error) {
+				s := render()
+				return s, rawLookDigest([]byte(s)), nil
+			},
+			key: func(k, digest string) error {
+				if digest != rawLookDigest([]byte(render())) {
+					return &sshx.ExitError{Status: 10}
+				}
+				if k == "ctrl+t" {
+					state = "variant"
+				} else if k == "esc" {
+					escCount++
+					state = "idle"
+				}
+				return nil
+			},
+		}
+		_, err := ocCycleVariantFlow(io, io, "max")
+		if !errors.Is(err, errNoEffort) || state != "idle" || escCount != 1 {
+			t.Fatalf("expected errNoEffort with Select variant closed: err=%v state=%q escCount=%d", err, state, escCount)
+		}
+	})
+
+	// 9. Review #7: ocMatchScreenModelWithNames uses provider display names to disambiguate
+	//    custom providers offering same-named models (never falls back to wrong provider).
+	t.Run("custom_provider_display_name_disambiguation", func(t *testing.T) {
+		catalog := []ocModelItem{
+			{ID: "kimi-k3", ProviderID: "proxy-a", Name: "Kimi K3"},
+			{ID: "kimi-k3", ProviderID: "proxy-b", Name: "Kimi K3"},
+		}
+		provs := map[string]bool{"proxy-a": true, "proxy-b": true}
+		provNames := map[string]string{
+			"proxy-a": "Alpha Proxy",
+			"proxy-b": "Team Gateway",
+		}
+		m, ok := ocMatchScreenModelWithNames("Kimi K3 Team Gateway", catalog, provs, provNames)
+		if !ok || m.ProviderID != "proxy-b" || m.ID != "kimi-k3" {
+			t.Fatalf("got (%+v, %v), want proxy-b/kimi-k3", m, ok)
+		}
+		// Unknown provider suffix must NOT misattribute to proxy-a.
+		if m2, ok2 := ocMatchScreenModelWithNames("Kimi K3 Unknown Cloud", catalog, provs, provNames); ok2 {
+			t.Fatalf("unknown provider suffix must not match, got %+v", m2)
 		}
 	})
 }

@@ -266,13 +266,129 @@ func TestHostCapsScriptAgentPaths(t *testing.T) {
 		}
 		// Verify launchers also include agentExtraPathSh (nvm/fnm + common paths) so detected binaries launch cleanly.
 		startCmd := agentStartCmd("/tmp/herdr.sock", "w1:p1", "claude-1", "claude", agentStart{model: "opus"})
-		if !strings.Contains(startCmd, ".nvm/versions/node") || !strings.Contains(startCmd, ".fnm/node-versions") {
-			t.Fatalf("agentStartCmd missing nvm/fnm PATH alignment: %s", startCmd)
+		if !strings.HasPrefix(startCmd, "/bin/sh -c ") || !strings.Contains(startCmd, ".nvm/versions/node") || !strings.Contains(startCmd, ".fnm/node-versions") {
+			t.Fatalf("agentStartCmd missing /bin/sh wrapper or nvm/fnm PATH alignment: %s", startCmd)
 		}
 		tmuxCmd := agentTmuxCmd("s1", "/tmp", "claude", "", agentStart{model: "opus"})
-		if !strings.Contains(tmuxCmd, ".nvm/versions/node") || !strings.Contains(tmuxCmd, ".fnm/node-versions") {
-			t.Fatalf("agentTmuxCmd missing nvm/fnm PATH alignment: %s", tmuxCmd)
+		if !strings.HasPrefix(tmuxCmd, "/bin/sh -c ") || !strings.Contains(tmuxCmd, ".nvm/versions/node") || !strings.Contains(tmuxCmd, ".fnm/node-versions") {
+			t.Fatalf("agentTmuxCmd missing /bin/sh wrapper or nvm/fnm PATH alignment: %s", tmuxCmd)
 		}
+	})
+
+	t.Run("cross-shell PATH wrapper works under sh, bash, zsh, and fish even when profile resets PATH and nvm/fnm absent", func(t *testing.T) {
+		// 1. zsh with NO ~/.nvm or ~/.fnm dirs must not fail with "no matches found"
+		//    when executing agentStartCmd or agentTmuxCmd.
+		for _, shName := range []string{"sh", "bash", "zsh"} {
+			shBin, err := exec.LookPath(shName)
+			if err != nil {
+				continue
+			}
+			t.Run(shName, func(t *testing.T) {
+				home := t.TempDir()
+				// Put fake herdr in ~/.local/bin (no ~/.nvm or ~/.fnm at all!).
+				fakeHerdr := filepath.Join(home, ".local", "bin", "herdr")
+				mkBin(t, fakeHerdr, 0o755)
+				if err := os.WriteFile(fakeHerdr, []byte("#!/bin/sh\nprintf '{\"result\":{\"ok\":true}}\\n'\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				startCmd := agentStartCmd("/tmp/h.sock", "w1:p1", "c1", "claude", agentStart{})
+				c := exec.Command(shBin, "-c", startCmd)
+				c.Env = []string{"HOME=" + home, "SHELL=" + shBin, "PATH=/usr/bin:/bin"}
+				out, err := c.CombinedOutput()
+				if err != nil || !strings.Contains(string(out), `"ok":true`) {
+					t.Fatalf("%s agentStartCmd failed (nvm/fnm absent): err=%v out=%q", shName, err, string(out))
+				}
+
+				// Simulate a login shell whose /etc/profile wipes PATH to /usr/bin:/bin,
+				// while the agent CLI lives only in ~/.nvm/versions/node/v22.0.0/bin.
+				nvmBin := filepath.Join(home, ".nvm", "versions", "node", "v22.0.0", "bin")
+				capFile := filepath.Join(home, "ran")
+				mkBin(t, filepath.Join(nvmBin, "codex"), 0o755)
+				if err := os.WriteFile(filepath.Join(nvmBin, "codex"), []byte("#!/bin/sh\nprintf 'ok:%s\\n' \"$PATH\" >\"$CAP\"\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				fakeSys := t.TempDir()
+				// Login shell resets PATH to fakeSys:/usr/bin:/bin (like /etc/profile
+				// wiping user/nvm dirs; fakeSys contains only fake tmux, never codex).
+				resetShell := filepath.Join(fakeSys, shName)
+				if err := os.WriteFile(resetShell, []byte("#!/bin/sh\nif [ \"$1\" = -lc ]; then export PATH="+fakeSys+":/usr/bin:/bin; exec "+shBin+" -c \"$2\"; fi\nexec "+shBin+" \"$@\"\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				// Fake tmux executes the pane inner command via /bin/sh -c.
+				if err := os.WriteFile(filepath.Join(fakeSys, "tmux"), []byte("#!/bin/sh\ncase $1 in\nnew-session) prev=; for a; do [ \"$a\" = \";\" ] && break; prev=$a; done; /bin/sh -c \"$prev\"; echo '%1 100' ;;\nlist-panes) echo 0 ;;\nesac\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				tmuxCmd := agentTmuxCmd("s1", home, "codex", "", agentStart{})
+				tc := exec.Command(shBin, "-c", tmuxCmd)
+				tc.Env = []string{"HOME=" + home, "SHELL=" + resetShell, "PATH=" + fakeSys + ":/usr/bin:/bin", "CAP=" + capFile}
+				tout, terr := tc.CombinedOutput()
+				if terr != nil || !strings.HasSuffix(strings.TrimSpace(string(tout)), "started") {
+					t.Fatalf("%s agentTmuxCmd after /etc/profile PATH reset failed: err=%v out=%q", shName, terr, string(tout))
+				}
+				gotRan, rerr := os.ReadFile(capFile)
+				if rerr != nil || !strings.HasPrefix(string(gotRan), "ok:") {
+					t.Fatalf("%s codex in nvm dir was not found after profile reset: err=%v content=%q", shName, rerr, string(gotRan))
+				}
+			})
+		}
+
+		// 2. Simulated fish login shell: verifies hostCapsScript, agentStartCmd,
+		//    and agentTmuxCmd work when SHELL=.../fish (rejects POSIX `for ...; do`
+		//    if ever passed directly to fish, exports custom fish PATH, and supports
+		//    `exec /bin/sh -c "$_corral_run"`).
+		t.Run("fish", func(t *testing.T) {
+			home := t.TempDir()
+			fishCustom := filepath.Join(home, "fish-tools", "bin")
+			mkBin(t, filepath.Join(fishCustom, "claude"), 0o755)
+			nvmBin := filepath.Join(home, ".nvm", "versions", "node", "v22.0.0", "bin")
+			capFile := filepath.Join(home, "fish-ran")
+			mkBin(t, filepath.Join(nvmBin, "codex"), 0o755)
+			if err := os.WriteFile(filepath.Join(nvmBin, "codex"), []byte("#!/bin/sh\nprintf 'fish-ok\\n' >\"$CAP\"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			fakeSys := t.TempDir()
+			// Fake fish binary: supports `-lc env` and `-lc 'exec /bin/sh -c "$_corral_run"'`,
+			// and rejects POSIX `for` loops if ever leaked into fish.
+			fishBin := filepath.Join(fakeSys, "fish")
+			fishScript := `#!/bin/sh
+if [ "$1" = -lc ]; then
+  case "$2" in
+    *"; do "*) echo "fish: unsupported POSIX loop" >&2; exit 2 ;;
+  esac
+  export PATH="` + fishCustom + `:` + fakeSys + `:/usr/bin:/bin"
+  exec /bin/sh -c "$2"
+fi
+exit 2
+`
+			if err := os.WriteFile(fishBin, []byte(fishScript), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(fakeSys, "tmux"), []byte("#!/bin/sh\ncase $1 in\nnew-session) prev=; for a; do [ \"$a\" = \";\" ] && break; prev=$a; done; /bin/sh -c \"$prev\"; echo '%2 200' ;;\nlist-panes) echo 0 ;;\nesac\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			// hostCapsScript detects both fish-profile claude and nvm codex.
+			const nonce = "f154c0de1234"
+			hc := exec.Command(shPath, "-c", hostCapsScript, "corral", nonce)
+			hc.Env = []string{"HOME=" + home, "SHELL=" + fishBin, "PATH=/usr/bin:/bin"}
+			hout, herr := hc.CombinedOutput()
+			if herr != nil {
+				t.Fatalf("fish hostCapsScript failed: %v\n%s", herr, hout)
+			}
+			gotCaps := parseHostCapabilities(string(hout), nonce, 1700000009)
+			if gotCaps.Agents["claude"] != store.CapInstalled || gotCaps.Agents["codex"] != store.CapInstalled {
+				t.Fatalf("fish hostCapsScript agents = %+v, want claude+codex installed", gotCaps.Agents)
+			}
+			// agentTmuxCmd launches codex in nvm dir even after fish resets PATH.
+			tmuxCmd := agentTmuxCmd("s-fish", home, "codex", "", agentStart{})
+			tc := exec.Command(shPath, "-c", tmuxCmd)
+			tc.Env = []string{"HOME=" + home, "SHELL=" + fishBin, "PATH=" + fakeSys + ":/usr/bin:/bin", "CAP=" + capFile}
+			if tout, terr := tc.CombinedOutput(); terr != nil || !strings.HasSuffix(strings.TrimSpace(string(tout)), "started") {
+				t.Fatalf("fish agentTmuxCmd failed: err=%v out=%q", terr, string(tout))
+			}
+			if got, err := os.ReadFile(capFile); err != nil || strings.TrimSpace(string(got)) != "fish-ok" {
+				t.Fatalf("fish codex did not run: err=%v got=%q", err, string(got))
+			}
+		})
 	})
 }
 

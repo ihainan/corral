@@ -41,6 +41,7 @@ var (
 	codexPickerHead   = regexp.MustCompile(`^\s*Select (?:Model and Effort|Reasoning Level for (.+?))\s*$`)
 	codexPickerOption = regexp.MustCompile(`^\s*(›)?\s*(\d{1,2})\.\s+(\S.*?)\s*$`)
 	codexPickerFoot   = regexp.MustCompile(`^\s*enter (?:select|default)\b.*\besc back\b`)
+	codexDialogFootRe = regexp.MustCompile(`(?i)^\s*(?:press\s+enter\s+to\s+(?:confirm|submit)|enter\s+(?:to\s+)?(?:confirm|select|submit|default)\b.*\besc\b|↑/?↓.*\besc\b)`)
 )
 
 // parseCodexPicker reads the picker at the end of the screen: its head, its
@@ -200,6 +201,28 @@ func codexPickerOpen(screen string) bool {
 	return false
 }
 
+// codexAnyDialogOpen reports whether Codex currently has any interactive
+// picker, approval menu, or command dialog open at the foot of the screen so
+// message sending never types into a stray modal.
+func codexAnyDialogOpen(screen string) bool {
+	if codexPickerOpen(screen) {
+		return true
+	}
+	lines := strings.Split(strings.TrimRight(screen, "\n"), "\n")
+	checked := 0
+	for i := len(lines) - 1; i >= 0 && checked < 6; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		checked++
+		if codexDialogFootRe.MatchString(line) {
+			return true
+		}
+	}
+	return false
+}
+
 const maxCodexPickerMove = 12
 
 // codexIO: the screen read whole, with its digest (look); keys or a text
@@ -278,10 +301,6 @@ func codexFooterEffort(screen string) string {
 // failure after the picker opened, it is left (undo: the same, in a while
 // of its own, the request's own may be over).
 func codexModelFlow(do, undo codexIO, model, effort string) (opts []modelOpt, err error) {
-	return codexModelFlowWithPrefer(do, undo, model, effort, "")
-}
-
-func codexModelFlowWithPrefer(do, undo codexIO, model, effort, preferEffort string) (opts []modelOpt, err error) {
 	screen, digest, err := do.look()
 	if err != nil {
 		return nil, err
@@ -489,19 +508,15 @@ func codexModelFlowWithPrefer(do, undo codexIO, model, effort, preferEffort stri
 		}
 	} else {
 		// User switched only the model without picking a new effort: preserve
-		// the session's current effort if the target model supports it; else
+		// the session's live effort read from the current terminal screen
+		// (never a stale frontend value) if the target model supports it; else
 		// prefer the target model's (default)/(current) option or cursor.
-		keep := strings.TrimSpace(preferEffort)
-		if keep == "" {
-			keep = codexFooterEffort(initialScreen)
-		}
-		picked := false
+		keep := codexFooterEffort(initialScreen)
 		if keep != "" && slices.ContainsFunc(ef.options, func(o modelOpt) bool { return sameCodexEffort(o.Label, keep) }) {
 			ef, err = moveTo(ef, ef.options, func(o modelOpt) bool { return sameCodexEffort(o.Label, keep) }, ofModel)
 			if err != nil {
 				return out(err)
 			}
-			picked = true
 		} else if slices.ContainsFunc(ef.options, func(o modelOpt) bool {
 			low := strings.ToLower(o.Label)
 			return strings.Contains(low, "(default)") || strings.Contains(low, "(current)")
@@ -513,13 +528,11 @@ func codexModelFlowWithPrefer(do, undo codexIO, model, effort, preferEffort stri
 			if err != nil {
 				return out(err)
 			}
-			picked = true
 		}
 		cur, ok := ef.cursor()
 		if !ok {
 			return out(errNoModel)
 		}
-		_ = picked
 		chosenEffort = codexEffortName(cur.Label)
 	}
 	before := codexModelSet(initialScreen, chosenModel, chosenEffort)

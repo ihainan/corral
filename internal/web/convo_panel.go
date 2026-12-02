@@ -830,6 +830,18 @@ func lookDigest(raw []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// rawLookDigest hashes the exact ANSI screen bytes verbatim (preserving all
+// SGR color sequences and spacing; normalizing only NUL, CR, and trailing
+// newlines) so any highlight move or modal change invalidates the gate.
+func rawLookDigest(raw []byte) string {
+	b := bytes.ReplaceAll(bytes.ReplaceAll(raw, []byte{0}, nil), []byte{'\r'}, nil)
+	b = bytes.TrimRight(b, "\n")
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+const rawLookDigestPipe = `tr -d '\000\r' | LC_ALL=C awk '{a[NR]=$0} END {n=NR; while(n>0 && a[n]=="") n--; for(i=1;i<=n;i++) printf "%s%s", (i>1 ? "\n" : ""), a[i]}' | sha256sum`
+
 // lookDigestPipe: lookDigest as a shell pipeline, of what comes in.
 var lookDigestPipe = func() string {
 	sed := ""

@@ -35,13 +35,15 @@ var (
 	ocSettleGap   = 350 * time.Millisecond
 
 	maxOCPickerMove  = 20
-	maxOCCleanupStep = 4
+	maxOCCleanupStep = 5
 
 	errOCPickerStuck = errors.New("could not close OpenCode's model picker; please check the terminal")
+	errOCDialogOpen  = errors.New("a picker or dialog is open in the terminal: close it first")
 
-	ocColSplitRe    = regexp.MustCompile(`\s{2,}`)
-	ocHeaderModelRe = regexp.MustCompile(`(?i)\b(?:select|switch)\s+model\b`)
-	ocHeaderEscRe   = regexp.MustCompile(`(?i)\besc\b`)
+	ocColSplitRe        = regexp.MustCompile(`\s{2,}`)
+	ocHeaderModelRe     = regexp.MustCompile(`(?i)\b(?:select|switch)\s+model\b`)
+	ocHeaderAnyDialogRe = regexp.MustCompile(`(?i)\b(?:select\s+(?:model|variant|agent|theme|provider|session)|switch\s+(?:model|session)|commands|command\s+palette|connect\s+(?:a\s+provider|an\s+integration)|sessions)\b`)
+	ocHeaderEscRe       = regexp.MustCompile(`(?i)(?:^|\s{2,})esc(?:\s|$)`)
 )
 
 const (
@@ -397,32 +399,32 @@ func (s *Server) convoOpenCodeMode(w http.ResponseWriter, ctx context.Context, s
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": target})
 }
 
-func (s *Server) ocCachedModels(ctx context.Context, hostID int64) ([]ocModelItem, map[string]bool) {
+func (s *Server) ocCachedModels(ctx context.Context, hostID int64) ([]ocModelItem, map[string]bool, map[string]string) {
 	if hostID <= 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	ocModelCache.mu.Lock()
 	ent, ok := ocModelCache.m[hostID]
 	ocModelCache.mu.Unlock()
 	if ok && time.Since(ent.at) < ocModelCacheTTL && len(ent.models) > 0 {
-		return ent.models, ent.providers
+		return ent.models, ent.providers, ent.providerNames
 	}
 	if s == nil || s.store == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	atUnix, raw, found, err := s.store.ModelList(ctx, ocModelStoreKey(hostID))
 	if err != nil || !found || time.Since(time.Unix(atUnix, 0)) >= lineListFor {
-		return nil, nil
+		return nil, nil, nil
 	}
 	var stored storedOCModelCache
 	if json.Unmarshal(raw, &stored) != nil || len(stored.Models) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	provs := make(map[string]bool, len(stored.Providers))
 	for _, p := range stored.Providers {
 		provs[p] = true
 	}
-	return stored.Models, provs
+	return stored.Models, provs, stored.ProviderNames
 }
 
 func normalizeOCName(s string) string {
@@ -433,6 +435,14 @@ func normalizeOCName(s string) string {
 // ocMatchScreenModel maps the model text from OpenCode 2's status line
 // (e.g. "DeepSeek V4.1 Flash 1017 OpenCode Go") to a known catalog entry.
 func ocMatchScreenModel(rawModel string, models []ocModelItem, provs map[string]bool) (ocModelItem, bool) {
+	return ocMatchScreenModelWithNames(rawModel, models, provs, nil)
+}
+
+// ocMatchScreenModelWithNames maps OpenCode 2's status-line model text to a
+// catalog entry using both provider IDs and provider display names (e.g.
+// "Team Gateway" -> "proxy-b"), refusing to match a model whose provider
+// contradicts an explicit provider suffix on the screen.
+func ocMatchScreenModelWithNames(rawModel string, models []ocModelItem, provs map[string]bool, provNames map[string]string) (ocModelItem, bool) {
 	raw := strings.TrimSpace(rawModel)
 	if raw == "" || len(models) == 0 {
 		return ocModelItem{}, false
@@ -453,22 +463,29 @@ func ocMatchScreenModel(rawModel string, models []ocModelItem, provs map[string]
 		lowName := strings.ToLower(name)
 		normName := normalizeOCName(name)
 		normProv := normalizeOCName(m.ProviderID)
+		pName := ""
+		if provNames != nil {
+			pName = strings.TrimSpace(provNames[m.ProviderID])
+		}
 		normID := normalizeOCName(m.ID)
 		score := -1
 		switch {
 		case name != "" && lowRaw == lowName:
 			score = 1000 + len(name)
-		case normName != "" && normProv != "" && normRaw == normName+" "+normProv:
-			score = 1200 + len(normName)
 		case normName != "" && strings.HasPrefix(normRaw, normName+" "):
 			rest := strings.TrimSpace(strings.TrimPrefix(normRaw, normName+" "))
-			if normProv != "" && (rest == normProv || strings.HasPrefix(rest, normProv) || strings.HasPrefix(normProv, rest)) {
-				score = 1100 + len(normName)
-			} else {
-				score = 500 + len(normName)
+			if ocProviderMatches(rest, m.ProviderID, pName) {
+				score = 1200 + len(normName)
 			}
-		case normID != "" && (normRaw == normID || normRaw == normID+" "+normProv):
+		case normID != "" && normRaw == normID:
 			score = 900 + len(normID)
+		case normID != "" && strings.HasPrefix(normRaw, normID+" "):
+			rest := strings.TrimSpace(strings.TrimPrefix(normRaw, normID+" "))
+			if ocProviderMatches(rest, m.ProviderID, pName) {
+				score = 950 + len(normID)
+			}
+		case normName != "" && normProv != "" && normRaw == normName+" "+normProv:
+			score = 1200 + len(normName)
 		}
 		if score < 0 {
 			continue
@@ -495,11 +512,33 @@ func ocCleanScreenModel(rawModel string) string {
 }
 
 func (s *Server) ocResolveScreenModel(ctx context.Context, hostID int64, rawModel string) string {
-	models, provs := s.ocCachedModels(ctx, hostID)
-	if m, ok := ocMatchScreenModel(rawModel, models, provs); ok {
-		return m.ProviderID + "/" + m.ID
+	model, _ := s.ocResolveScreenModelWithName(ctx, hostID, rawModel)
+	return model
+}
+
+func (s *Server) ocResolveScreenModelWithName(ctx context.Context, hostID int64, rawModel string) (model, displayName string) {
+	models, provs, provNames := s.ocCachedModels(ctx, hostID)
+	if m, ok := ocMatchScreenModelWithNames(rawModel, models, provs, provNames); ok {
+		return m.ProviderID + "/" + m.ID, strings.TrimSpace(m.Name)
 	}
-	return ocCleanScreenModel(rawModel)
+	clean := ocCleanScreenModel(rawModel)
+	return clean, clean
+}
+
+func (s *Server) ocModelDisplayName(ctx context.Context, hostID int64, modelRef string) string {
+	prov, id, ok := splitOpenCodeModelRef(modelRef)
+	if !ok {
+		return ""
+	}
+	models, _, _ := s.ocCachedModels(ctx, hostID)
+	for _, m := range models {
+		if strings.EqualFold(m.ProviderID, prov) && strings.EqualFold(m.ID, id) {
+			if n := strings.TrimSpace(m.Name); n != "" {
+				return n
+			}
+		}
+	}
+	return ""
 }
 
 func (s *Server) convoOpenCodeModels(w http.ResponseWriter, ctx context.Context, sess *term.Session, pane, sid, cwd string, outcome, reason *string, release func()) {
@@ -527,7 +566,8 @@ func (s *Server) convoOpenCodeModels(w http.ResponseWriter, ctx context.Context,
 	if (cur.ProviderID == "" || cur.ModelID == "") && sid == convoNoSession && pane != "" {
 		if scr, ok := s.readFreshAgentScreen(ctx, sess, &convoBind{Agent: "opencode", Pane: pane}); ok && scr != "" {
 			if _, rawModel, eff := ocScreenModelEffort(scr); rawModel != "" {
-				if m, matched := ocMatchScreenModel(rawModel, models, provs); matched {
+				_, _, provNames := s.ocCachedModels(ctx, sess.HostID)
+				if m, matched := ocMatchScreenModelWithNames(rawModel, models, provs, provNames); matched {
 					cur.ProviderID, cur.ModelID, cur.Variant = m.ProviderID, m.ID, eff
 				}
 			}
@@ -569,10 +609,10 @@ type ocModelPicker struct {
 }
 
 type ocModelIO struct {
-	look    func() (screen, digest string, err error)
-	command func(text, boxDigest string) error    // gated with ofree:<boxDigest> (submits with Enter)
-	typeRaw func(text, screenDigest string) error // gated with look:<screenDigest> (paste filter text without Enter)
-	key     func(key, digest string) error        // gated with look:<screenDigest> (or ofree:<boxDigest> for ctrl+t)
+	look    func() (screen, rawDigest string, err error)
+	command func(text, rawDigest string) error // gated with rawlook:<rawDigest> (submits with Enter)
+	typeRaw func(text, rawDigest string) error // gated with rawlook:<rawDigest> (paste filter text without Enter)
+	key     func(key, rawDigest string) error  // gated with rawlook:<rawDigest>
 }
 
 func (io ocModelIO) settle(ok func(string) bool) (string, string, error) {
@@ -662,6 +702,13 @@ func ocModalRowBGSig(rawLine string, leftCol, rightCol int) string {
 			params := strings.Split(strings.TrimSuffix(strings.TrimPrefix(s[:loc[1]], "\x1b["), "m"), ";")
 			for i := 0; i < len(params); i++ {
 				p := params[i]
+				// Colon-separated subparameters (e.g. 38:2::r:g:b, 48:2::r:g:b, 48:5:n).
+				if strings.Contains(p, ":") {
+					if strings.HasPrefix(p, "48:") {
+						bg = p
+					}
+					continue
+				}
 				switch p {
 				case "", "0":
 					bg, inv = "", false
@@ -680,6 +727,14 @@ func ocModalRowBGSig(rawLine string, leftCol, rightCol int) string {
 						i += 2
 					} else if i+4 < len(params) && params[i+1] == "2" {
 						bg = "48;2;" + params[i+2] + ";" + params[i+3] + ";" + params[i+4]
+						i += 4
+					}
+				case "38", "58":
+					// Skip extended foreground/underline color arguments so 0 or 40..47
+					// inside 38;2;r;g;b / 38;5;n / 58;2;... never reset or overwrite bg.
+					if i+2 < len(params) && params[i+1] == "5" {
+						i += 2
+					} else if i+4 < len(params) && params[i+1] == "2" {
 						i += 4
 					}
 				}
@@ -740,18 +795,13 @@ func isOCModalFooterLine(cell string) bool {
 		(strings.Contains(low, "usage") && strings.Contains(low, "favorite"))
 }
 
-// parseOCModelPicker parses OpenCode 2's /models dialog from a plain or ANSI
-// screen capture. Works even when the filtered modal is short enough that the
-// bottom input box remains visible underneath (e.g. 4 filtered rows).
+// parseOCModelPicker parses OpenCode 2's /models dialog strictly from its
+// modal region (header "Select model ... esc" through its modal footer or
+// "No results found"), ignoring unrelated chat history elsewhere on screen.
 func parseOCModelPicker(screen string) ocModelPicker {
 	cleanANSI := strings.NewReplacer("\x00", "", "\r", "").Replace(screen)
 	hasANSI := strings.Contains(cleanANSI, "\x1b[")
 	plain := sgr.ReplaceAllString(cleanANSI, "")
-	for _, w := range ocAsking {
-		if strings.Contains(plain, w) {
-			return ocModelPicker{Selected: -1}
-		}
-	}
 	plainLines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
 	rawLines := strings.Split(strings.TrimRight(cleanANSI, "\n"), "\n")
 	useANSI := hasANSI && len(rawLines) == len(plainLines)
@@ -939,6 +989,52 @@ func ocModelPickerOpen(screen string) bool {
 	return parseOCModelPicker(screen).Open
 }
 
+// ocAnyDialogOpen reports whether ANY OpenCode 2 modal/picker dialog
+// ("Select model", "Select variant", "Commands", "Select agent", etc.) is
+// currently open on screen, checking strictly within the modal region so
+// unrelated chat history words never hide or falsely trigger a modal.
+func ocAnyDialogOpen(screen string) bool {
+	if ocModelPickerOpen(screen) {
+		return true
+	}
+	plain := ocStripScreen(screen)
+	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
+	for i, line := range lines {
+		mloc := ocHeaderAnyDialogRe.FindStringIndex(line)
+		if mloc == nil {
+			continue
+		}
+		eloc := ocHeaderEscRe.FindStringIndex(line[mloc[1]:])
+		if eloc == nil {
+			continue
+		}
+		titleCol := len([]rune(line[:mloc[0]]))
+		escEnd := len([]rune(line[:mloc[1]+eloc[1]]))
+		leftCol := max(0, titleCol-3)
+		rightCol := escEnd + 2
+		// Confirm modal body right underneath inside [leftCol, rightCol):
+		// footer, "No results", search line, or non-box option line.
+		for j := i + 1; j < len(lines) && j <= i+30; j++ {
+			cell := strings.TrimSpace(sliceRunes(lines[j], leftCol, rightCol))
+			if cell == "" {
+				continue
+			}
+			low := strings.ToLower(cell)
+			if isOCModalFooterLine(cell) ||
+				strings.Contains(low, "no results") ||
+				strings.Contains(low, "no models found") ||
+				strings.Contains(low, "no variants") ||
+				strings.EqualFold(cell, "search") ||
+				strings.HasPrefix(low, "search:") ||
+				j == i+1 && !strings.HasPrefix(cell, "┃") && !strings.HasPrefix(cell, "╹") {
+				return true
+			}
+			break
+		}
+	}
+	return false
+}
+
 // ocRowMatchesTarget checks whether a parsed /models picker row matches BOTH
 // the target model name and its target provider.
 func ocRowMatchesTarget(row ocPickerRow, target ocModelTarget) bool {
@@ -966,9 +1062,9 @@ func findOCModelRow(pk ocModelPicker, target ocModelTarget) int {
 }
 
 // ocScreenMatchesTarget strictly verifies that OpenCode's idle status bar
-// (with no /models modal open) displays BOTH the target model and its provider.
+// (with no modal open) displays BOTH the target model and its provider.
 func ocScreenMatchesTarget(screen string, target ocModelTarget) (matched bool, effort string) {
-	if ocModelPickerOpen(screen) {
+	if ocAnyDialogOpen(screen) {
 		return false, ""
 	}
 	_, rawModel, eff := ocScreenModelEffort(screen)
@@ -1027,69 +1123,72 @@ func ocBuildPickerQuery(target ocModelTarget) string {
 	return q
 }
 
-// cleanupOC closes OpenCode's /models dialog with screen-digest-gated Escape
-// presses and verifies via screen read that the dialog is actually closed and
-// the prompt is idle again. If it cannot confirm closure, wraps errOCPickerStuck.
+// cleanupOC closes any open OpenCode modal ("Select model", "Select variant",
+// etc.) using exact raw-ANSI-gated Escape presses and verifies via screen read
+// that the modal actually closed and the prompt is idle again. If it cannot
+// confirm closure, wraps errOCPickerStuck.
 func cleanupOC(undo ocModelIO, origErr error) error {
 	for step := 0; step < maxOCCleanupStep; step++ {
-		scr, digest, lerr := undo.look()
+		scr, rawDigest, lerr := undo.look()
 		if lerr != nil {
 			return fmt.Errorf("%w: %w", errOCPickerStuck, origErr)
 		}
-		if !ocModelPickerOpen(scr) && ocIdleInput(ocStripScreen(scr)) == nil {
+		if !ocAnyDialogOpen(scr) && ocIdleInput(ocStripScreen(scr)) == nil {
 			return origErr
 		}
-		if !ocModelPickerOpen(scr) {
+		if !ocAnyDialogOpen(scr) {
 			return fmt.Errorf("%w: %w", errOCPickerStuck, origErr)
 		}
-		if kerr := undo.key("esc", digest); kerr != nil {
+		if kerr := undo.key("esc", rawDigest); kerr != nil {
 			if screenRefused(kerr) {
 				continue
 			}
 			return fmt.Errorf("%w: %w", errOCPickerStuck, origErr)
 		}
 		nextScr, nextDigest, serr := undo.settle(func(s string) bool {
-			return !ocModelPickerOpen(s) || lookDigest([]byte(s)) != digest
+			return !ocAnyDialogOpen(s) || rawLookDigest([]byte(s)) != rawDigest
 		})
 		if serr != nil {
 			return fmt.Errorf("%w: %w", errOCPickerStuck, origErr)
 		}
-		if !ocModelPickerOpen(nextScr) && ocIdleInput(ocStripScreen(nextScr)) == nil {
+		if !ocAnyDialogOpen(nextScr) && ocIdleInput(ocStripScreen(nextScr)) == nil {
 			return origErr
 		}
-		if nextDigest == digest {
+		if nextDigest == rawDigest {
 			return fmt.Errorf("%w: %w", errOCPickerStuck, origErr)
 		}
 	}
-	if scr, _, lerr := undo.look(); lerr == nil && !ocModelPickerOpen(scr) && ocIdleInput(ocStripScreen(scr)) == nil {
+	if scr, _, lerr := undo.look(); lerr == nil && !ocAnyDialogOpen(scr) && ocIdleInput(ocStripScreen(scr)) == nil {
 		return origErr
 	}
 	return fmt.Errorf("%w: %w", errOCPickerStuck, origErr)
 }
 
 func ocModelPickerFlow(do, undo ocModelIO, target ocModelTarget, wantEffort string) (string, error) {
-	scr, _, err := do.look()
+	scr, rawDigest, err := do.look()
 	if err != nil {
 		return "", err
 	}
-	if ocModelPickerOpen(scr) {
-		return "", errScreen
+	if ocAnyDialogOpen(scr) {
+		return "", errOCDialogOpen
 	}
 	plain := ocStripScreen(scr)
 	if err := ocIdleInput(plain); err != nil {
 		return "", err
-	}
-	boxDigest, ok := ocBoxDigest([]byte(plain))
-	if !ok {
-		return "", errScreen
 	}
 	out := func(e error) (string, error) {
 		return "", cleanupOC(undo, e)
 	}
 	// Already strictly on the target model + provider? Skip opening /models.
 	if matched, curEff := ocScreenMatchesTarget(scr, target); !matched {
-		if err := do.command("/models", boxDigest); err != nil {
-			return "", err
+		if err := do.command("/models", rawDigest); err != nil {
+			// If refused before typing (screen changed beforehand), don't send Esc
+			// into whatever the user opened; for any other error (transport, timeout,
+			// etc.) the command may have opened /models, so always run cleanup.
+			if screenRefused(err) {
+				return "", err
+			}
+			return out(err)
 		}
 		var digest string
 		scr, digest, err = do.settle(ocModelPickerOpen)
@@ -1170,18 +1269,18 @@ func ocModelPickerFlow(do, undo ocModelIO, target ocModelTarget, wantEffort stri
 		if err != nil {
 			return out(err)
 		}
-		if ocModelPickerOpen(scr) {
+		if ocAnyDialogOpen(scr) {
 			return out(errNotTaken)
 		}
 		if matched, _ = ocScreenMatchesTarget(scr, target); !matched {
-			return "", errNotTaken
+			return out(errNotTaken)
 		}
 	} else if wantEffort == "" {
 		return curEff, nil
 	}
 	_, _, curEff := ocScreenModelEffort(scr)
 	if wantEffort != "" {
-		eff, eerr := ocCycleVariantFlow(do, wantEffort)
+		eff, eerr := ocCycleVariantFlow(do, undo, wantEffort)
 		if eerr != nil {
 			return "", eerr
 		}
@@ -1191,18 +1290,19 @@ func ocModelPickerFlow(do, undo ocModelIO, target ocModelTarget, wantEffort stri
 }
 
 // ocCycleVariantFlow cycles OpenCode 2's thinking variant on an idle prompt
-// using Ctrl+T until the bottom status bar shows wantEffort.
-func ocCycleVariantFlow(do ocModelIO, wantEffort string) (string, error) {
+// using raw-ANSI-gated Ctrl+T until the bottom status bar shows wantEffort.
+// Always runs cleanupOC if Ctrl+T opens a "Select variant" dialog or fails.
+func ocCycleVariantFlow(do, undo ocModelIO, wantEffort string) (string, error) {
 	want := strings.ToLower(strings.TrimSpace(wantEffort))
 	if want == "default" {
 		want = ""
 	}
-	scr, _, err := do.look()
+	scr, rawDigest, err := do.look()
 	if err != nil {
 		return "", err
 	}
-	if ocModelPickerOpen(scr) {
-		return "", errScreen
+	if ocAnyDialogOpen(scr) {
+		return "", errOCDialogOpen
 	}
 	plain := ocStripScreen(scr)
 	if err := ocIdleInput(plain); err != nil {
@@ -1212,22 +1312,24 @@ func ocCycleVariantFlow(do ocModelIO, wantEffort string) (string, error) {
 	if startEff == want {
 		return startEff, nil
 	}
+	out := func(e error) (string, error) {
+		return "", cleanupOC(undo, e)
+	}
 	seen := map[string]bool{startEff: true}
 	for step := 0; step < 8; step++ {
-		digest, ok := ocBoxDigest([]byte(plain))
-		if !ok {
-			return "", errScreen
-		}
-		if err := do.key("ctrl+t", digest); err != nil {
-			return "", err
+		if err := do.key("ctrl+t", rawDigest); err != nil {
+			if step == 0 && screenRefused(err) {
+				return "", err
+			}
+			return out(err)
 		}
 		prev := startEff
 		if step > 0 {
 			_, _, prev = ocScreenModelEffort(plain)
 		}
-		scr, _, err = do.settle(func(s string) bool {
-			if ocModelPickerOpen(s) {
-				return false
+		scr, rawDigest, err = do.settle(func(s string) bool {
+			if ocAnyDialogOpen(s) {
+				return true
 			}
 			p := ocStripScreen(s)
 			if ocIdleInput(p) != nil {
@@ -1237,25 +1339,25 @@ func ocCycleVariantFlow(do ocModelIO, wantEffort string) (string, error) {
 			return e != prev
 		})
 		if err != nil {
-			return "", err
+			return out(err)
 		}
-		if ocModelPickerOpen(scr) {
-			return "", errScreen
+		if ocAnyDialogOpen(scr) {
+			return out(errNoEffort)
 		}
 		plain = ocStripScreen(scr)
 		if err := ocIdleInput(plain); err != nil {
-			return "", err
+			return out(err)
 		}
 		_, _, cur := ocScreenModelEffort(plain)
 		if cur == want {
 			return cur, nil
 		}
 		if seen[cur] {
-			return "", errNoEffort
+			return out(errNoEffort)
 		}
 		seen[cur] = true
 	}
-	return "", errNoEffort
+	return out(errNoEffort)
 }
 
 func (s *Server) makeOCModelIO(ctx context.Context, sess *term.Session, pane, socket string, pid, start int64, sid string, running *sync.WaitGroup, typed *bool) (do, undo ocModelIO) {
@@ -1296,7 +1398,7 @@ func (s *Server) makeOCModelIO(ctx context.Context, sess *term.Session, pane, so
 		if !ok || scr == "" {
 			return "", "", errScreen
 		}
-		return scr, lookDigest([]byte(scr)), nil
+		return scr, rawLookDigest([]byte(scr)), nil
 	}
 	runWith := func(rctx context.Context, gate, lenSpec string, keys []string, text string) error {
 		running.Add(1)
@@ -1324,16 +1426,12 @@ func (s *Server) makeOCModelIO(ctx context.Context, sess *term.Session, pane, so
 	}
 	do = ocModelIO{
 		look:    func() (string, string, error) { return lookWith(ctx) },
-		command: func(text, digest string) error { return runWith(ctx, "ofree:"+digest, "", nil, text) },
-		typeRaw: func(text, screenDigest string) error {
-			return runWith(ctx, "look:"+screenDigest, strconv.Itoa(len(text))+"-", nil, text)
+		command: func(text, rawDigest string) error { return runWith(ctx, "rawlook:"+rawDigest, "", nil, text) },
+		typeRaw: func(text, rawDigest string) error {
+			return runWith(ctx, "rawlook:"+rawDigest, strconv.Itoa(len(text))+"-", nil, text)
 		},
-		key: func(k, digest string) error {
-			gate := "look:" + digest
-			if k == "ctrl+t" {
-				gate = "ofree:" + digest
-			}
-			return runWith(ctx, gate, "", []string{keyName(k)}, "")
+		key: func(k, rawDigest string) error {
+			return runWith(ctx, "rawlook:"+rawDigest, "", []string{keyName(k)}, "")
 		},
 	}
 	undo = ocModelIO{
@@ -1343,11 +1441,11 @@ func (s *Server) makeOCModelIO(ctx context.Context, sess *term.Session, pane, so
 			defer lcancel()
 			return lookWith(lctx)
 		},
-		key: func(k, screenDigest string) error {
+		key: func(k, rawDigest string) error {
 			running.Wait()
 			lctx, lcancel := context.WithTimeout(context.WithoutCancel(ctx), 6*time.Second)
 			defer lcancel()
-			return runWith(lctx, "look:"+screenDigest, "", []string{keyName(k)}, "")
+			return runWith(lctx, "rawlook:"+rawDigest, "", []string{keyName(k)}, "")
 		},
 	}
 	return do, undo
@@ -1395,6 +1493,14 @@ func (s *Server) convoOpenCodeModel(w http.ResponseWriter, ctx context.Context, 
 	}
 	*outcome = "typed"
 	res := map[string]any{"ok": true, "model": prov + "/" + id}
+	if models, _, _ := s.ocCachedModels(ctx, sess.HostID); len(models) > 0 {
+		for _, m := range models {
+			if strings.EqualFold(m.ProviderID, prov) && strings.EqualFold(m.ID, id) && m.Name != "" {
+				res["display_name"] = m.Name
+				break
+			}
+		}
+	}
 	if eff != "" {
 		res["effort"] = eff
 	}
@@ -1448,6 +1554,11 @@ func (s *Server) convoOpenCodeModelFresh(w http.ResponseWriter, ctx context.Cont
 			writeError(w, http.StatusConflict, "opencode_picker_open", errOCPickerStuck.Error())
 			return
 		}
+		if errors.Is(err, errOCDialogOpen) {
+			*outcome, *reason = said(typed), "dialog_open"
+			writeError(w, http.StatusConflict, "dialog_open", errOCDialogOpen.Error())
+			return
+		}
 		if errors.Is(err, errOcAsks) {
 			*outcome, *reason = said(typed), "agent_waiting"
 			writeError(w, http.StatusConflict, "agent_waiting", "it waits for an answer, or has a dialog open: answer it first")
@@ -1459,6 +1570,9 @@ func (s *Server) convoOpenCodeModelFresh(w http.ResponseWriter, ctx context.Cont
 	s.rememberFreshModel(sess, pane, pid, start, sid, prov+"/"+id, chosenEff)
 	*outcome = "typed"
 	res := map[string]any{"ok": true, "model": prov + "/" + id}
+	if mt.Name != "" {
+		res["display_name"] = mt.Name
+	}
 	if chosenEff != "" {
 		res["effort"] = chosenEff
 	}
@@ -1484,9 +1598,19 @@ func (s *Server) convoOpenCodeEffort(w http.ResponseWriter, ctx context.Context,
 		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
 		typed := false
-		do, _ := s.makeOCModelIO(ctx, sess, pane, socket, pid, start, sid, &running, &typed)
-		gotEff, err := ocCycleVariantFlow(do, eff)
+		do, undo := s.makeOCModelIO(ctx, sess, pane, socket, pid, start, sid, &running, &typed)
+		gotEff, err := ocCycleVariantFlow(do, undo, eff)
 		if err != nil {
+			if errors.Is(err, errOCPickerStuck) {
+				*outcome, *reason = "unknown", "opencode_picker_open"
+				writeError(w, http.StatusConflict, "opencode_picker_open", errOCPickerStuck.Error())
+				return
+			}
+			if errors.Is(err, errOCDialogOpen) {
+				*outcome, *reason = said(typed), "dialog_open"
+				writeError(w, http.StatusConflict, "dialog_open", errOCDialogOpen.Error())
+				return
+			}
 			if errors.Is(err, errOcAsks) {
 				*outcome, *reason = said(typed), "agent_waiting"
 				writeError(w, http.StatusConflict, "agent_waiting", "it waits for an answer, or has a dialog open: answer it first")

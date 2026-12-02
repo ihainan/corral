@@ -3466,7 +3466,7 @@ export const CODEX_EFFORTS = Object.keys(EFFORT_WORDS)
 // that never arrives leaves the menu saying it is still reading, for as
 // long as it is left open.
 // (byLog: the list is one the gateway kept, with no word of which it is on — marked by the log's model, see rowByLog.)
-export type ModelSwitch = { list: ModelOpt[] | null; now?: string; fresh: boolean; busy: boolean; can: boolean; unread?: boolean; error?: string; switchError?: string; onClearSwitchError?: () => void; byLog?: boolean; lockedNote?: string; onOpen: () => void; onRetry?: () => void; onPick: (label: string, effort?: string) => void; efforts?: string[]; of?: string }
+export type ModelSwitch = { list: ModelOpt[] | null; now?: string; displayName?: string; fresh: boolean; busy: boolean; can: boolean; unread?: boolean; error?: string; switchError?: string; onClearSwitchError?: () => void; byLog?: boolean; lockedNote?: string; onOpen: () => void; onRetry?: () => void; onPick: (label: string, effort?: string) => void; efforts?: string[]; of?: string }
 
 // How hard the agent is asked to think (Claude Code's /effort), for the
 // session only. The levels are its slider's, in its order.
@@ -3844,6 +3844,7 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
   // o.current cached up to 60s earlier.
   const matchesModelRow = (o: ModelOpt, target: string) =>
     o.label === rowByLog(model!.list!, target) ||
+    o.label.toLowerCase() === target.toLowerCase() ||
     modelName(target).toLowerCase() === o.label.toLowerCase() ||
     (!!o.slug && target.toLowerCase() === o.slug.toLowerCase())
   const nowOf = (o: ModelOpt) =>
@@ -3860,20 +3861,30 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
   const nowEffort = merged ? shownEffort : meta.effort?.toLowerCase()
   const toModel = stage.model ?? nowRow?.label
   const toRow = model?.list?.find((o) => o.label === toModel)
-  const hasPerModelEfforts = !!model?.list?.some((o) => o.efforts?.length)
+  const hasPerModelEfforts = !!mode?.opencode || !!model?.list?.some((o) => o.efforts?.length)
   const mergedEfforts: readonly string[] = hasPerModelEfforts ? (toRow?.efforts ?? []) : EFFORTS
-  const rawToEffort = stage.effort ?? (merged ? nowEffort : undefined)
+  const modelMoved = !!toModel && toModel !== nowRow?.label
+  // When switching to another model without explicitly changing effort, do NOT
+  // invent or default an effort (e.g. "max"); models with no variants hide the
+  // effort selector completely and send no effort at all.
+  const rawToEffort = stage.effort ?? (merged && !modelMoved ? nowEffort : undefined)
   const toEffort =
     merged && hasPerModelEfforts
       ? mergedEfforts.length === 0
         ? undefined
         : rawToEffort && mergedEfforts.includes(rawToEffort)
           ? rawToEffort
-          : mergedEfforts[mergedEfforts.length - 1]
+          : undefined
       : rawToEffort
-  const modelMoved = !!toModel && toModel !== nowRow?.label
-  const effortMoved = !!toEffort && (model?.efforts ? !!stage.effort && (effortWord(stage.effort) !== nowEffort || modelMoved) : hasPerModelEfforts ? toEffort !== nowEffort : !!stage.effort && stage.effort !== nowEffort)
+  const effortMoved =
+    !!toEffort &&
+    (model?.efforts
+      ? !!stage.effort && (effortWord(stage.effort) !== nowEffort || modelMoved)
+      : !!stage.effort && stage.effort !== nowEffort)
   const toShortModel = (() => {
+    if (mode?.opencode && toRow?.desc && toRow.desc !== toRow.label.split('/')[0]) {
+      return toRow.desc
+    }
     const raw = toRow ? named(toRow)[0] : toModel
     if (!raw) return ''
     const slash = raw.lastIndexOf('/')
@@ -3894,9 +3905,10 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
     setOpen(false)
     modelBtn.current?.focus()
     setGoing(toSaid)
+    const explicitEffort = stage.effort && (!hasPerModelEfforts || mergedEfforts.includes(stage.effort)) ? stage.effort : undefined
     if (model.efforts) model.onPick(toModel!, stage.effort)
     else if ((mode?.agy || mode?.opencode || mode?.devin) && !modelMoved && effortMoved && toEffort) effort?.onPick(toEffort)
-    else if ((mode?.agy || mode?.opencode || mode?.devin) && toModel) model.onPick(toModel, toEffort)
+    else if ((mode?.agy || mode?.opencode || mode?.devin) && toModel) model.onPick(toModel, explicitEffort)
     else if (effortMoved && toModel) model.onPick(toModel, stage.effort)
     else if (effortMoved) effort?.onPick(stage.effort!)
     else model.onPick(toModel!)
@@ -3986,6 +3998,9 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
     hasLockedNote: !!model?.lockedNote,
   })
   const chipModelLabel = (raw: string) => {
+    if (model?.now && model.displayName) {
+      return model.displayName
+    }
     if (nowRow) {
       if (mode?.opencode && nowRow.desc && nowRow.desc !== nowRow.label.split('/')[0]) {
         return nowRow.desc
@@ -3995,6 +4010,9 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
         const slash = disp.lastIndexOf('/')
         return slash > 0 && slash < disp.length - 1 ? modelName(disp.slice(slash + 1)) : disp
       }
+    }
+    if (!model?.now && meta.model_name) {
+      return meta.model_name
     }
     const cleaned = modelShowsEffort && shownEffort ? raw.replace(new RegExp(`-${shownEffort}$`, 'i'), '') : raw
     return shortModelName(cleaned)
@@ -4177,7 +4195,7 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
               const level = chosen && rowEffort && (merged || model.efforts) ? (model.efforts ? t(EFFORT_WORDS[rowEffort] ?? 'convo.effort') : effortName(rowEffort)) : ''
               // (Chosen, not taken: the button under the list takes it — the focus goes there.)
               const pick = (effort?: string) => {
-                setStage((st) => ({ model: o.label, effort: effort ?? (model.efforts ? undefined : st.effort) }))
+                setStage((st) => ({ model: o.label, effort: effort ?? (model.efforts || hasPerModelEfforts ? undefined : st.effort) }))
                 requestAnimationFrame(() => applyBtn.current?.focus())
               }
               return (

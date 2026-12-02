@@ -167,9 +167,22 @@ const agentsChatTsx = readFileSync(fileURLToPath(new URL('../src/pages/AgentsCha
 assert.match(convoTsx, /const explicitModel = model\?\.now \|\| meta\.model/)
 assert.match(convoTsx, /const pickerCurrent = !explicitModel && model\?\.fresh \? model\.list\?\.find\(\(x\) => x\.current\)\?\.label : undefined/)
 assert.match(convoTsx, /:\s*explicitModel\s*\n\s*\?\s*matchesModelRow\(o, explicitModel\)/)
-// - Codex model-only switches pass prefer_effort to preserve current reasoning effort and display returned effort.
-assert.match(agentsChatTsx, /const preferEffort = codex && !effort \?/)
-assert.match(agentsChatTsx, /\.\.\.\(preferEffort \? \{ prefer_effort: preferEffort \} : \{\}\)/)
+// - OpenCode hides effort selector for models with no variants and never sends effort when user didn't change it.
+assert.match(convoTsx, /const hasPerModelEfforts = !!mode\?\.opencode \|\| !!model\?\.list\?\.some\(\(o\) => o\.efforts\?\.length\)/)
+assert.match(convoTsx, /const explicitEffort = stage\.effort && \(!hasPerModelEfforts \|\| mergedEfforts\.includes\(stage\.effort\)\) \? stage\.effort : undefined/)
+assert.match(convoTsx, /model\.onPick\(toModel, explicitEffort\)/)
+// - Model chip & apply button show OpenCode display name ("Kimi K3") instead of lowercase slug ("kimi-k3").
+assert.match(convoTsx, /if \(model\?\.now && model\.displayName\) \{/)
+assert.match(convoTsx, /if \(!model\?\.now && meta\.model_name\) \{/)
+// - Codex model-only switches rely on live terminal effort (no stale frontend prefer_effort sent),
+//   and model list/switch auto-retry on transient 429 busy.
+assert.doesNotMatch(agentsChatTsx, /prefer_effort/)
+assert.match(agentsChatTsx, /const retryOnBusy = async/)
 assert.match(agentsChatTsx, /const effVal = r\.effort \|\| effort \|\| ''/)
+// - Localized error mappings for dialog_open, no_effort, no_model, not_taken.
+assert.match(agentsChatTsx, /if \(e\.code === 'dialog_open'\) return t\('convo\.err\.dialogOpen'\)/)
+assert.match(agentsChatTsx, /if \(e\.code === 'no_effort'\) return t\('convo\.err\.noEffort'\)/)
+assert.match(i18nTs, /'convo\.err\.dialogOpen': '终端里有一个选单开着，请先关掉'/)
+assert.match(i18nTs, /'convo\.err\.noEffort':/)
 
 console.log('model chip policy tests: ok')

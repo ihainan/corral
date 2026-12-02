@@ -553,7 +553,7 @@ func claudeFooterEffort(lines []string, boxBotIdx int) string {
 // bottom input box ONLY when the input is idle and draft-free (ocIdleInput)
 // and no /models dialog is open above it.
 func ocScreenModelEffort(screen string) (mode, model, effort string) {
-	if ocModelPickerOpen(screen) {
+	if ocAnyDialogOpen(screen) {
 		return "", "", ""
 	}
 	plain := sgr.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(screen), "")
@@ -1331,7 +1331,7 @@ func (s *Server) resolveFreshScreenMeta(ctx context.Context, sess *term.Session,
 	if !ok || scr == "" {
 		return nil
 	}
-	var model, effort, mode string
+	var model, modelName, effort, mode string
 	switch b.Agent {
 	case "agy":
 		model, effort = agyScreenModelEffort(scr)
@@ -1346,7 +1346,7 @@ func (s *Server) resolveFreshScreenMeta(ctx context.Context, sess *term.Session,
 		var rawModel string
 		mode, rawModel, effort = ocScreenModelEffort(scr)
 		if rawModel != "" {
-			model = s.ocResolveScreenModel(ctx, sess.HostID, rawModel)
+			model, modelName = s.ocResolveScreenModelWithName(ctx, sess.HostID, rawModel)
 		}
 	}
 	if model == "" && mode == "" {
@@ -1358,6 +1358,7 @@ func (s *Server) resolveFreshScreenMeta(ctx context.Context, sess *term.Session,
 	}
 	return &convo.Meta{
 		Model:       model,
+		ModelName:   modelName,
 		ModelSource: src,
 		Effort:      effort,
 		Mode:        mode,

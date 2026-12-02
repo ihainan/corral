@@ -1233,21 +1233,34 @@ func isDigits(s string) bool {
 	return true
 }
 
+// convoBoundWait is the maximum time convoBound waits for an in-flight
+// conversation read to release st.mu before reporting "busy".
+var convoBoundWait = 5 * time.Second
+
 // convoBound: the log and session this gateway found for that process when
 // it last read the pane's conversation, if it is still the one it reads.
-// why: "busy", a read holds it (asked again soon); "weak", what it has is no
-// proof (see convoState.weak); "" otherwise.
-func (s *Server) convoBound(sess *term.Session, pane string, pid, start int64) (log, sid, why string) {
+// why: "busy", a read still holds it past convoBoundWait; "weak", what it has
+// is no proof (see convoState.weak); "" otherwise.
+func (s *Server) convoBound(ctx context.Context, sess *term.Session, pane string, pid, start int64) (log, sid, why string) {
 	key := sess.ID + "\x00"
 	if sess.CurrentPersistence() == "herdr" {
 		key += pane
 	}
 	st := s.convos.get(key)
 	defer st.done()
-	// (Not waited for: a read holds it while it asks the host, and what is
-	// to be typed is not to wait on that. Unheld, it is read anew.)
-	if !st.mu.TryLock() {
-		return "", "", "busy"
+	// Wait up to convoBoundWait for a concurrent background conversation read
+	// to finish holding st.mu rather than failing interactive switches/sends
+	// immediately with HTTP 429 busy.
+	deadline := time.Now().Add(convoBoundWait)
+	for !st.mu.TryLock() {
+		if time.Now().After(deadline) {
+			return "", "", "busy"
+		}
+		select {
+		case <-ctx.Done():
+			return "", "", "busy"
+		case <-time.After(25 * time.Millisecond):
+		}
 	}
 	defer st.mu.Unlock()
 	if st.bind != nil && st.bind.PID == pid && st.bind.Start == start && st.log == "" && st.reason == convoNoLog {
@@ -2860,6 +2873,13 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if st.agent == "opencode" && ans.Meta != nil && ans.Meta.Model != "" && ans.Meta.ModelName == "" {
+		if dn := s.ocModelDisplayName(ctx, sess.HostID, ans.Meta.Model); dn != "" {
+			cp := *ans.Meta
+			cp.ModelName = dn
+			ans.Meta = &cp
+		}
+	}
 	if st.agent == "agy" && st.bind != nil && !st.sub && (ans.Meta == nil || ans.Meta.Mode == "") {
 		if mode := s.agyScreenMode(ctx, sess, st); mode != "" {
 			if ans.Meta == nil {
@@ -4250,6 +4270,13 @@ func (s *Server) convoFreshDefaultMeta(ctx context.Context, sess *term.Session, 
 			}
 		}
 	}
+	if b.Agent == "opencode" && out != nil && out.Model != "" && out.ModelName == "" {
+		if dn := s.ocModelDisplayName(fctx, sess.HostID, out.Model); dn != "" {
+			cp := *out
+			cp.ModelName = dn
+			out = &cp
+		}
+	}
 	st.setFreshMeta(b, began, out)
 	return out
 }
@@ -5061,6 +5088,14 @@ if [ -n "$gate" ]; then
     [ -s "$lk" ] || { rm -f "$lk"; exit 10; }
     d=$(cat "$lk" | LOOKDIGEST); rm -f "$lk"; lk=
     [ "${d%% *}" = "${gate#look:}" ] || exit 10 ;;
+  rawlook:*)
+    command -v sha256sum >/dev/null 2>&1 || exit 11
+    lk=$(mktemp) || exit 10
+    if [ "$mode" = tmux ]; then tmux -u capture-pane -p -e -t "$p" >"$lk" 2>/dev/null || { rm -f "$lk"; exit 10; }
+    else HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible --format ansi >"$lk" 2>/dev/null || { rm -f "$lk"; exit 10; }; fi
+    [ -s "$lk" ] || { rm -f "$lk"; exit 10; }
+    d=$(cat "$lk" | RAWLOOKDIGEST); rm -f "$lk"; lk=
+    [ "${d%% *}" = "${gate#rawlook:}" ] || exit 10 ;;
   reply:*)
     [ "$st" = waiting ] || exit 9
     case $wf in "permission prompt"|"input needed"|"sandbox request"|"worker request"|plan) ;; *) exit 9;; esac
@@ -5213,6 +5248,7 @@ fi`
 
 	script = strings.ReplaceAll(script, "CARDAWK", cardRegionAwk) // (see convo_card.go)
 	script = strings.ReplaceAll(script, "PANELDIGEST", panelDigestPipe)
+	script = strings.ReplaceAll(script, "RAWLOOKDIGEST", rawLookDigestPipe)
 	script = strings.ReplaceAll(script, "LOOKDIGEST", lookDigestPipe)
 	script = strings.ReplaceAll(script, "9>&-", "8>&- 9>&-")
 	script = strings.ReplaceAll(script, "STEADYSCREEN", steadyPipe)
@@ -5556,9 +5592,8 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		Start   int64  `json:"start"`
 		Session string `json:"session"`
 		Text    string `json:"text"`   // (send)
-		Model        string `json:"model"`         // (model: as the picker names it)
-		Effort       string `json:"effort"`        // (effort: a level of effortLevels)
-		PreferEffort string `json:"prefer_effort"` // (Codex model-only switch: preserve session's current effort if supported)
+		Model  string `json:"model"`  // (model: as the picker names it)
+		Effort string `json:"effort"` // (effort: a level of effortLevels)
 		Mode    string `json:"mode"`   // (mode: the one to go to, of convoModes; none: the next)
 		// (reply: the screen answered, as screen gave it, and the keys
 		// pressed (of replyKeys, up to 4) or the text typed and Enter.)
@@ -5952,7 +5987,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			if front != nil && front.agent == "codex" && front.log == "" {
 				// (Not where and when it began instead, which is no proof: where
 				// what was read is weak, or a read holds it, nothing is typed.)
-				log, sid, why := s.convoBound(sess, b.Pane, front.pid, front.start)
+				log, sid, why := s.convoBound(ctx, sess, b.Pane, front.pid, front.start)
 				switch {
 				case sid != "":
 					front.log, front.sid = log, sid
@@ -6159,7 +6194,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		} else {
 			noteModelFront(modelFrontKey(sess.ID, b.Pane, b.PID, b.Start, b.Session), modelFront{via: front.ep, auth: front.auth, at: time.Now()})
 		}
-		s.convoModel(w, ctx, sess, b.Pane, socket, b.PID, b.Start, b.Session, b.Model, &outcome, &reason, release, front.agent == "codex", b.Effort, front.log, front.ep, front.auth, false, b.PreferEffort)
+		s.convoModel(w, ctx, sess, b.Pane, socket, b.PID, b.Start, b.Session, b.Model, &outcome, &reason, release, front.agent == "codex", b.Effort, front.log, front.ep, front.auth, false)
 		return
 	}
 	if what == "effort" {
@@ -6378,7 +6413,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			refuse(http.StatusConflict, "working", err.Error())
 			return
 		case errors.Is(err, errDevinPicker):
-			refuse(http.StatusConflict, "picker", err.Error())
+			refuse(http.StatusConflict, "dialog_open", err.Error())
 			return
 		case err != nil || !boxed:
 			refuse(http.StatusConflict, "cannot_verify", "its input is not seen on its screen: send it in the terminal")
@@ -6434,11 +6469,17 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		scancel()
 		if err == nil {
 			norm := strings.ReplaceAll(string(res.Out), "\r", "")
+			plain := sgr.ReplaceAllString(norm, "")
+			if codexAnyDialogOpen(plain) {
+				ended.Done()
+				reason = "dialog_open"
+				writeError(w, http.StatusConflict, "dialog_open", "a picker or dialog is open in the terminal: close it first")
+				return
+			}
 			if codexHasDraft(norm) {
 				ended.Done()
 				reason = "draft"
 				if d, ok := codexDraftText(norm); ok {
-					plain := sgr.ReplaceAllString(norm, "")
 					if _, dig, _ := screenOf([]byte(plain)); dig != "" {
 						writeErrorExtra(w, http.StatusConflict, "draft", "its input holds words typed in the terminal", map[string]any{"draft": clip(d, 200), "digest": dig})
 						return
@@ -6474,6 +6515,10 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			return
 		}
 		shown, _, _ := screenOf(res.Out)
+		if ocAnyDialogOpen(shown) {
+			refuse(http.StatusConflict, "dialog_open", errOCDialogOpen.Error())
+			return
+		}
 		box, boxed := ocBoxDigest(res.Out)
 		switch err := ocIdleInput(shown); {
 		case errors.Is(err, errOcAsks):
@@ -6513,6 +6558,10 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			return
 		}
 		shown, digest, _ := screenOf(res.Out)
+		if codexAnyDialogOpen(shown) {
+			refuse(http.StatusConflict, "dialog_open", "a picker or dialog is open in the terminal: close it first")
+			return
+		}
 		switch err := codexIdleInput(shown); {
 		case errors.Is(err, errDraft):
 			ended.Done()

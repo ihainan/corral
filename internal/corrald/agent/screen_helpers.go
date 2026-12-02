@@ -809,6 +809,14 @@ func lookDigest(raw []byte) string {
 	return sha256Hex(b)
 }
 
+// rawLookDigest mirrors rawLookDigestPipe: exact ANSI screen bytes with only
+// NUL, CR, and trailing newlines normalized.
+func rawLookDigest(raw []byte) string {
+	b := bytes.ReplaceAll(bytes.ReplaceAll(raw, []byte{0}, nil), []byte{'\r'}, nil)
+	b = bytes.TrimRight(b, "\n")
+	return sha256Hex(b)
+}
+
 func cardRightNote(q string) bool {
 	t := strings.TrimLeft(q, " ")
 	return len(q)-len(t) >= 24 && t != ""
