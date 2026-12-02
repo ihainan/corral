@@ -105,7 +105,10 @@ const pageText = await import(pageTextUrl)
     'admin.security.forbidPwConfirmTitle',
     'admin.security.forbidPwJumpTitle',
     'admin.security.timeoutsTitle',
-    'admin.security.envReadonly',
+    'admin.security.timeoutsManaged',
+    'admin.security.timeoutsPartialLocked',
+    'admin.security.timeoutsLocked',
+    'admin.security.timeoutsOpenSettings',
     'totp.requiredTitle',
     'totp.requiredIntro',
     'totp.requiredByAdmin',
@@ -116,6 +119,7 @@ const pageText = await import(pageTextUrl)
   for (const k of requiredKeys) {
     assert.ok(i18n.hasKey(k), `missing zh-CN key ${k}`)
   }
+  assert.equal(i18n.hasKey('admin.security.envReadonly'), false, 'outdated admin.security.envReadonly key must be removed (zh-CN)')
   assert.equal(pageText.auditAction('admin.user.delete'), '删除用户')
   assert.equal(pageText.auditAction('admin.security_policy'), '修改安全策略')
 
@@ -123,6 +127,7 @@ const pageText = await import(pageTextUrl)
   for (const k of requiredKeys) {
     assert.ok(i18n.hasKey(k), `missing en key ${k}`)
   }
+  assert.equal(i18n.hasKey('admin.security.envReadonly'), false, 'outdated admin.security.envReadonly key must be removed (en)')
   assert.equal(pageText.auditAction('admin.user.delete'), 'Delete user')
   assert.equal(pageText.auditAction('admin.security_policy'), 'Update security policy')
 }

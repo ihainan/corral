@@ -296,6 +296,8 @@ export interface AdminSecurityPolicy {
   current_login_is_sso: boolean
   login_idle_timeout_seconds: number
   login_max_age_seconds: number
+  login_idle_timeout_locked?: boolean
+  login_max_age_locked?: boolean
   saved_password_impact?: SavedPasswordImpact
   cleared?: ClearedPasswordsSummary
 }

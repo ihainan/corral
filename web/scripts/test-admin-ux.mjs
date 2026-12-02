@@ -245,4 +245,50 @@ const settingsNav = await import(settingsNavUrl)
   assert.deepEqual(validCases, [], 'guard accepts valid width: auto rules and descendant flex: none')
 }
 
+// 5. English UI font stack puts Latin fonts before CJK fonts so curly quotes render proportionally.
+{
+  const css = readFileSync(fileURLToPath(new URL('../src/styles/app.css', import.meta.url)), 'utf8')
+
+  const rootMatch = /:root\s*\{[\s\S]*?--font-ui\s*:\s*([^;]+);[\s\S]*?--font-mono\s*:\s*([^;]+);/.exec(css)
+  assert.ok(rootMatch, 'expected --font-ui and --font-mono in :root')
+  const zhUiFonts = rootMatch[1].split(',').map((s) => s.trim().replace(/^['"]|['"]$/g, ''))
+  assert.ok(zhUiFonts.includes('PingFang SC'), 'Chinese default font stack preserves PingFang SC')
+  assert.ok(rootMatch[2].includes('JetBrains Mono'), 'monospace font stack remains untouched')
+
+  const enMatch = /:root:lang\(en\)\s*\{[^}]*--font-ui\s*:\s*([^;]+);/.exec(css)
+  assert.ok(enMatch, 'expected :root:lang(en) --font-ui override in app.css')
+  const enFonts = enMatch[1].split(',').map((s) => s.trim().replace(/^['"]|['"]$/g, ''))
+  const SYSTEM_KEYWORDS = new Set(['-apple-system', 'BlinkMacSystemFont', 'system-ui', 'ui-sans-serif', 'sans-serif'])
+  const CJK_FONT_RE = /(?:PingFang|Hiragino|Microsoft YaHei|YaHei|Noto Sans CJK|Source Han|Heiti|Songti|SimHei|SimSun|WenQuanYi|STHeiti|STSong)/i
+
+  const firstConcrete = enFonts.find((f) => !SYSTEM_KEYWORDS.has(f))
+  assert.ok(firstConcrete, 'English --font-ui stack must list concrete Latin font families')
+  assert.equal(CJK_FONT_RE.test(firstConcrete), false, `first concrete font in :root:lang(en) must not be a CJK font, got ${firstConcrete}`)
+
+  const firstCjkIdx = enFonts.findIndex((f) => CJK_FONT_RE.test(f))
+  const sysUiIdx = enFonts.indexOf('system-ui')
+  assert.ok(firstCjkIdx > 0, 'English --font-ui stack keeps CJK fallback for mixed-language content')
+  assert.ok(sysUiIdx >= 0 && firstCjkIdx > sysUiIdx, 'CJK fallback fonts must come after Latin system fonts in :root:lang(en)')
+}
+
+// 6. Security policy login lifetime card links to /admin/settings and handles deployment-config locks.
+{
+  const phase2Src = readFileSync(fileURLToPath(new URL('../src/pages/AdminPhase2.tsx', import.meta.url)), 'utf8')
+  assert.equal(phase2Src.includes('admin.security.envReadonly'), false, 'AdminPhase2 must not reference removed envReadonly key')
+  assert.match(phase2Src, /admin\.security\.timeoutsManaged/, 'AdminPhase2 renders editable System settings description')
+  assert.match(phase2Src, /admin\.security\.timeoutsLocked/, 'AdminPhase2 renders deployment-config locked description')
+  assert.match(phase2Src, /href="\/admin\/settings"[\s\S]*?admin\.security\.timeoutsOpenSettings/, 'AdminPhase2 links to /admin/settings when timeouts are editable')
+
+  i18n.setLang('zh-CN')
+  assert.equal(i18n.hasKey('admin.security.envReadonly'), false)
+  assert.ok(i18n.t('admin.security.timeoutsManaged').includes('系统设置'))
+  assert.ok(i18n.t('admin.security.timeoutsLocked').includes('部署配置'))
+  assert.ok(!i18n.t('admin.security.timeoutsManaged').includes('！') && !i18n.t('admin.security.timeoutsLocked').includes('！'))
+
+  i18n.setLang('en')
+  assert.equal(i18n.hasKey('admin.security.envReadonly'), false)
+  assert.ok(i18n.t('admin.security.timeoutsManaged').includes('System settings'))
+  assert.ok(i18n.t('admin.security.timeoutsLocked').toLowerCase().includes('deployment configuration'))
+}
+
 console.log('admin-ux: all tests passed')

@@ -329,11 +329,14 @@ func TestAdminSettingsHotReloadRecordingAndRuntime(t *testing.T) {
 		t.Fatalf("expected code_disabled, got %+v", codeResp.json())
 	}
 
-	// Security policy view immediately reflects new login timeouts.
+	// Security policy view immediately reflects new login timeouts and lock state.
 	pol := admin.do("GET", "/api/admin/security-policy", nil)
 	mustStatus(t, pol, http.StatusOK, "security policy")
 	if pol.json()["login_idle_timeout_seconds"] != float64(3600) || pol.json()["login_max_age_seconds"] != float64(86400) {
 		t.Fatalf("unexpected security policy timeouts: %+v", pol.json())
+	}
+	if pol.json()["login_idle_timeout_locked"] != false || pol.json()["login_max_age_locked"] != false {
+		t.Fatalf("expected unlocked login timeouts, got %+v", pol.json())
 	}
 
 	// Turning recording back off does not stop session 2 that is already recording.
@@ -894,5 +897,39 @@ func TestAdminSettingsCookieRefreshSurvivesRestart(t *testing.T) {
 	meExpired.Body.Close()
 	if meExpired.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 once server login_max_age is exceeded, got %d", meExpired.StatusCode)
+	}
+}
+
+func TestSecurityPolicyLoginTimeoutLocks(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) {
+		c.LoginIdleTimeout = 2 * time.Hour
+		c.LoginAbsoluteLimit = 48 * time.Hour
+		c.EnvSet = map[string]bool{
+			"CORRAL_LOGIN_IDLE_TIMEOUT": true,
+		}
+	})
+	admin := h.admin()
+
+	pol := admin.do("GET", "/api/admin/security-policy", nil)
+	mustStatus(t, pol, http.StatusOK, "security policy partial lock")
+	body := pol.json()
+	if body["login_idle_timeout_seconds"] != float64(2*3600) || body["login_max_age_seconds"] != float64(48*3600) {
+		t.Fatalf("unexpected effective timeouts: %+v", body)
+	}
+	if body["login_idle_timeout_locked"] != true || body["login_max_age_locked"] != false {
+		t.Fatalf("expected only idle timeout locked, got %+v", body)
+	}
+
+	hBoth := newHarness(t, func(c *config.Config) {
+		c.EnvSet = map[string]bool{
+			"CORRAL_LOGIN_IDLE_TIMEOUT": true,
+			"CORRAL_LOGIN_MAX_AGE":      true,
+		}
+	})
+	polBoth := hBoth.admin().do("GET", "/api/admin/security-policy", nil)
+	mustStatus(t, polBoth, http.StatusOK, "security policy both locked")
+	both := polBoth.json()
+	if both["login_idle_timeout_locked"] != true || both["login_max_age_locked"] != true {
+		t.Fatalf("expected both login timeouts locked, got %+v", both)
 	}
 }

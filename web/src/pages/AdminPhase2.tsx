@@ -398,7 +398,20 @@ export function SecurityPolicyPanel({
           <div className="admin-security-item admin-security-readonly">
             <div className="admin-security-text">
               <h3>{t('admin.security.timeoutsTitle')}</h3>
-              <p className="admin-security-desc">{t('admin.security.envReadonly')}</p>
+              <p className="admin-security-desc">
+                {policy.login_idle_timeout_locked && policy.login_max_age_locked
+                  ? t('admin.security.timeoutsLocked')
+                  : policy.login_idle_timeout_locked || policy.login_max_age_locked
+                    ? t('admin.security.timeoutsPartialLocked')
+                    : t('admin.security.timeoutsManaged')}
+              </p>
+              {!(policy.login_idle_timeout_locked && policy.login_max_age_locked) && (
+                <p className="admin-security-meta">
+                  <AppLink className="link-btn admin-security-link" href="/admin/settings">
+                    {t('admin.security.timeoutsOpenSettings')}
+                  </AppLink>
+                </p>
+              )}
             </div>
             <dl className="admin-security-kv">
               <div>

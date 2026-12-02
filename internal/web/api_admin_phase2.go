@@ -290,6 +290,8 @@ type securityPolicyView struct {
 	CurrentLoginIsSSO       bool                         `json:"current_login_is_sso"`
 	LoginIdleTimeoutSeconds int64                        `json:"login_idle_timeout_seconds"`
 	LoginMaxAgeSeconds      int64                        `json:"login_max_age_seconds"`
+	LoginIdleTimeoutLocked  bool                         `json:"login_idle_timeout_locked"`
+	LoginMaxAgeLocked       bool                         `json:"login_max_age_locked"`
 	SavedPasswordImpact     *store.SavedPasswordImpact   `json:"saved_password_impact,omitempty"`
 	Cleared                 *store.ClearedPasswordsSummary `json:"cleared,omitempty"`
 }
@@ -316,6 +318,8 @@ func (s *Server) buildSecurityPolicyView(ctx context.Context, r *http.Request, p
 		CurrentLoginIsSSO:       isSSO,
 		LoginIdleTimeoutSeconds: int64(s.sysSettings.LoginIdleTimeout().Seconds()),
 		LoginMaxAgeSeconds:      int64(s.sysSettings.LoginMaxAge().Seconds()),
+		LoginIdleTimeoutLocked:  s.sysSettings.isLocked(SettingLoginIdleTimeout),
+		LoginMaxAgeLocked:       s.sysSettings.isLocked(SettingLoginMaxAge),
 		SavedPasswordImpact:     impact,
 		Cleared:                 cleared,
 	}, nil

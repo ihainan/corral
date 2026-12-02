@@ -80,6 +80,10 @@
   --r-xs: 4px; --r-xl: 16px;
   color-scheme: light;
 }
+:root:lang(en) {
+  /* Put Latin system fonts ahead of CJK fallbacks so English curly quotes and apostrophes render proportionally. */
+  --font-ui: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, system-ui, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+}
 @media (pointer: coarse) {
   :root { --h-btn: 44px; --h-input: 44px; --row-min: 56px; }
 }
@@ -3059,6 +3063,7 @@ details.adv > .form { margin-top: 16px; }
 .admin-security-meta {
   margin: 4px 0 0; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3); overflow-wrap: anywhere;
 }
+.admin-security-link { display: inline-flex; align-items: center; }
 .admin-security-warn {
   margin: 4px 0 0; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--warn); overflow-wrap: anywhere;
 }
@@ -3083,6 +3088,7 @@ details.adv > .form { margin-top: 16px; }
 }
 @media (pointer: coarse) {
   .admin-security-seg > button { min-height: 44px; min-width: 44px; }
+  .admin-security-link { min-height: 44px; min-width: 44px; }
   .admin-delete-dialog .dialog-actions > .btn,
   .admin-policy-dialog .dialog-actions > .btn { min-height: 44px; min-width: 44px; }
 }
