@@ -17,14 +17,15 @@ import { normalizeSendText } from './sendText'
 export const NEW_AGENT = 'corral:new-agent' // (asked from the list: the page opens this)
 // Asked from elsewhere (the command palette), the agents' page perhaps not
 // there yet: kept until it is, and takes it as it comes.
-let newAgentAsked = false
-export function askNewAgent() {
-  newAgentAsked = true
+export type NewAgentAsk = { hostId?: number }
+let newAgentAsked: NewAgentAsk | null = null
+export function askNewAgent(opts?: NewAgentAsk) {
+  newAgentAsked = opts ? { ...opts } : {}
   window.dispatchEvent(new Event(NEW_AGENT))
 }
-export function takeNewAgentAsk(): boolean {
+export function takeNewAgentAsk(): NewAgentAsk | null {
   const v = newAgentAsked
-  newAgentAsked = false
+  newAgentAsked = null
   return v
 }
 
@@ -115,6 +116,7 @@ function sessionOptionLabel(s: SessionInfo): string {
 export function NewAgentDialog({
   sessions,
   parent,
+  initialHostId,
   onDone,
   onOpen,
   onInstallHerdr,
@@ -122,6 +124,7 @@ export function NewAgentDialog({
 }: {
   sessions: SessionInfo[]
   parent?: NewSubagentParent
+  initialHostId?: number
   onDone: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent) => void
   onOpen: (s: SessionInfo, pane: string) => void
   onInstallHerdr?: (host: Host) => void
@@ -151,7 +154,9 @@ export function NewAgentDialog({
       alive = false
     }
   }, [herdrs.length, parent, sessions])
-  const [sid, setSid] = useState(parent?.sessionId ?? herdrs[0]?.id ?? '')
+  const [sid, setSid] = useState(
+    () => parent?.sessionId ?? (initialHostId ? herdrs.find((s) => s.host_id === initialHostId)?.id : undefined) ?? herdrs[0]?.id ?? '',
+  )
   const sess = herdrs.find((s) => s.id === sid)
   // (Folders the agents there work in, then the ones started from here lately.)
   const dirs = useMemo(() => {

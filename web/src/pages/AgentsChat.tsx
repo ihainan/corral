@@ -1,9 +1,11 @@
 import { useTaskAsked } from '../terminal/bgTaskOpen'
 import { useCallback, Activity, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react'
-import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, ChevronLeft, CircleStop, Code2, Columns2, Copy, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Unlink, X, Zap } from 'lucide-react'
+import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, ChevronLeft, CircleStop, Code2, Columns2, Copy, CornerRightUp, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Unlink, X } from 'lucide-react'
 import { isBusyErrorCode, NOTHING_PRESSED } from '../terminal/busyCode'
 import { showClaudeBangHint } from '../terminal/bangHint'
 import { composerEnterAction, sendNowShortcutLabel } from '../terminal/sendNowKeys'
+import { resolveComposerSendTips } from '../terminal/composerSendTip'
+import { ComposerActionBtn } from '../terminal/ComposerActionBtn'
 import { api, ApiError, authGen, errorText, onAuthChange, uploadFile, type Host, type SessionInfo } from '../api'
 import { useConnect } from '../connect'
 import { agentsEmptyMessageKey, canCreateAgentInSessions, classifyAgentsEmptyState } from '../terminal/accessHint'
@@ -74,7 +76,8 @@ import { Rail, StatusBar, StatusItem, useWorkbench } from '../workbench'
 import { CorraldStatusBarItem } from '../components/CorraldStatusBarItem'
 import { isCorraldUnknownResult } from '../corraldLogic'
 import { AgentTabBar, askPickInTab, isTabsKey, newTabId, OPEN_PICKER, readFront, readTabs, takePickInTab, writeFront, writeTabs, type AgentTab, type PickHow, type TabView } from './agentTabs'
-import { AGENT_CLOSED_EVENT, closeAgentTabs, expandSplitAgentTab, migrateAgentTabsKey, moveAgentTab, openAgentTab, pinAgentTab, pinAgentTabByKey } from '../terminal/agentTabPolicy'
+import { AGENT_CLOSED_EVENT, closeAgentTabs, expandSplitAgentTab, migrateAgentTabsKey, moveAgentTab, openAgentTab, pinAgentTab, pinAgentTabByKey, unpinAgentTab } from '../terminal/agentTabPolicy'
+import { noteRecentAgent, PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { SESSION_RENAMED_EVENT, tmuxEntryKey, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
 import { agentMark } from '../terminal/agentIcons'
 import { useComposerFit } from '../terminal/autosize'
@@ -508,11 +511,18 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   shownNow.current = cur?.key
   useEffect(() => {
     lastCur.current = cur
-    if (cur && !(stack && screen === 'list')) shownKey.current = cur.key // (a phone's list: none of them is in front)
+    if (cur && !(stack && screen === 'list')) {
+      shownKey.current = cur.key // (a phone's list: none of them is in front)
+      noteRecentAgent(cur.key)
+    }
   })
   // Promote a preview tab to a normal (pinned) tab by id or hosted agent key.
   const pinTab = (id: string | null) => {
     const res = pinAgentTab(tabsRef.current, id)
+    if (res.changed) putTabs(res.tabs)
+  }
+  const unpinTab = (id: string | null) => {
+    const res = unpinAgentTab(tabsRef.current, id)
     if (res.changed) putTabs(res.tabs)
   }
   const pinTabByKey = (key: string) => {
@@ -559,7 +569,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // A new agent (or subagent) asked from the list or row menu: once started, it
   // is gone to (or opened in split view when spawned under the active parent on desktop),
   // its first message waiting in its composer.
-  const [newAgent, setNewAgent] = useState<boolean | NewSubagentParent>(false)
+  const [newAgent, setNewAgent] = useState<boolean | NewSubagentParent | { hostId?: number }>(false)
   const [reopening, setReopening] = useState(false)
   const [installHerdrHost, setInstallHerdrHost] = useState<Host | null>(null)
   const [emptyHosts, setEmptyHosts] = useState<Host[]>([])
@@ -610,10 +620,11 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   useEffect(() => {
     const on = () => {
       if (!active) return
-      takeNewAgentAsk()
-      setNewAgent(true)
+      const ask = takeNewAgentAsk()
+      setNewAgent(ask?.hostId ? { hostId: ask.hostId } : true)
     }
-    if (active && takeNewAgentAsk()) setNewAgent(true) // (asked before this page was there, or in front)
+    const pending = active ? takeNewAgentAsk() : null
+    if (pending) setNewAgent(pending.hostId ? { hostId: pending.hostId } : true) // (asked before this page was there, or in front)
     window.addEventListener(NEW_AGENT, on)
     return () => window.removeEventListener(NEW_AGENT, on)
   }, [active])
@@ -780,6 +791,22 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     window.addEventListener(AGENT_CLOSED_EVENT, onClosedEv)
     return () => window.removeEventListener(AGENT_CLOSED_EVENT, onClosedEv)
   }, [])
+  const paletteActRef = useRef<(a: PaletteAction) => void>(() => {})
+  paletteActRef.current = (a) => {
+    if (!activeRef.current || stack) return
+    if (a.type === 'close-tab' && frontRef.current) closeTabs(new Set([frontRef.current]))
+    else if (a.type === 'pin-tab' && frontRef.current) pinTab(frontRef.current)
+    else if (a.type === 'unpin-tab' && frontRef.current) unpinTab(frontRef.current)
+  }
+  useEffect(() => {
+    if (!active) return
+    const onAct = (e: Event) => {
+      const detail = (e as CustomEvent<PaletteAction>).detail
+      if (detail) paletteActRef.current(detail)
+    }
+    window.addEventListener(PALETTE_ACTION_EVENT, onAct)
+    return () => window.removeEventListener(PALETTE_ACTION_EVENT, onAct)
+  }, [active])
   // When a tmux session is renamed, migrate open agent tabs, current pick,
   // split key, and pinned agent keys so associations stay intact.
   const onSessionRenamedRef = useRef<(d: SessionRenamedPayload) => void>(() => {})
@@ -1677,7 +1704,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       {newAgent && sessions && (
         <NewAgentDialog
           sessions={sessions}
-          parent={typeof newAgent === 'object' ? newAgent : undefined}
+          parent={typeof newAgent === 'object' && 'sessionId' in newAgent ? newAgent : undefined}
+          initialHostId={typeof newAgent === 'object' && 'hostId' in newAgent ? newAgent.hostId : undefined}
           onDone={started}
           onOpen={(s, pane) => (setNewAgent(false), choose({ s, pane, key: agentKey(s, pane) }, 'tab'))}
           onInstallHerdr={(host) => {
@@ -4085,43 +4113,50 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
             <button type="button" className="composer-send is-stop" onClick={() => press('stop')} aria-label={t('convo.stop')} title={t('convo.stop') + (isTouch ? '' : ' (Esc)')}>
               <Square size={14} fill="currentColor" strokeWidth={0} />
             </button>
-          ) : (
-            <>
-              {/* (A Codex at work: a message queued after its turn, besides one into it.) */}
-              {codex && working && !!draft.trim() && !sending && !blocked && !up && (
-                <button type="button" className="composer-send is-alt" onClick={() => send(true)} aria-label={t('convo.queueAfter')} title={t('convo.queueAfterHint')}>
-                  <ListPlus size={16} strokeWidth={2} aria-hidden="true" />
-                </button>
-              )}
-              {/* (Claude Code at work: queue this message and interrupt the step to deliver it immediately.) */}
-              {!notClaude && working && !!draft.trim() && !sending && !blocked && !up && (
-                <button
-                  type="button"
-                  className="composer-send is-alt"
-                  onClick={() => send(true)}
-                  aria-label={t('convo.claudeSendNow')}
-                  title={t('convo.claudeSendNowHint') + (isTouch ? '' : ' (' + sendNowKey + ')')}
+          ) : (() => {
+            const tipAgent = codex ? 'codex' : agy ? 'agy' : !notClaude ? 'claude' : 'other'
+            const tipPlan = resolveComposerSendTips({
+              agent: tipAgent,
+              working,
+              hasDraft: !!draft.trim(),
+              canShowAlt: !sending && !blocked && !up,
+              showShortcut: !isTouch,
+              sendKey,
+              sendNowKey,
+            })
+            const fmtTip = (key: I18nKey, shortcut?: string) =>
+              t(key) + (shortcut ? t('convo.sendTip.keyWrap', { key: shortcut }) : '')
+            return (
+              <>
+                {tipPlan.alt && (
+                  <ComposerActionBtn
+                    className={'composer-send is-alt' + (tipPlan.alt.showTextOnWide ? ' is-labeled' : '')}
+                    ariaLabel={t(tipPlan.alt.labelKey)}
+                    tip={fmtTip(tipPlan.alt.tipKey, tipPlan.alt.shortcut)}
+                    onClick={() => send(true)}
+                  >
+                    {tipPlan.alt.kind === 'queueAfter' ? (
+                      <ListPlus size={16} strokeWidth={2} aria-hidden="true" />
+                    ) : (
+                      <>
+                        <CornerRightUp size={15} strokeWidth={2} aria-hidden="true" />
+                        <span className="composer-send-label">{t(tipPlan.alt.labelKey)}</span>
+                      </>
+                    )}
+                  </ComposerActionBtn>
+                )}
+                <ComposerActionBtn
+                  className="composer-send"
+                  ariaLabel={t(tipPlan.primaryLabelKey)}
+                  tip={fmtTip(tipPlan.primaryTipKey, tipPlan.primaryShortcut)}
+                  disabled={sending || !!blocked || (!draft.trim() && !up)}
+                  onClick={() => send()}
                 >
-                  <Zap size={16} strokeWidth={2} aria-hidden="true" />
-                </button>
-              )}
-              {/* (An Antigravity CLI at work: Alt+M or sendNowKey sends immediately into the current turn instead of queuing.) */}
-              {agy && working && !!draft.trim() && !sending && !blocked && !up && (
-                <button
-                  type="button"
-                  className="composer-send is-alt"
-                  onClick={() => send(true)}
-                  aria-label={t('convo.agySendNow')}
-                  title={t('convo.agySendNowHint') + (isTouch ? '' : ' (' + sendNowKey + ')')}
-                >
-                  <Zap size={16} strokeWidth={2} aria-hidden="true" />
-                </button>
-              )}
-            <button type="button" className="composer-send" onClick={() => send()} disabled={sending || !!blocked || (!draft.trim() && !up)} aria-label={t('term.send')} title={t('term.send') + (isTouch ? '' : ' (' + sendKey + ')')}>
-              <ArrowUp size={18} strokeWidth={2} />
-            </button>
-            </>
-          )}
+                  <ArrowUp size={18} strokeWidth={2} />
+                </ComposerActionBtn>
+              </>
+            )
+          })()}
         </div>
       </div>
       {showClaudeBangHint({ draft, isClaude: !notClaude }) && (

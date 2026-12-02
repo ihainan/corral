@@ -8,6 +8,7 @@ import { api } from '../api'
 import { setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/Settings'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
+import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { allChildrenByParent, asHeld, buildAgentGroups, childProgressOf, dayStart, FOLDED, foldAt, hasBgCli, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, pinned, rowMatchesQuery, showMobileChildProgress, splitIdleChildren, splitRowTasks, visibleCliAgents, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
 import { agentStatusMark, conversationRunningItems, filterHostCmds, stampAgeMs } from './sideState'
 import { copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
@@ -171,6 +172,11 @@ const SIDE_MIN = 900 // (px) the view's width from which the list goes beside th
 // browser; never past half the view.
 const SIDE_W_KEY = 'corral.convoSideWidth'
 const SIDE_CHANGE_EVENT = 'corral:convo-side'
+export function toggleConvoSidebar() {
+  const folded = local.get(SIDE_KEY) === '0'
+  local.set(SIDE_KEY, folded ? '1' : '0')
+  window.dispatchEvent(new Event(SIDE_CHANGE_EVENT))
+}
 // (The agents left in their terminal view, this device: the last so many. UI 14.)
 const TERM_VIEWS_KEY = 'corral.termViews'
 const TERM_VIEWS_MAX = 100
@@ -1758,6 +1764,40 @@ export function ConversationView({
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [kActive])
+  const paletteDockRef = useRef<(tab: 'files' | 'changes') => void>(() => {})
+  paletteDockRef.current = (tab) => {
+    if (tab === 'files') {
+      if (dockHere) {
+        setChanges(null)
+        setSubs(null)
+        setBgCmd(null)
+        setDockTab('files')
+        setDockOpen(true)
+      } else {
+        files?.open?.('.')
+      }
+      return
+    }
+    if (!dockable) {
+      setGitChanges({ against: 'work' })
+      return
+    }
+    setChanges(null)
+    setSubs(null)
+    setBgCmd(null)
+    setDockStart({ against: 'work', n: ++dockTaps })
+    setDockTab('changes')
+    setDockOpen(true)
+  }
+  useEffect(() => {
+    if (!active || !kActive) return
+    const onAct = (e: Event) => {
+      const detail = (e as CustomEvent<PaletteAction>).detail
+      if (detail?.type === 'open-dock') paletteDockRef.current(detail.tab)
+    }
+    window.addEventListener(PALETTE_ACTION_EVENT, onAct)
+    return () => window.removeEventListener(PALETTE_ACTION_EVENT, onAct)
+  }, [active, kActive])
 
   // What was sent, not in the log yet (also before a new conversation's log is written).
   const pendingList = pending.map((p) => {
