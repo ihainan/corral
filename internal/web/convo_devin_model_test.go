@@ -1319,3 +1319,32 @@ func TestDevinAltEnterCommandGeneration(t *testing.T) {
 		t.Errorf("herdr command must not unconditionally resend ESC+CR on arbitrary alt+enter errors: %s", herdrCmd)
 	}
 }
+
+func TestDevinFreshSessionScreenSlugAndVerify(t *testing.T) {
+	groups := []devinModelGroup{
+		{
+			Name: "SWE-2", BaseSlug: "swe-2", DefaultSlug: "swe-2-high",
+			Variants: []devinModelVariant{
+				{Slug: "swe-2-medium", Effort: "medium"},
+				{Slug: "swe-2-high", Effort: "high"},
+				{Slug: "swe-2-max", Effort: "max"},
+			},
+		},
+		{
+			Name: "Adaptive", BaseSlug: "adaptive", DefaultSlug: "adaptive",
+			Variants: []devinModelVariant{{Slug: "adaptive"}},
+		},
+	}
+	rule := strings.Repeat("─", 80)
+	idleSweMax := rule + "\n❭ Ask Devin to build features, fix bugs, or work on your code\n" + rule + "\nSWE-2 Max                                             Use /bug to report\n"
+	slug, eff := devinScreenModelSlug(idleSweMax, groups)
+	if slug != "swe-2-max" || eff != "max" {
+		t.Fatalf("devinScreenModelSlug = (%q, %q), want (swe-2-max, max)", slug, eff)
+	}
+
+	// SSH convoGated with zeroSessionID accepts fresh Devin when no child lock exists (_dvn = 0).
+	freshCmd := convoGated("look:abc123", "herdr", "", "w1:p1", "/tmp/h.sock", 100, 200, convoNoSession, "keys", []string{"alt+enter"}, 0)
+	if !strings.Contains(freshCmd, `[ "$_dvn" = 0 ] || return 1`) {
+		t.Fatalf("SSH convoGated missing zeroSessionID _dvn=0 check: %s", freshCmd)
+	}
+}

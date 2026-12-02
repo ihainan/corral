@@ -44,6 +44,7 @@ var (
 	freshFamilyBedrockRe     = regexp.MustCompile(`^(?:(?:us|eu|apac|global)\.)?anthropic\.claude-[a-z0-9][a-z0-9.-]*(?:-v[0-9]+:[0-9]+)?$`)
 	freshFamilyOpenAIRe      = regexp.MustCompile(`^(?:gpt-[a-z0-9][a-z0-9.-]*|chatgpt-[a-z0-9][a-z0-9.-]*|o[0-9]+(?:-[a-z0-9][a-z0-9.-]*)?|codex-[a-z0-9][a-z0-9.-]*)$`)
 	freshFamilyGeminiRe      = regexp.MustCompile(`^gemini-[a-z0-9][a-z0-9.-]*$`)
+	freshFamilyDevinRe       = regexp.MustCompile(`^(?:adaptive|fusion|swe-[a-z0-9][a-z0-9.-]*|glm-[a-z0-9][a-z0-9.-]*|kimi-[a-z0-9][a-z0-9.-]*|deepseek-[a-z0-9][a-z0-9.-]*|qwen[0-9a-z][a-z0-9.-]*|minimax-[a-z0-9][a-z0-9.-]*)$`)
 
 	freshColonSuffixes = map[string]bool{
 		"free":     true,
@@ -155,6 +156,63 @@ func isValidProcModel(s string) bool {
 	return true
 }
 
+// isValidProcModelForAgent validates a process cmdline model value for agent.
+// Claude/Codex/Antigravity keep the strict known-family allowlist; OpenCode
+// accepts provider/id refs; Devin accepts known families plus Devin slugs.
+func isValidProcModelForAgent(agent, s string) bool {
+	if isValidProcModel(s) {
+		return true
+	}
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x21 || s[i] > 0x7e {
+			return false
+		}
+	}
+	low := strings.ToLower(s)
+	for _, p := range freshSecretPrefixes {
+		if strings.HasPrefix(low, p) {
+			return false
+		}
+	}
+	switch agent {
+	case "opencode":
+		if len(s) > 120 || strings.Contains(s, "://") || strings.ContainsRune(s, '@') {
+			return false
+		}
+		if _, _, ok := splitOpenCodeModelRef(s); !ok {
+			return false
+		}
+		for _, seg := range strings.FieldsFunc(low, func(r rune) bool {
+			return r == '-' || r == '_' || r == '.' || r == '/' || r == ':' || r == '@'
+		}) {
+			if len(seg) >= 24 && freshPureAlnumRe.MatchString(seg) {
+				return false
+			}
+		}
+		return true
+	case "devin":
+		if len(s) > freshModelMaxLen {
+			return false
+		}
+		if !freshFamilyDevinRe.MatchString(low) {
+			return false
+		}
+		for _, seg := range strings.FieldsFunc(low, func(r rune) bool {
+			return r == '-' || r == '_' || r == '.' || r == '/' || r == ':' || r == '@'
+		}) {
+			if len(seg) >= 24 && freshPureAlnumRe.MatchString(seg) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
 // isSafeScreenModel validates UI display names parsed from an agent's own
 // screen (allowing spaces and parentheses such as "Opus 5.5", "Gemini 4 Neon",
 // "Orchestrator (Neon)", "GPT-6.1 Terra") while still rejecting truncation,
@@ -212,6 +270,62 @@ func agyScreenModelEffort(screen string) (model, effort string) {
 		return "", ""
 	}
 	return m, sanitizeFreshEffort(eff)
+}
+
+// devinScreenModelEffort reads Devin CLI's active model name and optional
+// reasoning effort from the status line directly below its idle input box
+// (e.g. "SWE-2 High   Use /bug ..." -> ("SWE-2", "high")). Returns ("", "")
+// whenever Devin is working, holds an unsent draft, or shows a dialog/picker.
+func devinScreenModelEffort(screen string) (model, effort string) {
+	parsed := convo.ParseDevinScreen(screen)
+	if parsed.State != convo.DevinStateIdle {
+		return "", ""
+	}
+	plain := sgr.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(screen), "")
+	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
+	for i := range lines {
+		lines[i] = strings.TrimRight(lines[i], " \t")
+	}
+	_, bot, ok := convo.DevinBoxBounds(lines)
+	if !ok || bot+1 >= len(lines) {
+		return "", ""
+	}
+	status := strings.TrimSpace(lines[bot+1])
+	if status == "" {
+		return "", ""
+	}
+	left := strings.TrimSpace(agyStatusWideGap.Split(status, 2)[0])
+	if idx := strings.Index(left, " · "); idx > 0 {
+		left = strings.TrimSpace(left[:idx])
+	}
+	if left == "" || strings.HasPrefix(strings.ToLower(left), "context:") {
+		return "", ""
+	}
+	words := strings.Fields(left)
+	if len(words) == 0 {
+		return "", ""
+	}
+	if len(words) >= 2 {
+		lastLow := strings.ToLower(words[len(words)-1])
+		if lastLow == "fast" || lastLow == "ultrafast" {
+			words = words[:len(words)-1]
+		}
+	}
+	var eff string
+	if len(words) >= 3 && strings.EqualFold(words[len(words)-2], "no") && strings.EqualFold(words[len(words)-1], "thinking") {
+		eff = "none"
+		words = words[:len(words)-2]
+	} else if len(words) >= 2 {
+		if norm := convo.NormalizeDevinEffort(words[len(words)-1]); norm != "" {
+			eff = norm
+			words = words[:len(words)-1]
+		}
+	}
+	cand := strings.TrimSpace(strings.Join(words, " "))
+	if !isSafeScreenModel(cand) {
+		return "", ""
+	}
+	return cand, eff
 }
 
 // claudeInputTopLine returns the line index of the top horizontal rule of
@@ -522,6 +636,10 @@ CLAUDE_ID_RE = re.compile(r'^claude-[a-z0-9][a-z0-9.-]*(?:@[0-9]{8})?$')
 BEDROCK_RE = re.compile(r'^(?:(?:us|eu|apac|global)\.)?anthropic\.claude-[a-z0-9][a-z0-9.-]*(?:-v[0-9]+:[0-9]+)?$')
 OPENAI_RE = re.compile(r'^(?:gpt-[a-z0-9][a-z0-9.-]*|chatgpt-[a-z0-9][a-z0-9.-]*|o[0-9]+(?:-[a-z0-9][a-z0-9.-]*)?|codex-[a-z0-9][a-z0-9.-]*)$')
 GEMINI_RE = re.compile(r'^gemini-[a-z0-9][a-z0-9.-]*$')
+DEVIN_RE = re.compile(r'^(?:adaptive|fusion|swe-[a-z0-9][a-z0-9.-]*|glm-[a-z0-9][a-z0-9.-]*|kimi-[a-z0-9][a-z0-9.-]*|deepseek-[a-z0-9][a-z0-9.-]*|qwen[0-9a-z][a-z0-9.-]*|minimax-[a-z0-9][a-z0-9.-]*)$')
+OC_PROV_RE = re.compile(r'^[A-Za-z0-9._-]{1,64}$')
+OC_ID_RE = re.compile(r'^[A-Za-z0-9._:/-]{1,120}$')
+SECRET_PREFIXES = ('sk-', 'sk_', 'ghp_', 'github_pat_', 'xox', 'akia', 'aiza', 'eyj')
 PURE_ALNUM_RE = re.compile(r'^[a-z0-9]+$')
 
 CLAUDE_VALUE_FLAGS = {
@@ -546,18 +664,41 @@ CODEX_VALUE_FLAGS = {
     '-a', '--ask-for-approval', '-i', '--image',
     '--add-dir', '--local-provider',
 }
+DEVIN_VALUE_FLAGS = {
+    '--prompt-file', '--config', '--permission-mode',
+    '--process-model', '--verbosity',
+}
+DEVIN_OPT_VALUE_FLAGS = {
+    '-r', '--resume', '--export', '--respect-workspace-trust',
+}
+OPENCODE_VALUE_FLAGS = {
+    '--session', '-s', '--agent', '--port', '--hostname',
+}
 
-def valid_model(s):
+def valid_model(s, agent=''):
     if not isinstance(s, str):
         return ''
     s = s.strip()
-    if not s or len(s) > 64 or not s.isascii():
+    max_len = 120 if agent == 'opencode' else 64
+    if not s or len(s) > max_len or not s.isascii():
         return ''
     for ch in s:
         o = ord(ch)
         if o < 33 or o > 126:
             return ''
     low = s.lower()
+    if any(low.startswith(p) for p in SECRET_PREFIXES):
+        return ''
+    if agent == 'opencode':
+        if '://' in s or '@' in s or '/' not in s:
+            return ''
+        prov, mid = s.split('/', 1)
+        if not (OC_PROV_RE.match(prov) and OC_ID_RE.match(mid)):
+            return ''
+        for seg in re.split(r'[-_./:@]', low):
+            if len(seg) >= 24 and PURE_ALNUM_RE.match(seg):
+                return ''
+        return s
     core = low[:-4] if low.endswith('[1m]') else low
     idx = core.rfind(':')
     if idx > 0 and core[idx + 1:] in COLON_SUFFIXES:
@@ -568,13 +709,15 @@ def valid_model(s):
         if core.startswith(p):
             core = core[len(p):]
             break
-    if not (
+    ok = (
         CLAUDE_ALIAS_RE.match(core)
         or CLAUDE_ID_RE.match(core)
         or BEDROCK_RE.match(core)
         or OPENAI_RE.match(core)
         or GEMINI_RE.match(core)
-    ):
+        or (agent == 'devin' and DEVIN_RE.match(low))
+    )
+    if not ok:
         return ''
     for seg in re.split(r'[-_./:@]', core):
         if len(seg) >= 24 and PURE_ALNUM_RE.match(seg):
@@ -628,18 +771,18 @@ def parse_cmdline(argv, agent):
             break
         if a in ('--model', '-m'):
             if i + 1 < n:
-                model = valid_model(argv[i + 1])
+                model = valid_model(argv[i + 1], agent)
                 i += 2
                 continue
             model = ''
             i += 1
             continue
         if a.startswith('--model='):
-            model = valid_model(a[8:])
+            model = valid_model(a[8:], agent)
             i += 1
             continue
         if a.startswith('-m='):
-            model = valid_model(a[3:])
+            model = valid_model(a[3:], agent)
             i += 1
             continue
         if agent == 'claude':
@@ -664,6 +807,20 @@ def parse_cmdline(argv, agent):
                 i += 1
                 continue
             if a in CODEX_VALUE_FLAGS:
+                i += 2
+                continue
+        elif agent == 'devin':
+            if a in DEVIN_OPT_VALUE_FLAGS:
+                if i + 1 < n and not argv[i + 1].startswith('-'):
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if a in DEVIN_VALUE_FLAGS:
+                i += 2
+                continue
+        elif agent == 'opencode':
+            if a in OPENCODE_VALUE_FLAGS:
                 i += 2
                 continue
         i += 1
@@ -693,7 +850,7 @@ def main():
     if not argv:
         return
     model, effort = parse_cmdline(argv, agent)
-    model = valid_model(model)
+    model = valid_model(model, agent)
     if not model:
         return
     if effort and effort in EFFORTS:
@@ -709,7 +866,7 @@ main()
 // explicit model flag (never reading /proc/<pid>/environ or any config file).
 func freshProcModelCommand(agent string, pid, start int64) string {
 	switch agent {
-	case "claude", "codex", "agy":
+	case "claude", "codex", "agy", "opencode", "devin":
 	default:
 		return ""
 	}
@@ -737,7 +894,7 @@ func parseFreshProcModelOutput(agent string, raw []byte) *convo.Meta {
 		return nil
 	}
 	model := strings.TrimSpace(parts[1])
-	if !isValidProcModel(model) {
+	if !isValidProcModelForAgent(agent, model) {
 		return nil
 	}
 	var effort string
@@ -746,6 +903,9 @@ func parseFreshProcModelOutput(agent string, raw []byte) *convo.Meta {
 	}
 	if agent == "agy" && effort == "" {
 		effort = agyEffortFromModelID(model)
+	}
+	if agent == "devin" && effort == "" {
+		effort = convo.DevinEffortOfModel(model)
 	}
 	return &convo.Meta{
 		Model:       model,
@@ -861,6 +1021,19 @@ func (s *Server) readFreshAgentScreen(ctx context.Context, sess *term.Session, b
 			scr, rerr := c.ReadPaneANSI(ctx, b.Pane, "visible", 0)
 			c.Close()
 			return scr, rerr == nil
+		case "devin":
+			scr, rerr := c.ReadPaneANSI(ctx, b.Pane, "recent", 60)
+			c.Close()
+			if rerr == nil {
+				return scr, true
+			}
+			c2, derr := herdr.DialWait(ctx, sess.Client(), socket, 2*time.Second)
+			if derr != nil {
+				return "", false
+			}
+			scr, rerr = c2.ReadPane(ctx, b.Pane, 0)
+			c2.Close()
+			return scr, rerr == nil
 		default:
 			scr, rerr := c.ReadPane(ctx, b.Pane, 0)
 			c.Close()
@@ -874,7 +1047,7 @@ func (s *Server) readFreshAgentScreen(ctx context.Context, sess *term.Session, b
 			return "", false
 		}
 		return string(res.Out), true
-	case "codex":
+	case "codex", "devin":
 		res, err := sshx.Exec(ctx, sess.Client(), convoColorScreenCommand(sess.CurrentPersistence(), b.Pane, ""), 256<<10, sshx.ExecOptions{})
 		if err != nil {
 			return "", false
@@ -891,7 +1064,7 @@ func (s *Server) readFreshAgentScreen(ctx context.Context, sess *term.Session, b
 
 func (s *Server) resolveFreshScreenMeta(ctx context.Context, sess *term.Session, b *convoBind) *convo.Meta {
 	switch b.Agent {
-	case "agy", "claude", "codex":
+	case "agy", "claude", "codex", "devin":
 	default:
 		return nil
 	}
@@ -907,6 +1080,8 @@ func (s *Server) resolveFreshScreenMeta(ctx context.Context, sess *term.Session,
 		model = claudeScreenModel(scr)
 	case "codex":
 		model, effort = codexScreenModelEffort(scr)
+	case "devin":
+		model, effort = devinScreenModelEffort(scr)
 	}
 	if model == "" {
 		return nil

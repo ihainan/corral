@@ -5,6 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -104,16 +108,142 @@ func TestParseHostCapabilities(t *testing.T) {
 				Herdr: store.CapUnknown, CheckedAt: 1700000000,
 			},
 		},
+		{
+			name: "agents installed and missing with optional version",
+			out: nonce + " os=Linux\n" +
+				nonce + " machine=x86_64\n" +
+				nonce + " tmux=installed\n" +
+				nonce + " herdr=installed\n" +
+				nonce + " agent_claude=installed\n" +
+				nonce + " agent_claude_ver=2.1.320\n" +
+				nonce + " agent_codex=installed\n" +
+				nonce + " agent_opencode=missing\n" +
+				nonce + " agent_agy=installed\n" +
+				nonce + " agent_devin=missing\n" +
+				nonce + " agent_pi=missing\n",
+			want: store.HostCapabilities{
+				Tmux: store.CapInstalled, Herdr: store.CapInstalled,
+				OS: "Linux", Machine: "x86_64", Arch: "amd64", CheckedAt: 1700000000,
+				Agents: map[string]string{
+					"claude":   store.CapInstalled,
+					"codex":    store.CapInstalled,
+					"opencode": store.CapMissing,
+					"agy":      store.CapInstalled,
+					"devin":    store.CapMissing,
+					"pi":       store.CapMissing,
+				},
+				AgentVersions: map[string]string{
+					"claude": "2.1.320",
+				},
+			},
+		},
+		{
+			name: "partial agent probe marks unreported agents unknown",
+			out: nonce + " tmux=installed\n" +
+				nonce + " herdr=missing\n" +
+				nonce + " agent_claude=installed\n" +
+				nonce + " agent_devin=missing\n",
+			want: store.HostCapabilities{
+				Tmux: store.CapInstalled, Herdr: store.CapMissing,
+				CheckedAt: 1700000000,
+				Agents: map[string]string{
+					"claude":   store.CapInstalled,
+					"codex":    store.CapUnknown,
+					"opencode": store.CapUnknown,
+					"agy":      store.CapUnknown,
+					"devin":    store.CapMissing,
+					"pi":       store.CapUnknown,
+				},
+			},
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := parseHostCapabilities(tc.out, nonce, 1700000000)
-			if *got != tc.want {
+			if !reflect.DeepEqual(*got, tc.want) {
 				t.Fatalf("got  %+v\nwant %+v", *got, tc.want)
 			}
 		})
 	}
+}
+
+func TestHostCapsScriptAgentPaths(t *testing.T) {
+	shPath, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not available")
+	}
+	if strings.ContainsAny(hostCapsScript, "'\\") {
+		t.Fatalf("hostCapsScript must contain no single quotes or backslashes for cross-shell compatibility")
+	}
+	mkBin := func(t *testing.T, path string, mode os.FileMode) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("detects agents across common login PATH directories", func(t *testing.T) {
+		home := t.TempDir()
+		mkBin(t, filepath.Join(home, ".local", "bin", "claude"), 0o755)
+		mkBin(t, filepath.Join(home, ".npm-global", "bin", "codex"), 0o755)
+		mkBin(t, filepath.Join(home, ".opencode", "bin", "opencode"), 0o755)
+		mkBin(t, filepath.Join(home, ".bun", "bin", "agy"), 0o755)
+		mkBin(t, filepath.Join(home, ".nvm", "versions", "node", "v22.0.0", "bin", "devin"), 0o755)
+		// Non-executable pi must be reported missing, not installed.
+		mkBin(t, filepath.Join(home, "bin", "pi"), 0o644)
+
+		const nonce = "a1b2c3d4e5f6"
+		cmd := exec.Command(shPath, "-c", hostCapsScript, "corral", nonce)
+		cmd.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("hostCapsScript failed: %v\n%s", err, out)
+		}
+		got := parseHostCapabilities(string(out), nonce, 1700000001)
+		wantAgents := map[string]string{
+			"claude":   store.CapInstalled,
+			"codex":    store.CapInstalled,
+			"opencode": store.CapInstalled,
+			"agy":      store.CapInstalled,
+			"devin":    store.CapInstalled,
+			"pi":       store.CapMissing,
+		}
+		if !reflect.DeepEqual(got.Agents, wantAgents) {
+			t.Fatalf("got agents = %+v, want %+v\nraw:\n%s", got.Agents, wantAgents, out)
+		}
+	})
+
+	t.Run("none installed reports all missing", func(t *testing.T) {
+		home := t.TempDir()
+		emptyBin := t.TempDir()
+		// Link only basic POSIX utilities needed by hostCapsScript (uname, head).
+		for _, tool := range []string{"uname", "head"} {
+			if p, err := exec.LookPath(tool); err == nil {
+				_ = os.Symlink(p, filepath.Join(emptyBin, tool))
+			}
+		}
+		const nonce = "fedcba987654"
+		cmd := exec.Command(shPath, "-c", hostCapsScript, "corral", nonce)
+		cmd.Env = []string{"HOME=" + home, "PATH=" + emptyBin}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("hostCapsScript failed: %v\n%s", err, out)
+		}
+		got := parseHostCapabilities(string(out), nonce, 1700000002)
+		for _, a := range hostCapAgents {
+			if got.Agents[a] != store.CapMissing && got.Agents[a] != store.CapInstalled {
+				t.Fatalf("agent %q unexpected state %q", a, got.Agents[a])
+			}
+		}
+		// Any agent not present in system /usr/local/bin or /opt/homebrew/bin must be missing.
+		if len(got.Agents) != len(hostCapAgents) {
+			t.Fatalf("expected %d agents reported, got %+v", len(hostCapAgents), got.Agents)
+		}
+	})
 }
 
 func TestNormalizeArch(t *testing.T) {

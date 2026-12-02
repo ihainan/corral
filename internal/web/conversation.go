@@ -2715,6 +2715,9 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 		if st.reason == convoNoLog && st.bind != nil && !st.sub {
 			if fm := s.convoFreshDefaultMeta(ctx, sess, st); fm != nil {
 				ans.Meta = fm
+				if ans.AgentStatus == "" && sess.CurrentPersistence() == "tmux" && fm.ModelSource == "screen" {
+					ans.AgentStatus = "idle"
+				}
 			}
 		}
 		writeJSON(w, http.StatusOK, ans)
@@ -4133,7 +4136,7 @@ func (s *Server) convoFreshDefaultMeta(ctx context.Context, sess *term.Session, 
 	}
 	b := st.bind
 	switch b.Agent {
-	case "claude", "codex", "agy", "opencode":
+	case "claude", "codex", "agy", "opencode", "devin":
 	default:
 		return nil
 	}
@@ -4145,8 +4148,11 @@ func (s *Server) convoFreshDefaultMeta(ctx context.Context, sess *term.Session, 
 	defer cancel()
 	var out *convo.Meta
 	if b.Agent == "opencode" {
-		if model := strings.TrimSpace(s.readOpenCodeDefaultModel(fctx, sess, b.cwd)); model != "" {
-			out = &convo.Meta{Model: model}
+		out = s.readFreshProcModel(fctx, sess, b)
+		if out == nil {
+			if model := strings.TrimSpace(s.readOpenCodeDefaultModel(fctx, sess, b.cwd)); model != "" {
+				out = &convo.Meta{Model: model}
+			}
 		}
 	} else {
 		out = s.resolveFreshScreenMeta(fctx, sess, b)
@@ -4683,7 +4689,9 @@ front() {
   elif [ "$(head -c 16 "/proc/$pid/comm" 2>/dev/null)" = devin ]; then
     kind=devin
     [ -n "$(dv_inter "$pid")" ] || return 1
-    case $sid in 00000000-0000-0000-0000-000000000000|''|*[!a-z0-9-]*) return 1;; esac
+    if [ "$sid" != 00000000-0000-0000-0000-000000000000 ]; then
+      case $sid in ''|*[!a-z0-9-]*) return 1;; esac
+    fi
     _dvs= _dvn=0 _dvnl='
 '
     for _kd in /proc/[0-9]*; do
@@ -4696,7 +4704,11 @@ front() {
       [ -n "$dvsid" ] || continue
       if [ "$_dvs" != "$dvsid" ]; then _dvs=$dvsid _dvn=$((_dvn + 1)); fi
     done
-    [ "$_dvn" = 1 ] && [ "$_dvs" = "$sid" ] || return 1
+    if [ "$sid" = 00000000-0000-0000-0000-000000000000 ]; then
+      [ "$_dvn" = 0 ] || return 1
+    else
+      [ "$_dvn" = 1 ] && [ "$_dvs" = "$sid" ] || return 1
+    fi
   else
     [ -n "${clcfg:-}" ] || claude_cfg_dir "/proc/$pid"
     c=$(head -c 65536 "$clcfg/sessions/$pid.json" 2>/dev/null | tr -d '\n')
@@ -5919,8 +5931,19 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	}
 	// Devin: require a verified session lock held by this pane's devin acp child
 	// and refuse whenever herdr's reported session disagrees with the lock.
+	// Before the first message (sid == convoNoSession), model listing/switching
+	// is allowed when herdr does not report a conflicting session ID (every
+	// keypress is still verified against PID/start/no-lock + screen digest).
 	if front != nil && front.agent == "devin" && what != "panel_screen" {
-		if code, msg, ok := s.devinSessionVerify(sess, front, b.Pane); !ok {
+		if (what == "models" || what == "model" || what == "effort") && front.sid == convoNoSession {
+			if sess != nil && sess.CurrentPersistence() == "herdr" && b.Pane != "" {
+				if herdrSID := s.herdrSocks.sid(sess.ID, b.Pane); herdrSID != "" {
+					reason = "cannot_verify"
+					writeError(w, http.StatusConflict, "cannot_verify", "Devin's session lock conflicts with herdr's session for this pane: reply in its terminal")
+					return
+				}
+			}
+		} else if code, msg, ok := s.devinSessionVerify(sess, front, b.Pane); !ok {
 			reason = code
 			writeError(w, http.StatusConflict, code, msg)
 			return

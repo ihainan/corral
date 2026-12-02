@@ -16,9 +16,10 @@ export function canSwitchModel(opts: {
   if (!opts.bound || opts.other || opts.pi) return false
   if (opts.agentStatus !== 'idle' && opts.agentStatus !== 'done') return false
   // OpenCode only creates a session record (ses_...) when the first prompt is
-  // submitted; Devin requires a verified session lock backed by sessions.db.
-  if (opts.opencode || opts.devin) return opts.convoStatus === 'ready'
-  return !opts.notClaude || opts.codex || opts.agy
+  // submitted; Claude Code, Codex, Antigravity, and Devin can all switch models
+  // on fresh pre-first-message sessions directly in their terminal UI.
+  if (opts.opencode) return opts.convoStatus === 'ready'
+  return !opts.notClaude || opts.codex || opts.agy || !!opts.devin
 }
 
 // True when a newly started OpenCode TUI has not created a session record yet:
@@ -48,8 +49,8 @@ export function canSwitchEffort(opts: {
 }): boolean {
   if (!opts.bound || opts.other || opts.pi) return false
   if (opts.agentStatus !== 'idle' && opts.agentStatus !== 'done') return false
-  if (opts.opencode || opts.devin) return opts.convoStatus === 'ready'
-  return (!opts.notClaude && !!opts.metaEffort) || opts.agy
+  if (opts.opencode) return opts.convoStatus === 'ready'
+  return (!opts.notClaude && !!opts.metaEffort) || opts.agy || !!opts.devin
 }
 
 export function shouldShowRuns(opts: {

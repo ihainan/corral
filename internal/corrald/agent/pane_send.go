@@ -648,7 +648,7 @@ func (r *gatedRun) front() bool {
 		if !loc.dvInter(r.pidStr) {
 			return false
 		}
-		if r.p.SID == zeroSessionID || !isDevinLockID(r.p.SID) {
+		if r.p.SID != zeroSessionID && !isDevinLockID(r.p.SID) {
 			return false
 		}
 		dvs, dvn := "", 0
@@ -676,7 +676,11 @@ func (r *gatedRun) front() bool {
 				dvn++
 			}
 		}
-		if dvn != 1 || dvs != r.p.SID {
+		if r.p.SID == zeroSessionID {
+			if dvn != 0 {
+				return false
+			}
+		} else if dvn != 1 || dvs != r.p.SID {
 			return false
 		}
 	default:

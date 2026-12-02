@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +46,15 @@ type ocModelCacheEntry struct {
 	at        time.Time
 	providers map[string]bool
 	models    []ocModelItem
+}
+
+type storedOCModelCache struct {
+	Providers []string      `json:"providers,omitempty"`
+	Models    []ocModelItem `json:"models"`
+}
+
+func ocModelStoreKey(hostID int64) string {
+	return "opencode:" + strconv.FormatInt(hostID, 10)
 }
 
 var ocModelCache = struct {
@@ -283,9 +293,20 @@ func (s *Server) ocFetchModels(ctx context.Context, sess *term.Session) ([]ocMod
 		provs = parseOpenCodeProviders(pRes.Out)
 	}
 	if len(models) > 0 {
+		now := time.Now()
 		ocModelCache.mu.Lock()
-		ocModelCache.m[sess.HostID] = ocModelCacheEntry{at: time.Now(), providers: provs, models: models}
+		ocModelCache.m[sess.HostID] = ocModelCacheEntry{at: now, providers: provs, models: models}
 		ocModelCache.mu.Unlock()
+		if s.store != nil && sess.HostID > 0 {
+			var pList []string
+			for p := range provs {
+				pList = append(pList, p)
+			}
+			slices.Sort(pList)
+			if raw, jerr := json.Marshal(storedOCModelCache{Providers: pList, Models: models}); jerr == nil {
+				_ = s.store.PutModelList(context.WithoutCancel(ctx), ocModelStoreKey(sess.HostID), now.Unix(), raw)
+			}
+		}
 	}
 	return models, provs, nil
 }

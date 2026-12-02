@@ -1083,8 +1083,12 @@ func (s *Server) convoModel(w http.ResponseWriter, ctx context.Context, sess *te
 			noteOffered(procKey, opts, time.Now())
 			noteOffered(kinKey, opts, time.Now())
 			if rows, jerr := json.Marshal(opts); jerr == nil {
-				if perr := s.store.PutModelList(context.WithoutCancel(ctx), kinKey, time.Now().Unix(), rows); perr != nil {
+				nowUnix := time.Now().Unix()
+				if perr := s.store.PutModelList(context.WithoutCancel(ctx), kinKey, nowUnix, rows); perr != nil {
 					slog.Warn("model list: not kept in the store", "session", sess.ID, "err", perr)
+				}
+				if sess.HostID > 0 {
+					_ = s.store.PutModelList(context.WithoutCancel(ctx), claudeHostModelStoreKey(sess.HostID), nowUnix, rows)
 				}
 			}
 			lineListMu.Unlock()

@@ -1347,3 +1347,96 @@ func main() {
 		})
 	}
 }
+
+func TestPaneSendDevinFreshZeroSessionParity(t *testing.T) {
+	rule := strings.Repeat("─", 80)
+	idleScreen := rule + "\n❭ Ask Devin to build features, fix bugs, or work on your code\n" + rule + "\nSWE-2 High                                            Use /bug to report\n"
+	boxDig, ok := devinBoxDigest(idleScreen)
+	if !ok {
+		t.Fatal("failed to compute devinBoxDigest")
+	}
+
+	t.Run("fresh_devin_no_child_lock_allows_zero_sid", func(t *testing.T) {
+		home := t.TempDir()
+		uid := uint32(os.Geteuid())
+		procRoot, pid, start := makeFakeDevinProcRoot(t, home, "herdr", "w1:p1", "cuddly-dime", "")
+		// Remove child devin acp process so no session lock is held (fresh pre-first-message Devin).
+		_ = os.RemoveAll(filepath.Join(procRoot, fmt.Sprintf("%d", pid+1)))
+
+		loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		val := NewPathValidator(home, uid, procRoot)
+		var sentText string
+		sockPath := startFakeHerdrSocketServer(t, func(method string, params map[string]any) (any, *struct{ Code, Message string }) {
+			switch method {
+			case "pane.read":
+				return map[string]any{"read": map[string]any{"text": idleScreen}}, nil
+			case "pane.send_text":
+				if s, ok := params["text"].(string); ok {
+					sentText = s
+				}
+				return map[string]any{"ok": true}, nil
+			default:
+				return map[string]any{"ok": true}, nil
+			}
+		})
+		val.UpdateHerdrSockets(LocateScopeFull, []string{sockPath})
+
+		ps := NewPaneSender(loc, val, NewTmuxExecutor(home), NewHerdrExecutor(uid, newCapReader(procRoot), val))
+		ps.SetRuntimeDirForTest(t.TempDir())
+		res := ps.Send(context.Background(), proto.PaneSendParams{
+			OpID:    proto.NewOpID(time.Now()),
+			Mode:    "herdr",
+			Pane:    "w1:p1",
+			Socket:  sockPath,
+			PID:     pid,
+			Start:   start,
+			SID:     zeroSessionID,
+			LenSpec: "6-",
+			Text:    []byte("/model"),
+			Gate:    "dfree:" + boxDig,
+		})
+		if res.Exit != 0 || !strings.Contains(sentText, "/model") {
+			t.Fatalf("fresh devin zeroSessionID: exit=%d sentText=%q, want exit=0 containing /model", res.Exit, sentText)
+		}
+	})
+
+	t.Run("devin_with_active_child_lock_refuses_zero_sid", func(t *testing.T) {
+		home := t.TempDir()
+		uid := uint32(os.Geteuid())
+		procRoot, pid, start := makeFakeDevinProcRoot(t, home, "herdr", "w1:p1", "cuddly-dime", "")
+		loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		val := NewPathValidator(home, uid, procRoot)
+		var sentAny bool
+		sockPath := startFakeHerdrSocketServer(t, func(method string, params map[string]any) (any, *struct{ Code, Message string }) {
+			if method == "pane.send_text" || method == "pane.send_keys" {
+				sentAny = true
+			}
+			return map[string]any{"read": map[string]any{"text": idleScreen}}, nil
+		})
+		val.UpdateHerdrSockets(LocateScopeFull, []string{sockPath})
+
+		ps := NewPaneSender(loc, val, NewTmuxExecutor(home), NewHerdrExecutor(uid, newCapReader(procRoot), val))
+		ps.SetRuntimeDirForTest(t.TempDir())
+		res := ps.Send(context.Background(), proto.PaneSendParams{
+			OpID:    proto.NewOpID(time.Now()),
+			Mode:    "herdr",
+			Pane:    "w1:p1",
+			Socket:  sockPath,
+			PID:     pid,
+			Start:   start,
+			SID:     zeroSessionID,
+			LenSpec: "6-",
+			Text:    []byte("/model"),
+			Gate:    "dfree:" + boxDig,
+		})
+		if res.Exit != 3 || sentAny {
+			t.Fatalf("locked devin with zeroSessionID must exit 3 without sending: exit=%d sentAny=%v", res.Exit, sentAny)
+		}
+	})
+}

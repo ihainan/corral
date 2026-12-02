@@ -35,6 +35,15 @@ import (
 
 var (
 	agentKinds = map[string]bool{"claude": true, "codex": true, "opencode": true, "agy": true, "devin": true}
+	// modelFlag: startup CLI flag each agent accepts to choose a model for the
+	// new session. All five startable agents accept --model.
+	modelFlag = map[string]string{
+		"claude":   "--model",
+		"codex":    "--model",
+		"opencode": "--model",
+		"agy":      "--model",
+		"devin":    "--model",
+	}
 	// worktreeFlag: what starts a kind in a git worktree of its own, which it
 	// makes and manages itself (none for OpenCode).
 	worktreeFlag   = map[string]string{"claude": "-w", "codex": "--worktree"}
@@ -42,6 +51,19 @@ var (
 	sessionUUID    = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	worktreeBranch = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$`)
 )
+
+// agentModelOK reports whether model is a safe CLI --model argument for kind.
+// Reuses sideModel (ASCII alnum start, model-name characters only, <= 128 chars)
+// so flags starting with "-" and shell metacharacters are always rejected.
+func agentModelOK(kind, model string) bool {
+	if model == "" {
+		return true
+	}
+	if modelFlag[kind] == "" {
+		return false
+	}
+	return sideModel.MatchString(model)
+}
 
 func worktreeBranchOK(b string) bool {
 	if b == "" {
@@ -98,11 +120,17 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 		ParentPane     string `json:"parent_pane"`     // (optional herdr parent pane to record corral_spawn lineage)
 		Placement      string `json:"placement"`       // ("workspace" (default) or "split" inside parent_pane's workspace)
 		Prompt         string `json:"prompt"`          // (initial prompt for new Devin sessions, passed as startup arg `devin -- <prompt>`)
+		Model          string `json:"model"`           // (optional startup --model value for new sessions)
 		Key            string `json:"key"`
 	}
 	err := readJSON(r, &b)
 	if err == nil && b.Kind == "pi" {
 		writeError(w, http.StatusConflict, "read_only_agent", "pi is read-only here; start or resume it in the terminal")
+		return
+	}
+	model := strings.TrimSpace(b.Model)
+	if err == nil && model != "" && (!agentModelOK(b.Kind, model) || b.Resume != "") {
+		writeError(w, http.StatusBadRequest, "invalid_model", "model name contains invalid characters or cannot be used here")
 		return
 	}
 	prompt := ""
@@ -180,7 +208,7 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), newAgentWait+30*time.Second)
 	defer cancel()
 	rec := &recorder{header: http.Header{}}
-	s.newAgent(ctx, rec, sess, socket, dir, b.Kind, b.Label, agentStart{resume: b.Resume, fork: b.Fork, at: b.At, worktree: b.Worktree, worktreeBranch: b.WorktreeBranch, back: b.Back, atText: b.AtText, clear: b.Clear, parentPane: b.ParentPane, placement: b.Placement, prompt: prompt, key: b.Key})
+	s.newAgent(ctx, rec, sess, socket, dir, b.Kind, b.Label, agentStart{resume: b.Resume, fork: b.Fork, at: b.At, worktree: b.Worktree, worktreeBranch: b.WorktreeBranch, back: b.Back, atText: b.AtText, clear: b.Clear, parentPane: b.ParentPane, placement: b.Placement, prompt: prompt, model: model, key: b.Key})
 	s.newAgents.finish(key, who, run, rec.status, rec.body.Bytes())
 	for k, v := range rec.header {
 		w.Header()[k] = v
@@ -212,6 +240,7 @@ type agentStart struct {
 	parentPane     string // (optional herdr parent pane for corral_spawn lineage)
 	placement      string // ("workspace" or "split")
 	prompt         string // (optional initial prompt for new Devin sessions, passed after "--")
+	model          string // (optional validated startup model, passed via modelFlag[kind])
 	key            string // (idempotency key, reused as spawn evidence_key)
 	claudeVersion  string // host's Claude Code version (empty: unknown -> keep inline ask hook)
 }
@@ -488,7 +517,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 // the kind's own flag for it (worktreeFlag).
 func agentStartCmd(socket, pane, name, kind string, how agentStart) string {
 	q := sshx.QuoteShell
-	cmd := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" HERDR_SOCKET_PATH=` + q(socket) +
+	cmd := `PATH="` + agentSearchPathPrefix + `:$PATH" HERDR_SOCKET_PATH=` + q(socket) +
 		` herdr agent start ` + q(name) + ` --kind ` + q(kind) + ` --pane ` + q(pane) + ` --timeout ` + strconv.FormatInt(newAgentWait.Milliseconds(), 10)
 	args := agentArgs(kind, how)
 	if len(args) > 0 {
@@ -525,6 +554,11 @@ func agentArgs(kind string, how agentStart) []string {
 	case how.resume != "":
 		args = append(args, "--resume", how.resume)
 	}
+	if how.model != "" && how.resume == "" && agentModelOK(kind, how.model) {
+		if flag := modelFlag[kind]; flag != "" {
+			args = append(args, flag, how.model)
+		}
+	}
 	if how.worktree && !how.herdrWorktree && worktreeFlag[kind] != "" {
 		args = append(args, worktreeFlag[kind])
 	}
@@ -556,7 +590,7 @@ func agentTmuxCmd(name, dir, kind, home string, how agentStart) string {
 	}
 	inner := `exec "${SHELL:-/bin/sh}" -lc ` + q(run)
 	t := q("=" + name + ":") // (that session exactly, its window: options and panes are a window's)
-	return `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+	return `PATH="` + agentSearchPathPrefix + `:$PATH"
 made=$(tmux new-session -d -P -F '#{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -t ` + t + ` remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
 sh=$(basename "${SHELL:-/bin/sh}")
 dead() {
@@ -1020,4 +1054,202 @@ func clipText(s string, n int) string {
 		return string([]rune(s)[:n]) + "…"
 	}
 	return s
+}
+
+func claudeHostModelStoreKey(hostID int64) string {
+	return "claude:" + strconv.FormatInt(hostID, 10)
+}
+
+type agentModelChoice struct {
+	Value string `json:"value"`
+	Label string `json:"label"`
+	Desc  string `json:"desc,omitempty"`
+}
+
+// claudeModelCLIArg derives a safe `claude --model` CLI argument from a cached
+// picker option (e.g. "Opus 5.5" -> "opus", "Opus 5.5 (1M context)" -> "opus[1m]").
+func claudeModelCLIArg(o modelOpt) string {
+	if s := strings.TrimSpace(o.Slug); s != "" && agentModelOK("claude", s) {
+		return s
+	}
+	label := strings.TrimSpace(o.Label)
+	if label == "" {
+		return ""
+	}
+	low := strings.ToLower(label)
+	want1M := strings.Contains(low, "(1m") || strings.Contains(low, "[1m]")
+	base := label
+	if idx := strings.IndexByte(base, '('); idx > 0 {
+		base = strings.TrimSpace(base[:idx])
+	}
+	if w, ok := lineWord(base); ok {
+		if want1M {
+			return w + "[1m]"
+		}
+		return w
+	}
+	if agentModelOK("claude", label) {
+		return label
+	}
+	return ""
+}
+
+// cachedAgentModels returns the last cached model options for (hostID, kind)
+// from in-memory / SQLite caches without issuing any SSH command.
+func (s *Server) cachedAgentModels(ctx context.Context, hostID int64, kind string) []agentModelChoice {
+	if hostID <= 0 || modelFlag[kind] == "" {
+		return []agentModelChoice{}
+	}
+	out := []agentModelChoice{}
+	seen := map[string]bool{}
+	add := func(val, label, desc string) {
+		val = strings.TrimSpace(val)
+		if val == "" || seen[val] || !agentModelOK(kind, val) {
+			return
+		}
+		seen[val] = true
+		label = strings.TrimSpace(label)
+		if label == "" {
+			label = val
+		}
+		out = append(out, agentModelChoice{Value: val, Label: label, Desc: strings.TrimSpace(desc)})
+	}
+
+	switch kind {
+	case "claude":
+		if s.store == nil {
+			return out
+		}
+		_, raw, found, err := s.store.ModelList(ctx, claudeHostModelStoreKey(hostID))
+		if err != nil || !found {
+			return out
+		}
+		var opts []modelOpt
+		if json.Unmarshal(raw, &opts) != nil {
+			return out
+		}
+		for _, o := range opts {
+			if arg := claudeModelCLIArg(o); arg != "" {
+				add(arg, o.Label, o.Desc)
+			}
+		}
+
+	case "codex":
+		prefix := "codex:" + strconv.FormatInt(hostID, 10) + "\x00"
+		var opts []modelOpt
+		var bestAt time.Time
+		codexModelsCacheMu.Lock()
+		for k, ent := range codexModelsCache {
+			if strings.HasPrefix(k, prefix) && len(ent.opts) > 0 && ent.at.After(bestAt) {
+				bestAt = ent.at
+				opts = append([]modelOpt(nil), ent.opts...)
+			}
+		}
+		codexModelsCacheMu.Unlock()
+		if len(opts) == 0 && s.store != nil {
+			if _, raw, found, err := s.store.LatestModelListByPrefix(ctx, prefix); err == nil && found {
+				_ = json.Unmarshal(raw, &opts)
+			}
+		}
+		for _, o := range opts {
+			val := strings.TrimSpace(o.Slug)
+			if val == "" {
+				val = strings.TrimSpace(o.Label)
+			}
+			add(val, o.Label, o.Desc)
+		}
+
+	case "opencode":
+		var models []ocModelItem
+		var provs map[string]bool
+		ocModelCache.mu.Lock()
+		if ent, ok := ocModelCache.m[hostID]; ok && len(ent.models) > 0 {
+			models = append([]ocModelItem(nil), ent.models...)
+			provs = ent.providers
+		}
+		ocModelCache.mu.Unlock()
+		if len(models) == 0 && s.store != nil {
+			if _, raw, found, err := s.store.ModelList(ctx, ocModelStoreKey(hostID)); err == nil && found {
+				var stored storedOCModelCache
+				if json.Unmarshal(raw, &stored) == nil && len(stored.Models) > 0 {
+					models = stored.Models
+					if len(stored.Providers) > 0 {
+						provs = make(map[string]bool, len(stored.Providers))
+						for _, p := range stored.Providers {
+							provs[p] = true
+						}
+					}
+				}
+			}
+		}
+		if len(models) > 0 {
+			for _, o := range ocModelOpts(models, provs, ocSessionRef{}) {
+				add(o.Label, o.Label, o.Desc)
+			}
+		}
+
+	case "agy":
+		var groups []agyModelGroup
+		agyModelsCacheMu.Lock()
+		if ent, ok := agyModelsCache[hostID]; ok && len(ent.groups) > 0 {
+			groups = ent.groups
+		}
+		agyModelsCacheMu.Unlock()
+		if len(groups) == 0 && s.store != nil {
+			if _, raw, found, err := s.store.ModelList(ctx, agyModelStoreKey(hostID)); err == nil && found {
+				if parsed, ok := unmarshalAgyGroups(raw); ok {
+					groups = parsed
+				}
+			}
+		}
+		for _, g := range groups {
+			for _, v := range g.variants {
+				add(v.id, v.display, v.id)
+			}
+		}
+
+	case "devin":
+		var cat devinModelCatalog
+		devinModelsCacheMu.Lock()
+		if ent, ok := devinModelsCache[hostID]; ok && len(ent.catalog.Groups) > 0 {
+			cat = ent.catalog
+		}
+		devinModelsCacheMu.Unlock()
+		if len(cat.Groups) == 0 && s.store != nil {
+			if _, raw, found, err := s.store.ModelList(ctx, devinModelStoreKey(hostID)); err == nil && found {
+				_ = json.Unmarshal(raw, &cat)
+			}
+		}
+		for _, g := range cat.Groups {
+			if g.DefaultSlug != "" {
+				add(g.DefaultSlug, g.Name, g.DefaultSlug)
+			}
+			for _, v := range g.Variants {
+				lbl := g.Name
+				if v.Effort != "" {
+					lbl = g.Name + " · " + v.Effort
+				}
+				add(v.Slug, lbl, v.Slug)
+			}
+		}
+	}
+	return out
+}
+
+// GET /api/sessions/{id}/agent-models?kind=<kind>
+// Returns the last cached model options for the session's host and agent kind
+// without issuing any SSH command.
+func (s *Server) apiAgentModels(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.runningSession(w, r)
+	if !ok {
+		return
+	}
+	kind := strings.TrimSpace(r.URL.Query().Get("kind"))
+	if !agentKinds[kind] {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid agent kind")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"models": s.cachedAgentModels(r.Context(), sess.HostID, kind),
+	})
 }

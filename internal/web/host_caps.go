@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"maps"
 	"regexp"
 	"strings"
 	"time"
@@ -21,12 +22,26 @@ const (
 	LevelUnknown  = ""         // saved credential, capabilities not yet checked
 )
 
-// hostCapsScript inspects remote OS, architecture, tmux, and herdr in a single
-// POSIX sh command with a per-run hex nonce ($1) prefix so login banners or
-// profile output cannot confuse parsing. Contains no single quotes or
-// backslashes so it runs identically under sh, bash, zsh, dash, and fish.
+// hostCapAgents is the canonical ordered list of agent CLIs probed by
+// hostCapsScript. Each entry is checked on the SSH account's PATH (including
+// common login-shell install directories matching agent launch PATH).
+var hostCapAgents = []string{"claude", "codex", "opencode", "agy", "devin", "pi"}
+
+// agentSearchPathPrefix lists common user/system bin directories where agent
+// CLIs, tmux, and herdr are typically installed. Shared between host
+// capability probing and agent launch commands so detection and launch agree.
+const agentSearchPathPrefix = "$HOME/.local/bin:$HOME/bin:$HOME/.opencode/bin:$HOME/.bun/bin:$HOME/.npm-global/bin:$HOME/.volta/bin:$HOME/.asdf/shims:$HOME/.local/share/pnpm:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin"
+
+// hostCapsScript inspects remote OS, architecture, tmux, herdr, and installed
+// agent CLIs in a single POSIX sh command with a per-run hex nonce ($1) prefix
+// so login banners or profile output cannot confuse parsing. Contains no single
+// quotes or backslashes so it runs identically under sh, bash, zsh, dash, and
+// fish.
 const hostCapsScript = `N=$1
-PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+PATH="` + agentSearchPathPrefix + `:$PATH"
+for nd in "$HOME"/.nvm/versions/node/*/bin "$HOME"/.fnm/node-versions/*/installation/bin; do
+  [ -d "$nd" ] && PATH="$nd:$PATH"
+done
 say() { echo; echo "$N $1=$2"; }
 os=$(uname -s 2>/dev/null)
 [ -n "$os" ] && say os "$os"
@@ -47,6 +62,14 @@ if command -v herdr >/dev/null 2>&1; then
 else
   say herdr missing
 fi
+for a in claude codex opencode agy devin pi; do
+  p=$(command -v "$a" 2>/dev/null)
+  if [ -n "$p" ] && [ -f "$p" ] && [ -x "$p" ]; then
+    say "agent_$a" installed
+  else
+    say "agent_$a" missing
+  fi
+done
 if [ -r /etc/os-release ]; then
   did=
   dlike=
@@ -59,6 +82,7 @@ if [ -r /etc/os-release ]; then
   [ -n "$did" ] && say distro "$did"
   [ -n "$dlike" ] && say distro_like "$dlike"
 fi
+exit 0
 `
 
 // hostCapsCommand returns the exact remote command executed during a host
@@ -222,6 +246,36 @@ func parseHostCapabilities(out, nonce string, checkedAt int64) *store.HostCapabi
 	if caps.Herdr == store.CapInstalled {
 		caps.HerdrVersion = parseHerdrVersion(kv["herdr_ver"])
 	}
+	var agents map[string]string
+	var agentVers map[string]string
+	for _, a := range hostCapAgents {
+		raw, ok := kv["agent_"+a]
+		if !ok {
+			continue
+		}
+		if agents == nil {
+			agents = make(map[string]string, len(hostCapAgents))
+		}
+		st := parseCapState(raw)
+		agents[a] = st
+		if st == store.CapInstalled {
+			if v := parseHerdrVersion(kv["agent_"+a+"_ver"]); v != "" {
+				if agentVers == nil {
+					agentVers = map[string]string{}
+				}
+				agentVers[a] = v
+			}
+		}
+	}
+	if len(agents) > 0 {
+		for _, a := range hostCapAgents {
+			if _, ok := agents[a]; !ok {
+				agents[a] = store.CapUnknown
+			}
+		}
+		caps.Agents = agents
+		caps.AgentVersions = agentVers
+	}
 	return caps
 }
 
@@ -281,6 +335,8 @@ func mergeChoicesIntoCapabilities(existing *store.HostCapabilities, hc hostChoic
 	}
 	if existing != nil {
 		next = *existing
+		next.Agents = maps.Clone(existing.Agents)
+		next.AgentVersions = maps.Clone(existing.AgentVersions)
 		next.CheckedAt = checkedAt
 	}
 	if hc.Unknown {

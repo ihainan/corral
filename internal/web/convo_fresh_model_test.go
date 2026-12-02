@@ -436,4 +436,78 @@ func TestFreshProcModelCommandCmdlineOnly(t *testing.T) {
 			t.Fatalf("model > 64 chars should be rejected, got raw=%q meta=%+v", raw, meta)
 		}
 	})
+
+	t.Run("devin and opencode cmdline flags", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			agent      string
+			args       []string
+			wantModel  string
+			wantEffort string
+		}{
+			{"devin swe-2-high", "devin", []string{"--model", "swe-2-high"}, "swe-2-high", "high"},
+			{"devin adaptive", "devin", []string{"--model", "adaptive"}, "adaptive", ""},
+			{"devin skips value flag", "devin", []string{"--prompt-file", "--model=swe-2-high", "--model", "swe-1.5"}, "swe-1.5", ""},
+			{"devin skips secret", "devin", []string{"--model", "sk-secret123456"}, "", ""},
+			{"opencode provider/id", "opencode", []string{"--model", "opencode-go/deepseek-v4-pro"}, "opencode-go/deepseek-v4-pro", ""},
+			{"opencode rejects bare word", "opencode", []string{"--model", "notaprovider"}, "", ""},
+			{"opencode rejects secret", "opencode", []string{"--model", "sk-abc/model"}, "", ""},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				pid, st, done := spawnDummyProc(t, cwd, baseEnv, tc.args...)
+				defer done()
+				raw, meta := runHostCmd(tc.agent, int64(pid), st, home)
+				if tc.wantModel == "" {
+					if meta != nil || raw != "" {
+						t.Fatalf("got raw=%q meta=%+v, want empty", raw, meta)
+					}
+					return
+				}
+				if meta == nil || meta.Model != tc.wantModel || meta.Effort != tc.wantEffort || meta.ModelSource != "cmdline" {
+					t.Fatalf("got meta=%+v raw=%q, want model=%q effort=%q source=cmdline", meta, raw, tc.wantModel, tc.wantEffort)
+				}
+			})
+		}
+	})
+}
+
+func TestDevinScreenModelEffort(t *testing.T) {
+	readFix := func(name string) string {
+		b, err := os.ReadFile(filepath.Join("..", "convo", "testdata", "devin-screens", name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		return string(b)
+	}
+	for _, f := range []string{"01-start.txt", "01-start.ansi", "06-done.txt", "11-after-esc-picker.txt", "13-interrupted.txt"} {
+		m, eff := devinScreenModelEffort(readFix(f))
+		if m != "SWE-2" || eff != "high" {
+			t.Errorf("%s: got (%q, %q), want (SWE-2, high)", f, m, eff)
+		}
+	}
+	for _, f := range []string{"02-draft.txt", "03-working.txt", "04-approve-exec.txt", "10-model-picker.txt"} {
+		m, eff := devinScreenModelEffort(readFix(f))
+		if m != "" || eff != "" {
+			t.Errorf("%s: non-idle screen must return empty, got (%q, %q)", f, m, eff)
+		}
+	}
+	// Synthetic idle status lines with different model/effort shapes.
+	rule := strings.Repeat("─", 80)
+	mkIdle := func(status string) string {
+		return rule + "\n❭ Ask Devin to build features, fix bugs, or work on your code\n" + rule + "\n" + status + "\n"
+	}
+	for _, tc := range []struct {
+		status, wantM, wantE string
+	}{
+		{"Adaptive                                                  Use /bug to report", "Adaptive", ""},
+		{"Claude Opus 5.5 Max                                       Context: 0 / 200k", "Claude Opus 5.5", "max"},
+		{"Gemini 4 Neon No Thinking                                 ctrl+o to expand", "Gemini 4 Neon", "none"},
+		{"SWE-2 High Fast                                           Use /bug to report", "SWE-2", "high"},
+	} {
+		m, eff := devinScreenModelEffort(mkIdle(tc.status))
+		if m != tc.wantM || eff != tc.wantE {
+			t.Errorf("status %q: got (%q, %q), want (%q, %q)", tc.status, m, eff, tc.wantM, tc.wantE)
+		}
+	}
 }

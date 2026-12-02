@@ -1378,6 +1378,14 @@ except OSError:
 	if code, logged := run("", "", []string{"esc", "pause", "esc"}, "cuddly-dime"); code != 0 || strings.Count(logged, "send-keys w1:p1 esc") != 2 {
 		t.Fatalf("double-esc interrupt: code=%d log=%q", code, logged)
 	}
+	// 9. Fresh Devin (convoNoSession) on a pane with no session lock succeeds for /model.
+	if code, logged := runFor(pidNoLock, startNoLock, "w1:p2", "", "/model", nil, convoNoSession, ""); code != 0 || !strings.Contains(logged, "send-text") || !strings.Contains(logged, "send-keys w1:p2 enter") {
+		t.Fatalf("fresh devin zero-sid without lock: code=%d log=%q", code, logged)
+	}
+	// 10. Fresh Devin (convoNoSession) on a pane that already holds a lock refuses with exit 3.
+	if code, logged := runFor(pid, start, "w1:p1", "", "/model", nil, convoNoSession, ""); code != 3 || logged != "" {
+		t.Fatalf("fresh devin zero-sid with existing lock: code=%d log=%q, want exit 3", code, logged)
+	}
 }
 
 // A Devin run inside a Claude Code pane has its session reported (by
