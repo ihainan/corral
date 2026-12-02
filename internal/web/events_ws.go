@@ -13,6 +13,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/ihainan/corral/internal/corrald/proto"
+	"github.com/ihainan/corral/internal/notify"
 	"github.com/ihainan/corral/internal/term"
 )
 
@@ -139,7 +140,7 @@ func (sub *eventSub) setFocused(focused bool, subHash string, now time.Time, ttl
 		// stale hash (e.g., user disabled push on this browser).
 		sub.subHash = ""
 	}
-	if focused && sub.subHash != "" {
+	if focused {
 		sub.focused = true
 		sub.focusedUntil = now.Add(ttl)
 	} else {
@@ -147,6 +148,13 @@ func (sub *eventSub) setFocused(focused bool, subHash string, now time.Time, ttl
 		sub.focusedUntil = time.Time{}
 	}
 	sub.mu.Unlock()
+}
+
+func (sub *eventSub) isFocusedAt(now time.Time) bool {
+	sub.mu.Lock()
+	ok := sub.focused && now.Before(sub.focusedUntil)
+	sub.mu.Unlock()
+	return ok
 }
 
 func (sub *eventSub) isFocusedForSubAt(endpointHash string, now time.Time) bool {
@@ -352,6 +360,64 @@ func (h *eventHub) BroadcastAlertDismiss(userID int64, endpointHash, tag string,
 		if endpointHash != "" && sub.getSubHash() != endpointHash {
 			continue
 		}
+		sub.trySendHint(payload)
+	}
+}
+
+// BroadcastInPageAlert delivers an alert over /api/events/ws to every currently
+// focused tab of userID (regardless of whether the browser has a Web Push
+// subscription). Unfocused or focus-expired tabs do not receive it.
+func (h *eventHub) BroadcastInPageAlert(userID int64, note notify.Note) {
+	if h == nil || userID <= 0 {
+		return
+	}
+	now := h.now()
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	subs := make([]*eventSub, 0, len(h.byUser[userID]))
+	for sub := range h.byUser[userID] {
+		if sub.isFocusedAt(now) {
+			subs = append(subs, sub)
+		}
+	}
+	h.mu.Unlock()
+	if len(subs) == 0 {
+		return
+	}
+	payload, err := json.Marshal(struct {
+		T       string   `json:"t"`
+		Title   string   `json:"title"`
+		TitleZh string   `json:"title_zh,omitempty"`
+		Body    string   `json:"body,omitempty"`
+		BodyZh  string   `json:"body_zh,omitempty"`
+		URL     string   `json:"url,omitempty"`
+		Targets []string `json:"targets,omitempty"`
+		Tag     string   `json:"tag,omitempty"`
+		Seq     int64    `json:"seq"`
+		Quiet   bool     `json:"quiet,omitempty"`
+		Kind    string   `json:"kind,omitempty"`
+		Replace bool     `json:"replace,omitempty"`
+	}{
+		T:       "inpage_alert",
+		Title:   note.Title,
+		TitleZh: note.TitleZh,
+		Body:    note.Body,
+		BodyZh:  note.BodyZh,
+		URL:     note.URL,
+		Targets: note.Targets,
+		Tag:     note.Tag,
+		Seq:     note.Seq,
+		Quiet:   note.Quiet,
+		Kind:    note.Kind,
+		Replace: note.Replace,
+	})
+	if err != nil {
+		return
+	}
+	for _, sub := range subs {
 		sub.trySendHint(payload)
 	}
 }

@@ -27,17 +27,18 @@ const appCssSource = readFileSync(
   'utf8',
 )
 
-// 1. Alert classification: done & quiet suppressed (silent ACK), only needs & failed shown.
+// 1. Alert classification: handled/session_ended/quiet suppressed (silent ACK), needs/failed/done shown.
 {
   const { classifyInPageAlert } = logicMod
 
-  assert.equal(classifyInPageAlert({ title: '已完成：WP2', kind: 'done' }), 'suppress')
+  assert.equal(classifyInPageAlert({ title: '已完成：WP2', kind: 'done' }), 'done')
+  assert.equal(classifyInPageAlert({ title: '已完成：WP2', kind: 'done', quiet: true }), 'done')
   assert.equal(classifyInPageAlert({ title: '已处理：WP2', kind: 'handled', quiet: true }), 'suppress')
   assert.equal(classifyInPageAlert({ title: '会话已结束：WP2', kind: 'session_ended', quiet: true }), 'suppress')
   assert.equal(classifyInPageAlert({ title: '任意静默消息', quiet: true }), 'suppress')
   // Title fallback when kind is absent (e.g. older server payload)
-  assert.equal(classifyInPageAlert({ title: '已完成：重构接口' }), 'suppress')
-  assert.equal(classifyInPageAlert({ title: 'Done: Refactor API' }), 'suppress')
+  assert.equal(classifyInPageAlert({ title: '已完成：重构接口' }), 'done')
+  assert.equal(classifyInPageAlert({ title: 'Done: Refactor API' }), 'done')
   assert.equal(classifyInPageAlert({ title: '已处理：A' }), 'suppress')
   assert.equal(classifyInPageAlert({ title: 'Handled: A' }), 'suppress')
   assert.equal(classifyInPageAlert({ title: '会话已结束：A' }), 'suppress')
@@ -69,8 +70,10 @@ const appCssSource = readFileSync(
   assert.equal(formatPillLabel('需要批准：WP2 下载按钮', 'needs', 'zh-CN'), '需要你：WP2 下载按钮')
   assert.equal(formatPillLabel('需要回答：重构日志', 'needs', 'zh-CN'), '需要你：重构日志')
   assert.equal(formatPillLabel('出错停止：Codex 任务', 'failed', 'zh-CN'), '出错停止：Codex 任务')
+  assert.equal(formatPillLabel('已完成：WP2 下载按钮', 'done', 'zh-CN'), '已完成：WP2 下载按钮')
   assert.equal(formatPillLabel('Approval needed: WP2', 'needs', 'en'), 'Needs you: WP2')
   assert.equal(formatPillLabel('Stopped with an error: Codex', 'failed', 'en'), 'Stopped with an error: Codex')
+  assert.equal(formatPillLabel('Done: WP2', 'done', 'en'), 'Done: WP2')
   // Summary titles kept as-is without duplicating prefix
   assert.equal(formatPillLabel('3 个任务在等你', 'needs', 'zh-CN'), '3 个任务在等你')
   assert.equal(formatPillLabel('3 tasks waiting for you', 'needs', 'en'), '3 tasks waiting for you')
@@ -192,7 +195,8 @@ const appCssSource = readFileSync(
   )
   assert.ok(!appCssSource.includes('.inpage-alert-open'), 'Big blue Open button CSS removed')
   assert.ok(!inPageSource.includes('inpage-alert-open'), 'Big blue Open button markup removed')
-  assert.ok(inPageSource.includes('if (disposition === \'suppress\') return true'), 'Done/quiet alerts ACK sw.js silently')
+  assert.ok(inPageSource.includes('evaluateInPageAlert'), 'InPageAlerts delegates to unified evaluateInPageAlert')
+  assert.ok(inPageSource.includes('onPushInPageAlert'), 'InPageAlerts listens for server-side WS inpage_alert')
   assert.ok(inPageSource.includes('window.innerWidth < PHONE_MAX_W'), 'Phone widths skip in-page pill so OS push stays active')
   assert.ok(inPageSource.includes('isAlertTargetSuppressed'), 'Parent-banner dedup with WaitingSubagentsBar preserved')
   assert.ok(inPageSource.includes('isAlertCoveredByTargets'), 'InPageAlerts evaluates full target list on summary alerts')
@@ -318,12 +322,15 @@ const appCssSource = readFileSync(
   assert.equal(mem.isSuperseded('tag-6', 4000, t0 + 100), true, 'retained 50th most recent tag')
   assert.equal(mem.isSuperseded('tag-55', 4000, t0 + 100), true, 'retained newest tag')
 
-  // Static contract: InPageAlerts checks dismissedRef.current.isSuperseded and returns true (ACK).
+  // Static contract: InPageAlerts tracks alert_dismiss (tag -> seq) and passes
+  // dismissedRef & seenRef to evaluateInPageAlert so superseded/duplicate alerts
+  // return ACK true without displaying.
   assert.ok(
     inPageSource.includes('createDismissedAlertMemory') &&
       inPageSource.includes('dismissedRef.current.record(') &&
-      inPageSource.includes('if (dismissedRef.current.isSuperseded(tag, raw.seq))'),
-    'InPageAlerts tracks alert_dismiss (tag -> seq) and returns ACK true when superseded',
+      inPageSource.includes('dismissed: dismissedRef.current') &&
+      inPageSource.includes('seen: seenRef.current'),
+    'InPageAlerts tracks alert_dismiss and (tag, seq) dedup and returns ACK true when superseded',
   )
 }
 

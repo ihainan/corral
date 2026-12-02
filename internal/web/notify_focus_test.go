@@ -301,3 +301,308 @@ func TestPerSubscriptionFocusSuppression(t *testing.T) {
 	waitCount("/push/A", 5)
 	waitCount("/push/B", 8)
 }
+
+type wsInPageAlertMsg struct {
+	T       string   `json:"t"`
+	Title   string   `json:"title"`
+	TitleZh string   `json:"title_zh"`
+	Body    string   `json:"body"`
+	BodyZh  string   `json:"body_zh"`
+	URL     string   `json:"url"`
+	Targets []string `json:"targets"`
+	Tag     string   `json:"tag"`
+	Seq     int64    `json:"seq"`
+	Quiet   bool     `json:"quiet"`
+	Kind    string   `json:"kind"`
+	Replace bool     `json:"replace"`
+}
+
+type wsReader struct {
+	ch chan wsInPageAlertMsg
+}
+
+func startWSReader(ws *websocket.Conn) *wsReader {
+	r := &wsReader{ch: make(chan wsInPageAlertMsg, 64)}
+	go func() {
+		defer close(r.ch)
+		for {
+			_, data, err := ws.Read(context.Background())
+			if err != nil {
+				return
+			}
+			var m wsInPageAlertMsg
+			if json.Unmarshal(data, &m) == nil {
+				r.ch <- m
+			}
+		}
+	}()
+	return r
+}
+
+func (r *wsReader) read(t *testing.T, timeout time.Duration) wsInPageAlertMsg {
+	t.Helper()
+	select {
+	case m, ok := <-r.ch:
+		if !ok {
+			t.Fatal("ws reader closed unexpectedly")
+		}
+		return m
+	case <-time.After(timeout):
+		t.Fatalf("timed out waiting for ws message after %v", timeout)
+		return wsInPageAlertMsg{}
+	}
+}
+
+func (r *wsReader) expectNone(t *testing.T, wait time.Duration) {
+	t.Helper()
+	select {
+	case m, ok := <-r.ch:
+		if ok {
+			t.Fatalf("expected no WS message within %v, got %+v", wait, m)
+		}
+	case <-time.After(wait):
+	}
+}
+
+// TestInPageAlertsOverEventsWS verifies Phase 4 real-time inpage_alert delivery:
+//   - Focused subscribed tab receives inpage_alert for every kind (needs, failed,
+//     done, handled, session_ended, plus rate-limit summary targets), while done
+//     still skips Web Push on that focused device (phone B still gets push).
+//   - Unfocused / blurred / TTL-expired tab does NOT receive inpage_alert.
+//   - Focused tab WITHOUT a Web Push subscription still receives inpage_alert
+//     and does NOT suppress Web Push on other subscribed devices (f9729cd).
+//   - Rate-limit and same-tag minGap dedup apply to the WS inpage_alert channel.
+func TestInPageAlertsOverEventsWS(t *testing.T) {
+	var hitMu sync.Mutex
+	hits := map[string]int{}
+	pushSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitMu.Lock()
+		hits[r.URL.Path]++
+		hitMu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer pushSrv.Close()
+
+	countOf := func(path string) int {
+		hitMu.Lock()
+		defer hitMu.Unlock()
+		return hits[path]
+	}
+	waitCount := func(path string, want int) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if countOf(path) >= want {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("push count for %s = %d, want >= %d", path, countOf(path), want)
+	}
+
+	h := newHarness(t)
+	admin := h.admin()
+	alice := h.member(admin, "alice-ip")
+	u, err := h.srv.store.UserByName(context.Background(), "alice-ip")
+	if err != nil {
+		t.Fatalf("lookup alice-ip: %v", err)
+	}
+
+	n, err := notify.New(context.Background(), h.srv.store, nil, notify.Options{
+		ExtraPushHosts: []string{"127.0.0.1"},
+		LoginValid:     func(context.Context, string) (bool, error) { return true, nil },
+		Transport:      pushSrv.Client().Transport,
+		RateMax:        10,
+		RateWindow:     time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("notify.New: %v", err)
+	}
+	t.Cleanup(n.Stop)
+	n.SetSkipFocusedSubscription(h.srv.events.IsSubscriptionFocused, h.srv.events.BroadcastAlertDismiss)
+	n.SetInPageAlert(h.srv.events.BroadcastInPageAlert)
+	h.srv.notifier = n
+
+	ctx := context.Background()
+	if err := h.srv.store.CreateLoginSession(ctx, "login-a", u.ID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.srv.store.CreateLoginSession(ctx, "login-b", u.ID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	epA := pushSrv.URL + "/push/A"
+	epB := pushSrv.URL + "/push/B"
+	hashA := notify.EndpointHash(epA)
+	hashB := notify.EndpointHash(epB)
+	if _, err := h.srv.store.SavePushSubscription(ctx, makeTestPushSub(t, u.ID, "login-a", epA), 10); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.srv.store.SavePushSubscription(ctx, makeTestPushSub(t, u.ID, "login-b", epB), 10); err != nil {
+		t.Fatal(err)
+	}
+
+	var clockMu sync.Mutex
+	curNow := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	h.srv.events.SetNowForTest(func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	})
+	h.srv.events.SetFocusTTL(45 * time.Second)
+
+	// Dial two WS connections:
+	// - wsFocusedSub: focused browser WITH push subscription hashA
+	// - wsUnfocused: unfocused browser tab (never reports focused=true)
+	wsFocusedSub, _, err := dialEventsWS(t, h, alice, h.cfg.Origin())
+	if err != nil {
+		t.Fatalf("dial wsFocusedSub: %v", err)
+	}
+	defer wsFocusedSub.Close(websocket.StatusNormalClosure, "")
+	rdFocusedSub := startWSReader(wsFocusedSub)
+	if m := rdFocusedSub.read(t, 3*time.Second); m.T != "cover" {
+		t.Fatalf("first msg on wsFocusedSub = %+v, want cover", m)
+	}
+
+	wsUnfocused, _, err := dialEventsWS(t, h, alice, h.cfg.Origin())
+	if err != nil {
+		t.Fatalf("dial wsUnfocused: %v", err)
+	}
+	defer wsUnfocused.Close(websocket.StatusNormalClosure, "")
+	rdUnfocused := startWSReader(wsUnfocused)
+	if m := rdUnfocused.read(t, 3*time.Second); m.T != "cover" {
+		t.Fatalf("first msg on wsUnfocused = %+v, want cover", m)
+	}
+
+	sendFocusWithSub(t, wsFocusedSub, true, hashA)
+	waitSubFocused(t, h, u.ID, hashA, true)
+
+	// 1. All kinds arrive as inpage_alert on focused tab; unfocused tab gets none.
+	kinds := []notify.Note{
+		{Title: "Approval needed: Task1", TitleZh: "需要批准：Task1", Body: "Run test", BodyZh: "运行测试", URL: "/agents?s=s1&pane=p1", Targets: []string{"/agents?s=s1&pane=p1"}, Tag: "k-needs", Kind: "needs"},
+		{Title: "Stopped with an error: Task2", TitleZh: "出错停止：Task2", Body: "Rate limit", BodyZh: "限流", URL: "/agents?s=s1&pane=p2", Tag: "k-failed", Kind: "failed"},
+		{Title: "Done: Task3", TitleZh: "已完成：Task3", Body: "Finished", BodyZh: "已完成", URL: "/agents?s=s1&pane=p3", Tag: "k-done", Kind: "done", Quiet: true},
+		{Title: "Handled: Task1", TitleZh: "已处理：Task1", URL: "/agents?s=s1&pane=p1", Tag: "k-needs", Kind: "handled", Replace: true, Quiet: true},
+		{Title: "Session ended: Task4", TitleZh: "会话已结束：Task4", URL: "/", Tag: "k-ended", Kind: "session_ended", Replace: true, Quiet: true},
+	}
+	for _, note := range kinds {
+		if out := h.srv.sendNoteOutcome(ctx, u.ID, note); out != notify.SendSent {
+			t.Fatalf("send kind=%s outcome = %v, want SendSent", note.Kind, out)
+		}
+	}
+
+	// Read all expected messages on wsFocusedSub (inpage_alert for all 5, plus
+	// alert_dismiss for the 2 skipped replace kinds: handled & session_ended).
+	gotAlerts := map[string]wsInPageAlertMsg{}
+	gotDismiss := map[string]int64{}
+	for len(gotAlerts) < len(kinds) || len(gotDismiss) < 2 {
+		m := rdFocusedSub.read(t, 3*time.Second)
+		switch m.T {
+		case "inpage_alert":
+			gotAlerts[m.Kind] = m
+		case "alert_dismiss":
+			gotDismiss[m.Tag] = m.Seq
+		default:
+			t.Fatalf("unexpected WS message on wsFocusedSub: %+v", m)
+		}
+	}
+
+	if a := gotAlerts["needs"]; a.TitleZh != "需要批准：Task1" || a.Tag != "k-needs" || a.Seq <= 0 || len(a.Targets) != 1 || a.Targets[0] != "/agents?s=s1&pane=p1" {
+		t.Fatalf("needs inpage_alert mismatch: %+v", a)
+	}
+	if a := gotAlerts["failed"]; a.TitleZh != "出错停止：Task2" || a.Tag != "k-failed" || a.Seq <= 0 {
+		t.Fatalf("failed inpage_alert mismatch: %+v", a)
+	}
+	if a := gotAlerts["done"]; a.TitleZh != "已完成：Task3" || a.Tag != "k-done" || a.Seq <= 0 || a.URL != "/agents?s=s1&pane=p3" {
+		t.Fatalf("done inpage_alert mismatch: %+v", a)
+	}
+	if a := gotAlerts["handled"]; !a.Replace || a.Tag != "k-needs" || a.Seq <= 0 {
+		t.Fatalf("handled inpage_alert mismatch: %+v", a)
+	}
+	if a := gotAlerts["session_ended"]; !a.Replace || a.Tag != "k-ended" || a.Seq <= 0 {
+		t.Fatalf("session_ended inpage_alert mismatch: %+v", a)
+	}
+	if gotDismiss["k-needs"] != gotAlerts["handled"].Seq || gotDismiss["k-ended"] != gotAlerts["session_ended"].Seq {
+		t.Fatalf("alert_dismiss seqs = %+v, want matching seqs for handled & session_ended", gotDismiss)
+	}
+
+	// Done/handled/session_ended still skip Web Push on focused device A;
+	// phone B receives all 5 pushes, while A receives only needs + failed (2).
+	waitCount("/push/B", 5)
+	waitCount("/push/A", 2)
+	time.Sleep(80 * time.Millisecond)
+	if gotA := countOf("/push/A"); gotA != 2 {
+		t.Fatalf("focused device A push count = %d, want 2 (done/handled/session_ended skipped)", gotA)
+	}
+
+	// Unfocused tab received ZERO messages.
+	rdUnfocused.expectNone(t, 150*time.Millisecond)
+
+	// 2. Duplicate same-tag done within minGap is collapsed on the WS channel too.
+	if out := h.srv.sendNoteOutcome(ctx, u.ID, notify.Note{
+		Title: "Done: Task3 duplicate", TitleZh: "已完成：Task3 重复", URL: "/agents?s=s1&pane=p3", Tag: "k-done", Kind: "done", Quiet: true,
+	}); out != notify.SendDropped {
+		t.Fatalf("duplicate same-tag done outcome = %v, want SendDropped", out)
+	}
+	rdFocusedSub.expectNone(t, 150*time.Millisecond)
+
+	// 3. Blur wsFocusedSub and connect a tab WITHOUT any push subscription.
+	//    It reports {"t":"focus","focused":true} (no sub), receives inpage_alert,
+	//    and does NOT skip Web Push for subscribed devices A or B!
+	sendFocusWithSub(t, wsFocusedSub, false, hashA)
+	waitSubFocused(t, h, u.ID, hashA, false)
+
+	wsNoSub, _, err := dialEventsWS(t, h, alice, h.cfg.Origin())
+	if err != nil {
+		t.Fatalf("dial wsNoSub: %v", err)
+	}
+	defer wsNoSub.Close(websocket.StatusNormalClosure, "")
+	rdNoSub := startWSReader(wsNoSub)
+	if m := rdNoSub.read(t, 3*time.Second); m.T != "cover" {
+		t.Fatalf("first msg on wsNoSub = %+v, want cover", m)
+	}
+
+	sendFocusWithSub(t, wsNoSub, true, "")
+	// Wait for the server to process focus message using a ping/pong barrier.
+	pctx, pcancel := context.WithTimeout(context.Background(), 3*time.Second)
+	if err := wsNoSub.Write(pctx, websocket.MessageText, []byte(`{"t":"ping"}`)); err != nil {
+		pcancel()
+		t.Fatalf("write ping on wsNoSub: %v", err)
+	}
+	pcancel()
+	if m := rdNoSub.read(t, 3*time.Second); m.T != "pong" {
+		t.Fatalf("ping reply on wsNoSub = %+v, want pong", m)
+	}
+
+	// No-sub focused tab must NOT mark any push subscription as focused.
+	if h.srv.events.IsSubscriptionFocused(u.ID, hashA) || h.srv.events.IsSubscriptionFocused(u.ID, hashB) {
+		t.Fatal("focused tab without push subscription must not suppress push for subscribed devices")
+	}
+
+	if out := h.srv.sendNoteOutcome(ctx, u.ID, notify.Note{
+		Title: "Done: NoSub", TitleZh: "已完成：NoSub", Body: "All good", URL: "/agents?s=s2&pane=p9", Tag: "k-nosub", Kind: "done", Quiet: true,
+	}); out != notify.SendSent {
+		t.Fatalf("done with no-sub focused tab outcome = %v, want SendSent", out)
+	}
+	gotNoSub := rdNoSub.read(t, 3*time.Second)
+	if gotNoSub.T != "inpage_alert" || gotNoSub.Kind != "done" || gotNoSub.Tag != "k-nosub" || gotNoSub.Seq <= 0 {
+		t.Fatalf("wsNoSub got %+v, want inpage_alert kind=done tag=k-nosub", gotNoSub)
+	}
+	// Both subscribed unfocused devices A and B still received the done Web Push.
+	waitCount("/push/A", 3)
+	waitCount("/push/B", 6)
+	// Blurred wsFocusedSub did NOT receive inpage_alert.
+	rdFocusedSub.expectNone(t, 120*time.Millisecond)
+
+	// 4. After focus TTL expires on wsNoSub (45s), it stops receiving inpage_alert.
+	clockMu.Lock()
+	curNow = curNow.Add(46 * time.Second)
+	clockMu.Unlock()
+	if out := h.srv.sendNoteOutcome(ctx, u.ID, notify.Note{
+		Title: "Done: AfterTTL", URL: "/agents?s=s2&pane=p10", Tag: "k-afterttl", Kind: "done", Quiet: true,
+	}); out != notify.SendSent {
+		t.Fatalf("done after TTL outcome = %v, want SendSent", out)
+	}
+	waitCount("/push/A", 4)
+	waitCount("/push/B", 7)
+	rdNoSub.expectNone(t, 150*time.Millisecond)
+}

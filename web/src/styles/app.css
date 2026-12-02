@@ -2209,6 +2209,10 @@ details.adv > .form { margin-top: 16px; }
 .inpage-pill-item.is-failed .inpage-pill-ic {
   color: var(--danger);
 }
+.inpage-pill.is-done .inpage-pill-ic,
+.inpage-pill-item.is-done .inpage-pill-ic {
+  color: var(--ok);
+}
 .inpage-pill-label {
   min-width: 0;
   overflow: hidden;

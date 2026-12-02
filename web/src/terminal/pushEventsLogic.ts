@@ -2,11 +2,29 @@
 // browser <-> gateway /api/events/ws hint channel. Kept free of browser/React
 // globals so Node test scripts can exercise every state transition directly.
 
+export interface PushInPageAlertMsg {
+  t: 'inpage_alert'
+  title: string
+  title_zh?: string
+  body?: string
+  body_zh?: string
+  url?: string
+  targets?: string[]
+  tag?: string
+  seq?: number
+  quiet?: boolean
+  kind?: string
+  replace?: boolean
+}
+
+export type PushInPageAlert = Omit<PushInPageAlertMsg, 't'>
+
 export type PushServerMsg =
   | { t: 'convo'; session: string; pane: string }
   | { t: 'agents'; host: number }
   | { t: 'cover'; hosts: number[] }
   | { t: 'alert_dismiss'; tag: string; seq?: number }
+  | PushInPageAlertMsg
   | { t: 'pong' }
 
 export type ConvoRequestSource = 'push' | 'poll' | 'other'
@@ -62,6 +80,28 @@ export function parsePushMessage(raw: string): PushServerMsg | null {
           return seq !== undefined ? { t: 'alert_dismiss', tag: v.tag, seq } : { t: 'alert_dismiss', tag: v.tag }
         }
         return null
+      case 'inpage_alert': {
+        const title = typeof v.title === 'string' ? v.title : ''
+        const titleZh = typeof v.title_zh === 'string' ? v.title_zh : undefined
+        const tag = typeof v.tag === 'string' ? v.tag : undefined
+        const kind = typeof v.kind === 'string' ? v.kind : undefined
+        if (!title && !titleZh && !tag) return null
+        const msg: PushInPageAlertMsg = { t: 'inpage_alert', title }
+        if (titleZh) msg.title_zh = titleZh
+        if (typeof v.body === 'string' && v.body) msg.body = v.body
+        if (typeof v.body_zh === 'string' && v.body_zh) msg.body_zh = v.body_zh
+        if (typeof v.url === 'string' && v.url) msg.url = v.url
+        if (Array.isArray(v.targets)) {
+          const targets = v.targets.filter((x): x is string => typeof x === 'string' && x.length > 0)
+          if (targets.length > 0) msg.targets = targets
+        }
+        if (tag) msg.tag = tag
+        if (typeof v.seq === 'number' && Number.isFinite(v.seq)) msg.seq = v.seq
+        if (typeof v.quiet === 'boolean') msg.quiet = v.quiet
+        if (kind) msg.kind = kind
+        if (typeof v.replace === 'boolean') msg.replace = v.replace
+        return msg
+      }
       case 'pong':
         return { t: 'pong' }
       default:
@@ -239,6 +279,7 @@ export class PushEventClient {
   private convoListeners = new Set<(session: string, pane: string) => void>()
   private agentsListeners = new Set<(host: number) => void>()
   private alertDismissListeners = new Set<(tag: string, seq?: number) => void>()
+  private inPageAlertListeners = new Set<(alert: PushInPageAlert) => void>()
   private stateListeners = new Set<() => void>()
   private readonly createSocket: () => SocketLike
   private readonly isHidden: () => boolean
@@ -330,6 +371,11 @@ export class PushEventClient {
   onAlertDismiss(fn: (tag: string, seq?: number) => void): () => void {
     this.alertDismissListeners.add(fn)
     return () => void this.alertDismissListeners.delete(fn)
+  }
+
+  onInPageAlert(fn: (alert: PushInPageAlert) => void): () => void {
+    this.inPageAlertListeners.add(fn)
+    return () => void this.inPageAlertListeners.delete(fn)
   }
 
   onStateChange(fn: () => void): () => void {
@@ -488,6 +534,11 @@ export class PushEventClient {
         case 'alert_dismiss':
           this.alertDismissListeners.forEach((fn) => fn(msg.tag, msg.seq))
           break
+        case 'inpage_alert': {
+          const { t: _t, ...alert } = msg
+          this.inPageAlertListeners.forEach((fn) => fn(alert))
+          break
+        }
         case 'pong':
           break
       }

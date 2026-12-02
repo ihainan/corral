@@ -180,6 +180,7 @@ func New(d Deps) *Server {
 		s.notifier.SetBadges(s.agentsWaiting) // (the app icon's number: agents waiting)
 		s.notifier.SetSummaryFilter(s.allowSummaryItem)
 		s.notifier.SetSkipFocusedSubscription(s.events.IsSubscriptionFocused, s.events.BroadcastAlertDismiss)
+		s.notifier.SetInPageAlert(s.events.BroadcastInPageAlert)
 	}
 	s.fwd.wg.Add(1)
 	go s.fwd.reap()

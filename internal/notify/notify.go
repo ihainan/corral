@@ -13,12 +13,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	webpush "github.com/SherClockHolmes/webpush-go"
 
@@ -194,8 +196,9 @@ type Notifier struct {
 	sending       map[*sending]struct{}
 	badgeOf       func(userID int64) int                        // (SetBadges; nil: no badge said)
 	summaryFilter func(userID int64, item SummaryItem) bool     // (SetSummaryFilter; nil: keep all)
-	skipSub       func(userID int64, endpointHash string) bool  // (SetSkipFocusedSubscription; nil: never skip)
+	skipSub       func(userID int64, endpointHash string) bool // (SetSkipFocusedSubscription; nil: never skip)
 	onSkipReplace func(userID int64, endpointHash, tag string, seq int64)
+	onInPageAlert func(userID int64, note Note) // (SetInPageAlert; nil: disabled)
 	loginValid    func(ctx context.Context, loginHash string) (bool, error)
 }
 
@@ -237,6 +240,9 @@ type Options struct {
 }
 
 func New(ctx context.Context, st *store.Store, log *slog.Logger, opt Options) (*Notifier, error) {
+	if log == nil {
+		log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
 	prefixes, err := parseWebhookPrefixes(opt.WebhookPrefixes)
 	if err != nil {
 		return nil, err
@@ -612,6 +618,15 @@ func (n *Notifier) SetSkipFocusedSubscription(
 	n.mu.Unlock()
 }
 
+// SetInPageAlert registers a callback invoked on delivery (after minGap,
+// rate-limit, and summary coalescing) so focused browser tabs receive
+// real-time in-page alerts even when Web Push is skipped or unsubscribed.
+func (n *Notifier) SetInPageAlert(fn func(userID int64, note Note)) {
+	n.mu.Lock()
+	n.onInPageAlert = fn
+	n.mu.Unlock()
+}
+
 // stampBadge says on a note how many agents wait for its person, where
 // that is counted (0 included: the number on the icon goes).
 func (n *Notifier) stampBadge(userID int64, note *Note) {
@@ -638,18 +653,21 @@ func (n *Notifier) SendWithOutcome(ctx context.Context, userID int64, note Note)
 	key := fmt.Sprintf("%d|%s", userID, note.Tag)
 	curDone := isDoneOrQuietKind(note.Kind)
 
-	// Before accounting (recent/sent), check whether a completion/quiet alert
-	// would be skipped for ALL of the user's push subscriptions because every
-	// subscribed device is currently focused. If so, drop without consuming
-	// rate-limit quota or recording recent (partial skips still account
-	// normally because at least one device will receive the push).
+	// Before accounting (recent/sent), when no real-time in-page channel is
+	// wired, check whether a completion/quiet alert would be skipped for ALL
+	// of the user's push subscriptions because every subscribed device is
+	// currently focused. If so, drop without consuming rate-limit quota or
+	// recording recent. When an in-page channel IS wired, focused tabs still
+	// receive the alert over WebSocket, so minGap/rate-limit/seq accounting
+	// must run normally and per-device push skipping happens in deliver().
 	var skippedSubHashes []string
 	allSubsSkipped := false
 	if curDone {
 		n.mu.Lock()
 		skipSub := n.skipSub
+		hasInPage := n.onInPageAlert != nil
 		n.mu.Unlock()
-		if skipSub != nil {
+		if skipSub != nil && !hasInPage {
 			if subs, err := n.store.PushSubscriptions(ctx, userID); err == nil && len(subs) > 0 {
 				all := true
 				hashes := make([]string, 0, len(subs))
@@ -712,12 +730,13 @@ func (n *Notifier) SendWithOutcome(ctx context.Context, userID int64, note Note)
 		}
 		if allSubsSkipped {
 			onSkipReplace := n.onSkipReplace
+			isDismissReplace := note.Kind != "done" && note.Kind != "failed"
 			var seq int64
-			if note.Tag != "" && onSkipReplace != nil {
+			if isDismissReplace && note.Tag != "" && onSkipReplace != nil {
 				seq = n.nextSeqLocked(now)
 			}
 			n.mu.Unlock()
-			if note.Tag != "" && onSkipReplace != nil {
+			if isDismissReplace && note.Tag != "" && onSkipReplace != nil {
 				for _, h := range skippedSubHashes {
 					onSkipReplace(userID, h, note.Tag, seq)
 				}
@@ -1141,16 +1160,24 @@ func (n *Notifier) stale(userID int64, gen uint64) bool {
 }
 
 func (n *Notifier) deliver(ctx context.Context, userID int64, gen uint64, note Note) {
+	if n.stale(userID, gen) {
+		return
+	}
+	n.mu.Lock()
+	skipSub := n.skipSub
+	onSkipReplace := n.onSkipReplace
+	onInPage := n.onInPageAlert
+	n.mu.Unlock()
+	if onInPage != nil {
+		onInPage(userID, note)
+	}
 	payload := marshalPushPayload(note)
 	subs, err := n.store.PushSubscriptions(ctx, userID)
 	if err != nil {
 		n.log.Error("push: list subscriptions", "err", err)
 	}
-	n.mu.Lock()
-	skipSub := n.skipSub
-	onSkipReplace := n.onSkipReplace
-	n.mu.Unlock()
 	checkSkip := skipSub != nil && isDoneOrQuietKind(note.Kind)
+	isDismissReplace := note.Replace && note.Kind != "failed" && note.Kind != "done"
 
 	// The devices at once: a note takes as long as its slowest device, not
 	// their sum. (The webhook goes in its own line, see Send.)
@@ -1159,7 +1186,7 @@ func (n *Notifier) deliver(ctx context.Context, userID int64, gen uint64, note N
 		if checkSkip {
 			subHash := EndpointHash(s.Endpoint)
 			if subHash != "" && skipSub(userID, subHash) {
-				if note.Replace && note.Tag != "" && onSkipReplace != nil {
+				if isDismissReplace && note.Tag != "" && onSkipReplace != nil {
 					onSkipReplace(userID, subHash, note.Tag, note.Seq)
 				}
 				continue
@@ -1209,17 +1236,49 @@ func (n *Notifier) pushOne(ctx context.Context, userID int64, gen uint64, s *sto
 		}
 		return true
 	}
-	res.Body.Close()
+	defer res.Body.Close()
 	switch {
 	case res.StatusCode == http.StatusGone || res.StatusCode == http.StatusNotFound:
 		_ = n.store.DeletePushSubscriptionHard(ctx, s.ID, s.Version)
 	case res.StatusCode >= 200 && res.StatusCode < 300:
 		_ = n.store.MarkPushResult(ctx, s.ID, s.Version, true)
 	default:
-		n.log.Warn("push: rejected", "user", userID, "status", res.StatusCode)
+		body := readRejectSnippet(res.Body)
+		n.log.Warn("push: rejected",
+			"user", userID,
+			"status", res.StatusCode,
+			"kind", note.Kind,
+			"payload_bytes", len(payload),
+			"topic", topic(note.Tag),
+			"body", body,
+		)
 		_ = n.store.MarkPushResult(ctx, s.ID, s.Version, false)
 	}
 	return true
+}
+
+const maxRejectBodyLogBytes = 300
+
+// readRejectSnippet reads up to maxRejectBodyLogBytes from a rejected push
+// service response body and strips line breaks so the WARN log stays one line.
+func readRejectSnippet(r io.Reader) string {
+	if r == nil {
+		return ""
+	}
+	raw, _ := io.ReadAll(io.LimitReader(r, maxRejectBodyLogBytes))
+	if len(raw) == 0 {
+		return ""
+	}
+	if len(raw) == maxRejectBodyLogBytes && !utf8.Valid(raw) {
+		for i := 1; i <= 3 && i <= len(raw); i++ {
+			if utf8.Valid(raw[:len(raw)-i]) {
+				raw = raw[:len(raw)-i]
+				break
+			}
+		}
+	}
+	s := strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ").Replace(string(raw))
+	return strings.TrimSpace(s)
 }
 
 // push sends one encrypted message to one browser.

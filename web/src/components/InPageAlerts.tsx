@@ -1,20 +1,19 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
-import { Bell, X } from 'lucide-react'
+import { Bell, CheckCircle2, X } from 'lucide-react'
 import { getLang, t } from '../i18n'
 import { openAlertDestination } from '../notifyopen'
 import { onNavigate } from '../router'
-import { onPushAlertDismiss } from '../terminal/pushEvents'
+import { onPushAlertDismiss, onPushInPageAlert } from '../terminal/pushEvents'
 import { observeMainContentAnchor, type MainContentAnchor } from './inPageAlertAnchor'
 import {
-  classifyInPageAlert,
   createDismissedAlertMemory,
   dismissAlertQueueByTag,
   dismissAlertQueueItem,
+  evaluateInPageAlert,
   formatPillLabel,
   formatPillTooltip,
   INPAGE_AUTO_DISMISS_MS,
   isAlertCoveredByTargets,
-  normalizeAlertTargets,
   pushAlertQueue,
   shouldPauseAutoDismiss,
   type InPageAlertItem,
@@ -61,9 +60,24 @@ export function isSameAlertTarget(currentHref: string, targetUrl: string): boole
   }
 }
 
+function forwardDismissToSw(tag: string, seq: number) {
+  if (!tag || typeof seq !== 'number' || !Number.isFinite(seq) || !('serviceWorker' in navigator)) return
+  const msg = { t: 'alert_dismiss', tag, seq }
+  if (navigator.serviceWorker.controller) {
+    navigator.serviceWorker.controller.postMessage(msg)
+  } else {
+    void navigator.serviceWorker
+      .getRegistration()
+      .then((reg) => reg?.active?.postMessage(msg))
+      .catch(() => {})
+  }
+}
+
 // Top-right main-content single-line alert pill for focused tablet/desktop
-// Corral windows. Only "needs you" and "stopped with an error" alerts appear;
-// completed/quiet alerts are silently acknowledged to sw.js without rendering.
+// Corral windows. "needs you", "stopped with an error", and "done" alerts
+// appear from either /api/events/ws (`inpage_alert`) or Service Worker handoff
+// (deduplicated by (tag, seq)); handled/session-ended/quiet alerts dismiss
+// matching tags and ACK sw.js silently without rendering.
 // New alerts replace the visible pill while up to 5 previous unseen alerts
 // fold behind a "+N" toggle dropdown.
 export function InPageAlerts({ userId }: { userId?: number }) {
@@ -77,6 +91,7 @@ export function InPageAlerts({ userId }: { userId?: number }) {
   const seqRef = useRef(0)
   const leaveTimerRef = useRef<number | null>(null)
   const dismissedRef = useRef(createDismissedAlertMemory())
+  const seenRef = useRef(createDismissedAlertMemory({ max: 200 }))
   const paused = shouldPauseAutoDismiss({ hovered, focused, menuOpen })
 
   const clearLeaving = useCallback(() => {
@@ -113,46 +128,36 @@ export function InPageAlerts({ userId }: { userId?: number }) {
   }, [])
 
   const pushAlert = useCallback((raw: InPageAlertPayload): boolean => {
-    const title = (raw.title || '').trim()
-    if (!title) return false
-
-    const disposition = classifyInPageAlert(raw)
-    if (disposition === 'passthrough') return false
-    // Completed / handled / session-ended / quiet alerts: never show an in-page
-    // pill, and ACK sw.js immediately so it does not fall back to an OS banner.
-    if (disposition === 'suppress') return true
-
-    // Phone widths do not show in-page pills; let sw.js deliver OS notifications.
-    if (typeof window !== 'undefined' && window.innerWidth < PHONE_MAX_W) return false
-
-    const tag = typeof raw.tag === 'string' ? raw.tag : ''
-    // If the page already received a newer (or equal) alert_dismiss for this
-    // tag (e.g. WS alert_dismiss beat an in-flight SW handoff), suppress the
-    // stale pill and still return ACK true so sw.js does not fall back to OS.
-    if (dismissedRef.current.isSuperseded(tag, raw.seq)) {
-      return true
+    const isPhone = typeof window !== 'undefined' && window.innerWidth < PHONE_MAX_W
+    const decision = evaluateInPageAlert(raw, {
+      lang: getLang(),
+      isPhone,
+      isCovered: (url, targets) =>
+        isAlertCoveredByTargets(url, targets, (u) => isSameAlertTarget(location.href, u) || isAlertTargetSuppressed(u)),
+      dismissed: dismissedRef.current,
+      seen: seenRef.current,
+    })
+    if (decision.forwardSwDismiss) {
+      forwardDismissToSw(decision.forwardSwDismiss.tag, decision.forwardSwDismiss.seq)
     }
-
-    const url = typeof raw.url === 'string' && raw.url ? raw.url : '/'
-    const targets = normalizeAlertTargets(raw.targets)
-    // Already viewing this exact agent/terminal — or viewing its parent
-    // conversation where the waiting-subagent banner already covers this alert
-    // (or covers ALL targets of a rate-limit summary alert).
-    if (isAlertCoveredByTargets(url, targets, (u) => isSameAlertTarget(location.href, u) || isAlertTargetSuppressed(u))) {
-      return true
+    if (decision.action === 'dismiss' && decision.dismissTag) {
+      dismissByTag(decision.dismissTag)
+      return decision.ack
     }
-
-    const body = typeof raw.body === 'string' ? raw.body : ''
+    if (decision.action !== 'show' || !decision.item) {
+      return decision.ack
+    }
     const id = ++seqRef.current
     clearLeaving()
-    setItems((xs) => pushAlertQueue(xs, { id, kind: disposition, title, body, url, targets, tag }))
-    return true
-  }, [clearLeaving])
+    setItems((xs) => pushAlertQueue(xs, { id, ...decision.item! }))
+    return decision.ack
+  }, [clearLeaving, dismissByTag])
 
   // Clear alerts when the signed-in account changes or signs out.
   useEffect(() => {
     clearLeaving()
     dismissedRef.current.clear()
+    seenRef.current.clear()
     setItems([])
     setMenuOpen(false)
     setHovered(false)
@@ -272,17 +277,12 @@ export function InPageAlerts({ userId }: { userId?: number }) {
       dismissByTag(tag)
       // Forward handled (tag, seq) to the Service Worker so a delayed older
       // push for the same tag (seq < handled seq) cannot recreate the pill.
-      if (typeof seq === 'number' && Number.isFinite(seq) && 'serviceWorker' in navigator) {
-        const msg = { t: 'alert_dismiss', tag, seq }
-        if (navigator.serviceWorker.controller) {
-          navigator.serviceWorker.controller.postMessage(msg)
-        } else {
-          void navigator.serviceWorker
-            .getRegistration()
-            .then((reg) => reg?.active?.postMessage(msg))
-            .catch(() => {})
-        }
+      if (typeof seq === 'number' && Number.isFinite(seq)) {
+        forwardDismissToSw(tag, seq)
       }
+    })
+    const offPushAlert = onPushInPageAlert((alert) => {
+      pushAlert(alert)
     })
     const sw = 'serviceWorker' in navigator ? navigator.serviceWorker : null
     sw?.addEventListener('message', onSwMessage)
@@ -295,6 +295,7 @@ export function InPageAlerts({ userId }: { userId?: number }) {
       offNav()
       offSuppress()
       offPushDismiss()
+      offPushAlert()
     }
   }, [userId, pushAlert, dismissByTag])
 
@@ -332,7 +333,11 @@ export function InPageAlerts({ userId }: { userId?: number }) {
       <div className="inpage-pill-row">
         <div
           key={head.id}
-          className={'inpage-pill' + (head.kind === 'failed' ? ' is-failed' : '') + (isLeaving ? ' is-leaving' : '')}
+          className={
+            'inpage-pill' +
+            (head.kind === 'failed' ? ' is-failed' : head.kind === 'done' ? ' is-done' : '') +
+            (isLeaving ? ' is-leaving' : '')
+          }
           role="status"
         >
           <button
@@ -348,7 +353,7 @@ export function InPageAlerts({ userId }: { userId?: number }) {
             }}
           >
             <span className="inpage-pill-ic" aria-hidden="true">
-              <Bell size={14} strokeWidth={1.9} />
+              {head.kind === 'done' ? <CheckCircle2 size={14} strokeWidth={1.9} /> : <Bell size={14} strokeWidth={1.9} />}
             </span>
             <span className="inpage-pill-label">{headLabel}</span>
           </button>
@@ -389,7 +394,10 @@ export function InPageAlerts({ userId }: { userId?: number }) {
             const label = formatPillLabel(item.title, item.kind, lang)
             const tip = formatPillTooltip(item.title, item.body)
             return (
-              <div key={item.id} className={'inpage-pill-item' + (item.kind === 'failed' ? ' is-failed' : '')}>
+              <div
+                key={item.id}
+                className={'inpage-pill-item' + (item.kind === 'failed' ? ' is-failed' : item.kind === 'done' ? ' is-done' : '')}
+              >
                 <button
                   type="button"
                   role="menuitem"
@@ -402,7 +410,7 @@ export function InPageAlerts({ userId }: { userId?: number }) {
                   }}
                 >
                   <span className="inpage-pill-ic" aria-hidden="true">
-                    <Bell size={13} strokeWidth={1.9} />
+                    {item.kind === 'done' ? <CheckCircle2 size={13} strokeWidth={1.9} /> : <Bell size={13} strokeWidth={1.9} />}
                   </span>
                   <span className="inpage-pill-label">{label}</span>
                 </button>

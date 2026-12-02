@@ -1,6 +1,7 @@
 package notify
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
@@ -1315,4 +1316,298 @@ func TestAllSkippedDoneDoesNotConsumeQuotaOrBlockFailed(t *testing.T) {
 	}); out != SendDropped {
 		t.Fatalf("partially-skipped done past rateMax outcome = %v, want SendDropped", out)
 	}
+}
+
+func TestPushRejectedLogIncludesBodySnippetAndNoSecrets(t *testing.T) {
+	ctx := context.Background()
+	longErr := "VapidPkHashMismatch:\nsecond-line\r\n" + strings.Repeat("Z", 400)
+	doneCh := make(chan struct{}, 1)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, longErr)
+		select {
+		case doneCh <- struct{}{}:
+		default:
+		}
+	}))
+	defer srv.Close()
+
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	var logMu sync.Mutex
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&lockedWriter{mu: &logMu, w: &logBuf}, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	n, err := New(ctx, st, logger, Options{
+		ExtraPushHosts: []string{"127.0.0.1"},
+		LoginValid:     func(context.Context, string) (bool, error) { return true, nil },
+		Transport:      srv.Client().Transport,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(n.Stop)
+
+	u, err := st.CreateUser(ctx, "reject-user", "", "x", store.RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateLoginSession(ctx, "lh-rej", u.ID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	ep := srv.URL + "/push/secret-token-xyz"
+	sub := testSubscription(t, ep)
+	sub.UserID, sub.LoginHash = u.ID, "lh-rej"
+	if _, err := st.SavePushSubscription(ctx, sub, 10); err != nil {
+		t.Fatal(err)
+	}
+
+	secretTitle := "Approval needed: TOPSECRET_PAYLOAD_999"
+	secretBody := "SECRET_BODY_888"
+	if !n.Send(ctx, u.ID, Note{
+		Title: secretTitle,
+		Body:  secretBody,
+		URL:   "/agents?s=s1&pane=w1:p1",
+		Tag:   "herdr-12345678-w1-p1",
+		Kind:  "needs",
+	}) {
+		t.Fatal("Send returned false")
+	}
+
+	select {
+	case <-doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for rejected push")
+	}
+
+	// Wait briefly for pushOne to finish logging after the HTTP handler returned.
+	deadline := time.Now().Add(3 * time.Second)
+	var line string
+	for time.Now().Before(deadline) {
+		logMu.Lock()
+		out := logBuf.String()
+		logMu.Unlock()
+		if strings.Contains(out, "push: rejected") {
+			line = out
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if line == "" {
+		t.Fatal("expected WARN log for push: rejected")
+	}
+	// Single log entry (at most one trailing newline from slog TextHandler).
+	if strings.Count(strings.TrimRight(line, "\n"), "\n") != 0 {
+		t.Fatalf("rejected log must be single-line, got:\n%s", line)
+	}
+	for _, want := range []string{
+		"level=WARN",
+		`msg="push: rejected"`,
+		fmt.Sprintf("user=%d", u.ID),
+		"status=400",
+		"kind=needs",
+		"payload_bytes=",
+		"topic=herdr-12345678-w1-p1",
+		"VapidPkHashMismatch: second-line",
+	} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("rejected log missing %q:\n%s", want, line)
+		}
+	}
+	// Response body snippet is capped at 300 bytes (400 'Z's cannot all appear).
+	if strings.Contains(line, strings.Repeat("Z", 301)) {
+		t.Fatalf("rejected log body exceeded 300 bytes:\n%s", line)
+	}
+	// Must never leak endpoint, subscription keys, VAPID private key, or payload text.
+	for _, forbidden := range []string{ep, "secret-token-xyz", sub.P256dh, sub.Auth, n.vapidPrivate, secretTitle, secretBody} {
+		if forbidden != "" && strings.Contains(line, forbidden) {
+			t.Fatalf("rejected log leaked sensitive value %q:\n%s", forbidden, line)
+		}
+	}
+}
+
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+func TestInPageAlertRateLimitMinGapAndSummary(t *testing.T) {
+	ctx := context.Background()
+	var hitMu sync.Mutex
+	hits := map[string]int{}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitMu.Lock()
+		hits[r.URL.Path]++
+		hitMu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer srv.Close()
+
+	countOf := func(path string) int {
+		hitMu.Lock()
+		defer hitMu.Unlock()
+		return hits[path]
+	}
+
+	n, st := newTestNotifier(t, Options{
+		ExtraPushHosts: []string{"127.0.0.1"},
+		LoginValid:     func(context.Context, string) (bool, error) { return true, nil },
+		Transport:      srv.Client().Transport,
+		RateMax:        3,
+		RateWindow:     120 * time.Millisecond,
+	})
+
+	u, err := st.CreateUser(ctx, "inpage-rl", "", "x", store.RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateLoginSession(ctx, "lh-ip", u.ID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	ep := srv.URL + "/push/focused"
+	hash := EndpointHash(ep)
+	sub := testSubscription(t, ep)
+	sub.UserID, sub.LoginHash = u.ID, "lh-ip"
+	if _, err := st.SavePushSubscription(ctx, sub, 10); err != nil {
+		t.Fatal(err)
+	}
+
+	var inPageMu sync.Mutex
+	var inPage []Note
+	var skippedReplaces []string
+	n.SetSkipFocusedSubscription(
+		func(userID int64, endpointHash string) bool {
+			return userID == u.ID && endpointHash == hash
+		},
+		func(userID int64, endpointHash, tag string, seq int64) {
+			inPageMu.Lock()
+			skippedReplaces = append(skippedReplaces, tag)
+			inPageMu.Unlock()
+		},
+	)
+	n.SetInPageAlert(func(userID int64, note Note) {
+		if userID != u.ID {
+			return
+		}
+		inPageMu.Lock()
+		inPage = append(inPage, note)
+		inPageMu.Unlock()
+	})
+
+	waitInPage := func(want int) []Note {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			inPageMu.Lock()
+			nGot := len(inPage)
+			snap := append([]Note(nil), inPage...)
+			inPageMu.Unlock()
+			if nGot >= want {
+				return snap
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		inPageMu.Lock()
+		defer inPageMu.Unlock()
+		t.Fatalf("inPage count = %d, want >= %d", len(inPage), want)
+		return nil
+	}
+
+	// 1. First done alert delivers via inPage while skipping Web Push on focused device.
+	if out := n.SendWithOutcome(ctx, u.ID, Note{
+		Title: "Done: A", URL: "/agents?s=s1&pane=p1", Tag: "pane-1", Kind: "done",
+	}); out != SendSent {
+		t.Fatalf("done #1 outcome = %v, want SendSent", out)
+	}
+	// Duplicate same-tag done within minGap is collapsed (not delivered twice).
+	if out := n.SendWithOutcome(ctx, u.ID, Note{
+		Title: "Done: A again", URL: "/agents?s=s1&pane=p1", Tag: "pane-1", Kind: "done",
+	}); out != SendDropped {
+		t.Fatalf("duplicate same-tag done outcome = %v, want SendDropped", out)
+	}
+	// Same-tag failed immediately after done bypasses minGap and hits both inPage + push.
+	if out := n.SendWithOutcome(ctx, u.ID, Note{
+		Title: "Stopped with an error: A", URL: "/agents?s=s1&pane=p1", Tag: "pane-1", Kind: "failed", SummaryKind: SummaryFailed,
+	}); out != SendSent {
+		t.Fatalf("same-tag failed after done outcome = %v, want SendSent", out)
+	}
+	// Third alert fills rateMax=3.
+	if out := n.SendWithOutcome(ctx, u.ID, Note{
+		Title: "Done: B", URL: "/agents?s=s1&pane=p2", Tag: "pane-2", Kind: "done",
+	}); out != SendSent {
+		t.Fatalf("done #2 outcome = %v, want SendSent", out)
+	}
+	// Fourth done alert exceeds rateMax=3 -> dropped (no spam on inPage either).
+	if out := n.SendWithOutcome(ctx, u.ID, Note{
+		Title: "Done: C over limit", URL: "/agents?s=s1&pane=p3", Tag: "pane-3", Kind: "done",
+	}); out != SendDropped {
+		t.Fatalf("over-limit done outcome = %v, want SendDropped", out)
+	}
+	// Rate-limited needs alert is held and flushed at window end to inPage with targets.
+	if out := n.SendWithOutcome(ctx, u.ID, Note{
+		Title: "Approval needed: D", Task: "D", URL: "/agents?s=s1&pane=p4", Tag: "pane-4", Kind: "needs", SummaryKind: SummaryNeeds,
+	}); out != SendHeld {
+		t.Fatalf("over-limit needs outcome = %v, want SendHeld", out)
+	}
+
+	got := waitInPage(4)
+	if got[0].Kind != "done" || got[1].Kind != "failed" || got[2].Kind != "done" || got[3].Tag != "summary" {
+		t.Fatalf("unexpected inPage sequence: %+v", got)
+	}
+	if len(got[3].Targets) != 1 || got[3].Targets[0] != "/agents?s=s1&pane=p4" {
+		t.Fatalf("summary targets = %v, want [/agents?s=s1&pane=p4]", got[3].Targets)
+	}
+	for i := 1; i < len(got); i++ {
+		if got[i].Seq <= got[i-1].Seq {
+			t.Fatalf("seqs not strictly increasing: %d <= %d", got[i].Seq, got[i-1].Seq)
+		}
+	}
+	// Only failed + summary pushed to focused device (the 2 done alerts skipped push).
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && countOf("/push/focused") < 2 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if gotPush := countOf("/push/focused"); gotPush != 2 {
+		t.Fatalf("focused push count = %d, want 2 (only failed + summary)", gotPush)
+	}
+
+	// Replace:true with Kind:"done" delivers inPage without invoking onSkipReplace;
+	// Replace:true with Kind:"handled" invokes onSkipReplace.
+	if out := n.SendWithOutcome(ctx, u.ID, Note{
+		Title: "Done: Replaced", URL: "/agents?s=s1&pane=p5", Tag: "pane-5", Kind: "done", Replace: true,
+	}); out != SendSent {
+		t.Fatalf("replace done outcome = %v, want SendSent", out)
+	}
+	if out := n.SendWithOutcome(ctx, u.ID, Note{
+		Title: "Handled: Replaced", URL: "/agents?s=s1&pane=p6", Tag: "pane-6", Kind: "handled", Replace: true, Quiet: true,
+	}); out != SendSent {
+		t.Fatalf("replace handled outcome = %v, want SendSent", out)
+	}
+	waitInPage(6)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		inPageMu.Lock()
+		nSkip := len(skippedReplaces)
+		inPageMu.Unlock()
+		if nSkip >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	inPageMu.Lock()
+	if len(skippedReplaces) != 1 || skippedReplaces[0] != "pane-6" {
+		inPageMu.Unlock()
+		t.Fatalf("skippedReplaces = %v, want [pane-6] (must not fire for replace done)", skippedReplaces)
+	}
+	inPageMu.Unlock()
 }

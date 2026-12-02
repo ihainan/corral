@@ -6,16 +6,19 @@ export type InPageAlertRawKind = 'needs' | 'failed' | 'done' | 'handled' | 'sess
 
 export interface InPageAlertPayload {
   title: string
+  title_zh?: string
   body?: string
+  body_zh?: string
   url?: string
   targets?: string[]
   tag?: string
   seq?: number
   quiet?: boolean
   kind?: InPageAlertRawKind
+  replace?: boolean
 }
 
-export type InPageDisplayKind = 'needs' | 'failed'
+export type InPageDisplayKind = 'needs' | 'failed' | 'done'
 export type InPageAlertDisposition = InPageDisplayKind | 'suppress' | 'passthrough'
 
 export interface InPageAlertItem {
@@ -96,8 +99,10 @@ export function createDismissedAlertMemory(opts?: { max?: number; ttlMs?: number
   }
 }
 
-const DONE_OR_SILENT_TITLE_RE =
-  /^(?:Done|Sub-agent done|Handled|Sub-agent handled|Session ended|已完成|子智能体已完成|已处理|子智能体已处理|会话已结束)(?:[:：\s]|$)/i
+const DONE_TITLE_RE = /^(?:Done|Sub-agent done|已完成|子智能体已完成)(?:[:：\s]|$)/i
+
+const SILENT_DISMISS_TITLE_RE =
+  /^(?:Handled|Sub-agent handled|Session ended|已处理|子智能体已处理|会话已结束)(?:[:：\s]|$)/i
 
 const FAILED_TITLE_RE =
   /^(?:Stopped with an error|Sub-agent stopped with an error|\d+\s+agents?\s+stopped with an error|出错停止|子智能体出错停止|\d+\s*个智能体出错停止)(?:[:：\s]|$)/i
@@ -106,10 +111,29 @@ const TEST_TITLE_RE = /^Corral\s*(?:测试通知|test notification)$/i
 
 const SUMMARY_TITLE_RE = /^\d+\s*(?:个|agents?\b|tasks?\b)/i
 
+export function isDismissAlertKind(kind: string | undefined): boolean {
+  const k = (kind || '').trim().toLowerCase()
+  return k === 'handled' || k === 'session_ended'
+}
+
+// resolveAlertText picks the localized title and body for an alert payload.
+// Service Worker handoffs already carry pre-localized title/body (without
+// title_zh/body_zh), while /api/events/ws inpage_alert messages carry both
+// English and Chinese fields.
+export function resolveAlertText(
+  raw: InPageAlertPayload,
+  lang: 'zh-CN' | 'en',
+): { title: string; body: string } {
+  const zh = lang === 'zh-CN'
+  const title = ((zh && raw.title_zh) || raw.title || '').trim()
+  const body = (zh && raw.body_zh) || raw.body || ''
+  return { title, body }
+}
+
 // classifyInPageAlert decides how a focused Corral window handles an incoming
-// push handoff:
-//   - 'needs' / 'failed': display as the top-right pill and ack sw.js (true).
-//   - 'suppress': do NOT display (done / handled / session_ended / quiet) AND
+// alert (from either /api/events/ws inpage_alert or Service Worker handoff):
+//   - 'needs' / 'failed' / 'done': display as the top-right pill and ack sw.js (true).
+//   - 'suppress': do NOT display (handled / session_ended / other quiet alerts) AND
 //     still ack sw.js (true) so sw.js does not fall back to an OS banner after 1s.
 //   - 'passthrough': return false to sw.js (e.g. Settings "Send test notification")
 //     so the user still gets the OS test notification on desktop.
@@ -117,13 +141,15 @@ export function classifyInPageAlert(raw: InPageAlertPayload): InPageAlertDisposi
   const kind = (raw.kind || '').trim().toLowerCase()
   if (kind === 'needs') return 'needs'
   if (kind === 'failed') return 'failed'
-  if (kind === 'done' || kind === 'handled' || kind === 'session_ended') return 'suppress'
+  if (kind === 'done') return 'done'
+  if (kind === 'handled' || kind === 'session_ended') return 'suppress'
   if (kind === 'test') return 'passthrough'
 
   // Backward-compatible fallback for pushes without an explicit kind field.
+  const title = (raw.title || raw.title_zh || '').trim()
+  if (!title || SILENT_DISMISS_TITLE_RE.test(title)) return 'suppress'
+  if (DONE_TITLE_RE.test(title)) return 'done'
   if (raw.quiet) return 'suppress'
-  const title = (raw.title || '').trim()
-  if (!title || DONE_OR_SILENT_TITLE_RE.test(title)) return 'suppress'
   if (TEST_TITLE_RE.test(title)) return 'passthrough'
   if (FAILED_TITLE_RE.test(title)) return 'failed'
   return 'needs'
@@ -152,18 +178,18 @@ export function extractTaskName(title: string): string {
 }
 
 // formatPillLabel renders the compact single-line capsule label:
-//   zh-CN: "需要你：{task}" / "出错停止：{task}"
-//   en:    "Needs you: {task}" / "Stopped with an error: {task}"
+//   zh-CN: "需要你：{task}" / "出错停止：{task}" / "已完成：{task}"
+//   en:    "Needs you: {task}" / "Stopped with an error: {task}" / "Done: {task}"
 // Multi-agent summary titles (e.g. "3 个智能体需要你：A、B、C") are kept intact.
 export function formatPillLabel(title: string, kind: InPageDisplayKind, lang: 'zh-CN' | 'en'): string {
   const trimmed = title.trim()
   if (SUMMARY_TITLE_RE.test(trimmed)) return trimmed
   const task = extractTaskName(trimmed)
   if (lang === 'zh-CN') {
-    const prefix = kind === 'failed' ? '出错停止' : '需要你'
+    const prefix = kind === 'failed' ? '出错停止' : kind === 'done' ? '已完成' : '需要你'
     return task ? `${prefix}：${task}` : prefix
   }
-  const prefix = kind === 'failed' ? 'Stopped with an error' : 'Needs you'
+  const prefix = kind === 'failed' ? 'Stopped with an error' : kind === 'done' ? 'Done' : 'Needs you'
   return task ? `${prefix}: ${task}` : prefix
 }
 
@@ -233,4 +259,87 @@ export interface AutoDismissPauseState {
 // while keyboard focus stays inside the capsule keeps the timer paused.
 export function shouldPauseAutoDismiss(state: AutoDismissPauseState): boolean {
   return state.hovered || state.focused || state.menuOpen
+}
+
+export interface InPageAlertDecision {
+  ack: boolean
+  action: 'show' | 'dismiss' | 'ignore'
+  item?: Omit<InPageAlertItem, 'id'>
+  dismissTag?: string
+  dismissSeq?: number
+  forwardSwDismiss?: { tag: string; seq: number }
+}
+
+// evaluateInPageAlert is the unified decision function for alerts arriving
+// from either /api/events/ws (`inpage_alert`) or Service Worker (`inpage-alert`).
+// It enforces classification, alert_dismiss superseding, (tag, seq) dedup
+// between WS and SW, and same-target / parent-banner coverage.
+export function evaluateInPageAlert(
+  raw: InPageAlertPayload,
+  opts: {
+    lang: 'zh-CN' | 'en'
+    isPhone: boolean
+    isCovered: (url: string, targets?: readonly string[]) => boolean
+    dismissed: DismissedAlertMemory
+    seen: DismissedAlertMemory
+    now?: number
+  },
+): InPageAlertDecision {
+  const now = opts.now ?? Date.now()
+  const { title, body } = resolveAlertText(raw, opts.lang)
+  const tag = typeof raw.tag === 'string' ? raw.tag : ''
+  const seq = typeof raw.seq === 'number' && Number.isFinite(raw.seq) ? raw.seq : undefined
+
+  const disposition = classifyInPageAlert({ ...raw, title })
+  if (disposition === 'passthrough') {
+    return { ack: false, action: 'ignore' }
+  }
+  if (disposition === 'suppress') {
+    if (tag && (raw.replace || isDismissAlertKind(raw.kind))) {
+      if (seq !== undefined) {
+        opts.dismissed.record(tag, seq, now)
+      }
+      return {
+        ack: true,
+        action: 'dismiss',
+        dismissTag: tag,
+        dismissSeq: seq,
+        forwardSwDismiss: seq !== undefined ? { tag, seq } : undefined,
+      }
+    }
+    return { ack: true, action: 'ignore' }
+  }
+
+  if (!title) return { ack: false, action: 'ignore' }
+  if (opts.isPhone) return { ack: false, action: 'ignore' }
+
+  if (opts.dismissed.isSuperseded(tag, seq, now)) {
+    return { ack: true, action: 'ignore' }
+  }
+  if (opts.seen.isSuperseded(tag, seq, now)) {
+    return { ack: true, action: 'ignore' }
+  }
+
+  const url = typeof raw.url === 'string' && raw.url ? raw.url : '/'
+  const targets = normalizeAlertTargets(raw.targets)
+  if (opts.isCovered(url, targets)) {
+    if (tag && seq !== undefined) {
+      opts.seen.record(tag, seq, now)
+    }
+    return {
+      ack: true,
+      action: 'ignore',
+      forwardSwDismiss: disposition === 'done' && raw.replace && tag && seq !== undefined ? { tag, seq } : undefined,
+    }
+  }
+
+  if (tag && seq !== undefined) {
+    opts.seen.record(tag, seq, now)
+  }
+  return {
+    ack: true,
+    action: 'show',
+    item: { kind: disposition, title, body, url, targets, tag },
+    forwardSwDismiss: disposition === 'done' && raw.replace && tag && seq !== undefined ? { tag, seq } : undefined,
+  }
 }

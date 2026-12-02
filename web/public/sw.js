@@ -321,13 +321,13 @@ async function showAlert(pushed) {
     list = []
   }
 
-  // A replacement alert ("Handled" / "Session ended" / "Done") — or a late
-  // older push superseded by a cached replacement or WS alert_dismiss —
-  // dismisses any matching in-page alert and never recreates a pill. An
-  // upgraded "failed" alert (replace: true, kind: 'failed') is not a silent
-  // dismissal and still hands off to the focused page so the pill updates
-  // in-place to "Stopped with an error".
-  const isDismissReplace = !!n.replace && n.kind !== 'failed'
+  // A replacement alert ("Handled" / "Session ended") — or a late older push
+  // superseded by a cached replacement or WS alert_dismiss — dismisses any
+  // matching in-page alert and never recreates a pill. Upgraded "failed" and
+  // "done" alerts (replace: true, kind: 'failed' | 'done') still hand off to
+  // the focused page so the pill updates in-place (deduplicated with WS by
+  // (tag, seq)).
+  const isDismissReplace = !!n.replace && n.kind !== 'failed' && n.kind !== 'done'
   if (isDismissReplace && tag) {
     for (const c of list) {
       try {
@@ -405,7 +405,7 @@ async function showAlert(pushed) {
     const seq = typeof n.seq === 'number' ? n.seq : undefined
     let handedOff = false
     for (const focused of focusedClients) {
-      if (await handoffToPage(focused, { title, body, url, targets, tag, seq, quiet: !!n.quiet, kind: n.kind || '' })) {
+      if (await handoffToPage(focused, { title, body, url, targets, tag, seq, quiet: !!n.quiet, kind: n.kind || '', replace: !!n.replace })) {
         handedOff = true
         break
       }
