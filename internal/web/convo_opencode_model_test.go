@@ -1,11 +1,14 @@
 package web
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ihainan/corral/internal/sshx"
 )
 
 func TestOpenCodeModelsParsingAndRanking(t *testing.T) {
@@ -105,10 +108,91 @@ func TestOpenCodeDefaultModelCommand(t *testing.T) {
 	}
 }
 
+func TestParseOCModelPickerRealFixtures(t *testing.T) {
+	openRaw, err := os.ReadFile(filepath.Join("testdata", "opencode", "models-open.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkOpen := parseOCModelPicker(string(openRaw))
+	if !pkOpen.Open || pkOpen.Query != "" || len(pkOpen.Rows) < 10 {
+		t.Fatalf("models-open parse failed: open=%v query=%q rows=%d", pkOpen.Open, pkOpen.Query, len(pkOpen.Rows))
+	}
+	if !pkOpen.Rows[0].Current || !strings.Contains(pkOpen.Rows[0].Name, "DeepSeek V4.1 Flash 1017") {
+		t.Fatalf("expected row 0 to be current DeepSeek V4.1 Flash 1017, got %+v", pkOpen.Rows[0])
+	}
+
+	kimiRaw, err := os.ReadFile(filepath.Join("testdata", "opencode", "models-kimi.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkKimi := parseOCModelPicker(string(kimiRaw))
+	if !pkKimi.Open || pkKimi.Query != "kimi" || len(pkKimi.Rows) != 4 {
+		t.Fatalf("models-kimi parse failed: %+v", pkKimi)
+	}
+	if pkKimi.Rows[0].Name != "Kimi K3" || pkKimi.Rows[0].Provider != "Default / OpenCode" ||
+		pkKimi.Rows[1].Name != "Kimi K3" || pkKimi.Rows[1].Provider != "OpenCode Go" {
+		t.Fatalf("models-kimi rows[0..1] = %+v", pkKimi.Rows[:2])
+	}
+	// Even though the input box is visible below the short modal in models-kimi.txt,
+	// ocScreenModelEffort must NOT treat it as an idle prompt.
+	if mode, mod, eff := ocScreenModelEffort(string(kimiRaw)); mode != "" || mod != "" || eff != "" {
+		t.Fatalf("ocScreenModelEffort must ignore screen while modal is open, got (%q,%q,%q)", mode, mod, eff)
+	}
+
+	// Query builder must use ONLY model name (never appending provider name).
+	targetGo := ocModelTarget{ProviderID: "opencode-go", ProviderName: "OpenCode Go", ModelID: "kimi-k3", Name: "Kimi K3"}
+	if q := ocBuildPickerQuery(targetGo); q != "Kimi K3" {
+		t.Fatalf("ocBuildPickerQuery = %q, want %q", q, "Kimi K3")
+	}
+	if idx := findOCModelRow(pkKimi, targetGo); idx != 1 {
+		t.Fatalf("findOCModelRow(opencode-go/kimi-k3) = %d, want 1", idx)
+	}
+	targetDefault := ocModelTarget{ProviderID: "opencode", ProviderName: "OpenCode", ModelID: "kimi-k3", Name: "Kimi K3"}
+	if idx := findOCModelRow(pkKimi, targetDefault); idx != 0 {
+		t.Fatalf("findOCModelRow(opencode/kimi-k3) = %d, want 0", idx)
+	}
+}
+
+func TestOpenCodeScreenMatchesTargetStrictProvider(t *testing.T) {
+	mkIdle := func(modelLine string) string {
+		return strings.Join([]string{
+			"  OpenCode v2.2.6",
+			"",
+			"  ┃                                                                   ",
+			"  ┃  Ask anything…                                                    ",
+			"  ┃                                                                   ",
+			"  ┃  " + modelLine,
+			"  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀ ",
+			"  ~/proj                                        tab agents · ctrl+p   ",
+		}, "\n")
+	}
+	goTarget := ocModelTarget{ProviderID: "opencode-go", ProviderName: "OpenCode Go", ModelID: "kimi-k3", Name: "Kimi K3"}
+	defTarget := ocModelTarget{ProviderID: "opencode", ProviderName: "OpenCode", ModelID: "kimi-k3", Name: "Kimi K3"}
+
+	// Same display name under OpenCode (default) must NOT match opencode-go.
+	if matched, _ := ocScreenMatchesTarget(mkIdle("Build · Kimi K3 OpenCode · high"), goTarget); matched {
+		t.Fatalf("Kimi K3 OpenCode falsely matched opencode-go/kimi-k3")
+	}
+	// Same display name under OpenCode Go must NOT match opencode.
+	if matched, _ := ocScreenMatchesTarget(mkIdle("Build · Kimi K3 OpenCode Go · high"), defTarget); matched {
+		t.Fatalf("Kimi K3 OpenCode Go falsely matched opencode/kimi-k3")
+	}
+	// Exact provider matches succeed.
+	if matched, eff := ocScreenMatchesTarget(mkIdle("Build · Kimi K3 OpenCode Go · high"), goTarget); !matched || eff != "high" {
+		t.Fatalf("Kimi K3 OpenCode Go did not match opencode-go/kimi-k3: matched=%v eff=%q", matched, eff)
+	}
+}
+
 func TestOpenCodeFreshModelPickerFlow(t *testing.T) {
 	origTries, origGap := ocSettleTries, ocSettleGap
 	ocSettleTries, ocSettleGap = 2, 0
 	t.Cleanup(func() { ocSettleTries, ocSettleGap = origTries, origGap })
+
+	kimiFixtureBytes, err := os.ReadFile(filepath.Join("testdata", "opencode", "models-kimi.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kimiLines := strings.Split(strings.TrimRight(string(kimiFixtureBytes), "\n"), "\n")
 
 	mkIdle := func(modelLine string) string {
 		return strings.Join([]string{
@@ -123,71 +207,186 @@ func TestOpenCodeFreshModelPickerFlow(t *testing.T) {
 		}, "\n")
 	}
 
-	// Simulate OpenCode's /models modal flow: idle -> /models -> Search -> Enter -> updated status bar.
-	state := "idle"
-	curModel := "Build · DeepSeek V4.1 Flash 1017 OpenCode Go · high"
-	query := ""
-	var actions []string
-	io := ocModelIO{
-		look: func() (string, error) {
+	// Render the real models-kimi.txt layout with ANSI background highlight on row sel (0..3).
+	mkKimiModalANSI := func(q string, sel int, noResults bool) string {
+		lines := append([]string(nil), kimiLines...)
+		lines[0] = "\x1b[48;5;235m" + lines[0] + "\x1b[0m"
+		lines[1] = "\x1b[48;5;235m" + strings.Repeat(" ", 41) + q + "\x1b[0m"
+		if noResults {
+			return strings.Join([]string{
+				lines[0],
+				lines[1],
+				"\x1b[48;5;235m" + strings.Repeat(" ", 41) + "No results found\x1b[0m",
+				lines[6],
+				lines[7],
+			}, "\n") + "\n"
+		}
+		for i := 0; i < 4; i++ {
+			bg := "\x1b[48;5;235m"
+			if i == sel {
+				bg = "\x1b[48;5;33m" // highlighted cursor row
+			}
+			lines[2+i] = bg + lines[2+i] + "\x1b[0m"
+		}
+		return strings.Join(lines, "\n") + "\n"
+	}
+
+	// 1. Real-fixture flow: select opencode-go/kimi-k3 (row 1, second "Kimi K3" row)
+	//    verifying ONLY model name is typed, every press uses non-empty digest gate,
+	//    cursor steps down from row 0 (Default / OpenCode) to row 1 (OpenCode Go),
+	//    Enter confirms, and status bar updates.
+	t.Run("select_same_name_target_provider_with_gated_steps", func(t *testing.T) {
+		state := "idle"
+		curModel := "Build · DeepSeek V4.1 Flash 1017 OpenCode Go · high"
+		query := ""
+		sel := 0
+		var actions []string
+		render := func() string {
 			if state == "modal" {
-				if strings.Contains(strings.ToLower(query), "missing") {
-					return "  Select model\n  Search: " + query + "\n  No results found\n  esc close\n", nil
+				return mkKimiModalANSI(query, sel, false)
+			}
+			return mkIdle(curModel)
+		}
+		io := ocModelIO{
+			look: func() (string, string, error) {
+				s := render()
+				return s, lookDigest([]byte(s)), nil
+			},
+			command: func(text, boxDigest string) error {
+				if boxDigest == "" {
+					t.Fatalf("command %q missing boxDigest gate", text)
 				}
-				return "  Select model\n  Search: " + query + "\n  › Claude Opus 5.5   Devin\n  esc close\n", nil
-			}
-			return mkIdle(curModel), nil
-		},
-		command: func(text, digest string) error {
-			actions = append(actions, "cmd:"+text)
-			if text == "/models" && digest != "" {
-				state = "modal"
-			}
-			return nil
-		},
-		typeRaw: func(text string) error {
-			actions = append(actions, "type:"+text)
-			query = text
-			return nil
-		},
-		key: func(k, digest string) error {
-			actions = append(actions, "key:"+k)
-			if state == "modal" && k == "enter" {
-				state = "idle"
-				curModel = "Build · Claude Opus 5.5 Devin · medium"
-			} else if state == "modal" && k == "esc" {
-				state = "idle"
-			} else if state == "idle" && k == "ctrl+t" && digest != "" {
-				if strings.HasSuffix(curModel, "· medium") {
-					curModel = strings.TrimSuffix(curModel, "· medium") + "· high"
-				} else {
-					curModel = strings.TrimSuffix(curModel, "· high") + "· low"
+				actions = append(actions, "cmd:"+text)
+				if text == "/models" {
+					state = "modal"
+					query = "Search"
+					sel = 0
 				}
-			}
-			return nil
-		},
-	}
+				return nil
+			},
+			typeRaw: func(text, screenDigest string) error {
+				if screenDigest == "" || screenDigest != lookDigest([]byte(render())) {
+					return &sshx.ExitError{Status: 10}
+				}
+				actions = append(actions, "type:"+text)
+				query = text
+				sel = 0
+				return nil
+			},
+			key: func(k, digest string) error {
+				if digest == "" {
+					t.Fatalf("key %q sent with empty gate", k)
+				}
+				if k != "ctrl+t" && digest != lookDigest([]byte(render())) {
+					return &sshx.ExitError{Status: 10}
+				}
+				actions = append(actions, "key:"+k)
+				switch {
+				case state == "modal" && k == "down":
+					sel++
+				case state == "modal" && k == "up":
+					sel--
+				case state == "modal" && k == "enter":
+					state = "idle"
+					if sel == 1 {
+						curModel = "Build · Kimi K3 OpenCode Go · medium"
+					} else {
+						curModel = "Build · Kimi K3 OpenCode · medium"
+					}
+				case state == "modal" && k == "esc":
+					state = "idle"
+				case state == "idle" && k == "ctrl+t":
+					curModel = strings.Replace(curModel, "· medium", "· high", 1)
+				}
+				return nil
+			},
+		}
 
-	target := ocModelTarget{ProviderID: "devin", ModelID: "claude-opus-5-5", Name: "Claude Opus 5.5", Query: "Claude Opus 5.5"}
-	eff, err := ocModelPickerFlow(io, io, target, "high")
-	if err != nil {
-		t.Fatalf("ocModelPickerFlow failed: %v (actions=%v)", err, actions)
-	}
-	if eff != "high" {
-		t.Fatalf("ocModelPickerFlow effort = %q, want high", eff)
-	}
-	if state != "idle" {
-		t.Fatalf("modal should be closed, state=%q", state)
-	}
+		target := ocModelTarget{ProviderID: "opencode-go", ProviderName: "OpenCode Go", ModelID: "kimi-k3", Name: "Kimi K3"}
+		eff, err := ocModelPickerFlow(io, io, target, "high")
+		if err != nil {
+			t.Fatalf("ocModelPickerFlow failed: %v (actions=%v)", err, actions)
+		}
+		if eff != "high" || state != "idle" {
+			t.Fatalf("eff=%q state=%q actions=%v", eff, state, actions)
+		}
+		want := "cmd:/models,type:Kimi K3,key:down,key:enter,key:ctrl+t"
+		if strings.Join(actions, ",") != want {
+			t.Fatalf("actions = %s, want %s", strings.Join(actions, ","), want)
+		}
+	})
 
-	// Missing model aborts with errNoModel and closes modal via Esc.
-	query = ""
-	actions = nil
-	badTarget := ocModelTarget{ProviderID: "devin", ModelID: "missing-model", Name: "Missing Model", Query: "Missing Model"}
-	if _, err := ocModelPickerFlow(io, io, badTarget, ""); err != errNoModel {
-		t.Fatalf("missing model err = %v, want errNoModel (actions=%v)", err, actions)
-	}
-	if state != "idle" {
-		t.Fatalf("missing model left modal open: state=%q", state)
-	}
+	// 2. Race guard (P1 #1): if user closes modal & types draft right before Enter,
+	//    screen digest gate refuses with exit 10 and Enter is never delivered to draft.
+	t.Run("modal_closed_before_enter_refused_by_gate", func(t *testing.T) {
+		state := "idle"
+		query := ""
+		enterAttempted := false
+		io := ocModelIO{
+			look: func() (string, string, error) {
+				if state == "modal" {
+					s := mkKimiModalANSI(query, 1, false)
+					return s, lookDigest([]byte(s)), nil
+				}
+				s := mkIdle("Build · DeepSeek V4.1 Flash 1017 OpenCode Go · high")
+				return s, lookDigest([]byte(s)), nil
+			},
+			command: func(text, boxDigest string) error {
+				state, query = "modal", "Search"
+				return nil
+			},
+			typeRaw: func(text, screenDigest string) error {
+				query = text
+				return nil
+			},
+			key: func(k, digest string) error {
+				if k == "enter" {
+					enterAttempted = true
+					// User closed modal in terminal before Enter arrived -> host gate returns exit 10.
+					state = "idle"
+					return &sshx.ExitError{Status: 10}
+				}
+				return nil
+			},
+		}
+		target := ocModelTarget{ProviderID: "opencode-go", ProviderName: "OpenCode Go", ModelID: "kimi-k3", Name: "Kimi K3"}
+		_, err := ocModelPickerFlow(io, io, target, "")
+		if !enterAttempted || !screenRefused(err) {
+			t.Fatalf("expected screenRefused after race, enterAttempted=%v err=%v", enterAttempted, err)
+		}
+	})
+
+	// 3. Search box echo with No results found does NOT match, AND if Esc fails to
+	//    close the modal, returns errOCPickerStuck (never falsely claims modal exited).
+	t.Run("stuck_modal_reports_picker_still_open", func(t *testing.T) {
+		state := "idle"
+		query := ""
+		io := ocModelIO{
+			look: func() (string, string, error) {
+				if state == "modal" {
+					s := mkKimiModalANSI(query, 0, strings.Contains(strings.ToLower(query), "missing"))
+					return s, lookDigest([]byte(s)), nil
+				}
+				s := mkIdle("Build · DeepSeek V4.1 Flash 1017 OpenCode Go · high")
+				return s, lookDigest([]byte(s)), nil
+			},
+			command: func(text, boxDigest string) error {
+				state, query = "modal", "Search"
+				return nil
+			},
+			typeRaw: func(text, screenDigest string) error {
+				query = text
+				return nil
+			},
+			key: func(k, digest string) error {
+				// Simulate Esc having no effect so modal stays stuck open.
+				return nil
+			},
+		}
+		badTarget := ocModelTarget{ProviderID: "opencode-go", ProviderName: "OpenCode Go", ModelID: "missing-model", Name: "Missing Model"}
+		_, err := ocModelPickerFlow(io, io, badTarget, "")
+		if !errors.Is(err, errOCPickerStuck) {
+			t.Fatalf("stuck modal err = %v, want errOCPickerStuck", err)
+		}
+	})
 }

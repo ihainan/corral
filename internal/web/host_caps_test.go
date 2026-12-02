@@ -244,6 +244,36 @@ func TestHostCapsScriptAgentPaths(t *testing.T) {
 			t.Fatalf("expected %d agents reported, got %+v", len(hostCapAgents), got.Agents)
 		}
 	})
+
+	t.Run("detects agents added only in login shell profile and shares PATH with launchers", func(t *testing.T) {
+		home := t.TempDir()
+		customBin := filepath.Join(home, "custom-toolchain", "bin")
+		mkBin(t, filepath.Join(customBin, "claude"), 0o755)
+		// Put customBin only in ~/.profile (sourced by login sh -lc).
+		if err := os.WriteFile(filepath.Join(home, ".profile"), []byte("export PATH=\""+customBin+":$PATH\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		const nonce = "0123456789ab"
+		cmd := exec.Command(shPath, "-c", hostCapsScript, "corral", nonce)
+		cmd.Env = []string{"HOME=" + home, "SHELL=" + shPath, "PATH=/usr/bin:/bin"}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("hostCapsScript failed: %v\n%s", err, out)
+		}
+		got := parseHostCapabilities(string(out), nonce, 1700000003)
+		if got.Agents["claude"] != store.CapInstalled {
+			t.Fatalf("expected claude from login shell ~/.profile to be installed, got %+v\nraw:\n%s", got.Agents, out)
+		}
+		// Verify launchers also include agentExtraPathSh (nvm/fnm + common paths) so detected binaries launch cleanly.
+		startCmd := agentStartCmd("/tmp/herdr.sock", "w1:p1", "claude-1", "claude", agentStart{model: "opus"})
+		if !strings.Contains(startCmd, ".nvm/versions/node") || !strings.Contains(startCmd, ".fnm/node-versions") {
+			t.Fatalf("agentStartCmd missing nvm/fnm PATH alignment: %s", startCmd)
+		}
+		tmuxCmd := agentTmuxCmd("s1", "/tmp", "claude", "", agentStart{model: "opus"})
+		if !strings.Contains(tmuxCmd, ".nvm/versions/node") || !strings.Contains(tmuxCmd, ".fnm/node-versions") {
+			t.Fatalf("agentTmuxCmd missing nvm/fnm PATH alignment: %s", tmuxCmd)
+		}
+	})
 }
 
 func TestNormalizeArch(t *testing.T) {

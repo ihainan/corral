@@ -352,7 +352,8 @@ func ParseDevinModelPicker(screen string) DevinModelPicker {
 
 func isDevinPickerFooter(line string) (ok, hasSessionKey bool) {
 	l := strings.ToLower(strings.TrimSpace(line))
-	if !strings.Contains(l, "↑↓ select") || !strings.Contains(l, "↵ confirm") || !strings.Contains(l, "esc cancel") {
+	hasEsc := strings.Contains(l, "esc cancel") || strings.Contains(l, "esc clear search")
+	if !strings.Contains(l, "↑↓ select") || !strings.Contains(l, "↵ confirm") || !hasEsc {
 		return false, false
 	}
 	hasSessionKey = strings.Contains(l, "alt+↵ this session only") || strings.Contains(l, "this session only")

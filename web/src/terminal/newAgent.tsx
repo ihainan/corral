@@ -189,15 +189,17 @@ export function NewAgentDialog({
   const [customModel, setCustomModel] = useState<string>('')
   const [cachedModels, setCachedModels] = useState<CachedModelChoice[]>([])
   const customModelInput = useRef<HTMLInputElement>(null)
+  const sessId = sess?.id ?? ''
+  const sessHostId = sess?.host_id ?? 0
   useEffect(() => {
     setModelChoice('')
     setCustomModel('')
-    if (tab !== 'new' || !sess || noneInstalled || !agentSupportsStartupModel(kind)) {
+    if (tab !== 'new' || !sessId || noneInstalled || !agentSupportsStartupModel(kind)) {
       setCachedModels([])
       return
     }
     let alive = true
-    void api<{ models?: CachedModelChoice[] }>('GET', `/api/sessions/${sess.id}/agent-models?kind=${encodeURIComponent(kind)}`)
+    void api<{ models?: CachedModelChoice[] }>('GET', `/api/sessions/${sessId}/agent-models?kind=${encodeURIComponent(kind)}`)
       .then((r) => {
         if (!alive) return
         setCachedModels(Array.isArray(r.models) ? r.models : [])
@@ -208,7 +210,7 @@ export function NewAgentDialog({
     return () => {
       alive = false
     }
-  }, [tab, sess, kind, noneInstalled])
+  }, [tab, sessId, sessHostId, kind, noneInstalled])
   const [placement, setPlacement] = useState<Placement>(lastPlacement)
   // In a git worktree of its own: Herdr sessions support native worktree.create
   // for all 4 agent kinds (with optional custom branch), while tmux supports

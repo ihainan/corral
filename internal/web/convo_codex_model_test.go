@@ -644,3 +644,42 @@ func TestCodexModelFlowEmptyEffortAndSlugMatch(t *testing.T) {
 		t.Fatalf("codexModelFlow slug + xhigh = %+v, want [{Label:GPT-6.1 Terra Desc:xhigh}]", got2)
 	}
 }
+
+func TestCodexModelFlowPreservesEffortAndFallback(t *testing.T) {
+	origTries, origGap := codexSettleTries, codexSettleGap
+	codexSettleTries, codexSettleGap = 2, time.Millisecond
+	t.Cleanup(func() { codexSettleTries, codexSettleGap = origTries, origGap })
+
+	origModels := fakeModels
+	fakeModels = []string{"GPT-6.2-Sol", "GPT-6.1-Sol (current)"}
+	t.Cleanup(func() { fakeModels = origModels })
+
+	// 1. Model-only switch (effort == "") with preferEffort="high" preserves High
+	//    even when Codex step 2 starts its cursor on Medium/Low.
+	f := &fakeCodexPicker{t: t}
+	io1 := codexIO{f.look, f.press}
+	got, err := codexModelFlowWithPrefer(io1, io1, "GPT-6.2-Sol", "", "high")
+	if err != nil {
+		t.Fatalf("preserve high effort failed: %v", err)
+	}
+	if len(got) != 1 || got[0].Label != "GPT-6.2-Sol" || got[0].Desc != "high" {
+		t.Fatalf("got = %+v, want GPT-6.2-Sol / high", got)
+	}
+
+	// 2. When target model does NOT support preferEffort ("max"), falls back to
+	//    the target model's (default) option ("medium") and reports it explicitly.
+	f2 := &fakeCodexPicker{t: t}
+	io2 := codexIO{f2.look, f2.press}
+	got2, err := codexModelFlowWithPrefer(io2, io2, "GPT-6.2-Sol", "", "max")
+	if err != nil {
+		t.Fatalf("fallback default effort failed: %v", err)
+	}
+	if len(got2) != 1 || got2[0].Label != "GPT-6.2-Sol" || got2[0].Desc != "medium" {
+		t.Fatalf("got2 = %+v, want GPT-6.2-Sol / medium", got2)
+	}
+
+	// 3. codexFooterEffort extracts effort directly from Codex's idle status footer.
+	if eff := codexFooterEffort("› Ask Codex\n\n  gpt-6.1-sol high · 98% left · ~/proj\n"); eff != "high" {
+		t.Fatalf("codexFooterEffort = %q, want high", eff)
+	}
+}

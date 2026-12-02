@@ -583,3 +583,51 @@ func TestOpenCodeScreenModelEffort(t *testing.T) {
 		t.Fatalf("draft should return empty, got (%q, %q, %q)", m, mod, e)
 	}
 }
+
+func TestFreshKnownSwitchedAndModeResetOnBindChange(t *testing.T) {
+	st := &convoState{}
+	ocBind := &convoBind{Agent: "opencode", PID: 101, Start: 500, Session: ""}
+	st.setFreshMeta(ocBind, st.freshMetaAt, &convo.Meta{
+		Model:       "opencode-go/deepseek-v4.1-flash-1017",
+		ModelSource: "screen",
+		Effort:      "high",
+		Mode:        "plan",
+	})
+	if st.hasSwitchedFreshModel(ocBind) {
+		t.Fatalf("initial screen read should not mark switched")
+	}
+
+	// Simulate an explicit fresh-session switch (e.g., started with --model A, switched to B).
+	st.rememberFreshModelFor(ocBind, "opencode-go/kimi-k3", "medium")
+	if !st.hasSwitchedFreshModel(ocBind) {
+		t.Fatalf("expected hasSwitchedFreshModel=true after rememberFreshModelFor")
+	}
+	fb := st.fallbackFreshKnown(ocBind)
+	if fb == nil || fb.Model != "opencode-go/kimi-k3" || fb.Effort != "medium" || fb.Mode != "plan" {
+		t.Fatalf("fallbackFreshKnown after switch = %+v, want kimi-k3/medium/plan", fb)
+	}
+
+	// Switching the pane bind to a different agent (OpenCode Plan -> Claude Code)
+	// must clear freshKnownMode, freshKnownModel, freshKnownEffort, and freshKnownSwitched
+	// so OpenCode's Plan mode never leaks onto Claude Code.
+	ccBind := &convoBind{Agent: "claude", PID: 202, Start: 600, Session: ""}
+	st.setFreshMeta(ccBind, st.freshMetaAt, &convo.Meta{
+		Model:       "Sonnet 5.5",
+		ModelSource: "screen",
+		Effort:      "high",
+	})
+	if st.hasSwitchedFreshModel(ccBind) {
+		t.Fatalf("new bind must not inherit freshKnownSwitched")
+	}
+	fbCC := st.fallbackFreshKnown(ccBind)
+	if fbCC == nil || fbCC.Model != "Sonnet 5.5" || fbCC.Mode != "" {
+		t.Fatalf("new bind inherited stale mode or wrong model: %+v", fbCC)
+	}
+
+	// Even when the new bind produces nil meta, stale mode from the previous bind must be wiped.
+	codexBind := &convoBind{Agent: "codex", PID: 303, Start: 700, Session: ""}
+	st.setFreshMeta(codexBind, st.freshMetaAt, nil)
+	if fbEmpty := st.fallbackFreshKnown(codexBind); fbEmpty != nil {
+		t.Fatalf("expected nil fallback for new bind with nil meta, got %+v", fbEmpty)
+	}
+}

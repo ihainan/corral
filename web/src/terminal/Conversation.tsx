@@ -3831,24 +3831,31 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
   // agent must not already choose the two together (a Codex's picker
   // does: its efforts hang under each model instead).
   const merged = !!model?.can && !!effort?.can && !model?.efforts
-  const pickerCurrent = model?.fresh ? model.list?.find((x) => x.current)?.label : undefined
-  const shownModel = model?.now || meta.model || pickerCurrent
+  const explicitModel = model?.now || meta.model
+  const pickerCurrent = !explicitModel && model?.fresh ? model.list?.find((x) => x.current)?.label : undefined
+  const shownModel = explicitModel || pickerCurrent
   const shownModelSource = model?.now || pickerCurrent ? undefined : meta.model_source
   const shownEffort = effort?.now !== undefined ? effort.now : meta.effort
   // (The one it is on, as the rows tick it; and how hard it thinks now.)
   // When no confirmed model is known yet (unknown or speculative config default
   // before the first message), never mark a picker row as current so picking
-  // any model enables Apply.
+  // any model enables Apply. When explicitModel is known (from a switch or
+  // live conversation meta), match against it rather than a possibly stale
+  // o.current cached up to 60s earlier.
+  const matchesModelRow = (o: ModelOpt, target: string) =>
+    o.label === rowByLog(model!.list!, target) ||
+    modelName(target).toLowerCase() === o.label.toLowerCase() ||
+    (!!o.slug && target.toLowerCase() === o.slug.toLowerCase())
   const nowOf = (o: ModelOpt) =>
     !canMarkModelAsCurrent(shownModel, shownModelSource)
       ? false
       : model!.byLog
         ? o.label === rowByLog(model!.list!, shownModel!)
-        : model!.fresh && model!.list!.some((x) => x.current)
-          ? !!o.current
-          : modelName(shownModel!).toLowerCase() === o.label.toLowerCase() ||
-            (!!o.slug && shownModel!.toLowerCase() === o.slug.toLowerCase()) ||
-            o.label === rowByLog(model!.list!, shownModel!)
+        : explicitModel
+          ? matchesModelRow(o, explicitModel)
+          : model!.fresh && model!.list!.some((x) => x.current)
+            ? !!o.current
+            : matchesModelRow(o, shownModel!)
   const nowRow = model?.list ? model.list.find(nowOf) : undefined
   const nowEffort = merged ? shownEffort : meta.effort?.toLowerCase()
   const toModel = stage.model ?? nowRow?.label

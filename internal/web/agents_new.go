@@ -517,7 +517,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 // the kind's own flag for it (worktreeFlag).
 func agentStartCmd(socket, pane, name, kind string, how agentStart) string {
 	q := sshx.QuoteShell
-	cmd := `PATH="` + agentSearchPathPrefix + `:$PATH" HERDR_SOCKET_PATH=` + q(socket) +
+	cmd := agentExtraPathSh + "\n" + `export PATH; HERDR_SOCKET_PATH=` + q(socket) +
 		` herdr agent start ` + q(name) + ` --kind ` + q(kind) + ` --pane ` + q(pane) + ` --timeout ` + strconv.FormatInt(newAgentWait.Milliseconds(), 10)
 	args := agentArgs(kind, how)
 	if len(args) > 0 {
@@ -588,10 +588,9 @@ func agentTmuxCmd(name, dir, kind, home string, how agentStart) string {
 	for _, a := range agentArgs(kind, how) {
 		run += " " + q(a)
 	}
-	inner := `exec "${SHELL:-/bin/sh}" -lc ` + q(run)
+	inner := `for nd in "$HOME"/.nvm/versions/node/*/bin "$HOME"/.fnm/node-versions/*/installation/bin; do [ -d "$nd" ] && PATH="$PATH:$nd"; done; PATH="$PATH:` + agentSearchPathPrefix + `" exec "${SHELL:-/bin/sh}" -lc ` + q(run)
 	t := q("=" + name + ":") // (that session exactly, its window: options and panes are a window's)
-	return `PATH="` + agentSearchPathPrefix + `:$PATH"
-made=$(tmux new-session -d -P -F '#{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -t ` + t + ` remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
+	return agentExtraPathSh + "\nexport PATH\n" + `made=$(tmux new-session -d -P -F '#{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -t ` + t + ` remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
 sh=$(basename "${SHELL:-/bin/sh}")
 dead() {
   [ "$(tmux list-panes -t ` + t + ` -F '#{pane_dead}' 2>/dev/null | head -n 1)" != 0 ] || return 1

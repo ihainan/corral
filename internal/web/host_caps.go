@@ -32,16 +32,30 @@ var hostCapAgents = []string{"claude", "codex", "opencode", "agy", "devin", "pi"
 // capability probing and agent launch commands so detection and launch agree.
 const agentSearchPathPrefix = "$HOME/.local/bin:$HOME/bin:$HOME/.opencode/bin:$HOME/.bun/bin:$HOME/.npm-global/bin:$HOME/.volta/bin:$HOME/.asdf/shims:$HOME/.local/share/pnpm:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin"
 
+// agentExtraPathSh augments PATH with the account's login-shell PATH (so bins
+// configured only in .bash_profile / .zprofile / .profile / config.fish are
+// visible) plus agentSearchPathPrefix and nvm/fnm Node bin directories.
+// Contains no single quotes or backslashes for cross-shell safety.
+const agentExtraPathSh = `shbase=$(basename "${SHELL:-/bin/sh}" 2>/dev/null)
+lpath=
+case "$shbase" in
+  bash|zsh|sh|dash|ksh|ash|fish)
+    lpath=$("${SHELL:-/bin/sh}" -lc "env" </dev/null 2>/dev/null | sed -n "s/^PATH=//p" | tail -n 1)
+    ;;
+esac
+[ -n "$lpath" ] && PATH="$lpath:$PATH"
+PATH="` + agentSearchPathPrefix + `:$PATH"
+for nd in "$HOME"/.nvm/versions/node/*/bin "$HOME"/.fnm/node-versions/*/installation/bin; do
+  [ -d "$nd" ] && PATH="$nd:$PATH"
+done`
+
 // hostCapsScript inspects remote OS, architecture, tmux, herdr, and installed
 // agent CLIs in a single POSIX sh command with a per-run hex nonce ($1) prefix
 // so login banners or profile output cannot confuse parsing. Contains no single
 // quotes or backslashes so it runs identically under sh, bash, zsh, dash, and
 // fish.
 const hostCapsScript = `N=$1
-PATH="` + agentSearchPathPrefix + `:$PATH"
-for nd in "$HOME"/.nvm/versions/node/*/bin "$HOME"/.fnm/node-versions/*/installation/bin; do
-  [ -d "$nd" ] && PATH="$nd:$PATH"
-done
+` + agentExtraPathSh + `
 say() { echo; echo "$N $1=$2"; }
 os=$(uname -s 2>/dev/null)
 [ -n "$os" ] && say os "$os"

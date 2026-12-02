@@ -550,8 +550,12 @@ func claudeFooterEffort(lines []string, boxBotIdx int) string {
 
 // ocScreenModelEffort extracts the primary agent mode ("build"/"plan"),
 // display model string, and optional reasoning variant from OpenCode 2's
-// bottom input box ONLY when the input is idle and draft-free (ocIdleInput).
+// bottom input box ONLY when the input is idle and draft-free (ocIdleInput)
+// and no /models dialog is open above it.
 func ocScreenModelEffort(screen string) (mode, model, effort string) {
+	if ocModelPickerOpen(screen) {
+		return "", "", ""
+	}
 	plain := sgr.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(screen), "")
 	if ocIdleInput(plain) != nil {
 		return "", "", ""
@@ -1091,23 +1095,24 @@ func (st *convoState) setFreshMeta(b *convoBind, began time.Time, out *convo.Met
 	st.freshMeta = out
 	st.freshMetaPID.Store(b.PID)
 	st.freshMetaStart.Store(b.Start)
-	if out != nil && out.Model != "" {
-		st.freshKnownMu.Lock()
+	st.freshKnownMu.Lock()
+	if st.freshKnownFor != key {
 		st.freshKnownFor = key
+		st.freshKnownModel = ""
+		st.freshKnownEffort = ""
+		st.freshKnownMode = ""
+		st.freshKnownSwitched = false
+	}
+	if out != nil && out.Model != "" {
 		st.freshKnownModel = out.Model
 		st.freshKnownEffort = out.Effort
 		if out.Mode != "" {
 			st.freshKnownMode = out.Mode
 		}
-		st.freshKnownMu.Unlock()
 	} else if out != nil && out.Mode != "" {
-		st.freshKnownMu.Lock()
-		if st.freshKnownFor == "" || st.freshKnownFor == key {
-			st.freshKnownFor = key
-			st.freshKnownMode = out.Mode
-		}
-		st.freshKnownMu.Unlock()
+		st.freshKnownMode = out.Mode
 	}
+	st.freshKnownMu.Unlock()
 }
 
 func (st *convoState) fallbackFreshKnown(b *convoBind) *convo.Meta {
@@ -1128,6 +1133,16 @@ func (st *convoState) fallbackFreshKnown(b *convoBind) *convo.Meta {
 	}
 }
 
+func (st *convoState) hasSwitchedFreshModel(b *convoBind) bool {
+	if st == nil || b == nil {
+		return false
+	}
+	key := freshMetaKey(b)
+	st.freshKnownMu.Lock()
+	defer st.freshKnownMu.Unlock()
+	return st.freshKnownFor == key && st.freshKnownSwitched && st.freshKnownModel != ""
+}
+
 func (st *convoState) rememberFreshModelFor(b *convoBind, model, effort string) {
 	if st == nil || b == nil || (model == "" && effort == "") {
 		return
@@ -1139,9 +1154,11 @@ func (st *convoState) rememberFreshModelFor(b *convoBind, model, effort string) 
 		st.freshKnownModel = ""
 		st.freshKnownEffort = ""
 		st.freshKnownMode = ""
+		st.freshKnownSwitched = false
 	}
 	if model != "" {
 		st.freshKnownModel = model
+		st.freshKnownSwitched = true
 	}
 	if effort != "" {
 		st.freshKnownEffort = effort
@@ -1250,6 +1267,19 @@ func (s *Server) readFreshAgentScreen(ctx context.Context, sess *term.Session, b
 			scr, rerr := c.ReadPaneANSI(ctx, b.Pane, "visible", 0)
 			c.Close()
 			return scr, rerr == nil
+		case "opencode":
+			scr, rerr := c.ReadPaneANSI(ctx, b.Pane, "visible", 0)
+			c.Close()
+			if rerr == nil {
+				return scr, true
+			}
+			c2, derr := herdr.DialWait(ctx, sess.Client(), socket, 2*time.Second)
+			if derr != nil {
+				return "", false
+			}
+			scr, rerr = c2.ReadPane(ctx, b.Pane, 0)
+			c2.Close()
+			return scr, rerr == nil
 		case "devin":
 			scr, rerr := c.ReadPaneANSI(ctx, b.Pane, "recent", 60)
 			c.Close()
@@ -1276,7 +1306,7 @@ func (s *Server) readFreshAgentScreen(ctx context.Context, sess *term.Session, b
 			return "", false
 		}
 		return string(res.Out), true
-	case "codex", "devin":
+	case "codex", "devin", "opencode":
 		res, err := sshx.Exec(ctx, sess.Client(), convoColorScreenCommand(sess.CurrentPersistence(), b.Pane, ""), 256<<10, sshx.ExecOptions{})
 		if err != nil {
 			return "", false

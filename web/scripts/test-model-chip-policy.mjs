@@ -161,4 +161,15 @@ assert.match(convoTsx, /ev\.session \|\| ev\.saved \? 'convo\.model\.setSession'
 assert.match(convoTsx, /else if \(list\.length === 0 && !convo\.older\)/)
 assert.match(convoTsx, /className="convo-model-err-banner"/)
 
+// 9. Regression guards:
+// - Live explicitModel (meta.model / model.now) takes priority over stale 60s-cached picker `o.current`.
+const agentsChatTsx = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx', import.meta.url)), 'utf8')
+assert.match(convoTsx, /const explicitModel = model\?\.now \|\| meta\.model/)
+assert.match(convoTsx, /const pickerCurrent = !explicitModel && model\?\.fresh \? model\.list\?\.find\(\(x\) => x\.current\)\?\.label : undefined/)
+assert.match(convoTsx, /:\s*explicitModel\s*\n\s*\?\s*matchesModelRow\(o, explicitModel\)/)
+// - Codex model-only switches pass prefer_effort to preserve current reasoning effort and display returned effort.
+assert.match(agentsChatTsx, /const preferEffort = codex && !effort \?/)
+assert.match(agentsChatTsx, /\.\.\.\(preferEffort \? \{ prefer_effort: preferEffort \} : \{\}\)/)
+assert.match(agentsChatTsx, /const effVal = r\.effort \|\| effort \|\| ''/)
+
 console.log('model chip policy tests: ok')

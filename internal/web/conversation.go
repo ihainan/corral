@@ -2231,6 +2231,7 @@ type convoState struct {
 	freshKnownModel       string
 	freshKnownEffort      string
 	freshKnownMode        string
+	freshKnownSwitched    bool
 }
 
 // newParser: a parser for the log read, a subagent's own as such (its
@@ -4198,41 +4199,44 @@ func (s *Server) convoFreshDefaultMeta(ctx context.Context, sess *term.Session, 
 	fctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	var out *convo.Meta
-	if b.Agent == "opencode" {
-		out = s.resolveFreshScreenMeta(fctx, sess, b)
-		if out == nil || out.Model == "" {
-			if pm := s.readFreshProcModel(fctx, sess, b); pm != nil {
-				if out == nil {
-					out = pm
-				} else {
-					out.Model, out.ModelSource = pm.Model, pm.ModelSource
-					if out.Effort == "" {
-						out.Effort = pm.Effort
-					}
+	out = s.resolveFreshScreenMeta(fctx, sess, b)
+	// If the screen transiently failed to yield a model (e.g., user typed a
+	// draft or opened a picker), prefer a previously confirmed/switched model
+	// for this exact process over immutable startup argv (--model) or config
+	// defaults so an explicit switch is never overwritten by the old --model.
+	if out == nil || out.Model == "" {
+		if fb := st.fallbackFreshKnown(b); fb != nil && fb.Model != "" && (st.hasSwitchedFreshModel(b) || fb.ModelSource == "screen") {
+			if out == nil {
+				out = fb
+			} else {
+				out.Model, out.ModelSource = fb.Model, fb.ModelSource
+				if out.Effort == "" {
+					out.Effort = fb.Effort
+				}
+				if out.Mode == "" {
+					out.Mode = fb.Mode
 				}
 			}
 		}
-		if out == nil || out.Model == "" {
-			if model := strings.TrimSpace(s.readOpenCodeDefaultModel(fctx, sess, b.cwd)); model != "" {
-				if out == nil {
-					out = &convo.Meta{Model: model}
-				} else {
-					out.Model = model
+	}
+	if out == nil || out.Model == "" {
+		if pm := s.readFreshProcModel(fctx, sess, b); pm != nil {
+			if out == nil {
+				out = pm
+			} else {
+				out.Model, out.ModelSource = pm.Model, pm.ModelSource
+				if out.Effort == "" {
+					out.Effort = pm.Effort
 				}
 			}
 		}
-	} else {
-		out = s.resolveFreshScreenMeta(fctx, sess, b)
-		if out == nil || out.Model == "" {
-			if pm := s.readFreshProcModel(fctx, sess, b); pm != nil {
-				if out == nil {
-					out = pm
-				} else {
-					out.Model, out.ModelSource = pm.Model, pm.ModelSource
-					if out.Effort == "" {
-						out.Effort = pm.Effort
-					}
-				}
+	}
+	if b.Agent == "opencode" && (out == nil || out.Model == "") {
+		if model := strings.TrimSpace(s.readOpenCodeDefaultModel(fctx, sess, b.cwd)); model != "" {
+			if out == nil {
+				out = &convo.Meta{Model: model}
+			} else {
+				out.Model = model
 			}
 		}
 	}
@@ -5552,8 +5556,9 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		Start   int64  `json:"start"`
 		Session string `json:"session"`
 		Text    string `json:"text"`   // (send)
-		Model   string `json:"model"`  // (model: as the picker names it)
-		Effort  string `json:"effort"` // (effort: a level of effortLevels)
+		Model        string `json:"model"`         // (model: as the picker names it)
+		Effort       string `json:"effort"`        // (effort: a level of effortLevels)
+		PreferEffort string `json:"prefer_effort"` // (Codex model-only switch: preserve session's current effort if supported)
 		Mode    string `json:"mode"`   // (mode: the one to go to, of convoModes; none: the next)
 		// (reply: the screen answered, as screen gave it, and the keys
 		// pressed (of replyKeys, up to 4) or the text typed and Enter.)
@@ -6154,7 +6159,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		} else {
 			noteModelFront(modelFrontKey(sess.ID, b.Pane, b.PID, b.Start, b.Session), modelFront{via: front.ep, auth: front.auth, at: time.Now()})
 		}
-		s.convoModel(w, ctx, sess, b.Pane, socket, b.PID, b.Start, b.Session, b.Model, &outcome, &reason, release, front.agent == "codex", b.Effort, front.log, front.ep, front.auth, false)
+		s.convoModel(w, ctx, sess, b.Pane, socket, b.PID, b.Start, b.Session, b.Model, &outcome, &reason, release, front.agent == "codex", b.Effort, front.log, front.ep, front.auth, false, b.PreferEffort)
 		return
 	}
 	if what == "effort" {

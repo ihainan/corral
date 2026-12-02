@@ -1348,3 +1348,89 @@ func TestDevinFreshSessionScreenSlugAndVerify(t *testing.T) {
 		t.Fatalf("SSH convoGated missing zeroSessionID _dvn=0 check: %s", freshCmd)
 	}
 }
+
+func TestDevinModelFlowFilteredEscClearSearchAndCleanup(t *testing.T) {
+	withFastDevinTimers(t)
+	idleScr := readDevinSampleScreen(t, "11-after-esc-picker.ansi")
+	typedScr := readDevinSampleScreen(t, "09-slash-model-typed.ansi")
+	pickerWide := readDevinSampleScreen(t, "10-model-picker.ansi")
+	filtered300016 := readDevinSampleScreen(t, "14-model-picker-filtered-3000-16.txt")
+
+	// 1. Real Devin 3000.16.11 filtered screen ("esc clear search" footer) succeeds via alt+enter.
+	t.Run("filtered_esc_clear_search_switches_via_alt_enter", func(t *testing.T) {
+		curScr := idleScr
+		modelSlug := "swe-2-flash-medium"
+		var keysSent []string
+		io := devinIO{
+			look: func() (string, string, error) { return curScr, lookDigest([]byte(curScr)), nil },
+			pasteModel: func(boxDigest string) error {
+				curScr = typedScr
+				return nil
+			},
+			typeFilter: func(query, screenDigest string) error {
+				curScr = filtered300016
+				return nil
+			},
+			pressKeys: func(keys []string, screenDigest string) error {
+				if screenDigest != lookDigest([]byte(curScr)) {
+					return &sshx.ExitError{Status: 10}
+				}
+				keysSent = append(keysSent, keys...)
+				switch keys[0] {
+				case "enter":
+					curScr = pickerWide
+				case "alt+enter":
+					curScr = idleScr
+					modelSlug = "swe-2.1-medium"
+				}
+				return nil
+			},
+			readSessionModel: func() (string, error) { return modelSlug, nil },
+		}
+		target := devinSwitchTarget{
+			GroupName:   "SWE-2.1",
+			BaseSlug:    "swe-2.1",
+			Effort:      "medium",
+			AllowedEffs: []string{"low", "medium", "high"},
+			WantSlugs:   []string{"swe-2.1-medium"},
+		}
+		got, err := devinModelFlow(io, io, target)
+		if err != nil || got != "swe-2.1-medium" {
+			t.Fatalf("devinModelFlow on 3000.16.11 filtered screen = (%q, %v), want swe-2.1-medium", got, err)
+		}
+		if !reflect.DeepEqual(keysSent, []string{"enter", "alt+enter"}) {
+			t.Fatalf("keysSent = %v, want [enter alt+enter]", keysSent)
+		}
+	})
+
+	// 2. When cleanup runs on a filtered 3000.16.11 picker, 1st Esc clears search
+	//    ("esc clear search" -> unfiltered "esc cancel") and 2nd Esc closes to idle.
+	t.Run("cleanup_sends_two_escapes_for_filtered_search", func(t *testing.T) {
+		curScr := filtered300016
+		escCount := 0
+		undo := devinIO{
+			look: func() (string, string, error) { return curScr, lookDigest([]byte(curScr)), nil },
+			pressKeys: func(keys []string, screenDigest string) error {
+				if screenDigest != lookDigest([]byte(curScr)) {
+					return &sshx.ExitError{Status: 10}
+				}
+				if len(keys) == 1 && keys[0] == "esc" {
+					escCount++
+					if escCount == 1 {
+						curScr = pickerWide // 1st Esc cleared search
+					} else {
+						curScr = idleScr // 2nd Esc closed picker
+					}
+				}
+				return nil
+			},
+		}
+		err := cleanupDevin(undo, errNoModel)
+		if !errors.Is(err, errNoModel) || errors.Is(err, errDevinCheckTerminal) {
+			t.Fatalf("cleanupDevin = %v, want clean errNoModel", err)
+		}
+		if escCount != 2 {
+			t.Fatalf("escCount = %d, want 2 (clear search + close picker)", escCount)
+		}
+	})
+}

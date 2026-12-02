@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
 	"slices"
@@ -32,6 +33,15 @@ var (
 
 	ocSettleTries = 5
 	ocSettleGap   = 350 * time.Millisecond
+
+	maxOCPickerMove  = 20
+	maxOCCleanupStep = 4
+
+	errOCPickerStuck = errors.New("could not close OpenCode's model picker; please check the terminal")
+
+	ocColSplitRe    = regexp.MustCompile(`\s{2,}`)
+	ocHeaderModelRe = regexp.MustCompile(`(?i)\b(?:select|switch)\s+model\b`)
+	ocHeaderEscRe   = regexp.MustCompile(`(?i)\besc\b`)
 )
 
 const (
@@ -46,14 +56,16 @@ type ocModelItem struct {
 }
 
 type ocModelCacheEntry struct {
-	at        time.Time
-	providers map[string]bool
-	models    []ocModelItem
+	at            time.Time
+	providers     map[string]bool
+	providerNames map[string]string
+	models        []ocModelItem
 }
 
 type storedOCModelCache struct {
-	Providers []string      `json:"providers,omitempty"`
-	Models    []ocModelItem `json:"models"`
+	Providers     []string          `json:"providers,omitempty"`
+	ProviderNames map[string]string `json:"provider_names,omitempty"`
+	Models        []ocModelItem     `json:"models"`
 }
 
 func ocModelStoreKey(hostID int64) string {
@@ -101,20 +113,30 @@ func (s *Server) readOpenCodeDefaultModel(ctx context.Context, sess *term.Sessio
 }
 
 func parseOpenCodeProviders(raw []byte) map[string]bool {
+	provs, _ := parseOpenCodeProvidersInfo(raw)
+	return provs
+}
+
+func parseOpenCodeProvidersInfo(raw []byte) (map[string]bool, map[string]string) {
 	var wrap struct {
 		Data []struct {
-			ID string `json:"id"`
+			ID   string `json:"id"`
+			Name string `json:"name"`
 		} `json:"data"`
 	}
 	out := map[string]bool{}
+	names := map[string]string{}
 	if json.Unmarshal(raw, &wrap) == nil {
 		for _, p := range wrap.Data {
 			if p.ID != "" {
 				out[p.ID] = true
+				if n := strings.TrimSpace(p.Name); n != "" {
+					names[p.ID] = n
+				}
 			}
 		}
 	}
-	return out
+	return out, names
 }
 
 func parseOpenCodeModels(raw []byte) []ocModelItem {
@@ -292,13 +314,14 @@ func (s *Server) ocFetchModels(ctx context.Context, sess *term.Session) ([]ocMod
 	models := parseOpenCodeModels(mRes.Out)
 	pRes, perr := sshx.Exec(mctx, sess.Client(), ocAPICommand("GET", "/api/provider", ""), 256<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 	var provs map[string]bool
+	var provNames map[string]string
 	if perr == nil {
-		provs = parseOpenCodeProviders(pRes.Out)
+		provs, provNames = parseOpenCodeProvidersInfo(pRes.Out)
 	}
 	if len(models) > 0 {
 		now := time.Now()
 		ocModelCache.mu.Lock()
-		ocModelCache.m[sess.HostID] = ocModelCacheEntry{at: now, providers: provs, models: models}
+		ocModelCache.m[sess.HostID] = ocModelCacheEntry{at: now, providers: provs, providerNames: provNames, models: models}
 		ocModelCache.mu.Unlock()
 		if s.store != nil && sess.HostID > 0 {
 			var pList []string
@@ -306,12 +329,37 @@ func (s *Server) ocFetchModels(ctx context.Context, sess *term.Session) ([]ocMod
 				pList = append(pList, p)
 			}
 			slices.Sort(pList)
-			if raw, jerr := json.Marshal(storedOCModelCache{Providers: pList, Models: models}); jerr == nil {
+			if raw, jerr := json.Marshal(storedOCModelCache{Providers: pList, ProviderNames: provNames, Models: models}); jerr == nil {
 				_ = s.store.PutModelList(context.WithoutCancel(ctx), ocModelStoreKey(sess.HostID), now.Unix(), raw)
 			}
 		}
 	}
 	return models, provs, nil
+}
+
+func (s *Server) ocProviderName(ctx context.Context, hostID int64, providerID string) string {
+	if hostID <= 0 || providerID == "" {
+		return ""
+	}
+	ocModelCache.mu.Lock()
+	ent, ok := ocModelCache.m[hostID]
+	ocModelCache.mu.Unlock()
+	if ok && ent.providerNames != nil {
+		if n := ent.providerNames[providerID]; n != "" {
+			return n
+		}
+	}
+	if s != nil && s.store != nil {
+		if _, raw, found, err := s.store.ModelList(ctx, ocModelStoreKey(hostID)); err == nil && found {
+			var stored storedOCModelCache
+			if json.Unmarshal(raw, &stored) == nil && stored.ProviderNames != nil {
+				if n := stored.ProviderNames[providerID]; n != "" {
+					return n
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func (s *Server) ocReadSessionRef(ctx context.Context, sess *term.Session, sid string) (ocSessionRef, error) {
@@ -497,104 +545,472 @@ func (s *Server) convoOpenCodeModels(w http.ResponseWriter, ctx context.Context,
 }
 
 type ocModelTarget struct {
-	ProviderID string
-	ModelID    string
-	Name       string
-	Query      string
+	ProviderID   string
+	ProviderName string
+	ModelID      string
+	Name         string
+	Query        string
+}
+
+type ocPickerRow struct {
+	Name     string
+	Provider string
+	Current  bool
+	Selected bool
+}
+
+type ocModelPicker struct {
+	Open        bool
+	Query       string
+	Rows        []ocPickerRow
+	Selected    int
+	CursorKnown bool
+	NoResults   bool
 }
 
 type ocModelIO struct {
-	look    func() (string, error)
-	command func(text, digest string) error // gated with ofree:<digest> (submits with Enter)
-	typeRaw func(text string) error         // paste filter text without Enter inside open modal
-	key     func(key, digest string) error  // send key ("enter", "esc", "ctrl+t"); gated with ofree:<digest> when digest != ""
+	look    func() (screen, digest string, err error)
+	command func(text, boxDigest string) error    // gated with ofree:<boxDigest> (submits with Enter)
+	typeRaw func(text, screenDigest string) error // gated with look:<screenDigest> (paste filter text without Enter)
+	key     func(key, digest string) error        // gated with look:<screenDigest> (or ofree:<boxDigest> for ctrl+t)
 }
 
-func (io ocModelIO) settle(ok func(string) bool) (string, error) {
-	var scr string
+func (io ocModelIO) settle(ok func(string) bool) (string, string, error) {
+	var scr, digest string
 	var err error
 	for i := 0; i < ocSettleTries; i++ {
 		if i > 0 {
 			time.Sleep(ocSettleGap)
 		}
-		if scr, err = io.look(); err != nil || ok(scr) {
-			return scr, err
+		if scr, digest, err = io.look(); err != nil || ok(scr) {
+			return scr, digest, err
 		}
 	}
-	return scr, nil
+	return scr, digest, nil
 }
 
 func ocStripScreen(screen string) string {
 	return sgr.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(screen), "")
 }
 
-// ocModelPickerOpen reports whether OpenCode 2's /models dialog is open on screen.
-func ocModelPickerOpen(screen string) bool {
-	plain := ocStripScreen(screen)
-	if _, hasBox := ocBox([]byte(plain)); hasBox {
-		return false
-	}
-	for _, w := range ocAsking {
-		if strings.Contains(plain, w) {
-			return false
-		}
-	}
-	low := strings.ToLower(plain)
-	return strings.Contains(low, "select model") ||
-		strings.Contains(low, "switch model") ||
-		(strings.Contains(low, "search") && strings.Contains(low, "esc"))
+func normalizeOCSegment(s string) string {
+	s = strings.NewReplacer("-", " ", "_", " ").Replace(strings.TrimSpace(s))
+	return strings.ToLower(strings.Join(strings.Fields(s), " "))
 }
 
-// ocModelPickerHasTarget checks that the filtered /models modal still displays
-// the target model and did not narrow down to an empty result set.
-func ocModelPickerHasTarget(screen string, target ocModelTarget) bool {
-	if !ocModelPickerOpen(screen) {
-		return false
-	}
-	low := strings.ToLower(ocStripScreen(screen))
-	if strings.Contains(low, "no results") || strings.Contains(low, "no models found") {
-		return false
-	}
-	if target.Name != "" && strings.Contains(low, strings.ToLower(target.Name)) {
+// ocProviderMatches strictly checks whether a displayed OpenCode provider
+// label (e.g. "OpenCode Go", "Default / OpenCode", "Anthropic") refers to
+// providerID / providerName. Never allows an empty provider label to match a
+// non-empty providerID, and keeps "opencode" distinct from "opencode-go".
+func ocProviderMatches(shownProv, providerID, providerName string) bool {
+	wantID := normalizeOCSegment(providerID)
+	wantName := normalizeOCSegment(providerName)
+	if wantID == "" && wantName == "" {
 		return true
 	}
-	if target.ModelID != "" && strings.Contains(low, strings.ToLower(target.ModelID)) {
+	shown := strings.TrimSpace(shownProv)
+	if shown == "" {
+		return false
+	}
+	full := normalizeOCSegment(shown)
+	if full != "" && ((wantID != "" && full == wantID) || (wantName != "" && full == wantName)) {
 		return true
+	}
+	// OpenCode displays the default built-in provider as "Default / OpenCode".
+	if strings.Contains(shown, "/") {
+		for _, seg := range strings.Split(shown, "/") {
+			n := normalizeOCSegment(seg)
+			if n == "" || n == "default" {
+				continue
+			}
+			if (wantID != "" && n == wantID) || (wantName != "" && n == wantName) {
+				return true
+			}
+		}
 	}
 	return false
 }
 
-// ocScreenMatchesTarget checks whether OpenCode's idle status bar reflects target.
+// sliceRunes returns runes[start:end] clamped safely to [0, len(runes)].
+func sliceRunes(s string, start, end int) string {
+	r := []rune(s)
+	if start < 0 {
+		start = 0
+	}
+	if start >= len(r) {
+		return ""
+	}
+	if end > len(r) {
+		end = len(r)
+	}
+	if end <= start {
+		return ""
+	}
+	return string(r[start:end])
+}
+
+// ocModalRowBGSig returns the dominant background/inverse SGR signature for
+// visible characters inside rune columns [leftCol, rightCol) of an ANSI line.
+func ocModalRowBGSig(rawLine string, leftCol, rightCol int) string {
+	bg := ""
+	inv := false
+	col := 0
+	counts := map[string]int{}
+	s := rawLine
+	for len(s) > 0 {
+		if loc := sgr.FindStringIndex(s); loc != nil && loc[0] == 0 {
+			params := strings.Split(strings.TrimSuffix(strings.TrimPrefix(s[:loc[1]], "\x1b["), "m"), ";")
+			for i := 0; i < len(params); i++ {
+				p := params[i]
+				switch p {
+				case "", "0":
+					bg, inv = "", false
+				case "7":
+					inv = true
+				case "27":
+					inv = false
+				case "49":
+					bg = ""
+				case "40", "41", "42", "43", "44", "45", "46", "47",
+					"100", "101", "102", "103", "104", "105", "106", "107":
+					bg = p
+				case "48":
+					if i+2 < len(params) && params[i+1] == "5" {
+						bg = "48;5;" + params[i+2]
+						i += 2
+					} else if i+4 < len(params) && params[i+1] == "2" {
+						bg = "48;2;" + params[i+2] + ";" + params[i+3] + ";" + params[i+4]
+						i += 4
+					}
+				}
+			}
+			s = s[loc[1]:]
+			continue
+		}
+		r, sz := utf8DecodeFirst(s)
+		s = s[sz:]
+		if col >= leftCol && col < rightCol && r != ' ' && r != '\t' {
+			sig := bg
+			if inv {
+				sig += "|inv"
+			}
+			counts[sig]++
+		}
+		col++
+	}
+	bestSig := ""
+	bestN := 0
+	for sig, n := range counts {
+		if n > bestN || (n == bestN && sig > bestSig) {
+			bestSig, bestN = sig, n
+		}
+	}
+	return bestSig
+}
+
+func utf8DecodeFirst(s string) (rune, int) {
+	for _, r := range s {
+		return r, len(string(r))
+	}
+	return 0, 0
+}
+
+var ocSectionHeaders = map[string]bool{
+	"recent":                 true,
+	"favorites":              true,
+	"connect an integration": true,
+	"opencode go":            true,
+	"opencode":               true,
+	"opencode zen":           true,
+	"anthropic":              true,
+	"openai":                 true,
+	"google":                 true,
+	"openrouter":             true,
+	"devin":                  true,
+	"deepseek":               true,
+}
+
+func isOCModalFooterLine(cell string) bool {
+	low := strings.ToLower(strings.TrimSpace(cell))
+	if low == "" {
+		return false
+	}
+	return strings.Contains(low, "connect an integration") ||
+		strings.Contains(low, "ctrl+a") ||
+		(strings.Contains(low, "usage") && strings.Contains(low, "favorite"))
+}
+
+// parseOCModelPicker parses OpenCode 2's /models dialog from a plain or ANSI
+// screen capture. Works even when the filtered modal is short enough that the
+// bottom input box remains visible underneath (e.g. 4 filtered rows).
+func parseOCModelPicker(screen string) ocModelPicker {
+	cleanANSI := strings.NewReplacer("\x00", "", "\r", "").Replace(screen)
+	hasANSI := strings.Contains(cleanANSI, "\x1b[")
+	plain := sgr.ReplaceAllString(cleanANSI, "")
+	for _, w := range ocAsking {
+		if strings.Contains(plain, w) {
+			return ocModelPicker{Selected: -1}
+		}
+	}
+	plainLines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
+	rawLines := strings.Split(strings.TrimRight(cleanANSI, "\n"), "\n")
+	useANSI := hasANSI && len(rawLines) == len(plainLines)
+
+	headerIdx := -1
+	leftCol, rightCol := 0, 0
+	for i, line := range plainLines {
+		mloc := ocHeaderModelRe.FindStringIndex(line)
+		if mloc == nil {
+			continue
+		}
+		eloc := ocHeaderEscRe.FindStringIndex(line[mloc[1]:])
+		if eloc == nil {
+			continue
+		}
+		titleCol := len([]rune(line[:mloc[0]]))
+		escEnd := len([]rune(line[:mloc[1]+eloc[1]]))
+		headerIdx = i
+		leftCol = max(0, titleCol-3)
+		rightCol = escEnd + 2
+		break
+	}
+	if headerIdx < 0 || headerIdx+1 >= len(plainLines) {
+		return ocModelPicker{Selected: -1}
+	}
+
+	footerIdx := -1
+	for i := headerIdx + 2; i < len(plainLines) && i <= headerIdx+40; i++ {
+		cell := sliceRunes(plainLines[i], leftCol, rightCol)
+		if isOCModalFooterLine(cell) {
+			footerIdx = i
+			break
+		}
+	}
+	// If no action-bar footer was found, accept an explicit "No results found" modal.
+	if footerIdx < 0 {
+		for i := headerIdx + 2; i < len(plainLines) && i <= headerIdx+12; i++ {
+			low := strings.ToLower(strings.TrimSpace(sliceRunes(plainLines[i], leftCol, rightCol)))
+			if strings.Contains(low, "no results") || strings.Contains(low, "no models found") {
+				footerIdx = i + 1
+				break
+			}
+		}
+	}
+	if footerIdx < 0 {
+		return ocModelPicker{Selected: -1}
+	}
+
+	queryCell := strings.TrimSpace(sliceRunes(plainLines[headerIdx+1], leftCol, rightCol))
+	query := queryCell
+	if strings.EqualFold(query, "search") {
+		query = ""
+	}
+	if strings.HasPrefix(strings.ToLower(query), "search:") {
+		query = strings.TrimSpace(query[len("search:"):])
+	}
+
+	pk := ocModelPicker{
+		Open:     true,
+		Query:    query,
+		Selected: -1,
+	}
+
+	type rawParsedRow struct {
+		row    ocPickerRow
+		lineNo int
+	}
+	var parsed []rawParsedRow
+	curSection := ""
+	explicitSelected := -1
+	explicitCount := 0
+
+	for i := headerIdx + 2; i < footerIdx; i++ {
+		cell := strings.TrimSpace(sliceRunes(plainLines[i], leftCol, rightCol))
+		if cell == "" {
+			continue
+		}
+		low := strings.ToLower(cell)
+		if strings.Contains(low, "no results") || strings.Contains(low, "no models found") {
+			pk.NoResults = true
+			continue
+		}
+		sel := false
+		if strings.HasPrefix(cell, "›") || strings.HasPrefix(cell, "> ") {
+			sel = true
+			cell = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(cell, "›"), ">"))
+		}
+		cur := false
+		if strings.HasPrefix(cell, "●") {
+			cur = true
+			cell = strings.TrimSpace(strings.TrimPrefix(cell, "●"))
+		}
+		if cell == "" {
+			continue
+		}
+		parts := ocColSplitRe.Split(cell, -1)
+		if len(parts) == 1 {
+			if !cur && !sel && ocSectionHeaders[strings.ToLower(parts[0])] {
+				if !strings.EqualFold(parts[0], "recent") && !strings.EqualFold(parts[0], "favorites") {
+					curSection = parts[0]
+				} else {
+					curSection = ""
+				}
+				continue
+			}
+			// Single-column row (e.g. under a provider section header).
+			parsed = append(parsed, rawParsedRow{
+				row:    ocPickerRow{Name: parts[0], Provider: curSection, Current: cur, Selected: sel},
+				lineNo: i,
+			})
+		} else {
+			name := strings.TrimSpace(parts[0])
+			right := strings.TrimSpace(parts[len(parts)-1])
+			prov := right
+			if strings.EqualFold(right, "free") {
+				prov = curSection
+			}
+			parsed = append(parsed, rawParsedRow{
+				row:    ocPickerRow{Name: name, Provider: prov, Current: cur, Selected: sel},
+				lineNo: i,
+			})
+		}
+		if sel {
+			explicitSelected = len(parsed) - 1
+			explicitCount++
+		}
+	}
+
+	pk.Rows = make([]ocPickerRow, len(parsed))
+	for i, pr := range parsed {
+		pk.Rows[i] = pr.row
+	}
+
+	if explicitCount == 1 {
+		pk.Selected = explicitSelected
+		pk.CursorKnown = true
+		return pk
+	}
+
+	// Detect ANSI highlight row inside modal columns.
+	if useANSI && len(parsed) > 0 {
+		headerBG := ocModalRowBGSig(rawLines[headerIdx], leftCol, rightCol)
+		bgCounts := map[string]int{}
+		rowBGs := make([]string, len(parsed))
+		for i, pr := range parsed {
+			sig := ocModalRowBGSig(rawLines[pr.lineNo], leftCol, rightCol)
+			rowBGs[i] = sig
+			bgCounts[sig]++
+		}
+		if len(parsed) == 1 {
+			if rowBGs[0] != "" && rowBGs[0] != headerBG {
+				pk.Selected = 0
+				pk.Rows[0].Selected = true
+				pk.CursorKnown = true
+			}
+		} else {
+			// Find the majority/normal background (preferring headerBG when tied).
+			normalBG := headerBG
+			normalN := -1
+			for sig, n := range bgCounts {
+				if n > normalN || (n == normalN && sig == headerBG) {
+					normalBG, normalN = sig, n
+				}
+			}
+			hiIdx := -1
+			hiCount := 0
+			for i, sig := range rowBGs {
+				if sig != normalBG {
+					hiIdx = i
+					hiCount++
+				}
+			}
+			if hiCount == 1 && hiIdx >= 0 {
+				pk.Selected = hiIdx
+				pk.Rows[hiIdx].Selected = true
+				pk.CursorKnown = true
+			}
+		}
+	}
+	return pk
+}
+
+// ocModelPickerOpen reports whether OpenCode 2's /models dialog is open on screen.
+func ocModelPickerOpen(screen string) bool {
+	return parseOCModelPicker(screen).Open
+}
+
+// ocRowMatchesTarget checks whether a parsed /models picker row matches BOTH
+// the target model name and its target provider.
+func ocRowMatchesTarget(row ocPickerRow, target ocModelTarget) bool {
+	normRowName := normalizeOCSegment(row.Name)
+	normTargetName := normalizeOCSegment(target.Name)
+	normTargetID := normalizeOCSegment(target.ModelID)
+	nameOK := (normTargetName != "" && normRowName == normTargetName) ||
+		(normTargetID != "" && normRowName == normTargetID)
+	if !nameOK {
+		return false
+	}
+	if target.ProviderID != "" || target.ProviderName != "" {
+		return ocProviderMatches(row.Provider, target.ProviderID, target.ProviderName)
+	}
+	return true
+}
+
+func findOCModelRow(pk ocModelPicker, target ocModelTarget) int {
+	for i, r := range pk.Rows {
+		if ocRowMatchesTarget(r, target) {
+			return i
+		}
+	}
+	return -1
+}
+
+// ocScreenMatchesTarget strictly verifies that OpenCode's idle status bar
+// (with no /models modal open) displays BOTH the target model and its provider.
 func ocScreenMatchesTarget(screen string, target ocModelTarget) (matched bool, effort string) {
+	if ocModelPickerOpen(screen) {
+		return false, ""
+	}
 	_, rawModel, eff := ocScreenModelEffort(screen)
 	if rawModel == "" {
 		return false, ""
 	}
-	normRaw := normalizeOCName(rawModel)
-	normClean := normalizeOCName(ocCleanScreenModel(rawModel))
-	normName := normalizeOCName(target.Name)
-	normID := normalizeOCName(target.ModelID)
-	normProv := normalizeOCName(target.ProviderID)
-	if normName != "" && (normClean == normName || normRaw == normName || strings.HasPrefix(normRaw, normName+" ")) {
-		if normProv == "" || normClean == normName || strings.Contains(normRaw, normProv) {
-			return true, eff
+	if target.ProviderID != "" && target.ModelID != "" && strings.EqualFold(strings.TrimSpace(rawModel), target.ProviderID+"/"+target.ModelID) {
+		return true, eff
+	}
+	normRaw := normalizeOCSegment(rawModel)
+	normName := normalizeOCSegment(target.Name)
+	normID := normalizeOCSegment(target.ModelID)
+
+	var provRest string
+	switch {
+	case normName != "" && normRaw == normName:
+		provRest = ""
+	case normName != "" && strings.HasPrefix(normRaw, normName+" "):
+		provRest = strings.TrimSpace(strings.TrimPrefix(normRaw, normName+" "))
+	case normID != "" && normRaw == normID:
+		provRest = ""
+	case normID != "" && strings.HasPrefix(normRaw, normID+" "):
+		provRest = strings.TrimSpace(strings.TrimPrefix(normRaw, normID+" "))
+	default:
+		return false, eff
+	}
+	if target.ProviderID != "" || target.ProviderName != "" {
+		if !ocProviderMatches(provRest, target.ProviderID, target.ProviderName) {
+			return false, eff
 		}
 	}
-	if normID != "" && (normClean == normID || normRaw == normID || strings.HasPrefix(normRaw, normID+" ")) {
-		return true, eff
-	}
-	if strings.EqualFold(strings.TrimSpace(rawModel), target.ProviderID+"/"+target.ModelID) {
-		return true, eff
-	}
-	return false, eff
+	return true, eff
 }
 
-func ocBuildPickerQuery(target ocModelTarget, models []ocModelItem) string {
+// ocBuildPickerQuery builds the /models search query using ONLY the model name
+// (never appending the provider name, because OpenCode's /models search box
+// filters only by model name and returns "No results found" if provider is appended).
+func ocBuildPickerQuery(target ocModelTarget) string {
 	base := strings.TrimSpace(target.Name)
 	if base == "" {
 		base = strings.TrimSpace(target.ModelID)
 	}
-	// Strip control characters and keep query concise for TUI search input.
 	var b strings.Builder
 	for _, r := range base {
 		if r >= 0x20 && r != 0x7f {
@@ -605,79 +1021,149 @@ func ocBuildPickerQuery(target ocModelTarget, models []ocModelItem) string {
 	if q == "" {
 		q = target.ModelID
 	}
-	// If multiple catalog models share the exact same display name across
-	// providers, append the provider name to disambiguate in /models search.
-	sameName := 0
-	for _, m := range models {
-		if strings.EqualFold(strings.TrimSpace(m.Name), q) {
-			sameName++
-		}
-	}
-	if sameName > 1 && target.ProviderID != "" {
-		q = q + " " + strings.ReplaceAll(target.ProviderID, "-", " ")
-	}
 	if len(q) > 64 {
 		q = q[:64]
 	}
 	return q
 }
 
+// cleanupOC closes OpenCode's /models dialog with screen-digest-gated Escape
+// presses and verifies via screen read that the dialog is actually closed and
+// the prompt is idle again. If it cannot confirm closure, wraps errOCPickerStuck.
+func cleanupOC(undo ocModelIO, origErr error) error {
+	for step := 0; step < maxOCCleanupStep; step++ {
+		scr, digest, lerr := undo.look()
+		if lerr != nil {
+			return fmt.Errorf("%w: %w", errOCPickerStuck, origErr)
+		}
+		if !ocModelPickerOpen(scr) && ocIdleInput(ocStripScreen(scr)) == nil {
+			return origErr
+		}
+		if !ocModelPickerOpen(scr) {
+			return fmt.Errorf("%w: %w", errOCPickerStuck, origErr)
+		}
+		if kerr := undo.key("esc", digest); kerr != nil {
+			if screenRefused(kerr) {
+				continue
+			}
+			return fmt.Errorf("%w: %w", errOCPickerStuck, origErr)
+		}
+		nextScr, nextDigest, serr := undo.settle(func(s string) bool {
+			return !ocModelPickerOpen(s) || lookDigest([]byte(s)) != digest
+		})
+		if serr != nil {
+			return fmt.Errorf("%w: %w", errOCPickerStuck, origErr)
+		}
+		if !ocModelPickerOpen(nextScr) && ocIdleInput(ocStripScreen(nextScr)) == nil {
+			return origErr
+		}
+		if nextDigest == digest {
+			return fmt.Errorf("%w: %w", errOCPickerStuck, origErr)
+		}
+	}
+	if scr, _, lerr := undo.look(); lerr == nil && !ocModelPickerOpen(scr) && ocIdleInput(ocStripScreen(scr)) == nil {
+		return origErr
+	}
+	return fmt.Errorf("%w: %w", errOCPickerStuck, origErr)
+}
+
 func ocModelPickerFlow(do, undo ocModelIO, target ocModelTarget, wantEffort string) (string, error) {
-	scr, err := do.look()
+	scr, _, err := do.look()
 	if err != nil {
 		return "", err
+	}
+	if ocModelPickerOpen(scr) {
+		return "", errScreen
 	}
 	plain := ocStripScreen(scr)
 	if err := ocIdleInput(plain); err != nil {
 		return "", err
 	}
-	digest, ok := ocBoxDigest([]byte(plain))
+	boxDigest, ok := ocBoxDigest([]byte(plain))
 	if !ok {
 		return "", errScreen
 	}
 	out := func(e error) (string, error) {
-		s, lerr := undo.look()
-		for i := 0; i < 2 && lerr == nil && ocModelPickerOpen(s); i++ {
-			if kerr := undo.key("esc", ""); kerr != nil {
-				break
-			}
-			s, lerr = undo.settle(func(x string) bool { return !ocModelPickerOpen(x) })
-		}
-		return "", e
+		return "", cleanupOC(undo, e)
 	}
-	// Already on the target model? Skip opening /models unless model differs.
+	// Already strictly on the target model + provider? Skip opening /models.
 	if matched, curEff := ocScreenMatchesTarget(scr, target); !matched {
-		if err := do.command("/models", digest); err != nil {
+		if err := do.command("/models", boxDigest); err != nil {
 			return "", err
 		}
-		scr, err = do.settle(ocModelPickerOpen)
+		var digest string
+		scr, digest, err = do.settle(ocModelPickerOpen)
 		if err != nil {
 			return out(err)
 		}
-		if !ocModelPickerOpen(scr) {
+		pk := parseOCModelPicker(scr)
+		if !pk.Open {
 			return out(errNoPicker)
 		}
 		q := target.Query
 		if q == "" {
-			q = target.Name
-			if q == "" {
-				q = target.ModelID
-			}
+			q = ocBuildPickerQuery(target)
 		}
-		if err := do.typeRaw(q); err != nil {
+		if err := do.typeRaw(q, digest); err != nil {
 			return out(err)
 		}
-		scr, err = do.settle(func(s string) bool { return ocModelPickerHasTarget(s, target) })
+		scr, digest, err = do.settle(func(s string) bool {
+			p := parseOCModelPicker(s)
+			return p.Open && strings.EqualFold(p.Query, q) && (p.NoResults || findOCModelRow(p, target) >= 0)
+		})
 		if err != nil {
 			return out(err)
 		}
-		if !ocModelPickerHasTarget(scr, target) {
+		pk = parseOCModelPicker(scr)
+		if !pk.Open {
+			return out(errScreen)
+		}
+		if pk.NoResults || findOCModelRow(pk, target) < 0 {
 			return out(errNoModel)
 		}
-		if err := do.key("enter", ""); err != nil {
+		if !pk.CursorKnown || pk.Selected < 0 || pk.Selected >= len(pk.Rows) {
+			return out(errNoPicker)
+		}
+		for step := 0; step < maxOCPickerMove; step++ {
+			wantIdx := findOCModelRow(pk, target)
+			if wantIdx < 0 {
+				return out(errNoModel)
+			}
+			if pk.Selected == wantIdx {
+				break
+			}
+			key := "down"
+			nextIdx := pk.Selected + 1
+			if wantIdx < pk.Selected {
+				key = "up"
+				nextIdx = pk.Selected - 1
+			}
+			prevIdx := pk.Selected
+			if err := do.key(key, digest); err != nil {
+				return out(err)
+			}
+			scr, digest, err = do.settle(func(s string) bool {
+				p := parseOCModelPicker(s)
+				if !p.Open {
+					return true
+				}
+				return p.CursorKnown && p.Selected != prevIdx
+			})
+			if err != nil {
+				return out(err)
+			}
+			pk = parseOCModelPicker(scr)
+			if !pk.Open || !pk.CursorKnown || pk.Selected != nextIdx || nextIdx >= len(pk.Rows) {
+				return out(errNotThere)
+			}
+		}
+		if !pk.Open || !pk.CursorKnown || pk.Selected < 0 || pk.Selected >= len(pk.Rows) || !ocRowMatchesTarget(pk.Rows[pk.Selected], target) {
+			return out(errNotThere)
+		}
+		if err := do.key("enter", digest); err != nil {
 			return out(err)
 		}
-		scr, err = do.settle(func(s string) bool {
+		scr, _, err = do.settle(func(s string) bool {
 			m, _ := ocScreenMatchesTarget(s, target)
 			return m
 		})
@@ -711,9 +1197,12 @@ func ocCycleVariantFlow(do ocModelIO, wantEffort string) (string, error) {
 	if want == "default" {
 		want = ""
 	}
-	scr, err := do.look()
+	scr, _, err := do.look()
 	if err != nil {
 		return "", err
+	}
+	if ocModelPickerOpen(scr) {
+		return "", errScreen
 	}
 	plain := ocStripScreen(scr)
 	if err := ocIdleInput(plain); err != nil {
@@ -736,7 +1225,10 @@ func ocCycleVariantFlow(do ocModelIO, wantEffort string) (string, error) {
 		if step > 0 {
 			_, _, prev = ocScreenModelEffort(plain)
 		}
-		scr, err = do.settle(func(s string) bool {
+		scr, _, err = do.settle(func(s string) bool {
+			if ocModelPickerOpen(s) {
+				return false
+			}
 			p := ocStripScreen(s)
 			if ocIdleInput(p) != nil {
 				return false
@@ -746,6 +1238,9 @@ func ocCycleVariantFlow(do ocModelIO, wantEffort string) (string, error) {
 		})
 		if err != nil {
 			return "", err
+		}
+		if ocModelPickerOpen(scr) {
+			return "", errScreen
 		}
 		plain = ocStripScreen(scr)
 		if err := ocIdleInput(plain); err != nil {
@@ -777,6 +1272,16 @@ func (s *Server) makeOCModelIO(ctx context.Context, sess *term.Session, pane, so
 				return "esc"
 			}
 			return "Escape"
+		case "up":
+			if herdrMode {
+				return "up"
+			}
+			return "Up"
+		case "down":
+			if herdrMode {
+				return "down"
+			}
+			return "Down"
 		case "ctrl+t":
 			if herdrMode {
 				return "ctrl+t"
@@ -786,12 +1291,12 @@ func (s *Server) makeOCModelIO(ctx context.Context, sess *term.Session, pane, so
 			return k
 		}
 	}
-	lookWith := func(lctx context.Context) (string, error) {
+	lookWith := func(lctx context.Context) (string, string, error) {
 		scr, ok := s.readFreshAgentScreen(lctx, sess, &convoBind{Agent: "opencode", Pane: pane})
-		if !ok {
-			return "", errScreen
+		if !ok || scr == "" {
+			return "", "", errScreen
 		}
-		return scr, nil
+		return scr, lookDigest([]byte(scr)), nil
 	}
 	runWith := func(rctx context.Context, gate, lenSpec string, keys []string, text string) error {
 		running.Add(1)
@@ -818,31 +1323,31 @@ func (s *Server) makeOCModelIO(ctx context.Context, sess *term.Session, pane, so
 		return err
 	}
 	do = ocModelIO{
-		look:    func() (string, error) { return lookWith(ctx) },
+		look:    func() (string, string, error) { return lookWith(ctx) },
 		command: func(text, digest string) error { return runWith(ctx, "ofree:"+digest, "", nil, text) },
-		typeRaw: func(text string) error {
-			return runWith(ctx, "", strconv.Itoa(len(text))+"-", nil, text)
+		typeRaw: func(text, screenDigest string) error {
+			return runWith(ctx, "look:"+screenDigest, strconv.Itoa(len(text))+"-", nil, text)
 		},
 		key: func(k, digest string) error {
-			gate := ""
-			if digest != "" {
+			gate := "look:" + digest
+			if k == "ctrl+t" {
 				gate = "ofree:" + digest
 			}
 			return runWith(ctx, gate, "", []string{keyName(k)}, "")
 		},
 	}
 	undo = ocModelIO{
-		look: func() (string, error) {
+		look: func() (string, string, error) {
 			running.Wait()
 			lctx, lcancel := context.WithTimeout(context.WithoutCancel(ctx), 6*time.Second)
 			defer lcancel()
 			return lookWith(lctx)
 		},
-		key: func(k, digest string) error {
+		key: func(k, screenDigest string) error {
 			running.Wait()
 			lctx, lcancel := context.WithTimeout(context.WithoutCancel(ctx), 6*time.Second)
 			defer lcancel()
-			return runWith(lctx, "", "", []string{keyName(k)}, "")
+			return runWith(lctx, "look:"+screenDigest, "", []string{keyName(k)}, "")
 		},
 	}
 	return do, undo
@@ -912,14 +1417,18 @@ func (s *Server) convoOpenCodeModelFresh(w http.ResponseWriter, ctx context.Cont
 		return
 	}
 	models, _, _ := s.ocFetchModels(ctx, sess)
-	mt := ocModelTarget{ProviderID: prov, ModelID: id}
+	mt := ocModelTarget{
+		ProviderID:   prov,
+		ProviderName: s.ocProviderName(ctx, sess.HostID, prov),
+		ModelID:      id,
+	}
 	for _, m := range models {
 		if strings.EqualFold(m.ProviderID, prov) && strings.EqualFold(m.ID, id) {
 			mt.Name = m.Name
 			break
 		}
 	}
-	mt.Query = ocBuildPickerQuery(mt, models)
+	mt.Query = ocBuildPickerQuery(mt)
 
 	var running sync.WaitGroup
 	defer func() {
@@ -934,6 +1443,11 @@ func (s *Server) convoOpenCodeModelFresh(w http.ResponseWriter, ctx context.Cont
 	do, undo := s.makeOCModelIO(ctx, sess, pane, socket, pid, start, sid, &running, &typed)
 	chosenEff, err := ocModelPickerFlow(do, undo, mt, eff)
 	if err != nil {
+		if errors.Is(err, errOCPickerStuck) {
+			*outcome, *reason = "unknown", "opencode_picker_open"
+			writeError(w, http.StatusConflict, "opencode_picker_open", errOCPickerStuck.Error())
+			return
+		}
 		if errors.Is(err, errOcAsks) {
 			*outcome, *reason = said(typed), "agent_waiting"
 			writeError(w, http.StatusConflict, "agent_waiting", "it waits for an answer, or has a dialog open: answer it first")

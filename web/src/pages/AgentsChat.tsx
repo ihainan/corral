@@ -739,6 +739,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const closeTabs = (ids: ReadonlySet<string>) => {
     holdSideScroll()
     const l = tabsRef.current
+    const closedKeys = new Set(l.filter((x) => ids.has(x.id)).map((x) => x.key))
+    setArriving((a) => (a && closedKeys.has(a.key) ? null : a))
     const at = l.findIndex((x) => x.id === frontRef.current)
     putTabs(l.filter((x) => !ids.has(x.id)))
     if (!frontRef.current || !ids.has(frontRef.current)) return
@@ -756,6 +758,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // tab) and keep the sidebar scroll position intact.
   const handleAgentClosedRef = useRef<(key: string) => void>(() => {})
   const handleAgentClosed = (key: string) => {
+    setArriving((a) => (a && a.key === key ? null : a))
     setGone((g) => new Set(g).add(key))
     if (splitKey === key) closeSplit()
     if (stack) {
@@ -2505,6 +2508,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     // (Of these the gateway says only in English: said here.)
     if (e.code === 'refused') return t('convo.err.refused')
     if (e.code === 'picker') return t(codex ? 'convo.err.codexPicker' : opencode ? 'convo.err.opencodePicker' : devin ? 'convo.err.devinPicker' : 'convo.err.picker')
+    if (e.code === 'opencode_picker_open') return t('convo.err.opencodePickerOpen')
     if (e.code === 'timeout' && devin) return t('convo.err.devinModelTimeout')
     if (e.code === 'devin_check_terminal') return t('convo.err.devinCheckTerminal')
     if (e.code === 'devin_confirm_uncertain') return t('convo.err.devinConfirmUncertain')
@@ -2757,11 +2761,23 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     const ckey = modelCacheKey
     const wasModel = convo.meta?.model
     const wasEffort = convo.meta?.effort
+    const preferEffort = codex && !effort ? (effortNow?.bind === bindKey ? effortNow.effort : undefined) || wasEffort || undefined : undefined
     setModelSwitchErr(null)
     setModelBusy(true)
-    own(api<{ model?: string; effort?: string; restored?: boolean; unconfirmed?: boolean }>('POST', `/api/sessions/${sid}/conversation/model`, { ...pressBody(), model: label, ...(effort ? { effort } : {}) }, { timeoutMs: MODEL_MS }))
+    own(
+      api<{ model?: string; effort?: string; restored?: boolean; unconfirmed?: boolean }>(
+        'POST',
+        `/api/sessions/${sid}/conversation/model`,
+        { ...pressBody(), model: label, ...(effort ? { effort } : {}), ...(preferEffort ? { prefer_effort: preferEffort } : {}) },
+        { timeoutMs: MODEL_MS },
+      ),
+    )
       .then((r) => {
-        toast(t('convo.modelSet', { m: effort ? `${label} · ${effort}` : label }) + (r.restored ? t('convo.modelRestored') : '') + (r.unconfirmed ? t('convo.modelUnconfirmed') : ''))
+        const effVal = r.effort || effort || ''
+        const effKey = effVal ? (`convo.effort.${effVal.toLowerCase()}` as I18nKey) : null
+        const effShown = effVal ? (['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(effVal.toLowerCase()) ? t(effKey!) : effVal) : ''
+        const modelShown = r.model || label
+        toast(t('convo.modelSet', { m: effShown ? `${modelShown} · ${effShown}` : modelShown }) + (r.restored ? t('convo.modelRestored') : '') + (r.unconfirmed ? t('convo.modelUnconfirmed') : ''))
         // (Not said by its log: the list's mark is left where it was, not moved by a guess.)
         // (A list marked by the log — see rowByLog — is marked by it alone: read at once, not at the next tick,
         // for what was just switched to. Nothing is kept here of what was clicked: the log says it, as it says a

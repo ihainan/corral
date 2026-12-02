@@ -175,4 +175,16 @@ assert.match(termCss, /\.new-agent-kinds \{ display: grid; grid-auto-flow: row; 
 assert.doesNotMatch(termCss, /\.new-agent-kinds button > span \{[^}]*text-overflow:\s*ellipsis/)
 assert.match(termCss, /\.new-agent-kinds button, \.new-agent-more-toggle \{ min-height: 44px; \}/)
 
+// 7. Regression guards for code-review items:
+// - NewAgentDialog model reset/fetch effect depends on stable sessId/sessHostId, not the polled sess object.
+assert.match(newAgentTsx, /const sessId = sess\?\.id/)
+assert.match(newAgentTsx, /const sessHostId = sess\?\.host_id/)
+assert.match(newAgentTsx, /\}, \[tab, sessId, sessHostId, kind, noneInstalled\]\)/)
+// - Closing a newly started provisional tab cancels `arriving` so polling never re-opens it.
+assert.match(agentsChatTsx, /setArriving\(\(a\) => \(a && closedKeys\.has\(a\.key\) \? null : a\)\)/)
+assert.match(agentsChatTsx, /setArriving\(\(a\) => \(a && a\.key === key \? null : a\)\)/)
+// - Stuck OpenCode picker reports explicit error instead of claiming exit.
+assert.match(agentsChatTsx, /if \(e\.code === 'opencode_picker_open'\) return t\('convo\.err\.opencodePickerOpen'\)/)
+assert.match(i18nTs, /'convo\.err\.opencodePickerOpen':/)
+
 console.log('new agent policy tests: ok')

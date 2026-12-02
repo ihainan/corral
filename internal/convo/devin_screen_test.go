@@ -503,6 +503,16 @@ func TestParseDevinModelPickerFilteredAndEdgeCases(t *testing.T) {
 	if pkt := ParseDevinModelPicker(twoCursors); !pkt.Open || pkt.Selected != -1 {
 		t.Fatalf("twoCursors = %+v, want Open=true Selected=-1", pkt)
 	}
+
+	// Real Devin 3000.16.11 filtered picker fixture: footer reads "esc clear search"
+	// instead of "esc cancel" while a search query is active.
+	real300016 := ParseDevinModelPicker(readDevinScreen(t, "14-model-picker-filtered-3000-16.txt"))
+	if !real300016.Open || real300016.Query != "SWE-2.1" || !real300016.HasSessionKey {
+		t.Fatalf("14-model-picker-filtered-3000-16 parse failed: %+v", real300016)
+	}
+	if real300016.Selected != 1 || len(real300016.Rows) != 2 || real300016.Rows[1].Name != "SWE-2.1" || real300016.Rows[1].Effort != "medium" {
+		t.Fatalf("14-model-picker-filtered-3000-16 rows/selected = %+v", real300016)
+	}
 }
 
 func TestParseDevinModelPickerRejectsNonPickerScreens(t *testing.T) {

@@ -239,6 +239,37 @@ var (
 // edit previous message"); the flow never presses a second on a screen
 // not read again.)
 
+// codexFooterEffort extracts the active reasoning effort shown on Codex's
+// bottom status line (e.g. "gpt-6.1-sol high · ~/proj" -> "high") so a
+// model-only switch can preserve the session's previous effort.
+func codexFooterEffort(screen string) string {
+	plain := sgr.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(screen), "")
+	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
+	checked := 0
+	for i := len(lines) - 1; i >= 0 && checked < 6; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		checked++
+		dot := strings.Index(line, " · ")
+		if dot <= 0 {
+			continue
+		}
+		words := strings.Fields(strings.TrimSpace(line[:dot]))
+		if len(words) >= 2 && strings.EqualFold(words[len(words)-1], "fast") {
+			words = words[:len(words)-1]
+		}
+		if len(words) >= 2 {
+			last := strings.ToLower(words[len(words)-1])
+			if freshEffortAllowed[last] {
+				return last
+			}
+		}
+	}
+	return ""
+}
+
 // codexModelFlow opens the picker; with model "" it lists the models and
 // closes it, else it takes model with effort for this session. Each press
 // is of the screen it was decided on (codexIO), its Escapes too: one only
@@ -247,6 +278,10 @@ var (
 // failure after the picker opened, it is left (undo: the same, in a while
 // of its own, the request's own may be over).
 func codexModelFlow(do, undo codexIO, model, effort string) (opts []modelOpt, err error) {
+	return codexModelFlowWithPrefer(do, undo, model, effort, "")
+}
+
+func codexModelFlowWithPrefer(do, undo codexIO, model, effort, preferEffort string) (opts []modelOpt, err error) {
 	screen, digest, err := do.look()
 	if err != nil {
 		return nil, err
@@ -453,10 +488,38 @@ func codexModelFlow(do, undo codexIO, model, effort string) (opts []modelOpt, er
 			chosenEffort = codexEffortName(cur.Label)
 		}
 	} else {
+		// User switched only the model without picking a new effort: preserve
+		// the session's current effort if the target model supports it; else
+		// prefer the target model's (default)/(current) option or cursor.
+		keep := strings.TrimSpace(preferEffort)
+		if keep == "" {
+			keep = codexFooterEffort(initialScreen)
+		}
+		picked := false
+		if keep != "" && slices.ContainsFunc(ef.options, func(o modelOpt) bool { return sameCodexEffort(o.Label, keep) }) {
+			ef, err = moveTo(ef, ef.options, func(o modelOpt) bool { return sameCodexEffort(o.Label, keep) }, ofModel)
+			if err != nil {
+				return out(err)
+			}
+			picked = true
+		} else if slices.ContainsFunc(ef.options, func(o modelOpt) bool {
+			low := strings.ToLower(o.Label)
+			return strings.Contains(low, "(default)") || strings.Contains(low, "(current)")
+		}) {
+			ef, err = moveTo(ef, ef.options, func(o modelOpt) bool {
+				low := strings.ToLower(o.Label)
+				return strings.Contains(low, "(default)") || strings.Contains(low, "(current)")
+			}, ofModel)
+			if err != nil {
+				return out(err)
+			}
+			picked = true
+		}
 		cur, ok := ef.cursor()
 		if !ok {
 			return out(errNoModel)
 		}
+		_ = picked
 		chosenEffort = codexEffortName(cur.Label)
 	}
 	before := codexModelSet(initialScreen, chosenModel, chosenEffort)
