@@ -775,7 +775,7 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     SAID_FOR: 2000,
     STALE: 3000,
     PTY_TRIES: 2,
-    TOUCH_KEYS: [],
+    PanelTouchKeys: (p) => React.createElement('PanelTouchKeysStub', p),
     document: { hidden: false },
     setTimeout,
     clearTimeout,
@@ -922,13 +922,11 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     },
     useLayoutEffect() {},
     usePrefs: () => ({ fontSize: 13, optionIsMeta: true }),
-    termScheme: () => ({ id: 'dark', theme: { background: '#000' } }),
+    termScheme: () => ({ id: 'dark', dark: true, theme: { background: '#000' } }),
+    chromeVars: () => ({}),
     isCoarse: () => true,
     t: (k) => k,
-    TOUCH_KEYS: [
-      ['enter', 'Enter', '\r'],
-      ['esc', 'Esc', '\x1b'],
-    ],
+    PanelTouchKeys: (p) => React.createElement('PanelTouchKeysStub', p),
     MAX_INPUT_CHUNK: 256 * 1024,
     PING_EVERY_MS: 25000,
     PONG_TIMEOUT_MS: 12000,
@@ -1089,9 +1087,9 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
   assert.equal(tabs[0].preview, undefined)
 
   resetPreview()
-  const [enterBtn] = findAll(tree, (el) => el.type === 'button' && el.props.className === 'convo-panelwin-key')
-  assert.ok(enterBtn, 'PaneTerminal should render touch key button when isCoarse()')
-  enterBtn.props.onClick()
+  const [touchBar] = findAll(tree, (el) => el.type === env.PanelTouchKeys)
+  assert.ok(touchBar, 'PaneTerminal should render PanelTouchKeys when isCoarse()')
+  touchBar.props.onPress('enter', '\r')
   assert.equal(pinCalls, 1, 'touch key bar click while WebSocket is closed must still pin immediately')
   assert.equal(tabs[0].preview, undefined)
   assert.equal(sentFrames.length, beforeSent, 'no WS frames sent while disconnected')
