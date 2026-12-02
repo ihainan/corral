@@ -90,6 +90,21 @@ func (s *Server) turnOutcomeFor(sess *term.Session, tr herdr.Transition, round i
 	if isCodexAgent(tr.Pane.Agent) {
 		return s.codexTurnOutcomeForPane(sess, tr.Pane)
 	}
+	if isDevinAgent(tr.Pane.Agent) {
+		return s.devinTurnOutcomeForPane(sess, tr.Pane)
+	}
+	return turnOutcome{}
+}
+
+func (s *Server) devinTurnOutcomeForPane(sess *term.Session, pane herdr.Pane) turnOutcome {
+	if s.devinConvoLastCanceled(sess.ID, pane.ID) {
+		s.suppressCurrentPaneDone(sess.ID, pane.ID)
+		return turnOutcome{interrupted: true}
+	}
+	if _, raw, ok := s.probeDevinScreen(context.Background(), sess, pane.ID); ok && convo.DevinScreenCanceled(raw) {
+		s.suppressCurrentPaneDone(sess.ID, pane.ID)
+		return turnOutcome{interrupted: true}
+	}
 	return turnOutcome{}
 }
 

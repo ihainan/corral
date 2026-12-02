@@ -453,7 +453,8 @@ func (s *Server) devinWaits(ctx context.Context, sess *term.Session, st *convoSt
 		parsed = convo.ParseDevinScreen(screen)
 	}
 	waits := err == nil && parsed.State == convo.DevinStateApproval
-	st.dvWaitAt, st.dvWaitFor, st.dvWait, st.dvWaitFail, st.dvWaitFailAt = began, who, waits, err != nil, time.Now()
+	idle := err == nil && (parsed.State == convo.DevinStateIdle || parsed.State == convo.DevinStateDraft)
+	st.dvWaitAt, st.dvWaitFor, st.dvWait, st.dvIdle, st.dvWaitFail, st.dvWaitFailAt = began, who, waits, idle, err != nil, time.Now()
 	var notifyFn func()
 	if err == nil {
 		if sess.CurrentPersistence() == "herdr" && b.Pane != "" {
@@ -471,42 +472,67 @@ func (s *Server) devinWaits(ctx context.Context, sess *term.Session, st *convoSt
 	return waits, notifyFn
 }
 
-// probeDevinApprovalScreen reads a Devin herdr pane's recent screen and returns
-// its parsed approval menu when Devin is currently showing an approval prompt.
-// Used when herdr reports done/idle for a Devin pane whose new approval layout
-// herdr did not recognize as blocked.
-func (s *Server) probeDevinApprovalScreen(ctx context.Context, sess *term.Session, pane string) (*convo.DevinApproval, bool) {
+// probeDevinScreen reads a Devin herdr pane's recent screen and returns its
+// parsed DevinScreen along with the raw screen text.
+func (s *Server) probeDevinScreen(ctx context.Context, sess *term.Session, pane string) (convo.DevinScreen, string, bool) {
 	if s == nil || sess == nil || sess.Client() == nil || pane == "" || sess.CurrentPersistence() != "herdr" {
-		return nil, false
+		return convo.DevinScreen{}, "", false
 	}
 	socket := s.herdrSocks.get(sess.ID)
 	if socket == "" {
-		return nil, false
+		return convo.DevinScreen{}, "", false
 	}
 	rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	c, err := herdr.DialWait(rctx, sess.Client(), socket, 2*time.Second)
 	if err != nil {
-		return nil, false
+		return convo.DevinScreen{}, "", false
 	}
 	screen, err := c.ReadPaneSource(rctx, pane, "recent", 60)
 	c.Close()
 	if err != nil {
 		c2, derr := herdr.DialWait(rctx, sess.Client(), socket, 2*time.Second)
 		if derr != nil {
-			return nil, false
+			return convo.DevinScreen{}, "", false
 		}
 		screen, err = c2.ReadPane(rctx, pane, 0)
 		c2.Close()
 		if err != nil {
-			return nil, false
+			return convo.DevinScreen{}, "", false
 		}
 	}
-	parsed := convo.ParseDevinScreen(screen)
-	if parsed.State != convo.DevinStateApproval || parsed.Approval == nil {
+	return convo.ParseDevinScreen(screen), screen, true
+}
+
+// probeDevinApprovalScreen reads a Devin herdr pane's recent screen and returns
+// its parsed approval menu when Devin is currently showing an approval prompt.
+// Used when herdr reports working/done/idle for a Devin pane whose new approval
+// layout herdr did not recognize as blocked.
+func (s *Server) probeDevinApprovalScreen(ctx context.Context, sess *term.Session, pane string) (*convo.DevinApproval, bool) {
+	parsed, _, ok := s.probeDevinScreen(ctx, sess, pane)
+	if !ok || parsed.State != convo.DevinStateApproval || parsed.Approval == nil {
 		return nil, false
 	}
 	return parsed.Approval, true
+}
+
+// devinConvoLastCanceled reports whether the cached Devin conversation parser
+// for (sessID, paneID) currently ends on a user-canceled tool result.
+func (s *Server) devinConvoLastCanceled(sessID, paneID string) bool {
+	if s == nil || sessID == "" || paneID == "" {
+		return false
+	}
+	st := s.convos.peek(sessID + "\x00" + paneID)
+	if st == nil {
+		return false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.agent != "devin" || st.parser == nil {
+		return false
+	}
+	d, ok := st.parser.(*convo.Devin)
+	return ok && d.LastCanceled()
 }
 
 // prepareDevinWaitNotify captures Devin transition metadata from st (which may
@@ -588,9 +614,13 @@ func (s *Server) notifyDevinWait(sess *term.Session, st *convoState, app *convo.
 }
 
 // devinPressed marks keys/text/replies sent to a Devin pane so the next poll
-// re-checks its screen immediately instead of serving a cached wait result.
+// re-checks its screen immediately instead of serving a cached wait result, and
+// clears any stale blocked override immediately.
 func (s *Server) devinPressed(sess *term.Session, pane string) {
 	s.dvPressedMap.Store(s.convoReplyKey(sess, pane), time.Now())
+	if sess != nil && sess.CurrentPersistence() == "herdr" && pane != "" {
+		s.clearPaneBlockedOverride(sess.ID, pane)
+	}
 }
 
 func (st *convoState) devinWaitKept(who string, pressed, now time.Time) (waits, ok bool) {

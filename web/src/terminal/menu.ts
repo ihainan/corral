@@ -67,36 +67,56 @@ const ownAnswer = /^(?:Type something\.?|Chat about this)$/
 
 export type Choice = { key: string; label: string; desc?: string; keys?: string[] } // (keys: what chooses it, where not its number: cursorMenu)
 
+// footerSupportsDigitKeys reports whether a menu's footer explicitly advertises
+// digit-key selection for its options (e.g. "1-4 to select", "press number to
+// pick"). Menus whose footer shows arrow/Enter hints (e.g. "enter continue · esc
+// back", "↑/↓ Navigate · enter Confirm", "Press enter to confirm") or omits digit
+// hints must be answered with arrow navigation + Enter so the backend verifies
+// the highlighted cursor row before pressing Enter. Devin's "1-4 scope" is for
+// scope cycling, not choice selection, and is explicitly excluded.
+export function footerSupportsDigitKeys(footer: string): boolean {
+  const f = footer.replace(/\b1-\d+\s+scope\b/gi, '')
+  return /\b(?:1-[2-9]\s+(?:to\s+)?(?:select|choose|pick|confirm|continue)|(?:press\s+)?(?:number|digit)s?\s+(?:to\s+)?(?:select|choose|pick|confirm))\b/i.test(f)
+}
+
 // The menu at the end of the screen's lines, read as a question of Claude
 // Code's when it is one (its hint there, and one of its own choices an
 // answer of one's own), else as any other menu.
-function menuAt(lines: string[], codex = false, wideLabel = false): { out: Choice[]; top: number; asks: boolean } {
+function menuAt(lines: string[], codex = false, wideLabel = false, rawFooter?: string): { out: Choice[]; top: number; asks: boolean } {
   if (lines.slice(-6).some((l) => describes.test(l))) {
-    const q = readMenu(lines, true)
+    const q = readMenu(lines, true, false, false, rawFooter)
     if (q.out.some((c) => ownAnswer.test(c.label))) return { ...q, asks: true }
   }
-  const m = readMenu(lines, false, codex, wideLabel)
+  const m = readMenu(lines, false, codex, wideLabel, rawFooter)
   return { ...(m.out.length || codex ? m : cursorMenu(lines)), asks: false }
 }
 
 // A list chosen from by the arrows, its rows not numbered — Claude Code's
 // first question in a new folder: "❯ No, exit" over "Yes, I trust this
-// folder", "Enter to confirm · Esc to cancel" under them. Each row chosen by
-// the arrows that take the mark to it, then Enter (11-15: the card's Enter
-// took the row marked, "No, exit", and Claude Code was gone). Only with
-// that hint under it, two to four rows, one marked, all in one column.
+// folder", "Enter to confirm · Esc to cancel" under them, or Antigravity's
+// "> Yes, I trust this folder" / "No, exit" / "↑/↓ Navigate · enter Confirm".
+// Each row is chosen by arrow keys taking the mark to it, then Enter.
 function cursorMenu(lines: string[]): { out: Choice[]; top: number } {
   const none = { out: [], top: -1 }
   let end = lines.length
   while (end > 0 && !lines[end - 1].trim()) end--
-  if (end === 0 || !/^\s*(?:Enter to confirm\b|↑\/↓\s+Navigate\s*·\s*enter\s+Confirm\b)/i.test(lines[end - 1])) return none
-  let e = end - 1
+  let footerIdx = -1
+  for (let i = end - 1; i >= 0 && end - 1 - i < 4; i--) {
+    if (!lines[i].trim()) continue
+    if (/^[\s│|]*(?:Enter to confirm\b|↑\/↓\s+Navigate\s*·\s*enter\s+Confirm\b)/i.test(lines[i])) {
+      footerIdx = i
+      break
+    }
+    if (!hintLine.test(lines[i])) break
+  }
+  if (footerIdx <= 0) return none
+  let e = footerIdx
   while (e > 0 && !lines[e - 1].trim()) e--
   const rows: { text: string; marked: boolean }[] = []
   let col = -1
   let i = e - 1
   for (; i >= 0 && rows.length <= 4; i--) {
-    const m = /^(\s*)([❯>]\s+)?(\S.*?)\s*$/.exec(lines[i])
+    const m = /^([\s│|]*)([❯>]\s+)?(\S.*?)\s*[│|]?\s*$/.exec(lines[i])
     if (!m) break
     const at = m[1].length + (m[2]?.length ?? 0)
     if (col < 0) col = at
@@ -111,10 +131,12 @@ function cursorMenu(lines: string[]): { out: Choice[]; top: number } {
 
 // The menu at the end of the screen's lines: its choices and the line it
 // begins on (told: read as a question of Claude Code's).
-function readMenu(lines: string[], told: boolean, codex = false, wideLabel = false): { out: Choice[]; top: number } {
+function readMenu(lines: string[], told: boolean, codex = false, wideLabel = false, rawFooter?: string): { out: Choice[]; top: number } {
   let end = lines.length
   while (end > 0 && !menuLine.test(lines[end - 1]) && hintLine.test(lines[end - 1]) && !goesOn(lines, end - 1) && lines.length - end < 4) end--
-  const out: Choice[] = []
+  const footer = rawFooter ?? lines.slice(end).join(' ')
+  const useDigits = footerSupportsDigitKeys(footer)
+  const rows: { key: string; label: string; desc?: string; selected: boolean }[] = []
   let marked = 0
   let top = -1
   let more: string[] = [] // (lines going on from the choice above them)
@@ -125,12 +147,12 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
         more.unshift(moreLine.exec(lines[i])![1])
         continue
       }
-      if (!told && out.length > 0 && goesBetween(lines, i, Number(out[0].key))) {
+      if (!told && rows.length > 0 && goesBetween(lines, i, Number(rows[0].key))) {
         more.unshift(lines[i].trim())
         continue
       }
       // (A blank or a rule with more choices above it: still the menu.)
-      if (told && out.length && !more.length && between.test(lines[i])) {
+      if (told && rows.length && !more.length && between.test(lines[i])) {
         let j = i - 1
         while (j >= 0 && i - j <= 3 && between.test(lines[j])) j--
         if (j >= 0 && i - j <= 3 && (menuLine.test(lines[j]) || goesOn(lines, j))) {
@@ -146,11 +168,20 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
     const desc = told && more.length ? clipped(more.join(' ')) : undefined
     more = []
     top = i
-    out.unshift({ key: m[2], label: clipped(label), ...(desc ? { desc } : {}) })
-    if (m[1]) marked++
+    const selected = !!m[1]
+    rows.unshift({ key: m[2], label: clipped(label), ...(desc ? { desc } : {}), selected })
+    if (selected) marked++
   }
-  const inOrder = out.every((c, i) => c.key === String(i + 1))
-  return out.length >= 2 && inOrder && marked === 1 ? { out, top } : { out: [], top: -1 }
+  const inOrder = rows.every((c, i) => c.key === String(i + 1))
+  if (rows.length < 2 || !inOrder || marked !== 1) return { out: [], top: -1 }
+  const at = rows.findIndex((r) => r.selected)
+  const out: Choice[] = rows.map((r, k) => ({
+    key: r.key,
+    label: r.label,
+    ...(r.desc ? { desc: r.desc } : {}),
+    ...(!useDigits ? { keys: [...Array<string>(Math.abs(k - at)).fill(k > at ? 'down' : 'up'), 'enter'] } : {}),
+  }))
+  return { out, top }
 }
 
 // asksQuestion: the menu is a question of Claude Code's (AskUserQuestion),
@@ -168,8 +199,8 @@ export function choices(text: string, agent?: string): Choice[] {
     const out = menuAt(text.split('\n'), false, agent === 'agy').out
     return out.length ? out : (devinAsk(text)?.options ?? [])
   }
-  const lines = codexLines(text)
-  return lines ? menuAt(lines, true).out : []
+  const cx = codexLinesWithFooter(text)
+  return cx ? menuAt(cx.lines, true, false, cx.footer).out : []
 }
 
 // Devin CLI approval menu parser (wide and narrow terminals):
@@ -371,7 +402,7 @@ export function devinAsk(text: string): DevinAsk | null {
 // to cancel"), wrapped to however many lines the pane's width makes them.
 // Anything else under the menu: null, no menu at the end (not even by the
 // looser hint rule others' menus are read by).
-function codexLines(text: string): string[] | null {
+function codexLinesWithFooter(text: string): { lines: string[]; footer: string } | null {
   const lines = text.split('\n')
   let last = -1
   for (let i = lines.length - 1; i >= 0 && lines.length - i <= 12; i--) {
@@ -380,13 +411,17 @@ function codexLines(text: string): string[] | null {
       break
     }
   }
-  if (last < 0) return lines
+  if (last < 0) return { lines, footer: '' }
   let end = last + 1
   while (end < lines.length && goesOn(lines, end)) end++
   const tail = lines.slice(end).map((l) => l.trim()).filter(Boolean).join(' ')
   // (Only its own phrases, between "|" and "or": anything else left over is no hint.)
   const rest = tail.replace(codexHint, ' ').replace(/[|·\s]+|\bor\b/gi, '')
-  return !rest ? lines.slice(0, end) : null
+  return !rest ? { lines: lines.slice(0, end), footer: tail } : null
+}
+
+function codexLines(text: string): string[] | null {
+  return codexLinesWithFooter(text)?.lines ?? null
 }
 // (0.167's: "enter select · esc back", 0.172's: "enter continue · esc back", "enter continue · esc skip", no "to", "·" between.)
 const codexHint = /(?:press\s+)?(?:tab|enter|esc|space|←\/→|↑\/↓)\s+(?:to\s+)?(?:add\s+notes|submit(?:\s+(?:all|answer))?|navigate(?:\s+questions)?|interrupt|confirm|continue|cancel|skip|go\s+back|back|select(?:\s+(?!or\b)(?!esc\b)[a-z]+){0,3})\b/gi

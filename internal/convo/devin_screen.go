@@ -846,6 +846,52 @@ func DevinApprovalSelectedTarget(screen string) (string, bool) {
 	return DevinApprovalOptionTarget(s.Approval.Options[s.Approval.Selected]), true
 }
 
+// DevinScreenCanceled reports whether a Devin terminal screen is currently back
+// at its idle input box with a recent user-interrupt / canceled-approval marker
+// immediately above the input box (never true while working or showing an
+// approval menu).
+func DevinScreenCanceled(screen string) bool {
+	plain := cleanMenuScreen(screen)
+	s := ParseDevinScreen(plain)
+	if s.State != DevinStateIdle && s.State != DevinStateDraft {
+		return false
+	}
+	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
+	// Walk backwards from above the input box top border (or last 16 non-empty lines).
+	boxTop := len(lines)
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.HasPrefix(lines[i], "❭") {
+			if i > 0 {
+				boxTop = i - 1
+			} else {
+				boxTop = i
+			}
+			break
+		}
+	}
+	checked := 0
+	for i := boxTop - 1; i >= 0 && checked < 8; i-- {
+		t := strings.TrimSpace(lines[i])
+		if t == "" {
+			continue
+		}
+		checked++
+		low := strings.ToLower(t)
+		if strings.Contains(low, "canceled due to user interrupt") ||
+			strings.Contains(low, "cancelled due to user interrupt") ||
+			strings.Contains(low, "interrupted by user") ||
+			low == "interrupted" || strings.HasPrefix(low, "✗ ") && (strings.Contains(low, "canceled") || strings.Contains(low, "cancelled") || strings.Contains(low, "interrupted")) {
+			return true
+		}
+		// Stop at the previous user prompt line so an older turn's interrupt
+		// cannot taint a newer completed turn.
+		if strings.HasPrefix(t, "❯ ") || strings.HasPrefix(t, "❭ ") {
+			break
+		}
+	}
+	return false
+}
+
 // DevinApprovalKeys returns the herdr-format key sequence ("up"/"down" followed
 // by "enter") to select option targetIndex (0-based) in a.
 func DevinApprovalKeys(a *DevinApproval, targetIndex int) ([]string, bool) {

@@ -12,7 +12,7 @@ const loadTS = async (rel, patch = (s) => s) => {
 }
 
 const askData = JSON.parse(readFileSync(fileURLToPath(new URL('../src/terminal/askTextData.json', import.meta.url)), 'utf8'))
-const { choices, codexAsk, promptBlock, question } = await loadTS('../src/terminal/menu.ts')
+const { choices, codexAsk, footerSupportsDigitKeys, promptBlock, question } = await loadTS('../src/terminal/menu.ts')
 const { choiceText, lasting, questionText } = await loadTS('../src/terminal/askText.ts', (s) =>
   s
     .replace("import { getLang, t } from '../i18n'", "const getLang = () => 'zh-CN'; const t = (k) => k;")
@@ -23,14 +23,24 @@ const { remeasureTerminalOnFontLoad } = await loadTS('../src/terminal/termFont.t
 const fixture = (name) =>
   readFileSync(fileURLToPath(new URL(`../../internal/web/testdata/trust-screens/${name}`, import.meta.url)), 'utf8')
 
-// 1. Codex 0.172 trust prompt -> Chinese option card (no askUnread fallback).
+// 1. Codex 0.172 trust prompt -> Chinese option card (no askUnread fallback) AND
+//    arrow+enter navigation keys (footer "enter continue · esc back" has NO digit hint!).
 const codexScreen = fixture('codex-0.172-trust.txt')
 const codexOpts = choices(codexScreen, 'codex')
 assert.deepEqual(
-  codexOpts.map((o) => ({ key: o.key, label: o.label })),
+  codexOpts.map((o) => ({ key: o.key, label: o.label, keys: o.keys })),
   [
-    { key: '1', label: 'Trust and continue' },
-    { key: '2', label: 'Back to Agent Command Center' },
+    { key: '1', label: 'Trust and continue', keys: ['enter'] },
+    { key: '2', label: 'Back to Agent Command Center', keys: ['down', 'enter'] },
+  ],
+)
+const codexAfterScreen = fixture('codex-0.172-trust-after.txt')
+const codexAfterOpts = choices(codexAfterScreen, 'codex')
+assert.deepEqual(
+  codexAfterOpts.map((o) => ({ key: o.key, label: o.label, keys: o.keys })),
+  [
+    { key: '1', label: 'Trust and continue', keys: ['enter'] },
+    { key: '2', label: 'Back to Agent Command Center', keys: ['down', 'enter'] },
   ],
 )
 const cx = codexAsk(codexScreen)
@@ -105,15 +115,16 @@ assert.match(termCSS, /\.xterm\s*\{[^}]*font-variant-ligatures:\s*none;[^}]*font
 assert.match(termCSS, /\.convo-panelwin-screen\s*\{[^}]*font-variant-ligatures:\s*none;[^}]*font-kerning:\s*none;[^}]*letter-spacing:\s*0;/, '.convo-panelwin-screen must disable ligatures/kerning and reset letter-spacing')
 assert.match(appCSS, /\.reply-screen\s*\{[^}]*font-variant-ligatures:\s*none;[^}]*font-kerning:\s*none;[^}]*letter-spacing:\s*0;/, '.reply-screen must disable ligatures/kerning and reset letter-spacing')
 
-// 4. Codex 0.172 startup update dialog -> Chinese option card with local-install warning.
+// 4. Codex 0.172 startup update dialog -> Chinese option card with local-install warning
+//    and arrow+enter keys (footer "enter continue · esc skip" has NO digit hint).
 const codexUpScreen = fixture('codex-0.172-update.txt')
 const codexUpOpts = choices(codexUpScreen, 'codex')
 assert.deepEqual(
-  codexUpOpts.map((o) => ({ key: o.key, label: o.label })),
+  codexUpOpts.map((o) => ({ key: o.key, label: o.label, keys: o.keys })),
   [
-    { key: '1', label: 'Update now (runs `npm install -g @openai/codex`)' },
-    { key: '2', label: 'Skip' },
-    { key: '3', label: 'Skip until next version' },
+    { key: '1', label: 'Update now (runs `npm install -g @openai/codex`)', keys: ['enter'] },
+    { key: '2', label: 'Skip', keys: ['down', 'enter'] },
+    { key: '3', label: 'Skip until next version', keys: ['down', 'down', 'enter'] },
   ],
 )
 const cxUp = codexAsk(codexUpScreen)
@@ -130,6 +141,10 @@ assert.equal(lasting(codexUpOpts[2].label), undefined)
 const claudeAppScreen = fixture('claude-approval-2.1.334.txt')
 const claudeAppOpts = choices(claudeAppScreen, 'claude')
 assert.equal(claudeAppOpts.length, 4)
+assert.deepEqual(
+  claudeAppOpts.map((o) => o.keys),
+  [['enter'], ['down', 'enter'], ['down', 'down', 'enter'], ['down', 'down', 'down', 'enter']],
+)
 assert.equal(choiceText(claudeAppOpts[0].label).text, '允许这一次')
 assert.equal(choiceText(claudeAppOpts[1].label).text, '允许，以后在这个项目里访问 /work/proj 不再问')
 assert.equal(choiceText(claudeAppOpts[2].label).text, '允许，并切到自动模式')
@@ -138,9 +153,41 @@ const claudeAppBlock = promptBlock(claudeAppScreen)
 assert.ok(claudeAppBlock && claudeAppBlock.head === 'Bash command', 'Claude 2.1.334 approval must parse promptBlock')
 assert.equal(question(claudeAppScreen), 'Do you want to proceed?')
 
+// 5b. Hint-driven digit vs arrow+enter selection: only footers explicitly
+//     advertising digit-key option selection omit keys (send digit keys).
+assert.equal(footerSupportsDigitKeys('enter continue · esc back'), false)
+assert.equal(footerSupportsDigitKeys('↑/↓ Navigate · enter Confirm'), false)
+assert.equal(footerSupportsDigitKeys('↑↓ select · ←→ 1-4 scope · e edit · ↵ confirm · esc cancel'), false)
+assert.equal(footerSupportsDigitKeys('1-3 to select · esc cancel'), true)
+const digitMenu = ['Choose one?', '❯ 1. Alpha', '  2. Beta', '1-2 to select · esc cancel'].join('\n')
+assert.deepEqual(
+  choices(digitMenu, 'claude').map((o) => ({ key: o.key, keys: o.keys })),
+  [
+    { key: '1', keys: undefined },
+    { key: '2', keys: undefined },
+  ],
+)
+
+// 5c. Antigravity trust prompt with trailing border/status line still parses as cursorMenu.
+const agyBoxed = agyScreen.trimEnd() + '\n╰──────────────────────────────────────╯\n'
+assert.deepEqual(
+  choices(agyBoxed, 'agy').map((o) => ({ key: o.key, label: o.label, keys: o.keys })),
+  [
+    { key: '1', label: 'Yes, I trust this folder', keys: ['enter'] },
+    { key: '2', label: 'No, exit', keys: ['down', 'enter'] },
+  ],
+)
+
 // 6. Approval card amend input height & bottom button clipping guards (CSS).
 assert.match(termCSS, /\.convo-ask-amend \.input\s*\{[^}]*flex:\s*none;[^}]*min-height:\s*36px;/, 'amend input must override flex:1 in column layout so it is not squashed to 23px')
 assert.match(termCSS, /@media \(pointer: coarse\)\s*\{\s*\.convo-ask-amend \.input\s*\{\s*min-height:\s*44px;/, 'amend input must be 44px tall on touch devices')
 assert.match(termCSS, /\.convo-dock-ask > \*\s*\{\s*flex:\s*none;\s*\}/, 'dock ask card must not shrink and clip its bottom action row')
+
+// 7. Review #7: NewAgentDialog only resets idempotency key when closed === true,
+//    and advises refreshing to check when closed is absent/uncertain.
+const newAgentSrc = readFileSync(fileURLToPath(new URL('../src/terminal/newAgent.tsx', import.meta.url)), 'utf8')
+assert.match(newAgentSrc, /if \(err\.extra\.closed === true\) keyFor\.sig = ''/, 'must only reset idempotency key when closed === true')
+assert.doesNotMatch(newAgentSrc, /err\.extra\.closed !== false\) keyFor\.sig = ''/, 'must not reset idempotency key when closed is absent')
+assert.match(newAgentSrc, /newAgent\.checkStarted/, 'must prompt user to refresh/check when closed is absent')
 
 console.log('trust cards & embedded terminal spacing tests: ok')

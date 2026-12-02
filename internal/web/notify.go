@@ -661,6 +661,9 @@ func (s *Server) noteHerdrPaneEvent(sessionID, event string, data json.RawMessag
 	}
 	if isInput {
 		s.notePaneInput(sessionID, pid)
+		if rs := s.herdrSocks.roundsOf(sessionID); rs != nil {
+			rs.noteTerminalInput(pid)
+		}
 	} else if isClosed {
 		s.forgetPaneWait(sessionID, pid)
 	}
@@ -846,6 +849,16 @@ func (w *waitKindTracker) clearOverrideBlocked(pane string) {
 	}
 }
 
+func (w *waitKindTracker) hasOverrideBlocked(pane string) bool {
+	if w == nil || pane == "" {
+		return false
+	}
+	w.mu.Lock()
+	ok := w.overrideBlocked[pane] != ""
+	w.mu.Unlock()
+	return ok
+}
+
 func (w *waitKindTracker) isStartupConfirm(pane string) bool {
 	if w == nil || pane == "" {
 		return false
@@ -869,16 +882,13 @@ func (w *waitKindTracker) decorate(sum *herdrSummary) {
 		for ai := range sum.Workspaces[wi].Agents {
 			a := &sum.Workspaces[wi].Agents[ai]
 			if k := w.overrideBlocked[a.PaneID]; k != "" {
-				if a.Status == herdr.StatusDone || a.Status == herdr.StatusIdle {
+				if a.Status == herdr.StatusWorking || a.Status == herdr.StatusDone || a.Status == herdr.StatusIdle {
 					a.Status = herdr.StatusBlocked
 					a.WaitKind = k
 					continue
 				}
-				// Do not delete w.overrideBlocked here: decorate() is also called
-				// when poke()/again() replays a stale *last snapshot (e.g. still
-				// StatusWorking) right before the new StatusDone snapshot arrives.
-				// Real forward transitions (StatusWorking/StatusGone) and live
-				// screen probes clear overrideBlocked explicitly via clearOverrideBlocked.
+				// Real forward transitions (StatusGone) and live screen probes
+				// / devinPressed clear overrideBlocked explicitly.
 			}
 			if a.Status == herdr.StatusBlocked {
 				if k := w.kinds[a.PaneID]; k != "" {
@@ -939,6 +949,24 @@ func (s *Server) notePaneStartupWait(sessionID, paneID string) {
 	}
 	if rs := s.herdrSocks.roundsOf(sessionID); rs != nil {
 		rs.noteStartupWait(paneID)
+	}
+}
+
+func (s *Server) notePaneStartupAnswered(sessionID, paneID string) {
+	if s == nil || sessionID == "" || paneID == "" {
+		return
+	}
+	if rs := s.herdrSocks.roundsOf(sessionID); rs != nil {
+		rs.noteStartupAnswered(paneID)
+	}
+}
+
+func (s *Server) suppressCurrentPaneDone(sessionID, paneID string) {
+	if s == nil || sessionID == "" || paneID == "" {
+		return
+	}
+	if rs := s.herdrSocks.roundsOf(sessionID); rs != nil {
+		rs.suppressCurrentDone(paneID)
 	}
 }
 

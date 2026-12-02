@@ -20,16 +20,29 @@ assert.equal(
   true,
 )
 
-// 2. Whitespace/newline normalized match -> still recognized.
+// 2. Review #5: Draft comparison is verbatim (never collapses whitespace!).
+//    Changing `printf "a  b"` to `printf "a b"` must NOT match or auto-clear.
 assert.equal(
   isInterruptedReturnedDraft({
     agent: 'claude',
     bind: recent.bind,
-    draft: 'line one line two',
-    recent: { ...recent, text: 'line one\n  line two' },
+    draft: 'printf "a b"',
+    recent: { ...recent, text: 'printf "a  b"' },
+    now,
+  }),
+  false,
+  'whitespace edit (`printf "a  b"` -> `printf "a b"`) must NOT be auto-cleared',
+)
+assert.equal(
+  isInterruptedReturnedDraft({
+    agent: 'claude',
+    bind: recent.bind,
+    draft: 'printf "a  b"',
+    recent: { ...recent, text: 'printf "a  b"' },
     now,
   }),
   true,
+  'exact verbatim match including double spaces must match',
 )
 
 // 3. User-edited drafts (shortened prefix >=80 chars) and truncated drafts must NOT be auto-cleared.
@@ -136,19 +149,50 @@ assert.equal(
   true,
   'withdrawn early-interrupted turn with lone user message must show interrupted note',
 )
-// Normal completed turn (assistant reply arrived after interrupt) -> must NOT show interrupted note.
+// 8. Review #6: Late-arriving assistant tool calls, thinking blocks, or partial
+//    text after pressing Stop must NOT hide the local "[Request interrupted by user]"
+//    marker — only an explicit normal turn completion (turnCompleted=true) hides it.
 assert.equal(
   shouldShowLocalInterruptNote({
     bind: recent.bind,
     recent: { ...recent, text: 'do something slow', afterSeq: 4 },
     entries: [
       { seq: 5, role: 'user', parts: [{ text: 'do something slow' }] },
-      { seq: 6, role: 'assistant', parts: [{ text: 'Done!' }] },
+      { seq: 6, role: 'assistant', parts: [{ kind: 'thinking', text: 'planning...' }, { kind: 'tool' }] },
     ],
     working: false,
+    turnCompleted: false,
+  }),
+  true,
+  'late assistant tool call / thinking after stop must NOT hide interrupted note',
+)
+assert.equal(
+  shouldShowLocalInterruptNote({
+    bind: recent.bind,
+    recent: { ...recent, text: 'do something slow', afterSeq: 4 },
+    entries: [
+      { seq: 5, role: 'user', parts: [{ text: 'do something slow' }] },
+      { seq: 6, role: 'assistant', parts: [{ kind: 'text', text: 'partial output before stop' }] },
+    ],
+    working: false,
+    turnCompleted: false,
+  }),
+  true,
+  'partial assistant output after stop must NOT hide interrupted note',
+)
+assert.equal(
+  shouldShowLocalInterruptNote({
+    bind: recent.bind,
+    recent: { ...recent, text: 'do something slow', afterSeq: 4 },
+    entries: [
+      { seq: 5, role: 'user', parts: [{ text: 'do something slow' }] },
+      { seq: 6, role: 'assistant', parts: [{ kind: 'text', text: 'Done!' }] },
+    ],
+    working: false,
+    turnCompleted: true,
   }),
   false,
-  'normal completed turn with assistant reply must NOT show interrupted note',
+  'explicit normal turn completion (turnCompleted=true) MUST hide interrupted note',
 )
 
 console.log('interrupt draft & marker tests: ok')

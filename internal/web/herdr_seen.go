@@ -75,15 +75,20 @@ type seenRounds struct {
 	quiet   map[string]seenCheck
 
 	// suppressed: pane → round of "done" that must stay idle (interrupted turn
-	// or startup/trust dialog, never "done"). suppressUntil arms suppression
-	// for the next "done" round; startupWait marks a pane currently blocked on
-	// a trust/startup dialog; hadActivity records panes that already had a real
-	// session, completed turn, or user message so a later tool approval missing
+	// or startup/trust dialog, never "done"). suppressUntil arms timed
+	// suppression for an interrupt; startupWait marks a pane currently blocked
+	// on a trust/update/login startup dialog; startupPhase stays true from that
+	// startup dialog across intermediate working/idle/done transitions until the
+	// user sends their first real message (or a normal approval appears);
+	// hadActivity records panes that already had a real session, normal dialog,
+	// completed turn, or user message so a later tool approval missing
 	// agent_session in herdr is never mistaken for a startup trust prompt.
-	suppressed    map[string]int64
-	suppressUntil map[string]time.Time
-	startupWait   map[string]bool
-	hadActivity   map[string]bool
+	suppressed        map[string]int64
+	suppressUntil     map[string]time.Time
+	startupWait       map[string]bool
+	startupPhase      map[string]bool
+	startupAnsweredAt map[string]time.Time
+	hadActivity       map[string]bool
 }
 
 // seenCheck: a round of "done" whose log is read for, and its mark when
@@ -154,7 +159,7 @@ func (r *seenRounds) next(pane, status, session, mark string) seenRound {
 	r.n++
 	x := seenRound{status: status, session: session, n: r.n, mark: mark}
 	r.at[pane] = x
-	if session != "" || status == herdr.StatusDone {
+	if !r.startupPhase[pane] && (session != "" || status == herdr.StatusDone) {
 		if r.hadActivity == nil {
 			r.hadActivity = map[string]bool{}
 		}
@@ -163,16 +168,16 @@ func (r *seenRounds) next(pane, status, session, mark string) seenRound {
 	delete(r.quiet, pane) // (of a round over)
 	if had && was.status == herdr.StatusBlocked && status != herdr.StatusBlocked && r.startupWait[pane] {
 		delete(r.startupWait, pane)
-		switch status {
-		case herdr.StatusDone:
+		if r.startupPhase == nil {
+			r.startupPhase = map[string]bool{}
+		}
+		r.startupPhase[pane] = true
+		if r.startupAnsweredAt == nil {
+			r.startupAnsweredAt = map[string]time.Time{}
+		}
+		r.startupAnsweredAt[pane] = time.Now()
+		if status == herdr.StatusDone {
 			setMs(&r.suppressed, pane, x.n)
-			delete(r.suppressUntil, pane)
-		case herdr.StatusWorking:
-			if r.suppressUntil == nil {
-				r.suppressUntil = map[string]time.Time{}
-			}
-			r.suppressUntil[pane] = time.Now().Add(20 * time.Second)
-		case herdr.StatusIdle:
 			delete(r.suppressUntil, pane)
 		}
 	}
@@ -180,7 +185,10 @@ func (r *seenRounds) next(pane, status, session, mark string) seenRound {
 		delete(r.suppressUntil, pane)
 	}
 	if status == herdr.StatusDone {
-		if until, armed := r.suppressUntil[pane]; armed {
+		if r.startupPhase[pane] {
+			setMs(&r.suppressed, pane, x.n)
+			delete(r.suppressUntil, pane)
+		} else if until, armed := r.suppressUntil[pane]; armed {
 			delete(r.suppressUntil, pane)
 			if time.Now().Before(until) {
 				setMs(&r.suppressed, pane, x.n)
@@ -212,11 +220,14 @@ func (r *seenRounds) forget(pane string) {
 	delete(r.suppressed, pane)
 	delete(r.suppressUntil, pane)
 	delete(r.startupWait, pane)
+	delete(r.startupPhase, pane)
+	delete(r.startupAnsweredAt, pane)
 	delete(r.hadActivity, pane)
 }
 
-// noteStartupWait marks pane as currently waiting on a startup/trust dialog so
-// answering it does not flash "done" or send a completion notification.
+// noteStartupWait marks pane as currently waiting on a startup/trust/update
+// dialog so answering it suppresses "done" until the user sends their first
+// real message.
 func (r *seenRounds) noteStartupWait(pane string) {
 	if r == nil || pane == "" {
 		return
@@ -225,8 +236,41 @@ func (r *seenRounds) noteStartupWait(pane string) {
 	if r.startupWait == nil {
 		r.startupWait = map[string]bool{}
 	}
+	if r.startupPhase == nil {
+		r.startupPhase = map[string]bool{}
+	}
 	r.startupWait[pane] = true
+	r.startupPhase[pane] = true
 	r.mu.Unlock()
+}
+
+// noteStartupAnswered records that a startup prompt (trust/update/relogin) was
+// just answered on pane. Suppression stays armed across intermediate working,
+// idle, and done transitions until the user sends their first real message.
+func (r *seenRounds) noteStartupAnswered(pane string) {
+	if r == nil || pane == "" {
+		return
+	}
+	r.mu.Lock()
+	if r.startupPhase == nil {
+		r.startupPhase = map[string]bool{}
+	}
+	if r.startupAnsweredAt == nil {
+		r.startupAnsweredAt = map[string]time.Time{}
+	}
+	delete(r.startupWait, pane)
+	r.startupPhase[pane] = true
+	r.startupAnsweredAt[pane] = time.Now()
+	poked := false
+	if x, ok := r.at[pane]; ok && x.status == herdr.StatusDone && x.n != 0 && r.suppressed[pane] != x.n {
+		setMs(&r.suppressed, pane, x.n)
+		poked = true
+	}
+	poke := r.poke
+	r.mu.Unlock()
+	if poked && poke != nil {
+		poke()
+	}
 }
 
 // noteStartupWaitIfFresh marks pane as waiting on a startup dialog only when
@@ -245,18 +289,77 @@ func (r *seenRounds) noteStartupWaitIfFresh(pane, session string) {
 	if r.startupWait == nil {
 		r.startupWait = map[string]bool{}
 	}
+	if r.startupPhase == nil {
+		r.startupPhase = map[string]bool{}
+	}
 	r.startupWait[pane] = true
+	r.startupPhase[pane] = true
 }
 
-// clearStartupWait clears startupWait for pane once the screen is classified
-// as a real approval/question/plan rather than a startup confirmation dialog.
+// clearStartupWait clears startupWait and startupPhase for pane once the screen
+// is classified as a real approval/question/plan rather than a startup dialog,
+// and records hadActivity so subsequent snapshots without agent_session cannot
+// re-arm startupWait.
 func (r *seenRounds) clearStartupWait(pane string) {
 	if r == nil || pane == "" {
 		return
 	}
 	r.mu.Lock()
 	delete(r.startupWait, pane)
+	delete(r.startupPhase, pane)
+	delete(r.startupAnsweredAt, pane)
+	delete(r.suppressUntil, pane)
+	if r.hadActivity == nil {
+		r.hadActivity = map[string]bool{}
+	}
+	r.hadActivity[pane] = true
 	r.mu.Unlock()
+}
+
+// noteTerminalInput clears startupPhase when the user types directly into the
+// terminal AFTER the startup dialog has already closed (never while still on
+// the startup dialog or immediately during its answer keys).
+func (r *seenRounds) noteTerminalInput(pane string) {
+	if r == nil || pane == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.startupPhase[pane] || r.startupWait[pane] {
+		return
+	}
+	if x, ok := r.at[pane]; ok && x.status == herdr.StatusBlocked {
+		return
+	}
+	if at, ok := r.startupAnsweredAt[pane]; ok && time.Since(at) < 1500*time.Millisecond {
+		return
+	}
+	delete(r.startupPhase, pane)
+	delete(r.startupAnsweredAt, pane)
+	delete(r.suppressUntil, pane)
+	if r.hadActivity == nil {
+		r.hadActivity = map[string]bool{}
+	}
+	r.hadActivity[pane] = true
+}
+
+// suppressCurrentDone suppresses pane's current "done" round (keeping it idle
+// without arming future suppression for the next turn).
+func (r *seenRounds) suppressCurrentDone(pane string) {
+	if r == nil || pane == "" {
+		return
+	}
+	r.mu.Lock()
+	poked := false
+	if x, ok := r.at[pane]; ok && x.status == herdr.StatusDone && x.n != 0 && r.suppressed[pane] != x.n {
+		setMs(&r.suppressed, pane, x.n)
+		poked = true
+	}
+	poke := r.poke
+	r.mu.Unlock()
+	if poked && poke != nil {
+		poke()
+	}
 }
 
 // suppressNextDone ensures the next "done" round (within ttl) for pane is
@@ -296,6 +399,8 @@ func (r *seenRounds) clearSuppress(pane string) {
 	r.mu.Lock()
 	delete(r.suppressUntil, pane)
 	delete(r.startupWait, pane)
+	delete(r.startupPhase, pane)
+	delete(r.startupAnsweredAt, pane)
 	if r.hadActivity == nil {
 		r.hadActivity = map[string]bool{}
 	}

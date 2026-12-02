@@ -14,8 +14,11 @@ export interface RecentInterrupt {
   afterSeq: number
 }
 
+// normalizeDraftCompare preserves all whitespace verbatim (only normalizing
+// CRLF line endings) so edits that change whitespace (e.g. `printf "a  b"` ->
+// `printf "a b"`) are never mistaken for an untouched returned draft.
 export function normalizeDraftCompare(s: string): string {
-  return s.replace(/\s+/g, ' ').trim()
+  return s.replace(/\r\n?/g, '\n')
 }
 
 const ZERO_SESSION = '00000000-0000-0000-0000-000000000000'
@@ -60,7 +63,7 @@ export interface EntryLikeForInterrupt {
   seq: number
   role: string
   gone?: boolean
-  parts: { text?: string }[]
+  parts: { kind?: string; text?: string }[]
 }
 
 function entryUserText(e: EntryLikeForInterrupt): string {
@@ -70,47 +73,40 @@ function entryUserText(e: EntryLikeForInterrupt): string {
 // shouldShowLocalInterruptNote reports whether the UI should display a local
 // "[Request interrupted by user]" note because the user just interrupted this
 // bound process and the agent's log did not write an explicit interrupt note
-// (e.g. Claude Code 2.1.334 interrupted before producing output, leaving only
-// the lone user message with no assistant reply and no interrupted marker).
+// (e.g. Claude Code 2.1.334 interrupted before producing output, or OpenCode
+// interrupted mid-stream).
+//
+// Only hides the local marker when:
+//  - the agent's log itself wrote an explicit interrupt note,
+//  - a new user turn started after the interrupt, OR
+//  - an explicit normal turn completion (turnCompleted=true) occurred.
+// Late-arriving assistant tool calls, thinking blocks, or partial output after
+// pressing Stop do NOT count as a normal turn completion.
 export function shouldShowLocalInterruptNote(input: {
   bind: string
   recent: RecentInterrupt | null
   entries: EntryLikeForInterrupt[]
   working: boolean
+  turnCompleted?: boolean
 }): boolean {
-  const { bind, recent, entries, working } = input
-  if (!recent || !sameInterruptBind(recent.bind, bind) || working) return false
-  const sentNorm = normalizeDraftCompare(recent.text)
+  const { bind, recent, entries, working, turnCompleted = false } = input
+  if (!recent || !sameInterruptBind(recent.bind, bind) || working || turnCompleted) return false
+  const sentExact = normalizeDraftCompare(recent.text)
   let usersAfter = 0
-  let matchedLateUserSeq: number | null = null
   for (let i = entries.length - 1; i >= 0; i--) {
     const e = entries[i]
     if (e.gone) continue
     if (e.seq >= recent.afterSeq && e.role === 'note' && e.parts.some((p) => isInterruptNoteText(p.text))) {
       return false
     }
-    if (e.seq > recent.afterSeq && e.role === 'assistant') {
-      // A real assistant reply arrived after the interrupt: normal completed turn.
-      return false
-    }
     if (e.seq > recent.afterSeq && e.role === 'user') {
       usersAfter++
       // Allow the interrupted turn's own user message arriving in the log
       // slightly after press('stop') was clicked, provided it matches the
-      // interrupted message text and has no assistant reply after it.
-      if (usersAfter === 1 && sentNorm && entryUserText(e) === sentNorm) {
-        matchedLateUserSeq = e.seq
-      } else {
+      // interrupted message text verbatim.
+      if (!(usersAfter === 1 && sentExact && entryUserText(e) === sentExact)) {
         return false
       }
-    }
-  }
-  if (matchedLateUserSeq !== null) {
-    // Double-check no assistant entry exists after that late-arriving user message.
-    for (let i = entries.length - 1; i >= 0; i--) {
-      const e = entries[i]
-      if (e.gone || e.seq <= matchedLateUserSeq) continue
-      if (e.role === 'assistant') return false
     }
   }
   return true

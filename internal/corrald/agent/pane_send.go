@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/proto"
 	"github.com/ihainan/corral/internal/herdr/wire"
 )
@@ -25,9 +26,8 @@ const (
 
 	// Timings preserved verbatim from convoGated (Claude Code, Codex, agy, and
 	// OpenCode are sensitive to paste/key/screen pacing).
-	gatedPastePause       = 300 * time.Millisecond
-	gatedKeyPause         = 300 * time.Millisecond
-	gatedDevinCursorPause = 150 * time.Millisecond
+	gatedPastePause = 300 * time.Millisecond
+	gatedKeyPause   = 300 * time.Millisecond
 	gatedPalettePause     = 300 * time.Millisecond
 	gatedScreenPause      = 700 * time.Millisecond
 	gatedPollStep         = 100 * time.Millisecond
@@ -249,14 +249,14 @@ func allCharsIn(s string, fn func(byte) bool) bool {
 }
 
 type parsedGate struct {
-	gate      string
-	cx        bool
-	cxplan    bool
-	oc        string
-	agy       string
-	dv        string
-	dvWant    string
-	dvWantBad bool
+	gate        string
+	cx          bool
+	cxplan      bool
+	oc          string
+	agy         string
+	dv          string
+	menuWant    string
+	menuWantBad bool
 }
 
 func parseGate(raw string) parsedGate {
@@ -289,17 +289,18 @@ func parseGate(raw string) parsedGate {
 		g.gate = "free"
 	case strings.HasPrefix(g.gate, "dreply:"):
 		g.dv = "reply"
-		rest := strings.TrimPrefix(g.gate, "dreply:")
-		if dig, hexLabel, ok := strings.Cut(rest, ":"); ok {
+		g.gate = "reply:" + strings.TrimPrefix(g.gate, "dreply:")
+	}
+	if strings.HasPrefix(g.gate, "reply:") {
+		rest := strings.TrimPrefix(g.gate, "reply:")
+		if dig, hexTarget, ok := strings.Cut(rest, ":"); ok {
 			g.gate = "reply:" + dig
-			b, err := hex.DecodeString(hexLabel)
+			b, err := hex.DecodeString(hexTarget)
 			if err != nil || len(b) == 0 {
-				g.dvWantBad = true
+				g.menuWantBad = true
 			} else {
-				g.dvWant = string(b)
+				g.menuWant = string(b)
 			}
-		} else {
-			g.gate = "reply:" + rest
 		}
 	}
 	return g
@@ -344,7 +345,7 @@ type gatedRun struct {
 // Send executes a single gated pane send/key/answer operation.
 func (ps *PaneSender) Send(ctx context.Context, p proto.PaneSendParams) proto.PaneSendResult {
 	pg := parseGate(p.Gate)
-	if pg.dvWantBad {
+	if pg.menuWantBad {
 		return proto.PaneSendResult{Exit: 4}
 	}
 	rd := p.Read
@@ -1124,31 +1125,39 @@ func (r *gatedRun) nextBufName() string {
 	return fmt.Sprintf("corral-send-%d-%d", os.Getpid(), r.ps.bufSeq.Add(1))
 }
 
-// checkDevinReplyEnter re-reads Devin's live screen right before pressing the
-// final Enter on an approval menu and verifies by option label text (not
-// position) that the cursor still highlights the exact option the user chose.
-// On any mismatch or unread screen it returns exit 20 without pressing Enter or Esc.
-func (r *gatedRun) checkDevinReplyEnter(moved bool) int {
-	if r.pg.dvWant == "" {
-		return 20
-	}
-	if moved {
-		if !r.sleep(gatedDevinCursorPause) {
-			return 6
-		}
-	}
-	if !r.front() {
+var errMenuNotInFront = errors.New("pane agent not in front")
+
+// sendReplyMenuEnter routes every approval/choice-menu Enter through the single
+// unified convo.PressMenuEnter verifier: re-checks front process, re-reads the
+// live screen, verifies the highlighted item's exact name + scope matches
+// r.pg.menuWant, and only then invokes sendEnter.
+func (r *gatedRun) sendReplyMenuEnter(moved bool, sendEnter func(context.Context) error) int {
+	err := convo.PressMenuEnter(
+		r.ctx,
+		r.pg.menuWant,
+		moved,
+		func(ctx context.Context) (string, error) {
+			if !r.front() {
+				return "", errMenuNotInFront
+			}
+			raw, ok := r.readPlainScreen(false)
+			if !ok {
+				return "", convo.ErrMenuChanged
+			}
+			return string(raw), nil
+		},
+		sendEnter,
+	)
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, errMenuNotInFront):
 		return 3
-	}
-	raw, ok := r.readPlainScreen(false)
-	if !ok {
+	case errors.Is(err, convo.ErrMenuChanged):
 		return 20
+	default:
+		return 6
 	}
-	sel, ok := devinApprovalSelectedTarget(raw)
-	if !ok || !devinApprovalTargetMatches(sel, r.pg.dvWant) {
-		return 20
-	}
-	return 0
 }
 
 func (r *gatedRun) runTmux() proto.PaneSendResult {
@@ -1172,10 +1181,14 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 				}
 				continue
 			}
-			if r.pg.dv == "reply" && (k == "Enter" || k == "enter") {
-				if code := r.checkDevinReplyEnter(moved); code != 0 {
+			if strings.HasPrefix(r.pg.gate, "reply:") && (k == "Enter" || k == "enter") && (r.pg.menuWant != "" || r.pg.dv == "reply") {
+				if code := r.sendReplyMenuEnter(moved, func(ctx context.Context) error {
+					return r.ps.tmux.SendKey(ctx, r.actionCap, r.p.Pane, k)
+				}); code != 0 {
 					return proto.PaneSendResult{Exit: code}
 				}
+				moved = true
+				continue
 			}
 			if err := r.ps.tmux.SendKey(r.ctx, r.actionCap, r.p.Pane, k); err != nil {
 				return proto.PaneSendResult{Exit: 6}
@@ -1276,10 +1289,14 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 				}
 				continue
 			}
-			if r.pg.dv == "reply" && (k == "enter" || k == "Enter") {
-				if code := r.checkDevinReplyEnter(moved); code != 0 {
+			if strings.HasPrefix(r.pg.gate, "reply:") && (k == "enter" || k == "Enter") && (r.pg.menuWant != "" || r.pg.dv == "reply") {
+				if code := r.sendReplyMenuEnter(moved, func(ctx context.Context) error {
+					return r.ps.herdr.SendKeys(ctx, r.actionCap, r.p.Socket, r.p.Pane, []string{k})
+				}); code != 0 {
 					return proto.PaneSendResult{Exit: code}
 				}
+				moved = true
+				continue
 			}
 			if k == "shift+tab" {
 				if err := r.ps.herdr.SendText(r.ctx, r.actionCap, r.p.Socket, r.p.Pane, "\x1b[Z"); err != nil {

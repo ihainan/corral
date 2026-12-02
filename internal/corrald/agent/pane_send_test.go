@@ -1521,3 +1521,18 @@ func TestDevinLocateCustomDataDirDoesNotFallBackToDefaultDB(t *testing.T) {
 		t.Fatalf("expected custom sessions.db %q, got %q", customDB, out2)
 	}
 }
+
+func TestParseGateUnifiedReplyMenuTargetAllAgents(t *testing.T) {
+	want := "2. Back to Agent Command Center"
+	wantHex := hex.EncodeToString([]byte(want))
+	for _, prefix := range []string{"reply", "creply", "preply", "areply", "dreply"} {
+		g := parseGate(prefix + ":0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:" + wantHex)
+		if g.menuWantBad || g.menuWant != want || g.gate != "reply:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" {
+			t.Fatalf("parseGate(%s) = %+v, want menuWant=%q", prefix, g, want)
+		}
+	}
+	bad := parseGate("creply:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:not-hex")
+	if !bad.menuWantBad {
+		t.Fatalf("invalid hex target must set menuWantBad: %+v", bad)
+	}
+}

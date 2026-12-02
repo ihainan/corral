@@ -2171,10 +2171,11 @@ type convoState struct {
 	agyQueued     []convo.Queued
 	agyWaitFail   bool
 	agyWaitFailAt time.Time
-	// (A Devin CLI pane: whether its live screen showed an approval menu.)
+	// (A Devin CLI pane: whether its live screen showed an approval menu or idle input.)
 	dvWaitAt     time.Time
 	dvWaitFor    string
 	dvWait       bool
+	dvIdle       bool
 	dvWaitFail   bool
 	dvWaitFailAt time.Time
 	// (An Antigravity CLI conversation: last read of step_type=17 ERROR_MESSAGE rows from conversations/<sid>.db.)
@@ -2791,6 +2792,16 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 		}
 		if waits {
 			st.status = "waiting:permission prompt"
+		} else if st.dvIdle && st.status == "busy" {
+			if d, ok := st.parser.(*convo.Devin); ok && (d.LastKind() == "r" || d.LastRejected() || d.LastCanceled()) {
+				st.status = "idle"
+			}
+		}
+		if d, ok := st.parser.(*convo.Devin); ok && d.LastCanceled() && sess.CurrentPersistence() == "herdr" && st.bind.Pane != "" {
+			paneID := st.bind.Pane
+			postUnlock = append(postUnlock, func() {
+				s.suppressCurrentPaneDone(sess.ID, paneID)
+			})
 		}
 	}
 	ans.Available, ans.Gen, ans.Rev, ans.Older, ans.More, ans.AgentStatus = true, st.gen, st.parser.Rev(), st.older, more, st.status
@@ -6273,6 +6284,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	}()
 	ended.Add(1)
 	gate := ""
+	menuWant := ""
 	switch {
 	case what == "reply":
 		gate = "reply:" + b.Digest
@@ -6284,14 +6296,18 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		} else if front.agent == "agy" {
 			gate = "a" + gate // (its input box is absent while it waits for an answer)
 		} else if front.agent == "devin" {
-			// Devin CLI: re-read screen before pressing approval keys to verify
-			// the exact same approval menu, cursor, and command/diff are still shown.
 			if len(b.Keys) == 0 {
 				ended.Done()
 				reason = "bad_request"
 				writeError(w, http.StatusBadRequest, "bad_request", "Devin approval replies require option keys or esc")
 				return
 			}
+			gate = "d" + gate // (dreply:<digest>[:<hex-target>]: input box absent, screen digest unchanged, cursor re-checked before Enter)
+		}
+		// Any approval/choice-menu Enter reply (and every Devin reply) resolves
+		// the exact expected target (name + scope) from the live screen so every
+		// backend path (corrald, tmux, SSH fallback) verifies via convo.PressMenuEnter.
+		if len(b.Keys) > 0 && (front.agent == "devin" || keysHasEnter(b.Keys)) {
 			sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
 			res, err := sshx.Exec(sctx, sess.Client(), convoScreenCommand(sess.CurrentPersistence(), b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 			scancel()
@@ -6307,16 +6323,16 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 				writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 				return
 			}
-			wantLabel, code, msg, ok := devinReplyMatchesScreen(res.Out, b.Digest, b.Keys)
+			wantTarget, code, msg, ok := replyMenuTargetForScreen(front.agent, res.Out, b.Digest, b.Keys)
 			if !ok {
 				ended.Done()
 				reason = code
 				writeError(w, http.StatusConflict, code, msg)
 				return
 			}
-			gate = "d" + gate // (dreply:<digest>[:<hex-label>]: input box absent, screen digest unchanged, cursor re-checked before Enter)
-			if wantLabel != "" {
-				gate += ":" + hex.EncodeToString([]byte(wantLabel))
+			if wantTarget != "" {
+				menuWant = wantTarget
+				gate += ":" + hex.EncodeToString([]byte(wantTarget))
 			}
 		}
 	case front.agent == "devin" && what == "send":
@@ -6658,6 +6674,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		Release:   done,
 		AwaitSlot: pressSlotWait(what),
 		What:      what,
+		MenuWant:  menuWant,
 	})
 	var exitErr *sshx.ExitError
 	switch {
@@ -6668,10 +6685,12 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			switch what {
 			case "interrupt":
 				s.suppressPaneDone(sess.ID, b.Pane, 20*time.Second)
-			case "send":
+			case "send", "command", "send_now":
 				s.clearPaneDoneSuppress(sess.ID, b.Pane)
 			case "reply":
 				if b.Session == convoNoSession || (front != nil && front.log == "") {
+					s.notePaneStartupAnswered(sess.ID, b.Pane)
+				} else if front != nil && front.agent == "devin" && len(b.Keys) == 1 && b.Keys[0] == "esc" {
 					s.suppressPaneDone(sess.ID, b.Pane, 20*time.Second)
 				}
 			}

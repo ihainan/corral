@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/term"
 )
@@ -117,12 +118,7 @@ func replyTextCheck(digest string, keys []string, text string) (string, string) 
 			return "", "text_too_long"
 		}
 		return norm, ""
-	case text == "" && len(keys) >= 1 && len(keys) <= 4:
-		for _, k := range keys {
-			if !replyKeys[k] {
-				return "", "bad_request"
-			}
-		}
+	case text == "" && validReplyKeys(keys):
 		return "", ""
 	}
 	return "", "bad_request"
@@ -191,4 +187,97 @@ func (s *Server) convoReplyKey(sess *term.Session, pane string) string {
 		return fmt.Sprintf("tmux\x00%d\x00%d\x00%s", sess.OwnerID, sess.HostID, pane)
 	}
 	return fmt.Sprintf("herdr\x00%d\x00%d\x00%s\x00%s", sess.OwnerID, sess.HostID, s.herdrSocks.get(sess.ID), pane)
+}
+
+func validReplyKeys(keys []string) bool {
+	if len(keys) == 0 || len(keys) > 9 {
+		return false
+	}
+	for _, k := range keys {
+		if !replyKeys[k] {
+			return false
+		}
+	}
+	if len(keys) <= 4 {
+		return true
+	}
+	// Sequences longer than 4 keys are permitted ONLY for single-direction
+	// arrow navigation followed by enter (for menus with 5–9 choices).
+	if keys[len(keys)-1] != "enter" {
+		return false
+	}
+	dir := keys[0]
+	if dir != "up" && dir != "down" {
+		return false
+	}
+	for _, k := range keys[:len(keys)-1] {
+		if k != dir {
+			return false
+		}
+	}
+	return true
+}
+
+func keysHasEnter(keys []string) bool {
+	for _, k := range keys {
+		if k == "enter" || k == "Enter" {
+			return true
+		}
+	}
+	return false
+}
+
+func isReplyGate(gate string) bool {
+	return strings.HasPrefix(gate, "reply:") ||
+		strings.HasPrefix(gate, "creply:") ||
+		strings.HasPrefix(gate, "preply:") ||
+		strings.HasPrefix(gate, "areply:") ||
+		strings.HasPrefix(gate, "dreply:")
+}
+
+// replyGateWithDigest replaces the digest (and drops any trailing :<hex> target)
+// on a reply gate prefix (reply:, creply:, preply:, areply:, dreply:).
+func replyGateWithDigest(gate, digest string) string {
+	prefix, _, ok := strings.Cut(gate, ":")
+	if !ok {
+		return gate
+	}
+	return prefix + ":" + digest
+}
+
+// stripReplyGateTarget removes any trailing :<hex> menu target from a reply
+// gate, returning "<prefix>:<digest>".
+func stripReplyGateTarget(gate string) string {
+	prefix, rest, ok := strings.Cut(gate, ":")
+	if !ok {
+		return gate
+	}
+	dig, _, _ := strings.Cut(rest, ":")
+	return prefix + ":" + dig
+}
+
+// replyMenuTargetForScreen validates that rawScreen still matches wantDigest
+// and resolves the exact menu target (label + scope when present) that keys
+// will confirm. For Devin it requires an active Devin approval menu; for
+// Claude/Codex/agy it verifies any recognized approval/choice menu on screen.
+func replyMenuTargetForScreen(agent string, rawScreen []byte, wantDigest string, keys []string) (wantTarget, code, msg string, ok bool) {
+	if agent == "devin" {
+		return devinReplyMatchesScreen(rawScreen, wantDigest, keys)
+	}
+	_, curDigest, _ := screenOf(rawScreen)
+	if curDigest != wantDigest {
+		return "", "screen_changed", "the screen changed; look again before answering", false
+	}
+	if len(keys) == 0 || !keysHasEnter(keys) {
+		return "", "", "", true
+	}
+	plain := panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(string(rawScreen)), "")
+	target, hasMenu, valid := convo.MenuTargetForKeys(plain, keys)
+	if !hasMenu {
+		return "", "", "", true
+	}
+	if !valid {
+		return "", "screen_changed", "the approval menu selection changed; look again before answering", false
+	}
+	return target, "", "", true
 }

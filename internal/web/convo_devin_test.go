@@ -1099,17 +1099,18 @@ func TestDevinWaitKindTrackerOverridesDoneToBlocked(t *testing.T) {
 	if got := sum.Workspaces[0].Agents[1]; got.Status != herdr.StatusIdle || got.WaitKind != "" {
 		t.Fatalf("p2 untouched: got status=%q waitKind=%q, want idle/''", got.Status, got.WaitKind)
 	}
-	// A stale working summary replayed by poke() must NOT delete overrideBlocked
-	// before the new StatusDone snapshot arrives.
-	stale := herdrSummary{
+	// While herdr still reports StatusWorking on a Devin 3000.16+ approval menu,
+	// overrideBlocked immediately upgrades it to blocked/approve (and is kept
+	// across snapshots until explicitly cleared via clearOverrideBlocked).
+	working := herdrSummary{
 		Workspaces: []herdrWorkspace{{
 			ID:     "w1",
 			Agents: []herdrAgent{{PaneID: "w1:p1", Agent: "devin", Status: herdr.StatusWorking}},
 		}},
 	}
-	wt.decorate(&stale)
-	if got := stale.Workspaces[0].Agents[0]; got.Status != herdr.StatusWorking || got.WaitKind != "" {
-		t.Fatalf("stale working replay: got status=%q waitKind=%q, want working/''", got.Status, got.WaitKind)
+	wt.decorate(&working)
+	if got := working.Workspaces[0].Agents[0]; got.Status != herdr.StatusBlocked || got.WaitKind != "approve" {
+		t.Fatalf("working with approval override: got status=%q waitKind=%q, want blocked/approve", got.Status, got.WaitKind)
 	}
 	sum2 := herdrSummary{
 		Workspaces: []herdrWorkspace{{
@@ -1119,7 +1120,7 @@ func TestDevinWaitKindTrackerOverridesDoneToBlocked(t *testing.T) {
 	}
 	wt.decorate(&sum2)
 	if got := sum2.Workspaces[0].Agents[0]; got.Status != herdr.StatusBlocked || got.WaitKind != "approve" {
-		t.Fatalf("p1 after stale working replay must STILL override done->blocked: got %+v", got)
+		t.Fatalf("p1 after working replay must STILL override done->blocked: got %+v", got)
 	}
 	// Explicit clearOverrideBlocked (on real working/gone transition or screen unblocked) clears it.
 	wt.clearOverrideBlocked("w1:p1")

@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/herdr"
+	"github.com/ihainan/corral/internal/term"
 )
 
 func TestClaudeInterruptMarkerStatusAndBgSuppression(t *testing.T) {
@@ -100,12 +102,22 @@ func TestSeenRoundsSuppressesInterruptAndStartupTrustDone(t *testing.T) {
 		t.Fatalf("withSeen after trust blocked->working->done = %q, want idle", st)
 	}
 
-	// C. Subsequent real work turn after trust prompt IS reported as done normally.
+	// C. Before the user sends their first message, even another startup working -> done
+	//    transition stays suppressed; once the user sends a message (clearSuppress),
+	//    the real work turn IS reported as done normally.
+	r.changed("w1:p2", herdr.StatusIdle, "sess-1")
+	r.changed("w1:p2", herdr.StatusWorking, "sess-1")
+	r.changed("w1:p2", herdr.StatusDone, "sess-1")
+	curPreMsg, _ := r.current("w1:p2")
+	if !r.isSuppressed("w1:p2", curPreMsg.n) {
+		t.Fatalf("startup working->idle->working->done before first user message must stay suppressed: cur=%+v", curPreMsg)
+	}
+	r.clearSuppress("w1:p2")
 	r.changed("w1:p2", herdr.StatusWorking, "sess-1")
 	r.changed("w1:p2", herdr.StatusDone, "sess-1")
 	cur3, _ := r.current("w1:p2")
 	if r.isSuppressed("w1:p2", cur3.n) {
-		t.Fatalf("real work turn after trust prompt must NOT be suppressed: cur=%+v", cur3)
+		t.Fatalf("real work turn after first user message must NOT be suppressed: cur=%+v", cur3)
 	}
 	sum3 := herdrSummary{Workspaces: []herdrWorkspace{{
 		ID:     "w1",
@@ -217,12 +229,11 @@ func TestBgProberPreviousInterruptDoesNotSwallowNextCompletion(t *testing.T) {
 	// (no new turn_duration uuid). Then Round 3 finishes normally with "u3", but the
 	// first probe sees the stale log still ending at "u-int2" (uuid=="u1").
 	// Round 3 must NOT be marked interrupted; it must retry and settle on "u3".
-	t0 := time.Now().Add(-10 * time.Second).UTC()
 	staleIntRec := bgRecord{
-		uuid:          "u1",
-		interrupted:   true,
-		interruptUUID: "u-int2",
-		interruptTs:   t0,
+		uuid:               "u1",
+		interrupted:        true,
+		interruptUUID:      "u-int2",
+		interruptAfterTurn: true,
 	}
 	freshDoneRec := bgRecord{
 		uuid:        "u3",
@@ -333,4 +344,303 @@ func TestHerdrAgentStartRetriesNotAvailableShell(t *testing.T) {
 	if !failed || busy || why != "binary claude not found" || calls != 1 {
 		t.Fatalf("unrelated error: got (failed=%v, busy=%v, why=%q, calls=%d), want 1 call", failed, busy, why, calls)
 	}
+}
+
+func TestRound3ReviewAndRealAgentFixes(t *testing.T) {
+	// R2: Interrupt detection uses log-internal ordering & UUIDs, NEVER comparing
+	// remote log timestamps against gateway wall-clock time (remote clock lagging
+	// 10 minutes behind gateway must still detect a fresh interrupt).
+	t.Run("r2_bgprober_clock_skew_interrupt", func(t *testing.T) {
+		oldTs := time.Now().Add(-10 * time.Minute).UTC().Format(time.RFC3339Nano)
+		logTail := strings.Join([]string{
+			`{"type":"system","subtype":"turn_duration","uuid":"u-prev","timestamp":"` + oldTs + `"}`,
+			`{"type":"user","uuid":"u-prompt","timestamp":"` + oldTs + `","message":{"content":"do slow work"}}`,
+			`{"type":"user","uuid":"u-int-skew","timestamp":"` + oldTs + `","message":{"content":"[Request interrupted by user]"}}`,
+		}, "\n") + "\n"
+		parsed := parseBgTails([]byte("\n@@corral-bg " + bgSid1 + "\n" + logTail))
+		rec, ok := parsed[bgSid1]
+		if !ok || !rec.interrupted || !rec.interruptAfterTurn || rec.interruptUUID != "u-int-skew" {
+			t.Fatalf("parseBgTails clock-skew interrupt = %+v (ok=%v)", rec, ok)
+		}
+		p := newBgProber(func(_ context.Context, _ []string, _ int) (map[string]bgRecord, error) {
+			return map[string]bgRecord{bgSid1: rec}, nil
+		})
+		p.taken[bgSid1] = "u-prev"
+		p.consider("w1:p1", "claude", herdr.StatusWorking, bgSid1, 1)
+		p.consider("w1:p1", "claude", herdr.StatusDone, bgSid1, 2)
+		p.once(context.Background())
+		if !p.interrupted("w1:p1", 2) {
+			t.Fatal("fresh interrupt with lagging remote clock MUST be detected")
+		}
+	})
+
+	// R3: "Update available" inside a Codex command approval body must classify
+	// as waitKindApprove (with command extracted), NEVER waitKindConfirm.
+	t.Run("r3_update_available_in_approval_body", func(t *testing.T) {
+		screen := strings.Join([]string{
+			"Would you like to run the following command?",
+			"",
+			"  $ printf 'Update available'",
+			"",
+			"› 1. Yes, proceed",
+			"  2. No, and tell Codex what to do differently",
+			"",
+			"Press enter to confirm or esc to cancel",
+		}, "\n")
+		w := waitQuestionFor("codex", screen)
+		if w.kind != waitKindApprove {
+			t.Fatalf("command approval containing 'Update available' got kind=%q, want approve (%+v)", w.kind, w)
+		}
+		if !strings.Contains(w.command, "printf 'Update available'") {
+			t.Fatalf("expected approval command to contain printf 'Update available', got %q", w.command)
+		}
+	})
+
+	// R4: clearStartupWait must record hadActivity so a subsequent blocked
+	// snapshot missing agent_session cannot re-arm startupWait.
+	t.Run("r4_clear_startup_wait_records_activity", func(t *testing.T) {
+		r := newSeenRounds(nil, nil)
+		r.noteStartupWaitIfFresh("w1:p1", "")
+		r.changed("w1:p1", herdr.StatusBlocked, "")
+		r.clearStartupWait("w1:p1")
+		// Next snapshot arrives still blocked with empty session.
+		r.noteStartupWaitIfFresh("w1:p1", "")
+		r.changed("w1:p1", herdr.StatusWorking, "")
+		r.changed("w1:p1", herdr.StatusDone, "")
+		cur, _ := r.current("w1:p1")
+		if r.isSuppressed("w1:p1", cur.n) {
+			t.Fatalf("clearStartupWait must mark hadActivity so next snapshot does not re-arm startupWait: cur=%+v", cur)
+		}
+	})
+
+	// Item 5: Skipping Codex update prompt (blocked -> working -> idle -> working
+	// -> done -> idle) must stay suppressed across intermediate idle/working until
+	// the user sends their first real message.
+	t.Run("item5_codex_update_skip_no_done_flash", func(t *testing.T) {
+		r := newSeenRounds(nil, nil)
+		r.noteStartupWait("w1:p1")
+		r.changed("w1:p1", herdr.StatusBlocked, "")
+		r.noteStartupAnswered("w1:p1")
+		r.changed("w1:p1", herdr.StatusWorking, "")
+		r.changed("w1:p1", herdr.StatusIdle, "")
+		r.changed("w1:p1", herdr.StatusWorking, "codex-sess-1")
+		r.changed("w1:p1", herdr.StatusDone, "codex-sess-1")
+		cur, _ := r.current("w1:p1")
+		if !r.isSuppressed("w1:p1", cur.n) {
+			t.Fatalf("startup-phase done after working->idle->working->done MUST be suppressed: cur=%+v", cur)
+		}
+		sum := herdrSummary{Workspaces: []herdrWorkspace{{Agents: []herdrAgent{{PaneID: "w1:p1", Status: herdr.StatusDone, Round: cur.n}}}}}
+		got := r.withSeen(sum)
+		if got.Workspaces[0].Agents[0].Status != herdr.StatusIdle {
+			t.Fatalf("suppressed startup done status = %q, want idle", got.Workspaces[0].Agents[0].Status)
+		}
+		// Once user sends their first real message, subsequent real completion is NOT suppressed.
+		r.clearSuppress("w1:p1")
+		r.changed("w1:p1", herdr.StatusWorking, "codex-sess-1")
+		r.changed("w1:p1", herdr.StatusDone, "codex-sess-1")
+		cur2, _ := r.current("w1:p1")
+		if r.isSuppressed("w1:p1", cur2.n) {
+			t.Fatalf("real completion after first user message must NOT be suppressed: cur=%+v", cur2)
+		}
+	})
+
+	// Item 4: Devin canceled approval -> turnOutcomeFor returns interrupted=true
+	// and suppresses current done round back to idle.
+	t.Run("item4_devin_canceled_idle_no_done_alert", func(t *testing.T) {
+		h := newHarness(t)
+		sess := &term.Session{ID: "sess-devin-cancel", OwnerID: 1, HostName: "devbox", Persistence: "herdr"}
+		rs := newSeenRounds(nil, nil)
+		h.srv.herdrSocks.setRounds(sess.ID, rs)
+		rs.changed("w1:p1", herdr.StatusWorking, "climbing-serpent")
+		rs.changed("w1:p1", herdr.StatusDone, "climbing-serpent")
+
+		d := convo.NewDevin()
+		d.Feed([]byte(strings.Join([]string{
+			`{"k":"u","n":1,"id":"u1","c":"run touch a.txt"}`,
+			`{"k":"a","n":2,"id":"a1","fin":"tool_calls","tc":[{"id":"tc1","name":"exec","a":{"command":"touch a.txt"}}]}`,
+			`{"k":"r","n":3,"id":"r1","call":"tc1","ok":false,"fail":"canceled","c":"Canceled due to user interrupt"}`,
+		}, "\n") + "\n"))
+		st := h.srv.convos.get(sess.ID + "\x00w1:p1")
+		defer st.done()
+		st.agent = "devin"
+		st.parser = d
+
+		tr := herdr.Transition{
+			Pane: herdr.Pane{ID: "w1:p1", Agent: "devin", AgentStatus: herdr.StatusDone},
+			From: herdr.StatusWorking,
+			To:   herdr.StatusDone,
+		}
+		cur, _ := rs.current("w1:p1")
+		out := h.srv.devinTurnOutcomeForPane(sess, tr.Pane)
+		if !out.interrupted {
+			t.Fatal("Devin canceled approval must return turnOutcome.interrupted=true")
+		}
+		if !rs.isSuppressed("w1:p1", cur.n) {
+			t.Fatal("Devin canceled approval must suppress current done round so status stays idle")
+		}
+	})
+
+	// Item 6: waitKindTracker.decorate applies overrideBlocked even while herdr
+	// still reports StatusWorking, and devinPressed clears it immediately.
+	t.Run("item6_override_blocked_during_working", func(t *testing.T) {
+		w := newWaitKindTracker()
+		w.setOverrideBlocked("w1:p1", waitKindApprove)
+		sum := herdrSummary{Workspaces: []herdrWorkspace{{Agents: []herdrAgent{{PaneID: "w1:p1", Status: herdr.StatusWorking}}}}}
+		w.decorate(&sum)
+		if sum.Workspaces[0].Agents[0].Status != herdr.StatusBlocked || sum.Workspaces[0].Agents[0].WaitKind != string(waitKindApprove) {
+			t.Fatalf("working Devin pane with approval override = (%q, %q), want (blocked, approve)", sum.Workspaces[0].Agents[0].Status, sum.Workspaces[0].Agents[0].WaitKind)
+		}
+		w.clearOverrideBlocked("w1:p1")
+		sum2 := herdrSummary{Workspaces: []herdrWorkspace{{Agents: []herdrAgent{{PaneID: "w1:p1", Status: herdr.StatusWorking}}}}}
+		w.decorate(&sum2)
+		if sum2.Workspaces[0].Agents[0].Status != herdr.StatusWorking {
+			t.Fatalf("after clearOverrideBlocked status = %q, want working", sum2.Workspaces[0].Agents[0].Status)
+		}
+	})
+}
+
+func TestHerdrDirectReplyUnifiedMenuEnter(t *testing.T) {
+	origPause := convo.MenuEnterRepaintPause
+	convo.MenuEnterRepaintPause = 0
+	defer func() { convo.MenuEnterRepaintPause = origPause }()
+
+	// 1. Devin 3000.16.11 with visible Once scope: navigating Deny -> Allow Once
+	//    succeeds (200) via convo.PressMenuEnter (fixing Review #1 regression where
+	//    DevinApprovalSelectedLabel caused 409 on normal navigation!), while scope
+	//    widening Once -> Always between navigation and Enter returns 409 menu_changed
+	//    and NEVER sends Enter!
+	t.Run("devin_visible_scope_nav_and_escalation", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		hd := newFakeHerdr(t)
+		hd.setSnapshot(
+			[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "devin", "agent_status": "blocked"}},
+			[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "devin", "status": "blocked"}},
+		)
+		base, id := herdrReplyEnv(t, h, admin, hd)
+		eventually(t, "devin herdr pane not registered", func() bool {
+			return h.srv.isDevinHerdrPane(id, "w1:p1")
+		})
+
+		allowOnce := string(readDevinScreenFixture(t, "11-approve-exec-r2.txt"))
+		denySelected := strings.Replace(
+			strings.Replace(allowOnce, "❭ Allow", "  Allow", 1),
+			"  Deny", "❭ Deny", 1,
+		)
+		allowAlways := strings.Replace(allowOnce, "→ Once", "→ Always", 1)
+
+		// 1a. Normal navigation Deny -> Allow Once must succeed with 200 and send Enter!
+		hd.mu.Lock()
+		hd.sent = nil
+		hd.screen = denySelected
+		hd.onKeys = func(keys []any) {
+			if len(keys) == 2 && keys[0] == "up" {
+				hd.screen = allowOnce
+			}
+		}
+		hd.mu.Unlock()
+		r := admin.do("GET", base+"screen", nil)
+		mustStatus(t, r, 200, "get deny-selected screen")
+		dig1, _ := r.json()["digest"].(string)
+		r = admin.do("POST", base+"reply", map[string]any{"digest": dig1, "keys": []string{"up", "up", "enter"}})
+		mustStatus(t, r, 200, "normal Deny->Allow Once navigation must succeed")
+
+		// 1b. Scope widened Once -> Always between nav and Enter -> 409 menu_changed, NO Enter!
+		denySelected2 := "step 2\n" + denySelected
+		hd.mu.Lock()
+		hd.sent = nil
+		hd.screen = denySelected2
+		hd.onKeys = func(keys []any) {
+			if len(keys) == 2 && keys[0] == "up" {
+				hd.screen = "step 2\n" + allowAlways
+			}
+		}
+		hd.mu.Unlock()
+		r = admin.do("GET", base+"screen", nil)
+		mustStatus(t, r, 200, "get deny screen for escalation")
+		dig2, _ := r.json()["digest"].(string)
+		r = admin.do("POST", base+"reply", map[string]any{"digest": dig2, "keys": []string{"up", "up", "enter"}})
+		mustStatus(t, r, 409, "Once->Always scope escalation must return 409")
+		if r.code() != "menu_changed" {
+			t.Fatalf("scope escalation code = %q, want menu_changed (%s)", r.code(), r.Body)
+		}
+		for _, call := range hd.typed() {
+			if strings.Contains(fmt.Sprint(call["keys"]), "enter") {
+				t.Fatalf("Enter MUST NOT be sent after scope escalation: %v", hd.typed())
+			}
+		}
+	})
+
+	// 2. Codex 0.172 trust prompt ("enter continue · esc back"): arrow navigation
+	//    + Enter verified via convo.PressMenuEnter; cursor drift returns 409 menu_changed.
+	t.Run("codex_trust_prompt_arrow_enter_and_drift", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		hd := newFakeHerdr(t)
+		hd.setSnapshot(
+			[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "codex", "agent_status": "blocked"}},
+			[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "codex", "status": "blocked"}},
+		)
+		base, _ := herdrReplyEnv(t, h, admin, hd)
+		trustRaw, err := os.ReadFile(filepath.Join("testdata", "trust-screens", "codex-0.172-trust-after.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		trust1 := string(trustRaw)
+		trust2 := strings.Replace(
+			strings.Replace(trust1, "› 1. Trust and continue", "  1. Trust and continue", 1),
+			"  2. Back to Agent Command Center", "› 2. Back to Agent Command Center", 1,
+		)
+
+		// Option 1 (already selected): ["enter"] verifies cursor on 1 and sends enter.
+		hd.mu.Lock()
+		hd.sent = nil
+		hd.screen = trust1
+		hd.onKeys = nil
+		hd.mu.Unlock()
+		r := admin.do("GET", base+"screen", nil)
+		mustStatus(t, r, 200, "get codex trust screen")
+		dig1, _ := r.json()["digest"].(string)
+		r = admin.do("POST", base+"reply", map[string]any{"digest": dig1, "keys": []string{"enter"}})
+		mustStatus(t, r, 200, "codex trust option 1 enter must succeed")
+
+		// Option 2 ("down", "enter") when terminal ignores arrow (cursor stays on 1):
+		// MUST return 409 menu_changed and NEVER send enter!
+		trust1b := "step 2\n" + trust1
+		hd.mu.Lock()
+		hd.sent = nil
+		hd.screen = trust1b
+		hd.onKeys = nil // cursor does NOT move to 2!
+		hd.mu.Unlock()
+		r = admin.do("GET", base+"screen", nil)
+		mustStatus(t, r, 200, "get codex trust screen for drift")
+		dig2, _ := r.json()["digest"].(string)
+		r = admin.do("POST", base+"reply", map[string]any{"digest": dig2, "keys": []string{"down", "enter"}})
+		mustStatus(t, r, 409, "codex trust cursor drift must return 409")
+		if r.code() != "menu_changed" {
+			t.Fatalf("codex trust drift code = %q, want menu_changed (%s)", r.code(), r.Body)
+		}
+		for _, call := range hd.typed() {
+			if strings.Contains(fmt.Sprint(call["keys"]), "enter") {
+				t.Fatalf("Enter MUST NOT be sent when cursor failed to reach option 2: %v", hd.typed())
+			}
+		}
+
+		// Option 2 when arrow moves cursor to 2: succeeds with 200!
+		trust1c := "step 3\n" + trust1
+		hd.mu.Lock()
+		hd.sent = nil
+		hd.screen = trust1c
+		hd.onKeys = func(keys []any) {
+			if len(keys) == 1 && keys[0] == "down" {
+				hd.screen = "step 3\n" + trust2
+			}
+		}
+		hd.mu.Unlock()
+		r = admin.do("GET", base+"screen", nil)
+		mustStatus(t, r, 200, "get codex trust screen for nav")
+		dig3, _ := r.json()["digest"].(string)
+		r = admin.do("POST", base+"reply", map[string]any{"digest": dig3, "keys": []string{"down", "enter"}})
+		mustStatus(t, r, 200, "codex trust option 2 down+enter must succeed when cursor moves")
+	})
 }

@@ -1411,3 +1411,62 @@ func TestWatchRotationHintAfterDeleteGapBeforeRebind(t *testing.T) {
 	_ = f.Close()
 	cl.readEvent(t, 2*time.Second, isTargetLogEvent)
 }
+
+func TestWatcherDevinSQLiteWALAndInPlaceMtime(t *testing.T) {
+	home := t.TempDir()
+	dvDir := filepath.Join(home, ".local", "share", "devin", "cli")
+	if err := os.MkdirAll(dvDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(dvDir, "sessions.db")
+	walPath := dbPath + "-wal"
+	if err := os.WriteFile(dbPath, []byte("sqlite-header-0001"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(walPath, []byte("wal-frame-1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, sock, _ := startTestDaemonWithAgent(t, home, ServiceOptions{
+		MaxWatches:   DefaultMaxInotifyWatches,
+		PollInterval: 60 * time.Millisecond,
+	})
+	cl := dialRPCTestClient(t, sock)
+	var wr proto.AgentWatchResult
+	cl.call(t, proto.MethodAgentWatch, proto.AgentWatchParams{Logs: []string{dbPath}}, &wr)
+	time.Sleep(80 * time.Millisecond)
+
+	isDevinDBEvent := func(e proto.Event) bool {
+		if e.Event != proto.EventAgentChanged {
+			return false
+		}
+		var d proto.AgentChangedEventData
+		_ = json.Unmarshal(e.Data, &d)
+		for _, p := range d.ChangedLogs {
+			if p == dbPath {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Writing to sessions.db-wal must emit a ChangedLogs hint normalized to sessions.db.
+	wf, err := os.OpenFile(walPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = wf.WriteString("wal-frame-2")
+	_ = wf.Close()
+	cl.readEvent(t, 2*time.Second, isDevinDBEvent)
+
+	// 2. In-place overwrite of sessions.db (same file size, newer mtime) must also emit hint.
+	future := time.Now().Add(2 * time.Second)
+	df, err := os.OpenFile(dbPath, os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = df.WriteAt([]byte("sqlite-header-0002"), 0)
+	_ = df.Close()
+	_ = os.Chtimes(dbPath, future, future)
+	cl.readEvent(t, 2*time.Second, isDevinDBEvent)
+}

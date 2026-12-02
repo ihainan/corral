@@ -288,7 +288,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 			writeError(w, http.StatusBadRequest, "bad_message", "that is not a message of yours in this conversation")
 			return
 		case err != nil:
-			writeError(w, http.StatusUnprocessableEntity, "start_failed", err.Error())
+			writeErrorExtra(w, http.StatusUnprocessableEntity, "start_failed", err.Error(), map[string]any{"closed": true})
 			return
 		}
 		how.resume, how.fork = id, false
@@ -399,7 +399,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 	switch {
 	case errors.As(err, &apiErr):
 		keep = false
-		writeError(w, http.StatusUnprocessableEntity, "start_failed", apiErr.Message)
+		writeErrorExtra(w, http.StatusUnprocessableEntity, "start_failed", apiErr.Message, map[string]any{"closed": true})
 		return
 	case err != nil || ws == "" || !herdrPaneID.MatchString(pane):
 		// (Made or not, or made in part, it cannot be told: not closed on a

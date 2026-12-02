@@ -2488,6 +2488,25 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
   const recentInterruptRef = useRef<RecentInterrupt | null>(null)
   recentInterruptRef.current = recentInterrupt
   const autoClearedDraftRef = useRef<string>('')
+  // Clear a previous interrupt marker once the agent finishes stopping and
+  // later begins a brand-new working turn (e.g. started directly in terminal).
+  const interruptIdleSeenRef = useRef<{ at: number; idle: boolean }>({ at: 0, idle: false })
+  useEffect(() => {
+    if (!recentInterrupt) {
+      interruptIdleSeenRef.current = { at: 0, idle: false }
+      return
+    }
+    if (interruptIdleSeenRef.current.at !== recentInterrupt.at) {
+      interruptIdleSeenRef.current = { at: recentInterrupt.at, idle: !working }
+      return
+    }
+    if (!working) {
+      interruptIdleSeenRef.current.idle = true
+    } else if (interruptIdleSeenRef.current.idle) {
+      recentInterruptRef.current = null
+      setRecentInterrupt(null)
+    }
+  }, [recentInterrupt, working])
 
   const press = (what: 'stop' | 'now') => {
     const b = convo.bind
@@ -4697,8 +4716,15 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
       </>
     ) : undefined
   const showLocalInterrupt = useMemo(
-    () => shouldShowLocalInterruptNote({ bind: bindKey, recent: recentInterrupt, entries: convo.entries, working }),
-    [bindKey, recentInterrupt, convo.entries, working],
+    () =>
+      shouldShowLocalInterruptNote({
+        bind: bindKey,
+        recent: recentInterrupt,
+        entries: convo.entries,
+        working,
+        turnCompleted: !!herdr && !!row && !row.lost && row.a.status === 'done',
+      }),
+    [bindKey, recentInterrupt, convo.entries, working, herdr, row],
   )
   const shownConvo = useMemo(
     () =>

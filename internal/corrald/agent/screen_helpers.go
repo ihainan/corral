@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/ihainan/corral/internal/convo"
 )
 
 // Screen-parsing and digest helpers ported verbatim from convoGated's awk/sed
@@ -1126,167 +1128,12 @@ func devinBoxDigest(dvs string) (string, bool) {
 	return sha256Hex([]byte(strings.Join(box, "\n") + "\n")), true
 }
 
-var (
-	dvSelectedOptRe = regexp.MustCompile(`^[ \t]?❭[ \t]+(\S.*?)[ \t]*$`)
-	dvPlainOptRe    = regexp.MustCompile(`^  (\S.*?)[ \t]*$`)
-	dvOptContRe     = regexp.MustCompile(`^ {4,}(\S.*?)[ \t]*$`)
-	dvScopeSplitRe  = regexp.MustCompile(`  +`)
-	dvScopeArrowRe  = regexp.MustCompile(`[ \t]+←`)
-)
-
-func isDevinApprovalFooter(line string) bool {
-	l := strings.ToLower(strings.TrimSpace(line))
-	if !strings.Contains(l, "↑↓ select") || !strings.Contains(l, "↵ confirm") || !strings.Contains(l, "esc cancel") {
-		return false
-	}
-	if strings.Contains(l, "fast mode") || strings.Contains(l, "reasoning effort") || strings.Contains(l, "pin") {
-		return false
-	}
-	return true
-}
-
-func isDevinApprovalChrome(s string) bool {
-	return strings.HasPrefix(s, "●") || strings.HasPrefix(s, "│") || strings.HasPrefix(s, "└") ||
-		strings.HasPrefix(s, "✓") || strings.HasPrefix(s, "✗") || strings.HasPrefix(s, "─") ||
-		strings.HasPrefix(s, "✱") || strings.HasPrefix(s, "↓")
-}
-
-// devinApprovalSelectedTarget extracts the currently highlighted option's
-// canonical target (label alone when no scope is shown, or
-// "<label>\t<normalized scope>" when a scope is present) from a Devin approval
-// screen. Mirrors convo.DevinApprovalSelectedTarget and devinApprovalSelectedPipe.
+// devinApprovalSelectedTarget delegates to the single unified convo.MenuSelectedTarget.
 func devinApprovalSelectedTarget(raw []byte) (string, bool) {
-	s := strings.NewReplacer("\x00", "", "\r", "").Replace(string(raw))
-	s = panelSGRRe.ReplaceAllString(s, "")
-	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
-	footerIdx := -1
-	seen := 0
-	for i := len(lines) - 1; i >= 0 && seen < 8; i-- {
-		cur := strings.TrimSpace(lines[i])
-		if cur == "" {
-			continue
-		}
-		seen++
-		if isDevinApprovalFooter(cur) {
-			footerIdx = i
-			break
-		}
-		if i > 0 {
-			prev := strings.TrimSpace(lines[i-1])
-			if prev != "" && isDevinApprovalFooter(prev+" "+cur) {
-				footerIdx = i - 1
-				break
-			}
-		}
-	}
-	if footerIdx < 0 {
-		return "", false
-	}
-	optEnd := footerIdx - 1
-	for optEnd >= 0 && strings.TrimSpace(lines[optEnd]) == "" {
-		optEnd--
-	}
-	if optEnd < 0 {
-		return "", false
-	}
-	optCount := 0
-	selectedCount := 0
-	selectedTarget := ""
-	hasAllowOrDeny := false
-	var cont []string
-	for i := optEnd; i >= 0 && optCount < 8; i-- {
-		row := strings.TrimRight(lines[i], " \t")
-		if row == "" {
-			break
-		}
-		var text string
-		selected := false
-		if m := dvSelectedOptRe.FindStringSubmatch(row); m != nil {
-			text = m[1]
-			selected = true
-			selectedCount++
-		} else if m := dvPlainOptRe.FindStringSubmatch(row); m != nil {
-			if isDevinApprovalChrome(m[1]) {
-				break
-			}
-			text = m[1]
-		} else if m := dvOptContRe.FindStringSubmatch(row); m != nil && !isDevinApprovalChrome(m[1]) && len(cont) < 2 {
-			cont = append([]string{m[1]}, cont...)
-			continue
-		} else {
-			break
-		}
-		if len(cont) > 0 {
-			text = text + "  " + strings.Join(cont, " ")
-			cont = nil
-		}
-		label := text
-		scope := ""
-		splitAt := -1
-		scopeStart := -1
-		if loc := dvScopeSplitRe.FindStringIndex(text); loc != nil {
-			splitAt, scopeStart = loc[0], loc[1]
-		}
-		if aloc := dvScopeArrowRe.FindStringIndex(text); aloc != nil && (splitAt < 0 || aloc[0] < splitAt) {
-			splitAt = aloc[0]
-			scopeStart = strings.Index(text[aloc[0]:], "←") + aloc[0]
-		}
-		if splitAt >= 0 {
-			label = strings.TrimSpace(text[:splitAt])
-			scope = strings.Join(strings.Fields(text[scopeStart:]), " ")
-		}
-		low := strings.ToLower(label)
-		if low == "allow" || low == "deny" || strings.HasPrefix(low, "allow ") {
-			hasAllowOrDeny = true
-		}
-		if selected {
-			if scope != "" {
-				selectedTarget = label + "\t" + scope
-			} else {
-				selectedTarget = label
-			}
-		}
-		optCount++
-	}
-	if optCount < 2 || selectedCount != 1 || !hasAllowOrDeny || selectedTarget == "" {
-		return "", false
-	}
-	return selectedTarget, true
+	return convo.MenuSelectedTarget(string(raw))
 }
 
-var dvBroadScopeRe = regexp.MustCompile(`(?i)\b(?:always|session|workspace|project|directory|permanent|forever)\b`)
-
-// devinApprovalTargetMatches checks whether live screen selection target sel
-// (as returned by devinApprovalSelectedTarget) matches the expected want target.
-// When want carries a scope ("<label>\t<scope>"), requires exact equality so
-// any scope change (e.g. Once -> Always) is rejected. When want is a bare label
-// (3000.15.14 when cursor started on another row and Allow's tool hint wasn't
-// shown yet), accepts a benign tool hint (e.g. "Write(~/proj)") on the same
-// label but still rejects any scope selector ("←") or broad/permanent scope.
+// devinApprovalTargetMatches delegates to the single unified convo.MenuTargetMatches.
 func devinApprovalTargetMatches(sel, want string) bool {
-	if sel == want {
-		return true
-	}
-	if strings.ContainsRune(want, '\t') {
-		return false
-	}
-	selLabel, selScope, hasScope := strings.Cut(sel, "\t")
-	if !hasScope || selLabel != want {
-		return false
-	}
-	if strings.Contains(selScope, "←") || dvBroadScopeRe.MatchString(selScope) {
-		return false
-	}
-	return true
-}
-
-func devinApprovalSelectedLabel(raw []byte) (string, bool) {
-	target, ok := devinApprovalSelectedTarget(raw)
-	if !ok {
-		return "", false
-	}
-	if label, _, hasScope := strings.Cut(target, "\t"); hasScope {
-		return label, true
-	}
-	return target, true
+	return convo.MenuTargetMatches(sel, want)
 }

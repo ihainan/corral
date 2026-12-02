@@ -105,17 +105,17 @@ type bgProber struct {
 
 // bgRecord is a log's last turn record: its uuid, and the subagents out.
 type bgRecord struct {
-	uuid          string
-	n             int
-	said          string    // (the agent's last words before the record: lastSaidIn)
-	failed        string    // (the API error the turn ended on: failedIn)
-	model         string    // (the model its last answer was of: modelIn)
-	ts            time.Time // (the turn_duration record's timestamp, when present)
-	afterTurn     bool      // (true when non-sidechain turn messages exist after the turn_duration record)
-	interrupted   bool      // (true when the latest turn ended via user interrupt)
-	interruptUUID string    // (uuid of the interrupt marker row, when present)
-	interruptTs   time.Time // (timestamp of the interrupt marker row, when present)
-	readErr       bool      // (an existing log failed to read on the host; distinct from missing)
+	uuid               string
+	n                  int
+	said               string    // (the agent's last words before the record: lastSaidIn)
+	failed             string    // (the API error the turn ended on: failedIn)
+	model              string    // (the model its last answer was of: modelIn)
+	ts                 time.Time // (the turn_duration record's timestamp, when present)
+	afterTurn          bool      // (true when non-sidechain turn messages exist after the turn_duration record)
+	interrupted        bool      // (true when the latest turn ended via user interrupt)
+	interruptUUID      string    // (uuid of the interrupt marker row, when present)
+	interruptAfterTurn bool      // (true when the interrupt marker appears after the latest turn_duration record in log order)
+	readErr            bool      // (an existing log failed to read on the host; distinct from missing)
 }
 
 type paneModel struct{ session, model string }
@@ -376,9 +376,15 @@ func (p *bgProber) once(ctx context.Context) {
 			p.takenInterrupt = map[string]string{}
 		}
 		intKey := bgInterruptKey(r)
+		// Determine interrupt freshness strictly by log-internal ordering and
+		// UUIDs (never comparing remote log timestamps against gateway clock):
+		//  - not already consumed by a prior interrupted round (takenInterrupt),
+		//  - and either no prior turn_duration UUID exists, or the interrupt
+		//    appears after the latest turn_duration in log order, or the latest
+		//    turn_duration itself is a brand-new UUID (!have || r.uuid != was).
 		freshInterrupt := r.interrupted &&
 			(intKey == "" || p.takenInterrupt[b.session] != intKey) &&
-			(b.turnStart.IsZero() || r.interruptTs.IsZero() || !r.interruptTs.Before(b.turnStart))
+			(r.uuid == "" || r.interruptAfterTurn || !have || r.uuid != was)
 		switch {
 		case err != nil || !ok || r.readErr || r.uuid == "":
 			if err == nil && ok && !r.readErr && freshInterrupt {
@@ -662,7 +668,10 @@ func parseBgTails(out []byte) map[string]bgRecord {
 			}
 			rec.n = max(rec.n-len(back), 0)
 		}
-		rec.interrupted, rec.interruptUUID, rec.interruptTs = interruptedIn(lines)
+		intFound, intUUID, intIdx := interruptedIn(lines)
+		rec.interrupted = intFound
+		rec.interruptUUID = intUUID
+		rec.interruptAfterTurn = intFound && (at < 0 || intIdx > at)
 		rec.model = modelIn(lines)
 		got[sid] = rec
 	}
@@ -882,17 +891,14 @@ func bgInterruptKey(r bgRecord) string {
 	if r.interruptUUID != "" {
 		return "u:" + r.interruptUUID
 	}
-	if !r.interruptTs.IsZero() {
-		return "t:" + r.interruptTs.UTC().Format(time.RFC3339Nano)
-	}
 	return "after:" + r.uuid
 }
 
 // interruptedIn reports whether the latest non-sidechain conversational event
 // in lines is a Claude Code user-interrupt marker ("[Request interrupted by
 // user...]"), stopping at the latest normal assistant reply or user prompt,
-// along with that marker's uuid and timestamp when present.
-func interruptedIn(lines [][]byte) (bool, string, time.Time) {
+// along with that marker's uuid and line index in lines.
+func interruptedIn(lines [][]byte) (bool, string, int) {
 	for i := len(lines) - 1; i >= 0; i-- {
 		l := lines[i]
 		isUser := bytes.Contains(l, []byte(`"type":"user"`))
@@ -900,12 +906,11 @@ func interruptedIn(lines [][]byte) (bool, string, time.Time) {
 			continue
 		}
 		var r struct {
-			Type      string `json:"type"`
-			UUID      string `json:"uuid"`
-			Timestamp string `json:"timestamp"`
-			Side      bool   `json:"isSidechain"`
-			Meta      bool   `json:"isMeta"`
-			Message   struct {
+			Type    string `json:"type"`
+			UUID    string `json:"uuid"`
+			Side    bool   `json:"isSidechain"`
+			Meta    bool   `json:"isMeta"`
+			Message struct {
 				Content json.RawMessage `json:"content"`
 			} `json:"message"`
 		}
@@ -913,7 +918,7 @@ func interruptedIn(lines [][]byte) (bool, string, time.Time) {
 			continue
 		}
 		if r.Type == "assistant" {
-			return false, "", time.Time{}
+			return false, "", -1
 		}
 		var words string
 		var texts []string
@@ -937,20 +942,14 @@ func interruptedIn(lines [][]byte) (bool, string, time.Time) {
 		for _, tx := range texts {
 			t := strings.TrimSpace(tx)
 			if strings.HasPrefix(t, "[Request interrupted by user") && strings.HasSuffix(t, "]") && len(t) < 80 {
-				var ts time.Time
-				if r.Timestamp != "" {
-					if parsed, err := time.Parse(time.RFC3339Nano, r.Timestamp); err == nil {
-						ts = parsed
-					}
-				}
-				return true, r.UUID, ts
+				return true, r.UUID, i
 			}
 		}
 		if !r.Meta && len(texts) > 0 {
-			return false, "", time.Time{}
+			return false, "", -1
 		}
 	}
-	return false, "", time.Time{}
+	return false, "", -1
 }
 var errorKind = regexp.MustCompile(`^[a-z][a-z0-9_]{0,39}$`)
 
