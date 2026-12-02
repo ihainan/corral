@@ -1317,6 +1317,7 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 				roundN := r.n
 				trCopy := tr
 				go func() {
+					_ = s.bgAwait(sess.ID, pane.ID, roundN)
 					outcome := s.turnOutcomeFor(sess, trCopy, roundN)
 					if cur, okCur := rounds.current(pane.ID); !okCur || roundN <= 0 || cur.n != roundN {
 						return
@@ -1407,6 +1408,9 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	}
 	rounds.setPoke(again)
 	bg.setPoke(again)
+	bg.setOnInterrupt(func(pane string, round int64, ev doneDecisionEvidence) {
+		s.mayMarkRoundInterrupted(sess.ID, pane, round, ev)
+	})
 	cmds.setPoke(func() {
 		for _, link := range cmds.envPaneLinks(socket) {
 			lineage.RecordEnvLink(ctx, link.ChildPane, link.ParentSession)
@@ -2270,6 +2274,7 @@ func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.
 			return
 		}
 	}
+	roundBeforePress := s.paneRound(sess.ID, pane)
 	if text != "" {
 		err = typer.SendInput(ctx, pane, text, []string{"enter"})
 	} else if keysHasEnter(keys) {
@@ -2370,7 +2375,14 @@ func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.
 		lock.digest, lock.at = digest, time.Now()
 		s.notePaneInput(sess.ID, pane)
 		if devinPane && len(keys) == 1 && keys[0] == "esc" {
-			s.armDirectUserInterrupt(sess.ID, pane, 20*time.Second)
+			s.mayMarkRoundInterrupted(sess.ID, pane, roundBeforePress, doneDecisionEvidence{
+				LiveRead: true,
+				Complete: true,
+				Positive: true,
+				Round:    roundBeforePress,
+				ArmNext:  true,
+				Source:   "user_stop",
+			})
 		}
 	}
 	typer.Close()

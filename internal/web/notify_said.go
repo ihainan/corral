@@ -98,17 +98,11 @@ func (s *Server) turnOutcomeFor(sess *term.Session, tr herdr.Transition, round i
 		}
 	}
 	if p := s.herdrSocks.bgOf(sess.ID); p != nil {
-		if p.interrupted(tr.Pane.ID, round) {
+		if ev := p.interruptedEvidence(tr.Pane.ID, round); ev.Positive {
 			return turnOutcome{
 				interrupted: true,
 				round:       round,
-				interruptEv: doneDecisionEvidence{
-					LiveRead: true,
-					Complete: true,
-					Positive: true,
-					Round:    round,
-					Source:   "claude_bg_prober",
-				},
+				interruptEv: ev,
 			}
 		}
 		if fk := p.failed(tr.Pane.ID, round); fk != "" {
@@ -207,7 +201,7 @@ func (s *Server) devinTurnOutcomeForPane(sess *term.Session, pane herdr.Pane, ro
 				userID:      info.UserID,
 				interruptEv: doneDecisionEvidence{
 					LiveRead: true,
-					Complete: true,
+					Complete: info.Complete,
 					Positive: true,
 					Round:    round,
 					Source:   "devin_live_db",
@@ -290,7 +284,7 @@ func (s *Server) codexTurnOutcomeForPane(sess *term.Session, pane herdr.Pane, ro
 	if res.interrupted && liveBinding {
 		res.interruptEv = doneDecisionEvidence{
 			LiveRead: true,
-			Complete: true,
+			Complete: fullRead,
 			Positive: true,
 			Round:    round,
 			Source:   "codex_live_tail",

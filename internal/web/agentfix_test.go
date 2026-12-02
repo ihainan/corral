@@ -52,18 +52,34 @@ func TestClaudeInterruptMarkerStatusAndBgSuppression(t *testing.T) {
 		t.Fatalf("expected parseBgTails to mark interrupted=true, got %+v", rec)
 	}
 
-	p := newBgProber(nil)
-	p.panes["w1:p1"] = &bgPane{session: bgSid1, round: 3, state: bgNone, interrupted: true}
-	sum := herdrSummary{Workspaces: []herdrWorkspace{{
-		ID:     "w1",
-		Agents: []herdrAgent{{PaneID: "w1:p1", Agent: "claude", Session: bgSid1, Status: herdr.StatusDone, Round: 3}},
-	}}}
-	p.decorate(&sum)
-	if got := sum.Workspaces[0].Agents[0].Status; got != herdr.StatusIdle {
-		t.Fatalf("interrupted claude status after decorate = %q, want idle", got)
+	rs := newSeenRounds(nil, nil)
+	rs.changed("w1:p1", herdr.StatusWorking, bgSid1)
+	rs.changed("w1:p1", herdr.StatusDone, bgSid1)
+	cur, _ := rs.current("w1:p1")
+
+	f := &fakeTails{recs: map[string]bgRecord{bgSid1: rec}}
+	p := newBgProber(f.read)
+	p.setOnInterrupt(func(pane string, round int64, ev doneDecisionEvidence) {
+		if ev.allowedFor(round) {
+			rs.markInterruptedRound(pane, round, false)
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	go p.run(ctx)
+	p.consider("w1:p1", "claude", herdr.StatusDone, bgSid1, cur.n)
+	p.await(ctx, "w1:p1", cur.n)
+	if !p.interrupted("w1:p1", cur.n) {
+		t.Fatal("bgProber.interrupted must return true for live-probed interrupted round")
 	}
-	if !p.interrupted("w1:p1", 3) {
-		t.Fatal("bgProber.interrupted must return true for interrupted round")
+	sum := rs.withSeen(herdrSummary{Workspaces: []herdrWorkspace{{
+		ID:     "w1",
+		Agents: []herdrAgent{{PaneID: "w1:p1", Agent: "claude", Session: bgSid1, Status: herdr.StatusDone, Round: cur.n}},
+	}}})
+	p.decorate(&sum)
+	ag := sum.Workspaces[0].Agents[0]
+	if ag.Status != herdr.StatusIdle || !ag.Interrupted {
+		t.Fatalf("interrupted claude status via whitelist gate = (%q, interrupted=%v), want (idle, true)", ag.Status, ag.Interrupted)
 	}
 }
 
@@ -115,7 +131,10 @@ func TestSeenRoundsSuppressesInterruptAndStartupTrustDone(t *testing.T) {
 	// C. User interrupt suppresses the resulting working -> done transition AND marks Interrupted=true
 	//    (so sidebar/header show "已中断" instead of "已完成"); next working/clearSuppress clears it.
 	r.changed("w1:p3", herdr.StatusWorking, "sess-3")
-	r.suppressNextDone("w1:p3", 20*time.Second)
+	cur3w, _ := r.current("w1:p3")
+	if !r.markInterruptedRound("w1:p3", cur3w.n, true) {
+		t.Fatal("armNext on active working round must succeed")
+	}
 	r.changed("w1:p3", herdr.StatusDone, "sess-3")
 	cur4, _ := r.current("w1:p3")
 	if !r.isSuppressed("w1:p3", cur4.n) {
@@ -1550,10 +1569,10 @@ func TestRound5Item3_StaleInterruptProbeDiscardedOnNewRound(t *testing.T) {
 	})
 
 	// Direct unit check on markInterruptedRound: stale round rejected, current round accepted.
-	if rs.markInterruptedRound("w1:p1", round2) {
+	if rs.markInterruptedRound("w1:p1", round2, false) {
 		t.Fatalf("markInterruptedRound with stale round %d must return false at round %d", round2, round4)
 	}
-	if !rs.markInterruptedRound("w1:p1", round4) {
+	if !rs.markInterruptedRound("w1:p1", round4, false) {
 		t.Fatalf("markInterruptedRound with matching current round %d must return true", round4)
 	}
 }
@@ -2007,23 +2026,29 @@ c.commit()
 		return ag.Status == herdr.StatusIdle && ag.Interrupted
 	})
 
-	// 3. Claude Code live interrupt (bgProber live log read bound to matching round > 0).
-	bg := newBgProber(nil)
+	// 3. Claude Code live interrupt (real bgProber live read bound to matching round > 0).
+	claudeTail := "\n@@corral-bg " + bgSid1 + "\n" + strings.Join([]string{
+		`{"type":"user","uuid":"u1","message":{"role":"user","content":"slow task"}}`,
+		`{"type":"assistant","uuid":"a1","message":{"content":[{"type":"text","text":"Working..."}]}}`,
+		`{"type":"user","uuid":"u2","message":{"role":"user","content":"[Request interrupted by user]"}}`,
+		`{"type":"system","subtype":"turn_duration","uuid":"t-r6-int"}`,
+	}, "\n") + "\n"
+	claudeRecs := parseBgTails([]byte(claudeTail))
+	bg := newBgProber(func(_ context.Context, _ []string, _ int) (map[string]bgRecord, error) {
+		return claudeRecs, nil
+	})
+	bg.setOnInterrupt(func(pane string, round int64, ev doneDecisionEvidence) {
+		h.srv.mayMarkRoundInterrupted(sess.ID, pane, round, ev)
+	})
 	h.srv.herdrSocks.setBg(sess.ID, bg)
+	bgCtx, bgCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer bgCancel()
+	go bg.run(bgCtx)
 	rs.changed("w1:p-claude", herdr.StatusWorking, bgSid1)
 	rs.changed("w1:p-claude", herdr.StatusDone, bgSid1)
 	curClaude, _ := rs.current("w1:p-claude")
-	settled := make(chan struct{})
-	close(settled)
-	bg.mu.Lock()
-	bg.panes["w1:p-claude"] = &bgPane{
-		session:     bgSid1,
-		round:       curClaude.n,
-		state:       bgNone,
-		settled:     settled,
-		interrupted: true,
-	}
-	bg.mu.Unlock()
+	bg.consider("w1:p-claude", "claude", herdr.StatusDone, bgSid1, curClaude.n)
+	bg.await(bgCtx, "w1:p-claude", curClaude.n)
 	h.srv.onHerdrTransition(sess, host, herdr.Transition{
 		Pane: herdr.Pane{ID: "w1:p-claude", Agent: "claude", AgentStatus: herdr.StatusDone, Label: "Claude"},
 		From: herdr.StatusWorking,
@@ -2044,4 +2069,398 @@ c.commit()
 	if len(sent) != 0 {
 		t.Fatalf("live user interrupts must NOT send Done notifications, got %+v", sent)
 	}
+}
+
+// TestRound7Item1_DelayedStopReceiptDiscardedAfterNewTurn reproduces r6 #1:
+// Stop is initiated during turn A (round 1). Before its receipt arrives, turn A
+// finishes and turn B runs and completes (round 4). When the delayed Stop
+// receipt arrives, mayMarkRoundInterrupted MUST discard it because round 1 != 4,
+// leaving turn B unsuppressed and firing its Done notification.
+func TestRound7Item1_DelayedStopReceiptDiscardedAfterNewTurn(t *testing.T) {
+	h := newHarness(t)
+	sessID := "sess-r7-stop"
+	rs := newSeenRounds(nil, nil)
+	h.srv.herdrSocks.setRounds(sessID, rs)
+
+	// 1. Positive case: Stop initiated during active working round 1, receipt
+	//    arrives while still at round 1 -> arms immediate transition to round 2.
+	rs.changed("w1:p-ok", herdr.StatusWorking, "s1")
+	r1 := h.srv.paneRound(sessID, "w1:p-ok")
+	if !h.srv.mayMarkRoundInterrupted(sessID, "w1:p-ok", r1, doneDecisionEvidence{
+		LiveRead: true, Complete: true, Positive: true, Round: r1, ArmNext: true, Source: "user_stop",
+	}) {
+		t.Fatal("live user_stop on active working round must arm immediate transition")
+	}
+	rs.changed("w1:p-ok", herdr.StatusDone, "s1")
+	r2 := h.srv.paneRound(sessID, "w1:p-ok")
+	if !rs.isSuppressed("w1:p-ok", r2) {
+		t.Fatalf("immediate Done after armed Stop must be suppressed (round %d)", r2)
+	}
+
+	// 2. Review r6 #1 repro: Stop initiated on turn A (round A1), delayed until
+	//    turn B has started and completed (round B4). Delayed receipt MUST be discarded!
+	rs.changed("w1:p-late", herdr.StatusWorking, "s2")
+	turnARound := h.srv.paneRound(sessID, "w1:p-late")
+	// Turn A finishes, Turn B starts and finishes before Turn A's Stop receipt returns.
+	rs.changed("w1:p-late", herdr.StatusDone, "s2")
+	rs.changed("w1:p-late", herdr.StatusWorking, "s2")
+	rs.changed("w1:p-late", herdr.StatusDone, "s2")
+	turnBRound := h.srv.paneRound(sessID, "w1:p-late")
+
+	if h.srv.mayMarkRoundInterrupted(sessID, "w1:p-late", turnARound, doneDecisionEvidence{
+		LiveRead: true, Complete: true, Positive: true, Round: turnARound, ArmNext: true, Source: "user_stop",
+	}) {
+		t.Fatalf("delayed Stop receipt from round %d MUST be discarded at round %d", turnARound, turnBRound)
+	}
+	if rs.isSuppressed("w1:p-late", turnBRound) {
+		t.Fatalf("turn B (round %d) must NOT be suppressed by delayed Stop from round %d", turnBRound, turnARound)
+	}
+	sum := rs.withSeen(herdrSummary{Workspaces: []herdrWorkspace{{
+		Agents: []herdrAgent{{PaneID: "w1:p-late", Agent: "claude", Session: "s2", Status: herdr.StatusDone, Round: turnBRound}},
+	}}})
+	ag := sum.Workspaces[0].Agents[0]
+	if ag.Status != herdr.StatusDone || ag.Interrupted {
+		t.Fatalf("turn B polluted by delayed Stop receipt: got status=%q interrupted=%v, want done/false", ag.Status, ag.Interrupted)
+	}
+}
+
+// TestRound7Item2And5_ClaudeBgProberNoDecorateBypassAndNoCacheRebind reproduces
+// r6 #3: an in-memory/reused bgPane must NEVER report LiveRead=true, consider
+// must NEVER rebind an old interrupt to a newer round on Done→Idle→Done, and
+// bgProber.decorate must NEVER flip StatusDone to StatusIdle directly.
+func TestRound7Item2And5_ClaudeBgProberNoDecorateBypassAndNoCacheRebind(t *testing.T) {
+	h := newHarness(t)
+	sess := &term.Session{ID: "sess-r7-bg", OwnerID: 1, HostName: "devbox", Persistence: "herdr"}
+	rs := newSeenRounds(nil, nil)
+	h.srv.herdrSocks.setRounds(sess.ID, rs)
+
+	// 1. In-memory bgPane without an actual live probe MUST report LiveRead=false.
+	pMem := newBgProber(nil)
+	pMem.panes["w1:p1"] = &bgPane{session: bgSid1, round: 4, state: bgNone, interrupted: true}
+	h.srv.herdrSocks.setBg(sess.ID, pMem)
+	outMem := h.srv.turnOutcomeFor(sess, herdr.Transition{Pane: herdr.Pane{ID: "w1:p1", Agent: "claude"}}, 4)
+	if outMem.interruptEv.LiveRead || outMem.interruptEv.allowedFor(4) {
+		t.Fatalf("in-memory bgPane without live read MUST NOT report LiveRead=true: %+v", outMem.interruptEv)
+	}
+	// decorate MUST NOT mutate StatusDone to StatusIdle directly!
+	sumMem := herdrSummary{Workspaces: []herdrWorkspace{{
+		Agents: []herdrAgent{{PaneID: "w1:p1", Agent: "claude", Session: bgSid1, Status: herdr.StatusDone, Round: 4}},
+	}}}
+	pMem.decorate(&sumMem)
+	if sumMem.Workspaces[0].Agents[0].Status != herdr.StatusDone {
+		t.Fatalf("bgProber.decorate bypassed whitelist gate and mutated Done to %q", sumMem.Workspaces[0].Agents[0].Status)
+	}
+
+	// 2. Done(2, interrupted) → Idle(3) → Done(4, normal completion without intermediate Working):
+	//    consider MUST NOT rebind round 2's cached interrupt to round 4!
+	var mu sync.Mutex
+	reads := 0
+	rec := bgRecord{uuid: "t-r2", interrupted: true, interruptUUID: "int-r2", interruptAfterTurn: true}
+	p := newBgProber(func(_ context.Context, _ []string, _ int) (map[string]bgRecord, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		reads++
+		return map[string]bgRecord{bgSid1: rec}, nil
+	})
+	p.setOnInterrupt(func(pane string, round int64, ev doneDecisionEvidence) {
+		h.srv.mayMarkRoundInterrupted(sess.ID, pane, round, ev)
+	})
+	h.srv.herdrSocks.setBg(sess.ID, p)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	go p.run(ctx)
+
+	rs.changed("w1:p1", herdr.StatusWorking, bgSid1)
+	rs.changed("w1:p1", herdr.StatusDone, bgSid1)
+	r2 := h.srv.paneRound(sess.ID, "w1:p1")
+	p.consider("w1:p1", "claude", herdr.StatusDone, bgSid1, r2)
+	p.await(ctx, "w1:p1", r2)
+	if !p.interrupted("w1:p1", r2) {
+		t.Fatal("round 2 live interrupt must be detected")
+	}
+
+	// Transition Done(2) → Idle(3): must NOT re-read AND must NOT overwrite b.round!
+	rs.changed("w1:p1", herdr.StatusIdle, bgSid1)
+	r3 := h.srv.paneRound(sess.ID, "w1:p1")
+	p.consider("w1:p1", "claude", herdr.StatusIdle, bgSid1, r3)
+	if ev3 := p.interruptedEvidence("w1:p1", r3); ev3.LiveRead || ev3.allowedFor(r3) {
+		t.Fatalf("reused bgPane on Idle(3) MUST NOT claim LiveRead for round %d: %+v", r3, ev3)
+	}
+
+	// Now a new turn completes normally without an observed Working snapshot: Done(4)!
+	mu.Lock()
+	rec = bgRecord{uuid: "t-r4", said: "New turn finished!", interrupted: false}
+	mu.Unlock()
+	rs.changed("w1:p1", herdr.StatusDone, bgSid1)
+	r4 := h.srv.paneRound(sess.ID, "w1:p1")
+	p.consider("w1:p1", "claude", herdr.StatusDone, bgSid1, r4)
+	p.await(ctx, "w1:p1", r4)
+
+	mu.Lock()
+	totalReads := reads
+	mu.Unlock()
+	if totalReads < 2 {
+		t.Fatalf("Done(4) after Idle(3) must perform a fresh live read instead of reusing round 2 (reads=%d)", totalReads)
+	}
+	if p.interrupted("w1:p1", r4) {
+		t.Fatalf("round 4 normal completion must NOT inherit round 2's interrupt")
+	}
+	if rs.isSuppressed("w1:p1", r4) {
+		t.Fatalf("round 4 must NOT be suppressed by round 2's cached interrupt")
+	}
+}
+
+// TestRound7Item4_DevinConversationNoneDoesNotPromoteCachedCancel reproduces r6 #2:
+// when a Devin conversation already has a cached LastCanceled() parser and a new
+// GET /conversation query returns {"k":"none"} (or 0 new rows), NO live interrupt
+// evidence may be fabricated from the cached parser.
+func TestRound7Item4_DevinConversationNoneDoesNotPromoteCachedCancel(t *testing.T) {
+	var respPayload atomic.Value
+	respPayload.Store("{\"k\":\"none\"}\n")
+	sshSrv := testutil.StartSSHServer(t, "alice", "alice-pass", t.TempDir())
+	sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+		return func(ch ssh.Channel) {
+			defer ch.Close()
+			_, _ = io.Copy(io.Discard, ch)
+			if strings.Contains(cmd, "message_nodes") {
+				_, _ = ch.Write([]byte(respPayload.Load().(string)))
+			}
+			_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+		}
+	})
+	client, err := ssh.Dial("tcp", sshSrv.Addr.String(), &ssh.ClientConfig{
+		User:            "alice",
+		Auth:            []ssh.AuthMethod{ssh.Password("alice-pass")},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	h := newHarness(t)
+	admin := h.admin()
+	resv, err := h.terms.Reserve(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := h.terms.Start(context.Background(), resv, 1, 1, "test", client, term.StartOptions{Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.Persistence = "herdr"
+
+	d := convo.NewDevin()
+	d.Feed([]byte("{\"k\":\"u\",\"n\":1,\"id\":\"old-u1\",\"c\":\"old task\"}\n{\"k\":\"int\",\"n\":3,\"id\":\"old-int1\"}\n"))
+	st := h.srv.convos.get(sess.ID + "\x00w1:p1")
+	defer st.done()
+	st.bind = &convoBind{Pane: "w1:p1", PID: 10, Start: 20, Session: "calm-ceramic", Agent: "devin"}
+	st.agent, st.sid, st.log, st.parser = "devin", "calm-ceramic", "/tmp/missing-review.db", d
+	st.located, st.dvTip, st.size, st.pane = time.Now(), 3, 0, "w1:p1"
+
+	rs := newSeenRounds(nil, nil)
+	h.srv.herdrSocks.setRounds(sess.ID, rs)
+	rs.changed("w1:p1", herdr.StatusWorking, "calm-ceramic")
+	rs.changed("w1:p1", herdr.StatusDone, "calm-ceramic")
+	cur, _ := rs.current("w1:p1")
+
+	// 1. Live query returns {"k":"none"} -> MUST NOT suppress round using cached LastCanceled()!
+	r := admin.do("GET", "/api/sessions/"+sess.ID+"/conversation?pane=w1:p1", nil)
+	mustStatus(t, r, 200, "conversation none")
+	if rs.isSuppressed("w1:p1", cur.n) {
+		t.Fatalf("GET with {\"k\":\"none\"} MUST NOT suppress round %d using cached LastCanceled()", cur.n)
+	}
+
+	// 2. Live query returns 0 new rows (since tip unchanged) -> still cached parser state -> MUST NOT suppress!
+	respPayload.Store("{\"k\":\"s\",\"tip\":3}\n{\"k\":\"cur\",\"tip\":3}\n")
+	r2 := admin.do("GET", "/api/sessions/"+sess.ID+"/conversation?pane=w1:p1", nil)
+	mustStatus(t, r2, 200, "conversation unchanged tip")
+	if rs.isSuppressed("w1:p1", cur.n) {
+		t.Fatalf("GET with 0 new rows MUST NOT suppress round %d using cached LastCanceled()", cur.n)
+	}
+}
+
+// TestRound7Item6_CodexTruncated64KiBTailMarksInterruptIncomplete reproduces r6 #4:
+// when tail -c 65536 hits the 64 KiB cap (fullRead=false), Codex interrupt evidence
+// MUST honestly report Complete=false so the whitelist gate rejects it.
+func TestRound7Item6_CodexTruncated64KiBTailMarksInterruptIncomplete(t *testing.T) {
+	tid := "44444444-4444-4444-8444-444444444444"
+	logPath := "/home/alice/.codex/sessions/2026/01/01/rollout-2026-01-01T00-00-04-" + tid + ".jsonl"
+	scanRec := strings.Join([]string{
+		"w1:p1", "1234", "5678", "1700000000000", "/home/alice/demo",
+		tid, logPath, "", "", "",
+		"1", "0", "fd", "0", "", "0", "\x02",
+	}, "\x1f") + "\x00"
+	// Build a >= 64 KiB tail ending in turn_aborted(interrupted) so fullRead == false.
+	pad := `{"type":"event_msg","payload":{"type":"agent_reasoning","text":"` + strings.Repeat("a", 1000) + `"}}` + "\n"
+	truncatedTail := strings.Repeat(pad, (saidCodexTail/len(pad))+2) +
+		`{"type":"event_msg","payload":{"type":"user_message","message":"Big task"}}` + "\n" +
+		`{"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}` + "\n"
+
+	sshSrv := testutil.StartSSHServer(t, "alice", "pass", t.TempDir())
+	sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+		return func(ch ssh.Channel) {
+			defer ch.Close()
+			_, _ = io.Copy(io.Discard, ch)
+			if strings.Contains(cmd, "tail -c ") {
+				_, _ = ch.Write([]byte(truncatedTail))
+			} else {
+				_, _ = ch.Write([]byte(scanRec))
+			}
+			_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+		}
+	})
+	sshClient, err := ssh.Dial("tcp", sshSrv.Addr.String(), &ssh.ClientConfig{
+		User:            "alice",
+		Auth:            []ssh.AuthMethod{ssh.Password("pass")},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sshClient.Close() })
+
+	h := newHarness(t)
+	sess := newTestTermSession(t, 1, 1, "herdr", sshClient)
+	sess.Persistence = "herdr"
+	rs := newSeenRounds(nil, nil)
+	h.srv.herdrSocks.set(sess.ID, "/tmp/test-herdr.sock")
+	h.srv.herdrSocks.setRounds(sess.ID, rs)
+	rs.changed("w1:p1", herdr.StatusWorking, "")
+	rs.changed("w1:p1", herdr.StatusDone, "")
+	cur, _ := rs.current("w1:p1")
+
+	pane := herdr.Pane{ID: "w1:p1", Agent: "codex", Title: "demo", AgentStatus: herdr.StatusDone}
+	out := h.srv.codexTurnOutcomeForPane(sess, pane, cur.n)
+	if out.interruptEv.Complete || out.interruptEv.allowedFor(cur.n) {
+		t.Fatalf("truncated 64KiB Codex tail MUST report Complete=false: %+v", out.interruptEv)
+	}
+	if h.srv.mayMarkRoundInterrupted(sess.ID, "w1:p1", cur.n, out.interruptEv) {
+		t.Fatal("whitelist gate must reject incomplete 64KiB Codex interrupt evidence")
+	}
+}
+
+// TestRound7Item7_DevinIncompleteChainMarksInterruptIncomplete reproduces r6 #5:
+// when the current Devin turn chain contains an unparseable node, dvTurnQueryScript
+// returns Complete=false even if HasUser=true & Interrupted=true; devinTurnOutcomeForPane
+// MUST preserve Complete=false instead of hardcoding true.
+func TestRound7Item7_DevinIncompleteChainMarksInterruptIncomplete(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available")
+	}
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "sessions.db")
+	sid := "corrupt-chain"
+	buildPy := `import sqlite3, json, sys
+db, sid = sys.argv[1], sys.argv[2]
+c = sqlite3.connect(db)
+c.execute('create table sessions (id text primary key, title text, model text, agent_mode text, main_chain_id integer, metadata text)')
+c.execute('create table message_nodes (row_id integer, session_id text, node_id integer, parent_node_id integer, created_at integer, metadata text, chat_message text)')
+u1 = json.dumps({'message_id': 'u-bad-1', 'role': 'user', 'content': 'Task', 'metadata': {'is_user_input': True}})
+i3 = json.dumps({'message_id': 'i-bad-3', 'role': 'system', 'content': '[Response interrupted by user]', 'metadata': {'telemetry': {'source': 'response_interrupted'}}})
+c.execute('insert into sessions values (?, ?, ?, ?, ?, ?)', (sid, 'BadChain', 'swe-2-1-medium', 'normal', 3, '{}'))
+c.execute('insert into message_nodes values (1, ?, 1, NULL, 100, "null", ?)', (sid, u1))
+c.execute('insert into message_nodes values (2, ?, 2, 1, 101, "null", "{broken-json")', (sid,))
+c.execute('insert into message_nodes values (3, ?, 3, 2, 102, "null", ?)', (sid, i3))
+c.commit()
+`
+	if out, err := exec.Command("python3", "-I", "-c", buildPy, dbPath, sid).CombinedOutput(); err != nil {
+		t.Fatalf("build corrupt devin db: %v (%s)", err, out)
+	}
+
+	sshSrv := testutil.StartSSHServer(t, "alice", "pass", dir)
+	sshSrv.HandleExec(testutil.ShellExec(dir, func(cmd string) bool { return strings.HasPrefix(cmd, "sh -c ") }))
+	sshClient, err := ssh.Dial("tcp", sshSrv.Addr.String(), &ssh.ClientConfig{
+		User:            "alice",
+		Auth:            []ssh.AuthMethod{ssh.Password("pass")},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sshClient.Close() })
+
+	h := newHarness(t)
+	sess := newTestTermSession(t, 1, 1, "herdr", sshClient)
+	sess.Persistence = "herdr"
+	rs := newSeenRounds(nil, nil)
+	h.srv.herdrSocks.setRounds(sess.ID, rs)
+	stDv := h.srv.convos.get(sess.ID + "\x00w1:p1")
+	stDv.agent, stDv.sid, stDv.log = "devin", sid, dbPath
+
+	rs.changed("w1:p1", herdr.StatusWorking, sid)
+	rs.changed("w1:p1", herdr.StatusDone, sid)
+	cur, _ := rs.current("w1:p1")
+
+	pane := herdr.Pane{ID: "w1:p1", Agent: "devin", AgentStatus: herdr.StatusDone}
+	out := h.srv.devinTurnOutcomeForPane(sess, pane, cur.n)
+	if !out.interrupted {
+		t.Fatalf("expected interrupted=true from corrupt chain, got %+v", out)
+	}
+	if out.interruptEv.Complete || out.interruptEv.allowedFor(cur.n) {
+		t.Fatalf("incomplete Devin chain MUST report Complete=false: %+v", out.interruptEv)
+	}
+	if h.srv.mayMarkRoundInterrupted(sess.ID, "w1:p1", cur.n, out.interruptEv) {
+		t.Fatal("whitelist gate must reject incomplete Devin interrupt evidence")
+	}
+}
+
+// TestRound7Item8_LateClaudeBgProberInterruptMarksUIInterrupted reproduces r6 #6:
+// when a Claude Code pane is watched (or notifications disabled) and bgProber
+// discovers a real live interrupt AFTER the initial transition check returned,
+// bgProber's onInterrupt callback routes through mayMarkRoundInterrupted so the
+// UI shows StatusIdle + Interrupted=true ("已中断") when the round still matches,
+// and discards it if the pane already moved to a newer round.
+func TestRound7Item8_LateClaudeBgProberInterruptMarksUIInterrupted(t *testing.T) {
+	h := newHarness(t)
+	sessID := "sess-r7-late-claude"
+	rs := newSeenRounds(nil, nil)
+	h.srv.herdrSocks.setRounds(sessID, rs)
+
+	probeRelease := make(chan struct{})
+	claudeTail := "\n@@corral-bg " + bgSid1 + "\n" + strings.Join([]string{
+		`{"type":"user","uuid":"u1","message":{"role":"user","content":"long task"}}`,
+		`{"type":"user","uuid":"u2","message":{"role":"user","content":"[Request interrupted by user]"}}`,
+		`{"type":"system","subtype":"turn_duration","uuid":"t-late-int"}`,
+	}, "\n") + "\n"
+	recs := parseBgTails([]byte(claudeTail))
+
+	p := newBgProber(func(_ context.Context, _ []string, _ int) (map[string]bgRecord, error) {
+		<-probeRelease
+		return recs, nil
+	})
+	p.setOnInterrupt(func(pane string, round int64, ev doneDecisionEvidence) {
+		h.srv.mayMarkRoundInterrupted(sessID, pane, round, ev)
+	})
+	h.srv.herdrSocks.setBg(sessID, p)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	go p.run(ctx)
+
+	rs.changed("w1:p1", herdr.StatusWorking, bgSid1)
+	rs.changed("w1:p1", herdr.StatusDone, bgSid1)
+	r2 := h.srv.paneRound(sessID, "w1:p1")
+	p.consider("w1:p1", "claude", herdr.StatusDone, bgSid1, r2)
+
+	// Before bgProber finishes reading, pane is not yet interrupted.
+	if rs.isSuppressed("w1:p1", r2) {
+		t.Fatal("round should not be suppressed before live probe finishes")
+	}
+
+	// Now bgProber finishes live read and finds the real interrupt!
+	close(probeRelease)
+	p.await(ctx, "w1:p1", r2)
+
+	eventually(t, "late Claude bgProber interrupt must mark UI Interrupted=true via whitelist gate", func() bool {
+		sum := rs.withSeen(herdrSummary{Workspaces: []herdrWorkspace{{
+			Agents: []herdrAgent{{PaneID: "w1:p1", Agent: "claude", Session: bgSid1, Status: herdr.StatusDone, Round: r2}},
+		}}})
+		p.decorate(&sum)
+		ag := sum.Workspaces[0].Agents[0]
+		return ag.Status == herdr.StatusIdle && ag.Interrupted
+	})
 }
