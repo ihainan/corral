@@ -236,7 +236,7 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 	if t.IdleSince == 0 {
 		idle = time.Unix(t.AliveAt, 0)
 	}
-	if now.Sub(idle) > s.cfg.DetachTimeout {
+	if now.Sub(idle) > s.sysSettings.DetachTimeout() {
 		drop("skipped:idle")
 		return
 	}

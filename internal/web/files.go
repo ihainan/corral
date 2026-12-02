@@ -1097,7 +1097,7 @@ func (s *Server) apiFilesUpload(w http.ResponseWriter, r *http.Request) {
 			mode = 0o644
 		}
 	}
-	limit := s.cfg.UploadMaxBytes
+	limit := s.sysSettings.UploadMaxBytes()
 	var written int64
 	err = f.Chmod(0o600)
 	if err == nil {

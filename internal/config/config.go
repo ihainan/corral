@@ -95,6 +95,25 @@ type Config struct {
 	// Bundled herdr binaries directory for one-click host installation
 	// (<os>-<arch>/herdr, default: herdr/ beside the executable).
 	HerdrDir string
+
+	// EnvSet records environment variable names that were explicitly set to a
+	// non-empty value when Load() ran. Settings locked by deployment config
+	// cannot be overridden from the admin UI.
+	EnvSet map[string]bool
+}
+
+// IsEnvSet reports whether envName was explicitly set in the process environment.
+func (c *Config) IsEnvSet(envName string) bool {
+	if c == nil {
+		return false
+	}
+	if c.EnvSet != nil && c.EnvSet[envName] {
+		return true
+	}
+	if envName == "CORRAL_CORRALD_DISABLED" && c.CorraldAdminDisabledEnv {
+		return true
+	}
+	return false
 }
 
 const (
@@ -319,6 +338,27 @@ func Load() (*Config, error) {
 		MaxSessionsPerUser: 20,
 		SSHMaxSessions:     9,
 		UploadMaxBytes:     100 << 20,
+		EnvSet:             map[string]bool{},
+	}
+	for _, k := range []string{
+		"CORRAL_RECORDING",
+		"CORRAL_RECORDING_DAYS",
+		"CORRAL_RECORDING_MAX_MB",
+		"CORRAL_UPLOAD_MAX_MB",
+		"CORRAL_MAX_SESSIONS_PER_USER",
+		"CORRAL_SSH_MAX_SESSIONS",
+		"CORRAL_DETACH_TIMEOUT",
+		"CORRAL_LOGIN_IDLE_TIMEOUT",
+		"CORRAL_LOGIN_MAX_AGE",
+		"CORRAL_DEFAULT_LANGUAGE",
+		"CORRAL_CODE_SERVER",
+	} {
+		if v, ok := os.LookupEnv(k); ok && v != "" {
+			c.EnvSet[k] = true
+		}
+	}
+	if raw, ok := os.LookupEnv("CORRAL_CORRALD_DISABLED"); ok && strings.TrimSpace(raw) != "" {
+		c.EnvSet["CORRAL_CORRALD_DISABLED"] = true
 	}
 
 	raw := env("CORRAL_PUBLIC_URL", "")

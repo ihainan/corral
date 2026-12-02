@@ -314,8 +314,8 @@ func (s *Server) buildSecurityPolicyView(ctx context.Context, r *http.Request, p
 		UsersWithoutTOTP:        withoutTOTP,
 		CurrentAdminCanRequire:  canRequire,
 		CurrentLoginIsSSO:       isSSO,
-		LoginIdleTimeoutSeconds: int64(s.cfg.LoginIdleTimeout.Seconds()),
-		LoginMaxAgeSeconds:      int64(s.cfg.LoginAbsoluteLimit.Seconds()),
+		LoginIdleTimeoutSeconds: int64(s.sysSettings.LoginIdleTimeout().Seconds()),
+		LoginMaxAgeSeconds:      int64(s.sysSettings.LoginMaxAge().Seconds()),
 		SavedPasswordImpact:     impact,
 		Cleared:                 cleared,
 	}, nil

@@ -13,8 +13,9 @@ import { deskRowKey, useDeskPages } from '../workbench'
 import { Avatar } from '../components/Avatar'
 import { AppLink } from '../components/AppLink'
 import { AdminUserDetailPage, DeleteUserDialog, SecurityPolicyPanel, UserDetailAside } from './AdminPhase2'
+import { AdminSystemSettingsPage } from './AdminSystemSettings'
 
-export { AdminUserDetailPage }
+export { AdminUserDetailPage, AdminSystemSettingsPage }
 
 type UserFilter = 'all' | 'admin' | 'disabled' | 'no2fa'
 const USER_FILTERS: UserFilter[] = ['all', 'admin', 'disabled', 'no2fa']
@@ -1196,8 +1197,8 @@ function ResetDialog({ user, onClose, onDone }: { user: AdminUser; onClose: () =
   )
 }
 
-type AuditKind = '' | 'account' | 'hosts' | 'sessions' | 'agents' | 'other'
-const AUDIT_KINDS: AuditKind[] = ['', 'account', 'hosts', 'sessions', 'agents', 'other']
+type AuditKind = '' | 'account' | 'hosts' | 'sessions' | 'agents' | 'settings' | 'other'
+const AUDIT_KINDS: AuditKind[] = ['', 'account', 'hosts', 'sessions', 'agents', 'settings', 'other']
 type AuditFilter = { user: number; kind: AuditKind; fromDate: string; toDate: string }
 const EMPTY_AUDIT_FILTER: AuditFilter = { user: 0, kind: '', fromDate: '', toDate: '' }
 

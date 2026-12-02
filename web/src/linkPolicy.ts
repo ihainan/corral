@@ -48,6 +48,7 @@ export function isAppRoutePath(pathname: string): boolean {
     p === '/recordings' ||
     p === '/admin/users' ||
     p === '/admin/audit' ||
+    p === '/admin/settings' ||
     p === '/login' ||
     p === '/setup'
   ) {

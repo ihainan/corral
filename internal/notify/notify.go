@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -175,7 +176,7 @@ type Notifier struct {
 	subscriber    string
 	pushHosts     []string
 	webhookPrefix []webhookPrefix
-	webhookZh     bool // webhooks in Chinese (Options.WebhookChinese)
+	webhookZh     atomic.Bool // webhooks in Chinese (Options.WebhookChinese)
 	http          *http.Client
 	mu            sync.Mutex
 	recent        map[string]recentEntry // per user+tag, to collapse bursts
@@ -263,16 +264,32 @@ func New(ctx context.Context, st *store.Store, log *slog.Logger, opt Options) (*
 	if tr == nil {
 		tr = &http.Transport{Proxy: http.ProxyFromEnvironment}
 	}
-	return &Notifier{
-		webhookZh: opt.WebhookChinese,
-		store:     st, log: log, vapidPublic: pub, vapidPrivate: priv, subscriber: opt.Subscriber,
+	n := &Notifier{
+		store: st, log: log, vapidPublic: pub, vapidPrivate: priv, subscriber: opt.Subscriber,
 		pushHosts: append(append([]string{}, defaultPushHosts...), opt.ExtraPushHosts...), webhookPrefix: prefixes,
 		// Never follow redirects, for push and webhooks alike: an allowed
 		// endpoint must not be able to bounce the gateway to another address.
 		http: &http.Client{Timeout: 15 * time.Second, Transport: tr,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		recent: map[string]recentEntry{}, minGap: 20 * time.Second, sent: map[int64][]time.Time{}, rateMax: rateMax, rateWindow: rateWin, held: map[int64]*heldSummary{}, revoked: map[int64]uint64{}, sending: map[*sending]struct{}{}, loginValid: opt.LoginValid,
-	}, nil
+	}
+	n.webhookZh.Store(opt.WebhookChinese)
+	return n, nil
+}
+
+// SetWebhookChinese updates whether webhooks use Chinese copy at runtime.
+func (n *Notifier) SetWebhookChinese(zh bool) {
+	if n != nil {
+		n.webhookZh.Store(zh)
+	}
+}
+
+// WebhookChinese reports whether webhooks currently use Chinese copy.
+func (n *Notifier) WebhookChinese() bool {
+	if n == nil {
+		return false
+	}
+	return n.webhookZh.Load()
 }
 
 // webhookPrefix is an allowed webhook destination: exact scheme and host
@@ -1352,7 +1369,7 @@ func (n *Notifier) sendWebhook(ctx context.Context, userID int64, gen uint64, no
 		return
 	}
 	title, text := note.Title, note.Body
-	if n.webhookZh && note.TitleZh != "" {
+	if n.webhookZh.Load() && note.TitleZh != "" {
 		title, text = note.TitleZh, note.BodyZh
 	}
 	body, _ := json.Marshal(map[string]string{"title": title, "body": text, "url": note.URL})

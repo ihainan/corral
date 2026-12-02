@@ -29,7 +29,10 @@ import (
 	webui "github.com/ihainan/corral/web"
 )
 
-var version = "dev"
+var (
+	version = "dev"
+	commit  = ""
+)
 
 func main() {
 	if len(os.Args) > 1 {
@@ -71,7 +74,7 @@ func run(log *slog.Logger) error {
 		return err
 	}
 	if cfg.SSHMaxSessions > 0 {
-		sshx.MaxSessionChannels = cfg.SSHMaxSessions
+		sshx.SetMaxSessionChannels(cfg.SSHMaxSessions)
 	}
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return err
@@ -103,6 +106,7 @@ func run(log *slog.Logger) error {
 			"", map[string]any{"session": s.ID, "state": state, "seconds": int(d.Seconds())})
 	}
 	web.Version = version
+	web.Commit = commit
 
 	static := webui.FS()
 	// For frontend development: serve files straight from a build directory.
@@ -137,7 +141,7 @@ func run(log *slog.Logger) error {
 			"url", cfg.Origin()+"/setup#"+tok)
 	}
 
-	go pruneLogins(ctx, st, cfg)
+	go pruneLogins(ctx, st, authSvc)
 
 	// The sessions kept open over a restart (see internal/web/tabs.go):
 	// turned off, the ones kept are forgotten before anyone can connect.
@@ -275,12 +279,13 @@ func splitList(s string) []string {
 	return out
 }
 
-func pruneLogins(ctx context.Context, st *store.Store, cfg *config.Config) {
+func pruneLogins(ctx context.Context, st *store.Store, authSvc *auth.Service) {
 	t := time.NewTicker(time.Hour)
 	defer t.Stop()
 	for {
 		now := time.Now()
-		_ = st.PruneLoginSessions(ctx, now.Add(-cfg.LoginIdleTimeout).Unix(), now.Add(-cfg.LoginAbsoluteLimit).Unix())
+		idle, maxAge := authSvc.Timeouts()
+		_ = st.PruneLoginSessions(ctx, now.Add(-idle).Unix(), now.Add(-maxAge).Unix())
 		select {
 		case <-ctx.Done():
 			return

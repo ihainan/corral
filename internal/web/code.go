@@ -310,7 +310,7 @@ func (s *Server) forgetUserCode(owner int64) {
 
 // codeHost resolves the host for the code routes: owned, code enabled.
 func (s *Server) codeHost(w http.ResponseWriter, r *http.Request) (*store.Host, bool) {
-	if !s.cfg.CodeServer {
+	if !s.sysSettings.CodeServer() {
 		writeError(w, http.StatusNotFound, "code_disabled", "VS Code is not set up on this server")
 		return nil, false
 	}
@@ -1110,7 +1110,7 @@ func (s *Server) codeStopperFor(ctx context.Context, h *store.Host) func() {
 	cl := s.code.cleanup[key] // (taken when the stopper runs: the delete may yet be refused)
 	s.code.mu.Unlock()
 	var t *sshx.Target
-	if s.cfg.CodeServer && h.Auth != store.AuthAsk && h.CredentialID != nil && s.store.HasCodeForward(ctx, h.OwnerID, h.ID) {
+	if (s.sysSettings.CodeServer() || s.cfg.ForwardDomain != "") && h.Auth != store.AuthAsk && h.CredentialID != nil && s.store.HasCodeForward(ctx, h.OwnerID, h.ID) {
 		t, _ = s.codeTarget(ctx, h)
 	}
 	if cl == nil && t == nil {

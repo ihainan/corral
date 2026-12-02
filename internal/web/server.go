@@ -139,6 +139,8 @@ type Server struct {
 	herdrDist    *herdr.Dist
 	herdrInstall herdrInstallManager
 	events       *eventHub
+	startedAt    time.Time
+	sysSettings  *systemSettings
 }
 
 type liveSocket struct {
@@ -166,7 +168,9 @@ func New(d Deps) *Server {
 	s := &Server{cfg: d.Config, store: d.Store, auth: d.Auth, vault: d.Vault, guard: d.Guard, terms: d.Terms,
 		log: d.Log, mux: http.NewServeMux(), static: d.Static, socks: map[int64]map[*liveSocket]struct{}{},
 		pending: map[int64]map[*liveSocket]struct{}{}, herdrSocks: herdrSockets{path: map[string]string{}},
-		notifier: d.Notifier, vis: visibility{seen: map[string]map[*liveSocket]bool{}}, fwd: newForwarder(), files: newSFTPPool(), code: codeServers{jobs: map[[2]int64]*codeJob{}}, perf: perf.New(perf.Options{})}
+		notifier: d.Notifier, vis: visibility{seen: map[string]map[*liveSocket]bool{}}, fwd: newForwarder(), files: newSFTPPool(), code: codeServers{jobs: map[[2]int64]*codeJob{}}, perf: perf.New(perf.Options{}), startedAt: time.Now()}
+	s.sysSettings = newSystemSettings(s.cfg, s.store)
+	s.applySystemSettingsToRuntime(context.Background(), s.sysSettings.hasExplicitSSHMaxSessions())
 	s.restores.ctx, s.restores.stop = context.WithCancel(context.Background())
 	s.events = newEventHub(s)
 	s.auth.SetLocalLogin(s.cfg.LocalLogin)
@@ -446,6 +450,9 @@ func (s *Server) registerRoutes() {
 	s.handle("PUT /api/admin/corrald", AdminOnly, s.apiAdminPutCorrald)
 	s.handle("GET /api/admin/security-policy", AdminOnly, s.apiAdminGetSecurityPolicy)
 	s.handle("PUT /api/admin/security-policy", AdminOnly, s.apiAdminPutSecurityPolicy)
+	s.handle("GET /api/admin/settings", AdminOnly, s.apiAdminGetSettings)
+	s.handle("PUT /api/admin/settings", AdminOnly, s.apiAdminPutSettings)
+	s.handle("DELETE /api/admin/settings/{key}", AdminOnly, s.apiAdminResetSetting)
 
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
 	s.mux.Handle("/api/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -592,7 +599,7 @@ func (s *Server) mfaRequiredFor(ctx context.Context, u *store.User, sessionHash 
 
 func (s *Server) bodyLimit(r *http.Request) int64 {
 	if strings.HasSuffix(r.URL.Path, "/upload") {
-		return s.cfg.UploadMaxBytes + 1<<20
+		return s.sysSettings.UploadMaxBytes() + 1<<20
 	}
 	return 1 << 20
 }
@@ -637,7 +644,7 @@ func (s *Server) sessionCookie(r *http.Request) string {
 func (s *Server) setSessionCookie(w http.ResponseWriter, token string) {
 	http.SetCookie(w, &http.Cookie{
 		Name: s.cookieName(), Value: token, Path: "/", HttpOnly: true, Secure: s.cfg.SecureCookies(),
-		SameSite: http.SameSiteLaxMode, MaxAge: int(s.cfg.LoginAbsoluteLimit.Seconds()),
+		SameSite: http.SameSiteLaxMode, MaxAge: int(s.sysSettings.LoginMaxAge().Seconds()),
 	})
 }
 

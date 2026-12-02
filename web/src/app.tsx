@@ -4,7 +4,7 @@ import { appBadge, forgetSessions, useWaitingCount } from './terminal/agents'
 import { setPushEventsActive } from './terminal/pushEvents'
 import { forgetColours } from './terminal/Code'
 import { forgetCorraldCache } from './corraldApi'
-import { Bot, ChevronLeft, Film, KeyRound, LogOut, ScrollText, Server, Settings, SquareTerminal, Users } from 'lucide-react'
+import { Bot, ChevronLeft, Film, KeyRound, LogOut, ScrollText, Server, Settings, SlidersHorizontal, SquareTerminal, Users } from 'lucide-react'
 import { api, ApiError, bumpAuthGen, setMFARequiredHandler, setUnauthorizedHandler, type Bootstrap, type Me } from './api'
 import { applyDefaultLanguage, t } from './i18n'
 import { installLeaveGuard, reloadPage } from './leaveGuard'
@@ -23,7 +23,7 @@ import { HostEditPage } from './pages/HostEdit'
 import { KeysPage } from './pages/Keys'
 import { isDesktopSettings, OPEN_SETTINGS, openSettingsModal, SettingsDialog, SettingsPage, type SettingsCatId } from './pages/Settings'
 import { SubscriptionsPage } from './pages/Subscriptions'
-import { AdminUsersPage, AdminUserDetailPage, AdminAuditPage } from './pages/Admin'
+import { AdminUsersPage, AdminUserDetailPage, AdminAuditPage, AdminSystemSettingsPage } from './pages/Admin'
 import { RequireTwoStepPage } from './pages/TwoStep'
 import { preloadTerminal, RecordingPlayerPage, RecordingsPage, TerminalPage } from './pages/lazyPages'
 import { TERMINALS, TerminalTabs, useTabsMode } from './pages/TerminalTabs'
@@ -298,6 +298,7 @@ function route(path: string, boot: Bootstrap, me: Me | null, tabs: boolean): Rea
     if (path === '/admin/users') return <Shell active="users"><AdminUsersPage /></Shell>
     if ((m = match('/admin/users/:id', path))) return <Shell active="users"><AdminUserDetailPage id={Number(m.id)} /></Shell>
     if (path === '/admin/audit') return <Shell active="audit"><AdminAuditPage /></Shell>
+    if (path === '/admin/settings') return <Shell active="sysconf"><AdminSystemSettingsPage /></Shell>
   }
   return <Redirect to="/" />
 }
@@ -307,7 +308,7 @@ function nextPath(): string {
   return n && n.startsWith('/') && !n.startsWith('//') ? n : '/'
 }
 
-type NavKey = 'hosts' | 'agents' | 'terminals' | 'keys' | 'settings' | 'recordings' | 'users' | 'audit'
+type NavKey = 'hosts' | 'agents' | 'terminals' | 'keys' | 'settings' | 'recordings' | 'users' | 'audit' | 'sysconf'
 
 // signOut ends the browser session. The push subscription of this device is
 // removed first, so the next person signing in here does not get the previous
@@ -368,6 +369,7 @@ function Shell({ active, children }: { active: NavKey; children: ReactNode }) {
     ? [
         { key: 'users', href: '/admin/users', label: t('nav.users'), icon: <Users size={17} strokeWidth={1.75} /> },
         { key: 'audit', href: '/admin/audit', label: t('nav.audit'), icon: <ScrollText size={17} strokeWidth={1.75} /> },
+        { key: 'sysconf', href: '/admin/settings', label: t('nav.systemSettings'), icon: <SlidersHorizontal size={17} strokeWidth={1.75} /> },
       ]
     : []
   // Agents waiting for the user, on the way to them: wherever one is in the
@@ -404,7 +406,7 @@ function Shell({ active, children }: { active: NavKey; children: ReactNode }) {
     </AppLink>
   )
   // On phones the admin pages sit under Settings in the tab bar.
-  const tabActive = active === 'users' || active === 'audit' || active === 'recordings' ? 'settings' : active
+  const tabActive = active === 'users' || active === 'audit' || active === 'sysconf' || active === 'recordings' ? 'settings' : active
   const wb = useWorkbench()
   if (wb)
     return (

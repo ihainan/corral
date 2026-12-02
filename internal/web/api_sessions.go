@@ -2031,7 +2031,7 @@ func (s *Server) apiUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = f.Chmod(0o600)
-	limit := s.cfg.UploadMaxBytes
+	limit := s.sysSettings.UploadMaxBytes()
 	src := io.LimitReader(io.MultiReader(bytes.NewReader(head), part), limit+1)
 	written, err := io.Copy(f, src)
 	if err == nil && written > limit {

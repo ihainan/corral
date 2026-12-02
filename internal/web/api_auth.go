@@ -69,15 +69,16 @@ func (s *Server) apiBootstrap(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
+	rec := s.sysSettings.Recording()
 	out := map[string]any{
 		"version":          Version,
 		"instance":         instance,
 		"setup_needed":     needed,
-		"default_language": s.cfg.DefaultLanguage,
+		"default_language": s.sysSettings.DefaultLanguage(),
 		"forwarding":       s.cfg.ForwardDomain != "",
-		"code":             s.cfg.CodeServer,
-		"upload_max_bytes": s.cfg.UploadMaxBytes,
-		"recording":        s.cfg.Recording,
+		"code":             s.sysSettings.CodeServer(),
+		"upload_max_bytes": s.sysSettings.UploadMaxBytes(),
+		"recording":        rec,
 		"user":             nil,
 		"local_login":      s.cfg.LocalLogin,
 		"herdr_install":    s.herdrDist != nil,
@@ -97,7 +98,7 @@ func (s *Server) apiBootstrap(w http.ResponseWriter, r *http.Request) {
 		out["user"] = me
 		// Recordings stay reachable after recording was turned off. (Not said
 		// to an account that must choose its password or set up two-step first.)
-		if !s.cfg.Recording && !u.MustChangePassword && !me.MFARequired {
+		if !rec && !u.MustChangePassword && !me.MFARequired {
 			owner := u.ID
 			if u.IsAdmin() {
 				owner = 0
@@ -106,7 +107,7 @@ func (s *Server) apiBootstrap(w http.ResponseWriter, r *http.Request) {
 			out["recordings"] = has
 		}
 	}
-	if s.cfg.Recording {
+	if rec {
 		out["recordings"] = true
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -953,6 +954,7 @@ var auditKinds = map[string][]string{
 	"hosts":    {"host", "hostkey", "credential", "corrald"},
 	"sessions": {"session", "recording", "file", "forward", "code"},
 	"agents":   {"convo", "agents", "herdr"},
+	"settings": {"settings"},
 }
 
 func (s *Server) parseAuditQuery(r *http.Request, allowBefore bool) (store.AuditQuery, bool) {

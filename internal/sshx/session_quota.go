@@ -286,3 +286,30 @@ func SessionInUse(c *ssh.Client) int {
 func SessionClassInUse(c *ssh.Client, class SessionClass) int {
 	return defaultSessionLedger.classInUse(c, class)
 }
+
+// SetMaxSessionChannels updates MaxSessionChannels safely under the ledger
+// mutex and wakes any waiting callers so an increased cap takes effect immediately.
+func SetMaxSessionChannels(n int) {
+	if n < MinMaxSessionChannels {
+		return
+	}
+	defaultSessionLedger.mu.Lock()
+	prev := MaxSessionChannels
+	MaxSessionChannels = n
+	if n > prev {
+		for _, st := range defaultSessionLedger.clients {
+			if st != nil && st.changed != nil {
+				close(st.changed)
+				st.changed = make(chan struct{})
+			}
+		}
+	}
+	defaultSessionLedger.mu.Unlock()
+}
+
+// GetMaxSessionChannels returns the current per-connection SSH session cap.
+func GetMaxSessionChannels() int {
+	defaultSessionLedger.mu.Lock()
+	defer defaultSessionLedger.mu.Unlock()
+	return MaxSessionChannels
+}

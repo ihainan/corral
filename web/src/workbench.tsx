@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Bot, Command, Film, Gauge, KeyRound, LogOut, ScrollText, Server, Settings, SquareTerminal, Users } from 'lucide-react'
+import { Bot, Command, Film, Gauge, KeyRound, LogOut, ScrollText, Server, Settings, SlidersHorizontal, SquareTerminal, Users } from 'lucide-react'
 import { openPalette, PALETTE_KEY } from './palette'
 import { signOut, useSession } from './app'
 import { t } from './i18n'
@@ -52,7 +52,7 @@ export const useCoarse = (): boolean => useMedia(COARSE_QUERY)
 export const PHONE_QUERY = '(pointer: coarse) and (max-width: 599px)'
 export const usePhoneScreen = (): boolean => useMedia(PHONE_QUERY)
 
-export type RailKey = 'agents' | 'terminals' | 'hosts' | 'keys' | 'settings' | 'recordings' | 'users' | 'audit'
+export type RailKey = 'agents' | 'terminals' | 'hosts' | 'keys' | 'settings' | 'recordings' | 'users' | 'audit' | 'sysconf'
 
 export function Rail({ active, shown = true }: { active?: RailKey; shown?: boolean }) {
   const { me, setMe, boot } = useSession()
@@ -173,6 +173,7 @@ export function Rail({ active, shown = true }: { active?: RailKey; shown?: boole
       ? [
           { key: 'users' as const, href: '/admin/users', label: t('nav.users'), icon: <Users size={19} strokeWidth={1.75} /> },
           { key: 'audit' as const, href: '/admin/audit', label: t('nav.audit'), icon: <ScrollText size={19} strokeWidth={1.75} /> },
+          { key: 'sysconf' as const, href: '/admin/settings', label: t('nav.systemSettings'), icon: <SlidersHorizontal size={19} strokeWidth={1.75} /> },
         ]
       : []),
   ]

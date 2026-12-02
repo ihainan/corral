@@ -78,6 +78,40 @@ func NewManager(detachTimeout time.Duration, maxPerUser int) *Manager {
 	return m
 }
 
+// SetDetachTimeout updates how long detached sessions are kept before reaping.
+func (m *Manager) SetDetachTimeout(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	m.mu.Lock()
+	m.detachTimeout = d
+	m.mu.Unlock()
+}
+
+// SetMaxPerUser updates the concurrent session limit per user for new sessions.
+func (m *Manager) SetMaxPerUser(n int) {
+	if n < 1 {
+		return
+	}
+	m.mu.Lock()
+	m.maxPerUser = n
+	m.mu.Unlock()
+}
+
+// DetachTimeout returns the current detach timeout.
+func (m *Manager) DetachTimeout() time.Duration {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.detachTimeout
+}
+
+// MaxPerUser returns the current per-user concurrent session cap.
+func (m *Manager) MaxPerUser() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.maxPerUser
+}
+
 // alertWorker delivers terminal alerts one at a time.
 func (m *Manager) alertWorker(retry time.Duration) {
 	t := time.NewTicker(retry)

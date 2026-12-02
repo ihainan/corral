@@ -1,0 +1,252 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import ts from 'typescript'
+
+function loadTs(relPath, extraImports = {}) {
+  let src = readFileSync(fileURLToPath(new URL(relPath, import.meta.url)), 'utf8')
+  for (const [spec, url] of Object.entries(extraImports)) {
+    src = src.replaceAll(`'${spec}'`, `'${url}'`).replaceAll(`"${spec}"`, `"${url}"`)
+  }
+  const { outputText } = ts.transpileModule(src, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  })
+  return `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
+}
+
+// Stub localStorage / window for i18n.ts in Node.
+globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
+Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' }, configurable: true, writable: true })
+globalThis.document = { documentElement: { lang: 'zh-CN' } }
+
+const i18nUrl = loadTs('../src/i18n.ts')
+const i18n = await import(i18nUrl)
+const pageTextUrl = loadTs('../src/pages/pageText.ts', { '../i18n': i18nUrl })
+const pageText = await import(pageTextUrl)
+const logicUrl = loadTs('../src/pages/adminSettingsLogic.ts', {
+  '../i18n': i18nUrl,
+  './pageText': pageTextUrl,
+})
+const logic = await import(logicUrl)
+const linkPolicyUrl = loadTs('../src/linkPolicy.ts')
+const linkPolicy = await import(linkPolicyUrl)
+
+const ALL_KEYS = [
+  'recording',
+  'recording_days',
+  'recording_max_mb',
+  'upload_max_mb',
+  'max_sessions_per_user',
+  'ssh_max_sessions',
+  'detach_timeout',
+  'login_idle_timeout',
+  'login_max_age',
+  'default_language',
+  'code_server',
+  'corrald_enabled',
+]
+
+// 1. Both zh-CN and en translations exist; Chinese copy has no exclamation marks.
+{
+  const requiredKeys = [
+    'nav.systemSettings',
+    'audit.kind.settings',
+    'auditAction.settings.update',
+    'auditAction.settings.reset',
+    'auditKey.key',
+    'auditKey.old',
+    'auditKey.new',
+    'error.env_override',
+    'error.restart_required',
+    'error.invalid_value',
+    'error.invalid_setting',
+    'admin.sysSettings.title',
+    'admin.sysSettings.hotReloadNote',
+    'admin.sysSettings.resetDefault',
+    'admin.sysSettings.resetDone',
+    'admin.sysSettings.source.default',
+    'admin.sysSettings.source.env',
+    'admin.sysSettings.source.db',
+    'admin.sysSettings.lockedByEnv',
+    'admin.sysSettings.lockedRestart',
+    'admin.sysSettings.status.title',
+    'admin.sysSettings.status.version',
+    'admin.sysSettings.status.uptime',
+    'admin.sysSettings.status.dataDir',
+    'admin.sysSettings.status.recordingsDir',
+    'admin.sysSettings.status.onlineSessions',
+    'admin.sysSettings.status.corrald',
+    ...ALL_KEYS.flatMap((k) => [`admin.sysSettings.item.${k}.label`, `admin.sysSettings.item.${k}.desc`]),
+  ]
+
+  i18n.setLang('zh-CN')
+  for (const k of requiredKeys) {
+    assert.ok(i18n.hasKey(k), `missing zh-CN key ${k}`)
+    const val = i18n.t(k)
+    assert.ok(!val.includes('!') && !val.includes('！'), `zh-CN key ${k} must not contain exclamation marks: ${val}`)
+  }
+  assert.equal(i18n.t('nav.systemSettings'), '系统设置')
+  assert.equal(pageText.auditAction('settings.update'), '修改系统设置')
+  assert.equal(pageText.auditAction('settings.reset'), '恢复默认设置')
+  const zhAudit = pageText.auditDetail({ key: 'upload_max_mb', old: 100, new: 200 })
+  assert.ok(zhAudit.some((l) => l.includes('设置项') && l.includes('upload_max_mb')))
+  assert.ok(zhAudit.some((l) => l.includes('旧值') && l.includes('100')))
+  assert.ok(zhAudit.some((l) => l.includes('新值') && l.includes('200')))
+
+  i18n.setLang('en')
+  for (const k of requiredKeys) {
+    assert.ok(i18n.hasKey(k), `missing en key ${k}`)
+    const val = i18n.t(k)
+    assert.ok(!val.includes('!'), `en key ${k} must not contain exclamation marks: ${val}`)
+  }
+  assert.equal(i18n.t('nav.systemSettings'), 'System settings')
+  assert.equal(pageText.auditAction('settings.update'), 'Update system setting')
+  assert.equal(pageText.auditAction('settings.reset'), 'Reset system setting')
+}
+
+// 2. Locked items: controls disabled, cannot reset, skipped from submit payload.
+{
+  i18n.setLang('zh-CN')
+  const envLocked = {
+    key: 'upload_max_mb',
+    env: 'CORRAL_UPLOAD_MAX_MB',
+    group: 'files',
+    type: 'int',
+    unit: 'mb',
+    value: 50,
+    default_value: 100,
+    min: 1,
+    max: 10240,
+    source: 'env',
+    locked: true,
+    lock_reason: 'env',
+  }
+  const restartLocked = {
+    key: 'code_server',
+    env: 'CORRAL_CODE_SERVER',
+    group: 'features',
+    type: 'bool',
+    value: false,
+    default_value: false,
+    source: 'default',
+    locked: true,
+    lock_reason: 'restart_required',
+  }
+  const editableDB = {
+    key: 'recording_days',
+    env: 'CORRAL_RECORDING_DAYS',
+    group: 'recording',
+    type: 'int',
+    unit: 'days',
+    value: 60,
+    default_value: 30,
+    min: 1,
+    max: 3650,
+    source: 'db',
+    locked: false,
+  }
+  const editableDefault = { ...editableDB, key: 'max_sessions_per_user', source: 'default', value: 20, default_value: 20, min: 1, max: 1000 }
+
+  assert.equal(logic.isSettingControlDisabled(envLocked, false), true)
+  assert.equal(logic.isSettingControlDisabled(restartLocked, false), true)
+  assert.equal(logic.isSettingControlDisabled(editableDB, false), false)
+  assert.equal(logic.isSettingControlDisabled(editableDB, true), true)
+
+  assert.equal(logic.canResetSetting(envLocked, false), false)
+  assert.equal(logic.canResetSetting(restartLocked, false), false)
+  assert.equal(logic.canResetSetting(editableDefault, false), false)
+  assert.equal(logic.canResetSetting(editableDB, false), true)
+  assert.equal(logic.canResetSetting(editableDB, true), false)
+
+  assert.ok(logic.settingLockText(envLocked).includes('由部署配置决定') && logic.settingLockText(envLocked).includes('CORRAL_UPLOAD_MAX_MB'))
+  assert.ok(logic.settingLockText(restartLocked).includes('重启'))
+
+  const items = [envLocked, restartLocked, editableDB]
+  const draft = { upload_max_mb: '999', code_server: true, recording_days: '90' }
+  const collected = logic.collectSettingsChanges(items, draft)
+  assert.deepEqual(collected.errors, {})
+  assert.deepEqual(collected.values, { recording_days: 90 })
+  assert.deepEqual(collected.dirtyKeys, ['recording_days'])
+}
+
+// 3. Range validation for integers, durations, and enums.
+{
+  i18n.setLang('zh-CN')
+  const uploadItem = {
+    key: 'upload_max_mb',
+    env: 'CORRAL_UPLOAD_MAX_MB',
+    group: 'files',
+    type: 'int',
+    unit: 'mb',
+    value: 100,
+    default_value: 100,
+    min: 1,
+    max: 10240,
+    source: 'default',
+    locked: false,
+  }
+  assert.equal(logic.validateSettingDraft(uploadItem, '-1').ok, false)
+  assert.equal(logic.validateSettingDraft(uploadItem, '0').ok, false)
+  assert.equal(logic.validateSettingDraft(uploadItem, '10241').ok, false)
+  assert.equal(logic.validateSettingDraft(uploadItem, '12.5').ok, false)
+  assert.equal(logic.validateSettingDraft(uploadItem, 'abc').ok, false)
+  assert.deepEqual(logic.validateSettingDraft(uploadItem, '1'), { ok: true, value: 1 })
+  assert.deepEqual(logic.validateSettingDraft(uploadItem, '10240'), { ok: true, value: 10240 })
+
+  const detachItem = {
+    key: 'detach_timeout',
+    env: 'CORRAL_DETACH_TIMEOUT',
+    group: 'sessions',
+    type: 'duration',
+    value: 86400,
+    default_value: 86400,
+    min: 60,
+    max: 2592000,
+    source: 'default',
+    locked: false,
+  }
+  assert.deepEqual(logic.decomposeDuration(86400), { amount: '1', unit: 'd' })
+  assert.deepEqual(logic.decomposeDuration(7200), { amount: '2', unit: 'h' })
+  assert.deepEqual(logic.decomposeDuration(1800), { amount: '30', unit: 'm' })
+  assert.deepEqual(logic.decomposeDuration(90), { amount: '90', unit: 's' })
+
+  assert.equal(logic.validateSettingDraft(detachItem, { amount: '0', unit: 'm' }).ok, false)
+  assert.equal(logic.validateSettingDraft(detachItem, { amount: '30', unit: 's' }).ok, false)
+  assert.equal(logic.validateSettingDraft(detachItem, { amount: '31', unit: 'd' }).ok, false)
+  assert.deepEqual(logic.validateSettingDraft(detachItem, { amount: '12', unit: 'h' }), { ok: true, value: 43200 })
+
+  const langItem = {
+    key: 'default_language',
+    env: 'CORRAL_DEFAULT_LANGUAGE',
+    group: 'general',
+    type: 'enum',
+    options: ['', 'zh-CN', 'en'],
+    value: '',
+    default_value: '',
+    source: 'default',
+    locked: false,
+  }
+  assert.equal(logic.validateSettingDraft(langItem, 'ja').ok, false)
+  assert.deepEqual(logic.validateSettingDraft(langItem, 'zh-CN'), { ok: true, value: 'zh-CN' })
+}
+
+// 4. Status formatting & route registration & responsive CSS checks.
+{
+  i18n.setLang('zh-CN')
+  assert.equal(logic.formatBytes(0), '0 B')
+  assert.equal(logic.formatBytes(1536), '1.5 KB')
+  assert.equal(logic.formatBytes(12 * 1024 * 1024), '12 MB')
+  assert.equal(logic.formatUptime(45), '45 秒')
+  assert.equal(logic.formatUptime(3 * 86400 + 2 * 3600), '3 天 2 小时')
+
+  assert.equal(linkPolicy.isAppRoutePath('/admin/settings'), true)
+
+  const css = readFileSync(fileURLToPath(new URL('../src/styles/app.css', import.meta.url)), 'utf8')
+  assert.ok(css.includes('.admin-sys-page { min-width: 0; max-width: 100%; }'), 'prevents horizontal overflow')
+  assert.ok(css.includes('.admin-sys-status-grid'), 'status grid styled')
+  assert.ok(css.includes('.admin-sys-seg > button { flex: 1 1 0; min-height: 44px; min-width: 44px; }'), 'touch targets >= 44px on phone')
+  assert.ok(css.includes('.admin-sys-reset { min-height: 44px; min-width: 44px;'), 'reset button >= 44px on phone')
+  assert.ok(css.includes('.admin-sys-page .page-head > .btn'), 'header save button >= 44px on coarse pointer')
+}
+
+console.log('admin system settings: all tests passed')

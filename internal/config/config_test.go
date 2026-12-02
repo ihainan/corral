@@ -429,3 +429,34 @@ func TestPreviousMasterKeyConfig(t *testing.T) {
 		t.Fatalf("LoadRekey error leaked master key: %v", err)
 	}
 }
+
+func TestLoadEnvSetTracking(t *testing.T) {
+	t.Setenv("CORRAL_PUBLIC_URL", "https://ssh.example.com")
+	t.Setenv("CORRAL_MASTER_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+	t.Setenv("CORRAL_FORWARD_DOMAIN", "fwd.example.com")
+	t.Setenv("CORRAL_RECORDING", "off")
+	t.Setenv("CORRAL_UPLOAD_MAX_MB", "64")
+	t.Setenv("CORRAL_CORRALD_DISABLED", "off")
+	t.Setenv("CORRAL_RECORDING_DAYS", "")
+	t.Setenv("CORRAL_DEFAULT_LANGUAGE", "")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.IsEnvSet("CORRAL_RECORDING") {
+		t.Fatal("expected CORRAL_RECORDING to be marked env-set even when matching default")
+	}
+	if !cfg.IsEnvSet("CORRAL_UPLOAD_MAX_MB") {
+		t.Fatal("expected CORRAL_UPLOAD_MAX_MB to be marked env-set")
+	}
+	if !cfg.IsEnvSet("CORRAL_CORRALD_DISABLED") {
+		t.Fatal("expected CORRAL_CORRALD_DISABLED to be marked env-set")
+	}
+	if cfg.IsEnvSet("CORRAL_RECORDING_DAYS") {
+		t.Fatal("expected unset CORRAL_RECORDING_DAYS not to be marked env-set")
+	}
+	if cfg.IsEnvSet("CORRAL_DEFAULT_LANGUAGE") {
+		t.Fatal("expected unset CORRAL_DEFAULT_LANGUAGE not to be marked env-set")
+	}
+}

@@ -50,6 +50,7 @@ func CheckUsername(u string) error {
 
 type Service struct {
 	store          *store.Store
+	timeoutMu      sync.RWMutex
 	idle           time.Duration
 	maxAge         time.Duration
 	now            func() time.Time
@@ -83,6 +84,26 @@ func NewService(st *store.Store, idle, maxAge time.Duration) *Service {
 		limiter:     newIPLimiter(30, 5*time.Minute),
 		lastTouched: map[string]time.Time{},
 	}
+}
+
+// SetTimeouts updates the login idle timeout and absolute max age at runtime.
+func (s *Service) SetTimeouts(idle, maxAge time.Duration) {
+	s.timeoutMu.Lock()
+	if idle > 0 {
+		s.idle = idle
+	}
+	if maxAge > 0 {
+		s.maxAge = maxAge
+	}
+	s.timeoutMu.Unlock()
+}
+
+// Timeouts returns the current login idle timeout and absolute max age.
+func (s *Service) Timeouts() (idle, maxAge time.Duration) {
+	s.timeoutMu.RLock()
+	idle, maxAge = s.idle, s.maxAge
+	s.timeoutMu.RUnlock()
+	return idle, maxAge
 }
 
 // SetupNeeded reports whether no account exists yet.
@@ -336,7 +357,8 @@ func (s *Service) validLogin(ctx context.Context, hash string) (*store.User, err
 		return nil, err
 	}
 	now := s.now()
-	if now.Sub(time.Unix(ls.LastSeenAt, 0)) > s.idle || now.Sub(time.Unix(ls.CreatedAt, 0)) > s.maxAge {
+	idle, maxAge := s.Timeouts()
+	if now.Sub(time.Unix(ls.LastSeenAt, 0)) > idle || now.Sub(time.Unix(ls.CreatedAt, 0)) > maxAge {
 		_ = s.store.DeleteLoginSession(ctx, hash)
 		return nil, ErrUnauthorized
 	}
@@ -362,7 +384,8 @@ func (s *Service) LoginExpiry(ctx context.Context, hash string) (time.Time, erro
 	if err != nil {
 		return time.Time{}, err
 	}
-	return time.Unix(ls.CreatedAt, 0).Add(s.maxAge), nil
+	_, maxAge := s.Timeouts()
+	return time.Unix(ls.CreatedAt, 0).Add(maxAge), nil
 }
 
 // touch refreshes last_seen at most once a minute per session to spare writes.
@@ -396,7 +419,8 @@ func (s *Service) LoginRule() store.LoginRule {
 	// (Rounded up: a login seen at a whole second is valid while now minus
 	// it is at most the limit, as validLogin tells. review523-3)
 	now := s.now()
-	return store.LoginRule{SeenSince: ceilUnix(now.Add(-s.idle)), CreatedSince: ceilUnix(now.Add(-s.maxAge))}
+	idle, maxAge := s.Timeouts()
+	return store.LoginRule{SeenSince: ceilUnix(now.Add(-idle)), CreatedSince: ceilUnix(now.Add(-maxAge))}
 }
 
 func ceilUnix(t time.Time) int64 {

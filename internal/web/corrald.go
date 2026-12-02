@@ -91,6 +91,9 @@ func (s *Server) corraldAdminDisabled() bool {
 	if s.corrald != nil {
 		return s.corrald.AdminDisabled()
 	}
+	if s.sysSettings != nil {
+		return !s.sysSettings.CorraldEnabled()
+	}
 	if s.store != nil {
 		if v, ok, err := s.store.AppSetting(context.Background(), corraldPolicySettingKey); err == nil && ok {
 			return v == "disabled"
@@ -118,6 +121,10 @@ func (s *Server) initCorrald() {
 		if gwID == "" && s.cfg.PublicURL != nil {
 			gwID = s.cfg.PublicURL.Hostname()
 		}
+	}
+	if s.sysSettings != nil {
+		adminDisabled = !s.sysSettings.CorraldEnabled()
+	} else if s.cfg != nil {
 		if s.cfg.CorraldAdminDisabledEnv {
 			adminDisabled = s.cfg.CorraldAdminDisabled
 		} else if s.cfg.CorraldAdminDisabled {
@@ -338,6 +345,22 @@ func (s *Server) apiAdminPutCorrald(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.SetAppSetting(r.Context(), corraldPolicySettingKey, val); err != nil {
 		s.internalError(w, r, err)
 		return
+	}
+	boolVal := "true"
+	if !allowed {
+		boolVal = "false"
+	}
+	var actorID *int64
+	if me := currentUser(r); me != nil {
+		id := me.ID
+		actorID = &id
+	}
+	if err := s.store.SetSystemSetting(r.Context(), SettingCorraldEnabled, boolVal, actorID); err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	if s.sysSettings != nil {
+		s.sysSettings.Reload(r.Context())
 	}
 	s.audit(r, "corrald.policy", "corrald", map[string]any{"allowed": allowed})
 	if s.corrald != nil {

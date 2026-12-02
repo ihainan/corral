@@ -300,6 +300,45 @@ export interface AdminSecurityPolicy {
   cleared?: ClearedPasswordsSummary
 }
 
+export interface AdminSystemStatus {
+  version: string
+  commit: string
+  started_at: number
+  uptime_seconds: number
+  data_dir_bytes: number
+  recordings_dir_bytes: number
+  online_sessions: number
+  corrald_enabled: boolean
+  corrald_available: boolean
+}
+
+export type AdminSettingSource = 'env' | 'db' | 'default'
+export type AdminSettingLockReason = '' | 'env' | 'restart_required'
+export type AdminSettingType = 'bool' | 'int' | 'duration' | 'enum'
+
+export interface AdminSettingItem {
+  key: string
+  env: string
+  group: string
+  type: AdminSettingType
+  unit?: string
+  value: boolean | number | string
+  default_value: boolean | number | string
+  min?: number
+  max?: number
+  options?: string[]
+  source: AdminSettingSource
+  locked: boolean
+  lock_reason?: AdminSettingLockReason
+  updated_at?: number
+  updated_by?: string
+}
+
+export interface AdminSystemSettingsResponse {
+  status: AdminSystemStatus
+  settings: AdminSettingItem[]
+}
+
 export class ApiError extends Error {
   status: number
   code: string

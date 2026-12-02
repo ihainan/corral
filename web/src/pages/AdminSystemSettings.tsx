@@ -1,0 +1,464 @@
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
+import { Activity, Lock, RotateCcw, Save, SlidersHorizontal } from 'lucide-react'
+import {
+  api,
+  ApiError,
+  errorText,
+  type AdminSettingItem,
+  type AdminSystemSettingsResponse,
+  type AdminSystemStatus,
+} from '../api'
+import { t } from '../i18n'
+import { PhoneBack, useSession } from '../app'
+import { LoadError, useToast } from '../components/ui'
+import { useDeskPages } from '../workbench'
+import {
+  canResetSetting,
+  collectSettingsChanges,
+  draftFromSettings,
+  formatBytes,
+  formatSettingRange,
+  formatSettingValue,
+  formatUptime,
+  groupSettings,
+  isSettingControlDisabled,
+  settingDesc,
+  settingGroupTitle,
+  settingLabel,
+  settingLockText,
+  settingSourceLabel,
+  type DurationDraft,
+  type DurationUnit,
+  type SettingDraftMap,
+  type SettingDraftValue,
+} from './adminSettingsLogic'
+
+const DURATION_UNITS: DurationUnit[] = ['m', 'h', 'd']
+
+function SystemStatusPanel({ status, desk }: { status: AdminSystemStatus; desk: boolean }) {
+  const versionText = status.commit ? `${status.version} (${status.commit})` : status.version
+  const corraldText = !status.corrald_enabled
+    ? t('admin.sysSettings.status.corraldDisabled')
+    : status.corrald_available
+      ? t('admin.sysSettings.status.corraldEnabled')
+      : t('admin.sysSettings.status.corraldUnavailable')
+
+  return (
+    <section className={desk ? 'admin-desk-section admin-sys-status-section' : 'section admin-section admin-sys-status-section'} aria-labelledby="admin-sys-status-title">
+      <div className="admin-section-head">
+        <Activity size={16} aria-hidden="true" />
+        <h2 id="admin-sys-status-title">{t('admin.sysSettings.status.title')}</h2>
+      </div>
+      <dl className={desk ? 'admin-sys-status-grid is-desk' : 'admin-sys-status-grid'}>
+        <div className="admin-sys-stat">
+          <dt>{t('admin.sysSettings.status.version')}</dt>
+          <dd className="mono">{versionText}</dd>
+        </div>
+        <div className="admin-sys-stat">
+          <dt>{t('admin.sysSettings.status.uptime')}</dt>
+          <dd className="tnum">{formatUptime(status.uptime_seconds)}</dd>
+        </div>
+        <div className="admin-sys-stat">
+          <dt>{t('admin.sysSettings.status.dataDir')}</dt>
+          <dd className="tnum">{formatBytes(status.data_dir_bytes)}</dd>
+        </div>
+        <div className="admin-sys-stat">
+          <dt>{t('admin.sysSettings.status.recordingsDir')}</dt>
+          <dd className="tnum">{formatBytes(status.recordings_dir_bytes)}</dd>
+        </div>
+        <div className="admin-sys-stat">
+          <dt>{t('admin.sysSettings.status.onlineSessions')}</dt>
+          <dd className="tnum">{status.online_sessions}</dd>
+        </div>
+        <div className="admin-sys-stat">
+          <dt>{t('admin.sysSettings.status.corrald')}</dt>
+          <dd>{corraldText}</dd>
+        </div>
+      </dl>
+    </section>
+  )
+}
+
+function SettingRow({
+  item,
+  draftVal,
+  error,
+  busy,
+  resetting,
+  onChange,
+  onReset,
+}: {
+  item: AdminSettingItem
+  draftVal: SettingDraftValue
+  error?: string
+  busy: boolean
+  resetting: boolean
+  onChange: (val: SettingDraftValue) => void
+  onReset: () => void
+}) {
+  const disabled = isSettingControlDisabled(item, busy || resetting)
+  const resettable = canResetSetting(item, busy || resetting)
+  const rangeText = formatSettingRange(item)
+  const lockText = settingLockText(item)
+  const inputId = `sys-setting-${item.key}`
+  const unitId = `sys-setting-${item.key}-unit`
+  const errId = `sys-setting-${item.key}-err`
+
+  const durationVal: DurationDraft =
+    item.type === 'duration' && typeof draftVal === 'object' && draftVal !== null
+      ? draftVal
+      : { amount: '', unit: 'h' }
+  const unitChoices: DurationUnit[] =
+    durationVal.unit === 's' ? ['s', ...DURATION_UNITS] : DURATION_UNITS
+
+  return (
+    <div className={'admin-sys-item' + (item.locked ? ' is-locked' : '') + (error ? ' has-error' : '')}>
+      <div className="admin-sys-info">
+        <div className="admin-sys-head">
+          <label className="admin-sys-label" htmlFor={item.type === 'bool' ? undefined : inputId} id={`${inputId}-label`}>
+            {settingLabel(item.key)}
+          </label>
+          <span className={'admin-sys-badge is-' + item.source}>{settingSourceLabel(item.source)}</span>
+        </div>
+        <p className="admin-sys-desc">{settingDesc(item.key)}</p>
+        <div className="admin-sys-meta">
+          <span>
+            {t('admin.sysSettings.effectiveValue', { value: formatSettingValue(item, item.value) })}
+          </span>
+          {item.source !== 'default' && (
+            <span>
+              {t('admin.sysSettings.defaultValue', { value: formatSettingValue(item, item.default_value) })}
+            </span>
+          )}
+          {rangeText && <span>{rangeText}</span>}
+        </div>
+        {item.locked && lockText && (
+          <p className="admin-sys-lock" role="note">
+            <Lock size={13} aria-hidden="true" />
+            <span>{lockText}</span>
+          </p>
+        )}
+        {error && (
+          <p className="field-err admin-sys-err" id={errId} role="alert">
+            {error}
+          </p>
+        )}
+      </div>
+
+      <div className="admin-sys-controls">
+        {item.type === 'bool' ? (
+          <div className="seg admin-sys-seg" role="group" aria-labelledby={`${inputId}-label`}>
+            <button
+              type="button"
+              aria-pressed={Boolean(draftVal)}
+              disabled={disabled}
+              onClick={() => onChange(true)}
+            >
+              {t('admin.sysSettings.turnOn')}
+            </button>
+            <button
+              type="button"
+              aria-pressed={!Boolean(draftVal)}
+              disabled={disabled}
+              onClick={() => onChange(false)}
+            >
+              {t('admin.sysSettings.turnOff')}
+            </button>
+          </div>
+        ) : item.type === 'int' ? (
+          <div className="admin-sys-num-wrap">
+            <input
+              id={inputId}
+              type="number"
+              inputMode="numeric"
+              className="input tnum admin-sys-num"
+              value={typeof draftVal === 'string' ? draftVal : ''}
+              min={item.min}
+              max={item.max}
+              step={1}
+              disabled={disabled}
+              aria-invalid={error ? true : undefined}
+              aria-describedby={error ? errId : undefined}
+              onChange={(e) => onChange(e.target.value)}
+            />
+            {item.unit && (
+              <span className="admin-sys-unit">
+                {t(`admin.sysSettings.unit.${item.unit}` as 'admin.sysSettings.unit.days')}
+              </span>
+            )}
+          </div>
+        ) : item.type === 'duration' ? (
+          <div className="admin-sys-dur-wrap">
+            <input
+              id={inputId}
+              type="number"
+              inputMode="numeric"
+              className="input tnum admin-sys-num"
+              value={durationVal.amount}
+              min={1}
+              step={1}
+              disabled={disabled}
+              aria-invalid={error ? true : undefined}
+              aria-describedby={error ? errId : undefined}
+              onChange={(e) => onChange({ ...durationVal, amount: e.target.value })}
+            />
+            <select
+              id={unitId}
+              className="select admin-sys-unit-select"
+              value={durationVal.unit}
+              disabled={disabled}
+              aria-label={t('admin.sysSettings.durationUnit')}
+              onChange={(e) => onChange({ ...durationVal, unit: e.target.value as DurationUnit })}
+            >
+              {unitChoices.map((u) => (
+                <option key={u} value={u}>
+                  {t(`admin.sysSettings.durUnit.${u}` as 'admin.sysSettings.durUnit.h')}
+                </option>
+              ))}
+            </select>
+          </div>
+        ) : (
+          <select
+            id={inputId}
+            className="select admin-sys-select"
+            value={typeof draftVal === 'string' ? draftVal : ''}
+            disabled={disabled}
+            aria-invalid={error ? true : undefined}
+            aria-describedby={error ? errId : undefined}
+            onChange={(e) => onChange(e.target.value)}
+          >
+            {(item.options ?? ['', 'zh-CN', 'en']).map((opt) => (
+              <option key={opt} value={opt}>
+                {opt === 'zh-CN'
+                  ? t('admin.sysSettings.lang.zhCN')
+                  : opt === 'en'
+                    ? t('admin.sysSettings.lang.en')
+                    : t('admin.sysSettings.lang.auto')}
+              </option>
+            ))}
+          </select>
+        )}
+
+        {resettable && (
+          <button
+            type="button"
+            className="btn admin-sys-reset"
+            disabled={busy || resetting}
+            onClick={onReset}
+          >
+            <RotateCcw size={14} aria-hidden="true" />
+            <span>{t('admin.sysSettings.resetDefault')}</span>
+          </button>
+        )}
+      </div>
+    </div>
+  )
+}
+
+export function AdminSystemSettingsPage() {
+  const { patchBoot } = useSession()
+  const toast = useToast()
+  const desk = useDeskPages()
+  const [data, setData] = useState<AdminSystemSettingsResponse | null>(null)
+  const [draft, setDraft] = useState<SettingDraftMap>({})
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
+  const [failed, setFailed] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [resettingKey, setResettingKey] = useState<string | null>(null)
+
+  const syncBootFromSettings = useCallback(
+    (items: AdminSettingItem[]) => {
+      const byKey = new Map(items.map((x) => [x.key, x.value]))
+      const patch: Record<string, unknown> = {}
+      if (byKey.has('recording')) {
+        const rec = Boolean(byKey.get('recording'))
+        patch.recording = rec
+        if (rec) patch.recordings = true
+      }
+      if (byKey.has('code_server')) {
+        patch.code = Boolean(byKey.get('code_server'))
+      }
+      if (byKey.has('upload_max_mb')) {
+        const mb = Number(byKey.get('upload_max_mb'))
+        if (Number.isFinite(mb) && mb > 0) patch.upload_max_bytes = mb * 1024 * 1024
+      }
+      if (byKey.has('default_language')) {
+        patch.default_language = String(byKey.get('default_language') ?? '')
+      }
+      if (Object.keys(patch).length > 0) {
+        patchBoot(patch)
+      }
+    },
+    [patchBoot],
+  )
+
+  const applyResponse = useCallback((res: AdminSystemSettingsResponse) => {
+    setData(res)
+    setDraft(draftFromSettings(res.settings))
+    setFieldErrors({})
+    setFailed(false)
+  }, [])
+
+  const load = useCallback(() => {
+    setFailed(false)
+    api<AdminSystemSettingsResponse>('GET', '/api/admin/settings')
+      .then((res) => applyResponse(res))
+      .catch(() => setFailed(true))
+  }, [applyResponse])
+
+  useEffect(() => {
+    load()
+  }, [load])
+
+  const groups = useMemo(() => (data ? groupSettings(data.settings) : []), [data])
+  const pending = useMemo(
+    () => (data ? collectSettingsChanges(data.settings, draft) : { values: {}, errors: {}, dirtyKeys: [] }),
+    [data, draft],
+  )
+  const hasChanges = pending.dirtyKeys.length > 0
+
+  const setDraftValue = (key: string, val: SettingDraftValue) => {
+    setDraft((prev) => ({ ...prev, [key]: val }))
+    setFieldErrors((prev) => {
+      if (!(key in prev)) return prev
+      const next = { ...prev }
+      delete next[key]
+      return next
+    })
+  }
+
+  const handleSave = async (e?: FormEvent) => {
+    e?.preventDefault()
+    if (!data || saving || resettingKey) return
+    const check = collectSettingsChanges(data.settings, draft)
+    if (Object.keys(check.errors).length > 0) {
+      setFieldErrors(check.errors)
+      toast(t('admin.sysSettings.fixErrors'), true)
+      return
+    }
+    if (Object.keys(check.values).length === 0) {
+      return
+    }
+    setSaving(true)
+    setFieldErrors({})
+    try {
+      const updated = await api<AdminSystemSettingsResponse>('PUT', '/api/admin/settings', {
+        values: check.values,
+      })
+      applyResponse(updated)
+      syncBootFromSettings(updated.settings)
+      toast(t('settings.saved'))
+    } catch (err) {
+      if (err instanceof ApiError && typeof err.extra?.field === 'string') {
+        setFieldErrors({ [err.extra.field]: errorText(err) })
+      }
+      toast(errorText(err), true)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleReset = async (key: string) => {
+    if (!data || saving || resettingKey) return
+    setResettingKey(key)
+    try {
+      const updated = await api<AdminSystemSettingsResponse>('DELETE', '/api/admin/settings/' + encodeURIComponent(key))
+      applyResponse(updated)
+      syncBootFromSettings(updated.settings)
+      toast(t('admin.sysSettings.resetDone'))
+    } catch (err) {
+      toast(errorText(err), true)
+    } finally {
+      setResettingKey(null)
+    }
+  }
+
+  const saveButton = (
+    <button
+      type="submit"
+      form="admin-sys-settings-form"
+      className={desk ? 'btn btn-primary desk-btn' : 'btn btn-primary'}
+      disabled={!data || saving || !!resettingKey || !hasChanges}
+    >
+      <Save size={15} aria-hidden="true" />
+      <span>{saving ? t('common.saving') : t('common.save')}</span>
+    </button>
+  )
+
+  const body =
+    data === null && failed ? (
+      <div className={desk ? 'admin-desk-body' : undefined}>
+        <LoadError onRetry={load} />
+      </div>
+    ) : data === null ? (
+      <p className={desk ? 'loading admin-desk-body' : 'loading'}>{t('common.loading')}</p>
+    ) : (
+      <div className={desk ? 'admin-sys-content is-desk' : 'admin-sys-content'}>
+        <SystemStatusPanel status={data.status} desk={desk} />
+        <form id="admin-sys-settings-form" className="admin-sys-form" onSubmit={(e) => void handleSave(e)} noValidate>
+          <p className="admin-sys-note">{t('admin.sysSettings.hotReloadNote')}</p>
+          {groups.map((g) => (
+            <section
+              key={g.group}
+              className={desk ? 'admin-desk-section admin-sys-group' : 'section admin-section admin-sys-group'}
+              aria-labelledby={`sys-group-${g.group}`}
+            >
+              <div className="admin-section-head">
+                <SlidersHorizontal size={16} aria-hidden="true" />
+                <h2 id={`sys-group-${g.group}`}>{settingGroupTitle(g.group)}</h2>
+              </div>
+              <div className={desk ? 'admin-sys-list is-desk' : 'admin-sys-list'}>
+                {g.items.map((item) => (
+                  <SettingRow
+                    key={item.key}
+                    item={item}
+                    draftVal={draft[item.key]}
+                    error={fieldErrors[item.key]}
+                    busy={saving}
+                    resetting={resettingKey === item.key}
+                    onChange={(val) => setDraftValue(item.key, val)}
+                    onReset={() => void handleReset(item.key)}
+                  />
+                ))}
+              </div>
+            </section>
+          ))}
+          <div className={desk ? 'admin-sys-footer is-desk' : 'admin-sys-footer'}>
+            {hasChanges && (
+              <span className="admin-sys-dirty">{t('admin.sysSettings.unsavedCount', { n: pending.dirtyKeys.length })}</span>
+            )}
+            <div className="spacer" />
+            {saveButton}
+          </div>
+        </form>
+      </div>
+    )
+
+  if (desk) {
+    return (
+      <main className="page page-desk admin-sys-page">
+        <div className="desk-bar">
+          <h1>{t('admin.sysSettings.title')}</h1>
+          <div className="spacer" />
+          {hasChanges && (
+            <span className="admin-sys-dirty">{t('admin.sysSettings.unsavedCount', { n: pending.dirtyKeys.length })}</span>
+          )}
+          {saveButton}
+        </div>
+        <div className="desk-scroll">{body}</div>
+      </main>
+    )
+  }
+
+  return (
+    <main className="page admin-sys-page">
+      <div className="page-head">
+        <PhoneBack />
+        <h1>{t('admin.sysSettings.title')}</h1>
+        <div className="spacer" />
+        {saveButton}
+      </div>
+      {body}
+    </main>
+  )
+}

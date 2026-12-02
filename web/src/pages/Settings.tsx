@@ -792,6 +792,11 @@ export function SettingsPage() {
                   <span className="setting-label">{t('nav.audit')}</span>
                   <ChevronRight size={16} className="chev" />
                 </AppLink>
+                <AppLink className="setting setting-link" href="/admin/settings" onClick={morePage}>
+                  <SlidersHorizontal size={18} strokeWidth={1.75} className="row-icon" />
+                  <span className="setting-label">{t('nav.systemSettings')}</span>
+                  <ChevronRight size={16} className="chev" />
+                </AppLink>
               </>
             )}
           </div>
