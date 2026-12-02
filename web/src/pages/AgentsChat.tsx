@@ -1,6 +1,6 @@
 import { useTaskAsked } from '../terminal/bgTaskOpen'
 import { useCallback, Activity, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react'
-import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, ChevronLeft, CircleStop, Code2, Columns2, Copy, CornerRightUp, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Unlink, X } from 'lucide-react'
+import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, ChevronLeft, CircleStop, Code2, Columns2, Copy, CornerRightUp, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Unlink } from 'lucide-react'
 import { isBusyErrorCode, NOTHING_PRESSED } from '../terminal/busyCode'
 import { showClaudeBangHint } from '../terminal/bangHint'
 import { composerEnterAction, sendNowShortcutLabel } from '../terminal/sendNowKeys'
@@ -34,7 +34,7 @@ import { type CodexRewind, ForkDialog, LinkParentDialog, type LinkPane, RenameDi
 import { isRewindIdle } from '../terminal/rewindIdle'
 import { rewindEditedFiles } from '../terminal/rewindFiles'
 import { agentWho, ChimeCounter, chime, countsOf } from '../terminal/chime'
-import { AgentList, AgentSidePane, CODEX_EFFORTS, ComposerModelSlot, ConversationView, glanceOf, holdSideScroll, waitKindOfKept, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoSplitPane, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
+import { AgentList, AgentSidePane, CODEX_EFFORTS, ComposerModelSlot, ConversationView, glanceOf, holdSideScroll, waitKindOfKept, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
 import { formatAgentTargetKey } from '../components/inPageAlertSuppress'
 import { canSwitchEffort, canSwitchModel, isOpenCodeModelPendingSession } from '../terminal/modelChipPolicy'
 import { saveTranslateConfig, useTranslateConfig } from '../terminal/thoughtTranslate'
@@ -72,16 +72,50 @@ import {
 } from '../terminal/liveTerminalPolicy'
 import { agentKey, sessionWhich } from '../terminal/sessionName'
 import { buildPeerTitles, peerHref, sidebarHerdrTitle, type PeerPickHow } from '../terminal/peerSender'
-import { firstShown, hideBox, keptBox, KeptPart, KeptView, letGoBox, modalShown, useEffectOnChange, useShownAt, useWhenGone, type KeptBox } from '../shown'
+import { firstShown, hideBox, keptBox, KeptView, letGoBox, modalShown, useEffectOnChange, useShownAt, useWhenGone, type KeptBox } from '../shown'
 import { Rail, StatusBar, StatusItem, useWorkbench } from '../workbench'
 import { CorraldStatusBarItem } from '../components/CorraldStatusBarItem'
 import { isCorraldUnknownResult } from '../corraldLogic'
-import { AgentTabBar, askPickInTab, isTabsKey, newTabId, OPEN_PICKER, readFront, readTabs, takePickInTab, writeFront, writeTabs, type AgentTab, type PickHow, type TabView } from './agentTabs'
-import { AGENT_CLOSED_EVENT, closeAgentTabs, expandSplitAgentTab, migrateAgentTabsKey, moveAgentTab, openAgentTab, pinAgentTab, pinAgentTabByKey, unpinAgentTab } from '../terminal/agentTabPolicy'
+import { AgentTabBar, askPickInTab, isTabsKey, newGroupId, newTabId, OPEN_PICKER, readWorkspace, takePickInTabRequest, writeFront, writeWorkspace, type AgentTab, type PickHow, type TabView } from './agentTabs'
+import {
+  AGENT_CLOSED_EVENT,
+  activateTabInWorkspace,
+  canSplitViewport,
+  clampSplitRatio,
+  closeAgentInWorkspace,
+  closeTabsInWorkspace,
+  createEmptyWorkspace,
+  findTabInWorkspace,
+  flattenWorkspaceTabs,
+  focusGroupInWorkspace,
+  getActiveSplitRatio,
+  getFocusedGroup,
+  getFocusedTab,
+  getVisibleGroups,
+  mapWorkspaceTabs,
+  mergeGroupsInWorkspace,
+  migrateWorkspaceKey,
+  moveTabInWorkspace,
+  moveTabToOtherGroup,
+  openAgentInSplit,
+  openAgentInWorkspace,
+  pinTabByKeyInWorkspace,
+  pinTabInWorkspace,
+  resolveSplitEdgeZone,
+  setSplitDirectionInWorkspace,
+  setSplitRatioInWorkspace,
+  splitAgentTab,
+  swapGroupsInWorkspace,
+  unpinTabInWorkspace,
+  type AgentTabGroup,
+  type AgentWorkspaceState,
+  type SplitDirection,
+  type TabDropTarget,
+} from '../terminal/agentTabPolicy'
 import { resolveProvisionalEntry, type ArrivingAgentState, type NewAgentStartMeta } from '../terminal/newAgentPolicy'
 import { noteRecentAgent, PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { SESSION_RENAMED_EVENT, tmuxEntryKey, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
-import { agentMark } from '../terminal/agentIcons'
+import { AgentIcon, agentMark } from '../terminal/agentIcons'
 import { useComposerFit } from '../terminal/autosize'
 import { keyboardIsUp } from '../keyboard'
 
@@ -358,66 +392,95 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     if (!bar) waitingTitle(waitingN, sessions)
   }, [bar, waitingN, sessions])
   useEffect(() => () => void (!bar && waitingTitle(null)), [bar])
-  // The tabs (agentTabs.tsx): the conversations open, the one in front shown.
-  // Kept for the account signed in; none ever kept, the page opens as it did
-  // before tabs (the one last shown, else the first) and that is the first tab.
+  // The tabs workspace (agentTabs.tsx + agentTabPolicy.ts): 1 or 2 editor groups,
+  // each with its own tab bar and active tab. Kept per signed-in account; none ever
+  // kept, the page opens as it did before tabs (last shown, else first).
   const user = useSession().me?.id ?? 0
-  const init = useRef<{ tabs: AgentTab[]; front: string | null; ever: boolean } | null>(null)
+  const init = useRef<{ workspace: AgentWorkspaceState<AgentTab>; ever: boolean } | null>(null)
   if (!init.current) {
-    const k = readTabs(user)
-    const l = k ?? []
-    const f = readFront()
-    init.current = { tabs: l, front: l.find((x) => x.id === f)?.id ?? l[0]?.id ?? null, ever: k !== null }
+    const saved = readWorkspace(user)
+    init.current = {
+      workspace: saved ? saved.state : createEmptyWorkspace<AgentTab>(),
+      ever: saved !== null,
+    }
   }
-  const [tabs, setTabs] = useState<AgentTab[]>(init.current.tabs)
-  const [front, setFront] = useState<string | null>(init.current.front)
-  const tabsRef = useRef(tabs)
-  tabsRef.current = tabs
-  const frontRef = useRef(front)
-  frontRef.current = front
+  const [workspace, setWorkspace] = useState<AgentWorkspaceState<AgentTab>>(init.current.workspace)
+  const workspaceRef = useRef(workspace)
+  workspaceRef.current = workspace
   // (Set at once, for what follows in the same act: the state comes with the next drawing.)
-  const putTabs = (l: AgentTab[]) => {
-    tabsRef.current = l
-    setTabs(l)
-  }
-  const putFront = (id: string | null) => {
-    frontRef.current = id
-    setFront(id)
+  const putWorkspace = (w: AgentWorkspaceState<AgentTab>) => {
+    workspaceRef.current = w
+    setWorkspace(w)
   }
   const activeRef = useRef(active)
   activeRef.current = active
+  const tabs = useMemo(() => flattenWorkspaceTabs(workspace), [workspace])
+  const focusedGroup = getFocusedGroup(workspace)
+  const frontTab = getFocusedTab(workspace) ?? undefined
+  const front = frontTab?.id ?? null
   const hadTabs = useRef(init.current.ever) // (once there were tabs, none is none: the first agent is not put in)
   if (tabs.length) hadTabs.current = true
-  const frontTab = tabs.find((x) => x.id === front)
   const tabPick = (x: AgentTab): Pick => ({ s: x.s, pane: x.pane, key: x.key })
   const frontPick = () => {
-    const f = tabsRef.current.find((x) => x.id === frontRef.current)
+    const f = getFocusedTab(workspaceRef.current)
     return f ? tabPick(f) : hadTabs.current ? null : 'last'
   }
   useEffect(() => {
-    if (hadTabs.current) writeTabs(user, tabs)
-  }, [tabs, user])
+    if (hadTabs.current) writeWorkspace(user, workspace)
+  }, [workspace, user])
   useEffect(() => writeFront(front), [front])
-  // Another window of this account changed them: as it left them (the one in front here kept, if still there).
-  // (Its agent or what is beside it changed there: shown here too — else this
-  // window would show, address and write to the one before. Review of 11-25.)
-  const fromOther = useRef<(l: AgentTab[]) => void>(() => {})
+  // Another window of this account changed the workspace: keep this window's
+  // focused group and each group's front tab when still present.
+  const fromOther = useRef<(w: AgentWorkspaceState<AgentTab>) => void>(() => {})
   useEffect(() => {
     const on = (e: StorageEvent) => {
       if (!isTabsKey(e.key)) return
-      const l = readTabs(user)
-      if (l) fromOther.current(l)
+      const res = readWorkspace(user)
+      if (res) fromOther.current(res.state)
     }
     window.addEventListener('storage', on)
     return () => window.removeEventListener('storage', on)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user])
-  const [pick, setPick] = useState<Pick | null>(() => readPick(init.current!.front ? tabPick(init.current!.tabs.find((x) => x.id === init.current!.front)!) : init.current!.ever ? null : 'last'))
+  const [pick, setPick] = useState<Pick | null>(() => {
+    const initFront = getFocusedTab(init.current!.workspace)
+    return readPick(initFront ? tabPick(initFront) : init.current!.ever ? null : 'last')
+  })
   // The entry key of the one picked last (an address names only its session and pane).
   const pickKey = useRef<Pick | null>(pick?.key ? pick : null)
   const keyOf = (p: Pick) => (pickKey.current && pickKey.current.s === p.s && (pickKey.current.pane ?? '') === (p.pane ?? '') ? pickKey.current.key : p.key)
   // (A phone's two screens: the address says which.)
   const stack = !bar
+  // Split availability: desktops & landscape tablets (width >= 900, non-phone,
+  // not portrait touch tablets). Narrow/portrait screens degrade to focused group only.
+  const [vp, setVp] = useState(() => ({
+    width: typeof window !== 'undefined' ? window.innerWidth : 1280,
+    height: typeof window !== 'undefined' ? window.innerHeight : 800,
+    isCoarse: typeof window !== 'undefined' ? window.matchMedia('(pointer: coarse)').matches : false,
+  }))
+  useEffect(() => {
+    const mq = window.matchMedia('(pointer: coarse)')
+    const syncVp = () => setVp({ width: window.innerWidth, height: window.innerHeight, isCoarse: mq.matches })
+    window.addEventListener('resize', syncVp)
+    mq.addEventListener('change', syncVp)
+    return () => {
+      window.removeEventListener('resize', syncVp)
+      mq.removeEventListener('change', syncVp)
+    }
+  }, [])
+  const canSplit = !stack && canSplitViewport({ width: vp.width, height: vp.height, isPhone: stack, isCoarse: vp.isCoarse })
+  const visibleGroups = useMemo(() => getVisibleGroups(workspace, canSplit), [workspace, canSplit])
+  const isSplitVisible = visibleGroups.length === 2
+  const wasSplitVisible = useRef(isSplitVisible)
+  useEffect(() => {
+    if (isSplitVisible && !wasSplitVisible.current && vp.width < 1160) {
+      if (local.get('corral.convoSide') !== '0') {
+        local.set('corral.convoSide', '0')
+        window.dispatchEvent(new Event('corral:convo-side'))
+      }
+    }
+    wasSplitVisible.current = isSplitVisible
+  }, [isSplitVisible, vp.width])
   const [screen, setScreen] = useState<'list' | 'chat'>(() => (stack && !new URLSearchParams(location.search).get('s') ? 'list' : 'chat'))
   const screenRef = useRef(screen)
   screenRef.current = screen
@@ -497,7 +560,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // written to as if it were this one); back, it is shown again. Only one
   // that was in front of the person: one remembered from before, never
   // shown since, is given up at once, and the first is the pick.
-  const shownKey = useRef<string | undefined>(init.current.tabs.find((x) => x.id === init.current!.front)?.key) // (the last one shown: kept while none is; the tab in front here was, before a reload)
+  const shownKey = useRef<string | undefined>(getFocusedTab(init.current.workspace)?.key) // (the last one shown: kept while none is; the tab in front here was, before a reload)
   const holding = !picked && !!pick && !pickedSession && !!keyOf(pick) && !gaveUp && shownKey.current === keyOf(pick) && !gone.has(keyOf(pick)!) // (closed from here: not coming back)
   useEffect(() => {
     if (!waiting && !holding) return
@@ -521,43 +584,57 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       noteRecentAgent(cur.key)
     }
   })
+  const syncPickToTab = (tab: AgentTab | null) => {
+    if (!tab) {
+      setPick(null)
+      pickKey.current = null
+      if (activeRef.current) navigate('/agents', true, history.state)
+      return
+    }
+    const p = tabPick(tab)
+    setPick(p)
+    pickKey.current = p
+    setGaveUp(false)
+    named.current = false
+    try {
+      local.set(LAST, JSON.stringify(p))
+    } catch {
+      /* not kept */
+    }
+    if (activeRef.current) navigate(chatAddress(p), true, history.state)
+  }
   // Promote a preview tab to a normal (pinned) tab by id or hosted agent key.
   const pinTab = (id: string | null) => {
-    const res = pinAgentTab(tabsRef.current, id)
-    if (res.changed) putTabs(res.tabs)
+    const res = pinTabInWorkspace(workspaceRef.current, id)
+    if (res.changed) putWorkspace(res.state)
   }
   const unpinTab = (id: string | null) => {
-    const res = unpinAgentTab(tabsRef.current, id)
-    if (res.changed) putTabs(res.tabs)
+    const res = unpinTabInWorkspace(workspaceRef.current, id)
+    if (res.changed) putWorkspace(res.state)
   }
   const pinTabByKey = (key: string) => {
-    const res = pinAgentTabByKey(tabsRef.current, key)
-    if (res.changed) putTabs(res.tabs)
+    const res = pinTabByKeyInWorkspace(workspaceRef.current, key)
+    if (res.changed) putWorkspace(res.state)
   }
   // Gone to: as said by how — a new pinned tab ('tab'), pinned in place or
-  // newly opened ('pin'), beside the one shown ('split'), else in the single
-  // preview tab (reused if one exists, else created). Open already in a tab,
-  // that tab is gone to instead (one agent, one tab; pinned if how asks).
-  const choose = (e: Entry, how?: PickHow) => {
+  // newly opened ('pin'), beside the one shown ('split'), else in the focused
+  // group's preview tab. If already open in any group, focus that group & tab
+  // instead of opening a duplicate.
+  const choose = (e: Entry, how?: PickHow, targetGroupId?: string): void => {
     if (how === 'split') return openSplit(e)
     if (!stack) {
-      const live = new Set(entries.map((en) => en.key))
       const mode = how === 'tab' || how === 'pin' ? 'pinned' : 'preview'
-      const res = openAgentTab(tabsRef.current, frontRef.current, { key: e.key, s: e.s.id, pane: e.pane }, mode, newTabId, live)
-      if (res.changed) putTabs(res.tabs)
+      const res = openAgentInWorkspace(workspaceRef.current, { key: e.key, s: e.s.id, pane: e.pane }, mode, newTabId, targetGroupId)
+      if (res.changed) putWorkspace(res.state)
+      const targetTab = findTabInWorkspace(res.state, res.tabId)?.tab
       if (res.existing) {
         const sameFront =
-          res.existing.id === frontRef.current &&
+          !res.changed &&
           pick?.s === e.s.id &&
-          (pick.pane ?? '') === (e.pane ?? '') &&
-          (!res.focus || res.focus === focusedPane)
-        if (!sameFront) return goTab(res.existing, res.focus)
+          (pick.pane ?? '') === (e.pane ?? '')
+        if (!sameFront && targetTab) return syncPickToTab(targetTab)
         return
       }
-      putFront(res.front)
-      splitSeen.current = { cur: e.key, split: null }
-      setSplitKey(null)
-      setFocusedPane('primary')
     }
     setPick({ s: e.s.id, pane: e.pane, key: e.key })
     pickKey.current = { s: e.s.id, pane: e.pane, key: e.key }
@@ -633,137 +710,96 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     window.addEventListener(NEW_AGENT, on)
     return () => window.removeEventListener(NEW_AGENT, on)
   }, [active])
-  // Split-screen secondary agent: supports both left-right ('row') and
-  // top-bottom ('col') layouts, plus 'auto' (switches to top-bottom on portrait
-  // or narrow screens so portrait tablets/monitors & phones can split cleanly).
-  // (As the tab in front had them: else the first keeping wrote none over its split.)
-  // (Only when what is shown is that tab's agent: an address naming another
-  // puts that one in its place, the split going as it does. Review of 11-25.)
-  const initFront = ((f) => {
-    const q = new URLSearchParams(location.search)
-    return f && (!q.get('s') || (q.get('s') === f.s && (q.get('pane') ?? '') === (f.pane ?? ''))) ? f : undefined
-  })(init.current.tabs.find((x) => x.id === init.current!.front))
-  const [splitKey, setSplitKey] = useState<string | null>(initFront?.split ?? null)
-  const [focusedPane, setFocusedPane] = useState<'primary' | 'secondary'>(initFront?.split ? (initFront.focus ?? 'primary') : 'primary')
-  const [splitDir, setSplitDir] = useState<'auto' | 'row' | 'col'>(() => {
-    const v = local.get('corral.convoSplitDir')
-    return v === 'row' || v === 'col' ? v : 'auto'
-  })
-  const toggleSplitDir = (currentEffective?: 'row' | 'col') => {
-    const next: 'row' | 'col' = currentEffective ? (currentEffective === 'col' ? 'row' : 'col') : splitDir === 'col' ? 'row' : 'col'
-    setSplitDir(next)
-    local.set('corral.convoSplitDir', next)
-  }
-  const splitEntry = splitKey && cur && splitKey !== cur.key ? entries.find((e) => e.key === splitKey) : undefined
+  // Keep tabs' session & pane metadata in sync with live entries across all
+  // groups (also heals migrated legacy split tabs whose session id wasn't saved).
+  const entryMetaSig = useMemo(() => {
+    if (!entries.length) return ''
+    return tabs
+      .map((x) => {
+        const e = entries.find((en) => en.key === x.key)
+        return e && (e.s.id !== x.s || (e.pane ?? '') !== (x.pane ?? '')) ? `${x.id}:${e.s.id}:${e.pane ?? ''}` : ''
+      })
+      .filter(Boolean)
+      .join('\n')
+  }, [entries, tabs])
   useEffect(() => {
-    if (!splitKey) return
-    if (cur && splitKey === cur.key) {
-      setSplitKey(null)
-      setFocusedPane('primary')
-      return
-    }
-    if (!sessions || sessions.some((x) => x.persistence === 'herdr' && (x.meta?.t !== 'herdr' || x.meta.lost))) return
-    if (!cur || waiting || holding) return // (the one it is beside waited for: so is it — a gateway restarting lists none)
-    if (!entries.some((e) => e.key === splitKey)) {
-      setSplitKey(null)
-      setFocusedPane('primary')
-    }
-  }, [splitKey, cur, sessions, entries, waiting, holding])
-  // Another agent put in front, the split's other side not set with it (picked in
-  // the list, a notification, the address, back): the split was of the one
-  // before — closed. Set together (swapped, opened beside its parent), kept.
-  // (The split stayed on, of another agent, said the person — 11-23.)
-  const splitSeen = useRef<{ cur?: string; split: string | null }>({ split: null })
-  useEffect(() => {
-    const was = splitSeen.current
-    splitSeen.current = { cur: cur?.key ?? was.cur, split: splitKey } // (through none, as one not read yet: the one before kept — review of 11-23)
-    if (splitKey && was.cur && cur && cur.key !== was.cur && cur.key !== splitKey && splitKey === was.split) {
-      setSplitKey(null)
-      setFocusedPane('primary')
-    }
-  }, [cur?.key, splitKey]) // eslint-disable-line react-hooks/exhaustive-deps
-  // The tab in front keeps what is beside it (each tab its own split: 11-24).
-  // (Before the keeping below, which reads it.)
-  useEffect(() => {
-    const id = frontRef.current
-    const l = tabsRef.current
-    const f = l.find((x) => x.id === id)
-    if (!f || ((f.split ?? null) === splitKey && (f.focus ?? 'primary') === focusedPane)) return
-    putTabs(l.map((x) => (x.id === id ? { ...x, split: splitKey ?? undefined, focus: splitKey ? focusedPane : undefined } : x)))
+    if (!entryMetaSig) return
+    const res = mapWorkspaceTabs(workspaceRef.current, (tab) => {
+      const e = entries.find((en) => en.key === tab.key)
+      if (!e || (e.s.id === tab.s && (e.pane ?? '') === (tab.pane ?? ''))) return tab
+      return { ...tab, s: e.s.id, pane: e.pane }
+    })
+    if (res.changed) putWorkspace(res.state)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [splitKey, focusedPane])
-  // The tabs kept with what is shown, however it came to be shown (an address,
-  // an alert, back and forward, initial load): one agent, one tab — shown in
-  // the tab in front, that tab is of it; open in another tab, that tab comes to
-  // the front; beside the one shown in a tab, that tab, its focus there; else
-  // it opens in the single preview tab (never overwriting a pinned tab).
+  }, [entryMetaSig])
+  // Keep the workspace aligned with what is shown (URL navigation, ⌘K palette,
+  // notifications, back/forward, initial load): if already open in any group,
+  // switch focus to that group; otherwise open in the focused group's preview tab.
   useEffect(() => {
     if (!cur || (stack && screen === 'list')) return
-    const l = tabsRef.current
-    const f = l.find((x) => x.id === frontRef.current)
+    const ws = workspaceRef.current
+    const f = getFocusedTab(ws)
     if (f && f.key === cur.key) {
-      if (f.s !== cur.s.id || (f.pane ?? '') !== (cur.pane ?? '')) putTabs(l.map((x) => (x.id === f.id ? { ...x, s: cur.s.id, pane: cur.pane } : x)))
+      if (f.s !== cur.s.id || (f.pane ?? '') !== (cur.pane ?? '')) {
+        const synced = mapWorkspaceTabs(ws, (x) => (x.id === f.id ? { ...x, s: cur.s.id, pane: cur.pane } : x))
+        if (synced.changed) putWorkspace(synced.state)
+      }
       return
     }
-    const live = new Set(entries.map((e) => e.key))
-    const res = openAgentTab(l, frontRef.current, { key: cur.key, s: cur.s.id, pane: cur.pane }, 'preview', newTabId, live)
-    if (res.changed) putTabs(res.tabs)
-    if (res.existing) return goTab(res.existing, res.focus)
-    putFront(res.front)
-    splitSeen.current = { cur: cur.key, split: null }
-    setSplitKey(null)
-    setFocusedPane('primary')
+    const res = openAgentInWorkspace(ws, { key: cur.key, s: cur.s.id, pane: cur.pane }, 'preview', newTabId)
+    if (res.changed) putWorkspace(res.state)
+    const activeTab = findTabInWorkspace(res.state, res.tabId)?.tab
+    if (activeTab && res.existing) syncPickToTab(activeTab)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cur?.key, cur?.s.id, cur?.pane, screen])
-  // A tab to the front: its agent shown, with what was beside it.
-  const goTab = (x: AgentTab, focus?: 'primary' | 'secondary') => {
-    putFront(x.id)
-    splitSeen.current = { cur: x.key, split: x.split ?? null } // (set together: the split is this tab's, not one left from before)
-    setSplitKey(x.split ?? null)
-    setFocusedPane(focus ?? (x.split ? (x.focus ?? 'primary') : 'primary'))
-    const p = tabPick(x)
-    setPick(p)
-    pickKey.current = p
-    setGaveUp(false)
-    named.current = false
-    try {
-      local.set(LAST, JSON.stringify(p))
-    } catch {
-      /* not kept */
-    }
-    if (activeRef.current) navigate(chatAddress(p), true, history.state) // (the terminals' page in front: not taken from it)
+  // Activate a tab (focusing its group and syncing the browser address).
+  const goTab = (x: AgentTab, groupId?: string) => {
+    const ws = workspaceRef.current
+    const gid = groupId ?? findTabInWorkspace(ws, x.id)?.group.id ?? ws.focusedGroupId
+    const res = activateTabInWorkspace(ws, gid, x.id)
+    if (res.changed) putWorkspace(res.state)
+    syncPickToTab(x)
   }
-  fromOther.current = (l) => {
-    const was = tabsRef.current.find((x) => x.id === frontRef.current)
-    putTabs(l)
-    const f = l.find((x) => x.id === frontRef.current)
-    if (!f || !was) return // (closed there: see below)
-    // (Only a change there of this tab's own: another's, or none, leaves what is shown — one ended stays so.)
-    if (f.key !== was.key) goTab(f)
-    else if ((f.split ?? null) !== (was.split ?? null) && (f.split ?? null) !== splitKey) {
-      splitSeen.current = { cur: f.key, split: f.split ?? null }
-      setSplitKey(f.split ?? null)
-      setFocusedPane(f.split ? (f.focus ?? 'primary') : 'primary')
+  const focusGroup = (groupId: string) => {
+    const res = focusGroupInWorkspace(workspaceRef.current, groupId)
+    if (!res.changed) return
+    putWorkspace(res.state)
+    syncPickToTab(getFocusedTab(res.state))
+  }
+  fromOther.current = (incoming) => {
+    const curWs = workspaceRef.current
+    const wasFront = getFocusedTab(curWs)
+    // Preserve this window's focused group and each group's front tab when still present.
+    const mergedGroups = incoming.groups.map((g) => {
+      const prev = curWs.groups.find((x) => x.id === g.id)
+      const keptFront = prev?.front && g.tabs.some((t) => t.id === prev.front) ? prev.front : g.front
+      return { ...g, front: keptFront }
+    })
+    const keptFocus = mergedGroups.some((g) => g.id === curWs.focusedGroupId) ? curWs.focusedGroupId : incoming.focusedGroupId
+    const merged: AgentWorkspaceState<AgentTab> = { ...incoming, groups: mergedGroups, focusedGroupId: keptFocus }
+    putWorkspace(merged)
+    const nextFront = getFocusedTab(merged)
+    if (nextFront && (!wasFront || nextFront.key !== wasFront.key || nextFront.id !== wasFront.id)) {
+      syncPickToTab(nextFront)
+    } else if (!nextFront && wasFront) {
+      syncPickToTab(null)
     }
   }
-  // Tabs closed (their agents go on): the one in front closed, the next to its
-  // right comes, else the one to its left; none left, an empty page.
+  // Close one or more tabs (their agents go on): closing the last tab of a
+  // split group collapses back to single-pane mode automatically.
   const closeTabs = (ids: ReadonlySet<string>) => {
     holdSideScroll()
-    const l = tabsRef.current
-    const closedKeys = new Set(l.filter((x) => ids.has(x.id)).map((x) => x.key))
+    const ws = workspaceRef.current
+    const closedKeys = new Set(flattenWorkspaceTabs(ws).filter((x) => ids.has(x.id)).map((x) => x.key))
     setArriving((a) => (a && closedKeys.has(a.key) ? null : a))
-    const at = l.findIndex((x) => x.id === frontRef.current)
-    putTabs(l.filter((x) => !ids.has(x.id)))
-    if (!frontRef.current || !ids.has(frontRef.current)) return
-    const next = l.slice(at + 1).find((x) => !ids.has(x.id)) ?? l.slice(0, Math.max(at, 0)).reverse().find((x) => !ids.has(x.id))
-    if (next) return goTab(next)
-    putFront(null)
-    setSplitKey(null)
-    setFocusedPane('primary')
-    setPick(null)
-    pickKey.current = null
-    if (activeRef.current) navigate('/agents', true, history.state)
+    const prevFront = getFocusedTab(ws)
+    const res = closeTabsInWorkspace(ws, ids)
+    if (!res.changed) return
+    putWorkspace(res.state)
+    const nextFront = getFocusedTab(res.state)
+    if ((prevFront?.id ?? null) !== (nextFront?.id ?? null)) {
+      syncPickToTab(nextFront)
+    }
   }
   // An agent actively closed by the user in Corral (sidebar menu, header menu,
   // or terminal shortcut): close its tab directly (same as clicking × on the
@@ -772,23 +808,20 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const handleAgentClosed = (key: string) => {
     setArriving((a) => (a && a.key === key ? null : a))
     setGone((g) => new Set(g).add(key))
-    if (splitKey === key) closeSplit()
     if (stack) {
       if (lastCur.current?.key === key) toList()
       return
     }
     holdSideScroll()
-    const res = closeAgentTabs(tabsRef.current, frontRef.current, key)
+    const ws = workspaceRef.current
+    const prevFront = getFocusedTab(ws)
+    const res = closeAgentInWorkspace(ws, key)
     if (!res.changed) return
-    putTabs(res.tabs)
-    if (!res.closedFront) return
-    if (res.nextTab) return goTab(res.nextTab)
-    putFront(null)
-    setSplitKey(null)
-    setFocusedPane('primary')
-    setPick(null)
-    pickKey.current = null
-    if (activeRef.current) navigate('/agents', true, history.state)
+    putWorkspace(res.state)
+    const nextFront = getFocusedTab(res.state)
+    if ((prevFront?.id ?? null) !== (nextFront?.id ?? null)) {
+      syncPickToTab(nextFront)
+    }
   }
   handleAgentClosedRef.current = handleAgentClosed
   useEffect(() => {
@@ -802,7 +835,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const paletteActRef = useRef<(a: PaletteAction) => void>(() => {})
   paletteActRef.current = (a) => {
     if (!activeRef.current || stack || a.type === 'open-dock') return
-    const targetId = a.tabId && tabsRef.current.some((x) => x.id === a.tabId) ? a.tabId : frontRef.current
+    const ws = workspaceRef.current
+    const targetId =
+      a.tabId && findTabInWorkspace(ws, a.tabId) ? a.tabId : (getFocusedTab(ws)?.id ?? null)
     if (!targetId) return
     if (a.type === 'close-tab') closeTabs(new Set([targetId]))
     else if (a.type === 'pin-tab') pinTab(targetId)
@@ -817,16 +852,15 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     window.addEventListener(PALETTE_ACTION_EVENT, onAct)
     return () => window.removeEventListener(PALETTE_ACTION_EVENT, onAct)
   }, [active])
-  // When a tmux session is renamed, migrate open agent tabs, current pick,
-  // split key, and pinned agent keys so associations stay intact.
+  // When a tmux session is renamed, migrate open agent tabs across all groups,
+  // current pick, and pinned agent keys so associations stay intact.
   const onSessionRenamedRef = useRef<(d: SessionRenamedPayload) => void>(() => {})
   onSessionRenamedRef.current = (d) => {
     if (d.persistence === 'tmux' && d.oldMuxSession && d.newMuxSession && d.oldMuxSession !== d.newMuxSession) {
       const oldKey = tmuxEntryKey(d.host_id, d.oldMuxSession)
       const newKey = tmuxEntryKey(d.host_id, d.newMuxSession)
-      const migrated = migrateAgentTabsKey(tabsRef.current, oldKey, newKey)
-      if (migrated.changed) putTabs(migrated.tabs)
-      if (splitKey === oldKey) setSplitKey(newKey)
+      const migrated = migrateWorkspaceKey(workspaceRef.current, oldKey, newKey)
+      if (migrated.changed) putWorkspace(migrated.state)
       if (pickKey.current?.key === oldKey) pickKey.current = { ...pickKey.current, key: newKey }
       setPick((p) => (p && p.key === oldKey ? { ...p, key: newKey } : p))
       if (shownKey.current === oldKey) shownKey.current = newKey
@@ -850,24 +884,46 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     window.addEventListener(SESSION_RENAMED_EVENT, onRenamed)
     return () => window.removeEventListener(SESSION_RENAMED_EVENT, onRenamed)
   }, [])
-  const moveTab = (id: string, to: number) => {
-    const res = moveAgentTab(tabsRef.current, id, to)
-    if (res.changed) putTabs(res.tabs)
+  const moveTab = (groupId: string, id: string, to: number) => {
+    const res = moveTabInWorkspace(workspaceRef.current, id, groupId, to)
+    if (res.changed) putWorkspace(res.state)
   }
-  // (The tab in front gone from the list — closed in another window —: the first, or none.)
-  useEffect(() => {
-    if (!front || tabs.some((x) => x.id === front)) return
-    if (tabs[0]) goTab(tabs[0])
-    else closeTabs(new Set([front]))
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tabs, front])
+  const moveTabAcross = (id: string, targetGroupId: string, targetIndex?: number) => {
+    const res = moveTabInWorkspace(workspaceRef.current, id, targetGroupId, targetIndex)
+    if (!res.changed) return
+    putWorkspace(res.state)
+    syncPickToTab(getFocusedTab(res.state))
+  }
+  const splitTab = (tab: AgentTab, direction: SplitDirection) => {
+    if (!canSplit) return
+    const res = splitAgentTab(workspaceRef.current, tab.id, direction, newGroupId)
+    if (!res.changed) return
+    putWorkspace(res.state)
+    syncPickToTab(getFocusedTab(res.state))
+  }
+  const moveTabToOther = (tab: AgentTab) => {
+    if (!canSplit) return
+    const res = moveTabToOtherGroup(workspaceRef.current, tab.id)
+    if (!res.changed) return
+    putWorkspace(res.state)
+    syncPickToTab(getFocusedTab(res.state))
+  }
+  const toggleSplitDir = () => {
+    const next: SplitDirection = workspaceRef.current.direction === 'col' ? 'row' : 'col'
+    const res = setSplitDirectionInWorkspace(workspaceRef.current, next)
+    if (res.changed) putWorkspace(res.state)
+  }
+  const setSplitRatio = (ratio: number, dir?: SplitDirection) => {
+    const res = setSplitRatioInWorkspace(workspaceRef.current, ratio, dir)
+    if (res.changed) putWorkspace(res.state)
+  }
   // An address naming an agent not there (an alert of one gone): said so, and the tab in front shown again.
   useEffect(() => {
     if (!active || !unresolved || pickIsFront) return
     if (named.current) toast(t('agents.namedGone'))
     named.current = false
-    const f = tabsRef.current.find((x) => x.id === frontRef.current)
-    if (f) goTab(f)
+    const f = getFocusedTab(workspaceRef.current)
+    if (f) syncPickToTab(f)
     else {
       setPick(null)
       pickKey.current = null
@@ -875,33 +931,27 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, unresolved, pickIsFront])
-  type Drawn = { el: ReactNode; key: string; seen: number; box: KeptBox }
-  // (The kept views as last put on the page. A drawing works out the next from it — what stays, what is let go —
-  // and only its commit makes them so: a drawing left unfinished, as React may, lets nothing go — review 8.)
+  type Drawn = { groupId: string; tabId: string; el: ReactNode; key: string; seen: number; box: KeptBox }
+  // (The kept views as last put on the page, keyed by `${groupId}:${tabId}`. A drawing
+  // works out the next from it — what stays, what is let go — and only its commit makes
+  // them so.)
   const drawn = useRef(new Map<string, Drawn>())
-  const drawing = useRef<{ next: Map<string, Drawn>; gone: KeptBox[]; kidsGone: [KeptBox, string, KeptBox][]; front: string | null } | null>(null)
-  // (Let go for good: its effects cleaned up as for a view closed — what it sent stopped. One shown cleans up as
-  // it goes, in the commit; one hidden had cleaned up already, putting off the stopping: done here, just after.)
+  const drawing = useRef<{ next: Map<string, Drawn>; gone: KeptBox[]; visibleIds: Set<string> } | null>(null)
   useLayoutEffect(() => {
-    const w = drawing.current // (kept, not taken: done again — as React's development replay does — it does the same)
+    const w = drawing.current
     if (!w) return
     drawn.current = w.next
-    for (const [id, v] of w.next) hideBox(v.box, id !== w.front)
+    for (const [k, v] of w.next) hideBox(v.box, !w.visibleIds.has(k))
     for (const b of w.gone) letGoBox(b)
-    for (const [box, name, kid] of w.kidsGone)
-      if (box.kids.get(name) === kid) {
-        box.kids.delete(name)
-        letGoBox(kid)
-      }
   })
   // (The page itself going — wider or narrower than 700, a sign-out —: each kept view let go with it.)
   useLayoutEffect(
     () => () => {
-      for (const v of drawn.current.values()) letGoBox(v.box) // (the one shown has nothing put off: its effects clean up)
+      for (const v of drawn.current.values()) letGoBox(v.box)
     },
     [],
   )
-  const newTab = () => {
+  const newTab = (groupId?: string) => {
     if (!cur && !frontTab) {
       const sideInput = rootRef.current?.querySelector<HTMLElement>('.convo-side .list-search input, .convo-side .convo-list-row')
       if (sideInput && sideInput.getClientRects().length > 0) {
@@ -909,72 +959,38 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         return
       }
     }
-    askPickInTab()
+    askPickInTab(groupId)
     window.dispatchEvent(new Event(OPEN_PICKER))
   }
-  const openSplit = (e: Entry) => {
-    if (!cur) {
-      choose(e)
-      return
-    }
-    // (Open in another tab: that tab, not a second view of it.)
-    const elsewhere = tabsRef.current.find((x) => x.id !== frontRef.current && (x.key === e.key || (x.split === e.key && entries.some((en) => en.key === x.key))))
-    if (elsewhere) return goTab(elsewhere, elsewhere.split === e.key ? 'secondary' : undefined)
-    if (e.key === cur.key) {
-      setFocusedPane('primary')
-      return
-    }
-    pinTab(frontRef.current)
-    setSplitKey(e.key)
-    setFocusedPane('secondary')
+  const openSplit = (e: Entry, dir?: SplitDirection): void => {
+    if (!canSplit) return choose(e, 'tab')
+    const ws = workspaceRef.current
+    const res = openAgentInSplit(ws, { key: e.key, s: e.s.id, pane: e.pane }, dir ?? ws.direction, newTabId, newGroupId)
+    if (res.changed) putWorkspace(res.state)
+    const tab = findTabInWorkspace(res.state, res.tabId)?.tab ?? null
+    if (tab) syncPickToTab(tab)
   }
   const openParentChildSplit = (parent: Entry, child: Entry) => {
+    if (!canSplit) return choose(child, 'tab')
     choose(parent, 'pin')
-    setSplitKey(child.key)
-    setFocusedPane('secondary')
-  }
-  const closeSplit = () => {
-    setSplitKey(null)
-    setFocusedPane('primary')
+    openSplit(child)
   }
   const swapSplit = () => {
-    if (!cur || !splitEntry) return
-    const prevCur = cur
-    const prevSplit = splitEntry
-    // (The tab is of the other now, the one shown beside it: as it is, not gone to as another.)
-    putTabs(tabsRef.current.map((x) => (x.id === frontRef.current ? { ...x, key: prevSplit.key, s: prevSplit.s.id, pane: prevSplit.pane, split: prevCur.key, title: undefined, program: undefined, preview: undefined } : x)))
-    choose(prevSplit)
-    setSplitKey(prevCur.key)
+    const res = swapGroupsInWorkspace(workspaceRef.current)
+    if (res.changed) putWorkspace(res.state)
   }
-  const expandSplit = () => {
-    if (!splitEntry) return
-    const target = splitEntry
-    const live = new Set(entries.map((en) => en.key))
-    const res = expandSplitAgentTab(tabsRef.current, frontRef.current, { key: target.key, s: target.s.id, pane: target.pane }, newTabId, live)
-    if (res.changed) putTabs(res.tabs)
-    if (res.existing) return goTab(res.existing, res.focus)
-    putFront(res.front)
-    splitSeen.current = { cur: target.key, split: null }
-    setSplitKey(null)
-    setFocusedPane('primary')
-    setPick({ s: target.s.id, pane: target.pane, key: target.key })
-    pickKey.current = { s: target.s.id, pane: target.pane, key: target.key }
-    try {
-      local.set(LAST, JSON.stringify({ s: target.s.id, pane: target.pane, key: target.key }))
-    } catch {
-      /* not kept */
-    }
-    navigate(chatAddress(target), true, history.state)
+  const expandSplit = (focusTabId?: string) => {
+    const ws = workspaceRef.current
+    const res = mergeGroupsInWorkspace(ws, focusTabId ?? getFocusedTab(ws)?.id)
+    if (!res.changed) return
+    putWorkspace(res.state)
+    syncPickToTab(getFocusedTab(res.state))
   }
   const chooseFromList = (e: Entry, how?: PickHow) => {
-    if (!how && takePickInTab()) how = 'tab' // (picked in the switcher ⌘T opened)
-    if (how) return choose(e, how)
-    if (splitEntry && e.key === splitEntry.key) {
-      setFocusedPane('secondary')
-      return
-    }
-    choose(e)
-    setFocusedPane('primary')
+    const pickReq = !how ? takePickInTabRequest() : { inTab: false, groupId: undefined }
+    if (!how && pickReq.inTab) how = 'tab' // (picked in the switcher ⌘T or group "+" opened)
+    if (how) return choose(e, how, pickReq.groupId)
+    choose(e, undefined, pickReq.groupId)
   }
   // An alert tapped while a dialog was up here: held, said over the page, gone to when asked.
   const [held, setHeld] = useState(() => !!heldOpen())
@@ -985,7 +1001,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     setNewAgent(false)
     const key = s.persistence === 'tmux' ? tmuxKey(s) : agentKey(s, pane) // (a tmux session of its own: its row)
     if (first) keepDraft('agents ' + key, first)
-    const openInSplit = !stack && !!parent && !!cur && cur.s.id === parent.sessionId && cur.pane === parent.pane
+    const openInSplit = canSplit && !!parent && !!cur && cur.s.id === parent.sessionId && cur.pane === parent.pane
     const nextArriving: ArrivingAgentState<SessionInfo> = {
       s,
       pane,
@@ -1000,7 +1016,6 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     if (!openInSplit) {
       const existing = entries.find((x) => x.key === key)
       choose(existing ?? { key, s, pane: pane || undefined }, 'tab')
-      setFocusedPane('primary')
     }
     // Poll immediately and continue polling every 1s in the arriving effect until found.
     readSessionsNow()
@@ -1009,12 +1024,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     if (!arriving) return
     const e = entries.find((x) => x.key === arriving.key)
     if (e) {
-      const asSplit = arriving.openInSplit && !stack && cur && cur.key !== e.key
+      const asSplit = arriving.openInSplit && canSplit && cur && cur.key !== e.key
       setArriving(null)
       if (asSplit) {
-        pinTab(frontRef.current)
-        setSplitKey(e.key)
-        setFocusedPane('secondary')
+        openSplit(e)
       } else if (cur?.key !== e.key) {
         choose(e, 'tab')
       }
@@ -1251,11 +1264,16 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const at = missingSince.current.get(k)
     return at !== undefined && Date.now() - at >= MISSING_MS
   }
-  const [frontLive, setFrontLive] = useState<{ key: string; status: string; mark: AgentStatusMark } | null>(null)
+  const [liveMarks, setLiveMarks] = useState<Record<string, { status: string; mark: AgentStatusMark }>>({})
   const onLiveMark = useCallback((v: { key: string; status: string; mark: AgentStatusMark } | null) => {
-    setFrontLive((was) => (was?.key === v?.key && was?.status === v?.status && was?.mark === v?.mark ? was : v))
+    if (!v) return
+    setLiveMarks((was) => {
+      const prev = was[v.key]
+      if (prev && prev.status === v.status && prev.mark === v.mark) return was
+      return { ...was, [v.key]: { status: v.status, mark: v.mark } }
+    })
   }, [])
-  const tabViews: TabView[] = tabs.map((x) => {
+  const buildTabView = (x: AgentTab): TabView => {
     const e = entries.find((en) => en.key === x.key)
     const r = e?.row
     const isArrivingTab = !e && !!arriving && arriving.key === x.key
@@ -1266,7 +1284,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     } else if (e) title = keptTitle(titles.current, e) || x.title || `${e.s.host_name} · ${sessionWhich(e.s, sessions ?? [])}` // (a tmux agent out of front: no title in the list, so as last shown)
     else if (isArrivingTab) title = arriving.label || dirName(arriving.dir) || (arriving.kind ? agentMark(arriving.kind)?.name ?? arriving.kind : '') || title
     const inFront = x.id === front
-    const live = cur && x.key === cur.key && frontLive?.key === x.key ? frontLive : null
+    const live = e && liveMarks[x.key] ? liveMarks[x.key] : null
     const status = live ? live.status : (r?.status ?? 'unknown')
     const mark: AgentStatusMark = live
       ? live.mark
@@ -1292,48 +1310,52 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       program: r?.a.agent ?? (isArrivingTab ? arriving.kind : undefined) ?? x.program,
       status,
       mark,
-      ended: isArrivingTab ? false : inFront ? ended : !e && !!sessions && !summariesMissing && longMissing(x.key), // (in front: as its page says, waited for as one shown)
+      ended: isArrivingTab ? false : inFront ? ended : !e && !!sessions && !summariesMissing && longMissing(x.key),
       address: chatAddress(x),
     }
-  })
+  }
+  const tabViewById = new Map<string, TabView>()
+  for (const x of tabs) tabViewById.set(x.id, buildTabView(x))
   // (Its name and program kept with it: what it says once its agent is gone.)
-  const viewsKey = tabViews.map((v) => (entries.some((e) => e.key === v.tab.key) ? `${v.tab.id}\t${v.title}\t${v.program ?? ''}` : '')).join('\n')
+  const viewsKey = [...tabViewById.values()]
+    .map((v) => (entries.some((e) => e.key === v.tab.key) ? `${v.tab.id}\t${v.title}\t${v.program ?? ''}` : ''))
+    .join('\n')
   useEffect(() => {
-    const l = tabsRef.current
-    const next = l.map((x) => {
-      const v = tabViews.find((w) => w.tab.id === x.id)
-      return v && entries.some((e) => e.key === x.key) && (v.title !== x.title || v.program !== x.program) ? { ...x, title: v.title, program: v.program } : x
+    const res = mapWorkspaceTabs(workspaceRef.current, (x) => {
+      const v = tabViewById.get(x.id)
+      return v && entries.some((e) => e.key === x.key) && (v.title !== x.title || v.program !== x.program)
+        ? { ...x, title: v.title, program: v.program }
+        : x
     })
-    if (next.some((x, i) => x !== l[i])) putTabs(next)
+    if (res.changed) putWorkspace(res.state)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [viewsKey])
   // The tab keys, in an installed app's window (a browser keeps them for its
-  // own tabs), as the terminals' page has them: Ctrl+Tab and Ctrl+Shift+Tab
-  // the next and previous; on a Mac ⌘1…⌘8 by place, ⌘9 the last, ⌘⇧[ ⌘⇧]; ⌘T
-  // (Ctrl+Shift+T elsewhere) a new tab; Ctrl+Shift+PageUp and PageDown move
-  // the one in front. No key closes one (⌘W is the window's).
+  // own tabs), act on the focused editor group: Ctrl+Tab / Ctrl+Shift+Tab,
+  // ⌘1…⌘9, ⌘⇧[ ⌘⇧], ⌘T (Ctrl+Shift+T), Ctrl+Shift+PageUp/PageDown.
   useEffect(() => {
     if (!active || !bar || stack || !standalone) return
     const onKey = (e: KeyboardEvent) => {
       if (e.altKey || e.isComposing || e.keyCode === 229 || modalShown()) return
-      const l = tabsRef.current
-      const at = l.findIndex((x) => x.id === frontRef.current)
+      const g = getFocusedGroup(workspaceRef.current)
+      const l = g.tabs
+      const at = l.findIndex((x) => x.id === g.front)
       const plain = /^[\x21-\x7e]$/.test(e.key)
       const isT = e.key.toLowerCase() === 't' || (!plain && e.code === 'KeyT')
       const bracket = e.key === '{' || (!plain && e.code === 'BracketLeft') ? -1 : e.key === '}' || (!plain && e.code === 'BracketRight') ? 1 : 0
-      const step = (d: number) => () => l.length > 1 && at >= 0 && goTab(l[(at + d + l.length) % l.length])
+      const step = (d: number) => () => l.length > 1 && at >= 0 && goTab(l[(at + d + l.length) % l.length], g.id)
       let act: (() => void) | null = null
       if (e.key === 'Tab' && e.ctrlKey && !e.metaKey) act = step(e.shiftKey ? -1 : 1)
-      else if (e.ctrlKey && e.shiftKey && !e.metaKey && (e.key === 'PageUp' || e.key === 'PageDown')) act = () => at >= 0 && moveTab(l[at].id, at + (e.key === 'PageUp' ? -1 : 1))
+      else if (e.ctrlKey && e.shiftKey && !e.metaKey && (e.key === 'PageUp' || e.key === 'PageDown')) act = () => at >= 0 && moveTab(g.id, l[at].id, at + (e.key === 'PageUp' ? -1 : 1))
       else if (isMac && e.metaKey && !e.ctrlKey) {
         const digit = /^Digit([1-9])$/.exec(e.code)
-        if (isT && !e.shiftKey) act = newTab
+        if (isT && !e.shiftKey) act = () => newTab(g.id)
         else if (digit && !e.shiftKey) {
           const n = Number(digit[1])
           const to = n === 9 ? l[l.length - 1] : l[n - 1]
-          act = () => to && to.id !== frontRef.current && goTab(to)
+          act = () => to && to.id !== g.front && goTab(to, g.id)
         } else if (bracket && e.shiftKey) act = step(bracket)
-      } else if (!isMac && e.ctrlKey && e.shiftKey && !e.metaKey && isT) act = newTab
+      } else if (!isMac && e.ctrlKey && e.shiftKey && !e.metaKey && isT) act = () => newTab(g.id)
       if (!act) return
       e.preventDefault()
       e.stopPropagation()
@@ -1342,14 +1364,168 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
   })
+  // Resolve the active Entry for each visible editor group.
+  const lastGroupEntries = useRef(new Map<string, Entry>())
+  const resolveGroupEntry = (g: AgentTabGroup<AgentTab>): Entry | undefined => {
+    if (g.id === focusedGroup.id) return cur
+    const gFront = g.tabs.find((x) => x.id === g.front)
+    if (!gFront) return undefined
+    const exact =
+      entries.find((e) => e.key === gFront.key) ??
+      (gFront.s ? entries.find((e) => e.s.id === gFront.s && (e.pane ?? '') === (gFront.pane ?? '')) : undefined)
+    if (exact) return exact
+    const prov = resolveProvisionalEntry({ s: gFront.s, pane: gFront.pane, key: gFront.key }, undefined, arriving) as Entry | undefined
+    if (prov) return prov
+    const prev = lastGroupEntries.current.get(g.id)
+    if (prev && prev.key === gFront.key && summariesMissing && !gone.has(prev.key)) return prev
+    return undefined
+  }
+  const groupEntries = new Map<string, Entry | undefined>()
+  for (const g of visibleGroups) {
+    const ge = resolveGroupEntry(g)
+    groupEntries.set(g.id, ge)
+    if (ge) lastGroupEntries.current.set(g.id, ge)
+  }
+  const sidebarOwnerGroupId = visibleGroups.find((g) => !!groupEntries.get(g.id))?.id ?? null
+  const focusedEntry = groupEntries.get(focusedGroup.id)
+
+  // Resizable splitter drag state for 2-group split layout.
+  const groupsEl = useRef<HTMLDivElement>(null)
+  const firstGroupEl = useRef<HTMLDivElement>(null)
+  const activeSplitPct = getActiveSplitRatio(workspace)
+  const splitIsCol = workspace.direction === 'col'
+  const splitDrag = useRef<{ id: number; pos: number; pct: number; span: number; to: number; col: boolean; frame: number } | null>(null)
+  const endSplitDrag = (keep: boolean) => {
+    const d = splitDrag.current
+    if (!d) return
+    splitDrag.current = null
+    cancelAnimationFrame(d.frame)
+    const finalPct = clampSplitRatio(keep ? d.to : d.pct)
+    setSplitRatio(finalPct, d.col ? 'col' : 'row')
+    if (firstGroupEl.current) firstGroupEl.current.style.flex = `0 0 ${finalPct}%`
+  }
+  useEffect(() => {
+    if (!isSplitVisible && splitDrag.current) {
+      cancelAnimationFrame(splitDrag.current.frame)
+      splitDrag.current = null
+    }
+  }, [isSplitVisible])
+
+  // Cross-group drag & edge-split drop-zone state.
+  type CrossDragState = {
+    tabId: string
+    sourceGroupId: string
+    title: string
+    program?: string
+    x: number
+    y: number
+    outsideBar: boolean
+    target: TabDropTarget
+  }
+  const [crossDrag, setCrossDrag] = useState<CrossDragState | null>(null)
+  const crossDragRef = useRef<CrossDragState | null>(null)
+  const handleExternalDragMove = (
+    sourceGroupId: string,
+    info: { id: string; clientX: number; clientY: number; outsideBar: boolean },
+  ): boolean => {
+    if (!canSplit) return false
+    const ws = workspaceRef.current
+    const root = rootRef.current
+    if (!root) return false
+    let target: TabDropTarget = null
+    const vis = getVisibleGroups(ws, canSplit)
+
+    if (vis.length === 2) {
+      const other = vis.find((g) => g.id !== sourceGroupId)
+      if (other) {
+        const otherBar = root.querySelector<HTMLElement>(`[data-agent-tabbar="${other.id}"]`)
+        const barHost = otherBar?.closest<HTMLElement>('.agent-group-bar') ?? otherBar
+        if (otherBar && barHost) {
+          const br = barHost.getBoundingClientRect()
+          if (info.clientX >= br.left && info.clientX <= br.right && info.clientY >= br.top - 10 && info.clientY <= br.bottom + 10) {
+            const tabEls = [...otherBar.querySelectorAll<HTMLElement>('.term-tab[data-place]')]
+            let insertIndex = tabEls.length
+            for (let i = 0; i < tabEls.length; i++) {
+              const tr = tabEls[i].getBoundingClientRect()
+              if (info.clientX < tr.left + tr.width / 2) {
+                insertIndex = i
+                break
+              }
+            }
+            target = { kind: 'move', targetGroupId: other.id, insertIndex }
+          }
+        }
+        if (!target) {
+          const otherBody = root.querySelector<HTMLElement>(`[data-agent-group-body="${other.id}"]`)
+          if (otherBody) {
+            const r = otherBody.getBoundingClientRect()
+            if (info.clientX >= r.left && info.clientX <= r.right && info.clientY >= r.top && info.clientY <= r.bottom) {
+              target = { kind: 'move', targetGroupId: other.id }
+            }
+          }
+        }
+      }
+    } else if (vis.length === 1 && vis[0].tabs.length >= 2 && info.outsideBar) {
+      const bodyEl = root.querySelector<HTMLElement>(`[data-agent-group-body="${sourceGroupId}"]`)
+      if (bodyEl) {
+        const r = bodyEl.getBoundingClientRect()
+        const edge = resolveSplitEdgeZone({ x: info.clientX, y: info.clientY }, r)
+        if (edge) target = { kind: 'split', direction: edge }
+      }
+    }
+
+    if (!info.outsideBar && !target) {
+      if (crossDragRef.current) {
+        crossDragRef.current = null
+        setCrossDrag(null)
+      }
+      return false
+    }
+
+    const v = tabViewById.get(info.id)
+    const nextState: CrossDragState = {
+      tabId: info.id,
+      sourceGroupId,
+      title: v?.title ?? t('nav.agents'),
+      program: v?.program,
+      x: info.clientX,
+      y: info.clientY,
+      outsideBar: info.outsideBar,
+      target,
+    }
+    crossDragRef.current = nextState
+    setCrossDrag(nextState)
+    return true
+  }
+  const handleExternalDragEnd = (
+    sourceGroupId: string,
+    info: { id: string; commit: boolean },
+  ): boolean => {
+    const curDrag = crossDragRef.current
+    crossDragRef.current = null
+    setCrossDrag(null)
+    if (!info.commit || !curDrag || curDrag.sourceGroupId !== sourceGroupId || !curDrag.target) return false
+    const found = findTabInWorkspace(workspaceRef.current, info.id)
+    if (!found) return false
+    if (curDrag.target.kind === 'split') {
+      splitTab(found.tab, curDrag.target.direction)
+      return true
+    }
+    if (curDrag.target.kind === 'move') {
+      moveTabAcross(info.id, curDrag.target.targetGroupId, curDrag.target.insertIndex)
+      return true
+    }
+    return false
+  }
+
   // Sidebar rows & close confirmation used when no conversation view is mounted
-  // (no open tab, or front tab ended unexpectedly), so the left sidebar stays
+  // (no open tab, or active tabs ended unexpectedly), so the left sidebar stays
   // mounted, interactive, and in the exact same position.
-  const previewTabKey = tabs.find((x) => x.preview)?.key ?? null
+  const previewTabKey = focusedGroup.tabs.find((x) => x.preview)?.key ?? tabs.find((x) => x.preview)?.key ?? null
   const [fallbackSideShown, setFallbackSideShown] = useState(true)
   const [fallbackClosing, setFallbackClosing] = useState<Entry | null>(null)
   const fallbackRows = useMemo((): ConvoListRow[] => {
-    if (cur || stack || sessions === null) return []
+    if (sidebarOwnerGroupId || stack || sessions === null) return []
     const hosts = hostCount(entries)
     const pins = prefs.pinnedAgents
     const pinAt = (key: string) => (pins.includes(key) ? pins.indexOf(key) : undefined)
@@ -1436,158 +1612,128 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       }
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cur, stack, sessions, entries, prefs.pinnedAgents, previewTabKey])
+  }, [sidebarOwnerGroupId, stack, sessions, entries, prefs.pinnedAgents, previewTabKey])
 
-  let body: ReactNode
-  if (stack && screen === 'list' && sessions !== null && entries.length)
-    body = <PhoneList entries={entries} all={sessions} titles={titles.current} query={sideQuery} onQuery={setSideQuery} onPick={choose} />
-  else if (!cur && !stack && sessions !== null && !waiting && !holding && ended && frontTab)
-    // Agent in the front tab ended unexpectedly (not closed by the user in Corral):
-    // show a compact status notice and a Close tab button while keeping the sidebar intact.
-    body = (
-      <div className="agents-chat-empty">
-        <p>{t('agentTabs.endedShort')}</p>
-        <button type="button" className="btn btn-primary" onClick={() => closeTabs(new Set([frontTab.id]))}>
-          {t('agentTabs.close')}
-        </button>
-      </div>
-    )
-  else if (!cur && !stack && sessions !== null && !waiting && !holding && entries.length && hadTabs.current && !frontTab)
-    // All tabs closed: show the normal quiet empty center area while keeping the sidebar intact.
-    body = (
-      <div className="agents-chat-empty">
-        <p>{t('agentTabs.emptyNote')}</p>
-        {!fallbackSideShown && (
-          <button
-            type="button"
-            className="btn btn-ghost"
-            onClick={() => {
-              if (window.innerWidth >= 900) {
-                local.set('corral.convoSide', '1')
-                window.dispatchEvent(new Event('corral:convo-side'))
-              } else {
-                window.dispatchEvent(new Event(OPEN_PICKER))
-              }
-            }}
-          >
-            {t('convo.openSide')}
-          </button>
-        )}
-      </div>
-    )
-  else if (!cur || (stack && screen === 'list')) {
-    const held = holding && !(stack && screen === 'list') // (a phone's list waits for none)
-    const emptyKind = sessions !== null ? classifyAgentsEmptyState(sessions) : 'none'
-    const canNew = sessions !== null && canCreateAgentInSessions(sessions)
-    body = (
-      <div className="agents-chat-empty">
-        <p>{sessions === null ? (failed ? t('agents.failed') : t('common.loading')) : waiting ? t('common.loading') : held ? t('agents.holding') : t(agentsEmptyMessageKey(emptyKind))}</p>
-        {sessions !== null && held && (
-          <button type="button" className="btn btn-ghost" onClick={() => setGaveUp(true)}>
-            {t('agents.holdStop')}
-          </button>
-        )}
-        {sessions !== null && !waiting && !held && (
-          <div className="agents-chat-empty-acts">
-            {canNew && (
-              <button type="button" className="btn btn-primary" onClick={() => setNewAgent(true)}>
-                {t('newAgent.title')}
-              </button>
-            )}
-            {emptyKind === 'plain_only' && (
-              <button type="button" className="btn btn-primary" disabled={reopening || reopenConnect.busyHost !== null} onClick={() => void reopenPlainHost()}>
-                {t('agents.reopenMux')}
-              </button>
-            )}
-            {!canNew && pickInstallHerdrTarget() && (
-              <button
-                type="button"
-                className={emptyKind === 'plain_only' ? 'btn' : 'btn btn-primary'}
-                onClick={() => {
-                  const target = pickInstallHerdrTarget()
-                  if (target) setInstallHerdrHost(target)
-                }}
-              >
-                {t('agents.installHerdr')}
-              </button>
-            )}
-            <button type="button" className={canNew || emptyKind === 'plain_only' || !!pickInstallHerdrTarget() ? 'btn btn-ghost' : 'btn btn-primary'} onClick={() => navigate('/')}>
-              {t('agents.toHosts')}
-            </button>
-          </div>
-        )}
-      </div>
-    )
-  } else {
-    const k = cur.key // (its state by the agent, whichever connection shows it)
-    const secondaryNode = splitEntry ? (() => {
-      const sk = splitEntry.key
+  const renderGroupContent = (g: AgentTabGroup<AgentTab>, gEntry: Entry | undefined, gFrontTab: AgentTab | undefined): ReactNode => {
+    const isFocused = g.id === focusedGroup.id
+    const ownsSidebar = g.id === sidebarOwnerGroupId
+    const gView = gFrontTab ? tabViewById.get(gFrontTab.id) : undefined
+    const gEnded = isFocused ? ended : !!gView?.ended
+    if (stack && screen === 'list' && sessions !== null && entries.length) {
+      return <PhoneList entries={entries} all={sessions} titles={titles.current} query={sideQuery} onQuery={setSideQuery} onPick={choose} />
+    }
+    if (!gEntry && !stack && sessions !== null && (!isFocused || (!waiting && !holding)) && gEnded && gFrontTab) {
       return (
-        <KeptPart name={'split ' + sk + ' ' + splitEntry.s.id}>
-        <AgentChat
-          key={'split ' + sk + ' ' + splitEntry.s.id}
-          cur={splitEntry}
-          entries={entries}
-          all={sessions ?? []}
-          titles={titles.current}
-          onPick={(e, how) => {
-            if (how === 'tab' || how === 'pin') return choose(e, how)
-            if (e.key === cur.key) setFocusedPane('primary')
-            else openSplit(e)
-          }}
-          onInteract={() => pinTabByKey(sk)}
-          active={active}
-          keysActive={active && focusedPane === 'secondary'}
-          isSecondary
-          primaryKey={cur.key}
-          splitKey={splitEntry.key}
-          onSplitOpen={openSplit}
-          onSplitClose={closeSplit}
-          onSplitSwap={swapSplit}
-          onSplitExpand={expandSplit}
-          splitDir={splitDir}
-          onSplitDirToggle={toggleSplitDir}
-          onNewSubagent={(p) => setNewAgent(p)}
-          toast={toast}
-          composerEnter={prefs.composerEnter}
-          sent={sentBy[sk] ?? []}
-          setSent={(f) => setSentBy((all) => ({ ...all, [sk]: f(all[sk] ?? []) }))}
-          sending={!!sendingBy[sk]}
-          setSending={(v) => setSendingBy((all) => ({ ...all, [sk]: v }))}
-          draft={draftBy[sk]}
-          setDraftShown={(f) => setDraftBy((all) => ({ ...all, [sk]: f(all[sk]) }))}
-          used={usedBy.current.get(sk) ?? usedBy.current.set(sk, new Map()).get(sk)!}
-          query={sideQuery}
-          onQuery={setSideQuery}
-          onStarted={started}
-          onClosed={handleAgentClosed}
-        />
-        </KeptPart>
+        <div className="agents-chat-empty">
+          <p>{t('agentTabs.endedShort')}</p>
+          <button type="button" className="btn btn-primary" onClick={() => closeTabs(new Set([gFrontTab.id]))}>
+            {t('agentTabs.close')}
+          </button>
+        </div>
       )
-    })() : null
-    body = (
+    }
+    if (!gEntry && !stack && sessions !== null && !waiting && !holding && entries.length && hadTabs.current && !gFrontTab) {
+      return (
+        <div className="agents-chat-empty">
+          <p>{t('agentTabs.emptyNote')}</p>
+          {!fallbackSideShown && (
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={() => {
+                if (window.innerWidth >= 900) {
+                  local.set('corral.convoSide', '1')
+                  window.dispatchEvent(new Event('corral:convo-side'))
+                } else {
+                  window.dispatchEvent(new Event(OPEN_PICKER))
+                }
+              }}
+            >
+              {t('convo.openSide')}
+            </button>
+          )}
+        </div>
+      )
+    }
+    if (!gEntry || (stack && screen === 'list')) {
+      const held = isFocused && holding && !(stack && screen === 'list')
+      const emptyKind = sessions !== null ? classifyAgentsEmptyState(sessions) : 'none'
+      const canNew = sessions !== null && canCreateAgentInSessions(sessions)
+      return (
+        <div className="agents-chat-empty">
+          <p>{sessions === null ? (failed ? t('agents.failed') : t('common.loading')) : (isFocused && waiting) || (!isFocused && !gEnded) ? t('common.loading') : held ? t('agents.holding') : t(agentsEmptyMessageKey(emptyKind))}</p>
+          {sessions !== null && held && (
+            <button type="button" className="btn btn-ghost" onClick={() => setGaveUp(true)}>
+              {t('agents.holdStop')}
+            </button>
+          )}
+          {sessions !== null && !waiting && !held && isFocused && (
+            <div className="agents-chat-empty-acts">
+              {canNew && (
+                <button type="button" className="btn btn-primary" onClick={() => setNewAgent(true)}>
+                  {t('newAgent.title')}
+                </button>
+              )}
+              {emptyKind === 'plain_only' && (
+                <button type="button" className="btn btn-primary" disabled={reopening || reopenConnect.busyHost !== null} onClick={() => void reopenPlainHost()}>
+                  {t('agents.reopenMux')}
+                </button>
+              )}
+              {!canNew && pickInstallHerdrTarget() && (
+                <button
+                  type="button"
+                  className={emptyKind === 'plain_only' ? 'btn' : 'btn btn-primary'}
+                  onClick={() => {
+                    const target = pickInstallHerdrTarget()
+                    if (target) setInstallHerdrHost(target)
+                  }}
+                >
+                  {t('agents.installHerdr')}
+                </button>
+              )}
+              <button type="button" className={canNew || emptyKind === 'plain_only' || !!pickInstallHerdrTarget() ? 'btn btn-ghost' : 'btn btn-primary'} onClick={() => navigate('/')}>
+                {t('agents.toHosts')}
+              </button>
+            </div>
+          )}
+        </div>
+      )
+    }
+    const k = gEntry.key
+    const siblingGroup = isSplitVisible ? visibleGroups.find((x) => x.id !== g.id) : undefined
+    const siblingEntry = siblingGroup ? groupEntries.get(siblingGroup.id) : undefined
+    const siblingFrontTab = siblingGroup?.tabs.find((x) => x.id === siblingGroup.front)
+    return (
       <AgentChat
-        key={k + ' ' + cur.s.id}
-        cur={cur}
+        key={k + ' ' + gEntry.s.id}
+        cur={gEntry}
         entries={entries}
         all={sessions ?? []}
         titles={titles.current}
-        onPick={chooseFromList}
+        onPick={(e, how) => {
+          if (ownsSidebar) return chooseFromList(e, how)
+          if (how) return choose(e, how, g.id)
+          choose(e, undefined, g.id)
+        }}
         onOpenTab={stack ? undefined : (e) => choose(e, 'tab')}
         previewTabKey={stack ? null : previewTabKey}
         onPinTab={stack ? undefined : pinTabByKey}
         onInteract={() => pinTabByKey(k)}
         active={active}
-        keysActive={active && (!splitEntry || focusedPane === 'primary')}
-        splitPane={secondaryNode ? { node: secondaryNode, focused: focusedPane, onFocus: setFocusedPane, dir: splitDir, onDirToggle: toggleSplitDir } : undefined}
-        splitKey={splitEntry?.key ?? null}
-        splitDir={splitDir}
-        onSplitDirToggle={toggleSplitDir}
-        onSplitOpen={openSplit}
-        onSplitParentChild={openParentChildSplit}
-        onSplitClose={closeSplit}
+        keysActive={active && isFocused}
+        isSecondary={!ownsSidebar}
+        isInSplit={isSplitVisible}
+        sidebarCurrentKey={focusedEntry?.key ?? null}
+        splitKey={siblingEntry?.key ?? null}
+        splitDir={workspace.direction}
+        onSplitDirToggle={isSplitVisible ? toggleSplitDir : undefined}
+        onSplitOpen={canSplit ? openSplit : undefined}
+        onSplitParentChild={canSplit ? openParentChildSplit : undefined}
+        onSplitClose={isSplitVisible && siblingFrontTab ? () => closeTabs(new Set([siblingFrontTab.id])) : undefined}
+        onSplitSwap={isSplitVisible ? swapSplit : undefined}
+        onSplitExpand={isSplitVisible ? () => expandSplit(gFrontTab?.id) : undefined}
         onNewSubagent={(p) => setNewAgent(p)}
-        onHead={onHead}
+        onHead={isFocused ? onHead : undefined}
         onLiveMark={onLiveMark}
         toast={toast}
         composerEnter={prefs.composerEnter}
@@ -1602,7 +1748,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         onQuery={setSideQuery}
         onStarted={started}
         onClosed={handleAgentClosed}
-        starting={arriving && arriving.key === cur.key ? arriving : undefined}
+        starting={arriving && arriving.key === gEntry.key ? arriving : undefined}
         lead={
           stack ? (
             <button type="button" className="icon-btn agents-chat-back" onClick={toList} aria-label={t('agents.backToList')} title={t('agents.backToList')}>
@@ -1614,82 +1760,57 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     )
   }
 
-  // The tabs' conversations kept drawn (phase 3 of plans/agent-tabs.md): the
-  // one in front with what is beside it, and each looked at since, hidden, so
-  // going back to it is at once, as it was left. Past DRAWN_MAX, the one not
-  // looked at longest — not one waiting for an answer — is let go (back to it,
-  // it is made again from the conversations' cache).
-  // (In the tab of its agent — gone to another tab from the list, the tab in front is set a drawing later: that
-  // one's kept view is not taken for it — else the tab in front, whose record catches up a drawing later.)
-  const drawnFront = !stack && front && cur ? (tabs.find((x) => x.key === cur.key)?.id ?? front) : null
+  // Per-group kept conversation views (<Activity>): each visible group renders its
+  // active tab visible and previously visited tabs hidden so switching tabs or
+  // groups is instant. Total kept views across groups are bounded by DRAWN_MAX.
   const next = new Map(drawn.current)
   const goneBoxes: KeptBox[] = []
-  const kidsGone: [KeptBox, string, KeptBox][] = []
-  const letGo = (id: string) => {
-    const d = next.get(id)
+  const visibleIds = new Set<string>()
+  const activeBodyByGroup = new Map<string, { drawnKey: string | null; node: ReactNode }>()
+  const letGo = (dk: string) => {
+    const d = next.get(dk)
     if (d) goneBoxes.push(d.box)
-    next.delete(id)
+    next.delete(dk)
   }
-  if (drawnFront) {
-    const d = next.get(drawnFront)
-    const same = !!d && d.key === cur!.key + ' ' + cur!.s.id
-    if (d && !same) letGo(drawnFront) // (another agent in it now: that one's, anew)
-    const box = same ? d!.box : keptBox()
-    next.set(drawnFront, { el: body, key: cur!.key + ' ' + cur!.s.id, seen: Date.now(), box })
-    // (The conversation beside it changed while it was behind — from another window —: the one that was there goes
-    // now, its own box let go — review 7.)
-    const beside = splitEntry ? 'split ' + splitEntry.key + ' ' + splitEntry.s.id : null
-    for (const [name, kid] of box.kids) if (name !== beside) kidsGone.push([box, name, kid])
-  }
-  for (const id of [...next.keys()]) {
-    const x = tabs.find((y) => y.id === id)
-    // (Closed, or of another agent now — as another window changed it —: let go.)
-    if (!x || (id !== drawnFront && !next.get(id)!.key.startsWith(x.key + ' '))) letGo(id)
-    // (Behind, the conversation beside it changed or closed there: the one that was, let go now, not once shown — review 10.)
-    else if (id !== drawnFront) {
-      const box = next.get(id)!.box
-      for (const [name, kid] of box.kids) if (!x.split || !name.startsWith('split ' + x.split + ' ')) kidsGone.push([box, name, kid])
+
+  for (const g of visibleGroups) {
+    const gEntry = groupEntries.get(g.id)
+    const gFrontTab = g.tabs.find((x) => x.id === g.front)
+    const node = renderGroupContent(g, gEntry, gFrontTab)
+    const matchedTabId = !stack && gFrontTab && gEntry ? (g.tabs.find((x) => x.key === gEntry.key)?.id ?? gFrontTab.id) : null
+    const drawnKey = matchedTabId && gEntry ? `${g.id}:${matchedTabId}` : null
+    activeBodyByGroup.set(g.id, { drawnKey, node })
+    if (drawnKey && gEntry && matchedTabId) {
+      visibleIds.add(drawnKey)
+      const d = next.get(drawnKey)
+      const entrySig = gEntry.key + ' ' + gEntry.s.id
+      const same = !!d && d.key === entrySig
+      if (d && !same) letGo(drawnKey)
+      const box = same ? d!.box : keptBox()
+      next.set(drawnKey, { groupId: g.id, tabId: matchedTabId, el: node, key: entrySig, seen: Date.now(), box })
     }
   }
+
+  // Prune kept views for tabs closed, moved to another group, or replaced with another agent.
+  for (const [dk, v] of [...next.entries()]) {
+    const grp = workspace.groups.find((g) => g.id === v.groupId)
+    const tab = grp?.tabs.find((t) => t.id === v.tabId)
+    if (!tab || (!visibleIds.has(dk) && !v.key.startsWith(tab.key + ' '))) letGo(dk)
+  }
+
   if (next.size > DRAWN_MAX) {
     const blocked = (k?: string) => !!k && entries.find((e) => e.key === k)?.row?.status === 'blocked'
-    const waitingOn = new Set(tabs.filter((x) => blocked(x.key) || blocked(x.split)).map((x) => x.id)) // (its agent or the one beside it)
-    const old = [...next].filter(([id]) => id !== drawnFront && !waitingOn.has(id)).sort((a, b) => a[1].seen - b[1].seen)
-    for (const [id] of old.slice(0, next.size - DRAWN_MAX)) letGo(id)
+    const waitingTabIds = new Set(tabs.filter((x) => blocked(x.key)).map((x) => x.id))
+    const old = [...next]
+      .filter(([dk, v]) => !visibleIds.has(dk) && !waitingTabIds.has(v.tabId))
+      .sort((a, b) => a[1].seen - b[1].seen)
+    for (const [dk] of old.slice(0, next.size - DRAWN_MAX)) letGo(dk)
   }
-  // (Which are hidden: set by the commit only — a drawing left unfinished sets nothing a commit of a part alone
-  // would go by, review 9. Set there before the views' effects are cleaned up: useWhenGone's are passive.)
-  drawing.current = { next, gone: goneBoxes, kidsGone, front: drawnFront }
+
+  drawing.current = { next, gone: goneBoxes, visibleIds }
 
   // (The workbench's rail and status bar: with the tabs, 760 and up.)
   const wbOn = wb && !!bar && !stack
-  const headerBar = bar ? (
-    <header className="term-bar">
-      {/* (The way back to the hosts is the rail's, on the workbench.) */}
-      {!wbOn && (
-        <button type="button" className="icon-btn" onClick={() => navigate('/')} aria-label={t('term.backToHosts')} title={t('term.backToHosts')}>
-          <ChevronLeft size={20} />
-        </button>
-      )}
-      {bar}
-      {!stack && <AgentTabBar views={tabViews} front={front} onGo={goTab} onPin={(x) => pinTab(x.id)} onClose={(x) => closeTabs(new Set([x.id]))} onCloseMany={(l) => closeTabs(new Set(l.map((x) => x.id)))} onMove={moveTab} onNew={newTab} newKey={standalone ? (isMac ? '⌘T' : 'Ctrl+Shift+T') : undefined} />}
-    </header>
-  ) : stack && screen === 'chat' && cur ? null : stack && screen === 'chat' ? (
-    // (A phone's conversation, none shown in it: back to the list, as from one.)
-    <header className="term-bar">
-      <button type="button" className="icon-btn" onClick={toList} aria-label={t('agents.backToList')} title={t('agents.backToList')}>
-        <ChevronLeft size={20} />
-      </button>
-      <span className="agents-chat-title">{t('nav.agents')}</span>
-    </header>
-  ) : (
-    <header className="term-bar">
-      <button type="button" className="icon-btn" onClick={() => navigate('/')} aria-label={t('common.back')} title={t('common.back')}>
-        <ChevronLeft size={20} />
-      </button>
-      <span className="agents-chat-title">{t('nav.agents')}</span>
-    </header>
-  )
   const banners = (
     <>
       {/* (A list read before, not refreshed since: what it says may be past.) */}
@@ -1732,18 +1853,203 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       )}
     </>
   )
-  const termBody = (
-    <div className="term-body">
-      {[...next].map(([id, v]) => (
-        // (The tab in front shown as just made; the others as they were last, hidden: their effects — reading, timers,
-        // a live terminal — stopped by React, their state and drawing kept, nothing made again as the list changes.)
-        <Activity key={id} mode={id === drawnFront ? 'visible' : 'hidden'}>
-          <KeptView.Provider value={v.box}>{id === drawnFront ? body : v.el}</KeptView.Provider>
-        </Activity>
-      ))}
-      {!drawnFront && body}
+
+  const renderGroupPane = (g: AgentTabGroup<AgentTab>, idx: number) => {
+    const isFocused = g.id === focusedGroup.id
+    const groupTabViews = g.tabs.map((x) => tabViewById.get(x.id) ?? buildTabView(x))
+    const activeInfo = activeBodyByGroup.get(g.id)
+    const groupKept = [...next.entries()].filter(([, v]) => v.groupId === g.id)
+    const isTabBarDropTarget =
+      crossDrag?.target?.kind === 'move' &&
+      crossDrag.target.targetGroupId === g.id &&
+      crossDrag.target.insertIndex !== undefined
+    const dropInsertIndex = isTabBarDropTarget && crossDrag.target?.kind === 'move' ? crossDrag.target.insertIndex : null
+    const bodySplitOverlay =
+      !isSplitVisible && crossDrag?.target?.kind === 'split' && crossDrag.sourceGroupId === g.id
+        ? crossDrag.target.direction
+        : null
+    const bodyMoveOverlay =
+      isSplitVisible &&
+      crossDrag?.target?.kind === 'move' &&
+      crossDrag.target.targetGroupId === g.id &&
+      crossDrag.target.insertIndex === undefined
+    const showDirToggle = isSplitVisible && idx === 1
+    const groupStyle = isSplitVisible && idx === 0 ? { flex: `0 0 ${activeSplitPct}%` } : undefined
+
+    return (
+      <div
+        key={g.id}
+        ref={idx === 0 ? firstGroupEl : undefined}
+        className={'agent-group' + (isSplitVisible && isFocused ? ' is-focused' : '')}
+        style={groupStyle}
+        data-agent-group={g.id}
+        onPointerDownCapture={isSplitVisible && !isFocused ? () => focusGroup(g.id) : undefined}
+        onFocusCapture={isSplitVisible && !isFocused ? () => focusGroup(g.id) : undefined}
+      >
+        {bar && (
+          <header className={'term-bar agent-group-bar' + (isTabBarDropTarget ? ' is-drop-target' : '')}>
+            {!wbOn && idx === 0 && (
+              <button type="button" className="icon-btn" onClick={() => navigate('/')} aria-label={t('term.backToHosts')} title={t('term.backToHosts')}>
+                <ChevronLeft size={20} />
+              </button>
+            )}
+            {idx === 0 && bar}
+            <AgentTabBar
+              groupId={g.id}
+              groupIndex={idx}
+              groupCount={visibleGroups.length}
+              isFocused={isFocused}
+              canSplit={canSplit}
+              splitDirection={workspace.direction}
+              views={groupTabViews}
+              front={g.front}
+              onGo={(tab) => goTab(tab, g.id)}
+              onPin={(tab) => pinTab(tab.id)}
+              onClose={(tab) => closeTabs(new Set([tab.id]))}
+              onCloseMany={(list) => closeTabs(new Set(list.map((x) => x.id)))}
+              onMove={(id, to) => moveTab(g.id, id, to)}
+              onSplitRight={(tab) => splitTab(tab, 'row')}
+              onSplitDown={(tab) => splitTab(tab, 'col')}
+              onMoveToOther={(tab) => moveTabToOther(tab)}
+              onExternalDragMove={(info) => handleExternalDragMove(g.id, info)}
+              onExternalDragEnd={(info) => handleExternalDragEnd(g.id, info)}
+              dropInsertIndex={dropInsertIndex}
+              onNew={() => newTab(g.id)}
+              newKey={standalone && isFocused ? (isMac ? '⌘T' : 'Ctrl+Shift+T') : undefined}
+              endExtra={
+                showDirToggle ? (
+                  <button
+                    type="button"
+                    className="icon-btn agent-group-split-toggle"
+                    onClick={toggleSplitDir}
+                    aria-label={t(splitIsCol ? 'convo.split.toRow' : 'convo.split.toCol')}
+                    title={t(splitIsCol ? 'convo.split.toRow' : 'convo.split.toCol')}
+                  >
+                    {splitIsCol ? <Columns2 size={15} aria-hidden="true" /> : <Rows2 size={15} aria-hidden="true" />}
+                  </button>
+                ) : undefined
+              }
+            />
+          </header>
+        )}
+        {!isSplitVisible && idx === 0 && banners}
+        <div className="term-body agent-group-body" data-agent-group-body={g.id}>
+          {groupKept.map(([dk, v]) => (
+            <Activity key={dk} mode={dk === activeInfo?.drawnKey ? 'visible' : 'hidden'}>
+              <KeptView.Provider value={v.box}>{dk === activeInfo?.drawnKey ? activeInfo.node : v.el}</KeptView.Provider>
+            </Activity>
+          ))}
+          {!activeInfo?.drawnKey && activeInfo?.node}
+          {bodySplitOverlay && (
+            <div className={'agent-drop-overlay ' + (bodySplitOverlay === 'col' ? 'is-bottom' : 'is-right')} aria-hidden="true">
+              <span className="agent-drop-pill">
+                {bodySplitOverlay === 'col' ? <Rows2 size={15} /> : <Columns2 size={15} />}
+                <span>{t(bodySplitOverlay === 'col' ? 'agentTabs.dropSplitDown' : 'agentTabs.dropSplitRight')}</span>
+              </span>
+            </div>
+          )}
+          {bodyMoveOverlay && (
+            <div className="agent-drop-overlay is-pane" aria-hidden="true">
+              <span className="agent-drop-pill">
+                {splitIsCol ? <ArrowUpDown size={15} /> : <ArrowLeftRight size={15} />}
+                <span>{t('agentTabs.dropMoveHere')}</span>
+              </span>
+            </div>
+          )}
+        </div>
+      </div>
+    )
+  }
+
+  const splitGrip = isSplitVisible ? (
+    <div
+      className={'convo-split-grip agent-split-grip' + (splitIsCol ? ' is-col' : '')}
+      role="separator"
+      aria-orientation={splitIsCol ? 'horizontal' : 'vertical'}
+      aria-label={t('convo.split.resize')}
+      title={t('convo.split.resizeHint')}
+      aria-valuenow={Math.round(activeSplitPct)}
+      aria-valuemin={25}
+      aria-valuemax={75}
+      tabIndex={0}
+      onPointerDown={(e) => {
+        if (e.button !== 0 || splitDrag.current) return
+        const span = splitIsCol ? (groupsEl.current?.clientHeight ?? 0) : (groupsEl.current?.clientWidth ?? 0)
+        if (!span) return
+        e.preventDefault()
+        e.currentTarget.setPointerCapture(e.pointerId)
+        splitDrag.current = {
+          id: e.pointerId,
+          pos: splitIsCol ? e.clientY : e.clientX,
+          pct: activeSplitPct,
+          span,
+          to: activeSplitPct,
+          col: splitIsCol,
+          frame: 0,
+        }
+      }}
+      onPointerMove={(e) => {
+        const d = splitDrag.current
+        if (!d || e.pointerId !== d.id) return
+        if (e.pointerType === 'mouse' && e.buttons === 0) return endSplitDrag(true)
+        const curPos = d.col ? e.clientY : e.clientX
+        d.to = clampSplitRatio(d.pct + ((curPos - d.pos) / d.span) * 100)
+        cancelAnimationFrame(d.frame)
+        d.frame = requestAnimationFrame(() => {
+          if (firstGroupEl.current) firstGroupEl.current.style.flex = `0 0 ${d.to}%`
+        })
+      }}
+      onPointerUp={(e) => {
+        if (splitDrag.current?.id === e.pointerId) endSplitDrag(true)
+      }}
+      onPointerCancel={(e) => {
+        if (splitDrag.current?.id === e.pointerId) endSplitDrag(false)
+      }}
+      onLostPointerCapture={(e) => {
+        if (splitDrag.current?.id === e.pointerId) endSplitDrag(true)
+      }}
+      onDoubleClick={() => setSplitRatio(50, splitIsCol ? 'col' : 'row')}
+      onKeyDown={(e) => {
+        const step = e.shiftKey ? 10 : 4
+        const dir = splitIsCol ? 'col' : 'row'
+        if ((splitIsCol && e.key === 'ArrowUp') || (!splitIsCol && e.key === 'ArrowLeft')) setSplitRatio(activeSplitPct - step, dir)
+        else if ((splitIsCol && e.key === 'ArrowDown') || (!splitIsCol && e.key === 'ArrowRight')) setSplitRatio(activeSplitPct + step, dir)
+        else if (e.key === 'Home') setSplitRatio(25, dir)
+        else if (e.key === 'End') setSplitRatio(75, dir)
+        else return
+        e.preventDefault()
+      }}
+    >
+      <span className="convo-split-handle" aria-hidden="true" />
+    </div>
+  ) : null
+
+  const groupsContent = (
+    <div className={'agent-groups' + (isSplitVisible ? ' is-split' : '') + (isSplitVisible && splitIsCol ? ' is-split-col' : '')} ref={groupsEl}>
+      {renderGroupPane(visibleGroups[0], 0)}
+      {splitGrip}
+      {isSplitVisible && visibleGroups[1] && renderGroupPane(visibleGroups[1], 1)}
     </div>
   )
+
+  const phoneHeaderBar =
+    stack && screen === 'chat' && cur ? null : stack && screen === 'chat' ? (
+      <header className="term-bar">
+        <button type="button" className="icon-btn" onClick={toList} aria-label={t('agents.backToList')} title={t('agents.backToList')}>
+          <ChevronLeft size={20} />
+        </button>
+        <span className="agents-chat-title">{t('nav.agents')}</span>
+      </header>
+    ) : (
+      <header className="term-bar">
+        <button type="button" className="icon-btn" onClick={() => navigate('/')} aria-label={t('common.back')} title={t('common.back')}>
+          <ChevronLeft size={20} />
+        </button>
+        <span className="agents-chat-title">{t('nav.agents')}</span>
+      </header>
+    )
+  const phoneBody = activeBodyByGroup.get(focusedGroup.id)?.node
+
   return (
     <CorraldSideBannerContext.Provider value={corraldHintBanner}>
     <div className={'term-root agents-chat ' + (scheme.dark ? 'dark' : 'light') + (active ? '' : ' inactive') + (stack ? ' is-stack is-' + screen : '') + (wbOn ? ' wb-on' : '')} inert={!active} aria-hidden={active ? undefined : true} style={chromeVars(scheme) as React.CSSProperties} ref={rootRef}>
@@ -1800,29 +2106,42 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           onClose={() => setFallbackClosing(null)}
         />
       )}
-      {/* (On the workbench: the sidebar runs full-height on the left beside the rail, and the tab bar sits over the conversation area on the right.) */}
+      {/* (On the workbench: the sidebar runs full-height on the left beside the rail, and the editor group(s) sit on the right.) */}
       {wbOn ? (
         <div className="wb-agent-layout">
           <div className="wb-side-slot">
-            {!cur && sessions !== null && (
+            {!sidebarOwnerGroupId && sessions !== null && (
               <AgentSidePane rows={fallbackRows} query={sideQuery} onQuery={setSideQuery} active={active} onShownChange={setFallbackSideShown} empty={<p className="agents-list-none">{t('agents.sideEmpty')}</p>} />
             )}
           </div>
           <div className="wb-agent-main">
-            {headerBar}
-            {banners}
-            {termBody}
+            {isSplitVisible && banners}
+            {groupsContent}
           </div>
         </div>
+      ) : stack ? (
+        <>
+          {phoneHeaderBar}
+          {banners}
+          <div className="term-body">{phoneBody}</div>
+        </>
       ) : (
         <>
-          {!cur && !stack && sessions !== null && (
+          {!sidebarOwnerGroupId && sessions !== null && (
             <AgentSidePane rows={fallbackRows} query={sideQuery} onQuery={setSideQuery} active={active} onShownChange={setFallbackSideShown} empty={<p className="agents-list-none">{t('agents.sideEmpty')}</p>} />
           )}
-          {headerBar}
-          {banners}
-          {termBody}
+          {groupsContent}
         </>
+      )}
+      {crossDrag && crossDrag.outsideBar && (
+        <div
+          className="agent-tab-drag-ghost"
+          style={{ transform: `translate3d(${Math.round(crossDrag.x + 12)}px, ${Math.round(crossDrag.y + 12)}px, 0)` }}
+          aria-hidden="true"
+        >
+          <AgentIcon program={crossDrag.program} size={14} bare />
+          <span>{crossDrag.title}</span>
+        </div>
       )}
       {wbOn && <Rail active="agents" shown={active} />}
       {wbOn && (
@@ -1834,7 +2153,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
             </StatusItem>
           )}
           {cur && <CorraldStatusBarItem hostId={cur.s.host_id} hostName={cur.s.host_name} />}
-          {/* (The conversation in front fills this: its branch, the quota.) */}
+          {/* (The focused conversation fills this: its branch, the quota.) */}
           <span className="wb-status-slot" />
         </StatusBar>
       )}
@@ -1986,7 +2305,7 @@ const tmuxBgOf = (e: Entry) => (e.row || e.pane ? {} : readTmuxBg(tmuxCmds, e.ke
 
 // The conversation of one agent, and what is sent to it. Keyed by the
 // agent: nothing of another's (its draft, what was sent, a stop) carries over.
-function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey, onPinTab, onInteract, active, keysActive, isSecondary, primaryKey, splitPane, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, toast, composerEnter, sent, setSent, sending, setSending, draft: shownDraft, setDraftShown, used, lead, onClosed, onStarted, starting, query, onQuery }: {
+function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey, onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, sidebarCurrentKey, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, toast, composerEnter, sent, setSent, sending, setSending, draft: shownDraft, setDraftShown, used, lead, onClosed, onStarted, starting, query, onQuery }: {
   onHead?: (h: AgentsHead | null) => void
   onLiveMark?: (m: { key: string; status: string; mark: AgentStatusMark } | null) => void
   cur: Entry
@@ -2014,11 +2333,11 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
   active: boolean
   keysActive?: boolean
   isSecondary?: boolean
-  primaryKey?: string
-  splitPane?: ConvoSplitPane
+  isInSplit?: boolean
+  sidebarCurrentKey?: string | null
   splitKey?: string | null
-  splitDir?: 'auto' | 'row' | 'col'
-  onSplitDirToggle?: (currentEffective?: 'row' | 'col') => void
+  splitDir?: 'row' | 'col'
+  onSplitDirToggle?: () => void
   onSplitOpen?: (e: Entry) => void
   onSplitParentChild?: (parent: Entry, child: Entry) => void
   onSplitClose?: () => void
@@ -2423,8 +2742,11 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     const hosts = hostCount(entries)
     const wsByKey = new Map<string, string>()
     for (const e of entries) if (e.row) wsByKey.set(e.key, e.row.wsId)
+    const activeSidebarKey = sidebarCurrentKey ?? cur.key
     const out = entries.map((e): ConvoListRow => {
       const current = e.key === cur.key && e.s.id === cur.s.id
+      const sideCurrent = e.key === activeSidebarKey
+      const sideInSplit = !isSecondary && !!isInSplit && !sideCurrent && (e.key === cur.key || (!!splitKey && e.key === splitKey))
       if (current && convoTitle) {
         titles.delete(e.key) // (the latest last: the map keeps its order of use)
         titles.set(e.key, { title: convoTitle, pane: paneTitle(e.row?.a.title ?? ''), session: convo.bind?.session ?? '' })
@@ -2452,7 +2774,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
         const parentKey = r.lost || !r.a.parent_pane ? undefined : agentKey(e.s, r.a.parent_pane)
         const sameWsParent = !!parentKey && wsByKey.get(parentKey) === r.wsId
         const waitKind = r.lost || bg || st !== 'blocked' ? undefined : r.a.wait_kind || waitKindOfKept(e.s.id, e.pane, r.a.since)
-        return { key: e.key, ...labelOf(e, said, hosts, !!named, sameWsParent), now: r.lost || bg || st !== 'blocked' ? undefined : glanceOf(e.s.id, e.pane, st, r.a.since) || undefined /* (said only of one waiting on the person) */, program: r.a.agent, status: st, liveStatus: st, lost: r.lost, lastStatus: r.lost && r.last && r.last !== 'unknown' ? r.last : undefined, lostAt: r.lost ? r.lostAt : undefined, bg, failed: failedOf(r, st), interrupted, model: r.lost ? undefined : r.a.model, glance: r.lost || bg ? undefined : () => glanceOf(e.s.id, e.pane, st, r.a.since), cmds, tasks, since, createdAt: r.a.created_at, current, inSplit: !isSecondary && !!splitKey && e.key === splitKey, pinned: pinAt(e.key), projectKey: normalizeProjectPath(r.a.cwd), sessionGroup: sessionGroupOf(e, all), parentKey, lineageSource: r.lost ? undefined : r.a.lineage_source, waitKind, onPick: (how) => onPick(e, how), menu: () => rowMenu.current(e) }
+        return { key: e.key, ...labelOf(e, said, hosts, !!named, sameWsParent), now: r.lost || bg || st !== 'blocked' ? undefined : glanceOf(e.s.id, e.pane, st, r.a.since) || undefined /* (said only of one waiting on the person) */, program: r.a.agent, status: st, liveStatus: st, lost: r.lost, lastStatus: r.lost && r.last && r.last !== 'unknown' ? r.last : undefined, lostAt: r.lost ? r.lostAt : undefined, bg, failed: failedOf(r, st), interrupted, model: r.lost ? undefined : r.a.model, glance: r.lost || bg ? undefined : () => glanceOf(e.s.id, e.pane, st, r.a.since), cmds, tasks, since, createdAt: r.a.created_at, current: sideCurrent, inSplit: sideInSplit, pinned: pinAt(e.key), projectKey: normalizeProjectPath(r.a.cwd), sessionGroup: sessionGroupOf(e, all), parentKey, lineageSource: r.lost ? undefined : r.a.lineage_source, waitKind, onPick: (how) => onPick(e, how), menu: () => rowMenu.current(e) }
       }
       const title = (current && agent?.title) || keptTitle(titles, e) || `${e.s.host_name} · ${sessionWhich(e.s, all)}`
       const tmuxStatus = current && agent ? agent.status : 'unknown'
@@ -2462,11 +2784,11 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
         ? mergeRowTasks(rowTasks(tmuxBg.agents, tmuxBg.cmds), liveConvoRunning, { blocked: tmuxStatus === 'blocked', endedCmds: endedForRow })
         : mergeRowTasks(rowTasks(tmuxBg.agents, tmuxBg.cmds), undefined, { blocked: tmuxStatus === 'blocked', endedCmds: endedForRow })
       const tmuxCmds = liveRowCmds(tmuxTasks, { rawCmds: tmuxBg.cmds, endedCmds: endedForRow, turnOver: tmuxStatus !== 'working' && tmuxStatus !== 'blocked', blocked: tmuxStatus === 'blocked' })
-      return { key: e.key, title, where: whereOf(e, hosts), program: current ? agent?.program : undefined, status: tmuxStatus, liveStatus: tmuxStatus, interrupted: current ? agent?.interrupted : undefined, cmds: tmuxCmds, tasks: tmuxTasks, since: current && tmuxStatus === 'working' ? convoWorkingSince : undefined, current, inSplit: !isSecondary && !!splitKey && e.key === splitKey, pinned: pinAt(e.key), sessionGroup: sessionGroupOf(e, all), onPick: (how) => onPick(e, how), menu: () => rowMenu.current(e) }
+      return { key: e.key, title, where: whereOf(e, hosts), program: current ? agent?.program : undefined, status: tmuxStatus, liveStatus: tmuxStatus, interrupted: current ? agent?.interrupted : undefined, cmds: tmuxCmds, tasks: tmuxTasks, since: current && tmuxStatus === 'working' ? convoWorkingSince : undefined, current: sideCurrent, inSplit: sideInSplit, pinned: pinAt(e.key), sessionGroup: sessionGroupOf(e, all), onPick: (how) => onPick(e, how), menu: () => rowMenu.current(e) }
     })
-    return placedAs ? out.map((r) => (r.current ? { ...r, placeAs: placedAs } : r)) : out
+    return placedAs ? out.map((r) => (r.key === cur.key ? { ...r, placeAs: placedAs } : r)) : out
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [entries, cur, agent, reconciled, liveConvoRunning, liveConvoEndedCmds, convoWorkingSince, convoTitle, all, titles, onPick, placedAs, pins, splitKey, isSecondary])
+  }, [entries, cur, agent, reconciled, liveConvoRunning, liveConvoEndedCmds, convoWorkingSince, convoTitle, all, titles, onPick, placedAs, pins, splitKey, isSecondary, isInSplit, sidebarCurrentKey])
   const peerTitles = useMemo(
     () =>
       buildPeerTitles(
@@ -4740,11 +5062,8 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
       (e) => toast(errorText(e), true),
     )
   }
-  const splitEffectiveDir = (): 'row' | 'col' => {
-    if (splitDir === 'row' || splitDir === 'col') return splitDir
-    return window.innerWidth < 820 || window.innerHeight > window.innerWidth * 1.05 ? 'col' : 'row'
-  }
-  const curLineageRow = rows.find((r) => r.current)
+  const splitEffectiveDir = (): 'row' | 'col' => (splitDir === 'col' ? 'col' : 'row')
+  const curLineageRow = rows.find((r) => r.key === cur.key)
   const parentLineageRow = curLineageRow?.parentKey ? rows.find((r) => r.key === curLineageRow.parentKey) : undefined
   const parentLineageEntry = parentLineageRow ? entries.find((e) => e.key === parentLineageRow.key) : undefined
   const childLineageRows = curLineageRow ? rows.filter((r) => r.parentKey === curLineageRow.key) : []
@@ -4752,8 +5071,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     .filter((c) => (c.liveStatus ?? c.status) === 'working')
     .map((c) => entries.find((e) => e.key === c.key))
     .filter((e): e is Entry => !!e && e.s.persistence === 'herdr' && !!e.row && !e.row.lost)
-  const otherSplitKey = isSecondary ? primaryKey : splitKey
-  const otherSplitEntry = otherSplitKey ? entries.find((e) => e.key === otherSplitKey) : undefined
+  const otherSplitEntry = splitKey ? entries.find((e) => e.key === splitKey) : undefined
   const canCliZoom = cur.s.persistence === 'herdr' && !!cur.row && !cur.row.lost
   const canCliSwap =
     canCliZoom &&
@@ -4765,13 +5083,13 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     otherSplitEntry.row.a.tab === cur.row!.a.tab &&
     otherSplitEntry.row.a.pane_id !== cur.row!.a.pane_id
   const more = (): (MenuItem | null)[] => [
-    ...(isSecondary
+    ...(isInSplit
       ? [
           onSplitDirToggle
             ? {
                 label: t(splitEffectiveDir() === 'col' ? 'convo.split.toRow' : 'convo.split.toCol'),
                 icon: splitEffectiveDir() === 'col' ? <Columns2 size={16} /> : <Rows2 size={16} />,
-                onSelect: () => onSplitDirToggle(splitEffectiveDir()),
+                onSelect: onSplitDirToggle,
               }
             : null,
           onSplitSwap
@@ -4781,10 +5099,10 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
                 onSelect: onSplitSwap,
               }
             : null,
-          onSplitExpand ? { label: t('convo.split.expand'), icon: <Maximize2 size={16} />, onSelect: onSplitExpand } : null,
+          onSplitExpand ? { label: t('agentTabs.mergeGroups'), icon: <Maximize2 size={16} />, onSelect: onSplitExpand } : null,
         ]
       : []),
-    { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, group: t('menu.group.agent'), separator: isSecondary && (!!onSplitSwap || !!onSplitExpand), onSelect: openTerminal },
+    { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, group: t('menu.group.agent'), separator: !!isInSplit && (!!onSplitSwap || !!onSplitExpand), onSelect: openTerminal },
     // (Toggle zoom in the CLI: in the session card's, not here as well — doc item 38.)
     canCliSwap
       ? {
@@ -4900,43 +5218,23 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
               onPick: c.onPick,
             }
           }),
-          splitKey: isSecondary ? primaryKey : (splitKey ?? undefined),
-          canSplit: !isSecondary && !!onSplitOpen,
+          splitKey: splitKey ?? undefined,
+          canSplit: !!onSplitOpen,
           onSplitChild:
-            !isSecondary && onSplitOpen
+            onSplitOpen
               ? (key) => {
                   const target = entries.find((e) => e.key === key)
                   if (target) onSplitOpen(target)
                 }
               : undefined,
           onSplitWithParent:
-            !isSecondary && parentLineageEntry && onSplitParentChild
+            parentLineageEntry && onSplitParentChild
               ? () => onSplitParentChild(parentLineageEntry, cur)
               : undefined,
-          onCloseSplit: !isSecondary ? onSplitClose : undefined,
+          onCloseSplit: onSplitClose,
           onNewSubagent: curSubagentParent && onNewSubagent ? () => onNewSubagent(curSubagentParent) : undefined,
         }
       : undefined
-  const effDir = splitEffectiveDir()
-  const barExtra =
-    isSecondary && onSplitClose ? (
-      <>
-        {onSplitDirToggle && (
-          <button
-            type="button"
-            className="icon-btn convo-bar-split-act"
-            onClick={() => onSplitDirToggle(effDir)}
-            aria-label={t(effDir === 'col' ? 'convo.split.toRow' : 'convo.split.toCol')}
-            title={t(effDir === 'col' ? 'convo.split.toRow' : 'convo.split.toCol')}
-          >
-            {effDir === 'col' ? <Columns2 size={15} aria-hidden="true" /> : <Rows2 size={15} aria-hidden="true" />}
-          </button>
-        )}
-        <button type="button" className="icon-btn convo-bar-split-act" onClick={onSplitClose} aria-label={t('convo.split.close')} title={t('convo.split.close')}>
-          <X size={16} aria-hidden="true" />
-        </button>
-      </>
-    ) : undefined
   const showLocalInterrupt = useMemo(
     () =>
       shouldShowLocalInterruptNote({
@@ -5021,8 +5319,6 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
       onOpenPeer={openPeer}
       active={active}
       keysActive={kActive}
-      splitPane={isSecondary ? undefined : splitPane}
-      barExtra={barExtra}
       lineageBar={lineageBar}
       onDismiss={(id) => setSent((ps) => ps.filter((p) => p.id !== id))}
       onResend={(id) => {

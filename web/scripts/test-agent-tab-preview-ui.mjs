@@ -517,7 +517,7 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     ts.forEachChild(node, visit)
   }
   visit(agentsChatFile)
-  assert.equal(jsxAttrs.length, 2, 'expected primary and secondary AgentChat elements')
+  assert.ok(jsxAttrs.length >= 1, 'expected unified AgentChat element in AgentsChat.tsx')
 
   // Execute the ACTUAL onInteract expressions from AgentsChat.tsx with stack = true!
   let tabs = [{ id: 't1', key: 'A', s: 's1', preview: true }]
@@ -535,7 +535,7 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
 
   // Full phone-resize reproduction: desktop opens preview A -> narrow to phone (stack=true) ->
   // interact in A -> open B via sync effect -> widen back to desktop -> A must still be kept!
-  const primaryExpr = jsxAttrs[1]
+  const primaryExpr = jsxAttrs[jsxAttrs.length - 1]
   const primaryOnInteract = new Function(
     'stack',
     'k',
@@ -575,12 +575,13 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
   }
   visitInline(agentsChatFile)
   assert.equal(inlineReplyChecked, true)
-  assert.ok(agentsChatSrc.includes('expandSplitAgentTab'))
+  assert.ok(agentsChatSrc.includes('mergeGroupsInWorkspace'))
 }
 
 // ============================================================================
-// 4. P2: Expanding the secondary split pane in AgentsChat.tsx must clear the
-//    old split and open B as an independent pinned tab (not restore A|B split).
+// 4. P2: Expanding/merging a split editor group in AgentsChat.tsx collapses
+//    back to a single group, keeps both tabs, pins the focused tab B, and
+//    updates URL/pick cleanly without restoring the split.
 // ============================================================================
 {
   const agentsFn = agentsChatFile.statements.find((s) => ts.isFunctionDeclaration(s) && s.name?.text === 'AgentsChat')
@@ -592,45 +593,45 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
       if (ts.isIdentifier(d.name) && d.initializer) decls.set(d.name.text, d.initializer.getText(agentsChatFile))
     }
   }
-  for (const name of ['pinTab', 'pinTabByKey', 'choose', 'goTab', 'expandSplit']) {
+  for (const name of ['syncPickToTab', 'pinTab', 'pinTabByKey', 'choose', 'goTab', 'expandSplit']) {
     assert.ok(decls.has(name), `expected ${name} in AgentsChat`)
   }
 
-  const bundle = ['pinTab', 'pinTabByKey', 'choose', 'goTab', 'expandSplit']
+  const bundle = ['syncPickToTab', 'pinTab', 'pinTabByKey', 'choose', 'goTab', 'expandSplit']
     .map((n) => `const ${n} = ${decls.get(n)}`)
     .join('\n')
   const js = ts.transpileModule(bundle, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
   }).outputText
 
-  const entryA = { key: 'A', s: { id: 's1' }, pane: 'p1' }
-  const entryB = { key: 'B', s: { id: 's1' }, pane: 'p2' }
-  const tabsRef = { current: [{ id: 't1', key: 'A', s: 's1', pane: 'p1', split: 'B', focus: 'secondary' }] }
-  const frontRef = { current: 't1' }
-  const splitSeen = { current: { cur: 'A', split: 'B' } }
-  const pickKey = { current: { s: 's1', pane: 'p1', key: 'A' } }
+  const workspaceRef = {
+    current: {
+      groups: [
+        { id: 'g1', tabs: [{ id: 't1', key: 'A', s: 's1', pane: 'p1' }], front: 't1' },
+        { id: 'g2', tabs: [{ id: 't2', key: 'B', s: 's1', pane: 'p2', preview: true }], front: 't2' },
+      ],
+      focusedGroupId: 'g2',
+      direction: 'row',
+      ratioRow: 50,
+      ratioCol: 50,
+    },
+  }
+  const pickKey = { current: { s: 's1', pane: 'p2', key: 'B' } }
   const activeRef = { current: true }
   const named = { current: false }
-  let splitKey = 'B'
-  let focusedPane = 'secondary'
-  let pick = { s: 's1', pane: 'p1', key: 'A' }
+  let pick = { s: 's1', pane: 'p2', key: 'B' }
   let navTo = ''
   let idSeq = 0
 
   const env = {
     ...policy,
-    tabsRef,
-    frontRef,
-    splitSeen,
+    workspaceRef,
     pickKey,
     activeRef,
     named,
-    entries: [entryA, entryB],
-    splitEntry: entryB,
     stack: false,
     screen: 'chat',
     pick,
-    focusedPane,
     LAST: 'corral.last',
     local: { set() {} },
     history: { state: null },
@@ -638,17 +639,8 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     newTabId: () => `t-new-${++idSeq}`,
     tabPick: (x) => ({ s: x.s, pane: x.pane, key: x.key }),
     chatAddress: (x) => `/agents?s=${'s' in x && typeof x.s === 'object' ? x.s.id : x.s}&pane=${x.pane ?? ''}`,
-    putTabs: (l) => {
-      tabsRef.current = l
-    },
-    putFront: (id) => {
-      frontRef.current = id
-    },
-    setSplitKey: (v) => {
-      splitKey = v
-    },
-    setFocusedPane: (v) => {
-      focusedPane = v
+    putWorkspace: (w) => {
+      workspaceRef.current = w
     },
     setPick: (v) => {
       pick = v
@@ -662,17 +654,14 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
   }
   const { expandSplit } = new Function('env', `with (env) {\n${js}\nreturn { expandSplit }\n}`)(env)
 
-  expandSplit()
+  expandSplit('t2')
 
-  assert.equal(splitKey, null, 'expandSplit must clear splitKey instead of restoring the old split')
-  assert.equal(focusedPane, 'primary', 'expandSplit must focus primary pane')
-  assert.equal(tabsRef.current.length, 2, 'expandSplit must leave A open and give B its own tab')
-  assert.equal(tabsRef.current[0].key, 'A')
-  assert.equal(tabsRef.current[0].split, undefined, 'A tab must have split cleared')
-  assert.equal(tabsRef.current[1].key, 'B')
-  assert.equal(tabsRef.current[1].split, undefined, 'expanded B tab must not have split')
-  assert.equal(tabsRef.current[1].preview, undefined, 'expanded B tab must be pinned (not preview)')
-  assert.equal(frontRef.current, tabsRef.current[1].id, 'front tab must switch to independent B tab')
+  assert.equal(workspaceRef.current.groups.length, 1, 'expandSplit must collapse back to a single group')
+  assert.equal(workspaceRef.current.groups[0].tabs.length, 2, 'expandSplit must keep both A and B tabs')
+  assert.equal(workspaceRef.current.groups[0].tabs[0].key, 'A')
+  assert.equal(workspaceRef.current.groups[0].tabs[1].key, 'B')
+  assert.equal(workspaceRef.current.groups[0].tabs[1].preview, undefined, 'expanded B tab must be pinned (not preview)')
+  assert.equal(workspaceRef.current.groups[0].front, 't2', 'front tab must switch to B')
   assert.equal(pick.key, 'B', 'pick must switch to B')
   assert.equal(navTo, '/agents?s=s1&pane=p2')
 }

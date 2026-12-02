@@ -1,66 +1,106 @@
-import { useEffect, useRef, useState } from 'react'
-import { ChevronDown, ExternalLink, Link2, Pin, Plus, X } from 'lucide-react'
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react'
+import { ArrowLeftRight, ArrowUpDown, ChevronDown, Columns2, ExternalLink, Link2, Pin, Plus, Rows2, X } from 'lucide-react'
 import { t, type I18nKey } from '../i18n'
 import { local, session } from '../storage'
 import { AgentIcon } from '../terminal/agentIcons'
 import type { AgentStatusMark } from '../terminal/sideState'
-import { normalizeAgentTabs } from '../terminal/agentTabPolicy'
+import {
+  deserializeWorkspace,
+  flattenWorkspaceTabs,
+  serializeWorkspace,
+  type AgentWorkspaceState,
+  type SplitDirection,
+} from '../terminal/agentTabPolicy'
 import { showFront, useTabDrag, useTabSlide } from '../terminal/tabDrag'
 import { copyText, isCoarse, MenuLayer, useToast, type MenuItem } from '../components/ui'
 import { openInNewTab } from '../components/AppLink'
 
-// The agents' page's tabs (11-24, plans/agent-tabs.md): each a conversation
-// the person has open, so several are at hand; the side list is every agent,
-// the tabs the ones being looked at. A tab is a record only: the one in
-// front is shown (with its split), going to another shows it in its place.
-// Closing a tab only stops showing it: its agent goes on.
+// The agents' page's tabs (11-24, plans/agent-tabs.md) evolved into a VS Code-style
+// editor group workspace (Phase 1: up to 2 groups, horizontal or vertical split).
+// Each group maintains its own tab bar and active tab; closing a tab only stops
+// showing it while its agent keeps running.
 
 export type AgentTab = {
   id: string // (the tab's own: kept as the agent in it changes)
   key: string // (its agent's entry key: outlasts a session, as after a gateway restart)
   s: string // (the session it was last found in)
   pane?: string
-  split?: string // (the entry key of the agent beside it, if split)
+  // Legacy v1 fields — stripped upon migration into editor groups.
+  split?: string
   focus?: 'primary' | 'secondary'
   title?: string // (as last shown: what the tab says once its agent is gone)
   program?: string
-  preview?: boolean // (true for the single preview/unpinned tab; omitted for normal tabs)
+  preview?: boolean // (true for the single preview/unpinned tab in its group; omitted for normal tabs)
 }
 
-// Kept in the browser, of one account: the list shared by its windows, the
-// one in front each window's own.
+// Kept in the browser, of one account: the workspace shared by its windows, the
+// focused tab id also mirrored to sessionStorage for per-window restoration and
+// command palette inspection.
 const TABS_KEY = 'corral.agentTabs'
 const FRONT_KEY = 'corral.agentFront'
-type Kept = { user: number; tabs: AgentTab[] }
+const LEGACY_SPLIT_DIR_KEY = 'corral.convoSplitDir'
+const LEGACY_SPLIT_PCT_KEY = 'corral.convoSplitPct'
+const LEGACY_SPLIT_PCT_V_KEY = 'corral.convoSplitPctV'
 
-// The tabs kept for this account; null when none were ever kept (then the
-// page opens as it did before tabs: the agent last shown, else the first).
-export function readTabs(user: number): AgentTab[] | null {
-  try {
-    const k = JSON.parse(local.get(TABS_KEY) ?? 'null') as Kept | null
-    if (!k || k.user !== user || !Array.isArray(k.tabs)) return null
-    const valid = k.tabs.filter((x) => x && typeof x.id === 'string' && typeof x.key === 'string' && typeof x.s === 'string')
-    return normalizeAgentTabs(valid)
-  } catch {
-    return null
-  }
-}
-export const writeTabs = (user: number, tabs: AgentTab[]) => local.set(TABS_KEY, JSON.stringify({ user, tabs } satisfies Kept))
+export const newTabId = () => Math.random().toString(36).slice(2, 10)
+export const newGroupId = () => 'g-' + Math.random().toString(36).slice(2, 8)
 export const readFront = (): string | null => session.get(FRONT_KEY)
 export const writeFront = (id: string | null) => (id ? session.set(FRONT_KEY, id) : session.remove(FRONT_KEY))
 export const isTabsKey = (k: string | null) => k === TABS_KEY
-export const newTabId = () => Math.random().toString(36).slice(2, 10)
 
-// ⌘T: the quick switcher opened for a new tab — what is picked in it next
-// opens in one. (Dropped when the switcher closes without a pick.)
+// Read the persisted editor-group workspace for `user`, automatically migrating
+// legacy v1 flat tabs (including per-tab `split`/`focus`, direction, and ratios).
+// Returns null when nothing was ever persisted for this account.
+export function readWorkspace(user: number): { state: AgentWorkspaceState<AgentTab>; migrated: boolean } | null {
+  const raw = local.get(TABS_KEY)
+  if (!raw) return null
+  return deserializeWorkspace<AgentTab>(
+    raw,
+    user,
+    {
+      frontId: readFront(),
+      splitDir: local.get(LEGACY_SPLIT_DIR_KEY),
+      splitPctRow: local.get(LEGACY_SPLIT_PCT_KEY),
+      splitPctCol: local.get(LEGACY_SPLIT_PCT_V_KEY),
+    },
+    newTabId,
+  )
+}
+
+export function writeWorkspace(user: number, state: AgentWorkspaceState<AgentTab>) {
+  local.set(TABS_KEY, JSON.stringify(serializeWorkspace(user, state)))
+}
+
+// Flat tab list across all groups (kept for consumers like palette.tsx).
+export function readTabs(user: number): AgentTab[] | null {
+  const res = readWorkspace(user)
+  return res ? flattenWorkspaceTabs(res.state) : null
+}
+
+// ⌘T or group "+" button: the quick switcher opened for a new tab — what is
+// picked in it next opens in one (in the requested group, if any).
 let pickInTab = false
-export const askPickInTab = () => void (pickInTab = true)
+let pickInTabGroup: string | undefined
+export const askPickInTab = (groupId?: string) => {
+  pickInTab = true
+  pickInTabGroup = groupId
+}
 export const takePickInTab = () => {
   const v = pickInTab
   pickInTab = false
+  pickInTabGroup = undefined
   return v
 }
-export const dropPickInTab = () => void (pickInTab = false)
+export const takePickInTabRequest = (): { inTab: boolean; groupId?: string } => {
+  const res = { inTab: pickInTab, groupId: pickInTabGroup }
+  pickInTab = false
+  pickInTabGroup = undefined
+  return res
+}
+export const dropPickInTab = () => {
+  pickInTab = false
+  pickInTabGroup = undefined
+}
 export const OPEN_PICKER = 'corral-open-picker'
 
 // How a pick from a list opens: in the preview tab (none said), a new pinned tab, pinned in place, or beside it.
@@ -90,6 +130,12 @@ const statusWord = (mark: AgentStatusMark, st: string) =>
 export type TabView = { tab: AgentTab; title: string; program?: string; status: string; mark: AgentStatusMark; ended: boolean; address: string }
 
 export function AgentTabBar(p: {
+  groupId: string
+  groupIndex?: number
+  groupCount?: number
+  isFocused?: boolean
+  canSplit?: boolean
+  splitDirection?: SplitDirection
   views: TabView[]
   front: string | null
   onGo: (tab: AgentTab) => void
@@ -97,13 +143,34 @@ export function AgentTabBar(p: {
   onClose: (tab: AgentTab) => void
   onCloseMany: (list: AgentTab[]) => void
   onMove: (id: string, to: number) => void
+  onSplitRight?: (tab: AgentTab) => void
+  onSplitDown?: (tab: AgentTab) => void
+  onMoveToOther?: (tab: AgentTab) => void
+  onExternalDragMove?: (info: { id: string; clientX: number; clientY: number; outsideBar: boolean }) => boolean
+  onExternalDragEnd?: (info: { id: string; commit: boolean }) => boolean
+  dropInsertIndex?: number | null
   onNew: () => void
   newKey?: string
+  endExtra?: ReactNode
 }) {
   const toast = useToast()
   const ref = useRef<HTMLElement>(null)
   const ids = p.views.map((v) => v.tab.id)
-  const { drag, onPointerDown, offset, dragged, moved, dropped } = useTabDrag(ref, ids, p.front ?? '', p.onMove)
+  const groupCount = p.groupCount ?? 1
+  const canSplit = !!p.canSplit
+  const { drag, onPointerDown, offset, dragged, moved, dropped } = useTabDrag(
+    ref,
+    ids,
+    p.front ?? '',
+    p.onMove,
+    canSplit
+      ? {
+          allowSingle: groupCount > 1,
+          onExternalMove: p.onExternalDragMove,
+          onExternalEnd: p.onExternalDragEnd,
+        }
+      : undefined,
+  )
   const order = ids.join()
   useTabSlide(ref, order, dropped, !!drag)
   useEffect(() => {
@@ -134,7 +201,7 @@ export function AgentTabBar(p: {
       ro.disconnect()
     }
   }, [order])
-  const [menu, setMenu] = useState<{ id: string; anchor: DOMRect } | null>(null)
+  const [menu, setMenu] = useState<{ id: string; anchor: DOMRect; at: 'below' | 'point' } | null>(null)
   const [all, setAll] = useState<DOMRect | null>(null)
   const allBtn = useRef<HTMLButtonElement>(null)
   const menuItems = (v: TabView): MenuItem[] => {
@@ -142,9 +209,39 @@ export function AgentTabBar(p: {
     const others = p.views.filter((x) => x.tab.id !== v.tab.id).map((x) => x.tab)
     const right = p.views.slice(at + 1).map((x) => x.tab)
     const url = location.origin + v.address
+    const canSplitTab = p.views.length >= 2
+    const splitItems: MenuItem[] = !canSplit
+      ? []
+      : groupCount === 1
+        ? [
+            {
+              label: t('agentTabs.splitRight'),
+              icon: <Columns2 size={16} />,
+              disabled: !canSplitTab,
+              title: canSplitTab ? undefined : t('agentTabs.splitNeedTwo'),
+              separator: !!v.tab.preview,
+              onSelect: () => p.onSplitRight?.(v.tab),
+            },
+            {
+              label: t('agentTabs.splitDown'),
+              icon: <Rows2 size={16} />,
+              disabled: !canSplitTab,
+              title: canSplitTab ? undefined : t('agentTabs.splitNeedTwo'),
+              onSelect: () => p.onSplitDown?.(v.tab),
+            },
+          ]
+        : [
+            {
+              label: t('agentTabs.moveToOther'),
+              icon: p.splitDirection === 'col' ? <ArrowUpDown size={16} /> : <ArrowLeftRight size={16} />,
+              separator: !!v.tab.preview,
+              onSelect: () => p.onMoveToOther?.(v.tab),
+            },
+          ]
     return [
       ...(v.tab.preview ? [{ label: t('agentTabs.pin'), icon: <Pin size={16} />, onSelect: () => p.onPin(v.tab) }] : []),
-      { label: t('tabs.menu.window'), icon: <ExternalLink size={16} />, separator: !!v.tab.preview, onSelect: () => openInNewTab(url) },
+      ...splitItems,
+      { label: t('tabs.menu.window'), icon: <ExternalLink size={16} />, separator: !!v.tab.preview || splitItems.length > 0, onSelect: () => openInNewTab(url) },
       { label: t('tabs.menu.copyLink'), icon: <Link2 size={16} />, onSelect: () => void copyText(url).then((ok) => toast(ok ? t('tabs.menu.copied') : url)) },
       { label: t('agentTabs.close'), icon: <X size={16} />, separator: true, onSelect: () => p.onClose(v.tab) },
       { label: t('agentTabs.closeOthers', { n: others.length }), icon: <span className="menu-icon-space" />, disabled: !others.length, onSelect: () => p.onCloseMany(others) },
@@ -152,62 +249,87 @@ export function AgentTabBar(p: {
     ]
   }
   const menuView = menu && p.views.find((v) => v.tab.id === menu.id)
+  const navLabel = groupCount > 1 ? t('agentTabs.groupLabel', { n: (p.groupIndex ?? 0) + 1 }) : t('tabs.agentsLabel')
+  const dropIdx = p.dropInsertIndex ?? null
   return (
     <>
-      <nav className={'term-tabs agent-tabs' + (drag ? ' dragging' : '') + fade} aria-label={t('tabs.agentsLabel')} ref={ref}>
+      <nav
+        className={'term-tabs agent-tabs' + (drag && !drag.outside ? ' dragging' : '') + fade}
+        aria-label={navLabel}
+        data-agent-tabbar={p.groupId}
+        ref={ref}
+      >
         {p.views.map((v, j) => {
           const dx = offset(j)
           const front = v.tab.id === p.front
           const label = statusWord(v.mark, v.status)
           const markCls = !v.ended && v.mark ? MARK_CLASS[v.mark] : ''
           const tip = [v.title, v.tab.preview ? t('agentTabs.preview') : '', v.ended ? t('agentTabs.ended') : label].filter(Boolean).join(' · ')
+          const isHeld = drag?.id === v.tab.id
           return (
-            <div
-              key={v.tab.id}
-              data-tab={v.tab.id}
-              className={'term-tab has-x' + (drag?.id === v.tab.id ? ' held' : '') + (v.tab.preview ? ' is-preview' : '') + (v.ended ? ' is-ended' : '')}
-              data-place={j}
-              style={dx ? { transform: `translateX(${dx}px)` } : undefined}
-              aria-current={front ? 'page' : undefined}
-              title={tip}
-              onPointerDown={(e) => onPointerDown(e, v.tab.id, j)}
-              onMouseDown={(e) => e.button === 1 && e.preventDefault()}
-              onAuxClick={(e) => e.button === 1 && (e.preventDefault(), p.onClose(v.tab))}
-              onContextMenu={(e) => {
-                e.preventDefault()
-                const r = e.clientX || e.clientY ? new DOMRect(e.clientX, e.clientY, 0, 0) : e.currentTarget.getBoundingClientRect()
-                setMenu({ id: v.tab.id, anchor: r })
-              }}
-            >
-              <button
-                type="button"
-                className="term-tab-main"
+            <Fragment key={v.tab.id}>
+              {dropIdx === j && <span className="agent-tab-drop-slot" aria-hidden="true" />}
+              <div
+                data-tab={v.tab.id}
+                className={
+                  'term-tab has-x' +
+                  (isHeld && !drag?.outside ? ' held' : '') +
+                  (isHeld && drag?.outside ? ' is-drag-outside' : '') +
+                  (v.tab.preview ? ' is-preview' : '') +
+                  (v.ended ? ' is-ended' : '')
+                }
+                data-place={j}
+                style={dx ? { transform: `translateX(${dx}px)` } : undefined}
                 aria-current={front ? 'page' : undefined}
-                onClick={(e) => {
-                  if (dragged()) return
-                  if (!front) return p.onGo(v.tab)
-                  const pt = (e.nativeEvent as PointerEvent).pointerType
-                  if (pt ? pt === 'touch' || pt === 'pen' : isCoarse()) {
-                    setMenu({ id: v.tab.id, anchor: e.currentTarget.getBoundingClientRect() })
-                  }
+                title={tip}
+                onPointerDown={(e) => onPointerDown(e, v.tab.id, j)}
+                onMouseDown={(e) => e.button === 1 && e.preventDefault()}
+                onAuxClick={(e) => e.button === 1 && (e.preventDefault(), p.onClose(v.tab))}
+                onContextMenu={(e) => {
+                  e.preventDefault()
+                  const byPoint = !!(e.clientX || e.clientY)
+                  const r = byPoint ? new DOMRect(e.clientX, e.clientY, 0, 0) : e.currentTarget.getBoundingClientRect()
+                  setMenu({ id: v.tab.id, anchor: r, at: byPoint ? 'point' : 'below' })
                 }}
-                onDoubleClick={() => !dragged() && v.tab.preview && p.onPin(v.tab)}
               >
-                <AgentIcon program={v.program} size={15} bare />
-                {markCls && (
-                  <span className={'term-tab-count ' + markCls} role="img" aria-label={label}>
-                    <span className={'term-tab-sdot is-' + v.mark} aria-hidden="true" />
-                  </span>
-                )}
-                <span className="term-tab-name">{v.title}</span>
-                {v.tab.preview && <span className="sr-only"> · {t('agentTabs.preview')}</span>}
-              </button>
-              <button type="button" className="term-tab-x" aria-label={t('agentTabs.closeTab', { name: v.title })} title={t('agentTabs.close')} onPointerDown={(e) => e.stopPropagation()} onClick={() => p.onClose(v.tab)}>
-                <X size={14} aria-hidden="true" />
-              </button>
-            </div>
+                <button
+                  type="button"
+                  className="term-tab-main"
+                  aria-current={front ? 'page' : undefined}
+                  onClick={(e) => {
+                    if (dragged()) return
+                    if (!front || p.isFocused === false) return p.onGo(v.tab)
+                    const pt = (e.nativeEvent as PointerEvent).pointerType
+                    if (pt ? pt === 'touch' || pt === 'pen' : isCoarse()) {
+                      setMenu({ id: v.tab.id, anchor: e.currentTarget.getBoundingClientRect(), at: 'below' })
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if ((e.shiftKey && e.key === 'F10') || e.key === 'ContextMenu') {
+                      e.preventDefault()
+                      e.stopPropagation()
+                      setMenu({ id: v.tab.id, anchor: e.currentTarget.getBoundingClientRect(), at: 'below' })
+                    }
+                  }}
+                  onDoubleClick={() => !dragged() && v.tab.preview && p.onPin(v.tab)}
+                >
+                  <AgentIcon program={v.program} size={15} bare />
+                  {markCls && (
+                    <span className={'term-tab-count ' + markCls} role="img" aria-label={label}>
+                      <span className={'term-tab-sdot is-' + v.mark} aria-hidden="true" />
+                    </span>
+                  )}
+                  <span className="term-tab-name">{v.title}</span>
+                  {v.tab.preview && <span className="sr-only"> · {t('agentTabs.preview')}</span>}
+                </button>
+                <button type="button" className="term-tab-x" aria-label={t('agentTabs.closeTab', { name: v.title })} title={t('agentTabs.close')} onPointerDown={(e) => e.stopPropagation()} onClick={() => p.onClose(v.tab)}>
+                  <X size={14} aria-hidden="true" />
+                </button>
+              </div>
+            </Fragment>
           )
         })}
+        {dropIdx !== null && dropIdx >= p.views.length && <span className="agent-tab-drop-slot" aria-hidden="true" />}
       </nav>
       {fade && (
         <button type="button" ref={allBtn} className="icon-btn term-tab-new" aria-haspopup="menu" aria-expanded={!!all} aria-label={t('agentTabs.all')} title={t('agentTabs.all')} onClick={(e) => setAll(e.currentTarget.getBoundingClientRect())}>
@@ -217,12 +339,13 @@ export function AgentTabBar(p: {
       <button type="button" className="icon-btn term-tab-new" onClick={p.onNew} aria-label={t('agentTabs.new')} title={p.newKey ? `${t('agentTabs.new')} (${p.newKey})` : t('agentTabs.new')}>
         <Plus size={17} />
       </button>
+      {p.endExtra}
       {menu && menuView && (
         <MenuLayer
           label={t('tabs.menu.label', { name: menuView.title })}
           heading={menuView.title}
           anchor={menu.anchor}
-          at="point"
+          at={menu.at}
           sheet={isCoarse()}
           trigger={() => ref.current?.querySelector<HTMLElement>(`[data-tab="${menu.id}"] .term-tab-main`) ?? null}
           items={menuItems(menuView)}
@@ -240,7 +363,7 @@ export function AgentTabBar(p: {
             label: v.title,
             icon: <AgentIcon program={v.program} size={16} bare />,
             hint: [v.tab.preview ? t('agentTabs.preview') : '', v.ended ? t('agentTabs.ended') : statusWord(v.mark, v.status)].filter(Boolean).join(' · ') || undefined,
-            onSelect: () => v.tab.id !== p.front && p.onGo(v.tab),
+            onSelect: () => (v.tab.id !== p.front || p.isFocused === false) && p.onGo(v.tab),
           }))}
           onClose={() => setAll(null)}
         />

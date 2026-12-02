@@ -287,3 +287,944 @@ export function notifyAgentClosed(key: string) {
   if (typeof window === 'undefined' || !key) return
   window.dispatchEvent(new CustomEvent<{ key: string }>(AGENT_CLOSED_EVENT, { detail: { key } }))
 }
+
+// ============================================================================
+// VS Code-style Editor Group Workspace Model (Phase 1: up to 2 groups, row/col)
+// ============================================================================
+
+export type SplitDirection = 'row' | 'col'
+
+export type AgentTabGroup<T extends AgentTabLike = AgentTabLike> = {
+  id: string
+  tabs: T[]
+  front: string | null
+}
+
+export type AgentWorkspaceState<T extends AgentTabLike = AgentTabLike> = {
+  groups: AgentTabGroup<T>[]
+  focusedGroupId: string
+  direction: SplitDirection
+  ratioRow: number
+  ratioCol: number
+}
+
+export type ViewportInfo = {
+  width: number
+  height: number
+  isPhone?: boolean
+  isCoarse?: boolean
+}
+
+export type TabDropTarget =
+  | { kind: 'split'; direction: SplitDirection }
+  | { kind: 'move'; targetGroupId: string; insertIndex?: number }
+  | null
+
+export type PersistedWorkspaceV2<T extends AgentTabLike = AgentTabLike> = {
+  v: 2
+  user: number
+  groups: AgentTabGroup<T>[]
+  focusedGroupId: string
+  direction: SplitDirection
+  ratioRow: number
+  ratioCol: number
+}
+
+export type LegacyWorkspaceHints = {
+  frontId?: string | null
+  splitDir?: string | null
+  splitPctRow?: string | number | null
+  splitPctCol?: string | number | null
+}
+
+export const DEFAULT_GROUP_ID = 'g1'
+export const MIN_SPLIT_WIDTH = 900
+export const SPLIT_RATIO_MIN = 25
+export const SPLIT_RATIO_MAX = 75
+export const SPLIT_RATIO_DEFAULT = 50
+
+export function clampSplitRatio(v: unknown, fallback = SPLIT_RATIO_DEFAULT): number {
+  const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN
+  if (!Number.isFinite(n)) return fallback
+  const clamped = Math.min(SPLIT_RATIO_MAX, Math.max(SPLIT_RATIO_MIN, n))
+  return Math.round(clamped * 10) / 10
+}
+
+// Split is available only on desktops and landscape tablets (wide, non-phone,
+// and not portrait touch tablets). Narrow/portrait screens degrade gracefully.
+export function canSplitViewport(vp: ViewportInfo): boolean {
+  if (vp.isPhone) return false
+  if (!Number.isFinite(vp.width) || vp.width < MIN_SPLIT_WIDTH) return false
+  if (vp.isCoarse && Number.isFinite(vp.height) && vp.height > vp.width) return false
+  return true
+}
+
+function stripLegacySplit<T extends AgentTabLike>(tab: T): T {
+  if (!('split' in tab) && !('focus' in tab)) return tab
+  const next = { ...tab }
+  delete next.split
+  delete next.focus
+  return next
+}
+
+function pickAdjacentTabId<T extends AgentTabLike>(
+  originalTabs: readonly T[],
+  removedIds: ReadonlySet<string>,
+  frontId: string | null,
+): string | null {
+  if (!frontId || !removedIds.has(frontId)) {
+    const kept = originalTabs.find((x) => x.id === frontId && !removedIds.has(x.id))
+    return kept ? kept.id : (originalTabs.find((x) => !removedIds.has(x.id))?.id ?? null)
+  }
+  const at = originalTabs.findIndex((x) => x.id === frontId)
+  const right = at >= 0 ? originalTabs.slice(at + 1).find((x) => !removedIds.has(x.id)) : undefined
+  if (right) return right.id
+  const left = at > 0 ? [...originalTabs.slice(0, at)].reverse().find((x) => !removedIds.has(x.id)) : undefined
+  if (left) return left.id
+  return originalTabs.find((x) => !removedIds.has(x.id))?.id ?? null
+}
+
+export function createEmptyWorkspace<T extends AgentTabLike>(groupId = DEFAULT_GROUP_ID): AgentWorkspaceState<T> {
+  return {
+    groups: [{ id: groupId, tabs: [], front: null }],
+    focusedGroupId: groupId,
+    direction: 'row',
+    ratioRow: SPLIT_RATIO_DEFAULT,
+    ratioCol: SPLIT_RATIO_DEFAULT,
+  }
+}
+
+// Enforce workspace invariants:
+// - 1 or 2 groups max (never >2 in Phase 1).
+// - When 2 groups exist, both are non-empty (empty group collapses back to 1).
+// - Each agent key and tab id appears at most once across all groups.
+// - At most one preview tab per group; legacy `split`/`focus` fields stripped.
+// - Each group's `front` is a valid tab id in that group (or null if empty).
+// - `focusedGroupId` always points to an existing group.
+export function normalizeWorkspace<T extends AgentTabLike>(
+  state: AgentWorkspaceState<T>,
+): AgentWorkspaceState<T> {
+  const seenKeys = new Set<string>()
+  const seenIds = new Set<string>()
+  const seenGroupIds = new Set<string>()
+  const rawGroups = Array.isArray(state.groups) ? state.groups.slice(0, 2) : []
+  const cleanedGroups: AgentTabGroup<T>[] = []
+
+  for (let i = 0; i < rawGroups.length; i++) {
+    const g = rawGroups[i]
+    if (!g || typeof g.id !== 'string' || !g.id || seenGroupIds.has(g.id)) continue
+    seenGroupIds.add(g.id)
+    const validTabs: T[] = []
+    if (Array.isArray(g.tabs)) {
+      for (const tab of g.tabs) {
+        if (!tab || typeof tab.id !== 'string' || !tab.id || typeof tab.key !== 'string' || !tab.key || typeof tab.s !== 'string') continue
+        if (seenKeys.has(tab.key) || seenIds.has(tab.id)) continue
+        seenKeys.add(tab.key)
+        seenIds.add(tab.id)
+        validTabs.push(stripLegacySplit(tab))
+      }
+    }
+    const normalizedTabs = normalizeAgentTabs(validTabs)
+    const front =
+      g.front && normalizedTabs.some((x) => x.id === g.front)
+        ? g.front
+        : (normalizedTabs[0]?.id ?? null)
+    cleanedGroups.push({ id: g.id, tabs: normalizedTabs, front })
+  }
+
+  let groups: AgentTabGroup<T>[]
+  if (cleanedGroups.length === 0) {
+    groups = [{ id: DEFAULT_GROUP_ID, tabs: [], front: null }]
+  } else if (cleanedGroups.length === 2) {
+    const nonEmpty = cleanedGroups.filter((g) => g.tabs.length > 0)
+    if (nonEmpty.length === 2) {
+      groups = nonEmpty
+    } else if (nonEmpty.length === 1) {
+      groups = nonEmpty
+    } else {
+      groups = [{ id: cleanedGroups[0].id, tabs: [], front: null }]
+    }
+  } else {
+    groups = cleanedGroups
+  }
+
+  const focusedGroupId = groups.some((g) => g.id === state.focusedGroupId)
+    ? state.focusedGroupId
+    : groups[0].id
+  const direction: SplitDirection = state.direction === 'col' ? 'col' : 'row'
+  const ratioRow = clampSplitRatio(state.ratioRow)
+  const ratioCol = clampSplitRatio(state.ratioCol)
+
+  return { groups, focusedGroupId, direction, ratioRow, ratioCol }
+}
+
+export function getFocusedGroup<T extends AgentTabLike>(state: AgentWorkspaceState<T>): AgentTabGroup<T> {
+  return state.groups.find((g) => g.id === state.focusedGroupId) ?? state.groups[0]
+}
+
+export function getFocusedTab<T extends AgentTabLike>(state: AgentWorkspaceState<T>): T | null {
+  const g = getFocusedGroup(state)
+  if (!g) return null
+  return g.tabs.find((x) => x.id === g.front) ?? g.tabs[0] ?? null
+}
+
+// On narrow/phone/portrait-tablet viewports, degrade to showing only the
+// focused group while preserving all groups and tabs in state.
+export function getVisibleGroups<T extends AgentTabLike>(
+  state: AgentWorkspaceState<T>,
+  canSplit: boolean,
+): AgentTabGroup<T>[] {
+  if (canSplit || state.groups.length <= 1) return state.groups
+  return [getFocusedGroup(state)]
+}
+
+export function flattenWorkspaceTabs<T extends AgentTabLike>(state: AgentWorkspaceState<T>): T[] {
+  const out: T[] = []
+  for (const g of state.groups) out.push(...g.tabs)
+  return out
+}
+
+export function findAgentInWorkspace<T extends AgentTabLike>(
+  state: AgentWorkspaceState<T>,
+  key: string,
+): { group: AgentTabGroup<T>; groupIndex: number; tab: T; tabIndex: number } | null {
+  for (let gi = 0; gi < state.groups.length; gi++) {
+    const group = state.groups[gi]
+    const tabIndex = group.tabs.findIndex((t) => t.key === key)
+    if (tabIndex >= 0) return { group, groupIndex: gi, tab: group.tabs[tabIndex], tabIndex }
+  }
+  return null
+}
+
+export function findTabInWorkspace<T extends AgentTabLike>(
+  state: AgentWorkspaceState<T>,
+  tabId: string,
+): { group: AgentTabGroup<T>; groupIndex: number; tab: T; tabIndex: number } | null {
+  for (let gi = 0; gi < state.groups.length; gi++) {
+    const group = state.groups[gi]
+    const tabIndex = group.tabs.findIndex((t) => t.id === tabId)
+    if (tabIndex >= 0) return { group, groupIndex: gi, tab: group.tabs[tabIndex], tabIndex }
+  }
+  return null
+}
+
+export function getActiveSplitRatio<T extends AgentTabLike>(state: AgentWorkspaceState<T>): number {
+  return state.direction === 'col' ? state.ratioCol : state.ratioRow
+}
+
+export type OpenInWorkspaceResult<T extends AgentTabLike> = {
+  state: AgentWorkspaceState<T>
+  groupId: string
+  tabId: string
+  existing: T | null
+  changed: boolean
+}
+
+// Open or focus an agent in the workspace:
+// - If already open in ANY group (focused or other), switch focus to that group
+//   and activate its tab rather than opening a duplicate.
+// - Otherwise open in `targetGroupId` (or the focused group) using VS Code
+//   preview/pinned tab semantics.
+export function openAgentInWorkspace<T extends AgentTabLike>(
+  state: AgentWorkspaceState<T>,
+  target: OpenAgentTabTarget,
+  mode: 'preview' | 'pinned',
+  makeId: () => string,
+  targetGroupId?: string,
+): OpenInWorkspaceResult<T> {
+  const found = findAgentInWorkspace(state, target.key)
+  if (found) {
+    const { group, tab, tabIndex } = found
+    const needSync = tab.s !== target.s || (tab.pane ?? '') !== (target.pane ?? '')
+    const needPin = mode === 'pinned' && !!tab.preview
+    const needFront = group.front !== tab.id
+    const needFocus = state.focusedGroupId !== group.id
+    if (!needSync && !needPin && !needFront && !needFocus) {
+      return { state, groupId: group.id, tabId: tab.id, existing: tab, changed: false }
+    }
+    const updatedBase: T = needSync ? { ...tab, s: target.s, pane: target.pane } : tab
+    const updatedTab: T = needPin ? withoutPreview(updatedBase) : updatedBase
+    const nextGroups = state.groups.map((g) => {
+      if (g.id !== group.id) return g
+      const nextTabs = updatedTab === tab ? g.tabs : g.tabs.map((x, i) => (i === tabIndex ? updatedTab : x))
+      return { ...g, tabs: nextTabs, front: updatedTab.id }
+    })
+    return {
+      state: { ...state, groups: nextGroups, focusedGroupId: group.id },
+      groupId: group.id,
+      tabId: updatedTab.id,
+      existing: updatedTab,
+      changed: true,
+    }
+  }
+
+  const dest =
+    (targetGroupId ? state.groups.find((g) => g.id === targetGroupId) : undefined) ??
+    getFocusedGroup(state)
+  const res = openAgentTab(dest.tabs, dest.front, target, mode, makeId)
+  const nextGroups = state.groups.map((g) =>
+    g.id === dest.id ? { ...g, tabs: res.tabs, front: res.front } : g,
+  )
+  return {
+    state: { ...state, groups: nextGroups, focusedGroupId: dest.id },
+    groupId: dest.id,
+    tabId: res.front,
+    existing: null,
+    changed: true,
+  }
+}
+
+// Split a tab from the single group into a new second group in `direction`
+// ('row' = split right, 'col' = split down). Moves the tab (pinned) into the
+// new group and focuses the new group. Requires at least 2 tabs in the group
+// so the original group does not become empty.
+export function splitAgentTab<T extends AgentTabLike>(
+  state: AgentWorkspaceState<T>,
+  tabId: string,
+  direction: SplitDirection,
+  makeGroupId: () => string,
+): { state: AgentWorkspaceState<T>; changed: boolean } {
+  if (state.groups.length !== 1) return { state, changed: false }
+  const g0 = state.groups[0]
+  if (g0.tabs.length < 2) return { state, changed: false }
+  const idx = g0.tabs.findIndex((x) => x.id === tabId)
+  if (idx < 0) return { state, changed: false }
+
+  const moved = withoutPreview(stripLegacySplit(g0.tabs[idx]))
+  const removedIds = new Set([tabId])
+  const remainingTabs = g0.tabs.filter((x) => x.id !== tabId)
+  const nextFront0 = pickAdjacentTabId(g0.tabs, removedIds, g0.front)
+
+  let newGroupId = makeGroupId()
+  if (!newGroupId || newGroupId === g0.id) newGroupId = g0.id === 'g1' ? 'g2' : 'g1'
+
+  const nextGroups: AgentTabGroup<T>[] = [
+    { ...g0, tabs: remainingTabs, front: nextFront0 },
+    { id: newGroupId, tabs: [moved], front: moved.id },
+  ]
+  return {
+    state: {
+      ...state,
+      groups: nextGroups,
+      focusedGroupId: newGroupId,
+      direction,
+    },
+    changed: true,
+  }
+}
+
+// Open an agent directly in a split pane (used by Alt+click, sidebar "Open in
+// split view", lineage split, and auto-split for newly spawned subagents).
+export function openAgentInSplit<T extends AgentTabLike>(
+  state: AgentWorkspaceState<T>,
+  target: OpenAgentTabTarget,
+  direction: SplitDirection,
+  makeId: () => string,
+  makeGroupId: () => string,
+): { state: AgentWorkspaceState<T>; groupId: string; tabId: string; changed: boolean } {
+  if (state.groups.length === 1) {
+    const g0 = state.groups[0]
+    if (g0.tabs.length === 0) {
+      const opened = openAgentInWorkspace(state, target, 'pinned', makeId, g0.id)
+      return { state: opened.state, groupId: opened.groupId, tabId: opened.tabId, changed: opened.changed }
+    }
+    const existingIdx = g0.tabs.findIndex((x) => x.key === target.key)
+    if (existingIdx >= 0) {
+      const existing = g0.tabs[existingIdx]
+      if (g0.tabs.length < 2) {
+        const opened = openAgentInWorkspace(state, target, 'pinned', makeId, g0.id)
+        return { state: opened.state, groupId: opened.groupId, tabId: opened.tabId, changed: opened.changed }
+      }
+      const syncedTabs = g0.tabs.map((x, i) =>
+        i === existingIdx ? { ...x, s: target.s, pane: target.pane } : x,
+      )
+      const syncedState: AgentWorkspaceState<T> = {
+        ...state,
+        groups: [{ ...g0, tabs: syncedTabs }],
+      }
+      const splitRes = splitAgentTab(syncedState, existing.id, direction, makeGroupId)
+      const g1 = splitRes.state.groups[1] ?? splitRes.state.groups[0]
+      return { state: splitRes.state, groupId: g1.id, tabId: existing.id, changed: true }
+    }
+
+    // Not open yet: pin current front tab in group 0, create group 1 with target.
+    const pinnedG0Tabs = g0.tabs.map((x) => (x.id === g0.front && x.preview ? withoutPreview(x) : x))
+    const created = {
+      id: makeId(),
+      key: target.key,
+      s: target.s,
+      ...(target.pane !== undefined ? { pane: target.pane } : {}),
+    } as T
+    let newGroupId = makeGroupId()
+    if (!newGroupId || newGroupId === g0.id) newGroupId = g0.id === 'g1' ? 'g2' : 'g1'
+    return {
+      state: {
+        ...state,
+        groups: [
+          { ...g0, tabs: pinnedG0Tabs },
+          { id: newGroupId, tabs: [created], front: created.id },
+        ],
+        focusedGroupId: newGroupId,
+        direction,
+      },
+      groupId: newGroupId,
+      tabId: created.id,
+      changed: true,
+    }
+  }
+
+  // Already 2 groups: target the non-focused group unless already open there.
+  const focused = getFocusedGroup(state)
+  const other = state.groups.find((g) => g.id !== focused.id)!
+  const inOther = other.tabs.find((x) => x.key === target.key)
+  if (inOther) {
+    const opened = openAgentInWorkspace(state, target, 'pinned', makeId, other.id)
+    return { state: opened.state, groupId: opened.groupId, tabId: opened.tabId, changed: opened.changed }
+  }
+  const inFocused = focused.tabs.find((x) => x.key === target.key)
+  if (inFocused) {
+    // If it's the only tab in the focused group, moving it would collapse the split; just focus it.
+    if (focused.tabs.length < 2) {
+      const opened = openAgentInWorkspace(state, target, 'pinned', makeId, focused.id)
+      return { state: opened.state, groupId: opened.groupId, tabId: opened.tabId, changed: opened.changed }
+    }
+    const syncedGroups = state.groups.map((g) =>
+      g.id === focused.id
+        ? { ...g, tabs: g.tabs.map((x) => (x.id === inFocused.id ? { ...x, s: target.s, pane: target.pane } : x)) }
+        : g,
+    )
+    const moved = moveTabInWorkspace({ ...state, groups: syncedGroups }, inFocused.id, other.id)
+    return { state: moved.state, groupId: other.id, tabId: inFocused.id, changed: moved.changed }
+  }
+  const opened = openAgentInWorkspace(state, target, 'pinned', makeId, other.id)
+  return { state: opened.state, groupId: opened.groupId, tabId: opened.tabId, changed: opened.changed }
+}
+
+// Move a tab either within its own group (reorder) or to the other group at
+// `targetIndex` (appending when omitted). Moving a preview tab pins it.
+// If moving empties the source group, that group disappears (back to 1 group).
+export function moveTabInWorkspace<T extends AgentTabLike>(
+  state: AgentWorkspaceState<T>,
+  tabId: string,
+  targetGroupId: string,
+  targetIndex?: number,
+): { state: AgentWorkspaceState<T>; changed: boolean } {
+  const found = findTabInWorkspace(state, tabId)
+  if (!found) return { state, changed: false }
+  const { group: sourceGroup, tab } = found
+  const destGroup = state.groups.find((g) => g.id === targetGroupId)
+  if (!destGroup) return { state, changed: false }
+
+  if (sourceGroup.id === destGroup.id) {
+    const rawTo = targetIndex ?? sourceGroup.tabs.length - 1
+    const clampedTo = Math.max(0, Math.min(sourceGroup.tabs.length - 1, rawTo))
+    const reordered = moveAgentTab(sourceGroup.tabs, tabId, clampedTo)
+    if (!reordered.changed) return { state, changed: false }
+    return {
+      state: {
+        ...state,
+        groups: state.groups.map((g) => (g.id === sourceGroup.id ? { ...g, tabs: reordered.tabs } : g)),
+      },
+      changed: true,
+    }
+  }
+
+  const movedTab = withoutPreview(stripLegacySplit(tab))
+  const removedIds = new Set([tabId])
+  const remainingSourceTabs = sourceGroup.tabs.filter((x) => x.id !== tabId)
+  const nextSourceFront = pickAdjacentTabId(sourceGroup.tabs, removedIds, sourceGroup.front)
+
+  const destTabs = [...destGroup.tabs]
+  const clampedIdx =
+    targetIndex === undefined
+      ? destTabs.length
+      : Math.max(0, Math.min(destTabs.length, targetIndex))
+  destTabs.splice(clampedIdx, 0, movedTab)
+
+  const updatedDest: AgentTabGroup<T> = {
+    ...destGroup,
+    tabs: destTabs,
+    front: movedTab.id,
+  }
+
+  if (remainingSourceTabs.length === 0) {
+    return {
+      state: {
+        ...state,
+        groups: [updatedDest],
+        focusedGroupId: updatedDest.id,
+      },
+      changed: true,
+    }
+  }
+
+  const updatedSource: AgentTabGroup<T> = {
+    ...sourceGroup,
+    tabs: remainingSourceTabs,
+    front: nextSourceFront,
+  }
+  const nextGroups = state.groups.map((g) =>
+    g.id === sourceGroup.id ? updatedSource : g.id === destGroup.id ? updatedDest : g,
+  )
+  return {
+    state: {
+      ...state,
+      groups: nextGroups,
+      focusedGroupId: updatedDest.id,
+    },
+    changed: true,
+  }
+}
+
+export function moveTabToOtherGroup<T extends AgentTabLike>(
+  state: AgentWorkspaceState<T>,
+  tabId: string,
+): { state: AgentWorkspaceState<T>; changed: boolean } {
+  if (state.groups.length !== 2) return { state, changed: false }
+  const found = findTabInWorkspace(state, tabId)
+  if (!found) return { state, changed: false }
+  const other = state.groups.find((g) => g.id !== found.group.id)
+  if (!other) return { state, changed: false }
+  return moveTabInWorkspace(state, tabId, other.id)
+}
+
+// Close one or more tabs by id. If a group becomes empty while another group
+// still has tabs, the empty group disappears and focus moves to the surviving
+// group. If all tabs across all groups are closed, a single empty group remains.
+export function closeTabsInWorkspace<T extends AgentTabLike>(
+  state: AgentWorkspaceState<T>,
+  tabIds: ReadonlySet<string>,
+): { state: AgentWorkspaceState<T>; changed: boolean } {
+  if (tabIds.size === 0) return { state, changed: false }
+  let changed = false
+  const updatedGroups = state.groups.map((g) => {
+    const hasAny = g.tabs.some((x) => tabIds.has(x.id))
+    if (!hasAny) return g
+    changed = true
+    const remaining = g.tabs.filter((x) => !tabIds.has(x.id))
+    const nextFront = pickAdjacentTabId(g.tabs, tabIds, g.front)
+    return { ...g, tabs: remaining, front: nextFront }
+  })
+  if (!changed) return { state, changed: false }
+
+  if (updatedGroups.length === 2) {
+    const nonEmpty = updatedGroups.filter((g) => g.tabs.length > 0)
+    if (nonEmpty.length === 1) {
+      return {
+        state: {
+          ...state,
+          groups: nonEmpty,
+          focusedGroupId: nonEmpty[0].id,
+        },
+        changed: true,
+      }
+    }
+    if (nonEmpty.length === 0) {
+      return {
+        state: {
+          ...state,
+          groups: [{ id: updatedGroups[0].id, tabs: [], front: null }],
+          focusedGroupId: updatedGroups[0].id,
+        },
+        changed: true,
+      }
+    }
+  }
+
+  return {
+    state: {
+      ...state,
+      groups: updatedGroups,
+    },
+    changed: true,
+  }
+}
+
+export function closeAgentInWorkspace<T extends AgentTabLike>(
+  state: AgentWorkspaceState<T>,
+  closedKey: string,
+): { state: AgentWorkspaceState<T>; changed: boolean } {
+  const ids = new Set<string>()
+  for (const g of state.groups) {
+    for (const tab of g.tabs) {
+      if (tab.key === closedKey) ids.add(tab.id)
+    }
+  }
+  return closeTabsInWorkspace(state, ids)
+}
+
+export function focusGroupInWorkspace<T extends AgentTabLike>(
+  state: AgentWorkspaceState<T>,
+  groupId: string,
+): { state: AgentWorkspaceState<T>; changed: boolean } {
+  if (state.focusedGroupId === groupId || !state.groups.some((g) => g.id === groupId)) {
+    return { state, changed: false }
+  }
+  return { state: { ...state, focusedGroupId: groupId }, changed: true }
+}
+
+export function activateTabInWorkspace<T extends AgentTabLike>(
+  state: AgentWorkspaceState<T>,
+  groupId: string,
+  tabId: string,
+): { state: AgentWorkspaceState<T>; changed: boolean } {
+  const group = state.groups.find((g) => g.id === groupId)
+  if (!group || !group.tabs.some((x) => x.id === tabId)) return { state, changed: false }
+  if (group.front === tabId && state.focusedGroupId === groupId) return { state, changed: false }
+  return {
+    state: {
+      ...state,
+      groups: state.groups.map((g) => (g.id === groupId ? { ...g, front: tabId } : g)),
+      focusedGroupId: groupId,
+    },
+    changed: true,
+  }
+}
+
+export function pinTabInWorkspace<T extends AgentTabLike>(
+  state: AgentWorkspaceState<T>,
+  tabId: string | null,
+): { state: AgentWorkspaceState<T>; changed: boolean } {
+  if (!tabId) return { state, changed: false }
+  let changed = false
+  const nextGroups = state.groups.map((g) => {
+    const res = pinAgentTab(g.tabs, tabId)
+    if (!res.changed) return g
+    changed = true
+    return { ...g, tabs: res.tabs }
+  })
+  return changed ? { state: { ...state, groups: nextGroups }, changed: true } : { state, changed: false }
+}
+
+export function unpinTabInWorkspace<T extends AgentTabLike>(
+  state: AgentWorkspaceState<T>,
+  tabId: string | null,
+): { state: AgentWorkspaceState<T>; changed: boolean } {
+  if (!tabId) return { state, changed: false }
+  let changed = false
+  const nextGroups = state.groups.map((g) => {
+    const res = unpinAgentTab(g.tabs, tabId)
+    if (!res.changed) return g
+    changed = true
+    return { ...g, tabs: res.tabs }
+  })
+  return changed ? { state: { ...state, groups: nextGroups }, changed: true } : { state, changed: false }
+}
+
+export function pinTabByKeyInWorkspace<T extends AgentTabLike>(
+  state: AgentWorkspaceState<T>,
+  key: string,
+): { state: AgentWorkspaceState<T>; changed: boolean } {
+  if (!key) return { state, changed: false }
+  let changed = false
+  const nextGroups = state.groups.map((g) => {
+    const res = pinAgentTabByKey(g.tabs, key)
+    if (!res.changed) return g
+    changed = true
+    return { ...g, tabs: res.tabs }
+  })
+  return changed ? { state: { ...state, groups: nextGroups }, changed: true } : { state, changed: false }
+}
+
+export function setSplitDirectionInWorkspace<T extends AgentTabLike>(
+  state: AgentWorkspaceState<T>,
+  direction: SplitDirection,
+): { state: AgentWorkspaceState<T>; changed: boolean } {
+  if (state.direction === direction) return { state, changed: false }
+  return { state: { ...state, direction }, changed: true }
+}
+
+export function setSplitRatioInWorkspace<T extends AgentTabLike>(
+  state: AgentWorkspaceState<T>,
+  ratio: number,
+  direction: SplitDirection = state.direction,
+): { state: AgentWorkspaceState<T>; changed: boolean } {
+  const clamped = clampSplitRatio(ratio)
+  if (direction === 'col') {
+    if (state.ratioCol === clamped) return { state, changed: false }
+    return { state: { ...state, ratioCol: clamped }, changed: true }
+  }
+  if (state.ratioRow === clamped) return { state, changed: false }
+  return { state: { ...state, ratioRow: clamped }, changed: true }
+}
+
+export function swapGroupsInWorkspace<T extends AgentTabLike>(
+  state: AgentWorkspaceState<T>,
+): { state: AgentWorkspaceState<T>; changed: boolean } {
+  if (state.groups.length !== 2) return { state, changed: false }
+  return {
+    state: { ...state, groups: [state.groups[1], state.groups[0]] },
+    changed: true,
+  }
+}
+
+// Merge two groups back into one group without losing any tabs, focusing
+// `focusTabId` (or the currently focused tab) and promoting it if preview.
+export function mergeGroupsInWorkspace<T extends AgentTabLike>(
+  state: AgentWorkspaceState<T>,
+  focusTabId?: string | null,
+): { state: AgentWorkspaceState<T>; changed: boolean } {
+  if (state.groups.length <= 1) return { state, changed: false }
+  const [g0, g1] = state.groups
+  const merged = normalizeAgentTabs([...g0.tabs, ...g1.tabs])
+  const targetFront =
+    (focusTabId && merged.some((x) => x.id === focusTabId) ? focusTabId : null) ??
+    getFocusedTab(state)?.id ??
+    merged[0]?.id ??
+    null
+  const finalTabs = targetFront
+    ? merged.map((x) => (x.id === targetFront && x.preview ? withoutPreview(x) : x))
+    : merged
+  return {
+    state: {
+      ...state,
+      groups: [{ id: g0.id, tabs: finalTabs, front: targetFront }],
+      focusedGroupId: g0.id,
+    },
+    changed: true,
+  }
+}
+
+export function migrateWorkspaceKey<T extends AgentTabLike>(
+  state: AgentWorkspaceState<T>,
+  oldKey: string,
+  newKey: string,
+): { state: AgentWorkspaceState<T>; changed: boolean } {
+  if (!oldKey || !newKey || oldKey === newKey) return { state, changed: false }
+  let changed = false
+  const nextGroups = state.groups.map((g) => {
+    const res = migrateAgentTabsKey(g.tabs, oldKey, newKey)
+    if (!res.changed) return g
+    changed = true
+    return { ...g, tabs: res.tabs }
+  })
+  return changed ? { state: { ...state, groups: nextGroups }, changed: true } : { state, changed: false }
+}
+
+export function mapWorkspaceTabs<T extends AgentTabLike>(
+  state: AgentWorkspaceState<T>,
+  fn: (tab: T) => T,
+): { state: AgentWorkspaceState<T>; changed: boolean } {
+  let changed = false
+  const nextGroups = state.groups.map((g) => {
+    let gChanged = false
+    const nextTabs = g.tabs.map((tab) => {
+      const updated = fn(tab)
+      if (updated !== tab) {
+        gChanged = true
+        changed = true
+      }
+      return updated
+    })
+    return gChanged ? { ...g, tabs: nextTabs } : g
+  })
+  return changed ? { state: { ...state, groups: nextGroups }, changed: true } : { state, changed: false }
+}
+
+// Determine if a pointer coordinate inside a content rect hits the right edge
+// ('row' split) or bottom edge ('col' split). In the bottom-right overlap,
+// whichever edge is proportionally closer wins.
+export function resolveSplitEdgeZone(
+  point: { x: number; y: number },
+  rect: { left: number; top: number; width: number; height: number },
+): SplitDirection | null {
+  if (rect.width <= 0 || rect.height <= 0) return null
+  const right = rect.left + rect.width
+  const bottom = rect.top + rect.height
+  if (point.x < rect.left || point.x > right || point.y < rect.top || point.y > bottom) {
+    return null
+  }
+  const rightBand = Math.min(rect.width * 0.35, Math.max(120, rect.width * 0.28))
+  const bottomBand = Math.min(rect.height * 0.35, Math.max(100, rect.height * 0.28))
+  const distRight = right - point.x
+  const distBottom = bottom - point.y
+  const inRight = distRight <= rightBand
+  const inBottom = distBottom <= bottomBand
+  if (!inRight && !inBottom) return null
+  if (inRight && !inBottom) return 'row'
+  if (!inRight && inBottom) return 'col'
+  return distRight / rightBand <= distBottom / bottomBand ? 'row' : 'col'
+}
+
+export function serializeWorkspace<T extends AgentTabLike>(
+  user: number,
+  state: AgentWorkspaceState<T>,
+): PersistedWorkspaceV2<T> {
+  const clean = normalizeWorkspace(state)
+  return {
+    v: 2,
+    user,
+    groups: clean.groups,
+    focusedGroupId: clean.focusedGroupId,
+    direction: clean.direction,
+    ratioRow: clean.ratioRow,
+    ratioCol: clean.ratioCol,
+  }
+}
+
+function inferSplitTabMeta<T extends AgentTabLike>(
+  owner: T,
+  splitKey: string,
+  makeId: () => string,
+): T {
+  // Herdr keys look like `${hostId}|${mux}|${pane}`. If the split target shares
+  // the same host+mux prefix as its owner, we can infer its session & pane
+  // immediately; otherwise leave `s: ''` and let entry resolution sync it once
+  // sessions load.
+  const ownerParts = owner.key.split('|')
+  const splitParts = splitKey.split('|')
+  let inferredS = ''
+  let inferredPane: string | undefined
+  if (
+    ownerParts.length === 3 &&
+    splitParts.length === 3 &&
+    splitParts[1] !== 'tmux' &&
+    ownerParts[0] === splitParts[0] &&
+    ownerParts[1] === splitParts[1]
+  ) {
+    inferredS = owner.s
+    inferredPane = splitParts[2] || undefined
+  }
+  return {
+    id: makeId(),
+    key: splitKey,
+    s: inferredS,
+    ...(inferredPane !== undefined ? { pane: inferredPane } : {}),
+  } as T
+}
+
+export function deserializeWorkspace<T extends AgentTabLike>(
+  raw: unknown,
+  user: number,
+  legacy: LegacyWorkspaceHints = {},
+  makeId: () => string = () => Math.random().toString(36).slice(2, 10),
+): { state: AgentWorkspaceState<T>; migrated: boolean } | null {
+  let parsed: unknown = raw
+  if (typeof raw === 'string') {
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      return null
+    }
+  }
+  if (!parsed || typeof parsed !== 'object') return null
+  const obj = parsed as Record<string, unknown>
+  if (obj.user !== user) return null
+
+  // V2 editor-group format
+  if (obj.v === 2 && Array.isArray(obj.groups)) {
+    const state = normalizeWorkspace<T>({
+      groups: obj.groups as AgentTabGroup<T>[],
+      focusedGroupId: typeof obj.focusedGroupId === 'string' ? obj.focusedGroupId : DEFAULT_GROUP_ID,
+      direction: obj.direction === 'col' ? 'col' : 'row',
+      ratioRow: clampSplitRatio(obj.ratioRow ?? legacy.splitPctRow),
+      ratioCol: clampSplitRatio(obj.ratioCol ?? legacy.splitPctCol),
+    })
+    return { state, migrated: false }
+  }
+
+  // Legacy V1 flat tabs format: `{ user, tabs: AgentTab[] }` where tabs may
+  // carry per-tab `split` and `focus` fields.
+  if (!Array.isArray(obj.tabs)) return null
+  const validLegacy = (obj.tabs as unknown[]).filter(
+    (x): x is T =>
+      !!x &&
+      typeof x === 'object' &&
+      typeof (x as AgentTabLike).id === 'string' &&
+      typeof (x as AgentTabLike).key === 'string' &&
+      typeof (x as AgentTabLike).s === 'string',
+  )
+
+  const direction: SplitDirection = legacy.splitDir === 'col' ? 'col' : 'row'
+  const ratioRow = clampSplitRatio(legacy.splitPctRow)
+  const ratioCol = clampSplitRatio(legacy.splitPctCol)
+
+  if (validLegacy.length === 0) {
+    return {
+      state: {
+        groups: [{ id: DEFAULT_GROUP_ID, tabs: [], front: null }],
+        focusedGroupId: DEFAULT_GROUP_ID,
+        direction,
+        ratioRow,
+        ratioCol,
+      },
+      migrated: true,
+    }
+  }
+
+  const frontTab =
+    (legacy.frontId ? validLegacy.find((x) => x.id === legacy.frontId) : undefined) ?? validLegacy[0]
+  const activeSplitKey =
+    typeof frontTab.split === 'string' && frontTab.split && frontTab.split !== frontTab.key
+      ? frontTab.split
+      : null
+
+  if (activeSplitKey) {
+    // Active front tab was split: evolve into 2 editor groups so the user keeps
+    // their side-by-side view and loses zero tabs (including any background tab splits).
+    const existingSplitTab = validLegacy.find((x) => x.key === activeSplitKey)
+    const g1Tabs: T[] = []
+    const g2Tabs: T[] = []
+    const seenKeys = new Set<string>()
+
+    const secondaryFrontTab: T = existingSplitTab
+      ? stripLegacySplit(existingSplitTab)
+      : inferSplitTabMeta(frontTab, activeSplitKey, makeId)
+    g2Tabs.push(secondaryFrontTab)
+    seenKeys.add(secondaryFrontTab.key)
+
+    for (const tab of validLegacy) {
+      if (existingSplitTab && tab.id === existingSplitTab.id) continue
+      if (!seenKeys.has(tab.key)) {
+        g1Tabs.push(stripLegacySplit(tab))
+        seenKeys.add(tab.key)
+      }
+      if (typeof tab.split === 'string' && tab.split && tab.split !== tab.key && !seenKeys.has(tab.split)) {
+        g2Tabs.push(inferSplitTabMeta(tab, tab.split, makeId))
+        seenKeys.add(tab.split)
+      }
+    }
+
+    const g1Id = DEFAULT_GROUP_ID
+    const g2Id = 'g2'
+    const focusedGroupId = frontTab.focus === 'secondary' ? g2Id : g1Id
+    const state = normalizeWorkspace<T>({
+      groups: [
+        { id: g1Id, tabs: g1Tabs, front: frontTab.id },
+        { id: g2Id, tabs: g2Tabs, front: secondaryFrontTab.id },
+      ],
+      focusedGroupId,
+      direction,
+      ratioRow,
+      ratioCol,
+    })
+    return { state, migrated: true }
+  }
+
+  // Front tab was not split: migrate to 1 group, preserving any background
+  // tabs' legacy `split` references as regular tabs right after their owner so
+  // no agent is silently dropped.
+  const g1Tabs: T[] = []
+  const seenKeys = new Set<string>()
+  for (const tab of validLegacy) {
+    if (!seenKeys.has(tab.key)) {
+      g1Tabs.push(stripLegacySplit(tab))
+      seenKeys.add(tab.key)
+    }
+    if (typeof tab.split === 'string' && tab.split && tab.split !== tab.key && !seenKeys.has(tab.split)) {
+      // Only create an inferred tab if that split key is not already represented by another tab in validLegacy.
+      if (!validLegacy.some((other) => other.key === tab.split)) {
+        g1Tabs.push(inferSplitTabMeta(tab, tab.split, makeId))
+        seenKeys.add(tab.split)
+      }
+    }
+  }
+  const state = normalizeWorkspace<T>({
+    groups: [{ id: DEFAULT_GROUP_ID, tabs: g1Tabs, front: frontTab.id }],
+    focusedGroupId: DEFAULT_GROUP_ID,
+    direction,
+    ratioRow,
+    ratioCol,
+  })
+  return { state, migrated: true }
+}
