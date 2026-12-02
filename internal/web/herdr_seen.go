@@ -75,12 +75,18 @@ type seenRounds struct {
 	quiet   map[string]seenCheck
 
 	// suppressed: pane → round of "done" that must stay idle (interrupted turn
-	// or startup/no-user-turn screen, never "done"). suppressUntil arms timed
-	// suppression for an explicit user interrupt; interrupted marks panes whose
-	// latest ended turn was interrupted so sidebar/header show "已中断".
+	// or startup/no-user-turn screen, never "done"). suppressUntil arms a
+	// round-bound user Stop/Esc interrupt for the immediate transition out of
+	// fromRound; interrupted marks panes whose latest ended turn was interrupted
+	// so sidebar/header show "已中断".
 	suppressed    map[string]int64
-	suppressUntil map[string]time.Time
+	suppressUntil map[string]suppressArm
 	interrupted   map[string]bool
+}
+
+type suppressArm struct {
+	fromRound int64
+	until     time.Time
 }
 
 // seenCheck: a round of "done" whose log is read for, and its mark when
@@ -154,11 +160,12 @@ func (r *seenRounds) next(pane, status, session, mark string) seenRound {
 	delete(r.quiet, pane) // (of a round over)
 	if status == herdr.StatusWorking || status == herdr.StatusBlocked {
 		delete(r.interrupted, pane)
+		delete(r.suppressUntil, pane)
 	}
 	if status == herdr.StatusIdle {
-		if until, armed := r.suppressUntil[pane]; armed {
+		if arm, armed := r.suppressUntil[pane]; armed {
 			delete(r.suppressUntil, pane)
-			if time.Now().Before(until) {
+			if had && was.n == arm.fromRound && time.Now().Before(arm.until) {
 				if r.interrupted == nil {
 					r.interrupted = map[string]bool{}
 				}
@@ -167,9 +174,9 @@ func (r *seenRounds) next(pane, status, session, mark string) seenRound {
 		}
 	}
 	if status == herdr.StatusDone {
-		if until, armed := r.suppressUntil[pane]; armed {
+		if arm, armed := r.suppressUntil[pane]; armed {
 			delete(r.suppressUntil, pane)
-			if time.Now().Before(until) {
+			if had && was.n == arm.fromRound && time.Now().Before(arm.until) {
 				setMs(&r.suppressed, pane, x.n)
 				if r.interrupted == nil {
 					r.interrupted = map[string]bool{}
@@ -232,10 +239,12 @@ func (r *seenRounds) suppressDoneRound(pane string, round int64) bool {
 }
 
 // markInterruptedRound suppresses pane's "done" round and marks the pane as
-// interrupted ONLY when round > 0, pane is still at that exact originating
-// round, and pane has not moved to working/blocked. Must only be called
-// through Server.mayMarkRoundInterrupted.
-func (r *seenRounds) markInterruptedRound(pane string, round int64) bool {
+// interrupted ONLY when round > 0 and pane is still at that exact originating
+// round. When pane is currently working/blocked at round, it only arms the
+// immediate next transition out of round when armNext is true (explicit live
+// user Stop/Esc); otherwise working/blocked rounds are rejected. Must only be
+// called through Server.mayMarkRoundInterrupted.
+func (r *seenRounds) markInterruptedRound(pane string, round int64, armNext bool) bool {
 	if r == nil || pane == "" || round <= 0 {
 		return false
 	}
@@ -246,8 +255,16 @@ func (r *seenRounds) markInterruptedRound(pane string, round int64) bool {
 		return false
 	}
 	if x.status == herdr.StatusWorking || x.status == herdr.StatusBlocked {
+		if !armNext {
+			r.mu.Unlock()
+			return false
+		}
+		if r.suppressUntil == nil {
+			r.suppressUntil = map[string]suppressArm{}
+		}
+		r.suppressUntil[pane] = suppressArm{fromRound: round, until: time.Now().Add(20 * time.Second)}
 		r.mu.Unlock()
-		return false
+		return true
 	}
 	poked := false
 	if x.status == herdr.StatusDone && r.suppressed[pane] != x.n {
@@ -261,47 +278,13 @@ func (r *seenRounds) markInterruptedRound(pane string, round int64) bool {
 		r.interrupted[pane] = true
 		poked = true
 	}
+	delete(r.suppressUntil, pane)
 	poke := r.poke
 	r.mu.Unlock()
 	if poked && poke != nil {
 		poke()
 	}
 	return true
-}
-
-// suppressNextDone ensures the next "done" round (within ttl) for pane is
-// treated as interrupted (never "done"). If pane is already in "done", that
-// current round is suppressed immediately and marked interrupted.
-func (r *seenRounds) suppressNextDone(pane string, ttl time.Duration) {
-	if r == nil || pane == "" {
-		return
-	}
-	r.mu.Lock()
-	poked := false
-	if x, ok := r.at[pane]; ok && x.status == herdr.StatusDone && x.n != 0 {
-		if r.suppressed[pane] != x.n {
-			setMs(&r.suppressed, pane, x.n)
-			poked = true
-		}
-		if r.interrupted == nil {
-			r.interrupted = map[string]bool{}
-		}
-		if !r.interrupted[pane] {
-			r.interrupted[pane] = true
-			poked = true
-		}
-		delete(r.suppressUntil, pane)
-	} else {
-		if r.suppressUntil == nil {
-			r.suppressUntil = map[string]time.Time{}
-		}
-		r.suppressUntil[pane] = time.Now().Add(ttl)
-	}
-	poke := r.poke
-	r.mu.Unlock()
-	if poked && poke != nil {
-		poke()
-	}
 }
 
 // clearSuppress clears any pending next-done suppression and interrupted badge
@@ -330,13 +313,8 @@ func (r *seenRounds) isSuppressed(pane string, round int64) bool {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if round != 0 && r.suppressed[pane] == round {
+	if round > 0 && r.suppressed[pane] == round {
 		return true
-	}
-	if round == 0 {
-		if until, ok := r.suppressUntil[pane]; ok && time.Now().Before(until) {
-			return true
-		}
 	}
 	return false
 }

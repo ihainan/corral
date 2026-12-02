@@ -75,6 +75,9 @@ type bgPane struct {
 	failed      string        // the API error the turn read ended on (see failedIn)
 	failedFresh bool          // true only when failed is proven to belong to this turn (via prior UUID or turnStart baseline)
 	interrupted bool          // true when the latest turn ended via user interrupt ("[Request interrupted by user...]")
+	liveRead    bool          // true ONLY after probe() performed an actual live host log read for readRound
+	readRound   int64         // the exact round number whose live host log read produced the above fields
+	sawIdle     bool          // true once StatusIdle was observed after this pane's Done round
 }
 
 // bgProber is one herdr watcher's: of its Claude panes, what each left
@@ -101,6 +104,9 @@ type bgProber struct {
 	// back, no turn's end told meanwhile (two changes in one snapshot): the
 	// "finished" held back goes.
 	back func(pane string)
+	// onInterrupt: invoked after a live probe confirms an interrupt for round,
+	// routing through the server's whitelist gate (mayMarkRoundInterrupted).
+	onInterrupt func(pane string, round int64, ev doneDecisionEvidence)
 }
 
 // bgRecord is a log's last turn record: its uuid, and the subagents out.
@@ -150,9 +156,12 @@ func (p *bgProber) consider(pane, agent, status, session string, round int64) {
 	b := p.panes[pane]
 	ended := status == herdr.StatusDone || status == herdr.StatusIdle
 	if session == "" && ended && b != nil && strings.Contains(strings.ToLower(agent), "claude") {
-		// (Its session not told this time — the gateway's reading of it
-		// busy just now, say: what was known of the same turn stands.)
-		b.round = round
+		// (Its session not told this time — keep what was known, but NEVER
+		// overwrite b.round so a prior round's result cannot be rebound to a
+		// newer round.)
+		if status == herdr.StatusIdle {
+			b.sawIdle = true
+		}
 		return
 	}
 	if !strings.Contains(strings.ToLower(agent), "claude") || !convoUUID.MatchString(session) || !ended {
@@ -164,8 +173,19 @@ func (p *bgProber) consider(pane, agent, status, session string, round int64) {
 	}
 	session = strings.ToLower(session)
 	if b != nil && b.session == session {
-		b.round = round // (done, then idle: the same turn's end)
-		return
+		if status == herdr.StatusIdle {
+			// Done → Idle is the same turn's end: keep without re-reading and
+			// WITHOUT updating b.round.
+			b.sawIdle = true
+			return
+		}
+		if !b.sawIdle {
+			// Repeated Done snapshot for the same turn: keep WITHOUT rebinding
+			// b.round to any different round number.
+			return
+		}
+		// Done → Idle → Done (working snapshot missed in between): start a
+		// fresh live probe for the new Done round instead of reusing the old one.
 	}
 	if b != nil {
 		b.settle()
@@ -236,13 +256,29 @@ func (p *bgProber) failed(pane string, round int64) string {
 
 // interrupted reports whether the turn of round ended via user interrupt. After await.
 func (p *bgProber) interrupted(pane string, round int64) bool {
+	return p.interruptedEvidence(pane, round).allowedFor(round)
+}
+
+// interruptedEvidence returns honest whitelist evidence for a Claude Code
+// interrupt detected by bgProber. LiveRead is true ONLY when probe() actually
+// performed a live host log read for this exact round (b.liveRead &&
+// b.readRound == round && b.round == round && round > 0); any in-memory or
+// reused state reports LiveRead=false.
+func (p *bgProber) interruptedEvidence(pane string, round int64) doneDecisionEvidence {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	b := p.panes[pane]
-	if b == nil || (round != 0 && b.round != round) || b.state == bgChecking {
-		return false
+	if b == nil || b.state == bgChecking || !b.interrupted {
+		return doneDecisionEvidence{}
 	}
-	return b.interrupted
+	live := b.liveRead && round > 0 && b.readRound == round && b.round == round
+	return doneDecisionEvidence{
+		LiveRead: live,
+		Complete: live,
+		Positive: b.interrupted,
+		Round:    b.readRound,
+		Source:   "claude_bg_prober",
+	}
 }
 
 func (p *bgProber) setBack(f func(pane string)) {
@@ -257,7 +293,15 @@ func (p *bgProber) setPoke(f func()) {
 	p.mu.Unlock()
 }
 
-// decorate tells sum's agents what they left running.
+func (p *bgProber) setOnInterrupt(f func(pane string, round int64, ev doneDecisionEvidence)) {
+	p.mu.Lock()
+	p.onInterrupt = f
+	p.mu.Unlock()
+}
+
+// decorate tells sum's agents what they left running. It NEVER mutates
+// StatusDone to StatusIdle directly: interrupt suppression flows strictly
+// through the whitelist gate (mayMarkRoundInterrupted → seenRounds.withSeen).
 func (p *bgProber) decorate(sum *herdrSummary) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -271,9 +315,6 @@ func (p *bgProber) decorate(sum *herdrSummary) {
 				a.Bg, a.BgN, a.BgSince = b.state, b.n, b.since
 				if b.state == bgNone {
 					a.Failed = b.failed // (with subagents out, its turn is not over: not failed yet)
-				}
-				if b.interrupted && a.Status == herdr.StatusDone {
-					a.Status = herdr.StatusIdle
 				}
 			}
 		}
@@ -347,7 +388,13 @@ func (p *bgProber) once(ctx context.Context) {
 	got, err := p.read(rctx, sessions, tail)
 	cancel()
 	changed := false
+	type bgIntEv struct {
+		pane  string
+		round int64
+		ev    doneDecisionEvidence
+	}
 	var backs []string
+	var interrupts []bgIntEv
 	p.mu.Lock()
 	now = time.Now()
 	for pane, b := range due {
@@ -393,8 +440,20 @@ func (p *bgProber) once(ctx context.Context) {
 				}
 				changed = changed || !b.interrupted || b.state != bgNone
 				b.state, b.n, b.said, b.failed, b.failedFresh, b.interrupted = bgNone, 0, "", "", false, true
+				b.liveRead, b.readRound = true, b.round
 				b.due = now.Add(bgRecheck)
 				b.settle()
+				interrupts = append(interrupts, bgIntEv{
+					pane:  pane,
+					round: b.round,
+					ev: doneDecisionEvidence{
+						LiveRead: true,
+						Complete: true,
+						Positive: true,
+						Round:    b.round,
+						Source:   "claude_bg_prober",
+					},
+				})
 				continue
 			}
 			if err == nil && ok && !r.readErr {
@@ -419,8 +478,20 @@ func (p *bgProber) once(ctx context.Context) {
 				}
 				changed = changed || !b.interrupted || b.state != bgNone
 				b.state, b.n, b.said, b.failed, b.failedFresh, b.interrupted = bgNone, 0, "", "", false, true
+				b.liveRead, b.readRound = true, b.round
 				b.due = now.Add(bgRecheck)
 				b.settle()
+				interrupts = append(interrupts, bgIntEv{
+					pane:  pane,
+					round: b.round,
+					ev: doneDecisionEvidence{
+						LiveRead: true,
+						Complete: true,
+						Positive: true,
+						Round:    b.round,
+						Source:   "claude_bg_prober",
+					},
+				})
 				continue
 			}
 			b.tries++ // (the last turn's: this one's not written yet)
@@ -455,8 +526,22 @@ func (p *bgProber) once(ctx context.Context) {
 			fresh := !r.afterTurn && ((have && r.uuid != was) || (!b.turnStart.IsZero() && !r.ts.IsZero() && !r.ts.Before(b.turnStart)))
 			changed = changed || state != b.state || r.n != b.n || r.failed != b.failed || freshInterrupt != b.interrupted
 			b.state, b.n, b.said, b.failed, b.failedFresh, b.interrupted = state, r.n, r.said, r.failed, fresh, freshInterrupt
+			b.liveRead, b.readRound = true, b.round
 			b.due = now.Add(bgRecheck)
 			b.settle()
+			if freshInterrupt {
+				interrupts = append(interrupts, bgIntEv{
+					pane:  pane,
+					round: b.round,
+					ev: doneDecisionEvidence{
+						LiveRead: true,
+						Complete: true,
+						Positive: true,
+						Round:    b.round,
+						Source:   "claude_bg_prober",
+					},
+				})
+			}
 		}
 	}
 	// (Kept across turns, the pane at work meanwhile: what tells this turn's
@@ -479,8 +564,13 @@ func (p *bgProber) once(ctx context.Context) {
 			}
 		}
 	}
-	poke, back := p.poke, p.back
+	poke, back, onInt := p.poke, p.back, p.onInterrupt
 	p.mu.Unlock()
+	if onInt != nil {
+		for _, it := range interrupts {
+			onInt(it.pane, it.round, it.ev)
+		}
+	}
 	if changed && poke != nil {
 		poke()
 	}
