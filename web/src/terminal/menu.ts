@@ -341,12 +341,27 @@ export function devinAsk(text: string): DevinAsk | null {
         ? 'edit'
         : 'tool'
 
-  const options: Choice[] = rows.map((r, k) => ({
-    key: String(k + 1),
-    label: r.label.length > maxLabel ? r.label.slice(0, maxLabel - 1) + '…' : r.label,
-    ...(r.scope ? { desc: r.scope } : {}),
-    keys: [...Array<string>(Math.abs(k - at)).fill(k > at ? 'down' : 'up'), 'enter'],
-  }))
+  const options: Choice[] = rows.map((r, k) => {
+    let rawLabel = r.label
+    if (/^allow$/i.test(rawLabel)) {
+      if (r.scopeLevel && !/^once$/i.test(r.scopeLevel)) {
+        rawLabel = `Allow (${r.scopeLevel})`
+      } else if (
+        !r.scopeLevel &&
+        r.scope &&
+        /\b(always|permanent|session|workspace|project|directory|forever)\b/i.test(r.scope) &&
+        !/^once\b/i.test(r.scope)
+      ) {
+        rawLabel = `Allow (${r.scope})`
+      }
+    }
+    return {
+      key: String(k + 1),
+      label: rawLabel.length > maxLabel ? rawLabel.slice(0, maxLabel - 1) + '…' : rawLabel,
+      ...(r.scope ? { desc: r.scope } : {}),
+      keys: [...Array<string>(Math.abs(k - at)).fill(k > at ? 'down' : 'up'), 'enter'],
+    }
+  })
   return { kind, title, lines: bodyLines, options, selected: at, canEdit, ...(hasScopeSelector ? { hasScopeSelector: true } : {}) }
 }
 
@@ -373,8 +388,8 @@ function codexLines(text: string): string[] | null {
   const rest = tail.replace(codexHint, ' ').replace(/[|·\s]+|\bor\b/gi, '')
   return !rest ? lines.slice(0, end) : null
 }
-// (0.167's: "enter select · esc back", 0.172's: "enter continue · esc back", no "to", "·" between.)
-const codexHint = /(?:press\s+)?(?:tab|enter|esc|space|←\/→|↑\/↓)\s+(?:to\s+)?(?:add\s+notes|submit(?:\s+(?:all|answer))?|navigate(?:\s+questions)?|interrupt|confirm|continue|cancel|go\s+back|back|select(?:\s+(?!or\b)(?!esc\b)[a-z]+){0,3})\b/gi
+// (0.167's: "enter select · esc back", 0.172's: "enter continue · esc back", "enter continue · esc skip", no "to", "·" between.)
+const codexHint = /(?:press\s+)?(?:tab|enter|esc|space|←\/→|↑\/↓)\s+(?:to\s+)?(?:add\s+notes|submit(?:\s+(?:all|answer))?|navigate(?:\s+questions)?|interrupt|confirm|continue|cancel|skip|go\s+back|back|select(?:\s+(?!or\b)(?!esc\b)[a-z]+){0,3})\b/gi
 
 // The question asked over a menu on the screen: the line above it that
 // asks (ends in a question mark), else "".
@@ -550,7 +565,7 @@ export function promptBlock(text: string): { head: string; lines: string[]; reas
 // request_user_input's ("Question i/n", its words). Looked for only within
 // the menu's own block: a line of the conversation above it ("• …", the
 // person's "› …") ends the search. Null: not told apart.
-export type CodexAsk = { kind: 'run' | 'edits' | 'trust'; question: string; lines: string[]; reason?: string } | { kind: 'question'; question: string; index: number; total: number }
+export type CodexAsk = { kind: 'run' | 'edits' | 'trust' | 'update'; question: string; lines: string[]; reason?: string } | { kind: 'question'; question: string; index: number; total: number }
 export function codexAsk(text: string): CodexAsk | null {
   const lines = codexLines(text)
   if (!lines) return null
@@ -599,6 +614,17 @@ export function codexAsk(text: string): CodexAsk | null {
         pathLines.unshift(above)
       }
       found = { kind: 'trust', question: tr[1], lines: pathLines, ...(after ? { reason: after } : {}) }
+      continue
+    }
+    // Codex startup update dialog:
+    //   Update available · 0.172.0 → 0.173.0
+    //   › 1. Update now (runs `npm install -g @openai/codex`)
+    //     2. Skip
+    //     3. Skip until next version
+    const up = /^(?:[✨⚡⬆]\s*)?(Update available(?:\s*(?:[·!:]\s*\S.*))?)$/i.exec(l)
+    if (up) {
+      const extra = body(i + 1).map((x) => x.trim()).filter(Boolean)
+      found = { kind: 'update', question: up[1].trim(), lines: extra }
     }
   }
   return found

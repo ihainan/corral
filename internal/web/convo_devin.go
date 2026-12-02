@@ -56,7 +56,7 @@ dv_inter() {
     END { if (ok) print 1 }'
 }
 dv_fds() {
-  dvsid= dvdb= dvn=0
+  dvsid= dvdb= dvdir= dvn=0
   for fd in "$1"/fd/*; do
     l=$(readlink "$fd" 2>/dev/null) || continue
     case $l in
@@ -64,11 +64,11 @@ dv_fds() {
     */devin/cli/session_locks/*.lock)
       id=${l##*/}; id=${id%.lock}
       case $id in ''|*[!a-z0-9-]*) continue;; esac
-      [ "$id" = "$dvsid" ] || { dvsid=$id; dvn=$((dvn + 1)); } ;;
+      [ "$id" = "$dvsid" ] || { dvsid=$id; dvdir=${l%/session_locks/*}; dvn=$((dvn + 1)); } ;;
     */devin/cli/sessions.db) dvdb=$l;;
     esac
   done
-  [ "$dvn" -le 1 ] || dvsid=
+  [ "$dvn" -le 1 ] || { dvsid=; dvdir=; }
 }
 `
 
@@ -80,20 +80,23 @@ const devinLocateSh = `
 for d in $devins; do
   pid=${d#/proc/}
   [ -n "$(dv_inter "$pid")" ] || continue
-  sid= log=
+  sid= log= dir=
   for k in $devins; do
     [ "$k" = "$d" ] && continue
     ppid_of "${k#/proc/}"
     [ "$pp" = "$pid" ] || continue
     dv_fds "$k"
     [ -n "$dvsid" ] || continue
-    sid=$dvsid log=$dvdb
+    sid=$dvsid log=$dvdb dir=$dvdir
   done
   if [ -z "$sid" ]; then
     sid=00000000-0000-0000-0000-000000000000
-  fi
-  if [ -z "$log" ]; then
-    f="${XDG_DATA_HOME:-$HOME/.local/share}/devin/cli/sessions.db"
+    if [ -z "$log" ]; then
+      f="${XDG_DATA_HOME:-$HOME/.local/share}/devin/cli/sessions.db"
+      case $f in *"$nl"*) ;; *) [ -f "$f" ] && log=$f;; esac
+    fi
+  elif [ -z "$log" ] && [ -n "$dir" ]; then
+    f="$dir/sessions.db"
     case $f in *"$nl"*) ;; *) [ -f "$f" ] && log=$f;; esac
   fi
   stat_of "$pid" || continue
@@ -498,6 +501,7 @@ type dvRead struct {
 func dvRows(out []byte) (r dvRead, tip int64, reset, ok bool) {
 	var b bytes.Buffer
 	var head []byte // (the session's own line: kept over a reset)
+	sawDone := false
 	for _, l := range bytes.Split(out, []byte("\n")) {
 		var x struct {
 			K    string `json:"k"`
@@ -518,7 +522,10 @@ func dvRows(out []byte) (r dvRead, tip int64, reset, ok bool) {
 			}
 			r.errCode = code
 			return r, 0, false, true
+		case "none":
+			sawDone = true
 		case "cur":
+			sawDone = true
 			if x.Tip >= 0 {
 				tip = x.Tip
 			}
@@ -535,6 +542,10 @@ func dvRows(out []byte) (r dvRead, tip int64, reset, ok bool) {
 			b.Write(l)
 			b.WriteByte('\n')
 		}
+	}
+	if !sawDone {
+		r.errCode = "empty_output"
+		return r, 0, false, true
 	}
 	r.lines = append(head, b.Bytes()...)
 	return r, tip, reset, true

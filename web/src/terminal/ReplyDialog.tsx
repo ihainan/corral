@@ -352,7 +352,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
                       {o.desc && <span className="reply-desc">{o.desc}</span>}
                       {lasts && (
                         <span className={'reply-desc ' + (danger ? 'is-danger' : 'is-lasting')}>
-                          {t(confirm.asked === o.key ? (danger ? 'convo.askDangerConfirm' : 'convo.askConfirm') : danger ? 'convo.askDanger' : lasts === 'rule' ? 'convo.askRule' : 'convo.askMode')}
+                          {t(confirm.asked === o.key ? (danger ? 'convo.askDangerConfirm' : 'convo.askConfirm') : danger ? 'convo.askDanger' : lasts === 'rule' ? 'convo.askRule' : lasts === 'install' ? 'convo.askInstall' : 'convo.askMode')}
                         </span>
                       )}
                     </span>
@@ -834,20 +834,24 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
     // (Its end: what it asks is drawn last, at the bottom of the screen.)
     if (pre.current) pre.current.scrollTop = pre.current.scrollHeight
   }, [screen, shown, !block])
-  // When the log already has an unfinished AskUserQuestion/ExitPlanMode, Claude
-  // Code may briefly show "Waiting for permission…" or its bare input box before
-  // painting the dialog. Hold off mounting PanelWindow briefly while fast-polling
-  // so herdr's direct pane attach does not trigger a 134->71->134 resize storm.
+  // While an approval/question/trust dialog is first opening, the agent's
+  // session file or herdr status may flip to waiting before the terminal screen
+  // has finished painting the prompt and its choices. Hold off showing raw
+  // terminal fallback (and dangerous bare "Press Enter" buttons) briefly while
+  // fast-polling until choices or a settled dialog footer appear.
   const waitingPaint =
     !!screen &&
     !structured &&
+    !block &&
+    !cx &&
+    !dv &&
+    !folds(screen) &&
     !failed &&
     sent === null &&
-    (logAsks || (!!call && !call.done && call.name === 'ExitPlanMode')) &&
     opts.length === 0 &&
-    !/Enter to (?:select|confirm)|Esc to cancel|Review your answers|Would you like to proceed\?/i.test(screen.text)
+    !/Enter to (?:select|confirm|continue)|Esc to cancel|Esc to skip|Review your answers|Would you like to proceed\?|Tab to amend|↑↓ select|↑\/↓ Navigate/i.test(screen.text)
   const [paintGaveUp, setPaintGaveUp] = useState(false)
-  const paintKey = call?.id ?? ''
+  const paintKey = waitSince ? `@${waitSince}` : (call?.id ?? pending?.id ?? target.key)
   useEffect(() => {
     setPaintGaveUp(false)
   }, [paintKey])
@@ -860,15 +864,13 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
     const reread = () => {
       if (!stopped && !document.hidden) void loadNow.current()
     }
-    const t1 = setTimeout(reread, 250)
-    const t2 = setTimeout(reread, 650)
+    const timers = [250, 600, 1100, 1800, 2600].map((ms) => setTimeout(reread, ms))
     const giveUp = setTimeout(() => {
       if (!stopped) setPaintGaveUp(true)
-    }, 1200)
+    }, 3500)
     return () => {
       stopped = true
-      clearTimeout(t1)
-      clearTimeout(t2)
+      for (const tm of timers) clearTimeout(tm)
       clearTimeout(giveUp)
     }
   }, [settlingAsk, active])
@@ -917,7 +919,7 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
     else confirm.choose(k)
   })
   if (sent !== null) return <p className="convo-ask-sent" role="status">{t('convo.answeredHere')}</p>
-  if (settlingAsk) return <p className="convo-ask-sent" role="status">{t('common.loading')}</p>
+  if (settlingAsk || (!screen && !failed)) return <p className="convo-ask-sent" role="status">{t('common.loading')}</p>
   // (What it asks not made out: the terminal itself, with its colours and its
   // layout, keys going to it. Not the words of a screen and two buttons: that
   // was a third way of showing it, worse than either.)
@@ -1052,7 +1054,7 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
                       {o.desc && <span className="convo-ask-desc">{o.desc}</span>}
                       {lasts && (
                         <span className={'convo-ask-desc ' + (danger ? 'is-danger' : 'is-lasting')}>
-                          {t(confirm.asked === o.key ? (danger ? 'convo.askDangerConfirm' : 'convo.askConfirm') : danger ? 'convo.askDanger' : lasts === 'rule' ? 'convo.askRule' : 'convo.askMode')}
+                          {t(confirm.asked === o.key ? (danger ? 'convo.askDangerConfirm' : 'convo.askConfirm') : danger ? 'convo.askDanger' : lasts === 'rule' ? 'convo.askRule' : lasts === 'install' ? 'convo.askInstall' : 'convo.askMode')}
                         </span>
                       )}
                     </span>

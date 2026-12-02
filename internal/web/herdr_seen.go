@@ -77,10 +77,13 @@ type seenRounds struct {
 	// suppressed: pane → round of "done" that must stay idle (interrupted turn
 	// or startup/trust dialog, never "done"). suppressUntil arms suppression
 	// for the next "done" round; startupWait marks a pane currently blocked on
-	// a trust/startup dialog.
+	// a trust/startup dialog; hadActivity records panes that already had a real
+	// session, completed turn, or user message so a later tool approval missing
+	// agent_session in herdr is never mistaken for a startup trust prompt.
 	suppressed    map[string]int64
 	suppressUntil map[string]time.Time
 	startupWait   map[string]bool
+	hadActivity   map[string]bool
 }
 
 // seenCheck: a round of "done" whose log is read for, and its mark when
@@ -151,6 +154,12 @@ func (r *seenRounds) next(pane, status, session, mark string) seenRound {
 	r.n++
 	x := seenRound{status: status, session: session, n: r.n, mark: mark}
 	r.at[pane] = x
+	if session != "" || status == herdr.StatusDone {
+		if r.hadActivity == nil {
+			r.hadActivity = map[string]bool{}
+		}
+		r.hadActivity[pane] = true
+	}
 	delete(r.quiet, pane) // (of a round over)
 	if had && was.status == herdr.StatusBlocked && status != herdr.StatusBlocked && r.startupWait[pane] {
 		delete(r.startupWait, pane)
@@ -203,6 +212,7 @@ func (r *seenRounds) forget(pane string) {
 	delete(r.suppressed, pane)
 	delete(r.suppressUntil, pane)
 	delete(r.startupWait, pane)
+	delete(r.hadActivity, pane)
 }
 
 // noteStartupWait marks pane as currently waiting on a startup/trust dialog so
@@ -216,6 +226,36 @@ func (r *seenRounds) noteStartupWait(pane string) {
 		r.startupWait = map[string]bool{}
 	}
 	r.startupWait[pane] = true
+	r.mu.Unlock()
+}
+
+// noteStartupWaitIfFresh marks pane as waiting on a startup dialog only when
+// the pane has not yet established a session or completed/started real work.
+// Prevents a mid-session tool approval whose herdr snapshot omits agent_session
+// from being misclassified as a startup trust prompt.
+func (r *seenRounds) noteStartupWaitIfFresh(pane, session string) {
+	if r == nil || pane == "" || session != "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.hadActivity[pane] || r.at[pane].session != "" {
+		return
+	}
+	if r.startupWait == nil {
+		r.startupWait = map[string]bool{}
+	}
+	r.startupWait[pane] = true
+}
+
+// clearStartupWait clears startupWait for pane once the screen is classified
+// as a real approval/question/plan rather than a startup confirmation dialog.
+func (r *seenRounds) clearStartupWait(pane string) {
+	if r == nil || pane == "" {
+		return
+	}
+	r.mu.Lock()
+	delete(r.startupWait, pane)
 	r.mu.Unlock()
 }
 
@@ -256,6 +296,10 @@ func (r *seenRounds) clearSuppress(pane string) {
 	r.mu.Lock()
 	delete(r.suppressUntil, pane)
 	delete(r.startupWait, pane)
+	if r.hadActivity == nil {
+		r.hadActivity = map[string]bool{}
+	}
+	r.hadActivity[pane] = true
 	r.mu.Unlock()
 }
 

@@ -1151,10 +1151,11 @@ func isDevinApprovalChrome(s string) bool {
 		strings.HasPrefix(s, "✱") || strings.HasPrefix(s, "↓")
 }
 
-// devinApprovalSelectedLabel extracts the currently highlighted option's label
-// (stripped of any trailing two-space or arrow scope) from a Devin approval screen.
-// Mirrors convo.DevinApprovalSelectedLabel and devinApprovalSelectedPipe.
-func devinApprovalSelectedLabel(raw []byte) (string, bool) {
+// devinApprovalSelectedTarget extracts the currently highlighted option's
+// canonical target (label alone when no scope is shown, or
+// "<label>\t<normalized scope>" when a scope is present) from a Devin approval
+// screen. Mirrors convo.DevinApprovalSelectedTarget and devinApprovalSelectedPipe.
+func devinApprovalSelectedTarget(raw []byte) (string, bool) {
 	s := strings.NewReplacer("\x00", "", "\r", "").Replace(string(raw))
 	s = panelSGRRe.ReplaceAllString(s, "")
 	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
@@ -1190,9 +1191,9 @@ func devinApprovalSelectedLabel(raw []byte) (string, bool) {
 	}
 	optCount := 0
 	selectedCount := 0
-	selectedLabel := ""
+	selectedTarget := ""
 	hasAllowOrDeny := false
-	contCount := 0
+	var cont []string
 	for i := optEnd; i >= 0 && optCount < 8; i-- {
 		row := strings.TrimRight(lines[i], " \t")
 		if row == "" {
@@ -1204,41 +1205,88 @@ func devinApprovalSelectedLabel(raw []byte) (string, bool) {
 			text = m[1]
 			selected = true
 			selectedCount++
-			contCount = 0
 		} else if m := dvPlainOptRe.FindStringSubmatch(row); m != nil {
 			if isDevinApprovalChrome(m[1]) {
 				break
 			}
 			text = m[1]
-			contCount = 0
-		} else if m := dvOptContRe.FindStringSubmatch(row); m != nil && !isDevinApprovalChrome(m[1]) && contCount < 2 {
-			contCount++
+		} else if m := dvOptContRe.FindStringSubmatch(row); m != nil && !isDevinApprovalChrome(m[1]) && len(cont) < 2 {
+			cont = append([]string{m[1]}, cont...)
 			continue
 		} else {
 			break
 		}
+		if len(cont) > 0 {
+			text = text + "  " + strings.Join(cont, " ")
+			cont = nil
+		}
 		label := text
+		scope := ""
 		splitAt := -1
+		scopeStart := -1
 		if loc := dvScopeSplitRe.FindStringIndex(text); loc != nil {
-			splitAt = loc[0]
+			splitAt, scopeStart = loc[0], loc[1]
 		}
 		if aloc := dvScopeArrowRe.FindStringIndex(text); aloc != nil && (splitAt < 0 || aloc[0] < splitAt) {
 			splitAt = aloc[0]
+			scopeStart = strings.Index(text[aloc[0]:], "←") + aloc[0]
 		}
 		if splitAt >= 0 {
 			label = strings.TrimSpace(text[:splitAt])
+			scope = strings.Join(strings.Fields(text[scopeStart:]), " ")
 		}
 		low := strings.ToLower(label)
 		if low == "allow" || low == "deny" || strings.HasPrefix(low, "allow ") {
 			hasAllowOrDeny = true
 		}
 		if selected {
-			selectedLabel = label
+			if scope != "" {
+				selectedTarget = label + "\t" + scope
+			} else {
+				selectedTarget = label
+			}
 		}
 		optCount++
 	}
-	if optCount < 2 || selectedCount != 1 || !hasAllowOrDeny || selectedLabel == "" {
+	if optCount < 2 || selectedCount != 1 || !hasAllowOrDeny || selectedTarget == "" {
 		return "", false
 	}
-	return selectedLabel, true
+	return selectedTarget, true
+}
+
+var dvBroadScopeRe = regexp.MustCompile(`(?i)\b(?:always|session|workspace|project|directory|permanent|forever)\b`)
+
+// devinApprovalTargetMatches checks whether live screen selection target sel
+// (as returned by devinApprovalSelectedTarget) matches the expected want target.
+// When want carries a scope ("<label>\t<scope>"), requires exact equality so
+// any scope change (e.g. Once -> Always) is rejected. When want is a bare label
+// (3000.15.14 when cursor started on another row and Allow's tool hint wasn't
+// shown yet), accepts a benign tool hint (e.g. "Write(~/proj)") on the same
+// label but still rejects any scope selector ("←") or broad/permanent scope.
+func devinApprovalTargetMatches(sel, want string) bool {
+	if sel == want {
+		return true
+	}
+	if strings.ContainsRune(want, '\t') {
+		return false
+	}
+	selLabel, selScope, hasScope := strings.Cut(sel, "\t")
+	if !hasScope || selLabel != want {
+		return false
+	}
+	if strings.Contains(selScope, "←") || dvBroadScopeRe.MatchString(selScope) {
+		return false
+	}
+	return true
+}
+
+func devinApprovalSelectedLabel(raw []byte) (string, bool) {
+	target, ok := devinApprovalSelectedTarget(raw)
+	if !ok {
+		return "", false
+	}
+	if label, _, hasScope := strings.Cut(target, "\t"); hasScope {
+		return label, true
+	}
+	return target, true
 }

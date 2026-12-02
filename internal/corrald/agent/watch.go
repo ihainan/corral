@@ -967,11 +967,11 @@ func (w *Watcher) agentLogSignature(pid, pidDir, kind string) string {
 		}
 		return sid + "\x00" + logPath
 	case "devin":
-		sid, db := w.loc.dvFds(pidDir)
-		if sid == "" && db == "" {
+		sid, db, dir := w.loc.dvFds(pidDir)
+		if sid == "" && db == "" && dir == "" {
 			return ""
 		}
-		return sid + "\x00" + db
+		return sid + "\x00" + db + "\x00" + dir
 	case "pi":
 		cwd := piTrimTrailingSlash(w.loc.linkOf(filepath.Join(pidDir, "cwd"), 1024))
 		sessDir, flat := w.loc.piResolveDir(pidDir, cwd)

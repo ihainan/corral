@@ -1329,7 +1329,7 @@ func (l *Locator) dvInter(pid string) bool {
 	return true
 }
 
-func (l *Locator) dvFds(pidDir string) (dvsid, dvdb string) {
+func (l *Locator) dvFds(pidDir string) (dvsid, dvdb, dvdir string) {
 	dvn := 0
 	for _, link := range l.listFDLinks(pidDir) {
 		if strings.ContainsRune(link, '\n') {
@@ -1346,6 +1346,7 @@ func (l *Locator) dvFds(pidDir string) (dvsid, dvdb string) {
 			}
 			if id != dvsid {
 				dvsid = id
+				dvdir = link[:idx+len("/devin/cli")]
 				dvn++
 			}
 		} else if strings.HasSuffix(link, "/devin/cli/sessions.db") {
@@ -1354,8 +1355,9 @@ func (l *Locator) dvFds(pidDir string) (dvsid, dvdb string) {
 	}
 	if dvn > 1 {
 		dvsid = ""
+		dvdir = ""
 	}
-	return dvsid, dvdb
+	return dvsid, dvdb, dvdir
 }
 
 func isDevinLockID(s string) bool {

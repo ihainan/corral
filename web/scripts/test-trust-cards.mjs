@@ -13,7 +13,7 @@ const loadTS = async (rel, patch = (s) => s) => {
 
 const askData = JSON.parse(readFileSync(fileURLToPath(new URL('../src/terminal/askTextData.json', import.meta.url)), 'utf8'))
 const { choices, codexAsk, promptBlock, question } = await loadTS('../src/terminal/menu.ts')
-const { choiceText, questionText } = await loadTS('../src/terminal/askText.ts', (s) =>
+const { choiceText, lasting, questionText } = await loadTS('../src/terminal/askText.ts', (s) =>
   s
     .replace("import { getLang, t } from '../i18n'", "const getLang = () => 'zh-CN'; const t = (k) => k;")
     .replace("import askTextData from './askTextData.json'", `const askTextData = ${JSON.stringify(askData)};`),
@@ -104,5 +104,43 @@ assert.match(recSrc, /remeasureTerminalOnFontLoad\(/, 'Recordings terminal must 
 assert.match(termCSS, /\.xterm\s*\{[^}]*font-variant-ligatures:\s*none;[^}]*font-kerning:\s*none;[^}]*letter-spacing:\s*0;/, '.xterm must disable ligatures/kerning and reset letter-spacing')
 assert.match(termCSS, /\.convo-panelwin-screen\s*\{[^}]*font-variant-ligatures:\s*none;[^}]*font-kerning:\s*none;[^}]*letter-spacing:\s*0;/, '.convo-panelwin-screen must disable ligatures/kerning and reset letter-spacing')
 assert.match(appCSS, /\.reply-screen\s*\{[^}]*font-variant-ligatures:\s*none;[^}]*font-kerning:\s*none;[^}]*letter-spacing:\s*0;/, '.reply-screen must disable ligatures/kerning and reset letter-spacing')
+
+// 4. Codex 0.172 startup update dialog -> Chinese option card with local-install warning.
+const codexUpScreen = fixture('codex-0.172-update.txt')
+const codexUpOpts = choices(codexUpScreen, 'codex')
+assert.deepEqual(
+  codexUpOpts.map((o) => ({ key: o.key, label: o.label })),
+  [
+    { key: '1', label: 'Update now (runs `npm install -g @openai/codex`)' },
+    { key: '2', label: 'Skip' },
+    { key: '3', label: 'Skip until next version' },
+  ],
+)
+const cxUp = codexAsk(codexUpScreen)
+assert.ok(cxUp && cxUp.kind === 'update', 'Codex 0.172 update dialog must be parsed by codexAsk')
+assert.equal(questionText(cxUp.question), '有新版本可更新（0.172.0 → 0.173.0）')
+assert.equal(choiceText(codexUpOpts[0].label).text, '立即更新（会运行 npm install -g @openai/codex）')
+assert.equal(choiceText(codexUpOpts[1].label).text, '跳过')
+assert.equal(choiceText(codexUpOpts[2].label).text, '这个版本不再提示')
+assert.equal(lasting(codexUpOpts[0].label), 'install', 'Update now must flag local install modification and require confirm')
+assert.equal(lasting(codexUpOpts[1].label), undefined)
+assert.equal(lasting(codexUpOpts[2].label), undefined)
+
+// 5. Claude Code 2.1.334 Bash approval (with auto-mode tip & new options).
+const claudeAppScreen = fixture('claude-approval-2.1.334.txt')
+const claudeAppOpts = choices(claudeAppScreen, 'claude')
+assert.equal(claudeAppOpts.length, 4)
+assert.equal(choiceText(claudeAppOpts[0].label).text, '允许这一次')
+assert.equal(choiceText(claudeAppOpts[1].label).text, '允许，以后在这个项目里访问 /work/proj 不再问')
+assert.equal(choiceText(claudeAppOpts[2].label).text, '允许，并切到自动模式')
+assert.equal(choiceText(claudeAppOpts[3].label).text, '拒绝')
+const claudeAppBlock = promptBlock(claudeAppScreen)
+assert.ok(claudeAppBlock && claudeAppBlock.head === 'Bash command', 'Claude 2.1.334 approval must parse promptBlock')
+assert.equal(question(claudeAppScreen), 'Do you want to proceed?')
+
+// 6. Approval card amend input height & bottom button clipping guards (CSS).
+assert.match(termCSS, /\.convo-ask-amend \.input\s*\{[^}]*flex:\s*none;[^}]*min-height:\s*36px;/, 'amend input must override flex:1 in column layout so it is not squashed to 23px')
+assert.match(termCSS, /@media \(pointer: coarse\)\s*\{\s*\.convo-ask-amend \.input\s*\{\s*min-height:\s*44px;/, 'amend input must be 44px tall on touch devices')
+assert.match(termCSS, /\.convo-dock-ask > \*\s*\{\s*flex:\s*none;\s*\}/, 'dock ask card must not shrink and clip its bottom action row')
 
 console.log('trust cards & embedded terminal spacing tests: ok')

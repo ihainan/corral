@@ -2637,6 +2637,12 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	}
 	st := s.convos.get(key)
 	defer st.done()
+	var postUnlock []func()
+	defer func() {
+		for _, fn := range postUnlock {
+			fn()
+		}
+	}()
 	reqStart := time.Now()
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -2715,7 +2721,11 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if st.reason == convoNoLog && st.bind != nil && st.agent == "devin" && !st.sub {
-			if s.devinWaits(ctx, sess, st) {
+			waits, notifyFn := s.devinWaits(ctx, sess, st)
+			if notifyFn != nil {
+				postUnlock = append(postUnlock, notifyFn)
+			}
+			if waits {
 				ans.AgentStatus, ans.WaitingFor = "waiting", "permission prompt"
 			}
 		}
@@ -2775,7 +2785,11 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 		st.agyQueued = nil
 	}
 	if st.agent == "devin" && st.bind != nil && !st.sub && (sess.CurrentPersistence() == "herdr" || ((st.status == "busy" || st.status == "" || st.dvWait) && (st.dvWait || st.grewAt.IsZero() || time.Since(st.grewAt) >= 1500*time.Millisecond))) {
-		if s.devinWaits(ctx, sess, st) {
+		waits, notifyFn := s.devinWaits(ctx, sess, st)
+		if notifyFn != nil {
+			postUnlock = append(postUnlock, notifyFn)
+		}
+		if waits {
 			st.status = "waiting:permission prompt"
 		}
 	}

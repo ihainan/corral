@@ -18,26 +18,39 @@ export function normalizeDraftCompare(s: string): string {
   return s.replace(/\s+/g, ' ').trim()
 }
 
+const ZERO_SESSION = '00000000-0000-0000-0000-000000000000'
+
+function sameInterruptBind(recentBind: string, bind: string): boolean {
+  if (!recentBind || !bind) return false
+  if (recentBind === bind) return true
+  // First-turn interrupt before session UUID was assigned: match pane/pid/start.
+  if (recentBind.endsWith(' ' + ZERO_SESSION)) {
+    const prefix = recentBind.slice(0, -(ZERO_SESSION.length))
+    return bind.startsWith(prefix)
+  }
+  return false
+}
+
 // isInterruptedReturnedDraft reports whether a Claude Code terminal box_draft
-// matches the message that was just interrupted on the same bound process.
+// matches the exact message that was just interrupted on the same bound process.
+// Never matches truncated drafts or partial prefixes so user edits are preserved.
 export function isInterruptedReturnedDraft(input: {
   agent?: string
   bind: string
   draft?: string
+  truncated?: boolean
   recent: RecentInterrupt | null
   now?: number
 }): boolean {
-  const { agent, bind, draft, recent, now = Date.now() } = input
+  const { agent, bind, draft, truncated, recent, now = Date.now() } = input
   if ((agent ?? 'claude') !== 'claude') return false
-  if (!recent || !bind || recent.bind !== bind) return false
+  if (!recent || !sameInterruptBind(recent.bind, bind)) return false
   if (now - recent.at > INTERRUPT_DRAFT_WINDOW_MS || now < recent.at - 1000) return false
+  if (truncated) return false
   const got = normalizeDraftCompare(draft ?? '')
   const sent = normalizeDraftCompare(recent.text)
   if (!got || !sent) return false
-  if (got === sent) return true
-  // Backend clips box_draft.text at 200 chars (possibly with trailing ellipsis).
-  const prefix = got.endsWith('…') ? got.slice(0, -1).trimEnd() : got
-  return prefix.length >= 80 && sent.startsWith(prefix)
+  return got === sent
 }
 
 const isInterruptNoteText = (s?: string) =>
@@ -50,10 +63,15 @@ export interface EntryLikeForInterrupt {
   parts: { text?: string }[]
 }
 
+function entryUserText(e: EntryLikeForInterrupt): string {
+  return normalizeDraftCompare(e.parts.map((p) => p.text ?? '').join('\n'))
+}
+
 // shouldShowLocalInterruptNote reports whether the UI should display a local
 // "[Request interrupted by user]" note because the user just interrupted this
 // bound process and the agent's log did not write an explicit interrupt note
-// (e.g. Claude Code interrupted before writing one and restoring the prompt).
+// (e.g. Claude Code 2.1.334 interrupted before producing output, leaving only
+// the lone user message with no assistant reply and no interrupted marker).
 export function shouldShowLocalInterruptNote(input: {
   bind: string
   recent: RecentInterrupt | null
@@ -61,12 +79,39 @@ export function shouldShowLocalInterruptNote(input: {
   working: boolean
 }): boolean {
   const { bind, recent, entries, working } = input
-  if (!recent || !bind || recent.bind !== bind || working) return false
+  if (!recent || !sameInterruptBind(recent.bind, bind) || working) return false
+  const sentNorm = normalizeDraftCompare(recent.text)
+  let usersAfter = 0
+  let matchedLateUserSeq: number | null = null
   for (let i = entries.length - 1; i >= 0; i--) {
     const e = entries[i]
     if (e.gone) continue
-    if (e.seq > recent.afterSeq && e.role === 'user') return false
-    if (e.seq >= recent.afterSeq && e.role === 'note' && e.parts.some((p) => isInterruptNoteText(p.text))) return false
+    if (e.seq >= recent.afterSeq && e.role === 'note' && e.parts.some((p) => isInterruptNoteText(p.text))) {
+      return false
+    }
+    if (e.seq > recent.afterSeq && e.role === 'assistant') {
+      // A real assistant reply arrived after the interrupt: normal completed turn.
+      return false
+    }
+    if (e.seq > recent.afterSeq && e.role === 'user') {
+      usersAfter++
+      // Allow the interrupted turn's own user message arriving in the log
+      // slightly after press('stop') was clicked, provided it matches the
+      // interrupted message text and has no assistant reply after it.
+      if (usersAfter === 1 && sentNorm && entryUserText(e) === sentNorm) {
+        matchedLateUserSeq = e.seq
+      } else {
+        return false
+      }
+    }
+  }
+  if (matchedLateUserSeq !== null) {
+    // Double-check no assistant entry exists after that late-arriving user message.
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const e = entries[i]
+      if (e.gone || e.seq <= matchedLateUserSeq) continue
+      if (e.role === 'assistant') return false
+    }
   }
   return true
 }

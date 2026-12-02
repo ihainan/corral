@@ -194,4 +194,28 @@ assert.equal(dvNarrow16.options.length, 3)
 assert.equal(dvNarrow16.options[0].label, 'Allow')
 assert.equal(dvNarrow16.options[0].desc, 'Once · Exec(touch)')
 
+// Round-2 fixture (11-approve-exec-r2.txt) & P1 scope-aware button label/confirm:
+// When scope is Always / Session / Workspace (not Once), the button must NEVER
+// say "允许这一次" and must require lasting double-confirmation!
+const r2Once = fixture('11-approve-exec-r2.txt')
+const dvR2Once = devinAsk(r2Once)
+assert.ok(dvR2Once, 'r2 approval fixture must be parsed')
+assert.equal(dvR2Once.options[0].label, 'Allow')
+assert.equal(choiceText(dvR2Once.options[0].label).text, '允许这一次')
+assert.equal(lasting(dvR2Once.options[0].label), undefined)
+
+for (const [scope, wantZh] of [
+  ['Always', '始终允许（永久）'],
+  ['Session', '本次会话内始终允许'],
+  ['Workspace', '此工作区内始终允许'],
+]) {
+  const widened = r2Once.replace('→ Once', `→ ${scope}`)
+  const parsed = devinAsk(widened)
+  assert.ok(parsed, `widened ${scope} approval must parse`)
+  assert.equal(parsed.options[0].label, `Allow (${scope})`)
+  assert.equal(choiceText(parsed.options[0].label).text, wantZh)
+  assert.notEqual(choiceText(parsed.options[0].label).text, '允许这一次')
+  assert.equal(lasting(parsed.options[0].label), 'rule', `Allow (${scope}) must require lasting confirmation`)
+}
+
 console.log('devin chat, approval & model tests: ok')

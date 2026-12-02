@@ -667,7 +667,7 @@ func (r *gatedRun) front() bool {
 			if loc.ppidOf(kpid) != r.pidStr {
 				continue
 			}
-			dvsid, _ := loc.dvFds(kdir)
+			dvsid, _, _ := loc.dvFds(kdir)
 			if dvsid == "" {
 				continue
 			}
@@ -1144,8 +1144,8 @@ func (r *gatedRun) checkDevinReplyEnter(moved bool) int {
 	if !ok {
 		return 20
 	}
-	sel, ok := devinApprovalSelectedLabel(raw)
-	if !ok || sel != r.pg.dvWant {
+	sel, ok := devinApprovalSelectedTarget(raw)
+	if !ok || !devinApprovalTargetMatches(sel, r.pg.dvWant) {
 		return 20
 	}
 	return 0

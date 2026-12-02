@@ -50,13 +50,16 @@ function applyTemplate(tpl: string, m: RegExpExecArray): string {
 const zhChoices: Rule[] = compile(askTextData.choices)
 const zhQuestions: Rule[] = compile(askTextData.questions)
 
-// What a choice does beyond this once, by Claude Code's or Devin's words
-// (whatever the language shown): a rule kept (not asked again), the session's
-// permission mode changed, or a high-risk bypass mode.
-export function lasting(label: string): 'rule' | 'mode' | 'danger' | undefined {
+// What a choice does beyond this once, by Claude Code's, Codex's, or Devin's
+// words (whatever the language shown): a rule kept (not asked again), the
+// session's permission mode changed, a local CLI installation update, or a
+// high-risk bypass mode.
+export function lasting(label: string): 'rule' | 'mode' | 'danger' | 'install' | undefined {
   const l = label.trim()
   if (/^Bypass mode$/i.test(l)) return 'danger'
   if (/^Accept edits mode$/i.test(l)) return 'mode'
+  if (/^Update now\b/i.test(l)) return 'install'
+  if (/^Allow \((?!Once\b).+\)$/i.test(l)) return 'rule'
   if (/^Yes,? and (?:switch to|use) (?:accept edits|auto mode)\b|^Yes,? allow all edits (?:during|in) this session\b/i.test(l)) return 'mode'
   if (/^Yes,? and (?:don['’]t ask again|always allow)\b/i.test(l)) return 'rule'
   return undefined

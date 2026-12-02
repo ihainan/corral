@@ -647,7 +647,7 @@ func TestParseDevinApproval3000_16_11WideAndNarrow(t *testing.T) {
 	if na.Options[1].Label != "Bypass mode" || na.Options[2].Label != "Deny" {
 		t.Fatalf("3000.16.11 narrow other opts = %+v", na.Options)
 	}
-	// Scope level change (Once -> Always) must change digest so stale clicks cannot widen scope.
+	// Scope level change (Once -> Always) must change digest AND canonical target so stale clicks cannot widen scope.
 	widerScope := strings.Replace(raw, "→ Once", "→ Always", 1)
 	ws := ParseDevinScreen(widerScope)
 	if ws.State != DevinStateApproval || ws.Approval == nil {
@@ -655,5 +655,25 @@ func TestParseDevinApproval3000_16_11WideAndNarrow(t *testing.T) {
 	}
 	if DevinApprovalDigest(a) == DevinApprovalDigest(ws.Approval) {
 		t.Fatal("DevinApprovalDigest must differ when Allow scope changes from Once to Always")
+	}
+	wantOnceTarget := "Allow\t← ◼◼◼◼ → Once Exec(touch)"
+	if got, ok := DevinApprovalSelectedTarget(raw); !ok || got != wantOnceTarget {
+		t.Fatalf("selected target wide = (%q, %v), want (%q, true)", got, ok, wantOnceTarget)
+	}
+	if got, ok := DevinApprovalSelectedTarget(narrow); !ok || got != wantOnceTarget {
+		t.Fatalf("selected target narrow = (%q, %v), want (%q, true)", got, ok, wantOnceTarget)
+	}
+	if got, ok := DevinApprovalSelectedTarget(widerScope); !ok || got == wantOnceTarget || !strings.Contains(got, "Always") {
+		t.Fatalf("selected target widerScope = (%q, %v), want Always target != Once", got, ok)
+	}
+
+	// Real-test round-2 fixture (11-approve-exec-r2.txt).
+	r2 := readDevinScreen(t, "11-approve-exec-r2.txt")
+	s2 := ParseDevinScreen(r2)
+	if s2.State != DevinStateApproval || s2.Approval == nil || len(s2.Approval.Options) != 3 {
+		t.Fatalf("r2 approval parse failed: %+v", s2)
+	}
+	if got, ok := DevinApprovalSelectedTarget(r2); !ok || got != wantOnceTarget {
+		t.Fatalf("r2 selected target = (%q, %v), want (%q, true)", got, ok, wantOnceTarget)
 	}
 }

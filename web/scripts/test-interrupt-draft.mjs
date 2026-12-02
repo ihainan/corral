@@ -32,17 +32,31 @@ assert.equal(
   true,
 )
 
-// 3. Long message clipped to ~200 chars by backend box_draft -> still recognized.
+// 3. User-edited drafts (shortened prefix >=80 chars) and truncated drafts must NOT be auto-cleared.
 const longMsg = 'Please inspect every single file in this repository and summarize the architecture in detail. '.repeat(4).trim()
+const editedPrefix = 'preserved prefix '.repeat(6)
+assert.equal(
+  isInterruptedReturnedDraft({
+    agent: 'claude',
+    bind: recent.bind,
+    draft: editedPrefix,
+    recent: { ...recent, text: editedPrefix + 'old suffix' },
+    now,
+  }),
+  false,
+  'user-edited shortened prefix must NOT be auto-cleared',
+)
 assert.equal(
   isInterruptedReturnedDraft({
     agent: 'claude',
     bind: recent.bind,
     draft: longMsg.slice(0, 199) + '…',
+    truncated: true,
     recent: { ...recent, text: longMsg },
     now,
   }),
-  true,
+  false,
+  'truncated draft must NOT be auto-cleared (edits past 200 chars cannot be verified)',
 )
 
 // 4. Different unsent text in input box -> must NOT be auto-cleared (keep DraftCard).
@@ -107,6 +121,34 @@ assert.equal(
     working: false,
   }),
   false,
+)
+
+// 7. Early interrupt before Claude outputs anything: user message arrives in log
+//    slightly after press('stop') (seq > afterSeq), turn withdrawn (no assistant reply,
+//    no interrupt note) -> MUST still show local "[Request interrupted by user]" note.
+assert.equal(
+  shouldShowLocalInterruptNote({
+    bind: 'w1:p1 100 200 real-uuid-1234',
+    recent: { bind: 'w1:p1 100 200 00000000-0000-0000-0000-000000000000', text: 'do something slow', at: now - 1500, afterSeq: 0 },
+    entries: [{ seq: 1, role: 'user', parts: [{ text: 'do something slow' }] }],
+    working: false,
+  }),
+  true,
+  'withdrawn early-interrupted turn with lone user message must show interrupted note',
+)
+// Normal completed turn (assistant reply arrived after interrupt) -> must NOT show interrupted note.
+assert.equal(
+  shouldShowLocalInterruptNote({
+    bind: recent.bind,
+    recent: { ...recent, text: 'do something slow', afterSeq: 4 },
+    entries: [
+      { seq: 5, role: 'user', parts: [{ text: 'do something slow' }] },
+      { seq: 6, role: 'assistant', parts: [{ text: 'Done!' }] },
+    ],
+    working: false,
+  }),
+  false,
+  'normal completed turn with assistant reply must NOT show interrupted note',
 )
 
 console.log('interrupt draft & marker tests: ok')

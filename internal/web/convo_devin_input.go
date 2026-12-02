@@ -218,8 +218,10 @@ END {
 
 // devinApprovalSelectedPipe verifies on the host right before pressing Enter
 // that Devin's live screen shows an approval menu whose highlighted option
-// label (matched by text, stripped of any two-space scope, NOT by position)
-// equals hex-decoded want_hex. Exits 0 only on an exact match.
+// target (label alone when no scope is shown, or "<label>\t<normalized scope>"
+// when a scope is present, NOT by position) equals hex-decoded want_hex.
+// Exits 0 only on an exact match so a scope change (e.g. Once -> Always)
+// between navigation and Enter is refused.
 const devinApprovalSelectedPipe = `tr -d '\000\r' | LC_ALL=C sed "s/$(printf '\033')\[[0-9;:]*m//g" | LC_ALL=C sed 's/[ 	]*$//' | LC_ALL=C awk -v want_hex="$dvwant" '
 function hex2str(h,  i, hi, lo, out) {
   if (length(h) == 0 || length(h) % 2 != 0) return ""
@@ -273,7 +275,7 @@ END {
     opt_end--
   }
   if (opt_end < 1) exit 1
-  opt_n = 0; sel_n = 0; sel_label = ""; has_ad = 0; cont_n = 0
+  opt_n = 0; sel_n = 0; sel_target = ""; has_ad = 0; cont_n = 0; cont = ""
   for (i = opt_end; i >= 1 && opt_n < 8; i--) {
     row = a[i]
     if (row == "") break
@@ -284,44 +286,59 @@ END {
       if (text == "") break
       selected = 1
       sel_n++
-      cont_n = 0
     } else if (substr(row, 1, 1) ~ /^[ 	]$/ && substr(row, 2, 3) == "\342\235\255" && substr(row, 5, 1) ~ /^[ 	]$/) {
       text = substr(row, 5)
       sub(/^[ 	]+/, "", text)
       if (text == "") break
       selected = 1
       sel_n++
-      cont_n = 0
     } else if (substr(row, 1, 2) == "  " && substr(row, 3, 1) != " " && substr(row, 3, 1) != "\t" && substr(row, 3, 1) != "") {
       text = substr(row, 3)
       if (is_chrome(text)) break
-      cont_n = 0
     } else if (substr(row, 1, 4) == "    " && cont_n < 2) {
       ct = row; sub(/^    +/, "", ct)
       if (ct == "" || is_chrome(ct)) break
+      cont = (cont == "" ? ct : ct " " cont)
       cont_n++
       continue
     } else {
       break
     }
-    label = text
+    if (cont != "") {
+      text = text "  " cont
+      cont = ""
+      cont_n = 0
+    }
+    label = text; scope = ""
     p = index(text, "  ")
+    sstart = p > 0 ? p + 2 : 0
     pa = index(text, " \342\206\220")
     pt = index(text, "\t\342\206\220")
-    if (pa > 0 && (p == 0 || pa < p)) p = pa
-    if (pt > 0 && (p == 0 || pt < p)) p = pt
+    if (pa > 0 && (p == 0 || pa < p)) { p = pa; sstart = pa + 1 }
+    if (pt > 0 && (p == 0 || pt < p)) { p = pt; sstart = pt + 1 }
     if (p > 0) {
       label = substr(text, 1, p - 1)
       sub(/[ 	]+$/, "", label)
+      scope = substr(text, sstart)
+      gsub(/[ 	]+/, " ", scope)
+      sub(/^ /, "", scope); sub(/ $/, "", scope)
     }
     low = tolower(label)
     if (low == "allow" || low == "deny" || substr(low, 1, 6) == "allow ") has_ad = 1
-    if (selected) sel_label = label
+    if (selected) sel_target = (scope != "" ? label "\t" scope : label)
     opt_n++
   }
-  if (opt_n < 2 || sel_n != 1 || !has_ad || sel_label == "") exit 1
-  if (sel_label != want) exit 1
-  exit 0
+  if (opt_n < 2 || sel_n != 1 || !has_ad || sel_target == "") exit 1
+  if (sel_target == want) exit 0
+  if (index(want, "\t") == 0) {
+    tp = index(sel_target, "\t")
+    if (tp > 0 && substr(sel_target, 1, tp - 1) == want) {
+      sc = substr(sel_target, tp + 1)
+      lsc = tolower(sc)
+      if (index(sc, "\342\206\220") == 0 && lsc !~ /(^|[^a-z])(always|session|workspace|project|directory|permanent|forever)([^a-z]|$)/) exit 0
+    }
+  }
+  exit 1
 }'`
 
 // devinSessionVerify ensures Devin's pane-to-session mapping is backed by an
@@ -371,7 +388,7 @@ func devinReplyMatchesScreen(rawScreen []byte, wantDigest string, keys []string)
 				}
 			}
 			if same {
-				return parsed.Approval.Options[i].Label, "", "", true
+				return convo.DevinApprovalOptionTarget(parsed.Approval.Options[i]), "", "", true
 			}
 		}
 	}
@@ -390,15 +407,15 @@ func (s *Server) isDevinHerdrPane(sessID, pane string) bool {
 // menu on screen. Cached on st for convoTitleTTL (2s) and invalidated
 // immediately on any send/interrupt/reply/panel press.
 // When Devin transitions into or out of waiting (in tmux, or in herdr when
-// herdr did not report blocked), dispatches notifications through the existing
-// onHerdrTransition path.
-func (s *Server) devinWaits(ctx context.Context, sess *term.Session, st *convoState) bool {
+// herdr did not report blocked), returns a notify callback that MUST be called
+// AFTER st.mu is released (because onHerdrTransition reads st via s.convos).
+func (s *Server) devinWaits(ctx context.Context, sess *term.Session, st *convoState) (bool, func()) {
 	b := st.bind
 	who := strings.Join([]string{b.Pane, strconv.FormatInt(b.PID, 10), strconv.FormatInt(b.Start, 10), b.Session}, "\x00")
 	pressed, _ := s.dvPressedMap.Load(s.convoReplyKey(sess, b.Pane))
 	at, _ := pressed.(time.Time)
 	if waits, ok := st.devinWaitKept(who, at, time.Now()); ok {
-		return waits
+		return waits, nil
 	}
 	prevWho, prevWait := st.dvWaitFor, st.dvWait
 	began := time.Now()
@@ -437,6 +454,7 @@ func (s *Server) devinWaits(ctx context.Context, sess *term.Session, st *convoSt
 	}
 	waits := err == nil && parsed.State == convo.DevinStateApproval
 	st.dvWaitAt, st.dvWaitFor, st.dvWait, st.dvWaitFail, st.dvWaitFailAt = began, who, waits, err != nil, time.Now()
+	var notifyFn func()
 	if err == nil {
 		if sess.CurrentPersistence() == "herdr" && b.Pane != "" {
 			if waits {
@@ -447,10 +465,10 @@ func (s *Server) devinWaits(ctx context.Context, sess *term.Session, st *convoSt
 		}
 		wasWaiting := prevWho == who && prevWait
 		if waits != wasWaiting {
-			s.notifyDevinWait(sess, st, parsed.Approval, wasWaiting, waits)
+			notifyFn = s.prepareDevinWaitNotify(sess, st, parsed.Approval, wasWaiting, waits)
 		}
 	}
-	return waits
+	return waits, notifyFn
 }
 
 // probeDevinApprovalScreen reads a Devin herdr pane's recent screen and returns
@@ -491,12 +509,13 @@ func (s *Server) probeDevinApprovalScreen(ctx context.Context, sess *term.Sessio
 	return parsed.Approval, true
 }
 
-// notifyDevinWait routes Devin screen-detected approval transitions through
-// the existing onHerdrTransition notification machinery so title, localization,
-// watched suppression, and alert replacement stay identical across agents.
-func (s *Server) notifyDevinWait(sess *term.Session, st *convoState, app *convo.DevinApproval, wasWaiting, waits bool) {
+// prepareDevinWaitNotify captures Devin transition metadata from st (which may
+// be locked by the caller) and returns a callback that invokes onHerdrTransition
+// without holding st.mu, preventing self-deadlocks when onHerdrTransition calls
+// pendingLogAsk / existingConvoTitle on the same pane's convoState.
+func (s *Server) prepareDevinWaitNotify(sess *term.Session, st *convoState, app *convo.DevinApproval, wasWaiting, waits bool) func() {
 	if s.notifier == nil || sess == nil || st == nil || st.bind == nil {
-		return
+		return nil
 	}
 	paneID := st.bind.Pane
 	wsLabel := ""
@@ -513,7 +532,7 @@ func (s *Server) notifyDevinWait(sess *term.Session, st *convoState, app *convo.
 			// If herdr itself already reports blocked, herdr's watcher already
 			// dispatched onHerdrTransition for this wait.
 			if waits && hp.AgentStatus == herdr.StatusBlocked {
-				return
+				return nil
 			}
 			paneLabel = hp.Label
 			if snap, sok := s.herdrSocks.snapshotOf(sess.ID); sok && snap != nil {
@@ -552,7 +571,20 @@ func (s *Server) notifyDevinWait(sess *term.Session, st *convoState, app *convo.
 		From:      from,
 		To:        to,
 	}
-	s.onHerdrTransition(sess, &store.Host{Name: sess.HostName}, tr)
+	host := &store.Host{Name: sess.HostName}
+	return func() {
+		s.onHerdrTransition(sess, host, tr)
+	}
+}
+
+// notifyDevinWait routes Devin screen-detected approval transitions through
+// the existing onHerdrTransition notification machinery so title, localization,
+// watched suppression, and alert replacement stay identical across agents.
+// Must NOT be called while holding st.mu.
+func (s *Server) notifyDevinWait(sess *term.Session, st *convoState, app *convo.DevinApproval, wasWaiting, waits bool) {
+	if fn := s.prepareDevinWaitNotify(sess, st, app, wasWaiting, waits); fn != nil {
+		fn()
+	}
 }
 
 // devinPressed marks keys/text/replies sent to a Devin pane so the next poll

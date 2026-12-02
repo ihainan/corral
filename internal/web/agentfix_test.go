@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -187,5 +188,149 @@ func TestTrustPromptWaitClassificationFixtures(t *testing.T) {
 	}
 	if wa.questionZh != "你信任这个项目的内容吗？" {
 		t.Errorf("agy trust questionZh = %q, want 你信任这个项目的内容吗？", wa.questionZh)
+	}
+
+	codexUpRaw, err := os.ReadFile(filepath.Join("testdata", "trust-screens", "codex-0.172-update.txt"))
+	if err != nil {
+		t.Fatalf("read codex update fixture: %v", err)
+	}
+	wu := waitQuestionFor("codex", string(codexUpRaw))
+	if wu.kind != waitKindConfirm {
+		t.Fatalf("codex 0.172 update waitKind = %q, want confirm (got %+v)", wu.kind, wu)
+	}
+	if len(wu.menu) != 3 || !strings.HasPrefix(wu.menu[0].label, "Update now") || wu.menu[1].label != "Skip" || wu.menu[2].label != "Skip until next version" {
+		t.Fatalf("codex 0.172 update menu = %+v", wu.menu)
+	}
+	if got := translateChoiceZh("Skip"); got != "跳过" {
+		t.Errorf("zh choice Skip = %q", got)
+	}
+	if got := translateChoiceZh("Skip until next version"); got != "这个版本不再提示" {
+		t.Errorf("zh choice Skip until next version = %q", got)
+	}
+	if got := translateChoiceZh("Update now (runs `npm install -g @openai/codex`)"); got != "立即更新（会运行 npm install -g @openai/codex）" {
+		t.Errorf("zh choice Update now = %q", got)
+	}
+}
+
+func TestBgProberPreviousInterruptDoesNotSwallowNextCompletion(t *testing.T) {
+	// Round 1 finished with uuid "u1"; Round 2 was interrupted with marker "u-int2"
+	// (no new turn_duration uuid). Then Round 3 finishes normally with "u3", but the
+	// first probe sees the stale log still ending at "u-int2" (uuid=="u1").
+	// Round 3 must NOT be marked interrupted; it must retry and settle on "u3".
+	t0 := time.Now().Add(-10 * time.Second).UTC()
+	staleIntRec := bgRecord{
+		uuid:          "u1",
+		interrupted:   true,
+		interruptUUID: "u-int2",
+		interruptTs:   t0,
+	}
+	freshDoneRec := bgRecord{
+		uuid:        "u3",
+		said:        "All done.",
+		interrupted: false,
+		ts:          time.Now().UTC(),
+	}
+	reads := 0
+	p := newBgProber(func(_ context.Context, _ []string, _ int) (map[string]bgRecord, error) {
+		reads++
+		if reads <= 2 {
+			return map[string]bgRecord{bgSid1: staleIntRec}, nil
+		}
+		return map[string]bgRecord{bgSid1: freshDoneRec}, nil
+	})
+	p.taken[bgSid1] = "u1"
+
+	// Round 2: interrupted -> consumes "u-int2".
+	p.consider("w1:p1", "claude", herdr.StatusDone, bgSid1, 2)
+	p.once(context.Background())
+	if !p.interrupted("w1:p1", 2) {
+		t.Fatal("round 2 must be detected as interrupted")
+	}
+
+	// Round 3: working -> done. First probe sees stale "u-int2" and must retry.
+	p.consider("w1:p1", "claude", herdr.StatusWorking, bgSid1, 3)
+	p.consider("w1:p1", "claude", herdr.StatusDone, bgSid1, 4)
+	p.once(context.Background())
+	if p.interrupted("w1:p1", 4) {
+		t.Fatal("round 3 must NOT inherit round 2's consumed interrupt marker")
+	}
+	if p.panes["w1:p1"].state != bgChecking {
+		t.Fatalf("round 3 after stale read: state=%q, want bgChecking to retry", p.panes["w1:p1"].state)
+	}
+	// Make next retry due immediately and read fresh "u3".
+	p.panes["w1:p1"].due = time.Now().Add(-time.Second)
+	p.once(context.Background())
+	if p.interrupted("w1:p1", 4) {
+		t.Fatal("round 3 must not be interrupted after fresh completion u3")
+	}
+	if p.panes["w1:p1"].state != bgNone || p.panes["w1:p1"].said != "All done." {
+		t.Fatalf("round 3 settled = %+v, want bgNone with said='All done.'", p.panes["w1:p1"])
+	}
+}
+
+func TestSeenRoundsMidSessionBlockedWithoutSessionNotStartupWait(t *testing.T) {
+	r := newSeenRounds(nil, nil)
+	// Pane previously established a real session.
+	r.changed("w1:p1", herdr.StatusWorking, "sess-1")
+	// Later, a normal tool approval arrives with missing agent_session in herdr.
+	r.noteStartupWaitIfFresh("w1:p1", "")
+	r.changed("w1:p1", herdr.StatusBlocked, "")
+	// User approves -> working -> done within 20s -> must NOT be suppressed.
+	r.changed("w1:p1", herdr.StatusWorking, "sess-1")
+	r.changed("w1:p1", herdr.StatusDone, "sess-1")
+	cur, ok := r.current("w1:p1")
+	if !ok || r.isSuppressed("w1:p1", cur.n) {
+		t.Fatalf("mid-session tool approval missing agent_session must NOT suppress real completion: cur=%+v", cur)
+	}
+
+	// On a brand-new pane with no session yet, blocked starts as startupWait,
+	// but classifying it as waitKindApprove clears startupWait.
+	r.noteStartupWaitIfFresh("w1:p2", "")
+	r.changed("w1:p2", herdr.StatusBlocked, "")
+	r.clearStartupWait("w1:p2")
+	r.changed("w1:p2", herdr.StatusWorking, "")
+	r.changed("w1:p2", herdr.StatusDone, "")
+	cur2, _ := r.current("w1:p2")
+	if r.isSuppressed("w1:p2", cur2.n) {
+		t.Fatalf("approval-classified wait must NOT suppress completion: cur=%+v", cur2)
+	}
+}
+
+func TestHerdrAgentStartRetriesNotAvailableShell(t *testing.T) {
+	orig := shellReadyBackoff
+	shellReadyBackoff = []time.Duration{0, 0, 0}
+	defer func() { shellReadyBackoff = orig }()
+
+	// 1. Succeeds after transient "not an available shell" errors.
+	calls := 0
+	failed, busy, why := runHerdrAgentStartWithRetry(context.Background(), func(context.Context) (bool, bool, string) {
+		calls++
+		if calls < 3 {
+			return true, false, "agent target pane w8:p1 is not an available shell"
+		}
+		return false, false, ""
+	})
+	if failed || busy || why != "" || calls != 3 {
+		t.Fatalf("transient shell-not-ready: got (failed=%v, busy=%v, why=%q, calls=%d), want success on 3rd call", failed, busy, why, calls)
+	}
+
+	// 2. Stops after bounded retries on persistent "not an available shell".
+	calls = 0
+	failed, busy, why = runHerdrAgentStartWithRetry(context.Background(), func(context.Context) (bool, bool, string) {
+		calls++
+		return true, false, "agent target pane w8:p1 is not an available shell"
+	})
+	if !failed || busy || !strings.Contains(why, "not an available shell") || calls != len(shellReadyBackoff)+1 {
+		t.Fatalf("persistent shell-not-ready: got (failed=%v, busy=%v, why=%q, calls=%d), want %d calls", failed, busy, why, calls, len(shellReadyBackoff)+1)
+	}
+
+	// 3. Does not retry unrelated errors.
+	calls = 0
+	failed, busy, why = runHerdrAgentStartWithRetry(context.Background(), func(context.Context) (bool, bool, string) {
+		calls++
+		return true, false, "binary claude not found"
+	})
+	if !failed || busy || why != "binary claude not found" || calls != 1 {
+		t.Fatalf("unrelated error: got (failed=%v, busy=%v, why=%q, calls=%d), want 1 call", failed, busy, why, calls)
 	}
 }

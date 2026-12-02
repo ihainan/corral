@@ -1347,3 +1347,177 @@ func main() {
 		})
 	}
 }
+
+func TestDevinReplyRefusesScopeEscalationBeforeEnter(t *testing.T) {
+	onceScreen := strings.Join([]string{
+		" ● Running command",
+		" └ $ touch approved-by-devin.txt",
+		"❭ Allow       ← ◼◼◼◼ → Once     Exec(touch)",
+		"  Bypass mode",
+		"  Deny",
+		"↑↓ select · ←→ 1-4 scope · e edit · ↵ confirm · esc cancel",
+	}, "\n") + "\n"
+	alwaysScreen := strings.Replace(onceScreen, "→ Once", "→ Always", 1)
+	narrowOnce := strings.Join([]string{
+		" ● Running command",
+		" └ $ touch approved-by-devin.txt",
+		"❭ Allow ← ◼◼◼◼ → Once",
+		"    Exec(touch)",
+		"  Bypass mode",
+		"  Deny",
+		"↑↓ select · ←→ 1-4 scope · e edit · ↵ confirm",
+		"· esc cancel",
+	}, "\n") + "\n"
+
+	wantOnce := "Allow\t← ◼◼◼◼ → Once Exec(touch)"
+	if got, ok := devinApprovalSelectedTarget([]byte(onceScreen)); !ok || got != wantOnce {
+		t.Fatalf("wide Once target = (%q, %v), want (%q, true)", got, ok, wantOnce)
+	}
+	if got, ok := devinApprovalSelectedTarget([]byte(narrowOnce)); !ok || got != wantOnce {
+		t.Fatalf("narrow Once target = (%q, %v), want (%q, true)", got, ok, wantOnce)
+	}
+	if got, ok := devinApprovalSelectedTarget([]byte(alwaysScreen)); !ok || got == wantOnce || !strings.Contains(got, "Always") {
+		t.Fatalf("Always target = (%q, %v), want Always target != Once", got, ok)
+	}
+	// End-to-end herdr test: another terminal widens scope Once -> Always between
+	// arrow navigation and Enter -> must refuse with exit 20 and never send Enter.
+	t.Run("herdr_scope_widened_blocks_enter", func(t *testing.T) {
+		home := t.TempDir()
+		uid := uint32(os.Geteuid())
+		procRoot, pid, start := makeFakeDevinProcRoot(t, home, "herdr", "w1:p1", "cuddly-dime", "")
+		loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		val := NewPathValidator(home, uid, procRoot)
+
+		startScreen := strings.Join([]string{
+			" ● Running command",
+			" └ $ touch approved-by-devin.txt",
+			"  Allow       ← ◼◼◼◼ → Once     Exec(touch)",
+			"  Bypass mode",
+			"❭ Deny",
+			"↑↓ select · ←→ 1-4 scope · e edit · ↵ confirm · esc cancel",
+		}, "\n") + "\n"
+		dig := steadyDigest([]byte(startScreen))
+		gate := "dreply:" + dig + ":" + hex.EncodeToString([]byte(wantOnce))
+
+		var mu sync.Mutex
+		curScreen := startScreen
+		var sentKeys []string
+		sock := startFakeHerdrSocketServer(t, func(method string, params map[string]any) (any, *struct{ Code, Message string }) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch method {
+			case "pane.read":
+				return map[string]any{"read": map[string]any{"text": curScreen}}, nil
+			case "pane.send_keys":
+				if ks, ok := params["keys"].([]any); ok {
+					for _, k := range ks {
+						sentKeys = append(sentKeys, fmt.Sprint(k))
+					}
+				}
+				// After navigating up to Allow, another terminal changes Once -> Always.
+				if len(sentKeys) >= 2 {
+					curScreen = alwaysScreen
+				}
+				return map[string]any{"ok": true}, nil
+			default:
+				return map[string]any{"ok": true}, nil
+			}
+		})
+		val.UpdateHerdrSockets(LocateScopeFull, []string{sock})
+		ps := NewPaneSender(loc, val, NewTmuxExecutor(home), NewHerdrExecutor(uid, newCapReader(procRoot), val))
+		ps.SetRuntimeDirForTest(t.TempDir())
+		ps.sleepFn = func(context.Context, time.Duration) error { return nil }
+
+		res := ps.Send(context.Background(), proto.PaneSendParams{
+			OpID:    proto.NewOpID(time.Now()),
+			Mode:    "herdr",
+			Socket:  sock,
+			Pane:    "w1:p1",
+			PID:     pid,
+			Start:   start,
+			SID:     "cuddly-dime",
+			LenSpec: "keys",
+			Keys:    []string{"up", "up", "enter"},
+			Gate:    gate,
+		})
+		if res.Exit != 20 {
+			t.Fatalf("scope widened Once->Always exit = %d, want 20 (keys=%v)", res.Exit, sentKeys)
+		}
+		for _, k := range sentKeys {
+			if k == "enter" || k == "esc" {
+				t.Fatalf("must not send %q after scope widened to Always (keys=%v)", k, sentKeys)
+			}
+		}
+	})
+}
+
+func TestDevinLocateCustomDataDirDoesNotFallBackToDefaultDB(t *testing.T) {
+	home := t.TempDir()
+	// Default data directory has a sessions.db that must NOT be paired with a
+	// lock held in a custom data directory.
+	defaultCli := filepath.Join(home, ".local", "share", "devin", "cli")
+	if err := os.MkdirAll(defaultCli, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(defaultCli, "sessions.db"), []byte("default-db"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	customCli := filepath.Join(t.TempDir(), "devin", "cli")
+	customLocks := filepath.Join(customCli, "session_locks")
+	if err := os.MkdirAll(customLocks, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	customLock := filepath.Join(customLocks, "climbing-serpent.lock")
+	if err := os.WriteFile(customLock, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	procRoot := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(procRoot, "self"), 0o755)
+	_ = os.WriteFile(filepath.Join(procRoot, "self", "stat"), []byte("1 (self) S 0 1 1 0 1 0 0 0 0 0 0 0 0 0 0 0 0 1 0\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(procRoot, "stat"), []byte("btime 1700000000\n"), 0o644)
+	uid := uint32(os.Geteuid())
+	pid := "4242"
+	pdir := filepath.Join(procRoot, pid)
+	_ = os.MkdirAll(filepath.Join(pdir, "fd"), 0o755)
+	_ = os.WriteFile(filepath.Join(pdir, "comm"), []byte("devin\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(pdir, "cmdline"), []byte("devin\x00"), 0o644)
+	_ = os.WriteFile(filepath.Join(pdir, "stat"), []byte("4242 (devin) S 1 4242 4242 0 4242 0 0 0 0 0 0 0 0 0 0 0 0 0 98765 0\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(pdir, "environ"), []byte("HERDR_PANE_ID=w1:p1\x00HERDR_SOCKET_PATH=/tmp/h.sock\x00"), 0o644)
+	_ = os.Symlink(home, filepath.Join(pdir, "cwd"))
+
+	cdir := filepath.Join(procRoot, "4243")
+	_ = os.MkdirAll(filepath.Join(cdir, "fd"), 0o755)
+	_ = os.WriteFile(filepath.Join(cdir, "comm"), []byte("devin\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(cdir, "cmdline"), []byte("devin\x00acp\x00"), 0o644)
+	_ = os.WriteFile(filepath.Join(cdir, "stat"), []byte("4243 (devin) S 4242 4242 4242 0 4242 0 0 0 0 0 0 0 0 0 0 0 0 0 98766 0\n"), 0o644)
+	_ = os.Symlink(customLock, filepath.Join(cdir, "fd", "7"))
+
+	loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Custom dir has no sessions.db -> must NOT fall back to default ~/.local/share/devin/cli/sessions.db.
+	out := string(loc.Locate(context.Background(), proto.AgentLocateParams{Mode: "herdr"}))
+	if strings.Contains(out, "log="+filepath.Join(defaultCli, "sessions.db")) {
+		t.Fatalf("custom lock dir must NOT fall back to default sessions.db: %q", out)
+	}
+	if !strings.Contains(out, "sid=climbing-serpent\nlog=\n") {
+		t.Fatalf("expected sid=climbing-serpent with empty log when custom sessions.db missing, got %q", out)
+	}
+
+	// 2. When custom dir DOES have sessions.db, pairs with custom sessions.db.
+	customDB := filepath.Join(customCli, "sessions.db")
+	if err := os.WriteFile(customDB, []byte("custom-db"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out2 := string(loc.Locate(context.Background(), proto.AgentLocateParams{Mode: "herdr"}))
+	if !strings.Contains(out2, "sid=climbing-serpent\nlog="+customDB+"\n") {
+		t.Fatalf("expected custom sessions.db %q, got %q", customDB, out2)
+	}
+}

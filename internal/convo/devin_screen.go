@@ -808,6 +808,18 @@ func splitDevinOptionScope(text string) (label, scope, scopeLevel, scopeRule str
 	return label, scope, scopeLevel, scopeRule
 }
 
+// DevinApprovalOptionTarget returns the canonical selection target string
+// verified right before pressing Enter: bare label when no scope is shown,
+// or "<label>\t<normalized scope>" when a scope is present so a scope change
+// (e.g. Once -> Always) between navigation and Enter is always caught.
+func DevinApprovalOptionTarget(o DevinApprovalOption) string {
+	scope := strings.Join(strings.Fields(o.Scope), " ")
+	if scope == "" {
+		return o.Label
+	}
+	return o.Label + "\t" + scope
+}
+
 // DevinApprovalSelectedLabel returns the currently highlighted option's label
 // (stripped of any trailing scope) when screen shows a Devin approval menu.
 func DevinApprovalSelectedLabel(screen string) (string, bool) {
@@ -819,6 +831,19 @@ func DevinApprovalSelectedLabel(screen string) (string, bool) {
 		return "", false
 	}
 	return s.Approval.Options[s.Approval.Selected].Label, true
+}
+
+// DevinApprovalSelectedTarget returns the canonical target (label plus
+// normalized scope when present) of the currently highlighted approval option.
+func DevinApprovalSelectedTarget(screen string) (string, bool) {
+	s := ParseDevinScreen(screen)
+	if s.State != DevinStateApproval || s.Approval == nil {
+		return "", false
+	}
+	if s.Approval.Selected < 0 || s.Approval.Selected >= len(s.Approval.Options) {
+		return "", false
+	}
+	return DevinApprovalOptionTarget(s.Approval.Options[s.Approval.Selected]), true
 }
 
 // DevinApprovalKeys returns the herdr-format key sequence ("up"/"down" followed

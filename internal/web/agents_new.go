@@ -584,16 +584,40 @@ case $made in %*' '*) echo "pane $made";; esac
 echo started`
 }
 
-// startAgent runs herdr's own `agent start` on the host, against the
-// session's herdr: failed (with why) where herdr said it failed; why alone
-// where what became of it is not known.
-func (s *Server) startAgent(ctx context.Context, sess *term.Session, socket, pane, name, kind string, how agentStart) (failed, busy bool, why string) {
-	cmd := agentStartCmd(socket, pane, name, kind, how)
-	execRes, err := sshx.Exec(ctx, sess.Client(), cmd, 64<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
-	if errors.Is(err, sshx.ErrBusy) {
-		return false, true, ""
+// isHerdrPaneShellNotReady reports whether herdr rejected `agent start --pane`
+// because the newly created pane's shell has not finished initializing yet.
+func isHerdrPaneShellNotReady(msg string) bool {
+	return strings.Contains(strings.ToLower(msg), "not an available shell")
+}
+
+// shellReadyBackoff lists the bounded retry delays when waiting for a newly
+// created herdr pane's shell to become available (~5.7s max across 8 retries).
+var shellReadyBackoff = []time.Duration{
+	200 * time.Millisecond,
+	300 * time.Millisecond,
+	500 * time.Millisecond,
+	700 * time.Millisecond,
+	1 * time.Second,
+	1 * time.Second,
+	1 * time.Second,
+	1 * time.Second,
+}
+
+func sleepWithCtx(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
 	}
-	out := execRes.Out
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+func parseHerdrAgentStartOut(out []byte, execErr error) (failed bool, why string) {
 	var res struct {
 		Error *struct {
 			Code    string `json:"code"`
@@ -606,24 +630,52 @@ func (s *Server) startAgent(ctx context.Context, sess *term.Session, socket, pan
 		line = line[i+1:] // (its answer: the last line)
 	}
 	if json.Unmarshal(line, &res) != nil {
-		if err == nil {
-			return false, false, "herdr said nothing that can be read"
+		if execErr == nil {
+			return false, "herdr said nothing that can be read"
 		}
-		return false, false, "herdr did not answer"
+		return false, "herdr did not answer"
 	}
 	if res.Error != nil {
 		why := clipText(res.Error.Message, 300)
 		// (herdr lost hold of it, or of its name, on the way: started or not,
 		// it cannot be told.)
 		if strings.Contains(res.Error.Code, "transport") || res.Error.Code == "agent_name_not_found" {
-			return false, false, why
+			return false, why
 		}
-		return true, false, why
+		return true, why
 	}
-	if err != nil || len(res.Result) == 0 {
-		return false, false, "herdr did not say whether it started"
+	if execErr != nil || len(res.Result) == 0 {
+		return false, "herdr did not say whether it started"
 	}
-	return false, false, ""
+	return false, ""
+}
+
+// startAgent runs herdr's own `agent start` on the host, against the
+// session's herdr: failed (with why) where herdr said it failed; why alone
+// where what became of it is not known. Retries with bounded backoff when a
+// newly created pane's shell is not yet ready in herdr.
+func (s *Server) startAgent(ctx context.Context, sess *term.Session, socket, pane, name, kind string, how agentStart) (failed, busy bool, why string) {
+	cmd := agentStartCmd(socket, pane, name, kind, how)
+	return runHerdrAgentStartWithRetry(ctx, func(callCtx context.Context) (bool, bool, string) {
+		execRes, err := sshx.Exec(ctx, sess.Client(), cmd, 64<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		if errors.Is(err, sshx.ErrBusy) {
+			return false, true, ""
+		}
+		f, w := parseHerdrAgentStartOut(execRes.Out, err)
+		return f, false, w
+	})
+}
+
+func runHerdrAgentStartWithRetry(ctx context.Context, attempt func(context.Context) (failed, busy bool, why string)) (failed, busy bool, why string) {
+	for i := 0; ; i++ {
+		failed, busy, why = attempt(ctx)
+		if !failed || busy || !isHerdrPaneShellNotReady(why) || i >= len(shellReadyBackoff) {
+			return failed, busy, why
+		}
+		if !sleepWithCtx(ctx, shellReadyBackoff[i]) {
+			return failed, busy, why
+		}
+	}
 }
 
 // closeWorkspace closes the workspace made for an agent that did not

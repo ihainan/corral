@@ -1237,7 +1237,7 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 						hasOpenCode = true
 					}
 					if a.Status == herdr.StatusBlocked && a.Session == "" {
-						rounds.noteStartupWait(a.PaneID)
+						rounds.noteStartupWaitIfFresh(a.PaneID, a.Session)
 					}
 					sid := s.bgSession(sess, a.PaneID, a.Session)
 					bg.consider(a.PaneID, a.Agent, a.Status, sid, a.Round)
@@ -1264,7 +1264,7 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 			}
 			times.changed(tr.Pane.ID, tr.To)
 			if tr.To == herdr.StatusBlocked && agentSession(tr.Pane) == "" {
-				rounds.noteStartupWait(tr.Pane.ID)
+				rounds.noteStartupWaitIfFresh(tr.Pane.ID, agentSession(tr.Pane))
 			}
 			rounds.changed(tr.Pane.ID, tr.To, agentSession(tr.Pane))
 			r, _ := rounds.current(tr.Pane.ID)

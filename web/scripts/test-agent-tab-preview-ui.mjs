@@ -422,6 +422,27 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
   capturedKeys[capturedKeys.length - 1]('1')
   assert.ok(interactCalls >= 1, 'pressing answer key must pin immediately')
   assert.equal(tabs[0].preview, undefined)
+
+  // 2c-bis. While screen is still null (loading) or unpainted (no choices/footer yet),
+  //         InlineReply must render common.loading instead of fallback "Press Enter / Esc" buttons!
+  {
+    const loadingHooks = makeHooks()
+    const loadEnv = loadInlineReplyEnv(loadingHooks, { screen: null, opts: [], readState: { kind: 'unknown' }, target })
+    const loadTree = loadEnv.InlineReply({ target, onAnswered: () => {} })
+    assert.equal(loadTree.props.className, 'convo-ask-sent', 'unloaded screen must show loading status, not fallback buttons')
+    assert.equal(loadTree.props.children, 'common.loading')
+  }
+  {
+    const unpaintedScreen = { text: '● Creating empty file approved-2.txt\n  ⎿  $ touch approved-2.txt', digest: 'dig-unpainted' }
+    const unpaintedHooks = makeHooks()
+    const uOrig = unpaintedHooks.useState.bind(unpaintedHooks)
+    let uIdx = 0
+    unpaintedHooks.useState = (init) => (uIdx++ === 2 ? uOrig(unpaintedScreen) : uOrig(init))
+    const uEnv = loadInlineReplyEnv(unpaintedHooks, { screen: unpaintedScreen, opts: [], readState: { kind: 'unknown' }, target })
+    const uTree = uEnv.InlineReply({ target, onAnswered: () => {} })
+    assert.equal(uTree.props.className, 'convo-ask-sent', 'unpainted approval screen must stay in loading state while settling')
+    assert.equal(uTree.props.children, 'common.loading')
+  }
 }
 
 {

@@ -3538,13 +3538,13 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
             if (!at.text) [...at.views][0]?.next() // (any left: looked for again, by a view still there)
           }
           const card = claudeCard.shared() // (the card above its box, read off the same screen)
-          api<{ suggestion: string; card?: ClaudeCard; box_draft?: { text: string; digest: string } }>('POST', `/api/sessions/${sid}/conversation/suggestion`, pressBody(), { timeoutMs: PRESS_MS }).then(
+          api<{ suggestion: string; card?: ClaudeCard; box_draft?: { text: string; digest: string; truncated?: boolean } }>('POST', `/api/sessions/${sid}/conversation/suggestion`, pressBody(), { timeoutMs: PRESS_MS }).then(
             (r) => {
               card?.took(r.card ?? null)
               done(r.suggestion)
               if (!live) return
               if (r.box_draft?.text && r.box_draft?.digest) {
-                if (isInterruptedReturnedDraft({ agent: convo.bind?.agent, bind: bindKey, draft: r.box_draft.text, recent: recentInterruptRef.current })) {
+                if (isInterruptedReturnedDraft({ agent: convo.bind?.agent, bind: bindKey, draft: r.box_draft.text, truncated: r.box_draft.truncated, recent: recentInterruptRef.current })) {
                   const clearKey = `${bindKey}:${r.box_draft.digest}`
                   if (autoClearedDraftRef.current !== clearKey) {
                     autoClearedDraftRef.current = clearKey

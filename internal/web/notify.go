@@ -874,9 +874,11 @@ func (w *waitKindTracker) decorate(sum *herdrSummary) {
 					a.WaitKind = k
 					continue
 				}
-				if a.Status == herdr.StatusWorking || a.Status == herdr.StatusGone {
-					delete(w.overrideBlocked, a.PaneID)
-				}
+				// Do not delete w.overrideBlocked here: decorate() is also called
+				// when poke()/again() replays a stale *last snapshot (e.g. still
+				// StatusWorking) right before the new StatusDone snapshot arrives.
+				// Real forward transitions (StatusWorking/StatusGone) and live
+				// screen probes clear overrideBlocked explicitly via clearOverrideBlocked.
 			}
 			if a.Status == herdr.StatusBlocked {
 				if k := w.kinds[a.PaneID]; k != "" {
@@ -914,8 +916,20 @@ func (s *Server) setPaneWaitKind(sessionID, paneID string, kind waitKind) {
 	if wt := s.herdrSocks.waitKindsOf(sessionID); wt != nil {
 		wt.set(paneID, kind)
 	}
-	if kind == waitKindConfirm || kind == waitKindRelogin {
+	switch kind {
+	case waitKindConfirm, waitKindRelogin:
 		s.notePaneStartupWait(sessionID, paneID)
+	case waitKindApprove, waitKindQuestion, waitKindPlan:
+		s.clearPaneStartupWait(sessionID, paneID)
+	}
+}
+
+func (s *Server) clearPaneStartupWait(sessionID, paneID string) {
+	if s == nil || sessionID == "" || paneID == "" {
+		return
+	}
+	if rs := s.herdrSocks.roundsOf(sessionID); rs != nil {
+		rs.clearStartupWait(paneID)
 	}
 }
 
