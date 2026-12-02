@@ -201,6 +201,8 @@ export interface ConvoRunning {
   cmd?: string // (a command: the whole of it)
   cmd_cut?: boolean // (true when cmd is truncated/incomplete)
   out?: string // (a command: the file its output goes to, on the host)
+  output?: string // (a command: recent output captured from the conversation log)
+  output_cut?: boolean // (true when output was truncated to its tail)
   agent?: string // (a background CLI subagent: 'agy' | 'claude' | 'codex')
   task?: string // (the parent background command's task id it was promoted from)
 }

@@ -76,7 +76,8 @@ type Claude struct {
 	// background, a subagent on its own), until it is told to have ended;
 	// runOrder keeps them as they were set going.
 	running  map[string]Running
-	resultAt string // the time of the row whose results are being read
+	bgOut    map[string]bgOutputEntry // latest log-captured output per background task ID
+	resultAt string                   // the time of the row whose results are being read
 	runOrder []string
 	// ranOut: told to have ended before what set it going was read (the
 	// log read from its middle, or a notice that came first), with the
@@ -563,8 +564,24 @@ func (c *Claude) Prepend(other Parser) {
 		if _, 已 := c.running[id]; 已 || len(c.running) >= maxRunning {
 			continue
 		}
+		if newer, ok := c.bgOut[id]; ok && newer.text != "" {
+			r.Output, r.OutputCut = newer.text, newer.cut
+		}
 		c.running[id] = r
 		c.runOrder = append([]string{id}, c.runOrder...)
+	}
+	for id, entry := range o.bgOut {
+		if entry.text == "" {
+			continue
+		}
+		if _, exists := c.bgOut[id]; !exists {
+			if c.bgOut == nil {
+				c.bgOut = map[string]bgOutputEntry{}
+			}
+			if len(c.bgOut) < maxRunning*4 {
+				c.bgOut[id] = entry
+			}
+		}
 	}
 	// What the part before said each subagent was sent off for, and which
 	// it set going again (so that a part before that one does not end or
@@ -2557,6 +2574,13 @@ func (c *Claude) result(b claudeBlock, account json.RawMessage) {
 			at = ref.e.Time
 		}
 		c.setGoing(ref.t, account, at, text, ref.line)
+		if ref.t.Name == "BashOutput" || ref.t.Name == "TaskOutput" {
+			if tid := bgOutputTaskID(ref.t.Detail, account); tid != "" {
+				if out := bgResultOutput(account, text); out != "" {
+					c.noteBgOutput(tid, out)
+				}
+			}
+		}
 		// What a command changed, as Claude Code reports it: the files, each
 		// with its patch. The lines of the turn's changes count them too.
 		if files, more := bashFiles(account); len(files) > 0 {
@@ -2821,6 +2845,13 @@ func (c *Claude) setGoing(t *Tool, account json.RawMessage, at, said string, cal
 		if m := bgOutFile.FindStringSubmatch(said); m != nil {
 			r.Out = clip(clean(m[1]), maxDetail)
 		}
+		if initOut := bgAccountOutput(account); initOut != "" {
+			r.Output, r.OutputCut = tailCut(initOut, maxBgOutput)
+			c.noteBgOutput(id, initOut)
+		}
+		if newer, ok := c.bgOut[id]; ok && newer.text != "" {
+			r.Output, r.OutputCut = newer.text, newer.cut
+		}
 	}
 	c.running[id] = r
 	c.runOrder = append(c.runOrder, id)
@@ -2930,6 +2961,104 @@ func (c *Claude) taskStatusSaid(id, status, note string) {
 		r.Note = clip(clean(strings.TrimSpace(note)), maxTitle)
 		c.running[id] = r
 	}
+}
+
+type bgOutputEntry struct {
+	text string
+	cut  bool
+}
+
+var bgOutputTag = regexp.MustCompile(`(?s)<output>(.*?)</output>`)
+
+func (c *Claude) noteBgOutput(id, raw string) {
+	id = clip(strings.TrimSpace(id), maxID)
+	text := strings.TrimSpace(clean(raw))
+	if id == "" || text == "" {
+		return
+	}
+	clipped, truncated := tailCut(text, maxBgOutput)
+	entry := bgOutputEntry{text: clipped, cut: truncated}
+	if c.bgOut == nil {
+		c.bgOut = map[string]bgOutputEntry{}
+	}
+	if _, exists := c.bgOut[id]; exists || len(c.bgOut) < maxRunning*4 {
+		c.bgOut[id] = entry
+	}
+	if r, ok := c.running[id]; ok && r.Kind == "cmd" {
+		r.Output, r.OutputCut = entry.text, entry.cut
+		c.running[id] = r
+	}
+}
+
+func bgOutputTaskID(detail string, account json.RawMessage) string {
+	if id := clip(strings.TrimSpace(detail), maxID); id != "" {
+		return id
+	}
+	if len(account) == 0 {
+		return ""
+	}
+	var a struct {
+		BashID  string `json:"bash_id"`
+		TaskID  string `json:"task_id"`
+		ShellID string `json:"shell_id"`
+		Task    struct {
+			TaskID string `json:"task_id"`
+			ID     string `json:"id"`
+		} `json:"task"`
+	}
+	if json.Unmarshal(account, &a) != nil {
+		return ""
+	}
+	for _, s := range []string{a.BashID, a.TaskID, a.ShellID, a.Task.TaskID, a.Task.ID} {
+		if id := clip(strings.TrimSpace(s), maxID); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+func bgAccountOutput(account json.RawMessage) string {
+	if len(account) == 0 {
+		return ""
+	}
+	var a struct {
+		Stdout string `json:"stdout"`
+		Stderr string `json:"stderr"`
+		Output string `json:"output"`
+		Task   struct {
+			Output string `json:"output"`
+		} `json:"task"`
+	}
+	if json.Unmarshal(account, &a) != nil {
+		return ""
+	}
+	var parts []string
+	if s := strings.TrimSpace(clean(a.Stdout)); s != "" {
+		parts = append(parts, s)
+	}
+	if s := strings.TrimSpace(clean(a.Stderr)); s != "" {
+		parts = append(parts, s)
+	}
+	if len(parts) > 0 {
+		return strings.Join(parts, "\n")
+	}
+	if s := strings.TrimSpace(clean(a.Output)); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(clean(a.Task.Output)); s != "" {
+		return s
+	}
+	return ""
+}
+
+func bgResultOutput(account json.RawMessage, fallback string) string {
+	if out := bgAccountOutput(account); out != "" {
+		return out
+	}
+	if m := bgOutputTag.FindStringSubmatch(fallback); m != nil {
+		return strings.TrimSpace(clean(m[1]))
+	}
+	return strings.TrimSpace(clean(fallback))
 }
 
 // handbackReport: the report a subagent handed back, as Claude Code keeps
@@ -3533,6 +3662,8 @@ func toolInput(name string, raw json.RawMessage) (title, detail, old, new string
 		return d(str("description")), cmd, "", "", cut
 	case "TaskStop":
 		return "", d(str("task_id")), "", "", false
+	case "BashOutput", "TaskOutput":
+		return "", d(told(in, "bash_id", "task_id", "shell_id")), "", "", false
 	case "Artifact":
 		// Which of the tool's doings it is (publishing, when it does not say).
 		act := str("action")

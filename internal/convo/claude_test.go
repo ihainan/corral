@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -2136,5 +2137,66 @@ func TestClaudeNarrationAsText(t *testing.T) {
 		if e.ID != w.id || e.Role != w.role || len(e.Parts) != 1 || e.Parts[0].Kind != w.kind || e.Parts[0].Text != w.text {
 			t.Fatalf("entry[%d] = {ID:%q Role:%q Parts:%+v}, want {ID:%q Role:%q Kind:%q Text:%q}", i, e.ID, e.Role, e.Parts, w.id, w.role, w.kind, w.text)
 		}
+	}
+}
+
+func TestClaudeRunningBgOutput(t *testing.T) {
+	// 1. Background Bash with initial stdout, followed by BashOutput and TaskOutput updates.
+	c := NewClaude()
+	c.Feed(lines(
+		`{"type":"assistant","uuid":"a1","timestamp":"2026-12-01T01:00:00Z","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"tail -f app.log","description":"Watch app log","run_in_background":true}}]}}`,
+		`{"type":"user","uuid":"r1","timestamp":"2026-12-01T01:00:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"Command running in background with ID: b42."}]},"toolUseResult":{"backgroundTaskId":"b42","stdout":"booting...\n"}}`,
+	))
+	got := c.Running()
+	if len(got) != 1 || got[0].ID != "b42" || got[0].Output != "booting..." || got[0].OutputCut {
+		t.Fatalf("initial bg output: %+v", got)
+	}
+
+	// BashOutput with structured stdout + stderr replaces recent output.
+	c.Feed(lines(
+		`{"type":"assistant","uuid":"a2","timestamp":"2026-12-01T01:00:10Z","message":{"content":[{"type":"tool_use","id":"t2","name":"BashOutput","input":{"bash_id":"b42"}}]}}`,
+		`{"type":"user","uuid":"r2","timestamp":"2026-12-01T01:00:11Z","message":{"content":[{"type":"tool_result","tool_use_id":"t2","content":"ok"}]},"toolUseResult":{"stdout":"line 1\nline 2","stderr":"warn: slow"}}`,
+	))
+	got = c.Running()
+	if len(got) != 1 || got[0].Output != "line 1\nline 2\nwarn: slow" || got[0].OutputCut {
+		t.Fatalf("after BashOutput: %+v", got)
+	}
+
+	// TaskOutput with XML-wrapped <output> extracts inner output text.
+	c.Feed(lines(
+		`{"type":"assistant","uuid":"a3","timestamp":"2026-12-01T01:00:20Z","message":{"content":[{"type":"tool_use","id":"t3","name":"TaskOutput","input":{"task_id":"b42"}}]}}`,
+		`{"type":"user","uuid":"r3","timestamp":"2026-12-01T01:00:21Z","message":{"content":[{"type":"tool_result","tool_use_id":"t3","content":"<retrieval_status>success</retrieval_status>\n<task_id>b42</task_id>\n<status>running</status>\n<output>ready on :8080\n</output>"}]}}`,
+	))
+	got = c.Running()
+	if len(got) != 1 || got[0].Output != "ready on :8080" || got[0].OutputCut {
+		t.Fatalf("after TaskOutput: %+v", got)
+	}
+
+	// 2. Output larger than maxBgOutput is tail-clipped and sets OutputCut=true.
+	big := strings.Repeat("old-line-0123456789\n", 1000) + "LATEST-TAIL-MARKER"
+	c.Feed(lines(
+		`{"type":"assistant","uuid":"a4","timestamp":"2026-12-01T01:00:30Z","message":{"content":[{"type":"tool_use","id":"t4","name":"BashOutput","input":{"bash_id":"b42"}}]}}`,
+		`{"type":"user","uuid":"r4","timestamp":"2026-12-01T01:00:31Z","message":{"content":[{"type":"tool_result","tool_use_id":"t4","content":`+strconv.Quote(big)+`}]}}`,
+	))
+	got = c.Running()
+	if len(got) != 1 || !got[0].OutputCut || len(got[0].Output) > maxBgOutput || !strings.HasSuffix(got[0].Output, "LATEST-TAIL-MARKER") {
+		t.Fatalf("tail-clipped bg output: len=%d cut=%v suffix=%q", len(got[0].Output), got[0].OutputCut, got[0].Output[max(0, len(got[0].Output)-30):])
+	}
+
+	// 3. Prepend preserves newer BashOutput from later log chunk onto command started in earlier chunk.
+	later := NewClaude()
+	later.Feed(lines(
+		`{"type":"assistant","uuid":"b2","timestamp":"2026-12-01T02:00:10Z","message":{"content":[{"type":"tool_use","id":"u2","name":"BashOutput","input":{"bash_id":"b99"}}]}}`,
+		`{"type":"user","uuid":"br2","timestamp":"2026-12-01T02:00:11Z","message":{"content":[{"type":"tool_result","tool_use_id":"u2","content":"latest chunk output"}]}}`,
+	))
+	earlier := NewClaude()
+	earlier.Feed(lines(
+		`{"type":"assistant","uuid":"b1","timestamp":"2026-12-01T02:00:00Z","message":{"content":[{"type":"tool_use","id":"u1","name":"Bash","input":{"command":"sleep 999","description":"Wait","run_in_background":true}}]}}`,
+		`{"type":"user","uuid":"br1","timestamp":"2026-12-01T02:00:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"u1","content":"running"}]},"toolUseResult":{"backgroundTaskId":"b99","stdout":"early output"}}`,
+	))
+	later.Prepend(earlier)
+	got = later.Running()
+	if len(got) != 1 || got[0].ID != "b99" || got[0].Output != "latest chunk output" {
+		t.Fatalf("prepend kept newer BashOutput: %+v", got)
 	}
 }

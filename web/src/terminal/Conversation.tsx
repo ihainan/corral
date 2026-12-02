@@ -8,8 +8,8 @@ import { api } from '../api'
 import { setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/Settings'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
-import { allChildrenByParent, asHeld, buildAgentGroups, childProgressOf, dayStart, FOLDED, foldAt, hasBgCli, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, pinned, rowMatchesQuery, showMobileChildProgress, splitIdleChildren, splitRowTasks, visibleCliAgents, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
-import { agentStatusMark, conversationRunningItems, filterHostCmds, stampAgeMs } from './sideState'
+import { allChildrenByParent, asHeld, buildAgentGroups, childProgressOf, dayStart, FOLDED, foldAt, hasBgCli, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, pinned, rowMatchesQuery, showMobileChildProgress, splitIdleChildRows, splitRowTasks, visibleChildTasks, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
+import { agentStatusMark, conversationRunningItems, filterHostCmds, resolveBgCmdPanel, stampAgeMs } from './sideState'
 import { copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
 import { setSuppressedAlertTargets } from '../components/inPageAlertSuppress'
 import { useCorraldSideBanner } from '../components/CorraldHintBanner'
@@ -930,7 +930,19 @@ export function ConversationView({
   // (where they can be looked into) and commands — one after another from a
   // panel, whichever it is (11-14). By the log's ids only.
   const subsOk = !convo.bind?.agent || convo.bind.agent === 'claude' || convo.bind.agent === 'codex' || convo.bind.agent === 'agy'
-  const work = runningItems.filter((r) => (r.kind === 'agent' && isSubId(r.id) && (subsOk || !!r.agent)) || r.kind === 'cmd')
+  const work = (() => {
+    const base = runningItems.filter((r) => (r.kind === 'agent' && isSubId(r.id) && (subsOk || !!r.agent)) || r.kind === 'cmd')
+    const seen = new Set(base.map((r) => r.id))
+    for (const c of hostCmds?.list ?? []) {
+      if (!c.task || seen.has(c.task)) continue
+      const h = hostCmd(c.task)
+      if (h) {
+        seen.add(h.id)
+        base.push(h)
+      }
+    }
+    return base
+  })()
   const workNav = (id: string): WorkNav | undefined => {
     const i = work.findIndex((r) => r.id === id)
     if (i < 0 || work.length < 2) return undefined
@@ -2245,10 +2257,18 @@ export function ConversationView({
                 )}
               </>
             )
-            // (Commands left in the background: which, at a press — the dock's Info tab where dockable, else the card.)
+            // (Commands left in the background: single command opens the unified read-only panel directly; multiple open the Info tab/card.)
             return hostCmds && !agent?.bg && !convo.failing && !stop && convo.of && convo.status === 'ready' ? (
-              <button type="button" className={cls + ' is-act'} data-card-toggle aria-haspopup="dialog" aria-expanded={dockable ? dockOpen && dockTab === 'info' : !!card} title={t('convo.bgCmdsShow')}
+              <button type="button" className={cls + ' is-act'} data-card-toggle aria-haspopup="dialog" aria-expanded={hostCmds.n === 1 && hostCmds.list.length === 1 ? !!bgCmd : dockable ? dockOpen && dockTab === 'info' : !!card} title={t('convo.bgCmdsShow')}
                 onClick={() => {
+                  if (hostCmds.n === 1 && hostCmds.list.length === 1) {
+                    const c = hostCmds.list[0]
+                    const hit =
+                      (c.task ? runningItems.find((x) => x.kind === 'cmd' && x.id === c.task) ?? hostCmd(c.task) : undefined) ??
+                      { id: c.task || 'host:0', kind: 'cmd', what: c.desc || c.title || '', cmd: c.title, out: c.out, ts: c.since ? new Date(c.since).toISOString() : undefined }
+                    openCmd(hit)
+                    return
+                  }
                   if (dockable) {
                     setChanges(null)
                     setSubs(null)
@@ -2780,17 +2800,31 @@ export function ConversationView({
         </PeerCtx.Provider>
       )}
       {/* (Kept when the command ends — gone from the list — saying so, its output still there: review 1ad2c3d.) */}
-      {bgCmd && convo.of && (
-        <BgPanel
-          key={bgCmd.id}
-          of={convo.of}
-          r={((k) => (k && !k.out && bgCmd.out ? { ...k, out: bgCmd.out } : k ?? bgCmd))(convo.running?.find((x) => x.id === bgCmd.id))} /* (the file its output goes to, as the host told it, where the log did not: one opened from the side list) */
-          gone={!convo.running?.some((x) => x.id === bgCmd.id) && !hostCmds?.list.some((c) => c.task === bgCmd.id) && !agent?.tasks?.some((x) => x.kind === 'cmd' && x.id === bgCmd.id)}
-          nav={workNav(bgCmd.id)}
-          onClose={() => setBgCmd(null)}
-          active={active}
-        />
-      )}
+      {bgCmd && convo.of && (() => {
+        const resolved = resolveBgCmdPanel({
+          bgCmd,
+          running: convo.running,
+          hostCmds,
+          agentTasks: agent?.tasks,
+          entries: convo.entries,
+        })
+        return (
+          <ForkAtOf.Provider value={undefined}>
+          <RewindAtOf.Provider value={undefined}>
+          <BgPanel
+            key={bgCmd.id}
+            of={convo.of}
+            r={resolved.item}
+            gone={resolved.gone}
+            logOut={resolved.logOut}
+            nav={workNav(resolved.item.id) ?? workNav(bgCmd.id)}
+            onClose={() => setBgCmd(null)}
+            active={active}
+          />
+          </RewindAtOf.Provider>
+          </ForkAtOf.Provider>
+        )
+      })()}
       {/* (The dock in the panels' slot: put aside while one of them is open.) */}
       {dockable && dockOpen && convo.of && convo.status === 'ready' && !(changes && shownEdits) && !subs?.length && !bgCmd && (
         <Dock
@@ -2902,7 +2936,7 @@ function RunningWork({ scanOf, items, waiting, openSub, openCmd, subsOk = true, 
   const openOf = (r: ConvoRunning) =>
     r.kind === 'agent' && openSub && isSubId(r.id) && (subsOk || !!r.agent)
       ? () => openSub({ agent: r.id, title: r.what, cli: r.agent, since: r.ts ? Date.parse(r.ts) || undefined : undefined })
-      : r.kind === 'cmd' && (r.cmd || r.out) && openCmd
+      : r.kind === 'cmd' && openCmd
         ? () => openCmd(r)
         : undefined
   const hintOf = (r: ConvoRunning) => t(r.kind === 'agent' ? 'sub.open' : 'convo.bgDetails')
@@ -3003,19 +3037,81 @@ function WorkStep({ nav }: { nav: WorkNav }) {
   )
 }
 
+function ReadOnlyPanelHead({
+  icon,
+  title,
+  subtitle,
+  nav,
+  onBack,
+  onRefresh,
+  refreshing,
+  refreshLabel,
+  onClose,
+}: {
+  icon?: ReactNode
+  title: string
+  subtitle: string
+  nav?: WorkNav
+  onBack?: () => void
+  onRefresh?: () => void
+  refreshing?: boolean
+  refreshLabel?: string
+  onClose: () => void
+}) {
+  return (
+    <div className="convo-panel-head convo-sub-head">
+      {onBack && (
+        <button type="button" className="icon-btn" onClick={onBack} aria-label={t('common.back')} title={t('common.back')}>
+          <ChevronRight size={16} strokeWidth={1.75} className="is-back" />
+        </button>
+      )}
+      {icon && (
+        <span className="convo-sub-head-ic" aria-hidden="true">
+          {icon}
+        </span>
+      )}
+      <div className="convo-panel-headtext">
+        <h2 className="convo-bar-name convo-sub-title" title={title}>
+          {title}
+        </h2>
+        <span className="convo-panel-sub convo-sub-state" title={subtitle}>
+          {subtitle}
+        </span>
+      </div>
+      {nav && <WorkStep nav={nav} />}
+      {onRefresh && (
+        <button type="button" className="icon-btn convo-sub-refresh" onClick={onRefresh} disabled={refreshing} aria-label={refreshLabel ?? t('preview.reload')} title={refreshLabel ?? t('preview.reload')}>
+          <RotateCw size={16} strokeWidth={1.75} className={refreshing ? 'convo-running-spin' : ''} />
+        </button>
+      )}
+      <button type="button" className="icon-btn" onClick={onClose} aria-label={t('common.close')} title={t('common.close') + ' (Esc)'}>
+        <X size={16} strokeWidth={1.75} />
+      </button>
+    </div>
+  )
+}
+
+function formatStartedTime(ts?: string): { text: string; full: string } | null {
+  const v = ts ? Date.parse(ts) : NaN
+  if (!Number.isFinite(v)) return null
+  const d = new Date(v)
+  const full = d.toLocaleString(getLang(), { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
+  const now = new Date()
+  const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()
+  const text = sameDay
+    ? d.toLocaleTimeString(getLang(), { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
+    : full
+  return { text, full }
+}
+
 type OutRead = { text: string; size: number; cut: boolean }
 const BG_OUT_EVERY = 3000 // (its output's end read again so often, while it runs and is looked at)
 
 // A command left running in the background, or a Monitor, beside the thread
-// where a subagent's conversation shows (11-14: it was a dialog, and its
-// output a second dialog over it). Its command; its output's end under it,
-// read again every few seconds while it runs — only while this panel is
-// open, the page in sight and the command one with a file of output; once
-// when it has ended; never for a Monitor, whose latest event comes with the
-// list.
-function BgPanel({ of, r, gone, nav, onClose, active }: { of: string; r: ConvoRunning; gone: boolean; nav?: WorkNav; onClose: () => void; active: boolean }) {
+// sharing the exact same read-only panel shell and header as SubPanel.
+// Strictly read-only: no composer, no stop button, no state-changing actions.
+function BgPanel({ of, r, gone, logOut, nav, onClose, active }: { of: string; r: ConvoRunning; gone: boolean; logOut: { text: string; cut: boolean } | null; nav?: WorkNav; onClose: () => void; active: boolean }) {
   const sid = of.split(' ')[0]
-  const acts = useContext(FileActsOf)
   const toast = useToast()
   useTick(!gone && !!r.ts)
   const panel = useRef<HTMLElement>(null)
@@ -3033,10 +3129,9 @@ function BgPanel({ of, r, gone, nav, onClose, active }: { of: string; r: ConvoRu
     ro.observe(el)
     return () => ro.disconnect()
   }, [r.cmd, all])
-  // Its output's end (a path the host can read as it is: an absolute one).
+  // Its output's end (existing host output file path when available).
   const out = r.out && r.out.startsWith('/') ? r.out : ''
   const outName = r.out ? r.out.slice(r.out.lastIndexOf('/') + 1) : ''
-  const outDir = r.out ? shortPath(r.out.slice(0, r.out.lastIndexOf('/') + 1) || '/').replace(/\/?$/, '/') : ''
   const [read, setRead] = useState<OutRead | null>(null)
   const [readErr, setReadErr] = useState('')
   const [reading, setReading] = useState(false)
@@ -3090,8 +3185,8 @@ function BgPanel({ of, r, gone, nav, onClose, active }: { of: string; r: ConvoRu
   }
   useLayoutEffect(() => {
     const el = outBox.current
-    if (el && read && follow.current) el.scrollTop = el.scrollHeight
-  }, [read])
+    if (el && (read || logOut) && follow.current) el.scrollTop = el.scrollHeight
+  }, [read, logOut])
   useEffect(() => {
     const prev = document.activeElement as HTMLElement | null
     panel.current?.focus({ preventScroll: true })
@@ -3112,35 +3207,50 @@ function BgPanel({ of, r, gone, nav, onClose, active }: { of: string; r: ConvoRu
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
   }, [onClose, active])
-  const state = gone ? t(r.out ? 'convo.bgEnded' : 'convo.bgEndedNoOut') : r.ts ? t('convo.bgFor', { for: since(r.ts) }) : t('convo.bgRunning')
+  const title = r.what || r.cmd || t('convo.bgCmds1')
+  const kindLabel = nav ? t('convo.workOf', { what: t('convo.bgCmds1'), i: nav.i + 1, n: nav.n }) : t('convo.bgCmds1')
+  const elapsed = !gone && r.ts ? since(r.ts) : ''
+  const stateLabel = gone ? t('sub.cliEnded') : elapsed ? t('convo.bgFor', { for: elapsed }) : t('convo.bgRunning')
+  const bgMeta = [kindLabel, t('convo.readOnly'), stateLabel].filter(Boolean).join(' · ')
+  const started = formatStartedTime(r.ts)
+  const statusText = gone
+    ? t('convo.bgStatusEnded')
+    : elapsed
+      ? `${t('convo.bgStatusRunning')} · ${t('convo.bgFor', { for: elapsed })}`
+      : t('convo.bgStatusRunning')
+  const shownOutput = out && read?.text ? { text: read.text, cut: read.cut } : logOut && logOut.text ? logOut : null
   return (
-    <aside className="convo-panel convo-bg" aria-label={r.what || t('convo.bgCmds1')} tabIndex={-1} ref={panel}>
-      <div className="convo-panel-head">
-        <div className="convo-panel-headtext">
-          <span className="convo-panel-eyebrow">{nav ? t('convo.workOf', { what: t('convo.bgCmds1'), i: nav.i + 1, n: nav.n }) : t('convo.bgCmds1')}</span>
-          <h2 className="convo-panel-title is-one" title={r.what}>
-            {r.what || t('convo.bgCmds1')}
-          </h2>
-          <span className="convo-panel-sub">
-            <span>
-              {!gone && <span className="bg-cmd-live" aria-hidden="true" />}
-              {state}
-            </span>
-          </span>
-        </div>
-        {nav && <WorkStep nav={nav} />}
-        {out && (
-          <button type="button" className="icon-btn convo-sub-refresh" onClick={() => setAgain((n) => n + 1)} disabled={reading} aria-label={t('preview.reload')} title={t('preview.reload')}>
-            <RotateCw size={16} className={reading ? 'convo-running-spin' : ''} />
-          </button>
-        )}
-        <button type="button" className="icon-btn" onClick={onClose} aria-label={t('common.close')} title={t('common.close') + ' (Esc)'}>
-          <X size={18} />
-        </button>
-      </div>
+    <aside className="convo-panel convo-sub convo-bg" data-bg-cmd={r.id} aria-label={title} tabIndex={-1} ref={panel}>
+      <ReadOnlyPanelHead
+        icon={<SquareTerminal size={16} strokeWidth={1.75} />}
+        title={title}
+        subtitle={bgMeta}
+        nav={nav}
+        onRefresh={out ? () => setAgain((n) => n + 1) : undefined}
+        refreshing={reading}
+        refreshLabel={t('preview.reload')}
+        onClose={onClose}
+      />
       <div className="convo-panel-body convo-bg-body">
         {/* (Longer than the title's one line holds: all of it here.) */}
-        {r.what && r.what.length > BG_WHAT_LONG && <p className="bg-cmd-what">{r.what}</p>}
+        {r.what && r.what.length > BG_WHAT_LONG && r.what !== r.cmd && <p className="bg-cmd-what">{r.what}</p>}
+        <dl className="bg-cmd-meta">
+          <div className="bg-cmd-meta-item">
+            <dt className="bg-cmd-label">{t('convo.bgStatusLabel')}</dt>
+            <dd className="bg-cmd-meta-val">
+              <span className={'bg-cmd-live' + (gone ? ' is-ended' : '')} aria-hidden="true" />
+              <span>{statusText}</span>
+            </dd>
+          </div>
+          {started && (
+            <div className="bg-cmd-meta-item">
+              <dt className="bg-cmd-label">{t('convo.bgStartedLabel')}</dt>
+              <dd className="bg-cmd-meta-val is-time" title={started.full}>
+                {started.text}
+              </dd>
+            </div>
+          )}
+        </dl>
         {r.cmd && (
           <section className="bg-cmd-sec">
             <div className="bg-cmd-label">{t('convo.bgCmdLabel')}</div>
@@ -3175,40 +3285,24 @@ function BgPanel({ of, r, gone, nav, onClose, active }: { of: string; r: ConvoRu
             <p className="bg-cmd-note">{r.note}</p>
           </section>
         )}
-        {r.out && (
-          <section className="bg-cmd-sec">
-            <div className="bg-cmd-label bg-out-head">
-              <span>{t('convo.bgOutLabel')}</span>
-              <span className="bg-out-file" title={r.out}>{outName}</span>
-              {acts?.tail && (
-                <button type="button" className="link-btn bg-out-whole" onClick={() => acts.tail!(r.out!)}>
-                  {t('convo.bgOpenWhole')}
-                </button>
-              )}
-            </div>
-            {!out ? (
-              // (A path the host must make whole first: shown as a file to open.)
-              <button type="button" className="bg-cmd-file" onClick={acts?.tail ? () => acts.tail!(r.out!) : undefined} disabled={!acts?.tail} title={r.out}>
-                <FileText size={18} className="bg-cmd-file-ic" aria-hidden="true" />
-                <span className="bg-cmd-file-text">
-                  <span className="bg-cmd-file-name">{outName}</span>
-                  <span className="bg-cmd-file-dir">{outDir}</span>
-                </span>
-              </button>
-            ) : readErr ? (
-              <p className="bg-out-note">{readErr}</p>
-            ) : !read ? (
-              <p className="bg-out-note">{t('common.loading')}</p>
-            ) : read.text ? (
-              <pre className="bg-out" ref={outBox} onScroll={onScroll}>
-                {read.cut && <span className="bg-out-cut">{t('convo.bgOutCut') + '\n'}</span>}
-                {read.text}
-              </pre>
-            ) : (
-              <p className="bg-out-note">{t('convo.bgOutEmpty')}</p>
-            )}
-          </section>
-        )}
+        <section className="bg-cmd-sec">
+          <div className="bg-cmd-label bg-out-head">
+            <span>{t('convo.bgOutLabel')}</span>
+            {outName && <span className="bg-out-file" title={r.out}>{outName}</span>}
+          </div>
+          {shownOutput ? (
+            <pre className="bg-out" ref={outBox} onScroll={onScroll}>
+              {shownOutput.cut && <span className="bg-out-cut">{t('convo.bgOutCut') + '\n'}</span>}
+              {shownOutput.text}
+            </pre>
+          ) : out && !read && !readErr ? (
+            <p className="bg-out-note">{t('common.loading')}</p>
+          ) : out && read && !read.text && !readErr ? (
+            <p className="bg-out-note">{t('convo.bgOutEmpty')}</p>
+          ) : (
+            <p className="bg-out-note">{t('convo.bgOutUnreadable')}</p>
+          )}
+        </section>
       </div>
     </aside>
   )
@@ -5552,48 +5646,54 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
             childMap.set(r.nestedParentKey, list)
           }
         }
-        const renderCliChild = (r: ConvoListRow, x: RowTask) => (
-          <div
-            key={'cli:' + x.id}
-            data-flip={'c:' + r.key + ':' + x.id}
-            className="convo-list-item is-nested is-child is-single is-bg-cli"
-            onMouseEnter={(e) => {
-              if (!rowMenu && !isTouchOnly) scheduleRowTip(r.key, e.currentTarget, x)
-            }}
-            onMouseLeave={clearRowTip}
-          >
-            <button
-              type="button"
-              className="convo-list-row is-working is-nested is-child is-bg-cli"
-              data-bg-cli={x.agent}
-              data-bg-cli-id={x.id}
-              title={isTouchOnly ? x.name || x.cmd || undefined : undefined}
-              onClick={() => {
-                clearRowTip()
-                onPicked?.()
-                askTask(r.key, x)
-                r.onPick()
+        const renderTaskChild = (r: ConvoListRow, x: RowTask) => {
+          const isCmd = x.kind === 'cmd'
+          const isLive = x.live !== false
+          const label = x.name || x.cmd || t(isCmd ? 'convo.bgCmd' : 'convo.bgTasks.agent')
+          return (
+            <div
+              key={(isCmd ? 'cmd:' : 'cli:') + x.id}
+              data-flip={(isCmd ? 'm:' : 'c:') + r.key + ':' + x.id}
+              className={'convo-list-item is-nested is-child is-single ' + (isCmd ? 'is-bg-cmd' : 'is-bg-cli')}
+              onMouseEnter={(e) => {
+                if (!rowMenu && !isTouchOnly) scheduleRowTip(r.key, e.currentTarget, x)
               }}
+              onMouseLeave={clearRowTip}
             >
-              <AgentIcon program={x.agent} size={flat ? (isTouchOnly ? 16 : 14) : 18} bare dot={flat ? 'working' : undefined} />
-              <span className="convo-list-text">
-                <span className="convo-list-line">
-                  <span className="convo-list-title">{x.name || x.cmd || t('convo.bgTasks.agent')}</span>
-                  <span className="convo-list-when">
-                    {!flat && <span className="convo-list-sdot is-working" aria-hidden="true" />}
-                    {x.since && <span className="convo-list-when-t">{shortFor(now - x.since)}</span>}
+              <button
+                type="button"
+                className={'convo-list-row ' + (isLive ? 'is-working' : 'is-idle') + ' is-nested is-child ' + (isCmd ? 'is-bg-cmd' : 'is-bg-cli')}
+                data-bg-cli={isCmd ? undefined : x.agent}
+                data-bg-cli-id={isCmd ? undefined : x.id}
+                data-bg-cmd-id={isCmd ? x.id : undefined}
+                title={isTouchOnly ? label || undefined : undefined}
+                onClick={() => {
+                  clearRowTip()
+                  onPicked?.()
+                  askTask(r.key, x)
+                  r.onPick()
+                }}
+              >
+                <AgentIcon program={isCmd ? undefined : x.agent} size={flat ? (isTouchOnly ? 16 : 14) : 18} bare dot={flat ? (isLive ? 'working' : undefined) : undefined} />
+                <span className="convo-list-text">
+                  <span className="convo-list-line">
+                    <span className="convo-list-title">{label}</span>
+                    <span className="convo-list-when">
+                      {!flat && isLive && <span className="convo-list-sdot is-working" aria-hidden="true" />}
+                      {x.since && <span className="convo-list-when-t">{shortFor(now - x.since)}</span>}
+                    </span>
                   </span>
+                  <span className={'convo-list-status ' + (isLive ? 'is-working' : 'is-idle')}>{t(isLive ? 'convo.status.working' : 'sub.cliEnded')}</span>
                 </span>
-                <span className="convo-list-status is-working">{t('convo.status.working')}</span>
-              </span>
-            </button>
-          </div>
-        )
+              </button>
+            </div>
+          )
+        }
         const renderRow = (r: ConvoListRow, sub?: { count: number; collapsed: boolean; dot: string; onToggle: () => void }, progressKids?: ConvoListRow[]) => {
           const isChild = r.nestDepth === 1
           const isNestedVisual = !!g.tree || isChild
-          const { cliAgents, bgTasks: otherTasks } = splitRowTasks(r.tasks)
-          const hasBgWork = !!r.cmds || cliAgents.length > 0
+          const { cliAgents, bgCmds, bgTasks: otherTasks } = splitRowTasks(r.tasks)
+          const hasBgWork = !!r.cmds || cliAgents.length > 0 || bgCmds.some((c) => c.live !== false)
           // (At rest, nothing to say of it but when.)
           const said = r.status === 'blocked' || r.status === 'working' || r.status === 'done'
           const since = stamp(r, now)
@@ -5812,12 +5912,12 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
             )}
             </div>
           )
-          const nestedCliList = isChild ? visibleCliAgents(r, query, false, matchQuery) : []
-          const nestedCli = nestedCliList.length > 0 ? <div className="convo-list-children is-nested-cli">{nestedCliList.map((x) => renderCliChild(r, x))}</div> : null
-          return otherTasks.length > 0 || nestedCli ? (
+          const nestedTaskList = isChild ? visibleChildTasks(r, query, false, matchQuery) : []
+          const nestedTasks = nestedTaskList.length > 0 ? <div className="convo-list-children is-nested-cli">{nestedTaskList.map((x) => renderTaskChild(r, x))}</div> : null
+          return otherTasks.length > 0 || nestedTasks ? (
             <Fragment key={r.key}>
               {item}
-              {nestedCli}
+              {nestedTasks}
               {otherTasks.length > 0 && bgTasks(r, otherTasks, isChild)}
             </Fragment>
           ) : (
@@ -5904,24 +6004,25 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
             }
             const allKids = childMap.get(r.key) ?? kidsInList
             const progressKids = allKidsByParent.get(r.key)
-            const { cliAgents } = splitRowTasks(r.tasks)
-            const totalKids = kidsInList.length + cliAgents.length
+            const { cliAgents, bgCmds } = splitRowTasks(r.tasks)
+            const totalKids = kidsInList.length + cliAgents.length + bgCmds.length
             const isParentCollapsed = !query.trim() && parentFolded.includes(r.key)
             const isIdleOpen = idleExpanded.includes(r.key)
-            const idleSplit = !isParentCollapsed && !query.trim() ? splitIdleChildren(kidsInList, isIdleOpen) : null
+            const rawVisibleTasks = visibleChildTasks(r, query, isParentCollapsed, matchQuery)
+            const idleSplit = !isParentCollapsed && !query.trim() ? splitIdleChildRows(kidsInList, rawVisibleTasks, isIdleOpen) : null
+            const visibleTasks = isParentCollapsed ? [] : idleSplit ? idleSplit.visibleTasks : rawVisibleTasks
             const visibleKids = isParentCollapsed
               ? kidsInList.filter((k) => k.current || k.inSplit || isLiveBlocked(k))
               : idleSplit
-                ? idleSplit.visible
+                ? idleSplit.visibleKids
                 : kidsInList
-            const foldedIdleCount = idleSplit ? idleSplit.folded.length : 0
+            const foldedIdleCount = idleSplit ? idleSplit.foldedCount : 0
             const canCollapseIdle = !!idleSplit && isIdleOpen && idleSplit.foldableCount > IDLE_CHILDREN_KEEP
             const foldRowKey = idleFoldKey(r.key)
-            const visibleCli = visibleCliAgents(r, query, isParentCollapsed, matchQuery)
             const subDot = isParentCollapsed
               ? allKids.some(isLiveBlocked)
                 ? 'blocked'
-                : allKids.some((k) => k.status === 'working' || !!k.cmds || hasBgCli(k)) || cliAgents.length > 0
+                : allKids.some((k) => k.status === 'working' || !!k.cmds || hasBgCli(k)) || cliAgents.some((a) => a.live !== false) || bgCmds.some((c) => c.live !== false)
                   ? 'working'
                   : ''
               : ''
@@ -5934,9 +6035,9 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                     : undefined,
                   progressKids,
                 )}
-                {(visibleCli.length > 0 || visibleKids.length > 0 || foldedIdleCount > 0 || canCollapseIdle) && (
+                {(visibleTasks.length > 0 || visibleKids.length > 0 || foldedIdleCount > 0 || canCollapseIdle) && (
                   <div className="convo-list-children">
-                    {visibleCli.map((x) => renderCliChild(r, x))}
+                    {visibleTasks.map((x) => renderTaskChild(r, x))}
                     {visibleKids.map((k) => renderRow(k))}
                     {(foldedIdleCount > 0 || canCollapseIdle) && (
                       <div key={foldRowKey} className="convo-list-item is-nested is-child is-single is-idle-fold">
@@ -6060,7 +6161,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
               <div className="convo-row-tip-titles">
                 <div className={'convo-row-tip-title' + (isCmd && !words && x.name ? ' is-mono' : '')}>{x.name || t(isCmd ? 'convo.rowTip.bgCmd' : 'convo.bgTasks.agent')}</div>
                 <div className="convo-row-tip-state">
-                  <span className={'convo-bgdot' + (x.live || isCmd ? ' is-live' : '')} aria-hidden="true" />
+                  <span className={'convo-bgdot' + (x.live !== false ? ' is-live' : '')} aria-hidden="true" />
                   <span>{isCli ? t('convo.rowTip.bgCli', { cli: agentName(x.agent) }) : isCmd ? t('convo.rowTip.bgCmd') : t('convo.bgTasks.agent')}</span>
                   {x.since && <span className="convo-row-tip-time">{t('convo.bgCmdFor', { for: duration(Math.max(now - x.since, 0)) })}</span>}
                 </div>
@@ -7410,34 +7511,17 @@ function SubPanel({ of, sub, depth, live, nav, onOpen, onBack, onClose, active, 
   const subMeta = [kindLabel, stateLabel].filter(Boolean).join(' · ')
   return (
     <aside className={'convo-panel convo-sub' + (isCli ? ' is-cli' : '')} data-bg-cli={sub.cli || undefined} aria-label={t('sub.title')} tabIndex={-1} ref={panel}>
-      <div className="convo-panel-head convo-sub-head">
-        {depth > 1 && (
-          <button type="button" className="icon-btn" onClick={onBack} aria-label={t('common.back')} title={t('common.back')}>
-            <ChevronRight size={16} strokeWidth={1.75} className="is-back" />
-          </button>
-        )}
-        {isCli && (
-          <span className="convo-sub-head-ic" aria-hidden="true">
-            <AgentIcon program={sub.cli} size={16} bare />
-          </span>
-        )}
-        <div className="convo-panel-headtext">
-          <h2 className="convo-bar-name convo-sub-title" title={sub.title}>
-            {sub.title || t('sub.title')}
-          </h2>
-          <span className="convo-panel-sub convo-sub-state" title={subMeta}>
-            {subMeta}
-          </span>
-        </div>
-        {nav && <WorkStep nav={nav} />}
-        {/* (Read again every few seconds while it goes on: by hand, where a read failed or it has ended — not a phone's room for it.) */}
-        <button type="button" className="icon-btn convo-sub-refresh" onClick={c.read} disabled={c.loading} aria-label={t('sub.refresh')} title={t('sub.refresh')}>
-          <RotateCw size={16} strokeWidth={1.75} className={c.loading ? 'convo-running-spin' : ''} />
-        </button>
-        <button type="button" className="icon-btn" onClick={onClose} aria-label={t('common.close')} title={t('common.close') + ' (Esc)'}>
-          <X size={16} strokeWidth={1.75} />
-        </button>
-      </div>
+      <ReadOnlyPanelHead
+        icon={isCli ? <AgentIcon program={sub.cli} size={16} bare /> : undefined}
+        title={sub.title || t('sub.title')}
+        subtitle={subMeta}
+        nav={nav}
+        onBack={depth > 1 ? onBack : undefined}
+        onRefresh={c.read}
+        refreshing={c.loading}
+        refreshLabel={t('sub.refresh')}
+        onClose={onClose}
+      />
       {going && scanNow(scanned) && <p className="convo-sub-now" title={scanNow(scanned)}>{scanNow(scanned)}</p>}
       <div className="convo-scroll" ref={body} onScroll={onScroll}>
         <div className="convo-col convo-sub-body">

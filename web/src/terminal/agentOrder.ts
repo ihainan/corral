@@ -127,22 +127,25 @@ export function rowTasks(agents?: BgAgentLike[], cmds?: RowCmds): RowTask[] | un
   const ownedTasks = new Set(agentList.filter((a) => a.agent && a.task).map((a) => a.task!))
   const cmdList = (cmds?.list ?? [])
     .filter((c) => c.task && !ownedTasks.has(c.task))
-    .map((c): RowTask => ({ kind: 'cmd', id: c.task!, name: c.desc || c.title || '', cmd: c.title || undefined, since: c.since, out: c.out }))
+    .map((c): RowTask => ({ kind: 'cmd', id: c.task!, name: c.desc || c.title || '', cmd: c.title || undefined, since: c.since, out: c.out, live: true }))
   const l: RowTask[] = [...agentList, ...cmdList]
   return l.length ? l : undefined
 }
 
-// splitRowTasks separates recognized background CLI subagents (hung as child
-// rows with their CLI program icon under the parent) from plain background
-// commands and native Task subagents (shown in the "N in the background" pill).
-export function splitRowTasks(tasks?: RowTask[]): { cliAgents: RowTask[]; bgTasks: RowTask[] } {
+// splitRowTasks partitions background tasks into:
+// - cliAgents: recognized background CLI subagents (hung as child rows with their CLI icon)
+// - bgCmds: plain background commands (hung as child rows with a terminal icon, read-only)
+// - bgTasks: remaining background tasks such as native non-CLI Task subagents
+export function splitRowTasks(tasks?: RowTask[]): { cliAgents: RowTask[]; bgCmds: RowTask[]; bgTasks: RowTask[] } {
   const cliAgents: RowTask[] = []
+  const bgCmds: RowTask[] = []
   const bgTasks: RowTask[] = []
   for (const x of tasks ?? []) {
     if (x.kind === 'agent' && x.agent) cliAgents.push(x)
+    else if (x.kind === 'cmd') bgCmds.push(x)
     else bgTasks.push(x)
   }
-  return { cliAgents, bgTasks }
+  return { cliAgents, bgCmds, bgTasks }
 }
 
 // hasBgCli reports whether a row has recognized background CLI subagents running.
@@ -151,11 +154,12 @@ export const hasBgCli = (r: Pick<ConvoListRow, 'tasks'>): boolean => !!r.tasks?.
 type QueryMatcher = (query: string, ...fields: (string | undefined)[]) => boolean
 
 // rowMatchesQuery matches a sidebar row against a search query, checking both
-// the row's own fields and any recognized background CLI sub-rows hung under it.
+// the row's own fields and any child task rows (CLI subagents and background commands) hung under it.
 export function rowMatchesQuery(r: ConvoListRow, query: string, match: QueryMatcher): boolean {
   if (!query.trim()) return true
   if (match(query, r.title, r.where, r.program, r.projectKey, r.sessionGroup)) return true
-  return splitRowTasks(r.tasks).cliAgents.some((x) => match(query, x.name, x.cmd, x.agent))
+  const { cliAgents, bgCmds } = splitRowTasks(r.tasks)
+  return [...cliAgents, ...bgCmds].some((x) => match(query, x.name, x.cmd, x.agent))
 }
 
 // visibleCliAgents returns the background CLI sub-rows to render under row r:
@@ -167,6 +171,17 @@ export function visibleCliAgents(r: ConvoListRow, query: string, collapsed: bool
   if (!query.trim() || !cliAgents.length) return cliAgents
   if (match(query, r.title, r.where, r.program, r.projectKey, r.sessionGroup)) return cliAgents
   return cliAgents.filter((x) => match(query, x.name, x.cmd, x.agent))
+}
+
+// visibleChildTasks returns all child task rows (CLI subagents followed by plain
+// background commands) to render under row r using the unified subagent child style.
+export function visibleChildTasks(r: ConvoListRow, query: string, collapsed: boolean, match: QueryMatcher): RowTask[] {
+  if (collapsed) return []
+  const { cliAgents, bgCmds } = splitRowTasks(r.tasks)
+  const all = [...cliAgents, ...bgCmds]
+  if (!query.trim() || !all.length) return all
+  if (match(query, r.title, r.where, r.program, r.projectKey, r.sessionGroup)) return all
+  return all.filter((x) => match(query, x.name, x.cmd, x.agent))
 }
 
 export interface AgentGroup {
@@ -333,6 +348,48 @@ export function splitIdleChildren(
     }
   }
   return { visible, folded, foldableCount }
+}
+
+// Ended background child tasks (live === false) share the exact same
+// IDLE_CHILDREN_KEEP folding threshold as idle herdr subagent children.
+export const isFoldableIdleTask = (x: RowTask): boolean => x.live === false
+
+export function splitIdleChildRows(
+  kids: readonly ConvoListRow[],
+  tasks: readonly RowTask[],
+  expanded: boolean,
+): { visibleTasks: RowTask[]; visibleKids: ConvoListRow[]; foldedCount: number; foldableCount: number } {
+  let foldableCount = 0
+  for (const t of tasks) if (isFoldableIdleTask(t)) foldableCount++
+  for (const k of kids) if (isFoldableIdleChild(k)) foldableCount++
+  if (expanded || foldableCount <= IDLE_CHILDREN_KEEP) {
+    return { visibleTasks: [...tasks], visibleKids: [...kids], foldedCount: 0, foldableCount }
+  }
+  const visibleTasks: RowTask[] = []
+  const visibleKids: ConvoListRow[] = []
+  let keptIdle = 0
+  let foldedCount = 0
+  for (const t of tasks) {
+    if (!isFoldableIdleTask(t)) {
+      visibleTasks.push(t)
+    } else if (keptIdle < IDLE_CHILDREN_KEEP) {
+      visibleTasks.push(t)
+      keptIdle++
+    } else {
+      foldedCount++
+    }
+  }
+  for (const k of kids) {
+    if (!isFoldableIdleChild(k)) {
+      visibleKids.push(k)
+    } else if (keptIdle < IDLE_CHILDREN_KEEP) {
+      visibleKids.push(k)
+      keptIdle++
+    } else {
+      foldedCount++
+    }
+  }
+  return { visibleTasks, visibleKids, foldedCount, foldableCount }
 }
 
 // Mobile (< 760px) flat-list parent progress badge ("Subagents done/total").

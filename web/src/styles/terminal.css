@@ -2286,7 +2286,7 @@ p.convo-ask-desc { margin: 0 0 8px; font-size: var(--fs-ui); line-height: var(--
 .convo-running-row::before { content: ''; position: absolute; left: 11px; top: 13px; width: 6px; height: 6px; border-radius: 50%; background: var(--term-accent-text); opacity: 0.7; }
 .convo-running-row.is-cli-agent::before { display: none; }
 .convo-running-cli-ic { position: absolute; left: 8px; top: 8px; display: inline-flex; align-items: center; justify-content: center; }
-.convo-sub-head-ic { flex: none; display: inline-flex; align-items: center; }
+.convo-sub-head-ic { flex: none; display: inline-flex; align-items: center; color: var(--term-fg-2); }
 @media (hover: hover) { .convo-running-row:has(> button.convo-running-what):hover { background: color-mix(in srgb, var(--term-fg) 5%, transparent); } }
 .convo-running-what { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .convo-running-row > .convo-running-what { grid-column: 1; color: var(--term-fg); font-weight: 500; }
@@ -3216,7 +3216,11 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
    sentence, the command a grey wall, the output's path a sentence wrapped
    over three lines, and two buttons for one action each. */
 /* A background command beside the thread (BgPanel, 11-14): the panel's own colours. */
-.convo-bg-body { gap: 20px; padding-top: 16px; }
+.convo-bg-body { gap: 16px; padding-top: 16px; }
+.bg-cmd-meta { display: flex; flex-wrap: wrap; gap: 12px 24px; margin: 0; padding: 10px 12px; border: 1px solid var(--term-line); border-radius: var(--r); background: var(--term-chrome); }
+.bg-cmd-meta-item { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.bg-cmd-meta-val { margin: 0; display: inline-flex; align-items: center; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg); }
+.bg-cmd-meta-val.is-time { font-variant-numeric: tabular-nums; }
 .convo-bg .bg-cmd-label { color: var(--term-fg-3); }
 .convo-bg .bg-cmd-text { background: var(--term-chrome); border-color: var(--term-line); color: var(--term-fg); }
 .convo-bg .bg-cmd-copy.icon-btn { color: var(--term-fg-3); }
@@ -3224,6 +3228,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-bg .bg-cmd-all, .convo-bg .bg-out-whole { color: var(--term-accent-text); }
 .convo-bg .bg-cmd-what, .convo-bg .bg-cmd-note { color: var(--term-fg-2); }
 .convo-bg .bg-cmd-live { background: var(--term-ok-text); }
+.convo-bg .bg-cmd-live.is-ended { background: var(--term-fg-3); }
 .convo-bg .bg-cmd-file { border-color: var(--term-line); color: var(--term-fg); }
 .convo-bg .bg-cmd-file:hover:not(:disabled) { background: var(--term-hover); }
 .convo-bg .bg-cmd-file-ic, .convo-bg .bg-cmd-file-dir { color: var(--term-fg-3); }

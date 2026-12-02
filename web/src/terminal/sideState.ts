@@ -37,8 +37,27 @@ export interface RunningTaskLike {
   cmd?: string
   cmd_cut?: boolean
   out?: string
+  output?: string
+  output_cut?: boolean
   agent?: string
   task?: string
+}
+
+export interface LogToolPartLike {
+  kind: string
+  tool?: {
+    name: string
+    detail?: string
+    error?: boolean
+    result?: string
+    result_tail?: string
+    truncated?: boolean
+  }
+}
+
+export interface LogEntryLike {
+  gone?: boolean
+  parts: readonly LogToolPartLike[]
 }
 
 export interface EntryLike {
@@ -198,6 +217,7 @@ export function mergeRowTasks(
         if (!hit.cmd && r.cmd) hit.cmd = r.cmd
         if (!hit.out && r.out) hit.out = r.out
         if (!hit.since && since) hit.since = since
+        hit.live = true
       } else {
         cmds.push({
           kind: 'cmd',
@@ -206,6 +226,7 @@ export function mergeRowTasks(
           cmd: r.cmd || undefined,
           since,
           out: r.out || undefined,
+          live: true,
         })
       }
     }
@@ -611,6 +632,96 @@ export interface AgentMarkInput {
   lost?: boolean
   /** Its background tasks: an agent CLI among them counts as background work, as commands do. */
   tasks?: readonly { kind: string; agent?: string }[]
+}
+
+const BG_LOG_OUTPUT_TAG = /<output>([\s\S]*?)<\/output>/
+const BG_LOG_OUTPUT_MAX = 16 * 1024
+
+function trimTail(text: string, max: number): { text: string; cut: boolean } {
+  if (text.length <= max) return { text, cut: false }
+  let from = text.length - max
+  const nl = text.indexOf('\n', from)
+  if (nl >= from && nl - from < max / 2 && nl + 1 < text.length) from = nl + 1
+  return { text: text.slice(from), cut: true }
+}
+
+// findBgCmdLogOutput searches already-loaded conversation entries (newest first)
+// for the most recent BashOutput/TaskOutput result belonging to taskId.
+export function findBgCmdLogOutput(
+  entries: readonly LogEntryLike[] | undefined,
+  taskId: string | undefined,
+): { text: string; cut: boolean } | null {
+  const id = (taskId ?? '').trim()
+  if (!id || !entries?.length) return null
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i]
+    if (e.gone) continue
+    for (let j = e.parts.length - 1; j >= 0; j--) {
+      const p = e.parts[j]
+      if (p.kind !== 'tool' || !p.tool || p.tool.error) continue
+      const t = p.tool
+      if (t.name !== 'BashOutput' && t.name !== 'TaskOutput') continue
+      if ((t.detail ?? '').trim() !== id) continue
+      const raw = t.result_tail || t.result || ''
+      const tagged = BG_LOG_OUTPUT_TAG.exec(raw)
+      const cleaned = (tagged ? tagged[1] : raw).trim()
+      if (!cleaned) continue
+      const trimmed = trimTail(cleaned, BG_LOG_OUTPUT_MAX)
+      return { text: trimmed.text, cut: !!t.truncated || trimmed.cut }
+    }
+  }
+  return null
+}
+
+// resolveBgCmdPanel merges the opened background command snapshot with live
+// convo.running, hostCmds, agentTasks, and already-loaded conversation entries
+// so the read-only command panel always shows the richest available data
+// (full command, start time, running/ended state, and recent log output).
+export function resolveBgCmdPanel(opts: {
+  bgCmd: RunningTaskLike
+  running?: readonly RunningTaskLike[]
+  hostCmds?: RowCmds
+  agentTasks?: readonly RowTask[]
+  entries?: readonly LogEntryLike[]
+}): { item: RunningTaskLike; gone: boolean; logOut: { text: string; cut: boolean } | null } {
+  const { bgCmd, running, hostCmds, agentTasks, entries } = opts
+  const liveRun =
+    running?.find((x) => x.kind === 'cmd' && x.id === bgCmd.id) ??
+    (isSyntheticHostCmd(bgCmd.id)
+      ? running?.find((x) => x.kind === 'cmd' && (sameCmdText(x.cmd || x.what, bgCmd.cmd || bgCmd.what) || sameCmdText(x.what, bgCmd.what)))
+      : undefined)
+  const hostHit = hostCmds?.list.find((c) => c.task === (liveRun?.id ?? bgCmd.id)) ?? hostCmds?.list.find((c) => c.task === bgCmd.id)
+  const taskHit = agentTasks?.find((x) => x.kind === 'cmd' && (x.id === (liveRun?.id ?? bgCmd.id) || x.id === bgCmd.id))
+
+  const id = liveRun?.id ?? bgCmd.id
+  const what = liveRun?.what || bgCmd.what || hostHit?.desc || hostHit?.title || ''
+  const cmd = liveRun?.cmd || bgCmd.cmd || hostHit?.title || undefined
+  const out = liveRun?.out || bgCmd.out || hostHit?.out || taskHit?.out || undefined
+  const ts = liveRun?.ts || bgCmd.ts || (hostHit?.since ? new Date(hostHit.since).toISOString() : undefined) || (taskHit?.since ? new Date(taskHit.since).toISOString() : undefined)
+  const note = liveRun?.note || bgCmd.note || undefined
+  const output = liveRun?.output || bgCmd.output || undefined
+  const outputCut = liveRun?.output ? !!liveRun.output_cut : !!bgCmd.output_cut
+
+  const logOut = output ? { text: output, cut: outputCut } : findBgCmdLogOutput(entries, id)
+  const gone = !liveRun && !hostHit && !(taskHit && taskHit.live !== false)
+
+  return {
+    item: {
+      ...bgCmd,
+      ...(liveRun ?? {}),
+      id,
+      kind: 'cmd',
+      what,
+      cmd,
+      out,
+      ts,
+      note,
+      output: logOut?.text,
+      output_cut: logOut?.cut,
+    },
+    gone,
+    logOut,
+  }
 }
 
 export function agentStatusMark(input: AgentMarkInput): AgentStatusMark {
