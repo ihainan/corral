@@ -867,8 +867,8 @@ func TestAdminSettingsCookieRefreshSurvivesRestart(t *testing.T) {
 		t.Fatalf("expected no redundant Set-Cookie after second restart, got %+v", ck)
 	}
 
-	// Shortening login_max_age back to 300s also syncs the cookie down across restart,
-	// and server-side expiry remains authoritative when shortened past elapsed time.
+	// Shortening login_max_age back to 300s does not re-issue the cookie (it is only
+	// ever lengthened); server-side expiry is what enforces the shorter limit.
 	putShort := doRaw(admin, "PUT", "/api/admin/settings", map[string]any{
 		"values": map[string]any{SettingLoginMaxAge: 300},
 	})
@@ -882,9 +882,8 @@ func TestAdminSettingsCookieRefreshSurvivesRestart(t *testing.T) {
 	if me4.StatusCode != http.StatusOK {
 		t.Fatalf("bob /api/me after shorten+restart: %d", me4.StatusCode)
 	}
-	shortCookie := findSessionCookie(me4)
-	if shortCookie == nil || shortCookie.MaxAge < 250 || shortCookie.MaxAge > 300 {
-		t.Fatalf("expected shortened bob cookie in [250,300]s, got %+v", shortCookie)
+	if shortCookie := findSessionCookie(me4); shortCookie != nil {
+		t.Fatalf("shortening must not re-issue the cookie, got %+v", shortCookie)
 	}
 
 	// Verify server-side enforcement wins when shortened below the session's age

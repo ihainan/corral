@@ -713,7 +713,10 @@ func (s *Server) syncSessionCookieExpiry(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	diff := wantExpiresAt - ls.CookieExpiresAt
-	if diff >= -cookieExpirySyncThreshold && diff <= cookieExpirySyncThreshold {
+	// (Only ever lengthened: a shorter limit is enforced here on every request,
+	// so the browser never needs a shorter cookie — and a slow response that
+	// carried one could otherwise outlive an extension made meanwhile.)
+	if diff <= cookieExpirySyncThreshold {
 		return
 	}
 	s.setSessionCookieWithMaxAge(w, token, int(rem))
