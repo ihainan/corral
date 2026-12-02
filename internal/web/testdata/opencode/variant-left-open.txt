@@ -1,10 +1,10 @@
-                                         Select variant                                   esc
-                                          Reply with which model you are without calling tools.
-                                         No results found
-                              ┃
-                              ┃  Ask anything… "Fix a TODO in the codebase"
-                              ┃
-                              ┃  Build · Kimi K3 OpenCode Go
-                              ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
-                              ~/proj                                    shift+tab agents  ctrl+p commands
+                                         [48;2;26;26;26mSelect variant                                   esc[0m
+                                         [48;2;26;26;26m Reply with which model you are without tools.      [0m
+                                         [48;2;26;26;26mNo results found                                    [0m
+                             ┃
+                             ┃  Ask anything… "Fix a TODO in the codebase"
+                             ┃
+                             ┃  Build · Kimi K3 OpenCode Go
+                             ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                             ~/proj                                    shift+tab agents  ctrl+p commands
   ⊙ 1 plugin failed /plugins                                                                                                  2.2.6

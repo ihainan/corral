@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/store"
 )
 
@@ -436,6 +437,79 @@ exit 2
 			gotVer2, _ := runNode()
 			if gotVer2 != "v20.19.4" {
 				t.Fatalf("with default alias '20': node=%q, want v20.19.4", gotVer2)
+			}
+		})
+
+		// 4. Round 6 #3: When PATH already contains an older Node (v12.22.12),
+		//    selected nvm Node (default alias first, else highest semver) is prepended
+		//    ahead of PATH while preserving remaining PATH order across sh, bash, and zsh.
+		t.Run("nvm_overrides_older_system_node_in_path_across_shells", func(t *testing.T) {
+			for _, shName := range []string{"sh", "bash", "zsh"} {
+				shBin, err := exec.LookPath(shName)
+				if err != nil {
+					continue
+				}
+				t.Run(shName, func(t *testing.T) {
+					home := t.TempDir()
+					sysOld := filepath.Join(home, "sys-old-node", "bin")
+					mkBin(t, filepath.Join(sysOld, "node"), 0o755)
+					if err := os.WriteFile(filepath.Join(sysOld, "node"), []byte("#!/bin/sh\necho v12.22.12\n"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					mkBin(t, filepath.Join(sysOld, "sys-tool"), 0o755)
+					if err := os.WriteFile(filepath.Join(sysOld, "sys-tool"), []byte("#!/bin/sh\necho from-sys-old\n"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					for _, ver := range []string{"v20.19.4", "v22.23.1"} {
+						binDir := filepath.Join(home, ".nvm", "versions", "node", ver, "bin")
+						mkBin(t, filepath.Join(binDir, "node"), 0o755)
+						if err := os.WriteFile(filepath.Join(binDir, "node"), []byte("#!/bin/sh\necho "+ver+"\n"), 0o755); err != nil {
+							t.Fatal(err)
+						}
+					}
+					mkBin(t, filepath.Join(home, ".nvm", "versions", "node", "v20.19.4", "bin", "legacy-cli"), 0o755)
+
+					// Login-shell wrapper simulating /etc/profile putting sysOld (with node v12) first.
+					fakeShellDir := t.TempDir()
+					loginShell := filepath.Join(fakeShellDir, shName)
+					if err := os.WriteFile(loginShell, []byte("#!/bin/sh\nif [ \"$1\" = -lc ]; then export PATH="+sysOld+":/usr/bin:/bin; exec "+shBin+" -c \"$2\"; fi\nexec "+shBin+" \"$@\"\n"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+
+					runCheck := func() (nodeVer, sysTool, legacyPath string) {
+						t.Helper()
+						script := agentExtraPathSh + "\nexport PATH\nprintf '%s|%s|%s\\n' \"$(node)\" \"$(sys-tool)\" \"$(command -v legacy-cli)\"\n"
+						c := exec.Command(shBin, "-c", "/bin/sh -c "+sshx.QuoteShell(script))
+						c.Env = []string{"HOME=" + home, "SHELL=" + loginShell, "PATH=" + sysOld + ":/usr/bin:/bin"}
+						out, err := c.CombinedOutput()
+						if err != nil {
+							t.Fatalf("%s failed: %v\n%s", shName, err, out)
+						}
+						parts := strings.SplitN(strings.TrimSpace(string(out)), "|", 3)
+						if len(parts) != 3 {
+							t.Fatalf("%s unexpected output: %q", shName, out)
+						}
+						return parts[0], parts[1], parts[2]
+					}
+
+					// Without default alias -> v22.23.1 overrides v12 in PATH; sys-tool & legacy-cli preserved.
+					nv, st, lp := runCheck()
+					if nv != "v22.23.1" || st != "from-sys-old" || !strings.Contains(lp, "v20.19.4") {
+						t.Fatalf("%s no default: node=%q sys-tool=%q legacy=%q, want v22.23.1 / from-sys-old / v20.19.4", shName, nv, st, lp)
+					}
+
+					// With default alias -> "20" -> v20.19.4 overrides both v12 and v22.
+					if err := os.MkdirAll(filepath.Join(home, ".nvm", "alias"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(home, ".nvm", "alias", "default"), []byte("20\n"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					nv2, st2, _ := runCheck()
+					if nv2 != "v20.19.4" || st2 != "from-sys-old" {
+						t.Fatalf("%s default=20: node=%q sys-tool=%q, want v20.19.4 / from-sys-old", shName, nv2, st2)
+					}
+				})
 			}
 		})
 	})

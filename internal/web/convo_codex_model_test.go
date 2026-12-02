@@ -723,32 +723,119 @@ func TestCodexHerdrModelIdentityParityAndSameDirFreshPanes(t *testing.T) {
 		}
 	}
 
-	// Round 5 #10: on herdr (not tmux), a newly started fresh Codex pane in a folder
-	// that already has another live Codex thread (live_other > 0) must still be
-	// marked fresh='1', while tmux keeps requiring live_other == 0 and begun excludes
-	// threads owned by other Codex processes.
+	// Round 6 #1: on herdr (not tmux), a newly started fresh Codex pane in a folder
+	// that already has another live Codex thread is marked fresh='1' ONLY when every
+	// other live conversation can correspond to another running interactive daemon-backed
+	// Codex process (live_other <= other_daemon) AND unexplained == 0. Resuming an old
+	// daemon-held thread in this TUI (unexplained > 0 and/or live_other > other_daemon)
+	// MUST return fresh='0' (matching baseline).
+	if !strings.Contains(codexPanesScript, "other_daemon = len([o for o in procs if o is not q and o['home'] == q['home'] and o['cwd'] == q['cwd'] and o['sub'] == '' and not o['own_fd']])") {
+		t.Fatalf("codexPanesScript missing other_daemon count")
+	}
 	if !strings.Contains(codexPanesScript, "begun_unowned = None if begun is None else [x for x in begun if (q['home'], x) not in others]") {
 		t.Fatalf("codexPanesScript missing begun_unowned exclusion of threads owned by other Codex processes")
 	}
-	if !strings.Contains(codexPanesScript, "len(begun_unowned) == 0 and (not tmux or live_other == 0)") {
-		t.Fatalf("codexPanesScript must allow herdr fresh panes when live_other > 0")
+	if !strings.Contains(codexPanesScript, "live_ok = (live_other == 0) if tmux else (live_other is not None and live_other <= other_daemon)") {
+		t.Fatalf("codexPanesScript missing bounded live_other check")
 	}
-	if _, err := exec.LookPath("python3"); err == nil {
-		// Verify the exact Python freshness predicate under both herdr (tmux=False)
-		// and tmux (tmux=True) when another Codex is live in the same directory.
-		py := `
-def is_fresh(tmux, sub, any_flag, tid, begun, others, home, live_other):
-    begun_unowned = None if begun is None else [x for x in begun if (home, x) not in others]
-    return '1' if sub == '' and not any_flag and not tid and begun_unowned is not None and len(begun_unowned) == 0 and (not tmux or live_other == 0) else '0'
+	if !strings.Contains(codexPanesScript, "unexplained == 0 and begun_unowned is not None and len(begun_unowned) == 0 and live_ok") {
+		t.Fatalf("codexPanesScript must require unexplained == 0 for fresh='1'")
+	}
 
-# Same dir has another live Codex (live_other=1): herdr fresh='1', tmux fresh='0'.
-assert is_fresh(False, '', False, '', [], set(), '/h', 1) == '1'
-assert is_fresh(True,  '', False, '', [], set(), '/h', 1) == '0'
-# Another Codex's newly begun thread owned by it does not break fresh on herdr.
-assert is_fresh(False, '', False, '', ['t1'], {('/h', 't1')}, '/h', 1) == '1'
-# Unowned newly begun thread or already-bound tid is NOT fresh.
-assert is_fresh(False, '', False, '', ['t2'], {('/h', 't1')}, '/h', 1) == '0'
-assert is_fresh(False, '', False, 't1', [], set(), '/h', 0) == '0'
+	// codexStillFresh (via codexPaneStillFresh) must also reject Unexplained > 0.
+	panesFresh := map[string]codexPane{
+		"w2:p1": {PID: 100, Start: 200, Fresh: true, Unexplained: 0},
+	}
+	if !codexPaneStillFresh(panesFresh, "w2:p1", 100, 200) {
+		t.Fatalf("codexPaneStillFresh rejected clean fresh pane")
+	}
+	panesUnexp := map[string]codexPane{
+		"w2:p1": {PID: 100, Start: 200, Fresh: true, Unexplained: 1},
+	}
+	if codexPaneStillFresh(panesUnexp, "w2:p1", 100, 200) {
+		t.Fatalf("codexPaneStillFresh must reject pane with Unexplained > 0")
+	}
+
+	if _, err := exec.LookPath("python3"); err == nil {
+		// Verify the exact Python freshness predicate against an in-memory SQLite
+		// Codex threads table covering both the review regression scenario and
+		// same-directory multi-Codex fresh sending.
+		py := `
+import sqlite3
+
+TALKED = "1=1"
+
+def eval_fresh(tmux, procs, q_idx, held, rows):
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE threads (id TEXT, cwd TEXT, created_at INT, updated_at INT)")
+    con.executemany("INSERT INTO threads VALUES (?,?,?,?)", rows)
+    q = procs[q_idx]
+    tid = ''
+    since = q['started'] // 1000 - 5
+    touched = [r[0] for r in con.execute('SELECT id, created_at FROM threads WHERE cwd = ? AND (created_at >= ? OR updated_at >= ?) AND ' + TALKED, (q['cwd'], since, since))]
+    begun = [r[0] for r in con.execute('SELECT id FROM threads WHERE cwd = ? AND created_at >= ? AND ' + TALKED, (q['cwd'], since))]
+    others, others_sure = set(), set()
+    for o in procs:
+        if o is not q:
+            others |= o['own']
+            others_sure |= o['own_fd']
+    if not tid and begun is not None and len(begun) == 1 and (q['home'], begun[0]) not in others:
+        tid = begun[0]
+    unexplained = 99 if touched is None else len([x for x in touched if x != tid and (q['home'], x) not in others and (q['home'], x) in held])
+    live_other = 0
+    for h, x in held:
+        if h == q['home'] and x != tid and (h, x) not in others_sure:
+            r = con.execute('SELECT cwd FROM threads WHERE id = ? AND ' + TALKED, (x,)).fetchone()
+            if r and r[0] == q['cwd']:
+                live_other += 1
+    other_daemon = len([o for o in procs if o is not q and o['home'] == q['home'] and o['cwd'] == q['cwd'] and o['sub'] == '' and not o['own_fd']])
+    begun_unowned = None if begun is None else [x for x in begun if (q['home'], x) not in others]
+    live_ok = (live_other == 0) if tmux else (live_other is not None and live_other <= other_daemon)
+    fresh = '1' if q['sub'] == '' and not q['any'] and not tid and unexplained == 0 and begun_unowned is not None and len(begun_unowned) == 0 and live_ok else '0'
+    return fresh, unexplained, live_other, other_daemon
+
+# 1. Review #1 regression case (MUST be fresh='0', matching baseline):
+#    Single Codex started at t=2000s; user /resumes an older thread created at t=1000s,
+#    whose log is held by app-server daemon and updated at t=2010s.
+p_single = [{'home': '/h', 'cwd': '/proj', 'started': 2000000, 'sub': '', 'any': False, 'own': set(), 'own_fd': set()}]
+f, unexp, lo, od = eval_fresh(False, p_single, 0, {('/h', 't-old')}, [('t-old', '/proj', 1000, 2010)])
+assert f == '0' and unexp == 1 and lo == 1 and od == 0, (f, unexp, lo, od)
+
+# 1b. Same single-Codex /resume even before updated_at advances: live_other=1 > other_daemon=0 -> fresh='0'.
+f, unexp, lo, od = eval_fresh(False, p_single, 0, {('/h', 't-old')}, [('t-old', '/proj', 1000, 1500)])
+assert f == '0' and lo == 1 and od == 0, (f, unexp, lo, od)
+
+# 2. Same-dir 2nd fresh Codex on herdr (MUST be fresh='1'):
+#    Existing daemon-backed Codex runs thread t-existing (created 1000, updated 1500);
+#    2nd fresh Codex starts at t=2000s. Every live_other thread maps to the other running Codex
+#    and unexplained == 0.
+p_two = [
+    {'home': '/h', 'cwd': '/proj', 'started': 1000000, 'sub': '', 'any': False, 'own': set(), 'own_fd': set()},
+    {'home': '/h', 'cwd': '/proj', 'started': 2000000, 'sub': '', 'any': False, 'own': set(), 'own_fd': set()},
+]
+f, unexp, lo, od = eval_fresh(False, p_two, 1, {('/h', 't-existing')}, [('t-existing', '/proj', 1000, 1500)])
+assert f == '1' and unexp == 0 and lo == 1 and od == 1, (f, unexp, lo, od)
+# On tmux, same setup still requires live_other == 0 -> fresh='0'.
+f_tmux, _, _, _ = eval_fresh(True, p_two, 1, {('/h', 't-existing')}, [('t-existing', '/proj', 1000, 1500)])
+assert f_tmux == '0', f_tmux
+
+# 3. 2nd Codex in same dir ALSO /resumes an older thread t-old -> live_other=2 > other_daemon=1
+#    and unexplained=1 -> fresh='0'.
+f, unexp, lo, od = eval_fresh(False, p_two, 1, {('/h', 't-existing'), ('/h', 't-old')},
+                              [('t-existing', '/proj', 1000, 1500), ('t-old', '/proj', 900, 2005)])
+assert f == '0' and unexp == 1 and lo == 2 and od == 1, (f, unexp, lo, od)
+
+# 4. 1st Codex holds its own rollout fd (own_fd): live_other=0, fresh='1' for 2nd Codex,
+#    but if 2nd Codex /resumes a daemon-held old thread -> live_other=1 > other_daemon=0 -> fresh='0'.
+p_fd = [
+    {'home': '/h', 'cwd': '/proj', 'started': 1000000, 'sub': '', 'any': False, 'own': {('/h', 't-fd')}, 'own_fd': {('/h', 't-fd')}},
+    {'home': '/h', 'cwd': '/proj', 'started': 2000000, 'sub': '', 'any': False, 'own': set(), 'own_fd': set()},
+]
+f_ok, _, lo_ok, od_ok = eval_fresh(False, p_fd, 1, {('/h', 't-fd')}, [('t-fd', '/proj', 1000, 2005)])
+assert f_ok == '1' and lo_ok == 0 and od_ok == 0, (f_ok, lo_ok, od_ok)
+f_bad, _, lo_bad, od_bad = eval_fresh(False, p_fd, 1, {('/h', 't-fd'), ('/h', 't-old')},
+                                      [('t-fd', '/proj', 1000, 1500), ('t-old', '/proj', 900, 1500)])
+assert f_bad == '0' and lo_bad == 1 and od_bad == 0, (f_bad, lo_bad, od_bad)
 `
 		if out, err := exec.Command("python3", "-I", "-c", py).CombinedOutput(); err != nil {
 			t.Fatalf("python3 fresh check failed: %v (%s)", err, out)

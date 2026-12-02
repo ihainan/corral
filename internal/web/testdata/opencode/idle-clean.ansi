@@ -1,0 +1,18 @@
+  OpenCode v2.2.6
+
+                             [48;2;30;30;36m┃  Select model  esc                                                        [0m
+                             [48;2;30;30;36m┃  high                                                                     [0m
+                             [48;2;30;30;36m┃  ● High                                                                   [0m
+
+  Here is a small example snippet:
+                             [48;2;24;24;28m  func main() {                                                             [0m
+                             [48;2;24;24;28m      println("hello")                                                      [0m
+                             [48;2;24;24;28m  }                                                                         [0m
+
+                             ┃
+                             ┃  Ask anything… "Fix a TODO in the codebase"
+                             ┃
+                             ┃  Build · DeepSeek V4.1 Flash 1017 OpenCode Go · high
+                             ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                             ~/proj                                    shift+tab agents  ctrl+p commands
+  ⊙ 1 plugin failed /plugins                                                                                                  2.2.6

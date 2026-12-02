@@ -136,9 +136,13 @@ func TestParseOCModelPickerRealFixtures(t *testing.T) {
 		pkKimi.Rows[1].Name != "Kimi K3" || pkKimi.Rows[1].Provider != "OpenCode Go" {
 		t.Fatalf("models-kimi rows[0..1] = %+v", pkKimi.Rows[:2])
 	}
-	// Even though the input box is visible below the short modal in models-kimi.txt,
+	// Even though the input box is visible below the short modal in modal-select-model.ansi,
 	// ocScreenModelEffort must NOT treat it as an idle prompt.
-	if mode, mod, eff := ocScreenModelEffort(string(kimiRaw)); mode != "" || mod != "" || eff != "" {
+	kimiANSI, err := os.ReadFile(filepath.Join("testdata", "opencode", "modal-select-model.ansi"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode, mod, eff := ocScreenModelEffort(string(kimiANSI)); mode != "" || mod != "" || eff != "" {
 		t.Fatalf("ocScreenModelEffort must ignore screen while modal is open, got (%q,%q,%q)", mode, mod, eff)
 	}
 
@@ -222,18 +226,26 @@ func TestOpenCodeFreshModelPickerFlow(t *testing.T) {
 		return mkIdleWithInput("", modelLine)
 	}
 
-	// Render the real models-kimi.txt layout with ANSI background highlight on row sel (0..3).
+	// Render the real models-kimi.txt layout with OpenCode 2.2.6's inset ANSI
+	// background-colored modal panel on columns [41, 93) and cursor highlight on row sel (0..3).
+	padPanel := func(bg, content string) string {
+		const w = 52
+		if n := len([]rune(content)); n < w {
+			content += strings.Repeat(" ", w-n)
+		}
+		return strings.Repeat(" ", 41) + bg + content + "\x1b[0m"
+	}
 	mkKimiModalANSI := func(q string, sel int, noResults bool) string {
 		lines := append([]string(nil), kimiLines...)
-		lines[0] = "\x1b[48;5;235m" + lines[0] + "\x1b[0m"
-		lines[1] = "\x1b[48;5;235m" + strings.Repeat(" ", 41) + q + "\x1b[0m"
+		lines[0] = padPanel("\x1b[48;5;235m", strings.TrimPrefix(lines[0], strings.Repeat(" ", 41)))
+		lines[1] = padPanel("\x1b[48;5;235m", q)
 		if noResults {
 			return strings.Join([]string{
 				lines[0],
 				lines[1],
-				"\x1b[48;5;235m" + strings.Repeat(" ", 41) + "No results found\x1b[0m",
-				lines[6],
-				lines[7],
+				padPanel("\x1b[48;5;235m", "No results found"),
+				padPanel("\x1b[48;5;235m", strings.TrimPrefix(lines[6], strings.Repeat(" ", 41))),
+				padPanel("\x1b[48;5;235m", strings.TrimPrefix(lines[7], strings.Repeat(" ", 41))),
 			}, "\n") + "\n"
 		}
 		for i := 0; i < 4; i++ {
@@ -241,8 +253,10 @@ func TestOpenCodeFreshModelPickerFlow(t *testing.T) {
 			if i == sel {
 				bg = "\x1b[48;5;33m" // highlighted cursor row
 			}
-			lines[2+i] = bg + lines[2+i] + "\x1b[0m"
+			lines[2+i] = padPanel(bg, strings.TrimPrefix(lines[2+i], strings.Repeat(" ", 41)))
 		}
+		lines[6] = padPanel("\x1b[48;5;235m", strings.TrimPrefix(lines[6], strings.Repeat(" ", 41)))
+		lines[7] = padPanel("\x1b[48;5;235m", strings.TrimPrefix(lines[7], strings.Repeat(" ", 41)))
 		return strings.Join(lines, "\n") + "\n"
 	}
 
@@ -464,9 +478,9 @@ func TestOpenCodeFreshModelPickerFlow(t *testing.T) {
 			t.Fatalf("ocAnyDialogOpen should be true for Select model with history text")
 		}
 		variantOpen := strings.Join([]string{
-			"                                         Select variant                                   esc",
-			"                                          hello world",
-			"                                         No results found",
+			padPanel("\x1b[48;5;235m", "Select variant                                   esc"),
+			padPanel("\x1b[48;5;235m", " hello world"),
+			padPanel("\x1b[48;5;235m", "No results found"),
 			"                              ┃",
 			"                              ┃  Ask anything… \"Fix a TODO\"",
 			"                              ┃",
@@ -534,9 +548,9 @@ func TestOpenCodeFreshModelPickerFlow(t *testing.T) {
 		state := "idle"
 		escCount := 0
 		variantScr := strings.Join([]string{
-			"                                         Select variant                                   esc",
-			"                                         Search",
-			"                                         No results found",
+			padPanel("\x1b[48;5;235m", "Select variant                                   esc"),
+			padPanel("\x1b[48;5;235m", "Search"),
+			padPanel("\x1b[48;5;235m", "No results found"),
 		}, "\n")
 		idleScr := mkIdle("Build · Kimi K3 OpenCode Go")
 		render := func() string {
@@ -635,23 +649,67 @@ func TestOpenCodeFreshModelPickerFlow(t *testing.T) {
 		}
 	})
 
-	// 11. Round 5 #2: Structural dialog detection using realistic screen fixtures:
-	//     prose containing "Commands  esc" does NOT trigger ocAnyDialogOpen,
-	//     while a real centered "Select variant ... esc" modal DOES trigger it.
+	// 11. Round 6 #2: Pure geometric modal rectangle detection across all required
+	//     fixtures (real Select model / Select variant / Commands, filtered variant
+	//     with match & no Search/footer/No results, narrow 4-gap modal, box-bordered
+	//     modal, CJK text inside modal, prose with "Select model  esc"+"No results found",
+	//     prose with "Commands  esc", and idle screen with left-┃ user message + code block).
 	t.Run("structural_dialog_detection_fixtures", func(t *testing.T) {
-		proseRaw, err := os.ReadFile(filepath.Join("testdata", "opencode", "prose-commands-esc.txt"))
-		if err != nil {
-			t.Fatal(err)
+		readFix := func(name string) string {
+			t.Helper()
+			b, err := os.ReadFile(filepath.Join("testdata", "opencode", name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return string(b)
 		}
-		if ocAnyDialogOpen(string(proseRaw)) {
-			t.Fatalf("ocAnyDialogOpen falsely triggered on prose-commands-esc.txt")
+		for _, openFix := range []string{
+			"modal-select-model.ansi",
+			"modal-select-variant-filtered.ansi",
+			"modal-commands.ansi",
+			"modal-narrow-4gap.ansi",
+			"modal-bordered.txt",
+			"variant-left-open.txt",
+		} {
+			scr := readFix(openFix)
+			if !ocAnyDialogOpen(scr) {
+				t.Fatalf("ocAnyDialogOpen(%s) = false, want true", openFix)
+			}
+			if m, mod, e := ocScreenModelEffort(scr); m != "" || mod != "" || e != "" {
+				t.Fatalf("ocScreenModelEffort(%s) = (%q,%q,%q), want empty while modal open", openFix, m, mod, e)
+			}
 		}
-		variantRaw, err := os.ReadFile(filepath.Join("testdata", "opencode", "variant-left-open.txt"))
-		if err != nil {
-			t.Fatal(err)
+		// Filtered Select variant sitting above "/models" in the bottom input box
+		// must NOT let ocInputHoldsText approve sending Enter.
+		filteredOverModels := strings.Replace(readFix("modal-select-variant-filtered.ansi"), `Ask anything… "Fix a TODO in the codebase"`, "/models", 1)
+		if ocInputHoldsText(filteredOverModels, "/models") {
+			t.Fatalf("ocInputHoldsText must return false when filtered Select variant modal is open")
 		}
-		if !ocAnyDialogOpen(string(variantRaw)) {
-			t.Fatalf("ocAnyDialogOpen failed to detect variant-left-open.txt")
+		// CJK characters (2 display cols each) inside search box stay column-aligned.
+		cjkModal := strings.Join([]string{
+			"          \x1b[48;2;26;26;26mSelect variant    esc\x1b[0m",
+			"          \x1b[48;2;26;26;26m你好世界             \x1b[0m",
+			"          \x1b[48;5;33m● High               \x1b[0m",
+			"  ┃",
+			"  ┃  Ask anything…",
+			"  ┃",
+			"  ┃  Build · Kimi K3",
+			"  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
+		}, "\n")
+		if !ocAnyDialogOpen(cjkModal) {
+			t.Fatalf("ocAnyDialogOpen failed on modal containing 2-col CJK text")
+		}
+		// Non-modal screens MUST all return false (zero false positives on prose,
+		// left-┃ user messages, code blocks, or idle prompt).
+		for _, closedFix := range []string{
+			"prose-commands-esc.txt",
+			"prose-select-model-esc.txt",
+			"idle-clean.ansi",
+		} {
+			scr := readFix(closedFix)
+			if ocAnyDialogOpen(scr) {
+				t.Fatalf("ocAnyDialogOpen(%s) = true, want false", closedFix)
+			}
 		}
 	})
 

@@ -32,14 +32,16 @@ var hostCapAgents = []string{"claude", "codex", "opencode", "agy", "devin", "pi"
 // capability probing and agent launch commands so detection and launch agree.
 const agentSearchPathPrefix = "$HOME/.local/bin:$HOME/bin:$HOME/.opencode/bin:$HOME/.bun/bin:$HOME/.npm-global/bin:$HOME/.volta/bin:$HOME/.asdf/shims:$HOME/.local/share/pnpm:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin"
 
-// agentSupplementPathBody appends agentSearchPathPrefix and nvm/fnm node bin
-// directories to PATH: prefers nvm's default alias (if configured), then the
-// highest semantic version across nvm/fnm, then remaining nvm/fnm directories
-// so CLIs installed under older Node versions remain discoverable while `node`
-// resolves to default or highest. Must execute under POSIX /bin/sh; contains
-// no single quotes or backslashes.
+// agentSupplementPathBody updates PATH with agentSearchPathPrefix and nvm/fnm
+// node bin directories: places the selected Node directory (nvm default alias
+// first, else highest semantic version across nvm/fnm) at the front of PATH
+// matching interactive nvm/fnm initialization so an older system node in PATH
+// cannot shadow it, while keeping all other PATH entries in original order and
+// appending remaining nvm/fnm directories so CLIs in older Node versions stay
+// discoverable. Must execute under POSIX /bin/sh; contains no single quotes or
+// backslashes.
 const agentSupplementPathBody = `PATH="$PATH:` + agentSearchPathPrefix + `"
-add_node_ver() {
+pick_node_ver() {
   best_dir=
   best_maj=-1
   best_min=-1
@@ -62,8 +64,9 @@ add_node_ver() {
       best_maj=$maj; best_min=$min; best_pat=$pat; best_dir=$nd
     fi
   done
-  [ -n "$best_dir" ] && PATH="$PATH:$best_dir"
 }
+sel_node=
+nvm_use_sys=0
 if [ -r "$HOME/.nvm/alias/default" ]; then
   nvm_def=
   IFS= read -r nvm_def < "$HOME/.nvm/alias/default" 2>/dev/null || true
@@ -82,12 +85,17 @@ if [ -r "$HOME/.nvm/alias/default" ]; then
     fi
   done
   case "$nvm_def" in
-    ""|node|stable|system|*"/"*|*".."*) ;;
-    v*) add_node_ver "$HOME"/.nvm/versions/node/"$nvm_def"/bin "$HOME"/.nvm/versions/node/"$nvm_def".*/bin ;;
-    [0-9]*) add_node_ver "$HOME"/.nvm/versions/node/v"$nvm_def"/bin "$HOME"/.nvm/versions/node/v"$nvm_def".*/bin ;;
+    system) nvm_use_sys=1 ;;
+    ""|node|stable|*"/"*|*".."*) ;;
+    v*) pick_node_ver "$HOME"/.nvm/versions/node/"$nvm_def"/bin "$HOME"/.nvm/versions/node/"$nvm_def".*/bin; sel_node=$best_dir ;;
+    [0-9]*) pick_node_ver "$HOME"/.nvm/versions/node/v"$nvm_def"/bin "$HOME"/.nvm/versions/node/v"$nvm_def".*/bin; sel_node=$best_dir ;;
   esac
 fi
-add_node_ver "$HOME"/.nvm/versions/node/*/bin "$HOME"/.fnm/node-versions/*/installation/bin "$HOME"/.local/share/fnm/node-versions/*/installation/bin
+if [ -z "$sel_node" ] && [ "$nvm_use_sys" = 0 ]; then
+  pick_node_ver "$HOME"/.nvm/versions/node/*/bin "$HOME"/.fnm/node-versions/*/installation/bin "$HOME"/.local/share/fnm/node-versions/*/installation/bin
+  sel_node=$best_dir
+fi
+[ -n "$sel_node" ] && PATH="$sel_node:$PATH"
 for nd in "$HOME"/.nvm/versions/node/*/bin "$HOME"/.fnm/node-versions/*/installation/bin "$HOME"/.local/share/fnm/node-versions/*/installation/bin; do
   [ -d "$nd" ] && PATH="$PATH:$nd"
 done`

@@ -42,10 +42,9 @@ var (
 	errOCPickerStuck = errors.New("could not close OpenCode's model picker; please check the terminal")
 	errOCDialogOpen  = errors.New("a picker or dialog is open in the terminal: close it first")
 
-	ocColSplitRe        = regexp.MustCompile(`\s{2,}`)
-	ocHeaderModelRe     = regexp.MustCompile(`(?i)\b(?:select|switch)\s+model\b`)
-	ocHeaderAnyDialogRe = regexp.MustCompile(`(?i)\b(?:select\s+(?:model|variant|agent|theme|provider|session)|switch\s+(?:model|session)|commands|command\s+palette|connect\s+(?:a\s+provider|an\s+integration)|sessions)\b`)
-	ocHeaderEscRe       = regexp.MustCompile(`(?i)(?:^|\s{2,})esc(?:\s|$)`)
+	ocColSplitRe    = regexp.MustCompile(`\s{2,}`)
+	ocHeaderModelRe = regexp.MustCompile(`(?i)\b(?:select|switch)\s+model\b`)
+	ocHeaderEscRe   = regexp.MustCompile(`(?i)(?:^|\s{2,})esc(?:\s|$)`)
 )
 
 const (
@@ -994,92 +993,367 @@ func ocModelPickerOpen(screen string) bool {
 	return parseOCModelPicker(screen).Open
 }
 
-// ocAnyDialogOpen reports whether ANY OpenCode 2 centered modal/picker dialog
-// ("Select model", "Select variant", "Commands", "Select agent", etc.) is
-// currently open on screen. Strictly requires OpenCode's centered modal header
-// structure (wide gap >= 8 spaces between title and right-aligned "esc",
-// nothing after "esc" on that line, positioned above the bottom input box when
-// present) plus structural modal content inside [leftCol, rightCol), so normal
-// prose like "Commands  esc" in conversation output is never misclassified.
-func ocAnyDialogOpen(screen string) bool {
-	if ocModelPickerOpen(screen) {
-		return true
+type ocTermCell struct {
+	r    rune
+	bg   string
+	cont bool
+}
+
+func ocRuneWidth(r rune) int {
+	switch {
+	case (r >= 0x1100 && r <= 0x115F) ||
+		(r >= 0x2E80 && r <= 0x303E) ||
+		(r >= 0x3041 && r <= 0x33FF) ||
+		(r >= 0x3400 && r <= 0x4DBF) ||
+		(r >= 0x4E00 && r <= 0x9FFF) ||
+		(r >= 0xA000 && r <= 0xA4CF) ||
+		(r >= 0xAC00 && r <= 0xD7A3) ||
+		(r >= 0xF900 && r <= 0xFAFF) ||
+		(r >= 0xFE10 && r <= 0xFE19) ||
+		(r >= 0xFE30 && r <= 0xFE6F) ||
+		(r >= 0xFF01 && r <= 0xFF60) ||
+		(r >= 0xFFE0 && r <= 0xFFE6) ||
+		(r >= 0x20000 && r <= 0x2FFFD) ||
+		(r >= 0x30000 && r <= 0x3FFFD):
+		return 2
+	default:
+		return 1
 	}
-	plain := ocStripScreen(screen)
-	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
-	edge := ocEdge(lines)
-	for i, line := range lines {
-		// When the bottom input box is visible, an OpenCode modal overlays above it.
-		if edge >= 0 && i >= edge-3 {
+}
+
+func parseOCTermLine(rawLine string) []ocTermCell {
+	bg := ""
+	inv := false
+	s := rawLine
+	cells := make([]ocTermCell, 0, len(rawLine))
+	for len(s) > 0 {
+		if loc := sgr.FindStringIndex(s); loc != nil && loc[0] == 0 {
+			params := strings.Split(strings.TrimSuffix(strings.TrimPrefix(s[:loc[1]], "\x1b["), "m"), ";")
+			for i := 0; i < len(params); i++ {
+				p := params[i]
+				if strings.Contains(p, ":") {
+					if strings.HasPrefix(p, "48:") {
+						bg = p
+					}
+					continue
+				}
+				switch p {
+				case "", "0":
+					bg, inv = "", false
+				case "7":
+					inv = true
+				case "27":
+					inv = false
+				case "49":
+					bg = ""
+				case "40", "41", "42", "43", "44", "45", "46", "47",
+					"100", "101", "102", "103", "104", "105", "106", "107":
+					bg = p
+				case "48":
+					if i+2 < len(params) && params[i+1] == "5" {
+						bg = "48;5;" + params[i+2]
+						i += 2
+					} else if i+4 < len(params) && params[i+1] == "2" {
+						bg = "48;2;" + params[i+2] + ";" + params[i+3] + ";" + params[i+4]
+						i += 4
+					}
+				case "38", "58":
+					if i+2 < len(params) && params[i+1] == "5" {
+						i += 2
+					} else if i+4 < len(params) && params[i+1] == "2" {
+						i += 4
+					}
+				}
+			}
+			s = s[loc[1]:]
 			continue
 		}
-		mloc := ocHeaderAnyDialogRe.FindStringIndex(line)
-		if mloc == nil {
-			continue
+		r, sz := utf8DecodeFirst(s)
+		s = s[sz:]
+		sig := bg
+		if inv {
+			sig += "|inv"
 		}
-		// Centered modal header: title must be preceded only by whitespace (or box edge),
-		// never mid-sentence prose.
-		lead := strings.TrimLeft(line[:mloc[0]], " \t")
-		if lead != "" && lead != "│" && lead != "┃" && lead != "╭" && lead != "┌" {
-			continue
+		cells = append(cells, ocTermCell{r: r, bg: sig})
+		if ocRuneWidth(r) == 2 {
+			cells = append(cells, ocTermCell{r: 0, bg: sig, cont: true})
 		}
-		afterTitle := line[mloc[1]:]
-		eloc := ocHeaderEscRe.FindStringIndex(afterTitle)
-		if eloc == nil {
-			continue
+	}
+	return cells
+}
+
+func ocCellsText(cells []ocTermCell, l, r int) string {
+	if l < 0 {
+		l = 0
+	}
+	if r > len(cells) {
+		r = len(cells)
+	}
+	if l >= r {
+		return ""
+	}
+	var b strings.Builder
+	for i := l; i < r; i++ {
+		if !cells[i].cont && cells[i].r != 0 {
+			b.WriteRune(cells[i].r)
 		}
-		// Require a genuine modal-width gap (>= 8 spaces) between title and right-aligned "esc",
-		// and no prose trailing after "esc" on the header line.
-		between := afterTitle[:eloc[0]]
-		escPart := afterTitle[eloc[0]:eloc[1]]
-		trailing := strings.TrimSpace(afterTitle[eloc[1]:])
-		if trailing != "" && trailing != "│" && trailing != "┃" && trailing != "╮" && trailing != "┐" {
-			continue
+	}
+	return b.String()
+}
+
+// ocDialogHeaderLine reports whether the top content row of a geometric modal
+// rectangle has OpenCode's header layout: any non-empty title on the left and
+// right-aligned "esc" on the right, separated by at least 2 spaces. It never
+// matches title keywords or enforces a minimum dialog width.
+func ocDialogHeaderLine(inner string) bool {
+	s := strings.TrimSpace(inner)
+	if len(s) < 6 {
+		return false
+	}
+	if !strings.EqualFold(s[len(s)-3:], "esc") {
+		return false
+	}
+	before := s[:len(s)-3]
+	trimmed := strings.TrimRight(before, " \t")
+	if trimmed == "" {
+		return false
+	}
+	return len(before)-len(trimmed) >= 2
+}
+
+func isOCVertBorder(r rune) bool {
+	return r == '│' || r == '┃' || r == '║'
+}
+
+func isOCHorizRule(r rune) bool {
+	return r == '─' || r == '━' || r == '═'
+}
+
+func isOCTopCornerPair(l, r rune) bool {
+	return (l == '╭' && r == '╮') || (l == '┌' && r == '┐') || (l == '╔' && r == '╗')
+}
+
+func isOCBotCornerPair(l, r rune) bool {
+	return (l == '╰' && r == '╯') || (l == '└' && r == '┘') || (l == '╚' && r == '╝')
+}
+
+func ocRowHasBorderPair(row []ocTermCell, l, r int) (kind string) {
+	if l < 0 || r >= len(row) || r-l < 4 {
+		return ""
+	}
+	lc, rc := row[l].r, row[r].r
+	if isOCVertBorder(lc) && rc == lc {
+		for c := l + 1; c < r; c++ {
+			if isOCVertBorder(row[c].r) {
+				return ""
+			}
 		}
-		gapSpaces := len([]rune(between)) + len([]rune(escPart)) - len([]rune(strings.TrimLeft(escPart, " \t")))
-		if gapSpaces < 8 {
-			continue
+		return "vert"
+	}
+	if isOCTopCornerPair(lc, rc) {
+		for c := l + 1; c < r; c++ {
+			if !isOCHorizRule(row[c].r) {
+				return ""
+			}
 		}
-		titleCol := len([]rune(line[:mloc[0]]))
-		escEnd := len([]rune(line[:mloc[1]+eloc[1]]))
-		if escEnd-titleCol < 24 {
-			continue
+		return "top"
+	}
+	if isOCBotCornerPair(lc, rc) {
+		for c := l + 1; c < r; c++ {
+			if !isOCHorizRule(row[c].r) {
+				return ""
+			}
 		}
-		leftCol := max(0, titleCol-3)
-		rightCol := escEnd + 2
-		// Confirm structural modal interior strictly inside [leftCol, rightCol)
-		// (above the input box edge when present).
-		limit := min(len(lines), i+32)
-		if edge >= 0 && edge-3 < limit {
-			limit = edge - 3
-		}
-		firstLine := ""
-		if i+1 < limit {
-			firstLine = strings.TrimSpace(sliceRunes(lines[i+1], leftCol, rightCol))
-		}
-		hasSearchHead := strings.EqualFold(firstLine, "search") || strings.HasPrefix(strings.ToLower(firstLine), "search:")
-		hasOptionRow := false
-		for j := i + 1; j < limit; j++ {
-			cell := strings.TrimSpace(sliceRunes(lines[j], leftCol, rightCol))
-			if cell == "" {
+		return "bot"
+	}
+	return ""
+}
+
+func ocBorderRectOpen(rows [][]ocTermCell, inputTop int) bool {
+	for topRow := 0; topRow < inputTop; topRow++ {
+		row := rows[topRow]
+		for l := 0; l < len(row); l++ {
+			lc := row[l].r
+			if !isOCVertBorder(lc) && lc != '╭' && lc != '┌' && lc != '╔' {
 				continue
 			}
-			low := strings.ToLower(cell)
-			if isOCModalFooterLine(cell) ||
-				strings.Contains(low, "no results") ||
-				strings.Contains(low, "no models found") ||
-				strings.Contains(low, "no variants") {
-				return true
+			for r := l + 4; r < len(row); r++ {
+				topKind := ocRowHasBorderPair(row, l, r)
+				if topKind != "vert" && topKind != "top" {
+					continue
+				}
+				endRow := topRow
+				for y := topRow + 1; y < len(rows); y++ {
+					k := ocRowHasBorderPair(rows[y], l, r)
+					if k == "vert" {
+						endRow = y
+						continue
+					}
+					if k == "bot" {
+						endRow = y
+					}
+					break
+				}
+				if endRow-topRow+1 < 3 {
+					continue
+				}
+				hdrRow := topRow
+				if topKind == "top" {
+					hdrRow = topRow + 1
+				}
+				if hdrRow <= endRow && ocDialogHeaderLine(ocCellsText(rows[hdrRow], l+1, r)) {
+					return true
+				}
 			}
-			if j > i+1 && (strings.HasPrefix(cell, "●") || strings.Contains(low, "ctrl+") || len(ocColSplitRe.Split(cell, -1)) >= 2) {
-				hasOptionRow = true
-			}
-		}
-		if hasSearchHead && hasOptionRow {
-			return true
 		}
 	}
 	return false
+}
+
+func ocCellBGAt(row []ocTermCell, c int) string {
+	if c < 0 || c >= len(row) {
+		return ""
+	}
+	return row[c].bg
+}
+
+func ocRowHasBGPanel(row []ocTermCell, l, r int) bool {
+	if l <= 0 || r-l < 6 || r > len(row) {
+		return false
+	}
+	if row[l].r == '┃' {
+		return false
+	}
+	leftOut := ocCellBGAt(row, l-1)
+	rightOut := ocCellBGAt(row, r)
+	if r == len(row) && leftOut != "" {
+		return false
+	}
+	inLeft := row[l].bg
+	inRight := row[r-1].bg
+	if inLeft == leftOut || inRight == rightOut {
+		return false
+	}
+	for c := l; c < r; c++ {
+		bg := row[c].bg
+		if bg == leftOut || (r < len(row) && bg == rightOut) {
+			return false
+		}
+	}
+	return true
+}
+
+func ocBGPanelRectOpen(rows [][]ocTermCell, inputTop int) bool {
+	type span struct{ l, r int }
+	for topRow := 0; topRow < inputTop; topRow++ {
+		row := rows[topRow]
+		if len(row) < 7 {
+			continue
+		}
+		outer := ocCellBGAt(row, 0)
+		var cands []span
+		seen := map[span]bool{}
+		add := func(l, r int) {
+			sp := span{l, r}
+			if !seen[sp] && ocRowHasBGPanel(row, l, r) {
+				seen[sp] = true
+				cands = append(cands, sp)
+			}
+		}
+		// 1. Maximal contiguous runs where bg != outer (handles multi-bg rows inside panel).
+		for c := 1; c < len(row); {
+			if row[c].bg == outer {
+				c++
+				continue
+			}
+			l := c
+			for c < len(row) && row[c].bg != outer {
+				c++
+			}
+			add(l, c)
+		}
+		// 2. Maximal uniform-bg runs where bg != outer (handles panel over dimmed bubble).
+		for c := 1; c < len(row); {
+			if row[c].bg == outer {
+				c++
+				continue
+			}
+			l, bg := c, row[c].bg
+			for c < len(row) && row[c].bg == bg {
+				c++
+			}
+			add(l, c)
+		}
+		for _, sp := range cands {
+			endRow := topRow
+			for y := topRow + 1; y < len(rows); y++ {
+				if !ocRowHasBGPanel(rows[y], sp.l, sp.r) {
+					break
+				}
+				endRow = y
+			}
+			if endRow-topRow+1 < 3 {
+				continue
+			}
+			// Check first non-blank row inside [sp.l, sp.r) among topRow..topRow+1
+			// (supports OpenTUI paddingTop={1} blank top row inside the panel).
+			hdrRow := topRow
+			if strings.TrimSpace(ocCellsText(rows[topRow], sp.l, sp.r)) == "" && topRow+1 <= endRow {
+				hdrRow = topRow + 1
+			}
+			if ocDialogHeaderLine(ocCellsText(rows[hdrRow], sp.l, sp.r)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ocModalRectOpen detects an OpenCode 2 modal overlay strictly by its
+// rectangular geometry above the input box:
+//   - Either matching left/right box-drawing borders on the exact same
+//     (leftCol, rightCol) for >= 3 consecutive rows, or
+//   - An inset ANSI background-colored panel rectangle (as OpenCode 2.2.6's
+//     OpenTUI renders dialogs) on the exact same (leftCol, rightCol) for
+//     >= 3 consecutive rows,
+//
+// with a top header row ending in "esc". Title words, search text, option
+// rows, footers, and dialog widths are never matched; user messages (left ┃
+// only) and chat prose never form a modal rectangle.
+func ocModalRectOpen(screen string) bool {
+	cleanANSI := strings.NewReplacer("\x00", "", "\r", "").Replace(screen)
+	plain := sgr.ReplaceAllString(cleanANSI, "")
+	plainLines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
+	rawLines := strings.Split(strings.TrimRight(cleanANSI, "\n"), "\n")
+
+	inputTop := len(rawLines)
+	if edge := ocEdge(plainLines); edge >= 0 {
+		inputTop = edge
+		for inputTop > 0 && strings.HasPrefix(strings.TrimLeft(plainLines[inputTop-1], " \t"), "┃") {
+			inputTop--
+		}
+	}
+	if inputTop <= 0 {
+		return false
+	}
+	rows := make([][]ocTermCell, len(rawLines))
+	for i, l := range rawLines {
+		rows[i] = parseOCTermLine(l)
+	}
+	if ocBorderRectOpen(rows, inputTop) {
+		return true
+	}
+	if strings.Contains(cleanANSI, "\x1b[") {
+		return ocBGPanelRectOpen(rows, inputTop)
+	}
+	return false
+}
+
+// ocAnyDialogOpen reports whether any OpenCode 2 modal/picker overlay is open
+// on screen. Delegates solely to geometric rectangle detection (ocModalRectOpen)
+// without calling parseOCModelPicker or keyword matchers.
+func ocAnyDialogOpen(screen string) bool {
+	return ocModalRectOpen(screen)
 }
 
 // ocRowMatchesTarget checks whether a parsed /models picker row matches BOTH

@@ -6504,7 +6504,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			writeError(w, status, code, msg)
 		}
 		sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
-		res, err := sshx.Exec(sctx, sess.Client(), convoScreenCommand(sess.CurrentPersistence(), b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		res, err := sshx.Exec(sctx, sess.Client(), convoColorScreenCommand(sess.CurrentPersistence(), b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 		scancel()
 		if errors.Is(err, sshx.ErrBusy) {
 			ended.Done()
@@ -6516,12 +6516,14 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			refuse(http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 			return
 		}
-		shown, _, _ := screenOf(res.Out)
-		if ocAnyDialogOpen(shown) {
+		rawScreen := strings.ReplaceAll(string(res.Out), "\r", "")
+		if ocAnyDialogOpen(rawScreen) {
 			refuse(http.StatusConflict, "dialog_open", errOCDialogOpen.Error())
 			return
 		}
-		box, boxed := ocBoxDigest(res.Out)
+		plainOut := []byte(sgr.ReplaceAllString(string(res.Out), ""))
+		shown, _, _ := screenOf(plainOut)
+		box, boxed := ocBoxDigest(plainOut)
 		switch err := ocIdleInput(shown); {
 		case errors.Is(err, errOcAsks):
 			refuse(http.StatusConflict, "agent_waiting", "it asks for an answer: answer it in the terminal first")
@@ -7630,6 +7632,11 @@ func codexFrontAction(what string) bool {
 	return false
 }
 
+func codexPaneStillFresh(panes map[string]codexPane, pane string, pid, start int64) bool {
+	c, ok := panes[pane]
+	return ok && c.Fresh && c.Unexplained == 0 && !c.Several && c.PID == pid && c.Start == start
+}
+
 // codexStillFresh: pane's Codex (pid, start) has begun no conversation yet,
 // as a look begun now finds it (Codex's own word, Fresh: of a herdr
 // server's panes, or the user's tmux server's).
@@ -7644,6 +7651,5 @@ func (s *Server) codexStillFresh(ctx context.Context, sess *term.Session, socket
 	if err != nil {
 		return false, err
 	}
-	c, ok := panes[pane]
-	return ok && c.Fresh && !c.Several && c.PID == pid && c.Start == start, nil
+	return codexPaneStillFresh(panes, pane, pid, start), nil
 }
