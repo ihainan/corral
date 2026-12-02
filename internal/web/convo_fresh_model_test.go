@@ -504,10 +504,82 @@ func TestDevinScreenModelEffort(t *testing.T) {
 		{"Claude Opus 5.5 Max                                       Context: 0 / 200k", "Claude Opus 5.5", "max"},
 		{"Gemini 4 Neon No Thinking                                 ctrl+o to expand", "Gemini 4 Neon", "none"},
 		{"SWE-2 High Fast                                           Use /bug to report", "SWE-2", "high"},
+		{"SWE-2 Flash Medium · alt+m                                Use /bug to report", "SWE-2 Flash", "medium"},
 	} {
 		m, eff := devinScreenModelEffort(mkIdle(tc.status))
 		if m != tc.wantM || eff != tc.wantE {
 			t.Errorf("status %q: got (%q, %q), want (%q, %q)", tc.status, m, eff, tc.wantM, tc.wantE)
 		}
+	}
+}
+
+func TestClaudeScreenModelEffortAndFallbacks(t *testing.T) {
+	rule := strings.Repeat("─", 80)
+	emptyInput := "\n" + rule + "\n❯ \n" + rule + "\n"
+
+	// 1. Claude Code 2.1.334 banner splits "Sonnet 5.5 with high effort" into model + effort.
+	banner := " ▐▛███▛█   Claude Code v2.1.334\n" +
+		"▝▜██████▀  Sonnet 5.5 with high effort · Claude Max\n" +
+		" ▝▝   ▝▝   ~/proj\n" + emptyInput
+	if m, eff := claudeScreenModelEffort(banner); m != "Sonnet 5.5" || eff != "high" {
+		t.Fatalf("banner with effort = (%q, %q), want (Sonnet 5.5, high)", m, eff)
+	}
+
+	// 2. After /model + Esc scrolled the banner off, footer "Sonnet 5.5·H" still resolves.
+	scrolled := "❯ /model\n  ⎿  Kept model as Sonnet 5.5 (default)\n" + emptyInput + "  Sonnet 5.5 · H │ Ctx 0%\n"
+	if m, eff := claudeScreenModelEffort(scrolled); m != "Sonnet 5.5" || eff != "high" {
+		t.Fatalf("after /model kept = (%q, %q), want (Sonnet 5.5, high)", m, eff)
+	}
+
+	// 3. Footer-only fallback when startup banner scrolled off without Kept/Set line.
+	footerOnly := "Some output\n" + emptyInput + "  Sonnet 5.5·H │ Ctx 0%\n"
+	if m, eff := claudeScreenModelEffort(footerOnly); m != "Sonnet 5.5" || eff != "high" {
+		t.Fatalf("footer only = (%q, %q), want (Sonnet 5.5, high)", m, eff)
+	}
+
+	// 4. convoState preserves last confirmed fresh model across transient unreadable screens.
+	st := &convoState{}
+	b := &convoBind{Agent: "claude", PID: 42, Start: 99, Session: "sid-1"}
+	st.setFreshMeta(b, st.freshMetaAt, &convo.Meta{Model: "Sonnet 5.5", ModelSource: "screen", Effort: "high"})
+	fb := st.fallbackFreshKnown(b)
+	if fb == nil || fb.Model != "Sonnet 5.5" || fb.Effort != "high" {
+		t.Fatalf("fallbackFreshKnown = %+v, want Sonnet 5.5 / high", fb)
+	}
+	// Different bind must not inherit stale known model.
+	if fb2 := st.fallbackFreshKnown(&convoBind{Agent: "claude", PID: 43, Start: 99, Session: "sid-1"}); fb2 != nil {
+		t.Fatalf("different PID got stale fallback: %+v", fb2)
+	}
+}
+
+func TestOpenCodeScreenModelEffort(t *testing.T) {
+	idle := strings.Join([]string{
+		"  OpenCode v2.2.6",
+		"",
+		"  ┃                                                                   ",
+		"  ┃  Ask anything… \"Fix a TODO in the codebase\"                      ",
+		"  ┃                                                                   ",
+		"  ┃  Build · DeepSeek V4.1 Flash 1017 OpenCode Go · high              ",
+		"  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀ ",
+		"  ~/proj                                        tab agents · ctrl+p   ",
+	}, "\n")
+	mode, rawModel, eff := ocScreenModelEffort(idle)
+	if mode != "build" || rawModel != "DeepSeek V4.1 Flash 1017 OpenCode Go" || eff != "high" {
+		t.Fatalf("ocScreenModelEffort = (%q, %q, %q)", mode, rawModel, eff)
+	}
+	catalog := []ocModelItem{
+		{ID: "deepseek-v4.1-flash-1017", ProviderID: "opencode-go", Name: "DeepSeek V4.1 Flash 1017"},
+		{ID: "claude-opus-5-5", ProviderID: "devin", Name: "Claude Opus 5.5"},
+	}
+	provs := map[string]bool{"opencode-go": true}
+	if m, ok := ocMatchScreenModel(rawModel, catalog, provs); !ok || m.ProviderID != "opencode-go" || m.ID != "deepseek-v4.1-flash-1017" {
+		t.Fatalf("ocMatchScreenModel = (%+v, %v)", m, ok)
+	}
+	if clean := ocCleanScreenModel(rawModel); clean != "DeepSeek V4.1 Flash 1017" {
+		t.Fatalf("ocCleanScreenModel = %q", clean)
+	}
+	// Draft in input box must return empty.
+	draft := strings.Replace(idle, `Ask anything… "Fix a TODO in the codebase"`, "half typed message", 1)
+	if m, mod, e := ocScreenModelEffort(draft); m != "" || mod != "" || e != "" {
+		t.Fatalf("draft should return empty, got (%q, %q, %q)", m, mod, e)
 	}
 }

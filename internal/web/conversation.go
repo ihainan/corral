@@ -2170,6 +2170,9 @@ type convoState struct {
 	agyQueued     []convo.Queued
 	agyWaitFail   bool
 	agyWaitFailAt time.Time
+	agyMode       string
+	agyModeAt     time.Time
+	agyModeFor    string
 	// (A Devin CLI pane: whether its live screen showed an approval menu.)
 	dvWaitAt     time.Time
 	dvWaitFor    string
@@ -2223,6 +2226,11 @@ type convoState struct {
 	freshMetaInvalidAfter atomic.Int64 // unix ns; invalidated immediately on Corral model/effort switch
 	freshMetaPID          atomic.Int64
 	freshMetaStart        atomic.Int64
+	freshKnownMu          sync.Mutex
+	freshKnownFor         string
+	freshKnownModel       string
+	freshKnownEffort      string
+	freshKnownMode        string
 }
 
 // newParser: a parser for the log read, a subagent's own as such (its
@@ -2719,6 +2727,17 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 					ans.AgentStatus = "idle"
 				}
 			}
+			if st.agent == "agy" && (ans.Meta == nil || ans.Meta.Mode == "") {
+				if mode := s.agyScreenMode(ctx, sess, st); mode != "" {
+					if ans.Meta == nil {
+						ans.Meta = &convo.Meta{Mode: mode}
+					} else {
+						cp := *ans.Meta
+						cp.Mode = mode
+						ans.Meta = &cp
+					}
+				}
+			}
 		}
 		writeJSON(w, http.StatusOK, ans)
 		return
@@ -2817,6 +2836,38 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 		ans.Meta = &m
 		if st.agent == "codex" && m.Quota != nil {
 			s.recordCodexQuotaSnapshot(sess, m.Quota)
+		}
+	}
+	if len(ans.Entries) == 0 && !st.older && st.bind != nil && !st.sub && (ans.Meta == nil || ans.Meta.Model == "") {
+		if fm := s.convoFreshDefaultMeta(ctx, sess, st); fm != nil {
+			if ans.Meta == nil {
+				cp := *fm
+				ans.Meta = &cp
+			} else {
+				cp := *ans.Meta
+				if cp.Model == "" {
+					cp.Model = fm.Model
+					cp.ModelSource = fm.ModelSource
+				}
+				if cp.Effort == "" {
+					cp.Effort = fm.Effort
+				}
+				if cp.Mode == "" {
+					cp.Mode = fm.Mode
+				}
+				ans.Meta = &cp
+			}
+		}
+	}
+	if st.agent == "agy" && st.bind != nil && !st.sub && (ans.Meta == nil || ans.Meta.Mode == "") {
+		if mode := s.agyScreenMode(ctx, sess, st); mode != "" {
+			if ans.Meta == nil {
+				ans.Meta = &convo.Meta{Mode: mode}
+			} else {
+				cp := *ans.Meta
+				cp.Mode = mode
+				ans.Meta = &cp
+			}
 		}
 	}
 	ans.Queued = st.parser.Queued()
@@ -4148,16 +4199,51 @@ func (s *Server) convoFreshDefaultMeta(ctx context.Context, sess *term.Session, 
 	defer cancel()
 	var out *convo.Meta
 	if b.Agent == "opencode" {
-		out = s.readFreshProcModel(fctx, sess, b)
-		if out == nil {
+		out = s.resolveFreshScreenMeta(fctx, sess, b)
+		if out == nil || out.Model == "" {
+			if pm := s.readFreshProcModel(fctx, sess, b); pm != nil {
+				if out == nil {
+					out = pm
+				} else {
+					out.Model, out.ModelSource = pm.Model, pm.ModelSource
+					if out.Effort == "" {
+						out.Effort = pm.Effort
+					}
+				}
+			}
+		}
+		if out == nil || out.Model == "" {
 			if model := strings.TrimSpace(s.readOpenCodeDefaultModel(fctx, sess, b.cwd)); model != "" {
-				out = &convo.Meta{Model: model}
+				if out == nil {
+					out = &convo.Meta{Model: model}
+				} else {
+					out.Model = model
+				}
 			}
 		}
 	} else {
 		out = s.resolveFreshScreenMeta(fctx, sess, b)
-		if out == nil {
-			out = s.readFreshProcModel(fctx, sess, b)
+		if out == nil || out.Model == "" {
+			if pm := s.readFreshProcModel(fctx, sess, b); pm != nil {
+				if out == nil {
+					out = pm
+				} else {
+					out.Model, out.ModelSource = pm.Model, pm.ModelSource
+					if out.Effort == "" {
+						out.Effort = pm.Effort
+					}
+				}
+			}
+		}
+	}
+	if out == nil {
+		out = st.fallbackFreshKnown(b)
+	} else if out.Model == "" {
+		if fb := st.fallbackFreshKnown(b); fb != nil && fb.Model != "" {
+			out.Model, out.ModelSource = fb.Model, fb.ModelSource
+			if out.Effort == "" {
+				out.Effort = fb.Effort
+			}
 		}
 	}
 	st.setFreshMeta(b, began, out)
@@ -6041,9 +6127,9 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		turn = func() {} // (convoModel gives it back, once its steps have ended on the host)
 		if front.agent == "opencode" {
 			if what == "models" {
-				s.convoOpenCodeModels(w, ctx, sess, b.Session, front.cwd, &outcome, &reason, release)
+				s.convoOpenCodeModels(w, ctx, sess, b.Pane, b.Session, front.cwd, &outcome, &reason, release)
 			} else {
-				s.convoOpenCodeModel(w, ctx, sess, b.Session, b.Model, b.Effort, &outcome, &reason, release)
+				s.convoOpenCodeModel(w, ctx, sess, b.Pane, socket, b.PID, b.Start, b.Session, b.Model, b.Effort, &outcome, &reason, release)
 			}
 			return
 		}
@@ -6076,7 +6162,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		release := turn
 		turn = func() {} // (convoEffort gives it back, once its steps have ended on the host)
 		if front.agent == "opencode" {
-			s.convoOpenCodeEffort(w, ctx, sess, b.Session, b.Effort, &outcome, &reason, release)
+			s.convoOpenCodeEffort(w, ctx, sess, b.Pane, socket, b.PID, b.Start, b.Session, b.Effort, &outcome, &reason, release)
 			return
 		}
 		if front.agent == "agy" {

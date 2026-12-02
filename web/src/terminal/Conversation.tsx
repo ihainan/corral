@@ -340,6 +340,7 @@ export function ConversationView({
   retrying,
   reviewing,
   onHostHistory,
+  starting,
 }: {
   convo: Convo
   agent: ConvoAgent | null
@@ -390,6 +391,7 @@ export function ConversationView({
   retrying?: { n: number; of: number; why?: string } | null // (a Codex's screen says its request failed and is tried again: its log silent meanwhile)
   reviewing?: string // (a Codex's approvals reviewer looks at this command now: its screen's word)
   onHostHistory?: () => void // (what was sent anywhere on the host: in the header's menu — the composer's history button is a touch screen's only)
+  starting?: boolean // (just launched from NewAgentDialog, waiting for herdr / conversation bind)
 }) {
   const kActive = keysActive ?? active
   const working = agent?.status === 'working'
@@ -1776,7 +1778,15 @@ export function ConversationView({
     )
   })
   let body: ReactNode
-  if (convo.status === 'loading') body = <p className="convo-state">{t('convo.loading')}</p>
+  if (starting && (convo.status === 'loading' || (convo.status === 'none' && !convo.bind)))
+    body = (
+      <div className="convo-state">
+        <p role="status">{t('convo.startingAgent')}</p>
+        <button type="button" className="btn btn-ghost" onClick={onShowTerminal}>{t('convo.showTerminal')}</button>
+        {pending.length > 0 && <div className="convo-state-pending">{pendingList}</div>}
+      </div>
+    )
+  else if (convo.status === 'loading') body = <p className="convo-state">{t('convo.loading')}</p>
   else if (convo.status === 'error') body = <p className="convo-state">{t('convo.error')}</p>
   else if (convo.status === 'none') {
     const noneCopy = convoNoneCopy(convo.reason, agent, convo.bind?.agent)
@@ -1789,8 +1799,18 @@ export function ConversationView({
         {convo.reason === 'no_log' && pending.length > 0 && <div className="convo-state-pending">{pendingList}</div>}
       </div>
     )
-  }
-  else
+  } else if (list.length === 0 && !convo.older) {
+    // An agent whose session record exists before the first message (e.g. Devin)
+    // reports status === 'ready' with zero entries: show the same new-conversation
+    // prompt and terminal shortcut instead of a blank screen.
+    body = (
+      <div className="convo-state">
+        <p>{t('convo.noLog')}</p>
+        <button type="button" className="btn btn-ghost" onClick={onShowTerminal}>{t('convo.showTerminal')}</button>
+        {pending.length > 0 && <div className="convo-state-pending">{pendingList}</div>}
+      </div>
+    )
+  } else
     body = (
       <>
         {convo.older ? (
@@ -2650,6 +2670,19 @@ export function ConversationView({
             subsOk={subsOk}
           />
         )}
+        {model?.switchError && (
+          <div className="convo-model-err-banner" role="alert">
+            <span>
+              <TriangleAlert size={14} aria-hidden="true" />
+              {model.switchError}
+            </span>
+            {model.onClearSwitchError && (
+              <button type="button" className="link-btn" onClick={model.onClearSwitchError}>
+                {t('common.close')}
+              </button>
+            )}
+          </div>
+        )}
         <ComposerSlotOf.Provider value={inWb ? setModelSlot : null}>{composer}</ComposerSlotOf.Provider>
         {!inWb && runsAt(false)}
       </div>
@@ -3330,19 +3363,29 @@ function QueuedNote({ q }: { q: ConvoQueued }) {
 // A model's id as people call it: claude-opus-5-5 is Opus 5.5;
 // agy's ids carry their effort suffix (gemini-4-neon-high -> Gemini 4 Neon).
 export function modelName(id: string): string {
-  const base = id.replace(/-(?:lightning|priority|fast|1m)$/i, '').replace(/-(?:none|minimal|low|medium|high|xhigh|max)$/i, '')
+  const cleaned = id
+    .replace(/\s+with\s+(?:minimal|low|medium|high|xhigh|max|ultra)\s+effort(?:\s*\(default\))?\s*$/i, '')
+    .replace(/\s*\(default\)\s*$/i, '')
+    .trim()
+  const base = cleaned.replace(/-(?:lightning|priority|fast|1m)$/i, '').replace(/-(?:none|minimal|low|medium|high|xhigh|max)$/i, '')
   const m = /^claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?(?:\[.*\])?$/.exec(base)
   if (m) return m[1][0].toUpperCase() + m[1].slice(1) + ' ' + m[2] + (m[3] ? '.' + m[3] : '')
-  if (id === 'gemini-pro-orchestrator-neon') return 'Orchestrator (Neon)'
-  if (id === 'gemini-pro-orchestrator-g1-pro') return 'Orchestrator (Argon)'
+  if (cleaned === 'gemini-pro-orchestrator-neon') return 'Orchestrator (Neon)'
+  if (cleaned === 'gemini-pro-orchestrator-g1-pro') return 'Orchestrator (Argon)'
   if (/^gpt-oss-(\d+b)$/i.test(base)) return 'GPT-OSS ' + base.slice(8).toUpperCase()
+  const gpt = /^gpt-(\d+(?:\.\d+)?)(?:-([a-z0-9-]+))?$/i.exec(base)
+  if (gpt && cleaned === cleaned.toLowerCase()) {
+    const cap = (tok: string) => (/^[a-z]/.test(tok) ? tok[0].toUpperCase() + tok.slice(1) : tok)
+    const rest = gpt[2] ? '-' + gpt[2].split('-').map(cap).join('-') : ''
+    return 'GPT-' + gpt[1] + rest
+  }
   const gm = /^gemini-(\d+(?:[.-]\d+)?)-([a-z]+)$/i.exec(base)
   if (gm) return 'Gemini ' + gm[1].replace('-', '.') + ' ' + gm[2][0].toUpperCase() + gm[2].slice(1)
   if (/^adaptive$/i.test(base)) return 'Adaptive'
-  if (/^fusion(?:-|$)/i.test(id)) return 'Fusion'
+  if (/^fusion(?:-|$)/i.test(cleaned)) return 'Fusion'
   const sm = /^swe-(\d+(?:-\d+)?)(?:-([a-z]+))?$/i.exec(base)
   if (sm) return 'SWE-' + sm[1].replace('-', '.') + (sm[2] ? ' ' + sm[2][0].toUpperCase() + sm[2].slice(1) : '')
-  return id
+  return cleaned
 }
 
 // Compact chip label: strips provider prefixes like "opencode-go/" or "magpie/devin/"
@@ -3423,7 +3466,7 @@ export const CODEX_EFFORTS = Object.keys(EFFORT_WORDS)
 // that never arrives leaves the menu saying it is still reading, for as
 // long as it is left open.
 // (byLog: the list is one the gateway kept, with no word of which it is on — marked by the log's model, see rowByLog.)
-export type ModelSwitch = { list: ModelOpt[] | null; now?: string; fresh: boolean; busy: boolean; can: boolean; unread?: boolean; error?: string; byLog?: boolean; lockedNote?: string; onOpen: () => void; onRetry?: () => void; onPick: (label: string, effort?: string) => void; efforts?: string[]; of?: string }
+export type ModelSwitch = { list: ModelOpt[] | null; now?: string; fresh: boolean; busy: boolean; can: boolean; unread?: boolean; error?: string; switchError?: string; onClearSwitchError?: () => void; byLog?: boolean; lockedNote?: string; onOpen: () => void; onRetry?: () => void; onPick: (label: string, effort?: string) => void; efforts?: string[]; of?: string }
 
 // How hard the agent is asked to think (Claude Code's /effort), for the
 // session only. The levels are its slider's, in its order.
@@ -3788,8 +3831,9 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
   // agent must not already choose the two together (a Codex's picker
   // does: its efforts hang under each model instead).
   const merged = !!model?.can && !!effort?.can && !model?.efforts
-  const shownModel = model?.now || meta.model
-  const shownModelSource = model?.now ? undefined : meta.model_source
+  const pickerCurrent = model?.fresh ? model.list?.find((x) => x.current)?.label : undefined
+  const shownModel = model?.now || meta.model || pickerCurrent
+  const shownModelSource = model?.now || pickerCurrent ? undefined : meta.model_source
   const shownEffort = effort?.now !== undefined ? effort.now : meta.effort
   // (The one it is on, as the rows tick it; and how hard it thinks now.)
   // When no confirmed model is known yet (unknown or speculative config default
@@ -3802,7 +3846,9 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
         ? o.label === rowByLog(model!.list!, shownModel!)
         : model!.fresh && model!.list!.some((x) => x.current)
           ? !!o.current
-          : modelName(shownModel!).toLowerCase() === o.label.toLowerCase() || (!!o.slug && shownModel!.toLowerCase() === o.slug.toLowerCase())
+          : modelName(shownModel!).toLowerCase() === o.label.toLowerCase() ||
+            (!!o.slug && shownModel!.toLowerCase() === o.slug.toLowerCase()) ||
+            o.label === rowByLog(model!.list!, shownModel!)
   const nowRow = model?.list ? model.list.find(nowOf) : undefined
   const nowEffort = merged ? shownEffort : meta.effort?.toLowerCase()
   const toModel = stage.model ?? nowRow?.label
@@ -3928,10 +3974,21 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
   const chipView = modelChipView({
     metaModel: meta.model,
     modelNow: model?.now,
+    pickerCurrent,
     hasModelSwitch: !!(model && !model.lockedNote),
     hasLockedNote: !!model?.lockedNote,
   })
   const chipModelLabel = (raw: string) => {
+    if (nowRow) {
+      if (mode?.opencode && nowRow.desc && nowRow.desc !== nowRow.label.split('/')[0]) {
+        return nowRow.desc
+      }
+      const [disp] = named(nowRow)
+      if (disp) {
+        const slash = disp.lastIndexOf('/')
+        return slash > 0 && slash < disp.length - 1 ? modelName(disp.slice(slash + 1)) : disp
+      }
+    }
     const cleaned = modelShowsEffort && shownEffort ? raw.replace(new RegExp(`-${shownEffort}$`, 'i'), '') : raw
     return shortModelName(cleaned)
   }
@@ -7068,7 +7125,7 @@ function EventNote({ ev, idle, sum }: { ev: ConvoEvent; idle?: boolean; sum?: Co
       <div className="convo-event is-limit is-model">
         <Cpu size={16} strokeWidth={1.75} className="convo-step-ic" aria-hidden="true" />
         <div className="convo-trouble-body">
-          <p className="convo-trouble-head">{t(ev.kept ? 'convo.model.kept' : ev.session ? 'convo.model.setSession' : ev.saved ? 'convo.model.setSaved' : 'convo.model.set', { m: what })}</p>
+          <p className="convo-trouble-head">{t(ev.kept ? 'convo.model.kept' : ev.session || ev.saved ? 'convo.model.setSession' : 'convo.model.set', { m: what })}</p>
         </div>
       </div>
     )

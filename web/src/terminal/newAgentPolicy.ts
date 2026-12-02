@@ -113,3 +113,57 @@ export function isValidStartupModel(model: string): boolean {
   const m = model.trim()
   return m === '' || STARTUP_MODEL_RE.test(m)
 }
+
+export interface NewAgentStartMeta {
+  kind: StartableAgentKind
+  label?: string
+  dir?: string
+}
+
+export interface ProvisionalSessionRef {
+  id: string
+}
+
+export interface ProvisionalPick {
+  s: string
+  pane?: string
+  key?: string
+}
+
+export interface ProvisionalEntryLike<S extends ProvisionalSessionRef = ProvisionalSessionRef> {
+  key: string
+  s: S
+  pane?: string
+}
+
+export interface ArrivingAgentState<S extends ProvisionalSessionRef = ProvisionalSessionRef> {
+  s: S
+  pane: string
+  key: string
+  until: number
+  late?: boolean
+  openInSplit?: boolean
+  kind?: StartableAgentKind
+  label?: string
+  dir?: string
+}
+
+// Resolves a newly launched agent as the active provisional entry before
+// herdr's summary / sessions poll catches up, so switching to a newly started
+// agent happens immediately instead of staying on the previously open agent.
+export function resolveProvisionalEntry<S extends ProvisionalSessionRef>(
+  pick: ProvisionalPick | null,
+  picked: ProvisionalEntryLike<S> | undefined,
+  arriving: ArrivingAgentState<S> | null,
+): ProvisionalEntryLike<S> | undefined {
+  if (picked || !pick || !arriving || arriving.openInSplit) return undefined
+  const paneMatches = (pick.pane ?? '') === (arriving.pane ?? '')
+  const sessionMatches = pick.s === arriving.s.id
+  const keyMatches = !!pick.key && pick.key === arriving.key
+  if (!((sessionMatches && paneMatches) || keyMatches)) return undefined
+  return {
+    key: arriving.key,
+    s: arriving.s,
+    pane: arriving.pane || undefined,
+  }
+}

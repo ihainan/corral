@@ -65,10 +65,14 @@ var (
 
 	// Claude Code startup banner: both version line and model line sit inside
 	// the same mascot block-element frame (U+2580..U+259F) or box frame (╭/│).
-	claudeMascotVerRe  = regexp.MustCompile(`^[ \t]*[\x{2580}-\x{259F}][\x{2580}-\x{259F} \t]*[ \t]{2,}Claude Code v\d`)
-	claudeMascotLineRe = regexp.MustCompile(`^[ \t]*[\x{2580}-\x{259F}][\x{2580}-\x{259F} \t]*[ \t]{2,}(.+)$`)
-	claudeBoxVerRe     = regexp.MustCompile(`\bClaude Code v\d`)
-	codexScreenModelRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._:/ -]{0,63}$`)
+	claudeMascotVerRe    = regexp.MustCompile(`^[ \t]*[\x{2580}-\x{259F}][\x{2580}-\x{259F} \t]*[ \t]{2,}Claude Code v\d`)
+	claudeMascotLineRe   = regexp.MustCompile(`^[ \t]*[\x{2580}-\x{259F}][\x{2580}-\x{259F} \t]*[ \t]{2,}(.+)$`)
+	claudeBoxVerRe       = regexp.MustCompile(`\bClaude Code v\d`)
+	claudeWithEffortRe   = regexp.MustCompile(`(?i)\s+with\s+(minimal|low|medium|high|xhigh|max|ultra)\s+effort(?:\s*\(default\))?\s*$`)
+	claudeDefaultTagRe   = regexp.MustCompile(`(?i)\s*\(default\)\s*$`)
+	claudeModelKeptSetRe = regexp.MustCompile(`^(?:Kept model as|Set model to)\s+(.+?)(?:\s+for this session(?:\s+only)?|\s+and saved as your default)?\s*$`)
+	claudeStatusModelRe  = regexp.MustCompile(`^((?:Opus|Sonnet|Haiku|Claude|Fable)\s+[A-Za-z0-9._ -]{1,36}?)\s*·\s*(L|M|H|XH|low|medium|high|xhigh|max|minimal|ultra)(?:\s+effort)?(?:\s*[·│|]|\s{2,}|$)`)
+	codexScreenModelRe   = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._:/ -]{0,63}$`)
 
 	freshEffortAllowed = map[string]bool{
 		"minimal": true,
@@ -328,9 +332,9 @@ func devinScreenModelEffort(screen string) (model, effort string) {
 	return cand, eff
 }
 
-// claudeInputTopLine returns the line index of the top horizontal rule of
+// claudeInputBounds returns the top and bottom horizontal rule line indices of
 // Claude Code's input box (matching idleInput's exact box detection).
-func claudeInputTopLine(lines []string) int {
+func claudeInputBounds(lines []string) (topIdx, botIdx int) {
 	for i := len(lines) - 2; i >= 1; i-- {
 		t := strings.TrimSpace(lines[i])
 		if !strings.HasPrefix(t, "❯") || !boxTop(lines[i-1]) {
@@ -339,35 +343,66 @@ func claudeInputTopLine(lines []string) int {
 		top := strings.TrimRight(lines[i-1], " \r")
 		for j := i + 1; j < len(lines) && j <= i+inputLinesMost; j++ {
 			if boxFoot(top, strings.TrimRight(lines[j], " \r")) {
-				return i - 1
+				return i - 1, j
 			}
 		}
 	}
-	return -1
+	return -1, -1
 }
 
-func extractClaudeBannerModel(rest string) string {
+func splitClaudeModelAndEffort(raw string) (model, effort string) {
+	s := strings.TrimSpace(raw)
+	if m := claudeWithEffortRe.FindStringSubmatchIndex(s); m != nil {
+		effort = strings.ToLower(s[m[2]:m[3]])
+		s = strings.TrimSpace(s[:m[0]])
+	}
+	s = strings.TrimSpace(claudeDefaultTagRe.ReplaceAllString(s, ""))
+	return s, effort
+}
+
+func extractClaudeBannerModel(rest string) (model, effort string) {
 	rest = strings.TrimSpace(rest)
 	dot := strings.IndexRune(rest, '·')
 	if dot <= 0 {
-		return ""
+		return "", ""
 	}
-	cand := strings.TrimSpace(rest[:dot])
+	cand, eff := splitClaudeModelAndEffort(rest[:dot])
 	if !isSafeScreenModel(cand) {
-		return ""
+		return "", ""
 	}
 	low := strings.ToLower(cand)
 	if strings.HasPrefix(low, "new sessions:") {
-		return ""
+		return "", ""
 	}
 	if strings.HasPrefix(cand, "/") || strings.HasPrefix(cand, "~/") || strings.HasPrefix(cand, "./") {
-		return ""
+		return "", ""
 	}
 	first := cand[0]
 	if !((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')) {
+		return "", ""
+	}
+	return cand, eff
+}
+
+func claudeEffortAbbrev(tok string) string {
+	switch strings.ToLower(strings.TrimSpace(tok)) {
+	case "l", "low":
+		return "low"
+	case "m", "medium":
+		return "medium"
+	case "h", "high":
+		return "high"
+	case "xh", "xhigh":
+		return "xhigh"
+	case "max":
+		return "max"
+	case "minimal":
+		return "minimal"
+	case "ultra":
+		return "ultra"
+	default:
 		return ""
 	}
-	return cand
 }
 
 func isClaudeBoxBorderLine(line string) (inner string, kind rune, ok bool) {
@@ -399,32 +434,70 @@ func stripClaudeMascotPrefix(s string) string {
 }
 
 // claudeScreenModel extracts only the model name from Claude Code's startup
-// banner strictly above an idle, draft-free input box. Version line and model
-// line must sit inside the same startup banner frame (mascot block-element
-// frame or box frame); unframed text or drafts are never matched.
+// banner / status line (wrapper around claudeScreenModelEffort).
 func claudeScreenModel(screen string) string {
+	m, _ := claudeScreenModelEffort(screen)
+	return m
+}
+
+// claudeScreenModelEffort extracts the model name and optional reasoning effort from
+// Claude Code's startup banner strictly above an idle, draft-free input box,
+// falling back to Claude Code's own /model confirmation or bottom status bar
+// when the startup banner scrolled off (e.g. after opening and cancelling /model).
+func claudeScreenModelEffort(screen string) (model, effort string) {
 	plain := sgr.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(screen), "")
 	if idleInput(plain) != nil {
-		return ""
+		return "", ""
 	}
 	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
-	boxTopIdx := claudeInputTopLine(lines)
+	boxTopIdx, boxBotIdx := claudeInputBounds(lines)
 	if boxTopIdx <= 0 {
-		return ""
+		return "", ""
 	}
+	// First check for Claude Code's own system confirmation from /model above
+	// the input box (scan upward, stopping at the last non-slash user prompt),
+	// since an explicit /model switch supersedes the startup banner.
+	for i := boxTopIdx - 1; i >= 0; i-- {
+		trimmed := strings.TrimSpace(lines[i])
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "❯") {
+			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "❯"))
+			if strings.HasPrefix(rest, "/model") {
+				continue
+			}
+			break
+		}
+		clean := strings.TrimSpace(strings.TrimLeft(trimmed, "⎿└╰│ "))
+		if m := claudeModelKeptSetRe.FindStringSubmatch(clean); m != nil {
+			cand, eff := splitClaudeModelAndEffort(m[1])
+			if isSafeScreenModel(cand) {
+				if eff == "" {
+					eff = claudeFooterEffort(lines, boxBotIdx)
+				}
+				return cand, eff
+			}
+		}
+	}
+	// Startup banner (Pattern A mascot block-element frame, Pattern B box frame).
 	for i := 0; i < boxTopIdx; i++ {
 		trimmed := strings.TrimSpace(lines[i])
 		// Stop before any user prompt history above the input box so pasted
-		// message content can never spoof the startup banner.
+		// message content can never spoof the startup banner (allow /model).
 		if strings.HasPrefix(trimmed, "❯") {
-			break
+			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "❯"))
+			if !strings.HasPrefix(rest, "/model") {
+				break
+			}
+			continue
 		}
 		// Pattern A: mascot block-element banner (both version and model line
 		// share the mascot column).
 		if i+1 < boxTopIdx && claudeMascotVerRe.MatchString(lines[i]) {
 			if m := claudeMascotLineRe.FindStringSubmatch(lines[i+1]); m != nil {
-				if model := extractClaudeBannerModel(m[1]); model != "" {
-					return model
+				if cand, eff := extractClaudeBannerModel(m[1]); cand != "" {
+					return cand, eff
 				}
 			}
 			continue
@@ -440,13 +513,84 @@ func claudeScreenModel(screen string) string {
 				if jKind != '│' {
 					continue
 				}
-				if model := extractClaudeBannerModel(stripClaudeMascotPrefix(jInner)); model != "" {
-					return model
+				if cand, eff := extractClaudeBannerModel(stripClaudeMascotPrefix(jInner)); cand != "" {
+					return cand, eff
 				}
 			}
 		}
 	}
+	// Fallback: bottom status line under the input box (e.g. "Sonnet 5.5 · H"
+	// or "Sonnet 5.5·H") when the startup banner scrolled out of view.
+	for i := boxBotIdx + 1; i < len(lines) && i <= boxBotIdx+4; i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if trimmed == "" {
+			continue
+		}
+		if m := claudeStatusModelRe.FindStringSubmatch(trimmed); m != nil {
+			cand, eff := splitClaudeModelAndEffort(m[1])
+			if eff == "" && m[2] != "" {
+				eff = claudeEffortAbbrev(m[2])
+			}
+			if isSafeScreenModel(cand) {
+				return cand, eff
+			}
+		}
+	}
+	return "", ""
+}
+
+func claudeFooterEffort(lines []string, boxBotIdx int) string {
+	for i := boxBotIdx + 1; i < len(lines) && i <= boxBotIdx+4; i++ {
+		if m := claudeStatusModelRe.FindStringSubmatch(strings.TrimSpace(lines[i])); m != nil && m[2] != "" {
+			return claudeEffortAbbrev(m[2])
+		}
+	}
 	return ""
+}
+
+// ocScreenModelEffort extracts the primary agent mode ("build"/"plan"),
+// display model string, and optional reasoning variant from OpenCode 2's
+// bottom input box ONLY when the input is idle and draft-free (ocIdleInput).
+func ocScreenModelEffort(screen string) (mode, model, effort string) {
+	plain := sgr.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(screen), "")
+	if ocIdleInput(plain) != nil {
+		return "", "", ""
+	}
+	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
+	edge := ocEdge(lines)
+	if edge < 4 {
+		return "", "", ""
+	}
+	width := len([]rune(strings.TrimRight(lines[edge], " ")))
+	l := []rune(lines[edge-1])
+	if len(l) > width {
+		l = l[:width]
+	}
+	t := strings.TrimLeft(string(l), " ")
+	if !strings.HasPrefix(t, "┃") {
+		return "", "", ""
+	}
+	metaLine := strings.TrimSpace(strings.TrimPrefix(t, "┃"))
+	parts := strings.Split(metaLine, " · ")
+	if len(parts) < 2 {
+		return "", "", ""
+	}
+	if m := strings.ToLower(strings.TrimSpace(parts[0])); ocModes[m] {
+		mode = m
+	}
+	rest := parts[1:]
+	if len(rest) >= 2 {
+		last := strings.ToLower(strings.TrimSpace(rest[len(rest)-1]))
+		if ocVariantRe.MatchString(last) {
+			effort = last
+			rest = rest[:len(rest)-1]
+		}
+	}
+	cand := strings.TrimSpace(strings.Join(rest, " · "))
+	if !isSafeScreenModel(cand) {
+		return mode, "", effort
+	}
+	return mode, cand, effort
 }
 
 // codexLineAllGrey checks ANSI SGR styling on a Codex screen line (mirroring
@@ -941,11 +1085,96 @@ func (st *convoState) setFreshMeta(b *convoBind, began time.Time, out *convo.Met
 	if st == nil || b == nil {
 		return
 	}
-	st.freshMetaFor = freshMetaKey(b)
+	key := freshMetaKey(b)
+	st.freshMetaFor = key
 	st.freshMetaAt = began
 	st.freshMeta = out
 	st.freshMetaPID.Store(b.PID)
 	st.freshMetaStart.Store(b.Start)
+	if out != nil && out.Model != "" {
+		st.freshKnownMu.Lock()
+		st.freshKnownFor = key
+		st.freshKnownModel = out.Model
+		st.freshKnownEffort = out.Effort
+		if out.Mode != "" {
+			st.freshKnownMode = out.Mode
+		}
+		st.freshKnownMu.Unlock()
+	} else if out != nil && out.Mode != "" {
+		st.freshKnownMu.Lock()
+		if st.freshKnownFor == "" || st.freshKnownFor == key {
+			st.freshKnownFor = key
+			st.freshKnownMode = out.Mode
+		}
+		st.freshKnownMu.Unlock()
+	}
+}
+
+func (st *convoState) fallbackFreshKnown(b *convoBind) *convo.Meta {
+	if st == nil || b == nil {
+		return nil
+	}
+	key := freshMetaKey(b)
+	st.freshKnownMu.Lock()
+	defer st.freshKnownMu.Unlock()
+	if st.freshKnownFor != key || (st.freshKnownModel == "" && st.freshKnownMode == "") {
+		return nil
+	}
+	return &convo.Meta{
+		Model:       st.freshKnownModel,
+		ModelSource: "screen",
+		Effort:      st.freshKnownEffort,
+		Mode:        st.freshKnownMode,
+	}
+}
+
+func (st *convoState) rememberFreshModelFor(b *convoBind, model, effort string) {
+	if st == nil || b == nil || (model == "" && effort == "") {
+		return
+	}
+	key := freshMetaKey(b)
+	st.freshKnownMu.Lock()
+	if st.freshKnownFor != key {
+		st.freshKnownFor = key
+		st.freshKnownModel = ""
+		st.freshKnownEffort = ""
+		st.freshKnownMode = ""
+	}
+	if model != "" {
+		st.freshKnownModel = model
+	}
+	if effort != "" {
+		st.freshKnownEffort = effort
+	}
+	st.freshKnownMu.Unlock()
+}
+
+func (s *Server) rememberFreshModel(sess *term.Session, pane string, pid, start int64, sid, model, effort string) {
+	if s == nil || sess == nil || (model == "" && effort == "") {
+		return
+	}
+	p := ""
+	if sess.CurrentPersistence() == "herdr" {
+		p = pane
+	}
+	exact := sess.ID + "\x00" + p
+	tmuxKey := sess.ID + "\x00"
+	s.convos.mu.Lock()
+	var targets []*convoState
+	for k, st := range s.convos.m {
+		if k == exact || k == tmuxKey || (pid > 0 && st.freshMetaPID.Load() == pid && st.freshMetaStart.Load() == start) {
+			targets = append(targets, st)
+		}
+	}
+	s.convos.mu.Unlock()
+	for _, st := range targets {
+		st.mu.Lock()
+		b := st.bind
+		st.mu.Unlock()
+		if b != nil && (pid == 0 || (b.PID == pid && b.Start == start)) && (sid == "" || b.Session == sid) {
+			st.rememberFreshModelFor(b, model, effort)
+		}
+	}
 }
 
 func (st *convoState) invalidateFreshMetaAt(nowNano int64) {
@@ -1064,7 +1293,7 @@ func (s *Server) readFreshAgentScreen(ctx context.Context, sess *term.Session, b
 
 func (s *Server) resolveFreshScreenMeta(ctx context.Context, sess *term.Session, b *convoBind) *convo.Meta {
 	switch b.Agent {
-	case "agy", "claude", "codex", "devin":
+	case "agy", "claude", "codex", "devin", "opencode":
 	default:
 		return nil
 	}
@@ -1072,24 +1301,36 @@ func (s *Server) resolveFreshScreenMeta(ctx context.Context, sess *term.Session,
 	if !ok || scr == "" {
 		return nil
 	}
-	var model, effort string
+	var model, effort, mode string
 	switch b.Agent {
 	case "agy":
 		model, effort = agyScreenModelEffort(scr)
+		mode = agyModeOnScreen(scr)
 	case "claude":
-		model = claudeScreenModel(scr)
+		model, effort = claudeScreenModelEffort(scr)
 	case "codex":
 		model, effort = codexScreenModelEffort(scr)
 	case "devin":
 		model, effort = devinScreenModelEffort(scr)
+	case "opencode":
+		var rawModel string
+		mode, rawModel, effort = ocScreenModelEffort(scr)
+		if rawModel != "" {
+			model = s.ocResolveScreenModel(ctx, sess.HostID, rawModel)
+		}
 	}
-	if model == "" {
+	if model == "" && mode == "" {
 		return nil
+	}
+	src := ""
+	if model != "" {
+		src = "screen"
 	}
 	return &convo.Meta{
 		Model:       model,
-		ModelSource: "screen",
+		ModelSource: src,
 		Effort:      effort,
+		Mode:        mode,
 	}
 }
 

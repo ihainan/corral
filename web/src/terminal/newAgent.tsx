@@ -14,6 +14,7 @@ import {
   resolveHostAgentKinds,
   STARTABLE_AGENT_KINDS,
   writeLastKindForHost,
+  type NewAgentStartMeta,
   type StartableAgentKind,
 } from './newAgentPolicy'
 import { normalizeSendText } from './sendText'
@@ -127,7 +128,7 @@ export function NewAgentDialog({
 }: {
   sessions: SessionInfo[]
   parent?: NewSubagentParent
-  onDone: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent) => void
+  onDone: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => void
   onOpen: (s: SessionInfo, pane: string) => void
   onInstallHerdr?: (host: Host) => void
   onClose: () => void
@@ -447,10 +448,10 @@ export function NewAgentDialog({
           setBusy(false)
           return
         }
-        onDone(opened, '', said, parent)
+        onDone(opened, '', said, parent, { kind: useKind, label: label.trim() || undefined, dir: useDir || undefined })
         return
       }
-      onDone(sess, r.pane ?? '', said, parent)
+      onDone(sess, r.pane ?? '', said, parent, { kind: useKind, label: label.trim() || undefined, dir: useDir || undefined })
     } catch (err) {
       if (err instanceof ApiError && err.code === 'bad_folder') setError(t('newAgent.badFolder'))
       else if (err instanceof ApiError && err.code === 'invalid_model') setError(t('newAgent.invalidModel'))

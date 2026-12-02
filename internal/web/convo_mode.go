@@ -219,9 +219,15 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 		}
 		switch now {
 		case target:
+			if agent == "agy" {
+				s.agyPressed(sess, pane)
+			}
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": now, "pressed": true})
 			return
 		case "":
+			if agent == "agy" {
+				s.agyPressed(sess, pane)
+			}
 			*reason = "unsure"
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": "", "pressed": true})
 			return
@@ -230,6 +236,9 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": now, "pressed": true, "missing": true})
 			return
 		}
+	}
+	if agent == "agy" {
+		s.agyPressed(sess, pane)
 	}
 	// (Neither there nor back where it began: switched meanwhile from
 	// elsewhere, say. Where it is, as the screen last said.)

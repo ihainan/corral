@@ -16,7 +16,16 @@ const {
   writeLastKindForHost,
   agentSupportsStartupModel,
   isValidStartupModel,
+  resolveProvisionalEntry,
 } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
+
+const tabPolicySrc = readFileSync(fileURLToPath(new URL('../src/terminal/agentTabPolicy.ts', import.meta.url)), 'utf8')
+const tabPolicyOut = ts.transpileModule(tabPolicySrc, {
+  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+}).outputText
+const { openAgentTab } = await import(
+  `data:text/javascript;base64,${Buffer.from(tabPolicyOut).toString('base64')}`
+)
 
 // 1. Host agent kind filtering:
 // - Unknown / old cached data / empty map / all-unknown -> show all 5 kinds.
@@ -100,8 +109,53 @@ for (const bad of ['-m', '--evil', 'opus; rm -rf /', 'gpt$(id)', 'gpt`id`', 'a |
   assert.equal(isValidStartupModel(bad), false, `invalid model accepted: ${bad}`)
 }
 
-// 5. Static wiring checks on NewAgentDialog, i18n, and responsive/touch CSS.
+// 5. Starting a new agent while another agent is already open switches immediately
+//    to the new pane (pinned tab + provisional entry before herdr/sessions catches up).
+{
+  const sess = { id: 'sess1', host_id: 1, persistence: 'herdr', mux_session: 'corraltest' }
+  const existingEntry = { key: '1|corraltest|w1:p1', s: sess, pane: 'w1:p1' }
+  const initialTabs = [{ id: 'tab-1', key: existingEntry.key, s: sess.id, pane: 'w1:p1' }]
+  let seq = 1
+  const newKey = '1|corraltest|w2:p1'
+  const arriving = {
+    s: sess,
+    pane: 'w2:p1',
+    key: newKey,
+    until: Date.now() + 30000,
+    openInSplit: false,
+    kind: 'opencode',
+    label: 'proj',
+    dir: '~/proj',
+  }
+  const tabRes = openAgentTab(
+    initialTabs,
+    'tab-1',
+    { key: newKey, s: sess.id, pane: 'w2:p1' },
+    'pinned',
+    () => `tab-${++seq}`,
+    new Set([existingEntry.key]),
+  )
+  assert.equal(tabRes.tabs.length, 2, 'new agent opens a new pinned tab alongside the previously open agent')
+  assert.equal(tabRes.front, 'tab-2', 'front tab switches immediately to the newly started agent')
+  assert.equal(tabRes.tabs[1].key, newKey)
+
+  // Before entries includes w2:p1, picked is undefined -> provisional entry resolves immediately.
+  const pick = { s: sess.id, pane: 'w2:p1', key: newKey }
+  const prov = resolveProvisionalEntry(pick, undefined, arriving)
+  assert.deepEqual(prov, { key: newKey, s: sess, pane: 'w2:p1' })
+
+  // If user switches back to the old agent tab while arriving, provisional does NOT hijack it.
+  assert.equal(resolveProvisionalEntry({ s: sess.id, pane: 'w1:p1', key: existingEntry.key }, existingEntry, arriving), undefined)
+  assert.equal(resolveProvisionalEntry({ s: sess.id, pane: 'w1:p1', key: existingEntry.key }, undefined, arriving), undefined)
+
+  // Once entries includes w2:p1 (picked is defined), provisional steps aside cleanly.
+  const realEntry = { key: newKey, s: sess, pane: 'w2:p1' }
+  assert.equal(resolveProvisionalEntry(pick, realEntry, arriving), undefined)
+}
+
+// 6. Static wiring checks on NewAgentDialog, AgentsChat, i18n, and responsive/touch CSS.
 const newAgentTsx = readFileSync(fileURLToPath(new URL('../src/terminal/newAgent.tsx', import.meta.url)), 'utf8')
+const agentsChatTsx = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx', import.meta.url)), 'utf8')
 const i18nTs = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
 const termCss = readFileSync(fileURLToPath(new URL('../src/styles/terminal.css', import.meta.url)), 'utf8')
 
@@ -111,9 +165,14 @@ assert.match(newAgentTsx, /writeLastKindForHost/)
 assert.match(newAgentTsx, /agent-models\?kind=/)
 assert.match(newAgentTsx, /newAgent\.noneInstalled/)
 assert.match(newAgentTsx, /newAgent\.modelDefault/)
+assert.match(agentsChatTsx, /resolveProvisionalEntry\(pick, picked, arriving\)/)
+assert.match(agentsChatTsx, /choose\(existing \?\? \{ key, s, pane: pane \|\| undefined \}, 'tab'\)/)
 assert.match(i18nTs, /'newAgent\.noneInstalled':/)
 assert.match(i18nTs, /'newAgent\.modelDefault': '默认（由智能体决定）'/)
 assert.match(i18nTs, /'newAgent\.modelDefault': 'Default \(agent decides\)'/)
+assert.match(i18nTs, /'convo\.startingAgent':/)
+assert.match(termCss, /\.new-agent-kinds \{ display: grid; grid-auto-flow: row; grid-template-columns: repeat\(3, minmax\(0, 1fr\)\);/)
+assert.doesNotMatch(termCss, /\.new-agent-kinds button > span \{[^}]*text-overflow:\s*ellipsis/)
 assert.match(termCss, /\.new-agent-kinds button, \.new-agent-more-toggle \{ min-height: 44px; \}/)
 
 console.log('new agent policy tests: ok')

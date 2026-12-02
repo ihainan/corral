@@ -104,3 +104,90 @@ func TestOpenCodeDefaultModelCommand(t *testing.T) {
 		t.Fatalf("invalid model should yield empty output, got %q", got)
 	}
 }
+
+func TestOpenCodeFreshModelPickerFlow(t *testing.T) {
+	origTries, origGap := ocSettleTries, ocSettleGap
+	ocSettleTries, ocSettleGap = 2, 0
+	t.Cleanup(func() { ocSettleTries, ocSettleGap = origTries, origGap })
+
+	mkIdle := func(modelLine string) string {
+		return strings.Join([]string{
+			"  OpenCode v2.2.6",
+			"",
+			"  ┃                                                                   ",
+			"  ┃  Ask anything…                                                    ",
+			"  ┃                                                                   ",
+			"  ┃  " + modelLine,
+			"  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀ ",
+			"  ~/proj                                        tab agents · ctrl+p   ",
+		}, "\n")
+	}
+
+	// Simulate OpenCode's /models modal flow: idle -> /models -> Search -> Enter -> updated status bar.
+	state := "idle"
+	curModel := "Build · DeepSeek V4.1 Flash 1017 OpenCode Go · high"
+	query := ""
+	var actions []string
+	io := ocModelIO{
+		look: func() (string, error) {
+			if state == "modal" {
+				if strings.Contains(strings.ToLower(query), "missing") {
+					return "  Select model\n  Search: " + query + "\n  No results found\n  esc close\n", nil
+				}
+				return "  Select model\n  Search: " + query + "\n  › Claude Opus 5.5   Devin\n  esc close\n", nil
+			}
+			return mkIdle(curModel), nil
+		},
+		command: func(text, digest string) error {
+			actions = append(actions, "cmd:"+text)
+			if text == "/models" && digest != "" {
+				state = "modal"
+			}
+			return nil
+		},
+		typeRaw: func(text string) error {
+			actions = append(actions, "type:"+text)
+			query = text
+			return nil
+		},
+		key: func(k, digest string) error {
+			actions = append(actions, "key:"+k)
+			if state == "modal" && k == "enter" {
+				state = "idle"
+				curModel = "Build · Claude Opus 5.5 Devin · medium"
+			} else if state == "modal" && k == "esc" {
+				state = "idle"
+			} else if state == "idle" && k == "ctrl+t" && digest != "" {
+				if strings.HasSuffix(curModel, "· medium") {
+					curModel = strings.TrimSuffix(curModel, "· medium") + "· high"
+				} else {
+					curModel = strings.TrimSuffix(curModel, "· high") + "· low"
+				}
+			}
+			return nil
+		},
+	}
+
+	target := ocModelTarget{ProviderID: "devin", ModelID: "claude-opus-5-5", Name: "Claude Opus 5.5", Query: "Claude Opus 5.5"}
+	eff, err := ocModelPickerFlow(io, io, target, "high")
+	if err != nil {
+		t.Fatalf("ocModelPickerFlow failed: %v (actions=%v)", err, actions)
+	}
+	if eff != "high" {
+		t.Fatalf("ocModelPickerFlow effort = %q, want high", eff)
+	}
+	if state != "idle" {
+		t.Fatalf("modal should be closed, state=%q", state)
+	}
+
+	// Missing model aborts with errNoModel and closes modal via Esc.
+	query = ""
+	actions = nil
+	badTarget := ocModelTarget{ProviderID: "devin", ModelID: "missing-model", Name: "Missing Model", Query: "Missing Model"}
+	if _, err := ocModelPickerFlow(io, io, badTarget, ""); err != errNoModel {
+		t.Fatalf("missing model err = %v, want errNoModel (actions=%v)", err, actions)
+	}
+	if state != "idle" {
+		t.Fatalf("missing model left modal open: state=%q", state)
+	}
+}

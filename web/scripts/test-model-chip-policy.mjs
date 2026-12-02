@@ -13,11 +13,10 @@ const { canSwitchModel, canSwitchEffort, isOpenCodeModelPendingSession, shouldSh
 )
 
 // 1. New/unmessaged sessions (bound, idle/done, no meta.model yet):
-// - Claude Code, Codex, Antigravity, and Devin can switch models before the first message.
-// - OpenCode creates its session record only on the first message, so switching
-//   requires convoStatus === 'ready' (while isOpenCodeModelPendingSession shows the chip).
+// - All five agents (Claude Code, Codex, OpenCode, Antigravity, Devin) can switch
+//   models before the first message (OpenCode uses its TUI /models picker).
 for (const tc of [
-  { name: 'opencode-no_log', notClaude: true, codex: false, agy: false, opencode: true, devin: false, convoStatus: 'none', want: false },
+  { name: 'opencode-no_log', notClaude: true, codex: false, agy: false, opencode: true, devin: false, convoStatus: 'none', want: true },
   { name: 'opencode-ready', notClaude: true, codex: false, agy: false, opencode: true, devin: false, convoStatus: 'ready', want: true },
   { name: 'claude-no_log', notClaude: false, codex: false, agy: false, opencode: false, devin: false, convoStatus: 'none', want: true },
   { name: 'codex-no_log', notClaude: true, codex: true, agy: false, opencode: false, devin: false, convoStatus: 'none', want: true },
@@ -37,11 +36,9 @@ for (const tc of [
   )
 }
 
-// 1b. OpenCode pre-session pending detection.
-assert.equal(isOpenCodeModelPendingSession({ bound: true, opencode: true, convoStatus: 'none', reason: 'no_log', other: false }), true)
+// 1b. OpenCode pre-session no longer locks the model chip (switches via TUI /models).
+assert.equal(isOpenCodeModelPendingSession({ bound: true, opencode: true, convoStatus: 'none', reason: 'no_log', other: false }), false)
 assert.equal(isOpenCodeModelPendingSession({ bound: true, opencode: true, convoStatus: 'ready', reason: undefined, other: false }), false)
-assert.equal(isOpenCodeModelPendingSession({ bound: true, opencode: false, convoStatus: 'none', reason: 'no_log', other: false }), false)
-assert.equal(isOpenCodeModelPendingSession({ bound: true, opencode: true, convoStatus: 'none', reason: 'no_log', other: true }), false)
 
 // 2. Working, blocked, unbound, or other-owned panes cannot switch models.
 assert.equal(canSwitchModel({ bound: true, notClaude: true, codex: false, agy: false, opencode: true, convoStatus: 'ready', agentStatus: 'working' }), false)
@@ -49,8 +46,8 @@ assert.equal(canSwitchModel({ bound: true, notClaude: true, codex: false, agy: f
 assert.equal(canSwitchModel({ bound: false, notClaude: true, codex: false, agy: false, opencode: true, convoStatus: 'ready', agentStatus: 'idle' }), false)
 assert.equal(canSwitchModel({ bound: true, notClaude: true, codex: false, agy: false, opencode: true, convoStatus: 'ready', agentStatus: 'idle', other: true }), false)
 
-// 3. Effort switching: OpenCode requires ready session; Antigravity & Devin work on fresh sessions too.
-assert.equal(canSwitchEffort({ bound: true, notClaude: true, agy: false, opencode: true, convoStatus: 'none', agentStatus: 'idle' }), false)
+// 3. Effort switching: OpenCode, Antigravity & Devin all work on fresh sessions too.
+assert.equal(canSwitchEffort({ bound: true, notClaude: true, agy: false, opencode: true, convoStatus: 'none', agentStatus: 'idle' }), true)
 assert.equal(canSwitchEffort({ bound: true, notClaude: true, agy: false, opencode: true, convoStatus: 'ready', agentStatus: 'idle' }), true)
 assert.equal(canSwitchEffort({ bound: true, notClaude: true, agy: false, opencode: false, devin: true, convoStatus: 'none', agentStatus: 'idle' }), true)
 assert.equal(canSwitchEffort({ bound: true, notClaude: true, agy: false, opencode: false, devin: true, convoStatus: 'ready', agentStatus: 'idle' }), true)
@@ -59,8 +56,11 @@ assert.equal(canSwitchEffort({ bound: true, notClaude: true, agy: true, opencode
 assert.equal(canSwitchEffort({ bound: true, notClaude: false, agy: false, opencode: false, metaEffort: undefined, agentStatus: 'idle' }), false)
 assert.equal(canSwitchEffort({ bound: true, notClaude: false, agy: false, opencode: false, metaEffort: 'high', agentStatus: 'idle' }), true)
 
-// 4. shouldShowRuns renders Runs on both ready sessions and fresh no_log sessions with a model switch or default model.
+// 4. shouldShowRuns renders Runs on both ready sessions (even empty DB rows with no meta yet) and fresh no_log sessions.
 assert.equal(shouldShowRuns({ status: 'ready', hasMeta: true, hasModelSwitch: false }), true)
+assert.equal(shouldShowRuns({ status: 'ready', hasMeta: false, hasModelSwitch: true }), true)
+assert.equal(shouldShowRuns({ status: 'ready', hasMeta: false, metaModel: 'SWE-2 Flash', hasModelSwitch: false }), true)
+assert.equal(shouldShowRuns({ status: 'ready', hasMeta: false, hasModelSwitch: false }), false)
 assert.equal(shouldShowRuns({ status: 'none', reason: 'no_log', hasMeta: false, hasModelSwitch: true }), true)
 assert.equal(shouldShowRuns({ status: 'none', reason: 'no_log', hasMeta: true, metaModel: 'opencode-go/deepseek-v4-pro', hasModelSwitch: false }), true)
 assert.equal(shouldShowRuns({ status: 'none', reason: 'no_log', hasMeta: false, hasModelSwitch: false }), false)
@@ -82,6 +82,15 @@ assert.deepEqual(modelChipView({ metaModel: 'Opus 5.5', modelNow: undefined, has
   clickable: true,
   locked: false,
   model: 'Opus 5.5',
+  useDefaultLabel: false,
+  showDefaultExplain: false,
+})
+// - Live picker current model keeps model shown and hides default explanation even if metaModel briefly cleared.
+assert.deepEqual(modelChipView({ metaModel: undefined, modelNow: undefined, pickerCurrent: 'Sonnet 5.5', hasModelSwitch: true }), {
+  visible: true,
+  clickable: true,
+  locked: false,
+  model: 'Sonnet 5.5',
   useDefaultLabel: false,
   showDefaultExplain: false,
 })
@@ -147,5 +156,9 @@ const scrollPos = convoTsx.indexOf('className="convo-models-scroll"')
 assert.ok(explainPos > 0, 'defaultModelExplain note must be rendered in model popover')
 assert.ok(searchPos > explainPos && scrollPos > explainPos, 'defaultModelExplain note must sit at the top of the model list')
 assert.match(termCss, /@container convo-dock \(min-width:\s*560px\)\s*\{\s*\.convo-runs-model\s*\{\s*max-width:\s*none/)
+// 8. Verify session-only copy for ev.saved (never claims saved as default), empty ready-state UI, and inline model switch error banner.
+assert.match(convoTsx, /ev\.session \|\| ev\.saved \? 'convo\.model\.setSession'/)
+assert.match(convoTsx, /else if \(list\.length === 0 && !convo\.older\)/)
+assert.match(convoTsx, /className="convo-model-err-banner"/)
 
 console.log('model chip policy tests: ok')

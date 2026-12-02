@@ -594,3 +594,53 @@ func TestCodexModelsCacheHostClockSkew(t *testing.T) {
 		}
 	}
 }
+
+func TestParseCodexPicker0172(t *testing.T) {
+	p := parseCodexPicker(cxScreen(t, "model-0172"))
+	if !p.ok || p.effort || !p.below {
+		t.Fatalf("model-0172 parse failed: %+v", p)
+	}
+	if len(p.options) != 8 {
+		t.Fatalf("model-0172 options = %d, want 8", len(p.options))
+	}
+	c, ok := p.cursor()
+	if !ok || c.N != 4 || c.Label != "GPT-6.1-Sol" || !c.Current {
+		t.Fatalf("model-0172 cursor = %+v (ok=%v), want N=4 GPT-6.1-Sol Current=true", c, ok)
+	}
+	if p.options[0].Label != "GPT-6.2-Sol" || p.options[2].Label != "GPT-6.1 Terra" {
+		t.Fatalf("model-0172 labels = [%q, %q, %q]", p.options[0].Label, p.options[1].Label, p.options[2].Label)
+	}
+}
+
+func TestCodexModelFlowEmptyEffortAndSlugMatch(t *testing.T) {
+	origTries, origGap := codexSettleTries, codexSettleGap
+	codexSettleTries, codexSettleGap = 2, time.Millisecond
+	t.Cleanup(func() { codexSettleTries, codexSettleGap = origTries, origGap })
+
+	origModels := fakeModels
+	fakeModels = []string{"GPT-6.2-Sol", "GPT-6.2-Astra", "GPT-6.1 Terra", "GPT-6.1-Sol (current)"}
+	t.Cleanup(func() { fakeModels = origModels })
+
+	// 1. Clicking "Switch to GPT-6.2-Sol" without selecting a new effort (effort == "")
+	//    must succeed using Codex's cursor default effort instead of returning errNoModel.
+	f := &fakeCodexPicker{t: t}
+	io1 := codexIO{f.look, f.press}
+	got, err := codexModelFlow(io1, io1, "GPT-6.2-Sol", "")
+	if err != nil {
+		t.Fatalf("codexModelFlow empty effort failed: %v", err)
+	}
+	if len(got) != 1 || got[0].Label != "GPT-6.2-Sol" || got[0].Desc != "medium" {
+		t.Fatalf("codexModelFlow empty effort = %+v, want [{Label:GPT-6.2-Sol Desc:medium}]", got)
+	}
+
+	// 2. Lowercase slug "gpt-6.1-terra" matches display name "GPT-6.1 Terra" and xhigh matches "Extra high".
+	f2 := &fakeCodexPicker{t: t}
+	io2 := codexIO{f2.look, f2.press}
+	got2, err := codexModelFlow(io2, io2, "gpt-6.1-terra", "xhigh")
+	if err != nil {
+		t.Fatalf("codexModelFlow slug + xhigh failed: %v", err)
+	}
+	if len(got2) != 1 || got2[0].Label != "GPT-6.1 Terra" || got2[0].Desc != "xhigh" {
+		t.Fatalf("codexModelFlow slug + xhigh = %+v, want [{Label:GPT-6.1 Terra Desc:xhigh}]", got2)
+	}
+}
