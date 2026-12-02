@@ -328,14 +328,6 @@ func TestCachedAgentModelsAllKinds(t *testing.T) {
 }
 
 func TestStartAgentRetriesNotAnAvailableShell(t *testing.T) {
-	origMax, origStep := agentShellWaitMax, agentShellRetryStep
-	agentShellWaitMax = 2 * time.Second
-	agentShellRetryStep = 20 * time.Millisecond
-	t.Cleanup(func() {
-		agentShellWaitMax = origMax
-		agentShellRetryStep = origStep
-	})
-
 	h := newHarness(t)
 	adm := h.admin()
 	hd := newFakeHerdr(t)

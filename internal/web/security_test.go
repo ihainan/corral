@@ -406,7 +406,8 @@ func TestRemoteExecCallSitesAreReviewed(t *testing.T) {
 		"web/convo_line_settle.go: _, err := sshx.Exec(ctx, sess.Client(), settingsWriteCommand(was, now), 4096, sshx.ExecOptions{Stdin: bytes.NewReader(now), Release: running.Done, Interactive: true, AwaitSlot: 2 * time.Second})":                                                           true, // as convo_model.go's: writes the settings back only over what was read and only whole; its arguments hex digests and a length
 		"web/convo_line_settle.go: res, err := sshx.Exec(ctx, sess.Client(), cmd, limit, sshx.ExecOptions{Stdin: stdin, Release: running.Done, Interactive: true})":                                                                                                                              true, // lineExec, the one-line switch's commands, each a fixed script: convoScreenCommand and convoColorScreenCommand (mode, validated pane id, the socket from discovery quoted — or those of a line kept in the store, written there from the same; only read), lineAliveCommand (two numbers), convoGatedCommand with gate "free" (the line "/model " and one of four fixed words on its input) or "panel:" and a hex digest the gateway made (one key of modelKeys); validated session name, pane id and Claude session id quoted, numbers
 		"web/convo_line_settle.go: res, err := sshx.Exec(ctx, sess.Client(), settingsIdentCommand, 8192, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                                                       true, // fixed, no arguments: prints the machine's id and name, the user's number and the settings file's path
-		"web/corrald_gated.go: res, err := sshx.Exec(ctx, sess.Client(), cmd, maxOut, sshx.ExecOptions{":                                                                                                                                                                                         true, // unified runGated SSH fallback: convoGated fixed script with validated mode, tmux session name, pane id, discovered socket, session id, length spec, gate, and fixed keys; text on stdin only
+		"web/corrald_gated.go: res, err := sshx.Exec(pctx, sess.Client(), cmd, maxOut, sshx.ExecOptions{":                                                                                                                                                                                        true, // unified runGated SSH fallback: convoGated fixed script with validated mode, tmux session name, pane id, discovered socket, session id, length spec, gate, and fixed keys; text on stdin only
+		"web/corrald_gated.go: scrRes, serr := sshx.Exec(pctx, sess.Client(), convoScreenCommand(req.Mode, req.Pane, req.Socket), 512<<10, sshx.ExecOptions{Release: steps.Done, Interactive: true, AwaitSlot: req.AwaitSlot})":                                                                    true, // unified convo.PressMenuEnterFor live screen re-check in SSH fallback before pressing Enter on any approval/choice menu; fixed read-only convoScreenCommand with validated mode, pane id, and discovered socket quoted; holds pane lock until channel closes
 		"web/conversation.go: res, err := sshx.Exec(ctx, sess.Client(), cmd, sendOut,":                                                                                                                                                                                                           true, // fixed script; a gate of a fixed set (Codex's "c"-prefixed too) or "reply:" and a checked hex digest (replyOK); mode, validated session name and pane id, the socket from discovery and the validated Claude session id quoted, numbers, keys of a fixed set (convoKeys) quoted; the checked text (sendText) on its input (a Codex message with pictures' paths in it: convoGatedPasteCommand, the same script, the message pasted in parts, their lengths checked numbers; a reply's text only pasted: convoGatedFillCommand, its length with \"-\", fillOK)
 		"web/convo_model.go: res, err := sshx.Exec(ctx, sess.Client(), convoGatedCommand(gate, sess.CurrentPersistence(), sess.TmuxSession, pane, socket, pid, start, sid, len(text), press, read), 64<<10,":                                                                                     true, // fixed script; mode, validated session name and pane id, the socket from discovery and the validated Claude session id quoted, numbers, keys of a fixed set (convoKeys) quoted; the checked text (sendText) on its input
 		"web/convo_opencode.go: res, qerr := sshx.Exec(ctx, sess.Client(), ocQueryCommand(p.log, \"find_title\", p.cwd, title), 4096, sshx.ExecOptions{Interactive: interactive, AwaitSlot: await})":                                                                                             true, // fixed script; the database found open by the user's OpenCode (convoLogOf), the folder it runs in (/proc, no newline) and its validated OSC pane title ("OC | …", no control chars), all quoted
@@ -451,6 +452,7 @@ func TestRemoteExecCallSitesAreReviewed(t *testing.T) {
 		"web/conversation.go: res, err := sshx.Exec(ctx, sess.Client(), freshStatusCommand(b.PID), 64<<10, sshx.ExecOptions{Interactive: interactive, AwaitSlot: await})":                                                                                                                        true, // fixed head of Claude Code's session file in $HOME; the bound pid (a number found by locateConvo); nothing of the person's
 		"web/notify_said.go: out, err := sshx.Output(ctx, sess.Client(), codexTailCommand(log, saidCodexTail), saidCodexTail+1024)":                                                                                                                                                              true, // fixed tail -c of a constant size; the Codex log the conversation located or the host's look found (an absolute rollout path, codexLogName), quoted; nothing of the person's
 		"web/notify_said.go: out, err := sshx.Output(ctx, sess.Client(), agyTailCommand(l, saidAgyTail), saidAgyTail+1024)":                                                                                                                                                                      true, // fixed: a find -mmin of a constant, then tail -c of a constant size; the Antigravity transcript its conversation located (cleanRemotePath, under brain/, ending .system_generated/logs/transcript_full.jsonl), quoted; nothing of the person's
+		"web/notify_said.go: out, err := sshx.Output(qctx, sess.Client(), dvTurnCommand(db, sid), 64<<10)":                                                                                                                                                                                       true, // fixed read-only python3 sqlite3 query (mode=ro) inspecting ONLY the latest Devin user turn (sessions.db path from locate/default and validated devinSessionID quoted); nothing of the person's executed
 		"web/seen_recheck.go: out, err := sshx.Output(cctx, sess.Client(), logsWroteCommand(files)+\"; \"+hostNowCommand, 64*len(files)+256)":                                                                                                                                                    true, // when logs known for sure were written: Codex rollouts (absolute paths, codexLogName), each quoted; Claude Code sessions by id (claudeSessionID, a UUID, checked) under the account's config; the host's clock; nothing of the person's
 		"web/seen_recheck.go: out, err := sshx.Output(ctx, sess.Client(), logsWroteCommand([]string{ref})+\"; \"+hostNowCommand, 512)":                                                                                                                                                           true, // the same, of one pane's log known for sure (paneLogRef), before a "finished" alert
 		"web/convo_image.go: res, err := sshx.Exec(ctx, sess.Client(), imageRowCommand(log, uuid), imageLineMax, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                                               true, // fixed grep -m 1 -F; its pattern the validated row uuid (convo.ImageAt) in a fixed "uuid":"…" and the conversation's own located log, both quoted; nothing of the person's
@@ -550,6 +552,103 @@ func TestRemoteExecCallSitesAreReviewed(t *testing.T) {
 	for _, c := range calls {
 		if args := strings.Split(c[1], ","); len(args) < 3 || !strings.HasPrefix(strings.TrimSpace(args[2]), "codeserver.") {
 			t.Errorf("codeRun called with a command not from the codeserver package: %s", c[0])
+		}
+	}
+}
+
+// 6c. Every approval/choice-menu Enter press goes through the single unified
+// convo.PressMenuEnter verifier (herdr direct reply, corrald tmux/herdr, and
+// SSH shell fallback), and no production code uses label-only Devin checking.
+func TestApprovalMenuEnterUsesSingleVerifier(t *testing.T) {
+	// All reviewed call sites in reply/key-sending files that send keys to a
+	// pane (SendKeys / SendKey / tmux send-keys / herdr pane send-keys). Any new
+	// call site added to these files fails CI until reviewed to ensure it cannot
+	// bypass convo.PressMenuEnter for approval/choice menus.
+	allowedKeySites := map[string]bool{
+		// herdr.go: Esc interrupt, leading nav keys before PressMenuEnter, Enter inside PressMenuEnter callback, non-menu keys
+		`web/herdr.go: err = c.SendKeys(ctx, b.Target, []string{"esc"})`:                       true,
+		`web/herdr.go: err = typer.SendKeys(ctx, pane, keys[:len(keys)-1])`:                    true,
+		`web/herdr.go: sendErr := enterTyper.SendKeys(pctx, pane, []string{"enter"})`:          true,
+		`web/herdr.go: err = typer.SendKeys(ctx, pane, keys)`:                                  true,
+		// corrald/agent/pane_send.go: Esc/Enter for message paste/taken, Enter inside sendReplyMenuEnter (PressMenuEnter), and non-reply keys
+		`corrald/agent/pane_send.go: if err := r.ps.tmux.SendKey(r.ctx, r.actionCap, r.p.Pane, "Escape"); err != nil {`:                                      true,
+		`corrald/agent/pane_send.go: if err := r.ps.herdr.SendKeys(r.ctx, r.actionCap, r.p.Socket, r.p.Pane, []string{"esc"}); err != nil {`:                 true,
+		`corrald/agent/pane_send.go: if err := r.ps.tmux.SendKey(r.ctx, r.actionCap, r.p.Pane, "Enter"); err != nil {`:                                       true,
+		`corrald/agent/pane_send.go: if err := r.ps.herdr.SendKeys(r.ctx, r.actionCap, r.p.Socket, r.p.Pane, []string{"enter"}); err != nil {`:               true,
+		`corrald/agent/pane_send.go: return r.ps.tmux.SendKey(ctx, r.actionCap, r.p.Pane, k)`:                                                                true,
+		`corrald/agent/pane_send.go: if err := r.ps.tmux.SendKey(r.ctx, r.actionCap, r.p.Pane, k); err != nil {`:                                             true,
+		`corrald/agent/pane_send.go: if err := r.ps.tmux.SendKey(r.ctx, r.actionCap, r.p.Pane, submitKey); err != nil {`:                                     true,
+		`corrald/agent/pane_send.go: return r.ps.herdr.SendKeys(ctx, r.actionCap, r.p.Socket, r.p.Pane, []string{k})`:                                        true,
+		`corrald/agent/pane_send.go: if err := r.ps.herdr.SendKeys(r.ctx, r.actionCap, r.p.Socket, r.p.Pane, []string{"alt+enter"}); err != nil {`:           true,
+		`corrald/agent/pane_send.go: if err := r.ps.herdr.SendKeys(r.ctx, r.actionCap, r.p.Socket, r.p.Pane, []string{k}); err != nil {`:                     true,
+		`corrald/agent/pane_send.go: if err := r.ps.herdr.SendKeys(r.ctx, r.actionCap, r.p.Socket, r.p.Pane, []string{"alt+m"}); err != nil {`:               true,
+		// convo_panel.go: live terminal panel key passthrough (not approval card)
+		`web/convo_panel.go: serr = c.SendKeys(ctx, pane, []string{key})`: true,
+		// low-level transport declarations themselves
+		`corrald/agent/herdr_exec.go: func (e *HerdrExecutor) SendKeys(ctx context.Context, actionCap, sockPath, paneID string, keys []string) error {`: true,
+		`corrald/agent/tmux_exec.go: func (e *TmuxExecutor) SendKey(ctx context.Context, actionCap, paneID, key string) error {`:                        true,
+		`herdr/client.go: func (c *Client) SendKeys(ctx context.Context, paneID string, keys []string) error {`:                                         true,
+		`herdr/client.go: return c.w.SendKeys(ctx, paneID, keys)`:                                                                                       true,
+		`herdr/wire/wire.go: func (c *Conn) SendKeys(ctx context.Context, paneID string, keys []string) error {`:                                        true,
+		// rewind/session helpers (not approval menus)
+		`web/agents_codex_rewind.go: _, err := rewindSend(ctx, p.sess, p.check()+"tmux send-keys -t "+sshx.QuoteShell(p.pane)+" "+sshx.QuoteShell(k), 1<<10)`:                  true,
+		`web/agents_codex_rewind.go: _, err := rewindSend(ctx, p.sess, p.check()+"tmux send-keys -l -t "+sshx.QuoteShell(p.pane)+" -- "+sshx.QuoteShell(text), 1<<10)`:         true,
+		`web/convo_rewind.go: b.WriteString(` + "`" + `tmux send-keys -t "$pane" ` + "`" + ` + q(tk) + ` + "`" + ` 9>&- || exit 6` + "`" + ` + "\n")`:                          true,
+		`web/convo_rewind.go: b.WriteString(` + "`" + `HERDR_SOCKET_PATH="$sock" herdr pane send-keys "$pane" ` + "`" + ` + q(k) + ` + "`" + ` >/dev/null 2>&1 9>&- || exit 6` + "`" + ` + "\n")`: true,
+		`web/convo_rewind.go: b.WriteString(` + "`" + `tmux send-keys -t "$pane" 'Enter' 9>&- || exit 6` + "`" + ` + "\n")`:                                                    true,
+		`web/convo_rewind.go: b.WriteString(` + "`" + `HERDR_SOCKET_PATH="$sock" herdr pane send-keys "$pane" 'enter' >/dev/null 2>&1 9>&- || exit 6` + "`" + ` + "\n")`:     true,
+		// conversation.go convoGated shell script (invoked by corrald_gated.go through convo.PressMenuEnter for reply Enter)
+		`web/conversation.go: if [ "$mode" = tmux ]; then tmux send-keys -t "$p" Escape 9>&- || exit 6`:                                                                                                              true,
+		`web/conversation.go: else HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" esc >/dev/null 2>&1 9>&- || exit 6; fi`:                                                                                         true,
+		`web/conversation.go: if [ "$mode" = tmux ]; then tmux send-keys -t "$p" Enter 9>&- || exit 18`:                                                                                                              true,
+		`web/conversation.go: else HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" enter >/dev/null 2>&1 9>&- || exit 18; fi`:                                                                                      true,
+		`web/conversation.go: tmux send-keys -t "$p" "$k" 9>&- || exit 6`:                                                                                                                                            true,
+		`web/conversation.go: if [ -n "$tabsend" ]; then tmux send-keys -t "$p" Tab 9>&- || exit 5`:                                                                                                                  true,
+		`web/conversation.go: elif [ -n "$altmsend" ]; then tmux send-keys -t "$p" M-m 9>&- || exit 5`:                                                                                                               true,
+		`web/conversation.go: else tmux send-keys -t "$p" Enter 9>&- || exit 5; fi`:                                                                                                                                  true,
+		`web/conversation.go: _kerr=$(HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" alt+enter 2>&1 9>&-)`:                                                                                                        true,
+		`web/conversation.go: HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" "$k" >/dev/null 2>&1 9>&- || exit 6`:                                                                                                 true,
+		`web/conversation.go: HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" alt+m >/dev/null 2>&1 9>&- || HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "${e}m" >/dev/null 2>&1 9>&- || exit 5`:             true,
+		`web/conversation.go: HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" "$k" >/dev/null 2>&1 9>&- || exit 5`:                                                                                                 true,
+	}
+	keyRe := regexp.MustCompile(`\bSendKeys?\(|tmux send-keys|herdr pane send-keys`)
+	mustUsePressMenuEnter := map[string]bool{
+		"web/herdr.go":               false,
+		"web/corrald_gated.go":       false,
+		"corrald/agent/pane_send.go": false,
+	}
+	root, _ := filepath.Abs("..")
+	filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() || !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") || strings.Contains(p, "testutil") {
+			return nil
+		}
+		b, _ := os.ReadFile(p)
+		rel, _ := filepath.Rel(root, p)
+		src := string(b)
+		if _, tracked := mustUsePressMenuEnter[rel]; tracked && (strings.Contains(src, "convo.PressMenuEnter(") || strings.Contains(src, "convo.PressMenuEnterFor(")) {
+			mustUsePressMenuEnter[rel] = true
+		}
+		for _, line := range strings.Split(src, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "//") {
+				continue
+			}
+			// Forbid calling label-only DevinApprovalSelectedLabel in any production code.
+			if rel != "convo/devin_screen.go" && strings.Contains(trimmed, "DevinApprovalSelectedLabel") {
+				t.Errorf("label-only DevinApprovalSelectedLabel used in production code: %s: %s", rel, trimmed)
+			}
+			if !keyRe.MatchString(trimmed) {
+				continue
+			}
+			if !allowedKeySites[rel+": "+trimmed] {
+				t.Errorf("unreviewed key-send call site (verify approval-menu Enter uses convo.PressMenuEnter): %s: %s", rel, trimmed)
+			}
+		}
+		return nil
+	})
+	for rel, used := range mustUsePressMenuEnter {
+		if !used {
+			t.Errorf("%s must route approval/choice-menu Enter through convo.PressMenuEnter", rel)
 		}
 	}
 }

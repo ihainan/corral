@@ -13,6 +13,7 @@ import { darkTheme } from './themes'
 import type { PanelLive } from './PanelWindow'
 import { classifyPaneWsMessage } from './paneWsMsg'
 import { terminalCtrlEnterBytes } from './sendNowKeys'
+import { remeasureTerminalOnFontLoad } from './termFont'
 import { createTerminalKeyGate, isTerminalBeforeInput, paneFocusAction, shouldResizePty, type TermDims } from './termViewKeep'
 
 const FONT_STACK = "'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', monospace"
@@ -237,6 +238,13 @@ export function PaneTerminal({
     termRef.current = term
     fitRef.current = fit
     syncFit(false)
+    const stopFontWatch = remeasureTerminalOnFontLoad(
+      term,
+      FONT_STACK,
+      fontSize,
+      () => termRef.current === term,
+      () => syncFit(true),
+    )
 
     const act = paneFocusAction({
       active: activeRef.current,
@@ -258,6 +266,7 @@ export function PaneTerminal({
     ro.observe(el)
 
     return () => {
+      stopFontWatch()
       clearTimeout(fitTimer)
       ro.disconnect()
       keyGate.reset()

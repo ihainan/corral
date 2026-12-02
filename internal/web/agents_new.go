@@ -317,7 +317,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 			writeError(w, http.StatusBadRequest, "bad_message", "that is not a message of yours in this conversation")
 			return
 		case err != nil:
-			writeError(w, http.StatusUnprocessableEntity, "start_failed", err.Error())
+			writeErrorExtra(w, http.StatusUnprocessableEntity, "start_failed", err.Error(), map[string]any{"closed": true})
 			return
 		}
 		how.resume, how.fork = id, false
@@ -355,11 +355,30 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		}
 		if err != nil || !strings.HasSuffix(strings.TrimSpace(string(out)), "started") {
 			keep = false
-			why := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(out)), "exited"))
+			trimmed := strings.TrimSpace(string(out))
+			why := strings.TrimSpace(strings.TrimPrefix(trimmed, "exited"))
 			if why == "" && err != nil {
 				why = err.Error()
 			}
-			writeError(w, http.StatusUnprocessableEntity, "start_failed", truncate(maskSecrets(why), 600))
+			var exitErr *sshx.ExitError
+			var extra map[string]any
+			if res.Ended && errors.As(err, &exitErr) {
+				switch exitErr.Status {
+				case 1:
+					extra = map[string]any{"closed": true}
+				case 3:
+					if strings.HasPrefix(trimmed, "exited") {
+						extra = map[string]any{"closed": true}
+					}
+				case 4:
+					extra = map[string]any{"closed": false}
+				}
+			}
+			if extra != nil {
+				writeErrorExtra(w, http.StatusUnprocessableEntity, "start_failed", truncate(maskSecrets(why), 600), extra)
+			} else {
+				writeError(w, http.StatusUnprocessableEntity, "start_failed", truncate(maskSecrets(why), 600))
+			}
 			return
 		}
 		out2 := map[string]any{"tmux": name}
@@ -428,7 +447,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 	switch {
 	case errors.As(err, &apiErr):
 		keep = false
-		writeError(w, http.StatusUnprocessableEntity, "start_failed", apiErr.Message)
+		writeErrorExtra(w, http.StatusUnprocessableEntity, "start_failed", apiErr.Message, map[string]any{"closed": true})
 		return
 	case err != nil || ws == "" || !herdrPaneID.MatchString(pane):
 		// (Made or not, or made in part, it cannot be told: not closed on a
@@ -608,7 +627,7 @@ dead() {
   [ "$(tmux list-panes -t ` + t + ` -F '#{pane_dead}' 2>/dev/null | head -n 1)" != 0 ] || return 1
   echo exited
   tmux capture-pane -p -t ` + t + ` 2>/dev/null | grep -v '^$' | tail -n 8
-  tmux kill-session -t ` + q("="+name) + ` 2>/dev/null
+  tmux kill-session -t ` + q("="+name) + ` 2>/dev/null || ! tmux has-session -t ` + q("="+name) + ` 2>/dev/null || exit 4
   exit 3
 }
 # (Its login shell's profile read first, however long that takes (10 s
@@ -630,41 +649,40 @@ echo started`
 	return "/bin/sh -c " + q(outer)
 }
 
-var (
-	agentShellWaitMax   = 5 * time.Second
-	agentShellRetryStep = 500 * time.Millisecond
-)
-
-func isPaneShellNotReady(why string) bool {
-	return strings.Contains(strings.ToLower(why), "not an available shell")
+// isHerdrPaneShellNotReady reports whether herdr rejected `agent start --pane`
+// because the newly created pane's shell has not finished initializing yet.
+func isHerdrPaneShellNotReady(msg string) bool {
+	return strings.Contains(strings.ToLower(msg), "not an available shell")
 }
 
-// startAgent runs herdr's own `agent start` on the host, against the
-// session's herdr: failed (with why) where herdr said it failed; why alone
-// where what became of it is not known. When a newly created pane's shell is
-// still starting ("not an available shell"), retries up to agentShellWaitMax.
-func (s *Server) startAgent(ctx context.Context, sess *term.Session, socket, pane, name, kind string, how agentStart) (failed, busy bool, why string) {
-	deadline := time.Now().Add(agentShellWaitMax)
-	for {
-		failed, busy, why = s.startAgentOnce(ctx, sess, socket, pane, name, kind, how)
-		if !failed || !isPaneShellNotReady(why) || time.Now().After(deadline) {
-			return failed, busy, why
-		}
-		select {
-		case <-ctx.Done():
-			return failed, busy, why
-		case <-time.After(agentShellRetryStep):
-		}
+// shellReadyBackoff lists the bounded retry delays when waiting for a newly
+// created herdr pane's shell to become available (~5.7s max across 8 retries).
+var shellReadyBackoff = []time.Duration{
+	200 * time.Millisecond,
+	300 * time.Millisecond,
+	500 * time.Millisecond,
+	700 * time.Millisecond,
+	1 * time.Second,
+	1 * time.Second,
+	1 * time.Second,
+	1 * time.Second,
+}
+
+func sleepWithCtx(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
 	}
 }
 
-func (s *Server) startAgentOnce(ctx context.Context, sess *term.Session, socket, pane, name, kind string, how agentStart) (failed, busy bool, why string) {
-	cmd := agentStartCmd(socket, pane, name, kind, how)
-	execRes, err := sshx.Exec(ctx, sess.Client(), cmd, 64<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
-	if errors.Is(err, sshx.ErrBusy) {
-		return false, true, ""
-	}
-	out := execRes.Out
+func parseHerdrAgentStartOut(out []byte, execErr error) (failed bool, why string) {
 	var res struct {
 		Error *struct {
 			Code    string `json:"code"`
@@ -677,24 +695,52 @@ func (s *Server) startAgentOnce(ctx context.Context, sess *term.Session, socket,
 		line = line[i+1:] // (its answer: the last line)
 	}
 	if json.Unmarshal(line, &res) != nil {
-		if err == nil {
-			return false, false, "herdr said nothing that can be read"
+		if execErr == nil {
+			return false, "herdr said nothing that can be read"
 		}
-		return false, false, "herdr did not answer"
+		return false, "herdr did not answer"
 	}
 	if res.Error != nil {
 		why := clipText(res.Error.Message, 300)
 		// (herdr lost hold of it, or of its name, on the way: started or not,
 		// it cannot be told.)
 		if strings.Contains(res.Error.Code, "transport") || res.Error.Code == "agent_name_not_found" {
-			return false, false, why
+			return false, why
 		}
-		return true, false, why
+		return true, why
 	}
-	if err != nil || len(res.Result) == 0 {
-		return false, false, "herdr did not say whether it started"
+	if execErr != nil || len(res.Result) == 0 {
+		return false, "herdr did not say whether it started"
 	}
-	return false, false, ""
+	return false, ""
+}
+
+// startAgent runs herdr's own `agent start` on the host, against the
+// session's herdr: failed (with why) where herdr said it failed; why alone
+// where what became of it is not known. Retries with bounded backoff when a
+// newly created pane's shell is not yet ready in herdr.
+func (s *Server) startAgent(ctx context.Context, sess *term.Session, socket, pane, name, kind string, how agentStart) (failed, busy bool, why string) {
+	cmd := agentStartCmd(socket, pane, name, kind, how)
+	return runHerdrAgentStartWithRetry(ctx, func(callCtx context.Context) (bool, bool, string) {
+		execRes, err := sshx.Exec(ctx, sess.Client(), cmd, 64<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		if errors.Is(err, sshx.ErrBusy) {
+			return false, true, ""
+		}
+		f, w := parseHerdrAgentStartOut(execRes.Out, err)
+		return f, false, w
+	})
+}
+
+func runHerdrAgentStartWithRetry(ctx context.Context, attempt func(context.Context) (failed, busy bool, why string)) (failed, busy bool, why string) {
+	for i := 0; ; i++ {
+		failed, busy, why = attempt(ctx)
+		if !failed || busy || !isHerdrPaneShellNotReady(why) || i >= len(shellReadyBackoff) {
+			return failed, busy, why
+		}
+		if !sleepWithCtx(ctx, shellReadyBackoff[i]) {
+			return failed, busy, why
+		}
+	}
 }
 
 // closeWorkspace closes the workspace made for an agent that did not

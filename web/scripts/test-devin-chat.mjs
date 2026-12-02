@@ -124,7 +124,7 @@ assert.match(i18nSrc, /'reply\.rechoose':\s*'Choose again'/, 'en i18n must inclu
 
 assert.match(replySrc, /e\.code === 'menu_changed'[\s\S]{0,60}setChanged\('menu'\)/, 'useReply must transition to menu conflict state on menu_changed')
 assert.match(replySrc, /changed === 'menu'[\s\S]{0,260}reply\.menuChanged[\s\S]{0,260}onClick=\{\(\) => void load\(\)\}[\s\S]{0,120}reply\.rechoose/, 'approval card must show conflict prompt and reload menu when rechoose is clicked')
-assert.match(replySrc, /disabled=\{!screen \|\| busy \|\| changed === 'menu'\}/, 'stale approval buttons must be disabled until user clicks rechoose')
+assert.match(replySrc, /disabled=\{!screen \|\| busy \|\| changed === 'menu' \|\| changed === 'unreadable'\}/, 'stale or unreadable approval buttons must be disabled until user clicks rechoose')
 assert.match(termCSS, /\.convo-ask-conflict\s*\{[^}]*flex-wrap:\s*wrap;[^}]*min-width:\s*0;[^}]*max-width:\s*100%;/, 'conflict banner must wrap cleanly without horizontal overflow on 390/820/1180 viewports')
 assert.match(termCSS, /\.convo-dock > \.convo-dock-ask\s*\{[^}]*flex:\s*0 1 auto;/, 'approval card dock must stay above composer without covering it')
 
@@ -156,5 +156,66 @@ assert.match(termCSS, /\.convo-models-desc\s*\{[^}]*min-width:\s*0;\s*overflow-w
 assert.match(termCSS, /\.convo-effort-track\s*\{[^}]*height:\s*44px;/, 'effort slider track must have >= 44px touch height')
 assert.match(termCSS, /\.convo-runs-pop\.is-sheet \.convo-models-item,[\s\S]{0,160}min-height:\s*44px;/, 'bottom sheet model options and actions must be >= 44px tall')
 assert.match(termCSS, /@media \(pointer: coarse\)\s*\{\s*\.convo-models-item,[\s\S]{0,160}min-height:\s*44px;/, 'touch devices (tablet/phone) must enforce >= 44px model picker tap targets')
+
+// Devin 3000.16.11 command approval menu (wide & narrow wrapped footer/scope).
+const exec16 = fixture('10-approve-exec-3000.16.11.txt')
+const dv16 = devinAsk(exec16)
+assert.ok(dv16, '3000.16.11 approval fixture must be parsed by devinAsk')
+assert.equal(dv16.kind, 'exec')
+assert.equal(dv16.title, 'Running command')
+assert.equal(dv16.hasScopeSelector, true)
+assert.deepEqual(dv16.lines, ['$ touch approved-by-devin.txt && ls -la approved-by-devin.txt'])
+assert.deepEqual(
+  dv16.options.map((o) => ({ label: o.label, desc: o.desc, keys: o.keys })),
+  [
+    { label: 'Allow', desc: 'Once · Exec(touch)', keys: ['enter'] },
+    { label: 'Bypass mode', desc: undefined, keys: ['down', 'enter'] },
+    { label: 'Deny', desc: undefined, keys: ['down', 'down', 'enter'] },
+  ],
+)
+assert.equal(lasting('Bypass mode'), 'danger')
+
+const narrow16 = [
+  ' ● Running command',
+  ' │ $ touch approved-by-devin.txt && ls -la',
+  ' └ approved-by-devin.txt',
+  '',
+  '❭ Allow ← ◼◼◼◼ → Once',
+  '    Exec(touch)',
+  '  Bypass mode',
+  '  Deny',
+  '',
+  '↑↓ select · ←→ 1-4 scope · e edit · ↵ confirm',
+  '· esc cancel',
+].join('\n')
+const dvNarrow16 = devinAsk(narrow16)
+assert.ok(dvNarrow16, 'narrow wrapped 3000.16.11 approval menu must be parsed')
+assert.equal(dvNarrow16.options.length, 3)
+assert.equal(dvNarrow16.options[0].label, 'Allow')
+assert.equal(dvNarrow16.options[0].desc, 'Once · Exec(touch)')
+
+// Round-2 fixture (11-approve-exec-r2.txt) & P1 scope-aware button label/confirm:
+// When scope is Always / Session / Workspace (not Once), the button must NEVER
+// say "允许这一次" and must require lasting double-confirmation!
+const r2Once = fixture('11-approve-exec-r2.txt')
+const dvR2Once = devinAsk(r2Once)
+assert.ok(dvR2Once, 'r2 approval fixture must be parsed')
+assert.equal(dvR2Once.options[0].label, 'Allow')
+assert.equal(choiceText(dvR2Once.options[0].label).text, '允许这一次')
+assert.equal(lasting(dvR2Once.options[0].label), undefined)
+
+for (const [scope, wantZh] of [
+  ['Always', '始终允许（永久）'],
+  ['Session', '本次会话内始终允许'],
+  ['Workspace', '此工作区内始终允许'],
+]) {
+  const widened = r2Once.replace('→ Once', `→ ${scope}`)
+  const parsed = devinAsk(widened)
+  assert.ok(parsed, `widened ${scope} approval must parse`)
+  assert.equal(parsed.options[0].label, `Allow (${scope})`)
+  assert.equal(choiceText(parsed.options[0].label).text, wantZh)
+  assert.notEqual(choiceText(parsed.options[0].label).text, '允许这一次')
+  assert.equal(lasting(parsed.options[0].label), 'rule', `Allow (${scope}) must require lasting confirmation`)
+}
 
 console.log('devin chat, approval & model tests: ok')

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1042,6 +1043,236 @@ func TestDevinReplyMatchesScreen(t *testing.T) {
 	if _, code, _, ok := devinReplyMatchesScreen(execRaw, execDigest, []string{"up", "enter"}); ok || code != "screen_changed" {
 		t.Fatalf("invalid key seq: got ok=%v code=%q, want screen_changed", ok, code)
 	}
+
+	// Devin 3000.16.11 (Allow ← ◼◼◼◼ → Once Exec(touch) / Bypass mode / Deny).
+	exec16Raw := readDevinScreenFixture(t, "10-approve-exec-3000.16.11.txt")
+	_, exec16Digest, _ := screenOf(exec16Raw)
+	wantOnceTarget := "Allow\t← ◼◼◼◼ → Once Exec(touch)"
+	if lbl, code, msg, ok := devinReplyMatchesScreen(exec16Raw, exec16Digest, []string{"enter"}); !ok || lbl != wantOnceTarget {
+		t.Fatalf("3000.16.11 Allow: got lbl=%q code=%q msg=%q ok=%v, want %q", lbl, code, msg, ok, wantOnceTarget)
+	}
+	if lbl, code, msg, ok := devinReplyMatchesScreen(exec16Raw, exec16Digest, []string{"down", "enter"}); !ok || lbl != "Bypass mode" {
+		t.Fatalf("3000.16.11 Bypass mode: got lbl=%q code=%q msg=%q ok=%v", lbl, code, msg, ok)
+	}
+	if lbl, code, msg, ok := devinReplyMatchesScreen(exec16Raw, exec16Digest, []string{"down", "down", "enter"}); !ok || lbl != "Deny" {
+		t.Fatalf("3000.16.11 Deny: got lbl=%q code=%q msg=%q ok=%v", lbl, code, msg, ok)
+	}
+	if lbl, code, msg, ok := devinReplyMatchesScreen(exec16Raw, exec16Digest, []string{"esc"}); !ok || lbl != "" {
+		t.Fatalf("3000.16.11 Esc: got lbl=%q code=%q msg=%q ok=%v", lbl, code, msg, ok)
+	}
+
+	// Round-2 fixture (11-approve-exec-r2.txt) + shell pipe rejects Once -> Always scope escalation.
+	r2Raw := readDevinScreenFixture(t, "11-approve-exec-r2.txt")
+	_, r2Digest, _ := screenOf(r2Raw)
+	if lbl, code, msg, ok := devinReplyMatchesScreen(r2Raw, r2Digest, []string{"enter"}); !ok || lbl != wantOnceTarget {
+		t.Fatalf("r2 Allow: got lbl=%q code=%q msg=%q ok=%v, want %q", lbl, code, msg, ok, wantOnceTarget)
+	}
+	cmdOK := exec.Command("sh", "-c", "dvwant="+hex.EncodeToString([]byte(wantOnceTarget))+"; "+devinApprovalSelectedPipe)
+	cmdOK.Stdin = bytes.NewReader(r2Raw)
+	if out, err := cmdOK.CombinedOutput(); err != nil {
+		t.Fatalf("devinApprovalSelectedPipe Once should pass: %v (%s)", err, out)
+	}
+	r2Always := bytes.Replace(r2Raw, []byte("→ Once"), []byte("→ Always"), 1)
+	cmdEsc := exec.Command("sh", "-c", "dvwant="+hex.EncodeToString([]byte(wantOnceTarget))+"; "+devinApprovalSelectedPipe)
+	cmdEsc.Stdin = bytes.NewReader(r2Always)
+	if err := cmdEsc.Run(); err == nil {
+		t.Fatal("devinApprovalSelectedPipe must refuse when scope widened from Once to Always")
+	}
+}
+
+func TestDevinWaitKindTrackerOverridesDoneToBlocked(t *testing.T) {
+	wt := newWaitKindTracker()
+	wt.setOverrideBlocked("w1:p1", waitKindApprove)
+	sum := herdrSummary{
+		Workspaces: []herdrWorkspace{{
+			ID: "w1",
+			Agents: []herdrAgent{
+				{PaneID: "w1:p1", Agent: "devin", Status: herdr.StatusDone},
+				{PaneID: "w1:p2", Agent: "devin", Status: herdr.StatusIdle},
+			},
+		}},
+	}
+	wt.decorate(&sum)
+	if got := sum.Workspaces[0].Agents[0]; got.Status != herdr.StatusBlocked || got.WaitKind != "approve" {
+		t.Fatalf("p1 after override: got status=%q waitKind=%q, want blocked/approve", got.Status, got.WaitKind)
+	}
+	if got := sum.Workspaces[0].Agents[1]; got.Status != herdr.StatusIdle || got.WaitKind != "" {
+		t.Fatalf("p2 untouched: got status=%q waitKind=%q, want idle/''", got.Status, got.WaitKind)
+	}
+	// While herdr still reports StatusWorking on a Devin 3000.16+ approval menu,
+	// overrideBlocked immediately upgrades it to blocked/approve (and is kept
+	// across snapshots until explicitly cleared via clearOverrideBlocked).
+	working := herdrSummary{
+		Workspaces: []herdrWorkspace{{
+			ID:     "w1",
+			Agents: []herdrAgent{{PaneID: "w1:p1", Agent: "devin", Status: herdr.StatusWorking}},
+		}},
+	}
+	wt.decorate(&working)
+	if got := working.Workspaces[0].Agents[0]; got.Status != herdr.StatusBlocked || got.WaitKind != "approve" {
+		t.Fatalf("working with approval override: got status=%q waitKind=%q, want blocked/approve", got.Status, got.WaitKind)
+	}
+	sum2 := herdrSummary{
+		Workspaces: []herdrWorkspace{{
+			ID:     "w1",
+			Agents: []herdrAgent{{PaneID: "w1:p1", Agent: "devin", Status: herdr.StatusDone}},
+		}},
+	}
+	wt.decorate(&sum2)
+	if got := sum2.Workspaces[0].Agents[0]; got.Status != herdr.StatusBlocked || got.WaitKind != "approve" {
+		t.Fatalf("p1 after working replay must STILL override done->blocked: got %+v", got)
+	}
+	// Explicit clearOverrideBlocked (on real working/gone transition or screen unblocked) clears it.
+	wt.clearOverrideBlocked("w1:p1")
+	sum3 := herdrSummary{
+		Workspaces: []herdrWorkspace{{
+			ID:     "w1",
+			Agents: []herdrAgent{{PaneID: "w1:p1", Agent: "devin", Status: herdr.StatusDone}},
+		}},
+	}
+	wt.decorate(&sum3)
+	if got := sum3.Workspaces[0].Agents[0]; got.Status != herdr.StatusDone || got.WaitKind != "" {
+		t.Fatalf("p1 after explicit clear: got %+v, want done/''", got)
+	}
+}
+
+func TestDevinClimbingSerpentFixtureAndNoDeadlock(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("no python3")
+	}
+	fixturePath := filepath.Join("..", "convo", "testdata", "devin-climbing-serpent.jsonl")
+	rawFixture, err := os.ReadFile(fixturePath)
+	if err != nil {
+		t.Fatalf("read climbing-serpent fixture: %v", err)
+	}
+	db := filepath.Join(t.TempDir(), "sessions.db")
+	loadScript := `import sqlite3, json, sys
+db, path = sys.argv[1], sys.argv[2]
+c = sqlite3.connect(db)
+c.execute("create table sessions (id text primary key, title text, model text, agent_mode text, main_chain_id integer, metadata text)")
+c.execute("create table message_nodes (row_id integer primary key, session_id text, node_id integer, parent_node_id integer, created_at integer, metadata text, chat_message text)")
+c.execute("insert into sessions values (?, ?, ?, ?, ?, ?)", ("climbing-serpent", "Devin approval test", "swe-2-flash-medium", "normal", 36, "{}"))
+for line in open(path):
+    line = line.strip()
+    if not line: continue
+    r = json.loads(line)
+    c.execute("insert into message_nodes values (?, ?, ?, ?, ?, ?, ?)", (r["row_id"], "climbing-serpent", r["node_id"], r["parent_node_id"], r["created_at"], r["metadata"], r["chat_message"]))
+c.commit()
+`
+	if out, err := exec.Command("python3", "-c", loadScript, db, fixturePath).CombinedOutput(); err != nil {
+		t.Fatalf("build sqlite fixture: %v (%s)", err, out)
+	}
+
+	// 1. Read climbing-serpent at tip=36 (after Esc cancel on duplicated assistant msg 22407/22408).
+	out, err := exec.Command("python3", "-c", dvQueryScript, db, "tail", "climbing-serpent", "200").CombinedOutput()
+	if err != nil {
+		t.Fatalf("dvQueryScript tail failed: %v (%s)", err, out)
+	}
+	rows, tip, _, ok := dvRows(out)
+	if !ok || rows.errCode != "" || tip != 36 {
+		t.Fatalf("dvRows tail = (ok=%v, err=%q, tip=%d), want (true, '', 36)", ok, rows.errCode, tip)
+	}
+	d := convo.NewDevin()
+	d.Feed(rows.lines)
+	if d.Status() != "idle" {
+		t.Fatalf("climbing-serpent tip=36 status = %q, want idle", d.Status())
+	}
+	entries := d.Since(0)
+	if len(entries) != 3 || entries[0].Role != convo.RoleUser || entries[1].Role != convo.RoleAssistant || entries[2].Role != convo.RoleNote {
+		t.Fatalf("climbing-serpent entries = %+v, want [user, assistant, note]", entries)
+	}
+	if len(entries[2].Parts) == 0 || entries[2].Parts[0].Text != "[Request interrupted by user]" {
+		t.Fatalf("expected interrupted note, got %+v", entries[2])
+	}
+
+	// 2. Empty/malformed dvQueryScript output returns errCode="empty_output" instead of silently succeeding.
+	er, _, _, eok := dvRows([]byte(""))
+	if !eok || er.errCode != "empty_output" {
+		t.Fatalf("dvRows empty = (ok=%v, errCode=%q), want (true, empty_output)", eok, er.errCode)
+	}
+
+	// 3. Deadlock regression: apiConversation holds st.mu while calling devinWaits;
+	// prepareDevinWaitNotify runs onHerdrTransition (which calls pendingLogAsk &
+	// existingConvoTitle -> st.mu.Lock()) AFTER st.mu.Unlock() so it never self-deadlocks.
+	h := newHarness(t)
+	sess := &term.Session{ID: "sess-deadlock-test", OwnerID: 1, HostName: "devbox", Persistence: "herdr"}
+	h.srv.herdrSocks.set(sess.ID, "/run/herdr.sock")
+	h.srv.herdrSocks.setSids(sess.ID, &herdr.Snapshot{
+		Panes: []herdr.Pane{{ID: "w1:p1", Agent: "devin", AgentStatus: herdr.StatusWorking}},
+	})
+	key := sess.ID + "\x00w1:p1"
+	st := h.srv.convos.get(key)
+	defer st.done()
+	st.bind = &convoBind{Pane: "w1:p1", PID: 10, Start: 20, Session: "climbing-serpent", Agent: "devin"}
+	st.parser = d
+	app := convo.ParseDevinScreen(string(readDevinScreenFixture(t, "11-approve-exec-r2.txt"))).Approval
+
+	doneCh := make(chan struct{})
+	go func() {
+		var postUnlock []func()
+		defer func() {
+			for _, fn := range postUnlock {
+				fn()
+			}
+			close(doneCh)
+		}()
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		if fn := h.srv.prepareDevinWaitNotify(sess, st, app, false, true); fn != nil {
+			postUnlock = append(postUnlock, fn)
+		}
+	}()
+	select {
+	case <-doneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Devin approval transition deadlocked on st.mu")
+	}
+	_ = rawFixture
+}
+
+func TestDevinCanceledToolResultIdleAndWarnLogging(t *testing.T) {
+	// 1. After Esc cancels a Devin command approval (node 39: ok=false, fail="Canceled"),
+	// Devin.Status() must become "idle" (not stuck "busy") and emit an interrupted note.
+	d := convo.NewDevin()
+	d.Feed([]byte(strings.Join([]string{
+		`{"k":"s","tip":39,"title":"Approve test","model":"swe-2-flash-medium","mode":"normal"}`,
+		`{"k":"u","n":36,"id":"u1","c":"run touch approved-by-devin.txt"}`,
+		`{"k":"a","n":38,"id":"a1","fin":"tool_calls","tc":[{"id":"call_1","name":"exec","a":{"command":"touch approved-by-devin.txt"}}]}`,
+		`{"k":"r","n":39,"id":"r1","call":"call_1","c":"Canceled due to user interrupt","ok":false,"fail":"Canceled"}`,
+	}, "\n") + "\n"))
+	if got := d.Status(); got != "idle" {
+		t.Fatalf("status after canceled tool approval = %q, want idle", got)
+	}
+	entries := d.Since(0)
+	foundNote := false
+	for _, e := range entries {
+		if e.Role == convo.RoleNote && len(e.Parts) > 0 && e.Parts[0].Text == "[Request interrupted by user]" {
+			foundNote = true
+		}
+	}
+	if !foundNote {
+		t.Fatalf("expected [Request interrupted by user] note after canceled approval, got entries=%+v", entries)
+	}
+
+	// 2. dvRows surfaces SQLite errors as errCode instead of empty conversation.
+	r, _, _, ok := dvRows([]byte("{\"k\":\"err\",\"code\":\"OperationalError\"}\n"))
+	if !ok || r.errCode != "OperationalError" {
+		t.Fatalf("dvRows err = (ok=%v, errCode=%q), want (true, OperationalError)", ok, r.errCode)
+	}
+
+	// 3. logConvoReadWarn emits a structured WARN without leaking session content.
+	var buf bytes.Buffer
+	s := &Server{log: slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn}))}
+	secretErr := errors.New("secret user prompt text should never appear in logs")
+	s.logConvoReadWarn(&term.Session{ID: "sess-1", HostID: 7}, "w1:p1", "devin", "read", time.Now().Add(-150*time.Millisecond), &devinDBError{code: "OperationalError"})
+	s.logConvoReadWarn(&term.Session{ID: "sess-1", HostID: 7}, "w1:p1", "devin", "read", time.Now(), secretErr)
+	logged := buf.String()
+	if !strings.Contains(logged, "level=WARN") || !strings.Contains(logged, "conversation read failed") || !strings.Contains(logged, "err_kind=devin_db:OperationalError") {
+		t.Fatalf("unexpected WARN log: %s", logged)
+	}
+	if strings.Contains(logged, "secret user prompt text") {
+		t.Fatalf("WARN log leaked error content: %s", logged)
+	}
 }
 
 func TestDevinSessionVerifyRefusesUnreliable(t *testing.T) {
@@ -1447,5 +1678,72 @@ func TestDevinApprovalAlertIsTranslated(t *testing.T) {
 	}
 	if devinApprovalZh("Something new", "Something new: x") != "Something new: x" {
 		t.Fatal("an unknown title must keep the English summary")
+	}
+}
+
+func TestDevinLocateScriptCustomDataDirFallback(t *testing.T) {
+	home := t.TempDir()
+	defaultCli := filepath.Join(home, ".local", "share", "devin", "cli")
+	if err := os.MkdirAll(defaultCli, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(defaultCli, "sessions.db"), []byte("default-db"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	customCli := filepath.Join(t.TempDir(), "devin", "cli")
+	customLocks := filepath.Join(customCli, "session_locks")
+	if err := os.MkdirAll(customLocks, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	customLock := filepath.Join(customLocks, "climbing-serpent.lock")
+	if err := os.WriteFile(customLock, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fakeProc := t.TempDir()
+	fdDir := filepath.Join(fakeProc, "fd")
+	if err := os.MkdirAll(fdDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(customLock, filepath.Join(fdDir, "7")); err != nil {
+		t.Fatal(err)
+	}
+
+	run := func() string {
+		sh := `nl=$(printf '\nx'); nl=${nl%x}
+` + devinFdsSh + `
+dv_fds "$1"
+sid=$dvsid log=$dvdb dir=$dvdir
+if [ -z "$sid" ]; then
+  sid=00000000-0000-0000-0000-000000000000
+  if [ -z "$log" ]; then
+    f="${XDG_DATA_HOME:-$HOME/.local/share}/devin/cli/sessions.db"
+    case $f in *"$nl"*) ;; *) [ -f "$f" ] && log=$f;; esac
+  fi
+elif [ -z "$log" ] && [ -n "$dir" ]; then
+  f="$dir/sessions.db"
+  case $f in *"$nl"*) ;; *) [ -f "$f" ] && log=$f;; esac
+fi
+printf 'sid=%s|log=%s\n' "$sid" "$log"
+`
+		cmd := exec.Command("sh", "-c", sh, "test", fakeProc)
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("devinFdsSh failed: %v (%s)", err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	// Without custom sessions.db: must NOT fall back to default $HOME/.local/share/devin/cli/sessions.db.
+	if got := run(); got != "sid=climbing-serpent|log=" {
+		t.Fatalf("without custom db: got %q, want sid=climbing-serpent|log=", got)
+	}
+	// With custom sessions.db: pairs with custom sessions.db.
+	customDB := filepath.Join(customCli, "sessions.db")
+	if err := os.WriteFile(customDB, []byte("custom-db"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := run(); got != "sid=climbing-serpent|log="+customDB {
+		t.Fatalf("with custom db: got %q, want sid=climbing-serpent|log=%s", got, customDB)
 	}
 }

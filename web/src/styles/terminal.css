@@ -413,7 +413,7 @@ html.term-mode body { position: fixed; inset: 0; }
    extra spacing after it and a line of Chinese runs past its last column.
    Spacing that depends on neighbours is turned off here: every character is
    as wide as its cells. */
-.xterm { text-spacing-trim: space-all; text-autospace: no-autospace; }
+.xterm { text-spacing-trim: space-all; text-autospace: no-autospace; font-variant-ligatures: none; font-kerning: none; letter-spacing: 0; }
 /* Text an input method is composing (pinyin before it is committed), shown
    at the cursor as input methods mark it elsewhere: the terminal's own
    colours, underlined, over whatever follows the cursor (xterm's default is
@@ -2196,7 +2196,15 @@ button.gch-ut:hover { background: var(--term-hover); }
    where it would take the room the words are written in.) */
 .convo-ask-own { flex-wrap: wrap; }
 .convo-ask-own > .convo-ask-hint { flex: 1 0 100%; }
-.convo-ask-more { display: flex; flex-wrap: wrap; gap: 8px; font-size: var(--fs-sub); line-height: var(--lh-sub); }
+.convo-ask-amend { flex-direction: column; gap: 8px; }
+.convo-ask-amend .input { flex: none; width: 100%; min-height: 36px; }
+.convo-ask-amend-acts { display: flex; flex-wrap: wrap; gap: 8px; }
+.convo-ask-amend-acts .btn { flex: 1 1 11em; min-height: 36px; justify-content: center; }
+@media (pointer: coarse) {
+  .convo-ask-amend .input { min-height: 44px; }
+  .convo-ask-amend-acts .btn { min-height: 44px; }
+}
+.convo-ask-more { flex: none; display: flex; flex-wrap: wrap; gap: 8px; font-size: var(--fs-sub); line-height: var(--lh-sub); }
 /* (What the card's foot does: buttons that look it, each saying what it presses) */
 .term-root .convo-ask-act { height: 30px; padding: 0 10px; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg); border: 1px solid var(--term-line); background: var(--term-bg); }
 .term-root .convo-ask-act:hover:not(:disabled) { background: var(--term-hover); border-color: var(--term-fg-3); }
@@ -2221,6 +2229,7 @@ button.gch-ut:hover { background: var(--term-hover); }
 .convo-ask-sent { margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg-3); }
 /* The card over the composer, its own scroll where the screen is short */
 .convo-dock-ask { display: flex; flex-direction: column; max-height: min(58vh, 520px); overflow-y: auto; overscroll-behavior: contain; border-radius: var(--r-lg); }
+.convo-dock-ask > * { flex: none; }
 .convo-dock-ask.has-more:not(:focus-within) { -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 36px), transparent); mask-image: linear-gradient(to bottom, #000 calc(100% - 36px), transparent); }
 /* Short of room (a phone's keyboard up): the question gives way, scrolled
    in itself, and the composer stays in view; the thread above has gone to
@@ -3631,7 +3640,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-notice-stat { margin: 0; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-2); }
 .convo-notice-stat.is-bad { color: var(--term-warn-text); }
 @media (pointer: coarse) { .convo-notice-act { min-height: 40px; padding: 8px 14px; } }
-.convo-panelwin-screen { margin: 0; padding: 10px 12px; max-height: min(56vh, 520px); overflow: auto; background: var(--panel-bg); color: var(--panel-fg); font-family: var(--font-mono, ui-monospace, Menlo, Consolas, monospace); font-size: 12.5px; line-height: 1.35; white-space: pre; outline: none; }
+.convo-panelwin-screen { margin: 0; padding: 10px 12px; max-height: min(56vh, 520px); overflow: auto; background: var(--panel-bg); color: var(--panel-fg); font-family: var(--font-mono, ui-monospace, Menlo, Consolas, monospace); font-size: 12.5px; line-height: 1.35; font-variant-ligatures: none; font-kerning: none; letter-spacing: 0; text-spacing-trim: space-all; text-autospace: no-autospace; white-space: pre; outline: none; }
 .convo-panelwin-screen:focus-visible { box-shadow: inset 0 0 0 2px var(--term-accent-text); }
 /* (A live screen: its keys taken shown on any focus, a click's too — not the keyboard's alone.) */
 .convo-panelwin-head.is-live { flex-wrap: wrap; row-gap: 2px; }

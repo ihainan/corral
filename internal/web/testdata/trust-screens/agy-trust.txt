@@ -1,0 +1,10 @@
+Accessing workspace:
+/home/user/projects/demo
+
+Do you trust the contents of this project?
+Antigravity CLI requires permission to read, edit, and execute files here.
+
+> Yes, I trust this folder
+  No, exit
+
+↑/↓ Navigate · enter Confirm

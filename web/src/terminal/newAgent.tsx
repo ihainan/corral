@@ -477,9 +477,20 @@ export function NewAgentDialog({
       else if (err instanceof ApiError && err.code === 'no_session') setError(t('fork.noSession'))
       else if (err instanceof ApiError && err.code === 'ssh_channels_busy') setError(t('newAgent.sshBusy'))
       else if (err instanceof ApiError && err.code === 'start_failed') {
+        // Only mint a fresh idempotency key when the server explicitly confirms
+        // the workspace/pane was cleaned up (closed === true). When closed is
+        // false or absent (uncertain whether the agent started, e.g. SSH drop),
+        // keep the key and advise refreshing first so we never spawn duplicates.
+        if (err.extra.closed === true) keyFor.sig = ''
         const notClosedKey = parent && placement === 'split' ? 'newAgent.notClosedPane' : 'newAgent.notClosed'
-        const baseMsg = /not an available shell/i.test(err.message) ? t('newAgent.shellNotReady') : t('newAgent.failed', { why: err.message })
-        setError(baseMsg + (err.extra.closed === false ? ' ' + t(notClosedKey) : ''))
+        const why = err.message || t('error.start_failed')
+        const suffix =
+          err.extra.closed === false
+            ? ' ' + t(notClosedKey)
+            : err.extra.closed !== true
+              ? ' ' + t('newAgent.checkStarted')
+              : ''
+        setError((/not an available shell/i.test(why) ? t('newAgent.shellNotReady') : t('newAgent.failed', { why })) + suffix)
       } else if (err instanceof ApiError && (err.code === 'busy' || err.code === 'in_progress')) setError(t('newAgent.busy'))
       else if (err instanceof ApiError && err.code === 'unknown' && /herdr/i.test(err.message)) {
         setError(t('newAgent.herdrNoAnswer') + (typeof err.extra.workspace === 'string' && err.extra.workspace ? ' ' + t('newAgent.which', { w: err.extra.workspace }) : ''))

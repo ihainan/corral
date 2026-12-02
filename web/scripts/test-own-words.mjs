@@ -330,6 +330,26 @@ await run('ownWordsPropagatesTextInvalidAndTextTooLong', async () => {
   }
 })
 
+await run('claudeApprovalAmendUsesSingleInputWithTwoButtonsAndHidesThirdForm', () => {
+  const replySrc = readFileSync(fileURLToPath(new URL('../src/terminal/ReplyDialog.tsx', import.meta.url)), 'utf8')
+  const askCardSrc = readFileSync(fileURLToPath(new URL('../src/terminal/askCard.tsx', import.meta.url)), 'utf8')
+  const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
+  const termCSS = readFileSync(fileURLToPath(new URL('../src/styles/terminal.css', import.meta.url)), 'utf8')
+
+  assert.match(replySrc, /if \(showAmend\)\s*\{\s*return \(\s*<AmendBox/, 'Claude approval card must render single AmendBox and return before the fallback convo-ask-text form')
+  assert.doesNotMatch(replySrc, /<OwnBox label=\{t\('own\.noWith'\)\}/, 'must no longer render stacked noWith/yesWith OwnBoxes')
+  assert.match(askCardSrc, /export function AmendBox\(/, 'askCard.tsx must export AmendBox')
+  assert.match(askCardSrc, /t\('own\.amendNo'\)/, 'AmendBox must render Deny-with-note action')
+  assert.match(askCardSrc, /t\('own\.amendYes'\)/, 'AmendBox must render Allow-with-note action')
+  assert.match(i18nSrc, /'own\.amendPlaceholder':\s*'附一句给 Claude/, 'zh-CN amendPlaceholder must exist')
+  assert.match(i18nSrc, /'own\.amendPlaceholder':\s*'Add a note for Claude/, 'en amendPlaceholder must exist')
+  assert.match(i18nSrc, /'own\.amendNo':\s*'拒绝并告诉它怎么做'/, 'zh-CN amendNo must exist')
+  assert.match(i18nSrc, /'own\.amendNo':\s*'Deny with note'/, 'en amendNo must exist')
+  assert.match(i18nSrc, /'own\.amendYes':\s*'允许并附说明'/, 'zh-CN amendYes must exist')
+  assert.match(i18nSrc, /'own\.amendYes':\s*'Allow with note'/, 'en amendYes must exist')
+  assert.match(termCSS, /\.convo-ask-amend-acts \.btn\s*\{[^}]*min-height:\s*44px;/, 'mobile touch target for AmendBox buttons must be >= 44px')
+})
+
 if (failures.length) {
   console.error('FAIL:\n' + failures.join('\n\n'))
   process.exit(1)

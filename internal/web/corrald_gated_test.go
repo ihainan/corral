@@ -1054,7 +1054,8 @@ func (c *manualDeadlineCtx) Err() error {
 func TestConvoPressReplyUnknownResultRecordsDedupDigest(t *testing.T) {
 	var paneSendCalls atomic.Int32
 	sid := "11111111-1111-4111-8111-111111111111"
-	digest := strings.Repeat("a", 64)
+	approvalScreen := "Do you want to proceed?\n❯ 1. Yes\n  2. No\n\nEsc to cancel\n"
+	_, digest, _ := screenOf([]byte(approvalScreen))
 
 	env := newFakeGatedEnv(t, func(conn net.Conn, req proto.Request) {
 		switch req.Method {
@@ -1069,6 +1070,20 @@ func TestConvoPressReplyUnknownResultRecordsDedupDigest(t *testing.T) {
 			paneSendCalls.Add(1)
 			// Simulate post-send disconnect -> ErrUnknownResult.
 			_ = conn.Close()
+		}
+	})
+	env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+		return func(ch ssh.Channel) {
+			defer ch.Close()
+			switch {
+			case strings.Contains(cmd, "corral-send-"):
+				_, _ = io.Copy(io.Discard, ch)
+				env.sshCount.Add(1)
+				_, _ = ch.Write([]byte("ssh-fallback-ok\n"))
+			case strings.Contains(cmd, "capture-pane"):
+				_, _ = ch.Write([]byte(approvalScreen))
+			}
+			_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
 		}
 	})
 

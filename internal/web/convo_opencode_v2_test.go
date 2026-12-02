@@ -123,6 +123,7 @@ func TestOpenCode2Read(t *testing.T) {
 		"user: text:run it",
 		"assistant: thinking:Run the echo., Bash(echo probe-ran), Write(/w/a.txt), Edit(/w/b.txt)",
 		"assistant: text:Long answer ",
+		"note: text:[Request interrupted by user]",
 		"assistant: trouble:Upstream request failed: Model is unavailable.",
 	}, "\n")
 	if got != want {

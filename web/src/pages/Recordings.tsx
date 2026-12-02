@@ -8,6 +8,7 @@ import { navigate } from '../router'
 import { PhoneBack, useSession } from '../app'
 import { AppLink } from '../components/AppLink'
 import { termScheme } from '../prefs'
+import { remeasureTerminalOnFontLoad } from '../terminal/termFont'
 import { chromeVars } from '../terminal/themes'
 import { formatSize } from '../terminal/FilesDialog'
 import { Confirm, EmptyState, LoadError, Menu, isCoarse, useToast } from '../components/ui'
@@ -731,9 +732,20 @@ export function RecordingPlayerPage({ id }: { id: string }) {
     screen.current = sc
     fitFor.current = '' // (a new terminal, at the base letters: its size guessed again — review a5cd0ee)
     shown.current = 0
+    const stopFontWatch = remeasureTerminalOnFontLoad(
+      sc.term,
+      FONT_STACK,
+      BASE_FONT,
+      () => screen.current === sc,
+      () => {
+        fitFor.current = ''
+        refit()
+      },
+    )
     requestAnimationFrame(refit)
     window.addEventListener('resize', refit)
     return () => {
+      stopFontWatch()
       window.removeEventListener('resize', refit)
       sc.dispose()
       if (screen.current === sc) screen.current = null

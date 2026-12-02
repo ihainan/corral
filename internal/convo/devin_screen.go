@@ -23,20 +23,23 @@ const (
 
 // DevinApprovalOption is one selectable row in Devin's approval menu.
 type DevinApprovalOption struct {
-	Label    string `json:"label"`
-	Scope    string `json:"scope,omitempty"`
-	Selected bool   `json:"selected"`
+	Label      string `json:"label"`
+	Scope      string `json:"scope,omitempty"`
+	ScopeLevel string `json:"scope_level,omitempty"`
+	ScopeRule  string `json:"scope_rule,omitempty"`
+	Selected   bool   `json:"selected"`
 }
 
 // DevinApproval describes a pending tool-approval prompt parsed from Devin's screen.
 type DevinApproval struct {
-	Kind     string                `json:"kind"` // "exec", "edit", or "tool"
-	Title    string                `json:"title"`
-	Body     string                `json:"body"`
-	Lines    []string              `json:"lines,omitempty"`
-	Options  []DevinApprovalOption `json:"options"`
-	Selected int                   `json:"selected"`
-	CanEdit  bool                  `json:"can_edit,omitempty"`
+	Kind             string                `json:"kind"` // "exec", "edit", or "tool"
+	Title            string                `json:"title"`
+	Body             string                `json:"body"`
+	Lines            []string              `json:"lines,omitempty"`
+	Options          []DevinApprovalOption `json:"options"`
+	Selected         int                   `json:"selected"`
+	CanEdit          bool                  `json:"can_edit,omitempty"`
+	HasScopeSelector bool                  `json:"has_scope_selector,omitempty"`
 }
 
 // DevinModelRow is one selectable model row parsed from Devin's /model picker screen.
@@ -84,9 +87,12 @@ var (
 	dvCanceledRe     = regexp.MustCompile(`✱\s*Canceled\.`)
 	dvTreeLineRe     = regexp.MustCompile(`^[ \t]*[│└](?: (.*)|$)`)
 	dvToolHeadRe     = regexp.MustCompile(`^[ \t]*●[ \t]+(.+?)[ \t]*$`)
-	dvSelectedOptRe  = regexp.MustCompile(`^❭[ \t]+(\S.*?)[ \t]*$`)
+	dvSelectedOptRe  = regexp.MustCompile(`^[ \t]?❭[ \t]+(\S.*?)[ \t]*$`)
 	dvPlainOptRe     = regexp.MustCompile(`^  (\S.*?)[ \t]*$`)
+	dvOptContRe      = regexp.MustCompile(`^ {4,}(\S.*?)[ \t]*$`)
 	dvScopeSplitRe   = regexp.MustCompile(`  +`)
+	dvScopeArrowRe   = regexp.MustCompile(`[ \t]+←`)
+	dvScopeBarRe     = regexp.MustCompile(`^←[ \t]*[◼◻■□]+[ \t]*→[ \t]*(\S+)(?:[ \t]+(.*))?$`)
 )
 
 const dvPromptGlyph = '❭' // U+276D
@@ -252,25 +258,29 @@ func ParseDevinScreen(screen string) DevinScreen {
 
 func parseDevinBoxed(plainLines, rawLines []string, top, bot int, useANSI bool) DevinScreen {
 	var out DevinScreen
-	// Inspect up to 4 non-blank lines directly above the input box for working
-	// or interrupted indicators.
+	// Inspect up to 8 non-blank lines directly above the input box for working
+	// or interrupted indicators, stopping at any previous user prompt line so
+	// an older turn's interrupt marker never taints a newer completed turn.
 	working := false
 	seen := 0
-	for i := top - 1; i >= 0 && seen < 4; i-- {
+	for i := top - 1; i >= 0 && seen < 8; i-- {
 		t := strings.TrimSpace(plainLines[i])
 		if t == "" {
 			continue
 		}
 		seen++
-		if dvWorkingRe.MatchString(t) {
+		if seen <= 4 && dvWorkingRe.MatchString(t) {
 			working = true
 			if dvEscOnceRe.MatchString(t) {
 				out.EscOnce = true
 			}
 			break
 		}
-		if dvCanceledRe.MatchString(t) {
+		if isDevinInterruptedLine(t) {
 			out.Interrupted = true
+		}
+		if strings.HasPrefix(t, "❯ ") || strings.HasPrefix(t, "❭ ") {
+			break
 		}
 	}
 
@@ -613,24 +623,47 @@ func isDevinApprovalFooter(line string) bool {
 	return true
 }
 
-func parseDevinApproval(lines []string) *DevinApproval {
-	// Find footer in the last 4 non-blank lines.
-	footerIdx := -1
+func isDevinApprovalChrome(s string) bool {
+	return strings.HasPrefix(s, "●") || strings.HasPrefix(s, "│") || strings.HasPrefix(s, "└") ||
+		strings.HasPrefix(s, "✓") || strings.HasPrefix(s, "✗") || strings.HasPrefix(s, "─") ||
+		strings.HasPrefix(s, "✱") || strings.HasPrefix(s, "↓")
+}
+
+// findDevinApprovalFooter locates Devin's approval footer in the last 8
+// non-blank lines, supporting both single-line footers and narrow-pane 2-line
+// wrapped footers (e.g. Devin 3000.16.11's 58-column footer with "1-4 scope").
+func findDevinApprovalFooter(lines []string) (footerStart int, footerText string, ok bool) {
 	seen := 0
-	for i := len(lines) - 1; i >= 0 && seen < 4; i-- {
-		if strings.TrimSpace(lines[i]) == "" {
+	for i := len(lines) - 1; i >= 0 && seen < 8; i-- {
+		cur := strings.TrimSpace(lines[i])
+		if cur == "" {
 			continue
 		}
 		seen++
-		if isDevinApprovalFooter(lines[i]) {
-			footerIdx = i
-			break
+		if isDevinApprovalFooter(cur) {
+			return i, cur, true
+		}
+		if i > 0 {
+			prev := strings.TrimSpace(lines[i-1])
+			if prev != "" {
+				joined := prev + " " + cur
+				if isDevinApprovalFooter(joined) {
+					return i - 1, joined, true
+				}
+			}
 		}
 	}
-	if footerIdx < 0 {
+	return -1, "", false
+}
+
+func parseDevinApproval(lines []string) *DevinApproval {
+	footerIdx, footerText, ok := findDevinApprovalFooter(lines)
+	if !ok || footerIdx < 0 {
 		return nil
 	}
-	canEdit := strings.Contains(strings.ToLower(lines[footerIdx]), "e edit")
+	lowFooter := strings.ToLower(footerText)
+	canEdit := strings.Contains(lowFooter, "e edit")
+	hasScopeSelector := strings.Contains(lowFooter, "1-4 scope") || strings.Contains(lowFooter, "←→") && strings.Contains(lowFooter, "scope")
 
 	// Skip blank lines directly above the footer.
 	optEnd := footerIdx - 1
@@ -641,8 +674,10 @@ func parseDevinApproval(lines []string) *DevinApproval {
 		return nil
 	}
 
-	// Scan contiguous option lines upward (2..8 options, exactly one marked with ❭).
+	// Scan contiguous option lines upward (2..8 options, exactly one marked with ❭),
+	// attaching indented continuation lines (e.g. narrow-pane wrapped Exec(...) rules).
 	var opts []DevinApprovalOption
+	var cont []string
 	optStart := optEnd
 	selectedCount := 0
 	for i := optEnd; i >= 0 && len(opts) < 8; i-- {
@@ -658,17 +693,31 @@ func parseDevinApproval(lines []string) *DevinApproval {
 			selectedCount++
 		} else if m := dvPlainOptRe.FindStringSubmatch(raw); m != nil {
 			// Guard against tool-block lines or bulleted chrome.
-			if strings.HasPrefix(m[1], "●") || strings.HasPrefix(m[1], "│") || strings.HasPrefix(m[1], "└") ||
-				strings.HasPrefix(m[1], "✓") || strings.HasPrefix(m[1], "✗") || strings.HasPrefix(m[1], "─") ||
-				strings.HasPrefix(m[1], "✱") || strings.HasPrefix(m[1], "↓") {
+			if isDevinApprovalChrome(m[1]) {
 				break
 			}
 			text = m[1]
+		} else if m := dvOptContRe.FindStringSubmatch(raw); m != nil && !isDevinApprovalChrome(m[1]) && len(cont) < 2 {
+			cont = append([]string{m[1]}, cont...)
+			continue
 		} else {
 			break
 		}
-		label, scope := splitDevinOptionScope(text)
-		opts = append(opts, DevinApprovalOption{Label: label, Scope: scope, Selected: selected})
+		if len(cont) > 0 {
+			text = text + "  " + strings.Join(cont, " ")
+			cont = nil
+		}
+		label, scope, scopeLevel, scopeRule := splitDevinOptionScope(text)
+		if scopeLevel != "" {
+			hasScopeSelector = true
+		}
+		opts = append(opts, DevinApprovalOption{
+			Label:      label,
+			Scope:      scope,
+			ScopeLevel: scopeLevel,
+			ScopeRule:  scopeRule,
+			Selected:   selected,
+		})
 		optStart = i
 	}
 	if len(opts) < 2 || selectedCount != 1 {
@@ -729,22 +778,51 @@ func parseDevinApproval(lines []string) *DevinApproval {
 	}
 
 	return &DevinApproval{
-		Kind:     kind,
-		Title:    title,
-		Body:     strings.Join(bodyLines, "\n"),
-		Lines:    bodyLines,
-		Options:  opts,
-		Selected: selectedIdx,
-		CanEdit:  canEdit,
+		Kind:             kind,
+		Title:            title,
+		Body:             strings.Join(bodyLines, "\n"),
+		Lines:            bodyLines,
+		Options:          opts,
+		Selected:         selectedIdx,
+		CanEdit:          canEdit,
+		HasScopeSelector: hasScopeSelector,
 	}
 }
 
-func splitDevinOptionScope(text string) (label, scope string) {
-	loc := dvScopeSplitRe.FindStringIndex(text)
-	if loc == nil {
-		return text, ""
+func splitDevinOptionScope(text string) (label, scope, scopeLevel, scopeRule string) {
+	splitAt := -1
+	scopeStart := -1
+	if loc := dvScopeSplitRe.FindStringIndex(text); loc != nil {
+		splitAt, scopeStart = loc[0], loc[1]
 	}
-	return strings.TrimSpace(text[:loc[0]]), strings.TrimSpace(text[loc[1]:])
+	if aloc := dvScopeArrowRe.FindStringIndex(text); aloc != nil && (splitAt < 0 || aloc[0] < splitAt) {
+		splitAt = aloc[0]
+		scopeStart = strings.Index(text[aloc[0]:], "←") + aloc[0]
+	}
+	if splitAt < 0 {
+		return text, "", "", ""
+	}
+	label = strings.TrimSpace(text[:splitAt])
+	scope = strings.TrimSpace(text[scopeStart:])
+	if m := dvScopeBarRe.FindStringSubmatch(scope); m != nil {
+		scopeLevel = strings.TrimSpace(m[1])
+		scopeRule = strings.TrimSpace(m[2])
+	} else {
+		scopeRule = scope
+	}
+	return label, scope, scopeLevel, scopeRule
+}
+
+// DevinApprovalOptionTarget returns the canonical selection target string
+// verified right before pressing Enter: bare label when no scope is shown,
+// or "<label>\t<normalized scope>" when a scope is present so a scope change
+// (e.g. Once -> Always) between navigation and Enter is always caught.
+func DevinApprovalOptionTarget(o DevinApprovalOption) string {
+	scope := strings.Join(strings.Fields(o.Scope), " ")
+	if scope == "" {
+		return o.Label
+	}
+	return o.Label + "\t" + scope
 }
 
 // DevinApprovalSelectedLabel returns the currently highlighted option's label
@@ -758,6 +836,43 @@ func DevinApprovalSelectedLabel(screen string) (string, bool) {
 		return "", false
 	}
 	return s.Approval.Options[s.Approval.Selected].Label, true
+}
+
+// DevinApprovalSelectedTarget returns the canonical target (label plus
+// normalized scope when present) of the currently highlighted approval option.
+func DevinApprovalSelectedTarget(screen string) (string, bool) {
+	s := ParseDevinScreen(screen)
+	if s.State != DevinStateApproval || s.Approval == nil {
+		return "", false
+	}
+	if s.Approval.Selected < 0 || s.Approval.Selected >= len(s.Approval.Options) {
+		return "", false
+	}
+	return DevinApprovalOptionTarget(s.Approval.Options[s.Approval.Selected]), true
+}
+
+func isDevinInterruptedLine(t string) bool {
+	if dvCanceledRe.MatchString(t) {
+		return true
+	}
+	low := strings.ToLower(t)
+	if strings.Contains(low, "canceled due to user interrupt") ||
+		strings.Contains(low, "cancelled due to user interrupt") ||
+		strings.Contains(low, "interrupted by user") ||
+		low == "interrupted" {
+		return true
+	}
+	return strings.HasPrefix(low, "✗ ") &&
+		(strings.Contains(low, "canceled") || strings.Contains(low, "cancelled") || strings.Contains(low, "interrupted"))
+}
+
+// DevinScreenCanceled reports whether a Devin terminal screen is currently back
+// at its idle input box with a recent user-interrupt / canceled-approval marker
+// immediately above the input box (never true while working or showing an
+// approval menu). Directly reuses ParseDevinScreen as the single source of truth.
+func DevinScreenCanceled(screen string) bool {
+	s := ParseDevinScreen(cleanMenuScreen(screen))
+	return (s.State == DevinStateIdle || s.State == DevinStateDraft) && s.Interrupted
 }
 
 // DevinApprovalKeys returns the herdr-format key sequence ("up"/"down" followed
@@ -799,6 +914,10 @@ func DevinApprovalDigest(a *DevinApproval) string {
 	for _, o := range a.Options {
 		b.WriteByte('\x00')
 		b.WriteString(o.Label)
+		if o.Scope != "" {
+			b.WriteByte('\x01')
+			b.WriteString(o.Scope)
+		}
 	}
 	sum := sha256.Sum256([]byte(b.String()))
 	return hex.EncodeToString(sum[:])

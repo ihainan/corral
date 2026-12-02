@@ -1389,6 +1389,12 @@ func (c *Claude) user(r *claudeRow) {
 	if r.IsMeta || isPeerOrigin(r.Origin) {
 		if r.IsMeta {
 			c.imageSources(r)
+			// Some Claude Code builds write "[Request interrupted by user...]" as an
+			// isMeta user row; preserve it as RoleNote so the interrupted marker still shows.
+			if s := strings.TrimSpace(extractClaudeText(r.Message.Content)); strings.HasPrefix(s, "[Request interrupted by user") && strings.HasSuffix(s, "]") && len(s) < 80 {
+				c.add(r, RoleNote, []Part{textPart(KindText, s)})
+				return
+			}
 		}
 		// (Not shown. But one Claude Code sent on its own may be what waited:
 		// another session's message, a scheduled task's prompt, which it

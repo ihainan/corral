@@ -525,11 +525,11 @@ var (
 	// common words like "select" or "queue").
 	waitKeyHint = regexp.MustCompile(`(?i)^(?:` +
 		`(?:press\s+)?esc(?:\s+to\s+\S.*|\s+or\s+\S.*)?|` +
-		`(?:press\s+)?enter\s+to\s+(?:confirm|select|submit|continue|send|accept)\b.*|` +
-		`(?:press\s+)?tab\s+to\s+(?:queue|amend|switch|cycle|navigate|complete|edit)\b.*|` +
+		`(?:press\s+)?enter\s+(?:to\s+)?(?:confirm|select|submit|continue|send|accept)\b.*|` +
+		`(?:press\s+)?tab\s+(?:to\s+)?(?:queue|amend|switch|cycle|navigate|complete|edit)\b.*|` +
 		`shift\+tab\s+to\s+\S.*|` +
 		`ctrl\+[a-z](?:\s+to\s+\S.*)?|` +
-		`(?:↑/?↓|↑↓|←/?→|←→)\s+to\s+(?:navigate|select|switch|move)\b.*|` +
+		`(?:↑/?↓|↑↓|←/?→|←→)\s+(?:to\s+)?(?:navigate|select|switch|move)\b.*|` +
 		`\?\s+for\s+shortcuts\b.*|` +
 		`notes:\s+press\s+n\b.*` +
 		`)$`)
@@ -552,7 +552,9 @@ var (
 	// Relogin matches only explicit agent authentication/sign-in prompts, never
 	// bare "login" in file paths (e.g. src/login.ts) or shell commands (cat login.log).
 	reReloginText = regexp.MustCompile(`(?i)(?:^|\s)(?:please\s+(?:sign|log)\s+in(?:\s+again)?|sign\s+in\s+(?:to\s+(?:continue|claude|codex|antigravity)|required|expired)|log\s+in\s+(?:to\s+(?:continue|claude|codex|antigravity)|again|required)|re-?authenticate(?:\s+to\s+continue)?|your\s+session\s+has\s+expired|session\s+expired|authentication\s+(?:expired|required|failed)|invalid\s+api\s+key|oauth\s+token\s+(?:expired|revoked)|select\s+(?:a\s+)?login\s+method|choose\s+(?:a\s+)?login\s+method)\b|请重新登录|需要重新登录|登录已失效|会话已过期`)
-	reConfirmText = regexp.MustCompile(`(?i)\btrust (?:this folder|the contents|the files|this project|this workspace)\b|信任此文件夹|信任这个项目`)
+	reConfirmText   = regexp.MustCompile(`(?i)\btrust (?:this folder|the contents|the files|this project|this workspace)\b|信任此文件夹|信任这个项目`)
+	reUpdateHeader  = regexp.MustCompile(`(?i)^(?:[✨⚡⬆]\s*)?update available(?:\s*[·!:]\s*\S.*|\s*!)?$`)
+	reUpdateOpt     = regexp.MustCompile(`(?i)^(?:update now\b|skip(?:\s+until\s+next\s+version)?$)`)
 	rePlanText    = regexp.MustCompile(`(?i)\b(?:implement this plan|ready to code|approve (?:this |the )?plan|exit plan mode|manually approve edits|use auto mode|tell claude what to change)\b|批准.*计划|执行.*计划`)
 	reApproveText = regexp.MustCompile(`(?i)\b(?:do you want to proceed|would you like to proceed|would you like to run|run this command|allow command|would you like to make|do you want to make this edit|do you want to create|do you want to make these changes|do you want to allow|bash command|shell command|edit file|write file|webfetch|web search|mcp tool|permission)\b`)
 	reApproveOpt  = regexp.MustCompile(`(?i)^(?:yes,? proceed|yes,? run command|yes,? and don['’]t ask again|yes,? and always allow|yes,? allow all edits|yes,? and switch to|no,? and tell (?:claude|codex) what to do differently|no,? cancel)\b`)
@@ -616,6 +618,20 @@ func waitQuestion(text string) waitAsk {
 // agent-specific status bars and never falling back to echoing arbitrary screen
 // lines.
 func waitQuestionFor(agent, text string) waitAsk {
+	return waitQuestionForMode(agent, text, true)
+}
+
+// isStartupPromptScreen reports whether text currently shows a structured
+// startup card (folder trust, CLI update available, or login/re-auth menu).
+// Unlike waitQuestionFor, it NEVER falls back to plain-text trailing question
+// lines (fallbackQuestionOnly), so normal assistant prose containing phrases
+// like "Do you trust this folder?" is never mistaken for a startup dialog.
+func isStartupPromptScreen(agent, text string) bool {
+	w := waitQuestionForMode(agent, text, false)
+	return w.kind == waitKindConfirm || w.kind == waitKindRelogin
+}
+
+func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 	plain := sgr.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(text), "")
 	lines := strings.Split(plain, "\n")
 	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
@@ -661,6 +677,15 @@ func waitQuestionFor(agent, text string) waitAsk {
 	trimmed := func(i int) string { return strings.Trim(lines[i], " \t│|╭╮╰╯─━╌┌┐└┘") }
 
 	if len(menu) < 2 || !inOrder || marked != 1 {
+		// Check for unnumbered cursor-selected trust prompts (e.g. Antigravity's
+		// "> Yes, I trust this folder / No, exit / ↑/↓ Navigate · enter Confirm",
+		// or Claude Code's "❯ No, exit / Yes, I trust this folder").
+		if w, ok := cursorTrustWaitAsk(lines); ok {
+			return w
+		}
+		if !allowFallback {
+			return waitAsk{kind: waitKindUnknown}
+		}
 		// No selectable menu: do NOT echo the last 3 lines. Strip input box /
 		// status bars and only accept a trailing genuine question sentence.
 		return fallbackQuestionOnly(agent, lines)
@@ -706,6 +731,66 @@ func waitQuestionFor(agent, text string) waitAsk {
 	return w
 }
 
+// cursorTrustWaitAsk detects unnumbered cursor-selected workspace/folder trust
+// prompts (e.g. Antigravity's "Do you trust the contents of this project?"
+// with "> Yes, I trust this folder / No, exit / ↑/↓ Navigate · enter Confirm").
+var cursorTrustFooterRe = regexp.MustCompile(`(?i)^\s*(?:enter\s+to\s+confirm\b|↑/?↓\s+navigate\s*·\s*enter\s+confirm\b)`)
+var cursorTrustRowRe = regexp.MustCompile(`^(\s*)([❯>]\s+)?(\S.*?)\s*$`)
+
+func cursorTrustWaitAsk(lines []string) (waitAsk, bool) {
+	end := len(lines)
+	for end > 0 && strings.TrimSpace(lines[end-1]) == "" {
+		end--
+	}
+	if end < 3 || !cursorTrustFooterRe.MatchString(lines[end-1]) {
+		return waitAsk{}, false
+	}
+	e := end - 1
+	for e > 0 && strings.TrimSpace(lines[e-1]) == "" {
+		e--
+	}
+	var rows []string
+	marked := 0
+	col := -1
+	top := e
+	for i := e - 1; i >= 0 && len(rows) <= 4; i-- {
+		m := cursorTrustRowRe.FindStringSubmatch(lines[i])
+		if m == nil {
+			break
+		}
+		at := len(m[1]) + len(m[2])
+		if col < 0 {
+			col = at
+		}
+		if at != col || (m[2] == "" && len(m[1]) < 2) {
+			break
+		}
+		rows = append([]string{m[3]}, rows...)
+		if m[2] != "" {
+			marked++
+		}
+		top = i
+	}
+	if len(rows) < 2 || len(rows) > 4 || marked != 1 {
+		return waitAsk{}, false
+	}
+	for i := top - 1; i >= 0 && top-i <= 10; i-- {
+		t := strings.TrimSpace(lines[i])
+		if t == "" {
+			continue
+		}
+		if reConfirmText.MatchString(t) {
+			zh := translateQuestionZh(t)
+			return waitAsk{
+				kind:       waitKindConfirm,
+				question:   clipWords(t, waitQuestionMax),
+				questionZh: clipWords(zh, waitQuestionMax),
+			}, true
+		}
+	}
+	return waitAsk{}, false
+}
+
 // fallbackQuestionOnly handles screens with no numbered menu: strips agy's
 // input box (via agyBoxBounds) and agent status bars, then checks ONLY the last
 // remaining non-empty line for a clear question ending with '?' or '？'.
@@ -745,6 +830,29 @@ func fallbackQuestionOnly(agent string, lines []string) waitAsk {
 	return waitAsk{kind: waitKindUnknown}
 }
 
+// isStartupUpdatePrompt matches a CLI startup update dialog ONLY when the
+// prompt's title/header line itself is "Update available…" (never inside an
+// approval command body like `$ printf 'Update available'`) and its options look
+// like update choices.
+func isStartupUpdatePrompt(qLines []string, menu []waitChoice) bool {
+	head := ""
+	for _, l := range qLines {
+		if t := strings.TrimSpace(l); t != "" {
+			head = t
+			break
+		}
+	}
+	if head == "" || !reUpdateHeader.MatchString(head) {
+		return false
+	}
+	for _, c := range menu {
+		if reUpdateOpt.MatchString(strings.TrimSpace(c.label)) {
+			return true
+		}
+	}
+	return false
+}
+
 func classifyWait(qLines []string, menu []waitChoice) waitKind {
 	joined := strings.Join(qLines, " ")
 	var optLabels []string
@@ -753,19 +861,30 @@ func classifyWait(qLines []string, menu []waitChoice) waitKind {
 	}
 	allText := joined + " " + strings.Join(optLabels, " ")
 
+	if isStartupUpdatePrompt(qLines, menu) {
+		return waitKindConfirm
+	}
+	// Check explicit approval options/headers before trust confirmation text so
+	// a command body containing "trust this folder" or "Update available" is
+	// never misclassified as a startup dialog.
+	hasApproveOpt := false
+	for _, c := range menu {
+		if reApproveOpt.MatchString(strings.TrimSpace(c.label)) {
+			hasApproveOpt = true
+			break
+		}
+	}
+	if reApproveText.MatchString(joined) && hasApproveOpt {
+		return waitKindApprove
+	}
 	if reConfirmText.MatchString(allText) {
 		return waitKindConfirm
 	}
 	if rePlanText.MatchString(allText) {
 		return waitKindPlan
 	}
-	if reApproveText.MatchString(joined) {
+	if reApproveText.MatchString(joined) || hasApproveOpt {
 		return waitKindApprove
-	}
-	for _, c := range menu {
-		if reApproveOpt.MatchString(strings.TrimSpace(c.label)) {
-			return waitKindApprove
-		}
 	}
 	// Relogin matches only explicit agent auth/sign-in prompts in qLines, never
 	// file paths, shell commands, or approval options.

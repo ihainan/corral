@@ -575,6 +575,77 @@ export function OwnBox({ label, busy, onGo, onTyped, hint, keep }: { label: stri
   )
 }
 
+// Single-input permission-amend control for Claude Code approvals ("Tab to amend"):
+// one note field paired with explicit Deny/Allow buttons so the user never has
+// to choose among three stacked redundant text boxes.
+export function AmendBox({
+  busy,
+  onNo,
+  onYes,
+  onTyped,
+  keep,
+}: {
+  busy: boolean
+  onNo?: (text: string) => void
+  onYes?: (text: string) => void
+  onTyped?: () => void
+  keep?: string
+}) {
+  const [text, setTextNow] = useState(() => (keep && cardDrafts.get(keep)) || '')
+  const setText = (v: string) => (setTextNow(v), keepDraft(cardDrafts, keep, v))
+  const was = useRef(keep)
+  useEffect(() => {
+    if (was.current === keep) return
+    was.current = keep
+    setTextNow((keep && cardDrafts.get(keep)) || '')
+  }, [keep])
+  const clean = normalizeInlineText(text)
+  const ok = ownOK(clean)
+  const long = [...clean].length > 1000
+  const primary = onNo ?? onYes
+  return (
+    <form
+      className="convo-ask-text convo-ask-own convo-ask-amend"
+      onSubmit={(e) => {
+        e.preventDefault()
+        if (ok && !busy && primary) primary(clean)
+      }}
+    >
+      <input
+        className="input"
+        value={text}
+        placeholder={t('own.amendPlaceholder')}
+        aria-label={t('own.amendPlaceholder')}
+        autoCapitalize="none"
+        autoCorrect="off"
+        onChange={(e) => {
+          const v = normalizeInlineText(e.target.value)
+          setText(v)
+          if (v.trim()) onTyped?.()
+        }}
+      />
+      <div className="convo-ask-amend-acts">
+        {onNo && (
+          <button type="submit" className="btn" disabled={busy || !ok}>
+            {t('own.amendNo')}
+          </button>
+        )}
+        {onYes && (
+          <button
+            type={onNo ? 'button' : 'submit'}
+            className="btn"
+            disabled={busy || !ok}
+            onClick={onNo ? () => ok && !busy && onYes(clean) : undefined}
+          >
+            {t('own.amendYes')}
+          </button>
+        )}
+      </div>
+      {long && <p className="convo-ask-hint is-warn">{t('own.tooLong')}</p>}
+    </form>
+  )
+}
+
 type R = Extract<AskScreen, { kind: 'review' }>
 
 // The screen still shows the exact same review page (answers, completeness, and options).
