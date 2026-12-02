@@ -1135,6 +1135,65 @@ export function shouldFocusGroupOnEvent(
   return groupEl.contains(target)
 }
 
+// Resolve the sidebar row representing THIS pane's own agent for header title,
+// tooltip, and lineage display. When `selfKey` is provided, NEVER fall back to
+// `rows.find(r => r.current)`, because `r.current` reflects the globally focused
+// group in the shared sidebar and may belong to the other split pane when this
+// pane's session summary is temporarily missing.
+export function resolvePaneSelfRow<R extends { key: string; current?: boolean }>(opts: {
+  selfRow?: R
+  selfKey?: string
+  rows?: readonly R[]
+}): R | undefined {
+  if (opts.selfRow) return opts.selfRow
+  if (opts.selfKey) return opts.rows?.find((r) => r.key === opts.selfKey)
+  return opts.rows?.find((r) => r.current)
+}
+
+// Resolve a pane's own header identity (title, subtitle/where, program icon).
+// Priority: this pane's sidebar row (via resolvePaneSelfRow, NEVER global
+// `r.current` when `selfKey` is provided) -> this tab's persisted title/program
+// (used when the session summary is temporarily missing) -> this pane's agent.
+export function resolvePaneHeader<
+  R extends { key: string; title: string; where?: string; program?: string; current?: boolean },
+>(opts: {
+  selfRow?: R
+  selfKey?: string
+  rows?: readonly R[]
+  tabTitle?: string
+  tabProgram?: string
+  agent?: { title?: string; where?: string; program?: string } | null
+}): { row?: R; title: string; where: string; program?: string } {
+  const row = resolvePaneSelfRow({ selfRow: opts.selfRow, selfKey: opts.selfKey, rows: opts.rows })
+  if (row) {
+    return {
+      row,
+      title: row.title,
+      where: row.where ?? '',
+      program: opts.agent?.program ?? row.program ?? opts.tabProgram,
+    }
+  }
+  const tabTitle = opts.tabTitle?.trim() || ''
+  const tabProgram = opts.tabProgram?.trim() || undefined
+  if (tabTitle || tabProgram) {
+    const title = tabTitle || opts.agent?.title || ''
+    const rawWhere = opts.agent?.where ?? ''
+    return {
+      title,
+      where: rawWhere && rawWhere !== title ? rawWhere : '',
+      program: tabProgram ?? opts.agent?.program,
+    }
+  }
+  if (opts.agent) {
+    return {
+      title: opts.agent.title ?? '',
+      where: opts.agent.where ?? '',
+      program: opts.agent.program,
+    }
+  }
+  return { title: '', where: '' }
+}
+
 // During v1 -> v2 migration, if the browser URL still points to a session/pane
 // (e.g. primary pane A while legacy v1 had focus='secondary' on B), activate
 // that tab inside its own group WITHOUT overriding the migrated focusedGroupId.
@@ -1253,7 +1312,20 @@ export function deserializeWorkspace<T extends AgentTabLike>(
     const rawGroups = (obj.groups as AgentTabGroup<T>[]).map((g) => {
       if (!g || typeof g !== 'object' || typeof g.id !== 'string') return g
       const winFront = legacy.windowGroupFronts?.[g.id]
-      if (typeof winFront === 'string' && winFront) {
+      if (
+        typeof winFront === 'string' &&
+        winFront &&
+        Array.isArray(g.tabs) &&
+        g.tabs.some(
+          (t) =>
+            !!t &&
+            typeof t === 'object' &&
+            (t as AgentTabLike).id === winFront &&
+            typeof (t as AgentTabLike).key === 'string' &&
+            (t as AgentTabLike).key.length > 0 &&
+            typeof (t as AgentTabLike).s === 'string',
+        )
+      ) {
         return { ...g, front: winFront }
       }
       return g

@@ -499,7 +499,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   useEffect(() => {
     const on = (e: StorageEvent) => {
       if (!isTabsKey(e.key)) return
-      const res = readWorkspace(user)
+      const res = readWorkspace(user, { ignoreWindowView: true })
       if (res) fromOther.current(res.state)
     }
     window.addEventListener('storage', on)
@@ -1791,6 +1791,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         isSecondary={!ownsSidebar}
         isInSplit={isSplitVisible}
         sidebarCurrentKey={focusedEntry?.key ?? null}
+        tabTitle={gFrontTab?.title}
+        tabProgram={gFrontTab?.program}
         splitKey={siblingEntry?.key ?? null}
         splitDir={workspace.direction}
         onSplitDirToggle={isSplitVisible ? toggleSplitDir : undefined}
@@ -2409,7 +2411,7 @@ const tmuxBgOf = (e: Entry) => (e.row || e.pane ? {} : readTmuxBg(tmuxCmds, e.ke
 
 // The conversation of one agent, and what is sent to it. Keyed by the
 // agent: nothing of another's (its draft, what was sent, a stop) carries over.
-function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey, onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, sidebarCurrentKey, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, toast, composerEnter, sent, setSent, sending, setSending, draft: shownDraft, setDraftShown, used, lead, onClosed, onStarted, starting, query, onQuery }: {
+function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey, onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, sidebarCurrentKey, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, toast, composerEnter, sent, setSent, sending, setSending, draft: shownDraft, setDraftShown, used, lead, onClosed, onStarted, starting, query, onQuery }: {
   onHead?: (h: AgentsHead | null) => void
   onLiveMark?: (m: { key: string; status: string; mark: AgentStatusMark } | null) => void
   cur: Entry
@@ -2439,6 +2441,8 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
   isSecondary?: boolean
   isInSplit?: boolean
   sidebarCurrentKey?: string | null
+  tabTitle?: string
+  tabProgram?: string
   splitKey?: string | null
   splitDir?: 'row' | 'col'
   onSplitDirToggle?: () => void
@@ -2927,7 +2931,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     },
     [all, entries, onPick],
   )
-  const shown = rows.find((r) => r.current)
+  const shown = rows.find((r) => r.key === cur.key)
   const known = !!shown && shown.status !== 'unknown'
   useEffect(() => {
     if (!active) return setPlacedAs(undefined)
@@ -5420,6 +5424,9 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
       stop={said?.what === 'stop' && said.bind === bindKey ? said.text : undefined}
       side={isSecondary ? undefined : { rows }}
       selfRow={curLineageRow}
+      selfKey={cur.key}
+      tabTitle={tabTitle}
+      tabProgram={tabProgram}
       peerTitles={peerTitles}
       onOpenPeer={openPeer}
       active={active}

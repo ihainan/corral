@@ -35,6 +35,8 @@ const {
   pinTabInWorkspace,
   reconcileMigratedUrlPick,
   reconcileMigratedUrlTarget,
+  resolvePaneHeader,
+  resolvePaneSelfRow,
   resolveSplitEdgeZone,
   serializeWorkspace,
   setSplitDirectionInWorkspace,
@@ -852,13 +854,24 @@ const makeSeq = (prefix) => {
 // ============================================================================
 {
   const convoSrc = readSrc('../src/terminal/Conversation.tsx')
-  assert.ok(convoSrc.includes('const rowShown = selfRow ?? side?.rows.find((r) => r.current)'), 'ConversationView must use selfRow for pane title')
-  assert.ok(convoSrc.includes('const currentRow = selfRow ?? rows.find((r) => r.current)'), 'ConversationView must use selfRow for currentRow')
-  assert.ok(convoSrc.includes('const curRowForLineage = selfRow ?? rows.find((r) => r.current)'), 'ConversationView must use selfRow for lineage')
+  assert.ok(
+    convoSrc.includes('const paneHeader = resolvePaneHeader({ selfRow, selfKey, rows: side?.rows, tabTitle, tabProgram, agent })'),
+    'ConversationView must resolve pane header via resolvePaneHeader',
+  )
+  assert.ok(convoSrc.includes('const rowShown = paneHeader.row'), 'ConversationView must use paneHeader.row for rowShown')
+  assert.ok(convoSrc.includes('const currentRow = rowShown'), 'ConversationView must use rowShown for currentRow')
+  assert.ok(convoSrc.includes('const curRowForLineage = rowShown'), 'ConversationView must use rowShown for lineage')
 
   const agentsChatSrc = readSrc('../src/pages/AgentsChat.tsx')
   assert.ok(agentsChatSrc.includes('const curLineageRow = rows.find((r) => r.key === cur.key)'), 'AgentChat must resolve own row by cur.key')
   assert.ok(agentsChatSrc.includes('selfRow={curLineageRow}'), 'AgentChat must pass its own row as selfRow to ConversationView')
+  assert.ok(agentsChatSrc.includes('selfKey={cur.key}'), 'AgentChat must pass cur.key as selfKey to ConversationView')
+  assert.ok(agentsChatSrc.includes('tabTitle={tabTitle}'), 'AgentChat must pass tabTitle to ConversationView')
+  assert.ok(agentsChatSrc.includes('tabProgram={tabProgram}'), 'AgentChat must pass tabProgram to ConversationView')
+  assert.ok(
+    agentsChatSrc.includes('readWorkspace(user, { ignoreWindowView: true })'),
+    'AgentsChat storage event listener must read remote workspace without overwriting remote front with stale sessionStorage',
+  )
 
   // Simulate left pane = proj, right pane = proj4 (focused):
   const entries = [
@@ -928,6 +941,164 @@ const makeSeq = (prefix) => {
   assert.equal(rUnopened.state.focusedGroupId, 'g2')
   assert.equal(getFocusedTab(rUnopened.state)?.key, '1||pZ')
   assert.equal(rUnopened.state.groups[1].tabs.some((t) => t.key === '1||pZ'), true)
+}
+
+// ============================================================================
+// 16. Round 3 #1: Cross-window close of active tab adopts remote adjacent tab
+// ============================================================================
+{
+  const user = 9
+  const initial = {
+    groups: [
+      {
+        id: 'g1',
+        tabs: [
+          { id: 'tA', key: '1||A', s: 's1', pane: 'A', title: 'A' },
+          { id: 'tB', key: '1||B', s: 's1', pane: 'B', title: 'B' },
+          { id: 'tC', key: '1||C', s: 's1', pane: 'C', title: 'C' },
+        ],
+        front: 'tB',
+      },
+    ],
+    focusedGroupId: 'g1',
+    direction: 'row',
+    ratioRow: 50,
+    ratioCol: 50,
+  }
+
+  let sharedStorageRaw = JSON.stringify(serializeWorkspace(user, initial))
+  let writeCount = 0
+
+  const makeWindow = () => {
+    const res = deserializeWorkspace(sharedStorageRaw, user, {
+      windowFocusedGroupId: 'g1',
+      windowGroupFronts: { g1: 'tB' },
+    })
+    return {
+      state: res.state,
+      sessionView: { focusedGroupId: 'g1', fronts: { g1: 'tB' } },
+      lastSharedSig: sharedWorkspaceSignature(user, res.state),
+      fromRemote: false,
+    }
+  }
+
+  const win1 = makeWindow()
+  const win2 = makeWindow()
+
+  assert.equal(getFocusedTab(win1.state)?.key, '1||B')
+  assert.equal(getFocusedTab(win2.state)?.key, '1||B')
+
+  // Window 1 closes B -> selects adjacent tab C and persists to shared localStorage.
+  const closed = closeTabsInWorkspace(win1.state, new Set(['tB']))
+  win1.state = closed.state
+  assert.equal(getFocusedTab(win1.state)?.key, '1||C', 'win1 moves to adjacent tab C after closing B')
+  const d1 = shouldPersistWorkspace(win1.lastSharedSig, user, win1.state, false)
+  win1.lastSharedSig = d1.nextSharedSig
+  assert.equal(d1.write, true)
+  sharedStorageRaw = JSON.stringify(serializeWorkspace(user, win1.state))
+  writeCount++
+
+  // 16a. Even if deserializeWorkspace receives win2's stale sessionStorage
+  // (fronts: { g1: 'tB' }), it must discard stale 'tB' and keep remote front 'tC'
+  // (NOT normalize to first tab 'tA')!
+  const reloadedWithStaleSession = deserializeWorkspace(sharedStorageRaw, user, {
+    windowFocusedGroupId: win2.sessionView.focusedGroupId,
+    windowGroupFronts: win2.sessionView.fronts,
+  })
+  assert.ok(reloadedWithStaleSession)
+  assert.equal(
+    reloadedWithStaleSession.state.groups[0].front,
+    'tC',
+    'stale sessionStorage front pointing to closed tab B must fall back to remote front C, not first tab A',
+  )
+
+  // 16b. Live storage event path in win2 (ignoreWindowView + mergeRemoteWorkspace):
+  const incoming = deserializeWorkspace(sharedStorageRaw, user)
+  assert.ok(incoming)
+  win2.state = mergeRemoteWorkspace(win2.state, incoming.state)
+  win2.fromRemote = true
+  win2.lastSharedSig = sharedWorkspaceSignature(user, incoming.state)
+  const d2 = shouldPersistWorkspace(win2.lastSharedSig, user, win2.state, win2.fromRemote)
+  win2.fromRemote = false
+  win2.lastSharedSig = d2.nextSharedSig
+  assert.equal(d2.write, false, 'win2 must not echo back to localStorage')
+  assert.equal(writeCount, 1)
+  assert.equal(getFocusedTab(win1.state)?.key, '1||C', 'win1 shows C')
+  assert.equal(getFocusedTab(win2.state)?.key, '1||C', 'win2 also shows C (not A)')
+
+  // 16c. If win3 was viewing A (still open) when win1 closed B, win3 stays on A.
+  const win3 = {
+    state: {
+      ...initial,
+      groups: [{ ...initial.groups[0], front: 'tA' }],
+    },
+  }
+  const mergedWin3 = mergeRemoteWorkspace(win3.state, incoming.state)
+  assert.equal(getFocusedTab(mergedWin3)?.key, '1||A', 'window viewing unaffected tab A stays on A')
+}
+
+// ============================================================================
+// 17. Round 3 #2: Missing selfRow falls back to tab title/program, never global focus
+// ============================================================================
+{
+  // Left group A's summary is temporarily missing (not in sidebar `rows`),
+  // while right group B is globally focused (`current: true` in `rows`).
+  const sidebarRows = [
+    { key: '1||B', title: 'B', where: 'ws-b', program: 'codex', current: true },
+  ]
+
+  // 17a. resolvePaneSelfRow must NEVER borrow B when selfKey is A.
+  assert.equal(
+    resolvePaneSelfRow({ selfRow: undefined, selfKey: '1||A', rows: sidebarRows }),
+    undefined,
+    'resolvePaneSelfRow with explicit selfKey must never fall back to global focused row B',
+  )
+
+  // 17b. resolvePaneHeader uses left group tab's persisted title/program ('A' / 'claude'),
+  // even when agent is null or sidebar only contains focused row B.
+  const leftHeader = resolvePaneHeader({
+    selfRow: undefined,
+    selfKey: '1||A',
+    rows: sidebarRows,
+    tabTitle: 'A',
+    tabProgram: 'claude',
+    agent: null,
+  })
+  assert.equal(leftHeader.row, undefined)
+  assert.equal(leftHeader.title, 'A', 'left pane header must keep its own tab title A, never B')
+  assert.equal(leftHeader.program, 'claude', 'left pane header must keep its own tab program')
+
+  // 17c. Even if tabTitle was never saved yet, left pane still uses its own agent
+  // and NEVER borrows global focus row B.
+  const leftHeaderAgentFallback = resolvePaneHeader({
+    selfRow: undefined,
+    selfKey: '1||A',
+    rows: sidebarRows,
+    tabTitle: undefined,
+    tabProgram: undefined,
+    agent: { title: 'A-live', where: 'ws-a', program: 'claude' },
+  })
+  assert.equal(leftHeaderAgentFallback.title, 'A-live', 'falls back to own agent title, never B')
+  assert.equal(leftHeaderAgentFallback.where, 'ws-a')
+  assert.equal(leftHeaderAgentFallback.program, 'claude')
+
+  // 17d. When A's summary recovers and appears in rows (still unfocused, B focused),
+  // resolvePaneHeader picks A's own row.
+  const recoveredRows = [
+    { key: '1||A', title: 'A-live-row', where: 'ws-a', program: 'claude', current: false },
+    { key: '1||B', title: 'B', where: 'ws-b', program: 'codex', current: true },
+  ]
+  const leftRecovered = resolvePaneHeader({
+    selfRow: recoveredRows[0],
+    selfKey: '1||A',
+    rows: recoveredRows,
+    tabTitle: 'A',
+    tabProgram: 'claude',
+    agent: { title: 'A-live', where: 'ws-a', program: 'claude' },
+  })
+  assert.equal(leftRecovered.row?.key, '1||A')
+  assert.equal(leftRecovered.title, 'A-live-row')
+  assert.equal(leftRecovered.program, 'claude')
 }
 
 console.log('agentSplitWorkspace: all tests passed')

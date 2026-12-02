@@ -10,6 +10,7 @@ import { openSettingsModal } from '../pages/Settings'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { allChildrenByParent, asHeld, buildAgentGroups, childProgressOf, dayStart, FOLDED, foldAt, hasBgCli, IDLE_CHILDREN_KEEP, idleFoldKey, idleFoldLabelKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, showMobileChildProgress, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
+import { resolvePaneHeader } from './agentTabPolicy'
 import { agentStatusMark, buildWorkItems, conversationRunningItems, filterHostCmds, isHostTitleCut, resolveBgCmdPanel, stampAgeMs, type BgCmdExitInfo, type RedirectFile } from './sideState'
 import { copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
 import { setSuppressedAlertTargets } from '../components/inPageAlertSuppress'
@@ -309,6 +310,9 @@ export function ConversationView({
   stop,
   side,
   selfRow,
+  selfKey,
+  tabTitle,
+  tabProgram,
   peerTitles,
   onOpenPeer,
   active = true,
@@ -363,6 +367,9 @@ export function ConversationView({
   stop?: string // what became of the last stop pressed, to say
   side?: { rows: ConvoListRow[] } // the agents to go to: beside the thread where there is room, else from the bar
   selfRow?: ConvoListRow // this pane's own list row (keeps pane header/title independent of sidebar's focused-group highlight)
+  selfKey?: string // this pane's agent key (prevents falling back to sidebar's focused `r.current` when selfRow is temporarily absent)
+  tabTitle?: string // persisted title of this group's active tab (fallback when selfRow/summary is temporarily missing)
+  tabProgram?: string // persisted program of this group's active tab (fallback icon when selfRow/summary is temporarily missing)
   peerTitles?: ReadonlyMap<string, string> // sidebar-computed titles keyed by peerTargetKey(sessionId, pane)
   onOpenPeer?: (sessionId: string, pane: string | undefined, how?: PeerPickHow) => void // open a backend-verified live Corral peer session/pane
   active?: boolean // (its tab is the one shown: polling & live updates run)
@@ -1949,9 +1956,11 @@ export function ConversationView({
   else if (compacting && working) status = t('convo.status.compacting')
   // (Its name as the list names its row — the workspace's or pane's name first, the
   // session's title under it — so the bar and the list say one thing: 11-13, the
-  // bar had them the other way round. Where the list has no row of it, as before.)
-  const rowShown = selfRow ?? side?.rows.find((r) => r.current)
-  const name = rowShown ? [rowShown.title, rowShown.where].filter(Boolean) : agent ? [agent.title, agent.where].filter(Boolean) : []
+  // bar had them the other way round. Where the list has no row of it, fall back
+  // to this pane's own saved tab title/program or agent — never another group's focus.)
+  const paneHeader = resolvePaneHeader({ selfRow, selfKey, rows: side?.rows, tabTitle, tabProgram, agent })
+  const rowShown = paneHeader.row
+  const name = [paneHeader.title, paneHeader.where].filter(Boolean)
   // What is read in, as a Markdown file to keep (see convoExport).
   const toast = useToast()
   const exporting = useRef<() => void>(() => {})
@@ -2022,7 +2031,7 @@ export function ConversationView({
     [convo.peers, peerTitles, convo.okAt, convo.failing, onOpenPeer],
   )
   const rows = side?.rows ?? []
-  const currentRow = selfRow ?? rows.find((r) => r.current)
+  const currentRow = rowShown
   const barTip = [currentRow?.title ?? name[0], currentRow?.where ?? name[1], currentRow?.sessionGroup, currentRow?.projectKey]
     .filter(Boolean)
     .filter((v, i, arr) => arr.indexOf(v) === i)
@@ -2030,7 +2039,7 @@ export function ConversationView({
   const others = rows.filter((r) => r.status === 'blocked' && !r.current)
   const label = (
     <>
-      {agent && <AgentIcon program={agent.program} size={18} bare />}
+      {(agent || paneHeader.program) && <AgentIcon program={paneHeader.program} size={18} bare />}
       <span className="convo-bar-name">{name[0] || t('convo.title')}</span>
       {name[1] && <span className="convo-bar-where">{name[1]}</span>}
       {side && !sideShown && <ChevronDown size={14} className="convo-bar-chev" aria-hidden="true" />}
@@ -2112,7 +2121,7 @@ export function ConversationView({
   const sessionCardQuota = quotaOf || quotaWhere ? <QuotaSection quota={quotaOf} where={quotaWhere} passive active={active && !!card} /> : undefined
   const dockCardQuota = quotaOf || quotaWhere ? <QuotaSection quota={quotaOf} where={quotaWhere} passive active={dockInfoVisible} /> : undefined
   const hideDesktopLineage = !!(sideShown && !isTouchOnly)
-  const curRowForLineage = selfRow ?? rows.find((r) => r.current)
+  const curRowForLineage = rowShown
   const lineageParent = lineageBar
     ? lineageBar.parent
     : curRowForLineage?.parentKey

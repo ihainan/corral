@@ -76,10 +76,13 @@ export function writeWindowView(state: AgentWorkspaceState<AgentTab>) {
 // Read the persisted editor-group workspace for `user`, automatically migrating
 // legacy v1 flat tabs (including per-tab `split`/`focus`, direction, and ratios).
 // Returns null when nothing was ever persisted for this account.
-export function readWorkspace(user: number): { state: AgentWorkspaceState<AgentTab>; migrated: boolean } | null {
+export function readWorkspace(
+  user: number,
+  opts?: { ignoreWindowView?: boolean },
+): { state: AgentWorkspaceState<AgentTab>; migrated: boolean } | null {
   const raw = local.get(TABS_KEY)
   if (!raw) return null
-  const view = readWindowView()
+  const view = opts?.ignoreWindowView ? null : readWindowView()
   return deserializeWorkspace<AgentTab>(
     raw,
     user,
