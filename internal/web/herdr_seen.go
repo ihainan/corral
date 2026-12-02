@@ -205,21 +205,16 @@ func (r *seenRounds) forget(pane string) {
 	delete(r.interrupted, pane)
 }
 
-// suppressCurrentDone suppresses pane's current "done" round (keeping it idle
-// without arming future suppression for the next turn).
-func (r *seenRounds) suppressCurrentDone(pane string) {
-	r.suppressDoneRound(pane, 0)
-}
-
-// suppressDoneRound suppresses pane's "done" round ONLY when pane is still at
-// the originating round (when round > 0) and in StatusDone.
+// suppressDoneRound suppresses pane's "done" round ONLY when round > 0 and pane
+// is still at that exact round in StatusDone. Must only be called through
+// Server.maySuppressDone.
 func (r *seenRounds) suppressDoneRound(pane string, round int64) bool {
-	if r == nil || pane == "" {
+	if r == nil || pane == "" || round <= 0 {
 		return false
 	}
 	r.mu.Lock()
 	x, ok := r.at[pane]
-	if !ok || x.status != herdr.StatusDone || x.n == 0 || (round > 0 && x.n != round) {
+	if !ok || x.status != herdr.StatusDone || x.n != round {
 		r.mu.Unlock()
 		return false
 	}
@@ -236,32 +231,26 @@ func (r *seenRounds) suppressDoneRound(pane string, round int64) bool {
 	return true
 }
 
-// markCurrentInterrupted suppresses pane's current "done" round (never "done")
-// and marks the pane as interrupted so the UI shows "已中断" instead of "已完成".
-func (r *seenRounds) markCurrentInterrupted(pane string) {
-	r.markInterruptedRound(pane, 0)
-}
-
 // markInterruptedRound suppresses pane's "done" round and marks the pane as
-// interrupted ONLY when pane is still at the originating round (when round > 0)
-// and has not started a new working/blocked turn. Stale probe results whose
-// round no longer matches are discarded so they cannot pollute a later turn.
+// interrupted ONLY when round > 0, pane is still at that exact originating
+// round, and pane has not moved to working/blocked. Must only be called
+// through Server.mayMarkRoundInterrupted.
 func (r *seenRounds) markInterruptedRound(pane string, round int64) bool {
-	if r == nil || pane == "" {
+	if r == nil || pane == "" || round <= 0 {
 		return false
 	}
 	r.mu.Lock()
 	x, ok := r.at[pane]
-	if round > 0 && (!ok || x.n != round) {
+	if !ok || x.n != round {
 		r.mu.Unlock()
 		return false
 	}
-	if ok && (x.status == herdr.StatusWorking || x.status == herdr.StatusBlocked) {
+	if x.status == herdr.StatusWorking || x.status == herdr.StatusBlocked {
 		r.mu.Unlock()
 		return false
 	}
 	poked := false
-	if ok && x.status == herdr.StatusDone && x.n != 0 && r.suppressed[pane] != x.n {
+	if x.status == herdr.StatusDone && r.suppressed[pane] != x.n {
 		setMs(&r.suppressed, pane, x.n)
 		poked = true
 	}

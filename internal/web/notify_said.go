@@ -63,6 +63,8 @@ type turnOutcome struct {
 	checkedNoUser bool
 	round         int64
 	userID        string
+	interruptEv   doneDecisionEvidence
+	noUserEv      doneDecisionEvidence
 }
 
 // turnOutcomeFor returns what tr's agent said last or the explicit error kind
@@ -74,12 +76,40 @@ func (s *Server) turnOutcomeFor(sess *term.Session, tr herdr.Transition, round i
 			if out.round == 0 {
 				out.round = round
 			}
+			if out.interrupted && out.interruptEv == (doneDecisionEvidence{}) {
+				out.interruptEv = doneDecisionEvidence{
+					LiveRead: true,
+					Complete: true,
+					Positive: true,
+					Round:    out.round,
+					Source:   "turn_outcome_hook",
+				}
+			}
+			if out.checkedNoUser && out.noUserEv == (doneDecisionEvidence{}) {
+				out.noUserEv = doneDecisionEvidence{
+					LiveRead: true,
+					Complete: true,
+					Positive: true,
+					Round:    out.round,
+					Source:   "turn_outcome_hook",
+				}
+			}
 			return out
 		}
 	}
 	if p := s.herdrSocks.bgOf(sess.ID); p != nil {
 		if p.interrupted(tr.Pane.ID, round) {
-			return turnOutcome{interrupted: true, round: round}
+			return turnOutcome{
+				interrupted: true,
+				round:       round,
+				interruptEv: doneDecisionEvidence{
+					LiveRead: true,
+					Complete: true,
+					Positive: true,
+					Round:    round,
+					Source:   "claude_bg_prober",
+				},
+			}
 		}
 		if fk := p.failed(tr.Pane.ID, round); fk != "" {
 			return turnOutcome{failKind: fk, round: round}
@@ -95,7 +125,7 @@ func (s *Server) turnOutcomeFor(sess *term.Session, tr herdr.Transition, round i
 	if isAgyAgent(tr.Pane.Agent) {
 		out = s.agyTurnOutcomeForPane(sess, tr.Pane)
 	} else if isCodexAgent(tr.Pane.Agent) {
-		out = s.codexTurnOutcomeForPane(sess, tr.Pane)
+		out = s.codexTurnOutcomeForPane(sess, tr.Pane, round)
 	} else if isDevinAgent(tr.Pane.Agent) {
 		out = s.devinTurnOutcomeForPane(sess, tr.Pane, round)
 	}
@@ -151,24 +181,68 @@ func (s *Server) devinTurnInfoForPane(ctx context.Context, sess *term.Session, p
 func (s *Server) devinTurnOutcomeForPane(sess *term.Session, pane herdr.Pane, round int64) turnOutcome {
 	if info, ok := s.devinTurnInfoForPane(context.Background(), sess, pane); ok {
 		if !info.HasUser {
-			// Only suppress as "no user turn yet" when the backward walk
+			// Only produce positive no-user evidence when the LIVE SQLite walk
 			// cleanly reached root; any broken parent/summarized_from link or
-			// unreadable row is uncertain and must NOT suppress notifications.
+			// unreadable row is incomplete and MUST NOT suppress notifications.
 			if info.Complete {
-				return turnOutcome{checkedNoUser: true, round: round}
+				return turnOutcome{
+					checkedNoUser: true,
+					round:         round,
+					noUserEv: doneDecisionEvidence{
+						LiveRead: true,
+						Complete: true,
+						Positive: true,
+						Round:    round,
+						Source:   "devin_live_empty",
+					},
+				}
 			}
 			return turnOutcome{said: oneLineSaid(info.Said), round: round}
 		}
-		if info.Interrupted || (info.UserID != "" && s.devinConvoLastCanceled(sess.ID, pane.ID, info.UserID)) {
-			return turnOutcome{interrupted: true, hasUserTurn: true, round: round, userID: info.UserID}
+		if info.Interrupted {
+			return turnOutcome{
+				interrupted: true,
+				hasUserTurn: true,
+				round:       round,
+				userID:      info.UserID,
+				interruptEv: doneDecisionEvidence{
+					LiveRead: true,
+					Complete: true,
+					Positive: true,
+					Round:    round,
+					Source:   "devin_live_db",
+				},
+			}
 		}
 		if _, raw, sok := s.probeDevinScreen(context.Background(), sess, pane.ID); sok && convo.DevinScreenCanceled(raw) {
-			return turnOutcome{interrupted: true, hasUserTurn: true, round: round, userID: info.UserID}
+			return turnOutcome{
+				interrupted: true,
+				hasUserTurn: true,
+				round:       round,
+				userID:      info.UserID,
+				interruptEv: doneDecisionEvidence{
+					LiveRead: true,
+					Complete: true,
+					Positive: true,
+					Round:    round,
+					Source:   "devin_live_screen",
+				},
+			}
 		}
 		return turnOutcome{said: oneLineSaid(info.Said), hasUserTurn: true, round: round, userID: info.UserID}
 	}
 	if _, raw, ok := s.probeDevinScreen(context.Background(), sess, pane.ID); ok && convo.DevinScreenCanceled(raw) {
-		return turnOutcome{interrupted: true, round: round}
+		return turnOutcome{
+			interrupted: true,
+			round:       round,
+			interruptEv: doneDecisionEvidence{
+				LiveRead: true,
+				Complete: true,
+				Positive: true,
+				Round:    round,
+				Source:   "devin_live_screen",
+			},
+		}
 	}
 	return turnOutcome{round: round}
 }
@@ -181,63 +255,119 @@ func (s *Server) lastAnswer(sess *term.Session, tr herdr.Transition, round int64
 	return s.turnOutcomeFor(sess, tr, round).said
 }
 
-func (s *Server) codexTurnOutcomeForPane(sess *term.Session, pane herdr.Pane) turnOutcome {
+func (s *Server) codexTurnOutcomeForPane(sess *term.Session, pane herdr.Pane, round int64) turnOutcome {
 	ctx, cancel := context.WithTimeout(context.Background(), saidCodexWait)
 	defer cancel()
-	log, confirmedFresh := s.codexLogOfPaneChecked(ctx, sess, pane)
+	log, confirmedFresh, liveBinding := s.codexLogOfPaneLive(ctx, sess, pane)
 	if log == "" {
-		return turnOutcome{checkedNoUser: confirmedFresh}
+		if confirmedFresh && liveBinding {
+			return turnOutcome{
+				checkedNoUser: true,
+				round:         round,
+				noUserEv: doneDecisionEvidence{
+					LiveRead: true,
+					Complete: true,
+					Positive: true,
+					Round:    round,
+					Source:   "codex_live_fresh",
+				},
+			}
+		}
+		return turnOutcome{round: round}
 	}
 	out, err := sshx.Output(ctx, sess.Client(), codexTailCommand(log, saidCodexTail), saidCodexTail+1024)
 	if err != nil {
-		return turnOutcome{}
+		return turnOutcome{round: round}
 	}
 	res := codexTurnOutcome(out)
-	if len(out) >= saidCodexTail {
+	res.round = round
+	fullRead := len(out) < saidCodexTail
+	if !fullRead {
 		// Truncated tail: absence of a user message in the last 64 KiB does not
 		// prove there has never been a user turn.
+		res.checkedNoUser = false
+	}
+	if res.interrupted && liveBinding {
+		res.interruptEv = doneDecisionEvidence{
+			LiveRead: true,
+			Complete: true,
+			Positive: true,
+			Round:    round,
+			Source:   "codex_live_tail",
+		}
+	}
+	if res.checkedNoUser && fullRead && liveBinding {
+		res.noUserEv = doneDecisionEvidence{
+			LiveRead: true,
+			Complete: true,
+			Positive: true,
+			Round:    round,
+			Source:   "codex_live_log_empty",
+		}
+	} else {
 		res.checkedNoUser = false
 	}
 	return res
 }
 
 // codexLogOfPane: the log of the Codex thread pane is at, where that is
-// known for sure ("" else).
+// known for sure ("" else). Used for passive log-mtime checks (never for
+// suppressing Done via cached Fresh).
 func (s *Server) codexLogOfPane(ctx context.Context, sess *term.Session, pane herdr.Pane) string {
-	log, _ := s.codexLogOfPaneChecked(ctx, sess, pane)
-	return log
-}
-
-// codexLogOfPaneChecked returns the pane's verified Codex rollout log path, or
-// ("", true) ONLY when the host scan explicitly confirms a single fresh Codex
-// process with no thread/log and no unexplained folder conversations yet.
-// Whenever binding is uncertain (e.g. codexPaneSure rejects an unnamed daemon
-// thread with Fresh=false), it returns ("", false) so notifications are never
-// suppressed on uncertainty.
-func (s *Server) codexLogOfPaneChecked(ctx context.Context, sess *term.Session, pane herdr.Pane) (string, bool) {
 	if st := s.convos.peek(sess.ID + "\x00" + pane.ID); st != nil {
 		st.mu.Lock()
 		log, agent, reason, sub := st.log, st.agent, st.reason, st.sub
 		st.mu.Unlock()
 		if agent == "codex" && reason == "" && !sub && codexLogName.MatchString(log) {
-			return log, false
+			return log
 		}
 	}
 	socket := s.herdrSocks.get(sess.ID)
 	if socket == "" {
-		return "", false
+		return ""
 	}
 	panes, err := s.codexPanes.of(ctx, sess, socket)
 	if err != nil {
-		return "", false
+		return ""
 	}
 	if c, ok := codexPaneSure(panes, pane.ID, pane); ok && codexLogName.MatchString(c.Path) {
-		return c.Path, false
+		return c.Path
 	}
-	if c, ok := panes[pane.ID]; ok && c.Fresh && !c.Several && c.Thread == "" && c.Path == "" && c.Unexplained == 0 {
-		return "", true
+	return ""
+}
+
+// codexLogOfPaneLive ALWAYS performs a fresh live host scan via codexPanes.run
+// (never consulting the 3-second codexPanes.of cache) so stale Fresh=true scans
+// can never swallow a user's first completion. It returns:
+//   - log: verified rollout log path (from live scan, or fallback to cached convo
+//     log ONLY with liveBinding=false so it can supply summary text but never
+//     whitelist-suppress a notification).
+//   - confirmedFresh: true ONLY when this live scan explicitly confirms a single
+//     fresh Codex process with no thread/log/unexplained folder chats.
+//   - liveBinding: true ONLY when the binding came directly from this live scan.
+func (s *Server) codexLogOfPaneLive(ctx context.Context, sess *term.Session, pane herdr.Pane) (log string, confirmedFresh, liveBinding bool) {
+	if socket := s.herdrSocks.get(sess.ID); socket != "" {
+		if panes, err := s.codexPanes.run(ctx, sess, socket, ""); err == nil {
+			if c, ok := codexPaneSure(panes, pane.ID, pane); ok && codexLogName.MatchString(c.Path) {
+				return c.Path, false, true
+			}
+			if c, ok := panes[pane.ID]; ok && c.Fresh && !c.Several && c.Thread == "" && c.Path == "" && c.Unexplained == 0 {
+				return "", true, true
+			}
+			// Live scan succeeded but binding is uncertain (e.g. daemon unnamed
+			// thread with Fresh=false): fall through ONLY to peek cached log for
+			// summary/error text, with liveBinding=false so suppression is refused.
+		}
 	}
-	return "", false
+	if st := s.convos.peek(sess.ID + "\x00" + pane.ID); st != nil {
+		st.mu.Lock()
+		l, agent, reason, sub := st.log, st.agent, st.reason, st.sub
+		st.mu.Unlock()
+		if agent == "codex" && reason == "" && !sub && codexLogName.MatchString(l) {
+			return l, false, false
+		}
+	}
+	return "", false, false
 }
 
 // codexTailCommand prints the end of a Codex log: its last n bytes. Fixed

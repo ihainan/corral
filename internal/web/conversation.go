@@ -2844,8 +2844,15 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 		if d, ok := st.parser.(*convo.Devin); ok && d.LastCanceled() && sess.CurrentPersistence() == "herdr" && st.bind.Pane != "" {
 			paneID := st.bind.Pane
 			roundAt := roundBeforeRead
+			ev := doneDecisionEvidence{
+				LiveRead: true,
+				Complete: true,
+				Positive: true,
+				Round:    roundAt,
+				Source:   "devin_convo_read",
+			}
 			postUnlock = append(postUnlock, func() {
-				s.markPaneInterruptedRound(sess.ID, paneID, roundAt)
+				s.mayMarkRoundInterrupted(sess.ID, paneID, roundAt, ev)
 			})
 		}
 	}
@@ -6862,12 +6869,12 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			s.notePaneInput(sess.ID, b.Pane)
 			switch what {
 			case "interrupt":
-				s.suppressPaneDone(sess.ID, b.Pane, 20*time.Second)
+				s.armDirectUserInterrupt(sess.ID, b.Pane, 20*time.Second)
 			case "send", "command", "send_now":
 				s.clearPaneDoneSuppress(sess.ID, b.Pane)
 			case "reply":
 				if front != nil && front.agent == "devin" && len(b.Keys) == 1 && b.Keys[0] == "esc" {
-					s.suppressPaneDone(sess.ID, b.Pane, 20*time.Second)
+					s.armDirectUserInterrupt(sess.ID, b.Pane, 20*time.Second)
 				}
 			}
 		}

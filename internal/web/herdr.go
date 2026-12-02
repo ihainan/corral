@@ -1296,15 +1296,13 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 							waitKinds.clearOverrideBlocked(pane.ID)
 							if toStatus == herdr.StatusDone {
 								outcome := s.devinTurnOutcomeForPane(sess, pane, roundN)
-								if cur, okCur := rounds.current(pane.ID); !okCur || (roundN > 0 && cur.n != roundN) {
+								if cur, okCur := rounds.current(pane.ID); !okCur || roundN <= 0 || cur.n != roundN {
 									return
 								}
 								if outcome.interrupted {
-									if outcome.round == roundN {
-										rounds.markInterruptedRound(pane.ID, roundN)
-									}
-								} else if s.shouldSuppressStartupDone(ctx, sess, pane, outcome) {
-									rounds.suppressDoneRound(pane.ID, roundN)
+									s.mayMarkRoundInterrupted(sess.ID, pane.ID, roundN, outcome.interruptEv)
+								} else if ev := s.startupSuppressEvidence(ctx, sess, pane, roundN, outcome); ev.allowedFor(roundN) {
+									s.maySuppressDone(sess.ID, pane.ID, roundN, ev)
 								}
 							}
 						}()
@@ -1320,15 +1318,13 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 				trCopy := tr
 				go func() {
 					outcome := s.turnOutcomeFor(sess, trCopy, roundN)
-					if cur, okCur := rounds.current(pane.ID); !okCur || (roundN > 0 && cur.n != roundN) {
+					if cur, okCur := rounds.current(pane.ID); !okCur || roundN <= 0 || cur.n != roundN {
 						return
 					}
 					if outcome.interrupted {
-						if outcome.round == roundN {
-							rounds.markInterruptedRound(pane.ID, roundN)
-						}
-					} else if s.shouldSuppressStartupDone(ctx, sess, pane, outcome) {
-						rounds.suppressDoneRound(pane.ID, roundN)
+						s.mayMarkRoundInterrupted(sess.ID, pane.ID, roundN, outcome.interruptEv)
+					} else if ev := s.startupSuppressEvidence(ctx, sess, pane, roundN, outcome); ev.allowedFor(roundN) {
+						s.maySuppressDone(sess.ID, pane.ID, roundN, ev)
 					}
 				}()
 			}
@@ -2374,7 +2370,7 @@ func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.
 		lock.digest, lock.at = digest, time.Now()
 		s.notePaneInput(sess.ID, pane)
 		if devinPane && len(keys) == 1 && keys[0] == "esc" {
-			s.suppressPaneDone(sess.ID, pane, 20*time.Second)
+			s.armDirectUserInterrupt(sess.ID, pane, 20*time.Second)
 		}
 	}
 	typer.Close()
