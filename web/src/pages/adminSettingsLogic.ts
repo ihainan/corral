@@ -2,8 +2,24 @@
 // conversion, formatting, and dirty-state computation). Kept React-free so
 // web/scripts/test-admin-settings.mjs can test every rule directly in Node.
 import { hasKey, t, type I18nKey } from '../i18n'
-import type { AdminSettingItem } from '../api'
+import type { AdminSettingItem, AdminSystemSettingsResponse, AdminSystemStatus } from '../api'
 import { formatPolicyDuration } from './pageText'
+
+export const DISK_POLL_INTERVAL_MS = 2000
+
+export function shouldPollDiskStatus(status: AdminSystemStatus | null | undefined): boolean {
+  return Boolean(status?.disk_usage_calculating)
+}
+
+// mergeStatusOnly replaces only the status section (used while polling async
+// disk usage) so unsaved setting edits and field errors are never overwritten.
+export function mergeStatusOnly(
+  prev: AdminSystemSettingsResponse | null,
+  nextStatus: AdminSystemStatus,
+): AdminSystemSettingsResponse | null {
+  if (!prev) return prev
+  return { ...prev, status: nextStatus }
+}
 
 export type DurationUnit = 's' | 'm' | 'h' | 'd'
 

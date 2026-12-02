@@ -102,7 +102,7 @@ func TestMigration0037OnExistingDatabase(t *testing.T) {
 	sort.Strings(names)
 	appliedBefore := 0
 	for _, name := range names {
-		if strings.Contains(name, "0037_") {
+		if strings.Contains(name, "0037_") || strings.Contains(name, "0038_") {
 			continue
 		}
 		body, err := migrationFS.ReadFile(name)
@@ -148,5 +148,24 @@ func TestMigration0037OnExistingDatabase(t *testing.T) {
 	}
 	if row.Value != "false" {
 		t.Fatalf("expected corrald_enabled='false', got %q", row.Value)
+	}
+
+	// Verify migration 0038 added cookie_expires_at to login_sessions.
+	admin, err := st.CreateUser(ctx, "admin", "Admin", "hash", RoleAdmin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateLoginSession(ctx, "tok-hash", admin.ID, "127.0.0.1", "test"); err != nil {
+		t.Fatalf("CreateLoginSession after 0038: %v", err)
+	}
+	if err := st.SetLoginCookieMaxAge(ctx, "tok-hash", 3600); err != nil {
+		t.Fatalf("SetLoginCookieMaxAge: %v", err)
+	}
+	ls, err := st.LoginSessionByHash(ctx, "tok-hash")
+	if err != nil {
+		t.Fatalf("LoginSessionByHash: %v", err)
+	}
+	if ls.CookieExpiresAt != ls.CreatedAt+3600 {
+		t.Fatalf("expected CookieExpiresAt=%d, got %d", ls.CreatedAt+3600, ls.CookieExpiresAt)
 	}
 }

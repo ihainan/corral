@@ -257,12 +257,13 @@ func (s *Store) SetDisplayName(ctx context.Context, id int64, name string) error
 // Login sessions -----------------------------------------------------------
 
 type LoginSession struct {
-	TokenHash  string
-	UserID     int64
-	CreatedAt  int64
-	LastSeenAt int64
-	IP         string
-	UserAgent  string
+	TokenHash       string
+	UserID          int64
+	CreatedAt       int64
+	LastSeenAt      int64
+	CookieExpiresAt int64
+	IP              string
+	UserAgent       string
 }
 
 func (s *Store) CreateLoginSession(ctx context.Context, tokenHash string, userID int64, ip, ua string) error {
@@ -298,12 +299,26 @@ func (s *Store) CreateLoginSessionIfCurrent(ctx context.Context, tokenHash strin
 func (s *Store) LoginSessionByHash(ctx context.Context, tokenHash string) (*LoginSession, error) {
 	ls := &LoginSession{}
 	err := s.db.QueryRowContext(ctx,
-		`SELECT token_hash, user_id, created_at, last_seen_at, ip, user_agent FROM login_sessions WHERE token_hash = ?`, tokenHash).
-		Scan(&ls.TokenHash, &ls.UserID, &ls.CreatedAt, &ls.LastSeenAt, &ls.IP, &ls.UserAgent)
+		`SELECT token_hash, user_id, created_at, last_seen_at, cookie_expires_at, ip, user_agent FROM login_sessions WHERE token_hash = ?`, tokenHash).
+		Scan(&ls.TokenHash, &ls.UserID, &ls.CreatedAt, &ls.LastSeenAt, &ls.CookieExpiresAt, &ls.IP, &ls.UserAgent)
 	if err != nil {
 		return nil, notFound(err)
 	}
 	return ls, nil
+}
+
+// SetLoginCookieExpiresAt records the unix expiry timestamp last issued in a
+// Set-Cookie header for this login session.
+func (s *Store) SetLoginCookieExpiresAt(ctx context.Context, tokenHash string, expiresAt int64) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE login_sessions SET cookie_expires_at = ? WHERE token_hash = ?`, expiresAt, tokenHash)
+	return err
+}
+
+// SetLoginCookieMaxAge records cookie_expires_at relative to the session's
+// stored created_at timestamp when a fresh session cookie is issued.
+func (s *Store) SetLoginCookieMaxAge(ctx context.Context, tokenHash string, maxAgeSeconds int64) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE login_sessions SET cookie_expires_at = created_at + ? WHERE token_hash = ?`, maxAgeSeconds, tokenHash)
+	return err
 }
 
 func (s *Store) TouchLoginSession(ctx context.Context, tokenHash string) error {

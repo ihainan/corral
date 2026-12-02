@@ -335,4 +335,99 @@ const ALL_KEYS = [
   assert.ok(appSrc.includes('p.default_language !== undefined') && appSrc.includes('applyDefaultLanguage(p.default_language)'), 'patchBoot applies updated default_language immediately')
 }
 
+// 7. Round-2 Fix 2 regression: status polling while disk_usage_calculating is true
+// updates status only (never overwriting settings/draft) and stops when false.
+{
+  assert.equal(logic.DISK_POLL_INTERVAL_MS, 2000)
+  assert.equal(logic.shouldPollDiskStatus(null), false)
+  assert.equal(logic.shouldPollDiskStatus({ disk_usage_calculating: false }), false)
+  assert.equal(logic.shouldPollDiskStatus({ disk_usage_calculating: true }), true)
+
+  const origSettings = [
+    {
+      key: 'upload_max_mb',
+      env: 'CORRAL_UPLOAD_MAX_MB',
+      group: 'files',
+      type: 'int',
+      unit: 'mb',
+      value: 100,
+      default_value: 100,
+      min: 1,
+      max: 10240,
+      source: 'default',
+      locked: false,
+    },
+  ]
+  const prevRes = {
+    status: {
+      version: '1.0.0',
+      commit: 'abc',
+      started_at: 1000,
+      uptime_seconds: 10,
+      data_dir_bytes: 0,
+      recordings_dir_bytes: 0,
+      disk_usage_calculating: true,
+      online_sessions: 1,
+      corrald_enabled: true,
+      corrald_available: true,
+    },
+    settings: origSettings,
+  }
+  const doneStatus = {
+    ...prevRes.status,
+    data_dir_bytes: 65536,
+    recordings_dir_bytes: 4096,
+    disk_usage_updated_at: 1700000100,
+    disk_usage_calculating: false,
+  }
+  const merged = logic.mergeStatusOnly(prevRes, doneStatus)
+  assert.equal(merged.settings, origSettings, 'settings reference preserved untouched')
+  assert.equal(merged.status.data_dir_bytes, 65536)
+  assert.equal(merged.status.recordings_dir_bytes, 4096)
+  assert.equal(merged.status.disk_usage_updated_at, 1700000100)
+  assert.equal(logic.shouldPollDiskStatus(merged.status), false, 'polling stops once disk_usage_calculating is false')
+  assert.equal(logic.mergeStatusOnly(null, doneStatus), null)
+
+  // Verify AdminSystemSettings.tsx wires the 2s polling effect via mergeStatusOnly without touching draft.
+  const pageSrc = readFileSync(fileURLToPath(new URL('../src/pages/AdminSystemSettings.tsx', import.meta.url)), 'utf8')
+  assert.ok(pageSrc.includes('shouldPollDiskStatus(data?.status)'), 'polls while disk_usage_calculating is true')
+  assert.ok(pageSrc.includes('DISK_POLL_INTERVAL_MS'), 'uses 2s polling interval')
+  assert.ok(pageSrc.includes('setData((prev) => mergeStatusOnly(prev, res.status))'), 'updates status only during polling')
+}
+
+// 8. Round-2 Fix 3 regression: live-check localStorage corral.lang so a personal
+// language selected in another tab after module init is never overwritten by
+// applyDefaultLanguage.
+{
+  const backing = new Map()
+  globalThis.localStorage = {
+    getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+    setItem: (k, v) => backing.set(k, String(v)),
+    removeItem: (k) => backing.delete(k),
+  }
+  Object.defineProperty(globalThis, 'navigator', { value: { language: 'en-US' }, configurable: true, writable: true })
+  globalThis.document = { documentElement: { lang: 'en' } }
+
+  // Tab A initializes with NO personal language in localStorage yet.
+  const tabAUrl = loadTs('../src/i18n.ts')
+  const tabA = await import(`${tabAUrl}#round2-fix3`)
+  assert.equal(tabA.getLang(), 'en')
+  assert.equal(tabA.hasPersonalLanguagePreference(), false)
+
+  // Another tab (Tab B) picks 'en' in localStorage AFTER Tab A already loaded.
+  backing.set('corral.lang', 'en')
+  assert.equal(tabA.hasPersonalLanguagePreference(), true)
+
+  // Admin changes system default_language to 'zh-CN' in Tab A -> must NOT override Tab B's personal choice.
+  assert.equal(tabA.applyDefaultLanguage('zh-CN'), false)
+  assert.equal(tabA.getLang(), 'en')
+  assert.equal(globalThis.document.documentElement.lang, 'en')
+
+  // If another tab picked 'zh-CN' in localStorage, applying default_language='en' must not switch to 'en'.
+  backing.set('corral.lang', 'zh-CN')
+  assert.equal(tabA.applyDefaultLanguage('en'), false)
+  assert.equal(tabA.getLang(), 'zh-CN')
+  assert.equal(globalThis.document.documentElement.lang, 'zh-CN')
+}
+
 console.log('admin system settings: all tests passed')

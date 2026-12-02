@@ -13,6 +13,7 @@ import { PhoneBack, useSession } from '../app'
 import { LoadError, useToast } from '../components/ui'
 import { useDeskPages } from '../workbench'
 import {
+  DISK_POLL_INTERVAL_MS,
   canResetSetting,
   clearFieldError,
   collectSettingsChanges,
@@ -24,11 +25,13 @@ import {
   groupSettings,
   isSettingControlDisabled,
   mergeResetIntoDraft,
+  mergeStatusOnly,
   settingDesc,
   settingGroupTitle,
   settingLabel,
   settingLockText,
   settingSourceLabel,
+  shouldPollDiskStatus,
   type DurationDraft,
   type DurationUnit,
   type SettingDraftMap,
@@ -48,14 +51,16 @@ function SystemStatusPanel({ status, desk }: { status: AdminSystemStatus; desk: 
 
   const diskHint = status.disk_usage_updated_at
     ? t('admin.sysSettings.status.diskUpdatedAt', { time: whenText(status.disk_usage_updated_at) })
-    : t('admin.sysSettings.status.diskCalculating')
+    : status.disk_usage_calculating
+      ? t('admin.sysSettings.status.diskCalculating')
+      : ''
 
   return (
     <section className={desk ? 'admin-desk-section admin-sys-status-section' : 'section admin-section admin-sys-status-section'} aria-labelledby="admin-sys-status-title">
       <div className="admin-section-head">
         <Activity size={16} aria-hidden="true" />
         <h2 id="admin-sys-status-title">{t('admin.sysSettings.status.title')}</h2>
-        <span className="admin-sys-status-updated">{diskHint}</span>
+        {diskHint && <span className="admin-sys-status-updated">{diskHint}</span>}
       </div>
       <dl className={desk ? 'admin-sys-status-grid is-desk' : 'admin-sys-status-grid'}>
         <div className="admin-sys-stat">
@@ -317,6 +322,33 @@ export function AdminSystemSettingsPage() {
   useEffect(() => {
     load()
   }, [load])
+
+  const pollingDisk = shouldPollDiskStatus(data?.status)
+  useEffect(() => {
+    if (!pollingDisk) return
+    let cancelled = false
+    let timer: number | undefined
+    const poll = () => {
+      api<AdminSystemSettingsResponse>('GET', '/api/admin/settings')
+        .then((res) => {
+          if (cancelled) return
+          setData((prev) => mergeStatusOnly(prev, res.status))
+          if (shouldPollDiskStatus(res.status)) {
+            timer = window.setTimeout(poll, DISK_POLL_INTERVAL_MS)
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            timer = window.setTimeout(poll, DISK_POLL_INTERVAL_MS)
+          }
+        })
+    }
+    timer = window.setTimeout(poll, DISK_POLL_INTERVAL_MS)
+    return () => {
+      cancelled = true
+      if (timer !== undefined) window.clearTimeout(timer)
+    }
+  }, [pollingDisk])
 
   const groups = useMemo(() => (data ? groupSettings(data.settings) : []), [data])
   const pending = useMemo(

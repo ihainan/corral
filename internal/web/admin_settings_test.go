@@ -730,8 +730,17 @@ func TestAdminSettingsDiskUsageNonBlockingAndCached(t *testing.T) {
 		t.Fatalf("expected single-flight 1 walk call, got %d", n)
 	}
 
+	// While the slow scan is in flight, GET must report disk_usage_calculating=true
+	// so the frontend knows to poll status until completion.
+	inFlight := admin.do("GET", "/api/admin/settings", nil)
+	mustStatus(t, inFlight, http.StatusOK, "get while calculating")
+	inFlightStatus := inFlight.json()["status"].(map[string]any)
+	if calc, _ := inFlightStatus["disk_usage_calculating"].(bool); !calc {
+		t.Fatalf("expected disk_usage_calculating=true while walk is running, got %+v", inFlightStatus)
+	}
+
 	// Release slow scan and verify cached values + updated timestamp are returned
-	// without triggering another scan within TTL.
+	// and disk_usage_calculating flips to false without triggering another scan within TTL.
 	close(release)
 	deadline := time.Now().Add(2 * time.Second)
 	var st map[string]any
@@ -739,20 +748,152 @@ func TestAdminSettingsDiskUsageNonBlockingAndCached(t *testing.T) {
 		r := admin.do("GET", "/api/admin/settings", nil)
 		mustStatus(t, r, http.StatusOK, "get cached")
 		st = r.json()["status"].(map[string]any)
-		if ts, ok := st["disk_usage_updated_at"].(float64); ok && ts > 0 {
+		calc, _ := st["disk_usage_calculating"].(bool)
+		if ts, ok := st["disk_usage_updated_at"].(float64); ok && ts > 0 && !calc {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("cached disk usage never updated: %+v", st)
+			t.Fatalf("cached disk usage never finished: %+v", st)
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
 	if st["data_dir_bytes"] != float64(98765) || st["recordings_dir_bytes"] != float64(12345) {
 		t.Fatalf("unexpected cached disk usage: %+v", st)
 	}
+	if calc, _ := st["disk_usage_calculating"].(bool); calc {
+		t.Fatalf("expected disk_usage_calculating=false after walk completed, got %+v", st)
+	}
 	// Another GET within TTL must reuse cache without scanning again.
 	mustStatus(t, admin.do("GET", "/api/admin/settings", nil), http.StatusOK, "get within ttl")
 	if n := walkCalls.Load(); n != 1 {
 		t.Fatalf("expected cache hit with walkCalls=1, got %d", n)
+	}
+}
+
+// Round-2 Fix 1 regression: cookie expiry synchronization compares persisted
+// cookie_expires_at against created_at + current login_max_age (no in-memory
+// generation counter), so extending login_max_age and restarting the gateway
+// still refreshes existing users' cookies on their next request, without
+// re-issuing redundant Set-Cookie headers on subsequent requests or restarts.
+func TestAdminSettingsCookieRefreshSurvivesRestart(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) {
+		c.LoginAbsoluteLimit = 300 * time.Second
+		c.LoginIdleTimeout = 60 * time.Second
+	})
+	admin := h.admin()
+	bob := h.member(admin, "bob")
+
+	doRaw := func(cl *client, method, path string, body any) *http.Response {
+		t.Helper()
+		var rdr io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		}
+		req, err := http.NewRequest(method, h.ts.URL+path, rdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("Origin", h.cfg.Origin())
+		if cl.cookie != "" {
+			req.AddCookie(&http.Cookie{Name: h.srv.cookieName(), Value: cl.cookie})
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	findSessionCookie := func(res *http.Response) *http.Cookie {
+		for _, ck := range res.Cookies() {
+			if ck.Name == h.srv.cookieName() {
+				return ck
+			}
+		}
+		return nil
+	}
+
+	// Before any change, bob's persisted cookie_expires_at already matches
+	// created_at + 300s, so GET /api/me must not re-issue Set-Cookie.
+	me0 := doRaw(bob, "GET", "/api/me", nil)
+	me0.Body.Close()
+	if me0.StatusCode != http.StatusOK {
+		t.Fatalf("bob /api/me before change: %d", me0.StatusCode)
+	}
+	if ck := findSessionCookie(me0); ck != nil {
+		t.Fatalf("expected no Set-Cookie before login_max_age change, got %+v", ck)
+	}
+
+	// Admin extends login_max_age to 7200s, then the gateway restarts BEFORE bob
+	// makes any request.
+	putRes := doRaw(admin, "PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{SettingLoginMaxAge: 7200},
+	})
+	putBody, _ := io.ReadAll(putRes.Body)
+	putRes.Body.Close()
+	if putRes.StatusCode != http.StatusOK {
+		t.Fatalf("extend login_max_age: %d %s", putRes.StatusCode, putBody)
+	}
+
+	h.restart()
+
+	// After restart, bob's first request MUST receive Set-Cookie with the new ~7200s MaxAge.
+	me1 := doRaw(bob, "GET", "/api/me", nil)
+	me1.Body.Close()
+	if me1.StatusCode != http.StatusOK {
+		t.Fatalf("bob /api/me after restart: %d", me1.StatusCode)
+	}
+	bobCookie := findSessionCookie(me1)
+	if bobCookie == nil || bobCookie.MaxAge < 7100 || bobCookie.MaxAge > 7200 {
+		t.Fatalf("expected refreshed bob cookie in [7100,7200]s after restart, got %+v", bobCookie)
+	}
+
+	// Second request (and even after another restart) must NOT emit redundant Set-Cookie.
+	me2 := doRaw(bob, "GET", "/api/me", nil)
+	me2.Body.Close()
+	if ck := findSessionCookie(me2); ck != nil {
+		t.Fatalf("expected no redundant Set-Cookie on second request, got %+v", ck)
+	}
+	h.restart()
+	me3 := doRaw(bob, "GET", "/api/me", nil)
+	me3.Body.Close()
+	if me3.StatusCode != http.StatusOK {
+		t.Fatalf("bob /api/me after second restart: %d", me3.StatusCode)
+	}
+	if ck := findSessionCookie(me3); ck != nil {
+		t.Fatalf("expected no redundant Set-Cookie after second restart, got %+v", ck)
+	}
+
+	// Shortening login_max_age back to 300s also syncs the cookie down across restart,
+	// and server-side expiry remains authoritative when shortened past elapsed time.
+	putShort := doRaw(admin, "PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{SettingLoginMaxAge: 300},
+	})
+	putShort.Body.Close()
+	if putShort.StatusCode != http.StatusOK {
+		t.Fatalf("shorten login_max_age: %d", putShort.StatusCode)
+	}
+	h.restart()
+	me4 := doRaw(bob, "GET", "/api/me", nil)
+	me4.Body.Close()
+	if me4.StatusCode != http.StatusOK {
+		t.Fatalf("bob /api/me after shorten+restart: %d", me4.StatusCode)
+	}
+	shortCookie := findSessionCookie(me4)
+	if shortCookie == nil || shortCookie.MaxAge < 250 || shortCookie.MaxAge > 300 {
+		t.Fatalf("expected shortened bob cookie in [250,300]s, got %+v", shortCookie)
+	}
+
+	// Verify server-side enforcement wins when shortened below the session's age
+	// even though the client still sends a cookie whose MaxAge was 300s.
+	time.Sleep(1100 * time.Millisecond)
+	h.auth.SetTimeouts(60*time.Second, 1*time.Second)
+	meExpired := doRaw(bob, "GET", "/api/me", nil)
+	meExpired.Body.Close()
+	if meExpired.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 once server login_max_age is exceeded, got %d", meExpired.StatusCode)
 	}
 }

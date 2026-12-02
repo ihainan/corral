@@ -143,11 +143,8 @@ type Server struct {
 	sysSettings  *systemSettings
 	diskUsage    *diskUsageCache
 
-	loginExpiryMu   sync.Mutex
-	loginExpiryCh   chan struct{}     // closed and replaced whenever login timeouts change
-	loginMaxAgeGen  atomic.Uint64     // incremented whenever login_max_age is extended
-	cookieRefreshMu sync.Mutex
-	cookieRefreshed map[string]uint64 // loginHash -> last loginMaxAgeGen refreshed
+	loginExpiryMu sync.Mutex
+	loginExpiryCh chan struct{} // closed and replaced whenever login timeouts change
 }
 
 type liveSocket struct {
@@ -176,7 +173,7 @@ func New(d Deps) *Server {
 		log: d.Log, mux: http.NewServeMux(), static: d.Static, socks: map[int64]map[*liveSocket]struct{}{},
 		pending: map[int64]map[*liveSocket]struct{}{}, herdrSocks: herdrSockets{path: map[string]string{}},
 		notifier: d.Notifier, vis: visibility{seen: map[string]map[*liveSocket]bool{}}, fwd: newForwarder(), files: newSFTPPool(), code: codeServers{jobs: map[[2]int64]*codeJob{}}, perf: perf.New(perf.Options{}), startedAt: time.Now(),
-		loginExpiryCh: make(chan struct{}), cookieRefreshed: map[string]uint64{}}
+		loginExpiryCh: make(chan struct{})}
 	s.sysSettings = newSystemSettings(s.cfg, s.store)
 	s.sysSettings.onApply = s.applySystemSettingsSnapshot
 	initSnap := s.sysSettings.snapshot()
@@ -521,7 +518,7 @@ func (s *Server) guardRequest(access Access, h http.HandlerFunc) http.Handler {
 			ctx = context.WithValue(ctx, loginKey, hash)
 			r = r.WithContext(ctx)
 			if r.Header.Get("Upgrade") == "" {
-				s.maybeRefreshSessionCookie(w, r, tok, hash)
+				s.syncSessionCookieExpiry(w, r, tok, hash)
 			}
 		}
 		// Enforce account-setup gates in order: a forced password change runs
@@ -658,8 +655,17 @@ func (s *Server) sessionCookie(r *http.Request) string {
 	return c.Value
 }
 
+const cookieExpirySyncThreshold = 5 // seconds of drift tolerated before re-issuing Set-Cookie
+
 func (s *Server) setSessionCookie(w http.ResponseWriter, token string) {
-	s.setSessionCookieWithMaxAge(w, token, int(s.sysSettings.LoginMaxAge().Seconds()))
+	maxAgeSec := int(s.sysSettings.LoginMaxAge().Seconds())
+	if maxAgeSec < 1 {
+		maxAgeSec = 1
+	}
+	s.setSessionCookieWithMaxAge(w, token, maxAgeSec)
+	if token != "" && s.store != nil {
+		_ = s.store.SetLoginCookieMaxAge(context.Background(), auth.HashToken(token), int64(maxAgeSec))
+	}
 }
 
 func (s *Server) setSessionCookieWithMaxAge(w http.ResponseWriter, token string, maxAgeSeconds int) {
@@ -686,36 +692,32 @@ func (s *Server) loginTimeoutSignal() <-chan struct{} {
 	return ch
 }
 
-// maybeRefreshSessionCookie extends an already-signed-in browser's session
-// cookie once after login_max_age has been increased by an administrator.
-func (s *Server) maybeRefreshSessionCookie(w http.ResponseWriter, r *http.Request, token, hash string) {
-	gen := s.loginMaxAgeGen.Load()
-	if gen == 0 || token == "" || hash == "" {
+// syncSessionCookieExpiry compares the login's current expected absolute expiry
+// (created_at + current login_max_age) against the persisted cookie_expires_at
+// last issued for this login. When they differ by more than a small threshold
+// (e.g. after changing login_max_age, including across gateway restarts), it
+// re-issues Set-Cookie with the remaining lifetime and persists the new expiry.
+// Server-side authentication still enforces shortened lifetimes immediately.
+func (s *Server) syncSessionCookieExpiry(w http.ResponseWriter, r *http.Request, token, hash string) {
+	if token == "" || hash == "" || s.store == nil || s.auth == nil {
 		return
 	}
-	s.cookieRefreshMu.Lock()
-	last := s.cookieRefreshed[hash]
-	s.cookieRefreshMu.Unlock()
-	if last >= gen {
-		return
-	}
-	expiry, err := s.auth.LoginExpiry(r.Context(), hash)
+	ls, err := s.store.LoginSessionByHash(r.Context(), hash)
 	if err != nil {
 		return
 	}
-	rem := int(expiry.Sub(s.auth.Now()).Seconds())
+	_, maxAge := s.auth.Timeouts()
+	wantExpiresAt := ls.CreatedAt + int64(maxAge.Seconds())
+	rem := wantExpiresAt - s.auth.Now().Unix()
 	if rem < 1 {
 		return
 	}
-	s.setSessionCookieWithMaxAge(w, token, rem)
-	s.cookieRefreshMu.Lock()
-	if len(s.cookieRefreshed) > 10000 {
-		s.cookieRefreshed = map[string]uint64{}
+	diff := wantExpiresAt - ls.CookieExpiresAt
+	if diff >= -cookieExpirySyncThreshold && diff <= cookieExpirySyncThreshold {
+		return
 	}
-	if s.cookieRefreshed[hash] < gen {
-		s.cookieRefreshed[hash] = gen
-	}
-	s.cookieRefreshMu.Unlock()
+	s.setSessionCookieWithMaxAge(w, token, int(rem))
+	_ = s.store.SetLoginCookieExpiresAt(r.Context(), hash, wantExpiresAt)
 }
 
 // withDynamicLoginExpiry returns a child context that cancels when the login

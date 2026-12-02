@@ -44,10 +44,11 @@ type adminSystemStatusView struct {
 	Commit             string `json:"commit"`
 	StartedAt          int64  `json:"started_at"`
 	UptimeSeconds      int64  `json:"uptime_seconds"`
-	DataDirBytes       int64  `json:"data_dir_bytes"`
-	RecordingsDirBytes int64  `json:"recordings_dir_bytes"`
-	DiskUsageUpdatedAt int64  `json:"disk_usage_updated_at,omitempty"`
-	OnlineSessions     int    `json:"online_sessions"`
+	DataDirBytes         int64  `json:"data_dir_bytes"`
+	RecordingsDirBytes   int64  `json:"recordings_dir_bytes"`
+	DiskUsageUpdatedAt   int64  `json:"disk_usage_updated_at,omitempty"`
+	DiskUsageCalculating bool   `json:"disk_usage_calculating"`
+	OnlineSessions       int    `json:"online_sessions"`
 	CorraldEnabled     bool   `json:"corrald_enabled"`
 	CorraldAvailable   bool   `json:"corrald_available"`
 }
@@ -106,9 +107,9 @@ func (c *diskUsageCache) Close() {
 	c.wg.Wait()
 }
 
-func (c *diskUsageCache) Snapshot(triggerRefresh bool) (dataBytes, recBytes int64, updatedAt int64) {
+func (c *diskUsageCache) Snapshot(triggerRefresh bool) (dataBytes, recBytes int64, updatedAt int64, calculating bool) {
 	if c == nil {
-		return 0, 0, 0
+		return 0, 0, 0, false
 	}
 	if triggerRefresh {
 		c.triggerRefreshIfStale()
@@ -119,8 +120,9 @@ func (c *diskUsageCache) Snapshot(triggerRefresh bool) (dataBytes, recBytes int6
 	if !c.updatedAt.IsZero() {
 		updatedAt = c.updatedAt.Unix()
 	}
+	calculating = c.computing
 	c.mu.Unlock()
-	return dataBytes, recBytes, updatedAt
+	return dataBytes, recBytes, updatedAt, calculating
 }
 
 func (c *diskUsageCache) triggerRefreshIfStale() {
@@ -220,33 +222,32 @@ func (s *Server) buildSystemStatus(refreshDisk bool) adminSystemStatusView {
 		uptime = 0
 	}
 	var dataBytes, recBytes, diskUpdatedAt int64
+	var diskCalculating bool
 	if s.diskUsage != nil {
-		dataBytes, recBytes, diskUpdatedAt = s.diskUsage.Snapshot(refreshDisk)
+		dataBytes, recBytes, diskUpdatedAt, diskCalculating = s.diskUsage.Snapshot(refreshDisk)
 	}
 	online := 0
 	if s.terms != nil {
 		online = len(s.terms.RunningAll())
 	}
 	return adminSystemStatusView{
-		Version:            Version,
-		Commit:             buildCommit(),
-		StartedAt:          s.startedAt.Unix(),
-		UptimeSeconds:      uptime,
-		DataDirBytes:       dataBytes,
-		RecordingsDirBytes: recBytes,
-		DiskUsageUpdatedAt: diskUpdatedAt,
-		OnlineSessions:     online,
-		CorraldEnabled:     !s.corraldAdminDisabled(),
-		CorraldAvailable:   s.corrald != nil && s.corrald.Available(),
+		Version:              Version,
+		Commit:               buildCommit(),
+		StartedAt:            s.startedAt.Unix(),
+		UptimeSeconds:        uptime,
+		DataDirBytes:         dataBytes,
+		RecordingsDirBytes:   recBytes,
+		DiskUsageUpdatedAt:   diskUpdatedAt,
+		DiskUsageCalculating: diskCalculating,
+		OnlineSessions:       online,
+		CorraldEnabled:       !s.corraldAdminDisabled(),
+		CorraldAvailable:     s.corrald != nil && s.corrald.Available(),
 	}
 }
 
 func (s *Server) applySystemSettingsSnapshot(ctx context.Context, prev, next resolvedSettings, syncSSHMax bool) {
 	if s.auth != nil {
 		s.auth.SetTimeouts(next.loginIdleTimeout, next.loginMaxAge)
-	}
-	if next.loginMaxAge > prev.loginMaxAge {
-		s.loginMaxAgeGen.Add(1)
 	}
 	if next.loginMaxAge != prev.loginMaxAge || next.loginIdleTimeout != prev.loginIdleTimeout {
 		s.notifyLoginTimeoutsChanged()
@@ -327,8 +328,8 @@ func (s *Server) apiAdminPutSettings(w http.ResponseWriter, r *http.Request) {
 			"new": ch.NewVal,
 		})
 	}
-	if after.loginMaxAge > before.loginMaxAge {
-		s.maybeRefreshSessionCookie(w, r.WithContext(bg), s.sessionCookie(r), loginHash(r))
+	if after.loginMaxAge != before.loginMaxAge {
+		s.syncSessionCookieExpiry(w, r.WithContext(bg), s.sessionCookie(r), loginHash(r))
 	}
 	writeJSON(w, http.StatusOK, adminSystemSettingsResponse{
 		Status:   s.buildSystemStatus(false),
@@ -357,8 +358,8 @@ func (s *Server) apiAdminResetSetting(w http.ResponseWriter, r *http.Request) {
 			"new": change.NewVal,
 		})
 	}
-	if after.loginMaxAge > before.loginMaxAge {
-		s.maybeRefreshSessionCookie(w, r.WithContext(bg), s.sessionCookie(r), loginHash(r))
+	if after.loginMaxAge != before.loginMaxAge {
+		s.syncSessionCookieExpiry(w, r.WithContext(bg), s.sessionCookie(r), loginHash(r))
 	}
 	writeJSON(w, http.StatusOK, adminSystemSettingsResponse{
 		Status:   s.buildSystemStatus(false),

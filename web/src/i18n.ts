@@ -7092,7 +7092,7 @@ const tables: Record<string, Record<Key, string>> = { 'zh-CN': zh, en }
 export type Lang = 'zh-CN' | 'en'
 
 let current: Lang = pickLanguage()
-let chosen = savedLanguage() !== null
+let chosenInMemory = false
 const langListeners = new Set<() => void>()
 
 function notifyLangListeners() {
@@ -7116,19 +7116,40 @@ function savedLanguage(): Lang | null {
   return null
 }
 
+export function hasPersonalLanguagePreference(): boolean {
+  return savedLanguage() !== null || chosenInMemory
+}
+
 function pickLanguage(): Lang {
   return savedLanguage() ?? (navigator.language?.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en')
 }
 
+function setDocumentLang(l: Lang) {
+  if (typeof document !== 'undefined' && document.documentElement) {
+    document.documentElement.lang = l
+  }
+}
+
 // applyDefaultLanguage uses the deployment's default unless the user picked a
-// language themselves. Passing an empty string reverts to the browser language.
-// Returns true when the active language changed.
+// language themselves (checked live from storage so choices made in another tab
+// are never overwritten). Passing an empty string reverts to the browser
+// language. Returns true when the active language changed to the system default.
 export function applyDefaultLanguage(def: string): boolean {
-  if (chosen) return false
+  const saved = savedLanguage()
+  if (saved !== null) {
+    if (saved !== current) {
+      current = saved
+      setDocumentLang(saved)
+      tellServiceWorker(saved)
+      notifyLangListeners()
+    }
+    return false
+  }
+  if (chosenInMemory) return false
   const l: Lang = def ? (def.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en') : pickLanguage()
   if (l === current) return false
   current = l
-  document.documentElement.lang = l
+  setDocumentLang(l)
   tellServiceWorker(l)
   notifyLangListeners()
   return true
@@ -7141,15 +7162,28 @@ export function getLang(): Lang {
 export function setLang(l: Lang) {
   const changed = current !== l
   current = l
-  chosen = true
   try {
     localStorage.setItem('corral.lang', l)
+    chosenInMemory = savedLanguage() !== l
   } catch {
-    /* ignore */
+    chosenInMemory = true
   }
-  document.documentElement.lang = l
+  setDocumentLang(l)
   tellServiceWorker(l)
   if (changed) notifyLangListeners()
+}
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('storage', (e) => {
+    if (e.key !== 'corral.lang') return
+    const saved = savedLanguage()
+    if (saved && saved !== current) {
+      current = saved
+      setDocumentLang(saved)
+      tellServiceWorker(saved)
+      notifyLangListeners()
+    }
+  })
 }
 
 // The service worker shows notifications in the language picked here; it

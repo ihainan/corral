@@ -308,6 +308,7 @@ export interface AdminSystemStatus {
   data_dir_bytes: number
   recordings_dir_bytes: number
   disk_usage_updated_at?: number
+  disk_usage_calculating?: boolean
   online_sessions: number
   corrald_enabled: boolean
   corrald_available: boolean
