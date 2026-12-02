@@ -191,6 +191,33 @@ type Running struct {
 	until time.Time // (a Monitor's: past this it has run out of time; zero: none)
 }
 
+// EndedCmd is a background command recorded in the conversation log that has
+// finished (reported via <task-notification>, TaskStop, or task_status).
+// Kept strictly from the already-read conversation log.
+type EndedCmd struct {
+	ID        string `json:"id"`
+	What      string `json:"what"`
+	Time      string `json:"ts,omitempty"`
+	EndedAt   string `json:"ended_at,omitempty"`
+	Status    string `json:"status,omitempty"` // "done", "failed", "stopped"
+	Code      *int   `json:"code,omitempty"`
+	Cmd       string `json:"cmd,omitempty"`
+	CmdCut    bool   `json:"cmd_cut,omitempty"`
+	Cwd       string `json:"cwd,omitempty"`
+	Out       string `json:"out,omitempty"`
+	Output    string `json:"output,omitempty"`
+	OutputCut bool   `json:"output_cut,omitempty"`
+}
+
+// EndedCmds returns recently finished background commands parsed from p's
+// conversation log, or nil when the parser does not track them.
+func EndedCmds(p Parser) []EndedCmd {
+	if ep, ok := p.(interface{ EndedCmds() []EndedCmd }); ok {
+		return ep.EndedCmds()
+	}
+	return nil
+}
+
 type Part struct {
 	Kind      string   `json:"kind"`
 	Text      string   `json:"text,omitempty"`

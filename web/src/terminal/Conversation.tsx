@@ -8,8 +8,8 @@ import { api } from '../api'
 import { setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/Settings'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
-import { allChildrenByParent, asHeld, buildAgentGroups, childProgressOf, dayStart, FOLDED, foldAt, hasBgCli, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, pinned, rowMatchesQuery, showMobileChildProgress, splitIdleChildRows, splitRowTasks, visibleChildTasks, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
-import { agentStatusMark, conversationRunningItems, filterHostCmds, resolveBgCmdPanel, stampAgeMs, type BgCmdExitInfo, type RedirectFile } from './sideState'
+import { allChildrenByParent, asHeld, buildAgentGroups, childProgressOf, dayStart, FOLDED, foldAt, hasBgCli, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, showMobileChildProgress, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
+import { agentStatusMark, buildWorkItems, conversationRunningItems, filterHostCmds, resolveBgCmdPanel, stampAgeMs, type BgCmdExitInfo, type RedirectFile } from './sideState'
 import { copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
 import { setSuppressedAlertTargets } from '../components/inPageAlertSuppress'
 import { useCorraldSideBanner } from '../components/CorraldHintBanner'
@@ -877,7 +877,7 @@ export function ConversationView({
     if (Date.now() - taskAsked.at > TASK_ASK_FOR) return
     const t = taskAsked.task
     if (t.kind === 'agent') openSub({ agent: t.id, title: t.name || undefined, cli: t.agent, since: t.since })
-    else openCmd({ id: t.id, kind: 'cmd', what: t.name, cmd: t.cmd || t.name || undefined, out: t.out, ts: t.since ? new Date(t.since).toISOString() : undefined })
+    else openCmd({ id: t.id, kind: 'cmd', what: t.name, cmd: t.cmd || undefined, cmd_cut: t.cmd_cut, cwd: t.cwd, out: t.out, ts: t.since ? new Date(t.since).toISOString() : undefined })
   }, [taskAsked, active, convo.status, convo.of, openSub, openCmd])
   // What it left running in the background, as its processes on the host
   // say (its turn over; not said while it asks something): the bar counts
@@ -891,7 +891,7 @@ export function ConversationView({
   )
   const hostCmd = (id: string): ConvoRunning | undefined => {
     const c = hostCmds?.list.find((x) => x.task === id)
-    return c && { id, kind: 'cmd', what: c.desc || c.title || '', cmd: c.title, out: c.out, ts: c.since ? new Date(c.since).toISOString() : undefined }
+    return c && { id, kind: 'cmd', what: c.desc || c.title || '', cmd: c.title || undefined, cmd_cut: c.title ? true : undefined, out: c.out, ts: c.since ? new Date(c.since).toISOString() : undefined }
   }
   // On a touch screen, a subagent's panel is a screen of its own: the phone's
   // back (a swipe, its key) shuts it, as it would a page, rather than leaving
@@ -931,19 +931,7 @@ export function ConversationView({
   // (where they can be looked into) and commands — one after another from a
   // panel, whichever it is (11-14). By the log's ids only.
   const subsOk = !convo.bind?.agent || convo.bind.agent === 'claude' || convo.bind.agent === 'codex' || convo.bind.agent === 'agy'
-  const work = (() => {
-    const base = runningItems.filter((r) => (r.kind === 'agent' && isSubId(r.id) && (subsOk || !!r.agent)) || r.kind === 'cmd')
-    const seen = new Set(base.map((r) => r.id))
-    for (const c of hostCmds?.list ?? []) {
-      if (!c.task || seen.has(c.task)) continue
-      const h = hostCmd(c.task)
-      if (h) {
-        seen.add(h.id)
-        base.push(h)
-      }
-    }
-    return base
-  })()
+  const work = buildWorkItems(runningItems, hostCmds, { subsOk, isSubId })
   const workNav = (id: string): WorkNav | undefined => {
     const i = work.findIndex((r) => r.id === id)
     if (i < 0 || work.length < 2) return undefined
@@ -2264,9 +2252,12 @@ export function ConversationView({
                 onClick={() => {
                   if (hostCmds.n === 1 && hostCmds.list.length === 1) {
                     const c = hostCmds.list[0]
+                    const workCmds = work.filter((x) => x.kind === 'cmd')
                     const hit =
-                      (c.task ? runningItems.find((x) => x.kind === 'cmd' && x.id === c.task) ?? hostCmd(c.task) : undefined) ??
-                      { id: c.task || 'host:0', kind: 'cmd', what: c.desc || c.title || '', cmd: c.title, out: c.out, ts: c.since ? new Date(c.since).toISOString() : undefined }
+                      (c.task ? runningItems.find((x) => x.kind === 'cmd' && x.id === c.task) : undefined) ??
+                      (workCmds.length === 1 ? workCmds[0] : undefined) ??
+                      (c.task ? hostCmd(c.task) : undefined) ??
+                      { id: c.task || 'host:0', kind: 'cmd', what: c.desc || c.title || '', cmd: c.title || undefined, cmd_cut: c.title ? true : undefined, out: c.out, ts: c.since ? new Date(c.since).toISOString() : undefined }
                     openCmd(hit)
                     return
                   }
@@ -2805,6 +2796,7 @@ export function ConversationView({
         const resolved = resolveBgCmdPanel({
           bgCmd,
           running: convo.running,
+          endedCmds: convo.endedCmds,
           hostCmds,
           agentTasks: agent?.tasks,
           entries: convo.entries,
@@ -3359,7 +3351,9 @@ function BgPanel({
             <div className="bg-out-empty">
               <p className="bg-out-note">
                 {isEmptyOutFile
-                  ? t(gone ? 'convo.bgOutEmptyEnded' : 'convo.bgOutEmptyRunning')
+                  ? redirectFiles.length > 0
+                    ? t(gone ? 'convo.bgOutEmptyEnded' : 'convo.bgOutEmptyRunning')
+                    : t('convo.bgOutEmptyMaybeFile')
                   : t('convo.bgOutUnreadable')}
               </p>
               {redirectFiles.length > 0 && (
@@ -5736,6 +5730,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
           const isCmd = x.kind === 'cmd'
           const isLive = x.live !== false
           const label = x.name || x.cmd || t(isCmd ? 'convo.bgCmd' : 'convo.bgTasks.agent')
+          const age = stampAgeMs(!isLive && x.endedAt ? x.endedAt : x.since, now)
           return (
             <div
               key={(isCmd ? 'cmd:' : 'cli:') + x.id}
@@ -5766,7 +5761,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                     <span className="convo-list-title">{label}</span>
                     <span className="convo-list-when">
                       {!flat && isLive && <span className="convo-list-sdot is-working" aria-hidden="true" />}
-                      {x.since && <span className="convo-list-when-t">{shortFor(now - x.since)}</span>}
+                      {age !== null && <span className="convo-list-when-t">{shortFor(age)}</span>}
                     </span>
                   </span>
                   <span className={'convo-list-status ' + (isLive ? 'is-working' : 'is-idle')}>{t(isLive ? 'convo.status.working' : 'sub.cliEnded')}</span>
@@ -6095,13 +6090,12 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
             const isParentCollapsed = !query.trim() && parentFolded.includes(r.key)
             const isIdleOpen = idleExpanded.includes(r.key)
             const rawVisibleTasks = visibleChildTasks(r, query, isParentCollapsed, matchQuery)
-            const idleSplit = !isParentCollapsed && !query.trim() ? splitIdleChildRows(kidsInList, rawVisibleTasks, isIdleOpen) : null
-            const visibleTasks = isParentCollapsed ? [] : idleSplit ? idleSplit.visibleTasks : rawVisibleTasks
-            const visibleKids = isParentCollapsed
+            const rawVisibleKids = isParentCollapsed
               ? kidsInList.filter((k) => k.current || k.inSplit || isLiveBlocked(k))
-              : idleSplit
-                ? idleSplit.visibleKids
-                : kidsInList
+              : kidsInList
+            const mergedChildren = mergeAndSortChildren(rawVisibleKids, rawVisibleTasks)
+            const idleSplit = !isParentCollapsed && !query.trim() ? splitIdleChildEntries(mergedChildren, isIdleOpen) : null
+            const visibleChildren = idleSplit ? idleSplit.visible : mergedChildren
             const foldedIdleCount = idleSplit ? idleSplit.foldedCount : 0
             const canCollapseIdle = !!idleSplit && isIdleOpen && idleSplit.foldableCount > IDLE_CHILDREN_KEEP
             const foldRowKey = idleFoldKey(r.key)
@@ -6121,10 +6115,9 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                     : undefined,
                   progressKids,
                 )}
-                {(visibleTasks.length > 0 || visibleKids.length > 0 || foldedIdleCount > 0 || canCollapseIdle) && (
+                {(visibleChildren.length > 0 || foldedIdleCount > 0 || canCollapseIdle) && (
                   <div className="convo-list-children">
-                    {visibleTasks.map((x) => renderTaskChild(r, x))}
-                    {visibleKids.map((k) => renderRow(k))}
+                    {visibleChildren.map((entry) => (entry.kind === 'task' ? renderTaskChild(r, entry.task) : renderRow(entry.row)))}
                     {(foldedIdleCount > 0 || canCollapseIdle) && (
                       <div key={foldRowKey} className="convo-list-item is-nested is-child is-single is-idle-fold">
                         <button
@@ -6249,7 +6242,15 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                 <div className="convo-row-tip-state">
                   <span className={'convo-bgdot' + (x.live !== false ? ' is-live' : '')} aria-hidden="true" />
                   <span>{isCli ? t('convo.rowTip.bgCli', { cli: agentName(x.agent) }) : isCmd ? t('convo.rowTip.bgCmd') : t('convo.bgTasks.agent')}</span>
-                  {x.since && <span className="convo-row-tip-time">{t('convo.bgCmdFor', { for: duration(Math.max(now - x.since, 0)) })}</span>}
+                  {x.live === false ? (
+                    <span className="convo-row-tip-time">
+                      {x.endedAt && x.since && x.endedAt >= x.since
+                        ? `${t('sub.cliEnded')} · ${t('convo.bgTook', { for: duration(x.endedAt - x.since) })}`
+                        : t('sub.cliEnded')}
+                    </span>
+                  ) : (
+                    x.since && <span className="convo-row-tip-time">{t('convo.bgCmdFor', { for: duration(Math.max(now - x.since, 0)) })}</span>
+                  )}
                 </div>
               </div>
             </div>

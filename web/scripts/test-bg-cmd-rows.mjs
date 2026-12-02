@@ -22,8 +22,18 @@ const {
   rowMatchesQuery,
   visibleChildTasks,
   splitIdleChildRows,
+  mergeAndSortChildren,
+  splitIdleChildEntries,
 } = order
-const { mergeRowTasks, findBgCmdLogOutput, findBgCmdExitInfo, extractRedirectFiles, resolveBgCmdPanel } = side
+const {
+  mergeRowTasks,
+  buildWorkItems,
+  agentStatusMark,
+  findBgCmdLogOutput,
+  findBgCmdExitInfo,
+  extractRedirectFiles,
+  resolveBgCmdPanel,
+} = side
 
 const matchQuery = (q, ...fields) => {
   const needle = q.trim().toLowerCase()
@@ -253,6 +263,7 @@ function makeRow(partial) {
     'convo.bgOutUnreadable',
     'convo.bgOutEmptyRunning',
     'convo.bgOutEmptyEnded',
+    'convo.bgOutEmptyMaybeFile',
     'convo.bgOutRedirects',
     'convo.bgStatusRunning',
     'convo.bgStatusEnded',
@@ -266,17 +277,22 @@ function makeRow(partial) {
     assert.equal(i18nTs.match(rx)?.length, 2, `i18n.ts must define ${key} in both zh and en`)
   }
 
+  // Old heredoc/regex scanner heuristics (NON_SHELL_HEREDOC) must be removed.
+  const sideStateTs = readFileSync(fileURLToPath(new URL('../src/terminal/sideState.ts', import.meta.url)), 'utf8')
+  assert.ok(!sideStateTs.includes('NON_SHELL_HEREDOC'), 'NON_SHELL_HEREDOC must be removed')
+
   // Open-whole button is gated on non-empty output file (never shown for 0-byte empty files).
   assert.ok(bgFn.includes('const hasNonEmptyOutFile = !!out && !!read && read.size > 0 && !!read.text && !readErr'), 'must guard bgOpenWhole on read.size > 0')
   assert.ok(bgFn.includes('hasNonEmptyOutFile && acts?.tail'), 'bgOpenWhole must only show for non-empty output files')
+  assert.ok(bgFn.includes("t('convo.bgOutEmptyMaybeFile')"), 'empty output without certain redirect files must show bgOutEmptyMaybeFile')
 
-  // Responsive CSS guards: mobile full-screen file preview + mobile code block sizing & no overflow.
+  // Responsive CSS guards: mobile portrait + landscape full-screen file preview + mobile code block sizing.
   const appCss = readFileSync(fileURLToPath(new URL('../src/styles/app.css', import.meta.url)), 'utf8')
   const termCss = readFileSync(fileURLToPath(new URL('../src/styles/terminal.css', import.meta.url)), 'utf8')
   assert.match(
     appCss,
-    /@media\s*\(max-width:\s*520px\)\s*\{[\s\S]*?\.sheet-mode\s+\.dialog\.text-preview-dialog\s*\{[^}]*height:\s*var\(--vv-h,\s*100dvh\)[^}]*border-radius:\s*0/,
-    'mobile text preview dialog must be full-screen so half of BgPanel is not left behind a gray scrim',
+    /@media\s*\(max-width:\s*520px\),\s*\(pointer:\s*coarse\)\s+and\s+\(max-height:\s*520px\),\s*\(max-width:\s*960px\)\s+and\s+\(max-height:\s*520px\)\s*\{[\s\S]*?\.overlay\.sheet-mode:has\(>\s*\.dialog\.text-preview-dialog\)\s*\{[^}]*place-items:\s*stretch;\s*padding:\s*0;[^}]*\}[\s\S]*?\.sheet-mode\s+\.dialog\.text-preview-dialog\s*\{[^}]*height:\s*var\(--vv-h,\s*100dvh\)[^}]*border-radius:\s*0/,
+    'mobile portrait AND landscape (e.g. 667x375, 844x390) text preview dialog must be full-screen with zero overlay padding',
   )
   assert.match(
     termCss,
@@ -285,55 +301,270 @@ function makeRow(partial) {
   )
 }
 
-// 6. extractRedirectFiles: detects >, >>, tee files while ignoring /dev/null,
-// 2>&1, dynamic vars, heredoc script creation, non-shell heredocs, and unresolvable relative paths.
+// 6. Strict extractRedirectFiles allowlist (Round 3 Part 1 + Review #1-#5):
+// Only lists files when complete and unambiguously `optional cd <plain> && cmd (>|>>|2>&1| | tee [-a]) <plain-file>`.
 {
-  const heredocScript = [
-    "cd /home/alice/work/scan && cat <<'EOF' > /tmp/run-scan.sh",
-    ': > all.txt',
-    'for h in a b; do',
-    '  probe "$h" >> all.txt 2>&1',
-    '  echo "done $h" >> scan.log',
-    '  noise > /dev/null 2>&1',
-    '  echo "$h" > "$DYNAMIC_FILE"',
-    'done',
-    'EOF',
-    'bash /tmp/run-scan.sh',
-  ].join('\n')
-  const files = extractRedirectFiles(heredocScript)
+  // Positive examples that MUST list files:
   assert.deepEqual(
-    files.map((f) => [f.name, f.path, f.display]),
-    [
-      ['all.txt', '/home/alice/work/scan/all.txt', 'all.txt'],
-      ['scan.log', '/home/alice/work/scan/scan.log', 'scan.log'],
-    ],
+    extractRedirectFiles('cd proj && make > build.log 2>&1', '/work').map((f) => [f.name, f.path, f.display]),
+    [['build.log', '/work/proj/build.log', 'build.log']],
+  )
+  assert.deepEqual(
+    extractRedirectFiles('make | tee -a build.log', '/work').map((f) => f.path),
+    ['/work/build.log'],
+  )
+  assert.deepEqual(
+    extractRedirectFiles('make 2>&1 | tee build.log', '/work').map((f) => f.path),
+    ['/work/build.log'],
+  )
+  assert.deepEqual(
+    extractRedirectFiles('cd /tmp && ./run.sh >> scan.log 2>&1').map((f) => f.path),
+    ['/tmp/scan.log'],
+  )
+  assert.deepEqual(
+    extractRedirectFiles('echo hi > /tmp/out.log').map((f) => f.path),
+    ['/tmp/out.log'],
+  )
+  assert.deepEqual(
+    extractRedirectFiles('python3 run.py > out.log 2> err.log', '/srv/app').map((f) => f.path),
+    ['/srv/app/out.log', '/srv/app/err.log'],
   )
 
-  // tee with flags + sequential cd segments on one line.
-  const teeAndCd = 'echo start > first.log && cd sub && ./run | tee -a second.log /tmp/third.log > /dev/null'
-  assert.deepEqual(
-    extractRedirectFiles(teeAndCd, '/srv/app').map((f) => f.path),
-    ['/srv/app/first.log', '/srv/app/sub/second.log', '/tmp/third.log'],
-  )
+  // Every counterexample from review #1-#5 + loops MUST return []:
+  const counterexamples = [
+    // #1: quoted/argument > and tee
+    ["printf '%s' ' > /etc/passwd ' > /dev/null", '/work'],
+    ['echo tee /etc/passwd', '/work'],
+    // #2: ||, | cat, ;, cd --, cd "$DIR", cd -
+    ['true || cd /etc; echo ok > passwd', '/work'],
+    ['cd /etc | cat; echo ok > passwd', '/work'],
+    ['cd -- /tmp && echo hi > out.log', '/work'],
+    ['cd "$DIR" && echo hi > out.log', '/work'],
+    ['cd - && echo hi > out.log', '/work'],
+    // #3: here-doc script + cd inside here-doc
+    ["cat <<'EOF' > /tmp/not-run.sh\ncd /etc\necho hi > passwd\nEOF\necho done > final.log", '/work'],
+    // #4: quotes, tilde, spaces
+    ['echo ok > "~/out.log"', '/work'],
+    ["echo ok > ' spaced.log '", '/work'],
+    ['echo ok > ~/out.log', '/work'],
+    // Shell loops (contains ; and/or $) — must NOT list
+    ['for i in 1 2 3; do echo $i; done > bgtest.log 2>&1', '/work'],
+    ['for i in 1 2 3; do echo hi; done > x.log', '/work'],
+    // Relative path with no cd and no sessionCwd — must NOT guess
+    ['echo hi > rel.txt', undefined],
+    // /dev/null only, background &, chained &&, wildcards, subshells
+    ['make > /dev/null 2>&1', '/work'],
+    ['make > out.log &', '/work'],
+    ['cd a && cd b && make > out.log', '/work'],
+    ['make > out*.log', '/work'],
+    ['(make) > out.log', '/work'],
+  ]
+  for (const [cmd, cwd] of counterexamples) {
+    assert.deepEqual(extractRedirectFiles(cmd, cwd), [], `must NOT list files for: ${cmd}`)
+  }
 
-  // Relative path with NO cd and NO sessionCwd must NOT be guessed.
-  assert.deepEqual(extractRedirectFiles('echo hi > rel.txt'), [])
-  // Absolute path works even without sessionCwd.
-  assert.deepEqual(extractRedirectFiles('echo hi > /tmp/out.log').map((f) => f.path), ['/tmp/out.log'])
-
-  // Non-shell heredoc (Python comparison `if x > 0:`) and `[[ a > b ]]` must not produce bogus files.
-  const pyCmd = [
-    "python3 - <<'PY'",
-    'if x > 0:',
-    '    y = a >> 1',
-    'PY',
-    'if [[ foo > bar ]]; then echo ok > /dev/null; fi',
-  ].join('\n')
-  assert.deepEqual(extractRedirectFiles(pyCmd, '/srv/app'), [])
+  // #5: Truncated command (cmd_cut=true or host-scan 80-char title) MUST NOT list files.
+  assert.deepEqual(extractRedirectFiles('make > /tmp/build.log', '/work', { complete: false }), [])
+  const truncatedHostTitle = ('sleep 999 > /tmp/' + 'a'.repeat(90) + '.log').slice(0, 80)
+  const hostOnlyRes = resolveBgCmdPanel({
+    bgCmd: { id: 'b-trunc', kind: 'cmd', what: 'Long sleep', cmd: truncatedHostTitle, cmd_cut: true },
+    running: [],
+    hostCmds: { n: 1, list: [{ task: 'b-trunc', title: truncatedHostTitle }] },
+    sessionCwd: '/work',
+  })
+  assert.deepEqual(hostOnlyRes.redirectFiles, [], 'truncated host-scan title must not list redirect files')
+  const cutLogRes = resolveBgCmdPanel({
+    bgCmd: { id: 'b-cut', kind: 'cmd', what: 'Cut cmd', cmd: 'make > /tmp/cut.log' },
+    running: [{ id: 'b-cut', kind: 'cmd', what: 'Cut cmd', cmd: 'make > /tmp/cut.log', cmd_cut: true }],
+    sessionCwd: '/work',
+  })
+  assert.deepEqual(cutLogRes.redirectFiles, [], 'cmd_cut=true from log must not list redirect files')
 }
 
-// 7. findBgCmdExitInfo & resolveBgCmdPanel capture cwd, exit code, and duration after ending.
+// 7. Review #6: log TaskOutput/BashOutput beats stale opened snapshot after exit;
+// snapshot bgCmd.output is fallback only.
 {
+  const entriesWithNewer = [
+    {
+      ts: '2026-12-02T10:01:00.000Z',
+      parts: [{ kind: 'tool', tool: { name: 'TaskOutput', detail: 'b60', result: '<output>new log output</output>' } }],
+    },
+  ]
+  const freshRes = resolveBgCmdPanel({
+    bgCmd: { id: 'b60', kind: 'cmd', what: 'Job', cmd: 'make test', output: 'stale snapshot output' },
+    running: [],
+    entries: entriesWithNewer,
+  })
+  assert.deepEqual(freshRes.logOut, { text: 'new log output', cut: false }, 'newer TaskOutput in log must beat stale snapshot')
+
+  const fallbackRes = resolveBgCmdPanel({
+    bgCmd: { id: 'b60', kind: 'cmd', what: 'Job', cmd: 'make test', output: 'snapshot fallback' },
+    running: [],
+    entries: [],
+  })
+  assert.deepEqual(fallbackRes.logOut, { text: 'snapshot fallback', cut: false }, 'snapshot output stays fallback when log has none')
+}
+
+// 8. Review #7: Unified mergeAndSortChildren + splitIdleChildEntries merges
+// real subagents and background commands into one sortChildren ordering.
+{
+  const kids = [
+    makeRow({ key: 'sub-idle-1', title: 'Idle sub 1', status: 'idle', createdAt: 1000 }),
+    makeRow({ key: 'sub-blocked', title: 'Blocked sub', status: 'blocked', liveStatus: 'blocked', createdAt: 5000 }),
+    makeRow({ key: 'sub-work', title: 'Working sub', status: 'working', createdAt: 3000 }),
+    makeRow({ key: 'sub-idle-2', title: 'Idle sub 2', status: 'idle', createdAt: 4000 }),
+  ]
+  const tasks = [
+    { kind: 'cmd', id: 'cmd-run', name: 'Running cmd', since: 2000, live: true },
+    { kind: 'cmd', id: 'cmd-end-1', name: 'Ended cmd 1', since: 1500, live: false },
+    { kind: 'cmd', id: 'cmd-end-2', name: 'Ended cmd 2', since: 4500, live: false },
+  ]
+  const sorted = mergeAndSortChildren(kids, tasks)
+  assert.deepEqual(
+    sorted.map((e) => (e.kind === 'row' ? e.row.key : e.task.id)),
+    ['sub-blocked', 'sub-idle-1', 'cmd-end-1', 'cmd-run', 'sub-work', 'sub-idle-2', 'cmd-end-2'],
+    'blocked subagent sorts first, then all children (subagents + bg cmds) by creation time ascending',
+  )
+  // 4 foldable idle/ended entries (sub-idle-1, cmd-end-1, sub-idle-2, cmd-end-2):
+  // keep first 2 in unified sorted order and fold the other 2.
+  const folded = splitIdleChildEntries(sorted, false)
+  assert.equal(folded.foldableCount, 4)
+  assert.equal(folded.foldedCount, 2)
+  assert.deepEqual(
+    folded.visible.map((e) => (e.kind === 'row' ? e.row.key : e.task.id)),
+    ['sub-blocked', 'sub-idle-1', 'cmd-end-1', 'cmd-run', 'sub-work'],
+  )
+}
+
+// 9. Acceptance A: sidebar prefers description over raw command when merging
+// host scan tasks with live convoRunning (both synthetic monitor-* and exact IDs).
+{
+  const hostTasks = rowTasks([], {
+    n: 1,
+    list: [{ task: 'monitor-4242', title: 'for i in 1 2 3 4 5 6; do echo $i; sleep 20; done > bgtest.log 2>&1', since: 1700000000000 }],
+  })
+  const merged = mergeRowTasks(hostTasks, [
+    {
+      id: 'b900',
+      kind: 'cmd',
+      what: 'Print six steps 20 seconds apart into a log file',
+      cmd: 'for i in 1 2 3 4 5 6; do echo $i; sleep 20; done > bgtest.log 2>&1',
+      cmd_cut: false,
+      cwd: '/work/proj',
+      ts: '2026-12-02T10:00:00.000Z',
+    },
+  ])
+  assert.equal(merged?.length, 1)
+  assert.equal(merged[0].id, 'b900')
+  assert.equal(merged[0].name, 'Print six steps 20 seconds apart into a log file', 'description must replace raw command fallback')
+  assert.equal(merged[0].cmd_cut, false, 'full log command must clear host cmd_cut flag')
+
+  // Also works when host scan had exact task ID but empty desc.
+  const exactHostTasks = rowTasks([], {
+    n: 1,
+    list: [{ task: 'b901', title: 'make build > out.log 2>&1', since: 1700000000000 }],
+  })
+  const mergedExact = mergeRowTasks(exactHostTasks, [
+    { id: 'b901', kind: 'cmd', what: 'Build release binary', cmd: 'make build > out.log 2>&1', cmd_cut: false },
+  ])
+  assert.equal(mergedExact?.[0].name, 'Build release binary')
+}
+
+// 10. Acceptance B: buildWorkItems deduplicates runningItems + hostCmds so a single
+// command never shows "1/2" in the panel header.
+{
+  const runningItems = [
+    {
+      id: 'b900',
+      kind: 'cmd',
+      what: 'Print six steps 20 seconds apart into a log file',
+      cmd: 'for i in 1 2 3 4 5 6; do echo $i; sleep 20; done > bgtest.log 2>&1',
+      out: '/tmp/claude/tasks/b900.output',
+      ts: '2026-12-02T10:00:00.000Z',
+    },
+  ]
+  const hostCmds = {
+    n: 1,
+    list: [
+      {
+        task: 'monitor-4242',
+        title: 'for i in 1 2 3 4 5 6; do echo $i; sleep 20; done > bgtest.log 2>&1',
+        since: 1700000000000,
+      },
+    ],
+  }
+  const work = buildWorkItems(runningItems, hostCmds)
+  assert.equal(work.length, 1, 'single command from runningItems + synthetic hostCmds must deduplicate to 1')
+  assert.equal(work[0].id, 'b900')
+
+  // Same output file path with different ID also deduplicates.
+  const workSameOut = buildWorkItems(runningItems, {
+    n: 1,
+    list: [{ task: 'alt-id', title: 'other', out: '/tmp/claude/tasks/b900.output' }],
+  })
+  assert.equal(workSameOut.length, 1)
+
+  // Two distinct real commands with distinct IDs are both kept.
+  const workTwo = buildWorkItems(runningItems, {
+    n: 2,
+    list: [
+      { task: 'b900', title: 'first', out: '/tmp/claude/tasks/b900.output' },
+      { task: 'b901', title: 'second', out: '/tmp/claude/tasks/b901.output' },
+    ],
+  })
+  assert.equal(workTwo.length, 2)
+}
+
+// 11. Acceptance C: Ended background commands stay as live=false sidebar child rows,
+// do not mark parent as working/bg, and open in read-only BgPanel with exit code & duration.
+{
+  const endedCmds = [
+    {
+      id: 'b42',
+      what: 'Run scan',
+      cmd: 'bash scan.sh >> scan.log 2>&1',
+      cmd_cut: false,
+      cwd: '/home/alice/repo',
+      ts: '2026-12-02T10:00:00.000Z',
+      ended_at: '2026-12-02T10:15:30.000Z',
+      status: 'failed',
+      code: 2,
+      out: '/tmp/claude/tasks/b42.output',
+    },
+  ]
+  const tasks = mergeRowTasks(undefined, [], { endedCmds })
+  assert.equal(tasks?.length, 1)
+  assert.equal(tasks[0].live, false)
+  assert.equal(tasks[0].name, 'Run scan')
+  assert.equal(tasks[0].status, 'failed')
+  assert.equal(tasks[0].code, 2)
+  assert.equal(agentStatusMark({ status: 'idle', tasks }), '', 'ended bg cmd must not mark idle parent as bg/working')
+
+  // Still resolves exit code & duration from endedCmds even if entries were trimmed.
+  const res = resolveBgCmdPanel({
+    bgCmd: {
+      id: 'b42',
+      kind: 'cmd',
+      what: 'Run scan',
+      cmd: 'bash scan.sh >> scan.log 2>&1',
+      ts: '2026-12-02T10:00:00.000Z',
+    },
+    running: [],
+    endedCmds,
+    entries: [],
+    sessionCwd: '/home/alice/repo',
+  })
+  assert.equal(res.gone, true)
+  assert.equal(res.cwd, '/home/alice/repo')
+  assert.deepEqual(res.exitInfo, {
+    status: 'failed',
+    code: 2,
+    endedAt: '2026-12-02T10:15:30.000Z',
+    durationMs: 15 * 60 * 1000 + 30 * 1000,
+  })
+  assert.deepEqual(res.redirectFiles.map((f) => f.path), ['/home/alice/repo/scan.log'])
+
+  // Also works when entries carry the EventTask directly (legacy/existing path).
   const entries = [
     {
       ts: '2026-12-02T10:15:30.000Z',
@@ -352,23 +583,6 @@ function makeRow(partial) {
     endedAt: '2026-12-02T10:15:30.000Z',
     durationMs: 15 * 60 * 1000 + 30 * 1000,
   })
-
-  const res = resolveBgCmdPanel({
-    bgCmd: {
-      id: 'b42',
-      kind: 'cmd',
-      what: 'Run scan',
-      cmd: 'bash scan.sh >> scan.log 2>&1',
-      ts: '2026-12-02T10:00:00.000Z',
-    },
-    running: [],
-    entries,
-    sessionCwd: '/home/alice/repo',
-  })
-  assert.equal(res.gone, true)
-  assert.equal(res.cwd, '/home/alice/repo')
-  assert.deepEqual(res.exitInfo, exit)
-  assert.deepEqual(res.redirectFiles.map((f) => f.path), ['/home/alice/repo/scan.log'])
 }
 
 console.log('test-bg-cmd-rows: ok')

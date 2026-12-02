@@ -2552,6 +2552,9 @@ type convoAnswer struct {
 	// Running is what the agent set going and left to itself: a command in
 	// the background, a subagent on its own.
 	Running []convo.Running `json:"running,omitempty"`
+	// EndedCmds are background commands from the conversation log that have
+	// finished (via <task-notification>, TaskStop, or task_status).
+	EndedCmds []convo.EndedCmd `json:"ended_cmds,omitempty"`
 	// DefaultChanged: a model switch here left the default model of new
 	// sessions changed (not put back), lately.
 	DefaultChanged bool `json:"default_changed,omitempty"`
@@ -2824,6 +2827,25 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	ans.Running, keptCLIs = reconcileRunningWithCLIs(st.parser.Running(), cliAgents)
 	if len(keptCLIs) > 0 {
 		ans.BgAgentList = keptCLIs[:min(len(keptCLIs), maxCmdsShown)]
+	}
+	if ended := convo.EndedCmds(st.parser); len(ended) > 0 {
+		liveIDs := make(map[string]bool, len(ans.Running)+len(keptCLIs))
+		for _, r := range ans.Running {
+			liveIDs[r.ID] = true
+			if r.Task != "" {
+				liveIDs[r.Task] = true
+			}
+		}
+		for _, cli := range keptCLIs {
+			if cli.Task != "" {
+				liveIDs[cli.Task] = true
+			}
+		}
+		for _, ec := range ended {
+			if !liveIDs[ec.ID] {
+				ans.EndedCmds = append(ans.EndedCmds, ec)
+			}
+		}
 	}
 	if sess.CurrentPersistence() == "herdr" && pane != "" && !st.sub {
 		sig := runningSigOf(ans.Running)

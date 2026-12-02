@@ -209,6 +209,22 @@ export interface ConvoRunning {
   task?: string // (the parent background command's task id it was promoted from)
 }
 
+// A background command from the conversation log that has finished.
+export interface ConvoEndedCmd {
+  id: string
+  what: string
+  ts?: string
+  ended_at?: string
+  status?: 'done' | 'failed' | 'stopped'
+  code?: number
+  cmd?: string
+  cmd_cut?: boolean
+  cwd?: string
+  out?: string
+  output?: string
+  output_cut?: boolean
+}
+
 // An item of the agent's task list.
 export interface ConvoTask {
   subject: string
@@ -310,6 +326,7 @@ interface Answer {
   meta?: ConvoMeta
   queued?: ConvoQueued[]
   running?: ConvoRunning[]
+  ended_cmds?: ConvoEndedCmd[]
   default_changed?: boolean // (a model switch here left the default of new sessions changed)
   peers?: Record<string, ConvoPeerInfo> // resolved Corral peer identities keyed by "<pid>:<proc_start>"
   gen: number
@@ -356,6 +373,7 @@ export interface Convo {
   meta?: ConvoMeta // (the same object while it did not change)
   queued?: ConvoQueued[] // (likewise)
   running?: ConvoRunning[] // (likewise)
+  endedCmds?: ConvoEndedCmd[] // finished background commands from the conversation log
   defaultChanged?: boolean // (a model switch here left the default of new sessions changed, lately)
   peers?: Record<string, ConvoPeerInfo> // resolved Corral peer identities keyed by "<pid>:<proc_start>"
   // Reading has failed since okAt (ms): what shows may be out of date.
@@ -443,6 +461,11 @@ export function keptEntries(sessionId: string, pane: string | undefined): { entr
   const k = kept.get(keyOf(sessionId, pane))
   if (!k || !k.tail.length) return null
   return { entries: k.tail, at: k.at, peers: k.a.peers }
+}
+
+export function keptEndedCmds(sessionId: string, pane: string | undefined): ConvoEndedCmd[] | undefined {
+  const k = kept.get(keyOf(sessionId, pane))
+  return k?.a.ended_cmds?.length ? k.a.ended_cmds : undefined
 }
 
 // (Another account signed in, or none: nothing of the one before stays.)
@@ -598,14 +621,15 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
             const meta = a.meta ? (sameMeta(a.meta, c.meta) ? c.meta : a.meta) : undefined
             const queued = a.queued?.length ? (JSON.stringify(a.queued) === JSON.stringify(c.queued) ? c.queued : a.queued) : undefined
             const running = a.running?.length ? (JSON.stringify(a.running) === JSON.stringify(c.running) ? c.running : a.running) : undefined
+            const endedCmds = a.ended_cmds?.length ? (JSON.stringify(a.ended_cmds) === JSON.stringify(c.endedCmds) ? c.endedCmds : a.ended_cmds) : undefined
             const told = a.quiet_ms !== undefined ? now - a.quiet_ms : undefined
             const fresh = cmdsOf(a)
             const bgCmds = fresh && JSON.stringify(fresh) === JSON.stringify(c.bgCmds) ? c.bgCmds : fresh
             const bgAgents = a.bg_agent_list?.length ? (JSON.stringify(a.bg_agent_list) === JSON.stringify(c.bgAgents) ? c.bgAgents : a.bg_agent_list) : undefined
             const peers = nextConvoPeers(c.peers, a.peers)
             const quietAt = told !== undefined && c.quietAt !== undefined && Math.abs(told - c.quietAt) < 3000 ? c.quietAt : told
-            if (!entries && c.of === key && c.status === 'ready' && c.quietAt === quietAt && c.gen === a.gen && c.older === older && c.olderCut === olderCut && c.loadingOlder === loadingOlder && sameBind(c.bind, a.bind) && c.agentStatus === a.agent_status && c.waitingFor === a.waiting_for && c.bgCmds === bgCmds && c.bgAgents === bgAgents && c.title === a.title && c.tasks === tasks && c.meta === meta && c.queued === queued && c.running === running && c.peers === peers && !c.failing && c.defaultChanged === a.default_changed) return c
-            return { ...initial(key), status: 'ready', entries: entries ?? c.entries, older, olderCut, loadingOlder, gen: a.gen, bind: a.bind, agentStatus: a.agent_status, waitingFor: a.waiting_for, bgCmds, bgAgents, quietAt, title: a.title || undefined, tasks, meta, queued, running, peers, failing: false, okAt: now, changedAt: entries ? now : c.changedAt, of: key, defaultChanged: a.default_changed }
+            if (!entries && c.of === key && c.status === 'ready' && c.quietAt === quietAt && c.gen === a.gen && c.older === older && c.olderCut === olderCut && c.loadingOlder === loadingOlder && sameBind(c.bind, a.bind) && c.agentStatus === a.agent_status && c.waitingFor === a.waiting_for && c.bgCmds === bgCmds && c.bgAgents === bgAgents && c.title === a.title && c.tasks === tasks && c.meta === meta && c.queued === queued && c.running === running && c.endedCmds === endedCmds && c.peers === peers && !c.failing && c.defaultChanged === a.default_changed) return c
+            return { ...initial(key), status: 'ready', entries: entries ?? c.entries, older, olderCut, loadingOlder, gen: a.gen, bind: a.bind, agentStatus: a.agent_status, waitingFor: a.waiting_for, bgCmds, bgAgents, quietAt, title: a.title || undefined, tasks, meta, queued, running, endedCmds, peers, failing: false, okAt: now, changedAt: entries ? now : c.changedAt, of: key, defaultChanged: a.default_changed }
           })
           remember(key, gen, rev, byseq, a)
           lastActive = a.entries.length > 0 && !fresh
@@ -676,7 +700,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
           const entries = [...byseq.values()].sort((x, y) => x.seq - y.seq)
           const older = !!k.older || entries.length === MAX
           const freshPeers = now - was.at <= 10 * 60 * 1000 ? nextConvoPeers(undefined, k.peers) : undefined
-          setConvo({ ...initial(key), status: 'ready', entries, older, olderCut: older && (!!k.older_cut || entries.length === MAX), gen, bind: k.bind, agentStatus: k.agent_status, waitingFor: k.waiting_for, bgCmds: cmdsOf(k), bgAgents: k.bg_agent_list?.length ? k.bg_agent_list : undefined, title: k.title || undefined, tasks: k.tasks?.length ? k.tasks : undefined, meta: k.meta, queued: k.queued?.length ? k.queued : undefined, running: k.running?.length ? k.running : undefined, peers: freshPeers, failing: false, okAt: now, changedAt: now, of: key })
+          setConvo({ ...initial(key), status: 'ready', entries, older, olderCut: older && (!!k.older_cut || entries.length === MAX), gen, bind: k.bind, agentStatus: k.agent_status, waitingFor: k.waiting_for, bgCmds: cmdsOf(k), bgAgents: k.bg_agent_list?.length ? k.bg_agent_list : undefined, title: k.title || undefined, tasks: k.tasks?.length ? k.tasks : undefined, meta: k.meta, queued: k.queued?.length ? k.queued : undefined, running: k.running?.length ? k.running : undefined, endedCmds: k.ended_cmds?.length ? k.ended_cmds : undefined, peers: freshPeers, failing: false, okAt: now, changedAt: now, of: key })
         }
       } else {
         gen = 0

@@ -88,7 +88,12 @@ export interface RowTask {
   id: string
   name: string
   cmd?: string // (a command's words, where its name is what the agent said it does)
+  cmd_cut?: boolean // (true when cmd is truncated, e.g. 80-char host scan title)
+  cwd?: string
   since?: number
+  endedAt?: number
+  status?: 'done' | 'failed' | 'stopped'
+  code?: number
   out?: string
   live?: boolean
   agent?: string
@@ -127,7 +132,7 @@ export function rowTasks(agents?: BgAgentLike[], cmds?: RowCmds): RowTask[] | un
   const ownedTasks = new Set(agentList.filter((a) => a.agent && a.task).map((a) => a.task!))
   const cmdList = (cmds?.list ?? [])
     .filter((c) => c.task && !ownedTasks.has(c.task))
-    .map((c): RowTask => ({ kind: 'cmd', id: c.task!, name: c.desc || c.title || '', cmd: c.title || undefined, since: c.since, out: c.out, live: true }))
+    .map((c): RowTask => ({ kind: 'cmd', id: c.task!, name: c.desc || c.title || '', cmd: c.title || undefined, cmd_cut: c.title ? true : undefined, since: c.since, out: c.out, live: true }))
   const l: RowTask[] = [...agentList, ...cmdList]
   return l.length ? l : undefined
 }
@@ -149,7 +154,7 @@ export function splitRowTasks(tasks?: RowTask[]): { cliAgents: RowTask[]; bgCmds
 }
 
 // hasBgCli reports whether a row has recognized background CLI subagents running.
-export const hasBgCli = (r: Pick<ConvoListRow, 'tasks'>): boolean => !!r.tasks?.some((x) => x.kind === 'agent' && !!x.agent)
+export const hasBgCli = (r: Pick<ConvoListRow, 'tasks'>): boolean => !!r.tasks?.some((x) => x.kind === 'agent' && !!x.agent && x.live !== false)
 
 type QueryMatcher = (query: string, ...fields: (string | undefined)[]) => boolean
 
@@ -348,6 +353,65 @@ export function splitIdleChildren(
     }
   }
   return { visible, folded, foldableCount }
+}
+
+// Unified child entry merging real subagent rows and background child tasks
+// (CLI subagents and background commands) into the same sortChildren ordering:
+// live-blocked rows first, then creation time ascending, then stable key.
+export type ChildRowEntry =
+  | { kind: 'row'; row: ConvoListRow }
+  | { kind: 'task'; task: RowTask }
+
+function childEntrySortKey(e: ChildRowEntry): string {
+  return e.kind === 'row' ? 'r:' + e.row.key : 't:' + e.task.kind + ':' + (e.task.agent ?? '') + ':' + e.task.id
+}
+
+export function mergeAndSortChildren(kids: readonly ConvoListRow[], tasks: readonly RowTask[]): ChildRowEntry[] {
+  const combined: ChildRowEntry[] = [
+    ...kids.map((row): ChildRowEntry => ({ kind: 'row', row })),
+    ...tasks.map((task): ChildRowEntry => ({ kind: 'task', task })),
+  ]
+  return combined.sort((a, b) => {
+    const ab = a.kind === 'row' && isLiveBlocked(a.row) ? 0 : 1
+    const bb = b.kind === 'row' && isLiveBlocked(b.row) ? 0 : 1
+    if (ab !== bb) return ab - bb
+    const ac = a.kind === 'row'
+      ? (a.row.createdAt && a.row.createdAt > 0 ? a.row.createdAt : Number.MAX_SAFE_INTEGER)
+      : (a.task.since && a.task.since > 0 ? a.task.since : Number.MAX_SAFE_INTEGER)
+    const bc = b.kind === 'row'
+      ? (b.row.createdAt && b.row.createdAt > 0 ? b.row.createdAt : Number.MAX_SAFE_INTEGER)
+      : (b.task.since && b.task.since > 0 ? b.task.since : Number.MAX_SAFE_INTEGER)
+    if (ac !== bc) return ac - bc
+    return childEntrySortKey(a).localeCompare(childEntrySortKey(b), undefined, { numeric: true })
+  })
+}
+
+export const isFoldableChildEntry = (e: ChildRowEntry): boolean =>
+  e.kind === 'row' ? isFoldableIdleChild(e.row) : isFoldableIdleTask(e.task)
+
+export function splitIdleChildEntries(
+  entries: readonly ChildRowEntry[],
+  expanded: boolean,
+): { visible: ChildRowEntry[]; foldedCount: number; foldableCount: number } {
+  let foldableCount = 0
+  for (const e of entries) if (isFoldableChildEntry(e)) foldableCount++
+  if (expanded || foldableCount <= IDLE_CHILDREN_KEEP) {
+    return { visible: [...entries], foldedCount: 0, foldableCount }
+  }
+  const visible: ChildRowEntry[] = []
+  let keptIdle = 0
+  let foldedCount = 0
+  for (const e of entries) {
+    if (!isFoldableChildEntry(e)) {
+      visible.push(e)
+    } else if (keptIdle < IDLE_CHILDREN_KEEP) {
+      visible.push(e)
+      keptIdle++
+    } else {
+      foldedCount++
+    }
+  }
+  return { visible, foldedCount, foldableCount }
 }
 
 // Ended background child tasks (live === false) share the exact same

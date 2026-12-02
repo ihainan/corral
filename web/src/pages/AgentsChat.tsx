@@ -43,7 +43,7 @@ import { useCode } from '../terminal/CodeDialog'
 import { isLogPic, logPic, lookAt, PictureDialog, useDownload } from '../terminal/picture'
 import { IMAGE_EXT, TextPreview } from '../terminal/textPreview'
 import { attach, ATTACH_LABEL, AttachStrip, PICTURE_PATH, takeOut, type Going } from '../terminal/attach'
-import { answerable, asking, callOut, useConversation, type ConvoEntry } from '../terminal/conversation'
+import { answerable, asking, callOut, keptEndedCmds, useConversation, type ConvoEntry } from '../terminal/conversation'
 import { composerUnboundCopyKey } from '../terminal/convoLocateState'
 import { ackBg, answeredHerdr, convoTitles, expectSession, paneWaits, waitingTitle, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, paneTitle, readSessionsNow, readsLog, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
 import { normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type RowCmds, type RowTask } from '../terminal/agentOrder'
@@ -2040,6 +2040,11 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     if (herdr && convo.bind.pane !== cur.pane) return undefined
     return convo.running
   }, [convo.status, convo.failing, convo.bind, convo.running, herdr, cur.pane])
+  const liveConvoEndedCmds = useMemo(() => {
+    if (convo.status !== 'ready' || convo.failing || !convo.bind) return undefined
+    if (herdr && convo.bind.pane !== cur.pane) return undefined
+    return convo.endedCmds
+  }, [convo.status, convo.failing, convo.bind, convo.endedCmds, herdr, cur.pane])
   const reconciled = useMemo(() => {
     if (!herdr || !row) return null
     const raw = (['blocked', 'working', 'done', 'idle', 'unknown'] as const).includes(row.a.status as AgentStatus) ? (row.a.status as AgentStatus) : 'unknown'
@@ -2071,16 +2076,16 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
       const status = asks ? 'blocked' : st === 'busy' ? 'working' : st === 'idle' || dialog ? 'idle' : 'unknown'
       const cmds = st && st !== 'waiting' ? convo.bgCmds : undefined
       const bgAgents = st && st !== 'waiting' ? convo.bgAgents : undefined
-      return { title: convoTitle || convo.bind.title, status, dialog, cmds, tasks: mergeRowTasks(rowTasks(bgAgents, cmds), liveConvoRunning, { blocked: status === 'blocked' }), program: convo.bind.agent }
+      return { title: convoTitle || convo.bind.title, status, dialog, cmds, tasks: mergeRowTasks(rowTasks(bgAgents, cmds), liveConvoRunning, { blocked: status === 'blocked', endedCmds: liveConvoEndedCmds }), program: convo.bind.agent }
     }
     if (!row || !reconciled) return null
     // (A Codex's: its thread's name, as the gateway has it, before its log's
     // first message, which a session imported or compacted begins with what
     // is no name.)
     const title = ((isCodex(row.a.agent) || isAgy(row.a.agent)) && row.a.thread_title) || (convo.bind?.pane === row.a.pane_id && convoTitle) || paneName(row.a) || dirName(row.a.cwd)
-    const tasks = mergeRowTasks(tasksOf(row), liveConvoRunning, { blocked: reconciled.sideStatus === 'blocked', lost: row.lost })
+    const tasks = mergeRowTasks(tasksOf(row), liveConvoRunning, { blocked: reconciled.sideStatus === 'blocked', lost: row.lost, endedCmds: liveConvoEndedCmds })
     return { where: row.ws === '~' ? '' : row.ws, cwd: row.a.cwd, title, status: reconciled.viewStatus, bg: reconciled.bg, dialog: reconciled.dialog, cmds: cmdsOf(row), tasks, other: readsLog(row.a.agent) ? undefined : row.a.agent, program: row.a.agent }
-  }, [herdr, row, reconciled, convo.bind, convo.agentStatus, convo.waitingFor, convo.bgCmds, convo.bgAgents, convo.failing, convoTitle, convo.entries, liveConvoRunning])
+  }, [herdr, row, reconciled, convo.bind, convo.agentStatus, convo.waitingFor, convo.bgCmds, convo.bgAgents, convo.failing, convoTitle, convo.entries, liveConvoRunning, liveConvoEndedCmds])
   // (The tab of the agents' page says which conversation is in front.)
   useEffect(() => {
     onHead?.(agent ? { title: agent.title ?? '', program: agent.program, status: agent.bg && agent.status !== 'blocked' ? 'bg' : agent.status } : null)
@@ -2303,7 +2308,9 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
         const st = current && reconciled ? reconciled.sideStatus : r.status
         const bg = current && reconciled ? reconciled.bg : (r.lost ? undefined : r.bg)
         const since = current && reconciled ? reconciled.since : (r.lost ? r.a.since : r.bg ? r.a.bg_since : r.a.since)
-        const tasks = current ? mergeRowTasks(tasksOf(r), liveConvoRunning, { blocked: st === 'blocked', lost: r.lost }) : tasksOf(r)
+        const tasks = current
+          ? mergeRowTasks(tasksOf(r), liveConvoRunning, { blocked: st === 'blocked', lost: r.lost, endedCmds: liveConvoEndedCmds })
+          : mergeRowTasks(tasksOf(r), undefined, { blocked: st === 'blocked', lost: r.lost, endedCmds: keptEndedCmds(e.s.id, e.pane) })
         const parentKey = r.lost || !r.a.parent_pane ? undefined : agentKey(e.s, r.a.parent_pane)
         const sameWsParent = !!parentKey && wsByKey.get(parentKey) === r.wsId
         const waitKind = r.lost || bg || st !== 'blocked' ? undefined : r.a.wait_kind || waitKindOfKept(e.s.id, e.pane, r.a.since)
@@ -2312,12 +2319,14 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
       const title = (current && agent?.title) || keptTitle(titles, e) || `${e.s.host_name} · ${sessionWhich(e.s, all)}`
       const tmuxStatus = current && agent ? agent.status : 'unknown'
       const tmuxBg = current ? { cmds: agent?.cmds, agents: convo.bgAgents } : tmuxBgOf(e)
-      const tmuxTasks = current ? mergeRowTasks(rowTasks(tmuxBg.agents, tmuxBg.cmds), liveConvoRunning, { blocked: tmuxStatus === 'blocked' }) : rowTasks(tmuxBg.agents, tmuxBg.cmds)
+      const tmuxTasks = current
+        ? mergeRowTasks(rowTasks(tmuxBg.agents, tmuxBg.cmds), liveConvoRunning, { blocked: tmuxStatus === 'blocked', endedCmds: liveConvoEndedCmds })
+        : mergeRowTasks(rowTasks(tmuxBg.agents, tmuxBg.cmds), undefined, { blocked: tmuxStatus === 'blocked', endedCmds: keptEndedCmds(e.s.id, e.pane) })
       return { key: e.key, title, where: whereOf(e, hosts), program: current ? agent?.program : undefined, status: tmuxStatus, liveStatus: tmuxStatus, cmds: tmuxBg.cmds, tasks: tmuxTasks, since: current && tmuxStatus === 'working' ? convoWorkingSince : undefined, current, inSplit: !isSecondary && !!splitKey && e.key === splitKey, pinned: pinAt(e.key), sessionGroup: sessionGroupOf(e, all), onPick: (how) => onPick(e, how), menu: () => rowMenu.current(e) }
     })
     return placedAs ? out.map((r) => (r.current ? { ...r, placeAs: placedAs } : r)) : out
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [entries, cur, agent, reconciled, liveConvoRunning, convoWorkingSince, convoTitle, all, titles, onPick, placedAs, pins, splitKey, isSecondary])
+  }, [entries, cur, agent, reconciled, liveConvoRunning, liveConvoEndedCmds, convoWorkingSince, convoTitle, all, titles, onPick, placedAs, pins, splitKey, isSecondary])
   const peerTitles = useMemo(
     () =>
       buildPeerTitles(
