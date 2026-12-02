@@ -1079,31 +1079,60 @@ html.term-dark .overlay, html.term-dark .menu, html.term-dark .toast {
 .convo-bar-split-act:hover { background: var(--term-hover); color: var(--term-fg); }
 @media (pointer: coarse) { .convo-bar-split-act { width: 40px; height: 40px; } }
 
-/* VS Code-style editor groups (Phase 1: 1 or 2 panes, row or col) */
-.agent-groups { flex: 1; min-width: 0; min-height: 0; display: flex; position: relative; }
-.agent-groups.is-split-col { flex-direction: column; }
-.agent-group { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; position: relative; overflow: hidden; }
-.agent-groups.is-split > .agent-group + .agent-split-grip + .agent-group { border-left: 1px solid var(--term-line-strong); }
-.agent-groups.is-split.is-split-col > .agent-group + .agent-split-grip + .agent-group { border-left: 0; border-top: 1px solid var(--term-line-strong); }
+/* VS Code-style editor groups (Phase 1: 1 or 2 panes, row or col).
+   CSS Grid keeps all <Activity> tab views in one flat React container while
+   placing each active view in slot 0 or slot 1 — so cross-group moves never
+   unmount views or abort in-flight uploads. */
+.agent-groups {
+  --split-pct: 50%;
+  --agent-bar-h: calc(44px + env(safe-area-inset-top, 0px));
+  flex: 1; min-width: 0; min-height: 0; position: relative;
+  display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr);
+}
+@media (pointer: fine) {
+  .agent-groups { --agent-bar-h: calc(38px + env(safe-area-inset-top, 0px)); }
+}
+.agent-groups.is-split {
+  grid-template-columns: minmax(0, var(--split-pct)) 0px minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+}
+.agent-groups.is-split.is-split-col {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: var(--agent-bar-h) minmax(0, calc(var(--split-pct) - var(--agent-bar-h))) 0px var(--agent-bar-h) minmax(0, 1fr);
+}
+.agent-group-bar { min-width: 0; z-index: 10; }
+.agent-group-bar.is-slot-0 { grid-column: 1; grid-row: 1; }
+.agent-pane-view { position: relative; z-index: 1; min-width: 0; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
+.agent-group-slot { position: relative; z-index: 1; min-width: 0; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
+.agent-group-slot.has-kept { z-index: 2; pointer-events: none; }
+.agent-pane-view.is-slot-0,
+.agent-group-slot.is-slot-0 { grid-column: 1; grid-row: 2; }
+.agent-groups.is-split > .agent-split-grip { grid-column: 2; grid-row: 1 / -1; z-index: 15; justify-self: center; align-self: stretch; margin: 0; }
+.agent-groups.is-split > .agent-group-bar.is-slot-1 { grid-column: 3; grid-row: 1; border-left: 1px solid var(--term-line-strong); }
+.agent-groups.is-split > .agent-pane-view.is-slot-1,
+.agent-groups.is-split > .agent-group-slot.is-slot-1 { grid-column: 3; grid-row: 2; border-left: 1px solid var(--term-line-strong); }
+.agent-groups.is-split.is-split-col > .agent-split-grip { grid-column: 1; grid-row: 3; justify-self: stretch; align-self: center; margin: 0; }
+.agent-groups.is-split.is-split-col > .agent-group-bar.is-slot-1 { grid-column: 1; grid-row: 4; border-left: 0; border-top: 1px solid var(--term-line-strong); }
+.agent-groups.is-split.is-split-col > .agent-pane-view.is-slot-1,
+.agent-groups.is-split.is-split-col > .agent-group-slot.is-slot-1 { grid-column: 1; grid-row: 5; border-left: 0; }
 .wb-agent-main .agent-group-bar { padding-left: 0; }
 .agent-group-bar.is-drop-target { background: color-mix(in srgb, var(--term-accent-text) 14%, var(--tab-strip)); box-shadow: inset 0 0 0 1px var(--term-accent-text); }
-.agent-group-body { flex: 1; min-width: 0; min-height: 0; position: relative; display: flex; flex-direction: column; }
 .agent-group-split-toggle { flex: none; margin-left: auto; width: 28px; height: 28px; color: var(--term-fg-2); }
 .agent-group-split-toggle:hover { background: var(--term-hover); color: var(--term-fg); }
 @media (pointer: coarse) { .agent-group-split-toggle { width: 40px; height: 40px; } }
 
 /* Focused vs unfocused pane distinction when split */
 .agent-groups.is-split { --split-dim: color-mix(in srgb, var(--term-chrome) 55%, var(--term-bg)); }
-.agent-groups.is-split > .agent-group.is-focused > .agent-group-bar { box-shadow: inset 0 2px 0 var(--term-accent-text); }
-.agent-groups.is-split > .agent-group:not(.is-focused) .convo,
-.agent-groups.is-split > .agent-group:not(.is-focused) .convo-bar,
-.agent-groups.is-split > .agent-group:not(.is-focused) .agents-chat-empty { background: var(--split-dim); }
-.agent-groups.is-split > .agent-group:not(.is-focused) .convo-scroll-wrap::after { background: linear-gradient(to bottom, transparent, var(--split-dim)); }
-.agent-groups.is-split > .agent-group:not(.is-focused) .term-tab[aria-current="page"],
-.agent-groups.is-split > .agent-group:not(.is-focused) .term-tab[aria-current="page"]:hover { background: var(--split-dim); color: var(--term-fg-2); }
-.agent-groups.is-split > .agent-group:not(.is-focused) .term-tab[aria-current="page"]::before { background: radial-gradient(circle at 0 0, transparent var(--tab-r), var(--split-dim) calc(var(--tab-r) + 0.5px)); }
-.agent-groups.is-split > .agent-group:not(.is-focused) .term-tab[aria-current="page"]::after { background: radial-gradient(circle at 100% 0, transparent var(--tab-r), var(--split-dim) calc(var(--tab-r) + 0.5px)); }
-.agent-groups.is-split > .agent-group:not(.is-focused) .convo-bar-name { opacity: 0.72; }
+.agent-groups.is-split > .agent-group-bar.is-focused { box-shadow: inset 0 2px 0 var(--term-accent-text); }
+.agent-groups.is-split > .agent-pane-view:not(.is-focused) .convo,
+.agent-groups.is-split > .agent-pane-view:not(.is-focused) .convo-bar,
+.agent-groups.is-split > .agent-group-slot:not(.is-focused) .agents-chat-empty { background: var(--split-dim); }
+.agent-groups.is-split > .agent-pane-view:not(.is-focused) .convo-scroll-wrap::after { background: linear-gradient(to bottom, transparent, var(--split-dim)); }
+.agent-groups.is-split > .agent-group-bar:not(.is-focused) .term-tab[aria-current="page"],
+.agent-groups.is-split > .agent-group-bar:not(.is-focused) .term-tab[aria-current="page"]:hover { background: var(--split-dim); color: var(--term-fg-2); }
+.agent-groups.is-split > .agent-group-bar:not(.is-focused) .term-tab[aria-current="page"]::before { background: radial-gradient(circle at 0 0, transparent var(--tab-r), var(--split-dim) calc(var(--tab-r) + 0.5px)); }
+.agent-groups.is-split > .agent-group-bar:not(.is-focused) .term-tab[aria-current="page"]::after { background: radial-gradient(circle at 100% 0, transparent var(--tab-r), var(--split-dim) calc(var(--tab-r) + 0.5px)); }
+.agent-groups.is-split > .agent-pane-view:not(.is-focused) .convo-bar-name { opacity: 0.72; }
 .agent-groups.is-split .convo-bar { gap: 6px; padding: 8px 12px; }
 .agent-groups.is-split .convo-bar-where,
 .agent-groups.is-split .convo-bar-dur,
@@ -1118,7 +1147,7 @@ html.term-dark .overlay, html.term-dark .menu, html.term-dark .toast {
 .agent-groups.is-split.is-split-col .convo-col { padding: 12px 16px 16px; }
 .agent-groups.is-split .convo-dock { padding: 0 12px 6px; }
 @media (forced-colors: active) {
-  .agent-groups.is-split > .agent-group.is-focused > .agent-group-bar { box-shadow: inset 0 2px 0 Highlight; }
+  .agent-groups.is-split > .agent-group-bar.is-focused { box-shadow: inset 0 2px 0 Highlight; }
 }
 
 /* Tab drag-to-split & cross-group move indicators */

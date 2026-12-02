@@ -335,6 +335,9 @@ export type LegacyWorkspaceHints = {
   splitDir?: string | null
   splitPctRow?: string | number | null
   splitPctCol?: string | number | null
+  // Per-window view state from sessionStorage (only applied for v2 loads).
+  windowFocusedGroupId?: string | null
+  windowGroupFronts?: Record<string, string | null> | null
 }
 
 export const DEFAULT_GROUP_ID = 'g1'
@@ -1062,6 +1065,140 @@ export function serializeWorkspace<T extends AgentTabLike>(
   }
 }
 
+// Canonical signature of the cross-window shared workspace state. Excludes
+// window-local view state (`focusedGroupId` and per-group active `front` tab)
+// so two windows viewing different groups/tabs never ping-pong localStorage.
+export function sharedWorkspaceSignature<T extends AgentTabLike>(
+  user: number,
+  state: AgentWorkspaceState<T>,
+): string {
+  const clean = normalizeWorkspace(state)
+  return JSON.stringify({
+    v: 2,
+    user,
+    groups: clean.groups.map((g) => ({ id: g.id, tabs: g.tabs })),
+    direction: clean.direction,
+    ratioRow: clean.ratioRow,
+    ratioCol: clean.ratioCol,
+  })
+}
+
+// Merge an incoming workspace update from another browser window while keeping
+// this window's focused group and each group's active tab when still present.
+export function mergeRemoteWorkspace<T extends AgentTabLike>(
+  localState: AgentWorkspaceState<T>,
+  remoteState: AgentWorkspaceState<T>,
+): AgentWorkspaceState<T> {
+  const cleanRemote = normalizeWorkspace(remoteState)
+  const mergedGroups = cleanRemote.groups.map((g) => {
+    const prev = localState.groups.find((x) => x.id === g.id)
+    const keptFront = prev?.front && g.tabs.some((t) => t.id === prev.front) ? prev.front : g.front
+    return { ...g, front: keptFront }
+  })
+  const keptFocus = mergedGroups.some((g) => g.id === localState.focusedGroupId)
+    ? localState.focusedGroupId
+    : cleanRemote.focusedGroupId
+  return {
+    ...cleanRemote,
+    groups: mergedGroups,
+    focusedGroupId: keptFocus,
+  }
+}
+
+// Decide whether a workspace state transition should write to shared
+// localStorage: remote storage updates never echo back, and local updates that
+// do not change the shared payload (e.g. switching focused group or active tab)
+// skip writing altogether.
+export function shouldPersistWorkspace<T extends AgentTabLike>(
+  lastSharedSig: string | null,
+  user: number,
+  nextState: AgentWorkspaceState<T>,
+  fromRemote: boolean,
+): { write: boolean; nextSharedSig: string } {
+  const nextSharedSig = sharedWorkspaceSignature(user, nextState)
+  if (fromRemote || lastSharedSig === nextSharedSig) {
+    return { write: false, nextSharedSig }
+  }
+  return { write: true, nextSharedSig }
+}
+
+// Guard for React capture-phase focus/pointer handlers on an editor group:
+// portaled subtrees (e.g. shared sidebar in .wb-side-slot, ⌘P picker/dialogs)
+// bubble synthetic React events through their logical React parent even though
+// their DOM nodes live outside the group element. Only switch focused group
+// when the event target is actually contained inside the group's DOM element.
+export function shouldFocusGroupOnEvent(
+  groupEl: { contains(node: unknown): boolean } | null,
+  target: unknown,
+): boolean {
+  if (!groupEl || !target || typeof target !== 'object') return false
+  return groupEl.contains(target)
+}
+
+// During v1 -> v2 migration, if the browser URL still points to a session/pane
+// (e.g. primary pane A while legacy v1 had focus='secondary' on B), activate
+// that tab inside its own group WITHOUT overriding the migrated focusedGroupId.
+export function reconcileMigratedUrlPick<T extends AgentTabLike>(
+  state: AgentWorkspaceState<T>,
+  urlPick: { s: string; pane?: string },
+): { state: AgentWorkspaceState<T>; matched: boolean; matchedGroupId?: string; matchedTabId?: string } {
+  for (const g of state.groups) {
+    const hit = g.tabs.find(
+      (t) =>
+        t.s === urlPick.s &&
+        (urlPick.pane === undefined ? true : (t.pane ?? '') === urlPick.pane),
+    )
+    if (hit) {
+      if (g.front === hit.id) {
+        return { state, matched: true, matchedGroupId: g.id, matchedTabId: hit.id }
+      }
+      const nextGroups = state.groups.map((grp) =>
+        grp.id === g.id ? { ...grp, front: hit.id } : grp,
+      )
+      return {
+        state: { ...state, groups: nextGroups },
+        matched: true,
+        matchedGroupId: g.id,
+        matchedTabId: hit.id,
+      }
+    }
+  }
+  return { state, matched: false }
+}
+
+// Once sessions load after a v1 -> v2 migration with an unresolved URL pick:
+// - If the URL target is already open in some group, sync its metadata and
+//   activate it inside that group WITHOUT changing the migrated focusedGroupId.
+// - Otherwise (truly not open anywhere), open it in the migrated focused group.
+export function reconcileMigratedUrlTarget<T extends AgentTabLike>(
+  state: AgentWorkspaceState<T>,
+  target: OpenAgentTabTarget,
+  makeId: () => string,
+): { state: AgentWorkspaceState<T>; matchedExisting: boolean; changed: boolean } {
+  const found = findAgentInWorkspace(state, target.key)
+  if (found) {
+    const { group, tab, tabIndex } = found
+    const needSync = tab.s !== target.s || (tab.pane ?? '') !== (target.pane ?? '')
+    const needFront = group.front !== tab.id
+    if (!needSync && !needFront) {
+      return { state, matchedExisting: true, changed: false }
+    }
+    const updatedTab: T = needSync ? { ...tab, s: target.s, pane: target.pane } : tab
+    const nextGroups = state.groups.map((g) => {
+      if (g.id !== group.id) return g
+      const nextTabs = updatedTab === tab ? g.tabs : g.tabs.map((x, i) => (i === tabIndex ? updatedTab : x))
+      return { ...g, tabs: nextTabs, front: updatedTab.id }
+    })
+    return {
+      state: { ...state, groups: nextGroups },
+      matchedExisting: true,
+      changed: true,
+    }
+  }
+  const opened = openAgentInWorkspace(state, target, 'preview', makeId)
+  return { state: opened.state, matchedExisting: false, changed: opened.changed }
+}
+
 function inferSplitTabMeta<T extends AgentTabLike>(
   owner: T,
   splitKey: string,
@@ -1113,9 +1250,23 @@ export function deserializeWorkspace<T extends AgentTabLike>(
 
   // V2 editor-group format
   if (obj.v === 2 && Array.isArray(obj.groups)) {
+    const rawGroups = (obj.groups as AgentTabGroup<T>[]).map((g) => {
+      if (!g || typeof g !== 'object' || typeof g.id !== 'string') return g
+      const winFront = legacy.windowGroupFronts?.[g.id]
+      if (typeof winFront === 'string' && winFront) {
+        return { ...g, front: winFront }
+      }
+      return g
+    })
+    const preferredFocus =
+      typeof legacy.windowFocusedGroupId === 'string' && legacy.windowFocusedGroupId
+        ? legacy.windowFocusedGroupId
+        : typeof obj.focusedGroupId === 'string'
+          ? obj.focusedGroupId
+          : DEFAULT_GROUP_ID
     const state = normalizeWorkspace<T>({
-      groups: obj.groups as AgentTabGroup<T>[],
-      focusedGroupId: typeof obj.focusedGroupId === 'string' ? obj.focusedGroupId : DEFAULT_GROUP_ID,
+      groups: rawGroups,
+      focusedGroupId: preferredFocus,
       direction: obj.direction === 'col' ? 'col' : 'row',
       ratioRow: clampSplitRatio(obj.ratioRow ?? legacy.splitPctRow),
       ratioCol: clampSplitRatio(obj.ratioCol ?? legacy.splitPctCol),
@@ -1124,14 +1275,16 @@ export function deserializeWorkspace<T extends AgentTabLike>(
   }
 
   // Legacy V1 flat tabs format: `{ user, tabs: AgentTab[] }` where tabs may
-  // carry per-tab `split` and `focus` fields.
+  // carry per-tab `split` and `focus` fields (including chained splits A->B->C).
   if (!Array.isArray(obj.tabs)) return null
   const validLegacy = (obj.tabs as unknown[]).filter(
     (x): x is T =>
       !!x &&
       typeof x === 'object' &&
       typeof (x as AgentTabLike).id === 'string' &&
+      (x as AgentTabLike).id.length > 0 &&
       typeof (x as AgentTabLike).key === 'string' &&
+      (x as AgentTabLike).key.length > 0 &&
       typeof (x as AgentTabLike).s === 'string',
   )
 
@@ -1152,6 +1305,27 @@ export function deserializeWorkspace<T extends AgentTabLike>(
     }
   }
 
+  const usedIds = new Set<string>(validLegacy.map((x) => x.id))
+  let fallbackSeq = 0
+  const safeMakeId = (): string => {
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const candidate = makeId()
+      if (candidate && !usedIds.has(candidate)) {
+        usedIds.add(candidate)
+        return candidate
+      }
+    }
+    let candidate = `mig-${++fallbackSeq}`
+    while (usedIds.has(candidate)) candidate = `mig-${++fallbackSeq}`
+    usedIds.add(candidate)
+    return candidate
+  }
+
+  const byKey = new Map<string, T>()
+  for (const tab of validLegacy) {
+    if (!byKey.has(tab.key)) byKey.set(tab.key, tab)
+  }
+
   const frontTab =
     (legacy.frontId ? validLegacy.find((x) => x.id === legacy.frontId) : undefined) ?? validLegacy[0]
   const activeSplitKey =
@@ -1160,28 +1334,46 @@ export function deserializeWorkspace<T extends AgentTabLike>(
       : null
 
   if (activeSplitKey) {
-    // Active front tab was split: evolve into 2 editor groups so the user keeps
-    // their side-by-side view and loses zero tabs (including any background tab splits).
-    const existingSplitTab = validLegacy.find((x) => x.key === activeSplitKey)
+    // Active front tab was split: walk the foreground split chain (e.g. A->B->C)
+    // into group 2 so the chain stays together on the split side, put all other
+    // independent tabs into group 1, and append any remaining unrepresented
+    // split targets from background tabs to the end of group 1.
+    // Guarantee: afterKeys === union(tab.key, tab.split) with zero duplicates.
     const g1Tabs: T[] = []
     const g2Tabs: T[] = []
-    const seenKeys = new Set<string>()
+    const placedKeys = new Set<string>()
+    const g2Keys = new Set<string>()
 
-    const secondaryFrontTab: T = existingSplitTab
-      ? stripLegacySplit(existingSplitTab)
-      : inferSplitTabMeta(frontTab, activeSplitKey, makeId)
-    g2Tabs.push(secondaryFrontTab)
-    seenKeys.add(secondaryFrontTab.key)
+    let chainOwner: T = frontTab
+    let nextKey: string | undefined = activeSplitKey
+    while (nextKey && nextKey !== frontTab.key && !g2Keys.has(nextKey)) {
+      g2Keys.add(nextKey)
+      placedKeys.add(nextKey)
+      const existing = byKey.get(nextKey)
+      if (existing) {
+        g2Tabs.push(stripLegacySplit(existing))
+        chainOwner = existing
+        nextKey =
+          typeof existing.split === 'string' && existing.split && existing.split !== existing.key
+            ? existing.split
+            : undefined
+      } else {
+        g2Tabs.push(inferSplitTabMeta(chainOwner, nextKey, safeMakeId))
+        break
+      }
+    }
 
     for (const tab of validLegacy) {
-      if (existingSplitTab && tab.id === existingSplitTab.id) continue
-      if (!seenKeys.has(tab.key)) {
+      if (!placedKeys.has(tab.key)) {
         g1Tabs.push(stripLegacySplit(tab))
-        seenKeys.add(tab.key)
+        placedKeys.add(tab.key)
       }
-      if (typeof tab.split === 'string' && tab.split && tab.split !== tab.key && !seenKeys.has(tab.split)) {
-        g2Tabs.push(inferSplitTabMeta(tab, tab.split, makeId))
-        seenKeys.add(tab.split)
+    }
+
+    for (const tab of validLegacy) {
+      if (typeof tab.split === 'string' && tab.split && !placedKeys.has(tab.split)) {
+        g1Tabs.push(inferSplitTabMeta(tab, tab.split, safeMakeId))
+        placedKeys.add(tab.split)
       }
     }
 
@@ -1191,7 +1383,7 @@ export function deserializeWorkspace<T extends AgentTabLike>(
     const state = normalizeWorkspace<T>({
       groups: [
         { id: g1Id, tabs: g1Tabs, front: frontTab.id },
-        { id: g2Id, tabs: g2Tabs, front: secondaryFrontTab.id },
+        { id: g2Id, tabs: g2Tabs, front: g2Tabs[0]?.id ?? null },
       ],
       focusedGroupId,
       direction,
@@ -1201,22 +1393,21 @@ export function deserializeWorkspace<T extends AgentTabLike>(
     return { state, migrated: true }
   }
 
-  // Front tab was not split: migrate to 1 group, preserving any background
-  // tabs' legacy `split` references as regular tabs right after their owner so
-  // no agent is silently dropped.
+  // Front tab was not split: migrate to 1 group, preserving all independent
+  // tabs first and appending any split-only targets (including chains) at the
+  // end of group 1 so zero keys are ever lost.
   const g1Tabs: T[] = []
-  const seenKeys = new Set<string>()
+  const placedKeys = new Set<string>()
   for (const tab of validLegacy) {
-    if (!seenKeys.has(tab.key)) {
+    if (!placedKeys.has(tab.key)) {
       g1Tabs.push(stripLegacySplit(tab))
-      seenKeys.add(tab.key)
+      placedKeys.add(tab.key)
     }
-    if (typeof tab.split === 'string' && tab.split && tab.split !== tab.key && !seenKeys.has(tab.split)) {
-      // Only create an inferred tab if that split key is not already represented by another tab in validLegacy.
-      if (!validLegacy.some((other) => other.key === tab.split)) {
-        g1Tabs.push(inferSplitTabMeta(tab, tab.split, makeId))
-        seenKeys.add(tab.split)
-      }
+  }
+  for (const tab of validLegacy) {
+    if (typeof tab.split === 'string' && tab.split && !placedKeys.has(tab.split)) {
+      g1Tabs.push(inferSplitTabMeta(tab, tab.split, safeMakeId))
+      placedKeys.add(tab.split)
     }
   }
   const state = normalizeWorkspace<T>({

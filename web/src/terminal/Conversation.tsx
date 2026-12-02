@@ -308,6 +308,7 @@ export function ConversationView({
   onStop,
   stop,
   side,
+  selfRow,
   peerTitles,
   onOpenPeer,
   active = true,
@@ -361,6 +362,7 @@ export function ConversationView({
   onStop?: () => void // (it works: press Esc in its pane)
   stop?: string // what became of the last stop pressed, to say
   side?: { rows: ConvoListRow[] } // the agents to go to: beside the thread where there is room, else from the bar
+  selfRow?: ConvoListRow // this pane's own list row (keeps pane header/title independent of sidebar's focused-group highlight)
   peerTitles?: ReadonlyMap<string, string> // sidebar-computed titles keyed by peerTargetKey(sessionId, pane)
   onOpenPeer?: (sessionId: string, pane: string | undefined, how?: PeerPickHow) => void // open a backend-verified live Corral peer session/pane
   active?: boolean // (its tab is the one shown: polling & live updates run)
@@ -1948,7 +1950,7 @@ export function ConversationView({
   // (Its name as the list names its row — the workspace's or pane's name first, the
   // session's title under it — so the bar and the list say one thing: 11-13, the
   // bar had them the other way round. Where the list has no row of it, as before.)
-  const rowShown = side?.rows.find((r) => r.current)
+  const rowShown = selfRow ?? side?.rows.find((r) => r.current)
   const name = rowShown ? [rowShown.title, rowShown.where].filter(Boolean) : agent ? [agent.title, agent.where].filter(Boolean) : []
   // What is read in, as a Markdown file to keep (see convoExport).
   const toast = useToast()
@@ -2020,7 +2022,7 @@ export function ConversationView({
     [convo.peers, peerTitles, convo.okAt, convo.failing, onOpenPeer],
   )
   const rows = side?.rows ?? []
-  const currentRow = rows.find((r) => r.current)
+  const currentRow = selfRow ?? rows.find((r) => r.current)
   const barTip = [currentRow?.title ?? name[0], currentRow?.where ?? name[1], currentRow?.sessionGroup, currentRow?.projectKey]
     .filter(Boolean)
     .filter((v, i, arr) => arr.indexOf(v) === i)
@@ -2110,7 +2112,7 @@ export function ConversationView({
   const sessionCardQuota = quotaOf || quotaWhere ? <QuotaSection quota={quotaOf} where={quotaWhere} passive active={active && !!card} /> : undefined
   const dockCardQuota = quotaOf || quotaWhere ? <QuotaSection quota={quotaOf} where={quotaWhere} passive active={dockInfoVisible} /> : undefined
   const hideDesktopLineage = !!(sideShown && !isTouchOnly)
-  const curRowForLineage = rows.find((r) => r.current)
+  const curRowForLineage = selfRow ?? rows.find((r) => r.current)
   const lineageParent = lineageBar
     ? lineageBar.parent
     : curRowForLineage?.parentKey

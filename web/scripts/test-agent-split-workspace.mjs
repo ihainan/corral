@@ -24,6 +24,7 @@ const {
   getFocusedTab,
   getVisibleGroups,
   mergeGroupsInWorkspace,
+  mergeRemoteWorkspace,
   migrateWorkspaceKey,
   moveTabInWorkspace,
   moveTabToOtherGroup,
@@ -32,10 +33,15 @@ const {
   openAgentInWorkspace,
   pinTabByKeyInWorkspace,
   pinTabInWorkspace,
+  reconcileMigratedUrlPick,
+  reconcileMigratedUrlTarget,
   resolveSplitEdgeZone,
   serializeWorkspace,
   setSplitDirectionInWorkspace,
   setSplitRatioInWorkspace,
+  sharedWorkspaceSignature,
+  shouldFocusGroupOnEvent,
+  shouldPersistWorkspace,
   splitAgentTab,
   swapGroupsInWorkspace,
   unpinTabInWorkspace,
@@ -550,6 +556,378 @@ const makeSeq = (prefix) => {
   assert.ok(agentsChatSrc.includes('getVisibleGroups('), 'AgentsChat must degrade narrow viewports via getVisibleGroups')
   assert.ok(agentsChatSrc.includes('resolveSplitEdgeZone('), 'AgentsChat must use resolveSplitEdgeZone for edge-drop splitting')
   assert.ok(agentsChatSrc.includes('role="separator"'), 'AgentsChat split resize handle must expose separator role')
+}
+
+// ============================================================================
+// 10. Review #1: Multi-window storage sync must never ping-pong localStorage
+// ============================================================================
+{
+  const user = 7
+  const base = {
+    groups: [
+      { id: 'g1', tabs: [{ id: 't1', key: 'A', s: 's1', pane: 'p1' }], front: 't1' },
+      { id: 'g2', tabs: [{ id: 't2', key: 'B', s: 's1', pane: 'p2' }], front: 't2' },
+    ],
+    focusedGroupId: 'g1',
+    direction: 'row',
+    ratioRow: 50,
+    ratioCol: 50,
+  }
+
+  let sharedStorageRaw = JSON.stringify(serializeWorkspace(user, base))
+  let writeCount = 0
+
+  const makeWindow = (initialFocus) => {
+    const res = deserializeWorkspace(sharedStorageRaw, user, { windowFocusedGroupId: initialFocus })
+    return {
+      state: res.state,
+      lastSharedSig: sharedWorkspaceSignature(user, res.state),
+      fromRemote: false,
+    }
+  }
+
+  const winA = makeWindow('g1')
+  const winB = makeWindow('g2')
+  const windows = [winA, winB]
+
+  const flushPersist = (sender) => {
+    const fromRemote = sender.fromRemote
+    sender.fromRemote = false
+    const decision = shouldPersistWorkspace(sender.lastSharedSig, user, sender.state, fromRemote)
+    sender.lastSharedSig = decision.nextSharedSig
+    if (!decision.write) return
+    const nextRaw = JSON.stringify(serializeWorkspace(user, sender.state))
+    if (nextRaw === sharedStorageRaw) return
+    sharedStorageRaw = nextRaw
+    writeCount++
+    // Deliver storage event to the other window(s).
+    for (const peer of windows) {
+      if (peer === sender) continue
+      deliverStorage(peer)
+    }
+  }
+
+  const deliverStorage = (receiver) => {
+    const incoming = deserializeWorkspace(sharedStorageRaw, user)
+    if (!incoming) return
+    receiver.state = mergeRemoteWorkspace(receiver.state, incoming.state)
+    receiver.fromRemote = true
+    receiver.lastSharedSig = sharedWorkspaceSignature(user, incoming.state)
+    flushPersist(receiver)
+  }
+
+  // 10a. Two windows with different focusedGroupId exchanging storage events produce 0 writes.
+  deliverStorage(winA)
+  deliverStorage(winB)
+  deliverStorage(winA)
+  deliverStorage(winB)
+  assert.equal(writeCount, 0, 'idle cross-window storage events must cause 0 localStorage writes')
+  assert.equal(winA.state.focusedGroupId, 'g1', 'winA keeps its own focus')
+  assert.equal(winB.state.focusedGroupId, 'g2', 'winB keeps its own focus')
+
+  // 10b. Switching focus in either window is window-local and causes 0 localStorage writes.
+  winA.state = focusGroupInWorkspace(winA.state, 'g2').state
+  flushPersist(winA)
+  winB.state = focusGroupInWorkspace(winB.state, 'g1').state
+  flushPersist(winB)
+  assert.equal(writeCount, 0, 'focus switches must not write shared localStorage')
+
+  // 10c. Opening a real new tab in winA writes ONCE; winB syncs without echoing back.
+  winA.state = openAgentInWorkspace(winA.state, { key: 'C', s: 's1', pane: 'p3' }, 'pinned', () => 't3').state
+  flushPersist(winA)
+  assert.equal(writeCount, 1, 'shared tab change must write exactly once with 0 echo writes')
+  assert.equal(flattenWorkspaceTabs(winB.state).some((x) => x.key === 'C'), true, 'winB received new tab C')
+  assert.equal(winB.state.focusedGroupId, 'g1', 'winB kept its own focused group')
+}
+
+// ============================================================================
+// 11. Review #2: v1 chained split migration (A->B->C) & universal key invariant
+// ============================================================================
+{
+  // 11a. Explicit chained split: A.split=B, B.split=C (C has no standalone tab).
+  const chained = JSON.stringify({
+    user: 42,
+    tabs: [
+      { id: 'tA', key: '1||pA', s: 's1', pane: 'pA', split: '1||pB', focus: 'primary' },
+      { id: 'tB', key: '1||pB', s: 's1', pane: 'pB', split: '1||pC' },
+      { id: 'tD', key: '1||pD', s: 's1', pane: 'pD', split: '1||pE' },
+    ],
+  })
+  const mig = deserializeWorkspace(chained, 42, { frontId: 'tA' }, makeSeq('m-'))
+  assert.ok(mig && mig.migrated)
+  assert.equal(mig.state.groups.length, 2)
+  // Foreground chain B -> C lands in group 2; background split E appends to end of group 1.
+  assert.deepEqual(mig.state.groups[1].tabs.map((x) => x.key), ['1||pB', '1||pC'])
+  assert.equal(mig.state.groups[1].front, 'tB')
+  assert.deepEqual(mig.state.groups[0].tabs.map((x) => x.key), ['1||pA', '1||pD', '1||pE'])
+  assert.equal(mig.state.groups[0].front, 'tA')
+
+  // 11b. Universal invariant over enumerated & randomized v1 topologies:
+  // every key present in tabs[].key U tabs[].split MUST survive migration with zero duplicates.
+  const topologies = [
+    // Cycle A->B->A
+    [
+      { id: '1', key: 'A', s: 's1', split: 'B', focus: 'secondary' },
+      { id: '2', key: 'B', s: 's1', split: 'A' },
+    ],
+    // 3-cycle A->B->C->A
+    [
+      { id: '1', key: 'A', s: 's1', split: 'B' },
+      { id: '2', key: 'B', s: 's1', split: 'C' },
+      { id: '3', key: 'C', s: 's1', split: 'A' },
+    ],
+    // Deep chain A->B->C->D->E where only A, B, C have tabs
+    [
+      { id: '1', key: '1||A', s: 's1', pane: 'A', split: '1||B', focus: 'secondary' },
+      { id: '2', key: '1||B', s: 's1', pane: 'B', split: '1||C' },
+      { id: '3', key: '1||C', s: 's1', pane: 'C', split: '1||D' },
+    ],
+    // Self-split + diamond
+    [
+      { id: '1', key: 'A', s: 's1', split: 'A' },
+      { id: '2', key: 'B', s: 's1', split: 'X' },
+      { id: '3', key: 'C', s: 's1', split: 'X' },
+    ],
+    // Duplicate key tabs with distinct split targets
+    [
+      { id: '1', key: 'A', s: 's1', split: 'B' },
+      { id: '2', key: 'A', s: 's1', split: 'C' },
+      { id: '3', key: 'B', s: 's1', split: 'D' },
+    ],
+  ]
+
+  // Deterministic PRNG for 200 random v1 layouts (varying front, focus, chains, cycles, splits).
+  let seed = 0x12345678
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0
+    return seed / 0x100000000
+  }
+  const keyPool = ['1||k0', '1||k1', '1||k2', '1||k3', '1||k4', '2|tmux|t5', '2|tmux|t6', '3||k7']
+  for (let trial = 0; trial < 200; trial++) {
+    const count = 1 + Math.floor(rand() * 6)
+    const arr = []
+    for (let i = 0; i < count; i++) {
+      const key = keyPool[Math.floor(rand() * keyPool.length)]
+      const hasSplit = rand() < 0.65
+      const split = hasSplit ? keyPool[Math.floor(rand() * keyPool.length)] : undefined
+      const focus = hasSplit ? (rand() < 0.5 ? 'secondary' : 'primary') : undefined
+      arr.push({ id: `id-${i}`, key, s: 's1', ...(split ? { split } : {}), ...(focus ? { focus } : {}) })
+    }
+    topologies.push(arr)
+  }
+
+  for (let idx = 0; idx < topologies.length; idx++) {
+    const legacyTabs = topologies[idx]
+    for (const frontCandidate of [null, legacyTabs[0]?.id, legacyTabs[legacyTabs.length - 1]?.id]) {
+      // Deliberately return colliding IDs to also verify safeMakeId collision protection.
+      const res = deserializeWorkspace(
+        { user: 1, tabs: legacyTabs },
+        1,
+        { frontId: frontCandidate },
+        () => 'id-0',
+      )
+      assert.ok(res && res.migrated, `topology #${idx} must migrate`)
+      const expectedKeys = new Set()
+      for (const tab of legacyTabs) {
+        expectedKeys.add(tab.key)
+        if (tab.split) expectedKeys.add(tab.split)
+      }
+      const flat = flattenWorkspaceTabs(res.state)
+      const actualKeys = new Set(flat.map((x) => x.key))
+      const actualIds = new Set(flat.map((x) => x.id))
+      for (const k of expectedKeys) {
+        assert.equal(actualKeys.has(k), true, `topology #${idx} lost key ${k}`)
+      }
+      assert.equal(actualKeys.size, flat.length, `topology #${idx} produced duplicate keys`)
+      assert.equal(actualIds.size, flat.length, `topology #${idx} produced duplicate tab ids`)
+      assert.equal(res.state.groups.some((g) => g.id === res.state.focusedGroupId), true)
+      for (const g of res.state.groups) {
+        if (g.tabs.length > 0) {
+          assert.equal(g.tabs.some((t) => t.id === g.front), true)
+        }
+        for (const t of g.tabs) {
+          assert.equal('split' in t, false)
+          assert.equal('focus' in t, false)
+        }
+      }
+    }
+  }
+}
+
+// ============================================================================
+// 12. Review #3: Portal-safe focus capture (sidebar & ⌘P do not steal focus)
+// ============================================================================
+{
+  const insideNode = { tag: 'div' }
+  const sidebarRowNode = { tag: 'button' }
+  const sidebarSearchInput = { tag: 'input' }
+  const groupEl = {
+    contains: (node) => node === insideNode,
+  }
+
+  assert.equal(shouldFocusGroupOnEvent(groupEl, insideNode), true, 'real interaction inside group DOM focuses that group')
+  assert.equal(shouldFocusGroupOnEvent(groupEl, sidebarRowNode), false, 'portaled sidebar click must not switch focus to left group')
+  assert.equal(shouldFocusGroupOnEvent(groupEl, sidebarSearchInput), false, '⌘P focusing portaled sidebar search must not switch focus')
+  assert.equal(shouldFocusGroupOnEvent(groupEl, null), false)
+  assert.equal(shouldFocusGroupOnEvent(null, insideNode), false)
+
+  const agentsChatSrc = readSrc('../src/pages/AgentsChat.tsx')
+  assert.ok(
+    agentsChatSrc.includes('shouldFocusGroupOnEvent(e.currentTarget, e.target)'),
+    'AgentsChat must guard capture-phase group focus with DOM containment',
+  )
+}
+
+// ============================================================================
+// 13. Review #4: Cross-group tab move keeps live view & does not destroy KeptBox
+// ============================================================================
+{
+  const agentsChatSrc = readSrc('../src/pages/AgentsChat.tsx')
+  assert.equal(
+    agentsChatSrc.includes('`${g.id}:${matchedTabId}`'),
+    false,
+    'drawn map key must not include groupId (would unmount view & abort uploads on move)',
+  )
+  assert.ok(
+    agentsChatSrc.includes('<Activity key={tabId}'),
+    'kept Activity views must be keyed strictly by tabId in one flat container',
+  )
+  assert.ok(
+    agentsChatSrc.includes('const found = findTabInWorkspace(workspace, tabId)'),
+    'drawn pruning must check across all groups so moved tabs are never destroyed',
+  )
+
+  // Simulate drawn map lifecycle across split + cross-group move + close:
+  const ws0 = {
+    groups: [
+      {
+        id: 'g1',
+        tabs: [
+          { id: 't1', key: 'A', s: 's1' },
+          { id: 't2', key: 'B', s: 's1' },
+        ],
+        front: 't1',
+      },
+    ],
+    focusedGroupId: 'g1',
+    direction: 'row',
+    ratioRow: 50,
+    ratioCol: 50,
+  }
+  const kept = new Map([
+    ['t1', { tabId: 't1', key: 'A s1', box: { id: 1 } }],
+    ['t2', { tabId: 't2', key: 'B s1', box: { id: 2 } }],
+  ])
+  const letGoIds = []
+  const prune = (ws) => {
+    for (const [tabId, v] of [...kept.entries()]) {
+      const found = flattenWorkspaceTabs(ws).find((t) => t.id === tabId)
+      if (!found || !v.key.startsWith(found.key + ' ')) {
+        letGoIds.push(tabId)
+        kept.delete(tabId)
+      }
+    }
+  }
+
+  // Split t2 into g2 -> neither t1 nor t2 is destroyed!
+  const ws1 = splitAgentTab(ws0, 't2', 'row', () => 'g2').state
+  prune(ws1)
+  assert.deepEqual(letGoIds, [], 'splitting a tab must not destroy its view/box')
+  assert.equal(kept.get('t2')?.box.id, 2)
+
+  // Move t2 back into g1 -> still not destroyed!
+  const ws2 = moveTabToOtherGroup(ws1, 't2').state
+  prune(ws2)
+  assert.deepEqual(letGoIds, [], 'moving a tab across groups must not destroy its view/box')
+  assert.equal(kept.get('t2')?.box.id, 2)
+
+  // Actually closing t2 destroys t2's box!
+  const ws3 = closeTabsInWorkspace(ws2, new Set(['t2'])).state
+  prune(ws3)
+  assert.deepEqual(letGoIds, ['t2'], 'closing a tab releases its kept view/box')
+}
+
+// ============================================================================
+// 14. Review #5: Each group header shows its own agent, sidebar follows focus
+// ============================================================================
+{
+  const convoSrc = readSrc('../src/terminal/Conversation.tsx')
+  assert.ok(convoSrc.includes('const rowShown = selfRow ?? side?.rows.find((r) => r.current)'), 'ConversationView must use selfRow for pane title')
+  assert.ok(convoSrc.includes('const currentRow = selfRow ?? rows.find((r) => r.current)'), 'ConversationView must use selfRow for currentRow')
+  assert.ok(convoSrc.includes('const curRowForLineage = selfRow ?? rows.find((r) => r.current)'), 'ConversationView must use selfRow for lineage')
+
+  const agentsChatSrc = readSrc('../src/pages/AgentsChat.tsx')
+  assert.ok(agentsChatSrc.includes('const curLineageRow = rows.find((r) => r.key === cur.key)'), 'AgentChat must resolve own row by cur.key')
+  assert.ok(agentsChatSrc.includes('selfRow={curLineageRow}'), 'AgentChat must pass its own row as selfRow to ConversationView')
+
+  // Simulate left pane = proj, right pane = proj4 (focused):
+  const entries = [
+    { key: '1||proj', title: 'proj' },
+    { key: '1||proj4', title: 'proj4' },
+  ]
+  const focusedKey = '1||proj4'
+  const leftPaneCurKey = '1||proj'
+  const rightPaneCurKey = '1||proj4'
+  const sidebarRows = entries.map((e) => ({
+    key: e.key,
+    title: e.title,
+    current: e.key === focusedKey,
+    inSplit: e.key !== focusedKey && (e.key === leftPaneCurKey || e.key === rightPaneCurKey),
+  }))
+  const leftSelfRow = sidebarRows.find((r) => r.key === leftPaneCurKey)
+  const rightSelfRow = sidebarRows.find((r) => r.key === rightPaneCurKey)
+  assert.equal(sidebarRows.find((r) => r.current)?.title, 'proj4', 'sidebar highlights focused pane proj4')
+  assert.equal(sidebarRows.find((r) => r.inSplit)?.title, 'proj', 'sidebar marks unfocused split pane proj')
+  assert.equal(leftSelfRow?.title, 'proj', 'left pane header must still show proj, not proj4')
+  assert.equal(rightSelfRow?.title, 'proj4', 'right pane header shows proj4')
+}
+
+// ============================================================================
+// 15. Review #6: v1 migration focus='secondary' takes precedence over URL
+// ============================================================================
+{
+  const legacyV1 = JSON.stringify({
+    user: 42,
+    tabs: [
+      { id: 'tA', key: '1||pA', s: 's1', pane: 'pA', split: '1||pB', focus: 'secondary' },
+      { id: 'tC', key: '1||pC', s: 's1', pane: 'pC' },
+    ],
+  })
+  const mig = deserializeWorkspace(legacyV1, 42, { frontId: 'tA' }, () => 'tB')
+  assert.ok(mig && mig.migrated)
+  assert.equal(mig.state.focusedGroupId, 'g2')
+  assert.equal(getFocusedTab(mig.state)?.key, '1||pB')
+
+  // 15a. URL still points to primary A (normal in old v1): activates A in g1,
+  // does NOT steal focus from migrated g2 (B)!
+  const rA = reconcileMigratedUrlPick(mig.state, { s: 's1', pane: 'pA' })
+  assert.equal(rA.matched, true)
+  assert.equal(rA.state.focusedGroupId, 'g2', 'URL matching primary A must preserve migrated secondary focus')
+  assert.equal(rA.state.groups[0].front, 'tA')
+  assert.equal(getFocusedTab(rA.state)?.key, '1||pB')
+
+  // 15b. URL points to background tab C in g1: activates C in g1 without changing focus from g2!
+  const rC = reconcileMigratedUrlPick(mig.state, { s: 's1', pane: 'pC' })
+  assert.equal(rC.matched, true)
+  assert.equal(rC.state.focusedGroupId, 'g2', 'URL matching background tab C must preserve migrated secondary focus')
+  assert.equal(rC.state.groups[0].front, 'tC')
+  assert.equal(getFocusedTab(rC.state)?.key, '1||pB')
+
+  // 15c. URL with different session id (gateway restarted) resolves to existing key A:
+  // updates A's session metadata inside g1 without stealing focus from g2!
+  const rTargetExisting = reconcileMigratedUrlTarget(mig.state, { key: '1||pA', s: 's9', pane: 'pA' }, () => 'unused')
+  assert.equal(rTargetExisting.matchedExisting, true)
+  assert.equal(rTargetExisting.state.focusedGroupId, 'g2')
+  assert.equal(rTargetExisting.state.groups[0].tabs[0].s, 's9')
+  assert.equal(getFocusedTab(rTargetExisting.state)?.key, '1||pB')
+
+  // 15d. URL points to an agent NOT open in any group (e.g. direct link to Z):
+  // opens Z inside the migrated focused group (g2)!
+  const rUnopened = reconcileMigratedUrlTarget(mig.state, { key: '1||pZ', s: 's1', pane: 'pZ' }, () => 'tZ')
+  assert.equal(rUnopened.matchedExisting, false)
+  assert.equal(rUnopened.state.focusedGroupId, 'g2')
+  assert.equal(getFocusedTab(rUnopened.state)?.key, '1||pZ')
+  assert.equal(rUnopened.state.groups[1].tabs.some((t) => t.key === '1||pZ'), true)
 }
 
 console.log('agentSplitWorkspace: all tests passed')

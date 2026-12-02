@@ -76,7 +76,7 @@ import { firstShown, hideBox, keptBox, KeptView, letGoBox, modalShown, useEffect
 import { Rail, StatusBar, StatusItem, useWorkbench } from '../workbench'
 import { CorraldStatusBarItem } from '../components/CorraldStatusBarItem'
 import { isCorraldUnknownResult } from '../corraldLogic'
-import { AgentTabBar, askPickInTab, isTabsKey, newGroupId, newTabId, OPEN_PICKER, readWorkspace, takePickInTabRequest, writeFront, writeWorkspace, type AgentTab, type PickHow, type TabView } from './agentTabs'
+import { AgentTabBar, askPickInTab, isTabsKey, newGroupId, newTabId, OPEN_PICKER, readWorkspace, takePickInTabRequest, writeFront, writeWindowView, writeWorkspace, type AgentTab, type PickHow, type TabView } from './agentTabs'
 import {
   AGENT_CLOSED_EVENT,
   activateTabInWorkspace,
@@ -94,6 +94,7 @@ import {
   getVisibleGroups,
   mapWorkspaceTabs,
   mergeGroupsInWorkspace,
+  mergeRemoteWorkspace,
   migrateWorkspaceKey,
   moveTabInWorkspace,
   moveTabToOtherGroup,
@@ -101,9 +102,14 @@ import {
   openAgentInWorkspace,
   pinTabByKeyInWorkspace,
   pinTabInWorkspace,
+  reconcileMigratedUrlPick,
+  reconcileMigratedUrlTarget,
   resolveSplitEdgeZone,
   setSplitDirectionInWorkspace,
   setSplitRatioInWorkspace,
+  sharedWorkspaceSignature,
+  shouldFocusGroupOnEvent,
+  shouldPersistWorkspace,
   splitAgentTab,
   swapGroupsInWorkspace,
   unpinTabInWorkspace,
@@ -396,17 +402,57 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // each with its own tab bar and active tab. Kept per signed-in account; none ever
   // kept, the page opens as it did before tabs (last shown, else first).
   const user = useSession().me?.id ?? 0
-  const init = useRef<{ workspace: AgentWorkspaceState<AgentTab>; ever: boolean } | null>(null)
+  const init = useRef<{
+    workspace: AgentWorkspaceState<AgentTab>
+    ever: boolean
+    migrated: boolean
+    initialPick: Pick | null
+    pendingMigratedUrl: Pick | null
+    syncMigratedUrl: boolean
+  } | null>(null)
   if (!init.current) {
     const saved = readWorkspace(user)
+    let ws = saved ? saved.state : createEmptyWorkspace<AgentTab>()
+    const migrated = !!saved?.migrated
+    const urlPick = readPick(null)
+    let initialPick: Pick | null = null
+    let pendingMigratedUrl: Pick | null = null
+    let syncMigratedUrl = false
+    if (migrated && urlPick) {
+      // When upgrading from v1 (where URL stayed on primary pane even when
+      // focus='secondary'), keep the migrated focusedGroupId if URL's agent
+      // is already open in any group; only open in focused group if unopened.
+      const rec = reconcileMigratedUrlPick(ws, urlPick)
+      ws = rec.state
+      if (rec.matched) {
+        const ft = getFocusedTab(ws)
+        initialPick = ft ? { s: ft.s, pane: ft.pane, key: ft.key } : null
+        syncMigratedUrl = !!ft && (ft.s !== urlPick.s || (ft.pane ?? '') !== (urlPick.pane ?? ''))
+      } else {
+        pendingMigratedUrl = urlPick
+        initialPick = urlPick
+      }
+    } else {
+      const initFront = getFocusedTab(ws)
+      initialPick = readPick(initFront ? { s: initFront.s, pane: initFront.pane, key: initFront.key } : saved ? null : 'last')
+    }
     init.current = {
-      workspace: saved ? saved.state : createEmptyWorkspace<AgentTab>(),
+      workspace: ws,
       ever: saved !== null,
+      migrated,
+      initialPick,
+      pendingMigratedUrl,
+      syncMigratedUrl,
     }
   }
   const [workspace, setWorkspace] = useState<AgentWorkspaceState<AgentTab>>(init.current.workspace)
   const workspaceRef = useRef(workspace)
   workspaceRef.current = workspace
+  const migratedUrlPending = useRef<Pick | null>(init.current.pendingMigratedUrl)
+  const lastSharedSig = useRef<string | null>(
+    init.current.ever && !init.current.migrated ? sharedWorkspaceSignature(user, init.current.workspace) : null,
+  )
+  const fromRemoteUpdate = useRef(false)
   // (Set at once, for what follows in the same act: the state comes with the next drawing.)
   const putWorkspace = (w: AgentWorkspaceState<AgentTab>) => {
     workspaceRef.current = w
@@ -426,11 +472,29 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     return f ? tabPick(f) : hadTabs.current ? null : 'last'
   }
   useEffect(() => {
-    if (hadTabs.current) writeWorkspace(user, workspace)
+    if (!hadTabs.current) return
+    const fromRemote = fromRemoteUpdate.current
+    fromRemoteUpdate.current = false
+    const decision = shouldPersistWorkspace(lastSharedSig.current, user, workspace, fromRemote)
+    lastSharedSig.current = decision.nextSharedSig
+    if (decision.write) writeWorkspace(user, workspace)
   }, [workspace, user])
+  useEffect(() => {
+    if (hadTabs.current) writeWindowView(workspace)
+  }, [workspace])
   useEffect(() => writeFront(front), [front])
-  // Another window of this account changed the workspace: keep this window's
-  // focused group and each group's front tab when still present.
+  // If v1 migration preserved focus='secondary' while browser URL still named
+  // the primary pane, update the URL to the focused group's tab once active.
+  const syncedMigratedUrl = useRef(false)
+  useEffect(() => {
+    if (!active || !init.current?.syncMigratedUrl || syncedMigratedUrl.current) return
+    syncedMigratedUrl.current = true
+    const ft = getFocusedTab(workspaceRef.current)
+    if (ft && ft.s) navigate(chatAddress(tabPick(ft)), true, history.state)
+  }, [active])
+  // Another window of this account changed the workspace: update local state
+  // without echoing back to localStorage, preserving this window's focused group
+  // and per-group active tabs when still present.
   const fromOther = useRef<(w: AgentWorkspaceState<AgentTab>) => void>(() => {})
   useEffect(() => {
     const on = (e: StorageEvent) => {
@@ -442,10 +506,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     return () => window.removeEventListener('storage', on)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user])
-  const [pick, setPick] = useState<Pick | null>(() => {
-    const initFront = getFocusedTab(init.current!.workspace)
-    return readPick(initFront ? tabPick(initFront) : init.current!.ever ? null : 'last')
-  })
+  const [pick, setPick] = useState<Pick | null>(() => init.current!.initialPick)
   // The entry key of the one picked last (an address names only its session and pane).
   const pickKey = useRef<Pick | null>(pick?.key ? pick : null)
   const keyOf = (p: Pick) => (pickKey.current && pickKey.current.s === p.s && (pickKey.current.pane ?? '') === (p.pane ?? '') ? pickKey.current.key : p.key)
@@ -735,9 +796,22 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // Keep the workspace aligned with what is shown (URL navigation, ⌘K palette,
   // notifications, back/forward, initial load): if already open in any group,
   // switch focus to that group; otherwise open in the focused group's preview tab.
+  // After a v1 migration with an unresolved URL pick, existing tabs are activated
+  // in their own group without overriding the migrated focusedGroupId.
   useEffect(() => {
     if (!cur || (stack && screen === 'list')) return
     const ws = workspaceRef.current
+    if (migratedUrlPending.current) {
+      migratedUrlPending.current = null
+      const rec = reconcileMigratedUrlTarget(ws, { key: cur.key, s: cur.s.id, pane: cur.pane }, newTabId)
+      if (rec.changed) putWorkspace(rec.state)
+      if (rec.matchedExisting) {
+        const ft = getFocusedTab(rec.state)
+        if (ft && ft.key !== cur.key) syncPickToTab(ft)
+        else if (ft && activeRef.current) navigate(chatAddress(tabPick(ft)), true, history.state)
+      }
+      return
+    }
     const f = getFocusedTab(ws)
     if (f && f.key === cur.key) {
       if (f.s !== cur.s.id || (f.pane ?? '') !== (cur.pane ?? '')) {
@@ -769,14 +843,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   fromOther.current = (incoming) => {
     const curWs = workspaceRef.current
     const wasFront = getFocusedTab(curWs)
-    // Preserve this window's focused group and each group's front tab when still present.
-    const mergedGroups = incoming.groups.map((g) => {
-      const prev = curWs.groups.find((x) => x.id === g.id)
-      const keptFront = prev?.front && g.tabs.some((t) => t.id === prev.front) ? prev.front : g.front
-      return { ...g, front: keptFront }
-    })
-    const keptFocus = mergedGroups.some((g) => g.id === curWs.focusedGroupId) ? curWs.focusedGroupId : incoming.focusedGroupId
-    const merged: AgentWorkspaceState<AgentTab> = { ...incoming, groups: mergedGroups, focusedGroupId: keptFocus }
+    const merged = mergeRemoteWorkspace(curWs, incoming)
+    fromRemoteUpdate.current = true
+    lastSharedSig.current = sharedWorkspaceSignature(user, incoming)
     putWorkspace(merged)
     const nextFront = getFocusedTab(merged)
     if (nextFront && (!wasFront || nextFront.key !== wasFront.key || nextFront.id !== wasFront.id)) {
@@ -931,10 +1000,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, unresolved, pickIsFront])
-  type Drawn = { groupId: string; tabId: string; el: ReactNode; key: string; seen: number; box: KeptBox }
-  // (The kept views as last put on the page, keyed by `${groupId}:${tabId}`. A drawing
-  // works out the next from it — what stays, what is let go — and only its commit makes
-  // them so.)
+  type Drawn = { tabId: string; el: ReactNode; key: string; seen: number; box: KeptBox }
+  // (The kept views as last put on the page, keyed strictly by `tabId` (never groupId)
+  // so splitting, cross-group moves, and collapsing preserve live React state & in-flight uploads.)
   const drawn = useRef(new Map<string, Drawn>())
   const drawing = useRef<{ next: Map<string, Drawn>; gone: KeptBox[]; visibleIds: Set<string> } | null>(null)
   useLayoutEffect(() => {
@@ -1389,9 +1457,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const sidebarOwnerGroupId = visibleGroups.find((g) => !!groupEntries.get(g.id))?.id ?? null
   const focusedEntry = groupEntries.get(focusedGroup.id)
 
-  // Resizable splitter drag state for 2-group split layout.
+  // Resizable splitter drag state for 2-group split layout (CSS Grid --split-pct).
   const groupsEl = useRef<HTMLDivElement>(null)
-  const firstGroupEl = useRef<HTMLDivElement>(null)
   const activeSplitPct = getActiveSplitRatio(workspace)
   const splitIsCol = workspace.direction === 'col'
   const splitDrag = useRef<{ id: number; pos: number; pct: number; span: number; to: number; col: boolean; frame: number } | null>(null)
@@ -1402,7 +1469,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     cancelAnimationFrame(d.frame)
     const finalPct = clampSplitRatio(keep ? d.to : d.pct)
     setSplitRatio(finalPct, d.col ? 'col' : 'row')
-    if (firstGroupEl.current) firstGroupEl.current.style.flex = `0 0 ${finalPct}%`
+    groupsEl.current?.style.setProperty('--split-pct', `${finalPct}%`)
   }
   useEffect(() => {
     if (!isSplitVisible && splitDrag.current) {
@@ -1760,51 +1827,54 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     )
   }
 
-  // Per-group kept conversation views (<Activity>): each visible group renders its
-  // active tab visible and previously visited tabs hidden so switching tabs or
-  // groups is instant. Total kept views across groups are bounded by DRAWN_MAX.
+  // Kept conversation views (<Activity>), keyed strictly by `tabId` and rendered
+  // in a single flat pool inside `.agent-groups` (positioned into slot 0 or slot 1
+  // via CSS Grid). Moving a tab across groups, splitting, or collapsing never
+  // unmounts the view or cancels in-flight uploads.
   const next = new Map(drawn.current)
   const goneBoxes: KeptBox[] = []
   const visibleIds = new Set<string>()
-  const activeBodyByGroup = new Map<string, { drawnKey: string | null; node: ReactNode }>()
-  const letGo = (dk: string) => {
-    const d = next.get(dk)
+  const visibleSlotByTabId = new Map<string, { slotIndex: number; groupId: string; isFocused: boolean; node: ReactNode }>()
+  const activeBodyByGroup = new Map<string, { tabId: string | null; node: ReactNode }>()
+  const letGo = (tabId: string) => {
+    const d = next.get(tabId)
     if (d) goneBoxes.push(d.box)
-    next.delete(dk)
+    next.delete(tabId)
   }
 
-  for (const g of visibleGroups) {
+  for (let idx = 0; idx < visibleGroups.length; idx++) {
+    const g = visibleGroups[idx]
     const gEntry = groupEntries.get(g.id)
     const gFrontTab = g.tabs.find((x) => x.id === g.front)
     const node = renderGroupContent(g, gEntry, gFrontTab)
     const matchedTabId = !stack && gFrontTab && gEntry ? (g.tabs.find((x) => x.key === gEntry.key)?.id ?? gFrontTab.id) : null
-    const drawnKey = matchedTabId && gEntry ? `${g.id}:${matchedTabId}` : null
-    activeBodyByGroup.set(g.id, { drawnKey, node })
-    if (drawnKey && gEntry && matchedTabId) {
-      visibleIds.add(drawnKey)
-      const d = next.get(drawnKey)
+    activeBodyByGroup.set(g.id, { tabId: matchedTabId, node })
+    if (matchedTabId && gEntry) {
+      visibleIds.add(matchedTabId)
+      visibleSlotByTabId.set(matchedTabId, { slotIndex: idx, groupId: g.id, isFocused: g.id === focusedGroup.id, node })
+      const d = next.get(matchedTabId)
       const entrySig = gEntry.key + ' ' + gEntry.s.id
       const same = !!d && d.key === entrySig
-      if (d && !same) letGo(drawnKey)
+      if (d && !same) letGo(matchedTabId)
       const box = same ? d!.box : keptBox()
-      next.set(drawnKey, { groupId: g.id, tabId: matchedTabId, el: node, key: entrySig, seen: Date.now(), box })
+      next.set(matchedTabId, { tabId: matchedTabId, el: node, key: entrySig, seen: Date.now(), box })
     }
   }
 
-  // Prune kept views for tabs closed, moved to another group, or replaced with another agent.
-  for (const [dk, v] of [...next.entries()]) {
-    const grp = workspace.groups.find((g) => g.id === v.groupId)
-    const tab = grp?.tabs.find((t) => t.id === v.tabId)
-    if (!tab || (!visibleIds.has(dk) && !v.key.startsWith(tab.key + ' '))) letGo(dk)
+  // Prune kept views ONLY for tabs actually closed (not present in any group) or
+  // reused for a different agent (preview replacement). Cross-group moves keep `tabId`.
+  for (const [tabId, v] of [...next.entries()]) {
+    const found = findTabInWorkspace(workspace, tabId)
+    if (!found || (!visibleIds.has(tabId) && !v.key.startsWith(found.tab.key + ' '))) letGo(tabId)
   }
 
   if (next.size > DRAWN_MAX) {
     const blocked = (k?: string) => !!k && entries.find((e) => e.key === k)?.row?.status === 'blocked'
     const waitingTabIds = new Set(tabs.filter((x) => blocked(x.key)).map((x) => x.id))
     const old = [...next]
-      .filter(([dk, v]) => !visibleIds.has(dk) && !waitingTabIds.has(v.tabId))
+      .filter(([tabId]) => !visibleIds.has(tabId) && !waitingTabIds.has(tabId))
       .sort((a, b) => a[1].seen - b[1].seen)
-    for (const [dk] of old.slice(0, next.size - DRAWN_MAX)) letGo(dk)
+    for (const [tabId] of old.slice(0, next.size - DRAWN_MAX)) letGo(tabId)
   }
 
   drawing.current = { next, gone: goneBoxes, visibleIds }
@@ -1854,16 +1924,84 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     </>
   )
 
-  const renderGroupPane = (g: AgentTabGroup<AgentTab>, idx: number) => {
+  const handleGroupFocusEvent = (groupId: string, e: React.SyntheticEvent<HTMLElement>) => {
+    if (!isSplitVisible || groupId === focusedGroup.id) return
+    if (!shouldFocusGroupOnEvent(e.currentTarget, e.target)) return
+    focusGroup(groupId)
+  }
+
+  const renderGroupHeader = (g: AgentTabGroup<AgentTab>, idx: number) => {
+    if (!bar) return null
     const isFocused = g.id === focusedGroup.id
     const groupTabViews = g.tabs.map((x) => tabViewById.get(x.id) ?? buildTabView(x))
-    const activeInfo = activeBodyByGroup.get(g.id)
-    const groupKept = [...next.entries()].filter(([, v]) => v.groupId === g.id)
     const isTabBarDropTarget =
       crossDrag?.target?.kind === 'move' &&
       crossDrag.target.targetGroupId === g.id &&
       crossDrag.target.insertIndex !== undefined
     const dropInsertIndex = isTabBarDropTarget && crossDrag.target?.kind === 'move' ? crossDrag.target.insertIndex : null
+    const showDirToggle = isSplitVisible && idx === 1
+    return (
+      <header
+        key={'bar-' + g.id}
+        data-agent-group={g.id}
+        className={
+          'term-bar agent-group-bar is-slot-' +
+          idx +
+          (isSplitVisible && isFocused ? ' is-focused' : '') +
+          (isTabBarDropTarget ? ' is-drop-target' : '')
+        }
+        onPointerDownCapture={(e) => handleGroupFocusEvent(g.id, e)}
+        onFocusCapture={(e) => handleGroupFocusEvent(g.id, e)}
+      >
+        {!wbOn && idx === 0 && (
+          <button type="button" className="icon-btn" onClick={() => navigate('/')} aria-label={t('term.backToHosts')} title={t('term.backToHosts')}>
+            <ChevronLeft size={20} />
+          </button>
+        )}
+        {idx === 0 && bar}
+        <AgentTabBar
+          groupId={g.id}
+          groupIndex={idx}
+          groupCount={visibleGroups.length}
+          isFocused={isFocused}
+          canSplit={canSplit}
+          splitDirection={workspace.direction}
+          views={groupTabViews}
+          front={g.front}
+          onGo={(tab) => goTab(tab, g.id)}
+          onPin={(tab) => pinTab(tab.id)}
+          onClose={(tab) => closeTabs(new Set([tab.id]))}
+          onCloseMany={(list) => closeTabs(new Set(list.map((x) => x.id)))}
+          onMove={(id, to) => moveTab(g.id, id, to)}
+          onSplitRight={(tab) => splitTab(tab, 'row')}
+          onSplitDown={(tab) => splitTab(tab, 'col')}
+          onMoveToOther={(tab) => moveTabToOther(tab)}
+          onExternalDragMove={(info) => handleExternalDragMove(g.id, info)}
+          onExternalDragEnd={(info) => handleExternalDragEnd(g.id, info)}
+          dropInsertIndex={dropInsertIndex}
+          onNew={() => newTab(g.id)}
+          newKey={standalone && isFocused ? (isMac ? '⌘T' : 'Ctrl+Shift+T') : undefined}
+          endExtra={
+            showDirToggle ? (
+              <button
+                type="button"
+                className="icon-btn agent-group-split-toggle"
+                onClick={toggleSplitDir}
+                aria-label={t(splitIsCol ? 'convo.split.toRow' : 'convo.split.toCol')}
+                title={t(splitIsCol ? 'convo.split.toRow' : 'convo.split.toCol')}
+              >
+                {splitIsCol ? <Columns2 size={15} aria-hidden="true" /> : <Rows2 size={15} aria-hidden="true" />}
+              </button>
+            ) : undefined
+          }
+        />
+      </header>
+    )
+  }
+
+  const renderGroupSlot = (g: AgentTabGroup<AgentTab>, idx: number) => {
+    const isFocused = g.id === focusedGroup.id
+    const activeInfo = activeBodyByGroup.get(g.id)
     const bodySplitOverlay =
       !isSplitVisible && crossDrag?.target?.kind === 'split' && crossDrag.sourceGroupId === g.id
         ? crossDrag.target.direction
@@ -1873,90 +2011,31 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       crossDrag?.target?.kind === 'move' &&
       crossDrag.target.targetGroupId === g.id &&
       crossDrag.target.insertIndex === undefined
-    const showDirToggle = isSplitVisible && idx === 1
-    const groupStyle = isSplitVisible && idx === 0 ? { flex: `0 0 ${activeSplitPct}%` } : undefined
-
     return (
       <div
-        key={g.id}
-        ref={idx === 0 ? firstGroupEl : undefined}
-        className={'agent-group' + (isSplitVisible && isFocused ? ' is-focused' : '')}
-        style={groupStyle}
-        data-agent-group={g.id}
-        onPointerDownCapture={isSplitVisible && !isFocused ? () => focusGroup(g.id) : undefined}
-        onFocusCapture={isSplitVisible && !isFocused ? () => focusGroup(g.id) : undefined}
+        key={'slot-' + g.id}
+        className={'term-body agent-group-slot is-slot-' + idx + (isSplitVisible && isFocused ? ' is-focused' : '') + (activeInfo?.tabId ? ' has-kept' : '')}
+        data-agent-group-body={g.id}
+        onPointerDownCapture={(e) => handleGroupFocusEvent(g.id, e)}
+        onFocusCapture={(e) => handleGroupFocusEvent(g.id, e)}
       >
-        {bar && (
-          <header className={'term-bar agent-group-bar' + (isTabBarDropTarget ? ' is-drop-target' : '')}>
-            {!wbOn && idx === 0 && (
-              <button type="button" className="icon-btn" onClick={() => navigate('/')} aria-label={t('term.backToHosts')} title={t('term.backToHosts')}>
-                <ChevronLeft size={20} />
-              </button>
-            )}
-            {idx === 0 && bar}
-            <AgentTabBar
-              groupId={g.id}
-              groupIndex={idx}
-              groupCount={visibleGroups.length}
-              isFocused={isFocused}
-              canSplit={canSplit}
-              splitDirection={workspace.direction}
-              views={groupTabViews}
-              front={g.front}
-              onGo={(tab) => goTab(tab, g.id)}
-              onPin={(tab) => pinTab(tab.id)}
-              onClose={(tab) => closeTabs(new Set([tab.id]))}
-              onCloseMany={(list) => closeTabs(new Set(list.map((x) => x.id)))}
-              onMove={(id, to) => moveTab(g.id, id, to)}
-              onSplitRight={(tab) => splitTab(tab, 'row')}
-              onSplitDown={(tab) => splitTab(tab, 'col')}
-              onMoveToOther={(tab) => moveTabToOther(tab)}
-              onExternalDragMove={(info) => handleExternalDragMove(g.id, info)}
-              onExternalDragEnd={(info) => handleExternalDragEnd(g.id, info)}
-              dropInsertIndex={dropInsertIndex}
-              onNew={() => newTab(g.id)}
-              newKey={standalone && isFocused ? (isMac ? '⌘T' : 'Ctrl+Shift+T') : undefined}
-              endExtra={
-                showDirToggle ? (
-                  <button
-                    type="button"
-                    className="icon-btn agent-group-split-toggle"
-                    onClick={toggleSplitDir}
-                    aria-label={t(splitIsCol ? 'convo.split.toRow' : 'convo.split.toCol')}
-                    title={t(splitIsCol ? 'convo.split.toRow' : 'convo.split.toCol')}
-                  >
-                    {splitIsCol ? <Columns2 size={15} aria-hidden="true" /> : <Rows2 size={15} aria-hidden="true" />}
-                  </button>
-                ) : undefined
-              }
-            />
-          </header>
+        {!activeInfo?.tabId && activeInfo?.node}
+        {bodySplitOverlay && (
+          <div className={'agent-drop-overlay ' + (bodySplitOverlay === 'col' ? 'is-bottom' : 'is-right')} aria-hidden="true">
+            <span className="agent-drop-pill">
+              {bodySplitOverlay === 'col' ? <Rows2 size={15} /> : <Columns2 size={15} />}
+              <span>{t(bodySplitOverlay === 'col' ? 'agentTabs.dropSplitDown' : 'agentTabs.dropSplitRight')}</span>
+            </span>
+          </div>
         )}
-        {!isSplitVisible && idx === 0 && banners}
-        <div className="term-body agent-group-body" data-agent-group-body={g.id}>
-          {groupKept.map(([dk, v]) => (
-            <Activity key={dk} mode={dk === activeInfo?.drawnKey ? 'visible' : 'hidden'}>
-              <KeptView.Provider value={v.box}>{dk === activeInfo?.drawnKey ? activeInfo.node : v.el}</KeptView.Provider>
-            </Activity>
-          ))}
-          {!activeInfo?.drawnKey && activeInfo?.node}
-          {bodySplitOverlay && (
-            <div className={'agent-drop-overlay ' + (bodySplitOverlay === 'col' ? 'is-bottom' : 'is-right')} aria-hidden="true">
-              <span className="agent-drop-pill">
-                {bodySplitOverlay === 'col' ? <Rows2 size={15} /> : <Columns2 size={15} />}
-                <span>{t(bodySplitOverlay === 'col' ? 'agentTabs.dropSplitDown' : 'agentTabs.dropSplitRight')}</span>
-              </span>
-            </div>
-          )}
-          {bodyMoveOverlay && (
-            <div className="agent-drop-overlay is-pane" aria-hidden="true">
-              <span className="agent-drop-pill">
-                {splitIsCol ? <ArrowUpDown size={15} /> : <ArrowLeftRight size={15} />}
-                <span>{t('agentTabs.dropMoveHere')}</span>
-              </span>
-            </div>
-          )}
-        </div>
+        {bodyMoveOverlay && (
+          <div className="agent-drop-overlay is-pane" aria-hidden="true">
+            <span className="agent-drop-pill">
+              {splitIsCol ? <ArrowUpDown size={15} /> : <ArrowLeftRight size={15} />}
+              <span>{t('agentTabs.dropMoveHere')}</span>
+            </span>
+          </div>
+        )}
       </div>
     )
   }
@@ -1996,7 +2075,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         d.to = clampSplitRatio(d.pct + ((curPos - d.pos) / d.span) * 100)
         cancelAnimationFrame(d.frame)
         d.frame = requestAnimationFrame(() => {
-          if (firstGroupEl.current) firstGroupEl.current.style.flex = `0 0 ${d.to}%`
+          groupsEl.current?.style.setProperty('--split-pct', `${d.to}%`)
         })
       }}
       onPointerUp={(e) => {
@@ -2025,10 +2104,34 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   ) : null
 
   const groupsContent = (
-    <div className={'agent-groups' + (isSplitVisible ? ' is-split' : '') + (isSplitVisible && splitIsCol ? ' is-split-col' : '')} ref={groupsEl}>
-      {renderGroupPane(visibleGroups[0], 0)}
+    <div
+      className={'agent-groups' + (isSplitVisible ? ' is-split' : '') + (isSplitVisible && splitIsCol ? ' is-split-col' : '')}
+      style={isSplitVisible ? ({ '--split-pct': `${activeSplitPct}%` } as React.CSSProperties) : undefined}
+      ref={groupsEl}
+    >
+      {renderGroupHeader(visibleGroups[0], 0)}
+      {isSplitVisible && visibleGroups[1] && renderGroupHeader(visibleGroups[1], 1)}
       {splitGrip}
-      {isSplitVisible && visibleGroups[1] && renderGroupPane(visibleGroups[1], 1)}
+      {[...next].map(([tabId, v]) => {
+        const slot = visibleSlotByTabId.get(tabId)
+        const isVis = !!slot
+        const slotCls = slot
+          ? ` is-slot-${slot.slotIndex}` + (isSplitVisible && slot.isFocused ? ' is-focused' : '')
+          : ''
+        return (
+          <Activity key={tabId} mode={isVis ? 'visible' : 'hidden'}>
+            <div
+              className={'term-body agent-pane-view' + slotCls}
+              onPointerDownCapture={slot ? (e) => handleGroupFocusEvent(slot.groupId, e) : undefined}
+              onFocusCapture={slot ? (e) => handleGroupFocusEvent(slot.groupId, e) : undefined}
+            >
+              <KeptView.Provider value={v.box}>{isVis ? slot.node : v.el}</KeptView.Provider>
+            </div>
+          </Activity>
+        )
+      })}
+      {renderGroupSlot(visibleGroups[0], 0)}
+      {isSplitVisible && visibleGroups[1] && renderGroupSlot(visibleGroups[1], 1)}
     </div>
   )
 
@@ -2115,7 +2218,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
             )}
           </div>
           <div className="wb-agent-main">
-            {isSplitVisible && banners}
+            {banners}
             {groupsContent}
           </div>
         </div>
@@ -2130,6 +2233,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           {!sidebarOwnerGroupId && sessions !== null && (
             <AgentSidePane rows={fallbackRows} query={sideQuery} onQuery={setSideQuery} active={active} onShownChange={setFallbackSideShown} empty={<p className="agents-list-none">{t('agents.sideEmpty')}</p>} />
           )}
+          {banners}
           {groupsContent}
         </>
       )}
@@ -5315,6 +5419,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
       onStop={!pi && canPress && !lead && (!!draft.trim() || !!up || askHides) ? () => press('stop') : undefined}
       stop={said?.what === 'stop' && said.bind === bindKey ? said.text : undefined}
       side={isSecondary ? undefined : { rows }}
+      selfRow={curLineageRow}
       peerTitles={peerTitles}
       onOpenPeer={openPeer}
       active={active}

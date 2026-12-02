@@ -38,6 +38,7 @@ export type AgentTab = {
 // command palette inspection.
 const TABS_KEY = 'corral.agentTabs'
 const FRONT_KEY = 'corral.agentFront'
+const VIEW_KEY = 'corral.agentViewState'
 const LEGACY_SPLIT_DIR_KEY = 'corral.convoSplitDir'
 const LEGACY_SPLIT_PCT_KEY = 'corral.convoSplitPct'
 const LEGACY_SPLIT_PCT_V_KEY = 'corral.convoSplitPctV'
@@ -48,12 +49,37 @@ export const readFront = (): string | null => session.get(FRONT_KEY)
 export const writeFront = (id: string | null) => (id ? session.set(FRONT_KEY, id) : session.remove(FRONT_KEY))
 export const isTabsKey = (k: string | null) => k === TABS_KEY
 
+type WindowViewState = {
+  focusedGroupId?: string
+  fronts?: Record<string, string | null>
+}
+
+function readWindowView(): WindowViewState | null {
+  try {
+    const raw = session.get(VIEW_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object') return null
+    return parsed as WindowViewState
+  } catch {
+    return null
+  }
+}
+
+export function writeWindowView(state: AgentWorkspaceState<AgentTab>) {
+  const fronts: Record<string, string | null> = {}
+  for (const g of state.groups) fronts[g.id] = g.front
+  const next = JSON.stringify({ focusedGroupId: state.focusedGroupId, fronts })
+  if (session.get(VIEW_KEY) !== next) session.set(VIEW_KEY, next)
+}
+
 // Read the persisted editor-group workspace for `user`, automatically migrating
 // legacy v1 flat tabs (including per-tab `split`/`focus`, direction, and ratios).
 // Returns null when nothing was ever persisted for this account.
 export function readWorkspace(user: number): { state: AgentWorkspaceState<AgentTab>; migrated: boolean } | null {
   const raw = local.get(TABS_KEY)
   if (!raw) return null
+  const view = readWindowView()
   return deserializeWorkspace<AgentTab>(
     raw,
     user,
@@ -62,13 +88,18 @@ export function readWorkspace(user: number): { state: AgentWorkspaceState<AgentT
       splitDir: local.get(LEGACY_SPLIT_DIR_KEY),
       splitPctRow: local.get(LEGACY_SPLIT_PCT_KEY),
       splitPctCol: local.get(LEGACY_SPLIT_PCT_V_KEY),
+      windowFocusedGroupId: view?.focusedGroupId ?? null,
+      windowGroupFronts: view?.fronts ?? null,
     },
     newTabId,
   )
 }
 
-export function writeWorkspace(user: number, state: AgentWorkspaceState<AgentTab>) {
-  local.set(TABS_KEY, JSON.stringify(serializeWorkspace(user, state)))
+export function writeWorkspace(user: number, state: AgentWorkspaceState<AgentTab>): boolean {
+  const next = JSON.stringify(serializeWorkspace(user, state))
+  if (local.get(TABS_KEY) === next) return false
+  local.set(TABS_KEY, next)
+  return true
 }
 
 // Flat tab list across all groups (kept for consumers like palette.tsx).
