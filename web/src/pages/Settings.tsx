@@ -11,7 +11,7 @@ import { rememberSettingsScroll, signOut, takeSettingsScroll, useSession } from 
 import { Confirm, Dialog, DialogHead, Field, isCoarse, LoadError, useToast } from '../components/ui'
 import { AppLink } from '../components/AppLink'
 import { isPlainPrimaryClick } from '../linkPolicy'
-import { filterSettingsNav, SETTINGS_CATS, type SettingsCatId, type SettingsIconKey } from './settingsNav'
+import { filterSettingsNav, fullPageSettingsSections, SETTINGS_CATS, type SettingsCatId, type SettingsIconKey } from './settingsNav'
 import { CurrentScheme, SchemeDialog } from '../terminal/SchemePicker'
 import { TwoStepSetting } from './TwoStep'
 import { ssoErrorText } from './Auth'
@@ -809,45 +809,32 @@ export function SettingsPage() {
     )
   }
 
+  const pageSections = fullPageSettingsSections({
+    isAdmin: me?.role === 'admin',
+    hasRecordings: !!boot.recordings,
+  })
+
   return (
     <main className="page page-form page-settings">
       <div className="page-head"><h1>{t('settings.title')}</h1></div>
 
-      {/* Phones have no sidebar: the recordings and admin pages open from
-          here, first, not under every setting (ux1101 PG-07). */}
-      {(boot.recordings || me?.role === 'admin') && (
-        <section className="section phone-only">
-          <h2>{t('settings.more')}</h2>
+      {/* Full-page settings (phones and touch tablets): surface administration
+          and recordings at the top so they are reachable on both phone and tablet
+          without duplicating entries in the desktop Settings modal. */}
+      {pageSections.map((sec) => (
+        <section key={sec.id} className="section" data-settings-section={sec.id}>
+          <h2>{t(sec.labelKey)}</h2>
           <div className="settings-group">
-            {boot.recordings && (
-              <AppLink className="setting setting-link" href="/recordings" onClick={morePage}>
-                <Film size={18} strokeWidth={1.75} className="row-icon" />
-                <span className="setting-label">{t('nav.recordings')}</span>
-                <ChevronRight size={16} className="chev" />
+            {sec.links.map((link) => (
+              <AppLink key={link.id} className="setting setting-link" href={link.href} onClick={morePage}>
+                {renderSettingsIcon(link.iconKey, { size: 18, strokeWidth: 1.75, 'aria-hidden': true, className: 'row-icon' })}
+                <span className="setting-label">{t(link.labelKey)}</span>
+                <ChevronRight size={16} className="chev" aria-hidden="true" />
               </AppLink>
-            )}
-            {me?.role === 'admin' && (
-              <>
-                <AppLink className="setting setting-link" href="/admin/users" onClick={morePage}>
-                  <Users size={18} strokeWidth={1.75} className="row-icon" />
-                  <span className="setting-label">{t('nav.users')}</span>
-                  <ChevronRight size={16} className="chev" />
-                </AppLink>
-                <AppLink className="setting setting-link" href="/admin/audit" onClick={morePage}>
-                  <ScrollText size={18} strokeWidth={1.75} className="row-icon" />
-                  <span className="setting-label">{t('nav.audit')}</span>
-                  <ChevronRight size={16} className="chev" />
-                </AppLink>
-                <AppLink className="setting setting-link" href="/admin/settings" onClick={morePage}>
-                  <ServerCog size={18} strokeWidth={1.75} className="row-icon" />
-                  <span className="setting-label">{t('nav.systemSettings')}</span>
-                  <ChevronRight size={16} className="chev" />
-                </AppLink>
-              </>
-            )}
+            ))}
           </div>
         </section>
-      )}
+      ))}
 
       <section className="section">
         <h2>{t('settings.appearance')}</h2>

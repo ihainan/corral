@@ -105,7 +105,50 @@ const settingsNav = await import(settingsNavUrl)
   )
 }
 
-// 2. Icon consistency across left icon rail, sidebar, Settings modal admin group, and phone More section.
+// 1b. Full-page /settings (phone & touch tablet) sections: Administration + optional More (Recordings).
+{
+  assert.deepEqual(
+    settingsNav.fullPageSettingsSections({ isAdmin: false, hasRecordings: false }),
+    [],
+    'non-admin without recordings has no top admin/more sections on full-page Settings',
+  )
+
+  const memberWithRec = settingsNav.fullPageSettingsSections({ isAdmin: false, hasRecordings: true })
+  assert.deepEqual(
+    memberWithRec.map((s) => ({ id: s.id, labelKey: s.labelKey, hrefs: s.links.map((l) => l.href) })),
+    [{ id: 'more', labelKey: 'settings.more', hrefs: ['/recordings'] }],
+    'non-admin with recordings sees only More -> Recordings on full-page Settings',
+  )
+
+  const adminOnly = settingsNav.fullPageSettingsSections({ isAdmin: true, hasRecordings: false })
+  assert.deepEqual(
+    adminOnly.map((s) => ({ id: s.id, labelKey: s.labelKey, links: s.links.map((l) => ({ href: l.href, iconKey: l.iconKey })) })),
+    [
+      {
+        id: 'admin',
+        labelKey: 'settings.group.admin',
+        links: [
+          { href: '/admin/users', iconKey: 'users' },
+          { href: '/admin/audit', iconKey: 'scroll' },
+          { href: '/admin/settings', iconKey: 'serverCog' },
+        ],
+      },
+    ],
+    'admin without recordings sees Administration section matching desktop modal heading and links',
+  )
+
+  const adminWithRec = settingsNav.fullPageSettingsSections({ isAdmin: true, hasRecordings: true })
+  assert.deepEqual(
+    adminWithRec.map((s) => ({ id: s.id, labelKey: s.labelKey, hrefs: s.links.map((l) => l.href) })),
+    [
+      { id: 'admin', labelKey: 'settings.group.admin', hrefs: ['/admin/users', '/admin/audit', '/admin/settings'] },
+      { id: 'more', labelKey: 'settings.more', hrefs: ['/recordings'] },
+    ],
+    'admin with recordings sees Administration and More (Recordings) sections on full-page Settings',
+  )
+}
+
+// 2. Icon consistency across left icon rail, sidebar, Settings modal admin group, and full-page Settings.
 {
   const workbenchSrc = readFileSync(fileURLToPath(new URL('../src/workbench.tsx', import.meta.url)), 'utf8')
   const appSrc = readFileSync(fileURLToPath(new URL('../src/app.tsx', import.meta.url)), 'utf8')
@@ -117,9 +160,19 @@ const settingsNav = await import(settingsNavUrl)
   assert.match(appSrc, /key:\s*'sysconf'[^}]*href:\s*'\/admin\/settings'[^}]*<ServerCog\b/, 'Shell sidebar uses ServerCog for System settings')
   assert.equal(appSrc.includes('SlidersHorizontal'), false, 'app Shell no longer uses SlidersHorizontal for System settings')
 
-  assert.match(settingsSrc, /case 'serverCog':\s*return <ServerCog\b/, 'Settings modal maps serverCog to ServerCog')
+  assert.match(settingsSrc, /case 'serverCog':\s*return <ServerCog\b/, 'Settings maps serverCog to ServerCog for both modal and full-page views')
   assert.match(settingsSrc, /case 'sliders':\s*return <SlidersHorizontal\b/, 'Settings modal General keeps SlidersHorizontal (distinct from ServerCog)')
-  assert.match(settingsSrc, /href="\/admin\/settings"[^>]*>\s*<ServerCog\b/, 'phone Settings More section uses ServerCog for System settings')
+
+  // Full-page SettingsPage renders admin/more sections ONLY after the desktop early return,
+  // and does NOT hide them with phone-only so touch tablets (820/1180) display them too.
+  const desktopReturnIdx = settingsSrc.indexOf('if (desktop) {')
+  const pageSectionsIdx = settingsSrc.indexOf('const pageSections = fullPageSettingsSections(')
+  assert.ok(desktopReturnIdx > 0 && pageSectionsIdx > desktopReturnIdx, 'fullPageSettingsSections is rendered only in full-page Settings (never duplicated in desktop SettingsWorkbench)')
+  assert.match(
+    settingsSrc,
+    /<section key=\{sec\.id\} className="section" data-settings-section=\{sec\.id\}>[\s\S]*?renderSettingsIcon\(link\.iconKey/,
+    'full-page Settings renders admin/more section without phone-only and reuses shared ServerCog icon renderer',
+  )
 
   // Clicking a link item in SettingsWorkbench closes the dialog on plain primary click.
   assert.match(settingsSrc, /className="sm-nav-item sm-nav-link"[\s\S]*?if \(isPlainPrimaryClick\(e\)\) onClose\?\.\(\)/, 'clicking admin nav link closes Settings modal')
@@ -134,6 +187,7 @@ const settingsNav = await import(settingsNavUrl)
   assert.ok(css.includes('.admin-sys-seg { flex: none; width: auto; }'), 'system settings .seg sets width: auto on desktop/tablet')
   assert.ok(css.includes('.admin-policy-seg { flex: none; width: auto; }'), 'corrald policy .seg sets width: auto on desktop/tablet')
   assert.ok(css.includes('@media (pointer: coarse) { .sm-nav-item { min-height: 44px; min-width: 44px; } }'), 'Settings modal nav entries meet 44px touch target minimum')
+  assert.ok(css.includes('--row-min: 48px;') && css.includes('--row-min: 56px;') && css.includes('.setting { display: flex; align-items: center; gap: 16px; padding: 10px 0; min-height: var(--row-min);'), 'full-page Settings link rows meet >= 44px touch target minimum (48px fine / 56px coarse)')
 }
 
 // 4. Style guard: passes on real codebase and catches flex: none / flex: 0 0 auto without width: auto.

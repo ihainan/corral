@@ -136,6 +136,31 @@ export function visibleSettingsLinks(opts: { isAdmin: boolean; hasRecordings: bo
   )
 }
 
+export interface FullPageSettingsSection {
+  id: 'admin' | 'more'
+  labelKey: I18nKey
+  links: SettingsLinkDef[]
+}
+
+// Sections shown at the top of full-page /settings (phones and touch tablets).
+// Desktop SettingsDialog / SettingsWorkbench already surfaces these in its left nav.
+export function fullPageSettingsSections(opts: {
+  isAdmin: boolean
+  hasRecordings: boolean
+}): FullPageSettingsSection[] {
+  const visible = visibleSettingsLinks(opts)
+  const adminLinks = visible.filter((l) => l.group === 'admin')
+  const moreLinks = visible.filter((l) => l.id === 'recordings')
+  const sections: FullPageSettingsSection[] = []
+  if (adminLinks.length > 0) {
+    sections.push({ id: 'admin', labelKey: 'settings.group.admin', links: adminLinks })
+  }
+  if (moreLinks.length > 0) {
+    sections.push({ id: 'more', labelKey: 'settings.more', links: moreLinks })
+  }
+  return sections
+}
+
 export interface FilteredSettingsGroup extends SettingsGroupDef {
   cats: SettingsCatDef[]
   links: SettingsLinkDef[]
