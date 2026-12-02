@@ -366,7 +366,7 @@ func TestSideQuestionEndpoint(t *testing.T) {
 	}
 	for i, bad := range []func(m map[string]any){
 		func(m map[string]any) { m["question"] = "" },
-		func(m map[string]any) { m["question"] = "a\x1bb" },
+		func(m map[string]any) { m["question"] = "\x1b\x00  " }, // (control characters only: nothing once normalized)
 		func(m map[string]any) { m["question"] = strings.Repeat("x", sideQuestionMax+1) },
 		func(m map[string]any) { m["model"] = "--bare" },
 		func(m map[string]any) { m["model"] = "a b" },
