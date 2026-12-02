@@ -5219,21 +5219,35 @@ var convoKeys = map[string]struct {
 	"command": {"convo.command", nil, nil},
 }
 
-// commandText: a command on the session the page may send, one line:
-// /compact (with what to keep, if said), /rename with the name, /clear.
-func commandText(s string) (string, bool) {
-	t, ok := sendText(s)
-	if !ok || strings.ContainsAny(t, "\n\t") || len(t) > 2000 {
-		return "", false
+// commandTextCheck normalizes and validates a one-line session command:
+// /compact (with what to keep, if said), /rename with the name, /clear, /new,
+// or a Codex read-only command. Returns "" as the error code when accepted.
+func commandTextCheck(s string) (string, string) {
+	t, code := sendTextCheck(s)
+	if code != "" {
+		return "", code
+	}
+	if len(t) > 2000 {
+		return "", "text_too_long"
+	}
+	if strings.ContainsAny(t, "\n\t") {
+		return "", "text_invalid"
 	}
 	switch {
 	case t == "/compact" || t == "/clear" || t == "/new" || strings.HasPrefix(t, "/compact "):
 	case strings.HasPrefix(t, "/rename ") && strings.TrimSpace(t[len("/rename "):]) != "":
 	case codexLooks[t]: // (a Codex's only: see codexCommand)
 	default:
-		return "", false
+		return "", "bad_request"
 	}
-	return t, true
+	return t, ""
+}
+
+// commandText: a command on the session the page may send, one line:
+// /compact (with what to keep, if said), /rename with the name, /clear.
+func commandText(s string) (string, bool) {
+	t, code := commandTextCheck(s)
+	return t, code == ""
 }
 
 // screenMode reads the permission mode off the bottom of Claude Code's
@@ -5277,23 +5291,71 @@ var screenModes = []struct{ on, mode string }{
 // bytes): herdr takes far more in one request (120 KB tried).
 const maxSendText = 100 << 10
 
-// sendText is a message as it may be typed into a pane: valid UTF-8, its
-// line ends as "\n", and no other control character than a tab (an Escape
-// or a Ctrl+B in it would be pressed, not typed). ok false: not so.
-func sendText(s string) (string, bool) {
-	if s == "" || len(s) > maxSendText || !utf8.ValidString(s) {
-		return "", false
-	}
-	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
-	if strings.TrimSpace(s) == "" {
-		return "", false
-	}
+// normalizeSendText cleans user text before it is typed into a terminal pane
+// (kept identical to web/src/terminal/sendText.ts:normalizeSendText):
+//   - U+2028, U+2029, \v (0x0B), \f (0x0C), U+0085 (NEL), \r\n, \r -> \n
+//   - remaining C0 control characters (other than \t and \n) and 0x7F–0x9F are
+//     deleted so no control key or escape sequence (including ESC 0x1B) reaches
+//     the terminal.
+func normalizeSendText(s string) string {
+	dirty := false
 	for _, r := range s {
-		if (r < 0x20 && r != '\n' && r != '\t') || (r >= 0x7f && r <= 0x9f) || r == 0x2028 || r == 0x2029 {
-			return "", false
+		if r == '\r' || r == '\v' || r == '\f' || r == '\u0085' || r == '\u2028' || r == '\u2029' ||
+			(r < 0x20 && r != '\n' && r != '\t') || (r >= 0x7f && r <= 0x9f) {
+			dirty = true
+			break
 		}
 	}
-	return s, true
+	if !dirty {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		i += sz
+		switch r {
+		case '\r':
+			b.WriteByte('\n')
+			if i < len(s) && s[i] == '\n' {
+				i++
+			}
+		case '\n', '\t':
+			b.WriteRune(r)
+		case '\v', '\f', '\u0085', '\u2028', '\u2029':
+			b.WriteByte('\n')
+		default:
+			if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+				continue
+			}
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// sendTextCheck normalizes a message and checks that it is valid UTF-8,
+// non-blank after normalization, and within maxSendText bytes. Returns "" as
+// the error code when accepted, or "text_invalid" / "text_too_long".
+func sendTextCheck(s string) (string, string) {
+	if !utf8.ValidString(s) {
+		return "", "text_invalid"
+	}
+	s = normalizeSendText(s)
+	if strings.TrimSpace(s) == "" {
+		return "", "text_invalid"
+	}
+	if len(s) > maxSendText {
+		return "", "text_too_long"
+	}
+	return s, ""
+}
+
+// sendText is a message as it may be typed into a pane: valid UTF-8,
+// normalized via normalizeSendText, non-blank, and within maxSendText bytes.
+func sendText(s string) (string, bool) {
+	t, code := sendTextCheck(s)
+	return t, code == ""
 }
 
 // POST /api/sessions/{id}/conversation/interrupt {"pane","pid","start","session"}
@@ -5422,52 +5484,80 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		Only string `json:"only"`
 	}
 	err := readJSON(r, &b)
-	text, textOK := sendText(b.Text)
-	if what == "command" {
-		text, textOK = commandText(b.Text)
-	} else if what != "send" && what != "sent_missing" && what != "sent_enter" && what != "reply" {
+	var text string
+	var textCode string
+	textOK := true
+	switch what {
+	case "send", "sent_missing", "sent_enter":
+		text, textCode = sendTextCheck(b.Text)
+		textOK = textCode == ""
+	case "command":
+		text, textCode = commandTextCheck(b.Text)
+		textOK = textCode == ""
+	case "reply":
+		if b.Fill {
+			if len(b.Keys) == 0 {
+				text, textCode = fillTextCheck(b.Digest, b.Text)
+				textOK = textCode == ""
+			} else {
+				textOK = false
+			}
+		} else {
+			text, textCode = replyTextCheck(b.Digest, b.Keys, b.Text) // (keys, or a line: its own rules)
+			textOK = textCode == ""
+		}
+	default:
 		textOK = b.Text == ""
 	}
+	otherBad := false
 	if what == "panel" {
-		textOK = b.Text == "" && panelOK(b.Keys, b.Digest)
+		if b.Text != "" || !panelOK(b.Keys, b.Digest) {
+			otherBad = true
+		}
 	}
 	if what == "box_draft" {
-		textOK = b.Text == "" && (b.Action == "send" || b.Action == "clear") && hexDigest.MatchString(b.Digest)
+		if b.Text != "" || (b.Action != "send" && b.Action != "clear") || !hexDigest.MatchString(b.Digest) {
+			otherBad = true
+		}
 	}
 	if b.Action != "" && what != "box_draft" {
-		textOK = false
-	}
-	if what == "reply" {
-		textOK = replyOK(b.Digest, b.Keys, b.Text) // (keys, or a line: its own rules)
-		if b.Fill {
-			textOK = len(b.Keys) == 0 && fillOK(b.Digest, b.Text)
-		}
-		text = b.Text
+		otherBad = true
 	}
 	if b.Fill && what != "reply" {
-		textOK = false
+		otherBad = true
 	}
 	if b.Live && what != "panel" {
-		textOK = false
+		otherBad = true
 	}
 	if what != "reply" && what != "panel" && what != "box_draft" && (b.Digest != "" || len(b.Keys) > 0) {
-		textOK = false
+		otherBad = true
 	}
 	if what == "model" && (b.Model == "" || len(b.Model) > 128 || strings.ContainsFunc(b.Model, func(r rune) bool { return r < 0x20 || r == 0x7f })) {
-		textOK = false
+		otherBad = true
 	}
 	if what == "effort" && effortLevel(b.Effort) < 0 && b.Effort != "default" && b.Effort != "none" && b.Effort != "minimal" {
-		textOK = false
+		otherBad = true
 	}
 	// (A Codex's effort, with its model: a label its picker shows, compared, never typed.)
 	if what == "model" && (len(b.Effort) > 32 || strings.ContainsFunc(b.Effort, func(r rune) bool { return r < 0x20 || r == 0x7f })) {
-		textOK = false
+		otherBad = true
 	}
 	if b.Mode != "" && (what != "mode" || !convoModes[b.Mode]) {
-		textOK = false
+		otherBad = true
 	}
-	if err != nil || !textOK {
+	if err != nil || otherBad {
 		writeError(w, http.StatusBadRequest, "bad_request", "the pane, the process (and, to send, a message) are required")
+		return
+	}
+	if !textOK {
+		switch textCode {
+		case "text_too_long":
+			writeError(w, http.StatusBadRequest, "text_too_long", "the message exceeds the length limit")
+		case "text_invalid":
+			writeError(w, http.StatusBadRequest, "text_invalid", "the message is empty or cannot be sent")
+		default:
+			writeError(w, http.StatusBadRequest, "bad_request", "the pane, the process (and, to send, a message) are required")
+		}
 		return
 	}
 	if b.PID <= 0 || b.Start <= 0 || !(convoUUID.MatchString(b.Session) || ocSessionID.MatchString(b.Session) || devinSessionID.MatchString(b.Session)) ||

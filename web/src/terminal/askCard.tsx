@@ -10,6 +10,7 @@ import { choiceText, lasting } from './askText'
 import type { ConvoAsk, ConvoTool } from './conversation'
 import type { ReplyTarget } from './ReplyDialog'
 import { Filled, MaybeSent, NotAsShown, ownOK, ownWords, planChange, questionOwn } from './ownWords'
+import { normalizeInlineText } from './sendText'
 import { withAlive } from './steadyReply'
 
 // The card of a question of Claude Code's (AskUserQuestion) or a plan it
@@ -535,15 +536,16 @@ export function OwnBox({ label, busy, onGo, onTyped, hint, keep }: { label: stri
     was.current = keep
     setTextNow((keep && cardDrafts.get(keep)) || '')
   }, [keep])
-  const ok = ownOK(text)
-  const long = [...text].length > 1000
+  const clean = normalizeInlineText(text)
+  const ok = ownOK(clean)
+  const long = [...clean].length > 1000
   return (
     <form
       className="convo-ask-text convo-ask-own"
       onSubmit={(e) => {
         e.preventDefault()
         // (Kept after it goes: refused or lost, it is still there; the card goes once answered, and its key with its question.)
-        if (ok && !busy) onGo(text)
+        if (ok && !busy) onGo(clean)
       }}
     >
       <input
@@ -554,7 +556,7 @@ export function OwnBox({ label, busy, onGo, onTyped, hint, keep }: { label: stri
         autoCapitalize="none"
         autoCorrect="off"
         onChange={(e) => {
-          const v = e.target.value.replace(/[\r\n]+/g, ' ')
+          const v = normalizeInlineText(e.target.value)
           setText(v)
           if (v.trim()) onTyped?.()
         }}

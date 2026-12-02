@@ -211,7 +211,8 @@ func TestHerdrReply(t *testing.T) {
 		"too many keys":   {"digest": digest, "keys": []string{"1", "1", "1", "1", "1"}},
 		"keys and text":   {"digest": digest, "keys": []string{"1"}, "text": "x"},
 		"neither":         {"digest": digest},
-		"control in text": {"digest": digest, "text": "a\x1b[Ab"},
+		"controls only":   {"digest": digest, "text": "\x1b\x00\u009b "},
+		"u2028 in text":   {"digest": digest, "text": "a\u2028b"},
 		"newline in text": {"digest": digest, "text": "a\nb"},
 		"text too long":   {"digest": digest, "text": strings.Repeat("字", maxReplyText+1)},
 		"no digest":       {"keys": []string{"1"}},
@@ -257,9 +258,9 @@ func TestHerdrReply(t *testing.T) {
 		t.Fatal("typed into a screen that changed")
 	}
 
-	// Text is typed and Enter pressed, in one request.
+	// Text is normalized (ESC/C0/0x7f-0x9f stripped) and Enter pressed, in one request.
 	newDigest := extra["digest"].(string)
-	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": newDigest, "text": "use the staging bucket"}), 200, "reply with text")
+	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": newDigest, "text": "use the\x1b staging\x7f bucket"}), 200, "reply with text")
 	if s := hd.typed(); len(s) != 2 || s[1]["method"] != "pane.send_input" || s[1]["text"] != "use the staging bucket" || s[1]["keys"].([]any)[0] != "enter" {
 		t.Fatalf("typed: %v", s)
 	}

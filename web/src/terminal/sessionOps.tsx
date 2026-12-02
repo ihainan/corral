@@ -3,6 +3,7 @@ import { Archive, SquarePlus, TextCursorInput } from 'lucide-react'
 import { ApiError, errorText } from '../api'
 import { t } from '../i18n'
 import { Dialog } from '../components/ui'
+import { normalizeSendText } from './sendText'
 import { viewRefusal } from './sendView'
 
 // Claude Code's own commands on its session, from the conversation's menu:
@@ -17,7 +18,7 @@ export function SessionOpDialog({ op, name, codex, onSend, onClose, onShowTermin
   const [error, setError] = useState('')
   // (Typed into its input, not sent: what is there now is for the terminal to see to, not to be typed again.)
   const [left, setLeft] = useState(false)
-  const line = text.replace(/\s+/g, ' ').trim()
+  const line = normalizeSendText(text).replace(/\s+/g, ' ').trim()
   // (A Codex's: /compact takes nothing more; /rename its thread's name, as Claude Code's.)
   const command = op === 'rename' ? '/rename ' + line : codex ? (op === 'compact' ? '/compact' : '/new') : op === 'compact' ? (line ? '/compact ' + line : '/compact') : '/clear'
   const body = codex && op !== 'rename' ? (op === 'compact' ? t('ops.compact.bodyCodex') : t('ops.clear.bodyCodex')) : t(op === 'rename' && codex ? 'ops.rename.bodyCodex' : `ops.${op}.body`)

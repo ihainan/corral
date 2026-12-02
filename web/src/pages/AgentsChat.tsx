@@ -51,6 +51,7 @@ import { agentStatusMark, convoLastUserMs, keepTmuxBg, mergeRowTasks, readTmuxBg
 import { conversationReadable, prefetchConversation } from '../terminal/conversation'
 import { holdTermMode, tmuxKey } from '../terminal/chatSend'
 import { camesAfter, containedInMessage, isCommand, pairSent, sameMessage, squeezed, type Submission } from '../terminal/sentSeen'
+import { MAX_SEND_TEXT, needsPasteNormalize, normalizeSendText } from '../terminal/sendText'
 import { viewRefusal } from '../terminal/sendView'
 import {
   composerBlockKey,
@@ -2470,7 +2471,11 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     if (e.code === 'screen_changed') return t('convo.err.screenChanged')
     if (e.code === 'working') return t('convo.err.working')
     if (e.code === 'unknown') return t('convo.err.unknown')
-    if (e.code === 'host_error' || e.code === 'unsupported' || e.code === 'bad_request') return t('convo.err.other')
+    if (e.code === 'text_invalid') return t('convo.err.textInvalid')
+    if (e.code === 'text_too_long') return t('convo.err.textTooLong')
+    if (e.code === 'bad_request') return t('convo.err.badRequest')
+    if (e.code === 'unsupported') return t('convo.err.unsupported')
+    if (e.code === 'host_error') return t('convo.err.other')
     return errorText(e)
   }
   const toastRefusal = (e: unknown) => {
@@ -3615,12 +3620,16 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     if (blocked || !b) return toast(blocked ?? t('agents.cannotSend'), true)
     if (up) return toast(t('term.waitUpload'), true) // (its path is not in the draft yet; nor, while it goes up, in an empty one)
     // (A file of another host's, or one whose path is lost: not sent as it is.)
-    const bad = unsendable(draft, cur.s.host_id, ATTACH_LABEL, 100 << 10)
+    const bad = unsendable(draft, cur.s.host_id, ATTACH_LABEL, MAX_SEND_TEXT)
     if (bad) return toast(bad.other ? t('attach.wrongHost', { name: bad.other.name }) : t('attach.lost', { label: bad.lost! }), true)
     // (Claude Code takes a path for a picture only alone on its line.)
-    const text = (b.agent ?? 'claude') === 'claude' ? expandForClaude(draft, 100 << 10) : expandPastes(draft, 100 << 10)
-    if (text === null || new TextEncoder().encode(text).length > 100 << 10) return toast(t('agents.tooLong'), true)
+    const rawText = (b.agent ?? 'claude') === 'claude' ? expandForClaude(draft, MAX_SEND_TEXT) : expandPastes(draft, MAX_SEND_TEXT)
+    if (rawText === null) return toast(t('convo.err.textTooLong'), true)
+    const text = normalizeSendText(rawText)
+    if (!text.trim()) return toast(t('convo.err.textInvalid'), true)
+    if (new TextEncoder().encode(text).length > MAX_SEND_TEXT) return toast(t('convo.err.textTooLong'), true)
     const was = draft // (what is typed meanwhile is a new draft: it stays)
+    const shown = normalizeSendText(was)
     onInteract?.()
     setSending(true)
     setSentAt(Date.now())
@@ -3636,7 +3645,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     const id = Date.now() * 100 + (++sentN.current % 100)
     const mark = (extra: Partial<Sent>) => setSent((ps) => ps.map((p) => (p.id === id ? { ...p, ...extra } : p)))
     const drop = () => setSent((ps) => ps.filter((p) => p.id !== id))
-    setSent((ps) => [...ps, { id, text, shown: was, beforeQueued: queueRows(convo.queued).map((q) => q.key), state: 'sending' as const, bind: bindKey, after, afterTs, gen: convo.gen, at, sinceAt: cur.row && !cur.row.lost ? cur.row.a.since : undefined }].slice(-5))
+    setSent((ps) => [...ps, { id, text, shown, beforeQueued: queueRows(convo.queued).map((q) => q.key), state: 'sending' as const, bind: bindKey, after, afterTs, gen: convo.gen, at, sinceAt: cur.row && !cur.row.lost ? cur.row.a.since : undefined }].slice(-5))
     // The box is emptied with it (the draft kept too, even if put aside
     // meanwhile, or shown by another of this page since); what it held comes
     // back if the message is refused.
@@ -3673,7 +3682,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
         if (authGen() !== account) return drop()
         // (The same words were in its box already — put back there by a stop: Enter only.)
         if (r?.in_box) toast(t('convo.inBoxSent'))
-        remember(was)
+        remember(shown)
         // (Queued: said so once it is — Tab pressed — not before: review q-2.)
         mark({ state: 'waiting', ...(queue && b.agent === 'codex' ? { queued: true } : {}) })
         convo.refresh() // (it is in its log already: read now, not at the next tick)
@@ -3903,16 +3912,20 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
               return
             }
             // A long paste goes in as a label, as in the terminal's composer; it is sent as the text.
-            const text = e.clipboardData?.getData('text/plain') ?? ''
+            // Any rich-text separators or disallowed control characters are silently normalized here.
+            const raw = e.clipboardData?.getData('text/plain') ?? ''
+            const text = normalizeSendText(raw)
             // (One holding a file's label is not folded: the label stays one, its chip shown.)
-            if ((text.split('\n').length <= PASTE_LINES && text.length <= PASTE_CHARS) || attachedIn(text).length) return
+            const fold = (text.split('\n').length > PASTE_LINES || text.length > PASTE_CHARS) && !attachedIn(text).length
+            if (!fold && !needsPasteNormalize(raw)) return
             e.preventDefault()
             const el = e.currentTarget
-            const label = keepPaste(text, (n) => t('term.pasteLabel', { n, lines: text.split('\n').length }))
+            const inserted = fold ? keepPaste(text, (n) => t('term.pasteLabel', { n, lines: text.split('\n').length })) : text
             const s = el.selectionStart
-            setDraft(draft.slice(0, s) + label + draft.slice(el.selectionEnd))
-            onInteract?.()
-            requestAnimationFrame(() => field.current?.setSelectionRange(s + label.length, s + label.length))
+            const next = draft.slice(0, s) + inserted + draft.slice(el.selectionEnd)
+            setDraft(next)
+            if (next.trim()) onInteract?.()
+            requestAnimationFrame(() => field.current?.setSelectionRange(s + inserted.length, s + inserted.length))
           }}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing || e.keyCode === 229) return

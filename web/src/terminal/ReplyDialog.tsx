@@ -16,6 +16,7 @@ import { Filled, MaybeSent, NotAsShown, ownWords, permissionAmend } from './ownW
 import type { ConvoTool } from './conversation'
 import { AskHookHint, asksFromScreen } from './askHook'
 import { keepShown, steadily } from './steadyReply'
+import { normalizeInlineText } from './sendText'
 import { codexAnswerWith, MaybeAnswered, NotAsShown as CodexNotAsShown } from './codexAnswer'
 
 interface Screen {
@@ -197,10 +198,10 @@ export function useReply(target: ReplyTarget, { onLoaded, resizedAt, onSent, onS
       await targetRef.current.reply({ digest: screen.digest, alive: () => live.current, ...body })
       // The text sent goes from what is kept for the pane (not a newer one
       // typed while this answer was on its way).
-      if ('text' in body && getReplyDraft(draftKey).trim() === body.text) {
+      if ('text' in body && normalizeInlineText(getReplyDraft(draftKey)).trim() === body.text) {
         keepReplyDraft(draftKey, '')
         // (Shown too, not only kept: the next question here starts empty.)
-        if (live.current) setTextState((v) => (v.trim() === body.text ? '' : v))
+        if (live.current) setTextState((v) => (normalizeInlineText(v).trim() === body.text ? '' : v))
       }
       if (!quiet) toast(t('reply.sent'))
       if (live.current) onSent()
@@ -224,7 +225,7 @@ export function useReply(target: ReplyTarget, { onLoaded, resizedAt, onSent, onS
   }
   const submit = (e: FormEvent) => {
     e.preventDefault()
-    const v = text.trim()
+    const v = normalizeInlineText(text).trim()
     if (v) void send({ text: v })
   }
   const opts = screen ? choices(screen.text, target.agent) : []

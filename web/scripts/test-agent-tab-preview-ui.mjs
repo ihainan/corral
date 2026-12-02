@@ -95,6 +95,12 @@ function loadAskCardFns(hooks) {
     cardTicks,
     keepDraft: () => {},
     ownOK: (s) => s.trim().length > 0,
+    normalizeInlineText: (s) =>
+      s
+        .replace(/\r\n/g, '\n')
+        .replace(/[\r\v\f\u0085\u2028\u2029]/g, '\n')
+        .replace(/[\u0000-\u0008\u000e-\u001f\u007f-\u009f]/g, '')
+        .replace(/[\n\t]+/g, ' '),
     choiceText: (l) => ({ text: l }),
     lasting: (l) => (/always/i.test(l) ? 'rule' : ''),
     Markdown: ({ text }) => React.createElement('div', null, text),

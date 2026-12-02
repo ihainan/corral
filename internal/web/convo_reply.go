@@ -10,7 +10,6 @@ import (
 	"regexp"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/ihainan/corral/internal/sshx"
@@ -98,34 +97,70 @@ func gateRefused(err error) bool {
 	return errors.As(err, &e) && (e.Status == 9 || e.Status == 5 || e.Status == exitOwnerUnread || (e.Status >= exitOwnerSubagent && e.Status <= exitOwnerLast))
 }
 
-// replyOK: an answer is a digest and keys (of replyKeys, one to four) or a
-// line of text (not both).
-func replyOK(digest string, keys []string, text string) bool {
+// replyTextCheck validates a reply (a digest plus either 1–4 replyKeys or a
+// single-line text normalized via normalizeSendText). Returns "" as the error
+// code when accepted, or "text_invalid" / "text_too_long" / "bad_request".
+func replyTextCheck(digest string, keys []string, text string) (string, string) {
 	if !hexDigest.MatchString(digest) {
-		return false
+		return "", "bad_request"
 	}
 	switch {
 	case text != "" && len(keys) == 0:
-		return utf8.RuneCountInString(text) <= maxReplyText && utf8.ValidString(text) && !strings.ContainsFunc(text, unicode.IsControl)
+		if !utf8.ValidString(text) {
+			return "", "text_invalid"
+		}
+		norm := normalizeSendText(text)
+		if strings.TrimSpace(norm) == "" || strings.ContainsAny(norm, "\n\t") {
+			return "", "text_invalid"
+		}
+		if utf8.RuneCountInString(norm) > maxReplyText {
+			return "", "text_too_long"
+		}
+		return norm, ""
 	case text == "" && len(keys) >= 1 && len(keys) <= 4:
 		for _, k := range keys {
 			if !replyKeys[k] {
-				return false
+				return "", "bad_request"
 			}
 		}
-		return true
+		return "", ""
 	}
-	return false
+	return "", "bad_request"
 }
 
-// fillOK: a text to paste into a prompt's row to write in (Fill): the
-// screen answered a digest; one line, of 1 to maxFillText characters, not
-// blank, no control character nor line or paragraph separator (each would
-// end the row, or be a key) — review508.
+// replyOK: an answer is a digest and keys (of replyKeys, one to four) or a
+// line of text (not both).
+func replyOK(digest string, keys []string, text string) bool {
+	_, code := replyTextCheck(digest, keys, text)
+	return code == ""
+}
+
+// fillTextCheck normalizes and validates a text to paste into a prompt's row
+// to write in (Fill): the screen answered a digest; one line, of 1 to
+// maxFillText runes, not blank, no line break or tab after normalizeSendText
+// (each would end the row, or be a key) — review508.
+func fillTextCheck(digest, text string) (string, string) {
+	if !hexDigest.MatchString(digest) {
+		return "", "bad_request"
+	}
+	if !utf8.ValidString(text) {
+		return "", "text_invalid"
+	}
+	norm := normalizeSendText(text)
+	n := utf8.RuneCountInString(norm)
+	if n < 1 || strings.TrimSpace(norm) == "" || strings.ContainsAny(norm, "\n\t") {
+		return "", "text_invalid"
+	}
+	if n > maxFillText {
+		return "", "text_too_long"
+	}
+	return norm, ""
+}
+
+// fillOK reports whether digest and text are accepted by fillTextCheck.
 func fillOK(digest, text string) bool {
-	n := utf8.RuneCountInString(text)
-	return hexDigest.MatchString(digest) && utf8.ValidString(text) && n >= 1 && n <= maxFillText && strings.TrimSpace(text) != "" &&
-		!strings.ContainsFunc(text, func(r rune) bool { return unicode.IsControl(r) || r == '\u2028' || r == '\u2029' })
+	_, code := fillTextCheck(digest, text)
+	return code == ""
 }
 
 const maxFillText = 1000

@@ -6,6 +6,7 @@ import { Dialog } from '../components/ui'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
 import { local } from '../storage'
 import { AgentGlyph } from './agentIcons'
+import { normalizeSendText } from './sendText'
 
 // A new agent from the conversation page: from a herdr session, a workspace
 // of its own in a folder, the agent started there; from a tmux session, a
@@ -499,7 +500,7 @@ export function NewAgentDialog({
   const firstField = (
     <label className="field">
       <span>{t('newAgent.first')}</span>
-      <textarea className="input" rows={3} value={first} placeholder={t('newAgent.firstHint')} onChange={(e) => setFirst(e.target.value)} />
+      <textarea className="input" rows={3} value={first} placeholder={t('newAgent.firstHint')} onChange={(e) => setFirst(normalizeSendText(e.target.value))} />
     </label>
   )
 
@@ -690,7 +691,7 @@ export function NewAgentDialog({
             {picked && copying && (
               <label className="field">
                 <span>{t('newAgent.first')}</span>
-                <textarea className="input" rows={2} value={first} placeholder={t('newAgent.firstHint')} onChange={(e) => setFirst(e.target.value)} />
+                <textarea className="input" rows={2} value={first} placeholder={t('newAgent.firstHint')} onChange={(e) => setFirst(normalizeSendText(e.target.value))} />
               </label>
             )}
           </div>

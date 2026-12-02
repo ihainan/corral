@@ -2009,12 +2009,22 @@ func (s *Server) apiHerdrReply(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", "pane, digest and an answer are required")
 		return
 	}
+	var text string
 	switch {
 	case b.Text != "" && len(b.Keys) == 0:
-		if utf8.RuneCountInString(b.Text) > maxReplyText || !utf8.ValidString(b.Text) || strings.ContainsFunc(b.Text, unicode.IsControl) {
-			writeError(w, http.StatusBadRequest, "bad_request", "the text is too long or has control characters")
+		norm, code := replyTextCheck(b.Digest, nil, b.Text)
+		if code != "" {
+			switch code {
+			case "text_too_long":
+				writeError(w, http.StatusBadRequest, "text_too_long", "the reply text is too long")
+			case "text_invalid":
+				writeError(w, http.StatusBadRequest, "text_invalid", "the reply text is empty or cannot be sent")
+			default:
+				writeError(w, http.StatusBadRequest, "bad_request", "pane, digest and an answer are required")
+			}
 			return
 		}
+		text = norm
 	case b.Text == "" && len(b.Keys) >= 1 && len(b.Keys) <= 4:
 		for _, k := range b.Keys {
 			if !replyKeys[k] {
@@ -2030,7 +2040,7 @@ func (s *Server) apiHerdrReply(w http.ResponseWriter, r *http.Request) {
 	if sess == nil {
 		return
 	}
-	s.replyToPane(w, r, sess, socket, pane, b.Digest, b.Keys, b.Text, nil)
+	s.replyToPane(w, r, sess, socket, pane, b.Digest, b.Keys, text, nil)
 }
 
 // answerSettle is how long a pane's turn is held after an answer that may

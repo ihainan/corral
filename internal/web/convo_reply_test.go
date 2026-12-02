@@ -20,29 +20,49 @@ func TestReplyOK(t *testing.T) {
 	ok := []struct {
 		keys []string
 		text string
-	}{{[]string{"1"}, ""}, {[]string{"down", "enter"}, ""}, {nil, "用 pnpm"}}
+		want string
+	}{
+		{[]string{"1"}, "", ""},
+		{[]string{"down", "enter"}, "", ""},
+		{nil, "用 pnpm", "用 pnpm"},
+		{nil, "use\x1b pnpm\x7f\u009b", "use pnpm"},
+	}
 	for _, c := range ok {
 		if !replyOK(d, c.keys, c.text) {
 			t.Errorf("refused: %+v", c)
 		}
+		if got, code := replyTextCheck(d, c.keys, c.text); code != "" || got != c.want {
+			t.Errorf("replyTextCheck(%+v) = (%q, %q), want (%q, \"\")", c, got, code, c.want)
+		}
 	}
 	bad := []struct {
-		digest string
-		keys   []string
-		text   string
+		digest   string
+		keys     []string
+		text     string
+		wantCode string
 	}{
-		{"", []string{"1"}, ""},                       // no screen named
-		{strings.Repeat("A", 64), []string{"1"}, ""},  // not as the gateway writes it
-		{d, []string{"1"}, "and text"},                // both
-		{d, nil, ""},                                  // neither
-		{d, []string{"C-c"}, ""},                      // not a key an answer presses
-		{d, []string{"1", "1", "1", "1", "1"}, ""},    // too many
-		{d, nil, "line\nbreak"},                       // a control character
-		{d, nil, strings.Repeat("长", maxReplyText+1)}, // too long
+		{"", []string{"1"}, "", "bad_request"},                                 // no screen named
+		{strings.Repeat("A", 64), []string{"1"}, "", "bad_request"},            // not as the gateway writes it
+		{d, []string{"1"}, "and text", "bad_request"},                          // both
+		{d, nil, "", "bad_request"},                                            // neither
+		{d, []string{"C-c"}, "", "bad_request"},                                // not a key an answer presses
+		{d, []string{"1", "1", "1", "1", "1"}, "", "bad_request"},              // too many
+		{d, nil, "line\nbreak", "text_invalid"},                                // multi-line
+		{d, nil, "line\u2028break", "text_invalid"},                            // U+2028 -> \n -> multi-line
+		{d, nil, "line\u2029break", "text_invalid"},                            // U+2029 -> \n -> multi-line
+		{d, nil, "line\vbreak", "text_invalid"},                                // \v -> \n -> multi-line
+		{d, nil, "line\fbreak", "text_invalid"},                                // \f -> \n -> multi-line
+		{d, nil, "line\u0085break", "text_invalid"},                            // NEL -> \n -> multi-line
+		{d, nil, "a\tb", "text_invalid"},                                       // tab
+		{d, nil, "\x1b\x00\u009b ", "text_invalid"},                            // blank after normalization
+		{d, nil, strings.Repeat("长", maxReplyText+1), "text_too_long"},         // too long
 	}
 	for _, c := range bad {
 		if replyOK(c.digest, c.keys, c.text) {
 			t.Errorf("accepted: %+v", c)
+		}
+		if _, code := replyTextCheck(c.digest, c.keys, c.text); code != c.wantCode {
+			t.Errorf("replyTextCheck(%+v) code = %q, want %q", c, code, c.wantCode)
 		}
 	}
 }
@@ -357,11 +377,22 @@ func TestCodexTitleWaits(t *testing.T) {
 func TestCommandText(t *testing.T) {
 	for in, ok := range map[string]bool{
 		"/compact": true, "/compact keep the plan": true, "/clear": true, "/rename 部署排查": true,
-		"/rename ": false, "/rename": false, "/compact\n/clear": false, "/model opus": false, "hello": false, "/clear now": false,
+		"/rename 部署\x1b排查\x7f": true,
+		"/rename ": false, "/rename": false, "/compact\n/clear": false, "/rename a\u2028b": false,
+		"/rename a\vb": false, "/model opus": false, "hello": false, "/clear now": false,
 	} {
 		if _, got := commandText(in); got != ok {
 			t.Errorf("%q: %v", in, got)
 		}
+	}
+	if got, code := commandTextCheck("/rename 部署\x1b排查\u009b"); code != "" || got != "/rename 部署排查" {
+		t.Errorf("commandTextCheck normalized = (%q, %q), want (\"/rename 部署排查\", \"\")", got, code)
+	}
+	if _, code := commandTextCheck("/rename a\u2028b"); code != "text_invalid" {
+		t.Errorf("commandTextCheck u2028 code = %q, want text_invalid", code)
+	}
+	if _, code := commandTextCheck("/compact " + strings.Repeat("x", 2001)); code != "text_too_long" {
+		t.Errorf("commandTextCheck too long code = %q, want text_too_long", code)
 	}
 }
 

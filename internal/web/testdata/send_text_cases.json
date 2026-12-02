@@ -1,0 +1,116 @@
+[
+  {
+    "name": "plain_ascii",
+    "input": "hello world",
+    "normalized": "hello world",
+    "valid": true
+  },
+  {
+    "name": "cjk_and_emoji",
+    "input": "中文，带标点！🚀✅",
+    "normalized": "中文，带标点！🚀✅",
+    "valid": true
+  },
+  {
+    "name": "preserve_tab_and_lf",
+    "input": "col1\tcol2\nrow2",
+    "normalized": "col1\tcol2\nrow2",
+    "valid": true
+  },
+  {
+    "name": "preserve_leading_trailing_spaces",
+    "input": "  spaced  ",
+    "normalized": "  spaced  ",
+    "valid": true
+  },
+  {
+    "name": "crlf_and_cr",
+    "input": "a\r\nb\rc\nd",
+    "normalized": "a\nb\nc\nd",
+    "valid": true
+  },
+  {
+    "name": "double_cr_lf",
+    "input": "a\r\r\nb",
+    "normalized": "a\n\nb",
+    "valid": true
+  },
+  {
+    "name": "cr_nul_lf",
+    "input": "a\r\u0000\nb",
+    "normalized": "a\n\nb",
+    "valid": true
+  },
+  {
+    "name": "u2028_line_separator",
+    "input": "非常抱歉。\u2028目前我把我知道的",
+    "normalized": "非常抱歉。\n目前我把我知道的",
+    "valid": true
+  },
+  {
+    "name": "u2029_paragraph_separator",
+    "input": "para1\u2029para2",
+    "normalized": "para1\npara2",
+    "valid": true
+  },
+  {
+    "name": "vt_ff_nel",
+    "input": "a\u000bb\u000cc\u0085d",
+    "normalized": "a\nb\nc\nd",
+    "valid": true
+  },
+  {
+    "name": "strip_esc_and_bracketed_paste_end",
+    "input": "esc\u001b[201~ok",
+    "normalized": "esc[201~ok",
+    "valid": true
+  },
+  {
+    "name": "strip_ansi_sgr_esc",
+    "input": "\u001b[31mred\u001b[0m",
+    "normalized": "[31mred[0m",
+    "valid": true
+  },
+  {
+    "name": "strip_c0_controls_keep_tab_lf",
+    "input": "a\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\u0008\t\n\u000e\u000f\u0010\u001b\u001fend",
+    "normalized": "a\t\nend",
+    "valid": true
+  },
+  {
+    "name": "strip_del_and_c1_keep_nel_and_nbsp",
+    "input": "x\u007f\u0080\u0084\u0085\u0086\u009b\u009d\u009f\u00a0y",
+    "normalized": "x\n\u00a0y",
+    "valid": true
+  },
+  {
+    "name": "mixed_rich_text_and_controls",
+    "input": "line1\r\nline2\u2028line3\u2029line4\u000bline5\u000cline6\u0085\u001b[2J\u0000\u007f\u009bline7",
+    "normalized": "line1\nline2\nline3\nline4\nline5\nline6\n[2Jline7",
+    "valid": true
+  },
+  {
+    "name": "empty",
+    "input": "",
+    "normalized": "",
+    "valid": false
+  },
+  {
+    "name": "whitespace_only",
+    "input": "   \n\t ",
+    "normalized": "   \n\t ",
+    "valid": false
+  },
+  {
+    "name": "controls_only_becomes_empty",
+    "input": "\u0000\u0002\u0007\u001b\u007f\u0080\u009b\u009f",
+    "normalized": "",
+    "valid": false
+  },
+  {
+    "name": "separators_and_controls_only_whitespace",
+    "input": " \u2028\u2029\u000b\u000c\u0085\u001b\u0000\u007f\u009b\t ",
+    "normalized": " \n\n\n\n\n\t ",
+    "valid": false
+  }
+]

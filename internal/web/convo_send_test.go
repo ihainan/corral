@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -16,25 +17,143 @@ import (
 	"github.com/ihainan/corral/internal/sshx"
 )
 
-// What may be typed into a pane: text, its line ends made "\n"; never a
-// control character that would be pressed rather than typed.
+// What may be typed into a pane: valid UTF-8, normalized via normalizeSendText
+// (line/paragraph separators and \v/\f/NEL/CR/CRLF -> \n; remaining C0 controls
+// other than \t/\n and 0x7f-0x9f deleted), non-blank after normalization, and
+// within maxSendText bytes.
 func TestSendText(t *testing.T) {
 	ok := map[string]string{
-		"hi":                          "hi",
-		"a\r\nb\rc\nd":                "a\nb\nc\nd",
-		"tab\there":                   "tab\there",
-		"中文，带标点！":                     "中文，带标点！",
-		"  spaced  ":                  "  spaced  ",
-		string(make([]byte, 0)) + "x": "x",
+		"hi":                                       "hi",
+		"a\r\nb\rc\nd":                             "a\nb\nc\nd",
+		"tab\there":                                "tab\there",
+		"中文，带标点！":                                  "中文，带标点！",
+		"  spaced  ":                               "  spaced  ",
+		string(make([]byte, 0)) + "x":              "x",
+		"ls\u2028next":                             "ls\nnext",
+		"ps\u2029next":                             "ps\nnext",
+		"vt\vff\fnel\u0085end":                     "vt\nff\nnel\nend",
+		"esc\x1b[201~":                             "esc[201~",
+		"ctrl-b \x02":                              "ctrl-b ",
+		"del\x7f":                                  "del",
+		"c1\u009b":                                 "c1",
+		"nul\x00":                                  "nul",
+		"非常抱歉。\u2028目前我把我知道的":                       "非常抱歉。\n目前我把我知道的",
+		strings.Repeat("a", maxSendText-1) + "\r\n": strings.Repeat("a", maxSendText-1) + "\n",
 	}
 	for in, want := range ok {
+		if got, code := sendTextCheck(in); code != "" || got != want {
+			t.Errorf("sendTextCheck(%q) = %q, %q; want %q, \"\"", in, got, code, want)
+		}
 		if got, good := sendText(in); !good || got != want {
 			t.Errorf("sendText(%q) = %q, %v; want %q", in, got, good, want)
 		}
 	}
-	for _, bad := range []string{"", "   \n ", "esc\x1b[201~", "ctrl-b \x02", "del\x7f", "c1\u009b", "nul\x00", "ls ", "\xff\xfe", string(make([]byte, maxSendText+1))} {
-		if _, good := sendText(bad); good {
-			t.Errorf("sendText(%q) accepted", bad)
+	for _, tc := range []struct {
+		name string
+		in   string
+		code string
+	}{
+		{"empty", "", "text_invalid"},
+		{"whitespace_only", "   \n ", "text_invalid"},
+		{"controls_only", "\x1b\x00\x02\x7f\u009b", "text_invalid"},
+		{"separators_and_controls_only_space", " \u2028\u2029\v\f\u0085\x1b\t ", "text_invalid"},
+		{"invalid_utf8", "\xff\xfe", "text_invalid"},
+		{"nul_over_limit_empty", string(make([]byte, maxSendText+1)), "text_invalid"},
+		{"too_long", strings.Repeat("a", maxSendText+1), "text_too_long"},
+	} {
+		if got, code := sendTextCheck(tc.in); code != tc.code {
+			t.Errorf("%s: sendTextCheck = (%q, %q), want code %q", tc.name, got, code, tc.code)
+		}
+		if _, good := sendText(tc.in); good {
+			t.Errorf("%s: sendText accepted", tc.name)
+		}
+	}
+}
+
+// TestNormalizeSendTextSharedCases verifies Go's normalizeSendText and
+// sendTextCheck against the shared cross-language fixture also run by web tests.
+func TestNormalizeSendTextSharedCases(t *testing.T) {
+	raw, err := os.ReadFile("testdata/send_text_cases.json")
+	if err != nil {
+		t.Fatalf("read shared fixture: %v", err)
+	}
+	var cases []struct {
+		Name       string `json:"name"`
+		Input      string `json:"input"`
+		Normalized string `json:"normalized"`
+		Valid      bool   `json:"valid"`
+	}
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatalf("unmarshal shared fixture: %v", err)
+	}
+	if len(cases) < 10 {
+		t.Fatalf("expected at least 10 shared cases, got %d", len(cases))
+	}
+	for _, tc := range cases {
+		if got := normalizeSendText(tc.Input); got != tc.Normalized {
+			t.Errorf("%s: normalizeSendText(%q) = %q, want %q", tc.Name, tc.Input, got, tc.Normalized)
+		}
+		got, code := sendTextCheck(tc.Input)
+		if tc.Valid {
+			if code != "" || got != tc.Normalized {
+				t.Errorf("%s: sendTextCheck(%q) = (%q, %q), want (%q, \"\")", tc.Name, tc.Input, got, code, tc.Normalized)
+			}
+		} else if code != "text_invalid" {
+			t.Errorf("%s: sendTextCheck(%q) = (%q, %q), want code text_invalid", tc.Name, tc.Input, got, code)
+		}
+	}
+}
+
+// TestConvoPressTextErrorCodes verifies distinct HTTP 400 error codes
+// (text_invalid / text_too_long vs bad_request) across text-taking endpoints.
+func TestConvoPressTextErrorCodes(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	hd := newFakeHerdr(t)
+	_, id := herdrReplyEnv(t, h, admin, hd)
+	base := "/api/sessions/" + id + "/conversation/"
+	validWho := map[string]any{
+		"pane":    "w1:p1",
+		"pid":     123,
+		"start":   456,
+		"session": sidA,
+	}
+	with := func(extra map[string]any) map[string]any {
+		m := make(map[string]any, len(validWho)+len(extra))
+		for k, v := range validWho {
+			m[k] = v
+		}
+		for k, v := range extra {
+			m[k] = v
+		}
+		return m
+	}
+	dig := strings.Repeat("a", 64)
+	for _, tc := range []struct {
+		name     string
+		endpoint string
+		body     map[string]any
+		wantCode string
+	}{
+		{"send_empty", "send", with(map[string]any{"text": ""}), "text_invalid"},
+		{"send_controls_only", "send", with(map[string]any{"text": "\x1b\x00\u009b\u2028 "}), "text_invalid"},
+		{"send_too_long", "send", with(map[string]any{"text": strings.Repeat("x", maxSendText+1)}), "text_too_long"},
+		{"send_bad_param", "send", with(map[string]any{"text": "hi", "fill": true}), "bad_request"},
+		{"sent_missing_empty", "sent-missing", with(map[string]any{"text": " \u2028\x1b "}), "text_invalid"},
+		{"sent_enter_too_long", "sent-enter", with(map[string]any{"text": strings.Repeat("x", maxSendText+1)}), "text_too_long"},
+		{"command_multiline_u2028", "command", with(map[string]any{"text": "/rename a\u2028b"}), "text_invalid"},
+		{"command_too_long", "command", with(map[string]any{"text": "/compact " + strings.Repeat("x", 2001)}), "text_too_long"},
+		{"command_unknown", "command", with(map[string]any{"text": "/unknown"}), "bad_request"},
+		{"reply_u2028", "reply", with(map[string]any{"digest": dig, "text": "a\u2028b"}), "text_invalid"},
+		{"reply_too_long", "reply", with(map[string]any{"digest": dig, "text": strings.Repeat("字", maxReplyText+1)}), "text_too_long"},
+		{"fill_u2028", "reply", with(map[string]any{"digest": dig, "fill": true, "text": "a\u2028b"}), "text_invalid"},
+		{"fill_too_long", "reply", with(map[string]any{"digest": dig, "fill": true, "text": strings.Repeat("字", maxFillText+1)}), "text_too_long"},
+		{"reply_bad_digest", "reply", with(map[string]any{"digest": "bad", "text": "ok"}), "bad_request"},
+	} {
+		r := admin.do("POST", base+tc.endpoint, tc.body)
+		mustStatus(t, r, 400, tc.name)
+		if got := r.code(); got != tc.wantCode {
+			t.Errorf("%s: code = %q, want %q (body=%s)", tc.name, got, tc.wantCode, r.Body)
 		}
 	}
 }
@@ -235,25 +354,40 @@ func TestConvoFillLength(t *testing.T) {
 	}
 }
 
-// fillOK: one line, not blank, no control nor separator, at most 1000 characters.
+// fillOK / fillTextCheck: one line after normalizeSendText, not blank, no line
+// break or tab, at most 1000 runes.
 func TestFillOK(t *testing.T) {
 	d := strings.Repeat("a", 64)
 	for text, want := range map[string]bool{
 		"用 MongoDB 吧":             true,
 		" leading space":          true,
 		"-x flag":                 true,
+		"use\x1b MongoDB\x7f":     true,
 		"":                        false,
 		"   ":                     false,
+		"\x1b\x00\u009b":          false,
 		"two\nlines":              false,
 		"a\tb":                    false,
-		"a b":                     false,
-		"a b":                     false,
+		"a\u2028b":                false,
+		"a\u2029b":                false,
+		"a\vb":                    false,
+		"a\fb":                    false,
+		"a\u0085b":                false,
 		strings.Repeat("字", 1000): true,
 		strings.Repeat("字", 1001): false,
 	} {
 		if got := fillOK(d, text); got != want {
 			t.Errorf("%q: %v", text[:min(len(text), 12)], got)
 		}
+	}
+	if got, code := fillTextCheck(d, "use\x1b MongoDB\u009b"); code != "" || got != "use MongoDB" {
+		t.Errorf("fillTextCheck normalized = (%q, %q), want (\"use MongoDB\", \"\")", got, code)
+	}
+	if _, code := fillTextCheck(d, strings.Repeat("字", 1001)); code != "text_too_long" {
+		t.Errorf("fillTextCheck too long code = %q, want text_too_long", code)
+	}
+	if _, code := fillTextCheck(d, "a\u2028b"); code != "text_invalid" {
+		t.Errorf("fillTextCheck u2028 code = %q, want text_invalid", code)
 	}
 	if fillOK("nothex", "ok") {
 		t.Error("no digest: ok")

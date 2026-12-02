@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/ihainan/corral/internal/corrald/proto"
@@ -45,18 +44,16 @@ const (
 // as an option.
 var sideModel = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}$`)
 
-// sideQuestionText: the question as it is passed (trimmed), and whether it
-// may be: some words, no longer than sideQuestionMax, valid UTF-8, no
-// control characters but a line break and a tab. (It is the command's
-// input, never an argument: one begun with "-" is no option.)
+// sideQuestionText: the question as it is passed (normalized via
+// normalizeSendText and trimmed), and whether it may be: some words, no longer
+// than sideQuestionMax runes, valid UTF-8. (It is the command's input, never
+// an argument: one begun with "-" is no option.)
 func sideQuestionText(q string) (string, bool) {
-	q = strings.TrimSpace(q)
-	if q == "" || !utf8.ValidString(q) || utf8.RuneCountInString(q) > sideQuestionMax {
+	if !utf8.ValidString(q) {
 		return "", false
 	}
-	if strings.ContainsFunc(q, func(r rune) bool {
-		return r != '\n' && r != '\t' && (unicode.IsControl(r) || r == ' ' || r == ' ')
-	}) {
+	q = strings.TrimSpace(normalizeSendText(q))
+	if q == "" || utf8.RuneCountInString(q) > sideQuestionMax {
 		return "", false
 	}
 	return q, true
