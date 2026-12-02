@@ -42,18 +42,44 @@ export function composeDurationSeconds(draft: DurationDraft): number | null {
   return Number.isSafeInteger(secs) ? secs : null
 }
 
+export function draftValueFromItem(item: AdminSettingItem): SettingDraftValue {
+  if (item.type === 'bool') return Boolean(item.value)
+  if (item.type === 'duration') return decomposeDuration(Number(item.value) || 0)
+  return String(item.value ?? '')
+}
+
 export function draftFromSettings(items: AdminSettingItem[]): SettingDraftMap {
   const out: SettingDraftMap = {}
   for (const item of items) {
-    if (item.type === 'bool') {
-      out[item.key] = Boolean(item.value)
-    } else if (item.type === 'duration') {
-      out[item.key] = decomposeDuration(Number(item.value) || 0)
-    } else {
-      out[item.key] = String(item.value ?? '')
+    out[item.key] = draftValueFromItem(item)
+  }
+  return out
+}
+
+// mergeResetIntoDraft updates only the reset key (and any locked items) from
+// nextItems while preserving unsaved edits on all other settings.
+export function mergeResetIntoDraft(
+  prevDraft: SettingDraftMap,
+  nextItems: AdminSettingItem[],
+  resetKey: string,
+): SettingDraftMap {
+  const out: SettingDraftMap = { ...prevDraft }
+  for (const item of nextItems) {
+    if (item.key === resetKey || item.locked || !(item.key in out)) {
+      out[item.key] = draftValueFromItem(item)
     }
   }
   return out
+}
+
+export function clearFieldError(
+  prevErrors: Record<string, string>,
+  key: string,
+): Record<string, string> {
+  if (!(key in prevErrors)) return prevErrors
+  const next = { ...prevErrors }
+  delete next[key]
+  return next
 }
 
 export function isSettingControlDisabled(item: AdminSettingItem, busy: boolean): boolean {

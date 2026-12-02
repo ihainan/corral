@@ -141,6 +141,13 @@ type Server struct {
 	events       *eventHub
 	startedAt    time.Time
 	sysSettings  *systemSettings
+	diskUsage    *diskUsageCache
+
+	loginExpiryMu   sync.Mutex
+	loginExpiryCh   chan struct{}     // closed and replaced whenever login timeouts change
+	loginMaxAgeGen  atomic.Uint64     // incremented whenever login_max_age is extended
+	cookieRefreshMu sync.Mutex
+	cookieRefreshed map[string]uint64 // loginHash -> last loginMaxAgeGen refreshed
 }
 
 type liveSocket struct {
@@ -168,9 +175,15 @@ func New(d Deps) *Server {
 	s := &Server{cfg: d.Config, store: d.Store, auth: d.Auth, vault: d.Vault, guard: d.Guard, terms: d.Terms,
 		log: d.Log, mux: http.NewServeMux(), static: d.Static, socks: map[int64]map[*liveSocket]struct{}{},
 		pending: map[int64]map[*liveSocket]struct{}{}, herdrSocks: herdrSockets{path: map[string]string{}},
-		notifier: d.Notifier, vis: visibility{seen: map[string]map[*liveSocket]bool{}}, fwd: newForwarder(), files: newSFTPPool(), code: codeServers{jobs: map[[2]int64]*codeJob{}}, perf: perf.New(perf.Options{}), startedAt: time.Now()}
+		notifier: d.Notifier, vis: visibility{seen: map[string]map[*liveSocket]bool{}}, fwd: newForwarder(), files: newSFTPPool(), code: codeServers{jobs: map[[2]int64]*codeJob{}}, perf: perf.New(perf.Options{}), startedAt: time.Now(),
+		loginExpiryCh: make(chan struct{}), cookieRefreshed: map[string]uint64{}}
 	s.sysSettings = newSystemSettings(s.cfg, s.store)
-	s.applySystemSettingsToRuntime(context.Background(), s.sysSettings.hasExplicitSSHMaxSessions())
+	s.sysSettings.onApply = s.applySystemSettingsSnapshot
+	initSnap := s.sysSettings.snapshot()
+	s.applySystemSettingsSnapshot(context.Background(), initSnap, initSnap, s.sysSettings.hasExplicitSSHMaxSessions())
+	if s.cfg != nil && s.cfg.DataDir != "" {
+		s.diskUsage = newDiskUsageCache(s.cfg.DataDir, s.recordingsDir(), diskUsageDefaultTTL)
+	}
 	s.restores.ctx, s.restores.stop = context.WithCancel(context.Background())
 	s.events = newEventHub(s)
 	s.auth.SetLocalLogin(s.cfg.LocalLogin)
@@ -501,11 +514,15 @@ func (s *Server) guardRequest(access Access, h http.HandlerFunc) http.Handler {
 		if access != Public || r.Method != http.MethodGet {
 			r.Body = http.MaxBytesReader(w, r.Body, s.bodyLimit(r))
 		}
-		u, hash, err := s.auth.Authenticate(r.Context(), s.sessionCookie(r))
+		tok := s.sessionCookie(r)
+		u, hash, err := s.auth.Authenticate(r.Context(), tok)
 		if err == nil {
 			ctx := context.WithValue(r.Context(), userKey, u)
 			ctx = context.WithValue(ctx, loginKey, hash)
 			r = r.WithContext(ctx)
+			if r.Header.Get("Upgrade") == "" {
+				s.maybeRefreshSessionCookie(w, r, tok, hash)
+			}
 		}
 		// Enforce account-setup gates in order: a forced password change runs
 		// before required two-step sign-in so an account needing both never
@@ -642,10 +659,101 @@ func (s *Server) sessionCookie(r *http.Request) string {
 }
 
 func (s *Server) setSessionCookie(w http.ResponseWriter, token string) {
+	s.setSessionCookieWithMaxAge(w, token, int(s.sysSettings.LoginMaxAge().Seconds()))
+}
+
+func (s *Server) setSessionCookieWithMaxAge(w http.ResponseWriter, token string, maxAgeSeconds int) {
+	if maxAgeSeconds < 1 {
+		maxAgeSeconds = 1
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name: s.cookieName(), Value: token, Path: "/", HttpOnly: true, Secure: s.cfg.SecureCookies(),
-		SameSite: http.SameSiteLaxMode, MaxAge: int(s.sysSettings.LoginMaxAge().Seconds()),
+		SameSite: http.SameSiteLaxMode, MaxAge: maxAgeSeconds,
 	})
+}
+
+func (s *Server) notifyLoginTimeoutsChanged() {
+	s.loginExpiryMu.Lock()
+	close(s.loginExpiryCh)
+	s.loginExpiryCh = make(chan struct{})
+	s.loginExpiryMu.Unlock()
+}
+
+func (s *Server) loginTimeoutSignal() <-chan struct{} {
+	s.loginExpiryMu.Lock()
+	ch := s.loginExpiryCh
+	s.loginExpiryMu.Unlock()
+	return ch
+}
+
+// maybeRefreshSessionCookie extends an already-signed-in browser's session
+// cookie once after login_max_age has been increased by an administrator.
+func (s *Server) maybeRefreshSessionCookie(w http.ResponseWriter, r *http.Request, token, hash string) {
+	gen := s.loginMaxAgeGen.Load()
+	if gen == 0 || token == "" || hash == "" {
+		return
+	}
+	s.cookieRefreshMu.Lock()
+	last := s.cookieRefreshed[hash]
+	s.cookieRefreshMu.Unlock()
+	if last >= gen {
+		return
+	}
+	expiry, err := s.auth.LoginExpiry(r.Context(), hash)
+	if err != nil {
+		return
+	}
+	rem := int(expiry.Sub(s.auth.Now()).Seconds())
+	if rem < 1 {
+		return
+	}
+	s.setSessionCookieWithMaxAge(w, token, rem)
+	s.cookieRefreshMu.Lock()
+	if len(s.cookieRefreshed) > 10000 {
+		s.cookieRefreshed = map[string]uint64{}
+	}
+	if s.cookieRefreshed[hash] < gen {
+		s.cookieRefreshed[hash] = gen
+	}
+	s.cookieRefreshMu.Unlock()
+}
+
+// withDynamicLoginExpiry returns a child context that cancels when the login
+// reaches its current expiry (recalculated dynamically if login_max_age changes
+// while the connection is open).
+func (s *Server) withDynamicLoginExpiry(parent context.Context, hash string) (context.Context, context.CancelFunc, func() bool) {
+	ctx, cancel := context.WithCancel(parent)
+	var expired atomic.Bool
+	go func() {
+		for {
+			sig := s.loginTimeoutSignal()
+			expiry, err := s.auth.LoginExpiry(ctx, hash)
+			if err != nil {
+				if ctx.Err() == nil {
+					expired.Store(true)
+					cancel()
+				}
+				return
+			}
+			rem := expiry.Sub(s.auth.Now())
+			if rem <= 0 {
+				expired.Store(true)
+				cancel()
+				return
+			}
+			wait := min(rem, loginRecheck)
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-sig:
+				timer.Stop()
+			case <-timer.C:
+			}
+		}
+	}()
+	return ctx, cancel, expired.Load
 }
 
 func (s *Server) clearSessionCookie(w http.ResponseWriter) {

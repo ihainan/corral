@@ -74,6 +74,8 @@ const ALL_KEYS = [
     'admin.sysSettings.status.uptime',
     'admin.sysSettings.status.dataDir',
     'admin.sysSettings.status.recordingsDir',
+    'admin.sysSettings.status.diskUpdatedAt',
+    'admin.sysSettings.status.diskCalculating',
     'admin.sysSettings.status.onlineSessions',
     'admin.sysSettings.status.corrald',
     ...ALL_KEYS.flatMap((k) => [`admin.sysSettings.item.${k}.label`, `admin.sysSettings.item.${k}.desc`]),
@@ -247,6 +249,90 @@ const ALL_KEYS = [
   assert.ok(css.includes('.admin-sys-seg > button { flex: 1 1 0; min-height: 44px; min-width: 44px; }'), 'touch targets >= 44px on phone')
   assert.ok(css.includes('.admin-sys-reset { min-height: 44px; min-width: 44px;'), 'reset button >= 44px on phone')
   assert.ok(css.includes('.admin-sys-page .page-head > .btn'), 'header save button >= 44px on coarse pointer')
+}
+
+// 5. Fix 5 regression: resetting one setting preserves unsaved drafts and errors
+// of all other settings.
+{
+  const uploadItem = {
+    key: 'upload_max_mb',
+    env: 'CORRAL_UPLOAD_MAX_MB',
+    group: 'files',
+    type: 'int',
+    unit: 'mb',
+    value: 100,
+    default_value: 100,
+    min: 1,
+    max: 10240,
+    source: 'default',
+    locked: false,
+  }
+  const daysItemBefore = {
+    key: 'recording_days',
+    env: 'CORRAL_RECORDING_DAYS',
+    group: 'recording',
+    type: 'int',
+    unit: 'days',
+    value: 60,
+    default_value: 30,
+    min: 1,
+    max: 3650,
+    source: 'db',
+    locked: false,
+  }
+  const daysItemAfter = { ...daysItemBefore, value: 30, source: 'default' }
+
+  const prevDraft = { upload_max_mb: '200', recording_days: '60' }
+  const nextDraft = logic.mergeResetIntoDraft(prevDraft, [uploadItem, daysItemAfter], 'recording_days')
+  assert.equal(nextDraft.recording_days, '30', 'reset key updated to server default')
+  assert.equal(nextDraft.upload_max_mb, '200', 'unsaved edit on other key preserved')
+
+  const pending = logic.collectSettingsChanges([uploadItem, daysItemAfter], nextDraft)
+  assert.deepEqual(pending.dirtyKeys, ['upload_max_mb'])
+  assert.deepEqual(pending.values, { upload_max_mb: 200 })
+
+  const errs = logic.clearFieldError({ upload_max_mb: 'bad', recording_days: 'old' }, 'recording_days')
+  assert.deepEqual(errs, { upload_max_mb: 'bad' })
+}
+
+// 6. Fix 6 regression: changing default_language switches UI language immediately
+// when the user has no personal preference, and respects personal preference when set.
+{
+  Object.defineProperty(globalThis, 'navigator', { value: { language: 'en-US' }, configurable: true, writable: true })
+  globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
+  globalThis.document = { documentElement: { lang: 'en' } }
+  const freshI18nUrl = loadTs('../src/i18n.ts')
+  const freshI18n = await import(`${freshI18nUrl}#fix6`)
+
+  assert.equal(freshI18n.getLang(), 'en')
+  let notifications = 0
+  const unsub = freshI18n.subscribeLang(() => {
+    notifications++
+  })
+
+  // Changing default_language to zh-CN switches immediately and notifies listeners.
+  assert.equal(freshI18n.applyDefaultLanguage('zh-CN'), true)
+  assert.equal(freshI18n.getLang(), 'zh-CN')
+  assert.equal(globalThis.document.documentElement.lang, 'zh-CN')
+  assert.equal(notifications, 1)
+
+  // Resetting default_language to "" reverts immediately to browser language (en).
+  assert.equal(freshI18n.applyDefaultLanguage(''), true)
+  assert.equal(freshI18n.getLang(), 'en')
+  assert.equal(globalThis.document.documentElement.lang, 'en')
+  assert.equal(notifications, 2)
+
+  // Once user sets a personal preference, applyDefaultLanguage does not override it.
+  freshI18n.setLang('zh-CN')
+  assert.equal(freshI18n.getLang(), 'zh-CN')
+  assert.equal(freshI18n.applyDefaultLanguage('en'), false)
+  assert.equal(freshI18n.getLang(), 'zh-CN')
+  unsub()
+
+  // Verify app.tsx subscribes to language updates and applies default_language in patchBoot.
+  const appSrc = readFileSync(fileURLToPath(new URL('../src/app.tsx', import.meta.url)), 'utf8')
+  assert.ok(appSrc.includes('subscribeLang'), 'app.tsx subscribes to language changes')
+  assert.ok(appSrc.includes('p.default_language !== undefined') && appSrc.includes('applyDefaultLanguage(p.default_language)'), 'patchBoot applies updated default_language immediately')
 }
 
 console.log('admin system settings: all tests passed')

@@ -6,7 +6,7 @@ import { forgetColours } from './terminal/Code'
 import { forgetCorraldCache } from './corraldApi'
 import { Bot, ChevronLeft, Film, KeyRound, LogOut, ScrollText, Server, Settings, SlidersHorizontal, SquareTerminal, Users } from 'lucide-react'
 import { api, ApiError, bumpAuthGen, setMFARequiredHandler, setUnauthorizedHandler, type Bootstrap, type Me } from './api'
-import { applyDefaultLanguage, t } from './i18n'
+import { applyDefaultLanguage, subscribeLang, t } from './i18n'
 import { installLeaveGuard, reloadPage } from './leaveGuard'
 import { freezePrefs, getPrefs, resetPrefsSession, sendPendingPrefs, syncPrefsFromServer } from './prefs'
 import { match, navigate, usePath } from './router'
@@ -87,7 +87,10 @@ export function App() {
     },
     [setMe],
   )
+  const [, setLangTick] = useState(0)
+  useEffect(() => subscribeLang(() => setLangTick((n) => n + 1)), [])
   const patchBoot = useCallback((p: Partial<Bootstrap>) => {
+    if (p.default_language !== undefined) applyDefaultLanguage(p.default_language)
     setBoot((prev) => (prev ? { ...prev, ...p } : prev))
   }, [])
   useEffect(() => {

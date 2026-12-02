@@ -106,6 +106,14 @@ func (s *Service) Timeouts() (idle, maxAge time.Duration) {
 	return idle, maxAge
 }
 
+// Now returns the current time according to the auth service clock.
+func (s *Service) Now() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
 // SetupNeeded reports whether no account exists yet.
 func (s *Service) SetupNeeded(ctx context.Context) (bool, error) {
 	n, err := s.store.CountUsers(ctx)

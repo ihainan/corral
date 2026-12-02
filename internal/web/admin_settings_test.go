@@ -9,9 +9,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 
 	"github.com/ihainan/corral/internal/config"
 	"github.com/ihainan/corral/internal/notify"
@@ -413,9 +418,21 @@ func TestAdminSettingsStatusPanelData(t *testing.T) {
 	hostID := h.hostFor(admin, srv.Addr.Port)
 	mustStatus(t, admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID}), http.StatusCreated, "open session")
 
-	r := admin.do("GET", "/api/admin/settings", nil)
-	mustStatus(t, r, http.StatusOK, "get status")
-	st := r.json()["status"].(map[string]any)
+	// Wait briefly for the non-blocking background disk usage scan to populate.
+	var st map[string]any
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		r := admin.do("GET", "/api/admin/settings", nil)
+		mustStatus(t, r, http.StatusOK, "get status")
+		st = r.json()["status"].(map[string]any)
+		if ts, ok := st["disk_usage_updated_at"].(float64); ok && ts > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("background disk usage never populated: %+v", st)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 	if st["version"] != "v9.9.9-test" || st["commit"] != "deadbeef1234" {
 		t.Fatalf("unexpected version/commit: %+v", st)
 	}
@@ -431,5 +448,311 @@ func TestAdminSettingsStatusPanelData(t *testing.T) {
 	if st["corrald_enabled"] != true {
 		t.Fatalf("expected corrald_enabled=true, got %v", st["corrald_enabled"])
 	}
-	_ = context.Background()
+}
+
+// Fix 1 regression: concurrent PUTs must never leave DB, cache, and live runtime
+// state out of sync.
+func TestAdminSettingsConcurrentUpdatesStayConsistent(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+
+	for round := 0; round < 30; round++ {
+		v1 := 100 + round*2
+		v2 := 101 + round*2
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			r := admin.do("PUT", "/api/admin/settings", map[string]any{
+				"values": map[string]any{SettingMaxSessionsPerUser: v1},
+			})
+			if r.Status != http.StatusOK {
+				t.Errorf("round %d put %d: status %d %s", round, v1, r.Status, r.Body)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			r := admin.do("PUT", "/api/admin/settings", map[string]any{
+				"values": map[string]any{SettingMaxSessionsPerUser: v2},
+			})
+			if r.Status != http.StatusOK {
+				t.Errorf("round %d put %d: status %d %s", round, v2, r.Status, r.Body)
+			}
+		}()
+		wg.Wait()
+
+		row, err := h.store.GetSystemSetting(t.Context(), SettingMaxSessionsPerUser)
+		if err != nil {
+			t.Fatalf("round %d GetSystemSetting: %v", round, err)
+		}
+		dbVal, err := strconv.Atoi(row.Value)
+		if err != nil {
+			t.Fatalf("round %d atoi %q: %v", round, row.Value, err)
+		}
+		cacheVal := h.srv.sysSettings.MaxSessionsPerUser()
+		liveVal := h.terms.MaxPerUser()
+		if dbVal != cacheVal || dbVal != liveVal {
+			t.Fatalf("round %d mismatch: db=%d cache=%d live=%d", round, dbVal, cacheVal, liveVal)
+		}
+	}
+}
+
+// Fix 2 regression: Reload failure must keep prior cache intact, and cancelling
+// the request right after DB commit must not revert newly saved or other settings
+// back to defaults.
+func TestAdminSettingsCancelledRequestDoesNotRevertCache(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+
+	// Persist an unrelated setting first.
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{SettingRecordingDays: 45},
+	}), http.StatusOK, "seed recording_days=45")
+
+	// 1. Reload with a cancelled context returns an error and preserves cache.
+	cancelledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if err := h.srv.sysSettings.Reload(cancelledCtx); err == nil {
+		t.Fatal("expected Reload with cancelled context to fail")
+	}
+	if got := h.srv.sysSettings.RecordingDays(); got != 45 {
+		t.Fatalf("failed Reload wiped cache: got recording_days=%d, want 45", got)
+	}
+
+	// 2. Request cancelled immediately after DB commit still reloads the new
+	// value and preserves all other overrides.
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
+	h.srv.sysSettings.afterCommit = func() {
+		cancelReq()
+	}
+	defer func() { h.srv.sysSettings.afterCommit = nil }()
+
+	raw := map[string]json.RawMessage{
+		SettingRecordingMaxMB: json.RawMessage(`202`),
+	}
+	_, _, _, err := h.srv.sysSettings.Update(reqCtx, raw, nil)
+	if err != nil {
+		t.Fatalf("Update after post-commit cancel failed: %v", err)
+	}
+	if got := h.srv.sysSettings.RecordingMaxBytes(); got != 202<<20 {
+		t.Fatalf("post-commit cancel reverted recording_max_mb: got %d MB, want 202 MB", got>>20)
+	}
+	if got := h.srv.sysSettings.RecordingDays(); got != 45 {
+		t.Fatalf("post-commit cancel lost other override recording_days: got %d, want 45", got)
+	}
+}
+
+// Fix 3 regression: extending login_max_age refreshes existing session cookies
+// (on the admin's PUT response and on other users' next HTTP request) and
+// dynamically extends open terminal WebSocket connections past their old deadline.
+func TestAdminSettingsLoginMaxAgeExtendsCookieAndTerminalWS(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) {
+		c.LoginIdleTimeout = 5 * time.Minute
+		c.LoginAbsoluteLimit = 2 * time.Second
+	})
+	admin := h.admin()
+	bob := h.member(admin, "bob")
+
+	doRaw := func(c *client, method, path string, body any) *http.Response {
+		t.Helper()
+		var rd io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rd = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, h.ts.URL+path, rd)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("Origin", h.cfg.Origin())
+		req.AddCookie(&http.Cookie{Name: h.srv.cookieName(), Value: c.cookie})
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	findSessionCookie := func(res *http.Response) *http.Cookie {
+		for _, ck := range res.Cookies() {
+			if ck.Name == h.srv.cookieName() {
+				return ck
+			}
+		}
+		return nil
+	}
+
+	// Open a real terminal WebSocket for bob under the initial 2s LoginAbsoluteLimit.
+	srv := h.sshServer(t.TempDir())
+	hostID := h.hostFor(bob, srv.Addr.Port)
+	openResp := bob.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+	mustStatus(t, openResp, http.StatusCreated, "bob open session")
+	sessID := openResp.json()["id"].(string)
+
+	wsURL := strings.Replace(h.ts.URL, "http", "ws", 1) + "/api/sessions/" + sessID + "/ws"
+	hdr := http.Header{
+		"Origin": []string{h.cfg.Origin()},
+		"Cookie": []string{h.srv.cookieName() + "=" + bob.cookie},
+	}
+	wsCtx, wsCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer wsCancel()
+	ws, _, err := websocket.Dial(wsCtx, wsURL, &websocket.DialOptions{HTTPHeader: hdr})
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	defer ws.Close(websocket.StatusNormalClosure, "")
+	// Read initial hello frame.
+	if _, _, err := ws.Read(wsCtx); err != nil {
+		t.Fatalf("ws read hello: %v", err)
+	}
+
+	// Extend login_max_age to 3600s before the original 2s deadline elapses.
+	putRes := doRaw(admin, "PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{SettingLoginMaxAge: 3600},
+	})
+	putBody, _ := io.ReadAll(putRes.Body)
+	putRes.Body.Close()
+	if putRes.StatusCode != http.StatusOK {
+		t.Fatalf("extend login_max_age: %d %s", putRes.StatusCode, putBody)
+	}
+	// Admin's own PUT response immediately refreshes the session cookie.
+	adminCookie := findSessionCookie(putRes)
+	if adminCookie == nil || adminCookie.MaxAge < 3500 {
+		t.Fatalf("expected refreshed admin cookie >= 3500s on PUT response, got %+v", adminCookie)
+	}
+
+	// Bob's next HTTP request refreshes his session cookie once, and not again.
+	me1 := doRaw(bob, "GET", "/api/me", nil)
+	me1.Body.Close()
+	if me1.StatusCode != http.StatusOK {
+		t.Fatalf("bob /api/me 1: %d", me1.StatusCode)
+	}
+	bobCookie := findSessionCookie(me1)
+	if bobCookie == nil || bobCookie.MaxAge < 3500 {
+		t.Fatalf("expected refreshed bob cookie >= 3500s on next request, got %+v", bobCookie)
+	}
+	me2 := doRaw(bob, "GET", "/api/me", nil)
+	me2.Body.Close()
+	if ck := findSessionCookie(me2); ck != nil {
+		t.Fatalf("expected no redundant Set-Cookie on second request, got %+v", ck)
+	}
+
+	// Wait past the original 2s deadline and verify bob's terminal WS is STILL alive.
+	time.Sleep(2400 * time.Millisecond)
+	if err := ws.Write(wsCtx, websocket.MessageText, []byte(`{"t":"ping","ts":12345}`)); err != nil {
+		t.Fatalf("ws closed at old deadline instead of extending: %v", err)
+	}
+	gotPong := false
+	pongCtx, pongCancel := context.WithTimeout(wsCtx, 2*time.Second)
+	defer pongCancel()
+	for !gotPong {
+		_, data, err := ws.Read(pongCtx)
+		if err != nil {
+			t.Fatalf("ws read pong after old deadline: %v", err)
+		}
+		if strings.Contains(string(data), `"pong"`) {
+			gotPong = true
+		}
+	}
+}
+
+// Fix 4 regression: slow directory scans must run asynchronously in the
+// background with single-flight caching; GET never blocks, PUT/DELETE never
+// trigger scans, and Close cancels in-flight scans cleanly.
+func TestAdminSettingsDiskUsageNonBlockingAndCached(t *testing.T) {
+	dataDir := t.TempDir()
+	h := newHarness(t, func(c *config.Config) {
+		c.DataDir = dataDir
+	})
+	admin := h.admin()
+
+	// Replace diskUsage with a controlled slow scanner.
+	h.srv.diskUsage.Close()
+	var walkCalls atomic.Int32
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	slowCache := &diskUsageCache{
+		dataDir: dataDir,
+		recDir:  filepath.Join(dataDir, "recordings"),
+		ttl:     60 * time.Second,
+		ctx:     ctx,
+		cancel:  cancel,
+		walkFn: func(wctx context.Context, _, _ string) (int64, int64, error) {
+			walkCalls.Add(1)
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+				return 98765, 12345, nil
+			case <-wctx.Done():
+				return 0, 0, wctx.Err()
+			}
+		},
+	}
+	h.srv.diskUsage = slowCache
+
+	// PUT and DELETE must NOT trigger any directory scan.
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{SettingRecordingDays: 40},
+	}), http.StatusOK, "put without scan")
+	mustStatus(t, admin.do("DELETE", "/api/admin/settings/"+SettingRecordingDays, nil), http.StatusOK, "delete without scan")
+	if n := walkCalls.Load(); n != 0 {
+		t.Fatalf("PUT/DELETE triggered %d disk scans, want 0", n)
+	}
+
+	// Multiple concurrent GETs must return immediately without blocking on the
+	// slow walk, and only trigger a single background scan.
+	start := time.Now()
+	var wg sync.WaitGroup
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := admin.do("GET", "/api/admin/settings", nil)
+			if r.Status != http.StatusOK {
+				t.Errorf("concurrent GET: status %d", r.Status)
+			}
+		}()
+	}
+	wg.Wait()
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("GET blocked on slow disk scan: took %v", elapsed)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("background disk scan never started")
+	}
+	if n := walkCalls.Load(); n != 1 {
+		t.Fatalf("expected single-flight 1 walk call, got %d", n)
+	}
+
+	// Release slow scan and verify cached values + updated timestamp are returned
+	// without triggering another scan within TTL.
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	var st map[string]any
+	for {
+		r := admin.do("GET", "/api/admin/settings", nil)
+		mustStatus(t, r, http.StatusOK, "get cached")
+		st = r.json()["status"].(map[string]any)
+		if ts, ok := st["disk_usage_updated_at"].(float64); ok && ts > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("cached disk usage never updated: %+v", st)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if st["data_dir_bytes"] != float64(98765) || st["recordings_dir_bytes"] != float64(12345) {
+		t.Fatalf("unexpected cached disk usage: %+v", st)
+	}
+	// Another GET within TTL must reuse cache without scanning again.
+	mustStatus(t, admin.do("GET", "/api/admin/settings", nil), http.StatusOK, "get within ttl")
+	if n := walkCalls.Load(); n != 1 {
+		t.Fatalf("expected cache hit with walkCalls=1, got %d", n)
+	}
 }

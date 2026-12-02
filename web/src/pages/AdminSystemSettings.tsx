@@ -14,6 +14,7 @@ import { LoadError, useToast } from '../components/ui'
 import { useDeskPages } from '../workbench'
 import {
   canResetSetting,
+  clearFieldError,
   collectSettingsChanges,
   draftFromSettings,
   formatBytes,
@@ -22,6 +23,7 @@ import {
   formatUptime,
   groupSettings,
   isSettingControlDisabled,
+  mergeResetIntoDraft,
   settingDesc,
   settingGroupTitle,
   settingLabel,
@@ -32,6 +34,7 @@ import {
   type SettingDraftMap,
   type SettingDraftValue,
 } from './adminSettingsLogic'
+import { whenText } from './pageText'
 
 const DURATION_UNITS: DurationUnit[] = ['m', 'h', 'd']
 
@@ -43,11 +46,16 @@ function SystemStatusPanel({ status, desk }: { status: AdminSystemStatus; desk: 
       ? t('admin.sysSettings.status.corraldEnabled')
       : t('admin.sysSettings.status.corraldUnavailable')
 
+  const diskHint = status.disk_usage_updated_at
+    ? t('admin.sysSettings.status.diskUpdatedAt', { time: whenText(status.disk_usage_updated_at) })
+    : t('admin.sysSettings.status.diskCalculating')
+
   return (
     <section className={desk ? 'admin-desk-section admin-sys-status-section' : 'section admin-section admin-sys-status-section'} aria-labelledby="admin-sys-status-title">
       <div className="admin-section-head">
         <Activity size={16} aria-hidden="true" />
         <h2 id="admin-sys-status-title">{t('admin.sysSettings.status.title')}</h2>
+        <span className="admin-sys-status-updated">{diskHint}</span>
       </div>
       <dl className={desk ? 'admin-sys-status-grid is-desk' : 'admin-sys-status-grid'}>
         <div className="admin-sys-stat">
@@ -363,7 +371,10 @@ export function AdminSystemSettingsPage() {
     setResettingKey(key)
     try {
       const updated = await api<AdminSystemSettingsResponse>('DELETE', '/api/admin/settings/' + encodeURIComponent(key))
-      applyResponse(updated)
+      setData(updated)
+      setDraft((prev) => mergeResetIntoDraft(prev, updated.settings, key))
+      setFieldErrors((prev) => clearFieldError(prev, key))
+      setFailed(false)
       syncBootFromSettings(updated.settings)
       toast(t('admin.sysSettings.resetDone'))
     } catch (err) {

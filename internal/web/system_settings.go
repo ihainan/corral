@@ -142,13 +142,18 @@ type resolvedSettings struct {
 
 // systemSettings caches effective runtime settings with precedence:
 // environment variable > database (system_settings) > default.
+// writeMu serializes DB writes, DB reads, cache publication, and runtime apply
+// so concurrent updates can never leave DB, cache, and live state inconsistent.
 type systemSettings struct {
 	cfg   *config.Config
 	store *store.Store
 
-	mu       sync.RWMutex
-	rows     map[string]*store.SystemSettingRow
-	resolved resolvedSettings
+	writeMu     sync.Mutex
+	mu          sync.RWMutex
+	rows        map[string]*store.SystemSettingRow
+	resolved    resolvedSettings
+	onApply     func(ctx context.Context, prev, next resolvedSettings, syncSSHMax bool)
+	afterCommit func() // optional test hook invoked after DB commit and before cache reload
 }
 
 func newSystemSettings(cfg *config.Config, st *store.Store) *systemSettings {
@@ -157,22 +162,36 @@ func newSystemSettings(cfg *config.Config, st *store.Store) *systemSettings {
 		store: st,
 		rows:  map[string]*store.SystemSettingRow{},
 	}
-	ss.Reload(context.Background())
+	ss.resolved = ss.compute(ss.rows)
+	_ = ss.Reload(context.Background())
 	return ss
 }
 
-// Reload refreshes the in-memory cache from SQLite.
-func (ss *systemSettings) Reload(ctx context.Context) {
+// Reload refreshes the in-memory cache from SQLite. On query error it preserves
+// the previous cache intact and returns the error.
+func (ss *systemSettings) Reload(ctx context.Context) error {
+	ss.writeMu.Lock()
+	defer ss.writeMu.Unlock()
+	return ss.reloadLocked(ctx)
+}
+
+func (ss *systemSettings) reloadLocked(ctx context.Context) error {
 	rows := map[string]*store.SystemSettingRow{}
 	if ss.store != nil {
-		if list, err := ss.store.ListSystemSettings(ctx); err == nil {
-			for _, r := range list {
-				rows[r.Key] = r
-			}
+		list, err := ss.store.ListSystemSettings(ctx)
+		if err != nil {
+			return err
+		}
+		for _, r := range list {
+			rows[r.Key] = r
 		}
 		// Compatibility fallback for tests or upgrades that populated legacy app_settings directly.
 		if _, has := rows[SettingCorraldEnabled]; !has {
-			if v, ok, err := ss.store.AppSetting(ctx, corraldPolicySettingKey); err == nil && ok {
+			v, ok, err := ss.store.AppSetting(ctx, corraldPolicySettingKey)
+			if err != nil {
+				return err
+			}
+			if ok {
 				val := "true"
 				if v == "disabled" {
 					val = "false"
@@ -186,6 +205,7 @@ func (ss *systemSettings) Reload(ctx context.Context) {
 	ss.rows = rows
 	ss.resolved = res
 	ss.mu.Unlock()
+	return nil
 }
 
 func (ss *systemSettings) hasExplicitSSHMaxSessions() bool {
@@ -644,12 +664,17 @@ type settingChange struct {
 	NewVal any
 }
 
-// Update validates and persists a batch of setting values, returning the list
-// of keys whose effective value changed (for audit logging).
-func (ss *systemSettings) Update(ctx context.Context, raw map[string]json.RawMessage, actorID *int64) ([]settingChange, error) {
+// Update validates and persists a batch of setting values, refreshes the cache,
+// and applies the new state to runtime components atomically under writeMu.
+// Returns the list of changed settings (for audit logging) and the before/after
+// resolved snapshots.
+func (ss *systemSettings) Update(ctx context.Context, raw map[string]json.RawMessage, actorID *int64) ([]settingChange, resolvedSettings, resolvedSettings, error) {
 	if len(raw) == 0 {
-		return nil, &settingError{Status: 400, Code: "bad_request", Message: "values must not be empty"}
+		return nil, resolvedSettings{}, resolvedSettings{}, &settingError{Status: 400, Code: "bad_request", Message: "values must not be empty"}
 	}
+	ss.writeMu.Lock()
+	defer ss.writeMu.Unlock()
+
 	ss.mu.RLock()
 	before := ss.resolved
 	existingRows := make(map[string]*store.SystemSettingRow, len(ss.rows))
@@ -669,7 +694,7 @@ func (ss *systemSettings) Update(ctx context.Context, raw map[string]json.RawMes
 		}
 		if reason := ss.lockReason(sp.Key); reason != "" {
 			if reason == SettingLockEnv {
-				return nil, &settingError{
+				return nil, before, before, &settingError{
 					Status:  409,
 					Code:    "env_override",
 					Message: fmt.Sprintf("%s is controlled by deployment configuration (%s)", sp.Key, sp.Env),
@@ -677,7 +702,7 @@ func (ss *systemSettings) Update(ctx context.Context, raw map[string]json.RawMes
 					Env:     sp.Env,
 				}
 			}
-			return nil, &settingError{
+			return nil, before, before, &settingError{
 				Status:  409,
 				Code:    "restart_required",
 				Message: fmt.Sprintf("%s requires deployment configuration and a server restart to enable", sp.Key),
@@ -688,9 +713,9 @@ func (ss *systemSettings) Update(ctx context.Context, raw map[string]json.RawMes
 		if err != nil {
 			var se *settingError
 			if errors.As(err, &se) {
-				return nil, se
+				return nil, before, before, se
 			}
-			return nil, &settingError{Status: 400, Code: "invalid_value", Message: err.Error(), Field: sp.Key}
+			return nil, before, before, &settingError{Status: 400, Code: "invalid_value", Message: err.Error(), Field: sp.Key}
 		}
 		oldAPIVal := resolvedAPIValue(sp.Key, before)
 		if oldAPIVal == parsedAPIVal && existingRows[sp.Key] == nil {
@@ -712,7 +737,7 @@ func (ss *systemSettings) Update(ctx context.Context, raw map[string]json.RawMes
 	// Reject any unknown keys.
 	for k := range raw {
 		if _, ok := systemSettingSpecByKey[k]; !ok {
-			return nil, &settingError{
+			return nil, before, before, &settingError{
 				Status:  400,
 				Code:    "invalid_setting",
 				Message: fmt.Sprintf("unknown setting %q", k),
@@ -722,29 +747,43 @@ func (ss *systemSettings) Update(ctx context.Context, raw map[string]json.RawMes
 	}
 
 	if len(toWrite) == 0 {
-		return nil, nil
+		return nil, before, before, nil
 	}
 	if err := ss.store.SetSystemSettings(ctx, toWrite, actorID); err != nil {
-		return nil, err
+		return nil, before, before, err
 	}
-	// Keep legacy app_settings corrald_policy in sync when corrald_enabled changes.
+	if ss.afterCommit != nil {
+		ss.afterCommit()
+	}
+	// Once committed, sync legacy app_settings, reload cache, and apply to
+	// runtime using a detached bounded context so request cancellation after
+	// commit can never leave cache/runtime stale or reverted to defaults.
+	bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
 	if v, ok := toWrite[SettingCorraldEnabled]; ok {
 		pol := "allowed"
 		if v == "false" {
 			pol = "disabled"
 		}
-		_ = ss.store.SetAppSetting(ctx, corraldPolicySettingKey, pol)
+		_ = ss.store.SetAppSetting(bgCtx, corraldPolicySettingKey, pol)
 	}
-	ss.Reload(ctx)
-	return changes, nil
+	if err := ss.reloadLocked(bgCtx); err != nil {
+		return nil, before, before, err
+	}
+	after := ss.snapshot()
+	_, sshTouched := raw[SettingSSHMaxSessions]
+	if ss.onApply != nil {
+		ss.onApply(bgCtx, before, after, sshTouched)
+	}
+	return changes, before, after, nil
 }
 
-// Reset removes the DB override for key, restoring its default value.
-// Returns (change, existed, err).
-func (ss *systemSettings) Reset(ctx context.Context, key string) (*settingChange, bool, error) {
+// Reset removes the DB override for key, restores its default value, reloads
+// cache, and applies runtime changes atomically under writeMu.
+func (ss *systemSettings) Reset(ctx context.Context, key string) (*settingChange, bool, resolvedSettings, resolvedSettings, error) {
 	sp, ok := systemSettingSpecByKey[key]
 	if !ok {
-		return nil, false, &settingError{
+		return nil, false, resolvedSettings{}, resolvedSettings{}, &settingError{
 			Status:  404,
 			Code:    "not_found",
 			Message: fmt.Sprintf("unknown setting %q", key),
@@ -753,7 +792,7 @@ func (ss *systemSettings) Reset(ctx context.Context, key string) (*settingChange
 	}
 	if reason := ss.lockReason(key); reason != "" {
 		if reason == SettingLockEnv {
-			return nil, false, &settingError{
+			return nil, false, resolvedSettings{}, resolvedSettings{}, &settingError{
 				Status:  409,
 				Code:    "env_override",
 				Message: fmt.Sprintf("%s is controlled by deployment configuration (%s)", sp.Key, sp.Env),
@@ -761,7 +800,7 @@ func (ss *systemSettings) Reset(ctx context.Context, key string) (*settingChange
 				Env:     sp.Env,
 			}
 		}
-		return nil, false, &settingError{
+		return nil, false, resolvedSettings{}, resolvedSettings{}, &settingError{
 			Status:  409,
 			Code:    "restart_required",
 			Message: fmt.Sprintf("%s requires deployment configuration and a server restart to change", sp.Key),
@@ -769,32 +808,72 @@ func (ss *systemSettings) Reset(ctx context.Context, key string) (*settingChange
 		}
 	}
 
-	ss.mu.RLock()
-	before := ss.resolved
-	ss.mu.RUnlock()
+	ss.writeMu.Lock()
+	defer ss.writeMu.Unlock()
 
+	before := ss.snapshot()
 	existed, err := ss.store.DeleteSystemSetting(ctx, key)
 	if err != nil {
-		return nil, false, err
+		return nil, false, before, before, err
 	}
+	if ss.afterCommit != nil {
+		ss.afterCommit()
+	}
+	bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
 	if key == SettingCorraldEnabled {
-		if _, hasLegacy, _ := ss.store.AppSetting(ctx, corraldPolicySettingKey); hasLegacy {
+		if _, hasLegacy, _ := ss.store.AppSetting(bgCtx, corraldPolicySettingKey); hasLegacy {
 			existed = true
 		}
-		_ = ss.store.DeleteAppSetting(ctx, corraldPolicySettingKey)
+		_ = ss.store.DeleteAppSetting(bgCtx, corraldPolicySettingKey)
 	}
-	ss.Reload(ctx)
-	if !existed {
-		return nil, false, nil
+	if err := ss.reloadLocked(bgCtx); err != nil {
+		return nil, false, before, before, err
 	}
 	after := ss.snapshot()
+	if ss.onApply != nil {
+		ss.onApply(bgCtx, before, after, key == SettingSSHMaxSessions)
+	}
+	if !existed {
+		return nil, false, before, after, nil
+	}
 	oldAPIVal := resolvedAPIValue(key, before)
 	newAPIVal := resolvedAPIValue(key, after)
 	return &settingChange{
 		Key:    key,
 		OldVal: auditValueFor(key, oldAPIVal),
 		NewVal: auditValueFor(key, newAPIVal),
-	}, true, nil
+	}, true, before, after, nil
+}
+
+// SetCorraldPolicy persists corrald policy from the legacy /api/admin/corrald
+// endpoint under writeMu so it stays strictly serialized with /api/admin/settings.
+func (ss *systemSettings) SetCorraldPolicy(ctx context.Context, allowed bool, actorID *int64) error {
+	ss.writeMu.Lock()
+	defer ss.writeMu.Unlock()
+	before := ss.snapshot()
+	val := "allowed"
+	boolVal := "true"
+	if !allowed {
+		val = "disabled"
+		boolVal = "false"
+	}
+	if err := ss.store.SetAppSetting(ctx, corraldPolicySettingKey, val); err != nil {
+		return err
+	}
+	bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if err := ss.store.SetSystemSetting(bgCtx, SettingCorraldEnabled, boolVal, actorID); err != nil {
+		return err
+	}
+	if err := ss.reloadLocked(bgCtx); err != nil {
+		return err
+	}
+	after := ss.snapshot()
+	if ss.onApply != nil {
+		ss.onApply(bgCtx, before, after, false)
+	}
+	return nil
 }
 
 func parseAndValidateSetting(sp settingSpec, raw json.RawMessage) (string, any, error) {

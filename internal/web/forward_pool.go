@@ -580,6 +580,9 @@ func (s *Server) Close() {
 	if s.perfDaily != nil {
 		s.perfDaily.Close()
 	}
+	if s.diskUsage != nil {
+		s.diskUsage.Close()
+	}
 	s.stopRecordings()
 	s.files.shutdown()
 	s.code.shutdown()

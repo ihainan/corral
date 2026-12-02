@@ -338,34 +338,16 @@ func (s *Server) apiAdminPutCorrald(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	allowed := *b.Allowed
-	val := "allowed"
-	if !allowed {
-		val = "disabled"
-	}
-	if err := s.store.SetAppSetting(r.Context(), corraldPolicySettingKey, val); err != nil {
-		s.internalError(w, r, err)
-		return
-	}
-	boolVal := "true"
-	if !allowed {
-		boolVal = "false"
-	}
 	var actorID *int64
 	if me := currentUser(r); me != nil {
 		id := me.ID
 		actorID = &id
 	}
-	if err := s.store.SetSystemSetting(r.Context(), SettingCorraldEnabled, boolVal, actorID); err != nil {
+	if err := s.sysSettings.SetCorraldPolicy(r.Context(), allowed, actorID); err != nil {
 		s.internalError(w, r, err)
 		return
 	}
-	if s.sysSettings != nil {
-		s.sysSettings.Reload(r.Context())
-	}
 	s.audit(r, "corrald.policy", "corrald", map[string]any{"allowed": allowed})
-	if s.corrald != nil {
-		s.corrald.SetAdminDisabled(r.Context(), !allowed)
-	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"allowed":       allowed,
 		"locked_by_env": false,

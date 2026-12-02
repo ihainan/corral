@@ -3096,6 +3096,9 @@ details.adv > .form { margin-top: 16px; }
   margin: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px;
   min-width: 0;
 }
+.admin-sys-status-updated {
+  margin-left: auto; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3);
+}
 .admin-sys-status-grid.is-desk { padding: 0 16px 16px; }
 .admin-sys-stat {
   display: flex; flex-direction: column; gap: 4px; padding: 12px 14px;

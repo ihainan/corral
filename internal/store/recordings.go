@@ -166,9 +166,10 @@ func (s *Store) FinishStaleRecording(ctx context.Context, id string) error {
 	return err
 }
 
-// RecordingsBefore lists finished recordings started before t, for pruning.
+// RecordingsBefore lists finished recordings ended before t, for pruning.
+// Unfinished recordings (ended_at = 0) are never returned.
 func (s *Store) RecordingsBefore(ctx context.Context, t int64) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM recordings WHERE started_at < ? AND ended_at != 0`, t)
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM recordings WHERE ended_at > 0 AND ended_at < ?`, t)
 	if err != nil {
 		return nil, err
 	}
@@ -207,4 +208,10 @@ func (s *Store) UnfinishedRecordings(ctx context.Context) ([]string, error) {
 // the retention period).
 func (s *Store) SetRecordingStart(ctx context.Context, id string, at int64) error {
 	return affectedOrNotFound(s.db.ExecContext(ctx, `UPDATE recordings SET started_at = ? WHERE id = ?`, at, id))
+}
+
+// SetRecordingEnd changes when a recording counts as ended (tests of
+// the retention period).
+func (s *Store) SetRecordingEnd(ctx context.Context, id string, at int64) error {
+	return affectedOrNotFound(s.db.ExecContext(ctx, `UPDATE recordings SET ended_at = ? WHERE id = ?`, at, id))
 }

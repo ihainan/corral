@@ -3182,6 +3182,8 @@ const zh = {
   'admin.sysSettings.status.uptime': '运行时长',
   'admin.sysSettings.status.dataDir': '数据目录占用',
   'admin.sysSettings.status.recordingsDir': '录像目录占用',
+  'admin.sysSettings.status.diskUpdatedAt': '统计于 {time}',
+  'admin.sysSettings.status.diskCalculating': '正在统计…',
   'admin.sysSettings.status.onlineSessions': '当前在线会话',
   'admin.sysSettings.status.corrald': '主机组件（corrald）',
   'admin.sysSettings.status.corraldEnabled': '已启用',
@@ -6724,6 +6726,8 @@ const en: Record<Key, string> = {
   'admin.sysSettings.status.uptime': 'Uptime',
   'admin.sysSettings.status.dataDir': 'Data directory size',
   'admin.sysSettings.status.recordingsDir': 'Recordings directory size',
+  'admin.sysSettings.status.diskUpdatedAt': 'Updated {time}',
+  'admin.sysSettings.status.diskCalculating': 'Calculating…',
   'admin.sysSettings.status.onlineSessions': 'Online sessions',
   'admin.sysSettings.status.corrald': 'Helper daemon (corrald)',
   'admin.sysSettings.status.corraldEnabled': 'Enabled',
@@ -7089,6 +7093,18 @@ export type Lang = 'zh-CN' | 'en'
 
 let current: Lang = pickLanguage()
 let chosen = savedLanguage() !== null
+const langListeners = new Set<() => void>()
+
+function notifyLangListeners() {
+  for (const fn of langListeners) fn()
+}
+
+export function subscribeLang(fn: () => void): () => void {
+  langListeners.add(fn)
+  return () => {
+    langListeners.delete(fn)
+  }
+}
 
 function savedLanguage(): Lang | null {
   try {
@@ -7105,14 +7121,16 @@ function pickLanguage(): Lang {
 }
 
 // applyDefaultLanguage uses the deployment's default unless the user picked a
-// language themselves. Returns true when the language changed.
+// language themselves. Passing an empty string reverts to the browser language.
+// Returns true when the active language changed.
 export function applyDefaultLanguage(def: string): boolean {
-  if (chosen || !def) return false // no default set: the browser's language stays
-  const l: Lang = def.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en'
+  if (chosen) return false
+  const l: Lang = def ? (def.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en') : pickLanguage()
   if (l === current) return false
   current = l
   document.documentElement.lang = l
   tellServiceWorker(l)
+  notifyLangListeners()
   return true
 }
 
@@ -7121,6 +7139,7 @@ export function getLang(): Lang {
 }
 
 export function setLang(l: Lang) {
+  const changed = current !== l
   current = l
   chosen = true
   try {
@@ -7130,6 +7149,7 @@ export function setLang(l: Lang) {
   }
   document.documentElement.lang = l
   tellServiceWorker(l)
+  if (changed) notifyLangListeners()
 }
 
 // The service worker shows notifications in the language picked here; it

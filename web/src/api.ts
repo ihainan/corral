@@ -307,6 +307,7 @@ export interface AdminSystemStatus {
   uptime_seconds: number
   data_dir_bytes: number
   recordings_dir_bytes: number
+  disk_usage_updated_at?: number
   online_sessions: number
   corrald_enabled: boolean
   corrald_available: boolean

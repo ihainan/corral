@@ -1498,13 +1498,13 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 			offset, have = n, true
 		}
 	}
-	expiry, err := s.auth.LoginExpiry(r.Context(), hash)
-	if err != nil {
+	if _, err := s.auth.LoginExpiry(r.Context(), hash); err != nil {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
 		return
 	}
-	// Everything on this socket, including the backlog, ends when the login does.
-	ctx, cancel := context.WithDeadline(context.WithoutCancel(r.Context()), expiry)
+	// Everything on this socket, including the backlog, ends when the login does
+	// (recalculated dynamically if login_max_age is changed at runtime).
+	ctx, cancel, loginExpired := s.withDynamicLoginExpiry(context.WithoutCancel(r.Context()), hash)
 	defer cancel()
 	me := &liveSocket{loginHash: hash, cancel: cancel}
 	untrack, ok := s.trackSocket(u.ID, me)
@@ -1715,7 +1715,7 @@ func (s *Server) serveTerminal(w http.ResponseWriter, r *http.Request, sess *ter
 				c.Close(statusRevoked, "revoked")
 				return
 			}
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			if loginExpired() || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				c.Close(websocket.StatusPolicyViolation, "sign-in expired")
 			} else {
 				c.Close(websocket.StatusGoingAway, "closing")

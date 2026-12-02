@@ -264,12 +264,11 @@ func (s *Server) serveForward(w http.ResponseWriter, r *http.Request, port int, 
 	// A WebSocket or a long response lives no longer than the login, and
 	// re-checks access as often as a terminal socket does: logins also end
 	// by expiring, which nothing announces.
-	expiry, err := s.auth.LoginExpiry(ctx, g.loginHash)
-	if err != nil {
+	if _, err := s.auth.LoginExpiry(ctx, g.loginHash); err != nil {
 		s.forwardLoginRedirect(w, r, mainLogin)
 		return
 	}
-	ctx, cancelAtExpiry := context.WithDeadline(ctx, expiry)
+	ctx, cancelAtExpiry, _ := s.withDynamicLoginExpiry(ctx, g.loginHash)
 	defer cancelAtExpiry()
 	defer recheckEvery(ctx, loginRecheck, func() bool { return s.forwardAllowed(ctx, g, f) }, cancel)()
 	var sock string

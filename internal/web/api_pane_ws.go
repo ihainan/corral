@@ -253,12 +253,11 @@ func (s *Server) apiPaneSocket(w http.ResponseWriter, r *http.Request) {
 	rows := clampPaneDim(r.URL.Query().Get("rows"), 24, 6, 200)
 
 	hash := loginHash(r)
-	expiry, err := s.auth.LoginExpiry(r.Context(), hash)
-	if err != nil {
+	if _, err := s.auth.LoginExpiry(r.Context(), hash); err != nil {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
 		return
 	}
-	ctx, cancel := context.WithDeadline(context.WithoutCancel(r.Context()), expiry)
+	ctx, cancel, _ := s.withDynamicLoginExpiry(context.WithoutCancel(r.Context()), hash)
 	defer cancel()
 	me := &liveSocket{loginHash: hash, cancel: cancel}
 	untrack, ok := s.trackSocket(u.ID, me)

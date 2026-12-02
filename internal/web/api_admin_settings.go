@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ihainan/corral/internal/sshx"
@@ -17,6 +18,8 @@ import (
 
 // Commit is the git commit hash built into the gateway binary (set by cmd/corral).
 var Commit = ""
+
+const diskUsageDefaultTTL = 60 * time.Second
 
 func buildCommit() string {
 	if c := strings.TrimSpace(Commit); c != "" && c != "unknown" {
@@ -43,6 +46,7 @@ type adminSystemStatusView struct {
 	UptimeSeconds      int64  `json:"uptime_seconds"`
 	DataDirBytes       int64  `json:"data_dir_bytes"`
 	RecordingsDirBytes int64  `json:"recordings_dir_bytes"`
+	DiskUsageUpdatedAt int64  `json:"disk_usage_updated_at,omitempty"`
 	OnlineSessions     int    `json:"online_sessions"`
 	CorraldEnabled     bool   `json:"corrald_enabled"`
 	CorraldAvailable   bool   `json:"corrald_available"`
@@ -53,35 +57,171 @@ type adminSystemSettingsResponse struct {
 	Settings []adminSettingView    `json:"settings"`
 }
 
-func dirSizeBytes(root string) int64 {
-	if root == "" {
-		return 0
+// diskUsageCache computes DataDir and RecordingsDir sizes asynchronously in a
+// single cancellable directory walk, caching results for ttl with single-flight
+// refresh so GET/PUT/DELETE endpoints never block on large directories.
+type diskUsageCache struct {
+	dataDir string
+	recDir  string
+	ttl     time.Duration
+
+	mu              sync.Mutex
+	dataBytes       int64
+	recordingsBytes int64
+	updatedAt       time.Time
+	computing       bool
+	closed          bool
+	walkFn          func(ctx context.Context, dataDir, recDir string) (int64, int64, error)
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+func newDiskUsageCache(dataDir, recDir string, ttl time.Duration) *diskUsageCache {
+	if ttl <= 0 {
+		ttl = diskUsageDefaultTTL
 	}
-	if _, err := os.Lstat(root); err != nil {
-		return 0
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &diskUsageCache{
+		dataDir: dataDir,
+		recDir:  recDir,
+		ttl:     ttl,
+		ctx:     ctx,
+		cancel:  cancel,
+		walkFn:  walkDiskUsage,
 	}
-	var total int64
-	_ = filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+	c.triggerRefreshIfStale()
+	return c
+}
+
+func (c *diskUsageCache) Close() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	c.cancel()
+	c.wg.Wait()
+}
+
+func (c *diskUsageCache) Snapshot(triggerRefresh bool) (dataBytes, recBytes int64, updatedAt int64) {
+	if c == nil {
+		return 0, 0, 0
+	}
+	if triggerRefresh {
+		c.triggerRefreshIfStale()
+	}
+	c.mu.Lock()
+	dataBytes = c.dataBytes
+	recBytes = c.recordingsBytes
+	if !c.updatedAt.IsZero() {
+		updatedAt = c.updatedAt.Unix()
+	}
+	c.mu.Unlock()
+	return dataBytes, recBytes, updatedAt
+}
+
+func (c *diskUsageCache) triggerRefreshIfStale() {
+	if c == nil || c.dataDir == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.closed || c.computing || (!c.updatedAt.IsZero() && time.Since(c.updatedAt) < c.ttl) {
+		c.mu.Unlock()
+		return
+	}
+	c.computing = true
+	walk := c.walkFn
+	c.wg.Add(1)
+	c.mu.Unlock()
+
+	go func() {
+		defer c.wg.Done()
+		dataBytes, recBytes, err := walk(c.ctx, c.dataDir, c.recDir)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.computing = false
+		if err == nil && c.ctx.Err() == nil {
+			c.dataBytes = dataBytes
+			c.recordingsBytes = recBytes
+			c.updatedAt = time.Now()
+		}
+	}()
+}
+
+// walkDiskUsage walks dataDir once, summing regular non-symlink files for both
+// dataDir and recDir (when recDir is inside dataDir) and respecting ctx cancel.
+func walkDiskUsage(ctx context.Context, dataDir, recDir string) (int64, int64, error) {
+	if dataDir == "" {
+		return 0, 0, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
+	if _, err := os.Lstat(dataDir); err != nil {
+		return 0, 0, nil
+	}
+	cleanData := filepath.Clean(dataDir)
+	cleanRec := ""
+	recPrefix := ""
+	recInsideData := false
+	if recDir != "" {
+		cleanRec = filepath.Clean(recDir)
+		recPrefix = cleanRec + string(filepath.Separator)
+		recInsideData = cleanRec == cleanData || strings.HasPrefix(cleanRec, cleanData+string(filepath.Separator))
+	}
+	var dataTotal, recTotal int64
+	err := filepath.WalkDir(cleanData, func(path string, d fs.DirEntry, werr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if werr != nil || d.IsDir() || d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
-		if info, err := d.Info(); err == nil && info.Mode().IsRegular() {
-			total += info.Size()
+		if info, ierr := d.Info(); ierr == nil && info.Mode().IsRegular() {
+			sz := info.Size()
+			dataTotal += sz
+			if recInsideData && (path == cleanRec || strings.HasPrefix(path, recPrefix)) {
+				recTotal += sz
+			}
 		}
 		return nil
 	})
-	return total
+	if err != nil {
+		return 0, 0, err
+	}
+	if cleanRec != "" && !recInsideData {
+		if _, serr := os.Lstat(cleanRec); serr == nil {
+			err = filepath.WalkDir(cleanRec, func(_ string, d fs.DirEntry, werr error) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if werr != nil || d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+					return nil
+				}
+				if info, ierr := d.Info(); ierr == nil && info.Mode().IsRegular() {
+					recTotal += info.Size()
+				}
+				return nil
+			})
+			if err != nil {
+				return 0, 0, err
+			}
+		}
+	}
+	return dataTotal, recTotal, nil
 }
 
-func (s *Server) buildSystemStatus() adminSystemStatusView {
+func (s *Server) buildSystemStatus(refreshDisk bool) adminSystemStatusView {
 	uptime := int64(time.Since(s.startedAt).Seconds())
 	if uptime < 0 {
 		uptime = 0
 	}
-	var dataBytes, recBytes int64
-	if s.cfg != nil && s.cfg.DataDir != "" {
-		dataBytes = dirSizeBytes(s.cfg.DataDir)
-		recBytes = dirSizeBytes(s.recordingsDir())
+	var dataBytes, recBytes, diskUpdatedAt int64
+	if s.diskUsage != nil {
+		dataBytes, recBytes, diskUpdatedAt = s.diskUsage.Snapshot(refreshDisk)
 	}
 	online := 0
 	if s.terms != nil {
@@ -94,32 +234,35 @@ func (s *Server) buildSystemStatus() adminSystemStatusView {
 		UptimeSeconds:      uptime,
 		DataDirBytes:       dataBytes,
 		RecordingsDirBytes: recBytes,
+		DiskUsageUpdatedAt: diskUpdatedAt,
 		OnlineSessions:     online,
 		CorraldEnabled:     !s.corraldAdminDisabled(),
 		CorraldAvailable:   s.corrald != nil && s.corrald.Available(),
 	}
 }
 
-func (s *Server) applySystemSettingsToRuntime(ctx context.Context, syncSSHMax bool) {
-	if s.sysSettings == nil {
-		return
-	}
-	snap := s.sysSettings.snapshot()
+func (s *Server) applySystemSettingsSnapshot(ctx context.Context, prev, next resolvedSettings, syncSSHMax bool) {
 	if s.auth != nil {
-		s.auth.SetTimeouts(snap.loginIdleTimeout, snap.loginMaxAge)
+		s.auth.SetTimeouts(next.loginIdleTimeout, next.loginMaxAge)
+	}
+	if next.loginMaxAge > prev.loginMaxAge {
+		s.loginMaxAgeGen.Add(1)
+	}
+	if next.loginMaxAge != prev.loginMaxAge || next.loginIdleTimeout != prev.loginIdleTimeout {
+		s.notifyLoginTimeoutsChanged()
 	}
 	if s.terms != nil {
-		s.terms.SetDetachTimeout(snap.detachTimeout)
-		s.terms.SetMaxPerUser(snap.maxSessionsPerUser)
+		s.terms.SetDetachTimeout(next.detachTimeout)
+		s.terms.SetMaxPerUser(next.maxSessionsPerUser)
 	}
 	if syncSSHMax {
-		sshx.SetMaxSessionChannels(snap.sshMaxSessions)
+		sshx.SetMaxSessionChannels(next.sshMaxSessions)
 	}
 	if s.notifier != nil {
-		s.notifier.SetWebhookChinese(strings.HasPrefix(strings.ToLower(snap.defaultLanguage), "zh"))
+		s.notifier.SetWebhookChinese(strings.HasPrefix(strings.ToLower(next.defaultLanguage), "zh"))
 	}
 	if s.corrald != nil {
-		s.corrald.SetAdminDisabled(ctx, !snap.corraldEnabled)
+		s.corrald.SetAdminDisabled(ctx, !next.corraldEnabled)
 	}
 }
 
@@ -146,7 +289,7 @@ func (s *Server) writeSettingError(w http.ResponseWriter, r *http.Request, err e
 // GET /api/admin/settings
 func (s *Server) apiAdminGetSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, adminSystemSettingsResponse{
-		Status:   s.buildSystemStatus(),
+		Status:   s.buildSystemStatus(true),
 		Settings: s.sysSettings.Views(),
 	})
 }
@@ -170,15 +313,13 @@ func (s *Server) apiAdminPutSettings(w http.ResponseWriter, r *http.Request) {
 		id := me.ID
 		actorID = &id
 	}
-	changes, err := s.sysSettings.Update(r.Context(), b.Values, actorID)
+	changes, before, after, err := s.sysSettings.Update(r.Context(), b.Values, actorID)
 	if err != nil {
 		s.writeSettingError(w, r, err)
 		return
 	}
-	_, sshTouched := b.Values[SettingSSHMaxSessions]
 	bg, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
 	defer cancel()
-	s.applySystemSettingsToRuntime(bg, sshTouched)
 	for _, ch := range changes {
 		s.audit(r.WithContext(bg), "settings.update", ch.Key, map[string]any{
 			"key": ch.Key,
@@ -186,8 +327,11 @@ func (s *Server) apiAdminPutSettings(w http.ResponseWriter, r *http.Request) {
 			"new": ch.NewVal,
 		})
 	}
+	if after.loginMaxAge > before.loginMaxAge {
+		s.maybeRefreshSessionCookie(w, r.WithContext(bg), s.sessionCookie(r), loginHash(r))
+	}
 	writeJSON(w, http.StatusOK, adminSystemSettingsResponse{
-		Status:   s.buildSystemStatus(),
+		Status:   s.buildSystemStatus(false),
 		Settings: s.sysSettings.Views(),
 	})
 }
@@ -199,14 +343,13 @@ func (s *Server) apiAdminResetSetting(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "unknown setting")
 		return
 	}
-	change, existed, err := s.sysSettings.Reset(r.Context(), key)
+	change, existed, before, after, err := s.sysSettings.Reset(r.Context(), key)
 	if err != nil {
 		s.writeSettingError(w, r, err)
 		return
 	}
 	bg, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
 	defer cancel()
-	s.applySystemSettingsToRuntime(bg, key == SettingSSHMaxSessions)
 	if existed && change != nil {
 		s.audit(r.WithContext(bg), "settings.reset", change.Key, map[string]any{
 			"key": change.Key,
@@ -214,8 +357,11 @@ func (s *Server) apiAdminResetSetting(w http.ResponseWriter, r *http.Request) {
 			"new": change.NewVal,
 		})
 	}
+	if after.loginMaxAge > before.loginMaxAge {
+		s.maybeRefreshSessionCookie(w, r.WithContext(bg), s.sessionCookie(r), loginHash(r))
+	}
 	writeJSON(w, http.StatusOK, adminSystemSettingsResponse{
-		Status:   s.buildSystemStatus(),
+		Status:   s.buildSystemStatus(false),
 		Settings: s.sysSettings.Views(),
 	})
 }
