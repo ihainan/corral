@@ -4,6 +4,7 @@ type Screen = { text: string; digest: string; cut?: boolean }
 import { codexCursor, codexQuestionKey } from './menu'
 import { ApiError } from '../api'
 import { isCorraldUnknownResult } from '../corraldLogic'
+import { normalizeInlineText } from './sendText'
 
 // A Codex question (request_user_input) answered with the person's own
 // words: its cursor taken to a choice by the arrows (each step read back
@@ -31,6 +32,8 @@ const qOf = codexQuestionKey
 const refused = (e: unknown) => e instanceof ApiError && !isCorraldUnknownResult(e) && [400, 403, 404, 409, 429].includes(e.status)
 
 export async function codexAnswerWith(target: ReplyTarget, from: Screen, n: number, words: string, alive: () => boolean): Promise<void> {
+  const clean = normalizeInlineText(words).trim()
+  if (!clean) throw new ApiError(400, 'text_invalid', 'the reply text is empty or cannot be sent')
   const q0 = qOf(from.text)
   if (!q0) throw new NotAsShown()
   let s = from
@@ -74,9 +77,10 @@ export async function codexAnswerWith(target: ReplyTarget, from: Screen, n: numb
   if (codexCursor(s.text) !== n || qOf(s.text) !== q0) throw pressed ? new Unsure() : new NotAsShown()
   if (!alive()) throw pressed ? new Unsure() : new NotAsShown()
   try {
-    await target.reply({ digest: s.digest, text: words, once: true })
+    await target.reply({ digest: s.digest, text: clean, once: true })
   } catch (e) {
     if (isCorraldUnknownResult(e)) throw e
+    if (e instanceof ApiError && (e.code === 'text_invalid' || e.code === 'text_too_long')) throw e
     if (refused(e)) throw pressed ? new Unsure() : new NotAsShown()
     throw new MaybeAnswered()
   }

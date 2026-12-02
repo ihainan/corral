@@ -309,6 +309,27 @@ await run('fakeTabLineInQuestionBodyStillDetectsQuestionChange', async () => {
   assert.equal(called, false, 'must not send any keys when question above fake tab line changed')
 })
 
+await run('ownWordsPropagatesTextInvalidAndTextTooLong', async () => {
+  const { ApiError } = await import(apiURL)
+  for (const code of ['text_invalid', 'text_too_long']) {
+    const sAt4 = makeAsk({ cursor: 4 })
+    const target = {
+      key: 'k',
+      agent: 'claude',
+      screen: async () => ({ text: sAt4, digest: 'd4' }),
+      reply: async () => {},
+      fill: async () => {
+        throw new ApiError(400, code, code)
+      },
+    }
+    await assert.rejects(
+      () => ownWords(target, { text: sAt4, digest: 'd4' }, questionOwn(4), 'bad', () => true),
+      (err) => err instanceof ApiError && err.code === code,
+      `ownWords must propagate ${code} instead of turning it into NotAsShown`,
+    )
+  }
+})
+
 if (failures.length) {
   console.error('FAIL:\n' + failures.join('\n\n'))
   process.exit(1)

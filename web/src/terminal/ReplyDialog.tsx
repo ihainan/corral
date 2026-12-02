@@ -133,8 +133,8 @@ export function useReply(target: ReplyTarget, { onLoaded, resizedAt, onSent, onS
   }
   // (Words answered: let go of where still as they were sent — not those written meanwhile.)
   const clearIf = (words: string) => {
-    if (getReplyDraft(draftKey).trim() === words) keepReplyDraft(draftKey, '')
-    setTextState((v) => (v.trim() === words ? '' : v))
+    if (normalizeInlineText(getReplyDraft(draftKey)).trim() === words) keepReplyDraft(draftKey, '')
+    setTextState((v) => (normalizeInlineText(v).trim() === words ? '' : v))
   }
   const seq = useRef(0)
   const live = useRef(true) // an answer that comes back after closing is not shown
@@ -278,7 +278,8 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
   const cxStuck = !!own.stuck && (askedKey === null || askedKey === own.stuck)
   const cxq = asked?.kind === 'question' || cxStuck
   const cxOther = cxq ? opts.find((o) => /^None of the above\b/i.test(o.label)) : undefined
-  const cxWords = cxq && !cxStuck ? text.trim() : ''
+  const cleanText = normalizeInlineText(text).trim()
+  const cxWords = cxq && !cxStuck ? cleanText : ''
   const codexOwn = (n: number, words: string) => {
     if (!screen || busy || !askedKey) return
     const q = askedKey
@@ -292,6 +293,8 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
       .catch((e) => {
         if (isCorraldUnknownResult(e)) {
           setOwn({ busy: false, error: t('corrald.unknownResult'), stuck: q })
+        } else if (e instanceof ApiError && (e.code === 'text_invalid' || e.code === 'text_too_long')) {
+          setOwn({ busy: false, error: errorText(e), stuck: '' })
         } else {
           setOwn({ busy: false, error: t(e instanceof CodexNotAsShown ? 'reply.changed' : e instanceof MaybeAnswered ? 'own.maybeSent' : 'own.codexMoved'), stuck: e instanceof CodexNotAsShown ? '' : q })
         }
@@ -378,11 +381,11 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, resizedAt }: 
               aria-label={t(cxq && !cxOther ? 'convo.askCodexNote' : opts.length > 0 ? 'reply.other' : 'reply.placeholder')}
               autoCapitalize="none"
               autoCorrect="off"
-              onChange={(e) => setText(e.target.value)}
+              onChange={(e) => setText(normalizeInlineText(e.target.value))}
               data-touch-nofocus
             />
             {!(cxq && !cxOther) && (
-              <button className="btn btn-primary" disabled={!screen || busy || cxStuck || !text.trim()}>
+              <button className="btn btn-primary" disabled={!screen || busy || cxStuck || !cleanText}>
                 {t('reply.send')}
               </button>
             )}
@@ -681,6 +684,8 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
         if (isCorraldUnknownResult(e)) {
           setAmendStuck(on)
           setAmendError(t('corrald.unknownResult'))
+        } else if (e instanceof ApiError && (e.code === 'text_invalid' || e.code === 'text_too_long')) {
+          setAmendError(errorText(e))
         } else if (e instanceof NotAsShown) setAmendError(t('reply.changed'))
         else {
           setAmendStuck(on)
@@ -712,6 +717,8 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
         if (isCorraldUnknownResult(e)) {
           setCodexStuck(asked)
           setAmendError(t('corrald.unknownResult'))
+        } else if (e instanceof ApiError && (e.code === 'text_invalid' || e.code === 'text_too_long')) {
+          setAmendError(errorText(e))
         } else if (e instanceof CodexNotAsShown) setAmendError(t('reply.changed'))
         else {
           setCodexStuck(asked)
@@ -990,7 +997,8 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
   const cxStuck = !!codexStuck && (cxKey === null || cxKey === codexStuck)
   const cxq = cx?.kind === 'question' || cxStuck
   const cxOther = cxq ? opts.find((o) => /^None of the above\b/i.test(o.label)) : undefined
-  const cxWords = cxq && !cxStuck ? text.trim() : ''
+  const cleanText = normalizeInlineText(text).trim()
+  const cxWords = cxq && !cxStuck ? cleanText : ''
   const shownOpts =
     cx?.kind === 'question'
       ? codexOptions(opts.map((o) => o.label)).map((c, i) => ({ ...opts[i], ...c, ...(/^None of the above$/i.test(c.label) ? { desc: t('convo.askNotes') } : {}) }))
@@ -1089,13 +1097,14 @@ export function InlineReply({ target, onLoaded, resizedAt, active = true, held, 
               autoCapitalize="none"
               autoCorrect="off"
               onChange={(e) => {
-                setText(e.target.value)
+                const v = normalizeInlineText(e.target.value)
+                setText(v)
                 // (Typing an answer is using the conversation: a preview tab is kept open, as the box's.)
-                if (e.target.value.trim()) onTyped?.()
+                if (v.trim()) onTyped?.()
               }}
             />
             {!(cxq && !cxOther) && (
-              <button className="btn" disabled={!screen || busy || cxStuck || !text.trim()}>
+              <button className="btn" disabled={!screen || busy || cxStuck || !cleanText}>
                 {t('reply.send')}
               </button>
             )}

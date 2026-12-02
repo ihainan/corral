@@ -1,6 +1,6 @@
 import { useContext, useEffect, useRef, useState } from 'react'
 import { ShowTerminal } from './showTerminal'
-import { ApiError } from '../api'
+import { ApiError, errorText } from '../api'
 import { isCorraldUnknownResult } from '../corraldLogic'
 import { t } from '../i18n'
 import { registerDraftCheck } from '../leaveGuard'
@@ -213,6 +213,11 @@ export function useDrive(screen: Screen | null, set: (s: Screen) => void, reload
         if (isCorraldUnknownResult(e)) {
           setUnsureOn(callId || '?')
           setError(t('corrald.unknownResult'))
+          void reload()
+          return
+        }
+        if (e instanceof ApiError && (e.code === 'text_invalid' || e.code === 'text_too_long')) {
+          setError(errorText(e))
           void reload()
           return
         }

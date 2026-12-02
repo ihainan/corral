@@ -1,5 +1,6 @@
 import { registerDraftCheck } from '../leaveGuard'
 import { session as tabStore } from '../storage'
+import { expandLabelsNormalized } from './sendText'
 
 // The composer's memory: drafts by session, so one survives leaving the
 // terminal page and coming back, and what was sent, to bring back; and the
@@ -112,8 +113,8 @@ export function attachedIn(s: string): Attached[] {
 // said; null where all is well — or where the text is too long to send at
 // all (max, as expandPastes is given it: that says so). A long paste's text
 // is looked at as it will be sent.
-export function unsendable(s: string, host: number, label: RegExp, max: number): { other?: Attached; lost?: string } | null {
-  const text = pastesExpanded(s, max)
+export function unsendable(s: string, host: number, label: RegExp, max: number, normalized = false): { other?: Attached; lost?: string } | null {
+  const text = normalized ? expandLabelsNormalized(s, pastes, 2 * max + (64 << 10)) : pastesExpanded(s, max)
   if (text === null) return null
   const other = attachedIn(text).find((a) => a.host !== host)
   if (other) return { other }
@@ -148,20 +149,35 @@ export function expandPastes(s: string, max: number): string | null {
   const t = pastesExpanded(s, max)
   return t === null ? null : expandLabels(t, new Map([...attached].map(([l, a]) => [l, a.send])), max)
 }
-// As expandPastes, for Claude Code: it takes a path for a picture only alone on
-// its line (among words it stays words, and no picture goes: 2.1.318), so each
-// picture's label is given a line of its own first.
-export function expandForClaude(s: string, max: number): string | null {
+// Normalized UTF-8 byte-capped variant for the chat page: normalizes chunks
+// with normalizeSendText before checking maxBytes, so inputs that shrink into
+// the 100 KiB limit after normalization (e.g. CRLF, U+2028, or stripped
+// control chars in raw drafts or previously saved pastes) are never rejected.
+export function expandPastesNormalized(s: string, maxBytes: number): string | null {
+  const t = expandLabelsNormalized(s, pastes, 2 * maxBytes + (64 << 10))
+  return t === null ? null : expandLabelsNormalized(t, new Map([...attached].map(([l, a]) => [l, a.send])), maxBytes)
+}
+const LINE_BREAK_CHAR = /[\n\r\v\f\u0085\u2028\u2029]/
+function isolateClaudePictures(s: string): string {
   let t = s
   for (const a of attached.values()) {
     if (!a.image || !t.includes(a.label)) continue
     const label = new RegExp('[ \\t]*' + a.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '[ \\t]*', 'g')
     t = t.replace(label, (m, at: number, all: string) => {
       const end = at + m.length
-      return (at === 0 || all[at - 1] === '\n' ? '' : '\n') + a.label + (end === all.length || all[end] === '\n' || all[end] === '\r' ? '' : '\n')
+      return (at === 0 || LINE_BREAK_CHAR.test(all[at - 1]) ? '' : '\n') + a.label + (end === all.length || LINE_BREAK_CHAR.test(all[end]) ? '' : '\n')
     })
   }
-  return expandPastes(t, max)
+  return t
+}
+// As expandPastes, for Claude Code: it takes a path for a picture only alone on
+// its line (among words it stays words, and no picture goes: 2.1.318), so each
+// picture's label is given a line of its own first.
+export function expandForClaude(s: string, max: number): string | null {
+  return expandPastes(isolateClaudePictures(s), max)
+}
+export function expandForClaudeNormalized(s: string, maxBytes: number): string | null {
+  return expandPastesNormalized(isolateClaudePictures(s), maxBytes)
 }
 // (Before the files are, a label may be longer than its path: the text in between bounded apart.)
 const pastesExpanded = (s: string, max: number) => expandLabels(s, pastes, 2 * max + (64 << 10))

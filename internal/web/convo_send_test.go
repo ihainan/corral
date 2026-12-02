@@ -39,6 +39,8 @@ func TestSendText(t *testing.T) {
 		"nul\x00":                                  "nul",
 		"非常抱歉。\u2028目前我把我知道的":                       "非常抱歉。\n目前我把我知道的",
 		strings.Repeat("a", maxSendText-1) + "\r\n": strings.Repeat("a", maxSendText-1) + "\n",
+		strings.Repeat("x", maxSendText) + "\x1b":   strings.Repeat("x", maxSendText),
+		strings.Repeat("a\u2028", maxSendText/2):    strings.Repeat("a\n", maxSendText/2),
 	}
 	for in, want := range ok {
 		if got, code := sendTextCheck(in); code != "" || got != want {

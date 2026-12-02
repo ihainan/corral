@@ -118,6 +118,7 @@ function loadAskCardFns(hooks) {
     withAlive: (t) => t,
     Unsure: class Unsure extends Error {},
     ApiError: class ApiError extends Error {},
+    errorText: (e) => e?.message || '',
     isCorraldUnknownResult: () => false,
     NotAsShown: class NotAsShown extends Error {},
     Filled: class Filled extends Error {},
@@ -307,8 +308,15 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     ownWords: () => new Promise(() => {}),
     permissionAmend: (n, y) => ({ n, y }),
     codexAnswerWith: () => new Promise(() => {}),
+    normalizeInlineText: (s) =>
+      s
+        .replace(/\r\n/g, '\n')
+        .replace(/[\r\v\f\u0085\u2028\u2029]/g, '\n')
+        .replace(/[\u0000-\u0008\u000e-\u001f\u007f-\u009f]/g, '')
+        .replace(/[\n\t]+/g, ' '),
     isCorraldUnknownResult: () => false,
     ApiError: class ApiError extends Error {},
+    errorText: (e) => e?.message || '',
     NotAsShown: class NotAsShown extends Error {},
     Filled: class Filled extends Error {},
     MaybeSent: class MaybeSent extends Error {},

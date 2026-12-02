@@ -19,7 +19,7 @@ import { CorraldSideBannerContext, useCorraldHintController } from '../component
 import { chromeVars, corralDark, corralLight } from '../terminal/themes'
 import { HostHistoryDialog } from '../terminal/hostHistory'
 import { CardNotice, useClaudeCard, type ClaudeCard } from '../terminal/cardNotice'
-import { attachedIn, expandForClaude, expandPastes, getDraft, keepDraft, keepPaste, keepSent, keptSent, remember, sentHistory, showDraft, unsendable } from '../terminal/drafts'
+import { attachedIn, expandForClaudeNormalized, expandPastesNormalized, getDraft, keepDraft, keepPaste, keepSent, keptSent, remember, sentHistory, showDraft, unsendable } from '../terminal/drafts'
 import { geminiPath, shellPath, type LineSpan } from '../terminal/paths'
 import type { DockSink } from '../terminal/dock'
 import { useCompletion } from '../terminal/Completion'
@@ -3620,14 +3620,12 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     if (blocked || !b) return toast(blocked ?? t('agents.cannotSend'), true)
     if (up) return toast(t('term.waitUpload'), true) // (its path is not in the draft yet; nor, while it goes up, in an empty one)
     // (A file of another host's, or one whose path is lost: not sent as it is.)
-    const bad = unsendable(draft, cur.s.host_id, ATTACH_LABEL, MAX_SEND_TEXT)
+    const bad = unsendable(draft, cur.s.host_id, ATTACH_LABEL, MAX_SEND_TEXT, true)
     if (bad) return toast(bad.other ? t('attach.wrongHost', { name: bad.other.name }) : t('attach.lost', { label: bad.lost! }), true)
     // (Claude Code takes a path for a picture only alone on its line.)
-    const rawText = (b.agent ?? 'claude') === 'claude' ? expandForClaude(draft, MAX_SEND_TEXT) : expandPastes(draft, MAX_SEND_TEXT)
-    if (rawText === null) return toast(t('convo.err.textTooLong'), true)
-    const text = normalizeSendText(rawText)
+    const text = (b.agent ?? 'claude') === 'claude' ? expandForClaudeNormalized(draft, MAX_SEND_TEXT) : expandPastesNormalized(draft, MAX_SEND_TEXT)
+    if (text === null) return toast(t('convo.err.textTooLong'), true)
     if (!text.trim()) return toast(t('convo.err.textInvalid'), true)
-    if (new TextEncoder().encode(text).length > MAX_SEND_TEXT) return toast(t('convo.err.textTooLong'), true)
     const was = draft // (what is typed meanwhile is a new draft: it stays)
     const shown = normalizeSendText(was)
     onInteract?.()
