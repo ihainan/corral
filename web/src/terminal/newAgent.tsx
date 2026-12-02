@@ -18,6 +18,7 @@ import {
   type StartableAgentKind,
 } from './newAgentPolicy'
 import { normalizeSendText } from './sendText'
+import { resolveInitialAgentSession } from '../paletteLogic'
 
 // A new agent from the conversation page: from a herdr session, a workspace
 // of its own in a folder, the agent started there; from a tmux session, a
@@ -28,14 +29,15 @@ import { normalizeSendText } from './sendText'
 export const NEW_AGENT = 'corral:new-agent' // (asked from the list: the page opens this)
 // Asked from elsewhere (the command palette), the agents' page perhaps not
 // there yet: kept until it is, and takes it as it comes.
-let newAgentAsked = false
-export function askNewAgent() {
-  newAgentAsked = true
+export type NewAgentAsk = { hostId?: number; hostName?: string }
+let newAgentAsked: NewAgentAsk | null = null
+export function askNewAgent(opts?: NewAgentAsk) {
+  newAgentAsked = opts ? { ...opts } : {}
   window.dispatchEvent(new Event(NEW_AGENT))
 }
-export function takeNewAgentAsk(): boolean {
+export function takeNewAgentAsk(): NewAgentAsk | null {
   const v = newAgentAsked
-  newAgentAsked = false
+  newAgentAsked = null
   return v
 }
 
@@ -121,6 +123,8 @@ function sessionOptionLabel(s: SessionInfo): string {
 export function NewAgentDialog({
   sessions,
   parent,
+  initialHostId,
+  initialHostName,
   onDone,
   onOpen,
   onInstallHerdr,
@@ -128,6 +132,8 @@ export function NewAgentDialog({
 }: {
   sessions: SessionInfo[]
   parent?: NewSubagentParent
+  initialHostId?: number
+  initialHostName?: string
   onDone: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => void
   onOpen: (s: SessionInfo, pane: string) => void
   onInstallHerdr?: (host: Host) => void
@@ -158,7 +164,15 @@ export function NewAgentDialog({
       alive = false
     }
   }, [herdrs.length, parent, sessions])
-  const [sid, setSid] = useState(parent?.sessionId ?? herdrs[0]?.id ?? '')
+  const [hostLock, setHostLock] = useState<number | undefined>(parent ? undefined : initialHostId)
+  const [sid, setSid] = useState(
+    () =>
+      resolveInitialAgentSession({
+        herdrs,
+        parentSessionId: parent?.sessionId,
+        initialHostId,
+      }).sid,
+  )
   const sess = herdrs.find((s) => s.id === sid)
   const currentHost = useMemo(() => (sess ? availHosts.find((h) => h.id === sess.host_id) ?? null : null), [availHosts, sess])
   const { kinds: visibleKinds, known: kindsKnown } = useMemo(
@@ -166,6 +180,7 @@ export function NewAgentDialog({
     [currentHost?.capabilities?.agents],
   )
   const noneInstalled = kindsKnown && visibleKinds.length === 0
+  const requestedHostMissing = !parent && !!hostLock && !herdrs.some((s) => s.host_id === hostLock)
   // (Folders the agents there work in, then the ones started from here lately.)
   const dirs = useMemo(() => {
     const m = sess ? herdrOf(sess) : null
@@ -332,6 +347,31 @@ export function NewAgentDialog({
   }
   if (first.trim()) moreParts.push(t('newAgent.summaryFirst'))
   const moreSummary = moreParts.join(' · ')
+
+  if (requestedHostMissing && !sess) {
+    return (
+      <Dialog title={t('newAgent.title')} onClose={onClose} icon={<Bot size={18} />}>
+        <p className="lead">{t('newAgent.hostNoSession', { name: initialHostName || String(hostLock) })}</p>
+        <div className="dialog-actions">
+          <button type="button" className="btn" onClick={onClose}>
+            {t('common.close')}
+          </button>
+          {herdrs.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => {
+                setHostLock(undefined)
+                setSid(herdrs[0]?.id ?? '')
+              }}
+            >
+              {t('newAgent.chooseOtherHost')}
+            </button>
+          )}
+        </div>
+      </Dialog>
+    )
+  }
 
   if (!herdrs.length) {
     if (inlineInstallHost) {

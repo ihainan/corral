@@ -137,6 +137,19 @@ export function pinAgentTab<T extends AgentTabLike>(
   return { tabs: next, changed: true }
 }
 
+// Turn a normal (pinned) tab back into the single preview (unpinned) tab,
+// promoting any other preview tab so the at-most-one-preview invariant holds.
+export function unpinAgentTab<T extends AgentTabLike>(
+  tabs: readonly T[],
+  id: string | null,
+): { tabs: T[]; changed: boolean } {
+  if (!id) return { tabs: [...tabs], changed: false }
+  const idx = tabs.findIndex((x) => x.id === id)
+  if (idx < 0 || tabs[idx].preview) return { tabs: [...tabs], changed: false }
+  const next = tabs.map((x, i) => (i === idx ? { ...x, preview: true } : x.preview ? withoutPreview(x) : x))
+  return { tabs: next, changed: true }
+}
+
 // Promote any preview tab hosting `key` (as primary or split pane) to a normal tab.
 export function pinAgentTabByKey<T extends AgentTabLike>(
   tabs: readonly T[],
