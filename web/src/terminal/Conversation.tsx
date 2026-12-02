@@ -9,7 +9,7 @@ import { setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/Settings'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { allChildrenByParent, asHeld, buildAgentGroups, childProgressOf, dayStart, FOLDED, foldAt, hasBgCli, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, showMobileChildProgress, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
-import { agentStatusMark, buildWorkItems, conversationRunningItems, filterHostCmds, resolveBgCmdPanel, stampAgeMs, type BgCmdExitInfo, type RedirectFile } from './sideState'
+import { agentStatusMark, buildWorkItems, conversationRunningItems, filterHostCmds, isHostTitleCut, resolveBgCmdPanel, stampAgeMs, type BgCmdExitInfo, type RedirectFile } from './sideState'
 import { copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
 import { setSuppressedAlertTargets } from '../components/inPageAlertSuppress'
 import { useCorraldSideBanner } from '../components/CorraldHintBanner'
@@ -877,7 +877,7 @@ export function ConversationView({
     if (Date.now() - taskAsked.at > TASK_ASK_FOR) return
     const t = taskAsked.task
     if (t.kind === 'agent') openSub({ agent: t.id, title: t.name || undefined, cli: t.agent, since: t.since })
-    else openCmd({ id: t.id, kind: 'cmd', what: t.name, cmd: t.cmd || undefined, cmd_cut: t.cmd_cut, cwd: t.cwd, out: t.out, ts: t.since ? new Date(t.since).toISOString() : undefined })
+    else openCmd({ id: t.id, kind: 'cmd', what: t.name, cmd: t.cmd || undefined, cmd_cut: t.cmd_cut, fromHost: t.fromHost, cwd: t.cwd, out: t.out, ts: t.since ? new Date(t.since).toISOString() : undefined })
   }, [taskAsked, active, convo.status, convo.of, openSub, openCmd])
   // What it left running in the background, as its processes on the host
   // say (its turn over; not said while it asks something): the bar counts
@@ -891,7 +891,7 @@ export function ConversationView({
   )
   const hostCmd = (id: string): ConvoRunning | undefined => {
     const c = hostCmds?.list.find((x) => x.task === id)
-    return c && { id, kind: 'cmd', what: c.desc || c.title || '', cmd: c.title || undefined, cmd_cut: c.title ? true : undefined, out: c.out, ts: c.since ? new Date(c.since).toISOString() : undefined }
+    return c && { id, kind: 'cmd', what: c.desc || c.title || '', cmd: c.title || undefined, cmd_cut: isHostTitleCut(c.title) || undefined, fromHost: true, out: c.out, ts: c.since ? new Date(c.since).toISOString() : undefined }
   }
   // On a touch screen, a subagent's panel is a screen of its own: the phone's
   // back (a swipe, its key) shuts it, as it would a page, rather than leaving
@@ -931,7 +931,7 @@ export function ConversationView({
   // (where they can be looked into) and commands — one after another from a
   // panel, whichever it is (11-14). By the log's ids only.
   const subsOk = !convo.bind?.agent || convo.bind.agent === 'claude' || convo.bind.agent === 'codex' || convo.bind.agent === 'agy'
-  const work = buildWorkItems(runningItems, hostCmds, { subsOk, isSubId })
+  const work = buildWorkItems(runningItems, hostCmds, { subsOk, isSubId, endedCmds: convo.endedCmds })
   const workNav = (id: string): WorkNav | undefined => {
     const i = work.findIndex((r) => r.id === id)
     if (i < 0 || work.length < 2) return undefined
@@ -2257,7 +2257,7 @@ export function ConversationView({
                       (c.task ? runningItems.find((x) => x.kind === 'cmd' && x.id === c.task) : undefined) ??
                       (workCmds.length === 1 ? workCmds[0] : undefined) ??
                       (c.task ? hostCmd(c.task) : undefined) ??
-                      { id: c.task || 'host:0', kind: 'cmd', what: c.desc || c.title || '', cmd: c.title || undefined, cmd_cut: c.title ? true : undefined, out: c.out, ts: c.since ? new Date(c.since).toISOString() : undefined }
+                      { id: c.task || 'host:0', kind: 'cmd', what: c.desc || c.title || '', cmd: c.title || undefined, cmd_cut: isHostTitleCut(c.title) || undefined, fromHost: true, out: c.out, ts: c.since ? new Date(c.since).toISOString() : undefined }
                     openCmd(hit)
                     return
                   }
@@ -3354,7 +3354,7 @@ function BgPanel({
                   ? redirectFiles.length > 0
                     ? t(gone ? 'convo.bgOutEmptyEnded' : 'convo.bgOutEmptyRunning')
                     : t('convo.bgOutEmptyMaybeFile')
-                  : t('convo.bgOutUnreadable')}
+                  : t(gone ? 'convo.bgOutEndedNoOutput' : 'convo.bgOutUnreadable')}
               </p>
               {redirectFiles.length > 0 && (
                 <div className="bg-out-redirects">

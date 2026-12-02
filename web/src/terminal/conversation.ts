@@ -201,6 +201,7 @@ export interface ConvoRunning {
   note?: string // (the latest it has said of itself)
   cmd?: string // (a command: the whole of it)
   cmd_cut?: boolean // (true when cmd is truncated/incomplete)
+  fromHost?: boolean // (true when cmd came only from host process scan, not conversation log)
   cwd?: string // (a command: working directory recorded in the log when started)
   out?: string // (a command: the file its output goes to, on the host)
   output?: string // (a command: recent output captured from the conversation log)
@@ -209,7 +210,7 @@ export interface ConvoRunning {
   task?: string // (the parent background command's task id it was promoted from)
 }
 
-// A background command from the conversation log that has finished.
+// A background command from the conversation log that has finished (metadata only).
 export interface ConvoEndedCmd {
   id: string
   what: string
@@ -221,8 +222,6 @@ export interface ConvoEndedCmd {
   cmd_cut?: boolean
   cwd?: string
   out?: string
-  output?: string
-  output_cut?: boolean
 }
 
 // An item of the agent's task list.

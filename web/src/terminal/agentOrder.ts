@@ -88,7 +88,8 @@ export interface RowTask {
   id: string
   name: string
   cmd?: string // (a command's words, where its name is what the agent said it does)
-  cmd_cut?: boolean // (true when cmd is truncated, e.g. 80-char host scan title)
+  cmd_cut?: boolean // (true when cmd is truncated, e.g. >= 80-rune host scan title)
+  fromHost?: boolean // (true when sourced from host process scan rather than conversation log)
   cwd?: string
   since?: number
   endedAt?: number
@@ -132,7 +133,17 @@ export function rowTasks(agents?: BgAgentLike[], cmds?: RowCmds): RowTask[] | un
   const ownedTasks = new Set(agentList.filter((a) => a.agent && a.task).map((a) => a.task!))
   const cmdList = (cmds?.list ?? [])
     .filter((c) => c.task && !ownedTasks.has(c.task))
-    .map((c): RowTask => ({ kind: 'cmd', id: c.task!, name: c.desc || c.title || '', cmd: c.title || undefined, cmd_cut: c.title ? true : undefined, since: c.since, out: c.out, live: true }))
+    .map((c): RowTask => ({
+      kind: 'cmd',
+      id: c.task!,
+      name: c.desc || c.title || '',
+      cmd: c.title || undefined,
+      cmd_cut: c.title && Array.from(c.title).length >= 80 ? true : undefined,
+      fromHost: true,
+      since: c.since,
+      out: c.out,
+      live: true,
+    }))
   const l: RowTask[] = [...agentList, ...cmdList]
   return l.length ? l : undefined
 }

@@ -250,7 +250,7 @@ function makeRow(partial) {
   assert.ok(bgFn.includes("t('convo.readOnly')"), 'BgPanel subtitle must include read-only label')
   assert.ok(bgFn.includes("t('convo.bgStartedLabel')"), 'BgPanel must display start time')
   assert.ok(bgFn.includes("t('convo.bgStatusLabel')"), 'BgPanel must display status')
-  assert.ok(bgFn.includes("t('convo.bgOutUnreadable')"), 'BgPanel must show unreadable output message instead of blank')
+  assert.ok(bgFn.includes("t(gone ? 'convo.bgOutEndedNoOutput' : 'convo.bgOutUnreadable')"), 'BgPanel must show ended-no-output / unreadable output message instead of blank')
   assert.ok(!/<input\b|<textarea\b/.test(bgFn), 'BgPanel must not contain any input or textarea')
   assert.ok(!/onStop|TaskStop|KillShell|convo\.stop/.test(bgFn), 'BgPanel must not provide stop/kill actions')
 
@@ -261,6 +261,7 @@ function makeRow(partial) {
     'convo.bgCwdLabel',
     'convo.bgStatusLabel',
     'convo.bgOutUnreadable',
+    'convo.bgOutEndedNoOutput',
     'convo.bgOutEmptyRunning',
     'convo.bgOutEmptyEnded',
     'convo.bgOutEmptyMaybeFile',
@@ -381,8 +382,11 @@ function makeRow(partial) {
   assert.deepEqual(cutLogRes.redirectFiles, [], 'cmd_cut=true from log must not list redirect files')
 }
 
-// 7. Review #6: log TaskOutput/BashOutput beats stale opened snapshot after exit;
-// snapshot bgCmd.output is fallback only.
+// 7. Review #6 (Round 3) + Review #1 (Round 4):
+// - Log TaskOutput/BashOutput beats stale opened snapshot after exit when complete.
+// - Structured liveRun.output beats dummy "ok" entry text.
+// - Truncated result_tail strips residual </output> tags and NEVER overwrites complete
+//   (or fuller tail) existing output.
 {
   const entriesWithNewer = [
     {
@@ -395,7 +399,7 @@ function makeRow(partial) {
     running: [],
     entries: entriesWithNewer,
   })
-  assert.deepEqual(freshRes.logOut, { text: 'new log output', cut: false }, 'newer TaskOutput in log must beat stale snapshot')
+  assert.deepEqual(freshRes.logOut, { text: 'new log output', cut: false }, 'newer complete TaskOutput in log must beat stale snapshot')
 
   const fallbackRes = resolveBgCmdPanel({
     bgCmd: { id: 'b60', kind: 'cmd', what: 'Job', cmd: 'make test', output: 'snapshot fallback' },
@@ -403,6 +407,60 @@ function makeRow(partial) {
     entries: [],
   })
   assert.deepEqual(fallbackRes.logOut, { text: 'snapshot fallback', cut: false }, 'snapshot output stays fallback when log has none')
+
+  // Round 4 #1a: BashOutput with "ok" in tool Result must NOT overwrite structured stdout/stderr on liveRun.
+  const structuredRes = resolveBgCmdPanel({
+    bgCmd: { id: 'b42', kind: 'cmd', what: 'Watch', cmd: 'tail -f app.log' },
+    running: [{ id: 'b42', kind: 'cmd', what: 'Watch', cmd: 'tail -f app.log', output: 'line 1\nline 2\nwarn: slow', output_cut: false }],
+    entries: [{ parts: [{ kind: 'tool', tool: { name: 'BashOutput', detail: 'b42', result: 'ok' } }] }],
+  })
+  assert.deepEqual(structuredRes.logOut, { text: 'line 1\nline 2\nwarn: slow', cut: false })
+
+  // Round 4 #1b: Truncated >6 KiB TaskOutput result_tail strips residual </output>
+  // AND must NOT overwrite a complete liveRun/snapshot output or a fuller tail.
+  const tailChunk = 'x'.repeat(3900) + '\nTAIL-END'
+  const truncatedEntries = [
+    {
+      parts: [
+        {
+          kind: 'tool',
+          tool: {
+            name: 'TaskOutput',
+            detail: 'b61',
+            truncated: true,
+            result: '<retrieval_status>success</retrieval_status>\n<output>HEAD...',
+            result_tail: tailChunk + '\n</output>',
+          },
+        },
+      ],
+    },
+  ]
+  const cleanedTail = findBgCmdLogOutput(truncatedEntries, 'b61')
+  assert.ok(cleanedTail && cleanedTail.cut === true)
+  assert.ok(!cleanedTail.text.includes('</output>'), 'residual </output> tag must be stripped from truncated result_tail')
+  assert.equal(cleanedTail.text, tailChunk)
+
+  const fullOutput = 'HEAD-FULL\n' + 'y'.repeat(5000) + '\n' + tailChunk
+  const keepCompleteLive = resolveBgCmdPanel({
+    bgCmd: { id: 'b61', kind: 'cmd', what: 'Long job', cmd: 'run' },
+    running: [{ id: 'b61', kind: 'cmd', what: 'Long job', cmd: 'run', output: fullOutput, output_cut: false }],
+    entries: truncatedEntries,
+  })
+  assert.deepEqual(keepCompleteLive.logOut, { text: fullOutput, cut: false }, 'truncated result_tail must not overwrite complete liveRun.output')
+
+  const keepCompleteSnap = resolveBgCmdPanel({
+    bgCmd: { id: 'b61', kind: 'cmd', what: 'Long job', cmd: 'run', output: fullOutput, output_cut: false },
+    running: [],
+    entries: truncatedEntries,
+  })
+  assert.deepEqual(keepCompleteSnap.logOut, { text: fullOutput, cut: false }, 'truncated result_tail must not overwrite complete snapshot')
+
+  const keepFullerTail = resolveBgCmdPanel({
+    bgCmd: { id: 'b61', kind: 'cmd', what: 'Long job', cmd: 'run', output: fullOutput, output_cut: true },
+    running: [],
+    entries: truncatedEntries,
+  })
+  assert.deepEqual(keepFullerTail.logOut, { text: fullOutput, cut: true }, 'shorter truncated result_tail must not overwrite fuller tail of same output')
 }
 
 // 8. Review #7: Unified mergeAndSortChildren + splitIdleChildEntries merges
@@ -470,8 +528,8 @@ function makeRow(partial) {
   assert.equal(mergedExact?.[0].name, 'Build release binary')
 }
 
-// 10. Acceptance B: buildWorkItems deduplicates runningItems + hostCmds so a single
-// command never shows "1/2" in the panel header.
+// 10. Acceptance B + Review #5 (Round 4): buildWorkItems deduplicates ONLY by
+// exact task ID or exact complete untruncated command text (NO prefix matching).
 {
   const runningItems = [
     {
@@ -494,15 +552,33 @@ function makeRow(partial) {
     ],
   }
   const work = buildWorkItems(runningItems, hostCmds)
-  assert.equal(work.length, 1, 'single command from runningItems + synthetic hostCmds must deduplicate to 1')
+  assert.equal(work.length, 1, 'identical complete untruncated command from runningItems + hostCmds must deduplicate to 1')
   assert.equal(work[0].id, 'b900')
 
-  // Same output file path with different ID also deduplicates.
-  const workSameOut = buildWorkItems(runningItems, {
-    n: 1,
-    list: [{ task: 'alt-id', title: 'other', out: '/tmp/claude/tasks/b900.output' }],
-  })
-  assert.equal(workSameOut.length, 1)
+  // Round 4 #5 exact repro: "sleep 9000" vs "sleep 900" must NOT deduplicate via prefix matching!
+  const noPrefix = buildWorkItems(
+    [{ id: 'b9000', kind: 'cmd', what: 'Long wait', cmd: 'sleep 9000' }],
+    {
+      n: 2,
+      list: [
+        { task: 'b9000', title: 'sleep 9000' },
+        { task: 'monitor-1234', title: 'sleep 900' },
+      ],
+    },
+  )
+  assert.deepEqual(
+    noPrefix.map((x) => x.id),
+    ['b9000', 'monitor-1234'],
+    'prefix-similar commands (sleep 9000 vs sleep 900) must NOT be deduplicated',
+  )
+
+  // Truncated commands (>= 80 runes host title or cmd_cut=true) must NOT deduplicate by text.
+  const long80 = 'python3 ' + 'a'.repeat(72)
+  const noTruncDedup = buildWorkItems(
+    [{ id: 'b-long', kind: 'cmd', what: 'Long', cmd: long80, cmd_cut: true }],
+    { n: 1, list: [{ task: 'monitor-88', title: long80 }] },
+  )
+  assert.equal(noTruncDedup.length, 2, 'truncated commands must not deduplicate by text')
 
   // Two distinct real commands with distinct IDs are both kept.
   const workTwo = buildWorkItems(runningItems, {
@@ -515,8 +591,10 @@ function makeRow(partial) {
   assert.equal(workTwo.length, 2)
 }
 
-// 11. Acceptance C: Ended background commands stay as live=false sidebar child rows,
-// do not mark parent as working/bg, and open in read-only BgPanel with exit code & duration.
+// 11. Acceptance C + Review #6 (Round 4): Ended background commands stay as
+// live=false sidebar child rows, take priority over stale host-scan live items
+// (both exact ID and synthetic ID with exact untruncated command), do not mark
+// parent as working/bg, and open in read-only BgPanel with exit code & duration.
 {
   const endedCmds = [
     {
@@ -540,7 +618,43 @@ function makeRow(partial) {
   assert.equal(tasks[0].code, 2)
   assert.equal(agentStatusMark({ status: 'idle', tasks }), '', 'ended bg cmd must not mark idle parent as bg/working')
 
-  // Still resolves exit code & duration from endedCmds even if entries were trimmed.
+  // Round 4 #6a: stale host scan still carries live=true for exact task ID b42 -> ended record wins!
+  const staleExactHost = rowTasks([], {
+    n: 1,
+    list: [{ task: 'b42', title: 'bash scan.sh >> scan.log 2>&1', desc: 'Run scan', since: 1700000000000 }],
+  })
+  const mergedExactStale = mergeRowTasks(staleExactHost, [], { endedCmds })
+  assert.deepEqual(
+    mergedExactStale?.map((x) => [x.id, x.live, x.status, x.code]),
+    [['b42', false, 'failed', 2]],
+    'confirmed endedCmd must override stale host-scan live item with same task ID',
+  )
+
+  // Round 4 #6b: stale host scan uses synthetic ID monitor-77 with exact untruncated command -> drop stale host item!
+  const staleSynthHost = rowTasks([], {
+    n: 1,
+    list: [{ task: 'monitor-77', title: 'bash scan.sh >> scan.log 2>&1', since: 1700000000000 }],
+  })
+  const mergedSynthStale = mergeRowTasks(staleSynthHost, [], { endedCmds })
+  assert.deepEqual(
+    mergedSynthStale?.map((x) => [x.id, x.live, x.status]),
+    [['b42', false, 'failed']],
+    'stale synthetic host item matching endedCmd exact complete command must be dropped (no duplicates)',
+  )
+
+  // Stale synthetic host item with a DIFFERENT/prefix command must NOT be dropped.
+  const otherSynthHost = rowTasks([], {
+    n: 1,
+    list: [{ task: 'monitor-78', title: 'bash scan.sh', since: 1700000000000 }],
+  })
+  const mergedOther = mergeRowTasks(otherSynthHost, [], { endedCmds })
+  assert.deepEqual(
+    mergedOther?.map((x) => [x.id, x.live]),
+    [['monitor-78', true], ['b42', false]],
+  )
+
+  // Still resolves exit code & duration from endedCmds even if entries were trimmed
+  // AND even if hostCmds still carries stale b42.
   const res = resolveBgCmdPanel({
     bgCmd: {
       id: 'b42',
@@ -551,10 +665,11 @@ function makeRow(partial) {
     },
     running: [],
     endedCmds,
+    hostCmds: { n: 1, list: [{ task: 'b42', title: 'bash scan.sh >> scan.log 2>&1' }] },
     entries: [],
     sessionCwd: '/home/alice/repo',
   })
-  assert.equal(res.gone, true)
+  assert.equal(res.gone, true, 'confirmed endedCmd must mark BgPanel gone even when hostCmds is stale')
   assert.equal(res.cwd, '/home/alice/repo')
   assert.deepEqual(res.exitInfo, {
     status: 'failed',

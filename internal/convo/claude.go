@@ -76,8 +76,9 @@ type Claude struct {
 	// background, a subagent on its own), until it is told to have ended;
 	// runOrder keeps them as they were set going.
 	running    map[string]Running
-	endedCmds  map[string]EndedCmd // finished background commands kept from the log for ended sidebar rows
+	endedCmds  map[string]EndedCmd // finished background commands (metadata only) kept from the log
 	endedOrder []string
+	pendingEnd map[string]pendingEnd    // terminal task_status/TaskStop/untyped notices awaiting start row to classify cmd vs agent
 	bgOut      map[string]bgOutputEntry // latest log-captured output per background task ID
 	resultAt  string                   // the time of the row whose results are being read
 	resultCwd string                   // the cwd of the row whose results are being read
@@ -581,6 +582,15 @@ func (c *Claude) Prepend(other Parser) {
 			if _, noted := c.ranOut[id]; noted {
 				c.ranOut[id] = 0 // (told before all c read)
 			}
+			if pe, ok := o.pendingEnd[id]; ok {
+				if _, live := c.running[id]; !live {
+					if _, done := c.endedCmds[id]; !done {
+						if _, has := c.pendingEnd[id]; !has {
+							c.notePendingEnd(id, pe)
+						}
+					}
+				}
+			}
 		}
 	}
 	for _, id := range o.runOrder {
@@ -589,8 +599,11 @@ func (c *Claude) Prepend(other Parser) {
 			continue
 		}
 		if _, over := c.ranOut[id]; !there || over {
-			if there && r.Kind == "cmd" {
-				c.backfillEndedCmd(r)
+			if there {
+				if r.Kind == "cmd" {
+					c.resolveEndedCmd(r)
+				}
+				delete(c.pendingEnd, id)
 			}
 			delete(c.ranOut, id)
 			continue
@@ -620,9 +633,6 @@ func (c *Claude) Prepend(other Parser) {
 			}
 			if c.endedCmds == nil {
 				c.endedCmds = map[string]EndedCmd{}
-			}
-			if newer, ok := c.bgOut[id]; ok && newer.text != "" {
-				ec.Output, ec.OutputCut = newer.text, newer.cut
 			}
 			c.endedCmds[id] = ec
 			earlier = append(earlier, id)
@@ -979,6 +989,8 @@ type claudeRow struct {
 		TaskID       string `json:"taskId"`
 		Status       string `json:"status"`
 		DeltaSummary string `json:"deltaSummary"`
+		Description  string `json:"description"`
+		Timestamp    string `json:"timestamp"`
 		// (goal_status: /goal's condition set, or judged)
 		Met       json.RawMessage `json:"met"`
 		Sentinel  json.RawMessage `json:"sentinel"`
@@ -2213,7 +2225,11 @@ func (c *Claude) attached(r *claudeRow) bool {
 		return c.noted(r, "changed", p, "")
 	case "task_status":
 		// What Claude Code says of background work of its own accord.
-		c.taskStatusSaid(a.TaskID, a.Status, a.DeltaSummary)
+		at := a.Timestamp
+		if at == "" {
+			at = r.Timestamp
+		}
+		c.taskStatusSaid(a.TaskID, a.Status, a.DeltaSummary, a.Description, at)
 		return true // (read; nothing of it to show in the thread, the bar says it)
 	case "file", "directory":
 		whole := a.Filename
@@ -2624,7 +2640,9 @@ func (c *Claude) result(b claudeBlock, account json.RawMessage) {
 		if at == "" {
 			at = ref.e.Time
 		}
-		c.finishRun(clip(ref.t.Detail, maxID), at, &Event{Kind: EventTask, Task: "cmd", Status: "stopped"}, "")
+		// Do not hardcode Task:"cmd": TaskStop can stop either a background
+		// command or a subagent. Unknown kinds stay pending until start is read.
+		c.finishRun(clip(ref.t.Detail, maxID), at, &Event{Kind: EventTask, Status: "stopped"}, "")
 	}
 	if !b.IsError {
 		ref.t.Add, ref.t.Del = madeLines(ref.t.Name, account, ref.t.Add, ref.t.Del)
@@ -2649,6 +2667,9 @@ func (c *Claude) result(b claudeBlock, account json.RawMessage) {
 		}
 		c.setGoing(ref.t, account, at, text, ref.line)
 		if ref.t.Name == "BashOutput" || ref.t.Name == "TaskOutput" {
+			if structOut := bgAccountOutput(account); structOut != "" {
+				text = structOut
+			}
 			if tid := bgOutputTaskID(ref.t.Detail, account); tid != "" {
 				if out := bgResultOutput(account, text); out != "" {
 					c.noteBgOutput(tid, out)
@@ -2908,8 +2929,9 @@ func (c *Claude) setGoing(t *Tool, account json.RawMessage, at, said string, cal
 				if m := bgOutFile.FindStringSubmatch(said); m != nil {
 					r.Out = clip(clean(m[1]), maxDetail)
 				}
-				c.backfillEndedCmd(r)
+				c.resolveEndedCmd(r)
 			}
+			delete(c.pendingEnd, id)
 			return
 		}
 	}
@@ -2975,13 +2997,32 @@ func (c *Claude) ended(s, at string) {
 		return
 	}
 	ev := taskEnded(s)
-	over := taskStatus.MatchString(s)
+	rawStatus := ""
+	if sm := taskStatus.FindStringSubmatch(s); sm != nil {
+		rawStatus = strings.TrimSpace(sm[1])
+	}
+	over := rawStatus != ""
 	var note string
+	expired := false
 	if evTag := taskEvent.FindStringSubmatch(s); evTag != nil {
 		note = clip(clean(strings.TrimSpace(evTag[1])), maxTitle)
 		// (A Monitor that ran out of time says so as one of its events,
 		// with no status: it is over all the same.)
-		over = over || monitorExpired.MatchString(strings.TrimSpace(evTag[1]))
+		expired = monitorExpired.MatchString(strings.TrimSpace(evTag[1]))
+		over = over || expired
+	}
+	if ev == nil && over {
+		st := normalizeTaskStatus(rawStatus)
+		if st == "" {
+			if expired {
+				st = "stopped"
+			} else if sm := taskSummary.FindStringSubmatch(s); sm != nil && strings.Contains(strings.ToLower(sm[1]), "didn't finish") {
+				st = "stopped"
+			} else {
+				st = "done"
+			}
+		}
+		ev = &Event{Kind: EventTask, Status: st}
 	}
 	for _, m := range ids {
 		id := clip(strings.TrimSpace(m[1]), maxID)
@@ -2996,6 +3037,27 @@ func (c *Claude) ended(s, at string) {
 			r.Note = note
 			c.running[id] = r
 		}
+	}
+}
+
+type pendingEnd struct {
+	status  string
+	endedAt string
+	code    *int
+	out     string
+	what    string
+}
+
+func normalizeTaskStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "failed", "error":
+		return "failed"
+	case "stopped", "killed", "cancelled", "canceled":
+		return "stopped"
+	case "completed", "finished", "done":
+		return "done"
+	default:
+		return ""
 	}
 }
 
@@ -3035,10 +3097,6 @@ func mergeEndedCmd(cur, earlier EndedCmd) EndedCmd {
 	if cur.Out == "" {
 		cur.Out = earlier.Out
 	}
-	if cur.Output == "" && earlier.Output != "" {
-		cur.Output = earlier.Output
-		cur.OutputCut = earlier.OutputCut
-	}
 	return cur
 }
 
@@ -3066,26 +3124,74 @@ func (c *Claude) recordEndedCmd(ec EndedCmd) {
 	c.trimEndedCmds()
 }
 
-func (c *Claude) backfillEndedCmd(r Running) {
+func (c *Claude) notePendingEnd(id string, pe pendingEnd) {
+	if id == "" {
+		return
+	}
+	if c.pendingEnd == nil {
+		c.pendingEnd = map[string]pendingEnd{}
+	}
+	if cur, exists := c.pendingEnd[id]; exists {
+		if cur.status == "" {
+			cur.status = pe.status
+		}
+		if cur.endedAt == "" {
+			cur.endedAt = pe.endedAt
+		}
+		if cur.code == nil && pe.code != nil {
+			cur.code = cloneIntPtr(pe.code)
+		}
+		if cur.out == "" {
+			cur.out = pe.out
+		}
+		if cur.what == "" {
+			cur.what = pe.what
+		}
+		c.pendingEnd[id] = cur
+		return
+	}
+	if len(c.pendingEnd) >= maxRunning*4 {
+		for k := range c.pendingEnd {
+			delete(c.pendingEnd, k)
+			break
+		}
+	}
+	c.pendingEnd[id] = pe
+}
+
+func (c *Claude) resolveEndedCmd(r Running) {
 	if r.ID == "" || r.Kind != "cmd" {
 		return
 	}
-	cur, ok := c.endedCmds[r.ID]
-	if !ok {
+	earlier := EndedCmd{
+		ID:     r.ID,
+		What:   r.What,
+		Time:   r.Time,
+		Cmd:    r.Cmd,
+		CmdCut: r.CmdCut,
+		Cwd:    r.Cwd,
+		Out:    r.Out,
+	}
+	if cur, ok := c.endedCmds[r.ID]; ok {
+		c.endedCmds[r.ID] = mergeEndedCmd(cur, earlier)
 		return
 	}
-	earlier := EndedCmd{
-		ID:        r.ID,
-		What:      r.What,
-		Time:      r.Time,
-		Cmd:       r.Cmd,
-		CmdCut:    r.CmdCut,
-		Cwd:       r.Cwd,
-		Out:       r.Out,
-		Output:    r.Output,
-		OutputCut: r.OutputCut,
+	if pe, ok := c.pendingEnd[r.ID]; ok {
+		ec := earlier
+		ec.EndedAt = pe.endedAt
+		ec.Status = pe.status
+		if ec.Status == "" {
+			ec.Status = "done"
+		}
+		ec.Code = cloneIntPtr(pe.code)
+		if ec.Out == "" && pe.out != "" {
+			ec.Out = pe.out
+		}
+		if ec.What == "" && pe.what != "" {
+			ec.What = pe.what
+		}
+		c.recordEndedCmd(ec)
 	}
-	c.endedCmds[r.ID] = mergeEndedCmd(cur, earlier)
 }
 
 func (c *Claude) finishRun(id, at string, ev *Event, outPath string) {
@@ -3095,21 +3201,20 @@ func (c *Claude) finishRun(id, at string, ev *Event, outPath string) {
 	r, wasLive := c.running[id]
 	c.endRun(id)
 	if wasLive {
+		delete(c.pendingEnd, id)
 		if r.Kind != "cmd" {
 			return
 		}
 		ec := EndedCmd{
-			ID:        r.ID,
-			What:      r.What,
-			Time:      r.Time,
-			EndedAt:   at,
-			Status:    "done",
-			Cmd:       r.Cmd,
-			CmdCut:    r.CmdCut,
-			Cwd:       r.Cwd,
-			Out:       r.Out,
-			Output:    r.Output,
-			OutputCut: r.OutputCut,
+			ID:      r.ID,
+			What:    r.What,
+			Time:    r.Time,
+			EndedAt: at,
+			Status:  "done",
+			Cmd:     r.Cmd,
+			CmdCut:  r.CmdCut,
+			Cwd:     r.Cwd,
+			Out:     r.Out,
 		}
 		if ec.Out == "" && outPath != "" {
 			ec.Out = outPath
@@ -3121,13 +3226,11 @@ func (c *Claude) finishRun(id, at string, ev *Event, outPath string) {
 				ec.What = ev.Text
 			}
 		}
-		if newer, ok := c.bgOut[id]; ok && newer.text != "" {
-			ec.Output, ec.OutputCut = newer.text, newer.cut
-		}
 		c.recordEndedCmd(ec)
 		return
 	}
 	if ev != nil && (ev.Task == "cmd" || ev.Task == "monitor") && (ev.Status == "done" || ev.Status == "failed" || ev.Status == "stopped") {
+		delete(c.pendingEnd, id)
 		ec := EndedCmd{
 			ID:      id,
 			What:    ev.Text,
@@ -3136,10 +3239,17 @@ func (c *Claude) finishRun(id, at string, ev *Event, outPath string) {
 			Code:    cloneIntPtr(ev.Code),
 			Out:     outPath,
 		}
-		if newer, ok := c.bgOut[id]; ok && newer.text != "" {
-			ec.Output, ec.OutputCut = newer.text, newer.cut
-		}
 		c.recordEndedCmd(ec)
+		return
+	}
+	if ev != nil && ev.Task == "" && (ev.Status == "done" || ev.Status == "failed" || ev.Status == "stopped") {
+		c.notePendingEnd(id, pendingEnd{
+			status:  ev.Status,
+			endedAt: at,
+			code:    cloneIntPtr(ev.Code),
+			out:     outPath,
+			what:    ev.Text,
+		})
 	}
 }
 
@@ -3189,28 +3299,21 @@ func (c *Claude) endRun(id string) {
 	c.runOrder = slices.DeleteFunc(c.runOrder, func(x string) bool { return x == id })
 }
 
-// taskSaid takes in what Claude Code says of a background task of its own
+// taskStatusSaid takes in what Claude Code says of a background task of its own
 // accord (a "task_status" attachment): that it has ended, or what it has
 // said of itself since. Without this, work the agent stopped itself stays
 // on the list as going for as long as the conversation is read.
-func (c *Claude) taskStatusSaid(id, status, note string) {
+func (c *Claude) taskStatusSaid(id, status, note, desc, at string) {
 	id = clip(id, maxID)
 	if id == "" {
 		return
 	}
 	if status != "" && status != "running" && status != "pending" {
-		if r, ok := c.running[id]; ok && r.Kind == "cmd" {
-			st := "done"
-			switch status {
-			case "failed", "error":
-				st = "failed"
-			case "stopped", "killed":
-				st = "stopped"
-			}
-			c.finishRun(id, "", &Event{Kind: EventTask, Task: "cmd", Status: st}, "")
-			return
+		st := normalizeTaskStatus(status)
+		if st == "" {
+			st = "done"
 		}
-		c.endRun(id)
+		c.finishRun(id, at, &Event{Kind: EventTask, Status: st, Text: clip(clean(strings.TrimSpace(desc)), maxTitle)}, "")
 		return
 	}
 	if r, ok := c.running[id]; ok && note != "" {
@@ -3243,10 +3346,6 @@ func (c *Claude) noteBgOutput(id, raw string) {
 	if r, ok := c.running[id]; ok && r.Kind == "cmd" {
 		r.Output, r.OutputCut = entry.text, entry.cut
 		c.running[id] = r
-	}
-	if ec, ok := c.endedCmds[id]; ok {
-		ec.Output, ec.OutputCut = entry.text, entry.cut
-		c.endedCmds[id] = ec
 	}
 }
 

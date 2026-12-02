@@ -191,26 +191,26 @@ type Running struct {
 	until time.Time // (a Monitor's: past this it has run out of time; zero: none)
 }
 
-// EndedCmd is a background command recorded in the conversation log that has
-// finished (reported via <task-notification>, TaskStop, or task_status).
-// Kept strictly from the already-read conversation log.
+// EndedCmd is metadata for a background command recorded in the conversation
+// log that has finished (reported via <task-notification>, TaskStop, or
+// task_status). Kept strictly from the already-read conversation log without
+// output body text.
 type EndedCmd struct {
-	ID        string `json:"id"`
-	What      string `json:"what"`
-	Time      string `json:"ts,omitempty"`
-	EndedAt   string `json:"ended_at,omitempty"`
-	Status    string `json:"status,omitempty"` // "done", "failed", "stopped"
-	Code      *int   `json:"code,omitempty"`
-	Cmd       string `json:"cmd,omitempty"`
-	CmdCut    bool   `json:"cmd_cut,omitempty"`
-	Cwd       string `json:"cwd,omitempty"`
-	Out       string `json:"out,omitempty"`
-	Output    string `json:"output,omitempty"`
-	OutputCut bool   `json:"output_cut,omitempty"`
+	ID      string `json:"id"`
+	What    string `json:"what"`
+	Time    string `json:"ts,omitempty"`
+	EndedAt string `json:"ended_at,omitempty"`
+	Status  string `json:"status,omitempty"` // "done", "failed", "stopped"
+	Code    *int   `json:"code,omitempty"`
+	Cmd     string `json:"cmd,omitempty"`
+	CmdCut  bool   `json:"cmd_cut,omitempty"`
+	Cwd     string `json:"cwd,omitempty"`
+	Out     string `json:"out,omitempty"`
 }
 
-// EndedCmds returns recently finished background commands parsed from p's
-// conversation log, or nil when the parser does not track them.
+// EndedCmds returns recently finished background command metadata parsed from
+// p's conversation log. Only Claude (*Claude) currently provides EndedCmds;
+// other parsers (such as Codex and Antigravity) return nil.
 func EndedCmds(p Parser) []EndedCmd {
 	if ep, ok := p.(interface{ EndedCmds() []EndedCmd }); ok {
 		return ep.EndedCmds()

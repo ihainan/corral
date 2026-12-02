@@ -36,6 +36,7 @@ export interface RunningTaskLike {
   note?: string
   cmd?: string
   cmd_cut?: boolean
+  fromHost?: boolean
   cwd?: string
   out?: string
   output?: string
@@ -55,8 +56,6 @@ export interface EndedCmdLike {
   cmd_cut?: boolean
   cwd?: string
   out?: string
-  output?: string
-  output_cut?: boolean
 }
 
 export interface LogToolPartLike {
@@ -162,14 +161,26 @@ const normCmd = (s?: string) => (s ?? '').replace(/\s+/g, ' ').trim()
 
 const isSyntheticHostCmd = (id: string) => /^(?:monitor|codex|agy)-\d+$/.test(id)
 
-function sameCmdText(a?: string, b?: string): boolean {
+// herdr_bgcmd.go cmdTitle truncates host-scanned commands at 80 runes.
+const HOST_CMD_TITLE_MAX = 80
+export const isHostTitleCut = (title?: string): boolean => !!title && Array.from(title).length >= HOST_CMD_TITLE_MAX
+
+// Strict exact command text match: both sides must be non-empty, untruncated,
+// and identical after whitespace normalization (no prefix matching).
+function exactFullCmd(
+  a: string | undefined,
+  aCut: boolean | undefined,
+  b: string | undefined,
+  bCut: boolean | undefined,
+): boolean {
+  if (aCut || bCut) return false
   const x = normCmd(a)
   const y = normCmd(b)
-  if (!x || !y) return false
-  if (x === y) return true
-  const short = x.length <= y.length ? x : y
-  const long = x.length <= y.length ? y : x
-  return short.length >= 8 && long.startsWith(short)
+  return !!x && !!y && x === y
+}
+
+function isTaskCmdCut(x: { id: string; cmd?: string; cmd_cut?: boolean; fromHost?: boolean }): boolean {
+  return !!x.cmd_cut || ((!!x.fromHost || isSyntheticHostCmd(x.id)) && isHostTitleCut(x.cmd))
 }
 
 // mergeRowTasks combines herdr's periodic host-scan tasks with the live
@@ -221,6 +232,7 @@ export function mergeRowTasks(
   for (let i = cmds.length - 1; i >= 0; i--) {
     if (promotedTasks.has(cmds[i].id)) cmds.splice(i, 1)
   }
+  const liveLogCmdIds = new Set<string>()
   for (const r of convoRunning ?? []) {
     if (!r.id) continue
     const parsed = r.ts ? Date.parse(r.ts) : NaN
@@ -248,18 +260,20 @@ export function mergeRowTasks(
       }
     } else {
       if (promotedTasks.has(r.id)) continue
+      liveLogCmdIds.add(r.id)
       const hit =
         cmds.find((x) => x.id === r.id) ??
-        cmds.find((x) => isSyntheticHostCmd(x.id) && (sameCmdText(x.cmd || x.name, r.cmd || r.what) || sameCmdText(x.name, r.what)))
+        cmds.find((x) => isSyntheticHostCmd(x.id) && exactFullCmd(x.cmd, isTaskCmdCut(x), r.cmd, !!r.cmd_cut))
       if (hit) {
         if (isSyntheticHostCmd(hit.id)) hit.id = r.id
         const logHasDesc = !!r.what && (!r.cmd || normCmd(r.what) !== normCmd(r.cmd))
         const hitIsCmdFallback = !hit.name || (!!hit.cmd && normCmd(hit.name) === normCmd(hit.cmd))
         if (logHasDesc && hitIsCmdFallback) hit.name = r.what
         else if (!hit.name && (r.what || r.cmd)) hit.name = r.what || r.cmd || ''
-        if (r.cmd && (!hit.cmd || hit.cmd_cut || (!r.cmd_cut && r.cmd.length > hit.cmd.length))) {
+        if (r.cmd && (!hit.cmd || hit.cmd_cut || hit.fromHost || (!r.cmd_cut && r.cmd.length > hit.cmd.length))) {
           hit.cmd = r.cmd
           hit.cmd_cut = !!r.cmd_cut
+          hit.fromHost = undefined
         }
         if (!hit.cwd && r.cwd) hit.cwd = r.cwd
         if (!hit.out && r.out) hit.out = r.out
@@ -280,9 +294,27 @@ export function mergeRowTasks(
       }
     }
   }
-  const liveCmdIds = new Set(cmds.map((x) => x.id))
-  for (const ec of opts?.endedCmds ?? []) {
-    if (!ec.id || liveCmdIds.has(ec.id) || promotedTasks.has(ec.id)) continue
+  // When the conversation log has already confirmed a command ended, drop any
+  // stale host-scan live item for the same task ID (or synthetic host ID with
+  // identical untruncated full command) so the ended row wins without duplicates.
+  const confirmedEnded = (opts?.endedCmds ?? []).filter((ec) => !!ec.id && !liveLogCmdIds.has(ec.id) && !promotedTasks.has(ec.id))
+  if (confirmedEnded.length > 0) {
+    const endedIds = new Set(confirmedEnded.map((ec) => ec.id))
+    for (let i = cmds.length - 1; i >= 0; i--) {
+      const x = cmds[i]
+      if (liveLogCmdIds.has(x.id)) continue
+      if (
+        endedIds.has(x.id) ||
+        (isSyntheticHostCmd(x.id) && confirmedEnded.some((ec) => exactFullCmd(x.cmd, isTaskCmdCut(x), ec.cmd, !!ec.cmd_cut)))
+      ) {
+        cmds.splice(i, 1)
+      }
+    }
+  }
+  const seenCmdIds = new Set(cmds.map((x) => x.id))
+  for (const ec of confirmedEnded) {
+    if (seenCmdIds.has(ec.id)) continue
+    seenCmdIds.add(ec.id)
     const startedMs = ec.ts ? Date.parse(ec.ts) : NaN
     const endedMs = ec.ended_at ? Date.parse(ec.ended_at) : NaN
     const since =
@@ -312,13 +344,14 @@ export function mergeRowTasks(
 }
 
 // buildWorkItems builds the deduplicated list of currently running background
-// items (subagents + commands) for the panel prev/next stepper so a command
-// present in both runningItems (log ID) and hostCmds (synthetic monitor/codex/
-// agy ID or same output file) is never counted twice.
+// items (subagents + commands) for the panel prev/next stepper.
+// Deduplication matches ONLY by exact task ID or exact complete untruncated
+// command text (never prefix matching), and drops stale host-scanned commands
+// already confirmed ended by the conversation log.
 export function buildWorkItems(
   runningItems: readonly RunningTaskLike[],
   hostCmds: RowCmds | undefined,
-  opts?: { subsOk?: boolean; isSubId?: (id: string) => boolean },
+  opts?: { subsOk?: boolean; isSubId?: (id: string) => boolean; endedCmds?: readonly EndedCmdLike[] },
 ): RunningTaskLike[] {
   const subsOk = opts?.subsOk ?? true
   const isSubId = opts?.isSubId ?? (() => true)
@@ -326,17 +359,20 @@ export function buildWorkItems(
   const seen = new Set(base.map((r) => r.id))
   const baseCmds = base.filter((r) => r.kind === 'cmd')
   const matchedBase = new Set<number>()
+  const ended = (opts?.endedCmds ?? []).filter((ec) => !!ec.id && !seen.has(ec.id))
+  const endedIds = new Set(ended.map((ec) => ec.id))
   for (const c of hostCmds?.list ?? []) {
     if (!c.task || seen.has(c.task)) continue
+    const cCut = isHostTitleCut(c.title)
+    if (endedIds.has(c.task) || (isSyntheticHostCmd(c.task) && ended.some((ec) => exactFullCmd(c.title, cCut, ec.cmd, !!ec.cmd_cut)))) {
+      continue
+    }
     let dup = false
     for (let i = 0; i < baseCmds.length; i++) {
       if (matchedBase.has(i)) continue
       const b = baseCmds[i]
-      const sameOut = !!c.out && !!b.out && c.out === b.out
-      const syntheticMatch =
-        (isSyntheticHostCmd(c.task) || isSyntheticHostCmd(b.id)) &&
-        (sameCmdText(c.title || c.desc, b.cmd || b.what) || (!!c.desc && sameCmdText(c.desc, b.what)))
-      if (sameOut || syntheticMatch) {
+      const bCut = isTaskCmdCut(b)
+      if (exactFullCmd(c.title, cCut, b.cmd, bCut)) {
         matchedBase.add(i)
         dup = true
         break
@@ -349,7 +385,8 @@ export function buildWorkItems(
       kind: 'cmd',
       what: c.desc || c.title || '',
       cmd: c.title || undefined,
-      cmd_cut: c.title ? true : undefined,
+      cmd_cut: cCut || undefined,
+      fromHost: true,
       out: c.out,
       ts: c.since ? new Date(c.since).toISOString() : undefined,
     })
@@ -906,6 +943,33 @@ function trimTail(text: string, max: number): { text: string; cut: boolean } {
   return { text: text.slice(from), cut: true }
 }
 
+function stripBgOutputTags(raw: string): string {
+  const tagged = BG_LOG_OUTPUT_TAG.exec(raw)
+  if (tagged) return tagged[1].trim()
+  let s = raw
+  const openIdx = s.indexOf('<output>')
+  if (openIdx >= 0) s = s.slice(openIdx + '<output>'.length)
+  const closeIdx = s.lastIndexOf('</output>')
+  if (closeIdx >= 0) s = s.slice(0, closeIdx)
+  s = s.replace(/<\/?(?:output|retrieval_status|task_id|status|task_type|exit_code)>/g, '')
+  return s.trim()
+}
+
+type BgOut = { text: string; cut: boolean }
+
+function isFullerSameOutput(fuller: BgOut, shorter: BgOut): boolean {
+  if (fuller.text === shorter.text) return !fuller.cut || shorter.cut
+  return shorter.cut && fuller.text.length > shorter.text.length && fuller.text.endsWith(shorter.text)
+}
+
+function preferNewerComplete(newer: BgOut | null, older: BgOut | null): BgOut | null {
+  if (!newer) return older
+  if (!older) return newer
+  if (newer.cut && !older.cut) return older
+  if (isFullerSameOutput(older, newer)) return older
+  return newer
+}
+
 // findBgCmdLogOutput searches already-loaded conversation entries (newest first)
 // for the most recent BashOutput/TaskOutput result belonging to taskId.
 export function findBgCmdLogOutput(
@@ -924,11 +988,10 @@ export function findBgCmdLogOutput(
       if (t.name !== 'BashOutput' && t.name !== 'TaskOutput') continue
       if ((t.detail ?? '').trim() !== id) continue
       const raw = t.result_tail || t.result || ''
-      const tagged = BG_LOG_OUTPUT_TAG.exec(raw)
-      const cleaned = (tagged ? tagged[1] : raw).trim()
+      const cleaned = stripBgOutputTags(raw)
       if (!cleaned) continue
       const trimmed = trimTail(cleaned, BG_LOG_OUTPUT_MAX)
-      return { text: trimmed.text, cut: !!t.truncated || trimmed.cut }
+      return { text: trimmed.text, cut: !!t.truncated || !!t.result_tail || trimmed.cut }
     }
   }
   return null
@@ -1003,16 +1066,17 @@ export function resolveBgCmdPanel(opts: {
   redirectFiles: RedirectFile[]
 } {
   const { bgCmd, running, endedCmds, hostCmds, agentTasks, entries, sessionCwd } = opts
+  const bgCmdCut = isTaskCmdCut(bgCmd)
   const liveRun =
     running?.find((x) => x.kind === 'cmd' && x.id === bgCmd.id) ??
     (isSyntheticHostCmd(bgCmd.id)
-      ? running?.find((x) => x.kind === 'cmd' && (sameCmdText(x.cmd || x.what, bgCmd.cmd || bgCmd.what) || sameCmdText(x.what, bgCmd.what)))
+      ? running?.find((x) => x.kind === 'cmd' && exactFullCmd(x.cmd, !!x.cmd_cut, bgCmd.cmd, bgCmdCut))
       : undefined)
   const endedHit =
     !liveRun
       ? endedCmds?.find((x) => x.id === bgCmd.id) ??
         (isSyntheticHostCmd(bgCmd.id)
-          ? endedCmds?.find((x) => sameCmdText(x.cmd || x.what, bgCmd.cmd || bgCmd.what) || sameCmdText(x.what, bgCmd.what))
+          ? endedCmds?.find((x) => exactFullCmd(x.cmd, !!x.cmd_cut, bgCmd.cmd, bgCmdCut))
           : undefined)
       : undefined
   const hostHit = hostCmds?.list.find((c) => c.task === (liveRun?.id ?? bgCmd.id)) ?? hostCmds?.list.find((c) => c.task === bgCmd.id)
@@ -1023,18 +1087,26 @@ export function resolveBgCmdPanel(opts: {
 
   let cmd: string | undefined
   let cmdComplete = false
+  let cmdCut: boolean | undefined
+  let fromHost = false
   if (liveRun?.cmd) {
     cmd = liveRun.cmd
+    cmdCut = liveRun.cmd_cut
     cmdComplete = !liveRun.cmd_cut
   } else if (endedHit?.cmd) {
     cmd = endedHit.cmd
+    cmdCut = endedHit.cmd_cut
     cmdComplete = !endedHit.cmd_cut
   } else if (bgCmd.cmd) {
     cmd = bgCmd.cmd
-    const fromHostOnly = !!hostHit && normCmd(bgCmd.cmd) === normCmd(hostHit.title)
+    cmdCut = bgCmd.cmd_cut
+    const fromHostOnly = !!bgCmd.fromHost || (!!hostHit && normCmd(bgCmd.cmd) === normCmd(hostHit.title))
+    fromHost = fromHostOnly
     cmdComplete = !bgCmd.cmd_cut && !isSyntheticHostCmd(bgCmd.id) && !fromHostOnly
   } else if (hostHit?.title) {
     cmd = hostHit.title
+    cmdCut = isHostTitleCut(hostHit.title) || undefined
+    fromHost = true
     cmdComplete = false
   }
 
@@ -1048,17 +1120,20 @@ export function resolveBgCmdPanel(opts: {
     (taskHit?.since ? new Date(taskHit.since).toISOString() : undefined)
   const note = liveRun?.note || bgCmd.note || undefined
 
-  // Prefer fresh TaskOutput/BashOutput from the conversation log over a stale
-  // opened snapshot; liveRun/endedHit outputs fill in when entries don't carry
-  // them, and bgCmd.output is fallback only.
+  // Unified "newest & most complete" output rule:
+  // - While live, liveRun.output carries the parser's latest 16 KiB structured
+  //   stdout/stderr from every BashOutput/TaskOutput (never "ok", never 4 KiB
+  //   result_tail), so it takes precedence unless entryOut is complete while
+  //   liveRun is truncated/absent.
+  // - Once ended, entryOut beats a stale snapshot ONLY when it does not
+  //   downgrade a complete (or fuller tail) output to a truncated result_tail.
   const entryOut = findBgCmdLogOutput(entries, id)
-  const logOut =
-    entryOut ??
-    (liveRun?.output ? { text: liveRun.output, cut: !!liveRun.output_cut } : null) ??
-    (endedHit?.output ? { text: endedHit.output, cut: !!endedHit.output_cut } : null) ??
-    (bgCmd.output ? { text: bgCmd.output, cut: !!bgCmd.output_cut } : null)
+  const liveOut: BgOut | null = liveRun?.output ? { text: liveRun.output, cut: !!liveRun.output_cut } : null
+  const snapOut: BgOut | null = bgCmd.output ? { text: bgCmd.output, cut: !!bgCmd.output_cut } : null
+  const bestLogOut = liveOut ? preferNewerComplete(liveOut, entryOut) : entryOut
+  const logOut = preferNewerComplete(bestLogOut, snapOut)
 
-  const gone = !liveRun && !hostHit && !(taskHit && taskHit.live !== false)
+  const gone = !liveRun && (!!endedHit || (!hostHit && !(taskHit && taskHit.live !== false)))
   let exitInfo: BgCmdExitInfo | null = null
   if (gone) {
     const entryExit = findBgCmdExitInfo(entries, id, what, cmd, ts)
@@ -1105,7 +1180,8 @@ export function resolveBgCmdPanel(opts: {
       kind: 'cmd',
       what,
       cmd,
-      cmd_cut: cmd ? !cmdComplete : undefined,
+      cmd_cut: cmdCut,
+      fromHost: fromHost || undefined,
       cwd,
       out,
       ts,
