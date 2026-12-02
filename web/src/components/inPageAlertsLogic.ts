@@ -243,6 +243,27 @@ export function dismissAlertQueueByTag(
   })
 }
 
+// reconcileRemoteSeen handles a sibling tab's BroadcastChannel `seen(tag, seq)`
+// notice during a concurrent WS delivery window: if THIS tab is not currently
+// focused/visible, drop its duplicate capsule for the same (tag, seq) while
+// leaving the focused tab's capsule (and any newer seq) intact.
+export function reconcileRemoteSeen(
+  queue: readonly InPageAlertItem[],
+  tag: string,
+  seq: number,
+  isFocused: boolean,
+): InPageAlertItem[] {
+  if (isFocused || !tag || typeof seq !== 'number' || !Number.isFinite(seq)) {
+    return [...queue]
+  }
+  const norm = normalizeAlertSeq(seq)
+  return queue.filter((x) => {
+    if (x.tag !== tag) return true
+    if (typeof x.seq !== 'number' || !Number.isFinite(x.seq)) return true
+    return normalizeAlertSeq(x.seq) !== norm
+  })
+}
+
 export function normalizeAlertTargets(raw: unknown): string[] | undefined {
   if (!Array.isArray(raw) || raw.length === 0) return undefined
   const out: string[] = []

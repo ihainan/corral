@@ -15,6 +15,7 @@ import {
   INPAGE_AUTO_DISMISS_MS,
   isAlertCoveredByTargets,
   pushAlertQueue,
+  reconcileRemoteSeen,
   shouldPauseAutoDismiss,
   type InPageAlertItem,
   type InPageAlertPayload,
@@ -81,6 +82,12 @@ function postToSw(msg: Record<string, unknown>) {
 function forwardDismissToSw(tag: string, seq: number) {
   if (!tag || typeof seq !== 'number' || !Number.isFinite(seq)) return
   postToSw({ t: 'alert_dismiss', tag, seq })
+}
+
+function isDocumentFocused(): boolean {
+  if (typeof document === 'undefined') return false
+  if (document.hidden || document.visibilityState === 'hidden') return false
+  return typeof document.hasFocus === 'function' ? document.hasFocus() : true
 }
 
 function forwardSeenToSw(tag: string, seq: number) {
@@ -288,6 +295,9 @@ export function InPageAlerts({ userId }: { userId?: number }) {
           if (!msg || msg.userId !== userId || typeof msg.tag !== 'string' || !msg.tag) return
           if (msg.t === 'seen' && typeof msg.seq === 'number' && Number.isFinite(msg.seq)) {
             seenRef.current.record(msg.tag, msg.seq)
+            if (!isDocumentFocused()) {
+              setItems((xs) => reconcileRemoteSeen(xs, msg.tag, msg.seq, false))
+            }
           } else if (msg.t === 'dismiss') {
             if (typeof msg.seq === 'number' && Number.isFinite(msg.seq)) {
               dismissedRef.current.record(msg.tag, msg.seq)

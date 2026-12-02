@@ -558,7 +558,7 @@ class MockMessageChannel {
   }
 }
 
-function loadRealSw({ clients = [], sharedCaches = null } = {}) {
+function loadRealSw({ clients = [], sharedCaches = null, existingNotifications = [] } = {}) {
   const listeners = new Map()
   const shown = []
   const cacheStore = sharedCaches ?? new Map()
@@ -598,7 +598,10 @@ function loadRealSw({ clients = [], sharedCaches = null } = {}) {
       showNotification: async (title, options) => {
         shown.push({ title, options })
       },
-      getNotifications: async () => [],
+      getNotifications: async ({ tag } = {}) => {
+        if (!tag) return existingNotifications
+        return existingNotifications.filter((n) => n.tag === tag)
+      },
     },
   }
   const sandbox = {
@@ -806,6 +809,97 @@ function loadRealSw({ clients = [], sharedCaches = null } = {}) {
   )
   assert.equal(decB.ack, true, 'Tab B still ACKs SW so OS notification does not fire')
   assert.equal(decB.action, 'ignore', 'Tab B does not display alert already seen on Tab A')
+
+  // Round-2 Fix 1 regression: concurrent WS delivery to two tabs before
+  // BroadcastChannel sync arrives -> both tabs initially display (tag, seq=30).
+  // Once seen(tag, seq=30) arrives over BroadcastChannel, the unfocused/hidden
+  // tab drops its duplicate capsule while the focused tab keeps its capsule.
+  // Unfocused tab keeps any strictly newer seq or unrelated tag.
+  {
+    const { reconcileRemoteSeen } = logicMod
+    const dupItem = {
+      id: 1,
+      kind: 'needs',
+      title: '需要批准：并发任务',
+      body: 'Run test',
+      url: '/agents?s=s1&pane=p7',
+      tag: 'tag-concurrent',
+      seq: 30,
+    }
+    const newerItem = { ...dupItem, id: 2, seq: 31 }
+    const otherTagItem = { ...dupItem, id: 3, tag: 'tag-other', seq: 30 }
+
+    // Focused tab keeps its capsule upon receiving sibling seen(tag, 30).
+    const focusedAfter = reconcileRemoteSeen([dupItem], 'tag-concurrent', 30, true)
+    assert.equal(focusedAfter.length, 1, 'focused tab retains its capsule')
+    assert.equal(focusedAfter[0].seq, 30)
+
+    // Unfocused/hidden tab removes the duplicate (tag, 30) capsule.
+    const unfocusedAfter = reconcileRemoteSeen([dupItem, otherTagItem], 'tag-concurrent', 30, false)
+    assert.equal(unfocusedAfter.length, 1, 'unfocused tab drops duplicate (tag, seq) capsule')
+    assert.equal(unfocusedAfter[0].tag, 'tag-other', 'unrelated tag is preserved')
+
+    // Unfocused tab preserves a strictly newer seq on the same tag.
+    const unfocusedNewer = reconcileRemoteSeen([newerItem], 'tag-concurrent', 30, false)
+    assert.equal(unfocusedNewer.length, 1, 'unfocused tab does not drop newer seq')
+    assert.equal(unfocusedNewer[0].seq, 31)
+  }
+
+  // Round-2 Fix 2 regression (real sw.js):
+  // An existing OS "needs" notification for tag-stale-os is active.
+  // 1) Page displays done(seq=3, replace=true) and sends inpage_seen(tag, 3)
+  //    to SW -> SW immediately closes the stale OS notification.
+  // 2) If a stale OS notification is still present when a delayed push
+  //    needs(seq=2) arrives at SW (even after SW restart from Cache Storage),
+  //    SW closes it too while still suppressing the push and NOT broadcasting
+  //    inpage-alert-dismiss to wipe out the page's active done(seq=3) pill.
+  {
+    const shared = new Map()
+    const posted = []
+    const focused = {
+      url: 'https://corral.test/agents?s=s1&pane=p0',
+      focused: true,
+      visibilityState: 'visible',
+      postMessage(msg, transfer = []) {
+        posted.push(msg)
+        if (msg.t === 'inpage-alert' && transfer[0]) transfer[0].postMessage(true)
+      },
+    }
+    let closedCount = 0
+    const activeNotes = [
+      {
+        tag: 'tag-stale-os',
+        close() {
+          closedCount++
+        },
+      },
+    ]
+    const swStale = loadRealSw({ clients: [focused], sharedCaches: shared, existingNotifications: activeNotes })
+    await swStale.emitMessage({ t: 'inpage_seen', tag: 'tag-stale-os', seq: 3 })
+    assert.equal(closedCount, 1, 'recordInPageSeen closes existing stale OS notification for tag')
+
+    // Simulate SW restart with a lingering OS notification when delayed needs(seq=2) arrives.
+    const lingering = [
+      {
+        tag: 'tag-stale-os',
+        close() {
+          closedCount++
+        },
+      },
+    ]
+    const swAfterRestart = loadRealSw({ clients: [focused], sharedCaches: shared, existingNotifications: lingering })
+    await swAfterRestart.emitPush({
+      title: 'Approval needed: Delayed',
+      title_zh: '需要批准：迟到',
+      url: '/agents?s=s1&pane=p8',
+      tag: 'tag-stale-os',
+      kind: 'needs',
+      seq: 2,
+    })
+    assert.equal(closedCount, 2, 'inpage_seen push suppression also closes lingering stale OS notification')
+    assert.equal(swAfterRestart.shown.length, 0, 'delayed needs(seq=2) does not show a new OS notification')
+    assert.equal(posted.length, 0, 'delayed needs(seq=2) does not broadcast inpage-alert or inpage-alert-dismiss')
+  }
 }
 
 // 5. Fix 6 regression: capsule anchor avoids ALL page header controls (search
@@ -944,8 +1038,10 @@ function loadRealSw({ clients = [], sharedCaches = null } = {}) {
     'All dismiss paths in InPageAlerts must pass seq to dismissByTag',
   )
   assert.ok(
-    inPageSource.includes('forwardSeenToSw(') && inPageSource.includes('new BroadcastChannel(INPAGE_SYNC_CHANNEL)'),
-    'InPageAlerts must share seen (tag, seq) with Service Worker and sibling tabs',
+    inPageSource.includes('forwardSeenToSw(') &&
+      inPageSource.includes('new BroadcastChannel(INPAGE_SYNC_CHANNEL)') &&
+      inPageSource.includes('reconcileRemoteSeen(xs, msg.tag, msg.seq, false)'),
+    'InPageAlerts must share seen (tag, seq) with Service Worker and reconcile concurrent duplicates on unfocused tabs',
   )
 }
 

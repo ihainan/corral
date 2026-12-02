@@ -150,10 +150,29 @@ self.addEventListener('message', (e) => {
   }
 })
 
+async function closeExistingNotifications(tag) {
+  if (!tag) return
+  try {
+    if (typeof self.registration.getNotifications === 'function') {
+      const existing = await self.registration.getNotifications({ tag })
+      for (const item of existing) {
+        try {
+          item.close()
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
 // recordInPageSeen marks (tag, rawSeq) as already displayed/covered in a
 // focused tab of this browser (in memory + Cache Storage) so a matching or
 // older push arriving later — even after switching tabs — is suppressed
-// without forwarding or showing an OS banner.
+// without forwarding or showing an OS banner, and closes any stale OS
+// notification still shown for the same tag.
 async function recordInPageSeen(tag, rawSeq) {
   if (!tag || typeof rawSeq !== 'number') return
   const seq = micro(rawSeq)
@@ -190,6 +209,7 @@ async function recordInPageSeen(tag, rawSeq) {
   seen.delete(tag)
   seen.set(tag, keep)
   if (seen.size > ALERTS_KEPT) seen.delete(seen.keys().next().value)
+  await closeExistingNotifications(tag)
 }
 
 // recordDismiss marks tag as handled up to rawSeq in both in-memory seen and
@@ -376,20 +396,7 @@ async function showAlert(pushed) {
   // MUST NOT broadcast inpage-alert-dismiss back to pages, which could delete
   // a valid pill on the page (such as an active done or newer needs alert).
   if (n.dismissed) {
-    try {
-      if (tag && typeof self.registration.getNotifications === 'function') {
-        const existing = await self.registration.getNotifications({ tag })
-        for (const item of existing) {
-          try {
-            item.close()
-          } catch {
-            /* ignore */
-          }
-        }
-      }
-    } catch {
-      /* ignore */
-    }
+    await closeExistingNotifications(tag)
     if (requiresSystemNotificationWhenFocused(self.navigator)) {
       return showSilentAndClose(title, '', tag, url)
     }
@@ -397,9 +404,11 @@ async function showAlert(pushed) {
   }
 
   // A push whose (tag, seq) was already displayed/covered in a focused tab of
-  // this browser (recorded via inpage_seen): suppress directly without
-  // forwarding to another tab or showing a duplicate OS notification.
+  // this browser (recorded via inpage_seen): close any stale OS notification
+  // for this tag and suppress directly without forwarding to another tab or
+  // showing a duplicate OS notification.
   if (n.seenInPage) {
+    await closeExistingNotifications(tag)
     if (requiresSystemNotificationWhenFocused(self.navigator)) {
       return showSilentAndClose(title, '', tag, url)
     }
