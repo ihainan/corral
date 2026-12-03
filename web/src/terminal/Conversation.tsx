@@ -2267,10 +2267,30 @@ export function ConversationView({
           onSide={sideBind && !head ? () => setBtwShown(sideIdent) : undefined} // (on the workbench: in the header's menu)
         />
     ) : null
+  const openTaskIds = useMemo(() => {
+    const ids = new Set<string>()
+    if (bgCmd?.id) {
+      ids.add(bgCmd.id)
+      const resolved = resolveBgCmdPanel({
+        bgCmd,
+        running: runningItems,
+        endedCmds: convo.endedCmds,
+        hostCmds: bgLiveCmds,
+        agentTasks: agent?.tasks,
+        entries: convo.entries,
+        sessionCwd: agent?.cwd,
+      })
+      if (resolved.item.id) ids.add(resolved.item.id)
+    }
+    for (const s of subs ?? []) {
+      if (s.agent) ids.add(s.agent)
+    }
+    return ids.size > 0 ? ids : undefined
+  }, [bgCmd, subs, runningItems, convo.endedCmds, bgLiveCmds, agent?.tasks, convo.entries, agent?.cwd])
   const sideNode = sideShown ? (
     <>
       <nav className="convo-side" aria-label={t('convo.agents')} style={{ width: sideWidth }} ref={sideEl}>
-        <AgentList rows={rows} menus query={sideQuery} onQuery={setSideQuery} search={searchAsked} onSearchLeft={() => setSearchAsked(0)} hint={!isTouchOnly} compact showNew />
+        <AgentList rows={rows} menus query={sideQuery} onQuery={setSideQuery} search={searchAsked} onSearchLeft={() => setSearchAsked(0)} hint={!isTouchOnly} compact showNew openTaskIds={openTaskIds} />
         {!isTouchOnly && (
           <div className="convo-side-foot">
             <button type="button" className="icon-btn convo-side-foot-ic convo-side-foot-settings" onClick={() => openSettingsModal('chat')} aria-label={t('nav.settings')} title={`${t('nav.settings')} (${mac ? '⌘,' : 'Ctrl+,'})`}>
@@ -2669,6 +2689,7 @@ export function ConversationView({
                 live={bgSummary.live}
                 ended={bgSummary.ended}
                 overflowCount={bgOverflowCount}
+                openTaskIds={openTaskIds}
                 onOpen={openBgTask}
                 close={() => setBgSheet(false)}
               />
@@ -3065,7 +3086,7 @@ export function ConversationView({
         />
       )}
       </div>
-      {picking && side && <Picker rows={rows} onClose={unpick} searchFirst={picking === 'search'} showHintBanner={!sideShown} />}
+      {picking && side && <Picker rows={rows} onClose={unpick} searchFirst={picking === 'search'} showHintBanner={!sideShown} openTaskIds={openTaskIds} />}
     </div>
     </FileLinkOf.Provider>
     </CodeSpanOf.Provider>
@@ -5592,7 +5613,7 @@ export function ListOrderMenu() {
   )
 }
 
-export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery, search, showSearch, onSearchLeft, hint, compact, showNew, showHintBanner = true, highlightCurrent, tools, empty }: { rows: ConvoListRow[]; menus?: boolean; onPicked?: () => void; placed?: Map<string, ConvoListRow>; query?: string; onQuery?: (q: string) => void; search?: number; showSearch?: boolean; onSearchLeft?: () => void; hint?: boolean; compact?: boolean; showNew?: boolean; showHintBanner?: boolean; highlightCurrent?: boolean; tools?: ReactNode; empty?: ReactNode }) {
+export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery, search, showSearch, onSearchLeft, hint, compact, showNew, showHintBanner = true, highlightCurrent, tools, empty, openTaskIds }: { rows: ConvoListRow[]; menus?: boolean; onPicked?: () => void; placed?: Map<string, ConvoListRow>; query?: string; onQuery?: (q: string) => void; search?: number; showSearch?: boolean; onSearchLeft?: () => void; hint?: boolean; compact?: boolean; showNew?: boolean; showHintBanner?: boolean; highlightCurrent?: boolean; tools?: ReactNode; empty?: ReactNode; openTaskIds?: ReadonlySet<string> }) {
   const wbList = useWorkbench()
   const sideBanner = useCorraldSideBanner()
   // (compact: one line a row, its name, the session's title in grey after it, its
@@ -6410,7 +6431,8 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
               ? kidsInList.filter((k) => k.current || k.inSplit || isLiveBlocked(k))
               : kidsInList
             const mergedChildren = mergeAndSortChildren(rawVisibleKids, rawVisibleTasks)
-            const idleSplit = !isParentCollapsed && !query.trim() ? splitIdleChildEntries(mergedChildren, isIdleOpen) : null
+            const rowOpenTasks = r.current ? openTaskIds : undefined
+            const idleSplit = !isParentCollapsed && !query.trim() ? splitIdleChildEntries(mergedChildren, isIdleOpen, { openTaskIds: rowOpenTasks }) : null
             const visibleChildren = idleSplit ? idleSplit.visible : mergedChildren
             const foldedIdleCount = idleSplit ? idleSplit.foldedCount : 0
             const canCollapseIdle = !!idleSplit && isIdleOpen && idleSplit.foldableCount > IDLE_CHILDREN_KEEP
@@ -6932,7 +6954,7 @@ export function ListSearch({ value, onChange, focus, onLeft, hint, onNav }: { va
 // bottom on a phone. Its rows stay where they were when it opened: statuses
 // changing meanwhile do not move them under the finger (what they say is
 // current; one gone goes, one new comes in).
-function Picker({ rows, onClose, searchFirst, showHintBanner = true }: { rows: ConvoListRow[]; onClose: () => void; searchFirst?: boolean; showHintBanner?: boolean }) {
+function Picker({ rows, onClose, searchFirst, showHintBanner = true, openTaskIds }: { rows: ConvoListRow[]; onClose: () => void; searchFirst?: boolean; showHintBanner?: boolean; openTaskIds?: ReadonlySet<string> }) {
   const [first] = useState(() => new Map(rows.map((r) => [r.key, asHeld(r)])))
   const box = useRef<HTMLDivElement>(null)
   // (Once, when it opens: focus moved on in it stays where it was moved.)
@@ -6994,7 +7016,7 @@ function Picker({ rows, onClose, searchFirst, showHintBanner = true }: { rows: C
             </button>
           </div>
         )}
-        <AgentList rows={rows} placed={first} onPicked={onClose} showSearch={searchFirst || !isTouchOnly} compact showNew showHintBanner={showHintBanner} highlightCurrent />
+        <AgentList rows={rows} placed={first} onPicked={onClose} showSearch={searchFirst || !isTouchOnly} compact showNew showHintBanner={showHintBanner} highlightCurrent openTaskIds={openTaskIds} />
         {!isTouchOnly && (
           <div className="convo-picker-foot" aria-hidden="true">
             <span>

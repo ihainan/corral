@@ -326,11 +326,11 @@ export function rowFailedOf(
   return (!r.lost && !r.bg && (st === 'done' || st === 'idle') && r.a.failed) || undefined
 }
 
-// Idle child row folding under an expanded parent: when more than 2 idle/ended,
+// Idle/ended child row folding under an expanded parent: ALL idle/done
 // non-current, non-split, non-pinned, non-failed, non-working, non-blocked
-// children exist, keep the 2 most recently finished/active ones visible and
-// fold the older ones into one expandable row.
-export const IDLE_CHILDREN_KEEP = 2
+// subagent children and ALL normally ended (non-failed, non-open) background
+// tasks fold immediately into one expandable row (keep 0 outside).
+export const IDLE_CHILDREN_KEEP = 0
 
 export const idleFoldKey = (parentKey: string) => `idle-fold:${parentKey}`
 
@@ -350,6 +350,7 @@ const taskFoldRecency = (t: RowTask): number =>
   t.endedAt && t.endedAt > 0 ? t.endedAt : t.since && t.since > 0 ? t.since : 0
 
 function pickNewestFoldableIndices(foldables: readonly { index: number; recency: number }[], keep: number): Set<number> {
+  if (keep <= 0) return new Set<number>()
   const ranked = [...foldables].sort((a, b) => b.recency - a.recency || b.index - a.index)
   const kept = new Set<number>()
   for (let i = 0; i < Math.min(keep, ranked.length); i++) kept.add(ranked[i].index)
@@ -410,8 +411,19 @@ export function mergeAndSortChildren(kids: readonly ConvoListRow[], tasks: reado
   })
 }
 
-export const isFoldableChildEntry = (e: ChildRowEntry): boolean =>
-  e.kind === 'row' ? isFoldableIdleChild(e.row) : isFoldableIdleTask(e.task)
+export interface IdleFoldOpts {
+  /** Task IDs currently opened in the side panel (BgPanel / SubPanel) that must not be folded. */
+  openTaskIds?: ReadonlySet<string> | readonly string[]
+}
+
+function toTaskIdSet(ids?: ReadonlySet<string> | readonly string[]): ReadonlySet<string> | undefined {
+  if (!ids) return undefined
+  if (Array.isArray(ids)) return ids.length > 0 ? new Set(ids) : undefined
+  return (ids as ReadonlySet<string>).size > 0 ? (ids as ReadonlySet<string>) : undefined
+}
+
+export const isFoldableChildEntry = (e: ChildRowEntry, openTaskIds?: ReadonlySet<string> | readonly string[]): boolean =>
+  e.kind === 'row' ? isFoldableIdleChild(e.row) : isFoldableIdleTask(e.task, openTaskIds)
 
 const childEntryFoldRecency = (e: ChildRowEntry): number =>
   e.kind === 'row' ? rowFoldRecency(e.row) : taskFoldRecency(e.task)
@@ -435,6 +447,7 @@ export function idleFoldLabelKey(cmdCount: number, agentCount: number, expanded:
 export function splitIdleChildEntries(
   entries: readonly ChildRowEntry[],
   expanded: boolean,
+  opts?: IdleFoldOpts,
 ): {
   visible: ChildRowEntry[]
   folded: ChildRowEntry[]
@@ -447,12 +460,13 @@ export function splitIdleChildEntries(
   foldableCmdCount: number
   foldableAgentCount: number
 } {
+  const openSet = toTaskIdSet(opts?.openTaskIds)
   const foldables: { index: number; recency: number }[] = []
   let foldableCmdCount = 0
   let foldableAgentCount = 0
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i]
-    if (!isFoldableChildEntry(e)) continue
+    if (!isFoldableChildEntry(e, openSet)) continue
     foldables.push({ index: i, recency: childEntryFoldRecency(e) })
     if (isCmdChildEntry(e)) foldableCmdCount++
     else foldableAgentCount++
@@ -479,7 +493,7 @@ export function splitIdleChildEntries(
   let collapsibleAgentCount = 0
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i]
-    if (!isFoldableChildEntry(e) || keepIdx.has(i)) {
+    if (!isFoldableChildEntry(e, openSet) || keepIdx.has(i)) {
       visible.push(e)
     } else {
       if (isCmdChildEntry(e)) collapsibleCmdCount++
@@ -502,20 +516,28 @@ export function splitIdleChildEntries(
   }
 }
 
-// Ended background child tasks (live === false) share the exact same
-// IDLE_CHILDREN_KEEP folding threshold as idle herdr subagent children.
-export const isFoldableIdleTask = (x: RowTask): boolean => x.live === false
+// Normally ended background child tasks (live === false) fold immediately once
+// finished, except failed tasks (status === 'failed' or non-zero exit code) and
+// tasks currently opened in the detail panel.
+export function isFoldableIdleTask(x: RowTask, openTaskIds?: ReadonlySet<string> | readonly string[]): boolean {
+  if (x.live !== false) return false
+  if (x.status === 'failed' || (x.code !== undefined && x.code !== 0)) return false
+  const openSet = toTaskIdSet(openTaskIds)
+  if (openSet?.has(x.id)) return false
+  return true
+}
 
 export function splitIdleChildRows(
   kids: readonly ConvoListRow[],
   tasks: readonly RowTask[],
   expanded: boolean,
+  opts?: IdleFoldOpts,
 ): { visibleTasks: RowTask[]; visibleKids: ConvoListRow[]; foldedCount: number; foldableCount: number } {
   const entries: ChildRowEntry[] = [
     ...tasks.map((task): ChildRowEntry => ({ kind: 'task', task })),
     ...kids.map((row): ChildRowEntry => ({ kind: 'row', row })),
   ]
-  const res = splitIdleChildEntries(entries, expanded)
+  const res = splitIdleChildEntries(entries, expanded, opts)
   const visibleTasks: RowTask[] = []
   const visibleKids: ConvoListRow[] = []
   for (const e of res.visible) {

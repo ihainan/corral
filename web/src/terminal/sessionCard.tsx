@@ -309,6 +309,7 @@ export function BgTasksList({
   live,
   ended,
   overflowCount = 0,
+  openTaskIds,
   onOpen,
   close,
   heading,
@@ -316,6 +317,7 @@ export function BgTasksList({
   live: readonly RowTask[]
   ended: readonly RowTask[]
   overflowCount?: number
+  openTaskIds?: ReadonlySet<string>
   onOpen: (task: RowTask) => void
   close: () => void
   heading?: boolean
@@ -323,7 +325,7 @@ export function BgTasksList({
   const [endedOpen, setEndedOpen] = useState(false)
   const now = Date.now()
   const sortedEnded = useMemo(() => mergeAndSortChildren([], ended), [ended])
-  const endedSplit = useMemo(() => splitIdleChildEntries(sortedEnded, endedOpen), [sortedEnded, endedOpen])
+  const endedSplit = useMemo(() => splitIdleChildEntries(sortedEnded, endedOpen, { openTaskIds }), [sortedEnded, endedOpen, openTaskIds])
   const visibleEnded = useMemo(
     () => endedSplit.visible.map((e) => (e as Extract<ChildRowEntry, { kind: 'task' }>).task),
     [endedSplit.visible],

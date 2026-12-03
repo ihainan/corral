@@ -159,17 +159,17 @@ for (const state of ['working', 'blocked', 'idle']) {
   assert.equal(mergeRowTasks(herdrTasks, convoRunning, { blocked: true }), undefined)
 }
 
-// 3. Ended folding rule in read-only list matches AgentList (IDLE_CHILDREN_KEEP = 2).
+// 3. Ended folding rule in read-only list matches AgentList (IDLE_CHILDREN_KEEP = 0: all normally ended fold).
 {
   const { herdrTasks, convoRunning, endedCmds } = makeSharedFixture()
   const bg = resolveAgentBgTasks({ herdrTasks, convoRunning, endedCmds })
   const sortedEnded = mergeAndSortChildren([], bg.ended)
   const collapsed = splitIdleChildEntries(sortedEnded, false)
-  assert.equal(collapsed.visible.length, 2, 'keeps newest 2 ended commands visible')
-  assert.equal(collapsed.foldedCount, 1, 'folds oldest 1 ended command')
+  assert.equal(collapsed.visible.length, 0, 'all normally ended commands fold immediately')
+  assert.equal(collapsed.foldedCount, 3, 'folds all 3 ended commands')
   assert.equal(
     idleFoldLabelKey(collapsed.foldedCmdCount, collapsed.foldedAgentCount, false),
-    'convo.lineage.idleFoldCmds1',
+    'convo.lineage.idleFoldCmds',
   )
   const expanded = splitIdleChildEntries(sortedEnded, true)
   assert.equal(expanded.visible.length, 3, 'expanding reveals all ended commands')
