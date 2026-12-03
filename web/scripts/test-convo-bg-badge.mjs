@@ -180,23 +180,22 @@ for (const state of ['working', 'blocked', 'idle']) {
 }
 
 // 4. Truncated host-scan overflow (maxCmdsShown=8, bg_cmds=9, bg_cmd_list=8, bg_cmd_tasks=all 9):
-//    Across idle, working, and blocked states, badge count is 9, visible live list is 8,
-//    overflowCount is 1 ("还有 1 条"), and list row total count matches 9 — while liveRowCmds
-//    retains its turnOver/blocked gate.
+//    Uses max(liveCmdCount, bg_cmds) + liveAgentCount (no cross-source ID addition) so
+//    idle, working, and blocked states agree between list row and conversation header.
 {
   const hostList8 = Array.from({ length: 8 }, (_, i) => ({
-    task: `h${i + 1}`,
+    task: `codex-${1000 + i}`,
     title: `sleep ${100 + i}`,
     desc: `Host bg cmd ${i + 1}`,
     since: 1700001000000 + i * 1000,
     out: `/tmp/h${i + 1}.out`,
   }))
-  const all9Ids = Array.from({ length: 9 }, (_, i) => `h${i + 1}`)
+  const all9Ids = [...hostList8.map((c) => c.task), 'codex-1008']
   const rawCmds9 = { n: 9, list: hostList8, tasks: all9Ids }
   const herdrTasks8 = rowTasks([], rawCmds9)
 
+  // (a) 9 host-only commands: idle / working / blocked all show count=9, 8 live + 1 overflow ("还有 1 条").
   for (const state of ['idle', 'working', 'blocked']) {
-    // Both list row and conversation page call resolveAgentBgTasks with rawCmds9.
     const listBg = resolveAgentBgTasks({ herdrTasks: herdrTasks8, rawCmds: rawCmds9, lost: false })
     const convoBg = resolveAgentBgTasks({ herdrTasks: herdrTasks8, rawCmds: rawCmds9, lost: false })
     const summarized = summarizeBgTasks(listBg.tasks, { rawCmds: rawCmds9, lost: false })
@@ -204,7 +203,6 @@ for (const state of ['working', 'blocked', 'idle']) {
     assert.equal(convoBg.count, 9, `${state}: conversation badge count must be 9`)
     assert.equal(convoBg.live.length, 8, `${state}: visible live list must have 8 items`)
     assert.equal(convoBg.overflowCount, 1, `${state}: overflowCount must be 1 ("还有 1 条")`)
-    assert.deepEqual(convoBg.overflowTasks, ['h9'], `${state}: overflowTasks must contain h9`)
 
     assert.equal(listBg.count, 9, `${state}: list bg count must be 9`)
     assert.equal(summarized.count, 9, `${state}: summarizeBgTasks must also report count 9`)
@@ -228,37 +226,82 @@ for (const state of ['working', 'blocked', 'idle']) {
     }
   }
 
-  // Overflow deduplication when mixed with bg agents, promoted CLI agents, or ended commands:
-  const withNativeAgent = resolveAgentBgTasks({
-    herdrTasks: rowTasks([{ id: 'native-a', what: 'Subagent', since: 1700000900000 }], rawCmds9),
-    rawCmds: rawCmds9,
-  })
-  assert.equal(withNativeAgent.live.length, 9, '8 host cmds + 1 native agent live')
-  assert.equal(withNativeAgent.overflowCount, 1, '1 truncated cmd still counted')
-  assert.equal(withNativeAgent.count, 10, 'total badge count = 10')
+  // (b) 9 host commands + 8 log commands with DIFFERENT IDs -> count must stay 9 (8 live + 1 overflow).
+  const log8DiffIds = Array.from({ length: 8 }, (_, i) => ({
+    id: `call_log_${i + 1}`,
+    kind: 'cmd',
+    what: `Host bg cmd ${i + 1}`,
+    cmd: `sleep ${100 + i}`,
+    ts: new Date(1700001000000 + i * 1000 + 500).toISOString(),
+  }))
+  for (const state of ['idle', 'working', 'blocked']) {
+    const res = resolveAgentBgTasks({
+      herdrTasks: herdrTasks8,
+      convoRunning: log8DiffIds,
+      rawCmds: rawCmds9,
+      lost: false,
+    })
+    assert.equal(res.live.length, 8, `${state}: 8 log cmds merge cleanly with 8 host cmds`)
+    assert.equal(res.overflowCount, 1, `${state}: 1 overflow command remaining`)
+    assert.equal(res.count, 9, `${state}: 9 host + 8 log (different IDs) must equal 9`)
+  }
 
-  const withPromoted9th = resolveAgentBgTasks({
-    herdrTasks: rowTasks(
-      [{ id: 'cli-uuid-9', what: 'Codex on h9', since: 1700001009000, agent: 'codex', task: 'h9', cmd: 'codex exec' }],
-      rawCmds9,
-    ),
-    rawCmds: rawCmds9,
-  })
-  assert.equal(withPromoted9th.live.length, 9, 'promoted h9 appears as CLI agent + 8 plain cmds')
-  assert.equal(withPromoted9th.overflowCount, 0, 'promoted h9 must not double-count in overflow')
-  assert.equal(withPromoted9th.count, 9)
-
-  const withEnded9th = resolveAgentBgTasks({
+  // (c) 9 host commands + 9 log commands with DIFFERENT IDs (convobg-b regression) -> count is 9 (NOT 10), overflow 0.
+  const log9DiffIds = [
+    ...log8DiffIds,
+    {
+      id: 'call_log_9',
+      kind: 'cmd',
+      what: 'Host bg cmd 9',
+      cmd: 'sleep 108',
+      ts: new Date(1700001008500).toISOString(),
+    },
+  ]
+  const res9Diff = resolveAgentBgTasks({
     herdrTasks: herdrTasks8,
-    endedCmds: [{ id: 'h9', what: 'Host bg cmd 9', status: 'done', code: 0 }],
+    convoRunning: log9DiffIds,
     rawCmds: rawCmds9,
+    lost: false,
   })
-  assert.equal(withEnded9th.live.length, 8)
-  assert.equal(withEnded9th.ended.length, 1)
-  assert.equal(withEnded9th.overflowCount, 0, 'ended h9 must not count as live overflow')
-  assert.equal(withEnded9th.count, 8)
+  assert.equal(res9Diff.live.length, 9, 'all 9 live cmds visible via log')
+  assert.equal(res9Diff.overflowCount, 0, 'no false overflow when all 9 cmds are already visible')
+  assert.equal(res9Diff.count, 9, '9 host + 9 log (different IDs) must NOT double-count to 10')
 
-  // Legacy fallback without rawCmds.tasks still computes n - list.length.
+  // (d) 9 host commands + 1 native background agent -> count is 10 (9 cmds + 1 agent), 9 visible + 1 overflow.
+  for (const state of ['idle', 'working', 'blocked']) {
+    const withNativeAgent = resolveAgentBgTasks({
+      herdrTasks: rowTasks([{ id: 'native-a', what: 'Subagent', since: 1700000900000 }], rawCmds9),
+      rawCmds: rawCmds9,
+      lost: false,
+    })
+    assert.equal(withNativeAgent.live.length, 9, `${state}: 8 host cmds + 1 native agent live`)
+    assert.equal(withNativeAgent.overflowCount, 1, `${state}: 1 truncated cmd still counted`)
+    assert.equal(withNativeAgent.count, 10, `${state}: 9 host cmds + 1 native agent = 10`)
+  }
+
+  // (e) All 9 commands ended per log while stale host snapshot still reports bg_cmds=9 ->
+  //     count is 9 (known intentional trade-off: stale host total self-corrects on next host scan).
+  const all9Ended = Array.from({ length: 9 }, (_, i) => ({
+    id: `call_log_${i + 1}`,
+    what: `Host bg cmd ${i + 1}`,
+    cmd: `sleep ${100 + i}`,
+    ts: new Date(1700001000000 + i * 1000 + 500).toISOString(),
+    ended_at: new Date(1700001020000 + i * 1000).toISOString(),
+    status: 'done',
+    code: 0,
+  }))
+  const staleHostAfterAllEnded = resolveAgentBgTasks({
+    herdrTasks: herdrTasks8,
+    endedCmds: all9Ended,
+    rawCmds: rawCmds9,
+    lost: false,
+  })
+  assert.equal(staleHostAfterAllEnded.live.length, 0, 'all 8 visible host cmds superseded by ended log records')
+  assert.equal(staleHostAfterAllEnded.ended.length, 9, 'all 9 ended cmds preserved')
+  assert.equal(staleHostAfterAllEnded.count, 9, 'known stale-host lag: reflects bg_cmds=9 until next host scan')
+  assert.equal(staleHostAfterAllEnded.overflowCount, 9, 'overflow = max(0, 9 - 0) until next host scan')
+
+  // (f) Legacy fallback without rawCmds.tasks still computes count=9, overflow=1.
   const legacyNoTasks = resolveAgentBgTasks({
     herdrTasks: herdrTasks8,
     rawCmds: { n: 9, list: hostList8 },

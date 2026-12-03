@@ -410,70 +410,51 @@ export interface AgentBgTasks {
   live: RowTask[]
   ended: RowTask[]
   overflowCount: number
-  overflowTasks: string[]
   count: number
 }
 
-function computeBgCmdOverflow(
-  mergedTasks: readonly RowTask[] | undefined,
-  rawCmds: RowCmds | undefined,
-  endedCmds?: readonly EndedCmdLike[],
-): { overflowCount: number; overflowTasks: string[] } {
-  if (!rawCmds) return { overflowCount: 0, overflowTasks: [] }
-  const liveCmdIds = new Set((mergedTasks ?? []).filter((x) => x.kind === 'cmd' && x.live !== false).map((x) => x.id))
-  const promotedIds = new Set(
-    (mergedTasks ?? []).filter((x) => x.kind === 'agent' && !!x.agent && !!x.task).map((x) => x.task!),
-  )
-  const endedIds = new Set([
-    ...(endedCmds ?? []).map((e) => e.id).filter(Boolean),
-    ...(mergedTasks ?? []).filter((x) => x.kind === 'cmd' && x.live === false).map((x) => x.id),
-  ])
-  const rawListIds = new Set((rawCmds.list ?? []).map((c) => c.task).filter(Boolean))
-
-  const overflowTasks: string[] = []
-  let overflowCount = 0
-  if (rawCmds.tasks?.length) {
-    const seenOverflow = new Set<string>()
-    for (const id of rawCmds.tasks) {
-      if (!id || rawListIds.has(id) || liveCmdIds.has(id) || promotedIds.has(id) || endedIds.has(id) || seenOverflow.has(id)) {
-        continue
-      }
-      seenOverflow.add(id)
-      overflowTasks.push(id)
-    }
-    overflowCount = overflowTasks.length
-  } else if (rawCmds.n > rawCmds.list.length) {
-    overflowCount = rawCmds.n - rawCmds.list.length
-  }
-  return { overflowCount, overflowTasks }
-}
-
 // summarizeBgTasks partitions a merged RowTask list into live background items
-// (running commands and kind==='agent' background tasks), ended items, and any
-// host-scanned overflow commands truncated beyond bg_cmd_list (maxCmdsShown=8),
-// with count === live.length + overflowCount. Shared by list rows and the
-// conversation view so both always agree on counts and entries.
+// (running commands and kind==='agent' background tasks) and ended items, and
+// derives total command count and overflow count without cross-source ID addition:
+//   cmdCount = max(liveCmdCount, rawCmds.n)
+//   overflowCount = max(0, cmdCount - liveCmdCount)
+//   count = cmdCount + liveAgentCount
+// Intentional trade-off: when commands have already ended in the conversation
+// log while the periodic host-scan snapshot (rawCmds.n) has not refreshed yet,
+// count/overflowCount may briefly show the stale host total and self-correct on
+// the next host scan. This prevents double-counting when host-scan and log IDs
+// differ across backend truncation (maxCmdsShown=8).
 export function summarizeBgTasks(
   tasks: readonly RowTask[] | undefined,
-  opts?: { rawCmds?: RowCmds; endedCmds?: readonly EndedCmdLike[]; lost?: boolean },
+  opts?: { rawCmds?: RowCmds; lost?: boolean },
 ): AgentBgTasks {
   if (opts?.lost) {
-    return { tasks: undefined, live: [], ended: [], overflowCount: 0, overflowTasks: [], count: 0 }
+    return { tasks: undefined, live: [], ended: [], overflowCount: 0, count: 0 }
   }
   const live: RowTask[] = []
   const ended: RowTask[] = []
+  let liveCmdCount = 0
+  let liveAgentCount = 0
   for (const x of tasks ?? []) {
-    if (x.live === false) ended.push(x)
-    else if (x.kind === 'cmd' || x.kind === 'agent') live.push(x)
+    if (x.live === false) {
+      ended.push(x)
+    } else if (x.kind === 'cmd') {
+      live.push(x)
+      liveCmdCount++
+    } else if (x.kind === 'agent') {
+      live.push(x)
+      liveAgentCount++
+    }
   }
-  const { overflowCount, overflowTasks } = computeBgCmdOverflow(tasks, opts?.rawCmds, opts?.endedCmds)
+  const hostCmdCount = Math.max(0, opts?.rawCmds?.n ?? 0)
+  const cmdCount = Math.max(liveCmdCount, hostCmdCount)
+  const overflowCount = Math.max(0, cmdCount - liveCmdCount)
   return {
     tasks: tasks?.length ? [...tasks] : undefined,
     live,
     ended,
     overflowCount,
-    overflowTasks,
-    count: live.length + overflowCount,
+    count: cmdCount + liveAgentCount,
   }
 }
 
@@ -483,7 +464,7 @@ export function summarizeBgTasks(
 // and the conversation header/sheet without altering liveRowCmds's turnOver gate.
 export function resolveAgentBgTasks(input: AgentBgTasksInput): AgentBgTasks {
   if (input.lost) {
-    return { tasks: undefined, live: [], ended: [], overflowCount: 0, overflowTasks: [], count: 0 }
+    return { tasks: undefined, live: [], ended: [], overflowCount: 0, count: 0 }
   }
   const merged = mergeRowTasks(input.herdrTasks, input.convoRunning, {
     lost: input.lost,
@@ -491,7 +472,6 @@ export function resolveAgentBgTasks(input: AgentBgTasksInput): AgentBgTasks {
   })
   return summarizeBgTasks(merged, {
     rawCmds: input.rawCmds,
-    endedCmds: input.endedCmds,
     lost: input.lost,
   })
 }
@@ -526,7 +506,29 @@ export function liveRowCmds(
 ): RowCmds | undefined {
   if (opts?.lost || opts?.blocked || opts?.turnOver === false) return undefined
   const liveCmds = (mergedTasks ?? []).filter((x) => x.kind === 'cmd' && x.live !== false)
-  const { overflowCount, overflowTasks } = computeBgCmdOverflow(mergedTasks, opts?.rawCmds, opts?.endedCmds)
+  const raw = opts?.rawCmds
+  const liveIds = new Set(liveCmds.map((x) => x.id))
+  const promotedIds = new Set(
+    (mergedTasks ?? []).filter((x) => x.kind === 'agent' && !!x.agent && !!x.task).map((x) => x.task!),
+  )
+  const endedIds = new Set((opts?.endedCmds ?? []).map((e) => e.id).filter(Boolean))
+  const rawListIds = new Set((raw?.list ?? []).map((c) => c.task).filter(Boolean))
+
+  const overflowTasks: string[] = []
+  let overflowCount = 0
+  if (raw?.tasks?.length) {
+    const seenOverflow = new Set<string>()
+    for (const id of raw.tasks) {
+      if (!id || rawListIds.has(id) || liveIds.has(id) || promotedIds.has(id) || endedIds.has(id) || seenOverflow.has(id)) {
+        continue
+      }
+      seenOverflow.add(id)
+      overflowTasks.push(id)
+    }
+    overflowCount = overflowTasks.length
+  } else if (raw && raw.n > raw.list.length) {
+    overflowCount = raw.n - raw.list.length
+  }
 
   const total = liveCmds.length + overflowCount
   if (total === 0) return undefined

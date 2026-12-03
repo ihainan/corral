@@ -909,7 +909,7 @@ export function ConversationView({
     () =>
       agent?.bgTasks ??
       (agent
-        ? summarizeBgTasks(agent.tasks, { rawCmds: agent.cmds, endedCmds: convo.endedCmds })
+        ? summarizeBgTasks(agent.tasks, { rawCmds: agent.cmds })
         : resolveAgentBgTasks({
             convoRunning: convo.status === 'ready' && !convo.failing ? convo.running : undefined,
             endedCmds: convo.status === 'ready' && !convo.failing ? convo.endedCmds : undefined,
@@ -926,9 +926,6 @@ export function ConversationView({
   const bgLiveCmds: RowCmds | undefined = useMemo(() => {
     const liveCmds = bgSummary.live.filter((x) => x.kind === 'cmd')
     if (!liveCmds.length && bgOverflowCount === 0) return hostCmds
-    const allTasks = bgSummary.overflowTasks.length
-      ? [...liveCmds.map((x) => x.id), ...bgSummary.overflowTasks]
-      : hostCmds?.tasks
     return {
       n: liveCmds.length + bgOverflowCount,
       list: liveCmds.map((x) => ({
@@ -938,9 +935,9 @@ export function ConversationView({
         since: x.since,
         out: x.out,
       })),
-      ...(allTasks?.length ? { tasks: allTasks } : {}),
+      ...(hostCmds?.tasks ? { tasks: hostCmds.tasks } : {}),
     }
-  }, [bgSummary.live, bgSummary.overflowTasks, bgOverflowCount, hostCmds])
+  }, [bgSummary.live, bgOverflowCount, hostCmds])
   const openBgTask = useCallback(
     (task: RowTask) => {
       if (task.kind === 'agent') {
