@@ -20,7 +20,7 @@ import { copyText, Dialog, DialogHead } from '../components/ui'
 import { duration } from './convoTime'
 import { AgentIcon } from './agentIcons'
 import type { ConvoTask } from './conversation'
-import type { RowCmds } from './agentOrder'
+import { IDLE_CHILDREN_KEEP, idleFoldLabelKey, mergeAndSortChildren, splitIdleChildEntries, type ChildRowEntry, type RowCmds, type RowTask } from './agentOrder'
 import {
   createPaneEnvRevealState,
   envCopyValue,
@@ -96,6 +96,9 @@ export interface CardData {
   // its turn over (11-15: the bar said "5 background commands", and which
   // was nowhere to be seen); those the log tells of already not again.
   cmds?: RowCmds
+  // Unified background tasks (running first, ended after) shared with the
+  // sidebar/mobile list so header counts and task entries stay identical.
+  bgTasks?: { live: RowTask[]; ended: RowTask[]; overflowCount?: number }
   tasks: ConvoTask[] | null
   ctx: { used: number; window?: number } | null
   model?: string
@@ -108,6 +111,7 @@ export interface CardActs {
   onChanges: (key: string, path?: string) => void
   onGitChanges?: (against: 'work' | 'base', base?: string) => void // (the Changes view: from the git counts)
   onRunning: (id: string) => void
+  onBgTask?: (task: RowTask) => void
   onDraft?: (text: string) => void // (words put in the composer, not sent)
 }
 
@@ -261,7 +265,7 @@ function usePaneEnv(sid: string, pane: string, enabled: boolean) {
 }
 
 // (more: it opens a view of its own, the Changes view — a chevron says so.)
-function Row({ icon, children, sub, onClick, title, more }: { icon: ReactNode; children: ReactNode; sub?: ReactNode; onClick?: () => void; title?: string; more?: boolean }) {
+function Row({ icon, children, sub, onClick, title, more, className }: { icon: ReactNode; children: ReactNode; sub?: ReactNode; onClick?: () => void; title?: string; more?: boolean; className?: string }) {
   const body = (
     <>
       <span className="scard-ic" aria-hidden="true">{icon}</span>
@@ -273,13 +277,123 @@ function Row({ icon, children, sub, onClick, title, more }: { icon: ReactNode; c
     </>
   )
   return onClick ? (
-    <button type="button" className="scard-row is-act" onClick={onClick} title={title}>
+    <button type="button" className={'scard-row is-act' + (className ? ' ' + className : '')} onClick={onClick} title={title}>
       {body}
     </button>
   ) : (
-    <div className="scard-row" title={title}>
+    <div className={'scard-row' + (className ? ' ' + className : '')} title={title}>
       {body}
     </div>
+  )
+}
+
+function endedTaskSub(x: RowTask): string {
+  const base =
+    x.status === 'failed'
+      ? x.code !== undefined && x.code !== 0
+        ? t('convo.bgStatusFailedCode', { code: x.code })
+        : t('convo.bgStatusFailed')
+      : x.status === 'stopped'
+        ? t('convo.bgStatusStopped')
+        : x.code !== undefined && x.code !== 0
+          ? t('convo.bgStatusEndedCode', { code: x.code })
+          : t('convo.bgStatusEnded')
+  const took = x.endedAt && x.since && x.endedAt >= x.since ? t('convo.bgTook', { for: duration(x.endedAt - x.since) }) : ''
+  return [base, took].filter(Boolean).join(' · ')
+}
+
+// Read-only list of an agent's background commands and background agents:
+// live items first, ended items after folded with the same IDLE_CHILDREN_KEEP
+// rule as AgentList. Reused by Dock Info / SessionCard and the phone bottom sheet.
+export function BgTasksList({
+  live,
+  ended,
+  overflowCount = 0,
+  onOpen,
+  close,
+  heading,
+}: {
+  live: readonly RowTask[]
+  ended: readonly RowTask[]
+  overflowCount?: number
+  onOpen: (task: RowTask) => void
+  close: () => void
+  heading?: boolean
+}) {
+  const [endedOpen, setEndedOpen] = useState(false)
+  const now = Date.now()
+  const sortedEnded = useMemo(() => mergeAndSortChildren([], ended), [ended])
+  const endedSplit = useMemo(() => splitIdleChildEntries(sortedEnded, endedOpen), [sortedEnded, endedOpen])
+  const visibleEnded = useMemo(
+    () => endedSplit.visible.map((e) => (e as Extract<ChildRowEntry, { kind: 'task' }>).task),
+    [endedSplit.visible],
+  )
+  const foldedCount = endedSplit.foldedCount
+  const canCollapseEnded = endedOpen && endedSplit.foldableCount > IDLE_CHILDREN_KEEP
+  const renderMain = (x: RowTask) =>
+    x.kind === 'cmd' && (!x.name || (x.cmd && x.name === x.cmd)) ? (
+      <code className="scard-one scard-cmd">{x.cmd || x.name || t('convo.bgCmd')}</code>
+    ) : (
+      <span className="scard-one">{x.name || x.cmd || t(x.kind === 'agent' ? 'convo.bgAgent' : 'convo.bgCmd')}</span>
+    )
+  const renderIcon = (x: RowTask) =>
+    x.kind === 'agent' ? (x.agent ? <AgentIcon program={x.agent} size={16} bare /> : <Bot size={16} />) : <SquareTerminal size={16} />
+  return (
+    <>
+      {heading && <h3 className="scard-head">{t('convo.bgListTitle')}</h3>}
+      {live.map((x) => (
+        <Row
+          key={(x.kind === 'agent' ? 'a:' + (x.agent ?? '') + ':' : 'c:') + x.id}
+          icon={renderIcon(x)}
+          onClick={() => {
+            close()
+            onOpen(x)
+          }}
+          title={x.cmd && x.cmd !== x.name ? x.cmd : x.name || undefined}
+          more
+          sub={
+            <span className="scard-bg-state is-live">
+              <span className="scard-bg-dot" aria-hidden="true" />
+              <span>{x.since ? t('convo.bgFor', { for: duration(Math.max(now - x.since, 0)) }) : t('convo.bgRunning')}</span>
+            </span>
+          }
+        >
+          {renderMain(x)}
+        </Row>
+      ))}
+      {visibleEnded.map((x) => (
+        <Row
+          key={'e:' + x.id}
+          className="is-ended"
+          icon={renderIcon(x)}
+          onClick={() => {
+            close()
+            onOpen(x)
+          }}
+          title={x.cmd && x.cmd !== x.name ? x.cmd : x.name || undefined}
+          more
+          sub={endedTaskSub(x)}
+        >
+          {renderMain(x)}
+        </Row>
+      ))}
+      {(foldedCount > 0 || canCollapseEnded) && (
+        <button
+          type="button"
+          className="scard-toggle scard-bg-fold"
+          aria-expanded={canCollapseEnded}
+          onClick={() => setEndedOpen((v) => !v)}
+        >
+          {canCollapseEnded ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+          <span>
+            {canCollapseEnded
+              ? t(idleFoldLabelKey(endedSplit.collapsibleCmdCount, endedSplit.collapsibleAgentCount, true))
+              : t(idleFoldLabelKey(endedSplit.foldedCmdCount, endedSplit.foldedAgentCount, false), { n: foldedCount })}
+          </span>
+        </button>
+      )}
+      {overflowCount > 0 && <p className="scard-dim scard-more">{t('convo.bgCmdsMore', { n: overflowCount })}</p>}
+    </>
   )
 }
 
@@ -460,31 +574,47 @@ export function CardBody({ data, acts, quota, close }: { data: CardData; acts: C
         </section>
       )}
 
-      {(data.running.length > 0 || procCmds.length > 0) && (
-        <section className="scard-sec" data-sec="running">
-          <h3 className="scard-head">{t('card.running')}</h3>
-          {data.running.map((r) => (
-            <Row key={r.id} icon={r.kind === 'agent' ? (r.agent ? <AgentIcon program={r.agent} size={16} bare /> : <Bot size={16} />) : <Terminal size={16} />} onClick={act(() => acts.onRunning(r.id))} sub={r.ts ? t('convo.bgFor', { for: duration(Math.max(now - Date.parse(r.ts), 0)) }) : undefined}>
-              <span className="scard-one">{r.what || t(r.kind === 'agent' ? 'convo.bgAgent' : 'convo.bgCmd')}</span>
-            </Row>
-          ))}
-          {procCmds.map((c, i) => (
-            <Row
-              key={c.task || i}
-              icon={<Terminal size={16} />}
-              onClick={c.task ? act(() => acts.onRunning(c.task!)) : undefined}
-              title={c.title || c.desc}
-              sub={c.since ? t('convo.bgFor', { for: duration(Math.max(now - c.since, 0)) }) : undefined}
-            >
-              {c.desc ? (
-                <span className="scard-one">{c.desc}</span>
-              ) : (
-                <code className="scard-one scard-cmd">{c.title || t('convo.bgCmd')}</code>
-              )}
-            </Row>
-          ))}
-          {procMore > 0 && <p className="scard-dim scard-more">{t('convo.bgCmdsMore', { n: procMore })}</p>}
-        </section>
+      {data.bgTasks ? (
+        (data.bgTasks.live.length > 0 || data.bgTasks.ended.length > 0) && (
+          <section className="scard-sec" data-sec="running">
+            <BgTasksList
+              key={data.sid + ':' + data.pane}
+              live={data.bgTasks.live}
+              ended={data.bgTasks.ended}
+              overflowCount={data.bgTasks.overflowCount}
+              onOpen={(task) => (acts.onBgTask ? acts.onBgTask(task) : acts.onRunning(task.id))}
+              close={close}
+              heading
+            />
+          </section>
+        )
+      ) : (
+        (data.running.length > 0 || procCmds.length > 0) && (
+          <section className="scard-sec" data-sec="running">
+            <h3 className="scard-head">{t('card.running')}</h3>
+            {data.running.map((r) => (
+              <Row key={r.id} icon={r.kind === 'agent' ? (r.agent ? <AgentIcon program={r.agent} size={16} bare /> : <Bot size={16} />) : <Terminal size={16} />} onClick={act(() => acts.onRunning(r.id))} sub={r.ts ? t('convo.bgFor', { for: duration(Math.max(now - Date.parse(r.ts), 0)) }) : undefined}>
+                <span className="scard-one">{r.what || t(r.kind === 'agent' ? 'convo.bgAgent' : 'convo.bgCmd')}</span>
+              </Row>
+            ))}
+            {procCmds.map((c, i) => (
+              <Row
+                key={c.task || i}
+                icon={<Terminal size={16} />}
+                onClick={c.task ? act(() => acts.onRunning(c.task!)) : undefined}
+                title={c.title || c.desc}
+                sub={c.since ? t('convo.bgFor', { for: duration(Math.max(now - c.since, 0)) }) : undefined}
+              >
+                {c.desc ? (
+                  <span className="scard-one">{c.desc}</span>
+                ) : (
+                  <code className="scard-one scard-cmd">{c.title || t('convo.bgCmd')}</code>
+                )}
+              </Row>
+            ))}
+            {procMore > 0 && <p className="scard-dim scard-more">{t('convo.bgCmdsMore', { n: procMore })}</p>}
+          </section>
+        )
       )}
 
       {data.tasks && data.tasks.length > 0 && (

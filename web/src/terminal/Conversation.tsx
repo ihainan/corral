@@ -11,7 +11,7 @@ import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { allChildrenByParent, asHeld, buildAgentGroups, childProgressOf, dayStart, FOLDED, foldAt, hasBgCli, IDLE_CHILDREN_KEEP, idleFoldKey, idleFoldLabelKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, showMobileChildProgress, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
 import { resolvePaneHeader } from './agentTabPolicy'
-import { agentStatusMark, buildWorkItems, conversationRunningItems, filterHostCmds, isHostTitleCut, resolveBgCmdPanel, stampAgeMs, type BgCmdExitInfo, type RedirectFile } from './sideState'
+import { agentStatusMark, buildWorkItems, conversationRunningItems, filterHostCmds, isHostTitleCut, resolveAgentBgTasks, resolveBgCmdPanel, stampAgeMs, summarizeBgTasks, type BgCmdExitInfo, type RedirectFile } from './sideState'
 import { copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
 import { setSuppressedAlertTargets } from '../components/inPageAlertSuppress'
 import { useCorraldSideBanner } from '../components/CorraldHintBanner'
@@ -52,7 +52,7 @@ import { ShowTerminal } from './showTerminal'
 import { FileTypeIcon } from './fileIcons'
 import { categoryIcon, stepIcon, taskIcon, ThinkIcon, WorkIcon } from './stepIcons'
 import { taskEventMeta, toolObjectIsCode } from './stepFormat'
-import { SessionCard, type CardActs, type CardData } from './sessionCard'
+import { BgTasksList, SessionCard, type CardActs, type CardData } from './sessionCard'
 import type { Convo, ConvoAnswer, ConvoCost, ConvoQuota, ConvoQuotaWindow, ConvoEntry, ConvoShell, ConvoHunk, ConvoMeta, ConvoPart, ConvoQueued, ConvoRunning, ConvoTask, ConvoTool, ConvoTrouble, ConvoEvent } from './conversation'
 import { agentName } from './askText'
 import { duration, hhmm, when } from './convoTime'
@@ -901,18 +901,65 @@ export function ConversationView({
     if (t.kind === 'agent') openSub({ agent: t.id, title: t.name || undefined, cli: t.agent, since: t.since })
     else openCmd({ id: t.id, kind: 'cmd', what: t.name, cmd: t.cmd || undefined, cmd_cut: t.cmd_cut, fromHost: t.fromHost, cwd: t.cwd, out: t.out, ts: t.since ? new Date(t.since).toISOString() : undefined })
   }, [taskAsked, active, convo.status, convo.of, openSub, openCmd])
-  // What it left running in the background, as its processes on the host
-  // say (its turn over; not said while it asks something): the bar counts
-  // them, the card lists them, and each opens as one of the log's would.
-  // Any task already promoted to a CLI subagent in runningItems is excluded
-  // from hostCmds so neither header counts nor SessionCard double-lists it.
+  // What it left running in the background: shared with the sidebar/phone list
+  // via resolveAgentBgTasks/summarizeBgTasks so header badge counts and entries
+  // match the list across working, blocked, and idle states.
+  const bgSummary = useMemo(
+    () =>
+      agent
+        ? summarizeBgTasks(agent.tasks)
+        : resolveAgentBgTasks({
+            convoRunning: convo.status === 'ready' && !convo.failing ? convo.running : undefined,
+            endedCmds: convo.status === 'ready' && !convo.failing ? convo.endedCmds : undefined,
+          }),
+    [agent, convo.status, convo.failing, convo.running, convo.endedCmds],
+  )
   const runningItems = useMemo(() => conversationRunningItems(convo.running, agent?.tasks), [convo.running, agent?.tasks])
   const hostCmds = useMemo(
     () => (agent?.cmds && agent.status !== 'blocked' ? filterHostCmds(agent.cmds, runningItems) : undefined),
     [agent?.cmds, agent?.status, runningItems],
   )
+  const bgOverflowCount = hostCmds ? Math.max(hostCmds.n - hostCmds.list.length, 0) : 0
+  const bgLiveCmds: RowCmds | undefined = useMemo(() => {
+    const liveCmds = bgSummary.live.filter((x) => x.kind === 'cmd')
+    if (!liveCmds.length) return hostCmds
+    return {
+      n: Math.max(liveCmds.length + bgOverflowCount, hostCmds?.n ?? 0),
+      list: liveCmds.map((x) => ({
+        task: x.id,
+        title: x.cmd || x.name || undefined,
+        desc: x.cmd && x.name && x.name !== x.cmd ? x.name : undefined,
+        since: x.since,
+        out: x.out,
+      })),
+      ...(hostCmds?.tasks ? { tasks: hostCmds.tasks } : {}),
+    }
+  }, [bgSummary.live, bgOverflowCount, hostCmds])
+  const openBgTask = useCallback(
+    (task: RowTask) => {
+      if (task.kind === 'agent') {
+        openSub({ agent: task.id, title: task.name || undefined, cli: task.agent, since: task.since })
+        return
+      }
+      const liveHit = runningItems.find((x) => x.kind === 'cmd' && x.id === task.id)
+      openCmd(
+        liveHit ?? {
+          id: task.id,
+          kind: 'cmd',
+          what: task.name,
+          cmd: task.cmd || undefined,
+          cmd_cut: task.cmd_cut,
+          fromHost: task.fromHost,
+          cwd: task.cwd,
+          out: task.out,
+          ts: task.since ? new Date(task.since).toISOString() : undefined,
+        },
+      )
+    },
+    [openSub, openCmd, runningItems],
+  )
   const hostCmd = (id: string): ConvoRunning | undefined => {
-    const c = hostCmds?.list.find((x) => x.task === id)
+    const c = bgLiveCmds?.list.find((x) => x.task === id)
     return c && { id, kind: 'cmd', what: c.desc || c.title || '', cmd: c.title || undefined, cmd_cut: isHostTitleCut(c.title) || undefined, fromHost: true, out: c.out, ts: c.since ? new Date(c.since).toISOString() : undefined }
   }
   // On a touch screen, a subagent's panel is a screen of its own: the phone's
@@ -953,7 +1000,7 @@ export function ConversationView({
   // (where they can be looked into) and commands — one after another from a
   // panel, whichever it is (11-14). By the log's ids only.
   const subsOk = !convo.bind?.agent || convo.bind.agent === 'claude' || convo.bind.agent === 'codex' || convo.bind.agent === 'agy'
-  const work = buildWorkItems(runningItems, hostCmds, { subsOk, isSubId, endedCmds: convo.endedCmds })
+  const work = buildWorkItems(runningItems, bgLiveCmds, { subsOk, isSubId, endedCmds: convo.endedCmds })
   const workNav = (id: string): WorkNav | undefined => {
     const i = work.findIndex((r) => r.id === id)
     if (i < 0 || work.length < 2) return undefined
@@ -1668,6 +1715,8 @@ export function ConversationView({
   const [keysShown, setKeysShown] = useState<'' | 'key' | 'menu' | 'side'>('')
   // The session card: shut, over the thread under its button, or a sheet from the bottom (narrow, or from the menu).
   const [card, setCard] = useState<'' | 'pop' | 'sheet'>('')
+  // Phone bottom sheet for the header's background tasks badge (tablet/desktop reuses Dock Info).
+  const [bgSheet, setBgSheet] = useState(false)
   const [gitChanges, setGitChanges] = useState<{ against: ChangesAgainst; base?: string } | null>(null) // (the Changes view, from the card)
   // A side question (Claude Code's /btw): of a Claude Code bound at a session
   // whose log there is to copy — not of one begun anew, with none yet.
@@ -1758,9 +1807,13 @@ export function ConversationView({
     setDockWState(v)
     keepDock({ width: v })
   }
-  useEffectOnChange(() => setGitChanges(null), [convo.of]) // (another agent's: not this one's changes)
+  useEffectOnChange(() => {
+    setGitChanges(null)
+    setBgSheet(false)
+  }, [convo.of]) // (another agent's: not this one's changes)
   const cardBtn = useRef<HTMLButtonElement>(null)
   if (card && !active) setCard('') // (behind a terminal tab: shut)
+  if (bgSheet && (!active || dockable)) setBgSheet(false)
   // (Over the thread under its button where the button is shown; else — narrow, the button hidden — a sheet.
   // Made narrow while open over the thread: a sheet then, not a card off the screen.)
   const cardMode = () => (cardBtn.current && cardBtn.current.getBoundingClientRect().width > 0 ? 'pop' : 'sheet')
@@ -1952,7 +2005,6 @@ export function ConversationView({
   if (working && lastUser && now >= lastUser && !compactIdle) workedFor = duration(now - lastUser)
   if (answered && waits) status = t('convo.answered')
   if (agent?.bg) status = t(agent.bg === 'running' ? 'convo.status.bg' : agent.bg === 'stale' ? 'convo.status.bgStale' : 'convo.status.working')
-  else if (hostCmds) status = hostCmds.n > 1 ? t('convo.bgCmds', { n: hostCmds.n }) : t('convo.bgCmds1')
   else if (compacting && working) status = t('convo.status.compacting')
   // (Its name as the list names its row — the workspace's or pane's name first, the
   // session's title under it — so the bar and the list say one thing: 11-13, the
@@ -2107,14 +2159,26 @@ export function ConversationView({
       setDockOpen(true)
     },
     onRunning: (id) => {
+      const taskHit = bgSummary.tasks?.find((x) => x.id === id)
+      if (taskHit) {
+        openBgTask(taskHit)
+        return
+      }
       const r = runningItems.find((x) => x.id === id) ?? hostCmd(id)
       if (!r) return
       if (r.kind === 'agent' && isSubId(r.id)) openSub({ agent: r.id, title: r.what, cli: r.agent, since: r.ts ? Date.parse(r.ts) || undefined : undefined })
       else openCmd(r)
     },
+    onBgTask: openBgTask,
     onDraft,
   }
-  const sessionCardData = convo.of && convo.status === 'ready' ? cardData(convo, list, mode, effort, hostCmds, runningItems) : null
+  const sessionCardData = convo.of && convo.status === 'ready'
+    ? cardData(convo, list, mode, effort, hostCmds, runningItems, {
+        live: bgSummary.live,
+        ended: bgSummary.ended,
+        overflowCount: bgOverflowCount,
+      })
+    : null
   const quotaWhere = convo.bind?.via || (convo.bind?.auth === 'bedrock' ? 'Amazon Bedrock' : convo.bind?.auth === 'vertex' ? 'Google Vertex AI' : '')
   const dockInfoVisible =
     active && dockable && dockOpen && !(changes && shownEdits) && !subs?.length && !bgCmd && dockTab === 'info'
@@ -2320,28 +2384,46 @@ export function ConversationView({
                     <>
                       {status}
                       {/* (How long: dropped where the bar is narrow, the name needing the room.) */}
-                      {workedFor && !agent?.bg && !(agent?.cmds && agent.status !== 'blocked') && <span className="convo-bar-dur"> · {workedFor}</span>}
+                      {workedFor && !agent?.bg && <span className="convo-bar-dur"> · {workedFor}</span>}
                     </>
                   )
                 )}
               </>
             )
-            // (Commands left in the background: single command opens the unified read-only panel directly; multiple open the Info tab/card.)
-            return hostCmds && !agent?.bg && !convo.failing && !stop && convo.of && convo.status === 'ready' ? (
-              <button type="button" className={cls + ' is-act'} data-card-toggle aria-haspopup="dialog" aria-expanded={hostCmds.n === 1 && hostCmds.list.length === 1 ? !!bgCmd : dockable ? dockOpen && dockTab === 'info' : !!card} title={t('convo.bgCmdsShow')}
+            return <span className={cls}>{says}</span>
+          })()}
+          {bgSummary.count > 0 && !stop && convo.of && (convo.status === 'ready' || convo.status === 'none') && (() => {
+            const singleOnly = bgSummary.live.length === 1 && bgSummary.ended.length === 0 && bgOverflowCount === 0
+            const singleItem = singleOnly ? bgSummary.live[0] : null
+            const expanded = singleItem
+              ? singleItem.kind === 'agent'
+                ? !!subs?.some((s) => s.agent === singleItem.id)
+                : bgCmd?.id === singleItem.id
+              : dockable && convo.status === 'ready'
+                ? dockInfoVisible
+                : bgSheet
+            const badgeLabel = t(bgSummary.count === 1 ? 'convo.bgBadgeShow1' : 'convo.bgBadgeShow', { n: bgSummary.count })
+            return (
+              <button
+                type="button"
+                className="convo-bar-bg"
+                data-bg-toggle
+                data-card-toggle
+                aria-haspopup="dialog"
+                aria-expanded={expanded}
+                aria-label={badgeLabel}
+                title={badgeLabel}
                 onClick={() => {
-                  if (hostCmds.n === 1 && hostCmds.list.length === 1) {
-                    const c = hostCmds.list[0]
-                    const workCmds = work.filter((x) => x.kind === 'cmd')
-                    const hit =
-                      (c.task ? runningItems.find((x) => x.kind === 'cmd' && x.id === c.task) : undefined) ??
-                      (workCmds.length === 1 ? workCmds[0] : undefined) ??
-                      (c.task ? hostCmd(c.task) : undefined) ??
-                      { id: c.task || 'host:0', kind: 'cmd', what: c.desc || c.title || '', cmd: c.title || undefined, cmd_cut: isHostTitleCut(c.title) || undefined, fromHost: true, out: c.out, ts: c.since ? new Date(c.since).toISOString() : undefined }
-                    openCmd(hit)
+                  if (singleItem) {
+                    setBgSheet(false)
+                    openBgTask(singleItem)
                     return
                   }
-                  if (dockable) {
+                  if (dockable && convo.status === 'ready') {
+                    if (dockInfoVisible) {
+                      setDockOpen(false)
+                      return
+                    }
                     setChanges(null)
                     setSubs(null)
                     setBgCmd(null)
@@ -2350,14 +2432,13 @@ export function ConversationView({
                     window.setTimeout(() => firstShown('.convo-tray-info [data-sec="running"]')?.scrollIntoView({ block: 'nearest' }), 80)
                     return
                   }
-                  setCard(card ? '' : cardMode())
-                  if (!card) window.setTimeout(() => firstShown('.scard [data-sec="running"]')?.scrollIntoView({ block: 'nearest' }), 80)
+                  setCard('')
+                  setBgSheet((open) => !open)
                 }}
               >
-                {says}
+                <span className="convo-bar-bg-dot" aria-hidden="true" />
+                <span>{t('convo.bgBadge', { n: bgSummary.count })}</span>
               </button>
-            ) : (
-              <span className={cls}>{says}</span>
             )
           })()}
           {canTermView && !splitShown && (
@@ -2565,6 +2646,23 @@ export function ConversationView({
           sheet={card === 'sheet'}
           onClose={() => setCard('')}
         />
+      )}
+      {bgSheet && !dockable && (bgSummary.live.length > 0 || bgSummary.ended.length > 0) && (
+        <Dialog title={t('convo.bgListTitle')} onClose={() => setBgSheet(false)} hideTitle className="dlg scard-dialog">
+          <DialogHead title={t('convo.bgListTitle')} onClose={() => setBgSheet(false)} />
+          <div className="dlg-body scard" data-sec="running">
+            <section className="scard-sec">
+              <BgTasksList
+                key={convo.of ?? ''}
+                live={bgSummary.live}
+                ended={bgSummary.ended}
+                overflowCount={bgOverflowCount}
+                onOpen={openBgTask}
+                close={() => setBgSheet(false)}
+              />
+            </section>
+          </div>
+        </Dialog>
       )}
       {gitChanges && convo.of && (
         <ChangesView
@@ -6567,7 +6665,15 @@ const KEY_SIDE = mac ? '⌘B' : 'Ctrl+B'
 // its tasks, its context (its window only where known: past the window, not
 // that one), its model, effort and mode as they are now (a switch's, before
 // the log says it).
-function cardData(convo: Convo, list: Item[], mode?: ModeSwitch, effort?: EffortSwitch, cmds?: RowCmds, running?: ConvoRunning[]): CardData {
+function cardData(
+  convo: Convo,
+  list: Item[],
+  mode?: ModeSwitch,
+  effort?: EffortSwitch,
+  cmds?: RowCmds,
+  running?: ConvoRunning[],
+  bgTasks?: { live: RowTask[]; ended: RowTask[]; overflowCount?: number },
+): CardData {
   const [sid, ofPane] = (convo.of ?? '').split(' ')
   const pane = ofPane || convo.bind?.pane || '' // (a tmux session's conversation: its own pane, not the focused one)
   const files = new Map<string, { path: string; add: number; del: number; key: string }>()
@@ -6592,6 +6698,7 @@ function cardData(convo: Convo, list: Item[], mode?: ModeSwitch, effort?: Effort
     edits: files.size ? { files: [...files.values()].reverse(), add, del } : null,
     running: running ?? convo.running ?? [],
     cmds,
+    bgTasks,
     tasks: convo.tasks?.length ? convo.tasks : null,
     ctx: used ? { used, window: meta.window && used <= meta.window ? meta.window : undefined } : null,
     model: meta.model ? modelName(meta.model) : undefined,

@@ -397,6 +397,54 @@ export function mergeRowTasks(
   return out.length ? out : undefined
 }
 
+export interface AgentBgTasksInput {
+  herdrTasks?: RowTask[]
+  convoRunning?: RunningTaskLike[]
+  endedCmds?: readonly EndedCmdLike[]
+  lost?: boolean
+}
+
+export interface AgentBgTasks {
+  tasks: RowTask[] | undefined
+  live: RowTask[]
+  ended: RowTask[]
+  count: number
+}
+
+// summarizeBgTasks partitions a merged RowTask list into live background items
+// (running commands and kind==='agent' background tasks) and ended items, with
+// count === live.length. Shared by list rows and the conversation view so both
+// always agree on counts and entries.
+export function summarizeBgTasks(tasks: readonly RowTask[] | undefined): AgentBgTasks {
+  if (!tasks || !tasks.length) {
+    return { tasks: undefined, live: [], ended: [], count: 0 }
+  }
+  const live: RowTask[] = []
+  const ended: RowTask[] = []
+  for (const x of tasks) {
+    if (x.live === false) ended.push(x)
+    else if (x.kind === 'cmd' || x.kind === 'agent') live.push(x)
+  }
+  return {
+    tasks: [...tasks],
+    live,
+    ended,
+    count: live.length,
+  }
+}
+
+// resolveAgentBgTasks builds the unified background task list (live + ended)
+// for an agent regardless of whether it is working, blocked, or idle (only
+// suppressed when herdr is lost). Shared by sidebar/phone list rows and the
+// conversation header/sheet without altering liveRowCmds's turnOver gate.
+export function resolveAgentBgTasks(input: AgentBgTasksInput): AgentBgTasks {
+  const merged = mergeRowTasks(input.herdrTasks, input.convoRunning, {
+    lost: input.lost,
+    endedCmds: input.endedCmds,
+  })
+  return summarizeBgTasks(merged)
+}
+
 // liveRowCmds derives the parent row's active RowCmds from the exact same
 // merged/deduplicated task list used to render child rows, so parent bg/working
 // state, tab marks, and conversation headers stay strictly consistent when an

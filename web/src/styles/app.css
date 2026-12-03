@@ -1717,6 +1717,13 @@ details.adv > .form { margin-top: 16px; }
 .scard-toggle:hover { background: var(--bg-hover); color: var(--fg); }
 .scard-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .scard-toggle > .scard-chev { margin-left: auto; }
+.scard-row.is-ended { color: var(--fg-2); }
+.scard-row.is-ended .scard-ic { color: var(--fg-3); opacity: 0.72; }
+.scard-bg-state { display: inline-flex; align-items: center; gap: 6px; }
+.scard-bg-state.is-live { color: var(--accent-text, var(--accent)); }
+.scard-bg-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--accent-text, var(--accent)); }
+.scard-bg-fold { color: var(--fg-3); font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; }
+.scard-bg-fold:hover { color: var(--fg-2); }
 .scard-inspect { display: flex; flex-direction: column; gap: 6px; padding: 4px 10px 2px; }
 .scard-inspect-meta { display: flex; flex-wrap: wrap; gap: 4px; }
 .scard-chip {
