@@ -1152,17 +1152,7 @@ html.term-dark .overlay, html.term-dark .menu, html.term-dark .toast {
 .agent-groups.is-split.is-split-col .convo-col { padding: 12px 16px 16px; }
 .agent-groups.is-split.is-split-col .convo-scroll-wrap { min-height: 0; }
 .agent-groups.is-split.is-split-col .convo-dock { gap: 4px; }
-/* Uniform compact strip height in top/bottom split (44px head + 2px border = 46px) so every snapped stop shows one whole strip cleanly. */
-.agent-groups.is-split.is-split-col .convo-dock-strips { max-height: 48px; }
-.agent-groups.is-split.is-split-col .convo-dock-strips .convo-tasks { padding-top: 0; padding-bottom: 0; }
-.agent-groups.is-split.is-split-col .convo-dock-strips .convo-tasks-head,
-.agent-groups.is-split.is-split-col .convo-dock-strips .convo-running-head,
-.agent-groups.is-split.is-split-col .convo-dock-strips .convo-queue-head { height: 44px; min-height: 44px; box-sizing: border-box; padding-top: 2px; padding-bottom: 2px; }
-.agent-groups.is-split.is-split-col .convo-dock-strips.has-expanded { max-height: 112px; }
-.agent-groups.is-split.is-split-col .convo-dock-strips.has-expanded .convo-queue-body,
-.agent-groups.is-split.is-split-col .convo-dock-strips.has-expanded .convo-tasks-list,
-.agent-groups.is-split.is-split-col .convo-dock-strips.has-expanded .convo-running-list { max-height: 66px; }
-/* While the urgent waiting-subagents list is open inside a tight split-col pane, give it the strip budget so the composer never clips. */
+/* While the urgent waiting-subagents list is open inside a tight split-col pane, hide only the lower-priority strips so error banners and composer stay visible. */
 .agent-groups.is-split.is-split-col .convo-dock:has(.convo-subwait.is-open) .convo-dock-strips-wrap { display: none; }
 .agent-groups.is-split.is-split-col .convo-subwait-list { max-height: 112px; }
 .agent-groups.is-split.is-split-col .composer-input { max-height: 60px; }
@@ -1223,30 +1213,34 @@ html:not(.kb-open) .convo-scroll-wrap { min-height: min(22dvh, 160px); }
   padding: 0 max(16px, env(safe-area-inset-right, 0px)) calc(6px + env(safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left, 0px)); font-family: var(--font-ui);
   container-type: inline-size; container-name: convo-dock;
 }
-/* Status strips above the composer (tasks, running work, queue, error banners):
-   folded to single-line summaries when stacked; when still taller than budget, scrolls
-   at whole-strip boundaries with snap and edge fade so text is never sliced mid-line. */
-.convo-dock-strips-wrap { position: relative; flex: 0 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
-.convo-dock-strips-wrap::before,
-.convo-dock-strips-wrap::after {
+/* Status strips above the composer (tasks, running work, queue):
+   in non-compact mode (desktop / tall tablet), render unrestricted with original behavior;
+   in compact mode (.is-compact), follow the live measured budget with smooth scrolling and edge fade hints. */
+.convo-dock-strips-wrap { position: relative; flex: none; display: flex; flex-direction: column; }
+.convo-dock-strips { display: flex; flex-direction: column; gap: 8px; }
+.convo-dock-strips > * { flex: none; }
+.convo-dock-strips-wrap.is-compact { flex: 0 1 auto; min-height: 0; overflow: hidden; }
+.convo-dock-strips-wrap.is-compact::before,
+.convo-dock-strips-wrap.is-compact::after {
   content: ''; position: absolute; left: 0; right: 0; height: 12px; pointer-events: none; z-index: 2; opacity: 0; transition: opacity 0.12s var(--ease);
 }
-.convo-dock-strips-wrap::before { top: 0; background: linear-gradient(to bottom, var(--term-bg), transparent); }
-.convo-dock-strips-wrap::after { bottom: 0; background: linear-gradient(to top, var(--term-bg), transparent); }
-.convo-dock-strips-wrap.has-more-top::before,
-.convo-dock-strips-wrap.has-more-bottom::after { opacity: 1; }
-.convo-dock-strips {
-  flex: 0 1 auto; min-height: 0; max-height: min(44dvh, 360px); overflow-y: auto; overscroll-behavior: contain;
-  scroll-snap-type: y mandatory;
-  display: flex; flex-direction: column; gap: 6px;
+.convo-dock-strips-wrap.is-compact::before { top: 0; background: linear-gradient(to bottom, var(--term-bg), transparent); }
+.convo-dock-strips-wrap.is-compact::after { bottom: 0; background: linear-gradient(to top, var(--term-bg), transparent); }
+.convo-dock-strips-wrap.is-compact.has-more-top::before,
+.convo-dock-strips-wrap.is-compact.has-more-bottom::after { opacity: 1; }
+.convo-dock-strips-wrap.is-compact > .convo-dock-strips {
+  position: relative; flex: 0 1 auto; min-height: 0;
+  max-height: var(--dock-strips-max, min(36dvh, 290px));
+  overflow-y: auto; overscroll-behavior: contain; gap: 6px;
 }
-.convo-dock-strips > * { flex: none; scroll-snap-align: start; scroll-snap-stop: always; }
-.convo-dock.has-tight-strips .convo-dock-strips { max-height: min(36dvh, 290px); }
-.convo-dock.has-tight-strips .convo-queue-body,
-.convo-dock.has-tight-strips .convo-tasks-list,
-.convo-dock.has-tight-strips .convo-running-list { max-height: min(16dvh, 116px); }
+.convo-dock-strips-wrap.is-compact .convo-queue-body,
+.convo-dock-strips-wrap.is-compact .convo-tasks-list,
+.convo-dock-strips-wrap.is-compact .convo-running-list {
+  max-height: var(--dock-strip-body-max, min(16dvh, 116px));
+  overflow-y: auto; overscroll-behavior: contain;
+}
 .convo-dock.has-tight-strips .convo-subwait-list { max-height: min(20dvh, 148px); }
-html.kb-open .convo-dock-strips { max-height: min(24dvh, 112px); }
+html.kb-open .convo-dock-strips-wrap.is-compact > .convo-dock-strips { max-height: min(var(--dock-strips-max, 112px), 24dvh, 112px); }
 /* Suppress the non-essential "will be seen after this step" note when status strips are stacked or vertically split. */
 .convo-dock.has-tight-strips .agents-chat-why.is-queue-hint,
 .agent-groups.is-split.is-split-col .agents-chat-why.is-queue-hint { display: none; }
@@ -2472,7 +2466,7 @@ button.gch-ut:hover { background: var(--term-hover); }
    nothing first. */
 .convo-dock > * { flex: none; }
 .convo-dock > .convo-dock-ask { flex: 0 1 auto; min-height: 96px; }
-.convo-dock > .convo-dock-strips-wrap { flex: 0 1 auto; min-height: 0; }
+.convo-dock > .convo-dock-strips-wrap.is-compact { flex: 0 1 auto; min-height: 0; }
 .convo-dock > .convo-subwait { flex: 0 1 auto; min-height: 46px; }
 .convo-dock-ask .convo-ask { box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18); }
 /* (A long command scrolls in its own box: the choices under it stay in sight — 11-15, a 40-line command pushed them out.) */
@@ -2563,7 +2557,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 /* What waits to be taken in, over the composer */
 .convo-queue { display: flex; flex-direction: column; border: 1px solid var(--term-line); border-radius: var(--r-lg); background: var(--term-chrome); font-size: var(--fs-sub); line-height: var(--lh-sub); overflow: hidden; }
 .convo-queue-head { flex: none; display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 2px 6px 2px 12px; color: var(--term-fg-2); }
-.convo-queue-body { flex: 0 1 auto; min-height: 0; max-height: min(26dvh, 200px); overflow-y: auto; overscroll-behavior: contain; }
+.convo-queue-body { flex: 0 1 auto; min-height: 0; }
 .convo-queue-sum { flex: 1; min-width: 0; }
 .convo-queue-sum-btn {
   flex: 1 1 auto; min-width: 0; display: inline-flex; align-items: center; gap: 6px;

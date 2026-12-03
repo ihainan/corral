@@ -85,13 +85,13 @@ const {
 }
 
 const {
-  computeSnappedStripsMaxHeight,
+  computeCompactStripsBudget,
   hasVisibleTasks,
   shouldCompactDockStrips,
 } = await loadTs('../src/terminal/dockStripsPolicy.ts')
 
 // ============================================================================
-// 2. Stacked status strips: compact gating, queue counts, priority & snap
+// 2. Stacked status strips: compact gating, live budget, priority & error banners
 // ============================================================================
 {
   // All-completed or empty tasks do not count as a visible strip.
@@ -103,40 +103,70 @@ const {
   // Compact mode activates ONLY when >= 2 strips AND available space is actually tight.
   assert.equal(shouldCompactDockStrips(1, 344, 1100), false, 'single strip never needs compact mode')
   assert.equal(shouldCompactDockStrips(4, 836, 1100), false, 'desktop 1440x900 must keep normal un-folded strips')
+  assert.equal(shouldCompactDockStrips(4, 836, 550), false, 'desktop 1440x900 side-by-side split has ample height')
   assert.equal(shouldCompactDockStrips(4, 1092, 768), false, 'tall portrait tablet has ample height')
   assert.equal(shouldCompactDockStrips(4, 844, 390), true, 'phone 390x844 enables compact mode')
   assert.equal(shouldCompactDockStrips(4, 732, 840), true, 'tablet landscape 1180x820 enables compact mode')
   assert.equal(shouldCompactDockStrips(2, 344, 1128), true, 'vertical split pane enables compact mode')
 
-  // All compact strips fit -> returns null (no scroll / no clipping).
-  assert.equal(computeSnappedStripsMaxHeight([42, 42, 42], 6, 220), null)
+  // Live measured compact budget adapts to pane height & growing composer draft,
+  // and keeps expanded card body list max-height within the container budget.
+  const splitDefault = computeCompactStripsBudget({
+    availableHeight: 276,
+    siblingDockHeight: 154,
+    minThreadHeight: 0,
+    hasExpanded: true,
+    isSplitCol: true,
+  })
+  assert.equal(splitDefault.maxHeight, 122)
+  assert.equal(splitDefault.bodyMaxHeight, 74)
 
-  // When strips exceed maxPx with no expanded strip, packs whole strips from the bottom up.
-  assert.equal(computeSnappedStripsMaxHeight([42, 42, 42], 6, 46), 42)
-  // When an expanded strip index is given, snaps exclusively to that strip (bounded by maxPx)
-  // so its header stays visible and no sibling peeks in sliced.
-  assert.equal(computeSnappedStripsMaxHeight([42, 42, 106], 6, 112, 2), 106)
-  assert.equal(computeSnappedStripsMaxHeight([42, 42, 160], 6, 112, 2), 112)
+  const splitTallDraft = computeCompactStripsBudget({
+    availableHeight: 276,
+    siblingDockHeight: 174,
+    minThreadHeight: 0,
+    hasExpanded: true,
+    isSplitCol: true,
+  })
+  assert.equal(splitTallDraft.maxHeight, 102)
+  assert.equal(splitTallDraft.bodyMaxHeight, 54)
+  assert.ok(splitTallDraft.bodyMaxHeight < splitDefault.bodyMaxHeight, 'internal list cap must shrink when draft grows')
+
+  const phoneBudget = computeCompactStripsBudget({
+    availableHeight: 712,
+    siblingDockHeight: 218,
+    minThreadHeight: 160,
+    hasExpanded: false,
+    isSplitCol: false,
+  })
+  assert.ok(phoneBudget.maxHeight >= 250 && phoneBudget.maxHeight <= 310)
+  assert.equal(phoneBudget.bodyMaxHeight, 180)
 
   const convoSrc = readSrc('../src/terminal/Conversation.tsx')
   const agentTabsSrc = readSrc('../src/pages/agentTabs.tsx')
   const termCss = readSrc('../src/styles/terminal.css')
   const i18nSrc = readSrc('../src/i18n.ts')
 
-  assert.match(convoSrc, /className=\{'convo-dock-strips'/, 'Conversation must group lower-priority status strips inside .convo-dock-strips')
-  const stripsIdx = convoSrc.indexOf('<DockStripsStack>')
+  assert.match(convoSrc, /className="convo-dock-strips"/, 'Conversation must group lower-priority status strips inside .convo-dock-strips')
+  const stripsIdx = convoSrc.indexOf('<DockStripsStack compact={compactStrips}>')
+  const stripsEndIdx = convoSrc.indexOf('</DockStripsStack>')
   const subwaitIdx = convoSrc.indexOf('<WaitingSubagentsBar')
+  const sendErrIdx = convoSrc.indexOf('convo-send-err-banner')
+  const switchErrIdx = convoSrc.indexOf('model?.switchError &&')
   const composerIdx = convoSrc.indexOf('<ComposerSlotOf.Provider')
-  assert.ok(stripsIdx > 0 && subwaitIdx > stripsIdx && composerIdx > subwaitIdx, 'WaitingSubagentsBar must sit below DockStripsStack and directly above Composer')
+  assert.ok(stripsIdx > 0 && stripsEndIdx > stripsIdx && subwaitIdx > stripsEndIdx && composerIdx > subwaitIdx, 'WaitingSubagentsBar must sit below DockStripsStack and directly above Composer')
+  assert.ok(sendErrIdx > stripsEndIdx && sendErrIdx < composerIdx, 'sendError banner must stay outside DockStripsStack so expanding WaitingSubagentsBar never hides it')
+  assert.ok(switchErrIdx > stripsEndIdx && switchErrIdx < composerIdx, 'model switchError banner must stay outside DockStripsStack so expanding WaitingSubagentsBar never hides it')
   assert.match(convoSrc, /hasVisibleTasks\(convo\.tasks\)/, 'showTasks must ignore all-completed task arrays')
   assert.match(convoSrc, /convo\.queuedShortWithOthers/, 'compact Queue summary must count and label incoming peer notes')
   assert.match(convoSrc, /className="convo-queue-body"/, 'expanded Queue must scroll its body internally while keeping header and Send Now fixed')
-  assert.match(convoSrc, /kids\[expandedIdx\]\.offsetTop/, 'expanding a strip must align its top header into view, never scroll buttons off top')
+  assert.match(convoSrc, /kids\[expandedIdx\]\.offsetTop/, 'expanding a strip in compact mode must scroll its top header into view')
   assert.match(agentTabsSrc, /showFront\(ref\.current\)[\s\S]{0,80}\[p\.front,\s*order,\s*groupCount\]/, 'AgentTabBar must NOT re-trigger showFront on fade changes')
   assert.match(termCss, /\.convo-subwait\s*\{[^}]*flex:\s*0 1 auto;[^}]*overflow:\s*hidden;/, 'WaitingSubagentsBar must shrink inside tight panes so expanded list never clips composer')
   assert.match(termCss, /\.convo-subwait-fold\.is-open\s*\{[^}]*display:\s*flex;[^}]*min-height:\s*0;/, 'expanded subwait fold must allow shrinking to scroll internally')
-  assert.match(termCss, /\.convo-dock-strips\s*\{[^}]*max-height:[^;]*;[^}]*overflow-y:\s*auto;[^}]*scroll-snap-type:\s*y mandatory;/, '.convo-dock-strips must cap height, scroll internally, and snap to whole strips')
-  assert.match(termCss, /\.convo-dock-strips-wrap\.has-more-top::before/, 'scrollable strip stack must show edge fade hint')
+  assert.match(termCss, /\.convo-dock-strips-wrap\.is-compact\s*>\s*\.convo-dock-strips\s*\{[^}]*max-height:\s*var\(--dock-strips-max/, 'compact .convo-dock-strips must follow the live measured budget variable')
+  assert.match(termCss, /\.convo-dock-strips-wrap\.is-compact\.has-more-top::before/, 'compact scrollable strip stack must show edge fade hint')
+  assert.doesNotMatch(termCss, /scroll-snap-type:\s*y mandatory/, 'dock strips must not use brittle mandatory scroll-snap')
   assert.match(termCss, /\.convo-dock\.has-tight-strips \.agents-chat-why\.is-queue-hint/, 'non-essential queue hint must hide when strips are stacked tightly')
   assert.match(termCss, /\.convo-dock\s*>\s*\.composer\s*\{\s*flex:\s*0 0 auto;/, 'composer must never shrink below its toolbar')
   assert.match(termCss, /\.convo-dock\s*>\s*\.composer\s*>\s*\.composer-box\s*\{\s*flex:\s*none;/, 'composer-box must never collapse onto .convo-runs')

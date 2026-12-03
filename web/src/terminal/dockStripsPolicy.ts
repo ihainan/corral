@@ -7,7 +7,7 @@
 //   3. Background work & task list (RunningWork, Tasks) — upper part of the stack.
 
 export const COMPACT_DOCK_HEIGHT_THRESHOLD = 780
-export const COMPACT_DOCK_PHONE_WIDTH = 600
+export const COMPACT_DOCK_PHONE_WIDTH = 480
 export const COMPACT_DOCK_PHONE_OVERHEAD = 100
 
 // A task list only occupies space in the dock when at least one task is unfinished.
@@ -15,44 +15,36 @@ export function hasVisibleTasks(tasks?: readonly { status: string }[] | null): b
   return !!tasks && tasks.length > 0 && tasks.some((x) => x.status !== 'completed')
 }
 
-// Compute a snapped max-height (px) for the scrollable strip stack so that at rest
-// whole strips are shown without slicing any strip's text in half.
-// - When an expanded child index is provided and the stack overflows `maxPx`, snap
-//   exclusively to that expanded child (bounded by `maxPx`) so its header + action
-//   buttons stay visible at the top and no sibling peeks in sliced.
-// - Otherwise pack whole strips from the bottom (highest priority) upward within `maxPx`.
-// - Returns `null` when all strips already fit within `maxPx` (no scrolling needed).
-export function computeSnappedStripsMaxHeight(
-  childHeights: readonly number[],
-  gapPx: number,
-  maxPx: number,
-  expandedIndex = -1,
-): number | null {
-  if (!childHeights.length || !Number.isFinite(maxPx) || maxPx <= 0) return null
-  const g = Math.max(0, Number.isFinite(gapPx) ? gapPx : 0)
-  const total =
-    childHeights.reduce((acc, h) => acc + Math.max(0, h), 0) +
-    g * Math.max(0, childHeights.length - 1)
-  if (total <= maxPx + 0.5) return null
+export type CompactStripsBudget = {
+  maxHeight: number
+  bodyMaxHeight: number
+}
 
-  if (expandedIndex >= 0 && expandedIndex < childHeights.length) {
-    const h = Math.ceil(Math.max(0, childHeights[expandedIndex]))
-    return Math.min(Math.floor(maxPx), h)
+// Compute the live vertical budget for the compact scrollable strip stack and its
+// expanded card body list from the measured `.convo-body` height and sibling dock heights.
+// In non-compact mode (desktop / tall portrait tablet) this helper is not used at all.
+export function computeCompactStripsBudget(params: {
+  availableHeight: number
+  siblingDockHeight: number
+  minThreadHeight: number
+  hasExpanded: boolean
+  isSplitCol?: boolean
+}): CompactStripsBudget {
+  const { availableHeight, siblingDockHeight, minThreadHeight, hasExpanded, isSplitCol = false } = params
+  if (!Number.isFinite(availableHeight) || availableHeight <= 0) {
+    return { maxHeight: 220, bodyMaxHeight: 116 }
   }
-
-  let sum = 0
-  let count = 0
-  for (let i = childHeights.length - 1; i >= 0; i--) {
-    const h = Math.ceil(Math.max(0, childHeights[i]))
-    const next = count === 0 ? h : sum + g + h
-    if (next <= maxPx) {
-      sum = next
-      count++
-    } else {
-      break
-    }
-  }
-  return count > 0 ? sum : Math.floor(maxPx)
+  const free = Math.floor(
+    availableHeight - Math.max(0, siblingDockHeight) - Math.max(0, minThreadHeight),
+  )
+  const shareCap = isSplitCol
+    ? hasExpanded
+      ? Math.floor(availableHeight * 0.65)
+      : Math.max(48, Math.floor(availableHeight * 0.22))
+    : Math.floor(availableHeight * 0.42)
+  const maxHeight = Math.max(32, Math.min(Math.max(free, 32), Math.max(shareCap, 32)))
+  const bodyMaxHeight = Math.max(24, Math.min(180, maxHeight - 48))
+  return { maxHeight, bodyMaxHeight }
 }
 
 // Enable compact single-line strip folding only when vertical space is actually tight

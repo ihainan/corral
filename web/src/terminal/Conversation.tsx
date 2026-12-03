@@ -50,7 +50,7 @@ import { callOut, keptEntries } from './conversation'
 import { convoNoneCopy, shouldHideConvoNoneForAsk } from './convoLocateState'
 import { collectWaitingAlertTargets, selectWaitingConfirmedChildren } from './waitingSubagents'
 import { WaitingSubagentsBar } from './WaitingSubagentsBar'
-import { computeSnappedStripsMaxHeight, hasVisibleTasks, shouldCompactDockStrips } from './dockStripsPolicy'
+import { computeCompactStripsBudget, hasVisibleTasks, shouldCompactDockStrips } from './dockStripsPolicy'
 import { ShowTerminal } from './showTerminal'
 import { FileTypeIcon } from './fileIcons'
 import { categoryIcon, stepIcon, taskIcon, ThinkIcon, WorkIcon } from './stepIcons'
@@ -2924,7 +2924,7 @@ export function ConversationView({
         const showWaiting = !!(waits && !ask && convo.status === 'ready')
         const showWaitingChildren = waitingChildren.length > 0
         const showRunning = convo.status === 'ready' && runningItems.length > 0
-        const hasScrollStrips = showTasks || showRunning || showQueue || !!sendError || !!model?.switchError
+        const hasScrollStrips = showTasks || showRunning || showQueue
         const stripCount =
           Number(showTasks) +
           Number(showRunning) +
@@ -2941,7 +2941,7 @@ export function ConversationView({
         return (
       <div className={'convo-dock' + (compactStrips ? ' has-tight-strips' : '')}>
         {hasScrollStrips && (
-          <DockStripsStack>
+          <DockStripsStack compact={compactStrips}>
             {showTasks && convo.tasks && (
               <Tasks
                 tasks={convo.tasks}
@@ -2976,32 +2976,6 @@ export function ConversationView({
                 />
               </PeerCtx.Provider>
             )}
-            {sendError && (
-              <div className="convo-model-err-banner convo-send-err-banner" role="alert">
-                <span>
-                  <TriangleAlert size={14} aria-hidden="true" />
-                  {sendError}
-                </span>
-                {onClearSendError && (
-                  <button type="button" className="link-btn" onClick={onClearSendError}>
-                    {t('common.close')}
-                  </button>
-                )}
-              </div>
-            )}
-            {model?.switchError && (
-              <div className="convo-model-err-banner" role="alert">
-                <span>
-                  <TriangleAlert size={14} aria-hidden="true" />
-                  {model.switchError}
-                </span>
-                {model.onClearSwitchError && (
-                  <button type="button" className="link-btn" onClick={model.onClearSwitchError}>
-                    {t('common.close')}
-                  </button>
-                )}
-              </div>
-            )}
           </DockStripsStack>
         )}
         {/* Urgent strips needing user action stay pinned directly above the composer (highest priority). */}
@@ -3020,6 +2994,33 @@ export function ConversationView({
             open={compactStrips ? openStrip === 'subwait' : undefined}
             onOpenChange={compactStrips ? toggleStrip('subwait') : undefined}
           />
+        )}
+        {/* Persistent error banners stay outside the scrollable strip stack directly above the composer so opening WaitingSubagentsBar never hides them. */}
+        {sendError && (
+          <div className="convo-model-err-banner convo-send-err-banner" role="alert">
+            <span>
+              <TriangleAlert size={14} aria-hidden="true" />
+              {sendError}
+            </span>
+            {onClearSendError && (
+              <button type="button" className="link-btn" onClick={onClearSendError}>
+                {t('common.close')}
+              </button>
+            )}
+          </div>
+        )}
+        {model?.switchError && (
+          <div className="convo-model-err-banner" role="alert">
+            <span>
+              <TriangleAlert size={14} aria-hidden="true" />
+              {model.switchError}
+            </span>
+            {model.onClearSwitchError && (
+              <button type="button" className="link-btn" onClick={model.onClearSwitchError}>
+                {t('common.close')}
+              </button>
+            )}
+          </div>
         )}
         {/* (Asked from the screen: also where its log is not read.) */}
         {(convo.status === 'ready' || convo.status === 'none') && ask && (
@@ -3786,54 +3787,82 @@ function queueWords(text: string): string {
   return n ? t('convo.queuedPics', { n }) + text.replace(/\[Image #\d+\]\s*/g, '') : text
 }
 
-function DockStripsStack({ children }: { children: ReactNode }) {
+function DockStripsStack({ compact, children }: { compact: boolean; children: ReactNode }) {
+  const wrapRef = useRef<HTMLDivElement>(null)
   const ref = useRef<HTMLDivElement>(null)
   const [moreTop, setMoreTop] = useState(false)
   const [moreBottom, setMoreBottom] = useState(false)
-  const [hasExpanded, setHasExpanded] = useState(false)
   const pinnedBottom = useRef(true)
   const lastExpandedIdx = useRef(-1)
 
   useLayoutEffect(() => {
+    const wrap = wrapRef.current
     const el = ref.current
-    if (!el) return
+    if (!wrap || !el) return
+    if (!compact) {
+      wrap.style.removeProperty('--dock-strips-max')
+      wrap.style.removeProperty('--dock-strip-body-max')
+      el.scrollTop = 0
+      pinnedBottom.current = true
+      lastExpandedIdx.current = -1
+      setMoreTop(false)
+      setMoreBottom(false)
+      return
+    }
     let raf = 0
     const syncEdge = () => {
-      setMoreTop(el.scrollTop > 1)
-      setMoreBottom(el.scrollTop + el.clientHeight < el.scrollHeight - 1)
+      const top = el.scrollTop > 1
+      const bot = el.scrollTop + el.clientHeight < el.scrollHeight - 1
+      setMoreTop((v) => (v === top ? v : top))
+      setMoreBottom((v) => (v === bot ? v : bot))
     }
     const measure = () => {
       const kids = [...el.children] as HTMLElement[]
       const expandedIdx = kids.findIndex((c) => c.getAttribute('data-strip-expanded') === '1')
       const expandedNow = expandedIdx >= 0
-      setHasExpanded((was) => (was === expandedNow ? was : expandedNow))
-      el.classList.toggle('has-expanded', expandedNow)
 
-      const prevMax = el.style.maxHeight
-      el.style.maxHeight = ''
-      const cs = getComputedStyle(el)
-      const cssMax = parseFloat(cs.maxHeight)
-      const gap = parseFloat(cs.rowGap || cs.gap) || 0
-      const heights = kids.map((c) => c.getBoundingClientRect().height)
-      const snapped = Number.isFinite(cssMax) ? computeSnappedStripsMaxHeight(heights, gap, cssMax, expandedIdx) : null
-      const nextMax = snapped !== null ? `${snapped}px` : ''
-      if (nextMax !== prevMax) el.style.maxHeight = nextMax
-      else el.style.maxHeight = prevMax
-
-      if (snapped !== null) {
-        if (expandedNow) {
-          // Keep the expanded strip's header & action buttons visible at the top of the scrollport.
-          const targetTop = kids[expandedIdx].offsetTop
-          if (lastExpandedIdx.current !== expandedIdx || Math.abs(el.scrollTop - targetTop) > 2) {
-            el.scrollTop = targetTop
-          }
-          pinnedBottom.current = false
-        } else if (lastExpandedIdx.current >= 0 || pinnedBottom.current) {
-          el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight)
-          pinnedBottom.current = true
+      const dock = wrap.closest<HTMLElement>('.convo-dock')
+      const body = wrap.closest<HTMLElement>('.convo-body')
+      if (dock && body) {
+        const bodyHeight = body.clientHeight
+        const scrollWrap = body.querySelector<HTMLElement>(':scope > .convo-scroll-wrap')
+        const mh = scrollWrap ? parseFloat(getComputedStyle(scrollWrap).minHeight) : 0
+        const minThreadHeight = Number.isFinite(mh) && mh > 0 ? mh : 0
+        const dockCs = getComputedStyle(dock)
+        const dockGap = parseFloat(dockCs.rowGap || dockCs.gap) || 0
+        const dockPad = (parseFloat(dockCs.paddingTop) || 0) + (parseFloat(dockCs.paddingBottom) || 0)
+        let siblingDockHeight = dockPad
+        let visibleDockChildren = 0
+        for (const child of dock.children) {
+          const hEl = child as HTMLElement
+          if (getComputedStyle(hEl).display === 'none') continue
+          visibleDockChildren++
+          if (hEl === wrap) continue
+          siblingDockHeight += hEl.offsetHeight
         }
-      } else {
-        el.scrollTop = 0
+        siblingDockHeight += dockGap * Math.max(0, visibleDockChildren - 1)
+        const isSplitCol = wrap.closest('.agent-groups.is-split.is-split-col') !== null
+        const { maxHeight, bodyMaxHeight } = computeCompactStripsBudget({
+          availableHeight: bodyHeight,
+          siblingDockHeight,
+          minThreadHeight,
+          hasExpanded: expandedNow,
+          isSplitCol,
+        })
+        wrap.style.setProperty('--dock-strips-max', `${maxHeight}px`)
+        wrap.style.setProperty('--dock-strip-body-max', `${bodyMaxHeight}px`)
+      }
+
+      if (expandedNow && expandedIdx !== lastExpandedIdx.current) {
+        // Bring the newly expanded card's top (including header and action buttons) into view.
+        el.scrollTop = Math.max(0, kids[expandedIdx].offsetTop)
+        pinnedBottom.current = false
+      } else if (!expandedNow && (lastExpandedIdx.current >= 0 || pinnedBottom.current)) {
+        if (el.scrollHeight > el.clientHeight + 1) {
+          el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight)
+        } else {
+          el.scrollTop = 0
+        }
         pinnedBottom.current = true
       }
       lastExpandedIdx.current = expandedIdx
@@ -3850,19 +3879,29 @@ function DockStripsStack({ children }: { children: ReactNode }) {
       syncEdge()
     }
     const ro = new ResizeObserver(schedule)
-    const observeChildren = () => {
+    const observeAll = () => {
       ro.disconnect()
-      if (el.parentElement) ro.observe(el.parentElement)
+      const body = wrap.closest<HTMLElement>('.convo-body')
+      const dock = wrap.closest<HTMLElement>('.convo-dock')
+      if (body) ro.observe(body)
+      if (dock) {
+        for (const c of dock.children) {
+          if (c !== wrap) ro.observe(c)
+        }
+      }
+      ro.observe(el)
       for (const c of el.children) ro.observe(c)
     }
-    observeChildren()
+    observeAll()
     measure()
     el.addEventListener('scroll', onScroll, { passive: true })
     const mo = new MutationObserver(() => {
-      observeChildren()
+      observeAll()
       schedule()
     })
     mo.observe(el, { childList: true, attributes: true, subtree: true, attributeFilter: ['data-strip-expanded'] })
+    const dock = wrap.closest<HTMLElement>('.convo-dock')
+    if (dock) mo.observe(dock, { childList: true })
     window.addEventListener('resize', schedule)
     return () => {
       cancelAnimationFrame(raf)
@@ -3871,11 +3910,19 @@ function DockStripsStack({ children }: { children: ReactNode }) {
       mo.disconnect()
       window.removeEventListener('resize', schedule)
     }
-  }, [])
+  }, [compact])
 
   return (
-    <div className={'convo-dock-strips-wrap' + (moreTop ? ' has-more-top' : '') + (moreBottom ? ' has-more-bottom' : '')}>
-      <div className={'convo-dock-strips' + (hasExpanded ? ' has-expanded' : '')} ref={ref}>
+    <div
+      ref={wrapRef}
+      className={
+        'convo-dock-strips-wrap' +
+        (compact ? ' is-compact' : '') +
+        (compact && moreTop ? ' has-more-top' : '') +
+        (compact && moreBottom ? ' has-more-bottom' : '')
+      }
+    >
+      <div className="convo-dock-strips" ref={ref}>
         {children}
       </div>
     </div>
