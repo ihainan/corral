@@ -280,6 +280,11 @@ type waitAlert struct {
 	taskZh   string
 	ctxEn    string
 	ctxZh    string
+	host     string
+	agentEn  string
+	agentZh  string
+	parentEn string
+	parentZh string
 	subagent bool
 }
 
@@ -1132,19 +1137,28 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 			if al.subagent {
 				parentPane, _ = s.paneParent(sess.ID, tr.Pane.ID)
 			}
-			taskEn, taskZh, ctxEn, ctxZh := s.alertWho(sess, h, tr, parentPane)
-			if al.taskEn != "" && taskEn == "" {
-				taskEn, taskZh = al.taskEn, al.taskZh
+			who := s.alertWhoDetail(sess, h, tr, parentPane)
+			if al.taskEn != "" && who.taskEn == "" {
+				who.taskEn, who.taskZh = al.taskEn, al.taskZh
 			}
-			if al.ctxEn != "" && ctxEn == "" {
-				ctxEn, ctxZh = al.ctxEn, al.ctxZh
+			if al.ctxEn != "" && who.ctxEn == "" {
+				who.ctxEn, who.ctxZh = al.ctxEn, al.ctxZh
 			}
-			tEn, tZh, bEn, bZh := alertText(alertHandled, al.subagent, taskEn, taskZh, "", "", ctxEn, ctxZh)
+			if al.host != "" && who.host == "" {
+				who.host = al.host
+			}
+			if al.agentEn != "" && who.agentEn == "" {
+				who.agentEn, who.agentZh = al.agentEn, al.agentZh
+			}
+			if al.parentEn != "" && who.parentEn == "" {
+				who.parentEn, who.parentZh = al.parentEn, al.parentZh
+			}
+			tEn, tZh, bEn, bZh := alertText(alertHandled, al.subagent, who.taskEn, who.taskZh, "", "", who.ctxEn, who.ctxZh)
 			note := notify.Note{
 				Title: tEn, TitleZh: tZh, Body: bEn, BodyZh: bZh,
-				Task: maskSecrets(normalizeSpace(taskEn)), TaskZh: maskSecrets(normalizeSpace(taskZh)),
 				URL: addr, Tag: tag, Replace: true, Quiet: true, Kind: "handled",
 			}
+			who.applyTo(&note)
 			prefs := s.notifyPrefs(sess.OwnerID)
 			if tr.To != herdr.StatusDone || (al.subagent && prefs.NotifySubagents != "all") || s.isPaneDoneSuppressed(sess.ID, tr.Pane.ID, round) {
 				s.replaceAlert(sess.OwnerID, al, note, false)
@@ -1187,7 +1201,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 						s.replaceAlert(sess.OwnerID, al, note, false)
 						return
 					}
-					var reasonEn, reasonZh string
+					var reasonEn, reasonZh, detailEn, detailZh string
 					kind := alertDone
 					allow := prefs.NotifyDone
 					quiet := !prefs.NotifyDoneSound
@@ -1196,9 +1210,16 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 						allow = prefs.NotifyFailed
 						quiet = false
 						reasonEn, reasonZh = failedReason(outcome.failKind)
+						detailEn, detailZh = inPageDetailLine(reasonEn), inPageDetailLine(reasonZh)
 					} else if allow {
 						reason := doneReasonFromSaid(outcome.said, tr.Pane.Title, tr.Pane.Agent)
 						reasonEn, reasonZh = reason, reason
+						rawSaid := outcome.said
+						if strings.TrimSpace(rawSaid) == "" {
+							rawSaid = s.lastConvoAssistantReply(sess.ID, tr.Pane)
+						}
+						detail := doneDetailFromSaid(rawSaid, tr.Pane.Title, tr.Pane.Agent)
+						detailEn, detailZh = detail, detail
 					}
 					// (Looked at again after that read on the host: another round
 					// begun meanwhile tells of itself — review r2c-4.)
@@ -1208,12 +1229,13 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 					if allow && still() {
 						sub := al.subagent || isSub
 						if sub && pPane != "" && !al.subagent {
-							taskEn, taskZh, ctxEn, ctxZh = s.alertWho(sess, h, tr, pPane)
+							who = s.alertWhoDetail(sess, h, tr, pPane)
 						}
-						tEn, tZh, bEn, bZh = alertText(kind, sub, taskEn, taskZh, reasonEn, reasonZh, ctxEn, ctxZh)
+						tEn, tZh, bEn, bZh = alertText(kind, sub, who.taskEn, who.taskZh, reasonEn, reasonZh, who.ctxEn, who.ctxZh)
 						note.Title, note.TitleZh = tEn, tZh
 						note.Body, note.BodyZh = bEn, bZh
-						note.Task, note.TaskZh = maskSecrets(normalizeSpace(taskEn)), maskSecrets(normalizeSpace(taskZh))
+						who.applyTo(&note)
+						note.Detail, note.DetailZh = detailEn, detailZh
 						note.Quiet = quiet
 						note.Subagent = sub
 						if kind == alertFailed {
@@ -1309,7 +1331,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 			if !isSub {
 				parentPane = ""
 			}
-			taskEn, taskZh, ctxEn, ctxZh := s.alertWho(sess, h, tr, parentPane)
+			who := s.alertWhoDetail(sess, h, tr, parentPane)
 			outcome := s.turnOutcomeFor(sess, tr, round)
 			if !still() {
 				return
@@ -1331,24 +1353,31 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 					return
 				}
 				reasonEn, reasonZh := failedReason(outcome.failKind)
-				tEn, tZh, bEn, bZh := alertText(alertFailed, isSub, taskEn, taskZh, reasonEn, reasonZh, ctxEn, ctxZh)
+				tEn, tZh, bEn, bZh := alertText(alertFailed, isSub, who.taskEn, who.taskZh, reasonEn, reasonZh, who.ctxEn, who.ctxZh)
 				note = notify.Note{
 					Title: tEn, TitleZh: tZh, Body: bEn, BodyZh: bZh,
-					Task: maskSecrets(normalizeSpace(taskEn)), TaskZh: maskSecrets(normalizeSpace(taskZh)),
+					Detail: inPageDetailLine(reasonEn), DetailZh: inPageDetailLine(reasonZh),
 					SummaryKind: notify.SummaryFailed, Subagent: isSub,
 					URL: addr, Tag: tag, Quiet: false, Kind: "failed",
 				}
+				who.applyTo(&note)
 			} else {
 				if !prefs.NotifyDone {
 					return
 				}
 				reason := doneReasonFromSaid(outcome.said, tr.Pane.Title, tr.Pane.Agent)
-				tEn, tZh, bEn, bZh := alertText(alertDone, isSub, taskEn, taskZh, reason, reason, ctxEn, ctxZh)
+				rawSaid := outcome.said
+				if strings.TrimSpace(rawSaid) == "" {
+					rawSaid = s.lastConvoAssistantReply(sess.ID, tr.Pane)
+				}
+				detail := doneDetailFromSaid(rawSaid, tr.Pane.Title, tr.Pane.Agent)
+				tEn, tZh, bEn, bZh := alertText(alertDone, isSub, who.taskEn, who.taskZh, reason, reason, who.ctxEn, who.ctxZh)
 				note = notify.Note{
 					Title: tEn, TitleZh: tZh, Body: bEn, BodyZh: bZh,
-					Task: maskSecrets(normalizeSpace(taskEn)), TaskZh: maskSecrets(normalizeSpace(taskZh)),
+					Detail: detail, DetailZh: detail,
 					URL: addr, Tag: tag, Quiet: !prefs.NotifyDoneSound, Kind: "done",
 				}
+				who.applyTo(&note)
 			}
 			// (The last look, after all that is read on the host: meanwhile at
 			// work again, waiting, or looked at — none goes. review r2a-8, r2b-4.)
@@ -1366,6 +1395,98 @@ func doneReasonFromSaid(rawSaid, title, agent string) string {
 		said = clipWords(maskSecrets(title), alertReasonMax)
 	}
 	return said
+}
+
+// doneDetailFromSaid produces the ~160-rune plain-text summary of an agent's
+// last assistant reply for rich in-page alert cards: strips Markdown, masks
+// secrets BEFORE clipping, and falls back to a meaningful terminal title.
+func doneDetailFromSaid(rawSaid, title, agent string) string {
+	said := stripMarkdown(rawSaid)
+	said = maskSecrets(normalizeSpace(said))
+	if said != "" {
+		return clipWords(said, inPageDetailMax)
+	}
+	if titleSays(title, agent) {
+		return clipWords(maskSecrets(normalizeSpace(title)), inPageDetailMax)
+	}
+	return ""
+}
+
+// lastConvoAssistantReply peeks the already-parsed in-memory conversation
+// state for pane (never issuing SSH reads) and returns the text of the latest
+// assistant reply since the last user message, or "" when unavailable.
+func (s *Server) lastConvoAssistantReply(sessionID string, pane herdr.Pane) string {
+	if s == nil || sessionID == "" || pane.ID == "" {
+		return ""
+	}
+	st := s.convos.peek(sessionID + "\x00" + pane.ID)
+	if st == nil {
+		return ""
+	}
+	st.mu.Lock()
+	var entries []convo.Entry
+	if st.parser != nil && st.reason == "" {
+		entries = st.parser.Since(0)
+	}
+	sid := st.sid
+	st.mu.Unlock()
+	if len(entries) == 0 {
+		return ""
+	}
+	if paneSID := agentSession(pane); paneSID != "" && sid != "" && !strings.EqualFold(paneSID, sid) && !strings.Contains(strings.ToLower(paneSID), strings.ToLower(sid)) {
+		return ""
+	}
+	for i := len(entries) - 1; i >= 0; i-- {
+		e := entries[i]
+		if e.Gone {
+			continue
+		}
+		if e.Role == convo.RoleUser {
+			return ""
+		}
+		if e.Role != convo.RoleAssistant {
+			continue
+		}
+		var parts []string
+		for _, p := range e.Parts {
+			if p.Kind == convo.KindText && strings.TrimSpace(p.Text) != "" {
+				parts = append(parts, p.Text)
+			}
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, " ")
+		}
+	}
+	return ""
+}
+
+var (
+	mdFenceRe      = regexp.MustCompile("(?m)```[a-zA-Z0-9_.+-]*")
+	mdImageRe      = regexp.MustCompile(`!\[([^\]]*)\]\([^)]*\)`)
+	mdLinkRe       = regexp.MustCompile(`\[([^\]]*)\]\([^)]*\)`)
+	mdHeadingRe    = regexp.MustCompile(`(?m)(?:^|\s)#{1,6}\s+`)
+	mdBlockquoteRe = regexp.MustCompile(`(?m)^\s*>\s*`)
+	mdHRRe         = regexp.MustCompile(`(?m)^\s*([-*_]){3,}\s*$`)
+	mdListRe       = regexp.MustCompile(`(?m)(?:^|\s)(?:[-*+]|\d+\.)\s+`)
+	mdStrongRe     = regexp.MustCompile(`\*\*|__|~~|` + "`+")
+	mdItalicStarRe = regexp.MustCompile(`(^|[\s(\[{"'（【「])\*([^\s*][^*]*?[^\s*]|[^\s*])\*($|[\s.,;:!?)\]}"'）。，！？；：])`)
+)
+
+// stripMarkdown strips common Markdown formatting (fenced code markers,
+// images, links, headings, blockquotes, list bullets, bold/italic/code marks)
+// while keeping readable prose text. Works on both raw multiline Markdown and
+// already whitespace-flattened strings.
+func stripMarkdown(s string) string {
+	s = mdFenceRe.ReplaceAllString(s, " ")
+	s = mdImageRe.ReplaceAllString(s, "$1")
+	s = mdLinkRe.ReplaceAllString(s, "$1")
+	s = mdHRRe.ReplaceAllString(s, " ")
+	s = mdBlockquoteRe.ReplaceAllString(s, "")
+	s = mdHeadingRe.ReplaceAllString(s, " ")
+	s = mdListRe.ReplaceAllString(s, " ")
+	s = mdStrongRe.ReplaceAllString(s, "")
+	s = mdItalicStarRe.ReplaceAllString(s, "$1$2$3")
+	return s
 }
 
 // doneReason returns body line 1 for a finished alert — the agent's last words
@@ -1710,16 +1831,16 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 		return
 	}
 
-	taskEn, taskZh, ctxEn, ctxZh := s.alertWho(sess, h, tr, parentPane)
+	who := s.alertWhoDetail(sess, h, tr, parentPane)
 	rawEn, rawZh := w.reasonFor(tr.Pane.Agent)
-	tEn, tZh, bEn, bZh := alertText(w.kind.alertKind(), isSub, taskEn, taskZh, rawEn, rawZh, ctxEn, ctxZh)
+	tEn, tZh, bEn, bZh := alertText(w.kind.alertKind(), isSub, who.taskEn, who.taskZh, rawEn, rawZh, who.ctxEn, who.ctxZh)
 	note := notify.Note{
 		Title:       tEn,
 		TitleZh:     tZh,
 		Body:        bEn,
 		BodyZh:      bZh,
-		Task:        maskSecrets(normalizeSpace(taskEn)),
-		TaskZh:      maskSecrets(normalizeSpace(taskZh)),
+		Detail:      inPageDetailLine(rawEn),
+		DetailZh:    inPageDetailLine(rawZh),
 		SummaryKind: notify.SummaryNeeds,
 		Subagent:    isSub,
 		URL:         agentAddress(sess.ID, tr.Pane.ID),
@@ -1728,16 +1849,22 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 		Quiet:       false,
 		Kind:        "needs",
 	}
+	who.applyTo(&note)
 	al := &waitAlert{
 		tag:      tag,
 		wait:     wait,
 		user:     sess.OwnerID,
 		session:  sess.ID,
 		pane:     tr.Pane.ID,
-		taskEn:   taskEn,
-		taskZh:   taskZh,
-		ctxEn:    ctxEn,
-		ctxZh:    ctxZh,
+		taskEn:   who.taskEn,
+		taskZh:   who.taskZh,
+		ctxEn:    who.ctxEn,
+		ctxZh:    who.ctxZh,
+		host:     who.host,
+		agentEn:  who.agentEn,
+		agentZh:  who.agentZh,
+		parentEn: who.parentEn,
+		parentZh: who.parentZh,
 		subagent: isSub,
 	}
 	firstLine := func(s string) string {
@@ -1910,16 +2037,22 @@ func (s *Server) onTerminalAlert(sess *term.Session, a term.Alert) {
 	if len(sess.ID) > 8 {
 		tag = "term-" + sess.ID[:8]
 	}
+	detail := inPageDetailLine(msg)
 	s.sendNote(context.Background(), sess.OwnerID, notify.Note{
-		Title:   tEn,
-		TitleZh: tZh,
-		Body:    bEn,
-		BodyZh:  bZh,
-		Task:    maskSecrets(normalizeSpace(sessName)),
-		TaskZh:  maskSecrets(normalizeSpace(sessName)),
-		URL:     "/t/" + sess.ID,
-		Tag:     tag,
-		Kind:    "needs",
+		Title:    tEn,
+		TitleZh:  tZh,
+		Body:     bEn,
+		BodyZh:   bZh,
+		Task:     clipWords(maskSecrets(normalizeSpace(sessName)), inPageTaskMax),
+		TaskZh:   clipWords(maskSecrets(normalizeSpace(sessName)), inPageTaskMax),
+		Host:     strings.TrimSpace(maskSecrets(normalizeSpace(info.HostName))),
+		Agent:    "Terminal",
+		AgentZh:  "终端",
+		Detail:   detail,
+		DetailZh: detail,
+		URL:      "/t/" + sess.ID,
+		Tag:      tag,
+		Kind:     "needs",
 	})
 }
 

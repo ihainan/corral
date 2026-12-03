@@ -9,7 +9,16 @@ export interface InPageAlertPayload {
   title_zh?: string
   body?: string
   body_zh?: string
+  task?: string
+  task_zh?: string
   host?: string
+  agent?: string
+  agent_zh?: string
+  parent?: string
+  parent_zh?: string
+  detail?: string
+  detail_zh?: string
+  at?: number
   url?: string
   targets?: string[]
   tag?: string
@@ -27,7 +36,12 @@ export interface InPageAlertItem {
   kind: InPageDisplayKind
   title: string
   body: string
+  task?: string
   host?: string
+  agent?: string
+  parent?: string
+  detail?: string
+  at?: number
   url: string
   targets?: string[]
   tag: string
@@ -135,6 +149,17 @@ function isParentAttribution(part: string): boolean {
   return part.startsWith('由「') || /^Started by\s/i.test(part)
 }
 
+function extractParentName(part: string): string {
+  const trimmed = part.trim()
+  const zhMatch = /^由「([^」]+)」派出$/.exec(trimmed)
+  if (zhMatch) return zhMatch[1].trim()
+  const enQuoted = /^Started by\s+['"]([^'"]+)['"]$/i.exec(trimmed)
+  if (enQuoted) return enQuoted[1].trim()
+  const enPlain = /^Started by\s+(.+)$/i.exec(trimmed)
+  if (enPlain) return enPlain[1].trim()
+  return ''
+}
+
 export function isDismissAlertKind(kind: string | undefined): boolean {
   const k = (kind || '').trim().toLowerCase()
   return k === 'handled' || k === 'session_ended'
@@ -152,6 +177,30 @@ export function resolveAlertText(
   const title = ((zh && raw.title_zh) || raw.title || '').trim()
   const body = (zh && raw.body_zh) || raw.body || ''
   return { title, body }
+}
+
+// resolveAlertFields picks all localized text fields from an alert payload,
+// falling back to English / unlocalized fields when *_zh counterparts are absent.
+export function resolveAlertFields(
+  raw: InPageAlertPayload,
+  lang: 'zh-CN' | 'en',
+): {
+  title: string
+  body: string
+  task: string
+  host: string
+  agent: string
+  parent: string
+  detail: string
+} {
+  const zh = lang === 'zh-CN'
+  const { title, body } = resolveAlertText(raw, lang)
+  const task = ((zh && raw.task_zh) || raw.task || '').trim()
+  const host = (typeof raw.host === 'string' ? raw.host : '').trim()
+  const agent = ((zh && raw.agent_zh) || raw.agent || '').trim()
+  const parent = ((zh && raw.parent_zh) || raw.parent || '').trim()
+  const detail = ((zh && raw.detail_zh) || raw.detail || '').trim()
+  return { title, body, task, host, agent, parent, detail }
 }
 
 // classifyInPageAlert decides how a Corral window handles an incoming alert
@@ -201,21 +250,28 @@ export function extractTaskName(title: string): string {
   return trimmed
 }
 
-// extractAlertHost extracts the host name from an alert's structured context
-// line (see internal/web/notify_text.go alertContextLine / subagentContextLine:
-// "<prog> · <host> [· <ws>]" or "由「...」派出 · <prog> · <host>", as well as
-// terminal alerts where the second line is just the host name).
-export function extractAlertHost(body?: string, taskName?: string): string {
-  if (!body) return ''
+export interface ParsedAlertBody {
+  host: string
+  agent: string
+  parent: string
+  detail: string
+}
+
+// parseAlertBodyContext splits an alert's legacy multi-line body into structured
+// context metadata (host, agent program, sub-agent parent session) and body
+// detail text. Matches internal/web/notify_text.go alertContextLine /
+// subagentContextLine as well as two-line terminal alerts.
+export function parseAlertBodyContext(body?: string, taskName?: string): ParsedAlertBody {
+  if (!body) return { host: '', agent: '', parent: '', detail: '' }
   const lines = body
     .split('\n')
     .map((l) => l.trim())
     .filter(Boolean)
-  if (lines.length === 0) return ''
+  if (lines.length === 0) return { host: '', agent: '', parent: '', detail: '' }
   const last = lines[lines.length - 1]
   const cleanTask = (taskName || '').trim()
 
-  const pick = (candidate: string): string => {
+  const pickHost = (candidate: string): string => {
     const c = candidate.trim()
     if (!c || c === cleanTask || isParentAttribution(c) || KNOWN_AGENT_PROGRAMS.has(c.toLowerCase())) {
       return ''
@@ -228,21 +284,55 @@ export function extractAlertHost(body?: string, taskName?: string): string {
       .split(' · ')
       .map((p) => p.trim())
       .filter(Boolean)
+    let parent = ''
+    let agent = ''
+    let host = ''
     const progIdx = parts.findIndex((p) => KNOWN_AGENT_PROGRAMS.has(p.toLowerCase()))
-    if (progIdx >= 0) {
-      if (progIdx + 1 < parts.length) return pick(parts[progIdx + 1])
-      if (progIdx > 0) return pick(parts[progIdx - 1])
-      return ''
+    for (const p of parts) {
+      if (!parent && isParentAttribution(p)) {
+        parent = extractParentName(p)
+      }
     }
-    if (parts.length > 0) return pick(parts[0])
-    return ''
+    if (progIdx >= 0) {
+      agent = parts[progIdx]
+      if (progIdx + 1 < parts.length) host = pickHost(parts[progIdx + 1])
+      if (!host && progIdx > 0) host = pickHost(parts[progIdx - 1])
+    } else if (lines.length >= 2 && parts.length > 0) {
+      host = pickHost(parts[0])
+    }
+
+    const isContextLine = lines.length >= 2 ? !!(agent || parent || host) : !!(agent || parent)
+    if (isContextLine) {
+      return {
+        host,
+        agent,
+        parent,
+        detail: lines.slice(0, -1).join(' ').trim(),
+      }
+    }
   }
 
-  // Two-line body where line 2 is a standalone host name (e.g. terminal bell).
+  // Two-line body where line 2 is a standalone host name (e.g. terminal bell)
+  // or a standalone known agent program.
   if (lines.length >= 2 && last.length <= 48 && !/\s{2,}/.test(last)) {
-    return pick(last)
+    if (KNOWN_AGENT_PROGRAMS.has(last.toLowerCase())) {
+      return { host: '', agent: last, parent: '', detail: lines.slice(0, -1).join(' ').trim() }
+    }
+    const h = pickHost(last)
+    if (h) {
+      return { host: h, agent: '', parent: '', detail: lines.slice(0, -1).join(' ').trim() }
+    }
   }
-  return ''
+
+  return { host: '', agent: '', parent: '', detail: lines.join(' ').trim() }
+}
+
+// extractAlertHost extracts the host name from an alert's structured context
+// line (see internal/web/notify_text.go alertContextLine / subagentContextLine:
+// "<prog> · <host> [· <ws>]" or "由「...」派出 · <prog> · <host>", as well as
+// terminal alerts where the second line is just the host name).
+export function extractAlertHost(body?: string, taskName?: string): string {
+  return parseAlertBodyContext(body, taskName).host
 }
 
 // formatStatusLabel returns the localized status label for the card header row.
@@ -253,29 +343,75 @@ export function formatStatusLabel(kind: InPageDisplayKind, lang: 'zh-CN' | 'en')
   return kind === 'failed' ? 'Stopped with an error' : kind === 'done' ? 'Done' : 'Needs you'
 }
 
-export interface FormattedAlertCard {
-  status: string
-  task: string
-  host: string
+// formatRelativeTime renders a concise relative timestamp for an alert card
+// (e.g. "刚刚" / "2 分钟前" / "just now" / "2 min ago").
+export function formatRelativeTime(at: number | undefined, now: number, lang: 'zh-CN' | 'en'): string {
+  if (typeof at !== 'number' || !Number.isFinite(at) || at <= 0) return ''
+  const diffMs = Math.max(0, now - at)
+  const mins = Math.floor(diffMs / 60_000)
+  if (mins < 1) return lang === 'zh-CN' ? '刚刚' : 'just now'
+  if (mins < 60) return lang === 'zh-CN' ? `${mins} 分钟前` : `${mins} min ago`
+  const hours = Math.floor(mins / 60)
+  if (hours < 24) return lang === 'zh-CN' ? `${hours} 小时前` : `${hours} h ago`
+  const days = Math.floor(hours / 24)
+  return lang === 'zh-CN' ? `${days} 天前` : `${days} d ago`
 }
 
-// formatCardText splits an alert into the two-line card display fields:
+export function formatParentLabel(parent: string, lang: 'zh-CN' | 'en'): string {
+  const p = parent.trim()
+  if (!p) return ''
+  return lang === 'zh-CN' ? `父会话：${p}` : `Parent: ${p}`
+}
+
+export interface FormatCardExtra {
+  task?: string
+  agent?: string
+  parent?: string
+  detail?: string
+  at?: number
+  now?: number
+}
+
+export interface FormattedAlertCard {
+  status: string
+  time: string
+  task: string
+  host: string
+  agent: string
+  parent: string
+  parentLabel: string
+  metaLine: string
+  detail: string
+}
+
+// formatCardText splits an alert into the rich card display fields:
 //   - status: localized status word ("需要你" / "出错停止" / "已完成", etc.)
-//   - task: agent/task name (or full summary text for multi-agent summaries)
-//   - host: optional muted host name extracted from explicit host or body context
+//   - time: relative timestamp ("刚刚" / "2 分钟前" / "just now", etc.)
+//   - task: full agent/task name (up to 2 lines in UI; summary titles kept intact)
+//   - host / agent / parent / parentLabel / metaLine: second info row
+//   - detail: 1-3 line summary (waiting reason, error reason, or done reply digest)
 export function formatCardText(
   title: string,
   body: string | undefined,
   kind: InPageDisplayKind,
   lang: 'zh-CN' | 'en',
   explicitHost?: string,
+  extra?: FormatCardExtra,
 ): FormattedAlertCard {
   const status = formatStatusLabel(kind, lang)
   const trimmed = title.trim()
-  const task = SUMMARY_TITLE_RE.test(trimmed) ? trimmed : extractTaskName(trimmed)
+  const explicitTask = (extra?.task || '').trim()
+  const task = SUMMARY_TITLE_RE.test(trimmed) ? trimmed : explicitTask || extractTaskName(trimmed)
+  const parsed = parseAlertBodyContext(body, task)
   const rawHost = (explicitHost || '').trim()
-  const host = rawHost && rawHost !== task ? rawHost : extractAlertHost(body, task)
-  return { status, task, host }
+  const host = rawHost && rawHost !== task ? rawHost : parsed.host
+  const agent = (extra?.agent || '').trim() || parsed.agent
+  const parent = (extra?.parent || '').trim() || parsed.parent
+  const parentLabel = formatParentLabel(parent, lang)
+  const metaLine = [host, agent, parentLabel].filter(Boolean).join(' · ')
+  const detail = (extra?.detail || '').trim() || parsed.detail
+  const time = formatRelativeTime(extra?.at, extra?.now ?? Date.now(), lang)
+  return { status, time, task, host, agent, parent, parentLabel, metaLine, detail }
 }
 
 // formatPillLabel renders a compact single-line label (also used for accessible
@@ -294,16 +430,22 @@ export function formatPillLabel(title: string, kind: InPageDisplayKind, lang: 'z
   return task ? `${prefix}: ${task}` : prefix
 }
 
-// formatPillTooltip combines the full original title and body lines (reason,
-// host, agent) for the native title hover tooltip.
-export function formatPillTooltip(title: string, body?: string): string {
+// formatPillTooltip combines the full original title, detail, and body lines
+// (reason, host, agent) for the native title hover tooltip.
+export function formatPillTooltip(title: string, body?: string, detail?: string): string {
   const parts = [title.trim()]
+  const cleanDetail = (detail || '').trim()
+  const bodyLines: string[] = []
   if (body) {
     for (const line of body.split('\n')) {
       const t = line.trim()
-      if (t) parts.push(t)
+      if (t) bodyLines.push(t)
     }
   }
+  if (cleanDetail && !bodyLines.some((l) => l.includes(cleanDetail))) {
+    parts.push(cleanDetail)
+  }
+  parts.push(...bodyLines)
   return parts.filter(Boolean).join('\n')
 }
 
@@ -488,7 +630,8 @@ export function evaluateInPageAlert(
   },
 ): InPageAlertDecision {
   const now = opts.now ?? Date.now()
-  const { title, body } = resolveAlertText(raw, opts.lang)
+  const fields = resolveAlertFields(raw, opts.lang)
+  const { title, body } = fields
   const tag = typeof raw.tag === 'string' ? raw.tag : ''
   const seq = typeof raw.seq === 'number' && Number.isFinite(raw.seq) ? raw.seq : undefined
   const normSeq = seq !== undefined ? normalizeAlertSeq(seq) : undefined
@@ -539,7 +682,7 @@ export function evaluateInPageAlert(
   if (tag && seq !== undefined) {
     opts.seen.record(tag, seq, now)
   }
-  const host = typeof raw.host === 'string' && raw.host.trim() ? raw.host.trim() : undefined
+  const at = typeof raw.at === 'number' && Number.isFinite(raw.at) && raw.at > 0 ? raw.at : now
   return {
     ack: true,
     action: 'show',
@@ -547,7 +690,12 @@ export function evaluateInPageAlert(
       kind: disposition,
       title,
       body,
-      ...(host ? { host } : {}),
+      ...(fields.task ? { task: fields.task } : {}),
+      ...(fields.host ? { host: fields.host } : {}),
+      ...(fields.agent ? { agent: fields.agent } : {}),
+      ...(fields.parent ? { parent: fields.parent } : {}),
+      ...(fields.detail ? { detail: fields.detail } : {}),
+      at,
       url,
       targets,
       tag,

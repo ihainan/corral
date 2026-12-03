@@ -66,11 +66,17 @@ const appCssSource = readFileSync(
   const {
     extractTaskName,
     extractAlertHost,
+    parseAlertBodyContext,
     formatStatusLabel,
+    formatRelativeTime,
+    formatParentLabel,
     formatCardText,
     formatPillLabel,
     formatPillTooltip,
     resolveAlertText,
+    resolveAlertFields,
+    evaluateInPageAlert,
+    createDismissedAlertMemory,
   } = logicMod
 
   assert.equal(extractTaskName('需要批准：WP2 下载按钮'), 'WP2 下载按钮')
@@ -108,27 +114,222 @@ const appCssSource = readFileSync(
   // Host identical to task name is not duplicated
   assert.equal(extractAlertHost('Claude Code · dev-box', 'dev-box'), '')
 
-  // Two-line card formatting (zh-CN & en)
+  // Rich card formatting (legacy body extraction fallback, zh-CN & en)
+  const tNow = 1_733_110_120_000
   assert.deepEqual(
     formatCardText('需要批准：WP2 下载按钮', '运行 npm test\nClaude Code · gpu-01 · corral', 'needs', 'zh-CN'),
-    { status: '需要你', task: 'WP2 下载按钮', host: 'gpu-01' },
+    {
+      status: '需要你',
+      time: '',
+      task: 'WP2 下载按钮',
+      host: 'gpu-01',
+      agent: 'Claude Code',
+      parent: '',
+      parentLabel: '',
+      metaLine: 'gpu-01 · Claude Code',
+      detail: '运行 npm test',
+    },
   )
   assert.deepEqual(
     formatCardText('Done: ZGCAI-Common-AI-Skills 公共服务化', 'Claude Code · node-03', 'done', 'zh-CN'),
-    { status: '已完成', task: 'ZGCAI-Common-AI-Skills 公共服务化', host: 'node-03' },
+    {
+      status: '已完成',
+      time: '',
+      task: 'ZGCAI-Common-AI-Skills 公共服务化',
+      host: 'node-03',
+      agent: 'Claude Code',
+      parent: '',
+      parentLabel: '',
+      metaLine: 'node-03 · Claude Code',
+      detail: '',
+    },
   )
   assert.deepEqual(
     formatCardText('Done: ZGCAI-Common-AI-Skills 公共服务化', 'Claude Code · node-03', 'done', 'en'),
-    { status: 'Done', task: 'ZGCAI-Common-AI-Skills 公共服务化', host: 'node-03' },
+    {
+      status: 'Done',
+      time: '',
+      task: 'ZGCAI-Common-AI-Skills 公共服务化',
+      host: 'node-03',
+      agent: 'Claude Code',
+      parent: '',
+      parentLabel: '',
+      metaLine: 'node-03 · Claude Code',
+      detail: '',
+    },
   )
   assert.deepEqual(
     formatCardText('Stopped with an error: Build pipeline', 'rate limit', 'failed', 'en', 'ci-runner-1'),
-    { status: 'Stopped with an error', task: 'Build pipeline', host: 'ci-runner-1' },
+    {
+      status: 'Stopped with an error',
+      time: '',
+      task: 'Build pipeline',
+      host: 'ci-runner-1',
+      agent: '',
+      parent: '',
+      parentLabel: '',
+      metaLine: 'ci-runner-1',
+      detail: 'rate limit',
+    },
   )
   assert.deepEqual(
     formatCardText('3 个任务在等你', '', 'needs', 'zh-CN'),
-    { status: '需要你', task: '3 个任务在等你', host: '' },
+    {
+      status: '需要你',
+      time: '',
+      task: '3 个任务在等你',
+      host: '',
+      agent: '',
+      parent: '',
+      parentLabel: '',
+      metaLine: '',
+      detail: '',
+    },
   )
+
+  // Explicit new payload fields (task, host, agent, parent, detail, at) override legacy truncation
+  assert.deepEqual(
+    formatCardText(
+      '已完成：ZGCAI-Agent-Platform 多开…',
+      '已完成\nClaude Code · prod-dev-box',
+      'done',
+      'zh-CN',
+      'prod-dev-box',
+      {
+        task: 'ZGCAI-Agent-Platform 多开发者协作与权限重构',
+        agent: 'Claude Code',
+        parent: '主架构评审',
+        detail: '已补齐全部 18 个单测并验证深浅色模式与移动端排版无溢出。',
+        at: tNow - 125_000,
+        now: tNow,
+      },
+    ),
+    {
+      status: '已完成',
+      time: '2 分钟前',
+      task: 'ZGCAI-Agent-Platform 多开发者协作与权限重构',
+      host: 'prod-dev-box',
+      agent: 'Claude Code',
+      parent: '主架构评审',
+      parentLabel: '父会话：主架构评审',
+      metaLine: 'prod-dev-box · Claude Code · 父会话：主架构评审',
+      detail: '已补齐全部 18 个单测并验证深浅色模式与移动端排版无溢出。',
+    },
+  )
+  assert.deepEqual(
+    formatCardText(
+      'Approval needed: API refactor',
+      '',
+      'needs',
+      'en',
+      'prod-dev-box',
+      {
+        task: 'API refactor & streaming alert card',
+        agent: 'Codex',
+        parent: 'Main orchestrator',
+        detail: 'Codex wants to run: go test ./internal/...',
+        at: tNow - 10_000,
+        now: tNow,
+      },
+    ),
+    {
+      status: 'Needs you',
+      time: 'just now',
+      task: 'API refactor & streaming alert card',
+      host: 'prod-dev-box',
+      agent: 'Codex',
+      parent: 'Main orchestrator',
+      parentLabel: 'Parent: Main orchestrator',
+      metaLine: 'prod-dev-box · Codex · Parent: Main orchestrator',
+      detail: 'Codex wants to run: go test ./internal/...',
+    },
+  )
+
+  // Sub-agent legacy body context extraction (both zh-CN and en)
+  assert.deepEqual(
+    parseAlertBodyContext('Codex 要运行命令：npm test\n由「主任务」派出 · Codex · gpu-02', 'WP2'),
+    { host: 'gpu-02', agent: 'Codex', parent: '主任务', detail: 'Codex 要运行命令：npm test' },
+  )
+  assert.deepEqual(
+    parseAlertBodyContext("Started by 'Main' · Claude Code · dev-box", 'API docs'),
+    { host: 'dev-box', agent: 'Claude Code', parent: 'Main', detail: '' },
+  )
+  // Single-line prose with " · " (no known agent or parent) stays as detail, not misparsed as context
+  assert.deepEqual(
+    parseAlertBodyContext('完成 3 项改动 · 耗时 12s', 'WP2'),
+    { host: '', agent: '', parent: '', detail: '完成 3 项改动 · 耗时 12s' },
+  )
+
+  // Relative time formatting (zh-CN & en) and missing/invalid timestamps
+  assert.equal(formatRelativeTime(undefined, tNow, 'zh-CN'), '')
+  assert.equal(formatRelativeTime(0, tNow, 'en'), '')
+  assert.equal(formatRelativeTime(tNow + 5000, tNow, 'zh-CN'), '刚刚')
+  assert.equal(formatRelativeTime(tNow - 45_000, tNow, 'zh-CN'), '刚刚')
+  assert.equal(formatRelativeTime(tNow - 45_000, tNow, 'en'), 'just now')
+  assert.equal(formatRelativeTime(tNow - 120_000, tNow, 'zh-CN'), '2 分钟前')
+  assert.equal(formatRelativeTime(tNow - 120_000, tNow, 'en'), '2 min ago')
+  assert.equal(formatRelativeTime(tNow - 7_200_000, tNow, 'zh-CN'), '2 小时前')
+  assert.equal(formatRelativeTime(tNow - 7_200_000, tNow, 'en'), '2 h ago')
+  assert.equal(formatRelativeTime(tNow - 172_800_000, tNow, 'zh-CN'), '2 天前')
+  assert.equal(formatRelativeTime(tNow - 172_800_000, tNow, 'en'), '2 d ago')
+  assert.equal(formatParentLabel('主会话', 'zh-CN'), '父会话：主会话')
+  assert.equal(formatParentLabel('Main', 'en'), 'Parent: Main')
+  assert.equal(formatParentLabel('', 'zh-CN'), '')
+
+  // resolveAlertFields + evaluateInPageAlert carry rich fields and default `at` to arrival time
+  const richPayload = {
+    title: 'Done: Build',
+    title_zh: '已完成：构建',
+    body: 'All passed\nClaude Code · prod-1',
+    body_zh: '全部通过\nClaude Code · prod-1',
+    task: 'Build & Deploy Pipeline',
+    task_zh: '构建与发布流水线',
+    host: 'prod-1',
+    agent: 'Claude Code',
+    agent_zh: 'Claude Code',
+    parent: 'Release Manager',
+    parent_zh: '发布主会话',
+    detail: 'All 42 tests passed and image built cleanly.',
+    detail_zh: '全部 42 个测试通过，镜像构建完成。',
+    url: '/agents?s=s1&pane=p1',
+    tag: 'rich-1',
+    seq: 1001,
+    kind: 'done',
+  }
+  assert.deepEqual(resolveAlertFields(richPayload, 'zh-CN'), {
+    title: '已完成：构建',
+    body: '全部通过\nClaude Code · prod-1',
+    task: '构建与发布流水线',
+    host: 'prod-1',
+    agent: 'Claude Code',
+    parent: '发布主会话',
+    detail: '全部 42 个测试通过，镜像构建完成。',
+  })
+  const evalRich = evaluateInPageAlert(richPayload, {
+    lang: 'zh-CN',
+    isCovered: () => false,
+    dismissed: createDismissedAlertMemory(),
+    seen: createDismissedAlertMemory(),
+    now: tNow,
+  })
+  assert.equal(evalRich.action, 'show')
+  assert.equal(evalRich.item.task, '构建与发布流水线')
+  assert.equal(evalRich.item.host, 'prod-1')
+  assert.equal(evalRich.item.agent, 'Claude Code')
+  assert.equal(evalRich.item.parent, '发布主会话')
+  assert.equal(evalRich.item.detail, '全部 42 个测试通过，镜像构建完成。')
+  assert.equal(evalRich.item.at, tNow, 'missing payload.at falls back to arrival timestamp')
+
+  const evalWithAt = evaluateInPageAlert({ ...richPayload, tag: 'rich-2', seq: 1002, at: tNow - 60_000 }, {
+    lang: 'en',
+    isCovered: () => false,
+    dismissed: createDismissedAlertMemory(),
+    seen: createDismissedAlertMemory(),
+    now: tNow,
+  })
+  assert.equal(evalWithAt.item.at, tNow - 60_000)
+  assert.equal(evalWithAt.item.detail, 'All 42 tests passed and image built cleanly.')
+  assert.equal(evalWithAt.item.parent, 'Release Manager')
 
   // resolveAlertText picks zh fields for zh-CN and English fields for en
   const bilingual = {
@@ -417,9 +618,10 @@ const appCssSource = readFileSync(
   const inpageStart = appCssSource.indexOf('/* In-page agent alerts')
   const inpageEnd = appCssSource.indexOf('/* Host helper daemon section')
   const css = appCssSource.slice(inpageStart, inpageEnd)
-  assert.ok(css.includes('width: min(364px,'), 'Desktop card width is 364px (within 340-380px)')
+  assert.ok(css.includes('width: min(420px,'), 'Desktop card width is 420px (within 400-440px)')
   assert.ok(!css.includes('width: 3px;') && css.includes('--inpage-tone: var(--warn);') && css.includes('--inpage-tone: var(--danger);') && css.includes('--inpage-tone: var(--ok);'), 'Status tones use warn/danger/ok tokens without a thick left bar')
-  assert.ok(css.includes('box-shadow: var(--shadow-pop);'), 'Card uses elevated shadow token')
+  assert.ok(css.includes('var(--inpage-shadow-drop)') && css.includes('box-shadow:'), 'Card uses elevated shadow')
+  assert.ok(css.includes('-webkit-line-clamp: 2;') && css.includes('-webkit-line-clamp: 3;'), 'Task clamps to 2 lines and detail clamps to 3 lines')
   assert.ok(!css.includes('infinite'), 'No repeated pulsing or blinking animations')
   assert.ok(
     css.includes('@media (max-width: 759.98px)') &&
@@ -429,9 +631,8 @@ const appCssSource = readFileSync(
   )
   assert.ok(
     css.includes('@media (max-width: 479.98px)') &&
-      css.includes('grid-column: 1 / -1;') &&
-      css.includes('text-overflow: ellipsis;'),
-    'Narrow screens prevent status/View overlap and give task name a full readable line',
+      css.includes('overflow-wrap: anywhere;'),
+    'Narrow screens prevent overlap and wrap long words cleanly without overflow',
   )
   assert.ok(
     css.includes('overflow-y: auto;') &&

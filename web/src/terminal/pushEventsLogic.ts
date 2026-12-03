@@ -8,6 +8,16 @@ export interface PushInPageAlertMsg {
   title_zh?: string
   body?: string
   body_zh?: string
+  task?: string
+  task_zh?: string
+  host?: string
+  agent?: string
+  agent_zh?: string
+  parent?: string
+  parent_zh?: string
+  detail?: string
+  detail_zh?: string
+  at?: number
   url?: string
   targets?: string[]
   tag?: string
@@ -90,6 +100,16 @@ export function parsePushMessage(raw: string): PushServerMsg | null {
         if (titleZh) msg.title_zh = titleZh
         if (typeof v.body === 'string' && v.body) msg.body = v.body
         if (typeof v.body_zh === 'string' && v.body_zh) msg.body_zh = v.body_zh
+        if (typeof v.task === 'string' && v.task) msg.task = v.task
+        if (typeof v.task_zh === 'string' && v.task_zh) msg.task_zh = v.task_zh
+        if (typeof v.host === 'string' && v.host) msg.host = v.host
+        if (typeof v.agent === 'string' && v.agent) msg.agent = v.agent
+        if (typeof v.agent_zh === 'string' && v.agent_zh) msg.agent_zh = v.agent_zh
+        if (typeof v.parent === 'string' && v.parent) msg.parent = v.parent
+        if (typeof v.parent_zh === 'string' && v.parent_zh) msg.parent_zh = v.parent_zh
+        if (typeof v.detail === 'string' && v.detail) msg.detail = v.detail
+        if (typeof v.detail_zh === 'string' && v.detail_zh) msg.detail_zh = v.detail_zh
+        if (typeof v.at === 'number' && Number.isFinite(v.at) && v.at > 0) msg.at = v.at
         if (typeof v.url === 'string' && v.url) msg.url = v.url
         if (Array.isArray(v.targets)) {
           const targets = v.targets.filter((x): x is string => typeof x === 'string' && x.length > 0)

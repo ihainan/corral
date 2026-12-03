@@ -3,6 +3,9 @@ package web
 import (
 	"strings"
 	"testing"
+
+	"github.com/ihainan/corral/internal/convo"
+	"github.com/ihainan/corral/internal/herdr"
 )
 
 // A finished alert's line: the agent's last words, Markdown's marks out, cut
@@ -50,5 +53,115 @@ func TestPlainWords(t *testing.T) {
 		if got := maskSecrets(in); got != want {
 			t.Errorf("maskSecrets(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestDoneDetailFromSaid(t *testing.T) {
+	// Strips multiline and collapsed Markdown cleanly.
+	md := strings.Join([]string{
+		"## 本轮完成",
+		"- 修复了 **通知卡片** 的 *排版* 与 ~~旧样式~~，详见 [InPageAlerts.tsx](web/src/components/InPageAlerts.tsx)",
+		"> 运行 `go test ./internal/...` 全部通过",
+		"```bash",
+		"pnpm run build",
+		"```",
+		"![preview](https://example.com/shot.png?token=secret123)",
+	}, "\n")
+	got := doneDetailFromSaid(md, "", "claude")
+	for _, forbidden := range []string{"##", "**", "~~", "```", "web/src/components/InPageAlerts.tsx", "secret123", "https://"} {
+		if strings.Contains(got, forbidden) {
+			t.Errorf("doneDetailFromSaid left markdown/url %q in %q", forbidden, got)
+		}
+	}
+	for _, want := range []string{"本轮完成", "通知卡片", "InPageAlerts.tsx", "go test ./internal/...", "pnpm run build", "preview"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("doneDetailFromSaid missing %q in %q", want, got)
+		}
+	}
+
+	// Masks secrets BEFORE clipping so a token straddling the 160-rune boundary
+	// is never half-truncated into an unmasked stub.
+	prefix := strings.Repeat("已完成功能验证并更新文档，", 12) // 144 runes
+	rawWithBoundarySecret := prefix + "key=sk-ant-api03-AbCdEf0123456789xyzXYZ0123456789 and more text"
+	masked := doneDetailFromSaid(rawWithBoundarySecret, "", "claude")
+	if strings.Contains(masked, "sk-ant") || strings.Contains(masked, "AbCdEf") {
+		t.Errorf("secret leaked near clip boundary: %q", masked)
+	}
+	if len([]rune(masked)) > inPageDetailMax {
+		t.Errorf("masked detail len = %d runes, want <= %d", len([]rune(masked)), inPageDetailMax)
+	}
+
+	// Masks URL query params, credentials, bearer tokens, and password assignments.
+	secretReply := "部署完成，登录 https://admin:pw123@app.example.com/auth?code=abcdef0123456789abcdef0123456789 并设置 password=supersecret 和 Authorization: Bearer eyJhbGciOi.sig"
+	maskedReply := doneDetailFromSaid(secretReply, "", "codex")
+	for _, leak := range []string{"pw123", "abcdef0123456789", "supersecret", "eyJhbGciOi"} {
+		if strings.Contains(maskedReply, leak) {
+			t.Errorf("doneDetailFromSaid leaked %q in %q", leak, maskedReply)
+		}
+	}
+	if !strings.Contains(maskedReply, "https://app.example.com/auth…") {
+		t.Errorf("doneDetailFromSaid should keep sanitized host/path: %q", maskedReply)
+	}
+
+	// Clips long plain text cleanly to ~160 runes with ellipsis, without splitting
+	// an English word in half.
+	longZh := strings.Repeat("字", 220)
+	gotZh := []rune(doneDetailFromSaid(longZh, "", "claude"))
+	if len(gotZh) != inPageDetailMax || gotZh[len(gotZh)-1] != '…' {
+		t.Errorf("long Chinese detail = %d runes (%q), want %d ending with ellipsis", len(gotZh), string(gotZh), inPageDetailMax)
+	}
+	longEn := strings.Repeat("architecture ", 20)
+	gotEn := doneDetailFromSaid(longEn, "", "claude")
+	if len([]rune(gotEn)) > inPageDetailMax || !strings.HasSuffix(gotEn, "…") {
+		t.Errorf("long English detail = %d runes (%q), want <= %d ending with ellipsis", len([]rune(gotEn)), gotEn, inPageDetailMax)
+	}
+	// Must not end with a broken half-word like "archit…".
+	beforeEllipsis := strings.TrimSuffix(gotEn, "…")
+	if !strings.HasSuffix(beforeEllipsis, "architecture") {
+		t.Errorf("word-boundary clip split an English word: %q", gotEn)
+	}
+
+	// Fallback to meaningful terminal title when rawSaid is empty; empty when title is generic.
+	if fb := doneDetailFromSaid("", "✳ 修复下载按钮没反应", "codex"); fb != "✳ 修复下载按钮没反应" {
+		t.Errorf("title fallback = %q, want terminal title", fb)
+	}
+	if fb := doneDetailFromSaid("", "Claude Code", "claude"); fb != "" {
+		t.Errorf("generic title should produce empty detail, got %q", fb)
+	}
+	if fb := doneDetailFromSaid("", "secret token=hunter2 fix", "claude"); strings.Contains(fb, "hunter2") {
+		t.Errorf("title fallback leaked secret: %q", fb)
+	}
+}
+
+func TestLastConvoAssistantReply(t *testing.T) {
+	s := &Server{}
+	pane := herdr.Pane{ID: "w1:p1", Agent: "claude"}
+
+	// Populate an in-memory Claude parser with a user message followed by assistant reply.
+	p := &convo.Claude{}
+	p.Feed([]byte(strings.Join([]string{
+		`{"type":"user","uuid":"u1","message":{"role":"user","content":"Check the alerts"}}`,
+		`{"type":"assistant","uuid":"a1","message":{"role":"assistant","content":[{"type":"text","text":"First turn reply."}]}}`,
+		`{"type":"user","uuid":"u2","message":{"role":"user","content":"Now polish the card"}}`,
+		`{"type":"assistant","uuid":"a2","message":{"role":"assistant","content":[{"type":"text","text":"Updated **InPageAlerts** with ` + "`detail`" + ` and relative time."}]}}`,
+	}, "\n") + "\n"))
+	st := s.convos.get("sess1\x00w1:p1")
+	st.mu.Lock()
+	st.parser = p
+	st.agent = "claude"
+	st.mu.Unlock()
+
+	got := s.lastConvoAssistantReply("sess1", pane)
+	if !strings.Contains(got, "Updated **InPageAlerts**") {
+		t.Fatalf("lastConvoAssistantReply = %q, want latest assistant reply", got)
+	}
+	if detail := doneDetailFromSaid(got, "", "claude"); detail != "Updated InPageAlerts with detail and relative time." {
+		t.Fatalf("doneDetailFromSaid(lastConvoAssistantReply) = %q", detail)
+	}
+
+	// If the last message is a user turn with no assistant reply yet, return "".
+	p.Feed([]byte(`{"type":"user","uuid":"u3","message":{"role":"user","content":"Next question"}}` + "\n"))
+	if got := s.lastConvoAssistantReply("sess1", pane); got != "" {
+		t.Fatalf("lastConvoAssistantReply after unanswered user turn = %q, want empty", got)
 	}
 }

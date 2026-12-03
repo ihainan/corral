@@ -473,9 +473,18 @@ async function showAlert(pushed) {
     const focusedClients = list.filter(isEligibleFocusedClient)
     const targets = Array.isArray(n.targets) ? n.targets.filter((x) => typeof x === 'string' && x) : undefined
     const seq = typeof n.seq === 'number' ? n.seq : undefined
+    const handoffAlert = { title, body, url, targets, tag, seq, quiet: !!n.quiet, kind: n.kind || '', replace: !!n.replace }
+    const detail = (zh && n.detail_zh) || n.detail || ''
+    const agent = (zh && n.agent_zh) || n.agent || ''
+    const parent = (zh && n.parent_zh) || n.parent || ''
+    if (n.host) handoffAlert.host = n.host
+    if (agent) handoffAlert.agent = agent
+    if (parent) handoffAlert.parent = parent
+    if (detail) handoffAlert.detail = detail
+    if (typeof n.at === 'number' && Number.isFinite(n.at) && n.at > 0) handoffAlert.at = n.at
     let handedOff = false
     for (const focused of focusedClients) {
-      if (await handoffToPage(focused, { title, body, url, targets, tag, seq, quiet: !!n.quiet, kind: n.kind || '', replace: !!n.replace })) {
+      if (await handoffToPage(focused, handoffAlert)) {
         handedOff = true
         break
       }

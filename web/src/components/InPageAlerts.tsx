@@ -114,9 +114,9 @@ function forwardSeenToSw(tag: string, seq: number) {
 }
 
 function renderKindIcon(kind: InPageDisplayKind, size: number) {
-  if (kind === 'done') return <CheckCircle2 size={size} strokeWidth={2} />
-  if (kind === 'failed') return <CircleAlert size={size} strokeWidth={2} />
-  return <Bell size={size} strokeWidth={2} />
+  if (kind === 'done') return <CheckCircle2 size={size} strokeWidth={2.2} />
+  if (kind === 'failed') return <CircleAlert size={size} strokeWidth={2.2} />
+  return <Bell size={size} strokeWidth={2.2} />
 }
 
 // Top-right main-content alert card for Corral windows (and full-width inset
@@ -136,6 +136,7 @@ export function InPageAlerts({ userId }: { userId?: number }) {
   const [focused, setFocused] = useState(false)
   const [pageActivity, setPageActivity] = useState(readPageActivity)
   const [anchor, setAnchor] = useState<MainContentAnchor>({ top: 0, right: 0, left: 0 })
+  const [now, setNow] = useState(() => Date.now())
   const rootRef = useRef<HTMLDivElement>(null)
   const seqRef = useRef(0)
   const leaveTimerRef = useRef<number | null>(null)
@@ -333,6 +334,14 @@ export function InPageAlerts({ userId }: { userId?: number }) {
     return observeMainContentAnchor(setAnchor)
   }, [visible])
 
+  // Tick relative timestamps ("刚刚" -> "1 分钟前" -> "2 分钟前") while alerts are visible.
+  useEffect(() => {
+    if (!visible) return
+    setNow(Date.now())
+    const tm = window.setInterval(() => setNow(Date.now()), 15_000)
+    return () => window.clearInterval(tm)
+  }, [visible])
+
   // A press anywhere else ends the focus pause. Not every surface takes focus
   // on a press (the terminal does not), so without this a card whose +N was
   // tapped once would stay paused, and never leave, until the next Tab.
@@ -476,8 +485,15 @@ export function InPageAlerts({ userId }: { userId?: number }) {
   const isLeaving = items.length === 0 && leaving !== null
   const overflow = isLeaving ? [] : items.slice(1)
   const lang = getLang()
-  const headCard = formatCardText(head.title, head.body, head.kind, lang, head.host)
-  const headTip = formatPillTooltip(head.title, head.body)
+  const headCard = formatCardText(head.title, head.body, head.kind, lang, head.host, {
+    task: head.task,
+    agent: head.agent,
+    parent: head.parent,
+    detail: head.detail,
+    at: head.at,
+    now,
+  })
+  const headTip = formatPillTooltip(head.title, head.body, head.detail)
   const anchorStyle = {
     '--inpage-top': `${anchor.top}px`,
     '--inpage-right': `${anchor.right}px`,
@@ -529,19 +545,24 @@ export function InPageAlerts({ userId }: { userId?: number }) {
               openAlertDestination(head.url)
             }}
           >
-            <span className="inpage-card-body">
+            <span className="inpage-card-head">
               <span className="inpage-card-status">
                 <span className="inpage-card-ic" aria-hidden="true">
-                  {renderKindIcon(head.kind, 14)}
+                  {renderKindIcon(head.kind, 16)}
                 </span>
                 <span className="inpage-card-status-text">{headCard.status}</span>
+                {headCard.time && (
+                  <>
+                    <span className="inpage-card-dot" aria-hidden="true">·</span>
+                    <span className="inpage-card-time">{headCard.time}</span>
+                  </>
+                )}
               </span>
-              <span className="inpage-card-meta">
-                <span className="inpage-card-task">{headCard.task}</span>
-                {headCard.host && <span className="inpage-card-host">{headCard.host}</span>}
-              </span>
+              <span className="inpage-card-view">{t('push.inpageView')}</span>
             </span>
-            <span className="inpage-card-view">{t('push.inpageView')}</span>
+            <span className="inpage-card-task">{headCard.task}</span>
+            {headCard.metaLine && <span className="inpage-card-meta">{headCard.metaLine}</span>}
+            {headCard.detail && <span className="inpage-card-detail">{headCard.detail}</span>}
           </button>
           <button
             type="button"
@@ -556,7 +577,7 @@ export function InPageAlerts({ userId }: { userId?: number }) {
             aria-label={t('common.close')}
             title={t('common.close')}
           >
-            <X size={15} aria-hidden="true" />
+            <X size={16} aria-hidden="true" />
           </button>
         </div>
 
@@ -578,8 +599,15 @@ export function InPageAlerts({ userId }: { userId?: number }) {
       {menuOpen && overflow.length > 0 && (
         <div className="inpage-card-menu" role="menu" aria-label={t('push.inpageMore', { n: overflow.length })}>
           {overflow.map((item) => {
-            const card = formatCardText(item.title, item.body, item.kind, lang, item.host)
-            const tip = formatPillTooltip(item.title, item.body)
+            const card = formatCardText(item.title, item.body, item.kind, lang, item.host, {
+              task: item.task,
+              agent: item.agent,
+              parent: item.parent,
+              detail: item.detail,
+              at: item.at,
+              now,
+            })
+            const tip = formatPillTooltip(item.title, item.body, item.detail)
             return (
               <div
                 key={item.id}
@@ -600,13 +628,20 @@ export function InPageAlerts({ userId }: { userId?: number }) {
                   }}
                 >
                   <span className="inpage-menu-item-top">
-                    <span className="inpage-card-ic" aria-hidden="true">
-                      {renderKindIcon(item.kind, 13)}
+                    <span className="inpage-menu-ic" aria-hidden="true">
+                      {renderKindIcon(item.kind, 14)}
                     </span>
-                    <span className="inpage-card-status-text">{card.status}</span>
-                    {card.host && <span className="inpage-card-host">{card.host}</span>}
+                    <span className="inpage-menu-status">{card.status}</span>
+                    {card.time && (
+                      <>
+                        <span className="inpage-card-dot" aria-hidden="true">·</span>
+                        <span className="inpage-card-time">{card.time}</span>
+                      </>
+                    )}
                   </span>
                   <span className="inpage-menu-item-task">{card.task}</span>
+                  {card.metaLine && <span className="inpage-menu-item-meta">{card.metaLine}</span>}
+                  {card.detail && <span className="inpage-menu-item-detail">{card.detail}</span>}
                 </button>
                 <button
                   type="button"
