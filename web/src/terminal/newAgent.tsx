@@ -247,6 +247,7 @@ export function NewAgentDialog({
   const [fork, setFork] = useState(false)
   const asked = useRef(0)
   const searchInput = useRef<HTMLInputElement>(null)
+  const kindRefs = useRef<(HTMLButtonElement | null)[]>([])
 
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -582,7 +583,6 @@ export function NewAgentDialog({
       </datalist>
     </label>
   )
-  const kindRefs = useRef<(HTMLButtonElement | null)[]>([])
   const selectKind = (k: Kind) => {
     manualKindHost.current = sess?.host_id ?? null
     setKind(k)

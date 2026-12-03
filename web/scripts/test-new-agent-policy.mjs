@@ -209,4 +209,171 @@ assert.match(i18nTs, /'newAgent\.shellNotReady':/)
 assert.match(i18nTs, /'newAgent\.herdrNoAnswer':/)
 assert.match(i18nTs, /'newAgent\.sshBusy':/)
 
+// 8. Rules-of-Hooks guard for NewAgentDialog:
+// (a) AST check: every React hook call in NewAgentDialog must appear before the first early return.
+{
+  const sf = ts.createSourceFile('newAgent.tsx', newAgentTsx, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+  let fnNode = null
+  const findFn = (node) => {
+    if (ts.isFunctionDeclaration(node) && node.name?.text === 'NewAgentDialog') {
+      fnNode = node
+      return
+    }
+    ts.forEachChild(node, findFn)
+  }
+  findFn(sf)
+  assert.ok(fnNode?.body, 'expected NewAgentDialog function body')
+
+  let firstReturnPos = Infinity
+  const findFirstReturn = (node) => {
+    if (node !== fnNode && (ts.isFunctionLike(node))) return
+    if (ts.isReturnStatement(node) && node.pos < firstReturnPos) firstReturnPos = node.pos
+    ts.forEachChild(node, findFirstReturn)
+  }
+  findFirstReturn(fnNode.body)
+  assert.ok(Number.isFinite(firstReturnPos), 'expected return statement inside NewAgentDialog')
+
+  const lateHooks = []
+  const findHooks = (node) => {
+    if (node !== fnNode && ts.isFunctionLike(node)) return
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && /^use[A-Z]/.test(node.expression.text)) {
+      if (node.pos > firstReturnPos) {
+        const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
+        lateHooks.push(`${node.expression.text} at line ${line}`)
+      }
+    }
+    ts.forEachChild(node, findHooks)
+  }
+  findHooks(fnNode.body)
+  assert.deepEqual(lateHooks, [], `NewAgentDialog has hooks after an early return: ${lateHooks.join(', ')}`)
+}
+
+// (b) Behavioral test: rendering NewAgentDialog on a host with no session and clicking
+// "choose other host" switches to the main form without changing hook count.
+{
+  const patchedNewAgent = newAgentTsx
+    .replace(/^import \{[^}]+\} from 'react'\r?\n/m, 'const { useEffect, useMemo, useRef, useState } = globalThis.__naReact;\n')
+    .replace(/^import \{[^}]+\} from 'lucide-react'\r?\n/m, 'const Bot = () => null, Check = () => null, ChevronDown = () => null, Download = () => null, Folder = () => null, GitFork = () => null, History = () => null, Search = () => null, X = () => null;\n')
+    .replace(/^import \{[^}]+\} from '\.\.\/api'\r?\n/m, 'const api = async () => ({}), ApiError = class extends Error {}, errorText = (e) => String(e);\n')
+    .replace(/^import \{ t \} from '\.\.\/i18n'\r?\n/m, 'const t = (k) => k;\n')
+    .replace(/^import \{ Dialog \} from '\.\.\/components\/ui'\r?\n/m, 'const Dialog = ({ children }) => children;\n')
+    .replace(/^import \{ HerdrInstallDialog \} from '\.\.\/components\/HerdrInstallDialog'\r?\n/m, 'const HerdrInstallDialog = () => null;\n')
+    .replace(/^import \{ local \} from '\.\.\/storage'\r?\n/m, 'const local = { get: () => null, set: () => {} };\n')
+    .replace(/^import \{ AgentGlyph \} from '\.\/agentIcons'\r?\n/m, 'const AgentGlyph = () => null;\n')
+    .replace(/^import \{[\s\S]*?\} from '\.\/newAgentPolicy'\r?\n/m, 'const { agentSupportsStartupModel, isValidStartupModel, pickDefaultAgentKind, readLastKindForHost, resolveHostAgentKinds, STARTABLE_AGENT_KINDS, writeLastKindForHost } = globalThis.__naPolicy;\n')
+    .replace(/^import \{ normalizeSendText \} from '\.\/sendText'\r?\n/m, 'const normalizeSendText = (s) => s;\n')
+    .replace(/^import \{ resolveInitialAgentSession \} from '\.\.\/paletteLogic'\r?\n/m, 'const resolveInitialAgentSession = (sessions, initialId, hostId) => { if (hostId !== undefined) { const m = sessions.find((s) => s.host_id === hostId); return { sessionId: m ? m.id : "", requestedHostMissing: !m }; } return { sessionId: initialId || sessions[0]?.id || "", requestedHostMissing: false }; };\n')
+
+  const naOut = ts.transpileModule(patchedNewAgent, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React },
+  }).outputText
+
+  const slots = []
+  let cursor = 0
+  let prevCount = null
+  const bump = (kind) => {
+    const i = cursor++
+    if (prevCount !== null) {
+      if (i >= prevCount) throw new Error('Rendered more hooks than during the previous render.')
+      if (slots[i].kind !== kind) throw new Error(`Hook order changed at slot ${i}: ${slots[i].kind} -> ${kind}`)
+    }
+    return i
+  }
+  globalThis.React = {
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+    Fragment: Symbol('Fragment'),
+  }
+  globalThis.__naReact = {
+    useState: (init) => {
+      const i = bump('useState')
+      if (!slots[i]) slots[i] = { kind: 'useState', value: typeof init === 'function' ? init() : init }
+      const set = (next) => {
+        slots[i].value = typeof next === 'function' ? next(slots[i].value) : next
+      }
+      return [slots[i].value, set]
+    },
+    useRef: (init) => {
+      const i = bump('useRef')
+      if (!slots[i]) slots[i] = { kind: 'useRef', value: { current: init } }
+      return slots[i].value
+    },
+    useMemo: (fn, deps) => {
+      const i = bump('useMemo')
+      const prev = slots[i]
+      if (!prev || !deps || deps.length !== prev.deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]))) {
+        slots[i] = { kind: 'useMemo', deps: deps ?? [], value: fn() }
+      }
+      return slots[i].value
+    },
+    useEffect: (_fn, deps) => {
+      const i = bump('useEffect')
+      slots[i] = { kind: 'useEffect', deps }
+    },
+  }
+  globalThis.__naPolicy = {
+    agentSupportsStartupModel,
+    isValidStartupModel,
+    pickDefaultAgentKind,
+    readLastKindForHost,
+    resolveHostAgentKinds,
+    STARTABLE_AGENT_KINDS,
+    writeLastKindForHost,
+  }
+
+  const { NewAgentDialog } = await import(`data:text/javascript;base64,${Buffer.from(naOut).toString('base64')}`)
+
+  const findEl = (node, pred) => {
+    if (!node || typeof node !== 'object') return null
+    if (Array.isArray(node)) {
+      for (const x of node) {
+        const hit = findEl(x, pred)
+        if (hit) return hit
+      }
+      return null
+    }
+    if (pred(node)) return node
+    return findEl(node.props?.children, pred) || findEl(node.children, pred)
+  }
+
+  const renderOnce = (props) => {
+    cursor = 0
+    const tree = NewAgentDialog(props)
+    if (prevCount !== null && cursor !== prevCount) {
+      throw new Error(`Rendered fewer hooks than expected (${cursor} vs ${prevCount}).`)
+    }
+    prevCount = cursor
+    return tree
+  }
+
+  const otherSess = {
+    id: 's-101',
+    host_id: 101,
+    host_name: '101',
+    state: 'running',
+    persistence: 'herdr',
+    meta: { t: 'herdr', workspaces: [] },
+  }
+  const props = {
+    sessions: [otherSess],
+    initialHostId: 999,
+    initialHostName: 'empty-host',
+    onDone: () => {},
+    onClose: () => {},
+  }
+
+  // First render: requested host 999 has no session -> renders the "no session on host" dialog.
+  const firstTree = renderOnce(props)
+  const chooseOtherBtn = findEl(
+    firstTree,
+    (n) => n.type === 'button' && JSON.stringify(n.children).includes('newAgent.chooseOtherHost'),
+  )
+  assert.ok(chooseOtherBtn, 'expected "choose other host" button on missing-host branch')
+
+  // Click "choose other host" -> clears hostLock and selects s-101, then re-render.
+  chooseOtherBtn.props.onClick()
+  const secondTree = renderOnce(props)
+  const radioGroup = findEl(secondTree, (n) => n.props?.role === 'radiogroup' && n.props?.className === 'new-agent-kinds')
+  assert.ok(radioGroup, 'expected card radiogroup after switching from missing-host branch to available session')
+}
+
 console.log('new agent policy tests: ok')

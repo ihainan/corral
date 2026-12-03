@@ -20,6 +20,7 @@ import type { TabInfo } from './Terminal'
 import { TerminalPage } from './lazyPages'
 import { NewTabDialog } from '../terminal/NewSessionDialog'
 import { showFront, useTabDrag, useTabSlide } from '../terminal/tabDrag'
+import { holdTermMode } from '../terminal/chatSend'
 import { chromeVars, corralDark, corralLight } from '../terminal/themes'
 import { isDark, setChromeColor, usePrefs } from '../prefs'
 import { Rail, StatusBar, useWorkbench } from '../workbench'
@@ -851,13 +852,11 @@ function TerminalsHome({ bar, none, onNew }: { bar: React.ReactNode; none: boole
   const wb = useWorkbench()
   usePrefs() // (drawn again when the theme changes, the system's included)
   const scheme = isDark() ? corralDark : corralLight
+  useEffect(() => holdTermMode(), [])
   useEffect(() => {
     const desktopBar = window.matchMedia('(pointer: fine)').matches
     setChromeColor(desktopBar ? (scheme.dark ? '#15181d' : '#f6f7f9') : null)
     document.documentElement.classList.toggle('term-dark', scheme.dark)
-    return () => {
-      if (!document.documentElement.classList.contains('term-mode')) setChromeColor(null)
-    }
   }, [scheme])
   return (
     <div className={'term-root terms-home ' + (scheme.dark ? 'dark' : 'light') + (wb ? ' wb-on' : '')} style={chromeVars(scheme) as React.CSSProperties}>

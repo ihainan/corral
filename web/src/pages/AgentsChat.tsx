@@ -1276,13 +1276,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // The page's colours and size: the terminal's, and the visible part of
   // the window (the soft keyboard does not shrink the layout viewport on iOS).
   const rootRef = useRef<HTMLDivElement>(null)
-  useEffect(() => {
-    const release = holdTermMode()
-    return () => {
-      release()
-      if (!document.documentElement.classList.contains('term-mode')) setChromeColor(null)
-    }
-  }, [])
+  useEffect(() => holdTermMode(), [])
   // (Sent behind a terminal tab: a menu of its own, put over the page, goes.)
   useEffect(() => {
     if (!active) window.dispatchEvent(new Event(CLOSE_MENUS))
