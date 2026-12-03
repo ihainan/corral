@@ -2298,13 +2298,6 @@ details.adv > .form { margin-top: 16px; }
   animation: inpage-fade-out 0.14s var(--ease) forwards;
   pointer-events: none;
 }
-.inpage-card-bar,
-.inpage-menu-bar {
-  width: 3px;
-  flex: none;
-  align-self: stretch;
-  background: var(--inpage-tone);
-}
 .inpage-card-main {
   position: relative;
   display: flex;
@@ -2312,7 +2305,7 @@ details.adv > .form { margin-top: 16px; }
   gap: 10px;
   flex: 1 1 auto;
   min-width: 0;
-  padding: 10px 8px 10px 12px;
+  padding: 10px 8px 10px 14px;
   border: 0;
   border-radius: 0;
   background: transparent;
@@ -2489,7 +2482,7 @@ details.adv > .form { margin-top: 16px; }
   gap: 2px;
   flex: 1 1 auto;
   min-width: 0;
-  padding: 8px 8px 8px 10px;
+  padding: 8px 8px 8px 12px;
   border: 0;
   border-radius: 0;
   background: transparent;
