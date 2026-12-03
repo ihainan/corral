@@ -6190,7 +6190,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                   <ChevronRight size={14} className="convo-idle-fold-chev" aria-hidden="true" />
                 )}
                 <span className="convo-idle-fold-label">
-                  {label.main}
+                  <span className="convo-idle-fold-main">{label.main}</span>
                   {label.failed && <span className="convo-idle-fold-failed">{label.failed}</span>}
                 </span>
               </button>

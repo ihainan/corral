@@ -699,7 +699,8 @@ const NOW = Date.parse('2026-12-03T10:00:00.000Z')
   assert.ok(cardSrc.includes('endedSplit.foldedFailedCount'), 'BgTasksList must pass foldedFailedCount to formatIdleFoldLabel')
   assert.ok(cardSrc.includes('aria-label={foldLabel.ariaLabel}'), 'BgTasksList fold row must sync aria-label')
   assert.ok(cardSrc.includes('className="scard-bg-fold-failed"'), 'BgTasksList fold row must wrap failed segment in danger class')
-  assert.ok(termCss.includes('.convo-idle-fold-failed { color: var(--term-danger-text, var(--danger)); }'), 'terminal.css must style failed fold label with danger text token')
+  assert.ok(termCss.includes('.convo-idle-fold-failed { flex: none; color: var(--term-danger-text, var(--danger)); }'), 'terminal.css must style failed fold label with danger text token and keep it from truncating')
+  assert.ok(termCss.includes('.convo-idle-fold-main { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre; }'), 'only the leading part of the fold label truncates')
   assert.ok(appCss.includes('.scard-bg-fold-failed { color: var(--danger); }'), 'app.css must style BgTasksList failed fold label with --danger')
 
   for (const key of [

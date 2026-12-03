@@ -2718,10 +2718,12 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-list-row.is-idle-fold:hover, .convo-list-row.is-idle-fold:focus-visible { color: var(--term-fg-2); }
 .convo-idle-fold-chev { flex: none; color: inherit; }
 .convo-idle-fold-label {
-  flex: 1 1 auto; min-width: 0; font-weight: 400;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  display: flex; flex: 1 1 auto; min-width: 0; font-weight: 400;
+  white-space: nowrap;
 }
-.convo-idle-fold-failed { color: var(--term-danger-text, var(--danger)); }
+/* (The failure count never truncates: the leading part gives way first.) */
+.convo-idle-fold-main { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
+.convo-idle-fold-failed { flex: none; color: var(--term-danger-text, var(--danger)); }
 .convo-list-item.is-child.is-single > .convo-list-row { align-items: center; }
 .convo-list-item.is-child.is-single .convo-list-line { align-items: center; }
 .convo-list-item.is-child.is-single > .convo-list-actions { top: 2px; right: 4px; }
