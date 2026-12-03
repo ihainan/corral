@@ -2,13 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { api, ApiError, authGen } from '../api'
 import { triggerCorraldHintsCheck } from '../corraldApi'
 import type { RowCmds } from './agentOrder'
-import { knownSession } from './agents'
+import { gatewayNowMs, knownSession, readAt as readGatewayAt } from './agents'
 import { isInterruptedTurn } from './interruptDraft'
 import { nextConvoPeers, type ConvoPeerInfo } from './peerSender'
 import { isPushHostCovered, onPushConvo, onPushStateChange, watchPushHosts } from './pushEvents'
 import { CONVO_POLL_COVERED, convoNextPollDelay, matchesConvoHint, type ConvoRequestSource } from './pushEventsLogic'
 import { convoNonePollDelay } from './convoLocateState'
-import { convoLastUserMs } from './sideState'
+import { resolveWorkingSince } from './sideState'
 
 // The conversation view's data: the agent's own log of the session in the
 // focused (herdr) or active (tmux) pane, as the gateway reads it
@@ -396,6 +396,10 @@ const initial = (of?: string): Convo => ({ status: 'loading', entries: [], older
 // is made from it again, never from a state not yet drawn.)
 export interface KeptConvoState {
   at: number
+  // Gateway clock (ms) when this snapshot was read (from X-Corral-Now, or
+  // local `at` adjusted by observed gateway offset), for comparing against
+  // gateway-stamped herdr `since` / `bg_since`.
+  serverAt?: number
   available: boolean
   bind?: ConvoBind
   agentStatus?: 'busy' | 'idle' | 'waiting'
@@ -437,16 +441,24 @@ export function useKeptConvoVersion(): number {
   return useSyncExternalStore(subscribeKept, () => keptVersion, () => keptVersion)
 }
 
-function buildKeptSummary(at: number, tail: ConvoEntry[], facts: Omit<Answer, 'entries' | 'gen' | 'rev' | 'reset' | 'more'>): { summary: KeptConvoState; sig: string } {
+function buildKeptSummary(
+  at: number,
+  serverAt: number,
+  allEntries: ConvoEntry[],
+  tail: ConvoEntry[],
+  facts: Omit<Answer, 'entries' | 'gen' | 'rev' | 'reset' | 'more'>,
+  prev?: KeptConvoState,
+): { summary: KeptConvoState; sig: string } {
   const bgCmds = cmdsOf(facts)
   const bgAgents = facts.bg_agent_list?.length ? facts.bg_agent_list : undefined
   const running = facts.running?.length ? facts.running : undefined
   const endedCmds = facts.ended_cmds?.length ? facts.ended_cmds : undefined
-  const workingSince = convoLastUserMs(tail)
+  const workingSince = resolveWorkingSince(allEntries, prev, facts.bind)
   const interrupted = isInterruptedTurn(tail)
   const ask = asking(tail)
   const summary: KeptConvoState = {
     at,
+    serverAt,
     available: facts.available,
     bind: facts.bind,
     agentStatus: facts.agent_status,
@@ -477,14 +489,16 @@ function buildKeptSummary(at: number, tail: ConvoEntry[], facts: Omit<Answer, 'e
   return { summary, sig }
 }
 
-function remember(key: string, gen: number, rev: number, byseq: Map<number, ConvoEntry>, a: Answer) {
+function remember(key: string, gen: number, rev: number, byseq: Map<number, ConvoEntry>, a: Answer, serverAt?: number) {
   const { entries: _e, gen: _g, rev: _r, reset: _x, more: _m, ...facts } = a
   const prev = kept.get(key)
   kept.delete(key) // (the latest last: the map keeps its order of use)
-  // (Its tail sorted once here, not each time a list is drawn.)
-  const tail = [...byseq.values()].sort((x, y) => x.seq - y.seq).slice(-TAIL)
+  // (Sorted once here: full log for workingSince, tail for glance/asking.)
+  const allEntries = [...byseq.values()].sort((x, y) => x.seq - y.seq)
+  const tail = allEntries.slice(-TAIL)
   const at = Date.now()
-  const { summary, sig } = buildKeptSummary(at, tail, facts)
+  const gwAt = serverAt && serverAt > 0 ? serverAt : gatewayNowMs(at)
+  const { summary, sig } = buildKeptSummary(at, gwAt, allEntries, tail, facts, prev?.summary)
   kept.set(key, { gen, rev, at, tail, byseq, a: facts, summary, sig })
   let evicted = false
   while (kept.size > KEEP) {
@@ -505,14 +519,22 @@ export async function prefetchConversation(sessionId: string, pane: string | und
   const account = authGen()
   const q = new URLSearchParams({ gen: '0', rev: '0' })
   if (pane) q.set('pane', pane)
-  const a = await api<Answer>('GET', `/api/sessions/${sessionId}/conversation?${q}`, undefined, { signal, timeoutMs: 25000 })
+  let gwUs = 0
+  const a = await api<Answer>('GET', `/api/sessions/${sessionId}/conversation?${q}`, undefined, {
+    signal,
+    timeoutMs: 25000,
+    onResponse: (r) => {
+      gwUs = readGatewayAt(r)
+    },
+  })
+  const gwAt = gwUs ? Math.floor(gwUs / 1000) : 0
   if (kept.has(key) || authGen() !== account) return false
   if (!a.available) {
-    remember(key, a.gen, 0, new Map(), a)
+    remember(key, a.gen, 0, new Map(), a, gwAt)
     return true
   }
   const entries = a.entries.slice(-MAX)
-  remember(key, a.gen, a.rev, new Map(entries.map((e) => [e.seq, e])), a)
+  remember(key, a.gen, a.rev, new Map(entries.map((e) => [e.seq, e])), a, gwAt)
   return true
 }
 
@@ -525,11 +547,19 @@ export async function conversationReadable(sessionId: string, pane: string | und
   const account = authGen()
   const q = new URLSearchParams({ gen: '0', rev: '0' })
   if (pane) q.set('pane', pane)
-  const a = await api<Answer>('GET', `/api/sessions/${sessionId}/conversation?${q}`, undefined, { signal, timeoutMs: 25000 })
+  let gwUs = 0
+  const a = await api<Answer>('GET', `/api/sessions/${sessionId}/conversation?${q}`, undefined, {
+    signal,
+    timeoutMs: 25000,
+    onResponse: (r) => {
+      gwUs = readGatewayAt(r)
+    },
+  })
+  const gwAt = gwUs ? Math.floor(gwUs / 1000) : 0
   if (authGen() !== account) throw new ApiError(0, 'aborted', 'signed out meanwhile')
   if (!kept.has(key)) {
     const entries = a.available ? a.entries.slice(-MAX) : []
-    remember(key, a.gen, a.available ? a.rev : 0, new Map(entries.map((e) => [e.seq, e])), a)
+    remember(key, a.gen, a.available ? a.rev : 0, new Map(entries.map((e) => [e.seq, e])), a, gwAt)
   }
   return a.available
 }
@@ -691,7 +721,15 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
       if (asksOlder) q.set('older', '1')
       let next = isPushHostCovered(currentHostId()) ? CONVO_POLL_COVERED : POLL
       try {
-        const a = await api<Answer>('GET', `/api/sessions/${sessionId}/conversation?${q}`, undefined, { signal: mine.signal, timeoutMs: 25000 })
+        let gwUs = 0
+        const a = await api<Answer>('GET', `/api/sessions/${sessionId}/conversation?${q}`, undefined, {
+          signal: mine.signal,
+          timeoutMs: 25000,
+          onResponse: (r) => {
+            gwUs = readGatewayAt(r)
+          },
+        })
+        const gwAt = gwUs ? Math.floor(gwUs / 1000) : 0
         if (stopped || mine.signal.aborted) return
         // (An answer for the pane that was in front: ask again for this one.)
         const now = Date.now()
@@ -719,7 +757,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
               ? c
               : { ...initial(key), status: 'none', reason: a.reason, gen: a.gen, bind: a.bind, meta, agentStatus: a.agent_status, waitingFor: a.waiting_for, okAt: now, changedAt: now, defaultChanged: a.default_changed }
           })
-          remember(key, gen, rev, byseq, a)
+          remember(key, gen, rev, byseq, a, gwAt)
         } else {
           const fresh = a.reset || a.gen !== gen
           // (Answered, or another reading: asked of that no more. Asked of a
@@ -757,7 +795,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
             if (!entries && c.of === key && c.status === 'ready' && c.quietAt === quietAt && c.gen === a.gen && c.older === older && c.olderCut === olderCut && c.loadingOlder === loadingOlder && sameBind(c.bind, a.bind) && c.agentStatus === a.agent_status && c.waitingFor === a.waiting_for && c.bgCmds === bgCmds && c.bgAgents === bgAgents && c.title === a.title && c.tasks === tasks && c.meta === meta && c.queued === queued && c.running === running && c.endedCmds === endedCmds && c.peers === peers && !c.failing && c.defaultChanged === a.default_changed) return c
             return { ...initial(key), status: 'ready', entries: entries ?? c.entries, older, olderCut, loadingOlder, gen: a.gen, bind: a.bind, agentStatus: a.agent_status, waitingFor: a.waiting_for, bgCmds, bgAgents, quietAt, title: a.title || undefined, tasks, meta, queued, running, endedCmds, peers, failing: false, okAt: now, changedAt: entries ? now : c.changedAt, of: key, defaultChanged: a.default_changed }
           })
-          remember(key, gen, rev, byseq, a)
+          remember(key, gen, rev, byseq, a, gwAt)
           lastActive = a.entries.length > 0 && !fresh
           lastMore = !!a.more
           lastLocating = false

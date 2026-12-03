@@ -158,9 +158,18 @@ export function appBadge(n: number, _seq = 0) {
 // When a session list was read, by the gateway's clock alerts are numbered
 // by (its X-Corral-Now, microseconds): each list its own.
 const listReadAt = new WeakMap<SessionInfo[], number>()
+// Observed gateway minus browser clock offset (ms), updated whenever a
+// response carries X-Corral-Now so cached timestamps can be mapped onto the
+// gateway clock even if an endpoint omits the header.
+let gatewayOffsetMs: number | null = null
+export function gatewayNowMs(localMs = Date.now()): number {
+  return gatewayOffsetMs !== null ? localMs + gatewayOffsetMs : localMs
+}
 export function readAt(res: Response): number {
   const t = Number(res.headers.get('X-Corral-Now'))
-  return Number.isFinite(t) && t > 0 ? t : 0
+  if (!Number.isFinite(t) || t <= 0) return 0
+  gatewayOffsetMs = Math.round(t / 1000 - Date.now())
+  return t
 }
 export function markRead(list: SessionInfo[], at: number) {
   if (at) listReadAt.set(list, at)

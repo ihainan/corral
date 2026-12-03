@@ -49,7 +49,7 @@ import { answerable, asking, callOut, keptConvoState, keptEndedCmds, useConversa
 import { composerUnboundCopyKey } from '../terminal/convoLocateState'
 import { ackBg, answeredHerdr, convoTitles, expectSession, paneWaits, waitingTitle, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, paneTitle, readSessionsNow, readsLog, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
 import { normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type RowCmds, type RowTask } from '../terminal/agentOrder'
-import { agentStatusMark, convoLastUserMs, keepTmuxBg, liveRowCmds, readTmuxBg, reconcileAgentStatus, resolveAgentBgTasks, type AgentStatusMark, type TmuxBgCacheEntry } from '../terminal/sideState'
+import { agentStatusMark, convoLastUserMs, keepTmuxBg, liveRowCmds, readTmuxBg, reconcileAgentStatus, resolveAgentBgTasks, resolveHerdrKeptOverlay, type AgentStatusMark, type TmuxBgCacheEntry } from '../terminal/sideState'
 import { conversationReadable, prefetchConversation } from '../terminal/conversation'
 import { holdTermMode, tmuxKey } from '../terminal/chatSend'
 import { camesAfter, containedInMessage, isCommand, pairSent, sameMessage, squeezed, type Submission } from '../terminal/sentSeen'
@@ -864,15 +864,15 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // Close one or more tabs (their agents go on): closing the last tab of a
   // split group collapses back to single-pane mode automatically.
   const closeTabs = (ids: ReadonlySet<string>) => {
-    holdSideScroll()
     const ws = workspaceRef.current
     const closedKeys = new Set(flattenWorkspaceTabs(ws).filter((x) => ids.has(x.id)).map((x) => x.key))
     setArriving((a) => (a && closedKeys.has(a.key) ? null : a))
     const prevFront = getFocusedTab(ws)
     const res = closeTabsInWorkspace(ws, ids)
     if (!res.changed) return
-    putWorkspace(res.state)
     const nextFront = getFocusedTab(res.state)
+    if (nextFront && (prevFront?.key ?? null) !== nextFront.key) holdSideScroll(nextFront.key)
+    putWorkspace(res.state)
     if ((prevFront?.id ?? null) !== (nextFront?.id ?? null)) {
       syncPickToTab(nextFront)
     }
@@ -888,13 +888,13 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       if (lastCur.current?.key === key) toList()
       return
     }
-    holdSideScroll()
     const ws = workspaceRef.current
     const prevFront = getFocusedTab(ws)
     const res = closeAgentInWorkspace(ws, key)
     if (!res.changed) return
-    putWorkspace(res.state)
     const nextFront = getFocusedTab(res.state)
+    if (nextFront && (prevFront?.key ?? null) !== nextFront.key) holdSideScroll(nextFront.key)
+    putWorkspace(res.state)
     if ((prevFront?.id ?? null) !== (nextFront?.id ?? null)) {
       syncPickToTab(nextFront)
     }
@@ -1247,6 +1247,26 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const prefetched = useRef(new Set<string>())
   const curKey = cur?.key
   const listing = stack && screen === 'list'
+  const [titleVer, setTitleVer] = useState(0)
+  const bumpTitles = useCallback(() => setTitleVer((n) => n + 1), [])
+  // Drop any cached conversation title whose pane title or session no longer
+  // matches herdr's latest summary (e.g. after an external rename) so it is
+  // never resurrected or written back with the new pane title.
+  useEffect(() => {
+    let dropped = false
+    for (const e of entries) {
+      if (!e.row) continue
+      const saved = titles.current.get(e.key)
+      if (!saved) continue
+      const paneChanged = paneTitle(e.row.a.title) !== saved.pane
+      const sessionChanged = !!e.row.a.session && !!saved.session && e.row.a.session !== saved.session
+      if (paneChanged || sessionChanged) {
+        titles.current.delete(e.key)
+        dropped = true
+      }
+    }
+    if (dropped) bumpTitles()
+  }, [entries, bumpTitles])
   const mark = (e: Entry) => `${e.key} ${e.s.id} ${e.row?.status} ${e.row?.a.round ?? 0}`
   const want = active && sessions !== null
     ? entries.filter((e) => {
@@ -1264,9 +1284,22 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const timer = setTimeout(async () => {
       for (const e of wantRef.current) {
         if (ctl.signal.aborted || document.hidden) return
+        const paneBefore = paneTitle(e.row?.a.title ?? '')
         try {
-          await prefetchConversation(e.s.id, e.pane, ctl.signal)
+          const did = await prefetchConversation(e.s.id, e.pane, ctl.signal)
           prefetched.current.add(mark(e)) // (read, or not to be: once)
+          if (did) {
+            const k = keptConvoState(e.s.id, e.pane)
+            if (k?.title && !titles.current.has(e.key)) {
+              titles.current.set(e.key, {
+                title: k.title,
+                pane: paneBefore,
+                session: k.bind?.session ?? '',
+              })
+              if (titles.current.size > 100) titles.current.delete(titles.current.keys().next().value!)
+              bumpTitles()
+            }
+          }
         } catch {
           if (ctl.signal.aborted) return // (asked again, with the next list)
           prefetched.current.add(mark(e)) // (failed: not tried again and again)
@@ -1602,8 +1635,6 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // current) so switching sessions never remounts the sidebar, changes row
   // tasks/status/counts, or shifts layout.
   const keptConvoVer = useKeptConvoVersion()
-  const [titleVer, setTitleVer] = useState(0)
-  const bumpTitles = useCallback(() => setTitleVer((n) => n + 1), [])
   const sidebarRowMenuRef = useRef<((e: Entry) => (MenuItem | null)[]) | null>(null)
   const previewTabKey = focusedGroup.tabs.find((x) => x.preview)?.key ?? tabs.find((x) => x.preview)?.key ?? null
   const [fallbackSideShown, setFallbackSideShown] = useState(true)
@@ -2437,22 +2468,23 @@ function buildAgentListRows(opts: {
     const kept = keptConvoState(e.s.id, e.pane)
     if (e.row) {
       const r = e.row
-      const samePane =
-        !r.lost &&
-        !!kept?.bind &&
-        kept.bind.pane === r.a.pane_id &&
-        (!r.a.session || !kept.bind.session || kept.bind.session === r.a.session)
-      const keptFresh = samePane && now - kept.at < TMUX_CMDS_FRESH
-      const keptFresherThanHerdr = keptFresh && (r.a.since ?? 0) <= kept.at
-      if (samePane && kept.title && !keptTitle(titles, e)) {
-        titles.delete(e.key)
-        titles.set(e.key, { title: kept.title, pane: paneTitle(r.a.title ?? ''), session: kept.bind?.session ?? '' })
-        if (titles.size > 100) titles.delete(titles.keys().next().value!)
-      }
+      const overlay = resolveHerdrKeptOverlay({
+        herdr: {
+          paneId: r.a.pane_id,
+          session: r.a.session,
+          since: r.a.since,
+          bgSince: r.a.bg_since,
+          lost: r.lost,
+          paneTitle: paneTitle(r.a.title),
+        },
+        kept,
+        savedTitle: titles.get(e.key),
+        now,
+        freshMs: TMUX_CMDS_FRESH,
+      })
       const named =
         ((isCodex(r.a.agent) || isAgy(r.a.agent)) && r.a.thread_title) ||
-        keptTitle(titles, e) ||
-        (samePane && kept.title) ||
+        overlay.cachedTitle ||
         paneName(r.a)
       const said = named || dirName(r.a.cwd) || r.a.agent
       const raw = (['blocked', 'working', 'done', 'idle', 'unknown'] as const).includes(r.a.status as AgentStatus) ? (r.a.status as AgentStatus) : 'unknown'
@@ -2464,11 +2496,11 @@ function buildAgentListRows(opts: {
         bg: r.lost ? undefined : r.bg,
         bgChecking: r.a.bg === 'checking',
         bgSince: r.a.bg_since,
-        convoLive: keptFresherThanHerdr,
-        convoAgent: kept?.bind?.agent,
-        convoStatus: kept?.agentStatus,
-        convoWaitingFor: kept?.waitingFor,
-        convoWorkingSince: kept?.workingSince ?? (kept?.at || undefined),
+        convoLive: overlay.convoLive,
+        convoAgent: overlay.convoAgent,
+        convoStatus: overlay.convoStatus,
+        convoWaitingFor: overlay.convoWaitingFor,
+        convoWorkingSince: overlay.convoWorkingSince,
       })
       const rawSt = rec.sideStatus
       const bg = rec.bg
@@ -2477,11 +2509,11 @@ function buildAgentListRows(opts: {
         !bg &&
         rawSt !== 'working' &&
         rawSt !== 'blocked' &&
-        (!!r.a.interrupted || (keptFresherThanHerdr && !!kept?.interrupted))
+        (!!r.a.interrupted || overlay.interrupted)
       const st = interrupted && rawSt === 'done' ? 'idle' : rawSt
       const since = rec.since
-      const endedForRow = kept?.endedCmds ?? keptEndedCmds(e.s.id, e.pane)
-      const convoRunning = keptFresh && kept?.available ? kept.running : undefined
+      const endedForRow = overlay.endedCmds
+      const convoRunning = overlay.convoRunning
       const bgInfo = resolveAgentBgTasks({
         herdrTasks: tasksOf(r),
         convoRunning,
@@ -2533,7 +2565,7 @@ function buildAgentListRows(opts: {
     const dialog = stFlag === 'waiting' && !asks
     const tmuxStatus: AgentStatus = asks ? 'blocked' : stFlag === 'busy' ? 'working' : stFlag === 'idle' || dialog ? 'idle' : 'unknown'
     const tmuxBg = keptFresh ? { cmds: kept.bgCmds, agents: kept.bgAgents } : tmuxBgOf(e)
-    const endedForRow = kept?.endedCmds ?? keptEndedCmds(e.s.id, e.pane)
+    const endedForRow = keptFresh ? kept.endedCmds : undefined
     const convoRunning = keptFresh && kept?.available ? kept.running : undefined
     const tmuxBgInfo = resolveAgentBgTasks({
       herdrTasks: rowTasks(tmuxBg.agents, tmuxBg.cmds),
@@ -2555,7 +2587,7 @@ function buildAgentListRows(opts: {
       cmds: tmuxCmds,
       tasks: tmuxTasks,
       bgOverflow: tmuxBgInfo.overflowCount || undefined,
-      since: keptFresh && tmuxStatus === 'working' ? (kept.workingSince ?? kept.at) : undefined,
+      since: keptFresh && tmuxStatus === 'working' ? kept.workingSince : undefined,
       current: sideCurrent,
       inSplit: sideInSplit,
       placeAs,
@@ -2700,7 +2732,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
   }, [sid])
   // Single reconciled status & background-task view shared by both the
   // conversation header and the sidebar's row for this agent.
-  const convoWorkingSince = useMemo(() => convoLastUserMs(convo.entries) ?? (convo.changedAt || undefined), [convo.entries, convo.changedAt])
+  const convoWorkingSince = useMemo(() => convoLastUserMs(convo.entries) ?? keptConvoState(sid, cur.pane)?.workingSince, [convo.entries, sid, cur.pane])
   const liveConvoRunning = useMemo(() => {
     if (convo.status !== 'ready' || convo.failing || !convo.bind) return undefined
     if (herdr && convo.bind.pane !== cur.pane) return undefined
@@ -2998,12 +3030,15 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
   const zeroKey = convo.bind ? `${convo.bind.pane} ${convo.bind.pid} ${convo.bind.start} ${NO_SESSION}` : ''
   const ofThis = (bind: string) => bind === bindKey || (!!zeroKey && bind === zeroKey)
 
-  // Keep titles map synced with optimistic /rename titles and notify the
-  // shared sidebar rows when convoTitle changes.
+  // Keep titles map synced with fresh conversation or optimistic /rename titles
+  // and notify the shared sidebar rows when convoTitle changes. Never write a
+  // stale hydrated title back with a changed pane title before a fresh read.
   const pins = usePrefs().pinnedAgents
   const rowMenu = useRef<(e: Entry) => (MenuItem | null)[]>(() => [])
+  const optimisticRename = !!(titleNow && titleNow.of === convoOf && titleNow.title !== convo.title && Date.now() < titleNow.until)
   useEffect(() => {
     if (!convoTitle) return
+    if (!optimisticRename && convo.readAt() === 0) return
     const prev = titles.get(cur.key)
     const pane = paneTitle(cur.row?.a.title ?? '')
     const session = convo.bind?.session ?? ''
@@ -3012,7 +3047,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     titles.set(cur.key, { title: convoTitle, pane, session })
     if (titles.size > 100) titles.delete(titles.keys().next().value!)
     onTitleChanged?.()
-  }, [cur.key, cur.row?.a.title, convoTitle, convo.bind?.session, titles, onTitleChanged])
+  }, [cur.key, cur.row?.a.title, convoTitle, optimisticRename, convo.okAt, convo.bind?.session, titles, onTitleChanged])
   const rows = sharedRows
   const peerTitles = useMemo(
     () =>

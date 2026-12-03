@@ -956,7 +956,7 @@ export function resolveSubPeers<P>(opts: {
 
 // convoLastUserMs returns the unix-ms timestamp of the latest non-mid, non-gone
 // user message in the conversation (matching the conversation header's timer).
-export function convoLastUserMs(entries: EntryLike[]): number | undefined {
+export function convoLastUserMs(entries: readonly EntryLike[]): number | undefined {
   for (let i = entries.length - 1; i >= 0; i--) {
     const e = entries[i]
     if (e.role === 'user' && !e.mid && !e.gone && e.ts) {
@@ -1409,4 +1409,139 @@ export function agentStatusMark(input: AgentMarkInput): AgentStatusMark {
   if (input.bg === 'stale') return 'stale'
   if (st === 'done') return 'done'
   return ''
+}
+
+export interface WorkingSinceBindLike {
+  pane?: string
+  pid?: number
+  start?: number
+  session?: string
+  agent?: string
+}
+
+// Same bound agent process/session (ignoring volatile fields such as pane title
+// so a mid-turn rename or late Codex session ID binding does not lose state).
+export function sameSessionBind(a?: WorkingSinceBindLike, b?: WorkingSinceBindLike): boolean {
+  return (
+    !!a &&
+    !!b &&
+    a.pane === b.pane &&
+    a.pid === b.pid &&
+    a.start === b.start &&
+    a.agent === b.agent &&
+    (!a.session || !b.session || a.session === b.session)
+  )
+}
+
+// Compute the active turn's start timestamp from the full retained log (not
+// just a 40-entry tail). If the latest user entry has rotated out of the
+// retained window while the same bound session continues, preserve the
+// previously known turn start instead of falling back to `kept.at`.
+export function resolveWorkingSince(
+  allEntries: readonly EntryLike[],
+  prev?: { bind?: WorkingSinceBindLike; workingSince?: number },
+  nextBind?: WorkingSinceBindLike,
+): number | undefined {
+  const fromLog = convoLastUserMs(allEntries)
+  if (fromLog !== undefined) return fromLog
+  if (prev?.workingSince && sameSessionBind(prev.bind, nextBind)) return prev.workingSince
+  return undefined
+}
+
+export interface KeptTitleEntry {
+  title: string
+  pane: string
+  session: string
+}
+
+export interface KeptConvoOverlayLike {
+  at: number
+  serverAt?: number
+  available: boolean
+  bind?: WorkingSinceBindLike
+  agentStatus?: 'busy' | 'idle' | 'waiting'
+  waitingFor?: string
+  title?: string
+  running?: RunningTaskLike[]
+  endedCmds?: EndedCmdLike[]
+  workingSince?: number
+  interrupted?: boolean
+}
+
+export interface HerdrKeptOverlayInput {
+  herdr: {
+    paneId: string
+    session?: string
+    since?: number
+    bgSince?: number
+    lost?: boolean
+    paneTitle: string
+  }
+  kept?: KeptConvoOverlayLike
+  savedTitle?: KeptTitleEntry
+  now: number
+  freshMs: number
+}
+
+export interface HerdrKeptOverlayResult {
+  usable: boolean
+  convoLive: boolean
+  convoAgent?: string
+  convoStatus?: 'busy' | 'idle' | 'waiting'
+  convoWaitingFor?: string
+  convoWorkingSince?: number
+  interrupted: boolean
+  convoRunning?: RunningTaskLike[]
+  endedCmds?: EndedCmdLike[]
+  cachedTitle?: string
+}
+
+// Single unified cache-overlay resolver for herdr sidebar rows:
+// 1. All cache-derived live fields (status, workingSince, interrupted, running
+//    tasks, endedCmds) share ONE freshness check (`usable`): the cache must
+//    match the pane/session, be within `freshMs`, AND be at least as new as
+//    herdr's latest state/bg transition (`herdrAt <= keptClock`). When stale,
+//    every cache-derived field is rejected together.
+// 2. Both `herdr.since` / `herdr.bgSince` and `kept.serverAt` come from the
+//    gateway's clock (`X-Corral-Now`), avoiding browser-vs-gateway clock skew
+//    (falling back to local `kept.at` only when no gateway header was seen).
+// 3. Cached titles are valid ONLY while `savedTitle.pane` still matches
+//    herdr's current `paneTitle` and session; an external pane rename discards
+//    the cached title and never falls back to or writes back `kept.title`.
+export function resolveHerdrKeptOverlay(input: HerdrKeptOverlayInput): HerdrKeptOverlayResult {
+  const { herdr, kept, savedTitle, now, freshMs } = input
+  const cachedTitle =
+    savedTitle &&
+    savedTitle.pane === herdr.paneTitle &&
+    (!herdr.session || !savedTitle.session || savedTitle.session === herdr.session)
+      ? savedTitle.title
+      : undefined
+  const samePane =
+    !herdr.lost &&
+    !!kept?.bind &&
+    kept.bind.pane === herdr.paneId &&
+    (!herdr.session || !kept.bind.session || kept.bind.session === herdr.session)
+  const herdrAt = Math.max(herdr.since ?? 0, herdr.bgSince ?? 0)
+  const keptClock = kept ? (kept.serverAt || kept.at) : 0
+  const usable = samePane && !!kept && now - kept.at < freshMs && herdrAt <= keptClock
+  if (!usable || !kept) {
+    return {
+      usable: false,
+      convoLive: false,
+      interrupted: false,
+      cachedTitle,
+    }
+  }
+  return {
+    usable: true,
+    convoLive: true,
+    convoAgent: kept.bind?.agent,
+    convoStatus: kept.agentStatus,
+    convoWaitingFor: kept.waitingFor,
+    convoWorkingSince: kept.workingSince,
+    interrupted: !!kept.interrupted,
+    convoRunning: kept.available ? kept.running : undefined,
+    endedCmds: kept.endedCmds,
+    cachedTitle,
+  }
 }

@@ -15,6 +15,14 @@ function loadTs(rel) {
 
 const order = await loadTs('../src/terminal/agentOrder.ts')
 const { IDLE_CHILDREN_KEEP, isFoldableIdleChild, splitIdleChildren, splitIdleChildEntries, mergeAndSortChildren } = order
+const sideState = await loadTs('../src/terminal/sideState.ts')
+const {
+  reconcileAgentStatus,
+  resolveAgentBgTasks,
+  resolveHerdrKeptOverlay,
+  resolveWorkingSince,
+  sameSessionBind,
+} = sideState
 
 const row = (partial) => ({
   where: '',
@@ -53,20 +61,37 @@ const row = (partial) => ({
   )
 }
 
-// 2. Root cause #2: Sidebar clicks hold scrollTop (never calling scrollIntoView
-// under the pointer), while external navigation (tab bar / keyboard) still
-// reveals off-screen rows in AgentSidePane.
+// 2. Root cause #2 & Review P2 #1/#2: Sidebar clicks hold scrollTop only for
+// the immediate target key change (never leaking when clicking the already
+// current row or double-clicking to pin), while external switches, initial
+// mount, and reopening after collapse reveal off-screen rows via block:nearest.
 {
   const convo = readSrc('../src/terminal/Conversation.tsx')
+  const agentsChat = readSrc('../src/pages/AgentsChat.tsx')
   assert.match(
     convo,
-    /if \(!onPicked\) holdSideScroll\(\)/,
-    'AgentList clicks in the sidebar must call holdSideScroll() before r.onPick',
+    /const tok = !onPicked && !r\.current \? holdSideScroll\(r\.key\) : 0/,
+    'AgentList clicks in the sidebar must skip holdSideScroll when r.current is already true and scope it to r.key',
   )
   assert.match(
     convo,
-    /const hold = sideScrollHold\s*sideScrollHold = false\s*if \(hold\) return/,
-    'AgentSidePane must respect sideScrollHold when currentKey changes',
+    /if \(tok\) queueMicrotask\(\(\) => clearSideScrollHold\(tok\)\)/,
+    'AgentList clicks must clear any unconsumed sideScrollHold token after the click microtask',
+  )
+  assert.match(
+    convo,
+    /if \(wasShown && consumeSideScrollHold\(currentKey\)\) return/,
+    'AgentSidePane must consume scoped sideScrollHold only when already shown',
+  )
+  assert.match(
+    convo,
+    /if \(!sideShown\) \{\s*revealedRef\.current\.shown = false\s*return\s*\}/,
+    'AgentSidePane must reset revealedRef.shown when folded so reopening reveals an off-screen current row',
+  )
+  assert.match(
+    agentsChat,
+    /if \(nextFront && \(prevFront\?\.key \?\? null\) !== nextFront\.key\) holdSideScroll\(nextFront\.key\)/,
+    'closeTabs/handleAgentClosed must only call holdSideScroll when the focused key actually changes',
   )
 }
 
@@ -157,6 +182,190 @@ const row = (partial) => ({
     assert.deepEqual(sp.visible.map((r) => r.key), ['a', 'b'])
     assert.deepEqual(sp.folded.map((r) => r.key), ['c'])
   }
+}
+
+// 5. Review P2 #3: Unified cache-vs-herdr freshness gate rejects ALL cached
+// live fields (status, convoRunning, endedCmds, interrupted) together when
+// herdr has observed a newer transition (e.g. finished & idle with no bg tasks).
+{
+  const now = 1_700_000_100_000
+  const freshMs = 120_000
+  const staleKept = {
+    at: now - 10_000, // well within 2-minute TTL
+    serverAt: now - 10_000,
+    available: true,
+    bind: { pane: 'p1', pid: 10, start: 1, session: 's1', agent: 'claude' },
+    agentStatus: 'busy',
+    running: [{ id: 'bg-1', kind: 'cmd', what: 'long build', cmd: 'npm run build', ts: new Date(now - 30_000).toISOString() }],
+    endedCmds: [{ id: 'end-1', what: 'old test', status: 'done', ended_at: new Date(now - 20_000).toISOString() }],
+    workingSince: now - 40_000,
+    interrupted: true,
+  }
+  // Herdr observed idle + no bg tasks AFTER the cached conversation snapshot.
+  const staleOverlay = resolveHerdrKeptOverlay({
+    herdr: { paneId: 'p1', session: 's1', since: now - 3_000, lost: false, paneTitle: 'Pane A' },
+    kept: staleKept,
+    now,
+    freshMs,
+  })
+  assert.equal(staleOverlay.usable, false, 'stale cache must be rejected when herdr.since > kept.serverAt')
+  assert.equal(staleOverlay.convoLive, false)
+  assert.equal(staleOverlay.convoRunning, undefined, 'stale convoRunning must not resurrect finished background tasks')
+  assert.equal(staleOverlay.endedCmds, undefined, 'stale endedCmds must be rejected under the same freshness gate')
+  assert.equal(staleOverlay.interrupted, false)
+  assert.equal(staleOverlay.convoWorkingSince, undefined)
+
+  const rec = reconcileAgentStatus({
+    herdrStatus: 'idle',
+    herdrRawStatus: 'idle',
+    herdrSince: now - 3_000,
+    convoLive: staleOverlay.convoLive,
+    convoAgent: staleOverlay.convoAgent,
+    convoStatus: staleOverlay.convoStatus,
+    convoWorkingSince: staleOverlay.convoWorkingSince,
+  })
+  assert.equal(rec.sideStatus, 'idle')
+  const bg = resolveAgentBgTasks({
+    herdrTasks: undefined,
+    convoRunning: staleOverlay.convoRunning,
+    endedCmds: staleOverlay.endedCmds,
+    lost: false,
+  })
+  assert.equal(bg.tasks, undefined, 'finished background tasks must not reappear from stale cache')
+
+  // When cache IS newer than herdr (kept.serverAt >= herdr.since) and within TTL,
+  // all cached fields are accepted together.
+  const freshOverlay = resolveHerdrKeptOverlay({
+    herdr: { paneId: 'p1', session: 's1', since: now - 20_000, lost: false, paneTitle: 'Pane A' },
+    kept: staleKept,
+    now,
+    freshMs,
+  })
+  assert.equal(freshOverlay.usable, true)
+  assert.equal(freshOverlay.convoLive, true)
+  assert.equal(freshOverlay.convoRunning?.length, 1)
+  assert.equal(freshOverlay.endedCmds?.length, 1)
+  assert.equal(freshOverlay.interrupted, true)
+  assert.equal(freshOverlay.convoWorkingSince, now - 40_000)
+
+  // Item 6: Gateway clock unification (`serverAt` from X-Corral-Now). Even when
+  // the browser clock (`kept.at`) lags 30s behind the gateway (`herdr.since`),
+  // comparing `herdr.since` against `kept.serverAt` keeps a genuinely newer
+  // conversation snapshot usable.
+  const skewedOverlay = resolveHerdrKeptOverlay({
+    herdr: { paneId: 'p1', session: 's1', since: now + 20_000, lost: false, paneTitle: 'Pane A' },
+    kept: { ...staleKept, at: now - 5_000, serverAt: now + 25_000 },
+    now,
+    freshMs,
+  })
+  assert.equal(skewedOverlay.usable, true, 'gateway-clock serverAt must eliminate browser-vs-gateway clock skew')
+  assert.equal(skewedOverlay.convoLive, true)
+}
+
+// 6. Review P2 #4: External pane rename invalidates cached title without
+// falling back to `kept.title` or writing the old title back with the new pane title.
+{
+  const now = 1_700_000_100_000
+  const kept = {
+    at: now - 5_000,
+    serverAt: now - 5_000,
+    available: true,
+    bind: { pane: 'p1', pid: 10, start: 1, session: 's1', agent: 'claude' },
+    title: 'Old Cached Title',
+  }
+  const savedTitle = { title: 'Old Cached Title', pane: 'Old Pane Title', session: 's1' }
+
+  // Before external rename: pane matches -> cached title is used.
+  const before = resolveHerdrKeptOverlay({
+    herdr: { paneId: 'p1', session: 's1', since: now - 20_000, lost: false, paneTitle: 'Old Pane Title' },
+    kept,
+    savedTitle,
+    now,
+    freshMs: 120_000,
+  })
+  assert.equal(before.cachedTitle, 'Old Cached Title')
+
+  // After external rename: pane title changed -> cached title is discarded,
+  // never resurrected from kept.title.
+  const after = resolveHerdrKeptOverlay({
+    herdr: { paneId: 'p1', session: 's1', since: now - 20_000, lost: false, paneTitle: 'Renamed Externally' },
+    kept,
+    savedTitle,
+    now,
+    freshMs: 120_000,
+  })
+  assert.equal(after.cachedTitle, undefined, 'pane rename must discard cached title and not fall back to kept.title')
+
+  // Even after savedTitle is evicted/deleted, resolveHerdrKeptOverlay must not
+  // resurrect kept.title for a herdr row without a matching savedTitle pane.
+  const afterDeleted = resolveHerdrKeptOverlay({
+    herdr: { paneId: 'p1', session: 's1', since: now - 20_000, lost: false, paneTitle: 'Renamed Externally' },
+    kept,
+    savedTitle: undefined,
+    now,
+    freshMs: 120_000,
+  })
+  assert.equal(afterDeleted.cachedTitle, undefined)
+
+  // Verify AgentsChat never writes kept.title back with r.a.title inside buildAgentListRows.
+  const agentsChat = readSrc('../src/pages/AgentsChat.tsx')
+  assert.doesNotMatch(
+    agentsChat,
+    /titles\.set\(e\.key,\s*\{\s*title:\s*kept\.title/,
+    'buildAgentListRows must never write kept.title back with a new pane title',
+  )
+}
+
+// 7. Review P2 #5: Long conversations (> 40 entries after user turn, or user
+// entry rotated out for the same bound session) preserve the true turn start
+// `workingSince` and never fall back to `kept.at`.
+{
+  const turnStartIso = '2026-12-03T01:00:00.000Z'
+  const turnStartMs = Date.parse(turnStartIso)
+  const longLog = [
+    { role: 'user', ts: turnStartIso },
+    ...Array.from({ length: 65 }, (_, i) => ({
+      role: 'assistant',
+      ts: new Date(turnStartMs + (i + 1) * 1000).toISOString(),
+    })),
+  ]
+  const bind = { pane: 'p1', pid: 42, start: 100, session: 's1', agent: 'claude' }
+  assert.equal(
+    resolveWorkingSince(longLog, undefined, bind),
+    turnStartMs,
+    'full-log workingSince must find user turn even with >40 subsequent assistant entries',
+  )
+
+  // If the user entry later rotates out of the retained log while the same
+  // session continues, preserve the previously known workingSince.
+  const trimmedLog = longLog.slice(1)
+  assert.equal(
+    resolveWorkingSince(trimmedLog, { bind, workingSince: turnStartMs }, { ...bind, session: 's1' }),
+    turnStartMs,
+    'must preserve previously known workingSince for the same bound session when user entry rotated out',
+  )
+
+  // If the pane switches to a different session/process, do not carry over old workingSince.
+  assert.equal(
+    resolveWorkingSince(trimmedLog, { bind, workingSince: turnStartMs }, { ...bind, session: 's2' }),
+    undefined,
+    'must not carry over workingSince across a different session',
+  )
+  assert.equal(sameSessionBind(bind, { ...bind, session: 's1' }), true)
+  assert.equal(sameSessionBind(bind, { ...bind, pid: 99 }), false)
+
+  // Verify AgentsChat never falls back to kept.at for workingSince / tmux since.
+  const agentsChat = readSrc('../src/pages/AgentsChat.tsx')
+  assert.doesNotMatch(
+    agentsChat,
+    /kept\?\.workingSince\s*\?\?\s*\(?kept\?\.at/,
+    'herdr row must never fall back to kept.at when workingSince is unknown',
+  )
+  assert.doesNotMatch(
+    agentsChat,
+    /kept\.workingSince\s*\?\?\s*kept\.at/,
+    'tmux row must never fall back to kept.at when workingSince is unknown',
+  )
 }
 
 console.log('sideFlash: all tests passed')

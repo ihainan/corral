@@ -265,11 +265,38 @@ function useRunWhileSeen(el: HTMLElement | null, on: boolean) {
 
 // (Where the side list was scrolled to, across the views made for each agent: see ConversationView.)
 let sideScrolled = 0
-let sideScrollHold = false
-// Hold the sidebar scroll position across the next tab switch / view mount
-// (used when closing a tab or agent so the list does not jump to another row).
-export function holdSideScroll() {
-  sideScrollHold = true
+let sideScrollHold: { token: number; targetKey?: string } | null = null
+let sideScrollHoldSeq = 0
+let sideScrollHoldTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearSideScrollHold(token?: number) {
+  if (token !== undefined && sideScrollHold?.token !== token) return
+  sideScrollHold = null
+  if (sideScrollHoldTimer !== null) {
+    clearTimeout(sideScrollHoldTimer)
+    sideScrollHoldTimer = null
+  }
+}
+
+function consumeSideScrollHold(currentKey?: string | null): boolean {
+  const h = sideScrollHold
+  if (!h) return false
+  clearSideScrollHold()
+  return !h.targetKey || h.targetKey === currentKey
+}
+
+// Hold the sidebar scroll position across the immediately following tab switch /
+// view mount (used when clicking a sidebar row or closing a tab/agent so the
+// list does not jump under the pointer). Scoped to the target key (when given)
+// and auto-cleared after the current tick so a no-op click (e.g. clicking the
+// already-current row or double-clicking to pin) never leaks to a later
+// external switch.
+export function holdSideScroll(targetKey?: string): number {
+  const token = ++sideScrollHoldSeq
+  clearSideScrollHold()
+  sideScrollHold = { token, targetKey }
+  sideScrollHoldTimer = setTimeout(() => clearSideScrollHold(token), 0)
+  return token
 }
 
 export interface ConvoLineageBar {
@@ -639,8 +666,7 @@ export function ConversationView({
     if (!sideShown || externalSide || !sideBox) return
     const scroller = sideBox.querySelector<HTMLElement>('.convo-list-groups') ?? sideBox
     scroller.scrollTop = sideScrolled
-    const hold = sideScrollHold
-    sideScrollHold = false
+    const hold = consumeSideScrollHold(side?.rows.find((r) => r.current)?.key ?? null)
     const row = hold ? null : sideBox.querySelector<HTMLElement>('.convo-list-row[aria-current="true"]')
     if (row) {
       const r = row.getBoundingClientRect()
@@ -6026,10 +6052,11 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                 title={isTouchOnly ? label || undefined : undefined}
                 onClick={() => {
                   clearRowTip()
-                  if (!onPicked) holdSideScroll()
+                  const tok = !onPicked && !r.current ? holdSideScroll(r.key) : 0
                   onPicked?.()
                   askTask(r.key, x)
                   r.onPick()
+                  if (tok) queueMicrotask(() => clearSideScrollHold(tok))
                 }}
               >
                 <AgentIcon program={isCmd ? undefined : x.agent} size={flat ? (isTouchOnly ? 16 : 14) : 18} bare dot={flat ? (isLive ? 'working' : undefined) : undefined} />
@@ -6148,18 +6175,20 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
               aria-current={r.current || undefined}
               onClick={(e) => {
                 clearRowTip()
-                if (!onPicked) holdSideScroll()
+                const tok = !onPicked && !r.current ? holdSideScroll(r.key) : 0
                 onPicked?.()
                 // (of the one shown: nothing, or the end of a switch to another; the list may be of before. With ⌘ or
                 // Ctrl a new tab, with ⌥ or Alt beside it — 11-24, as Claude Code's desktop app and Slack.)
                 r.onPick(e.metaKey || e.ctrlKey ? 'tab' : e.altKey ? 'split' : undefined)
+                if (tok) queueMicrotask(() => clearSideScrollHold(tok))
               }}
               onDoubleClick={(e) => {
                 if (e.metaKey || e.ctrlKey || e.altKey) return
                 clearRowTip()
-                if (!onPicked) holdSideScroll()
+                const tok = !onPicked && !r.current ? holdSideScroll(r.key) : 0
                 onPicked?.()
                 r.onPick('pin')
+                if (tok) queueMicrotask(() => clearSideScrollHold(tok))
               }}
               // (The middle button: a new tab, as a link's. Held down, it would start the page's scrolling.)
               onMouseDown={(e) => e.button === 1 && e.preventDefault()}
@@ -6167,9 +6196,10 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                 if (e.button !== 1) return
                 e.preventDefault()
                 clearRowTip()
-                if (!onPicked) holdSideScroll()
+                const tok = !onPicked && !r.current ? holdSideScroll(r.key) : 0
                 onPicked?.()
                 r.onPick('tab')
+                if (tok) queueMicrotask(() => clearSideScrollHold(tok))
               }}
               onKeyDown={(e) => {
                 rowNav(e)
@@ -6330,10 +6360,11 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                       onMouseLeave={clearRowTip}
                       onClick={() => {
                         clearRowTip()
-                        if (!onPicked) holdSideScroll()
+                        const tok = !onPicked && !r.current ? holdSideScroll(r.key) : 0
                         onPicked?.()
                         askTask(r.key, x)
                         r.onPick()
+                        if (tok) queueMicrotask(() => clearSideScrollHold(tok))
                       }}
                     >
                       <span className={'convo-bgdot' + (x.live ? ' is-live' : '')} aria-hidden="true" />
@@ -7038,7 +7069,7 @@ export function AgentSidePane({
     if (!sideShown || !sideBox) return
     const scroller = sideBox.querySelector<HTMLElement>('.convo-list-groups') ?? sideBox
     scroller.scrollTop = sideScrolled
-    sideScrollHold = false
+    clearSideScrollHold()
     const keep = () => {
       if (scroller.clientHeight > 0) sideScrolled = scroller.scrollTop
     }
@@ -7048,18 +7079,27 @@ export function AgentSidePane({
   }, [sideShown])
 
   // When the active conversation changes from outside the sidebar (tab bar,
-  // Alt+Up/Down, URL, notification), reveal the active row only if it is
-  // currently outside the scroll viewport. Sidebar clicks call holdSideScroll()
-  // so scrollTop stays rock-solid under the pointer.
+  // Alt+Up/Down, URL, notification), or when the sidebar mounts/reopens while
+  // the active row is outside the viewport, reveal the active row with
+  // block: 'nearest'. Sidebar clicks call holdSideScroll() so scrollTop stays
+  // rock-solid under the pointer.
   const currentKey = rows.find((r) => r.current)?.key ?? null
-  const prevCurrentKey = useRef<string | null>(currentKey)
+  const revealedRef = useRef<{ shown: boolean; key: string | null }>({ shown: false, key: null })
   useLayoutEffect(() => {
-    const prev = prevCurrentKey.current
-    prevCurrentKey.current = currentKey
-    if (!sideShown || !currentKey || currentKey === prev) return
-    const hold = sideScrollHold
-    sideScrollHold = false
-    if (hold) return
+    if (!sideShown) {
+      revealedRef.current.shown = false
+      return
+    }
+    const wasShown = revealedRef.current.shown
+    const prevKey = revealedRef.current.key
+    revealedRef.current.shown = true
+    if (!currentKey) {
+      revealedRef.current.key = null
+      return
+    }
+    if (wasShown && currentKey === prevKey) return
+    revealedRef.current.key = currentKey
+    if (wasShown && consumeSideScrollHold(currentKey)) return
     const sideBox = sideEl.current
     if (!sideBox) return
     const scroller = sideBox.querySelector<HTMLElement>('.convo-list-groups') ?? sideBox
@@ -7067,7 +7107,10 @@ export function AgentSidePane({
     if (!row) return
     const r = row.getBoundingClientRect()
     const box = scroller.getBoundingClientRect()
-    if (r.top < box.top || r.bottom > box.bottom) row.scrollIntoView({ block: 'nearest' })
+    if (r.top < box.top || r.bottom > box.bottom) {
+      row.scrollIntoView({ block: 'nearest' })
+      if (scroller.clientHeight > 0) sideScrolled = scroller.scrollTop
+    }
   }, [sideShown, currentKey])
 
   useEffect(() => {
