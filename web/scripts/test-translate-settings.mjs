@@ -78,6 +78,17 @@ const logic = await import(logicUrl)
   assert.equal(ui.locked, false)
   assert.equal(ui.badgeTone, 'warn')
   assert.equal(logic.needsPersonalApiKey(cfg), true)
+
+  // Saving personal connection when org is NOT configured still persists aux_source='user'.
+  const userOnlySave = logic.buildUserTranslateSavePatch(cfg, {
+    mode: 'translate',
+    targetLang: 'zh-CN',
+    source: 'user',
+    baseUrl: 'https://api.deepseek.com/v1',
+    model: 'deepseek-flash',
+    apiKey: 'sk-personal-first',
+  })
+  assert.equal(userOnlySave.aux_source, 'user')
 }
 
 // 3. State 2: Organization default configured and user override allowed.
@@ -208,6 +219,111 @@ const logic = await import(logicUrl)
   const uiNoOrg = logic.resolveTranslateUiState(lockedNoOrg, 'org')
   assert.equal(uiNoOrg.showLockedUnconfigured, true)
   assert.equal(logic.canSubmitTranslateForm(lockedNoOrg, { source: 'org', baseUrl: '', model: '' }).canTest, false)
+}
+
+// 5. thoughtTranslate store: stable refresh reference (no infinite effect loop) +
+//    conn_version cache isolation + stale in-flight response never writes back after switch.
+{
+  let apiHandler = null
+  const mockApiUrl = `data:text/javascript;base64,${Buffer.from(`
+    export class ApiError extends Error {
+      constructor(status, code, message) { super(message); this.status = status; this.code = code; }
+    }
+    export function onAuthChange() {}
+    export function api(method, path, body) {
+      return globalThis.__testTranslateApi(method, path, body)
+    }
+  `).toString('base64')}`
+
+  const effects = []
+  const mockReactUrl = `data:text/javascript;base64,${Buffer.from(`
+    export function useSyncExternalStore(_sub, snap) { return snap() }
+    export function useEffect(fn) { globalThis.__testEffects.push(fn) }
+  `).toString('base64')}`
+
+  globalThis.__testEffects = effects
+  const ttUrl = loadTs('../src/terminal/thoughtTranslate.ts', {
+    react: mockReactUrl,
+    '../api': mockApiUrl,
+  })
+  const tt = await import(ttUrl)
+
+  // 5a. useTranslateConfig().refresh is referentially identical across renders.
+  const r1 = tt.useTranslateConfig()
+  const r2 = tt.useTranslateConfig()
+  assert.equal(r1.refresh, r2.refresh, 'refresh function reference must stay stable across renders')
+  assert.equal(r1.refresh, tt.refreshTranslateConfig)
+
+  // 5b. Stale in-flight translation from connection A must NOT write back after switching to connection B.
+  const cfgA = {
+    enabled: true,
+    mode: 'translate',
+    target_lang: 'zh-CN',
+    aux_source: 'org',
+    active_source: 'org',
+    active_model: 'shared-model',
+    conn_version: 'org:1111111111111111',
+    org_aux: { configured: true, model: 'shared-model', allow_user: true },
+    base_url: 'https://api.deepseek.com/v1',
+    model: 'deepseek-flash',
+    has_key: false,
+  }
+  const cfgB = {
+    ...cfgA,
+    conn_version: 'org:2222222222222222',
+  }
+
+  let resolveBatchA
+  let batchCalls = 0
+  globalThis.__testTranslateApi = (method, path) => {
+    if (method === 'GET' && path === '/api/me/translate') {
+      return Promise.resolve(cfgA)
+    }
+    if (method === 'PUT' && path === '/api/me/translate') {
+      return Promise.resolve(cfgB)
+    }
+    if (method === 'POST' && path === '/api/translate/thoughts') {
+      batchCalls++
+      if (batchCalls === 1) {
+        return new Promise((resolve) => {
+          resolveBatchA = resolve
+        })
+      }
+      return Promise.resolve({
+        target_lang: 'zh-CN',
+        results: [{ hash: 'h', status: 'ok', text: '来自新连接B的译文' }],
+      })
+    }
+    throw new Error(`unexpected api ${method} ${path}`)
+  }
+
+  await tt.ensureTranslateConfig(true)
+  const sampleText = 'Checking stale in-flight thought translation responses across connection switches.'
+  effects.length = 0
+  tt.useThoughtTranslation(sampleText, { active: true, priority: true })
+  for (const fn of effects) fn()
+  assert.equal(batchCalls, 1, 'connection A batch started')
+
+  // Switch connection to B while A is still in flight.
+  await tt.saveTranslateConfig({ aux_source: 'org' })
+
+  // Now resolve the stale connection A response.
+  resolveBatchA({
+    target_lang: 'zh-CN',
+    results: [{ hash: 'h', status: 'ok', text: '来自旧连接A的过期译文' }],
+  })
+  await new Promise((r) => setTimeout(r, 20))
+
+  // Rendering under connection B must NOT see A's stale text; it should trigger a fresh request for B.
+  effects.length = 0
+  const stBefore = tt.useThoughtTranslation(sampleText, { active: true, priority: true })
+  assert.notEqual(stBefore.text, '来自旧连接A的过期译文', 'stale response from A leaked into B cache')
+  for (const fn of effects) fn()
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(batchCalls, 2, 'connection B must issue its own request')
+  const stAfter = tt.useThoughtTranslation(sampleText, { active: true, priority: true })
+  assert.equal(stAfter.status, 'done')
+  assert.equal(stAfter.text, '来自新连接B的译文')
 }
 
 console.log('translate settings: all tests passed')

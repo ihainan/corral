@@ -501,4 +501,10 @@ func TestLoadAuxLLMEnvVars(t *testing.T) {
 	if _, err := Load(); err == nil {
 		t.Fatal("expected Load to reject embedded credentials in CORRAL_AUX_LLM_BASE_URL")
 	}
+
+	// Reject IPv6 zone identifier in CORRAL_AUX_LLM_BASE_URL.
+	t.Setenv("CORRAL_AUX_LLM_BASE_URL", "http://[::1%25lo]:8080/v1")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected Load to reject IPv6 zone identifier in CORRAL_AUX_LLM_BASE_URL")
+	}
 }

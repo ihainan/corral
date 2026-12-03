@@ -814,8 +814,11 @@ func (c *Config) loadAuxLLM() error {
 			return fmt.Errorf("CORRAL_AUX_LLM_BASE_URL must be at most 512 characters")
 		}
 		u, err := url.Parse(raw)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" || u.User != nil {
 			return fmt.Errorf("CORRAL_AUX_LLM_BASE_URL must be an http(s) URL without embedded credentials, got %q", raw)
+		}
+		if strings.Contains(u.Hostname(), "%") {
+			return fmt.Errorf("CORRAL_AUX_LLM_BASE_URL host must not contain an IPv6 zone identifier, got %q", raw)
 		}
 		c.AuxLLMBaseURL = strings.TrimRight(raw, "/")
 	}

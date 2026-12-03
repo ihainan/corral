@@ -437,16 +437,27 @@ const ALL_KEYS = [
   assert.equal(globalThis.document.documentElement.lang, 'zh-CN')
 }
 
-// 9. Auxiliary model string/secret settings: formatting, validation, dirty detection, test payload.
+// 9. Auxiliary model string/secret settings: formatting, validation, dirty detection, test payload, public copy.
 {
   i18n.setLang('zh-CN')
+  const zhUrlDesc = i18n.t('admin.sysSettings.item.aux_llm_base_url.desc')
+  assert.ok(!zhUrlDesc.includes('10.0.0.10') && !zhUrlDesc.includes('内部网关'), `zh url desc must use public examples: ${zhUrlDesc}`)
+  assert.ok(zhUrlDesc.includes('https://api.openai.com/v1'))
+  assert.ok(i18n.hasKey('error.api_key_required'))
+  assert.ok(!i18n.t('error.api_key_required').includes('!') && !i18n.t('error.api_key_required').includes('！'))
+  i18n.setLang('en')
+  const enUrlDesc = i18n.t('admin.sysSettings.item.aux_llm_base_url.desc')
+  assert.ok(!enUrlDesc.includes('10.0.0.10') && !enUrlDesc.toLowerCase().includes('internal gateway'), `en url desc must use public examples: ${enUrlDesc}`)
+  assert.ok(i18n.hasKey('error.api_key_required'))
+  i18n.setLang('zh-CN')
+
   const auxItems = [
     {
       key: 'aux_llm_base_url',
       env: 'CORRAL_AUX_LLM_BASE_URL',
       group: 'aux_llm',
       type: 'string',
-      value: 'http://10.0.0.10:8080/v1',
+      value: 'https://api.openai.com/v1',
       default_value: '',
       source: 'db',
       locked: false,
@@ -456,7 +467,7 @@ const ALL_KEYS = [
       env: 'CORRAL_AUX_LLM_MODEL',
       group: 'aux_llm',
       type: 'string',
-      value: 'qwen3-8b',
+      value: 'gpt-4o-mini',
       default_value: '',
       source: 'env',
       locked: true,
@@ -504,13 +515,15 @@ const ALL_KEYS = [
   assert.equal(logic.formatSettingValue(auxItems[2], false), '未设置')
   assert.equal(logic.collectSettingsChanges(auxItems, draft).dirtyKeys.length, 0)
 
-  // Invalid URL fails validation (non-http or embedded credentials).
-  const badUrl = logic.validateSettingDraft(auxItems[0], 'ftp://10.0.0.10/v1')
+  // Invalid URL fails validation (non-http, embedded credentials, or IPv6 zone).
+  const badUrl = logic.validateSettingDraft(auxItems[0], 'ftp://api.openai.com/v1')
   assert.equal(badUrl.ok, false)
-  const credUrl = logic.validateSettingDraft(auxItems[0], 'http://user:pass@10.0.0.10/v1')
+  const credUrl = logic.validateSettingDraft(auxItems[0], 'https://user:pass@api.openai.com/v1')
   assert.equal(credUrl.ok, false)
+  const zoneUrl = logic.validateSettingDraft(auxItems[0], 'http://[::1%25lo]:8080/v1')
+  assert.equal(zoneUrl.ok, false)
   // Trailing slash normalizes cleanly and does not mark dirty.
-  const trailing = logic.collectSettingsChanges(auxItems, { ...draft, aux_llm_base_url: 'http://10.0.0.10:8080/v1/' })
+  const trailing = logic.collectSettingsChanges(auxItems, { ...draft, aux_llm_base_url: 'https://api.openai.com/v1/' })
   assert.equal(trailing.dirtyKeys.length, 0)
 
   // Entering a new secret marks dirty and includes it in values.
@@ -521,7 +534,7 @@ const ALL_KEYS = [
   // Test payload omits env-locked fields (aux_llm_model) and includes editable fields.
   const testState = logic.buildAuxLLMTestState(auxItems, { ...draft, aux_llm_api_key: 'sk-draft' })
   assert.equal(testState.canTest, true)
-  assert.equal(testState.payload.base_url, 'http://10.0.0.10:8080/v1')
+  assert.equal(testState.payload.base_url, 'https://api.openai.com/v1')
   assert.equal(testState.payload.model, undefined)
   assert.equal(testState.payload.api_key, 'sk-draft')
   assert.equal(testState.payload.mode, 'summarize')

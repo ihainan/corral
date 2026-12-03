@@ -18,6 +18,7 @@ export interface TranslateConfig {
   aux_source: AuxSource
   active_source: ActiveAuxSource
   active_model: string
+  conn_version?: string
   org_aux: OrgAuxInfo
   base_url: string
   model: string
@@ -81,13 +82,33 @@ let configPromise: Promise<TranslateConfig | null> | null = null
 let storeVer = 0
 // (Which account's the store is: an answer asked for another, before a sign-out, is taken for nothing — review 6.)
 let storeGen = 0
+// Monotonic connection generation: bumped whenever the active connection version
+// changes so in-flight responses from a previous connection never write back.
+let connGen = 0
 
 const cache = new Map<string, CacheEntry>()
 const listeners = new Set<() => void>()
-const queue: { key: string; mode: TranslateMode; lang: string; text: string }[] = []
+const queue: { key: string; connTag: string; mode: TranslateMode; lang: string; text: string }[] = []
 const queuedKeys = new Set<string>()
 let flushTimer: ReturnType<typeof setTimeout> | null = null
 let inFlight = 0
+
+function connTagOf(c: TranslateConfig | null): string {
+  if (!c) return ''
+  if (c.conn_version) return c.conn_version
+  return (c.active_source || 'user') + '\0' + (c.active_model || c.model || '')
+}
+
+function invalidateConnectionCache() {
+  connGen++
+  cache.clear()
+  queue.length = 0
+  queuedKeys.clear()
+  if (flushTimer) {
+    clearTimeout(flushTimer)
+    flushTimer = null
+  }
+}
 
 function notify() {
   storeVer++
@@ -103,6 +124,7 @@ function subscribe(fn: () => void): () => void {
 
 function resetStore() {
   storeGen++
+  connGen++
   config = null
   configLoaded = false
   configPromise = null
@@ -120,19 +142,13 @@ onAuthChange(resetStore)
 
 export function ensureTranslateConfig(force = false): Promise<TranslateConfig | null> {
   if (!force && configLoaded) return Promise.resolve(config)
-  if (!force && configPromise) return configPromise
+  if (configPromise) return configPromise
   const g = storeGen
   const p = api<TranslateConfig>('GET', '/api/me/translate')
     .then((c) => {
       if (g !== storeGen) return config
-      if (
-        config &&
-        (config.active_source !== c.active_source ||
-          config.active_model !== c.active_model ||
-          config.base_url !== c.base_url ||
-          config.model !== c.model)
-      ) {
-        cache.clear()
+      if (config && connTagOf(config) !== connTagOf(c)) {
+        invalidateConnectionCache()
       }
       config = c
       configLoaded = true
@@ -152,30 +168,35 @@ export function ensureTranslateConfig(force = false): Promise<TranslateConfig | 
   return p
 }
 
+// Stable reference so components putting refresh in useEffect deps only fetch once on mount.
+export function refreshTranslateConfig(): Promise<TranslateConfig | null> {
+  return ensureTranslateConfig(true)
+}
+
 export async function saveTranslateConfig(patch: TranslateConfigPatch): Promise<TranslateConfig> {
   const prevLang = config?.target_lang
   const prevMode = config?.mode
-  const prevSource = config?.active_source
-  const prevModel = config?.active_model
-  const prevURL = config?.base_url
+  const prevConn = connTagOf(config)
   const g = storeGen
   const next = await api<TranslateConfig>('PUT', '/api/me/translate', patch)
   if (g !== storeGen) return next
+  const nextConn = connTagOf(next)
   config = next
   configLoaded = true
-  const connChanged =
-    (prevSource && prevSource !== next.active_source) ||
-    (prevModel !== undefined && prevModel !== next.active_model) ||
-    (prevURL !== undefined && prevURL !== next.base_url)
-  // Clear cached errors (e.g. user just fixed API key or URL) and refetch if target language, mode, or active connection changed.
-  for (const [k, v] of cache) {
-    if (
-      connChanged ||
-      v.status === 'error' ||
-      (prevLang && prevLang !== next.target_lang) ||
-      (prevMode && prevMode !== next.mode)
-    ) {
-      cache.delete(k)
+  if (prevConn && prevConn !== nextConn) {
+    // Bump connGen and discard pending queue + cache so any in-flight request
+    // for the previous connection cannot write stale results into the new cache.
+    invalidateConnectionCache()
+  } else {
+    // Clear cached errors (e.g. user just fixed API key or URL) and refetch if target language or mode changed.
+    for (const [k, v] of cache) {
+      if (
+        v.status === 'error' ||
+        (prevLang && prevLang !== next.target_lang) ||
+        (prevMode && prevMode !== next.mode)
+      ) {
+        cache.delete(k)
+      }
     }
   }
   notify()
@@ -253,7 +274,7 @@ function clientNeedsProcessing(raw: string, targetLang: string, mode: TranslateM
 }
 
 function activeConnTag(): string {
-  return (config?.active_source || 'user') + '\0' + (config?.active_model || config?.model || '')
+  return connTagOf(config)
 }
 
 function cacheKey(mode: TranslateMode, lang: string, text: string): string {
@@ -269,14 +290,15 @@ function setCache(key: string, entry: CacheEntry) {
 }
 
 function enqueue(mode: TranslateMode, lang: string, text: string, priority: boolean) {
+  const connTag = activeConnTag()
   const key = cacheKey(mode, lang, text)
   if (cache.has(key) || queuedKeys.has(key)) return
   setCache(key, { status: 'loading' })
   queuedKeys.add(key)
   if (priority) {
-    queue.unshift({ key, mode, lang, text })
+    queue.unshift({ key, connTag, mode, lang, text })
   } else {
-    queue.push({ key, mode, lang, text })
+    queue.push({ key, connTag, mode, lang, text })
   }
   notify()
   if (priority) {
@@ -297,9 +319,10 @@ function pump() {
   while (inFlight < MAX_INFLIGHT && queue.length > 0) {
     const firstMode = queue[0].mode
     const firstLang = queue[0].lang
-    const batch: { key: string; mode: TranslateMode; lang: string; text: string }[] = []
+    const firstConn = queue[0].connTag
+    const batch: { key: string; connTag: string; mode: TranslateMode; lang: string; text: string }[] = []
     for (let i = 0; i < queue.length && batch.length < BATCH_MAX; ) {
-      if (queue[i].mode === firstMode && queue[i].lang === firstLang) {
+      if (queue[i].mode === firstMode && queue[i].lang === firstLang && queue[i].connTag === firstConn) {
         batch.push(queue.splice(i, 1)[0])
       } else {
         i++
@@ -307,15 +330,21 @@ function pump() {
     }
     if (batch.length === 0) break
     inFlight++
-    void sendBatch(firstMode, firstLang, batch).finally(() => {
+    void sendBatch(firstMode, firstLang, firstConn, batch).finally(() => {
       inFlight--
       if (queue.length > 0) pump()
     })
   }
 }
 
-async function sendBatch(mode: TranslateMode, lang: string, batch: { key: string; mode: TranslateMode; lang: string; text: string }[]) {
+async function sendBatch(
+  mode: TranslateMode,
+  lang: string,
+  batchConn: string,
+  batch: { key: string; connTag: string; mode: TranslateMode; lang: string; text: string }[],
+) {
   const g = storeGen
+  const cg = connGen
   try {
     const res = await api<{
       target_lang: string
@@ -325,7 +354,8 @@ async function sendBatch(mode: TranslateMode, lang: string, batch: { key: string
       target_lang: lang,
       items: batch.map((b) => ({ text: b.text })),
     })
-    if (g !== storeGen) return
+    // Drop stale responses if user signed out or switched auxiliary model connection while in flight.
+    if (g !== storeGen || cg !== connGen || batchConn !== activeConnTag()) return
     const results = res.results ?? []
     for (let i = 0; i < batch.length; i++) {
       const b = batch[i]
@@ -342,7 +372,7 @@ async function sendBatch(mode: TranslateMode, lang: string, batch: { key: string
       }
     }
   } catch (err) {
-    if (g !== storeGen) return
+    if (g !== storeGen || cg !== connGen || batchConn !== activeConnTag()) return
     if (err instanceof ApiError && err.code === 'translate_disabled') {
       if (config) config = { ...config, enabled: false }
       for (const b of batch) {
@@ -365,7 +395,7 @@ export function useTranslateConfig(): { config: TranslateConfig | null; loaded: 
   useEffect(() => {
     void ensureTranslateConfig()
   }, [])
-  return { config, loaded: configLoaded, refresh: () => ensureTranslateConfig(true) }
+  return { config, loaded: configLoaded, refresh: refreshTranslateConfig }
 }
 
 export function useThoughtTranslation(text: string, opts: { active: boolean; priority?: boolean }): ThoughtTranslationState {

@@ -277,7 +277,13 @@ export function validateSettingDraft(item: AdminSettingItem, draftVal: SettingDr
       if (s.length > 512) return { ok: false, error: t('admin.sysSettings.err.tooLong') }
       try {
         const u = new URL(s)
-        if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !u.hostname || u.username || u.password) {
+        if (
+          (u.protocol !== 'http:' && u.protocol !== 'https:') ||
+          !u.hostname ||
+          u.hostname.includes('%') ||
+          u.username ||
+          u.password
+        ) {
           return { ok: false, error: t('admin.sysSettings.err.url') }
         }
       } catch {

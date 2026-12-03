@@ -58,6 +58,9 @@ func normalizeTranslateBaseURL(raw string) (string, error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" {
 		return "", errors.New("base URL must be a valid http or https URL")
 	}
+	if strings.Contains(u.Hostname(), "%") {
+		return "", errors.New("base URL host must not contain an IPv6 zone identifier")
+	}
 	if u.User != nil {
 		return "", errors.New("base URL must not include embedded credentials")
 	}
@@ -303,6 +306,7 @@ type translateConfigView struct {
 	AuxSource    string     `json:"aux_source"`
 	ActiveSource string     `json:"active_source"` // "org", "user", or "none"
 	ActiveModel  string     `json:"active_model"`
+	ConnVersion  string     `json:"conn_version"` // opaque version token for browser cache isolation
 	OrgAux       auxOrgView `json:"org_aux"`
 	BaseURL      string     `json:"base_url"`
 	Model        string     `json:"model"`
@@ -314,26 +318,46 @@ func (s *Server) translateView(cfg *store.TranslateConfig) translateConfigView {
 	if mode != "summarize" {
 		mode = store.DefaultTranslateMode
 	}
-	orgConfigured := s.sysSettings != nil && s.sysSettings.AuxLLMOrgConfigured()
-	allowUser := s.sysSettings == nil || s.sysSettings.AuxLLMAllowUser()
-	orgModel := ""
-	if orgConfigured {
-		orgModel = s.sysSettings.AuxLLMModel()
+	var snap orgAuxLLMSnapshot
+	if s.sysSettings != nil {
+		snap = s.sysSettings.AuxOrgSnapshot()
+	} else {
+		snap.AllowUser = true
 	}
 
 	activeSource := store.AuxSourceUser
 	activeModel := cfg.Model
-	if !allowUser {
-		if orgConfigured {
+	if !snap.AllowUser {
+		if snap.Configured {
 			activeSource = store.AuxSourceOrg
-			activeModel = orgModel
+			activeModel = snap.Model
 		} else {
 			activeSource = "none"
 			activeModel = ""
 		}
-	} else if orgConfigured && cfg.AuxSource != store.AuxSourceUser {
+	} else if snap.Configured && cfg.AuxSource != store.AuxSourceUser {
 		activeSource = store.AuxSourceOrg
-		activeModel = orgModel
+		activeModel = snap.Model
+	}
+
+	connVersion := "none"
+	switch activeSource {
+	case store.AuxSourceOrg:
+		// Opaque tag derived from org snapshot (version + URL + model + key fingerprint);
+		// changes whenever any org connection field changes without exposing URL or key.
+		connVersion = "org:" + snap.ConfigTag
+	case store.AuxSourceUser:
+		keyTag := "none"
+		if len(cfg.Ciphertext) > 0 {
+			ks := sha256.Sum256(cfg.Ciphertext)
+			keyTag = hex.EncodeToString(ks[:6])
+		}
+		normURL, ok := canonicalAuxURL(cfg.BaseURL)
+		if !ok {
+			normURL = strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+		}
+		sum := sha256.Sum256([]byte(fmt.Sprintf("user|%d|%s|%s|%s", cfg.UpdatedAt, normURL, cfg.Model, keyTag)))
+		connVersion = "user:" + hex.EncodeToString(sum[:8])
 	}
 
 	v := translateConfigView{
@@ -343,16 +367,17 @@ func (s *Server) translateView(cfg *store.TranslateConfig) translateConfigView {
 		AuxSource:    cfg.AuxSource,
 		ActiveSource: activeSource,
 		ActiveModel:  activeModel,
+		ConnVersion:  connVersion,
 		OrgAux: auxOrgView{
-			Configured: orgConfigured,
-			Model:      orgModel,
-			AllowUser:  allowUser,
+			Configured: snap.Configured,
+			Model:      snap.Model,
+			AllowUser:  snap.AllowUser,
 		},
 		BaseURL: cfg.BaseURL,
 		Model:   cfg.Model,
 		HasKey:  len(cfg.Ciphertext) > 0,
 	}
-	if !allowUser {
+	if !snap.AllowUser {
 		// Hide personal connection details while locked (kept intact in DB for unlock).
 		v.BaseURL = ""
 		v.Model = ""
@@ -428,6 +453,11 @@ func (s *Server) apiPutTranslateConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		cfg.AuxSource = src
+	} else if allowUser && b.AuxSource == nil && (b.BaseURL != nil || b.Model != nil || (b.APIKey != nil && strings.TrimSpace(*b.APIKey) != "")) {
+		// Legacy clients or forms saving personal endpoint/key before an org model
+		// exists should persist as explicit personal overrides so later configuring
+		// an organization default never silently hijacks their personal connection.
+		cfg.AuxSource = store.AuxSourceUser
 	}
 	if b.BaseURL != nil {
 		u, err := normalizeTranslateBaseURL(*b.BaseURL)
@@ -476,6 +506,10 @@ func (s *Server) apiPutTranslateConfig(w http.ResponseWriter, r *http.Request) {
 	if saveErr != nil {
 		s.internalError(w, r, saveErr)
 		return
+	}
+	// Reload saved row so UpdatedAt (used for ConnVersion) reflects the new commit.
+	if fresh, err := s.effectiveTranslateConfig(r.Context(), uid); err == nil {
+		cfg = fresh
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, s.translateView(cfg))
@@ -527,16 +561,20 @@ func (s *Server) apiTestTranslateConfig(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	hasCustomFields := strings.TrimSpace(b.BaseURL) != "" || strings.TrimSpace(b.Model) != "" || strings.TrimSpace(b.APIKey) != ""
-	allowUser := s.sysSettings == nil || s.sysSettings.AuxLLMAllowUser()
-	orgConfigured := s.sysSettings != nil && s.sysSettings.AuxLLMOrgConfigured()
+	var snap orgAuxLLMSnapshot
+	if s.sysSettings != nil {
+		snap = s.sysSettings.AuxOrgSnapshot()
+	} else {
+		snap.AllowUser = true
+	}
 
 	var target *auxLLMTarget
-	if !allowUser {
+	if !snap.AllowUser {
 		if reqSource == store.AuxSourceUser || hasCustomFields {
 			writeError(w, http.StatusConflict, "aux_llm_locked", "auxiliary model connection is managed by the administrator")
 			return
 		}
-		target, err = s.resolveOrgAuxLLM(r.Context(), uid)
+		target, err = resolveOrgAuxLLMFromSnap(snap, uid)
 		if errors.Is(err, errAuxLLMNotConfigured) {
 			writeError(w, http.StatusConflict, "aux_llm_not_configured", "organization auxiliary model is not configured")
 			return
@@ -545,12 +583,12 @@ func (s *Server) apiTestTranslateConfig(w http.ResponseWriter, r *http.Request) 
 			s.internalError(w, r, err)
 			return
 		}
-	} else if reqSource == store.AuxSourceOrg || (reqSource == "" && !hasCustomFields && orgConfigured && cfg.AuxSource != store.AuxSourceUser) {
+	} else if reqSource == store.AuxSourceOrg || (reqSource == "" && !hasCustomFields && snap.Configured && cfg.AuxSource != store.AuxSourceUser) {
 		if hasCustomFields {
 			writeError(w, http.StatusBadRequest, "bad_request", "custom endpoint parameters are not allowed when testing organization default")
 			return
 		}
-		target, err = s.resolveOrgAuxLLM(r.Context(), uid)
+		target, err = resolveOrgAuxLLMFromSnap(snap, uid)
 		if errors.Is(err, errAuxLLMNotConfigured) {
 			writeError(w, http.StatusConflict, "aux_llm_not_configured", "organization auxiliary model is not configured")
 			return
@@ -588,20 +626,27 @@ func (s *Server) apiTestTranslateConfig(w http.ResponseWriter, r *http.Request) 
 			writeError(w, http.StatusBadRequest, "bad_request", "API key is too long")
 			return
 		}
-		if apiKey == "" && sameURLHost(baseURL, cfg.BaseURL) {
-			apiKey, err = s.openTranslateKey(cfg)
-			if err != nil {
-				s.internalError(w, r, err)
+		if apiKey == "" {
+			if sameNormalizedAuxURL(baseURL, cfg.BaseURL) {
+				apiKey, err = s.openTranslateKey(cfg)
+				if err != nil {
+					s.internalError(w, r, err)
+					return
+				}
+			} else if len(cfg.Ciphertext) > 0 {
+				writeError(w, http.StatusBadRequest, "api_key_required", "API key is required when testing a different endpoint URL")
 				return
 			}
 		}
 		target = &auxLLMTarget{
-			Source:     store.AuxSourceUser,
-			BaseURL:    baseURL,
-			Model:      model,
-			APIKey:     apiKey,
-			AdminRules: false,
-			EndUser:    "",
+			Source:         store.AuxSourceUser,
+			BaseURL:        baseURL,
+			Model:          model,
+			APIKey:         apiKey,
+			KeyFingerprint: auxKeyFingerprint(apiKey),
+			ConfigVersion:  fmt.Sprintf("u%d", cfg.UpdatedAt),
+			AdminRules:     false,
+			EndUser:        "",
 		}
 	}
 
@@ -614,7 +659,14 @@ func (s *Server) apiTestTranslateConfig(w http.ResponseWriter, r *http.Request) 
 	defer cancel()
 	out, err := s.callTranslateLLM(tctx, target, targetLang, mode, sampleIn)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "translate_failed", err.Error())
+		// Never expose upstream error bodies or org URLs to regular users testing
+		// the organization connection; users testing their own personal endpoint
+		// receive masked, truncated diagnostics.
+		errMsg := formatAuxErrorForUser(err)
+		if target.Source == store.AuxSourceUser {
+			errMsg = formatAuxErrorForAdminOrSelfTest(err, target.APIKey)
+		}
+		writeError(w, http.StatusBadGateway, "translate_failed", errMsg)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -681,7 +733,7 @@ func (s *Server) apiTranslateThoughts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", "unsupported target language")
 		return
 	}
-	target, err := s.resolveEffectiveAuxLLM(r.Context(), uid, cfg)
+	target, err := s.resolveEffectiveAuxLLM(uid, cfg)
 	if errors.Is(err, errAuxLLMNotConfigured) {
 		writeError(w, http.StatusConflict, "aux_llm_not_configured", "auxiliary model is not configured")
 		return
@@ -690,7 +742,7 @@ func (s *Server) apiTranslateThoughts(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
-	cacheLang := translateCacheKey(mode, targetLang, target.Source, target.Model, target.BaseURL)
+	cacheLang := translateCacheKey(mode, targetLang, target)
 
 	results := make([]translateThoughtResult, len(b.Items))
 	needIdx := make([]int, 0, len(b.Items))
@@ -758,7 +810,7 @@ func (s *Server) apiTranslateThoughts(w http.ResponseWriter, r *http.Request) {
 						return out, nil
 					})
 					if err != nil {
-						results[i] = translateThoughtResult{Hash: h, Status: "error", Error: err.Error()}
+						results[i] = translateThoughtResult{Hash: h, Status: "error", Error: formatAuxErrorForUser(err)}
 					} else {
 						results[i] = translateThoughtResult{Hash: h, Status: "ok", Text: tr}
 					}

@@ -245,9 +245,9 @@ function SettingRow({
             value={typeof draftVal === 'string' ? draftVal : ''}
             placeholder={
               item.key === 'aux_llm_base_url'
-                ? 'http://10.0.0.10:8080/v1'
+                ? 'https://api.openai.com/v1'
                 : item.key === 'aux_llm_model'
-                  ? 'qwen3-8b'
+                  ? 'gpt-4o-mini'
                   : ''
             }
             autoCapitalize="none"

@@ -192,15 +192,18 @@ export function buildUserTranslateSavePatch(
   if (ui.locked) {
     return patch
   }
-  if (ui.orgConfigured) {
-    patch.aux_source = ui.selectedSource as AuxSource
-  }
   if (ui.showPersonalForm) {
+    // Always record aux_source='user' when saving a personal connection, even if
+    // no organization model is configured yet, so configuring an organization model
+    // later never silently redirects the user's explicit personal setup.
+    patch.aux_source = 'user'
     patch.base_url = draft.baseUrl.trim()
     patch.model = draft.model.trim()
     if (draft.apiKey.trim()) {
       patch.api_key = draft.apiKey.trim()
     }
+  } else if (ui.orgConfigured) {
+    patch.aux_source = ui.selectedSource as AuxSource
   }
   return patch
 }

@@ -107,6 +107,72 @@ func TestSystemSecretsCRUDAndRekey(t *testing.T) {
 	}
 }
 
+func TestSetSystemSettingsAndSecretAtomicRollback(t *testing.T) {
+	ctx := context.Background()
+	st, err := OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Seed initial URL + secret.
+	if err := st.SetSystemSettingsAndSecret(ctx,
+		map[string]string{"aux_llm_base_url": "https://old.example.com/v1"},
+		"set",
+		&SystemSecretRow{
+			Name:       SystemSecretAuxLLMAPIKey,
+			Ciphertext: []byte("old-ct"),
+			WrappedKey: []byte("old-wk"),
+			KeyID:      "k1",
+			Hint:       "1111",
+		},
+		SystemSecretAuxLLMAPIKey,
+		nil,
+	); err != nil {
+		t.Fatalf("seed SetSystemSettingsAndSecret: %v", err)
+	}
+
+	// Inject a failure on system_secrets writes using a SQLite trigger.
+	if _, err := st.db.ExecContext(ctx, `
+		CREATE TRIGGER fail_secret_write
+		BEFORE INSERT ON system_secrets
+		BEGIN
+			SELECT RAISE(ABORT, 'injected secret write failure');
+		END;
+	`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	// Attempt to update both base_url and secret in one atomic call -> must fail and roll back base_url.
+	err = st.SetSystemSettingsAndSecret(ctx,
+		map[string]string{"aux_llm_base_url": "https://new.example.com/v1"},
+		"set",
+		&SystemSecretRow{
+			Name:       SystemSecretAuxLLMAPIKey,
+			Ciphertext: []byte("new-ct"),
+			WrappedKey: []byte("new-wk"),
+			KeyID:      "k1",
+			Hint:       "2222",
+		},
+		SystemSecretAuxLLMAPIKey,
+		nil,
+	)
+	if err == nil {
+		t.Fatal("expected SetSystemSettingsAndSecret to fail when secret write fails")
+	}
+
+	rows, sec, err := st.ListSystemSettingsAndSecret(ctx, SystemSecretAuxLLMAPIKey)
+	if err != nil {
+		t.Fatalf("ListSystemSettingsAndSecret: %v", err)
+	}
+	if len(rows) != 1 || rows[0].Value != "https://old.example.com/v1" {
+		t.Fatalf("base_url was not rolled back on secret write failure: %+v", rows)
+	}
+	if sec == nil || string(sec.Ciphertext) != "old-ct" || sec.Hint != "1111" {
+		t.Fatalf("secret row changed unexpectedly: %+v", sec)
+	}
+}
+
 func TestMigration0039PreservesPersonalConfigs(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()

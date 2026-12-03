@@ -67,7 +67,21 @@ func (s *Store) SetSystemSetting(ctx context.Context, key, value string, updated
 
 // SetSystemSettings atomically upserts multiple system_settings overrides in one transaction.
 func (s *Store) SetSystemSettings(ctx context.Context, values map[string]string, updatedBy *int64) error {
-	if len(values) == 0 {
+	return s.SetSystemSettingsAndSecret(ctx, values, "", nil, "", updatedBy)
+}
+
+// SetSystemSettingsAndSecret atomically writes system_settings overrides and an optional
+// system_secrets upsert ("set") or deletion ("clear") inside a single SQLite transaction.
+// If any statement fails, the entire transaction is rolled back.
+func (s *Store) SetSystemSettingsAndSecret(
+	ctx context.Context,
+	values map[string]string,
+	secretOp string,
+	secret *SystemSecretRow,
+	secretName string,
+	updatedBy *int64,
+) error {
+	if len(values) == 0 && secretOp == "" {
 		return nil
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -88,7 +102,80 @@ func (s *Store) SetSystemSettings(ctx context.Context, values map[string]string,
 			return err
 		}
 	}
+	switch secretOp {
+	case "set":
+		if secret == nil {
+			return errors.New("secret row is required for set operation")
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO system_secrets (name, ciphertext, wrapped_key, key_id, hint, updated_by, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(name) DO UPDATE SET
+			     ciphertext = excluded.ciphertext,
+			     wrapped_key = excluded.wrapped_key,
+			     key_id = excluded.key_id,
+			     hint = excluded.hint,
+			     updated_by = excluded.updated_by,
+			     updated_at = excluded.updated_at`,
+			secret.Name, secret.Ciphertext, secret.WrappedKey, secret.KeyID, secret.Hint, secret.UpdatedBy, now); err != nil {
+			return err
+		}
+	case "clear":
+		if _, err := tx.ExecContext(ctx, `DELETE FROM system_secrets WHERE name = ?`, secretName); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
+}
+
+// ListSystemSettingsAndSecret reads all system_settings overrides and one optional
+// system_secrets row inside a single read transaction so both reflect the same snapshot.
+func (s *Store) ListSystemSettingsAndSecret(ctx context.Context, secretName string) ([]*SystemSettingRow, *SystemSecretRow, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT s.key, s.value, s.updated_by, COALESCE(u.username, ''), s.updated_at
+		 FROM system_settings s
+		 LEFT JOIN users u ON u.id = s.updated_by
+		 ORDER BY s.key ASC`)
+	if err != nil {
+		return nil, nil, err
+	}
+	out := []*SystemSettingRow{}
+	for rows.Next() {
+		r := &SystemSettingRow{}
+		if err := rows.Scan(&r.Key, &r.Value, &r.UpdatedBy, &r.UpdatedByUsername, &r.UpdatedAt); err != nil {
+			rows.Close()
+			return nil, nil, err
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, nil, err
+	}
+	rows.Close()
+
+	var sec *SystemSecretRow
+	if secretName != "" {
+		r := &SystemSecretRow{}
+		err := tx.QueryRowContext(ctx,
+			`SELECT s.name, s.ciphertext, s.wrapped_key, s.key_id, s.hint, s.updated_by, COALESCE(u.username, ''), s.updated_at
+			 FROM system_secrets s
+			 LEFT JOIN users u ON u.id = s.updated_by
+			 WHERE s.name = ?`, secretName).
+			Scan(&r.Name, &r.Ciphertext, &r.WrappedKey, &r.KeyID, &r.Hint, &r.UpdatedBy, &r.UpdatedByUsername, &r.UpdatedAt)
+		if err == nil {
+			sec = r
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return nil, nil, err
+		}
+	}
+	return out, sec, nil
 }
 
 // DeleteSystemSetting deletes one system_settings override and reports whether

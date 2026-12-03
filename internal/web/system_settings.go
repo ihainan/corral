@@ -2,6 +2,8 @@ package web
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -140,6 +142,24 @@ type settingError struct {
 
 func (e *settingError) Error() string { return e.Message }
 
+// orgAuxLLMSnapshot is an immutable, atomically published view of the
+// organization auxiliary model connection. All callers read a single snapshot
+// so BaseURL, Model, APIKey, AllowUser, and Version are always from the same
+// committed configuration generation.
+type orgAuxLLMSnapshot struct {
+	Configured     bool
+	BaseURL        string
+	Model          string
+	APIKey         string
+	KeySet         bool
+	KeyHint        string
+	KeyFingerprint string
+	DecryptErr     error
+	AllowUser      bool
+	Version        uint64
+	ConfigTag      string // opaque 16-hex version tag safe to send to clients
+}
+
 type resolvedSettings struct {
 	recording                   bool
 	recordingDays               int
@@ -153,11 +173,7 @@ type resolvedSettings struct {
 	defaultLanguage             string
 	codeServer                  bool
 	corraldEnabled              bool
-	auxLLMBaseURL               string
-	auxLLMModel                 string
-	auxLLMAPIKeySet             bool
-	auxLLMAPIKeyHint            string
-	auxLLMAllowUser             bool
+	auxOrg                      orgAuxLLMSnapshot
 	auxLLMThoughtDefaultEnabled bool
 	auxLLMThoughtDefaultMode    string
 	auxLLMThoughtDefaultLang    string
@@ -172,23 +188,25 @@ type systemSettings struct {
 	store *store.Store
 	vault *vault.Vault
 
-	writeMu     sync.Mutex
-	mu          sync.RWMutex
-	rows        map[string]*store.SystemSettingRow
-	auxKeyRow   *store.SystemSecretRow
-	resolved    resolvedSettings
-	onApply     func(ctx context.Context, prev, next resolvedSettings, syncSSHMax bool)
-	afterCommit func() // optional test hook invoked after DB commit and before cache reload
+	writeMu       sync.Mutex
+	mu            sync.RWMutex
+	rows          map[string]*store.SystemSettingRow
+	auxKeyRow     *store.SystemSecretRow
+	auxOrgVersion uint64
+	resolved      resolvedSettings
+	onApply       func(ctx context.Context, prev, next resolvedSettings, syncSSHMax bool)
+	afterCommit   func() // optional test hook invoked after DB commit and before cache reload
 }
 
 func newSystemSettings(cfg *config.Config, st *store.Store, v *vault.Vault) *systemSettings {
 	ss := &systemSettings{
-		cfg:   cfg,
-		store: st,
-		vault: v,
-		rows:  map[string]*store.SystemSettingRow{},
+		cfg:           cfg,
+		store:         st,
+		vault:         v,
+		rows:          map[string]*store.SystemSettingRow{},
+		auxOrgVersion: 1,
 	}
-	ss.resolved = ss.compute(ss.rows, nil)
+	ss.resolved = ss.compute(ss.rows, nil, ss.auxOrgVersion)
 	_ = ss.Reload(context.Background())
 	return ss
 }
@@ -205,19 +223,14 @@ func (ss *systemSettings) reloadLocked(ctx context.Context) error {
 	rows := map[string]*store.SystemSettingRow{}
 	var auxKeyRow *store.SystemSecretRow
 	if ss.store != nil {
-		list, err := ss.store.ListSystemSettings(ctx)
+		list, sec, err := ss.store.ListSystemSettingsAndSecret(ctx, store.SystemSecretAuxLLMAPIKey)
 		if err != nil {
 			return err
 		}
 		for _, r := range list {
 			rows[r.Key] = r
 		}
-		sec, err := ss.store.GetSystemSecret(ctx, store.SystemSecretAuxLLMAPIKey)
-		if err == nil {
-			auxKeyRow = sec
-		} else if !errors.Is(err, store.ErrNotFound) {
-			return err
-		}
+		auxKeyRow = sec
 		// Compatibility fallback for tests or upgrades that populated legacy app_settings directly.
 		if _, has := rows[SettingCorraldEnabled]; !has {
 			v, ok, err := ss.store.AppSetting(ctx, corraldPolicySettingKey)
@@ -233,11 +246,26 @@ func (ss *systemSettings) reloadLocked(ctx context.Context) error {
 			}
 		}
 	}
-	res := ss.compute(rows, auxKeyRow)
+	prevOrg := ss.resolved.auxOrg
+	nextVer := ss.auxOrgVersion
+	if nextVer == 0 {
+		nextVer = 1
+	}
+	candidate := ss.compute(rows, auxKeyRow, nextVer)
+	if prevOrg.BaseURL != candidate.auxOrg.BaseURL ||
+		prevOrg.Model != candidate.auxOrg.Model ||
+		prevOrg.KeySet != candidate.auxOrg.KeySet ||
+		prevOrg.APIKey != candidate.auxOrg.APIKey ||
+		prevOrg.AllowUser != candidate.auxOrg.AllowUser ||
+		(prevOrg.DecryptErr == nil) != (candidate.auxOrg.DecryptErr == nil) {
+		nextVer++
+		candidate = ss.compute(rows, auxKeyRow, nextVer)
+	}
+	ss.auxOrgVersion = nextVer
 	ss.mu.Lock()
 	ss.rows = rows
 	ss.auxKeyRow = auxKeyRow
-	ss.resolved = res
+	ss.resolved = candidate
 	ss.mu.Unlock()
 	return nil
 }
@@ -252,7 +280,32 @@ func (ss *systemSettings) hasExplicitSSHMaxSessions() bool {
 	return hasDB
 }
 
-func (ss *systemSettings) compute(rows map[string]*store.SystemSettingRow, auxKeyRow *store.SystemSecretRow) resolvedSettings {
+func auxKeyFingerprint(apiKey string) string {
+	if apiKey == "" {
+		return "none"
+	}
+	sum := sha256.Sum256([]byte("corral-aux-key-fp:" + apiKey))
+	return hex.EncodeToString(sum[:6])
+}
+
+func auxOrgConfigTag(baseURL, model, keyFP string, ver uint64) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("org|%d|%s|%s|%s", ver, baseURL, model, keyFP)))
+	return hex.EncodeToString(sum[:8])
+}
+
+func (ss *systemSettings) compute(rows map[string]*store.SystemSettingRow, auxKeyRow *store.SystemSecretRow, auxOrgVersion uint64) resolvedSettings {
+	org := orgAuxLLMSnapshot{
+		BaseURL:   ss.baseAuxLLMBaseURL(),
+		Model:     ss.baseAuxLLMModel(),
+		KeySet:    ss.baseAuxLLMAPIKeySet(),
+		KeyHint:   ss.baseAuxLLMAPIKeyHint(),
+		AllowUser: ss.baseAuxLLMAllowUser(),
+		Version:   auxOrgVersion,
+	}
+	if ss.cfg != nil && ss.cfg.IsEnvSet("CORRAL_AUX_LLM_API_KEY") {
+		org.APIKey = ss.cfg.AuxLLMAPIKey
+	}
+
 	res := resolvedSettings{
 		recording:                   ss.baseRecording(),
 		recordingDays:               ss.baseRecordingDays(),
@@ -266,11 +319,7 @@ func (ss *systemSettings) compute(rows map[string]*store.SystemSettingRow, auxKe
 		defaultLanguage:             ss.baseDefaultLanguage(),
 		codeServer:                  ss.baseCodeServer(),
 		corraldEnabled:              ss.baseCorraldEnabled(),
-		auxLLMBaseURL:               ss.baseAuxLLMBaseURL(),
-		auxLLMModel:                 ss.baseAuxLLMModel(),
-		auxLLMAPIKeySet:             ss.baseAuxLLMAPIKeySet(),
-		auxLLMAPIKeyHint:            ss.baseAuxLLMAPIKeyHint(),
-		auxLLMAllowUser:             ss.baseAuxLLMAllowUser(),
+		auxOrg:                      org,
 		auxLLMThoughtDefaultEnabled: ss.baseAuxLLMThoughtDefaultEnabled(),
 		auxLLMThoughtDefaultMode:    ss.baseAuxLLMThoughtDefaultMode(),
 		auxLLMThoughtDefaultLang:    ss.baseAuxLLMThoughtDefaultLang(),
@@ -364,35 +413,54 @@ func (ss *systemSettings) compute(rows map[string]*store.SystemSettingRow, auxKe
 	if !ss.isLocked(SettingAuxLLMBaseURL) {
 		if r := rows[SettingAuxLLMBaseURL]; r != nil {
 			if s := strings.TrimSpace(r.Value); s == "" {
-				res.auxLLMBaseURL = ""
+				res.auxOrg.BaseURL = ""
 			} else if u, err := normalizeTranslateBaseURL(s); err == nil {
-				res.auxLLMBaseURL = u
+				res.auxOrg.BaseURL = u
 			}
 		}
 	}
 	if !ss.isLocked(SettingAuxLLMModel) {
 		if r := rows[SettingAuxLLMModel]; r != nil {
 			if m := strings.TrimSpace(r.Value); len(m) <= translateMaxModelLen {
-				res.auxLLMModel = m
+				res.auxOrg.Model = m
 			}
 		}
 	}
 	if !ss.isLocked(SettingAuxLLMAPIKey) {
 		if auxKeyRow != nil && len(auxKeyRow.Ciphertext) > 0 {
-			res.auxLLMAPIKeySet = true
-			res.auxLLMAPIKeyHint = auxKeyRow.Hint
+			res.auxOrg.KeySet = true
+			res.auxOrg.KeyHint = auxKeyRow.Hint
+			if ss.vault == nil {
+				res.auxOrg.DecryptErr = errors.New("vault is not initialized")
+			} else {
+				plain, err := ss.vault.Open(vault.Sealed{
+					Ciphertext: auxKeyRow.Ciphertext,
+					WrappedKey: auxKeyRow.WrappedKey,
+					KeyID:      auxKeyRow.KeyID,
+				}, auxLLMKeyAAD())
+				if err != nil {
+					res.auxOrg.DecryptErr = err
+				} else {
+					res.auxOrg.APIKey = string(plain)
+				}
+			}
 		} else {
-			res.auxLLMAPIKeySet = false
-			res.auxLLMAPIKeyHint = ""
+			res.auxOrg.KeySet = false
+			res.auxOrg.KeyHint = ""
+			res.auxOrg.APIKey = ""
+			res.auxOrg.DecryptErr = nil
 		}
 	}
 	if !ss.isLocked(SettingAuxLLMAllowUser) {
 		if r := rows[SettingAuxLLMAllowUser]; r != nil {
 			if b, err := strconv.ParseBool(r.Value); err == nil {
-				res.auxLLMAllowUser = b
+				res.auxOrg.AllowUser = b
 			}
 		}
 	}
+	res.auxOrg.Configured = res.auxOrg.BaseURL != "" && res.auxOrg.Model != ""
+	res.auxOrg.KeyFingerprint = auxKeyFingerprint(res.auxOrg.APIKey)
+	res.auxOrg.ConfigTag = auxOrgConfigTag(res.auxOrg.BaseURL, res.auxOrg.Model, res.auxOrg.KeyFingerprint, res.auxOrg.Version)
 	if !ss.isLocked(SettingAuxLLMThoughtDefaultEnabled) {
 		if r := rows[SettingAuxLLMThoughtDefaultEnabled]; r != nil {
 			if b, err := strconv.ParseBool(r.Value); err == nil {
@@ -688,32 +756,29 @@ func (ss *systemSettings) CorraldEnabled() bool {
 	return v
 }
 
-func (ss *systemSettings) AuxLLMBaseURL() string {
+// AuxOrgSnapshot returns a single immutable snapshot of the organization
+// auxiliary model configuration (BaseURL, Model, APIKey, AllowUser, Version).
+func (ss *systemSettings) AuxOrgSnapshot() orgAuxLLMSnapshot {
 	ss.mu.RLock()
-	v := ss.resolved.auxLLMBaseURL
+	v := ss.resolved.auxOrg
 	ss.mu.RUnlock()
 	return v
+}
+
+func (ss *systemSettings) AuxLLMBaseURL() string {
+	return ss.AuxOrgSnapshot().BaseURL
 }
 
 func (ss *systemSettings) AuxLLMModel() string {
-	ss.mu.RLock()
-	v := ss.resolved.auxLLMModel
-	ss.mu.RUnlock()
-	return v
+	return ss.AuxOrgSnapshot().Model
 }
 
 func (ss *systemSettings) AuxLLMOrgConfigured() bool {
-	ss.mu.RLock()
-	ok := ss.resolved.auxLLMBaseURL != "" && ss.resolved.auxLLMModel != ""
-	ss.mu.RUnlock()
-	return ok
+	return ss.AuxOrgSnapshot().Configured
 }
 
 func (ss *systemSettings) AuxLLMAllowUser() bool {
-	ss.mu.RLock()
-	v := ss.resolved.auxLLMAllowUser
-	ss.mu.RUnlock()
-	return v
+	return ss.AuxOrgSnapshot().AllowUser
 }
 
 func (ss *systemSettings) AuxLLMThoughtDefaultEnabled() bool {
@@ -735,37 +800,6 @@ func (ss *systemSettings) AuxLLMThoughtDefaultLang() string {
 	v := ss.resolved.auxLLMThoughtDefaultLang
 	ss.mu.RUnlock()
 	return v
-}
-
-// AuxLLMOpenAPIKey returns the effective organization auxiliary model API key
-// following env > db > default. It reads the sealed secret fresh from SQLite
-// so concurrent `corral rekey` rotations take effect immediately.
-func (ss *systemSettings) AuxLLMOpenAPIKey(ctx context.Context) (string, error) {
-	if ss.cfg != nil && ss.cfg.IsEnvSet("CORRAL_AUX_LLM_API_KEY") {
-		return ss.cfg.AuxLLMAPIKey, nil
-	}
-	if ss.store == nil || ss.vault == nil {
-		return "", nil
-	}
-	row, err := ss.store.GetSystemSecret(ctx, store.SystemSecretAuxLLMAPIKey)
-	if errors.Is(err, store.ErrNotFound) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	if len(row.Ciphertext) == 0 {
-		return "", nil
-	}
-	plain, err := ss.vault.Open(vault.Sealed{
-		Ciphertext: row.Ciphertext,
-		WrappedKey: row.WrappedKey,
-		KeyID:      row.KeyID,
-	}, auxLLMKeyAAD())
-	if err != nil {
-		return "", err
-	}
-	return string(plain), nil
 }
 
 func (ss *systemSettings) snapshot() resolvedSettings {
@@ -832,7 +866,7 @@ func (ss *systemSettings) Views() []adminSettingView {
 			LockReason:   lockReason,
 		}
 		if sp.Key == SettingAuxLLMAPIKey {
-			v.SecretHint = res.auxLLMAPIKeyHint
+			v.SecretHint = res.auxOrg.KeyHint
 			if source == SettingSourceDB && auxKeyRow != nil {
 				v.UpdatedAt = auxKeyRow.UpdatedAt
 				v.UpdatedBy = auxKeyRow.UpdatedByUsername
@@ -873,13 +907,13 @@ func resolvedAPIValue(key string, res resolvedSettings) any {
 	case SettingCorraldEnabled:
 		return res.corraldEnabled
 	case SettingAuxLLMBaseURL:
-		return res.auxLLMBaseURL
+		return res.auxOrg.BaseURL
 	case SettingAuxLLMModel:
-		return res.auxLLMModel
+		return res.auxOrg.Model
 	case SettingAuxLLMAPIKey:
-		return res.auxLLMAPIKeySet
+		return res.auxOrg.KeySet
 	case SettingAuxLLMAllowUser:
-		return res.auxLLMAllowUser
+		return res.auxOrg.AllowUser
 	case SettingAuxLLMThoughtDefaultEnabled:
 		return res.auxLLMThoughtDefaultEnabled
 	case SettingAuxLLMThoughtDefaultMode:
@@ -1096,31 +1130,23 @@ func (ss *systemSettings) Update(ctx context.Context, raw map[string]json.RawMes
 	if len(toWrite) == 0 && auxKeyOp == "" {
 		return nil, before, before, nil
 	}
-	if len(toWrite) > 0 {
-		if err := ss.store.SetSystemSettings(ctx, toWrite, actorID); err != nil {
-			return nil, before, before, err
-		}
-	}
-	switch auxKeyOp {
-	case "set":
+	var secretRow *store.SystemSecretRow
+	if auxKeyOp == "set" {
 		sealed, err := ss.vault.Seal([]byte(auxKeyPlain), auxLLMKeyAAD())
 		if err != nil {
 			return nil, before, before, err
 		}
-		if err := ss.store.SetSystemSecret(ctx, &store.SystemSecretRow{
+		secretRow = &store.SystemSecretRow{
 			Name:       store.SystemSecretAuxLLMAPIKey,
 			Ciphertext: sealed.Ciphertext,
 			WrappedKey: sealed.WrappedKey,
 			KeyID:      sealed.KeyID,
 			Hint:       secretHint(auxKeyPlain),
 			UpdatedBy:  actorID,
-		}); err != nil {
-			return nil, before, before, err
 		}
-	case "clear":
-		if _, err := ss.store.DeleteSystemSecret(ctx, store.SystemSecretAuxLLMAPIKey); err != nil {
-			return nil, before, before, err
-		}
+	}
+	if err := ss.store.SetSystemSettingsAndSecret(ctx, toWrite, auxKeyOp, secretRow, store.SystemSecretAuxLLMAPIKey, actorID); err != nil {
+		return nil, before, before, err
 	}
 	if ss.afterCommit != nil {
 		ss.afterCommit()

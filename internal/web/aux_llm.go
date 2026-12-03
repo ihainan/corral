@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,25 +13,43 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
-	"encoding/json"
+	"unicode/utf8"
 
 	"github.com/ihainan/corral/internal/store"
 )
 
-var errAuxLLMNotConfigured = errors.New("auxiliary model is not configured")
+var (
+	errAuxLLMNotConfigured = errors.New("auxiliary model is not configured")
+	errAuxAddrBlocked      = errors.New("destination address is blocked")
+	errAuxRedirectBlocked  = errors.New("redirect is not allowed for auxiliary model requests")
+)
 
 // auxLLMTarget is a fully resolved auxiliary model connection ready to call.
-// Construction is strictly split between resolveOrgAuxLLM and resolveUserAuxLLM
-// so organization API keys can never be paired with a user-supplied URL.
+// Construction is strictly split between resolveOrgAuxLLMFromSnap and
+// resolveUserAuxLLM so organization API keys can never be paired with a
+// user-supplied URL.
 type auxLLMTarget struct {
-	Source     string // store.AuxSourceOrg ("org") or store.AuxSourceUser ("user")
-	BaseURL    string
-	Model      string
-	APIKey     string
-	AdminRules bool   // true only for organization / admin-tested connections
-	EndUser    string // OpenAI standard "user" field; set only for org connections
+	Source         string // store.AuxSourceOrg ("org") or store.AuxSourceUser ("user")
+	BaseURL        string
+	Model          string
+	APIKey         string
+	KeyFingerprint string // short irreversible fingerprint (or "none") for cache isolation
+	ConfigVersion  string // org snapshot version ("o<N>") or user config updated_at ("u<T>")
+	AdminRules     bool   // true only for organization / admin-tested connections
+	EndUser        string // OpenAI standard "user" field; set only for org connections
+}
+
+type auxLLMCallError struct {
+	Kind       string // "timeout", "blocked", "redirect", "network", "upstream_status", "invalid_response", "empty_response"
+	StatusCode int
+	Detail     string // raw upstream body or transport message; NEVER shown raw to regular users
+}
+
+func (e *auxLLMCallError) Error() string {
+	return formatAuxErrorForUser(e)
 }
 
 func auxEndUserID(userID int64) string {
@@ -40,40 +59,44 @@ func auxEndUserID(userID int64) string {
 	return fmt.Sprintf("corral-user-%d", userID)
 }
 
-// Blocked address prefixes for user-supplied auxiliary model endpoints (strict SSRF protection).
-var blockedUserAuxPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),
-	netip.MustParsePrefix("10.0.0.0/8"),
-	netip.MustParsePrefix("100.64.0.0/10"),
-	netip.MustParsePrefix("127.0.0.0/8"),
-	netip.MustParsePrefix("168.63.129.16/32"),
-	netip.MustParsePrefix("169.254.0.0/16"),
-	netip.MustParsePrefix("172.16.0.0/12"),
-	netip.MustParsePrefix("192.0.0.0/24"),
-	netip.MustParsePrefix("192.0.2.0/24"),
-	netip.MustParsePrefix("192.168.0.0/16"),
-	netip.MustParsePrefix("198.18.0.0/15"),
-	netip.MustParsePrefix("198.51.100.0/24"),
-	netip.MustParsePrefix("203.0.113.0/24"),
-	netip.MustParsePrefix("224.0.0.0/4"),
-	netip.MustParsePrefix("240.0.0.0/4"),
-	netip.MustParsePrefix("::/128"),
-	netip.MustParsePrefix("::1/128"),
-	netip.MustParsePrefix("fc00::/7"),
-	netip.MustParsePrefix("fe80::/10"),
-	netip.MustParsePrefix("2001:db8::/32"),
-	netip.MustParsePrefix("3fff::/20"),
-	netip.MustParsePrefix("ff00::/8"),
+// nonPublicGlobalPrefixes lists address ranges that netip.Addr.IsGlobalUnicast()
+// reports as true, yet are NOT routable public Internet addresses (CGNAT/shared,
+// Azure WireServer, documentation, benchmarking, deprecated IPv6 site-local,
+// reserved/future-use, discard-only, and IPv4-embedding transition prefixes).
+var nonPublicGlobalPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 Shared Address Space / CGNAT (incl. 100.100.100.200)
+	netip.MustParsePrefix("168.63.129.16/32"), // Azure WireServer
+	netip.MustParsePrefix("192.0.0.0/24"),    // IETF Protocol Assignments
+	netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1
+	netip.MustParsePrefix("198.18.0.0/15"),   // Benchmarking
+	netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2
+	netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3
+	netip.MustParsePrefix("240.0.0.0/4"),     // Reserved / Future Use (incl. broadcast)
+	netip.MustParsePrefix("100::/64"),        // RFC 6666 Discard-Only
+	netip.MustParsePrefix("2001:10::/28"),    // ORCHID
+	netip.MustParsePrefix("2001:20::/28"),    // ORCHIDv2
+	netip.MustParsePrefix("2001:db8::/32"),   // Documentation
+	netip.MustParsePrefix("3fff::/20"),       // RFC 9637 Documentation
+	netip.MustParsePrefix("5f00::/16"),       // SRv6
+	netip.MustParsePrefix("fec0::/10"),       // Deprecated IPv6 Site-Local
+	netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 well-known
+	netip.MustParsePrefix("64:ff9b:1::/48"),  // NAT64 local-use
+	netip.MustParsePrefix("::ffff:0:0:0/96"), // SIIT
+	netip.MustParsePrefix("2002::/16"),       // 6to4
+	netip.MustParsePrefix("2001::/32"),       // Teredo
 }
 
 // Blocked address prefixes for admin-configured auxiliary model endpoints.
-// Private/internal/loopback addresses are intentionally permitted for internal gateways,
-// while unspecified, link-local, cloud metadata, and multicast remain blocked.
+// Private/internal/loopback addresses are intentionally permitted for self-hosted
+// gateways, while unspecified, link-local, cloud metadata, reserved, and multicast
+// addresses remain blocked.
 var blockedAdminAuxPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),
 	netip.MustParsePrefix("100.100.100.200/32"),
+	netip.MustParsePrefix("168.63.129.16/32"),
 	netip.MustParsePrefix("169.254.0.0/16"),
 	netip.MustParsePrefix("224.0.0.0/4"),
+	netip.MustParsePrefix("240.0.0.0/4"),
 	netip.MustParsePrefix("::/128"),
 	netip.MustParsePrefix("fe80::/10"),
 	netip.MustParsePrefix("fd00:ec2::254/128"),
@@ -124,18 +147,54 @@ func auxEmbedded4(a netip.Addr) []netip.Addr {
 	return nil
 }
 
-func addrMatchesAny(a netip.Addr, prefixes []netip.Prefix) bool {
+// userAuxAddrAllowedOne enforces a strict global-unicast public IP allowlist
+// for user-supplied auxiliary model endpoints. Any address with an IPv6 zone,
+// non-global-unicast address, RFC1918/ULA private address, or special/reserved
+// range is rejected.
+func userAuxAddrAllowedOne(a netip.Addr) bool {
+	if !a.IsValid() || a.Zone() != "" {
+		return false
+	}
 	a = a.Unmap()
-	if !a.IsValid() {
+	if !a.IsGlobalUnicast() || a.IsPrivate() {
+		return false
+	}
+	for _, p := range nonPublicGlobalPrefixes {
+		if p.Contains(a) {
+			return false
+		}
+	}
+	return true
+}
+
+func userAuxAddrBlocked(a netip.Addr) bool {
+	if !a.IsValid() || a.Zone() != "" {
 		return true
 	}
-	for _, p := range prefixes {
+	a = a.Unmap()
+	if !userAuxAddrAllowedOne(a) {
+		return true
+	}
+	for _, v4 := range auxEmbedded4(a) {
+		if !userAuxAddrAllowedOne(v4) {
+			return true
+		}
+	}
+	return false
+}
+
+func adminAuxAddrBlocked(a netip.Addr) bool {
+	if !a.IsValid() || a.Zone() != "" {
+		return true
+	}
+	a = a.Unmap()
+	for _, p := range blockedAdminAuxPrefixes {
 		if p.Contains(a) {
 			return true
 		}
 	}
 	for _, v4 := range auxEmbedded4(a) {
-		for _, p := range prefixes {
+		for _, p := range blockedAdminAuxPrefixes {
 			if p.Contains(v4) {
 				return true
 			}
@@ -144,41 +203,105 @@ func addrMatchesAny(a netip.Addr, prefixes []netip.Prefix) bool {
 	return false
 }
 
-func userAuxAddrBlocked(a netip.Addr) bool {
-	return addrMatchesAny(a, blockedUserAuxPrefixes)
+func validateAuxHost(ctx context.Context, host string, blocked func(netip.Addr) bool, resolver *net.Resolver) ([]netip.Addr, error) {
+	if host == "" {
+		return nil, errAuxAddrBlocked
+	}
+	// Reject any IPv6 zone identifier (e.g. ::1%lo or fe80::1%eth0).
+	if strings.Contains(host, "%") {
+		return nil, errAuxAddrBlocked
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if blocked(ip) {
+			return nil, errAuxAddrBlocked
+		}
+		return []netip.Addr{ip.Unmap()}, nil
+	}
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	ips, err := resolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, errors.New("no addresses resolved")
+	}
+	out := make([]netip.Addr, 0, len(ips))
+	for _, ip := range ips {
+		if blocked(ip) {
+			return nil, errAuxAddrBlocked
+		}
+		out = append(out, ip.Unmap())
+	}
+	return out, nil
 }
 
-func adminAuxAddrBlocked(a netip.Addr) bool {
-	return addrMatchesAny(a, blockedAdminAuxPrefixes)
+// auxValidatingTransport enforces target IP policy both for direct connections
+// (via DialContext IP pinning) and for proxied requests (via pre-request local
+// resolution and target validation).
+//
+// Residual risk when an HTTP(S) proxy is configured: Corral resolves and checks
+// every destination IP locally before handing the request to the proxy, but the
+// proxy performs its own outbound connection/DNS resolution, so Corral cannot
+// pin the exact IP dialed by the proxy against DNS rebinding between check and
+// proxy dial.
+type auxValidatingTransport struct {
+	blocked  func(netip.Addr) bool
+	proxyFn  func(*http.Request) (*url.URL, error)
+	resolver *net.Resolver
+	direct   *http.Transport
+	proxied  *http.Transport
 }
 
-func newAuxHTTPClient(blocked func(netip.Addr) bool, allowSameHostRedirect bool) *http.Client {
+func (t *auxValidatingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL == nil || (req.URL.Scheme != "http" && req.URL.Scheme != "https") {
+		return nil, errAuxAddrBlocked
+	}
+	host := req.URL.Hostname()
+	var proxyURL *url.URL
+	if t.proxyFn != nil {
+		var err error
+		proxyURL, err = t.proxyFn(req)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if proxyURL != nil {
+		// Validate target IP literal or all locally resolved IPs BEFORE forwarding
+		// to the proxy so proxies can never be abused to reach blocked targets.
+		if _, err := validateAuxHost(req.Context(), host, t.blocked, t.resolver); err != nil {
+			return nil, err
+		}
+		return t.proxied.RoundTrip(req)
+	}
+	return t.direct.RoundTrip(req)
+}
+
+func newAuxHTTPClientWithProxy(
+	blocked func(netip.Addr) bool,
+	allowSameHostRedirect bool,
+	proxyFn func(*http.Request) (*url.URL, error),
+	resolver *net.Resolver,
+) *http.Client {
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	tr := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
+	directTr := &http.Transport{
+		Proxy: nil,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {
 				return nil, err
 			}
-			if ip, err := netip.ParseAddr(host); err == nil {
-				if blocked(ip) {
-					return nil, errors.New("destination address is blocked")
-				}
-				return dialer.DialContext(ctx, network, addr)
-			}
-			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			ips, err := validateAuxHost(ctx, host, blocked, resolver)
 			if err != nil {
 				return nil, err
 			}
-			for _, ip := range ips {
-				if blocked(ip) {
-					return nil, errors.New("destination resolves to a blocked address")
-				}
-			}
 			var lastErr error
 			for _, ip := range ips {
-				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
 				if err == nil {
 					return conn, nil
 				}
@@ -190,32 +313,46 @@ func newAuxHTTPClient(blocked func(netip.Addr) bool, allowSameHostRedirect bool)
 			return nil, lastErr
 		},
 	}
+	proxiedTr := &http.Transport{
+		Proxy:       proxyFn,
+		DialContext: dialer.DialContext,
+	}
 	checkRedirect := func(*http.Request, []*http.Request) error {
-		return errors.New("redirects are not allowed for auxiliary model requests")
+		return errAuxRedirectBlocked
 	}
 	if allowSameHostRedirect {
 		checkRedirect = func(req *http.Request, via []*http.Request) error {
 			if len(via) == 0 {
-				return errors.New("redirects are not allowed")
+				return errAuxRedirectBlocked
 			}
 			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
-				return errors.New("redirect to non-http scheme is not allowed")
+				return errAuxRedirectBlocked
 			}
 			orig := via[0].URL
 			if !strings.EqualFold(req.URL.Host, orig.Host) || !strings.EqualFold(req.URL.Scheme, orig.Scheme) {
-				return errors.New("cross-host redirects are not allowed for auxiliary model requests")
+				return errAuxRedirectBlocked
 			}
 			if len(via) >= 3 {
-				return errors.New("too many redirects")
+				return errAuxRedirectBlocked
 			}
 			return nil
 		}
 	}
 	return &http.Client{
-		Timeout:       translateUpstreamTime,
-		Transport:     tr,
+		Timeout: translateUpstreamTime,
+		Transport: &auxValidatingTransport{
+			blocked:  blocked,
+			proxyFn:  proxyFn,
+			resolver: resolver,
+			direct:   directTr,
+			proxied:  proxiedTr,
+		},
 		CheckRedirect: checkRedirect,
 	}
+}
+
+func newAuxHTTPClient(blocked func(netip.Addr) bool, allowSameHostRedirect bool) *http.Client {
+	return newAuxHTTPClientWithProxy(blocked, allowSameHostRedirect, http.ProxyFromEnvironment, net.DefaultResolver)
 }
 
 func (s *Server) userAuxHTTP() *http.Client {
@@ -245,6 +382,58 @@ func (s *Server) auxHTTPClient(adminRules bool) *http.Client {
 	return s.userAuxHTTP()
 }
 
+// canonicalAuxURL normalizes scheme, hostname, default port, and trailing slash
+// on path while preserving distinct paths, non-default ports, and query strings.
+func canonicalAuxURL(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", false
+	}
+	if u.User != nil {
+		return "", false
+	}
+	hostname := strings.ToLower(u.Hostname())
+	if hostname == "" || strings.Contains(hostname, "%") {
+		return "", false
+	}
+	port := u.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	host := hostname
+	if strings.Contains(hostname, ":") {
+		host = "[" + hostname + "]"
+	}
+	if port != "" {
+		host += ":" + port
+	}
+	path := strings.TrimRight(u.EscapedPath(), "/")
+	out := scheme + "://" + host + path
+	if u.RawQuery != "" {
+		out += "?" + u.RawQuery
+	}
+	if u.Fragment != "" {
+		out += "#" + u.Fragment
+	}
+	return out, true
+}
+
+// sameNormalizedAuxURL returns true only when scheme, host, effective port,
+// path, and query are identical after normalization.
+func sameNormalizedAuxURL(rawA, rawB string) bool {
+	ca, okA := canonicalAuxURL(rawA)
+	cb, okB := canonicalAuxURL(rawB)
+	return okA && okB && ca == cb
+}
+
 // effectiveTranslateConfig returns the user's thinking-translation preferences,
 // applying organization defaults for new users who have never saved settings.
 func (s *Server) effectiveTranslateConfig(ctx context.Context, userID int64) (*store.TranslateConfig, error) {
@@ -260,31 +449,41 @@ func (s *Server) effectiveTranslateConfig(ctx context.Context, userID int64) (*s
 	return cfg, nil
 }
 
-// resolveOrgAuxLLM builds an auxLLMTarget strictly from organization settings.
-func (s *Server) resolveOrgAuxLLM(ctx context.Context, userID int64) (*auxLLMTarget, error) {
-	if s.sysSettings == nil || !s.sysSettings.AuxLLMOrgConfigured() {
+// resolveOrgAuxLLMFromSnap builds an auxLLMTarget strictly from a single
+// immutable organization snapshot so URL, model, key, and version always match.
+func resolveOrgAuxLLMFromSnap(snap orgAuxLLMSnapshot, userID int64) (*auxLLMTarget, error) {
+	if !snap.Configured {
 		return nil, errAuxLLMNotConfigured
 	}
-	baseURL, err := normalizeTranslateBaseURL(s.sysSettings.AuxLLMBaseURL())
+	if snap.DecryptErr != nil {
+		return nil, snap.DecryptErr
+	}
+	baseURL, err := normalizeTranslateBaseURL(snap.BaseURL)
 	if err != nil {
 		return nil, err
 	}
-	model := strings.TrimSpace(s.sysSettings.AuxLLMModel())
+	model := strings.TrimSpace(snap.Model)
 	if model == "" {
 		return nil, errAuxLLMNotConfigured
 	}
-	apiKey, err := s.sysSettings.AuxLLMOpenAPIKey(ctx)
-	if err != nil {
-		return nil, err
-	}
 	return &auxLLMTarget{
-		Source:     store.AuxSourceOrg,
-		BaseURL:    baseURL,
-		Model:      model,
-		APIKey:     apiKey,
-		AdminRules: true,
-		EndUser:    auxEndUserID(userID),
+		Source:         store.AuxSourceOrg,
+		BaseURL:        baseURL,
+		Model:          model,
+		APIKey:         snap.APIKey,
+		KeyFingerprint: snap.KeyFingerprint,
+		ConfigVersion:  fmt.Sprintf("o%d", snap.Version),
+		AdminRules:     true,
+		EndUser:        auxEndUserID(userID),
 	}, nil
+}
+
+// resolveOrgAuxLLM builds an auxLLMTarget strictly from one organization snapshot.
+func (s *Server) resolveOrgAuxLLM(userID int64) (*auxLLMTarget, error) {
+	if s.sysSettings == nil {
+		return nil, errAuxLLMNotConfigured
+	}
+	return resolveOrgAuxLLMFromSnap(s.sysSettings.AuxOrgSnapshot(), userID)
 }
 
 // resolveUserAuxLLM builds an auxLLMTarget strictly from the user's own config.
@@ -303,49 +502,165 @@ func (s *Server) resolveUserAuxLLM(cfg *store.TranslateConfig) (*auxLLMTarget, e
 		return nil, err
 	}
 	return &auxLLMTarget{
-		Source:     store.AuxSourceUser,
-		BaseURL:    baseURL,
-		Model:      model,
-		APIKey:     apiKey,
-		AdminRules: false,
-		EndUser:    "",
+		Source:         store.AuxSourceUser,
+		BaseURL:        baseURL,
+		Model:          model,
+		APIKey:         apiKey,
+		KeyFingerprint: auxKeyFingerprint(apiKey),
+		ConfigVersion:  fmt.Sprintf("u%d", cfg.UpdatedAt),
+		AdminRules:     false,
+		EndUser:        "",
 	}, nil
 }
 
-// resolveEffectiveAuxLLM selects the active auxiliary model target for userID.
-func (s *Server) resolveEffectiveAuxLLM(ctx context.Context, userID int64, cfg *store.TranslateConfig) (*auxLLMTarget, error) {
-	orgConfigured := s.sysSettings != nil && s.sysSettings.AuxLLMOrgConfigured()
-	allowUser := s.sysSettings == nil || s.sysSettings.AuxLLMAllowUser()
+// resolveEffectiveAuxLLM selects the active auxiliary model target for userID
+// from a single organization snapshot.
+func (s *Server) resolveEffectiveAuxLLM(userID int64, cfg *store.TranslateConfig) (*auxLLMTarget, error) {
+	var snap orgAuxLLMSnapshot
+	if s.sysSettings != nil {
+		snap = s.sysSettings.AuxOrgSnapshot()
+	} else {
+		snap.AllowUser = true
+	}
 
-	if !allowUser {
-		if !orgConfigured {
+	if !snap.AllowUser {
+		if !snap.Configured {
 			return nil, errAuxLLMNotConfigured
 		}
-		return s.resolveOrgAuxLLM(ctx, userID)
+		return resolveOrgAuxLLMFromSnap(snap, userID)
 	}
-	if orgConfigured && cfg.AuxSource != store.AuxSourceUser {
-		return s.resolveOrgAuxLLM(ctx, userID)
+	if snap.Configured && cfg.AuxSource != store.AuxSourceUser {
+		return resolveOrgAuxLLMFromSnap(snap, userID)
 	}
 	return s.resolveUserAuxLLM(cfg)
 }
 
-func sameURLHost(rawA, rawB string) bool {
-	ua, errA := url.Parse(strings.TrimSpace(rawA))
-	ub, errB := url.Parse(strings.TrimSpace(rawB))
-	if errA != nil || errB != nil || ua.Host == "" || ub.Host == "" {
-		return false
+// translateCacheKey namespaces cached thought translations/summaries by
+// effective connection (source + config version + model + 64-bit URL hash +
+// irreversible key fingerprint), mode, and target language so switching
+// connections, models, URLs, or API keys never reuses another connection's cache.
+func translateCacheKey(mode, targetLang string, target *auxLLMTarget) string {
+	base := translateCacheLang(mode, targetLang)
+	normURL, ok := canonicalAuxURL(target.BaseURL)
+	if !ok {
+		normURL = strings.TrimRight(strings.TrimSpace(target.BaseURL), "/")
 	}
-	return strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Host, ub.Host)
+	sum := sha256.Sum256([]byte(normURL))
+	urlTag := hex.EncodeToString(sum[:8]) // 64-bit URL hash
+	ver := target.ConfigVersion
+	if ver == "" {
+		ver = "0"
+	}
+	keyTag := target.KeyFingerprint
+	if keyTag == "" {
+		keyTag = "none"
+	}
+	return "v3|" + target.Source + "|" + ver + "|" + target.Model + "|" + urlTag + "|" + keyTag + "|" + base
 }
 
-// translateCacheKey namespaces cached thought translations/summaries by effective
-// connection (source + model + endpoint hash), mode, and target language so
-// switching connections or models never reuses results from another connection.
-func translateCacheKey(mode, targetLang, source, model, baseURL string) string {
-	base := translateCacheLang(mode, targetLang)
-	sum := sha256.Sum256([]byte(strings.TrimRight(strings.TrimSpace(baseURL), "/")))
-	urlTag := hex.EncodeToString(sum[:4])
-	return "v2|" + source + "|" + model + "|" + urlTag + "|" + base
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	var b strings.Builder
+	n := 0
+	for _, r := range s {
+		if n >= maxRunes {
+			b.WriteString("…")
+			break
+		}
+		b.WriteRune(r)
+		n++
+	}
+	return b.String()
+}
+
+func auxStatusCategory(code int) string {
+	switch {
+	case code == http.StatusUnauthorized:
+		return "authentication failed"
+	case code == http.StatusForbidden:
+		return "access forbidden"
+	case code == http.StatusNotFound:
+		return "model or endpoint not found"
+	case code == http.StatusTooManyRequests:
+		return "rate limited"
+	case code >= 500:
+		return "upstream server error"
+	default:
+		return "request rejected"
+	}
+}
+
+// formatAuxErrorForUser returns a safe category + status message for regular
+// users with zero upstream response body and zero organization endpoint URL.
+func formatAuxErrorForUser(err error) string {
+	var ce *auxLLMCallError
+	if errors.As(err, &ce) {
+		switch ce.Kind {
+		case "timeout":
+			return "auxiliary model request timed out"
+		case "blocked":
+			return "auxiliary model destination address is blocked"
+		case "redirect":
+			return "auxiliary model redirect is not allowed"
+		case "network":
+			return "auxiliary model connection failed"
+		case "upstream_status":
+			return fmt.Sprintf("auxiliary model returned %d: %s", ce.StatusCode, auxStatusCategory(ce.StatusCode))
+		case "invalid_response":
+			return "unexpected auxiliary model response format"
+		case "empty_response":
+			return "empty auxiliary model response"
+		}
+	}
+	if errors.Is(err, errAuxAddrBlocked) {
+		return "auxiliary model destination address is blocked"
+	}
+	if errors.Is(err, errAuxRedirectBlocked) {
+		return "auxiliary model redirect is not allowed"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "auxiliary model request timed out"
+	}
+	return "auxiliary model request failed"
+}
+
+var reAuxAPIKey = regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{8,}\b`)
+
+// formatAuxErrorForAdminOrSelfTest returns a diagnostic message with secrets
+// masked and truncated, suitable ONLY for the admin test endpoint or a user
+// testing their own personal connection.
+func formatAuxErrorForAdminOrSelfTest(err error, secretToRedact string) string {
+	var ce *auxLLMCallError
+	if !errors.As(err, &ce) {
+		return formatAuxErrorForUser(err)
+	}
+	detail := strings.TrimSpace(ce.Detail)
+	if detail != "" {
+		if secretToRedact != "" {
+			detail = strings.ReplaceAll(detail, secretToRedact, "…")
+		}
+		detail = reAuxAPIKey.ReplaceAllString(detail, "…")
+		detail = maskSecrets(detail)
+		detail = strings.Join(strings.Fields(detail), " ")
+		detail = truncateRunes(detail, 200)
+	}
+	switch ce.Kind {
+	case "upstream_status":
+		if detail != "" {
+			return fmt.Sprintf("auxiliary model returned %d (%s): %s", ce.StatusCode, auxStatusCategory(ce.StatusCode), detail)
+		}
+		return fmt.Sprintf("auxiliary model returned %d: %s", ce.StatusCode, auxStatusCategory(ce.StatusCode))
+	case "timeout", "blocked", "redirect", "network":
+		base := formatAuxErrorForUser(ce)
+		if detail != "" {
+			return base + ": " + detail
+		}
+		return base
+	default:
+		return formatAuxErrorForUser(ce)
+	}
 }
 
 func (s *Server) callAuxChatLLM(ctx context.Context, target *auxLLMTarget, systemPrompt, text string, temperature float64) (string, error) {
@@ -354,6 +669,23 @@ func (s *Server) callAuxChatLLM(ctx context.Context, target *auxLLMTarget, syste
 		out, _, err = s.callAuxChatLLMOnce(ctx, target, systemPrompt, text, temperature, false)
 	}
 	return out, err
+}
+
+func classifyAuxTransportErr(err error) *auxLLMCallError {
+	if errors.Is(err, errAuxAddrBlocked) {
+		return &auxLLMCallError{Kind: "blocked", Detail: err.Error()}
+	}
+	if errors.Is(err, errAuxRedirectBlocked) {
+		return &auxLLMCallError{Kind: "redirect", Detail: err.Error()}
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return &auxLLMCallError{Kind: "timeout", Detail: err.Error()}
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return &auxLLMCallError{Kind: "timeout", Detail: err.Error()}
+	}
+	return &auxLLMCallError{Kind: "network", Detail: err.Error()}
 }
 
 func (s *Server) callAuxChatLLMOnce(ctx context.Context, target *auxLLMTarget, systemPrompt, text string, temperature float64, withReasoningOff bool) (string, bool, error) {
@@ -369,7 +701,7 @@ func (s *Server) callAuxChatLLMOnce(ctx context.Context, target *auxLLMTarget, s
 		payload["reasoning_effort"] = "none"
 	}
 	// Send OpenAI standard "user" identifier only for organization connections so
-	// internal gateways can attribute usage per Corral user.
+	// gateways can attribute usage per Corral user.
 	if target.Source == store.AuxSourceOrg && target.EndUser != "" {
 		payload["user"] = target.EndUser
 	}
@@ -387,23 +719,28 @@ func (s *Server) callAuxChatLLMOnce(ctx context.Context, target *auxLLMTarget, s
 	}
 	resp, err := s.auxHTTPClient(target.AdminRules).Do(req)
 	if err != nil {
-		return "", false, fmt.Errorf("auxiliary model request failed: %w", err)
+		return "", false, classifyAuxTransportErr(err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, translateMaxRespBytes))
 	if err != nil {
-		return "", false, fmt.Errorf("reading auxiliary model response: %w", err)
+		return "", false, classifyAuxTransportErr(err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg := strings.TrimSpace(string(raw))
-		if len(msg) > 240 {
-			msg = msg[:240]
+		if len(msg) > 512 {
+			msg = msg[:512]
+		}
+		callErr := &auxLLMCallError{
+			Kind:       "upstream_status",
+			StatusCode: resp.StatusCode,
+			Detail:     msg,
 		}
 		// Some OpenAI-compatible proxies reject reasoning_effort with HTTP 400; retry once without it.
 		if withReasoningOff && resp.StatusCode == http.StatusBadRequest && strings.Contains(strings.ToLower(msg), "reasoning_effort") {
-			return "", true, fmt.Errorf("upstream status %d: %s", resp.StatusCode, msg)
+			return "", true, callErr
 		}
-		return "", false, fmt.Errorf("upstream status %d: %s", resp.StatusCode, msg)
+		return "", false, callErr
 	}
 	var parsed struct {
 		Choices []struct {
@@ -413,11 +750,11 @@ func (s *Server) callAuxChatLLMOnce(ctx context.Context, target *auxLLMTarget, s
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil || len(parsed.Choices) == 0 {
-		return "", false, errors.New("unexpected auxiliary model response format")
+		return "", false, &auxLLMCallError{Kind: "invalid_response"}
 	}
 	out := strings.TrimSpace(parsed.Choices[0].Message.Content)
 	if out == "" {
-		return "", false, errors.New("empty auxiliary model response")
+		return "", false, &auxLLMCallError{Kind: "empty_response"}
 	}
 	return out, false, nil
 }
@@ -438,6 +775,10 @@ func (s *Server) apiAdminTestAuxLLM(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Read one immutable organization snapshot so saved URL, model, and API key
+	// always belong to the exact same committed configuration.
+	snap := s.sysSettings.AuxOrgSnapshot()
+
 	mode := s.sysSettings.AuxLLMThoughtDefaultMode()
 	if strings.TrimSpace(b.Mode) != "" {
 		var ok bool
@@ -456,15 +797,14 @@ func (s *Server) apiAdminTestAuxLLM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	savedBaseURL := s.sysSettings.AuxLLMBaseURL()
-	baseURL := savedBaseURL
+	baseURL := snap.BaseURL
 	if raw := strings.TrimSpace(b.BaseURL); raw != "" {
 		norm, err := normalizeTranslateBaseURL(raw)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 			return
 		}
-		if s.sysSettings.lockReason(SettingAuxLLMBaseURL) == SettingLockEnv && norm != savedBaseURL {
+		if s.sysSettings.lockReason(SettingAuxLLMBaseURL) == SettingLockEnv && !sameNormalizedAuxURL(norm, snap.BaseURL) {
 			writeErrorExtra(w, http.StatusConflict, "env_override", "aux_llm_base_url is controlled by deployment configuration (CORRAL_AUX_LLM_BASE_URL)", map[string]any{
 				"field": SettingAuxLLMBaseURL,
 				"env":   "CORRAL_AUX_LLM_BASE_URL",
@@ -478,13 +818,13 @@ func (s *Server) apiAdminTestAuxLLM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	model := s.sysSettings.AuxLLMModel()
+	model := snap.Model
 	if raw := strings.TrimSpace(b.Model); raw != "" {
 		if len(raw) > translateMaxModelLen {
 			writeError(w, http.StatusBadRequest, "bad_request", "model must be at most 128 characters")
 			return
 		}
-		if s.sysSettings.lockReason(SettingAuxLLMModel) == SettingLockEnv && raw != model {
+		if s.sysSettings.lockReason(SettingAuxLLMModel) == SettingLockEnv && raw != snap.Model {
 			writeErrorExtra(w, http.StatusConflict, "env_override", "aux_llm_model is controlled by deployment configuration (CORRAL_AUX_LLM_MODEL)", map[string]any{
 				"field": SettingAuxLLMModel,
 				"env":   "CORRAL_AUX_LLM_MODEL",
@@ -510,13 +850,19 @@ func (s *Server) apiAdminTestAuxLLM(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	// Only attach the stored/env organization API key when testing the configured
-	// organization host so the org secret is never sent to an unsaved third-party host.
-	if apiKey == "" && savedBaseURL != "" && sameURLHost(baseURL, savedBaseURL) {
-		var err error
-		apiKey, err = s.sysSettings.AuxLLMOpenAPIKey(r.Context())
-		if err != nil {
-			s.internalError(w, r, err)
+	// Only reuse the stored/env organization API key when the normalized full URL
+	// (scheme, host, effective port, path, and query) matches the saved endpoint.
+	// If the admin changed the URL (e.g. /tenant-a/v1 -> /tenant-b/v1) without
+	// entering a key while a saved key exists, require re-entering the key.
+	if apiKey == "" {
+		if snap.BaseURL != "" && sameNormalizedAuxURL(baseURL, snap.BaseURL) {
+			if snap.DecryptErr != nil {
+				s.internalError(w, r, snap.DecryptErr)
+				return
+			}
+			apiKey = snap.APIKey
+		} else if snap.KeySet {
+			writeError(w, http.StatusBadRequest, "api_key_required", "API key is required when testing a different endpoint URL")
 			return
 		}
 	}
@@ -531,19 +877,21 @@ func (s *Server) apiAdminTestAuxLLM(w http.ResponseWriter, r *http.Request) {
 		uid = me.ID
 	}
 	target := &auxLLMTarget{
-		Source:     store.AuxSourceOrg,
-		BaseURL:    baseURL,
-		Model:      model,
-		APIKey:     apiKey,
-		AdminRules: true,
-		EndUser:    auxEndUserID(uid),
+		Source:         store.AuxSourceOrg,
+		BaseURL:        baseURL,
+		Model:          model,
+		APIKey:         apiKey,
+		KeyFingerprint: auxKeyFingerprint(apiKey),
+		ConfigVersion:  fmt.Sprintf("o%d", snap.Version),
+		AdminRules:     true,
+		EndUser:        auxEndUserID(uid),
 	}
 	t0 := time.Now()
 	tctx, cancel := context.WithTimeout(r.Context(), translateUpstreamTime)
 	defer cancel()
 	out, err := s.callTranslateLLM(tctx, target, targetLang, mode, sampleIn)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "translate_failed", err.Error())
+		writeError(w, http.StatusBadGateway, "translate_failed", formatAuxErrorForAdminOrSelfTest(err, target.APIKey))
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")

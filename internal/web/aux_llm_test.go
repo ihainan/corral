@@ -1,10 +1,13 @@
 package web
 
 import (
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -400,19 +403,23 @@ func TestAuxLLMSecretNeverCrossesURL(t *testing.T) {
 		"base_url":   attackerServer.URL + "/v1",
 	}), http.StatusBadRequest, "bob cannot combine org source with custom url")
 
-	// 4. Admin testing an unsaved different host without passing api_key -> must NOT send stored orgKey.
-	mustStatus(t, admin.do("POST", "/api/admin/settings/aux-llm/test", map[string]any{
+	// 4. Admin testing an unsaved different host without passing api_key while a saved key exists -> 400 api_key_required (0 requests sent).
+	rUnsaved := admin.do("POST", "/api/admin/settings/aux-llm/test", map[string]any{
 		"base_url": attackerServer.URL + "/v1",
 		"model":    "other-model",
-	}), http.StatusOK, "admin test unsaved host without key")
+	})
+	mustStatus(t, rUnsaved, http.StatusBadRequest, "admin test unsaved host without key must require key")
+	if rUnsaved.json()["error"] != "api_key_required" {
+		t.Fatalf("expected api_key_required, got %s", rUnsaved.Body)
+	}
 
 	// 5. Admin testing the configured host without passing api_key -> DOES send stored orgKey.
 	mustStatus(t, admin.do("POST", "/api/admin/settings/aux-llm/test", map[string]any{}), http.StatusOK, "admin test configured host")
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(attackerAuths) != 3 {
-		t.Fatalf("expected 3 requests to attackerServer, got %d (%v)", len(attackerAuths), attackerAuths)
+	if len(attackerAuths) != 2 {
+		t.Fatalf("expected 2 requests to attackerServer (bob translate + bob test), got %d (%v)", len(attackerAuths), attackerAuths)
 	}
 	for i, a := range attackerAuths {
 		if a != "" {
@@ -643,5 +650,535 @@ func TestAuxLLMCacheIsolation(t *testing.T) {
 	mustStatus(t, r5, http.StatusOK, "bob org new model cached")
 	if !strings.Contains(string(r5.Body), `"cached":true`) || orgCalls.Load() != 3 {
 		t.Fatalf("expected cache hit on same model/connection: %s (orgCalls=%d)", r5.Body, orgCalls.Load())
+	}
+}
+
+func TestAuxLLMOrgSnapshotConsistencyAndAtomicSave(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+
+	const (
+		urlA   = "http://10.0.0.1:8080/v1"
+		modelA = "model-a"
+		keyA   = "sk-org-key-aaaaaaaa"
+		urlB   = "http://10.0.0.2:8080/v1"
+		modelB = "model-b"
+		keyB   = "sk-org-key-bbbbbbbb"
+	)
+
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{
+			SettingAuxLLMBaseURL: urlA,
+			SettingAuxLLMModel:   modelA,
+			SettingAuxLLMAPIKey:  keyA,
+		},
+	}), http.StatusOK, "seed config A")
+
+	// 1. Concurrent updates must NEVER expose mixed tuples (e.g. urlA+keyB or urlB+keyA).
+	done := make(chan struct{})
+	errCh := make(chan string, 16)
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					target, err := h.srv.resolveOrgAuxLLM(1)
+					if err != nil {
+						continue
+					}
+					pairA := target.BaseURL == urlA && target.Model == modelA && target.APIKey == keyA
+					pairB := target.BaseURL == urlB && target.Model == modelB && target.APIKey == keyB
+					if !pairA && !pairB {
+						select {
+						case errCh <- "mixed snapshot: " + target.BaseURL + " / " + target.Model + " / " + target.APIKey:
+						default:
+						}
+						return
+					}
+				}
+			}
+		}()
+	}
+
+	for i := 0; i < 20; i++ {
+		u, m, k := urlB, modelB, keyB
+		if i%2 == 1 {
+			u, m, k = urlA, modelA, keyA
+		}
+		mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+			"values": map[string]any{
+				SettingAuxLLMBaseURL: u,
+				SettingAuxLLMModel:   m,
+				SettingAuxLLMAPIKey:  k,
+			},
+		}), http.StatusOK, "flip org config")
+	}
+	close(done)
+	wg.Wait()
+	select {
+	case msg := <-errCh:
+		t.Fatal(msg)
+	default:
+	}
+
+	// 2. When secret write fails inside SQLite, the entire systemSettings.Update
+	// transaction rolls back so neither DB nor live snapshot changes URL.
+	dir := t.TempDir()
+	fileStore, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fileStore.Close()
+	ss := newSystemSettings(h.cfg, fileStore, h.vault)
+	if _, _, _, err := ss.Update(t.Context(), map[string]json.RawMessage{
+		SettingAuxLLMBaseURL: json.RawMessage(`"` + urlA + `"`),
+		SettingAuxLLMModel:   json.RawMessage(`"` + modelA + `"`),
+		SettingAuxLLMAPIKey:  json.RawMessage(`"` + keyA + `"`),
+	}, nil); err != nil {
+		t.Fatalf("seed file-backed systemSettings: %v", err)
+	}
+
+	rawDB, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "corral.db")+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+	if _, err := rawDB.Exec(`
+		CREATE TRIGGER fail_aux_secret_write
+		BEFORE INSERT ON system_secrets
+		BEGIN
+			SELECT RAISE(ABORT, 'injected secret write failure');
+		END;
+	`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	if _, _, _, err := ss.Update(t.Context(), map[string]json.RawMessage{
+		SettingAuxLLMBaseURL: json.RawMessage(`"http://10.0.0.99:8080/v1"`),
+		SettingAuxLLMAPIKey:  json.RawMessage(`"sk-org-key-should-rollback"`),
+	}, nil); err == nil {
+		t.Fatal("expected systemSettings.Update to fail when secret write fails")
+	}
+
+	snap := ss.AuxOrgSnapshot()
+	if snap.BaseURL != urlA || snap.APIKey != keyA {
+		t.Fatalf("live snapshot corrupted after failed atomic save: %+v", snap)
+	}
+	// Reload from DB to prove system_settings itself was rolled back in SQLite too.
+	if err := ss.Reload(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	snapAfter := ss.AuxOrgSnapshot()
+	if snapAfter.BaseURL != urlA || snapAfter.APIKey != keyA {
+		t.Fatalf("DB was not rolled back after secret write failure: %+v", snapAfter)
+	}
+}
+
+func TestAuxLLMTestEndpointRequiresExactNormalizedURL(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	bob := h.member(admin, "bob")
+
+	var mu sync.Mutex
+	var hits []struct {
+		path string
+		auth string
+	}
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits = append(hits, struct {
+			path string
+			auth string
+		}{path: r.URL.Path, auth: r.Header.Get("Authorization")})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": "ok"}}},
+		})
+	}))
+	defer gw.Close()
+	h.srv.translateClient = gw.Client()
+
+	orgKey := "sk-tenant-a-org-secret"
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{
+			SettingAuxLLMBaseURL: gw.URL + "/tenant-a/v1",
+			SettingAuxLLMModel:   "m1",
+			SettingAuxLLMAPIKey:  orgKey,
+		},
+	}), http.StatusOK, "save tenant-a org")
+
+	// Trailing slash on the exact same path -> normalized equal, reuses saved key.
+	mustStatus(t, admin.do("POST", "/api/admin/settings/aux-llm/test", map[string]any{
+		"base_url": gw.URL + "/tenant-a/v1/",
+		"model":    "m1",
+	}), http.StatusOK, "same normalized URL reuses key")
+
+	// Different path on the SAME host (/tenant-a/v1 -> /tenant-b/v1) without key -> 400 api_key_required.
+	rDiffPath := admin.do("POST", "/api/admin/settings/aux-llm/test", map[string]any{
+		"base_url": gw.URL + "/tenant-b/v1",
+		"model":    "m1",
+	})
+	mustStatus(t, rDiffPath, http.StatusBadRequest, "different path must not reuse key")
+	if rDiffPath.json()["error"] != "api_key_required" {
+		t.Fatalf("expected api_key_required, got %s", rDiffPath.Body)
+	}
+
+	// Providing an explicit key for /tenant-b/v1 succeeds and sends only the new key.
+	mustStatus(t, admin.do("POST", "/api/admin/settings/aux-llm/test", map[string]any{
+		"base_url": gw.URL + "/tenant-b/v1",
+		"model":    "m1",
+		"api_key":  "sk-tenant-b-new-key",
+	}), http.StatusOK, "different path with explicit key succeeds")
+
+	// Same exact-path protection on user personal test endpoint.
+	bobKey := "sk-bob-tenant-a-secret"
+	mustStatus(t, bob.do("PUT", "/api/me/translate", map[string]any{
+		"enabled":    true,
+		"aux_source": "user",
+		"base_url":   gw.URL + "/tenant-a/v1",
+		"model":      "m1",
+		"api_key":    bobKey,
+	}), http.StatusOK, "bob save tenant-a")
+	rBobDiff := bob.do("POST", "/api/me/translate/test", map[string]any{
+		"aux_source": "user",
+		"base_url":   gw.URL + "/tenant-b/v1",
+		"model":      "m1",
+	})
+	mustStatus(t, rBobDiff, http.StatusBadRequest, "bob different path must require key")
+	if rBobDiff.json()["error"] != "api_key_required" {
+		t.Fatalf("expected api_key_required for bob, got %s", rBobDiff.Body)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(hits) != 2 {
+		t.Fatalf("expected 2 upstream hits, got %d (%+v)", len(hits), hits)
+	}
+	if hits[0].path != "/tenant-a/v1/chat/completions" || hits[0].auth != "Bearer "+orgKey {
+		t.Fatalf("hit 0 unexpected: %+v", hits[0])
+	}
+	if hits[1].path != "/tenant-b/v1/chat/completions" || hits[1].auth != "Bearer sk-tenant-b-new-key" {
+		t.Fatalf("hit 1 unexpected: %+v", hits[1])
+	}
+}
+
+func TestAuxLLMErrorSanitizationAndAudienceSeparation(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	bob := h.member(admin, "bob")
+
+	leakedToken := "sk-upstream-secret-AbCdEf1234567890XyZ"
+	internalHint := "internal-gw.corp.local:8443/secret-route"
+	errServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"bad credential ` + leakedToken + ` reaching ` + internalHint + `"}`))
+	}))
+	defer errServer.Close()
+	h.srv.translateClient = errServer.Client()
+
+	orgKey := "sk-org-secret-9999888877776666"
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{
+			SettingAuxLLMBaseURL:               errServer.URL + "/v1",
+			SettingAuxLLMModel:                 "org-m",
+			SettingAuxLLMAPIKey:                orgKey,
+			SettingAuxLLMAllowUser:             true,
+			SettingAuxLLMThoughtDefaultEnabled: true,
+		},
+	}), http.StatusOK, "configure failing org server")
+
+	// 1. Regular user testing org connection -> only status & category, NO upstream body, NO org URL, NO token.
+	rBobTestOrg := bob.do("POST", "/api/me/translate/test", map[string]any{"aux_source": "org"})
+	mustStatus(t, rBobTestOrg, http.StatusBadGateway, "bob test org 401")
+	bodyStr := string(rBobTestOrg.Body)
+	if !strings.Contains(bodyStr, "401") || !strings.Contains(bodyStr, "authentication failed") {
+		t.Fatalf("expected status+category for user, got %s", bodyStr)
+	}
+	for _, forbidden := range []string{leakedToken, internalHint, errServer.URL, orgKey} {
+		if strings.Contains(bodyStr, forbidden) {
+			t.Fatalf("user org test response leaked %q: %s", forbidden, bodyStr)
+		}
+	}
+
+	// 2. Regular user translating thoughts via org -> same sanitization, zero body/URL leak.
+	rBobThoughts := bob.do("POST", "/api/translate/thoughts", map[string]any{
+		"items": []map[string]string{{"text": "Checking upstream error sanitization for regular users."}},
+	})
+	mustStatus(t, rBobThoughts, http.StatusOK, "bob thoughts error result")
+	thStr := string(rBobThoughts.Body)
+	if !strings.Contains(thStr, "401") || !strings.Contains(thStr, "authentication failed") {
+		t.Fatalf("expected status+category in thought error, got %s", thStr)
+	}
+	for _, forbidden := range []string{leakedToken, internalHint, errServer.URL, orgKey} {
+		if strings.Contains(thStr, forbidden) {
+			t.Fatalf("thought error response leaked %q: %s", forbidden, thStr)
+		}
+	}
+
+	// 3. Admin testing org connection -> sees diagnostic detail, with secrets masked by maskSecrets.
+	rAdminTest := admin.do("POST", "/api/admin/settings/aux-llm/test", map[string]any{})
+	mustStatus(t, rAdminTest, http.StatusBadGateway, "admin test org 401")
+	admStr := string(rAdminTest.Body)
+	if !strings.Contains(admStr, "401") || !strings.Contains(admStr, "bad credential") {
+		t.Fatalf("expected sanitized detail for admin test, got %s", admStr)
+	}
+	if strings.Contains(admStr, leakedToken) || strings.Contains(admStr, orgKey) {
+		t.Fatalf("admin test response did not mask secret: %s", admStr)
+	}
+
+	// 4. User testing their OWN personal connection -> sees masked detail for their own endpoint.
+	rBobSelf := bob.do("POST", "/api/me/translate/test", map[string]any{
+		"aux_source": "user",
+		"base_url":   errServer.URL + "/v1",
+		"model":      "user-m",
+		"api_key":    "sk-bob-own-secret-1234567890",
+	})
+	mustStatus(t, rBobSelf, http.StatusBadGateway, "bob test personal 401")
+	selfStr := string(rBobSelf.Body)
+	if !strings.Contains(selfStr, "401") || !strings.Contains(selfStr, "bad credential") {
+		t.Fatalf("expected masked detail for personal test, got %s", selfStr)
+	}
+	if strings.Contains(selfStr, leakedToken) {
+		t.Fatalf("personal test response did not mask secret: %s", selfStr)
+	}
+
+	// 5. Network error on org connection must NEVER leak org URL/port to regular users.
+	closedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	closedURL := closedSrv.URL
+	closedSrv.Close()
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{SettingAuxLLMBaseURL: closedURL + "/v1"},
+	}), http.StatusOK, "point org to closed server")
+	rNetErr := bob.do("POST", "/api/me/translate/test", map[string]any{"aux_source": "org"})
+	mustStatus(t, rNetErr, http.StatusBadGateway, "bob org network error")
+	if strings.Contains(string(rNetErr.Body), closedURL) || strings.Contains(string(rNetErr.Body), "127.0.0.1") {
+		t.Fatalf("network error leaked org endpoint URL to regular user: %s", rNetErr.Body)
+	}
+}
+
+func TestAuxLLMIPv6ZoneGlobalUnicastAndProxyValidation(t *testing.T) {
+	// 1. IPv6 zone and non-public global unicast ranges must be rejected.
+	for _, raw := range []string{
+		"::1%lo",
+		"fe80::1%eth0",
+		"fd00:ec2::254%lo",
+		"2001:4860:4860::8888%eth0",
+	} {
+		a := netip.MustParseAddr(raw)
+		if !userAuxAddrBlocked(a) {
+			t.Errorf("userAuxAddrBlocked(%s) = false, want true (zone must be rejected)", raw)
+		}
+		if !adminAuxAddrBlocked(a) {
+			t.Errorf("adminAuxAddrBlocked(%s) = false, want true (zone must be rejected)", raw)
+		}
+	}
+	for _, raw := range []string{
+		"fec0::1",         // deprecated IPv6 site-local
+		"100::1",          // RFC 6666 discard-only
+		"5f00::1",         // SRv6
+		"100.64.0.1",      // CGNAT
+		"168.63.129.16",   // Azure WireServer
+		"240.0.0.1",       // reserved
+		"2001:db8::1",     // documentation
+		"3fff::1",         // documentation
+		"192.0.2.1",       // TEST-NET-1
+		"10.0.0.1",        // RFC1918
+		"127.0.0.1",       // loopback
+		"169.254.169.254", // link-local metadata
+	} {
+		a := netip.MustParseAddr(raw)
+		if !userAuxAddrBlocked(a) {
+			t.Errorf("userAuxAddrBlocked(%s) = false, want true (non-public)", raw)
+		}
+	}
+	for _, raw := range []string{"8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"} {
+		a := netip.MustParseAddr(raw)
+		if userAuxAddrBlocked(a) {
+			t.Errorf("userAuxAddrBlocked(%s) = true, want false (public global unicast)", raw)
+		}
+	}
+
+	// normalizeTranslateBaseURL must also reject IPv6 zones.
+	if _, err := normalizeTranslateBaseURL("http://[::1%25lo]:8080/v1"); err == nil {
+		t.Fatal("normalizeTranslateBaseURL must reject IPv6 zone URL")
+	}
+
+	// 2. Proxy pre-request target validation: [::1%25lo] and 169.254.169.254 are
+	// rejected BEFORE the proxy is contacted, while a public target via an
+	// internal loopback proxy IS allowed.
+	var proxyHits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("proxied-ok"))
+	}))
+	defer proxySrv.Close()
+	proxyURL, err := url.Parse(proxySrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	userProxyClient := newAuxHTTPClientWithProxy(userAuxAddrBlocked, false, http.ProxyURL(proxyURL), nil)
+	adminProxyClient := newAuxHTTPClientWithProxy(adminAuxAddrBlocked, true, http.ProxyURL(proxyURL), nil)
+
+	for _, tc := range []struct {
+		name   string
+		client *http.Client
+		target string
+	}{
+		{"user ipv6 zone via proxy", userProxyClient, "http://[::1%25lo]:8080/v1/chat/completions"},
+		{"admin ipv6 zone via proxy", adminProxyClient, "http://[::1%25lo]:8080/v1/chat/completions"},
+		{"user metadata via proxy", userProxyClient, "http://169.254.169.254/latest/meta-data"},
+		{"admin metadata via proxy", adminProxyClient, "http://169.254.169.254/latest/meta-data"},
+		{"user private via proxy", userProxyClient, "http://10.0.0.5:8080/v1/chat/completions"},
+		{"admin alibaba metadata via proxy", adminProxyClient, "http://100.100.100.200/latest/meta-data"},
+	} {
+		req, err := http.NewRequest(http.MethodPost, tc.target, strings.NewReader("{}"))
+		if err != nil {
+			t.Fatalf("%s: NewRequest: %v", tc.name, err)
+		}
+		resp, err := tc.client.Do(req)
+		if err == nil {
+			resp.Body.Close()
+			t.Fatalf("%s: expected blocked error, got HTTP %d", tc.name, resp.StatusCode)
+		}
+		if proxyHits.Load() != 0 {
+			t.Fatalf("%s: proxy must not be contacted for blocked target (hits=%d)", tc.name, proxyHits.Load())
+		}
+	}
+
+	// Legitimate public IP target through an internal loopback proxy succeeds.
+	pubReq, err := http.NewRequest(http.MethodPost, "http://8.8.8.8/v1/chat/completions", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubResp, err := userProxyClient.Do(pubReq)
+	if err != nil {
+		t.Fatalf("public target via internal proxy should succeed: %v", err)
+	}
+	pubResp.Body.Close()
+	if proxyHits.Load() != 1 {
+		t.Fatalf("expected 1 proxy hit for public target, got %d", proxyHits.Load())
+	}
+}
+
+func TestAuxLLMLegacyPersonalSavePreservedWhenOrgConfigured(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	bob := h.member(admin, "bob")
+
+	// Before any org model is configured, Bob saves his personal connection WITHOUT aux_source (legacy client).
+	rSave := bob.do("PUT", "/api/me/translate", map[string]any{
+		"enabled":  true,
+		"base_url": "https://my-personal.example.com/v1",
+		"model":    "my-personal-model",
+		"api_key":  "sk-bob-legacy-key",
+	})
+	mustStatus(t, rSave, http.StatusOK, "bob legacy save")
+	if rSave.json()["aux_source"] != store.AuxSourceUser {
+		t.Fatalf("expected legacy personal save to record aux_source=user, got %s", rSave.Body)
+	}
+
+	// Later, admin configures an organization default (with allow_user=true).
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{
+			SettingAuxLLMBaseURL:   "https://api.openai.com/v1",
+			SettingAuxLLMModel:     "gpt-4o-mini",
+			SettingAuxLLMAllowUser: true,
+		},
+	}), http.StatusOK, "admin configure org later")
+
+	// Bob must stay on his personal connection rather than silently switching to org.
+	rGet := bob.do("GET", "/api/me/translate", nil)
+	mustStatus(t, rGet, http.StatusOK, "bob get after org configured")
+	if rGet.json()["active_source"] != store.AuxSourceUser || rGet.json()["active_model"] != "my-personal-model" {
+		t.Fatalf("bob personal connection was silently hijacked by org default: %s", rGet.Body)
+	}
+}
+
+func TestAuxLLMCacheIsolationOnKeyChangeAndConnVersion(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	bob := h.member(admin, "bob")
+
+	var calls atomic.Int32
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		tenant := "tenant-1"
+		if r.Header.Get("Authorization") == "Bearer sk-tenant-key-2222" {
+			tenant = "tenant-2"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": "result:" + tenant}}},
+		})
+	}))
+	defer gw.Close()
+
+	// Configure org connection with tenant-1 key.
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{
+			SettingAuxLLMBaseURL:               gw.URL + "/v1",
+			SettingAuxLLMModel:                 "same-model",
+			SettingAuxLLMAPIKey:                "sk-tenant-key-1111",
+			SettingAuxLLMThoughtDefaultEnabled: true,
+		},
+	}), http.StatusOK, "set org key 1")
+
+	rCfg1 := bob.do("GET", "/api/me/translate", nil)
+	mustStatus(t, rCfg1, http.StatusOK, "get cfg 1")
+	ver1, _ := rCfg1.json()["conn_version"].(string)
+	if ver1 == "" {
+		t.Fatalf("expected non-empty conn_version: %s", rCfg1.Body)
+	}
+
+	thought := "Checking server cache invalidation when only the API key changes on the same gateway."
+	r1 := bob.do("POST", "/api/translate/thoughts", map[string]any{
+		"items": []map[string]string{{"text": thought}},
+	})
+	mustStatus(t, r1, http.StatusOK, "translate with key 1")
+	if !strings.Contains(string(r1.Body), "result:tenant-1") || calls.Load() != 1 {
+		t.Fatalf("unexpected r1: %s (calls=%d)", r1.Body, calls.Load())
+	}
+
+	// Rotate ONLY the org API key (URL and model stay identical!).
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{SettingAuxLLMAPIKey: "sk-tenant-key-2222"},
+	}), http.StatusOK, "rotate org key to key 2")
+
+	rCfg2 := bob.do("GET", "/api/me/translate", nil)
+	mustStatus(t, rCfg2, http.StatusOK, "get cfg 2")
+	ver2, _ := rCfg2.json()["conn_version"].(string)
+	if ver2 == "" || ver2 == ver1 {
+		t.Fatalf("expected conn_version to change on key rotation: ver1=%q ver2=%q", ver1, ver2)
+	}
+
+	// Same thought must NOT hit tenant-1's cache!
+	r2 := bob.do("POST", "/api/translate/thoughts", map[string]any{
+		"items": []map[string]string{{"text": thought}},
+	})
+	mustStatus(t, r2, http.StatusOK, "translate with key 2")
+	if !strings.Contains(string(r2.Body), "result:tenant-2") || calls.Load() != 2 || strings.Contains(string(r2.Body), `"cached":true`) {
+		t.Fatalf("expected cache miss after key rotation: %s (calls=%d)", r2.Body, calls.Load())
+	}
+
+	// Verify translateCacheKey uses a 64-bit (16-hex) URL hash and includes version + key fingerprint.
+	target := &auxLLMTarget{
+		Source:         store.AuxSourceOrg,
+		BaseURL:        "https://api.openai.com/v1",
+		Model:          "gpt-4o-mini",
+		KeyFingerprint: "abcdef012345",
+		ConfigVersion:  "o7",
+	}
+	ck := translateCacheKey("translate", "zh-CN", target)
+	parts := strings.Split(ck, "|")
+	if len(parts) < 7 || parts[0] != "v3" || parts[2] != "o7" || len(parts[4]) != 16 || parts[5] != "abcdef012345" {
+		t.Fatalf("unexpected cache key format: %q", ck)
 	}
 }

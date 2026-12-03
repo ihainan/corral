@@ -580,12 +580,12 @@ func (s *Server) resolveAgyTitleSync(ctx context.Context, userID int64, info agy
 	if err != nil || !cfg.Enabled {
 		return fb, false
 	}
-	target, err := s.resolveEffectiveAuxLLM(ctx, userID, cfg)
+	target, err := s.resolveEffectiveAuxLLM(userID, cfg)
 	if err != nil || (target.Source == store.AuxSourceUser && target.APIKey == "") {
 		return fb, false
 	}
 	cacheKey := "agy-title:" + agyTitleDigest(info)
-	cacheLang := translateCacheKey("translate", cfg.TargetLang, target.Source, target.Model, target.BaseURL)
+	cacheLang := translateCacheKey("translate", cfg.TargetLang, target)
 	if cached, err := s.store.CachedThoughtTranslations(ctx, userID, cacheLang, []string{cacheKey}); err == nil {
 		if t := strings.TrimSpace(cached[cacheKey]); t != "" {
 			return t, false
@@ -601,7 +601,7 @@ func (s *Server) generateAgyTitleLLM(ctx context.Context, userID int64, info agy
 	if err != nil || !cfg.Enabled {
 		return "", err
 	}
-	target, err := s.resolveEffectiveAuxLLM(ctx, userID, cfg)
+	target, err := s.resolveEffectiveAuxLLM(userID, cfg)
 	if err != nil {
 		return "", nil
 	}
@@ -614,7 +614,7 @@ func (s *Server) generateAgyTitleLLM(ctx context.Context, userID int64, info agy
 	}
 	digest := agyTitleDigest(info)
 	cacheKey := "agy-title:" + digest
-	cacheLang := translateCacheKey("translate", cfg.TargetLang, target.Source, target.Model, target.BaseURL)
+	cacheLang := translateCacheKey("translate", cfg.TargetLang, target)
 	if cached, err := s.store.CachedThoughtTranslations(ctx, userID, cacheLang, []string{cacheKey}); err == nil {
 		if t := strings.TrimSpace(cached[cacheKey]); t != "" {
 			return t, nil
