@@ -1,6 +1,8 @@
-import type { Host, OpenChoice, SessionInfo } from '../api'
+import type { Host, OpenChoice, SessionInfo, SharedSession } from '../api'
 
 export const HOSTS_SEARCH_THRESHOLD = 6
+export const SWIPE_EDGE_GUARD_PX = 20
+export const SWIPE_DIRECTION_RATIO = 1.5
 
 export interface SessionAgentSummary {
   waiting: number
@@ -20,6 +22,7 @@ export interface SessionRowModel {
   needsAttention: boolean
   iconKind: SessionIconKind
   confirmLabel: string
+  menuLabel: string
 }
 
 export interface HostRowMeta {
@@ -28,8 +31,35 @@ export interface HostRowMeta {
   isCount: boolean
 }
 
-export function shouldShowHostsSearch(hostCount: number, runningCount: number, query: string): boolean {
-  return query.trim() !== '' || hostCount >= HOSTS_SEARCH_THRESHOLD || runningCount >= HOSTS_SEARCH_THRESHOLD
+export function shouldShowHostsSearch(
+  hostCount: number,
+  runningCount: number,
+  query: string,
+  sharedCount = 0,
+): boolean {
+  return (
+    query.trim() !== '' ||
+    hostCount >= HOSTS_SEARCH_THRESHOLD ||
+    runningCount >= HOSTS_SEARCH_THRESHOLD ||
+    sharedCount >= HOSTS_SEARCH_THRESHOLD
+  )
+}
+
+export function shouldShowHostsSort(hostCount: number, isPhone: boolean): boolean {
+  if (hostCount <= 0) return false
+  return !isPhone || hostCount >= HOSTS_SEARCH_THRESHOLD
+}
+
+export function shouldLockHorizontalSwipe(opts: {
+  dx: number
+  dy: number
+  startX: number
+  wasOpen: boolean
+}): boolean {
+  const { dx, dy, startX, wasOpen } = opts
+  if (startX < SWIPE_EDGE_GUARD_PX) return false
+  if (!(dx < 0 || wasOpen)) return false
+  return Math.abs(dx) > Math.abs(dy) * SWIPE_DIRECTION_RATIO
 }
 
 export function sessionHasAgents(s: SessionInfo, ag: SessionAgentSummary | null): boolean {
@@ -64,11 +94,14 @@ export function buildSessionRowModel(opts: {
           ? tr('hosts.herdrWorking', { n: working })
           : ''
 
-  // Status leads so a long host name never truncates it away.
+  const extraTitle = s.title && s.title !== which ? s.title : ''
+  // Status leads so truncation on narrow screens never hides it; keep any
+  // distinct session title visible right after status (or after host when idle).
   const subtitle = statusText
-    ? [statusText, s.host_name, relCreated].filter(Boolean).join(' · ')
-    : [s.host_name, s.title && s.title !== which ? s.title : '', relCreated].filter(Boolean).join(' · ')
+    ? [statusText, extraTitle, s.host_name, relCreated].filter(Boolean).join(' · ')
+    : [s.host_name, extraTitle, relCreated].filter(Boolean).join(' · ')
   const confirmLabel = `${which}${s.title ? ' · ' + s.title : ''}`
+  const menuLabel = `${s.host_name} · ${which}`
 
   return {
     id: s.id,
@@ -79,6 +112,7 @@ export function buildSessionRowModel(opts: {
     needsAttention: waiting > 0,
     iconKind: sessionHasAgents(s, ag) ? 'agent' : 'terminal',
     confirmLabel,
+    menuLabel,
   }
 }
 
@@ -136,6 +170,14 @@ export function filterRunningSessions(sessions: SessionInfo[], whichOf: (s: Sess
   if (!needle) return sessions
   return sessions.filter((s) =>
     [whichOf(s), s.host_name, s.title, s.display_name ?? '', s.mux_session ?? ''].some((x) => x.toLowerCase().includes(needle)),
+  )
+}
+
+export function filterSharedSessions(shared: SharedSession[], query: string): SharedSession[] {
+  const needle = query.trim().toLowerCase()
+  if (!needle) return shared
+  return shared.filter((s) =>
+    [s.host_name, s.title, s.owner_name].some((x) => (x ?? '').toLowerCase().includes(needle)),
   )
 }
 
