@@ -15,8 +15,8 @@ export interface OrderOpts {
   // Optional collapsed parent keys: used by listOrder so Alt+Up/Down follows
   // the exact visible projection (keeping current and live-blocked rows visible).
   collapsedParents?: Set<string> | string[]
-  // Optional parent keys whose folded idle children are expanded (persisted in localStorage).
-  expandedIdleParents?: Set<string> | string[]
+  // Optional parent keys whose folded idle children are expanded (in memory for the current conversation).
+  expandedIdleParents?: ReadonlySet<string> | readonly string[]
   // Set false (e.g. during search) to disable idle-child folding.
   foldIdleChildren?: boolean
   // Optional full (pre-search) live agent keys so subagent identity is preserved

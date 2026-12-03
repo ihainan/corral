@@ -506,6 +506,151 @@ export interface OpenTaskRegistry {
   subscribe: (listener: () => void) => () => void
 }
 
+// Legacy localStorage key formerly used to persist idle-fold expansion.
+// Cleared once on page load so returning users start with finished items folded.
+export const LEGACY_SIDE_IDLE_OPEN_KEY = 'corral.convo.idleOpen'
+
+export function clearLegacyIdleExpanded(
+  key: string = LEGACY_SIDE_IDLE_OPEN_KEY,
+  storage?: Pick<Storage, 'removeItem'> | null,
+): void {
+  try {
+    const target = storage === undefined ? (typeof window !== 'undefined' ? window.localStorage : null) : storage
+    target?.removeItem(key)
+  } catch {
+    /* unavailable or blocked */
+  }
+}
+
+export interface IdleExpandedScopeInput {
+  /** Phone stack layout (`!bar`). */
+  isPhone?: boolean
+  /** Phone list screen (`stack && screen === 'list'`): no conversation selected. */
+  isPhoneList?: boolean
+  /** Focused workspace tab (`getFocusedTab(workspace)`), authoritative on desktop/tablet even when ended or unresolved. */
+  frontTab?: { id?: string; key?: string; s?: string; pane?: string } | null
+  /** Active selection pick (`pick`), authoritative on phone chat or before a tab exists. */
+  pick?: { s?: string; pane?: string; key?: string } | null
+  /** Fallback key only when neither a tab nor a pick exists (e.g. first visit before any tab is created). */
+  fallbackKey?: string | null
+}
+
+function scopeFromSessionPane(s?: string, pane?: string): string | null {
+  if (!s) return null
+  return `session:${s}\0${pane ?? ''}`
+}
+
+// Derives the authoritative conversation scope for idle-fold reset strictly
+// from the page's selected tab/pick identity (never from list rows/entries).
+// Keeps identity stable when an entry is temporarily missing from polling or
+// not yet present for a newly started agent, distinguishes distinct ended tabs,
+// and returns null only when no conversation is selected (empty workspace or
+// phone list screen).
+export function resolveIdleExpandedScope(input: IdleExpandedScopeInput): string | null {
+  if (input.isPhoneList) return null
+  if (!input.isPhone && input.frontTab) {
+    // (Session + pane first: a pick parsed from the URL has no key yet and
+    // gains one on reselect; the same conversation must keep one identity.)
+    const t = input.frontTab
+    const sp = scopeFromSessionPane(t.s, t.pane)
+    if (sp) return sp
+    if (t.key) return t.key
+    if (t.id) return `tab:${t.id}`
+  }
+  if (input.pick) {
+    const p = input.pick
+    const sp = scopeFromSessionPane(p.s, p.pane)
+    if (sp) return sp
+    if (p.key) return p.key
+  }
+  if (input.fallbackKey) return input.fallbackKey
+  return null
+}
+
+export interface IdleExpandedStore {
+  /** Current immutable list of expanded owner keys (top-level parents & nested subagents). */
+  snapshot: () => readonly string[]
+  /** Effective expanded keys for `conversationKey` (returns empty immediately when switching before layout sync commits). */
+  effectiveFor: (conversationKey: string | null) => readonly string[]
+  /** Subscribe to changes; returns unsubscribe function. */
+  subscribe: (listener: () => void) => () => void
+  /** Toggle a parent or nested subagent fold row in memory only (never touches localStorage). */
+  toggle: (key: string) => readonly string[]
+  /** Collapse all expanded fold rows immediately. */
+  reset: () => void
+  /**
+   * Synchronize the active conversation scope. When the active conversation
+   * changes, all expanded fold rows collapse automatically; staying in the
+   * same conversation preserves whatever the user expanded.
+   */
+  syncConversation: (conversationKey: string | null) => boolean
+  /** Current tracked conversation key. */
+  conversationKey: () => string | null
+}
+
+const EMPTY_IDLE_EXPANDED: readonly string[] = Object.freeze([])
+
+export function createIdleExpandedStore(opts?: {
+  clearLegacy?: boolean
+  legacyKey?: string
+  storage?: Pick<Storage, 'removeItem'> | null
+}): IdleExpandedStore {
+  if (opts?.clearLegacy !== false) {
+    clearLegacyIdleExpanded(opts?.legacyKey ?? LEGACY_SIDE_IDLE_OPEN_KEY, opts?.storage)
+  }
+  let expanded: readonly string[] = EMPTY_IDLE_EXPANDED
+  let activeKey: string | null = null
+  let hasSynced = false
+  const listeners = new Set<() => void>()
+
+  const notify = () => {
+    for (const fn of listeners) fn()
+  }
+
+  return {
+    snapshot() {
+      return expanded
+    },
+    effectiveFor(conversationKey: string | null) {
+      if (hasSynced && conversationKey !== activeKey) return EMPTY_IDLE_EXPANDED
+      return expanded
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+    toggle(key: string) {
+      const next = expanded.includes(key) ? expanded.filter((x) => x !== key) : [...expanded, key]
+      expanded = next.length === 0 ? EMPTY_IDLE_EXPANDED : Object.freeze(next)
+      notify()
+      return expanded
+    },
+    reset() {
+      if (expanded.length === 0) return
+      expanded = EMPTY_IDLE_EXPANDED
+      notify()
+    },
+    syncConversation(conversationKey: string | null) {
+      if (!hasSynced) {
+        hasSynced = true
+        activeKey = conversationKey
+        return false
+      }
+      if (conversationKey === activeKey) return false
+      activeKey = conversationKey
+      if (expanded.length === 0) return false
+      expanded = EMPTY_IDLE_EXPANDED
+      notify()
+      return true
+    },
+    conversationKey() {
+      return activeKey
+    },
+  }
+}
+
 function sameStringSet(a: ReadonlySet<string> | undefined, b: ReadonlySet<string> | undefined): boolean {
   if (a === b) return true
   if (!a || !b || a.size !== b.size) return false

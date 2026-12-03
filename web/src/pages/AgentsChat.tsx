@@ -34,7 +34,7 @@ import { type CodexRewind, ForkDialog, LinkParentDialog, type LinkPane, RenameDi
 import { isRewindIdle } from '../terminal/rewindIdle'
 import { rewindEditedFiles } from '../terminal/rewindFiles'
 import { agentWho, ChimeCounter, chime, countsOf } from '../terminal/chime'
-import { AgentList, AgentSidePane, SEARCH_FROM, CODEX_EFFORTS, ComposerModelSlot, ConversationView, glanceOf, holdSideScroll, waitKindOfKept, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
+import { AgentList, AgentSidePane, IdleExpandedScopeProvider, SEARCH_FROM, CODEX_EFFORTS, ComposerModelSlot, ConversationView, glanceOf, holdSideScroll, waitKindOfKept, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
 import { formatAgentTargetKey } from '../components/inPageAlertSuppress'
 import { canSwitchEffort, canSwitchModel, isOpenCodeModelPendingSession } from '../terminal/modelChipPolicy'
 import { saveTranslateConfig, useTranslateConfig } from '../terminal/thoughtTranslate'
@@ -49,7 +49,7 @@ import { answerable, asking, callOut, keptConvoState, keptEndedCmds, noteOptimis
 import { composerUnboundCopyKey } from '../terminal/convoLocateState'
 import { ackBg, answeredHerdr, expectSession, herdrRowGen, paneWaits, waitingTitle, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, readSessionsNow, readsLog, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
 import { normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type RowCmds, type RowTask } from '../terminal/agentOrder'
-import { agentStatusMark, convoLastUserMs, keepTmuxBg, liveRowCmds, OPTIMISTIC_RENAME_TTL_MS, readTmuxBg, reconcileAgentStatus, resolveAgentBgTasks, resolveHerdrKeptOverlay, type AgentStatusMark, type TmuxBgCacheEntry } from '../terminal/sideState'
+import { agentStatusMark, convoLastUserMs, keepTmuxBg, liveRowCmds, OPTIMISTIC_RENAME_TTL_MS, readTmuxBg, reconcileAgentStatus, resolveAgentBgTasks, resolveHerdrKeptOverlay, resolveIdleExpandedScope, type AgentStatusMark, type TmuxBgCacheEntry } from '../terminal/sideState'
 import { conversationReadable, prefetchConversation } from '../terminal/conversation'
 import { holdTermMode, tmuxKey } from '../terminal/chatSend'
 import { camesAfter, containedInMessage, isCommand, pairSent, sameMessage, squeezed, type Submission } from '../terminal/sentSeen'
@@ -1654,6 +1654,13 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
 
   const wbOn = wb && !!bar && !stack
   const focusedKey = focusedEntry?.key ?? null
+  const idleScopeKey = resolveIdleExpandedScope({
+    isPhone: stack,
+    isPhoneList: stack && screen === 'list',
+    frontTab,
+    pick,
+    fallbackKey: cur?.key ?? null,
+  })
   const splitKeysSig = isSplitVisible
     ? visibleGroups
         .map((g) => groupEntries.get(g.id)?.key ?? '')
@@ -2206,6 +2213,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const phoneBody = activeBodyByGroup.get(focusedGroup.id)?.node
 
   return (
+    <IdleExpandedScopeProvider scopeKey={idleScopeKey} active={active}>
     <CorraldSideBannerContext.Provider value={corraldHintBanner}>
     <div className={'term-root agents-chat ' + (scheme.dark ? 'dark' : 'light') + (active ? '' : ' inactive') + (stack ? ' is-stack is-' + screen : '') + (wbOn ? ' wb-on' : '')} inert={!active} aria-hidden={active ? undefined : true} style={chromeVars(scheme) as React.CSSProperties} ref={rootRef}>
       {corraldHintDialog}
@@ -2315,6 +2323,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       )}
     </div>
     </CorraldSideBannerContext.Provider>
+    </IdleExpandedScopeProvider>
   )
 }
 
