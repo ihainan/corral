@@ -1,9 +1,26 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Check, ChevronDown, CircleStop, Code2, MoreHorizontal, Pencil, Plus, Search, Server, SquareTerminal, Trash2, TriangleAlert, X, Eye } from 'lucide-react'
+import {
+  Bot,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  CircleStop,
+  Code2,
+  Eye,
+  MoreHorizontal,
+  Pencil,
+  Plus,
+  Search,
+  Server,
+  SquareTerminal,
+  Trash2,
+  TriangleAlert,
+  X,
+} from 'lucide-react'
 import { api, authGen, type Host, type SessionInfo, type SharedSession } from '../api'
 import { relTime, t } from '../i18n'
 import { navigate } from '../router'
-import { Confirm, EmptyState, LoadError, Menu } from '../components/ui'
+import { Confirm, LoadError, Menu, MenuLayer, useMedia, type MenuItem } from '../components/ui'
 import { AppLink } from '../components/AppLink'
 import { AccessTierBadge, type AccessTierContext } from '../components/AccessTierBadge'
 import { DeleteHostAlert } from '../components/CorraldDialogs'
@@ -17,10 +34,33 @@ import { onPushAgents, watchPushHosts } from '../terminal/pushEvents'
 import { createAgentsHintCoalescer, createSerializedRefresher, type SerializedRefresher } from '../terminal/pushEventsLogic'
 import { sessionWhich } from '../terminal/sessionName'
 import { local } from '../storage'
-import { deskRowKey, shouldActivateDeskRowOnClick, shouldActivateDeskRowOnDoubleClick, useCoarse, useDeskPages } from '../workbench'
+import { useCoarse } from '../workbench'
+import {
+  buildCloseSessionConfirmTitle,
+  buildHostRowMeta,
+  buildSessionRowModel,
+  filterHostsList,
+  filterRunningSessions,
+  filterSharedSessions,
+  formatHostSubtitle,
+  newSessionChoiceForHost,
+  shouldLockHorizontalSwipe,
+  shouldShowHostsSearch,
+  shouldShowHostsSort,
+} from './hostsLogic'
 
 const HOST_ORDER = 'corral.hostOrder'
-const HOST_SEARCH_FROM = 6 // (hosts: more than this, and a search shows)
+const SWIPE_ACTION_W = 88
+const LONG_PRESS_MS = 450
+const MOVE_CANCEL_PX = 8
+const LONG_PRESS_CLICK_SUPPRESS_MS = 500
+const MORE_BTN_QUERY = '(pointer: fine), ((min-width: 760px) and (min-height: 500px))'
+
+type RowMenuState = {
+  anchor: DOMRect
+  at: 'below' | 'point'
+  sheet: boolean
+}
 
 export function HostsPage() {
   const [hosts, setHosts] = useState<Host[] | null>(null)
@@ -30,6 +70,8 @@ export function HostsPage() {
   const [sharedFailed, setSharedFailed] = useState(false)
   const [sessFailed, setSessFailed] = useState(false)
   const [confirm, setConfirm] = useState<React.ReactNode>(null)
+  const [openSwipeId, setOpenSwipeId] = useState<string | null>(null)
+  const [draggingSwipeId, setDraggingSwipeId] = useState<string | null>(null)
 
   // (An answer that comes after the page was left, or after another account
   // signed in, is not this list's — nor the navigation's: review b006ffd.)
@@ -131,6 +173,42 @@ export function HostsPage() {
     return watchPushHosts(src, hosts.map((h) => h.id))
   }, [hosts])
 
+  // Close any open or mid-drag swipe row when tapping outside it or scrolling.
+  const activeSwipeOwner = draggingSwipeId ?? openSwipeId
+  useEffect(() => {
+    if (!activeSwipeOwner) return
+    const onOutside = (e: Event) => {
+      const target = e.target as Element | null
+      if (target?.closest(`[data-swipe-id="${CSS.escape(activeSwipeOwner)}"]`)) return
+      setOpenSwipeId(null)
+      setDraggingSwipeId(null)
+    }
+    const onScroll = () => {
+      setOpenSwipeId(null)
+      setDraggingSwipeId(null)
+    }
+    document.addEventListener('touchstart', onOutside, { passive: true, capture: true })
+    document.addEventListener('pointerdown', onOutside, { capture: true })
+    window.addEventListener('scroll', onScroll, { passive: true })
+    return () => {
+      document.removeEventListener('touchstart', onOutside, true)
+      document.removeEventListener('pointerdown', onOutside, true)
+      window.removeEventListener('scroll', onScroll)
+    }
+  }, [activeSwipeOwner])
+
+  const handleSwipeDrag = useCallback((id: string | null) => {
+    setDraggingSwipeId(id)
+    if (id !== null) {
+      setOpenSwipeId((cur) => (cur && cur !== id ? null : cur))
+    }
+  }, [])
+
+  const handleSwipeOpen = useCallback((id: string | null) => {
+    setDraggingSwipeId(null)
+    setOpenSwipeId(id)
+  }, [])
+
   const { connect, busyHost, dialogs } = useConnect((s) => navigate('/t/' + s.id))
   const { boot } = useSession()
   const code = useCode()
@@ -138,7 +216,21 @@ export function HostsPage() {
   useEffect(() => {
     if (boot.code && hosts) refreshCode(hosts.filter((h) => h.auth !== 'ask').map((h) => h.id))
   }, [boot.code, hosts, refreshCode])
-  // (Those with agents waiting for the user first, then as they were opened.)
+
+  const pageEl = useRef<HTMLElement>(null)
+
+  const resolveReturnFocus = useCallback((primary?: () => HTMLElement | null) => {
+    return () => {
+      const target = primary?.() ?? null
+      if (target && target.isConnected) return target
+      return (
+        pageEl.current?.querySelector<HTMLElement>('.hosts-row-hit') ??
+        pageEl.current?.querySelector<HTMLElement>('.hosts-add-btn') ??
+        null
+      )
+    }
+  }, [])
+
   const waitingIn = (s: SessionInfo) => {
     const a = sessionAgents(s)
     return a && !a.lost && !sessFailed ? a.waiting : 0
@@ -146,15 +238,21 @@ export function HostsPage() {
   const running = sessions
     .filter((s) => s.state === 'running')
     .sort((a, b) => Number(waitingIn(b) > 0) - Number(waitingIn(a) > 0) || a.created_at - b.created_at)
-  // The confirmation names exactly what the row showed, plus when it started,
-  // so sessions without a title (or with the same one) can be told apart.
-  const closeSession = (s: SessionInfo, label: string) =>
+
+  const closeSession = (s: SessionInfo, label: string, returnFocus?: () => HTMLElement | null) =>
     setConfirm(
       <Confirm
-        title={t('hosts.closeSessionOf', { name: `${s.host_name}：${label}（${t('hosts.startedAgo', { when: relTime(s.created_at) })} · #${s.id.slice(0, 6)}）` })}
+        title={buildCloseSessionConfirmTitle({
+          hostName: s.host_name,
+          label,
+          startedWhen: relTime(s.created_at),
+          sessionId: s.id,
+          tr: (k, p) => t(k as Parameters<typeof t>[0], p),
+        })}
         body={t('hosts.closeSessionConfirm')}
         confirm={t('hosts.closeSession')}
         danger
+        returnFocus={resolveReturnFocus(returnFocus)}
         onClose={() => setConfirm(null)}
         onConfirm={async () => {
           await api('DELETE', '/api/sessions/' + s.id)
@@ -162,54 +260,61 @@ export function HostsPage() {
         }}
       />,
     )
-  const deleteHost = (h: Host) =>
+  const deleteHost = (h: Host, returnFocus?: () => HTMLElement | null) =>
     setConfirm(
       <DeleteHostAlert
         host={h}
         codeEnabled={boot.code}
+        returnFocus={resolveReturnFocus(returnFocus)}
         onDeleted={load}
         onClose={() => setConfirm(null)}
       />,
     )
 
   const empty = hosts !== null && hosts.length === 0
-  const hues = hostHues(hosts)
-  // Each host's sessions, as its row says them (11-05): agents waiting, in
-  // their colour and weight, else that it runs — words, no badge.
-  const hostState = (id: number): { text: string; wait: boolean } | null => {
-    const mine = running.filter((x) => x.host_id === id)
-    if (!mine.length) return null
-    // (Each agent once, however many of its sessions show it — as the navigation counts: review.)
-    const w = sessFailed ? 0 : waitingAgents(mine)
-    if (w) return { text: t('hosts.herdrWaiting', { n: w }), wait: true }
-    return { text: mine.length > 1 ? t('hosts.sessionsRunning', { n: mine.length }) : t('hosts.runningOne'), wait: false }
-  }
-  // Finding a host among many (pages-1105 1.5): a search once there are more
-  // than a few (by all there are, not by what it shows), and the order — by
-  // when last connected, or by name — kept on this device.
   const [q, setQ] = useState('')
   const [order, setOrder] = useState<'recent' | 'name'>(() => (local.get(HOST_ORDER) === 'recent' ? 'recent' : 'name'))
-  const findable = (hosts?.length ?? 0) > HOST_SEARCH_FROM || q !== ''
-  const needle = q.trim().toLowerCase()
-  const shownHosts = (hosts ?? [])
-    .filter((h) => !needle || [h.name, h.address, h.username].some((x) => x.toLowerCase().includes(needle)))
-    .sort((a, b) => (order === 'recent' ? b.last_connected_at - a.last_connected_at : 0) || a.name.localeCompare(b.name) || a.id - b.id)
-  // A session opened or closed elsewhere, come in by the poll: what is under
-  // it slides to its place, the new row fading in (motion-1105). Not for a
-  // search or a sort, the person's own.
-  const pageEl = useRef<HTMLElement>(null)
-  useFlip(pageEl, needle + '|' + order)
-  const desk = useDeskPages()
+  const findable = shouldShowHostsSearch(hosts?.length ?? 0, running.length, q, shared.length)
+  const shownRunning = filterRunningSessions(running, (s) => sessionWhich(s, running), q)
+  const shownShared = filterSharedSessions(shared, q)
+  const shownHosts = filterHostsList(hosts ?? [], q, order)
+  const hasSearch = q.trim() !== ''
+  const noSearchMatch =
+    hasSearch && shownRunning.length === 0 && shownShared.length === 0 && shownHosts.length === 0
+
+  useFlip(pageEl, q.trim().toLowerCase() + '|' + order)
+
   const coarse = useCoarse()
-  const rowPointerType = useRef<string | null>(null)
-  const [sel, setSel] = useState<number | null>(null)
-  const hostMenu = (h: Host) => [
-    { label: t('common.edit'), icon: <Pencil size={16} />, href: `/hosts/${h.id}/edit`, onSelect: () => navigate(`/hosts/${h.id}/edit`) },
-    boot.code && h.auth !== 'ask' ? { label: t('code.open'), icon: <Code2 size={16} />, onSelect: () => code.open(h.id, h.name) } : null,
-    boot.code && code.running[h.id] ? { label: t('code.stop'), icon: <CircleStop size={16} />, onSelect: () => code.stop(h.id) } : null,
-    { label: t('host.delete'), icon: <Trash2 size={16} />, danger: true, separator: true, onSelect: () => deleteHost(h) },
-  ]
-  const hostAddr = (h: Host) => `${h.username}@${h.address}${h.port !== 22 ? ':' + h.port : ''}${h.jump_host_id ? ' · ' + t('host.via', { name: hosts?.find((x) => x.id === h.jump_host_id)?.name ?? '?' }) : ''}`
+  const showMoreBtn = useMedia(MORE_BTN_QUERY)
+  const showSort = shouldShowHostsSort(hosts?.length ?? 0, !showMoreBtn)
+
+  const hostMenuItems = (h: Host, returnFocus?: () => HTMLElement | null): MenuItem[] => {
+    const items: (MenuItem | null)[] = [
+      { label: t('hosts.connect'), icon: <SquareTerminal size={16} />, onSelect: () => connect(h) },
+      { label: t('hosts.newSession'), icon: <Plus size={16} />, onSelect: () => connect(h, newSessionChoiceForHost(h)) },
+      {
+        label: t('common.edit'),
+        icon: <Pencil size={16} />,
+        href: `/hosts/${h.id}/edit`,
+        onSelect: () => navigate(`/hosts/${h.id}/edit`),
+      },
+      boot.code && h.auth !== 'ask'
+        ? { label: t('code.open'), icon: <Code2 size={16} />, onSelect: () => code.open(h.id, h.name) }
+        : null,
+      boot.code && code.running[h.id]
+        ? { label: t('code.stop'), icon: <CircleStop size={16} />, onSelect: () => code.stop(h.id) }
+        : null,
+      {
+        label: t('host.delete'),
+        icon: <Trash2 size={16} />,
+        danger: true,
+        separator: true,
+        onSelect: () => deleteHost(h, returnFocus),
+      },
+    ]
+    return items.filter(Boolean) as MenuItem[]
+  }
+
   const hostTierCtx = (h: Host): AccessTierContext => ({
     hostId: h.id,
     hostName: h.name,
@@ -231,468 +336,816 @@ export function HostsPage() {
       void load()
     }
   }
-  // Others' sessions this user may watch: under the running ones, not past
-  // all the hosts (pages-1105 2.6) — and shown with no host of one's own too.
+
+  const showSharedSection = shownShared.length > 0 || sharedFailed
   const sharedSection = (
-        <section className="section section-group shared-sessions" data-flip="shared">
-          <h2>{t('watch.sharedTitle')}</h2>
-          {sharedFailed && <LoadError text={t('watch.sharedFailed')} onRetry={() => void refreshSessions()} />}
-          <ul className="rows">
-            {shared.map((s) => (
-              <li className="row row-session" key={s.id}>
-                <AppLink className="row-main" href={'/w/' + s.id}>
-                  <Eye className="row-icon" size={18} strokeWidth={1.75} />
-                  <span className="row-title">{s.host_name}{s.title ? ' · ' + s.title : ''}</span>
-                  <span className="row-meta" title={new Date(s.created_at * 1000).toLocaleString()}>{t('hosts.startedAgo', { when: relTime(s.created_at) })}</span>
-                  <span className="row-sub">{t('watch.sharedBy', { owner: s.owner_name })}</span>
-                </AppLink>
-              </li>
-            ))}
-          </ul>
-        </section>
+    <section className="hosts-section" aria-labelledby="hosts-shared-title" data-flip="shared">
+      <div className="hosts-sec-head">
+        <h2 id="hosts-shared-title">
+          {t('watch.sharedTitle')}
+          {shownShared.length > 0 && <span className="hosts-sec-count">{shownShared.length}</span>}
+        </h2>
+      </div>
+      {sharedFailed && <LoadError text={t('watch.sharedFailed')} onRetry={() => void refreshSessions()} />}
+      {shownShared.length > 0 && (
+        <ul className="hosts-group">
+          {shownShared.map((s) => (
+            <li className="hosts-item" key={s.id}>
+              <div className="hosts-row-shell">
+                <AppLink
+                  className="hosts-row-hit"
+                  href={'/w/' + s.id}
+                  aria-label={`${s.host_name}${s.title ? ' · ' + s.title : ''}，${t('watch.sharedBy', { owner: s.owner_name })}`}
+                  aria-describedby={'sh-' + s.id}
+                />
+                <span className="hosts-row-icon" aria-hidden="true">
+                  <Eye size={19} strokeWidth={1.75} />
+                </span>
+                <span className="hosts-row-body">
+                  <span className="hosts-row-title">
+                    {s.host_name}
+                    {s.title ? ' · ' + s.title : ''}
+                  </span>
+                  <span className="hosts-row-sub" id={'sh-' + s.id}>
+                    {t('watch.sharedBy', { owner: s.owner_name })} · {relTime(s.created_at)}
+                  </span>
+                </span>
+                <span className="hosts-row-trail" aria-hidden="true">
+                  <ChevronRight className="hosts-row-chev" size={16} strokeWidth={1.75} />
+                </span>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
   )
-  // A desktop's (UI 12): a toolbar — the page's name and count, the search, adding one; the running sessions a strip
-  // under it; the hosts a table, a row chosen by a click or ↑↓, opened by a double click or Return, its menu at its
-  // ⋯ or by a right click.
-  if (desk) {
-    const at = shownHosts.findIndex((h) => h.id === sel)
-    const rowEl = (id: number) => pageEl.current?.querySelector<HTMLElement>(`tr[data-host="${id}"]`)
-    const go = (i: number) => {
-      const h = shownHosts[Math.max(0, Math.min(shownHosts.length - 1, i))]
-      if (!h) return
-      setSel(h.id)
-      rowEl(h.id)?.focus()
-    }
-    return (
-      <>
-      <main className="page page-desk" ref={pageEl}>
-        <div className="desk-bar">
-          <h1>{t('hosts.title')}</h1>
-          {hosts && hosts.length > 0 && <span className="desk-n">{hosts.length}</span>}
-          <div className="spacer" />
-          {sessFailed && (
-            <button className="link-btn quiet-note" onClick={refreshSessions}>{t('hosts.sessionsStale')}</button>
-          )}
-          {hosts && hosts.length > 0 && (
-            <label className="page-search desk-search">
-              <Search size={15} aria-hidden="true" />
-              <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder={t('hosts.search')} aria-label={t('hosts.searchLong')} />
-            </label>
-          )}
-          {!empty && (
-            <AppLink className="btn desk-btn" href="/hosts/new">
-              <Plus size={15} />
-              {t('hosts.add')}
+
+  return (
+    <>
+      <main className="hosts-page" ref={pageEl}>
+        <header className="hosts-head">
+          <div className="page-head hosts-head-inner">
+            <h1>{t('hosts.title')}</h1>
+            <div className="spacer" />
+            <AppLink className="hosts-add-btn" href="/hosts/new" aria-label={t('hosts.add')} title={t('hosts.add')}>
+              <Plus size={22} strokeWidth={1.75} aria-hidden="true" />
             </AppLink>
+          </div>
+        </header>
+
+        <div className="hosts-wrap">
+          {sessFailed && (
+            <div className="hosts-stale-bar">
+              <button type="button" className="link-btn quiet-note" onClick={refreshSessions}>
+                {t('hosts.sessionsStale')}
+              </button>
+            </div>
           )}
-        </div>
-        {running.length > 0 && (
-          <section className="desk-strip" aria-labelledby="live-title">
-            <h2 id="live-title" className="desk-strip-label">{t('hosts.running')}</h2>
-            <ul className="desk-strip-list">
-              {running.map((s) => (
-                <LiveCard key={s.id} s={s} all={running} stale={sessFailed} hue={hues.get(s.host_id)} onClose={(label) => closeSession(s, label)} pill />
-              ))}
-            </ul>
-          </section>
-        )}
-        <div className="desk-body">
+
+          {findable && (
+            <div className="hosts-search-wrap">
+              <label className="hosts-search">
+                <Search size={16} aria-hidden="true" />
+                <input
+                  type="search"
+                  value={q}
+                  onChange={(e) => setQ(e.target.value)}
+                  placeholder={t('hosts.searchAll')}
+                  aria-label={t('hosts.searchAll')}
+                />
+                {q !== '' && (
+                  <button
+                    type="button"
+                    className="hosts-search-clear"
+                    aria-label={t('common.clearSearch')}
+                    onClick={() => setQ('')}
+                  >
+                    <X size={15} aria-hidden="true" />
+                  </button>
+                )}
+              </label>
+            </div>
+          )}
+
           {failed && <LoadError onRetry={load} text={t('hosts.loadFailed')} />}
           {hosts === null && !failed && <p className="loading">{t('common.loading')}</p>}
-          {(shared.length > 0 || sharedFailed) && sharedSection}
-          {empty && (
-            <EmptyState
-              icon={<Server size={20} strokeWidth={1.75} />}
-              title={t('hosts.empty.title')}
-              body={t('hosts.empty.body')}
-              action={
-                <AppLink className="btn btn-primary" href="/hosts/new">
-                  <Plus size={16} />
-                  {t('hosts.add')}
-                </AppLink>
-              }
-            />
-          )}
-          {hosts && hosts.length > 0 && shownHosts.length === 0 && (
-            <p className="page-none">
-              {t('hosts.noMatch')}{' '}
-              <button type="button" className="link-btn" onClick={() => setQ('')}>{t('common.clearSearch')}</button>
+
+          {noSearchMatch && (
+            <p className="hosts-no-match">
+              {t('hosts.noMatchAll')}{' '}
+              <button type="button" className="link-btn" onClick={() => setQ('')}>
+                {t('common.clearSearch')}
+              </button>
             </p>
           )}
-        </div>
-        {shownHosts.length > 0 && (
-          <table className="desk-table" aria-label={t('hosts.all')}>
-            <thead>
-              <tr>
-                {(['name', 'addr', 'state', 'recent'] as const).map((c) => {
-                  const sortable = c === 'name' || c === 'recent'
-                  const label = t(c === 'name' ? 'hosts.col.name' : c === 'addr' ? 'hosts.col.addr' : c === 'state' ? 'hosts.col.state' : 'hosts.col.recent')
+
+          {shownRunning.length > 0 && (
+            <section className="hosts-section" aria-labelledby="hosts-live-title">
+              <div className="hosts-sec-head" data-flip="live" data-flip-in="">
+                <h2 id="hosts-live-title">
+                  {t('hosts.sessions')}
+                  <span className="hosts-sec-count">{shownRunning.length}</span>
+                </h2>
+              </div>
+              <ul className="hosts-group">
+                {shownRunning.map((s) => (
+                  <SessionRow
+                    key={s.id}
+                    s={s}
+                    all={running}
+                    stale={sessFailed}
+                    coarse={coarse}
+                    showMoreBtn={showMoreBtn}
+                    swipeOpen={openSwipeId === s.id}
+                    swipeDragging={draggingSwipeId === s.id}
+                    onSwipeDrag={handleSwipeDrag}
+                    onSwipeOpen={handleSwipeOpen}
+                    onClose={(label, returnFocus) => closeSession(s, label, returnFocus)}
+                  />
+                ))}
+              </ul>
+            </section>
+          )}
+
+          {empty && showSharedSection && sharedSection}
+
+          {empty && (
+            <section className="hosts-empty" aria-labelledby="hosts-empty-title">
+              <div className="hosts-empty-card">
+                <Server className="hosts-empty-icon" size={22} strokeWidth={1.75} aria-hidden="true" />
+                <h2 id="hosts-empty-title">{t('hosts.empty.title')}</h2>
+                <p>{t('hosts.empty.short')}</p>
+                <AppLink className="btn btn-primary" href="/hosts/new">
+                  <Plus size={16} aria-hidden="true" />
+                  {t('hosts.add')}
+                </AppLink>
+              </div>
+            </section>
+          )}
+
+          {!empty && showSharedSection && sharedSection}
+
+          {hosts && hosts.length > 0 && shownHosts.length > 0 && (
+            <section className="hosts-section" aria-labelledby="hosts-list-title" data-flip="hosts">
+              <div className="hosts-sec-head">
+                <h2 id="hosts-list-title">
+                  {t('hosts.title')}
+                  <span className="hosts-sec-count">{shownHosts.length}</span>
+                </h2>
+                {showSort && (
+                  <Menu
+                    label={t('hosts.order')}
+                    items={() =>
+                      (['name', 'recent'] as const).map((o) => ({
+                        label: t(o === 'name' ? 'hosts.orderName' : 'hosts.orderRecent'),
+                        checked: order === o,
+                        icon: order === o ? <Check size={16} /> : <span className="menu-icon-space" />,
+                        onSelect: () => {
+                          setOrder(o)
+                          local.set(HOST_ORDER, o)
+                        },
+                      }))
+                    }
+                    button={(open, toggle) => (
+                      <button
+                        type="button"
+                        className="hosts-sort-btn"
+                        aria-expanded={open}
+                        aria-haspopup="menu"
+                        onClick={toggle}
+                      >
+                        {t(order === 'name' ? 'hosts.orderName' : 'hosts.orderRecent')}
+                        <ChevronDown size={14} aria-hidden="true" />
+                      </button>
+                    )}
+                  />
+                )}
+              </div>
+              <ul className="hosts-group">
+                {shownHosts.map((h) => {
+                  const mine = running.filter((x) => x.host_id === h.id)
+                  const waitingCount = sessFailed ? 0 : waitingAgents(mine)
+                  const meta = buildHostRowMeta({
+                    host: h,
+                    runningCount: mine.length,
+                    waitingCount,
+                    busy: busyHost === h.id,
+                    relLastConnected: h.last_connected_at ? relTime(h.last_connected_at) : '',
+                    tr: (k, p) => t(k as Parameters<typeof t>[0], p),
+                  })
+                  const subtitle = formatHostSubtitle(h, hosts, (name) => t('host.via', { name }))
                   return (
-                    <th key={c} className={'desk-col-' + c} aria-sort={sortable && order === c ? (c === 'recent' ? 'descending' : 'ascending') : undefined}>
-                      {sortable ? (
-                        <button type="button" className="desk-sort" aria-pressed={order === c} title={t(c === 'name' ? 'hosts.orderName' : 'hosts.orderRecent')} onClick={() => (setOrder(c), local.set(HOST_ORDER, c))}>
-                          {label}
-                          {order === c && <ChevronDown size={13} aria-hidden="true" />}
-                        </button>
-                      ) : (
-                        label
-                      )}
-                    </th>
+                    <HostRow
+                      key={h.id}
+                      host={h}
+                      subtitle={subtitle}
+                      meta={meta}
+                      busy={busyHost === h.id}
+                      coarse={coarse}
+                      showMoreBtn={showMoreBtn}
+                      tierCtx={hostTierCtx(h)}
+                      menuItems={(returnFocus) => hostMenuItems(h, returnFocus)}
+                      onConnect={() => connect(h)}
+                      onHerdrInstalled={(st) => applyHostUpdate(h.id, st.host)}
+                      onReopen={(kind) => connect(h, kind === 'herdr' ? { kind: 'herdr_new' } : undefined)}
+                      onMuted={() => markHostMuted(h.id)}
+                    />
                   )
                 })}
-                <th className="desk-col-menu"><span className="sr-only">{t('common.more')}</span></th>
-              </tr>
-            </thead>
-            <tbody
-              onKeyDown={(e) => {
-                const on = deskRowKey(e)
-                if (!on) return
-                if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-                  e.preventDefault()
-                  go(at < 0 ? 0 : at + (e.key === 'ArrowDown' ? 1 : -1))
-                } else if (e.key === 'Home' || e.key === 'End') {
-                  e.preventDefault()
-                  go(e.key === 'Home' ? 0 : shownHosts.length - 1)
-                } else if (e.key === 'Enter' && on === 'row' && at >= 0) {
-                  e.preventDefault()
-                  void connect(shownHosts[at])
-                }
-              }}
-            >
-              {shownHosts.map((h, i) => {
-                const st = hostState(h.id)
-                const on = h.id === sel
-                return (
-                  <tr
-                    key={h.id}
-                    data-host={h.id}
-                    className={on ? 'is-sel' : undefined}
-                    aria-selected={on}
-                    tabIndex={on || (at < 0 && i === 0) ? 0 : -1}
-                    title={t(coarse ? 'hosts.rowHintTouch' : 'hosts.rowHint')}
-                    onPointerDown={(e) => {
-                      rowPointerType.current = e.pointerType || null
-                    }}
-                    onClick={(e) => {
-                      setSel(h.id)
-                      const pt = (e.nativeEvent as PointerEvent).pointerType || rowPointerType.current
-                      if (shouldActivateDeskRowOnClick(e.target, coarse, pt) && busyHost !== h.id) void connect(h)
-                    }}
-                    onFocus={() => setSel(h.id)}
-                    onDoubleClick={(e) => {
-                      const pt = (e.nativeEvent as PointerEvent).pointerType || rowPointerType.current
-                      if (shouldActivateDeskRowOnDoubleClick(coarse, pt) && busyHost !== h.id) void connect(h)
-                    }}
-                    onContextMenu={(e) => {
-                      e.preventDefault()
-                      setSel(h.id)
-                      e.currentTarget.querySelector<HTMLElement>('.desk-col-menu .icon-btn')?.click()
-                    }}
-                  >
-                    <td className="desk-col-name">
-                      <span className="desk-name">
-                        <HostMark name={h.name} hue={hues.get(h.id)} />
-                        <span className="desk-name-wrap">
-                          <span className="desk-ellipsis">{h.name}</span>
-                          <AccessTierBadge
-                            ctx={hostTierCtx(h)}
-                            onHerdrInstalled={(st) => applyHostUpdate(h.id, st.host)}
-                            onReopen={(kind) => connect(h, kind === 'herdr' ? { kind: 'herdr_new' } : undefined)}
-                            onMuted={() => markHostMuted(h.id)}
-                          />
-                        </span>
-                      </span>
-                    </td>
-                    <td className="desk-col-addr desk-mono"><span className="desk-ellipsis">{hostAddr(h)}</span></td>
-                    <td className="desk-col-state">
-                      {h.credential_unreadable ? (
-                        <AppLink className="host-cred-warn" href={`/hosts/${h.id}/edit`} onClick={(e) => e.stopPropagation()}>
-                          <TriangleAlert size={14} aria-hidden="true" />
-                          <span>{t('host.credentialUnreadable')}</span>
-                        </AppLink>
-                      ) : st ? (
-                        <span className={'host-card-state ' + (st.wait ? 'is-wait' : 'is-run')}>
-                          <span className={'dot ' + (st.wait ? 'warn' : 'ok')} aria-hidden="true" />
-                          {st.text}
-                        </span>
-                      ) : null}
-                    </td>
-                    <td className="desk-col-recent desk-dim">{busyHost === h.id ? t('hosts.connecting') : h.last_connected_at ? relTime(h.last_connected_at) : ''}</td>
-                    <td className="desk-col-menu" onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
-                      <Menu
-                        label={h.name}
-                        button={(open, toggle) => (
-                          <button className="icon-btn" tabIndex={-1} aria-label={`${t('common.more')}：${h.name}`} aria-expanded={open} onClick={toggle}>
-                            <MoreHorizontal size={16} />
-                          </button>
-                        )}
-                        items={() => hostMenu(h)}
-                      />
-                    </td>
-                  </tr>
-                )
-              })}
-            </tbody>
-          </table>
-        )}
+              </ul>
+            </section>
+          )}
+        </div>
       </main>
       {confirm}
       {dialogs}
       {code.dialog}
-      </>
-    )
-  }
-  return (
-    <>
-    <main className="page" ref={pageEl}>
-      <div className="page-head">
-        <h1>{t('hosts.title')}</h1>
-        <div className="spacer" />
-        {sessFailed && (
-          <button className="link-btn quiet-note" onClick={refreshSessions}>{t('hosts.sessionsStale')}</button>
-        )}
-        {!empty && (
-          // (Outlined: what is going on, below, is what is to be seen first — 11-05.)
-          <AppLink className="btn" href="/hosts/new">
-            <Plus size={16} />
-            {t('hosts.add')}
-          </AppLink>
-        )}
-      </div>
-
-      {running.length > 0 && (
-        <section className="section section-group live" aria-labelledby="live-title">
-          <h2 id="live-title" data-flip="live" data-flip-in="">{t('hosts.running')}<span className="section-n">{running.length}</span></h2>
-          <ul className="live-rows">
-            {running.map((s) => (
-              <LiveCard key={s.id} s={s} all={running} stale={sessFailed} hue={hues.get(s.host_id)} onClose={(label) => closeSession(s, label)} />
-            ))}
-          </ul>
-        </section>
-      )}
-      {failed && <LoadError onRetry={load} text={t('hosts.loadFailed')} />}
-      {hosts === null && !failed && <p className="loading">{t('common.loading')}</p>}
-      {empty && (shared.length > 0 || sharedFailed) && sharedSection}
-      {empty && (
-        <EmptyState
-          icon={<Server size={20} strokeWidth={1.75} />}
-          title={t('hosts.empty.title')}
-          body={t('hosts.empty.body')}
-          action={
-            <AppLink className="btn btn-primary" href="/hosts/new">
-              <Plus size={16} />
-              {t('hosts.add')}
-            </AppLink>
-          }
-        />
-      )}
-      {!empty && (shared.length > 0 || sharedFailed) && sharedSection}
-      {hosts && hosts.length > 0 && (
-        <section className="section section-group" data-flip="hosts">
-          {(running.length > 0 || shared.length > 0) && <h2>{t('hosts.all')}<span className="section-n">{hosts.length}</span></h2>}
-          {findable && (
-            <div className="page-tools">
-              <label className="page-search">
-                <Search size={16} aria-hidden="true" />
-                <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder={t('hosts.search')} aria-label={t('hosts.searchLong')} />
-              </label>
-              <div className="seg page-order" role="group" aria-label={t('hosts.order')}>
-                {(['name', 'recent'] as const).map((o) => (
-                  <button
-                    key={o}
-                    type="button"
-                    aria-pressed={order === o}
-                    onClick={() => {
-                      setOrder(o)
-                      local.set(HOST_ORDER, o)
-                    }}
-                  >
-                    {t(o === 'name' ? 'hosts.orderName' : 'hosts.orderRecent')}
-                  </button>
-                ))}
-              </div>
-              {/* (A phone's: one button beside the search, the choice in its menu — 11-05.) */}
-              <Menu
-                label={t('hosts.order')}
-                items={() =>
-                  (['name', 'recent'] as const).map((o) => ({
-                    label: t(o === 'name' ? 'hosts.orderName' : 'hosts.orderRecent'),
-                    checked: order === o,
-                    icon: order === o ? <Check size={16} /> : <span className="menu-icon-space" />,
-                    onSelect: () => {
-                      setOrder(o)
-                      local.set(HOST_ORDER, o)
-                    },
-                  }))
-                }
-                button={(open, toggle) => (
-                  <button type="button" className="btn page-order-menu" aria-expanded={open} aria-haspopup="menu" onClick={toggle}>
-                    {t('hosts.order')}
-                    <ChevronDown size={15} />
-                  </button>
-                )}
-              />
-            </div>
-          )}
-          {shownHosts.length === 0 && (
-            <p className="page-none">
-              {t('hosts.noMatch')}{' '}
-              <button type="button" className="link-btn" onClick={() => setQ('')}>{t('common.clearSearch')}</button>
-            </p>
-          )}
-          <ul className="host-grid">
-            {shownHosts.map((h) => {
-              const st = hostState(h.id)
-              return (
-                <li key={h.id} className="host-card">
-                  <div className="host-card-surface">
-                    <div className="host-card-top">
-                      <button
-                        type="button"
-                        className="host-card-title-btn"
-                        onClick={() => connect(h)}
-                        disabled={busyHost === h.id}
-                        aria-label={`${t('hosts.connect')} ${h.name}`}
-                        aria-describedby={'hs-' + h.id}
-                      >
-                        <HostMark name={h.name} hue={hues.get(h.id)} />
-                        <span className="host-card-name">{h.name}</span>
-                      </button>
-                      <AccessTierBadge
-                        ctx={hostTierCtx(h)}
-                        onHerdrInstalled={(st) => applyHostUpdate(h.id, st.host)}
-                        onReopen={(kind) => connect(h, kind === 'herdr' ? { kind: 'herdr_new' } : undefined)}
-                        onMuted={() => markHostMuted(h.id)}
-                      />
-                    </div>
-                    <button
-                      type="button"
-                      className="host-card-body-btn"
-                      onClick={() => connect(h)}
-                      disabled={busyHost === h.id}
-                      tabIndex={-1}
-                    >
-                      <span className="host-card-addr" id={'hs-' + h.id}>
-                        {h.username}@{h.address}
-                        {h.port !== 22 ? ':' + h.port : ''}
-                        {h.jump_host_id ? ' · ' + t('host.via', { name: hosts?.find((x) => x.id === h.jump_host_id)?.name ?? '?' }) : ''}
-                      </span>
-                      <span className="host-card-foot">
-                        {st && (
-                          <span className={'host-card-state ' + (st.wait ? 'is-wait' : 'is-run')}>
-                            <span className={'dot ' + (st.wait ? 'warn' : 'ok')} aria-hidden="true" />
-                            {st.text}
-                          </span>
-                        )}
-                        {/* ("8 天前连接": which time it is — ux1101 PG-11.) */}
-                        <span className="host-card-when">{busyHost === h.id ? t('hosts.connecting') : h.last_connected_at ? t('hosts.lastConnected', { when: relTime(h.last_connected_at) }) : ''}</span>
-                      </span>
-                    </button>
-                    {h.credential_unreadable && (
-                      <AppLink className="host-card-cred-err" href={`/hosts/${h.id}/edit`}>
-                        <TriangleAlert size={14} aria-hidden="true" />
-                        <span>{t('host.credentialUnreadable')}</span>
-                      </AppLink>
-                    )}
-                  </div>
-                  <div className="host-card-menu">
-                    <Menu
-                      label={h.name}
-                      button={(open, toggle) => (
-                        <button className="icon-btn" aria-label={`${t('common.more')}：${h.name}`} aria-expanded={open} onClick={toggle}>
-                          <MoreHorizontal size={18} />
-                        </button>
-                      )}
-                      items={() => hostMenu(h)}
-                    />
-                  </div>
-                </li>
-              )
-            })}
-          </ul>
-        </section>
-      )}
-    </main>
-    {confirm}
-    {dialogs}
-    {code.dialog}
     </>
   )
 }
 
-// A host's mark (11-15): its initials on a tint of its own, the same hue
-// wherever the host shows (its card, the dot of its running sessions), so a
-// host is found by colour as well as by its name — "Home Services" HS,
-// "dev-230" D2, "101" 10.
-// The hue is given by the host's place among the user's hosts (oldest first),
-// not by its name (11-16): from a name, three hosts came out two greens and a
-// purple, and two alike read as two of a kind. No green, amber or red here:
-// those are what the page says states in (running, waiting, failed).
-const HOST_HUES = [214, 278, 188, 338, 26]
-export function hostHues(hosts: Host[] | null): Map<number, number> {
-  const ids = (hosts ?? []).map((h) => h.id).sort((a, b) => a - b)
-  return new Map(ids.map((id, i) => [id, HOST_HUES[i % HOST_HUES.length]]))
-}
-export function hostInitials(name: string): string {
-  const w = name.trim().split(/[\s._-]+/).filter(Boolean)
-  const two = w.length > 1 ? [...w[0]][0] + [...w[1]][0] : [...name.trim()].slice(0, 2).join('')
-  return two.toUpperCase() || '?'
-}
-function HostMark({ name, hue }: { name: string; hue: number | undefined }) {
+function SessionRow(props: {
+  s: SessionInfo
+  all: SessionInfo[]
+  stale: boolean
+  coarse: boolean
+  showMoreBtn: boolean
+  swipeOpen: boolean
+  swipeDragging: boolean
+  onSwipeDrag: (id: string | null) => void
+  onSwipeOpen: (id: string | null) => void
+  onClose: (label: string, returnFocus?: () => HTMLElement | null) => void
+}) {
+  const { s, all, stale, coarse, showMoreBtn, swipeOpen, swipeDragging, onSwipeDrag, onSwipeOpen, onClose } = props
+  const which = sessionWhich(s, all)
+  const ag = sessionAgents(s)
+  const model = buildSessionRowModel({
+    session: s,
+    which,
+    agents: ag,
+    stale,
+    relCreated: relTime(s.created_at),
+    tr: (k, p) => t(k as Parameters<typeof t>[0], p),
+  })
+
+  const frontRef = useRef<HTMLDivElement>(null)
+  const moreBtnRef = useRef<HTMLButtonElement>(null)
+  const lastTriggerRef = useRef<HTMLElement | null>(null)
+  const getHit = useCallback(() => frontRef.current?.querySelector<HTMLElement>('.hosts-row-hit') ?? null, [])
+  const suppressClickUntil = useRef(0)
+  const swipeOpenRef = useRef(swipeOpen)
+  swipeOpenRef.current = swipeOpen
+  const onSwipeDragRef = useRef(onSwipeDrag)
+  onSwipeDragRef.current = onSwipeDrag
+  const onSwipeOpenRef = useRef(onSwipeOpen)
+  onSwipeOpenRef.current = onSwipeOpen
+  const touchModeRef = useRef<'idle' | 'pending' | 'swipe' | 'scroll'>('idle')
+
+  const [dragOffset, setDragOffset] = useState<number | null>(null)
+  const [dragging, setDragging] = useState(false)
+  const [menuState, setMenuState] = useState<RowMenuState | null>(null)
+
+  const getTrigger = useCallback(() => {
+    const prev = lastTriggerRef.current
+    if (prev && prev.isConnected) return prev
+    return moreBtnRef.current ?? getHit() ?? frontRef.current
+  }, [getHit])
+  const closeMenu = useCallback(() => setMenuState(null), [])
+
+  const openSheetMenu = useCallback(() => {
+    lastTriggerRef.current = moreBtnRef.current ?? getHit()
+    const rect = frontRef.current?.getBoundingClientRect() ?? new DOMRect(0, 0, 0, 0)
+    setMenuState({ anchor: rect, at: 'below', sheet: true })
+  }, [getHit])
+
+  const openKeyboardMenu = useCallback(() => {
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    lastTriggerRef.current =
+      active && frontRef.current?.contains(active) ? active : moreBtnRef.current ?? getHit()
+    const anchorEl = moreBtnRef.current ?? frontRef.current
+    const rect = anchorEl?.getBoundingClientRect() ?? new DOMRect(0, 0, 0, 0)
+    setMenuState((cur) => cur ?? { anchor: rect, at: 'below', sheet: coarse })
+  }, [coarse, getHit])
+
+  // If external click/scroll or another row's swipe revoked drag ownership, clear local drag state.
+  useEffect(() => {
+    if (!swipeDragging && (dragging || dragOffset !== null)) {
+      touchModeRef.current = 'idle'
+      setDragging(false)
+      setDragOffset(null)
+    }
+  }, [swipeDragging, dragging, dragOffset])
+
+  useEffect(() => {
+    const el = frontRef.current
+    if (!el) return
+    let x0 = 0
+    let y0 = 0
+    let lastDx = 0
+    let lastOffset = 0
+    let wasOpen = false
+    let longPressed = false
+    let longTimer: number | undefined
+
+    const clearLong = () => {
+      if (longTimer !== undefined) {
+        window.clearTimeout(longTimer)
+        longTimer = undefined
+      }
+    }
+
+    const abortSwipe = (closeOpen: boolean) => {
+      clearLong()
+      const wasSwiping = touchModeRef.current === 'swipe'
+      touchModeRef.current = 'idle'
+      setDragging(false)
+      setDragOffset(null)
+      onSwipeDragRef.current(null)
+      if (wasSwiping) {
+        suppressClickUntil.current = Date.now() + 400
+      }
+      if (closeOpen) {
+        onSwipeOpenRef.current(null)
+      }
+    }
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1) {
+        if (longPressed) {
+          longPressed = false
+          suppressClickUntil.current = Date.now() + LONG_PRESS_CLICK_SUPPRESS_MS
+        }
+        abortSwipe(touchModeRef.current === 'swipe')
+        return
+      }
+      const target = e.target as Element | null
+      if (target?.closest('.hosts-row-more')) return
+      x0 = e.touches[0].clientX
+      y0 = e.touches[0].clientY
+      lastDx = 0
+      longPressed = false
+      wasOpen = swipeOpenRef.current
+      lastOffset = wasOpen ? -SWIPE_ACTION_W : 0
+      touchModeRef.current = 'pending'
+      clearLong()
+      longTimer = window.setTimeout(() => {
+        longTimer = undefined
+        if (touchModeRef.current !== 'pending') return
+        touchModeRef.current = 'idle'
+        longPressed = true
+        suppressClickUntil.current = Infinity
+        onSwipeOpenRef.current(null)
+        openSheetMenu()
+      }, LONG_PRESS_MS)
+    }
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length !== 1) {
+        if (touchModeRef.current === 'swipe' || touchModeRef.current === 'pending') {
+          abortSwipe(touchModeRef.current === 'swipe')
+        }
+        return
+      }
+      const mode = touchModeRef.current
+      if (mode === 'idle' || mode === 'scroll') return
+      const dx = e.touches[0].clientX - x0
+      const dy = e.touches[0].clientY - y0
+      lastDx = dx
+      if (Math.hypot(dx, dy) > MOVE_CANCEL_PX) clearLong()
+      if (mode === 'pending') {
+        if (Math.abs(dx) < MOVE_CANCEL_PX && Math.abs(dy) < MOVE_CANCEL_PX) return
+        if (shouldLockHorizontalSwipe({ dx, dy, startX: x0, wasOpen })) {
+          touchModeRef.current = 'swipe'
+          setDragging(true)
+          onSwipeDragRef.current(s.id)
+        } else {
+          touchModeRef.current = 'scroll'
+          return
+        }
+      }
+      if (touchModeRef.current === 'swipe') {
+        e.preventDefault()
+        const base = wasOpen ? -SWIPE_ACTION_W : 0
+        const raw = base + dx
+        const next = raw > 0 ? 0 : raw < -SWIPE_ACTION_W ? -SWIPE_ACTION_W + (raw + SWIPE_ACTION_W) * 0.25 : raw
+        lastOffset = next
+        setDragOffset(next)
+      }
+    }
+
+    const finishSwipe = (cancelled: boolean) => {
+      clearLong()
+      if (longPressed) {
+        longPressed = false
+        suppressClickUntil.current = Date.now() + LONG_PRESS_CLICK_SUPPRESS_MS
+      }
+      if (touchModeRef.current === 'swipe') {
+        setDragging(false)
+        setDragOffset(null)
+        onSwipeDragRef.current(null)
+        suppressClickUntil.current = Date.now() + 400
+        const shouldOpen = !cancelled && (lastOffset < -SWIPE_ACTION_W * 0.45 || (!wasOpen && lastDx < -32))
+        onSwipeOpenRef.current(shouldOpen ? s.id : null)
+      } else if (cancelled) {
+        setDragging(false)
+        setDragOffset(null)
+        onSwipeDragRef.current(null)
+      }
+      touchModeRef.current = 'idle'
+    }
+
+    const onTouchEnd = () => finishSwipe(false)
+    const onTouchCancel = () => finishSwipe(true)
+
+    el.addEventListener('touchstart', onTouchStart, { passive: true })
+    el.addEventListener('touchmove', onTouchMove, { passive: false })
+    el.addEventListener('touchend', onTouchEnd)
+    el.addEventListener('touchcancel', onTouchCancel)
+    return () => {
+      clearLong()
+      el.removeEventListener('touchstart', onTouchStart)
+      el.removeEventListener('touchmove', onTouchMove)
+      el.removeEventListener('touchend', onTouchEnd)
+      el.removeEventListener('touchcancel', onTouchCancel)
+    }
+  }, [s.id, openSheetMenu])
+
+  const isDraggingActive = dragging && swipeDragging && dragOffset !== null
+  const effectiveOffset = isDraggingActive ? dragOffset : swipeOpen ? -SWIPE_ACTION_W : 0
+
+  const sessionMenuItems: MenuItem[] = [
+    {
+      label: t('hosts.open'),
+      icon: <SquareTerminal size={16} />,
+      href: '/t/' + s.id,
+      onSelect: () => navigate('/t/' + s.id),
+    },
+    {
+      label: t('hosts.closeSession'),
+      icon: <Trash2 size={16} />,
+      danger: true,
+      separator: true,
+      onSelect: () => onClose(model.confirmLabel, getTrigger),
+    },
+  ]
+
   return (
-    <span className="host-mark" style={{ '--h': hue ?? HOST_HUES[0] } as React.CSSProperties} aria-hidden="true">
-      {hostInitials(name)}
-    </span>
+    <li
+      className={
+        'hosts-item hosts-swipe-item' +
+        (swipeOpen ? ' is-swipe-open' : '') +
+        (isDraggingActive ? ' is-swiping' : '')
+      }
+      data-swipe-id={s.id}
+      data-flip={'l:' + s.id}
+      data-flip-in=""
+    >
+      <div className="hosts-swipe-actions" aria-hidden={!swipeOpen || undefined}>
+        <button
+          type="button"
+          className="hosts-swipe-end"
+          tabIndex={swipeOpen ? 0 : -1}
+          aria-label={t('hosts.closeNamed', { name: `${s.host_name}：${model.confirmLabel}` })}
+          onClick={() => {
+            onSwipeOpen(null)
+            onClose(model.confirmLabel, () => getHit() ?? moreBtnRef.current)
+          }}
+        >
+          {t('hosts.closeSession')}
+        </button>
+      </div>
+      <div
+        ref={frontRef}
+        className={'hosts-row-shell hosts-swipe-front' + (isDraggingActive ? ' is-dragging' : '')}
+        style={effectiveOffset ? { transform: `translateX(${effectiveOffset}px)` } : undefined}
+        onKeyDown={(e) => {
+          if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+            e.preventDefault()
+            e.stopPropagation()
+            openKeyboardMenu()
+          }
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault()
+          const pt = (e.nativeEvent as PointerEvent).pointerType
+          const fromKey = e.clientX === 0 && e.clientY === 0 && pt !== 'touch'
+          if (fromKey) {
+            openKeyboardMenu()
+          } else if (!coarse) {
+            lastTriggerRef.current = moreBtnRef.current ?? getHit()
+            setMenuState({ anchor: new DOMRect(e.clientX, e.clientY, 0, 0), at: 'point', sheet: false })
+          }
+        }}
+      >
+        <AppLink
+          className="hosts-row-hit"
+          href={'/t/' + s.id}
+          aria-label={`${s.host_name}：${model.confirmLabel}`}
+          aria-describedby={'sd-' + s.id}
+          title={s.title || undefined}
+          onClick={(e) => {
+            if (Date.now() < suppressClickUntil.current) {
+              e.preventDefault()
+              e.stopPropagation()
+              return
+            }
+            if (swipeOpen) {
+              e.preventDefault()
+              e.stopPropagation()
+              onSwipeOpen(null)
+            }
+          }}
+        />
+        <span className="hosts-row-icon" aria-hidden="true">
+          {model.iconKind === 'agent' ? (
+            <Bot size={19} strokeWidth={1.75} />
+          ) : (
+            <SquareTerminal size={19} strokeWidth={1.75} />
+          )}
+        </span>
+        <span className="hosts-row-body">
+          <span className="hosts-row-title">{model.title}</span>
+          <span className="hosts-row-sub" id={'sd-' + s.id}>
+            {model.subtitle}
+          </span>
+        </span>
+        <span className="hosts-row-trail">
+          <button
+            type="button"
+            ref={moreBtnRef}
+            className={'icon-btn hosts-row-more' + (showMoreBtn ? '' : ' is-sr-focus')}
+            aria-label={`${t('common.more')}：${model.menuLabel}`}
+            aria-haspopup="menu"
+            aria-expanded={!!menuState}
+            onClick={(e) => {
+              e.preventDefault()
+              e.stopPropagation()
+              lastTriggerRef.current = e.currentTarget
+              const rect = e.currentTarget.getBoundingClientRect()
+              setMenuState((cur) => (cur ? null : { anchor: rect, at: 'below', sheet: false }))
+            }}
+          >
+            <MoreHorizontal size={16} />
+          </button>
+          <span className="hosts-row-end-slot">
+            {model.needsAttention ? (
+              <span className="hosts-attn-dot" role="img" aria-label={t('hosts.needsAttention')} />
+            ) : (
+              <ChevronRight className="hosts-row-chev" size={16} strokeWidth={1.75} aria-hidden="true" />
+            )}
+          </span>
+        </span>
+      </div>
+      {menuState && (
+        <MenuLayer
+          label={model.menuLabel}
+          heading={model.menuLabel}
+          anchor={menuState.anchor}
+          at={menuState.at}
+          sheet={menuState.sheet}
+          trigger={getTrigger}
+          items={sessionMenuItems}
+          onClose={closeMenu}
+        />
+      )}
+    </li>
   )
 }
 
-// A running session, a row (11-05: no screen in small — at a card's size it
-// told little, and without one a black block took the page): the host and
-// which session of it this is (two shells of one host told apart, pages-1105
-// 1.4); herdr agents waiting for an answer said first, in their colour. Their
-// state when herdr was lost since, or the list could not be read just now
-// (stale), is not told as now: it is said to be unknown (1.2).
-function LiveCard({ s, all, stale, hue, onClose, pill }: { s: SessionInfo; all: SessionInfo[]; stale: boolean; hue: number | undefined; onClose: (label: string) => void; pill?: boolean }) {
-  const which = sessionWhich(s, all)
-  const ag = sessionAgents(s)
-  const unknown = !!ag && (ag.lost || stale)
-  const waiting = ag && !unknown ? ag.waiting : 0
-  const done = ag && !unknown ? ag.done : 0 // finished, not looked at since
-  const working = ag && !unknown ? ag.working : 0
-  const herdrState = unknown
-    ? t('hosts.agentsUnknown')
-    : waiting > 0 ? t('hosts.herdrWaiting', { n: waiting }) : done > 0 ? t('hosts.herdrDone', { n: done }) : working > 0 ? t('hosts.herdrWorking', { n: working }) : ''
-  const marked = waiting > 0 || done > 0
-  const detail = [marked ? '' : herdrState, s.title, !s.title && !herdrState ? t('hosts.startedAgo', { when: relTime(s.created_at) }) : ''].filter(Boolean).join(' · ')
-  const label = `${which}${s.title ? ' · ' + s.title : ''}`
-  const dot = unknown ? 'unknown' : waiting > 0 ? 'warn' : 'ok'
+function HostRow(props: {
+  host: Host
+  subtitle: string
+  meta: { text: string; needsAttention: boolean; isCount: boolean }
+  busy: boolean
+  coarse: boolean
+  showMoreBtn: boolean
+  tierCtx: AccessTierContext
+  menuItems: (returnFocus?: () => HTMLElement | null) => MenuItem[]
+  onConnect: () => void
+  onHerdrInstalled: (st: { host?: Host }) => void
+  onReopen: (kind: 'herdr' | 'mux') => void
+  onMuted: () => void
+}) {
+  const {
+    host: h,
+    subtitle,
+    meta,
+    busy,
+    coarse,
+    showMoreBtn,
+    tierCtx,
+    menuItems,
+    onConnect,
+    onHerdrInstalled,
+    onReopen,
+    onMuted,
+  } = props
+
+  const rowRef = useRef<HTMLDivElement>(null)
+  const hitRef = useRef<HTMLButtonElement>(null)
+  const moreBtnRef = useRef<HTMLButtonElement>(null)
+  const lastTriggerRef = useRef<HTMLElement | null>(null)
+  const suppressClickUntil = useRef(0)
+  const [menuState, setMenuState] = useState<RowMenuState | null>(null)
+
+  const getTrigger = useCallback(() => {
+    const prev = lastTriggerRef.current
+    if (prev && prev.isConnected) return prev
+    return moreBtnRef.current ?? hitRef.current ?? rowRef.current
+  }, [])
+  const closeMenu = useCallback(() => setMenuState(null), [])
+
+  const openSheetMenu = useCallback(() => {
+    lastTriggerRef.current = moreBtnRef.current ?? hitRef.current
+    const rect = rowRef.current?.getBoundingClientRect() ?? new DOMRect(0, 0, 0, 0)
+    setMenuState({ anchor: rect, at: 'below', sheet: true })
+  }, [])
+
+  const openKeyboardMenu = useCallback(() => {
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    lastTriggerRef.current =
+      active && rowRef.current?.contains(active) ? active : moreBtnRef.current ?? hitRef.current
+    const anchorEl = moreBtnRef.current ?? rowRef.current
+    const rect = anchorEl?.getBoundingClientRect() ?? new DOMRect(0, 0, 0, 0)
+    setMenuState((cur) => cur ?? { anchor: rect, at: 'below', sheet: coarse })
+  }, [coarse])
+
+  useEffect(() => {
+    const el = rowRef.current
+    if (!el) return
+    let active = false
+    let longPressed = false
+    let x0 = 0
+    let y0 = 0
+    let timer: number | undefined
+
+    const cancel = () => {
+      active = false
+      if (timer !== undefined) {
+        window.clearTimeout(timer)
+        timer = undefined
+      }
+    }
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1) {
+        if (longPressed) {
+          longPressed = false
+          suppressClickUntil.current = Date.now() + LONG_PRESS_CLICK_SUPPRESS_MS
+        }
+        return cancel()
+      }
+      const target = e.target as Element | null
+      if (target?.closest('.hosts-row-more, .access-tier-badge, .hosts-row-warn')) return
+      active = true
+      longPressed = false
+      x0 = e.touches[0].clientX
+      y0 = e.touches[0].clientY
+      timer = window.setTimeout(() => {
+        timer = undefined
+        if (!active) return
+        active = false
+        longPressed = true
+        suppressClickUntil.current = Infinity
+        openSheetMenu()
+      }, LONG_PRESS_MS)
+    }
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (!active || e.touches.length !== 1) return
+      const dx = e.touches[0].clientX - x0
+      const dy = e.touches[0].clientY - y0
+      if (Math.hypot(dx, dy) > MOVE_CANCEL_PX) cancel()
+    }
+
+    const onTouchFinish = () => {
+      cancel()
+      if (longPressed) {
+        longPressed = false
+        suppressClickUntil.current = Date.now() + LONG_PRESS_CLICK_SUPPRESS_MS
+      }
+    }
+
+    el.addEventListener('touchstart', onTouchStart, { passive: true })
+    el.addEventListener('touchmove', onTouchMove, { passive: true })
+    el.addEventListener('touchend', onTouchFinish)
+    el.addEventListener('touchcancel', onTouchFinish)
+    return () => {
+      cancel()
+      el.removeEventListener('touchstart', onTouchStart)
+      el.removeEventListener('touchmove', onTouchMove)
+      el.removeEventListener('touchend', onTouchFinish)
+      el.removeEventListener('touchcancel', onTouchFinish)
+    }
+  }, [openSheetMenu])
+
   return (
-    <li className={'live-row' + (pill ? ' is-pill' : '')} data-flip={'l:' + s.id} data-flip-in="">
-      <AppLink className="live-link" href={'/t/' + s.id} aria-label={`${s.host_name}：${label}`} aria-describedby={'ld-' + s.id} title={s.title || undefined}>
-        <span className="live-info">
-          {/* (A session, not a host: a terminal's mark, the session named first, its
-              host after it in its hue — 11-16, the two read alike at a glance.) */}
-          <span className="live-title">
-            <span className="live-mark" aria-hidden="true">
-              <SquareTerminal size={18} strokeWidth={1.75} />
-            </span>
-            <span className="live-which">{which}</span>
-            <span className="live-host">
-              {hue !== undefined && <span className="live-host-dot" style={{ '--h': hue } as React.CSSProperties} aria-hidden="true" />}
-              {s.host_name}
-            </span>
-          </span>
-          <span className="live-sub" id={'ld-' + s.id}>
-            <span className={'dot ' + dot} aria-hidden="true" />
-            {marked && <span className={waiting > 0 ? 'live-wait' : 'live-done'}>{herdrState}</span>}
-            {marked && detail ? ' · ' : ''}
-            {detail}
-          </span>
+    <li className="hosts-item" data-host={h.id}>
+      <div
+        ref={rowRef}
+        className="hosts-row-shell"
+        onKeyDown={(e) => {
+          if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+            e.preventDefault()
+            e.stopPropagation()
+            openKeyboardMenu()
+          }
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault()
+          const pt = (e.nativeEvent as PointerEvent).pointerType
+          const fromKey = e.clientX === 0 && e.clientY === 0 && pt !== 'touch'
+          if (fromKey) {
+            openKeyboardMenu()
+          } else if (!coarse) {
+            lastTriggerRef.current = moreBtnRef.current ?? hitRef.current
+            setMenuState({ anchor: new DOMRect(e.clientX, e.clientY, 0, 0), at: 'point', sheet: false })
+          }
+        }}
+      >
+        <button
+          ref={hitRef}
+          type="button"
+          className="hosts-row-hit"
+          disabled={busy}
+          aria-label={`${t('hosts.connect')} ${h.name}`}
+          aria-describedby={'hd-' + h.id}
+          onClick={(e) => {
+            if (Date.now() < suppressClickUntil.current) {
+              e.preventDefault()
+              e.stopPropagation()
+              return
+            }
+            onConnect()
+          }}
+        />
+        <span className="hosts-row-icon" aria-hidden="true">
+          <Server size={19} strokeWidth={1.75} />
         </span>
-      </AppLink>
-      <button className="icon-btn live-close" aria-label={t('hosts.closeNamed', { name: `${s.host_name}：${label}` })} title={t('hosts.closeSession')} onClick={() => onClose(label)}>
-        <X size={16} />
-      </button>
+        <span className="hosts-row-body">
+          <span className="hosts-row-title-wrap">
+            <span className="hosts-row-title">{h.name}</span>
+            <span className="hosts-row-badge">
+              <AccessTierBadge
+                ctx={tierCtx}
+                onHerdrInstalled={onHerdrInstalled}
+                onReopen={onReopen}
+                onMuted={onMuted}
+              />
+            </span>
+          </span>
+          <span className="hosts-row-sub" id={'hd-' + h.id}>
+            {subtitle}
+          </span>
+          {h.credential_unreadable && (
+            <AppLink className="hosts-row-warn" href={`/hosts/${h.id}/edit`}>
+              <TriangleAlert size={13} aria-hidden="true" />
+              <span>{t('host.credentialUnreadable')}</span>
+            </AppLink>
+          )}
+        </span>
+        <span className="hosts-row-trail">
+          {meta.text && (
+            <span className="hosts-row-meta">
+              {meta.needsAttention && (
+                <span className="hosts-attn-dot" role="img" aria-label={t('hosts.needsAttention')} />
+              )}
+              <span>{meta.text}</span>
+            </span>
+          )}
+          <button
+            type="button"
+            ref={moreBtnRef}
+            className={'icon-btn hosts-row-more' + (showMoreBtn ? '' : ' is-sr-focus')}
+            aria-label={`${t('common.more')}：${h.name}`}
+            aria-haspopup="menu"
+            aria-expanded={!!menuState}
+            onClick={(e) => {
+              e.preventDefault()
+              e.stopPropagation()
+              lastTriggerRef.current = e.currentTarget
+              const rect = e.currentTarget.getBoundingClientRect()
+              setMenuState((cur) => (cur ? null : { anchor: rect, at: 'below', sheet: false }))
+            }}
+          >
+            <MoreHorizontal size={16} />
+          </button>
+          <ChevronRight className="hosts-row-chev" size={16} strokeWidth={1.75} aria-hidden="true" />
+        </span>
+      </div>
+      {menuState && (
+        <MenuLayer
+          label={h.name}
+          heading={h.name}
+          anchor={menuState.anchor}
+          at={menuState.at}
+          sheet={menuState.sheet}
+          trigger={getTrigger}
+          items={menuItems(getTrigger)}
+          onClose={closeMenu}
+        />
+      )}
     </li>
   )
 }

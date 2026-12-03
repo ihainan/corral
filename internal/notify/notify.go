@@ -59,13 +59,26 @@ func isDoneOrQuietKind(kind string) bool {
 // marshalPushPayload marshals note to JSON while guaranteeing the plaintext
 // stays within maxPushPayloadBytes so Web Push encryption never fails with a
 // 4096-byte overflow. When over budget, optional fields are shed first
-// (Targets -> Actions/Answer -> Body truncation -> Title truncation).
+// (in-page enrichment -> Targets -> Actions/Answer -> Body truncation -> Title truncation).
 func marshalPushPayload(note Note) []byte {
 	payload, _ := json.Marshal(note)
 	if len(payload) <= maxPushPayloadBytes {
 		return payload
 	}
 	trimmed := note
+	if trimmed.Detail != "" || trimmed.DetailZh != "" || trimmed.Host != "" ||
+		trimmed.Agent != "" || trimmed.AgentZh != "" || trimmed.Parent != "" ||
+		trimmed.ParentZh != "" || trimmed.At != 0 {
+		trimmed.Detail, trimmed.DetailZh = "", ""
+		trimmed.Host = ""
+		trimmed.Agent, trimmed.AgentZh = "", ""
+		trimmed.Parent, trimmed.ParentZh = "", ""
+		trimmed.At = 0
+		payload, _ = json.Marshal(trimmed)
+		if len(payload) <= maxPushPayloadBytes {
+			return payload
+		}
+	}
 	if len(trimmed.Targets) > 0 {
 		trimmed.Targets = nil
 		payload, _ = json.Marshal(trimmed)
@@ -118,7 +131,18 @@ type Note struct {
 	// The same in Chinese: each device shows the language it uses.
 	TitleZh string `json:"title_zh,omitempty"`
 	BodyZh  string `json:"body_zh,omitempty"`
-	URL     string   `json:"url"`               // path inside Corral to open on tap
+	// Rich in-page alert fields for focused browser cards. Ignored by OS/mobile
+	// system notifications and webhooks, and shed first by marshalPushPayload
+	// if over the Web Push payload budget.
+	Host     string `json:"host,omitempty"`
+	Agent    string `json:"agent,omitempty"`
+	AgentZh  string `json:"agent_zh,omitempty"`
+	Parent   string `json:"parent,omitempty"`
+	ParentZh string `json:"parent_zh,omitempty"`
+	Detail   string `json:"detail,omitempty"`
+	DetailZh string `json:"detail_zh,omitempty"`
+	At       int64  `json:"at,omitempty"` // Unix milliseconds when the alert was emitted
+	URL      string `json:"url"`          // path inside Corral to open on tap
 	Targets []string `json:"targets,omitempty"` // covered target URLs for rate-limit summary alerts
 	Tag     string   `json:"tag"`               // same tag replaces the previous alert on the device
 	Quiet   bool   `json:"quiet"`          // informational: no banner on platforms that support it
@@ -1005,6 +1029,9 @@ func (n *Notifier) nextSeqLocked(now time.Time) int64 {
 
 func (n *Notifier) enqueueLocked(ctx context.Context, userID int64, gen uint64, now time.Time, note Note) (pushIdle, hookIdle bool) {
 	note.Seq = n.nextSeqLocked(now)
+	if note.At == 0 {
+		note.At = now.UnixMilli()
+	}
 	n.stampBadge(userID, &note) // (with its number: a later note says a count no older)
 	item := queued{ctx: context.WithoutCancel(ctx), gen: gen, note: note}
 	pushIdle = n.pushes.add(userID, item)

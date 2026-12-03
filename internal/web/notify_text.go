@@ -11,6 +11,7 @@ import (
 
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/herdr"
+	"github.com/ihainan/corral/internal/notify"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
 	asktext "github.com/ihainan/corral/web/src/terminal"
@@ -56,6 +57,9 @@ const (
 	alertReasonMax   = 100 // max length for body line 1 (reason / question)
 	alertParentMaxZh = 20  // max parent task name length in context line
 	alertParentMaxEn = 30
+	inPageDetailMax  = 160 // max length for rich in-page card summary (~160 chars)
+	inPageTaskMax    = 120 // max length for rich in-page task name (2 lines)
+	inPageParentMax  = 60  // max length for rich in-page parent session name
 )
 
 // clipWords shortens s to at most maxRunes runes with a trailing ellipsis,
@@ -108,6 +112,17 @@ func shownAlertLine(raw string) string {
 		return ""
 	}
 	return clipWords(maskSecrets(s), alertReasonMax)
+}
+
+// inPageDetailLine formats a single-paragraph detail summary for the rich
+// in-page alert card: normalizes whitespace, masks secrets BEFORE clipping,
+// and clips cleanly at word boundaries to ~160 runes.
+func inPageDetailLine(raw string) string {
+	s := normalizeSpace(raw)
+	if s == "" {
+		return ""
+	}
+	return clipWords(maskSecrets(s), inPageDetailMax)
 }
 
 // exactAlertDisplay reports whether the final displayed notification lines
@@ -173,6 +188,63 @@ func joinAlertBody(reason, ctx string) string {
 	}
 }
 
+// alertWhoMeta carries both the formatted bilingual task/context strings and
+// the structured metadata (host, agent type, parent session) for rich in-page
+// alert cards.
+type alertWhoMeta struct {
+	taskEn, taskZh     string
+	ctxEn, ctxZh       string
+	host               string
+	agentEn, agentZh   string
+	parentEn, parentZh string
+}
+
+func (m alertWhoMeta) applyTo(note *notify.Note) {
+	if note == nil {
+		return
+	}
+	note.Task = clipWords(maskSecrets(normalizeSpace(m.taskEn)), inPageTaskMax)
+	note.TaskZh = clipWords(maskSecrets(normalizeSpace(m.taskZh)), inPageTaskMax)
+	note.Host = strings.TrimSpace(maskSecrets(normalizeSpace(m.host)))
+	note.Agent = strings.TrimSpace(maskSecrets(normalizeSpace(m.agentEn)))
+	note.AgentZh = strings.TrimSpace(maskSecrets(normalizeSpace(m.agentZh)))
+	if p := strings.TrimSpace(maskSecrets(normalizeSpace(m.parentEn))); p != "" {
+		note.Parent = clipWords(p, inPageParentMax)
+	}
+	if p := strings.TrimSpace(maskSecrets(normalizeSpace(m.parentZh))); p != "" {
+		note.ParentZh = clipWords(p, inPageParentMax)
+	}
+}
+
+// alertWhoDetail computes structured alert identity and context for a herdr
+// pane without performing extra SSH reads.
+func (s *Server) alertWhoDetail(sess *term.Session, h *store.Host, tr herdr.Transition, parentPane string) alertWhoMeta {
+	taskEn, taskZh := s.paneTaskName(sess.ID, tr.Pane, tr.Workspace)
+	hostName := ""
+	if h != nil {
+		hostName = strings.TrimSpace(h.Name)
+	}
+	if hostName == "" && sess != nil {
+		hostName = strings.TrimSpace(sess.HostName)
+	}
+	prog, progZh := agentProgram(tr.Pane.Agent)
+	meta := alertWhoMeta{
+		taskEn:  taskEn,
+		taskZh:  taskZh,
+		host:    hostName,
+		agentEn: prog,
+		agentZh: progZh,
+	}
+	if parentPane != "" {
+		parentEn, parentZh := s.parentTaskName(sess.ID, parentPane)
+		meta.parentEn, meta.parentZh = parentEn, parentZh
+		meta.ctxEn, meta.ctxZh = subagentContextLine(parentEn, parentZh, prog, progZh, hostName)
+		return meta
+	}
+	meta.ctxEn, meta.ctxZh = alertContextLine(prog, progZh, hostName, tr.Workspace, taskEn, taskZh)
+	return meta
+}
+
 // alertWho computes a pane's task name (in English/Chinese) and second-line
 // context string according to the design priority:
 //  1. pane rename (Label)
@@ -182,22 +254,8 @@ func joinAlertBody(reason, ctx string) string {
 //
 // No extra SSH reads are performed.
 func (s *Server) alertWho(sess *term.Session, h *store.Host, tr herdr.Transition, parentPane string) (taskEn, taskZh, ctxEn, ctxZh string) {
-	taskEn, taskZh = s.paneTaskName(sess.ID, tr.Pane, tr.Workspace)
-	hostName := ""
-	if h != nil {
-		hostName = strings.TrimSpace(h.Name)
-	}
-	if hostName == "" && sess != nil {
-		hostName = strings.TrimSpace(sess.HostName)
-	}
-	prog, progZh := agentProgram(tr.Pane.Agent)
-	if parentPane != "" {
-		parentEn, parentZh := s.parentTaskName(sess.ID, parentPane)
-		ctxEn, ctxZh = subagentContextLine(parentEn, parentZh, prog, progZh, hostName)
-		return taskEn, taskZh, ctxEn, ctxZh
-	}
-	ctxEn, ctxZh = alertContextLine(prog, progZh, hostName, tr.Workspace, taskEn, taskZh)
-	return taskEn, taskZh, ctxEn, ctxZh
+	m := s.alertWhoDetail(sess, h, tr, parentPane)
+	return m.taskEn, m.taskZh, m.ctxEn, m.ctxZh
 }
 
 func (s *Server) paneTaskName(sessionID string, pane herdr.Pane, workspace string) (string, string) {

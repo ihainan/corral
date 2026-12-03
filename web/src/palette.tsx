@@ -150,6 +150,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
   const wb = useWorkbench()
   const wide700 = useMedia('(min-width: 700px)')
   const wide900 = useMedia('(min-width: 900px)')
+  const phoneSheet = useMedia('(max-width: 599.98px)')
   const coarse = useMedia('(pointer: coarse)')
   const showShortcuts = !coarse || keysInUse()
   const inputRef = useRef<HTMLInputElement>(null)
@@ -750,7 +751,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
   ]
 
   return (
-    <Dialog title={t('palette.title')} onClose={onClose} sheet={false} hideTitle pinFocus='[role="combobox"]' className="palette">
+    <Dialog title={t('palette.title')} onClose={onClose} sheet={phoneSheet} hideTitle pinFocus='[role="combobox"]' className="palette">
       <div className="palette-search">
         <Search size={16} className="palette-search-ic" aria-hidden="true" />
         {/* (Focused by the dialog's trap, which first notes where the focus was, to give it back.) */}
@@ -783,7 +784,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
             <X size={14} aria-hidden="true" />
           </button>
         )}
-        {showShortcuts ? (
+        {showShortcuts && !phoneSheet ? (
           <kbd className="palette-esc">Esc</kbd>
         ) : (
           <button type="button" className="palette-close-btn" tabIndex={-1} onClick={onClose} aria-label={t('common.close')}>

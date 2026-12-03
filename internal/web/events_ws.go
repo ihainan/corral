@@ -395,31 +395,51 @@ func (h *eventHub) BroadcastInPageAlert(userID int64, note notify.Note) map[stri
 		return nil
 	}
 	payload, err := json.Marshal(struct {
-		T       string   `json:"t"`
-		Title   string   `json:"title"`
-		TitleZh string   `json:"title_zh,omitempty"`
-		Body    string   `json:"body,omitempty"`
-		BodyZh  string   `json:"body_zh,omitempty"`
-		URL     string   `json:"url,omitempty"`
-		Targets []string `json:"targets,omitempty"`
-		Tag     string   `json:"tag,omitempty"`
-		Seq     int64    `json:"seq"`
-		Quiet   bool     `json:"quiet,omitempty"`
-		Kind    string   `json:"kind,omitempty"`
-		Replace bool     `json:"replace,omitempty"`
+		T        string   `json:"t"`
+		Title    string   `json:"title"`
+		TitleZh  string   `json:"title_zh,omitempty"`
+		Body     string   `json:"body,omitempty"`
+		BodyZh   string   `json:"body_zh,omitempty"`
+		Task     string   `json:"task,omitempty"`
+		TaskZh   string   `json:"task_zh,omitempty"`
+		Host     string   `json:"host,omitempty"`
+		Agent    string   `json:"agent,omitempty"`
+		AgentZh  string   `json:"agent_zh,omitempty"`
+		Parent   string   `json:"parent,omitempty"`
+		ParentZh string   `json:"parent_zh,omitempty"`
+		Detail   string   `json:"detail,omitempty"`
+		DetailZh string   `json:"detail_zh,omitempty"`
+		At       int64    `json:"at,omitempty"`
+		URL      string   `json:"url,omitempty"`
+		Targets  []string `json:"targets,omitempty"`
+		Tag      string   `json:"tag,omitempty"`
+		Seq      int64    `json:"seq"`
+		Quiet    bool     `json:"quiet,omitempty"`
+		Kind     string   `json:"kind,omitempty"`
+		Replace  bool     `json:"replace,omitempty"`
 	}{
-		T:       "inpage_alert",
-		Title:   note.Title,
-		TitleZh: note.TitleZh,
-		Body:    note.Body,
-		BodyZh:  note.BodyZh,
-		URL:     note.URL,
-		Targets: note.Targets,
-		Tag:     note.Tag,
-		Seq:     note.Seq,
-		Quiet:   note.Quiet,
-		Kind:    note.Kind,
-		Replace: note.Replace,
+		T:        "inpage_alert",
+		Title:    note.Title,
+		TitleZh:  note.TitleZh,
+		Body:     note.Body,
+		BodyZh:   note.BodyZh,
+		Task:     note.Task,
+		TaskZh:   note.TaskZh,
+		Host:     note.Host,
+		Agent:    note.Agent,
+		AgentZh:  note.AgentZh,
+		Parent:   note.Parent,
+		ParentZh: note.ParentZh,
+		Detail:   note.Detail,
+		DetailZh: note.DetailZh,
+		At:       note.At,
+		URL:      note.URL,
+		Targets:  note.Targets,
+		Tag:      note.Tag,
+		Seq:      note.Seq,
+		Quiet:    note.Quiet,
+		Kind:     note.Kind,
+		Replace:  note.Replace,
 	})
 	if err != nil {
 		return nil

@@ -555,9 +555,14 @@ func codexTurnOutcome(tail []byte) turnOutcome {
 	return turnOutcome{said: said, interrupted: userAborted && !seenComplete, hasUserTurn: hasUser, checkedNoUser: !hasUser}
 }
 
-// oneLineSaid: words with their whitespace made single, at most maxSaid letters.
+// oneLineSaid strips Markdown, masks secrets on the full text BEFORE any
+// truncation, normalizes whitespace, and clips to at most maxSaid runes so a
+// secret straddling the maxSaid boundary can never be split into an unmasked
+// fragment.
 func oneLineSaid(t string) string {
-	t = strings.Join(strings.Fields(t), " ")
+	t = maskSecrets(t)
+	t = stripMarkdown(t)
+	t = maskSecrets(normalizeSpace(t))
 	if r := []rune(t); len(r) > maxSaid {
 		t = string(r[:maxSaid])
 	}

@@ -602,6 +602,9 @@ export function splitIdleChildEntries(
   const keepIdx = pickNewestFoldableIndices(foldables, IDLE_CHILDREN_KEEP)
   const visible: ChildRowEntry[] = []
   const folded: ChildRowEntry[] = []
+  // Expanded finished items go after the live ones (just above the collapse
+  // row), most recently finished first, so working rows stay on top.
+  const opened: ChildRowEntry[] = []
   let collapsibleCmdCount = 0
   let collapsibleAgentCount = 0
   let collapsibleTaskAgentCount = 0
@@ -616,8 +619,13 @@ export function splitIdleChildEntries(
       else collapsibleAgentCount++
       if (isFailedChildEntry(e)) collapsibleFailedCount++
       if (!expanded) folded.push(e)
-      else visible.push(e)
+      else opened.push(e)
     }
+  }
+  if (opened.length) {
+    const recency = new Map(opened.map((e) => [e, childEntryFoldRecency(e)]))
+    opened.sort((a, b) => (recency.get(b) ?? 0) - (recency.get(a) ?? 0))
+    visible.push(...opened)
   }
   return {
     visible,

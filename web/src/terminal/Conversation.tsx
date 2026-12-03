@@ -2,12 +2,13 @@ import { askTask, taskTaken, TASK_ASK_FOR, type TaskAsked } from './bgTaskOpen'
 import { DRAFTS_EVENT, hasAgentDraft } from './drafts'
 import { createContext, Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Activity, ArrowDown, History, ArrowDownAZ, ArrowUp, ArrowUpDown, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, PencilLine, GitBranch, GitFork, Hand, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageCircleQuestion, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareTerminal, Target, TextCursorInput, TriangleAlert, WifiOff, X } from 'lucide-react'
+import { Activity, ArrowDown, History, ArrowDownAZ, ArrowUp, ArrowUpDown, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Command, Copy, Cpu, Download, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, PencilLine, GitBranch, GitFork, Hand, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageCircleQuestion, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareTerminal, Target, TextCursorInput, TriangleAlert, WifiOff, X } from 'lucide-react'
 import { t, getLang, relTime, type I18nKey } from '../i18n'
 import { api } from '../api'
 import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/Settings'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
+import { openPalette } from '../palette'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { allChildrenByParent, asHeld, buildAgentGroups, childProgressOf, dayStart, FOLDED, foldAt, formatIdleFoldLabel, hasRunningBgWork, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, showMobileChildProgress, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
 import { resolvePaneHeader } from './agentTabPolicy'
@@ -49,6 +50,7 @@ import { callOut, keptEntries } from './conversation'
 import { convoNoneCopy, shouldHideConvoNoneForAsk } from './convoLocateState'
 import { collectWaitingAlertTargets, selectWaitingConfirmedChildren } from './waitingSubagents'
 import { WaitingSubagentsBar } from './WaitingSubagentsBar'
+import { computeCompactStripsBudget, hasVisibleTasks, shouldCompactDockStrips } from './dockStripsPolicy'
 import { ShowTerminal } from './showTerminal'
 import { FileTypeIcon } from './fileIcons'
 import { categoryIcon, stepIcon, taskIcon, ThinkIcon, WorkIcon } from './stepIcons'
@@ -495,6 +497,9 @@ export function ConversationView({
   const [wide, setWide] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= SIDE_MIN : false))
   const [viewW, setViewW] = useState(0)
   const [viewH, setViewH] = useState(0)
+  const [paneW, setPaneW] = useState(0)
+  const [paneH, setPaneH] = useState(0)
+  const [openStrip, setOpenStrip] = useState<'tasks' | 'running' | 'queue' | 'subwait' | null>(null)
   // Its terminal in the conversation's place (UI 14, 11-25; Orca's chat/terminal switch): kept for each agent, on
   // this device, a new one in its conversation. Only where it is wide (TERM_VIEW_MIN) and its terminal can be had.
   // (Read from where it is kept, and again when another view of this page or another window changes it: each
@@ -655,10 +660,13 @@ export function ConversationView({
       setWide(box.clientWidth >= SIDE_MIN)
       setViewW(box.clientWidth)
       setViewH(box.clientHeight)
+      setPaneW(el.clientWidth)
+      setPaneH(el.clientHeight)
     }
     look()
     const ro = new ResizeObserver(look)
     ro.observe(box)
+    if (box !== el) ro.observe(el)
     return () => ro.disconnect()
   }, [!!side, wbSideSlot])
   const sideShown = !!side && wide && !folded
@@ -2614,6 +2622,7 @@ export function ConversationView({
               items={() => [
                 // (In three groups, each headed: finding and reading here; the agent; the conversation itself.)
                 { label: t('convoSearch.item'), icon: <Search size={16} />, group: t('menu.group.find'), onSelect: () => setSearching(true) },
+                ...(!inWb ? [{ label: t('palette.title'), icon: <Command size={16} />, onSelect: openPalette }] : []),
                 ...(convo.of && (convo.bind?.agent === 'claude' || convo.bind?.agent === 'codex' || convo.bind?.agent === 'agy') ? [{ label: t('turns.item'), icon: <ListOrdered size={16} />, onSelect: () => (setSearching(false), setTurnsShown(true)) }] : []),
                 ...(sideBind ? [{ label: t('side.item'), icon: <MessageCircleQuestion size={16} />, onSelect: () => setBtwShown(sideIdent) }] : []),
                 ...(onHostHistory ? [{ label: t('hostHistory.open'), icon: <History size={16} />, onSelect: onHostHistory }] : []),
@@ -2909,42 +2918,84 @@ export function ConversationView({
           </button>
         )}
       </div>
-      {!termShown && (
-      <div className="convo-dock">
-        {convo.status === 'ready' && convo.tasks && <Tasks tasks={convo.tasks} fold={!!ask} />}
-        {/* (Asked from the screen: also where its log is not read.) */}
-        {(convo.status === 'ready' || convo.status === 'none') && ask && (
-          <ShowTerminal.Provider value={onShowTerminal}>
-            <AskDock>{ask}</AskDock>
-          </ShowTerminal.Provider>
+      {!termShown && (() => {
+        const showTasks = convo.status === 'ready' && hasVisibleTasks(convo.tasks)
+        const showQueue = convo.status === 'ready' && agent?.status !== 'idle' && agent?.status !== 'done' && !!convo.queued && convo.queued.length > 0
+        const showWaiting = !!(waits && !ask && convo.status === 'ready')
+        const showWaitingChildren = waitingChildren.length > 0
+        const showRunning = convo.status === 'ready' && runningItems.length > 0
+        const hasScrollStrips = showTasks || showRunning || showQueue
+        const stripCount =
+          Number(showTasks) +
+          Number(showRunning) +
+          Number(showQueue) +
+          Number(showWaiting) +
+          Number(showWaitingChildren) +
+          Number(!!sendError) +
+          Number(!!model?.switchError)
+        const availH = paneH || (typeof window !== 'undefined' ? window.innerHeight : 900)
+        const availW = paneW || (typeof window !== 'undefined' ? window.innerWidth : 1024)
+        const compactStrips = shouldCompactDockStrips(stripCount, availH, availW)
+        const toggleStrip = (id: 'tasks' | 'running' | 'queue' | 'subwait') => (next: boolean) =>
+          setOpenStrip(next ? id : null)
+        return (
+      <div className={'convo-dock' + (compactStrips ? ' has-tight-strips' : '')}>
+        {hasScrollStrips && (
+          <DockStripsStack compact={compactStrips}>
+            {showTasks && convo.tasks && (
+              <Tasks
+                tasks={convo.tasks}
+                fold={!!ask || compactStrips}
+                open={compactStrips ? openStrip === 'tasks' : undefined}
+                onOpenChange={compactStrips ? toggleStrip('tasks') : undefined}
+              />
+            )}
+            {showRunning && (
+              <RunningWork
+                scanOf={active && (!convo.bind?.agent || convo.bind.agent === 'claude') ? convo.of : undefined}
+                items={runningItems}
+                waiting={waitingOn}
+                openCmd={openCmd}
+                openSub={openSub}
+                subsOk={subsOk}
+                open={compactStrips ? openStrip === 'running' : undefined}
+                onOpenChange={compactStrips ? toggleStrip('running') : undefined}
+              />
+            )}
+            {/* (Not of one at rest, which would have taken them in: not when its state is not known.) */}
+            {showQueue && convo.queued && (
+              <PeerCtx.Provider value={peerCtx}>
+                <Queue
+                  items={convo.queued}
+                  compact={compactStrips}
+                  open={compactStrips ? openStrip === 'queue' : undefined}
+                  onOpenChange={compactStrips ? toggleStrip('queue') : undefined}
+                  onSendNow={working ? onSendNow : undefined}
+                  said={sendNow}
+                  sendNowKey={sendNowKey}
+                />
+              </PeerCtx.Provider>
+            )}
+          </DockStripsStack>
         )}
-        {/* (Not of one at rest, which would have taken them in: not when its state is not known.) */}
-        {convo.status === 'ready' && agent?.status !== 'idle' && agent?.status !== 'done' && convo.queued && (
-          <PeerCtx.Provider value={peerCtx}>
-            <Queue items={convo.queued} onSendNow={working ? onSendNow : undefined} said={sendNow} sendNowKey={sendNowKey} />
-          </PeerCtx.Provider>
-        )}
-        {waits && !ask && convo.status === 'ready' && (
+        {/* Urgent strips needing user action stay pinned directly above the composer (highest priority). */}
+        {showWaiting && (
           // (Where it cannot be answered here: in its terminal.)
           <div className="convo-waiting" role="status">
             <span>{t('convo.waiting', { agent: agentName(convo.bind?.agent ?? agent?.program) })}</span>
             <button type="button" className="btn btn-primary" onClick={onReply ?? onShowTerminal}>{t(onReply ? 'convo.answer' : 'convo.answerThere')}</button>
           </div>
         )}
-        {waitingChildren.length > 0 && (
-          <WaitingSubagentsBar items={waitingChildren} canSplit={canSplitNow} onSplit={lineageBar?.onSplitChild} />
-        )}
-        {/* (Last over the composer, which it sits on as one piece.) */}
-        {convo.status === 'ready' && runningItems.length > 0 && (
-          <RunningWork
-            scanOf={active && (!convo.bind?.agent || convo.bind.agent === 'claude') ? convo.of : undefined}
-            items={runningItems}
-            waiting={waitingOn}
-            openCmd={openCmd}
-            openSub={openSub}
-            subsOk={subsOk}
+        {showWaitingChildren && (
+          <WaitingSubagentsBar
+            items={waitingChildren}
+            canSplit={canSplitNow}
+            onSplit={lineageBar?.onSplitChild}
+            open={compactStrips ? openStrip === 'subwait' : undefined}
+            onOpenChange={compactStrips ? toggleStrip('subwait') : undefined}
           />
         )}
+        {/* Persistent error banners stay outside the scrollable strip stack directly above the composer so opening WaitingSubagentsBar never hides them. */}
         {sendError && (
           <div className="convo-model-err-banner convo-send-err-banner" role="alert">
             <span>
@@ -2971,10 +3022,17 @@ export function ConversationView({
             )}
           </div>
         )}
+        {/* (Asked from the screen: also where its log is not read.) */}
+        {(convo.status === 'ready' || convo.status === 'none') && ask && (
+          <ShowTerminal.Provider value={onShowTerminal}>
+            <AskDock>{ask}</AskDock>
+          </ShowTerminal.Provider>
+        )}
         <ComposerSlotOf.Provider value={inWb ? setModelSlot : null}>{composer}</ComposerSlotOf.Provider>
         {!inWb && runsAt(false)}
       </div>
-      )}
+        )
+      })()}
       {termKeep.mounted && dockTerminal && convo.of && (
         <div
           className={'convo-termview' + (termKeep.visible ? '' : ' is-hidden')}
@@ -3217,8 +3275,14 @@ function AskDock({ children }: { children: ReactNode }) {
 const scanNow = (a?: SubScanAgent) => (a?.tool ? (a.tool.done ? t('convo.live.thinking') : liveText(a.tool)) : '')
 const scanTokens = (a?: SubScanAgent) => (a?.tokens ? t('convo.bgTokens', { n: tokens(a.tokens) }) : '')
 
-function RunningWork({ scanOf, items, waiting, openSub, openCmd, subsOk = true, readOnlySubHint }: { scanOf?: string; items: ConvoRunning[]; waiting?: number; openSub?: (s: Sub) => void; openCmd?: (r: ConvoRunning) => void; subsOk?: boolean; readOnlySubHint?: string }) {
-  const [open, setOpen] = useState(false)
+function RunningWork({ scanOf, items, waiting, openSub, openCmd, subsOk = true, readOnlySubHint, open: openProp, onOpenChange }: { scanOf?: string; items: ConvoRunning[]; waiting?: number; openSub?: (s: Sub) => void; openCmd?: (r: ConvoRunning) => void; subsOk?: boolean; readOnlySubHint?: string; open?: boolean; onOpenChange?: (open: boolean) => void }) {
+  const [localOpen, setLocalOpen] = useState(false)
+  const controlled = openProp !== undefined
+  const open = controlled ? openProp : localOpen
+  const setOpen = (next: boolean) => {
+    if (!controlled) setLocalOpen(next)
+    onOpenChange?.(next)
+  }
   // (Those its subagents sent off in turn, known only from their logs — native Claude subagents only.)
   const scan = useSubScan(scanOf, items.some((r) => r.kind === 'agent' && !r.agent), open)
   const nested = scan.filter((a) => (a.depth ?? 1) >= 2)
@@ -3264,7 +3328,7 @@ function RunningWork({ scanOf, items, waiting, openSub, openCmd, subsOk = true, 
     </span>
   )
   return (
-    <div className={'convo-running' + (open ? ' is-open' : '')}>
+    <div className={'convo-running' + (open ? ' is-open' : '')} data-strip-expanded={open ? '1' : undefined}>
       <div className="convo-running-head">
         <Loader size={14} className="convo-running-spin" aria-hidden="true" />
         {sum}
@@ -3723,16 +3787,197 @@ function queueWords(text: string): string {
   return n ? t('convo.queuedPics', { n }) + text.replace(/\[Image #\d+\]\s*/g, '') : text
 }
 
-function Queue({ items, onSendNow, said, sendNowKey }: { items: ConvoQueued[]; onSendNow?: () => void; said?: string; sendNowKey?: string }) {
+function DockStripsStack({ compact, children }: { compact: boolean; children: ReactNode }) {
+  const wrapRef = useRef<HTMLDivElement>(null)
+  const ref = useRef<HTMLDivElement>(null)
+  const [moreTop, setMoreTop] = useState(false)
+  const [moreBottom, setMoreBottom] = useState(false)
+  const pinnedBottom = useRef(true)
+  const lastExpandedIdx = useRef(-1)
+
+  useLayoutEffect(() => {
+    const wrap = wrapRef.current
+    const el = ref.current
+    if (!wrap || !el) return
+    if (!compact) {
+      wrap.style.removeProperty('--dock-strips-max')
+      wrap.style.removeProperty('--dock-strip-body-max')
+      el.scrollTop = 0
+      pinnedBottom.current = true
+      lastExpandedIdx.current = -1
+      setMoreTop(false)
+      setMoreBottom(false)
+      return
+    }
+    let raf = 0
+    const syncEdge = () => {
+      const top = el.scrollTop > 1
+      const bot = el.scrollTop + el.clientHeight < el.scrollHeight - 1
+      setMoreTop((v) => (v === top ? v : top))
+      setMoreBottom((v) => (v === bot ? v : bot))
+    }
+    const measure = () => {
+      const kids = [...el.children] as HTMLElement[]
+      const expandedIdx = kids.findIndex((c) => c.getAttribute('data-strip-expanded') === '1')
+      const expandedNow = expandedIdx >= 0
+
+      const dock = wrap.closest<HTMLElement>('.convo-dock')
+      const body = wrap.closest<HTMLElement>('.convo-body')
+      if (dock && body) {
+        const bodyHeight = body.clientHeight
+        const scrollWrap = body.querySelector<HTMLElement>(':scope > .convo-scroll-wrap')
+        const mh = scrollWrap ? parseFloat(getComputedStyle(scrollWrap).minHeight) : 0
+        const minThreadHeight = Number.isFinite(mh) && mh > 0 ? mh : 0
+        const dockCs = getComputedStyle(dock)
+        const dockGap = parseFloat(dockCs.rowGap || dockCs.gap) || 0
+        const dockPad = (parseFloat(dockCs.paddingTop) || 0) + (parseFloat(dockCs.paddingBottom) || 0)
+        let siblingDockHeight = dockPad
+        let visibleDockChildren = 0
+        for (const child of dock.children) {
+          const hEl = child as HTMLElement
+          if (getComputedStyle(hEl).display === 'none') continue
+          visibleDockChildren++
+          if (hEl === wrap) continue
+          siblingDockHeight += hEl.offsetHeight
+        }
+        siblingDockHeight += dockGap * Math.max(0, visibleDockChildren - 1)
+        const isSplitCol = wrap.closest('.agent-groups.is-split.is-split-col') !== null
+        const { maxHeight, bodyMaxHeight } = computeCompactStripsBudget({
+          availableHeight: bodyHeight,
+          siblingDockHeight,
+          minThreadHeight,
+          hasExpanded: expandedNow,
+          isSplitCol,
+        })
+        wrap.style.setProperty('--dock-strips-max', `${maxHeight}px`)
+        wrap.style.setProperty('--dock-strip-body-max', `${bodyMaxHeight}px`)
+      }
+
+      if (expandedNow && expandedIdx !== lastExpandedIdx.current) {
+        // Bring the newly expanded card's top (including header and action buttons) into view.
+        el.scrollTop = Math.max(0, kids[expandedIdx].offsetTop)
+        pinnedBottom.current = false
+      } else if (!expandedNow && (lastExpandedIdx.current >= 0 || pinnedBottom.current)) {
+        if (el.scrollHeight > el.clientHeight + 1) {
+          el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight)
+        } else {
+          el.scrollTop = 0
+        }
+        pinnedBottom.current = true
+      }
+      lastExpandedIdx.current = expandedIdx
+      syncEdge()
+    }
+    const schedule = () => {
+      cancelAnimationFrame(raf)
+      raf = requestAnimationFrame(measure)
+    }
+    const onScroll = () => {
+      if (lastExpandedIdx.current < 0) {
+        pinnedBottom.current = el.scrollTop + el.clientHeight >= el.scrollHeight - 2
+      }
+      syncEdge()
+    }
+    const ro = new ResizeObserver(schedule)
+    const observeAll = () => {
+      ro.disconnect()
+      const body = wrap.closest<HTMLElement>('.convo-body')
+      const dock = wrap.closest<HTMLElement>('.convo-dock')
+      if (body) ro.observe(body)
+      if (dock) {
+        for (const c of dock.children) {
+          if (c !== wrap) ro.observe(c)
+        }
+      }
+      ro.observe(el)
+      for (const c of el.children) ro.observe(c)
+    }
+    observeAll()
+    measure()
+    el.addEventListener('scroll', onScroll, { passive: true })
+    const mo = new MutationObserver(() => {
+      observeAll()
+      schedule()
+    })
+    mo.observe(el, { childList: true, attributes: true, subtree: true, attributeFilter: ['data-strip-expanded'] })
+    const dock = wrap.closest<HTMLElement>('.convo-dock')
+    if (dock) mo.observe(dock, { childList: true })
+    window.addEventListener('resize', schedule)
+    return () => {
+      cancelAnimationFrame(raf)
+      el.removeEventListener('scroll', onScroll)
+      ro.disconnect()
+      mo.disconnect()
+      window.removeEventListener('resize', schedule)
+    }
+  }, [compact])
+
+  return (
+    <div
+      ref={wrapRef}
+      className={
+        'convo-dock-strips-wrap' +
+        (compact ? ' is-compact' : '') +
+        (compact && moreTop ? ' has-more-top' : '') +
+        (compact && moreBottom ? ' has-more-bottom' : '')
+      }
+    >
+      <div className="convo-dock-strips" ref={ref}>
+        {children}
+      </div>
+    </div>
+  )
+}
+
+function Queue({ items, compact = false, open: openProp, onOpenChange, onSendNow, said, sendNowKey }: { items: ConvoQueued[]; compact?: boolean; open?: boolean; onOpenChange?: (open: boolean) => void; onSendNow?: () => void; said?: string; sendNowKey?: string }) {
   // The person's own, and what another session (or the system) sent: told
   // apart (11-14) — the others' not the person's to hurry, nor counted as
   // theirs; shown as from where they came, a few lines, the whole at a tap.
+  // When stacked with other strips in tight space (compact), fold into one
+  // summary line (including incoming peer count) with Send Now beside it and
+  // expand into an internally scrolled body on tap.
+  const [localExpanded, setLocalExpanded] = useState(false)
+  const controlled = openProp !== undefined
+  const expanded = controlled ? openProp : localExpanded
+  const setExpanded = (next: boolean) => {
+    if (!controlled) setLocalExpanded(next)
+    onOpenChange?.(next)
+  }
+  useEffect(() => {
+    if (compact && !controlled) setLocalExpanded(false)
+  }, [compact, controlled])
   const mine = items.filter((q) => !q.note)
   const others = items.filter((q) => q.note)
+  const folded = compact && !expanded
+  const sumText = folded
+    ? mine.length && others.length
+      ? t('convo.queuedShortWithOthers', { total: mine.length + others.length, others: others.length })
+      : mine.length
+        ? t('convo.queuedShort', { n: mine.length })
+        : t('convo.queuedOthersShort', { n: others.length })
+    : mine.length
+      ? t('convo.queued', { n: mine.length })
+      : t('convo.queuedOthers', { n: others.length })
   return (
-    <div className="convo-queue" role="status">
+    <div
+      className={'convo-queue' + (folded ? ' is-compact' : '')}
+      data-strip-expanded={compact && expanded ? '1' : undefined}
+      role="status"
+    >
       <div className="convo-queue-head">
-        <span className="convo-queue-sum">{mine.length ? t('convo.queued', { n: mine.length }) : t('convo.queuedOthers', { n: others.length })}</span>
+        {compact ? (
+          <button
+            type="button"
+            className="convo-queue-sum-btn"
+            aria-expanded={expanded}
+            onClick={() => setExpanded(!expanded)}
+          >
+            <span className="convo-queue-sum">{sumText}</span>
+            <ChevronDown size={14} className={'convo-queue-chev' + (expanded ? ' is-open' : '')} aria-hidden="true" />
+          </button>
+        ) : (
+          <span className="convo-queue-sum">{sumText}</span>
+        )}
         {said ? (
           <span className="convo-queue-said">{said}</span>
         ) : (
@@ -3744,14 +3989,18 @@ function Queue({ items, onSendNow, said, sendNowKey }: { items: ConvoQueued[]; o
           )
         )}
       </div>
-      {mine.map((q, i) => (
-        <div key={'m' + i} className="convo-queue-row">
-          <div className="convo-queue-text">{queueWords(q.text)}</div>
+      {!folded && (
+        <div className="convo-queue-body">
+          {mine.map((q, i) => (
+            <div key={'m' + i} className="convo-queue-row">
+              <div className="convo-queue-text">{queueWords(q.text)}</div>
+            </div>
+          ))}
+          {others.map((q, i) => (
+            <QueuedNote key={'n' + i} q={q} />
+          ))}
         </div>
-      ))}
-      {others.map((q, i) => (
-        <QueuedNote key={'n' + i} q={q} />
-      ))}
+      )}
     </div>
   )
 }
@@ -7451,18 +7700,25 @@ export function AgentSidePane({
 // line (how far, what now) that opens to all of it. Folded at first on
 // every screen: the line says what is under way; the thread keeps the room.
 // fold: a question is being answered over it: one line, unless opened then.
-function Tasks({ tasks, fold }: { tasks: ConvoTask[]; fold?: boolean }) {
+function Tasks({ tasks, fold, open: openProp, onOpenChange }: { tasks: ConvoTask[]; fold?: boolean; open?: boolean; onOpenChange?: (open: boolean) => void }) {
   const [opened, setOpened] = useState(false)
   const [asked, setAsked] = useState<boolean | null>(null) // (chosen while folded for a question)
   useEffect(() => setAsked(null), [fold])
-  const open = fold ? (asked ?? false) : opened
-  const setOpen = (v: boolean) => (fold ? setAsked(v) : setOpened(v))
+  const controlled = openProp !== undefined
+  const open = controlled ? openProp : (fold ? (asked ?? false) : opened)
+  const setOpen = (v: boolean) => {
+    if (!controlled) {
+      if (fold) setAsked(v)
+      else setOpened(v)
+    }
+    onOpenChange?.(v)
+  }
   const done = tasks.filter((x) => x.status === 'completed').length
   if (done === tasks.length) return null
   const now = tasks.find((x) => x.status === 'in_progress')
   const next = now ?? tasks.find((x) => x.status !== 'completed')
   return (
-    <div className="convo-tasks">
+    <div className="convo-tasks" data-strip-expanded={open ? '1' : undefined}>
       <button type="button" className="convo-tasks-head" aria-expanded={open} onClick={() => setOpen(!open)}>
         <span className="convo-tasks-sum">
           {t('convo.tasks', { done, n: tasks.length })}

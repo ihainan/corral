@@ -72,8 +72,9 @@ export function showFront(nav: HTMLElement | null) {
   const box = nav.getBoundingClientRect()
   const t = getComputedStyle(x).transform
   const left = r.left - (t && t !== 'none' ? new DOMMatrixReadOnly(t).m41 : 0) - box.left + nav.scrollLeft
-  // Keep room for the active tab's outward bottom fillets on both sides.
-  const pad = 10
+  // Keep room for the active tab's outward bottom fillets (and the 28px edge fade when overflowing).
+  const overflowing = nav.scrollWidth > nav.clientWidth + 1
+  const pad = overflowing ? Math.min(28, Math.max(10, Math.floor((nav.clientWidth - r.width) / 2))) : 10
   if (left - pad < nav.scrollLeft) nav.scrollLeft = Math.max(0, left - pad)
   else if (left + r.width + pad > nav.scrollLeft + nav.clientWidth) nav.scrollLeft = left + r.width + pad - nav.clientWidth
 }

@@ -727,4 +727,14 @@ const NOW = Date.parse('2026-12-03T10:00:00.000Z')
   }
 }
 
+// Expanded fold: live rows stay on top, finished ones follow (newest first).
+{
+  const cmd = (id, endedAt, live) => ({ kind: 'cmd', id, name: id, cmd: id, since: NOW - 3_600_000, ...(live ? { live: true } : { endedAt, status: 'done', code: 0, live: false }) })
+  const tasks = [cmd('old-end', NOW - 40 * 60_000), cmd('run-a', 0, true), cmd('new-end', NOW - 5 * 60_000), cmd('run-b', 0, true), cmd('mid-end', NOW - 20 * 60_000)]
+  const res = splitIdleChildEntries(mergeAndSortChildren([], tasks), true)
+  const ids = res.visible.map((e) => e.task.id)
+  assert.deepEqual(ids.slice(0, 2).sort(), ['run-a', 'run-b'], 'live rows come first when the fold is expanded')
+  assert.deepEqual(ids.slice(2), ['new-end', 'mid-end', 'old-end'], 'finished rows follow, most recently finished first')
+}
+
 console.log('test-fold-ended: ok')

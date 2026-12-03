@@ -66,11 +66,19 @@ const appCssSource = readFileSync(
   const {
     extractTaskName,
     extractAlertHost,
+    parseAlertBodyContext,
     formatStatusLabel,
+    formatRelativeTime,
+    formatParentLabel,
     formatCardText,
     formatPillLabel,
     formatPillTooltip,
     resolveAlertText,
+    resolveAlertFields,
+    evaluateInPageAlert,
+    evaluateSwipeDismiss,
+    computeSwipeOffset,
+    createDismissedAlertMemory,
   } = logicMod
 
   assert.equal(extractTaskName('需要批准：WP2 下载按钮'), 'WP2 下载按钮')
@@ -108,27 +116,241 @@ const appCssSource = readFileSync(
   // Host identical to task name is not duplicated
   assert.equal(extractAlertHost('Claude Code · dev-box', 'dev-box'), '')
 
-  // Two-line card formatting (zh-CN & en)
+  // Rich card formatting (legacy body extraction fallback, zh-CN & en)
+  const tNow = 1_733_110_120_000
   assert.deepEqual(
     formatCardText('需要批准：WP2 下载按钮', '运行 npm test\nClaude Code · gpu-01 · corral', 'needs', 'zh-CN'),
-    { status: '需要你', task: 'WP2 下载按钮', host: 'gpu-01' },
+    {
+      status: '需要你',
+      time: '',
+      task: 'WP2 下载按钮',
+      host: 'gpu-01',
+      agent: 'Claude Code',
+      parent: '',
+      parentLabel: '',
+      metaLine: 'gpu-01 · Claude Code',
+      statusMetaLine: '需要你 · gpu-01 · Claude Code',
+      detail: '运行 npm test',
+    },
   )
   assert.deepEqual(
     formatCardText('Done: ZGCAI-Common-AI-Skills 公共服务化', 'Claude Code · node-03', 'done', 'zh-CN'),
-    { status: '已完成', task: 'ZGCAI-Common-AI-Skills 公共服务化', host: 'node-03' },
+    {
+      status: '已完成',
+      time: '',
+      task: 'ZGCAI-Common-AI-Skills 公共服务化',
+      host: 'node-03',
+      agent: 'Claude Code',
+      parent: '',
+      parentLabel: '',
+      metaLine: 'node-03 · Claude Code',
+      statusMetaLine: '已完成 · node-03 · Claude Code',
+      detail: '',
+    },
   )
   assert.deepEqual(
     formatCardText('Done: ZGCAI-Common-AI-Skills 公共服务化', 'Claude Code · node-03', 'done', 'en'),
-    { status: 'Done', task: 'ZGCAI-Common-AI-Skills 公共服务化', host: 'node-03' },
+    {
+      status: 'Done',
+      time: '',
+      task: 'ZGCAI-Common-AI-Skills 公共服务化',
+      host: 'node-03',
+      agent: 'Claude Code',
+      parent: '',
+      parentLabel: '',
+      metaLine: 'node-03 · Claude Code',
+      statusMetaLine: 'Done · node-03 · Claude Code',
+      detail: '',
+    },
   )
   assert.deepEqual(
     formatCardText('Stopped with an error: Build pipeline', 'rate limit', 'failed', 'en', 'ci-runner-1'),
-    { status: 'Stopped with an error', task: 'Build pipeline', host: 'ci-runner-1' },
+    {
+      status: 'Stopped with an error',
+      time: '',
+      task: 'Build pipeline',
+      host: 'ci-runner-1',
+      agent: '',
+      parent: '',
+      parentLabel: '',
+      metaLine: 'ci-runner-1',
+      statusMetaLine: 'Stopped with an error · ci-runner-1',
+      detail: 'rate limit',
+    },
   )
   assert.deepEqual(
     formatCardText('3 个任务在等你', '', 'needs', 'zh-CN'),
-    { status: '需要你', task: '3 个任务在等你', host: '' },
+    {
+      status: '需要你',
+      time: '',
+      task: '3 个任务在等你',
+      host: '',
+      agent: '',
+      parent: '',
+      parentLabel: '',
+      metaLine: '',
+      statusMetaLine: '需要你',
+      detail: '',
+    },
   )
+
+  // Explicit new payload fields (task, host, agent, parent, detail, at) override legacy truncation
+  assert.deepEqual(
+    formatCardText(
+      '已完成：ZGCAI-Agent-Platform 多开…',
+      '已完成\nClaude Code · prod-dev-box',
+      'done',
+      'zh-CN',
+      'prod-dev-box',
+      {
+        task: 'ZGCAI-Agent-Platform 多开发者协作与权限重构',
+        agent: 'Claude Code',
+        parent: '主架构评审',
+        detail: '已补齐全部 18 个单测并验证深浅色模式与移动端排版无溢出。',
+        at: tNow - 125_000,
+        now: tNow,
+      },
+    ),
+    {
+      status: '已完成',
+      time: '2 分钟前',
+      task: 'ZGCAI-Agent-Platform 多开发者协作与权限重构',
+      host: 'prod-dev-box',
+      agent: 'Claude Code',
+      parent: '主架构评审',
+      parentLabel: '父会话：主架构评审',
+      metaLine: 'prod-dev-box · Claude Code · 父会话：主架构评审',
+      statusMetaLine: '已完成 · prod-dev-box · Claude Code · 父会话：主架构评审',
+      detail: '已补齐全部 18 个单测并验证深浅色模式与移动端排版无溢出。',
+    },
+  )
+  assert.deepEqual(
+    formatCardText(
+      'Approval needed: API refactor',
+      '',
+      'needs',
+      'en',
+      'prod-dev-box',
+      {
+        task: 'API refactor & streaming alert card',
+        agent: 'Codex',
+        parent: 'Main orchestrator',
+        detail: 'Codex wants to run: go test ./internal/...',
+        at: tNow - 10_000,
+        now: tNow,
+      },
+    ),
+    {
+      status: 'Needs you',
+      time: 'just now',
+      task: 'API refactor & streaming alert card',
+      host: 'prod-dev-box',
+      agent: 'Codex',
+      parent: 'Main orchestrator',
+      parentLabel: 'Parent: Main orchestrator',
+      metaLine: 'prod-dev-box · Codex · Parent: Main orchestrator',
+      statusMetaLine: 'Needs you · prod-dev-box · Codex · Parent: Main orchestrator',
+      detail: 'Codex wants to run: go test ./internal/...',
+    },
+  )
+
+  // Mobile swipe-to-dismiss gesture thresholds (horizontal or upward only)
+  assert.equal(evaluateSwipeDismiss(70, 10), 'horizontal')
+  assert.equal(evaluateSwipeDismiss(-70, 5), 'horizontal')
+  assert.equal(evaluateSwipeDismiss(5, -45), 'up')
+  assert.equal(evaluateSwipeDismiss(5, 80), null, 'downward swipe does not dismiss')
+  assert.equal(evaluateSwipeDismiss(30, 5), null, 'short horizontal drag snaps back')
+  assert.equal(evaluateSwipeDismiss(0, -20), null, 'short upward drag snaps back')
+  assert.deepEqual(computeSwipeOffset(4, -3), { x: 0, y: 0, active: false })
+  assert.deepEqual(computeSwipeOffset(28, 6), { x: 28, y: 0, active: true })
+  assert.deepEqual(computeSwipeOffset(4, -22), { x: 0, y: -22, active: true })
+  assert.deepEqual(computeSwipeOffset(4, 24), { x: 0, y: 0, active: false })
+
+  // Sub-agent legacy body context extraction (both zh-CN and en)
+  assert.deepEqual(
+    parseAlertBodyContext('Codex 要运行命令：npm test\n由「主任务」派出 · Codex · gpu-02', 'WP2'),
+    { host: 'gpu-02', agent: 'Codex', parent: '主任务', detail: 'Codex 要运行命令：npm test' },
+  )
+  assert.deepEqual(
+    parseAlertBodyContext("Started by 'Main' · Claude Code · dev-box", 'API docs'),
+    { host: 'dev-box', agent: 'Claude Code', parent: 'Main', detail: '' },
+  )
+  // Single-line prose with " · " (no known agent or parent) stays as detail, not misparsed as context
+  assert.deepEqual(
+    parseAlertBodyContext('完成 3 项改动 · 耗时 12s', 'WP2'),
+    { host: '', agent: '', parent: '', detail: '完成 3 项改动 · 耗时 12s' },
+  )
+
+  // Relative time formatting (zh-CN & en) and missing/invalid timestamps
+  assert.equal(formatRelativeTime(undefined, tNow, 'zh-CN'), '')
+  assert.equal(formatRelativeTime(0, tNow, 'en'), '')
+  assert.equal(formatRelativeTime(tNow + 5000, tNow, 'zh-CN'), '刚刚')
+  assert.equal(formatRelativeTime(tNow - 45_000, tNow, 'zh-CN'), '刚刚')
+  assert.equal(formatRelativeTime(tNow - 45_000, tNow, 'en'), 'just now')
+  assert.equal(formatRelativeTime(tNow - 120_000, tNow, 'zh-CN'), '2 分钟前')
+  assert.equal(formatRelativeTime(tNow - 120_000, tNow, 'en'), '2 min ago')
+  assert.equal(formatRelativeTime(tNow - 7_200_000, tNow, 'zh-CN'), '2 小时前')
+  assert.equal(formatRelativeTime(tNow - 7_200_000, tNow, 'en'), '2 h ago')
+  assert.equal(formatRelativeTime(tNow - 172_800_000, tNow, 'zh-CN'), '2 天前')
+  assert.equal(formatRelativeTime(tNow - 172_800_000, tNow, 'en'), '2 d ago')
+  assert.equal(formatParentLabel('主会话', 'zh-CN'), '父会话：主会话')
+  assert.equal(formatParentLabel('Main', 'en'), 'Parent: Main')
+  assert.equal(formatParentLabel('', 'zh-CN'), '')
+
+  // resolveAlertFields + evaluateInPageAlert carry rich fields and default `at` to arrival time
+  const richPayload = {
+    title: 'Done: Build',
+    title_zh: '已完成：构建',
+    body: 'All passed\nClaude Code · prod-1',
+    body_zh: '全部通过\nClaude Code · prod-1',
+    task: 'Build & Deploy Pipeline',
+    task_zh: '构建与发布流水线',
+    host: 'prod-1',
+    agent: 'Claude Code',
+    agent_zh: 'Claude Code',
+    parent: 'Release Manager',
+    parent_zh: '发布主会话',
+    detail: 'All 42 tests passed and image built cleanly.',
+    detail_zh: '全部 42 个测试通过，镜像构建完成。',
+    url: '/agents?s=s1&pane=p1',
+    tag: 'rich-1',
+    seq: 1001,
+    kind: 'done',
+  }
+  assert.deepEqual(resolveAlertFields(richPayload, 'zh-CN'), {
+    title: '已完成：构建',
+    body: '全部通过\nClaude Code · prod-1',
+    task: '构建与发布流水线',
+    host: 'prod-1',
+    agent: 'Claude Code',
+    parent: '发布主会话',
+    detail: '全部 42 个测试通过，镜像构建完成。',
+  })
+  const evalRich = evaluateInPageAlert(richPayload, {
+    lang: 'zh-CN',
+    isCovered: () => false,
+    dismissed: createDismissedAlertMemory(),
+    seen: createDismissedAlertMemory(),
+    now: tNow,
+  })
+  assert.equal(evalRich.action, 'show')
+  assert.equal(evalRich.item.task, '构建与发布流水线')
+  assert.equal(evalRich.item.host, 'prod-1')
+  assert.equal(evalRich.item.agent, 'Claude Code')
+  assert.equal(evalRich.item.parent, '发布主会话')
+  assert.equal(evalRich.item.detail, '全部 42 个测试通过，镜像构建完成。')
+  assert.equal(evalRich.item.at, tNow, 'missing payload.at falls back to arrival timestamp')
+
+  const evalWithAt = evaluateInPageAlert({ ...richPayload, tag: 'rich-2', seq: 1002, at: tNow - 60_000 }, {
+    lang: 'en',
+    isCovered: () => false,
+    dismissed: createDismissedAlertMemory(),
+    seen: createDismissedAlertMemory(),
+    now: tNow,
+  })
+  assert.equal(evalWithAt.item.at, tNow - 60_000)
+  assert.equal(evalWithAt.item.detail, 'All 42 tests passed and image built cleanly.')
+  assert.equal(evalWithAt.item.parent, 'Release Manager')
 
   // resolveAlertText picks zh fields for zh-CN and English fields for en
   const bilingual = {
@@ -395,11 +617,14 @@ const appCssSource = readFileSync(
   assert.ok(inPageSource.includes('isAlertCoveredByTargets'), 'InPageAlerts evaluates full target list on summary alerts')
   assert.ok(inPageSource.includes('onPushAlertDismiss'), 'InPageAlerts listens for server-side WS alert_dismiss')
   assert.ok(
-    inPageSource.includes("t('push.inpageView')") &&
+    !inPageSource.includes('inpage-card-view') &&
+      !inPageSource.includes('inpage-card-more') &&
       !inPageSource.includes('inpage-card-bar') &&
       !inPageSource.includes('inpage-menu-bar') &&
-      !appCssSource.includes('inpage-card-bar'),
-    'Card renders View action label without a thick left status bar',
+      !appCssSource.includes('inpage-card-bar') &&
+      inPageSource.includes('inpage-more-toggle') &&
+      inPageSource.includes('inpage-card-hover-view'),
+    'Card uses whole-card click with hover-only View link and in-card expandable overflow list (no colored View button or external +N pill)',
   )
   assert.ok(
     inPageSource.includes('onPointerEnter=') &&
@@ -417,30 +642,107 @@ const appCssSource = readFileSync(
   const inpageStart = appCssSource.indexOf('/* In-page agent alerts')
   const inpageEnd = appCssSource.indexOf('/* Host helper daemon section')
   const css = appCssSource.slice(inpageStart, inpageEnd)
-  assert.ok(css.includes('width: min(364px,'), 'Desktop card width is 364px (within 340-380px)')
-  assert.ok(!css.includes('width: 3px;') && css.includes('--inpage-tone: var(--warn);') && css.includes('--inpage-tone: var(--danger);') && css.includes('--inpage-tone: var(--ok);'), 'Status tones use warn/danger/ok tokens without a thick left bar')
-  assert.ok(css.includes('box-shadow: var(--shadow-pop);'), 'Card uses elevated shadow token')
-  assert.ok(!css.includes('infinite'), 'No repeated pulsing or blinking animations')
+  assert.ok(css.includes('width: min(400px,'), 'Desktop & tablet landscape card width is 400px (within 380-420px)')
   assert.ok(
-    css.includes('@media (max-width: 759.98px)') &&
-      !css.includes('.inpage-alerts { display: none; }') &&
-      css.includes('+ 16px'),
-    'Narrow/phone viewports show full-width card with 16px side margins',
+    css.includes('background: var(--surface);') &&
+      css.includes('border: 1px solid var(--line-strong);') &&
+      css.includes('box-shadow: var(--shadow-pop);') &&
+      !css.includes('--inpage-tone') &&
+      !css.includes('var(--ok)'),
+    'Neutral popover surface & border with no status background/border tinting and no green done styling',
   )
   assert.ok(
-    css.includes('@media (max-width: 479.98px)') &&
-      css.includes('grid-column: 1 / -1;') &&
-      css.includes('text-overflow: ellipsis;'),
-    'Narrow screens prevent status/View overlap and give task name a full readable line',
+    css.includes('.inpage-ic.is-needs { color: var(--warn); }') &&
+      css.includes('.inpage-ic.is-failed { color: var(--danger); }') &&
+      css.includes('.inpage-ic.is-done { color: var(--fg-3); }'),
+    'Status expressed only via 16px icon color (amber/red/neutral gray)',
+  )
+  assert.ok(css.includes('-webkit-line-clamp: 2;') && css.includes('overflow-wrap: anywhere;'), 'Task and detail clamp cleanly to 2 lines without overflow')
+  assert.ok(!css.includes('infinite'), 'No repeated pulsing or blinking animations')
+  assert.ok(
+    css.includes('@media (min-width: 600px) and (max-width: 1023.98px) and (orientation: portrait)') &&
+      css.includes('width: min(380px,'),
+    'Tablet portrait uses 380px top-right card (within 360-400px)',
+  )
+  assert.ok(
+    css.includes('@media (max-width: 599.98px)') &&
+      !css.includes('.inpage-alerts { display: none; }') &&
+      css.includes('+ 12px'),
+    'Phone portrait shows full-width top banner with 12px side margins',
+  )
+  assert.ok(
+    css.includes('@media (max-height: 500px)') &&
+      css.includes('width: min(360px,'),
+    'Phone landscape shows compact top-right card (max 360px wide)',
   )
   assert.ok(
     css.includes('overflow-y: auto;') &&
       css.includes('100dvh') &&
-      css.includes('env(safe-area-inset-bottom, 0px)'),
-    'Expanded overflow menu bounds height to remaining viewport with internal scroll',
+      css.includes('env(safe-area-inset-bottom, 0px)') &&
+      css.includes('min-height: 44px;') &&
+      !css.includes('- 200px)'),
+    'Expanded in-card list bounds height to remaining viewport with a >=1-row floor and scrollable card fallback',
   )
-  assert.ok(css.includes('@media (pointer: coarse)') && css.includes('44px'), 'Coarse pointer enforces >= 44px touch targets')
-  assert.ok(css.includes('@media (prefers-reduced-motion: reduce)'), 'Reduced motion disables slide/fade animation')
+  assert.ok(css.includes('width: 44px;') && css.includes('height: 44px;') && css.includes('@media (pointer: coarse)'), 'Close button and coarse touch targets enforce >= 44px hit areas')
+  assert.ok(css.includes('@media (prefers-reduced-motion: reduce)'), 'Reduced motion disables enter/leave animation')
+}
+
+// 10. Accessible names include alert status for both main card (incl. phone
+//     portrait where visual meta is hidden) and expanded overflow list items.
+{
+  const {
+    formatCardText,
+    formatCardAccessibleLabel,
+    formatOverflowAccessibleLabel,
+  } = logicMod
+
+  const tNow = 1_733_110_120_000
+  for (const [kind, zhStatus, enStatus] of [
+    ['needs', '需要你', 'Needs you'],
+    ['failed', '出错停止', 'Stopped with an error'],
+    ['done', '已完成', 'Done'],
+  ]) {
+    const zhCard = formatCardText('同名任务', '详细信息\nClaude Code · prod-1', kind, 'zh-CN', 'prod-1', {
+      task: '同名任务',
+      agent: 'Claude Code',
+      detail: '详细信息',
+      at: tNow - 5_000,
+      now: tNow,
+    })
+    const zhMain = formatCardAccessibleLabel(zhCard)
+    const zhRow = formatOverflowAccessibleLabel(zhCard)
+    assert.ok(zhMain.includes(zhStatus) && zhMain.includes('同名任务') && zhMain.includes('详细信息'), `zh main aria-label includes status for ${kind}: ${zhMain}`)
+    assert.ok(zhRow.includes(zhStatus) && zhRow.includes('同名任务') && zhRow.includes('刚刚'), `zh overflow aria-label includes status for ${kind}: ${zhRow}`)
+
+    const enCard = formatCardText('Same Task', 'Detail line\nCodex · prod-1', kind, 'en', 'prod-1', {
+      task: 'Same Task',
+      agent: 'Codex',
+      detail: 'Detail line',
+      at: tNow - 5_000,
+      now: tNow,
+    })
+    const enMain = formatCardAccessibleLabel(enCard)
+    const enRow = formatOverflowAccessibleLabel(enCard)
+    assert.ok(enMain.includes(enStatus) && enMain.includes('Same Task') && enMain.includes('Detail line'), `en main aria-label includes status for ${kind}: ${enMain}`)
+    assert.ok(enRow.includes(enStatus) && enRow.includes('Same Task') && enRow.includes('just now'), `en overflow aria-label includes status for ${kind}: ${enRow}`)
+  }
+
+  // Same task name across different statuses must produce distinct accessible names.
+  const rowNames = ['needs', 'failed', 'done'].map((kind) =>
+    formatOverflowAccessibleLabel(
+      formatCardText('同名任务', '', kind, 'zh-CN', '', { task: '同名任务', at: tNow, now: tNow }),
+    ),
+  )
+  assert.equal(new Set(rowNames).size, 3, 'overflow accessible names distinguish needs/failed/done')
+
+  // InPageAlerts wires aria-label on both main card button and overflow row buttons.
+  assert.ok(
+    inPageSource.includes('aria-label={headAriaLabel}') &&
+      inPageSource.includes('aria-label={itemAriaLabel}') &&
+      inPageSource.includes('formatCardAccessibleLabel(') &&
+      inPageSource.includes('formatOverflowAccessibleLabel('),
+    'InPageAlerts sets explicit aria-label with status on both main card and overflow rows',
+  )
 }
 
 // 8. Summary alert suppression against parent WaitingSubagentsBar targets:
