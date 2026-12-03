@@ -76,6 +76,8 @@ const appCssSource = readFileSync(
     resolveAlertText,
     resolveAlertFields,
     evaluateInPageAlert,
+    evaluateSwipeDismiss,
+    computeSwipeOffset,
     createDismissedAlertMemory,
   } = logicMod
 
@@ -127,6 +129,7 @@ const appCssSource = readFileSync(
       parent: '',
       parentLabel: '',
       metaLine: 'gpu-01 · Claude Code',
+      statusMetaLine: '需要你 · gpu-01 · Claude Code',
       detail: '运行 npm test',
     },
   )
@@ -141,6 +144,7 @@ const appCssSource = readFileSync(
       parent: '',
       parentLabel: '',
       metaLine: 'node-03 · Claude Code',
+      statusMetaLine: '已完成 · node-03 · Claude Code',
       detail: '',
     },
   )
@@ -155,6 +159,7 @@ const appCssSource = readFileSync(
       parent: '',
       parentLabel: '',
       metaLine: 'node-03 · Claude Code',
+      statusMetaLine: 'Done · node-03 · Claude Code',
       detail: '',
     },
   )
@@ -169,6 +174,7 @@ const appCssSource = readFileSync(
       parent: '',
       parentLabel: '',
       metaLine: 'ci-runner-1',
+      statusMetaLine: 'Stopped with an error · ci-runner-1',
       detail: 'rate limit',
     },
   )
@@ -183,6 +189,7 @@ const appCssSource = readFileSync(
       parent: '',
       parentLabel: '',
       metaLine: '',
+      statusMetaLine: '需要你',
       detail: '',
     },
   )
@@ -213,6 +220,7 @@ const appCssSource = readFileSync(
       parent: '主架构评审',
       parentLabel: '父会话：主架构评审',
       metaLine: 'prod-dev-box · Claude Code · 父会话：主架构评审',
+      statusMetaLine: '已完成 · prod-dev-box · Claude Code · 父会话：主架构评审',
       detail: '已补齐全部 18 个单测并验证深浅色模式与移动端排版无溢出。',
     },
   )
@@ -241,9 +249,22 @@ const appCssSource = readFileSync(
       parent: 'Main orchestrator',
       parentLabel: 'Parent: Main orchestrator',
       metaLine: 'prod-dev-box · Codex · Parent: Main orchestrator',
+      statusMetaLine: 'Needs you · prod-dev-box · Codex · Parent: Main orchestrator',
       detail: 'Codex wants to run: go test ./internal/...',
     },
   )
+
+  // Mobile swipe-to-dismiss gesture thresholds (horizontal or upward only)
+  assert.equal(evaluateSwipeDismiss(70, 10), 'horizontal')
+  assert.equal(evaluateSwipeDismiss(-70, 5), 'horizontal')
+  assert.equal(evaluateSwipeDismiss(5, -45), 'up')
+  assert.equal(evaluateSwipeDismiss(5, 80), null, 'downward swipe does not dismiss')
+  assert.equal(evaluateSwipeDismiss(30, 5), null, 'short horizontal drag snaps back')
+  assert.equal(evaluateSwipeDismiss(0, -20), null, 'short upward drag snaps back')
+  assert.deepEqual(computeSwipeOffset(4, -3), { x: 0, y: 0, active: false })
+  assert.deepEqual(computeSwipeOffset(28, 6), { x: 28, y: 0, active: true })
+  assert.deepEqual(computeSwipeOffset(4, -22), { x: 0, y: -22, active: true })
+  assert.deepEqual(computeSwipeOffset(4, 24), { x: 0, y: 0, active: false })
 
   // Sub-agent legacy body context extraction (both zh-CN and en)
   assert.deepEqual(
@@ -596,11 +617,14 @@ const appCssSource = readFileSync(
   assert.ok(inPageSource.includes('isAlertCoveredByTargets'), 'InPageAlerts evaluates full target list on summary alerts')
   assert.ok(inPageSource.includes('onPushAlertDismiss'), 'InPageAlerts listens for server-side WS alert_dismiss')
   assert.ok(
-    inPageSource.includes("t('push.inpageView')") &&
+    !inPageSource.includes('inpage-card-view') &&
+      !inPageSource.includes('inpage-card-more') &&
       !inPageSource.includes('inpage-card-bar') &&
       !inPageSource.includes('inpage-menu-bar') &&
-      !appCssSource.includes('inpage-card-bar'),
-    'Card renders View action label without a thick left status bar',
+      !appCssSource.includes('inpage-card-bar') &&
+      inPageSource.includes('inpage-more-toggle') &&
+      inPageSource.includes('inpage-card-hover-view'),
+    'Card uses whole-card click with hover-only View link and in-card expandable overflow list (no colored View button or external +N pill)',
   )
   assert.ok(
     inPageSource.includes('onPointerEnter=') &&
@@ -618,30 +642,47 @@ const appCssSource = readFileSync(
   const inpageStart = appCssSource.indexOf('/* In-page agent alerts')
   const inpageEnd = appCssSource.indexOf('/* Host helper daemon section')
   const css = appCssSource.slice(inpageStart, inpageEnd)
-  assert.ok(css.includes('width: min(420px,'), 'Desktop card width is 420px (within 400-440px)')
-  assert.ok(!css.includes('width: 3px;') && css.includes('--inpage-tone: var(--warn);') && css.includes('--inpage-tone: var(--danger);') && css.includes('--inpage-tone: var(--ok);'), 'Status tones use warn/danger/ok tokens without a thick left bar')
-  assert.ok(css.includes('var(--inpage-shadow-drop)') && css.includes('box-shadow:'), 'Card uses elevated shadow')
-  assert.ok(css.includes('-webkit-line-clamp: 2;') && css.includes('-webkit-line-clamp: 3;'), 'Task clamps to 2 lines and detail clamps to 3 lines')
-  assert.ok(!css.includes('infinite'), 'No repeated pulsing or blinking animations')
+  assert.ok(css.includes('width: min(400px,'), 'Desktop & tablet landscape card width is 400px (within 380-420px)')
   assert.ok(
-    css.includes('@media (max-width: 759.98px)') &&
-      !css.includes('.inpage-alerts { display: none; }') &&
-      css.includes('+ 16px'),
-    'Narrow/phone viewports show full-width card with 16px side margins',
+    css.includes('background: var(--surface);') &&
+      css.includes('border: 1px solid var(--line-strong);') &&
+      css.includes('box-shadow: var(--shadow-pop);') &&
+      !css.includes('--inpage-tone') &&
+      !css.includes('var(--ok)'),
+    'Neutral popover surface & border with no status background/border tinting and no green done styling',
   )
   assert.ok(
-    css.includes('@media (max-width: 479.98px)') &&
-      css.includes('overflow-wrap: anywhere;'),
-    'Narrow screens prevent overlap and wrap long words cleanly without overflow',
+    css.includes('.inpage-ic.is-needs { color: var(--warn); }') &&
+      css.includes('.inpage-ic.is-failed { color: var(--danger); }') &&
+      css.includes('.inpage-ic.is-done { color: var(--fg-3); }'),
+    'Status expressed only via 16px icon color (amber/red/neutral gray)',
+  )
+  assert.ok(css.includes('-webkit-line-clamp: 2;') && css.includes('overflow-wrap: anywhere;'), 'Task and detail clamp cleanly to 2 lines without overflow')
+  assert.ok(!css.includes('infinite'), 'No repeated pulsing or blinking animations')
+  assert.ok(
+    css.includes('@media (min-width: 600px) and (max-width: 1023.98px) and (orientation: portrait)') &&
+      css.includes('width: min(380px,'),
+    'Tablet portrait uses 380px top-right card (within 360-400px)',
+  )
+  assert.ok(
+    css.includes('@media (max-width: 599.98px)') &&
+      !css.includes('.inpage-alerts { display: none; }') &&
+      css.includes('+ 12px'),
+    'Phone portrait shows full-width top banner with 12px side margins',
+  )
+  assert.ok(
+    css.includes('@media (max-height: 500px)') &&
+      css.includes('width: min(360px,'),
+    'Phone landscape shows compact top-right card (max 360px wide)',
   )
   assert.ok(
     css.includes('overflow-y: auto;') &&
       css.includes('100dvh') &&
       css.includes('env(safe-area-inset-bottom, 0px)'),
-    'Expanded overflow menu bounds height to remaining viewport with internal scroll',
+    'Expanded in-card list bounds height to remaining viewport with internal scroll',
   )
-  assert.ok(css.includes('@media (pointer: coarse)') && css.includes('44px'), 'Coarse pointer enforces >= 44px touch targets')
-  assert.ok(css.includes('@media (prefers-reduced-motion: reduce)'), 'Reduced motion disables slide/fade animation')
+  assert.ok(css.includes('width: 44px;') && css.includes('height: 44px;') && css.includes('@media (pointer: coarse)'), 'Close button and coarse touch targets enforce >= 44px hit areas')
+  assert.ok(css.includes('@media (prefers-reduced-motion: reduce)'), 'Reduced motion disables enter/leave animation')
 }
 
 // 8. Summary alert suppression against parent WaitingSubagentsBar targets:

@@ -381,6 +381,7 @@ export interface FormattedAlertCard {
   parent: string
   parentLabel: string
   metaLine: string
+  statusMetaLine: string
   detail: string
 }
 
@@ -388,8 +389,8 @@ export interface FormattedAlertCard {
 //   - status: localized status word ("需要你" / "出错停止" / "已完成", etc.)
 //   - time: relative timestamp ("刚刚" / "2 分钟前" / "just now", etc.)
 //   - task: full agent/task name (up to 2 lines in UI; summary titles kept intact)
-//   - host / agent / parent / parentLabel / metaLine: second info row
-//   - detail: 1-3 line summary (waiting reason, error reason, or done reply digest)
+//   - host / agent / parent / parentLabel / metaLine / statusMetaLine: muted metadata row
+//   - detail: 1-2 line summary (waiting reason, error reason, or done reply digest)
 export function formatCardText(
   title: string,
   body: string | undefined,
@@ -409,9 +410,36 @@ export function formatCardText(
   const parent = (extra?.parent || '').trim() || parsed.parent
   const parentLabel = formatParentLabel(parent, lang)
   const metaLine = [host, agent, parentLabel].filter(Boolean).join(' · ')
+  const statusMetaLine = [status, host, agent, parentLabel].filter(Boolean).join(' · ')
   const detail = (extra?.detail || '').trim() || parsed.detail
   const time = formatRelativeTime(extra?.at, extra?.now ?? Date.now(), lang)
-  return { status, time, task, host, agent, parent, parentLabel, metaLine, detail }
+  return { status, time, task, host, agent, parent, parentLabel, metaLine, statusMetaLine, detail }
+}
+
+export const INPAGE_SWIPE_X_PX = 56
+export const INPAGE_SWIPE_UP_PX = 36
+
+export type SwipeDismissDirection = 'horizontal' | 'up' | null
+
+// evaluateSwipeDismiss determines whether a touch/pointer drag on a mobile
+// alert banner crossed the dismiss threshold (swipe left/right or swipe up).
+export function evaluateSwipeDismiss(dx: number, dy: number): SwipeDismissDirection {
+  const ax = Math.abs(dx)
+  const ay = Math.abs(dy)
+  if (ax >= INPAGE_SWIPE_X_PX && ax >= ay * 1.2) return 'horizontal'
+  if (dy <= -INPAGE_SWIPE_UP_PX && ay >= ax * 1.2) return 'up'
+  return null
+}
+
+// computeSwipeOffset clamps live drag feedback to the dominant axis (left/right
+// or upward only, never dragging downward over page content).
+export function computeSwipeOffset(dx: number, dy: number): { x: number; y: number; active: boolean } {
+  const ax = Math.abs(dx)
+  const ay = Math.abs(dy)
+  if (ax < 8 && ay < 8) return { x: 0, y: 0, active: false }
+  if (ax >= ay) return { x: dx, y: 0, active: true }
+  if (dy < 0) return { x: 0, y: dy, active: true }
+  return { x: 0, y: 0, active: false }
 }
 
 // formatPillLabel renders a compact single-line label (also used for accessible
