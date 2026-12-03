@@ -8,6 +8,8 @@ export interface WaitingSubagentsBarProps {
   items: readonly WaitingChildCandidate[]
   canSplit: boolean
   onSplit?: (key: string) => void
+  open?: boolean
+  onOpenChange?: (open: boolean) => void
 }
 
 // In-page banner shown directly above a parent conversation's composer when
@@ -17,12 +19,19 @@ export interface WaitingSubagentsBarProps {
 //   that expands upward to list each waiting sub-agent with its wait-kind badge and actions.
 // - Copy comes strictly from the shared askTextData.json table via askText.ts.
 // - Shown immediately regardless of notification settings' subagent push delay.
-export function WaitingSubagentsBar({ items, canSplit, onSplit }: WaitingSubagentsBarProps) {
-  const [open, setOpen] = useState(false)
+export function WaitingSubagentsBar({ items, canSplit, onSplit, open: openProp, onOpenChange }: WaitingSubagentsBarProps) {
+  const [localOpen, setLocalOpen] = useState(false)
   const many = items.length > 1
+  const controlled = openProp !== undefined
+  const open = controlled ? openProp : localOpen
+  const setOpen = (next: boolean) => {
+    if (!controlled) setLocalOpen(next)
+    onOpenChange?.(next)
+  }
 
   useEffect(() => {
     if (!many) setOpen(false)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [many])
 
   if (items.length === 0) return null
@@ -74,7 +83,7 @@ export function WaitingSubagentsBar({ items, canSplit, onSplit }: WaitingSubagen
         className="convo-subwait-head"
         aria-expanded={open}
         aria-label={t('convo.subwait.toggle')}
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => setOpen(!open)}
       >
         <span className="convo-subwait-ic" aria-hidden="true">
           <Bell size={15} strokeWidth={1.9} />
