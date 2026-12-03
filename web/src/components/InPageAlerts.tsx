@@ -290,8 +290,10 @@ export function InPageAlerts({ userId }: { userId?: number }) {
   const headItem = items[0]
   const headId = headItem?.id
   const headKind = headItem?.kind
+  // (A new head under a mouse still resting on the card: no pointerenter comes
+  // again, so keep the pause while the pointer is really over it.)
   useEffect(() => {
-    setHovered(false)
+    setHovered(!!rootRef.current?.matches(':hover') && canDeviceHover())
   }, [headId])
   useEffect(() => {
     if (focused && rootRef.current && !rootRef.current.contains(document.activeElement)) {
