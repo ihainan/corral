@@ -1748,12 +1748,10 @@ export function resolveWorkingSince(
 export interface HerdrSummaryFingerprintInput {
   paneId: string
   session?: string
-  status: string
   rawStatus: string
   lost?: boolean
   since?: number
   round?: number
-  bg?: string
   rawBg?: string
   bgN?: number
   bgSince?: number
@@ -1769,20 +1767,18 @@ export interface HerdrSummaryFingerprintInput {
   bgAgentList?: readonly { id?: string; what?: string; since?: number; agent?: string; task?: string; cmd?: string }[]
 }
 
-// Deterministic content fingerprint of every sidebar-relevant field of a herdr
-// agent summary, including all displayed bg_cmd_list / bg_agent_list item
-// attributes (since/title/desc/out, task/agent/cmd/what/id). Any change
-// produces a different string and advances the monotonic summary generation.
+// Deterministic content fingerprint of every server-reported field of a herdr
+// agent summary (excluding client-local derivations like `ackBg`-adjusted
+// status/bg), including all displayed bg_cmd_list / bg_agent_list item
+// attributes (since/title/desc/out, task/agent/cmd/what/id).
 export function herdrSummaryFingerprint(input: HerdrSummaryFingerprintInput): string {
   return JSON.stringify([
     input.paneId,
     input.session ?? '',
-    input.status,
     input.rawStatus,
     input.lost ? 1 : 0,
     input.since ?? 0,
     input.round ?? 0,
-    input.bg ?? '',
     input.rawBg ?? '',
     input.bgN ?? 0,
     input.bgSince ?? 0,
@@ -1852,29 +1848,40 @@ export const OPTIMISTIC_RENAME_TTL_MS = 60_000
 export interface PendingRenameTitle {
   title: string
   until: number
+  /** Bound log session id when `/rename` was sent; changing sessions (e.g. `/clear`) drops it. */
+  session?: string
 }
 
 // Resolve whether a conversation log title should be exposed in the cached
 // summary:
-// 1. While a local `/rename` optimistic title is pending (within 60s and not
-//    yet echoed by the log), preserve the optimistic title so an immediate
-//    stale log read never overwrites sidebar/tab titles, unless herdr's pane
-//    title changed externally to a different name.
+// 1. While a local `/rename` optimistic title is pending (same bound log
+//    session, within 60s, not yet echoed by the log), preserve the optimistic
+//    title so an immediate stale log read never overwrites sidebar/tab titles,
+//    unless herdr's pane title changed externally to a different name.
 // 2. Otherwise, if herdr's pane title changed externally while the log's own
 //    title stayed unchanged, treat that old log title as superseded until the
 //    log records a different title.
 export function resolveKeptLogTitle(opts: {
   rawTitle?: string
   paneTitle?: string
+  session?: string
   now?: number
   pendingRename?: PendingRenameTitle
   prev?: { rawTitle?: string; paneTitle?: string; supersededTitle?: string }
 }): { title?: string; supersededTitle?: string; pendingRename?: PendingRenameTitle } {
   const raw = opts.rawTitle || undefined
   const now = opts.now ?? Date.now()
-  const pending = opts.pendingRename && opts.pendingRename.title && now < opts.pendingRename.until
-    ? opts.pendingRename
-    : undefined
+  const sessionMismatch =
+    !!opts.pendingRename?.session &&
+    opts.session !== undefined &&
+    opts.session !== opts.pendingRename.session
+  const pending =
+    opts.pendingRename &&
+    opts.pendingRename.title &&
+    !sessionMismatch &&
+    now < opts.pendingRename.until
+      ? opts.pendingRename
+      : undefined
   if (pending) {
     if (raw === pending.title) {
       return { title: raw, supersededTitle: undefined, pendingRename: undefined }

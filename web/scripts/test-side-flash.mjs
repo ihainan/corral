@@ -220,12 +220,10 @@ const row = (partial) => ({
   const baseHerdr = {
     paneId: 'p1',
     session: 's1',
-    status: 'idle',
     rawStatus: 'idle',
     lost: false,
     since: 1_700_000_000_000,
     round: 1,
-    bg: '',
     rawBg: '',
     bgN: 0,
     bgSince: 1_700_000_000_000,
@@ -243,7 +241,55 @@ const row = (partial) => ({
   const fpA = herdrSummaryFingerprint(baseHerdr)
   const gen1 = tracker.observe('k1', fpA)
   assert.equal(gen1, 1)
-  assert.equal(tracker.observe('k1', fpA), 1, 'identical fingerprint keeps same generation')
+  // Repeated renders/reads of the same summary never advance generation.
+  for (let i = 0; i < 5; i++) {
+    assert.equal(tracker.current('k1'), 1)
+    assert.equal(tracker.observe('k1', fpA), 1, 'identical summary keeps same generation')
+  }
+
+  // ackBg only alters client-local derived status ('done' -> 'idle' on stale bg);
+  // herdrSummaryFingerprint operates on raw server fields, and herdrRowGen is
+  // strictly read-only (never calls observe during render/reads), so ackBg
+  // never invalidates a valid cache snapshot.
+  const staleBgRaw = {
+    ...baseHerdr,
+    rawStatus: 'done',
+    rawBg: 'running',
+    bgN: 1,
+    bgSince: 1_699_990_000_000,
+    bgCmds: 0,
+    bgCmdTasks: [],
+    bgCmdList: [],
+  }
+  const staleBgFp = herdrSummaryFingerprint(staleBgRaw)
+  const staleGen = tracker.observe('k-ack', staleBgFp)
+  assert.equal(staleGen, 1)
+  const staleBgKept = {
+    herdrGen: staleGen,
+    available: true,
+    bind: { pane: 'p1', pid: 10, start: 1, session: 's1', agent: 'claude' },
+    agentStatus: 'idle',
+    title: 'Long Bg Session',
+    endedCmds: [{ id: 'end-bg', what: 'done cmd', status: 'done' }],
+  }
+  // Even after ackBg locally flips derived status, reading generation returns 1
+  // and receiving the same raw herdr summary keeps generation at 1 -> cache stays valid!
+  assert.equal(tracker.current('k-ack'), 1)
+  assert.equal(tracker.observe('k-ack', herdrSummaryFingerprint(staleBgRaw)), 1)
+  const afterAckBg = resolveHerdrKeptOverlay({
+    herdr: { paneId: 'p1', session: 's1', lost: false, gen: tracker.current('k-ack') },
+    kept: staleBgKept,
+  })
+  assert.equal(afterAckBg.usable, true, 'cache must remain valid after ackBg when raw herdr summary is unchanged')
+  assert.equal(afterAckBg.cachedTitle, 'Long Bg Session')
+  assert.equal(afterAckBg.endedCmds?.length, 1)
+
+  const agentsSrcReadOnly = readSrc('../src/terminal/agents.ts')
+  assert.match(
+    agentsSrcReadOnly,
+    /export function herdrRowGen\([^)]*\): number \{\s*return herdrGens\.current\(r\.key\)\s*\}/,
+    'herdrRowGen must be a pure read-only lookup (never calling herdrGens.observe during render)',
+  )
 
   const kept = {
     herdrGen: gen1,
@@ -366,7 +412,6 @@ const row = (partial) => ({
   const baseHerdr = {
     paneId: 'p1',
     session: 's1',
-    status: 'idle',
     rawStatus: 'idle',
     lost: false,
     since: 1_700_000_000_000,
@@ -430,16 +475,18 @@ const row = (partial) => ({
     undefined,
   )
 
-  // Review P2 #3: Optimistic `/rename` title survives an immediate stale log
-  // read until the log echoes the renamed title or 60s elapse.
+  // Review P2 #3 & #2(d): Optimistic `/rename` title is bound to `bind.session`,
+  // survives an immediate stale log read for the same session until confirmed or
+  // 60s elapse, and is immediately discarded if `/clear` starts a new session.
   assert.equal(OPTIMISTIC_RENAME_TTL_MS, 60_000)
   const t0 = 1_700_000_000_000
-  const pending = { title: 'New Optimistic Title', until: t0 + OPTIMISTIC_RENAME_TTL_MS }
+  const pending = { title: 'New Optimistic Title', until: t0 + OPTIMISTIC_RENAME_TTL_MS, session: 's1' }
 
-  // Immediate refresh returns old log title 'Old Title' -> optimistic title MUST hold!
+  // Immediate refresh returns old log title 'Old Title' for SAME session 's1' -> optimistic title MUST hold!
   const staleLogAfterRename = resolveKeptLogTitle({
     rawTitle: 'Old Title',
     paneTitle: 'Old Pane Title',
+    session: 's1',
     now: t0 + 1_500,
     pendingRename: pending,
     prev: { rawTitle: 'Old Title', paneTitle: 'Old Pane Title' },
@@ -447,10 +494,36 @@ const row = (partial) => ({
   assert.equal(staleLogAfterRename.title, 'New Optimistic Title', 'stale log response must not overwrite optimistic /rename title')
   assert.deepEqual(staleLogAfterRename.pendingRename, pending)
 
-  // Once the CLI flushes the new title to the log, pendingRename confirms & clears.
+  // `/clear` starts a brand-new log session ('s2') in the same pane while pane
+  // title has not changed yet -> pendingRename for 's1' MUST be dropped immediately!
+  const clearedNewSession = resolveKeptLogTitle({
+    rawTitle: undefined,
+    paneTitle: 'Old Pane Title',
+    session: 's2',
+    now: t0 + 2_000,
+    pendingRename: pending,
+    prev: { rawTitle: 'Old Title', paneTitle: 'Old Pane Title' },
+  })
+  assert.equal(clearedNewSession.title, undefined, 'pending /rename from old session must not bleed into new /clear session')
+  assert.equal(clearedNewSession.pendingRename, undefined)
+
+  // Even if the new session already has its own title, old session's pendingRename is ignored.
+  const clearedWithOwnTitle = resolveKeptLogTitle({
+    rawTitle: 'Brand New Session Title',
+    paneTitle: 'Old Pane Title',
+    session: 's2',
+    now: t0 + 2_000,
+    pendingRename: pending,
+    prev: { rawTitle: 'Old Title', paneTitle: 'Old Pane Title' },
+  })
+  assert.equal(clearedWithOwnTitle.title, 'Brand New Session Title')
+  assert.equal(clearedWithOwnTitle.pendingRename, undefined)
+
+  // Once the CLI flushes the new title to the log for the same session, pendingRename confirms & clears.
   const confirmedRename = resolveKeptLogTitle({
     rawTitle: 'New Optimistic Title',
     paneTitle: 'New Optimistic Title',
+    session: 's1',
     now: t0 + 4_000,
     pendingRename: pending,
     prev: { rawTitle: 'Old Title', paneTitle: 'Old Pane Title' },
@@ -462,6 +535,7 @@ const row = (partial) => ({
   const expiredRename = resolveKeptLogTitle({
     rawTitle: 'Old Title',
     paneTitle: 'Old Pane Title',
+    session: 's1',
     now: t0 + OPTIMISTIC_RENAME_TTL_MS + 1,
     pendingRename: pending,
     prev: { rawTitle: 'Old Title', paneTitle: 'Old Pane Title' },
@@ -473,6 +547,7 @@ const row = (partial) => ({
   const externalOverridesPending = resolveKeptLogTitle({
     rawTitle: 'Old Title',
     paneTitle: 'Externally Renamed Elsewhere',
+    session: 's1',
     now: t0 + 2_000,
     pendingRename: pending,
     prev: { rawTitle: 'Old Title', paneTitle: 'Old Pane Title' },

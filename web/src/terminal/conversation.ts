@@ -484,6 +484,7 @@ function buildKeptSummary(
   const titleRes = resolveKeptLogTitle({
     rawTitle,
     paneTitle,
+    session: facts.bind?.session ?? '',
     now: at,
     pendingRename: pending ?? prev?.pendingRename,
     prev: prev ? { rawTitle: prev.rawTitle, paneTitle: prev.paneTitle, supersededTitle: prev.supersededTitle } : undefined,
@@ -555,15 +556,22 @@ function remember(
 }
 
 // Optimistically update the cached title immediately after an explicit local
-// `/rename` command and retain it as pending until the log echoes it or 60s
-// elapse (never called for external pane title changes).
-export function noteOptimisticConvoTitle(sessionId: string, pane: string | undefined, title: string, now = Date.now()) {
+// `/rename` command, bound to the log session (`bind.session`) so a subsequent
+// `/clear` into a new log session discards it immediately.
+export function noteOptimisticConvoTitle(
+  sessionId: string,
+  pane: string | undefined,
+  title: string,
+  bindSession?: string,
+  now = Date.now(),
+) {
   const key = keyOf(sessionId, pane)
   const nextTitle = title.trim() || undefined
   if (!nextTitle) return
-  const pending: PendingRenameTitle = { title: nextTitle, until: now + OPTIMISTIC_RENAME_TTL_MS }
-  pendingRenames.set(key, pending)
   const cur = kept.get(key)
+  const session = bindSession ?? cur?.summary.bind?.session
+  const pending: PendingRenameTitle = { title: nextTitle, until: now + OPTIMISTIC_RENAME_TTL_MS, session }
+  pendingRenames.set(key, pending)
   if (!cur) return
   const summary: KeptConvoState = { ...cur.summary, title: nextTitle }
   kept.set(key, {

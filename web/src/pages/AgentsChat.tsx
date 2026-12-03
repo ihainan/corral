@@ -4957,7 +4957,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         if (m && b.agent !== 'codex') {
           const nextName = m[1].trim()
           setTitleNow({ of: `${b.pane} ${b.session}`, title: nextName, until: Date.now() + OPTIMISTIC_RENAME_TTL_MS })
-          noteOptimisticConvoTitle(sid, cur.pane, nextName)
+          noteOptimisticConvoTitle(sid, cur.pane, nextName, b.session)
         }
         convo.refresh()
       },

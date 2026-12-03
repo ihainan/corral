@@ -513,16 +513,14 @@ export function titleRead(r: AgentRow): string | undefined {
 // A session as the last list read has it (null when it has none).
 export const knownSession = (id: string): SessionInfo | null => lastList?.find((x) => x.id === id) ?? null
 
-export function herdrRowFingerprint(r: Pick<AgentRow, 'a' | 'status' | 'lost' | 'bg'>): string {
+export function herdrRowFingerprint(r: Pick<AgentRow, 'a' | 'lost'>): string {
   return herdrSummaryFingerprint({
     paneId: r.a.pane_id,
     session: r.a.session,
-    status: r.status,
     rawStatus: r.a.status,
     lost: r.lost,
     since: r.a.since,
     round: r.a.round,
-    bg: r.bg,
     rawBg: r.a.bg,
     bgN: r.a.bg_n,
     bgSince: r.a.bg_since,
@@ -539,8 +537,11 @@ export function herdrRowFingerprint(r: Pick<AgentRow, 'a' | 'status' | 'lost' | 
   })
 }
 
-export function herdrRowGen(r: Pick<AgentRow, 'key' | 'a' | 'status' | 'lost' | 'bg'>): number {
-  return herdrGens.observe(r.key, herdrRowFingerprint(r))
+// Pure read-only lookup of a row's current summary generation. Generations
+// ONLY advance in observeHerdrGenerations() when a new session list arrives
+// (noteSessions / expectSession) — never during render or snapshot reads.
+export function herdrRowGen(r: Pick<AgentRow, 'key'>): number {
+  return herdrGens.current(r.key)
 }
 
 function observeHerdrGenerations(list: SessionInfo[]) {
