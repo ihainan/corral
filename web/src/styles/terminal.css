@@ -962,7 +962,7 @@ html.term-dark .overlay, html.term-dark .menu, html.term-dark .toast {
   --accent: #3b68dc; --accent-hover: #4470e0; --accent-text: #8fadf7; --accent-soft: rgba(74, 120, 236, 0.16);
   --ok: #5cc28a; --warn: #e0a24a; --danger: #f07c73; --danger-soft: rgba(240, 124, 115, 0.12); --danger-fill: #c4423a; --danger-fill-hover: #cf4f47;
   --focus: 0 0 0 3px rgba(74, 120, 236, 0.35);
-  --shadow-pop: 0 0 0 1px #2c313a, 0 12px 32px rgba(0, 0, 0, 0.55); --overlay: rgba(0, 0, 0, 0.6);
+  --shadow-pop: 0 0 0 1px #2c313a, 0 12px 32px rgba(0, 0, 0, 0.55); --alert-surface: #1d2027; --shadow-alert: 0 0 0 1px #3a404b, 0 3px 8px rgba(0, 0, 0, 0.4), 0 16px 40px rgba(0, 0, 0, 0.7); --overlay: rgba(0, 0, 0, 0.6);
   color: var(--fg); color-scheme: dark;
 }
 

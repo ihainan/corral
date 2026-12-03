@@ -27,6 +27,10 @@
   --danger-fill: #c2352f; --danger-fill-hover: #a92d28; /* (a button filled red: white on it, 4.5:1 and more) */
   --focus: 0 0 0 3px rgba(44, 95, 204, 0.22);
   --shadow-pop: 0 0 0 1px rgba(16, 18, 24, 0.06), 0 8px 24px rgba(16, 18, 24, 0.1);
+  /* In-page alerts float over page content that is often the same white as
+     the card, so they get a deeper lift than menus. */
+  --alert-surface: #f6f7f9;
+  --shadow-alert: 0 0 0 1px rgba(16, 18, 24, 0.10), 0 3px 8px rgba(16, 18, 24, 0.10), 0 16px 40px rgba(16, 18, 24, 0.22);
   --overlay: rgba(15, 18, 24, 0.32);
   --wb-hint-bg: #181c24; --wb-hint-fg: #f4f6fa; --wb-hint-border: #2e3440;
   --wb-hint-shadow: 0 4px 14px rgba(15, 18, 24, 0.28), 0 1px 3px rgba(15, 18, 24, 0.18);
@@ -97,7 +101,7 @@
     --accent: #3b68dc; --accent-hover: #4470e0; --accent-text: #8fadf7; --accent-fg: #ffffff; --accent-soft: rgba(74, 120, 236, 0.16);
     --ok: #5cc28a; --warn: #e0a24a; --danger: #f07c73; --danger-soft: rgba(240, 124, 115, 0.12); --danger-fill: #c4423a; --danger-fill-hover: #cf4f47;
     --focus: 0 0 0 3px rgba(74, 120, 236, 0.35);
-    --shadow-pop: 0 0 0 1px #2c313a, 0 12px 32px rgba(0, 0, 0, 0.55); --overlay: rgba(0, 0, 0, 0.6);
+    --shadow-pop: 0 0 0 1px #2c313a, 0 12px 32px rgba(0, 0, 0, 0.55); --alert-surface: #1d2027; --shadow-alert: 0 0 0 1px #3a404b, 0 3px 8px rgba(0, 0, 0, 0.4), 0 16px 40px rgba(0, 0, 0, 0.7); --overlay: rgba(0, 0, 0, 0.6);
     --wb-hint-bg: #262b36; --wb-hint-fg: #f4f6fa; --wb-hint-border: #4d5566;
     --wb-hint-shadow: 0 6px 20px rgba(0, 0, 0, 0.65), 0 1px 4px rgba(0, 0, 0, 0.45);
     --wb-hint-kbd-bg: #3b68dc; --wb-hint-kbd-fg: #ffffff;
@@ -110,7 +114,7 @@
   --accent: #3b68dc; --accent-hover: #4470e0; --accent-text: #8fadf7; --accent-fg: #ffffff; --accent-soft: rgba(74, 120, 236, 0.16);
   --ok: #5cc28a; --warn: #e0a24a; --danger: #f07c73; --danger-soft: rgba(240, 124, 115, 0.12); --danger-fill: #c4423a; --danger-fill-hover: #cf4f47;
   --focus: 0 0 0 3px rgba(74, 120, 236, 0.35);
-  --shadow-pop: 0 0 0 1px #2c313a, 0 12px 32px rgba(0, 0, 0, 0.55); --overlay: rgba(0, 0, 0, 0.6);
+  --shadow-pop: 0 0 0 1px #2c313a, 0 12px 32px rgba(0, 0, 0, 0.55); --alert-surface: #1d2027; --shadow-alert: 0 0 0 1px #3a404b, 0 3px 8px rgba(0, 0, 0, 0.4), 0 16px 40px rgba(0, 0, 0, 0.7); --overlay: rgba(0, 0, 0, 0.6);
   --wb-hint-bg: #262b36; --wb-hint-fg: #f4f6fa; --wb-hint-border: #4d5566;
   --wb-hint-shadow: 0 6px 20px rgba(0, 0, 0, 0.65), 0 1px 4px rgba(0, 0, 0, 0.45);
   --wb-hint-kbd-bg: #3b68dc; --wb-hint-kbd-fg: #ffffff;
@@ -2317,8 +2321,8 @@ details.adv > .form { margin-top: 16px; }
   min-height: 0;
   border: 1px solid var(--line-strong);
   border-radius: var(--r-lg);
-  background: var(--surface);
-  box-shadow: var(--shadow-pop);
+  background: var(--alert-surface);
+  box-shadow: var(--shadow-alert);
   color: var(--fg);
   overflow-x: hidden;
   overflow-y: auto;
