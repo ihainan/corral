@@ -2,29 +2,25 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties } from 're
 import { Bell, CheckCircle2, CircleAlert, X } from 'lucide-react'
 import { getLang, t } from '../i18n'
 import { openAlertDestination } from '../notifyopen'
-import { setAlertTitlePrefix } from '../pageTitle'
 import { onNavigate } from '../router'
 import { onPushAlertDismiss, onPushInPageAlert } from '../terminal/pushEvents'
 import { observeMainContentAnchor, type MainContentAnchor } from './inPageAlertAnchor'
 import {
-  countUnseenUrgentAlerts,
   createAutoDismissTimer,
   createDismissedAlertMemory,
   dismissAlertQueueByTag,
   dismissAlertQueueItem,
   evaluateInPageAlert,
-  formatBackgroundTitlePrefix,
   formatCardText,
   formatPillTooltip,
   INPAGE_AUTO_DISMISS_MS,
-  INPAGE_TITLE_SEEN_MS,
   isAlertCoveredByTargets,
-  markAlertsSeen,
   pushAlertQueue,
   reconcileRemoteSeen,
   remainingAutoDismissMs,
   shouldAutoDismissKind,
   shouldPauseAutoDismiss,
+  shouldTrackHoverPause,
   syncAutoDismissTimer,
   type AutoDismissTimerState,
   type InPageAlertItem,
@@ -42,6 +38,11 @@ const LEAVE_MS = 140
 
 function prefersReducedMotion(): boolean {
   return typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+}
+
+function canDeviceHover(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return true
+  return window.matchMedia('(hover: hover)').matches
 }
 
 // shouldAcceptHandoff checks whether a sw.js in-page handoff arrived before
@@ -134,7 +135,6 @@ export function InPageAlerts({ userId }: { userId?: number }) {
   const [hovered, setHovered] = useState(false)
   const [focused, setFocused] = useState(false)
   const [pageActivity, setPageActivity] = useState(readPageActivity)
-  const [titleActive, setTitleActive] = useState(false)
   const [anchor, setAnchor] = useState<MainContentAnchor>({ top: 0, right: 0, left: 0 })
   const rootRef = useRef<HTMLDivElement>(null)
   const seqRef = useRef(0)
@@ -144,7 +144,6 @@ export function InPageAlerts({ userId }: { userId?: number }) {
   const seenRef = useRef(createDismissedAlertMemory({ max: 200 }))
   const syncChannelRef = useRef<BroadcastChannel | null>(null)
 
-  const pageActive = pageActivity.pageVisible && pageActivity.pageFocused
   const paused = shouldPauseAutoDismiss({
     hovered,
     focused,
@@ -238,8 +237,7 @@ export function InPageAlerts({ userId }: { userId?: number }) {
     return decision.ack
   }, [userId, clearLeaving, dismissByTag])
 
-  // Track page visibility and window focus for pausing "done" auto-dismiss and
-  // driving the background document.title prefix.
+  // Track page visibility and window focus for pausing "done" auto-dismiss.
   useEffect(() => {
     const syncActivity = () => {
       const next = readPageActivity()
@@ -272,12 +270,10 @@ export function InPageAlerts({ userId }: { userId?: number }) {
     setMenuOpen(false)
     setHovered(false)
     setFocused(false)
-    setTitleActive(false)
   }, [userId, clearLeaving])
 
   useEffect(() => () => {
     if (leaveTimerRef.current !== null) window.clearTimeout(leaveTimerRef.current)
-    setAlertTitlePrefix('')
   }, [])
 
   useEffect(() => {
@@ -288,40 +284,15 @@ export function InPageAlerts({ userId }: { userId?: number }) {
     }
   }, [items.length])
 
-  // Background document.title prefix: activate when backgrounded with unseen
-  // "needs"/"failed" alerts; restore after 2s visible+focus or once dismissed.
-  const unseenUrgent = countUnseenUrgentAlerts(items)
-  useEffect(() => {
-    if (unseenUrgent.total === 0) {
-      if (titleActive) setTitleActive(false)
-      return
-    }
-    if (!pageActive && !titleActive) {
-      setTitleActive(true)
-    }
-  }, [pageActive, unseenUrgent.total, titleActive])
-
-  useEffect(() => {
-    if (!pageActive || unseenUrgent.total === 0) return
-    const tm = window.setTimeout(() => {
-      setItems((xs) => markAlertsSeen(xs))
-      setTitleActive(false)
-    }, INPAGE_TITLE_SEEN_MS)
-    return () => window.clearTimeout(tm)
-  }, [pageActive, unseenUrgent.total])
-
-  const lang = getLang()
-  const titlePrefix = formatBackgroundTitlePrefix(items, lang, titleActive)
-  useEffect(() => {
-    setAlertTitlePrefix(titlePrefix)
-  }, [titlePrefix])
-
   // Auto-dismiss ONLY "done" alerts after 12s of visible+focused time; pause
   // (preserving remaining time) while hidden/blurred, hovered, focused, or
   // while the +N dropdown is open. "needs" and "failed" never auto-dismiss.
   const headItem = items[0]
   const headId = headItem?.id
   const headKind = headItem?.kind
+  useEffect(() => {
+    setHovered(false)
+  }, [headId])
   useEffect(() => {
     if (focused && rootRef.current && !rootRef.current.contains(document.activeElement)) {
       setFocused(false)
@@ -502,6 +473,7 @@ export function InPageAlerts({ userId }: { userId?: number }) {
 
   const isLeaving = items.length === 0 && leaving !== null
   const overflow = isLeaving ? [] : items.slice(1)
+  const lang = getLang()
   const headCard = formatCardText(head.title, head.body, head.kind, lang, head.host)
   const headTip = formatPillTooltip(head.title, head.body)
   const anchorStyle = {
@@ -518,8 +490,13 @@ export function InPageAlerts({ userId }: { userId?: number }) {
       role="region"
       aria-label={t('push.inpageRegion')}
       aria-live="polite"
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
+      onPointerEnter={(e) => {
+        if (shouldTrackHoverPause(e.pointerType, canDeviceHover())) {
+          setHovered(true)
+        }
+      }}
+      onPointerLeave={() => setHovered(false)}
+      onPointerCancel={() => setHovered(false)}
       onFocus={() => setFocused(true)}
       onBlur={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
@@ -545,6 +522,7 @@ export function InPageAlerts({ userId }: { userId?: number }) {
             tabIndex={isLeaving ? -1 : undefined}
             onClick={() => {
               if (isLeaving) return
+              setHovered(false)
               setMenuOpen(false)
               dismiss(head.id, false)
               openAlertDestination(head.url)
@@ -570,6 +548,7 @@ export function InPageAlerts({ userId }: { userId?: number }) {
             tabIndex={isLeaving ? -1 : undefined}
             onClick={() => {
               if (isLeaving) return
+              setHovered(false)
               setMenuOpen(false)
               dismiss(head.id, true)
             }}

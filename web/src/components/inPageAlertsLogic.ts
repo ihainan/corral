@@ -1,6 +1,6 @@
-// Pure classification, formatting, auto-dismiss, background title prefix, and
-// queue logic for InPageAlerts (top-right alert card with +N unseen dropdown).
-// Kept DOM- and React-free so Node unit tests can execute it directly.
+// Pure classification, formatting, auto-dismiss, hover-pause, and queue logic
+// for InPageAlerts (top-right alert card with +N unseen dropdown). Kept DOM-
+// and React-free so Node unit tests can execute it directly.
 
 export type InPageAlertRawKind = 'needs' | 'failed' | 'done' | 'handled' | 'session_ended' | 'test' | string
 
@@ -32,11 +32,9 @@ export interface InPageAlertItem {
   targets?: string[]
   tag: string
   seq?: number
-  unseen?: boolean
 }
 
 export const INPAGE_AUTO_DISMISS_MS = 12_000
-export const INPAGE_TITLE_SEEN_MS = 2_000
 export const INPAGE_MAX_OVERFLOW = 5
 export const INPAGE_MAX_QUEUE = 1 + INPAGE_MAX_OVERFLOW
 export const INPAGE_DISMISS_MAX = 50
@@ -396,6 +394,14 @@ export function shouldAutoDismissKind(kind: InPageDisplayKind): boolean {
   return kind === 'done'
 }
 
+// shouldTrackHoverPause gates hover-based auto-dismiss pause to real mouse
+// pointers on hover-capable devices so touch taps (which synthesize mouseenter
+// without a paired mouseleave when a card closes) never leave hover stuck.
+export function shouldTrackHoverPause(pointerType: string | undefined, canHover: boolean): boolean {
+  if (!canHover) return false
+  return pointerType === 'mouse'
+}
+
 export interface AutoDismissPauseState {
   hovered: boolean
   focused: boolean
@@ -454,49 +460,6 @@ export function remainingAutoDismissMs(state: AutoDismissTimerState | null, now:
   if (!state) return null
   if (state.startedAt === null) return state.remainingMs
   return Math.max(0, state.remainingMs - Math.max(0, now - state.startedAt))
-}
-
-export function isUrgentAlertKind(kind: InPageDisplayKind): boolean {
-  return kind === 'needs' || kind === 'failed'
-}
-
-export function countUnseenUrgentAlerts(items: readonly InPageAlertItem[]): {
-  total: number
-  needs: number
-  failed: number
-} {
-  let needs = 0
-  let failed = 0
-  for (const item of items) {
-    if (!item.unseen) continue
-    if (item.kind === 'needs') needs++
-    else if (item.kind === 'failed') failed++
-  }
-  return { total: needs + failed, needs, failed }
-}
-
-// formatBackgroundTitlePrefix builds the document.title prefix when the page
-// was in the background with unseen "needs" / "failed" alerts:
-//   zh-CN: "(N) 需要你 · " (or "(N) 出错 · " when only failed alerts are unseen)
-//   en:    "(N) Needs you · " (or "(N) Error · " when only failed alerts are unseen)
-export function formatBackgroundTitlePrefix(
-  items: readonly InPageAlertItem[],
-  lang: 'zh-CN' | 'en',
-  active: boolean,
-): string {
-  if (!active) return ''
-  const { total, needs, failed } = countUnseenUrgentAlerts(items)
-  if (total === 0) return ''
-  const onlyFailed = failed > 0 && needs === 0
-  if (lang === 'zh-CN') {
-    return onlyFailed ? `(${total}) 出错 · ` : `(${total}) 需要你 · `
-  }
-  return onlyFailed ? `(${total}) Error · ` : `(${total}) Needs you · `
-}
-
-export function markAlertsSeen(items: readonly InPageAlertItem[]): InPageAlertItem[] {
-  if (!items.some((x) => x.unseen)) return items as InPageAlertItem[]
-  return items.map((x) => (x.unseen ? { ...x, unseen: false } : x))
 }
 
 export interface InPageAlertDecision {
@@ -589,7 +552,6 @@ export function evaluateInPageAlert(
       targets,
       tag,
       seq: normSeq,
-      unseen: isUrgentAlertKind(disposition),
     },
     notifySeen: tag && seq !== undefined ? { tag, seq } : undefined,
   }

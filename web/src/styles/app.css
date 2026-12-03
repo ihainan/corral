@@ -152,32 +152,32 @@ code, .mono { font-family: var(--font-mono); font-size: var(--fs-sub); }
    selector(::-webkit-scrollbar) so Chromium 121+ keeps the slim webkit rules
    instead of falling back to the wider standard scrollbar. */
 @media (forced-colors: none) {
-  :where(.palette-list, .dialog, .dlg-body, .menu, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside)::-webkit-scrollbar {
+  :where(.palette-list, .dialog, .dlg-body, .menu, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside, .inpage-card-menu)::-webkit-scrollbar {
     width: 8px; height: 8px;
   }
-  :where(.palette-list, .dialog, .dlg-body, .menu, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside)::-webkit-scrollbar-track,
-  :where(.palette-list, .dialog, .dlg-body, .menu, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside)::-webkit-scrollbar-corner {
+  :where(.palette-list, .dialog, .dlg-body, .menu, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside, .inpage-card-menu)::-webkit-scrollbar-track,
+  :where(.palette-list, .dialog, .dlg-body, .menu, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside, .inpage-card-menu)::-webkit-scrollbar-corner {
     background: transparent;
   }
-  :where(.palette-list, .dialog, .dlg-body, .menu, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside)::-webkit-scrollbar-thumb {
+  :where(.palette-list, .dialog, .dlg-body, .menu, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside, .inpage-card-menu)::-webkit-scrollbar-thumb {
     min-height: 28px; border-radius: 999px; border: 2px solid transparent; background-clip: content-box;
     background-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 14%, transparent);
   }
-  :where(.palette-list, .dialog, .dlg-body, .menu, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside):hover::-webkit-scrollbar-thumb {
+  :where(.palette-list, .dialog, .dlg-body, .menu, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside, .inpage-card-menu):hover::-webkit-scrollbar-thumb {
     background-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 26%, transparent);
   }
-  :where(.palette-list, .dialog, .dlg-body, .menu, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside)::-webkit-scrollbar-thumb:hover {
+  :where(.palette-list, .dialog, .dlg-body, .menu, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside, .inpage-card-menu)::-webkit-scrollbar-thumb:hover {
     background-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 42%, transparent);
   }
-  :where(.palette-list, .dialog, .dlg-body, .menu, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside)::-webkit-scrollbar-thumb:active {
+  :where(.palette-list, .dialog, .dlg-body, .menu, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside, .inpage-card-menu)::-webkit-scrollbar-thumb:active {
     background-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 56%, transparent);
   }
   @supports not selector(::-webkit-scrollbar) {
-    :where(.palette-list, .dialog, .dlg-body, .menu, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside) {
+    :where(.palette-list, .dialog, .dlg-body, .menu, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside, .inpage-card-menu) {
       scrollbar-width: thin;
       scrollbar-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 16%, transparent) transparent;
     }
-    :where(.palette-list, .dialog, .dlg-body, .menu, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside):is(:hover, :focus-within) {
+    :where(.palette-list, .dialog, .dlg-body, .menu, .scheme-scroll, .reply-screen, .attach-paste-text, .picture-body, .text-preview, .files-uploads, .files-list, .scard-pop, .sm-nav, .sm-body, .desk-aside, .inpage-card-menu):is(:hover, :focus-within) {
       scrollbar-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 34%, transparent) transparent;
     }
   }
@@ -2247,6 +2247,8 @@ details.adv > .form { margin-top: 16px; }
   right: calc(var(--inpage-right, 0px) + env(safe-area-inset-right, 0px) + 12px);
   z-index: 310;
   max-width: min(420px, calc(100vw - var(--inpage-right, 0px) - var(--inpage-left, 0px) - 24px));
+  max-height: calc(100vh - var(--inpage-top, 0px) - env(safe-area-inset-bottom, 0px) - 22px);
+  max-height: calc(100dvh - var(--inpage-top, 0px) - env(safe-area-inset-bottom, 0px) - 22px);
   display: flex;
   flex-direction: column;
   align-items: flex-end;
@@ -2254,6 +2256,7 @@ details.adv > .form { margin-top: 16px; }
   pointer-events: none;
 }
 .inpage-card-row {
+  flex: none;
   display: flex;
   align-items: stretch;
   justify-content: flex-end;
@@ -2326,10 +2329,12 @@ details.adv > .form { margin-top: 16px; }
   min-width: 0;
 }
 .inpage-card-status {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   color: var(--inpage-tone);
 }
 .inpage-card-ic {
@@ -2340,11 +2345,14 @@ details.adv > .form { margin-top: 16px; }
   color: var(--inpage-tone);
 }
 .inpage-card-status-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: var(--fs-note);
   line-height: var(--lh-note);
   font-weight: 600;
   color: var(--inpage-tone);
-  white-space: nowrap;
 }
 .inpage-card-meta {
   display: flex;
@@ -2363,7 +2371,8 @@ details.adv > .form { margin-top: 16px; }
   color: var(--fg);
 }
 .inpage-card-host {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
   max-width: 112px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2436,7 +2445,14 @@ details.adv > .form { margin-top: 16px; }
 .inpage-card-more:focus-visible { outline: none; box-shadow: var(--focus); }
 .inpage-card-menu {
   pointer-events: auto;
+  flex: 0 1 auto;
+  min-height: 0;
   width: min(364px, calc(100vw - var(--inpage-right, 0px) - var(--inpage-left, 0px) - 24px));
+  max-height: calc(100vh - var(--inpage-top, 0px) - env(safe-area-inset-bottom, 0px) - 96px);
+  max-height: calc(100dvh - var(--inpage-top, 0px) - env(safe-area-inset-bottom, 0px) - 96px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
   padding: 6px;
   border: 1px solid var(--line-strong);
   border-radius: var(--r-lg);
@@ -2449,6 +2465,7 @@ details.adv > .form { margin-top: 16px; }
 }
 .inpage-menu-item {
   --inpage-tone: var(--warn);
+  flex: none;
   display: flex;
   align-items: stretch;
   min-width: 0;
@@ -2526,6 +2543,44 @@ details.adv > .form { margin-top: 16px; }
   }
   .inpage-card-menu {
     width: 100%;
+  }
+}
+@media (max-width: 479.98px) {
+  .inpage-card-row {
+    gap: 6px;
+  }
+  .inpage-card-main {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    row-gap: 4px;
+    column-gap: 6px;
+    padding: 10px 6px 10px 10px;
+  }
+  .inpage-card-body {
+    display: contents;
+  }
+  .inpage-card-status {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .inpage-card-view {
+    grid-column: 2;
+    grid-row: 1;
+    padding: 2px 8px;
+  }
+  .inpage-card-meta {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+  }
+  .inpage-card-meta .inpage-card-host {
+    max-width: 100%;
+  }
+  .inpage-card-close {
+    margin-right: 2px;
   }
 }
 @media (pointer: coarse) {

@@ -15,7 +15,6 @@ function loadTS(relPath, transforms = []) {
 
 const logicMod = await loadTS('../src/components/inPageAlertsLogic.ts')
 const suppressMod = await loadTS('../src/components/inPageAlertSuppress.ts')
-const titleMod = await loadTS('../src/pageTitle.ts')
 const anchorMod = await loadTS('../src/components/inPageAlertAnchor.ts', [
   ["import { onNavigate } from '../router'", 'const onNavigate = () => () => {}'],
 ])
@@ -175,7 +174,6 @@ const appCssSource = readFileSync(
 {
   const {
     INPAGE_AUTO_DISMISS_MS,
-    INPAGE_TITLE_SEEN_MS,
     INPAGE_MAX_OVERFLOW,
     INPAGE_MAX_QUEUE,
     pushAlertQueue,
@@ -184,7 +182,6 @@ const appCssSource = readFileSync(
   } = logicMod
 
   assert.equal(INPAGE_AUTO_DISMISS_MS, 12_000, 'done auto-dismiss timeout is 12s')
-  assert.equal(INPAGE_TITLE_SEEN_MS, 2_000, 'title prefix clears 2s after returning to visible+focused')
   assert.equal(INPAGE_MAX_OVERFLOW, 5, '+N dropdown lists at most 5 unseen items')
   assert.equal(INPAGE_MAX_QUEUE, 6, '1 visible card + up to 5 overflow items')
 
@@ -197,7 +194,6 @@ const appCssSource = readFileSync(
       body: `Claude Code · host-${i}`,
       url: `/agents?s=s1&pane=p${i}`,
       tag: `tag-${i}`,
-      unseen: true,
     })
   }
   assert.equal(q.length, 6, 'queue caps at 1 visible + 5 overflow')
@@ -216,7 +212,6 @@ const appCssSource = readFileSync(
     body: 'rate limit',
     url: '/agents?s=s1&pane=p5',
     tag: 'tag-5',
-    unseen: true,
   })
   assert.equal(q.length, 6)
   assert.equal(q[0].id, 9)
@@ -308,99 +303,32 @@ const appCssSource = readFileSync(
   assert.equal(remainingAutoDismissMs(timer, 395_000), 0)
 }
 
-// 5. Background document.title prefix & restoration + unified pageTitle coordinator.
+// 5. Hover pause gating (mouse only on hover-capable devices) & title ownership.
 {
-  const {
-    countUnseenUrgentAlerts,
-    formatBackgroundTitlePrefix,
-    markAlertsSeen,
-    evaluateInPageAlert,
-    createDismissedAlertMemory,
-  } = logicMod
-  const {
-    composePageTitle,
-    setBasePageTitle,
-    setWaitingPageTitle,
-    setAlertTitlePrefix,
-    getComposedPageTitle,
-  } = titleMod
+  const { shouldTrackHoverPause } = logicMod
 
-  const mkItem = (id, kind, unseen = true) => ({
-    id,
-    kind,
-    title: `${kind}: Task ${id}`,
-    body: '',
-    url: `/agents?s=s1&pane=p${id}`,
-    tag: `t-${id}`,
-    unseen,
-  })
+  // Real mouse pointer on hover-capable device enables hover pause.
+  assert.equal(shouldTrackHoverPause('mouse', true), true)
+  // Touch taps never enter hover pause (even on hybrid laptops with hover: hover).
+  assert.equal(shouldTrackHoverPause('touch', true), false)
+  assert.equal(shouldTrackHoverPause('touch', false), false)
+  // Synthetic mouse events on non-hover touch devices do not trigger hover pause.
+  assert.equal(shouldTrackHoverPause('mouse', false), false)
+  assert.equal(shouldTrackHoverPause('pen', true), false)
+  assert.equal(shouldTrackHoverPause(undefined, true), false)
 
-  // evaluateInPageAlert marks needs/failed as unseen and done as not unseen
-  const dismissed = createDismissedAlertMemory()
-  const seen = createDismissedAlertMemory()
-  const dNeeds = evaluateInPageAlert(
-    { title: 'Approval needed: A', kind: 'needs', tag: 'k1', seq: 1 },
-    { lang: 'en', isPhone: false, isCovered: () => false, dismissed, seen },
-  )
-  const dFailed = evaluateInPageAlert(
-    { title: 'Stopped with an error: B', kind: 'failed', tag: 'k2', seq: 1 },
-    { lang: 'en', isPhone: false, isCovered: () => false, dismissed, seen },
-  )
-  const dDone = evaluateInPageAlert(
-    { title: 'Done: C', kind: 'done', tag: 'k3', seq: 1 },
-    { lang: 'en', isPhone: false, isCovered: () => false, dismissed, seen },
-  )
-  assert.equal(dNeeds.item?.unseen, true)
-  assert.equal(dFailed.item?.unseen, true)
-  assert.equal(dDone.item?.unseen, false)
-
-  // Prefix inactive -> empty
-  assert.equal(formatBackgroundTitlePrefix([mkItem(1, 'needs')], 'zh-CN', false), '')
-  // Only done -> empty even when active
-  assert.equal(formatBackgroundTitlePrefix([mkItem(1, 'done', true)], 'zh-CN', true), '')
-  // Unseen needs (zh-CN / en)
-  assert.equal(formatBackgroundTitlePrefix([mkItem(1, 'needs')], 'zh-CN', true), '(1) 需要你 · ')
-  assert.equal(formatBackgroundTitlePrefix([mkItem(1, 'needs')], 'en', true), '(1) Needs you · ')
-  // Mixed needs + failed -> uses Needs you / 需要你 with total urgent count (ignoring done)
-  const mixed = [mkItem(1, 'needs'), mkItem(2, 'failed'), mkItem(3, 'done', true)]
-  assert.deepEqual(countUnseenUrgentAlerts(mixed), { total: 2, needs: 1, failed: 1 })
-  assert.equal(formatBackgroundTitlePrefix(mixed, 'zh-CN', true), '(2) 需要你 · ')
-  assert.equal(formatBackgroundTitlePrefix(mixed, 'en', true), '(2) Needs you · ')
-  // Failed only -> uses Error / 出错
-  const failedOnly = [mkItem(1, 'failed'), mkItem(2, 'failed'), mkItem(3, 'done', false)]
-  assert.equal(formatBackgroundTitlePrefix(failedOnly, 'zh-CN', true), '(2) 出错 · ')
-  assert.equal(formatBackgroundTitlePrefix(failedOnly, 'en', true), '(2) Error · ')
-
-  // Marking alerts seen clears the prefix
-  const seenList = markAlertsSeen(mixed)
-  assert.equal(formatBackgroundTitlePrefix(seenList, 'zh-CN', true), '')
-  assert.equal(markAlertsSeen(seenList), seenList, 'no-op markAlertsSeen keeps same array ref')
-
-  // Unified pageTitle coordinator avoids conflicts with waitingTitle()
-  assert.equal(composePageTitle({ baseTitle: 'Corral', waitingCount: 0, alertPrefix: '' }), 'Corral')
-  assert.equal(composePageTitle({ baseTitle: 'Corral', waitingCount: 2, alertPrefix: '' }), '(2) Corral')
+  // Only agents.ts waitingTitle manages document.title; InPageAlerts has no title-prefix side effects.
   assert.equal(
-    composePageTitle({ baseTitle: 'Corral', waitingCount: 2, alertPrefix: '(1) 需要你 · ' }),
-    '(1) 需要你 · Corral',
+    existsSync(fileURLToPath(new URL('../src/pageTitle.ts', import.meta.url))),
+    false,
+    'pageTitle.ts removed',
   )
-
-  setBasePageTitle('Corral')
-  setWaitingPageTitle(2)
-  assert.equal(getComposedPageTitle(), '(2) Corral')
-  setAlertTitlePrefix('(1) 需要你 · ')
-  assert.equal(getComposedPageTitle(), '(1) 需要你 · Corral')
-  // waitingTitle updates in background while alert prefix is active -> prefix stays intact
-  setWaitingPageTitle(3)
-  assert.equal(getComposedPageTitle(), '(1) 需要你 · Corral')
-  // Alert prefix clears (2s visible+focus or click/close) -> restores latest waiting count
-  setAlertTitlePrefix('')
-  assert.equal(getComposedPageTitle(), '(3) Corral')
-  setWaitingPageTitle(null)
-  assert.equal(getComposedPageTitle(), 'Corral')
-
-  // agents.ts routes waitingTitle through setWaitingPageTitle instead of writing document.title directly
-  assert.ok(agentsSource.includes('setWaitingPageTitle(n)'), 'agents.ts uses unified setWaitingPageTitle')
-  assert.ok(!agentsSource.includes('document.title ='), 'agents.ts does not clobber document.title directly')
+  assert.ok(!inPageSource.includes('document.title'), 'InPageAlerts does not write document.title')
+  assert.ok(!inPageSource.includes('pageTitle'), 'InPageAlerts has no stale pageTitle import')
+  assert.ok(
+    agentsSource.includes("document.title = n ? `(${n}) Corral` : 'Corral'"),
+    'agents.ts waitingTitle directly owns document.title',
+  )
 }
 
 // 6. Top-right main content anchor computation across layouts (desktop, tablet, split, dock, dynamic header).
@@ -466,7 +394,6 @@ const appCssSource = readFileSync(
   assert.ok(inPageSource.includes('isAlertTargetSuppressed'), 'Parent-banner dedup with WaitingSubagentsBar preserved')
   assert.ok(inPageSource.includes('isAlertCoveredByTargets'), 'InPageAlerts evaluates full target list on summary alerts')
   assert.ok(inPageSource.includes('onPushAlertDismiss'), 'InPageAlerts listens for server-side WS alert_dismiss')
-  assert.ok(inPageSource.includes('setAlertTitlePrefix'), 'InPageAlerts coordinates document.title via pageTitle.ts')
   assert.ok(
     inPageSource.includes("t('push.inpageView')") &&
       inPageSource.includes('inpage-card-bar') &&
@@ -474,13 +401,15 @@ const appCssSource = readFileSync(
     'Card renders status bars and View action label',
   )
   assert.ok(
-    inPageSource.includes('onMouseEnter={() => setHovered(true)}') &&
-      inPageSource.includes('onMouseLeave={() => setHovered(false)}') &&
+    inPageSource.includes('onPointerEnter=') &&
+      inPageSource.includes('shouldTrackHoverPause(e.pointerType, canDeviceHover())') &&
+      inPageSource.includes('onPointerLeave={() => setHovered(false)}') &&
+      inPageSource.includes('onPointerCancel={() => setHovered(false)}') &&
       inPageSource.includes('onFocus={() => setFocused(true)}') &&
       inPageSource.includes('setFocused(false)') &&
       inPageSource.includes('shouldPauseAutoDismiss') &&
       inPageSource.includes('shouldAutoDismissKind'),
-    'Auto-dismiss tracks hover, focus, visibility, and kind rules',
+    'Auto-dismiss gates hover pause to real mouse pointers and tracks focus, visibility, and kind rules',
   )
   assert.ok(inPageSource.includes('is-leaving') && inPageSource.includes('prefers-reduced-motion'), 'Exit transition respects prefers-reduced-motion')
 
@@ -496,6 +425,18 @@ const appCssSource = readFileSync(
       !css.includes('.inpage-alerts { display: none; }') &&
       css.includes('+ 16px'),
     'Narrow/phone viewports show full-width card with 16px side margins',
+  )
+  assert.ok(
+    css.includes('@media (max-width: 479.98px)') &&
+      css.includes('grid-column: 1 / -1;') &&
+      css.includes('text-overflow: ellipsis;'),
+    'Narrow screens prevent status/View overlap and give task name a full readable line',
+  )
+  assert.ok(
+    css.includes('overflow-y: auto;') &&
+      css.includes('100dvh') &&
+      css.includes('env(safe-area-inset-bottom, 0px)'),
+    'Expanded overflow menu bounds height to remaining viewport with internal scroll',
   )
   assert.ok(css.includes('@media (pointer: coarse)') && css.includes('44px'), 'Coarse pointer enforces >= 44px touch targets')
   assert.ok(css.includes('@media (prefers-reduced-motion: reduce)'), 'Reduced motion disables slide/fade animation')
