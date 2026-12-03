@@ -91,7 +91,7 @@ assert.equal(shouldShowHostsSearch(1, 0, 'dev'), true)
   })
   assert.equal(working.iconKind, 'agent')
   assert.equal(working.needsAttention, false)
-  assert.equal(working.subtitle, '101 · 1 个智能体在工作 · 16 分钟前')
+  assert.equal(working.subtitle, '1 个智能体在工作 · 101 · 16 分钟前')
 
   // Waiting agent -> agent icon, attention dot = true
   const waiting = buildSessionRowModel({
@@ -104,7 +104,7 @@ assert.equal(shouldShowHostsSearch(1, 0, 'dev'), true)
   })
   assert.equal(waiting.iconKind, 'agent')
   assert.equal(waiting.needsAttention, true)
-  assert.equal(waiting.subtitle, '101 · 1 个智能体在等你 · 5 分钟前')
+  assert.equal(waiting.subtitle, '1 个智能体在等你 · 101 · 5 分钟前')
 
   // Done agent -> agent icon, no attention dot
   const done = buildSessionRowModel({
@@ -117,7 +117,7 @@ assert.equal(shouldShowHostsSearch(1, 0, 'dev'), true)
   })
   assert.equal(done.iconKind, 'agent')
   assert.equal(done.needsAttention, false)
-  assert.equal(done.subtitle, '101 · 1 个智能体做完了 · 25 分钟前')
+  assert.equal(done.subtitle, '1 个智能体做完了 · 101 · 25 分钟前')
 
   // Lost or stale -> unknown state, no attention dot
   const staleModel = buildSessionRowModel({
@@ -129,7 +129,7 @@ assert.equal(shouldShowHostsSearch(1, 0, 'dev'), true)
     tr,
   })
   assert.equal(staleModel.needsAttention, false)
-  assert.equal(staleModel.subtitle, '101 · 智能体状态暂时取不到 · 16 分钟前')
+  assert.equal(staleModel.subtitle, '智能体状态暂时取不到 · 101 · 16 分钟前')
 
   // Idle agent still present in herdr workspaces -> agent icon
   assert.equal(

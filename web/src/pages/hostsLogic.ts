@@ -64,8 +64,10 @@ export function buildSessionRowModel(opts: {
           ? tr('hosts.herdrWorking', { n: working })
           : ''
 
-  const detailPart = statusText || (s.title && s.title !== which ? s.title : '')
-  const subtitle = [s.host_name, detailPart, relCreated].filter(Boolean).join(' · ')
+  // Status leads so a long host name never truncates it away.
+  const subtitle = statusText
+    ? [statusText, s.host_name, relCreated].filter(Boolean).join(' · ')
+    : [s.host_name, s.title && s.title !== which ? s.title : '', relCreated].filter(Boolean).join(' · ')
   const confirmLabel = `${which}${s.title ? ' · ' + s.title : ''}`
 
   return {
