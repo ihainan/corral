@@ -13,7 +13,7 @@ import { useSession } from '../app'
 import { t, type I18nKey } from '../i18n'
 import { navigate, onNavigate } from '../router'
 import { heldOpen, onHeldOpen, onOpenRequest, takeHeld } from '../notifyopen'
-import { isDark, maxPinned, setChromeColor, setPrefs, usePrefs } from '../prefs'
+import { isDark, maxPinned, refreshChromeColor, setChromeColor, setPrefs, usePrefs } from '../prefs'
 import { local } from '../storage'
 import { CLOSE_MENUS, Confirm, copyText, Menu, useToast, type MenuItem, type ToastAction } from '../components/ui'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
@@ -1276,7 +1276,13 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // The page's colours and size: the terminal's, and the visible part of
   // the window (the soft keyboard does not shrink the layout viewport on iOS).
   const rootRef = useRef<HTMLDivElement>(null)
-  useEffect(() => holdTermMode(), [])
+  useEffect(() => {
+    const release = holdTermMode()
+    return () => {
+      release()
+      if (!document.documentElement.classList.contains('term-mode')) setChromeColor(null)
+    }
+  }, [])
   // (Sent behind a terminal tab: a menu of its own, put over the page, goes.)
   useEffect(() => {
     if (!active) window.dispatchEvent(new Event(CLOSE_MENUS))
@@ -1284,9 +1290,14 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   useEffect(() => {
     if (!active) return
     const desktopBar = !isTouch && window.matchMedia('(pointer: fine)').matches
-    setChromeColor(desktopBar ? (scheme.dark ? '#15181d' : '#f6f7f9') : (scheme.theme.background ?? null))
+    if (stack && screen === 'list') {
+      setChromeColor(null)
+      refreshChromeColor()
+    } else {
+      setChromeColor(desktopBar ? (scheme.dark ? '#15181d' : '#f6f7f9') : (scheme.theme.background ?? null))
+    }
     document.documentElement.classList.toggle('term-dark', scheme.dark)
-  }, [active, scheme])
+  }, [active, scheme, stack, screen])
   useEffect(() => {
     const vv = window.visualViewport
     const apply = () => {

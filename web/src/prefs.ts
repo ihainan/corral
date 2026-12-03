@@ -312,6 +312,7 @@ window.addEventListener('pagehide', flush)
 let lastSync = 0
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') return flush()
+  refreshChromeColor()
   if (pending.size) save()
   if (owner !== null && Date.now() - lastSync > 10_000) void syncPrefsFromServer(owner)
 })
@@ -459,15 +460,76 @@ export function isTermDark(): boolean {
 }
 
 // The browser chrome colour (status bar, tab strip) follows the page, or the
-// terminal while one is open.
+// terminal while one is open. Kept in sync with --chrome-bg for the fixed
+// status-bar band (app.css .status-bar-band) as well as meta[name="theme-color"].
 let chromeOverride: string | null = null
+let chromeRefreshRaf = 0
+let chromeRefreshSeq = 0
+
+export function getChromeColor(): string {
+  return chromeOverride ?? (isDark() ? '#0f1115' : '#ffffff')
+}
+
+function writeThemeColor(c: string) {
+  document.querySelectorAll('meta[name="theme-color"]').forEach((m) => m.setAttribute('content', c))
+}
+
+function nudgeHexColor(c: string): string {
+  const m6 = /^#([0-9a-f]{6})$/i.exec(c.trim())
+  if (m6) {
+    const hex = m6[1]
+    const b = parseInt(hex.slice(4, 6), 16) ^ 1
+    return '#' + hex.slice(0, 4) + b.toString(16).padStart(2, '0')
+  }
+  const m3 = /^#([0-9a-f]{3})$/i.exec(c.trim())
+  if (m3) {
+    const [r, g, b] = m3[1]
+    const nb = parseInt(b + b, 16) ^ 1
+    return '#' + r + r + g + g + nb.toString(16).padStart(2, '0')
+  }
+  return c === '#fffffe' ? '#ffffff' : '#fffffe'
+}
+
+function cancelChromeRefresh() {
+  chromeRefreshSeq++
+  if (chromeRefreshRaf) {
+    if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(chromeRefreshRaf)
+    chromeRefreshRaf = 0
+  }
+}
+
 export function setChromeColor(c: string | null) {
   chromeOverride = c
   paintChrome()
 }
+
+// Re-assert theme-color with a 1-LSB temporary nudge and restore on the next
+// animation frame so iOS Safari / standalone PWAs re-sample the status bar
+// after an overlay scrim closes or the app returns to the foreground.
+export function refreshChromeColor() {
+  cancelChromeRefresh()
+  const c = getChromeColor()
+  document.documentElement.style?.setProperty('--chrome-bg', c)
+  writeThemeColor(nudgeHexColor(c))
+  const token = chromeRefreshSeq
+  if (typeof requestAnimationFrame === 'function') {
+    chromeRefreshRaf = requestAnimationFrame(() => {
+      chromeRefreshRaf = 0
+      if (token !== chromeRefreshSeq) return
+      const cur = getChromeColor()
+      document.documentElement.style?.setProperty('--chrome-bg', cur)
+      writeThemeColor(cur)
+    })
+  } else {
+    writeThemeColor(c)
+  }
+}
+
 function paintChrome() {
-  const c = chromeOverride ?? (isDark() ? '#0f1115' : '#ffffff')
-  document.querySelectorAll('meta[name="theme-color"]').forEach((m) => m.setAttribute('content', c))
+  cancelChromeRefresh()
+  const c = getChromeColor()
+  document.documentElement.style?.setProperty('--chrome-bg', c)
+  writeThemeColor(c)
 }
 
 // (Which theme was last put on: the transitions held off only as it changes.)

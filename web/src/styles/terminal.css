@@ -3080,6 +3080,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-nudge:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: -2px; }
 .convo-nudge-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .convo-picker-back { position: absolute; inset: 0; z-index: 6; background: rgba(0, 0, 0, 0.28); }
+.agents-chat.is-stack.is-chat .convo-picker-back { top: env(safe-area-inset-top, 0px); }
 .convo-picker {
   position: absolute; z-index: 7; top: 40px; left: 12px; width: min(360px, calc(100% - 24px)); max-height: 72%;
   display: flex; flex-direction: column; overflow: hidden;
@@ -4025,7 +4026,7 @@ html.kb-open .convo-panelwin.is-main .convo-panelwin-keys {
   }
 }
 /* Its pop-ups on a narrow screen: from the bottom, over the page dimmed */
-.convo-runs-back { position: fixed; inset: 0; z-index: 20; background: rgba(0, 0, 0, 0.28); cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent; outline: none; }
+.convo-runs-back { position: fixed; inset: env(safe-area-inset-top, 0px) 0 0 0; z-index: 20; background: rgba(0, 0, 0, 0.28); cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent; outline: none; }
 .term-root.dark .convo-runs-back { background: rgba(0, 0, 0, 0.55); }
 .convo-runs-pop.is-sheet {
   position: fixed; left: 0; right: 0; bottom: 0; z-index: 21; width: 100%; max-width: 100vw; box-sizing: border-box;
