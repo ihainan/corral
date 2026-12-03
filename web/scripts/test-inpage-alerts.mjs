@@ -396,9 +396,10 @@ const appCssSource = readFileSync(
   assert.ok(inPageSource.includes('onPushAlertDismiss'), 'InPageAlerts listens for server-side WS alert_dismiss')
   assert.ok(
     inPageSource.includes("t('push.inpageView')") &&
-      inPageSource.includes('inpage-card-bar') &&
-      inPageSource.includes('inpage-menu-bar'),
-    'Card renders status bars and View action label',
+      !inPageSource.includes('inpage-card-bar') &&
+      !inPageSource.includes('inpage-menu-bar') &&
+      !appCssSource.includes('inpage-card-bar'),
+    'Card renders View action label without a thick left status bar',
   )
   assert.ok(
     inPageSource.includes('onPointerEnter=') &&
@@ -417,7 +418,7 @@ const appCssSource = readFileSync(
   const inpageEnd = appCssSource.indexOf('/* Host helper daemon section')
   const css = appCssSource.slice(inpageStart, inpageEnd)
   assert.ok(css.includes('width: min(364px,'), 'Desktop card width is 364px (within 340-380px)')
-  assert.ok(css.includes('width: 3px;') && css.includes('--inpage-tone: var(--warn);') && css.includes('--inpage-tone: var(--danger);') && css.includes('--inpage-tone: var(--ok);'), '3px vertical status bars use warn/danger/ok tokens')
+  assert.ok(!css.includes('width: 3px;') && css.includes('--inpage-tone: var(--warn);') && css.includes('--inpage-tone: var(--danger);') && css.includes('--inpage-tone: var(--ok);'), 'Status tones use warn/danger/ok tokens without a thick left bar')
   assert.ok(css.includes('box-shadow: var(--shadow-pop);'), 'Card uses elevated shadow token')
   assert.ok(!css.includes('infinite'), 'No repeated pulsing or blinking animations')
   assert.ok(

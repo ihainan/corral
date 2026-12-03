@@ -516,7 +516,6 @@ export function InPageAlerts({ userId }: { userId?: number }) {
           }
           role="status"
         >
-          <span className="inpage-card-bar" aria-hidden="true" />
           <button
             type="button"
             className="inpage-card-main"
@@ -589,7 +588,6 @@ export function InPageAlerts({ userId }: { userId?: number }) {
                   (item.kind === 'failed' ? ' is-failed' : item.kind === 'done' ? ' is-done' : ' is-needs')
                 }
               >
-                <span className="inpage-menu-bar" aria-hidden="true" />
                 <button
                   type="button"
                   role="menuitem"
