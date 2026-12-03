@@ -327,20 +327,27 @@ export function rowFailedOf(
 }
 
 // Idle child row folding under an expanded parent: when more than 2 idle/ended,
-// non-current, non-split, non-pinned, non-failed, non-working, non-blocked
-// children exist, keep the 2 most recently finished/active ones visible and
-// fold the older ones into one expandable row.
+// non-pinned, non-failed, non-working, non-blocked children exist, keep the 2
+// most recently finished/active ones visible and fold the older ones into one
+// expandable row. Current/split children are never hidden inside the fold, yet
+// still count toward the 2-slot recency pool so clicking a visible idle child
+// never unfolds or refolds unrelated siblings.
 export const IDLE_CHILDREN_KEEP = 2
 
 export const idleFoldKey = (parentKey: string) => `idle-fold:${parentKey}`
 
-export function isFoldableIdleChild(r: ConvoListRow): boolean {
-  if (r.current || r.inSplit || pinned(r)) return false
+function isIdleFoldPoolChild(r: ConvoListRow): boolean {
+  if (pinned(r)) return false
   if (isLiveBlocked(r) || isStaleBlocked(r)) return false
   if (working(r) || r.bg === 'running') return false
   if (r.failed) return false
   const st = groupStatus(r)
   return st === 'idle' || st === 'done'
+}
+
+export function isFoldableIdleChild(r: ConvoListRow): boolean {
+  if (r.current || r.inSplit) return false
+  return isIdleFoldPoolChild(r)
 }
 
 const rowFoldRecency = (r: ConvoListRow): number =>
@@ -360,15 +367,17 @@ export function splitIdleChildren(
   kids: readonly ConvoListRow[],
   expanded: boolean,
 ): { visible: ConvoListRow[]; folded: ConvoListRow[]; foldableCount: number } {
-  const foldables: { index: number; recency: number }[] = []
+  const pool: { index: number; recency: number }[] = []
+  let foldableCount = 0
   for (let i = 0; i < kids.length; i++) {
-    if (isFoldableIdleChild(kids[i])) foldables.push({ index: i, recency: rowFoldRecency(kids[i]) })
+    const k = kids[i]
+    if (isIdleFoldPoolChild(k)) pool.push({ index: i, recency: rowFoldRecency(k) })
+    if (isFoldableIdleChild(k)) foldableCount++
   }
-  const foldableCount = foldables.length
-  if (expanded || foldableCount <= IDLE_CHILDREN_KEEP) {
+  if (expanded || pool.length <= IDLE_CHILDREN_KEEP) {
     return { visible: [...kids], folded: [], foldableCount }
   }
-  const keepIdx = pickNewestFoldableIndices(foldables, IDLE_CHILDREN_KEEP)
+  const keepIdx = pickNewestFoldableIndices(pool, IDLE_CHILDREN_KEEP)
   const visible: ConvoListRow[] = []
   const folded: ConvoListRow[] = []
   for (let i = 0; i < kids.length; i++) {
@@ -410,6 +419,9 @@ export function mergeAndSortChildren(kids: readonly ConvoListRow[], tasks: reado
   })
 }
 
+const isIdleFoldPoolEntry = (e: ChildRowEntry): boolean =>
+  e.kind === 'row' ? isIdleFoldPoolChild(e.row) : isFoldableIdleTask(e.task)
+
 export const isFoldableChildEntry = (e: ChildRowEntry): boolean =>
   e.kind === 'row' ? isFoldableIdleChild(e.row) : isFoldableIdleTask(e.task)
 
@@ -447,18 +459,19 @@ export function splitIdleChildEntries(
   foldableCmdCount: number
   foldableAgentCount: number
 } {
-  const foldables: { index: number; recency: number }[] = []
+  const pool: { index: number; recency: number }[] = []
+  let foldableCount = 0
   let foldableCmdCount = 0
   let foldableAgentCount = 0
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i]
+    if (isIdleFoldPoolEntry(e)) pool.push({ index: i, recency: childEntryFoldRecency(e) })
     if (!isFoldableChildEntry(e)) continue
-    foldables.push({ index: i, recency: childEntryFoldRecency(e) })
+    foldableCount++
     if (isCmdChildEntry(e)) foldableCmdCount++
     else foldableAgentCount++
   }
-  const foldableCount = foldables.length
-  if (foldableCount <= IDLE_CHILDREN_KEEP) {
+  if (pool.length <= IDLE_CHILDREN_KEEP) {
     return {
       visible: [...entries],
       folded: [],
@@ -472,7 +485,7 @@ export function splitIdleChildEntries(
       foldableAgentCount,
     }
   }
-  const keepIdx = pickNewestFoldableIndices(foldables, IDLE_CHILDREN_KEEP)
+  const keepIdx = pickNewestFoldableIndices(pool, IDLE_CHILDREN_KEEP)
   const visible: ChildRowEntry[] = []
   const folded: ChildRowEntry[] = []
   let collapsibleCmdCount = 0

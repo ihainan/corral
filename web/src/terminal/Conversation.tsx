@@ -9,7 +9,7 @@ import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/Settings'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
-import { allChildrenByParent, asHeld, buildAgentGroups, childProgressOf, dayStart, FOLDED, foldAt, hasBgCli, IDLE_CHILDREN_KEEP, idleFoldKey, idleFoldLabelKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, showMobileChildProgress, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
+import { allChildrenByParent, asHeld, buildAgentGroups, childProgressOf, dayStart, FOLDED, foldAt, hasBgCli, idleFoldKey, idleFoldLabelKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, showMobileChildProgress, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
 import { resolvePaneHeader } from './agentTabPolicy'
 import { agentStatusMark, buildWorkItems, conversationRunningItems, filterHostCmds, isHostTitleCut, resolveAgentBgTasks, resolveBgCmdPanel, shouldKeepBgSheetOpen, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type RedirectFile } from './sideState'
 import { copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
@@ -176,6 +176,7 @@ const SIDE_MIN = 900 // (px) the view's width from which the list goes beside th
 // browser; never past half the view.
 const SIDE_W_KEY = 'corral.convoSideWidth'
 const SIDE_CHANGE_EVENT = 'corral:convo-side'
+const SIDE_SEARCH_EVENT = 'corral:convo-side-search'
 export function toggleConvoSidebar() {
   const folded = local.get(SIDE_KEY) === '0'
   local.set(SIDE_KEY, folded ? '1' : '0')
@@ -310,6 +311,7 @@ export function ConversationView({
   onStop,
   stop,
   side,
+  externalSide,
   selfRow,
   selfKey,
   tabTitle,
@@ -367,6 +369,7 @@ export function ConversationView({
   onStop?: () => void // (it works: press Esc in its pane)
   stop?: string // what became of the last stop pressed, to say
   side?: { rows: ConvoListRow[] } // the agents to go to: beside the thread where there is room, else from the bar
+  externalSide?: boolean // desktop workbench mounts one persistent AgentSidePane in .wb-side-slot instead of portaling per conversation
   selfRow?: ConvoListRow // this pane's own list row (keeps pane header/title independent of sidebar's focused-group highlight)
   selfKey?: string // this pane's agent key (prevents falling back to sidebar's focused `r.current` when selfRow is temporarily absent)
   tabTitle?: string // persisted title of this group's active tab (fallback when selfRow/summary is temporarily missing)
@@ -431,14 +434,14 @@ export function ConversationView({
     const page = root.current?.closest('.term-root')
     const on = !!page?.classList.contains('wb-on')
     const slot = on ? page!.querySelector('.wb-status-slot') : null
-    const sideSlot = on && side ? page!.querySelector('.wb-side-slot') : null
+    const sideSlot = on && side && !externalSide ? page!.querySelector('.wb-side-slot') : null
     setWbSlot((was) => (was === slot ? was : slot))
     setWbSideSlot((was) => (was === sideSlot ? was : sideSlot))
   })
   const inWb = wbWide && !!wbSlot
   const wbWideNow = useRef(wbWide)
   wbWideNow.current = wbWide
-  const [wide, setWide] = useState(false)
+  const [wide, setWide] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= SIDE_MIN : false))
   const [viewW, setViewW] = useState(0)
   const [viewH, setViewH] = useState(0)
   // Its terminal in the conversation's place (UI 14, 11-25; Orca's chat/terminal switch): kept for each agent, on
@@ -633,7 +636,7 @@ export function ConversationView({
   // brought in, no further than needed.
   useLayoutEffect(() => {
     const sideBox = sideEl.current
-    if (!sideShown || !sideBox) return
+    if (!sideShown || externalSide || !sideBox) return
     const scroller = sideBox.querySelector<HTMLElement>('.convo-list-groups') ?? sideBox
     scroller.scrollTop = sideScrolled
     const hold = sideScrollHold
@@ -1654,12 +1657,14 @@ export function ConversationView({
       const asked = mac && !wbWideNow.current ? e.key.toLowerCase() === 'k' && e.metaKey && !e.ctrlKey && !e.shiftKey : e.key === '/' && !e.ctrlKey && !e.metaKey && !editable(e.target)
       if (!asked) return
       e.preventDefault()
-      if (sideShownNow.current) setSearchAsked((n) => n + 1)
-      else setPicking('search')
+      if (sideShownNow.current) {
+        if (externalSide) window.dispatchEvent(new Event(SIDE_SEARCH_EVENT))
+        else setSearchAsked((n) => n + 1)
+      } else setPicking('search')
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [active, side])
+  }, [active, side, externalSide])
   // ⌘P / Ctrl+P: from anywhere, the composer too; pressed again, the list it opened closed. Caught first, as ⌥↑↓
   // is: a terminal focused here would have sent it as its byte before the page saw it. (Off a Mac, in a terminal
   // it is the shell's previous line: the terminal's, as the setting says.) Print never opens from this page: over
@@ -1675,12 +1680,14 @@ export function ConversationView({
       const others = [...document.querySelectorAll('[aria-modal="true"]')].some((d) => isShown(d) && !d.classList.contains('convo-picker')) || (!pickingNow.current && document.documentElement.classList.contains('modal-open'))
       if (others) return
       if (pickingNow.current) setPicking(false)
-      else if (sideShownNow.current) setSearchAsked((n) => n + 1)
-      else setPicking('search')
+      else if (sideShownNow.current) {
+        if (externalSide) window.dispatchEvent(new Event(SIDE_SEARCH_EVENT))
+        else setSearchAsked((n) => n + 1)
+      } else setPicking('search')
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  }, [active, side])
+  }, [active, side, externalSide])
   // The agents' page's ⌘T (a new tab): the quick switcher opened, its pick to open in one. Closed without a
   // pick, the ask goes with it.
   useEffect(() => {
@@ -1701,7 +1708,7 @@ export function ConversationView({
       if (!sideKey(e, mac) || underDialog(e) || !wideNow.current) return
       if (e.target instanceof Element && e.target.closest('.xterm')) return
       e.preventDefault()
-      const inSide = !!sideEl.current?.contains(document.activeElement)
+      const inSide = !!(sideEl.current?.contains(document.activeElement) || (externalSide && document.activeElement?.closest('.convo-side')))
       setFoldedState((f) => {
         local.set(SIDE_KEY, f ? '1' : '0')
         window.dispatchEvent(new Event(SIDE_CHANGE_EVENT))
@@ -1711,7 +1718,7 @@ export function ConversationView({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [active, side])
+  }, [active, side, externalSide])
   // "?" where nothing is typed in: what keys there are (also in ⋮). (⌘F and
   // Ctrl+F are the browser's find; this one's search is in ⋮.)
   // (Opened from ⋮: the focus goes back to ⋮ after, the menu being gone.)
@@ -2266,7 +2273,7 @@ export function ConversationView({
           onSide={sideBind && !head ? () => setBtwShown(sideIdent) : undefined} // (on the workbench: in the header's menu)
         />
     ) : null
-  const sideNode = sideShown ? (
+  const sideNode = sideShown && !externalSide ? (
     <>
       <nav className="convo-side" aria-label={t('convo.agents')} style={{ width: sideWidth }} ref={sideEl}>
         <AgentList rows={rows} menus query={sideQuery} onQuery={setSideQuery} search={searchAsked} onSearchLeft={() => setSearchAsked(0)} hint={!isTouchOnly} compact showNew />
@@ -6019,6 +6026,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                 title={isTouchOnly ? label || undefined : undefined}
                 onClick={() => {
                   clearRowTip()
+                  if (!onPicked) holdSideScroll()
                   onPicked?.()
                   askTask(r.key, x)
                   r.onPick()
@@ -6140,6 +6148,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
               aria-current={r.current || undefined}
               onClick={(e) => {
                 clearRowTip()
+                if (!onPicked) holdSideScroll()
                 onPicked?.()
                 // (of the one shown: nothing, or the end of a switch to another; the list may be of before. With ⌘ or
                 // Ctrl a new tab, with ⌥ or Alt beside it — 11-24, as Claude Code's desktop app and Slack.)
@@ -6148,6 +6157,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
               onDoubleClick={(e) => {
                 if (e.metaKey || e.ctrlKey || e.altKey) return
                 clearRowTip()
+                if (!onPicked) holdSideScroll()
                 onPicked?.()
                 r.onPick('pin')
               }}
@@ -6157,6 +6167,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                 if (e.button !== 1) return
                 e.preventDefault()
                 clearRowTip()
+                if (!onPicked) holdSideScroll()
                 onPicked?.()
                 r.onPick('tab')
               }}
@@ -6319,6 +6330,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                       onMouseLeave={clearRowTip}
                       onClick={() => {
                         clearRowTip()
+                        if (!onPicked) holdSideScroll()
                         onPicked?.()
                         askTask(r.key, x)
                         r.onPick()
@@ -6367,7 +6379,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
             const idleSplit = !isParentCollapsed && !query.trim() ? splitIdleChildEntries(mergedChildren, isIdleOpen) : null
             const visibleChildren = idleSplit ? idleSplit.visible : mergedChildren
             const foldedIdleCount = idleSplit ? idleSplit.foldedCount : 0
-            const canCollapseIdle = !!idleSplit && isIdleOpen && idleSplit.foldableCount > IDLE_CHILDREN_KEEP
+            const canCollapseIdle = !!idleSplit && isIdleOpen && idleSplit.collapsibleCmdCount + idleSplit.collapsibleAgentCount > 0
             const foldRowKey = idleFoldKey(r.key)
             const subDot = isParentCollapsed
               ? allKids.some(isLiveBlocked)
@@ -6962,6 +6974,7 @@ export function AgentSidePane({
   query,
   onQuery,
   active,
+  hasConversation = false,
   onShownChange,
   empty,
 }: {
@@ -6969,6 +6982,7 @@ export function AgentSidePane({
   query: string
   onQuery: (q: string) => void
   active: boolean
+  hasConversation?: boolean
   onShownChange?: (shown: boolean) => void
   empty?: ReactNode
 }) {
@@ -7033,6 +7047,38 @@ export function AgentSidePane({
     return () => scroller.removeEventListener('scroll', keep)
   }, [sideShown])
 
+  // When the active conversation changes from outside the sidebar (tab bar,
+  // Alt+Up/Down, URL, notification), reveal the active row only if it is
+  // currently outside the scroll viewport. Sidebar clicks call holdSideScroll()
+  // so scrollTop stays rock-solid under the pointer.
+  const currentKey = rows.find((r) => r.current)?.key ?? null
+  const prevCurrentKey = useRef<string | null>(currentKey)
+  useLayoutEffect(() => {
+    const prev = prevCurrentKey.current
+    prevCurrentKey.current = currentKey
+    if (!sideShown || !currentKey || currentKey === prev) return
+    const hold = sideScrollHold
+    sideScrollHold = false
+    if (hold) return
+    const sideBox = sideEl.current
+    if (!sideBox) return
+    const scroller = sideBox.querySelector<HTMLElement>('.convo-list-groups') ?? sideBox
+    const row = sideBox.querySelector<HTMLElement>('.convo-list-row[aria-current="true"]')
+    if (!row) return
+    const r = row.getBoundingClientRect()
+    const box = scroller.getBoundingClientRect()
+    if (r.top < box.top || r.bottom > box.bottom) row.scrollIntoView({ block: 'nearest' })
+  }, [sideShown, currentKey])
+
+  useEffect(() => {
+    if (!active) return
+    const onSearch = () => {
+      if (sideShownNow.current) setSearchAsked((n) => n + 1)
+    }
+    window.addEventListener(SIDE_SEARCH_EVENT, onSearch)
+    return () => window.removeEventListener(SIDE_SEARCH_EVENT, onSearch)
+  }, [active])
+
   const keepSideW = (w: number) => {
     const v = sideWidthOf(w, viewW || SIDE_MIN)
     setSideW(v)
@@ -7052,7 +7098,7 @@ export function AgentSidePane({
   }
 
   useEffect(() => {
-    if (!active) return
+    if (!active || hasConversation) return
     const onKey = (e: KeyboardEvent) => {
       if (!pickKey(e, mac) || e.defaultPrevented) return
       e.preventDefault()
@@ -7065,25 +7111,25 @@ export function AgentSidePane({
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  }, [active])
+  }, [active, hasConversation])
 
   useEffect(() => {
-    if (!active) return
+    if (!active || hasConversation) return
     const on = () => setPicking('search')
     window.addEventListener(OPEN_PICKER, on)
     return () => window.removeEventListener(OPEN_PICKER, on)
-  }, [active])
+  }, [active, hasConversation])
 
   useEffect(() => {
     if (!picking) dropPickInTab()
   }, [picking])
 
   useEffect(() => {
-    if (sideShown || !active) setPicking(false)
-  }, [sideShown, active])
+    if (sideShown || !active || hasConversation) setPicking(false)
+  }, [sideShown, active, hasConversation])
 
   useEffect(() => {
-    if (!active) return
+    if (!active || hasConversation) return
     const onKey = (e: KeyboardEvent) => {
       if (!sideKey(e, mac) || underDialog(e) || !wideNow.current) return
       e.preventDefault()
@@ -7095,7 +7141,7 @@ export function AgentSidePane({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [active])
+  }, [active, hasConversation])
 
   return (
     <>

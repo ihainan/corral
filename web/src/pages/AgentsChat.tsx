@@ -45,7 +45,7 @@ import { useCode } from '../terminal/CodeDialog'
 import { isLogPic, logPic, lookAt, PictureDialog, useDownload } from '../terminal/picture'
 import { IMAGE_EXT, TextPreview } from '../terminal/textPreview'
 import { attach, ATTACH_LABEL, AttachStrip, PICTURE_PATH, takeOut, type Going } from '../terminal/attach'
-import { answerable, asking, callOut, keptEndedCmds, useConversation, type ConvoEntry } from '../terminal/conversation'
+import { answerable, asking, callOut, keptConvoState, keptEndedCmds, useConversation, useKeptConvoVersion, type ConvoEntry } from '../terminal/conversation'
 import { composerUnboundCopyKey } from '../terminal/convoLocateState'
 import { ackBg, answeredHerdr, convoTitles, expectSession, paneWaits, waitingTitle, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, paneTitle, readSessionsNow, readsLog, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
 import { normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type RowCmds, type RowTask } from '../terminal/agentOrder'
@@ -1597,104 +1597,87 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     return false
   }
 
-  // Sidebar rows & close confirmation used when no conversation view is mounted
-  // (no open tab, or active tabs ended unexpectedly), so the left sidebar stays
-  // mounted, interactive, and in the exact same position.
+  // Single shared sidebar rows built once at AgentsChat level from herdr
+  // summaries + cached conversation state (independent of which row is
+  // current) so switching sessions never remounts the sidebar, changes row
+  // tasks/status/counts, or shifts layout.
+  const keptConvoVer = useKeptConvoVersion()
+  const [titleVer, setTitleVer] = useState(0)
+  const bumpTitles = useCallback(() => setTitleVer((n) => n + 1), [])
+  const sidebarRowMenuRef = useRef<((e: Entry) => (MenuItem | null)[]) | null>(null)
   const previewTabKey = focusedGroup.tabs.find((x) => x.preview)?.key ?? tabs.find((x) => x.preview)?.key ?? null
   const [fallbackSideShown, setFallbackSideShown] = useState(true)
   const [fallbackClosing, setFallbackClosing] = useState<Entry | null>(null)
-  const fallbackRows = useMemo((): ConvoListRow[] => {
-    if (sidebarOwnerGroupId || stack || sessions === null) return []
-    const hosts = hostCount(entries)
+  const [placedAs, setPlacedAs] = useState<{ key: string; as: NonNullable<ConvoListRow['placeAs']> } | null>(() => {
+    const p = carry().placed
+    return p && p.as ? { key: p.key, as: p.as } : null
+  })
+  useEffect(() => void (carry().placed = placedAs ? { key: placedAs.key, as: placedAs.as } : undefined), [placedAs])
+
+  const wbOn = wb && !!bar && !stack
+  const focusedKey = focusedEntry?.key ?? null
+  const splitKeysSig = isSplitVisible
+    ? visibleGroups
+        .map((g) => groupEntries.get(g.id)?.key ?? '')
+        .filter((k) => !!k && k !== focusedKey)
+        .join('\0')
+    : ''
+  const fallbackRowMenuRef = useRef<(e: Entry) => (MenuItem | null)[]>(() => [])
+  fallbackRowMenuRef.current = (e: Entry): (MenuItem | null)[] => {
     const pins = prefs.pinnedAgents
-    const pinAt = (key: string) => (pins.includes(key) ? pins.indexOf(key) : undefined)
-    const wsByKey = new Map<string, string>()
-    for (const e of entries) if (e.row) wsByKey.set(e.key, e.row.wsId)
-    const rowMenuOf = (e: Entry): (MenuItem | null)[] => {
-      const pinnedNow = pins.includes(e.key)
-      const canClose = e.s.persistence === 'herdr' && !!e.row && !e.row.lost
-      return [
-        previewTabKey === e.key
-          ? { label: t('agentTabs.pin'), icon: <Pin size={16} />, onSelect: () => pinTabByKey(e.key) }
-          : { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => choose(e, 'tab') },
-        { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: () => navigate(`/t/${e.s.id}` + (e.pane ? '?pane=' + encodeURIComponent(e.pane) : '')) },
-        {
-          label: t(pinnedNow ? 'agents.unpin' : 'agents.pin'),
-          icon: pinnedNow ? <PinOff size={16} /> : <Pin size={16} />,
-          onSelect: () => {
-            if (pinnedNow) return setPrefs({ pinnedAgents: pins.filter((k) => k !== e.key) })
-            const here = new Set(entries.map((x) => x.key))
-            const shown = pins.filter((k) => here.has(k))
-            if (shown.length >= maxPinned) return toast(t('agents.pinFull', { n: maxPinned }), true)
-            setPrefs({ pinnedAgents: makeRoom(pins, here, maxPinned - 1).concat(e.key) })
-          },
+    const pinnedNow = pins.includes(e.key)
+    const canClose = e.s.persistence === 'herdr' && !!e.row && !e.row.lost
+    return [
+      previewTabKey === e.key
+        ? { label: t('agentTabs.pin'), icon: <Pin size={16} />, onSelect: () => pinTabByKey(e.key) }
+        : { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => choose(e, 'tab') },
+      { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: () => navigate(`/t/${e.s.id}` + (e.pane ? '?pane=' + encodeURIComponent(e.pane) : '')) },
+      {
+        label: t(pinnedNow ? 'agents.unpin' : 'agents.pin'),
+        icon: pinnedNow ? <PinOff size={16} /> : <Pin size={16} />,
+        onSelect: () => {
+          if (pinnedNow) return setPrefs({ pinnedAgents: pins.filter((k) => k !== e.key) })
+          const here = new Set(entries.map((x) => x.key))
+          const shown = pins.filter((k) => here.has(k))
+          if (shown.length >= maxPinned) return toast(t('agents.pinFull', { n: maxPinned }), true)
+          setPrefs({ pinnedAgents: makeRoom(pins, here, maxPinned - 1).concat(e.key) })
         },
-        canClose ? { label: t('agents.close'), icon: <Power size={16} />, danger: true, separator: true, onSelect: () => setFallbackClosing(e) } : null,
-      ]
-    }
-    return entries.map((e): ConvoListRow => {
-      if (e.row) {
-        const r = e.row
-        const named = ((isCodex(r.a.agent) || isAgy(r.a.agent)) && r.a.thread_title) || keptTitle(titles.current, e) || paneName(r.a)
-        const said = named || dirName(r.a.cwd) || r.a.agent
-        const parentKey = r.lost || !r.a.parent_pane ? undefined : agentKey(e.s, r.a.parent_pane)
-        const sameWsParent = !!parentKey && wsByKey.get(parentKey) === r.wsId
-        return {
-          key: e.key,
-          ...labelOf(e, said, hosts, !!named, sameWsParent),
-          now: r.lost || r.bg || r.status !== 'blocked' ? undefined : glanceOf(e.s.id, e.pane, r.status, r.a.since) || undefined,
-          program: r.a.agent,
-          status: r.status,
-          liveStatus: r.status,
-          lost: r.lost,
-          lastStatus: r.lost && r.last && r.last !== 'unknown' ? r.last : undefined,
-          lostAt: r.lost ? r.lostAt : undefined,
-          bg: r.lost ? undefined : r.bg,
-          failed: failedOf(r, r.status),
-          model: r.lost ? undefined : r.a.model,
-          glance: r.lost || r.bg ? undefined : () => glanceOf(e.s.id, e.pane, r.status, r.a.since),
-          ...(() => {
-            const endedForRow = keptEndedCmds(e.s.id, e.pane)
-            const bgInfo = resolveAgentBgTasks({ herdrTasks: tasksOf(r), endedCmds: endedForRow, rawCmds: rawCmdsOf(r), lost: r.lost })
-            const tasks = bgInfo.tasks
-            const cmds = liveRowCmds(tasks, { rawCmds: cmdsOf(r), endedCmds: endedForRow, turnOver: r.status === 'done' || r.status === 'idle', blocked: r.status === 'blocked', lost: r.lost })
-            return { cmds, tasks, bgOverflow: bgInfo.overflowCount || undefined }
-          })(),
-          since: r.lost ? r.a.since : r.bg ? r.a.bg_since : r.a.since,
-          createdAt: r.a.created_at,
-          current: false,
-          pinned: pinAt(e.key),
-          projectKey: normalizeProjectPath(r.a.cwd),
-          sessionGroup: sessionGroupOf(e, sessions),
-          parentKey,
-          lineageSource: r.lost ? undefined : r.a.lineage_source,
-          onPick: (how) => chooseFromList(e, how),
-          menu: () => rowMenuOf(e),
-        }
-      }
-      const title = keptTitle(titles.current, e) || `${e.s.host_name} · ${sessionWhich(e.s, sessions)}`
-      const tmuxBg = tmuxBgOf(e)
-      const endedForRow = keptEndedCmds(e.s.id, e.pane)
-      const tmuxBgInfo = resolveAgentBgTasks({ herdrTasks: rowTasks(tmuxBg.agents, tmuxBg.cmds), endedCmds: endedForRow, rawCmds: tmuxBg.cmds })
-      const tmuxTasks = tmuxBgInfo.tasks
-      const tmuxCmds = liveRowCmds(tmuxTasks, { rawCmds: tmuxBg.cmds, endedCmds: endedForRow })
-      return {
-        key: e.key,
-        title,
-        where: whereOf(e, hosts),
-        status: 'unknown',
-        cmds: tmuxCmds,
-        tasks: tmuxTasks,
-        bgOverflow: tmuxBgInfo.overflowCount || undefined,
-        current: false,
-        pinned: pinAt(e.key),
-        sessionGroup: sessionGroupOf(e, sessions),
-        onPick: (how) => chooseFromList(e, how),
-        menu: () => rowMenuOf(e),
-      }
+      },
+      canClose ? { label: t('agents.close'), icon: <Power size={16} />, danger: true, separator: true, onSelect: () => setFallbackClosing(e) } : null,
+    ]
+  }
+  const chooseFromListRef = useRef(chooseFromList)
+  chooseFromListRef.current = chooseFromList
+  const sidebarRows = useMemo((): ConvoListRow[] => {
+    if (sessions === null) return []
+    const splitKeys = splitKeysSig ? new Set(splitKeysSig.split('\0')) : undefined
+    return buildAgentListRows({
+      entries,
+      all: sessions,
+      titles: titles.current,
+      pins: prefs.pinnedAgents,
+      currentKey: focusedKey,
+      splitKeys,
+      placedAs,
+      onPick: (e, how) => chooseFromListRef.current(e, how),
+      menuOf: (e) => (sidebarRowMenuRef.current ? sidebarRowMenuRef.current(e) : fallbackRowMenuRef.current(e)),
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sidebarOwnerGroupId, stack, sessions, entries, prefs.pinnedAgents, previewTabKey])
+  }, [sessions, entries, prefs.pinnedAgents, focusedKey, splitKeysSig, placedAs, keptConvoVer, titleVer])
+  const focusedRow = focusedKey ? sidebarRows.find((r) => r.key === focusedKey) : undefined
+  const focusedRowKnown = !!focusedRow && focusedRow.status !== 'unknown'
+  useEffect(() => {
+    if (!active || !focusedKey) return setPlacedAs(null)
+    if (!focusedRowKnown || !focusedRow) return
+    setPlacedAs((p) => {
+      if (p && p.key === focusedKey) {
+        if (p.as.status === 'done' && focusedRow.status !== 'done' && focusedRow.status !== 'idle') return null
+        return p
+      }
+      return focusedRow.status === 'done' ? { key: focusedKey, as: { status: focusedRow.status, since: focusedRow.since, cmds: focusedRow.cmds } } : null
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, focusedKey, focusedRowKnown, focusedRow?.status])
 
   const renderGroupContent = (g: AgentTabGroup<AgentTab>, gEntry: Entry | undefined, gFrontTab: AgentTab | undefined): ReactNode => {
     const isFocused = g.id === focusedGroup.id
@@ -1805,7 +1788,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         keysActive={active && isFocused}
         isSecondary={!ownsSidebar}
         isInSplit={isSplitVisible}
-        sidebarCurrentKey={focusedEntry?.key ?? null}
+        externalSide={wbOn}
+        sharedRows={sidebarRows}
+        sidebarRowMenuRef={ownsSidebar ? sidebarRowMenuRef : undefined}
+        onTitleChanged={bumpTitles}
         tabTitle={gFrontTab?.title}
         tabProgram={gFrontTab?.program}
         splitKey={siblingEntry?.key ?? null}
@@ -1897,7 +1883,6 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   drawing.current = { next, gone: goneBoxes, visibleIds }
 
   // (The workbench's rail and status bar: with the tabs, 760 and up.)
-  const wbOn = wb && !!bar && !stack
   const banners = (
     <>
       {/* (A list read before, not refreshed since: what it says may be past.) */}
@@ -2211,7 +2196,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       )}
       {fallbackClosing?.row && (
         <Confirm
-          title={t('agents.closeTitleNamed', { name: fallbackRows.find((r) => r.key === fallbackClosing.key)?.title ?? '' })}
+          title={t('agents.closeTitleNamed', { name: sidebarRows.find((r) => r.key === fallbackClosing.key)?.title ?? '' })}
           body={t((entries.find((e) => e.key === fallbackClosing.key)?.row ?? fallbackClosing.row).status === 'working' ? 'agents.closeBodyWorking' : 'agents.closeBody')}
           confirm={t('agents.closeConfirm')}
           danger
@@ -2226,12 +2211,12 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           onClose={() => setFallbackClosing(null)}
         />
       )}
-      {/* (On the workbench: the sidebar runs full-height on the left beside the rail, and the editor group(s) sit on the right.) */}
+      {/* (On the workbench: one persistent sidebar runs full-height on the left beside the rail, never unmounting across session/tab switches.) */}
       {wbOn ? (
         <div className="wb-agent-layout">
           <div className="wb-side-slot">
-            {!sidebarOwnerGroupId && sessions !== null && (
-              <AgentSidePane rows={fallbackRows} query={sideQuery} onQuery={setSideQuery} active={active} onShownChange={setFallbackSideShown} empty={<p className="agents-list-none">{t('agents.sideEmpty')}</p>} />
+            {sessions !== null && (
+              <AgentSidePane rows={sidebarRows} query={sideQuery} onQuery={setSideQuery} active={active} hasConversation={!!sidebarOwnerGroupId} onShownChange={setFallbackSideShown} empty={<p className="agents-list-none">{t('agents.sideEmpty')}</p>} />
             )}
           </div>
           <div className="wb-agent-main">
@@ -2248,7 +2233,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       ) : (
         <>
           {!sidebarOwnerGroupId && sessions !== null && (
-            <AgentSidePane rows={fallbackRows} query={sideQuery} onQuery={setSideQuery} active={active} onShownChange={setFallbackSideShown} empty={<p className="agents-list-none">{t('agents.sideEmpty')}</p>} />
+            <AgentSidePane rows={sidebarRows} query={sideQuery} onQuery={setSideQuery} active={active} hasConversation={false} onShownChange={setFallbackSideShown} empty={<p className="agents-list-none">{t('agents.sideEmpty')}</p>} />
           )}
           {banners}
           {groupsContent}
@@ -2424,9 +2409,167 @@ function atHome(sid: string, p: string): Promise<string> {
 
 const tmuxBgOf = (e: Entry) => (e.row || e.pane ? {} : readTmuxBg(tmuxCmds, e.key, Date.now(), TMUX_CMDS_FRESH))
 
+// Shared sidebar/list row builder: derives every row uniformly from herdr's
+// summary and the shared kept conversation cache (never branching on `current`
+// for tasks, status, title, or icons), so switching sessions only moves the
+// `current` highlight.
+function buildAgentListRows(opts: {
+  entries: Entry[]
+  all: SessionInfo[]
+  titles: Titles
+  pins: string[]
+  currentKey: string | null
+  splitKeys?: ReadonlySet<string>
+  placedAs?: { key: string; as: NonNullable<ConvoListRow['placeAs']> } | null
+  onPick: (e: Entry, how?: PickHow) => void
+  menuOf?: (e: Entry) => (MenuItem | null)[]
+}): ConvoListRow[] {
+  const { entries, all, titles, pins, currentKey, splitKeys, placedAs, onPick, menuOf } = opts
+  const hosts = hostCount(entries)
+  const wsByKey = new Map<string, string>()
+  for (const e of entries) if (e.row) wsByKey.set(e.key, e.row.wsId)
+  const pinAt = (key: string) => (pins.includes(key) ? pins.indexOf(key) : undefined)
+  const now = Date.now()
+  return entries.map((e): ConvoListRow => {
+    const sideCurrent = currentKey !== null && e.key === currentKey
+    const sideInSplit = !sideCurrent && !!splitKeys?.has(e.key)
+    const placeAs = placedAs && placedAs.key === e.key ? placedAs.as : undefined
+    const kept = keptConvoState(e.s.id, e.pane)
+    if (e.row) {
+      const r = e.row
+      const samePane =
+        !r.lost &&
+        !!kept?.bind &&
+        kept.bind.pane === r.a.pane_id &&
+        (!r.a.session || !kept.bind.session || kept.bind.session === r.a.session)
+      const keptFresh = samePane && now - kept.at < TMUX_CMDS_FRESH
+      const keptFresherThanHerdr = keptFresh && (r.a.since ?? 0) <= kept.at
+      if (samePane && kept.title && !keptTitle(titles, e)) {
+        titles.delete(e.key)
+        titles.set(e.key, { title: kept.title, pane: paneTitle(r.a.title ?? ''), session: kept.bind?.session ?? '' })
+        if (titles.size > 100) titles.delete(titles.keys().next().value!)
+      }
+      const named =
+        ((isCodex(r.a.agent) || isAgy(r.a.agent)) && r.a.thread_title) ||
+        keptTitle(titles, e) ||
+        (samePane && kept.title) ||
+        paneName(r.a)
+      const said = named || dirName(r.a.cwd) || r.a.agent
+      const raw = (['blocked', 'working', 'done', 'idle', 'unknown'] as const).includes(r.a.status as AgentStatus) ? (r.a.status as AgentStatus) : 'unknown'
+      const rec = reconcileAgentStatus({
+        herdrStatus: r.status,
+        herdrRawStatus: raw,
+        herdrSince: r.a.since,
+        herdrLost: r.lost,
+        bg: r.lost ? undefined : r.bg,
+        bgChecking: r.a.bg === 'checking',
+        bgSince: r.a.bg_since,
+        convoLive: keptFresherThanHerdr,
+        convoAgent: kept?.bind?.agent,
+        convoStatus: kept?.agentStatus,
+        convoWaitingFor: kept?.waitingFor,
+        convoWorkingSince: kept?.workingSince ?? (kept?.at || undefined),
+      })
+      const rawSt = rec.sideStatus
+      const bg = rec.bg
+      const interrupted =
+        !r.lost &&
+        !bg &&
+        rawSt !== 'working' &&
+        rawSt !== 'blocked' &&
+        (!!r.a.interrupted || (keptFresherThanHerdr && !!kept?.interrupted))
+      const st = interrupted && rawSt === 'done' ? 'idle' : rawSt
+      const since = rec.since
+      const endedForRow = kept?.endedCmds ?? keptEndedCmds(e.s.id, e.pane)
+      const convoRunning = keptFresh && kept?.available ? kept.running : undefined
+      const bgInfo = resolveAgentBgTasks({
+        herdrTasks: tasksOf(r),
+        convoRunning,
+        endedCmds: endedForRow,
+        rawCmds: rawCmdsOf(r),
+        lost: r.lost,
+      })
+      const tasks = bgInfo.tasks
+      const cmds = liveRowCmds(tasks, { rawCmds: cmdsOf(r), endedCmds: endedForRow, turnOver: st === 'done' || st === 'idle', blocked: st === 'blocked', lost: r.lost })
+      const parentKey = r.lost || !r.a.parent_pane ? undefined : agentKey(e.s, r.a.parent_pane)
+      const sameWsParent = !!parentKey && wsByKey.get(parentKey) === r.wsId
+      const waitKind = r.lost || bg || st !== 'blocked' ? undefined : r.a.wait_kind || waitKindOfKept(e.s.id, e.pane, r.a.since)
+      return {
+        key: e.key,
+        ...labelOf(e, said, hosts, !!named, sameWsParent),
+        now: r.lost || bg || st !== 'blocked' ? undefined : glanceOf(e.s.id, e.pane, st, r.a.since) || undefined,
+        program: r.a.agent,
+        status: st,
+        liveStatus: st,
+        lost: r.lost,
+        lastStatus: r.lost && r.last && r.last !== 'unknown' ? r.last : undefined,
+        lostAt: r.lost ? r.lostAt : undefined,
+        bg,
+        failed: failedOf(r, st),
+        interrupted,
+        model: r.lost ? undefined : r.a.model,
+        glance: r.lost || bg ? undefined : () => glanceOf(e.s.id, e.pane, st, r.a.since),
+        cmds,
+        tasks,
+        bgOverflow: bgInfo.overflowCount || undefined,
+        since,
+        createdAt: r.a.created_at,
+        current: sideCurrent,
+        inSplit: sideInSplit,
+        placeAs,
+        pinned: pinAt(e.key),
+        projectKey: normalizeProjectPath(r.a.cwd),
+        sessionGroup: sessionGroupOf(e, all),
+        parentKey,
+        lineageSource: r.lost ? undefined : r.a.lineage_source,
+        waitKind,
+        onPick: (how) => onPick(e, how),
+        ...(menuOf ? { menu: () => menuOf(e) } : {}),
+      }
+    }
+    const keptFresh = !!kept?.bind && now - kept.at < TMUX_CMDS_FRESH
+    const stFlag = keptFresh ? kept.agentStatus : undefined
+    const asks = stFlag === 'waiting' ? answerable(kept?.waitingFor) : !!stFlag && !!kept?.asking
+    const dialog = stFlag === 'waiting' && !asks
+    const tmuxStatus: AgentStatus = asks ? 'blocked' : stFlag === 'busy' ? 'working' : stFlag === 'idle' || dialog ? 'idle' : 'unknown'
+    const tmuxBg = keptFresh ? { cmds: kept.bgCmds, agents: kept.bgAgents } : tmuxBgOf(e)
+    const endedForRow = kept?.endedCmds ?? keptEndedCmds(e.s.id, e.pane)
+    const convoRunning = keptFresh && kept?.available ? kept.running : undefined
+    const tmuxBgInfo = resolveAgentBgTasks({
+      herdrTasks: rowTasks(tmuxBg.agents, tmuxBg.cmds),
+      convoRunning,
+      endedCmds: endedForRow,
+      rawCmds: tmuxBg.cmds,
+    })
+    const tmuxTasks = tmuxBgInfo.tasks
+    const tmuxCmds = liveRowCmds(tmuxTasks, { rawCmds: tmuxBg.cmds, endedCmds: endedForRow, turnOver: tmuxStatus !== 'working' && tmuxStatus !== 'blocked', blocked: tmuxStatus === 'blocked' })
+    const title = keptTitle(titles, e) || (keptFresh && (kept.title || kept.bind?.title)) || `${e.s.host_name} · ${sessionWhich(e.s, all)}`
+    return {
+      key: e.key,
+      title,
+      where: whereOf(e, hosts),
+      program: keptFresh ? kept.bind?.agent : undefined,
+      status: tmuxStatus,
+      liveStatus: tmuxStatus,
+      interrupted: keptFresh && tmuxStatus === 'idle' ? kept.interrupted : undefined,
+      cmds: tmuxCmds,
+      tasks: tmuxTasks,
+      bgOverflow: tmuxBgInfo.overflowCount || undefined,
+      since: keptFresh && tmuxStatus === 'working' ? (kept.workingSince ?? kept.at) : undefined,
+      current: sideCurrent,
+      inSplit: sideInSplit,
+      placeAs,
+      pinned: pinAt(e.key),
+      sessionGroup: sessionGroupOf(e, all),
+      onPick: (how) => onPick(e, how),
+      ...(menuOf ? { menu: () => menuOf(e) } : {}),
+    }
+  })
+}
+
 // The conversation of one agent, and what is sent to it. Keyed by the
 // agent: nothing of another's (its draft, what was sent, a stop) carries over.
-function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey, onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, sidebarCurrentKey, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, toast, composerEnter, sent, setSent, sending, setSending, draft: shownDraft, setDraftShown, used, lead, onClosed, onStarted, starting, query, onQuery }: {
+function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey, onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, onTitleChanged, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, toast, composerEnter, sent, setSent, sending, setSending, draft: shownDraft, setDraftShown, used, lead, onClosed, onStarted, starting, query, onQuery }: {
   onHead?: (h: AgentsHead | null) => void
   onLiveMark?: (m: { key: string; status: string; mark: AgentStatusMark } | null) => void
   cur: Entry
@@ -2455,7 +2598,10 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
   keysActive?: boolean
   isSecondary?: boolean
   isInSplit?: boolean
-  sidebarCurrentKey?: string | null
+  externalSide?: boolean
+  sharedRows: ConvoListRow[]
+  sidebarRowMenuRef?: { current: ((e: Entry) => (MenuItem | null)[]) | null }
+  onTitleChanged?: () => void
   tabTitle?: string
   tabProgram?: string
   splitKey?: string | null
@@ -2852,79 +2998,22 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
   const zeroKey = convo.bind ? `${convo.bind.pane} ${convo.bind.pid} ${convo.bind.start} ${NO_SESSION}` : ''
   const ofThis = (bind: string) => bind === bindKey || (!!zeroKey && bind === zeroKey)
 
-  // Where the one shown is placed on the lists while it is (see asHeld): as
-  // it was when it was gone to, or the page came back to, once its state is
-  // known. (Not again till then: looked at or answered, it would move.)
-  const [placedAs, setPlacedAs] = useState<ConvoListRow['placeAs']>(() => (carry().placed?.key === cur.key ? carry().placed!.as : undefined))
-  useEffect(() => void (carry().placed = placedAs ? { key: cur.key, as: placedAs } : undefined), [placedAs, cur.key])
-  // The list beside the thread (or from the bar on a narrow screen).
-  // Pinned at the top (prefs, so on every device of the account): by key,
-  // which no reconnect or gateway restart changes (see agentKey, tmuxKey).
+  // Keep titles map synced with optimistic /rename titles and notify the
+  // shared sidebar rows when convoTitle changes.
   const pins = usePrefs().pinnedAgents
-  const pinAt = (key: string) => (pins.includes(key) ? pins.indexOf(key) : undefined)
-  // A row's menu (the side list's), of whichever agent it is: as of now, not
-  // of when the rows were made (set below, with the bar's menu).
   const rowMenu = useRef<(e: Entry) => (MenuItem | null)[]>(() => [])
-  const rows = useMemo((): ConvoListRow[] => {
-    const hosts = hostCount(entries)
-    const wsByKey = new Map<string, string>()
-    for (const e of entries) if (e.row) wsByKey.set(e.key, e.row.wsId)
-    const activeSidebarKey = sidebarCurrentKey ?? cur.key
-    const out = entries.map((e): ConvoListRow => {
-      const current = e.key === cur.key && e.s.id === cur.s.id
-      const sideCurrent = e.key === activeSidebarKey
-      const sideInSplit = !isSecondary && !!isInSplit && !sideCurrent && (e.key === cur.key || (!!splitKey && e.key === splitKey))
-      if (current && convoTitle) {
-        titles.delete(e.key) // (the latest last: the map keeps its order of use)
-        titles.set(e.key, { title: convoTitle, pane: paneTitle(e.row?.a.title ?? ''), session: convo.bind?.session ?? '' })
-        if (titles.size > 100) titles.delete(titles.keys().next().value!)
-      }
-      if (e.row) {
-        const r = e.row
-        const named = ((isCodex(r.a.agent) || isAgy(r.a.agent)) && r.a.thread_title) || (current && convo.bind?.pane === r.a.pane_id && convoTitle) || keptTitle(titles, e) || paneName(r.a)
-        const said = named || dirName(r.a.cwd) || r.a.agent
-        const rawSt = current && reconciled ? reconciled.sideStatus : r.status
-        const bg = current && reconciled ? reconciled.bg : (r.lost ? undefined : r.bg)
-        const interrupted =
-          !r.lost &&
-          !bg &&
-          rawSt !== 'working' &&
-          rawSt !== 'blocked' &&
-          (!!r.a.interrupted || (current && !!agent?.interrupted))
-        const st = interrupted && rawSt === 'done' ? 'idle' : rawSt
-        const since = current && reconciled ? reconciled.since : (r.lost ? r.a.since : r.bg ? r.a.bg_since : r.a.since)
-        const endedForRow = current ? liveConvoEndedCmds : keptEndedCmds(e.s.id, e.pane)
-        const bgInfo = resolveAgentBgTasks({
-          herdrTasks: tasksOf(r),
-          convoRunning: current ? liveConvoRunning : undefined,
-          endedCmds: endedForRow,
-          rawCmds: rawCmdsOf(r),
-          lost: r.lost,
-        })
-        const tasks = bgInfo.tasks
-        const cmds = liveRowCmds(tasks, { rawCmds: cmdsOf(r), endedCmds: endedForRow, turnOver: st === 'done' || st === 'idle', blocked: st === 'blocked', lost: r.lost })
-        const parentKey = r.lost || !r.a.parent_pane ? undefined : agentKey(e.s, r.a.parent_pane)
-        const sameWsParent = !!parentKey && wsByKey.get(parentKey) === r.wsId
-        const waitKind = r.lost || bg || st !== 'blocked' ? undefined : r.a.wait_kind || waitKindOfKept(e.s.id, e.pane, r.a.since)
-        return { key: e.key, ...labelOf(e, said, hosts, !!named, sameWsParent), now: r.lost || bg || st !== 'blocked' ? undefined : glanceOf(e.s.id, e.pane, st, r.a.since) || undefined /* (said only of one waiting on the person) */, program: r.a.agent, status: st, liveStatus: st, lost: r.lost, lastStatus: r.lost && r.last && r.last !== 'unknown' ? r.last : undefined, lostAt: r.lost ? r.lostAt : undefined, bg, failed: failedOf(r, st), interrupted, model: r.lost ? undefined : r.a.model, glance: r.lost || bg ? undefined : () => glanceOf(e.s.id, e.pane, st, r.a.since), cmds, tasks, bgOverflow: bgInfo.overflowCount || undefined, since, createdAt: r.a.created_at, current: sideCurrent, inSplit: sideInSplit, pinned: pinAt(e.key), projectKey: normalizeProjectPath(r.a.cwd), sessionGroup: sessionGroupOf(e, all), parentKey, lineageSource: r.lost ? undefined : r.a.lineage_source, waitKind, onPick: (how) => onPick(e, how), menu: () => rowMenu.current(e) }
-      }
-      const title = (current && agent?.title) || keptTitle(titles, e) || `${e.s.host_name} · ${sessionWhich(e.s, all)}`
-      const tmuxStatus = current && agent ? agent.status : 'unknown'
-      const tmuxBg = current ? { cmds: convo.bgCmds, agents: convo.bgAgents } : tmuxBgOf(e)
-      const endedForRow = current ? liveConvoEndedCmds : keptEndedCmds(e.s.id, e.pane)
-      const tmuxBgInfo = resolveAgentBgTasks({
-        herdrTasks: rowTasks(tmuxBg.agents, tmuxBg.cmds),
-        convoRunning: current ? liveConvoRunning : undefined,
-        endedCmds: endedForRow,
-        rawCmds: tmuxBg.cmds,
-      })
-      const tmuxTasks = tmuxBgInfo.tasks
-      const tmuxCmds = liveRowCmds(tmuxTasks, { rawCmds: tmuxBg.cmds, endedCmds: endedForRow, turnOver: tmuxStatus !== 'working' && tmuxStatus !== 'blocked', blocked: tmuxStatus === 'blocked' })
-      return { key: e.key, title, where: whereOf(e, hosts), program: current ? agent?.program : undefined, status: tmuxStatus, liveStatus: tmuxStatus, interrupted: current ? agent?.interrupted : undefined, cmds: tmuxCmds, tasks: tmuxTasks, bgOverflow: tmuxBgInfo.overflowCount || undefined, since: current && tmuxStatus === 'working' ? convoWorkingSince : undefined, current: sideCurrent, inSplit: sideInSplit, pinned: pinAt(e.key), sessionGroup: sessionGroupOf(e, all), onPick: (how) => onPick(e, how), menu: () => rowMenu.current(e) }
-    })
-    return placedAs ? out.map((r) => (r.key === cur.key ? { ...r, placeAs: placedAs } : r)) : out
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [entries, cur, agent, reconciled, liveConvoRunning, liveConvoEndedCmds, convoWorkingSince, convoTitle, all, titles, onPick, placedAs, pins, splitKey, isSecondary, isInSplit, sidebarCurrentKey])
+  useEffect(() => {
+    if (!convoTitle) return
+    const prev = titles.get(cur.key)
+    const pane = paneTitle(cur.row?.a.title ?? '')
+    const session = convo.bind?.session ?? ''
+    if (prev && prev.title === convoTitle && prev.pane === pane && prev.session === session) return
+    titles.delete(cur.key)
+    titles.set(cur.key, { title: convoTitle, pane, session })
+    if (titles.size > 100) titles.delete(titles.keys().next().value!)
+    onTitleChanged?.()
+  }, [cur.key, cur.row?.a.title, convoTitle, convo.bind?.session, titles, onTitleChanged])
+  const rows = sharedRows
   const peerTitles = useMemo(
     () =>
       buildPeerTitles(
@@ -2959,18 +3048,6 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     },
     [all, entries, onPick],
   )
-  const shown = rows.find((r) => r.key === cur.key)
-  const known = !!shown && shown.status !== 'unknown'
-  useEffect(() => {
-    if (!active) return setPlacedAs(undefined)
-    if (!known || !shown) return
-    setPlacedAs((p) => {
-      if (!p) return shown.status === 'done' ? { status: shown.status, since: shown.since, cmds: shown.cmds } : undefined
-      if (p.status === 'done' && shown.status !== 'done' && shown.status !== 'idle') return undefined
-      return p
-    })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, known, shown?.status])
 
   // Stop and "send now": pressed by the gateway in the agent's pane, for the
   // process the conversation shows; what became of it is said for a while.
@@ -5185,6 +5262,14 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
     unlinkItem(e),
     closable(e) ? { label: t('agents.close'), icon: <Power size={16} />, danger: true, separator: true, onSelect: () => setClosing(e) } : null,
   ]
+  const rowMenuBridge = useCallback((e: Entry) => rowMenu.current(e), [])
+  useLayoutEffect(() => {
+    if (!sidebarRowMenuRef || !active) return
+    sidebarRowMenuRef.current = rowMenuBridge
+    return () => {
+      if (sidebarRowMenuRef.current === rowMenuBridge) sidebarRowMenuRef.current = null
+    }
+  }, [sidebarRowMenuRef, active, rowMenuBridge])
   const { config: translateCfg } = useTranslateConfig()
   // (Thinking translation off, or on as a literal translation or as the original with a plain summary: one row of
   // the menu, the three as a segmented control — it was two items. Doc item 38, 11-24.)
@@ -5451,6 +5536,7 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
       onStop={!pi && canPress && !lead && (!!draft.trim() || !!up || askHides) ? () => press('stop') : undefined}
       stop={said?.what === 'stop' && said.bind === bindKey ? said.text : undefined}
       side={isSecondary ? undefined : { rows }}
+      externalSide={externalSide}
       selfRow={curLineageRow}
       selfKey={cur.key}
       tabTitle={tabTitle}
@@ -5789,36 +5875,23 @@ function PhoneList({ entries, all, titles, query, onQuery, onPick }: { entries: 
     }
   }
   const pins = usePrefs().pinnedAgents
-  // (Its rows as the side list's are made — see AgentChat — none of them the one shown.)
-  const rows = useMemo((): ConvoListRow[] => {
-    const hosts = hostCount(entries)
-    const wsByKey = new Map<string, string>()
-    for (const e of entries) if (e.row) wsByKey.set(e.key, e.row.wsId)
-    const pinAt = (key: string) => (pins.includes(key) ? pins.indexOf(key) : undefined)
-    return entries.map((e): ConvoListRow => {
-      if (e.row) {
-        const r = e.row
-        const named = ((isCodex(r.a.agent) || isAgy(r.a.agent)) && r.a.thread_title) || keptTitle(titles, e) || paneName(r.a)
-        const said = named || dirName(r.a.cwd) || r.a.agent
-        const parentKey = r.lost || !r.a.parent_pane ? undefined : agentKey(e.s, r.a.parent_pane)
-        const sameWsParent = !!parentKey && wsByKey.get(parentKey) === r.wsId
-        const phoneInterrupted = !r.lost && !r.bg && r.status !== 'working' && r.status !== 'blocked' && !!r.a.interrupted
-        const phoneSt = phoneInterrupted && r.status === 'done' ? 'idle' : r.status
-        const endedForRow = keptEndedCmds(e.s.id, e.pane)
-        const bgInfo = resolveAgentBgTasks({ herdrTasks: tasksOf(r), endedCmds: endedForRow, rawCmds: rawCmdsOf(r), lost: r.lost })
-        const tasks = bgInfo.tasks
-        const cmds = liveRowCmds(tasks, { rawCmds: cmdsOf(r), endedCmds: endedForRow, turnOver: phoneSt === 'done' || phoneSt === 'idle', blocked: phoneSt === 'blocked', lost: r.lost })
-        return { key: e.key, ...labelOf(e, said, hosts, !!named, sameWsParent), now: r.lost || r.bg || phoneSt !== 'blocked' ? undefined : glanceOf(e.s.id, e.pane, phoneSt, r.a.since) || undefined, program: r.a.agent, status: phoneSt, liveStatus: phoneSt, lost: r.lost, lastStatus: r.lost && r.last && r.last !== 'unknown' ? r.last : undefined, lostAt: r.lost ? r.lostAt : undefined, bg: r.lost ? undefined : r.bg, failed: failedOf(r, phoneSt), interrupted: phoneInterrupted, model: r.lost ? undefined : r.a.model, glance: r.lost || r.bg ? undefined : () => glanceOf(e.s.id, e.pane, phoneSt, r.a.since), cmds, tasks, bgOverflow: bgInfo.overflowCount || undefined, since: r.lost ? r.a.since : r.bg ? r.a.bg_since : r.a.since, createdAt: r.a.created_at, current: false, pinned: pinAt(e.key), projectKey: normalizeProjectPath(r.a.cwd), sessionGroup: sessionGroupOf(e, all), parentKey, lineageSource: r.lost ? undefined : r.a.lineage_source, onPick: () => onPick(e) }
-      }
-      const title = keptTitle(titles, e) || `${e.s.host_name} · ${sessionWhich(e.s, all)}`
-      const tmuxBg = tmuxBgOf(e)
-      const endedForRow = keptEndedCmds(e.s.id, e.pane)
-      const tmuxBgInfo = resolveAgentBgTasks({ herdrTasks: rowTasks(tmuxBg.agents, tmuxBg.cmds), endedCmds: endedForRow, rawCmds: tmuxBg.cmds })
-      const tmuxTasks = tmuxBgInfo.tasks
-      const tmuxCmds = liveRowCmds(tmuxTasks, { rawCmds: tmuxBg.cmds, endedCmds: endedForRow })
-      return { key: e.key, title, where: whereOf(e, hosts), status: 'unknown', cmds: tmuxCmds, tasks: tmuxTasks, bgOverflow: tmuxBgInfo.overflowCount || undefined, current: false, pinned: pinAt(e.key), sessionGroup: sessionGroupOf(e, all), onPick: () => onPick(e) }
-    })
-  }, [entries, titles, all, pins, onPick])
+  const keptConvoVer = useKeptConvoVersion()
+  const onPickRef = useRef(onPick)
+  onPickRef.current = onPick
+  // (Its rows share the exact same herdr + kept-conversation derivation as the desktop sidebar.)
+  const rows = useMemo(
+    (): ConvoListRow[] =>
+      buildAgentListRows({
+        entries,
+        all,
+        titles,
+        pins,
+        currentKey: null,
+        onPick: (e) => onPickRef.current(e),
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [entries, titles, all, pins, keptConvoVer],
+  )
   const liveKeys = useMemo(() => new Set(rows.map((r) => r.key)), [rows])
   const mineRows = useMemo(
     () => rows.filter((r) => r.status === 'blocked' || (r.status === 'done' && !(r.parentKey && liveKeys.has(r.parentKey)))),

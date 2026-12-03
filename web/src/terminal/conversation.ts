@@ -1,12 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { api, ApiError, authGen } from '../api'
 import { triggerCorraldHintsCheck } from '../corraldApi'
 import type { RowCmds } from './agentOrder'
 import { knownSession } from './agents'
+import { isInterruptedTurn } from './interruptDraft'
 import { nextConvoPeers, type ConvoPeerInfo } from './peerSender'
 import { isPushHostCovered, onPushConvo, onPushStateChange, watchPushHosts } from './pushEvents'
 import { CONVO_POLL_COVERED, convoNextPollDelay, matchesConvoHint, type ConvoRequestSource } from './pushEventsLogic'
 import { convoNonePollDelay } from './convoLocateState'
+import { convoLastUserMs } from './sideState'
 
 // The conversation view's data: the agent's own log of the session in the
 // focused (herdr) or active (tmux) pane, as the gateway reads it
@@ -392,6 +394,22 @@ const initial = (of?: string): Convo => ({ status: 'loading', entries: [], older
 // where it was. Without it, each switch drew "reading…" first: a flash.
 // (All of it from the same answer, kept when it is read: what shows from it
 // is made from it again, never from a state not yet drawn.)
+export interface KeptConvoState {
+  at: number
+  available: boolean
+  bind?: ConvoBind
+  agentStatus?: 'busy' | 'idle' | 'waiting'
+  waitingFor?: string
+  asking?: boolean
+  title?: string
+  running?: ConvoRunning[]
+  endedCmds?: ConvoEndedCmd[]
+  bgCmds?: RowCmds
+  bgAgents?: { id: string; what?: string; since?: number; agent?: string; task?: string; cmd?: string }[]
+  workingSince?: number
+  interrupted?: boolean
+}
+
 interface Kept {
   gen: number
   rev: number
@@ -399,17 +417,81 @@ interface Kept {
   tail: ConvoEntry[] // its last entries, oldest first (see keptEntries)
   byseq: Map<number, ConvoEntry>
   a: Omit<Answer, 'entries' | 'gen' | 'rev' | 'reset' | 'more'>
+  summary: KeptConvoState
+  sig: string
 }
 const kept = new Map<string, Kept>()
 const KEEP = 40 // (as many as the agents' page keeps drawn — 20 tabs, each of two with a split — see its tabs)
 const keyOf = (session: string, pane?: string) => session + ' ' + (pane ?? '')
+let keptVersion = 0
+const keptListeners = new Set<() => void>()
+const subscribeKept = (fn: () => void) => {
+  keptListeners.add(fn)
+  return () => void keptListeners.delete(fn)
+}
+const notifyKept = () => {
+  keptVersion++
+  for (const fn of keptListeners) fn()
+}
+export function useKeptConvoVersion(): number {
+  return useSyncExternalStore(subscribeKept, () => keptVersion, () => keptVersion)
+}
+
+function buildKeptSummary(at: number, tail: ConvoEntry[], facts: Omit<Answer, 'entries' | 'gen' | 'rev' | 'reset' | 'more'>): { summary: KeptConvoState; sig: string } {
+  const bgCmds = cmdsOf(facts)
+  const bgAgents = facts.bg_agent_list?.length ? facts.bg_agent_list : undefined
+  const running = facts.running?.length ? facts.running : undefined
+  const endedCmds = facts.ended_cmds?.length ? facts.ended_cmds : undefined
+  const workingSince = convoLastUserMs(tail)
+  const interrupted = isInterruptedTurn(tail)
+  const ask = asking(tail)
+  const summary: KeptConvoState = {
+    at,
+    available: facts.available,
+    bind: facts.bind,
+    agentStatus: facts.agent_status,
+    waitingFor: facts.waiting_for,
+    asking: ask || undefined,
+    title: facts.title || undefined,
+    running,
+    endedCmds,
+    bgCmds,
+    bgAgents,
+    workingSince,
+    interrupted: interrupted || undefined,
+  }
+  const sig = JSON.stringify({
+    available: summary.available,
+    bind: summary.bind,
+    agentStatus: summary.agentStatus,
+    waitingFor: summary.waitingFor,
+    asking: summary.asking,
+    title: summary.title,
+    running: summary.running,
+    endedCmds: summary.endedCmds,
+    bgCmds: summary.bgCmds,
+    bgAgents: summary.bgAgents,
+    workingSince: summary.workingSince,
+    interrupted: summary.interrupted,
+  })
+  return { summary, sig }
+}
+
 function remember(key: string, gen: number, rev: number, byseq: Map<number, ConvoEntry>, a: Answer) {
   const { entries: _e, gen: _g, rev: _r, reset: _x, more: _m, ...facts } = a
+  const prev = kept.get(key)
   kept.delete(key) // (the latest last: the map keeps its order of use)
   // (Its tail sorted once here, not each time a list is drawn.)
   const tail = [...byseq.values()].sort((x, y) => x.seq - y.seq).slice(-TAIL)
-  kept.set(key, { gen, rev, at: Date.now(), tail, byseq, a: facts })
-  while (kept.size > KEEP) kept.delete(kept.keys().next().value!)
+  const at = Date.now()
+  const { summary, sig } = buildKeptSummary(at, tail, facts)
+  kept.set(key, { gen, rev, at, tail, byseq, a: facts, summary, sig })
+  let evicted = false
+  while (kept.size > KEEP) {
+    kept.delete(kept.keys().next().value!)
+    evicted = true
+  }
+  if (!prev || prev.sig !== sig || evicted) notifyKept()
 }
 
 // prefetchConversation reads a pane's conversation into what is kept, as a
@@ -468,9 +550,15 @@ export function keptEndedCmds(sessionId: string, pane: string | undefined): Conv
   return k?.a.ended_cmds?.length ? k.a.ended_cmds : undefined
 }
 
+export function keptConvoState(sessionId: string, pane: string | undefined): KeptConvoState | undefined {
+  return kept.get(keyOf(sessionId, pane))?.summary
+}
+
 // (Another account signed in, or none: nothing of the one before stays.)
 export function forgetConversations() {
+  if (!kept.size) return
   kept.clear()
+  notifyKept()
 }
 
 const sameBind = (a?: ConvoBind, b?: ConvoBind) =>
@@ -483,8 +571,46 @@ const POLL = 2000
 const RETRY = 5000
 const MAX = 6000 // (entries kept, as the gateway keeps at most)
 
+function convoFromKept(key: string, was: Kept): Convo {
+  const now = Date.now()
+  const k = was.a
+  if (!k.available) {
+    return { ...initial(key), status: 'none', reason: k.reason, gen: was.gen, bind: k.bind, meta: k.meta, agentStatus: k.agent_status, waitingFor: k.waiting_for, okAt: now, changedAt: now }
+  }
+  const entries = [...was.byseq.values()].sort((x, y) => x.seq - y.seq)
+  const older = !!k.older || entries.length === MAX
+  const freshPeers = now - was.at <= 10 * 60 * 1000 ? nextConvoPeers(undefined, k.peers) : undefined
+  return {
+    ...initial(key),
+    status: 'ready',
+    entries,
+    older,
+    olderCut: older && (!!k.older_cut || entries.length === MAX),
+    gen: was.gen,
+    bind: k.bind,
+    agentStatus: k.agent_status,
+    waitingFor: k.waiting_for,
+    bgCmds: cmdsOf(k),
+    bgAgents: k.bg_agent_list?.length ? k.bg_agent_list : undefined,
+    title: k.title || undefined,
+    tasks: k.tasks?.length ? k.tasks : undefined,
+    meta: k.meta,
+    queued: k.queued?.length ? k.queued : undefined,
+    running: k.running?.length ? k.running : undefined,
+    endedCmds: k.ended_cmds?.length ? k.ended_cmds : undefined,
+    peers: freshPeers,
+    failing: false,
+    okAt: now,
+    changedAt: now,
+    of: key,
+  }
+}
+
 export function useConversation(sessionId: string, enabled: boolean, pane: string | undefined, hostId?: number): Convo {
-  const [convo, setConvo] = useState<Convo>(() => initial())
+  const initKey = enabled ? keyOf(sessionId, pane) : ''
+  const initKept = initKey ? kept.get(initKey) : undefined
+  const hydratedRef = useRef<{ key: string; kept: Kept } | null>(initKept ? { key: initKey, kept: initKept } : null)
+  const [convo, setConvo] = useState<Convo>(() => (initKept ? convoFromKept(initKey, initKept) : initial()))
   const paneRef = useRef(pane)
   paneRef.current = pane
   const effectiveHostId = hostId ?? knownSession(sessionId)?.host_id
@@ -693,16 +819,14 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
         gen = was.gen
         rev = was.rev
         byseq = new Map(was.byseq)
-        const now = Date.now()
-        const k = was.a
-        if (!k.available) setConvo({ ...initial(key), status: 'none', reason: k.reason, gen, bind: k.bind, meta: k.meta, agentStatus: k.agent_status, waitingFor: k.waiting_for, okAt: now, changedAt: now })
-        else {
-          const entries = [...byseq.values()].sort((x, y) => x.seq - y.seq)
-          const older = !!k.older || entries.length === MAX
-          const freshPeers = now - was.at <= 10 * 60 * 1000 ? nextConvoPeers(undefined, k.peers) : undefined
-          setConvo({ ...initial(key), status: 'ready', entries, older, olderCut: older && (!!k.older_cut || entries.length === MAX), gen, bind: k.bind, agentStatus: k.agent_status, waitingFor: k.waiting_for, bgCmds: cmdsOf(k), bgAgents: k.bg_agent_list?.length ? k.bg_agent_list : undefined, title: k.title || undefined, tasks: k.tasks?.length ? k.tasks : undefined, meta: k.meta, queued: k.queued?.length ? k.queued : undefined, running: k.running?.length ? k.running : undefined, endedCmds: k.ended_cmds?.length ? k.ended_cmds : undefined, peers: freshPeers, failing: false, okAt: now, changedAt: now, of: key })
+        if (hydratedRef.current && hydratedRef.current.key === key && hydratedRef.current.kept === was) {
+          hydratedRef.current = null
+          return
         }
+        hydratedRef.current = null
+        setConvo(convoFromKept(key, was))
       } else {
+        hydratedRef.current = null
         gen = 0
         rev = 0
         byseq = new Map()
