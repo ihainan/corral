@@ -260,4 +260,43 @@ const {
   assert.match(appCss, /\.audit-desk-bar\s+\.desk-btn\s*\{\s*min-height:\s*44px;\s*height:\s*44px;/, 'audit Export CSV button is 44px on touch')
 }
 
+// ============================================================================
+// 5. Batch 3 low-severity mobile/tablet audit fixes (10 items)
+// ============================================================================
+{
+  const appCss = readSrc('../src/styles/app.css')
+  const termCss = readSrc('../src/styles/terminal.css')
+  const agentsSrc = readSrc('../src/pages/AgentsChat.tsx')
+  const dockSrc = readSrc('../src/terminal/dock.tsx')
+
+  // #1 Touch tab height >= 44px inside 48px tab strip.
+  assert.match(termCss, /\.term-bar:has\(\.term-tabs\)\s*\{\s*height:\s*calc\(48px/, 'touch tab strip accommodates 44px tabs')
+  assert.match(termCss, /\.term-tab,\s*\.term-tab-new\s*\{\s*height:\s*44px;\s*min-height:\s*44px;/, 'touch tabs must be >= 44px tall')
+
+  // #2 Effort chip min-width 44px on touch.
+  assert.match(termCss, /\.convo-runs-effort\s*\{\s*min-width:\s*44px;/, 'effort chip must be >= 44px wide on touch')
+
+  // #3 Context popover cost row >= 44px tall on touch.
+  assert.match(termCss, /\.convo-cost-row\s*\{\s*min-height:\s*44px;/, 'cost breakdown rows must be >= 44px tall on touch')
+
+  // #4 Header background tasks badge ::after hit height >= 44px.
+  assert.match(termCss, /\.convo-bar-bg::after\s*\{\s*content:\s*'';\s*position:\s*absolute;\s*inset:\s*-12px -4px;/, 'convo-bar-bg touch hit height must expand to 44px')
+
+  // #5-#6 Phone & touch sidebar order/new buttons, search input/clear, and outside-blocked chip >= 44px.
+  assert.match(termCss, /\.agents-phone\s+\.list-toolbar\s+\.list-order-btn,[\s\S]*?width:\s*44px;\s*height:\s*44px;/, 'phone list order/new buttons are 44x44')
+  assert.match(termCss, /\.list-search\s*\{\s*height:\s*44px;\s*\}[\s\S]*?\.list-search-clear\s*\{\s*width:\s*44px;\s*height:\s*44px;/, 'list search and clear button are 44px on touch')
+  assert.match(termCss, /\.convo-outside-blocked-chip\s*\{\s*min-height:\s*44px;/, 'outside-blocked approval chip is >= 44px tall on touch')
+
+  // #7 Notification settings push-denied recheck button >= 44px & settings bottom padding clears wb-status.
+  assert.match(appCss, /\.push-denied\s+\.link-btn\s*\{[^}]*min-height:\s*44px;\s*min-width:\s*44px;/, 'push-denied recheck button is >= 44x44 on touch')
+  assert.match(appCss, /\.shell\.wb-shell\s+\.page-settings\s*\{\s*padding-bottom:\s*calc\(var\(--wb-status\)\s*\+\s*48px\);/, 'settings page clears fixed wb-status bar')
+
+  // #9 Settings segmented theme toggle >= 44px on touch.
+  assert.match(appCss, /\.setting\s+\.seg\s+button\s*\{\s*min-height:\s*44px;\s*height:\s*44px;/, 'settings theme segmented buttons are 44px on touch')
+
+  // #10 iOS theme-color sync: overlay Dock calls refreshChromeColor on close & tablet tab strip aligns to #f6f7f9.
+  assert.match(dockSrc, /refreshChromeColor\(\)/, 'overlay Dock calls refreshChromeColor on close')
+  assert.match(agentsSrc, /const tabStripBar\s*=\s*!stack\s*&&\s*\(wb\b/, 'tablet workbench tab strip aligns chrome color with #f6f7f9 / #15181d')
+}
+
 console.log('mobile-audit-fixes: all tests passed')

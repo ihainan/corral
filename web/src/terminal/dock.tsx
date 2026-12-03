@@ -10,7 +10,7 @@ import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as Reac
 import { FolderOpen, GitCompareArrows, Info, Maximize2, Minimize2, X } from 'lucide-react'
 import { api } from '../api'
 import { t } from '../i18n'
-import { usePrefs } from '../prefs'
+import { refreshChromeColor, usePrefs } from '../prefs'
 import { ChangesBody, useChanges, type ChangesActs, type ChangesAgainst } from './changesView'
 import { FilesBrowser } from './FilesDialog'
 import { TextPreview } from './textPreview'
@@ -102,6 +102,13 @@ export function Dock({
   useEffect(() => {
     if (tab === 'files') setFilesShown(true)
   }, [tab])
+  // When an overlay right dock closes (or returns beside the thread), nudge iOS
+  // theme-color so Safari re-samples the status bar cleanly.
+  const isOver = over || expanded > 0
+  useEffect(() => {
+    if (!isOver) return
+    return () => refreshChromeColor()
+  }, [isOver])
   const root = useRef<HTMLElement>(null)
   // (Tabs as a tablist: the arrows between them, Home and End; the one shown the one reached by Tab.)
   const tabKeys = (e: ReactKeyboardEvent) => {

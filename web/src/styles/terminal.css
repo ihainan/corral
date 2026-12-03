@@ -123,6 +123,9 @@ html.term-mode body { position: fixed; inset: 0; }
   .term-bar { height: calc(36px + env(safe-area-inset-top, 0px)); background: var(--term-chrome); }
   .term-bar:has(.term-tabs) { height: calc(38px + env(safe-area-inset-top, 0px)); background: var(--tab-strip); }
 }
+@media (pointer: coarse), (any-pointer: coarse) {
+  .term-bar:has(.term-tabs) { height: calc(48px + env(safe-area-inset-top, 0px)); background: var(--tab-strip); }
+}
 @media (forced-colors: active) {
   .term-bar:has(.term-tabs) { border-bottom: 1px solid CanvasText; }
 }
@@ -901,19 +904,18 @@ html.kb-open .keybar { padding-bottom: 6px; }
 .term-page-badge { position: absolute; top: -2px; right: -3px; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px; font-size: 10px; line-height: 16px; font-weight: 600; font-variant-numeric: tabular-nums; text-align: center; color: var(--term-chrome); background: var(--term-warn-text); }
 @media (forced-colors: active) { .term-page-badge { forced-color-adjust: none; background: Highlight; color: HighlightText; } }
 @media (pointer: coarse) { .term-page { width: 40px; height: 40px; } }
-/* (A finger's: 40 high in the 44 bar — ux1101 T31; tab close 44×44 hit area without overlapping tab title.) */
-@media (pointer: coarse) {
-  .term-tab, .term-tab-new { height: 40px; }
-  .term-tab-new { width: 40px; }
+/* (A finger's: 44 high in the 48 bar; tab close 44×44 hit area without overlapping tab title.) */
+@media (pointer: coarse), (any-pointer: coarse) {
+  .term-tabs { padding-top: 4px; }
+  .term-tab, .term-tab-new { height: 44px; min-height: 44px; }
+  .term-tab-new { width: 44px; }
   .term-tab.has-x { gap: 0; padding-right: 0; }
-  .term-tab-x { width: 44px; height: 40px; border-radius: var(--r); }
-  .term-tab-x::after { content: ''; position: absolute; inset: -2px 0; }
+  .term-tab-x { width: 44px; height: 44px; border-radius: var(--r); }
+  .term-tab-x::after { content: ''; position: absolute; inset: 0; }
 }
 @media (any-pointer: coarse) {
   .term-tab-new, .agent-group-split-toggle { position: relative; }
   .term-tab-new::after, .agent-group-split-toggle::after { content: ''; position: absolute; inset: -6px; }
-  .term-tab-x { position: relative; }
-  .term-tab-x::after { content: ''; position: absolute; inset: -10px; }
 }
 /* Narrow split tab bars: shrink inactive tab min-width and leave right clearance past the fade mask so active tab close button never overlaps the overflow dropdown. */
 .agent-groups.is-split .agent-tabs .term-tab { min-width: 96px; }
@@ -1110,6 +1112,9 @@ html.term-dark .overlay, html.term-dark .menu, html.term-dark .toast {
 }
 @media (pointer: fine) {
   .agent-groups { --agent-bar-h: calc(38px + env(safe-area-inset-top, 0px)); }
+}
+@media (pointer: coarse), (any-pointer: coarse) {
+  .agent-groups { --agent-bar-h: calc(48px + env(safe-area-inset-top, 0px)); }
 }
 .agent-groups.is-split {
   grid-template-columns: minmax(0, var(--split-pct)) 0px minmax(0, 1fr);
@@ -1309,6 +1314,9 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 @media (pointer: coarse) {
   .convo-runs { gap: 6px; margin: -4px 0 -4px; } /* (stays clear of the composer box above; down toward the safe area) */
   .convo-runs-item { padding-top: 13px; padding-bottom: 13px; }
+}
+@media (pointer: coarse), (any-pointer: coarse) {
+  .convo-runs-effort { min-width: 44px; justify-content: center; }
 }
 .convo-gauge { flex: none; }
 .convo-gauge circle { fill: none; stroke-width: 1.6; }
@@ -2199,8 +2207,8 @@ button.gch-ut:hover { background: var(--term-hover); }
 }
 .convo-bar-bg:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: 2px; }
 .convo-bar-bg-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--term-accent-text); }
-@media (pointer: coarse) {
-  .convo-bar-bg::after { content: ''; position: absolute; inset: -8px -4px; }
+@media (pointer: coarse), (any-pointer: coarse) {
+  .convo-bar-bg::after { content: ''; position: absolute; inset: -12px -4px; }
 }
 @media (max-width: 640px) {
   .convo-bar { gap: 6px; padding-left: max(12px, env(safe-area-inset-left, 0px)); padding-right: max(12px, env(safe-area-inset-right, 0px)); }
@@ -2672,7 +2680,12 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .list-search input::placeholder { color: var(--term-fg-3); }
 .list-search input:focus, .list-search input:focus-visible { outline: none; box-shadow: none; } /* (the box shows it) */
 .list-search-clear { width: 26px; height: 26px; }
-@media (pointer: coarse) { .list-search-clear { width: 36px; height: 36px; } }
+@media (pointer: coarse), (any-pointer: coarse) {
+  .list-search { height: 44px; }
+  .list-search-clear { width: 44px; height: 44px; }
+  .list-search input { font-size: 16px; }
+  .list-order-btn, .list-new-btn { width: 44px; height: 44px; }
+}
 .list-search-icon { flex: none; display: flex; justify-content: center; }
 .list-search-hint { flex: none; padding-right: 6px; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-3); white-space: nowrap; }
 @media (pointer: coarse) { .list-search input { font-size: 16px; } }
@@ -2864,6 +2877,10 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 }
 .convo-outside-blocked-chip:hover { background: var(--term-row-hover); }
 .convo-outside-blocked-chip:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: 1px; }
+@media (pointer: coarse), (any-pointer: coarse) {
+  .convo-outside-blocked-list { gap: 6px; }
+  .convo-outside-blocked-chip { min-height: 44px; display: inline-flex; align-items: center; padding: 6px 10px; }
+}
 /* Contextual corrald suggestion banner above the agent list (phase 2b). */
 .convo-corrald-hint {
   flex: none;
@@ -3371,10 +3388,10 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .agents-list.agents-phone > .convo-list-groups { flex: 1 1 auto; min-height: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px)); }
 /* Phone list toolbar: four aligned 40px controls in one non-wrapping row (search fills remaining width). */
 .agents-phone .list-toolbar {
-  flex-wrap: nowrap; align-items: center; gap: 6px; min-height: 40px; margin: 0 0 8px; min-width: 0; max-width: 100%;
+  flex-wrap: nowrap; align-items: center; gap: 6px; min-height: 44px; margin: 0 0 8px; min-width: 0; max-width: 100%;
 }
 .agents-phone .list-toolbar > .list-search {
-  flex: 1 1 0; min-width: 0; height: 40px; margin: 0; padding: 0 4px 0 10px; gap: 6px;
+  flex: 1 1 0; min-width: 0; height: 44px; margin: 0; padding: 0 4px 0 10px; gap: 6px;
   border: 1px solid var(--term-line); border-radius: var(--r);
   background: color-mix(in srgb, var(--term-fg) 5%, transparent);
 }
@@ -3383,7 +3400,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .agents-phone .list-toolbar > .list-toolbar-end { display: contents; }
 .agents-phone .agents-phone-mine {
   position: relative; flex: none; display: inline-flex; align-items: center; justify-content: center;
-  height: 40px; padding: 0 10px; border: 1px solid var(--term-line-strong); border-radius: var(--r);
+  height: 44px; padding: 0 10px; border: 1px solid var(--term-line-strong); border-radius: var(--r);
   background: transparent; color: var(--term-fg-2); font: inherit; font-size: var(--fs-sub); line-height: var(--lh-sub);
   font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer;
   transition: background-color 0.12s var(--ease), border-color 0.12s var(--ease), color 0.12s var(--ease);
@@ -3398,7 +3415,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .agents-phone .agents-phone-mine:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: -2px; }
 .agents-phone .list-toolbar .list-order-btn,
 .agents-phone .list-toolbar .list-new-btn {
-  flex: none; width: 40px; height: 40px; border: 1px solid var(--term-line-strong); border-radius: var(--r);
+  flex: none; width: 44px; height: 44px; border: 1px solid var(--term-line-strong); border-radius: var(--r);
   background: transparent; color: var(--term-fg-2);
   transition: background-color 0.12s var(--ease), border-color 0.12s var(--ease), color 0.12s var(--ease);
 }
@@ -3998,7 +4015,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-cost-tokens { display: flex; flex-wrap: wrap; gap: 2px 10px; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-3); font-variant-numeric: tabular-nums; }
 .convo-cost-tokens.is-detail { padding: 2px 0 4px 16px; }
 .convo-cost-tokens > span { white-space: nowrap; }
-@media (pointer: coarse) { .convo-cost-row { padding: 8px 4px; } }
+@media (pointer: coarse), (any-pointer: coarse) { .convo-cost-row { min-height: 44px; padding: 8px 4px; } }
 
 /* The conversation searched: a bar under its own, the hits under it */
 .convo-search { flex: none; display: flex; flex-direction: column; border-bottom: 1px solid var(--term-line); background: var(--term-bg); font-family: var(--font-ui); }
@@ -4539,6 +4556,10 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   .convo-list-kids::after { content: ''; position: absolute; inset: -11px -6px; }
   .convo-list-kids.is-icon-only { min-width: 22px; }
   .convo-list-kids.is-icon-only::after { inset: -11px -11px; }
+}
+@media (any-pointer: coarse) {
+  .convo-side .list-search, .convo-picker .list-search, .agents-phone .list-toolbar > .list-search { height: 44px; border-radius: var(--r); }
+  .convo-side .list-order-btn, .convo-side .list-new-btn { width: 44px; height: 44px; }
 }
 
 /* Read-only agent notice bar in place of the composer (e.g. pi phase 1). */

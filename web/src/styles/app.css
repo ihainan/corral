@@ -997,10 +997,15 @@ label.setting { cursor: pointer; }
 .setting-link:hover { background: var(--bg-hover); text-decoration: none; }
 .setting-link.danger, .setting-link.danger .row-icon { color: var(--danger); }
 .setting .seg button { height: 32px; padding: 0 10px; font-size: var(--fs-sub); line-height: var(--lh-sub); }
-@media (pointer: coarse) { .setting .seg button { height: 40px; } } /* (in its 2px frame: 44 to touch — pages-1105 4.3) */
+@media (pointer: coarse), (any-pointer: coarse) {
+  .setting .seg button { min-height: 44px; height: 44px; }
+  .push-denied .link-btn { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; padding: 0 6px; }
+}
 /* The settings page: a little wider than a form, sections further apart. */
 .page-settings > * { max-width: 680px; }
 .page-settings .section + .section { margin-top: 16px; }
+.shell.wb-shell .page-settings { padding-bottom: calc(var(--wb-status) + 48px); }
+.shell.wb-shell .page-settings :is(button, a, input, select) { scroll-margin-bottom: calc(var(--wb-status) + 12px); }
 /* The font size stepper framed as the segmented controls beside it. */
 .setting .stepper { gap: 2px; padding: 2px; border-radius: var(--r); background: var(--bg-subtle); box-shadow: inset 0 0 0 1px var(--line); }
 .setting .stepper .icon-btn { width: 32px; height: 32px; color: var(--fg-2); }
