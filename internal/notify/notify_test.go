@@ -1119,7 +1119,39 @@ func TestSummaryNoteCarriesTargets(t *testing.T) {
 		t.Fatalf("50-target summary pushes delivered = %d, want 1", pushes.Load())
 	}
 
-	// Any oversized regular note sheds optional Actions/Body to stay <= maxPushPayloadBytes.
+	// Any oversized regular note sheds in-page enrichment first, then Actions/Body,
+	// to stay <= maxPushPayloadBytes while preserving core mobile push fields.
+	richOverBudget := Note{
+		Title:    "Approval needed: Build",
+		TitleZh:  "需要批准：Build",
+		Body:     "Claude Code wants to run: go test ./...",
+		BodyZh:   "Claude Code 要运行命令：go test ./...",
+		Host:     "prod-dev-box",
+		Agent:    "Claude Code",
+		Detail:   strings.Repeat("d", 3200),
+		DetailZh: strings.Repeat("摘", 600),
+		At:       1733110000000,
+		URL:      "/agents?s=s1&pane=p1",
+		Tag:      "rich-over",
+		Actions:  []Action{{Action: "1", Title: "Yes", TitleZh: "允许"}},
+		Answer:   "tok-rich",
+		Kind:     "needs",
+	}
+	safeRich := marshalPushPayload(richOverBudget)
+	if len(safeRich) > maxPushPayloadBytes {
+		t.Fatalf("rich over-budget payload = %d bytes, want <= %d", len(safeRich), maxPushPayloadBytes)
+	}
+	var decodedRich Note
+	if err := json.Unmarshal(safeRich, &decodedRich); err != nil {
+		t.Fatalf("unmarshal safeRich: %v", err)
+	}
+	if decodedRich.Detail != "" || decodedRich.DetailZh != "" {
+		t.Fatalf("expected rich detail fields shed first, got detail=%q", decodedRich.Detail)
+	}
+	if decodedRich.Body != richOverBudget.Body || decodedRich.Answer != richOverBudget.Answer || len(decodedRich.Actions) != 1 {
+		t.Fatalf("core push fields/actions must remain intact after shedding enrichment: %+v", decodedRich)
+	}
+
 	hugeNote := Note{
 		Title:   "Approval needed: Build",
 		TitleZh: "需要批准：Build",

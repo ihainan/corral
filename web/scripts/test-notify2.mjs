@@ -695,7 +695,7 @@ assert.ok(settingsSource.includes('{info?.webhooks && ('), 'Settings hides webho
 assert.ok(appCssSource.includes('.push-webhook-input') && appCssSource.includes('overflow-wrap: anywhere'), 'Long webhook URL wraps cleanly')
 assert.ok(appCssSource.includes('.inpage-alerts') && appCssSource.includes('env(safe-area-inset-right'), 'In-page alerts respect safe areas')
 assert.ok(
-  appCssSource.includes('top: calc(var(--inpage-top, 0px) + 10px);') &&
+  appCssSource.includes('top: calc(var(--inpage-top, 0px) + 12px);') &&
     appCssSource.includes('right: calc(var(--inpage-right, 0px) + env(safe-area-inset-right, 0px) + 12px);'),
   'In-page alerts anchor to top-right of active main content area via live CSS vars',
 )

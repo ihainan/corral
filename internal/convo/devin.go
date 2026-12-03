@@ -138,6 +138,9 @@ func (c *Devin) Queued() []Queued         { return nil }
 func (c *Devin) Running() []Running       { return nil }
 func (c *Devin) QueueSince(started int64) {}
 func (c *Devin) Since(rev int) []Entry    { return since(c.entries, rev) }
+func (c *Devin) LastAssistantReply() (AssistantReply, bool) {
+	return lastAssistantReply(c.entries)
+}
 
 func (c *Devin) First() int {
 	if len(c.entries) == 0 {

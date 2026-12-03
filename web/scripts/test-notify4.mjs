@@ -130,6 +130,33 @@ function makeFakeSocket() {
     kind: 'done',
     replace: false,
   })
+  const parsedRich = parsePushMessage(
+    JSON.stringify({
+      t: 'inpage_alert',
+      title: 'Done: Build',
+      title_zh: '已完成：构建',
+      task: 'Build Full Name',
+      task_zh: '构建完整任务名',
+      host: 'prod-dev-box',
+      agent: 'Claude Code',
+      agent_zh: 'Claude Code',
+      parent: 'Main Session',
+      parent_zh: '主会话',
+      detail: 'All tests passed.',
+      detail_zh: '全部测试通过。',
+      at: 1733110000000,
+      url: '/agents?s=s1&pane=w1%3Ap2',
+      tag: 'herdr-s1-w1-p2',
+      seq: 1733110000123456,
+      kind: 'done',
+    }),
+  )
+  assert.equal(parsedRich.host, 'prod-dev-box')
+  assert.equal(parsedRich.agent, 'Claude Code')
+  assert.equal(parsedRich.parent_zh, '主会话')
+  assert.equal(parsedRich.detail_zh, '全部测试通过。')
+  assert.equal(parsedRich.task_zh, '构建完整任务名')
+  assert.equal(parsedRich.at, 1733110000000)
   assert.equal(parsePushMessage('{"t":"inpage_alert"}'), null)
 
   // Focus reporting WITHOUT a Web Push subscription (getSubHash returns '').

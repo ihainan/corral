@@ -479,6 +479,9 @@ func (c *Claude) Feed(lines []byte) {
 // Since copies the entries changed after revision rev, in order.
 func (c *Claude) Since(rev int) []Entry { return since(c.entries, rev) }
 
+// LastAssistantReply scans from the tail without copying history.
+func (c *Claude) LastAssistantReply() (AssistantReply, bool) { return lastAssistantReply(c.entries) }
+
 // since copies the entries changed after revision rev, in order.
 func since(entries []*Entry, rev int) []Entry {
 	out := []Entry{}

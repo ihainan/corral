@@ -303,18 +303,28 @@ func TestPerSubscriptionFocusSuppression(t *testing.T) {
 }
 
 type wsInPageAlertMsg struct {
-	T       string   `json:"t"`
-	Title   string   `json:"title"`
-	TitleZh string   `json:"title_zh"`
-	Body    string   `json:"body"`
-	BodyZh  string   `json:"body_zh"`
-	URL     string   `json:"url"`
-	Targets []string `json:"targets"`
-	Tag     string   `json:"tag"`
-	Seq     int64    `json:"seq"`
-	Quiet   bool     `json:"quiet"`
-	Kind    string   `json:"kind"`
-	Replace bool     `json:"replace"`
+	T        string   `json:"t"`
+	Title    string   `json:"title"`
+	TitleZh  string   `json:"title_zh"`
+	Body     string   `json:"body"`
+	BodyZh   string   `json:"body_zh"`
+	Task     string   `json:"task"`
+	TaskZh   string   `json:"task_zh"`
+	Host     string   `json:"host"`
+	Agent    string   `json:"agent"`
+	AgentZh  string   `json:"agent_zh"`
+	Parent   string   `json:"parent"`
+	ParentZh string   `json:"parent_zh"`
+	Detail   string   `json:"detail"`
+	DetailZh string   `json:"detail_zh"`
+	At       int64    `json:"at"`
+	URL      string   `json:"url"`
+	Targets  []string `json:"targets"`
+	Tag      string   `json:"tag"`
+	Seq      int64    `json:"seq"`
+	Quiet    bool     `json:"quiet"`
+	Kind     string   `json:"kind"`
+	Replace  bool     `json:"replace"`
 }
 
 type wsReader struct {
@@ -478,9 +488,16 @@ func TestInPageAlertsOverEventsWS(t *testing.T) {
 
 	// 1. All kinds arrive as inpage_alert on focused tab; unfocused tab gets none.
 	kinds := []notify.Note{
-		{Title: "Approval needed: Task1", TitleZh: "需要批准：Task1", Body: "Run test", BodyZh: "运行测试", URL: "/agents?s=s1&pane=p1", Targets: []string{"/agents?s=s1&pane=p1"}, Tag: "k-needs", Kind: "needs"},
-		{Title: "Stopped with an error: Task2", TitleZh: "出错停止：Task2", Body: "Rate limit", BodyZh: "限流", URL: "/agents?s=s1&pane=p2", Tag: "k-failed", Kind: "failed"},
-		{Title: "Done: Task3", TitleZh: "已完成：Task3", Body: "Finished", BodyZh: "已完成", URL: "/agents?s=s1&pane=p3", Tag: "k-done", Kind: "done", Quiet: true},
+		{
+			Title: "Approval needed: Task1", TitleZh: "需要批准：Task1", Body: "Run test", BodyZh: "运行测试",
+			Task: "Task1 Full Name", TaskZh: "Task1 完整任务名",
+			Host: "prod-dev-box", Agent: "Claude Code", AgentZh: "Claude Code",
+			Parent: "Main Session", ParentZh: "主会话",
+			Detail: "Claude Code wants to run: go test ./...", DetailZh: "Claude Code 要运行命令：go test ./...",
+			URL: "/agents?s=s1&pane=p1", Targets: []string{"/agents?s=s1&pane=p1"}, Tag: "k-needs", Kind: "needs",
+		},
+		{Title: "Stopped with an error: Task2", TitleZh: "出错停止：Task2", Body: "Rate limit", BodyZh: "限流", Detail: "API rate limit reached", DetailZh: "API 限流，这一轮没有完成", Host: "gpu-01", Agent: "Codex", AgentZh: "Codex", URL: "/agents?s=s1&pane=p2", Tag: "k-failed", Kind: "failed"},
+		{Title: "Done: Task3", TitleZh: "已完成：Task3", Body: "Finished", BodyZh: "已完成", Detail: "All 42 tests passed.", DetailZh: "全部 42 个测试通过。", Host: "gpu-02", Agent: "Antigravity CLI", AgentZh: "Antigravity CLI", URL: "/agents?s=s1&pane=p3", Tag: "k-done", Kind: "done", Quiet: true},
 		{Title: "Handled: Task1", TitleZh: "已处理：Task1", URL: "/agents?s=s1&pane=p1", Tag: "k-needs", Kind: "handled", Replace: true, Quiet: true},
 		{Title: "Session ended: Task4", TitleZh: "会话已结束：Task4", URL: "/", Tag: "k-ended", Kind: "session_ended", Replace: true, Quiet: true},
 	}
@@ -506,13 +523,15 @@ func TestInPageAlertsOverEventsWS(t *testing.T) {
 		}
 	}
 
-	if a := gotAlerts["needs"]; a.TitleZh != "需要批准：Task1" || a.Tag != "k-needs" || a.Seq <= 0 || len(a.Targets) != 1 || a.Targets[0] != "/agents?s=s1&pane=p1" {
+	if a := gotAlerts["needs"]; a.TitleZh != "需要批准：Task1" || a.Tag != "k-needs" || a.Seq <= 0 || len(a.Targets) != 1 || a.Targets[0] != "/agents?s=s1&pane=p1" ||
+		a.Host != "prod-dev-box" || a.Agent != "Claude Code" || a.ParentZh != "主会话" ||
+		a.DetailZh != "Claude Code 要运行命令：go test ./..." || a.TaskZh != "Task1 完整任务名" || a.At <= 0 {
 		t.Fatalf("needs inpage_alert mismatch: %+v", a)
 	}
-	if a := gotAlerts["failed"]; a.TitleZh != "出错停止：Task2" || a.Tag != "k-failed" || a.Seq <= 0 {
+	if a := gotAlerts["failed"]; a.TitleZh != "出错停止：Task2" || a.Tag != "k-failed" || a.Seq <= 0 || a.Host != "gpu-01" || a.Agent != "Codex" || a.DetailZh != "API 限流，这一轮没有完成" || a.At <= 0 {
 		t.Fatalf("failed inpage_alert mismatch: %+v", a)
 	}
-	if a := gotAlerts["done"]; a.TitleZh != "已完成：Task3" || a.Tag != "k-done" || a.Seq <= 0 || a.URL != "/agents?s=s1&pane=p3" {
+	if a := gotAlerts["done"]; a.TitleZh != "已完成：Task3" || a.Tag != "k-done" || a.Seq <= 0 || a.URL != "/agents?s=s1&pane=p3" || a.Host != "gpu-02" || a.Agent != "Antigravity CLI" || a.DetailZh != "全部 42 个测试通过。" || a.At <= 0 {
 		t.Fatalf("done inpage_alert mismatch: %+v", a)
 	}
 	if a := gotAlerts["handled"]; !a.Replace || a.Tag != "k-needs" || a.Seq <= 0 {

@@ -266,6 +266,8 @@ func (c *OpenCode) First() int {
 
 func (c *OpenCode) Since(rev int) []Entry { return since(c.entries, rev) }
 
+func (c *OpenCode) LastAssistantReply() (AssistantReply, bool) { return lastAssistantReply(c.entries) }
+
 // SetFloor says the first message read (created, id): what is before it
 // is read in as older (Prepend), not fed.
 func (c *OpenCode) SetFloor(created int64, id string) {

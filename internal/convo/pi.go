@@ -220,6 +220,10 @@ func (c *Pi) Since(rev int) []Entry {
 	return since(c.entries, rev)
 }
 
+func (c *Pi) LastAssistantReply() (AssistantReply, bool) {
+	return lastAssistantReply(c.entries)
+}
+
 func (c *Pi) Meta() Meta {
 	m := c.meta
 	if c.known && m.Effort == "" {

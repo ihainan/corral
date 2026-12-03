@@ -347,6 +347,8 @@ func (c *Codex) Feed(lines []byte) {
 
 func (c *Codex) Since(rev int) []Entry { return since(c.entries, rev) }
 
+func (c *Codex) LastAssistantReply() (AssistantReply, bool) { return lastAssistantReply(c.entries) }
+
 // Prepend puts o, a part of the log read on its own from before what c
 // read, before c's entries; what of o's calls came back in c's part is
 // filled in.
