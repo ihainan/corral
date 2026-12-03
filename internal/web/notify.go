@@ -672,6 +672,9 @@ func (s *Server) noteHerdrPaneEvent(sessionID, event string, data json.RawMessag
 }
 
 func (s *Server) sendNoteOutcome(ctx context.Context, userID int64, note notify.Note) notify.SendOutcome {
+	if s != nil && s.closed.Load() {
+		return notify.SendDropped
+	}
 	if hook := getSendAlertHook(); hook != nil {
 		if hook(userID, note) {
 			return notify.SendSent
@@ -1084,7 +1087,11 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				s.setPaneWaitKind(sess.ID, tr.Pane.ID, logAsk.kind)
 			}
 			if _, isSub := s.paneParent(sess.ID, tr.Pane.ID); isSub {
-				go s.probeSubagentWaitKind(sess, tr, wait, tag)
+				s.notifyWg.Add(1)
+				go func() {
+					defer s.notifyWg.Done()
+					s.probeSubagentWaitKind(sess, tr, wait, tag)
+				}()
 			}
 		}
 		return
@@ -1169,7 +1176,9 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				return
 			}
 			// (Finished, unless subagents it sent off are still out.)
+			s.notifyWg.Add(1)
 			go func() {
+				defer s.notifyWg.Done()
 				st := s.bgAwait(sess.ID, tr.Pane.ID, round)
 				if moved() {
 					// (Another round since, which tells of itself: this one's
@@ -1264,9 +1273,17 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 		prefs := s.notifyPrefs(sess.OwnerID)
 		_, isSub := s.paneParent(sess.ID, tr.Pane.ID)
 		if !s.paneWatched(sess.ID, tr.Pane.ID) && prefs.NotifyNeeds && !(isSub && prefs.NotifySubagents == "off") {
-			go s.alertWaiting(sess, h, tr, wait, tag)
+			s.notifyWg.Add(1)
+			go func() {
+				defer s.notifyWg.Done()
+				s.alertWaiting(sess, h, tr, wait, tag)
+			}()
 		} else if isSub {
-			go s.probeSubagentWaitKind(sess, tr, wait, tag)
+			s.notifyWg.Add(1)
+			go func() {
+				defer s.notifyWg.Done()
+				s.probeSubagentWaitKind(sess, tr, wait, tag)
+			}()
 		}
 		return
 	}
@@ -1284,7 +1301,9 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 		// Not while subagents it sent off are out (it works on once they
 		// are back); and only if, once that is known, it is done still, in
 		// the same round, with no one looking.
+		s.notifyWg.Add(1)
 		go func() {
+			defer s.notifyWg.Done()
 			// (Not known in time — a slow host — it goes, as before there was
 			// any reading: one too many over one never sent.)
 			if st := s.bgAwait(sess.ID, tr.Pane.ID, round); st == bgRunning || st == bgMoved {

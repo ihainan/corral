@@ -1670,6 +1670,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const previewTabKey = focusedGroup.tabs.find((x) => x.preview)?.key ?? tabs.find((x) => x.preview)?.key ?? null
   const [fallbackSideShown, setFallbackSideShown] = useState(true)
   const [fallbackClosing, setFallbackClosing] = useState<Entry | null>(null)
+  const [fallbackRenaming, setFallbackRenaming] = useState<RenameTarget | null>(null)
   const [placedAs, setPlacedAs] = useState<{ key: string; as: NonNullable<ConvoListRow['placeAs']> } | null>(() => {
     const p = carry().placed
     return p && p.as ? { key: p.key, as: p.as } : null
@@ -1695,23 +1696,84 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   fallbackRowMenuRef.current = (e: Entry): (MenuItem | null)[] => {
     const pins = prefs.pinnedAgents
     const pinnedNow = pins.includes(e.key)
-    const canClose = e.s.persistence === 'herdr' && !!e.row && !e.row.lost
+    const here = new Set(entries.map((x) => x.key))
+    const visiblePins = pins.filter((k) => here.has(k))
+    const pinPos = visiblePins.indexOf(e.key)
+    const r = e.row
+    const isHerdrLive = e.s.persistence === 'herdr' && !!r && !r.lost
+    const canClose = isHerdrLive
+    const sess = r?.a.session || ''
+    const movePin = (dir: 'top' | 'up' | 'down') => () => {
+      const next = reorderPinned(pins, e.key, here, dir)
+      if (!next) return
+      const autoFixed = !prefs.pinFixedOrder
+      setPrefs({ pinnedAgents: next, pinFixedOrder: true })
+      if (autoFixed) toast(t('agents.pinFixedAuto'))
+    }
     return [
-      previewTabKey === e.key
-        ? { label: t('agentTabs.pin'), icon: <Pin size={16} />, onSelect: () => pinTabByKey(e.key) }
-        : { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => choose(e, 'tab') },
+      !stack
+        ? previewTabKey === e.key
+          ? { label: t('agentTabs.pin'), icon: <Pin size={16} />, onSelect: () => pinTabByKey(e.key) }
+          : { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => choose(e, 'tab') }
+        : null,
       { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: () => navigate(`/t/${e.s.id}` + (e.pane ? '?pane=' + encodeURIComponent(e.pane) : '')) },
       {
         label: t(pinnedNow ? 'agents.unpin' : 'agents.pin'),
         icon: pinnedNow ? <PinOff size={16} /> : <Pin size={16} />,
         onSelect: () => {
           if (pinnedNow) return setPrefs({ pinnedAgents: pins.filter((k) => k !== e.key) })
-          const here = new Set(entries.map((x) => x.key))
-          const shown = pins.filter((k) => here.has(k))
-          if (shown.length >= maxPinned) return toast(t('agents.pinFull', { n: maxPinned }), true)
+          if (visiblePins.length >= maxPinned) return toast(t('agents.pinFull', { n: maxPinned }), true)
           setPrefs({ pinnedAgents: makeRoom(pins, here, maxPinned - 1).concat(e.key) })
         },
       },
+      pinPos >= 0 && visiblePins.length >= 2
+        ? {
+            label: t('agents.pinOrder'),
+            icon: <ArrowUpDown size={16} />,
+            actions: [
+              { label: t('agents.pinTop'), icon: <ArrowUpToLine size={15} />, disabled: pinPos === 0, onSelect: movePin('top') },
+              { label: t('agents.pinUp'), icon: <ArrowUp size={15} />, disabled: pinPos === 0, onSelect: movePin('up') },
+              { label: t('agents.pinDown'), icon: <ArrowDown size={15} />, disabled: pinPos === visiblePins.length - 1, onSelect: movePin('down') },
+            ],
+          }
+        : null,
+      isHerdrLive
+        ? {
+            label: t('newAgent.subagentItem'),
+            icon: <GitFork size={16} />,
+            onSelect: () =>
+              setNewAgent({
+                sessionId: e.s.id,
+                pane: r.a.pane_id,
+                title: (r.ws && r.ws !== '~' ? r.ws : '') || dirName(r.a.cwd) || r.a.agent,
+                dir: r.a.cwd || '~/',
+                ws: r.ws,
+              }),
+          }
+        : null,
+      isHerdrLive && r.wsId
+        ? {
+            label: t('rename.item'),
+            icon: <TextCursorInput size={16} />,
+            onSelect: () =>
+              setFallbackRenaming({
+                sessionId: e.s.id,
+                ws: { id: r.wsId, label: r.ws },
+                tab: r.a.tab ? { id: r.a.tab, label: r.a.tab_label ?? '' } : undefined,
+                pane: { id: r.a.pane_id, label: r.a.label ?? '' },
+              }),
+          }
+        : null,
+      sess && sess !== NO_SESSION
+        ? {
+            label: t('convo.copySession'),
+            icon: <Copy size={16} />,
+            onSelect: async () => {
+              const ok = await copyText(sess).catch(() => false)
+              toast(ok ? t('convo.sessionCopied', { id: sess.slice(0, 8) }) : t('convo.sessionCopyFailed'), !ok)
+            },
+          }
+        : null,
       canClose ? { label: t('agents.close'), icon: <Power size={16} />, danger: true, separator: true, onSelect: () => setFallbackClosing(e) } : null,
     ]
   }
@@ -1753,7 +1815,16 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const gView = gFrontTab ? tabViewById.get(gFrontTab.id) : undefined
     const gEnded = isFocused ? ended : !!gView?.ended
     if (stack && screen === 'list' && sessions !== null && entries.length) {
-      return <PhoneList entries={entries} all={sessions} query={sideQuery} onQuery={setSideQuery} onPick={choose} />
+      return (
+        <PhoneList
+          entries={entries}
+          all={sessions}
+          query={sideQuery}
+          onQuery={setSideQuery}
+          onPick={choose}
+          menuOf={(e) => (sidebarRowMenuRef.current ? sidebarRowMenuRef.current(e) : fallbackRowMenuRef.current(e))}
+        />
+      )
     }
     if (!gEntry && !stack && sessions !== null && (!isFocused || (!waiting && !holding)) && gEnded && gFrontTab) {
       return (
@@ -2276,6 +2347,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           onClose={() => setInstallHerdrHost(null)}
         />
       )}
+      {fallbackRenaming && <RenameDialog target={fallbackRenaming} onClose={() => setFallbackRenaming(null)} />}
       {fallbackClosing?.row && (
         <Confirm
           title={t('agents.closeTitleNamed', { name: sidebarRows.find((r) => r.key === fallbackClosing.key)?.title ?? '' })}
@@ -2303,6 +2375,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           </div>
           <div className="wb-agent-main">
             {banners}
+            {!fallbackSideShown && corraldHintBanner && <div className="convo-corrald-hint-top">{corraldHintBanner}</div>}
             {groupsContent}
           </div>
         </div>
@@ -5914,7 +5987,21 @@ const KEYED_COMPOSER = '(min-width: 760px) and (hover: hover) and (pointer: fine
 let listScroll = 0
 // query, onQuery: what it is searched for, kept by the page (as the side
 // list's is): still searched, back from a conversation.
-function PhoneList({ entries, all, query, onQuery, onPick }: { entries: Entry[]; all: SessionInfo[]; query: string; onQuery: (q: string) => void; onPick: (e: Entry) => void }) {
+function PhoneList({
+  entries,
+  all,
+  query,
+  onQuery,
+  onPick,
+  menuOf,
+}: {
+  entries: Entry[]
+  all: SessionInfo[]
+  query: string
+  onQuery: (q: string) => void
+  onPick: (e: Entry) => void
+  menuOf?: (e: Entry) => (MenuItem | null)[]
+}) {
   // A phone's list of the agents: the side list's own (AgentList), the
   // whole screen — its groups, its rows, its search — as the switcher in a
   // conversation shows it. 11-13: before, a list of its own (a line under
@@ -5934,6 +6021,8 @@ function PhoneList({ entries, all, query, onQuery, onPick }: { entries: Entry[];
   const keptConvoVer = useKeptConvoVersion()
   const onPickRef = useRef(onPick)
   onPickRef.current = onPick
+  const menuOfRef = useRef(menuOf)
+  menuOfRef.current = menuOf
   // (Its rows share the exact same herdr + kept-conversation derivation as the desktop sidebar.)
   const rows = useMemo(
     (): ConvoListRow[] =>
@@ -5943,6 +6032,7 @@ function PhoneList({ entries, all, query, onQuery, onPick }: { entries: Entry[];
         pins,
         currentKey: null,
         onPick: (e) => onPickRef.current(e),
+        menuOf: menuOfRef.current ? (e) => menuOfRef.current!(e) : undefined,
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [entries, all, pins, keptConvoVer],
@@ -5968,6 +6058,7 @@ function PhoneList({ entries, all, query, onQuery, onPick }: { entries: Entry[];
       {/* (Its toolbar as the side list's: search, "waiting on me", the order, new — one row of aligned controls.) */}
       <AgentList
         rows={shown}
+        menus
         query={query}
         onQuery={onQuery}
         compact

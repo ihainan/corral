@@ -656,11 +656,12 @@ html.kb-open .keybar { padding-bottom: 6px; }
 .kb-key .kb-text { max-width: 9em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .kb-row {
   flex: 1; min-width: 0; display: flex; gap: 12px; overflow-x: auto; scrollbar-width: none; touch-action: pan-x;
+  padding-right: 28px; scroll-padding-right: 28px;
   /* (A fade wide enough to read as "more this way": ux1101 T07.) */
   -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
   mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
 }
-.kb-row.at-end { -webkit-mask-image: none; mask-image: none; }
+.kb-row.at-end { padding-right: 0; -webkit-mask-image: none; mask-image: none; }
 .kb-row::-webkit-scrollbar { display: none; }
 .kb-key {
   flex: none; min-width: 36px; height: 40px; padding: 0 8px; border-radius: var(--r); border: 0;
@@ -721,11 +722,11 @@ html.kb-open .keybar { padding-bottom: 6px; }
 .sc-item:active { background: var(--term-key-active); }
 .sc-label { display: flex; align-items: center; min-height: 18px; font: 500 14px/1.2 var(--font-mono); color: var(--term-fg); }
 .sc-desc { font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-2); }
-@media (max-width: 479.98px) { .kb-key { min-width: 34px; padding: 0 6px; font-size: 13px; } .kb-key.wide { min-width: 44px; } .keybar { gap: 6px; } .kb-row { gap: 10px; } }
-@media (max-width: 380px) { .kb-key { min-width: 32px; padding: 0 4px; } }
+@media (max-width: 479.98px) { .kb-key { min-width: 44px; padding: 0 8px; font-size: 13px; } .kb-key.wide { min-width: 48px; } .keybar { gap: 6px; } .kb-row { gap: 8px; } }
+@media (max-width: 380px) { .kb-key { min-width: 40px; padding: 0 6px; } }
 @media (pointer: coarse) and (min-width: 700px) { .kb-key { min-width: 44px; height: 44px; } }
 /* A finger's keys: 44 high on any width (ux1101 T06). */
-@media (pointer: coarse) { .kb-key { height: 44px; } }
+@media (pointer: coarse), (any-pointer: coarse) { .kb-key { min-width: 44px; height: 44px; } }
 
 /* Copy mode: real text, so native selection works on touch screens. */
 .copy-mode { position: absolute; inset: 0; z-index: 50; display: flex; flex-direction: column; background: var(--term-bg); color: var(--term-fg); }
@@ -908,6 +909,16 @@ html.kb-open .keybar { padding-bottom: 6px; }
   .term-tab-x { width: 44px; height: 40px; border-radius: var(--r); }
   .term-tab-x::after { content: ''; position: absolute; inset: -2px 0; }
 }
+@media (any-pointer: coarse) {
+  .term-tab-new, .agent-group-split-toggle { position: relative; }
+  .term-tab-new::after, .agent-group-split-toggle::after { content: ''; position: absolute; inset: -6px; }
+  .term-tab-x { position: relative; }
+  .term-tab-x::after { content: ''; position: absolute; inset: -10px; }
+}
+/* Narrow split tab bars: shrink inactive tab min-width and leave right clearance past the fade mask so active tab close button never overlaps the overflow dropdown. */
+.agent-groups.is-split .agent-tabs .term-tab { min-width: 96px; }
+.agent-groups.is-split .agent-tabs .term-tab[aria-current="page"] { min-width: 124px; }
+.agent-groups.is-split .agent-tabs.fade-r { padding-right: 32px; }
 
 /* "+": a host to open */
 .new-tab-search { display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 12px; margin-bottom: 8px; border: 1px solid var(--line-input); border-radius: var(--r-md, 8px); color: var(--fg-3); }
@@ -962,6 +973,14 @@ html.term-dark .overlay, html.term-dark .menu, html.term-dark .toast {
 .term-following { gap: 12px; justify-content: center; padding: 0 12px; }
 .term-following .link-btn { color: var(--term-accent-text); font-size: var(--fs-note); line-height: var(--lh-note); white-space: nowrap; }
 .term-following span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (pointer: coarse), (any-pointer: coarse) {
+  .term-following { height: auto; min-height: 44px; padding: 0 12px; }
+  .term-following .link-btn {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-height: 44px; min-width: 44px; padding: 0 10px; border-radius: var(--r-sm);
+    font-size: var(--fs-sub); line-height: var(--lh-sub);
+  }
+}
 .term-full { height: auto; min-height: 28px; padding: 4px 12px; }
 .term-full span { white-space: normal; }
 
@@ -2031,7 +2050,11 @@ button.gch-ut:hover { background: var(--term-hover); }
 .convo-tray-tab:hover { color: var(--term-fg); background: var(--term-hover); }
 .convo-tray-tab[aria-selected='true'] { background: var(--term-bg); color: var(--term-fg); font-weight: 500; box-shadow: inset 0 0 0 1px var(--term-line); }
 .convo-tray-tab:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: -2px; }
-@media (pointer: coarse) { .convo-tray-tab { height: 36px; padding: 0 10px; } }
+@media (pointer: coarse), (any-pointer: coarse) {
+  .convo-tray-head { height: 44px; }
+  .convo-tray-tab { height: 44px; min-height: 44px; padding: 0 10px; }
+  .convo-tray-head > .icon-btn { width: 44px; height: 44px; }
+}
 .convo-tray-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .convo-tray-info {
   flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 6px 8px 24px;
@@ -2428,9 +2451,13 @@ button.gch-ut:hover { background: var(--term-hover); }
 .convo-ask-own > .convo-ask-hint { flex: 1 0 100%; }
 .convo-ask-amend { flex-direction: column; gap: 8px; }
 .convo-ask-amend .input { flex: none; width: 100%; min-height: 36px; }
-.convo-ask-amend-acts { display: flex; flex-wrap: wrap; gap: 8px; }
+.convo-ask-amend-acts { display: flex; flex-wrap: wrap; gap: 8px; position: sticky; bottom: 0; z-index: 2; background: var(--term-bg); padding-top: 6px; padding-bottom: 4px; }
 .convo-ask-amend-acts .btn { flex: 1 1 11em; min-height: 36px; justify-content: center; }
 @media (pointer: coarse) {
+  .convo-ask-amend .input { min-height: 44px; }
+  .convo-ask-amend-acts .btn { min-height: 44px; }
+}
+@media (any-pointer: coarse) {
   .convo-ask-amend .input { min-height: 44px; }
   .convo-ask-amend-acts .btn { min-height: 44px; }
 }
@@ -2460,7 +2487,8 @@ button.gch-ut:hover { background: var(--term-hover); }
 /* The card over the composer, its own scroll where the screen is short */
 .convo-dock-ask { display: flex; flex-direction: column; max-height: min(58vh, 520px); overflow-y: auto; overscroll-behavior: contain; border-radius: var(--r-lg); }
 .convo-dock-ask > * { flex: none; }
-.convo-dock-ask.has-more:not(:focus-within) { -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 36px), transparent); mask-image: linear-gradient(to bottom, #000 calc(100% - 36px), transparent); }
+.convo-dock-ask.has-more:not(:focus-within):not(:has(.convo-ask-amend-acts, .convo-ask-live)) { -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 36px), transparent); mask-image: linear-gradient(to bottom, #000 calc(100% - 36px), transparent); }
+.convo-ask-live .convo-panelwin-keys { position: sticky; bottom: 0; z-index: 2; }
 /* Short of room (a phone's keyboard up): the question gives way, scrolled
    in itself, and the composer stays in view; the thread above has gone to
    nothing first. */
@@ -2569,10 +2597,13 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-queue-sum-btn .convo-queue-sum { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .convo-queue-chev { flex: none; color: var(--term-fg-3); transition: transform 0.15s var(--ease); }
 .convo-queue-chev.is-open { transform: rotate(180deg); }
-@media (pointer: coarse) { .convo-queue-sum-btn { min-height: 36px; } }
+@media (pointer: coarse) { .convo-queue-sum-btn { min-height: 44px; } }
 .term-root .convo-queue-now { flex: none; height: 28px; padding: 0 10px; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg); border: 1px solid var(--term-line); background: var(--term-bg); }
 .term-root .convo-queue-now:hover { background: var(--term-hover); }
-@media (pointer: coarse) { .term-root .convo-queue-now { height: 36px; } }
+@media (pointer: coarse), (any-pointer: coarse) {
+  .convo-queue-sum-btn { min-height: 44px; }
+  .term-root .convo-queue-now { min-height: 44px; height: 44px; }
+}
 .convo-queue-said { flex: none; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg-3); }
 /* (Three lines at most, cut at a whole line with "…": the padding is outside
    the clamped text, else the fourth line shows half in it — 11-05, 11-06.) */
@@ -2927,10 +2958,26 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   background: var(--accent-hover);
   color: var(--accent-fg);
 }
-@media (pointer: coarse) {
-  .convo-corrald-hint-close { width: 36px; height: 36px; margin: -6px -6px 0 0; }
-  .convo-corrald-hint-btn { min-height: 36px; padding: 6px 12px; }
+@media (pointer: coarse), (any-pointer: coarse) {
+  .convo-corrald-hint-close { width: 44px; height: 44px; margin: -6px -6px 0 0; }
+  .convo-corrald-hint-btn { min-height: 44px; padding: 8px 12px; }
 }
+/* Tablet portrait when fixed sidebar is collapsed: show corrald hint cleanly above workspace tabs. */
+.convo-corrald-hint-top {
+  flex: none;
+  padding: 6px 12px 0;
+  background: var(--term-bg);
+}
+.convo-corrald-hint-top .convo-corrald-hint {
+  margin: 0;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 8px 12px;
+}
+.convo-corrald-hint-top .convo-corrald-hint-head { flex: 1 1 240px; align-items: center; }
+.convo-corrald-hint-top .convo-corrald-hint-acts { flex: none; }
 @media (max-width: 480px) {
   .convo-corrald-hint {
     margin: 4px 8px 6px;
@@ -3204,10 +3251,11 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   .convo-list-item.is-child.is-single.has-menu:hover .convo-list-when-t { opacity: 0; }
   .convo-list-item.has-menu:hover > .convo-list-row:not([aria-current='true']) { background: var(--term-row-hover); --dot-ring: var(--term-row-hover); }
 }
-@media (hover: none) {
-  .convo-list-group .convo-list-item.has-menu .convo-list-dots { opacity: 1; pointer-events: auto; color: var(--term-fg-3); }
-  .convo-list-group .convo-list-item.has-menu:not(.has-children) .convo-list-line { padding-right: 28px; } /* (the button, always shown, at its right) */
-  .convo-list-group .convo-list-item.has-children.has-menu .convo-list-line { padding-right: 64px; }
+@media (hover: none), (any-pointer: coarse) {
+  .convo-list-item.has-menu .convo-list-dots { opacity: 1; pointer-events: auto; color: var(--term-fg-3); position: relative; }
+  .convo-list-item.has-menu .convo-list-dots::after { content: ''; position: absolute; inset: -10px; }
+  .convo-list-item.has-menu:not(.has-children) .convo-list-line { padding-right: 28px; } /* (the button, always shown, at its right) */
+  .convo-list-item.has-children.has-menu .convo-list-line { padding-right: 64px; }
 }
 @media (forced-colors: active) { .convo-list-dots { color: ButtonText; } }
 .convo-nudge {
@@ -4173,12 +4221,13 @@ html.kb-open .convo-panelwin.is-main .convo-panelwin-keys {
 }
 .convo-panelwin-keygrp.is-arrows { gap: 3px; }
 .convo-panelwin-key {
+  position: relative;
   flex: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 40px;
-  min-height: 40px;
+  height: 44px;
+  min-height: 44px;
   min-width: 44px;
   padding: 0 10px;
   border: 0;
@@ -4245,6 +4294,9 @@ html.kb-open .convo-panelwin.is-main .convo-panelwin-keys {
 }
 /* (A desk's: one row of small keys, what became of the last one beside them.) */
 .convo-panelwin-keys.is-compact { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 10px; }
+@media (pointer: coarse), (any-pointer: coarse) {
+  .convo-panelwin-keys:not(.is-compact) .convo-panelwin-key::after { content: ''; position: absolute; inset: 0 -4px; }
+}
 .convo-panelwin-keys.is-compact .convo-panelwin-keyrow { width: auto; max-width: none; margin: 0; padding: 0; justify-content: flex-start; gap: 10px; overflow: visible; }
 .convo-panelwin-keys.is-compact .convo-panelwin-keygrp { gap: 4px; }
 .convo-panelwin-keys.is-compact .convo-panelwin-keygrp.is-arrows { gap: 2px; }
@@ -4258,6 +4310,9 @@ html.kb-open .convo-panelwin.is-main .convo-panelwin-keys {
 .convo-panelwin-keys:not(.is-compact) .convo-panelwin-stat:empty { display: none; }
 /* (Its room taken back by the card: as tall as the screen allows, not cut to a scroll of its own.) */
 .convo-dock:has(.composer.is-asked) > .convo-dock-ask { max-height: min(64vh, 600px); }
+@media (max-width: 640px) {
+  .convo-dock:has(.composer.is-asked) > .convo-dock-ask { max-height: min(74dvh, 640px); }
+}
 .convo-dock .composer.is-asked .agents-chat-why { margin-bottom: 0; }
 /* (The card is the composer there: "answer the question above first" under it says it twice.) */
 .term-root.wb-on .convo-dock .composer.is-asked .agents-chat-why { display: none; }
@@ -4436,7 +4491,11 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
 .convo-list-groups.is-flat .convo-list-item { --room: 0px; }
 .convo-list-groups.is-flat .convo-list-item.convo-list-item .convo-list-line.convo-list-line.convo-list-line { padding-right: var(--room); }
 .convo-list-groups.is-flat .convo-list-item.has-menu:is(:hover, .is-menu, :has(:focus-visible)):not(:has(.convo-list-line > .convo-list-when)) { --room: 28px; }
-@media (hover: none) { .convo-list-groups.is-flat .convo-list-item.has-menu { --room: 28px; } }
+@media (hover: none), (any-pointer: coarse) {
+  .convo-list-groups.is-flat .convo-list-item.has-menu { --room: 32px; }
+  .convo-list-groups.is-flat .convo-list-dots { position: relative; width: 32px; height: 32px; }
+  .convo-list-groups.is-flat .convo-list-dots::after { content: ''; position: absolute; inset: -6px; }
+}
 .convo-list-groups.is-flat .convo-list-item.has-children:has(.convo-list-subpill:focus-visible) { --room: 56px; } /* (the pill alone: the switcher's rows have no "⋯") */
 .convo-list-groups.is-flat .convo-list-item.has-children.has-menu:is(:hover, .is-menu, :has(:focus-visible)):has(.convo-list-subpill:focus-visible) { --room: 80px; } /* (both; above the 28 of a row with no time) */
 .convo-list-groups.is-flat .convo-list-item.has-menu:has(:focus-visible) .convo-list-when-t,
