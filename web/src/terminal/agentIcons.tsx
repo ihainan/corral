@@ -146,15 +146,46 @@ export function ModelGlyph({ model, desc, size = 14, className = 'convo-model-ic
   )
 }
 
+// Small corner check or cross badge for ended/failed background tasks (commands and subagents).
+export function AgentIconBadge({ kind }: { kind: 'done' | 'failed' }) {
+  return (
+    <span className={'agent-icon-badge is-' + kind} aria-hidden="true">
+      {kind === 'failed' ? (
+        <svg viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+          <path d="M2.8 2.8L7.2 7.2M7.2 2.8L2.8 7.2" />
+        </svg>
+      ) : (
+        <svg viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M2.2 5.3L4.1 7.2L7.8 3.1" />
+        </svg>
+      )}
+    </span>
+  )
+}
+
 // bare: the mark alone, at the size given, with no tile behind it — as the
 // agents' list and the conversation's bar draw it (redesign 11-23); a tile
 // only where the mark stands by itself.
-export function AgentIcon({ program, size = 28, dot, bare }: { program?: string; size?: number; dot?: 'blocked' | 'working' | 'done' | 'bg' | 'failed' | 'stale'; bare?: boolean }) {
+export function AgentIcon({
+  program,
+  size = 28,
+  dot,
+  badge,
+  bare,
+  muted,
+}: {
+  program?: string
+  size?: number
+  dot?: 'blocked' | 'working' | 'done' | 'bg' | 'failed' | 'stale'
+  badge?: 'done' | 'failed'
+  bare?: boolean
+  muted?: boolean
+}) {
   const m = agentMark(program)
   const glyph = bare ? size : Math.round(size * 0.58)
   return (
     <span
-      className={'agent-icon' + (m?.color ? '' : ' is-plain') + (bare ? ' is-bare' : '')}
+      className={'agent-icon' + (m?.color ? '' : ' is-plain') + (bare ? ' is-bare' : '') + (muted ? ' is-muted' : '')}
       style={{ width: size, height: size, ['--agent-color' as string]: m?.color }}
       title={m?.name ?? program}
       {...(program ? { role: 'img', 'aria-label': m?.name ?? program } : { 'aria-hidden': true })}
@@ -164,7 +195,7 @@ export function AgentIcon({ program, size = 28, dot, bare }: { program?: string;
       ) : (
         <SquareTerminal size={glyph} strokeWidth={1.75} aria-hidden="true" />
       )}
-      {dot && <span className={'agent-icon-dot is-' + dot} />}
+      {badge ? <AgentIconBadge kind={badge} /> : dot && <span className={'agent-icon-dot is-' + dot} />}
     </span>
   )
 }
