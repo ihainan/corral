@@ -45,9 +45,9 @@ import { useCode } from '../terminal/CodeDialog'
 import { isLogPic, logPic, lookAt, PictureDialog, useDownload } from '../terminal/picture'
 import { IMAGE_EXT, TextPreview } from '../terminal/textPreview'
 import { attach, ATTACH_LABEL, AttachStrip, PICTURE_PATH, takeOut, type Going } from '../terminal/attach'
-import { answerable, asking, callOut, keptConvoState, keptEndedCmds, useConversation, useKeptConvoVersion, type ConvoEntry } from '../terminal/conversation'
+import { answerable, asking, callOut, keptConvoState, keptEndedCmds, noteOptimisticConvoTitle, useConversation, useKeptConvoVersion, type ConvoEntry } from '../terminal/conversation'
 import { composerUnboundCopyKey } from '../terminal/convoLocateState'
-import { ackBg, answeredHerdr, convoTitles, expectSession, paneWaits, waitingTitle, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, paneTitle, readSessionsNow, readsLog, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
+import { ackBg, answeredHerdr, convoTitles, expectSession, herdrRowFingerprint, paneWaits, waitingTitle, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, paneTitle, readSessionsNow, readsLog, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
 import { normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type RowCmds, type RowTask } from '../terminal/agentOrder'
 import { agentStatusMark, convoLastUserMs, keepTmuxBg, liveRowCmds, readTmuxBg, reconcileAgentStatus, resolveAgentBgTasks, resolveHerdrKeptOverlay, type AgentStatusMark, type TmuxBgCacheEntry } from '../terminal/sideState'
 import { conversationReadable, prefetchConversation } from '../terminal/conversation'
@@ -1247,26 +1247,6 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const prefetched = useRef(new Set<string>())
   const curKey = cur?.key
   const listing = stack && screen === 'list'
-  const [titleVer, setTitleVer] = useState(0)
-  const bumpTitles = useCallback(() => setTitleVer((n) => n + 1), [])
-  // Drop any cached conversation title whose pane title or session no longer
-  // matches herdr's latest summary (e.g. after an external rename) so it is
-  // never resurrected or written back with the new pane title.
-  useEffect(() => {
-    let dropped = false
-    for (const e of entries) {
-      if (!e.row) continue
-      const saved = titles.current.get(e.key)
-      if (!saved) continue
-      const paneChanged = paneTitle(e.row.a.title) !== saved.pane
-      const sessionChanged = !!e.row.a.session && !!saved.session && e.row.a.session !== saved.session
-      if (paneChanged || sessionChanged) {
-        titles.current.delete(e.key)
-        dropped = true
-      }
-    }
-    if (dropped) bumpTitles()
-  }, [entries, bumpTitles])
   const mark = (e: Entry) => `${e.key} ${e.s.id} ${e.row?.status} ${e.row?.a.round ?? 0}`
   const want = active && sessions !== null
     ? entries.filter((e) => {
@@ -1284,22 +1264,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const timer = setTimeout(async () => {
       for (const e of wantRef.current) {
         if (ctl.signal.aborted || document.hidden) return
-        const paneBefore = paneTitle(e.row?.a.title ?? '')
         try {
-          const did = await prefetchConversation(e.s.id, e.pane, ctl.signal)
+          await prefetchConversation(e.s.id, e.pane, ctl.signal)
           prefetched.current.add(mark(e)) // (read, or not to be: once)
-          if (did) {
-            const k = keptConvoState(e.s.id, e.pane)
-            if (k?.title && !titles.current.has(e.key)) {
-              titles.current.set(e.key, {
-                title: k.title,
-                pane: paneBefore,
-                session: k.bind?.session ?? '',
-              })
-              if (titles.current.size > 100) titles.current.delete(titles.current.keys().next().value!)
-              bumpTitles()
-            }
-          }
         } catch {
           if (ctl.signal.aborted) return // (asked again, with the next list)
           prefetched.current.add(mark(e)) // (failed: not tried again and again)
@@ -1392,9 +1359,23 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const isArrivingTab = !e && !!arriving && arriving.key === x.key
     let title = x.title ?? ''
     if (e && r) {
-      const named = ((isCodex(r.a.agent) || isAgy(r.a.agent)) && r.a.thread_title) || keptTitle(titles.current, e) || paneName(r.a)
+      const kept = keptConvoState(e.s.id, e.pane)
+      const overlay = resolveHerdrKeptOverlay({
+        herdr: {
+          paneId: r.a.pane_id,
+          session: r.a.session,
+          lost: r.lost,
+          fingerprint: herdrRowFingerprint(r),
+        },
+        kept,
+      })
+      const named = ((isCodex(r.a.agent) || isAgy(r.a.agent)) && r.a.thread_title) || overlay.cachedTitle || paneName(r.a)
       title = labelOf(e, named || dirName(r.a.cwd) || r.a.agent, hostCount(entries), !!named).title
-    } else if (e) title = keptTitle(titles.current, e) || x.title || `${e.s.host_name} · ${sessionWhich(e.s, sessions ?? [])}` // (a tmux agent out of front: no title in the list, so as last shown)
+    } else if (e) {
+      const kept = keptConvoState(e.s.id, e.pane)
+      const keptFresh = !!kept?.bind && Date.now() - kept.at < TMUX_CMDS_FRESH
+      title = (keptFresh && (kept.title || kept.bind?.title)) || keptTitle(titles.current, e) || x.title || `${e.s.host_name} · ${sessionWhich(e.s, sessions ?? [])}` // (a tmux agent out of front: no title in the list, so as last shown)
+    }
     else if (isArrivingTab) title = arriving.label || dirName(arriving.dir) || (arriving.kind ? agentMark(arriving.kind)?.name ?? arriving.kind : '') || title
     const inFront = x.id === front
     const live = e && liveMarks[x.key] ? liveMarks[x.key] : null
@@ -1403,8 +1384,17 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       ? live.mark
       : r
         ? (() => {
-            const endedForRow = keptEndedCmds(e!.s.id, e!.pane)
-            const mergedTasks = resolveAgentBgTasks({ herdrTasks: tasksOf(r), endedCmds: endedForRow, rawCmds: rawCmdsOf(r), lost: r.lost }).tasks
+            const overlay = resolveHerdrKeptOverlay({
+              herdr: {
+                paneId: r.a.pane_id,
+                session: r.a.session,
+                lost: r.lost,
+                fingerprint: herdrRowFingerprint(r),
+              },
+              kept: keptConvoState(e!.s.id, e!.pane),
+            })
+            const endedForRow = overlay.endedCmds
+            const mergedTasks = resolveAgentBgTasks({ herdrTasks: tasksOf(r), convoRunning: overlay.convoRunning, endedCmds: endedForRow, rawCmds: rawCmdsOf(r), lost: r.lost }).tasks
             const mergedCmds = liveRowCmds(mergedTasks, { rawCmds: cmdsOf(r), endedCmds: endedForRow, turnOver: r.status === 'done' || r.status === 'idle', blocked: r.status === 'blocked', lost: r.lost })
             return agentStatusMark({ status: r.status, bg: r.lost ? undefined : r.bg, cmds: mergedCmds, tasks: mergedTasks, failed: failedOf(r, r.status), lost: r.lost })
           })()
@@ -1694,7 +1684,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       menuOf: (e) => (sidebarRowMenuRef.current ? sidebarRowMenuRef.current(e) : fallbackRowMenuRef.current(e)),
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessions, entries, prefs.pinnedAgents, focusedKey, splitKeysSig, placedAs, keptConvoVer, titleVer])
+  }, [sessions, entries, prefs.pinnedAgents, focusedKey, splitKeysSig, placedAs, keptConvoVer])
   const focusedRow = focusedKey ? sidebarRows.find((r) => r.key === focusedKey) : undefined
   const focusedRowKnown = !!focusedRow && focusedRow.status !== 'unknown'
   useEffect(() => {
@@ -1822,7 +1812,6 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         externalSide={wbOn}
         sharedRows={sidebarRows}
         sidebarRowMenuRef={ownsSidebar ? sidebarRowMenuRef : undefined}
-        onTitleChanged={bumpTitles}
         tabTitle={gFrontTab?.title}
         tabProgram={gFrontTab?.program}
         splitKey={siblingEntry?.key ?? null}
@@ -2472,15 +2461,10 @@ function buildAgentListRows(opts: {
         herdr: {
           paneId: r.a.pane_id,
           session: r.a.session,
-          since: r.a.since,
-          bgSince: r.a.bg_since,
           lost: r.lost,
-          paneTitle: paneTitle(r.a.title),
+          fingerprint: herdrRowFingerprint(r),
         },
         kept,
-        savedTitle: titles.get(e.key),
-        now,
-        freshMs: TMUX_CMDS_FRESH,
       })
       const named =
         ((isCodex(r.a.agent) || isAgy(r.a.agent)) && r.a.thread_title) ||
@@ -2601,7 +2585,7 @@ function buildAgentListRows(opts: {
 
 // The conversation of one agent, and what is sent to it. Keyed by the
 // agent: nothing of another's (its draft, what was sent, a stop) carries over.
-function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey, onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, onTitleChanged, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, toast, composerEnter, sent, setSent, sending, setSending, draft: shownDraft, setDraftShown, used, lead, onClosed, onStarted, starting, query, onQuery }: {
+function AgentChat({ cur, entries, all, titles: _titles, onPick, onOpenTab, previewTabKey, onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, toast, composerEnter, sent, setSent, sending, setSending, draft: shownDraft, setDraftShown, used, lead, onClosed, onStarted, starting, query, onQuery }: {
   onHead?: (h: AgentsHead | null) => void
   onLiveMark?: (m: { key: string; status: string; mark: AgentStatusMark } | null) => void
   cur: Entry
@@ -2633,7 +2617,6 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
   externalSide?: boolean
   sharedRows: ConvoListRow[]
   sidebarRowMenuRef?: { current: ((e: Entry) => (MenuItem | null)[]) | null }
-  onTitleChanged?: () => void
   tabTitle?: string
   tabProgram?: string
   splitKey?: string | null
@@ -3030,24 +3013,8 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
   const zeroKey = convo.bind ? `${convo.bind.pane} ${convo.bind.pid} ${convo.bind.start} ${NO_SESSION}` : ''
   const ofThis = (bind: string) => bind === bindKey || (!!zeroKey && bind === zeroKey)
 
-  // Keep titles map synced with fresh conversation or optimistic /rename titles
-  // and notify the shared sidebar rows when convoTitle changes. Never write a
-  // stale hydrated title back with a changed pane title before a fresh read.
   const pins = usePrefs().pinnedAgents
   const rowMenu = useRef<(e: Entry) => (MenuItem | null)[]>(() => [])
-  const optimisticRename = !!(titleNow && titleNow.of === convoOf && titleNow.title !== convo.title && Date.now() < titleNow.until)
-  useEffect(() => {
-    if (!convoTitle) return
-    if (!optimisticRename && convo.readAt() === 0) return
-    const prev = titles.get(cur.key)
-    const pane = paneTitle(cur.row?.a.title ?? '')
-    const session = convo.bind?.session ?? ''
-    if (prev && prev.title === convoTitle && prev.pane === pane && prev.session === session) return
-    titles.delete(cur.key)
-    titles.set(cur.key, { title: convoTitle, pane, session })
-    if (titles.size > 100) titles.delete(titles.keys().next().value!)
-    onTitleChanged?.()
-  }, [cur.key, cur.row?.a.title, convoTitle, optimisticRename, convo.okAt, convo.bind?.session, titles, onTitleChanged])
   const rows = sharedRows
   const peerTitles = useMemo(
     () =>
@@ -5004,7 +4971,11 @@ function AgentChat({ cur, entries, all, titles, onPick, onOpenTab, previewTabKey
       () => {
         toast(t('ops.sent'))
         const m = /^\/rename\s+(.+)$/s.exec(text.trim())
-        if (m && b.agent !== 'codex') setTitleNow({ of: `${b.pane} ${b.session}`, title: m[1].trim(), until: Date.now() + 15000 })
+        if (m && b.agent !== 'codex') {
+          const nextName = m[1].trim()
+          setTitleNow({ of: `${b.pane} ${b.session}`, title: nextName, until: Date.now() + 15000 })
+          noteOptimisticConvoTitle(sid, cur.pane, nextName)
+        }
         convo.refresh()
       },
       (e) => {

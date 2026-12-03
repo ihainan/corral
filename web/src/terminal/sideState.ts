@@ -1448,15 +1448,88 @@ export function resolveWorkingSince(
   return undefined
 }
 
-export interface KeptTitleEntry {
-  title: string
-  pane: string
-  session: string
+export interface HerdrSummaryFingerprintInput {
+  paneId: string
+  session?: string
+  status: string
+  rawStatus: string
+  lost?: boolean
+  since?: number
+  round?: number
+  bg?: string
+  rawBg?: string
+  bgN?: number
+  bgSince?: number
+  failed?: string
+  interrupted?: boolean
+  waitKind?: string
+  paneTitle: string // spinner-stripped paneTitle(a.title)
+  label?: string
+  threadTitle?: string
+  bgCmds?: number
+  bgCmdTasks?: readonly string[]
+  bgCmdIds?: readonly string[]
+  bgAgentIds?: readonly string[]
+}
+
+// Deterministic content fingerprint of every sidebar-relevant field of a herdr
+// agent summary. Any change (status, since, bg task list emptying, external
+// pane rename, session switch, etc.) produces a different string.
+export function herdrSummaryFingerprint(input: HerdrSummaryFingerprintInput): string {
+  return JSON.stringify([
+    input.paneId,
+    input.session ?? '',
+    input.status,
+    input.rawStatus,
+    input.lost ? 1 : 0,
+    input.since ?? 0,
+    input.round ?? 0,
+    input.bg ?? '',
+    input.rawBg ?? '',
+    input.bgN ?? 0,
+    input.bgSince ?? 0,
+    input.failed ?? '',
+    input.interrupted ? 1 : 0,
+    input.waitKind ?? '',
+    input.paneTitle,
+    input.label ?? '',
+    input.threadTitle ?? '',
+    input.bgCmds ?? 0,
+    input.bgCmdTasks ? [...input.bgCmdTasks] : [],
+    input.bgCmdIds ? [...input.bgCmdIds] : [],
+    input.bgAgentIds ? [...input.bgAgentIds] : [],
+  ])
+}
+
+// Resolve whether a conversation log title should be exposed in the cached
+// summary. If herdr's pane title changed externally while the log's own title
+// stayed unchanged, treat that old log title as superseded until the log
+// records a different title.
+export function resolveKeptLogTitle(opts: {
+  rawTitle?: string
+  paneTitle?: string
+  prev?: { rawTitle?: string; paneTitle?: string; supersededTitle?: string }
+}): { title?: string; supersededTitle?: string } {
+  const raw = opts.rawTitle || undefined
+  if (!raw) return { title: undefined, supersededTitle: undefined }
+  const prev = opts.prev
+  if (prev?.supersededTitle && raw === prev.supersededTitle) {
+    return { title: undefined, supersededTitle: prev.supersededTitle }
+  }
+  if (
+    prev &&
+    prev.rawTitle === raw &&
+    prev.paneTitle !== undefined &&
+    opts.paneTitle !== undefined &&
+    prev.paneTitle !== opts.paneTitle
+  ) {
+    return { title: undefined, supersededTitle: raw }
+  }
+  return { title: raw, supersededTitle: undefined }
 }
 
 export interface KeptConvoOverlayLike {
-  at: number
-  serverAt?: number
+  herdrFp?: string
   available: boolean
   bind?: WorkingSinceBindLike
   agentStatus?: 'busy' | 'idle' | 'waiting'
@@ -1472,15 +1545,10 @@ export interface HerdrKeptOverlayInput {
   herdr: {
     paneId: string
     session?: string
-    since?: number
-    bgSince?: number
     lost?: boolean
-    paneTitle: string
+    fingerprint: string
   }
   kept?: KeptConvoOverlayLike
-  savedTitle?: KeptTitleEntry
-  now: number
-  freshMs: number
 }
 
 export interface HerdrKeptOverlayResult {
@@ -1496,40 +1564,29 @@ export interface HerdrKeptOverlayResult {
   cachedTitle?: string
 }
 
-// Single unified cache-overlay resolver for herdr sidebar rows:
-// 1. All cache-derived live fields (status, workingSince, interrupted, running
-//    tasks, endedCmds) share ONE freshness check (`usable`): the cache must
-//    match the pane/session, be within `freshMs`, AND be at least as new as
-//    herdr's latest state/bg transition (`herdrAt <= keptClock`). When stale,
-//    every cache-derived field is rejected together.
-// 2. Both `herdr.since` / `herdr.bgSince` and `kept.serverAt` come from the
-//    gateway's clock (`X-Corral-Now`), avoiding browser-vs-gateway clock skew
-//    (falling back to local `kept.at` only when no gateway header was seen).
-// 3. Cached titles are valid ONLY while `savedTitle.pane` still matches
-//    herdr's current `paneTitle` and session; an external pane rename discards
-//    the cached title and never falls back to or writes back `kept.title`.
+// Single unified generation-based cache overlay for herdr sidebar rows (zero
+// timestamp comparisons):
+// - A cached conversation snapshot is valid if and only if it matches the
+//   pane/session AND the session's herdr summary fingerprint is identical to
+//   the fingerprint recorded when the cache was saved.
+// - Whenever ANY sidebar-relevant field of the herdr summary changes (status,
+//   bg task list emptying even with unchanged `since`, external pane rename,
+//   etc.), the entire cache is invalidated atomically and every field (status,
+//   running tasks, ended commands, interrupted, workingSince, title) falls back
+//   to herdr's summary together.
 export function resolveHerdrKeptOverlay(input: HerdrKeptOverlayInput): HerdrKeptOverlayResult {
-  const { herdr, kept, savedTitle, now, freshMs } = input
-  const cachedTitle =
-    savedTitle &&
-    savedTitle.pane === herdr.paneTitle &&
-    (!herdr.session || !savedTitle.session || savedTitle.session === herdr.session)
-      ? savedTitle.title
-      : undefined
+  const { herdr, kept } = input
   const samePane =
     !herdr.lost &&
     !!kept?.bind &&
     kept.bind.pane === herdr.paneId &&
     (!herdr.session || !kept.bind.session || kept.bind.session === herdr.session)
-  const herdrAt = Math.max(herdr.since ?? 0, herdr.bgSince ?? 0)
-  const keptClock = kept ? (kept.serverAt || kept.at) : 0
-  const usable = samePane && !!kept && now - kept.at < freshMs && herdrAt <= keptClock
+  const usable = samePane && !!kept?.herdrFp && kept.herdrFp === herdr.fingerprint
   if (!usable || !kept) {
     return {
       usable: false,
       convoLive: false,
       interrupted: false,
-      cachedTitle,
     }
   }
   return {
@@ -1542,6 +1599,6 @@ export function resolveHerdrKeptOverlay(input: HerdrKeptOverlayInput): HerdrKept
     interrupted: !!kept.interrupted,
     convoRunning: kept.available ? kept.running : undefined,
     endedCmds: kept.endedCmds,
-    cachedTitle,
+    cachedTitle: kept.title || undefined,
   }
 }

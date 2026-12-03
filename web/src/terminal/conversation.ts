@@ -2,13 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { api, ApiError, authGen } from '../api'
 import { triggerCorraldHintsCheck } from '../corraldApi'
 import type { RowCmds } from './agentOrder'
-import { gatewayNowMs, knownSession, readAt as readGatewayAt } from './agents'
+import { currentHerdrSnapshot, knownSession } from './agents'
 import { isInterruptedTurn } from './interruptDraft'
 import { nextConvoPeers, type ConvoPeerInfo } from './peerSender'
 import { isPushHostCovered, onPushConvo, onPushStateChange, watchPushHosts } from './pushEvents'
 import { CONVO_POLL_COVERED, convoNextPollDelay, matchesConvoHint, type ConvoRequestSource } from './pushEventsLogic'
 import { convoNonePollDelay } from './convoLocateState'
-import { resolveWorkingSince } from './sideState'
+import { resolveKeptLogTitle, resolveWorkingSince } from './sideState'
 
 // The conversation view's data: the agent's own log of the session in the
 // focused (herdr) or active (tmux) pane, as the gateway reads it
@@ -396,10 +396,9 @@ const initial = (of?: string): Convo => ({ status: 'loading', entries: [], older
 // is made from it again, never from a state not yet drawn.)
 export interface KeptConvoState {
   at: number
-  // Gateway clock (ms) when this snapshot was read (from X-Corral-Now, or
-  // local `at` adjusted by observed gateway offset), for comparing against
-  // gateway-stamped herdr `since` / `bg_since`.
-  serverAt?: number
+  // Content fingerprint of the session's herdr summary at the moment this
+  // snapshot was saved; cache is valid for herdr rows only while this matches.
+  herdrFp?: string
   available: boolean
   bind?: ConvoBind
   agentStatus?: 'busy' | 'idle' | 'waiting'
@@ -423,6 +422,9 @@ interface Kept {
   a: Omit<Answer, 'entries' | 'gen' | 'rev' | 'reset' | 'more'>
   summary: KeptConvoState
   sig: string
+  rawTitle?: string
+  paneTitle?: string
+  supersededTitle?: string
 }
 const kept = new Map<string, Kept>()
 const KEEP = 40 // (as many as the agents' page keeps drawn — 20 tabs, each of two with a split — see its tabs)
@@ -443,28 +445,35 @@ export function useKeptConvoVersion(): number {
 
 function buildKeptSummary(
   at: number,
-  serverAt: number,
+  herdrFp: string | undefined,
+  paneTitle: string | undefined,
   allEntries: ConvoEntry[],
   tail: ConvoEntry[],
   facts: Omit<Answer, 'entries' | 'gen' | 'rev' | 'reset' | 'more'>,
-  prev?: KeptConvoState,
-): { summary: KeptConvoState; sig: string } {
+  prev?: Kept,
+): { summary: KeptConvoState; sig: string; rawTitle?: string; paneTitle?: string; supersededTitle?: string } {
   const bgCmds = cmdsOf(facts)
   const bgAgents = facts.bg_agent_list?.length ? facts.bg_agent_list : undefined
   const running = facts.running?.length ? facts.running : undefined
   const endedCmds = facts.ended_cmds?.length ? facts.ended_cmds : undefined
-  const workingSince = resolveWorkingSince(allEntries, prev, facts.bind)
+  const workingSince = resolveWorkingSince(allEntries, prev?.summary, facts.bind)
   const interrupted = isInterruptedTurn(tail)
   const ask = asking(tail)
+  const rawTitle = facts.title || undefined
+  const titleRes = resolveKeptLogTitle({
+    rawTitle,
+    paneTitle,
+    prev: prev ? { rawTitle: prev.rawTitle, paneTitle: prev.paneTitle, supersededTitle: prev.supersededTitle } : undefined,
+  })
   const summary: KeptConvoState = {
     at,
-    serverAt,
+    herdrFp,
     available: facts.available,
     bind: facts.bind,
     agentStatus: facts.agent_status,
     waitingFor: facts.waiting_for,
     asking: ask || undefined,
-    title: facts.title || undefined,
+    title: titleRes.title,
     running,
     endedCmds,
     bgCmds,
@@ -473,6 +482,7 @@ function buildKeptSummary(
     interrupted: interrupted || undefined,
   }
   const sig = JSON.stringify({
+    herdrFp: summary.herdrFp,
     available: summary.available,
     bind: summary.bind,
     agentStatus: summary.agentStatus,
@@ -486,10 +496,17 @@ function buildKeptSummary(
     workingSince: summary.workingSince,
     interrupted: summary.interrupted,
   })
-  return { summary, sig }
+  return { summary, sig, rawTitle, paneTitle, supersededTitle: titleRes.supersededTitle }
 }
 
-function remember(key: string, gen: number, rev: number, byseq: Map<number, ConvoEntry>, a: Answer, serverAt?: number) {
+function remember(
+  key: string,
+  gen: number,
+  rev: number,
+  byseq: Map<number, ConvoEntry>,
+  a: Answer,
+  snap?: { fingerprint: string; paneTitle: string },
+) {
   const { entries: _e, gen: _g, rev: _r, reset: _x, more: _m, ...facts } = a
   const prev = kept.get(key)
   kept.delete(key) // (the latest last: the map keeps its order of use)
@@ -497,15 +514,54 @@ function remember(key: string, gen: number, rev: number, byseq: Map<number, Conv
   const allEntries = [...byseq.values()].sort((x, y) => x.seq - y.seq)
   const tail = allEntries.slice(-TAIL)
   const at = Date.now()
-  const gwAt = serverAt && serverAt > 0 ? serverAt : gatewayNowMs(at)
-  const { summary, sig } = buildKeptSummary(at, gwAt, allEntries, tail, facts, prev?.summary)
-  kept.set(key, { gen, rev, at, tail, byseq, a: facts, summary, sig })
+  const built = buildKeptSummary(at, snap?.fingerprint, snap?.paneTitle, allEntries, tail, facts, prev)
+  kept.set(key, {
+    gen,
+    rev,
+    at,
+    tail,
+    byseq,
+    a: facts,
+    summary: built.summary,
+    sig: built.sig,
+    rawTitle: built.rawTitle,
+    paneTitle: built.paneTitle,
+    supersededTitle: built.supersededTitle,
+  })
   let evicted = false
   while (kept.size > KEEP) {
     kept.delete(kept.keys().next().value!)
     evicted = true
   }
-  if (!prev || prev.sig !== sig || evicted) notifyKept()
+  if (!prev || prev.sig !== built.sig || evicted) notifyKept()
+}
+
+// Optimistically update the cached title immediately after an explicit local
+// `/rename` command (never called for external pane title changes).
+export function noteOptimisticConvoTitle(sessionId: string, pane: string | undefined, title: string) {
+  const key = keyOf(sessionId, pane)
+  const cur = kept.get(key)
+  if (!cur) return
+  const nextTitle = title.trim() || undefined
+  if (cur.summary.title === nextTitle && cur.supersededTitle === undefined) return
+  const summary: KeptConvoState = { ...cur.summary, title: nextTitle }
+  const sig = JSON.stringify({
+    herdrFp: summary.herdrFp,
+    available: summary.available,
+    bind: summary.bind,
+    agentStatus: summary.agentStatus,
+    waitingFor: summary.waitingFor,
+    asking: summary.asking,
+    title: summary.title,
+    running: summary.running,
+    endedCmds: summary.endedCmds,
+    bgCmds: summary.bgCmds,
+    bgAgents: summary.bgAgents,
+    workingSince: summary.workingSince,
+    interrupted: summary.interrupted,
+  })
+  kept.set(key, { ...cur, summary, sig, rawTitle: nextTitle, supersededTitle: undefined })
+  notifyKept()
 }
 
 // prefetchConversation reads a pane's conversation into what is kept, as a
@@ -517,24 +573,24 @@ export async function prefetchConversation(sessionId: string, pane: string | und
   const key = keyOf(sessionId, pane)
   if (kept.has(key)) return false
   const account = authGen()
+  const snapBefore = currentHerdrSnapshot(sessionId, pane)
   const q = new URLSearchParams({ gen: '0', rev: '0' })
   if (pane) q.set('pane', pane)
-  let gwUs = 0
   const a = await api<Answer>('GET', `/api/sessions/${sessionId}/conversation?${q}`, undefined, {
     signal,
     timeoutMs: 25000,
-    onResponse: (r) => {
-      gwUs = readGatewayAt(r)
-    },
   })
-  const gwAt = gwUs ? Math.floor(gwUs / 1000) : 0
   if (kept.has(key) || authGen() !== account) return false
+  const snapAfter = currentHerdrSnapshot(sessionId, pane)
+  // If herdr changed while background prefetch was in flight, stamp with
+  // snapBefore so a potentially stale prefetch never masks the newer summary.
+  const snap = snapBefore && snapAfter && snapBefore.fingerprint !== snapAfter.fingerprint ? snapBefore : (snapAfter ?? snapBefore)
   if (!a.available) {
-    remember(key, a.gen, 0, new Map(), a, gwAt)
+    remember(key, a.gen, 0, new Map(), a, snap)
     return true
   }
   const entries = a.entries.slice(-MAX)
-  remember(key, a.gen, a.rev, new Map(entries.map((e) => [e.seq, e])), a, gwAt)
+  remember(key, a.gen, a.rev, new Map(entries.map((e) => [e.seq, e])), a, snap)
   return true
 }
 
@@ -545,21 +601,19 @@ export async function prefetchConversation(sessionId: string, pane: string | und
 export async function conversationReadable(sessionId: string, pane: string | undefined, signal?: AbortSignal): Promise<boolean> {
   const key = keyOf(sessionId, pane)
   const account = authGen()
+  const snapBefore = currentHerdrSnapshot(sessionId, pane)
   const q = new URLSearchParams({ gen: '0', rev: '0' })
   if (pane) q.set('pane', pane)
-  let gwUs = 0
   const a = await api<Answer>('GET', `/api/sessions/${sessionId}/conversation?${q}`, undefined, {
     signal,
     timeoutMs: 25000,
-    onResponse: (r) => {
-      gwUs = readGatewayAt(r)
-    },
   })
-  const gwAt = gwUs ? Math.floor(gwUs / 1000) : 0
   if (authGen() !== account) throw new ApiError(0, 'aborted', 'signed out meanwhile')
   if (!kept.has(key)) {
+    const snapAfter = currentHerdrSnapshot(sessionId, pane)
+    const snap = snapBefore && snapAfter && snapBefore.fingerprint !== snapAfter.fingerprint ? snapBefore : (snapAfter ?? snapBefore)
     const entries = a.available ? a.entries.slice(-MAX) : []
-    remember(key, a.gen, a.available ? a.rev : 0, new Map(entries.map((e) => [e.seq, e])), a, gwAt)
+    remember(key, a.gen, a.available ? a.rev : 0, new Map(entries.map((e) => [e.seq, e])), a, snap)
   }
   return a.available
 }
@@ -721,16 +775,20 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
       if (asksOlder) q.set('older', '1')
       let next = isPushHostCovered(currentHostId()) ? CONVO_POLL_COVERED : POLL
       try {
-        let gwUs = 0
+        const snapBefore = currentHerdrSnapshot(sessionId, pane)
         const a = await api<Answer>('GET', `/api/sessions/${sessionId}/conversation?${q}`, undefined, {
           signal: mine.signal,
           timeoutMs: 25000,
-          onResponse: (r) => {
-            gwUs = readGatewayAt(r)
-          },
         })
-        const gwAt = gwUs ? Math.floor(gwUs / 1000) : 0
         if (stopped || mine.signal.aborted) return
+        const snapAfter = currentHerdrSnapshot(sessionId, pane)
+        if (snapBefore && snapAfter && snapBefore.fingerprint !== snapAfter.fingerprint) {
+          // Herdr summary changed while this read was in flight: accept the
+          // response under the latest fingerprint (so reads completed after the
+          // summary update are never omitted), and immediately trigger one
+          // follow-up read to converge if the host read happened before it.
+          again = true
+        }
         // (An answer for the pane that was in front: ask again for this one.)
         const now = Date.now()
         lastOk.current = now
@@ -757,7 +815,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
               ? c
               : { ...initial(key), status: 'none', reason: a.reason, gen: a.gen, bind: a.bind, meta, agentStatus: a.agent_status, waitingFor: a.waiting_for, okAt: now, changedAt: now, defaultChanged: a.default_changed }
           })
-          remember(key, gen, rev, byseq, a, gwAt)
+          remember(key, gen, rev, byseq, a, snapAfter ?? snapBefore)
         } else {
           const fresh = a.reset || a.gen !== gen
           // (Answered, or another reading: asked of that no more. Asked of a
@@ -795,7 +853,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
             if (!entries && c.of === key && c.status === 'ready' && c.quietAt === quietAt && c.gen === a.gen && c.older === older && c.olderCut === olderCut && c.loadingOlder === loadingOlder && sameBind(c.bind, a.bind) && c.agentStatus === a.agent_status && c.waitingFor === a.waiting_for && c.bgCmds === bgCmds && c.bgAgents === bgAgents && c.title === a.title && c.tasks === tasks && c.meta === meta && c.queued === queued && c.running === running && c.endedCmds === endedCmds && c.peers === peers && !c.failing && c.defaultChanged === a.default_changed) return c
             return { ...initial(key), status: 'ready', entries: entries ?? c.entries, older, olderCut, loadingOlder, gen: a.gen, bind: a.bind, agentStatus: a.agent_status, waitingFor: a.waiting_for, bgCmds, bgAgents, quietAt, title: a.title || undefined, tasks, meta, queued, running, endedCmds, peers, failing: false, okAt: now, changedAt: entries ? now : c.changedAt, of: key, defaultChanged: a.default_changed }
           })
-          remember(key, gen, rev, byseq, a, gwAt)
+          remember(key, gen, rev, byseq, a, snapAfter ?? snapBefore)
           lastActive = a.entries.length > 0 && !fresh
           lastMore = !!a.more
           lastLocating = false

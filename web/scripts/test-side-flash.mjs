@@ -17,9 +17,11 @@ const order = await loadTs('../src/terminal/agentOrder.ts')
 const { IDLE_CHILDREN_KEEP, isFoldableIdleChild, splitIdleChildren, splitIdleChildEntries, mergeAndSortChildren } = order
 const sideState = await loadTs('../src/terminal/sideState.ts')
 const {
+  herdrSummaryFingerprint,
   reconcileAgentStatus,
   resolveAgentBgTasks,
   resolveHerdrKeptOverlay,
+  resolveKeptLogTitle,
   resolveWorkingSince,
   sameSessionBind,
 } = sideState
@@ -184,135 +186,223 @@ const row = (partial) => ({
   }
 }
 
-// 5. Review P2 #3: Unified cache-vs-herdr freshness gate rejects ALL cached
-// live fields (status, convoRunning, endedCmds, interrupted) together when
-// herdr has observed a newer transition (e.g. finished & idle with no bg tasks).
+// 5. Generation / content-fingerprint cache validity (zero timestamp comparison):
+// - Background command ends independently (bg_cmds/bg_cmd_list empty, `since` UNCHANGED)
+//   -> fingerprint changes -> entire cache invalidated -> no ghost running task.
+// - Summary unchanged -> leaving session preserves exact row fields (zero flicker).
+// - Summary updates while `/conversation` request is in flight -> stamping live
+//   response with latest fingerprint keeps fresh snapshot (no omission).
 {
-  const now = 1_700_000_100_000
-  const freshMs = 120_000
-  const staleKept = {
-    at: now - 10_000, // well within 2-minute TTL
-    serverAt: now - 10_000,
+  const baseHerdr = {
+    paneId: 'p1',
+    session: 's1',
+    status: 'idle',
+    rawStatus: 'idle',
+    lost: false,
+    since: 1_700_000_000_000,
+    round: 1,
+    bg: '',
+    rawBg: '',
+    bgN: 0,
+    bgSince: 1_700_000_000_000,
+    failed: '',
+    interrupted: false,
+    waitKind: '',
+    paneTitle: 'Pane A',
+    label: '',
+    threadTitle: '',
+    bgCmds: 1,
+    bgCmdTasks: ['bg-1'],
+    bgCmdIds: ['bg-1'],
+    bgAgentIds: [],
+  }
+  const fpWithBg = herdrSummaryFingerprint(baseHerdr)
+  const kept = {
+    herdrFp: fpWithBg,
+    available: true,
+    bind: { pane: 'p1', pid: 10, start: 1, session: 's1', agent: 'claude' },
+    agentStatus: 'idle',
+    title: 'Cached Session Title',
+    running: [{ id: 'bg-1', kind: 'cmd', what: 'long build', cmd: 'npm run build', ts: '2026-12-03T01:00:00.000Z' }],
+    endedCmds: [{ id: 'end-1', what: 'old test', status: 'done', ended_at: '2026-12-03T01:01:00.000Z' }],
+    workingSince: 1_699_999_900_000,
+    interrupted: true,
+  }
+
+  // 5a. Summary unchanged when leaving session -> cache stays valid (flicker fix).
+  const unchanged = resolveHerdrKeptOverlay({
+    herdr: { paneId: 'p1', session: 's1', lost: false, fingerprint: fpWithBg },
+    kept,
+  })
+  assert.equal(unchanged.usable, true, 'unchanged herdr summary must keep cache valid across session switches')
+  assert.equal(unchanged.convoLive, true)
+  assert.equal(unchanged.convoRunning?.length, 1)
+  assert.equal(unchanged.endedCmds?.length, 1)
+  assert.equal(unchanged.interrupted, true)
+  assert.equal(unchanged.convoWorkingSince, 1_699_999_900_000)
+  assert.equal(unchanged.cachedTitle, 'Cached Session Title')
+
+  // 5b. Background command ends independently while parent stays idle and
+  // `since` & `bgSince` are UNCHANGED -> fingerprint changes -> cache invalidated
+  // as a whole, no ghost running task!
+  const fpBgEnded = herdrSummaryFingerprint({
+    ...baseHerdr,
+    bgCmds: 0,
+    bgCmdTasks: [],
+    bgCmdIds: [],
+  })
+  assert.notEqual(fpBgEnded, fpWithBg, 'emptying bg command list must change herdr fingerprint even with unchanged since')
+  const afterBgEnded = resolveHerdrKeptOverlay({
+    herdr: { paneId: 'p1', session: 's1', lost: false, fingerprint: fpBgEnded },
+    kept,
+  })
+  assert.equal(afterBgEnded.usable, false, 'cache must invalidate atomically when bg commands finish with unchanged since')
+  assert.equal(afterBgEnded.convoLive, false)
+  assert.equal(afterBgEnded.convoRunning, undefined, 'finished bg command must never resurrect from cache')
+  assert.equal(afterBgEnded.endedCmds, undefined)
+  assert.equal(afterBgEnded.interrupted, false)
+  assert.equal(afterBgEnded.convoWorkingSince, undefined)
+  assert.equal(afterBgEnded.cachedTitle, undefined)
+  const bg = resolveAgentBgTasks({
+    herdrTasks: undefined,
+    convoRunning: afterBgEnded.convoRunning,
+    endedCmds: afterBgEnded.endedCmds,
+    lost: false,
+  })
+  assert.equal(bg.tasks, undefined)
+
+  // 5c. Background subagent finishes independently (`since` unchanged) -> invalidates cache too.
+  const fpSubBefore = herdrSummaryFingerprint({ ...baseHerdr, bg: 'running', rawBg: 'running', bgN: 1, bgAgentIds: ['sub-1'] })
+  const fpSubAfter = herdrSummaryFingerprint({ ...baseHerdr, bg: '', rawBg: 'none', bgN: 0, bgAgentIds: [] })
+  assert.notEqual(fpSubAfter, fpSubBefore)
+  assert.equal(
+    resolveHerdrKeptOverlay({
+      herdr: { paneId: 'p1', session: 's1', lost: false, fingerprint: fpSubAfter },
+      kept: { ...kept, herdrFp: fpSubBefore },
+    }).usable,
+    false,
+  )
+
+  // 5d. Request in flight while herdr summary updates (T0 start fp1 -> T1 herdr
+  // moves to fp2 -> T2 live conversation read completes after T1 and records
+  // herdrFp = fp2) -> new snapshot is accepted with zero omission!
+  const fpWorking = herdrSummaryFingerprint({
+    ...baseHerdr,
+    status: 'working',
+    rawStatus: 'working',
+    since: 1_700_000_050_000,
+    bgCmds: 0,
+    bgCmdTasks: [],
+    bgCmdIds: [],
+  })
+  const keptFromInFlight = {
+    herdrFp: fpWorking,
     available: true,
     bind: { pane: 'p1', pid: 10, start: 1, session: 's1', agent: 'claude' },
     agentStatus: 'busy',
-    running: [{ id: 'bg-1', kind: 'cmd', what: 'long build', cmd: 'npm run build', ts: new Date(now - 30_000).toISOString() }],
-    endedCmds: [{ id: 'end-1', what: 'old test', status: 'done', ended_at: new Date(now - 20_000).toISOString() }],
-    workingSince: now - 40_000,
-    interrupted: true,
+    running: [{ id: 'bg-new', kind: 'cmd', what: 'fresh task', cmd: 'pytest', ts: '2026-12-03T01:02:00.000Z' }],
+    workingSince: 1_700_000_050_000,
   }
-  // Herdr observed idle + no bg tasks AFTER the cached conversation snapshot.
-  const staleOverlay = resolveHerdrKeptOverlay({
-    herdr: { paneId: 'p1', session: 's1', since: now - 3_000, lost: false, paneTitle: 'Pane A' },
-    kept: staleKept,
-    now,
-    freshMs,
+  const inFlightOverlay = resolveHerdrKeptOverlay({
+    herdr: { paneId: 'p1', session: 's1', lost: false, fingerprint: fpWorking },
+    kept: keptFromInFlight,
   })
-  assert.equal(staleOverlay.usable, false, 'stale cache must be rejected when herdr.since > kept.serverAt')
-  assert.equal(staleOverlay.convoLive, false)
-  assert.equal(staleOverlay.convoRunning, undefined, 'stale convoRunning must not resurrect finished background tasks')
-  assert.equal(staleOverlay.endedCmds, undefined, 'stale endedCmds must be rejected under the same freshness gate')
-  assert.equal(staleOverlay.interrupted, false)
-  assert.equal(staleOverlay.convoWorkingSince, undefined)
-
+  assert.equal(inFlightOverlay.usable, true, 'live read completed after summary update must not be omitted')
+  assert.equal(inFlightOverlay.convoRunning?.[0]?.id, 'bg-new')
   const rec = reconcileAgentStatus({
-    herdrStatus: 'idle',
-    herdrRawStatus: 'idle',
-    herdrSince: now - 3_000,
-    convoLive: staleOverlay.convoLive,
-    convoAgent: staleOverlay.convoAgent,
-    convoStatus: staleOverlay.convoStatus,
-    convoWorkingSince: staleOverlay.convoWorkingSince,
+    herdrStatus: 'working',
+    herdrRawStatus: 'working',
+    herdrSince: 1_700_000_050_000,
+    convoLive: inFlightOverlay.convoLive,
+    convoAgent: inFlightOverlay.convoAgent,
+    convoStatus: inFlightOverlay.convoStatus,
+    convoWorkingSince: inFlightOverlay.convoWorkingSince,
   })
-  assert.equal(rec.sideStatus, 'idle')
-  const bg = resolveAgentBgTasks({
-    herdrTasks: undefined,
-    convoRunning: staleOverlay.convoRunning,
-    endedCmds: staleOverlay.endedCmds,
-    lost: false,
-  })
-  assert.equal(bg.tasks, undefined, 'finished background tasks must not reappear from stale cache')
+  assert.equal(rec.sideStatus, 'working')
 
-  // When cache IS newer than herdr (kept.serverAt >= herdr.since) and within TTL,
-  // all cached fields are accepted together.
-  const freshOverlay = resolveHerdrKeptOverlay({
-    herdr: { paneId: 'p1', session: 's1', since: now - 20_000, lost: false, paneTitle: 'Pane A' },
-    kept: staleKept,
-    now,
-    freshMs,
-  })
-  assert.equal(freshOverlay.usable, true)
-  assert.equal(freshOverlay.convoLive, true)
-  assert.equal(freshOverlay.convoRunning?.length, 1)
-  assert.equal(freshOverlay.endedCmds?.length, 1)
-  assert.equal(freshOverlay.interrupted, true)
-  assert.equal(freshOverlay.convoWorkingSince, now - 40_000)
-
-  // Item 6: Gateway clock unification (`serverAt` from X-Corral-Now). Even when
-  // the browser clock (`kept.at`) lags 30s behind the gateway (`herdr.since`),
-  // comparing `herdr.since` against `kept.serverAt` keeps a genuinely newer
-  // conversation snapshot usable.
-  const skewedOverlay = resolveHerdrKeptOverlay({
-    herdr: { paneId: 'p1', session: 's1', since: now + 20_000, lost: false, paneTitle: 'Pane A' },
-    kept: { ...staleKept, at: now - 5_000, serverAt: now + 25_000 },
-    now,
-    freshMs,
-  })
-  assert.equal(skewedOverlay.usable, true, 'gateway-clock serverAt must eliminate browser-vs-gateway clock skew')
-  assert.equal(skewedOverlay.convoLive, true)
+  // Verify conversation.ts uses fingerprint snapshots (no X-Corral-Now / serverAt)
+  // and schedules a follow-up read if herdr changed mid-request.
+  const convoData = readSrc('../src/terminal/conversation.ts')
+  assert.match(convoData, /const snapBefore = currentHerdrSnapshot\(sessionId, pane\)/)
+  assert.match(convoData, /const snapAfter = currentHerdrSnapshot\(sessionId, pane\)/)
+  assert.match(convoData, /if \(snapBefore && snapAfter && snapBefore\.fingerprint !== snapAfter\.fingerprint\) \{\s*(?:\/\/[^\n]*\n\s*)*again = true/)
+  assert.doesNotMatch(convoData, /serverAt|readGatewayAt|gatewayNowMs/)
 }
 
-// 6. Review P2 #4: External pane rename invalidates cached title without
-// falling back to `kept.title` or writing the old title back with the new pane title.
+// 6. External pane rename: fingerprint changes immediately -> cached title is
+// discarded (no write-back effect anywhere in AgentsChat), and subsequent polls
+// returning the unchanged old log title keep it superseded until the log writes
+// a new title.
 {
-  const now = 1_700_000_100_000
+  const baseHerdr = {
+    paneId: 'p1',
+    session: 's1',
+    status: 'idle',
+    rawStatus: 'idle',
+    lost: false,
+    since: 1_700_000_000_000,
+    round: 1,
+    paneTitle: 'Old Pane Title',
+  }
+  const fpOld = herdrSummaryFingerprint(baseHerdr)
+  const fpRenamed = herdrSummaryFingerprint({ ...baseHerdr, paneTitle: 'Renamed Externally' })
+  assert.notEqual(fpRenamed, fpOld)
+
   const kept = {
-    at: now - 5_000,
-    serverAt: now - 5_000,
+    herdrFp: fpOld,
     available: true,
     bind: { pane: 'p1', pid: 10, start: 1, session: 's1', agent: 'claude' },
     title: 'Old Cached Title',
   }
-  const savedTitle = { title: 'Old Cached Title', pane: 'Old Pane Title', session: 's1' }
 
-  // Before external rename: pane matches -> cached title is used.
+  // Before external rename: fingerprint matches -> cached title is used.
   const before = resolveHerdrKeptOverlay({
-    herdr: { paneId: 'p1', session: 's1', since: now - 20_000, lost: false, paneTitle: 'Old Pane Title' },
+    herdr: { paneId: 'p1', session: 's1', lost: false, fingerprint: fpOld },
     kept,
-    savedTitle,
-    now,
-    freshMs: 120_000,
   })
   assert.equal(before.cachedTitle, 'Old Cached Title')
 
-  // After external rename: pane title changed -> cached title is discarded,
-  // never resurrected from kept.title.
+  // After external rename: fingerprint differs -> cached title is discarded immediately.
   const after = resolveHerdrKeptOverlay({
-    herdr: { paneId: 'p1', session: 's1', since: now - 20_000, lost: false, paneTitle: 'Renamed Externally' },
+    herdr: { paneId: 'p1', session: 's1', lost: false, fingerprint: fpRenamed },
     kept,
-    savedTitle,
-    now,
-    freshMs: 120_000,
   })
-  assert.equal(after.cachedTitle, undefined, 'pane rename must discard cached title and not fall back to kept.title')
+  assert.equal(after.usable, false)
+  assert.equal(after.cachedTitle, undefined, 'external pane rename must discard cached title immediately')
 
-  // Even after savedTitle is evicted/deleted, resolveHerdrKeptOverlay must not
-  // resurrect kept.title for a herdr row without a matching savedTitle pane.
-  const afterDeleted = resolveHerdrKeptOverlay({
-    herdr: { paneId: 'p1', session: 's1', since: now - 20_000, lost: false, paneTitle: 'Renamed Externally' },
-    kept,
-    savedTitle: undefined,
-    now,
-    freshMs: 120_000,
+  // Subsequent poll while open returns unchanged old log title with new paneTitle:
+  // resolveKeptLogTitle supersedes it so the old title never re-binds to the new pane title.
+  const pollAfterRename = resolveKeptLogTitle({
+    rawTitle: 'Old Cached Title',
+    paneTitle: 'Renamed Externally',
+    prev: { rawTitle: 'Old Cached Title', paneTitle: 'Old Pane Title' },
   })
-  assert.equal(afterDeleted.cachedTitle, undefined)
+  assert.equal(pollAfterRename.title, undefined)
+  assert.equal(pollAfterRename.supersededTitle, 'Old Cached Title')
 
-  // Verify AgentsChat never writes kept.title back with r.a.title inside buildAgentListRows.
+  // Repeated polls with same unchanged old log title stay superseded.
+  const pollAgain = resolveKeptLogTitle({
+    rawTitle: 'Old Cached Title',
+    paneTitle: 'Renamed Externally',
+    prev: { rawTitle: 'Old Cached Title', paneTitle: 'Renamed Externally', supersededTitle: 'Old Cached Title' },
+  })
+  assert.equal(pollAgain.title, undefined)
+
+  // A genuinely new title written into the log (e.g. /rename) takes effect again.
+  const pollNewTitle = resolveKeptLogTitle({
+    rawTitle: 'Fresh Log Title',
+    paneTitle: 'Fresh Log Title',
+    prev: { rawTitle: 'Old Cached Title', paneTitle: 'Renamed Externally', supersededTitle: 'Old Cached Title' },
+  })
+  assert.equal(pollNewTitle.title, 'Fresh Log Title')
+  assert.equal(pollNewTitle.supersededTitle, undefined)
+
+  // Verify AgentsChat has NO titles.set write-back path anywhere.
   const agentsChat = readSrc('../src/pages/AgentsChat.tsx')
   assert.doesNotMatch(
     agentsChat,
-    /titles\.set\(e\.key,\s*\{\s*title:\s*kept\.title/,
-    'buildAgentListRows must never write kept.title back with a new pane title',
+    /titles\.set\(/,
+    'AgentsChat must not have any titles.set write-back path that binds old title to new pane title',
   )
 }
 

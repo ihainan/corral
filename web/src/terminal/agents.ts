@@ -4,6 +4,7 @@ import { getPrefs, usePrefs } from '../prefs'
 import { isPushConnected, isPushHostCovered, onPushAgents, onPushStateChange, watchPushHosts } from './pushEvents'
 import { agentsNextPollDelay, allVisibleHostsCovered, createAgentsHintCoalescer } from './pushEventsLogic'
 import { agentKey } from './sessionName'
+import { herdrSummaryFingerprint } from './sideState'
 
 // The agents of the sessions the gateway has open, as the Agents page and
 // the conversation view's list show them: what herdr reports for each herdr
@@ -158,18 +159,9 @@ export function appBadge(n: number, _seq = 0) {
 // When a session list was read, by the gateway's clock alerts are numbered
 // by (its X-Corral-Now, microseconds): each list its own.
 const listReadAt = new WeakMap<SessionInfo[], number>()
-// Observed gateway minus browser clock offset (ms), updated whenever a
-// response carries X-Corral-Now so cached timestamps can be mapped onto the
-// gateway clock even if an endpoint omits the header.
-let gatewayOffsetMs: number | null = null
-export function gatewayNowMs(localMs = Date.now()): number {
-  return gatewayOffsetMs !== null ? localMs + gatewayOffsetMs : localMs
-}
 export function readAt(res: Response): number {
   const t = Number(res.headers.get('X-Corral-Now'))
-  if (!Number.isFinite(t) || t <= 0) return 0
-  gatewayOffsetMs = Math.round(t / 1000 - Date.now())
-  return t
+  return Number.isFinite(t) && t > 0 ? t : 0
 }
 export function markRead(list: SessionInfo[], at: number) {
   if (at) listReadAt.set(list, at)
@@ -505,6 +497,45 @@ export function titleRead(r: AgentRow): string | undefined {
 
 // A session as the last list read has it (null when it has none).
 export const knownSession = (id: string): SessionInfo | null => lastList?.find((x) => x.id === id) ?? null
+
+export function herdrRowFingerprint(r: Pick<AgentRow, 'a' | 'status' | 'lost' | 'bg'>): string {
+  return herdrSummaryFingerprint({
+    paneId: r.a.pane_id,
+    session: r.a.session,
+    status: r.status,
+    rawStatus: r.a.status,
+    lost: r.lost,
+    since: r.a.since,
+    round: r.a.round,
+    bg: r.bg,
+    rawBg: r.a.bg,
+    bgN: r.a.bg_n,
+    bgSince: r.a.bg_since,
+    failed: r.a.failed,
+    interrupted: r.a.interrupted,
+    waitKind: r.a.wait_kind,
+    paneTitle: paneTitle(r.a.title),
+    label: r.a.label,
+    threadTitle: r.a.thread_title,
+    bgCmds: r.a.bg_cmds,
+    bgCmdTasks: r.a.bg_cmd_tasks,
+    bgCmdIds: r.a.bg_cmd_list?.map((c) => c.task || c.title || ''),
+    bgAgentIds: r.a.bg_agent_list?.map((x) => x.id),
+  })
+}
+
+// Snapshot of the current herdr summary fingerprint & normalized pane title for
+// a (sessionId, pane) pair from the latest received session list.
+export function currentHerdrSnapshot(sessionId: string, pane: string | undefined): { fingerprint: string; paneTitle: string } | undefined {
+  if (!pane || !lastList) return undefined
+  const s = lastList.find((x) => x.id === sessionId)
+  if (!s || s.persistence !== 'herdr') return undefined
+  const key = agentKey(s, pane)
+  const { rows } = listAgents(lastList)
+  const hit = rows.find((r) => r.key === key)
+  if (!hit) return undefined
+  return { fingerprint: herdrRowFingerprint(hit), paneTitle: paneTitle(hit.a.title) }
+}
 
 export function useRunningSessions(on: boolean, every = 3000): { sessions: SessionInfo[] | null; failed: boolean } {
   const [sessions, setSessions] = useState<SessionInfo[] | null>(() => lastList)

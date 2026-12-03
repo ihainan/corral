@@ -2650,10 +2650,6 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 		s.looks.note(sess.ID, pane, look)
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	// Gateway clock at read start (microseconds, same clock as herdr's `since`),
-	// so the browser can compare cached conversation freshness against herdr
-	// summaries without browser-vs-gateway clock skew.
-	w.Header().Set("X-Corral-Now", strconv.FormatInt(perfStart.UnixMicro(), 10))
 	if sess.CurrentPersistence() != "herdr" && sess.CurrentPersistence() != "tmux" {
 		perfOutcome = convoUnsupported
 		writeJSON(w, http.StatusOK, convoAnswer{Reason: convoUnsupported, Entries: []convo.Entry{}})
