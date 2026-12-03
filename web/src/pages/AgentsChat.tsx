@@ -5790,7 +5790,12 @@ function PhoneList({ entries, all, titles, query, onQuery, onPick }: { entries: 
     })
   }, [entries, titles, all, pins, onPick])
   const liveKeys = useMemo(() => new Set(rows.map((r) => r.key)), [rows])
-  const shown = mine ? rows.filter((r) => r.status === 'blocked' || (r.status === 'done' && !(r.parentKey && liveKeys.has(r.parentKey)))) : rows
+  const mineRows = useMemo(
+    () => rows.filter((r) => r.status === 'blocked' || (r.status === 'done' && !(r.parentKey && liveKeys.has(r.parentKey)))),
+    [rows, liveKeys],
+  )
+  const shown = mine ? mineRows : rows
+  const mineCount = mineRows.length
   // (Back from a conversation: where it was scrolled to.)
   const box = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
@@ -5802,7 +5807,7 @@ function PhoneList({ entries, all, titles, query, onQuery, onPick }: { entries: 
   }, [])
   return (
     <div className="agents-list agents-phone" ref={box}>
-      {/* (Its toolbar as the side list's: search, "waiting on me", the order, new — one row of small buttons. 11-24) */}
+      {/* (Its toolbar as the side list's: search, "waiting on me", the order, new — one row of aligned controls.) */}
       <AgentList
         rows={shown}
         query={query}
@@ -5810,8 +5815,14 @@ function PhoneList({ entries, all, titles, query, onQuery, onPick }: { entries: 
         compact
         showNew
         tools={
-          <button type="button" className={'agents-phone-mine' + (mine ? ' is-on' : '')} aria-pressed={mine} onClick={() => setMine(!mine)}>
-            {t('agents.onlyMine')}
+          <button
+            type="button"
+            className={'agents-phone-mine' + (mine ? ' is-on' : '')}
+            aria-pressed={mine}
+            aria-label={t('agents.onlyMineAria', { n: mineCount })}
+            onClick={() => setMine(!mine)}
+          >
+            {mineCount > 0 ? t('agents.onlyMineCount', { n: mineCount }) : t('agents.onlyMine')}
           </button>
         }
         empty={<p className="agents-list-none">{t('agents.noneMine')}</p>}

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
-import { Bot, ChevronDown, Download, Folder, GitFork, History, Search, X } from 'lucide-react'
+import { Bot, Check, ChevronDown, Download, Folder, GitFork, History, Search, X } from 'lucide-react'
 import { api, ApiError, errorText, type Host, type SessionInfo } from '../api'
 import { t } from '../i18n'
 import { Dialog } from '../components/ui'
@@ -582,7 +582,25 @@ export function NewAgentDialog({
       </datalist>
     </label>
   )
-  const kindField = (compact: boolean) => (
+  const kindRefs = useRef<(HTMLButtonElement | null)[]>([])
+  const selectKind = (k: Kind) => {
+    manualKindHost.current = sess?.host_id ?? null
+    setKind(k)
+  }
+  const onKindKey = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    if (!visibleKinds.length) return
+    let next = -1
+    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') next = (idx + 1) % visibleKinds.length
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') next = (idx - 1 + visibleKinds.length) % visibleKinds.length
+    else if (e.key === 'Home') next = 0
+    else if (e.key === 'End') next = visibleKinds.length - 1
+    if (next < 0) return
+    e.preventDefault()
+    selectKind(visibleKinds[next])
+    kindRefs.current[next]?.focus()
+  }
+  const activeKindIdx = visibleKinds.indexOf(kind)
+  const kindField = (
     <div className="field">
       <span>{t('newAgent.kind')}</span>
       {noneInstalled ? (
@@ -591,28 +609,38 @@ export function NewAgentDialog({
         </p>
       ) : (
         <div
-          className={compact ? 'seg new-agent-kinds' : 'seg seg-marks'}
+          className="new-agent-kinds"
           data-count={visibleKinds.length}
           role="radiogroup"
           aria-label={t('newAgent.kind')}
         >
-          {visibleKinds.map((k) => (
-            <button
-              key={k}
-              type="button"
-              role="radio"
-              aria-checked={kind === k}
-              aria-pressed={kind === k}
-              title={t(`newAgent.kind.${k}`)}
-              onClick={() => {
-                manualKindHost.current = sess?.host_id ?? null
-                setKind(k)
-              }}
-            >
-              <AgentGlyph program={k} size={compact ? 14 : 16} />
-              {compact ? <span>{t(`newAgent.kind.${k}`)}</span> : t(`newAgent.kind.${k}`)}
-            </button>
-          ))}
+          {visibleKinds.map((k, idx) => {
+            const checked = kind === k
+            const tabbable = checked || (activeKindIdx < 0 && idx === 0)
+            return (
+              <button
+                key={k}
+                ref={(el) => {
+                  kindRefs.current[idx] = el
+                }}
+                type="button"
+                role="radio"
+                aria-checked={checked}
+                tabIndex={tabbable ? 0 : -1}
+                title={t(`newAgent.kind.${k}`)}
+                onClick={() => selectKind(k)}
+                onKeyDown={(e) => onKindKey(e, idx)}
+              >
+                <AgentGlyph program={k} size={20} />
+                <span className="new-agent-kind-name">{t(`newAgent.kind.${k}`)}</span>
+                {checked && (
+                  <span className="new-agent-kind-check" aria-hidden="true">
+                    <Check size={12} strokeWidth={2.5} />
+                  </span>
+                )}
+              </button>
+            )
+          })}
         </div>
       )}
     </div>
@@ -758,7 +786,7 @@ export function NewAgentDialog({
           parent ? (
             <>
               {dirField}
-              {kindField(false)}
+              {kindField}
               {modelField}
               {worktreeField(false)}
               {labelField}
@@ -766,7 +794,7 @@ export function NewAgentDialog({
             </>
           ) : (
             <>
-              {kindField(true)}
+              {kindField}
               {dirField}
               {modelField}
               <div className="new-agent-more">
