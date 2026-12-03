@@ -203,7 +203,7 @@ code, .mono { font-family: var(--font-mono); font-size: var(--fs-sub); }
 /* (Which page: the accent's tint, its mark in the accent — more than the hover's shade, and no bar: doc UI item 29, 11-26.) */
 .wb-rail-item[aria-current='page'] { background: var(--wb-accent-soft, var(--accent-soft)); color: var(--wb-accent, var(--accent-text, var(--accent))); }
 .wb-rail-item:focus-visible { outline: none; box-shadow: var(--wb-focus, var(--focus)); }
-@media (pointer: coarse) { .wb-rail-item { width: 44px; height: 44px; } }
+@media (any-pointer: coarse) { .wb-rail-item { width: 44px; height: 44px; } }
 .wb-rail-gap { flex: 1; }
 .wb-rail.is-keys { z-index: 45; }
 /* Alt held (doc UI 28): beside each icon its number and the page's name, over what is right of the rail. */
@@ -302,18 +302,24 @@ code, .mono { font-family: var(--font-mono); font-size: var(--fs-sub); }
 .palette-foot { flex: none; display: flex; gap: 16px; padding: 8px 16px; border-top: 1px solid var(--line); background: var(--bg-subtle); font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3); }
 @media (pointer: coarse) {
   .palette-search input { font-size: var(--fs-input-touch); line-height: var(--lh-body-touch); }
+  .palette-clear { width: 36px; height: 36px; }
+  .palette-close-btn { min-width: 44px; min-height: 44px; }
   .palette-mode { height: 32px; padding: 0 10px; }
   .palette-row { min-height: 48px; padding: 8px 10px; }
   .palette-more { min-height: 40px; padding: 8px 10px; }
 }
 @media (max-width: 599.98px) {
-  .overlay:has(> .dialog.palette) { top: var(--vv-top, 0px); height: var(--vv-h, 100dvh); place-items: start stretch; padding: 0; }
-  .dialog.palette {
-    margin-top: 0; width: 100%; max-width: none; border-radius: 0 0 var(--r-lg) var(--r-lg);
-    border-top: 0; border-left: 0; border-right: 0;
-    padding-top: env(safe-area-inset-top, 0px);
-    max-height: var(--vv-h, 100dvh);
+  .overlay:has(> .dialog.palette) { top: var(--vv-top, 0px); height: var(--vv-h, 100dvh); place-items: end stretch; padding: 0; }
+  .overlay > .dialog.palette,
+  .overlay.sheet-mode > .dialog.palette {
+    align-self: end; margin-top: 0; width: 100%; max-width: none;
+    border-radius: var(--r-xl) var(--r-xl) 0 0;
+    border-bottom: 0; border-left: 0; border-right: 0;
+    padding: 0 0 env(safe-area-inset-bottom, 0px);
+    max-height: min(82dvh, calc(var(--vv-h, 100dvh) - env(safe-area-inset-top, 0px) - 24px));
+    animation: rise 0.2s var(--ease);
   }
+  :where(html.kb-open) .overlay.sheet-mode > .dialog.palette { padding-bottom: 0; }
   .palette-search { padding: 0 12px; }
   .palette-modes { padding: 6px 12px; }
   .palette-list { padding: 6px; }

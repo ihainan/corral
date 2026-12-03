@@ -169,6 +169,7 @@ export function AgentTabBar(p: {
   groupCount?: number
   isFocused?: boolean
   canSplit?: boolean
+  canSplitCol?: boolean
   splitDirection?: SplitDirection
   views: TabView[]
   front: string | null
@@ -192,6 +193,7 @@ export function AgentTabBar(p: {
   const ids = p.views.map((v) => v.tab.id)
   const groupCount = p.groupCount ?? 1
   const canSplit = !!p.canSplit
+  const canSplitCol = p.canSplitCol !== false
   const { drag, onPointerDown, offset, dragged, moved, dropped } = useTabDrag(
     ref,
     ids,
@@ -207,6 +209,10 @@ export function AgentTabBar(p: {
   )
   const order = ids.join()
   useTabSlide(ref, order, dropped, !!drag)
+  // Tabs beyond either end: that end fades, and the list of them all is at hand (as Firefox's, JetBrains').
+  const [fade, setFade] = useState('')
+  const draggingRef = useRef(false)
+  draggingRef.current = !!drag
   useEffect(() => {
     if (moved.current) {
       moved.current = false
@@ -214,23 +220,37 @@ export function AgentTabBar(p: {
     }
     showFront(ref.current)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [p.front, order])
-  // Tabs beyond either end: that end fades, and the list of them all is at hand (as Firefox's, JetBrains').
-  const [fade, setFade] = useState('')
+  }, [p.front, order, groupCount, fade])
   useEffect(() => {
     const el = ref.current
     if (!el) return
+    let lastW = el.clientWidth
+    let raf = 0
     const look = () => {
       const l = el.scrollLeft > 1
       const r = el.scrollLeft + el.clientWidth < el.scrollWidth - 1
       setFade((l ? ' fade-l' : '') + (r ? ' fade-r' : ''))
     }
+    const onResize = () => {
+      look()
+      if (el.clientWidth !== lastW) {
+        lastW = el.clientWidth
+        if (!draggingRef.current) {
+          cancelAnimationFrame(raf)
+          raf = requestAnimationFrame(() => {
+            showFront(el)
+            look()
+          })
+        }
+      }
+    }
     look()
     el.addEventListener('scroll', look, { passive: true })
-    const ro = new ResizeObserver(look)
+    const ro = new ResizeObserver(onResize)
     ro.observe(el)
     for (const c of el.children) ro.observe(c)
     return () => {
+      cancelAnimationFrame(raf)
       el.removeEventListener('scroll', look)
       ro.disconnect()
     }
@@ -256,13 +276,17 @@ export function AgentTabBar(p: {
               separator: !!v.tab.preview,
               onSelect: () => p.onSplitRight?.(v.tab),
             },
-            {
-              label: t('agentTabs.splitDown'),
-              icon: <Rows2 size={16} />,
-              disabled: !canSplitTab,
-              title: canSplitTab ? undefined : t('agentTabs.splitNeedTwo'),
-              onSelect: () => p.onSplitDown?.(v.tab),
-            },
+            ...(canSplitCol
+              ? [
+                  {
+                    label: t('agentTabs.splitDown'),
+                    icon: <Rows2 size={16} />,
+                    disabled: !canSplitTab,
+                    title: canSplitTab ? undefined : t('agentTabs.splitNeedTwo'),
+                    onSelect: () => p.onSplitDown?.(v.tab),
+                  },
+                ]
+              : []),
           ]
         : [
             {

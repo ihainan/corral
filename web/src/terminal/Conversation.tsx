@@ -2,12 +2,13 @@ import { askTask, taskTaken, TASK_ASK_FOR, type TaskAsked } from './bgTaskOpen'
 import { DRAFTS_EVENT, hasAgentDraft } from './drafts'
 import { createContext, Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Activity, ArrowDown, History, ArrowDownAZ, ArrowUp, ArrowUpDown, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, PencilLine, GitBranch, GitFork, Hand, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageCircleQuestion, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareTerminal, Target, TextCursorInput, TriangleAlert, WifiOff, X } from 'lucide-react'
+import { Activity, ArrowDown, History, ArrowDownAZ, ArrowUp, ArrowUpDown, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Command, Copy, Cpu, Download, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, PencilLine, GitBranch, GitFork, Hand, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageCircleQuestion, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareTerminal, Target, TextCursorInput, TriangleAlert, WifiOff, X } from 'lucide-react'
 import { t, getLang, relTime, type I18nKey } from '../i18n'
 import { api } from '../api'
 import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/Settings'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
+import { openPalette } from '../palette'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { allChildrenByParent, asHeld, buildAgentGroups, childProgressOf, dayStart, FOLDED, foldAt, formatIdleFoldLabel, hasRunningBgWork, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, showMobileChildProgress, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
 import { resolvePaneHeader } from './agentTabPolicy'
@@ -2610,6 +2611,7 @@ export function ConversationView({
               items={() => [
                 // (In three groups, each headed: finding and reading here; the agent; the conversation itself.)
                 { label: t('convoSearch.item'), icon: <Search size={16} />, group: t('menu.group.find'), onSelect: () => setSearching(true) },
+                ...(!inWb ? [{ label: t('palette.title'), icon: <Command size={16} />, onSelect: openPalette }] : []),
                 ...(convo.of && (convo.bind?.agent === 'claude' || convo.bind?.agent === 'codex' || convo.bind?.agent === 'agy') ? [{ label: t('turns.item'), icon: <ListOrdered size={16} />, onSelect: () => (setSearching(false), setTurnsShown(true)) }] : []),
                 ...(sideBind ? [{ label: t('side.item'), icon: <MessageCircleQuestion size={16} />, onSelect: () => setBtwShown(sideIdent) }] : []),
                 ...(onHostHistory ? [{ label: t('hostHistory.open'), icon: <History size={16} />, onSelect: onHostHistory }] : []),
@@ -2905,72 +2907,84 @@ export function ConversationView({
           </button>
         )}
       </div>
-      {!termShown && (
+      {!termShown && (() => {
+        const showTasks = convo.status === 'ready' && !!convo.tasks
+        const showQueue = convo.status === 'ready' && agent?.status !== 'idle' && agent?.status !== 'done' && !!convo.queued
+        const showWaiting = !!(waits && !ask && convo.status === 'ready')
+        const showWaitingChildren = waitingChildren.length > 0
+        const showRunning = convo.status === 'ready' && runningItems.length > 0
+        const hasStrips = showTasks || showQueue || showWaiting || showWaitingChildren || showRunning || !!sendError || !!model?.switchError
+        return (
       <div className="convo-dock">
-        {convo.status === 'ready' && convo.tasks && <Tasks tasks={convo.tasks} fold={!!ask} />}
+        {hasStrips && (
+          <div className="convo-dock-strips">
+            {showTasks && convo.tasks && <Tasks tasks={convo.tasks} fold={!!ask} />}
+            {/* (Not of one at rest, which would have taken them in: not when its state is not known.) */}
+            {showQueue && convo.queued && (
+              <PeerCtx.Provider value={peerCtx}>
+                <Queue items={convo.queued} onSendNow={working ? onSendNow : undefined} said={sendNow} sendNowKey={sendNowKey} />
+              </PeerCtx.Provider>
+            )}
+            {showWaiting && (
+              // (Where it cannot be answered here: in its terminal.)
+              <div className="convo-waiting" role="status">
+                <span>{t('convo.waiting', { agent: agentName(convo.bind?.agent ?? agent?.program) })}</span>
+                <button type="button" className="btn btn-primary" onClick={onReply ?? onShowTerminal}>{t(onReply ? 'convo.answer' : 'convo.answerThere')}</button>
+              </div>
+            )}
+            {showWaitingChildren && (
+              <WaitingSubagentsBar items={waitingChildren} canSplit={canSplitNow} onSplit={lineageBar?.onSplitChild} />
+            )}
+            {/* (Last over the composer, which it sits on as one piece.) */}
+            {showRunning && (
+              <RunningWork
+                scanOf={active && (!convo.bind?.agent || convo.bind.agent === 'claude') ? convo.of : undefined}
+                items={runningItems}
+                waiting={waitingOn}
+                openCmd={openCmd}
+                openSub={openSub}
+                subsOk={subsOk}
+              />
+            )}
+            {sendError && (
+              <div className="convo-model-err-banner convo-send-err-banner" role="alert">
+                <span>
+                  <TriangleAlert size={14} aria-hidden="true" />
+                  {sendError}
+                </span>
+                {onClearSendError && (
+                  <button type="button" className="link-btn" onClick={onClearSendError}>
+                    {t('common.close')}
+                  </button>
+                )}
+              </div>
+            )}
+            {model?.switchError && (
+              <div className="convo-model-err-banner" role="alert">
+                <span>
+                  <TriangleAlert size={14} aria-hidden="true" />
+                  {model.switchError}
+                </span>
+                {model.onClearSwitchError && (
+                  <button type="button" className="link-btn" onClick={model.onClearSwitchError}>
+                    {t('common.close')}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
         {/* (Asked from the screen: also where its log is not read.) */}
         {(convo.status === 'ready' || convo.status === 'none') && ask && (
           <ShowTerminal.Provider value={onShowTerminal}>
             <AskDock>{ask}</AskDock>
           </ShowTerminal.Provider>
         )}
-        {/* (Not of one at rest, which would have taken them in: not when its state is not known.) */}
-        {convo.status === 'ready' && agent?.status !== 'idle' && agent?.status !== 'done' && convo.queued && (
-          <PeerCtx.Provider value={peerCtx}>
-            <Queue items={convo.queued} onSendNow={working ? onSendNow : undefined} said={sendNow} sendNowKey={sendNowKey} />
-          </PeerCtx.Provider>
-        )}
-        {waits && !ask && convo.status === 'ready' && (
-          // (Where it cannot be answered here: in its terminal.)
-          <div className="convo-waiting" role="status">
-            <span>{t('convo.waiting', { agent: agentName(convo.bind?.agent ?? agent?.program) })}</span>
-            <button type="button" className="btn btn-primary" onClick={onReply ?? onShowTerminal}>{t(onReply ? 'convo.answer' : 'convo.answerThere')}</button>
-          </div>
-        )}
-        {waitingChildren.length > 0 && (
-          <WaitingSubagentsBar items={waitingChildren} canSplit={canSplitNow} onSplit={lineageBar?.onSplitChild} />
-        )}
-        {/* (Last over the composer, which it sits on as one piece.) */}
-        {convo.status === 'ready' && runningItems.length > 0 && (
-          <RunningWork
-            scanOf={active && (!convo.bind?.agent || convo.bind.agent === 'claude') ? convo.of : undefined}
-            items={runningItems}
-            waiting={waitingOn}
-            openCmd={openCmd}
-            openSub={openSub}
-            subsOk={subsOk}
-          />
-        )}
-        {sendError && (
-          <div className="convo-model-err-banner convo-send-err-banner" role="alert">
-            <span>
-              <TriangleAlert size={14} aria-hidden="true" />
-              {sendError}
-            </span>
-            {onClearSendError && (
-              <button type="button" className="link-btn" onClick={onClearSendError}>
-                {t('common.close')}
-              </button>
-            )}
-          </div>
-        )}
-        {model?.switchError && (
-          <div className="convo-model-err-banner" role="alert">
-            <span>
-              <TriangleAlert size={14} aria-hidden="true" />
-              {model.switchError}
-            </span>
-            {model.onClearSwitchError && (
-              <button type="button" className="link-btn" onClick={model.onClearSwitchError}>
-                {t('common.close')}
-              </button>
-            )}
-          </div>
-        )}
         <ComposerSlotOf.Provider value={inWb ? setModelSlot : null}>{composer}</ComposerSlotOf.Provider>
         {!inWb && runsAt(false)}
       </div>
-      )}
+        )
+      })()}
       {termKeep.mounted && dockTerminal && convo.of && (
         <div
           className={'convo-termview' + (termKeep.visible ? '' : ' is-hidden')}

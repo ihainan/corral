@@ -1,6 +1,6 @@
 import { useTaskAsked } from '../terminal/bgTaskOpen'
 import { useCallback, Activity, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react'
-import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, ChevronLeft, CircleStop, Code2, Columns2, Copy, CornerRightUp, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Unlink } from 'lucide-react'
+import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, ChevronLeft, CircleStop, Code2, Columns2, Command, Copy, CornerRightUp, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Unlink } from 'lucide-react'
 import { isBusyErrorCode, NOTHING_PRESSED } from '../terminal/busyCode'
 import { showClaudeBangHint } from '../terminal/bangHint'
 import { composerEnterAction, sendNowShortcutLabel } from '../terminal/sendNowKeys'
@@ -80,15 +80,16 @@ import { AgentTabBar, askPickInTab, isTabsKey, newGroupId, newTabId, OPEN_PICKER
 import {
   AGENT_CLOSED_EVENT,
   activateTabInWorkspace,
+  canSplitColViewport,
   canSplitViewport,
-  clampSplitRatio,
+  clampSplitRatioForSpan,
   closeAgentInWorkspace,
   closeTabsInWorkspace,
   createEmptyWorkspace,
+  effectiveSplitDirection,
   findTabInWorkspace,
   flattenWorkspaceTabs,
   focusGroupInWorkspace,
-  getActiveSplitRatio,
   getFocusedGroup,
   getFocusedTab,
   getVisibleGroups,
@@ -96,6 +97,8 @@ import {
   mergeGroupsInWorkspace,
   mergeRemoteWorkspace,
   migrateWorkspaceKey,
+  MIN_SPLIT_COL_PANE_HEIGHT,
+  MIN_SPLIT_ROW_PANE_WIDTH,
   moveTabInWorkspace,
   moveTabToOtherGroup,
   openAgentInSplit,
@@ -110,6 +113,7 @@ import {
   sharedWorkspaceSignature,
   shouldFocusGroupOnEvent,
   shouldPersistWorkspace,
+  SPLIT_AUTO_FOLD_SIDE_WIDTH,
   splitAgentTab,
   swapGroupsInWorkspace,
   unpinTabInWorkspace,
@@ -119,6 +123,7 @@ import {
   type TabDropTarget,
 } from '../terminal/agentTabPolicy'
 import { resolveProvisionalEntry, type ArrivingAgentState, type NewAgentStartMeta } from '../terminal/newAgentPolicy'
+import { openPalette } from '../palette'
 import { noteRecentAgent, PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { SESSION_RENAMED_EVENT, tmuxEntryKey, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
 import { AgentIcon, agentMark } from '../terminal/agentIcons'
@@ -536,12 +541,14 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       mq.removeEventListener('change', syncVp)
     }
   }, [])
-  const canSplit = !stack && canSplitViewport({ width: vp.width, height: vp.height, isPhone: stack, isCoarse: vp.isCoarse })
+  const vpInfo = { width: vp.width, height: vp.height, isPhone: stack, isCoarse: vp.isCoarse }
+  const canSplit = !stack && canSplitViewport(vpInfo)
+  const canSplitCol = !stack && canSplitColViewport(vpInfo)
   const visibleGroups = useMemo(() => getVisibleGroups(workspace, canSplit), [workspace, canSplit])
   const isSplitVisible = visibleGroups.length === 2
   const wasSplitVisible = useRef(isSplitVisible)
   useEffect(() => {
-    if (isSplitVisible && !wasSplitVisible.current && vp.width < 1160) {
+    if (isSplitVisible && !wasSplitVisible.current && vp.width < SPLIT_AUTO_FOLD_SIDE_WIDTH) {
       if (local.get('corral.convoSide') !== '0') {
         local.set('corral.convoSide', '0')
         window.dispatchEvent(new Event('corral:convo-side'))
@@ -970,7 +977,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }
   const splitTab = (tab: AgentTab, direction: SplitDirection) => {
     if (!canSplit) return
-    const res = splitAgentTab(workspaceRef.current, tab.id, direction, newGroupId)
+    const dir: SplitDirection = direction === 'col' && !canSplitCol ? 'row' : direction
+    const res = splitAgentTab(workspaceRef.current, tab.id, dir, newGroupId)
     if (!res.changed) return
     putWorkspace(res.state)
     syncPickToTab(getFocusedTab(res.state))
@@ -983,12 +991,18 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     syncPickToTab(getFocusedTab(res.state))
   }
   const toggleSplitDir = () => {
-    const next: SplitDirection = workspaceRef.current.direction === 'col' ? 'row' : 'col'
+    const curDir = effectiveSplitDirection(workspaceRef.current.direction, vpInfo)
+    const next: SplitDirection = curDir === 'col' ? 'row' : 'col'
+    if (next === 'col' && !canSplitCol) return
     const res = setSplitDirectionInWorkspace(workspaceRef.current, next)
     if (res.changed) putWorkspace(res.state)
   }
-  const setSplitRatio = (ratio: number, dir?: SplitDirection) => {
-    const res = setSplitRatioInWorkspace(workspaceRef.current, ratio, dir)
+  const setSplitRatio = (ratio: number, dir?: SplitDirection, spanPx?: number) => {
+    const targetDir = dir ?? effectiveSplitDirection(workspaceRef.current.direction, vpInfo)
+    const span = spanPx ?? (targetDir === 'col' ? (groupsEl.current?.clientHeight ?? 0) : (groupsEl.current?.clientWidth ?? 0))
+    const minPx = targetDir === 'col' ? MIN_SPLIT_COL_PANE_HEIGHT : MIN_SPLIT_ROW_PANE_WIDTH
+    const clamped = clampSplitRatioForSpan(ratio, span, minPx)
+    const res = setSplitRatioInWorkspace(workspaceRef.current, clamped, targetDir)
     if (res.changed) putWorkspace(res.state)
   }
   // An address naming an agent not there (an alert of one gone): said so, and the tab in front shown again.
@@ -1492,16 +1506,21 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
 
   // Resizable splitter drag state for 2-group split layout (CSS Grid --split-pct).
   const groupsEl = useRef<HTMLDivElement>(null)
-  const activeSplitPct = getActiveSplitRatio(workspace)
-  const splitIsCol = workspace.direction === 'col'
+  const effectiveDir = effectiveSplitDirection(workspace.direction, vpInfo)
+  const splitIsCol = effectiveDir === 'col'
+  const minSplitPanePx = splitIsCol ? MIN_SPLIT_COL_PANE_HEIGHT : MIN_SPLIT_ROW_PANE_WIDTH
+  const fallbackSplitSpan = splitIsCol ? Math.max(0, vp.height - (vp.isCoarse ? 44 : 26)) : Math.max(0, vp.width - (wb && bar && !stack ? 52 : 0))
+  const measuredSplitSpan = (splitIsCol ? groupsEl.current?.clientHeight : groupsEl.current?.clientWidth) || fallbackSplitSpan
+  const activeSplitPct = clampSplitRatioForSpan(splitIsCol ? workspace.ratioCol : workspace.ratioRow, measuredSplitSpan, minSplitPanePx)
   const splitDrag = useRef<{ id: number; pos: number; pct: number; span: number; to: number; col: boolean; frame: number } | null>(null)
   const endSplitDrag = (keep: boolean) => {
     const d = splitDrag.current
     if (!d) return
     splitDrag.current = null
     cancelAnimationFrame(d.frame)
-    const finalPct = clampSplitRatio(keep ? d.to : d.pct)
-    setSplitRatio(finalPct, d.col ? 'col' : 'row')
+    const minPx = d.col ? MIN_SPLIT_COL_PANE_HEIGHT : MIN_SPLIT_ROW_PANE_WIDTH
+    const finalPct = clampSplitRatioForSpan(keep ? d.to : d.pct, d.span, minPx)
+    setSplitRatio(finalPct, d.col ? 'col' : 'row', d.span)
     groupsEl.current?.style.setProperty('--split-pct', `${finalPct}%`)
   }
   useEffect(() => {
@@ -1569,7 +1588,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       const bodyEl = root.querySelector<HTMLElement>(`[data-agent-group-body="${sourceGroupId}"]`)
       if (bodyEl) {
         const r = bodyEl.getBoundingClientRect()
-        const edge = resolveSplitEdgeZone({ x: info.clientX, y: info.clientY }, r)
+        const edge = resolveSplitEdgeZone({ x: info.clientX, y: info.clientY }, r, canSplitCol)
         if (edge) target = { kind: 'split', direction: edge }
       }
     }
@@ -1812,7 +1831,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         tabProgram={gFrontTab?.program}
         splitKey={siblingEntry?.key ?? null}
         splitDir={workspace.direction}
-        onSplitDirToggle={isSplitVisible ? toggleSplitDir : undefined}
+        onSplitDirToggle={isSplitVisible && canSplitCol ? toggleSplitDir : undefined}
         onSplitOpen={canSplit ? openSplit : undefined}
         onSplitParentChild={canSplit ? openParentChildSplit : undefined}
         onSplitClose={isSplitVisible && siblingFrontTab ? () => closeTabs(new Set([siblingFrontTab.id])) : undefined}
@@ -1957,7 +1976,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       crossDrag.target.targetGroupId === g.id &&
       crossDrag.target.insertIndex !== undefined
     const dropInsertIndex = isTabBarDropTarget && crossDrag.target?.kind === 'move' ? crossDrag.target.insertIndex : null
-    const showDirToggle = isSplitVisible && idx === 1
+    const showDirToggle = isSplitVisible && idx === 1 && canSplitCol
     return (
       <header
         key={'bar-' + g.id}
@@ -1983,7 +2002,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           groupCount={visibleGroups.length}
           isFocused={isFocused}
           canSplit={canSplit}
-          splitDirection={workspace.direction}
+          canSplitCol={canSplitCol}
+          splitDirection={effectiveDir}
           views={groupTabViews}
           front={g.front}
           onGo={(tab) => goTab(tab, g.id)}
@@ -2090,7 +2110,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         if (!d || e.pointerId !== d.id) return
         if (e.pointerType === 'mouse' && e.buttons === 0) return endSplitDrag(true)
         const curPos = d.col ? e.clientY : e.clientX
-        d.to = clampSplitRatio(d.pct + ((curPos - d.pos) / d.span) * 100)
+        const minPx = d.col ? MIN_SPLIT_COL_PANE_HEIGHT : MIN_SPLIT_ROW_PANE_WIDTH
+        d.to = clampSplitRatioForSpan(d.pct + ((curPos - d.pos) / d.span) * 100, d.span, minPx)
         cancelAnimationFrame(d.frame)
         d.frame = requestAnimationFrame(() => {
           groupsEl.current?.style.setProperty('--split-pct', `${d.to}%`)
@@ -2153,6 +2174,17 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     </div>
   )
 
+  const phonePaletteBtn = (
+    <button
+      type="button"
+      className="icon-btn agents-phone-palette-btn"
+      onClick={openPalette}
+      aria-label={t('palette.title')}
+      title={t('palette.title')}
+    >
+      <Command size={19} strokeWidth={1.75} aria-hidden="true" />
+    </button>
+  )
   const phoneHeaderBar =
     stack && screen === 'chat' && cur ? null : stack && screen === 'chat' ? (
       <header className="term-bar">
@@ -2160,6 +2192,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           <ChevronLeft size={20} />
         </button>
         <span className="agents-chat-title">{t('nav.agents')}</span>
+        {phonePaletteBtn}
       </header>
     ) : (
       <header className="term-bar">
@@ -2167,6 +2200,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           <ChevronLeft size={20} />
         </button>
         <span className="agents-chat-title">{t('nav.agents')}</span>
+        {phonePaletteBtn}
       </header>
     )
   const phoneBody = activeBodyByGroup.get(focusedGroup.id)?.node

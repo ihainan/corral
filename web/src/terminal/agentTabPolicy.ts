@@ -342,6 +342,14 @@ export type LegacyWorkspaceHints = {
 
 export const DEFAULT_GROUP_ID = 'g1'
 export const MIN_SPLIT_WIDTH = 900
+// Minimum height per top/bottom pane: tab bar (~44) + header (~48) + >=120px thread + full composer (~108) + headroom.
+export const MIN_SPLIT_COL_PANE_HEIGHT = 340
+// Minimum viewport height to allow top/bottom split (2 panes + workbench status bar).
+export const MIN_SPLIT_COL_HEIGHT = 720
+// Minimum width per left/right pane when resizing the splitter.
+export const MIN_SPLIT_ROW_PANE_WIDTH = 340
+// Auto-fold the left agent sidebar on split below this width (covers 1180px landscape tablets).
+export const SPLIT_AUTO_FOLD_SIDE_WIDTH = 1280
 export const SPLIT_RATIO_MIN = 25
 export const SPLIT_RATIO_MAX = 75
 export const SPLIT_RATIO_DEFAULT = 50
@@ -353,6 +361,25 @@ export function clampSplitRatio(v: unknown, fallback = SPLIT_RATIO_DEFAULT): num
   return Math.round(clamped * 10) / 10
 }
 
+// Clamp split ratio so neither pane shrinks below minPanePx inside a container of spanPx.
+export function clampSplitRatioForSpan(
+  v: unknown,
+  spanPx: number,
+  minPanePx: number,
+  fallback = SPLIT_RATIO_DEFAULT,
+): number {
+  const base = clampSplitRatio(v, fallback)
+  if (!Number.isFinite(spanPx) || spanPx <= 0 || !Number.isFinite(minPanePx) || minPanePx <= 0) {
+    return base
+  }
+  if (spanPx <= minPanePx * 2) return SPLIT_RATIO_DEFAULT
+  const minPct = Math.max(SPLIT_RATIO_MIN, (minPanePx / spanPx) * 100)
+  const maxPct = Math.min(SPLIT_RATIO_MAX, 100 - minPct)
+  if (minPct >= maxPct) return SPLIT_RATIO_DEFAULT
+  const clamped = Math.min(maxPct, Math.max(minPct, base))
+  return Math.round(clamped * 10) / 10
+}
+
 // Split is available only on desktops and landscape tablets (wide, non-phone,
 // and not portrait touch tablets). Narrow/portrait screens degrade gracefully.
 export function canSplitViewport(vp: ViewportInfo): boolean {
@@ -360,6 +387,18 @@ export function canSplitViewport(vp: ViewportInfo): boolean {
   if (!Number.isFinite(vp.width) || vp.width < MIN_SPLIT_WIDTH) return false
   if (vp.isCoarse && Number.isFinite(vp.height) && vp.height > vp.width) return false
   return true
+}
+
+// Top/bottom split additionally requires enough vertical space for two panes
+// each fitting header + >=120px conversation body + full composer.
+export function canSplitColViewport(vp: ViewportInfo): boolean {
+  if (!canSplitViewport(vp)) return false
+  return Number.isFinite(vp.height) && vp.height >= MIN_SPLIT_COL_HEIGHT
+}
+
+export function effectiveSplitDirection(direction: SplitDirection, vp: ViewportInfo): SplitDirection {
+  if (direction === 'col' && !canSplitColViewport(vp)) return 'row'
+  return direction
 }
 
 function stripLegacySplit<T extends AgentTabLike>(tab: T): T {
@@ -1030,6 +1069,7 @@ export function mapWorkspaceTabs<T extends AgentTabLike>(
 export function resolveSplitEdgeZone(
   point: { x: number; y: number },
   rect: { left: number; top: number; width: number; height: number },
+  allowCol = true,
 ): SplitDirection | null {
   if (rect.width <= 0 || rect.height <= 0) return null
   const right = rect.left + rect.width
@@ -1042,7 +1082,7 @@ export function resolveSplitEdgeZone(
   const distRight = right - point.x
   const distBottom = bottom - point.y
   const inRight = distRight <= rightBand
-  const inBottom = distBottom <= bottomBand
+  const inBottom = allowCol && distBottom <= bottomBand
   if (!inRight && !inBottom) return null
   if (inRight && !inBottom) return 'row'
   if (!inRight && inBottom) return 'col'
