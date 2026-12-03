@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api, type HerdrAgent, type Host, type SessionInfo } from '../api'
+import { setWaitingPageTitle } from '../pageTitle'
 import { getPrefs, usePrefs } from '../prefs'
 import { isPushConnected, isPushHostCovered, onPushAgents, onPushStateChange, watchPushHosts } from './pushEvents'
 import { agentsNextPollDelay, allVisibleHostsCovered, createAgentsHintCoalescer } from './pushEventsLogic'
@@ -136,7 +137,7 @@ export const HIDDEN_EVERY = 30000
 // known here (the page left): the title plain, the icon as it was (alerts
 // keep it, see sw.js).
 export function waitingTitle(n: number | null, list?: SessionInfo[] | null) {
-  document.title = n ? `(${n}) Corral` : 'Corral'
+  setWaitingPageTitle(n)
   if (n !== null) appBadge(n, (list && listReadAt.get(list)) || 0)
 }
 

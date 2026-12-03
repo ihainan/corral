@@ -50,11 +50,11 @@ export function computeTopRightAnchor(rects: readonly AnchorRect[], viewportWidt
   }
 }
 
-// Vertical clearance band occupied by the capsule (10px top gap + 34px pill +
-// 8px buffer). Any header/toolbar starting inside [top, top + PILL_BAND_PX)
-// pushes `top` strictly below that header so the capsule never covers header
+// Vertical clearance band occupied by the alert card (10px top gap + ~64px card +
+// 10px buffer). Any header/toolbar starting inside [top, top + INPAGE_PILL_BAND_PX)
+// pushes `top` strictly below that header so the card never covers header
 // inputs or buttons.
-export const INPAGE_PILL_BAND_PX = 52
+export const INPAGE_PILL_BAND_PX = 84
 
 // computeContentPageAnchor resolves the top-right anchor for standard and
 // desktop-list pages (Hosts, Keys, Recordings, Users, Audit, Settings,
