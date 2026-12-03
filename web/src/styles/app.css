@@ -2278,12 +2278,17 @@ details.adv > .form { margin-top: 16px; }
   width: min(400px, calc(100vw - var(--inpage-right, 0px) - var(--inpage-left, 0px) - 24px));
   min-width: 0;
   max-width: 100%;
+  max-height: 100%;
+  min-height: 0;
   border: 1px solid var(--line-strong);
   border-radius: var(--r-lg);
   background: var(--surface);
   box-shadow: var(--shadow-pop);
   color: var(--fg);
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
   animation: inpage-enter 0.18s var(--ease);
 }
 .inpage-card.is-swiping {
@@ -2455,6 +2460,7 @@ details.adv > .form { margin-top: 16px; }
   border-top: 1px solid var(--line);
   display: flex;
   flex-direction: column;
+  flex: 0 1 auto;
   min-height: 0;
 }
 .inpage-more-toggle {
@@ -2462,6 +2468,7 @@ details.adv > .form { margin-top: 16px; }
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex: none;
   width: 100%;
   min-height: 32px;
   padding: 6px 14px;
@@ -2486,8 +2493,9 @@ details.adv > .form { margin-top: 16px; }
 }
 .inpage-more-list {
   border-top: 1px solid var(--line);
-  max-height: min(220px, calc(100vh - var(--inpage-top, 0px) - env(safe-area-inset-bottom, 0px) - 220px));
-  max-height: min(220px, calc(100dvh - var(--inpage-top, 0px) - env(safe-area-inset-bottom, 0px) - 220px));
+  flex: 0 1 auto;
+  min-height: 44px;
+  max-height: 220px;
   overflow-y: auto;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
@@ -2617,6 +2625,8 @@ details.adv > .form { margin-top: 16px; }
     left: auto;
     right: calc(var(--inpage-right, 0px) + env(safe-area-inset-right, 0px) + 12px);
     max-width: min(360px, calc(100vw - var(--inpage-right, 0px) - var(--inpage-left, 0px) - 24px));
+    max-height: calc(100vh - var(--inpage-top, 0px) - env(safe-area-inset-bottom, 0px) - 16px);
+    max-height: calc(100dvh - var(--inpage-top, 0px) - env(safe-area-inset-bottom, 0px) - 16px);
     align-items: flex-end;
   }
   .inpage-card {
@@ -2653,12 +2663,13 @@ details.adv > .form { margin-top: 16px; }
     display: inline;
   }
   .inpage-more-list {
-    max-height: min(120px, calc(100vh - var(--inpage-top, 0px) - env(safe-area-inset-bottom, 0px) - 200px));
-    max-height: min(120px, calc(100dvh - var(--inpage-top, 0px) - env(safe-area-inset-bottom, 0px) - 200px));
+    min-height: 44px;
+    max-height: 140px;
   }
 }
 @media (pointer: coarse) {
   .inpage-more-toggle { min-height: 44px; }
+  .inpage-more-list { min-height: 48px; }
   .inpage-more-close { width: 44px; height: 44px; margin-right: 0; }
 }
 @media (prefers-reduced-motion: reduce) {

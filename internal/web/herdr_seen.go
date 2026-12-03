@@ -71,6 +71,7 @@ type seenRounds struct {
 	// (another mark, the agent's state changed since: read again).
 	last    map[string]store.AgentSeen
 	left    map[string]int64
+	turnAt  map[string]int64 // pane → when its current working turn began (unix ms)
 	pending map[string]int64
 	quiet   map[string]seenCheck
 
@@ -154,6 +155,13 @@ func (r *seenRounds) next(pane, status, session, mark string) seenRound {
 	if had && was.status == herdr.StatusDone && status != herdr.StatusDone {
 		setMs(&r.left, pane, now)
 	}
+	if !had || was.session != session {
+		setMs(&r.turnAt, pane, now)
+	} else if status == herdr.StatusWorking && was.status != herdr.StatusWorking && was.status != herdr.StatusBlocked {
+		setMs(&r.turnAt, pane, now)
+	} else if status == herdr.StatusDone && r.turnAt[pane] == 0 {
+		setMs(&r.turnAt, pane, now)
+	}
 	r.n++
 	x := seenRound{status: status, session: session, n: r.n, mark: mark}
 	r.at[pane] = x
@@ -205,6 +213,7 @@ func (r *seenRounds) forget(pane string) {
 	delete(r.prior, pane)
 	delete(r.last, pane)
 	delete(r.left, pane)
+	delete(r.turnAt, pane)
 	delete(r.pending, pane)
 	delete(r.quiet, pane)
 	delete(r.suppressed, pane)
@@ -460,6 +469,7 @@ func (r *seenRounds) number(sum *herdrSummary, old bool) {
 			delete(r.at, p)
 			delete(r.seen, p)
 			delete(r.left, p)
+			delete(r.turnAt, p)
 			delete(r.pending, p)
 			delete(r.quiet, p)
 			delete(r.suppressed, p)
@@ -536,6 +546,14 @@ func (r *seenRounds) current(pane string) (seenRound, bool) {
 	defer r.mu.Unlock()
 	x, ok := r.at[pane]
 	return x, ok
+}
+
+// turnStart returns when pane's current working turn began (unix ms on the
+// gateway clock), or 0 when not recorded.
+func (r *seenRounds) turnStart(pane string) int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.turnAt[pane]
 }
 
 // newSeenRounds: prior, what was kept of what was looked at before this

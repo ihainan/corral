@@ -458,6 +458,21 @@ export function formatPillLabel(title: string, kind: InPageDisplayKind, lang: 'z
   return task ? `${prefix}: ${task}` : prefix
 }
 
+// formatCardAccessibleLabel builds the screen-reader accessible name for the
+// main alert card button so the alert status is always announced (including on
+// phone portrait where the visual meta line is hidden via display:none) without
+// relying on the native title attribute.
+export function formatCardAccessibleLabel(card: FormattedAlertCard): string {
+  return [card.status, card.task, card.detail, card.metaLine, card.time].filter(Boolean).join(' · ')
+}
+
+// formatOverflowAccessibleLabel builds the screen-reader accessible name for a
+// compact expanded overflow list item button, including the localized status so
+// alerts with the same task name remain distinguishable to screen readers.
+export function formatOverflowAccessibleLabel(card: FormattedAlertCard): string {
+  return [card.status, card.task, card.time].filter(Boolean).join(' · ')
+}
+
 // formatPillTooltip combines the full original title, detail, and body lines
 // (reason, host, agent) for the native title hover tooltip.
 export function formatPillTooltip(title: string, body?: string, detail?: string): string {

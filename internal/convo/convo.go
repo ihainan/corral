@@ -218,6 +218,59 @@ func EndedCmds(p Parser) []EndedCmd {
 	return nil
 }
 
+// AssistantReply holds the text and timestamp of the latest assistant reply
+// scanned from the tail of a parser without copying the full entry history.
+type AssistantReply struct {
+	Text string
+	Time string
+}
+
+// LastAssistantReply scans backwards from the newest entry in p up to the most
+// recent non-gone user entry and returns the latest non-empty assistant text
+// reply, cloning only that single reply's text and timestamp.
+func LastAssistantReply(p Parser) (AssistantReply, bool) {
+	if p == nil {
+		return AssistantReply{}, false
+	}
+	if lp, ok := p.(interface{ LastAssistantReply() (AssistantReply, bool) }); ok {
+		return lp.LastAssistantReply()
+	}
+	entries := p.Since(0)
+	ptrs := make([]*Entry, len(entries))
+	for i := range entries {
+		ptrs[i] = &entries[i]
+	}
+	return lastAssistantReply(ptrs)
+}
+
+func lastAssistantReply(entries []*Entry) (AssistantReply, bool) {
+	for i := len(entries) - 1; i >= 0; i-- {
+		e := entries[i]
+		if e == nil || e.Gone {
+			continue
+		}
+		if e.Role == RoleUser {
+			return AssistantReply{}, false
+		}
+		if e.Role != RoleAssistant {
+			continue
+		}
+		var parts []string
+		for _, part := range e.Parts {
+			if part.Kind == KindText && strings.TrimSpace(part.Text) != "" {
+				parts = append(parts, strings.Clone(part.Text))
+			}
+		}
+		if len(parts) > 0 {
+			return AssistantReply{
+				Text: strings.Join(parts, " "),
+				Time: strings.Clone(e.Time),
+			}, true
+		}
+	}
+	return AssistantReply{}, false
+}
+
 type Part struct {
 	Kind      string   `json:"kind"`
 	Text      string   `json:"text,omitempty"`

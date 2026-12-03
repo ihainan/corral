@@ -13,7 +13,9 @@ import {
   dismissAlertQueueItem,
   evaluateInPageAlert,
   evaluateSwipeDismiss,
+  formatCardAccessibleLabel,
   formatCardText,
+  formatOverflowAccessibleLabel,
   formatPillTooltip,
   INPAGE_AUTO_DISMISS_MS,
   isAlertCoveredByTargets,
@@ -552,6 +554,7 @@ export function InPageAlerts({ userId }: { userId?: number }) {
     now,
   })
   const headTip = formatPillTooltip(head.title, head.body, head.detail)
+  const headAriaLabel = formatCardAccessibleLabel(headCard)
   const anchorStyle = {
     '--inpage-top': `${anchor.top}px`,
     '--inpage-right': `${anchor.right}px`,
@@ -607,6 +610,7 @@ export function InPageAlerts({ userId }: { userId?: number }) {
           <button
             type="button"
             className="inpage-card-main"
+            aria-label={headAriaLabel}
             title={headTip}
             tabIndex={isLeaving ? -1 : undefined}
             onClick={() => {
@@ -684,11 +688,13 @@ export function InPageAlerts({ userId }: { userId?: number }) {
                     now,
                   })
                   const tip = formatPillTooltip(item.title, item.body, item.detail)
+                  const itemAriaLabel = formatOverflowAccessibleLabel(card)
                   return (
                     <div key={item.id} className="inpage-more-row" role="listitem">
                       <button
                         type="button"
                         className="inpage-more-item"
+                        aria-label={itemAriaLabel}
                         title={tip}
                         onClick={() => {
                           setMenuOpen(false)

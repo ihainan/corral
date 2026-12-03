@@ -572,6 +572,16 @@ func (t *lineageTracker) noteClock(off int64) {
 	}
 }
 
+// clockOffset returns the measured host-minus-gateway clock offset in ms.
+func (t *lineageTracker) clockOffset() (int64, bool) {
+	if t == nil {
+		return 0, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.clockOff, t.clockKnown
+}
+
 const (
 	windowSlackMs   = 3000  // (the host's clock measured: what the measure and a snapshot's lag may be out by)
 	windowUnknownMs = 30000 // (not measured yet)

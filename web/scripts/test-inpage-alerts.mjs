@@ -678,11 +678,71 @@ const appCssSource = readFileSync(
   assert.ok(
     css.includes('overflow-y: auto;') &&
       css.includes('100dvh') &&
-      css.includes('env(safe-area-inset-bottom, 0px)'),
-    'Expanded in-card list bounds height to remaining viewport with internal scroll',
+      css.includes('env(safe-area-inset-bottom, 0px)') &&
+      css.includes('min-height: 44px;') &&
+      !css.includes('- 200px)'),
+    'Expanded in-card list bounds height to remaining viewport with a >=1-row floor and scrollable card fallback',
   )
   assert.ok(css.includes('width: 44px;') && css.includes('height: 44px;') && css.includes('@media (pointer: coarse)'), 'Close button and coarse touch targets enforce >= 44px hit areas')
   assert.ok(css.includes('@media (prefers-reduced-motion: reduce)'), 'Reduced motion disables enter/leave animation')
+}
+
+// 10. Accessible names include alert status for both main card (incl. phone
+//     portrait where visual meta is hidden) and expanded overflow list items.
+{
+  const {
+    formatCardText,
+    formatCardAccessibleLabel,
+    formatOverflowAccessibleLabel,
+  } = logicMod
+
+  const tNow = 1_733_110_120_000
+  for (const [kind, zhStatus, enStatus] of [
+    ['needs', '需要你', 'Needs you'],
+    ['failed', '出错停止', 'Stopped with an error'],
+    ['done', '已完成', 'Done'],
+  ]) {
+    const zhCard = formatCardText('同名任务', '详细信息\nClaude Code · prod-1', kind, 'zh-CN', 'prod-1', {
+      task: '同名任务',
+      agent: 'Claude Code',
+      detail: '详细信息',
+      at: tNow - 5_000,
+      now: tNow,
+    })
+    const zhMain = formatCardAccessibleLabel(zhCard)
+    const zhRow = formatOverflowAccessibleLabel(zhCard)
+    assert.ok(zhMain.includes(zhStatus) && zhMain.includes('同名任务') && zhMain.includes('详细信息'), `zh main aria-label includes status for ${kind}: ${zhMain}`)
+    assert.ok(zhRow.includes(zhStatus) && zhRow.includes('同名任务') && zhRow.includes('刚刚'), `zh overflow aria-label includes status for ${kind}: ${zhRow}`)
+
+    const enCard = formatCardText('Same Task', 'Detail line\nCodex · prod-1', kind, 'en', 'prod-1', {
+      task: 'Same Task',
+      agent: 'Codex',
+      detail: 'Detail line',
+      at: tNow - 5_000,
+      now: tNow,
+    })
+    const enMain = formatCardAccessibleLabel(enCard)
+    const enRow = formatOverflowAccessibleLabel(enCard)
+    assert.ok(enMain.includes(enStatus) && enMain.includes('Same Task') && enMain.includes('Detail line'), `en main aria-label includes status for ${kind}: ${enMain}`)
+    assert.ok(enRow.includes(enStatus) && enRow.includes('Same Task') && enRow.includes('just now'), `en overflow aria-label includes status for ${kind}: ${enRow}`)
+  }
+
+  // Same task name across different statuses must produce distinct accessible names.
+  const rowNames = ['needs', 'failed', 'done'].map((kind) =>
+    formatOverflowAccessibleLabel(
+      formatCardText('同名任务', '', kind, 'zh-CN', '', { task: '同名任务', at: tNow, now: tNow }),
+    ),
+  )
+  assert.equal(new Set(rowNames).size, 3, 'overflow accessible names distinguish needs/failed/done')
+
+  // InPageAlerts wires aria-label on both main card button and overflow row buttons.
+  assert.ok(
+    inPageSource.includes('aria-label={headAriaLabel}') &&
+      inPageSource.includes('aria-label={itemAriaLabel}') &&
+      inPageSource.includes('formatCardAccessibleLabel(') &&
+      inPageSource.includes('formatOverflowAccessibleLabel('),
+    'InPageAlerts sets explicit aria-label with status on both main card and overflow rows',
+  )
 }
 
 // 8. Summary alert suppression against parent WaitingSubagentsBar targets:

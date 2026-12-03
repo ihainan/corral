@@ -1092,9 +1092,13 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 	// The round this change began (see seenRounds): a "finished" that waits
 	// to know what was left running goes only if it is the round still.
 	var round int64
+	var roundStart time.Time
 	if rs := s.herdrSocks.roundsOf(sess.ID); rs != nil {
 		if x, ok := rs.current(tr.Pane.ID); ok {
 			round = x.n
+		}
+		if ts := rs.turnStart(tr.Pane.ID); ts > 0 {
+			roundStart = time.UnixMilli(ts)
 		}
 	}
 	still := func() bool {
@@ -1216,7 +1220,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 						reasonEn, reasonZh = reason, reason
 						rawSaid := outcome.said
 						if strings.TrimSpace(rawSaid) == "" {
-							rawSaid = s.lastConvoAssistantReply(sess.ID, tr.Pane)
+							rawSaid = s.lastConvoAssistantReply(sess.ID, tr.Pane, roundStart)
 						}
 						detail := doneDetailFromSaid(rawSaid, tr.Pane.Title, tr.Pane.Agent)
 						detailEn, detailZh = detail, detail
@@ -1368,7 +1372,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				reason := doneReasonFromSaid(outcome.said, tr.Pane.Title, tr.Pane.Agent)
 				rawSaid := outcome.said
 				if strings.TrimSpace(rawSaid) == "" {
-					rawSaid = s.lastConvoAssistantReply(sess.ID, tr.Pane)
+					rawSaid = s.lastConvoAssistantReply(sess.ID, tr.Pane, roundStart)
 				}
 				detail := doneDetailFromSaid(rawSaid, tr.Pane.Title, tr.Pane.Agent)
 				tEn, tZh, bEn, bZh := alertText(alertDone, isSub, who.taskEn, who.taskZh, reason, reason, who.ctxEn, who.ctxZh)
@@ -1398,10 +1402,12 @@ func doneReasonFromSaid(rawSaid, title, agent string) string {
 }
 
 // doneDetailFromSaid produces the ~160-rune plain-text summary of an agent's
-// last assistant reply for rich in-page alert cards: strips Markdown, masks
-// secrets BEFORE clipping, and falls back to a meaningful terminal title.
+// last assistant reply for rich in-page alert cards: masks secrets and strips
+// Markdown on the complete text BEFORE clipping, and falls back to a meaningful
+// terminal title.
 func doneDetailFromSaid(rawSaid, title, agent string) string {
-	said := stripMarkdown(rawSaid)
+	said := maskSecrets(rawSaid)
+	said = stripMarkdown(said)
 	said = maskSecrets(normalizeSpace(said))
 	if said != "" {
 		return clipWords(said, inPageDetailMax)
@@ -1412,11 +1418,62 @@ func doneDetailFromSaid(rawSaid, title, agent string) string {
 	return ""
 }
 
+func canonicalAgentKind(agent string) string {
+	switch {
+	case isClaudeAgent(agent):
+		return "claude"
+	case isCodexAgent(agent):
+		return "codex"
+	case isOpenCodeAgent(agent):
+		return "opencode"
+	case isAgyAgent(agent):
+		return "agy"
+	case isDevinAgent(agent):
+		return "devin"
+	case isPiAgent(agent):
+		return "pi"
+	default:
+		return strings.ToLower(strings.TrimSpace(agent))
+	}
+}
+
+func parseConvoEntryTime(ts string) (time.Time, bool) {
+	ts = strings.TrimSpace(ts)
+	if ts == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+	} {
+		if t, err := time.Parse(layout, ts); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
 // lastConvoAssistantReply peeks the already-parsed in-memory conversation
 // state for pane (never issuing SSH reads) and returns the text of the latest
 // assistant reply since the last user message, or "" when unavailable.
-func (s *Server) lastConvoAssistantReply(sessionID string, pane herdr.Pane) string {
-	if s == nil || sessionID == "" || pane.ID == "" {
+//
+// Fallback is strictly gated on:
+//  1. matching canonical agent type (pane.Agent vs cached st.agent),
+//  2. non-empty matching session ID (paneSID vs cached st.sid; never falls back
+//     when either session ID is missing),
+//  3. a valid entry timestamp at or after roundStart (adjusted by host clock
+//     offset when known).
+//
+// Scans backwards from the parser's tail without copying the full history.
+func (s *Server) lastConvoAssistantReply(sessionID string, pane herdr.Pane, roundStart time.Time) string {
+	if s == nil || sessionID == "" || pane.ID == "" || roundStart.IsZero() {
+		return ""
+	}
+	paneAgent := canonicalAgentKind(pane.Agent)
+	paneSID := strings.TrimSpace(agentSession(pane))
+	if paneAgent == "" || paneSID == "" {
 		return ""
 	}
 	st := s.convos.peek(sessionID + "\x00" + pane.ID)
@@ -1424,40 +1481,30 @@ func (s *Server) lastConvoAssistantReply(sessionID string, pane herdr.Pane) stri
 		return ""
 	}
 	st.mu.Lock()
-	var entries []convo.Entry
-	if st.parser != nil && st.reason == "" {
-		entries = st.parser.Since(0)
+	var reply convo.AssistantReply
+	var ok bool
+	if st.parser != nil && st.reason == "" && !st.sub &&
+		canonicalAgentKind(st.agent) == paneAgent &&
+		st.sid != "" && strings.EqualFold(paneSID, strings.TrimSpace(st.sid)) {
+		reply, ok = convo.LastAssistantReply(st.parser)
 	}
-	sid := st.sid
 	st.mu.Unlock()
-	if len(entries) == 0 {
+	if !ok || strings.TrimSpace(reply.Text) == "" {
 		return ""
 	}
-	if paneSID := agentSession(pane); paneSID != "" && sid != "" && !strings.EqualFold(paneSID, sid) && !strings.Contains(strings.ToLower(paneSID), strings.ToLower(sid)) {
+	entryAt, validTime := parseConvoEntryTime(reply.Time)
+	if !validTime {
 		return ""
 	}
-	for i := len(entries) - 1; i >= 0; i-- {
-		e := entries[i]
-		if e.Gone {
-			continue
-		}
-		if e.Role == convo.RoleUser {
-			return ""
-		}
-		if e.Role != convo.RoleAssistant {
-			continue
-		}
-		var parts []string
-		for _, p := range e.Parts {
-			if p.Kind == convo.KindText && strings.TrimSpace(p.Text) != "" {
-				parts = append(parts, p.Text)
-			}
-		}
-		if len(parts) > 0 {
-			return strings.Join(parts, " ")
+	if lt := s.herdrSocks.lineageOf(sessionID); lt != nil {
+		if off, known := lt.clockOffset(); known {
+			entryAt = entryAt.Add(-time.Duration(off) * time.Millisecond)
 		}
 	}
-	return ""
+	if entryAt.Before(roundStart) {
+		return ""
+	}
+	return reply.Text
 }
 
 var (
@@ -1500,9 +1547,11 @@ const doneSaidMax = 120
 
 var mdMarks = regexp.MustCompile("(\\*\\*|__|`+|^#{1,6}\\s+|(^|\\s)[-*+]\\s+|(^|\\s)\\d+\\.\\s+|\\[([^\\]]*)\\]\\([^)]*\\))")
 
-// plainWords: an answer as a line of an alert — Markdown's marks out (a
-// link its words), cut at a sentence's end where one falls early enough.
+// plainWords: an answer as a line of an alert — masks secrets and strips
+// Markdown's marks (a link keeps its words) on the complete text before
+// cutting at a sentence's end where one falls early enough.
 func plainWords(s string) string {
+	s = maskSecrets(s)
 	s = mdMarks.ReplaceAllStringFunc(s, func(m string) string {
 		if sub := mdMarks.FindStringSubmatch(m); sub != nil && sub[4] != "" {
 			return sub[4]

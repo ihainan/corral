@@ -1,8 +1,11 @@
 package web
 
 import (
+	"fmt"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/herdr"
@@ -133,25 +136,91 @@ func TestDoneDetailFromSaid(t *testing.T) {
 	}
 }
 
+func TestDoneDigestNoSecretLeakAcrossMaxSaid(t *testing.T) {
+	secret := "sk-live-AbCdEf1234567890GhIjKlMnOpQrStUvWxYz"
+	// Place a long Markdown link in front so the fictional secret straddles rune
+	// 400 (maxSaid) in the raw reply; stripping the link pulls the trailing text
+	// into the first 160 runes of the digest.
+	linkURL := "https://docs.example.com/guide/" + strings.Repeat("segment/", 37) + "index.html"
+	raw := fmt.Sprintf("Finished deployment, see [release notes](%s) and key %s for details.", linkURL, secret)
+	if idx := len([]rune(raw[:strings.Index(raw, secret)])); idx >= maxSaid || idx+len([]rune(secret)) <= maxSaid {
+		t.Fatalf("test setup: secret must straddle maxSaid=%d, got start=%d end=%d", maxSaid, idx, idx+len([]rune(secret)))
+	}
+
+	assertNoSecretFragment := func(label, out, orig string) {
+		t.Helper()
+		r := []rune(orig)
+		for i := 0; i+6 <= len(r); i++ {
+			frag := string(r[i : i+6])
+			if strings.Contains(out, frag) {
+				t.Errorf("%s leaked 6-char secret fragment %q in %q", label, frag, out)
+				return
+			}
+		}
+	}
+
+	// Direct oneLineSaid -> doneDetailFromSaid & doneReasonFromSaid pipeline.
+	said := oneLineSaid(raw)
+	detail := doneDetailFromSaid(said, "", "codex")
+	reason := doneReasonFromSaid(said, "", "codex")
+	assertNoSecretFragment("oneLineSaid", said, secret)
+	assertNoSecretFragment("doneDetailFromSaid", detail, secret)
+	assertNoSecretFragment("doneReasonFromSaid", reason, secret)
+	if !strings.Contains(detail, "release notes") {
+		t.Errorf("doneDetailFromSaid dropped visible link text: %q", detail)
+	}
+
+	// Same payload through Codex JSONL extraction (codexLastSaid).
+	codexLine := fmt.Sprintf(`{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":%q}}`, raw)
+	codexSaid := codexLastSaid([]byte(codexLine))
+	assertNoSecretFragment("codexLastSaid", codexSaid, secret)
+	assertNoSecretFragment("codex doneDetailFromSaid", doneDetailFromSaid(codexSaid, "", "codex"), secret)
+
+	// Same payload through Claude JSONL extraction (lastSaidIn).
+	claudeLine := fmt.Sprintf(`{"type":"assistant","uuid":"a1","message":{"content":[{"type":"text","text":%q}]}}`, raw)
+	claudeSaid := lastSaidIn([][]byte{[]byte(claudeLine)})
+	assertNoSecretFragment("lastSaidIn", claudeSaid, secret)
+	assertNoSecretFragment("claude doneDetailFromSaid", doneDetailFromSaid(claudeSaid, "", "claude"), secret)
+
+	// Plain-text boundary case where truncation lands right at the masked
+	// placeholder for a named secret wrapped in Markdown bold syntax.
+	namedSecret := "SuperSecretPassphrase987654"
+	plainPrefix := strings.Repeat("word ", 78) // 390 runes
+	rawNamed := plainPrefix + "**password**: " + namedSecret + " done"
+	saidNamed := oneLineSaid(rawNamed)
+	assertNoSecretFragment("oneLineSaid(named)", saidNamed, namedSecret)
+	assertNoSecretFragment("doneDetailFromSaid(named)", doneDetailFromSaid(saidNamed, "", "claude"), namedSecret)
+}
+
 func TestLastConvoAssistantReply(t *testing.T) {
 	s := &Server{}
-	pane := herdr.Pane{ID: "w1:p1", Agent: "claude"}
+	const sid = "11111111-2222-3333-4444-555555555555"
+	pane := herdr.Pane{
+		ID:           "w1:p1",
+		Agent:        "claude",
+		AgentSession: &herdr.AgentSessionInfo{Value: sid, Agent: "claude"},
+	}
+	roundStart := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	ts := func(offset time.Duration) string {
+		return roundStart.Add(offset).Format(time.RFC3339Nano)
+	}
 
 	// Populate an in-memory Claude parser with a user message followed by assistant reply.
 	p := &convo.Claude{}
 	p.Feed([]byte(strings.Join([]string{
-		`{"type":"user","uuid":"u1","message":{"role":"user","content":"Check the alerts"}}`,
-		`{"type":"assistant","uuid":"a1","message":{"role":"assistant","content":[{"type":"text","text":"First turn reply."}]}}`,
-		`{"type":"user","uuid":"u2","message":{"role":"user","content":"Now polish the card"}}`,
-		`{"type":"assistant","uuid":"a2","message":{"role":"assistant","content":[{"type":"text","text":"Updated **InPageAlerts** with ` + "`detail`" + ` and relative time."}]}}`,
+		fmt.Sprintf(`{"type":"user","uuid":"u1","timestamp":%q,"message":{"role":"user","content":"Check the alerts"}}`, ts(-2*time.Minute)),
+		fmt.Sprintf(`{"type":"assistant","uuid":"a1","timestamp":%q,"message":{"role":"assistant","content":[{"type":"text","text":"First turn reply."}]}}`, ts(-time.Minute)),
+		fmt.Sprintf(`{"type":"user","uuid":"u2","timestamp":%q,"message":{"role":"user","content":"Now polish the card"}}`, ts(2*time.Second)),
+		fmt.Sprintf(`{"type":"assistant","uuid":"a2","timestamp":%q,"message":{"role":"assistant","content":[{"type":"text","text":"Updated **InPageAlerts** with `+"`detail`"+` and relative time."}]}}`, ts(5*time.Second)),
 	}, "\n") + "\n"))
 	st := s.convos.get("sess1\x00w1:p1")
 	st.mu.Lock()
 	st.parser = p
 	st.agent = "claude"
+	st.sid = sid
 	st.mu.Unlock()
 
-	got := s.lastConvoAssistantReply("sess1", pane)
+	got := s.lastConvoAssistantReply("sess1", pane, roundStart)
 	if !strings.Contains(got, "Updated **InPageAlerts**") {
 		t.Fatalf("lastConvoAssistantReply = %q, want latest assistant reply", got)
 	}
@@ -160,8 +229,135 @@ func TestLastConvoAssistantReply(t *testing.T) {
 	}
 
 	// If the last message is a user turn with no assistant reply yet, return "".
-	p.Feed([]byte(`{"type":"user","uuid":"u3","message":{"role":"user","content":"Next question"}}` + "\n"))
-	if got := s.lastConvoAssistantReply("sess1", pane); got != "" {
+	p.Feed([]byte(fmt.Sprintf(`{"type":"user","uuid":"u3","timestamp":%q,"message":{"role":"user","content":"Next question"}}`, ts(10*time.Second)) + "\n"))
+	if got := s.lastConvoAssistantReply("sess1", pane, roundStart); got != "" {
 		t.Fatalf("lastConvoAssistantReply after unanswered user turn = %q, want empty", got)
+	}
+}
+
+func TestLastConvoAssistantReplyGuards(t *testing.T) {
+	s := &Server{}
+	const claudeSID = "11111111-2222-3333-4444-555555555555"
+	const otherSID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	roundStart := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+
+	p := &convo.Claude{}
+	p.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"type":"user","uuid":"u-old","timestamp":%q,"message":{"role":"user","content":"old turn"}}`, roundStart.Add(-30*time.Second).Format(time.RFC3339Nano)),
+		fmt.Sprintf(`{"type":"assistant","uuid":"a-cur","timestamp":%q,"message":{"role":"assistant","content":[{"type":"text","text":"CACHED CLAUDE RESPONSE"}]}}`, roundStart.Add(3*time.Second).Format(time.RFC3339Nano)),
+	}, "\n") + "\n"))
+
+	st := s.convos.get("sess-guard\x00w1:p1")
+	st.mu.Lock()
+	st.parser = p
+	st.agent = "claude"
+	st.sid = claudeSID
+	st.mu.Unlock()
+
+	// 1. Codex pane must NEVER receive cached Claude reply (with or without session ID).
+	codexNoSID := herdr.Pane{ID: "w1:p1", Agent: "codex"}
+	if got := s.lastConvoAssistantReply("sess-guard", codexNoSID, roundStart); got != "" {
+		t.Fatalf("codex pane without SID got cached claude reply: %q", got)
+	}
+	codexSameSID := herdr.Pane{
+		ID:           "w1:p1",
+		Agent:        "codex",
+		AgentSession: &herdr.AgentSessionInfo{Value: claudeSID, Agent: "codex"},
+	}
+	if got := s.lastConvoAssistantReply("sess-guard", codexSameSID, roundStart); got != "" {
+		t.Fatalf("codex pane with same SID got cached claude reply: %q", got)
+	}
+
+	// 2. Pane with missing session ID must NOT fall back even for matching agent.
+	claudeNoSID := herdr.Pane{ID: "w1:p1", Agent: "claude"}
+	if got := s.lastConvoAssistantReply("sess-guard", claudeNoSID, roundStart); got != "" {
+		t.Fatalf("claude pane without SID should not fall back, got %q", got)
+	}
+
+	// 3. Pane with mismatched session ID must NOT fall back.
+	claudeWrongSID := herdr.Pane{
+		ID:           "w1:p1",
+		Agent:        "claude",
+		AgentSession: &herdr.AgentSessionInfo{Value: otherSID, Agent: "claude"},
+	}
+	if got := s.lastConvoAssistantReply("sess-guard", claudeWrongSID, roundStart); got != "" {
+		t.Fatalf("claude pane with different SID should not fall back, got %q", got)
+	}
+
+	// 4. Entry predating roundStart (or zero roundStart) must NOT fall back.
+	claudeMatch := herdr.Pane{
+		ID:           "w1:p1",
+		Agent:        "claude",
+		AgentSession: &herdr.AgentSessionInfo{Value: claudeSID, Agent: "claude"},
+	}
+	if got := s.lastConvoAssistantReply("sess-guard", claudeMatch, roundStart.Add(10*time.Second)); got != "" {
+		t.Fatalf("entry predating roundStart should not fall back, got %q", got)
+	}
+	if got := s.lastConvoAssistantReply("sess-guard", claudeMatch, time.Time{}); got != "" {
+		t.Fatalf("zero roundStart should not fall back, got %q", got)
+	}
+
+	// 5. Missing st.sid must NOT fall back.
+	st.mu.Lock()
+	st.sid = ""
+	st.mu.Unlock()
+	if got := s.lastConvoAssistantReply("sess-guard", claudeMatch, roundStart); got != "" {
+		t.Fatalf("cache without st.sid should not fall back, got %q", got)
+	}
+
+	// 6. Entry without a valid timestamp must NOT fall back.
+	pNoTS := &convo.Claude{}
+	pNoTS.Feed([]byte(`{"type":"assistant","uuid":"a-nots","message":{"role":"assistant","content":[{"type":"text","text":"NO TIMESTAMP"}]}}` + "\n"))
+	st.mu.Lock()
+	st.parser = pNoTS
+	st.sid = claudeSID
+	st.mu.Unlock()
+	if got := s.lastConvoAssistantReply("sess-guard", claudeMatch, roundStart); got != "" {
+		t.Fatalf("entry without timestamp should not fall back, got %q", got)
+	}
+}
+
+func TestLastConvoAssistantReplyTailScanAvoidsFullCopy(t *testing.T) {
+	s := &Server{}
+	const sid = "11111111-2222-3333-4444-555555555555"
+	roundStart := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+
+	p := &convo.Claude{}
+	block := `{"type":"text","text":"previous response"}`
+	content := strings.Repeat(block+",", 7) + block
+	for i := 0; i < 6000; i++ {
+		ts := roundStart.Add(time.Duration(i) * time.Millisecond).Format(time.RFC3339Nano)
+		p.Feed([]byte(fmt.Sprintf(`{"type":"assistant","uuid":"hist-%d","timestamp":%q,"message":{"role":"assistant","content":[%s]}}`, i, ts, content) + "\n"))
+	}
+	st := s.convos.get("sess-cost\x00w1:p1")
+	st.mu.Lock()
+	st.parser = p
+	st.agent = "claude"
+	st.sid = sid
+	st.mu.Unlock()
+
+	pane := herdr.Pane{
+		ID:           "w1:p1",
+		Agent:        "claude",
+		AgentSession: &herdr.AgentSessionInfo{Value: sid, Agent: "claude"},
+	}
+
+	// Warm up once, then measure per-call allocations across 10 calls.
+	if got := s.lastConvoAssistantReply("sess-cost", pane, roundStart); !strings.Contains(got, "previous response") {
+		t.Fatalf("lastConvoAssistantReply = %q", got)
+	}
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for i := 0; i < 10; i++ {
+		if got := s.lastConvoAssistantReply("sess-cost", pane, roundStart); got == "" {
+			t.Fatal("expected non-empty reply")
+		}
+	}
+	runtime.ReadMemStats(&after)
+	perCall := (after.TotalAlloc - before.TotalAlloc) / 10
+	// Full Since(0) copy allocates ~8.5 MB per call; tail scan should stay well under 64 KB.
+	if perCall > 64*1024 {
+		t.Fatalf("lastConvoAssistantReply allocated %d bytes/call on 6000 entries (want < 64KB)", perCall)
 	}
 }
