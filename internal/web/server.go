@@ -92,6 +92,8 @@ type Server struct {
 	vis                    visibility
 	looks                  paneLooks        // (agents shown on an agents page now: see paneWatched)
 	waitAlerts             waitAlerts       // "needs you" alerts shown, to replace when no longer true
+	notifyWg               sync.WaitGroup   // tracks async notification goroutines spawned by onHerdrTransition
+	closed                 atomic.Bool      // set by Close() so late goroutines never fire notifications after shutdown
 	notifyPrefsCache       notifyPrefsCache // per-user cached notification preferences (invalidated on settings write)
 	herdrAlertMu           sync.Mutex
 	herdrAlertAt           map[string]time.Time // session ID → last agent notification time (for 3s bell dedup)
