@@ -522,6 +522,49 @@ export function clearLegacyIdleExpanded(
   }
 }
 
+export interface IdleExpandedScopeInput {
+  /** Phone stack layout (`!bar`). */
+  isPhone?: boolean
+  /** Phone list screen (`stack && screen === 'list'`): no conversation selected. */
+  isPhoneList?: boolean
+  /** Focused workspace tab (`getFocusedTab(workspace)`), authoritative on desktop/tablet even when ended or unresolved. */
+  frontTab?: { id?: string; key?: string; s?: string; pane?: string } | null
+  /** Active selection pick (`pick`), authoritative on phone chat or before a tab exists. */
+  pick?: { s?: string; pane?: string; key?: string } | null
+  /** Fallback key only when neither a tab nor a pick exists (e.g. first visit before any tab is created). */
+  fallbackKey?: string | null
+}
+
+function scopeFromSessionPane(s?: string, pane?: string): string | null {
+  if (!s) return null
+  return `session:${s}\0${pane ?? ''}`
+}
+
+// Derives the authoritative conversation scope for idle-fold reset strictly
+// from the page's selected tab/pick identity (never from list rows/entries).
+// Keeps identity stable when an entry is temporarily missing from polling or
+// not yet present for a newly started agent, distinguishes distinct ended tabs,
+// and returns null only when no conversation is selected (empty workspace or
+// phone list screen).
+export function resolveIdleExpandedScope(input: IdleExpandedScopeInput): string | null {
+  if (input.isPhoneList) return null
+  if (!input.isPhone && input.frontTab) {
+    const t = input.frontTab
+    if (t.key) return t.key
+    const sp = scopeFromSessionPane(t.s, t.pane)
+    if (sp) return sp
+    if (t.id) return `tab:${t.id}`
+  }
+  if (input.pick) {
+    const p = input.pick
+    if (p.key) return p.key
+    const sp = scopeFromSessionPane(p.s, p.pane)
+    if (sp) return sp
+  }
+  if (input.fallbackKey) return input.fallbackKey
+  return null
+}
+
 export interface IdleExpandedStore {
   /** Current immutable list of expanded owner keys (top-level parents & nested subagents). */
   snapshot: () => readonly string[]

@@ -757,6 +757,9 @@ export function ConversationView({
   prefsKeysFirst.current = prefsForKeys.keysFirst
   const orderRef = useRef<OrderOpts>({ group: prefsForKeys.sidebarGroup, sort: prefsForKeys.sidebarSort, pinFixed: prefsForKeys.pinFixedOrder, nestChildren: prefsForKeys.sidebarNestChildren })
   orderRef.current = { group: prefsForKeys.sidebarGroup, sort: prefsForKeys.sidebarSort, pinFixed: prefsForKeys.pinFixedOrder, nestChildren: prefsForKeys.sidebarNestChildren }
+  const idleScope = useContext(IdleExpandedScopeContext)
+  const idleScopeRef = useRef(idleScope)
+  idleScopeRef.current = idleScope
   useEffect(() => {
     if (!active) return
     const onKey = (e: KeyboardEvent) => {
@@ -768,13 +771,12 @@ export function ConversationView({
       if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && !el.classList.contains('xterm-helper-textarea') && el.value && !el.closest('.list-search')) return
       const q = shownQuery.current
       const sideRows = sideRef.current?.rows ?? []
-      const curKey = sideRows.find((r) => r.current)?.key ?? null
       const list = listOrder(
         sideRows.filter((r) => !q.trim() || matchQuery(q, r.title, r.where, r.program, r.projectKey, r.sessionGroup)),
         {
           ...orderRef.current,
           collapsedParents: q.trim() ? undefined : keptNames(SIDE_PARENT_FOLD_KEY),
-          expandedIdleParents: q.trim() ? undefined : idleExpandedStore.effectiveFor(curKey),
+          expandedIdleParents: q.trim() ? undefined : idleExpandedForScope(idleScopeRef.current),
           foldIdleChildren: !q.trim(),
         },
       )
@@ -5646,20 +5648,35 @@ const SIDE_OPEN_KEY = 'corral.convo.sideOpen'
 const SIDE_FOLD_KEY = 'corral.convo.sideFold'
 const SIDE_PARENT_FOLD_KEY = 'corral.convo.parentFold'
 // Legacy localStorage key cleared once on page load; idle-fold expansion now
-// lives strictly in memory and collapses automatically on conversation switch.
+// lives strictly in memory and collapses automatically when the page's
+// authoritative selected conversation scope changes.
 const SIDE_IDLE_OPEN_KEY = 'corral.convo.idleOpen'
 const idleExpandedStore = createIdleExpandedStore({ legacyKey: SIDE_IDLE_OPEN_KEY })
+const IdleExpandedScopeContext = createContext<string | null | undefined>(undefined)
 
-export function syncIdleExpandedConversation(conversationKey: string | null): void {
-  idleExpandedStore.syncConversation(conversationKey)
+export function IdleExpandedScopeProvider({
+  scopeKey,
+  active = true,
+  children,
+}: {
+  scopeKey: string | null
+  active?: boolean
+  children: ReactNode
+}) {
+  useLayoutEffect(() => {
+    if (active) idleExpandedStore.syncConversation(scopeKey)
+  }, [active, scopeKey])
+  return <IdleExpandedScopeContext.Provider value={scopeKey}>{children}</IdleExpandedScopeContext.Provider>
 }
 
-function useIdleExpanded(currentKey: string | null): readonly string[] {
+function idleExpandedForScope(scopeKey: string | null | undefined): readonly string[] {
+  return scopeKey === undefined ? idleExpandedStore.snapshot() : idleExpandedStore.effectiveFor(scopeKey)
+}
+
+function useIdleExpanded(): readonly string[] {
+  const scopeKey = useContext(IdleExpandedScopeContext)
   useSyncExternalStore(idleExpandedStore.subscribe, idleExpandedStore.snapshot, idleExpandedStore.snapshot)
-  useLayoutEffect(() => {
-    idleExpandedStore.syncConversation(currentKey)
-  }, [currentKey])
-  return idleExpandedStore.effectiveFor(currentKey)
+  return idleExpandedForScope(scopeKey)
 }
 // Which agents' background tasks are opened out under their rows (UI item 8): kept on this device.
 const SIDE_TASKS_OPEN_KEY = 'corral.convo.tasksOpen'
@@ -5798,9 +5815,8 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
   // Which parent rows have their nested children folded shut.
   const [parentFolded, setParentFoldedNow] = useState<string[]>(() => keptNames(SIDE_PARENT_FOLD_KEY))
   // Which parent/nested rows have their finished children expanded out (memory only;
-  // automatically collapses when switching conversations).
-  const currentKey = rows.find((r) => r.current)?.key ?? null
-  const idleExpanded = useIdleExpanded(currentKey)
+  // scoped strictly to the page's authoritative conversation identity, never derived from rows).
+  const idleExpanded = useIdleExpanded()
   // Keep fold states synced with localStorage across mounted tabs/lists
   // so switching to a previously mounted agent tab never restores stale state.
   useEffect(() => {
@@ -5920,6 +5936,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
   const shownRows = (el: Element) => [...(el.closest('.convo-side, .convo-picker, .agents-chat-pick')?.querySelectorAll<HTMLButtonElement>('button.convo-list-row[data-row]') ?? [])]
   // (Where its rows are found from: its toolbar, there from the first draw — words pasted in, or given, mark too. Review of 11-23.)
   const toolbarRef = useRef<HTMLDivElement>(null)
+  const currentKey = rows.find((r) => r.current)?.key ?? null
   const currentKeyRef = useRef(currentKey)
   currentKeyRef.current = currentKey
   useLayoutEffect(() => {
@@ -7265,9 +7282,6 @@ export function AgentSidePane({
   // block: 'nearest'. Sidebar clicks call holdSideScroll() so scrollTop stays
   // rock-solid under the pointer.
   const currentKey = rows.find((r) => r.current)?.key ?? null
-  useLayoutEffect(() => {
-    if (active) idleExpandedStore.syncConversation(currentKey)
-  }, [active, currentKey])
   const revealedRef = useRef<{ shown: boolean; key: string | null }>({ shown: false, key: null })
   useLayoutEffect(() => {
     if (!sideShown) {
