@@ -96,6 +96,16 @@ type Config struct {
 	// (<os>-<arch>/herdr, default: herdr/ beside the executable).
 	HerdrDir string
 
+	// Organization-level auxiliary model (shared across side-channel tasks such as
+	// thinking translation/summarization and future session naming/voice cleanup).
+	AuxLLMBaseURL               string
+	AuxLLMModel                 string
+	AuxLLMAPIKey                string
+	AuxLLMAllowUser             bool
+	AuxLLMThoughtDefaultEnabled bool
+	AuxLLMThoughtDefaultMode    string
+	AuxLLMThoughtDefaultLang    string
+
 	// EnvSet records environment variable names that were explicitly set to a
 	// non-empty value when Load() ran. Settings locked by deployment config
 	// cannot be overridden from the admin UI.
@@ -331,14 +341,17 @@ const (
 
 func Load() (*Config, error) {
 	c := &Config{
-		Listen:             env("CORRAL_LISTEN", "127.0.0.1:8080"),
-		DataDir:            env("CORRAL_DATA_DIR", "./data"),
-		DefaultLanguage:    env("CORRAL_DEFAULT_LANGUAGE", ""), // "": each browser's own language
-		ForwardDomain:      strings.TrimPrefix(strings.ToLower(env("CORRAL_FORWARD_DOMAIN", "")), "."),
-		MaxSessionsPerUser: 20,
-		SSHMaxSessions:     9,
-		UploadMaxBytes:     100 << 20,
-		EnvSet:             map[string]bool{},
+		Listen:                   env("CORRAL_LISTEN", "127.0.0.1:8080"),
+		DataDir:                  env("CORRAL_DATA_DIR", "./data"),
+		DefaultLanguage:          env("CORRAL_DEFAULT_LANGUAGE", ""), // "": each browser's own language
+		ForwardDomain:            strings.TrimPrefix(strings.ToLower(env("CORRAL_FORWARD_DOMAIN", "")), "."),
+		MaxSessionsPerUser:       20,
+		SSHMaxSessions:           9,
+		UploadMaxBytes:           100 << 20,
+		AuxLLMAllowUser:          true,
+		AuxLLMThoughtDefaultMode: "translate",
+		AuxLLMThoughtDefaultLang: "zh-CN",
+		EnvSet:                   map[string]bool{},
 	}
 	for _, k := range []string{
 		"CORRAL_RECORDING",
@@ -357,8 +370,19 @@ func Load() (*Config, error) {
 			c.EnvSet[k] = true
 		}
 	}
-	if raw, ok := os.LookupEnv("CORRAL_CORRALD_DISABLED"); ok && strings.TrimSpace(raw) != "" {
-		c.EnvSet["CORRAL_CORRALD_DISABLED"] = true
+	for _, k := range []string{
+		"CORRAL_CORRALD_DISABLED",
+		"CORRAL_AUX_LLM_BASE_URL",
+		"CORRAL_AUX_LLM_MODEL",
+		"CORRAL_AUX_LLM_API_KEY",
+		"CORRAL_AUX_LLM_ALLOW_USER",
+		"CORRAL_AUX_LLM_THOUGHT_DEFAULT_ENABLED",
+		"CORRAL_AUX_LLM_THOUGHT_DEFAULT_MODE",
+		"CORRAL_AUX_LLM_THOUGHT_DEFAULT_LANG",
+	} {
+		if raw, ok := os.LookupEnv(k); ok && strings.TrimSpace(raw) != "" {
+			c.EnvSet[k] = true
+		}
 	}
 
 	raw := env("CORRAL_PUBLIC_URL", "")
@@ -461,6 +485,9 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	if err := c.loadCorrald(); err != nil {
+		return nil, err
+	}
+	if err := c.loadAuxLLM(); err != nil {
 		return nil, err
 	}
 	if v := env("CORRAL_UPLOAD_MAX_MB", ""); v != "" {
@@ -779,4 +806,69 @@ func (c *Config) loadCorrald() error {
 		c.CorraldAdminDisabled = false
 	}
 	return nil
+}
+
+func (c *Config) loadAuxLLM() error {
+	if raw := strings.TrimSpace(os.Getenv("CORRAL_AUX_LLM_BASE_URL")); raw != "" {
+		if len(raw) > 512 {
+			return fmt.Errorf("CORRAL_AUX_LLM_BASE_URL must be at most 512 characters")
+		}
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+			return fmt.Errorf("CORRAL_AUX_LLM_BASE_URL must be an http(s) URL without embedded credentials, got %q", raw)
+		}
+		c.AuxLLMBaseURL = strings.TrimRight(raw, "/")
+	}
+	if raw := strings.TrimSpace(os.Getenv("CORRAL_AUX_LLM_MODEL")); raw != "" {
+		if len(raw) > 128 {
+			return fmt.Errorf("CORRAL_AUX_LLM_MODEL must be at most 128 characters")
+		}
+		c.AuxLLMModel = raw
+	}
+	if raw := strings.TrimSpace(os.Getenv("CORRAL_AUX_LLM_API_KEY")); raw != "" {
+		if len(raw) > 4096 {
+			return fmt.Errorf("CORRAL_AUX_LLM_API_KEY is too long")
+		}
+		c.AuxLLMAPIKey = raw
+	}
+	if raw := strings.TrimSpace(os.Getenv("CORRAL_AUX_LLM_ALLOW_USER")); raw != "" {
+		v, ok := parseEnvBool(raw)
+		if !ok {
+			return fmt.Errorf("CORRAL_AUX_LLM_ALLOW_USER must be on/off or true/false, got %q", raw)
+		}
+		c.AuxLLMAllowUser = v
+	}
+	if raw := strings.TrimSpace(os.Getenv("CORRAL_AUX_LLM_THOUGHT_DEFAULT_ENABLED")); raw != "" {
+		v, ok := parseEnvBool(raw)
+		if !ok {
+			return fmt.Errorf("CORRAL_AUX_LLM_THOUGHT_DEFAULT_ENABLED must be on/off or true/false, got %q", raw)
+		}
+		c.AuxLLMThoughtDefaultEnabled = v
+	}
+	if raw := strings.TrimSpace(os.Getenv("CORRAL_AUX_LLM_THOUGHT_DEFAULT_MODE")); raw != "" {
+		if raw != "translate" && raw != "summarize" {
+			return fmt.Errorf("CORRAL_AUX_LLM_THOUGHT_DEFAULT_MODE must be translate or summarize, got %q", raw)
+		}
+		c.AuxLLMThoughtDefaultMode = raw
+	}
+	if raw := strings.TrimSpace(os.Getenv("CORRAL_AUX_LLM_THOUGHT_DEFAULT_LANG")); raw != "" {
+		switch raw {
+		case "zh-CN", "zh-TW", "en", "ja", "ko", "fr", "de", "es":
+			c.AuxLLMThoughtDefaultLang = raw
+		default:
+			return fmt.Errorf("CORRAL_AUX_LLM_THOUGHT_DEFAULT_LANG unsupported language %q", raw)
+		}
+	}
+	return nil
+}
+
+func parseEnvBool(raw string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "on", "true", "1", "yes":
+		return true, true
+	case "off", "false", "0", "no":
+		return false, true
+	default:
+		return false, false
+	}
 }

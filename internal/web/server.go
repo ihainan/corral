@@ -99,6 +99,9 @@ type Server struct {
 	translateClient        *http.Client // test hook; nil uses translateDefaultClient
 	translateClientOnce    sync.Once
 	translateDefaultClient *http.Client
+	adminAuxClient         *http.Client // test hook; nil uses adminAuxDefaultClient
+	adminAuxClientOnce     sync.Once
+	adminAuxDefaultClient  *http.Client
 	complete               completions                                                                                      // the composer's completion listings, per session and folder
 	convos                 convoStates                                                                                      // the conversation view's logs being read, per session
 	subConvos              convoStates                                                                                      // and the logs of subagents opened from them
@@ -174,7 +177,7 @@ func New(d Deps) *Server {
 		pending: map[int64]map[*liveSocket]struct{}{}, herdrSocks: herdrSockets{path: map[string]string{}},
 		notifier: d.Notifier, vis: visibility{seen: map[string]map[*liveSocket]bool{}}, fwd: newForwarder(), files: newSFTPPool(), code: codeServers{jobs: map[[2]int64]*codeJob{}}, perf: perf.New(perf.Options{}), startedAt: time.Now(),
 		loginExpiryCh: make(chan struct{})}
-	s.sysSettings = newSystemSettings(s.cfg, s.store)
+	s.sysSettings = newSystemSettings(s.cfg, s.store, s.vault)
 	s.sysSettings.onApply = s.applySystemSettingsSnapshot
 	initSnap := s.sysSettings.snapshot()
 	s.applySystemSettingsSnapshot(context.Background(), initSnap, initSnap, s.sysSettings.hasExplicitSSHMaxSessions())
@@ -464,6 +467,7 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /api/admin/settings", AdminOnly, s.apiAdminGetSettings)
 	s.handle("PUT /api/admin/settings", AdminOnly, s.apiAdminPutSettings)
 	s.handle("DELETE /api/admin/settings/{key}", AdminOnly, s.apiAdminResetSetting)
+	s.handle("POST /api/admin/settings/aux-llm/test", AdminOnly, s.apiAdminTestAuxLLM)
 
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
 	s.mux.Handle("/api/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

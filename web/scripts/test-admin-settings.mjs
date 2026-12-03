@@ -32,6 +32,13 @@ const linkPolicyUrl = loadTs('../src/linkPolicy.ts')
 const linkPolicy = await import(linkPolicyUrl)
 
 const ALL_KEYS = [
+  'aux_llm_base_url',
+  'aux_llm_model',
+  'aux_llm_api_key',
+  'aux_llm_allow_user',
+  'aux_llm_thought_default_enabled',
+  'aux_llm_thought_default_mode',
+  'aux_llm_thought_default_lang',
   'recording',
   'recording_days',
   'recording_max_mb',
@@ -428,6 +435,105 @@ const ALL_KEYS = [
   assert.equal(tabA.applyDefaultLanguage('en'), false)
   assert.equal(tabA.getLang(), 'zh-CN')
   assert.equal(globalThis.document.documentElement.lang, 'zh-CN')
+}
+
+// 9. Auxiliary model string/secret settings: formatting, validation, dirty detection, test payload.
+{
+  i18n.setLang('zh-CN')
+  const auxItems = [
+    {
+      key: 'aux_llm_base_url',
+      env: 'CORRAL_AUX_LLM_BASE_URL',
+      group: 'aux_llm',
+      type: 'string',
+      value: 'http://10.0.0.10:8080/v1',
+      default_value: '',
+      source: 'db',
+      locked: false,
+    },
+    {
+      key: 'aux_llm_model',
+      env: 'CORRAL_AUX_LLM_MODEL',
+      group: 'aux_llm',
+      type: 'string',
+      value: 'qwen3-8b',
+      default_value: '',
+      source: 'env',
+      locked: true,
+      lock_reason: 'env',
+    },
+    {
+      key: 'aux_llm_api_key',
+      env: 'CORRAL_AUX_LLM_API_KEY',
+      group: 'aux_llm',
+      type: 'secret',
+      value: true,
+      default_value: false,
+      secret_hint: '9876',
+      source: 'db',
+      locked: false,
+    },
+    {
+      key: 'aux_llm_thought_default_mode',
+      env: 'CORRAL_AUX_LLM_THOUGHT_DEFAULT_MODE',
+      group: 'aux_llm',
+      type: 'enum',
+      value: 'summarize',
+      default_value: 'translate',
+      options: ['translate', 'summarize'],
+      source: 'db',
+      locked: false,
+    },
+    {
+      key: 'aux_llm_thought_default_lang',
+      env: 'CORRAL_AUX_LLM_THOUGHT_DEFAULT_LANG',
+      group: 'aux_llm',
+      type: 'enum',
+      value: 'zh-CN',
+      default_value: 'zh-CN',
+      options: ['zh-CN', 'zh-TW', 'en', 'ja', 'ko', 'fr', 'de', 'es'],
+      source: 'default',
+      locked: false,
+    },
+  ]
+
+  // Secret is never prefilled into draft and formats with hint only.
+  const draft = logic.draftFromSettings(auxItems)
+  assert.equal(draft.aux_llm_api_key, '')
+  assert.ok(logic.formatSettingValue(auxItems[2]).includes('9876'))
+  assert.equal(logic.formatSettingValue(auxItems[2], false), '未设置')
+  assert.equal(logic.collectSettingsChanges(auxItems, draft).dirtyKeys.length, 0)
+
+  // Invalid URL fails validation (non-http or embedded credentials).
+  const badUrl = logic.validateSettingDraft(auxItems[0], 'ftp://10.0.0.10/v1')
+  assert.equal(badUrl.ok, false)
+  const credUrl = logic.validateSettingDraft(auxItems[0], 'http://user:pass@10.0.0.10/v1')
+  assert.equal(credUrl.ok, false)
+  // Trailing slash normalizes cleanly and does not mark dirty.
+  const trailing = logic.collectSettingsChanges(auxItems, { ...draft, aux_llm_base_url: 'http://10.0.0.10:8080/v1/' })
+  assert.equal(trailing.dirtyKeys.length, 0)
+
+  // Entering a new secret marks dirty and includes it in values.
+  const withSecret = logic.collectSettingsChanges(auxItems, { ...draft, aux_llm_api_key: 'sk-new-key-1234' })
+  assert.deepEqual(withSecret.dirtyKeys, ['aux_llm_api_key'])
+  assert.equal(withSecret.values.aux_llm_api_key, 'sk-new-key-1234')
+
+  // Test payload omits env-locked fields (aux_llm_model) and includes editable fields.
+  const testState = logic.buildAuxLLMTestState(auxItems, { ...draft, aux_llm_api_key: 'sk-draft' })
+  assert.equal(testState.canTest, true)
+  assert.equal(testState.payload.base_url, 'http://10.0.0.10:8080/v1')
+  assert.equal(testState.payload.model, undefined)
+  assert.equal(testState.payload.api_key, 'sk-draft')
+  assert.equal(testState.payload.mode, 'summarize')
+  assert.equal(testState.payload.target_lang, 'zh-CN')
+
+  // Empty URL disables test button.
+  const emptyTest = logic.buildAuxLLMTestState(auxItems, { ...draft, aux_llm_base_url: '' })
+  assert.equal(emptyTest.canTest, false)
+
+  // Group ordering puts aux_llm first.
+  const grouped = logic.groupSettings(auxItems)
+  assert.equal(grouped[0].group, 'aux_llm')
 }
 
 console.log('admin system settings: all tests passed')

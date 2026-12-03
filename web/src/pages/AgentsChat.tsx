@@ -5275,7 +5275,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     void saveTranslateConfig(want === 'off' ? { enabled: false } : { enabled: true, mode: want }).then(
       (saved) => {
         if (!saved.enabled) toast(t('convo.translate.disabled'))
-        else if (!saved.has_key && !/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?\b/i.test(saved.base_url)) toast(t('convo.translate.needKey'))
+        else if (saved.active_source === 'user' && !saved.has_key && !/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?\b/i.test(saved.base_url)) toast(t('convo.translate.needKey'))
         else toast(t(saved.mode === 'summarize' ? 'convo.translate.modeSummarizeOn' : 'convo.translate.modeTranslateOn'))
       },
       (e) => toast(errorText(e), true),

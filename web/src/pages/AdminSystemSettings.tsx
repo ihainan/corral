@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
-import { Activity, Lock, RotateCcw, Save, SlidersHorizontal } from 'lucide-react'
+import { Activity, Lock, RotateCcw, Save, SlidersHorizontal, Sparkles } from 'lucide-react'
 import {
   api,
   ApiError,
   errorText,
+  type AdminAuxLLMTestResult,
   type AdminSettingItem,
   type AdminSystemSettingsResponse,
   type AdminSystemStatus,
@@ -14,10 +15,12 @@ import { LoadError, useToast } from '../components/ui'
 import { useDeskPages } from '../workbench'
 import {
   DISK_POLL_INTERVAL_MS,
+  buildAuxLLMTestState,
   canResetSetting,
   clearFieldError,
   collectSettingsChanges,
   draftFromSettings,
+  enumOptionLabel,
   formatBytes,
   formatSettingRange,
   formatSettingValue,
@@ -230,6 +233,48 @@ function SettingRow({
               ))}
             </select>
           </div>
+        ) : item.type === 'string' ? (
+          <input
+            id={inputId}
+            type="text"
+            className={
+              item.key === 'aux_llm_base_url' || item.key === 'aux_llm_model'
+                ? 'input mono admin-sys-text'
+                : 'input admin-sys-text'
+            }
+            value={typeof draftVal === 'string' ? draftVal : ''}
+            placeholder={
+              item.key === 'aux_llm_base_url'
+                ? 'http://10.0.0.10:8080/v1'
+                : item.key === 'aux_llm_model'
+                  ? 'qwen3-8b'
+                  : ''
+            }
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            disabled={disabled}
+            aria-invalid={error ? true : undefined}
+            aria-describedby={error ? errId : undefined}
+            onChange={(e) => onChange(e.target.value)}
+          />
+        ) : item.type === 'secret' ? (
+          <input
+            id={inputId}
+            type="password"
+            className="input admin-sys-text"
+            value={typeof draftVal === 'string' ? draftVal : ''}
+            placeholder={
+              item.value
+                ? t('admin.sysSettings.secretPlaceholderSet')
+                : t('admin.sysSettings.secretPlaceholderUnset')
+            }
+            autoComplete="new-password"
+            disabled={disabled}
+            aria-invalid={error ? true : undefined}
+            aria-describedby={error ? errId : undefined}
+            onChange={(e) => onChange(e.target.value)}
+          />
         ) : (
           <select
             id={inputId}
@@ -242,11 +287,7 @@ function SettingRow({
           >
             {(item.options ?? ['', 'zh-CN', 'en']).map((opt) => (
               <option key={opt} value={opt}>
-                {opt === 'zh-CN'
-                  ? t('admin.sysSettings.lang.zhCN')
-                  : opt === 'en'
-                    ? t('admin.sysSettings.lang.en')
-                    : t('admin.sysSettings.lang.auto')}
+                {enumOptionLabel(item, opt)}
               </option>
             ))}
           </select>
@@ -260,7 +301,7 @@ function SettingRow({
             onClick={onReset}
           >
             <RotateCcw size={14} aria-hidden="true" />
-            <span>{t('admin.sysSettings.resetDefault')}</span>
+            <span>{item.type === 'secret' ? t('admin.sysSettings.clearSecret') : t('admin.sysSettings.resetDefault')}</span>
           </button>
         )}
       </div>
@@ -278,6 +319,8 @@ export function AdminSystemSettingsPage() {
   const [failed, setFailed] = useState(false)
   const [saving, setSaving] = useState(false)
   const [resettingKey, setResettingKey] = useState<string | null>(null)
+  const [auxTesting, setAuxTesting] = useState(false)
+  const [auxTestState, setAuxTestState] = useState<{ ok: boolean; latency?: number; sample?: string; error?: string } | null>(null)
 
   const syncBootFromSettings = useCallback(
     (items: AdminSettingItem[]) => {
@@ -355,16 +398,41 @@ export function AdminSystemSettingsPage() {
     () => (data ? collectSettingsChanges(data.settings, draft) : { values: {}, errors: {}, dirtyKeys: [] }),
     [data, draft],
   )
+  const auxTest = useMemo(
+    () => (data ? buildAuxLLMTestState(data.settings, draft) : { canTest: false, payload: {} }),
+    [data, draft],
+  )
   const hasChanges = pending.dirtyKeys.length > 0
 
   const setDraftValue = (key: string, val: SettingDraftValue) => {
     setDraft((prev) => ({ ...prev, [key]: val }))
+    if (key.startsWith('aux_llm_')) {
+      setAuxTestState(null)
+    }
     setFieldErrors((prev) => {
       if (!(key in prev)) return prev
       const next = { ...prev }
       delete next[key]
       return next
     })
+  }
+
+  const handleAuxTest = async () => {
+    if (!data || auxTesting || saving || resettingKey) return
+    if (!auxTest.canTest) {
+      setAuxTestState({ ok: false, error: t('admin.sysSettings.auxTest.needEndpoint') })
+      return
+    }
+    setAuxTesting(true)
+    setAuxTestState(null)
+    try {
+      const res = await api<AdminAuxLLMTestResult>('POST', '/api/admin/settings/aux-llm/test', auxTest.payload)
+      setAuxTestState({ ok: true, latency: res.latency_ms, sample: res.sample })
+    } catch (err) {
+      setAuxTestState({ ok: false, error: errorText(err) })
+    } finally {
+      setAuxTesting(false)
+    }
   }
 
   const handleSave = async (e?: FormEvent) => {
@@ -447,7 +515,11 @@ export function AdminSystemSettingsPage() {
               aria-labelledby={`sys-group-${g.group}`}
             >
               <div className="admin-section-head">
-                <SlidersHorizontal size={16} aria-hidden="true" />
+                {g.group === 'aux_llm' ? (
+                  <Sparkles size={16} aria-hidden="true" />
+                ) : (
+                  <SlidersHorizontal size={16} aria-hidden="true" />
+                )}
                 <h2 id={`sys-group-${g.group}`}>{settingGroupTitle(g.group)}</h2>
               </div>
               <div className={desk ? 'admin-sys-list is-desk' : 'admin-sys-list'}>
@@ -463,6 +535,32 @@ export function AdminSystemSettingsPage() {
                     onReset={() => void handleReset(item.key)}
                   />
                 ))}
+                {g.group === 'aux_llm' && (
+                  <div className="admin-sys-aux-test">
+                    <div className="admin-sys-aux-test-info">
+                      <p className="admin-sys-aux-test-hint">{t('admin.sysSettings.auxTest.hint')}</p>
+                      {auxTestState && (
+                        <p
+                          className={auxTestState.ok ? 'admin-sys-aux-test-ok' : 'admin-sys-aux-test-err'}
+                          title={auxTestState.ok ? auxTestState.sample : auxTestState.error}
+                          role={auxTestState.ok ? 'status' : 'alert'}
+                        >
+                          {auxTestState.ok
+                            ? t('admin.sysSettings.auxTest.ok', { ms: auxTestState.latency ?? 0 })
+                            : auxTestState.error}
+                        </p>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="btn admin-sys-aux-test-btn"
+                      disabled={auxTesting || saving || !!resettingKey || !auxTest.canTest}
+                      onClick={() => void handleAuxTest()}
+                    >
+                      {t(auxTesting ? 'admin.sysSettings.auxTest.testing' : 'admin.sysSettings.auxTest.button')}
+                    </button>
+                  </div>
+                )}
               </div>
             </section>
           ))}

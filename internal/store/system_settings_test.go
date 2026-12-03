@@ -6,7 +6,6 @@ import (
 	"io/fs"
 	"path/filepath"
 	"sort"
-	"strings"
 	"testing"
 )
 
@@ -102,7 +101,7 @@ func TestMigration0037OnExistingDatabase(t *testing.T) {
 	sort.Strings(names)
 	appliedBefore := 0
 	for _, name := range names {
-		if strings.Contains(name, "0037_") || strings.Contains(name, "0038_") {
+		if name >= "migrations/0037_" {
 			continue
 		}
 		body, err := migrationFS.ReadFile(name)

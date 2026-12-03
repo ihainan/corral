@@ -460,3 +460,45 @@ func TestLoadEnvSetTracking(t *testing.T) {
 		t.Fatal("expected unset CORRAL_DEFAULT_LANGUAGE not to be marked env-set")
 	}
 }
+
+func TestLoadAuxLLMEnvVars(t *testing.T) {
+	t.Setenv("CORRAL_PUBLIC_URL", "https://ssh.example.com")
+	t.Setenv("CORRAL_MASTER_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+	t.Setenv("CORRAL_AUX_LLM_BASE_URL", "http://10.0.0.8:8080/v1/")
+	t.Setenv("CORRAL_AUX_LLM_MODEL", "qwen3-8b")
+	t.Setenv("CORRAL_AUX_LLM_API_KEY", "sk-internal-1234")
+	t.Setenv("CORRAL_AUX_LLM_ALLOW_USER", "off")
+	t.Setenv("CORRAL_AUX_LLM_THOUGHT_DEFAULT_ENABLED", "on")
+	t.Setenv("CORRAL_AUX_LLM_THOUGHT_DEFAULT_MODE", "summarize")
+	t.Setenv("CORRAL_AUX_LLM_THOUGHT_DEFAULT_LANG", "en")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.AuxLLMBaseURL != "http://10.0.0.8:8080/v1" || cfg.AuxLLMModel != "qwen3-8b" || cfg.AuxLLMAPIKey != "sk-internal-1234" {
+		t.Fatalf("unexpected aux llm config: %+v", cfg)
+	}
+	if cfg.AuxLLMAllowUser != false || cfg.AuxLLMThoughtDefaultEnabled != true || cfg.AuxLLMThoughtDefaultMode != "summarize" || cfg.AuxLLMThoughtDefaultLang != "en" {
+		t.Fatalf("unexpected aux llm policy config: %+v", cfg)
+	}
+	for _, k := range []string{
+		"CORRAL_AUX_LLM_BASE_URL",
+		"CORRAL_AUX_LLM_MODEL",
+		"CORRAL_AUX_LLM_API_KEY",
+		"CORRAL_AUX_LLM_ALLOW_USER",
+		"CORRAL_AUX_LLM_THOUGHT_DEFAULT_ENABLED",
+		"CORRAL_AUX_LLM_THOUGHT_DEFAULT_MODE",
+		"CORRAL_AUX_LLM_THOUGHT_DEFAULT_LANG",
+	} {
+		if !cfg.IsEnvSet(k) {
+			t.Errorf("expected %s to be marked env-set", k)
+		}
+	}
+
+	// Reject embedded credentials in CORRAL_AUX_LLM_BASE_URL.
+	t.Setenv("CORRAL_AUX_LLM_BASE_URL", "http://user:pass@10.0.0.8/v1")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected Load to reject embedded credentials in CORRAL_AUX_LLM_BASE_URL")
+	}
+}

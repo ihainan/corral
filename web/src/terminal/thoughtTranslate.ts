@@ -2,11 +2,23 @@ import { useEffect, useSyncExternalStore } from 'react'
 import { ApiError, api, onAuthChange } from '../api'
 
 export type TranslateMode = 'translate' | 'summarize'
+export type AuxSource = '' | 'org' | 'user'
+export type ActiveAuxSource = 'org' | 'user' | 'none'
+
+export interface OrgAuxInfo {
+  configured: boolean
+  model?: string
+  allow_user: boolean
+}
 
 export interface TranslateConfig {
   enabled: boolean
   mode: TranslateMode
   target_lang: string
+  aux_source: AuxSource
+  active_source: ActiveAuxSource
+  active_model: string
+  org_aux: OrgAuxInfo
   base_url: string
   model: string
   has_key: boolean
@@ -16,6 +28,7 @@ export interface TranslateConfigPatch {
   enabled?: boolean
   mode?: TranslateMode
   target_lang?: string
+  aux_source?: AuxSource
   base_url?: string
   model?: string
   api_key?: string
@@ -24,6 +37,8 @@ export interface TranslateConfigPatch {
 
 export interface TranslateTestResult {
   ok: boolean
+  source?: string
+  model?: string
   mode?: TranslateMode
   original?: string
   sample: string
@@ -110,6 +125,15 @@ export function ensureTranslateConfig(force = false): Promise<TranslateConfig | 
   const p = api<TranslateConfig>('GET', '/api/me/translate')
     .then((c) => {
       if (g !== storeGen) return config
+      if (
+        config &&
+        (config.active_source !== c.active_source ||
+          config.active_model !== c.active_model ||
+          config.base_url !== c.base_url ||
+          config.model !== c.model)
+      ) {
+        cache.clear()
+      }
       config = c
       configLoaded = true
       notify()
@@ -131,14 +155,26 @@ export function ensureTranslateConfig(force = false): Promise<TranslateConfig | 
 export async function saveTranslateConfig(patch: TranslateConfigPatch): Promise<TranslateConfig> {
   const prevLang = config?.target_lang
   const prevMode = config?.mode
+  const prevSource = config?.active_source
+  const prevModel = config?.active_model
+  const prevURL = config?.base_url
   const g = storeGen
   const next = await api<TranslateConfig>('PUT', '/api/me/translate', patch)
   if (g !== storeGen) return next
   config = next
   configLoaded = true
-  // Clear cached errors (e.g. user just fixed API key or URL) and refetch if target language/mode changed.
+  const connChanged =
+    (prevSource && prevSource !== next.active_source) ||
+    (prevModel !== undefined && prevModel !== next.active_model) ||
+    (prevURL !== undefined && prevURL !== next.base_url)
+  // Clear cached errors (e.g. user just fixed API key or URL) and refetch if target language, mode, or active connection changed.
   for (const [k, v] of cache) {
-    if (v.status === 'error' || (prevLang && prevLang !== next.target_lang) || (prevMode && prevMode !== next.mode)) {
+    if (
+      connChanged ||
+      v.status === 'error' ||
+      (prevLang && prevLang !== next.target_lang) ||
+      (prevMode && prevMode !== next.mode)
+    ) {
       cache.delete(k)
     }
   }
@@ -146,7 +182,14 @@ export async function saveTranslateConfig(patch: TranslateConfigPatch): Promise<
   return next
 }
 
-export async function testTranslateConfig(draft?: { mode?: TranslateMode; target_lang?: string; base_url?: string; model?: string; api_key?: string }): Promise<TranslateTestResult> {
+export async function testTranslateConfig(draft?: {
+  aux_source?: AuxSource
+  mode?: TranslateMode
+  target_lang?: string
+  base_url?: string
+  model?: string
+  api_key?: string
+}): Promise<TranslateTestResult> {
   return api<TranslateTestResult>('POST', '/api/me/translate/test', draft ?? {})
 }
 
@@ -209,8 +252,12 @@ function clientNeedsProcessing(raw: string, targetLang: string, mode: TranslateM
   return false
 }
 
+function activeConnTag(): string {
+  return (config?.active_source || 'user') + '\0' + (config?.active_model || config?.model || '')
+}
+
 function cacheKey(mode: TranslateMode, lang: string, text: string): string {
-  return mode + '\0' + lang + '\0' + text
+  return activeConnTag() + '\0' + mode + '\0' + lang + '\0' + text
 }
 
 function setCache(key: string, entry: CacheEntry) {
