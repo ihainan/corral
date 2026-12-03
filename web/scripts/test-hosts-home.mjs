@@ -14,15 +14,20 @@ function loadTs(rel) {
 
 const {
   HOSTS_SEARCH_THRESHOLD,
+  SWIPE_DIRECTION_RATIO,
+  SWIPE_EDGE_GUARD_PX,
   buildCloseSessionConfirmTitle,
   buildHostRowMeta,
   buildSessionRowModel,
   filterHostsList,
   filterRunningSessions,
+  filterSharedSessions,
   formatHostSubtitle,
   newSessionChoiceForHost,
   sessionHasAgents,
+  shouldLockHorizontalSwipe,
   shouldShowHostsSearch,
+  shouldShowHostsSort,
 } = await loadTs('../src/pages/hostsLogic.ts')
 
 const tr = (key, params = {}) => {
@@ -40,18 +45,37 @@ const tr = (key, params = {}) => {
   return map[key] ?? key
 }
 
-// 1. Search bar visibility threshold (< 6 items hidden unless searching).
+// 1. Search bar visibility threshold (< 6 items hidden unless searching, including shared sessions).
 assert.equal(HOSTS_SEARCH_THRESHOLD, 6)
 assert.equal(shouldShowHostsSearch(0, 0, ''), false)
 assert.equal(shouldShowHostsSearch(1, 0, ''), false)
 assert.equal(shouldShowHostsSearch(3, 3, ''), false)
-assert.equal(shouldShowHostsSearch(5, 5, ''), false)
+assert.equal(shouldShowHostsSearch(5, 5, '', 5), false)
 assert.equal(shouldShowHostsSearch(6, 0, ''), true)
 assert.equal(shouldShowHostsSearch(0, 6, ''), true)
+assert.equal(shouldShowHostsSearch(0, 0, '', 6), true)
 assert.equal(shouldShowHostsSearch(10, 8, ''), true)
 assert.equal(shouldShowHostsSearch(1, 0, 'dev'), true)
 
-// 2. Running session row model: icon, neutral subtitle, attention dot.
+// 1b. Host sort visibility: desktop/tablet (isPhone=false) always shown when hosts > 0; phone keeps threshold.
+assert.equal(shouldShowHostsSort(0, false), false)
+assert.equal(shouldShowHostsSort(1, false), true)
+assert.equal(shouldShowHostsSort(3, false), true)
+assert.equal(shouldShowHostsSort(5, true), false)
+assert.equal(shouldShowHostsSort(6, true), true)
+
+// 1c. Horizontal swipe direction tolerance (|dx| > 1.5*|dy|) & left-edge guard (startX >= 20).
+assert.equal(SWIPE_EDGE_GUARD_PX, 20)
+assert.equal(SWIPE_DIRECTION_RATIO, 1.5)
+assert.equal(shouldLockHorizontalSwipe({ dx: -30, dy: 5, startX: 120, wasOpen: false }), true)
+assert.equal(shouldLockHorizontalSwipe({ dx: -15, dy: 14, startX: 120, wasOpen: false }), false, 'near-45deg diagonal scroll must not lock swipe')
+assert.equal(shouldLockHorizontalSwipe({ dx: -21, dy: 14, startX: 120, wasOpen: false }), false, 'exact 1.5x boundary does not lock')
+assert.equal(shouldLockHorizontalSwipe({ dx: -22, dy: 14, startX: 120, wasOpen: false }), true)
+assert.equal(shouldLockHorizontalSwipe({ dx: -40, dy: 0, startX: 15, wasOpen: false }), false, 'left edge 20px guard protects iOS back gesture')
+assert.equal(shouldLockHorizontalSwipe({ dx: 30, dy: 2, startX: 120, wasOpen: false }), false, 'right swipe on closed row does not lock')
+assert.equal(shouldLockHorizontalSwipe({ dx: 30, dy: 2, startX: 120, wasOpen: true }), true, 'right swipe on open row locks to close')
+
+// 2. Running session row model: icon, neutral subtitle (status first + visible distinct title), attention dot, distinguishable menuLabel.
 {
   const baseSession = {
     id: 'abcdef123456',
@@ -79,8 +103,9 @@ assert.equal(shouldShowHostsSearch(1, 0, 'dev'), true)
   assert.equal(plain.iconKind, 'terminal')
   assert.equal(plain.needsAttention, false)
   assert.equal(plain.subtitle, '101 · 16 分钟前')
+  assert.equal(plain.menuLabel, '101 · herdr')
 
-  // Working agent -> agent icon, host · working · relTime, no attention dot
+  // Working agent without title -> status leads before host · relTime
   const working = buildSessionRowModel({
     session: { ...baseSession, mux_session: 'corral-ihainan-3' },
     which: 'herdr corral-ihainan-3',
@@ -92,36 +117,35 @@ assert.equal(shouldShowHostsSearch(1, 0, 'dev'), true)
   assert.equal(working.iconKind, 'agent')
   assert.equal(working.needsAttention, false)
   assert.equal(working.subtitle, '1 个智能体在工作 · 101 · 16 分钟前')
+  assert.equal(working.menuLabel, '101 · herdr corral-ihainan-3')
 
-  // Waiting agent -> agent icon, attention dot = true
-  const waiting = buildSessionRowModel({
-    session: { ...baseSession, display_name: 'ZGCAI Services' },
+  // Waiting agent WITH distinct s.title -> status first, title visibly included right after status!
+  const waitingWithTitle = buildSessionRowModel({
+    session: { ...baseSession, display_name: 'ZGCAI Services', title: 'fix-auth-flow' },
     which: 'ZGCAI Services',
     agents: { waiting: 1, working: 1, done: 0, lost: false },
     stale: false,
     relCreated: '5 分钟前',
     tr,
   })
-  assert.equal(waiting.iconKind, 'agent')
-  assert.equal(waiting.needsAttention, true)
-  assert.equal(waiting.subtitle, '1 个智能体在等你 · 101 · 5 分钟前')
+  assert.equal(waitingWithTitle.iconKind, 'agent')
+  assert.equal(waitingWithTitle.needsAttention, true)
+  assert.equal(waitingWithTitle.subtitle, '1 个智能体在等你 · fix-auth-flow · 101 · 5 分钟前')
 
-  // Done agent -> agent icon, no attention dot
-  const done = buildSessionRowModel({
-    session: { ...baseSession, display_name: 'ZGCAI Services' },
+  // When s.title equals which, do not duplicate it in subtitle.
+  const sameTitle = buildSessionRowModel({
+    session: { ...baseSession, display_name: 'ZGCAI Services', title: 'ZGCAI Services' },
     which: 'ZGCAI Services',
     agents: { waiting: 0, working: 0, done: 1, lost: false },
     stale: false,
     relCreated: '25 分钟前',
     tr,
   })
-  assert.equal(done.iconKind, 'agent')
-  assert.equal(done.needsAttention, false)
-  assert.equal(done.subtitle, '1 个智能体做完了 · 101 · 25 分钟前')
+  assert.equal(sameTitle.subtitle, '1 个智能体做完了 · 101 · 25 分钟前')
 
-  // Lost or stale -> unknown state, no attention dot
+  // Lost or stale WITH distinct title -> unknown status first, title still visible.
   const staleModel = buildSessionRowModel({
-    session: baseSession,
+    session: { ...baseSession, title: 'release-check' },
     which: 'herdr',
     agents: { waiting: 2, working: 0, done: 0, lost: false },
     stale: true,
@@ -129,7 +153,18 @@ assert.equal(shouldShowHostsSearch(1, 0, 'dev'), true)
     tr,
   })
   assert.equal(staleModel.needsAttention, false)
-  assert.equal(staleModel.subtitle, '智能体状态暂时取不到 · 101 · 16 分钟前')
+  assert.equal(staleModel.subtitle, '智能体状态暂时取不到 · release-check · 101 · 16 分钟前')
+
+  // No agent status WITH distinct title -> host · title · relTime
+  const plainWithTitle = buildSessionRowModel({
+    session: { ...baseSession, persistence: 'none', title: 'cargo build --release' },
+    which: '普通终端',
+    agents: null,
+    stale: false,
+    relCreated: '3 小时前',
+    tr,
+  })
+  assert.equal(plainWithTitle.subtitle, '101 · cargo build --release · 3 小时前')
 
   // Idle agent still present in herdr workspaces -> agent icon
   assert.equal(
@@ -188,7 +223,7 @@ assert.equal(shouldShowHostsSearch(1, 0, 'dev'), true)
   assert.deepEqual(newSessionChoiceForHost({ ...host, persistence: 'none', capabilities: { herdr: 'missing', tmux: 'missing' } }), { kind: 'shell' })
 }
 
-// 4. Filtering & ordering for hosts and running sessions.
+// 4. Filtering & ordering for hosts, running sessions, and shared sessions.
 {
   const hosts = [
     { id: 1, name: 'zeta', address: '10.0.0.2', username: 'ops', last_connected_at: 300 },
@@ -205,6 +240,16 @@ assert.equal(shouldShowHostsSearch(1, 0, 'dev'), true)
   ]
   assert.deepEqual(filterRunningSessions(sessions, (s) => s.display_name || s.mux_session, 'zgcai').map((s) => s.id), ['s1'])
   assert.deepEqual(filterRunningSessions(sessions, (s) => s.display_name || s.mux_session, '230').map((s) => s.id), ['s2'])
+
+  const shared = [
+    { id: 'w1', host_name: 'shared-match', title: 'incident-report', owner_name: 'Alice', created_at: 10 },
+    { id: 'w2', host_name: 'prod-db', title: 'migration', owner_name: 'Bob', created_at: 20 },
+  ]
+  assert.deepEqual(filterSharedSessions(shared, '').map((s) => s.id), ['w1', 'w2'])
+  assert.deepEqual(filterSharedSessions(shared, 'shared-match').map((s) => s.id), ['w1'])
+  assert.deepEqual(filterSharedSessions(shared, 'bob').map((s) => s.id), ['w2'])
+  assert.deepEqual(filterSharedSessions(shared, 'MIGRATION').map((s) => s.id), ['w2'])
+  assert.deepEqual(filterSharedSessions(shared, 'no-such-term'), [])
 }
 
 // 5. End-session confirmation title includes host, label, started time, and short session id.
@@ -219,43 +264,91 @@ assert.equal(shouldShowHostsSearch(1, 0, 'dev'), true)
   assert.equal(title, '结束「101：ZGCAI Services（16 分钟前开始 · #abcdef）」？')
 }
 
-// 6. Hosts.tsx & app.css structural and behavioral contracts:
-//    - Inset grouped sections (Running, Shared, Hosts), Empty state, End-session confirmation
-//    - No permanent × button in session rows; swipe-left + long-press + desktop ⋯ wired
-//    - Host menu includes connect, newSession, edit, VS Code, delete
-//    - Preserved features: AccessTierBadge, credential_unreadable, syncHostInstallHintMuted
+// 6. Hosts.tsx, ui.tsx, CorraldDialogs.tsx & app.css structural and behavioral contracts
+//    covering review fixes 1-9 and edge cases A & B.
 {
   const hostsSrc = readSrc('../src/pages/Hosts.tsx')
+  const uiSrc = readSrc('../src/components/ui.tsx')
+  const corraldDlgSrc = readSrc('../src/components/CorraldDialogs.tsx')
   const appCss = readSrc('../src/styles/app.css')
   const i18nSrc = readSrc('../src/i18n.ts')
 
-  // Section rendering
+  // Section rendering & empty state
   assert.match(hostsSrc, /aria-labelledby="hosts-live-title"/)
   assert.match(hostsSrc, /aria-labelledby="hosts-list-title"/)
   assert.match(hostsSrc, /aria-labelledby="hosts-shared-title"/)
   assert.match(hostsSrc, /aria-labelledby="hosts-empty-title"/)
   assert.match(hostsSrc, /className="hosts-group"/)
-
-  // Empty state: single-sentence explanation + primary Add Host CTA
   assert.match(hostsSrc, /t\('hosts\.empty\.short'\)/)
   assert.match(hostsSrc, /className="btn btn-primary" href="\/hosts\/new"/)
 
-  // End session confirmation dialog (always confirmed, never direct delete, no permanent X on row)
+  // Fix 1: Multi-touch/touchcancel aborts drag, clears local offset, and is constrained by single active swipe owner
+  assert.match(hostsSrc, /const \[draggingSwipeId, setDraggingSwipeId\] = useState<string \| null>\(null\)/)
+  assert.match(hostsSrc, /const abortSwipe = \(closeOpen: boolean\)/)
+  assert.match(hostsSrc, /if \(!swipeDragging && \(dragging \|\| dragOffset !== null\)\)/)
+  assert.match(hostsSrc, /const isDraggingActive = dragging && swipeDragging && dragOffset !== null/)
+
+  // Fix 2: Always render focusable ⋯ trigger (visually hidden via is-sr-focus until focused on small touch) + Shift+F10/ContextMenu key
+  assert.match(hostsSrc, /className=\{'icon-btn hosts-row-more' \+ \(showMoreBtn \? '' : ' is-sr-focus'\)\}/)
+  assert.match(hostsSrc, /e\.key === 'ContextMenu' \|\| \(e\.shiftKey && e\.key === 'F10'\)/)
+  assert.match(appCss, /\.hosts-row-more\.is-sr-focus:not\(:focus\):not\(:focus-visible\):not\(\[aria-expanded='true'\]\)/)
+
+  // Fix 3: Popover initial focus runs once on mount ([] deps with refs), and Hosts passes stable trigger/onClose callbacks
+  const popoverStart = uiSrc.indexOf('function Popover(')
+  assert.ok(popoverStart >= 0, 'Popover definition must exist in ui.tsx')
+  const popoverSrc = uiSrc.slice(popoverStart, uiSrc.indexOf('// Toasts', popoverStart))
+  assert.match(popoverSrc, /const onCloseRef = useRef\(onClose\)/)
+  assert.match(popoverSrc, /const triggerRef = useRef\(trigger\)/)
+  assert.match(popoverSrc, /ref\.current\?\.querySelector<HTMLElement>\(PICKABLE\)\?\.focus\(\)[\s\S]*\}, \[\]\)/)
+  assert.match(hostsSrc, /trigger=\{getTrigger\}/)
+  assert.match(hostsSrc, /onClose=\{closeMenu\}/)
+
+  // Fix 4: Confirm / Dialog / Alert / DeleteHostAlert support returnFocus so cancel/confirm restores focus cleanly
+  assert.match(uiSrc, /returnFocus\?: \(\) => HTMLElement \| null/)
+  assert.match(corraldDlgSrc, /returnFocus\?: \(\) => HTMLElement \| null/)
+  assert.match(hostsSrc, /returnFocus=\{resolveReturnFocus\(returnFocus\)\}/)
+  assert.match(hostsSrc, /onSelect: \(\) => onClose\(model\.confirmLabel, getTrigger\)/)
+
+  // Fix 5: Shared sessions filtered by query, included in search threshold & noSearchMatch
+  assert.match(hostsSrc, /shouldShowHostsSearch\(hosts\?\.length \?\? 0, running\.length, q, shared\.length\)/)
+  assert.match(hostsSrc, /const shownShared = filterSharedSessions\(shared, q\)/)
+  assert.match(hostsSrc, /shownRunning\.length === 0 && shownShared\.length === 0 && shownHosts\.length === 0/)
+
+  // Fix 7: Distinguishable accessible names (host in session menu/button, owner + aria-describedby on shared link)
+  assert.match(hostsSrc, /aria-label=\{`\$\{t\('common\.more'\)\}：\$\{model\.menuLabel\}`\}/)
+  assert.match(hostsSrc, /label=\{model\.menuLabel\}\s+heading=\{model\.menuLabel\}/)
+  assert.match(hostsSrc, /aria-label=\{`\$\{s\.host_name\}\$\{s\.title \? ' · ' \+ s\.title : ''\}，\$\{t\('watch\.sharedBy', \{ owner: s\.owner_name \}\)\}`\}/)
+  assert.match(hostsSrc, /aria-describedby=\{'sh-' \+ s\.id\}/)
+
+  // Fix 8: Desktop/tablet sort always available when hosts > 0
+  assert.match(hostsSrc, /const showSort = shouldShowHostsSort\(hosts\?\.length \?\? 0, !showMoreBtn\)/)
+
+  // Fix 9: Clicking an already-open ⋯ button toggles the menu closed
+  assert.equal(
+    (hostsSrc.match(/setMenuState\(\(cur\) => \(cur \? null : \{ anchor: rect, at: 'below', sheet: false \}\)\)/g) || []).length,
+    2,
+    'both SessionRow and HostRow ⋯ buttons must toggle menuState',
+  )
+
+  // Edge case A: Long-press click suppression starts timer on touchend (Infinity while held, Date.now()+500 on release)
+  assert.match(hostsSrc, /suppressClickUntil\.current = Infinity/)
+  assert.match(hostsSrc, /suppressClickUntil\.current = Date\.now\(\) \+ LONG_PRESS_CLICK_SUPPRESS_MS/)
+
+  // Edge case B: Horizontal swipe uses shouldLockHorizontalSwipe
+  assert.match(hostsSrc, /shouldLockHorizontalSwipe\(\{ dx, dy, startX: x0, wasOpen \}\)/)
+
+  // End session confirmation dialog & preserved features
   assert.match(hostsSrc, /<Confirm[\s\S]*body=\{t\('hosts\.closeSessionConfirm'\)\}[\s\S]*confirm=\{t\('hosts\.closeSession'\)\}[\s\S]*danger/)
   assert.match(hostsSrc, /await api\('DELETE', '\/api\/sessions\/' \+ s\.id\)/)
   assert.ok(!hostsSrc.includes('live-close'), 'session rows must not render a permanent × close button')
-
-  // Touch gestures (swipe-left + long-press) and desktop/tablet ⋯ menu
   assert.match(hostsSrc, /className="hosts-swipe-end"/)
-  assert.match(hostsSrc, /LONG_PRESS_MS/)
-  assert.match(hostsSrc, /className="icon-btn hosts-row-more"/)
   assert.match(hostsSrc, /t\('hosts\.newSession'\)/)
   assert.match(hostsSrc, /<DeleteHostAlert/)
   assert.match(hostsSrc, /<AccessTierBadge/)
   assert.match(hostsSrc, /h\.credential_unreadable/)
   assert.match(hostsSrc, /syncHostInstallHintMuted\(item\.id, !!item\.install_hints_muted, hintSeq\)/)
 
-  // CSS contracts: inset divider starting from text, neutral non-monospace subtitle, 720px max-width, 44x44 add button
+  // CSS contracts
   assert.match(appCss, /\.hosts-item \+ \.hosts-item::before\s*\{[^}]*left:\s*48px;/)
   assert.match(appCss, /\.hosts-add-btn\s*\{[^}]*width:\s*44px;[^}]*height:\s*44px;/)
   assert.match(appCss, /\.hosts-wrap\s*\{[^}]*max-width:\s*calc\(720px \+ 32px\);/)

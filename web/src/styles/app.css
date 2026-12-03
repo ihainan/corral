@@ -3677,6 +3677,7 @@ details.adv > .form { margin-top: 16px; }
 }
 .hosts-search input:focus,
 .hosts-search input:focus-visible { outline: none; box-shadow: none; }
+.hosts-search input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
 .hosts-search-clear {
   flex: none;
   width: 28px;
@@ -3997,6 +3998,23 @@ details.adv > .form { margin-top: 16px; }
 @media (pointer: coarse) {
   .hosts-row-more { width: 44px; height: 44px; }
   .hosts-row-more::after { inset: 0; }
+}
+/* On small touch screens, keep the overflow trigger in the Tab/AT order without
+   cluttering rows at rest; reveal it cleanly when focused or expanded. */
+.hosts-row-more.is-sr-focus:not(:focus):not(:focus-visible):not([aria-expanded='true']) {
+  position: absolute;
+  right: 12px;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  opacity: 0;
+  pointer-events: none;
+}
+.hosts-row-more.is-sr-focus:not(:focus):not(:focus-visible):not([aria-expanded='true'])::after {
+  display: none;
 }
 
 .hosts-empty {

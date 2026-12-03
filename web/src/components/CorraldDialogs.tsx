@@ -626,11 +626,13 @@ export function CorraldRemoveAlert({
 export function DeleteHostAlert({
   host,
   codeEnabled,
+  returnFocus,
   onDeleted,
   onClose,
 }: {
   host: Host
   codeEnabled: boolean
+  returnFocus?: () => HTMLElement | null
   onDeleted: () => void
   onClose: () => void
 }) {
@@ -703,6 +705,7 @@ export function DeleteHostAlert({
           title={t('hosts.unreachableTitle', { name: host.name })}
           viewKey="unreachable"
           onClose={onClose}
+          returnFocus={returnFocus}
           live={t('hosts.unreachableBody')}
           actions={[
             { label: copiedCmd ? t('common.copied') : t('corrald.copyCmd'), onClick: () => void copyCmd() },
@@ -734,6 +737,7 @@ export function DeleteHostAlert({
         title={title}
         viewKey={`delete-${outcome.outcome}`}
         onClose={onClose}
+        returnFocus={returnFocus}
         live={body}
         actions={[
           { label: copiedCmd ? t('common.copied') : t('corrald.copyCmd'), onClick: () => void copyCmd() },
@@ -754,6 +758,7 @@ export function DeleteHostAlert({
       viewKey="delete-host"
       onClose={onClose}
       canClose={!busy}
+      returnFocus={returnFocus}
       actions={[
         { label: t('common.cancel'), onClick: onClose, disabled: busy },
         { label: t('common.delete'), tone: 'danger', onClick: () => void submit(), disabled: busy },
