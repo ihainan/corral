@@ -207,7 +207,7 @@ const endedTasks = [
 
   // Desktop/tablet: initial render with A present in rows/entries.
   const scopeBefore = resolveIdleExpandedScope({ isPhone: false, isPhoneList: false, frontTab, pick, fallbackKey: '1|herdr|pane-A' })
-  assert.equal(scopeBefore, '1|herdr|pane-A')
+  assert.equal(scopeBefore, 'session:sess-A\0pane-A')
   store.syncConversation(scopeBefore)
   store.toggle('1|herdr|pane-D')
   store.toggle('1|herdr|nested-sub-1')
@@ -215,13 +215,13 @@ const endedTasks = [
 
   // Poll misses herdr meta for A -> A disappears from rows/entries (fallbackKey/focusedEntry become null).
   const scopeDuringDrop = resolveIdleExpandedScope({ isPhone: false, isPhoneList: false, frontTab, pick, fallbackKey: null })
-  assert.equal(scopeDuringDrop, '1|herdr|pane-A', 'scope must remain stable when entry/row temporarily disappears')
+  assert.equal(scopeDuringDrop, scopeBefore, 'scope must remain stable when entry/row temporarily disappears')
   assert.equal(store.syncConversation(scopeDuringDrop), false)
   assert.deepEqual(store.effectiveFor(scopeDuringDrop), ['1|herdr|pane-D', '1|herdr|nested-sub-1'])
 
   // Poll recovers A -> still same scope, still expanded.
   const scopeAfterRecover = resolveIdleExpandedScope({ isPhone: false, isPhoneList: false, frontTab, pick, fallbackKey: '1|herdr|pane-A' })
-  assert.equal(scopeAfterRecover, '1|herdr|pane-A')
+  assert.equal(scopeAfterRecover, scopeBefore)
   assert.equal(store.syncConversation(scopeAfterRecover), false)
   assert.deepEqual(store.effectiveFor(scopeAfterRecover), ['1|herdr|pane-D', '1|herdr|nested-sub-1'])
 
@@ -266,7 +266,7 @@ const endedTasks = [
     pick: { s: 'sess-A', pane: 'pane-NEW', key: '1|herdr|pane-NEW' },
     fallbackKey: null,
   })
-  assert.equal(newScope, '1|herdr|pane-NEW')
+  assert.equal(newScope, 'session:sess-A\0pane-NEW')
 
   // Switching to the newly created conversation collapses previous expansions.
   assert.equal(store.syncConversation(newScope), true)
@@ -278,7 +278,7 @@ const endedTasks = [
   store.toggle('1|herdr|nested-sub-D')
   assert.deepEqual(store.effectiveFor(newScope), ['1|herdr|pane-D', '1|herdr|nested-sub-D'])
 
-  // Polling later delivers pane-NEW in rows -> scope stays '1|herdr|pane-NEW', no spurious reset!
+  // Polling later delivers pane-NEW in rows -> scope stays unchanged, no spurious reset!
   const afterArrivedScope = resolveIdleExpandedScope({
     isPhone: false,
     isPhoneList: false,
@@ -286,7 +286,7 @@ const endedTasks = [
     pick: { s: 'sess-A', pane: 'pane-NEW', key: '1|herdr|pane-NEW' },
     fallbackKey: '1|herdr|pane-NEW',
   })
-  assert.equal(afterArrivedScope, '1|herdr|pane-NEW')
+  assert.equal(afterArrivedScope, newScope)
   assert.equal(store.syncConversation(afterArrivedScope), false)
   assert.deepEqual(store.effectiveFor(afterArrivedScope), ['1|herdr|pane-D', '1|herdr|nested-sub-D'])
 }
@@ -318,7 +318,7 @@ const endedTasks = [
     pick: { s: 'sess-B', pane: 'ended-B', key: '1|herdr|ended-B' },
     fallbackKey: null,
   })
-  assert.equal(scopeB, '1|herdr|ended-B')
+  assert.equal(scopeB, 'session:sess-B\0ended-B')
   store.syncConversation(scopeB)
 
   // Expand live agent D's top-level and nested fold rows in persistent sidebar while on ended tab B.
@@ -335,7 +335,7 @@ const endedTasks = [
     pick: { s: 'sess-C', pane: 'ended-C', key: '1|herdr|ended-C' },
     fallbackKey: null,
   })
-  assert.equal(scopeC, '1|herdr|ended-C')
+  assert.equal(scopeC, 'session:sess-C\0ended-C')
   assert.notEqual(scopeC, scopeB)
 
   // Render-time projection and layout sync both collapse immediately.
@@ -343,12 +343,12 @@ const endedTasks = [
   assert.equal(store.syncConversation(scopeC), true)
   assert.deepEqual(store.snapshot(), [])
 
-  // Defensive fallback: even ended tabs without key/s are still distinguished by tab id;
+  // Fallbacks for ended tabs without s/pane: first by key, then by tab id;
   // only truly empty selection (no tab, no pick, no fallback) maps to null.
-  assert.notEqual(
-    resolveIdleExpandedScope({ isPhone: false, frontTab: { id: 'tab-1' } }),
-    resolveIdleExpandedScope({ isPhone: false, frontTab: { id: 'tab-2' } }),
-  )
+  assert.equal(resolveIdleExpandedScope({ isPhone: false, frontTab: { id: 'tab-1', key: '1|herdr|ended-B', s: '' } }), '1|herdr|ended-B')
+  assert.equal(resolveIdleExpandedScope({ isPhone: false, frontTab: { id: 'tab-2', key: '1|herdr|ended-C', s: '' } }), '1|herdr|ended-C')
+  assert.equal(resolveIdleExpandedScope({ isPhone: false, frontTab: { id: 'tab-1' } }), 'tab:tab-1')
+  assert.equal(resolveIdleExpandedScope({ isPhone: false, frontTab: { id: 'tab-2' } }), 'tab:tab-2')
   assert.equal(resolveIdleExpandedScope({ isPhone: false, frontTab: null, pick: null, fallbackKey: null }), null)
 }
 
@@ -375,7 +375,7 @@ const endedTasks = [
 
   // Focus right pane (right-B), expand D + nested subagent.
   const scopeRight = resolveIdleExpandedScope({ isPhone: false, frontTab: getFocusedTab(ws) })
-  assert.equal(scopeRight, '1|herdr|right-B')
+  assert.equal(scopeRight, 'session:sess-1\0right-B')
   store.syncConversation(scopeRight)
   store.toggle('1|herdr|pane-D')
   store.toggle('1|herdr|nested-sub')
@@ -384,7 +384,8 @@ const endedTasks = [
   // Click left pane (left-A) -> focus switches -> collapses.
   ws = focusGroupInWorkspace(ws, leftGroupId).state
   const scopeLeft = resolveIdleExpandedScope({ isPhone: false, frontTab: getFocusedTab(ws) })
-  assert.equal(scopeLeft, '1|herdr|left-A')
+  assert.equal(scopeLeft, 'session:sess-1\0left-A')
+  assert.notEqual(scopeLeft, scopeRight)
   assert.deepEqual(store.effectiveFor(scopeLeft), [])
   assert.equal(store.syncConversation(scopeLeft), true)
   assert.deepEqual(store.snapshot(), [])
@@ -411,7 +412,7 @@ const endedTasks = [
   assert.equal(getFocusedTab(ws).preview, true)
 
   const scopePreview = resolveIdleExpandedScope({ isPhone: false, frontTab: getFocusedTab(ws) })
-  assert.equal(scopePreview, '1|herdr|pane-A')
+  assert.equal(scopePreview, 'session:sess-A\0pane-A')
   store.syncConversation(scopePreview)
   store.toggle('1|herdr|pane-A')
   store.toggle('1|herdr|nested-A')
@@ -420,7 +421,7 @@ const endedTasks = [
   ws = pinTabInWorkspace(ws, previewTabId).state
   assert.equal(getFocusedTab(ws).preview, undefined)
   const scopePinned = resolveIdleExpandedScope({ isPhone: false, frontTab: getFocusedTab(ws) })
-  assert.equal(scopePinned, '1|herdr|pane-A')
+  assert.equal(scopePinned, scopePreview)
   assert.equal(store.syncConversation(scopePinned), false)
   assert.deepEqual(store.effectiveFor(scopePinned), ['1|herdr|pane-A', '1|herdr|nested-A'])
 
@@ -428,12 +429,12 @@ const endedTasks = [
   ws = unpinTabInWorkspace(ws, previewTabId).state
   ws = openAgentInWorkspace(
     ws,
-    { key: '1|herdr|pane-A', s: 'sess-A-reconnected', pane: 'pane-A' },
+    { key: '1|herdr|pane-A', s: 'sess-A', pane: 'pane-A' },
     'pinned',
     nextTabId,
   ).state
   const scopeReselected = resolveIdleExpandedScope({ isPhone: false, frontTab: getFocusedTab(ws) })
-  assert.equal(scopeReselected, '1|herdr|pane-A')
+  assert.equal(scopeReselected, scopePreview)
   assert.equal(store.syncConversation(scopeReselected), false)
   assert.deepEqual(store.effectiveFor(scopeReselected), ['1|herdr|pane-A', '1|herdr|nested-A'])
 
@@ -446,7 +447,8 @@ const endedTasks = [
     nextTabId,
   ).state
   const scopeReplaced = resolveIdleExpandedScope({ isPhone: false, frontTab: getFocusedTab(ws) })
-  assert.equal(scopeReplaced, '1|herdr|pane-B')
+  assert.equal(scopeReplaced, 'session:sess-B\0pane-B')
+  assert.notEqual(scopeReplaced, scopePreview)
   assert.equal(store.syncConversation(scopeReplaced), true)
   assert.deepEqual(store.snapshot(), [])
 }
@@ -468,23 +470,77 @@ const endedTasks = [
 
   // User taps a conversation on phone -> enters chat ('corral-dev') -> collapses.
   const phoneChatScope = resolveIdleExpandedScope({ isPhone: true, isPhoneList: false, frontTab: desktopTab, pick: { s: 's2', pane: 'p2', key: 'corral-dev' } })
-  assert.equal(phoneChatScope, 'corral-dev')
+  assert.equal(phoneChatScope, 'session:s2\0p2')
   assert.equal(store.syncConversation(phoneChatScope), true)
   assert.deepEqual(store.snapshot(), [])
 
   // Tablet: picker opens on 'corral-dev', expands a fold row, closes & reopens on same conversation -> stays expanded.
   store.toggle('corral-dev')
-  assert.equal(store.syncConversation('corral-dev'), false)
-  assert.deepEqual(store.effectiveFor('corral-dev'), ['corral-dev'])
+  assert.equal(store.syncConversation(phoneChatScope), false)
+  assert.deepEqual(store.effectiveFor(phoneChatScope), ['corral-dev'])
 
   // Tablet: switch tab while picker is closed -> collapses.
-  assert.equal(store.syncConversation('model-hub'), true)
-  assert.deepEqual(store.effectiveFor('model-hub'), [])
+  assert.equal(store.syncConversation('session:s3\0p3'), true)
+  assert.deepEqual(store.effectiveFor('session:s3\0p3'), [])
 
-  // Phone: back to list ('model-hub' -> null) collapses.
+  // Phone: back to list ('session:s3\0p3' -> null) collapses.
   store.toggle('model-hub')
   assert.equal(store.syncConversation(null), true)
   assert.deepEqual(store.effectiveFor(null), [])
+}
+
+// 10b. P2 (foldreset-b): URL-parsed pick { s, pane } gaining `key` on reselect keeps
+//      the exact same scope identity and does NOT collapse expanded fold rows
+//      (both phone chat reselect and desktop URL-pick -> frontTab handoff).
+{
+  const store = createIdleExpandedStore({ clearLegacy: false })
+
+  // Phone enters chat via URL /agents?s=sess-A&pane=pane-A -> pick has no key yet.
+  const urlPickScope = resolveIdleExpandedScope({
+    isPhone: true,
+    isPhoneList: false,
+    frontTab: null,
+    pick: { s: 'sess-A', pane: 'pane-A' },
+    fallbackKey: '1|herdr|pane-A',
+  })
+  assert.equal(urlPickScope, 'session:sess-A\0pane-A')
+  store.syncConversation(urlPickScope)
+  store.toggle('1|herdr|other-D')
+  store.toggle('1|herdr|nested-sub-1')
+  assert.deepEqual(store.effectiveFor(urlPickScope), ['1|herdr|other-D', '1|herdr|nested-sub-1'])
+
+  // User opens picker and re-clicks current A -> choose() populates `key` on pick.
+  const reselectedPickScope = resolveIdleExpandedScope({
+    isPhone: true,
+    isPhoneList: false,
+    frontTab: null,
+    pick: { s: 'sess-A', pane: 'pane-A', key: '1|herdr|pane-A' },
+    fallbackKey: '1|herdr|pane-A',
+  })
+  assert.equal(reselectedPickScope, urlPickScope, 'adding key to the same { s, pane } pick must keep one identity')
+  assert.equal(store.syncConversation(reselectedPickScope), false)
+  assert.deepEqual(store.effectiveFor(reselectedPickScope), ['1|herdr|other-D', '1|herdr|nested-sub-1'])
+
+  // Same stability for tmux sessions without a pane ({ s } -> { s, key }).
+  assert.equal(
+    resolveIdleExpandedScope({ isPhone: true, isPhoneList: false, pick: { s: 'sess-tmux' } }),
+    resolveIdleExpandedScope({ isPhone: true, isPhoneList: false, pick: { s: 'sess-tmux', key: 'tmux:1:main' } }),
+  )
+
+  // Desktop URL pick { s, pane } before frontTab creation -> frontTab with { s, pane, key } keeps same scope.
+  const deskBeforeTab = resolveIdleExpandedScope({
+    isPhone: false,
+    isPhoneList: false,
+    frontTab: null,
+    pick: { s: 'sess-A', pane: 'pane-A' },
+  })
+  const deskWithTab = resolveIdleExpandedScope({
+    isPhone: false,
+    isPhoneList: false,
+    frontTab: { id: 't1', key: '1|herdr|pane-A', s: 'sess-A', pane: 'pane-A' },
+    pick: { s: 'sess-A', pane: 'pane-A', key: '1|herdr|pane-A' },
+  })
+  assert.equal(deskWithTab, deskBeforeTab)
 }
 
 // 11. Source wiring guards: single authoritative scope from AgentsChat via context,

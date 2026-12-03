@@ -549,17 +549,19 @@ function scopeFromSessionPane(s?: string, pane?: string): string | null {
 export function resolveIdleExpandedScope(input: IdleExpandedScopeInput): string | null {
   if (input.isPhoneList) return null
   if (!input.isPhone && input.frontTab) {
+    // (Session + pane first: a pick parsed from the URL has no key yet and
+    // gains one on reselect; the same conversation must keep one identity.)
     const t = input.frontTab
-    if (t.key) return t.key
     const sp = scopeFromSessionPane(t.s, t.pane)
     if (sp) return sp
+    if (t.key) return t.key
     if (t.id) return `tab:${t.id}`
   }
   if (input.pick) {
     const p = input.pick
-    if (p.key) return p.key
     const sp = scopeFromSessionPane(p.s, p.pane)
     if (sp) return sp
+    if (p.key) return p.key
   }
   if (input.fallbackKey) return input.fallbackKey
   return null
