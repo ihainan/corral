@@ -68,13 +68,11 @@ for (const hit of ['.desk-col-menu', '[role="menu"]', '[role="menuitem"]', 'butt
   )
 }
 
-// 6. Verify Hosts.tsx and Recordings.tsx record pointerdown pointerType and gate both click and dblclick by input type.
+// 6. Verify Recordings.tsx records pointerdown pointerType and gates both click and dblclick by input type,
+// and Hosts.tsx uses the unified single-tap/single-click inset grouped list across all viewports.
 const hostsSrc = readSrc('../src/pages/Hosts.tsx')
-assert.match(hostsSrc, /title=\{t\(coarse \? 'hosts\.rowHintTouch' : 'hosts\.rowHint'\)\}/)
-assert.match(hostsSrc, /onPointerDown=\{\(e\) => \{\s*rowPointerType\.current = e\.pointerType \|\| null\s*\}\}/)
-assert.match(hostsSrc, /shouldActivateDeskRowOnClick\(e\.target, coarse, pt\) && busyHost !== h\.id/)
-assert.match(hostsSrc, /shouldActivateDeskRowOnDoubleClick\(coarse, pt\) && busyHost !== h\.id/)
-assert.match(hostsSrc, /<td className="desk-col-menu" onClick=\{\(e\) => e\.stopPropagation\(\)\} onDoubleClick=\{\(e\) => e\.stopPropagation\(\)\}>/)
+assert.match(hostsSrc, /className="hosts-row-hit"/)
+assert.ok(!hostsSrc.includes('desk-table'), 'Hosts.tsx should use the unified grouped list, not desk-table')
 
 const recSrc = readSrc('../src/pages/Recordings.tsx')
 assert.match(recSrc, /title=\{t\(coarse \? 'rec\.rowHintTouch' : 'rec\.rowHint'\)\}/)
