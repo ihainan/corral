@@ -511,7 +511,7 @@ export function conversationRunningItems(
   convoRunning: RunningTaskLike[] | undefined,
   agentTasks: RowTask[] | undefined,
 ): RunningTaskLike[] {
-  const cliFromTasks = (agentTasks ?? []).filter((x) => x.kind === 'agent' && !!x.agent)
+  const cliFromTasks = (agentTasks ?? []).filter((x) => x.kind === 'agent' && !!x.agent && x.live !== false)
   const promotedByTask = new Map<string, RowTask[]>()
   for (const x of cliFromTasks) {
     if (!x.task) continue

@@ -153,7 +153,7 @@ export function rowTasks(agents?: BgAgentLike[], cmds?: RowCmds): RowTask[] | un
 // - cliAgents: recognized background CLI subagents (hung as child rows with their CLI icon)
 // - bgCmds: plain background commands (hung as child rows with a terminal icon, read-only)
 // - bgTasks: remaining background tasks such as native non-CLI Task subagents
-export function splitRowTasks(tasks?: RowTask[]): { cliAgents: RowTask[]; bgCmds: RowTask[]; bgTasks: RowTask[] } {
+export function splitRowTasks(tasks?: readonly RowTask[]): { cliAgents: RowTask[]; bgCmds: RowTask[]; bgTasks: RowTask[] } {
   const cliAgents: RowTask[] = []
   const bgCmds: RowTask[] = []
   const bgTasks: RowTask[] = []
@@ -163,6 +163,192 @@ export function splitRowTasks(tasks?: RowTask[]): { cliAgents: RowTask[]; bgCmds
     else bgTasks.push(x)
   }
   return { cliAgents, bgCmds, bgTasks }
+}
+
+// Single source of truth for running background command count, shared by the
+// conversation header ("后台命令 N" / "{n} background commands"), parent row
+// fold buttons across desktop/phone/tablet lists, and row hover tooltips.
+// Combines live `cmd` items in `tasks` with host-scanned `cmds` (preserving
+// host-truncated overflow beyond the 8 entries in `cmds.list`), while
+// excluding ended/failed commands (`live === false`) and commands already
+// promoted to a live background CLI subagent.
+export function runningBgCmdCount(cmds?: RowCmds, tasks?: readonly RowTask[]): number {
+  const { cliAgents, bgCmds } = splitRowTasks(tasks)
+  const ownedTaskIds = new Set<string>()
+  for (const a of cliAgents) {
+    if (a.live !== false && a.task) ownedTaskIds.add(a.task)
+  }
+  const liveCmdIds = new Set<string>()
+  const endedCmdIds = new Set<string>()
+  let liveCmdFromTasks = 0
+  for (const c of bgCmds) {
+    if (c.live === false) {
+      if (c.id) endedCmdIds.add(c.id)
+    } else if (!c.id || !ownedTaskIds.has(c.id)) {
+      if (c.id) liveCmdIds.add(c.id)
+      liveCmdFromTasks++
+    }
+  }
+  if (!cmds || cmds.n <= 0) return liveCmdFromTasks
+
+  const listIds = new Set<string>()
+  let extraFromList = 0
+  let removedFromList = 0
+  for (const c of cmds.list) {
+    if (c.task) {
+      listIds.add(c.task)
+      if (ownedTaskIds.has(c.task) || endedCmdIds.has(c.task)) {
+        removedFromList++
+        continue
+      }
+      if (!liveCmdIds.has(c.task)) {
+        liveCmdIds.add(c.task)
+        extraFromList++
+      }
+    } else if (liveCmdFromTasks === 0) {
+      extraFromList++
+    }
+  }
+
+  if (cmds.list.length === 0 && !cmds.tasks?.length) {
+    return Math.max(liveCmdFromTasks, cmds.n)
+  }
+
+  let overflow = 0
+  if (cmds.tasks?.length) {
+    const seenOverflow = new Set<string>()
+    for (const id of cmds.tasks) {
+      if (!id || listIds.has(id) || liveCmdIds.has(id) || ownedTaskIds.has(id) || endedCmdIds.has(id) || seenOverflow.has(id)) {
+        continue
+      }
+      seenOverflow.add(id)
+      overflow++
+    }
+  } else if (cmds.n > cmds.list.length) {
+    overflow = cmds.n - cmds.list.length
+  }
+
+  const combined = liveCmdFromTasks + extraFromList + overflow
+  const floorFromN = Math.max(0, cmds.n - removedFromList)
+  return tasks?.length ? combined : Math.max(combined, floorFromN)
+}
+
+export interface ParentChildCounts {
+  /** Number shown on the parent fold button: nested subagents (any status) + running background tasks. */
+  count: number
+  /** Nested subagent rows under this parent (regardless of status). */
+  subagentCount: number
+  /** Running background CLI subagents (`live !== false`). */
+  runningCliCount: number
+  /** Running background commands (`live !== false`, including host-truncated overflow). */
+  runningCmdCount: number
+  /** Total running background tasks (`runningCliCount + runningCmdCount`). */
+  runningBgCount: number
+  /** Ended/failed background commands (`live === false`). */
+  endedCmdCount: number
+  /** Ended/failed background CLI subagents (`live === false`). */
+  endedCliCount: number
+  /** Total ended/failed background tasks (`endedCmdCount + endedCliCount`). */
+  endedBgCount: number
+  /** Whether the parent fold button should be rendered (true even when `count === 0` if ended tasks exist). */
+  hasToggle: boolean
+}
+
+// Running background task count (running CLI subagents + running background
+// commands) for an agent row, sharing runningBgCmdCount with the conversation header.
+export function runningBgTaskCount(row: Pick<ConvoListRow, 'cmds' | 'tasks'>): number {
+  const { cliAgents } = splitRowTasks(row.tasks)
+  let runningCliCount = 0
+  for (const a of cliAgents) {
+    if (a.live !== false) runningCliCount++
+  }
+  return runningCliCount + runningBgCmdCount(row.cmds, row.tasks)
+}
+
+// Single source of truth for a parent row's fold-button count and toggle visibility
+// across desktop sidebar, phone list, and tablet picker.
+export function parentChildCounts(
+  row: Pick<ConvoListRow, 'cmds' | 'tasks'>,
+  nestedChildCount = 0,
+): ParentChildCounts {
+  const subagentCount = Math.max(0, nestedChildCount)
+  const { cliAgents, bgCmds } = splitRowTasks(row.tasks)
+  let runningCliCount = 0
+  let endedCliCount = 0
+  for (const a of cliAgents) {
+    if (a.live === false) endedCliCount++
+    else runningCliCount++
+  }
+  let endedCmdCount = 0
+  for (const c of bgCmds) {
+    if (c.live === false) endedCmdCount++
+  }
+  const runningCmdCount = runningBgCmdCount(row.cmds, row.tasks)
+  const runningBgCount = runningCliCount + runningCmdCount
+  const endedBgCount = endedCliCount + endedCmdCount
+  const count = subagentCount + runningBgCount
+  const hasToggle = count > 0 || endedBgCount > 0
+  return {
+    count,
+    subagentCount,
+    runningCliCount,
+    runningCmdCount,
+    runningBgCount,
+    endedCmdCount,
+    endedCliCount,
+    endedBgCount,
+    hasToggle,
+  }
+}
+
+export type ParentToggleTranslator = (key: I18nKey, params?: Record<string, string | number>) => string
+
+// Builds accurate aria-label and title strings for a parent row's fold button,
+// including arrow-only buttons when only ended background tasks remain (count === 0).
+export function parentToggleLabels(
+  counts: ParentChildCounts,
+  collapsed: boolean,
+  tr: ParentToggleTranslator,
+): { ariaLabel: string; title: string } {
+  if (counts.count === 0 && counts.endedBgCount > 0) {
+    const onlyCmds = counts.endedCmdCount > 0 && counts.endedCliCount === 0
+    const n = onlyCmds ? counts.endedCmdCount : counts.endedBgCount
+    const key: I18nKey = onlyCmds
+      ? collapsed
+        ? n === 1
+          ? 'convo.lineage.expandEndedCmd1'
+          : 'convo.lineage.expandEndedCmds'
+        : n === 1
+          ? 'convo.lineage.collapseEndedCmd1'
+          : 'convo.lineage.collapseEndedCmds'
+      : collapsed
+        ? n === 1
+          ? 'convo.lineage.expandEndedTask1'
+          : 'convo.lineage.expandEndedTasks'
+        : n === 1
+          ? 'convo.lineage.collapseEndedTask1'
+          : 'convo.lineage.collapseEndedTasks'
+    const label = tr(key, { n })
+    return { ariaLabel: label, title: label }
+  }
+  if (counts.subagentCount === 0 && counts.runningCliCount === 0 && counts.runningCmdCount > 0) {
+    const n = counts.count
+    const ariaKey: I18nKey = collapsed
+      ? n === 1
+        ? 'convo.lineage.expandRunningCmd1'
+        : 'convo.lineage.expandRunningCmds'
+      : n === 1
+        ? 'convo.lineage.collapseRunningCmd1'
+        : 'convo.lineage.collapseRunningCmds'
+    return {
+      ariaLabel: tr(ariaKey, { n }),
+      title: n === 1 ? tr('convo.bgCmds1') : tr('convo.bgCmds', { n }),
+    }
+  }
+  return {
+    ariaLabel: tr('convo.lineage.toggleChildren'),
+    title: tr('convo.lineage.subCount', { n: counts.count }),
+  }
 }
 
 // hasBgCli reports whether a row has recognized background CLI subagents running.

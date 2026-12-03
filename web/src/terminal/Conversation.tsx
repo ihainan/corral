@@ -9,7 +9,7 @@ import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/Settings'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
-import { allChildrenByParent, asHeld, buildAgentGroups, childProgressOf, dayStart, FOLDED, foldAt, hasBgCli, IDLE_CHILDREN_KEEP, idleFoldKey, idleFoldLabelKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, showMobileChildProgress, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
+import { allChildrenByParent, asHeld, buildAgentGroups, childProgressOf, dayStart, FOLDED, foldAt, hasBgCli, IDLE_CHILDREN_KEEP, idleFoldKey, idleFoldLabelKey, isLiveBlocked, listOrder, mergeAndSortChildren, parentChildCounts, parentToggleLabels, pinned, rowMatchesQuery, runningBgCmdCount, showMobileChildProgress, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type ConvoListRow, type OrderOpts, type ParentChildCounts, type RowCmds, type RowTask } from './agentOrder'
 import { resolvePaneHeader } from './agentTabPolicy'
 import { agentStatusMark, buildWorkItems, conversationRunningItems, filterHostCmds, isHostTitleCut, resolveBgCmdPanel, stampAgeMs, type BgCmdExitInfo, type RedirectFile } from './sideState'
 import { bgTaskState, formatBgTaskTime, formatBgTaskTipTime } from './bgTaskFormat'
@@ -912,6 +912,7 @@ export function ConversationView({
     () => (agent?.cmds && agent.status !== 'blocked' ? filterHostCmds(agent.cmds, runningItems) : undefined),
     [agent?.cmds, agent?.status, runningItems],
   )
+  const hostCmdCount = runningBgCmdCount(hostCmds)
   const hostCmd = (id: string): ConvoRunning | undefined => {
     const c = hostCmds?.list.find((x) => x.task === id)
     return c && { id, kind: 'cmd', what: c.desc || c.title || '', cmd: c.title || undefined, cmd_cut: isHostTitleCut(c.title) || undefined, fromHost: true, out: c.out, ts: c.since ? new Date(c.since).toISOString() : undefined }
@@ -1953,7 +1954,7 @@ export function ConversationView({
   if (working && lastUser && now >= lastUser && !compactIdle) workedFor = duration(now - lastUser)
   if (answered && waits) status = t('convo.answered')
   if (agent?.bg) status = t(agent.bg === 'running' ? 'convo.status.bg' : agent.bg === 'stale' ? 'convo.status.bgStale' : 'convo.status.working')
-  else if (hostCmds) status = hostCmds.n > 1 ? t('convo.bgCmds', { n: hostCmds.n }) : t('convo.bgCmds1')
+  else if (hostCmdCount > 0) status = hostCmdCount > 1 ? t('convo.bgCmds', { n: hostCmdCount }) : t('convo.bgCmds1')
   else if (compacting && working) status = t('convo.status.compacting')
   // (Its name as the list names its row — the workspace's or pane's name first, the
   // session's title under it — so the bar and the list say one thing: 11-13, the
@@ -2328,10 +2329,10 @@ export function ConversationView({
               </>
             )
             // (Commands left in the background: single command opens the unified read-only panel directly; multiple open the Info tab/card.)
-            return hostCmds && !agent?.bg && !convo.failing && !stop && convo.of && convo.status === 'ready' ? (
-              <button type="button" className={cls + ' is-act'} data-card-toggle aria-haspopup="dialog" aria-expanded={hostCmds.n === 1 && hostCmds.list.length === 1 ? !!bgCmd : dockable ? dockOpen && dockTab === 'info' : !!card} title={t('convo.bgCmdsShow')}
+            return hostCmds && hostCmdCount > 0 && !agent?.bg && !convo.failing && !stop && convo.of && convo.status === 'ready' ? (
+              <button type="button" className={cls + ' is-act'} data-card-toggle aria-haspopup="dialog" aria-expanded={hostCmdCount === 1 && hostCmds.list.length === 1 ? !!bgCmd : dockable ? dockOpen && dockTab === 'info' : !!card} title={t('convo.bgCmdsShow')}
                 onClick={() => {
-                  if (hostCmds.n === 1 && hostCmds.list.length === 1) {
+                  if (hostCmdCount === 1 && hostCmds.list.length === 1) {
                     const c = hostCmds.list[0]
                     const workCmds = work.filter((x) => x.kind === 'cmd')
                     const hit =
@@ -3498,11 +3499,12 @@ function BgPanel({
 // Commands an agent left running in the background, said beside where it
 // is: how many, and, held over, which and for how long.
 export function BgCmds({ cmds }: { cmds: RowCmds }) {
+  const n = runningBgCmdCount(cmds)
   const hint = cmds.list.map((c) => [c.desc || c.title || t('convo.bgCmd'), c.since ? t('convo.bgCmdFor', { for: duration(Math.max(Date.now() - c.since, 0)) }) : ''].filter(Boolean).join(' · '))
-  if (cmds.n > cmds.list.length) hint.push(t('convo.bgCmdsMore', { n: cmds.n - cmds.list.length }))
+  if (n > cmds.list.length) hint.push(t('convo.bgCmdsMore', { n: n - cmds.list.length }))
   return (
     <span className="convo-list-cmds" title={hint.join('\n')}>
-      {t(cmds.n === 1 ? 'convo.bgCmds1' : 'convo.bgCmds', { n: cmds.n })}
+      {t(n === 1 ? 'convo.bgCmds1' : 'convo.bgCmds', { n })}
     </span>
   )
 }
@@ -5945,10 +5947,11 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
             </div>
           )
         }
-        const renderRow = (r: ConvoListRow, sub?: { count: number; collapsed: boolean; dot: string; onToggle: () => void }, progressKids?: ConvoListRow[]) => {
+        const renderRow = (r: ConvoListRow, sub?: { counts: ParentChildCounts; count: number; collapsed: boolean; dot: string; onToggle: () => void }, progressKids?: ConvoListRow[]) => {
           const isChild = r.nestDepth === 1
           const isNestedVisual = !!g.tree || isChild
           const { cliAgents, bgCmds, bgTasks: otherTasks } = splitRowTasks(r.tasks)
+          const liveCliCount = cliAgents.filter((a) => a.live !== false).length
           const hasBgWork = !!r.cmds || cliAgents.length > 0 || bgCmds.some((c) => c.live !== false)
           // (Its state by one mark — shared with the top agent tabs via agentStatusMark.)
           const failed = r.status === 'done' && !r.bg ? r.failed : undefined
@@ -5978,7 +5981,8 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
           // (Words typed to it and not sent, it not in front: "Draft" where its time was, a pencil
           // before — as a chat app marks one; no more weight than its time had. Doc UI item 20, 11-26.)
           const drafted = !r.current && hasAgentDraft(r.key)
-          const mobileProgress = showPhoneProgress && !isChild ? childProgressOf(progressKids ?? [], cliAgents.length) : null
+          const mobileProgress = showPhoneProgress && !isChild ? childProgressOf(progressKids ?? [], liveCliCount) : null
+          const subLabels = sub ? parentToggleLabels(sub.counts, sub.collapsed, t) : null
           const whenEl =
             since || bgWords || drafted || mobileProgress || (!flat && mark) ? (
               <span className="convo-list-when">
@@ -6102,8 +6106,9 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                       pill at the row's end stays, for the keyboard, shown when focused.) */}
                   {flat && sub && (
                     <span
-                      className={'convo-list-kids' + (sub.collapsed ? ' is-collapsed' : '')}
+                      className={'convo-list-kids' + (sub.collapsed ? ' is-collapsed' : '') + (sub.count === 0 ? ' is-icon-only' : '')}
                       aria-hidden="true"
+                      title={subLabels?.title}
                       onClick={(e) => {
                         e.preventDefault()
                         e.stopPropagation()
@@ -6113,7 +6118,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                     >
                       {sub.dot && <span className={'convo-list-gdot is-' + sub.dot} />}
                       {sub.collapsed ? <ChevronRight size={11} /> : <ChevronDown size={11} />}
-                      {sub.count}
+                      {sub.count > 0 && sub.count}
                     </span>
                   )}
                   {flat && whereText && <span className="convo-list-where"><span className="convo-list-where-t">{whereText}</span></span>}
@@ -6151,18 +6156,18 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                     <MoreHorizontal size={16} aria-hidden="true" />
                   </button>
                 )}
-                {sub && (
+                {sub && subLabels && (
                   <button
                     type="button"
-                    className={'convo-list-subpill' + (sub.collapsed ? ' is-collapsed' : '')}
+                    className={'convo-list-subpill' + (sub.collapsed ? ' is-collapsed' : '') + (sub.count === 0 ? ' is-icon-only' : '')}
                     aria-expanded={!sub.collapsed}
-                    aria-label={t('convo.lineage.toggleChildren')}
-                    title={t('convo.lineage.subCount', { n: sub.count })}
+                    aria-label={subLabels.ariaLabel}
+                    title={subLabels.title}
                     onClick={sub.onToggle}
                   >
                     {sub.dot && <span className={'convo-list-gdot is-' + sub.dot} aria-hidden="true" />}
                     {sub.collapsed ? <ChevronRight size={11} aria-hidden="true" /> : <ChevronDown size={11} aria-hidden="true" />}
-                    <span>{sub.count}</span>
+                    {sub.count > 0 && <span>{sub.count}</span>}
                   </button>
                 )}
               </span>
@@ -6289,7 +6294,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
             const allKids = childMap.get(r.key) ?? kidsInList
             const progressKids = allKidsByParent.get(r.key)
             const { cliAgents, bgCmds } = splitRowTasks(r.tasks)
-            const totalKids = kidsInList.length + cliAgents.length + bgCmds.length
+            const subCounts = parentChildCounts(r, kidsInList.length)
             const isParentCollapsed = !query.trim() && parentFolded.includes(r.key)
             const isIdleOpen = idleExpanded.includes(r.key)
             const rawVisibleTasks = visibleChildTasks(r, query, isParentCollapsed, matchQuery)
@@ -6313,8 +6318,8 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
               <Fragment key={r.key}>
                 {renderRow(
                   r,
-                  totalKids > 0
-                    ? { count: totalKids, collapsed: isParentCollapsed, dot: subDot, onToggle: () => toggleParentFolded(r.key) }
+                  subCounts.hasToggle
+                    ? { counts: subCounts, count: subCounts.count, collapsed: isParentCollapsed, dot: subDot, onToggle: () => toggleParentFolded(r.key) }
                     : undefined,
                   progressKids,
                 )}
@@ -6503,6 +6508,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
         const tipStatusTone = tipMark
         const tipParent = tipRow.parentKey ? rows.find((p) => p.key === tipRow.parentKey)?.title : ''
         const cmds = tipRow.cmds?.list ?? []
+        const tipLiveCmdCount = runningBgCmdCount(tipRow.cmds, tipRow.tasks)
         // (More of it, doc UI item 9, 11-24: what it is at — the step under way, or how its answer begins —, the
         // model that answered, why its turn failed. What waits on the person is said above already.)
         const tipGlance = tipRow.status !== 'blocked' ? (tipRow.glance?.() ?? '') : ''
@@ -6594,7 +6600,9 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                     <span>{c.desc || c.title || '?'}</span>
                   </div>
                 ))}
-                {cmds.length > 3 && <div className="convo-row-tip-more">{t('convo.rowTip.moreCmds', { n: cmds.length - 3 })}</div>}
+                {cmds.length > 0 && tipLiveCmdCount > Math.min(cmds.length, 3) && (
+                  <div className="convo-row-tip-more">{t('convo.rowTip.moreCmds', { n: tipLiveCmdCount - Math.min(cmds.length, 3) })}</div>
+                )}
               </div>
             )}
           </div>

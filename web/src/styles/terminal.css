@@ -2706,6 +2706,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 }
 .convo-list-subpill:hover { background: color-mix(in srgb, var(--term-fg) 12%, transparent); color: var(--term-fg); }
 .convo-list-subpill.is-collapsed { color: var(--term-fg-2); }
+.convo-list-subpill.is-icon-only { justify-content: center; }
 .convo-list-subpill:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: -2px; }
 .convo-list-parent-ref {
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -3068,6 +3069,8 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   .convo-list-actions { top: 8px; right: 10px; }
   .convo-list-subpill { position: relative; height: 22px; padding: 0 8px; }
   .convo-list-subpill::after { content: ''; position: absolute; inset: -10px -6px; }
+  .convo-list-subpill.is-icon-only { min-width: 24px; }
+  .convo-list-subpill.is-icon-only::after { inset: -11px -10px; }
 }
 /* A row's "more" button (the side list's) and subagent fold pill: over the
    row's end, by its first line. The subagent pill stays fixed at the right
@@ -4316,6 +4319,7 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
 }
 .convo-list-kids:hover { background: color-mix(in srgb, var(--term-fg) 12%, transparent); color: var(--term-fg); }
 .convo-list-kids.is-collapsed { color: var(--term-fg-2); }
+.convo-list-kids.is-icon-only { justify-content: center; min-width: 18px; }
 /* Its end: the menu button over its time (the time in its hover card), the fold
    pill only for the keyboard, shown when focused. */
 .convo-list-groups.is-flat .convo-list-actions { top: 6px; right: 6px; }
@@ -4372,6 +4376,8 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   .convo-list-groups.is-flat .convo-list-item.has-menu:is(:has(:focus-visible), .is-menu):not(:has(.convo-list-subpill:focus-visible)) .convo-list-when-t { opacity: 1; }
   .convo-list-kids { position: relative; height: 22px; padding: 0 6px; }
   .convo-list-kids::after { content: ''; position: absolute; inset: -11px -6px; }
+  .convo-list-kids.is-icon-only { min-width: 22px; }
+  .convo-list-kids.is-icon-only::after { inset: -11px -11px; }
 }
 
 /* Read-only agent notice bar in place of the composer (e.g. pi phase 1). */
