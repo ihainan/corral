@@ -644,9 +644,9 @@ const appCssSource = readFileSync(
   const css = appCssSource.slice(inpageStart, inpageEnd)
   assert.ok(css.includes('width: min(400px,'), 'Desktop & tablet landscape card width is 400px (within 380-420px)')
   assert.ok(
-    css.includes('background: var(--surface);') &&
+    css.includes('background: var(--alert-surface);') &&
       css.includes('border: 1px solid var(--line-strong);') &&
-      css.includes('box-shadow: var(--shadow-pop);') &&
+      css.includes('box-shadow: var(--shadow-alert);') &&
       !css.includes('--inpage-tone') &&
       !css.includes('var(--ok)'),
     'Neutral popover surface & border with no status background/border tinting and no green done styling',
