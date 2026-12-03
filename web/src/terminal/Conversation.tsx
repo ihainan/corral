@@ -11,7 +11,7 @@ import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { allChildrenByParent, asHeld, buildAgentGroups, childProgressOf, dayStart, FOLDED, foldAt, formatIdleFoldLabel, hasRunningBgWork, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, showMobileChildProgress, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
 import { resolvePaneHeader } from './agentTabPolicy'
-import { agentStatusMark, buildWorkItems, conversationRunningItems, createOpenTaskRegistry, filterHostCmds, isHostTitleCut, parentChildCounts, parentToggleLabels, resolveAgentBgTasks, resolveBgCmdPanel, shouldKeepBgSheetOpen, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
+import { agentStatusMark, buildWorkItems, conversationRunningItems, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, isHostTitleCut, parentChildCounts, parentToggleLabels, resolveAgentBgTasks, resolveBgCmdPanel, shouldKeepBgSheetOpen, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
 import { bgTaskState, formatBgTaskTime, formatBgTaskTipTime } from './bgTaskFormat'
 import { copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
 import { setSuppressedAlertTargets } from '../components/inPageAlertSuppress'
@@ -767,12 +767,14 @@ export function ConversationView({
       const el = e.target as HTMLInputElement | null
       if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && !el.classList.contains('xterm-helper-textarea') && el.value && !el.closest('.list-search')) return
       const q = shownQuery.current
+      const sideRows = sideRef.current?.rows ?? []
+      const curKey = sideRows.find((r) => r.current)?.key ?? null
       const list = listOrder(
-        (sideRef.current?.rows ?? []).filter((r) => !q.trim() || matchQuery(q, r.title, r.where, r.program, r.projectKey, r.sessionGroup)),
+        sideRows.filter((r) => !q.trim() || matchQuery(q, r.title, r.where, r.program, r.projectKey, r.sessionGroup)),
         {
           ...orderRef.current,
           collapsedParents: q.trim() ? undefined : keptNames(SIDE_PARENT_FOLD_KEY),
-          expandedIdleParents: q.trim() ? undefined : keptNames(SIDE_IDLE_OPEN_KEY),
+          expandedIdleParents: q.trim() ? undefined : idleExpandedStore.effectiveFor(curKey),
           foldIdleChildren: !q.trim(),
         },
       )
@@ -5643,7 +5645,22 @@ function stamp(r: ConvoListRow, now: number): string {
 const SIDE_OPEN_KEY = 'corral.convo.sideOpen'
 const SIDE_FOLD_KEY = 'corral.convo.sideFold'
 const SIDE_PARENT_FOLD_KEY = 'corral.convo.parentFold'
+// Legacy localStorage key cleared once on page load; idle-fold expansion now
+// lives strictly in memory and collapses automatically on conversation switch.
 const SIDE_IDLE_OPEN_KEY = 'corral.convo.idleOpen'
+const idleExpandedStore = createIdleExpandedStore({ legacyKey: SIDE_IDLE_OPEN_KEY })
+
+export function syncIdleExpandedConversation(conversationKey: string | null): void {
+  idleExpandedStore.syncConversation(conversationKey)
+}
+
+function useIdleExpanded(currentKey: string | null): readonly string[] {
+  useSyncExternalStore(idleExpandedStore.subscribe, idleExpandedStore.snapshot, idleExpandedStore.snapshot)
+  useLayoutEffect(() => {
+    idleExpandedStore.syncConversation(currentKey)
+  }, [currentKey])
+  return idleExpandedStore.effectiveFor(currentKey)
+}
 // Which agents' background tasks are opened out under their rows (UI item 8): kept on this device.
 const SIDE_TASKS_OPEN_KEY = 'corral.convo.tasksOpen'
 const TASKS_SHOWN = 6 // listed opened out, before "N more"
@@ -5780,15 +5797,16 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
   const [folded, setFoldedNow] = useState<string[]>(() => keptNames(SIDE_FOLD_KEY))
   // Which parent rows have their nested children folded shut.
   const [parentFolded, setParentFoldedNow] = useState<string[]>(() => keptNames(SIDE_PARENT_FOLD_KEY))
-  // Which expanded parent rows have their excess idle children expanded out.
-  const [idleExpanded, setIdleExpandedNow] = useState<string[]>(() => keptNames(SIDE_IDLE_OPEN_KEY))
-  // Keep fold/expand states synced with localStorage across mounted tabs/lists
+  // Which parent/nested rows have their finished children expanded out (memory only;
+  // automatically collapses when switching conversations).
+  const currentKey = rows.find((r) => r.current)?.key ?? null
+  const idleExpanded = useIdleExpanded(currentKey)
+  // Keep fold states synced with localStorage across mounted tabs/lists
   // so switching to a previously mounted agent tab never restores stale state.
   useEffect(() => {
     const unsubs = [
       subscribeKeptNames(SIDE_FOLD_KEY, setFoldedNow),
       subscribeKeptNames(SIDE_PARENT_FOLD_KEY, setParentFoldedNow),
-      subscribeKeptNames(SIDE_IDLE_OPEN_KEY, setIdleExpandedNow),
     ]
     return () => {
       for (const unsub of unsubs) unsub()
@@ -5865,7 +5883,9 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
       return next
     })
   const toggleParentFolded = (key: string) => setParentFoldedNow(toggleKeptName(SIDE_PARENT_FOLD_KEY, key))
-  const toggleIdleExpanded = (key: string) => setIdleExpandedNow(toggleKeptName(SIDE_IDLE_OPEN_KEY, key))
+  const toggleIdleExpanded = (key: string) => {
+    idleExpandedStore.toggle(key)
+  }
   // What it is searched for (by its title, where it is, its program, project or session): the
   // rest goes, and no group is folded.
   const [own, setOwn] = useState('')
@@ -5900,7 +5920,6 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
   const shownRows = (el: Element) => [...(el.closest('.convo-side, .convo-picker, .agents-chat-pick')?.querySelectorAll<HTMLButtonElement>('button.convo-list-row[data-row]') ?? [])]
   // (Where its rows are found from: its toolbar, there from the first draw — words pasted in, or given, mark too. Review of 11-23.)
   const toolbarRef = useRef<HTMLDivElement>(null)
-  const currentKey = rows.find((r) => r.current)?.key ?? null
   const currentKeyRef = useRef(currentKey)
   currentKeyRef.current = currentKey
   useLayoutEffect(() => {
@@ -7246,6 +7265,9 @@ export function AgentSidePane({
   // block: 'nearest'. Sidebar clicks call holdSideScroll() so scrollTop stays
   // rock-solid under the pointer.
   const currentKey = rows.find((r) => r.current)?.key ?? null
+  useLayoutEffect(() => {
+    if (active) idleExpandedStore.syncConversation(currentKey)
+  }, [active, currentKey])
   const revealedRef = useRef<{ shown: boolean; key: string | null }>({ shown: false, key: null })
   useLayoutEffect(() => {
     if (!sideShown) {

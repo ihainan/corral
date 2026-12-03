@@ -34,7 +34,7 @@ import { type CodexRewind, ForkDialog, LinkParentDialog, type LinkPane, RenameDi
 import { isRewindIdle } from '../terminal/rewindIdle'
 import { rewindEditedFiles } from '../terminal/rewindFiles'
 import { agentWho, ChimeCounter, chime, countsOf } from '../terminal/chime'
-import { AgentList, AgentSidePane, SEARCH_FROM, CODEX_EFFORTS, ComposerModelSlot, ConversationView, glanceOf, holdSideScroll, waitKindOfKept, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
+import { AgentList, AgentSidePane, SEARCH_FROM, CODEX_EFFORTS, ComposerModelSlot, ConversationView, glanceOf, holdSideScroll, syncIdleExpandedConversation, waitKindOfKept, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
 import { formatAgentTargetKey } from '../components/inPageAlertSuppress'
 import { canSwitchEffort, canSwitchModel, isOpenCodeModelPendingSession } from '../terminal/modelChipPolicy'
 import { saveTranslateConfig, useTranslateConfig } from '../terminal/thoughtTranslate'
@@ -1635,6 +1635,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
 
   const wbOn = wb && !!bar && !stack
   const focusedKey = focusedEntry?.key ?? null
+  const idleScopeKey = stack && screen === 'list' ? null : focusedKey
+  useLayoutEffect(() => {
+    if (active) syncIdleExpandedConversation(idleScopeKey)
+  }, [active, idleScopeKey])
   const splitKeysSig = isSplitVisible
     ? visibleGroups
         .map((g) => groupEntries.get(g.id)?.key ?? '')
