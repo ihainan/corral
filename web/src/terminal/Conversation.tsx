@@ -6221,7 +6221,8 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                 onKeyDown={rowNav}
               >
                 {canCollapse ? (
-                  <ChevronDown size={14} className="convo-idle-fold-chev" aria-hidden="true" />
+                  // The collapse row sits below the items it folds away, so it points up.
+                  <ChevronUp size={14} className="convo-idle-fold-chev" aria-hidden="true" />
                 ) : (
                   <ChevronRight size={14} className="convo-idle-fold-chev" aria-hidden="true" />
                 )}
