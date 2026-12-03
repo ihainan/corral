@@ -41,15 +41,19 @@ import {
   buildSessionRowModel,
   filterHostsList,
   filterRunningSessions,
+  filterSharedSessions,
   formatHostSubtitle,
   newSessionChoiceForHost,
+  shouldLockHorizontalSwipe,
   shouldShowHostsSearch,
+  shouldShowHostsSort,
 } from './hostsLogic'
 
 const HOST_ORDER = 'corral.hostOrder'
 const SWIPE_ACTION_W = 88
 const LONG_PRESS_MS = 450
 const MOVE_CANCEL_PX = 8
+const LONG_PRESS_CLICK_SUPPRESS_MS = 500
 const MORE_BTN_QUERY = '(pointer: fine), ((min-width: 760px) and (min-height: 500px))'
 
 type RowMenuState = {
@@ -67,6 +71,7 @@ export function HostsPage() {
   const [sessFailed, setSessFailed] = useState(false)
   const [confirm, setConfirm] = useState<React.ReactNode>(null)
   const [openSwipeId, setOpenSwipeId] = useState<string | null>(null)
+  const [draggingSwipeId, setDraggingSwipeId] = useState<string | null>(null)
 
   // (An answer that comes after the page was left, or after another account
   // signed in, is not this list's — nor the navigation's: review b006ffd.)
@@ -168,15 +173,20 @@ export function HostsPage() {
     return watchPushHosts(src, hosts.map((h) => h.id))
   }, [hosts])
 
-  // Close any open swipe row when tapping outside it or scrolling.
+  // Close any open or mid-drag swipe row when tapping outside it or scrolling.
+  const activeSwipeOwner = draggingSwipeId ?? openSwipeId
   useEffect(() => {
-    if (!openSwipeId) return
+    if (!activeSwipeOwner) return
     const onOutside = (e: Event) => {
       const target = e.target as Element | null
-      if (target?.closest(`[data-swipe-id="${CSS.escape(openSwipeId)}"]`)) return
+      if (target?.closest(`[data-swipe-id="${CSS.escape(activeSwipeOwner)}"]`)) return
       setOpenSwipeId(null)
+      setDraggingSwipeId(null)
     }
-    const onScroll = () => setOpenSwipeId(null)
+    const onScroll = () => {
+      setOpenSwipeId(null)
+      setDraggingSwipeId(null)
+    }
     document.addEventListener('touchstart', onOutside, { passive: true, capture: true })
     document.addEventListener('pointerdown', onOutside, { capture: true })
     window.addEventListener('scroll', onScroll, { passive: true })
@@ -185,7 +195,19 @@ export function HostsPage() {
       document.removeEventListener('pointerdown', onOutside, true)
       window.removeEventListener('scroll', onScroll)
     }
-  }, [openSwipeId])
+  }, [activeSwipeOwner])
+
+  const handleSwipeDrag = useCallback((id: string | null) => {
+    setDraggingSwipeId(id)
+    if (id !== null) {
+      setOpenSwipeId((cur) => (cur && cur !== id ? null : cur))
+    }
+  }, [])
+
+  const handleSwipeOpen = useCallback((id: string | null) => {
+    setDraggingSwipeId(null)
+    setOpenSwipeId(id)
+  }, [])
 
   const { connect, busyHost, dialogs } = useConnect((s) => navigate('/t/' + s.id))
   const { boot } = useSession()
@@ -195,6 +217,20 @@ export function HostsPage() {
     if (boot.code && hosts) refreshCode(hosts.filter((h) => h.auth !== 'ask').map((h) => h.id))
   }, [boot.code, hosts, refreshCode])
 
+  const pageEl = useRef<HTMLElement>(null)
+
+  const resolveReturnFocus = useCallback((primary?: () => HTMLElement | null) => {
+    return () => {
+      const target = primary?.() ?? null
+      if (target && target.isConnected) return target
+      return (
+        pageEl.current?.querySelector<HTMLElement>('.hosts-row-hit') ??
+        pageEl.current?.querySelector<HTMLElement>('.hosts-add-btn') ??
+        null
+      )
+    }
+  }, [])
+
   const waitingIn = (s: SessionInfo) => {
     const a = sessionAgents(s)
     return a && !a.lost && !sessFailed ? a.waiting : 0
@@ -203,7 +239,7 @@ export function HostsPage() {
     .filter((s) => s.state === 'running')
     .sort((a, b) => Number(waitingIn(b) > 0) - Number(waitingIn(a) > 0) || a.created_at - b.created_at)
 
-  const closeSession = (s: SessionInfo, label: string) =>
+  const closeSession = (s: SessionInfo, label: string, returnFocus?: () => HTMLElement | null) =>
     setConfirm(
       <Confirm
         title={buildCloseSessionConfirmTitle({
@@ -216,6 +252,7 @@ export function HostsPage() {
         body={t('hosts.closeSessionConfirm')}
         confirm={t('hosts.closeSession')}
         danger
+        returnFocus={resolveReturnFocus(returnFocus)}
         onClose={() => setConfirm(null)}
         onConfirm={async () => {
           await api('DELETE', '/api/sessions/' + s.id)
@@ -223,11 +260,12 @@ export function HostsPage() {
         }}
       />,
     )
-  const deleteHost = (h: Host) =>
+  const deleteHost = (h: Host, returnFocus?: () => HTMLElement | null) =>
     setConfirm(
       <DeleteHostAlert
         host={h}
         codeEnabled={boot.code}
+        returnFocus={resolveReturnFocus(returnFocus)}
         onDeleted={load}
         onClose={() => setConfirm(null)}
       />,
@@ -236,19 +274,21 @@ export function HostsPage() {
   const empty = hosts !== null && hosts.length === 0
   const [q, setQ] = useState('')
   const [order, setOrder] = useState<'recent' | 'name'>(() => (local.get(HOST_ORDER) === 'recent' ? 'recent' : 'name'))
-  const findable = shouldShowHostsSearch(hosts?.length ?? 0, running.length, q)
+  const findable = shouldShowHostsSearch(hosts?.length ?? 0, running.length, q, shared.length)
   const shownRunning = filterRunningSessions(running, (s) => sessionWhich(s, running), q)
+  const shownShared = filterSharedSessions(shared, q)
   const shownHosts = filterHostsList(hosts ?? [], q, order)
   const hasSearch = q.trim() !== ''
-  const noSearchMatch = hasSearch && shownRunning.length === 0 && shownHosts.length === 0
+  const noSearchMatch =
+    hasSearch && shownRunning.length === 0 && shownShared.length === 0 && shownHosts.length === 0
 
-  const pageEl = useRef<HTMLElement>(null)
   useFlip(pageEl, q.trim().toLowerCase() + '|' + order)
 
   const coarse = useCoarse()
   const showMoreBtn = useMedia(MORE_BTN_QUERY)
+  const showSort = shouldShowHostsSort(hosts?.length ?? 0, !showMoreBtn)
 
-  const hostMenuItems = (h: Host): MenuItem[] => {
+  const hostMenuItems = (h: Host, returnFocus?: () => HTMLElement | null): MenuItem[] => {
     const items: (MenuItem | null)[] = [
       { label: t('hosts.connect'), icon: <SquareTerminal size={16} />, onSelect: () => connect(h) },
       { label: t('hosts.newSession'), icon: <Plus size={16} />, onSelect: () => connect(h, newSessionChoiceForHost(h)) },
@@ -264,7 +304,13 @@ export function HostsPage() {
       boot.code && code.running[h.id]
         ? { label: t('code.stop'), icon: <CircleStop size={16} />, onSelect: () => code.stop(h.id) }
         : null,
-      { label: t('host.delete'), icon: <Trash2 size={16} />, danger: true, separator: true, onSelect: () => deleteHost(h) },
+      {
+        label: t('host.delete'),
+        icon: <Trash2 size={16} />,
+        danger: true,
+        separator: true,
+        onSelect: () => deleteHost(h, returnFocus),
+      },
     ]
     return items.filter(Boolean) as MenuItem[]
   }
@@ -291,24 +337,26 @@ export function HostsPage() {
     }
   }
 
+  const showSharedSection = shownShared.length > 0 || sharedFailed
   const sharedSection = (
     <section className="hosts-section" aria-labelledby="hosts-shared-title" data-flip="shared">
       <div className="hosts-sec-head">
         <h2 id="hosts-shared-title">
           {t('watch.sharedTitle')}
-          {shared.length > 0 && <span className="hosts-sec-count">{shared.length}</span>}
+          {shownShared.length > 0 && <span className="hosts-sec-count">{shownShared.length}</span>}
         </h2>
       </div>
       {sharedFailed && <LoadError text={t('watch.sharedFailed')} onRetry={() => void refreshSessions()} />}
-      {shared.length > 0 && (
+      {shownShared.length > 0 && (
         <ul className="hosts-group">
-          {shared.map((s) => (
+          {shownShared.map((s) => (
             <li className="hosts-item" key={s.id}>
               <div className="hosts-row-shell">
                 <AppLink
                   className="hosts-row-hit"
                   href={'/w/' + s.id}
-                  aria-label={`${s.host_name}${s.title ? ' · ' + s.title : ''}`}
+                  aria-label={`${s.host_name}${s.title ? ' · ' + s.title : ''}，${t('watch.sharedBy', { owner: s.owner_name })}`}
+                  aria-describedby={'sh-' + s.id}
                 />
                 <span className="hosts-row-icon" aria-hidden="true">
                   <Eye size={19} strokeWidth={1.75} />
@@ -318,7 +366,7 @@ export function HostsPage() {
                     {s.host_name}
                     {s.title ? ' · ' + s.title : ''}
                   </span>
-                  <span className="hosts-row-sub">
+                  <span className="hosts-row-sub" id={'sh-' + s.id}>
                     {t('watch.sharedBy', { owner: s.owner_name })} · {relTime(s.created_at)}
                   </span>
                 </span>
@@ -410,15 +458,17 @@ export function HostsPage() {
                     coarse={coarse}
                     showMoreBtn={showMoreBtn}
                     swipeOpen={openSwipeId === s.id}
-                    onSwipeOpen={(nextId) => setOpenSwipeId(nextId)}
-                    onClose={(label) => closeSession(s, label)}
+                    swipeDragging={draggingSwipeId === s.id}
+                    onSwipeDrag={handleSwipeDrag}
+                    onSwipeOpen={handleSwipeOpen}
+                    onClose={(label, returnFocus) => closeSession(s, label, returnFocus)}
                   />
                 ))}
               </ul>
             </section>
           )}
 
-          {empty && (shared.length > 0 || sharedFailed) && sharedSection}
+          {empty && showSharedSection && sharedSection}
 
           {empty && (
             <section className="hosts-empty" aria-labelledby="hosts-empty-title">
@@ -434,7 +484,7 @@ export function HostsPage() {
             </section>
           )}
 
-          {!empty && (shared.length > 0 || sharedFailed) && sharedSection}
+          {!empty && showSharedSection && sharedSection}
 
           {hosts && hosts.length > 0 && shownHosts.length > 0 && (
             <section className="hosts-section" aria-labelledby="hosts-list-title" data-flip="hosts">
@@ -443,7 +493,7 @@ export function HostsPage() {
                   {t('hosts.title')}
                   <span className="hosts-sec-count">{shownHosts.length}</span>
                 </h2>
-                {hosts.length >= 6 && (
+                {showSort && (
                   <Menu
                     label={t('hosts.order')}
                     items={() =>
@@ -495,7 +545,7 @@ export function HostsPage() {
                       coarse={coarse}
                       showMoreBtn={showMoreBtn}
                       tierCtx={hostTierCtx(h)}
-                      menuItems={() => hostMenuItems(h)}
+                      menuItems={(returnFocus) => hostMenuItems(h, returnFocus)}
                       onConnect={() => connect(h)}
                       onHerdrInstalled={(st) => applyHostUpdate(h.id, st.host)}
                       onReopen={(kind) => connect(h, kind === 'herdr' ? { kind: 'herdr_new' } : undefined)}
@@ -522,10 +572,12 @@ function SessionRow(props: {
   coarse: boolean
   showMoreBtn: boolean
   swipeOpen: boolean
+  swipeDragging: boolean
+  onSwipeDrag: (id: string | null) => void
   onSwipeOpen: (id: string | null) => void
-  onClose: (label: string) => void
+  onClose: (label: string, returnFocus?: () => HTMLElement | null) => void
 }) {
-  const { s, all, stale, coarse, showMoreBtn, swipeOpen, onSwipeOpen, onClose } = props
+  const { s, all, stale, coarse, showMoreBtn, swipeOpen, swipeDragging, onSwipeDrag, onSwipeOpen, onClose } = props
   const which = sessionWhich(s, all)
   const ag = sessionAgents(s)
   const model = buildSessionRowModel({
@@ -539,30 +591,61 @@ function SessionRow(props: {
 
   const frontRef = useRef<HTMLDivElement>(null)
   const moreBtnRef = useRef<HTMLButtonElement>(null)
+  const lastTriggerRef = useRef<HTMLElement | null>(null)
+  const getHit = useCallback(() => frontRef.current?.querySelector<HTMLElement>('.hosts-row-hit') ?? null, [])
   const suppressClickUntil = useRef(0)
   const swipeOpenRef = useRef(swipeOpen)
   swipeOpenRef.current = swipeOpen
+  const onSwipeDragRef = useRef(onSwipeDrag)
+  onSwipeDragRef.current = onSwipeDrag
   const onSwipeOpenRef = useRef(onSwipeOpen)
   onSwipeOpenRef.current = onSwipeOpen
+  const touchModeRef = useRef<'idle' | 'pending' | 'swipe' | 'scroll'>('idle')
 
   const [dragOffset, setDragOffset] = useState<number | null>(null)
   const [dragging, setDragging] = useState(false)
   const [menuState, setMenuState] = useState<RowMenuState | null>(null)
 
+  const getTrigger = useCallback(() => {
+    const prev = lastTriggerRef.current
+    if (prev && prev.isConnected) return prev
+    return moreBtnRef.current ?? getHit() ?? frontRef.current
+  }, [getHit])
+  const closeMenu = useCallback(() => setMenuState(null), [])
+
   const openSheetMenu = useCallback(() => {
+    lastTriggerRef.current = moreBtnRef.current ?? getHit()
     const rect = frontRef.current?.getBoundingClientRect() ?? new DOMRect(0, 0, 0, 0)
     setMenuState({ anchor: rect, at: 'below', sheet: true })
-  }, [])
+  }, [getHit])
+
+  const openKeyboardMenu = useCallback(() => {
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    lastTriggerRef.current =
+      active && frontRef.current?.contains(active) ? active : moreBtnRef.current ?? getHit()
+    const anchorEl = moreBtnRef.current ?? frontRef.current
+    const rect = anchorEl?.getBoundingClientRect() ?? new DOMRect(0, 0, 0, 0)
+    setMenuState((cur) => cur ?? { anchor: rect, at: 'below', sheet: coarse })
+  }, [coarse, getHit])
+
+  // If external click/scroll or another row's swipe revoked drag ownership, clear local drag state.
+  useEffect(() => {
+    if (!swipeDragging && (dragging || dragOffset !== null)) {
+      touchModeRef.current = 'idle'
+      setDragging(false)
+      setDragOffset(null)
+    }
+  }, [swipeDragging, dragging, dragOffset])
 
   useEffect(() => {
     const el = frontRef.current
     if (!el) return
-    let mode: 'idle' | 'pending' | 'swipe' | 'scroll' = 'idle'
     let x0 = 0
     let y0 = 0
     let lastDx = 0
     let lastOffset = 0
     let wasOpen = false
+    let longPressed = false
     let longTimer: number | undefined
 
     const clearLong = () => {
@@ -572,10 +655,28 @@ function SessionRow(props: {
       }
     }
 
+    const abortSwipe = (closeOpen: boolean) => {
+      clearLong()
+      const wasSwiping = touchModeRef.current === 'swipe'
+      touchModeRef.current = 'idle'
+      setDragging(false)
+      setDragOffset(null)
+      onSwipeDragRef.current(null)
+      if (wasSwiping) {
+        suppressClickUntil.current = Date.now() + 400
+      }
+      if (closeOpen) {
+        onSwipeOpenRef.current(null)
+      }
+    }
+
     const onTouchStart = (e: TouchEvent) => {
       if (e.touches.length !== 1) {
-        clearLong()
-        mode = 'idle'
+        if (longPressed) {
+          longPressed = false
+          suppressClickUntil.current = Date.now() + LONG_PRESS_CLICK_SUPPRESS_MS
+        }
+        abortSwipe(touchModeRef.current === 'swipe')
         return
       }
       const target = e.target as Element | null
@@ -583,37 +684,47 @@ function SessionRow(props: {
       x0 = e.touches[0].clientX
       y0 = e.touches[0].clientY
       lastDx = 0
+      longPressed = false
       wasOpen = swipeOpenRef.current
       lastOffset = wasOpen ? -SWIPE_ACTION_W : 0
-      mode = 'pending'
+      touchModeRef.current = 'pending'
       clearLong()
       longTimer = window.setTimeout(() => {
         longTimer = undefined
-        if (mode !== 'pending') return
-        mode = 'idle'
-        suppressClickUntil.current = Date.now() + 650
+        if (touchModeRef.current !== 'pending') return
+        touchModeRef.current = 'idle'
+        longPressed = true
+        suppressClickUntil.current = Infinity
         onSwipeOpenRef.current(null)
         openSheetMenu()
       }, LONG_PRESS_MS)
     }
 
     const onTouchMove = (e: TouchEvent) => {
-      if (mode === 'idle' || mode === 'scroll' || e.touches.length !== 1) return
+      if (e.touches.length !== 1) {
+        if (touchModeRef.current === 'swipe' || touchModeRef.current === 'pending') {
+          abortSwipe(touchModeRef.current === 'swipe')
+        }
+        return
+      }
+      const mode = touchModeRef.current
+      if (mode === 'idle' || mode === 'scroll') return
       const dx = e.touches[0].clientX - x0
       const dy = e.touches[0].clientY - y0
       lastDx = dx
       if (Math.hypot(dx, dy) > MOVE_CANCEL_PX) clearLong()
       if (mode === 'pending') {
         if (Math.abs(dx) < MOVE_CANCEL_PX && Math.abs(dy) < MOVE_CANCEL_PX) return
-        if (Math.abs(dx) > Math.abs(dy) && (dx < 0 || wasOpen)) {
-          mode = 'swipe'
+        if (shouldLockHorizontalSwipe({ dx, dy, startX: x0, wasOpen })) {
+          touchModeRef.current = 'swipe'
           setDragging(true)
+          onSwipeDragRef.current(s.id)
         } else {
-          mode = 'scroll'
+          touchModeRef.current = 'scroll'
           return
         }
       }
-      if (mode === 'swipe') {
+      if (touchModeRef.current === 'swipe') {
         e.preventDefault()
         const base = wasOpen ? -SWIPE_ACTION_W : 0
         const raw = base + dx
@@ -625,14 +736,23 @@ function SessionRow(props: {
 
     const finishSwipe = (cancelled: boolean) => {
       clearLong()
-      if (mode === 'swipe') {
+      if (longPressed) {
+        longPressed = false
+        suppressClickUntil.current = Date.now() + LONG_PRESS_CLICK_SUPPRESS_MS
+      }
+      if (touchModeRef.current === 'swipe') {
         setDragging(false)
         setDragOffset(null)
+        onSwipeDragRef.current(null)
         suppressClickUntil.current = Date.now() + 400
         const shouldOpen = !cancelled && (lastOffset < -SWIPE_ACTION_W * 0.45 || (!wasOpen && lastDx < -32))
         onSwipeOpenRef.current(shouldOpen ? s.id : null)
+      } else if (cancelled) {
+        setDragging(false)
+        setDragOffset(null)
+        onSwipeDragRef.current(null)
       }
-      mode = 'idle'
+      touchModeRef.current = 'idle'
     }
 
     const onTouchEnd = () => finishSwipe(false)
@@ -651,7 +771,8 @@ function SessionRow(props: {
     }
   }, [s.id, openSheetMenu])
 
-  const effectiveOffset = dragOffset !== null ? dragOffset : swipeOpen ? -SWIPE_ACTION_W : 0
+  const isDraggingActive = dragging && swipeDragging && dragOffset !== null
+  const effectiveOffset = isDraggingActive ? dragOffset : swipeOpen ? -SWIPE_ACTION_W : 0
 
   const sessionMenuItems: MenuItem[] = [
     {
@@ -665,7 +786,7 @@ function SessionRow(props: {
       icon: <Trash2 size={16} />,
       danger: true,
       separator: true,
-      onSelect: () => onClose(model.confirmLabel),
+      onSelect: () => onClose(model.confirmLabel, getTrigger),
     },
   ]
 
@@ -674,7 +795,7 @@ function SessionRow(props: {
       className={
         'hosts-item hosts-swipe-item' +
         (swipeOpen ? ' is-swipe-open' : '') +
-        (dragging || dragOffset !== null ? ' is-swiping' : '')
+        (isDraggingActive ? ' is-swiping' : '')
       }
       data-swipe-id={s.id}
       data-flip={'l:' + s.id}
@@ -688,7 +809,7 @@ function SessionRow(props: {
           aria-label={t('hosts.closeNamed', { name: `${s.host_name}：${model.confirmLabel}` })}
           onClick={() => {
             onSwipeOpen(null)
-            onClose(model.confirmLabel)
+            onClose(model.confirmLabel, () => getHit() ?? moreBtnRef.current)
           }}
         >
           {t('hosts.closeSession')}
@@ -696,11 +817,23 @@ function SessionRow(props: {
       </div>
       <div
         ref={frontRef}
-        className={'hosts-row-shell hosts-swipe-front' + (dragging ? ' is-dragging' : '')}
+        className={'hosts-row-shell hosts-swipe-front' + (isDraggingActive ? ' is-dragging' : '')}
         style={effectiveOffset ? { transform: `translateX(${effectiveOffset}px)` } : undefined}
+        onKeyDown={(e) => {
+          if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+            e.preventDefault()
+            e.stopPropagation()
+            openKeyboardMenu()
+          }
+        }}
         onContextMenu={(e) => {
           e.preventDefault()
-          if (!coarse) {
+          const pt = (e.nativeEvent as PointerEvent).pointerType
+          const fromKey = e.clientX === 0 && e.clientY === 0 && pt !== 'touch'
+          if (fromKey) {
+            openKeyboardMenu()
+          } else if (!coarse) {
+            lastTriggerRef.current = moreBtnRef.current ?? getHit()
             setMenuState({ anchor: new DOMRect(e.clientX, e.clientY, 0, 0), at: 'point', sheet: false })
           }
         }}
@@ -738,23 +871,23 @@ function SessionRow(props: {
           </span>
         </span>
         <span className="hosts-row-trail">
-          {showMoreBtn && (
-            <button
-              type="button"
-              ref={moreBtnRef}
-              className="icon-btn hosts-row-more"
-              aria-label={`${t('common.more')}：${model.title}`}
-              aria-haspopup="menu"
-              aria-expanded={!!menuState}
-              onClick={(e) => {
-                e.preventDefault()
-                e.stopPropagation()
-                setMenuState({ anchor: e.currentTarget.getBoundingClientRect(), at: 'below', sheet: false })
-              }}
-            >
-              <MoreHorizontal size={16} />
-            </button>
-          )}
+          <button
+            type="button"
+            ref={moreBtnRef}
+            className={'icon-btn hosts-row-more' + (showMoreBtn ? '' : ' is-sr-focus')}
+            aria-label={`${t('common.more')}：${model.menuLabel}`}
+            aria-haspopup="menu"
+            aria-expanded={!!menuState}
+            onClick={(e) => {
+              e.preventDefault()
+              e.stopPropagation()
+              lastTriggerRef.current = e.currentTarget
+              const rect = e.currentTarget.getBoundingClientRect()
+              setMenuState((cur) => (cur ? null : { anchor: rect, at: 'below', sheet: false }))
+            }}
+          >
+            <MoreHorizontal size={16} />
+          </button>
           <span className="hosts-row-end-slot">
             {model.needsAttention ? (
               <span className="hosts-attn-dot" role="img" aria-label={t('hosts.needsAttention')} />
@@ -766,14 +899,14 @@ function SessionRow(props: {
       </div>
       {menuState && (
         <MenuLayer
-          label={model.title}
-          heading={model.title}
+          label={model.menuLabel}
+          heading={model.menuLabel}
           anchor={menuState.anchor}
           at={menuState.at}
           sheet={menuState.sheet}
-          trigger={() => moreBtnRef.current ?? frontRef.current}
+          trigger={getTrigger}
           items={sessionMenuItems}
-          onClose={() => setMenuState(null)}
+          onClose={closeMenu}
         />
       )}
     </li>
@@ -788,7 +921,7 @@ function HostRow(props: {
   coarse: boolean
   showMoreBtn: boolean
   tierCtx: AccessTierContext
-  menuItems: () => MenuItem[]
+  menuItems: (returnFocus?: () => HTMLElement | null) => MenuItem[]
   onConnect: () => void
   onHerdrInstalled: (st: { host?: Host }) => void
   onReopen: (kind: 'herdr' | 'mux') => void
@@ -810,19 +943,39 @@ function HostRow(props: {
   } = props
 
   const rowRef = useRef<HTMLDivElement>(null)
+  const hitRef = useRef<HTMLButtonElement>(null)
   const moreBtnRef = useRef<HTMLButtonElement>(null)
+  const lastTriggerRef = useRef<HTMLElement | null>(null)
   const suppressClickUntil = useRef(0)
   const [menuState, setMenuState] = useState<RowMenuState | null>(null)
 
+  const getTrigger = useCallback(() => {
+    const prev = lastTriggerRef.current
+    if (prev && prev.isConnected) return prev
+    return moreBtnRef.current ?? hitRef.current ?? rowRef.current
+  }, [])
+  const closeMenu = useCallback(() => setMenuState(null), [])
+
   const openSheetMenu = useCallback(() => {
+    lastTriggerRef.current = moreBtnRef.current ?? hitRef.current
     const rect = rowRef.current?.getBoundingClientRect() ?? new DOMRect(0, 0, 0, 0)
     setMenuState({ anchor: rect, at: 'below', sheet: true })
   }, [])
+
+  const openKeyboardMenu = useCallback(() => {
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    lastTriggerRef.current =
+      active && rowRef.current?.contains(active) ? active : moreBtnRef.current ?? hitRef.current
+    const anchorEl = moreBtnRef.current ?? rowRef.current
+    const rect = anchorEl?.getBoundingClientRect() ?? new DOMRect(0, 0, 0, 0)
+    setMenuState((cur) => cur ?? { anchor: rect, at: 'below', sheet: coarse })
+  }, [coarse])
 
   useEffect(() => {
     const el = rowRef.current
     if (!el) return
     let active = false
+    let longPressed = false
     let x0 = 0
     let y0 = 0
     let timer: number | undefined
@@ -836,17 +989,25 @@ function HostRow(props: {
     }
 
     const onTouchStart = (e: TouchEvent) => {
-      if (e.touches.length !== 1) return cancel()
+      if (e.touches.length !== 1) {
+        if (longPressed) {
+          longPressed = false
+          suppressClickUntil.current = Date.now() + LONG_PRESS_CLICK_SUPPRESS_MS
+        }
+        return cancel()
+      }
       const target = e.target as Element | null
       if (target?.closest('.hosts-row-more, .access-tier-badge, .hosts-row-warn')) return
       active = true
+      longPressed = false
       x0 = e.touches[0].clientX
       y0 = e.touches[0].clientY
       timer = window.setTimeout(() => {
         timer = undefined
         if (!active) return
         active = false
-        suppressClickUntil.current = Date.now() + 650
+        longPressed = true
+        suppressClickUntil.current = Infinity
         openSheetMenu()
       }, LONG_PRESS_MS)
     }
@@ -858,16 +1019,24 @@ function HostRow(props: {
       if (Math.hypot(dx, dy) > MOVE_CANCEL_PX) cancel()
     }
 
+    const onTouchFinish = () => {
+      cancel()
+      if (longPressed) {
+        longPressed = false
+        suppressClickUntil.current = Date.now() + LONG_PRESS_CLICK_SUPPRESS_MS
+      }
+    }
+
     el.addEventListener('touchstart', onTouchStart, { passive: true })
     el.addEventListener('touchmove', onTouchMove, { passive: true })
-    el.addEventListener('touchend', cancel)
-    el.addEventListener('touchcancel', cancel)
+    el.addEventListener('touchend', onTouchFinish)
+    el.addEventListener('touchcancel', onTouchFinish)
     return () => {
       cancel()
       el.removeEventListener('touchstart', onTouchStart)
       el.removeEventListener('touchmove', onTouchMove)
-      el.removeEventListener('touchend', cancel)
-      el.removeEventListener('touchcancel', cancel)
+      el.removeEventListener('touchend', onTouchFinish)
+      el.removeEventListener('touchcancel', onTouchFinish)
     }
   }, [openSheetMenu])
 
@@ -876,14 +1045,27 @@ function HostRow(props: {
       <div
         ref={rowRef}
         className="hosts-row-shell"
+        onKeyDown={(e) => {
+          if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+            e.preventDefault()
+            e.stopPropagation()
+            openKeyboardMenu()
+          }
+        }}
         onContextMenu={(e) => {
           e.preventDefault()
-          if (!coarse) {
+          const pt = (e.nativeEvent as PointerEvent).pointerType
+          const fromKey = e.clientX === 0 && e.clientY === 0 && pt !== 'touch'
+          if (fromKey) {
+            openKeyboardMenu()
+          } else if (!coarse) {
+            lastTriggerRef.current = moreBtnRef.current ?? hitRef.current
             setMenuState({ anchor: new DOMRect(e.clientX, e.clientY, 0, 0), at: 'point', sheet: false })
           }
         }}
       >
         <button
+          ref={hitRef}
           type="button"
           className="hosts-row-hit"
           disabled={busy}
@@ -932,23 +1114,23 @@ function HostRow(props: {
               <span>{meta.text}</span>
             </span>
           )}
-          {showMoreBtn && (
-            <button
-              type="button"
-              ref={moreBtnRef}
-              className="icon-btn hosts-row-more"
-              aria-label={`${t('common.more')}：${h.name}`}
-              aria-haspopup="menu"
-              aria-expanded={!!menuState}
-              onClick={(e) => {
-                e.preventDefault()
-                e.stopPropagation()
-                setMenuState({ anchor: e.currentTarget.getBoundingClientRect(), at: 'below', sheet: false })
-              }}
-            >
-              <MoreHorizontal size={16} />
-            </button>
-          )}
+          <button
+            type="button"
+            ref={moreBtnRef}
+            className={'icon-btn hosts-row-more' + (showMoreBtn ? '' : ' is-sr-focus')}
+            aria-label={`${t('common.more')}：${h.name}`}
+            aria-haspopup="menu"
+            aria-expanded={!!menuState}
+            onClick={(e) => {
+              e.preventDefault()
+              e.stopPropagation()
+              lastTriggerRef.current = e.currentTarget
+              const rect = e.currentTarget.getBoundingClientRect()
+              setMenuState((cur) => (cur ? null : { anchor: rect, at: 'below', sheet: false }))
+            }}
+          >
+            <MoreHorizontal size={16} />
+          </button>
           <ChevronRight className="hosts-row-chev" size={16} strokeWidth={1.75} aria-hidden="true" />
         </span>
       </div>
@@ -959,9 +1141,9 @@ function HostRow(props: {
           anchor={menuState.anchor}
           at={menuState.at}
           sheet={menuState.sheet}
-          trigger={() => moreBtnRef.current ?? rowRef.current}
-          items={menuItems()}
-          onClose={() => setMenuState(null)}
+          trigger={getTrigger}
+          items={menuItems(getTrigger)}
+          onClose={closeMenu}
         />
       )}
     </li>
