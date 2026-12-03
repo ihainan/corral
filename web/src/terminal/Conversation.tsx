@@ -50,6 +50,7 @@ import { callOut, keptEntries } from './conversation'
 import { convoNoneCopy, shouldHideConvoNoneForAsk } from './convoLocateState'
 import { collectWaitingAlertTargets, selectWaitingConfirmedChildren } from './waitingSubagents'
 import { WaitingSubagentsBar } from './WaitingSubagentsBar'
+import { computeSnappedStripsMaxHeight, shouldCompactDockStrips } from './dockStripsPolicy'
 import { ShowTerminal } from './showTerminal'
 import { FileTypeIcon } from './fileIcons'
 import { categoryIcon, stepIcon, taskIcon, ThinkIcon, WorkIcon } from './stepIcons'
@@ -2913,29 +2914,21 @@ export function ConversationView({
         const showWaiting = !!(waits && !ask && convo.status === 'ready')
         const showWaitingChildren = waitingChildren.length > 0
         const showRunning = convo.status === 'ready' && runningItems.length > 0
-        const hasStrips = showTasks || showQueue || showWaiting || showWaitingChildren || showRunning || !!sendError || !!model?.switchError
+        const hasScrollStrips = showTasks || showRunning || showQueue || !!sendError || !!model?.switchError
+        const stripCount =
+          Number(showTasks) +
+          Number(showRunning) +
+          Number(showQueue) +
+          Number(showWaiting) +
+          Number(showWaitingChildren) +
+          Number(!!sendError) +
+          Number(!!model?.switchError)
+        const compactStrips = shouldCompactDockStrips(stripCount)
         return (
-      <div className="convo-dock">
-        {hasStrips && (
-          <div className="convo-dock-strips">
-            {showTasks && convo.tasks && <Tasks tasks={convo.tasks} fold={!!ask} />}
-            {/* (Not of one at rest, which would have taken them in: not when its state is not known.) */}
-            {showQueue && convo.queued && (
-              <PeerCtx.Provider value={peerCtx}>
-                <Queue items={convo.queued} onSendNow={working ? onSendNow : undefined} said={sendNow} sendNowKey={sendNowKey} />
-              </PeerCtx.Provider>
-            )}
-            {showWaiting && (
-              // (Where it cannot be answered here: in its terminal.)
-              <div className="convo-waiting" role="status">
-                <span>{t('convo.waiting', { agent: agentName(convo.bind?.agent ?? agent?.program) })}</span>
-                <button type="button" className="btn btn-primary" onClick={onReply ?? onShowTerminal}>{t(onReply ? 'convo.answer' : 'convo.answerThere')}</button>
-              </div>
-            )}
-            {showWaitingChildren && (
-              <WaitingSubagentsBar items={waitingChildren} canSplit={canSplitNow} onSplit={lineageBar?.onSplitChild} />
-            )}
-            {/* (Last over the composer, which it sits on as one piece.) */}
+      <div className={'convo-dock' + (compactStrips ? ' has-tight-strips' : '')}>
+        {hasScrollStrips && (
+          <DockStripsStack>
+            {showTasks && convo.tasks && <Tasks tasks={convo.tasks} fold={!!ask || compactStrips} />}
             {showRunning && (
               <RunningWork
                 scanOf={active && (!convo.bind?.agent || convo.bind.agent === 'claude') ? convo.of : undefined}
@@ -2945,6 +2938,12 @@ export function ConversationView({
                 openSub={openSub}
                 subsOk={subsOk}
               />
+            )}
+            {/* (Not of one at rest, which would have taken them in: not when its state is not known.) */}
+            {showQueue && convo.queued && (
+              <PeerCtx.Provider value={peerCtx}>
+                <Queue items={convo.queued} compact={compactStrips} onSendNow={working ? onSendNow : undefined} said={sendNow} sendNowKey={sendNowKey} />
+              </PeerCtx.Provider>
             )}
             {sendError && (
               <div className="convo-model-err-banner convo-send-err-banner" role="alert">
@@ -2972,7 +2971,18 @@ export function ConversationView({
                 )}
               </div>
             )}
+          </DockStripsStack>
+        )}
+        {/* Urgent strips needing user action stay pinned directly above the composer (highest priority). */}
+        {showWaiting && (
+          // (Where it cannot be answered here: in its terminal.)
+          <div className="convo-waiting" role="status">
+            <span>{t('convo.waiting', { agent: agentName(convo.bind?.agent ?? agent?.program) })}</span>
+            <button type="button" className="btn btn-primary" onClick={onReply ?? onShowTerminal}>{t(onReply ? 'convo.answer' : 'convo.answerThere')}</button>
           </div>
+        )}
+        {showWaitingChildren && (
+          <WaitingSubagentsBar items={waitingChildren} canSplit={canSplitNow} onSplit={lineageBar?.onSplitChild} />
         )}
         {/* (Asked from the screen: also where its log is not read.) */}
         {(convo.status === 'ready' || convo.status === 'none') && ask && (
@@ -3733,16 +3743,114 @@ function queueWords(text: string): string {
   return n ? t('convo.queuedPics', { n }) + text.replace(/\[Image #\d+\]\s*/g, '') : text
 }
 
-function Queue({ items, onSendNow, said, sendNowKey }: { items: ConvoQueued[]; onSendNow?: () => void; said?: string; sendNowKey?: string }) {
+function DockStripsStack({ children }: { children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null)
+  const [moreTop, setMoreTop] = useState(false)
+  const [moreBottom, setMoreBottom] = useState(false)
+  const pinnedBottom = useRef(true)
+
+  useLayoutEffect(() => {
+    const el = ref.current
+    if (!el) return
+    let raf = 0
+    const syncEdge = () => {
+      setMoreTop(el.scrollTop > 1)
+      setMoreBottom(el.scrollTop + el.clientHeight < el.scrollHeight - 1)
+    }
+    const measure = () => {
+      const prevMax = el.style.maxHeight
+      el.style.maxHeight = ''
+      const cs = getComputedStyle(el)
+      const cssMax = parseFloat(cs.maxHeight)
+      const gap = parseFloat(cs.rowGap || cs.gap) || 0
+      const heights = [...el.children].map((c) => (c as HTMLElement).getBoundingClientRect().height)
+      const snapped = Number.isFinite(cssMax) ? computeSnappedStripsMaxHeight(heights, gap, cssMax) : null
+      const nextMax = snapped !== null ? `${snapped}px` : ''
+      if (nextMax !== prevMax) el.style.maxHeight = nextMax
+      else el.style.maxHeight = prevMax
+      if (snapped !== null) {
+        if (pinnedBottom.current) {
+          el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight)
+        }
+      } else {
+        el.scrollTop = 0
+        pinnedBottom.current = true
+      }
+      syncEdge()
+    }
+    const schedule = () => {
+      cancelAnimationFrame(raf)
+      raf = requestAnimationFrame(measure)
+    }
+    const onScroll = () => {
+      pinnedBottom.current = el.scrollTop + el.clientHeight >= el.scrollHeight - 2
+      syncEdge()
+    }
+    const ro = new ResizeObserver(schedule)
+    const observeChildren = () => {
+      ro.disconnect()
+      if (el.parentElement) ro.observe(el.parentElement)
+      for (const c of el.children) ro.observe(c)
+    }
+    observeChildren()
+    measure()
+    el.addEventListener('scroll', onScroll, { passive: true })
+    const mo = new MutationObserver(() => {
+      observeChildren()
+      schedule()
+    })
+    mo.observe(el, { childList: true })
+    window.addEventListener('resize', schedule)
+    return () => {
+      cancelAnimationFrame(raf)
+      el.removeEventListener('scroll', onScroll)
+      ro.disconnect()
+      mo.disconnect()
+      window.removeEventListener('resize', schedule)
+    }
+  }, [])
+
+  return (
+    <div className={'convo-dock-strips-wrap' + (moreTop ? ' has-more-top' : '') + (moreBottom ? ' has-more-bottom' : '')}>
+      <div className="convo-dock-strips" ref={ref}>
+        {children}
+      </div>
+    </div>
+  )
+}
+
+function Queue({ items, compact = false, onSendNow, said, sendNowKey }: { items: ConvoQueued[]; compact?: boolean; onSendNow?: () => void; said?: string; sendNowKey?: string }) {
   // The person's own, and what another session (or the system) sent: told
   // apart (11-14) — the others' not the person's to hurry, nor counted as
   // theirs; shown as from where they came, a few lines, the whole at a tap.
+  // When stacked with other strips (compact), fold into one summary line with
+  // the Send Now action beside it and expand on tap.
+  const [expanded, setExpanded] = useState(false)
+  useEffect(() => {
+    if (compact) setExpanded(false)
+  }, [compact])
   const mine = items.filter((q) => !q.note)
   const others = items.filter((q) => q.note)
+  const folded = compact && !expanded
+  const sumText = mine.length
+    ? t(folded ? 'convo.queuedShort' : 'convo.queued', { n: mine.length })
+    : t(folded ? 'convo.queuedOthersShort' : 'convo.queuedOthers', { n: others.length })
   return (
-    <div className="convo-queue" role="status">
+    <div className={'convo-queue' + (folded ? ' is-compact' : '')} role="status">
       <div className="convo-queue-head">
-        <span className="convo-queue-sum">{mine.length ? t('convo.queued', { n: mine.length }) : t('convo.queuedOthers', { n: others.length })}</span>
+        {compact ? (
+          <button
+            type="button"
+            className="convo-queue-sum-btn"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((v) => !v)}
+          >
+            <span className="convo-queue-sum">{sumText}</span>
+            <ChevronDown size={14} className={'convo-queue-chev' + (expanded ? ' is-open' : '')} aria-hidden="true" />
+          </button>
+        ) : (
+          <span className="convo-queue-sum">{sumText}</span>
+        )}
         {said ? (
           <span className="convo-queue-said">{said}</span>
         ) : (
@@ -3754,14 +3862,18 @@ function Queue({ items, onSendNow, said, sendNowKey }: { items: ConvoQueued[]; o
           )
         )}
       </div>
-      {mine.map((q, i) => (
-        <div key={'m' + i} className="convo-queue-row">
-          <div className="convo-queue-text">{queueWords(q.text)}</div>
-        </div>
-      ))}
-      {others.map((q, i) => (
-        <QueuedNote key={'n' + i} q={q} />
-      ))}
+      {!folded && (
+        <>
+          {mine.map((q, i) => (
+            <div key={'m' + i} className="convo-queue-row">
+              <div className="convo-queue-text">{queueWords(q.text)}</div>
+            </div>
+          ))}
+          {others.map((q, i) => (
+            <QueuedNote key={'n' + i} q={q} />
+          ))}
+        </>
+      )}
     </div>
   )
 }

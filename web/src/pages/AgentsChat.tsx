@@ -4653,7 +4653,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         </p>
       )}
       {/* (Something written while it works: what will become of it, said while it is typed — the placeholder that said so is gone by then.) */}
-      {!blocked && draft.trim() && agent?.status === 'working' && <p className="agents-chat-why is-note">{t(steers ? 'convo.steerNote' : 'convo.queueNote')}</p>}
+      {!blocked && draft.trim() && agent?.status === 'working' && <p className="agents-chat-why is-note is-queue-hint">{t(steers ? 'convo.steerNote' : 'convo.queueNote')}</p>}
       {panelOpen && <PanelWindow key={bindKey} sid={sid} agent={convo.bind?.agent} active={active} press={pressBody} onSettled={convo.refresh} onInput={onInteract} onFull={() => openTerminal()} toast={toast} />}
       {showDraftCard && activeBlocker?.draft && (
         <DraftCard
