@@ -31,8 +31,19 @@ export interface DurationDraft {
 export type SettingDraftValue = boolean | string | DurationDraft
 export type SettingDraftMap = Record<string, SettingDraftValue>
 
-export const SETTING_GROUP_ORDER = ['recording', 'files', 'sessions', 'auth', 'general', 'features'] as const
+export const SETTING_GROUP_ORDER = ['aux_llm', 'recording', 'files', 'sessions', 'auth', 'general', 'features'] as const
 export type SettingGroupKey = (typeof SETTING_GROUP_ORDER)[number]
+
+const THOUGHT_LANG_LABELS: Record<string, string> = {
+  'zh-CN': '简体中文',
+  'zh-TW': '繁體中文',
+  en: 'English',
+  ja: '日本語',
+  ko: '한국어',
+  fr: 'Français',
+  de: 'Deutsch',
+  es: 'Español',
+}
 
 const UNIT_SECONDS: Record<DurationUnit, number> = {
   s: 1,
@@ -61,6 +72,7 @@ export function composeDurationSeconds(draft: DurationDraft): number | null {
 export function draftValueFromItem(item: AdminSettingItem): SettingDraftValue {
   if (item.type === 'bool') return Boolean(item.value)
   if (item.type === 'duration') return decomposeDuration(Number(item.value) || 0)
+  if (item.type === 'secret') return ''
   return String(item.value ?? '')
 }
 
@@ -142,18 +154,43 @@ export function formatUptime(seconds: number): string {
   return formatPolicyDuration(s)
 }
 
+export function enumOptionLabel(item: AdminSettingItem, opt: string): string {
+  if (item.key === 'default_language') {
+    if (opt === 'zh-CN') return t('admin.sysSettings.lang.zhCN')
+    if (opt === 'en') return t('admin.sysSettings.lang.en')
+    return t('admin.sysSettings.lang.auto')
+  }
+  if (item.key === 'aux_llm_thought_default_mode') {
+    return opt === 'summarize' ? t('settings.translateModeSummarize') : t('settings.translateModeTranslate')
+  }
+  if (item.key === 'aux_llm_thought_default_lang') {
+    return THOUGHT_LANG_LABELS[opt] ?? opt
+  }
+  return opt
+}
+
 export function formatSettingValue(item: AdminSettingItem, rawVal: unknown = item.value): string {
+  if (item.type === 'secret') {
+    if (rawVal) {
+      if (rawVal === item.value && item.secret_hint) {
+        return t('admin.sysSettings.secretSetHint', { hint: item.secret_hint })
+      }
+      return t('admin.sysSettings.secretSet')
+    }
+    return t('admin.sysSettings.secretUnset')
+  }
   if (item.type === 'bool') {
     return rawVal ? t('admin.sysSettings.on') : t('admin.sysSettings.off')
   }
   if (item.type === 'duration') {
     return formatPolicyDuration(Number(rawVal) || 0)
   }
-  if (item.type === 'enum' && item.key === 'default_language') {
-    const s = String(rawVal ?? '')
-    if (s === 'zh-CN') return t('admin.sysSettings.lang.zhCN')
-    if (s === 'en') return t('admin.sysSettings.lang.en')
-    return t('admin.sysSettings.lang.auto')
+  if (item.type === 'enum') {
+    return enumOptionLabel(item, String(rawVal ?? ''))
+  }
+  if (item.type === 'string') {
+    const s = String(rawVal ?? '').trim()
+    return s || t('admin.sysSettings.unset')
   }
   const num = String(rawVal ?? '')
   if (item.unit === 'days') return t('admin.sysSettings.unitVal.days', { n: num })
@@ -233,6 +270,42 @@ export function validateSettingDraft(item: AdminSettingItem, draftVal: SettingDr
     }
     return { ok: true, value: s }
   }
+  if (item.type === 'string') {
+    const s = typeof draftVal === 'string' ? draftVal.trim() : ''
+    if (item.key === 'aux_llm_base_url') {
+      if (s === '') return { ok: true, value: '' }
+      if (s.length > 512) return { ok: false, error: t('admin.sysSettings.err.tooLong') }
+      if (s.includes('?') || s.includes('#')) return { ok: false, error: t('admin.sysSettings.err.url') }
+      try {
+        const u = new URL(s)
+        if (
+          (u.protocol !== 'http:' && u.protocol !== 'https:') ||
+          !u.hostname ||
+          u.hostname.includes('%') ||
+          u.username ||
+          u.password ||
+          u.search !== '' ||
+          u.hash !== ''
+        ) {
+          return { ok: false, error: t('admin.sysSettings.err.url') }
+        }
+      } catch {
+        return { ok: false, error: t('admin.sysSettings.err.url') }
+      }
+      return { ok: true, value: s.replace(/\/+$/, '') }
+    }
+    if (item.key === 'aux_llm_model' && s.length > 128) {
+      return { ok: false, error: t('admin.sysSettings.err.tooLong') }
+    }
+    return { ok: true, value: s }
+  }
+  if (item.type === 'secret') {
+    const s = typeof draftVal === 'string' ? draftVal.trim() : ''
+    if (s.length > 4096) {
+      return { ok: false, error: t('admin.sysSettings.err.tooLong') }
+    }
+    return { ok: true, value: s }
+  }
   return { ok: true, value: item.value }
 }
 
@@ -255,12 +328,63 @@ export function collectSettingsChanges(
       dirtyKeys.push(item.key)
       continue
     }
+    if (item.type === 'secret') {
+      if (typeof res.value === 'string' && res.value !== '') {
+        values[item.key] = res.value
+        dirtyKeys.push(item.key)
+      }
+      continue
+    }
     if (res.value !== item.value) {
       values[item.key] = res.value
       dirtyKeys.push(item.key)
     }
   }
   return { values, errors, dirtyKeys }
+}
+
+export interface AuxLLMTestPayload {
+  base_url?: string
+  model?: string
+  api_key?: string
+  mode?: string
+  target_lang?: string
+}
+
+export function buildAuxLLMTestState(
+  items: AdminSettingItem[],
+  draft: SettingDraftMap,
+): { canTest: boolean; payload: AuxLLMTestPayload } {
+  const byKey = new Map(items.map((x) => [x.key, x]))
+  const urlItem = byKey.get('aux_llm_base_url')
+  const modelItem = byKey.get('aux_llm_model')
+  const keyItem = byKey.get('aux_llm_api_key')
+  const modeItem = byKey.get('aux_llm_thought_default_mode')
+  const langItem = byKey.get('aux_llm_thought_default_lang')
+
+  const urlRes = urlItem ? validateSettingDraft(urlItem, draft[urlItem.key]) : { ok: true as const, value: '' }
+  const modelRes = modelItem ? validateSettingDraft(modelItem, draft[modelItem.key]) : { ok: true as const, value: '' }
+  const keyRes = keyItem ? validateSettingDraft(keyItem, draft[keyItem.key]) : { ok: true as const, value: '' }
+
+  const effectiveURL = urlRes.ok ? String(urlRes.value ?? '').trim() : ''
+  const effectiveModel = modelRes.ok ? String(modelRes.value ?? '').trim() : ''
+  const canTest = Boolean(urlRes.ok && modelRes.ok && keyRes.ok && effectiveURL && effectiveModel)
+
+  const payload: AuxLLMTestPayload = {}
+  if (urlItem && !urlItem.locked && effectiveURL) payload.base_url = effectiveURL
+  if (modelItem && !modelItem.locked && effectiveModel) payload.model = effectiveModel
+  if (keyItem && !keyItem.locked && keyRes.ok && typeof keyRes.value === 'string' && keyRes.value !== '') {
+    payload.api_key = keyRes.value
+  }
+  if (modeItem) {
+    const m = modeItem.locked ? String(modeItem.value ?? '') : String(draft[modeItem.key] ?? modeItem.value ?? '')
+    if (m) payload.mode = m
+  }
+  if (langItem) {
+    const l = langItem.locked ? String(langItem.value ?? '') : String(draft[langItem.key] ?? langItem.value ?? '')
+    if (l) payload.target_lang = l
+  }
+  return { canTest, payload }
 }
 
 export function settingLabel(key: string): string {

@@ -59,8 +59,8 @@ func TestAdminSettingsAccessControl(t *testing.T) {
 	r := admin.do("GET", "/api/admin/settings", nil)
 	mustStatus(t, r, http.StatusOK, "admin get")
 	items := r.json()["settings"].([]any)
-	if len(items) != 12 {
-		t.Fatalf("expected 12 configurable settings, got %d", len(items))
+	if len(items) != len(systemSettingSpecs) {
+		t.Fatalf("expected %d configurable settings, got %d", len(systemSettingSpecs), len(items))
 	}
 }
 

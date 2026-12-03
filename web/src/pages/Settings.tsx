@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { ArrowLeft, Bot, Brain, ChevronDown, ChevronRight, Film, Gauge, Keyboard, KeyRound, Languages, LogOut, Minus, Plus, ScrollText, Search, ServerCog, SlidersHorizontal, SquareTerminal, User, Users, X } from 'lucide-react'
+import { ArrowLeft, Bot, Brain, ChevronDown, ChevronRight, Film, Gauge, Keyboard, KeyRound, Languages, Lock, LogOut, Minus, Plus, ScrollText, Search, ServerCog, SlidersHorizontal, SquareTerminal, User, Users, X } from 'lucide-react'
 import { disablePush, enablePush, pushState, syncPush, type PushState } from '../push'
 import { api, ApiError, authGen, errorText, type Me } from '../api'
 import { getLang, hasKey, setLang, t, type Lang } from '../i18n'
@@ -19,6 +19,16 @@ import { CustomKeysSection } from './CustomKeys'
 import { playChime } from '../terminal/chime'
 import { setScreenReader, useScreenReader } from '../terminal/screenReader'
 import { saveTranslateConfig, testTranslateConfig, TRANSLATE_LANGS, useTranslateConfig, type TranslateConfig, type TranslateMode } from '../terminal/thoughtTranslate'
+import {
+  buildUserTranslateSavePatch,
+  buildUserTranslateTestPayload,
+  canSubmitTranslateForm,
+  initialSelectedSource,
+  isLocalTranslateUrl,
+  isTranslateFormDirty,
+  needsPersonalApiKey,
+  resolveTranslateUiState,
+} from './translateSettingsLogic'
 import { Markdown } from '../terminal/markdown'
 import { Avatar, AvatarTooLarge, squareAvatar } from '../components/Avatar'
 import { SubscriptionsSection } from './Subscriptions'
@@ -118,9 +128,10 @@ function Seg<T extends string>(props: { labelledBy: string; value: T; options: [
 
 function InlineTranslateCard({ onDirty }: { onDirty: (d: boolean) => void }) {
   const toast = useToast()
-  const { config } = useTranslateConfig()
+  const { config, refresh } = useTranslateConfig()
   const [mode, setMode] = useState<TranslateMode>(config?.mode === 'summarize' ? 'summarize' : 'translate')
   const [targetLang, setTargetLang] = useState(config?.target_lang || 'zh-CN')
+  const [auxSource, setAuxSource] = useState<'org' | 'user'>(() => initialSelectedSource(config))
   const [baseUrl, setBaseUrl] = useState(config?.base_url || 'https://api.deepseek.com/v1')
   const [model, setModel] = useState(config?.model || 'deepseek-flash')
   const [apiKey, setApiKey] = useState('')
@@ -128,24 +139,39 @@ function InlineTranslateCard({ onDirty }: { onDirty: (d: boolean) => void }) {
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
   const [testState, setTestState] = useState<{ ok: boolean; latency?: number; sample?: string; error?: string } | null>(null)
-  const synced = useRef(false)
+  const lastConfigRef = useRef<TranslateConfig | null>(null)
 
   useEffect(() => {
-    if (!config || synced.current) return
-    synced.current = true
-    setMode(config.mode === 'summarize' ? 'summarize' : 'translate')
-    setTargetLang(config.target_lang || 'zh-CN')
-    setBaseUrl(config.base_url || 'https://api.deepseek.com/v1')
-    setModel(config.model || 'deepseek-flash')
+    void refresh()
+  }, [refresh])
+
+  useEffect(() => {
+    if (!config) return
+    const prev = lastConfigRef.current
+    lastConfigRef.current = config
+    if (!prev) {
+      setMode(config.mode === 'summarize' ? 'summarize' : 'translate')
+      setTargetLang(config.target_lang || 'zh-CN')
+      setAuxSource(initialSelectedSource(config))
+      setBaseUrl(config.base_url || 'https://api.deepseek.com/v1')
+      setModel(config.model || 'deepseek-flash')
+      return
+    }
+    if (
+      prev.org_aux?.configured !== config.org_aux?.configured ||
+      prev.org_aux?.allow_user !== config.org_aux?.allow_user ||
+      prev.active_source !== config.active_source
+    ) {
+      setAuxSource(initialSelectedSource(config))
+      if (config.base_url) setBaseUrl(config.base_url)
+      if (config.model) setModel(config.model)
+    }
   }, [config])
 
-  const dirty =
-    !!config &&
-    (mode !== (config.mode === 'summarize' ? 'summarize' : 'translate') ||
-      targetLang !== config.target_lang ||
-      baseUrl.trim() !== config.base_url ||
-      model.trim() !== config.model ||
-      apiKey.trim() !== '')
+  const draft = { mode, targetLang, source: auxSource, baseUrl, model, apiKey }
+  const ui = resolveTranslateUiState(config, auxSource, baseUrl)
+  const dirty = isTranslateFormDirty(config, draft)
+  const { canSave, canTest } = canSubmitTranslateForm(config, draft)
 
   useEffect(() => onDirty(dirty), [dirty, onDirty])
 
@@ -154,7 +180,7 @@ function InlineTranslateCard({ onDirty }: { onDirty: (d: boolean) => void }) {
     setToggling(true)
     try {
       const saved = await saveTranslateConfig({ enabled: next })
-      if (saved.enabled && !saved.has_key && !isLocalTranslateUrl(saved.base_url)) {
+      if (needsPersonalApiKey(saved)) {
         toast(t('convo.translate.needKey'))
       } else {
         toast(t(saved.enabled ? 'convo.translate.enabled' : 'convo.translate.disabled'))
@@ -168,17 +194,12 @@ function InlineTranslateCard({ onDirty }: { onDirty: (d: boolean) => void }) {
 
   const save = async (e: FormEvent) => {
     e.preventDefault()
-    if (saving) return
+    if (saving || !canSave) return
     setSaving(true)
     try {
-      const patch: Parameters<typeof saveTranslateConfig>[0] = {
-        mode,
-        target_lang: targetLang,
-        base_url: baseUrl.trim(),
-        model: model.trim(),
-      }
-      if (apiKey.trim()) patch.api_key = apiKey.trim()
-      await saveTranslateConfig(patch)
+      const patch = buildUserTranslateSavePatch(config, draft)
+      const saved = await saveTranslateConfig(patch)
+      setAuxSource(initialSelectedSource(saved))
       setApiKey('')
       toast(t('settings.saved'))
     } catch (err) {
@@ -203,16 +224,10 @@ function InlineTranslateCard({ onDirty }: { onDirty: (d: boolean) => void }) {
   }
 
   const runTest = async () => {
-    if (testing) return
+    if (testing || !canTest) return
     setTesting(true)
     try {
-      const res = await testTranslateConfig({
-        mode,
-        target_lang: targetLang,
-        base_url: baseUrl.trim(),
-        model: model.trim(),
-        ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
-      })
+      const res = await testTranslateConfig(buildUserTranslateTestPayload(config, draft))
       setTestState({ ok: true, latency: res.latency_ms, sample: res.sample })
     } catch (err) {
       setTestState({ ok: false, error: errorText(err) })
@@ -221,13 +236,15 @@ function InlineTranslateCard({ onDirty }: { onDirty: (d: boolean) => void }) {
     }
   }
 
-  const missingKey = !!config?.enabled && !config.has_key && !isLocalTranslateUrl(baseUrl)
-
   return (
     <section className="section">
       <div className="sm-sec-head">
         <h2>{t('settings.translate')}</h2>
-        {missingKey && <span className="sm-badge is-warn">{t('settings.translateKeyMissing')}</span>}
+        {ui.badgeText && (
+          <span className={'sm-badge' + (ui.badgeTone === 'warn' ? ' is-warn' : ui.badgeTone === 'accent' ? ' is-accent' : '')}>
+            {ui.badgeText}
+          </span>
+        )}
       </div>
       <form className="settings-group" onSubmit={save}>
         <Switch
@@ -251,52 +268,103 @@ function InlineTranslateCard({ onDirty }: { onDirty: (d: boolean) => void }) {
             ))}
           </select>
         </Setting>
-        <Setting label={t('settings.translateBaseUrl')} id="sm-tr-url">
-          <input
-            className="input sm-field-input mono"
-            aria-labelledby="sm-tr-url"
-            value={baseUrl}
-            onChange={(e) => setBaseUrl(e.target.value)}
-            placeholder="https://api.deepseek.com/v1"
-            autoCapitalize="none"
-            autoCorrect="off"
-            spellCheck={false}
-          />
-        </Setting>
-        <Setting label={t('settings.translateModel')} id="sm-tr-model">
-          <input
-            className="input sm-field-input mono"
-            aria-labelledby="sm-tr-model"
-            value={model}
-            onChange={(e) => setModel(e.target.value)}
-            placeholder="deepseek-chat"
-            autoCapitalize="none"
-            autoCorrect="off"
-            spellCheck={false}
-          />
-        </Setting>
-        <Setting
-          label={t('settings.translateKey')}
-          hint={config?.has_key ? t('settings.translateKeySaved') : t('settings.translateKeyPlaceholder')}
-          id="sm-tr-key"
-        >
-          <div className="sm-key-inline">
-            <input
-              type="password"
-              className="input sm-field-input"
-              aria-labelledby="sm-tr-key"
-              value={apiKey}
-              onChange={(e) => setApiKey(e.target.value)}
-              placeholder={config?.has_key ? '••••••••' : 'sk-...'}
-              autoComplete="new-password"
+
+        {ui.showSourceSelector && (
+          <Setting
+            label={t('settings.translateSource')}
+            hint={ui.activeLabel || undefined}
+            id="sm-tr-source"
+          >
+            <Seg
+              labelledBy="sm-tr-source"
+              value={ui.selectedSource}
+              options={[
+                ['org', t('settings.translateSourceOrg')],
+                ['user', t('settings.translateSourceUser')],
+              ]}
+              onChange={(v) => { setAuxSource(v); setTestState(null) }}
             />
-            {config?.has_key && (
-              <button type="button" className="btn" disabled={saving} onClick={() => void clearKey()}>
-                {t('settings.translateClearKey')}
-              </button>
-            )}
+          </Setting>
+        )}
+
+        {ui.locked && (
+          <div className={'sm-aux-note' + (ui.showLockedUnconfigured ? ' is-warn' : '')} role="note">
+            <Lock size={14} aria-hidden="true" />
+            <div className="sm-aux-note-body">
+              <div className="sm-aux-note-title">{t('settings.translateLockedByAdmin')}</div>
+              <p className="sm-aux-note-desc">
+                {ui.showLockedUnconfigured
+                  ? t('settings.translateLockedUnconfigured')
+                  : t('settings.translateLockedHint')}
+              </p>
+              {ui.activeLabel && <p className="sm-aux-note-active">{ui.activeLabel}</p>}
+            </div>
           </div>
-        </Setting>
+        )}
+
+        {ui.showOrgModelRow && (
+          <Setting
+            label={t('settings.translateOrgModelLabel')}
+            hint={ui.locked ? undefined : t('settings.translateOrgModelHint')}
+            id="sm-tr-org-model"
+          >
+            <span className="sm-aux-model mono" aria-labelledby="sm-tr-org-model">
+              {ui.orgModel}
+            </span>
+          </Setting>
+        )}
+
+        {ui.showPersonalForm && (
+          <>
+            <Setting label={t('settings.translateBaseUrl')} id="sm-tr-url">
+              <input
+                className="input sm-field-input mono"
+                aria-labelledby="sm-tr-url"
+                value={baseUrl}
+                onChange={(e) => setBaseUrl(e.target.value)}
+                placeholder="https://api.deepseek.com/v1"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+              />
+            </Setting>
+            <Setting label={t('settings.translateModel')} id="sm-tr-model">
+              <input
+                className="input sm-field-input mono"
+                aria-labelledby="sm-tr-model"
+                value={model}
+                onChange={(e) => setModel(e.target.value)}
+                placeholder="deepseek-flash"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+              />
+            </Setting>
+            <Setting
+              label={t('settings.translateKey')}
+              hint={config?.has_key ? t('settings.translateKeySaved') : t('settings.translateKeyPlaceholder')}
+              id="sm-tr-key"
+            >
+              <div className="sm-key-inline">
+                <input
+                  type="password"
+                  className="input sm-field-input"
+                  aria-labelledby="sm-tr-key"
+                  value={apiKey}
+                  onChange={(e) => setApiKey(e.target.value)}
+                  placeholder={config?.has_key ? '••••••••' : 'sk-...'}
+                  autoComplete="new-password"
+                />
+                {config?.has_key && (
+                  <button type="button" className="btn" disabled={saving} onClick={() => void clearKey()}>
+                    {t('settings.translateClearKey')}
+                  </button>
+                )}
+              </div>
+            </Setting>
+          </>
+        )}
+
         <div className="sm-card-foot">
           <div className="sm-card-foot-msg">
             {testState && (
@@ -307,10 +375,10 @@ function InlineTranslateCard({ onDirty }: { onDirty: (d: boolean) => void }) {
             )}
           </div>
           <div className="sm-card-foot-acts">
-            <button type="button" className="btn" disabled={testing || saving || !baseUrl.trim() || !model.trim()} onClick={() => void runTest()}>
+            <button type="button" className="btn" disabled={testing || saving || !canTest} onClick={() => void runTest()}>
               {t(testing ? 'settings.translateTesting' : 'settings.translateTest')}
             </button>
-            <button type="submit" className="btn btn-primary" disabled={saving || !dirty || !baseUrl.trim() || !model.trim()}>
+            <button type="submit" className="btn btn-primary" disabled={saving || !dirty || !canSave}>
               {t(saving ? 'common.saving' : 'common.save')}
             </button>
           </div>
@@ -1033,8 +1101,6 @@ export function SettingsPage() {
   )
 }
 
-const isLocalTranslateUrl = (url: string) => /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?\b/i.test(url.trim())
-
 const previewSampleFor = (targetLang: string) =>
   targetLang === 'en'
     ? '先检查缓存命中情况，再返回结果。\n\n- 确认 `cache.get(key)` 返回的是有效条目。\n- 如果缓存已过期，则回退请求上游接口。'
@@ -1047,18 +1113,21 @@ const previewTitleOf = (text: string) => {
 
 function TranslateSection({ onDirty }: { onDirty: (d: boolean) => void }) {
   const toast = useToast()
-  const { config } = useTranslateConfig()
+  const { config, refresh } = useTranslateConfig()
   const [open, setOpen] = useState(false)
   const [saving, setSaving] = useState(false)
 
   useEffect(() => onDirty(false), [onDirty])
+  useEffect(() => {
+    void refresh()
+  }, [refresh])
 
   const toggleEnabled = async (next: boolean) => {
     if (saving) return
     setSaving(true)
     try {
       const saved = await saveTranslateConfig({ enabled: next })
-      if (saved.enabled && !saved.has_key && !isLocalTranslateUrl(saved.base_url)) {
+      if (needsPersonalApiKey(saved)) {
         toast(t('convo.translate.needKey'))
         setOpen(true)
       } else {
@@ -1071,14 +1140,25 @@ function TranslateSection({ onDirty }: { onDirty: (d: boolean) => void }) {
     }
   }
 
+  const ui = resolveTranslateUiState(config, initialSelectedSource(config))
   const modeLabel = config?.mode === 'summarize' ? t('settings.translateModeSummarize') : t('settings.translateModeTranslate')
   const langLabel = TRANSLATE_LANGS.find((l) => l.code === (config?.target_lang || 'zh-CN'))?.label ?? (config?.target_lang || 'zh-CN')
-  const modelName = config?.model || 'deepseek-flash'
-  const keyStatus =
-    !config || config.has_key || isLocalTranslateUrl(config.base_url)
-      ? t('settings.translateKeyReady')
-      : t('settings.translateKeyMissing')
-  const summaryHint = `${modeLabel} · ${langLabel} · ${modelName} · ${keyStatus}`
+  const summaryParts = [modeLabel, langLabel]
+  if (ui.locked) {
+    summaryParts.push(t('settings.translateLockedByAdmin'))
+    if (ui.orgModel) summaryParts.push(ui.orgModel)
+  } else if (ui.orgConfigured && ui.activeSource === 'org') {
+    summaryParts.push(t('settings.translateSourceOrg'))
+    if (ui.orgModel) summaryParts.push(ui.orgModel)
+  } else {
+    summaryParts.push(config?.model || 'deepseek-flash')
+    summaryParts.push(
+      !config || config.has_key || isLocalTranslateUrl(config.base_url)
+        ? t('settings.translateKeyReady')
+        : t('settings.translateKeyMissing'),
+    )
+  }
+  const summaryHint = summaryParts.join(' · ')
 
   return (
     <section className="section">
@@ -1105,6 +1185,7 @@ function TranslateConfigDialog({ config, onClose }: { config: TranslateConfig | 
   const toast = useToast()
   const [mode, setMode] = useState<TranslateMode>(config?.mode === 'summarize' ? 'summarize' : 'translate')
   const [targetLang, setTargetLang] = useState(config?.target_lang || 'zh-CN')
+  const [auxSource, setAuxSource] = useState<'org' | 'user'>(() => initialSelectedSource(config))
   const [baseUrl, setBaseUrl] = useState(config?.base_url || 'https://api.deepseek.com/v1')
   const [model, setModel] = useState(config?.model || 'deepseek-flash')
   const [apiKey, setApiKey] = useState('')
@@ -1114,9 +1195,10 @@ function TranslateConfigDialog({ config, onClose }: { config: TranslateConfig | 
   const [showOrig, setShowOrig] = useState(false)
   const [testState, setTestState] = useState<{ ok: boolean; mode?: TranslateMode; latency?: number; original?: string; translated?: string; error?: string } | null>(null)
 
-  const dirty =
-    !!config &&
-    (mode !== (config.mode === 'summarize' ? 'summarize' : 'translate') || targetLang !== config.target_lang || baseUrl.trim() !== config.base_url || model.trim() !== config.model || apiKey.trim() !== '')
+  const draft = { mode, targetLang, source: auxSource, baseUrl, model, apiKey }
+  const ui = resolveTranslateUiState(config, auxSource, baseUrl)
+  const dirty = isTranslateFormDirty(config, draft)
+  const { canSave, canTest } = canSubmitTranslateForm(config, draft)
 
   const onLangChange = (next: string) => {
     setTargetLang(next)
@@ -1132,17 +1214,10 @@ function TranslateConfigDialog({ config, onClose }: { config: TranslateConfig | 
 
   const save = async (e: FormEvent) => {
     e.preventDefault()
-    if (saving) return
+    if (saving || !canSave) return
     setSaving(true)
     try {
-      const patch: Parameters<typeof saveTranslateConfig>[0] = {
-        mode,
-        target_lang: targetLang,
-        base_url: baseUrl.trim(),
-        model: model.trim(),
-      }
-      if (apiKey.trim()) patch.api_key = apiKey.trim()
-      await saveTranslateConfig(patch)
+      await saveTranslateConfig(buildUserTranslateSavePatch(config, draft))
       toast(t('settings.saved'))
       onClose()
     } catch (err) {
@@ -1167,18 +1242,12 @@ function TranslateConfigDialog({ config, onClose }: { config: TranslateConfig | 
   }
 
   const runTest = async () => {
-    if (testing) return
+    if (testing || !canTest) return
     setTesting(true)
     setPreviewOpen(true)
     setShowOrig(false)
     try {
-      const res = await testTranslateConfig({
-        mode,
-        target_lang: targetLang,
-        base_url: baseUrl.trim(),
-        model: model.trim(),
-        ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
-      })
+      const res = await testTranslateConfig(buildUserTranslateTestPayload(config, draft))
       setTestState({
         ok: true,
         mode: res.mode || mode,
@@ -1233,29 +1302,74 @@ function TranslateConfigDialog({ config, onClose }: { config: TranslateConfig | 
             ))}
           </select>
         </Field>
-        <Field label={t('settings.translateBaseUrl')} hint={t('settings.translateBaseUrlHint')}>
-          <input className="input" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="https://api.deepseek.com/v1" />
-        </Field>
-        <Field label={t('settings.translateModel')} hint={t('settings.translateModelHint')}>
-          <input className="input" value={model} onChange={(e) => setModel(e.target.value)} placeholder="deepseek-flash" />
-        </Field>
-        <Field label={t('settings.translateKey')} hint={config?.has_key ? t('settings.translateKeySaved') : t('settings.translateKeyPlaceholder')}>
-          <div className="tr-key-row">
-            <input
-              type="password"
-              autoComplete="off"
-              className="input"
-              value={apiKey}
-              onChange={(e) => setApiKey(e.target.value)}
-              placeholder={config?.has_key ? '••••••••' : 'sk-...'}
-            />
-            {config?.has_key && (
-              <button type="button" className="btn" disabled={saving} onClick={() => void clearKey()}>
-                {t('settings.translateClearKey')}
-              </button>
-            )}
+
+        {ui.showSourceSelector && (
+          <Field label={t('settings.translateSource')} hint={ui.activeLabel || undefined}>
+            <div className="seg" role="radiogroup" aria-label={t('settings.translateSource')}>
+              {(['org', 'user'] as const).map((src) => (
+                <button
+                  key={src}
+                  type="button"
+                  role="radio"
+                  aria-checked={ui.selectedSource === src}
+                  aria-pressed={ui.selectedSource === src}
+                  onClick={() => { setAuxSource(src); setTestState(null) }}
+                >
+                  {t(src === 'org' ? 'settings.translateSourceOrg' : 'settings.translateSourceUser')}
+                </button>
+              ))}
+            </div>
+          </Field>
+        )}
+
+        {ui.locked && (
+          <div className={'tr-aux-note' + (ui.showLockedUnconfigured ? ' is-warn' : '')} role="note">
+            <Lock size={14} aria-hidden="true" />
+            <div className="sm-aux-note-body">
+              <div className="sm-aux-note-title">{t('settings.translateLockedByAdmin')}</div>
+              <p className="sm-aux-note-desc">
+                {ui.showLockedUnconfigured
+                  ? t('settings.translateLockedUnconfigured')
+                  : t('settings.translateLockedHint')}
+              </p>
+              {ui.activeLabel && <p className="sm-aux-note-active">{ui.activeLabel}</p>}
+            </div>
           </div>
-        </Field>
+        )}
+
+        {ui.showOrgModelRow && (
+          <Field label={t('settings.translateOrgModelLabel')} hint={ui.locked ? undefined : t('settings.translateOrgModelHint')}>
+            <div className="tr-aux-model-box mono">{ui.orgModel}</div>
+          </Field>
+        )}
+
+        {ui.showPersonalForm && (
+          <>
+            <Field label={t('settings.translateBaseUrl')} hint={t('settings.translateBaseUrlHint')}>
+              <input className="input" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="https://api.deepseek.com/v1" />
+            </Field>
+            <Field label={t('settings.translateModel')} hint={t('settings.translateModelHint')}>
+              <input className="input" value={model} onChange={(e) => setModel(e.target.value)} placeholder="deepseek-flash" />
+            </Field>
+            <Field label={t('settings.translateKey')} hint={config?.has_key ? t('settings.translateKeySaved') : t('settings.translateKeyPlaceholder')}>
+              <div className="tr-key-row">
+                <input
+                  type="password"
+                  autoComplete="off"
+                  className="input"
+                  value={apiKey}
+                  onChange={(e) => setApiKey(e.target.value)}
+                  placeholder={config?.has_key ? '••••••••' : 'sk-...'}
+                />
+                {config?.has_key && (
+                  <button type="button" className="btn" disabled={saving} onClick={() => void clearKey()}>
+                    {t('settings.translateClearKey')}
+                  </button>
+                )}
+              </div>
+            </Field>
+          </>
+        )}
 
         <div className="tr-preview">
           <div className="tr-preview-meta">
@@ -1325,14 +1439,14 @@ function TranslateConfigDialog({ config, onClose }: { config: TranslateConfig | 
 
         </div>
         <div className="dlg-foot">
-          <button type="button" className="btn" disabled={testing || saving} onClick={() => void runTest()}>
+          <button type="button" className="btn" disabled={testing || saving || !canTest} onClick={() => void runTest()}>
             {testing ? t('settings.translateTesting') : t('settings.translateTest')}
           </button>
           <span className="tr-actions-spacer" />
           <button type="button" className="btn" disabled={saving} onClick={onClose}>
             {t('common.cancel')}
           </button>
-          <button type="submit" className="btn btn-primary" disabled={saving || !dirty}>
+          <button type="submit" className="btn btn-primary" disabled={saving || !dirty || !canSave}>
             {t('common.save')}
           </button>
         </div>

@@ -8,18 +8,20 @@ import (
 
 // SealedSecretKind names which database table holds a vault-sealed blob.
 const (
-	SealedKindCredential = "credential"
-	SealedKindTOTP       = "totp"
-	SealedKindTranslate  = "translate"
+	SealedKindCredential   = "credential"
+	SealedKindTOTP         = "totp"
+	SealedKindTranslate    = "translate"
+	SealedKindSystemSecret = "system_secret"
 )
 
 // SealedSecret is a single vault-encrypted row across all tables that store
 // secrets sealed by internal/vault. Used for startup health checks and
 // master key rotation (`corral rekey`). Never contains plaintext.
 type SealedSecret struct {
-	Table      string // SealedKindCredential, SealedKindTOTP, or SealedKindTranslate
-	ID         int64  // credential.id or user.id
-	OwnerID    int64  // owning user id (equals ID for totp and translate)
+	Table      string // SealedKindCredential, SealedKindTOTP, SealedKindTranslate, or SealedKindSystemSecret
+	ID         int64  // credential.id or user.id (0 for system_secret)
+	Name       string // secret name for SealedKindSystemSecret
+	OwnerID    int64  // owning user id (equals ID for totp and translate; 0 for system_secret)
 	Kind       string // credential.kind ("password" / "private_key"), or table name
 	Ciphertext []byte
 	WrappedKey []byte
@@ -36,6 +38,8 @@ func (s SealedSecret) AAD() []byte {
 		return []byte("totp:" + strconv.FormatInt(s.ID, 10))
 	case SealedKindTranslate:
 		return []byte("translate:" + strconv.FormatInt(s.ID, 10))
+	case SealedKindSystemSecret:
+		return []byte("system-secret:" + s.Name)
 	default:
 		return nil
 	}
@@ -122,6 +126,31 @@ func (s *Store) ListAllSealedSecrets(ctx context.Context) ([]SealedSecret, error
 	}
 	rows.Close()
 
+	// 4. Organization-level system secrets (e.g. auxiliary model API key).
+	rows, err = s.db.QueryContext(ctx,
+		`SELECT name, ciphertext, wrapped_key, key_id
+		 FROM system_secrets
+		 WHERE ciphertext IS NOT NULL AND length(ciphertext) > 0
+		 ORDER BY name`)
+	if err != nil {
+		return nil, fmt.Errorf("list system secrets: %w", err)
+	}
+	for rows.Next() {
+		var sec SealedSecret
+		sec.Table = SealedKindSystemSecret
+		sec.Kind = SealedKindSystemSecret
+		if err := rows.Scan(&sec.Name, &sec.Ciphertext, &sec.WrappedKey, &sec.KeyID); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan system secret: %w", err)
+		}
+		out = append(out, sec)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
 	return out, nil
 }
 
@@ -175,6 +204,20 @@ func (s *Store) ReplaceSealedSecret(ctx context.Context, old SealedSecret, newCT
 			 WHERE user_id = ? AND ciphertext = ? AND wrapped_key = ? AND key_id = ?`,
 			newCT, newWK, newKeyID, now,
 			old.ID, old.Ciphertext, old.WrappedKey, old.KeyID)
+		if err != nil {
+			return false, err
+		}
+		n, err = res.RowsAffected()
+		if err != nil {
+			return false, err
+		}
+	case SealedKindSystemSecret:
+		res, err := tx.ExecContext(ctx,
+			`UPDATE system_secrets
+			 SET ciphertext = ?, wrapped_key = ?, key_id = ?, updated_at = ?
+			 WHERE name = ? AND ciphertext = ? AND wrapped_key = ? AND key_id = ?`,
+			newCT, newWK, newKeyID, now,
+			old.Name, old.Ciphertext, old.WrappedKey, old.KeyID)
 		if err != nil {
 			return false, err
 		}

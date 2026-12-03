@@ -321,7 +321,7 @@ export interface AdminSystemStatus {
 
 export type AdminSettingSource = 'env' | 'db' | 'default'
 export type AdminSettingLockReason = '' | 'env' | 'restart_required'
-export type AdminSettingType = 'bool' | 'int' | 'duration' | 'enum'
+export type AdminSettingType = 'bool' | 'int' | 'duration' | 'enum' | 'string' | 'secret'
 
 export interface AdminSettingItem {
   key: string
@@ -331,6 +331,7 @@ export interface AdminSettingItem {
   unit?: string
   value: boolean | number | string
   default_value: boolean | number | string
+  secret_hint?: string
   min?: number
   max?: number
   options?: string[]
@@ -339,6 +340,14 @@ export interface AdminSettingItem {
   lock_reason?: AdminSettingLockReason
   updated_at?: number
   updated_by?: string
+}
+
+export interface AdminAuxLLMTestResult {
+  ok: boolean
+  mode?: string
+  original?: string
+  sample: string
+  latency_ms: number
 }
 
 export interface AdminSystemSettingsResponse {

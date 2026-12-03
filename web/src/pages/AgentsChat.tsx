@@ -1326,15 +1326,15 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }, [active])
   useEffect(() => {
     if (!active) return
-    const desktopBar = !isTouch && window.matchMedia('(pointer: fine)').matches
+    const tabStripBar = !stack && (wb || (!isTouch && window.matchMedia('(pointer: fine)').matches))
     if (stack && screen === 'list') {
       setChromeColor(null)
       refreshChromeColor()
     } else {
-      setChromeColor(desktopBar ? (scheme.dark ? '#15181d' : '#f6f7f9') : (scheme.theme.background ?? null))
+      setChromeColor(tabStripBar ? (scheme.dark ? '#15181d' : '#f6f7f9') : (scheme.theme.background ?? null))
     }
     document.documentElement.classList.toggle('term-dark', scheme.dark)
-  }, [active, scheme, stack, screen])
+  }, [active, scheme, stack, screen, wb])
   useEffect(() => {
     const vv = window.visualViewport
     const apply = () => {
@@ -5406,7 +5406,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     void saveTranslateConfig(want === 'off' ? { enabled: false } : { enabled: true, mode: want }).then(
       (saved) => {
         if (!saved.enabled) toast(t('convo.translate.disabled'))
-        else if (!saved.has_key && !/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?\b/i.test(saved.base_url)) toast(t('convo.translate.needKey'))
+        else if (saved.active_source === 'user' && !saved.has_key && !/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?\b/i.test(saved.base_url)) toast(t('convo.translate.needKey'))
         else toast(t(saved.mode === 'summarize' ? 'convo.translate.modeSummarizeOn' : 'convo.translate.modeTranslateOn'))
       },
       (e) => toast(errorText(e), true),

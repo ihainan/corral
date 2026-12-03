@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ihainan/corral/internal/sshx"
+	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
 )
 
@@ -575,12 +576,17 @@ func (s *Server) resolveAgyTitleSync(ctx context.Context, userID int64, info agy
 	if fb == "" || userID <= 0 || s.store == nil || s.vault == nil {
 		return fb, false
 	}
-	cfg, err := s.store.TranslateConfigOf(ctx, userID)
-	if err != nil || !cfg.Enabled || cfg.BaseURL == "" || cfg.Model == "" || len(cfg.Ciphertext) == 0 {
+	cfg, err := s.effectiveTranslateConfig(ctx, userID)
+	if err != nil || !cfg.Enabled {
+		return fb, false
+	}
+	target, err := s.resolveEffectiveAuxLLM(userID, cfg)
+	if err != nil || (target.Source == store.AuxSourceUser && target.APIKey == "") {
 		return fb, false
 	}
 	cacheKey := "agy-title:" + agyTitleDigest(info)
-	if cached, err := s.store.CachedThoughtTranslations(ctx, userID, cfg.TargetLang, []string{cacheKey}); err == nil {
+	cacheLang := translateCacheKey("translate", cfg.TargetLang, target)
+	if cached, err := s.store.CachedThoughtTranslations(ctx, userID, cacheLang, []string{cacheKey}); err == nil {
 		if t := strings.TrimSpace(cached[cacheKey]); t != "" {
 			return t, false
 		}
@@ -588,12 +594,19 @@ func (s *Server) resolveAgyTitleSync(ctx context.Context, userID int64, info agy
 	return fb, true
 }
 
-// generateAgyTitleLLM calls the user's configured translation LLM to summarize
+// generateAgyTitleLLM calls the effective auxiliary model to summarize
 // the AGY conversation topic and stores the result in SQLite.
 func (s *Server) generateAgyTitleLLM(ctx context.Context, userID int64, info agyPaneTitleInfo) (string, error) {
-	cfg, err := s.store.TranslateConfigOf(ctx, userID)
-	if err != nil || !cfg.Enabled || cfg.BaseURL == "" || cfg.Model == "" || len(cfg.Ciphertext) == 0 {
+	cfg, err := s.effectiveTranslateConfig(ctx, userID)
+	if err != nil || !cfg.Enabled {
 		return "", err
+	}
+	target, err := s.resolveEffectiveAuxLLM(userID, cfg)
+	if err != nil {
+		return "", nil
+	}
+	if target.Source == store.AuxSourceUser && target.APIKey == "" {
+		return "", nil
 	}
 	prompt := agyTitleUserPrompt(info)
 	if prompt == "" {
@@ -601,16 +614,13 @@ func (s *Server) generateAgyTitleLLM(ctx context.Context, userID int64, info agy
 	}
 	digest := agyTitleDigest(info)
 	cacheKey := "agy-title:" + digest
-	if cached, err := s.store.CachedThoughtTranslations(ctx, userID, cfg.TargetLang, []string{cacheKey}); err == nil {
+	cacheLang := translateCacheKey("translate", cfg.TargetLang, target)
+	if cached, err := s.store.CachedThoughtTranslations(ctx, userID, cacheLang, []string{cacheKey}); err == nil {
 		if t := strings.TrimSpace(cached[cacheKey]); t != "" {
 			return t, nil
 		}
 	}
-	apiKey, err := s.openTranslateKey(cfg)
-	if err != nil {
-		return "", err
-	}
-	flightKey := strconv.FormatInt(userID, 10) + ":" + cfg.TargetLang + ":" + cacheKey
+	flightKey := strconv.FormatInt(userID, 10) + ":" + cacheLang + ":" + cacheKey
 	out, err := s.translateFlight.do(flightKey, func() (string, error) {
 		sem := s.translateFlight.sem(userID)
 		select {
@@ -621,7 +631,7 @@ func (s *Server) generateAgyTitleLLM(ctx context.Context, userID int64, info agy
 		}
 		lctx, cancel := context.WithTimeout(ctx, agyTitleLLMTimeout)
 		defer cancel()
-		raw, err := s.callChatLLM(lctx, cfg.BaseURL, cfg.Model, apiKey, agyTitleSystemPrompt(cfg.TargetLang), prompt, 0.2)
+		raw, err := s.callAuxChatLLM(lctx, target, agyTitleSystemPrompt(cfg.TargetLang), prompt, 0.2)
 		if err != nil {
 			return "", err
 		}
@@ -629,7 +639,7 @@ func (s *Server) generateAgyTitleLLM(ctx context.Context, userID int64, info agy
 		if title == "" {
 			return "", nil
 		}
-		_ = s.store.PutThoughtTranslation(lctx, userID, cacheKey, cfg.TargetLang, title)
+		_ = s.store.PutThoughtTranslation(lctx, userID, cacheKey, cacheLang, title)
 		return title, nil
 	})
 	return out, err

@@ -32,6 +32,13 @@ const linkPolicyUrl = loadTs('../src/linkPolicy.ts')
 const linkPolicy = await import(linkPolicyUrl)
 
 const ALL_KEYS = [
+  'aux_llm_base_url',
+  'aux_llm_model',
+  'aux_llm_api_key',
+  'aux_llm_allow_user',
+  'aux_llm_thought_default_enabled',
+  'aux_llm_thought_default_mode',
+  'aux_llm_thought_default_lang',
   'recording',
   'recording_days',
   'recording_max_mb',
@@ -428,6 +435,130 @@ const ALL_KEYS = [
   assert.equal(tabA.applyDefaultLanguage('en'), false)
   assert.equal(tabA.getLang(), 'zh-CN')
   assert.equal(globalThis.document.documentElement.lang, 'zh-CN')
+}
+
+// 9. Auxiliary model string/secret settings: formatting, validation, dirty detection, test payload, public copy.
+{
+  i18n.setLang('zh-CN')
+  const zhUrlDesc = i18n.t('admin.sysSettings.item.aux_llm_base_url.desc')
+  assert.ok(!zhUrlDesc.includes('10.0.0.10') && !zhUrlDesc.includes('内部网关'), `zh url desc must use public examples: ${zhUrlDesc}`)
+  assert.ok(zhUrlDesc.includes('https://api.openai.com/v1'))
+  assert.ok(i18n.hasKey('error.api_key_required'))
+  assert.ok(!i18n.t('error.api_key_required').includes('!') && !i18n.t('error.api_key_required').includes('！'))
+  i18n.setLang('en')
+  const enUrlDesc = i18n.t('admin.sysSettings.item.aux_llm_base_url.desc')
+  assert.ok(!enUrlDesc.includes('10.0.0.10') && !enUrlDesc.toLowerCase().includes('internal gateway'), `en url desc must use public examples: ${enUrlDesc}`)
+  assert.ok(i18n.hasKey('error.api_key_required'))
+  i18n.setLang('zh-CN')
+
+  const auxItems = [
+    {
+      key: 'aux_llm_base_url',
+      env: 'CORRAL_AUX_LLM_BASE_URL',
+      group: 'aux_llm',
+      type: 'string',
+      value: 'https://api.openai.com/v1',
+      default_value: '',
+      source: 'db',
+      locked: false,
+    },
+    {
+      key: 'aux_llm_model',
+      env: 'CORRAL_AUX_LLM_MODEL',
+      group: 'aux_llm',
+      type: 'string',
+      value: 'gpt-4o-mini',
+      default_value: '',
+      source: 'env',
+      locked: true,
+      lock_reason: 'env',
+    },
+    {
+      key: 'aux_llm_api_key',
+      env: 'CORRAL_AUX_LLM_API_KEY',
+      group: 'aux_llm',
+      type: 'secret',
+      value: true,
+      default_value: false,
+      secret_hint: '9876',
+      source: 'db',
+      locked: false,
+    },
+    {
+      key: 'aux_llm_thought_default_mode',
+      env: 'CORRAL_AUX_LLM_THOUGHT_DEFAULT_MODE',
+      group: 'aux_llm',
+      type: 'enum',
+      value: 'summarize',
+      default_value: 'translate',
+      options: ['translate', 'summarize'],
+      source: 'db',
+      locked: false,
+    },
+    {
+      key: 'aux_llm_thought_default_lang',
+      env: 'CORRAL_AUX_LLM_THOUGHT_DEFAULT_LANG',
+      group: 'aux_llm',
+      type: 'enum',
+      value: 'zh-CN',
+      default_value: 'zh-CN',
+      options: ['zh-CN', 'zh-TW', 'en', 'ja', 'ko', 'fr', 'de', 'es'],
+      source: 'default',
+      locked: false,
+    },
+  ]
+
+  // Secret is never prefilled into draft and formats with hint only.
+  const draft = logic.draftFromSettings(auxItems)
+  assert.equal(draft.aux_llm_api_key, '')
+  assert.ok(logic.formatSettingValue(auxItems[2]).includes('9876'))
+  assert.equal(logic.formatSettingValue(auxItems[2], false), '未设置')
+  assert.equal(logic.collectSettingsChanges(auxItems, draft).dirtyKeys.length, 0)
+
+  // Invalid URL fails validation (non-http, embedded credentials, IPv6 zone, query, or fragment).
+  const badUrl = logic.validateSettingDraft(auxItems[0], 'ftp://api.openai.com/v1')
+  assert.equal(badUrl.ok, false)
+  const credUrl = logic.validateSettingDraft(auxItems[0], 'https://user:pass@api.openai.com/v1')
+  assert.equal(credUrl.ok, false)
+  const zoneUrl = logic.validateSettingDraft(auxItems[0], 'http://[::1%25lo]:8080/v1')
+  assert.equal(zoneUrl.ok, false)
+  const bareQueryUrl = logic.validateSettingDraft(auxItems[0], 'https://api.openai.com/tenant-a/v1?')
+  assert.equal(bareQueryUrl.ok, false)
+  const queryUrl = logic.validateSettingDraft(auxItems[0], 'https://api.openai.com/tenant-a/v1?foo=bar')
+  assert.equal(queryUrl.ok, false)
+  const fragUrl = logic.validateSettingDraft(auxItems[0], 'https://api.openai.com/tenant-a/v1#sec')
+  assert.equal(fragUrl.ok, false)
+  const bareFragUrl = logic.validateSettingDraft(auxItems[0], 'https://api.openai.com/tenant-a/v1#')
+  assert.equal(bareFragUrl.ok, false)
+
+  // AdminSystemSettings marks translate config stale when aux_llm_* settings are saved or reset.
+  const adminPageSrc = readFileSync(fileURLToPath(new URL('../src/pages/AdminSystemSettings.tsx', import.meta.url)), 'utf8')
+  assert.ok(adminPageSrc.includes('markTranslateConfigStale'), 'AdminSystemSettings marks translate config stale on aux_llm changes')
+  // Trailing slash normalizes cleanly and does not mark dirty.
+  const trailing = logic.collectSettingsChanges(auxItems, { ...draft, aux_llm_base_url: 'https://api.openai.com/v1/' })
+  assert.equal(trailing.dirtyKeys.length, 0)
+
+  // Entering a new secret marks dirty and includes it in values.
+  const withSecret = logic.collectSettingsChanges(auxItems, { ...draft, aux_llm_api_key: 'sk-new-key-1234' })
+  assert.deepEqual(withSecret.dirtyKeys, ['aux_llm_api_key'])
+  assert.equal(withSecret.values.aux_llm_api_key, 'sk-new-key-1234')
+
+  // Test payload omits env-locked fields (aux_llm_model) and includes editable fields.
+  const testState = logic.buildAuxLLMTestState(auxItems, { ...draft, aux_llm_api_key: 'sk-draft' })
+  assert.equal(testState.canTest, true)
+  assert.equal(testState.payload.base_url, 'https://api.openai.com/v1')
+  assert.equal(testState.payload.model, undefined)
+  assert.equal(testState.payload.api_key, 'sk-draft')
+  assert.equal(testState.payload.mode, 'summarize')
+  assert.equal(testState.payload.target_lang, 'zh-CN')
+
+  // Empty URL disables test button.
+  const emptyTest = logic.buildAuxLLMTestState(auxItems, { ...draft, aux_llm_base_url: '' })
+  assert.equal(emptyTest.canTest, false)
+
+  // Group ordering puts aux_llm first.
+  const grouped = logic.groupSettings(auxItems)
+  assert.equal(grouped[0].group, 'aux_llm')
 }
 
 console.log('admin system settings: all tests passed')

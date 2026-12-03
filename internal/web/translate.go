@@ -1,19 +1,15 @@
 package web
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -59,92 +55,63 @@ func normalizeTranslateBaseURL(raw string) (string, error) {
 	if s == "" || len(s) > translateMaxBaseURLLen {
 		return "", errors.New("base URL is required and must be at most 512 characters")
 	}
+	if strings.ContainsAny(s, "?#") {
+		return "", errors.New("base URL must not include a query string or fragment")
+	}
 	u, err := url.Parse(s)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	scheme := ""
+	if u != nil {
+		scheme = strings.ToLower(u.Scheme)
+	}
+	if err != nil || (scheme != "http" && scheme != "https") || u.Host == "" || u.Hostname() == "" {
 		return "", errors.New("base URL must be a valid http or https URL")
 	}
 	if u.User != nil {
 		return "", errors.New("base URL must not include embedded credentials")
 	}
-	return strings.TrimRight(s, "/"), nil
-}
-
-func translateEndpointURL(baseURL string) string {
-	b := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if strings.HasSuffix(b, "/chat/completions") {
-		return b
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", errors.New("base URL must not include a query string or fragment")
 	}
-	return b + "/chat/completions"
-}
-
-// blockedTranslatePrefixes: link-local / cloud metadata / unspecified addresses
-// that outbound translation requests must never dial.
-var blockedTranslatePrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),
-	netip.MustParsePrefix("169.254.0.0/16"),
-	netip.MustParsePrefix("::/128"),
-	netip.MustParsePrefix("fe80::/10"),
-}
-
-func translateAddrBlocked(a netip.Addr) bool {
-	a = a.Unmap()
-	if !a.IsValid() {
-		return true
+	hostname := strings.ToLower(u.Hostname())
+	if strings.Contains(hostname, "%") {
+		return "", errors.New("base URL host must not contain an IPv6 zone identifier")
 	}
-	for _, p := range blockedTranslatePrefixes {
-		if p.Contains(a) {
-			return true
+	port := u.Port()
+	if port != "" {
+		n, perr := strconv.Atoi(port)
+		if perr != nil || n < 1 || n > 65535 {
+			return "", errors.New("base URL has an invalid port")
+		}
+		if (scheme == "http" && n == 80) || (scheme == "https" && n == 443) {
+			port = ""
+		} else {
+			port = strconv.Itoa(n)
 		}
 	}
-	return false
+	host := hostname
+	if strings.Contains(hostname, ":") {
+		host = "[" + hostname + "]"
+	}
+	if port != "" {
+		host += ":" + port
+	}
+	path := strings.TrimRight(u.EscapedPath(), "/")
+	return scheme + "://" + host + path, nil
 }
 
-func newTranslateHTTPClient() *http.Client {
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	tr := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-			if ip, err := netip.ParseAddr(host); err == nil {
-				if translateAddrBlocked(ip) {
-					return nil, errors.New("destination address is blocked")
-				}
-				return dialer.DialContext(ctx, network, addr)
-			}
-			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-			if err != nil {
-				return nil, err
-			}
-			for _, ip := range ips {
-				if translateAddrBlocked(ip) {
-					return nil, errors.New("destination resolves to a blocked address")
-				}
-			}
-			var lastErr error
-			for _, ip := range ips {
-				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
-				if err == nil {
-					return conn, nil
-				}
-				lastErr = err
-			}
-			if lastErr == nil {
-				lastErr = errors.New("no addresses resolved")
-			}
-			return nil, lastErr
-		},
+func translateEndpointURL(baseURL string) (string, error) {
+	norm, err := normalizeTranslateBaseURL(baseURL)
+	if err != nil {
+		return "", err
 	}
-	return &http.Client{
-		Timeout:   translateUpstreamTime,
-		Transport: tr,
-		// Refuse redirects so Bearer API keys never leak to another host.
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return errors.New("redirects are not allowed for translation requests")
-		},
+	u, err := url.Parse(norm)
+	if err != nil {
+		return "", err
 	}
+	if strings.HasSuffix(u.Path, "/chat/completions") {
+		return u.String(), nil
+	}
+	return url.JoinPath(u.String(), "chat", "completions")
 }
 
 var (
@@ -343,90 +310,11 @@ func summarizeSystemPrompt(targetLang string) string {
 	}
 }
 
-func (s *Server) translateHTTP() *http.Client {
-	if s.translateClient != nil {
-		return s.translateClient
-	}
-	s.translateClientOnce.Do(func() {
-		s.translateDefaultClient = newTranslateHTTPClient()
-	})
-	return s.translateDefaultClient
-}
-
-func (s *Server) callTranslateLLM(ctx context.Context, baseURL, model, apiKey, targetLang, mode, text string) (string, error) {
+func (s *Server) callTranslateLLM(ctx context.Context, target *auxLLMTarget, targetLang, mode, text string) (string, error) {
 	if mode == "summarize" {
-		return s.callChatLLM(ctx, baseURL, model, apiKey, summarizeSystemPrompt(targetLang), text, 0.25)
+		return s.callAuxChatLLM(ctx, target, summarizeSystemPrompt(targetLang), text, 0.25)
 	}
-	return s.callChatLLM(ctx, baseURL, model, apiKey, translateSystemPrompt(targetLang), text, 0.1)
-}
-
-func (s *Server) callChatLLM(ctx context.Context, baseURL, model, apiKey, systemPrompt, text string, temperature float64) (string, error) {
-	out, retryNoReasoning, err := s.callChatLLMOnce(ctx, baseURL, model, apiKey, systemPrompt, text, temperature, true)
-	if err != nil && retryNoReasoning {
-		out, _, err = s.callChatLLMOnce(ctx, baseURL, model, apiKey, systemPrompt, text, temperature, false)
-	}
-	return out, err
-}
-
-func (s *Server) callChatLLMOnce(ctx context.Context, baseURL, model, apiKey, systemPrompt, text string, temperature float64, withReasoningOff bool) (string, bool, error) {
-	payload := map[string]any{
-		"model": model,
-		"messages": []map[string]string{
-			{"role": "system", "content": systemPrompt},
-			{"role": "user", "content": text},
-		},
-		"temperature": temperature,
-	}
-	if withReasoningOff {
-		payload["reasoning_effort"] = "none"
-	}
-	bodyBytes, err := json.Marshal(payload)
-	if err != nil {
-		return "", false, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, translateEndpointURL(baseURL), bytes.NewReader(bodyBytes))
-	if err != nil {
-		return "", false, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-	resp, err := s.translateHTTP().Do(req)
-	if err != nil {
-		return "", false, fmt.Errorf("translation request failed: %w", err)
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, translateMaxRespBytes))
-	if err != nil {
-		return "", false, fmt.Errorf("reading translation response: %w", err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := strings.TrimSpace(string(raw))
-		if len(msg) > 240 {
-			msg = msg[:240]
-		}
-		// Some OpenAI-compatible proxies reject reasoning_effort with HTTP 400; retry once without it.
-		if withReasoningOff && resp.StatusCode == http.StatusBadRequest && strings.Contains(strings.ToLower(msg), "reasoning_effort") {
-			return "", true, fmt.Errorf("upstream status %d: %s", resp.StatusCode, msg)
-		}
-		return "", false, fmt.Errorf("upstream status %d: %s", resp.StatusCode, msg)
-	}
-	var parsed struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
-	if err := json.Unmarshal(raw, &parsed); err != nil || len(parsed.Choices) == 0 {
-		return "", false, errors.New("unexpected translation response format")
-	}
-	out := strings.TrimSpace(parsed.Choices[0].Message.Content)
-	if out == "" {
-		return "", false, errors.New("empty translation response")
-	}
-	return out, false, nil
+	return s.callAuxChatLLM(ctx, target, translateSystemPrompt(targetLang), text, 0.1)
 }
 
 func (s *Server) openTranslateKey(cfg *store.TranslateConfig) (string, error) {
@@ -444,39 +332,98 @@ func (s *Server) openTranslateKey(cfg *store.TranslateConfig) (string, error) {
 	return string(plain), nil
 }
 
-type translateConfigView struct {
-	Enabled    bool   `json:"enabled"`
-	Mode       string `json:"mode"`
-	TargetLang string `json:"target_lang"`
-	BaseURL    string `json:"base_url"`
-	Model      string `json:"model"`
-	HasKey     bool   `json:"has_key"`
+type auxOrgView struct {
+	Configured bool   `json:"configured"`
+	Model      string `json:"model,omitempty"`
+	AllowUser  bool   `json:"allow_user"`
 }
 
-func translateView(cfg *store.TranslateConfig) translateConfigView {
+type translateConfigView struct {
+	Enabled      bool       `json:"enabled"`
+	Mode         string     `json:"mode"`
+	TargetLang   string     `json:"target_lang"`
+	AuxSource    string     `json:"aux_source"`
+	ActiveSource string     `json:"active_source"` // "org", "user", or "none"
+	ActiveModel  string     `json:"active_model"`
+	ConnVersion  string     `json:"conn_version"` // opaque version token for browser cache isolation
+	OrgAux       auxOrgView `json:"org_aux"`
+	BaseURL      string     `json:"base_url"`
+	Model        string     `json:"model"`
+	HasKey       bool       `json:"has_key"`
+}
+
+func (s *Server) translateView(cfg *store.TranslateConfig) translateConfigView {
 	mode := cfg.Mode
 	if mode != "summarize" {
 		mode = store.DefaultTranslateMode
 	}
-	return translateConfigView{
-		Enabled:    cfg.Enabled,
-		Mode:       mode,
-		TargetLang: cfg.TargetLang,
-		BaseURL:    cfg.BaseURL,
-		Model:      cfg.Model,
-		HasKey:     len(cfg.Ciphertext) > 0,
+	var snap orgAuxLLMSnapshot
+	if s.sysSettings != nil {
+		snap = s.sysSettings.AuxOrgSnapshot()
+	} else {
+		snap.AllowUser = true
 	}
+
+	activeSource := store.AuxSourceUser
+	activeModel := cfg.Model
+	if !snap.AllowUser {
+		if snap.Configured {
+			activeSource = store.AuxSourceOrg
+			activeModel = snap.Model
+		} else {
+			activeSource = "none"
+			activeModel = ""
+		}
+	} else if snap.Configured && cfg.AuxSource != store.AuxSourceUser {
+		activeSource = store.AuxSourceOrg
+		activeModel = snap.Model
+	}
+
+	connVersion := "none"
+	switch activeSource {
+	case store.AuxSourceOrg:
+		// Opaque tag derived from org snapshot (version + URL + model + key fingerprint);
+		// changes whenever any org connection field changes without exposing URL or key.
+		connVersion = "org:" + snap.ConfigTag
+	case store.AuxSourceUser:
+		connVersion = auxUserConnVersion(cfg)
+	}
+
+	v := translateConfigView{
+		Enabled:      cfg.Enabled,
+		Mode:         mode,
+		TargetLang:   cfg.TargetLang,
+		AuxSource:    cfg.AuxSource,
+		ActiveSource: activeSource,
+		ActiveModel:  activeModel,
+		ConnVersion:  connVersion,
+		OrgAux: auxOrgView{
+			Configured: snap.Configured,
+			Model:      snap.Model,
+			AllowUser:  snap.AllowUser,
+		},
+		BaseURL: cfg.BaseURL,
+		Model:   cfg.Model,
+		HasKey:  len(cfg.Ciphertext) > 0,
+	}
+	if !snap.AllowUser {
+		// Hide personal connection details while locked (kept intact in DB for unlock).
+		v.BaseURL = ""
+		v.Model = ""
+		v.HasKey = false
+	}
+	return v
 }
 
 // GET /api/me/translate
 func (s *Server) apiGetTranslateConfig(w http.ResponseWriter, r *http.Request) {
-	cfg, err := s.store.TranslateConfigOf(r.Context(), currentUser(r).ID)
+	cfg, err := s.effectiveTranslateConfig(r.Context(), currentUser(r).ID)
 	if err != nil {
 		s.internalError(w, r, err)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, translateView(cfg))
+	writeJSON(w, http.StatusOK, s.translateView(cfg))
 }
 
 // PUT /api/me/translate
@@ -485,6 +432,7 @@ func (s *Server) apiPutTranslateConfig(w http.ResponseWriter, r *http.Request) {
 		Enabled    *bool   `json:"enabled"`
 		Mode       *string `json:"mode"`
 		TargetLang *string `json:"target_lang"`
+		AuxSource  *string `json:"aux_source"`
 		BaseURL    *string `json:"base_url"`
 		Model      *string `json:"model"`
 		APIKey     *string `json:"api_key"`
@@ -495,10 +443,18 @@ func (s *Server) apiPutTranslateConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	uid := currentUser(r).ID
-	cfg, err := s.store.TranslateConfigOf(r.Context(), uid)
+	cfg, err := s.effectiveTranslateConfig(r.Context(), uid)
 	if err != nil {
 		s.internalError(w, r, err)
 		return
+	}
+	allowUser := s.sysSettings == nil || s.sysSettings.AuxLLMAllowUser()
+	if !allowUser {
+		if b.BaseURL != nil || b.Model != nil || b.APIKey != nil || b.ClearKey ||
+			(b.AuxSource != nil && strings.TrimSpace(*b.AuxSource) == store.AuxSourceUser) {
+			writeError(w, http.StatusConflict, "aux_llm_locked", "auxiliary model connection is managed by the administrator")
+			return
+		}
 	}
 	if b.Enabled != nil {
 		cfg.Enabled = *b.Enabled
@@ -518,6 +474,19 @@ func (s *Server) apiPutTranslateConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		cfg.TargetLang = lang
+	}
+	if b.AuxSource != nil && allowUser {
+		src := strings.TrimSpace(*b.AuxSource)
+		if src != "" && src != store.AuxSourceOrg && src != store.AuxSourceUser {
+			writeError(w, http.StatusBadRequest, "bad_request", "unsupported auxiliary model source")
+			return
+		}
+		cfg.AuxSource = src
+	} else if allowUser && b.AuxSource == nil && (b.BaseURL != nil || b.Model != nil || (b.APIKey != nil && strings.TrimSpace(*b.APIKey) != "")) {
+		// Legacy clients or forms saving personal endpoint/key before an org model
+		// exists should persist as explicit personal overrides so later configuring
+		// an organization default never silently hijacks their personal connection.
+		cfg.AuxSource = store.AuxSourceUser
 	}
 	if b.BaseURL != nil {
 		u, err := normalizeTranslateBaseURL(*b.BaseURL)
@@ -567,13 +536,18 @@ func (s *Server) apiPutTranslateConfig(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, saveErr)
 		return
 	}
+	// Reload saved row so UpdatedAt (used for ConnVersion) reflects the new commit.
+	if fresh, err := s.effectiveTranslateConfig(r.Context(), uid); err == nil {
+		cfg = fresh
+	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, translateView(cfg))
+	writeJSON(w, http.StatusOK, s.translateView(cfg))
 }
 
 // POST /api/me/translate/test
 func (s *Server) apiTestTranslateConfig(w http.ResponseWriter, r *http.Request) {
 	var b struct {
+		AuxSource  string `json:"aux_source"`
 		Mode       string `json:"mode"`
 		TargetLang string `json:"target_lang"`
 		BaseURL    string `json:"base_url"`
@@ -587,7 +561,7 @@ func (s *Server) apiTestTranslateConfig(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	uid := currentUser(r).ID
-	cfg, err := s.store.TranslateConfigOf(r.Context(), uid)
+	cfg, err := s.effectiveTranslateConfig(r.Context(), uid)
 	if err != nil {
 		s.internalError(w, r, err)
 		return
@@ -609,30 +583,102 @@ func (s *Server) apiTestTranslateConfig(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "bad_request", "unsupported target language")
 		return
 	}
-	baseURL := cfg.BaseURL
-	if strings.TrimSpace(b.BaseURL) != "" {
-		baseURL, err = normalizeTranslateBaseURL(b.BaseURL)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
-			return
-		}
-	}
-	model := cfg.Model
-	if strings.TrimSpace(b.Model) != "" {
-		model = strings.TrimSpace(b.Model)
-	}
-	if model == "" || len(model) > translateMaxModelLen {
-		writeError(w, http.StatusBadRequest, "bad_request", "model is required")
+
+	reqSource := strings.TrimSpace(b.AuxSource)
+	if reqSource != "" && reqSource != store.AuxSourceOrg && reqSource != store.AuxSourceUser {
+		writeError(w, http.StatusBadRequest, "bad_request", "unsupported auxiliary model source")
 		return
 	}
-	apiKey := strings.TrimSpace(b.APIKey)
-	if apiKey == "" {
-		apiKey, err = s.openTranslateKey(cfg)
+	hasCustomFields := strings.TrimSpace(b.BaseURL) != "" || strings.TrimSpace(b.Model) != "" || strings.TrimSpace(b.APIKey) != ""
+	var snap orgAuxLLMSnapshot
+	if s.sysSettings != nil {
+		snap = s.sysSettings.AuxOrgSnapshot()
+	} else {
+		snap.AllowUser = true
+	}
+
+	var target *auxLLMTarget
+	if !snap.AllowUser {
+		if reqSource == store.AuxSourceUser || hasCustomFields {
+			writeError(w, http.StatusConflict, "aux_llm_locked", "auxiliary model connection is managed by the administrator")
+			return
+		}
+		target, err = resolveOrgAuxLLMFromSnap(snap, uid)
+		if errors.Is(err, errAuxLLMNotConfigured) {
+			writeError(w, http.StatusConflict, "aux_llm_not_configured", "organization auxiliary model is not configured")
+			return
+		}
 		if err != nil {
 			s.internalError(w, r, err)
 			return
 		}
+	} else if reqSource == store.AuxSourceOrg || (reqSource == "" && !hasCustomFields && snap.Configured && cfg.AuxSource != store.AuxSourceUser) {
+		if hasCustomFields {
+			writeError(w, http.StatusBadRequest, "bad_request", "custom endpoint parameters are not allowed when testing organization default")
+			return
+		}
+		target, err = resolveOrgAuxLLMFromSnap(snap, uid)
+		if errors.Is(err, errAuxLLMNotConfigured) {
+			writeError(w, http.StatusConflict, "aux_llm_not_configured", "organization auxiliary model is not configured")
+			return
+		}
+		if err != nil {
+			s.internalError(w, r, err)
+			return
+		}
+	} else {
+		// Strictly user-owned target: never reads organization settings or organization API keys.
+		baseURL := cfg.BaseURL
+		if strings.TrimSpace(b.BaseURL) != "" {
+			baseURL, err = normalizeTranslateBaseURL(b.BaseURL)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+				return
+			}
+		} else {
+			baseURL, err = normalizeTranslateBaseURL(baseURL)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+				return
+			}
+		}
+		model := cfg.Model
+		if strings.TrimSpace(b.Model) != "" {
+			model = strings.TrimSpace(b.Model)
+		}
+		if model == "" || len(model) > translateMaxModelLen {
+			writeError(w, http.StatusBadRequest, "bad_request", "model is required")
+			return
+		}
+		apiKey := strings.TrimSpace(b.APIKey)
+		if len(apiKey) > translateMaxKeyLen {
+			writeError(w, http.StatusBadRequest, "bad_request", "API key is too long")
+			return
+		}
+		if apiKey == "" {
+			if sameNormalizedAuxURL(baseURL, cfg.BaseURL) {
+				apiKey, err = s.openTranslateKey(cfg)
+				if err != nil {
+					s.internalError(w, r, err)
+					return
+				}
+			} else if len(cfg.Ciphertext) > 0 {
+				writeError(w, http.StatusBadRequest, "api_key_required", "API key is required when testing a different endpoint URL")
+				return
+			}
+		}
+		target = &auxLLMTarget{
+			Source:         store.AuxSourceUser,
+			BaseURL:        baseURL,
+			Model:          model,
+			APIKey:         apiKey,
+			KeyFingerprint: auxKeyFingerprint(apiKey),
+			ConfigVersion:  fmt.Sprintf("u%d", cfg.UpdatedAt),
+			AdminRules:     false,
+			EndUser:        "",
+		}
 	}
+
 	sampleIn := "Checking the cache lookup before returning a response.\n\n- Verify `cache.get(key)` returns a fresh entry.\n- Fall back to the upstream API if the entry has expired."
 	if targetLang == "en" {
 		sampleIn = "先检查缓存命中情况，再返回结果。\n\n- 确认 `cache.get(key)` 返回的是有效条目。\n- 如果缓存已过期，则回退请求上游接口。"
@@ -640,13 +686,23 @@ func (s *Server) apiTestTranslateConfig(w http.ResponseWriter, r *http.Request) 
 	t0 := time.Now()
 	tctx, cancel := context.WithTimeout(r.Context(), translateUpstreamTime)
 	defer cancel()
-	out, err := s.callTranslateLLM(tctx, baseURL, model, apiKey, targetLang, mode, sampleIn)
+	out, err := s.callTranslateLLM(tctx, target, targetLang, mode, sampleIn)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "translate_failed", err.Error())
+		// Never expose upstream error bodies or org URLs to regular users testing
+		// the organization connection; users testing their own personal endpoint
+		// receive masked, truncated diagnostics.
+		errMsg := formatAuxErrorForUser(err)
+		if target.Source == store.AuxSourceUser {
+			errMsg = formatAuxErrorForAdminOrSelfTest(err, target.APIKey)
+		}
+		writeError(w, http.StatusBadGateway, "translate_failed", errMsg)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,
+		"source":     target.Source,
+		"model":      target.Model,
 		"mode":       mode,
 		"original":   sampleIn,
 		"sample":     out,
@@ -680,7 +736,7 @@ func (s *Server) apiTranslateThoughts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	uid := currentUser(r).ID
-	cfg, err := s.store.TranslateConfigOf(r.Context(), uid)
+	cfg, err := s.effectiveTranslateConfig(r.Context(), uid)
 	if err != nil {
 		s.internalError(w, r, err)
 		return
@@ -706,7 +762,16 @@ func (s *Server) apiTranslateThoughts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", "unsupported target language")
 		return
 	}
-	cacheLang := translateCacheLang(mode, targetLang)
+	target, err := s.resolveEffectiveAuxLLM(uid, cfg)
+	if errors.Is(err, errAuxLLMNotConfigured) {
+		writeError(w, http.StatusConflict, "aux_llm_not_configured", "auxiliary model is not configured")
+		return
+	}
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	cacheLang := translateCacheKey(mode, targetLang, target)
 
 	results := make([]translateThoughtResult, len(b.Items))
 	needIdx := make([]int, 0, len(b.Items))
@@ -748,16 +813,6 @@ func (s *Server) apiTranslateThoughts(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if len(misses) > 0 {
-			apiKey, err := s.openTranslateKey(cfg)
-			if err != nil {
-				s.internalError(w, r, err)
-				return
-			}
-			baseURL, err := normalizeTranslateBaseURL(cfg.BaseURL)
-			if err != nil {
-				writeError(w, http.StatusBadRequest, "bad_request", err.Error())
-				return
-			}
 			sem := s.translateFlight.sem(uid)
 			var wg sync.WaitGroup
 			for _, idx := range misses {
@@ -776,7 +831,7 @@ func (s *Server) apiTranslateThoughts(w http.ResponseWriter, r *http.Request) {
 						}
 						tctx, cancel := context.WithTimeout(r.Context(), translateUpstreamTime)
 						defer cancel()
-						out, err := s.callTranslateLLM(tctx, baseURL, cfg.Model, apiKey, targetLang, mode, txt)
+						out, err := s.callTranslateLLM(tctx, target, targetLang, mode, txt)
 						if err != nil {
 							return "", err
 						}
@@ -784,7 +839,7 @@ func (s *Server) apiTranslateThoughts(w http.ResponseWriter, r *http.Request) {
 						return out, nil
 					})
 					if err != nil {
-						results[i] = translateThoughtResult{Hash: h, Status: "error", Error: err.Error()}
+						results[i] = translateThoughtResult{Hash: h, Status: "error", Error: formatAuxErrorForUser(err)}
 					} else {
 						results[i] = translateThoughtResult{Hash: h, Status: "ok", Text: tr}
 					}
@@ -796,8 +851,9 @@ func (s *Server) apiTranslateThoughts(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"mode":        mode,
-		"target_lang": targetLang,
-		"results":     results,
+		"mode":         mode,
+		"target_lang":  targetLang,
+		"conn_version": target.ConnVersion,
+		"results":      results,
 	})
 }
