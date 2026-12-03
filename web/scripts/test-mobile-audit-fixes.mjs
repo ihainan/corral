@@ -198,4 +198,66 @@ const {
   assert.match(appCss, /\.palette-close-btn\s*\{\s*min-width:\s*44px;\s*min-height:\s*44px;/, 'touch close button in palette must be >= 44x44')
 }
 
+// ============================================================================
+// 4. Batch 2 medium-severity mobile/tablet audit fixes (17 items)
+// ============================================================================
+{
+  const appCss = readSrc('../src/styles/app.css')
+  const termCss = readSrc('../src/styles/terminal.css')
+  const convoSrc = readSrc('../src/terminal/Conversation.tsx')
+  const agentsSrc = readSrc('../src/pages/AgentsChat.tsx')
+  const scardSrc = readSrc('../src/terminal/sessionCard.tsx')
+  const uiSrc = readSrc('../src/components/ui.tsx')
+  const i18nSrc = readSrc('../src/i18n.ts')
+
+  // #1 Split narrow tab bar: smaller inactive min-width + fade-r right clearance.
+  assert.match(termCss, /\.agent-groups\.is-split\s+\.agent-tabs\s+\.term-tab\s*\{\s*min-width:\s*96px;/, 'split inactive tabs shrink min-width')
+  assert.match(termCss, /\.agent-groups\.is-split\s+\.agent-tabs\.fade-r\s*\{\s*padding-right:\s*32px;/, 'split tab bar keeps right clearance past fade mask')
+
+  // #2 Phone permission card: shorter placeholder, sticky amend actions, taller dock ask, sticky fallback keys.
+  assert.match(i18nSrc, /'own\.amendPlaceholder':\s*'附一句给 Claude（可选）'/, 'zh amend placeholder fits 390px phone')
+  assert.match(termCss, /\.convo-ask-amend-acts\s*\{[^}]*position:\s*sticky;\s*bottom:\s*0;/, 'amend actions stick to bottom of ask card')
+  assert.match(termCss, /\.convo-ask-live\s+\.convo-panelwin-keys\s*\{\s*position:\s*sticky;\s*bottom:\s*0;/, 'fallback live terminal keys stay pinned at bottom')
+
+  // #3 Queue send-now touch target >= 44px.
+  assert.match(termCss, /\.term-root\s+\.convo-queue-now\s*\{\s*min-height:\s*44px;\s*height:\s*44px;/, 'Queue Send Now button must be 44px tall on touch')
+
+  // #5 Background tasks list failed row styling.
+  assert.match(scardSrc, /'is-ended'\s*\+\s*\(x\.status === 'failed'\s*\?\s*' is-failed'\s*:\s*''\)/, 'BgTasksList marks failed ended rows with is-failed')
+  assert.match(appCss, /\.scard-row\.is-failed\s+\.scard-sub\s*\{\s*color:\s*var\(--term-danger-text,\s*var\(--danger\)\);/, 'failed background task subtitle uses danger color')
+
+  // #6 Agent list row menu in PhoneList and Picker.
+  assert.match(convoSrc, /<AgentList\s+rows=\{rows\}\s+menus\s+placed=\{first\}/, 'Picker passes menus to AgentList')
+  assert.match(agentsSrc, /<PhoneList[\s\S]*?menuOf=/, 'AgentsChat passes menuOf to PhoneList')
+  assert.match(agentsSrc, /<AgentList\s+rows=\{shown\}\s+menus/, 'PhoneList passes menus to AgentList')
+
+  // #7-#9 Terminal touch keybar, embedded panel keys, and following banner >= 44px.
+  assert.match(termCss, /@media \(pointer: coarse\), \(any-pointer: coarse\) \{\s*\.kb-key\s*\{\s*min-width:\s*44px;\s*height:\s*44px;/, 'terminal keybar keys are >=44x44 on touch')
+  assert.match(termCss, /\.convo-panelwin-key\s*\{[^}]*height:\s*44px;\s*min-height:\s*44px;/, 'embedded panel keycaps are 44px tall')
+  assert.match(termCss, /\.term-following\s+\.link-btn\s*\{[^}]*min-height:\s*44px;/, 'terminal following takeover button is >=44px on touch')
+
+  // #10 Files panel narrow container query & dock tab 44px height.
+  assert.match(appCss, /\.files-dialog\s*\{\s*container-type:\s*inline-size;\s*container-name:\s*files-dialog;/, 'files-dialog defines inline-size container')
+  assert.match(appCss, /@container files-dialog \(max-width:\s*520px\)/, 'files toolbar/list fold via @container files-dialog')
+  assert.match(termCss, /\.convo-tray-tab\s*\{\s*height:\s*44px;\s*min-height:\s*44px;/, 'dock tabs are 44px tall on touch')
+
+  // #11 Status bar quota stays visible at 760-959px instead of display:none.
+  assert.doesNotMatch(appCss, /@media \(max-width:\s*959px\)\s*\{\s*\.wb-status-item:has\(>\s*\.wb-quota\)\s*\{\s*display:\s*none;/, 'quota must not be hidden at tablet portrait 820px')
+
+  // #12 Corrald update toast .toasts-corner dynamic touch anchor & 44px buttons (without touching InPageAlerts).
+  assert.match(uiSrc, /cornerAnchor/, 'ToastProvider dynamically anchors .toasts-corner on touch devices')
+  assert.match(appCss, /\.toast-note-btn\s*\{\s*min-height:\s*44px;\s*height:\s*44px;/, 'toast action button is 44px on touch')
+  assert.match(appCss, /\.toast-note-close\s*\{\s*width:\s*44px;\s*height:\s*44px;/, 'toast close button is 44x44 on touch')
+
+  // #13 Corrald enable hint banner visible on tablet portrait & 44px buttons.
+  assert.match(agentsSrc, /!fallbackSideShown && corraldHintBanner/, 'AgentsChat renders corrald hint banner at top when fixed sidebar is collapsed')
+  assert.match(termCss, /\.convo-corrald-hint-btn\s*\{\s*min-height:\s*44px;/, 'corrald hint buttons are 44px on touch')
+
+  // #14-#17 HostEdit sticky form-actions, seg buttons, admin delete dialog & audit export/selects.
+  assert.match(appCss, /@media \(any-pointer: coarse\) and \(min-width:\s*760px\)\s*\{\s*\.form-actions\s*\{\s*bottom:\s*var\(--wb-status\);/, 'sticky form-actions clears fixed wb-status bar on tablet')
+  assert.match(appCss, /\.seg button\s*\{\s*min-height:\s*44px;\s*height:\s*auto;/, 'segmented buttons are >=44px on touch')
+  assert.match(appCss, /\.admin-delete-dialog\s+\.input[\s\S]*min-height:\s*44px;/, 'delete user dialog controls are 44px on touch')
+  assert.match(appCss, /\.audit-desk-bar\s+\.desk-btn\s*\{\s*min-height:\s*44px;\s*height:\s*44px;/, 'audit Export CSV button is 44px on touch')
+}
+
 console.log('mobile-audit-fixes: all tests passed')

@@ -858,6 +858,78 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   )
   const normal = items.filter((i) => !i.corner)
   const corners = items.filter((i) => i.corner)
+  const hasCorners = corners.length > 0
+  const [cornerAnchor, setCornerAnchor] = useState<{ place: 'top' | 'bottom'; offset: number } | null>(null)
+  useEffect(() => {
+    if (!hasCorners || typeof window === 'undefined' || typeof document === 'undefined') {
+      setCornerAnchor(null)
+      return
+    }
+    const measure = () => {
+      // Keep desktop mouse top-right placement untouched; only relocate on touch devices so
+      // .toasts-corner never covers header buttons, search bars, or bottom navigation/status bars.
+      const touchDevice = window.matchMedia?.('(any-pointer: coarse)').matches ?? false
+      if (!touchDevice) {
+        setCornerAnchor(null)
+        return
+      }
+      const vw = window.innerWidth
+      const vh = window.innerHeight
+      const isVis = (el: Element | null): el is HTMLElement => {
+        if (!el || !(el instanceof HTMLElement) || !el.isConnected) return false
+        if (el.closest('[inert], .inactive')) return false
+        const cs = getComputedStyle(el)
+        if (cs.display === 'none' || cs.visibility === 'hidden') return false
+        const r = el.getBoundingClientRect()
+        return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < vh
+      }
+      const convoBody = [...document.querySelectorAll('.term-root:not(.inactive) .convo-body')].find(isVis)
+      if (convoBody) {
+        // Inside a conversation (phone or tablet): anchor strictly below header/tab/lineage/nudge bars.
+        let topBottom = Math.max(0, Math.round(convoBody.getBoundingClientRect().top))
+        for (const bar of document.querySelectorAll('.term-root:not(.inactive) :is(.term-bar, .convo-bar, .convo-lineage-bar, .convo-nudge)')) {
+          if (!isVis(bar)) continue
+          const r = bar.getBoundingClientRect()
+          if (r.top < vh * 0.4 && r.bottom > topBottom) topBottom = Math.round(r.bottom)
+        }
+        setCornerAnchor((prev) => (prev?.place === 'top' && prev.offset === topBottom + 8 ? prev : { place: 'top', offset: topBottom + 8 }))
+        return
+      }
+      // List / Hosts / Admin / Settings pages on touch: anchor at bottom above tabbar or status bar so
+      // top headers ("添加主机", "+", search, filters) and first-row actions are never occluded.
+      let bottomClear = 12
+      const tabbar = [...document.querySelectorAll('.tabbar')].find(isVis)
+      if (tabbar && vw < 760) {
+        bottomClear = Math.max(bottomClear, Math.round(vh - tabbar.getBoundingClientRect().top) + 12)
+      }
+      const status = [...document.querySelectorAll('footer.wb-status')].find(isVis)
+      if (status) {
+        bottomClear = Math.max(bottomClear, Math.round(vh - status.getBoundingClientRect().top) + 12)
+      }
+      setCornerAnchor((prev) => (prev?.place === 'bottom' && prev.offset === bottomClear ? prev : { place: 'bottom', offset: bottomClear }))
+    }
+    let raf = 0
+    const schedule = () => {
+      cancelAnimationFrame(raf)
+      raf = requestAnimationFrame(measure)
+    }
+    measure()
+    window.addEventListener('resize', schedule)
+    window.addEventListener('scroll', schedule, { passive: true, capture: true })
+    const mo = new MutationObserver(schedule)
+    if (document.body) mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'inert'] })
+    return () => {
+      cancelAnimationFrame(raf)
+      window.removeEventListener('resize', schedule)
+      window.removeEventListener('scroll', schedule, true)
+      mo.disconnect()
+    }
+  }, [hasCorners])
+  const cornerStyle: React.CSSProperties | undefined = cornerAnchor
+    ? cornerAnchor.place === 'top'
+      ? { top: `${cornerAnchor.offset}px`, bottom: 'auto' }
+      : { top: 'auto', bottom: `${cornerAnchor.offset}px` }
+    : undefined
   return (
     <ToastCtx.Provider value={push}>
       {children}
@@ -882,7 +954,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         ))}
       </div>
       {corners.length > 0 && (
-        <div className="toasts-corner" aria-live="polite">
+        <div className="toasts-corner" aria-live="polite" style={cornerStyle}>
           {corners.map((i) => (
             <div key={i.id} className="toast-note" role={i.error ? 'alert' : 'status'}>
               <img className="toast-note-icon" src={i.icon || '/icons/icon.svg'} alt="" width={28} height={28} aria-hidden="true" />
