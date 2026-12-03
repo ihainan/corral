@@ -98,7 +98,7 @@ export interface CardData {
   cmds?: RowCmds
   // Unified background tasks (running first, ended after) shared with the
   // sidebar/mobile list so header counts and task entries stay identical.
-  bgTasks?: { live: RowTask[]; ended: RowTask[]; overflowCount?: number }
+  bgTasks?: { live: RowTask[]; ended: RowTask[]; overflowCount?: number; openTaskIds?: ReadonlySet<string> }
   tasks: ConvoTask[] | null
   ctx: { used: number; window?: number } | null
   model?: string
@@ -309,6 +309,7 @@ export function BgTasksList({
   live,
   ended,
   overflowCount = 0,
+  openTaskIds,
   onOpen,
   close,
   heading,
@@ -316,6 +317,7 @@ export function BgTasksList({
   live: readonly RowTask[]
   ended: readonly RowTask[]
   overflowCount?: number
+  openTaskIds?: ReadonlySet<string>
   onOpen: (task: RowTask) => void
   close: () => void
   heading?: boolean
@@ -323,7 +325,7 @@ export function BgTasksList({
   const [endedOpen, setEndedOpen] = useState(false)
   const now = Date.now()
   const sortedEnded = useMemo(() => mergeAndSortChildren([], ended), [ended])
-  const endedSplit = useMemo(() => splitIdleChildEntries(sortedEnded, endedOpen), [sortedEnded, endedOpen])
+  const endedSplit = useMemo(() => splitIdleChildEntries(sortedEnded, endedOpen, { openTaskIds }), [sortedEnded, endedOpen, openTaskIds])
   const visibleEnded = useMemo(
     () => endedSplit.visible.map((e) => (e as Extract<ChildRowEntry, { kind: 'task' }>).task),
     [endedSplit.visible],
@@ -387,8 +389,8 @@ export function BgTasksList({
           {canCollapseEnded ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
           <span>
             {canCollapseEnded
-              ? t(idleFoldLabelKey(endedSplit.collapsibleCmdCount, endedSplit.collapsibleAgentCount, true))
-              : t(idleFoldLabelKey(endedSplit.foldedCmdCount, endedSplit.foldedAgentCount, false), { n: foldedCount })}
+              ? t(idleFoldLabelKey(endedSplit.collapsibleCmdCount, endedSplit.collapsibleAgentCount, true, endedSplit.collapsibleTaskAgentCount))
+              : t(idleFoldLabelKey(endedSplit.foldedCmdCount, endedSplit.foldedAgentCount, false, endedSplit.foldedTaskAgentCount), { n: foldedCount })}
           </span>
         </button>
       )}
@@ -582,6 +584,7 @@ export function CardBody({ data, acts, quota, close }: { data: CardData; acts: C
               live={data.bgTasks.live}
               ended={data.bgTasks.ended}
               overflowCount={data.bgTasks.overflowCount}
+              openTaskIds={data.bgTasks.openTaskIds}
               onOpen={(task) => (acts.onBgTask ? acts.onBgTask(task) : acts.onRunning(task.id))}
               close={close}
               heading

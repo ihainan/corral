@@ -135,11 +135,13 @@ const row = (partial) => ({
   )
 }
 
-// 4. Root cause #4: Clicking a visible idle child under a parent with folded
-// idle children or ended commands must never unfold hidden siblings or change
-// the fold count.
+// 4. Under IDLE_CHILDREN_KEEP=0 (from main chipcount): normally ended tasks and
+// idle/done children fold immediately; selecting an idle child keeps ONLY
+// itself visible outside the fold without popping out other folded siblings,
+// and decrements foldedCount by exactly 1. Also verify AgentSidePane wires
+// useVisibleOpenTaskIds -> openTaskIds into AgentList and Picker.
 {
-  assert.equal(IDLE_CHILDREN_KEEP, 2)
+  assert.equal(IDLE_CHILDREN_KEEP, 0)
   const makeMixed = (currentKey) => {
     const kids = [
       row({ key: 'c-new', title: 'New idle child', status: 'idle', since: 500, createdAt: 100, parentKey: 'p', current: currentKey === 'c-new' }),
@@ -153,37 +155,52 @@ const row = (partial) => ({
   }
 
   const before = splitIdleChildEntries(makeMixed(null), false)
+  assert.equal(before.foldedCount, 4)
+  assert.equal(before.foldedCmdCount, 2)
+  assert.equal(before.foldedAgentCount, 2)
+  assert.deepEqual(before.visible, [])
+
+  // Selecting an idle child surfaces ONLY itself and decrements foldedCount by 1
+  // without unfolding the other idle sibling or ended commands.
   const clickNew = splitIdleChildEntries(makeMixed('c-new'), false)
-  assert.equal(before.foldedCount, 2)
-  assert.equal(clickNew.foldedCount, 2, 'clicking a visible newest idle child must not change foldedCount')
-  assert.equal(before.foldedCmdCount, clickNew.foldedCmdCount)
-  assert.equal(before.foldedAgentCount, clickNew.foldedAgentCount)
+  assert.equal(isFoldableIdleChild(row({ key: 'c-new', status: 'idle', current: true })), false)
+  assert.equal(clickNew.foldedCount, 3, 'selecting an idle child must decrement foldedCount by exactly 1')
+  assert.equal(clickNew.foldedCmdCount, 2, 'ended commands must remain folded')
+  assert.equal(clickNew.foldedAgentCount, 1, 'other idle siblings must remain folded')
   assert.deepEqual(
     clickNew.visible.map((e) => (e.kind === 'row' ? e.row.key : e.task.id)),
-    before.visible.map((e) => (e.kind === 'row' ? e.row.key : e.task.id)),
-    'clicking a visible newest idle child must keep the exact same visible child rows',
+    ['c-new'],
   )
 
-  // Clicking an older folded child via URL/tab surfaces it without hiding newest siblings
-  // and keeps remaining older tasks folded.
   const clickOld = splitIdleChildEntries(makeMixed('c-old'), false)
-  assert.equal(isFoldableIdleChild(row({ key: 'c-old', status: 'idle', current: true })), false)
-  assert.equal(clickOld.foldedCount, 1)
-  assert.equal(clickOld.foldedCmdCount, 1)
-  assert.equal(clickOld.foldedAgentCount, 0)
-  assert.ok(clickOld.visible.some((e) => e.kind === 'row' && e.row.key === 'c-old'))
+  assert.equal(clickOld.foldedCount, 3)
+  assert.equal(clickOld.foldedCmdCount, 2)
+  assert.equal(clickOld.foldedAgentCount, 1)
+  assert.deepEqual(
+    clickOld.visible.map((e) => (e.kind === 'row' ? e.row.key : e.task.id)),
+    ['c-old'],
+  )
 
-  // Pure idle subagents (3 idle children -> 2 visible + 1 folded)
+  // Pure idle subagents (3 idle children -> all 3 fold; selecting one keeps only that one outside).
   const makePure = (curKey) => [
     row({ key: 'a', status: 'idle', since: 300, createdAt: 10, parentKey: 'p', current: curKey === 'a' }),
     row({ key: 'b', status: 'idle', since: 200, createdAt: 20, parentKey: 'p', current: curKey === 'b' }),
     row({ key: 'c', status: 'idle', since: 100, createdAt: 30, parentKey: 'p', current: curKey === 'c' }),
   ]
-  for (const curKey of [null, 'a', 'b']) {
+  const spNone = splitIdleChildren(makePure(null), false)
+  assert.deepEqual(spNone.visible, [])
+  assert.deepEqual(spNone.folded.map((r) => r.key), ['a', 'b', 'c'])
+  for (const curKey of ['a', 'b', 'c']) {
     const sp = splitIdleChildren(makePure(curKey), false)
-    assert.deepEqual(sp.visible.map((r) => r.key), ['a', 'b'])
-    assert.deepEqual(sp.folded.map((r) => r.key), ['c'])
+    assert.deepEqual(sp.visible.map((r) => r.key), [curKey])
+    assert.deepEqual(sp.folded.map((r) => r.key), ['a', 'b', 'c'].filter((k) => k !== curKey))
   }
+
+  // Persistent AgentSidePane must aggregate openTaskIds across visible ConversationViews.
+  const convo = readSrc('../src/terminal/Conversation.tsx')
+  assert.match(convo, /export function AgentSidePane\([\s\S]*?const openTaskIds = useVisibleOpenTaskIds\(\)/)
+  assert.match(convo, /<AgentList rows=\{rows\} menus query=\{query\} onQuery=\{onQuery\}[\s\S]*?openTaskIds=\{openTaskIds\}/)
+  assert.match(convo, /<Picker rows=\{rows\} searchFirst=\{picking === 'search'\}[\s\S]*?openTaskIds=\{openTaskIds\}/)
 }
 
 // 5. Generation / content-fingerprint cache validity (zero timestamp comparison):

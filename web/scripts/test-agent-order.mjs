@@ -385,18 +385,16 @@ assert.equal(labels.get('~'), '~')
   ]
   // Progress MUST NOT count readFailed as completed: 3 idle done out of 4 total.
   assert.deepEqual(childProgressOf([readFailed, ...idleKids], 0), { done: 3, total: 4 })
-  // Read failed child MUST NOT be foldable into idle children.
+  // Read failed child MUST NOT be foldable into idle children; ALL 3 idle children fold immediately (IDLE_CHILDREN_KEEP = 0).
   assert.equal(isFoldableIdleChild(readFailed), false)
   const sp = splitIdleChildren([readFailed, ...idleKids], false)
-  assert.deepEqual(sp.visible.map((r) => r.key), ['f1', 'i2', 'i3'])
-  assert.deepEqual(sp.folded.map((r) => r.key), ['i1'])
+  assert.deepEqual(sp.visible.map((r) => r.key), ['f1'])
+  assert.deepEqual(sp.folded.map((r) => r.key), ['i1', 'i2', 'i3'])
 }
 
 // 15. fix8_inSplit_child_never_folded_or_hidden
 {
-  // When splitKid is among the newest 2 idle children, it counts toward the
-  // IDLE_CHILDREN_KEEP pool so switching current/inSplit never unfolds older siblings.
-  const rowsNewest = [
+  const rows = [
     row({ key: 'p', title: 'Parent', status: 'idle', since: 100 }),
     row({ key: 'i1', title: 'Idle 1', status: 'idle', since: 200, parentKey: 'p', createdAt: 10 }),
     row({ key: 'i2', title: 'Idle 2', status: 'idle', since: 210, parentKey: 'p', createdAt: 20 }),
@@ -404,42 +402,32 @@ assert.equal(labels.get('~'), '~')
     row({ key: 'splitKid', title: 'Right Split Child', status: 'idle', inSplit: true, since: 230, parentKey: 'p', createdAt: 40 }),
   ]
 
-  assert.equal(isFoldableIdleChild(rowsNewest[4]), false)
-  const spNewest = splitIdleChildren(rowsNewest.slice(1), false)
-  assert.deepEqual(spNewest.visible.map((r) => r.key), ['i3', 'splitKid'])
-  assert.deepEqual(spNewest.folded.map((r) => r.key), ['i1', 'i2'])
+  assert.equal(isFoldableIdleChild(rows[4]), false)
+  const sp = splitIdleChildren(rows.slice(1), false)
+  assert.deepEqual(sp.visible.map((r) => r.key), ['splitKid'])
+  assert.deepEqual(sp.folded.map((r) => r.key), ['i1', 'i2', 'i3'])
 
-  // When splitKid is older than the newest 2 idle children, it is still never folded or hidden.
-  const rowsOldest = [
-    row({ key: 'p', title: 'Parent', status: 'idle', since: 100 }),
-    row({ key: 'splitKid', title: 'Right Split Child', status: 'idle', inSplit: true, since: 150, parentKey: 'p', createdAt: 5 }),
-    row({ key: 'i1', title: 'Idle 1', status: 'idle', since: 200, parentKey: 'p', createdAt: 10 }),
-    row({ key: 'i2', title: 'Idle 2', status: 'idle', since: 210, parentKey: 'p', createdAt: 20 }),
-    row({ key: 'i3', title: 'Idle 3', status: 'idle', since: 220, parentKey: 'p', createdAt: 30 }),
-  ]
-  const spOldest = splitIdleChildren(rowsOldest.slice(1), false)
-  assert.deepEqual(spOldest.visible.map((r) => r.key), ['splitKid', 'i2', 'i3'])
-  assert.deepEqual(spOldest.folded.map((r) => r.key), ['i1'])
-
-  // Expanded parent with idle folding: splitKid remains in listOrder and visibleNavEntries.
+  // Expanded parent with idle folding: splitKid remains in listOrder and visibleNavEntries; all 3 idle children fold.
   assert.deepEqual(
-    listOrder(rowsOldest, { group: 'status', sort: 'recent', nestChildren: true }).map((r) => r.key),
-    ['p', 'splitKid', 'i2', 'i3'],
+    listOrder(rows, { group: 'status', sort: 'recent', nestChildren: true }).map((r) => r.key),
+    ['p', 'splitKid'],
   )
-  const nav = visibleNavEntries(rowsOldest, { group: 'status', sort: 'recent', nestChildren: true })
+  const nav = visibleNavEntries(rows, { group: 'status', sort: 'recent', nestChildren: true })
   assert.deepEqual(
     nav.map((e) => (e.kind === 'row' ? e.key : `fold:${e.count}`)),
-    ['p', 'splitKid', 'i2', 'i3', 'fold:1'],
+    ['p', 'splitKid', 'fold:3'],
   )
 
   // Collapsed parent: splitKid stays visible just like current.
   assert.deepEqual(
-    listOrder(rowsNewest, { group: 'status', sort: 'recent', nestChildren: true, collapsedParents: ['p'] }).map((r) => r.key),
+    listOrder(rows, { group: 'status', sort: 'recent', nestChildren: true, collapsedParents: ['p'] }).map((r) => r.key),
     ['p', 'splitKid'],
   )
 }
 
-// 16. Clicking a visible idle child must not unfold folded siblings or alter the fold count.
+// 16. Under IDLE_CHILDREN_KEEP=0, selecting an idle child keeps only itself
+// visible (via current) without popping out other folded siblings, and the
+// folded count decrements by exactly 1.
 {
   const makeKids = (currentKey) => [
     row({ key: 'c1', title: 'Newest Idle', status: 'idle', since: 300, parentKey: 'p', createdAt: 10, current: currentKey === 'c1' }),
@@ -447,27 +435,35 @@ assert.equal(labels.get('~'), '~')
     row({ key: 'c3', title: 'Oldest Idle', status: 'idle', since: 100, parentKey: 'p', createdAt: 30, current: currentKey === 'c3' }),
   ]
   const base = splitIdleChildren(makeKids(null), false)
+  assert.deepEqual(base.visible.map((r) => r.key), [])
+  assert.deepEqual(base.folded.map((r) => r.key), ['c1', 'c2', 'c3'])
+
   const clickC1 = splitIdleChildren(makeKids('c1'), false)
-  const clickC2 = splitIdleChildren(makeKids('c2'), false)
-  assert.deepEqual(base.visible.map((r) => r.key), ['c1', 'c2'])
-  assert.deepEqual(base.folded.map((r) => r.key), ['c3'])
-  assert.deepEqual(clickC1.visible.map((r) => r.key), ['c1', 'c2'])
-  assert.deepEqual(clickC1.folded.map((r) => r.key), ['c3'])
-  assert.deepEqual(clickC2.visible.map((r) => r.key), ['c1', 'c2'])
-  assert.deepEqual(clickC2.folded.map((r) => r.key), ['c3'])
-  // Same stability for unified splitIdleChildEntries (mixed subagents + ended commands).
-  const entriesBase = makeKids(null).map((r) => ({ kind: 'row', row: r }))
-  const entriesClickC1 = makeKids('c1').map((r) => ({ kind: 'row', row: r }))
-  assert.equal(splitIdleChildEntries(entriesBase, false).foldedCount, 1)
-  assert.equal(splitIdleChildEntries(entriesClickC1, false).foldedCount, 1)
-  assert.deepEqual(
-    splitIdleChildEntries(entriesClickC1, false).visible.map((e) => e.row.key),
-    ['c1', 'c2'],
-  )
-  // Opening the folded oldest child keeps it visible without hiding c1/c2.
+  assert.deepEqual(clickC1.visible.map((r) => r.key), ['c1'])
+  assert.deepEqual(clickC1.folded.map((r) => r.key), ['c2', 'c3'])
+
   const clickC3 = splitIdleChildren(makeKids('c3'), false)
-  assert.deepEqual(clickC3.visible.map((r) => r.key), ['c1', 'c2', 'c3'])
-  assert.deepEqual(clickC3.folded.map((r) => r.key), [])
+  assert.deepEqual(clickC3.visible.map((r) => r.key), ['c3'])
+  assert.deepEqual(clickC3.folded.map((r) => r.key), ['c1', 'c2'])
+
+  // Same guarantee for unified splitIdleChildEntries (mixed subagents + ended commands).
+  const endedCmds = [
+    { kind: 'cmd', id: 'ec-1', name: 'Ended 1', since: 10, endedAt: 50, live: false },
+    { kind: 'cmd', id: 'ec-2', name: 'Ended 2', since: 20, endedAt: 60, live: false },
+  ]
+  const entriesBase = [...makeKids(null).map((r) => ({ kind: 'row', row: r })), ...endedCmds.map((t) => ({ kind: 'task', task: t }))]
+  const entriesClickC1 = [...makeKids('c1').map((r) => ({ kind: 'row', row: r })), ...endedCmds.map((t) => ({ kind: 'task', task: t }))]
+  const spBase = splitIdleChildEntries(entriesBase, false)
+  const spClickC1 = splitIdleChildEntries(entriesClickC1, false)
+  assert.equal(spBase.foldedCount, 5)
+  assert.equal(spClickC1.foldedCount, 4, 'selecting an idle child must decrement foldedCount by exactly 1')
+  assert.equal(spClickC1.foldedAgentCount, 2)
+  assert.equal(spClickC1.foldedCmdCount, 2)
+  assert.deepEqual(
+    spClickC1.visible.map((e) => (e.kind === 'row' ? e.row.key : e.task.id)),
+    ['c1'],
+    'no folded siblings or ended commands may pop out when an idle child becomes current',
+  )
 }
 
 console.log('agentOrder: all tests passed')

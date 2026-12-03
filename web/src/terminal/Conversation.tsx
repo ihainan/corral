@@ -1,6 +1,6 @@
 import { askTask, taskTaken, TASK_ASK_FOR, type TaskAsked } from './bgTaskOpen'
 import { DRAFTS_EVENT, hasAgentDraft } from './drafts'
-import { createContext, Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { createContext, Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { Activity, ArrowDown, History, ArrowDownAZ, ArrowUp, ArrowUpDown, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, PencilLine, GitBranch, GitFork, Hand, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageCircleQuestion, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareTerminal, Target, TextCursorInput, TriangleAlert, WifiOff, X } from 'lucide-react'
 import { t, getLang, relTime, type I18nKey } from '../i18n'
@@ -9,9 +9,10 @@ import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/Settings'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
-import { allChildrenByParent, asHeld, buildAgentGroups, childProgressOf, dayStart, FOLDED, foldAt, hasBgCli, idleFoldKey, idleFoldLabelKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, showMobileChildProgress, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
+import { allChildrenByParent, asHeld, buildAgentGroups, childProgressOf, dayStart, FOLDED, foldAt, hasRunningBgWork, IDLE_CHILDREN_KEEP, idleFoldKey, idleFoldLabelKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, showMobileChildProgress, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
 import { resolvePaneHeader } from './agentTabPolicy'
-import { agentStatusMark, buildWorkItems, conversationRunningItems, filterHostCmds, isHostTitleCut, resolveAgentBgTasks, resolveBgCmdPanel, shouldKeepBgSheetOpen, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type RedirectFile } from './sideState'
+import { agentStatusMark, buildWorkItems, conversationRunningItems, createOpenTaskRegistry, filterHostCmds, isHostTitleCut, parentChildCounts, parentToggleLabels, resolveAgentBgTasks, resolveBgCmdPanel, shouldKeepBgSheetOpen, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
+import { bgTaskState, formatBgTaskTime, formatBgTaskTipTime } from './bgTaskFormat'
 import { copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
 import { setSuppressedAlertTargets } from '../components/inPageAlertSuppress'
 import { useCorraldSideBanner } from '../components/CorraldHintBanner'
@@ -42,7 +43,7 @@ import { useObjectURL } from './picture'
 import { previewOf } from './convoTurns'
 import { itemKey } from './convoSearch'
 import { exportMarkdown } from './convoExport'
-import { AgentIcon, ModelGlyph } from './agentIcons'
+import { AgentIcon, AgentIconBadge, ModelGlyph } from './agentIcons'
 import { matchQuery } from './agents'
 import { callOut, keptEntries } from './conversation'
 import { convoNoneCopy, shouldHideConvoNoneForAsk } from './convoLocateState'
@@ -177,6 +178,29 @@ const SIDE_MIN = 900 // (px) the view's width from which the list goes beside th
 const SIDE_W_KEY = 'corral.convoSideWidth'
 const SIDE_CHANGE_EVENT = 'corral:convo-side'
 const SIDE_SEARCH_EVENT = 'corral:convo-side-search'
+// Shared across all currently visible ConversationView instances (single view
+// and split panes) so every sidebar row knows which background tasks/subagents
+// are currently open in any visible detail panel.
+const visibleOpenTasks = createOpenTaskRegistry()
+
+function useVisibleOpenTaskIds(localIds?: ReadonlySet<string>): ReadonlySet<string> | undefined {
+  const shared = useSyncExternalStore(visibleOpenTasks.subscribe, visibleOpenTasks.snapshot, visibleOpenTasks.snapshot)
+  return useMemo(() => {
+    if (!localIds?.size) return shared
+    if (!shared?.size) return localIds
+    let missing = false
+    for (const id of localIds) {
+      if (!shared.has(id)) {
+        missing = true
+        break
+      }
+    }
+    if (!missing) return shared
+    const merged = new Set(shared)
+    for (const id of localIds) merged.add(id)
+    return merged
+  }, [shared, localIds])
+}
 export function toggleConvoSidebar() {
   const folded = local.get(SIDE_KEY) === '0'
   local.set(SIDE_KEY, folded ? '1' : '0')
@@ -2216,11 +2240,43 @@ export function ConversationView({
     onBgTask: openBgTask,
     onDraft,
   }
+  const localOpenTaskIds = useMemo(() => {
+    if (!convo.of) return undefined
+    const ids = new Set<string>()
+    if (bgCmd?.id) {
+      ids.add(bgCmd.id)
+      const resolved = resolveBgCmdPanel({
+        bgCmd,
+        running: convo.running,
+        endedCmds: convo.endedCmds,
+        hostCmds,
+        agentTasks: agent?.tasks,
+        entries: convo.entries,
+        sessionCwd: agent?.cwd ?? currentRow?.projectKey,
+      })
+      if (resolved.item.id) ids.add(resolved.item.id)
+    }
+    for (const s of subs ?? []) {
+      if (s.agent) ids.add(s.agent)
+    }
+    return ids.size > 0 ? ids : undefined
+  }, [convo.of, bgCmd, subs, convo.running, convo.endedCmds, hostCmds, agent?.tasks, convo.entries, agent?.cwd, currentRow?.projectKey])
+  const openTaskSourceId = useId()
+  useLayoutEffect(() => {
+    if (!active || !localOpenTaskIds?.size) {
+      visibleOpenTasks.remove(openTaskSourceId)
+      return
+    }
+    visibleOpenTasks.set(openTaskSourceId, localOpenTaskIds)
+    return () => visibleOpenTasks.remove(openTaskSourceId)
+  }, [active, openTaskSourceId, localOpenTaskIds])
+  const openTaskIds = useVisibleOpenTaskIds(active ? localOpenTaskIds : undefined)
   const sessionCardData = convo.of && convo.status === 'ready'
     ? cardData(convo, list, mode, effort, hostCmds, runningItems, {
         live: bgSummary.live,
         ended: bgSummary.ended,
         overflowCount: bgOverflowCount,
+        openTaskIds,
       })
     : null
   const quotaWhere = convo.bind?.via || (convo.bind?.auth === 'bedrock' ? 'Amazon Bedrock' : convo.bind?.auth === 'vertex' ? 'Google Vertex AI' : '')
@@ -2302,7 +2358,7 @@ export function ConversationView({
   const sideNode = sideShown && !externalSide ? (
     <>
       <nav className="convo-side" aria-label={t('convo.agents')} style={{ width: sideWidth }} ref={sideEl}>
-        <AgentList rows={rows} menus query={sideQuery} onQuery={setSideQuery} search={searchAsked} onSearchLeft={() => setSearchAsked(0)} hint={!isTouchOnly} compact showNew />
+        <AgentList rows={rows} menus query={sideQuery} onQuery={setSideQuery} search={searchAsked} onSearchLeft={() => setSearchAsked(0)} hint={!isTouchOnly} compact showNew openTaskIds={openTaskIds} />
         {!isTouchOnly && (
           <div className="convo-side-foot">
             <button type="button" className="icon-btn convo-side-foot-ic convo-side-foot-settings" onClick={() => openSettingsModal('chat')} aria-label={t('nav.settings')} title={`${t('nav.settings')} (${mac ? '⌘,' : 'Ctrl+,'})`}>
@@ -2701,6 +2757,7 @@ export function ConversationView({
                 live={bgSummary.live}
                 ended={bgSummary.ended}
                 overflowCount={bgOverflowCount}
+                openTaskIds={openTaskIds}
                 onOpen={openBgTask}
                 close={() => setBgSheet(false)}
               />
@@ -3097,7 +3154,7 @@ export function ConversationView({
         />
       )}
       </div>
-      {picking && side && <Picker rows={rows} onClose={unpick} searchFirst={picking === 'search'} showHintBanner={!sideShown} />}
+      {picking && side && <Picker rows={rows} onClose={unpick} searchFirst={picking === 'search'} showHintBanner={!sideShown} openTaskIds={openTaskIds} />}
     </div>
     </FileLinkOf.Provider>
     </CodeSpanOf.Provider>
@@ -3639,11 +3696,12 @@ function BgPanel({
 // Commands an agent left running in the background, said beside where it
 // is: how many, and, held over, which and for how long.
 export function BgCmds({ cmds }: { cmds: RowCmds }) {
+  const n = summarizeBgTasks(undefined, { rawCmds: cmds }).count
   const hint = cmds.list.map((c) => [c.desc || c.title || t('convo.bgCmd'), c.since ? t('convo.bgCmdFor', { for: duration(Math.max(Date.now() - c.since, 0)) }) : ''].filter(Boolean).join(' · '))
-  if (cmds.n > cmds.list.length) hint.push(t('convo.bgCmdsMore', { n: cmds.n - cmds.list.length }))
+  if (n > cmds.list.length) hint.push(t('convo.bgCmdsMore', { n: n - cmds.list.length }))
   return (
     <span className="convo-list-cmds" title={hint.join('\n')}>
-      {t(cmds.n === 1 ? 'convo.bgCmds1' : 'convo.bgCmds', { n: cmds.n })}
+      {t(n === 1 ? 'convo.bgCmds1' : 'convo.bgCmds', { n })}
     </span>
   )
 }
@@ -5623,16 +5681,7 @@ export function ListOrderMenu() {
   )
 }
 
-// How long a background task has run, short, for its line in the side list: 6 min, 1 h 12 min.
-function shortFor(ms: number): string {
-  const m = Math.floor(Math.max(ms, 0) / 60000)
-  if (m < 1) return t('convo.bgTasks.dur.now')
-  if (m < 60) return t('convo.bgTasks.dur.m', { m })
-  if (m < 48 * 60) return t('convo.bgTasks.dur.hm', { h: Math.floor(m / 60), m: m % 60 })
-  return t('convo.bgTasks.dur.d', { d: Math.floor(m / 1440) })
-}
-
-export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery, search, showSearch, onSearchLeft, hint, compact, showNew, showHintBanner = true, highlightCurrent, tools, empty }: { rows: ConvoListRow[]; menus?: boolean; onPicked?: () => void; placed?: Map<string, ConvoListRow>; query?: string; onQuery?: (q: string) => void; search?: number; showSearch?: boolean; onSearchLeft?: () => void; hint?: boolean; compact?: boolean; showNew?: boolean; showHintBanner?: boolean; highlightCurrent?: boolean; tools?: ReactNode; empty?: ReactNode }) {
+export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery, search, showSearch, onSearchLeft, hint, compact, showNew, showHintBanner = true, highlightCurrent, tools, empty, openTaskIds }: { rows: ConvoListRow[]; menus?: boolean; onPicked?: () => void; placed?: Map<string, ConvoListRow>; query?: string; onQuery?: (q: string) => void; search?: number; showSearch?: boolean; onSearchLeft?: () => void; hint?: boolean; compact?: boolean; showNew?: boolean; showHintBanner?: boolean; highlightCurrent?: boolean; tools?: ReactNode; empty?: ReactNode; openTaskIds?: ReadonlySet<string> }) {
   const wbList = useWorkbench()
   const sideBanner = useCorraldSideBanner()
   // (compact: one line a row, its name, the session's title in grey after it, its
@@ -6030,14 +6079,23 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
         }
         const renderTaskChild = (r: ConvoListRow, x: RowTask) => {
           const isCmd = x.kind === 'cmd'
-          const isLive = x.live !== false
+          const tf = formatBgTaskTime(x, now, t)
+          const isLive = tf.state === 'live'
+          const isFailed = tf.state === 'failed'
           const label = x.name || x.cmd || t(isCmd ? 'convo.bgCmd' : 'convo.bgTasks.agent')
-          const age = stampAgeMs(!isLive && x.endedAt ? x.endedAt : x.since, now)
+          const hasShort = tf.compactText !== tf.text
+          const srStatus = isLive
+            ? t('convo.status.working')
+            : isFailed
+              ? tf.exitCodeText
+                ? `${t('convo.bgTasks.failed')} (${tf.exitCodeText})`
+                : t('convo.bgTasks.failed')
+              : t('sub.cliEnded')
           return (
             <div
               key={(isCmd ? 'cmd:' : 'cli:') + x.id}
               data-flip={(isCmd ? 'm:' : 'c:') + r.key + ':' + x.id}
-              className={'convo-list-item is-nested is-child is-single ' + (isCmd ? 'is-bg-cmd' : 'is-bg-cli')}
+              className={'convo-list-item is-nested is-child is-single ' + (isCmd ? 'is-bg-cmd' : 'is-bg-cli') + (isLive ? '' : isFailed ? ' is-ended is-failed' : ' is-ended')}
               onMouseEnter={(e) => {
                 if (!rowMenu && !isTouchOnly) scheduleRowTip(r.key, e.currentTarget, x)
               }}
@@ -6045,10 +6103,11 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
             >
               <button
                 type="button"
-                className={'convo-list-row ' + (isLive ? 'is-working' : 'is-idle') + ' is-nested is-child ' + (isCmd ? 'is-bg-cmd' : 'is-bg-cli')}
+                className={'convo-list-row ' + (isLive ? 'is-working' : 'is-idle is-ended') + (isFailed ? ' is-failed' : '') + ' is-nested is-child ' + (isCmd ? 'is-bg-cmd' : 'is-bg-cli')}
                 data-bg-cli={isCmd ? undefined : x.agent}
                 data-bg-cli-id={isCmd ? undefined : x.id}
                 data-bg-cmd-id={isCmd ? x.id : undefined}
+                data-bg-state={tf.state}
                 title={isTouchOnly ? label || undefined : undefined}
                 onClick={() => {
                   clearRowTip()
@@ -6059,25 +6118,72 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                   if (tok) queueMicrotask(() => clearSideScrollHold(tok))
                 }}
               >
-                <AgentIcon program={isCmd ? undefined : x.agent} size={flat ? (isTouchOnly ? 16 : 14) : 18} bare dot={flat ? (isLive ? 'working' : undefined) : undefined} />
+                <AgentIcon program={isCmd ? undefined : x.agent} size={flat ? (isTouchOnly ? 16 : 14) : 18} bare dot={flat && isLive ? 'working' : undefined} badge={tf.state === 'live' ? undefined : tf.state} muted={!isLive} />
                 <span className="convo-list-text">
                   <span className="convo-list-line">
                     <span className="convo-list-title">{label}</span>
-                    <span className="convo-list-when">
-                      {!flat && isLive && <span className="convo-list-sdot is-working" aria-hidden="true" />}
-                      {age !== null && <span className="convo-list-when-t">{shortFor(age)}</span>}
-                    </span>
+                    {(tf.text || (!flat && isLive)) && (
+                      <span className="convo-list-when">
+                        {!flat && isLive && <span className="convo-list-sdot is-working" aria-hidden="true" />}
+                        {tf.text && (
+                          <span className="convo-list-when-t">
+                            {hasShort ? (
+                              <>
+                                <span className="convo-when-full">{tf.text}</span>
+                                <span className="convo-when-short" aria-hidden="true">{tf.compactText}</span>
+                              </>
+                            ) : (
+                              tf.text
+                            )}
+                          </span>
+                        )}
+                      </span>
+                    )}
                   </span>
-                  <span className={'convo-list-status ' + (isLive ? 'is-working' : 'is-idle')}>{t(isLive ? 'convo.status.working' : 'sub.cliEnded')}</span>
+                  <span className={'convo-list-status ' + (isLive ? 'is-working' : isFailed ? 'is-failed' : 'is-idle')}>{srStatus}</span>
                 </span>
               </button>
             </div>
           )
         }
-        const renderRow = (r: ConvoListRow, sub?: { count: number; collapsed: boolean; dot: string; onToggle: () => void }, progressKids?: ConvoListRow[]) => {
+        const renderIdleFoldRow = (
+          ownerKey: string,
+          split: ReturnType<typeof splitIdleChildEntries>,
+          canCollapse: boolean,
+        ) => {
+          const foldRowKey = idleFoldKey(ownerKey)
+          return (
+            <div key={foldRowKey} className="convo-list-item is-nested is-child is-single is-idle-fold">
+              <button
+                type="button"
+                className={'convo-list-row is-nested is-child is-idle-fold' + (canCollapse ? ' is-open' : '') + (hi === foldRowKey ? ' is-hi' : '')}
+                data-row={foldRowKey}
+                aria-expanded={canCollapse}
+                onClick={() => {
+                  clearRowTip()
+                  toggleIdleExpanded(ownerKey)
+                }}
+                onKeyDown={rowNav}
+              >
+                {canCollapse ? (
+                  <ChevronDown size={14} className="convo-idle-fold-chev" aria-hidden="true" />
+                ) : (
+                  <ChevronRight size={14} className="convo-idle-fold-chev" aria-hidden="true" />
+                )}
+                <span className="convo-idle-fold-label">
+                  {canCollapse
+                    ? t(idleFoldLabelKey(split.collapsibleCmdCount, split.collapsibleAgentCount, true, split.collapsibleTaskAgentCount))
+                    : t(idleFoldLabelKey(split.foldedCmdCount, split.foldedAgentCount, false, split.foldedTaskAgentCount), { n: split.foldedCount })}
+                </span>
+              </button>
+            </div>
+          )
+        }
+        const renderRow = (r: ConvoListRow, sub?: { counts: ParentChildCounts; count: number; collapsed: boolean; dot: string; onToggle: () => void }, progressKids?: ConvoListRow[]) => {
           const isChild = r.nestDepth === 1
           const isNestedVisual = !!g.tree || isChild
           const { cliAgents, bgCmds, bgTasks: otherTasks } = splitRowTasks(r.tasks)
+          const liveCliCount = cliAgents.filter((a) => a.live !== false).length
           const hasBgWork = !!r.cmds || cliAgents.length > 0 || bgCmds.some((c) => c.live !== false) || (r.bgOverflow ?? 0) > 0
           // (Its state by one mark — shared with the top agent tabs via agentStatusMark.)
           const failed = r.status === 'done' && !r.bg ? r.failed : undefined
@@ -6107,7 +6213,8 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
           // (Words typed to it and not sent, it not in front: "Draft" where its time was, a pencil
           // before — as a chat app marks one; no more weight than its time had. Doc UI item 20, 11-26.)
           const drafted = !r.current && hasAgentDraft(r.key)
-          const mobileProgress = showPhoneProgress && !isChild ? childProgressOf(progressKids ?? [], cliAgents.length) : null
+          const mobileProgress = showPhoneProgress && !isChild ? childProgressOf(progressKids ?? [], liveCliCount) : null
+          const subLabels = sub ? parentToggleLabels(sub.counts, sub.collapsed, t) : null
           const whenEl =
             since || bgWords || drafted || mobileProgress || (!flat && mark) ? (
               <span className="convo-list-when">
@@ -6237,8 +6344,9 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                       pill at the row's end stays, for the keyboard, shown when focused.) */}
                   {flat && sub && (
                     <span
-                      className={'convo-list-kids' + (sub.collapsed ? ' is-collapsed' : '')}
+                      className={'convo-list-kids' + (sub.collapsed ? ' is-collapsed' : '') + (sub.count === 0 ? ' is-icon-only' : '')}
                       aria-hidden="true"
+                      title={subLabels?.title}
                       onClick={(e) => {
                         e.preventDefault()
                         e.stopPropagation()
@@ -6248,7 +6356,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                     >
                       {sub.dot && <span className={'convo-list-gdot is-' + sub.dot} />}
                       {sub.collapsed ? <ChevronRight size={11} /> : <ChevronDown size={11} />}
-                      {sub.count}
+                      {sub.count > 0 && sub.count}
                     </span>
                   )}
                   {flat && whereText && <span className="convo-list-where"><span className="convo-list-where-t">{whereText}</span></span>}
@@ -6286,18 +6394,18 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                     <MoreHorizontal size={16} aria-hidden="true" />
                   </button>
                 )}
-                {sub && (
+                {sub && subLabels && (
                   <button
                     type="button"
-                    className={'convo-list-subpill' + (sub.collapsed ? ' is-collapsed' : '')}
+                    className={'convo-list-subpill' + (sub.collapsed ? ' is-collapsed' : '') + (sub.count === 0 ? ' is-icon-only' : '')}
                     aria-expanded={!sub.collapsed}
-                    aria-label={t('convo.lineage.toggleChildren')}
-                    title={t('convo.lineage.subCount', { n: sub.count })}
+                    aria-label={subLabels.ariaLabel}
+                    title={subLabels.title}
                     onClick={sub.onToggle}
                   >
                     {sub.dot && <span className={'convo-list-gdot is-' + sub.dot} aria-hidden="true" />}
                     {sub.collapsed ? <ChevronRight size={11} aria-hidden="true" /> : <ChevronDown size={11} aria-hidden="true" />}
-                    <span>{sub.count}</span>
+                    {sub.count > 0 && <span>{sub.count}</span>}
                   </button>
                 )}
               </span>
@@ -6305,7 +6413,26 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
             </div>
           )
           const nestedTaskList = isChild ? visibleChildTasks(r, query, false, matchQuery) : []
-          const nestedTasks = nestedTaskList.length > 0 ? <div className="convo-list-children is-nested-cli">{nestedTaskList.map((x) => renderTaskChild(r, x))}</div> : null
+          const nestedEntries = nestedTaskList.length > 0 ? mergeAndSortChildren([], nestedTaskList) : []
+          const isNestedIdleOpen = nestedEntries.length > 0 && idleExpanded.includes(r.key)
+          const nestedIdleSplit =
+            nestedEntries.length > 0 && !query.trim()
+              ? splitIdleChildEntries(nestedEntries, isNestedIdleOpen, { openTaskIds })
+              : null
+          const visibleNestedTasks = (nestedIdleSplit ? nestedIdleSplit.visible : nestedEntries).map(
+            (e) => (e as Extract<ChildRowEntry, { kind: 'task' }>).task,
+          )
+          const foldedNestedCount = nestedIdleSplit ? nestedIdleSplit.foldedCount : 0
+          const canCollapseNested =
+            !!nestedIdleSplit && isNestedIdleOpen && nestedIdleSplit.foldableCount > IDLE_CHILDREN_KEEP
+          const nestedTasks =
+            visibleNestedTasks.length > 0 || foldedNestedCount > 0 || canCollapseNested ? (
+              <div className="convo-list-children is-nested-cli">
+                {visibleNestedTasks.map((x) => renderTaskChild(r, x))}
+                {(foldedNestedCount > 0 || canCollapseNested) &&
+                  renderIdleFoldRow(r.key, nestedIdleSplit!, canCollapseNested)}
+              </div>
+            ) : null
           return otherTasks.length > 0 || nestedTasks ? (
             <Fragment key={r.key}>
               {item}
@@ -6340,38 +6467,65 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                 onClick={() => toggleTasks(r.key)}
               >
                 <span className="convo-bgsum-dots" aria-hidden="true">
-                  {tasks.slice(0, 3).map((x, i) => <span key={i} className={'convo-bgdot' + (x.live ? ' is-live' : '')} />)}
+                  {tasks.slice(0, 3).map((x, i) => {
+                    const st = bgTaskState(x)
+                    return <span key={i} className={'convo-bgdot' + (st === 'live' ? ' is-live' : st === 'failed' ? ' is-failed' : '')} />
+                  })}
                 </span>
                 <span className="convo-bgsum-t">{t('convo.bgTasks.sum', { what: words })}</span>
                 <ChevronRight size={12} className="convo-bgsum-chev" aria-hidden="true" />
               </button>
               {opened && (
                 <div className="convo-bgrows">
-                  {shown.map((x) => (
-                    <button
-                      key={x.kind + x.id}
-                      type="button"
-                      className="convo-bgrow"
-                      title={isTouchOnly ? x.name || undefined : undefined}
-                      onMouseEnter={(e) => {
-                        // (Its own card, of the command: what it does, its words, how long — doc UI item 19.)
-                        if (!rowMenu && !isTouchOnly) scheduleRowTip(r.key, e.currentTarget, x)
-                      }}
-                      onMouseLeave={clearRowTip}
-                      onClick={() => {
-                        clearRowTip()
-                        const tok = !onPicked && !r.current ? holdSideScroll(r.key) : 0
-                        onPicked?.()
-                        askTask(r.key, x)
-                        r.onPick()
-                        if (tok) queueMicrotask(() => clearSideScrollHold(tok))
-                      }}
-                    >
-                      <span className={'convo-bgdot' + (x.live ? ' is-live' : '')} aria-hidden="true" />
-                      <span className={'convo-bgrow-n' + (x.kind === 'cmd' && (!x.cmd || x.name === x.cmd) ? ' is-cmd' : '')}>{x.name || t(x.kind === 'cmd' ? 'convo.bgCmd' : 'convo.bgTasks.agent')}</span>
-                      {x.since && <span className="convo-bgrow-d">{shortFor(now - x.since)}</span>}
-                    </button>
-                  ))}
+                  {shown.map((x) => {
+                    const tf = formatBgTaskTime(x, now, t)
+                    const isLive = tf.state === 'live'
+                    const isFailed = tf.state === 'failed'
+                    const hasShort = tf.compactText !== tf.text
+                    return (
+                      <button
+                        key={x.kind + x.id}
+                        type="button"
+                        className={'convo-bgrow' + (isLive ? '' : isFailed ? ' is-ended is-failed' : ' is-ended')}
+                        data-bg-state={tf.state}
+                        title={isTouchOnly ? x.name || undefined : undefined}
+                        onMouseEnter={(e) => {
+                          // (Its own card, of the command: what it does, its words, how long — doc UI item 19.)
+                          if (!rowMenu && !isTouchOnly) scheduleRowTip(r.key, e.currentTarget, x)
+                        }}
+                        onMouseLeave={clearRowTip}
+                        onClick={() => {
+                          clearRowTip()
+                          const tok = !onPicked && !r.current ? holdSideScroll(r.key) : 0
+                          onPicked?.()
+                          askTask(r.key, x)
+                          r.onPick()
+                          if (tok) queueMicrotask(() => clearSideScrollHold(tok))
+                        }}
+                      >
+                        {isLive ? (
+                          <span className="convo-bgdot is-live" aria-hidden="true" />
+                        ) : isFailed ? (
+                          <X size={11} strokeWidth={2.25} className="convo-bgmark is-failed" aria-hidden="true" />
+                        ) : (
+                          <Check size={11} strokeWidth={2.25} className="convo-bgmark is-ended" aria-hidden="true" />
+                        )}
+                        <span className={'convo-bgrow-n' + (x.kind === 'cmd' && (!x.cmd || x.name === x.cmd) ? ' is-cmd' : '')}>{x.name || t(x.kind === 'cmd' ? 'convo.bgCmd' : 'convo.bgTasks.agent')}</span>
+                        {tf.text && (
+                          <span className="convo-bgrow-d">
+                            {hasShort ? (
+                              <>
+                                <span className="convo-when-full">{tf.text}</span>
+                                <span className="convo-when-short" aria-hidden="true">{tf.compactText}</span>
+                              </>
+                            ) : (
+                              tf.text
+                            )}
+                          </span>
+                        )}
+                      </button>
+                    )
+                  })}
                   {!all && tasks.length > TASKS_SHOWN && (
                     <button type="button" className="convo-bgrow is-more" onClick={() => setTasksAll((a) => [...a, r.key])}>
                       <span className="convo-bgrow-n">{t('convo.bgTasks.more', { n: tasks.length - TASKS_SHOWN })}</span>
@@ -6399,7 +6553,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
             const allKids = childMap.get(r.key) ?? kidsInList
             const progressKids = allKidsByParent.get(r.key)
             const { cliAgents, bgCmds } = splitRowTasks(r.tasks)
-            const totalKids = kidsInList.length + cliAgents.length + bgCmds.length + (r.bgOverflow ?? 0)
+            const subCounts = parentChildCounts(r, kidsInList)
             const isParentCollapsed = !query.trim() && parentFolded.includes(r.key)
             const isIdleOpen = idleExpanded.includes(r.key)
             const rawVisibleTasks = visibleChildTasks(r, query, isParentCollapsed, matchQuery)
@@ -6407,15 +6561,14 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
               ? kidsInList.filter((k) => k.current || k.inSplit || isLiveBlocked(k))
               : kidsInList
             const mergedChildren = mergeAndSortChildren(rawVisibleKids, rawVisibleTasks)
-            const idleSplit = !isParentCollapsed && !query.trim() ? splitIdleChildEntries(mergedChildren, isIdleOpen) : null
+            const idleSplit = !isParentCollapsed && !query.trim() ? splitIdleChildEntries(mergedChildren, isIdleOpen, { openTaskIds }) : null
             const visibleChildren = idleSplit ? idleSplit.visible : mergedChildren
             const foldedIdleCount = idleSplit ? idleSplit.foldedCount : 0
-            const canCollapseIdle = !!idleSplit && isIdleOpen && idleSplit.collapsibleCmdCount + idleSplit.collapsibleAgentCount > 0
-            const foldRowKey = idleFoldKey(r.key)
+            const canCollapseIdle = !!idleSplit && isIdleOpen && idleSplit.foldableCount > IDLE_CHILDREN_KEEP
             const subDot = isParentCollapsed
               ? allKids.some(isLiveBlocked)
                 ? 'blocked'
-                : allKids.some((k) => k.status === 'working' || !!k.cmds || hasBgCli(k)) || cliAgents.some((a) => a.live !== false) || bgCmds.some((c) => c.live !== false) || (r.bgOverflow ?? 0) > 0
+                : allKids.some((k) => k.status === 'working' || !!k.cmds || hasRunningBgWork(k)) || cliAgents.some((a) => a.live !== false) || bgCmds.some((c) => c.live !== false) || (r.bgOverflow ?? 0) > 0
                   ? 'working'
                   : ''
               : ''
@@ -6423,40 +6576,15 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
               <Fragment key={r.key}>
                 {renderRow(
                   r,
-                  totalKids > 0
-                    ? { count: totalKids, collapsed: isParentCollapsed, dot: subDot, onToggle: () => toggleParentFolded(r.key) }
+                  subCounts.hasToggle
+                    ? { counts: subCounts, count: subCounts.count, collapsed: isParentCollapsed, dot: subDot, onToggle: () => toggleParentFolded(r.key) }
                     : undefined,
                   progressKids,
                 )}
                 {(visibleChildren.length > 0 || foldedIdleCount > 0 || canCollapseIdle) && (
                   <div className="convo-list-children">
                     {visibleChildren.map((entry) => (entry.kind === 'task' ? renderTaskChild(r, entry.task) : renderRow(entry.row)))}
-                    {(foldedIdleCount > 0 || canCollapseIdle) && (
-                      <div key={foldRowKey} className="convo-list-item is-nested is-child is-single is-idle-fold">
-                        <button
-                          type="button"
-                          className={'convo-list-row is-nested is-child is-idle-fold' + (canCollapseIdle ? ' is-open' : '') + (hi === foldRowKey ? ' is-hi' : '')}
-                          data-row={foldRowKey}
-                          aria-expanded={canCollapseIdle}
-                          onClick={() => {
-                            clearRowTip()
-                            toggleIdleExpanded(r.key)
-                          }}
-                          onKeyDown={rowNav}
-                        >
-                          {canCollapseIdle ? (
-                            <ChevronDown size={14} className="convo-idle-fold-chev" aria-hidden="true" />
-                          ) : (
-                            <ChevronRight size={14} className="convo-idle-fold-chev" aria-hidden="true" />
-                          )}
-                          <span className="convo-idle-fold-label">
-                            {canCollapseIdle
-                              ? t(idleFoldLabelKey(idleSplit!.collapsibleCmdCount, idleSplit!.collapsibleAgentCount, true))
-                              : t(idleFoldLabelKey(idleSplit!.foldedCmdCount, idleSplit!.foldedAgentCount, false), { n: foldedIdleCount })}
-                          </span>
-                        </button>
-                      </div>
-                    )}
+                    {(foldedIdleCount > 0 || canCollapseIdle) && renderIdleFoldRow(r.key, idleSplit!, canCollapseIdle)}
                   </div>
                 )}
               </Fragment>,
@@ -6542,28 +6670,39 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
         const top = Math.min(Math.max(8, rowTip.rect.top - 4), Math.max(8, vh - 200))
         const isCmd = x.kind === 'cmd'
         const isCli = x.kind === 'agent' && !!x.agent
+        const tipState = bgTaskState(x)
+        const tipTime = formatBgTaskTipTime(x, now, t, duration)
         const words = (isCmd || isCli) && x.cmd && x.cmd !== x.name ? x.cmd : ''
         const outName = x.out ? x.out.slice(x.out.lastIndexOf('/') + 1) : ''
         return (
           <div className="convo-row-tip is-task" role="tooltip" style={{ top, left }}>
             <div className="convo-row-tip-head">
-              <span className="convo-row-tip-taskic" aria-hidden="true">
-                {isCli ? <AgentIcon program={x.agent} size={14} bare /> : isCmd ? <SquareTerminal size={14} /> : <Bot size={14} />}
+              <span className={'convo-row-tip-taskic' + (tipState === 'failed' ? ' is-failed' : tipState === 'done' ? ' is-ended' : '')} aria-hidden="true">
+                {isCli ? (
+                  <AgentIcon program={x.agent} size={14} bare badge={tipState === 'live' ? undefined : tipState} muted={tipState !== 'live'} />
+                ) : isCmd ? (
+                  <AgentIcon size={14} bare badge={tipState === 'live' ? undefined : tipState} muted={tipState !== 'live'} />
+                ) : (
+                  <span className={'agent-icon is-bare is-plain' + (tipState !== 'live' ? ' is-muted' : '')} style={{ width: 14, height: 14 }} aria-hidden="true">
+                    <Bot size={14} />
+                    {tipState !== 'live' && <AgentIconBadge kind={tipState} />}
+                  </span>
+                )}
               </span>
               <div className="convo-row-tip-titles">
                 <div className={'convo-row-tip-title' + (isCmd && !words && x.name ? ' is-mono' : '')}>{x.name || t(isCmd ? 'convo.rowTip.bgCmd' : 'convo.bgTasks.agent')}</div>
-                <div className="convo-row-tip-state">
-                  <span className={'convo-bgdot' + (x.live !== false ? ' is-live' : '')} aria-hidden="true" />
-                  <span>{isCli ? t('convo.rowTip.bgCli', { cli: agentName(x.agent) }) : isCmd ? t('convo.rowTip.bgCmd') : t('convo.bgTasks.agent')}</span>
-                  {x.live === false ? (
-                    <span className="convo-row-tip-time">
-                      {x.endedAt && x.since && x.endedAt >= x.since
-                        ? `${t('sub.cliEnded')} · ${t('convo.bgTook', { for: duration(x.endedAt - x.since) })}`
-                        : t('sub.cliEnded')}
-                    </span>
-                  ) : (
-                    x.since && <span className="convo-row-tip-time">{t('convo.bgCmdFor', { for: duration(Math.max(now - x.since, 0)) })}</span>
-                  )}
+                <div className={'convo-row-tip-state' + (tipState === 'failed' ? ' is-failed' : '')}>
+                  <span className="convo-row-tip-kind">
+                    {tipState === 'live' ? (
+                      <span className="convo-bgdot is-live" aria-hidden="true" />
+                    ) : tipState === 'failed' ? (
+                      <X size={11} strokeWidth={2.25} className="convo-bgmark is-failed" aria-hidden="true" />
+                    ) : (
+                      <Check size={11} strokeWidth={2.25} className="convo-bgmark is-ended" aria-hidden="true" />
+                    )}
+                    <span>{isCli ? t('convo.rowTip.bgCli', { cli: agentName(x.agent) }) : isCmd ? t('convo.rowTip.bgCmd') : t('convo.bgTasks.agent')}</span>
+                  </span>
+                  {tipTime && <span className="convo-row-tip-time">{tipTime}</span>}
                 </div>
               </div>
             </div>
@@ -6602,6 +6741,8 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
         const tipStatusTone = tipMark
         const tipParent = tipRow.parentKey ? rows.find((p) => p.key === tipRow.parentKey)?.title : ''
         const cmds = tipRow.cmds?.list ?? []
+        const tipBg = summarizeBgTasks(tipRow.tasks, { rawCmds: tipRow.tasks ? undefined : tipRow.cmds, lost: tipRow.lost, bgOverflow: tipRow.bgOverflow })
+        const tipLiveCmdCount = tipBg.live.filter((x) => x.kind === 'cmd').length + tipBg.overflowCount
         // (More of it, doc UI item 9, 11-24: what it is at — the step under way, or how its answer begins —, the
         // model that answered, why its turn failed. What waits on the person is said above already.)
         const tipGlance = tipRow.status !== 'blocked' ? (tipRow.glance?.() ?? '') : ''
@@ -6693,7 +6834,9 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                     <span>{c.desc || c.title || '?'}</span>
                   </div>
                 ))}
-                {cmds.length > 3 && <div className="convo-row-tip-more">{t('convo.rowTip.moreCmds', { n: cmds.length - 3 })}</div>}
+                {cmds.length > 0 && tipLiveCmdCount > Math.min(cmds.length, 3) && (
+                  <div className="convo-row-tip-more">{t('convo.rowTip.moreCmds', { n: tipLiveCmdCount - Math.min(cmds.length, 3) })}</div>
+                )}
               </div>
             )}
           </div>
@@ -6731,7 +6874,7 @@ function cardData(
   effort?: EffortSwitch,
   cmds?: RowCmds,
   running?: ConvoRunning[],
-  bgTasks?: { live: RowTask[]; ended: RowTask[]; overflowCount?: number },
+  bgTasks?: { live: RowTask[]; ended: RowTask[]; overflowCount?: number; openTaskIds?: ReadonlySet<string> },
 ): CardData {
   const [sid, ofPane] = (convo.of ?? '').split(' ')
   const pane = ofPane || convo.bind?.pane || '' // (a tmux session's conversation: its own pane, not the focused one)
@@ -6914,7 +7057,7 @@ export function ListSearch({ value, onChange, focus, onLeft, hint, onNav }: { va
 // bottom on a phone. Its rows stay where they were when it opened: statuses
 // changing meanwhile do not move them under the finger (what they say is
 // current; one gone goes, one new comes in).
-function Picker({ rows, onClose, searchFirst, showHintBanner = true }: { rows: ConvoListRow[]; onClose: () => void; searchFirst?: boolean; showHintBanner?: boolean }) {
+function Picker({ rows, onClose, searchFirst, showHintBanner = true, openTaskIds }: { rows: ConvoListRow[]; onClose: () => void; searchFirst?: boolean; showHintBanner?: boolean; openTaskIds?: ReadonlySet<string> }) {
   const [first] = useState(() => new Map(rows.map((r) => [r.key, asHeld(r)])))
   const box = useRef<HTMLDivElement>(null)
   // (Once, when it opens: focus moved on in it stays where it was moved.)
@@ -6976,7 +7119,7 @@ function Picker({ rows, onClose, searchFirst, showHintBanner = true }: { rows: C
             </button>
           </div>
         )}
-        <AgentList rows={rows} placed={first} onPicked={onClose} showSearch={searchFirst || !isTouchOnly} compact showNew showHintBanner={showHintBanner} highlightCurrent />
+        <AgentList rows={rows} placed={first} onPicked={onClose} showSearch={searchFirst || !isTouchOnly} compact showNew showHintBanner={showHintBanner} highlightCurrent openTaskIds={openTaskIds} />
         {!isTouchOnly && (
           <div className="convo-picker-foot" aria-hidden="true">
             <span>
@@ -7025,6 +7168,7 @@ export function AgentSidePane({
   const [viewW, setViewW] = useState(() => (typeof window !== 'undefined' ? window.innerWidth : SIDE_MIN))
   const [searchAsked, setSearchAsked] = useState(0)
   const [picking, setPicking] = useState<boolean | 'search'>(false)
+  const openTaskIds = useVisibleOpenTaskIds()
 
   const sideWidth = sideWidthOf(sideW, viewW || SIDE_MIN)
   const sideShown = wide && !folded
@@ -7192,7 +7336,7 @@ export function AgentSidePane({
       {sideShown && (
         <>
           <nav className="convo-side" aria-label={t('convo.agents')} style={{ width: sideWidth }} ref={sideEl}>
-            <AgentList rows={rows} menus query={query} onQuery={onQuery} search={searchAsked} onSearchLeft={() => setSearchAsked(0)} hint={!isTouchOnly} compact showNew empty={empty} />
+            <AgentList rows={rows} menus query={query} onQuery={onQuery} search={searchAsked} onSearchLeft={() => setSearchAsked(0)} hint={!isTouchOnly} compact showNew empty={empty} openTaskIds={openTaskIds} />
           </nav>
           <div
             className="convo-side-grip"
@@ -7242,7 +7386,7 @@ export function AgentSidePane({
           />
         </>
       )}
-      {picking && <Picker rows={rows} searchFirst={picking === 'search'} onClose={() => setPicking(false)} showHintBanner={!sideShown} />}
+      {picking && <Picker rows={rows} searchFirst={picking === 'search'} onClose={() => setPicking(false)} showHintBanner={!sideShown} openTaskIds={openTaskIds} />}
     </>
   )
 }

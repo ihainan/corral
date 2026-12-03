@@ -16,7 +16,7 @@ const order = await loadTs('../src/terminal/agentOrder.ts')
 const side = await loadTs('../src/terminal/sideState.ts')
 
 const { rowTasks, splitRowTasks, mergeAndSortChildren, splitIdleChildEntries, idleFoldLabelKey, buildAgentGroups } = order
-const { resolveAgentBgTasks, summarizeBgTasks, shouldKeepBgSheetOpen, liveRowCmds, mergeRowTasks, agentStatusMark } = side
+const { resolveAgentBgTasks, summarizeBgTasks, parentChildCounts, shouldKeepBgSheetOpen, liveRowCmds, mergeRowTasks, agentStatusMark } = side
 
 function makeSharedFixture() {
   const herdrTasks = rowTasks(
@@ -159,17 +159,17 @@ for (const state of ['working', 'blocked', 'idle']) {
   assert.equal(mergeRowTasks(herdrTasks, convoRunning, { blocked: true }), undefined)
 }
 
-// 3. Ended folding rule in read-only list matches AgentList (IDLE_CHILDREN_KEEP = 2).
+// 3. Ended folding rule in read-only list matches AgentList (IDLE_CHILDREN_KEEP = 0: all normally ended fold).
 {
   const { herdrTasks, convoRunning, endedCmds } = makeSharedFixture()
   const bg = resolveAgentBgTasks({ herdrTasks, convoRunning, endedCmds })
   const sortedEnded = mergeAndSortChildren([], bg.ended)
   const collapsed = splitIdleChildEntries(sortedEnded, false)
-  assert.equal(collapsed.visible.length, 2, 'keeps newest 2 ended commands visible')
-  assert.equal(collapsed.foldedCount, 1, 'folds oldest 1 ended command')
+  assert.equal(collapsed.visible.length, 0, 'all normally ended commands fold immediately')
+  assert.equal(collapsed.foldedCount, 3, 'folds all 3 ended commands')
   assert.equal(
     idleFoldLabelKey(collapsed.foldedCmdCount, collapsed.foldedAgentCount, false),
-    'convo.lineage.idleFoldCmds1',
+    'convo.lineage.idleFoldCmds',
   )
   const expanded = splitIdleChildEntries(sortedEnded, true)
   assert.equal(expanded.visible.length, 3, 'expanding reveals all ended commands')
@@ -208,9 +208,12 @@ for (const state of ['working', 'blocked', 'idle']) {
     assert.equal(summarized.count, 9, `${state}: summarizeBgTasks must also report count 9`)
     assert.equal(summarized.overflowCount, 1, `${state}: summarizeBgTasks must report overflowCount 1`)
 
-    // Sidebar/mobile list row count = cliAgents + bgCmds + bgOverflow === 9
-    const { cliAgents, bgCmds } = splitRowTasks(listBg.tasks)
-    assert.equal(cliAgents.length + bgCmds.length + listBg.overflowCount, 9, `${state}: list row count must equal 9`)
+    // Sidebar/mobile list parent chip count via shared parentChildCounts (summarizeBgTasks + bgOverflow) === 9
+    assert.equal(
+      parentChildCounts({ tasks: listBg.tasks, bgOverflow: listBg.overflowCount }, []).count,
+      9,
+      `${state}: list parent chip count must equal 9`,
+    )
 
     // liveRowCmds preserves turnOver/blocked gating.
     const cmds = liveRowCmds(listBg.tasks, {
@@ -353,7 +356,7 @@ for (const state of ['working', 'blocked', 'idle']) {
   assert.ok(convoTsx.includes('const bgOverflowCount = bgSummary.overflowCount'), 'overflow count must come from bgSummary, not turnOver-gated hostCmds')
   assert.ok(convoTsx.includes('shouldKeepBgSheetOpen('), 'Conversation.tsx must guard bgSheet via shouldKeepBgSheetOpen')
   assert.ok(convoTsx.includes('if (bgSheet && !bgSheetOpen) setBgSheet(false)'), 'Conversation.tsx must clear bgSheet when list empties')
-  assert.ok(convoTsx.includes('kidsInList.length + cliAgents.length + bgCmds.length + (r.bgOverflow ?? 0)'), 'AgentList row count must include bgOverflow')
+  assert.ok(convoTsx.includes('const subCounts = parentChildCounts(r, kidsInList)'), 'AgentList row count must use shared parentChildCounts (including bgOverflow)')
   assert.ok(agentsChatTsx.includes('rawCmds: rawCmdsOf('), 'AgentsChat must pass status-independent rawCmdsOf to resolveAgentBgTasks')
   assert.ok(convoTsx.includes('bgSummary.live.length === 1 && bgSummary.ended.length === 0'), 'single-item direct-open preserved')
   assert.ok(cardTsx.includes('export function BgTasksList'), 'shared BgTasksList exported from sessionCard.tsx')

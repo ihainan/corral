@@ -1,5 +1,6 @@
 import type { AgentStatus } from './agents'
-import type { BgAgentLike, RowCmds, RowTask } from './agentOrder'
+import type { I18nKey } from '../i18n'
+import type { BgAgentLike, ConvoListRow, RowCmds, RowTask } from './agentOrder'
 
 // Shared reconciliation rules between herdr's periodic summary and the live
 // conversation stream so the sidebar and conversation view agree on status,
@@ -426,7 +427,7 @@ export interface AgentBgTasks {
 // differ across backend truncation (maxCmdsShown=8).
 export function summarizeBgTasks(
   tasks: readonly RowTask[] | undefined,
-  opts?: { rawCmds?: RowCmds; lost?: boolean },
+  opts?: { rawCmds?: RowCmds; lost?: boolean; bgOverflow?: number },
 ): AgentBgTasks {
   if (opts?.lost) {
     return { tasks: undefined, live: [], ended: [], overflowCount: 0, count: 0 }
@@ -447,7 +448,8 @@ export function summarizeBgTasks(
     }
   }
   const hostCmdCount = Math.max(0, opts?.rawCmds?.n ?? 0)
-  const cmdCount = Math.max(liveCmdCount, hostCmdCount)
+  const knownCmdCount = liveCmdCount + Math.max(0, opts?.bgOverflow ?? 0)
+  const cmdCount = Math.max(knownCmdCount, hostCmdCount)
   const overflowCount = Math.max(0, cmdCount - liveCmdCount)
   return {
     tasks: tasks?.length ? [...tasks] : undefined,
@@ -455,6 +457,301 @@ export function summarizeBgTasks(
     ended,
     overflowCount,
     count: cmdCount + liveAgentCount,
+  }
+}
+
+export interface ParentChildCounts {
+  /** Number shown on the parent fold button: active (working/blocked) nested subagents + running background tasks from summarizeBgTasks. */
+  count: number
+  /** Total nested subagent rows under this parent (all statuses). */
+  subagentCount: number
+  /** Active nested subagent rows (working, live-blocked, or with running background work). */
+  activeSubagentCount: number
+  /** Inactive nested subagent rows (idle, done, failed, or lost). */
+  inactiveSubagentCount: number
+  /** Idle/done/lost nested subagent rows (excludes failed and active subagents). */
+  idleSubagentCount: number
+  /** Failed nested subagent rows (kept visible outside the fold; excluded from idle/ended wording). */
+  failedSubagentCount: number
+  /** Running background CLI subagents (`live !== false`). */
+  runningCliCount: number
+  /** Running native non-CLI background subagents (`live !== false`). */
+  runningNativeAgentCount: number
+  /** Running background commands (`live !== false`, including host-truncated overflow). */
+  runningCmdCount: number
+  /** Total running background tasks, strictly matching summarizeBgTasks().count. */
+  runningBgCount: number
+  /** Ended/failed background commands (`live === false`). */
+  endedCmdCount: number
+  /** Ended/failed background CLI subagents (`live === false`). */
+  endedCliCount: number
+  /** Total ended/failed child-row background tasks (`endedCmdCount + endedCliCount`). */
+  endedBgCount: number
+  /** Whether the parent fold button should be rendered (true even when `count === 0` if inactive subagents or ended child tasks exist). */
+  hasToggle: boolean
+}
+
+export type SubagentRowLike = Pick<
+  ConvoListRow,
+  'status' | 'liveStatus' | 'bg' | 'cmds' | 'tasks' | 'bgOverflow' | 'lost' | 'failed'
+>
+
+// Tracks currently visible detail-panel task IDs across all visible panes
+// (single view, split panes, etc.) so the sidebar keeps every currently open
+// ended task unfolded regardless of which split side is focused.
+export interface OpenTaskRegistry {
+  set: (sourceId: string, ids: Iterable<string> | undefined) => void
+  remove: (sourceId: string) => void
+  snapshot: () => ReadonlySet<string> | undefined
+  subscribe: (listener: () => void) => () => void
+}
+
+function sameStringSet(a: ReadonlySet<string> | undefined, b: ReadonlySet<string> | undefined): boolean {
+  if (a === b) return true
+  if (!a || !b || a.size !== b.size) return false
+  for (const x of a) if (!b.has(x)) return false
+  return true
+}
+
+export function createOpenTaskRegistry(): OpenTaskRegistry {
+  const sources = new Map<string, Set<string>>()
+  const listeners = new Set<() => void>()
+  let cached: ReadonlySet<string> | undefined
+
+  const notify = () => {
+    for (const fn of listeners) fn()
+  }
+
+  const recompute = () => {
+    const union = new Set<string>()
+    for (const ids of sources.values()) {
+      for (const id of ids) union.add(id)
+    }
+    const next: ReadonlySet<string> | undefined = union.size > 0 ? union : undefined
+    if (sameStringSet(cached, next)) return
+    cached = next
+    notify()
+  }
+
+  return {
+    set(sourceId: string, ids: Iterable<string> | undefined) {
+      const next = new Set<string>()
+      if (ids) {
+        for (const id of ids) {
+          if (id) next.add(id)
+        }
+      }
+      if (next.size === 0) {
+        if (sources.delete(sourceId)) recompute()
+        return
+      }
+      const prev = sources.get(sourceId)
+      if (sameStringSet(prev, next)) return
+      sources.set(sourceId, next)
+      recompute()
+    },
+    remove(sourceId: string) {
+      if (sources.delete(sourceId)) recompute()
+    },
+    snapshot() {
+      return cached
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+  }
+}
+
+// Reports whether a nested subagent row is actively working or waiting for confirmation
+// (idle, done, failed, and lost subagents are excluded from the parent chip number).
+export function isActiveSubagentRow(r: SubagentRowLike): boolean {
+  if (r.lost) return false
+  const st = r.liveStatus ?? r.status
+  if (st === 'blocked' || st === 'working') return true
+  if (r.bg === 'running') return true
+  return (
+    summarizeBgTasks(r.tasks, {
+      rawCmds: r.tasks ? undefined : r.cmds,
+      lost: r.lost,
+      bgOverflow: r.bgOverflow,
+    }).count > 0
+  )
+}
+
+// Single source of truth for a parent row's fold-button count and toggle visibility
+// across desktop sidebar, phone list, and tablet picker. Counts only active
+// (working/blocked) nested subagents plus running background tasks directly via
+// summarizeBgTasks (including r.bgOverflow), staying strictly aligned with the
+// conversation header's "后台 N" badge.
+export function parentChildCounts(
+  row: Pick<ConvoListRow, 'cmds' | 'tasks' | 'bgOverflow' | 'lost'>,
+  nestedChildren: readonly SubagentRowLike[] = [],
+): ParentChildCounts {
+  const subagentCount = nestedChildren.length
+  let activeSubagentCount = 0
+  let failedSubagentCount = 0
+  for (const child of nestedChildren) {
+    if (isActiveSubagentRow(child)) activeSubagentCount++
+    else if (!child.lost && child.failed) failedSubagentCount++
+  }
+  const inactiveSubagentCount = subagentCount - activeSubagentCount
+  const idleSubagentCount = inactiveSubagentCount - failedSubagentCount
+  const bg = summarizeBgTasks(row.tasks, {
+    rawCmds: row.tasks ? undefined : row.cmds,
+    lost: row.lost,
+    bgOverflow: row.bgOverflow,
+  })
+  let runningCliCount = 0
+  let runningNativeAgentCount = 0
+  let liveCmdCount = 0
+  for (const x of bg.live) {
+    if (x.kind === 'cmd') liveCmdCount++
+    else if (x.kind === 'agent' && x.agent) runningCliCount++
+    else if (x.kind === 'agent') runningNativeAgentCount++
+  }
+  let endedCmdCount = 0
+  let endedCliCount = 0
+  for (const x of bg.ended) {
+    if (x.kind === 'cmd') endedCmdCount++
+    else if (x.kind === 'agent' && x.agent) endedCliCount++
+  }
+  const runningCmdCount = liveCmdCount + bg.overflowCount
+  const runningBgCount = bg.count
+  const endedBgCount = endedCmdCount + endedCliCount
+  const count = activeSubagentCount + runningBgCount
+  const hasToggle = subagentCount > 0 || runningCliCount > 0 || runningCmdCount > 0 || endedBgCount > 0
+  return {
+    count,
+    subagentCount,
+    activeSubagentCount,
+    inactiveSubagentCount,
+    idleSubagentCount,
+    failedSubagentCount,
+    runningCliCount,
+    runningNativeAgentCount,
+    runningCmdCount,
+    runningBgCount,
+    endedCmdCount,
+    endedCliCount,
+    endedBgCount,
+    hasToggle,
+  }
+}
+
+export type ParentToggleTranslator = (key: I18nKey, params?: Record<string, string | number>) => string
+
+// Builds accurate aria-label and title strings for a parent row's fold button,
+// including arrow-only buttons when only inactive subagents or ended background
+// tasks remain (count === 0).
+export function parentToggleLabels(
+  counts: ParentChildCounts,
+  collapsed: boolean,
+  tr: ParentToggleTranslator,
+): { ariaLabel: string; title: string } {
+  if (counts.count === 0 && (counts.endedBgCount > 0 || counts.inactiveSubagentCount > 0)) {
+    const failedSubs = counts.failedSubagentCount
+    const idleSubs = counts.idleSubagentCount
+    const endedBg = counts.endedBgCount
+    if (failedSubs > 0) {
+      if (idleSubs === 0 && endedBg === 0) {
+        const key: I18nKey = collapsed
+          ? failedSubs === 1
+            ? 'convo.lineage.expandFailedSub1'
+            : 'convo.lineage.expandFailedSubs'
+          : failedSubs === 1
+            ? 'convo.lineage.collapseFailedSub1'
+            : 'convo.lineage.collapseFailedSubs'
+        const label = tr(key, { n: failedSubs })
+        return { ariaLabel: label, title: label }
+      }
+      const parts: string[] = [
+        tr(failedSubs === 1 ? 'convo.lineage.partFailedSub1' : 'convo.lineage.partFailedSubs', { n: failedSubs }),
+      ]
+      if (idleSubs > 0 && endedBg === 0) {
+        parts.push(tr(idleSubs === 1 ? 'convo.lineage.idleFold1' : 'convo.lineage.idleFold', { n: idleSubs }))
+      } else if (idleSubs > 0 && endedBg > 0) {
+        const rest = idleSubs + endedBg
+        parts.push(tr(rest === 1 ? 'convo.lineage.idleFoldMixed1' : 'convo.lineage.idleFoldMixed', { n: rest }))
+      } else if (counts.endedCmdCount > 0 && counts.endedCliCount === 0) {
+        const n = counts.endedCmdCount
+        parts.push(tr(n === 1 ? 'convo.lineage.idleFoldCmds1' : 'convo.lineage.idleFoldCmds', { n }))
+      } else if (endedBg > 0) {
+        parts.push(tr(endedBg === 1 ? 'convo.lineage.partEndedTask1' : 'convo.lineage.partEndedTasks', { n: endedBg }))
+      }
+      const label = tr(collapsed ? 'convo.lineage.expandWhat' : 'convo.lineage.collapseWhat', {
+        what: parts.join(tr('convo.bgTasks.and')),
+      })
+      return { ariaLabel: label, title: label }
+    }
+    if (idleSubs > 0 && endedBg === 0) {
+      const n = idleSubs
+      const key: I18nKey = collapsed
+        ? n === 1
+          ? 'convo.lineage.expandEndedSub1'
+          : 'convo.lineage.expandEndedSubs'
+        : n === 1
+          ? 'convo.lineage.collapseEndedSub1'
+          : 'convo.lineage.collapseEndedSubs'
+      const label = tr(key, { n })
+      return { ariaLabel: label, title: label }
+    }
+    if (idleSubs > 0 && endedBg > 0) {
+      const n = idleSubs + endedBg
+      const key: I18nKey = collapsed
+        ? n === 1
+          ? 'convo.lineage.expandEndedItem1'
+          : 'convo.lineage.expandEndedItems'
+        : n === 1
+          ? 'convo.lineage.collapseEndedItem1'
+          : 'convo.lineage.collapseEndedItems'
+      const label = tr(key, { n })
+      return { ariaLabel: label, title: label }
+    }
+    const onlyCmds = counts.endedCmdCount > 0 && counts.endedCliCount === 0
+    const n = onlyCmds ? counts.endedCmdCount : counts.endedBgCount
+    const key: I18nKey = onlyCmds
+      ? collapsed
+        ? n === 1
+          ? 'convo.lineage.expandEndedCmd1'
+          : 'convo.lineage.expandEndedCmds'
+        : n === 1
+          ? 'convo.lineage.collapseEndedCmd1'
+          : 'convo.lineage.collapseEndedCmds'
+      : collapsed
+        ? n === 1
+          ? 'convo.lineage.expandEndedTask1'
+          : 'convo.lineage.expandEndedTasks'
+        : n === 1
+          ? 'convo.lineage.collapseEndedTask1'
+          : 'convo.lineage.collapseEndedTasks'
+    const label = tr(key, { n })
+    return { ariaLabel: label, title: label }
+  }
+  if (
+    counts.activeSubagentCount === 0 &&
+    counts.runningCliCount === 0 &&
+    counts.runningNativeAgentCount === 0 &&
+    counts.runningCmdCount > 0
+  ) {
+    const n = counts.count
+    const ariaKey: I18nKey = collapsed
+      ? n === 1
+        ? 'convo.lineage.expandRunningCmd1'
+        : 'convo.lineage.expandRunningCmds'
+      : n === 1
+        ? 'convo.lineage.collapseRunningCmd1'
+        : 'convo.lineage.collapseRunningCmds'
+    return {
+      ariaLabel: tr(ariaKey, { n }),
+      title: n === 1 ? tr('convo.bgCmds1') : tr('convo.bgCmds', { n }),
+    }
+  }
+  return {
+    ariaLabel: tr('convo.lineage.toggleChildren'),
+    title: tr('convo.lineage.subCount', { n: counts.count }),
   }
 }
 
@@ -604,7 +901,7 @@ export function conversationRunningItems(
   convoRunning: RunningTaskLike[] | undefined,
   agentTasks: RowTask[] | undefined,
 ): RunningTaskLike[] {
-  const cliFromTasks = (agentTasks ?? []).filter((x) => x.kind === 'agent' && !!x.agent)
+  const cliFromTasks = (agentTasks ?? []).filter((x) => x.kind === 'agent' && !!x.agent && x.live !== false)
   const promotedByTask = new Map<string, RowTask[]>()
   for (const x of cliFromTasks) {
     if (!x.task) continue

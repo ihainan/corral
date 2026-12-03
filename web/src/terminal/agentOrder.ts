@@ -154,7 +154,7 @@ export function rowTasks(agents?: BgAgentLike[], cmds?: RowCmds): RowTask[] | un
 // - cliAgents: recognized background CLI subagents (hung as child rows with their CLI icon)
 // - bgCmds: plain background commands (hung as child rows with a terminal icon, read-only)
 // - bgTasks: remaining background tasks such as native non-CLI Task subagents
-export function splitRowTasks(tasks?: RowTask[]): { cliAgents: RowTask[]; bgCmds: RowTask[]; bgTasks: RowTask[] } {
+export function splitRowTasks(tasks?: readonly RowTask[]): { cliAgents: RowTask[]; bgCmds: RowTask[]; bgTasks: RowTask[] } {
   const cliAgents: RowTask[] = []
   const bgCmds: RowTask[] = []
   const bgTasks: RowTask[] = []
@@ -168,6 +168,20 @@ export function splitRowTasks(tasks?: RowTask[]): { cliAgents: RowTask[]; bgCmds
 
 // hasBgCli reports whether a row has recognized background CLI subagents running.
 export const hasBgCli = (r: Pick<ConvoListRow, 'tasks'>): boolean => !!r.tasks?.some((x) => x.kind === 'agent' && !!x.agent && x.live !== false)
+
+// hasRunningBgWork reports whether a row still has any running background work
+// from any source (bg === 'running', live native/CLI/command tasks, host-truncated
+// overflow, or raw cmds when tasks are absent), ignoring stale data when lost.
+export function hasRunningBgWork(
+  r: Pick<ConvoListRow, 'bg' | 'cmds' | 'tasks' | 'bgOverflow' | 'lost'>,
+): boolean {
+  if (r.lost) return false
+  if (r.bg === 'running') return true
+  if (r.tasks?.some((x) => x.live !== false)) return true
+  if ((r.bgOverflow ?? 0) > 0) return true
+  if (!r.tasks && (r.cmds?.n ?? 0) > 0) return true
+  return false
+}
 
 type QueryMatcher = (query: string, ...fields: (string | undefined)[]) => boolean
 
@@ -326,28 +340,21 @@ export function rowFailedOf(
   return (!r.lost && !r.bg && (st === 'done' || st === 'idle') && r.a.failed) || undefined
 }
 
-// Idle child row folding under an expanded parent: when more than 2 idle/ended,
-// non-pinned, non-failed, non-working, non-blocked children exist, keep the 2
-// most recently finished/active ones visible and fold the older ones into one
-// expandable row. Current/split children are never hidden inside the fold, yet
-// still count toward the 2-slot recency pool so clicking a visible idle child
-// never unfolds or refolds unrelated siblings.
-export const IDLE_CHILDREN_KEEP = 2
+// Idle/ended child row folding under an expanded parent: ALL idle/done
+// non-current, non-split, non-pinned, non-failed, non-working, non-blocked
+// subagent children and ALL normally ended (non-failed, non-open) background
+// tasks fold immediately into one expandable row (keep 0 outside).
+export const IDLE_CHILDREN_KEEP = 0
 
 export const idleFoldKey = (parentKey: string) => `idle-fold:${parentKey}`
 
-function isIdleFoldPoolChild(r: ConvoListRow): boolean {
-  if (pinned(r)) return false
+export function isFoldableIdleChild(r: ConvoListRow): boolean {
+  if (r.current || r.inSplit || pinned(r)) return false
   if (isLiveBlocked(r) || isStaleBlocked(r)) return false
-  if (working(r) || r.bg === 'running') return false
+  if (working(r) || hasRunningBgWork(r)) return false
   if (r.failed) return false
   const st = groupStatus(r)
   return st === 'idle' || st === 'done'
-}
-
-export function isFoldableIdleChild(r: ConvoListRow): boolean {
-  if (r.current || r.inSplit) return false
-  return isIdleFoldPoolChild(r)
 }
 
 const rowFoldRecency = (r: ConvoListRow): number =>
@@ -357,6 +364,7 @@ const taskFoldRecency = (t: RowTask): number =>
   t.endedAt && t.endedAt > 0 ? t.endedAt : t.since && t.since > 0 ? t.since : 0
 
 function pickNewestFoldableIndices(foldables: readonly { index: number; recency: number }[], keep: number): Set<number> {
+  if (keep <= 0) return new Set<number>()
   const ranked = [...foldables].sort((a, b) => b.recency - a.recency || b.index - a.index)
   const kept = new Set<number>()
   for (let i = 0; i < Math.min(keep, ranked.length); i++) kept.add(ranked[i].index)
@@ -367,17 +375,15 @@ export function splitIdleChildren(
   kids: readonly ConvoListRow[],
   expanded: boolean,
 ): { visible: ConvoListRow[]; folded: ConvoListRow[]; foldableCount: number } {
-  const pool: { index: number; recency: number }[] = []
-  let foldableCount = 0
+  const foldables: { index: number; recency: number }[] = []
   for (let i = 0; i < kids.length; i++) {
-    const k = kids[i]
-    if (isIdleFoldPoolChild(k)) pool.push({ index: i, recency: rowFoldRecency(k) })
-    if (isFoldableIdleChild(k)) foldableCount++
+    if (isFoldableIdleChild(kids[i])) foldables.push({ index: i, recency: rowFoldRecency(kids[i]) })
   }
-  if (expanded || pool.length <= IDLE_CHILDREN_KEEP) {
+  const foldableCount = foldables.length
+  if (expanded || foldableCount <= IDLE_CHILDREN_KEEP) {
     return { visible: [...kids], folded: [], foldableCount }
   }
-  const keepIdx = pickNewestFoldableIndices(pool, IDLE_CHILDREN_KEEP)
+  const keepIdx = pickNewestFoldableIndices(foldables, IDLE_CHILDREN_KEEP)
   const visible: ConvoListRow[] = []
   const folded: ConvoListRow[] = []
   for (let i = 0; i < kids.length; i++) {
@@ -419,24 +425,38 @@ export function mergeAndSortChildren(kids: readonly ConvoListRow[], tasks: reado
   })
 }
 
-const isIdleFoldPoolEntry = (e: ChildRowEntry): boolean =>
-  e.kind === 'row' ? isIdleFoldPoolChild(e.row) : isFoldableIdleTask(e.task)
+export interface IdleFoldOpts {
+  /** Task IDs currently opened in the side panel (BgPanel / SubPanel) that must not be folded. */
+  openTaskIds?: ReadonlySet<string> | readonly string[]
+}
 
-export const isFoldableChildEntry = (e: ChildRowEntry): boolean =>
-  e.kind === 'row' ? isFoldableIdleChild(e.row) : isFoldableIdleTask(e.task)
+function toTaskIdSet(ids?: ReadonlySet<string> | readonly string[]): ReadonlySet<string> | undefined {
+  if (!ids) return undefined
+  if (Array.isArray(ids)) return ids.length > 0 ? new Set(ids) : undefined
+  return (ids as ReadonlySet<string>).size > 0 ? (ids as ReadonlySet<string>) : undefined
+}
+
+export const isFoldableChildEntry = (e: ChildRowEntry, openTaskIds?: ReadonlySet<string> | readonly string[]): boolean =>
+  e.kind === 'row' ? isFoldableIdleChild(e.row) : isFoldableIdleTask(e.task, openTaskIds)
 
 const childEntryFoldRecency = (e: ChildRowEntry): number =>
   e.kind === 'row' ? rowFoldRecency(e.row) : taskFoldRecency(e.task)
 
 const isCmdChildEntry = (e: ChildRowEntry): boolean => e.kind === 'task' && e.task.kind === 'cmd'
+const isEndedTaskAgentEntry = (e: ChildRowEntry): boolean => e.kind === 'task' && e.task.kind === 'agent'
 
-export function idleFoldLabelKey(cmdCount: number, agentCount: number, expanded: boolean): I18nKey {
-  const total = cmdCount + agentCount
-  if (cmdCount > 0 && agentCount === 0) {
+export function idleFoldLabelKey(
+  cmdCount: number,
+  agentCount: number,
+  expanded: boolean,
+  endedTaskAgentCount = 0,
+): I18nKey {
+  const total = cmdCount + agentCount + endedTaskAgentCount
+  if (cmdCount > 0 && agentCount === 0 && endedTaskAgentCount === 0) {
     if (expanded) return 'convo.lineage.idleFoldCmdsLess'
     return total === 1 ? 'convo.lineage.idleFoldCmds1' : 'convo.lineage.idleFoldCmds'
   }
-  if (cmdCount > 0 && agentCount > 0) {
+  if (endedTaskAgentCount > 0 || (cmdCount > 0 && agentCount > 0)) {
     if (expanded) return 'convo.lineage.idleFoldMixedLess'
     return total === 1 ? 'convo.lineage.idleFoldMixed1' : 'convo.lineage.idleFoldMixed'
   }
@@ -447,55 +467,66 @@ export function idleFoldLabelKey(cmdCount: number, agentCount: number, expanded:
 export function splitIdleChildEntries(
   entries: readonly ChildRowEntry[],
   expanded: boolean,
+  opts?: IdleFoldOpts,
 ): {
   visible: ChildRowEntry[]
   folded: ChildRowEntry[]
   foldedCount: number
   foldedCmdCount: number
   foldedAgentCount: number
+  foldedTaskAgentCount: number
   collapsibleCmdCount: number
   collapsibleAgentCount: number
+  collapsibleTaskAgentCount: number
   foldableCount: number
   foldableCmdCount: number
   foldableAgentCount: number
+  foldableTaskAgentCount: number
 } {
-  const pool: { index: number; recency: number }[] = []
-  let foldableCount = 0
+  const openSet = toTaskIdSet(opts?.openTaskIds)
+  const foldables: { index: number; recency: number }[] = []
   let foldableCmdCount = 0
   let foldableAgentCount = 0
+  let foldableTaskAgentCount = 0
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i]
-    if (isIdleFoldPoolEntry(e)) pool.push({ index: i, recency: childEntryFoldRecency(e) })
-    if (!isFoldableChildEntry(e)) continue
-    foldableCount++
+    if (!isFoldableChildEntry(e, openSet)) continue
+    foldables.push({ index: i, recency: childEntryFoldRecency(e) })
     if (isCmdChildEntry(e)) foldableCmdCount++
+    else if (isEndedTaskAgentEntry(e)) foldableTaskAgentCount++
     else foldableAgentCount++
   }
-  if (pool.length <= IDLE_CHILDREN_KEEP) {
+  const foldableCount = foldables.length
+  if (foldableCount <= IDLE_CHILDREN_KEEP) {
     return {
       visible: [...entries],
       folded: [],
       foldedCount: 0,
       foldedCmdCount: 0,
       foldedAgentCount: 0,
+      foldedTaskAgentCount: 0,
       collapsibleCmdCount: 0,
       collapsibleAgentCount: 0,
+      collapsibleTaskAgentCount: 0,
       foldableCount,
       foldableCmdCount,
       foldableAgentCount,
+      foldableTaskAgentCount,
     }
   }
-  const keepIdx = pickNewestFoldableIndices(pool, IDLE_CHILDREN_KEEP)
+  const keepIdx = pickNewestFoldableIndices(foldables, IDLE_CHILDREN_KEEP)
   const visible: ChildRowEntry[] = []
   const folded: ChildRowEntry[] = []
   let collapsibleCmdCount = 0
   let collapsibleAgentCount = 0
+  let collapsibleTaskAgentCount = 0
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i]
-    if (!isFoldableChildEntry(e) || keepIdx.has(i)) {
+    if (!isFoldableChildEntry(e, openSet) || keepIdx.has(i)) {
       visible.push(e)
     } else {
       if (isCmdChildEntry(e)) collapsibleCmdCount++
+      else if (isEndedTaskAgentEntry(e)) collapsibleTaskAgentCount++
       else collapsibleAgentCount++
       if (!expanded) folded.push(e)
       else visible.push(e)
@@ -507,28 +538,39 @@ export function splitIdleChildEntries(
     foldedCount: folded.length,
     foldedCmdCount: expanded ? 0 : collapsibleCmdCount,
     foldedAgentCount: expanded ? 0 : collapsibleAgentCount,
+    foldedTaskAgentCount: expanded ? 0 : collapsibleTaskAgentCount,
     collapsibleCmdCount,
     collapsibleAgentCount,
+    collapsibleTaskAgentCount,
     foldableCount,
     foldableCmdCount,
     foldableAgentCount,
+    foldableTaskAgentCount,
   }
 }
 
-// Ended background child tasks (live === false) share the exact same
-// IDLE_CHILDREN_KEEP folding threshold as idle herdr subagent children.
-export const isFoldableIdleTask = (x: RowTask): boolean => x.live === false
+// Normally ended background child tasks (live === false) fold immediately once
+// finished, except failed tasks (status === 'failed' or non-zero exit code) and
+// tasks currently opened in the detail panel.
+export function isFoldableIdleTask(x: RowTask, openTaskIds?: ReadonlySet<string> | readonly string[]): boolean {
+  if (x.live !== false) return false
+  if (x.status === 'failed' || (x.code !== undefined && x.code !== 0)) return false
+  const openSet = toTaskIdSet(openTaskIds)
+  if (openSet?.has(x.id)) return false
+  return true
+}
 
 export function splitIdleChildRows(
   kids: readonly ConvoListRow[],
   tasks: readonly RowTask[],
   expanded: boolean,
+  opts?: IdleFoldOpts,
 ): { visibleTasks: RowTask[]; visibleKids: ConvoListRow[]; foldedCount: number; foldableCount: number } {
   const entries: ChildRowEntry[] = [
     ...tasks.map((task): ChildRowEntry => ({ kind: 'task', task })),
     ...kids.map((row): ChildRowEntry => ({ kind: 'row', row })),
   ]
-  const res = splitIdleChildEntries(entries, expanded)
+  const res = splitIdleChildEntries(entries, expanded, opts)
   const visibleTasks: RowTask[] = []
   const visibleKids: ConvoListRow[] = []
   for (const e of res.visible) {
@@ -548,7 +590,7 @@ export interface ChildProgress {
 
 export function isChildCompleted(r: ConvoListRow): boolean {
   if (isLiveBlocked(r) || isStaleBlocked(r)) return false
-  if (working(r) || r.bg === 'running') return false
+  if (working(r) || hasRunningBgWork(r)) return false
   if (r.failed) return false
   const st = groupStatus(r)
   return st === 'done' || st === 'idle'
