@@ -469,6 +469,10 @@ export interface ParentChildCounts {
   activeSubagentCount: number
   /** Inactive nested subagent rows (idle, done, failed, or lost). */
   inactiveSubagentCount: number
+  /** Idle/done/lost nested subagent rows (excludes failed and active subagents). */
+  idleSubagentCount: number
+  /** Failed nested subagent rows (kept visible outside the fold; excluded from idle/ended wording). */
+  failedSubagentCount: number
   /** Running background CLI subagents (`live !== false`). */
   runningCliCount: number
   /** Running native non-CLI background subagents (`live !== false`). */
@@ -489,8 +493,77 @@ export interface ParentChildCounts {
 
 export type SubagentRowLike = Pick<
   ConvoListRow,
-  'status' | 'liveStatus' | 'bg' | 'cmds' | 'tasks' | 'bgOverflow' | 'lost'
+  'status' | 'liveStatus' | 'bg' | 'cmds' | 'tasks' | 'bgOverflow' | 'lost' | 'failed'
 >
+
+// Tracks currently visible detail-panel task IDs across all visible panes
+// (single view, split panes, etc.) so the sidebar keeps every currently open
+// ended task unfolded regardless of which split side is focused.
+export interface OpenTaskRegistry {
+  set: (sourceId: string, ids: Iterable<string> | undefined) => void
+  remove: (sourceId: string) => void
+  snapshot: () => ReadonlySet<string> | undefined
+  subscribe: (listener: () => void) => () => void
+}
+
+function sameStringSet(a: ReadonlySet<string> | undefined, b: ReadonlySet<string> | undefined): boolean {
+  if (a === b) return true
+  if (!a || !b || a.size !== b.size) return false
+  for (const x of a) if (!b.has(x)) return false
+  return true
+}
+
+export function createOpenTaskRegistry(): OpenTaskRegistry {
+  const sources = new Map<string, Set<string>>()
+  const listeners = new Set<() => void>()
+  let cached: ReadonlySet<string> | undefined
+
+  const notify = () => {
+    for (const fn of listeners) fn()
+  }
+
+  const recompute = () => {
+    const union = new Set<string>()
+    for (const ids of sources.values()) {
+      for (const id of ids) union.add(id)
+    }
+    const next: ReadonlySet<string> | undefined = union.size > 0 ? union : undefined
+    if (sameStringSet(cached, next)) return
+    cached = next
+    notify()
+  }
+
+  return {
+    set(sourceId: string, ids: Iterable<string> | undefined) {
+      const next = new Set<string>()
+      if (ids) {
+        for (const id of ids) {
+          if (id) next.add(id)
+        }
+      }
+      if (next.size === 0) {
+        if (sources.delete(sourceId)) recompute()
+        return
+      }
+      const prev = sources.get(sourceId)
+      if (sameStringSet(prev, next)) return
+      sources.set(sourceId, next)
+      recompute()
+    },
+    remove(sourceId: string) {
+      if (sources.delete(sourceId)) recompute()
+    },
+    snapshot() {
+      return cached
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+  }
+}
 
 // Reports whether a nested subagent row is actively working or waiting for confirmation
 // (idle, done, failed, and lost subagents are excluded from the parent chip number).
@@ -519,10 +592,13 @@ export function parentChildCounts(
 ): ParentChildCounts {
   const subagentCount = nestedChildren.length
   let activeSubagentCount = 0
+  let failedSubagentCount = 0
   for (const child of nestedChildren) {
     if (isActiveSubagentRow(child)) activeSubagentCount++
+    else if (!child.lost && child.failed) failedSubagentCount++
   }
   const inactiveSubagentCount = subagentCount - activeSubagentCount
+  const idleSubagentCount = inactiveSubagentCount - failedSubagentCount
   const bg = summarizeBgTasks(row.tasks, {
     rawCmds: row.tasks ? undefined : row.cmds,
     lost: row.lost,
@@ -552,6 +628,8 @@ export function parentChildCounts(
     subagentCount,
     activeSubagentCount,
     inactiveSubagentCount,
+    idleSubagentCount,
+    failedSubagentCount,
     runningCliCount,
     runningNativeAgentCount,
     runningCmdCount,
@@ -574,8 +652,42 @@ export function parentToggleLabels(
   tr: ParentToggleTranslator,
 ): { ariaLabel: string; title: string } {
   if (counts.count === 0 && (counts.endedBgCount > 0 || counts.inactiveSubagentCount > 0)) {
-    if (counts.inactiveSubagentCount > 0 && counts.endedBgCount === 0) {
-      const n = counts.inactiveSubagentCount
+    const failedSubs = counts.failedSubagentCount
+    const idleSubs = counts.idleSubagentCount
+    const endedBg = counts.endedBgCount
+    if (failedSubs > 0) {
+      if (idleSubs === 0 && endedBg === 0) {
+        const key: I18nKey = collapsed
+          ? failedSubs === 1
+            ? 'convo.lineage.expandFailedSub1'
+            : 'convo.lineage.expandFailedSubs'
+          : failedSubs === 1
+            ? 'convo.lineage.collapseFailedSub1'
+            : 'convo.lineage.collapseFailedSubs'
+        const label = tr(key, { n: failedSubs })
+        return { ariaLabel: label, title: label }
+      }
+      const parts: string[] = [
+        tr(failedSubs === 1 ? 'convo.lineage.partFailedSub1' : 'convo.lineage.partFailedSubs', { n: failedSubs }),
+      ]
+      if (idleSubs > 0 && endedBg === 0) {
+        parts.push(tr(idleSubs === 1 ? 'convo.lineage.idleFold1' : 'convo.lineage.idleFold', { n: idleSubs }))
+      } else if (idleSubs > 0 && endedBg > 0) {
+        const rest = idleSubs + endedBg
+        parts.push(tr(rest === 1 ? 'convo.lineage.idleFoldMixed1' : 'convo.lineage.idleFoldMixed', { n: rest }))
+      } else if (counts.endedCmdCount > 0 && counts.endedCliCount === 0) {
+        const n = counts.endedCmdCount
+        parts.push(tr(n === 1 ? 'convo.lineage.idleFoldCmds1' : 'convo.lineage.idleFoldCmds', { n }))
+      } else if (endedBg > 0) {
+        parts.push(tr(endedBg === 1 ? 'convo.lineage.partEndedTask1' : 'convo.lineage.partEndedTasks', { n: endedBg }))
+      }
+      const label = tr(collapsed ? 'convo.lineage.expandWhat' : 'convo.lineage.collapseWhat', {
+        what: parts.join(tr('convo.bgTasks.and')),
+      })
+      return { ariaLabel: label, title: label }
+    }
+    if (idleSubs > 0 && endedBg === 0) {
+      const n = idleSubs
       const key: I18nKey = collapsed
         ? n === 1
           ? 'convo.lineage.expandEndedSub1'
@@ -586,8 +698,8 @@ export function parentToggleLabels(
       const label = tr(key, { n })
       return { ariaLabel: label, title: label }
     }
-    if (counts.inactiveSubagentCount > 0 && counts.endedBgCount > 0) {
-      const n = counts.inactiveSubagentCount + counts.endedBgCount
+    if (idleSubs > 0 && endedBg > 0) {
+      const n = idleSubs + endedBg
       const key: I18nKey = collapsed
         ? n === 1
           ? 'convo.lineage.expandEndedItem1'

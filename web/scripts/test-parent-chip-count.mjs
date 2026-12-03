@@ -298,6 +298,91 @@ function buildParity(input, state = 'idle', nestedChildren = []) {
   i18n.setLang('en')
   assert.equal(parentToggleLabels(idleSubAndEndedCmds, true, i18n.t).ariaLabel, 'Expand 3 finished items')
   assert.equal(parentToggleLabels(idleSubAndEndedCmds, false, i18n.t).ariaLabel, 'Collapse 3 finished items')
+
+  // 4e. Failed subagents must NEVER be described as "idle subagents" or counted into "idle/finished" wording
+  const oneFailedSub = parentChildCounts({}, [{ status: 'done', failed: 'rate_limit' }])
+  assert.equal(oneFailedSub.count, 0)
+  assert.equal(oneFailedSub.failedSubagentCount, 1)
+  assert.equal(oneFailedSub.idleSubagentCount, 0)
+  assert.equal(oneFailedSub.hasToggle, true)
+  i18n.setLang('zh-CN')
+  assert.deepEqual(parentToggleLabels(oneFailedSub, true, i18n.t), {
+    ariaLabel: '展开 1 个失败的子智能体',
+    title: '展开 1 个失败的子智能体',
+  })
+  assert.deepEqual(parentToggleLabels(oneFailedSub, false, i18n.t), {
+    ariaLabel: '收起 1 个失败的子智能体',
+    title: '收起 1 个失败的子智能体',
+  })
+  i18n.setLang('en')
+  assert.deepEqual(parentToggleLabels(oneFailedSub, true, i18n.t), {
+    ariaLabel: 'Expand 1 failed subagent',
+    title: 'Expand 1 failed subagent',
+  })
+  assert.deepEqual(parentToggleLabels(oneFailedSub, false, i18n.t), {
+    ariaLabel: 'Collapse 1 failed subagent',
+    title: 'Collapse 1 failed subagent',
+  })
+
+  // Multiple failed subagents
+  const twoFailedSubs = parentChildCounts({}, [
+    { status: 'done', failed: 'rate_limit' },
+    { status: 'idle', failed: 'timeout' },
+  ])
+  assert.equal(twoFailedSubs.failedSubagentCount, 2)
+  assert.equal(twoFailedSubs.idleSubagentCount, 0)
+  i18n.setLang('zh-CN')
+  assert.equal(parentToggleLabels(twoFailedSubs, true, i18n.t).ariaLabel, '展开 2 个失败的子智能体')
+  i18n.setLang('en')
+  assert.equal(parentToggleLabels(twoFailedSubs, false, i18n.t).ariaLabel, 'Collapse 2 failed subagents')
+
+  // Failed subagent + idle subagents: counts kept distinct (failed NOT counted into idle)
+  const failedAndIdle = parentChildCounts({}, [
+    { status: 'done', failed: 'rate_limit' },
+    { status: 'idle' },
+    { status: 'done' },
+  ])
+  assert.equal(failedAndIdle.count, 0)
+  assert.equal(failedAndIdle.failedSubagentCount, 1)
+  assert.equal(failedAndIdle.idleSubagentCount, 2)
+  i18n.setLang('zh-CN')
+  assert.equal(parentToggleLabels(failedAndIdle, true, i18n.t).ariaLabel, '展开 1 个失败的子智能体、2 个空闲子智能体')
+  assert.equal(parentToggleLabels(failedAndIdle, false, i18n.t).ariaLabel, '收起 1 个失败的子智能体、2 个空闲子智能体')
+  i18n.setLang('en')
+  assert.equal(parentToggleLabels(failedAndIdle, true, i18n.t).ariaLabel, 'Expand 1 failed subagent, 2 idle subagents')
+  assert.equal(parentToggleLabels(failedAndIdle, false, i18n.t).ariaLabel, 'Collapse 1 failed subagent, 2 idle subagents')
+
+  // Failed subagent + ended commands: failed NOT counted into ended commands
+  const failedAndCmds = parentChildCounts(
+    {
+      tasks: [
+        { kind: 'cmd', id: 'c1', name: 'Done 1', live: false },
+        { kind: 'cmd', id: 'c2', name: 'Done 2', live: false },
+      ],
+    },
+    [{ status: 'done', failed: 'rate_limit' }],
+  )
+  assert.equal(failedAndCmds.count, 0)
+  i18n.setLang('zh-CN')
+  assert.equal(parentToggleLabels(failedAndCmds, true, i18n.t).ariaLabel, '展开 1 个失败的子智能体、2 条已结束的命令')
+  i18n.setLang('en')
+  assert.equal(parentToggleLabels(failedAndCmds, true, i18n.t).ariaLabel, 'Expand 1 failed subagent, 2 finished commands')
+
+  // Failed subagent + idle subagent + ended commands: failed NOT counted into finished items (3 = 1 idle + 2 cmds)
+  const failedIdleCmds = parentChildCounts(
+    {
+      tasks: [
+        { kind: 'cmd', id: 'c1', name: 'Done 1', live: false },
+        { kind: 'cmd', id: 'c2', name: 'Done 2', live: false },
+      ],
+    },
+    [{ status: 'done', failed: 'rate_limit' }, { status: 'idle' }],
+  )
+  assert.equal(failedIdleCmds.count, 0)
+  i18n.setLang('zh-CN')
+  assert.equal(parentToggleLabels(failedIdleCmds, true, i18n.t).ariaLabel, '展开 1 个失败的子智能体、3 个已结束的子项')
+  i18n.setLang('en')
+  assert.equal(parentToggleLabels(failedIdleCmds, false, i18n.t).ariaLabel, 'Collapse 1 failed subagent, 3 finished items')
 }
 
 // 5. Parity on 9 host-truncated commands, cross-source IDs, and native background subagents
@@ -432,6 +517,16 @@ function buildParity(input, state = 'idle', nestedChildren = []) {
     'convo.lineage.expandEndedSubs',
     'convo.lineage.collapseEndedSub1',
     'convo.lineage.collapseEndedSubs',
+    'convo.lineage.expandFailedSub1',
+    'convo.lineage.expandFailedSubs',
+    'convo.lineage.collapseFailedSub1',
+    'convo.lineage.collapseFailedSubs',
+    'convo.lineage.partFailedSub1',
+    'convo.lineage.partFailedSubs',
+    'convo.lineage.partEndedTask1',
+    'convo.lineage.partEndedTasks',
+    'convo.lineage.expandWhat',
+    'convo.lineage.collapseWhat',
     'convo.lineage.expandEndedItem1',
     'convo.lineage.expandEndedItems',
     'convo.lineage.collapseEndedItem1',

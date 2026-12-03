@@ -13,9 +13,12 @@ function loadTs(rel) {
 }
 
 const order = await loadTs('../src/terminal/agentOrder.ts')
+const side = await loadTs('../src/terminal/sideState.ts')
 const {
   IDLE_CHILDREN_KEEP,
+  hasRunningBgWork,
   idleFoldLabelKey,
+  isChildCompleted,
   isFoldableIdleChild,
   isFoldableIdleTask,
   mergeAndSortChildren,
@@ -23,6 +26,7 @@ const {
   splitIdleChildRows,
   splitIdleChildren,
 } = order
+const { createOpenTaskRegistry, parentChildCounts } = side
 
 function makeRow(partial) {
   return {
@@ -229,14 +233,226 @@ const NOW = Date.parse('2026-12-03T10:00:00.000Z')
   assert.equal(idleFoldLabelKey(expanded.collapsibleCmdCount, expanded.collapsibleAgentCount, true), 'convo.lineage.idleFoldCmdsLess')
 }
 
-// 6. UI wiring guards: openTaskIds flows from ConversationView to AgentList, Picker, and BgTasksList
+// 6. Split-pane shared openTaskIds registry: aggregates open tasks from ALL visible panes
+{
+  const reg = createOpenTaskRegistry()
+  let notifications = 0
+  const unsub = reg.subscribe(() => notifications++)
+
+  assert.equal(reg.snapshot(), undefined)
+
+  // Left pane opens an ended command
+  reg.set('pane-left', ['ended-left'])
+  assert.equal(notifications, 1)
+  const snap1 = reg.snapshot()
+  assert.deepEqual([...snap1].sort(), ['ended-left'])
+
+  // Setting identical IDs is a no-op (referentially stable snapshot, no extra notification)
+  reg.set('pane-left', ['ended-left'])
+  assert.equal(notifications, 1)
+  assert.equal(reg.snapshot(), snap1)
+
+  // Right split pane opens its own ended command -> union contains both sides
+  reg.set('pane-right', ['ended-right'])
+  assert.equal(notifications, 2)
+  const bothOpen = reg.snapshot()
+  assert.deepEqual([...bothOpen].sort(), ['ended-left', 'ended-right'])
+
+  // Both non-current (inSplit) left row and current right row keep their open ended tasks unfolded
+  const leftSplit = splitIdleChildEntries(
+    mergeAndSortChildren([], [
+      { kind: 'cmd', id: 'ended-left', name: 'Left done', status: 'done', code: 0, live: false },
+      { kind: 'cmd', id: 'ended-left-other', name: 'Left other', status: 'done', code: 0, live: false },
+    ]),
+    false,
+    { openTaskIds: bothOpen },
+  )
+  assert.deepEqual(leftSplit.visible.map((e) => e.task.id), ['ended-left'])
+  assert.deepEqual(leftSplit.folded.map((e) => e.task.id), ['ended-left-other'])
+
+  const rightSplit = splitIdleChildEntries(
+    mergeAndSortChildren([], [
+      { kind: 'cmd', id: 'ended-right', name: 'Right done', status: 'done', code: 0, live: false },
+    ]),
+    false,
+    { openTaskIds: bothOpen },
+  )
+  assert.deepEqual(rightSplit.visible.map((e) => e.task.id), ['ended-right'])
+  assert.equal(rightSplit.foldedCount, 0)
+
+  // Closing right pane panel removes only right pane's task; left pane stays open
+  reg.remove('pane-right')
+  assert.equal(notifications, 3)
+  assert.deepEqual([...reg.snapshot()].sort(), ['ended-left'])
+
+  // Hiding / unmounting left pane clears registry -> snapshot returns undefined
+  reg.remove('pane-left')
+  assert.equal(notifications, 4)
+  assert.equal(reg.snapshot(), undefined)
+  unsub()
+}
+
+// 7. Subagent with bg: 'stale' and done/idle status MUST NOT fold if it still has ANY running bg task
+{
+  const nativeRunning = {
+    kind: 'agent',
+    id: 'native-running',
+    name: 'Explore large codebase',
+    live: true,
+    since: NOW - 3700_000,
+  }
+  const staleWithNative = makeRow({
+    key: 'sub-stale-native',
+    title: 'Stale native worker',
+    parentKey: 'p1',
+    status: 'done',
+    bg: 'stale',
+    tasks: [nativeRunning],
+  })
+  assert.equal(hasRunningBgWork(staleWithNative), true)
+  assert.equal(isFoldableIdleChild(staleWithNative), false, 'stale subagent with running native task must not fold')
+  assert.equal(isChildCompleted(staleWithNative), false)
+  assert.equal(parentChildCounts({}, [staleWithNative]).count, 1, 'stale subagent with running native task counts in parent chip')
+
+  const staleWithCmd = makeRow({
+    key: 'sub-stale-cmd',
+    title: 'Stale cmd worker',
+    parentKey: 'p1',
+    status: 'idle',
+    bg: 'stale',
+    tasks: [{ kind: 'cmd', id: 'c-live', name: 'Watch build', live: true }],
+  })
+  assert.equal(isFoldableIdleChild(staleWithCmd), false)
+  assert.equal(parentChildCounts({}, [staleWithCmd]).count, 1)
+
+  const staleWithOverflow = makeRow({
+    key: 'sub-stale-ovf',
+    title: 'Stale overflow worker',
+    parentKey: 'p1',
+    status: 'idle',
+    bg: 'stale',
+    tasks: [],
+    bgOverflow: 2,
+  })
+  assert.equal(isFoldableIdleChild(staleWithOverflow), false)
+  assert.equal(parentChildCounts({}, [staleWithOverflow]).count, 1)
+
+  const staleWithRawCmds = makeRow({
+    key: 'sub-stale-raw',
+    title: 'Stale raw cmds worker',
+    parentKey: 'p1',
+    status: 'done',
+    bg: 'stale',
+    cmds: { n: 1, list: [{ task: 't1', title: 'pnpm dev' }] },
+  })
+  assert.equal(isFoldableIdleChild(staleWithRawCmds), false)
+  assert.equal(parentChildCounts({}, [staleWithRawCmds]).count, 1)
+
+  // Stale subagent whose tasks all finished DOES fold and does NOT count
+  const staleEnded = makeRow({
+    key: 'sub-stale-ended',
+    title: 'Stale ended worker',
+    parentKey: 'p1',
+    status: 'done',
+    bg: 'stale',
+    tasks: [{ kind: 'agent', id: 'native-done', name: 'Explore done', live: false, status: 'done' }],
+  })
+  assert.equal(hasRunningBgWork(staleEnded), false)
+  assert.equal(isFoldableIdleChild(staleEnded), true)
+  assert.equal(parentChildCounts({}, [staleEnded]).count, 0)
+
+  // Lost subagent ignores stale live tasks
+  const staleLost = makeRow({
+    key: 'sub-stale-lost',
+    title: 'Lost worker',
+    parentKey: 'p1',
+    status: 'unknown',
+    lastStatus: 'done',
+    lost: true,
+    bg: 'stale',
+    tasks: [nativeRunning],
+  })
+  assert.equal(hasRunningBgWork(staleLost), false)
+  assert.equal(isFoldableIdleChild(staleLost), true)
+  assert.equal(parentChildCounts({}, [staleLost]).count, 0)
+}
+
+// 8. Nested subagent's own ended commands fold via splitIdleChildEntries (and respect openTaskIds & failed)
+{
+  const nestedTasks = [
+    { kind: 'cmd', id: 'n-live', name: 'Nested watch', live: true, since: NOW - 120_000 },
+    { kind: 'cmd', id: 'n-fail', name: 'Nested failed', status: 'failed', code: 1, live: false, endedAt: NOW - 60_000 },
+    { kind: 'cmd', id: 'n-done-1', name: 'Nested build', status: 'done', code: 0, live: false, endedAt: NOW - 30_000 },
+    { kind: 'cmd', id: 'n-done-2', name: 'Nested lint', status: 'done', code: 0, live: false, endedAt: NOW - 10_000 },
+  ]
+  const nestedEntries = mergeAndSortChildren([], nestedTasks)
+  const foldedNested = splitIdleChildEntries(nestedEntries, false)
+  assert.deepEqual(foldedNested.visible.map((e) => e.task.id), ['n-live', 'n-fail'])
+  assert.deepEqual(foldedNested.folded.map((e) => e.task.id), ['n-done-1', 'n-done-2'])
+  assert.equal(
+    idleFoldLabelKey(foldedNested.foldedCmdCount, foldedNested.foldedAgentCount, false, foldedNested.foldedTaskAgentCount),
+    'convo.lineage.idleFoldCmds',
+  )
+
+  // Opening n-done-1 keeps it outside the fold; closing folds both
+  const openNested = splitIdleChildEntries(nestedEntries, false, { openTaskIds: new Set(['n-done-1']) })
+  assert.deepEqual(openNested.visible.map((e) => e.task.id), ['n-live', 'n-done-1', 'n-fail'])
+  assert.deepEqual(openNested.folded.map((e) => e.task.id), ['n-done-2'])
+}
+
+// 9. Theoretical item: ended (live: false) CLI sub-tasks use "finished item(s)" label, NOT "idle subagent(s)"
+{
+  const endedCli1 = { kind: 'agent', id: 'cli-done-1', name: 'Codex review', agent: 'codex', status: 'done', code: 0, live: false, endedAt: NOW - 5_000 }
+  const endedCli2 = { kind: 'agent', id: 'cli-done-2', name: 'Agy audit', agent: 'agy', status: 'done', code: 0, live: false, endedAt: NOW - 2_000 }
+
+  const oneCli = splitIdleChildEntries(mergeAndSortChildren([], [endedCli1]), false)
+  assert.equal(oneCli.foldedCount, 1)
+  assert.equal(oneCli.foldedCmdCount, 0)
+  assert.equal(oneCli.foldedAgentCount, 0)
+  assert.equal(oneCli.foldedTaskAgentCount, 1)
+  assert.equal(
+    idleFoldLabelKey(oneCli.foldedCmdCount, oneCli.foldedAgentCount, false, oneCli.foldedTaskAgentCount),
+    'convo.lineage.idleFoldMixed1',
+    'single ended CLI task must use finished item label, not idle subagent label',
+  )
+
+  const twoCli = splitIdleChildEntries(mergeAndSortChildren([], [endedCli1, endedCli2]), false)
+  assert.equal(twoCli.foldedTaskAgentCount, 2)
+  assert.equal(
+    idleFoldLabelKey(twoCli.foldedCmdCount, twoCli.foldedAgentCount, false, twoCli.foldedTaskAgentCount),
+    'convo.lineage.idleFoldMixed',
+  )
+  assert.equal(
+    idleFoldLabelKey(twoCli.collapsibleCmdCount, twoCli.collapsibleAgentCount, true, twoCli.collapsibleTaskAgentCount),
+    'convo.lineage.idleFoldMixedLess',
+  )
+
+  // Ended CLI task + idle subagent row -> finished items (2)
+  const cliAndIdle = splitIdleChildEntries(
+    mergeAndSortChildren([makeRow({ key: 'idle-sub', title: 'Idle sub', status: 'idle' })], [endedCli1]),
+    false,
+  )
+  assert.equal(cliAndIdle.foldedAgentCount, 1)
+  assert.equal(cliAndIdle.foldedTaskAgentCount, 1)
+  assert.equal(
+    idleFoldLabelKey(cliAndIdle.foldedCmdCount, cliAndIdle.foldedAgentCount, false, cliAndIdle.foldedTaskAgentCount),
+    'convo.lineage.idleFoldMixed',
+  )
+}
+
+// 10. UI wiring guards: shared openTaskIds across split panes, uniform AgentList check, and nested child task folding
 {
   const convoSrc = readFileSync(fileURLToPath(new URL('../src/terminal/Conversation.tsx', import.meta.url)), 'utf8')
   const cardSrc = readFileSync(fileURLToPath(new URL('../src/terminal/sessionCard.tsx', import.meta.url)), 'utf8')
-  assert.ok(convoSrc.includes('const openTaskIds = useMemo('), 'ConversationView must track openTaskIds from bgCmd/subs')
-  assert.ok(convoSrc.includes('openTaskIds={openTaskIds}'), 'ConversationView must pass openTaskIds to AgentList/Picker/BgTasksList')
-  assert.ok(convoSrc.includes('splitIdleChildEntries(mergedChildren, isIdleOpen, { openTaskIds: rowOpenTasks })'), 'AgentList must pass rowOpenTasks into splitIdleChildEntries')
+  assert.ok(convoSrc.includes('const visibleOpenTasks = createOpenTaskRegistry()'), 'Conversation.tsx must aggregate openTaskIds across visible panes')
+  assert.ok(convoSrc.includes('const openTaskIds = useVisibleOpenTaskIds('), 'ConversationView must subscribe to shared visible openTaskIds')
+  assert.ok(convoSrc.includes('openTaskIds={openTaskIds}'), 'ConversationView / AgentSidePane must pass openTaskIds to AgentList/Picker/BgTasksList')
+  assert.ok(!convoSrc.includes('const rowOpenTasks = r.current ? openTaskIds : undefined'), 'AgentList must not restrict openTaskIds to r.current only')
+  assert.ok(convoSrc.includes('splitIdleChildEntries(mergedChildren, isIdleOpen, { openTaskIds })'), 'AgentList top-level rows must use shared openTaskIds')
+  assert.ok(convoSrc.includes('splitIdleChildEntries(nestedEntries, isNestedIdleOpen, { openTaskIds })'), 'AgentList nested subagent tasks must fold via splitIdleChildEntries with openTaskIds')
+  assert.ok(convoSrc.includes('renderIdleFoldRow(r.key, nestedIdleSplit!, canCollapseNested)'), 'AgentList nested subagents must render the ended-items fold row')
   assert.ok(cardSrc.includes('splitIdleChildEntries(sortedEnded, endedOpen, { openTaskIds })'), 'BgTasksList must pass openTaskIds into splitIdleChildEntries')
+  assert.ok(cardSrc.includes('endedSplit.foldedTaskAgentCount'), 'BgTasksList must pass foldedTaskAgentCount to idleFoldLabelKey')
 }
 
 console.log('test-fold-ended: ok')
