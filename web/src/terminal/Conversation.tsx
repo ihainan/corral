@@ -5,7 +5,7 @@ import { createPortal } from 'react-dom'
 import { Activity, ArrowDown, History, ArrowDownAZ, ArrowUp, ArrowUpDown, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, PencilLine, GitBranch, GitFork, Hand, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageCircleQuestion, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareTerminal, Target, TextCursorInput, TriangleAlert, WifiOff, X } from 'lucide-react'
 import { t, getLang, relTime, type I18nKey } from '../i18n'
 import { api } from '../api'
-import { setPrefs, usePrefs } from '../prefs'
+import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/Settings'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
@@ -4666,6 +4666,11 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
           {meta.cost && <CostPart cost={meta.cost} />}
         </div>
       )
+  // Re-assert theme-color once a mobile Runs sheet scrim closes.
+  useEffect(() => {
+    if (!open || !sheet) return
+    return () => refreshChromeColor()
+  }, [open, sheet])
   // Portal open pop-ups to .term-root (outside .convo-dock / .convo whose
   // container-type: inline-size traps position: fixed, and outside split panes'
   // overflow: hidden) so viewport coordinates always anchor flush to the chip.
@@ -6784,6 +6789,7 @@ function Picker({ rows, onClose, searchFirst, showHintBanner = true }: { rows: C
     return () => {
       document.removeEventListener('keydown', onKey, true)
       prev?.focus?.()
+      refreshChromeColor()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [onClose])

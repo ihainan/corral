@@ -7,7 +7,8 @@ import { t } from '../i18n'
 import { navigate } from '../router'
 import { PhoneBack, useSession } from '../app'
 import { AppLink } from '../components/AppLink'
-import { termScheme } from '../prefs'
+import { setChromeColor, termScheme } from '../prefs'
+import { holdTermMode } from '../terminal/chatSend'
 import { remeasureTerminalOnFontLoad } from '../terminal/termFont'
 import { chromeVars } from '../terminal/themes'
 import { formatSize } from '../terminal/FilesDialog'
@@ -637,9 +638,17 @@ export function RecordingPlayerPage({ id }: { id: string }) {
   }, [id])
   // A full-screen page like the terminal: the document behind does not scroll.
   useEffect(() => {
-    document.documentElement.classList.add('term-mode')
-    return () => document.documentElement.classList.remove('term-mode')
+    const release = holdTermMode()
+    return () => {
+      release()
+      if (!document.documentElement.classList.contains('term-mode')) setChromeColor(null)
+    }
   }, [])
+  useEffect(() => {
+    const desktopBar = window.matchMedia('(pointer: fine)').matches
+    setChromeColor(desktopBar ? (scheme.dark ? '#15181d' : '#f6f7f9') : (scheme.theme.background ?? null))
+    document.documentElement.classList.toggle('term-dark', scheme.dark)
+  }, [scheme])
 
   const times = useMemo(() => (cast ? playTimes(cast.events, skipIdle) : []), [cast, skipIdle])
   // (Its first output's time: at 0 itself a screen is empty — a recording's first output comes a moment after it
