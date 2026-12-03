@@ -1,24 +1,31 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
-import { Bell, CheckCircle2, X } from 'lucide-react'
+import { Bell, CheckCircle2, CircleAlert, X } from 'lucide-react'
 import { getLang, t } from '../i18n'
 import { openAlertDestination } from '../notifyopen'
 import { onNavigate } from '../router'
 import { onPushAlertDismiss, onPushInPageAlert } from '../terminal/pushEvents'
 import { observeMainContentAnchor, type MainContentAnchor } from './inPageAlertAnchor'
 import {
+  createAutoDismissTimer,
   createDismissedAlertMemory,
   dismissAlertQueueByTag,
   dismissAlertQueueItem,
   evaluateInPageAlert,
-  formatPillLabel,
+  formatCardText,
   formatPillTooltip,
   INPAGE_AUTO_DISMISS_MS,
   isAlertCoveredByTargets,
   pushAlertQueue,
   reconcileRemoteSeen,
+  remainingAutoDismissMs,
+  shouldAutoDismissKind,
   shouldPauseAutoDismiss,
+  shouldTrackHoverPause,
+  syncAutoDismissTimer,
+  type AutoDismissTimerState,
   type InPageAlertItem,
   type InPageAlertPayload,
+  type InPageDisplayKind,
 } from './inPageAlertsLogic'
 import { isAlertTargetSuppressed, onSuppressedAlertTargetsChange } from './inPageAlertSuppress'
 
@@ -27,15 +34,19 @@ export type { InPageAlertPayload }
 export const INPAGE_ALERT_EVENT = 'corral:inpage-alert'
 export const INPAGE_ALERT_DISMISS_EVENT = 'corral:inpage-alert-dismiss'
 
-const PHONE_MAX_W = 760
 const LEAVE_MS = 140
 
 function prefersReducedMotion(): boolean {
   return typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
 }
 
+function canDeviceHover(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return true
+  return window.matchMedia('(hover: hover)').matches
+}
+
 // shouldAcceptHandoff checks whether a sw.js in-page handoff arrived before
-// its deadline; expired handoffs are ignored without showing a pill or acking
+// its deadline; expired handoffs are ignored without showing a card or acking
 // because sw.js will fall back to an OS notification.
 export function shouldAcceptHandoff(deadline: unknown, now = Date.now()): boolean {
   return typeof deadline !== 'number' || now < deadline
@@ -84,6 +95,13 @@ function forwardDismissToSw(tag: string, seq: number) {
   postToSw({ t: 'alert_dismiss', tag, seq })
 }
 
+function readPageActivity(): { pageVisible: boolean; pageFocused: boolean } {
+  if (typeof document === 'undefined') return { pageVisible: true, pageFocused: true }
+  const pageVisible = document.visibilityState === 'visible' && !document.hidden
+  const pageFocused = typeof document.hasFocus === 'function' ? document.hasFocus() : true
+  return { pageVisible, pageFocused }
+}
+
 function isDocumentFocused(): boolean {
   if (typeof document === 'undefined') return false
   if (document.hidden || document.visibilityState === 'hidden') return false
@@ -95,27 +113,44 @@ function forwardSeenToSw(tag: string, seq: number) {
   postToSw({ t: 'inpage_seen', tag, seq })
 }
 
-// Top-right main-content single-line alert pill for focused tablet/desktop
-// Corral windows. "needs you", "stopped with an error", and "done" alerts
-// appear from either /api/events/ws (`inpage_alert`) or Service Worker handoff
-// (deduplicated by (tag, seq)); handled/session-ended/quiet alerts dismiss
-// matching tags and ACK sw.js silently without rendering.
-// New alerts replace the visible pill while up to 5 previous unseen alerts
-// fold behind a "+N" toggle dropdown.
+function renderKindIcon(kind: InPageDisplayKind, size: number) {
+  if (kind === 'done') return <CheckCircle2 size={size} strokeWidth={2} />
+  if (kind === 'failed') return <CircleAlert size={size} strokeWidth={2} />
+  return <Bell size={size} strokeWidth={2} />
+}
+
+// Top-right main-content alert card for Corral windows (and full-width inset
+// card below the top bar on narrow/phone viewports). "needs you", "stopped
+// with an error", and "done" alerts appear from either /api/events/ws
+// (`inpage_alert`) or Service Worker handoff (deduplicated by (tag, seq));
+// handled/session-ended/quiet alerts dismiss matching tags and ACK sw.js
+// silently without rendering.
+// "needs" and "failed" alerts persist until opened, closed, or cleared by tag.
+// "done" alerts auto-dismiss after 12s of visible+focused time (pausing on
+// tab hide/blur, hover, focus, or open +N menu).
 export function InPageAlerts({ userId }: { userId?: number }) {
   const [items, setItems] = useState<InPageAlertItem[]>([])
   const [leaving, setLeaving] = useState<InPageAlertItem | null>(null)
   const [menuOpen, setMenuOpen] = useState(false)
   const [hovered, setHovered] = useState(false)
   const [focused, setFocused] = useState(false)
+  const [pageActivity, setPageActivity] = useState(readPageActivity)
   const [anchor, setAnchor] = useState<MainContentAnchor>({ top: 0, right: 0, left: 0 })
   const rootRef = useRef<HTMLDivElement>(null)
   const seqRef = useRef(0)
   const leaveTimerRef = useRef<number | null>(null)
+  const autoTimerRef = useRef<AutoDismissTimerState | null>(null)
   const dismissedRef = useRef(createDismissedAlertMemory())
   const seenRef = useRef(createDismissedAlertMemory({ max: 200 }))
   const syncChannelRef = useRef<BroadcastChannel | null>(null)
-  const paused = shouldPauseAutoDismiss({ hovered, focused, menuOpen })
+
+  const paused = shouldPauseAutoDismiss({
+    hovered,
+    focused,
+    menuOpen,
+    pageVisible: pageActivity.pageVisible,
+    pageFocused: pageActivity.pageFocused,
+  })
 
   const clearLeaving = useCallback(() => {
     if (leaveTimerRef.current !== null) {
@@ -151,10 +186,9 @@ export function InPageAlerts({ userId }: { userId?: number }) {
   }, [])
 
   const pushAlert = useCallback((raw: InPageAlertPayload): boolean => {
-    const isPhone = typeof window !== 'undefined' && window.innerWidth < PHONE_MAX_W
     const decision = evaluateInPageAlert(raw, {
       lang: getLang(),
-      isPhone,
+      isPhone: false,
       isCovered: (url, targets) =>
         isAlertCoveredByTargets(url, targets, (u) => isSameAlertTarget(location.href, u) || isAlertTargetSuppressed(u)),
       dismissed: dismissedRef.current,
@@ -203,9 +237,33 @@ export function InPageAlerts({ userId }: { userId?: number }) {
     return decision.ack
   }, [userId, clearLeaving, dismissByTag])
 
+  // Track page visibility and window focus for pausing "done" auto-dismiss.
+  useEffect(() => {
+    const syncActivity = () => {
+      const next = readPageActivity()
+      setPageActivity((prev) =>
+        prev.pageVisible === next.pageVisible && prev.pageFocused === next.pageFocused ? prev : next,
+      )
+    }
+    document.addEventListener('visibilitychange', syncActivity)
+    window.addEventListener('focus', syncActivity)
+    window.addEventListener('blur', syncActivity)
+    window.addEventListener('pageshow', syncActivity)
+    window.addEventListener('pagehide', syncActivity)
+    syncActivity()
+    return () => {
+      document.removeEventListener('visibilitychange', syncActivity)
+      window.removeEventListener('focus', syncActivity)
+      window.removeEventListener('blur', syncActivity)
+      window.removeEventListener('pageshow', syncActivity)
+      window.removeEventListener('pagehide', syncActivity)
+    }
+  }, [])
+
   // Clear alerts when the signed-in account changes or signs out.
   useEffect(() => {
     clearLeaving()
+    autoTimerRef.current = null
     dismissedRef.current.clear()
     seenRef.current.clear()
     setItems([])
@@ -226,9 +284,17 @@ export function InPageAlerts({ userId }: { userId?: number }) {
     }
   }, [items.length])
 
-  // Auto-dismiss the currently visible pill after 10s; pause while hovered,
-  // focused anywhere inside the capsule/+N dropdown, or while the dropdown is open.
-  const headId = items[0]?.id
+  // Auto-dismiss ONLY "done" alerts after 12s of visible+focused time; pause
+  // (preserving remaining time) while hidden/blurred, hovered, focused, or
+  // while the +N dropdown is open. "needs" and "failed" never auto-dismiss.
+  const headItem = items[0]
+  const headId = headItem?.id
+  const headKind = headItem?.kind
+  // (A new head under a mouse still resting on the card: no pointerenter comes
+  // again, so keep the pause while the pointer is really over it.)
+  useEffect(() => {
+    setHovered(!!rootRef.current?.matches(':hover') && canDeviceHover())
+  }, [headId])
   useEffect(() => {
     if (focused && rootRef.current && !rootRef.current.contains(document.activeElement)) {
       setFocused(false)
@@ -236,10 +302,29 @@ export function InPageAlerts({ userId }: { userId?: number }) {
   }, [headId, menuOpen, focused])
 
   useEffect(() => {
-    if (headId === undefined || paused) return
-    const tm = window.setTimeout(() => dismiss(headId, true), INPAGE_AUTO_DISMISS_MS)
-    return () => window.clearTimeout(tm)
-  }, [headId, paused, dismiss])
+    if (headId === undefined || !headKind || !shouldAutoDismissKind(headKind)) {
+      autoTimerRef.current = null
+      return
+    }
+    const now = Date.now()
+    if (!autoTimerRef.current || autoTimerRef.current.id !== headId) {
+      autoTimerRef.current = createAutoDismissTimer(headId, headKind, INPAGE_AUTO_DISMISS_MS)
+    }
+    autoTimerRef.current = syncAutoDismissTimer(autoTimerRef.current, paused, now)
+    const cur = autoTimerRef.current
+    if (!cur || paused) return
+    const delay = remainingAutoDismissMs(cur, now) ?? 0
+    const tm = window.setTimeout(() => {
+      autoTimerRef.current = null
+      dismiss(headId, true)
+    }, delay)
+    return () => {
+      window.clearTimeout(tm)
+      if (autoTimerRef.current && autoTimerRef.current.id === headId) {
+        autoTimerRef.current = syncAutoDismissTimer(autoTimerRef.current, true, Date.now())
+      }
+    }
+  }, [headId, headKind, paused, dismiss])
 
   // Track the active main content area's top-right corner only while visible.
   const visible = items.length > 0 || leaving !== null
@@ -249,7 +334,7 @@ export function InPageAlerts({ userId }: { userId?: number }) {
   }, [visible])
 
   // A press anywhere else ends the focus pause. Not every surface takes focus
-  // on a press (the terminal does not), so without this a pill whose +N was
+  // on a press (the terminal does not), so without this a card whose +N was
   // tapped once would stay paused, and never leave, until the next Tab.
   useEffect(() => {
     if (!focused) return
@@ -358,7 +443,7 @@ export function InPageAlerts({ userId }: { userId?: number }) {
         /* ignore closed channel */
       }
       // Forward handled (tag, seq) to the Service Worker so a delayed older
-      // push for the same tag (seq < handled seq) cannot recreate the pill.
+      // push for the same tag (seq < handled seq) cannot recreate the card.
       if (validSeq !== undefined) {
         forwardDismissToSw(tag, validSeq)
       }
@@ -391,7 +476,7 @@ export function InPageAlerts({ userId }: { userId?: number }) {
   const isLeaving = items.length === 0 && leaving !== null
   const overflow = isLeaving ? [] : items.slice(1)
   const lang = getLang()
-  const headLabel = formatPillLabel(head.title, head.kind, lang)
+  const headCard = formatCardText(head.title, head.body, head.kind, lang, head.host)
   const headTip = formatPillTooltip(head.title, head.body)
   const anchorStyle = {
     '--inpage-top': `${anchor.top}px`,
@@ -407,8 +492,13 @@ export function InPageAlerts({ userId }: { userId?: number }) {
       role="region"
       aria-label={t('push.inpageRegion')}
       aria-live="polite"
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
+      onPointerEnter={(e) => {
+        if (shouldTrackHoverPause(e.pointerType, canDeviceHover())) {
+          setHovered(true)
+        }
+      }}
+      onPointerLeave={() => setHovered(false)}
+      onPointerCancel={() => setHovered(false)}
       onFocus={() => setFocused(true)}
       onBlur={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
@@ -416,53 +506,65 @@ export function InPageAlerts({ userId }: { userId?: number }) {
         }
       }}
     >
-      <div className="inpage-pill-row">
+      <div className="inpage-card-row">
         <div
           key={head.id}
           className={
-            'inpage-pill' +
-            (head.kind === 'failed' ? ' is-failed' : head.kind === 'done' ? ' is-done' : '') +
+            'inpage-card' +
+            (head.kind === 'failed' ? ' is-failed' : head.kind === 'done' ? ' is-done' : ' is-needs') +
             (isLeaving ? ' is-leaving' : '')
           }
           role="status"
         >
+          <span className="inpage-card-bar" aria-hidden="true" />
           <button
             type="button"
-            className="inpage-pill-main"
+            className="inpage-card-main"
             title={headTip}
             tabIndex={isLeaving ? -1 : undefined}
             onClick={() => {
               if (isLeaving) return
+              setHovered(false)
               setMenuOpen(false)
               dismiss(head.id, false)
               openAlertDestination(head.url)
             }}
           >
-            <span className="inpage-pill-ic" aria-hidden="true">
-              {head.kind === 'done' ? <CheckCircle2 size={14} strokeWidth={1.9} /> : <Bell size={14} strokeWidth={1.9} />}
+            <span className="inpage-card-body">
+              <span className="inpage-card-status">
+                <span className="inpage-card-ic" aria-hidden="true">
+                  {renderKindIcon(head.kind, 14)}
+                </span>
+                <span className="inpage-card-status-text">{headCard.status}</span>
+              </span>
+              <span className="inpage-card-meta">
+                <span className="inpage-card-task">{headCard.task}</span>
+                {headCard.host && <span className="inpage-card-host">{headCard.host}</span>}
+              </span>
             </span>
-            <span className="inpage-pill-label">{headLabel}</span>
+            <span className="inpage-card-view">{t('push.inpageView')}</span>
           </button>
           <button
             type="button"
-            className="inpage-pill-close"
+            className="inpage-card-close"
             tabIndex={isLeaving ? -1 : undefined}
             onClick={() => {
               if (isLeaving) return
+              setHovered(false)
               setMenuOpen(false)
               dismiss(head.id, true)
             }}
             aria-label={t('common.close')}
             title={t('common.close')}
           >
-            <X size={14} aria-hidden="true" />
+            <X size={15} aria-hidden="true" />
           </button>
         </div>
 
         {overflow.length > 0 && (
           <button
             type="button"
-            className="inpage-pill-more"
+            className="inpage-card-more"
             aria-expanded={menuOpen}
             aria-haspopup="menu"
             aria-label={t('push.inpageMore', { n: overflow.length })}
@@ -475,19 +577,23 @@ export function InPageAlerts({ userId }: { userId?: number }) {
       </div>
 
       {menuOpen && overflow.length > 0 && (
-        <div className="inpage-pill-menu" role="menu" aria-label={t('push.inpageMore', { n: overflow.length })}>
+        <div className="inpage-card-menu" role="menu" aria-label={t('push.inpageMore', { n: overflow.length })}>
           {overflow.map((item) => {
-            const label = formatPillLabel(item.title, item.kind, lang)
+            const card = formatCardText(item.title, item.body, item.kind, lang, item.host)
             const tip = formatPillTooltip(item.title, item.body)
             return (
               <div
                 key={item.id}
-                className={'inpage-pill-item' + (item.kind === 'failed' ? ' is-failed' : item.kind === 'done' ? ' is-done' : '')}
+                className={
+                  'inpage-menu-item' +
+                  (item.kind === 'failed' ? ' is-failed' : item.kind === 'done' ? ' is-done' : ' is-needs')
+                }
               >
+                <span className="inpage-menu-bar" aria-hidden="true" />
                 <button
                   type="button"
                   role="menuitem"
-                  className="inpage-pill-item-btn"
+                  className="inpage-menu-item-btn"
                   title={tip}
                   onClick={() => {
                     setMenuOpen(false)
@@ -495,19 +601,23 @@ export function InPageAlerts({ userId }: { userId?: number }) {
                     openAlertDestination(item.url)
                   }}
                 >
-                  <span className="inpage-pill-ic" aria-hidden="true">
-                    {item.kind === 'done' ? <CheckCircle2 size={13} strokeWidth={1.9} /> : <Bell size={13} strokeWidth={1.9} />}
+                  <span className="inpage-menu-item-top">
+                    <span className="inpage-card-ic" aria-hidden="true">
+                      {renderKindIcon(item.kind, 13)}
+                    </span>
+                    <span className="inpage-card-status-text">{card.status}</span>
+                    {card.host && <span className="inpage-card-host">{card.host}</span>}
                   </span>
-                  <span className="inpage-pill-label">{label}</span>
+                  <span className="inpage-menu-item-task">{card.task}</span>
                 </button>
                 <button
                   type="button"
-                  className="inpage-pill-item-close"
+                  className="inpage-menu-item-close"
                   onClick={() => dismiss(item.id, false)}
                   aria-label={t('common.close')}
                   title={t('common.close')}
                 >
-                  <X size={13} aria-hidden="true" />
+                  <X size={14} aria-hidden="true" />
                 </button>
               </div>
             )

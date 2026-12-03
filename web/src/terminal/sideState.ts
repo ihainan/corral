@@ -1,5 +1,6 @@
 import type { AgentStatus } from './agents'
-import type { BgAgentLike, RowCmds, RowTask } from './agentOrder'
+import type { I18nKey } from '../i18n'
+import type { BgAgentLike, ConvoListRow, RowCmds, RowTask } from './agentOrder'
 
 // Shared reconciliation rules between herdr's periodic summary and the live
 // conversation stream so the sidebar and conversation view agree on status,
@@ -395,6 +396,225 @@ export function mergeRowTasks(
   }
   const out = [...agents, ...cmds]
   return out.length ? out : undefined
+}
+
+export interface AgentBgTasksInput {
+  herdrTasks?: RowTask[]
+  convoRunning?: RunningTaskLike[]
+  endedCmds?: readonly EndedCmdLike[]
+  rawCmds?: RowCmds
+  lost?: boolean
+}
+
+export interface AgentBgTasks {
+  tasks: RowTask[] | undefined
+  live: RowTask[]
+  ended: RowTask[]
+  overflowCount: number
+  count: number
+}
+
+// summarizeBgTasks partitions a merged RowTask list into live background items
+// (running commands and kind==='agent' background tasks) and ended items, and
+// derives total command count and overflow count without cross-source ID addition:
+//   cmdCount = max(liveCmdCount, rawCmds.n)
+//   overflowCount = max(0, cmdCount - liveCmdCount)
+//   count = cmdCount + liveAgentCount
+// Intentional trade-off: when commands have already ended in the conversation
+// log while the periodic host-scan snapshot (rawCmds.n) has not refreshed yet,
+// count/overflowCount may briefly show the stale host total and self-correct on
+// the next host scan. This prevents double-counting when host-scan and log IDs
+// differ across backend truncation (maxCmdsShown=8).
+export function summarizeBgTasks(
+  tasks: readonly RowTask[] | undefined,
+  opts?: { rawCmds?: RowCmds; lost?: boolean; bgOverflow?: number },
+): AgentBgTasks {
+  if (opts?.lost) {
+    return { tasks: undefined, live: [], ended: [], overflowCount: 0, count: 0 }
+  }
+  const live: RowTask[] = []
+  const ended: RowTask[] = []
+  let liveCmdCount = 0
+  let liveAgentCount = 0
+  for (const x of tasks ?? []) {
+    if (x.live === false) {
+      ended.push(x)
+    } else if (x.kind === 'cmd') {
+      live.push(x)
+      liveCmdCount++
+    } else if (x.kind === 'agent') {
+      live.push(x)
+      liveAgentCount++
+    }
+  }
+  const hostCmdCount = Math.max(0, opts?.rawCmds?.n ?? 0)
+  const knownCmdCount = liveCmdCount + Math.max(0, opts?.bgOverflow ?? 0)
+  const cmdCount = Math.max(knownCmdCount, hostCmdCount)
+  const overflowCount = Math.max(0, cmdCount - liveCmdCount)
+  return {
+    tasks: tasks?.length ? [...tasks] : undefined,
+    live,
+    ended,
+    overflowCount,
+    count: cmdCount + liveAgentCount,
+  }
+}
+
+export interface ParentChildCounts {
+  /** Number shown on the parent fold button: nested subagents (any status) + running background tasks from summarizeBgTasks. */
+  count: number
+  /** Nested subagent rows under this parent (regardless of status). */
+  subagentCount: number
+  /** Running background CLI subagents (`live !== false`). */
+  runningCliCount: number
+  /** Running native non-CLI background subagents (`live !== false`). */
+  runningNativeAgentCount: number
+  /** Running background commands (`live !== false`, including host-truncated overflow). */
+  runningCmdCount: number
+  /** Total running background tasks, strictly matching summarizeBgTasks().count. */
+  runningBgCount: number
+  /** Ended/failed background commands (`live === false`). */
+  endedCmdCount: number
+  /** Ended/failed background CLI subagents (`live === false`). */
+  endedCliCount: number
+  /** Total ended/failed child-row background tasks (`endedCmdCount + endedCliCount`). */
+  endedBgCount: number
+  /** Whether the parent fold button should be rendered (true even when `count === 0` if ended child tasks exist). */
+  hasToggle: boolean
+}
+
+// Single source of truth for a parent row's fold-button count and toggle visibility
+// across desktop sidebar, phone list, and tablet picker. The running background
+// portion is computed directly via summarizeBgTasks (including r.bgOverflow) so it
+// stays strictly equal to the conversation header's "后台 N" badge.
+export function parentChildCounts(
+  row: Pick<ConvoListRow, 'cmds' | 'tasks' | 'bgOverflow' | 'lost'>,
+  nestedChildCount = 0,
+): ParentChildCounts {
+  const subagentCount = Math.max(0, nestedChildCount)
+  const bg = summarizeBgTasks(row.tasks, {
+    rawCmds: row.tasks ? undefined : row.cmds,
+    lost: row.lost,
+    bgOverflow: row.bgOverflow,
+  })
+  let runningCliCount = 0
+  let runningNativeAgentCount = 0
+  let liveCmdCount = 0
+  for (const x of bg.live) {
+    if (x.kind === 'cmd') liveCmdCount++
+    else if (x.kind === 'agent' && x.agent) runningCliCount++
+    else if (x.kind === 'agent') runningNativeAgentCount++
+  }
+  let endedCmdCount = 0
+  let endedCliCount = 0
+  for (const x of bg.ended) {
+    if (x.kind === 'cmd') endedCmdCount++
+    else if (x.kind === 'agent' && x.agent) endedCliCount++
+  }
+  const runningCmdCount = liveCmdCount + bg.overflowCount
+  const runningBgCount = bg.count
+  const endedBgCount = endedCmdCount + endedCliCount
+  const count = subagentCount + runningBgCount
+  const hasToggle = subagentCount > 0 || runningCliCount > 0 || runningCmdCount > 0 || endedBgCount > 0
+  return {
+    count,
+    subagentCount,
+    runningCliCount,
+    runningNativeAgentCount,
+    runningCmdCount,
+    runningBgCount,
+    endedCmdCount,
+    endedCliCount,
+    endedBgCount,
+    hasToggle,
+  }
+}
+
+export type ParentToggleTranslator = (key: I18nKey, params?: Record<string, string | number>) => string
+
+// Builds accurate aria-label and title strings for a parent row's fold button,
+// including arrow-only buttons when only ended background tasks remain (count === 0).
+export function parentToggleLabels(
+  counts: ParentChildCounts,
+  collapsed: boolean,
+  tr: ParentToggleTranslator,
+): { ariaLabel: string; title: string } {
+  if (counts.count === 0 && counts.endedBgCount > 0) {
+    const onlyCmds = counts.endedCmdCount > 0 && counts.endedCliCount === 0
+    const n = onlyCmds ? counts.endedCmdCount : counts.endedBgCount
+    const key: I18nKey = onlyCmds
+      ? collapsed
+        ? n === 1
+          ? 'convo.lineage.expandEndedCmd1'
+          : 'convo.lineage.expandEndedCmds'
+        : n === 1
+          ? 'convo.lineage.collapseEndedCmd1'
+          : 'convo.lineage.collapseEndedCmds'
+      : collapsed
+        ? n === 1
+          ? 'convo.lineage.expandEndedTask1'
+          : 'convo.lineage.expandEndedTasks'
+        : n === 1
+          ? 'convo.lineage.collapseEndedTask1'
+          : 'convo.lineage.collapseEndedTasks'
+    const label = tr(key, { n })
+    return { ariaLabel: label, title: label }
+  }
+  if (
+    counts.subagentCount === 0 &&
+    counts.runningCliCount === 0 &&
+    counts.runningNativeAgentCount === 0 &&
+    counts.runningCmdCount > 0
+  ) {
+    const n = counts.count
+    const ariaKey: I18nKey = collapsed
+      ? n === 1
+        ? 'convo.lineage.expandRunningCmd1'
+        : 'convo.lineage.expandRunningCmds'
+      : n === 1
+        ? 'convo.lineage.collapseRunningCmd1'
+        : 'convo.lineage.collapseRunningCmds'
+    return {
+      ariaLabel: tr(ariaKey, { n }),
+      title: n === 1 ? tr('convo.bgCmds1') : tr('convo.bgCmds', { n }),
+    }
+  }
+  return {
+    ariaLabel: tr('convo.lineage.toggleChildren'),
+    title: tr('convo.lineage.subCount', { n: counts.count }),
+  }
+}
+
+// resolveAgentBgTasks builds the unified background task list (live + ended +
+// host-scan overflow) for an agent regardless of whether it is working, blocked,
+// or idle (only suppressed when herdr is lost). Shared by sidebar/phone list rows
+// and the conversation header/sheet without altering liveRowCmds's turnOver gate.
+export function resolveAgentBgTasks(input: AgentBgTasksInput): AgentBgTasks {
+  if (input.lost) {
+    return { tasks: undefined, live: [], ended: [], overflowCount: 0, count: 0 }
+  }
+  const merged = mergeRowTasks(input.herdrTasks, input.convoRunning, {
+    lost: input.lost,
+    endedCmds: input.endedCmds,
+  })
+  return summarizeBgTasks(merged, {
+    rawCmds: input.rawCmds,
+    lost: input.lost,
+  })
+}
+
+// shouldKeepBgSheetOpen determines whether the phone background-tasks bottom
+// sheet may stay open. When the list becomes empty, the caller must clear its
+// open state so a later background task never auto-opens the sheet and steals focus.
+export function shouldKeepBgSheetOpen(opts: {
+  open: boolean
+  active: boolean
+  dockable: boolean
+  liveCount: number
+  endedCount: number
+  overflowCount: number
+}): boolean {
+  return opts.open && opts.active && !opts.dockable && (opts.liveCount > 0 || opts.endedCount > 0 || opts.overflowCount > 0)
 }
 
 // liveRowCmds derives the parent row's active RowCmds from the exact same

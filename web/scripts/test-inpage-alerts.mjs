@@ -22,6 +22,10 @@ const inPageSource = readFileSync(
   fileURLToPath(new URL('../src/components/InPageAlerts.tsx', import.meta.url)),
   'utf8',
 )
+const agentsSource = readFileSync(
+  fileURLToPath(new URL('../src/terminal/agents.ts', import.meta.url)),
+  'utf8',
+)
 const appCssSource = readFileSync(
   fileURLToPath(new URL('../src/styles/app.css', import.meta.url)),
   'utf8',
@@ -57,9 +61,17 @@ const appCssSource = readFileSync(
   assert.equal(classifyInPageAlert({ title: 'Corral test notification' }), 'passthrough')
 }
 
-// 2. Single-line pill copy & tooltip formatting.
+// 2. Card text, host extraction, tooltip formatting, and lang localization.
 {
-  const { extractTaskName, formatPillLabel, formatPillTooltip } = logicMod
+  const {
+    extractTaskName,
+    extractAlertHost,
+    formatStatusLabel,
+    formatCardText,
+    formatPillLabel,
+    formatPillTooltip,
+    resolveAlertText,
+  } = logicMod
 
   assert.equal(extractTaskName('需要批准：WP2 下载按钮'), 'WP2 下载按钮')
   assert.equal(extractTaskName('Approval needed: WP2 Button'), 'WP2 Button')
@@ -67,6 +79,79 @@ const appCssSource = readFileSync(
   assert.equal(extractTaskName('Stopped with an error: Build'), 'Build')
   assert.equal(extractTaskName('子智能体需要批准：API 文档'), 'API 文档')
 
+  // Status labels in zh-CN and en
+  assert.equal(formatStatusLabel('needs', 'zh-CN'), '需要你')
+  assert.equal(formatStatusLabel('failed', 'zh-CN'), '出错停止')
+  assert.equal(formatStatusLabel('done', 'zh-CN'), '已完成')
+  assert.equal(formatStatusLabel('needs', 'en'), 'Needs you')
+  assert.equal(formatStatusLabel('failed', 'en'), 'Stopped with an error')
+  assert.equal(formatStatusLabel('done', 'en'), 'Done')
+
+  // Host extraction from structured context lines
+  assert.equal(
+    extractAlertHost('Claude Code 要运行命令：go test ./...\nClaude Code · prod-gpu-01 · ZGCAI-Blog', '修复登录跳转'),
+    'prod-gpu-01',
+  )
+  assert.equal(
+    extractAlertHost('Codex 要运行命令：npm test\n由「主任务」派出 · Codex · gpu-02', 'WP2 下载按钮'),
+    'gpu-02',
+  )
+  assert.equal(
+    extractAlertHost("Started by 'Main' · Claude Code · dev-box", 'API docs'),
+    'dev-box',
+  )
+  assert.equal(extractAlertHost('Claude Code · dev-box', 'WP2'), 'dev-box')
+  assert.equal(extractAlertHost('运行 npm test\ndev-box · Claude Code', 'WP2'), 'dev-box')
+  assert.equal(extractAlertHost('Command finished\nprod-web-02', 'deploy'), 'prod-web-02')
+  assert.equal(extractAlertHost('rate limit', 'Codex'), '')
+  assert.equal(extractAlertHost('', 'WP2'), '')
+  // Host identical to task name is not duplicated
+  assert.equal(extractAlertHost('Claude Code · dev-box', 'dev-box'), '')
+
+  // Two-line card formatting (zh-CN & en)
+  assert.deepEqual(
+    formatCardText('需要批准：WP2 下载按钮', '运行 npm test\nClaude Code · gpu-01 · corral', 'needs', 'zh-CN'),
+    { status: '需要你', task: 'WP2 下载按钮', host: 'gpu-01' },
+  )
+  assert.deepEqual(
+    formatCardText('Done: ZGCAI-Common-AI-Skills 公共服务化', 'Claude Code · node-03', 'done', 'zh-CN'),
+    { status: '已完成', task: 'ZGCAI-Common-AI-Skills 公共服务化', host: 'node-03' },
+  )
+  assert.deepEqual(
+    formatCardText('Done: ZGCAI-Common-AI-Skills 公共服务化', 'Claude Code · node-03', 'done', 'en'),
+    { status: 'Done', task: 'ZGCAI-Common-AI-Skills 公共服务化', host: 'node-03' },
+  )
+  assert.deepEqual(
+    formatCardText('Stopped with an error: Build pipeline', 'rate limit', 'failed', 'en', 'ci-runner-1'),
+    { status: 'Stopped with an error', task: 'Build pipeline', host: 'ci-runner-1' },
+  )
+  assert.deepEqual(
+    formatCardText('3 个任务在等你', '', 'needs', 'zh-CN'),
+    { status: '需要你', task: '3 个任务在等你', host: '' },
+  )
+
+  // resolveAlertText picks zh fields for zh-CN and English fields for en
+  const bilingual = {
+    title: 'Done: Build API',
+    title_zh: '已完成：构建接口',
+    body: 'Claude Code · prod-1',
+    body_zh: 'Claude Code · prod-1',
+  }
+  assert.deepEqual(resolveAlertText(bilingual, 'zh-CN'), {
+    title: '已完成：构建接口',
+    body: 'Claude Code · prod-1',
+  })
+  assert.deepEqual(resolveAlertText(bilingual, 'en'), {
+    title: 'Done: Build API',
+    body: 'Claude Code · prod-1',
+  })
+  // Falls back to title when title_zh is omitted (e.g. SW handoff)
+  assert.deepEqual(resolveAlertText({ title: 'Done: Task A', body: 'dev-box' }, 'zh-CN'), {
+    title: 'Done: Task A',
+    body: 'dev-box',
+  })
+
+  // Compact single-line formatter
   assert.equal(formatPillLabel('需要批准：WP2 下载按钮', 'needs', 'zh-CN'), '需要你：WP2 下载按钮')
   assert.equal(formatPillLabel('需要回答：重构日志', 'needs', 'zh-CN'), '需要你：重构日志')
   assert.equal(formatPillLabel('出错停止：Codex 任务', 'failed', 'zh-CN'), '出错停止：Codex 任务')
@@ -85,7 +170,7 @@ const appCssSource = readFileSync(
   assert.equal(formatPillTooltip('出错停止：A', ''), '出错停止：A')
 }
 
-// 3. Queue semantics: only 1 visible pill, newer replaces older, +N overflow capped at 5.
+// 3. Queue semantics: only 1 visible card, newer replaces older, +N overflow capped at 5.
 {
   const {
     INPAGE_AUTO_DISMISS_MS,
@@ -96,9 +181,9 @@ const appCssSource = readFileSync(
     dismissAlertQueueByTag,
   } = logicMod
 
-  assert.equal(INPAGE_AUTO_DISMISS_MS, 10_000, 'auto-dismiss timeout is 10s')
+  assert.equal(INPAGE_AUTO_DISMISS_MS, 12_000, 'done auto-dismiss timeout is 12s')
   assert.equal(INPAGE_MAX_OVERFLOW, 5, '+N dropdown lists at most 5 unseen items')
-  assert.equal(INPAGE_MAX_QUEUE, 6, '1 visible pill + up to 5 overflow items')
+  assert.equal(INPAGE_MAX_QUEUE, 6, '1 visible card + up to 5 overflow items')
 
   let q = []
   for (let i = 1; i <= 8; i++) {
@@ -106,20 +191,20 @@ const appCssSource = readFileSync(
       id: i,
       kind: i % 2 === 0 ? 'failed' : 'needs',
       title: `需要批准：Task ${i}`,
-      body: `host · agent ${i}`,
+      body: `Claude Code · host-${i}`,
       url: `/agents?s=s1&pane=p${i}`,
       tag: `tag-${i}`,
     })
   }
   assert.equal(q.length, 6, 'queue caps at 1 visible + 5 overflow')
-  assert.equal(q[0].id, 8, 'newest alert replaces visible pill')
+  assert.equal(q[0].id, 8, 'newest alert replaces visible card')
   assert.deepEqual(
     q.slice(1).map((x) => x.id),
     [7, 6, 5, 4, 3],
     'up to 5 previous unseen alerts stay in +N dropdown newest-first',
   )
 
-  // Updating an existing tag replaces in-place and promotes to visible pill without duplicating.
+  // Updating an existing tag replaces in-place and promotes to visible card without duplicating.
   q = pushAlertQueue(q, {
     id: 9,
     kind: 'failed',
@@ -132,7 +217,7 @@ const appCssSource = readFileSync(
   assert.equal(q[0].id, 9)
   assert.equal(q.filter((x) => x.tag === 'tag-5').length, 1)
 
-  // Dismissing current pill promotes next unseen item.
+  // Dismissing current card promotes next unseen item.
   q = dismissAlertQueueItem(q, 9)
   assert.equal(q[0].id, 8)
   assert.equal(q.length, 5)
@@ -143,7 +228,110 @@ const appCssSource = readFileSync(
   assert.equal(q.length, 4)
 }
 
-// 4. Top-right main content anchor computation across layouts (desktop, tablet, split, dock, dynamic header).
+// 4. Auto-dismiss rules: needs/failed never auto-dismiss; done is 12s and only
+//    counts down while visible+focused and not hovered/focused/menuOpen,
+//    preserving remaining time across pauses.
+{
+  const {
+    INPAGE_AUTO_DISMISS_MS,
+    shouldAutoDismissKind,
+    shouldPauseAutoDismiss,
+    createAutoDismissTimer,
+    syncAutoDismissTimer,
+    remainingAutoDismissMs,
+  } = logicMod
+
+  assert.equal(shouldAutoDismissKind('needs'), false, 'needs never auto-dismisses')
+  assert.equal(shouldAutoDismissKind('failed'), false, 'failed never auto-dismisses')
+  assert.equal(shouldAutoDismissKind('done'), true, 'done auto-dismisses')
+
+  assert.equal(createAutoDismissTimer(1, 'needs'), null)
+  assert.equal(createAutoDismissTimer(2, 'failed'), null)
+
+  // Pause conditions: hidden, unfocused, hovered, focused, or menuOpen
+  assert.equal(
+    shouldPauseAutoDismiss({ hovered: false, focused: false, menuOpen: false, pageVisible: true, pageFocused: true }),
+    false,
+  )
+  assert.equal(
+    shouldPauseAutoDismiss({ hovered: false, focused: false, menuOpen: false, pageVisible: false, pageFocused: true }),
+    true,
+    'hidden page pauses countdown',
+  )
+  assert.equal(
+    shouldPauseAutoDismiss({ hovered: false, focused: false, menuOpen: false, pageVisible: true, pageFocused: false }),
+    true,
+    'blurred window pauses countdown',
+  )
+  assert.equal(shouldPauseAutoDismiss({ hovered: true, focused: false, menuOpen: false }), true)
+  assert.equal(shouldPauseAutoDismiss({ hovered: false, focused: true, menuOpen: false }), true)
+  assert.equal(shouldPauseAutoDismiss({ hovered: false, focused: false, menuOpen: true }), true)
+  // Mouse enters + keyboard focuses + mouse leaves -> still paused because focused=true.
+  assert.equal(shouldPauseAutoDismiss({ hovered: true, focused: true, menuOpen: false }), true)
+  assert.equal(shouldPauseAutoDismiss({ hovered: false, focused: true, menuOpen: false }), true)
+  // Default (pageVisible/pageFocused omitted) stays compatible with callers
+  assert.equal(shouldPauseAutoDismiss({ hovered: false, focused: false, menuOpen: false }), false)
+
+  // Countdown progression for 'done': does not tick while hidden/blurred, resumes remaining time
+  let timer = createAutoDismissTimer(10, 'done', INPAGE_AUTO_DISMISS_MS)
+  assert.equal(remainingAutoDismissMs(timer, 0), 12_000)
+
+  // Arrives while page is hidden -> stays paused at full 12s even after 60s
+  timer = syncAutoDismissTimer(timer, true, 0)
+  assert.equal(remainingAutoDismissMs(timer, 60_000), 12_000)
+
+  // User switches back (visible + focused) at t=60s -> starts ticking
+  timer = syncAutoDismissTimer(timer, false, 60_000)
+  assert.equal(remainingAutoDismissMs(timer, 64_000), 8_000)
+
+  // User blurs window at t=64s -> pauses with 8s left
+  timer = syncAutoDismissTimer(timer, true, 64_000)
+  assert.equal(remainingAutoDismissMs(timer, 64_000), 8_000)
+  // 5 minutes pass while blurred -> still 8s left
+  assert.equal(remainingAutoDismissMs(timer, 364_000), 8_000)
+
+  // User returns at t=364s -> resumes from 8s
+  timer = syncAutoDismissTimer(timer, false, 364_000)
+  assert.equal(remainingAutoDismissMs(timer, 367_000), 5_000)
+
+  // User hovers card at t=367s -> pauses with 5s left
+  timer = syncAutoDismissTimer(timer, true, 367_000)
+  assert.equal(remainingAutoDismissMs(timer, 390_000), 5_000)
+
+  // User unhovers at t=390s -> resumes remaining 5s -> expires at t=395s
+  timer = syncAutoDismissTimer(timer, false, 390_000)
+  assert.equal(remainingAutoDismissMs(timer, 395_000), 0)
+}
+
+// 5. Hover pause gating (mouse only on hover-capable devices) & title ownership.
+{
+  const { shouldTrackHoverPause } = logicMod
+
+  // Real mouse pointer on hover-capable device enables hover pause.
+  assert.equal(shouldTrackHoverPause('mouse', true), true)
+  // Touch taps never enter hover pause (even on hybrid laptops with hover: hover).
+  assert.equal(shouldTrackHoverPause('touch', true), false)
+  assert.equal(shouldTrackHoverPause('touch', false), false)
+  // Synthetic mouse events on non-hover touch devices do not trigger hover pause.
+  assert.equal(shouldTrackHoverPause('mouse', false), false)
+  assert.equal(shouldTrackHoverPause('pen', true), false)
+  assert.equal(shouldTrackHoverPause(undefined, true), false)
+
+  // Only agents.ts waitingTitle manages document.title; InPageAlerts has no title-prefix side effects.
+  assert.equal(
+    existsSync(fileURLToPath(new URL('../src/pageTitle.ts', import.meta.url))),
+    false,
+    'pageTitle.ts removed',
+  )
+  assert.ok(!inPageSource.includes('document.title'), 'InPageAlerts does not write document.title')
+  assert.ok(!inPageSource.includes('pageTitle'), 'InPageAlerts has no stale pageTitle import')
+  assert.ok(
+    agentsSource.includes("document.title = n ? `(${n}) Corral` : 'Corral'"),
+    'agents.ts waitingTitle directly owns document.title',
+  )
+}
+
+// 6. Top-right main content anchor computation across layouts (desktop, tablet, split, dock, dynamic header).
 {
   const { computeTopRightAnchor } = anchorMod
   const rect = (top, left, width, height) => ({ top, left, right: left + width, bottom: top + height, width, height })
@@ -178,6 +366,12 @@ const appCssSource = readFileSync(
     { top: 112, right: 0, left: 260 },
   )
 
+  // Phone (390px) below 44px topbar.
+  assert.deepEqual(
+    computeTopRightAnchor([rect(44, 0, 390, 800)], 390),
+    { top: 44, right: 0, left: 0 },
+  )
+
   // Empty/hidden rects fall back cleanly to (0, 0, 0).
   assert.deepEqual(computeTopRightAnchor([rect(0, 0, 0, 0)], 1440), {
     top: 0,
@@ -186,7 +380,7 @@ const appCssSource = readFileSync(
   })
 }
 
-// 5. UI, CSS, touch-target, reduced-motion, phone, and dead-code contracts.
+// 7. UI, CSS, touch-target, reduced-motion, phone responsive, and dead-code contracts.
 {
   assert.equal(
     existsSync(fileURLToPath(new URL('../src/components/composerTop.ts', import.meta.url))),
@@ -197,49 +391,60 @@ const appCssSource = readFileSync(
   assert.ok(!inPageSource.includes('inpage-alert-open'), 'Big blue Open button markup removed')
   assert.ok(inPageSource.includes('evaluateInPageAlert'), 'InPageAlerts delegates to unified evaluateInPageAlert')
   assert.ok(inPageSource.includes('onPushInPageAlert'), 'InPageAlerts listens for server-side WS inpage_alert')
-  assert.ok(inPageSource.includes('window.innerWidth < PHONE_MAX_W'), 'Phone widths skip in-page pill so OS push stays active')
   assert.ok(inPageSource.includes('isAlertTargetSuppressed'), 'Parent-banner dedup with WaitingSubagentsBar preserved')
   assert.ok(inPageSource.includes('isAlertCoveredByTargets'), 'InPageAlerts evaluates full target list on summary alerts')
   assert.ok(inPageSource.includes('onPushAlertDismiss'), 'InPageAlerts listens for server-side WS alert_dismiss')
   assert.ok(
-    inPageSource.includes('onMouseEnter={() => setHovered(true)}') &&
-      inPageSource.includes('onMouseLeave={() => setHovered(false)}') &&
+    inPageSource.includes("t('push.inpageView')") &&
+      inPageSource.includes('inpage-card-bar') &&
+      inPageSource.includes('inpage-menu-bar'),
+    'Card renders status bars and View action label',
+  )
+  assert.ok(
+    inPageSource.includes('onPointerEnter=') &&
+      inPageSource.includes('shouldTrackHoverPause(e.pointerType, canDeviceHover())') &&
+      inPageSource.includes('onPointerLeave={() => setHovered(false)}') &&
+      inPageSource.includes('onPointerCancel={() => setHovered(false)}') &&
       inPageSource.includes('onFocus={() => setFocused(true)}') &&
       inPageSource.includes('setFocused(false)') &&
-      inPageSource.includes('shouldPauseAutoDismiss'),
-    'Auto-dismiss tracks hover and focus independently',
+      inPageSource.includes('shouldPauseAutoDismiss') &&
+      inPageSource.includes('shouldAutoDismissKind'),
+    'Auto-dismiss gates hover pause to real mouse pointers and tracks focus, visibility, and kind rules',
   )
-  assert.ok(inPageSource.includes('is-leaving') && inPageSource.includes('prefers-reduced-motion'), 'Short fade-out respects prefers-reduced-motion')
+  assert.ok(inPageSource.includes('is-leaving') && inPageSource.includes('prefers-reduced-motion'), 'Exit transition respects prefers-reduced-motion')
 
   const inpageStart = appCssSource.indexOf('/* In-page agent alerts')
   const inpageEnd = appCssSource.indexOf('/* Host helper daemon section')
   const css = appCssSource.slice(inpageStart, inpageEnd)
-  assert.ok(css.includes('height: 34px;'), 'Single-line pill height is 34px (within 32-36px)')
-  assert.ok(css.includes('max-width: min(360px,'), 'Pill max-width is 360px')
-  assert.ok(css.includes('@media (max-width: 759.98px)') && css.includes('.inpage-alerts { display: none; }'), 'Hidden at phone widths')
-  assert.ok(css.includes('@media (pointer: coarse)') && css.includes('.inpage-pill-main::after') && css.includes('.inpage-pill-close::after'), 'Coarse pointer uses transparent expanded hit areas >= 44px')
-  assert.ok(css.includes('@media (prefers-reduced-motion: reduce)'), 'Reduced motion disables fade animation')
+  assert.ok(css.includes('width: min(364px,'), 'Desktop card width is 364px (within 340-380px)')
+  assert.ok(css.includes('width: 3px;') && css.includes('--inpage-tone: var(--warn);') && css.includes('--inpage-tone: var(--danger);') && css.includes('--inpage-tone: var(--ok);'), '3px vertical status bars use warn/danger/ok tokens')
+  assert.ok(css.includes('box-shadow: var(--shadow-pop);'), 'Card uses elevated shadow token')
+  assert.ok(!css.includes('infinite'), 'No repeated pulsing or blinking animations')
+  assert.ok(
+    css.includes('@media (max-width: 759.98px)') &&
+      !css.includes('.inpage-alerts { display: none; }') &&
+      css.includes('+ 16px'),
+    'Narrow/phone viewports show full-width card with 16px side margins',
+  )
+  assert.ok(
+    css.includes('@media (max-width: 479.98px)') &&
+      css.includes('grid-column: 1 / -1;') &&
+      css.includes('text-overflow: ellipsis;'),
+    'Narrow screens prevent status/View overlap and give task name a full readable line',
+  )
+  assert.ok(
+    css.includes('overflow-y: auto;') &&
+      css.includes('100dvh') &&
+      css.includes('env(safe-area-inset-bottom, 0px)'),
+    'Expanded overflow menu bounds height to remaining viewport with internal scroll',
+  )
+  assert.ok(css.includes('@media (pointer: coarse)') && css.includes('44px'), 'Coarse pointer enforces >= 44px touch targets')
+  assert.ok(css.includes('@media (prefers-reduced-motion: reduce)'), 'Reduced motion disables slide/fade animation')
 }
 
-// 6. Independent hover & focus pause state: mouseleave while keyboard focus
-// stays inside the capsule (or +N dropdown) MUST NOT resume auto-dismiss.
-{
-  const { shouldPauseAutoDismiss } = logicMod
-  assert.equal(shouldPauseAutoDismiss({ hovered: false, focused: false, menuOpen: false }), false)
-  // Mouse enters + keyboard focuses + mouse leaves -> still paused because focused=true.
-  assert.equal(shouldPauseAutoDismiss({ hovered: true, focused: true, menuOpen: false }), true)
-  assert.equal(shouldPauseAutoDismiss({ hovered: false, focused: true, menuOpen: false }), true)
-  // Mouse hovers without focus -> paused.
-  assert.equal(shouldPauseAutoDismiss({ hovered: true, focused: false, menuOpen: false }), true)
-  // Menu open without hover/focus -> paused.
-  assert.equal(shouldPauseAutoDismiss({ hovered: false, focused: false, menuOpen: true }), true)
-  // Focus leaves entire region AND unhovered AND menu closed -> resumes.
-  assert.equal(shouldPauseAutoDismiss({ hovered: false, focused: false, menuOpen: false }), false)
-}
-
-// 7. Summary alert suppression against parent WaitingSubagentsBar targets:
-//    - all covered -> suppressed (do not render pill)
-//    - partially covered -> NOT suppressed (render summary pill as usual)
+// 8. Summary alert suppression against parent WaitingSubagentsBar targets:
+//    - all covered -> suppressed (do not render card)
+//    - partially covered -> NOT suppressed (render summary card as usual)
 //    - missing targets -> NOT suppressed
 {
   const { isAlertCoveredByTargets, normalizeAlertTargets } = logicMod
@@ -282,7 +487,7 @@ const appCssSource = readFileSync(
   )
 }
 
-// 8. Page-side dismissed alert memory (tag -> seq, max 50 entries, 10m TTL):
+// 9. Page-side dismissed alert memory (tag -> seq, max 50 entries, 10m TTL):
 //    when WS alert_dismiss beats an in-flight SW handoff, older/equal seq is
 //    suppressed (and still ACKed to sw.js), while newer seq displays normally.
 {

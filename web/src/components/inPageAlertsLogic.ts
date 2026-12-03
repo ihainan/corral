@@ -1,6 +1,6 @@
-// Pure classification, formatting, and queue logic for InPageAlerts (top-right
-// single-line pill with +N unseen dropdown). Kept DOM- and React-free so Node
-// unit tests can execute it directly.
+// Pure classification, formatting, auto-dismiss, hover-pause, and queue logic
+// for InPageAlerts (top-right alert card with +N unseen dropdown). Kept DOM-
+// and React-free so Node unit tests can execute it directly.
 
 export type InPageAlertRawKind = 'needs' | 'failed' | 'done' | 'handled' | 'session_ended' | 'test' | string
 
@@ -9,6 +9,7 @@ export interface InPageAlertPayload {
   title_zh?: string
   body?: string
   body_zh?: string
+  host?: string
   url?: string
   targets?: string[]
   tag?: string
@@ -26,13 +27,14 @@ export interface InPageAlertItem {
   kind: InPageDisplayKind
   title: string
   body: string
+  host?: string
   url: string
   targets?: string[]
   tag: string
   seq?: number
 }
 
-export const INPAGE_AUTO_DISMISS_MS = 10_000
+export const INPAGE_AUTO_DISMISS_MS = 12_000
 export const INPAGE_MAX_OVERFLOW = 5
 export const INPAGE_MAX_QUEUE = 1 + INPAGE_MAX_OVERFLOW
 export const INPAGE_DISMISS_MAX = 50
@@ -54,7 +56,7 @@ export interface DismissedAlertMemory {
 // createDismissedAlertMemory remembers recent alert_dismiss (tag -> seq)
 // entries on the page (up to 50 entries, 10 minutes TTL) so an in-flight older
 // SW handoff arriving right after a WS alert_dismiss is dropped without
-// displaying a pill (while still returning ACK to sw.js).
+// displaying a card (while still returning ACK to sw.js).
 export function createDismissedAlertMemory(opts?: { max?: number; ttlMs?: number }): DismissedAlertMemory {
   const max = opts?.max ?? INPAGE_DISMISS_MAX
   const ttlMs = opts?.ttlMs ?? INPAGE_DISMISS_TTL_MS
@@ -112,6 +114,27 @@ const TEST_TITLE_RE = /^Corral\s*(?:测试通知|test notification)$/i
 
 const SUMMARY_TITLE_RE = /^\d+\s*(?:个|agents?\b|tasks?\b)/i
 
+const KNOWN_AGENT_PROGRAMS = new Set([
+  'claude code',
+  'claude',
+  'codex',
+  'opencode',
+  'gemini cli',
+  'antigravity cli',
+  'antigravity',
+  'agy',
+  'devin',
+  'devin-cli',
+  'pi',
+  'pi-coding-agent',
+  'terminal',
+  '终端',
+])
+
+function isParentAttribution(part: string): boolean {
+  return part.startsWith('由「') || /^Started by\s/i.test(part)
+}
+
 export function isDismissAlertKind(kind: string | undefined): boolean {
   const k = (kind || '').trim().toLowerCase()
   return k === 'handled' || k === 'session_ended'
@@ -131,9 +154,9 @@ export function resolveAlertText(
   return { title, body }
 }
 
-// classifyInPageAlert decides how a focused Corral window handles an incoming
-// alert (from either /api/events/ws inpage_alert or Service Worker handoff):
-//   - 'needs' / 'failed' / 'done': display as the top-right pill and ack sw.js (true).
+// classifyInPageAlert decides how a Corral window handles an incoming alert
+// (from either /api/events/ws inpage_alert or Service Worker handoff):
+//   - 'needs' / 'failed' / 'done': display as the top-right card and ack sw.js (true).
 //   - 'suppress': do NOT display (handled / session_ended / other quiet alerts) AND
 //     still ack sw.js (true) so sw.js does not fall back to an OS banner after 1s.
 //   - 'passthrough': return false to sw.js (e.g. Settings "Send test notification")
@@ -178,7 +201,85 @@ export function extractTaskName(title: string): string {
   return trimmed
 }
 
-// formatPillLabel renders the compact single-line capsule label:
+// extractAlertHost extracts the host name from an alert's structured context
+// line (see internal/web/notify_text.go alertContextLine / subagentContextLine:
+// "<prog> · <host> [· <ws>]" or "由「...」派出 · <prog> · <host>", as well as
+// terminal alerts where the second line is just the host name).
+export function extractAlertHost(body?: string, taskName?: string): string {
+  if (!body) return ''
+  const lines = body
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+  if (lines.length === 0) return ''
+  const last = lines[lines.length - 1]
+  const cleanTask = (taskName || '').trim()
+
+  const pick = (candidate: string): string => {
+    const c = candidate.trim()
+    if (!c || c === cleanTask || isParentAttribution(c) || KNOWN_AGENT_PROGRAMS.has(c.toLowerCase())) {
+      return ''
+    }
+    return c
+  }
+
+  if (last.includes(' · ')) {
+    const parts = last
+      .split(' · ')
+      .map((p) => p.trim())
+      .filter(Boolean)
+    const progIdx = parts.findIndex((p) => KNOWN_AGENT_PROGRAMS.has(p.toLowerCase()))
+    if (progIdx >= 0) {
+      if (progIdx + 1 < parts.length) return pick(parts[progIdx + 1])
+      if (progIdx > 0) return pick(parts[progIdx - 1])
+      return ''
+    }
+    if (parts.length > 0) return pick(parts[0])
+    return ''
+  }
+
+  // Two-line body where line 2 is a standalone host name (e.g. terminal bell).
+  if (lines.length >= 2 && last.length <= 48 && !/\s{2,}/.test(last)) {
+    return pick(last)
+  }
+  return ''
+}
+
+// formatStatusLabel returns the localized status label for the card header row.
+export function formatStatusLabel(kind: InPageDisplayKind, lang: 'zh-CN' | 'en'): string {
+  if (lang === 'zh-CN') {
+    return kind === 'failed' ? '出错停止' : kind === 'done' ? '已完成' : '需要你'
+  }
+  return kind === 'failed' ? 'Stopped with an error' : kind === 'done' ? 'Done' : 'Needs you'
+}
+
+export interface FormattedAlertCard {
+  status: string
+  task: string
+  host: string
+}
+
+// formatCardText splits an alert into the two-line card display fields:
+//   - status: localized status word ("需要你" / "出错停止" / "已完成", etc.)
+//   - task: agent/task name (or full summary text for multi-agent summaries)
+//   - host: optional muted host name extracted from explicit host or body context
+export function formatCardText(
+  title: string,
+  body: string | undefined,
+  kind: InPageDisplayKind,
+  lang: 'zh-CN' | 'en',
+  explicitHost?: string,
+): FormattedAlertCard {
+  const status = formatStatusLabel(kind, lang)
+  const trimmed = title.trim()
+  const task = SUMMARY_TITLE_RE.test(trimmed) ? trimmed : extractTaskName(trimmed)
+  const rawHost = (explicitHost || '').trim()
+  const host = rawHost && rawHost !== task ? rawHost : extractAlertHost(body, task)
+  return { status, task, host }
+}
+
+// formatPillLabel renders a compact single-line label (also used for accessible
+// labels and single-line summaries):
 //   zh-CN: "需要你：{task}" / "出错停止：{task}" / "已完成：{task}"
 //   en:    "Needs you: {task}" / "Stopped with an error: {task}" / "Done: {task}"
 // Multi-agent summary titles (e.g. "3 个智能体需要你：A、B、C") are kept intact.
@@ -186,11 +287,10 @@ export function formatPillLabel(title: string, kind: InPageDisplayKind, lang: 'z
   const trimmed = title.trim()
   if (SUMMARY_TITLE_RE.test(trimmed)) return trimmed
   const task = extractTaskName(trimmed)
+  const prefix = formatStatusLabel(kind, lang)
   if (lang === 'zh-CN') {
-    const prefix = kind === 'failed' ? '出错停止' : kind === 'done' ? '已完成' : '需要你'
     return task ? `${prefix}：${task}` : prefix
   }
-  const prefix = kind === 'failed' ? 'Stopped with an error' : kind === 'done' ? 'Done' : 'Needs you'
   return task ? `${prefix}: ${task}` : prefix
 }
 
@@ -207,7 +307,7 @@ export function formatPillTooltip(title: string, body?: string): string {
   return parts.filter(Boolean).join('\n')
 }
 
-// pushAlertQueue puts the newest alert at index 0 (replacing the visible pill),
+// pushAlertQueue puts the newest alert at index 0 (replacing the visible card),
 // deduplicating any previous item with the same non-empty tag, and keeping at
 // most INPAGE_MAX_OVERFLOW (5) unseen items behind the visible head.
 export function pushAlertQueue(queue: readonly InPageAlertItem[], next: InPageAlertItem): InPageAlertItem[] {
@@ -245,8 +345,8 @@ export function dismissAlertQueueByTag(
 
 // reconcileRemoteSeen handles a sibling tab's BroadcastChannel `seen(tag, seq)`
 // notice during a concurrent WS delivery window: if THIS tab is not currently
-// focused/visible, drop its duplicate capsule for the same (tag, seq) while
-// leaving the focused tab's capsule (and any newer seq) intact.
+// focused/visible, drop its duplicate card for the same (tag, seq) while
+// leaving the focused tab's card (and any newer seq) intact.
 export function reconcileRemoteSeen(
   queue: readonly InPageAlertItem[],
   tag: string,
@@ -276,7 +376,7 @@ export function normalizeAlertTargets(raw: unknown): string[] | undefined {
 // isAlertCoveredByTargets reports whether an alert is fully covered by the
 // currently viewed page or waiting-subagent banner. For rate-limit summary
 // alerts that carry a complete list of covered targets, ALL targets must be
-// covered to suppress the pill; partial coverage still displays the summary.
+// covered to suppress the card; partial coverage still displays the summary.
 export function isAlertCoveredByTargets(
   url: string,
   targets: readonly string[] | undefined,
@@ -288,18 +388,78 @@ export function isAlertCoveredByTargets(
   return isCovered(url)
 }
 
+// Only "done" alerts auto-dismiss; "needs" and "failed" stay visible until
+// opened, closed, or resolved by tag dismissal.
+export function shouldAutoDismissKind(kind: InPageDisplayKind): boolean {
+  return kind === 'done'
+}
+
+// shouldTrackHoverPause gates hover-based auto-dismiss pause to real mouse
+// pointers on hover-capable devices so touch taps (which synthesize mouseenter
+// without a paired mouseleave when a card closes) never leave hover stuck.
+export function shouldTrackHoverPause(pointerType: string | undefined, canHover: boolean): boolean {
+  if (!canHover) return false
+  return pointerType === 'mouse'
+}
+
 export interface AutoDismissPauseState {
   hovered: boolean
   focused: boolean
   menuOpen: boolean
+  pageVisible?: boolean
+  pageFocused?: boolean
 }
 
-// shouldPauseAutoDismiss pauses the 10s auto-dismiss timer while either mouse
-// hover, keyboard focus inside the pill/dropdown region, or the +N dropdown is
-// active. Hover and focus are tracked independently so moving the pointer away
-// while keyboard focus stays inside the capsule keeps the timer paused.
+// shouldPauseAutoDismiss pauses the 12s "done" auto-dismiss timer whenever the
+// page is hidden or unfocused, or while mouse hover, keyboard focus inside the
+// card/+N dropdown region, or the +N dropdown is active.
 export function shouldPauseAutoDismiss(state: AutoDismissPauseState): boolean {
+  if (state.pageVisible === false || state.pageFocused === false) return true
   return state.hovered || state.focused || state.menuOpen
+}
+
+export interface AutoDismissTimerState {
+  id: number
+  remainingMs: number
+  startedAt: number | null
+}
+
+// createAutoDismissTimer initializes a pause-resumable countdown for auto-
+// dismissing alerts ("done" only; returns null for "needs" and "failed").
+export function createAutoDismissTimer(
+  id: number,
+  kind: InPageDisplayKind,
+  durationMs = INPAGE_AUTO_DISMISS_MS,
+): AutoDismissTimerState | null {
+  if (!shouldAutoDismissKind(kind)) return null
+  return { id, remainingMs: Math.max(0, durationMs), startedAt: null }
+}
+
+// syncAutoDismissTimer transitions the timer between paused and running at
+// timestamp `now`, preserving remaining time across tab hide/blur/hover pauses.
+export function syncAutoDismissTimer(
+  state: AutoDismissTimerState | null,
+  paused: boolean,
+  now: number,
+): AutoDismissTimerState | null {
+  if (!state) return null
+  if (paused) {
+    if (state.startedAt === null) return state
+    const elapsed = Math.max(0, now - state.startedAt)
+    return {
+      ...state,
+      remainingMs: Math.max(0, state.remainingMs - elapsed),
+      startedAt: null,
+    }
+  }
+  if (state.startedAt !== null) return state
+  return { ...state, startedAt: now }
+}
+
+export function remainingAutoDismissMs(state: AutoDismissTimerState | null, now: number): number | null {
+  if (!state) return null
+  if (state.startedAt === null) return state.remainingMs
+  return Math.max(0, state.remainingMs - Math.max(0, now - state.startedAt))
 }
 
 export interface InPageAlertDecision {
@@ -320,7 +480,7 @@ export function evaluateInPageAlert(
   raw: InPageAlertPayload,
   opts: {
     lang: 'zh-CN' | 'en'
-    isPhone: boolean
+    isPhone?: boolean
     isCovered: (url: string, targets?: readonly string[]) => boolean
     dismissed: DismissedAlertMemory
     seen: DismissedAlertMemory
@@ -379,10 +539,20 @@ export function evaluateInPageAlert(
   if (tag && seq !== undefined) {
     opts.seen.record(tag, seq, now)
   }
+  const host = typeof raw.host === 'string' && raw.host.trim() ? raw.host.trim() : undefined
   return {
     ack: true,
     action: 'show',
-    item: { kind: disposition, title, body, url, targets, tag, seq: normSeq },
+    item: {
+      kind: disposition,
+      title,
+      body,
+      ...(host ? { host } : {}),
+      url,
+      targets,
+      tag,
+      seq: normSeq,
+    },
     notifySeen: tag && seq !== undefined ? { tag, seq } : undefined,
   }
 }
