@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1373,4 +1375,119 @@ func TestEventsDeferredUnmatchedWakeWhenBusy(t *testing.T) {
 			t.Fatalf("deferred wake fired after eventHub.Close(): relocAfter=%d", st2.relocAfter.Load())
 		}
 	})
+}
+
+// Regression: concurrent sendCoverIfChanged calls (e.g. attachAndHello's
+// notifyCoverageForConn racing with reconcileWatchOnce's mutateWatchState)
+// must never let a stale cover=[] overwrite a newer cover=[hostID] in
+// sub.lastCover or sub.coverCh.
+func TestSendCoverIfChangedConcurrentNoStaleOverwrite(t *testing.T) {
+	const hostID int64 = 42
+	hub := newEventHub(nil)
+	defer hub.Close()
+
+	sub := newEventSub(1)
+	sub.mu.Lock()
+	sub.watchedHosts[hostID] = struct{}{}
+	sub.mu.Unlock()
+	hub.addSub(sub)
+	defer hub.removeSub(sub)
+
+	var isCovered atomic.Bool
+	var callNum atomic.Int32
+	hub.coverFn = func(_ int64, watched []int64) []int64 {
+		n := callNum.Add(1)
+		cov := isCovered.Load()
+		if n == 2 {
+			// Simulate the slow stale caller (e.g. notifyCoverageForConn)
+			// reading cover=[] just before reconcileWatchOnce flips coverage
+			// to [hostID] and calls HandleCoverageChanged.
+			time.Sleep(40 * time.Millisecond)
+		}
+		if cov {
+			return slices.Clone(watched)
+		}
+		return []int64{}
+	}
+
+	// Initial cover=[] snapshot sent on connect.
+	hub.sendCoverIfChanged(sub, true)
+	select {
+	case raw := <-sub.coverCh:
+		var m wsPushMsg
+		if err := json.Unmarshal(raw, &m); err != nil || m.T != "cover" || len(m.Hosts) != 0 {
+			t.Fatalf("initial cover = %s, want cover=[]", raw)
+		}
+	default:
+		t.Fatal("expected initial cover payload")
+	}
+
+	// Drain coverCh continuously as the WS writer goroutine does.
+	var gotMu sync.Mutex
+	var got []wsPushMsg
+	stopDrain := make(chan struct{})
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		for {
+			select {
+			case raw := <-sub.coverCh:
+				var m wsPushMsg
+				if json.Unmarshal(raw, &m) == nil {
+					gotMu.Lock()
+					got = append(got, m)
+					gotMu.Unlock()
+				}
+			case <-stopDrain:
+				for {
+					select {
+					case raw := <-sub.coverCh:
+						var m wsPushMsg
+						if json.Unmarshal(raw, &m) == nil {
+							gotMu.Lock()
+							got = append(got, m)
+							gotMu.Unlock()
+						}
+					default:
+						return
+					}
+				}
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	// Goroutine 1: stale caller (notifyCoverageForConn) starts before Watch completes.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		hub.HandleCoverageChanged([]int64{hostID})
+	}()
+
+	// 10ms later, Watch completes -> coverage flips to [hostID] and notifies.
+	time.Sleep(10 * time.Millisecond)
+	isCovered.Store(true)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		hub.HandleCoverageChanged([]int64{hostID})
+	}()
+
+	wg.Wait()
+	time.Sleep(20 * time.Millisecond)
+	close(stopDrain)
+	<-drainDone
+
+	gotMu.Lock()
+	msgs := append([]wsPushMsg(nil), got...)
+	gotMu.Unlock()
+	if len(msgs) != 1 || msgs[0].T != "cover" || !slices.Equal(msgs[0].Hosts, []int64{hostID}) {
+		t.Fatalf("unexpected cover sequence: %+v, want single cover=[%d]", msgs, hostID)
+	}
+	sub.mu.Lock()
+	last := slices.Clone(sub.lastCover)
+	sub.mu.Unlock()
+	if !slices.Equal(last, []int64{hostID}) {
+		t.Fatalf("sub.lastCover = %v, want [%d]", last, hostID)
+	}
 }

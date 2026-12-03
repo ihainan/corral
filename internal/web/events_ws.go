@@ -108,6 +108,8 @@ type eventSub struct {
 	sendCh  chan []byte
 	coverCh chan []byte
 
+	coverMu sync.Mutex // serializes computeCover -> lastCover update -> setCoverPayload
+
 	mu           sync.Mutex
 	watchedHosts map[int64]struct{}
 	lastCover    []int64
@@ -243,7 +245,8 @@ type eventHub struct {
 	coalesce      map[coalesceKey]*coalesceEntry
 	wakeSeen      map[userHostKey]*hostWakeSeen
 	deferredWakes map[convoBindKey]*deferredWakeEntry
-	onDeliverHint func(key coalesceKey) // test hook, nil in production
+	onDeliverHint func(key coalesceKey)                       // test hook, nil in production
+	coverFn       func(userID int64, watched []int64) []int64 // test hook, nil in production
 }
 
 func newEventHub(s *Server) *eventHub {
@@ -1043,6 +1046,9 @@ func (h *eventHub) ForgetSession(sessionID string) {
 
 func (h *eventHub) computeCover(sub *eventSub) []int64 {
 	watched := sub.watchedHostList()
+	if h.coverFn != nil {
+		return h.coverFn(sub.userID, watched)
+	}
 	if len(watched) == 0 || h.s == nil || h.s.corrald == nil {
 		return []int64{}
 	}
@@ -1056,6 +1062,9 @@ func (h *eventHub) computeCover(sub *eventSub) []int64 {
 }
 
 func (h *eventHub) sendCoverIfChanged(sub *eventSub, force bool) {
+	sub.coverMu.Lock()
+	defer sub.coverMu.Unlock()
+
 	covered := h.computeCover(sub)
 	sub.mu.Lock()
 	if !force && sub.coverSent && slices.Equal(sub.lastCover, covered) {
