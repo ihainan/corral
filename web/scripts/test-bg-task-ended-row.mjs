@@ -141,8 +141,14 @@ const durEn = (ms) => {
     exitCodeText: '退出码 137',
   })
 
-  // Missing timestamps still clearly distinguish ended/failed from live
+  // Missing endedAt (even when since is set hours earlier) must NOT treat start time as end time
   assert.deepEqual(formatBgTaskTime({ live: false }, NOW, t), {
+    state: 'done',
+    text: '已结束',
+    compactText: '已结束',
+    exitCodeText: undefined,
+  })
+  assert.deepEqual(formatBgTaskTime({ live: false, since: NOW - 2 * HOUR }, NOW, t), {
     state: 'done',
     text: '已结束',
     compactText: '已结束',
@@ -153,6 +159,12 @@ const durEn = (ms) => {
     text: '已失败',
     compactText: '已失败',
     exitCodeText: '退出码 127',
+  })
+  assert.deepEqual(formatBgTaskTime({ live: false, status: 'failed', code: 2, since: NOW - 2 * HOUR }, NOW, t), {
+    state: 'failed',
+    text: '已失败',
+    compactText: '已失败',
+    exitCodeText: '退出码 2',
   })
 
   // Hover tooltip summaries (zh-CN)
@@ -165,6 +177,10 @@ const durEn = (ms) => {
     formatBgTaskTipTime({ live: false, status: 'failed', code: 2, since: NOW - 32 * MIN - 12_000, endedAt: NOW - 32 * MIN }, NOW, t, durZh),
     '32 分钟前失败 · 退出码 2 · 用时 12 秒',
   )
+  // Missing endedAt in tooltip: no fabricated relative time or duration
+  assert.equal(formatBgTaskTipTime({ live: false, since: NOW - 2 * HOUR }, NOW, t, durZh), '已结束')
+  assert.equal(formatBgTaskTipTime({ live: false, status: 'failed', since: NOW - 2 * HOUR }, NOW, t, durZh), '已失败')
+  assert.equal(formatBgTaskTipTime({ live: false, status: 'failed', code: 2, since: NOW - 2 * HOUR }, NOW, t, durZh), '已失败 · 退出码 2')
 }
 
 // 3. English (en) formatting: running, just ended, minutes/hours/days ago, failed, tooltips
@@ -246,18 +262,30 @@ const durEn = (ms) => {
     exitCodeText: undefined,
   })
 
-  // Missing timestamps
+  // Missing endedAt (even when since is set hours earlier) falls back to Ended / Failed without elapsed time
   assert.deepEqual(formatBgTaskTime({ live: false }, NOW, t), {
     state: 'done',
-    text: 'ended',
-    compactText: 'ended',
+    text: 'Ended',
+    compactText: 'Ended',
+    exitCodeText: undefined,
+  })
+  assert.deepEqual(formatBgTaskTime({ live: false, since: NOW - 2 * HOUR }, NOW, t), {
+    state: 'done',
+    text: 'Ended',
+    compactText: 'Ended',
     exitCodeText: undefined,
   })
   assert.deepEqual(formatBgTaskTime({ live: false, status: 'failed' }, NOW, t), {
     state: 'failed',
-    text: 'failed',
-    compactText: 'failed',
+    text: 'Failed',
+    compactText: 'Failed',
     exitCodeText: undefined,
+  })
+  assert.deepEqual(formatBgTaskTime({ live: false, status: 'failed', code: 2, since: NOW - 2 * HOUR }, NOW, t), {
+    state: 'failed',
+    text: 'Failed',
+    compactText: 'Failed',
+    exitCodeText: 'exit 2',
   })
 
   // Hover tooltip summaries (en)
@@ -270,6 +298,10 @@ const durEn = (ms) => {
     formatBgTaskTipTime({ live: false, status: 'failed', code: 2, since: NOW - 32 * MIN - 12_000, endedAt: NOW - 32 * MIN }, NOW, t, durEn),
     'failed 32m ago · exit 2 · took 12s',
   )
+  // Missing endedAt in tooltip: no fabricated relative time or duration
+  assert.equal(formatBgTaskTipTime({ live: false, since: NOW - 2 * HOUR }, NOW, t, durEn), 'Ended')
+  assert.equal(formatBgTaskTipTime({ live: false, status: 'failed', since: NOW - 2 * HOUR }, NOW, t, durEn), 'Failed')
+  assert.equal(formatBgTaskTipTime({ live: false, status: 'failed', code: 2, since: NOW - 2 * HOUR }, NOW, t, durEn), 'Failed · exit 2')
 }
 
 // 4. i18n parity & UI wiring guards
@@ -304,6 +336,14 @@ const durEn = (ms) => {
   assert.ok(convoSrc.includes('formatBgTaskTipTime(x, now, t, duration)'), 'Hover tooltip must use shared formatBgTaskTipTime')
   assert.ok(cssSrc.includes('.convo-list-row.is-child.is-ended .convo-list-title'), 'ended child row title must use muted styling')
   assert.ok(cssSrc.includes('.agent-icon-badge.is-done') && cssSrc.includes('.agent-icon-badge.is-failed'), 'icon corner badges for done and failed must be styled')
+
+  // Narrow-column accessibility guard: .convo-when-full must stay in the accessibility tree (visually hidden, NOT display: none)
+  const narrowRule = /@container\s+task-row\s*\(max-width:\s*235px\)\s*\{([\s\S]*?)\n\}/m.exec(cssSrc)
+  assert.ok(narrowRule, 'terminal.css must define @container task-row (max-width: 235px)')
+  const fullBlock = /\.convo-when-full\s*\{([^}]*)\}/.exec(narrowRule[1])
+  assert.ok(fullBlock, '@container task-row must style .convo-when-full')
+  assert.ok(!/display\s*:\s*none/.test(fullBlock[1]), '.convo-when-full must NOT use display: none in narrow columns (breaks screen readers)')
+  assert.ok(/position\s*:\s*absolute/.test(fullBlock[1]) && /clip\s*:\s*rect\(0,\s*0,\s*0,\s*0\)/.test(fullBlock[1]), '.convo-when-full must stay visually hidden for screen readers in narrow columns')
 }
 
 console.log('test-bg-task-ended-row: ok')

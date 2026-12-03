@@ -64,9 +64,9 @@ export function formatBgTaskTime(task: BgTaskTimeLike, now: number, tr: BgTaskTr
     return { state, text, compactText: text }
   }
 
-  const age = taskAgeMs(task.endedAt ?? task.since, now)
+  const age = taskAgeMs(task.endedAt, now)
   if (age === null) {
-    const fallback = tr(state === 'failed' ? 'convo.bgTasks.failed' : 'sub.cliEnded')
+    const fallback = tr(state === 'failed' ? 'convo.bgStatusFailed' : 'convo.bgStatusEnded')
     return { state, text: fallback, compactText: fallback, exitCodeText }
   }
 
@@ -125,7 +125,7 @@ export function formatBgTaskTipTime(
   }
   const parts: string[] = [tf.text]
   if (tf.exitCodeText) parts.push(tf.exitCodeText)
-  if (task.endedAt && task.since && task.endedAt >= task.since) {
+  if (taskAgeMs(task.endedAt, now) !== null && task.endedAt && task.since && task.endedAt >= task.since) {
     parts.push(tr('convo.bgTook', { for: formatDur(task.endedAt - task.since) }))
   }
   return parts.join(' · ')

@@ -2676,7 +2676,12 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-list-row.is-child.is-ended.is-failed .convo-list-when { color: var(--term-danger-text); }
 .convo-when-short { display: none; }
 @container task-row (max-width: 235px) {
-  .convo-when-full { display: none; }
+  /* Keep full text visually hidden (not display: none) so screen readers retain the ended/failed time when compact text is aria-hidden. */
+  .convo-when-full {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0, 0, 0, 0); clip-path: inset(50%);
+    white-space: nowrap; border: 0;
+  }
   .convo-when-short { display: inline; }
 }
 .convo-list-row.is-idle-fold {
