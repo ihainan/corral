@@ -6423,7 +6423,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
             const allKids = childMap.get(r.key) ?? kidsInList
             const progressKids = allKidsByParent.get(r.key)
             const { cliAgents, bgCmds } = splitRowTasks(r.tasks)
-            const subCounts = parentChildCounts(r, kidsInList.length)
+            const subCounts = parentChildCounts(r, kidsInList)
             const isParentCollapsed = !query.trim() && parentFolded.includes(r.key)
             const isIdleOpen = idleExpanded.includes(r.key)
             const rawVisibleTasks = visibleChildTasks(r, query, isParentCollapsed, matchQuery)

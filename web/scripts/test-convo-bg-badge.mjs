@@ -210,7 +210,7 @@ for (const state of ['working', 'blocked', 'idle']) {
 
     // Sidebar/mobile list parent chip count via shared parentChildCounts (summarizeBgTasks + bgOverflow) === 9
     assert.equal(
-      parentChildCounts({ tasks: listBg.tasks, bgOverflow: listBg.overflowCount }, 0).count,
+      parentChildCounts({ tasks: listBg.tasks, bgOverflow: listBg.overflowCount }, []).count,
       9,
       `${state}: list parent chip count must equal 9`,
     )
@@ -356,7 +356,7 @@ for (const state of ['working', 'blocked', 'idle']) {
   assert.ok(convoTsx.includes('const bgOverflowCount = bgSummary.overflowCount'), 'overflow count must come from bgSummary, not turnOver-gated hostCmds')
   assert.ok(convoTsx.includes('shouldKeepBgSheetOpen('), 'Conversation.tsx must guard bgSheet via shouldKeepBgSheetOpen')
   assert.ok(convoTsx.includes('if (bgSheet && !bgSheetOpen) setBgSheet(false)'), 'Conversation.tsx must clear bgSheet when list empties')
-  assert.ok(convoTsx.includes('const subCounts = parentChildCounts(r, kidsInList.length)'), 'AgentList row count must use shared parentChildCounts (including bgOverflow)')
+  assert.ok(convoTsx.includes('const subCounts = parentChildCounts(r, kidsInList)'), 'AgentList row count must use shared parentChildCounts (including bgOverflow)')
   assert.ok(agentsChatTsx.includes('rawCmds: rawCmdsOf('), 'AgentsChat must pass status-independent rawCmdsOf to resolveAgentBgTasks')
   assert.ok(convoTsx.includes('bgSummary.live.length === 1 && bgSummary.ended.length === 0'), 'single-item direct-open preserved')
   assert.ok(cardTsx.includes('export function BgTasksList'), 'shared BgTasksList exported from sessionCard.tsx')

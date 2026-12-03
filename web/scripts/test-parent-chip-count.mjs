@@ -22,6 +22,7 @@ const side = await loadTs('../src/terminal/sideState.ts')
 
 const { rowTasks } = order
 const {
+  isActiveSubagentRow,
   liveRowCmds,
   parentChildCounts,
   parentToggleLabels,
@@ -31,7 +32,7 @@ const {
 
 // Helper: simulates AgentsChat building BOTH the sidebar/phone row and the
 // conversation header bgSummary from the exact same inputs across states.
-function buildParity(input, state = 'idle', nestedChildCount = 0) {
+function buildParity(input, state = 'idle', nestedChildren = []) {
   const bgInfo = resolveAgentBgTasks(input)
   const cmds = liveRowCmds(bgInfo.tasks, {
     rawCmds: input.rawCmds,
@@ -46,7 +47,7 @@ function buildParity(input, state = 'idle', nestedChildCount = 0) {
     bgOverflow: bgInfo.overflowCount || undefined,
     lost: input.lost,
   }
-  const counts = parentChildCounts(row, nestedChildCount)
+  const counts = parentChildCounts(row, nestedChildren)
   const headerBg = summarizeBgTasks(bgInfo.tasks, { rawCmds: input.rawCmds, lost: input.lost })
   return { bgInfo, row, counts, headerBg }
 }
@@ -63,7 +64,7 @@ function buildParity(input, state = 'idle', nestedChildCount = 0) {
     list: runningCmds.map((c) => ({ task: c.id, title: c.cmd, desc: c.name })),
   }
   for (const state of ['idle', 'working', 'blocked']) {
-    const { counts, headerBg } = buildParity({ herdrTasks: runningCmds, rawCmds }, state, 0)
+    const { counts, headerBg } = buildParity({ herdrTasks: runningCmds, rawCmds }, state, [])
     assert.equal(counts.count, 3, `${state}: chip count`)
     assert.equal(counts.count, headerBg.count, `${state}: chip count must equal header "后台 N"`)
     assert.equal(counts.runningCmdCount, 3)
@@ -76,14 +77,14 @@ function buildParity(input, state = 'idle', nestedChildCount = 0) {
     { kind: 'agent', id: 'a1', name: 'Codex review', agent: 'codex', task: 't-cli', live: true },
     { kind: 'cmd', id: 'c1', name: 'Watch CI', cmd: 'gh run watch', live: true },
   ]
-  const cliRes = buildParity({ herdrTasks: cliAndCmd, rawCmds: { n: 1, list: [{ task: 'c1', title: 'gh run watch' }] } }, 'idle', 0)
+  const cliRes = buildParity({ herdrTasks: cliAndCmd, rawCmds: { n: 1, list: [{ task: 'c1', title: 'gh run watch' }] } }, 'idle', [])
   assert.equal(cliRes.counts.count, 2)
   assert.equal(cliRes.counts.count, cliRes.headerBg.count)
   assert.equal(cliRes.counts.runningCliCount, 1)
   assert.equal(cliRes.counts.runningCmdCount, 1)
   assert.equal(cliRes.counts.hasToggle, true)
 
-  const cmdOnlyCounts = parentChildCounts({ tasks: runningCmds, cmds: rawCmds }, 0)
+  const cmdOnlyCounts = parentChildCounts({ tasks: runningCmds, cmds: rawCmds }, [])
   i18n.setLang('zh-CN')
   assert.deepEqual(parentToggleLabels(cmdOnlyCounts, false, i18n.t), {
     ariaLabel: '收起 3 条运行中的命令',
@@ -111,7 +112,7 @@ function buildParity(input, state = 'idle', nestedChildCount = 0) {
     { id: 'e2', what: 'Run tests', cmd: 'pnpm test', status: 'failed', code: 2, ended_at: '2026-12-03T09:05:00.000Z' },
     { id: 'e3', what: 'Watch PR', cmd: 'gh pr checks', status: 'stopped', ended_at: '2026-12-03T09:10:00.000Z' },
   ]
-  const { counts, headerBg } = buildParity({ endedCmds }, 'idle', 0)
+  const { counts, headerBg } = buildParity({ endedCmds }, 'idle', [])
   assert.equal(counts.count, 0)
   assert.equal(headerBg.count, 0)
   assert.equal(counts.endedCmdCount, 3)
@@ -139,7 +140,7 @@ function buildParity(input, state = 'idle', nestedChildCount = 0) {
   })
 
   // Singular ended command
-  const singleEnded = parentChildCounts({ tasks: [{ kind: 'cmd', id: 'e1', name: 'Build web', live: false }] }, 0)
+  const singleEnded = parentChildCounts({ tasks: [{ kind: 'cmd', id: 'e1', name: 'Build web', live: false }] }, [])
   assert.equal(singleEnded.count, 0)
   assert.equal(singleEnded.hasToggle, true)
   i18n.setLang('zh-CN')
@@ -157,7 +158,7 @@ function buildParity(input, state = 'idle', nestedChildCount = 0) {
         { kind: 'cmd', id: 'e1', name: 'Build web', live: false },
       ],
     },
-    0,
+    [],
   )
   assert.equal(endedMixed.count, 0)
   assert.equal(endedMixed.endedBgCount, 2)
@@ -188,7 +189,7 @@ function buildParity(input, state = 'idle', nestedChildCount = 0) {
   const { counts, headerBg } = buildParity(
     { herdrTasks: rowTasks([], rawCmds), rawCmds, endedCmds: endedFourteen },
     'idle',
-    0,
+    [],
   )
   assert.equal(counts.count, 5, 'chip count must be 5 (not 19)')
   assert.equal(counts.count, headerBg.count, 'chip count must match conversation header "后台 5"')
@@ -197,39 +198,106 @@ function buildParity(input, state = 'idle', nestedChildCount = 0) {
   assert.equal(counts.hasToggle, true)
 }
 
-// 4. With nested subagent rows (regardless of subagent status) + running & ended background tasks
+// 4. Nested subagent rows: ONLY working / waiting (blocked) count; idle / done / failed are excluded!
 {
-  const tasks = [
-    { kind: 'agent', id: 'cli-1', name: 'Neon audit', agent: 'agy', task: 't-agy', live: true },
-    { kind: 'cmd', id: 'r1', name: 'Watch CI', live: true },
-    { kind: 'cmd', id: 'e1', name: 'Done build', status: 'done', live: false },
-    { kind: 'cmd', id: 'e2', name: 'Failed lint', status: 'failed', code: 1, live: false },
-  ]
-  const rawCmds = { n: 1, list: [{ task: 'r1', title: 'gh run watch' }] }
-  // 3 nested subagents (any status) + 2 running bg tasks = 5; 2 ended cmds excluded
-  const counts = parentChildCounts({ tasks, cmds: rawCmds }, 3)
-  const headerBg = summarizeBgTasks(tasks, { rawCmds })
-  assert.equal(counts.count, 3 + headerBg.count)
-  assert.equal(counts.count, 5)
-  assert.equal(counts.subagentCount, 3)
-  assert.equal(counts.runningBgCount, 2)
-  assert.equal(counts.endedCmdCount, 2)
-  assert.equal(counts.hasToggle, true)
+  // isActiveSubagentRow classification
+  assert.equal(isActiveSubagentRow({ status: 'working' }), true)
+  assert.equal(isActiveSubagentRow({ status: 'blocked' }), true)
+  assert.equal(isActiveSubagentRow({ status: 'idle', liveStatus: 'blocked' }), true)
+  assert.equal(isActiveSubagentRow({ status: 'idle', bg: 'running' }), true)
+  assert.equal(isActiveSubagentRow({ status: 'idle' }), false)
+  assert.equal(isActiveSubagentRow({ status: 'done' }), false)
+  assert.equal(isActiveSubagentRow({ status: 'done', failed: 'rate_limit' }), false)
+  assert.equal(isActiveSubagentRow({ status: 'idle', failed: 'rate_limit' }), false)
+  assert.equal(isActiveSubagentRow({ status: 'working', lost: true }), false)
 
-  // Nested subagents + ONLY ended commands -> counts nested subagents, excludes ended commands
-  const subAndEndedOnly = parentChildCounts(
+  // 4a. Docs Sync scenario: 1 working subagent + 1 idle subagent + 1 running cmd + 2 ended cmds -> 2 (NOT 3!)
+  const docsTasks = [
+    { kind: 'cmd', id: 'd1', name: 'Watch API docs build', live: true },
+    { kind: 'cmd', id: 'de-1', name: 'Check broken links', status: 'done', code: 0, live: false },
+    { kind: 'cmd', id: 'de-2', name: 'Generate OpenAPI schema', status: 'done', code: 0, live: false },
+  ]
+  const docsKids = [
+    { status: 'working' }, // API Reference Worker
+    { status: 'idle' }, // Changelog Helper (folded)
+  ]
+  const docsCounts = parentChildCounts(
+    { tasks: docsTasks, cmds: { n: 1, list: [{ task: 'd1', title: 'pnpm docs:watch' }] } },
+    docsKids,
+  )
+  assert.equal(docsCounts.count, 2, 'Docs Sync must count 1 working subagent + 1 running cmd = 2')
+  assert.equal(docsCounts.activeSubagentCount, 1)
+  assert.equal(docsCounts.inactiveSubagentCount, 1)
+  assert.equal(docsCounts.runningCmdCount, 1)
+  assert.equal(docsCounts.endedCmdCount, 2)
+  assert.equal(docsCounts.hasToggle, true)
+
+  // 4b. Waiting (blocked) subagent IS counted; failed/done/idle subagents are NOT counted
+  const mixedKids = [
+    { status: 'working' },
+    { status: 'blocked', liveStatus: 'blocked' },
+    { status: 'idle' },
+    { status: 'done' },
+    { status: 'done', failed: 'rate_limit' },
+  ]
+  const mixedRes = parentChildCounts(
+    {
+      tasks: [
+        { kind: 'agent', id: 'cli-1', name: 'Neon audit', agent: 'agy', task: 't-agy', live: true },
+        { kind: 'cmd', id: 'r1', name: 'Watch CI', live: true },
+        { kind: 'cmd', id: 'e1', name: 'Done build', status: 'done', live: false },
+      ],
+    },
+    mixedKids,
+  )
+  // 2 active subagents (working + blocked) + 2 running bg tasks (cli + cmd) = 4
+  assert.equal(mixedRes.activeSubagentCount, 2)
+  assert.equal(mixedRes.inactiveSubagentCount, 3)
+  assert.equal(mixedRes.count, 4)
+
+  // 4c. ONLY idle / done / failed subagents -> count is 0 (arrow-only!), accurate aria-label
+  const idleSubsOnly = parentChildCounts({}, [{ status: 'idle' }, { status: 'done' }])
+  assert.equal(idleSubsOnly.count, 0, 'idle-only subagents must show arrow only (count === 0)')
+  assert.equal(idleSubsOnly.activeSubagentCount, 0)
+  assert.equal(idleSubsOnly.inactiveSubagentCount, 2)
+  assert.equal(idleSubsOnly.hasToggle, true)
+  i18n.setLang('zh-CN')
+  assert.deepEqual(parentToggleLabels(idleSubsOnly, true, i18n.t), {
+    ariaLabel: '展开 2 个空闲子智能体',
+    title: '展开 2 个空闲子智能体',
+  })
+  assert.deepEqual(parentToggleLabels(idleSubsOnly, false, i18n.t), {
+    ariaLabel: '收起 2 个空闲子智能体',
+    title: '收起 2 个空闲子智能体',
+  })
+  i18n.setLang('en')
+  assert.deepEqual(parentToggleLabels(idleSubsOnly, true, i18n.t), {
+    ariaLabel: 'Expand 2 idle subagents',
+    title: 'Expand 2 idle subagents',
+  })
+  assert.deepEqual(parentToggleLabels(idleSubsOnly, false, i18n.t), {
+    ariaLabel: 'Collapse 2 idle subagents',
+    title: 'Collapse 2 idle subagents',
+  })
+
+  // 4d. Idle subagent + ended commands (0 active) -> count is 0 (arrow-only!), mixed finished items aria-label
+  const idleSubAndEndedCmds = parentChildCounts(
     {
       tasks: [
         { kind: 'cmd', id: 'e1', name: 'Done 1', live: false },
         { kind: 'cmd', id: 'e2', name: 'Failed 2', status: 'failed', code: 1, live: false },
       ],
     },
-    2,
+    [{ status: 'idle' }],
   )
-  assert.equal(subAndEndedOnly.count, 2)
-  assert.equal(subAndEndedOnly.runningBgCount, 0)
-  assert.equal(subAndEndedOnly.endedCmdCount, 2)
-  assert.equal(subAndEndedOnly.hasToggle, true)
+  assert.equal(idleSubAndEndedCmds.count, 0)
+  assert.equal(idleSubAndEndedCmds.hasToggle, true)
+  i18n.setLang('zh-CN')
+  assert.equal(parentToggleLabels(idleSubAndEndedCmds, true, i18n.t).ariaLabel, '展开 3 个已结束的子项')
+  assert.equal(parentToggleLabels(idleSubAndEndedCmds, false, i18n.t).ariaLabel, '收起 3 个已结束的子项')
+  i18n.setLang('en')
+  assert.equal(parentToggleLabels(idleSubAndEndedCmds, true, i18n.t).ariaLabel, 'Expand 3 finished items')
+  assert.equal(parentToggleLabels(idleSubAndEndedCmds, false, i18n.t).ariaLabel, 'Collapse 3 finished items')
 }
 
 // 5. Parity on 9 host-truncated commands, cross-source IDs, and native background subagents
@@ -251,23 +319,22 @@ function buildParity(input, state = 'idle', nestedChildCount = 0) {
     { id: 'done-2', what: 'Old test', cmd: 'make test', status: 'failed', code: 1, ended_at: '2026-12-03T09:05:00.000Z' },
   ]
 
-  // 5a. 9 host-truncated commands + 2 ended across idle / working / blocked:
-  //     parent chip count === conversation header "后台 N" === 9 (even when working/blocked clears r.cmds!)
+  // 5a. 9 host-truncated commands + 2 ended across idle / working / blocked
   for (const state of ['idle', 'working', 'blocked']) {
     const { counts, headerBg } = buildParity(
       { herdrTasks: herdrTasks8, rawCmds: rawCmds9, endedCmds },
       state,
-      0,
+      [],
     )
     assert.equal(headerBg.count, 9, `${state}: header must show 9`)
-    assert.equal(counts.count, 9, `${state}: parent chip must show 9 (not 10, not 8, not 11)`)
+    assert.equal(counts.count, 9, `${state}: parent chip must show 9`)
     assert.equal(counts.count, headerBg.count, `${state}: parent chip must equal header "后台 N"`)
     assert.equal(counts.runningCmdCount, 9)
     assert.equal(counts.endedCmdCount, 2)
     assert.equal(counts.hasToggle, true)
   }
 
-  // 5b. Cross-source IDs: 9 host commands + 9 log commands with DIFFERENT IDs -> both equal 9 (no double-count to 10)
+  // 5b. Cross-source IDs: 9 host commands + 9 log commands with DIFFERENT IDs -> both equal 9
   const log9DiffIds = Array.from({ length: 9 }, (_, i) => ({
     id: `call_log_${i + 1}`,
     kind: 'cmd',
@@ -279,7 +346,7 @@ function buildParity(input, state = 'idle', nestedChildCount = 0) {
     const { counts, headerBg } = buildParity(
       { herdrTasks: herdrTasks8, convoRunning: log9DiffIds, rawCmds: rawCmds9, endedCmds },
       state,
-      0,
+      [],
     )
     assert.equal(headerBg.count, 9, `${state}: cross-source header must be 9`)
     assert.equal(counts.count, 9, `${state}: cross-source parent chip must be 9`)
@@ -295,10 +362,10 @@ function buildParity(input, state = 'idle', nestedChildCount = 0) {
     const { counts, headerBg } = buildParity(
       { herdrTasks: herdrWithNative, rawCmds: rawCmds9, endedCmds },
       state,
-      0,
+      [],
     )
-    assert.equal(headerBg.count, 10, `${state}: header with native agent + 9 cmds must be 10`)
-    assert.equal(counts.count, 10, `${state}: parent chip with native agent + 9 cmds must be 10`)
+    assert.equal(headerBg.count, 10)
+    assert.equal(counts.count, 10)
     assert.equal(counts.count, headerBg.count)
     assert.equal(counts.runningNativeAgentCount, 1)
     assert.equal(counts.runningCmdCount, 9)
@@ -306,20 +373,20 @@ function buildParity(input, state = 'idle', nestedChildCount = 0) {
     assert.equal(counts.hasToggle, true)
   }
 
-  // 5d. Native background subagent + 2 nested subagents + 9 host cmds -> 2 + 10 = 12
+  // 5d. Native background subagent + 1 working + 1 blocked + 1 idle nested subagent + 9 host cmds -> 2 + 10 = 12
   const { counts: withNested, headerBg: nestedHeader } = buildParity(
     { herdrTasks: herdrWithNative, rawCmds: rawCmds9, endedCmds },
     'idle',
-    2,
+    [{ status: 'working' }, { status: 'blocked' }, { status: 'idle' }],
   )
   assert.equal(withNested.count, 2 + nestedHeader.count)
   assert.equal(withNested.count, 12)
 
-  // 5e. Native background subagent alone: count matches header (1), hasToggle is false (rendered via .convo-bgtasks)
+  // 5e. Native background subagent alone: count matches header (1), hasToggle is false
   const { counts: nativeOnly, headerBg: nativeOnlyHeader } = buildParity(
     { herdrTasks: [{ kind: 'agent', id: 'native-1', name: 'Explore codebase', live: true }] },
     'idle',
-    0,
+    [],
   )
   assert.equal(nativeOnly.count, 1)
   assert.equal(nativeOnly.count, nativeOnlyHeader.count)
@@ -328,7 +395,7 @@ function buildParity(input, state = 'idle', nestedChildCount = 0) {
 
 // 6. Empty row and lost row produce 0 with no fold button
 {
-  const empty = parentChildCounts({}, 0)
+  const empty = parentChildCounts({}, [])
   assert.equal(empty.count, 0)
   assert.equal(empty.hasToggle, false)
 
@@ -339,7 +406,7 @@ function buildParity(input, state = 'idle', nestedChildCount = 0) {
       cmds: { n: 2, list: [{ task: 'c1', title: 'sleep 10' }] },
       bgOverflow: 1,
     },
-    0,
+    [],
   )
   assert.equal(lost.count, 0)
   assert.equal(lost.hasToggle, false)
@@ -361,6 +428,14 @@ function buildParity(input, state = 'idle', nestedChildCount = 0) {
     'convo.lineage.expandEndedTasks',
     'convo.lineage.collapseEndedTask1',
     'convo.lineage.collapseEndedTasks',
+    'convo.lineage.expandEndedSub1',
+    'convo.lineage.expandEndedSubs',
+    'convo.lineage.collapseEndedSub1',
+    'convo.lineage.collapseEndedSubs',
+    'convo.lineage.expandEndedItem1',
+    'convo.lineage.expandEndedItems',
+    'convo.lineage.collapseEndedItem1',
+    'convo.lineage.collapseEndedItems',
     'convo.lineage.expandRunningCmd1',
     'convo.lineage.expandRunningCmds',
     'convo.lineage.collapseRunningCmd1',
@@ -370,12 +445,9 @@ function buildParity(input, state = 'idle', nestedChildCount = 0) {
     assert.equal(matches.length, 2, `i18n.ts must define ${key} in both zh and en`)
   }
 
-  // No duplicate runningBgCmdCount or old header hostCmdCount path
   assert.ok(!orderSrc.includes('runningBgCmdCount'), 'duplicate runningBgCmdCount must be removed from agentOrder.ts')
   assert.ok(!convoSrc.includes('hostCmdCount'), 'old hostCmdCount header path must not coexist with main bgSummary badge')
-
-  // Single-source wiring via summarizeBgTasks / parentChildCounts across header, AgentList, BgCmds, hover tooltip
-  assert.ok(convoSrc.includes('const subCounts = parentChildCounts(r, kidsInList.length)'), 'AgentList must use shared parentChildCounts')
+  assert.ok(convoSrc.includes('const subCounts = parentChildCounts(r, kidsInList)'), 'AgentList must pass nested child rows to shared parentChildCounts')
   assert.ok(convoSrc.includes('const subLabels = sub ? parentToggleLabels(sub.counts, sub.collapsed, t) : null'), 'AgentList must use shared parentToggleLabels')
   assert.ok(convoSrc.includes('const tipBg = summarizeBgTasks(tipRow.tasks, { rawCmds: tipRow.tasks ? undefined : tipRow.cmds, lost: tipRow.lost, bgOverflow: tipRow.bgOverflow })'), 'hover tooltip must use shared summarizeBgTasks')
   assert.ok(convoSrc.includes('|| (r.bgOverflow ?? 0) > 0'), 'hasBgWork must preserve main bgOverflow check')

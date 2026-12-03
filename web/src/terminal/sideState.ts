@@ -461,10 +461,14 @@ export function summarizeBgTasks(
 }
 
 export interface ParentChildCounts {
-  /** Number shown on the parent fold button: nested subagents (any status) + running background tasks from summarizeBgTasks. */
+  /** Number shown on the parent fold button: active (working/blocked) nested subagents + running background tasks from summarizeBgTasks. */
   count: number
-  /** Nested subagent rows under this parent (regardless of status). */
+  /** Total nested subagent rows under this parent (all statuses). */
   subagentCount: number
+  /** Active nested subagent rows (working, live-blocked, or with running background work). */
+  activeSubagentCount: number
+  /** Inactive nested subagent rows (idle, done, failed, or lost). */
+  inactiveSubagentCount: number
   /** Running background CLI subagents (`live !== false`). */
   runningCliCount: number
   /** Running native non-CLI background subagents (`live !== false`). */
@@ -479,19 +483,46 @@ export interface ParentChildCounts {
   endedCliCount: number
   /** Total ended/failed child-row background tasks (`endedCmdCount + endedCliCount`). */
   endedBgCount: number
-  /** Whether the parent fold button should be rendered (true even when `count === 0` if ended child tasks exist). */
+  /** Whether the parent fold button should be rendered (true even when `count === 0` if inactive subagents or ended child tasks exist). */
   hasToggle: boolean
 }
 
+export type SubagentRowLike = Pick<
+  ConvoListRow,
+  'status' | 'liveStatus' | 'bg' | 'cmds' | 'tasks' | 'bgOverflow' | 'lost'
+>
+
+// Reports whether a nested subagent row is actively working or waiting for confirmation
+// (idle, done, failed, and lost subagents are excluded from the parent chip number).
+export function isActiveSubagentRow(r: SubagentRowLike): boolean {
+  if (r.lost) return false
+  const st = r.liveStatus ?? r.status
+  if (st === 'blocked' || st === 'working') return true
+  if (r.bg === 'running') return true
+  return (
+    summarizeBgTasks(r.tasks, {
+      rawCmds: r.tasks ? undefined : r.cmds,
+      lost: r.lost,
+      bgOverflow: r.bgOverflow,
+    }).count > 0
+  )
+}
+
 // Single source of truth for a parent row's fold-button count and toggle visibility
-// across desktop sidebar, phone list, and tablet picker. The running background
-// portion is computed directly via summarizeBgTasks (including r.bgOverflow) so it
-// stays strictly equal to the conversation header's "后台 N" badge.
+// across desktop sidebar, phone list, and tablet picker. Counts only active
+// (working/blocked) nested subagents plus running background tasks directly via
+// summarizeBgTasks (including r.bgOverflow), staying strictly aligned with the
+// conversation header's "后台 N" badge.
 export function parentChildCounts(
   row: Pick<ConvoListRow, 'cmds' | 'tasks' | 'bgOverflow' | 'lost'>,
-  nestedChildCount = 0,
+  nestedChildren: readonly SubagentRowLike[] = [],
 ): ParentChildCounts {
-  const subagentCount = Math.max(0, nestedChildCount)
+  const subagentCount = nestedChildren.length
+  let activeSubagentCount = 0
+  for (const child of nestedChildren) {
+    if (isActiveSubagentRow(child)) activeSubagentCount++
+  }
+  const inactiveSubagentCount = subagentCount - activeSubagentCount
   const bg = summarizeBgTasks(row.tasks, {
     rawCmds: row.tasks ? undefined : row.cmds,
     lost: row.lost,
@@ -514,11 +545,13 @@ export function parentChildCounts(
   const runningCmdCount = liveCmdCount + bg.overflowCount
   const runningBgCount = bg.count
   const endedBgCount = endedCmdCount + endedCliCount
-  const count = subagentCount + runningBgCount
+  const count = activeSubagentCount + runningBgCount
   const hasToggle = subagentCount > 0 || runningCliCount > 0 || runningCmdCount > 0 || endedBgCount > 0
   return {
     count,
     subagentCount,
+    activeSubagentCount,
+    inactiveSubagentCount,
     runningCliCount,
     runningNativeAgentCount,
     runningCmdCount,
@@ -533,13 +566,38 @@ export function parentChildCounts(
 export type ParentToggleTranslator = (key: I18nKey, params?: Record<string, string | number>) => string
 
 // Builds accurate aria-label and title strings for a parent row's fold button,
-// including arrow-only buttons when only ended background tasks remain (count === 0).
+// including arrow-only buttons when only inactive subagents or ended background
+// tasks remain (count === 0).
 export function parentToggleLabels(
   counts: ParentChildCounts,
   collapsed: boolean,
   tr: ParentToggleTranslator,
 ): { ariaLabel: string; title: string } {
-  if (counts.count === 0 && counts.endedBgCount > 0) {
+  if (counts.count === 0 && (counts.endedBgCount > 0 || counts.inactiveSubagentCount > 0)) {
+    if (counts.inactiveSubagentCount > 0 && counts.endedBgCount === 0) {
+      const n = counts.inactiveSubagentCount
+      const key: I18nKey = collapsed
+        ? n === 1
+          ? 'convo.lineage.expandEndedSub1'
+          : 'convo.lineage.expandEndedSubs'
+        : n === 1
+          ? 'convo.lineage.collapseEndedSub1'
+          : 'convo.lineage.collapseEndedSubs'
+      const label = tr(key, { n })
+      return { ariaLabel: label, title: label }
+    }
+    if (counts.inactiveSubagentCount > 0 && counts.endedBgCount > 0) {
+      const n = counts.inactiveSubagentCount + counts.endedBgCount
+      const key: I18nKey = collapsed
+        ? n === 1
+          ? 'convo.lineage.expandEndedItem1'
+          : 'convo.lineage.expandEndedItems'
+        : n === 1
+          ? 'convo.lineage.collapseEndedItem1'
+          : 'convo.lineage.collapseEndedItems'
+      const label = tr(key, { n })
+      return { ariaLabel: label, title: label }
+    }
     const onlyCmds = counts.endedCmdCount > 0 && counts.endedCliCount === 0
     const n = onlyCmds ? counts.endedCmdCount : counts.endedBgCount
     const key: I18nKey = onlyCmds
@@ -561,7 +619,7 @@ export function parentToggleLabels(
     return { ariaLabel: label, title: label }
   }
   if (
-    counts.subagentCount === 0 &&
+    counts.activeSubagentCount === 0 &&
     counts.runningCliCount === 0 &&
     counts.runningNativeAgentCount === 0 &&
     counts.runningCmdCount > 0
