@@ -386,7 +386,7 @@ export function BgTasksList({
       {visibleEnded.map((x) => (
         <Row
           key={'e:' + x.id}
-          className="is-ended"
+          className={'is-ended' + (x.status === 'failed' ? ' is-failed' : '')}
           icon={renderIcon(x)}
           onClick={() => {
             close()

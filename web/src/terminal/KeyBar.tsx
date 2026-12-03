@@ -141,7 +141,14 @@ export function KeyBar(p: KeyBarProps) {
     const el = rowRef.current
     if (el) setAtEnd(el.scrollLeft + el.clientWidth >= el.scrollWidth - 2)
   }
-  useEffect(onScroll, [p.fn, p.layout])
+  useEffect(() => {
+    onScroll()
+    const el = rowRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(onScroll)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [p.fn, p.layout])
   const key = (k: LayoutKey, i: number) => {
     const long = longOf(k)
     const onLong = long ? () => p.onSteps(long) : undefined

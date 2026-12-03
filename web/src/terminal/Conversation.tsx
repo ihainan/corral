@@ -5533,7 +5533,7 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
     <StatusItem title={title} onClick={() => openSettingsModal('subscriptions')}>
       <span className={'wb-quota' + (failed ? ' is-stale' : '')}>
         <span className="wb-quota-label">
-          {t('wb.quotaLabel')}
+          <span className="wb-quota-label-text">{t('wb.quotaLabel')}</span>
           <AgentIcon program={codex ? 'codex' : 'agent' in of && of.agent === 'agy' ? 'antigravity' : 'claude'} size={12} bare />
         </span>
         {wins.map(([name, used, end]) => (
@@ -7423,7 +7423,7 @@ function Picker({ rows, onClose, searchFirst, showHintBanner = true, openTaskIds
             </button>
           </div>
         )}
-        <AgentList rows={rows} placed={first} onPicked={onClose} showSearch={searchFirst || !isTouchOnly} compact showNew showHintBanner={showHintBanner} highlightCurrent openTaskIds={openTaskIds} />
+        <AgentList rows={rows} menus placed={first} onPicked={onClose} showSearch={searchFirst || !isTouchOnly} compact showNew showHintBanner={showHintBanner} highlightCurrent openTaskIds={openTaskIds} />
         {!isTouchOnly && (
           <div className="convo-picker-foot" aria-hidden="true">
             <span>
