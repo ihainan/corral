@@ -331,8 +331,9 @@ export function sortChildren(kids: ConvoListRow[]): ConvoListRow[] {
 
 // Preserves the last-turn API failure marker across `done` -> `idle` (after the
 // user views the failed agent) until the agent runs again or leaves failed
-// state, so failed children are never miscounted as completed or folded into
-// idle rows. (Unread red-dot styling in agentStatusMark checks `done` separately.)
+// state, so failed children are never miscounted as completed and stay counted
+// as failed when folded. (Unread red-dot styling in agentStatusMark checks
+// `done` separately.)
 export function rowFailedOf(
   r: { lost?: boolean; bg?: string; a: { failed?: string } },
   st: string,
@@ -340,10 +341,11 @@ export function rowFailedOf(
   return (!r.lost && !r.bg && (st === 'done' || st === 'idle') && r.a.failed) || undefined
 }
 
-// Idle/ended child row folding under an expanded parent: ALL idle/done
-// non-current, non-split, non-pinned, non-failed, non-working, non-blocked
-// subagent children and ALL normally ended (non-failed, non-open) background
-// tasks fold immediately into one expandable row (keep 0 outside).
+// Idle/ended child row folding under an expanded parent: ALL idle/done/failed
+// non-current, non-split, non-pinned, non-working, non-blocked subagent
+// children and ALL ended (including failed, non-open) background tasks fold
+// immediately into one expandable row (keep 0 outside), surfacing failure
+// counts on the fold row.
 export const IDLE_CHILDREN_KEEP = 0
 
 export const idleFoldKey = (parentKey: string) => `idle-fold:${parentKey}`
@@ -352,7 +354,6 @@ export function isFoldableIdleChild(r: ConvoListRow): boolean {
   if (r.current || r.inSplit || pinned(r)) return false
   if (isLiveBlocked(r) || isStaleBlocked(r)) return false
   if (working(r) || hasRunningBgWork(r)) return false
-  if (r.failed) return false
   const st = groupStatus(r)
   return st === 'idle' || st === 'done'
 }
@@ -439,6 +440,14 @@ function toTaskIdSet(ids?: ReadonlySet<string> | readonly string[]): ReadonlySet
 export const isFoldableChildEntry = (e: ChildRowEntry, openTaskIds?: ReadonlySet<string> | readonly string[]): boolean =>
   e.kind === 'row' ? isFoldableIdleChild(e.row) : isFoldableIdleTask(e.task, openTaskIds)
 
+export function isFailedTask(x: RowTask): boolean {
+  return x.live === false && (x.status === 'failed' || (x.code !== undefined && x.code !== 0))
+}
+
+export function isFailedChildEntry(e: ChildRowEntry): boolean {
+  return e.kind === 'task' ? isFailedTask(e.task) : !e.row.lost && !!e.row.failed
+}
+
 const childEntryFoldRecency = (e: ChildRowEntry): number =>
   e.kind === 'row' ? rowFoldRecency(e.row) : taskFoldRecency(e.task)
 
@@ -464,6 +473,74 @@ export function idleFoldLabelKey(
   return total === 1 ? 'convo.lineage.idleFold1' : 'convo.lineage.idleFold'
 }
 
+export type IdleFoldTranslator = (key: I18nKey, params?: Record<string, string | number>) => string
+
+export interface IdleFoldLabel {
+  main: string
+  failed?: string
+  ariaLabel: string
+}
+
+export function formatIdleFoldLabel(
+  cmdCount: number,
+  agentCount: number,
+  expanded: boolean,
+  tr: IdleFoldTranslator,
+  endedTaskAgentCount = 0,
+  failedCount = 0,
+): IdleFoldLabel {
+  const total = cmdCount + agentCount + endedTaskAgentCount
+  if (total <= 0) return { main: '', ariaLabel: '' }
+  const failed = Math.max(0, Math.min(failedCount, total))
+  const kind: 'cmds' | 'mixed' | 'agents' =
+    cmdCount > 0 && agentCount === 0 && endedTaskAgentCount === 0
+      ? 'cmds'
+      : endedTaskAgentCount > 0 || (cmdCount > 0 && agentCount > 0)
+        ? 'mixed'
+        : 'agents'
+
+  if (expanded) {
+    let key: I18nKey
+    if (failed === total) {
+      if (kind === 'cmds') key = total === 1 ? 'convo.lineage.idleFoldCmdsFailedLess1' : 'convo.lineage.idleFoldCmdsFailedLess'
+      else if (kind === 'mixed') key = total === 1 ? 'convo.lineage.idleFoldMixedFailedLess1' : 'convo.lineage.idleFoldMixedFailedLess'
+      else key = total === 1 ? 'convo.lineage.idleFoldSubsFailedLess1' : 'convo.lineage.idleFoldSubsFailedLess'
+    } else if (kind === 'agents' && failed > 0) {
+      key = 'convo.lineage.idleFoldSubsEndedLess'
+    } else {
+      key = idleFoldLabelKey(cmdCount, agentCount, true, endedTaskAgentCount)
+    }
+    const main = tr(key)
+    return { main, ariaLabel: main }
+  }
+
+  if (failed === 0) {
+    const main = tr(idleFoldLabelKey(cmdCount, agentCount, false, endedTaskAgentCount), { n: total })
+    return { main, ariaLabel: main }
+  }
+
+  if (failed === total) {
+    let key: I18nKey
+    if (kind === 'cmds') key = total === 1 ? 'convo.lineage.idleFoldCmdsFailed1' : 'convo.lineage.idleFoldCmdsFailed'
+    else if (kind === 'mixed') key = total === 1 ? 'convo.lineage.idleFoldMixedFailed1' : 'convo.lineage.idleFoldMixedFailed'
+    else key = total === 1 ? 'convo.lineage.idleFoldSubsFailed1' : 'convo.lineage.idleFoldSubsFailed'
+    const failedText = tr(key, { n: total })
+    return { main: '', failed: failedText, ariaLabel: failedText }
+  }
+
+  const baseKey: I18nKey =
+    kind === 'cmds'
+      ? 'convo.lineage.idleFoldCmds'
+      : kind === 'mixed'
+        ? 'convo.lineage.idleFoldMixed'
+        : 'convo.lineage.idleFoldSubsEnded'
+  const main = tr(baseKey, { n: total }) + tr('convo.lineage.idleFoldFailSep')
+  const failedKey: I18nKey =
+    kind === 'cmds' ? 'convo.lineage.idleFoldCmdsFailedPart' : 'convo.lineage.idleFoldItemsFailedPart'
+  const failedText = tr(failedKey, { n: failed })
+  return { main, failed: failedText, ariaLabel: main + failedText }
+}
+
 export function splitIdleChildEntries(
   entries: readonly ChildRowEntry[],
   expanded: boolean,
@@ -475,19 +552,23 @@ export function splitIdleChildEntries(
   foldedCmdCount: number
   foldedAgentCount: number
   foldedTaskAgentCount: number
+  foldedFailedCount: number
   collapsibleCmdCount: number
   collapsibleAgentCount: number
   collapsibleTaskAgentCount: number
+  collapsibleFailedCount: number
   foldableCount: number
   foldableCmdCount: number
   foldableAgentCount: number
   foldableTaskAgentCount: number
+  foldableFailedCount: number
 } {
   const openSet = toTaskIdSet(opts?.openTaskIds)
   const foldables: { index: number; recency: number }[] = []
   let foldableCmdCount = 0
   let foldableAgentCount = 0
   let foldableTaskAgentCount = 0
+  let foldableFailedCount = 0
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i]
     if (!isFoldableChildEntry(e, openSet)) continue
@@ -495,6 +576,7 @@ export function splitIdleChildEntries(
     if (isCmdChildEntry(e)) foldableCmdCount++
     else if (isEndedTaskAgentEntry(e)) foldableTaskAgentCount++
     else foldableAgentCount++
+    if (isFailedChildEntry(e)) foldableFailedCount++
   }
   const foldableCount = foldables.length
   if (foldableCount <= IDLE_CHILDREN_KEEP) {
@@ -505,13 +587,16 @@ export function splitIdleChildEntries(
       foldedCmdCount: 0,
       foldedAgentCount: 0,
       foldedTaskAgentCount: 0,
+      foldedFailedCount: 0,
       collapsibleCmdCount: 0,
       collapsibleAgentCount: 0,
       collapsibleTaskAgentCount: 0,
+      collapsibleFailedCount: 0,
       foldableCount,
       foldableCmdCount,
       foldableAgentCount,
       foldableTaskAgentCount,
+      foldableFailedCount,
     }
   }
   const keepIdx = pickNewestFoldableIndices(foldables, IDLE_CHILDREN_KEEP)
@@ -520,6 +605,7 @@ export function splitIdleChildEntries(
   let collapsibleCmdCount = 0
   let collapsibleAgentCount = 0
   let collapsibleTaskAgentCount = 0
+  let collapsibleFailedCount = 0
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i]
     if (!isFoldableChildEntry(e, openSet) || keepIdx.has(i)) {
@@ -528,6 +614,7 @@ export function splitIdleChildEntries(
       if (isCmdChildEntry(e)) collapsibleCmdCount++
       else if (isEndedTaskAgentEntry(e)) collapsibleTaskAgentCount++
       else collapsibleAgentCount++
+      if (isFailedChildEntry(e)) collapsibleFailedCount++
       if (!expanded) folded.push(e)
       else visible.push(e)
     }
@@ -539,22 +626,23 @@ export function splitIdleChildEntries(
     foldedCmdCount: expanded ? 0 : collapsibleCmdCount,
     foldedAgentCount: expanded ? 0 : collapsibleAgentCount,
     foldedTaskAgentCount: expanded ? 0 : collapsibleTaskAgentCount,
+    foldedFailedCount: expanded ? 0 : collapsibleFailedCount,
     collapsibleCmdCount,
     collapsibleAgentCount,
     collapsibleTaskAgentCount,
+    collapsibleFailedCount,
     foldableCount,
     foldableCmdCount,
     foldableAgentCount,
     foldableTaskAgentCount,
+    foldableFailedCount,
   }
 }
 
-// Normally ended background child tasks (live === false) fold immediately once
-// finished, except failed tasks (status === 'failed' or non-zero exit code) and
-// tasks currently opened in the detail panel.
+// Ended background child tasks (live === false), including failed ones, fold
+// immediately once finished, except tasks currently opened in the detail panel.
 export function isFoldableIdleTask(x: RowTask, openTaskIds?: ReadonlySet<string> | readonly string[]): boolean {
   if (x.live !== false) return false
-  if (x.status === 'failed' || (x.code !== undefined && x.code !== 0)) return false
   const openSet = toTaskIdSet(openTaskIds)
   if (openSet?.has(x.id)) return false
   return true
@@ -565,7 +653,7 @@ export function splitIdleChildRows(
   tasks: readonly RowTask[],
   expanded: boolean,
   opts?: IdleFoldOpts,
-): { visibleTasks: RowTask[]; visibleKids: ConvoListRow[]; foldedCount: number; foldableCount: number } {
+): { visibleTasks: RowTask[]; visibleKids: ConvoListRow[]; foldedCount: number; foldedFailedCount: number; foldableCount: number } {
   const entries: ChildRowEntry[] = [
     ...tasks.map((task): ChildRowEntry => ({ kind: 'task', task })),
     ...kids.map((row): ChildRowEntry => ({ kind: 'row', row })),
@@ -577,7 +665,13 @@ export function splitIdleChildRows(
     if (e.kind === 'task') visibleTasks.push(e.task)
     else visibleKids.push(e.row)
   }
-  return { visibleTasks, visibleKids, foldedCount: res.foldedCount, foldableCount: res.foldableCount }
+  return {
+    visibleTasks,
+    visibleKids,
+    foldedCount: res.foldedCount,
+    foldedFailedCount: res.foldedFailedCount,
+    foldableCount: res.foldableCount,
+  }
 }
 
 // Mobile (< 760px) flat-list parent progress badge ("Subagents done/total").

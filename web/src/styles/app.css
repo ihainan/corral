@@ -1739,6 +1739,7 @@ details.adv > .form { margin-top: 16px; }
 .scard-bg-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--accent-text, var(--accent)); }
 .scard-bg-fold { color: var(--fg-3); font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; }
 .scard-bg-fold:hover { color: var(--fg-2); }
+.scard-bg-fold-failed { color: var(--danger); }
 .scard-inspect { display: flex; flex-direction: column; gap: 6px; padding: 4px 10px 2px; }
 .scard-inspect-meta { display: flex; flex-wrap: wrap; gap: 4px; }
 .scard-chip {

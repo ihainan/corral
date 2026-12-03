@@ -20,7 +20,7 @@ import { copyText, Dialog, DialogHead } from '../components/ui'
 import { duration } from './convoTime'
 import { AgentIcon } from './agentIcons'
 import type { ConvoTask } from './conversation'
-import { IDLE_CHILDREN_KEEP, idleFoldLabelKey, mergeAndSortChildren, splitIdleChildEntries, type ChildRowEntry, type RowCmds, type RowTask } from './agentOrder'
+import { formatIdleFoldLabel, IDLE_CHILDREN_KEEP, mergeAndSortChildren, splitIdleChildEntries, type ChildRowEntry, type RowCmds, type RowTask } from './agentOrder'
 import {
   createPaneEnvRevealState,
   envCopyValue,
@@ -332,6 +332,26 @@ export function BgTasksList({
   )
   const foldedCount = endedSplit.foldedCount
   const canCollapseEnded = endedOpen && endedSplit.foldableCount > IDLE_CHILDREN_KEEP
+  const foldLabel =
+    foldedCount > 0 || canCollapseEnded
+      ? canCollapseEnded
+        ? formatIdleFoldLabel(
+            endedSplit.collapsibleCmdCount,
+            endedSplit.collapsibleAgentCount,
+            true,
+            t,
+            endedSplit.collapsibleTaskAgentCount,
+            endedSplit.collapsibleFailedCount,
+          )
+        : formatIdleFoldLabel(
+            endedSplit.foldedCmdCount,
+            endedSplit.foldedAgentCount,
+            false,
+            t,
+            endedSplit.foldedTaskAgentCount,
+            endedSplit.foldedFailedCount,
+          )
+      : null
   const renderMain = (x: RowTask) =>
     x.kind === 'cmd' && (!x.name || (x.cmd && x.name === x.cmd)) ? (
       <code className="scard-one scard-cmd">{x.cmd || x.name || t('convo.bgCmd')}</code>
@@ -379,18 +399,18 @@ export function BgTasksList({
           {renderMain(x)}
         </Row>
       ))}
-      {(foldedCount > 0 || canCollapseEnded) && (
+      {foldLabel && (
         <button
           type="button"
           className="scard-toggle scard-bg-fold"
           aria-expanded={canCollapseEnded}
+          aria-label={foldLabel.ariaLabel}
           onClick={() => setEndedOpen((v) => !v)}
         >
           {canCollapseEnded ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
           <span>
-            {canCollapseEnded
-              ? t(idleFoldLabelKey(endedSplit.collapsibleCmdCount, endedSplit.collapsibleAgentCount, true, endedSplit.collapsibleTaskAgentCount))
-              : t(idleFoldLabelKey(endedSplit.foldedCmdCount, endedSplit.foldedAgentCount, false, endedSplit.foldedTaskAgentCount), { n: foldedCount })}
+            {foldLabel.main}
+            {foldLabel.failed && <span className="scard-bg-fold-failed">{foldLabel.failed}</span>}
           </span>
         </button>
       )}

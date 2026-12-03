@@ -2721,6 +2721,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   flex: 1 1 auto; min-width: 0; font-weight: 400;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+.convo-idle-fold-failed { color: var(--term-danger-text, var(--danger)); }
 .convo-list-item.is-child.is-single > .convo-list-row { align-items: center; }
 .convo-list-item.is-child.is-single .convo-list-line { align-items: center; }
 .convo-list-item.is-child.is-single > .convo-list-actions { top: 2px; right: 4px; }

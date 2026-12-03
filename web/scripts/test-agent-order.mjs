@@ -385,11 +385,14 @@ assert.equal(labels.get('~'), '~')
   ]
   // Progress MUST NOT count readFailed as completed: 3 idle done out of 4 total.
   assert.deepEqual(childProgressOf([readFailed, ...idleKids], 0), { done: 3, total: 4 })
-  // Read failed child MUST NOT be foldable into idle children; ALL 3 idle children fold immediately (IDLE_CHILDREN_KEEP = 0).
-  assert.equal(isFoldableIdleChild(readFailed), false)
+  // Read failed child folds immediately with idle children (IDLE_CHILDREN_KEEP = 0) while preserving its failed count.
+  assert.equal(isFoldableIdleChild(readFailed), true)
   const sp = splitIdleChildren([readFailed, ...idleKids], false)
-  assert.deepEqual(sp.visible.map((r) => r.key), ['f1'])
-  assert.deepEqual(sp.folded.map((r) => r.key), ['i1', 'i2', 'i3'])
+  assert.deepEqual(sp.visible.map((r) => r.key), [])
+  assert.deepEqual(sp.folded.map((r) => r.key), ['f1', 'i1', 'i2', 'i3'])
+  const spEntries = splitIdleChildEntries([readFailed, ...idleKids].map((r) => ({ kind: 'row', row: r })), false)
+  assert.equal(spEntries.foldedCount, 4)
+  assert.equal(spEntries.foldedFailedCount, 1)
 }
 
 // 15. fix8_inSplit_child_never_folded_or_hidden

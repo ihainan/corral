@@ -12,13 +12,21 @@ function loadTs(rel) {
   return import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
 }
 
+if (typeof globalThis.navigator === 'undefined') {
+  Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' }, configurable: true })
+}
+
+const i18n = await loadTs('../src/i18n.ts')
 const order = await loadTs('../src/terminal/agentOrder.ts')
 const side = await loadTs('../src/terminal/sideState.ts')
 const {
   IDLE_CHILDREN_KEEP,
+  formatIdleFoldLabel,
   hasRunningBgWork,
   idleFoldLabelKey,
   isChildCompleted,
+  isFailedChildEntry,
+  isFailedTask,
   isFoldableIdleChild,
   isFoldableIdleTask,
   mergeAndSortChildren,
@@ -88,7 +96,7 @@ const NOW = Date.parse('2026-12-03T10:00:00.000Z')
   assert.deepEqual(subOnly.folded.map((r) => r.key), ['sub-1s'])
 }
 
-// 2. Failed tasks and failed subagents NEVER fold (status === 'failed' OR non-zero exit code)
+// 2. Failed tasks (cmd / CLI agent) and failed subagents fold IMMEDIATELY and are counted as failed
 {
   const failedByStatus = {
     kind: 'cmd',
@@ -135,50 +143,85 @@ const NOW = Date.parse('2026-12-03T10:00:00.000Z')
     live: false,
   }
   const failedSub = makeRow({ key: 'sub-fail', title: 'Rate limited sub', status: 'idle', failed: 'rate_limit' })
+  const failedSubCurrent = makeRow({ key: 'sub-fail-cur', title: 'Open failed sub', status: 'idle', failed: 'rate_limit', current: true })
+  const failedSubSplit = makeRow({ key: 'sub-fail-split', title: 'Split failed sub', status: 'done', failed: 'timeout', inSplit: true })
+  const failedSubPinned = makeRow({ key: 'sub-fail-pin', title: 'Pinned failed sub', status: 'idle', failed: 'rate_limit', pinned: 0 })
 
-  assert.equal(isFoldableIdleTask(failedByStatus), false)
-  assert.equal(isFoldableIdleTask(failedByCode), false)
-  assert.equal(isFoldableIdleTask(failedCli), false)
+  assert.equal(isFailedTask(failedByStatus), true)
+  assert.equal(isFailedTask(failedByCode), true)
+  assert.equal(isFailedTask(failedCli), true)
+  assert.equal(isFailedTask(okCmd), false)
+  assert.equal(isFailedTask(stoppedCmd), false)
+  assert.equal(isFailedChildEntry({ kind: 'row', row: failedSub }), true)
+
+  assert.equal(isFoldableIdleTask(failedByStatus), true)
+  assert.equal(isFoldableIdleTask(failedByCode), true)
+  assert.equal(isFoldableIdleTask(failedCli), true)
   assert.equal(isFoldableIdleTask(okCmd), true)
   assert.equal(isFoldableIdleTask(stoppedCmd), true)
-  assert.equal(isFoldableIdleChild(failedSub), false)
+  assert.equal(isFoldableIdleChild(failedSub), true)
+  assert.equal(isFoldableIdleChild(failedSubCurrent), false, 'current failed subagent must not fold')
+  assert.equal(isFoldableIdleChild(failedSubSplit), false, 'in-split failed subagent must not fold')
+  assert.equal(isFoldableIdleChild(failedSubPinned), false, 'pinned failed subagent must not fold')
 
   const res = splitIdleChildEntries(
-    mergeAndSortChildren([failedSub], [failedByStatus, failedByCode, failedCli, okCmd, stoppedCmd]),
+    mergeAndSortChildren(
+      [failedSub, failedSubCurrent, failedSubSplit, failedSubPinned],
+      [failedByStatus, failedByCode, failedCli, okCmd, stoppedCmd],
+    ),
     false,
   )
   assert.deepEqual(
     res.visible.map((e) => (e.kind === 'row' ? e.row.key : e.task.id)).sort(),
-    ['fail-cli', 'fail-code', 'fail-status', 'sub-fail'],
-    'all failed tasks and failed subagents must stay visible outside the fold',
+    ['sub-fail-cur', 'sub-fail-pin', 'sub-fail-split'],
+    'only current/split/pinned failed subagents stay outside the fold',
   )
   assert.deepEqual(
-    res.folded.map((e) => e.task.id).sort(),
-    ['ok-1', 'stop-1'],
-    'only non-failed ended tasks fold',
+    res.folded.map((e) => (e.kind === 'row' ? e.row.key : e.task.id)).sort(),
+    ['fail-cli', 'fail-code', 'fail-status', 'ok-1', 'stop-1', 'sub-fail'],
+    'all failed and normal ended tasks/subagents fold immediately',
+  )
+  assert.equal(res.foldedCount, 6)
+  assert.equal(res.foldedFailedCount, 4)
+  assert.equal(res.collapsibleFailedCount, 4)
+  assert.equal(res.foldableFailedCount, 4)
+
+  // Parent chip count remains 0 (failed items are still never counted in parent chip)
+  assert.equal(
+    parentChildCounts(
+      { tasks: [failedByStatus, failedByCode, failedCli, okCmd, stoppedCmd] },
+      [failedSub],
+    ).count,
+    0,
   )
 }
 
-// 3. Currently open ended task MUST NOT fold while open; closing it folds it immediately
+// 3. Currently open ended OR failed task MUST NOT fold while open; closing it folds it immediately
 {
   const e1 = { kind: 'cmd', id: 'open-ended', name: '后台跑Neon实现评审', status: 'done', code: 0, endedAt: NOW - 1800_000, live: false }
   const e2 = { kind: 'cmd', id: 'other-ended', name: '重跑GPT对抗式审查', status: 'done', code: 0, endedAt: NOW - 1680_000, live: false }
-  const openSet = new Set(['open-ended'])
+  const f1 = { kind: 'cmd', id: 'open-failed', name: 'Failed build', status: 'failed', code: 1, endedAt: NOW - 60_000, live: false }
+  const f2 = { kind: 'cmd', id: 'closed-failed', name: 'Failed test', status: 'failed', code: 2, endedAt: NOW - 30_000, live: false }
+  const openSet = new Set(['open-ended', 'open-failed'])
 
   assert.equal(isFoldableIdleTask(e1, openSet), false, 'currently open ended command must not fold')
   assert.equal(isFoldableIdleTask(e2, openSet), true, 'other ended command still folds')
+  assert.equal(isFoldableIdleTask(f1, openSet), false, 'currently open failed command must not fold')
+  assert.equal(isFoldableIdleTask(f2, openSet), true, 'non-open failed command folds immediately')
 
-  const entries = mergeAndSortChildren([], [e1, e2])
+  const entries = mergeAndSortChildren([], [e1, e2, f1, f2])
   const whileOpen = splitIdleChildEntries(entries, false, { openTaskIds: openSet })
-  assert.deepEqual(whileOpen.visible.map((e) => e.task.id), ['open-ended'])
-  assert.deepEqual(whileOpen.folded.map((e) => e.task.id), ['other-ended'])
-  assert.equal(whileOpen.foldedCount, 1)
+  assert.deepEqual(whileOpen.visible.map((e) => e.task.id).sort(), ['open-ended', 'open-failed'])
+  assert.deepEqual(whileOpen.folded.map((e) => e.task.id).sort(), ['closed-failed', 'other-ended'])
+  assert.equal(whileOpen.foldedCount, 2)
+  assert.equal(whileOpen.foldedFailedCount, 1)
 
-  // Closing the detail panel immediately folds both
+  // Closing the detail panel immediately folds all 4 (2 failed)
   const afterClose = splitIdleChildEntries(entries, false)
   assert.deepEqual(afterClose.visible, [])
-  assert.deepEqual(afterClose.folded.map((e) => e.task.id).sort(), ['open-ended', 'other-ended'])
-  assert.equal(afterClose.foldedCount, 2)
+  assert.deepEqual(afterClose.folded.map((e) => e.task.id).sort(), ['closed-failed', 'open-ended', 'open-failed', 'other-ended'])
+  assert.equal(afterClose.foldedCount, 4)
+  assert.equal(afterClose.foldedFailedCount, 2)
 }
 
 // 4. Multiple ended tasks + non-foldable states (running, waiting/blocked, current, split, pinned)
@@ -377,7 +420,7 @@ const NOW = Date.parse('2026-12-03T10:00:00.000Z')
   assert.equal(parentChildCounts({}, [staleLost]).count, 0)
 }
 
-// 8. Nested subagent's own ended commands fold via splitIdleChildEntries (and respect openTaskIds & failed)
+// 8. Nested subagent's own ended AND failed commands fold via splitIdleChildEntries (and respect openTaskIds)
 {
   const nestedTasks = [
     { kind: 'cmd', id: 'n-live', name: 'Nested watch', live: true, since: NOW - 120_000 },
@@ -387,17 +430,48 @@ const NOW = Date.parse('2026-12-03T10:00:00.000Z')
   ]
   const nestedEntries = mergeAndSortChildren([], nestedTasks)
   const foldedNested = splitIdleChildEntries(nestedEntries, false)
-  assert.deepEqual(foldedNested.visible.map((e) => e.task.id), ['n-live', 'n-fail'])
-  assert.deepEqual(foldedNested.folded.map((e) => e.task.id), ['n-done-1', 'n-done-2'])
-  assert.equal(
-    idleFoldLabelKey(foldedNested.foldedCmdCount, foldedNested.foldedAgentCount, false, foldedNested.foldedTaskAgentCount),
-    'convo.lineage.idleFoldCmds',
+  assert.deepEqual(foldedNested.visible.map((e) => e.task.id), ['n-live'])
+  assert.deepEqual(foldedNested.folded.map((e) => e.task.id).sort(), ['n-done-1', 'n-done-2', 'n-fail'])
+  assert.equal(foldedNested.foldedCount, 3)
+  assert.equal(foldedNested.foldedCmdCount, 3)
+  assert.equal(foldedNested.foldedFailedCount, 1)
+
+  i18n.setLang('zh-CN')
+  assert.deepEqual(
+    formatIdleFoldLabel(
+      foldedNested.foldedCmdCount,
+      foldedNested.foldedAgentCount,
+      false,
+      i18n.t,
+      foldedNested.foldedTaskAgentCount,
+      foldedNested.foldedFailedCount,
+    ),
+    { main: '3 条已结束的命令，', failed: '1 条失败', ariaLabel: '3 条已结束的命令，1 条失败' },
+  )
+  i18n.setLang('en')
+  assert.deepEqual(
+    formatIdleFoldLabel(
+      foldedNested.foldedCmdCount,
+      foldedNested.foldedAgentCount,
+      false,
+      i18n.t,
+      foldedNested.foldedTaskAgentCount,
+      foldedNested.foldedFailedCount,
+    ),
+    { main: '3 finished commands, ', failed: '1 failed', ariaLabel: '3 finished commands, 1 failed' },
   )
 
-  // Opening n-done-1 keeps it outside the fold; closing folds both
-  const openNested = splitIdleChildEntries(nestedEntries, false, { openTaskIds: new Set(['n-done-1']) })
-  assert.deepEqual(openNested.visible.map((e) => e.task.id), ['n-live', 'n-done-1', 'n-fail'])
-  assert.deepEqual(openNested.folded.map((e) => e.task.id), ['n-done-2'])
+  // Opening n-fail keeps it outside the fold; closing folds it back in
+  const openNestedFail = splitIdleChildEntries(nestedEntries, false, { openTaskIds: new Set(['n-fail']) })
+  assert.deepEqual(openNestedFail.visible.map((e) => e.task.id).sort(), ['n-fail', 'n-live'])
+  assert.deepEqual(openNestedFail.folded.map((e) => e.task.id).sort(), ['n-done-1', 'n-done-2'])
+  assert.equal(openNestedFail.foldedFailedCount, 0)
+
+  // Opening n-done-1 keeps it outside the fold; n-fail + n-done-2 remain folded with 1 failed
+  const openNestedDone = splitIdleChildEntries(nestedEntries, false, { openTaskIds: new Set(['n-done-1']) })
+  assert.deepEqual(openNestedDone.visible.map((e) => e.task.id).sort(), ['n-done-1', 'n-live'])
+  assert.deepEqual(openNestedDone.folded.map((e) => e.task.id).sort(), ['n-done-2', 'n-fail'])
+  assert.equal(openNestedDone.foldedFailedCount, 1)
 }
 
 // 9. Theoretical item: ended (live: false) CLI sub-tasks use "finished item(s)" label, NOT "idle subagent(s)"
@@ -440,10 +514,176 @@ const NOW = Date.parse('2026-12-03T10:00:00.000Z')
   )
 }
 
-// 10. UI wiring guards: shared openTaskIds across split panes, uniform AgentList check, and nested child task folding
+// 10. Fold row labels with failure counts (zh-CN & en, singular/plural, partial & all-failed, collapsed & expanded)
+{
+  // Chinese
+  i18n.setLang('zh-CN')
+  assert.deepEqual(formatIdleFoldLabel(1, 0, false, i18n.t, 0, 0), {
+    main: '1 条已结束的命令',
+    ariaLabel: '1 条已结束的命令',
+  })
+  assert.deepEqual(formatIdleFoldLabel(5, 0, false, i18n.t, 0, 1), {
+    main: '5 条已结束的命令，',
+    failed: '1 条失败',
+    ariaLabel: '5 条已结束的命令，1 条失败',
+  })
+  assert.deepEqual(formatIdleFoldLabel(5, 0, false, i18n.t, 0, 2), {
+    main: '5 条已结束的命令，',
+    failed: '2 条失败',
+    ariaLabel: '5 条已结束的命令，2 条失败',
+  })
+  assert.deepEqual(formatIdleFoldLabel(1, 0, false, i18n.t, 0, 1), {
+    main: '',
+    failed: '1 条失败的命令',
+    ariaLabel: '1 条失败的命令',
+  })
+  assert.deepEqual(formatIdleFoldLabel(3, 0, false, i18n.t, 0, 3), {
+    main: '',
+    failed: '3 条失败的命令',
+    ariaLabel: '3 条失败的命令',
+  })
+  assert.deepEqual(formatIdleFoldLabel(2, 1, false, i18n.t, 0, 1), {
+    main: '3 个已结束的子项，',
+    failed: '其中 1 个失败',
+    ariaLabel: '3 个已结束的子项，其中 1 个失败',
+  })
+  assert.deepEqual(formatIdleFoldLabel(0, 0, false, i18n.t, 1, 1), {
+    main: '',
+    failed: '1 个失败的子项',
+    ariaLabel: '1 个失败的子项',
+  })
+  assert.deepEqual(formatIdleFoldLabel(1, 1, false, i18n.t, 0, 2), {
+    main: '',
+    failed: '2 个失败的子项',
+    ariaLabel: '2 个失败的子项',
+  })
+  assert.deepEqual(formatIdleFoldLabel(0, 3, false, i18n.t, 0, 1), {
+    main: '3 个已结束的子智能体，',
+    failed: '其中 1 个失败',
+    ariaLabel: '3 个已结束的子智能体，其中 1 个失败',
+  })
+  assert.deepEqual(formatIdleFoldLabel(0, 1, false, i18n.t, 0, 1), {
+    main: '',
+    failed: '1 个失败的子智能体',
+    ariaLabel: '1 个失败的子智能体',
+  })
+  assert.deepEqual(formatIdleFoldLabel(0, 2, false, i18n.t, 0, 2), {
+    main: '',
+    failed: '2 个失败的子智能体',
+    ariaLabel: '2 个失败的子智能体',
+  })
+  // Expanded in Chinese
+  assert.deepEqual(formatIdleFoldLabel(1, 0, true, i18n.t, 0, 1), {
+    main: '收起失败的命令',
+    ariaLabel: '收起失败的命令',
+  })
+  assert.deepEqual(formatIdleFoldLabel(5, 0, true, i18n.t, 0, 1), {
+    main: '收起已结束的命令',
+    ariaLabel: '收起已结束的命令',
+  })
+  assert.deepEqual(formatIdleFoldLabel(0, 3, true, i18n.t, 0, 1), {
+    main: '收起已结束的子智能体',
+    ariaLabel: '收起已结束的子智能体',
+  })
+  assert.deepEqual(formatIdleFoldLabel(0, 2, true, i18n.t, 0, 2), {
+    main: '收起失败的子智能体',
+    ariaLabel: '收起失败的子智能体',
+  })
+
+  // English
+  i18n.setLang('en')
+  assert.deepEqual(formatIdleFoldLabel(1, 0, false, i18n.t, 0, 0), {
+    main: '1 finished command',
+    ariaLabel: '1 finished command',
+  })
+  assert.deepEqual(formatIdleFoldLabel(5, 0, false, i18n.t, 0, 1), {
+    main: '5 finished commands, ',
+    failed: '1 failed',
+    ariaLabel: '5 finished commands, 1 failed',
+  })
+  assert.deepEqual(formatIdleFoldLabel(5, 0, false, i18n.t, 0, 2), {
+    main: '5 finished commands, ',
+    failed: '2 failed',
+    ariaLabel: '5 finished commands, 2 failed',
+  })
+  assert.deepEqual(formatIdleFoldLabel(1, 0, false, i18n.t, 0, 1), {
+    main: '',
+    failed: '1 failed command',
+    ariaLabel: '1 failed command',
+  })
+  assert.deepEqual(formatIdleFoldLabel(3, 0, false, i18n.t, 0, 3), {
+    main: '',
+    failed: '3 failed commands',
+    ariaLabel: '3 failed commands',
+  })
+  assert.deepEqual(formatIdleFoldLabel(2, 1, false, i18n.t, 0, 1), {
+    main: '3 finished items, ',
+    failed: '1 failed',
+    ariaLabel: '3 finished items, 1 failed',
+  })
+  assert.deepEqual(formatIdleFoldLabel(0, 0, false, i18n.t, 1, 1), {
+    main: '',
+    failed: '1 failed item',
+    ariaLabel: '1 failed item',
+  })
+  assert.deepEqual(formatIdleFoldLabel(1, 1, false, i18n.t, 0, 2), {
+    main: '',
+    failed: '2 failed items',
+    ariaLabel: '2 failed items',
+  })
+  assert.deepEqual(formatIdleFoldLabel(0, 3, false, i18n.t, 0, 1), {
+    main: '3 finished subagents, ',
+    failed: '1 failed',
+    ariaLabel: '3 finished subagents, 1 failed',
+  })
+  assert.deepEqual(formatIdleFoldLabel(0, 1, false, i18n.t, 0, 1), {
+    main: '',
+    failed: '1 failed subagent',
+    ariaLabel: '1 failed subagent',
+  })
+  assert.deepEqual(formatIdleFoldLabel(0, 2, false, i18n.t, 0, 2), {
+    main: '',
+    failed: '2 failed subagents',
+    ariaLabel: '2 failed subagents',
+  })
+  // Expanded in English (singular & plural)
+  assert.deepEqual(formatIdleFoldLabel(1, 0, true, i18n.t, 0, 1), {
+    main: 'Collapse failed command',
+    ariaLabel: 'Collapse failed command',
+  })
+  assert.deepEqual(formatIdleFoldLabel(2, 0, true, i18n.t, 0, 2), {
+    main: 'Collapse failed commands',
+    ariaLabel: 'Collapse failed commands',
+  })
+  assert.deepEqual(formatIdleFoldLabel(1, 0, true, i18n.t, 1, 2), {
+    main: 'Collapse failed items',
+    ariaLabel: 'Collapse failed items',
+  })
+  assert.deepEqual(formatIdleFoldLabel(0, 0, true, i18n.t, 1, 1), {
+    main: 'Collapse failed item',
+    ariaLabel: 'Collapse failed item',
+  })
+  assert.deepEqual(formatIdleFoldLabel(0, 1, true, i18n.t, 0, 1), {
+    main: 'Collapse failed subagent',
+    ariaLabel: 'Collapse failed subagent',
+  })
+  assert.deepEqual(formatIdleFoldLabel(0, 2, true, i18n.t, 0, 2), {
+    main: 'Collapse failed subagents',
+    ariaLabel: 'Collapse failed subagents',
+  })
+  assert.deepEqual(formatIdleFoldLabel(0, 3, true, i18n.t, 0, 1), {
+    main: 'Collapse finished subagents',
+    ariaLabel: 'Collapse finished subagents',
+  })
+}
+
+// 11. UI wiring guards: shared openTaskIds across split panes, failure-aware fold labels, aria-label, danger text styling
 {
   const convoSrc = readFileSync(fileURLToPath(new URL('../src/terminal/Conversation.tsx', import.meta.url)), 'utf8')
   const cardSrc = readFileSync(fileURLToPath(new URL('../src/terminal/sessionCard.tsx', import.meta.url)), 'utf8')
+  const termCss = readFileSync(fileURLToPath(new URL('../src/styles/terminal.css', import.meta.url)), 'utf8')
+  const appCss = readFileSync(fileURLToPath(new URL('../src/styles/app.css', import.meta.url)), 'utf8')
+  const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
   assert.ok(convoSrc.includes('const visibleOpenTasks = createOpenTaskRegistry()'), 'Conversation.tsx must aggregate openTaskIds across visible panes')
   assert.ok(convoSrc.includes('const openTaskIds = useVisibleOpenTaskIds('), 'ConversationView must subscribe to shared visible openTaskIds')
   assert.ok(convoSrc.includes('openTaskIds={openTaskIds}'), 'ConversationView / AgentSidePane must pass openTaskIds to AgentList/Picker/BgTasksList')
@@ -451,8 +691,39 @@ const NOW = Date.parse('2026-12-03T10:00:00.000Z')
   assert.ok(convoSrc.includes('splitIdleChildEntries(mergedChildren, isIdleOpen, { openTaskIds })'), 'AgentList top-level rows must use shared openTaskIds')
   assert.ok(convoSrc.includes('splitIdleChildEntries(nestedEntries, isNestedIdleOpen, { openTaskIds })'), 'AgentList nested subagent tasks must fold via splitIdleChildEntries with openTaskIds')
   assert.ok(convoSrc.includes('renderIdleFoldRow(r.key, nestedIdleSplit!, canCollapseNested)'), 'AgentList nested subagents must render the ended-items fold row')
+  assert.ok(convoSrc.includes('formatIdleFoldLabel('), 'AgentList fold row must use formatIdleFoldLabel')
+  assert.ok(convoSrc.includes('aria-label={label.ariaLabel}'), 'AgentList fold row must sync aria-label')
+  assert.ok(convoSrc.includes('className="convo-idle-fold-failed"'), 'AgentList fold row must wrap failed segment in danger class')
   assert.ok(cardSrc.includes('splitIdleChildEntries(sortedEnded, endedOpen, { openTaskIds })'), 'BgTasksList must pass openTaskIds into splitIdleChildEntries')
-  assert.ok(cardSrc.includes('endedSplit.foldedTaskAgentCount'), 'BgTasksList must pass foldedTaskAgentCount to idleFoldLabelKey')
+  assert.ok(cardSrc.includes('endedSplit.foldedTaskAgentCount'), 'BgTasksList must pass foldedTaskAgentCount to formatIdleFoldLabel')
+  assert.ok(cardSrc.includes('endedSplit.foldedFailedCount'), 'BgTasksList must pass foldedFailedCount to formatIdleFoldLabel')
+  assert.ok(cardSrc.includes('aria-label={foldLabel.ariaLabel}'), 'BgTasksList fold row must sync aria-label')
+  assert.ok(cardSrc.includes('className="scard-bg-fold-failed"'), 'BgTasksList fold row must wrap failed segment in danger class')
+  assert.ok(termCss.includes('.convo-idle-fold-failed { color: var(--term-danger-text, var(--danger)); }'), 'terminal.css must style failed fold label with danger text token')
+  assert.ok(appCss.includes('.scard-bg-fold-failed { color: var(--danger); }'), 'app.css must style BgTasksList failed fold label with --danger')
+
+  for (const key of [
+    'convo.lineage.idleFoldSubsEnded',
+    'convo.lineage.idleFoldSubsEndedLess',
+    'convo.lineage.idleFoldSubsFailed',
+    'convo.lineage.idleFoldSubsFailed1',
+    'convo.lineage.idleFoldSubsFailedLess',
+    'convo.lineage.idleFoldSubsFailedLess1',
+    'convo.lineage.idleFoldCmdsFailed',
+    'convo.lineage.idleFoldCmdsFailed1',
+    'convo.lineage.idleFoldCmdsFailedLess',
+    'convo.lineage.idleFoldCmdsFailedLess1',
+    'convo.lineage.idleFoldMixedFailed',
+    'convo.lineage.idleFoldMixedFailed1',
+    'convo.lineage.idleFoldMixedFailedLess',
+    'convo.lineage.idleFoldMixedFailedLess1',
+    'convo.lineage.idleFoldFailSep',
+    'convo.lineage.idleFoldCmdsFailedPart',
+    'convo.lineage.idleFoldItemsFailedPart',
+  ]) {
+    const matches = i18nSrc.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g')) ?? []
+    assert.equal(matches.length, 2, `i18n.ts must define ${key} in both zh and en`)
+  }
 }
 
 console.log('test-fold-ended: ok')

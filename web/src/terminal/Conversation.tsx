@@ -9,7 +9,7 @@ import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/Settings'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
-import { allChildrenByParent, asHeld, buildAgentGroups, childProgressOf, dayStart, FOLDED, foldAt, hasRunningBgWork, IDLE_CHILDREN_KEEP, idleFoldKey, idleFoldLabelKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, showMobileChildProgress, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
+import { allChildrenByParent, asHeld, buildAgentGroups, childProgressOf, dayStart, FOLDED, foldAt, formatIdleFoldLabel, hasRunningBgWork, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, showMobileChildProgress, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
 import { resolvePaneHeader } from './agentTabPolicy'
 import { agentStatusMark, buildWorkItems, conversationRunningItems, createOpenTaskRegistry, filterHostCmds, isHostTitleCut, parentChildCounts, parentToggleLabels, resolveAgentBgTasks, resolveBgCmdPanel, shouldKeepBgSheetOpen, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
 import { bgTaskState, formatBgTaskTime, formatBgTaskTipTime } from './bgTaskFormat'
@@ -6152,6 +6152,23 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
           canCollapse: boolean,
         ) => {
           const foldRowKey = idleFoldKey(ownerKey)
+          const label = canCollapse
+            ? formatIdleFoldLabel(
+                split.collapsibleCmdCount,
+                split.collapsibleAgentCount,
+                true,
+                t,
+                split.collapsibleTaskAgentCount,
+                split.collapsibleFailedCount,
+              )
+            : formatIdleFoldLabel(
+                split.foldedCmdCount,
+                split.foldedAgentCount,
+                false,
+                t,
+                split.foldedTaskAgentCount,
+                split.foldedFailedCount,
+              )
           return (
             <div key={foldRowKey} className="convo-list-item is-nested is-child is-single is-idle-fold">
               <button
@@ -6159,6 +6176,8 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                 className={'convo-list-row is-nested is-child is-idle-fold' + (canCollapse ? ' is-open' : '') + (hi === foldRowKey ? ' is-hi' : '')}
                 data-row={foldRowKey}
                 aria-expanded={canCollapse}
+                aria-label={label.ariaLabel}
+                title={label.ariaLabel}
                 onClick={() => {
                   clearRowTip()
                   toggleIdleExpanded(ownerKey)
@@ -6171,9 +6190,8 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                   <ChevronRight size={14} className="convo-idle-fold-chev" aria-hidden="true" />
                 )}
                 <span className="convo-idle-fold-label">
-                  {canCollapse
-                    ? t(idleFoldLabelKey(split.collapsibleCmdCount, split.collapsibleAgentCount, true, split.collapsibleTaskAgentCount))
-                    : t(idleFoldLabelKey(split.foldedCmdCount, split.foldedAgentCount, false, split.foldedTaskAgentCount), { n: split.foldedCount })}
+                  {label.main}
+                  {label.failed && <span className="convo-idle-fold-failed">{label.failed}</span>}
                 </span>
               </button>
             </div>
