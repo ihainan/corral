@@ -515,13 +515,25 @@ const ALL_KEYS = [
   assert.equal(logic.formatSettingValue(auxItems[2], false), '未设置')
   assert.equal(logic.collectSettingsChanges(auxItems, draft).dirtyKeys.length, 0)
 
-  // Invalid URL fails validation (non-http, embedded credentials, or IPv6 zone).
+  // Invalid URL fails validation (non-http, embedded credentials, IPv6 zone, query, or fragment).
   const badUrl = logic.validateSettingDraft(auxItems[0], 'ftp://api.openai.com/v1')
   assert.equal(badUrl.ok, false)
   const credUrl = logic.validateSettingDraft(auxItems[0], 'https://user:pass@api.openai.com/v1')
   assert.equal(credUrl.ok, false)
   const zoneUrl = logic.validateSettingDraft(auxItems[0], 'http://[::1%25lo]:8080/v1')
   assert.equal(zoneUrl.ok, false)
+  const bareQueryUrl = logic.validateSettingDraft(auxItems[0], 'https://api.openai.com/tenant-a/v1?')
+  assert.equal(bareQueryUrl.ok, false)
+  const queryUrl = logic.validateSettingDraft(auxItems[0], 'https://api.openai.com/tenant-a/v1?foo=bar')
+  assert.equal(queryUrl.ok, false)
+  const fragUrl = logic.validateSettingDraft(auxItems[0], 'https://api.openai.com/tenant-a/v1#sec')
+  assert.equal(fragUrl.ok, false)
+  const bareFragUrl = logic.validateSettingDraft(auxItems[0], 'https://api.openai.com/tenant-a/v1#')
+  assert.equal(bareFragUrl.ok, false)
+
+  // AdminSystemSettings marks translate config stale when aux_llm_* settings are saved or reset.
+  const adminPageSrc = readFileSync(fileURLToPath(new URL('../src/pages/AdminSystemSettings.tsx', import.meta.url)), 'utf8')
+  assert.ok(adminPageSrc.includes('markTranslateConfigStale'), 'AdminSystemSettings marks translate config stale on aux_llm changes')
   // Trailing slash normalizes cleanly and does not mark dirty.
   const trailing = logic.collectSettingsChanges(auxItems, { ...draft, aux_llm_base_url: 'https://api.openai.com/v1/' })
   assert.equal(trailing.dirtyKeys.length, 0)

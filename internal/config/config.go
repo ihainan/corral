@@ -813,14 +813,44 @@ func (c *Config) loadAuxLLM() error {
 		if len(raw) > 512 {
 			return fmt.Errorf("CORRAL_AUX_LLM_BASE_URL must be at most 512 characters")
 		}
+		if strings.ContainsAny(raw, "?#") {
+			return fmt.Errorf("CORRAL_AUX_LLM_BASE_URL must not include query string or fragment, got %q", raw)
+		}
 		u, err := url.Parse(raw)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" || u.User != nil {
+		scheme := ""
+		if u != nil {
+			scheme = strings.ToLower(u.Scheme)
+		}
+		if err != nil || (scheme != "http" && scheme != "https") || u.Host == "" || u.Hostname() == "" || u.User != nil {
 			return fmt.Errorf("CORRAL_AUX_LLM_BASE_URL must be an http(s) URL without embedded credentials, got %q", raw)
 		}
-		if strings.Contains(u.Hostname(), "%") {
+		if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+			return fmt.Errorf("CORRAL_AUX_LLM_BASE_URL must not include query string or fragment, got %q", raw)
+		}
+		hostname := strings.ToLower(u.Hostname())
+		if strings.Contains(hostname, "%") {
 			return fmt.Errorf("CORRAL_AUX_LLM_BASE_URL host must not contain an IPv6 zone identifier, got %q", raw)
 		}
-		c.AuxLLMBaseURL = strings.TrimRight(raw, "/")
+		port := u.Port()
+		if port != "" {
+			n, perr := strconv.Atoi(port)
+			if perr != nil || n < 1 || n > 65535 {
+				return fmt.Errorf("CORRAL_AUX_LLM_BASE_URL has invalid port %q", port)
+			}
+			if (scheme == "http" && n == 80) || (scheme == "https" && n == 443) {
+				port = ""
+			} else {
+				port = strconv.Itoa(n)
+			}
+		}
+		host := hostname
+		if strings.Contains(hostname, ":") {
+			host = "[" + hostname + "]"
+		}
+		if port != "" {
+			host += ":" + port
+		}
+		c.AuxLLMBaseURL = scheme + "://" + host + strings.TrimRight(u.EscapedPath(), "/")
 	}
 	if raw := strings.TrimSpace(os.Getenv("CORRAL_AUX_LLM_MODEL")); raw != "" {
 		if len(raw) > 128 {

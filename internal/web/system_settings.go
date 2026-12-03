@@ -285,7 +285,7 @@ func auxKeyFingerprint(apiKey string) string {
 		return "none"
 	}
 	sum := sha256.Sum256([]byte("corral-aux-key-fp:" + apiKey))
-	return hex.EncodeToString(sum[:6])
+	return hex.EncodeToString(sum[:8])
 }
 
 func auxOrgConfigTag(baseURL, model, keyFP string, ver uint64) string {

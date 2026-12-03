@@ -324,6 +324,94 @@ const logic = await import(logicUrl)
   const stAfter = tt.useThoughtTranslation(sampleText, { active: true, priority: true })
   assert.equal(stAfter.status, 'done')
   assert.equal(stAfter.text, '来自新连接B的译文')
+
+  // 5c. Race condition regression: GET A starts (in-flight) -> PUT B completes -> GET A resolves late.
+  //     The stale GET A response MUST be discarded and MUST NOT roll back config from B to A.
+  let resolveGetA
+  const cfgPutB = {
+    ...cfgB,
+    mode: 'summarize',
+    target_lang: 'en',
+    conn_version: 'org:3333333333333333',
+  }
+  const cfgStaleA = {
+    ...cfgA,
+    mode: 'translate',
+    target_lang: 'zh-CN',
+    conn_version: 'org:1111111111111111',
+  }
+  globalThis.__testTranslateApi = (method, path) => {
+    if (method === 'GET' && path === '/api/me/translate') {
+      return new Promise((resolve) => {
+        resolveGetA = resolve
+      })
+    }
+    if (method === 'PUT' && path === '/api/me/translate') {
+      return Promise.resolve(cfgPutB)
+    }
+    throw new Error(`unexpected api ${method} ${path}`)
+  }
+
+  const getAPromise = tt.ensureTranslateConfig(true)
+  assert.ok(typeof resolveGetA === 'function', 'GET A must be in flight')
+  await tt.saveTranslateConfig({ mode: 'summarize', target_lang: 'en' })
+  assert.equal(tt.useTranslateConfig().config.conn_version, cfgPutB.conn_version)
+  assert.equal(tt.useTranslateConfig().config.mode, 'summarize')
+
+  // Now resolve stale GET A late -> must NOT overwrite PUT B!
+  resolveGetA(cfgStaleA)
+  await getAPromise
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(tt.useTranslateConfig().config.conn_version, cfgPutB.conn_version, 'late GET A must not roll back conn_version')
+  assert.equal(tt.useTranslateConfig().config.mode, 'summarize', 'late GET A must not roll back mode')
+  assert.equal(tt.useTranslateConfig().config.target_lang, 'en', 'late GET A must not roll back target_lang')
+
+  // 5d. Lazy refresh for already-open terminals after settings change:
+  //     markTranslateConfigStale() fires NO immediate GET, and the next
+  //     useThoughtTranslation call refreshes /api/me/translate BEFORE POSTing /api/translate/thoughts.
+  const cfgC = {
+    ...cfgPutB,
+    mode: 'translate',
+    target_lang: 'zh-CN',
+    conn_version: 'org:4444444444444444',
+  }
+  const callLog = []
+  globalThis.__testTranslateApi = (method, path) => {
+    callLog.push(`${method} ${path}`)
+    if (method === 'GET' && path === '/api/me/translate') {
+      return Promise.resolve(cfgC)
+    }
+    if (method === 'POST' && path === '/api/translate/thoughts') {
+      return Promise.resolve({
+        target_lang: 'zh-CN',
+        conn_version: cfgC.conn_version,
+        results: [{ hash: 'h2', status: 'ok', text: '懒刷新后的译文C' }],
+      })
+    }
+    throw new Error(`unexpected api ${method} ${path}`)
+  }
+
+  tt.markTranslateConfigStale()
+  assert.deepEqual(callLog, [], 'markTranslateConfigStale must be lazy and issue zero immediate GETs')
+
+  const lazyText = 'Testing lazy config refresh in an open terminal before translating the next thought.'
+  effects.length = 0
+  tt.useThoughtTranslation(lazyText, { active: true, priority: true })
+  for (const fn of effects) fn()
+  await new Promise((r) => setTimeout(r, 20))
+  // First step fetched GET /api/me/translate without sending a premature POST under the stale config.
+  assert.deepEqual(callLog, ['GET /api/me/translate'], 'must refresh config before enqueueing translation')
+  assert.equal(tt.useTranslateConfig().config.conn_version, cfgC.conn_version)
+
+  // Re-render after config refresh now enqueues the thought translation under cfgC.
+  effects.length = 0
+  tt.useThoughtTranslation(lazyText, { active: true, priority: true })
+  for (const fn of effects) fn()
+  await new Promise((r) => setTimeout(r, 20))
+  assert.deepEqual(callLog, ['GET /api/me/translate', 'POST /api/translate/thoughts'])
+  const stLazy = tt.useThoughtTranslation(lazyText, { active: true, priority: true })
+  assert.equal(stLazy.status, 'done')
+  assert.equal(stLazy.text, '懒刷新后的译文C')
 }
 
 console.log('translate settings: all tests passed')

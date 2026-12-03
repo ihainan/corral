@@ -275,6 +275,7 @@ export function validateSettingDraft(item: AdminSettingItem, draftVal: SettingDr
     if (item.key === 'aux_llm_base_url') {
       if (s === '') return { ok: true, value: '' }
       if (s.length > 512) return { ok: false, error: t('admin.sysSettings.err.tooLong') }
+      if (s.includes('?') || s.includes('#')) return { ok: false, error: t('admin.sysSettings.err.url') }
       try {
         const u = new URL(s)
         if (
@@ -282,7 +283,9 @@ export function validateSettingDraft(item: AdminSettingItem, draftVal: SettingDr
           !u.hostname ||
           u.hostname.includes('%') ||
           u.username ||
-          u.password
+          u.password ||
+          u.search !== '' ||
+          u.hash !== ''
         ) {
           return { ok: false, error: t('admin.sysSettings.err.url') }
         }

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -54,25 +55,63 @@ func normalizeTranslateBaseURL(raw string) (string, error) {
 	if s == "" || len(s) > translateMaxBaseURLLen {
 		return "", errors.New("base URL is required and must be at most 512 characters")
 	}
-	u, err := url.Parse(s)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" {
-		return "", errors.New("base URL must be a valid http or https URL")
+	if strings.ContainsAny(s, "?#") {
+		return "", errors.New("base URL must not include a query string or fragment")
 	}
-	if strings.Contains(u.Hostname(), "%") {
-		return "", errors.New("base URL host must not contain an IPv6 zone identifier")
+	u, err := url.Parse(s)
+	scheme := ""
+	if u != nil {
+		scheme = strings.ToLower(u.Scheme)
+	}
+	if err != nil || (scheme != "http" && scheme != "https") || u.Host == "" || u.Hostname() == "" {
+		return "", errors.New("base URL must be a valid http or https URL")
 	}
 	if u.User != nil {
 		return "", errors.New("base URL must not include embedded credentials")
 	}
-	return strings.TrimRight(s, "/"), nil
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", errors.New("base URL must not include a query string or fragment")
+	}
+	hostname := strings.ToLower(u.Hostname())
+	if strings.Contains(hostname, "%") {
+		return "", errors.New("base URL host must not contain an IPv6 zone identifier")
+	}
+	port := u.Port()
+	if port != "" {
+		n, perr := strconv.Atoi(port)
+		if perr != nil || n < 1 || n > 65535 {
+			return "", errors.New("base URL has an invalid port")
+		}
+		if (scheme == "http" && n == 80) || (scheme == "https" && n == 443) {
+			port = ""
+		} else {
+			port = strconv.Itoa(n)
+		}
+	}
+	host := hostname
+	if strings.Contains(hostname, ":") {
+		host = "[" + hostname + "]"
+	}
+	if port != "" {
+		host += ":" + port
+	}
+	path := strings.TrimRight(u.EscapedPath(), "/")
+	return scheme + "://" + host + path, nil
 }
 
-func translateEndpointURL(baseURL string) string {
-	b := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if strings.HasSuffix(b, "/chat/completions") {
-		return b
+func translateEndpointURL(baseURL string) (string, error) {
+	norm, err := normalizeTranslateBaseURL(baseURL)
+	if err != nil {
+		return "", err
 	}
-	return b + "/chat/completions"
+	u, err := url.Parse(norm)
+	if err != nil {
+		return "", err
+	}
+	if strings.HasSuffix(u.Path, "/chat/completions") {
+		return u.String(), nil
+	}
+	return url.JoinPath(u.String(), "chat", "completions")
 }
 
 var (
@@ -347,17 +386,7 @@ func (s *Server) translateView(cfg *store.TranslateConfig) translateConfigView {
 		// changes whenever any org connection field changes without exposing URL or key.
 		connVersion = "org:" + snap.ConfigTag
 	case store.AuxSourceUser:
-		keyTag := "none"
-		if len(cfg.Ciphertext) > 0 {
-			ks := sha256.Sum256(cfg.Ciphertext)
-			keyTag = hex.EncodeToString(ks[:6])
-		}
-		normURL, ok := canonicalAuxURL(cfg.BaseURL)
-		if !ok {
-			normURL = strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
-		}
-		sum := sha256.Sum256([]byte(fmt.Sprintf("user|%d|%s|%s|%s", cfg.UpdatedAt, normURL, cfg.Model, keyTag)))
-		connVersion = "user:" + hex.EncodeToString(sum[:8])
+		connVersion = auxUserConnVersion(cfg)
 	}
 
 	v := translateConfigView{
@@ -822,8 +851,9 @@ func (s *Server) apiTranslateThoughts(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"mode":        mode,
-		"target_lang": targetLang,
-		"results":     results,
+		"mode":         mode,
+		"target_lang":  targetLang,
+		"conn_version": target.ConnVersion,
+		"results":      results,
 	})
 }

@@ -12,6 +12,7 @@ import {
 import { t } from '../i18n'
 import { PhoneBack, useSession } from '../app'
 import { LoadError, useToast } from '../components/ui'
+import { markTranslateConfigStale } from '../terminal/thoughtTranslate'
 import { useDeskPages } from '../workbench'
 import {
   DISK_POLL_INTERVAL_MS,
@@ -455,6 +456,9 @@ export function AdminSystemSettingsPage() {
       })
       applyResponse(updated)
       syncBootFromSettings(updated.settings)
+      if (Object.keys(check.values).some((k) => k.startsWith('aux_llm_'))) {
+        markTranslateConfigStale({ broadcast: true })
+      }
       toast(t('settings.saved'))
     } catch (err) {
       if (err instanceof ApiError && typeof err.extra?.field === 'string') {
@@ -476,6 +480,9 @@ export function AdminSystemSettingsPage() {
       setFieldErrors((prev) => clearFieldError(prev, key))
       setFailed(false)
       syncBootFromSettings(updated.settings)
+      if (key.startsWith('aux_llm_')) {
+        markTranslateConfigStale({ broadcast: true })
+      }
       toast(t('admin.sysSettings.resetDone'))
     } catch (err) {
       toast(errorText(err), true)

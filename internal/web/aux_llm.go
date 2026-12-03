@@ -22,9 +22,10 @@ import (
 )
 
 var (
-	errAuxLLMNotConfigured = errors.New("auxiliary model is not configured")
-	errAuxAddrBlocked      = errors.New("destination address is blocked")
-	errAuxRedirectBlocked  = errors.New("redirect is not allowed for auxiliary model requests")
+	errAuxLLMNotConfigured        = errors.New("auxiliary model is not configured")
+	errAuxAddrBlocked             = errors.New("destination address is blocked")
+	errAuxRedirectBlocked         = errors.New("redirect is not allowed for auxiliary model requests")
+	errAuxProxyLocalResolveFailed = errors.New("本机无法解析该地址，无法确认它不指向内网")
 )
 
 // auxLLMTarget is a fully resolved auxiliary model connection ready to call.
@@ -36,8 +37,9 @@ type auxLLMTarget struct {
 	BaseURL        string
 	Model          string
 	APIKey         string
-	KeyFingerprint string // short irreversible fingerprint (or "none") for cache isolation
+	KeyFingerprint string // 64-bit irreversible fingerprint (or "none") for cache isolation
 	ConfigVersion  string // org snapshot version ("o<N>") or user config updated_at ("u<T>")
+	ConnVersion    string // opaque version tag matching GET /api/me/translate conn_version
 	AdminRules     bool   // true only for organization / admin-tested connections
 	EndUser        string // OpenAI standard "user" field; set only for org connections
 }
@@ -60,10 +62,13 @@ func auxEndUserID(userID int64) string {
 }
 
 // nonPublicGlobalPrefixes lists address ranges that netip.Addr.IsGlobalUnicast()
-// reports as true, yet are NOT routable public Internet addresses (CGNAT/shared,
-// Azure WireServer, documentation, benchmarking, deprecated IPv6 site-local,
-// reserved/future-use, discard-only, and IPv4-embedding transition prefixes).
+// reports as true, yet are NOT routable public Internet addresses ("this network"
+// 0.0.0.0/8, CGNAT/shared, Azure WireServer, documentation, benchmarking,
+// deprecated IPv6 site-local, reserved/future-use, discard-only, and
+// IPv4-embedding transition prefixes). Well-known NAT64 (64:ff9b::/96) is
+// handled separately in userAuxAddrBlocked by checking its embedded IPv4 address.
 var nonPublicGlobalPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network" (incl. 0.0.0.1)
 	netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 Shared Address Space / CGNAT (incl. 100.100.100.200)
 	netip.MustParsePrefix("168.63.129.16/32"), // Azure WireServer
 	netip.MustParsePrefix("192.0.0.0/24"),    // IETF Protocol Assignments
@@ -79,7 +84,7 @@ var nonPublicGlobalPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("3fff::/20"),       // RFC 9637 Documentation
 	netip.MustParsePrefix("5f00::/16"),       // SRv6
 	netip.MustParsePrefix("fec0::/10"),       // Deprecated IPv6 Site-Local
-	netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 well-known
+	netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 well-known (allowed only via embedded public IPv4 in userAuxAddrBlocked)
 	netip.MustParsePrefix("64:ff9b:1::/48"),  // NAT64 local-use
 	netip.MustParsePrefix("::ffff:0:0:0/96"), // SIIT
 	netip.MustParsePrefix("2002::/16"),       // 6to4
@@ -172,6 +177,20 @@ func userAuxAddrBlocked(a netip.Addr) bool {
 		return true
 	}
 	a = a.Unmap()
+	if auxNAT64.Contains(a) {
+		// Well-known NAT64 (64:ff9b::/96): permit only when the embedded IPv4
+		// address is itself a routable public global-unicast address.
+		v4s := auxEmbedded4(a)
+		if len(v4s) == 0 {
+			return true
+		}
+		for _, v4 := range v4s {
+			if !userAuxAddrAllowedOne(v4) {
+				return true
+			}
+		}
+		return false
+	}
 	if !userAuxAddrAllowedOne(a) {
 		return true
 	}
@@ -238,20 +257,27 @@ func validateAuxHost(ctx context.Context, host string, blocked func(netip.Addr) 
 }
 
 // auxValidatingTransport enforces target IP policy both for direct connections
-// (via DialContext IP pinning) and for proxied requests (via pre-request local
-// resolution and target validation).
+// (via DialContext IP pinning) and for proxied requests:
+//   - Organization (admin) connections via proxy: IP literals and IPv6 zones are
+//     validated locally (blocking metadata, link-local, multicast, unspecified),
+//     while domain names are delegated to the proxy without forcing local DNS so
+//     environments where only the proxy can resolve external/internal names work.
+//   - Personal (user) connections via proxy: IP literals AND locally resolved
+//     IPs for domain names are validated against the public global-unicast
+//     allowlist before contacting the proxy; local DNS failure is rejected with
+//     errAuxProxyLocalResolveFailed rather than treated as safe.
 //
-// Residual risk when an HTTP(S) proxy is configured: Corral resolves and checks
-// every destination IP locally before handing the request to the proxy, but the
-// proxy performs its own outbound connection/DNS resolution, so Corral cannot
-// pin the exact IP dialed by the proxy against DNS rebinding between check and
-// proxy dial.
+// Residual risk when an HTTP(S) proxy is configured: the proxy performs its own
+// outbound DNS resolution and connection (split-horizon / divergent DNS or DNS
+// rebinding between local check and proxy dial), so Corral cannot pin the exact
+// destination IP dialed by the proxy.
 type auxValidatingTransport struct {
-	blocked  func(netip.Addr) bool
-	proxyFn  func(*http.Request) (*url.URL, error)
-	resolver *net.Resolver
-	direct   *http.Transport
-	proxied  *http.Transport
+	blocked            func(netip.Addr) bool
+	resolveBeforeProxy bool
+	proxyFn            func(*http.Request) (*url.URL, error)
+	resolver           *net.Resolver
+	direct             *http.Transport
+	proxied            *http.Transport
 }
 
 func (t *auxValidatingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -268,10 +294,22 @@ func (t *auxValidatingTransport) RoundTrip(req *http.Request) (*http.Response, e
 		}
 	}
 	if proxyURL != nil {
-		// Validate target IP literal or all locally resolved IPs BEFORE forwarding
-		// to the proxy so proxies can never be abused to reach blocked targets.
-		if _, err := validateAuxHost(req.Context(), host, t.blocked, t.resolver); err != nil {
-			return nil, err
+		if host == "" || strings.Contains(host, "%") {
+			return nil, errAuxAddrBlocked
+		}
+		if ip, err := netip.ParseAddr(host); err == nil {
+			if t.blocked(ip) {
+				return nil, errAuxAddrBlocked
+			}
+			return t.proxied.RoundTrip(req)
+		}
+		if t.resolveBeforeProxy {
+			if _, err := validateAuxHost(req.Context(), host, t.blocked, t.resolver); err != nil {
+				if errors.Is(err, errAuxAddrBlocked) {
+					return nil, err
+				}
+				return nil, fmt.Errorf("%w: %v", errAuxProxyLocalResolveFailed, err)
+			}
 		}
 		return t.proxied.RoundTrip(req)
 	}
@@ -280,7 +318,7 @@ func (t *auxValidatingTransport) RoundTrip(req *http.Request) (*http.Response, e
 
 func newAuxHTTPClientWithProxy(
 	blocked func(netip.Addr) bool,
-	allowSameHostRedirect bool,
+	adminRules bool,
 	proxyFn func(*http.Request) (*url.URL, error),
 	resolver *net.Resolver,
 ) *http.Client {
@@ -320,7 +358,7 @@ func newAuxHTTPClientWithProxy(
 	checkRedirect := func(*http.Request, []*http.Request) error {
 		return errAuxRedirectBlocked
 	}
-	if allowSameHostRedirect {
+	if adminRules {
 		checkRedirect = func(req *http.Request, via []*http.Request) error {
 			if len(via) == 0 {
 				return errAuxRedirectBlocked
@@ -341,18 +379,19 @@ func newAuxHTTPClientWithProxy(
 	return &http.Client{
 		Timeout: translateUpstreamTime,
 		Transport: &auxValidatingTransport{
-			blocked:  blocked,
-			proxyFn:  proxyFn,
-			resolver: resolver,
-			direct:   directTr,
-			proxied:  proxiedTr,
+			blocked:            blocked,
+			resolveBeforeProxy: !adminRules,
+			proxyFn:            proxyFn,
+			resolver:           resolver,
+			direct:             directTr,
+			proxied:            proxiedTr,
 		},
 		CheckRedirect: checkRedirect,
 	}
 }
 
-func newAuxHTTPClient(blocked func(netip.Addr) bool, allowSameHostRedirect bool) *http.Client {
-	return newAuxHTTPClientWithProxy(blocked, allowSameHostRedirect, http.ProxyFromEnvironment, net.DefaultResolver)
+func newAuxHTTPClient(blocked func(netip.Addr) bool, adminRules bool) *http.Client {
+	return newAuxHTTPClientWithProxy(blocked, adminRules, http.ProxyFromEnvironment, net.DefaultResolver)
 }
 
 func (s *Server) userAuxHTTP() *http.Client {
@@ -383,55 +422,36 @@ func (s *Server) auxHTTPClient(adminRules bool) *http.Client {
 }
 
 // canonicalAuxURL normalizes scheme, hostname, default port, and trailing slash
-// on path while preserving distinct paths, non-default ports, and query strings.
+// on path while rejecting query strings, fragments, embedded credentials, and
+// IPv6 zone identifiers.
 func canonicalAuxURL(raw string) (string, bool) {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return "", false
-	}
-	u, err := url.Parse(s)
+	norm, err := normalizeTranslateBaseURL(raw)
 	if err != nil {
 		return "", false
 	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return "", false
-	}
-	if u.User != nil {
-		return "", false
-	}
-	hostname := strings.ToLower(u.Hostname())
-	if hostname == "" || strings.Contains(hostname, "%") {
-		return "", false
-	}
-	port := u.Port()
-	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
-		port = ""
-	}
-	host := hostname
-	if strings.Contains(hostname, ":") {
-		host = "[" + hostname + "]"
-	}
-	if port != "" {
-		host += ":" + port
-	}
-	path := strings.TrimRight(u.EscapedPath(), "/")
-	out := scheme + "://" + host + path
-	if u.RawQuery != "" {
-		out += "?" + u.RawQuery
-	}
-	if u.Fragment != "" {
-		out += "#" + u.Fragment
-	}
-	return out, true
+	return norm, true
 }
 
-// sameNormalizedAuxURL returns true only when scheme, host, effective port,
-// path, and query are identical after normalization.
+// sameNormalizedAuxURL returns true only when both URLs are valid canonical
+// auxiliary base URLs with identical scheme, host, effective port, and path.
 func sameNormalizedAuxURL(rawA, rawB string) bool {
 	ca, okA := canonicalAuxURL(rawA)
 	cb, okB := canonicalAuxURL(rawB)
 	return okA && okB && ca == cb
+}
+
+func auxUserConnVersion(cfg *store.TranslateConfig) string {
+	keyTag := "none"
+	if len(cfg.Ciphertext) > 0 {
+		ks := sha256.Sum256(cfg.Ciphertext)
+		keyTag = hex.EncodeToString(ks[:8])
+	}
+	normURL, ok := canonicalAuxURL(cfg.BaseURL)
+	if !ok {
+		normURL = strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("user|%d|%s|%s|%s", cfg.UpdatedAt, normURL, cfg.Model, keyTag)))
+	return "user:" + hex.EncodeToString(sum[:8])
 }
 
 // effectiveTranslateConfig returns the user's thinking-translation preferences,
@@ -473,6 +493,7 @@ func resolveOrgAuxLLMFromSnap(snap orgAuxLLMSnapshot, userID int64) (*auxLLMTarg
 		APIKey:         snap.APIKey,
 		KeyFingerprint: snap.KeyFingerprint,
 		ConfigVersion:  fmt.Sprintf("o%d", snap.Version),
+		ConnVersion:    "org:" + snap.ConfigTag,
 		AdminRules:     true,
 		EndUser:        auxEndUserID(userID),
 	}, nil
@@ -508,6 +529,7 @@ func (s *Server) resolveUserAuxLLM(cfg *store.TranslateConfig) (*auxLLMTarget, e
 		APIKey:         apiKey,
 		KeyFingerprint: auxKeyFingerprint(apiKey),
 		ConfigVersion:  fmt.Sprintf("u%d", cfg.UpdatedAt),
+		ConnVersion:    auxUserConnVersion(cfg),
 		AdminRules:     false,
 		EndUser:        "",
 	}, nil
@@ -602,6 +624,8 @@ func formatAuxErrorForUser(err error) string {
 			return "auxiliary model request timed out"
 		case "blocked":
 			return "auxiliary model destination address is blocked"
+		case "proxy_resolve_failed":
+			return errAuxProxyLocalResolveFailed.Error()
 		case "redirect":
 			return "auxiliary model redirect is not allowed"
 		case "network":
@@ -613,6 +637,9 @@ func formatAuxErrorForUser(err error) string {
 		case "empty_response":
 			return "empty auxiliary model response"
 		}
+	}
+	if errors.Is(err, errAuxProxyLocalResolveFailed) {
+		return errAuxProxyLocalResolveFailed.Error()
 	}
 	if errors.Is(err, errAuxAddrBlocked) {
 		return "auxiliary model destination address is blocked"
@@ -652,6 +679,8 @@ func formatAuxErrorForAdminOrSelfTest(err error, secretToRedact string) string {
 			return fmt.Sprintf("auxiliary model returned %d (%s): %s", ce.StatusCode, auxStatusCategory(ce.StatusCode), detail)
 		}
 		return fmt.Sprintf("auxiliary model returned %d: %s", ce.StatusCode, auxStatusCategory(ce.StatusCode))
+	case "proxy_resolve_failed":
+		return formatAuxErrorForUser(ce)
 	case "timeout", "blocked", "redirect", "network":
 		base := formatAuxErrorForUser(ce)
 		if detail != "" {
@@ -672,6 +701,9 @@ func (s *Server) callAuxChatLLM(ctx context.Context, target *auxLLMTarget, syste
 }
 
 func classifyAuxTransportErr(err error) *auxLLMCallError {
+	if errors.Is(err, errAuxProxyLocalResolveFailed) {
+		return &auxLLMCallError{Kind: "proxy_resolve_failed", Detail: err.Error()}
+	}
 	if errors.Is(err, errAuxAddrBlocked) {
 		return &auxLLMCallError{Kind: "blocked", Detail: err.Error()}
 	}
@@ -709,7 +741,11 @@ func (s *Server) callAuxChatLLMOnce(ctx context.Context, target *auxLLMTarget, s
 	if err != nil {
 		return "", false, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, translateEndpointURL(target.BaseURL), bytes.NewReader(bodyBytes))
+	endpoint, err := translateEndpointURL(target.BaseURL)
+	if err != nil {
+		return "", false, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return "", false, err
 	}

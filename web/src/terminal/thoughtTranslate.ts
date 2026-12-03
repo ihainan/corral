@@ -78,13 +78,47 @@ const BATCH_DELAY_MS = 80
 
 let config: TranslateConfig | null = null
 let configLoaded = false
+let configStale = false
 let configPromise: Promise<TranslateConfig | null> | null = null
+let configReqSeq = 0
+let latestAppliedSeq = 0
 let storeVer = 0
 // (Which account's the store is: an answer asked for another, before a sign-out, is taken for nothing — review 6.)
 let storeGen = 0
 // Monotonic connection generation: bumped whenever the active connection version
 // changes so in-flight responses from a previous connection never write back.
 let connGen = 0
+
+const CONFIG_SYNC_STORAGE_KEY = 'corral.aux_translate_config_ver'
+
+function broadcastTranslateConfigChange() {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(CONFIG_SYNC_STORAGE_KEY, `${Date.now()}:${Math.random().toString(36).slice(2)}`)
+    }
+  } catch {
+    // Ignore storage quota / privacy mode failures.
+  }
+}
+
+// Mark cached translate config as stale so already-open terminals lazily
+// re-fetch /api/me/translate before their next use (without eager polling).
+export function markTranslateConfigStale(opts?: { broadcast?: boolean }) {
+  latestAppliedSeq = ++configReqSeq
+  configPromise = null
+  configStale = true
+  if (opts?.broadcast) {
+    broadcastTranslateConfigChange()
+  }
+}
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('storage', (ev) => {
+    if (ev.key === CONFIG_SYNC_STORAGE_KEY) {
+      markTranslateConfigStale()
+    }
+  })
+}
 
 const cache = new Map<string, CacheEntry>()
 const listeners = new Set<() => void>()
@@ -125,8 +159,11 @@ function subscribe(fn: () => void): () => void {
 function resetStore() {
   storeGen++
   connGen++
+  configReqSeq = 0
+  latestAppliedSeq = 0
   config = null
   configLoaded = false
+  configStale = false
   configPromise = null
   cache.clear()
   queue.length = 0
@@ -141,22 +178,26 @@ function resetStore() {
 onAuthChange(resetStore)
 
 export function ensureTranslateConfig(force = false): Promise<TranslateConfig | null> {
-  if (!force && configLoaded) return Promise.resolve(config)
+  if (!force && configLoaded && !configStale) return Promise.resolve(config)
   if (configPromise) return configPromise
   const g = storeGen
+  const seq = ++configReqSeq
   const p = api<TranslateConfig>('GET', '/api/me/translate')
     .then((c) => {
-      if (g !== storeGen) return config
+      // Discard GET responses initiated before a newer PUT or invalidation landed.
+      if (g !== storeGen || seq < latestAppliedSeq) return config
+      latestAppliedSeq = seq
       if (config && connTagOf(config) !== connTagOf(c)) {
         invalidateConnectionCache()
       }
       config = c
       configLoaded = true
+      configStale = false
       notify()
       return c
     })
     .catch(() => {
-      if (g !== storeGen) return config
+      if (g !== storeGen || seq < latestAppliedSeq) return config
       configLoaded = true
       notify()
       return config
@@ -174,12 +215,16 @@ export function refreshTranslateConfig(): Promise<TranslateConfig | null> {
 }
 
 export async function saveTranslateConfig(patch: TranslateConfigPatch): Promise<TranslateConfig> {
-  const prevLang = config?.target_lang
-  const prevMode = config?.mode
-  const prevConn = connTagOf(config)
   const g = storeGen
   const next = await api<TranslateConfig>('PUT', '/api/me/translate', patch)
   if (g !== storeGen) return next
+  const prevLang = config?.target_lang
+  const prevMode = config?.mode
+  const prevConn = connTagOf(config)
+  // Advance sequence so any GET initiated before this save completed is discarded.
+  latestAppliedSeq = ++configReqSeq
+  configPromise = null
+  configStale = false
   const nextConn = connTagOf(next)
   config = next
   configLoaded = true
@@ -199,6 +244,7 @@ export async function saveTranslateConfig(patch: TranslateConfigPatch): Promise<
       }
     }
   }
+  broadcastTranslateConfigChange()
   notify()
   return next
 }
@@ -290,6 +336,10 @@ function setCache(key: string, entry: CacheEntry) {
 }
 
 function enqueue(mode: TranslateMode, lang: string, text: string, priority: boolean) {
+  if (configStale) {
+    void ensureTranslateConfig()
+    return
+  }
   const connTag = activeConnTag()
   const key = cacheKey(mode, lang, text)
   if (cache.has(key) || queuedKeys.has(key)) return
@@ -348,6 +398,7 @@ async function sendBatch(
   try {
     const res = await api<{
       target_lang: string
+      conn_version?: string
       results: { hash: string; status: 'ok' | 'skipped' | 'error'; text?: string; cached?: boolean; error?: string }[]
     }>('POST', '/api/translate/thoughts', {
       mode,
@@ -356,6 +407,32 @@ async function sendBatch(
     })
     // Drop stale responses if user signed out or switched auxiliary model connection while in flight.
     if (g !== storeGen || cg !== connGen || batchConn !== activeConnTag()) return
+    // If the server reports a different conn_version (e.g. admin rotated org model/key
+    // or locked personal overrides), invalidate the old cache and mark stale so the
+    // terminal lazily refreshes /api/me/translate before its next use.
+    if (res.conn_version && config?.conn_version && res.conn_version !== config.conn_version) {
+      invalidateConnectionCache()
+      config = { ...config, conn_version: res.conn_version }
+      markTranslateConfigStale()
+      const results = res.results ?? []
+      for (let i = 0; i < batch.length; i++) {
+        const b = batch[i]
+        queuedKeys.delete(b.key)
+        const newKey = cacheKey(b.mode, b.lang, b.text)
+        const r = results[i]
+        if (!r) {
+          setCache(newKey, { status: 'error', error: 'missing result' })
+        } else if (r.status === 'ok' && r.text) {
+          setCache(newKey, { status: 'done', text: r.text })
+        } else if (r.status === 'skipped') {
+          setCache(newKey, { status: 'skipped' })
+        } else {
+          setCache(newKey, { status: 'error', error: r.error || 'translation failed' })
+        }
+      }
+      notify()
+      return
+    }
     const results = res.results ?? []
     for (let i = 0; i < batch.length; i++) {
       const b = batch[i]
@@ -373,8 +450,9 @@ async function sendBatch(
     }
   } catch (err) {
     if (g !== storeGen || cg !== connGen || batchConn !== activeConnTag()) return
-    if (err instanceof ApiError && err.code === 'translate_disabled') {
-      if (config) config = { ...config, enabled: false }
+    if (err instanceof ApiError && (err.code === 'translate_disabled' || err.code === 'aux_llm_not_configured')) {
+      if (err.code === 'translate_disabled' && config) config = { ...config, enabled: false }
+      markTranslateConfigStale()
       for (const b of batch) {
         queuedKeys.delete(b.key)
         cache.delete(b.key)
@@ -407,16 +485,16 @@ export function useThoughtTranslation(text: string, opts: { active: boolean; pri
 
   useEffect(() => {
     if (opts.active) void ensureTranslateConfig()
-  }, [opts.active])
+  }, [opts.active, trimmed])
 
   const needs = enabled && !!trimmed && clientNeedsProcessing(trimmed, lang, mode)
   const key = needs ? cacheKey(mode, lang, trimmed) : ''
   const entry = key ? cache.get(key) : undefined
 
   useEffect(() => {
-    if (!opts.active || !needs || entry) return
+    if (!opts.active || !needs || entry || configStale) return
     enqueue(mode, lang, trimmed, !!opts.priority)
-  }, [opts.active, needs, entry, mode, lang, trimmed, opts.priority])
+  }, [opts.active, needs, entry, mode, lang, trimmed, opts.priority, configStale])
 
   if (!enabled || !trimmed) return { enabled, mode, status: 'idle' }
   if (!needs) return { enabled, mode, status: 'skipped' }

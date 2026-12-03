@@ -507,4 +507,27 @@ func TestLoadAuxLLMEnvVars(t *testing.T) {
 	if _, err := Load(); err == nil {
 		t.Fatal("expected Load to reject IPv6 zone identifier in CORRAL_AUX_LLM_BASE_URL")
 	}
+
+	// Reject query strings and fragments (including bare '?' or '#').
+	for _, bad := range []string{
+		"https://api.openai.com/v1?",
+		"https://api.openai.com/v1?foo=bar",
+		"https://api.openai.com/v1#frag",
+		"https://api.openai.com/v1#",
+	} {
+		t.Setenv("CORRAL_AUX_LLM_BASE_URL", bad)
+		if _, err := Load(); err == nil {
+			t.Fatalf("expected Load to reject CORRAL_AUX_LLM_BASE_URL=%q", bad)
+		}
+	}
+
+	// Canonicalizes uppercase scheme/host, default port, and trailing slash.
+	t.Setenv("CORRAL_AUX_LLM_BASE_URL", "HTTPS://API.OpenAI.COM:443/v1/")
+	cfgNorm, err := Load()
+	if err != nil {
+		t.Fatalf("Load normalized URL: %v", err)
+	}
+	if cfgNorm.AuxLLMBaseURL != "https://api.openai.com/v1" {
+		t.Fatalf("expected normalized URL https://api.openai.com/v1, got %q", cfgNorm.AuxLLMBaseURL)
+	}
 }

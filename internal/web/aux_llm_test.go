@@ -1,8 +1,11 @@
 package web
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -979,28 +982,45 @@ func TestAuxLLMIPv6ZoneGlobalUnicastAndProxyValidation(t *testing.T) {
 		}
 	}
 	for _, raw := range []string{
-		"fec0::1",         // deprecated IPv6 site-local
-		"100::1",          // RFC 6666 discard-only
-		"5f00::1",         // SRv6
-		"100.64.0.1",      // CGNAT
-		"168.63.129.16",   // Azure WireServer
-		"240.0.0.1",       // reserved
-		"2001:db8::1",     // documentation
-		"3fff::1",         // documentation
-		"192.0.2.1",       // TEST-NET-1
-		"10.0.0.1",        // RFC1918
-		"127.0.0.1",       // loopback
-		"169.254.169.254", // link-local metadata
+		"0.0.0.1",           // RFC 1122 "this network" (0.0.0.0/8)
+		"0.0.0.0",           // unspecified
+		"fec0::1",           // deprecated IPv6 site-local
+		"100::1",            // RFC 6666 discard-only
+		"5f00::1",           // SRv6
+		"100.64.0.1",        // CGNAT
+		"168.63.129.16",     // Azure WireServer
+		"240.0.0.1",         // reserved
+		"2001:db8::1",       // documentation
+		"3fff::1",           // documentation
+		"192.0.2.1",         // TEST-NET-1
+		"10.0.0.1",          // RFC1918
+		"127.0.0.1",         // loopback
+		"169.254.169.254",   // link-local metadata
+		"64:ff9b::a00:1",    // NAT64 embedding private 10.0.0.1
+		"64:ff9b::0:1",      // NAT64 embedding 0.0.0.1
+		"64:ff9b::7f00:1",   // NAT64 embedding 127.0.0.1
+		"64:ff9b::a9fe:a9fe", // NAT64 embedding 169.254.169.254
+		"64:ff9b::6440:1",   // NAT64 embedding CGNAT 100.64.0.1
+		"64:ff9b::808:808%eth0",
 	} {
 		a := netip.MustParseAddr(raw)
 		if !userAuxAddrBlocked(a) {
 			t.Errorf("userAuxAddrBlocked(%s) = false, want true (non-public)", raw)
 		}
 	}
-	for _, raw := range []string{"8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"} {
+	for _, raw := range []string{"0.0.0.1", "64:ff9b::a9fe:a9fe"} {
+		a := netip.MustParseAddr(raw)
+		if !adminAuxAddrBlocked(a) {
+			t.Errorf("adminAuxAddrBlocked(%s) = false, want true", raw)
+		}
+	}
+	for _, raw := range []string{"8.8.8.8", "1.1.1.1", "2606:4700:4700::1111", "64:ff9b::808:808"} {
 		a := netip.MustParseAddr(raw)
 		if userAuxAddrBlocked(a) {
-			t.Errorf("userAuxAddrBlocked(%s) = true, want false (public global unicast)", raw)
+			t.Errorf("userAuxAddrBlocked(%s) = true, want false (public global unicast / public NAT64)", raw)
+		}
+		if adminAuxAddrBlocked(a) {
+			t.Errorf("adminAuxAddrBlocked(%s) = true, want false", raw)
 		}
 	}
 
@@ -1168,17 +1188,217 @@ func TestAuxLLMCacheIsolationOnKeyChangeAndConnVersion(t *testing.T) {
 		t.Fatalf("expected cache miss after key rotation: %s (calls=%d)", r2.Body, calls.Load())
 	}
 
-	// Verify translateCacheKey uses a 64-bit (16-hex) URL hash and includes version + key fingerprint.
+	// Verify translateCacheKey uses a 64-bit (16-hex) URL hash and a >=64-bit key fingerprint.
+	fp := auxKeyFingerprint("sk-tenant-key-2222")
+	if len(fp) < 16 {
+		t.Fatalf("expected auxKeyFingerprint to be at least 64 bits (16 hex chars), got %q (len=%d)", fp, len(fp))
+	}
+	if auxKeyFingerprint("") != "none" {
+		t.Fatalf("expected empty key fingerprint to be none, got %q", auxKeyFingerprint(""))
+	}
+	if gotVer, _ := r2.json()["conn_version"].(string); gotVer != ver2 {
+		t.Fatalf("expected /api/translate/thoughts conn_version=%q, got %q", ver2, gotVer)
+	}
 	target := &auxLLMTarget{
 		Source:         store.AuxSourceOrg,
 		BaseURL:        "https://api.openai.com/v1",
 		Model:          "gpt-4o-mini",
-		KeyFingerprint: "abcdef012345",
+		KeyFingerprint: fp,
 		ConfigVersion:  "o7",
 	}
 	ck := translateCacheKey("translate", "zh-CN", target)
 	parts := strings.Split(ck, "|")
-	if len(parts) < 7 || parts[0] != "v3" || parts[2] != "o7" || len(parts[4]) != 16 || parts[5] != "abcdef012345" {
+	if len(parts) < 7 || parts[0] != "v3" || parts[2] != "o7" || len(parts[4]) != 16 || parts[5] != fp {
 		t.Fatalf("unexpected cache key format: %q", ck)
+	}
+}
+
+func TestAuxLLMURLNormalizationRejectsQueryFragmentAndUserInfo(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	bob := h.member(admin, "bob")
+
+	// Unit checks for normalizeTranslateBaseURL, sameNormalizedAuxURL, and url.JoinPath endpoint joining.
+	badURLs := []string{
+		"https://api.openai.com/tenant-a/v1?",
+		"https://api.openai.com/tenant-a/v1?foo=bar",
+		"https://api.openai.com/tenant-a/v1#frag",
+		"https://api.openai.com/tenant-a/v1#",
+		"https://user:pass@api.openai.com/v1",
+		"http://[::1%25lo]:8080/v1",
+		"https://api.openai.com:99999/v1",
+	}
+	for _, raw := range badURLs {
+		if _, err := normalizeTranslateBaseURL(raw); err == nil {
+			t.Errorf("normalizeTranslateBaseURL(%q) succeeded, want error", raw)
+		}
+		if _, err := translateEndpointURL(raw); err == nil {
+			t.Errorf("translateEndpointURL(%q) succeeded, want error", raw)
+		}
+	}
+	if sameNormalizedAuxURL("https://api.openai.com/tenant-a/v1", "https://api.openai.com/tenant-a/v1?") {
+		t.Fatal("sameNormalizedAuxURL must return false when one URL has ForceQuery '?'")
+	}
+	if !sameNormalizedAuxURL("HTTPS://API.OpenAI.COM:443/tenant-a/v1/", "https://api.openai.com/tenant-a/v1") {
+		t.Fatal("sameNormalizedAuxURL should normalize scheme, host case, default port, and trailing slash")
+	}
+
+	for _, tc := range []struct {
+		base string
+		want string
+	}{
+		{"https://api.openai.com/v1", "https://api.openai.com/v1/chat/completions"},
+		{"HTTPS://API.OPENAI.COM:443/tenant-a/v1/", "https://api.openai.com/tenant-a/v1/chat/completions"},
+		{"https://api.openai.com", "https://api.openai.com/chat/completions"},
+		{"https://api.openai.com/v1/chat/completions", "https://api.openai.com/v1/chat/completions"},
+	} {
+		got, err := translateEndpointURL(tc.base)
+		if err != nil {
+			t.Fatalf("translateEndpointURL(%q): %v", tc.base, err)
+		}
+		if got != tc.want {
+			t.Errorf("translateEndpointURL(%q) = %q, want %q", tc.base, got, tc.want)
+		}
+	}
+
+	// API save & test endpoints (both org and personal) reject query, fragment, and userinfo.
+	for _, raw := range []string{
+		"https://api.openai.com/tenant-a/v1?",
+		"https://api.openai.com/tenant-a/v1?x=1",
+		"https://api.openai.com/tenant-a/v1#sec",
+		"https://user:pass@api.openai.com/v1",
+	} {
+		mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+			"values": map[string]any{SettingAuxLLMBaseURL: raw},
+		}), http.StatusBadRequest, "admin save reject "+raw)
+		mustStatus(t, admin.do("POST", "/api/admin/settings/aux-llm/test", map[string]any{
+			"base_url": raw,
+			"model":    "m1",
+			"api_key":  "sk-test",
+		}), http.StatusBadRequest, "admin test reject "+raw)
+		mustStatus(t, bob.do("PUT", "/api/me/translate", map[string]any{
+			"aux_source": "user",
+			"base_url":   raw,
+			"model":      "m1",
+		}), http.StatusBadRequest, "user save reject "+raw)
+		mustStatus(t, bob.do("POST", "/api/me/translate/test", map[string]any{
+			"aux_source": "user",
+			"base_url":   raw,
+			"model":      "m1",
+			"api_key":    "sk-test",
+		}), http.StatusBadRequest, "user test reject "+raw)
+	}
+
+	// Saving an uppercase/default-port URL stores canonical normalized form.
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{SettingAuxLLMBaseURL: "HTTPS://API.OPENAI.COM:443/v1/"},
+	}), http.StatusOK, "admin save canonical URL")
+	if got := h.srv.sysSettings.AuxOrgSnapshot().BaseURL; got != "https://api.openai.com/v1" {
+		t.Fatalf("expected canonical org base URL, got %q", got)
+	}
+}
+
+func TestAuxLLMProxyDomainResolutionPolicy(t *testing.T) {
+	var proxyHits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"proxied-ok"}}]}`))
+	}))
+	defer proxySrv.Close()
+	proxyURL, err := url.Parse(proxySrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Custom resolver that simulates an environment where the local host cannot
+	// resolve external/proxy-only domains (e.g. corporate egress proxy).
+	failingResolver := &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			return nil, errors.New("local dns unavailable")
+		},
+	}
+
+	adminProxyClient := newAuxHTTPClientWithProxy(adminAuxAddrBlocked, true, http.ProxyURL(proxyURL), failingResolver)
+	userProxyClient := newAuxHTTPClientWithProxy(userAuxAddrBlocked, false, http.ProxyURL(proxyURL), failingResolver)
+
+	// 1. Organization (admin) connection via proxy: domain is delegated to proxy
+	// without forcing local DNS resolution.
+	reqOrgDomain, err := http.NewRequest(http.MethodPost, "http://proxy-only.corp.invalid/v1/chat/completions", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	respOrg, err := adminProxyClient.Do(reqOrgDomain)
+	if err != nil {
+		t.Fatalf("org domain via proxy should succeed without local DNS: %v", err)
+	}
+	respOrg.Body.Close()
+	if proxyHits.Load() != 1 {
+		t.Fatalf("expected 1 proxy hit for org domain, got %d", proxyHits.Load())
+	}
+
+	// 2. Organization (admin) connection via proxy still blocks metadata / link-local / zone IP literals.
+	for _, blocked := range []string{
+		"http://169.254.169.254/latest/meta-data",
+		"http://[::1%25lo]:8080/v1/chat/completions",
+		"http://0.0.0.1/v1/chat/completions",
+	} {
+		req, err := http.NewRequest(http.MethodPost, blocked, strings.NewReader("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := adminProxyClient.Do(req)
+		if err == nil {
+			resp.Body.Close()
+			t.Fatalf("org blocked literal %s via proxy should fail", blocked)
+		}
+		if proxyHits.Load() != 1 {
+			t.Fatalf("proxy must not be contacted for blocked literal %s (hits=%d)", blocked, proxyHits.Load())
+		}
+	}
+
+	// 3. Personal (user) connection via proxy: local DNS failure is rejected with
+	// a clear error and never contacts the proxy.
+	reqUserDomain, err := http.NewRequest(http.MethodPost, "http://proxy-only.example.invalid/v1/chat/completions", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	respUser, err := userProxyClient.Do(reqUserDomain)
+	if err == nil {
+		respUser.Body.Close()
+		t.Fatal("user domain via proxy must fail when local DNS fails")
+	}
+	if !errors.Is(err, errAuxProxyLocalResolveFailed) {
+		t.Fatalf("expected errAuxProxyLocalResolveFailed, got %v", err)
+	}
+	if proxyHits.Load() != 1 {
+		t.Fatalf("proxy must not be contacted when user local DNS fails (hits=%d)", proxyHits.Load())
+	}
+	classified := classifyAuxTransportErr(err)
+	if got := formatAuxErrorForUser(classified); got != "本机无法解析该地址，无法确认它不指向内网" {
+		t.Fatalf("unexpected user error message: %q", got)
+	}
+	if got := formatAuxErrorForAdminOrSelfTest(classified, ""); got != "本机无法解析该地址，无法确认它不指向内网" {
+		t.Fatalf("unexpected self-test error message: %q", got)
+	}
+
+	// End-to-end check on POST /api/me/translate/test with proxied personal client.
+	h := newHarness(t)
+	admin := h.admin()
+	bob := h.member(admin, "bob")
+	h.srv.translateClient = userProxyClient
+	rBobTest := bob.do("POST", "/api/me/translate/test", map[string]any{
+		"aux_source": "user",
+		"base_url":   "http://proxy-only.example.invalid/v1",
+		"model":      "m1",
+		"api_key":    "sk-test",
+	})
+	mustStatus(t, rBobTest, http.StatusBadGateway, "bob proxy local DNS fail")
+	if !strings.Contains(string(rBobTest.Body), "本机无法解析该地址，无法确认它不指向内网") {
+		t.Fatalf("expected clear local DNS error in response, got %s", rBobTest.Body)
+	}
+	if proxyHits.Load() != 1 {
+		t.Fatalf("proxy must not be contacted on user test local DNS failure (hits=%d)", proxyHits.Load())
 	}
 }
