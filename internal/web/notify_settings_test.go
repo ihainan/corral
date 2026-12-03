@@ -186,6 +186,10 @@ func TestNotifySettingsTakeEffectImmediately(t *testing.T) {
 	h.srv.herdrSocks.setChimes(sessID, chimes)
 	sess := &term.Session{ID: sessID, OwnerID: uid, HostID: 1, HostName: "101", Persistence: "herdr"}
 	host := &store.Host{ID: 1, Name: "101"}
+	t.Cleanup(func() {
+		h.srv.endSessionAlerts(sess)
+		h.srv.notifyWg.Wait()
+	})
 
 	resetNotes := func() {
 		mu.Lock()
@@ -213,7 +217,7 @@ func TestNotifySettingsTakeEffectImmediately(t *testing.T) {
 	resetNotes()
 	patch(map[string]any{"notifyDone": false})
 	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[0], Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusDone})
-	time.Sleep(80 * time.Millisecond)
+	h.srv.notifyWg.Wait()
 	mu.Lock()
 	if len(*notes) != 0 {
 		t.Fatalf("notifyDone=false still sent %d notes", len(*notes))
@@ -224,7 +228,7 @@ func TestNotifySettingsTakeEffectImmediately(t *testing.T) {
 	resetNotes()
 	patch(map[string]any{"notifyNeeds": false})
 	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[0], Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusBlocked})
-	time.Sleep(80 * time.Millisecond)
+	h.srv.notifyWg.Wait()
 	mu.Lock()
 	if len(*notes) != 0 {
 		t.Fatalf("notifyNeeds=false still sent %d notes", len(*notes))
@@ -299,7 +303,7 @@ func TestNotifySettingsTakeEffectImmediately(t *testing.T) {
 		t.Fatalf("agentsWaiting with notifySubagents=off = %d, want 1 (only top-level)", badge)
 	}
 	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[1], Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusBlocked})
-	time.Sleep(80 * time.Millisecond)
+	h.srv.notifyWg.Wait()
 	mu.Lock()
 	if len(*notes) != 0 {
 		t.Fatalf("notifySubagents=off still sent %d subagent wait notes", len(*notes))
@@ -322,7 +326,7 @@ func TestNotifySettingsTakeEffectImmediately(t *testing.T) {
 
 	patch(map[string]any{"notifyFailed": false})
 	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[0], Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusDone})
-	time.Sleep(80 * time.Millisecond)
+	h.srv.notifyWg.Wait()
 	mu.Lock()
 	if len(*notes) != 0 {
 		t.Fatalf("notifyFailed=false still sent %d failed notes", len(*notes))
@@ -332,6 +336,7 @@ func TestNotifySettingsTakeEffectImmediately(t *testing.T) {
 	patch(map[string]any{"notifyFailed": true})
 	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: snap.Panes[0], Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusDone})
 	got = waitForNotes(t, notes, mu, 1, time.Second)
+	h.srv.notifyWg.Wait()
 	if len(got) != 1 || got[0].Quiet {
 		t.Fatalf("notifyFailed=true: got %+v, want 1 loud failed alert", got)
 	}
