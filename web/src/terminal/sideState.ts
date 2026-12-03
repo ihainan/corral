@@ -1765,13 +1765,14 @@ export interface HerdrSummaryFingerprintInput {
   threadTitle?: string
   bgCmds?: number
   bgCmdTasks?: readonly string[]
-  bgCmdIds?: readonly string[]
-  bgAgentIds?: readonly string[]
+  bgCmdList?: readonly { task?: string; title?: string; desc?: string; since?: number; out?: string }[]
+  bgAgentList?: readonly { id?: string; what?: string; since?: number; agent?: string; task?: string; cmd?: string }[]
 }
 
 // Deterministic content fingerprint of every sidebar-relevant field of a herdr
-// agent summary. Any change (status, since, bg task list emptying, external
-// pane rename, session switch, etc.) produces a different string.
+// agent summary, including all displayed bg_cmd_list / bg_agent_list item
+// attributes (since/title/desc/out, task/agent/cmd/what/id). Any change
+// produces a different string and advances the monotonic summary generation.
 export function herdrSummaryFingerprint(input: HerdrSummaryFingerprintInput): string {
   return JSON.stringify([
     input.paneId,
@@ -1793,25 +1794,104 @@ export function herdrSummaryFingerprint(input: HerdrSummaryFingerprintInput): st
     input.threadTitle ?? '',
     input.bgCmds ?? 0,
     input.bgCmdTasks ? [...input.bgCmdTasks] : [],
-    input.bgCmdIds ? [...input.bgCmdIds] : [],
-    input.bgAgentIds ? [...input.bgAgentIds] : [],
+    input.bgCmdList
+      ? input.bgCmdList.map((c) => [c.task ?? '', c.title ?? '', c.desc ?? '', c.since ?? 0, c.out ?? ''])
+      : [],
+    input.bgAgentList
+      ? input.bgAgentList.map((x) => [x.id ?? '', x.what ?? '', x.since ?? 0, x.agent ?? '', x.task ?? '', x.cmd ?? ''])
+      : [],
   ])
 }
 
+// Monotonic per-session herdr summary generation tracker: every fingerprint
+// change increments the generation counter by 1 so an A -> B -> A revert
+// advances 1 -> 2 -> 3 and NEVER resurrects an invalidated cache snapshot.
+export interface HerdrGenTracker {
+  observe(key: string, fingerprint: string): number
+  current(key: string): number
+  clear(): void
+}
+
+export function createHerdrGenTracker(): HerdrGenTracker {
+  const map = new Map<string, { fp: string; gen: number }>()
+  return {
+    observe(key: string, fingerprint: string): number {
+      const prev = map.get(key)
+      if (!prev) {
+        map.set(key, { fp: fingerprint, gen: 1 })
+        return 1
+      }
+      if (prev.fp === fingerprint) return prev.gen
+      const nextGen = prev.gen + 1
+      map.set(key, { fp: fingerprint, gen: nextGen })
+      return nextGen
+    },
+    current(key: string): number {
+      return map.get(key)?.gen ?? 0
+    },
+    clear() {
+      map.clear()
+    },
+  }
+}
+
+// Whether a completed `/conversation` read may be committed to the sidebar
+// cache: for herdr sessions, the summary generation at response arrival must
+// still match the generation captured when the request was issued (never stamp
+// an in-flight response with a newer generation). Non-herdr/tmux reads have no
+// herdr generation (both undefined) and are always accepted.
+export function shouldKeepReadForSidebar(genBefore?: number, genAfter?: number): boolean {
+  if (genBefore === undefined && genAfter === undefined) return true
+  return genBefore !== undefined && genBefore > 0 && genAfter === genBefore
+}
+
+// How long a local `/rename` optimistic title stays protected from stale log
+// reads before timing out if the CLI never writes the new title to the log.
+export const OPTIMISTIC_RENAME_TTL_MS = 60_000
+
+export interface PendingRenameTitle {
+  title: string
+  until: number
+}
+
 // Resolve whether a conversation log title should be exposed in the cached
-// summary. If herdr's pane title changed externally while the log's own title
-// stayed unchanged, treat that old log title as superseded until the log
-// records a different title.
+// summary:
+// 1. While a local `/rename` optimistic title is pending (within 60s and not
+//    yet echoed by the log), preserve the optimistic title so an immediate
+//    stale log read never overwrites sidebar/tab titles, unless herdr's pane
+//    title changed externally to a different name.
+// 2. Otherwise, if herdr's pane title changed externally while the log's own
+//    title stayed unchanged, treat that old log title as superseded until the
+//    log records a different title.
 export function resolveKeptLogTitle(opts: {
   rawTitle?: string
   paneTitle?: string
+  now?: number
+  pendingRename?: PendingRenameTitle
   prev?: { rawTitle?: string; paneTitle?: string; supersededTitle?: string }
-}): { title?: string; supersededTitle?: string } {
+}): { title?: string; supersededTitle?: string; pendingRename?: PendingRenameTitle } {
   const raw = opts.rawTitle || undefined
-  if (!raw) return { title: undefined, supersededTitle: undefined }
+  const now = opts.now ?? Date.now()
+  const pending = opts.pendingRename && opts.pendingRename.title && now < opts.pendingRename.until
+    ? opts.pendingRename
+    : undefined
+  if (pending) {
+    if (raw === pending.title) {
+      return { title: raw, supersededTitle: undefined, pendingRename: undefined }
+    }
+    const externallyRenamedElsewhere =
+      opts.prev?.paneTitle !== undefined &&
+      opts.paneTitle !== undefined &&
+      opts.paneTitle !== opts.prev.paneTitle &&
+      opts.paneTitle !== pending.title
+    if (!externallyRenamedElsewhere) {
+      return { title: pending.title, supersededTitle: undefined, pendingRename: pending }
+    }
+  }
+  if (!raw) return { title: undefined, supersededTitle: undefined, pendingRename: undefined }
   const prev = opts.prev
   if (prev?.supersededTitle && raw === prev.supersededTitle) {
-    return { title: undefined, supersededTitle: prev.supersededTitle }
+    return { title: undefined, supersededTitle: prev.supersededTitle, pendingRename: undefined }
   }
   if (
     prev &&
@@ -1820,13 +1900,13 @@ export function resolveKeptLogTitle(opts: {
     opts.paneTitle !== undefined &&
     prev.paneTitle !== opts.paneTitle
   ) {
-    return { title: undefined, supersededTitle: raw }
+    return { title: undefined, supersededTitle: raw, pendingRename: undefined }
   }
-  return { title: raw, supersededTitle: undefined }
+  return { title: raw, supersededTitle: undefined, pendingRename: undefined }
 }
 
 export interface KeptConvoOverlayLike {
-  herdrFp?: string
+  herdrGen?: number
   available: boolean
   bind?: WorkingSinceBindLike
   agentStatus?: 'busy' | 'idle' | 'waiting'
@@ -1843,7 +1923,7 @@ export interface HerdrKeptOverlayInput {
     paneId: string
     session?: string
     lost?: boolean
-    fingerprint: string
+    gen: number
   }
   kept?: KeptConvoOverlayLike
 }
@@ -1861,16 +1941,14 @@ export interface HerdrKeptOverlayResult {
   cachedTitle?: string
 }
 
-// Single unified generation-based cache overlay for herdr sidebar rows (zero
-// timestamp comparisons):
+// Single unified monotonic-generation cache overlay for herdr rows (zero
+// timestamp comparisons, irreversible invalidation):
 // - A cached conversation snapshot is valid if and only if it matches the
-//   pane/session AND the session's herdr summary fingerprint is identical to
-//   the fingerprint recorded when the cache was saved.
-// - Whenever ANY sidebar-relevant field of the herdr summary changes (status,
-//   bg task list emptying even with unchanged `since`, external pane rename,
-//   etc.), the entire cache is invalidated atomically and every field (status,
-//   running tasks, ended commands, interrupted, workingSince, title) falls back
-//   to herdr's summary together.
+//   pane/session AND its recorded `herdrGen` strictly equals the session's
+//   current monotonic herdr generation (`herdr.gen`).
+// - Whenever ANY sidebar-relevant field of the herdr summary changes, the
+//   generation increments irreversibly (A -> B -> A yields 1 -> 2 -> 3),
+//   invalidating all cache-derived fields atomically.
 export function resolveHerdrKeptOverlay(input: HerdrKeptOverlayInput): HerdrKeptOverlayResult {
   const { herdr, kept } = input
   const samePane =
@@ -1878,7 +1956,7 @@ export function resolveHerdrKeptOverlay(input: HerdrKeptOverlayInput): HerdrKept
     !!kept?.bind &&
     kept.bind.pane === herdr.paneId &&
     (!herdr.session || !kept.bind.session || kept.bind.session === herdr.session)
-  const usable = samePane && !!kept?.herdrFp && kept.herdrFp === herdr.fingerprint
+  const usable = samePane && !!kept?.herdrGen && herdr.gen > 0 && kept.herdrGen === herdr.gen
   if (!usable || !kept) {
     return {
       usable: false,

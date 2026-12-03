@@ -17,13 +17,16 @@ const order = await loadTs('../src/terminal/agentOrder.ts')
 const { IDLE_CHILDREN_KEEP, isFoldableIdleChild, splitIdleChildren, splitIdleChildEntries, mergeAndSortChildren } = order
 const sideState = await loadTs('../src/terminal/sideState.ts')
 const {
+  createHerdrGenTracker,
   herdrSummaryFingerprint,
+  OPTIMISTIC_RENAME_TTL_MS,
   reconcileAgentStatus,
   resolveAgentBgTasks,
   resolveHerdrKeptOverlay,
   resolveKeptLogTitle,
   resolveWorkingSince,
   sameSessionBind,
+  shouldKeepReadForSidebar,
 } = sideState
 
 const row = (partial) => ({
@@ -203,13 +206,17 @@ const row = (partial) => ({
   assert.match(convo, /<Picker rows=\{rows\} searchFirst=\{picking === 'search'\}[\s\S]*?openTaskIds=\{openTaskIds\}/)
 }
 
-// 5. Generation / content-fingerprint cache validity (zero timestamp comparison):
-// - Background command ends independently (bg_cmds/bg_cmd_list empty, `since` UNCHANGED)
-//   -> fingerprint changes -> entire cache invalidated -> no ghost running task.
-// - Summary unchanged -> leaving session preserves exact row fields (zero flicker).
-// - Summary updates while `/conversation` request is in flight -> stamping live
-//   response with latest fingerprint keeps fresh snapshot (no omission).
+// 5. Monotonic herdr summary generation cache validity (zero timestamp comparison):
+// - Unchanged generation -> leaving session preserves exact row fields (zero flicker).
+// - Background command/subagent ends independently (even with unchanged `since`)
+//   -> generation increments -> entire cache invalidated atomically.
+// - A -> B -> A revert -> generation advances 1 -> 2 -> 3 (irreversible invalidation!).
+// - Request in flight when summary generation changes -> old response is NOT written
+//   to sidebar cache under the new generation (only triggers follow-up read).
+// - T1: bg_cmd_list (since/title/desc/out) and bg_agent_list (task/agent/cmd/what/since)
+//   field changes also change fingerprint and advance generation.
 {
+  const tracker = createHerdrGenTracker()
   const baseHerdr = {
     paneId: 'p1',
     session: 's1',
@@ -230,12 +237,16 @@ const row = (partial) => ({
     threadTitle: '',
     bgCmds: 1,
     bgCmdTasks: ['bg-1'],
-    bgCmdIds: ['bg-1'],
-    bgAgentIds: [],
+    bgCmdList: [{ task: 'bg-1', title: 'npm run build', desc: 'long build', since: 1_699_999_950_000, out: '/tmp/a.log' }],
+    bgAgentList: [],
   }
-  const fpWithBg = herdrSummaryFingerprint(baseHerdr)
+  const fpA = herdrSummaryFingerprint(baseHerdr)
+  const gen1 = tracker.observe('k1', fpA)
+  assert.equal(gen1, 1)
+  assert.equal(tracker.observe('k1', fpA), 1, 'identical fingerprint keeps same generation')
+
   const kept = {
-    herdrFp: fpWithBg,
+    herdrGen: gen1,
     available: true,
     bind: { pane: 'p1', pid: 10, start: 1, session: 's1', agent: 'claude' },
     agentStatus: 'idle',
@@ -248,10 +259,10 @@ const row = (partial) => ({
 
   // 5a. Summary unchanged when leaving session -> cache stays valid (flicker fix).
   const unchanged = resolveHerdrKeptOverlay({
-    herdr: { paneId: 'p1', session: 's1', lost: false, fingerprint: fpWithBg },
+    herdr: { paneId: 'p1', session: 's1', lost: false, gen: tracker.observe('k1', fpA) },
     kept,
   })
-  assert.equal(unchanged.usable, true, 'unchanged herdr summary must keep cache valid across session switches')
+  assert.equal(unchanged.usable, true, 'unchanged herdr generation must keep cache valid across session switches')
   assert.equal(unchanged.convoLive, true)
   assert.equal(unchanged.convoRunning?.length, 1)
   assert.equal(unchanged.endedCmds?.length, 1)
@@ -259,18 +270,19 @@ const row = (partial) => ({
   assert.equal(unchanged.convoWorkingSince, 1_699_999_900_000)
   assert.equal(unchanged.cachedTitle, 'Cached Session Title')
 
-  // 5b. Background command ends independently while parent stays idle and
-  // `since` & `bgSince` are UNCHANGED -> fingerprint changes -> cache invalidated
-  // as a whole, no ghost running task!
+  // 5b. Background command ends independently (`since` & `bgSince` UNCHANGED)
+  // -> generation advances 1 -> 2 -> cache invalidated atomically, no ghost task.
   const fpBgEnded = herdrSummaryFingerprint({
     ...baseHerdr,
     bgCmds: 0,
     bgCmdTasks: [],
-    bgCmdIds: [],
+    bgCmdList: [],
   })
-  assert.notEqual(fpBgEnded, fpWithBg, 'emptying bg command list must change herdr fingerprint even with unchanged since')
+  assert.notEqual(fpBgEnded, fpA)
+  const gen2 = tracker.observe('k1', fpBgEnded)
+  assert.equal(gen2, 2)
   const afterBgEnded = resolveHerdrKeptOverlay({
-    herdr: { paneId: 'p1', session: 's1', lost: false, fingerprint: fpBgEnded },
+    herdr: { paneId: 'p1', session: 's1', lost: false, gen: gen2 },
     kept,
   })
   assert.equal(afterBgEnded.usable, false, 'cache must invalidate atomically when bg commands finish with unchanged since')
@@ -288,69 +300,69 @@ const row = (partial) => ({
   })
   assert.equal(bg.tasks, undefined)
 
-  // 5c. Background subagent finishes independently (`since` unchanged) -> invalidates cache too.
-  const fpSubBefore = herdrSummaryFingerprint({ ...baseHerdr, bg: 'running', rawBg: 'running', bgN: 1, bgAgentIds: ['sub-1'] })
-  const fpSubAfter = herdrSummaryFingerprint({ ...baseHerdr, bg: '', rawBg: 'none', bgN: 0, bgAgentIds: [] })
-  assert.notEqual(fpSubAfter, fpSubBefore)
-  assert.equal(
-    resolveHerdrKeptOverlay({
-      herdr: { paneId: 'p1', session: 's1', lost: false, fingerprint: fpSubAfter },
-      kept: { ...kept, herdrFp: fpSubBefore },
-    }).usable,
-    false,
-  )
+  // 5c. Review P2 #2 (A -> B -> A irreversibility): even if the summary reverts
+  // to exact fingerprint fpA, the monotonic generation advances 2 -> 3 and the
+  // old gen=1 cache NEVER resurrects!
+  const gen3 = tracker.observe('k1', fpA)
+  assert.equal(gen3, 3, 'A -> B -> A revert must advance generation monotonically (1 -> 2 -> 3)')
+  const afterRevert = resolveHerdrKeptOverlay({
+    herdr: { paneId: 'p1', session: 's1', lost: false, gen: gen3 },
+    kept,
+  })
+  assert.equal(afterRevert.usable, false, 'invalidated cache must NEVER resurrect after A -> B -> A revert')
+  assert.equal(afterRevert.convoRunning, undefined)
+  assert.equal(afterRevert.cachedTitle, undefined)
 
-  // 5d. Request in flight while herdr summary updates (T0 start fp1 -> T1 herdr
-  // moves to fp2 -> T2 live conversation read completes after T1 and records
-  // herdrFp = fp2) -> new snapshot is accepted with zero omission!
-  const fpWorking = herdrSummaryFingerprint({
-    ...baseHerdr,
-    status: 'working',
-    rawStatus: 'working',
-    since: 1_700_000_050_000,
-    bgCmds: 0,
-    bgCmdTasks: [],
-    bgCmdIds: [],
-  })
-  const keptFromInFlight = {
-    herdrFp: fpWorking,
-    available: true,
-    bind: { pane: 'p1', pid: 10, start: 1, session: 's1', agent: 'claude' },
-    agentStatus: 'busy',
-    running: [{ id: 'bg-new', kind: 'cmd', what: 'fresh task', cmd: 'pytest', ts: '2026-12-03T01:02:00.000Z' }],
-    workingSince: 1_700_000_050_000,
-  }
-  const inFlightOverlay = resolveHerdrKeptOverlay({
-    herdr: { paneId: 'p1', session: 's1', lost: false, fingerprint: fpWorking },
-    kept: keptFromInFlight,
-  })
-  assert.equal(inFlightOverlay.usable, true, 'live read completed after summary update must not be omitted')
-  assert.equal(inFlightOverlay.convoRunning?.[0]?.id, 'bg-new')
-  const rec = reconcileAgentStatus({
-    herdrStatus: 'working',
-    herdrRawStatus: 'working',
-    herdrSince: 1_700_000_050_000,
-    convoLive: inFlightOverlay.convoLive,
-    convoAgent: inFlightOverlay.convoAgent,
-    convoStatus: inFlightOverlay.convoStatus,
-    convoWorkingSince: inFlightOverlay.convoWorkingSince,
-  })
-  assert.equal(rec.sideStatus, 'working')
+  // 5d. Review P2 #1 (in-flight request during generation change):
+  // T0 request starts at gen=1 -> T1 herdr advances to gen=2 -> T2 old response
+  // arrives -> shouldKeepReadForSidebar(1, 2) is FALSE, so old response is NOT
+  // written into sidebar cache under gen=2 (only follow-up read is scheduled).
+  assert.equal(shouldKeepReadForSidebar(1, 1), true)
+  assert.equal(shouldKeepReadForSidebar(1, 2), false, 'response whose generation changed in flight must not be written to sidebar cache')
+  assert.equal(shouldKeepReadForSidebar(undefined, 1), false, 'response started without herdr gen must not be stamped under new gen')
+  assert.equal(shouldKeepReadForSidebar(undefined, undefined), true, 'tmux reads without herdr gen remain accepted')
 
-  // Verify conversation.ts uses fingerprint snapshots (no X-Corral-Now / serverAt)
-  // and schedules a follow-up read if herdr changed mid-request.
   const convoData = readSrc('../src/terminal/conversation.ts')
   assert.match(convoData, /const snapBefore = currentHerdrSnapshot\(sessionId, pane\)/)
   assert.match(convoData, /const snapAfter = currentHerdrSnapshot\(sessionId, pane\)/)
-  assert.match(convoData, /if \(snapBefore && snapAfter && snapBefore\.fingerprint !== snapAfter\.fingerprint\) \{\s*(?:\/\/[^\n]*\n\s*)*again = true/)
+  assert.match(convoData, /const keepForSidebar = shouldKeepReadForSidebar\(snapBefore\?\.gen, snapAfter\?\.gen\)/)
+  assert.match(convoData, /if \(keepForSidebar\) remember\(key, gen, rev, byseq, a, snapBefore\)/)
+  assert.doesNotMatch(convoData, /remember\([^)]*snapAfter/)
   assert.doesNotMatch(convoData, /serverAt|readGatewayAt|gatewayNowMs/)
+
+  // 5e. Theory T1: changing bg_cmd_list (since/title/out) or bg_agent_list
+  // (task/agent/cmd) on the same item ID must change fingerprint and advance gen.
+  const fpCmdTitleChanged = herdrSummaryFingerprint({
+    ...baseHerdr,
+    bgCmdList: [{ task: 'bg-1', title: 'pnpm test', desc: 'long build', since: 1_699_999_950_000, out: '/tmp/a.log' }],
+  })
+  const fpCmdOutChanged = herdrSummaryFingerprint({
+    ...baseHerdr,
+    bgCmdList: [{ task: 'bg-1', title: 'npm run build', desc: 'long build', since: 1_699_999_950_000, out: '/tmp/b.log' }],
+  })
+  const fpCmdSinceChanged = herdrSummaryFingerprint({
+    ...baseHerdr,
+    bgCmdList: [{ task: 'bg-1', title: 'npm run build', desc: 'long build', since: 1_700_000_010_000, out: '/tmp/a.log' }],
+  })
+  assert.notEqual(fpCmdTitleChanged, fpA)
+  assert.notEqual(fpCmdOutChanged, fpA)
+  assert.notEqual(fpCmdSinceChanged, fpA)
+
+  const fpAgent1 = herdrSummaryFingerprint({
+    ...baseHerdr,
+    bgAgentList: [{ id: 'sub-1', what: 'audit', since: 100, agent: 'codex', task: 't1', cmd: 'codex exec a' }],
+  })
+  const fpAgentChanged = herdrSummaryFingerprint({
+    ...baseHerdr,
+    bgAgentList: [{ id: 'sub-1', what: 'audit', since: 100, agent: 'claude', task: 't2', cmd: 'claude -p b' }],
+  })
+  assert.notEqual(fpAgentChanged, fpAgent1)
 }
 
-// 6. External pane rename: fingerprint changes immediately -> cached title is
-// discarded (no write-back effect anywhere in AgentsChat), and subsequent polls
-// returning the unchanged old log title keep it superseded until the log writes
-// a new title.
+// 6. External pane rename, optimistic /rename retention (P2 #3), and unified
+// palette / status-bar title source (P2 #4).
 {
+  const tracker = createHerdrGenTracker()
   const baseHerdr = {
     paneId: 'p1',
     session: 's1',
@@ -363,56 +375,111 @@ const row = (partial) => ({
   }
   const fpOld = herdrSummaryFingerprint(baseHerdr)
   const fpRenamed = herdrSummaryFingerprint({ ...baseHerdr, paneTitle: 'Renamed Externally' })
-  assert.notEqual(fpRenamed, fpOld)
-
+  const g1 = tracker.observe('r1', fpOld)
   const kept = {
-    herdrFp: fpOld,
+    herdrGen: g1,
     available: true,
     bind: { pane: 'p1', pid: 10, start: 1, session: 's1', agent: 'claude' },
-    title: 'Old Cached Title',
+    title: '修复支付超时',
   }
 
-  // Before external rename: fingerprint matches -> cached title is used.
+  // Before external rename: generation matches -> cached log title is exposed.
   const before = resolveHerdrKeptOverlay({
-    herdr: { paneId: 'p1', session: 's1', lost: false, fingerprint: fpOld },
+    herdr: { paneId: 'p1', session: 's1', lost: false, gen: g1 },
     kept,
   })
-  assert.equal(before.cachedTitle, 'Old Cached Title')
+  assert.equal(before.cachedTitle, '修复支付超时')
 
-  // After external rename: fingerprint differs -> cached title is discarded immediately.
+  // Review P2 #4: Command palette / status-bar `rowTitle` uses the exact same
+  // generation-validated title source (no separate `convoTitles` map) so
+  // searching by log title finds the session while valid and drops it after rename.
+  const agentsSrc = readSrc('../src/terminal/agents.ts')
+  const paletteSrc = readSrc('../src/palette.tsx')
+  const convoSrc = readSrc('../src/terminal/conversation.ts')
+  assert.doesNotMatch(agentsSrc, /export const convoTitles\b/, 'separate convoTitles map must be removed')
+  assert.match(agentsSrc, /export function titleRead\(r: AgentRow\)[\s\S]*?resolveHerdrKeptOverlay\([\s\S]*?gen: herdrRowGen\(r\)/)
+  assert.match(convoSrc, /registerKeptConvoReader\(keptConvoState\)/)
+  assert.match(paletteSrc, /useKeptConvoVersion\(\)/)
+  // Behavioral matchQuery check with the resolved title (pane only says "corral", log title says "修复支付超时").
+  const matchQuery = (q, ...fields) => {
+    const tokens = q.trim().toLowerCase().split(/\s+/).filter(Boolean)
+    const hay = fields.filter(Boolean).join(' ').toLowerCase()
+    return tokens.every((tok) => hay.includes(tok))
+  }
+  const paletteTitleValid = before.cachedTitle || 'corral'
+  assert.equal(matchQuery('支付超时', paletteTitleValid, 'devbox-01', '~', '/home/dev/corral', 'claude'), true)
+
+  // After external rename: generation advances -> cached log title discarded.
+  const g2 = tracker.observe('r1', fpRenamed)
+  assert.equal(g2, 2)
   const after = resolveHerdrKeptOverlay({
-    herdr: { paneId: 'p1', session: 's1', lost: false, fingerprint: fpRenamed },
+    herdr: { paneId: 'p1', session: 's1', lost: false, gen: g2 },
     kept,
   })
   assert.equal(after.usable, false)
-  assert.equal(after.cachedTitle, undefined, 'external pane rename must discard cached title immediately')
+  assert.equal(after.cachedTitle, undefined)
+  const paletteTitleAfterRename = after.cachedTitle || 'Renamed Externally'
+  assert.equal(matchQuery('支付超时', paletteTitleAfterRename, 'devbox-01', '~', '/home/dev/corral', 'claude'), false)
+  assert.equal(matchQuery('Renamed', paletteTitleAfterRename, 'devbox-01', '~', '/home/dev/corral', 'claude'), true)
 
-  // Subsequent poll while open returns unchanged old log title with new paneTitle:
-  // resolveKeptLogTitle supersedes it so the old title never re-binds to the new pane title.
-  const pollAfterRename = resolveKeptLogTitle({
-    rawTitle: 'Old Cached Title',
-    paneTitle: 'Renamed Externally',
-    prev: { rawTitle: 'Old Cached Title', paneTitle: 'Old Pane Title' },
-  })
-  assert.equal(pollAfterRename.title, undefined)
-  assert.equal(pollAfterRename.supersededTitle, 'Old Cached Title')
+  // Even if pane later renames back to 'Old Pane Title' (A -> B -> A), g3 = 3 !== g1 -> stays discarded.
+  const g3 = tracker.observe('r1', fpOld)
+  assert.equal(g3, 3)
+  assert.equal(
+    resolveHerdrKeptOverlay({ herdr: { paneId: 'p1', session: 's1', lost: false, gen: g3 }, kept }).cachedTitle,
+    undefined,
+  )
 
-  // Repeated polls with same unchanged old log title stay superseded.
-  const pollAgain = resolveKeptLogTitle({
-    rawTitle: 'Old Cached Title',
-    paneTitle: 'Renamed Externally',
-    prev: { rawTitle: 'Old Cached Title', paneTitle: 'Renamed Externally', supersededTitle: 'Old Cached Title' },
-  })
-  assert.equal(pollAgain.title, undefined)
+  // Review P2 #3: Optimistic `/rename` title survives an immediate stale log
+  // read until the log echoes the renamed title or 60s elapse.
+  assert.equal(OPTIMISTIC_RENAME_TTL_MS, 60_000)
+  const t0 = 1_700_000_000_000
+  const pending = { title: 'New Optimistic Title', until: t0 + OPTIMISTIC_RENAME_TTL_MS }
 
-  // A genuinely new title written into the log (e.g. /rename) takes effect again.
-  const pollNewTitle = resolveKeptLogTitle({
-    rawTitle: 'Fresh Log Title',
-    paneTitle: 'Fresh Log Title',
-    prev: { rawTitle: 'Old Cached Title', paneTitle: 'Renamed Externally', supersededTitle: 'Old Cached Title' },
+  // Immediate refresh returns old log title 'Old Title' -> optimistic title MUST hold!
+  const staleLogAfterRename = resolveKeptLogTitle({
+    rawTitle: 'Old Title',
+    paneTitle: 'Old Pane Title',
+    now: t0 + 1_500,
+    pendingRename: pending,
+    prev: { rawTitle: 'Old Title', paneTitle: 'Old Pane Title' },
   })
-  assert.equal(pollNewTitle.title, 'Fresh Log Title')
-  assert.equal(pollNewTitle.supersededTitle, undefined)
+  assert.equal(staleLogAfterRename.title, 'New Optimistic Title', 'stale log response must not overwrite optimistic /rename title')
+  assert.deepEqual(staleLogAfterRename.pendingRename, pending)
+
+  // Once the CLI flushes the new title to the log, pendingRename confirms & clears.
+  const confirmedRename = resolveKeptLogTitle({
+    rawTitle: 'New Optimistic Title',
+    paneTitle: 'New Optimistic Title',
+    now: t0 + 4_000,
+    pendingRename: pending,
+    prev: { rawTitle: 'Old Title', paneTitle: 'Old Pane Title' },
+  })
+  assert.equal(confirmedRename.title, 'New Optimistic Title')
+  assert.equal(confirmedRename.pendingRename, undefined)
+
+  // After 60s timeout without confirmation, falls back to log title and clears pendingRename.
+  const expiredRename = resolveKeptLogTitle({
+    rawTitle: 'Old Title',
+    paneTitle: 'Old Pane Title',
+    now: t0 + OPTIMISTIC_RENAME_TTL_MS + 1,
+    pendingRename: pending,
+    prev: { rawTitle: 'Old Title', paneTitle: 'Old Pane Title' },
+  })
+  assert.equal(expiredRename.title, 'Old Title')
+  assert.equal(expiredRename.pendingRename, undefined)
+
+  // External pane rename to an unrelated title overrides pendingRename too.
+  const externalOverridesPending = resolveKeptLogTitle({
+    rawTitle: 'Old Title',
+    paneTitle: 'Externally Renamed Elsewhere',
+    now: t0 + 2_000,
+    pendingRename: pending,
+    prev: { rawTitle: 'Old Title', paneTitle: 'Old Pane Title' },
+  })
+  assert.equal(externalOverridesPending.title, undefined)
+  assert.equal(externalOverridesPending.pendingRename, undefined)
+  assert.equal(externalOverridesPending.supersededTitle, 'Old Title')
 
   // Verify AgentsChat has NO titles.set write-back path anywhere.
   const agentsChat = readSrc('../src/pages/AgentsChat.tsx')

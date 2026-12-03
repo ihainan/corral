@@ -4,7 +4,7 @@ import { getPrefs, usePrefs } from '../prefs'
 import { isPushConnected, isPushHostCovered, onPushAgents, onPushStateChange, watchPushHosts } from './pushEvents'
 import { agentsNextPollDelay, allVisibleHostsCovered, createAgentsHintCoalescer } from './pushEventsLogic'
 import { agentKey } from './sessionName'
-import { herdrSummaryFingerprint } from './sideState'
+import { createHerdrGenTracker, herdrSummaryFingerprint, resolveHerdrKeptOverlay, type KeptConvoOverlayLike } from './sideState'
 
 // The agents of the sessions the gateway has open, as the Agents page and
 // the conversation view's list show them: what herdr reports for each herdr
@@ -183,7 +183,7 @@ export function noteVisibleHosts(ids: number[]) {
 export function forgetSessions() {
   lastList = null
   visibleHostIds = null
-  convoTitles.clear() // (the titles read: another's agents' as well)
+  herdrGens.clear()
   listFailed = false
   told()
   visibleHostListeners.forEach((f) => f())
@@ -201,6 +201,7 @@ export function noteSessions(all: SessionInfo[] | null, at = 0) {
   else {
     rawList = all.filter((x) => x.state === 'running')
     lastList = withExpected(rawList)
+    observeHerdrGenerations(lastList)
     markRead(lastList, at)
     listFailed = false
   }
@@ -236,6 +237,7 @@ export function expectSession(id: string, apply: (s: SessionInfo) => SessionInfo
   expects.push({ id, apply, seen, until: Date.now() + ms })
   if (rawList) {
     lastList = withExpected(rawList)
+    observeHerdrGenerations(lastList)
     markRead(lastList, listReadAt.get(rawList) ?? 0)
   }
   told()
@@ -483,16 +485,29 @@ export function useWaitingCount(poll: boolean): { n: number | null; working: num
   return v
 }
 
-// The titles read of agents' logs, by agent key, with what its pane's title
-// was then and its session (see keptTitle in AgentsChat): one map for the
-// page, the list and the command palette naming an agent alike.
-export type ConvoTitles = Map<string, { title: string; pane: string; session: string }>
-export const convoTitles: ConvoTitles = new Map()
-// A row's title as its log was read, if still its: its pane not renamed since, its session the same.
+const herdrGens = createHerdrGenTracker()
+
+type KeptStateReader = (sessionId: string, pane: string | undefined) => KeptConvoOverlayLike | undefined
+let readKeptState: KeptStateReader | null = null
+export function registerKeptConvoReader(fn: KeptStateReader) {
+  readKeptState = fn
+}
+
+// A row's title as its log was read, validated through the exact same
+// monotonic herdr generation check as the sidebar (single source of truth for
+// command palette, status bar list, sidebar, and tabs).
 export function titleRead(r: AgentRow): string | undefined {
-  const k = convoTitles.get(r.key)
-  if (!k || paneTitle(r.a.title) !== k.pane) return undefined
-  return r.a.session && k.session && r.a.session !== k.session ? undefined : k.title
+  const kept = readKeptState?.(r.s.id, r.a.pane_id)
+  if (!kept) return undefined
+  return resolveHerdrKeptOverlay({
+    herdr: {
+      paneId: r.a.pane_id,
+      session: r.a.session,
+      lost: r.lost,
+      gen: herdrRowGen(r),
+    },
+    kept,
+  }).cachedTitle
 }
 
 // A session as the last list read has it (null when it has none).
@@ -519,14 +534,24 @@ export function herdrRowFingerprint(r: Pick<AgentRow, 'a' | 'status' | 'lost' | 
     threadTitle: r.a.thread_title,
     bgCmds: r.a.bg_cmds,
     bgCmdTasks: r.a.bg_cmd_tasks,
-    bgCmdIds: r.a.bg_cmd_list?.map((c) => c.task || c.title || ''),
-    bgAgentIds: r.a.bg_agent_list?.map((x) => x.id),
+    bgCmdList: r.a.bg_cmd_list,
+    bgAgentList: r.a.bg_agent_list,
   })
 }
 
-// Snapshot of the current herdr summary fingerprint & normalized pane title for
-// a (sessionId, pane) pair from the latest received session list.
-export function currentHerdrSnapshot(sessionId: string, pane: string | undefined): { fingerprint: string; paneTitle: string } | undefined {
+export function herdrRowGen(r: Pick<AgentRow, 'key' | 'a' | 'status' | 'lost' | 'bg'>): number {
+  return herdrGens.observe(r.key, herdrRowFingerprint(r))
+}
+
+function observeHerdrGenerations(list: SessionInfo[]) {
+  for (const r of listAgents(list).rows) {
+    herdrGens.observe(r.key, herdrRowFingerprint(r))
+  }
+}
+
+// Snapshot of the current monotonic herdr summary generation & normalized pane
+// title for a (sessionId, pane) pair from the latest received session list.
+export function currentHerdrSnapshot(sessionId: string, pane: string | undefined): { gen: number; paneTitle: string } | undefined {
   if (!pane || !lastList) return undefined
   const s = lastList.find((x) => x.id === sessionId)
   if (!s || s.persistence !== 'herdr') return undefined
@@ -534,7 +559,7 @@ export function currentHerdrSnapshot(sessionId: string, pane: string | undefined
   const { rows } = listAgents(lastList)
   const hit = rows.find((r) => r.key === key)
   if (!hit) return undefined
-  return { fingerprint: herdrRowFingerprint(hit), paneTitle: paneTitle(hit.a.title) }
+  return { gen: herdrRowGen(hit), paneTitle: paneTitle(hit.a.title) }
 }
 
 export function useRunningSessions(on: boolean, every = 3000): { sessions: SessionInfo[] | null; failed: boolean } {

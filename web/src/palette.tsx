@@ -31,6 +31,7 @@ import { navigate, usePath } from './router'
 import { copyText, Dialog, keysInUse, useMedia, useToast } from './components/ui'
 import { useConnect } from './connect'
 import { listAgents, matchQuery, rowTitle, useRunningSessions, type AgentRow } from './terminal/agents'
+import { useKeptConvoVersion } from './terminal/conversation'
 import { AgentIcon } from './terminal/agentIcons'
 import { askNewAgent } from './terminal/newAgent'
 import { openSettingsModal } from './pages/Settings'
@@ -156,6 +157,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
 
   // (The agents as the list has them: read now, as the list reads them, while open.)
   const { sessions } = useRunningSessions(true, 5000)
+  const keptConvoVer = useKeptConvoVersion()
   const [hosts, setHosts] = useState<Host[] | null>(null)
   useEffect(() => {
     let live = true
@@ -617,6 +619,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
     }
   }, [
     sessions,
+    keptConvoVer,
     hosts,
     rows,
     parsed.mode,

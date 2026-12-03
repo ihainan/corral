@@ -2,13 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { api, ApiError, authGen } from '../api'
 import { triggerCorraldHintsCheck } from '../corraldApi'
 import type { RowCmds } from './agentOrder'
-import { currentHerdrSnapshot, knownSession } from './agents'
+import { currentHerdrSnapshot, knownSession, registerKeptConvoReader } from './agents'
 import { isInterruptedTurn } from './interruptDraft'
 import { nextConvoPeers, type ConvoPeerInfo } from './peerSender'
 import { isPushHostCovered, onPushConvo, onPushStateChange, watchPushHosts } from './pushEvents'
 import { CONVO_POLL_COVERED, convoNextPollDelay, matchesConvoHint, type ConvoRequestSource } from './pushEventsLogic'
 import { convoNonePollDelay } from './convoLocateState'
-import { resolveKeptLogTitle, resolveWorkingSince } from './sideState'
+import { OPTIMISTIC_RENAME_TTL_MS, resolveKeptLogTitle, resolveWorkingSince, shouldKeepReadForSidebar, type PendingRenameTitle } from './sideState'
 
 // The conversation view's data: the agent's own log of the session in the
 // focused (herdr) or active (tmux) pane, as the gateway reads it
@@ -396,9 +396,9 @@ const initial = (of?: string): Convo => ({ status: 'loading', entries: [], older
 // is made from it again, never from a state not yet drawn.)
 export interface KeptConvoState {
   at: number
-  // Content fingerprint of the session's herdr summary at the moment this
-  // snapshot was saved; cache is valid for herdr rows only while this matches.
-  herdrFp?: string
+  // Monotonic generation of the session's herdr summary at the moment this
+  // snapshot was read; cache is valid for herdr rows only while equal.
+  herdrGen?: number
   available: boolean
   bind?: ConvoBind
   agentStatus?: 'busy' | 'idle' | 'waiting'
@@ -425,8 +425,10 @@ interface Kept {
   rawTitle?: string
   paneTitle?: string
   supersededTitle?: string
+  pendingRename?: PendingRenameTitle
 }
 const kept = new Map<string, Kept>()
+const pendingRenames = new Map<string, PendingRenameTitle>()
 const KEEP = 40 // (as many as the agents' page keeps drawn — 20 tabs, each of two with a split — see its tabs)
 const keyOf = (session: string, pane?: string) => session + ' ' + (pane ?? '')
 let keptVersion = 0
@@ -443,15 +445,34 @@ export function useKeptConvoVersion(): number {
   return useSyncExternalStore(subscribeKept, () => keptVersion, () => keptVersion)
 }
 
+function keptSig(summary: KeptConvoState): string {
+  return JSON.stringify({
+    herdrGen: summary.herdrGen,
+    available: summary.available,
+    bind: summary.bind,
+    agentStatus: summary.agentStatus,
+    waitingFor: summary.waitingFor,
+    asking: summary.asking,
+    title: summary.title,
+    running: summary.running,
+    endedCmds: summary.endedCmds,
+    bgCmds: summary.bgCmds,
+    bgAgents: summary.bgAgents,
+    workingSince: summary.workingSince,
+    interrupted: summary.interrupted,
+  })
+}
+
 function buildKeptSummary(
   at: number,
-  herdrFp: string | undefined,
+  herdrGen: number | undefined,
   paneTitle: string | undefined,
   allEntries: ConvoEntry[],
   tail: ConvoEntry[],
   facts: Omit<Answer, 'entries' | 'gen' | 'rev' | 'reset' | 'more'>,
   prev?: Kept,
-): { summary: KeptConvoState; sig: string; rawTitle?: string; paneTitle?: string; supersededTitle?: string } {
+  pending?: PendingRenameTitle,
+): { summary: KeptConvoState; sig: string; rawTitle?: string; paneTitle?: string; supersededTitle?: string; pendingRename?: PendingRenameTitle } {
   const bgCmds = cmdsOf(facts)
   const bgAgents = facts.bg_agent_list?.length ? facts.bg_agent_list : undefined
   const running = facts.running?.length ? facts.running : undefined
@@ -463,11 +484,13 @@ function buildKeptSummary(
   const titleRes = resolveKeptLogTitle({
     rawTitle,
     paneTitle,
+    now: at,
+    pendingRename: pending ?? prev?.pendingRename,
     prev: prev ? { rawTitle: prev.rawTitle, paneTitle: prev.paneTitle, supersededTitle: prev.supersededTitle } : undefined,
   })
   const summary: KeptConvoState = {
     at,
-    herdrFp,
+    herdrGen,
     available: facts.available,
     bind: facts.bind,
     agentStatus: facts.agent_status,
@@ -481,22 +504,14 @@ function buildKeptSummary(
     workingSince,
     interrupted: interrupted || undefined,
   }
-  const sig = JSON.stringify({
-    herdrFp: summary.herdrFp,
-    available: summary.available,
-    bind: summary.bind,
-    agentStatus: summary.agentStatus,
-    waitingFor: summary.waitingFor,
-    asking: summary.asking,
-    title: summary.title,
-    running: summary.running,
-    endedCmds: summary.endedCmds,
-    bgCmds: summary.bgCmds,
-    bgAgents: summary.bgAgents,
-    workingSince: summary.workingSince,
-    interrupted: summary.interrupted,
-  })
-  return { summary, sig, rawTitle, paneTitle, supersededTitle: titleRes.supersededTitle }
+  return {
+    summary,
+    sig: keptSig(summary),
+    rawTitle,
+    paneTitle,
+    supersededTitle: titleRes.supersededTitle,
+    pendingRename: titleRes.pendingRename,
+  }
 }
 
 function remember(
@@ -505,7 +520,7 @@ function remember(
   rev: number,
   byseq: Map<number, ConvoEntry>,
   a: Answer,
-  snap?: { fingerprint: string; paneTitle: string },
+  snap?: { gen: number; paneTitle: string },
 ) {
   const { entries: _e, gen: _g, rev: _r, reset: _x, more: _m, ...facts } = a
   const prev = kept.get(key)
@@ -514,7 +529,9 @@ function remember(
   const allEntries = [...byseq.values()].sort((x, y) => x.seq - y.seq)
   const tail = allEntries.slice(-TAIL)
   const at = Date.now()
-  const built = buildKeptSummary(at, snap?.fingerprint, snap?.paneTitle, allEntries, tail, facts, prev)
+  const built = buildKeptSummary(at, snap?.gen, snap?.paneTitle, allEntries, tail, facts, prev, pendingRenames.get(key))
+  if (built.pendingRename) pendingRenames.set(key, built.pendingRename)
+  else pendingRenames.delete(key)
   kept.set(key, {
     gen,
     rev,
@@ -527,6 +544,7 @@ function remember(
     rawTitle: built.rawTitle,
     paneTitle: built.paneTitle,
     supersededTitle: built.supersededTitle,
+    pendingRename: built.pendingRename,
   })
   let evicted = false
   while (kept.size > KEEP) {
@@ -537,30 +555,24 @@ function remember(
 }
 
 // Optimistically update the cached title immediately after an explicit local
-// `/rename` command (never called for external pane title changes).
-export function noteOptimisticConvoTitle(sessionId: string, pane: string | undefined, title: string) {
+// `/rename` command and retain it as pending until the log echoes it or 60s
+// elapse (never called for external pane title changes).
+export function noteOptimisticConvoTitle(sessionId: string, pane: string | undefined, title: string, now = Date.now()) {
   const key = keyOf(sessionId, pane)
+  const nextTitle = title.trim() || undefined
+  if (!nextTitle) return
+  const pending: PendingRenameTitle = { title: nextTitle, until: now + OPTIMISTIC_RENAME_TTL_MS }
+  pendingRenames.set(key, pending)
   const cur = kept.get(key)
   if (!cur) return
-  const nextTitle = title.trim() || undefined
-  if (cur.summary.title === nextTitle && cur.supersededTitle === undefined) return
   const summary: KeptConvoState = { ...cur.summary, title: nextTitle }
-  const sig = JSON.stringify({
-    herdrFp: summary.herdrFp,
-    available: summary.available,
-    bind: summary.bind,
-    agentStatus: summary.agentStatus,
-    waitingFor: summary.waitingFor,
-    asking: summary.asking,
-    title: summary.title,
-    running: summary.running,
-    endedCmds: summary.endedCmds,
-    bgCmds: summary.bgCmds,
-    bgAgents: summary.bgAgents,
-    workingSince: summary.workingSince,
-    interrupted: summary.interrupted,
+  kept.set(key, {
+    ...cur,
+    summary,
+    sig: keptSig(summary),
+    supersededTitle: undefined,
+    pendingRename: pending,
   })
-  kept.set(key, { ...cur, summary, sig, rawTitle: nextTitle, supersededTitle: undefined })
   notifyKept()
 }
 
@@ -582,15 +594,13 @@ export async function prefetchConversation(sessionId: string, pane: string | und
   })
   if (kept.has(key) || authGen() !== account) return false
   const snapAfter = currentHerdrSnapshot(sessionId, pane)
-  // If herdr changed while background prefetch was in flight, stamp with
-  // snapBefore so a potentially stale prefetch never masks the newer summary.
-  const snap = snapBefore && snapAfter && snapBefore.fingerprint !== snapAfter.fingerprint ? snapBefore : (snapAfter ?? snapBefore)
+  if (!shouldKeepReadForSidebar(snapBefore?.gen, snapAfter?.gen)) return false
   if (!a.available) {
-    remember(key, a.gen, 0, new Map(), a, snap)
+    remember(key, a.gen, 0, new Map(), a, snapBefore)
     return true
   }
   const entries = a.entries.slice(-MAX)
-  remember(key, a.gen, a.rev, new Map(entries.map((e) => [e.seq, e])), a, snap)
+  remember(key, a.gen, a.rev, new Map(entries.map((e) => [e.seq, e])), a, snapBefore)
   return true
 }
 
@@ -611,9 +621,10 @@ export async function conversationReadable(sessionId: string, pane: string | und
   if (authGen() !== account) throw new ApiError(0, 'aborted', 'signed out meanwhile')
   if (!kept.has(key)) {
     const snapAfter = currentHerdrSnapshot(sessionId, pane)
-    const snap = snapBefore && snapAfter && snapBefore.fingerprint !== snapAfter.fingerprint ? snapBefore : (snapAfter ?? snapBefore)
-    const entries = a.available ? a.entries.slice(-MAX) : []
-    remember(key, a.gen, a.available ? a.rev : 0, new Map(entries.map((e) => [e.seq, e])), a, snap)
+    if (shouldKeepReadForSidebar(snapBefore?.gen, snapAfter?.gen)) {
+      const entries = a.available ? a.entries.slice(-MAX) : []
+      remember(key, a.gen, a.available ? a.rev : 0, new Map(entries.map((e) => [e.seq, e])), a, snapBefore)
+    }
   }
   return a.available
 }
@@ -637,9 +648,11 @@ export function keptEndedCmds(sessionId: string, pane: string | undefined): Conv
 export function keptConvoState(sessionId: string, pane: string | undefined): KeptConvoState | undefined {
   return kept.get(keyOf(sessionId, pane))?.summary
 }
+registerKeptConvoReader(keptConvoState)
 
 // (Another account signed in, or none: nothing of the one before stays.)
 export function forgetConversations() {
+  pendingRenames.clear()
   if (!kept.size) return
   kept.clear()
   notifyKept()
@@ -782,11 +795,12 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
         })
         if (stopped || mine.signal.aborted) return
         const snapAfter = currentHerdrSnapshot(sessionId, pane)
-        if (snapBefore && snapAfter && snapBefore.fingerprint !== snapAfter.fingerprint) {
-          // Herdr summary changed while this read was in flight: accept the
-          // response under the latest fingerprint (so reads completed after the
-          // summary update are never omitted), and immediately trigger one
-          // follow-up read to converge if the host read happened before it.
+        const keepForSidebar = shouldKeepReadForSidebar(snapBefore?.gen, snapAfter?.gen)
+        if (!keepForSidebar) {
+          // Herdr summary generation changed while this request was in flight:
+          // do NOT write this response into the sidebar cache under the new
+          // generation — only schedule an immediate follow-up read to fetch a
+          // snapshot guaranteed to be after the new summary generation.
           again = true
         }
         // (An answer for the pane that was in front: ask again for this one.)
@@ -815,7 +829,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
               ? c
               : { ...initial(key), status: 'none', reason: a.reason, gen: a.gen, bind: a.bind, meta, agentStatus: a.agent_status, waitingFor: a.waiting_for, okAt: now, changedAt: now, defaultChanged: a.default_changed }
           })
-          remember(key, gen, rev, byseq, a, snapAfter ?? snapBefore)
+          if (keepForSidebar) remember(key, gen, rev, byseq, a, snapBefore)
         } else {
           const fresh = a.reset || a.gen !== gen
           // (Answered, or another reading: asked of that no more. Asked of a
@@ -853,7 +867,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
             if (!entries && c.of === key && c.status === 'ready' && c.quietAt === quietAt && c.gen === a.gen && c.older === older && c.olderCut === olderCut && c.loadingOlder === loadingOlder && sameBind(c.bind, a.bind) && c.agentStatus === a.agent_status && c.waitingFor === a.waiting_for && c.bgCmds === bgCmds && c.bgAgents === bgAgents && c.title === a.title && c.tasks === tasks && c.meta === meta && c.queued === queued && c.running === running && c.endedCmds === endedCmds && c.peers === peers && !c.failing && c.defaultChanged === a.default_changed) return c
             return { ...initial(key), status: 'ready', entries: entries ?? c.entries, older, olderCut, loadingOlder, gen: a.gen, bind: a.bind, agentStatus: a.agent_status, waitingFor: a.waiting_for, bgCmds, bgAgents, quietAt, title: a.title || undefined, tasks, meta, queued, running, endedCmds, peers, failing: false, okAt: now, changedAt: entries ? now : c.changedAt, of: key, defaultChanged: a.default_changed }
           })
-          remember(key, gen, rev, byseq, a, snapAfter ?? snapBefore)
+          if (keepForSidebar) remember(key, gen, rev, byseq, a, snapBefore)
           lastActive = a.entries.length > 0 && !fresh
           lastMore = !!a.more
           lastLocating = false
