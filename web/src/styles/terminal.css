@@ -2105,6 +2105,33 @@ button.gch-ut:hover { background: var(--term-hover); }
 .convo-bar-status.is-act:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: 2px; }
 @media (pointer: coarse) { .convo-bar-status.is-act { min-height: 36px; padding: 8px; margin: -6px 0; } }
 @media (forced-colors: active) { .convo-bar-status { border: 1px solid CanvasText; } .convo-bar-status::before { background: CanvasText; } }
+/* Persistent background-tasks pill beside the agent status (working, blocked, or idle). */
+.convo-bar-bg {
+  position: relative; flex: none; display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 8px; border: 1px solid color-mix(in srgb, var(--term-accent-text) 28%, var(--term-line));
+  border-radius: 999px; background: color-mix(in srgb, var(--term-accent-text) 10%, transparent);
+  color: var(--term-accent-text); font-family: inherit;
+  font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500;
+  font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer;
+}
+.convo-bar-bg:hover { background: color-mix(in srgb, var(--term-accent-text) 16%, transparent); }
+.convo-bar-bg[aria-expanded='true'] {
+  background: color-mix(in srgb, var(--term-accent-text) 18%, transparent);
+  border-color: color-mix(in srgb, var(--term-accent-text) 46%, var(--term-line));
+}
+.convo-bar-bg:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: 2px; }
+.convo-bar-bg-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--term-accent-text); }
+@media (pointer: coarse) {
+  .convo-bar-bg::after { content: ''; position: absolute; inset: -8px -4px; }
+}
+@media (max-width: 640px) {
+  .convo-bar { gap: 6px; padding-left: max(12px, env(safe-area-inset-left, 0px)); padding-right: max(12px, env(safe-area-inset-right, 0px)); }
+  .convo-bar-status { padding: 2px 4px; gap: 4px; }
+}
+@media (forced-colors: active) {
+  .convo-bar-bg { border: 1px solid ButtonText; color: ButtonText; }
+  .convo-bar-bg-dot { background: ButtonText; }
+}
 .convo-waiting {
   flex: none; display: flex; align-items: center; gap: 12px; justify-content: space-between; padding: 8px 8px 8px 14px;
   border: 1px solid var(--term-warn-text); border-radius: var(--r-lg); background: var(--term-bg); font-size: var(--fs-ui); line-height: var(--lh-ui); font-weight: 500;
