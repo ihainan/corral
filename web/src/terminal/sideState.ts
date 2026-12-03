@@ -397,6 +397,99 @@ export function mergeRowTasks(
   return out.length ? out : undefined
 }
 
+export interface AgentBgTasksInput {
+  herdrTasks?: RowTask[]
+  convoRunning?: RunningTaskLike[]
+  endedCmds?: readonly EndedCmdLike[]
+  rawCmds?: RowCmds
+  lost?: boolean
+}
+
+export interface AgentBgTasks {
+  tasks: RowTask[] | undefined
+  live: RowTask[]
+  ended: RowTask[]
+  overflowCount: number
+  count: number
+}
+
+// summarizeBgTasks partitions a merged RowTask list into live background items
+// (running commands and kind==='agent' background tasks) and ended items, and
+// derives total command count and overflow count without cross-source ID addition:
+//   cmdCount = max(liveCmdCount, rawCmds.n)
+//   overflowCount = max(0, cmdCount - liveCmdCount)
+//   count = cmdCount + liveAgentCount
+// Intentional trade-off: when commands have already ended in the conversation
+// log while the periodic host-scan snapshot (rawCmds.n) has not refreshed yet,
+// count/overflowCount may briefly show the stale host total and self-correct on
+// the next host scan. This prevents double-counting when host-scan and log IDs
+// differ across backend truncation (maxCmdsShown=8).
+export function summarizeBgTasks(
+  tasks: readonly RowTask[] | undefined,
+  opts?: { rawCmds?: RowCmds; lost?: boolean },
+): AgentBgTasks {
+  if (opts?.lost) {
+    return { tasks: undefined, live: [], ended: [], overflowCount: 0, count: 0 }
+  }
+  const live: RowTask[] = []
+  const ended: RowTask[] = []
+  let liveCmdCount = 0
+  let liveAgentCount = 0
+  for (const x of tasks ?? []) {
+    if (x.live === false) {
+      ended.push(x)
+    } else if (x.kind === 'cmd') {
+      live.push(x)
+      liveCmdCount++
+    } else if (x.kind === 'agent') {
+      live.push(x)
+      liveAgentCount++
+    }
+  }
+  const hostCmdCount = Math.max(0, opts?.rawCmds?.n ?? 0)
+  const cmdCount = Math.max(liveCmdCount, hostCmdCount)
+  const overflowCount = Math.max(0, cmdCount - liveCmdCount)
+  return {
+    tasks: tasks?.length ? [...tasks] : undefined,
+    live,
+    ended,
+    overflowCount,
+    count: cmdCount + liveAgentCount,
+  }
+}
+
+// resolveAgentBgTasks builds the unified background task list (live + ended +
+// host-scan overflow) for an agent regardless of whether it is working, blocked,
+// or idle (only suppressed when herdr is lost). Shared by sidebar/phone list rows
+// and the conversation header/sheet without altering liveRowCmds's turnOver gate.
+export function resolveAgentBgTasks(input: AgentBgTasksInput): AgentBgTasks {
+  if (input.lost) {
+    return { tasks: undefined, live: [], ended: [], overflowCount: 0, count: 0 }
+  }
+  const merged = mergeRowTasks(input.herdrTasks, input.convoRunning, {
+    lost: input.lost,
+    endedCmds: input.endedCmds,
+  })
+  return summarizeBgTasks(merged, {
+    rawCmds: input.rawCmds,
+    lost: input.lost,
+  })
+}
+
+// shouldKeepBgSheetOpen determines whether the phone background-tasks bottom
+// sheet may stay open. When the list becomes empty, the caller must clear its
+// open state so a later background task never auto-opens the sheet and steals focus.
+export function shouldKeepBgSheetOpen(opts: {
+  open: boolean
+  active: boolean
+  dockable: boolean
+  liveCount: number
+  endedCount: number
+  overflowCount: number
+}): boolean {
+  return opts.open && opts.active && !opts.dockable && (opts.liveCount > 0 || opts.endedCount > 0 || opts.overflowCount > 0)
+}
+
 // liveRowCmds derives the parent row's active RowCmds from the exact same
 // merged/deduplicated task list used to render child rows, so parent bg/working
 // state, tab marks, and conversation headers stay strictly consistent when an
