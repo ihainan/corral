@@ -11,7 +11,7 @@ import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { allChildrenByParent, asHeld, buildAgentGroups, childProgressOf, dayStart, FOLDED, foldAt, hasBgCli, IDLE_CHILDREN_KEEP, idleFoldKey, idleFoldLabelKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, showMobileChildProgress, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
 import { resolvePaneHeader } from './agentTabPolicy'
-import { agentStatusMark, buildWorkItems, conversationRunningItems, filterHostCmds, isHostTitleCut, resolveAgentBgTasks, resolveBgCmdPanel, stampAgeMs, summarizeBgTasks, type BgCmdExitInfo, type RedirectFile } from './sideState'
+import { agentStatusMark, buildWorkItems, conversationRunningItems, filterHostCmds, isHostTitleCut, resolveAgentBgTasks, resolveBgCmdPanel, shouldKeepBgSheetOpen, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type RedirectFile } from './sideState'
 import { copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
 import { setSuppressedAlertTargets } from '../components/inPageAlertSuppress'
 import { useCorraldSideBanner } from '../components/CorraldHintBanner'
@@ -140,6 +140,7 @@ export interface ConvoAgent {
   dialog?: boolean // (Claude Code has a dialog of its own open, a picker or /usage, say: not a question to answer here)
   cmds?: RowCmds // (its turn over: commands it left running in the background)
   tasks?: RowTask[] // (what it set going in the background, as the gateway found on the host: its side-list row's)
+  bgTasks?: AgentBgTasks // unified background task summary (live + ended + host-scan overflow) shared with list rows
   other?: string // the program in the pane, when it is not Claude Code
   program?: string // the program in the pane, for its icon
   interrupted?: boolean // latest ended turn was interrupted by the user
@@ -902,29 +903,34 @@ export function ConversationView({
     else openCmd({ id: t.id, kind: 'cmd', what: t.name, cmd: t.cmd || undefined, cmd_cut: t.cmd_cut, fromHost: t.fromHost, cwd: t.cwd, out: t.out, ts: t.since ? new Date(t.since).toISOString() : undefined })
   }, [taskAsked, active, convo.status, convo.of, openSub, openCmd])
   // What it left running in the background: shared with the sidebar/phone list
-  // via resolveAgentBgTasks/summarizeBgTasks so header badge counts and entries
-  // match the list across working, blocked, and idle states.
+  // via resolveAgentBgTasks/summarizeBgTasks so header badge counts, overflow,
+  // and entries match the list across working, blocked, and idle states.
   const bgSummary = useMemo(
     () =>
-      agent
-        ? summarizeBgTasks(agent.tasks)
+      agent?.bgTasks ??
+      (agent
+        ? summarizeBgTasks(agent.tasks, { rawCmds: agent.cmds, endedCmds: convo.endedCmds })
         : resolveAgentBgTasks({
             convoRunning: convo.status === 'ready' && !convo.failing ? convo.running : undefined,
             endedCmds: convo.status === 'ready' && !convo.failing ? convo.endedCmds : undefined,
-          }),
-    [agent, convo.status, convo.failing, convo.running, convo.endedCmds],
+            rawCmds: convo.status === 'ready' && !convo.failing ? convo.bgCmds : undefined,
+          })),
+    [agent, convo.status, convo.failing, convo.running, convo.endedCmds, convo.bgCmds],
   )
   const runningItems = useMemo(() => conversationRunningItems(convo.running, agent?.tasks), [convo.running, agent?.tasks])
   const hostCmds = useMemo(
     () => (agent?.cmds && agent.status !== 'blocked' ? filterHostCmds(agent.cmds, runningItems) : undefined),
     [agent?.cmds, agent?.status, runningItems],
   )
-  const bgOverflowCount = hostCmds ? Math.max(hostCmds.n - hostCmds.list.length, 0) : 0
+  const bgOverflowCount = bgSummary.overflowCount
   const bgLiveCmds: RowCmds | undefined = useMemo(() => {
     const liveCmds = bgSummary.live.filter((x) => x.kind === 'cmd')
-    if (!liveCmds.length) return hostCmds
+    if (!liveCmds.length && bgOverflowCount === 0) return hostCmds
+    const allTasks = bgSummary.overflowTasks.length
+      ? [...liveCmds.map((x) => x.id), ...bgSummary.overflowTasks]
+      : hostCmds?.tasks
     return {
-      n: Math.max(liveCmds.length + bgOverflowCount, hostCmds?.n ?? 0),
+      n: liveCmds.length + bgOverflowCount,
       list: liveCmds.map((x) => ({
         task: x.id,
         title: x.cmd || x.name || undefined,
@@ -932,9 +938,9 @@ export function ConversationView({
         since: x.since,
         out: x.out,
       })),
-      ...(hostCmds?.tasks ? { tasks: hostCmds.tasks } : {}),
+      ...(allTasks?.length ? { tasks: allTasks } : {}),
     }
-  }, [bgSummary.live, bgOverflowCount, hostCmds])
+  }, [bgSummary.live, bgSummary.overflowTasks, bgOverflowCount, hostCmds])
   const openBgTask = useCallback(
     (task: RowTask) => {
       if (task.kind === 'agent') {
@@ -1813,7 +1819,15 @@ export function ConversationView({
   }, [convo.of]) // (another agent's: not this one's changes)
   const cardBtn = useRef<HTMLButtonElement>(null)
   if (card && !active) setCard('') // (behind a terminal tab: shut)
-  if (bgSheet && (!active || dockable)) setBgSheet(false)
+  const bgSheetOpen = shouldKeepBgSheetOpen({
+    open: bgSheet,
+    active,
+    dockable,
+    liveCount: bgSummary.live.length,
+    endedCount: bgSummary.ended.length,
+    overflowCount: bgOverflowCount,
+  })
+  if (bgSheet && !bgSheetOpen) setBgSheet(false)
   // (Over the thread under its button where the button is shown; else — narrow, the button hidden — a sheet.
   // Made narrow while open over the thread: a sheet then, not a card off the screen.)
   const cardMode = () => (cardBtn.current && cardBtn.current.getBoundingClientRect().width > 0 ? 'pop' : 'sheet')
@@ -2401,7 +2415,7 @@ export function ConversationView({
                 : bgCmd?.id === singleItem.id
               : dockable && convo.status === 'ready'
                 ? dockInfoVisible
-                : bgSheet
+                : bgSheetOpen
             const badgeLabel = t(bgSummary.count === 1 ? 'convo.bgBadgeShow1' : 'convo.bgBadgeShow', { n: bgSummary.count })
             return (
               <button
@@ -2647,7 +2661,7 @@ export function ConversationView({
           onClose={() => setCard('')}
         />
       )}
-      {bgSheet && !dockable && (bgSummary.live.length > 0 || bgSummary.ended.length > 0) && (
+      {bgSheetOpen && (
         <Dialog title={t('convo.bgListTitle')} onClose={() => setBgSheet(false)} hideTitle className="dlg scard-dialog">
           <DialogHead title={t('convo.bgListTitle')} onClose={() => setBgSheet(false)} />
           <div className="dlg-body scard" data-sec="running">
@@ -6032,7 +6046,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
           const isChild = r.nestDepth === 1
           const isNestedVisual = !!g.tree || isChild
           const { cliAgents, bgCmds, bgTasks: otherTasks } = splitRowTasks(r.tasks)
-          const hasBgWork = !!r.cmds || cliAgents.length > 0 || bgCmds.some((c) => c.live !== false)
+          const hasBgWork = !!r.cmds || cliAgents.length > 0 || bgCmds.some((c) => c.live !== false) || (r.bgOverflow ?? 0) > 0
           // (Its state by one mark — shared with the top agent tabs via agentStatusMark.)
           const failed = r.status === 'done' && !r.bg ? r.failed : undefined
           const interrupted = !r.lost && !failed && !r.bg && !hasBgWork && r.status !== 'blocked' && r.status !== 'working' && !!r.interrupted
@@ -6345,7 +6359,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
             const allKids = childMap.get(r.key) ?? kidsInList
             const progressKids = allKidsByParent.get(r.key)
             const { cliAgents, bgCmds } = splitRowTasks(r.tasks)
-            const totalKids = kidsInList.length + cliAgents.length + bgCmds.length
+            const totalKids = kidsInList.length + cliAgents.length + bgCmds.length + (r.bgOverflow ?? 0)
             const isParentCollapsed = !query.trim() && parentFolded.includes(r.key)
             const isIdleOpen = idleExpanded.includes(r.key)
             const rawVisibleTasks = visibleChildTasks(r, query, isParentCollapsed, matchQuery)
@@ -6361,7 +6375,7 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
             const subDot = isParentCollapsed
               ? allKids.some(isLiveBlocked)
                 ? 'blocked'
-                : allKids.some((k) => k.status === 'working' || !!k.cmds || hasBgCli(k)) || cliAgents.some((a) => a.live !== false) || bgCmds.some((c) => c.live !== false)
+                : allKids.some((k) => k.status === 'working' || !!k.cmds || hasBgCli(k)) || cliAgents.some((a) => a.live !== false) || bgCmds.some((c) => c.live !== false) || (r.bgOverflow ?? 0) > 0
                   ? 'working'
                   : ''
               : ''

@@ -401,6 +401,7 @@ export interface AgentBgTasksInput {
   herdrTasks?: RowTask[]
   convoRunning?: RunningTaskLike[]
   endedCmds?: readonly EndedCmdLike[]
+  rawCmds?: RowCmds
   lost?: boolean
 }
 
@@ -408,41 +409,105 @@ export interface AgentBgTasks {
   tasks: RowTask[] | undefined
   live: RowTask[]
   ended: RowTask[]
+  overflowCount: number
+  overflowTasks: string[]
   count: number
 }
 
+function computeBgCmdOverflow(
+  mergedTasks: readonly RowTask[] | undefined,
+  rawCmds: RowCmds | undefined,
+  endedCmds?: readonly EndedCmdLike[],
+): { overflowCount: number; overflowTasks: string[] } {
+  if (!rawCmds) return { overflowCount: 0, overflowTasks: [] }
+  const liveCmdIds = new Set((mergedTasks ?? []).filter((x) => x.kind === 'cmd' && x.live !== false).map((x) => x.id))
+  const promotedIds = new Set(
+    (mergedTasks ?? []).filter((x) => x.kind === 'agent' && !!x.agent && !!x.task).map((x) => x.task!),
+  )
+  const endedIds = new Set([
+    ...(endedCmds ?? []).map((e) => e.id).filter(Boolean),
+    ...(mergedTasks ?? []).filter((x) => x.kind === 'cmd' && x.live === false).map((x) => x.id),
+  ])
+  const rawListIds = new Set((rawCmds.list ?? []).map((c) => c.task).filter(Boolean))
+
+  const overflowTasks: string[] = []
+  let overflowCount = 0
+  if (rawCmds.tasks?.length) {
+    const seenOverflow = new Set<string>()
+    for (const id of rawCmds.tasks) {
+      if (!id || rawListIds.has(id) || liveCmdIds.has(id) || promotedIds.has(id) || endedIds.has(id) || seenOverflow.has(id)) {
+        continue
+      }
+      seenOverflow.add(id)
+      overflowTasks.push(id)
+    }
+    overflowCount = overflowTasks.length
+  } else if (rawCmds.n > rawCmds.list.length) {
+    overflowCount = rawCmds.n - rawCmds.list.length
+  }
+  return { overflowCount, overflowTasks }
+}
+
 // summarizeBgTasks partitions a merged RowTask list into live background items
-// (running commands and kind==='agent' background tasks) and ended items, with
-// count === live.length. Shared by list rows and the conversation view so both
-// always agree on counts and entries.
-export function summarizeBgTasks(tasks: readonly RowTask[] | undefined): AgentBgTasks {
-  if (!tasks || !tasks.length) {
-    return { tasks: undefined, live: [], ended: [], count: 0 }
+// (running commands and kind==='agent' background tasks), ended items, and any
+// host-scanned overflow commands truncated beyond bg_cmd_list (maxCmdsShown=8),
+// with count === live.length + overflowCount. Shared by list rows and the
+// conversation view so both always agree on counts and entries.
+export function summarizeBgTasks(
+  tasks: readonly RowTask[] | undefined,
+  opts?: { rawCmds?: RowCmds; endedCmds?: readonly EndedCmdLike[]; lost?: boolean },
+): AgentBgTasks {
+  if (opts?.lost) {
+    return { tasks: undefined, live: [], ended: [], overflowCount: 0, overflowTasks: [], count: 0 }
   }
   const live: RowTask[] = []
   const ended: RowTask[] = []
-  for (const x of tasks) {
+  for (const x of tasks ?? []) {
     if (x.live === false) ended.push(x)
     else if (x.kind === 'cmd' || x.kind === 'agent') live.push(x)
   }
+  const { overflowCount, overflowTasks } = computeBgCmdOverflow(tasks, opts?.rawCmds, opts?.endedCmds)
   return {
-    tasks: [...tasks],
+    tasks: tasks?.length ? [...tasks] : undefined,
     live,
     ended,
-    count: live.length,
+    overflowCount,
+    overflowTasks,
+    count: live.length + overflowCount,
   }
 }
 
-// resolveAgentBgTasks builds the unified background task list (live + ended)
-// for an agent regardless of whether it is working, blocked, or idle (only
-// suppressed when herdr is lost). Shared by sidebar/phone list rows and the
-// conversation header/sheet without altering liveRowCmds's turnOver gate.
+// resolveAgentBgTasks builds the unified background task list (live + ended +
+// host-scan overflow) for an agent regardless of whether it is working, blocked,
+// or idle (only suppressed when herdr is lost). Shared by sidebar/phone list rows
+// and the conversation header/sheet without altering liveRowCmds's turnOver gate.
 export function resolveAgentBgTasks(input: AgentBgTasksInput): AgentBgTasks {
+  if (input.lost) {
+    return { tasks: undefined, live: [], ended: [], overflowCount: 0, overflowTasks: [], count: 0 }
+  }
   const merged = mergeRowTasks(input.herdrTasks, input.convoRunning, {
     lost: input.lost,
     endedCmds: input.endedCmds,
   })
-  return summarizeBgTasks(merged)
+  return summarizeBgTasks(merged, {
+    rawCmds: input.rawCmds,
+    endedCmds: input.endedCmds,
+    lost: input.lost,
+  })
+}
+
+// shouldKeepBgSheetOpen determines whether the phone background-tasks bottom
+// sheet may stay open. When the list becomes empty, the caller must clear its
+// open state so a later background task never auto-opens the sheet and steals focus.
+export function shouldKeepBgSheetOpen(opts: {
+  open: boolean
+  active: boolean
+  dockable: boolean
+  liveCount: number
+  endedCount: number
+  overflowCount: number
+}): boolean {
+  return opts.open && opts.active && !opts.dockable && (opts.liveCount > 0 || opts.endedCount > 0 || opts.overflowCount > 0)
 }
 
 // liveRowCmds derives the parent row's active RowCmds from the exact same
@@ -461,29 +526,7 @@ export function liveRowCmds(
 ): RowCmds | undefined {
   if (opts?.lost || opts?.blocked || opts?.turnOver === false) return undefined
   const liveCmds = (mergedTasks ?? []).filter((x) => x.kind === 'cmd' && x.live !== false)
-  const raw = opts?.rawCmds
-  const liveIds = new Set(liveCmds.map((x) => x.id))
-  const promotedIds = new Set(
-    (mergedTasks ?? []).filter((x) => x.kind === 'agent' && !!x.agent && !!x.task).map((x) => x.task!),
-  )
-  const endedIds = new Set((opts?.endedCmds ?? []).map((e) => e.id).filter(Boolean))
-  const rawListIds = new Set((raw?.list ?? []).map((c) => c.task).filter(Boolean))
-
-  const overflowTasks: string[] = []
-  let overflowCount = 0
-  if (raw?.tasks?.length) {
-    const seenOverflow = new Set<string>()
-    for (const id of raw.tasks) {
-      if (!id || rawListIds.has(id) || liveIds.has(id) || promotedIds.has(id) || endedIds.has(id) || seenOverflow.has(id)) {
-        continue
-      }
-      seenOverflow.add(id)
-      overflowTasks.push(id)
-    }
-    overflowCount = overflowTasks.length
-  } else if (raw && raw.n > raw.list.length) {
-    overflowCount = raw.n - raw.list.length
-  }
+  const { overflowCount, overflowTasks } = computeBgCmdOverflow(mergedTasks, opts?.rawCmds, opts?.endedCmds)
 
   const total = liveCmds.length + overflowCount
   if (total === 0) return undefined

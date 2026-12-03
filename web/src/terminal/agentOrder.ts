@@ -46,6 +46,7 @@ export interface ConvoListRow {
   glance?: () => string // (what it is at — the step under way, or how its answer begins —, read only when its card is shown: doc UI item 9, 11-24)
   cmds?: RowCmds // (its turn over: commands it left running in the background)
   tasks?: RowTask[] // (what it set going in the background, at work or not: hung under its row — UI item 8, 11-25)
+  bgOverflow?: number // live host-scanned commands truncated beyond tasks (maxCmdsShown), kept in sync with conversation header count
   since?: number // (unix ms) when its status last changed
   createdAt?: number // (unix ms) when this pane or its confirmed lineage edge was created
   current: boolean

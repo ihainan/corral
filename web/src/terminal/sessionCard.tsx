@@ -575,7 +575,7 @@ export function CardBody({ data, acts, quota, close }: { data: CardData; acts: C
       )}
 
       {data.bgTasks ? (
-        (data.bgTasks.live.length > 0 || data.bgTasks.ended.length > 0) && (
+        (data.bgTasks.live.length > 0 || data.bgTasks.ended.length > 0 || (data.bgTasks.overflowCount ?? 0) > 0) && (
           <section className="scard-sec" data-sec="running">
             <BgTasksList
               key={data.sid + ':' + data.pane}
