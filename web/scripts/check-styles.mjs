@@ -5,7 +5,7 @@
 // quote — is refused, whatever draws it: a left border of 2px or more, an
 // inset shadow on one side. The one current or of a kind is told by a tint
 // or the weight of its words. (A 1px rule between two panes is a divider,
-// not a bar: allowed.) Asked three times already (08-04, 10-21, 11-04):
+// not a bar: allowed.) Asked five times already (08-04, 10-21, 11-04, 11-28, 12-03):
 // checked here so that it cannot come back unseen.
 import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'
@@ -44,6 +44,19 @@ for (const f of files.filter((x) => x.endsWith('.css'))) {
     if (!/-grip\b/.test(m[1]) && /(?:^|[;\s])width\s*:\s*[2-4](?:\.\d+)?px/.test(body) && /(?:^|[;\s])top\s*:/.test(body) && /(?:^|[;\s])bottom\s*:/.test(body) && /background/.test(body)) {
       const line = text.slice(0, m.index + m[1].length).split('\n').length
       bad.push(`${relative(web, f)}:${line}: a thin box drawn along an edge (a bar): ${m[1].trim().slice(0, 120)}`)
+    }
+  }
+}
+// (Or as an element of its own: a span 3px wide stretched down the side of
+// a flex card, the fifth way, 12-03 — the in-page alert's tone strip.)
+for (const f of files.filter((x) => x.endsWith('.css'))) {
+  const text = readFileSync(f, 'utf8')
+  for (const m of text.matchAll(/([^{}]*)\{([^{}]*)\}/g)) {
+    const body = m[2]
+    if (/::?(?:before|after)/.test(m[1]) || /-grip\b/.test(m[1])) continue
+    if (/(?:^|[;\s])width\s*:\s*[2-6](?:\.\d+)?px/.test(body) && /(?:align-self\s*:\s*stretch|(?:^|[;\s])height\s*:\s*100%)/.test(body) && /background/.test(body)) {
+      const line = text.slice(0, m.index + m[1].length).split('\n').length
+      bad.push(`${relative(web, f)}:${line}: a thin element stretched along an edge (a bar): ${m[1].trim().slice(0, 120)}`)
     }
   }
 }
