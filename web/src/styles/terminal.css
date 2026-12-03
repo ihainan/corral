@@ -24,32 +24,32 @@ html.term-mode body { position: fixed; inset: 0; }
    switcher, conversation thread, side panels, popovers, dialogs). Matches
    app.css; excludes xterm's own viewport and .convo-panelwin-screen. */
 @media (forced-colors: none) {
-  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar {
+  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-queue-body, .convo-subwait-list, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar {
     width: 8px; height: 8px;
   }
-  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar-track,
-  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar-corner {
+  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-queue-body, .convo-subwait-list, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar-track,
+  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-queue-body, .convo-subwait-list, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar-corner {
     background: transparent;
   }
-  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar-thumb {
+  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-queue-body, .convo-subwait-list, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar-thumb {
     min-height: 28px; border-radius: 999px; border: 2px solid transparent; background-clip: content-box;
     background-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 14%, transparent);
   }
-  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code):hover::-webkit-scrollbar-thumb {
+  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-queue-body, .convo-subwait-list, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code):hover::-webkit-scrollbar-thumb {
     background-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 26%, transparent);
   }
-  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar-thumb:hover {
+  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-queue-body, .convo-subwait-list, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar-thumb:hover {
     background-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 42%, transparent);
   }
-  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar-thumb:active {
+  :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-queue-body, .convo-subwait-list, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code)::-webkit-scrollbar-thumb:active {
     background-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 56%, transparent);
   }
   @supports not selector(::-webkit-scrollbar) {
-    :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code) {
+    :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-queue-body, .convo-subwait-list, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code) {
       scrollbar-width: thin;
       scrollbar-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 16%, transparent) transparent;
     }
-    :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code):is(:hover, :focus-within) {
+    :where(.convo-side > .convo-list-groups, .convo-picker > .convo-list-groups, .agents-list, .agents-list.agents-phone > .convo-list-groups, .convo-scroll, .convo-dock-strips, .convo-queue-body, .convo-subwait-list, .convo-panel-files, .convo-panel-body, .convo-tray-info, .gch, .convo-hunks, .convo-pre, .convo-tasks-list, .convo-dock-ask, .convo-ask-lead, .convo-ask-block, .convo-ask-plan, .convo-running-list, .convo-search-hits, .convo-runs-pop, .convo-models-scroll, .convo-notice-body, .convo-api-err-raw, .convo-task-full, .claude-card-text, .bg-out, .composer-complete, .new-tab-list, .new-agent-olds, .host-history-list, .sc-panel, .sc-page, .copy-text, .player-stage, .term-plain-hint-detail, .term-plain-hint-cmd-box code):is(:hover, :focus-within) {
       scrollbar-color: color-mix(in srgb, var(--sb-fg, var(--fg)) 34%, transparent) transparent;
     }
   }
@@ -1015,9 +1015,9 @@ html.term-dark .overlay, html.term-dark .menu, html.term-dark .toast {
 /* (In the terminal's colours whatever the app's are) */
 .term-root .convo .btn-ghost { color: var(--term-fg); }
 .term-root .convo .btn-ghost:hover { background: var(--term-hover); }
-.convo-panes { flex: 1; min-width: 0; display: flex; position: relative; }
+.convo-panes { flex: 1; min-width: 0; min-height: 0; display: flex; position: relative; }
 .convo-panes.is-split-col { flex-direction: column; }
-.convo-main { flex: 1; min-width: 0; display: flex; flex-direction: column; position: relative; }
+.convo-main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; position: relative; }
 .convo-panes.is-split-col > .convo-main,
 .convo-panes.is-split-col > .convo-split-pane { min-height: 0; }
 .convo-split-grip {
@@ -1147,12 +1147,25 @@ html.term-dark .overlay, html.term-dark .menu, html.term-dark .toast {
 .agent-groups.is-split .convo-bar-status { max-width: 140px; overflow: hidden; text-overflow: ellipsis; }
 .agent-groups.is-split .convo-col { padding: 16px 16px 24px; }
 .agent-groups.is-split.is-split-col .convo-bar { padding: 4px 12px; }
+.agent-groups.is-split.is-split-col .convo-lineage-bar { padding-top: 2px; padding-bottom: 2px; }
 .agent-groups.is-split.is-split-col .convo-nudge { display: none; }
 .agent-groups.is-split.is-split-col .convo-col { padding: 12px 16px 16px; }
 .agent-groups.is-split.is-split-col .convo-scroll-wrap { min-height: 0; }
 .agent-groups.is-split.is-split-col .convo-dock { gap: 4px; }
+/* Uniform compact strip height in top/bottom split (44px head + 2px border = 46px) so every snapped stop shows one whole strip cleanly. */
 .agent-groups.is-split.is-split-col .convo-dock-strips { max-height: 48px; }
-.agent-groups.is-split.is-split-col .composer-input { max-height: 72px; }
+.agent-groups.is-split.is-split-col .convo-dock-strips .convo-tasks { padding-top: 0; padding-bottom: 0; }
+.agent-groups.is-split.is-split-col .convo-dock-strips .convo-tasks-head,
+.agent-groups.is-split.is-split-col .convo-dock-strips .convo-running-head,
+.agent-groups.is-split.is-split-col .convo-dock-strips .convo-queue-head { height: 44px; min-height: 44px; box-sizing: border-box; padding-top: 2px; padding-bottom: 2px; }
+.agent-groups.is-split.is-split-col .convo-dock-strips.has-expanded { max-height: 112px; }
+.agent-groups.is-split.is-split-col .convo-dock-strips.has-expanded .convo-queue-body,
+.agent-groups.is-split.is-split-col .convo-dock-strips.has-expanded .convo-tasks-list,
+.agent-groups.is-split.is-split-col .convo-dock-strips.has-expanded .convo-running-list { max-height: 66px; }
+/* While the urgent waiting-subagents list is open inside a tight split-col pane, give it the strip budget so the composer never clips. */
+.agent-groups.is-split.is-split-col .convo-dock:has(.convo-subwait.is-open) .convo-dock-strips-wrap { display: none; }
+.agent-groups.is-split.is-split-col .convo-subwait-list { max-height: 112px; }
+.agent-groups.is-split.is-split-col .composer-input { max-height: 60px; }
 .agent-groups.is-split .convo-dock { padding: 0 12px 6px; }
 @media (forced-colors: active) {
   .agent-groups.is-split > .agent-group-bar.is-focused { box-shadow: inset 0 2px 0 Highlight; }
@@ -1213,7 +1226,7 @@ html:not(.kb-open) .convo-scroll-wrap { min-height: min(22dvh, 160px); }
 /* Status strips above the composer (tasks, running work, queue, error banners):
    folded to single-line summaries when stacked; when still taller than budget, scrolls
    at whole-strip boundaries with snap and edge fade so text is never sliced mid-line. */
-.convo-dock-strips-wrap { position: relative; flex: 0 1 auto; min-height: 0; }
+.convo-dock-strips-wrap { position: relative; flex: 0 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .convo-dock-strips-wrap::before,
 .convo-dock-strips-wrap::after {
   content: ''; position: absolute; left: 0; right: 0; height: 12px; pointer-events: none; z-index: 2; opacity: 0; transition: opacity 0.12s var(--ease);
@@ -1223,11 +1236,16 @@ html:not(.kb-open) .convo-scroll-wrap { min-height: min(22dvh, 160px); }
 .convo-dock-strips-wrap.has-more-top::before,
 .convo-dock-strips-wrap.has-more-bottom::after { opacity: 1; }
 .convo-dock-strips {
-  max-height: min(34dvh, 220px); overflow-y: auto; overscroll-behavior: contain;
+  flex: 0 1 auto; min-height: 0; max-height: min(44dvh, 360px); overflow-y: auto; overscroll-behavior: contain;
   scroll-snap-type: y mandatory;
   display: flex; flex-direction: column; gap: 6px;
 }
-.convo-dock-strips > * { flex: none; scroll-snap-align: end; }
+.convo-dock-strips > * { flex: none; scroll-snap-align: start; scroll-snap-stop: always; }
+.convo-dock.has-tight-strips .convo-dock-strips { max-height: min(36dvh, 290px); }
+.convo-dock.has-tight-strips .convo-queue-body,
+.convo-dock.has-tight-strips .convo-tasks-list,
+.convo-dock.has-tight-strips .convo-running-list { max-height: min(16dvh, 116px); }
+.convo-dock.has-tight-strips .convo-subwait-list { max-height: min(20dvh, 148px); }
 html.kb-open .convo-dock-strips { max-height: min(24dvh, 112px); }
 /* Suppress the non-essential "will be seen after this step" note when status strips are stacked or vertically split. */
 .convo-dock.has-tight-strips .agents-chat-why.is-queue-hint,
@@ -2181,7 +2199,8 @@ button.gch-ut:hover { background: var(--term-hover); }
 }
 /* Parent conversation waiting-subagent banner, directly above the composer. */
 .convo-subwait {
-  flex: none; min-width: 0; max-width: 100%; box-sizing: border-box;
+  flex: 0 1 auto; min-width: 0; max-width: 100%; min-height: 46px; box-sizing: border-box;
+  display: flex; flex-direction: column; overflow: hidden;
   border: 1px solid color-mix(in srgb, var(--term-warn-text) 42%, var(--term-line));
   border-radius: var(--r-lg);
   background: color-mix(in srgb, var(--term-warn-text) 8%, var(--term-bg));
@@ -2220,7 +2239,7 @@ button.gch-ut:hover { background: var(--term-hover); }
 .convo-subwait-btn:focus-visible,
 .convo-subwait-head:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: -2px; }
 .convo-subwait-head {
-  display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; min-height: 44px;
+  flex: none; display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; min-height: 44px;
   padding: 6px 12px; border: 0; border-radius: var(--r-lg); background: none;
   color: inherit; font: inherit; font-weight: 500; text-align: left; cursor: pointer;
 }
@@ -2233,10 +2252,11 @@ button.gch-ut:hover { background: var(--term-hover); }
 .convo-subwait-chev { flex: none; color: var(--term-fg-3); transition: transform 0.15s; }
 .convo-subwait-head[aria-expanded='true'] .convo-subwait-chev { transform: rotate(180deg); }
 .convo-subwait-fold {
-  display: grid; grid-template-rows: 0fr; overflow: hidden; opacity: 0;
+  flex: 0 1 auto; min-height: 0; display: grid; grid-template-rows: 0fr; overflow: hidden; opacity: 0;
   transition: grid-template-rows 0.18s ease, opacity 0.18s ease;
 }
-.convo-subwait-fold.is-open { grid-template-rows: 1fr; opacity: 1; }
+.convo-subwait-fold.is-open { display: flex; flex-direction: column; flex: 0 1 auto; min-height: 0; opacity: 1; }
+.convo-subwait-fold.is-open > .convo-subwait-list { flex: 0 1 auto; min-height: 0; }
 .convo-subwait-fold > .convo-subwait-list { min-height: 0; transition: padding 0.18s ease; }
 .convo-subwait-fold:not(.is-open) > .convo-subwait-list { padding-top: 0; padding-bottom: 0; border-top-width: 0; }
 @media (prefers-reduced-motion: reduce) {
@@ -2244,7 +2264,7 @@ button.gch-ut:hover { background: var(--term-hover); }
 }
 .convo-subwait-list {
   display: flex; flex-direction: column; gap: 4px; min-width: 0;
-  max-height: min(32vh, 240px); overflow-y: auto; overscroll-behavior: contain;
+  max-height: min(26dvh, 220px); overflow-y: auto; overscroll-behavior: contain;
   padding: 6px 8px; border-top: 1px solid color-mix(in srgb, var(--term-warn-text) 24%, var(--term-line));
 }
 .convo-subwait-row {
@@ -2452,6 +2472,8 @@ button.gch-ut:hover { background: var(--term-hover); }
    nothing first. */
 .convo-dock > * { flex: none; }
 .convo-dock > .convo-dock-ask { flex: 0 1 auto; min-height: 96px; }
+.convo-dock > .convo-dock-strips-wrap { flex: 0 1 auto; min-height: 0; }
+.convo-dock > .convo-subwait { flex: 0 1 auto; min-height: 46px; }
 .convo-dock-ask .convo-ask { box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18); }
 /* (A long command scrolls in its own box: the choices under it stay in sight — 11-15, a 40-line command pushed them out.) */
 .convo-ask-block { max-height: min(22vh, 220px); white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; }
@@ -2539,8 +2561,9 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 }
 
 /* What waits to be taken in, over the composer */
-.convo-queue { display: flex; flex-direction: column; border: 1px solid var(--term-line); border-radius: var(--r-lg); background: var(--term-chrome); font-size: var(--fs-sub); line-height: var(--lh-sub); }
-.convo-queue-head { display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 2px 6px 2px 12px; color: var(--term-fg-2); }
+.convo-queue { display: flex; flex-direction: column; border: 1px solid var(--term-line); border-radius: var(--r-lg); background: var(--term-chrome); font-size: var(--fs-sub); line-height: var(--lh-sub); overflow: hidden; }
+.convo-queue-head { flex: none; display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 2px 6px 2px 12px; color: var(--term-fg-2); }
+.convo-queue-body { flex: 0 1 auto; min-height: 0; max-height: min(26dvh, 200px); overflow-y: auto; overscroll-behavior: contain; }
 .convo-queue-sum { flex: 1; min-width: 0; }
 .convo-queue-sum-btn {
   flex: 1 1 auto; min-width: 0; display: inline-flex; align-items: center; gap: 6px;

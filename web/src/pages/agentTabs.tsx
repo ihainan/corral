@@ -220,7 +220,7 @@ export function AgentTabBar(p: {
     }
     showFront(ref.current)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [p.front, order, groupCount, fade])
+  }, [p.front, order, groupCount])
   useEffect(() => {
     const el = ref.current
     if (!el) return

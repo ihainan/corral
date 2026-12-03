@@ -86,6 +86,7 @@ import {
   closeAgentInWorkspace,
   closeTabsInWorkspace,
   createEmptyWorkspace,
+  decideSplitAutoFoldSide,
   effectiveSplitDirection,
   findTabInWorkspace,
   flattenWorkspaceTabs,
@@ -113,7 +114,6 @@ import {
   sharedWorkspaceSignature,
   shouldFocusGroupOnEvent,
   shouldPersistWorkspace,
-  SPLIT_AUTO_FOLD_SIDE_WIDTH,
   splitAgentTab,
   swapGroupsInWorkspace,
   unpinTabInWorkspace,
@@ -545,17 +545,41 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const canSplit = !stack && canSplitViewport(vpInfo)
   const canSplitCol = !stack && canSplitColViewport(vpInfo)
   const visibleGroups = useMemo(() => getVisibleGroups(workspace, canSplit), [workspace, canSplit])
+  const hasSplitGroups = workspace.groups.length === 2
   const isSplitVisible = visibleGroups.length === 2
-  const wasSplitVisible = useRef(isSplitVisible)
+  const autoFoldedForSplitRef = useRef(false)
+  const userExpandedSideInSplitRef = useRef(false)
+  const autoFoldingSideRef = useRef(false)
   useEffect(() => {
-    if (isSplitVisible && !wasSplitVisible.current && vp.width < SPLIT_AUTO_FOLD_SIDE_WIDTH) {
-      if (local.get('corral.convoSide') !== '0') {
-        local.set('corral.convoSide', '0')
-        window.dispatchEvent(new Event('corral:convo-side'))
+    const onSide = () => {
+      if (autoFoldingSideRef.current) return
+      if (workspaceRef.current.groups.length === 2 && local.get('corral.convoSide') === '1') {
+        userExpandedSideInSplitRef.current = true
       }
     }
-    wasSplitVisible.current = isSplitVisible
-  }, [isSplitVisible, vp.width])
+    window.addEventListener('corral:convo-side', onSide)
+    return () => window.removeEventListener('corral:convo-side', onSide)
+  }, [])
+  useEffect(() => {
+    const d = decideSplitAutoFoldSide({
+      hasSplitGroups,
+      isSplitVisible,
+      width: vp.width,
+      autoFolded: autoFoldedForSplitRef.current,
+      userExpanded: userExpandedSideInSplitRef.current,
+    })
+    autoFoldedForSplitRef.current = d.nextAutoFolded
+    userExpandedSideInSplitRef.current = d.nextUserExpanded
+    if (d.fold && local.get('corral.convoSide') !== '0') {
+      autoFoldingSideRef.current = true
+      try {
+        local.set('corral.convoSide', '0')
+        window.dispatchEvent(new Event('corral:convo-side'))
+      } finally {
+        autoFoldingSideRef.current = false
+      }
+    }
+  }, [hasSplitGroups, isSplitVisible, vp.width])
   const [screen, setScreen] = useState<'list' | 'chat'>(() => (stack && !new URLSearchParams(location.search).get('s') ? 'list' : 'chat'))
   const screenRef = useRef(screen)
   screenRef.current = screen

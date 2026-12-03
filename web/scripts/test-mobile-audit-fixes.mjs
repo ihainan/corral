@@ -19,6 +19,7 @@ const {
   SPLIT_AUTO_FOLD_SIDE_WIDTH,
   canSplitColViewport,
   clampSplitRatioForSpan,
+  decideSplitAutoFoldSide,
   effectiveSplitDirection,
   resolveSplitEdgeZone,
 } = await loadTs('../src/terminal/agentTabPolicy.ts')
@@ -63,44 +64,77 @@ const {
 
   // When container is too tight for 2 * minPanePx, clamp centers at 50%.
   assert.equal(clampSplitRatioForSpan(25, MIN_SPLIT_COL_PANE_HEIGHT * 1.8, MIN_SPLIT_COL_PANE_HEIGHT), 50)
+
+  // Auto-fold sidebar state machine:
+  // a) Enter split or restore existing split at 1180px -> fold once.
+  const f1 = decideSplitAutoFoldSide({ hasSplitGroups: true, isSplitVisible: true, width: 1180, autoFolded: false, userExpanded: false })
+  assert.deepEqual(f1, { fold: true, nextAutoFolded: true, nextUserExpanded: false })
+  // b) User manually expands sidebar, rotates to portrait (isSplitVisible=false, hasSplitGroups=true), then rotates back to 1180px -> NEVER auto-fold again.
+  const fRotPortrait = decideSplitAutoFoldSide({ hasSplitGroups: true, isSplitVisible: false, width: 820, autoFolded: true, userExpanded: true })
+  assert.deepEqual(fRotPortrait, { fold: false, nextAutoFolded: true, nextUserExpanded: true })
+  const fRotBack = decideSplitAutoFoldSide({ hasSplitGroups: true, isSplitVisible: true, width: 1180, autoFolded: true, userExpanded: true })
+  assert.deepEqual(fRotBack, { fold: false, nextAutoFolded: true, nextUserExpanded: true })
+  // c) Desktop 1440px split never auto-folds; shrinking from 1440px -> 1180px auto-folds once if user didn't manually expand.
+  const fDesk = decideSplitAutoFoldSide({ hasSplitGroups: true, isSplitVisible: true, width: 1440, autoFolded: false, userExpanded: false })
+  assert.deepEqual(fDesk, { fold: false, nextAutoFolded: false, nextUserExpanded: false })
+  const fShrink = decideSplitAutoFoldSide({ hasSplitGroups: true, isSplitVisible: true, width: 1180, autoFolded: fDesk.nextAutoFolded, userExpanded: fDesk.nextUserExpanded })
+  assert.deepEqual(fShrink, { fold: true, nextAutoFolded: true, nextUserExpanded: false })
+  // d) Closing split resets flags so a later split auto-folds cleanly.
+  const fExit = decideSplitAutoFoldSide({ hasSplitGroups: false, isSplitVisible: false, width: 1180, autoFolded: true, userExpanded: true })
+  assert.deepEqual(fExit, { fold: false, nextAutoFolded: false, nextUserExpanded: false })
 }
 
 const {
   computeSnappedStripsMaxHeight,
+  hasVisibleTasks,
   shouldCompactDockStrips,
 } = await loadTs('../src/terminal/dockStripsPolicy.ts')
 
 // ============================================================================
-// 2. Stacked status strips: compact folding, priority order & whole-strip snap
+// 2. Stacked status strips: compact gating, queue counts, priority & snap
 // ============================================================================
 {
-  // Compact mode activates when >= 2 strips are stacked.
-  assert.equal(shouldCompactDockStrips(0), false)
-  assert.equal(shouldCompactDockStrips(1), false)
-  assert.equal(shouldCompactDockStrips(2), true)
-  assert.equal(shouldCompactDockStrips(4), true)
+  // All-completed or empty tasks do not count as a visible strip.
+  assert.equal(hasVisibleTasks(undefined), false)
+  assert.equal(hasVisibleTasks([]), false)
+  assert.equal(hasVisibleTasks([{ status: 'completed' }, { status: 'completed' }]), false)
+  assert.equal(hasVisibleTasks([{ status: 'completed' }, { status: 'in_progress' }]), true)
+
+  // Compact mode activates ONLY when >= 2 strips AND available space is actually tight.
+  assert.equal(shouldCompactDockStrips(1, 344, 1100), false, 'single strip never needs compact mode')
+  assert.equal(shouldCompactDockStrips(4, 836, 1100), false, 'desktop 1440x900 must keep normal un-folded strips')
+  assert.equal(shouldCompactDockStrips(4, 1092, 768), false, 'tall portrait tablet has ample height')
+  assert.equal(shouldCompactDockStrips(4, 844, 390), true, 'phone 390x844 enables compact mode')
+  assert.equal(shouldCompactDockStrips(4, 732, 840), true, 'tablet landscape 1180x820 enables compact mode')
+  assert.equal(shouldCompactDockStrips(2, 344, 1128), true, 'vertical split pane enables compact mode')
 
   // All compact strips fit -> returns null (no scroll / no clipping).
-  assert.equal(computeSnappedStripsMaxHeight([38, 38, 42], 6, 220), null)
+  assert.equal(computeSnappedStripsMaxHeight([42, 42, 42], 6, 220), null)
 
-  // When strips exceed maxPx, packs whole strips from the bottom up (highest priority)
-  // so no strip is ever sliced mid-text.
-  assert.equal(computeSnappedStripsMaxHeight([38, 38, 170], 6, 220), 214) // 170 + 6 + 38 = 214 (Tasks scrolled cleanly above)
-  assert.equal(computeSnappedStripsMaxHeight([38, 38, 42], 6, 48), 42)   // split-col shows only Queue (42px) whole
-
-  // Single oversized expanded card falls back to maxPx so it scrolls internally.
-  assert.equal(computeSnappedStripsMaxHeight([38, 260], 6, 220), 220)
+  // When strips exceed maxPx with no expanded strip, packs whole strips from the bottom up.
+  assert.equal(computeSnappedStripsMaxHeight([42, 42, 42], 6, 46), 42)
+  // When an expanded strip index is given, snaps exclusively to that strip (bounded by maxPx)
+  // so its header stays visible and no sibling peeks in sliced.
+  assert.equal(computeSnappedStripsMaxHeight([42, 42, 106], 6, 112, 2), 106)
+  assert.equal(computeSnappedStripsMaxHeight([42, 42, 160], 6, 112, 2), 112)
 
   const convoSrc = readSrc('../src/terminal/Conversation.tsx')
+  const agentTabsSrc = readSrc('../src/pages/agentTabs.tsx')
   const termCss = readSrc('../src/styles/terminal.css')
   const i18nSrc = readSrc('../src/i18n.ts')
 
-  assert.match(convoSrc, /className="convo-dock-strips"/, 'Conversation must group lower-priority status strips inside .convo-dock-strips')
+  assert.match(convoSrc, /className=\{'convo-dock-strips'/, 'Conversation must group lower-priority status strips inside .convo-dock-strips')
   const stripsIdx = convoSrc.indexOf('<DockStripsStack>')
   const subwaitIdx = convoSrc.indexOf('<WaitingSubagentsBar')
   const composerIdx = convoSrc.indexOf('<ComposerSlotOf.Provider')
   assert.ok(stripsIdx > 0 && subwaitIdx > stripsIdx && composerIdx > subwaitIdx, 'WaitingSubagentsBar must sit below DockStripsStack and directly above Composer')
-  assert.match(convoSrc, /<Queue items=\{convo\.queued\} compact=\{compactStrips\}/, 'Queue must fold to compact single-line when strips are stacked')
+  assert.match(convoSrc, /hasVisibleTasks\(convo\.tasks\)/, 'showTasks must ignore all-completed task arrays')
+  assert.match(convoSrc, /convo\.queuedShortWithOthers/, 'compact Queue summary must count and label incoming peer notes')
+  assert.match(convoSrc, /className="convo-queue-body"/, 'expanded Queue must scroll its body internally while keeping header and Send Now fixed')
+  assert.match(convoSrc, /kids\[expandedIdx\]\.offsetTop/, 'expanding a strip must align its top header into view, never scroll buttons off top')
+  assert.match(agentTabsSrc, /showFront\(ref\.current\)[\s\S]{0,80}\[p\.front,\s*order,\s*groupCount\]/, 'AgentTabBar must NOT re-trigger showFront on fade changes')
+  assert.match(termCss, /\.convo-subwait\s*\{[^}]*flex:\s*0 1 auto;[^}]*overflow:\s*hidden;/, 'WaitingSubagentsBar must shrink inside tight panes so expanded list never clips composer')
+  assert.match(termCss, /\.convo-subwait-fold\.is-open\s*\{[^}]*display:\s*flex;[^}]*min-height:\s*0;/, 'expanded subwait fold must allow shrinking to scroll internally')
   assert.match(termCss, /\.convo-dock-strips\s*\{[^}]*max-height:[^;]*;[^}]*overflow-y:\s*auto;[^}]*scroll-snap-type:\s*y mandatory;/, '.convo-dock-strips must cap height, scroll internally, and snap to whole strips')
   assert.match(termCss, /\.convo-dock-strips-wrap\.has-more-top::before/, 'scrollable strip stack must show edge fade hint')
   assert.match(termCss, /\.convo-dock\.has-tight-strips \.agents-chat-why\.is-queue-hint/, 'non-essential queue hint must hide when strips are stacked tightly')
@@ -109,7 +143,7 @@ const {
   assert.match(termCss, /\.agent-groups\.is-split\.is-split-col\s+\.convo-scroll-wrap\s*\{\s*min-height:\s*0;/, 'top/bottom split allows conversation body to shrink and scroll so composer is never clipped')
   assert.match(termCss, /@container convo-dock \(max-width:\s*460px\)[\s\S]*\.composer-plus\s*\{\s*display:\s*contents;\s*\}/, 'narrow split panes fold auxiliary composer buttons into + menu')
 
-  for (const key of ['convo.queuedShort', 'convo.queuedOthersShort']) {
+  for (const key of ['convo.queuedShort', 'convo.queuedOthersShort', 'convo.queuedShortWithOthers']) {
     const hits = i18nSrc.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g'))
     assert.equal(hits?.length, 2, `expected zh and en entries for ${key}`)
   }

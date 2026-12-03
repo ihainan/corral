@@ -401,6 +401,38 @@ export function effectiveSplitDirection(direction: SplitDirection, vp: ViewportI
   return direction
 }
 
+export type SplitAutoFoldDecision = {
+  fold: boolean
+  nextAutoFolded: boolean
+  nextUserExpanded: boolean
+}
+
+// Decide whether to auto-fold the left sidebar while a 2-pane split exists:
+// - Exiting split (groups < 2) resets the session flags.
+// - Once the user manually expands the sidebar during a split session, never
+//   auto-fold again across rotations or resizes.
+// - Otherwise, when split is visible at width < SPLIT_AUTO_FOLD_SIDE_WIDTH and
+//   we have not auto-folded for this split session yet (covers entering split,
+//   restoring a split on load, and shrinking a wide split below 1280px), fold once.
+export function decideSplitAutoFoldSide(params: {
+  hasSplitGroups: boolean
+  isSplitVisible: boolean
+  width: number
+  autoFolded: boolean
+  userExpanded: boolean
+}): SplitAutoFoldDecision {
+  if (!params.hasSplitGroups) {
+    return { fold: false, nextAutoFolded: false, nextUserExpanded: false }
+  }
+  if (params.userExpanded) {
+    return { fold: false, nextAutoFolded: params.autoFolded, nextUserExpanded: true }
+  }
+  if (params.isSplitVisible && Number.isFinite(params.width) && params.width < SPLIT_AUTO_FOLD_SIDE_WIDTH && !params.autoFolded) {
+    return { fold: true, nextAutoFolded: true, nextUserExpanded: false }
+  }
+  return { fold: false, nextAutoFolded: params.autoFolded, nextUserExpanded: false }
+}
+
 function stripLegacySplit<T extends AgentTabLike>(tab: T): T {
   if (!('split' in tab) && !('focus' in tab)) return tab
   const next = { ...tab }
