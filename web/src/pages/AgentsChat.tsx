@@ -13,7 +13,7 @@ import { useSession } from '../app'
 import { t, type I18nKey } from '../i18n'
 import { navigate, onNavigate } from '../router'
 import { heldOpen, onHeldOpen, onOpenRequest, takeHeld } from '../notifyopen'
-import { isDark, maxPinned, setChromeColor, setPrefs, usePrefs } from '../prefs'
+import { isDark, maxPinned, refreshChromeColor, setChromeColor, setPrefs, usePrefs } from '../prefs'
 import { local } from '../storage'
 import { CLOSE_MENUS, Confirm, copyText, Menu, useToast, type MenuItem, type ToastAction } from '../components/ui'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
@@ -34,7 +34,7 @@ import { type CodexRewind, ForkDialog, LinkParentDialog, type LinkPane, RenameDi
 import { isRewindIdle } from '../terminal/rewindIdle'
 import { rewindEditedFiles } from '../terminal/rewindFiles'
 import { agentWho, ChimeCounter, chime, countsOf } from '../terminal/chime'
-import { AgentList, AgentSidePane, CODEX_EFFORTS, ComposerModelSlot, ConversationView, glanceOf, holdSideScroll, waitKindOfKept, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
+import { AgentList, AgentSidePane, SEARCH_FROM, CODEX_EFFORTS, ComposerModelSlot, ConversationView, glanceOf, holdSideScroll, waitKindOfKept, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
 import { formatAgentTargetKey } from '../components/inPageAlertSuppress'
 import { canSwitchEffort, canSwitchModel, isOpenCodeModelPendingSession } from '../terminal/modelChipPolicy'
 import { saveTranslateConfig, useTranslateConfig } from '../terminal/thoughtTranslate'
@@ -1282,9 +1282,14 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   useEffect(() => {
     if (!active) return
     const desktopBar = !isTouch && window.matchMedia('(pointer: fine)').matches
-    setChromeColor(desktopBar ? (scheme.dark ? '#15181d' : '#f6f7f9') : (scheme.theme.background ?? null))
+    if (stack && screen === 'list') {
+      setChromeColor(null)
+      refreshChromeColor()
+    } else {
+      setChromeColor(desktopBar ? (scheme.dark ? '#15181d' : '#f6f7f9') : (scheme.theme.background ?? null))
+    }
     document.documentElement.classList.toggle('term-dark', scheme.dark)
-  }, [active, scheme])
+  }, [active, scheme, stack, screen])
   useEffect(() => {
     const vv = window.visualViewport
     const apply = () => {
@@ -5794,7 +5799,12 @@ function PhoneList({ entries, all, titles, query, onQuery, onPick }: { entries: 
     })
   }, [entries, titles, all, pins, onPick])
   const liveKeys = useMemo(() => new Set(rows.map((r) => r.key)), [rows])
-  const shown = mine ? rows.filter((r) => r.status === 'blocked' || (r.status === 'done' && !(r.parentKey && liveKeys.has(r.parentKey)))) : rows
+  const mineRows = useMemo(
+    () => rows.filter((r) => r.status === 'blocked' || (r.status === 'done' && !(r.parentKey && liveKeys.has(r.parentKey)))),
+    [rows, liveKeys],
+  )
+  const shown = mine ? mineRows : rows
+  const mineCount = mineRows.length
   // (Back from a conversation: where it was scrolled to.)
   const box = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
@@ -5806,16 +5816,23 @@ function PhoneList({ entries, all, titles, query, onQuery, onPick }: { entries: 
   }, [])
   return (
     <div className="agents-list agents-phone" ref={box}>
-      {/* (Its toolbar as the side list's: search, "waiting on me", the order, new — one row of small buttons. 11-24) */}
+      {/* (Its toolbar as the side list's: search, "waiting on me", the order, new — one row of aligned controls.) */}
       <AgentList
         rows={shown}
         query={query}
         onQuery={onQuery}
         compact
         showNew
+        showSearch={rows.length > SEARCH_FROM}
         tools={
-          <button type="button" className={'agents-phone-mine' + (mine ? ' is-on' : '')} aria-pressed={mine} onClick={() => setMine(!mine)}>
-            {t('agents.onlyMine')}
+          <button
+            type="button"
+            className={'agents-phone-mine' + (mine ? ' is-on' : '')}
+            aria-pressed={mine}
+            aria-label={t('agents.onlyMineAria', { n: mineCount })}
+            onClick={() => setMine(!mine)}
+          >
+            {mineCount > 0 ? t('agents.onlyMineCount', { n: mineCount }) : t('agents.onlyMine')}
           </button>
         }
         empty={<p className="agents-list-none">{t('agents.noneMine')}</p>}

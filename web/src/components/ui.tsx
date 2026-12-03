@@ -4,6 +4,7 @@ import { Check, CircleAlert, CircleCheck, CircleHelp, Copy, Info, TriangleAlert,
 import { errorText } from '../api'
 import { t } from '../i18n'
 import { isPlainPrimaryClick } from '../linkPolicy'
+import { refreshChromeColor } from '../prefs'
 import { AppLink } from './AppLink'
 
 export const isCoarse = () => window.matchMedia('(pointer: coarse)').matches
@@ -164,19 +165,24 @@ export function swallowNextClick() {
 
 let openDialogs = 0
 
-export function Dialog(props: { title: string; onClose: () => void; children: ReactNode; sheet?: boolean; hideTitle?: boolean; wide?: boolean; seeThrough?: boolean; guard?: boolean; busy?: boolean; icon?: ReactNode; tone?: 'danger' | 'warn'; sub?: ReactNode; className?: string; pinFocus?: string; dialogProps?: React.HTMLAttributes<HTMLDivElement> }) {
-  const dismiss = () => !props.guard && !props.busy && props.onClose()
-  const ref = useFocusTrap<HTMLDivElement>(dismiss, props.pinFocus)
-  const backDown = useRef(false)
+function useModalBackdrop() {
   useEffect(() => {
     if (++openDialogs === 1) document.documentElement.classList.add('modal-open')
     return () => {
       if (--openDialogs <= 0) {
         openDialogs = 0
         document.documentElement.classList.remove('modal-open')
+        refreshChromeColor()
       }
     }
   }, [])
+}
+
+export function Dialog(props: { title: string; onClose: () => void; children: ReactNode; sheet?: boolean; hideTitle?: boolean; wide?: boolean; seeThrough?: boolean; guard?: boolean; busy?: boolean; icon?: ReactNode; tone?: 'danger' | 'warn'; sub?: ReactNode; className?: string; pinFocus?: string; dialogProps?: React.HTMLAttributes<HTMLDivElement> }) {
+  const dismiss = () => !props.guard && !props.busy && props.onClose()
+  const ref = useFocusTrap<HTMLDivElement>(dismiss, props.pinFocus)
+  const backDown = useRef(false)
+  useModalBackdrop()
   useSheetDrag(ref, props.sheet !== false && !props.guard && !props.busy, props.onClose)
   return createPortal(
     <div
@@ -408,15 +414,7 @@ export function Alert(props: {
   }
   const isTop = useLayer()
 
-  useEffect(() => {
-    if (++openDialogs === 1) document.documentElement.classList.add('modal-open')
-    return () => {
-      if (--openDialogs <= 0) {
-        openDialogs = 0
-        document.documentElement.classList.remove('modal-open')
-      }
-    }
-  }, [])
+  useModalBackdrop()
 
   useEffect(() => {
     const prev = document.activeElement as HTMLElement | null

@@ -1670,13 +1670,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     // stays at that size (only its scale changes).
     safeFitRef.current()
   }, [prefs])
-  useEffect(() => {
-    const release = holdTermMode()
-    return () => {
-      release()
-      if (!document.documentElement.classList.contains('term-mode')) setChromeColor(null)
-    }
-  }, [])
+  useEffect(() => holdTermMode(), [])
   // A tab brought to the front: its colours, its size (the window may have
   // changed meanwhile) and, on a desktop, the keyboard. Sent to the back:
   // open menus close (dialogs are not drawn while hidden, see below).

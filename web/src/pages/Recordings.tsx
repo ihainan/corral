@@ -7,7 +7,8 @@ import { t } from '../i18n'
 import { navigate } from '../router'
 import { PhoneBack, useSession } from '../app'
 import { AppLink } from '../components/AppLink'
-import { termScheme } from '../prefs'
+import { setChromeColor, termScheme, usePrefs } from '../prefs'
+import { holdTermMode } from '../terminal/chatSend'
 import { remeasureTerminalOnFontLoad } from '../terminal/termFont'
 import { chromeVars } from '../terminal/themes'
 import { formatSize } from '../terminal/FilesDialog'
@@ -597,6 +598,7 @@ export function RecordingPlayerPage({ id }: { id: string }) {
   const shown = useRef(0) // events given to the terminal so far
   const posRef = useRef(0)
   posRef.current = pos
+  usePrefs() // subscribe to preference and system theme changes so paused playback stays in sync
   const scheme = termScheme()
 
   const toast = useToast()
@@ -636,10 +638,13 @@ export function RecordingPlayerPage({ id }: { id: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id])
   // A full-screen page like the terminal: the document behind does not scroll.
+  useEffect(() => holdTermMode(), [])
   useEffect(() => {
-    document.documentElement.classList.add('term-mode')
-    return () => document.documentElement.classList.remove('term-mode')
-  }, [])
+    const desktopBar = window.matchMedia('(pointer: fine)').matches
+    setChromeColor(desktopBar ? (scheme.dark ? '#15181d' : '#f6f7f9') : (scheme.theme.background ?? null))
+    document.documentElement.classList.toggle('term-dark', scheme.dark)
+    if (screen.current) screen.current.term.options.theme = scheme.theme
+  }, [scheme])
 
   const times = useMemo(() => (cast ? playTimes(cast.events, skipIdle) : []), [cast, skipIdle])
   // (Its first output's time: at 0 itself a screen is empty — a recording's first output comes a moment after it
