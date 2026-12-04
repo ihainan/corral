@@ -21,7 +21,8 @@ import { CorraldSideBannerContext, useCorraldHintController } from '../component
 import { chromeVars, corralDark, corralLight } from '../terminal/themes'
 import { HostHistoryDialog } from '../terminal/hostHistory'
 import { CardNotice, useClaudeCard, type ClaudeCard } from '../terminal/cardNotice'
-import { attachedIn, expandForClaudeNormalized, expandPastesNormalized, getDraft, keepDraft, keepPaste, keepSent, keptSent, remember, sentHistory, showDraft, unsendable } from '../terminal/drafts'
+import { attachedIn, expandForClaudeNormalized, expandPastesNormalized, getDraft, keepDraft, keepPaste, keepSent, keptSent, showDraft, unsendable } from '../terminal/drafts'
+import { buildAgentHistory, composerHistoryKeyDirection, stepComposerHistory } from '../terminal/composerHistory'
 import { geminiPath, shellPath, type LineSpan } from '../terminal/paths'
 import type { DockSink } from '../terminal/dock'
 import { useCompletion } from '../terminal/Completion'
@@ -195,6 +196,9 @@ function seenIfNone(v: { sid: string; pane: string; round: number; session: stri
 const ESC_HELD = '[aria-modal="true"], [role="menu"], [role="dialog"], .convo-search, .convo-sub-body'
 // What is left without the "/" the commands button put in, or null when a word has been typed on to it.
 const unslash = (s: string) => (s === '/' ? '' : s.startsWith('/ ') ? s.slice(2) : null)
+// One empty list for every chat with nothing sent yet: a fresh [] at each
+// render would make the composer's history rebuild on every key.
+const NO_SENT: Sent[] = []
 const fromList = () => !!(history.state as { agentsFromList?: boolean } | null)?.agentsFromList
 const chatAddress = (e: { s: SessionInfo | string; pane?: string }) => {
   const q = new URLSearchParams({ s: typeof e.s === 'string' ? e.s : e.s.id })
@@ -1949,7 +1953,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         onLiveMark={onLiveMark}
         toast={toast}
         composerEnter={prefs.composerEnter}
-        sent={sentBy[k] ?? []}
+        sent={sentBy[k] ?? NO_SENT}
         setSent={(f) => setSentBy((all) => ({ ...all, [k]: f(all[k] ?? []) }))}
         sending={!!sendingBy[k]}
         setSending={(v) => setSendingBy((all) => ({ ...all, [k]: v }))}
@@ -3806,7 +3810,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [working, codex, bindKey])
-  const shownSent = sent.filter((p) => ofThis(p.bind))
+  const shownSent = useMemo(() => sent.filter((p) => p.bind === bindKey || (!!zeroKey && p.bind === zeroKey)), [sent, bindKey, zeroKey])
   // Gone to a subagent: when it is first shown (this agent's view in front,
   // the page not hidden), and let go of WENT_SHOWN_MS after.
   const wentOf = (p: Sent) => !!(p.look && typeof p.look === 'object' && p.look.went)
@@ -4071,22 +4075,31 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       return l.filter((x) => x.id !== id)
     })
   const [dragOver, setDragOver] = useState(false)
-  // Going through what was sent (Up at the box's start, Down at its end).
+  const convoKey = sid + ' ' + (cur.pane ?? '')
+  const sessionHistory = useMemo(
+    () =>
+      buildAgentHistory({
+        entries: convo.of === convoKey ? convo.entries : [],
+        queued: convo.of === convoKey ? convo.queued : undefined,
+        pending: shownSent,
+      }),
+    [convo.of, convoKey, convo.entries, convo.queued, shownSent],
+  )
+  // Going through what was sent in this session (Up at the box's start, Down at its end).
   const historyStep = (dir: -1 | 1): boolean => {
     if (dictation.busy) return false
-    if (histPos.current === null && dir > 0) return false
-    const h = sentHistory()
-    let pos = histPos.current !== null ? h.lastIndexOf(histPos.current) : h.length
-    if (pos < 0) pos = h.length
-    if (dir < 0) {
-      if (pos === 0) return true
-      pos--
-    } else pos++
-    showSent(pos < h.length ? h[pos] : null)
-    const text = pos < h.length ? h[pos] : getDraft(draftKey)
+    const res = stepComposerHistory({
+      history: sessionHistory,
+      currentPos: histPos.current,
+      stashedDraft: getDraft(draftKey),
+      dir,
+    })
+    if (!res.handled) return false
+    if (!res.changed) return true
+    showSent(res.nextPos)
     requestAnimationFrame(() => {
       const el = field.current
-      if (el) el.selectionStart = el.selectionEnd = dir < 0 ? 0 : text.length
+      if (el) el.selectionStart = el.selectionEnd = res.caret
     })
     return true
   }
@@ -4620,7 +4633,6 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         if (r?.in_box) toast(t('convo.inBoxSent'))
         recentInterruptRef.current = null
         setRecentInterrupt(null)
-        remember(shown)
         // (Queued: said so once it is — Tab pressed — not before: review q-2.)
         mark({ state: 'waiting', ...(queue && b.agent === 'codex' ? { queued: true } : {}) })
         convo.refresh() // (it is in its log already: read now, not at the next tick)
@@ -4910,10 +4922,22 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
               return
             }
             const el = e.currentTarget
-            const plain = !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey && el.selectionStart === el.selectionEnd
-            if (plain && e.key === 'ArrowUp' && el.selectionStart === 0 && historyStep(-1)) {
-              e.preventDefault()
-            } else if (plain && e.key === 'ArrowDown' && el.selectionEnd === el.value.length && historyStep(1)) {
+            const dir = composerHistoryKeyDirection(
+              {
+                key: e.key,
+                shiftKey: e.shiftKey,
+                altKey: e.altKey,
+                metaKey: e.metaKey,
+                ctrlKey: e.ctrlKey,
+                isComposing: e.nativeEvent.isComposing,
+                keyCode: e.keyCode,
+                selectionStart: el.selectionStart,
+                selectionEnd: el.selectionEnd,
+                valueLength: el.value.length,
+              },
+              dictation.busy,
+            )
+            if (dir !== 0 && historyStep(dir)) {
               e.preventDefault()
             } else {
               const act = composerEnterAction({
@@ -4950,7 +4974,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
             <Menu
               label={t('composer.more')}
               items={() => {
-                const recent = [...sentHistory()].reverse().slice(0, 5)
+                const recent = [...sessionHistory].reverse().slice(0, 5)
                 return [
                   { label: t('term.upload'), icon: <Paperclip size={16} />, onSelect: () => fileRef.current?.click() },
                   { label: t('term.commands'), icon: <SquareSlash size={16} />, onSelect: pressCommands },
@@ -4971,14 +4995,14 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
           </button>
           <Menu
             label={t('term.history')}
-            note={sentHistory().length === 0 ? t('term.historyEmpty') : undefined}
+            note={sessionHistory.length === 0 ? t('convo.historyEmpty') : undefined}
             items={() => [
-              ...[...sentHistory()].reverse().map((h) => ({
+              ...[...sessionHistory].reverse().map((h) => ({
                 label: h.trim().replace(/\s*\n\s*/g, ' ⏎ ').slice(0, 80),
                 onSelect: () => putBack(h),
               })),
               // (What was sent anywhere on the host, from any device: Claude Code keeps it.)
-              { label: t('hostHistory.open'), separator: sentHistory().length > 0, onSelect: () => setHostHistory(true) },
+              { label: t('hostHistory.open'), separator: sessionHistory.length > 0, onSelect: () => setHostHistory(true) },
             ]}
             button={(open, toggle) => (
               <button type="button" className="icon-btn composer-history-btn" aria-expanded={open} onClick={toggle} aria-label={t('term.history')} title={t('term.history') + (isTouch ? '' : ' (↑)')}>

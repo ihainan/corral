@@ -253,16 +253,19 @@ assert.match(i18nTs, /'newAgent\.sshBusy':/)
 {
   const patchedNewAgent = newAgentTsx
     .replace(/^import \{[^}]+\} from 'react'\r?\n/m, 'const { useEffect, useMemo, useRef, useState } = globalThis.__naReact;\n')
-    .replace(/^import \{[^}]+\} from 'lucide-react'\r?\n/m, 'const Bot = () => null, Check = () => null, ChevronDown = () => null, Download = () => null, Folder = () => null, GitFork = () => null, History = () => null, Search = () => null, X = () => null;\n')
+    .replace(/^import \{[^}]+\} from 'lucide-react'\r?\n/m, 'const Bot = () => null, Check = () => null, ChevronDown = () => null, Download = () => null, Folder = () => null, GitFork = () => null, History = () => null, RotateCw = () => null, Search = () => null, X = () => null;\n')
     .replace(/^import \{[^}]+\} from '\.\.\/api'\r?\n/m, 'const api = async () => ({}), ApiError = class extends Error {}, errorText = (e) => String(e);\n')
     .replace(/^import \{ t \} from '\.\.\/i18n'\r?\n/m, 'const t = (k) => k;\n')
-    .replace(/^import \{ Dialog \} from '\.\.\/components\/ui'\r?\n/m, 'const Dialog = ({ children }) => children;\n')
+    .replace(/^import \{[^}]+\} from '\.\.\/components\/ui'\r?\n/m, 'const Dialog = ({ children }) => children, Menu = ({ button }) => button(false, () => {});\n')
     .replace(/^import \{ HerdrInstallDialog \} from '\.\.\/components\/HerdrInstallDialog'\r?\n/m, 'const HerdrInstallDialog = () => null;\n')
+    .replace(/^import \{ LlmProviderIcon \} from '\.\.\/components\/LlmProviderIcon'\r?\n/m, 'const LlmProviderIcon = () => null;\n')
+    .replace(/^import \{[^}]+\} from '\.\.\/lib\/llmProviders'\r?\n/m, 'const inferModelProvider = () => null, resolveModelProvider = () => null;\n')
     .replace(/^import \{ local \} from '\.\.\/storage'\r?\n/m, 'const local = { get: () => null, set: () => {} };\n')
     .replace(/^import \{ AgentGlyph \} from '\.\/agentIcons'\r?\n/m, 'const AgentGlyph = () => null;\n')
+    .replace(/^import \{ RemoteDirPickerDialog \} from '\.\/RemoteDirPickerDialog'\r?\n/m, 'const RemoteDirPickerDialog = () => null;\n')
     .replace(/^import \{[\s\S]*?\} from '\.\/newAgentPolicy'\r?\n/m, 'const { agentSupportsStartupModel, isValidStartupModel, pickDefaultAgentKind, readLastKindForHost, resolveHostAgentKinds, STARTABLE_AGENT_KINDS, writeLastKindForHost } = globalThis.__naPolicy;\n')
     .replace(/^import \{ normalizeSendText \} from '\.\/sendText'\r?\n/m, 'const normalizeSendText = (s) => s;\n')
-    .replace(/^import \{ resolveInitialAgentSession \} from '\.\.\/paletteLogic'\r?\n/m, 'const resolveInitialAgentSession = (sessions, initialId, hostId) => { if (hostId !== undefined) { const m = sessions.find((s) => s.host_id === hostId); return { sessionId: m ? m.id : "", requestedHostMissing: !m }; } return { sessionId: initialId || sessions[0]?.id || "", requestedHostMissing: false }; };\n')
+    .replace(/^import \{ resolveInitialAgentSession \} from '\.\.\/paletteLogic'\r?\n/m, 'const resolveInitialAgentSession = (opts) => { const { herdrs = [], initialHostId } = opts ?? {}; if (initialHostId !== undefined) { const m = herdrs.find((s) => s.host_id === initialHostId); return { sid: m ? m.id : "" }; } return { sid: herdrs[0]?.id || "" }; };\n')
 
   const naOut = ts.transpileModule(patchedNewAgent, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React },

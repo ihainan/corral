@@ -2,16 +2,19 @@ package web
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/sshx"
@@ -440,6 +443,434 @@ exec python3 -I -c ` + sshx.QuoteShell(devinDBModelQueryScript) + ` "$@"`
 		cmd += " " + sshx.QuoteShell(a)
 	}
 	return cmd
+}
+
+const (
+	devinModelMaxEntries  = 4096
+	devinModelMaxPBFields = 250000
+)
+
+var (
+	errDevinModelCacheEmpty   = errors.New("devin model cache empty")
+	errDevinModelCacheInvalid = errors.New("devin model cache invalid")
+	errDevinModelCacheTooMany = errors.New("devin model cache exceeds entry limit")
+)
+
+// parseDevinModelConfigsBin decodes Devin CLI's on-disk model_configs_v7.*.bin
+// cache file (JSON wrapper with base64-encoded protobuf payload) in pure Go so
+// it can be read directly over SFTP without invoking any remote command.
+// Any truncation, malformed protobuf framing, cancellation, or entry limit
+// violation fails the entire parse with an error rather than returning partial
+// results.
+func parseDevinModelConfigsBin(ctx context.Context, raw []byte) ([]devinModelGroup, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(raw) == 0 {
+		return nil, errDevinModelCacheEmpty
+	}
+	if len(raw) > 8<<20 {
+		return nil, errDevinModelCacheInvalid
+	}
+	var wrapper struct {
+		Payload string `json:"payload"`
+	}
+	if err := json.Unmarshal(raw, &wrapper); err != nil {
+		return nil, errDevinModelCacheInvalid
+	}
+	if wrapper.Payload == "" {
+		return nil, errDevinModelCacheEmpty
+	}
+	buf, err := base64.StdEncoding.DecodeString(wrapper.Payload)
+	if err != nil {
+		return nil, errDevinModelCacheInvalid
+	}
+	if len(buf) == 0 {
+		return nil, errDevinModelCacheEmpty
+	}
+
+	var ctxChecks int
+	checkCtx := func() error {
+		ctxChecks++
+		if ctxChecks&0xff == 0 {
+			return ctx.Err()
+		}
+		return nil
+	}
+
+	type pbField struct {
+		field uint64
+		wire  byte
+		val   uint64
+		bytes []byte
+	}
+	var totalFields int
+	iterPB := func(b []byte) ([]pbField, error) {
+		var out []pbField
+		pos, n := 0, len(b)
+		readVarint := func() (uint64, bool) {
+			var v uint64
+			var shift uint
+			for pos < n {
+				x := b[pos]
+				pos++
+				if shift == 63 && x > 1 {
+					return 0, false
+				}
+				v |= uint64(x&0x7f) << shift
+				if x&0x80 == 0 {
+					return v, true
+				}
+				shift += 7
+				if shift > 63 {
+					return 0, false
+				}
+			}
+			return 0, false
+		}
+		for pos < n {
+			if err := checkCtx(); err != nil {
+				return nil, err
+			}
+			totalFields++
+			if totalFields > devinModelMaxPBFields {
+				return nil, errDevinModelCacheTooMany
+			}
+			tag, ok := readVarint()
+			if !ok {
+				return nil, errDevinModelCacheInvalid
+			}
+			field := tag >> 3
+			wire := byte(tag & 7)
+			if field == 0 {
+				return nil, errDevinModelCacheInvalid
+			}
+			switch wire {
+			case 0:
+				v, ok := readVarint()
+				if !ok {
+					return nil, errDevinModelCacheInvalid
+				}
+				out = append(out, pbField{field: field, wire: 0, val: v})
+			case 1:
+				if pos+8 > n {
+					return nil, errDevinModelCacheInvalid
+				}
+				pos += 8
+				out = append(out, pbField{field: field, wire: 1})
+			case 2:
+				ln, ok := readVarint()
+				if !ok || ln > uint64(n-pos) {
+					return nil, errDevinModelCacheInvalid
+				}
+				out = append(out, pbField{field: field, wire: 2, bytes: b[pos : pos+int(ln)]})
+				pos += int(ln)
+			case 5:
+				if pos+4 > n {
+					return nil, errDevinModelCacheInvalid
+				}
+				pos += 4
+				out = append(out, pbField{field: field, wire: 5})
+			default:
+				return nil, errDevinModelCacheInvalid
+			}
+		}
+		return out, nil
+	}
+
+	safeStr := func(b []byte, maxLen int) string {
+		if !utf8.Valid(b) {
+			return ""
+		}
+		s := string(b)
+		if maxLen > 0 && len(s) > maxLen {
+			r := []rune(s)
+			if len(r) > maxLen {
+				s = string(r[:maxLen])
+			}
+		}
+		return s
+	}
+
+	normEffort := func(s string) string {
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "no thinking", "none":
+			return "none"
+		case "minimal", "low", "medium", "high", "xhigh", "max":
+			return strings.ToLower(strings.TrimSpace(s))
+		case "extra high", "extra-high":
+			return "xhigh"
+		default:
+			return ""
+		}
+	}
+
+	type attrVal struct {
+		ord  int64
+		text string
+	}
+	parseAttr := func(b []byte) (string, attrVal, error) {
+		var ak string
+		var av attrVal
+		fields, err := iterPB(b)
+		if err != nil {
+			return "", attrVal{}, err
+		}
+		for _, f := range fields {
+			if f.field == 1 && f.wire == 2 {
+				ak = safeStr(f.bytes, 120)
+			} else if f.field == 2 && f.wire == 2 {
+				vfields, err := iterPB(f.bytes)
+				if err != nil {
+					return "", attrVal{}, err
+				}
+				for _, vf := range vfields {
+					if vf.field == 1 && vf.wire == 0 {
+						av.ord = int64(vf.val)
+					} else if vf.field == 2 && vf.wire == 2 {
+						av.text = safeStr(vf.bytes, 120)
+					}
+				}
+			}
+		}
+		return ak, av, nil
+	}
+
+	type rawEntry struct {
+		label string
+		slug  string
+		gname string
+		f11   uint64
+		f31   uint64
+		gdef  uint64
+		attrs map[string]attrVal
+	}
+
+	topFields, err := iterPB(buf)
+	if err != nil {
+		return nil, err
+	}
+	groupsMap := map[string][]rawEntry{}
+	var order []string
+	entryCount := 0
+	for _, f := range topFields {
+		if err := checkCtx(); err != nil {
+			return nil, err
+		}
+		if f.field != 1 || f.wire != 2 {
+			continue
+		}
+		entryCount++
+		if entryCount > devinModelMaxEntries {
+			return nil, errDevinModelCacheTooMany
+		}
+		efields, err := iterPB(f.bytes)
+		if err != nil {
+			return nil, err
+		}
+		ent := rawEntry{attrs: map[string]attrVal{}}
+		for _, ef := range efields {
+			switch {
+			case ef.field == 1 && ef.wire == 2:
+				ent.label = safeStr(ef.bytes, 120)
+			case ef.field == 11 && ef.wire == 0:
+				ent.f11 = ef.val
+			case ef.field == 22 && ef.wire == 2:
+				ent.slug = safeStr(ef.bytes, 120)
+			case ef.field == 31 && ef.wire == 0:
+				ent.f31 = ef.val
+			case ef.field == 30 && ef.wire == 2:
+				gfields, err := iterPB(ef.bytes)
+				if err != nil {
+					return nil, err
+				}
+				for _, gf := range gfields {
+					switch {
+					case gf.field == 1 && gf.wire == 2:
+						ent.gname = safeStr(gf.bytes, 120)
+					case gf.field == 3 && gf.wire == 0:
+						ent.gdef = gf.val
+					case gf.field == 2 && gf.wire == 2:
+						ak, av, err := parseAttr(gf.bytes)
+						if err != nil {
+							return nil, err
+						}
+						if ak != "" {
+							ent.attrs[ak] = av
+						}
+					}
+				}
+			}
+		}
+		if ent.slug == "" {
+			continue
+		}
+		key := ent.gname
+		if key == "" {
+			key = ent.label
+		}
+		if key == "" {
+			continue
+		}
+		if _, exists := groupsMap[key]; !exists {
+			order = append(order, key)
+		}
+		groupsMap[key] = append(groupsMap[key], ent)
+	}
+
+	nonEffortSig := func(attrs map[string]attrVal) string {
+		if len(attrs) == 0 {
+			return ""
+		}
+		keys := make([]string, 0, len(attrs))
+		for k := range attrs {
+			if k == "Reasoning Effort" || k == "Effort" {
+				continue
+			}
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		var b strings.Builder
+		for _, k := range keys {
+			v := attrs[k]
+			b.WriteString(k)
+			b.WriteByte('\x00')
+			b.WriteString(strconv.FormatInt(v.ord, 10))
+			b.WriteByte('\x00')
+			b.WriteString(v.text)
+			b.WriteByte('\x01')
+		}
+		return b.String()
+	}
+
+	type effVariant struct {
+		ord    int64
+		effort string
+		slug   string
+		alts   []string
+		altSet map[string]struct{}
+	}
+	var outGroups []devinModelGroup
+	for _, g := range order {
+		if err := checkCtx(); err != nil {
+			return nil, err
+		}
+		items := groupsMap[g]
+		var primary *rawEntry
+		for i := range items {
+			if items[i].f31 == 1 || items[i].gdef == 1 {
+				primary = &items[i]
+				break
+			}
+		}
+		if primary == nil {
+			for i := range items {
+				if items[i].f11 == 1 && items[i].gname == "" {
+					primary = &items[i]
+					break
+				}
+			}
+		}
+		if primary == nil {
+			continue
+		}
+		psig := nonEffortSig(primary.attrs)
+		byEff := map[string]*effVariant{}
+		for _, it := range items {
+			if err := checkCtx(); err != nil {
+				return nil, err
+			}
+			if nonEffortSig(it.attrs) != psig {
+				continue
+			}
+			ea, hasEA := it.attrs["Reasoning Effort"]
+			if !hasEA {
+				ea, hasEA = it.attrs["Effort"]
+			}
+			eff := ""
+			var eord int64
+			if hasEA {
+				eff = normEffort(ea.text)
+				eord = ea.ord
+			}
+			cur, exists := byEff[eff]
+			if !exists {
+				byEff[eff] = &effVariant{ord: eord, effort: eff, slug: it.slug}
+			} else if it.slug != cur.slug {
+				if eff != "" && strings.HasSuffix(strings.ToLower(it.slug), "-"+eff) && !strings.HasSuffix(strings.ToLower(cur.slug), "-"+eff) {
+					if cur.altSet == nil {
+						cur.altSet = make(map[string]struct{})
+					}
+					if _, dup := cur.altSet[cur.slug]; !dup {
+						cur.altSet[cur.slug] = struct{}{}
+						cur.alts = append(cur.alts, cur.slug)
+					}
+					cur.slug = it.slug
+				} else {
+					if cur.altSet == nil {
+						cur.altSet = make(map[string]struct{})
+					}
+					if _, dup := cur.altSet[it.slug]; !dup {
+						cur.altSet[it.slug] = struct{}{}
+						cur.alts = append(cur.alts, it.slug)
+					}
+				}
+			}
+		}
+		if len(byEff) == 0 {
+			continue
+		}
+		variants := make([]*effVariant, 0, len(byEff))
+		for _, v := range byEff {
+			variants = append(variants, v)
+		}
+		slices.SortStableFunc(variants, func(a, b *effVariant) int {
+			switch {
+			case a.ord < b.ord:
+				return -1
+			case a.ord > b.ord:
+				return 1
+			default:
+				return strings.Compare(a.effort, b.effort)
+			}
+		})
+		vlist := make([]devinModelVariant, 0, len(variants))
+		for _, v := range variants {
+			vlist = append(vlist, devinModelVariant{
+				Slug:   v.slug,
+				Alts:   v.alts,
+				Effort: v.effort,
+			})
+		}
+		outGroups = append(outGroups, devinModelGroup{
+			Name:        g,
+			BaseSlug:    devinBaseSlug(primary.slug),
+			DefaultSlug: primary.slug,
+			Recommended: primary.f11 == 1,
+			Variants:    vlist,
+		})
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(outGroups) == 0 {
+		return nil, errDevinModelCacheEmpty
+	}
+	// Normalize via parseDevinModelsCacheJSON rules (dedup/trim/baseSlug).
+	rawJSON, err := json.Marshal(struct {
+		Groups []devinModelGroup `json:"groups"`
+	}{Groups: outGroups})
+	if err != nil {
+		return nil, errDevinModelCacheInvalid
+	}
+	groups, ok := parseDevinModelsCacheJSON(rawJSON)
+	if !ok || len(groups) == 0 {
+		return nil, errDevinModelCacheEmpty
+	}
+	return groups, nil
 }
 
 func parseDevinModelsCacheJSON(raw []byte) ([]devinModelGroup, bool) {
@@ -1401,9 +1832,28 @@ func (s *Server) storeDevinCatalog(ctx context.Context, hostID int64, cat devinM
 	devinModelsCacheMu.Lock()
 	devinModelsCache[hostID] = devinModelCacheEntry{catalog: cat, at: now}
 	devinModelsCacheMu.Unlock()
-	if s.store != nil && cat.Source != "db" {
-		if raw, err := json.Marshal(cat); err == nil {
-			_ = s.store.PutModelList(context.WithoutCancel(ctx), devinModelStoreKey(hostID), now.Unix(), raw)
+	if s.store != nil && hostID > 0 {
+		persist := cat.Source != "db"
+		if !persist {
+			// Persist DB-derived catalogs only when no richer cache/picker
+			// catalog is already stored, so hosts without a cache file still
+			// keep their discovered models across gateway restarts without
+			// downgrading a richer catalog.
+			if _, existingRaw, found, err := s.store.ModelList(ctx, devinModelStoreKey(hostID)); err == nil {
+				if !found {
+					persist = true
+				} else {
+					var existing devinModelCatalog
+					if json.Unmarshal(existingRaw, &existing) != nil || len(existing.Groups) == 0 || existing.Source == "db" {
+						persist = true
+					}
+				}
+			}
+		}
+		if persist {
+			if raw, err := json.Marshal(cat); err == nil {
+				_ = s.store.PutModelList(context.WithoutCancel(ctx), devinModelStoreKey(hostID), now.Unix(), raw)
+			}
 		}
 	}
 }

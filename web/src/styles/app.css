@@ -3712,7 +3712,8 @@ details.adv > .form { margin-top: 16px; }
   display: inline-flex; align-items: center; justify-content: center; flex: none;
   color: var(--fg);
 }
-.llm-provider-icon > svg { width: 100%; height: 100%; display: block; }
+.llm-provider-icon > svg { width: 100%; height: 100%; display: block; color: inherit; }
+.menu-item .llm-provider-icon > svg { color: inherit; }
 .llm-provider-icon.is-custom { color: var(--fg-2); }
 
 .setting-label .hint:has(.conn-summary) { max-width: none; }

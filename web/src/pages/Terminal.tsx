@@ -21,6 +21,7 @@ import { KeyBar, type ModState } from '../terminal/KeyBar'
 import { macroBytes, parseMacro, type Step } from '../terminal/macro'
 import { chromeVars } from '../terminal/themes'
 import { attachedIn, expandForClaude, expandPastes, getDraft, keepDraft, keepPaste, remember, sentHistory, showDraft, unsendable } from '../terminal/drafts'
+import { composerHistoryKeyDirection, stepComposerHistory, terminalHistoryKey } from '../terminal/composerHistory'
 import { attach, ATTACH_LABEL, AttachStrip, takeOut } from '../terminal/attach'
 import { PictureDialog } from '../terminal/picture'
 import { useCompletion } from '../terminal/Completion'
@@ -352,6 +353,17 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   const [herdrFresh, setHerdrFresh] = useState(true)
   const claudeFocusedRef = useRef(false)
   claudeFocusedRef.current = isHerdrClaudeFocused(herdr, herdrFresh)
+  const focusedPane = herdr?.focused_pane ?? (info?.meta?.t === 'herdr' ? info.meta.focused_pane : undefined)
+  const historyKey = terminalHistoryKey(id, focusedPane)
+  const lastHistoryKey = useRef(historyKey)
+  useEffect(() => {
+    if (lastHistoryKey.current === historyKey) return
+    lastHistoryKey.current = historyKey
+    if (histPos.current !== null) {
+      histPos.current = null
+      setDraft(histStash.current)
+    }
+  }, [historyKey])
   // The agent being answered, and the pane a notification asked to answer
   // (?reply=<pane>), opened once this connection's summary has come.
   const [replyTo, setReplyTo] = useState<HerdrAgent | null>(null)
@@ -2221,7 +2233,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       toast(t('term.notConnected'), true)
       return
     }
-    remember(draft)
+    remember(historyKey, draft)
     histPos.current = null
     setDraft('')
     composerRef.current?.focus()
@@ -2231,24 +2243,22 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   // there is put aside); Down from its end: the next, then the draft again.
   const historyStep = (dir: -1 | 1): boolean => {
     if (dictation.busy) return false
-    if (histPos.current === null && dir > 0) return false
-    const h = sentHistory()
+    const h = sentHistory(historyKey)
+    const stash = histPos.current === null ? draft : histStash.current
+    const res = stepComposerHistory({
+      history: h,
+      currentPos: histPos.current,
+      stashedDraft: stash,
+      dir,
+    })
+    if (!res.handled) return false
+    if (!res.changed) return true
     if (histPos.current === null) histStash.current = draft
-    // Where the box is in the list now (an entry gone: past the newest).
-    let pos = histPos.current !== null ? h.lastIndexOf(histPos.current) : h.length
-    if (pos < 0) pos = h.length
-    if (dir < 0) {
-      if (pos === 0) return true
-      pos--
-    } else {
-      pos++
-    }
-    histPos.current = pos < h.length ? h[pos] : null
-    const text = histPos.current ?? histStash.current
-    setDraft(text)
+    histPos.current = res.nextPos
+    setDraft(res.nextText)
     requestAnimationFrame(() => {
       const el = composerRef.current
-      if (el) el.selectionStart = el.selectionEnd = dir < 0 ? 0 : text.length
+      if (el) el.selectionStart = el.selectionEnd = res.caret
     })
     return true
   }
@@ -2757,10 +2767,22 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
               return
             }
             const el = e.currentTarget
-            const plain = !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey && el.selectionStart === el.selectionEnd
-            if (plain && e.key === 'ArrowUp' && el.selectionStart === 0 && historyStep(-1)) {
-              e.preventDefault()
-            } else if (plain && e.key === 'ArrowDown' && el.selectionEnd === el.value.length && historyStep(1)) {
+            const dir = composerHistoryKeyDirection(
+              {
+                key: e.key,
+                shiftKey: e.shiftKey,
+                altKey: e.altKey,
+                metaKey: e.metaKey,
+                ctrlKey: e.ctrlKey,
+                isComposing: e.nativeEvent.isComposing,
+                keyCode: e.keyCode,
+                selectionStart: el.selectionStart,
+                selectionEnd: el.selectionEnd,
+                valueLength: el.value.length,
+              },
+              dictation.busy,
+            )
+            if (dir !== 0 && historyStep(dir)) {
               e.preventDefault()
             } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
               e.preventDefault()
@@ -2782,9 +2804,9 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
           </button>
           <Menu
             label={t('term.history')}
-            note={sentHistory().length === 0 ? t('term.historyEmpty') : undefined}
+            note={sentHistory(historyKey).length === 0 ? t('term.historyEmpty') : undefined}
             items={() =>
-              [...sentHistory()].reverse().map((h) => ({
+              [...sentHistory(historyKey)].reverse().map((h) => ({
                 label: oneLine(h),
                 onSelect: () => {
                   if (dictation.busy) {

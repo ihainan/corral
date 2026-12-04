@@ -25,6 +25,7 @@ const (
 	fxpClose    = 4
 	fxpRead     = 5
 	fxpLstat    = 7
+	fxpFstat    = 8
 	fxpOpendir  = 11
 	fxpReaddir  = 12
 	fxpRemove   = 13
@@ -464,12 +465,17 @@ func (c *Client) Rename(from, to string) error {
 // readChunk is what one read asks for; hosts commonly answer less.
 const readChunk = 128 << 10
 
-// ReadRange reads up to n bytes of a file from offset off, fewer when the
-// file ends first. The file is opened for reading only, and closed again.
-func (c *Client) ReadRange(p string, off int64, n int) (data []byte, err error) {
-	if off < 0 || n < 0 {
-		return nil, errors.New("sftplite: negative offset or length")
-	}
+// File is an open read-only SFTP file handle. Close must be called when done.
+type File struct {
+	c      *Client
+	handle string
+	name   string
+	mu     sync.Mutex
+	closed bool
+}
+
+// Open opens a file on the host for reading only.
+func (c *Client) Open(p string) (*File, error) {
 	rp, err := c.call(fxpOpen, func(pk packet) packet { return pk.str(p).u32(1).u32(0) }) // READ, no attributes
 	r, err := expect(rp, err, fxpHandle)
 	if err != nil {
@@ -479,16 +485,34 @@ func (c *Client) ReadRange(p string, off int64, n int) (data []byte, err error) 
 	if r.bad {
 		return nil, errBadPacket
 	}
-	defer func() {
-		if cerr := c.simple(fxpClose, pathReq(handle)); errors.Is(cerr, io.ErrUnexpectedEOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-			data, err = nil, cerr
-		}
-	}()
+	return &File{c: c, handle: handle, name: path.Base(p)}, nil
+}
+
+// Fstat returns file metadata for the already-opened handle (SSH_FXP_FSTAT).
+func (f *File) Fstat() (os.FileInfo, error) {
+	rp, err := f.c.call(fxpFstat, pathReq(f.handle))
+	r, err := expect(rp, err, fxpAttrs)
+	if err != nil {
+		return nil, err
+	}
+	fi := r.attrs(f.name)
+	if r.bad {
+		return nil, errBadPacket
+	}
+	return fi, nil
+}
+
+// ReadRange reads up to n bytes from the open handle starting at offset off,
+// fewer when the file ends first.
+func (f *File) ReadRange(off int64, n int) (data []byte, err error) {
+	if off < 0 || n < 0 {
+		return nil, errors.New("sftplite: negative offset or length")
+	}
 	for len(data) < n {
 		want := min(n-len(data), readChunk)
 		at := off + int64(len(data))
-		rp, err := c.call(fxpRead, func(pk packet) packet {
-			return binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint64(pk.str(handle), uint64(at)), uint32(want))
+		rp, err := f.c.call(fxpRead, func(pk packet) packet {
+			return binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint64(pk.str(f.handle), uint64(at)), uint32(want))
 		})
 		if err != nil {
 			return nil, err
@@ -518,6 +542,36 @@ func (c *Client) ReadRange(p string, off int64, n int) (data []byte, err error) 
 		data = append(data, chunk...)
 	}
 	return data, nil
+}
+
+// Close closes the remote handle. Subsequent calls are no-ops.
+func (f *File) Close() error {
+	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		return nil
+	}
+	f.closed = true
+	f.mu.Unlock()
+	return f.c.simple(fxpClose, pathReq(f.handle))
+}
+
+// ReadRange reads up to n bytes of a file from offset off, fewer when the
+// file ends first. The file is opened for reading only, and closed again.
+func (c *Client) ReadRange(p string, off int64, n int) (data []byte, err error) {
+	if off < 0 || n < 0 {
+		return nil, errors.New("sftplite: negative offset or length")
+	}
+	f, err := c.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if cerr := f.Close(); errors.Is(cerr, io.ErrUnexpectedEOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+			data, err = nil, cerr
+		}
+	}()
+	return f.ReadRange(off, n)
 }
 
 // ReadDirLimit lists a folder, without "." and "..", in the host's order. It

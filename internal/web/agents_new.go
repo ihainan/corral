@@ -6,8 +6,10 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"net/http"
+	"os"
 	"path"
 	"regexp"
 	"sort"
@@ -1143,10 +1145,208 @@ func claudeHostModelStoreKey(hostID int64) string {
 	return "claude:" + strconv.FormatInt(hostID, 10)
 }
 
+func codexHostModelStoreKey(hostID int64) string {
+	return "codex-host:" + strconv.FormatInt(hostID, 10)
+}
+
 type agentModelChoice struct {
-	Value string `json:"value"`
-	Label string `json:"label"`
-	Desc  string `json:"desc,omitempty"`
+	Value    string `json:"value"`
+	Label    string `json:"label"`
+	Desc     string `json:"desc,omitempty"`
+	Provider string `json:"provider,omitempty"`
+}
+
+var (
+	reModelAnthropic = regexp.MustCompile(`(?:^|[^a-z0-9])(?:claude|anthropic|opus|opusplan|sonnet|haiku)(?:$|[^a-z0-9])`)
+	reModelOpenAI    = regexp.MustCompile(`(?:^|[^a-z0-9])(?:gpt[0-9.]*|codex|openai|chatgpt|o[134](?:-(?:mini|pro|preview|high|medium|low))?)(?:$|[^a-z0-9])`)
+	reModelGemini    = regexp.MustCompile(`(?:^|[^a-z0-9])(?:gemini[0-9.]*|gemma[0-9.]*)(?:$|[^a-z0-9])`)
+	reModelDeepSeek  = regexp.MustCompile(`(?:^|[^a-z0-9])deepseek[0-9.]*(?:$|[^a-z0-9])`)
+	reModelMoonshot  = regexp.MustCompile(`(?:^|[^a-z0-9])(?:kimi[0-9.]*|moonshot|moonshotai)(?:$|[^a-z0-9])`)
+	reModelZhipu     = regexp.MustCompile(`(?:^|[^a-z0-9])(?:glm[0-9.]*|chatglm[0-9.]*|zhipu|zhipuai)(?:$|[^a-z0-9])`)
+	reModelBailian   = regexp.MustCompile(`(?:^|[^a-z0-9])(?:qwen[0-9.]*|qwq|qvq)(?:$|[^a-z0-9])`)
+)
+
+// inferModelProvider guesses the canonical LLM provider icon ID from a model
+// value and/or display label. Returns "" when unrecognized so the UI omits the
+// icon cleanly. Matches the model identifier segment before falling back to
+// direct vendor prefixes (e.g. "openrouter/anthropic/claude-sonnet-4" -> "anthropic").
+func inferModelProvider(value, label string) string {
+	matchFamily := func(s string) string {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s == "" {
+			return ""
+		}
+		switch {
+		case reModelAnthropic.MatchString(s):
+			return "anthropic"
+		case reModelOpenAI.MatchString(s):
+			return "openai"
+		case reModelGemini.MatchString(s):
+			return "gemini"
+		case reModelDeepSeek.MatchString(s):
+			return "deepseek"
+		case reModelMoonshot.MatchString(s):
+			return "moonshot"
+		case reModelZhipu.MatchString(s):
+			return "zhipu"
+		case reModelBailian.MatchString(s):
+			return "bailian"
+		}
+		return ""
+	}
+
+	val := strings.TrimSpace(value)
+	// 1. Check the trailing model segment (after last '/') first so aggregator
+	//    prefixes like "openrouter/..." or "opencode-go/..." yield the model's maker.
+	if i := strings.LastIndexByte(val, '/'); i >= 0 && i+1 < len(val) {
+		if p := matchFamily(val[i+1:]); p != "" {
+			return p
+		}
+	}
+	// 2. Check the full model value, then display label.
+	if p := matchFamily(val); p != "" {
+		return p
+	}
+	if p := matchFamily(label); p != "" {
+		return p
+	}
+	// 3. Direct vendor prefix fallback (only first-party vendor prefixes, never aggregators).
+	lowVal := strings.ToLower(val)
+	for _, seg := range strings.Split(lowVal, "/") {
+		switch seg {
+		case "anthropic":
+			return "anthropic"
+		case "openai":
+			return "openai"
+		case "google", "google-ai", "google-vertex", "gemini":
+			return "gemini"
+		case "deepseek":
+			return "deepseek"
+		case "moonshot", "moonshotai", "kimi":
+			return "moonshot"
+		case "zhipu", "zhipuai", "z-ai", "zai", "bigmodel":
+			return "zhipu"
+		case "bailian", "dashscope", "alibaba", "qwen":
+			return "bailian"
+		}
+	}
+	return ""
+}
+
+// fallbackAgentModels returns built-in, officially documented stable model
+// aliases for agent kinds that define them, used when no host-specific model
+// list has been cached yet. Kinds without stable built-in aliases return an
+// empty slice (never fabricated versioned slugs).
+func fallbackAgentModels(kind string) []agentModelChoice {
+	var raw []agentModelChoice
+	switch kind {
+	case "claude":
+		// Official Claude Code CLI aliases (https://docs.anthropic.com / claude.com):
+		raw = []agentModelChoice{
+			{Value: "opus", Label: "Opus"},
+			{Value: "sonnet", Label: "Sonnet"},
+			{Value: "haiku", Label: "Haiku"},
+			{Value: "opus[1m]", Label: "Opus (1M)"},
+			{Value: "sonnet[1m]", Label: "Sonnet (1M)"},
+		}
+	case "devin":
+		// Official Devin CLI family short names (resolve to latest in each family):
+		raw = []agentModelChoice{
+			{Value: "opus", Label: "Opus"},
+			{Value: "sonnet", Label: "Sonnet"},
+			{Value: "swe", Label: "SWE"},
+			{Value: "codex", Label: "Codex"},
+			{Value: "gemini", Label: "Gemini"},
+		}
+	default:
+		return []agentModelChoice{}
+	}
+	out := make([]agentModelChoice, 0, len(raw))
+	for _, m := range raw {
+		if !agentModelOK(kind, m.Value) {
+			continue
+		}
+		m.Provider = inferModelProvider(m.Value, m.Label)
+		out = append(out, m)
+	}
+	return out
+}
+
+// agentKindCanSFTPRefresh reports whether kind has a known local CLI cache file
+// on the host that can be read strictly over SFTP without running remote commands.
+func agentKindCanSFTPRefresh(kind string) bool {
+	return kind == "codex" || kind == "devin"
+}
+
+// parseCodexModelsCacheLenient extracts visible models from Codex's on-disk
+// ~/.codex/models_cache.json for the New Agent startup picker without failing
+// on cache age > 12h or supported_in_api=false (which only affect live API-key
+// TUI switching).
+func parseCodexModelsCacheLenient(raw []byte) ([]modelOpt, time.Time, bool) {
+	var doc struct {
+		FetchedAt string `json:"fetched_at"`
+		Models    []struct {
+			Slug        string `json:"slug"`
+			DisplayName string `json:"display_name"`
+			Description string `json:"description"`
+			Visibility  string `json:"visibility"`
+			Priority    int    `json:"priority"`
+		} `json:"models"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &doc) != nil || len(doc.Models) == 0 {
+		return nil, time.Time{}, false
+	}
+	var fetchedAt time.Time
+	if s := strings.TrimSpace(doc.FetchedAt); s != "" {
+		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			fetchedAt = t
+		} else if t, err := time.Parse(time.RFC3339, s); err == nil {
+			fetchedAt = t
+		}
+	}
+	type item struct {
+		opt      modelOpt
+		priority int
+	}
+	var items []item
+	for _, m := range doc.Models {
+		vis := strings.TrimSpace(m.Visibility)
+		if vis != "" && !strings.EqualFold(vis, "list") {
+			continue
+		}
+		slug := strings.TrimSpace(m.Slug)
+		label := strings.TrimSpace(m.DisplayName)
+		if label == "" {
+			label = slug
+		}
+		if label == "" {
+			continue
+		}
+		items = append(items, item{
+			opt:      modelOpt{Label: label, Slug: slug, Desc: strings.TrimSpace(m.Description)},
+			priority: m.Priority,
+		})
+	}
+	if len(items) == 0 {
+		return nil, time.Time{}, false
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		return items[i].priority < items[j].priority
+	})
+	seen := make(map[string]struct{}, len(items))
+	out := make([]modelOpt, 0, len(items))
+	for _, it := range items {
+		k := strings.ToLower(it.opt.Slug)
+		if k == "" {
+			k = strings.ToLower(it.opt.Label)
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, it.opt)
+	}
+	return out, fetchedAt, true
 }
 
 // claudeModelCLIArg derives a safe `claude --model` CLI argument from a cached
@@ -1177,6 +1377,59 @@ func claudeModelCLIArg(o modelOpt) string {
 	return ""
 }
 
+func buildAgentModelChoices(kind string, emit func(add func(val, label, desc string))) []agentModelChoice {
+	out := []agentModelChoice{}
+	seen := map[string]bool{}
+	add := func(val, label, desc string) {
+		val = strings.TrimSpace(val)
+		if val == "" || seen[val] || !agentModelOK(kind, val) {
+			return
+		}
+		seen[val] = true
+		label = strings.TrimSpace(label)
+		if label == "" {
+			label = val
+		}
+		out = append(out, agentModelChoice{
+			Value:    val,
+			Label:    label,
+			Desc:     strings.TrimSpace(desc),
+			Provider: inferModelProvider(val, label),
+		})
+	}
+	emit(add)
+	return out
+}
+
+func codexChoicesFromOpts(opts []modelOpt) []agentModelChoice {
+	return buildAgentModelChoices("codex", func(add func(val, label, desc string)) {
+		for _, o := range opts {
+			val := strings.TrimSpace(o.Slug)
+			if val == "" {
+				val = strings.TrimSpace(o.Label)
+			}
+			add(val, o.Label, o.Desc)
+		}
+	})
+}
+
+func devinChoicesFromCatalog(cat devinModelCatalog) []agentModelChoice {
+	return buildAgentModelChoices("devin", func(add func(val, label, desc string)) {
+		for _, g := range cat.Groups {
+			if g.DefaultSlug != "" {
+				add(g.DefaultSlug, g.Name, g.DefaultSlug)
+			}
+			for _, v := range g.Variants {
+				lbl := g.Name
+				if v.Effort != "" {
+					lbl = g.Name + " · " + v.Effort
+				}
+				add(v.Slug, lbl, v.Slug)
+			}
+		}
+	})
+}
+
 // cachedAgentModels returns the last cached model options for (hostID, kind)
 // from in-memory / SQLite caches without issuing any SSH command.
 func (s *Server) cachedAgentModels(ctx context.Context, hostID int64, kind string) []agentModelChoice {
@@ -1195,7 +1448,12 @@ func (s *Server) cachedAgentModels(ctx context.Context, hostID int64, kind strin
 		if label == "" {
 			label = val
 		}
-		out = append(out, agentModelChoice{Value: val, Label: label, Desc: strings.TrimSpace(desc)})
+		out = append(out, agentModelChoice{
+			Value:    val,
+			Label:    label,
+			Desc:     strings.TrimSpace(desc),
+			Provider: inferModelProvider(val, label),
+		})
 	}
 
 	switch kind {
@@ -1219,27 +1477,46 @@ func (s *Server) cachedAgentModels(ctx context.Context, hostID int64, kind strin
 
 	case "codex":
 		prefix := "codex:" + strconv.FormatInt(hostID, 10) + "\x00"
-		var opts []modelOpt
+		var bestChoices []agentModelChoice
 		var bestAt time.Time
+		haveBest := false
+		consider := func(cand []modelOpt, at time.Time) {
+			if len(cand) == 0 {
+				return
+			}
+			choices := codexChoicesFromOpts(cand)
+			if len(choices) == 0 {
+				return
+			}
+			if !haveBest || at.After(bestAt) {
+				bestChoices = choices
+				bestAt = at
+				haveBest = true
+			}
+		}
 		codexModelsCacheMu.Lock()
 		for k, ent := range codexModelsCache {
-			if strings.HasPrefix(k, prefix) && len(ent.opts) > 0 && ent.at.After(bestAt) {
-				bestAt = ent.at
-				opts = append([]modelOpt(nil), ent.opts...)
+			if strings.HasPrefix(k, prefix) && len(ent.opts) > 0 {
+				consider(append([]modelOpt(nil), ent.opts...), ent.at)
 			}
 		}
 		codexModelsCacheMu.Unlock()
-		if len(opts) == 0 && s.store != nil {
-			if _, raw, found, err := s.store.LatestModelListByPrefix(ctx, prefix); err == nil && found {
-				_ = json.Unmarshal(raw, &opts)
+		if s.store != nil {
+			if atUnix, raw, found, err := s.store.LatestModelListByPrefix(ctx, prefix); err == nil && found {
+				var parsed []modelOpt
+				if json.Unmarshal(raw, &parsed) == nil && len(parsed) > 0 {
+					consider(parsed, time.Unix(atUnix, 0))
+				}
+			}
+			if atUnix, raw, found, err := s.store.ModelList(ctx, codexHostModelStoreKey(hostID)); err == nil && found {
+				var parsed []modelOpt
+				if json.Unmarshal(raw, &parsed) == nil && len(parsed) > 0 {
+					consider(parsed, time.Unix(atUnix, 0))
+				}
 			}
 		}
-		for _, o := range opts {
-			val := strings.TrimSpace(o.Slug)
-			if val == "" {
-				val = strings.TrimSpace(o.Label)
-			}
-			add(val, o.Label, o.Desc)
+		if len(bestChoices) > 0 {
+			return bestChoices
 		}
 
 	case "opencode":
@@ -1319,9 +1596,227 @@ func (s *Server) cachedAgentModels(ctx context.Context, hostID int64, kind strin
 	return out
 }
 
-// GET /api/sessions/{id}/agent-models?kind=<kind>
+const (
+	codexSFTPCap = 4 << 20
+	devinSFTPCap = 8 << 20
+)
+
+func readAgentModelsSFTP(c *sftplite.Client, kind string) ([]byte, error) {
+	checkDirNoSymlink := func(p string) error {
+		fi, err := c.Lstat(p)
+		if err != nil {
+			return err
+		}
+		if fi.Mode()&fs.ModeSymlink != 0 || !fi.IsDir() {
+			return fs.ErrNotExist
+		}
+		return nil
+	}
+	// Open first, then FSTAT the already-opened handle to verify regular file
+	// and size cap, verify parent directories and path Lstat/RealPath match the
+	// open handle before reading, read strictly from that handle, and re-verify
+	// while the handle is still open.
+	readSafeRegularFile := func(parentDirs []string, filePath string, maxSize int64) (data []byte, err error) {
+		f, err := c.Open(filePath)
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			if cerr := f.Close(); errors.Is(cerr, io.ErrUnexpectedEOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+				data, err = nil, cerr
+			}
+		}()
+
+		ffi, err := f.Fstat()
+		if err != nil {
+			return nil, err
+		}
+		if ffi.Mode()&fs.ModeSymlink != 0 || !ffi.Mode().IsRegular() || ffi.Size() <= 0 || ffi.Size() > maxSize {
+			return nil, fs.ErrNotExist
+		}
+
+		verifyPathMatchesHandle := func(ref os.FileInfo) error {
+			for _, dir := range parentDirs {
+				if err := checkDirNoSymlink(dir); err != nil {
+					return err
+				}
+			}
+			lfi, err := c.Lstat(filePath)
+			if err != nil {
+				return err
+			}
+			if lfi.Mode()&fs.ModeSymlink != 0 || !lfi.Mode().IsRegular() {
+				return fs.ErrNotExist
+			}
+			if lfi.Size() != ref.Size() || lfi.Mode() != ref.Mode() || !lfi.ModTime().Equal(ref.ModTime()) {
+				return fs.ErrNotExist
+			}
+			rp, err := c.RealPath(filePath)
+			if err != nil {
+				return err
+			}
+			if path.Clean(rp) != path.Clean(filePath) {
+				return fs.ErrNotExist
+			}
+			return nil
+		}
+
+		if err := verifyPathMatchesHandle(ffi); err != nil {
+			return nil, err
+		}
+
+		// Read up to ffi.Size()+1 from the already-opened handle so concurrent
+		// growth beyond the verified size or cap is caught.
+		raw, err := f.ReadRange(0, int(ffi.Size())+1)
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(raw)) != ffi.Size() || int64(len(raw)) > maxSize {
+			return nil, fs.ErrNotExist
+		}
+
+		ffiAfter, err := f.Fstat()
+		if err != nil {
+			return nil, err
+		}
+		if ffiAfter.Mode() != ffi.Mode() || ffiAfter.Size() != ffi.Size() || !ffiAfter.ModTime().Equal(ffi.ModTime()) {
+			return nil, fs.ErrNotExist
+		}
+		if err := verifyPathMatchesHandle(ffiAfter); err != nil {
+			return nil, err
+		}
+		return raw, nil
+	}
+
+	home, err := c.RealPath(".")
+	if err != nil {
+		return nil, err
+	}
+	switch kind {
+	case "codex":
+		codexDir := path.Join(home, ".codex")
+		cachePath := path.Join(codexDir, "models_cache.json")
+		return readSafeRegularFile([]string{codexDir}, cachePath, codexSFTPCap)
+
+	case "devin":
+		cur := home
+		parentDirs := make([]string, 0, 3)
+		for _, seg := range []string{".cache", "devin", "cli"} {
+			cur = path.Join(cur, seg)
+			if err := checkDirNoSymlink(cur); err != nil {
+				return nil, err
+			}
+			parentDirs = append(parentDirs, cur)
+		}
+		entries, _, err := c.ReadDirLimit(cur, 256)
+		if err != nil {
+			return nil, err
+		}
+		var bestName string
+		var bestMtime time.Time
+		for _, e := range entries {
+			name := e.Name()
+			if strings.ContainsRune(name, '/') || !(name == "model_configs_v7.bin" || (strings.HasPrefix(name, "model_configs_v7.") && strings.HasSuffix(name, ".bin"))) {
+				continue
+			}
+			if e.Mode()&fs.ModeSymlink != 0 || !e.Mode().IsRegular() || e.Size() <= 0 || e.Size() > devinSFTPCap {
+				continue
+			}
+			if bestName == "" || e.ModTime().After(bestMtime) {
+				bestName = name
+				bestMtime = e.ModTime()
+			}
+		}
+		if bestName == "" {
+			return nil, fs.ErrNotExist
+		}
+		return readSafeRegularFile(parentDirs, path.Join(cur, bestName), devinSFTPCap)
+	}
+	return nil, fs.ErrNotExist
+}
+
+// refreshAgentModelsViaSFTP reads a CLI's local on-disk model cache file over
+// SFTP (no remote command executed) and updates the persistent SQLite cache.
+// Supported kinds: codex (~/.codex/models_cache.json) and devin
+// (~/.cache/devin/cli/model_configs_v7.*.bin).
+func (s *Server) refreshAgentModelsViaSFTP(ctx context.Context, sess *term.Session, kind string) (bool, string, []agentModelChoice) {
+	if sess == nil || sess.HostID <= 0 || !agentKindCanSFTPRefresh(kind) {
+		return false, "unsupported", nil
+	}
+	var rawData []byte
+	err := s.withSFTP(ctx, sess, convoReadLimit, func(c *sftplite.Client) error {
+		b, rerr := readAgentModelsSFTP(c, kind)
+		if rerr != nil {
+			return rerr
+		}
+		rawData = b
+		return nil
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return false, "not_found", nil
+		case errors.Is(err, fs.ErrPermission):
+			return false, "permission_denied", nil
+		case errors.Is(err, sshx.ErrBusy):
+			return false, "ssh_channels_busy", nil
+		default:
+			return false, "sftp_failed", nil
+		}
+	}
+
+	switch kind {
+	case "codex":
+		codexRaw := rawData
+		now := time.Now()
+		if opts, fetchedAt, ok := parseCodexModelsCache(codexRaw, now); ok {
+			if choices := codexChoicesFromOpts(opts); len(choices) > 0 {
+				s.noteCodexDiskModels(ctx, sess.HostID, "", "", opts, fetchedAt)
+				return true, "", choices
+			}
+		}
+		if opts, fetchedAt, ok := parseCodexModelsCacheLenient(codexRaw); ok {
+			if choices := codexChoicesFromOpts(opts); len(choices) > 0 {
+				ts := now
+				if !fetchedAt.IsZero() && !fetchedAt.After(now) {
+					ts = fetchedAt
+				}
+				if s.store != nil {
+					if raw, err := json.Marshal(opts); err == nil {
+						_ = s.store.PutModelList(context.WithoutCancel(ctx), codexHostModelStoreKey(sess.HostID), ts.Unix(), raw)
+					}
+				}
+				return true, "", choices
+			}
+		}
+		if len(codexRaw) > 0 && !json.Valid(codexRaw) {
+			return false, "parse_failed", nil
+		}
+		return false, "empty", nil
+
+	case "devin":
+		groups, perr := parseDevinModelConfigsBin(ctx, rawData)
+		if perr != nil {
+			if errors.Is(perr, errDevinModelCacheEmpty) {
+				return false, "empty", nil
+			}
+			return false, "parse_failed", nil
+		}
+		cat := devinModelCatalog{Groups: groups, Source: "cache"}
+		choices := devinChoicesFromCatalog(cat)
+		if len(choices) == 0 {
+			return false, "empty", nil
+		}
+		s.storeDevinCatalog(ctx, sess.HostID, cat)
+		return true, "", choices
+	}
+	return false, "unsupported", nil
+}
+
+// GET /api/sessions/{id}/agent-models?kind=<kind>[&refresh=1]
 // Returns the last cached model options for the session's host and agent kind
-// without issuing any SSH command.
+// without issuing any SSH command. When refresh=1 is passed for kinds that have
+// a local on-disk model cache (codex, devin), reads the file over SFTP only.
 func (s *Server) apiAgentModels(w http.ResponseWriter, r *http.Request) {
 	sess, ok := s.runningSession(w, r)
 	if !ok {
@@ -1332,7 +1827,36 @@ func (s *Server) apiAgentModels(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid agent kind")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"models": s.cachedAgentModels(r.Context(), sess.HostID, kind),
-	})
+	canRefresh := agentKindCanSFTPRefresh(kind)
+	wantRefresh := r.URL.Query().Get("refresh") == "1"
+	var refreshed bool
+	var refreshErr string
+	var models []agentModelChoice
+	if wantRefresh && canRefresh {
+		refreshed, refreshErr, models = s.refreshAgentModelsViaSFTP(r.Context(), sess, kind)
+	}
+	if !refreshed || len(models) == 0 {
+		models = s.cachedAgentModels(r.Context(), sess.HostID, kind)
+	}
+	source := "detected"
+	if len(models) == 0 {
+		models = fallbackAgentModels(kind)
+		if len(models) > 0 {
+			source = "fallback"
+		} else {
+			source = "none"
+		}
+	}
+	res := map[string]any{
+		"models":      models,
+		"source":      source,
+		"can_refresh": canRefresh,
+	}
+	if wantRefresh {
+		res["refreshed"] = refreshed
+		if refreshErr != "" {
+			res["refresh_error"] = refreshErr
+		}
+	}
+	writeJSON(w, http.StatusOK, res)
 }

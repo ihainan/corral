@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
-import { Bot, Check, ChevronDown, Download, Folder, GitFork, History, Search, X } from 'lucide-react'
+import { Bot, Check, ChevronDown, Download, Folder, GitFork, History, RotateCw, Search, X } from 'lucide-react'
 import { api, ApiError, errorText, type Host, type SessionInfo } from '../api'
 import { t } from '../i18n'
-import { Dialog } from '../components/ui'
+import { Dialog, Menu, type MenuItem } from '../components/ui'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
+import { LlmProviderIcon } from '../components/LlmProviderIcon'
+import { inferModelProvider, resolveModelProvider } from '../lib/llmProviders'
 import { local } from '../storage'
 import { AgentGlyph } from './agentIcons'
+import { RemoteDirPickerDialog } from './RemoteDirPickerDialog'
 import {
   agentSupportsStartupModel,
   isValidStartupModel,
@@ -54,7 +57,15 @@ type SearchKind = Kind | 'pi'
 type Placement = 'split' | 'workspace'
 type TabMode = 'new' | 'resume'
 type OldSession = { id: string; kind: SearchKind; dir: string; modified: number; title?: string; first?: string }
-type CachedModelChoice = { value: string; label: string; desc?: string }
+type CachedModelChoice = { value: string; label: string; desc?: string; provider?: string }
+type ModelListSource = 'detected' | 'fallback' | 'none'
+type AgentModelsResponse = {
+  models?: CachedModelChoice[]
+  source?: ModelListSource
+  can_refresh?: boolean
+  refreshed?: boolean
+  refresh_error?: string
+}
 const CUSTOM_MODEL = '__custom__'
 
 // pi is read-only in phase 1: a searched pi session can only be opened if it is
@@ -203,24 +214,42 @@ export function NewAgentDialog({
   const [modelChoice, setModelChoice] = useState<string>('')
   const [customModel, setCustomModel] = useState<string>('')
   const [cachedModels, setCachedModels] = useState<CachedModelChoice[]>([])
+  const [modelSource, setModelSource] = useState<ModelListSource>('none')
+  const [canRefreshModels, setCanRefreshModels] = useState(false)
+  const [refreshingModels, setRefreshingModels] = useState(false)
+  const [refreshNotice, setRefreshNotice] = useState('')
+  const [dirPickerOpen, setDirPickerOpen] = useState(false)
+  const browseDirBtn = useRef<HTMLButtonElement>(null)
   const customModelInput = useRef<HTMLInputElement>(null)
+  const modelReqSeq = useRef(0)
   const sessId = sess?.id ?? ''
   const sessHostId = sess?.host_id ?? 0
   useEffect(() => {
+    const seq = ++modelReqSeq.current
     setModelChoice('')
     setCustomModel('')
+    setRefreshingModels(false)
+    setRefreshNotice('')
     if (tab !== 'new' || !sessId || noneInstalled || !agentSupportsStartupModel(kind)) {
       setCachedModels([])
+      setModelSource('none')
+      setCanRefreshModels(false)
       return
     }
     let alive = true
-    void api<{ models?: CachedModelChoice[] }>('GET', `/api/sessions/${sessId}/agent-models?kind=${encodeURIComponent(kind)}`)
+    void api<AgentModelsResponse>('GET', `/api/sessions/${sessId}/agent-models?kind=${encodeURIComponent(kind)}`)
       .then((r) => {
-        if (!alive) return
-        setCachedModels(Array.isArray(r.models) ? r.models : [])
+        if (!alive || seq !== modelReqSeq.current) return
+        const list = Array.isArray(r.models) ? r.models : []
+        setCachedModels(list)
+        setModelSource(r.source ?? (list.length > 0 ? 'detected' : 'none'))
+        setCanRefreshModels(!!r.can_refresh)
       })
       .catch(() => {
-        if (alive) setCachedModels([])
+        if (!alive || seq !== modelReqSeq.current) return
+        setCachedModels([])
+        setModelSource('none')
+        setCanRefreshModels(false)
       })
     return () => {
       alive = false
@@ -565,23 +594,36 @@ export function NewAgentDialog({
   const pickedPiReadOnly = tab === 'resume' && !!picked && !canResumeOldSession(picked.kind, !!pickedRunning)
 
   const dirField = (
-    <label className="field">
-      <span>{t('newAgent.dir')}</span>
-      <input
-        className="input"
-        value={dir}
-        list="new-agent-dirs"
-        autoCapitalize="none"
-        autoCorrect="off"
-        spellCheck={false}
-        onChange={(e) => setDir(e.target.value)}
-      />
+    <div className="field">
+      <label htmlFor="new-agent-dir-input">{t('newAgent.dir')}</label>
+      <div className="new-agent-dir-row">
+        <input
+          id="new-agent-dir-input"
+          className="input"
+          value={dir}
+          list="new-agent-dirs"
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellCheck={false}
+          onChange={(e) => setDir(e.target.value)}
+        />
+        <button
+          ref={browseDirBtn}
+          type="button"
+          className="btn new-agent-dir-browse"
+          disabled={!sess || busy}
+          onClick={() => setDirPickerOpen(true)}
+        >
+          <Folder size={15} aria-hidden="true" />
+          <span>{t('newAgent.dirBrowse')}</span>
+        </button>
+      </div>
       <datalist id="new-agent-dirs">
         {dirs.map((d) => (
           <option key={d} value={d} />
         ))}
       </datalist>
-    </label>
+    </div>
   )
   const selectKind = (k: Kind) => {
     manualKindHost.current = sess?.host_id ?? null
@@ -645,33 +687,147 @@ export function NewAgentDialog({
       )}
     </div>
   )
+  const refreshModelList = async () => {
+    if (!sessId || refreshingModels || !canRefreshModels) return
+    const seq = ++modelReqSeq.current
+    setRefreshingModels(true)
+    setRefreshNotice('')
+    try {
+      const r = await api<AgentModelsResponse>(
+        'GET',
+        `/api/sessions/${sessId}/agent-models?kind=${encodeURIComponent(kind)}&refresh=1`,
+      )
+      if (seq !== modelReqSeq.current) return
+      const list = Array.isArray(r.models) ? r.models : []
+      setCachedModels(list)
+      setModelSource(r.source ?? (list.length > 0 ? 'detected' : 'none'))
+      setCanRefreshModels(!!r.can_refresh)
+      if (r.refreshed === false) {
+        if (r.refresh_error === 'not_found' || r.refresh_error === 'empty') {
+          setRefreshNotice(t('newAgent.modelRefreshNotFound'))
+        } else if (r.refresh_error === 'permission_denied') {
+          setRefreshNotice(t('newAgent.modelRefreshPermission'))
+        } else {
+          setRefreshNotice(t('newAgent.modelRefreshFailed'))
+        }
+      }
+    } catch {
+      if (seq !== modelReqSeq.current) return
+      setRefreshNotice(t('newAgent.modelRefreshFailed'))
+    } finally {
+      if (seq === modelReqSeq.current) setRefreshingModels(false)
+    }
+  }
+
   const customModelInvalid = modelChoice === CUSTOM_MODEL && customModel.trim() !== '' && !isValidStartupModel(customModel)
-  const modelField =
-    !noneInstalled && agentSupportsStartupModel(kind) ? (
+  const selectedModelItem = modelChoice && modelChoice !== CUSTOM_MODEL ? cachedModels.find((m) => m.value === modelChoice) ?? null : null
+  const selectedModelProvider =
+    modelChoice === CUSTOM_MODEL
+      ? inferModelProvider(customModel)
+      : selectedModelItem
+        ? resolveModelProvider(selectedModelItem)
+        : null
+  const hasAnyModelIcon = cachedModels.some((m) => resolveModelProvider(m) !== null)
+  const selectModelValue = (v: string) => {
+    setModelChoice(v)
+    if (v === CUSTOM_MODEL) {
+      requestAnimationFrame(() => customModelInput.current?.focus())
+    } else {
+      setCustomModel('')
+    }
+  }
+  const buildModelMenuItems = (): MenuItem[] => {
+    const gap = hasAnyModelIcon ? <span className="menu-ic-gap" aria-hidden="true" /> : undefined
+    const items: MenuItem[] = [
+      {
+        label: t('newAgent.modelDefault'),
+        icon: gap,
+        trail: modelChoice === '' ? <Check size={15} /> : undefined,
+        onSelect: () => selectModelValue(''),
+      },
+    ]
+    if (cachedModels.length > 0) {
+      const groupTitle = modelSource === 'detected' ? t('newAgent.modelSourceDetected') : t('newAgent.modelSourceFallback')
+      cachedModels.forEach((m, idx) => {
+        const prov = resolveModelProvider(m)
+        items.push({
+          separator: idx === 0,
+          group: idx === 0 ? groupTitle : undefined,
+          label: m.label || m.value,
+          hint: m.label && m.label !== m.value ? m.value : undefined,
+          icon: prov ? <LlmProviderIcon provider={prov} size={16} /> : gap,
+          trail: modelChoice === m.value ? <Check size={15} /> : undefined,
+          onSelect: () => selectModelValue(m.value),
+        })
+      })
+    }
+    items.push({
+      separator: true,
+      label: t('newAgent.modelCustom'),
+      icon: gap,
+      trail: modelChoice === CUSTOM_MODEL ? <Check size={15} /> : undefined,
+      onSelect: () => selectModelValue(CUSTOM_MODEL),
+    })
+    return items
+  }
+  const modelTriggerText =
+    modelChoice === ''
+      ? t('newAgent.modelDefault')
+      : modelChoice === CUSTOM_MODEL
+        ? customModel.trim() || t('newAgent.modelCustom')
+        : selectedModelItem?.label || modelChoice
+  const modelTriggerSub =
+    selectedModelItem && selectedModelItem.label && selectedModelItem.label !== selectedModelItem.value
+      ? selectedModelItem.value
+      : ''
+  const modelField = !noneInstalled ? (
+    agentSupportsStartupModel(kind) ? (
       <div className="field new-agent-model">
-        <label htmlFor="new-agent-model-select">{t('newAgent.model')}</label>
-        <select
-          id="new-agent-model-select"
-          className="input"
-          value={modelChoice}
-          onChange={(e) => {
-            const v = e.target.value
-            setModelChoice(v)
-            if (v === CUSTOM_MODEL) {
-              requestAnimationFrame(() => customModelInput.current?.focus())
-            } else {
-              setCustomModel('')
-            }
-          }}
-        >
-          <option value="">{t('newAgent.modelDefault')}</option>
-          {cachedModels.map((m) => (
-            <option key={m.value} value={m.value}>
-              {m.label && m.label !== m.value ? `${m.label} (${m.value})` : m.value}
-            </option>
-          ))}
-          <option value={CUSTOM_MODEL}>{t('newAgent.modelCustom')}</option>
-        </select>
+        <div className="new-agent-model-head">
+          <div className="new-agent-model-title">
+            <span id="new-agent-model-label">{t('newAgent.model')}</span>
+            {modelSource !== 'none' && (
+              <span className={'new-agent-model-source' + (modelSource === 'detected' ? ' is-detected' : '')}>
+                {t(modelSource === 'detected' ? 'newAgent.modelSourceDetected' : 'newAgent.modelSourceFallback')}
+              </span>
+            )}
+          </div>
+          {canRefreshModels && (
+            <button
+              type="button"
+              className="new-agent-model-refresh"
+              disabled={refreshingModels || busy}
+              onClick={() => void refreshModelList()}
+            >
+              <RotateCw size={13} className={refreshingModels ? 'spin' : undefined} aria-hidden="true" />
+              <span>{t(refreshingModels ? 'newAgent.modelRefreshing' : 'newAgent.modelRefresh')}</span>
+            </button>
+          )}
+        </div>
+        <Menu
+          label={t('newAgent.model')}
+          heading={t('newAgent.model')}
+          items={buildModelMenuItems}
+          button={(open, toggle) => (
+            <button
+              id="new-agent-model-select"
+              type="button"
+              className="input new-agent-model-trigger"
+              aria-labelledby="new-agent-model-label new-agent-model-select"
+              aria-haspopup="menu"
+              aria-expanded={open}
+              disabled={busy}
+              onClick={toggle}
+            >
+              <span className="new-agent-model-val">
+                {selectedModelProvider && <LlmProviderIcon provider={selectedModelProvider} size={16} />}
+                <span className="new-agent-model-val-text">{modelTriggerText}</span>
+                {modelTriggerSub && <span className="new-agent-model-val-sub">{modelTriggerSub}</span>}
+              </span>
+              <ChevronDown size={15} className="new-agent-model-caret" aria-hidden="true" />
+            </button>
+          )}
+        />
         {modelChoice === CUSTOM_MODEL && (
           <input
             ref={customModelInput}
@@ -687,9 +843,21 @@ export function NewAgentDialog({
             onChange={(e) => setCustomModel(e.target.value)}
           />
         )}
-        {cachedModels.length === 0 && modelChoice !== CUSTOM_MODEL && <p className="hint">{t('newAgent.modelHintNoCache')}</p>}
+        {refreshNotice ? (
+          <p className="hint" role="status">{refreshNotice}</p>
+        ) : modelChoice !== CUSTOM_MODEL && modelSource === 'fallback' ? (
+          <p className="hint">{t('newAgent.modelHintFallback')}</p>
+        ) : modelChoice !== CUSTOM_MODEL && modelSource === 'none' ? (
+          <p className="hint">{t(canRefreshModels ? 'newAgent.modelHintNoCacheRefresh' : 'newAgent.modelHintNoCache')}</p>
+        ) : null}
       </div>
-    ) : null
+    ) : (
+      <div className="field new-agent-model">
+        <span>{t('newAgent.model')}</span>
+        <p className="hint">{t('newAgent.modelUnsupported')}</p>
+      </div>
+    )
+  ) : null
   const labelField = (
     <label className="field">
       <span>{t('newAgent.label')}</span>
@@ -729,7 +897,8 @@ export function NewAgentDialog({
   )
 
   return (
-    <Dialog title={t(parent ? 'newAgent.subagentTitle' : 'newAgent.title')} onClose={close} busy={busy} className="new-agent-dialog" icon={parent ? <GitFork size={18} /> : tab === 'resume' ? <History size={18} /> : <Bot size={18} />}>
+    <>
+      <Dialog title={t(parent ? 'newAgent.subagentTitle' : 'newAgent.title')} onClose={close} busy={busy} className="new-agent-dialog" icon={parent ? <GitFork size={18} /> : tab === 'resume' ? <History size={18} /> : <Bot size={18} />}>
       <form className="new-agent" onSubmit={submit}>
         {parent && (
           <p className="new-agent-parent">
@@ -950,5 +1119,15 @@ export function NewAgentDialog({
         </div>
       </form>
     </Dialog>
+      {dirPickerOpen && sess && (
+        <RemoteDirPickerDialog
+          sessionId={sess.id}
+          initialPath={dir}
+          onSelect={(pickedDir) => setDir(pickedDir)}
+          onClose={() => setDirPickerOpen(false)}
+          returnFocus={() => browseDirBtn.current}
+        />
+      )}
+    </>
   )
 }

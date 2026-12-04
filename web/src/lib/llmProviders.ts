@@ -357,3 +357,95 @@ export function isModelsFetchResponseCurrent(opts: {
   const curNorm = normalizeLlmBaseUrl(opts.currentUrl)
   return Boolean(reqNorm && reqNorm === curNorm)
 }
+
+const MODEL_PROVIDER_SET = new Set<LlmPresetId>([
+  'anthropic',
+  'openai',
+  'gemini',
+  'deepseek',
+  'moonshot',
+  'zhipu',
+  'bailian',
+  'openrouter',
+  'siliconflow',
+  'groq',
+  'ollama',
+])
+
+const RE_MODEL_ANTHROPIC = /(?:^|[^a-z0-9])(?:claude|anthropic|opus|opusplan|sonnet|haiku)(?:$|[^a-z0-9])/
+const RE_MODEL_OPENAI = /(?:^|[^a-z0-9])(?:gpt[0-9.]*|codex|openai|chatgpt|o[134](?:-(?:mini|pro|preview|high|medium|low))?)(?:$|[^a-z0-9])/
+const RE_MODEL_GEMINI = /(?:^|[^a-z0-9])(?:gemini[0-9.]*|gemma[0-9.]*)(?:$|[^a-z0-9])/
+const RE_MODEL_DEEPSEEK = /(?:^|[^a-z0-9])deepseek[0-9.]*(?:$|[^a-z0-9])/
+const RE_MODEL_MOONSHOT = /(?:^|[^a-z0-9])(?:kimi[0-9.]*|moonshot|moonshotai)(?:$|[^a-z0-9])/
+const RE_MODEL_ZHIPU = /(?:^|[^a-z0-9])(?:glm[0-9.]*|chatglm[0-9.]*|zhipu|zhipuai)(?:$|[^a-z0-9])/
+const RE_MODEL_BAILIAN = /(?:^|[^a-z0-9])(?:qwen[0-9.]*|qwq|qvq)(?:$|[^a-z0-9])/
+
+function matchModelFamily(raw: string): LlmPresetId | null {
+  const s = raw.toLowerCase().trim()
+  if (!s) return null
+  if (RE_MODEL_ANTHROPIC.test(s)) return 'anthropic'
+  if (RE_MODEL_OPENAI.test(s)) return 'openai'
+  if (RE_MODEL_GEMINI.test(s)) return 'gemini'
+  if (RE_MODEL_DEEPSEEK.test(s)) return 'deepseek'
+  if (RE_MODEL_MOONSHOT.test(s)) return 'moonshot'
+  if (RE_MODEL_ZHIPU.test(s)) return 'zhipu'
+  if (RE_MODEL_BAILIAN.test(s)) return 'bailian'
+  return null
+}
+
+// Infers the canonical provider icon ID from a model slug and optional display label.
+// Mirrors backend inferModelProvider: inspects the trailing segment after '/' first
+// so aggregator prefixes (e.g. openrouter/anthropic/claude-sonnet-4) resolve to the
+// underlying model vendor, and returns null when unrecognized.
+export function inferModelProvider(value: string, label?: string): LlmPresetId | null {
+  const val = (value ?? '').trim()
+  const slash = val.lastIndexOf('/')
+  if (slash >= 0 && slash + 1 < val.length) {
+    const m = matchModelFamily(val.slice(slash + 1))
+    if (m) return m
+  }
+  const fromVal = matchModelFamily(val)
+  if (fromVal) return fromVal
+  if (label) {
+    const fromLabel = matchModelFamily(label)
+    if (fromLabel) return fromLabel
+  }
+  for (const seg of val.toLowerCase().split('/')) {
+    switch (seg) {
+      case 'anthropic':
+        return 'anthropic'
+      case 'openai':
+        return 'openai'
+      case 'google':
+      case 'google-ai':
+      case 'google-vertex':
+      case 'gemini':
+        return 'gemini'
+      case 'deepseek':
+        return 'deepseek'
+      case 'moonshot':
+      case 'moonshotai':
+      case 'kimi':
+        return 'moonshot'
+      case 'zhipu':
+      case 'zhipuai':
+      case 'z-ai':
+      case 'zai':
+      case 'bigmodel':
+        return 'zhipu'
+      case 'bailian':
+      case 'dashscope':
+      case 'alibaba':
+      case 'qwen':
+        return 'bailian'
+    }
+  }
+  return null
+}
+
+export function resolveModelProvider(choice: { value: string; label?: string; provider?: string }): LlmPresetId | null {
+  if (choice.provider && MODEL_PROVIDER_SET.has(choice.provider as LlmPresetId)) {
+    return choice.provider as LlmPresetId
+  }
+  return inferModelProvider(choice.value, choice.label)
+}

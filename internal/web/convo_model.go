@@ -1122,7 +1122,7 @@ func (s *Server) convoModel(w http.ResponseWriter, ctx context.Context, sess *te
 			// (Not as the lists kept said, or not known how it ended: read again.)
 			s.forgetLists(context.WithoutCancel(ctx), procKey, kinKey)
 		}
-		if err == nil && target == "" {
+		if err == nil && target == "" && len(opts) > 0 {
 			// (With the lists' lock, as kinOffered's read of the store and
 			// its keeping of that are: an older list read from the store
 			// meanwhile is not kept over this one.)
@@ -1220,6 +1220,14 @@ func (s *Server) keptModels(w http.ResponseWriter, ctx context.Context, sess *te
 	}
 	for i := range opts {
 		opts[i].Current = false
+	}
+	if s.store != nil && sess.HostID > 0 && len(opts) > 0 {
+		hostKey := claudeHostModelStoreKey(sess.HostID)
+		if _, _, found, err := s.store.ModelList(ctx, hostKey); err == nil && !found {
+			if rows, jerr := json.Marshal(opts); jerr == nil {
+				_ = s.store.PutModelList(context.WithoutCancel(ctx), hostKey, now.Unix(), rows)
+			}
+		}
 	}
 	free()
 	*outcome, *reason = "kept", "list_kept"
