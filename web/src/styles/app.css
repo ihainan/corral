@@ -1963,6 +1963,16 @@ details.adv > .form { margin-top: 16px; }
 @media (pointer: coarse) {
   .user-aux-edit-btn { min-height: 44px; min-width: 44px; }
 }
+.speech-conn-acts { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.speech-terms-wrap { width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.speech-terms-input { width: 100%; min-width: 0; max-width: 100%; resize: vertical; line-height: 1.5; }
+.speech-terms-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.speech-terms-count { font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-2); }
+.speech-terms-count.is-over { color: var(--danger); font-weight: 500; }
+.speech-terms-err { margin: 0; }
+@media (pointer: coarse) {
+  .speech-terms-foot .btn, .speech-conn-acts .btn { min-height: 44px; }
+}
 .sm-badge {
   flex: none; padding: 2px 8px; border-radius: 999px;
   font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500;
