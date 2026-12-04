@@ -488,6 +488,10 @@ func (s *Server) apiPutTranslateConfig(w http.ResponseWriter, r *http.Request) {
 		// an organization default never silently hijacks their personal connection.
 		cfg.AuxSource = store.AuxSourceUser
 	}
+	prevHasSaved := cfg.HasSaved
+	prevURL := cfg.BaseURL
+	hadKey := len(cfg.Ciphertext) > 0
+
 	if b.BaseURL != nil {
 		u, err := normalizeTranslateBaseURL(*b.BaseURL)
 		if err != nil {
@@ -526,13 +530,26 @@ func (s *Server) apiPutTranslateConfig(w http.ResponseWriter, r *http.Request) {
 			keyChanged = true
 		}
 	}
+	// Enforce strict key-URL binding: changing base URL (including from an
+	// empty URL) while a saved key exists requires a new key or clear_key.
+	if hadKey && !keyChanged && (cfg.BaseURL == "" || prevURL == "" || !sameNormalizedAuxURL(cfg.BaseURL, prevURL)) {
+		writeError(w, http.StatusBadRequest, "api_key_required", "API key is required when changing endpoint URL")
+		return
+	}
 	var saveErr error
 	if keyChanged {
 		saveErr = s.store.SaveTranslateConfig(r.Context(), cfg)
 	} else {
-		saveErr = s.store.SaveTranslateConfigKeepKey(r.Context(), cfg)
+		if s.beforeTranslateKeepKey != nil {
+			s.beforeTranslateKeepKey()
+		}
+		saveErr = s.store.SaveTranslateConfigKeepKey(r.Context(), cfg, prevHasSaved, prevURL, hadKey)
 	}
 	if saveErr != nil {
+		if errors.Is(saveErr, store.ErrConflict) {
+			writeError(w, http.StatusConflict, "settings_conflict", "设置已被修改，请重新打开")
+			return
+		}
 		s.internalError(w, r, saveErr)
 		return
 	}

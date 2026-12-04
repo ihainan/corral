@@ -39,6 +39,11 @@ const (
 	SettingAuxLLMThoughtDefaultEnabled = "aux_llm_thought_default_enabled"
 	SettingAuxLLMThoughtDefaultMode    = "aux_llm_thought_default_mode"
 	SettingAuxLLMThoughtDefaultLang    = "aux_llm_thought_default_lang"
+	SettingSpeechBaseURL               = "speech_base_url"
+	SettingSpeechModel                 = "speech_model"
+	SettingSpeechAPIKey                = "speech_api_key"
+	SettingSpeechAllowUser             = "speech_allow_user"
+	SettingSpeechDailyMinutes          = "speech_daily_minutes"
 )
 
 // Setting sources in precedence order: env > db > default.
@@ -87,6 +92,10 @@ const (
 	defaultLoginMaxAge        = 30 * 24 * time.Hour
 	minLoginMaxAge            = 5 * time.Minute
 	maxLoginMaxAge            = 365 * 24 * time.Hour
+
+	defaultSpeechDailyMinutes = 60
+	minSpeechDailyMinutes     = 0
+	maxSpeechDailyMinutes     = 1440
 )
 
 type settingSpec struct {
@@ -110,6 +119,11 @@ var systemSettingSpecs = []settingSpec{
 	{Key: SettingAuxLLMThoughtDefaultEnabled, Env: "CORRAL_AUX_LLM_THOUGHT_DEFAULT_ENABLED", Group: "aux_llm", Type: "bool"},
 	{Key: SettingAuxLLMThoughtDefaultMode, Env: "CORRAL_AUX_LLM_THOUGHT_DEFAULT_MODE", Group: "aux_llm", Type: "enum", Options: []string{"translate", "summarize"}},
 	{Key: SettingAuxLLMThoughtDefaultLang, Env: "CORRAL_AUX_LLM_THOUGHT_DEFAULT_LANG", Group: "aux_llm", Type: "enum", Options: []string{"zh-CN", "zh-TW", "en", "ja", "ko", "fr", "de", "es"}},
+	{Key: SettingSpeechBaseURL, Env: "CORRAL_SPEECH_BASE_URL", Group: "speech", Type: "string"},
+	{Key: SettingSpeechModel, Env: "CORRAL_SPEECH_MODEL", Group: "speech", Type: "string"},
+	{Key: SettingSpeechAPIKey, Env: "CORRAL_SPEECH_API_KEY", Group: "speech", Type: "secret"},
+	{Key: SettingSpeechAllowUser, Env: "CORRAL_SPEECH_ALLOW_USER", Group: "speech", Type: "bool"},
+	{Key: SettingSpeechDailyMinutes, Env: "CORRAL_SPEECH_DAILY_MINUTES", Group: "speech", Type: "int", Unit: "minutes", Min: i64p(minSpeechDailyMinutes), Max: i64p(maxSpeechDailyMinutes)},
 	{Key: SettingRecording, Env: "CORRAL_RECORDING", Group: "recording", Type: "bool"},
 	{Key: SettingRecordingDays, Env: "CORRAL_RECORDING_DAYS", Group: "recording", Type: "int", Unit: "days", Min: i64p(minRecordingDays), Max: i64p(maxRecordingDays)},
 	{Key: SettingRecordingMaxMB, Env: "CORRAL_RECORDING_MAX_MB", Group: "recording", Type: "int", Unit: "mb", Min: i64p(minRecordingMaxMB), Max: i64p(maxRecordingMaxMB)},
@@ -160,6 +174,21 @@ type orgAuxLLMSnapshot struct {
 	ConfigTag      string // opaque 16-hex version tag safe to send to clients
 }
 
+// orgSpeechSnapshot is an immutable, atomically published view of the
+// organization speech-to-text configuration.
+type orgSpeechSnapshot struct {
+	Configured   bool
+	BaseURL      string
+	Model        string
+	APIKey       string
+	KeySet       bool
+	KeyHint      string
+	DecryptErr   error
+	AllowUser    bool
+	DailyMinutes int
+	Version      uint64
+}
+
 type resolvedSettings struct {
 	recording                   bool
 	recordingDays               int
@@ -177,6 +206,7 @@ type resolvedSettings struct {
 	auxLLMThoughtDefaultEnabled bool
 	auxLLMThoughtDefaultMode    string
 	auxLLMThoughtDefaultLang    string
+	speechOrg                   orgSpeechSnapshot
 }
 
 // systemSettings caches effective runtime settings with precedence:
@@ -188,25 +218,29 @@ type systemSettings struct {
 	store *store.Store
 	vault *vault.Vault
 
-	writeMu       sync.Mutex
-	mu            sync.RWMutex
-	rows          map[string]*store.SystemSettingRow
-	auxKeyRow     *store.SystemSecretRow
-	auxOrgVersion uint64
-	resolved      resolvedSettings
-	onApply       func(ctx context.Context, prev, next resolvedSettings, syncSSHMax bool)
-	afterCommit   func() // optional test hook invoked after DB commit and before cache reload
+	writeMu          sync.Mutex
+	mu               sync.RWMutex
+	rows             map[string]*store.SystemSettingRow
+	secrets          map[string]*store.SystemSecretRow
+	auxOrgVersion    uint64
+	speechOrgVersion uint64
+	resolved         resolvedSettings
+	onApply          func(ctx context.Context, prev, next resolvedSettings, syncSSHMax bool)
+	beforeWrite      func() // optional test hook invoked after validation and before DB write
+	afterCommit      func() // optional test hook invoked after DB commit and before cache reload
 }
 
 func newSystemSettings(cfg *config.Config, st *store.Store, v *vault.Vault) *systemSettings {
 	ss := &systemSettings{
-		cfg:           cfg,
-		store:         st,
-		vault:         v,
-		rows:          map[string]*store.SystemSettingRow{},
-		auxOrgVersion: 1,
+		cfg:              cfg,
+		store:            st,
+		vault:            v,
+		rows:             map[string]*store.SystemSettingRow{},
+		secrets:          map[string]*store.SystemSecretRow{},
+		auxOrgVersion:    1,
+		speechOrgVersion: 1,
 	}
-	ss.resolved = ss.compute(ss.rows, nil, ss.auxOrgVersion)
+	ss.resolved = ss.compute(ss.rows, ss.secrets, ss.auxOrgVersion, ss.speechOrgVersion)
 	_ = ss.Reload(context.Background())
 	return ss
 }
@@ -221,16 +255,16 @@ func (ss *systemSettings) Reload(ctx context.Context) error {
 
 func (ss *systemSettings) reloadLocked(ctx context.Context) error {
 	rows := map[string]*store.SystemSettingRow{}
-	var auxKeyRow *store.SystemSecretRow
+	secrets := map[string]*store.SystemSecretRow{}
 	if ss.store != nil {
-		list, sec, err := ss.store.ListSystemSettingsAndSecret(ctx, store.SystemSecretAuxLLMAPIKey)
+		list, secs, err := ss.store.ListSystemSettingsAndSecrets(ctx)
 		if err != nil {
 			return err
 		}
 		for _, r := range list {
 			rows[r.Key] = r
 		}
-		auxKeyRow = sec
+		secrets = secs
 		// Compatibility fallback for tests or upgrades that populated legacy app_settings directly.
 		if _, has := rows[SettingCorraldEnabled]; !has {
 			v, ok, err := ss.store.AppSetting(ctx, corraldPolicySettingKey)
@@ -247,24 +281,44 @@ func (ss *systemSettings) reloadLocked(ctx context.Context) error {
 		}
 	}
 	prevOrg := ss.resolved.auxOrg
-	nextVer := ss.auxOrgVersion
-	if nextVer == 0 {
-		nextVer = 1
+	prevSpeech := ss.resolved.speechOrg
+	nextAuxVer := ss.auxOrgVersion
+	if nextAuxVer == 0 {
+		nextAuxVer = 1
 	}
-	candidate := ss.compute(rows, auxKeyRow, nextVer)
+	nextSpeechVer := ss.speechOrgVersion
+	if nextSpeechVer == 0 {
+		nextSpeechVer = 1
+	}
+	candidate := ss.compute(rows, secrets, nextAuxVer, nextSpeechVer)
+	changed := false
 	if prevOrg.BaseURL != candidate.auxOrg.BaseURL ||
 		prevOrg.Model != candidate.auxOrg.Model ||
 		prevOrg.KeySet != candidate.auxOrg.KeySet ||
 		prevOrg.APIKey != candidate.auxOrg.APIKey ||
 		prevOrg.AllowUser != candidate.auxOrg.AllowUser ||
 		(prevOrg.DecryptErr == nil) != (candidate.auxOrg.DecryptErr == nil) {
-		nextVer++
-		candidate = ss.compute(rows, auxKeyRow, nextVer)
+		nextAuxVer++
+		changed = true
 	}
-	ss.auxOrgVersion = nextVer
+	if prevSpeech.BaseURL != candidate.speechOrg.BaseURL ||
+		prevSpeech.Model != candidate.speechOrg.Model ||
+		prevSpeech.KeySet != candidate.speechOrg.KeySet ||
+		prevSpeech.APIKey != candidate.speechOrg.APIKey ||
+		prevSpeech.AllowUser != candidate.speechOrg.AllowUser ||
+		prevSpeech.DailyMinutes != candidate.speechOrg.DailyMinutes ||
+		(prevSpeech.DecryptErr == nil) != (candidate.speechOrg.DecryptErr == nil) {
+		nextSpeechVer++
+		changed = true
+	}
+	if changed {
+		candidate = ss.compute(rows, secrets, nextAuxVer, nextSpeechVer)
+	}
+	ss.auxOrgVersion = nextAuxVer
+	ss.speechOrgVersion = nextSpeechVer
 	ss.mu.Lock()
 	ss.rows = rows
-	ss.auxKeyRow = auxKeyRow
+	ss.secrets = secrets
 	ss.resolved = candidate
 	ss.mu.Unlock()
 	return nil
@@ -293,7 +347,10 @@ func auxOrgConfigTag(baseURL, model, keyFP string, ver uint64) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-func (ss *systemSettings) compute(rows map[string]*store.SystemSettingRow, auxKeyRow *store.SystemSecretRow, auxOrgVersion uint64) resolvedSettings {
+func (ss *systemSettings) compute(rows map[string]*store.SystemSettingRow, secrets map[string]*store.SystemSecretRow, auxOrgVersion, speechOrgVersion uint64) resolvedSettings {
+	auxKeyRow := secrets[store.SystemSecretAuxLLMAPIKey]
+	speechKeyRow := secrets[store.SystemSecretSpeechAPIKey]
+
 	org := orgAuxLLMSnapshot{
 		BaseURL:   ss.baseAuxLLMBaseURL(),
 		Model:     ss.baseAuxLLMModel(),
@@ -304,6 +361,19 @@ func (ss *systemSettings) compute(rows map[string]*store.SystemSettingRow, auxKe
 	}
 	if ss.cfg != nil && ss.cfg.IsEnvSet("CORRAL_AUX_LLM_API_KEY") {
 		org.APIKey = ss.cfg.AuxLLMAPIKey
+	}
+
+	speechOrg := orgSpeechSnapshot{
+		BaseURL:      ss.baseSpeechBaseURL(),
+		Model:        ss.baseSpeechModel(),
+		KeySet:       ss.baseSpeechAPIKeySet(),
+		KeyHint:      ss.baseSpeechAPIKeyHint(),
+		AllowUser:    ss.baseSpeechAllowUser(),
+		DailyMinutes: ss.baseSpeechDailyMinutes(),
+		Version:      speechOrgVersion,
+	}
+	if ss.cfg != nil && ss.cfg.IsEnvSet("CORRAL_SPEECH_API_KEY") {
+		speechOrg.APIKey = ss.cfg.SpeechAPIKey
 	}
 
 	res := resolvedSettings{
@@ -323,6 +393,7 @@ func (ss *systemSettings) compute(rows map[string]*store.SystemSettingRow, auxKe
 		auxLLMThoughtDefaultEnabled: ss.baseAuxLLMThoughtDefaultEnabled(),
 		auxLLMThoughtDefaultMode:    ss.baseAuxLLMThoughtDefaultMode(),
 		auxLLMThoughtDefaultLang:    ss.baseAuxLLMThoughtDefaultLang(),
+		speechOrg:                   speechOrg,
 	}
 
 	// Apply database overrides only when not locked by environment or prerequisite.
@@ -483,6 +554,62 @@ func (ss *systemSettings) compute(rows map[string]*store.SystemSettingRow, auxKe
 			}
 		}
 	}
+	if !ss.isLocked(SettingSpeechBaseURL) {
+		if r := rows[SettingSpeechBaseURL]; r != nil {
+			if s := strings.TrimSpace(r.Value); s == "" {
+				res.speechOrg.BaseURL = ""
+			} else if u, err := normalizeTranslateBaseURL(s); err == nil {
+				res.speechOrg.BaseURL = u
+			}
+		}
+	}
+	if !ss.isLocked(SettingSpeechModel) {
+		if r := rows[SettingSpeechModel]; r != nil {
+			if m := strings.TrimSpace(r.Value); len(m) <= translateMaxModelLen {
+				res.speechOrg.Model = m
+			}
+		}
+	}
+	if !ss.isLocked(SettingSpeechAPIKey) {
+		if speechKeyRow != nil && len(speechKeyRow.Ciphertext) > 0 {
+			res.speechOrg.KeySet = true
+			res.speechOrg.KeyHint = speechKeyRow.Hint
+			if ss.vault == nil {
+				res.speechOrg.DecryptErr = errors.New("vault is not initialized")
+			} else {
+				plain, err := ss.vault.Open(vault.Sealed{
+					Ciphertext: speechKeyRow.Ciphertext,
+					WrappedKey: speechKeyRow.WrappedKey,
+					KeyID:      speechKeyRow.KeyID,
+				}, speechOrgKeyAAD())
+				if err != nil {
+					res.speechOrg.DecryptErr = err
+				} else {
+					res.speechOrg.APIKey = string(plain)
+				}
+			}
+		} else {
+			res.speechOrg.KeySet = false
+			res.speechOrg.KeyHint = ""
+			res.speechOrg.APIKey = ""
+			res.speechOrg.DecryptErr = nil
+		}
+	}
+	if !ss.isLocked(SettingSpeechAllowUser) {
+		if r := rows[SettingSpeechAllowUser]; r != nil {
+			if b, err := strconv.ParseBool(r.Value); err == nil {
+				res.speechOrg.AllowUser = b
+			}
+		}
+	}
+	if !ss.isLocked(SettingSpeechDailyMinutes) {
+		if r := rows[SettingSpeechDailyMinutes]; r != nil {
+			if n, err := strconv.Atoi(r.Value); err == nil && n >= minSpeechDailyMinutes && n <= maxSpeechDailyMinutes {
+				res.speechOrg.DailyMinutes = n
+			}
+		}
+	}
+	res.speechOrg.Configured = res.speechOrg.BaseURL != "" && res.speechOrg.Model != ""
 	return res
 }
 
@@ -650,6 +777,73 @@ func (ss *systemSettings) baseAuxLLMThoughtDefaultLang() string {
 	return store.DefaultTranslateLang
 }
 
+func (ss *systemSettings) baseSpeechBaseURL() string {
+	if ss.cfg != nil && ss.cfg.IsEnvSet("CORRAL_SPEECH_BASE_URL") {
+		return ss.cfg.SpeechBaseURL
+	}
+	return ""
+}
+
+func (ss *systemSettings) baseSpeechModel() string {
+	if ss.cfg != nil && ss.cfg.IsEnvSet("CORRAL_SPEECH_MODEL") {
+		return ss.cfg.SpeechModel
+	}
+	return ""
+}
+
+func (ss *systemSettings) baseSpeechAPIKeySet() bool {
+	if ss.cfg != nil && ss.cfg.IsEnvSet("CORRAL_SPEECH_API_KEY") {
+		return ss.cfg.SpeechAPIKey != ""
+	}
+	return false
+}
+
+func (ss *systemSettings) baseSpeechAPIKeyHint() string {
+	if ss.cfg != nil && ss.cfg.IsEnvSet("CORRAL_SPEECH_API_KEY") {
+		return secretHint(ss.cfg.SpeechAPIKey)
+	}
+	return ""
+}
+
+func (ss *systemSettings) baseSpeechAllowUser() bool {
+	if ss.cfg != nil && ss.cfg.IsEnvSet("CORRAL_SPEECH_ALLOW_USER") {
+		return ss.cfg.SpeechAllowUser
+	}
+	return true
+}
+
+func (ss *systemSettings) baseSpeechDailyMinutes() int {
+	if ss.cfg != nil && ss.cfg.IsEnvSet("CORRAL_SPEECH_DAILY_MINUTES") {
+		return ss.cfg.SpeechDailyMinutes
+	}
+	return defaultSpeechDailyMinutes
+}
+
+func secretNameForSetting(key string) string {
+	switch key {
+	case SettingAuxLLMAPIKey:
+		return store.SystemSecretAuxLLMAPIKey
+	case SettingSpeechAPIKey:
+		return store.SystemSecretSpeechAPIKey
+	default:
+		return ""
+	}
+}
+
+func speechOrgKeyAAD() []byte {
+	return (store.SealedSecret{
+		Table: store.SealedKindSystemSecret,
+		Name:  store.SystemSecretSpeechAPIKey,
+	}).AAD()
+}
+
+func systemSecretAAD(secretName string) []byte {
+	return (store.SealedSecret{
+		Table: store.SealedKindSystemSecret,
+		Name:  secretName,
+	}).AAD()
+}
+
 func secretHint(raw string) string {
 	if len(raw) < 8 {
 		return ""
@@ -802,6 +996,15 @@ func (ss *systemSettings) AuxLLMThoughtDefaultLang() string {
 	return v
 }
 
+// SpeechOrgSnapshot returns a single immutable snapshot of the organization
+// speech-to-text configuration.
+func (ss *systemSettings) SpeechOrgSnapshot() orgSpeechSnapshot {
+	ss.mu.RLock()
+	v := ss.resolved.speechOrg
+	ss.mu.RUnlock()
+	return v
+}
+
 func (ss *systemSettings) snapshot() resolvedSettings {
 	ss.mu.RLock()
 	v := ss.resolved
@@ -832,7 +1035,7 @@ type adminSettingView struct {
 func (ss *systemSettings) Views() []adminSettingView {
 	ss.mu.RLock()
 	rows := ss.rows
-	auxKeyRow := ss.auxKeyRow
+	secrets := ss.secrets
 	res := ss.resolved
 	ss.mu.RUnlock()
 
@@ -840,11 +1043,16 @@ func (ss *systemSettings) Views() []adminSettingView {
 	for _, sp := range systemSettingSpecs {
 		lockReason := ss.lockReason(sp.Key)
 		row := rows[sp.Key]
+		secName := secretNameForSetting(sp.Key)
+		var secRow *store.SystemSecretRow
+		if secName != "" {
+			secRow = secrets[secName]
+		}
 		source := SettingSourceDefault
 		if lockReason == SettingLockEnv {
 			source = SettingSourceEnv
-		} else if sp.Key == SettingAuxLLMAPIKey {
-			if lockReason == "" && auxKeyRow != nil && len(auxKeyRow.Ciphertext) > 0 {
+		} else if secName != "" {
+			if lockReason == "" && secRow != nil && len(secRow.Ciphertext) > 0 {
 				source = SettingSourceDB
 			}
 		} else if lockReason == "" && row != nil {
@@ -865,11 +1073,15 @@ func (ss *systemSettings) Views() []adminSettingView {
 			Locked:       lockReason != "",
 			LockReason:   lockReason,
 		}
-		if sp.Key == SettingAuxLLMAPIKey {
-			v.SecretHint = res.auxOrg.KeyHint
-			if source == SettingSourceDB && auxKeyRow != nil {
-				v.UpdatedAt = auxKeyRow.UpdatedAt
-				v.UpdatedBy = auxKeyRow.UpdatedByUsername
+		if secName != "" {
+			if sp.Key == SettingAuxLLMAPIKey {
+				v.SecretHint = res.auxOrg.KeyHint
+			} else if sp.Key == SettingSpeechAPIKey {
+				v.SecretHint = res.speechOrg.KeyHint
+			}
+			if source == SettingSourceDB && secRow != nil {
+				v.UpdatedAt = secRow.UpdatedAt
+				v.UpdatedBy = secRow.UpdatedByUsername
 			}
 		} else if source == SettingSourceDB && row != nil {
 			v.UpdatedAt = row.UpdatedAt
@@ -920,6 +1132,16 @@ func resolvedAPIValue(key string, res resolvedSettings) any {
 		return res.auxLLMThoughtDefaultMode
 	case SettingAuxLLMThoughtDefaultLang:
 		return res.auxLLMThoughtDefaultLang
+	case SettingSpeechBaseURL:
+		return res.speechOrg.BaseURL
+	case SettingSpeechModel:
+		return res.speechOrg.Model
+	case SettingSpeechAPIKey:
+		return res.speechOrg.KeySet
+	case SettingSpeechAllowUser:
+		return res.speechOrg.AllowUser
+	case SettingSpeechDailyMinutes:
+		return res.speechOrg.DailyMinutes
 	default:
 		return nil
 	}
@@ -965,6 +1187,16 @@ func (ss *systemSettings) defaultAPIValue(key string) any {
 		return store.DefaultTranslateMode
 	case SettingAuxLLMThoughtDefaultLang:
 		return store.DefaultTranslateLang
+	case SettingSpeechBaseURL:
+		return ""
+	case SettingSpeechModel:
+		return ""
+	case SettingSpeechAPIKey:
+		return false
+	case SettingSpeechAllowUser:
+		return true
+	case SettingSpeechDailyMinutes:
+		return defaultSpeechDailyMinutes
 	default:
 		return nil
 	}
@@ -1011,13 +1243,18 @@ func (ss *systemSettings) Update(ctx context.Context, raw map[string]json.RawMes
 	for k, r := range ss.rows {
 		existingRows[k] = r
 	}
-	existingAuxKey := ss.auxKeyRow != nil && len(ss.auxKeyRow.Ciphertext) > 0
+	existingSecrets := make(map[string]bool, len(ss.secrets))
+	for name, r := range ss.secrets {
+		if r != nil && len(r.Ciphertext) > 0 {
+			existingSecrets[name] = true
+		}
+	}
 	ss.mu.RUnlock()
 
 	toWrite := map[string]string{}
 	var changes []settingChange
-	var auxKeyOp string // "", "set", "clear"
-	var auxKeyPlain string
+	secretOps := map[string]store.SystemSecretOp{}
+	secretPlains := map[string]string{}
 
 	// Validate every key before writing anything to the database.
 	for _, sp := range systemSettingSpecs {
@@ -1061,9 +1298,11 @@ func (ss *systemSettings) Update(ctx context.Context, raw map[string]json.RawMes
 					Field:   sp.Key,
 				}
 			}
+			secName := secretNameForSetting(sp.Key)
+			hasExisting := existingSecrets[secName]
 			if s == "" {
-				if existingAuxKey {
-					auxKeyOp = "clear"
+				if hasExisting {
+					secretOps[secName] = store.SystemSecretOp{Op: "clear"}
 					changes = append(changes, settingChange{
 						Key:    sp.Key,
 						OldVal: "set",
@@ -1074,11 +1313,11 @@ func (ss *systemSettings) Update(ctx context.Context, raw map[string]json.RawMes
 				if ss.vault == nil {
 					return nil, before, before, errors.New("vault is not initialized")
 				}
-				auxKeyOp = "set"
-				auxKeyPlain = s
+				secretOps[secName] = store.SystemSecretOp{Op: "set"}
+				secretPlains[secName] = s
 				oldState := "unset"
 				newState := "set"
-				if existingAuxKey {
+				if hasExisting {
 					oldState = "set"
 					newState = "updated"
 				}
@@ -1127,25 +1366,135 @@ func (ss *systemSettings) Update(ctx context.Context, raw map[string]json.RawMes
 		}
 	}
 
-	if len(toWrite) == 0 && auxKeyOp == "" {
+	// Enforce strict API-key / base-URL binding for both speech and auxiliary LLM:
+	// 1. If the API key is locked by deployment env (and non-empty) while the
+	//    base URL is not env-locked, refuse any admin change to the base URL so
+	//    the env secret can never be redirected to a different endpoint.
+	// 2. If a DB-stored key exists and the base URL is cleared to "", clear the
+	//    stored key atomically so it cannot later bind to a new URL.
+	// 3. If a DB-stored key exists and the base URL changes to any non-empty URL
+	//    different from its currently bound URL (including empty -> new URL)
+	//    without supplying a new key or clearing the old key, reject with
+	//    api_key_required.
+	type orgKeyURLBinding struct {
+		urlKey  string
+		keyKey  string
+		secName string
+		prevURL string
+		keySet  bool
+		keyEnv  string
+		urlEnv  string
+	}
+	var guards []store.SystemKeyURLGuard
+	for _, b := range []orgKeyURLBinding{
+		{
+			urlKey:  SettingSpeechBaseURL,
+			keyKey:  SettingSpeechAPIKey,
+			secName: store.SystemSecretSpeechAPIKey,
+			prevURL: before.speechOrg.BaseURL,
+			keySet:  before.speechOrg.KeySet,
+			keyEnv:  "CORRAL_SPEECH_API_KEY",
+			urlEnv:  "CORRAL_SPEECH_BASE_URL",
+		},
+		{
+			urlKey:  SettingAuxLLMBaseURL,
+			keyKey:  SettingAuxLLMAPIKey,
+			secName: store.SystemSecretAuxLLMAPIKey,
+			prevURL: before.auxOrg.BaseURL,
+			keySet:  before.auxOrg.KeySet,
+			keyEnv:  "CORRAL_AUX_LLM_API_KEY",
+			urlEnv:  "CORRAL_AUX_LLM_BASE_URL",
+		},
+	} {
+		nextURL, urlWrite := toWrite[b.urlKey]
+		_, urlInRaw := raw[b.urlKey]
+		if !urlWrite && !urlInRaw {
+			continue
+		}
+		if urlWrite {
+			if ss.lockReason(b.keyKey) == SettingLockEnv && b.keySet {
+				return nil, before, before, &settingError{
+					Status:  409,
+					Code:    "env_override",
+					Message: fmt.Sprintf("%s cannot be changed while %s is controlled by deployment configuration (%s); set %s as well", b.urlKey, b.keyKey, b.keyEnv, b.urlEnv),
+					Field:   b.urlKey,
+					Env:     b.keyEnv,
+				}
+			}
+			if existingSecrets[b.secName] && !ss.isLocked(b.keyKey) {
+				if _, touched := secretOps[b.secName]; !touched {
+					if nextURL == "" {
+						secretOps[b.secName] = store.SystemSecretOp{Op: "clear"}
+						changes = append(changes, settingChange{
+							Key:    b.keyKey,
+							OldVal: "set",
+							NewVal: "unset",
+						})
+					} else if b.prevURL == "" || !sameNormalizedAuxURL(nextURL, b.prevURL) {
+						return nil, before, before, &settingError{
+							Status:  400,
+							Code:    "api_key_required",
+							Message: "更换地址需重新填写 API Key",
+							Field:   b.keyKey,
+						}
+					}
+				}
+			}
+		}
+		// Any keep-key write touching (or asserting) a connection base_url must
+		// conditionally check inside the DB transaction that neither the URL row
+		// nor the paired secret's presence changed concurrently.
+		if _, touched := secretOps[b.secName]; !touched {
+			urlRow := existingRows[b.urlKey]
+			guard := store.SystemKeyURLGuard{
+				URLKey:          b.urlKey,
+				SecretName:      b.secName,
+				ExpectHasURLRow: urlRow != nil,
+				ExpectHasSecret: existingSecrets[b.secName],
+			}
+			if urlRow != nil {
+				guard.ExpectURLValue = urlRow.Value
+			}
+			guards = append(guards, guard)
+		}
+	}
+
+	if len(toWrite) == 0 && len(secretOps) == 0 {
 		return nil, before, before, nil
 	}
-	var secretRow *store.SystemSecretRow
-	if auxKeyOp == "set" {
-		sealed, err := ss.vault.Seal([]byte(auxKeyPlain), auxLLMKeyAAD())
+	for secName, sop := range secretOps {
+		if sop.Op != "set" {
+			continue
+		}
+		plain := secretPlains[secName]
+		sealed, err := ss.vault.Seal([]byte(plain), systemSecretAAD(secName))
 		if err != nil {
 			return nil, before, before, err
 		}
-		secretRow = &store.SystemSecretRow{
-			Name:       store.SystemSecretAuxLLMAPIKey,
+		sop.Row = &store.SystemSecretRow{
+			Name:       secName,
 			Ciphertext: sealed.Ciphertext,
 			WrappedKey: sealed.WrappedKey,
 			KeyID:      sealed.KeyID,
-			Hint:       secretHint(auxKeyPlain),
+			Hint:       secretHint(plain),
 			UpdatedBy:  actorID,
 		}
+		secretOps[secName] = sop
 	}
-	if err := ss.store.SetSystemSettingsAndSecret(ctx, toWrite, auxKeyOp, secretRow, store.SystemSecretAuxLLMAPIKey, actorID); err != nil {
+	if ss.beforeWrite != nil {
+		ss.beforeWrite()
+	}
+	if err := ss.store.SetSystemSettingsAndSecretsGuarded(ctx, toWrite, secretOps, guards, actorID); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			_ = ss.reloadLocked(bgCtx)
+			return nil, before, before, &settingError{
+				Status:  409,
+				Code:    "settings_conflict",
+				Message: "设置已被修改，请重新打开",
+			}
+		}
 		return nil, before, before, err
 	}
 	if ss.afterCommit != nil {
@@ -1208,10 +1557,46 @@ func (ss *systemSettings) Reset(ctx context.Context, key string) (*settingChange
 	defer ss.writeMu.Unlock()
 
 	before := ss.snapshot()
+
+	// Enforce key-URL binding on Reset as well: resetting a base URL while its
+	// paired API key is env-locked is rejected; otherwise resetting the base URL
+	// atomically clears the paired DB secret so it cannot bind to a future URL.
+	var pairedSecret string
+	switch key {
+	case SettingSpeechBaseURL:
+		if ss.lockReason(SettingSpeechAPIKey) == SettingLockEnv && before.speechOrg.KeySet {
+			return nil, false, before, before, &settingError{
+				Status:  409,
+				Code:    "env_override",
+				Message: "speech_base_url cannot be reset while speech_api_key is controlled by deployment configuration (CORRAL_SPEECH_API_KEY); set CORRAL_SPEECH_BASE_URL as well",
+				Field:   SettingSpeechBaseURL,
+				Env:     "CORRAL_SPEECH_API_KEY",
+			}
+		}
+		if !ss.isLocked(SettingSpeechAPIKey) {
+			pairedSecret = store.SystemSecretSpeechAPIKey
+		}
+	case SettingAuxLLMBaseURL:
+		if ss.lockReason(SettingAuxLLMAPIKey) == SettingLockEnv && before.auxOrg.KeySet {
+			return nil, false, before, before, &settingError{
+				Status:  409,
+				Code:    "env_override",
+				Message: "aux_llm_base_url cannot be reset while aux_llm_api_key is controlled by deployment configuration (CORRAL_AUX_LLM_API_KEY); set CORRAL_AUX_LLM_BASE_URL as well",
+				Field:   SettingAuxLLMBaseURL,
+				Env:     "CORRAL_AUX_LLM_API_KEY",
+			}
+		}
+		if !ss.isLocked(SettingAuxLLMAPIKey) {
+			pairedSecret = store.SystemSecretAuxLLMAPIKey
+		}
+	}
+
 	var existed bool
 	var err error
-	if key == SettingAuxLLMAPIKey {
-		existed, err = ss.store.DeleteSystemSecret(ctx, store.SystemSecretAuxLLMAPIKey)
+	if secName := secretNameForSetting(key); secName != "" {
+		existed, err = ss.store.DeleteSystemSecret(ctx, secName)
+	} else if pairedSecret != "" {
+		existed, err = ss.store.DeleteSystemSettingAndSecret(ctx, key, pairedSecret)
 	} else {
 		existed, err = ss.store.DeleteSystemSetting(ctx, key)
 	}
@@ -1239,7 +1624,7 @@ func (ss *systemSettings) Reset(ctx context.Context, key string) (*settingChange
 	if !existed {
 		return nil, false, before, after, nil
 	}
-	if key == SettingAuxLLMAPIKey {
+	if secretNameForSetting(key) != "" {
 		return &settingChange{
 			Key:    key,
 			OldVal: "set",
@@ -1365,7 +1750,7 @@ func parseAndValidateSetting(sp settingSpec, raw json.RawMessage) (string, any, 
 		}
 		s = strings.TrimSpace(s)
 		switch sp.Key {
-		case SettingAuxLLMBaseURL:
+		case SettingAuxLLMBaseURL, SettingSpeechBaseURL:
 			if s == "" {
 				return "", "", nil
 			}
@@ -1374,7 +1759,7 @@ func parseAndValidateSetting(sp settingSpec, raw json.RawMessage) (string, any, 
 				return "", nil, &settingError{Status: 400, Code: "invalid_value", Message: err.Error(), Field: sp.Key}
 			}
 			return u, u, nil
-		case SettingAuxLLMModel:
+		case SettingAuxLLMModel, SettingSpeechModel:
 			if len(s) > translateMaxModelLen {
 				return "", nil, &settingError{Status: 400, Code: "invalid_value", Message: "model must be at most 128 characters", Field: sp.Key}
 			}

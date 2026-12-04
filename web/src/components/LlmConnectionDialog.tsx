@@ -1,8 +1,9 @@
-import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Check, ChevronDown, ChevronRight, Eye, EyeOff, Lock, RefreshCw, Search, Sparkles } from 'lucide-react'
 import { errorText } from '../api'
 import { getLang, t } from '../i18n'
 import {
+  LLM_PROVIDER_PRESETS,
   getLlmProviderPreset,
   inferLlmProviderFromUrl,
   isModelsFetchResponseCurrent,
@@ -12,6 +13,7 @@ import {
   resolveProviderForUrlInput,
   validateLlmBaseUrlInput,
   type LlmProviderId,
+  type LlmProviderPreset,
   type LlmProviderScope,
 } from '../lib/llmProviders'
 import { Dialog, DialogHead, Field } from './ui'
@@ -37,6 +39,9 @@ export interface LlmConnectionTestResult {
 
 export interface LlmConnectionDialogProps {
   scope: LlmProviderScope
+  presets?: readonly LlmProviderPreset[]
+  icon?: ReactNode
+  modelHint?: string
   title: string
   subtitle?: string
   initialBaseUrl: string
@@ -55,6 +60,9 @@ export interface LlmConnectionDialogProps {
 export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
   const {
     scope,
+    presets = LLM_PROVIDER_PRESETS,
+    icon,
+    modelHint,
     title,
     subtitle,
     initialBaseUrl,
@@ -71,10 +79,10 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
   } = props
 
   const lang = getLang()
-  const providers = useMemo(() => llmProvidersForScope(scope), [scope])
+  const providers = useMemo(() => llmProvidersForScope(scope, presets), [scope, presets])
   const initialPreset = useMemo(
-    () => inferLlmProviderFromUrl(initialBaseUrl, scope),
-    [initialBaseUrl, scope],
+    () => inferLlmProviderFromUrl(initialBaseUrl, scope, presets),
+    [initialBaseUrl, scope, presets],
   )
   const initialIsEmpty = !initialBaseUrl.trim() && !initialModel.trim()
 
@@ -137,7 +145,7 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
     return () => document.removeEventListener('pointerdown', onDown, true)
   }, [modelsOpen])
 
-  const activePreset = getLlmProviderPreset(selectedProvider)
+  const activePreset = getLlmProviderPreset(selectedProvider, presets)
   const baseUrlLocked = Boolean(locks?.baseUrl)
   const modelLocked = Boolean(locks?.model)
   const apiKeyLocked = Boolean(locks?.apiKey)
@@ -172,12 +180,12 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
       }
       return
     }
-    const nextPreset = getLlmProviderPreset(id)
+    const nextPreset = getLlmProviderPreset(id, presets)
     if (!nextPreset) return
     setAdvancedOpen(false)
     currentBaseUrlRef.current = nextPreset.baseUrl
     setBaseUrl(nextPreset.baseUrl)
-    if (!modelLocked && isPresetDefaultModel(model)) {
+    if (!modelLocked && isPresetDefaultModel(model, presets)) {
       setModel(nextPreset.defaultModel)
     }
   }
@@ -392,7 +400,7 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
       <DialogHead
         title={title}
         sub={subtitle}
-        icon={<Sparkles size={18} />}
+        icon={icon ?? <Sparkles size={18} />}
         tile
         onClose={close}
       />
@@ -473,7 +481,7 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
                     const nextUrl = e.target.value
                     currentBaseUrlRef.current = nextUrl
                     setBaseUrl(nextUrl)
-                    const nextProvider = resolveProviderForUrlInput(nextUrl, scope)
+                    const nextProvider = resolveProviderForUrlInput(nextUrl, scope, presets)
                     setSelectedProvider(nextProvider)
                     if (nextProvider !== 'custom') {
                       setAdvancedOpen(true)
@@ -557,7 +565,7 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
           <Field
             label={t('llm.conn.model')}
             htmlFor={modelId}
-            hint={locks?.model ? undefined : t('llm.conn.modelHint')}
+            hint={locks?.model ? undefined : (modelHint ?? t('llm.conn.modelHint'))}
           >
             <div className="llm-model-picker" ref={modelPickerRef}>
               <div className="llm-model-row">

@@ -32,6 +32,7 @@ import {
   Link2,
   Lock,
   LogOut,
+  Mic,
   Minus,
   Palette,
   PanelLeft,
@@ -68,8 +69,8 @@ import { rememberSettingsScroll, signOut, takeSettingsScroll, useSession } from 
 import { Confirm, Dialog, Field, isCoarse, LoadError, useToast } from '../components/ui'
 import { InfoTip, Seg, Setting, SettingNavRow, Switch } from '../components/SettingsControls'
 import { LlmConnectionDialog, type LlmConnectionValue } from '../components/LlmConnectionDialog'
-import { LlmProviderIcon } from '../components/LlmProviderIcon'
-import { describeLlmConnection } from '../lib/llmProviders'
+import { ConnectionSummary } from '../components/ConnectionSummary'
+import { SPEECH_PROVIDER_PRESETS, describeLlmConnection } from '../lib/llmProviders'
 import { AppLink } from '../components/AppLink'
 import { isPlainPrimaryClick } from '../linkPolicy'
 import {
@@ -96,6 +97,7 @@ import { CustomKeysSection } from './CustomKeys'
 import { playChime } from '../terminal/chime'
 import { setScreenReader, useScreenReader } from '../terminal/screenReader'
 import { fetchUserTranslateModels, saveTranslateConfig, testTranslateConfig, TRANSLATE_LANGS, useTranslateConfig, type TranslateConfig, type TranslateMode } from '../terminal/thoughtTranslate'
+import { refreshSpeechConfig } from '../speech/api'
 import {
   buildUserConnectionSavePatch,
   buildUserConnectionTestPayload,
@@ -106,6 +108,19 @@ import {
   resolveTranslateUiState,
   type ImmediatePatchQueue,
 } from './translateSettingsLogic'
+import {
+  SPEECH_TERMS_MAX_CHARS,
+  buildUserSpeechConnSavePayload,
+  buildUserSpeechConnTestPayload,
+  countSpeechTermsChars,
+  formatSpeechQuotaSummary,
+  hasPersonalSpeechConnection,
+  initialSpeechSelectedSource,
+  resolveSpeechUiState,
+  validateSpeechTerms,
+  type SpeechLanguage,
+  type UserSpeechConfig,
+} from './speechSettingsLogic'
 import { Avatar, AvatarTooLarge, squareAvatar } from '../components/Avatar'
 import { SubscriptionsSection } from './Subscriptions'
 import { isBuiltin, layoutIn } from '../terminal/layout'
@@ -511,22 +526,7 @@ function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
             icon={<Plug {...ROW_ICON} />}
             hint={
               personalSummary.configured ? (
-                <span className="user-aux-summary">
-                  <span className="user-aux-provider">
-                    <LlmProviderIcon provider={personalSummary.providerId} size={14} />
-                    <span>{personalSummary.providerName}</span>
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span className="mono">{personalSummary.model}</span>
-                  {personalSummary.host && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span className="mono">{personalSummary.host}</span>
-                    </>
-                  )}
-                  <span aria-hidden="true">·</span>
-                  <span>{config?.has_key ? t('llm.conn.keyStatusSet') : t('llm.conn.keyStatusUnset')}</span>
-                </span>
+                <ConnectionSummary summary={personalSummary} hasKey={Boolean(config?.has_key)} />
               ) : (
                 t('settings.translateUserConnUnset')
               )
@@ -561,6 +561,380 @@ function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
         />
       )}
     </section>
+  )
+}
+
+function SpeechSubpage() {
+  const toast = useToast()
+  const [config, setConfig] = useState<UserSpeechConfig | null>(null)
+  const [failed, setFailed] = useState(false)
+  const [draftSource, setDraftSource] = useState<'org' | 'user'>('org')
+  const [language, setLanguage] = useState<SpeechLanguage>('auto')
+  const [terms, setTerms] = useState('')
+  const [termsErr, setTermsErr] = useState('')
+  const [savingSource, setSavingSource] = useState(false)
+  const [savingPrefs, setSavingPrefs] = useState(false)
+  const [clearingConn, setClearingConn] = useState(false)
+  const [connOpen, setConnOpen] = useState(false)
+
+  const srcId = useId()
+  const orgModelId = useId()
+  const userConnId = useId()
+  const langId = useId()
+  const termsId = useId()
+
+  const applyConfig = useCallback((cfg: UserSpeechConfig) => {
+    setConfig(cfg)
+    setFailed(false)
+    setDraftSource(initialSpeechSelectedSource(cfg))
+    setLanguage(cfg.language || 'auto')
+    setTerms(cfg.terms || '')
+    setTermsErr('')
+  }, [])
+
+  const load = useCallback(() => {
+    setFailed(false)
+    api<UserSpeechConfig>('GET', '/api/speech/user-connection')
+      .then((res) => applyConfig(res))
+      .catch(() => setFailed(true))
+  }, [applyConfig])
+
+  useEffect(() => {
+    load()
+  }, [load])
+
+  const ui = resolveSpeechUiState(config, draftSource)
+  const personalConfigured = hasPersonalSpeechConnection(config)
+  const personalSummary = describeLlmConnection({
+    baseUrl: config?.base_url,
+    model: config?.model,
+    scope: 'user',
+    lang: getLang(),
+    customLabel: t('llm.conn.custom'),
+    presets: SPEECH_PROVIDER_PRESETS,
+  })
+
+  const termsCount = countSpeechTermsChars(terms)
+  const termsOverLimit = termsCount > SPEECH_TERMS_MAX_CHARS
+  const termsDirty = config !== null && terms.trim() !== (config.terms || '').trim()
+
+  const handleSourceChange = async (next: 'org' | 'user') => {
+    setDraftSource(next)
+    if (next === 'user' && !personalConfigured) {
+      return
+    }
+    setSavingSource(true)
+    try {
+      const saved = await api<UserSpeechConfig>('PUT', '/api/speech/user-connection', { source: next })
+      applyConfig(saved)
+      void refreshSpeechConfig({ broadcast: true })
+    } catch (err) {
+      toast(errorText(err), true)
+      if (config) setDraftSource(initialSpeechSelectedSource(config))
+    } finally {
+      setSavingSource(false)
+    }
+  }
+
+  const handleConnSave = async (val: LlmConnectionValue) => {
+    const saved = await api<UserSpeechConfig>(
+      'PUT',
+      '/api/speech/user-connection',
+      buildUserSpeechConnSavePayload(val),
+    )
+    applyConfig(saved)
+    void refreshSpeechConfig({ broadcast: true })
+    toast(t('settings.saved'))
+  }
+
+  const handleConnTest = async (val: LlmConnectionValue) => {
+    return api<{ ok: boolean; latency_ms?: number; sample?: string }>(
+      'POST',
+      '/api/speech/user-connection/test',
+      buildUserSpeechConnTestPayload(val),
+    )
+  }
+
+  const handleConnFetchModels = async (val: { baseUrl: string; apiKey: string; signal?: AbortSignal }) => {
+    const res = await api<{ models: { id: string }[] }>(
+      'POST',
+      '/api/speech/user-connection/models',
+      {
+        base_url: val.baseUrl,
+        ...(val.apiKey ? { api_key: val.apiKey } : {}),
+      },
+      { signal: val.signal },
+    )
+    return (res.models ?? []).map((m) => m.id)
+  }
+
+  const handleClearPersonal = async () => {
+    if (clearingConn) return
+    setClearingConn(true)
+    try {
+      const saved = await api<UserSpeechConfig>('DELETE', '/api/speech/user-connection')
+      applyConfig(saved)
+      void refreshSpeechConfig({ broadcast: true })
+      toast(t('settings.saved'))
+    } catch (err) {
+      toast(errorText(err), true)
+    } finally {
+      setClearingConn(false)
+    }
+  }
+
+  const handleLanguageChange = async (next: SpeechLanguage) => {
+    if (next === language) return
+    const prev = language
+    setLanguage(next)
+    try {
+      const res = await api<{ language: SpeechLanguage; terms: string }>('PUT', '/api/speech/prefs', {
+        language: next,
+      })
+      setConfig((c) => (c ? { ...c, language: res.language } : c))
+      void refreshSpeechConfig({ broadcast: true })
+    } catch (err) {
+      setLanguage(prev)
+      toast(errorText(err), true)
+    }
+  }
+
+  const handleSaveTerms = async (e: FormEvent) => {
+    e.preventDefault()
+    if (savingPrefs || !termsDirty) return
+    const check = validateSpeechTerms(terms)
+    if (!check.ok) {
+      setTermsErr(check.error)
+      return
+    }
+    setSavingPrefs(true)
+    setTermsErr('')
+    try {
+      const res = await api<{ language: SpeechLanguage; terms: string }>('PUT', '/api/speech/prefs', {
+        language,
+        terms: check.value,
+      })
+      setTerms(res.terms)
+      setConfig((c) => (c ? { ...c, language: res.language, terms: res.terms } : c))
+      void refreshSpeechConfig({ broadcast: true })
+      toast(t('settings.speech.prefsSaved'))
+    } catch (err) {
+      setTermsErr(errorText(err))
+      toast(errorText(err), true)
+    } finally {
+      setSavingPrefs(false)
+    }
+  }
+
+  if (config === null && failed) {
+    return <LoadError onRetry={load} />
+  }
+  if (config === null) {
+    return <p className="loading">{t('common.loading')}</p>
+  }
+
+  const quotaText = formatSpeechQuotaSummary(config.used_today_seconds, config.daily_quota_seconds)
+
+  return (
+    <>
+      <section className="section" data-settings-speech="">
+        <div className="sm-sec-head">
+          <h2>{t('settings.speech.title')}</h2>
+          {ui.badgeText && (
+            <span className={'sm-badge' + (ui.badgeTone === 'warn' ? ' is-warn' : ui.badgeTone === 'accent' ? ' is-accent' : '')}>
+              {ui.badgeText}
+            </span>
+          )}
+        </div>
+        <div className="settings-group">
+          {ui.showSourceSelector && (
+            <Setting
+              label={t('settings.speech.source')}
+              hint={ui.activeLabel || undefined}
+              icon={<Cpu {...ROW_ICON} />}
+              id={srcId}
+              itemId="speechSource"
+            >
+              <Seg
+                labelledBy={srcId}
+                value={ui.selectedSource}
+                options={[
+                  ['org', t('settings.speech.sourceOrg')],
+                  ['user', t('settings.speech.sourceUser')],
+                ]}
+                onChange={(v) => {
+                  if (!savingSource) void handleSourceChange(v)
+                }}
+              />
+            </Setting>
+          )}
+
+          {ui.locked && (
+            <div className={'sm-aux-note' + (ui.showLockedUnconfigured ? ' is-warn' : '')} role="note">
+              <Lock size={14} aria-hidden="true" />
+              <div className="sm-aux-note-body">
+                <div className="sm-aux-note-title">{t('settings.speech.lockedByAdmin')}</div>
+                <p className="sm-aux-note-desc">
+                  {ui.showLockedUnconfigured
+                    ? t('settings.speech.lockedUnconfigured')
+                    : t('settings.speech.lockedHint')}
+                </p>
+                {ui.activeLabel && <p className="sm-aux-note-active">{ui.activeLabel}</p>}
+              </div>
+            </div>
+          )}
+
+          {ui.showOrgUnconfiguredHint && (
+            <div className="sm-aux-note" role="note">
+              <Info size={14} aria-hidden="true" />
+              <div className="sm-aux-note-body">
+                <p className="sm-aux-note-desc">{t('settings.speech.orgUnconfiguredHint')}</p>
+              </div>
+            </div>
+          )}
+
+          {ui.showOrgModelRow && (
+            <Setting
+              className="speech-org-row"
+              label={t('settings.speech.orgModelLabel')}
+              hint={ui.activeSource === 'org' ? `${t('settings.speech.orgModelHint')} · ${quotaText}` : t('settings.speech.orgModelHint')}
+              icon={<Mic {...ROW_ICON} />}
+              id={orgModelId}
+            >
+              <span className="sm-aux-model mono" aria-labelledby={orgModelId}>
+                {ui.orgProviderLabel ? `${ui.orgProviderLabel} · ${ui.orgModel}` : ui.orgModel}
+              </span>
+            </Setting>
+          )}
+
+          {ui.showPersonalForm && (
+            <Setting
+              label={t('settings.speech.userConnLabel')}
+              icon={<Plug {...ROW_ICON} />}
+              itemId="speechSource"
+              hint={
+                personalSummary.configured ? (
+                  <ConnectionSummary summary={personalSummary} hasKey={Boolean(config.has_key)} />
+                ) : (
+                  t('settings.speech.userConnUnset')
+                )
+              }
+              id={userConnId}
+            >
+              <div className="speech-conn-acts">
+                <button
+                  type="button"
+                  className="btn user-aux-edit-btn"
+                  aria-labelledby={userConnId}
+                  onClick={() => setConnOpen(true)}
+                >
+                  {t(personalSummary.configured ? 'settings.speech.userConnEdit' : 'settings.speech.userConnSetup')}
+                </button>
+                {personalSummary.configured && (
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={clearingConn}
+                    onClick={() => void handleClearPersonal()}
+                  >
+                    {t('settings.speech.userConnClear')}
+                  </button>
+                )}
+              </div>
+            </Setting>
+          )}
+        </div>
+      </section>
+
+      <section className="section">
+        <h2>{t('settings.speech.prefsTitle')}</h2>
+        <form className="settings-group" onSubmit={(e) => void handleSaveTerms(e)} noValidate>
+          <Setting
+            label={t('settings.speech.language')}
+            hint={t('settings.speech.languageHint')}
+            icon={<Languages {...ROW_ICON} />}
+            id={langId}
+            itemId="speechLanguage"
+          >
+            <Seg
+              labelledBy={langId}
+              value={language}
+              options={[
+                ['auto', t('settings.speech.langAuto')],
+                ['zh', t('settings.speech.langZh')],
+                ['en', t('settings.speech.langEn')],
+              ]}
+              onChange={(v) => void handleLanguageChange(v)}
+            />
+          </Setting>
+          <Setting
+            className="speech-terms-row"
+            label={t('settings.speech.terms')}
+            hint={t('settings.speech.termsHint')}
+            icon={<FileText {...ROW_ICON} />}
+            labelFor={termsId}
+            itemId="speechTerms"
+            stack
+          >
+            <div className="speech-terms-wrap">
+              <textarea
+                id={termsId}
+                className="input speech-terms-input"
+                rows={4}
+                value={terms}
+                placeholder={t('settings.speech.termsPlaceholder')}
+                aria-invalid={termsOverLimit || !!termsErr ? true : undefined}
+                onChange={(e) => {
+                  const next = e.target.value
+                  setTerms(next)
+                  if (countSpeechTermsChars(next) > SPEECH_TERMS_MAX_CHARS) {
+                    setTermsErr(t('settings.speech.termsTooLong'))
+                  } else {
+                    setTermsErr('')
+                  }
+                }}
+              />
+              <div className="speech-terms-foot">
+                <span className={'speech-terms-count tnum' + (termsOverLimit ? ' is-over' : '')}>
+                  {t('settings.speech.termsCount', { n: termsCount })}
+                </span>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={savingPrefs || !termsDirty || termsOverLimit}
+                >
+                  {savingPrefs ? t('common.saving') : t('settings.speech.savePrefs')}
+                </button>
+              </div>
+              {termsErr && (
+                <p className="field-err speech-terms-err" role="alert">
+                  {termsErr}
+                </p>
+              )}
+            </div>
+          </Setting>
+        </form>
+      </section>
+
+      {connOpen && (
+        <LlmConnectionDialog
+          scope="user"
+          presets={SPEECH_PROVIDER_PRESETS}
+          icon={<Mic size={18} />}
+          modelHint={t('admin.sysSettings.speechConn.modelHint')}
+          title={t('settings.speech.userConnTitle')}
+          subtitle={t('settings.speech.userConnSub')}
+          initialBaseUrl={config.base_url || ''}
+          initialModel={config.model || ''}
+          hasSavedKey={Boolean(config.has_key)}
+          canClearKey={Boolean(config.has_key)}
+          onSave={handleConnSave}
+          onTest={handleConnTest}
+          onFetchModels={handleConnFetchModels}
+          onClose={() => setConnOpen(false)}
+        />
+      )}
+    </>
   )
 }
 
@@ -1251,6 +1625,9 @@ function SettingsCategoryContent(props: SettingsContentProps) {
       )
 
     case 'chat':
+      if (sub === 'speech') {
+        return <SpeechSubpage />
+      }
       if (sub === 'sidebar') {
         return (
           <section className="section">
@@ -1342,6 +1719,12 @@ function SettingsCategoryContent(props: SettingsContentProps) {
                   summary={`${groupText} · ${sortText}`}
                   icon={<PanelLeft {...ROW_ICON} />}
                   onClick={() => onOpenSub('sidebar')}
+                />
+                <SettingNavRow
+                  label={t('settings.sub.speech')}
+                  hint={t('settings.sub.speechHint')}
+                  icon={<Mic {...ROW_ICON} />}
+                  onClick={() => onOpenSub('speech')}
                 />
               </div>
             </section>

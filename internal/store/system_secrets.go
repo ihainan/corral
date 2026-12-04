@@ -7,6 +7,7 @@ import (
 // Well-known names in system_secrets.
 const (
 	SystemSecretAuxLLMAPIKey = "aux_llm_api_key"
+	SystemSecretSpeechAPIKey = "speech_api_key"
 )
 
 // SystemSecretRow is one vault-sealed organization-level secret.

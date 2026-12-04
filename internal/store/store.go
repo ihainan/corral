@@ -26,6 +26,10 @@ var migrationFS embed.FS
 // ErrNotFound is returned for missing rows and for rows owned by someone else.
 var ErrNotFound = errors.New("not found")
 
+// ErrConflict is returned when a conditional update detects that a row changed
+// concurrently since it was validated.
+var ErrConflict = errors.New("conflict")
+
 type Store struct {
 	db  *sql.DB
 	now func() time.Time

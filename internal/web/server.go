@@ -27,6 +27,7 @@ import (
 	"github.com/ihainan/corral/internal/netguard"
 	"github.com/ihainan/corral/internal/notify"
 	"github.com/ihainan/corral/internal/perf"
+	"github.com/ihainan/corral/internal/speech"
 	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
@@ -101,9 +102,19 @@ type Server struct {
 	translateClient        *http.Client // test hook; nil uses translateDefaultClient
 	translateClientOnce    sync.Once
 	translateDefaultClient *http.Client
-	adminAuxClient         *http.Client // test hook; nil uses adminAuxDefaultClient
-	adminAuxClientOnce     sync.Once
-	adminAuxDefaultClient  *http.Client
+	adminAuxClient           *http.Client // test hook; nil uses adminAuxDefaultClient
+	adminAuxClientOnce       sync.Once
+	adminAuxDefaultClient    *http.Client
+	speechFlight             speechFlightState
+	speechUserClient         *http.Client // test hook; nil uses speechUserDefaultClient
+	speechUserClientOnce     sync.Once
+	speechUserDefaultClient  *http.Client
+	speechAdminClient        *http.Client // test hook; nil uses speechAdminDefaultClient
+	speechAdminClientOnce    sync.Once
+	speechAdminDefaultClient *http.Client
+	speechNowFn              func() time.Time // optional test clock for daily speech quota date
+	beforeSpeechKeepKeySave  func()           // optional test hook called right before SaveSpeechConfigKeepKey
+	beforeTranslateKeepKey   func()           // optional test hook called right before SaveTranslateConfigKeepKey
 	complete               completions                                                                                      // the composer's completion listings, per session and folder
 	convos                 convoStates                                                                                      // the conversation view's logs being read, per session
 	subConvos              convoStates                                                                                      // and the logs of subagents opened from them
@@ -311,6 +322,15 @@ func (s *Server) registerRoutes() {
 	s.handle("POST /api/me/translate/test", SignedIn, s.apiTestTranslateConfig)
 	s.handle("POST /api/me/translate/models", SignedIn, s.apiListUserTranslateModels)
 	s.handle("POST /api/translate/thoughts", SignedIn, s.apiTranslateThoughts)
+	s.handle("GET /api/speech/config", SignedIn, s.apiGetSpeechConfig)
+	s.handle("POST /api/speech/transcribe", SignedIn, s.apiSpeechTranscribe)
+	s.handle("GET /api/speech/prefs", SignedIn, s.apiGetSpeechPrefs)
+	s.handle("PUT /api/speech/prefs", SignedIn, s.apiPutSpeechPrefs)
+	s.handle("GET /api/speech/user-connection", SignedIn, s.apiGetSpeechUserConn)
+	s.handle("PUT /api/speech/user-connection", SignedIn, s.apiPutSpeechUserConn)
+	s.handle("DELETE /api/speech/user-connection", SignedIn, s.apiDeleteSpeechUserConn)
+	s.handle("POST /api/speech/user-connection/test", SignedIn, s.apiTestSpeechUserConn)
+	s.handle("POST /api/speech/user-connection/models", SignedIn, s.apiListSpeechUserModels)
 	s.handle("GET /api/me/totp", SignedIn, s.apiTOTPStatus)
 	s.handle("POST /api/me/totp/begin", SignedIn, s.apiTOTPBegin)
 	s.handle("POST /api/me/totp/enable", SignedIn, s.apiTOTPEnable)
@@ -478,6 +498,8 @@ func (s *Server) registerRoutes() {
 	s.handle("DELETE /api/admin/settings/{key}", AdminOnly, s.apiAdminResetSetting)
 	s.handle("POST /api/admin/settings/aux-llm/test", AdminOnly, s.apiAdminTestAuxLLM)
 	s.handle("POST /api/admin/settings/aux-llm/models", AdminOnly, s.apiAdminListAuxLLMModels)
+	s.handle("POST /api/admin/settings/speech/test", AdminOnly, s.apiAdminTestSpeech)
+	s.handle("POST /api/admin/settings/speech/models", AdminOnly, s.apiAdminListSpeechModels)
 
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
 	s.mux.Handle("/api/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -629,6 +651,9 @@ func (s *Server) mfaRequiredFor(ctx context.Context, u *store.User, sessionHash 
 func (s *Server) bodyLimit(r *http.Request) int64 {
 	if strings.HasSuffix(r.URL.Path, "/upload") {
 		return s.sysSettings.UploadMaxBytes() + 1<<20
+	}
+	if r.URL.Path == "/api/speech/transcribe" {
+		return speech.MaxRequestBodyBytes + 64<<10
 	}
 	return 1 << 20
 }
@@ -826,7 +851,14 @@ func (s *Server) withHeaders(next http.Handler) http.Handler {
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Referrer-Policy", "same-origin")
-		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		micPolicy := "microphone=()"
+		if s.sysSettings != nil {
+			sp := s.sysSettings.SpeechOrgSnapshot()
+			if sp.Configured || sp.AllowUser {
+				micPolicy = "microphone=(self)"
+			}
+		}
+		h.Set("Permissions-Policy", "camera=(), "+micPolicy+", geolocation=()")
 		if s.cfg.SecureCookies() {
 			h.Set("Strict-Transport-Security", "max-age=31536000")
 		}

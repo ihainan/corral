@@ -9,7 +9,7 @@ export type SettingsCatId =
   | 'account'
   | 'subscriptions'
 
-export type SettingsSubId = 'shortcuts' | 'advanced' | 'about' | 'sidebar' | 'webhook'
+export type SettingsSubId = 'shortcuts' | 'advanced' | 'about' | 'sidebar' | 'speech' | 'webhook'
 
 export type SettingsLinkId = 'recordings' | 'users' | 'audit' | 'sysconf'
 export type SettingsGroupId = 'general' | 'terminal' | 'account' | 'admin'
@@ -133,7 +133,7 @@ export const SETTINGS_CATS: SettingsCatDef[] = [
     id: 'chat',
     group: 'general',
     labelKey: 'settings.cat.chat',
-    keywords: 'chat mode agents composer enter send newline sidebar group sort subagent nested pinned thought thinking translate summarize model api key 对话 智能体 输入框 回车 换行 侧栏 分组 排序 子代理 置顶 思考 翻译 总结 模型 密钥',
+    keywords: 'chat mode agents composer enter send newline sidebar group sort subagent nested pinned thought thinking translate summarize model api key speech voice dictation microphone terms 对话 智能体 输入框 回车 换行 侧栏 分组 排序 子代理 置顶 思考 翻译 总结 模型 密钥 语音 输入 听写 麦克风 术语',
     iconKey: 'bot',
   },
   {
@@ -199,6 +199,12 @@ export const SETTINGS_SUBPAGES: SettingsSubDef[] = [
     keywords: 'sidebar group sort status project session nest children subagent pin fixed order unpin 侧栏 分组 排序 状态 项目 会话 子代理 归属 置顶 取消置顶',
   },
   {
+    cat: 'chat',
+    id: 'speech',
+    labelKey: 'settings.sub.speech',
+    keywords: 'speech voice dictation microphone asr stt bailian openai openrouter groq siliconflow language terms glossary 语音 输入 听写 麦克风 识别 语言 常用术语 百炼',
+  },
+  {
     cat: 'notifications',
     id: 'advanced',
     labelKey: 'settings.sub.advanced',
@@ -235,6 +241,9 @@ export const SETTINGS_ITEMS: SettingsItemDef[] = [
   { id: 'sidebarNestChildren', cat: 'chat', sub: 'sidebar', labelKey: 'convo.order.nestChildren', keywords: 'nest children subagent sidebar 侧栏 子代理 归属 嵌套' },
   { id: 'pinFixedOrder', cat: 'chat', sub: 'sidebar', labelKey: 'convo.order.pinFixed', keywords: 'pin fixed manual order sidebar 侧栏 置顶 手动 顺序' },
   { id: 'pinnedAgents', cat: 'chat', sub: 'sidebar', labelKey: 'settings.pinned', keywords: 'pinned agents unpin all sidebar 侧栏 置顶 取消置顶' },
+  { id: 'speechSource', cat: 'chat', sub: 'speech', labelKey: 'settings.speech.source', keywords: 'speech voice dictation connection source org user api key 语音 输入 听写 连接 来源 组织 个人 密钥' },
+  { id: 'speechLanguage', cat: 'chat', sub: 'speech', labelKey: 'settings.speech.language', keywords: 'speech voice dictation language auto chinese english 语音 输入 识别 语言 自动 中文 英文' },
+  { id: 'speechTerms', cat: 'chat', sub: 'speech', labelKey: 'settings.speech.terms', keywords: 'speech voice dictation terms glossary keywords hotwords 语音 输入 常用术语 词表 热词' },
 
   // Notifications & Sound
   { id: 'chime', cat: 'notifications', labelKey: 'settings.chimeWhen', keywords: 'chime sound when done all off 提示音 声音 什么时候响 不响 完成' },

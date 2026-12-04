@@ -119,13 +119,60 @@ export const LLM_PROVIDER_PRESETS: readonly LlmProviderPreset[] = [
   },
 ]
 
-export function llmProvidersForScope(scope: LlmProviderScope): LlmProviderPreset[] {
-  return LLM_PROVIDER_PRESETS.filter((p) => scope === 'admin' || !p.adminOnly)
+// Verified speech-to-text provider presets (Alibaba Bailian qwen3-asr-flash is default).
+export const SPEECH_PROVIDER_PRESETS: readonly LlmProviderPreset[] = [
+  {
+    id: 'bailian',
+    nameZh: '阿里云百炼',
+    nameEn: 'Alibaba Bailian',
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    aliases: ['https://dashscope-intl.aliyuncs.com/compatible-mode/v1'],
+    defaultModel: 'qwen3-asr-flash',
+  },
+  {
+    id: 'openai',
+    nameZh: 'OpenAI',
+    nameEn: 'OpenAI',
+    baseUrl: 'https://api.openai.com/v1',
+    defaultModel: 'gpt-transcribe',
+  },
+  {
+    id: 'openrouter',
+    nameZh: 'OpenRouter',
+    nameEn: 'OpenRouter',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    defaultModel: 'qwen/qwen3-asr-1.7b',
+  },
+  {
+    id: 'groq',
+    nameZh: 'Groq',
+    nameEn: 'Groq',
+    baseUrl: 'https://api.groq.com/openai/v1',
+    defaultModel: 'whisper-large-v3-turbo',
+  },
+  {
+    id: 'siliconflow',
+    nameZh: '硅基流动',
+    nameEn: 'SiliconFlow',
+    baseUrl: 'https://api.siliconflow.cn/v1',
+    aliases: ['https://api.siliconflow.com/v1'],
+    defaultModel: 'FunAudioLLM/SenseVoiceSmall',
+  },
+]
+
+export function llmProvidersForScope(
+  scope: LlmProviderScope,
+  presets: readonly LlmProviderPreset[] = LLM_PROVIDER_PRESETS,
+): LlmProviderPreset[] {
+  return presets.filter((p) => scope === 'admin' || !p.adminOnly)
 }
 
-export function getLlmProviderPreset(id: LlmProviderId): LlmProviderPreset | undefined {
+export function getLlmProviderPreset(
+  id: LlmProviderId,
+  presets: readonly LlmProviderPreset[] = LLM_PROVIDER_PRESETS,
+): LlmProviderPreset | undefined {
   if (id === 'custom') return undefined
-  return LLM_PROVIDER_PRESETS.find((p) => p.id === id)
+  return presets.find((p) => p.id === id)
 }
 
 export function llmProviderName(preset: LlmProviderPreset, lang: string): string {
@@ -150,6 +197,8 @@ export function normalizeLlmBaseUrl(raw: string): string {
     let path = u.pathname.replace(/\/+$/, '')
     if (path.endsWith('/chat/completions')) {
       path = path.slice(0, -'/chat/completions'.length).replace(/\/+$/, '')
+    } else if (path.endsWith('/audio/transcriptions')) {
+      path = path.slice(0, -'/audio/transcriptions'.length).replace(/\/+$/, '')
     }
     return `${scheme}//${host}${path}`
   } catch {
@@ -160,10 +209,11 @@ export function normalizeLlmBaseUrl(raw: string): string {
 export function inferLlmProviderFromUrl(
   rawUrl: string | null | undefined,
   scope: LlmProviderScope = 'admin',
+  presets: readonly LlmProviderPreset[] = LLM_PROVIDER_PRESETS,
 ): LlmProviderPreset | null {
   const norm = normalizeLlmBaseUrl(rawUrl ?? '')
   if (!norm) return null
-  const candidates = llmProvidersForScope(scope)
+  const candidates = llmProvidersForScope(scope, presets)
   for (const preset of candidates) {
     if (normalizeLlmBaseUrl(preset.baseUrl) === norm) return preset
     if (preset.aliases) {
@@ -191,10 +241,13 @@ export function hostnameOfLlmUrl(rawUrl: string | null | undefined): string {
   }
 }
 
-export function isPresetDefaultModel(model: string): boolean {
+export function isPresetDefaultModel(
+  model: string,
+  presets: readonly LlmProviderPreset[] = LLM_PROVIDER_PRESETS,
+): boolean {
   const m = model.trim()
   if (!m) return true
-  return LLM_PROVIDER_PRESETS.some((p) => p.defaultModel === m)
+  return presets.some((p) => p.defaultModel === m)
 }
 
 export interface LlmConnectionSummary {
@@ -203,6 +256,7 @@ export interface LlmConnectionSummary {
   providerName: string
   model: string
   host: string
+  isDefaultUrl: boolean
 }
 
 export function describeLlmConnection(opts: {
@@ -211,6 +265,7 @@ export function describeLlmConnection(opts: {
   scope: LlmProviderScope
   lang: string
   customLabel: string
+  presets?: readonly LlmProviderPreset[]
 }): LlmConnectionSummary {
   const baseUrl = (opts.baseUrl ?? '').trim()
   const model = (opts.model ?? '').trim()
@@ -223,16 +278,19 @@ export function describeLlmConnection(opts: {
       providerName: '',
       model,
       host,
+      isDefaultUrl: false,
     }
   }
-  const preset = inferLlmProviderFromUrl(baseUrl, opts.scope)
+  const preset = inferLlmProviderFromUrl(baseUrl, opts.scope, opts.presets)
   if (preset) {
+    const isDefaultUrl = normalizeLlmBaseUrl(baseUrl) === normalizeLlmBaseUrl(preset.baseUrl)
     return {
       configured: true,
       providerId: preset.id,
       providerName: llmProviderName(preset, opts.lang),
       model,
       host,
+      isDefaultUrl,
     }
   }
   return {
@@ -241,6 +299,7 @@ export function describeLlmConnection(opts: {
     providerName: opts.customLabel,
     model,
     host,
+    isDefaultUrl: false,
   }
 }
 
@@ -278,8 +337,9 @@ export function validateLlmBaseUrlInput(
 export function resolveProviderForUrlInput(
   rawUrl: string,
   scope: LlmProviderScope,
+  presets: readonly LlmProviderPreset[] = LLM_PROVIDER_PRESETS,
 ): LlmProviderId {
-  const matched = inferLlmProviderFromUrl(rawUrl, scope)
+  const matched = inferLlmProviderFromUrl(rawUrl, scope, presets)
   return matched ? matched.id : 'custom'
 }
 

@@ -1,7 +1,9 @@
 package store_test
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/ihainan/corral/internal/store"
@@ -66,5 +68,135 @@ func TestTranslateStoreConfigAndCache(t *testing.T) {
 	m2, err := st.CachedThoughtTranslations(ctx, u2.ID, "zh-CN", []string{"h1"})
 	if err != nil || len(m2) != 0 {
 		t.Fatalf("bob cache should be isolated, got %v err=%v", m2, err)
+	}
+}
+
+func TestSaveTranslateConfigKeepKeyConditional(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	u, err := st.CreateUser(ctx, "bob", "Bob", "hash", store.RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const urlA = "https://aux-a.example.com/v1"
+	const urlB = "https://aux-b.example.com/v1"
+
+	// 1. Insert when no row exists succeeds; duplicate !expectHasSaved insert conflicts.
+	if err := st.SaveTranslateConfigKeepKey(ctx, &store.TranslateConfig{
+		UserID:     u.ID,
+		Enabled:    true,
+		Mode:       "translate",
+		TargetLang: "zh-CN",
+		AuxSource:  store.AuxSourceUser,
+		BaseURL:    urlA,
+		Model:      "m1",
+	}, false, store.DefaultTranslateBaseURL, false); err != nil {
+		t.Fatalf("initial keep-key insert: %v", err)
+	}
+	if err := st.SaveTranslateConfigKeepKey(ctx, &store.TranslateConfig{
+		UserID:     u.ID,
+		Enabled:    true,
+		Mode:       "translate",
+		TargetLang: "zh-CN",
+		AuxSource:  store.AuxSourceUser,
+		BaseURL:    urlB,
+		Model:      "m2",
+	}, false, store.DefaultTranslateBaseURL, false); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("expected ErrConflict on duplicate !expectHasSaved insert, got %v", err)
+	}
+
+	// 2. Concurrent key save on urlA causes stale keep-key write (expecting no key) to conflict.
+	if err := st.SaveTranslateConfig(ctx, &store.TranslateConfig{
+		UserID:     u.ID,
+		Enabled:    true,
+		Mode:       "translate",
+		TargetLang: "zh-CN",
+		AuxSource:  store.AuxSourceUser,
+		BaseURL:    urlA,
+		Model:      "m1",
+		Ciphertext: []byte("ct-A"),
+		WrappedKey: []byte("wk-A"),
+		KeyID:      "k1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveTranslateConfigKeepKey(ctx, &store.TranslateConfig{
+		UserID:     u.ID,
+		Enabled:    true,
+		Mode:       "translate",
+		TargetLang: "zh-CN",
+		AuxSource:  store.AuxSourceUser,
+		BaseURL:    urlB,
+		Model:      "m2",
+	}, true, urlA, false); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("expected ErrConflict when key was added concurrently, got %v", err)
+	}
+
+	// 3. Rekey rotation on same URL allows keep-key update and preserves rekeyed key.
+	secrets, err := st.ListAllSealedSecrets(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, err := st.ReplaceSealedSecret(ctx, secrets[0], []byte("ct-A-rekeyed"), []byte("wk-A-rekeyed"), "k2")
+	if err != nil || !ok {
+		t.Fatalf("ReplaceSealedSecret: ok=%v err=%v", ok, err)
+	}
+	if err := st.SaveTranslateConfigKeepKey(ctx, &store.TranslateConfig{
+		UserID:     u.ID,
+		Enabled:    true,
+		Mode:       "summarize",
+		TargetLang: "zh-CN",
+		AuxSource:  store.AuxSourceUser,
+		BaseURL:    urlA,
+		Model:      "m2-after-rekey",
+	}, true, urlA, true); err != nil {
+		t.Fatalf("keep-key update after rekey should succeed: %v", err)
+	}
+	got, err := st.TranslateConfigOf(ctx, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Model != "m2-after-rekey" || !bytes.Equal(got.Ciphertext, []byte("ct-A-rekeyed")) || got.KeyID != "k2" {
+		t.Fatalf("rekeyed key not preserved: %+v", got)
+	}
+
+	// 4. Concurrent switch to (urlB, keyB) rejects stale keep-key write for urlA.
+	if err := st.SaveTranslateConfig(ctx, &store.TranslateConfig{
+		UserID:     u.ID,
+		Enabled:    true,
+		Mode:       "translate",
+		TargetLang: "zh-CN",
+		AuxSource:  store.AuxSourceUser,
+		BaseURL:    urlB,
+		Model:      "m-b",
+		Ciphertext: []byte("ct-B"),
+		WrappedKey: []byte("wk-B"),
+		KeyID:      "k2",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveTranslateConfigKeepKey(ctx, &store.TranslateConfig{
+		UserID:     u.ID,
+		Enabled:    true,
+		Mode:       "summarize",
+		TargetLang: "zh-CN",
+		AuxSource:  store.AuxSourceUser,
+		BaseURL:    urlA,
+		Model:      "m-stale",
+	}, true, urlA, true); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("expected ErrConflict when base_url changed concurrently, got %v", err)
+	}
+	got2, err := st.TranslateConfigOf(ctx, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got2.BaseURL != urlB || got2.Model != "m-b" || !bytes.Equal(got2.Ciphertext, []byte("ct-B")) {
+		t.Fatalf("conflict write corrupted stored row: %+v", got2)
 	}
 }

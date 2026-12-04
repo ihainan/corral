@@ -14,6 +14,13 @@ export function isAuxConnectionKey(key: string): key is AuxConnKey {
   return key === 'aux_llm_base_url' || key === 'aux_llm_model' || key === 'aux_llm_api_key'
 }
 
+export const SPEECH_CONN_KEYS = ['speech_base_url', 'speech_model', 'speech_api_key'] as const
+export type SpeechConnKey = (typeof SPEECH_CONN_KEYS)[number]
+
+export function isSpeechConnectionKey(key: string): key is SpeechConnKey {
+  return key === 'speech_base_url' || key === 'speech_model' || key === 'speech_api_key'
+}
+
 export const AUX_THOUGHT_DEFAULT_KEYS = [
   'aux_llm_thought_default_enabled',
   'aux_llm_thought_default_mode',
@@ -53,7 +60,7 @@ export interface DurationDraft {
 export type SettingDraftValue = boolean | string | DurationDraft
 export type SettingDraftMap = Record<string, SettingDraftValue>
 
-export const SETTING_GROUP_ORDER = ['aux_llm', 'storage', 'sessions', 'security', 'features'] as const
+export const SETTING_GROUP_ORDER = ['aux_llm', 'speech', 'storage', 'sessions', 'security', 'features'] as const
 export type SettingGroupKey = (typeof SETTING_GROUP_ORDER)[number]
 
 const GROUP_ITEM_ORDER: Record<SettingGroupKey, readonly string[]> = {
@@ -66,6 +73,13 @@ const GROUP_ITEM_ORDER: Record<SettingGroupKey, readonly string[]> = {
     'aux_llm_thought_default_mode',
     'aux_llm_thought_default_lang',
   ],
+  speech: [
+    'speech_base_url',
+    'speech_model',
+    'speech_api_key',
+    'speech_allow_user',
+    'speech_daily_minutes',
+  ],
   storage: ['recording', 'recording_days', 'recording_max_mb', 'upload_max_mb'],
   sessions: ['max_sessions_per_user', 'ssh_max_sessions', 'detach_timeout'],
   security: ['login_idle_timeout', 'login_max_age'],
@@ -76,6 +90,8 @@ export function normalizeSettingGroup(item: Pick<AdminSettingItem, 'group' | 'ke
   switch (item.group) {
     case 'aux_llm':
       return 'aux_llm'
+    case 'speech':
+      return 'speech'
     case 'recording':
     case 'files':
     case 'storage':
@@ -97,6 +113,7 @@ export function normalizeSettingGroup(item: Pick<AdminSettingItem, 'group' | 'ke
 // All values match the backend's exact storage units (int days/MB/sessions,
 // or seconds for durations) and stay strictly within backend validation bounds.
 export const SETTING_PRESETS: Record<string, readonly number[]> = {
+  speech_daily_minutes: [0, 30, 60, 120],
   recording_days: [7, 30, 90, 180, 365],
   recording_max_mb: [50, 200, 500, 1024],
   upload_max_mb: [10, 50, 100, 500, 1024],
@@ -121,8 +138,13 @@ export function formatPresetChipLabel(
     }
     return formatPolicyDuration(value)
   }
+  if (item.key === 'speech_daily_minutes') {
+    if (value === 0) return t('admin.sysSettings.speechDailyUnlimited')
+    return t('admin.sysSettings.unitVal.minutes', { n: value })
+  }
   if (item.unit === 'days') return t('admin.sysSettings.unitVal.days', { n: value })
   if (item.unit === 'mb') return t('admin.sysSettings.unitVal.mb', { n: value })
+  if (item.unit === 'minutes') return t('admin.sysSettings.unitVal.minutes', { n: value })
   return String(value)
 }
 
@@ -417,8 +439,12 @@ export function formatSettingValue(item: AdminSettingItem, rawVal: unknown = ite
     return s || t('admin.sysSettings.unset')
   }
   const num = String(rawVal ?? '')
+  if (item.key === 'speech_daily_minutes' && Number(rawVal) === 0) {
+    return t('admin.sysSettings.speechDailyUnlimited')
+  }
   if (item.unit === 'days') return t('admin.sysSettings.unitVal.days', { n: num })
   if (item.unit === 'mb') return t('admin.sysSettings.unitVal.mb', { n: num })
+  if (item.unit === 'minutes') return t('admin.sysSettings.unitVal.minutes', { n: num })
   if (item.unit === 'sessions') return t('admin.sysSettings.unitVal.sessions', { n: num })
   return num
 }
@@ -427,6 +453,7 @@ export function formatSettingRange(item: AdminSettingItem): string {
   if (item.type === 'int' && item.min !== undefined && item.max !== undefined) {
     if (item.unit === 'days') return t('admin.sysSettings.range.days', { min: item.min, max: item.max })
     if (item.unit === 'mb') return t('admin.sysSettings.range.mb', { min: item.min, max: item.max })
+    if (item.unit === 'minutes') return t('admin.sysSettings.range.minutes', { min: item.min, max: item.max })
     if (item.unit === 'sessions') return t('admin.sysSettings.range.sessions', { min: item.min, max: item.max })
     return t('admin.sysSettings.range.int', { min: item.min, max: item.max })
   }
@@ -496,7 +523,7 @@ export function validateSettingDraft(item: AdminSettingItem, draftVal: SettingDr
   }
   if (item.type === 'string') {
     const s = typeof draftVal === 'string' ? draftVal.trim() : ''
-    if (item.key === 'aux_llm_base_url') {
+    if (item.key === 'aux_llm_base_url' || item.key === 'speech_base_url') {
       if (s === '') return { ok: true, value: '' }
       if (s.length > 512) return { ok: false, error: t('admin.sysSettings.err.tooLong') }
       if (s.includes('?') || s.includes('#')) return { ok: false, error: t('admin.sysSettings.err.url') }
@@ -518,7 +545,7 @@ export function validateSettingDraft(item: AdminSettingItem, draftVal: SettingDr
       }
       return { ok: true, value: s.replace(/\/+$/, '') }
     }
-    if (item.key === 'aux_llm_model' && s.length > 128) {
+    if ((item.key === 'aux_llm_model' || item.key === 'speech_model') && s.length > 128) {
       return { ok: false, error: t('admin.sysSettings.err.tooLong') }
     }
     return { ok: true, value: s }
@@ -579,7 +606,12 @@ export function collectPageSettingsChanges(
   dirtyKeys: string[]
 } {
   return collectSettingsChanges(
-    items.filter((x) => !isAuxConnectionKey(x.key) && !isAuxThoughtDefaultKey(x.key)),
+    items.filter(
+      (x) =>
+        !isAuxConnectionKey(x.key) &&
+        !isAuxThoughtDefaultKey(x.key) &&
+        !isSpeechConnectionKey(x.key),
+    ),
     draft,
   )
 }
@@ -672,6 +704,64 @@ export function buildAuxConnSavePayload(
     }
   }
   return { values, errors }
+}
+
+export function buildSpeechConnSavePayload(
+  items: AdminSettingItem[],
+  val: { baseUrl: string; model: string; apiKey: string; clearKey?: boolean },
+): {
+  values: Record<string, boolean | number | string>
+  errors: Record<string, string>
+} {
+  const connItems = items.filter((x) => isSpeechConnectionKey(x.key))
+  const connDraft: SettingDraftMap = {
+    speech_base_url: val.baseUrl,
+    speech_model: val.model,
+    speech_api_key: val.apiKey,
+  }
+  const { values, errors } = collectSettingsChanges(connItems, connDraft)
+  if (val.clearKey && !val.apiKey.trim()) {
+    const keyItem = connItems.find((x) => x.key === 'speech_api_key')
+    if (keyItem && !keyItem.locked && Boolean(keyItem.value)) {
+      values.speech_api_key = ''
+    }
+  }
+  return { values, errors }
+}
+
+export interface SpeechTestPayload {
+  base_url?: string
+  model?: string
+  api_key?: string
+  clear_key?: boolean
+}
+
+export function buildSpeechConnTestPayload(
+  items: AdminSettingItem[],
+  val: { baseUrl: string; model: string; apiKey: string; clearKey?: boolean },
+): { canTest: boolean; payload: SpeechTestPayload } {
+  const byKey = new Map(items.map((x) => [x.key, x]))
+  const urlItem = byKey.get('speech_base_url')
+  const modelItem = byKey.get('speech_model')
+  const keyItem = byKey.get('speech_api_key')
+
+  const urlRes = urlItem ? validateSettingDraft(urlItem, val.baseUrl) : { ok: true as const, value: val.baseUrl.trim() }
+  const modelRes = modelItem ? validateSettingDraft(modelItem, val.model) : { ok: true as const, value: val.model.trim() }
+  const keyRes = keyItem ? validateSettingDraft(keyItem, val.apiKey) : { ok: true as const, value: val.apiKey.trim() }
+
+  const effectiveURL = urlRes.ok ? String(urlRes.value ?? '').trim() : ''
+  const effectiveModel = modelRes.ok ? String(modelRes.value ?? '').trim() : ''
+  const canTest = Boolean(urlRes.ok && modelRes.ok && keyRes.ok && effectiveURL && effectiveModel)
+
+  const payload: SpeechTestPayload = {}
+  if (!urlItem?.locked && effectiveURL) payload.base_url = effectiveURL
+  if (!modelItem?.locked && effectiveModel) payload.model = effectiveModel
+  if (!keyItem?.locked && keyRes.ok && typeof keyRes.value === 'string' && keyRes.value !== '') {
+    payload.api_key = keyRes.value
+  } else if (!keyItem?.locked && val.clearKey) {
+    payload.clear_key = true
+  }
+  return { canTest, payload }
 }
 
 export function buildAuxConnTestPayload(

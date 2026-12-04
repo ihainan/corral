@@ -4576,3 +4576,178 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   .composer-readonly-btn { min-height: 44px; min-width: 44px; padding: 8px 14px; }
 }
 .convo-shell-code { margin: 4px 0 0; font-size: var(--fs-sub); line-height: var(--lh-sub); }
+
+/* Voice dictation: mic button in composer toolbar, status bar above composer box,
+   and first-use org notice dialog. Uses existing theme variables without loud blocks. */
+.speech-mic-btn {
+  position: relative; flex: none;
+  min-width: 44px; min-height: 44px; width: 44px; height: 44px;
+  padding: 0; margin: -2px 0; border: 0; border-radius: 50%;
+  background: transparent; color: var(--term-fg-2);
+  display: grid; place-items: center; cursor: pointer;
+  transition: color 0.12s var(--ease);
+}
+.speech-mic-face {
+  width: 32px; height: 32px; border-radius: 50%;
+  display: grid; place-items: center;
+  background: transparent;
+  transition: background 0.12s var(--ease), color 0.12s var(--ease);
+}
+.speech-mic-btn:hover:not(:disabled) .speech-mic-face {
+  background: var(--term-hover); color: var(--term-fg);
+}
+.speech-mic-btn:focus-visible { outline: none; }
+.speech-mic-btn:focus-visible .speech-mic-face {
+  box-shadow: 0 0 0 2px var(--term-accent-text);
+}
+.speech-mic-btn:disabled { opacity: 0.45; cursor: default; }
+.speech-mic-btn.is-recording .speech-mic-face {
+  background: var(--accent); color: var(--accent-fg);
+}
+.speech-mic-btn.is-recording:hover:not(:disabled) .speech-mic-face {
+  background: var(--accent-hover); color: var(--accent-fg);
+}
+.composer-term .speech-mic-btn.is-recording .speech-mic-face {
+  background: var(--term-accent-text); color: var(--term-bg);
+}
+.speech-mic-btn.is-busy .speech-mic-face {
+  background: var(--term-accent-soft); color: var(--term-accent-text);
+}
+.speech-mic-btn.is-notice .speech-mic-face {
+  background: var(--term-hover); color: var(--term-fg);
+}
+@media (pointer: coarse) {
+  .speech-mic-btn { margin: 0; }
+  .speech-mic-face { width: 38px; height: 38px; }
+}
+
+.speech-bar {
+  margin: 0 0 6px; padding: 2px 8px;
+  border-radius: var(--r); border: 1px solid var(--term-line-strong);
+  background: var(--term-key); color: var(--term-fg);
+  font-size: var(--fs-sub); line-height: var(--lh-sub);
+}
+.term-root.dark .speech-bar {
+  border-color: var(--term-input-line);
+}
+.speech-bar.is-recording {
+  border-color: color-mix(in srgb, var(--term-accent-text) 42%, var(--term-line));
+  background: color-mix(in srgb, var(--term-accent-soft) 55%, var(--term-key));
+}
+.speech-bar.is-error {
+  border-color: color-mix(in srgb, var(--term-danger-text) 38%, var(--term-line));
+  background: color-mix(in srgb, var(--term-danger-text) 6%, var(--term-key));
+}
+.speech-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  min-height: 44px;
+}
+.speech-row.is-wrap { flex-wrap: wrap; }
+.speech-status {
+  display: inline-flex; align-items: center; gap: 8px;
+  min-width: 0; flex: 1 1 auto;
+}
+.speech-status.is-multiline { align-items: flex-start; padding: 6px 0; }
+.speech-label {
+  color: var(--term-fg); font-weight: 500;
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.speech-err-text {
+  color: var(--term-fg); font-weight: 400;
+  min-width: 0; overflow-wrap: anywhere;
+}
+.speech-dot {
+  width: 8px; height: 8px; border-radius: 50%; flex: none;
+  background: var(--accent);
+  animation: speech-pulse 1.5s var(--ease) infinite;
+}
+.composer-term .speech-dot { background: var(--term-accent-text); }
+.speech-meter {
+  display: inline-flex; align-items: center; gap: 2px; height: 16px; flex: none;
+}
+.speech-meter-col {
+  width: 3px; height: 14px; border-radius: 999px; flex: none;
+  background: var(--term-accent-text);
+  transform-origin: center;
+  transition: transform 0.08s linear;
+}
+.speech-meter-text {
+  font-size: var(--fs-note); line-height: var(--lh-note);
+  color: var(--term-fg-2); font-variant-numeric: tabular-nums; flex: none;
+}
+.speech-timer {
+  font-family: var(--font-mono); font-size: var(--fs-note); line-height: var(--lh-note);
+  font-weight: 500; font-variant-numeric: tabular-nums;
+  color: var(--term-fg-2); white-space: nowrap; flex: none;
+}
+.speech-timer.is-warn, .speech-near-limit {
+  color: var(--term-warn-text); font-weight: 600;
+}
+.speech-near-limit {
+  font-size: var(--fs-note); line-height: var(--lh-note); white-space: nowrap; flex: none;
+}
+.speech-ic-warn { color: var(--term-warn-text); flex: none; }
+.speech-ic-err { color: var(--term-danger-text); flex: none; margin-top: 2px; }
+.speech-ic-ok { color: var(--term-ok-text); flex: none; }
+
+.speech-actions {
+  display: inline-flex; align-items: center; gap: 4px; flex: none; margin-left: auto;
+}
+.speech-act {
+  position: relative; flex: none;
+  min-width: 44px; min-height: 44px; padding: 0 12px;
+  border: 0; border-radius: var(--r-sm);
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 500;
+  white-space: nowrap; cursor: pointer;
+  background: transparent; color: var(--term-fg-2);
+  transition: background 0.12s var(--ease), color 0.12s var(--ease);
+}
+.speech-act.is-ghost:hover { background: var(--term-hover); color: var(--term-fg); }
+.speech-act.is-icon { padding: 0; width: 44px; }
+.speech-act.is-icon:hover { background: var(--term-hover); color: var(--term-fg); }
+.speech-act.is-primary {
+  background: var(--accent); color: var(--accent-fg);
+  border: 4px solid transparent; background-clip: padding-box;
+  border-radius: 999px; height: 44px; padding: 0 14px;
+}
+.speech-act.is-primary:hover { background: var(--accent-hover); }
+.composer-term .speech-act.is-primary {
+  background: var(--term-accent-text); color: var(--term-bg);
+}
+.speech-act:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: -2px; }
+
+.speech-pending {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+  gap: 4px 10px; padding: 4px 0;
+}
+.speech-pending-text {
+  flex: 1 1 200px; min-width: 0; color: var(--term-fg);
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden; overflow-wrap: anywhere;
+}
+.speech-pending-prefix { color: var(--term-fg-2); font-weight: 500; margin-right: 4px; }
+
+.speech-notice-body {
+  margin: 0 0 16px; color: var(--fg);
+  font-size: var(--fs-ui); line-height: var(--lh-ui);
+}
+.speech-notice-actions { gap: 8px; }
+.speech-notice-btn { min-width: 44px; min-height: 44px; padding: 0 16px; }
+
+.speech-spin { animation: speech-spin 0.9s linear infinite; }
+
+@keyframes speech-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+@keyframes speech-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .speech-dot { animation: none; }
+  .speech-spin { animation: none; }
+  .speech-meter-col { transition: none; }
+}
+

@@ -23,10 +23,9 @@ import (
 )
 
 var (
-	errAuxLLMNotConfigured        = errors.New("auxiliary model is not configured")
-	errAuxAddrBlocked             = errors.New("destination address is blocked")
-	errAuxRedirectBlocked         = errors.New("redirect is not allowed for auxiliary model requests")
-	errAuxProxyLocalResolveFailed = errors.New("本机无法解析该地址，无法确认它不指向内网")
+	errAuxLLMNotConfigured = errors.New("auxiliary model is not configured")
+	errAuxAddrBlocked      = errors.New("destination address is blocked")
+	errAuxRedirectBlocked  = errors.New("redirect is not allowed for auxiliary model requests")
 )
 
 // auxLLMTarget is a fully resolved auxiliary model connection ready to call.
@@ -257,28 +256,23 @@ func validateAuxHost(ctx context.Context, host string, blocked func(netip.Addr) 
 	return out, nil
 }
 
-// auxValidatingTransport enforces target IP policy both for direct connections
-// (via DialContext IP pinning) and for proxied requests:
-//   - Organization (admin) connections via proxy: IP literals and IPv6 zones are
-//     validated locally (blocking metadata, link-local, multicast, unspecified),
-//     while domain names are delegated to the proxy without forcing local DNS so
-//     environments where only the proxy can resolve external/internal names work.
-//   - Personal (user) connections via proxy: IP literals AND locally resolved
-//     IPs for domain names are validated against the public global-unicast
-//     allowlist before contacting the proxy; local DNS failure is rejected with
-//     errAuxProxyLocalResolveFailed rather than treated as safe.
-//
-// Residual risk when an HTTP(S) proxy is configured: the proxy performs its own
-// outbound DNS resolution and connection (split-horizon / divergent DNS or DNS
-// rebinding between local check and proxy dial), so Corral cannot pin the exact
-// destination IP dialed by the proxy.
+// auxValidatingTransport enforces target IP policy for auxiliary model and
+// speech outbound requests:
+//   - Personal (user) connections ALWAYS connect directly (never via an
+//     HTTP(S) proxy) using DialContext IP pinning against the strict public
+//     global-unicast allowlist while preserving the original hostname for TLS
+//     SNI and certificate verification.
+//   - Organization (admin) connections may use an outbound proxy when
+//     configured: IP literals and IPv6 zones are validated locally (blocking
+//     metadata, link-local, multicast, unspecified), while domain names are
+//     delegated to the proxy without forcing local DNS so environments where
+//     only the proxy can resolve external/internal names work. Without a proxy,
+//     organization connections also connect directly with IP pinning.
 type auxValidatingTransport struct {
-	blocked            func(netip.Addr) bool
-	resolveBeforeProxy bool
-	proxyFn            func(*http.Request) (*url.URL, error)
-	resolver           *net.Resolver
-	direct             *http.Transport
-	proxied            *http.Transport
+	blocked func(netip.Addr) bool
+	proxyFn func(*http.Request) (*url.URL, error)
+	direct  *http.Transport
+	proxied *http.Transport
 }
 
 func (t *auxValidatingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -286,8 +280,11 @@ func (t *auxValidatingTransport) RoundTrip(req *http.Request) (*http.Response, e
 		return nil, errAuxAddrBlocked
 	}
 	host := req.URL.Hostname()
+	if host == "" || strings.Contains(host, "%") {
+		return nil, errAuxAddrBlocked
+	}
 	var proxyURL *url.URL
-	if t.proxyFn != nil {
+	if t.proxyFn != nil && t.proxied != nil {
 		var err error
 		proxyURL, err = t.proxyFn(req)
 		if err != nil {
@@ -295,22 +292,11 @@ func (t *auxValidatingTransport) RoundTrip(req *http.Request) (*http.Response, e
 		}
 	}
 	if proxyURL != nil {
-		if host == "" || strings.Contains(host, "%") {
-			return nil, errAuxAddrBlocked
-		}
 		if ip, err := netip.ParseAddr(host); err == nil {
 			if t.blocked(ip) {
 				return nil, errAuxAddrBlocked
 			}
 			return t.proxied.RoundTrip(req)
-		}
-		if t.resolveBeforeProxy {
-			if _, err := validateAuxHost(req.Context(), host, t.blocked, t.resolver); err != nil {
-				if errors.Is(err, errAuxAddrBlocked) {
-					return nil, err
-				}
-				return nil, fmt.Errorf("%w: %v", errAuxProxyLocalResolveFailed, err)
-			}
 		}
 		return t.proxied.RoundTrip(req)
 	}
@@ -352,9 +338,16 @@ func newAuxHTTPClientWithProxy(
 			return nil, lastErr
 		},
 	}
-	proxiedTr := &http.Transport{
-		Proxy:       proxyFn,
-		DialContext: dialer.DialContext,
+	// Personal (user-supplied) connections must always connect directly with
+	// IP-pinned dialing and never route through an outbound proxy.
+	var effectiveProxyFn func(*http.Request) (*url.URL, error)
+	var proxiedTr *http.Transport
+	if adminRules && proxyFn != nil {
+		effectiveProxyFn = proxyFn
+		proxiedTr = &http.Transport{
+			Proxy:       proxyFn,
+			DialContext: dialer.DialContext,
+		}
 	}
 	checkRedirect := func(*http.Request, []*http.Request) error {
 		return errAuxRedirectBlocked
@@ -380,19 +373,21 @@ func newAuxHTTPClientWithProxy(
 	return &http.Client{
 		Timeout: translateUpstreamTime,
 		Transport: &auxValidatingTransport{
-			blocked:            blocked,
-			resolveBeforeProxy: !adminRules,
-			proxyFn:            proxyFn,
-			resolver:           resolver,
-			direct:             directTr,
-			proxied:            proxiedTr,
+			blocked: blocked,
+			proxyFn: effectiveProxyFn,
+			direct:  directTr,
+			proxied: proxiedTr,
 		},
 		CheckRedirect: checkRedirect,
 	}
 }
 
 func newAuxHTTPClient(blocked func(netip.Addr) bool, adminRules bool) *http.Client {
-	return newAuxHTTPClientWithProxy(blocked, adminRules, http.ProxyFromEnvironment, net.DefaultResolver)
+	var proxyFn func(*http.Request) (*url.URL, error)
+	if adminRules {
+		proxyFn = http.ProxyFromEnvironment
+	}
+	return newAuxHTTPClientWithProxy(blocked, adminRules, proxyFn, net.DefaultResolver)
 }
 
 func (s *Server) userAuxHTTP() *http.Client {
@@ -625,8 +620,6 @@ func formatAuxErrorForUser(err error) string {
 			return "auxiliary model request timed out"
 		case "blocked":
 			return "auxiliary model destination address is blocked"
-		case "proxy_resolve_failed":
-			return errAuxProxyLocalResolveFailed.Error()
 		case "redirect":
 			return "auxiliary model redirect is not allowed"
 		case "network":
@@ -638,9 +631,6 @@ func formatAuxErrorForUser(err error) string {
 		case "empty_response":
 			return "empty auxiliary model response"
 		}
-	}
-	if errors.Is(err, errAuxProxyLocalResolveFailed) {
-		return errAuxProxyLocalResolveFailed.Error()
 	}
 	if errors.Is(err, errAuxAddrBlocked) {
 		return "auxiliary model destination address is blocked"
@@ -680,8 +670,6 @@ func formatAuxErrorForAdminOrSelfTest(err error, secretToRedact string) string {
 			return fmt.Sprintf("auxiliary model returned %d (%s): %s", ce.StatusCode, auxStatusCategory(ce.StatusCode), detail)
 		}
 		return fmt.Sprintf("auxiliary model returned %d: %s", ce.StatusCode, auxStatusCategory(ce.StatusCode))
-	case "proxy_resolve_failed":
-		return formatAuxErrorForUser(ce)
 	case "timeout", "blocked", "redirect", "network":
 		base := formatAuxErrorForUser(ce)
 		if detail != "" {
@@ -702,9 +690,6 @@ func (s *Server) callAuxChatLLM(ctx context.Context, target *auxLLMTarget, syste
 }
 
 func classifyAuxTransportErr(err error) *auxLLMCallError {
-	if errors.Is(err, errAuxProxyLocalResolveFailed) {
-		return &auxLLMCallError{Kind: "proxy_resolve_failed", Detail: err.Error()}
-	}
 	if errors.Is(err, errAuxAddrBlocked) {
 		return &auxLLMCallError{Kind: "blocked", Detail: err.Error()}
 	}

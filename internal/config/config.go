@@ -106,6 +106,13 @@ type Config struct {
 	AuxLLMThoughtDefaultMode    string
 	AuxLLMThoughtDefaultLang    string
 
+	// Organization-level speech-to-text configuration (dictation into composer).
+	SpeechBaseURL      string
+	SpeechModel        string
+	SpeechAPIKey       string
+	SpeechAllowUser    bool
+	SpeechDailyMinutes int
+
 	// EnvSet records environment variable names that were explicitly set to a
 	// non-empty value when Load() ran. Settings locked by deployment config
 	// cannot be overridden from the admin UI.
@@ -351,6 +358,8 @@ func Load() (*Config, error) {
 		AuxLLMAllowUser:          true,
 		AuxLLMThoughtDefaultMode: "translate",
 		AuxLLMThoughtDefaultLang: "zh-CN",
+		SpeechAllowUser:          true,
+		SpeechDailyMinutes:       60,
 		EnvSet:                   map[string]bool{},
 	}
 	for _, k := range []string{
@@ -379,6 +388,11 @@ func Load() (*Config, error) {
 		"CORRAL_AUX_LLM_THOUGHT_DEFAULT_ENABLED",
 		"CORRAL_AUX_LLM_THOUGHT_DEFAULT_MODE",
 		"CORRAL_AUX_LLM_THOUGHT_DEFAULT_LANG",
+		"CORRAL_SPEECH_BASE_URL",
+		"CORRAL_SPEECH_MODEL",
+		"CORRAL_SPEECH_API_KEY",
+		"CORRAL_SPEECH_ALLOW_USER",
+		"CORRAL_SPEECH_DAILY_MINUTES",
 	} {
 		if raw, ok := os.LookupEnv(k); ok && strings.TrimSpace(raw) != "" {
 			c.EnvSet[k] = true
@@ -488,6 +502,9 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	if err := c.loadAuxLLM(); err != nil {
+		return nil, err
+	}
+	if err := c.loadSpeech(); err != nil {
 		return nil, err
 	}
 	if v := env("CORRAL_UPLOAD_MAX_MB", ""); v != "" {
@@ -891,6 +908,87 @@ func (c *Config) loadAuxLLM() error {
 		default:
 			return fmt.Errorf("CORRAL_AUX_LLM_THOUGHT_DEFAULT_LANG unsupported language %q", raw)
 		}
+	}
+	return nil
+}
+
+func normalizeEnvBaseURL(envName, raw string) (string, error) {
+	if len(raw) > 512 {
+		return "", fmt.Errorf("%s must be at most 512 characters", envName)
+	}
+	if strings.ContainsAny(raw, "?#") {
+		return "", fmt.Errorf("%s must not include query string or fragment, got %q", envName, raw)
+	}
+	u, err := url.Parse(raw)
+	scheme := ""
+	if u != nil {
+		scheme = strings.ToLower(u.Scheme)
+	}
+	if err != nil || (scheme != "http" && scheme != "https") || u.Host == "" || u.Hostname() == "" || u.User != nil {
+		return "", fmt.Errorf("%s must be an http(s) URL without embedded credentials, got %q", envName, raw)
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", fmt.Errorf("%s must not include query string or fragment, got %q", envName, raw)
+	}
+	hostname := strings.ToLower(u.Hostname())
+	if strings.Contains(hostname, "%") {
+		return "", fmt.Errorf("%s host must not contain an IPv6 zone identifier, got %q", envName, raw)
+	}
+	port := u.Port()
+	if port != "" {
+		n, perr := strconv.Atoi(port)
+		if perr != nil || n < 1 || n > 65535 {
+			return "", fmt.Errorf("%s has invalid port %q", envName, port)
+		}
+		if (scheme == "http" && n == 80) || (scheme == "https" && n == 443) {
+			port = ""
+		} else {
+			port = strconv.Itoa(n)
+		}
+	}
+	host := hostname
+	if strings.Contains(hostname, ":") {
+		host = "[" + hostname + "]"
+	}
+	if port != "" {
+		host += ":" + port
+	}
+	return scheme + "://" + host + strings.TrimRight(u.EscapedPath(), "/"), nil
+}
+
+func (c *Config) loadSpeech() error {
+	if raw := strings.TrimSpace(os.Getenv("CORRAL_SPEECH_BASE_URL")); raw != "" {
+		norm, err := normalizeEnvBaseURL("CORRAL_SPEECH_BASE_URL", raw)
+		if err != nil {
+			return err
+		}
+		c.SpeechBaseURL = norm
+	}
+	if raw := strings.TrimSpace(os.Getenv("CORRAL_SPEECH_MODEL")); raw != "" {
+		if len(raw) > 128 {
+			return fmt.Errorf("CORRAL_SPEECH_MODEL must be at most 128 characters")
+		}
+		c.SpeechModel = raw
+	}
+	if raw := strings.TrimSpace(os.Getenv("CORRAL_SPEECH_API_KEY")); raw != "" {
+		if len(raw) > 4096 {
+			return fmt.Errorf("CORRAL_SPEECH_API_KEY is too long")
+		}
+		c.SpeechAPIKey = raw
+	}
+	if raw := strings.TrimSpace(os.Getenv("CORRAL_SPEECH_ALLOW_USER")); raw != "" {
+		v, ok := parseEnvBool(raw)
+		if !ok {
+			return fmt.Errorf("CORRAL_SPEECH_ALLOW_USER must be on/off or true/false, got %q", raw)
+		}
+		c.SpeechAllowUser = v
+	}
+	if raw := strings.TrimSpace(os.Getenv("CORRAL_SPEECH_DAILY_MINUTES")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 || n > 1440 {
+			return fmt.Errorf("CORRAL_SPEECH_DAILY_MINUTES: an integer from 0 to 1440, got %q", raw)
+		}
+		c.SpeechDailyMinutes = n
 	}
 	return nil
 }
