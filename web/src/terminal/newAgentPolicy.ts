@@ -105,6 +105,94 @@ export function agentSupportsStartupModel(kind: StartableAgentKind | null | unde
   return !!kind && STARTUP_MODEL_KINDS.has(kind)
 }
 
+// OpenCode and Antigravity automatically fetch their model list once when a
+// host has no cached list yet.
+export function shouldAutoFetchAgentModels(kind: StartableAgentKind | null | undefined): boolean {
+  return kind === 'opencode' || kind === 'agy'
+}
+
+export function agentModelFlightKey(hostId: number, sessionId: string, kind: StartableAgentKind): string {
+  return hostId > 0 ? `h:${hostId}:${kind}` : `s:${sessionId}:${kind}`
+}
+
+export type ModelRefreshErrorKey =
+  | 'newAgent.modelRefreshCommandNotFound'
+  | 'newAgent.modelRefreshTimeout'
+  | 'newAgent.modelRefreshBusy'
+  | 'newAgent.modelRefreshEmpty'
+  | 'newAgent.modelRefreshParseFailed'
+  | 'newAgent.modelRefreshCommandFailed'
+  | 'newAgent.modelRefreshNotFound'
+  | 'newAgent.modelRefreshPermission'
+  | 'newAgent.modelRefreshFailed'
+
+export function modelRefreshErrorKey(kind: StartableAgentKind, refreshError?: string): ModelRefreshErrorKey {
+  if (shouldAutoFetchAgentModels(kind)) {
+    switch (refreshError) {
+      case 'command_not_found':
+        return 'newAgent.modelRefreshCommandNotFound'
+      case 'timeout':
+        return 'newAgent.modelRefreshTimeout'
+      case 'ssh_channels_busy':
+        return 'newAgent.modelRefreshBusy'
+      case 'empty':
+        return 'newAgent.modelRefreshEmpty'
+      case 'parse_failed':
+        return 'newAgent.modelRefreshParseFailed'
+      default:
+        return 'newAgent.modelRefreshCommandFailed'
+    }
+  }
+  switch (refreshError) {
+    case 'not_found':
+    case 'empty':
+      return 'newAgent.modelRefreshNotFound'
+    case 'permission_denied':
+      return 'newAgent.modelRefreshPermission'
+    case 'ssh_channels_busy':
+      return 'newAgent.modelRefreshBusy'
+    default:
+      return 'newAgent.modelRefreshFailed'
+  }
+}
+
+// Per-(host, kind) in-flight promise deduplicator for model list refreshes so
+// switching kinds or reopening the dialog while a fetch is still running never
+// triggers a duplicate remote request.
+export class AgentModelFlightTracker<T = unknown> {
+  private inflight = new Map<string, Promise<T>>()
+
+  get(key: string): Promise<T> | undefined {
+    return this.inflight.get(key)
+  }
+
+  has(key: string): boolean {
+    return this.inflight.has(key)
+  }
+
+  run(key: string, fn: () => Promise<T>): Promise<T> {
+    const existing = this.inflight.get(key)
+    if (existing) return existing
+    let base: Promise<T>
+    try {
+      base = Promise.resolve(fn())
+    } catch (err) {
+      base = Promise.reject(err)
+    }
+    const p = base.finally(() => {
+      if (this.inflight.get(key) === p) {
+        this.inflight.delete(key)
+      }
+    })
+    this.inflight.set(key, p)
+    return p
+  }
+
+  clear(): void {
+    this.inflight.clear()
+  }
+}
+
 // Mirrors backend sideModel / agentModelOK: starts with ASCII alnum, allows
 // model-name characters only, <= 128 chars (empty means "default").
 const STARTUP_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@[\]-]{0,127}$/

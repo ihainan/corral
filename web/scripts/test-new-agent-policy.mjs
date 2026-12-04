@@ -15,6 +15,10 @@ const {
   readLastKindForHost,
   writeLastKindForHost,
   agentSupportsStartupModel,
+  shouldAutoFetchAgentModels,
+  agentModelFlightKey,
+  modelRefreshErrorKey,
+  AgentModelFlightTracker,
   isValidStartupModel,
   resolveProvisionalEntry,
 } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
@@ -263,7 +267,7 @@ assert.match(i18nTs, /'newAgent\.sshBusy':/)
     .replace(/^import \{ local \} from '\.\.\/storage'\r?\n/m, 'const local = { get: () => null, set: () => {} };\n')
     .replace(/^import \{ AgentGlyph \} from '\.\/agentIcons'\r?\n/m, 'const AgentGlyph = () => null;\n')
     .replace(/^import \{ RemoteDirPickerDialog \} from '\.\/RemoteDirPickerDialog'\r?\n/m, 'const RemoteDirPickerDialog = () => null;\n')
-    .replace(/^import \{[\s\S]*?\} from '\.\/newAgentPolicy'\r?\n/m, 'const { agentSupportsStartupModel, isValidStartupModel, pickDefaultAgentKind, readLastKindForHost, resolveHostAgentKinds, STARTABLE_AGENT_KINDS, writeLastKindForHost } = globalThis.__naPolicy;\n')
+    .replace(/^import \{[\s\S]*?\} from '\.\/newAgentPolicy'\r?\n/m, 'const { agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, isValidStartupModel, modelRefreshErrorKey, pickDefaultAgentKind, readLastKindForHost, resolveHostAgentKinds, shouldAutoFetchAgentModels, STARTABLE_AGENT_KINDS, writeLastKindForHost } = globalThis.__naPolicy;\n')
     .replace(/^import \{ normalizeSendText \} from '\.\/sendText'\r?\n/m, 'const normalizeSendText = (s) => s;\n')
     .replace(/^import \{ resolveInitialAgentSession \} from '\.\.\/paletteLogic'\r?\n/m, 'const resolveInitialAgentSession = (opts) => { const { herdrs = [], initialHostId } = opts ?? {}; if (initialHostId !== undefined) { const m = herdrs.find((s) => s.host_id === initialHostId); return { sid: m ? m.id : "" }; } return { sid: herdrs[0]?.id || "" }; };\n')
 
@@ -314,11 +318,15 @@ assert.match(i18nTs, /'newAgent\.sshBusy':/)
     },
   }
   globalThis.__naPolicy = {
+    agentModelFlightKey,
+    AgentModelFlightTracker,
     agentSupportsStartupModel,
     isValidStartupModel,
+    modelRefreshErrorKey,
     pickDefaultAgentKind,
     readLastKindForHost,
     resolveHostAgentKinds,
+    shouldAutoFetchAgentModels,
     STARTABLE_AGENT_KINDS,
     writeLastKindForHost,
   }

@@ -10,11 +10,15 @@ import { local } from '../storage'
 import { AgentGlyph } from './agentIcons'
 import { RemoteDirPickerDialog } from './RemoteDirPickerDialog'
 import {
+  agentModelFlightKey,
+  AgentModelFlightTracker,
   agentSupportsStartupModel,
   isValidStartupModel,
+  modelRefreshErrorKey,
   pickDefaultAgentKind,
   readLastKindForHost,
   resolveHostAgentKinds,
+  shouldAutoFetchAgentModels,
   STARTABLE_AGENT_KINDS,
   writeLastKindForHost,
   type NewAgentStartMeta,
@@ -67,6 +71,7 @@ type AgentModelsResponse = {
   refresh_error?: string
 }
 const CUSTOM_MODEL = '__custom__'
+const agentModelFlights = new AgentModelFlightTracker<AgentModelsResponse>()
 
 // pi is read-only in phase 1: a searched pi session can only be opened if it is
 // already running; closed pi sessions cannot be resumed from this dialog.
@@ -216,18 +221,27 @@ export function NewAgentDialog({
   const [cachedModels, setCachedModels] = useState<CachedModelChoice[]>([])
   const [modelSource, setModelSource] = useState<ModelListSource>('none')
   const [canRefreshModels, setCanRefreshModels] = useState(false)
+  const [fetchingModels, setFetchingModels] = useState(false)
   const [refreshingModels, setRefreshingModels] = useState(false)
   const [refreshNotice, setRefreshNotice] = useState('')
   const [dirPickerOpen, setDirPickerOpen] = useState(false)
   const browseDirBtn = useRef<HTMLButtonElement>(null)
   const customModelInput = useRef<HTMLInputElement>(null)
   const modelReqSeq = useRef(0)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
   const sessId = sess?.id ?? ''
   const sessHostId = sess?.host_id ?? 0
   useEffect(() => {
     const seq = ++modelReqSeq.current
     setModelChoice('')
     setCustomModel('')
+    setFetchingModels(false)
     setRefreshingModels(false)
     setRefreshNotice('')
     if (tab !== 'new' || !sessId || noneInstalled || !agentSupportsStartupModel(kind)) {
@@ -237,16 +251,71 @@ export function NewAgentDialog({
       return
     }
     let alive = true
-    void api<AgentModelsResponse>('GET', `/api/sessions/${sessId}/agent-models?kind=${encodeURIComponent(kind)}`)
+    const reqKind = kind
+    const flightKey = agentModelFlightKey(sessHostId, sessId, reqKind)
+    const isCurrent = () => alive && mountedRef.current && seq === modelReqSeq.current
+
+    const applyRefreshResult = (rr: AgentModelsResponse) => {
+      if (!isCurrent()) return
+      const nextList = Array.isArray(rr.models) ? rr.models : []
+      setCachedModels(nextList)
+      setModelSource(rr.source ?? (nextList.length > 0 ? 'detected' : 'none'))
+      setCanRefreshModels(!!rr.can_refresh)
+      if (rr.refreshed === false) {
+        setRefreshNotice(t(modelRefreshErrorKey(reqKind, rr.refresh_error)))
+      }
+    }
+
+    const attachRefresh = (p: Promise<AgentModelsResponse>) => {
+      setFetchingModels(true)
+      setRefreshingModels(true)
+      setRefreshNotice('')
+      void p
+        .then(applyRefreshResult)
+        .catch((err) => {
+          if (!isCurrent()) return
+          const code = err instanceof ApiError && (err.code === 'timeout' || err.code === 'aborted') ? 'timeout' : undefined
+          setRefreshNotice(t(modelRefreshErrorKey(reqKind, code)))
+        })
+        .finally(() => {
+          if (!isCurrent()) return
+          setFetchingModels(false)
+          setRefreshingModels(false)
+        })
+    }
+
+    const existingFlight = agentModelFlights.get(flightKey)
+    if (existingFlight) {
+      setCachedModels([])
+      setModelSource('none')
+      setCanRefreshModels(true)
+      attachRefresh(existingFlight)
+      return () => {
+        alive = false
+      }
+    }
+
+    void api<AgentModelsResponse>('GET', `/api/sessions/${sessId}/agent-models?kind=${encodeURIComponent(reqKind)}`)
       .then((r) => {
-        if (!alive || seq !== modelReqSeq.current) return
+        if (!isCurrent()) return
         const list = Array.isArray(r.models) ? r.models : []
+        const src: ModelListSource = r.source ?? (list.length > 0 ? 'detected' : 'none')
+        const canRef = !!r.can_refresh
         setCachedModels(list)
-        setModelSource(r.source ?? (list.length > 0 ? 'detected' : 'none'))
-        setCanRefreshModels(!!r.can_refresh)
+        setModelSource(src)
+        setCanRefreshModels(canRef)
+        if (shouldAutoFetchAgentModels(reqKind) && canRef && list.length === 0 && src === 'none') {
+          const p = agentModelFlights.run(flightKey, () =>
+            api<AgentModelsResponse>(
+              'GET',
+              `/api/sessions/${sessId}/agent-models?kind=${encodeURIComponent(reqKind)}&refresh=1`,
+            ),
+          )
+          attachRefresh(p)
+        }
       })
       .catch(() => {
-        if (!alive || seq !== modelReqSeq.current) return
+        if (!isCurrent()) return
         setCachedModels([])
         setModelSource('none')
         setCanRefreshModels(false)
@@ -689,33 +758,37 @@ export function NewAgentDialog({
   )
   const refreshModelList = async () => {
     if (!sessId || refreshingModels || !canRefreshModels) return
+    const reqKind = kind
+    const flightKey = agentModelFlightKey(sessHostId, sessId, reqKind)
+    if (agentModelFlights.has(flightKey)) return
     const seq = ++modelReqSeq.current
     setRefreshingModels(true)
+    if (cachedModels.length === 0) setFetchingModels(true)
     setRefreshNotice('')
     try {
-      const r = await api<AgentModelsResponse>(
-        'GET',
-        `/api/sessions/${sessId}/agent-models?kind=${encodeURIComponent(kind)}&refresh=1`,
+      const r = await agentModelFlights.run(flightKey, () =>
+        api<AgentModelsResponse>(
+          'GET',
+          `/api/sessions/${sessId}/agent-models?kind=${encodeURIComponent(reqKind)}&refresh=1`,
+        ),
       )
-      if (seq !== modelReqSeq.current) return
+      if (!mountedRef.current || seq !== modelReqSeq.current) return
       const list = Array.isArray(r.models) ? r.models : []
       setCachedModels(list)
       setModelSource(r.source ?? (list.length > 0 ? 'detected' : 'none'))
       setCanRefreshModels(!!r.can_refresh)
       if (r.refreshed === false) {
-        if (r.refresh_error === 'not_found' || r.refresh_error === 'empty') {
-          setRefreshNotice(t('newAgent.modelRefreshNotFound'))
-        } else if (r.refresh_error === 'permission_denied') {
-          setRefreshNotice(t('newAgent.modelRefreshPermission'))
-        } else {
-          setRefreshNotice(t('newAgent.modelRefreshFailed'))
-        }
+        setRefreshNotice(t(modelRefreshErrorKey(reqKind, r.refresh_error)))
       }
-    } catch {
-      if (seq !== modelReqSeq.current) return
-      setRefreshNotice(t('newAgent.modelRefreshFailed'))
+    } catch (err) {
+      if (!mountedRef.current || seq !== modelReqSeq.current) return
+      const code = err instanceof ApiError && (err.code === 'timeout' || err.code === 'aborted') ? 'timeout' : undefined
+      setRefreshNotice(t(modelRefreshErrorKey(reqKind, code)))
     } finally {
-      if (seq === modelReqSeq.current) setRefreshingModels(false)
+      if (mountedRef.current && seq === modelReqSeq.current) {
+        setRefreshingModels(false)
+        setFetchingModels(false)
+      }
     }
   }
 
@@ -771,11 +844,13 @@ export function NewAgentDialog({
     return items
   }
   const modelTriggerText =
-    modelChoice === ''
-      ? t('newAgent.modelDefault')
-      : modelChoice === CUSTOM_MODEL
-        ? customModel.trim() || t('newAgent.modelCustom')
-        : selectedModelItem?.label || modelChoice
+    fetchingModels && modelChoice === ''
+      ? t('newAgent.modelFetching')
+      : modelChoice === ''
+        ? t('newAgent.modelDefault')
+        : modelChoice === CUSTOM_MODEL
+          ? customModel.trim() || t('newAgent.modelCustom')
+          : selectedModelItem?.label || modelChoice
   const modelTriggerSub =
     selectedModelItem && selectedModelItem.label && selectedModelItem.label !== selectedModelItem.value
       ? selectedModelItem.value
@@ -845,10 +920,18 @@ export function NewAgentDialog({
         )}
         {refreshNotice ? (
           <p className="hint" role="status">{refreshNotice}</p>
-        ) : modelChoice !== CUSTOM_MODEL && modelSource === 'fallback' ? (
+        ) : fetchingModels ? null : modelChoice !== CUSTOM_MODEL && modelSource === 'fallback' ? (
           <p className="hint">{t('newAgent.modelHintFallback')}</p>
         ) : modelChoice !== CUSTOM_MODEL && modelSource === 'none' ? (
-          <p className="hint">{t(canRefreshModels ? 'newAgent.modelHintNoCacheRefresh' : 'newAgent.modelHintNoCache')}</p>
+          <p className="hint">
+            {t(
+              canRefreshModels
+                ? shouldAutoFetchAgentModels(kind)
+                  ? 'newAgent.modelHintNoCacheCommand'
+                  : 'newAgent.modelHintNoCacheRefresh'
+                : 'newAgent.modelHintNoCache',
+            )}
+          </p>
         ) : null}
       </div>
     ) : (

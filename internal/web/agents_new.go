@@ -1210,24 +1210,41 @@ func inferModelProvider(value, label string) string {
 	if p := matchFamily(label); p != "" {
 		return p
 	}
-	// 3. Direct vendor prefix fallback (only first-party vendor prefixes, never aggregators).
+	// 3a. Direct first-party vendor prefix fallback (including OpenCode provider IDs).
 	lowVal := strings.ToLower(val)
-	for _, seg := range strings.Split(lowVal, "/") {
+	segs := strings.Split(lowVal, "/")
+	for _, seg := range segs {
 		switch seg {
-		case "anthropic":
+		case "anthropic", "google-vertex-anthropic", "claude":
 			return "anthropic"
-		case "openai":
+		case "openai", "azure-openai":
 			return "openai"
-		case "google", "google-ai", "google-vertex", "gemini":
+		case "google", "google-ai", "google-vertex", "google-generative-ai", "vertex", "gemini":
 			return "gemini"
 		case "deepseek":
 			return "deepseek"
-		case "moonshot", "moonshotai", "kimi":
+		case "moonshot", "moonshotai", "moonshotai-cn", "kimi", "kimi-for-coding":
 			return "moonshot"
-		case "zhipu", "zhipuai", "z-ai", "zai", "bigmodel":
+		case "zhipu", "zhipuai", "zhipuai-coding-plan", "z-ai", "zai", "zai-coding-plan", "bigmodel":
 			return "zhipu"
-		case "bailian", "dashscope", "alibaba", "qwen":
+		case "bailian", "dashscope", "alibaba", "alibaba-cn", "alibaba-coding-plan", "alibaba-coding-plan-cn", "qwen":
 			return "bailian"
+		}
+	}
+	// 3b. OpenCode hosting/gateway provider prefix fallback (only for provider/model refs
+	//     when neither the model name nor a first-party vendor segment matched).
+	if strings.Contains(lowVal, "/") {
+		for _, seg := range segs {
+			switch seg {
+			case "groq":
+				return "groq"
+			case "siliconflow", "siliconflow-cn":
+				return "siliconflow"
+			case "ollama", "ollama-cloud":
+				return "ollama"
+			case "openrouter":
+				return "openrouter"
+			}
 		}
 	}
 	return ""
@@ -1276,6 +1293,16 @@ func fallbackAgentModels(kind string) []agentModelChoice {
 // on the host that can be read strictly over SFTP without running remote commands.
 func agentKindCanSFTPRefresh(kind string) bool {
 	return kind == "codex" || kind == "devin"
+}
+
+// agentKindCanExecRefresh reports whether kind supports refreshing its model
+// list via the reviewed remote CLI command reused from the conversation picker.
+func agentKindCanExecRefresh(kind string) bool {
+	return kind == "opencode" || kind == "agy"
+}
+
+func agentKindCanRefresh(kind string) bool {
+	return agentKindCanSFTPRefresh(kind) || agentKindCanExecRefresh(kind)
 }
 
 // parseCodexModelsCacheLenient extracts visible models from Codex's on-disk
@@ -1430,6 +1457,36 @@ func devinChoicesFromCatalog(cat devinModelCatalog) []agentModelChoice {
 	})
 }
 
+func opencodeChoicesFromModels(models []ocModelItem, provs map[string]bool) []agentModelChoice {
+	if len(models) == 0 {
+		return []agentModelChoice{}
+	}
+	choices := buildAgentModelChoices("opencode", func(add func(val, label, desc string)) {
+		for _, o := range ocModelOpts(models, provs, ocSessionRef{}) {
+			add(o.Label, o.Label, o.Desc)
+		}
+	})
+	for i := range choices {
+		if choices[i].Provider == "" && choices[i].Desc != "" {
+			choices[i].Provider = inferModelProvider(choices[i].Value, choices[i].Desc)
+		}
+	}
+	return choices
+}
+
+func agyChoicesFromGroups(groups []agyModelGroup) []agentModelChoice {
+	if len(groups) == 0 {
+		return []agentModelChoice{}
+	}
+	return buildAgentModelChoices("agy", func(add func(val, label, desc string)) {
+		for _, g := range groups {
+			for _, v := range g.variants {
+				add(v.id, v.display, v.id)
+			}
+		}
+	})
+}
+
 // cachedAgentModels returns the last cached model options for (hostID, kind)
 // from in-memory / SQLite caches without issuing any SSH command.
 func (s *Server) cachedAgentModels(ctx context.Context, hostID int64, kind string) []agentModelChoice {
@@ -1543,9 +1600,7 @@ func (s *Server) cachedAgentModels(ctx context.Context, hostID int64, kind strin
 			}
 		}
 		if len(models) > 0 {
-			for _, o := range ocModelOpts(models, provs, ocSessionRef{}) {
-				add(o.Label, o.Label, o.Desc)
-			}
+			return opencodeChoicesFromModels(models, provs)
 		}
 
 	case "agy":
@@ -1562,10 +1617,8 @@ func (s *Server) cachedAgentModels(ctx context.Context, hostID int64, kind strin
 				}
 			}
 		}
-		for _, g := range groups {
-			for _, v := range g.variants {
-				add(v.id, v.display, v.id)
-			}
+		if len(groups) > 0 {
+			return agyChoicesFromGroups(groups)
 		}
 
 	case "devin":
@@ -1813,10 +1866,63 @@ func (s *Server) refreshAgentModelsViaSFTP(ctx context.Context, sess *term.Sessi
 	return false, "unsupported", nil
 }
 
+func classifyExecModelRefreshError(err error) string {
+	var exitErr *sshx.ExitError
+	switch {
+	case errors.As(err, &exitErr) && exitErr.Status == 127:
+		return "command_not_found"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, sshx.ErrBusy):
+		return "ssh_channels_busy"
+	case errors.Is(err, errAgyModelsEmpty), errors.Is(err, errOCModelsEmpty):
+		return "empty"
+	case errors.Is(err, errAgyModelsParseFailed), errors.Is(err, errOCModelsParseFailed):
+		return "parse_failed"
+	default:
+		return "exec_failed"
+	}
+}
+
+// refreshAgentModelsViaExec refreshes Antigravity or OpenCode model lists by
+// reusing the conversation model picker's reviewed remote commands, parsers,
+// per-host singleflight, in-memory cache, and SQLite persistence.
+func (s *Server) refreshAgentModelsViaExec(ctx context.Context, sess *term.Session, kind string) (bool, string, []agentModelChoice) {
+	if sess == nil || sess.HostID <= 0 || sess.Client() == nil || !agentKindCanExecRefresh(kind) {
+		return false, "unsupported", nil
+	}
+	switch kind {
+	case "agy":
+		groups, err := s.fetchAgyModels(ctx, sess, true)
+		if err != nil {
+			return false, classifyExecModelRefreshError(err), nil
+		}
+		choices := agyChoicesFromGroups(groups)
+		if len(choices) == 0 {
+			return false, "empty", nil
+		}
+		return true, "", choices
+
+	case "opencode":
+		models, provs, err := s.ocFetchModelsFresh(ctx, sess, true)
+		if err != nil {
+			return false, classifyExecModelRefreshError(err), nil
+		}
+		choices := opencodeChoicesFromModels(models, provs)
+		if len(choices) == 0 {
+			return false, "empty", nil
+		}
+		return true, "", choices
+	}
+	return false, "unsupported", nil
+}
+
 // GET /api/sessions/{id}/agent-models?kind=<kind>[&refresh=1]
 // Returns the last cached model options for the session's host and agent kind
-// without issuing any SSH command. When refresh=1 is passed for kinds that have
-// a local on-disk model cache (codex, devin), reads the file over SFTP only.
+// without issuing any SSH command. When refresh=1 is passed:
+//   - codex, devin: read the CLI's local on-disk model cache over SFTP only.
+//   - opencode, agy: run the reviewed remote model-list command reused from the
+//     conversation model switcher (with per-host singleflight and SQLite cache).
 func (s *Server) apiAgentModels(w http.ResponseWriter, r *http.Request) {
 	sess, ok := s.runningSession(w, r)
 	if !ok {
@@ -1827,13 +1933,17 @@ func (s *Server) apiAgentModels(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid agent kind")
 		return
 	}
-	canRefresh := agentKindCanSFTPRefresh(kind)
+	canRefresh := agentKindCanRefresh(kind)
 	wantRefresh := r.URL.Query().Get("refresh") == "1"
 	var refreshed bool
 	var refreshErr string
 	var models []agentModelChoice
 	if wantRefresh && canRefresh {
-		refreshed, refreshErr, models = s.refreshAgentModelsViaSFTP(r.Context(), sess, kind)
+		if agentKindCanSFTPRefresh(kind) {
+			refreshed, refreshErr, models = s.refreshAgentModelsViaSFTP(r.Context(), sess, kind)
+		} else if agentKindCanExecRefresh(kind) {
+			refreshed, refreshErr, models = s.refreshAgentModelsViaExec(r.Context(), sess, kind)
+		}
 	}
 	if !refreshed || len(models) == 0 {
 		models = s.cachedAgentModels(r.Context(), sess.HostID, kind)

@@ -382,6 +382,10 @@ var (
 	agyModelsFlight  = map[int64]*agyModelFlightCall{}
 	agyModelFronts   sync.Map // modelFrontKey → time.Time
 
+	agyModelsFetchTimeout   = 20 * time.Second
+	errAgyModelsEmpty       = errors.New("agy models returned empty output")
+	errAgyModelsParseFailed = errors.New("agy models output could not be parsed")
+
 	agySettingsMu  sync.Mutex
 	agySettingsSem = map[int64]chan struct{}{}
 )
@@ -518,28 +522,32 @@ func (s *Server) fetchAgyModels(ctx context.Context, sess *term.Session, fresh b
 			agyModelsCacheMu.Unlock()
 			close(call.done)
 		}()
-		mctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		mctx, cancel := context.WithTimeout(context.Background(), agyModelsFetchTimeout)
 		defer cancel()
-		var await time.Duration
-		if !fresh {
-			await = 2 * time.Second
-		}
-		res, err := sshx.Exec(mctx, sess.Client(), agyModelsCommand, 128<<10, sshx.ExecOptions{Interactive: !fresh, AwaitSlot: await})
+		res, err := sshx.Exec(mctx, sess.Client(), agyModelsCommand, 128<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 		out := res.Out
 		if err != nil {
 			call.err = err
 			return
 		}
+		if len(bytes.TrimSpace(out)) == 0 {
+			call.err = errAgyModelsEmpty
+			return
+		}
 		groups := parseAgyModels(string(out))
 		if len(groups) == 0 {
-			call.err = errors.New("agy models returned no models")
+			call.err = errAgyModelsParseFailed
+			return
+		}
+		if len(agyChoicesFromGroups(groups)) == 0 {
+			call.err = errAgyModelsEmpty
 			return
 		}
 		now := time.Now()
 		agyModelsCacheMu.Lock()
 		agyModelsCache[key] = agyModelCacheEntry{groups: groups, at: now}
 		agyModelsCacheMu.Unlock()
-		if s.store != nil {
+		if s.store != nil && key > 0 {
 			if raw, merr := marshalAgyGroups(groups); merr == nil {
 				_ = s.store.PutModelList(context.Background(), agyModelStoreKey(key), now.Unix(), raw)
 			}

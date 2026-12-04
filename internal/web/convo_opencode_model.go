@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -42,6 +43,10 @@ var (
 	errOCPickerStuck = errors.New("could not close OpenCode's model picker; please check the terminal")
 	errOCDialogOpen  = errors.New("a picker or dialog is open in the terminal: close it first")
 
+	ocModelsFetchTimeout   = 10 * time.Second
+	errOCModelsEmpty       = errors.New("opencode api /api/model returned no models")
+	errOCModelsParseFailed = errors.New("opencode api /api/model output could not be parsed")
+
 	ocColSplitRe    = regexp.MustCompile(`\s{2,}`)
 	ocHeaderModelRe = regexp.MustCompile(`(?i)\b(?:select|switch)\s+model\b`)
 	ocHeaderEscRe   = regexp.MustCompile(`(?i)(?:^|\s{2,})esc(?:\s|$)`)
@@ -75,10 +80,21 @@ func ocModelStoreKey(hostID int64) string {
 	return "opencode:" + strconv.FormatInt(hostID, 10)
 }
 
+type ocModelFlightCall struct {
+	done      chan struct{}
+	models    []ocModelItem
+	providers map[string]bool
+	err       error
+}
+
 var ocModelCache = struct {
-	mu sync.Mutex
-	m  map[int64]ocModelCacheEntry
-}{m: map[int64]ocModelCacheEntry{}}
+	mu     sync.Mutex
+	m      map[int64]ocModelCacheEntry
+	flight map[int64]*ocModelFlightCall
+}{
+	m:      map[int64]ocModelCacheEntry{},
+	flight: map[int64]*ocModelFlightCall{},
+}
 
 func ocAPICommand(method, path, body string) string {
 	cmd := `PATH="$HOME/.opencode/bin:$HOME/.local/bin:$HOME/bin:/usr/local/bin:$PATH" opencode api ` +
@@ -143,8 +159,19 @@ func parseOpenCodeProvidersInfo(raw []byte) (map[string]bool, map[string]string)
 }
 
 func parseOpenCodeModels(raw []byte) []ocModelItem {
+	models, err := parseOpenCodeModelsStrict(raw)
+	if err != nil {
+		return nil
+	}
+	return models
+}
+
+func parseOpenCodeModelsStrict(raw []byte) ([]ocModelItem, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, errOCModelsEmpty
+	}
 	var wrap struct {
-		Data []struct {
+		Data *[]struct {
 			ID         string `json:"id"`
 			ProviderID string `json:"providerID"`
 			Name       string `json:"name"`
@@ -153,12 +180,13 @@ func parseOpenCodeModels(raw []byte) []ocModelItem {
 			} `json:"variants"`
 		} `json:"data"`
 	}
-	if json.Unmarshal(raw, &wrap) != nil {
-		return nil
+	if json.Unmarshal(raw, &wrap) != nil || wrap.Data == nil {
+		return nil, errOCModelsParseFailed
 	}
-	out := make([]ocModelItem, 0, len(wrap.Data))
+	rows := *wrap.Data
+	out := make([]ocModelItem, 0, len(rows))
 	seen := map[string]bool{}
-	for _, m := range wrap.Data {
+	for _, m := range rows {
 		if m.ID == "" || m.ProviderID == "" {
 			continue
 		}
@@ -181,7 +209,10 @@ func parseOpenCodeModels(raw []byte) []ocModelItem {
 			Variants:   vars,
 		})
 	}
-	return out
+	if len(out) == 0 {
+		return nil, errOCModelsEmpty
+	}
+	return out, nil
 }
 
 type ocSessionRef struct {
@@ -302,42 +333,90 @@ func ocModelOpts(models []ocModelItem, providers map[string]bool, cur ocSessionR
 }
 
 func (s *Server) ocFetchModels(ctx context.Context, sess *term.Session) ([]ocModelItem, map[string]bool, error) {
+	return s.ocFetchModelsFresh(ctx, sess, false)
+}
+
+func (s *Server) ocFetchModelsFresh(ctx context.Context, sess *term.Session, fresh bool) ([]ocModelItem, map[string]bool, error) {
+	key := sess.HostID
+	if !fresh {
+		ocModelCache.mu.Lock()
+		ent, ok := ocModelCache.m[key]
+		ocModelCache.mu.Unlock()
+		if ok && time.Since(ent.at) < ocModelCacheTTL && len(ent.models) > 0 {
+			return ent.models, ent.providers, nil
+		}
+	}
+	// Singleflight per host so concurrent conversation picker / new-agent dialog
+	// fetches share one `opencode api GET /api/model` + `/api/provider` call.
 	ocModelCache.mu.Lock()
-	ent, ok := ocModelCache.m[sess.HostID]
+	if call, ok := ocModelCache.flight[key]; ok {
+		ocModelCache.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.models, call.providers, call.err
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
+	}
+	call := &ocModelFlightCall{done: make(chan struct{})}
+	ocModelCache.flight[key] = call
 	ocModelCache.mu.Unlock()
-	if ok && time.Since(ent.at) < ocModelCacheTTL && len(ent.models) > 0 {
-		return ent.models, ent.providers, nil
-	}
-	mctx, mcancel := context.WithTimeout(ctx, 10*time.Second)
-	defer mcancel()
-	mRes, err := sshx.Exec(mctx, sess.Client(), ocAPICommand("GET", "/api/model", ""), 2<<20, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
-	if err != nil {
-		return nil, nil, err
-	}
-	models := parseOpenCodeModels(mRes.Out)
-	pRes, perr := sshx.Exec(mctx, sess.Client(), ocAPICommand("GET", "/api/provider", ""), 256<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
-	var provs map[string]bool
-	var provNames map[string]string
-	if perr == nil {
-		provs, provNames = parseOpenCodeProvidersInfo(pRes.Out)
-	}
-	if len(models) > 0 {
+
+	go func() {
+		defer func() {
+			ocModelCache.mu.Lock()
+			if ocModelCache.flight[key] == call {
+				delete(ocModelCache.flight, key)
+			}
+			ocModelCache.mu.Unlock()
+			close(call.done)
+		}()
+		mctx, mcancel := context.WithTimeout(context.Background(), ocModelsFetchTimeout)
+		defer mcancel()
+		mRes, err := sshx.Exec(mctx, sess.Client(), ocAPICommand("GET", "/api/model", ""), 2<<20, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		if err != nil {
+			call.err = err
+			return
+		}
+		models, parseErr := parseOpenCodeModelsStrict(mRes.Out)
+		if parseErr != nil {
+			call.err = parseErr
+			return
+		}
+		pRes, perr := sshx.Exec(mctx, sess.Client(), ocAPICommand("GET", "/api/provider", ""), 256<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		var provs map[string]bool
+		var provNames map[string]string
+		if perr == nil {
+			provs, provNames = parseOpenCodeProvidersInfo(pRes.Out)
+		}
+		if len(opencodeChoicesFromModels(models, provs)) == 0 {
+			call.err = errOCModelsEmpty
+			return
+		}
 		now := time.Now()
 		ocModelCache.mu.Lock()
-		ocModelCache.m[sess.HostID] = ocModelCacheEntry{at: now, providers: provs, providerNames: provNames, models: models}
+		ocModelCache.m[key] = ocModelCacheEntry{at: now, providers: provs, providerNames: provNames, models: models}
 		ocModelCache.mu.Unlock()
-		if s.store != nil && sess.HostID > 0 {
+		if s.store != nil && key > 0 {
 			var pList []string
 			for p := range provs {
 				pList = append(pList, p)
 			}
 			slices.Sort(pList)
 			if raw, jerr := json.Marshal(storedOCModelCache{Providers: pList, ProviderNames: provNames, Models: models}); jerr == nil {
-				_ = s.store.PutModelList(context.WithoutCancel(ctx), ocModelStoreKey(sess.HostID), now.Unix(), raw)
+				_ = s.store.PutModelList(context.Background(), ocModelStoreKey(key), now.Unix(), raw)
 			}
 		}
+		call.models = models
+		call.providers = provs
+	}()
+
+	select {
+	case <-call.done:
+		return call.models, call.providers, call.err
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
 	}
-	return models, provs, nil
 }
 
 func (s *Server) ocProviderName(ctx context.Context, hostID int64, providerID string) string {

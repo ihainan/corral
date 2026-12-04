@@ -410,34 +410,64 @@ export function inferModelProvider(value: string, label?: string): LlmPresetId |
     const fromLabel = matchModelFamily(label)
     if (fromLabel) return fromLabel
   }
-  for (const seg of val.toLowerCase().split('/')) {
+  const lowVal = val.toLowerCase()
+  const segs = lowVal.split('/')
+  for (const seg of segs) {
     switch (seg) {
       case 'anthropic':
+      case 'google-vertex-anthropic':
+      case 'claude':
         return 'anthropic'
       case 'openai':
+      case 'azure-openai':
         return 'openai'
       case 'google':
       case 'google-ai':
       case 'google-vertex':
+      case 'google-generative-ai':
+      case 'vertex':
       case 'gemini':
         return 'gemini'
       case 'deepseek':
         return 'deepseek'
       case 'moonshot':
       case 'moonshotai':
+      case 'moonshotai-cn':
       case 'kimi':
+      case 'kimi-for-coding':
         return 'moonshot'
       case 'zhipu':
       case 'zhipuai':
+      case 'zhipuai-coding-plan':
       case 'z-ai':
       case 'zai':
+      case 'zai-coding-plan':
       case 'bigmodel':
         return 'zhipu'
       case 'bailian':
       case 'dashscope':
       case 'alibaba':
+      case 'alibaba-cn':
+      case 'alibaba-coding-plan':
+      case 'alibaba-coding-plan-cn':
       case 'qwen':
         return 'bailian'
+    }
+  }
+  if (lowVal.includes('/')) {
+    for (const seg of segs) {
+      switch (seg) {
+        case 'groq':
+          return 'groq'
+        case 'siliconflow':
+        case 'siliconflow-cn':
+          return 'siliconflow'
+        case 'ollama':
+        case 'ollama-cloud':
+          return 'ollama'
+        case 'openrouter':
+          return 'openrouter'
+      }
     }
   }
   return null
