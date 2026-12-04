@@ -1454,7 +1454,10 @@ func (n *Notifier) push(ctx context.Context, s *store.PushSubscription, payload 
 	if note.Quiet {
 		urgency = webpush.UrgencyNormal
 	}
-	return webpush.SendNotificationWithContext(ctx, payload, &webpush.Subscription{
+	// The library pads by appending to the message it is given: capped at its
+	// length, it must copy, and the registrations of one user (pushed at once,
+	// sharing this payload) never write into the same array.
+	return webpush.SendNotificationWithContext(ctx, payload[:len(payload):len(payload)], &webpush.Subscription{
 		Endpoint: s.Endpoint, Keys: webpush.Keys{P256dh: s.P256dh, Auth: s.Auth},
 	}, &webpush.Options{
 		HTTPClient: n.http, Subscriber: n.subscriber, VAPIDPublicKey: n.vapidPublic, VAPIDPrivateKey: n.vapidPrivate,
