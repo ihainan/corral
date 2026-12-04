@@ -39,7 +39,6 @@ export interface SettingsSubDef {
   id: SettingsSubId
   labelKey: I18nKey
   keywords: string
-  desktopOnly?: boolean
 }
 
 export interface SettingsItemDef {
@@ -48,7 +47,55 @@ export interface SettingsItemDef {
   sub?: SettingsSubId
   labelKey: I18nKey
   keywords: string
-  desktopOnly?: boolean
+}
+
+export interface SettingsVisibility {
+  isMac: boolean
+  oidcEnabled: boolean
+  chimeOn?: boolean
+  notifySubagentsOn?: boolean
+  keybarOn?: boolean
+  pushEnabled?: boolean
+}
+
+const DEFAULT_VISIBILITY: Required<SettingsVisibility> = {
+  isMac: true,
+  oidcEnabled: true,
+  chimeOn: true,
+  notifySubagentsOn: true,
+  keybarOn: true,
+  pushEnabled: true,
+}
+
+/**
+ * Single source of truth for whether a personal setting item is rendered AND
+ * searchable under the current platform / server / preference state.
+ *
+ * Note: Keyboard settings (optionIsMeta, shortcuts, keysFirst, composerEnter)
+ * are NOT gated by pointer: coarse because iPad + external keyboard users still
+ * report pointer: coarse while actively using these settings.
+ */
+export function isSettingItemVisible(itemId: string, vis?: Partial<SettingsVisibility>): boolean {
+  const v = { ...DEFAULT_VISIBILITY, ...vis }
+  switch (itemId) {
+    case 'optionIsMeta':
+      return v.isMac
+    case 'sso':
+      return v.oidcEnabled
+    case 'chimeTone':
+      return v.chimeOn
+    case 'notifySubagentDelay':
+      return v.notifySubagentsOn
+    case 'tapKeyboard':
+      return v.keybarOn
+    case 'pushDevice':
+    case 'notifyNeeds':
+    case 'notifyFailed':
+    case 'notifyDone':
+      return v.pushEnabled
+    default:
+      return true
+  }
 }
 
 export interface SettingsLinkDef {
@@ -100,7 +147,7 @@ export const SETTINGS_CATS: SettingsCatDef[] = [
     id: 'terminal',
     group: 'terminal',
     labelKey: 'settings.cat.terminal',
-    keywords: 'terminal theme scheme color font size webgl gpu screen reader clipboard option meta alt 终端 配色 字号 字体 渲染 剪贴板 读屏',
+    keywords: 'terminal theme scheme color font size webgl gpu screen reader clipboard 终端 配色 字号 字体 渲染 剪贴板 读屏',
     iconKey: 'terminal',
   },
   {
@@ -114,7 +161,7 @@ export const SETTINGS_CATS: SettingsCatDef[] = [
     id: 'account',
     group: 'account',
     labelKey: 'settings.cat.account',
-    keywords: 'account profile avatar display name password sso oidc 2fa totp two step sign out logout 账户 账号 头像 个人资料 显示名称 密码 登录 单点登录 两步验证 退出',
+    keywords: 'account profile avatar display name password 2fa totp two step sign out logout 账户 账号 头像 个人资料 显示名称 密码 登录 两步验证 退出',
     iconKey: 'user',
   },
   {
@@ -132,7 +179,6 @@ export const SETTINGS_SUBPAGES: SettingsSubDef[] = [
     id: 'shortcuts',
     labelKey: 'settings.sub.shortcuts',
     keywords: 'shortcuts hotkeys keyboard palette search sidebar switch rail 快捷键 热键 命令面板 筛选 切换',
-    desktopOnly: true,
   },
   {
     cat: 'general',
@@ -156,7 +202,7 @@ export const SETTINGS_SUBPAGES: SettingsSubDef[] = [
     cat: 'notifications',
     id: 'advanced',
     labelKey: 'settings.sub.advanced',
-    keywords: 'advanced subagent delay terminal bells osc chime helper daemon corrald install hint herdr tmux 高级 子智能体 延迟 终端程序 提醒 响铃 辅助进程 提示 安装建议',
+    keywords: 'advanced subagent terminal bells osc chime helper daemon corrald install hint herdr tmux 高级 子智能体 终端程序 提醒 响铃 辅助进程 提示 安装建议',
   },
   {
     cat: 'notifications',
@@ -168,7 +214,7 @@ export const SETTINGS_SUBPAGES: SettingsSubDef[] = [
     cat: 'terminal',
     id: 'advanced',
     labelKey: 'settings.sub.advanced',
-    keywords: 'advanced webgl gpu render screen reader clipboard option meta alt 高级 渲染 读屏 剪贴板',
+    keywords: 'advanced webgl gpu render screen reader clipboard 高级 渲染 读屏 剪贴板',
   },
 ]
 
@@ -176,13 +222,13 @@ export const SETTINGS_ITEMS: SettingsItemDef[] = [
   // General
   { id: 'theme', cat: 'general', labelKey: 'settings.theme', keywords: 'theme dark light system appearance 主题 深色 浅色 跟随系统 外观' },
   { id: 'language', cat: 'general', labelKey: 'settings.language', keywords: 'language chinese english 中文 英文 语言' },
-  { id: 'shortcuts', cat: 'general', sub: 'shortcuts', labelKey: 'settings.sub.shortcuts', keywords: 'shortcuts hotkeys cmd ctrl alt palette sidebar switch rail 快捷键 命令面板 筛选 切换 侧栏', desktopOnly: true },
-  { id: 'keysFirst', cat: 'general', sub: 'advanced', labelKey: 'settings.general.keysFirst', keywords: 'keys first focus terminal corral alt ctrl+p 终端获得焦点 终端优先 应用优先', desktopOnly: true },
+  { id: 'shortcuts', cat: 'general', sub: 'shortcuts', labelKey: 'settings.sub.shortcuts', keywords: 'shortcuts hotkeys cmd ctrl alt palette sidebar switch rail 快捷键 命令面板 筛选 切换 侧栏' },
+  { id: 'keysFirst', cat: 'general', sub: 'advanced', labelKey: 'settings.general.keysFirst', keywords: 'keys first focus terminal corral alt ctrl+p 终端获得焦点 终端优先 应用优先' },
   { id: 'confirmLeave', cat: 'general', sub: 'advanced', labelKey: 'settings.confirmLeave', keywords: 'confirm leave close refresh tab cmd+w ctrl+w 关闭 刷新 确认 离开 误关' },
   { id: 'notices', cat: 'general', sub: 'about', labelKey: 'settings.notices', keywords: 'third party notices license open source about 第三方声明 关于 开源 许可' },
 
   // Chat
-  { id: 'composerEnter', cat: 'chat', labelKey: 'settings.composerEnter', keywords: 'composer enter send newline shift+enter 输入框 回车 发送 换行', desktopOnly: true },
+  { id: 'composerEnter', cat: 'chat', labelKey: 'settings.composerEnter', keywords: 'composer enter send newline shift+enter 输入框 回车 发送 换行' },
   { id: 'translate', cat: 'chat', labelKey: 'settings.translate', keywords: 'translate thinking thought summarize model api key aux llm 思考 翻译 总结 摘要 辅助模型 密钥' },
   { id: 'sidebarGroup', cat: 'chat', sub: 'sidebar', labelKey: 'convo.order.groupBy', keywords: 'sidebar group status project session 侧栏 分组 状态 项目 会话' },
   { id: 'sidebarSort', cat: 'chat', sub: 'sidebar', labelKey: 'convo.order.sortBy', keywords: 'sidebar sort recent smart name 侧栏 排序 最近 智能 名称' },
@@ -208,7 +254,7 @@ export const SETTINGS_ITEMS: SettingsItemDef[] = [
   // Terminal
   { id: 'termTheme', cat: 'terminal', labelKey: 'settings.termTheme', keywords: 'terminal theme scheme color palette 终端 配色 主题' },
   { id: 'fontSize', cat: 'terminal', labelKey: 'settings.fontSize', keywords: 'font size px pt 12 13 14 16 18 字号 字体 大小' },
-  { id: 'optionIsMeta', cat: 'terminal', sub: 'advanced', labelKey: 'settings.optionIsMeta', keywords: 'option meta alt mac keyboard 键', desktopOnly: true },
+  { id: 'optionIsMeta', cat: 'terminal', sub: 'advanced', labelKey: 'settings.optionIsMeta', keywords: 'option meta alt mac keyboard 键' },
   { id: 'webgl', cat: 'terminal', sub: 'advanced', labelKey: 'settings.webgl', keywords: 'webgl gpu render terminal 渲染 加速' },
   { id: 'remoteClipboard', cat: 'terminal', sub: 'advanced', labelKey: 'settings.remoteClipboard', keywords: 'remote clipboard osc52 copy tmux 剪贴板 复制' },
   { id: 'screenReader', cat: 'terminal', sub: 'advanced', labelKey: 'settings.screenReader', keywords: 'screen reader accessibility a11y 读屏 朗读 无障碍' },
@@ -339,7 +385,7 @@ export function filterSettingsNav(opts: {
   query: string
   isAdmin: boolean
   hasRecordings: boolean
-  coarse?: boolean
+  visibility?: Partial<SettingsVisibility>
 }): {
   cats: SettingsCatDef[]
   links: SettingsLinkDef[]
@@ -365,7 +411,7 @@ export function filterSettingsNav(opts: {
 
   const items = q
     ? SETTINGS_ITEMS.filter((item) => {
-        if (opts.coarse && item.desktopOnly) return false
+        if (!isSettingItemVisible(item.id, opts.visibility)) return false
         const subDef = item.sub ? getSubpageDef(item.cat, item.sub) : null
         return (
           t(item.labelKey).toLowerCase().includes(q) ||

@@ -75,7 +75,7 @@ const linkPolicy = await import(linkPolicyUrl)
   assert.equal(linkPolicy.isAppRoutePath('/settings/notifications/webhook'), true)
 }
 
-// 3. Search locates items inside subpages (zh-CN and en) and respects touch desktopOnly filtering.
+// 3. Search locates items inside subpages (zh-CN and en) and matches actual rendering visibility.
 {
   i18n.setLang('zh-CN')
 
@@ -95,17 +95,45 @@ const linkPolicy = await import(linkPolicyUrl)
   const noticesRes = settingsNav.filterSettingsNav({ query: '第三方声明', isAdmin: false, hasRecordings: false })
   assert.ok(noticesRes.items.some((it) => it.cat === 'general' && it.sub === 'about' && it.id === 'notices'), '第三方声明 search locates general/about')
 
-  // Desktop vs touch filtering for desktopOnly items (shortcuts, keysFirst, composerEnter, optionIsMeta).
-  const scDesktop = settingsNav.filterSettingsNav({ query: '快捷键', isAdmin: false, hasRecordings: false, coarse: false })
-  assert.ok(scDesktop.items.some((it) => it.cat === 'general' && it.sub === 'shortcuts'), 'desktop search finds general/shortcuts')
-  const scTouch = settingsNav.filterSettingsNav({ query: '快捷键', isAdmin: false, hasRecordings: false, coarse: true })
-  assert.equal(scTouch.items.some((it) => it.sub === 'shortcuts'), false, 'touch search omits desktopOnly shortcuts subpage')
+  // Keyboard settings (shortcuts, keysFirst, composerEnter) remain visible regardless of pointer type
+  // so iPad + external keyboard users can still configure them.
+  assert.equal(settingsNav.isSettingItemVisible('shortcuts', { isMac: true, oidcEnabled: false }), true)
+  assert.equal(settingsNav.isSettingItemVisible('keysFirst', { isMac: false, oidcEnabled: false }), true)
+  assert.equal(settingsNav.isSettingItemVisible('composerEnter', { isMac: false, oidcEnabled: false }), true)
+  const scRes = settingsNav.filterSettingsNav({ query: '快捷键', isAdmin: false, hasRecordings: false, visibility: { isMac: true, oidcEnabled: false } })
+  assert.ok(scRes.items.some((it) => it.cat === 'general' && it.sub === 'shortcuts'), 'search finds general/shortcuts')
+
+  // Platform visibility: optionIsMeta only shown/searchable on Mac/iPad (isMac=true).
+  const optMac = settingsNav.filterSettingsNav({ query: 'Option', isAdmin: false, hasRecordings: false, visibility: { isMac: true, oidcEnabled: false } })
+  assert.ok(optMac.items.some((it) => it.id === 'optionIsMeta' && it.cat === 'terminal' && it.sub === 'advanced'), 'Mac/iPad search finds optionIsMeta')
+  const optNonMac = settingsNav.filterSettingsNav({ query: 'Option', isAdmin: false, hasRecordings: false, visibility: { isMac: false, oidcEnabled: false } })
+  assert.equal(optNonMac.items.some((it) => it.id === 'optionIsMeta'), false, 'Windows/Linux search hides optionIsMeta')
+  assert.equal(optNonMac.cats.some((c) => c.id === 'terminal'), false, 'Windows/Linux Option search does not falsely match terminal category')
+
+  // Server config visibility: SSO only shown/searchable when OIDC is enabled.
+  const ssoOn = settingsNav.filterSettingsNav({ query: '单点登录', isAdmin: false, hasRecordings: false, visibility: { isMac: true, oidcEnabled: true } })
+  assert.ok(ssoOn.items.some((it) => it.id === 'sso' && it.cat === 'account'), 'OIDC enabled search finds sso')
+  const ssoOff = settingsNav.filterSettingsNav({ query: '单点登录', isAdmin: false, hasRecordings: false, visibility: { isMac: true, oidcEnabled: false } })
+  assert.equal(ssoOff.items.some((it) => it.id === 'sso'), false, 'OIDC disabled search hides sso')
+  assert.equal(ssoOff.cats.some((c) => c.id === 'account'), false, 'OIDC disabled search does not falsely match account category')
+
+  // Dependent preference visibility: hidden sub-controls are omitted from search.
+  const chimeToneOff = settingsNav.filterSettingsNav({ query: '音色', isAdmin: false, hasRecordings: false, visibility: { isMac: true, oidcEnabled: false, chimeOn: false } })
+  assert.equal(chimeToneOff.items.some((it) => it.id === 'chimeTone'), false, 'chimeTone hidden when chime is off')
+  const delayOff = settingsNav.filterSettingsNav({ query: '延迟', isAdmin: false, hasRecordings: false, visibility: { isMac: true, oidcEnabled: false, notifySubagentsOn: false } })
+  assert.equal(delayOff.items.length, 0, 'notifySubagentDelay and sibling items do not match 延迟 when subagent notifications are off')
+  const tapOff = settingsNav.filterSettingsNav({ query: '轻点', isAdmin: false, hasRecordings: false, visibility: { isMac: true, oidcEnabled: false, keybarOn: false } })
+  assert.equal(tapOff.items.some((it) => it.id === 'tapKeyboard'), false, 'tapKeyboard hidden when keybar is off')
+  const pushOff = settingsNav.filterSettingsNav({ query: '需要操作', isAdmin: false, hasRecordings: false, visibility: { isMac: true, oidcEnabled: false, pushEnabled: false } })
+  assert.equal(pushOff.items.some((it) => it.id === 'notifyNeeds'), false, 'push preference rows hidden when server push is disabled')
 
   i18n.setLang('en')
   const enWebhook = settingsNav.filterSettingsNav({ query: 'webhook', isAdmin: false, hasRecordings: false })
   assert.ok(enWebhook.items.some((it) => it.cat === 'notifications' && it.sub === 'webhook'), 'en search finds notifications/webhook')
   const enClipboard = settingsNav.filterSettingsNav({ query: 'clipboard', isAdmin: false, hasRecordings: false })
   assert.ok(enClipboard.items.some((it) => it.cat === 'terminal' && it.sub === 'advanced' && it.id === 'remoteClipboard'), 'en search finds terminal/advanced clipboard')
+  const enSsoOff = settingsNav.filterSettingsNav({ query: 'oidc', isAdmin: false, hasRecordings: false, visibility: { isMac: false, oidcEnabled: false } })
+  assert.equal(enSsoOff.items.length, 0, 'en OIDC search returns nothing when OIDC is disabled')
 }
 
 // 4. Font size quick-select presets.
@@ -144,24 +172,71 @@ const linkPolicy = await import(linkPolicyUrl)
   }
 }
 
-// 6. Webhook prefix matching and Bark preset availability.
+// 6. Webhook prefix matching (shared Go/frontend test table) and Bark preset resolution.
 {
-  assert.equal(presets.matchesWebhookPrefix('https://api.day.app/abc123', 'https://api.day.app/'), true)
-  assert.equal(presets.matchesWebhookPrefix('https://api.day.app/abc123', 'https://api.day.app'), true)
-  assert.equal(presets.matchesWebhookPrefix('https://api.day.app.evil.com/abc', 'https://api.day.app/'), false)
-  assert.equal(presets.matchesWebhookPrefix('http://api.day.app/abc', 'https://api.day.app/'), false)
-  assert.equal(presets.matchesWebhookPrefix('https://hooks.example.com/team/abc', 'https://hooks.example.com/team/'), true)
-  assert.equal(presets.matchesWebhookPrefix('https://hooks.example.com/teammate/abc', 'https://hooks.example.com/team/'), false)
+  const sharedCasesPath = fileURLToPath(new URL('../../internal/notify/testdata/webhook_prefix_cases.json', import.meta.url))
+  const sharedCases = JSON.parse(readFileSync(sharedCasesPath, 'utf8'))
+  assert.ok(Array.isArray(sharedCases) && sharedCases.length > 0, 'shared webhook prefix test table must not be empty')
+  for (const tc of sharedCases) {
+    const got = presets.matchesAnyWebhookPrefix(tc.url, tc.prefixes)
+    assert.equal(got, tc.allowed, `shared webhook case "${tc.name}": url=${tc.url} prefixes=${JSON.stringify(tc.prefixes)}`)
+  }
 
-  assert.equal(presets.isBarkWebhookAllowed([]), false, 'empty prefixes disables Bark preset')
-  assert.equal(presets.isBarkWebhookAllowed(['https://hooks.example.com/team/']), false, 'non-Bark prefix disables Bark preset')
-  assert.equal(presets.isBarkWebhookAllowed(['https://api.day.app']), true, 'Bark prefix without trailing slash enables Bark preset')
-  assert.equal(presets.isBarkWebhookAllowed(['https://api.day.app/']), true, 'Bark prefix with trailing slash enables Bark preset')
-  assert.equal(
-    presets.isBarkWebhookAllowed(['https://hooks.example.com/team/', 'https://api.day.app/']),
-    true,
-    'Bark preset enabled when api.day.app is among allowed prefixes',
+  // Bark preset resolution: whole-domain template vs exact device path vs explicit port mismatch.
+  assert.deepEqual(presets.resolveBarkWebhookPreset([]), {
+    available: false,
+    mode: 'unavailable',
+    fillUrl: null,
+    matchedPrefix: null,
+  })
+  assert.deepEqual(presets.resolveBarkWebhookPreset(['https://hooks.example.com/team/']), {
+    available: false,
+    mode: 'unavailable',
+    fillUrl: null,
+    matchedPrefix: null,
+  })
+  assert.deepEqual(presets.resolveBarkWebhookPreset(['https://api.day.app:443/']), {
+    available: false,
+    mode: 'unavailable',
+    fillUrl: null,
+    matchedPrefix: null,
+  })
+  assert.deepEqual(presets.resolveBarkWebhookPreset(['https://api.day.app']), {
+    available: true,
+    mode: 'template',
+    fillUrl: 'https://api.day.app/',
+    matchedPrefix: 'https://api.day.app/',
+  })
+  assert.deepEqual(presets.resolveBarkWebhookPreset(['https://api.day.app/']), {
+    available: true,
+    mode: 'template',
+    fillUrl: 'https://api.day.app/',
+    matchedPrefix: 'https://api.day.app/',
+  })
+  assert.deepEqual(presets.resolveBarkWebhookPreset(['https://api.day.app/my-real-device-key']), {
+    available: true,
+    mode: 'exact',
+    fillUrl: 'https://api.day.app/my-real-device-key',
+    matchedPrefix: 'https://api.day.app/my-real-device-key/',
+  })
+  assert.deepEqual(presets.resolveBarkWebhookPreset(['https://api.day.app/my-real-device-key/']), {
+    available: true,
+    mode: 'exact',
+    fillUrl: 'https://api.day.app/my-real-device-key',
+    matchedPrefix: 'https://api.day.app/my-real-device-key/',
+  })
+  assert.deepEqual(
+    presets.resolveBarkWebhookPreset(['https://api.day.app/my-real-device-key/', 'https://api.day.app/']),
+    {
+      available: true,
+      mode: 'template',
+      fillUrl: 'https://api.day.app/',
+      matchedPrefix: 'https://api.day.app/',
+    },
+    'whole-domain Bark prefix takes precedence over specific device path',
   )
+  assert.equal(presets.isBarkWebhookAllowed(['https://api.day.app/my-real-device-key']), true)
+  assert.equal(presets.isBarkWebhookAllowed(['https://api.day.app:443/']), false)
 }
 
 // 7. Source wiring checks: shared controls, mobile home category list, bottom admin links, CustomKeys dialog, zh-CN cleanup.
@@ -181,7 +256,10 @@ const linkPolicy = await import(linkPolicyUrl)
   const bottomAdminIdx = settingsSrc.indexOf('pageSections.map((sec) =>')
   assert.ok(homeListIdx > 0 && bottomAdminIdx > homeListIdx, 'mobile home renders category list above bottom admin/more sections')
   assert.ok(settingsSrc.includes('FONT_SIZE_PRESETS.map('), 'Settings.tsx renders terminal font size quick presets')
-  assert.ok(settingsSrc.includes('webhook-prefix-list') && settingsSrc.includes('isBarkWebhookAllowed'), 'Webhook subpage displays allowed prefixes and checks Bark availability')
+  assert.ok(settingsSrc.includes('webhook-prefix-list') && settingsSrc.includes('resolveBarkWebhookPreset'), 'Webhook subpage displays allowed prefixes and resolves Bark preset')
+  assert.ok(settingsSrc.includes("isSettingItemVisible('optionIsMeta', visibility)"), 'Settings.tsx renders optionIsMeta via shared visibility helper')
+  assert.ok(settingsSrc.includes("isSettingItemVisible('sso', visibility)"), 'Settings.tsx renders sso via shared visibility helper')
+  assert.equal(settingsSrc.includes('!coarse'), false, 'Settings.tsx does not hide keyboard settings behind !coarse')
 
   // CustomKeys dialog uses sheet modal, presets, and InfoTip syntax disclosure.
   assert.ok(customKeysSrc.includes('<Dialog') && customKeysSrc.includes('sheet') && customKeysSrc.includes('CUSTOM_KEY_PRESETS'), 'CustomKeys opens edit form in a sheet-capable Dialog with presets')

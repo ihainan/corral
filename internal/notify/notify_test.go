@@ -14,6 +14,7 @@ import (
 	mrand "math/rand"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -82,6 +83,35 @@ func TestAmbiguousWebhookPrefixesAreRejected(t *testing.T) {
 		if err == nil {
 			t.Errorf("prefix %q accepted", p)
 		}
+	}
+}
+
+func TestWebhookPrefixSharedCases(t *testing.T) {
+	raw, err := os.ReadFile("testdata/webhook_prefix_cases.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct {
+		Name     string   `json:"name"`
+		Prefixes []string `json:"prefixes"`
+		URL      string   `json:"url"`
+		Allowed  bool     `json:"allowed"`
+	}
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatal(err)
+	}
+	if len(cases) == 0 {
+		t.Fatal("shared webhook prefix cases must not be empty")
+	}
+	for _, tc := range cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			n, _ := newTestNotifier(t, Options{WebhookPrefixes: tc.Prefixes})
+			err := n.CheckWebhook(tc.URL)
+			got := err == nil
+			if got != tc.Allowed {
+				t.Fatalf("CheckWebhook(%q) with %v => allowed=%v (err=%v), want %v", tc.URL, tc.Prefixes, got, err, tc.Allowed)
+			}
+		})
 	}
 }
 

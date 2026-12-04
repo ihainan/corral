@@ -78,6 +78,7 @@ import {
   fullPageSettingsSections,
   getCatDef,
   getSubpageDef,
+  isSettingItemVisible,
   parseSettingsPath,
   SETTINGS_CATS,
   type SettingsCatId,
@@ -85,8 +86,9 @@ import {
   type SettingsItemDef,
   type SettingsLinkDef,
   type SettingsSubId,
+  type SettingsVisibility,
 } from './settingsNav'
-import { BARK_PRESET_TEMPLATE, FONT_SIZE_PRESETS, isBarkWebhookAllowed } from './settingsPresets'
+import { FONT_SIZE_PRESETS, resolveBarkWebhookPreset } from './settingsPresets'
 import { CurrentScheme, SchemeDialog, useCurrentSchemeName } from '../terminal/SchemePicker'
 import { TwoStepSetting } from './TwoStep'
 import { ssoErrorText } from './Auth'
@@ -129,26 +131,6 @@ function useDesktopSettings(): boolean {
     return () => mq.removeEventListener('change', on)
   }, [])
   return ok
-}
-
-function isTouchScreen(): boolean {
-  if (isCoarse()) return true
-  const hasTouch =
-    navigator.maxTouchPoints > 0 ||
-    'ontouchstart' in window ||
-    window.matchMedia('(any-pointer: coarse)').matches
-  return hasTouch && /iPhone|iPad|Android|Mobile/i.test(navigator.userAgent)
-}
-
-function useCoarsePointer(): boolean {
-  const [coarse, setCoarse] = useState(isTouchScreen)
-  useEffect(() => {
-    const mq = window.matchMedia('(pointer: coarse)')
-    const on = () => setCoarse(isTouchScreen())
-    mq.addEventListener('change', on)
-    return () => mq.removeEventListener('change', on)
-  }, [])
-  return coarse
 }
 
 export type { SettingsCatId, SettingsSubId } from './settingsNav'
@@ -642,19 +624,22 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
   const info = push.info
   const prefixes = info?.webhook_prefixes ?? []
   const webhooksEnabled = Boolean(info?.webhooks)
-  const barkAllowed = webhooksEnabled && isBarkWebhookAllowed(prefixes)
+  const barkPreset = webhooksEnabled
+    ? resolveBarkWebhookPreset(prefixes)
+    : { available: false as const, mode: 'unavailable' as const, fillUrl: null, matchedPrefix: null }
   const webhookTrimmed = webhookDraft.replace(/[\r\n]+/g, '').trim()
   const webhookDirty = webhookTrimmed !== prefs.webhook
 
   const applyBarkPreset = () => {
-    if (!barkAllowed) return
-    setWebhookDraft(BARK_PRESET_TEMPLATE)
+    if (!barkPreset.available) return
+    const nextUrl = barkPreset.fillUrl
+    setWebhookDraft(nextUrl)
     setWebhookErr('')
     requestAnimationFrame(() => {
       const el = inputRef.current
       if (!el) return
       el.focus()
-      el.setSelectionRange(BARK_PRESET_TEMPLATE.length, BARK_PRESET_TEMPLATE.length)
+      el.setSelectionRange(nextUrl.length, nextUrl.length)
     })
   }
 
@@ -696,7 +681,7 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
         </div>
       </section>
 
-      <section className="section">
+      <section className="section" data-setting-item={!info?.webhooks ? 'webhook' : undefined}>
         <h2>{t('push.webhookPresetsTitle')}</h2>
         <div className="settings-group">
           <Setting
@@ -704,8 +689,10 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
             icon={<BellRing {...ROW_ICON} />}
             className="webhook-bark-row"
             hint={
-              barkAllowed
-                ? t('push.webhookBarkDesc')
+              barkPreset.available
+                ? barkPreset.mode === 'exact'
+                  ? t('push.webhookBarkExactDesc', { url: barkPreset.fillUrl })
+                  : t('push.webhookBarkDesc')
                 : webhooksEnabled
                   ? t('push.webhookBarkUnavailable')
                   : t('push.webhookBarkDisabled')
@@ -715,10 +702,10 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
             <button
               type="button"
               className="btn"
-              disabled={!barkAllowed || webhookBusy}
+              disabled={!barkPreset.available || webhookBusy}
               onClick={applyBarkPreset}
             >
-              {t('push.webhookBarkUse')}
+              {t(barkPreset.available && barkPreset.mode === 'exact' ? 'push.webhookBarkUseExact' : 'push.webhookBarkUse')}
             </button>
           </Setting>
         </div>
@@ -753,7 +740,13 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
                       if (webhookDirty) void submitWebhook(webhookDraft)
                     }
                   }}
-                  placeholder={barkAllowed ? t('push.webhookBarkPlaceholder') : t('push.webhookPlaceholder')}
+                  placeholder={
+                    barkPreset.available
+                      ? barkPreset.mode === 'exact'
+                        ? barkPreset.fillUrl
+                        : t('push.webhookBarkPlaceholder')
+                      : t('push.webhookPlaceholder')
+                  }
                   autoCapitalize="none"
                   autoCorrect="off"
                   spellCheck={false}
@@ -791,9 +784,11 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
 
 function NotificationsHome({
   push,
+  visibility,
   onOpenSub,
 }: {
   push: ReturnType<typeof usePushInfo>
+  visibility: SettingsVisibility
   onOpenSub: (sub: SettingsSubId) => void
 }) {
   const toast = useToast()
@@ -941,7 +936,7 @@ function NotificationsHome({
               onChange={(v) => setPrefs({ chime: v })}
             />
           </Setting>
-          {prefs.chime !== 'off' && (
+          {isSettingItemVisible('chimeTone', visibility) && (
             <Setting label={t('settings.chimeTone')} icon={<AudioLines {...ROW_ICON} />} id={chimeToneId} itemId="chimeTone">
               <div className="settings-inline">
                 <Seg
@@ -987,7 +982,7 @@ function NotificationsHome({
   )
 }
 
-function NotificationsAdvancedSubpage() {
+function NotificationsAdvancedSubpage({ visibility }: { visibility: SettingsVisibility }) {
   const prefs = usePrefs()
   const subagentsId = useId()
   const subdelayId = useId()
@@ -1010,7 +1005,7 @@ function NotificationsAdvancedSubpage() {
               onChange={(v) => setPrefs({ notifySubagents: v })}
             />
           </Setting>
-          {prefs.notifySubagents !== 'off' && (
+          {isSettingItemVisible('notifySubagentDelay', visibility) && (
             <Setting label={t('push.subagentDelay')} hint={t('push.subagentDelayHint')} icon={<Timer {...ROW_ICON} />} id={subdelayId} itemId="notifySubagentDelay">
               <Seg
                 labelledBy={subdelayId}
@@ -1080,7 +1075,7 @@ function NotificationsAdvancedSubpage() {
 interface SettingsContentProps {
   cat: SettingsCatId
   sub: SettingsSubId | null
-  coarse: boolean
+  visibility: SettingsVisibility
   desktopView?: boolean
   modal?: boolean
   onClose?: () => void
@@ -1094,8 +1089,8 @@ interface SettingsContentProps {
 }
 
 function SettingsCategoryContent(props: SettingsContentProps) {
-  const { cat, sub, coarse, desktopView, modal, onClose, onOpenSub, onProfileDirty, onTranslateDirty, lang, onRequestLang, onOpenSchemes, push } = props
-  const { me, setMe, boot } = useSession()
+  const { cat, sub, visibility, desktopView, modal, onClose, onOpenSub, onProfileDirty, onTranslateDirty, lang, onRequestLang, onOpenSchemes, push } = props
+  const { me, setMe } = useSession()
   const prefs = usePrefs()
   const reader = useScreenReader()
   const toast = useToast()
@@ -1114,7 +1109,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
 
   switch (cat) {
     case 'general':
-      if (sub === 'shortcuts' && !coarse) {
+      if (sub === 'shortcuts') {
         return (
           <section className="section" data-setting-item="shortcuts">
             <h2>{t('settings.sub.shortcuts')}</h2>
@@ -1151,7 +1146,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
           <section className="section">
             <h2>{t('settings.sub.advanced')}</h2>
             <div className="settings-group">
-              {!coarse && (
+              {isSettingItemVisible('keysFirst', visibility) && (
                 <Setting
                   label={t('settings.general.keysFirst')}
                   id={keysFirstId}
@@ -1230,7 +1225,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
           <section className="section">
             <h2>{t('settings.section.more')}</h2>
             <div className="settings-group">
-              {!coarse && (
+              {isSettingItemVisible('shortcuts', visibility) && (
                 <SettingNavRow
                   label={t('settings.sub.shortcuts')}
                   hint={t('settings.sub.shortcutsHint')}
@@ -1240,7 +1235,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
               )}
               <SettingNavRow
                 label={t('settings.sub.advanced')}
-                hint={t(coarse ? 'settings.sub.generalAdvHintTouch' : 'settings.sub.generalAdvHint')}
+                hint={t('settings.sub.generalAdvHint')}
                 icon={<SlidersHorizontal {...ROW_ICON} />}
                 onClick={() => onOpenSub('advanced')}
               />
@@ -1324,7 +1319,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
             <section className="section">
               <h2>{t('settings.chat.composerSidebar')}</h2>
               <div className="settings-group">
-                {!coarse && (
+                {isSettingItemVisible('composerEnter', visibility) && (
                   <Setting
                     label={t('settings.composerEnter')}
                     hint={t('settings.composerEnterHint')}
@@ -1356,9 +1351,9 @@ function SettingsCategoryContent(props: SettingsContentProps) {
       }
 
     case 'notifications':
-      if (sub === 'advanced') return <NotificationsAdvancedSubpage />
+      if (sub === 'advanced') return <NotificationsAdvancedSubpage visibility={visibility} />
       if (sub === 'webhook') return <WebhookSubpage push={push} />
-      return <NotificationsHome push={push} onOpenSub={onOpenSub} />
+      return <NotificationsHome push={push} visibility={visibility} onOpenSub={onOpenSub} />
 
     case 'terminal':
       if (sub === 'advanced') {
@@ -1366,7 +1361,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
           <section className="section">
             <h2>{t('settings.terminal.behavior')}</h2>
             <div className="settings-group">
-              {isMac && !coarse && (
+              {isSettingItemVisible('optionIsMeta', visibility) && (
                 <Switch
                   label={t('settings.optionIsMeta')}
                   hint={t('settings.optionIsMetaHint')}
@@ -1470,7 +1465,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
                 checked={prefs.keybar}
                 onChange={(v) => setPrefs({ keybar: v })}
               />
-              {prefs.keybar && (
+              {isSettingItemVisible('tapKeyboard', visibility) && (
                 <Switch
                   label={t('settings.tapKeyboard')}
                   hint={t('settings.tapKeyboardHint')}
@@ -1520,7 +1515,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
             <h2>{t('settings.account.security')}</h2>
             <div className="settings-group">
               <PasswordSetting />
-              {boot?.oidc?.enabled && <SSOSetting />}
+              {isSettingItemVisible('sso', visibility) && <SSOSetting />}
               <TwoStepSetting />
             </div>
           </section>
@@ -1617,6 +1612,7 @@ function SettingsSearchResults(props: {
 
 function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; initialCat?: SettingsCatId; onClose?: () => void }) {
   const { me, boot } = useSession()
+  const prefs = usePrefs()
   const path = usePath()
   const urlRoute = useMemo(() => (modal ? { cat: null, sub: null } : parseSettingsPath(path)), [modal, path])
   const push = usePushInfo()
@@ -1675,9 +1671,22 @@ function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; in
 
   const isAdmin = me?.role === 'admin'
   const hasRecordings = !!boot?.recordings
+  const oidcEnabled = !!boot?.oidc?.enabled
+  const pushEnabled = push.info ? Boolean(push.info.enabled) : true
+  const visibility: SettingsVisibility = useMemo(
+    () => ({
+      isMac,
+      oidcEnabled,
+      chimeOn: prefs.chime !== 'off',
+      notifySubagentsOn: prefs.notifySubagents !== 'off',
+      keybarOn: prefs.keybar,
+      pushEnabled,
+    }),
+    [oidcEnabled, prefs.chime, prefs.notifySubagents, prefs.keybar, pushEnabled],
+  )
   const { cats: matchedCats, links: matchedLinks, groups: navGroups, items: matchedItems } = useMemo(
-    () => filterSettingsNav({ query, isAdmin, hasRecordings, coarse: false }),
-    [query, isAdmin, hasRecordings],
+    () => filterSettingsNav({ query, isAdmin, hasRecordings, visibility }),
+    [query, isAdmin, hasRecordings, visibility],
   )
 
   const activeCat = matchedCats.some((c) => c.id === cat) ? cat : (matchedCats[0]?.id ?? cat)
@@ -1836,7 +1845,7 @@ function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; in
             <SettingsCategoryContent
               cat={activeCat}
               sub={activeSubDef?.id ?? null}
-              coarse={false}
+              visibility={visibility}
               desktopView
               modal={modal}
               onClose={onClose}
@@ -1929,9 +1938,9 @@ function useCategorySummaries(push: ReturnType<typeof usePushInfo>, lang: Lang):
 
 export function SettingsPage() {
   const desktop = useDesktopSettings()
-  const coarse = useCoarsePointer()
   const path = usePath()
   const { me, boot } = useSession()
+  const prefs = usePrefs()
   const push = usePushInfo()
   const [lang, setLangState] = useState<Lang>(getLang())
   const [profileDirty, setProfileDirty] = useState(false)
@@ -1979,9 +1988,22 @@ export function SettingsPage() {
 
   const isAdmin = me?.role === 'admin'
   const hasRecordings = !!boot.recordings
+  const oidcEnabled = !!boot.oidc?.enabled
+  const pushEnabled = push.info ? Boolean(push.info.enabled) : true
+  const visibility: SettingsVisibility = useMemo(
+    () => ({
+      isMac,
+      oidcEnabled,
+      chimeOn: prefs.chime !== 'off',
+      notifySubagentsOn: prefs.notifySubagents !== 'off',
+      keybarOn: prefs.keybar,
+      pushEnabled,
+    }),
+    [oidcEnabled, prefs.chime, prefs.notifySubagents, prefs.keybar, pushEnabled],
+  )
   const { items: matchedItems, links: matchedLinks } = useMemo(
-    () => filterSettingsNav({ query, isAdmin, hasRecordings, coarse }),
-    [query, isAdmin, hasRecordings, coarse],
+    () => filterSettingsNav({ query, isAdmin, hasRecordings, visibility }),
+    [query, isAdmin, hasRecordings, visibility],
   )
 
   if (desktop) {
@@ -1996,8 +2018,7 @@ export function SettingsPage() {
   const searching = query.trim().length > 0
 
   const activeCat = routeState.cat
-  const activeSubDef = activeCat && routeState.sub ? getSubpageDef(activeCat, routeState.sub) : null
-  const validSub = activeSubDef && !(coarse && activeSubDef.desktopOnly) ? activeSubDef : null
+  const validSub = activeCat && routeState.sub ? getSubpageDef(activeCat, routeState.sub) : null
 
   const openCat = (c: SettingsCatId, s: SettingsSubId | null = null) => {
     if (activeCat === null) rememberSettingsScroll()
@@ -2047,7 +2068,7 @@ export function SettingsPage() {
         <SettingsCategoryContent
           cat={activeCat}
           sub={validSub?.id ?? null}
-          coarse={coarse}
+          visibility={visibility}
           onOpenSub={(s) => openCat(activeCat, s)}
           onProfileDirty={setProfileDirty}
           onTranslateDirty={setTranslateDirty}

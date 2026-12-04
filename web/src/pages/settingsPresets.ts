@@ -7,44 +7,163 @@ export const FONT_SIZE_PRESETS = [12, 13, 14, 16, 18] as const
 export const BARK_PRESET_PREFIX = 'https://api.day.app/'
 export const BARK_PRESET_TEMPLATE = 'https://api.day.app/'
 
-function normalizePrefix(raw: string): { scheme: string; host: string; path: string } | null {
+interface ParsedWebhookURL {
+  scheme: 'http' | 'https'
+  host: string // lowercased host including explicit port (even :443 / :80), matching Go net/url.URL.Host
+  escapedPath: string
+  decodedPath: string
+  hasQuery: boolean
+  hasFragment: boolean
+}
+
+function hasDotSegment(path: string): boolean {
+  for (const seg of path.split('/')) {
+    if (seg === '.' || seg === '..') return true
+  }
+  return false
+}
+
+/**
+ * Parses an http(s) URL preserving raw host (including explicit default ports
+ * like :443 or :80) and raw path segments before dot-segment normalization,
+ * matching Go's net/url.Parse as used by internal/notify/notify.go.
+ */
+function parseRawWebhookURL(raw: string): ParsedWebhookURL | null {
+  if (!raw || /[\s\x00-\x1f\x7f]/.test(raw)) return null
+  const m = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/.exec(raw)
+  if (!m) return null
+  const scheme = m[1].toLowerCase()
+  if (scheme !== 'http' && scheme !== 'https') return null
+  const authority = m[2]
+  if (!authority || authority.includes('@')) return null
+  // Validate overall URL syntax (e.g. port bounds, IPv6 brackets) via URL parser
+  // while keeping our raw authority so default ports (:443 / :80) are NOT stripped.
   try {
-    const u = new URL(raw.trim())
-    if (u.protocol !== 'https:' && u.protocol !== 'http:') return null
-    if (!u.host) return null
-    let path = u.pathname || '/'
-    if (!path.endsWith('/')) path += '/'
-    return { scheme: u.protocol, host: u.host.toLowerCase(), path }
+    const check = new URL(raw)
+    if (check.username || check.password) return null
   } catch {
     return null
   }
+  const escapedPath = m[3] || ''
+  let decodedPath: string
+  try {
+    decodedPath = decodeURIComponent(escapedPath)
+  } catch {
+    return null
+  }
+  if (hasDotSegment(escapedPath) || hasDotSegment(decodedPath)) return null
+  return {
+    scheme,
+    host: authority.toLowerCase(),
+    escapedPath,
+    decodedPath,
+    hasQuery: m[4] !== undefined,
+    hasFragment: m[5] !== undefined,
+  }
+}
+
+export interface NormalizedWebhookPrefix {
+  scheme: 'http' | 'https'
+  host: string
+  path: string // always ends with '/'
+}
+
+/**
+ * Parses an administrator-configured webhook prefix using the exact same rules
+ * as internal/notify.parseWebhookPrefixes.
+ */
+export function parseWebhookPrefix(raw: string): NormalizedWebhookPrefix | null {
+  const u = parseRawWebhookURL(raw)
+  if (!u || u.hasQuery || u.hasFragment) return null
+  const path = u.escapedPath.endsWith('/') ? u.escapedPath : u.escapedPath + '/'
+  return { scheme: u.scheme, host: u.host, path }
 }
 
 /**
  * Matches a candidate webhook URL against an administrator-allowed prefix using
- * the same scheme/host/whole-segment path rules as internal/notify.CheckWebhook.
+ * the exact same scheme, host (with explicit port), and whole-segment path
+ * rules as internal/notify.CheckWebhook.
  */
 export function matchesWebhookPrefix(candidateUrl: string, prefixRaw: string): boolean {
-  const prefix = normalizePrefix(prefixRaw)
+  const prefix = parseWebhookPrefix(prefixRaw)
   if (!prefix) return false
-  try {
-    const u = new URL(candidateUrl.trim())
-    if (u.protocol !== prefix.scheme) return false
-    if (u.host.toLowerCase() !== prefix.host) return false
-    const path = u.pathname || '/'
-    return path + '/' === prefix.path || path.startsWith(prefix.path)
-  } catch {
-    return false
+  const u = parseRawWebhookURL(candidateUrl)
+  if (!u) return false
+  const path = u.escapedPath === '' ? '/' : u.escapedPath
+  return u.scheme === prefix.scheme && u.host === prefix.host && (path + '/' === prefix.path || path.startsWith(prefix.path))
+}
+
+export function matchesAnyWebhookPrefix(candidateUrl: string, prefixes: readonly string[] | null | undefined): boolean {
+  if (!prefixes || prefixes.length === 0) return false
+  return prefixes.some((p) => matchesWebhookPrefix(candidateUrl, p))
+}
+
+export type BarkPresetResolution =
+  | {
+      available: false
+      mode: 'unavailable'
+      fillUrl: null
+      matchedPrefix: null
+    }
+  | {
+      available: true
+      mode: 'template' | 'exact'
+      fillUrl: string
+      matchedPrefix: string
+    }
+
+/**
+ * Resolves whether the Bark preset is usable under the administrator's allowed
+ * webhook prefixes.
+ *
+ * - Whole-domain prefix (`https://api.day.app` / `https://api.day.app/`):
+ *   returns mode='template' and fillUrl='https://api.day.app/'.
+ * - Specific device path under `https://api.day.app/` (e.g.
+ *   `https://api.day.app/my-real-device-key` with or without trailing slash):
+ *   returns mode='exact' and fillUrl='https://api.day.app/my-real-device-key'
+ *   (which passes Go CheckWebhook and works directly with Bark POST /:key).
+ * - Explicit non-matching port (e.g. `https://api.day.app:443/`):
+ *   unavailable because Go CheckWebhook compares raw Host including port.
+ */
+export function resolveBarkWebhookPreset(prefixes: readonly string[] | null | undefined): BarkPresetResolution {
+  if (!prefixes || prefixes.length === 0) {
+    return { available: false, mode: 'unavailable', fillUrl: null, matchedPrefix: null }
   }
+  let exactMatch: BarkPresetResolution | null = null
+  for (const raw of prefixes) {
+    const p = parseWebhookPrefix(raw)
+    if (!p) continue
+    if (p.scheme !== 'https' || p.host !== 'api.day.app') continue
+    const normalized = `${p.scheme}://${p.host}${p.path}`
+    if (p.path === '/') {
+      return {
+        available: true,
+        mode: 'template',
+        fillUrl: BARK_PRESET_TEMPLATE,
+        matchedPrefix: normalized,
+      }
+    }
+    if (!exactMatch) {
+      // Strip trailing slash for Bark POST https://api.day.app/<device_key>
+      const directUrl = `https://api.day.app${p.path.slice(0, -1)}`
+      if (matchesWebhookPrefix(directUrl, raw)) {
+        exactMatch = {
+          available: true,
+          mode: 'exact',
+          fillUrl: directUrl,
+          matchedPrefix: normalized,
+        }
+      }
+    }
+  }
+  return exactMatch ?? { available: false, mode: 'unavailable', fillUrl: null, matchedPrefix: null }
 }
 
 /**
- * Returns true when at least one allowed webhook prefix permits sending to
- * Bark's official endpoint (https://api.day.app/<device_key>).
+ * Convenience boolean wrapper over resolveBarkWebhookPreset.
  */
 export function isBarkWebhookAllowed(prefixes: readonly string[] | null | undefined): boolean {
-  if (!prefixes || prefixes.length === 0) return false
-  return prefixes.some((p) => matchesWebhookPrefix('https://api.day.app/device-key', p))
+  return resolveBarkWebhookPreset(prefixes).available
 }
 
 export interface CustomKeyPreset {
