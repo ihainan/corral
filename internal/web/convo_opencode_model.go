@@ -43,9 +43,10 @@ var (
 	errOCPickerStuck = errors.New("could not close OpenCode's model picker; please check the terminal")
 	errOCDialogOpen  = errors.New("a picker or dialog is open in the terminal: close it first")
 
-	ocModelsFetchTimeout   = 10 * time.Second
-	errOCModelsEmpty       = errors.New("opencode api /api/model returned no models")
-	errOCModelsParseFailed = errors.New("opencode api /api/model output could not be parsed")
+	ocModelsFetchTimeout      = 10 * time.Second
+	errOCModelsEmpty          = errors.New("opencode api /api/model returned no models")
+	errOCModelsParseFailed    = errors.New("opencode api /api/model output could not be parsed")
+	errOCProvidersParseFailed = errors.New("opencode api /api/provider output could not be parsed")
 
 	ocColSplitRe    = regexp.MustCompile(`\s{2,}`)
 	ocHeaderModelRe = regexp.MustCompile(`(?i)\b(?:select|switch)\s+model\b`)
@@ -137,25 +138,37 @@ func parseOpenCodeProviders(raw []byte) map[string]bool {
 }
 
 func parseOpenCodeProvidersInfo(raw []byte) (map[string]bool, map[string]string) {
+	provs, names, err := parseOpenCodeProvidersInfoStrict(raw)
+	if err != nil {
+		return map[string]bool{}, map[string]string{}
+	}
+	return provs, names
+}
+
+func parseOpenCodeProvidersInfoStrict(raw []byte) (map[string]bool, map[string]string, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, nil, errOCProvidersParseFailed
+	}
 	var wrap struct {
-		Data []struct {
+		Data *[]struct {
 			ID   string `json:"id"`
 			Name string `json:"name"`
 		} `json:"data"`
 	}
+	if json.Unmarshal(raw, &wrap) != nil || wrap.Data == nil {
+		return nil, nil, errOCProvidersParseFailed
+	}
 	out := map[string]bool{}
 	names := map[string]string{}
-	if json.Unmarshal(raw, &wrap) == nil {
-		for _, p := range wrap.Data {
-			if p.ID != "" {
-				out[p.ID] = true
-				if n := strings.TrimSpace(p.Name); n != "" {
-					names[p.ID] = n
-				}
+	for _, p := range *wrap.Data {
+		if p.ID != "" {
+			out[p.ID] = true
+			if n := strings.TrimSpace(p.Name); n != "" {
+				names[p.ID] = n
 			}
 		}
 	}
-	return out, names
+	return out, names, nil
 }
 
 func parseOpenCodeModels(raw []byte) []ocModelItem {
@@ -384,13 +397,13 @@ func (s *Server) ocFetchModelsFresh(ctx context.Context, sess *term.Session, fre
 			return
 		}
 		pRes, perr := sshx.Exec(mctx, sess.Client(), ocAPICommand("GET", "/api/provider", ""), 256<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
-		var provs map[string]bool
-		var provNames map[string]string
-		if perr == nil {
-			provs, provNames = parseOpenCodeProvidersInfo(pRes.Out)
+		if perr != nil {
+			call.err = perr
+			return
 		}
-		if len(opencodeChoicesFromModels(models, provs)) == 0 {
-			call.err = errOCModelsEmpty
+		provs, provNames, pParseErr := parseOpenCodeProvidersInfoStrict(pRes.Out)
+		if pParseErr != nil {
+			call.err = pParseErr
 			return
 		}
 		now := time.Now()

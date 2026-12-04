@@ -438,4 +438,133 @@ for (const [hostId, kind, refreshError, wantKey] of [
   assert.deepEqual(dlg.unmountedWrites, [], 'late response after dialog close must not call setState')
 }
 
+// Case E: Re-attaching to an in-flight manual refresh after switching kind and switching back:
+//         when the in-flight request fails with a network error, restore cached models via cache-only GET
+//         without triggering a new remote refresh.
+{
+  const dManual = deferred()
+  let ocCacheCalls = 0
+  let ocRefreshCalls = 0
+  const cachedResp = {
+    models: [{ value: 'opencode-go/deepseek-v4-pro', label: 'opencode-go/deepseek-v4-pro', provider: 'deepseek' }],
+    source: 'detected',
+    can_refresh: true,
+  }
+  const dlg = mountDialog(makeProps(207), async (_m, path) => {
+    if (path === '/api/hosts') return []
+    if (path.includes('kind=claude')) {
+      return { models: [{ value: 'opus', label: 'Opus', provider: 'anthropic' }], source: 'fallback', can_refresh: false }
+    }
+    if (path.endsWith('kind=opencode')) {
+      ocCacheCalls++
+      return cachedResp
+    }
+    if (path.endsWith('kind=opencode&refresh=1')) {
+      ocRefreshCalls++
+      return dManual.promise
+    }
+    return { models: [], source: 'none', can_refresh: false }
+  })
+  await flush()
+  dlg.render()
+
+  dlg.selectKind('opencode')
+  await flush()
+  dlg.render()
+  assert.equal(ocCacheCalls, 1)
+  assert.equal(ocRefreshCalls, 0)
+  assert.ok(dlg.modelMenuItems().some((it) => it.label === 'opencode-go/deepseek-v4-pro'))
+
+  // Start manual refresh, then switch away and back while still in-flight.
+  dlg.refreshBtn().props.onClick()
+  dlg.render()
+  assert.equal(ocRefreshCalls, 1)
+
+  dlg.selectKind('claude')
+  await flush()
+  dlg.render()
+  dlg.selectKind('opencode')
+  await flush()
+  dlg.render()
+  assert.equal(ocRefreshCalls, 1, 're-attaching in-flight refresh must not trigger second refresh=1')
+  assert.equal(textOf(dlg.modelTrigger()), 'newAgent.modelFetching')
+
+  // In-flight refresh fails with a network error -> notice shown AND cached list restored via cache GET.
+  dManual.reject(new FakeApiError('network', 'offline'))
+  await flush()
+  dlg.render()
+
+  assert.equal(ocRefreshCalls, 1, 'failure recovery must not trigger a new remote refresh=1')
+  assert.equal(ocCacheCalls, 2, 'failure recovery must re-read cached models without refresh=1')
+  assert.equal(dlg.statusNotice(), 'newAgent.modelRefreshCommandFailed')
+  assert.equal(textOf(dlg.modelTrigger()), 'newAgent.modelDefault')
+  assert.ok(dlg.refreshBtn() && !dlg.refreshBtn().props.disabled, 'refresh button re-enabled after error')
+  assert.ok(
+    dlg.modelMenuItems().some((it) => it.label === 'opencode-go/deepseek-v4-pro'),
+    'cached models must be restored after re-attached refresh network error',
+  )
+  dlg.unmount()
+}
+
+// Case F: Re-attaching to an in-flight manual refresh after closing and reopening the dialog:
+//         timeout failure restores cached models via cache-only GET without starting a new remote refresh.
+{
+  const dManual = deferred()
+  let agyCacheCalls = 0
+  let agyRefreshCalls = 0
+  const cachedResp = {
+    models: [{ value: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)', provider: 'gemini' }],
+    source: 'detected',
+    can_refresh: true,
+  }
+  const apiHandler = async (_m, path) => {
+    if (path === '/api/hosts') return []
+    if (path.includes('kind=claude')) return { models: [], source: 'fallback', can_refresh: false }
+    if (path.endsWith('kind=agy')) {
+      agyCacheCalls++
+      return cachedResp
+    }
+    if (path.endsWith('kind=agy&refresh=1')) {
+      agyRefreshCalls++
+      return dManual.promise
+    }
+    return { models: [], source: 'none', can_refresh: false }
+  }
+
+  const dlg1 = mountDialog(makeProps(208), apiHandler)
+  await flush()
+  dlg1.render()
+  dlg1.selectKind('agy')
+  await flush()
+  dlg1.render()
+  assert.equal(agyCacheCalls, 1)
+  dlg1.refreshBtn().props.onClick()
+  dlg1.render()
+  assert.equal(agyRefreshCalls, 1)
+
+  // Close and reopen dialog while refresh is still in-flight.
+  dlg1.unmount()
+  const dlg2 = mountDialog(makeProps(208), apiHandler)
+  await flush()
+  dlg2.render()
+  dlg2.selectKind('agy')
+  await flush()
+  dlg2.render()
+  assert.equal(agyRefreshCalls, 1, 'reopened dialog must join existing in-flight refresh')
+
+  dManual.reject(new FakeApiError('timeout', 'request timed out'))
+  await flush()
+  dlg2.render()
+
+  assert.equal(agyRefreshCalls, 1, 'timeout recovery must not trigger a new remote refresh=1')
+  assert.equal(agyCacheCalls, 2, 'timeout recovery must re-read cached models without refresh=1')
+  assert.equal(dlg2.statusNotice(), 'newAgent.modelRefreshTimeout')
+  assert.ok(
+    dlg2.modelMenuItems().some((it) => it.label === 'Gemini 4 Neon (High)'),
+    'reopened dialog must restore cached models after in-flight timeout',
+  )
+  assert.deepEqual(dlg1.unmountedWrites, [], 'closed dialog must never receive state updates')
+  dlg2.unmount()
+}
+
 console.log('new agent model auto-fetch & refresh tests: ok')

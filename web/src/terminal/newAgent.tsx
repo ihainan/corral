@@ -266,7 +266,7 @@ export function NewAgentDialog({
       }
     }
 
-    const attachRefresh = (p: Promise<AgentModelsResponse>) => {
+    const attachRefresh = (p: Promise<AgentModelsResponse>, restoreCacheOnError = false) => {
       setFetchingModels(true)
       setRefreshingModels(true)
       setRefreshNotice('')
@@ -276,6 +276,17 @@ export function NewAgentDialog({
           if (!isCurrent()) return
           const code = err instanceof ApiError && (err.code === 'timeout' || err.code === 'aborted') ? 'timeout' : undefined
           setRefreshNotice(t(modelRefreshErrorKey(reqKind, code)))
+          if (restoreCacheOnError) {
+            void api<AgentModelsResponse>('GET', `/api/sessions/${sessId}/agent-models?kind=${encodeURIComponent(reqKind)}`)
+              .then((r) => {
+                if (!isCurrent()) return
+                const list = Array.isArray(r.models) ? r.models : []
+                setCachedModels(list)
+                setModelSource(r.source ?? (list.length > 0 ? 'detected' : 'none'))
+                setCanRefreshModels(!!r.can_refresh)
+              })
+              .catch(() => {})
+          }
         })
         .finally(() => {
           if (!isCurrent()) return
@@ -289,7 +300,7 @@ export function NewAgentDialog({
       setCachedModels([])
       setModelSource('none')
       setCanRefreshModels(true)
-      attachRefresh(existingFlight)
+      attachRefresh(existingFlight, true)
       return () => {
         alive = false
       }

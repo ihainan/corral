@@ -1877,7 +1877,7 @@ func classifyExecModelRefreshError(err error) string {
 		return "ssh_channels_busy"
 	case errors.Is(err, errAgyModelsEmpty), errors.Is(err, errOCModelsEmpty):
 		return "empty"
-	case errors.Is(err, errAgyModelsParseFailed), errors.Is(err, errOCModelsParseFailed):
+	case errors.Is(err, errAgyModelsParseFailed), errors.Is(err, errOCModelsParseFailed), errors.Is(err, errOCProvidersParseFailed):
 		return "parse_failed"
 	default:
 		return "exec_failed"

@@ -59,7 +59,7 @@ mv -f "$t" "$f" || { rm -f "$t"; exit 4; }`
 }
 
 var (
-	agyModelIDRe     = regexp.MustCompile(`^[A-Za-z0-9._-]{2,80}$`)
+	agyModelIDRe     = regexp.MustCompile(`^[a-z0-9][a-z0-9._/-]{0,78}[a-z0-9]$`)
 	agyModelSetRe    = regexp.MustCompile(`Model set to\s+([^\r\n]+)`)
 	agyEffortSetRe   = regexp.MustCompile(`Effort set to\s+([a-z]+)`)
 	agyEffortNoRe    = regexp.MustCompile(`has no "([a-z]+)" effort(?:\s*\([^)]*\))?`)
@@ -100,6 +100,20 @@ func agySplitEffort(id, display string) (baseID, baseDisplay, effort string, ok 
 	return id, display, "", false
 }
 
+// isAgyModelID reports whether id looks like a real `agy models` identifier
+// (lowercase alphanumerics with - . _ /, containing both a letter and a digit
+// or separator so plain prose words and numeric status codes are rejected).
+func isAgyModelID(id string) bool {
+	if !agyModelIDRe.MatchString(id) {
+		return false
+	}
+	if strings.Contains(id, "..") || strings.Contains(id, "//") {
+		return false
+	}
+	return strings.ContainsAny(id, "abcdefghijklmnopqrstuvwxyz") &&
+		strings.ContainsAny(id, "-._/0123456789")
+}
+
 // parseAgyModels parses `agy models` stdout into grouped models preserving
 // first-seen order and sorting each group's efforts canonically.
 func parseAgyModels(out string) []agyModelGroup {
@@ -118,13 +132,10 @@ func parseAgyModels(out string) []agyModelGroup {
 		} else if loc := agyStatusWideGap.FindStringIndex(line); loc != nil {
 			id = strings.TrimSpace(line[:loc[0]])
 			display = strings.TrimSpace(line[loc[1]:])
-		} else if i := strings.IndexByte(line, ' '); i > 0 {
-			id = strings.TrimSpace(line[:i])
-			display = strings.TrimSpace(line[i+1:])
 		} else {
 			continue
 		}
-		if !agyModelIDRe.MatchString(id) || display == "" || seenID[id] {
+		if !isAgyModelID(id) || display == "" || seenID[id] {
 			continue
 		}
 		seenID[id] = true
@@ -539,10 +550,6 @@ func (s *Server) fetchAgyModels(ctx context.Context, sess *term.Session, fresh b
 			call.err = errAgyModelsParseFailed
 			return
 		}
-		if len(agyChoicesFromGroups(groups)) == 0 {
-			call.err = errAgyModelsEmpty
-			return
-		}
 		now := time.Now()
 		agyModelsCacheMu.Lock()
 		agyModelsCache[key] = agyModelCacheEntry{groups: groups, at: now}
@@ -709,7 +716,7 @@ func (s *Server) convoAgyModel(w http.ResponseWriter, ctx context.Context, sess 
 	_, curEffort := agyStatusModelEffort(plain)
 
 	variant, groupDisp, found := resolveAgyModelID(groups, target, effort, curEffort)
-	if !found || !agyModelIDRe.MatchString(variant.id) {
+	if !found || !isAgyModelID(variant.id) {
 		*outcome, *reason = "refused", "no_such_model"
 		writeError(w, http.StatusBadRequest, "bad_request", "no such Antigravity model or effort")
 		return

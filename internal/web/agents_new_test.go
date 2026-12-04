@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1791,5 +1793,309 @@ func TestAPIAgentModelsOpenCodeExecRefreshErrorsAndSingleflight(t *testing.T) {
 		if res["refreshed"] != true || len(res["models"].([]any)) != 1 {
 			t.Fatalf("concurrent opencode[%d] = %+v", i, res)
 		}
+	}
+}
+
+func TestOpenCodeLongModelRefConversationPreservedNewAgentFiltered(t *testing.T) {
+	h := newHarness(t)
+	adm := h.admin()
+	hd := newFakeHerdr(t)
+
+	longID := strings.Repeat("m", 120)
+	fullRef := "team-gateway/" + longID // 133 chars: valid for conversation picker (<=64 + / + <=120), >128 for startup CLI
+	if _, _, ok := splitOpenCodeModelRef(fullRef); !ok {
+		t.Fatalf("expected %q (len=%d) to pass conversation validation", fullRef, len(fullRef))
+	}
+	if agentModelOK("opencode", fullRef) {
+		t.Fatalf("expected %q (len=%d) to exceed startup CLI limit", fullRef, len(fullRef))
+	}
+
+	rawModels, _ := json.Marshal(map[string]any{
+		"data": []any{
+			map[string]any{"id": longID, "providerID": "team-gateway", "name": "Long Gateway Model"},
+		},
+	})
+	rawProvs := `{"data":[{"id":"team-gateway","name":"Team Gateway"}]}`
+	modelCmd := ocAPICommand("GET", "/api/model", "")
+	provCmd := ocAPICommand("GET", "/api/provider", "")
+
+	sessID := herdrExecEnv(t, h, adm, hd, t.TempDir(), func(cmd string) func(ssh.Channel) {
+		switch cmd {
+		case modelCmd:
+			return sshExecReply(string(rawModels), 0)
+		case provCmd:
+			return sshExecReply(rawProvs, 0)
+		}
+		return nil
+	})
+	sess, err := h.terms.GetAny(sessID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ocModelCache.mu.Lock()
+		delete(ocModelCache.m, sess.HostID)
+		delete(ocModelCache.flight, sess.HostID)
+		ocModelCache.mu.Unlock()
+	})
+
+	// 1. Conversation model listing & caching must succeed for >128-char conversation-valid refs.
+	rec := httptest.NewRecorder()
+	var outcome, reason string
+	h.srv.convoOpenCodeModels(rec, context.Background(), sess, "", convoNoSession, "", &outcome, &reason, func() {})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("convoOpenCodeModels status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var convoResp struct {
+		Models []modelOpt `json:"models"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &convoResp); err != nil {
+		t.Fatalf("decode convo response: %v", err)
+	}
+	if len(convoResp.Models) != 1 || convoResp.Models[0].Label != fullRef {
+		t.Fatalf("conversation models = %+v, want [%s]", convoResp.Models, fullRef)
+	}
+	if _, raw, found, err := h.srv.store.ModelList(context.Background(), ocModelStoreKey(sess.HostID)); err != nil || !found || !bytes.Contains(raw, []byte(longID)) {
+		t.Fatalf("expected SQLite cache to keep conversation model, found=%v err=%v", found, err)
+	}
+
+	// 2. New Agent dialog refresh filters via startup validation and reports empty without breaking conversation cache.
+	r := adm.do("GET", "/api/sessions/"+sessID+"/agent-models?kind=opencode&refresh=1", nil)
+	mustStatus(t, r, http.StatusOK, "new-agent opencode long ref refresh")
+	body := r.json()
+	if body["refreshed"] != false || body["refresh_error"] != "empty" || body["source"] != "none" || len(body["models"].([]any)) != 0 {
+		t.Fatalf("new-agent long ref refresh = %+v, want refreshed=false refresh_error=empty", body)
+	}
+
+	// Conversation cache must still serve the long model ref.
+	models, provs, _ := h.srv.ocCachedModels(context.Background(), sess.HostID)
+	opts := ocModelOpts(models, provs, ocSessionRef{})
+	if len(opts) != 1 || opts[0].Label != fullRef {
+		t.Fatalf("conversation cache broken after new-agent refresh: %+v", opts)
+	}
+}
+
+func TestAPIAgentModelsOpenCodeProviderFailurePreservesCache(t *testing.T) {
+	origTimeout := ocModelsFetchTimeout
+	ocModelsFetchTimeout = 180 * time.Millisecond
+	t.Cleanup(func() { ocModelsFetchTimeout = origTimeout })
+
+	h := newHarness(t)
+	adm := h.admin()
+	hd := newFakeHerdr(t)
+
+	modelCmd := ocAPICommand("GET", "/api/model", "")
+	provCmd := ocAPICommand("GET", "/api/provider", "")
+
+	var (
+		mu      sync.Mutex
+		modelFn func(ch ssh.Channel)
+		provFn  func(ch ssh.Channel)
+	)
+	setHandlers := func(mfn, pfn func(ch ssh.Channel)) {
+		mu.Lock()
+		modelFn, provFn = mfn, pfn
+		mu.Unlock()
+	}
+
+	sessID := herdrExecEnv(t, h, adm, hd, t.TempDir(), func(cmd string) func(ssh.Channel) {
+		switch cmd {
+		case modelCmd:
+			mu.Lock()
+			fn := modelFn
+			mu.Unlock()
+			return fn
+		case provCmd:
+			mu.Lock()
+			fn := provFn
+			mu.Unlock()
+			return fn
+		}
+		return nil
+	})
+	sess, err := h.terms.GetAny(sessID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ocModelCache.mu.Lock()
+		delete(ocModelCache.m, sess.HostID)
+		delete(ocModelCache.flight, sess.HostID)
+		ocModelCache.mu.Unlock()
+	})
+
+	modelsJSON := `{"data":[
+		{"id":"deepseek-v4-pro","providerID":"opencode-go","name":"DeepSeek V4 Pro"},
+		{"id":"ignored-model","providerID":"disconnected","name":"Ignored Model"}
+	]}`
+	provsJSON := `{"data":[{"id":"opencode-go","name":"OpenCode Go"}]}`
+
+	// 1. Seed valid cache with provider filter active.
+	setHandlers(sshExecReply(modelsJSON, 0), sshExecReply(provsJSON, 0))
+	r := adm.do("GET", "/api/sessions/"+sessID+"/agent-models?kind=opencode&refresh=1", nil)
+	mustStatus(t, r, http.StatusOK, "seed opencode cache")
+	body := r.json()
+	if body["refreshed"] != true || len(body["models"].([]any)) != 1 || body["models"].([]any)[0].(map[string]any)["value"] != "opencode-go/deepseek-v4-pro" {
+		t.Fatalf("seed opencode refresh = %+v", body)
+	}
+	ocModelCache.mu.Lock()
+	seedAt := ocModelCache.m[sess.HostID].at
+	ocModelCache.mu.Unlock()
+	seedAtUnix, seedRaw, seedFound, err := h.srv.store.ModelList(context.Background(), ocModelStoreKey(sess.HostID))
+	if err != nil || !seedFound {
+		t.Fatalf("expected seeded SQLite cache: found=%v err=%v", seedFound, err)
+	}
+
+	assertCacheUnchanged := func(label string, resp map[string]any, wantErr string) {
+		t.Helper()
+		if resp["refreshed"] != false || resp["refresh_error"] != wantErr {
+			t.Fatalf("%s: got refreshed=%v refresh_error=%v, want false / %q (%+v)", label, resp["refreshed"], resp["refresh_error"], wantErr, resp)
+		}
+		gotModels := resp["models"].([]any)
+		if len(gotModels) != 1 || gotModels[0].(map[string]any)["value"] != "opencode-go/deepseek-v4-pro" {
+			t.Fatalf("%s: expected cached filtered model preserved, got %+v", label, gotModels)
+		}
+		ocModelCache.mu.Lock()
+		ent := ocModelCache.m[sess.HostID]
+		ocModelCache.mu.Unlock()
+		if !ent.at.Equal(seedAt) || !ent.providers["opencode-go"] || len(ent.providers) != 1 {
+			t.Fatalf("%s: in-memory cache was overwritten: at=%v providers=%+v", label, ent.at, ent.providers)
+		}
+		gotUnix, gotRaw, gotFound, gerr := h.srv.store.ModelList(context.Background(), ocModelStoreKey(sess.HostID))
+		if gerr != nil || !gotFound || gotUnix != seedAtUnix || !bytes.Equal(gotRaw, seedRaw) {
+			t.Fatalf("%s: SQLite cache was overwritten: unix=%d (want %d) raw=%s", label, gotUnix, seedAtUnix, string(gotRaw))
+		}
+	}
+
+	// 2. /api/provider non-zero exit -> exec_failed, cache untouched.
+	setHandlers(sshExecReply(modelsJSON, 0), sshExecReply("provider error\n", 1))
+	r = adm.do("GET", "/api/sessions/"+sessID+"/agent-models?kind=opencode&refresh=1", nil)
+	mustStatus(t, r, http.StatusOK, "provider exit 1")
+	assertCacheUnchanged("provider exit 1", r.json(), "exec_failed")
+
+	// 3. /api/provider timeout -> timeout, cache untouched.
+	releaseHang := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-releaseHang:
+		default:
+			close(releaseHang)
+		}
+	})
+	setHandlers(sshExecReply(modelsJSON, 0), func(ch ssh.Channel) {
+		select {
+		case <-releaseHang:
+		case <-time.After(2 * time.Second):
+		}
+		_ = ch.CloseWrite()
+		_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+	})
+	r = adm.do("GET", "/api/sessions/"+sessID+"/agent-models?kind=opencode&refresh=1", nil)
+	mustStatus(t, r, http.StatusOK, "provider timeout")
+	assertCacheUnchanged("provider timeout", r.json(), "timeout")
+	close(releaseHang)
+
+	// 4. /api/provider malformed JSON, missing data field, and empty stdout -> parse_failed, cache untouched.
+	for _, tc := range []struct {
+		name string
+		out  string
+	}{
+		{"truncated json", `{"data":[`},
+		{"missing data", `{"error":"not ready"}`},
+		{"empty stdout", "  \n"},
+	} {
+		setHandlers(sshExecReply(modelsJSON, 0), sshExecReply(tc.out, 0))
+		r = adm.do("GET", "/api/sessions/"+sessID+"/agent-models?kind=opencode&refresh=1", nil)
+		mustStatus(t, r, http.StatusOK, "provider "+tc.name)
+		assertCacheUnchanged("provider "+tc.name, r.json(), "parse_failed")
+	}
+}
+
+func TestAPIAgentModelsAgyRejectsPlainTextAndPreservesCache(t *testing.T) {
+	h := newHarness(t)
+	adm := h.admin()
+	hd := newFakeHerdr(t)
+
+	var (
+		mu      sync.Mutex
+		handler func(ch ssh.Channel)
+	)
+	setHandler := func(fn func(ch ssh.Channel)) {
+		mu.Lock()
+		handler = fn
+		mu.Unlock()
+	}
+
+	sessID := herdrExecEnv(t, h, adm, hd, t.TempDir(), func(cmd string) func(ssh.Channel) {
+		if cmd == agyModelsCommand {
+			mu.Lock()
+			fn := handler
+			mu.Unlock()
+			return fn
+		}
+		return nil
+	})
+	sess, err := h.terms.GetAny(sessID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		agyModelsCacheMu.Lock()
+		delete(agyModelsCache, sess.HostID)
+		delete(agyModelsFlight, sess.HostID)
+		agyModelsCacheMu.Unlock()
+	})
+
+	// 1. Plain error text / headers with exit 0 on cold cache -> parse_failed, nothing cached.
+	for _, tc := range []struct {
+		name string
+		out  string
+	}{
+		{"plain error prose", "Error fetching models\n"},
+		{"tabbed error word", "Error\tfetching models\n"},
+		{"lowercase error word", "error  fetching models\n"},
+		{"table header", "ID\tDisplay Name\n"},
+		{"numeric status", "404  Not Found\n"},
+		{"flag help line", "--help  Show help\n"},
+	} {
+		setHandler(sshExecReply(tc.out, 0))
+		r := adm.do("GET", "/api/sessions/"+sessID+"/agent-models?kind=agy&refresh=1", nil)
+		mustStatus(t, r, http.StatusOK, tc.name)
+		body := r.json()
+		if body["refreshed"] != false || body["refresh_error"] != "parse_failed" || body["source"] != "none" || len(body["models"].([]any)) != 0 {
+			t.Fatalf("%s: got %+v, want refreshed=false parse_failed source=none", tc.name, body)
+		}
+		if _, _, found, err := h.srv.store.ModelList(context.Background(), agyModelStoreKey(sess.HostID)); err != nil || found {
+			t.Fatalf("%s: must not write SQLite cache, found=%v err=%v", tc.name, found, err)
+		}
+	}
+
+	// 2. Valid TSV output populates cache.
+	setHandler(sshExecReply("gemini-4-neon-high\tGemini 4 Neon (High)\n", 0))
+	r := adm.do("GET", "/api/sessions/"+sessID+"/agent-models?kind=agy&refresh=1", nil)
+	mustStatus(t, r, http.StatusOK, "seed agy cache")
+	if body := r.json(); body["refreshed"] != true || len(body["models"].([]any)) != 1 {
+		t.Fatalf("seed agy refresh = %+v", body)
+	}
+	_, seedRaw, seedFound, err := h.srv.store.ModelList(context.Background(), agyModelStoreKey(sess.HostID))
+	if err != nil || !seedFound {
+		t.Fatalf("expected seeded agy SQLite cache: found=%v err=%v", seedFound, err)
+	}
+
+	// 3. Subsequent exit-0 plain error text must NOT overwrite valid cache.
+	setHandler(sshExecReply("Error fetching models\n", 0))
+	r = adm.do("GET", "/api/sessions/"+sessID+"/agent-models?kind=agy&refresh=1", nil)
+	mustStatus(t, r, http.StatusOK, "agy error prose preserves cache")
+	body := r.json()
+	if body["refreshed"] != false || body["refresh_error"] != "parse_failed" {
+		t.Fatalf("agy error prose = %+v, want refreshed=false parse_failed", body)
+	}
+	models := body["models"].([]any)
+	if len(models) != 1 || models[0].(map[string]any)["value"] != "gemini-4-neon-high" {
+		t.Fatalf("expected existing agy cache preserved, got %+v", models)
+	}
+	_, gotRaw, gotFound, err := h.srv.store.ModelList(context.Background(), agyModelStoreKey(sess.HostID))
+	if err != nil || !gotFound || !bytes.Equal(gotRaw, seedRaw) {
+		t.Fatalf("agy SQLite cache was overwritten: %s", string(gotRaw))
 	}
 }

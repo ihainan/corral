@@ -252,3 +252,46 @@ func TestKeptAgyAndCodexModelsCache(t *testing.T) {
 		t.Fatalf("expected miss after forgetCodexModels")
 	}
 }
+
+func TestParseAgyModelsStrictLines(t *testing.T) {
+	// Rejects plain text, single-space prose, table headers, numeric codes, flags, and empty displays.
+	invalid := []string{
+		"Error fetching models\n",
+		"error fetching models\n",
+		"Error\tfetching models\n",
+		"error  fetching models\n",
+		"ID\tDisplay Name\n",
+		"Model   Name\n",
+		"404  Not Found\n",
+		"2026-12-04  Error\n",
+		"--help  Show help\n",
+		"gemini-4-neon-high\t   \n",
+		"gemini-4-neon-high Gemini 4 Neon (High)\n",
+		"a..b\tBad\n",
+		"a//b\tBad\n",
+	}
+	for _, raw := range invalid {
+		if got := parseAgyModels(raw); len(got) != 0 {
+			t.Errorf("parseAgyModels(%q) = %+v, want empty", raw, got)
+		}
+	}
+
+	// Accepts TSV, wide-gap aligned columns, slash-namespaced IDs, and skips surrounding noise lines.
+	mixed := strings.Join([]string{
+		"ID\tDisplay Name",
+		"Error fetching warning",
+		"gemini-4-neon-high\tGemini 4 Neon (High)",
+		"gemini-4-neon-low   Gemini 4 Neon (Low)",
+		"google/gemini-3.8-flash  Gemini 3.8 Flash",
+	}, "\n")
+	groups := parseAgyModels(mixed)
+	if len(groups) != 2 {
+		t.Fatalf("parseAgyModels(mixed) = %+v, want 2 groups", groups)
+	}
+	if groups[0].baseID != "gemini-4-neon" || len(groups[0].variants) != 2 {
+		t.Fatalf("groups[0] = %+v", groups[0])
+	}
+	if groups[1].baseID != "google/gemini-3.8-flash" || len(groups[1].variants) != 1 {
+		t.Fatalf("groups[1] = %+v", groups[1])
+	}
+}
