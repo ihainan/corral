@@ -2,13 +2,16 @@ package web
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,7 +31,8 @@ type fakeHerdr struct {
 	sent   []map[string]any // pane.send_keys / pane.send_input params, with "method"
 	// onSend: "" answers, "refuse" answers with an error, "drop" types and
 	// closes the connection without answering.
-	onSend string
+	onSend   string
+	onKeys   func(keys []any) // optional hook invoked under f.mu after pane.send_keys
 	tabs     []any                                  // the snapshot's tabs
 	panes    []any                                  // the snapshot's panes
 	agents   []any                                  // the snapshot's agent panes
@@ -114,6 +118,11 @@ func (f *fakeHerdr) serve(c net.Conn) {
 			}
 			req.Params["method"] = req.Method
 			f.sent = append(f.sent, req.Params)
+			if req.Method == "pane.send_keys" && f.onKeys != nil {
+				if ks, ok := req.Params["keys"].([]any); ok {
+					f.onKeys(ks)
+				}
+			}
 		}
 		f.mu.Unlock()
 		b, _ := json.Marshal(map[string]any{"id": req.ID, "result": result})
@@ -202,7 +211,8 @@ func TestHerdrReply(t *testing.T) {
 		"too many keys":   {"digest": digest, "keys": []string{"1", "1", "1", "1", "1"}},
 		"keys and text":   {"digest": digest, "keys": []string{"1"}, "text": "x"},
 		"neither":         {"digest": digest},
-		"control in text": {"digest": digest, "text": "a\x1b[Ab"},
+		"controls only":   {"digest": digest, "text": "\x1b\x00\u009b "},
+		"u2028 in text":   {"digest": digest, "text": "a\u2028b"},
 		"newline in text": {"digest": digest, "text": "a\nb"},
 		"text too long":   {"digest": digest, "text": strings.Repeat("字", maxReplyText+1)},
 		"no digest":       {"keys": []string{"1"}},
@@ -248,9 +258,9 @@ func TestHerdrReply(t *testing.T) {
 		t.Fatal("typed into a screen that changed")
 	}
 
-	// Text is typed and Enter pressed, in one request.
+	// Text is normalized (ESC/C0/0x7f-0x9f stripped) and Enter pressed, in one request.
 	newDigest := extra["digest"].(string)
-	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": newDigest, "text": "use the staging bucket"}), 200, "reply with text")
+	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": newDigest, "text": "use the\x1b staging\x7f bucket"}), 200, "reply with text")
 	if s := hd.typed(); len(s) != 2 || s[1]["method"] != "pane.send_input" || s[1]["text"] != "use the staging bucket" || s[1]["keys"].([]any)[0] != "enter" {
 		t.Fatalf("typed: %v", s)
 	}
@@ -537,5 +547,215 @@ func TestHerdrRename(t *testing.T) {
 	}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("requests:\n got %q\nwant %q", got, want)
+	}
+}
+
+// Devin approval over a >64 KiB (81 KB) truncated herdr screen: the digest
+// verification in replyToPane must hash the exact same full screen as
+// paneScreenCutFor (never the 64 KiB truncated tail), so an unchanged menu
+// succeeds while a changed menu or mid-sequence cursor hijack still fails with
+// screen_changed / menu_changed.
+func TestHerdrDevinReplyTruncatedScreen(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	hd := newFakeHerdr(t)
+	hd.setSnapshot(
+		[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "devin", "agent_status": "blocked"}},
+		[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "devin", "status": "blocked"}},
+	)
+	base, id := herdrReplyEnv(t, h, admin, hd)
+	eventually(t, "devin herdr pane not registered", func() bool {
+		return h.srv.isDevinHerdrPane(id, "w1:p1")
+	})
+
+	pad := strings.Repeat("scrollback output line 0123456789abcdef\n", 2100) // ~84 KB (> 64 KiB maxScreenBytes)
+	execMenu := string(readDevinScreenFixture(t, "04-approve-exec.txt"))
+	editAllowMenu := string(readDevinScreenFixture(t, "07-approve-edit.txt"))
+	editDenyMenu := string(readDevinScreenFixture(t, "07b-approve-edit-deny-selected.txt"))
+	editBypassMenu := strings.Replace(
+		strings.Replace(editDenyMenu, "  Bypass mode", "❭ Bypass mode", 1),
+		"❭ Deny", "  Deny", 1,
+	)
+
+	bigExec := pad + execMenu
+	if len(bigExec) < 81*1024 {
+		t.Fatalf("expected >=81 KB screen, got %d bytes", len(bigExec))
+	}
+
+	// 1. Unchanged 81 KB screen (cursor already on Allow, keys=["enter"]): succeeds.
+	hd.setScreen(bigExec)
+	r := admin.do("GET", base+"screen", nil)
+	mustStatus(t, r, 200, "get 81KB devin screen")
+	if r.json()["cut"] != true {
+		t.Fatalf("expected truncated screen (cut=true), got %v", r.json()["cut"])
+	}
+	digest1, _ := r.json()["digest"].(string)
+	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": digest1, "keys": []string{"enter"}}), 200, "approve 81KB screen unchanged")
+	if typed := hd.typed(); len(typed) != 1 || fmt.Sprint(typed[0]["keys"]) != "[enter]" {
+		t.Fatalf("case 1 typed = %v, want single [enter]", typed)
+	}
+
+	// 2. Menu changed before reply on 81 KB screen -> 409 screen_changed, no keys sent.
+	hd.setScreen(pad + editAllowMenu)
+	r = admin.do("POST", base+"reply", map[string]any{"digest": digest1, "keys": []string{"enter"}})
+	mustStatus(t, r, 409, "changed 81KB screen")
+	if r.code() != "screen_changed" {
+		t.Fatalf("case 2 code = %q, want screen_changed (%s)", r.code(), r.Body)
+	}
+	if len(hd.typed()) != 1 {
+		t.Fatalf("case 2 must not send keys on screen_changed, typed=%v", hd.typed())
+	}
+
+	// 3. Unchanged 81 KB screen with arrow keys (Deny -> Allow = 3x up + enter):
+	// arrow keys move cursor to Allow, re-read confirms Allow, Enter sent.
+	hd.mu.Lock()
+	hd.sent = nil
+	hd.screen = pad + editDenyMenu
+	hd.onKeys = func(keys []any) {
+		if len(keys) == 3 && keys[0] == "up" {
+			hd.screen = pad + editAllowMenu
+		}
+	}
+	hd.mu.Unlock()
+	r = admin.do("GET", base+"screen", nil)
+	mustStatus(t, r, 200, "get 81KB deny screen")
+	digest3, _ := r.json()["digest"].(string)
+	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": digest3, "keys": []string{"up", "up", "up", "enter"}}), 200, "approve 81KB screen with arrows")
+	if typed := hd.typed(); len(typed) != 2 || fmt.Sprint(typed[0]["keys"]) != "[up up up]" || fmt.Sprint(typed[1]["keys"]) != "[enter]" {
+		t.Fatalf("case 3 typed = %v, want [up up up] then [enter]", typed)
+	}
+
+	// 4. Cursor hijacked to Bypass mode between arrow keys and Enter on 81 KB screen:
+	// MUST return 409 menu_changed and MUST NOT send Enter or Esc.
+	hd.mu.Lock()
+	hd.sent = nil
+	hd.screen = "extra-line\n" + pad + editDenyMenu
+	hd.onKeys = func(keys []any) {
+		if len(keys) == 3 && keys[0] == "up" {
+			hd.screen = "extra-line\n" + pad + editBypassMenu
+		}
+	}
+	hd.mu.Unlock()
+	r = admin.do("GET", base+"screen", nil)
+	mustStatus(t, r, 200, "get 81KB hijack screen")
+	digest4, _ := r.json()["digest"].(string)
+	r = admin.do("POST", base+"reply", map[string]any{"digest": digest4, "keys": []string{"up", "up", "up", "enter"}})
+	mustStatus(t, r, 409, "hijacked 81KB screen")
+	if r.code() != "menu_changed" {
+		t.Fatalf("case 4 code = %q, want menu_changed (%s)", r.code(), r.Body)
+	}
+	for _, call := range hd.typed() {
+		ks := fmt.Sprint(call["keys"])
+		if strings.Contains(ks, "enter") || strings.Contains(ks, "esc") {
+			t.Fatalf("case 4 must not send enter or esc after cursor moved to Bypass: %v", hd.typed())
+		}
+	}
+}
+
+// Simulates dial-wait contention when opening the Enter herdr connection:
+// while enterTyper is waiting to dial, the user moves the cursor to Bypass
+// mode in the terminal. Because replyToPane dials enterTyper FIRST and only
+// then performs the final screen verification, it sees Bypass mode, closes
+// enterTyper without sending Enter/Esc, and returns 409 menu_changed.
+// Also verifies that a dial failure for enterTyper sends no Enter and returns
+// an error.
+func TestHerdrDevinReplyDialWaitCursorHijack(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	hd := newFakeHerdr(t)
+	hd.setSnapshot(
+		[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "devin", "agent_status": "blocked"}},
+		[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "devin", "status": "blocked"}},
+	)
+	base, id := herdrReplyEnv(t, h, admin, hd)
+	eventually(t, "devin herdr pane not registered", func() bool {
+		return h.srv.isDevinHerdrPane(id, "w1:p1")
+	})
+
+	editAllowMenu := string(readDevinScreenFixture(t, "07-approve-edit.txt"))
+	editDenyMenu := string(readDevinScreenFixture(t, "07b-approve-edit-deny-selected.txt"))
+	editBypassMenu := strings.Replace(
+		strings.Replace(editDenyMenu, "  Bypass mode", "❭ Bypass mode", 1),
+		"❭ Deny", "  Deny", 1,
+	)
+
+	origDial := herdrDialWaitFn
+	t.Cleanup(func() { herdrDialWaitFn = origDial })
+
+	// 1. Cursor starts on Deny; user picks Allow (3x up + enter).
+	// Arrow keys move cursor to Allow, then during enterTyper's DialWait
+	// (dial #1 of herdrDialWaitFn) the cursor is moved to Bypass mode.
+	// Final screen verification runs AFTER enterTyper connects and MUST reject
+	// with 409 menu_changed without sending enter or esc.
+	var dialCalls atomic.Int32
+	herdrDialWaitFn = func(ctx context.Context, client *ssh.Client, socket string, wait time.Duration) (*herdr.Client, error) {
+		n := dialCalls.Add(1)
+		if n == 1 {
+			// Simulate dial wait for enterTyper during which terminal input
+			// moves the cursor from Allow to Bypass mode.
+			hd.setScreen(editBypassMenu)
+		}
+		return origDial(ctx, client, socket, wait)
+	}
+	hd.mu.Lock()
+	hd.sent = nil
+	hd.screen = editDenyMenu
+	hd.onKeys = func(keys []any) {
+		if len(keys) == 3 && keys[0] == "up" {
+			hd.screen = editAllowMenu
+		}
+	}
+	hd.mu.Unlock()
+
+	r := admin.do("GET", base+"screen", nil)
+	mustStatus(t, r, 200, "get deny screen")
+	digest1, _ := r.json()["digest"].(string)
+
+	r = admin.do("POST", base+"reply", map[string]any{"digest": digest1, "keys": []string{"up", "up", "up", "enter"}})
+	mustStatus(t, r, 409, "cursor moved to Bypass during enterTyper dial wait")
+	if r.code() != "menu_changed" {
+		t.Fatalf("dial-wait hijack code = %q, want menu_changed (%s)", r.code(), r.Body)
+	}
+	if dialCalls.Load() != 2 {
+		t.Fatalf("expected 2 herdrDialWaitFn calls (enterTyper then reReader), got %d", dialCalls.Load())
+	}
+	for _, call := range hd.typed() {
+		ks := fmt.Sprint(call["keys"])
+		if strings.Contains(ks, "enter") || strings.Contains(ks, "esc") {
+			t.Fatalf("must not send enter or esc after dial-wait hijack: %v", hd.typed())
+		}
+	}
+
+	// 2. Dial failure on enterTyper: returns error and sends NO enter/esc.
+	dialCalls.Store(0)
+	herdrDialWaitFn = func(ctx context.Context, client *ssh.Client, socket string, wait time.Duration) (*herdr.Client, error) {
+		dialCalls.Add(1)
+		return nil, errors.New("dial failed: channels busy")
+	}
+	hd.mu.Lock()
+	hd.sent = nil
+	hd.screen = "line2\n" + editDenyMenu
+	hd.onKeys = func(keys []any) {
+		if len(keys) == 3 && keys[0] == "up" {
+			hd.screen = "line2\n" + editAllowMenu
+		}
+	}
+	hd.mu.Unlock()
+
+	r = admin.do("GET", base+"screen", nil)
+	mustStatus(t, r, 200, "get deny screen for dial failure")
+	digest2, _ := r.json()["digest"].(string)
+	r = admin.do("POST", base+"reply", map[string]any{"digest": digest2, "keys": []string{"up", "up", "up", "enter"}})
+	if r.Status < 400 {
+		t.Fatalf("expected error status on enterTyper dial failure, got %d (%s)", r.Status, r.Body)
+	}
+	if dialCalls.Load() != 1 {
+		t.Fatalf("expected 1 dial attempt on enterTyper failure, got %d", dialCalls.Load())
+	}
+	for _, call := range hd.typed() {
+		ks := fmt.Sprint(call["keys"])
+		if strings.Contains(ks, "enter") || strings.Contains(ks, "esc") {
+			t.Fatalf("must not send enter or esc on dial failure: %v", hd.typed())
+		}
 	}
 }

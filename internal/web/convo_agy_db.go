@@ -83,6 +83,21 @@ func parseAgyDBErrors(out []byte) []convo.AgyErrorStep {
 	return steps
 }
 
+// readAgyDBErrors queries step_type = 17 (ERROR_MESSAGE) rows with idx >= minIdx
+// from agy's per-conversation SQLite database in read-only mode.
+func (s *Server) readAgyDBErrors(ctx context.Context, sess *term.Session, dbPath string, minIdx int) []convo.AgyErrorStep {
+	if sess == nil || sess.Client() == nil || dbPath == "" {
+		return nil
+	}
+	qctx, cancel := context.WithTimeout(ctx, agyDBQueryTimeout)
+	defer cancel()
+	out, err := sshx.Output(qctx, sess.Client(), agyDBErrorsCommand(dbPath, minIdx), agyDBErrorsMax)
+	if err != nil || len(out) == 0 {
+		return nil
+	}
+	return parseAgyDBErrors(out)
+}
+
 // agyMergeDBErrors reads step_type = 17 (ERROR_MESSAGE) rows from agy's
 // per-conversation SQLite database and merges them into st.parser. Antigravity
 // CLI omits ERROR_MESSAGE steps from transcript_full.jsonl, so without this
@@ -114,13 +129,7 @@ func (s *Server) agyMergeDBErrors(ctx context.Context, sess *term.Session, st *c
 	st.agyDBAt = time.Now()
 	st.agyDBMinIdx = minIdx
 
-	qctx, cancel := context.WithTimeout(ctx, agyDBQueryTimeout)
-	defer cancel()
-	out, err := sshx.Output(qctx, sess.Client(), agyDBErrorsCommand(dbPath, minIdx), agyDBErrorsMax)
-	if err != nil || len(out) == 0 {
-		return
-	}
-	errs := parseAgyDBErrors(out)
+	errs := s.readAgyDBErrors(ctx, sess, dbPath, minIdx)
 	if len(errs) == 0 {
 		return
 	}
@@ -145,7 +154,7 @@ func (s *Server) agyRunningOnHost(sess *term.Session, st *convoState) {
 		return
 	}
 	var p *cmdProber
-	switch sess.Persistence {
+	switch sess.CurrentPersistence() {
 	case "herdr":
 		p = s.herdrSocks.cmdsOf(sess.ID)
 	case "tmux":

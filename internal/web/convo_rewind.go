@@ -1283,13 +1283,13 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid request body")
 		return
 	}
-	if sess.Persistence != "herdr" && sess.Persistence != "tmux" {
+	if sess.CurrentPersistence() != "herdr" && sess.CurrentPersistence() != "tmux" {
 		writeError(w, http.StatusConflict, "unsupported", "only in tmux and herdr sessions")
 		return
 	}
 	if b.PID <= 0 || b.Start <= 0 || !convoUUID.MatchString(b.Session) || !convoUUID.MatchString(b.MessageID) ||
-		(sess.Persistence == "herdr" && !herdrPane.MatchString(b.Pane)) ||
-		(sess.Persistence == "tmux" && !tmuxPane.MatchString(b.Pane)) {
+		(sess.CurrentPersistence() == "herdr" && !herdrPane.MatchString(b.Pane)) ||
+		(sess.CurrentPersistence() == "tmux" && !tmuxPane.MatchString(b.Pane)) {
 		writeError(w, http.StatusBadRequest, "bad_request", "valid pane, process, session and message_id are required")
 		return
 	}
@@ -1369,7 +1369,7 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 	socket := s.herdrSocks.get(sess.ID)
 	var liveTermID, liveHerdrSID, liveHerdrStatus, tmuxPanePID string
 	var livePI *herdr.PaneProcessInfoResult
-	if sess.Persistence == "herdr" {
+	if sess.CurrentPersistence() == "herdr" {
 		if socket == "" {
 			fail(rwErr(http.StatusConflict, "terminal_changed", "herdr socket is not available"))
 			return
@@ -1412,11 +1412,11 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 
 	// Locate real Claude Code process via /proc scan and verify identity & idle state.
 	tmuxTarget := ""
-	if sess.Persistence == "tmux" {
+	if sess.CurrentPersistence() == "tmux" {
 		tmuxTarget = b.Pane
 	}
 	var front *convoProc
-	if sess.Persistence == "herdr" {
+	if sess.CurrentPersistence() == "herdr" {
 		if plan := planHerdrFastLocate(livePI, b.Pane, herdr.Pane{}, false); plan.mode == herdrFastPIDs {
 			tFast := time.Now()
 			var locOut []byte
@@ -1442,10 +1442,10 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 		var locOut []byte
 		var lerr error
 		tmuxName := sess.CurrentTmuxSession()
-		if cout, ok := s.tryCorraldLocate(ctx, sess, proto.AgentLocateParams{Mode: sess.Persistence, TmuxName: tmuxName, TmuxPane: tmuxTarget}); ok {
+		if cout, ok := s.tryCorraldLocate(ctx, sess, proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: tmuxName, TmuxPane: tmuxTarget}); ok {
 			locOut = cout
 		} else {
-			locOut, lerr = claudeRewindExec(ctx, sess, &running, convoLocateCommand(sess.Persistence, tmuxName, tmuxTarget), convoLocateMax, 2*time.Second)
+			locOut, lerr = claudeRewindExec(ctx, sess, &running, convoLocateCommand(sess.CurrentPersistence(), tmuxName, tmuxTarget), convoLocateMax, 2*time.Second)
 		}
 		if lerr != nil {
 			s.perfLocate("locate.full", tLoc, lerr, 0, sess.HostID)
@@ -1457,7 +1457,7 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 			s.recordLocatedProcs(sess, located, true, "", tLoc)
 		}
 		s.perfLocate("locate.full", tLoc, nil, len(located.procs), sess.HostID)
-		front = pickConvoProc(located.procs, sess.Persistence, b.Pane, socket, located.tmuxPID, located.paneTTY, liveHerdrSID)
+		front = pickConvoProc(located.procs, sess.CurrentPersistence(), b.Pane, socket, located.tmuxPID, located.paneTTY, liveHerdrSID)
 	}
 	switch {
 	case front == nil || front.pid != b.PID || front.start != b.Start:
@@ -1483,7 +1483,7 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 
 	// Refresh log state and build rewind plan.
 	stateKey := sess.ID + "\x00"
-	if sess.Persistence == "herdr" {
+	if sess.CurrentPersistence() == "herdr" {
 		stateKey += b.Pane
 	}
 	st := s.convos.get(stateKey)
@@ -1535,7 +1535,7 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 		plan.ExpectedFiles = verifiedPaths
 	}
 
-	if sess.Persistence == "herdr" {
+	if sess.CurrentPersistence() == "herdr" {
 		pane = &herdrClaudeRewindPane{sess: sess, inflight: &running, socket: socket, pane: b.Pane, terminalID: liveTermID, pid: front.pid, start: front.start, sid: front.sid}
 	} else {
 		pane = &tmuxClaudeRewindPane{sess: sess, inflight: &running, pane: b.Pane, panePID: tmuxPanePID, pid: front.pid, start: front.start, sid: front.sid}

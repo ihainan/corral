@@ -6,6 +6,7 @@ import { CopyButton, Dialog, DialogHead } from '../components/ui'
 import { isDark, usePrefs } from '../prefs'
 import { Markdown } from './markdown'
 import { onMac } from './pageKeys'
+import { normalizeSendText } from './sendText'
 
 // A side question (Claude Code's /btw, from here): a question of the
 // conversation as it stands, answered beside it by a copy of the session
@@ -121,7 +122,7 @@ export function SideQuestion({ sid, bind, model, onClose }: { sid: string; bind:
     const el = body.current
     if (el) el.scrollTop = el.scrollHeight
   }, [last?.id, last?.state])
-  const q = text.trim()
+  const q = normalizeSendText(text).trim()
   const long = [...q].length > SIDE_MAX
   const can = !!q && !long && !asking
   const send = () => {

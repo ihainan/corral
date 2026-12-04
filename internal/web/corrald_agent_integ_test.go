@@ -75,7 +75,7 @@ var (
 func buildFakeLauncherBinary(t *testing.T) string {
 	t.Helper()
 	fakeLauncherOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "corral-fake-launcher-*")
+		dir, err := sharedTestDir("corral-fake-launcher-*")
 		if err != nil {
 			fakeLauncherErr = err
 			return

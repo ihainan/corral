@@ -33,6 +33,7 @@ const (
 	fxpRealpath = 16
 	fxpStat     = 17
 	fxpRename   = 18
+	fxpReadlink = 19
 	fxpStatus   = 101
 	fxpHandle   = 102
 	fxpData     = 103
@@ -400,8 +401,13 @@ func (r *reader) attrs(name string) *fileInfo {
 func pathReq(p string) func(packet) packet { return func(pk packet) packet { return pk.str(p) } }
 
 // RealPath resolves a path on the host.
-func (c *Client) RealPath(p string) (string, error) {
-	rp, err := c.call(fxpRealpath, pathReq(p))
+func (c *Client) RealPath(p string) (string, error) { return c.singleName(fxpRealpath, p) }
+
+// ReadLink reads the target of a symbolic link on the host.
+func (c *Client) ReadLink(p string) (string, error) { return c.singleName(fxpReadlink, p) }
+
+func (c *Client) singleName(typ byte, p string) (string, error) {
+	rp, err := c.call(typ, pathReq(p))
 	r, err := expect(rp, err, fxpName)
 	if err != nil {
 		return "", err

@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/ihainan/corral/internal/corrald/proto"
@@ -45,18 +44,16 @@ const (
 // as an option.
 var sideModel = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}$`)
 
-// sideQuestionText: the question as it is passed (trimmed), and whether it
-// may be: some words, no longer than sideQuestionMax, valid UTF-8, no
-// control characters but a line break and a tab. (It is the command's
-// input, never an argument: one begun with "-" is no option.)
+// sideQuestionText: the question as it is passed (normalized via
+// normalizeSendText and trimmed), and whether it may be: some words, no longer
+// than sideQuestionMax runes, valid UTF-8. (It is the command's input, never
+// an argument: one begun with "-" is no option.)
 func sideQuestionText(q string) (string, bool) {
-	q = strings.TrimSpace(q)
-	if q == "" || !utf8.ValidString(q) || utf8.RuneCountInString(q) > sideQuestionMax {
+	if !utf8.ValidString(q) {
 		return "", false
 	}
-	if strings.ContainsFunc(q, func(r rune) bool {
-		return r != '\n' && r != '\t' && (unicode.IsControl(r) || r == ' ' || r == ' ')
-	}) {
+	q = strings.TrimSpace(normalizeSendText(q))
+	if q == "" || utf8.RuneCountInString(q) > sideQuestionMax {
 		return "", false
 	}
 	return q, true
@@ -271,11 +268,11 @@ func (s *Server) apiConversationSide(w http.ResponseWriter, r *http.Request) {
 	q, qOK := sideQuestionText(b.Question)
 	if err != nil || !qOK || (b.Model != "" && !sideModel.MatchString(b.Model)) || b.PID <= 0 || b.Start <= 0 ||
 		!convoUUID.MatchString(b.Session) || b.Session == convoNoSession ||
-		(sess.Persistence == "herdr" && !herdrPane.MatchString(b.Pane)) || (sess.Persistence == "tmux" && !tmuxPane.MatchString(b.Pane)) {
+		(sess.CurrentPersistence() == "herdr" && !herdrPane.MatchString(b.Pane)) || (sess.CurrentPersistence() == "tmux" && !tmuxPane.MatchString(b.Pane)) {
 		writeError(w, http.StatusBadRequest, "bad_request", "the pane, the process, its session and a question are required")
 		return
 	}
-	if sess.Persistence != "herdr" && sess.Persistence != "tmux" {
+	if sess.CurrentPersistence() != "herdr" && sess.CurrentPersistence() != "tmux" {
 		writeError(w, http.StatusConflict, "unsupported", "only in tmux and herdr sessions")
 		return
 	}
@@ -321,21 +318,21 @@ func (s *Server) apiConversationSide(w http.ResponseWriter, r *http.Request) {
 	// The pane's agent is that process, a Claude Code, at that session — as
 	// the pane's conversation is read and a press checks it.
 	tmuxTarget := ""
-	if sess.Persistence == "tmux" {
+	if sess.CurrentPersistence() == "tmux" {
 		tmuxTarget = b.Pane
 	}
 	socket := s.herdrSocks.get(sess.ID)
 	wantSID := s.herdrSocks.sid(sess.ID, b.Pane)
 	var fastPlan herdrFastPlan
-	if sess.Persistence == "herdr" && b.Pane != "" && socket != "" {
+	if sess.CurrentPersistence() == "herdr" && b.Pane != "" && socket != "" {
 		hp, hasHP := s.herdrSocks.paneOf(sess.ID, b.Pane)
 		fastPlan = planHerdrFastLocate(s.herdrPaneProcessInfo(ctx, sess, socket, b.Pane), b.Pane, hp, hasHP)
 	}
 	var front *convoProc
 	for attempt := 0; attempt < 2; attempt++ {
 		tmuxName := sess.CurrentTmuxSession()
-		params := proto.AgentLocateParams{Mode: sess.Persistence, TmuxName: tmuxName, TmuxPane: tmuxTarget}
-		cmd := convoLocateCommand(sess.Persistence, tmuxName, tmuxTarget)
+		params := proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: tmuxName, TmuxPane: tmuxTarget}
+		cmd := convoLocateCommand(sess.CurrentPersistence(), tmuxName, tmuxTarget)
 		fastTry := attempt == 0 && fastPlan.mode == herdrFastPIDs
 		if fastTry {
 			params = proto.AgentLocateParams{Mode: "herdr", ShellPID: fastPlan.shellPID, PIDs: fastPlan.pids}
@@ -393,7 +390,7 @@ func (s *Server) apiConversationSide(w http.ResponseWriter, r *http.Request) {
 			}
 			continue
 		}
-		front = pickConvoProc(l.procs, sess.Persistence, b.Pane, socket, l.tmuxPID, l.paneTTY, wantSID)
+		front = pickConvoProc(l.procs, sess.CurrentPersistence(), b.Pane, socket, l.tmuxPID, l.paneTTY, wantSID)
 		break
 	}
 	if front == nil || front.agent != "claude" || front.pid != b.PID || front.start != b.Start || front.sid != b.Session {

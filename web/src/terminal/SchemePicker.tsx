@@ -146,17 +146,24 @@ export function SchemeDialog({ onClose }: { onClose: () => void }) {
   )
 }
 
+// Plain-text name of the current terminal scheme (for compact summaries).
+export function useCurrentSchemeName(): string {
+  const p = usePrefs()
+  const s = termScheme()
+  const follow = p.termTheme === 'ui'
+  const nameOf = (id: string) => allSchemes.find((x) => x.id === id)?.name ?? id
+  return follow ? t('schemes.followPair', { dark: nameOf(p.termThemeDark), light: nameOf(p.termThemeLight) }) : s.name
+}
+
 // The current choice as shown in Settings.
 export function CurrentScheme() {
   usePrefs()
   const s = termScheme()
-  const p = usePrefs()
-  const follow = p.termTheme === 'ui'
-  const nameOf = (id: string) => allSchemes.find((x) => x.id === id)?.name ?? id
+  const label = useCurrentSchemeName()
   return (
     <span className="scheme-current">
       <Swatch scheme={s} />
-      <span>{follow ? t('schemes.followPair', { dark: nameOf(p.termThemeDark), light: nameOf(p.termThemeLight) }) : s.name}</span>
+      <span>{label}</span>
     </span>
   )
 }

@@ -22,6 +22,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/proto"
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/sshx"
@@ -101,6 +102,18 @@ type herdrAgent struct {
 	ParentTermID  string `json:"parent_term_id,omitempty"`
 	ParentSession string `json:"parent_session,omitempty"`
 	LineageSource string `json:"lineage_source,omitempty"`
+	// CreatedAt is when this pane's agent (or its confirmed lineage edge) was
+	// created (unix milliseconds): for a confirmed child, the earlier of its
+	// tracked pane birth time and its persisted agent_lineage.created_at; for a
+	// non-child pane born while watched, its tracked birth time. 0 when unknown.
+	CreatedAt int64 `json:"created_at,omitempty"`
+	// WaitKind: when Status is "blocked", the classified wait kind
+	// ("approve", "question", "plan", "confirm", "relogin", "waiting") matching
+	// the shared askTextData.json table; "" when not yet read.
+	WaitKind string `json:"wait_kind,omitempty"`
+	// Interrupted: true when the pane's latest ended turn was interrupted by
+	// the user so the sidebar and header show "已中断" instead of "已完成".
+	Interrupted bool `json:"interrupted,omitempty"`
 }
 
 // statusMark names a pane's status as herdr counts them: its terminal and
@@ -422,7 +435,17 @@ type herdrSockets struct {
 	// acct: terminal session → canonical host account identity for its server.
 	acct map[string]hostAccountID
 	// lineage: terminal session → parent-child lineage tracker for its herdr server.
-	lineage map[string]*lineageTracker
+	lineage   map[string]*lineageTracker
+	titles    map[string]*codexTitler
+	agyTitles map[string]*agyTitler
+	waitKinds map[string]*waitKindTracker
+	// watches: terminal session → active watchHerdr cancellation handle.
+	watches map[string]*herdrWatchHandle
+}
+
+type herdrWatchHandle struct {
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 type watchedServer struct {
@@ -544,31 +567,50 @@ func (h *herdrSockets) watchedServersOf(owner int64) map[serverIdentity]bool {
 	return out
 }
 
-// snapshotsOf: the last snapshot of each herdr server a person's sessions
-// watch now, each server once (the one its watchers read last: another may
-// be behind, reconnecting say).
-func (h *herdrSockets) snapshotsOf(owner int64) []*herdr.Snapshot {
+type snapshotWithLineage struct {
+	snap *herdr.Snapshot
+	lt   *lineageTracker
+}
+
+func (h *herdrSockets) snapshotsOfWithLineage(owner int64) []snapshotWithLineage {
 	h.mu.Lock()
-	var ws []watchedServer
-	for _, w := range h.server {
+	type entry struct {
+		w  watchedServer
+		lt *lineageTracker
+	}
+	var ws []entry
+	for sid, w := range h.server {
 		if w.owner == owner {
-			ws = append(ws, w)
+			ws = append(ws, entry{w: w, lt: h.lineage[sid]})
 		}
 	}
 	h.mu.Unlock()
 	type read struct {
 		snap *herdr.Snapshot
+		lt   *lineageTracker
 		at   time.Time
 	}
 	best := map[string]read{}
-	for _, w := range ws {
-		if snap, at := w.latest(); snap != nil && (best[w.key].snap == nil || at.After(best[w.key].at)) {
-			best[w.key] = read{snap, at}
+	for _, e := range ws {
+		if snap, at := e.w.latest(); snap != nil && (best[e.w.key].snap == nil || at.After(best[e.w.key].at)) {
+			best[e.w.key] = read{snap: snap, lt: e.lt, at: at}
 		}
 	}
-	out := make([]*herdr.Snapshot, 0, len(best))
+	out := make([]snapshotWithLineage, 0, len(best))
 	for _, r := range best {
-		out = append(out, r.snap)
+		out = append(out, snapshotWithLineage{snap: r.snap, lt: r.lt})
+	}
+	return out
+}
+
+// snapshotsOf: the last snapshot of each herdr server a person's sessions
+// watch now, each server once (the one its watchers read last: another may
+// be behind, reconnecting say).
+func (h *herdrSockets) snapshotsOf(owner int64) []*herdr.Snapshot {
+	items := h.snapshotsOfWithLineage(owner)
+	out := make([]*herdr.Snapshot, 0, len(items))
+	for _, item := range items {
+		out = append(out, item.snap)
 	}
 	return out
 }
@@ -695,6 +737,53 @@ func (h *herdrSockets) lineageOf(id string) *lineageTracker {
 	return h.lineage[id]
 }
 
+func (h *herdrSockets) setTitles(id string, t *codexTitler) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.titles == nil {
+		h.titles = map[string]*codexTitler{}
+	}
+	h.titles[id] = t
+}
+
+func (h *herdrSockets) codexTitleOf(id, pane string) string {
+	h.mu.Lock()
+	t := h.titles[id]
+	h.mu.Unlock()
+	return t.titleOf(pane)
+}
+
+func (h *herdrSockets) setAgyTitles(id string, t *agyTitler) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.agyTitles == nil {
+		h.agyTitles = map[string]*agyTitler{}
+	}
+	h.agyTitles[id] = t
+}
+
+func (h *herdrSockets) agyTitleOf(id, pane string) string {
+	h.mu.Lock()
+	t := h.agyTitles[id]
+	h.mu.Unlock()
+	return t.titleOf(pane)
+}
+
+func (h *herdrSockets) setWaitKinds(id string, wt *waitKindTracker) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.waitKinds == nil {
+		h.waitKinds = map[string]*waitKindTracker{}
+	}
+	h.waitKinds[id] = wt
+}
+
+func (h *herdrSockets) waitKindsOf(id string) *waitKindTracker {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.waitKinds[id]
+}
+
 // reloadLineageForServer refreshes every other active watcher of the same
 // owner+host+herdr server after a link/unlink mutation so sibling tabs reflect
 // the change immediately.
@@ -733,6 +822,9 @@ func (h *herdrSockets) set(id, path string) {
 		delete(h.server, id)
 		delete(h.acct, id)
 		delete(h.lineage, id)
+		delete(h.titles, id)
+		delete(h.agyTitles, id)
+		delete(h.waitKinds, id)
 	} else {
 		h.path[id] = path
 	}
@@ -817,28 +909,104 @@ func (h *herdrSockets) get(id string) string {
 	return h.path[id]
 }
 
-// watchHerdr runs for the life of a herdr-attached session.
+func (h *herdrSockets) registerWatch(id string, cancel context.CancelFunc) *herdrWatchHandle {
+	wh := &herdrWatchHandle{cancel: cancel, done: make(chan struct{})}
+	h.mu.Lock()
+	if h.watches == nil {
+		h.watches = map[string]*herdrWatchHandle{}
+	}
+	prev := h.watches[id]
+	h.watches[id] = wh
+	h.mu.Unlock()
+	if prev != nil {
+		prev.cancel()
+	}
+	return wh
+}
+
+func (h *herdrSockets) clearWatch(id string, wh *herdrWatchHandle) {
+	h.mu.Lock()
+	if h.watches[id] == wh {
+		delete(h.watches, id)
+	}
+	h.mu.Unlock()
+	close(wh.done)
+}
+
+func (h *herdrSockets) cancelWatch(id string) *herdrWatchHandle {
+	h.mu.Lock()
+	wh := h.watches[id]
+	delete(h.watches, id)
+	h.mu.Unlock()
+	if wh != nil {
+		wh.cancel()
+	}
+	return wh
+}
+
+func (h *herdrSockets) setIfWatching(id string, wh *herdrWatchHandle, path string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.watches[id] != wh {
+		return false
+	}
+	h.path[id] = path
+	return true
+}
+
+func (h *herdrSockets) watching(id string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.watches[id] != nil
+}
+
+// stopHerdrWatch cancels any active watchHerdr for sess and clears its socket,
+// background prober mappings, and waiting-agent alert state immediately.
+func (s *Server) stopHerdrWatch(sess *term.Session) {
+	s.herdrSocks.cancelWatch(sess.ID)
+	s.herdrSocks.set(sess.ID, "")
+	s.codexPanes.forget(sess.ID)
+	s.endSessionAlerts(sess)
+}
+
+// watchHerdr runs for the life of a herdr-attached session (or until cancelled
+// by a late fallback to a plain shell).
 func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	wh := s.herdrSocks.registerWatch(sess.ID, cancel)
+	defer s.herdrSocks.clearWatch(sess.ID, wh)
 	go func() {
-		<-sess.Finished()
-		cancel()
+		select {
+		case <-sess.Finished():
+			cancel()
+		case <-ctx.Done():
+		}
 	}()
-	defer s.herdrSocks.set(sess.ID, "")
-	defer s.codexPanes.forget(sess.ID)
+	defer func() {
+		s.herdrSocks.set(sess.ID, "") // (before the alerts' end: their count is without it)
+		s.codexPanes.forget(sess.ID)
+		s.endSessionAlerts(sess) // (its agents wait no more)
+	}()
+	if sess.CurrentPersistence() != store.PersistHerdr {
+		return
+	}
 
 	// herdr starts its server when the session attaches; give it a moment.
 	var socket string
 	for attempt := 0; attempt < 10 && ctx.Err() == nil; attempt++ {
+		if sess.CurrentPersistence() != store.PersistHerdr {
+			return
+		}
 		dctx, dcancel := context.WithTimeout(ctx, 10*time.Second)
 		list, err := herdr.Discover(dctx, sess.Client())
 		dcancel()
-		if errors.Is(err, herdr.ErrNotInstalled) {
+		if errors.Is(err, herdr.ErrNotInstalled) || sess.CurrentPersistence() != store.PersistHerdr {
 			return
 		}
+		herdrName := sess.CurrentHerdrSession()
 		for _, si := range list {
-			if si.Running && ((sess.HerdrSession == "" && si.Default) || si.Name == sess.HerdrSession) {
+			if si.Running && ((herdrName == "" && si.Default) || si.Name == herdrName) {
 				socket = si.SocketPath
 			}
 		}
@@ -851,11 +1019,13 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 		case <-time.After(time.Duration(attempt+1) * time.Second):
 		}
 	}
-	if socket == "" {
+	if socket == "" || ctx.Err() != nil || sess.CurrentPersistence() != store.PersistHerdr {
 		return
 	}
-	s.herdrSocks.set(sess.ID, socket)
-	name := sess.HerdrSession
+	if !s.herdrSocks.setIfWatching(sess.ID, wh, socket) {
+		return
+	}
+	name := sess.CurrentHerdrSession()
 	if name == "" {
 		name = "default"
 	}
@@ -891,16 +1061,18 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	s.herdrSocks.setBg(sess.ID, bg)
 	chimes := newChimeCounts()
 	s.herdrSocks.setChimes(sess.ID, chimes)
+	waitKinds := newWaitKindTracker()
+	s.herdrSocks.setWaitKinds(sess.ID, waitKinds)
 	lineage := s.newLineageTracker(sess, server, socket, name)
 	s.herdrSocks.setLineage(sess.ID, lineage)
 	lineage.setNeedLogs(func(lctx context.Context) {
 		tLoc := time.Now()
 		var locOut []byte
 		var locErr error
-		if cout, ok := s.tryCorraldLocate(lctx, sess, proto.AgentLocateParams{Mode: sess.Persistence, TmuxName: sess.CurrentTmuxSession()}); ok {
+		if cout, ok := s.tryCorraldLocate(lctx, sess, proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: sess.CurrentTmuxSession()}); ok {
 			locOut = cout
 		} else {
-			locOut, locErr = sshx.Output(lctx, sess.Client(), convoLocateCommand(sess.Persistence, sess.CurrentTmuxSession(), "")+"; "+hostNowCommand, convoLocateMax)
+			locOut, locErr = sshx.Output(lctx, sess.Client(), convoLocateCommand(sess.CurrentPersistence(), sess.CurrentTmuxSession(), "")+"; "+hostNowCommand, convoLocateMax)
 		}
 		if locErr != nil {
 			s.recordCorraldHintSessionError(sess, HintOpStatus, locErr)
@@ -947,8 +1119,10 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 		}
 		return codexNames(panes), nil
 	})
+	s.herdrSocks.setTitles(sess.ID, titles)
 	go titles.run(ctx)
 	agyTitles := s.newServerAgyTitler(sess, socket)
+	s.herdrSocks.setAgyTitles(sess.ID, agyTitles)
 	go agyTitles.run(ctx)
 	// When each agent last wrote to its log: what the panes the gateway
 	// never saw change are shown by (see paneSince). Looked for beside the
@@ -983,10 +1157,10 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 			var locOut []byte
 			var locErr error
 			tmuxName := sess.CurrentTmuxSession()
-			if cout, ok := s.tryCorraldLocate(lctx, sess, proto.AgentLocateParams{Mode: sess.Persistence, TmuxName: tmuxName, Times: true}); ok {
+			if cout, ok := s.tryCorraldLocate(lctx, sess, proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: tmuxName, Times: true}); ok {
 				locOut = cout
 			} else {
-				out, err := sshx.Output(lctx, sess.Client(), convoLocateTimesCommand(sess.Persistence, tmuxName)+"; "+hostNowCommand, convoLocateMax)
+				out, err := sshx.Output(lctx, sess.Client(), convoLocateTimesCommand(sess.CurrentPersistence(), tmuxName)+"; "+hostNowCommand, convoLocateMax)
 				locOut, locErr = out, err
 			}
 			out, err := locOut, locErr
@@ -1048,6 +1222,9 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	)
 	var lastPublished []byte
 	send := func(sum herdrSummary) { // (with mu held: none goes out of order)
+		if ctx.Err() != nil || sess.CurrentPersistence() != store.PersistHerdr {
+			return
+		}
 		sum.Keys, sum.KeysUnknown = keys, !keysRead
 		last = &sum
 		told := rounds.withSeen(sum)
@@ -1057,6 +1234,7 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 		titles.decorate(&told)
 		agyTitles.decorate(&told)
 		lineage.decorate(&told)
+		waitKinds.decorate(&told)
 		if b, err := json.Marshal(told); err == nil {
 			sess.PublishMeta(b)
 			if !bytes.Equal(b, lastPublished) {
@@ -1093,6 +1271,9 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	var latest func() *herdr.Snapshot // (the watcher's, once made)
 	w := herdr.NewWatcher(sess.Client(), socket,
 		func(snap *herdr.Snapshot) {
+			if ctx.Err() != nil || sess.CurrentPersistence() != store.PersistHerdr {
+				return
+			}
 			s.herdrSocks.setSids(sess.ID, snap)
 			s.herdrSocks.setView(sess.ID, snap)
 			lineage.OnSnapshot(ctx, snap)
@@ -1100,12 +1281,10 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 			rounds.number(&sum, false)
 			titles.track(&sum)
 			agyTitles.track(&sum)
-			hasAgy, hasDevin, hasOpenCode := false, false, false
+			hasDevin, hasOpenCode := false, false
 			for _, w := range sum.Workspaces {
 				for _, a := range w.Agents {
-					if isAgyAgent(a.Agent) {
-						hasAgy = true
-					} else if isDevinAgent(a.Agent) {
+					if isDevinAgent(a.Agent) {
 						hasDevin = true
 					} else if isOpenCodeAgent(a.Agent) {
 						hasOpenCode = true
@@ -1114,9 +1293,6 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 					bg.consider(a.PaneID, a.Agent, a.Status, sid, a.Round)
 					cmds.consider(a.PaneID, a.Agent, a.Status, s.cmdSession(sess, a.PaneID, a.Agent, a.Title, sid))
 				}
-			}
-			if hasAgy {
-				s.warmAgyQuota(sess)
 			}
 			if hasDevin {
 				s.readDevinQuotaPassive(sess)
@@ -1128,6 +1304,9 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 		},
 		// (A change is told before the snapshot that has it.)
 		func(tr herdr.Transition) {
+			if ctx.Err() != nil || sess.CurrentPersistence() != store.PersistHerdr {
+				return
+			}
 			// (What herdr shows as of the snapshot that has this change, not
 			// the one before: the focus may have moved in the same reading.)
 			if snap := latest(); snap != nil {
@@ -1142,6 +1321,64 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 			if isAgyAgent(tr.Pane.Agent) && (tr.To == herdr.StatusWorking || tr.To == herdr.StatusDone || tr.To == herdr.StatusIdle) {
 				agyTitles.nudge(tr.Pane.ID)
 			}
+			if isDevinAgent(tr.Pane.Agent) {
+				switch tr.To {
+				case herdr.StatusWorking, herdr.StatusGone:
+					waitKinds.clearOverrideBlocked(tr.Pane.ID)
+				case herdr.StatusDone, herdr.StatusIdle:
+					// Herdr may misclassify Devin 3000.16+ approval menus as done/idle,
+					// or report done after an interrupted stream or canceled approval.
+					// Probe the screen & DB turn state right away to flip approvals to
+					// blocked, interrupted turns to "已中断", and startup/no-user turns to idle.
+					if tr.From == herdr.StatusWorking || tr.From == herdr.StatusBlocked {
+						pane := tr.Pane
+						toStatus := tr.To
+						roundN := r.n
+						go func() {
+							parsed, _, ok := s.probeDevinScreen(ctx, sess, pane.ID)
+							if cur, okCur := rounds.current(pane.ID); !okCur || (roundN > 0 && cur.n != roundN) {
+								return
+							}
+							if ok && parsed.State == convo.DevinStateApproval {
+								waitKinds.setOverrideBlocked(pane.ID, waitKindApprove)
+								return
+							}
+							waitKinds.clearOverrideBlocked(pane.ID)
+							if toStatus == herdr.StatusDone {
+								outcome := s.devinTurnOutcomeForPane(sess, pane, roundN)
+								if cur, okCur := rounds.current(pane.ID); !okCur || roundN <= 0 || cur.n != roundN {
+									return
+								}
+								if outcome.interrupted {
+									s.mayMarkRoundInterrupted(sess.ID, pane.ID, roundN, outcome.interruptEv)
+								} else if ev := s.startupSuppressEvidence(ctx, sess, pane, roundN, outcome); ev.allowedFor(roundN) {
+									s.maySuppressDone(sess.ID, pane.ID, roundN, ev)
+								}
+							}
+						}()
+					}
+				}
+			} else if tr.To == herdr.StatusDone && (tr.From == herdr.StatusWorking || tr.From == herdr.StatusBlocked) &&
+				(s.paneWatched(sess.ID, tr.Pane.ID) || (s.notifier == nil && getSendAlertHook() == nil)) {
+				// For watched panes (or when push notifications are disabled),
+				// run the same screen/user-turn check so startup dialogs never
+				// flash "已完成" in the sidebar/header.
+				pane := tr.Pane
+				roundN := r.n
+				trCopy := tr
+				go func() {
+					_ = s.bgAwait(sess.ID, pane.ID, roundN)
+					outcome := s.turnOutcomeFor(sess, trCopy, roundN)
+					if cur, okCur := rounds.current(pane.ID); !okCur || roundN <= 0 || cur.n != roundN {
+						return
+					}
+					if outcome.interrupted {
+						s.mayMarkRoundInterrupted(sess.ID, pane.ID, roundN, outcome.interruptEv)
+					} else if ev := s.startupSuppressEvidence(ctx, sess, pane, roundN, outcome); ev.allowedFor(roundN) {
+						s.maySuppressDone(sess.ID, pane.ID, roundN, ev)
+					}
+				}()
+			}
 			s.onAgentTransition(sess, h, tr)
 		},
 	)
@@ -1150,6 +1387,65 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	w.ServerName = name
 	w.Log = s.log
 	go s.recheckSeen(ctx, sess, rounds, w.Latest) // (see recheck)
+	// Fast Devin 3000.16+ approval prober: herdr leaves Devin in StatusWorking
+	// (~15-20s) while Devin sits on a new approval menu. Probing working Devin
+	// panes every 2s over the local herdr Unix socket (~1ms, zero SSH execs)
+	// surfaces the approval card and push alert within seconds without relaxing
+	// any reply verification.
+	go func() {
+		tick := time.NewTicker(2 * time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
+			snap := w.Latest()
+			if snap == nil || sess.CurrentPersistence() != store.PersistHerdr {
+				continue
+			}
+			wsLabels := map[string]string{}
+			for _, ws := range snap.Workspaces {
+				wsLabels[ws.ID] = ws.Label
+			}
+			seenDevin := map[string]bool{}
+			for _, list := range [][]herdr.Pane{snap.Agents, snap.Panes} {
+				for _, p := range list {
+					if !isDevinAgent(p.Agent) || seenDevin[p.ID] {
+						continue
+					}
+					seenDevin[p.ID] = true
+					hadOverride := waitKinds.hasOverrideBlocked(p.ID)
+					if p.AgentStatus != herdr.StatusWorking && !hadOverride {
+						continue
+					}
+					parsed, _, ok := s.probeDevinScreen(ctx, sess, p.ID)
+					if !ok {
+						continue
+					}
+					if parsed.State == convo.DevinStateApproval && parsed.Approval != nil {
+						if !hadOverride {
+							waitKinds.setOverrideBlocked(p.ID, waitKindApprove)
+							bp := p
+							bp.AgentStatus = herdr.StatusBlocked
+							if title := convo.DevinApprovalSummary(parsed.Approval); title != "" {
+								bp.Title = title
+							}
+							s.onHerdrTransition(sess, h, herdr.Transition{
+								Pane:      bp,
+								Workspace: wsLabels[p.WorkspaceID],
+								From:      herdr.StatusWorking,
+								To:        herdr.StatusBlocked,
+							})
+						}
+					} else if hadOverride {
+						waitKinds.clearOverrideBlocked(p.ID)
+					}
+				}
+			}
+		}
+	}()
 	s.herdrSocks.setServer(sess.ID, server, sess.OwnerID, w.LatestAt, w.Again)
 	acct := s.hostAccountOf(ctx, sess.OwnerID, sess.HostID, h)
 	s.herdrSocks.setServerAccount(sess.ID, acct)
@@ -1164,6 +1460,9 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	}
 	rounds.setPoke(again)
 	bg.setPoke(again)
+	bg.setOnInterrupt(func(pane string, round int64, ev doneDecisionEvidence) {
+		s.mayMarkRoundInterrupted(sess.ID, pane, round, ev)
+	})
 	cmds.setPoke(func() {
 		for _, link := range cmds.envPaneLinks(socket) {
 			lineage.RecordEnvLink(ctx, link.ChildPane, link.ParentSession)
@@ -1174,14 +1473,22 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	titles.setPoke(again)
 	agyTitles.setPoke(again)
 	lineage.setPoke(again)
+	waitKinds.setPoke(again)
 	w.OnEvent = func(event string, data json.RawMessage) {
+		if ctx.Err() != nil || sess.CurrentPersistence() != store.PersistHerdr {
+			return
+		}
 		lineage.OnEvent(ctx, event, data)
+		s.noteHerdrPaneEvent(sess.ID, event, data)
 	}
 	// Subagents found back by the prober's own look, the turn's end that
 	// would have told it not seen (two changes in one snapshot): the
 	// "finished" held back goes, as for a turn ending now, if it is done
 	// still (see onHerdrTransition).
 	bg.setBack(func(pane string) {
+		if ctx.Err() != nil || sess.CurrentPersistence() != store.PersistHerdr {
+			return
+		}
 		snap := w.Latest()
 		if snap == nil {
 			return
@@ -1208,6 +1515,9 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	// The browser holds the last summary as current until told otherwise;
 	// it keeps it (a page opened meanwhile gets it too), marked as old.
 	w.OnLost = func() {
+		if ctx.Err() != nil || sess.CurrentPersistence() != store.PersistHerdr {
+			return
+		}
 		rounds.lostHerdr()
 		snap := w.Latest()
 		if snap == nil {
@@ -1232,11 +1542,12 @@ func (s *Server) watchHerdr(sess *term.Session, h *store.Host) {
 	}
 	w.Run(ctx)
 	s.corraldNotify.noteHerdrWatcherStopped(sess.ID, sess.OwnerID, acct, socket, w.Latest())
-	s.herdrSocks.set(sess.ID, "") // (before the alerts' end: their count is without it)
-	s.endSessionAlerts(sess)      // (its agents wait no more)
 }
 
 func (s *Server) onAgentTransition(sess *term.Session, h *store.Host, tr herdr.Transition) {
+	if sess.CurrentPersistence() == store.PersistNone {
+		return
+	}
 	s.chimeOn(sess, tr)
 	s.onHerdrTransition(sess, h, tr)
 }
@@ -1375,6 +1686,9 @@ func (s *Server) apiHerdrAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		err = c.SendKeys(ctx, b.Target, []string{"esc"})
+		if err == nil {
+			s.notePaneInput(sess.ID, b.Target)
+		}
 	case "unzoom":
 		err = c.ZoomPane(ctx, "", "off")
 	case "zoom_toggle":
@@ -1518,19 +1832,25 @@ func paneScreenCut(ctx context.Context, c *herdr.Client, pane string) (text, dig
 }
 
 func paneScreenCutFor(ctx context.Context, c *herdr.Client, pane string, agy bool) (text, digest string, cut bool, err error) {
+	_, text, digest, cut, err = paneScreenFullFor(ctx, c, pane, agy)
+	return text, digest, cut, err
+}
+
+func paneScreenFullFor(ctx context.Context, c *herdr.Client, pane string, agy bool) (full, text, digest string, cut bool, err error) {
 	if agy {
-		text, err = c.ReadPaneSource(ctx, pane, "recent", 60)
+		full, err = c.ReadPaneSource(ctx, pane, "recent", 60)
 		if err != nil {
-			text, err = c.ReadPane(ctx, pane, 0)
+			full, err = c.ReadPane(ctx, pane, 0)
 		}
 	} else {
-		text, err = c.ReadPane(ctx, pane, 0)
+		full, err = c.ReadPane(ctx, pane, 0)
 	}
 	if err != nil {
-		return "", "", false, err
+		return "", "", "", false, err
 	}
-	text = strings.TrimRight(strings.ReplaceAll(text, "\r\n", "\n"), " \t\n")
-	sum := sha256.Sum256(steadyScreen([]byte(text)))
+	full = strings.TrimRight(strings.ReplaceAll(full, "\r\n", "\n"), " \t\n")
+	sum := sha256.Sum256(steadyScreen([]byte(full)))
+	text = full
 	if len(text) > maxScreenBytes {
 		at := len(text) - maxScreenBytes
 		for at < len(text) && !utf8.RuneStart(text[at]) {
@@ -1538,7 +1858,7 @@ func paneScreenCutFor(ctx context.Context, c *herdr.Client, pane string, agy boo
 		}
 		text, cut = text[at:], true
 	}
-	return text, hex.EncodeToString(sum[:]), cut, nil
+	return full, text, hex.EncodeToString(sum[:]), cut, nil
 }
 
 // answeredFor is how long an answered screen stays answered: the same
@@ -1860,23 +2180,38 @@ func (s *Server) apiHerdrReply(w http.ResponseWriter, r *http.Request) {
 		Digest string   `json:"digest"`
 		Keys   []string `json:"keys"`
 		Text   string   `json:"text"`
+		Choice string   `json:"choice"`
 	}
 	if err := readJSON(r, &b); err != nil || !herdrPaneID.MatchString(pane) || len(b.Digest) != 64 {
 		writeError(w, http.StatusBadRequest, "bad_request", "pane, digest and an answer are required")
 		return
 	}
+	var text string
 	switch {
 	case b.Text != "" && len(b.Keys) == 0:
-		if utf8.RuneCountInString(b.Text) > maxReplyText || !utf8.ValidString(b.Text) || strings.ContainsFunc(b.Text, unicode.IsControl) {
-			writeError(w, http.StatusBadRequest, "bad_request", "the text is too long or has control characters")
+		norm, code := replyTextCheck(b.Digest, nil, b.Text)
+		if code != "" {
+			switch code {
+			case "text_too_long":
+				writeError(w, http.StatusBadRequest, "text_too_long", "the reply text is too long")
+			case "text_invalid":
+				writeError(w, http.StatusBadRequest, "text_invalid", "the reply text is empty or cannot be sent")
+			default:
+				writeError(w, http.StatusBadRequest, "bad_request", "pane, digest and an answer are required")
+			}
 			return
 		}
-	case b.Text == "" && len(b.Keys) >= 1 && len(b.Keys) <= 4:
+		text = norm
+	case b.Text == "" && len(b.Keys) >= 1:
 		for _, k := range b.Keys {
 			if !replyKeys[k] {
 				writeError(w, http.StatusBadRequest, "bad_request", "key not allowed: "+k)
 				return
 			}
+		}
+		if !validReplyKeys(b.Keys) {
+			writeError(w, http.StatusBadRequest, "bad_request", "too many keys")
+			return
 		}
 	default:
 		writeError(w, http.StatusBadRequest, "bad_request", "send either keys or text")
@@ -1886,17 +2221,21 @@ func (s *Server) apiHerdrReply(w http.ResponseWriter, r *http.Request) {
 	if sess == nil {
 		return
 	}
-	s.replyToPane(w, r, sess, socket, pane, b.Digest, b.Keys, b.Text, nil)
+	s.replyToPane(w, r, sess, socket, pane, b.Digest, b.Keys, text, b.Choice, nil)
 }
 
 // answerSettle is how long a pane's turn is held after an answer that may
 // still reach it (see replyToPane).
 const answerSettle = 3 * time.Second
 
+// herdrDialWaitFn is herdr.DialWait (overridable in unit tests to simulate
+// dial-wait contention on SSH auxiliary channels).
+var herdrDialWaitFn = herdr.DialWait
+
 // replyToPane types an answer (keys, or text and Enter) into a herdr pane if
 // its screen is still the one named by digest (and, with still, while it
 // says so: checked right before typing), and writes the outcome.
-func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.Session, socket, pane, digest string, keys []string, text string, still func() bool) {
+func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.Session, socket, pane, digest string, keys []string, text, wantChoice string, still func() bool) {
 	// Bound to the login: signing out (or being signed out) cancels an
 	// answer still waiting or connecting, and it is checked once more right
 	// before typing.
@@ -1944,7 +2283,8 @@ func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.
 	}
 	defer typer.Close()
 	agyPane := s.isAgyHerdrPane(sess.ID, pane)
-	shown, shownDigest, shownCut, err := paneScreenCutFor(ctx, reader, pane, agyPane)
+	devinPane := s.isDevinHerdrPane(sess.ID, pane)
+	fullShown, shown, shownDigest, shownCut, err := paneScreenFullFor(ctx, reader, pane, agyPane)
 	reader.Close()
 	if err != nil {
 		writeHerdrError(w, err)
@@ -1967,13 +2307,111 @@ func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.
 		writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
 		return
 	}
+	var menuWant string
+	var agentHint string
+	if hp, ok := s.herdrSocks.paneOf(sess.ID, pane); ok {
+		agentHint = hp.Agent
+	}
+	agentKind := agentHint
+	if devinPane {
+		agentKind = "devin"
+	}
+	if text == "" && len(keys) > 0 && (devinPane || keysHasEnter(keys)) {
+		var code, msg string
+		var ok bool
+		// Verify against the same full screen input whose digest was served to
+		// the page, so >64 KiB truncated screens do not fail digest re-checking.
+		menuWant, code, msg, ok = replyMenuTargetForScreen(agentKind, []byte(fullShown), digest, keys, wantChoice)
+		if !ok {
+			writeErrorExtra(w, http.StatusConflict, code, msg, screen)
+			return
+		}
+	}
+	roundBeforePress := s.paneRound(sess.ID, pane)
 	if text != "" {
 		err = typer.SendInput(ctx, pane, text, []string{"enter"})
+	} else if keysHasEnter(keys) {
+		// All approval/choice-menu Enter replies go through the single unified
+		// convo.PressMenuEnterFor verifier (never allowing an empty target):
+		// send arrow keys first (if any), pause briefly for repaint, dial the
+		// Enter connection BEFORE the final check, re-read the live screen, and
+		// verify highlighted name + scope match menuWant before pressing Enter.
+		moved := len(keys) > 1
+		if moved {
+			err = typer.SendKeys(ctx, pane, keys[:len(keys)-1])
+			typer.Close()
+		}
+		if err == nil {
+			var enterTyper *herdr.Client
+			err = convo.PressMenuEnterFor(
+				ctx,
+				agentKind,
+				menuWant,
+				moved,
+				func(pctx context.Context) (string, error) {
+					if moved {
+						var terr error
+						enterTyper, terr = herdrDialWaitFn(pctx, sess.Client(), socket, 2*time.Second)
+						if terr != nil {
+							return "", terr
+						}
+					} else {
+						enterTyper = typer
+					}
+					reReader, rerr := herdrDialWaitFn(pctx, sess.Client(), socket, 2*time.Second)
+					if rerr != nil {
+						if moved && enterTyper != nil {
+							enterTyper.Close()
+							enterTyper = nil
+						}
+						return "", convo.ErrMenuUnreadable
+					}
+					afterShown, _, _, rerr := paneScreenCutFor(pctx, reReader, pane, agyPane)
+					reReader.Close()
+					if rerr != nil {
+						if moved && enterTyper != nil {
+							enterTyper.Close()
+							enterTyper = nil
+						}
+						return "", convo.ErrMenuUnreadable
+					}
+					return afterShown, nil
+				},
+				func(pctx context.Context) error {
+					sendErr := enterTyper.SendKeys(pctx, pane, []string{"enter"})
+					if moved && enterTyper != nil {
+						enterTyper.Close()
+						enterTyper = nil
+					}
+					return sendErr
+				},
+			)
+			if moved && enterTyper != nil {
+				enterTyper.Close()
+			}
+			if errors.Is(err, convo.ErrMenuUnreadable) {
+				if devinPane {
+					s.devinPressed(sess, pane)
+				}
+				writeError(w, http.StatusConflict, "menu_unreadable", convo.ErrMenuUnreadable.Error())
+				return
+			}
+			if errors.Is(err, convo.ErrMenuChanged) {
+				if devinPane {
+					s.devinPressed(sess, pane)
+				}
+				writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
+				return
+			}
+		}
 	} else {
 		err = typer.SendKeys(ctx, pane, keys)
 	}
 	if agyPane {
 		s.agyPressed(sess, pane)
+	}
+	if devinPane {
+		s.devinPressed(sess, pane)
 	}
 	// Whether it was typed: herdr said so, herdr refused, or the answer was
 	// lost on the way (then it may have been typed). Every attempt is
@@ -1988,6 +2426,17 @@ func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.
 	}
 	if outcome != "refused" {
 		lock.digest, lock.at = digest, time.Now()
+		s.notePaneInput(sess.ID, pane)
+		if devinPane && len(keys) == 1 && keys[0] == "esc" {
+			s.mayMarkRoundInterrupted(sess.ID, pane, roundBeforePress, doneDecisionEvidence{
+				LiveRead: true,
+				Complete: true,
+				Positive: true,
+				Round:    roundBeforePress,
+				ArmNext:  true,
+				Source:   "user_stop",
+			})
+		}
 	}
 	typer.Close()
 	if err == nil {

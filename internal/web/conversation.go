@@ -16,8 +16,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"math"
 	"net/http"
@@ -35,6 +37,7 @@ import (
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/gw"
 	"github.com/ihainan/corral/internal/corrald/proto"
+	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/sftplite"
 	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/term"
@@ -242,7 +245,7 @@ printf 'hostnow=%s\0' "$(date +%s 2>/dev/null)"
 nl=$(printf '\nx'); nl=${nl%x}
 btime=$(sed -n 's/^btime \([0-9]*\)$/\1/p' /proc/stat 2>/dev/null); hz=$(getconf CLK_TCK 2>/dev/null)
 case $hz in ''|*[!0-9]*|0) hz=;; esac
-` + codexFdsSh + agyFdsSh + devinFdsSh + `
+` + codexFdsSh + agyFdsSh + devinFdsSh + piFdsSh + `
 # Codex's subcommand ($1 its pid): its first word after options and their
 # values ("codex -p exec" is no exec; "codex -c x=1 exec" is), none after
 # "--". Those that do not converse (exec, review, …) are no agent to type to.
@@ -410,7 +413,7 @@ emit_claude() { # pid sessionfile cfgdir
   rec "$_ecpid" "$st" "$fg" "$ps" "$sid" "$log" claude
   return 0
 }
-codexes= opencodes= agys= devins=
+codexes= opencodes= agys= devins= pis=
 case $only in
 tree:*)
   _t=${only#tree:}
@@ -510,7 +513,7 @@ tree:*)
             _fast_inc=1; break
           fi
         fi ;;
-      codex|opencode|devin) _fast_inc=1; break;;
+      codex|opencode|devin|pi) _fast_inc=1; break;;
       esac
     done
   fi
@@ -562,6 +565,7 @@ tree:*)
     opencode) opencodes="$opencodes $d";;
     agy) agys="$agys $d";;
     devin) devins="$devins $d";;
+    pi) [ "$only" = opencode ] || { pi_exe_ok "$d" && pis="$pis $d"; };;
     claude) [ "$only" = opencode ] || claudes="$claudes $d";;
     node|bun) [ "$only" = opencode ] || { grep -q 'claude' "$d/cmdline" 2>/dev/null && claudes="$claudes $d"; };;
     [0-9]*.[0-9]*) [ "$only" = opencode ] || { case $(readlink "$d/exe" 2>/dev/null) in */claude/*) claudes="$claudes $d";; esac; };;
@@ -574,7 +578,7 @@ tree:*)
     claude_cfg_dir "$d"
     [ -f "$clcfg/sessions/$pid.json" ] && emit_claude "$pid" "$clcfg/sessions/$pid.json" "$clcfg" || true
   done
-  [ "$only" = opencode ] && codexes= agys= devins=
+  [ "$only" = opencode ] && codexes= agys= devins= pis=
   ;;
 esac
 # What a log says of itself, from its head: where it was begun and when.
@@ -715,7 +719,8 @@ for d in $agys; do
   stat_of "$pid" || continue
   rec "$pid" "$st" "$fg" "$st" "$sid" "$log" agy
 done
-# Devin CLI: see devinLocateSh.` + devinLocateSh + `exit 0`
+# Devin CLI: see devinLocateSh.` + devinLocateSh + `
+# pi coding agent: see piLocateSh.` + piLocateSh + `exit 0`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(tmuxName) + " " + sshx.QuoteShell(tmuxPane) + " " + sshx.QuoteShell(times) + " " + sshx.QuoteShell(only)
 }
 
@@ -822,12 +827,14 @@ type convoProc struct {
 	wrote      int64 // when its log was last written, unix milliseconds (0: not known)
 	wroteTold  bool  // wrote is its last record's time (not the file's)
 	sid, log   string
-	agent      string // "claude" (Claude Code), "codex", "opencode", "agy" or "devin"
+	agent      string // "claude" (Claude Code), "codex", "opencode", "agy", "devin" or "pi"
 	// ocService: an OpenCode 2's, whose database its background service
 	// holds (opencode serve --service, found by the port it talks to):
 	// what herdr says of its session may be another pane's (the service
 	// tells herdr, as the pane that began it), not taken.
-	ocService     bool
+	ocService   bool
+	piAmbiguous bool  // (pi) multiple pi processes share the same session directory
+	piMtime     int64 // (pi) latest session file mtime in unix ms (for comparison with started)
 	herdrPane     string
 	herdrSocket   string
 	tmuxSocket    string // (TMUX is "<socket>,<server pid>,<session index>")
@@ -1110,6 +1117,13 @@ func parseConvoLocate(out string) (l convoLocated) {
 				p.agent = v
 			case "via":
 				p.ocService = v == "service"
+				if v == "ambiguous" {
+					p.piAmbiguous = true
+				} else if ms, ok := strings.CutPrefix(v, "mtime:"); ok {
+					if n, err := strconv.ParseInt(ms, 10, 64); err == nil && n > 0 {
+						p.piMtime = n
+					}
+				}
 			case "ep":
 				p.ep = convoEPOf(v)
 			case "auth":
@@ -1154,6 +1168,15 @@ func parseConvoLocate(out string) (l convoLocated) {
 		}
 		switch p.agent {
 		case "codex", "agy", "devin":
+		case "pi":
+			if p.piAmbiguous {
+				p.log, p.sid = "", convoNoSession
+			} else if p.log != "" && p.started > 0 && p.piMtime > 0 && p.piMtime < p.started {
+				// Latest session file predates this pi process: no messages written yet.
+				p.log, p.sid = "", convoNoSession
+			} else if p.log != "" && p.piMtime > 0 && !p.wroteTold {
+				p.wrote = p.piMtime
+			}
 		case "opencode":
 			// (Its session is told after: by herdr, or by where it runs.)
 			if p.sid != convoNoSession {
@@ -1193,6 +1216,9 @@ func convoLogOf(agent, log, sid string) bool {
 	if agent == "agy" {
 		return sid != "" && sid != convoNoSession && strings.HasSuffix(l, "/brain/"+sid+"/.system_generated/logs/transcript_full.jsonl")
 	}
+	if agent == "pi" {
+		return sid != "" && sid != convoNoSession && piLogFileOK(l, sid)
+	}
 	return strings.HasSuffix(l, "/"+sid+".jsonl")
 }
 
@@ -1208,21 +1234,34 @@ func isDigits(s string) bool {
 	return true
 }
 
+// convoBoundWait is the maximum time convoBound waits for an in-flight
+// conversation read to release st.mu before reporting "busy".
+var convoBoundWait = 5 * time.Second
+
 // convoBound: the log and session this gateway found for that process when
 // it last read the pane's conversation, if it is still the one it reads.
-// why: "busy", a read holds it (asked again soon); "weak", what it has is no
-// proof (see convoState.weak); "" otherwise.
-func (s *Server) convoBound(sess *term.Session, pane string, pid, start int64) (log, sid, why string) {
+// why: "busy", a read still holds it past convoBoundWait; "weak", what it has
+// is no proof (see convoState.weak); "" otherwise.
+func (s *Server) convoBound(ctx context.Context, sess *term.Session, pane string, pid, start int64) (log, sid, why string) {
 	key := sess.ID + "\x00"
-	if sess.Persistence == "herdr" {
+	if sess.CurrentPersistence() == "herdr" {
 		key += pane
 	}
 	st := s.convos.get(key)
 	defer st.done()
-	// (Not waited for: a read holds it while it asks the host, and what is
-	// to be typed is not to wait on that. Unheld, it is read anew.)
-	if !st.mu.TryLock() {
-		return "", "", "busy"
+	// Wait up to convoBoundWait for a concurrent background conversation read
+	// to finish holding st.mu rather than failing interactive switches/sends
+	// immediately with HTTP 429 busy.
+	deadline := time.Now().Add(convoBoundWait)
+	for !st.mu.TryLock() {
+		if time.Now().After(deadline) {
+			return "", "", "busy"
+		}
+		select {
+		case <-ctx.Done():
+			return "", "", "busy"
+		case <-time.After(25 * time.Millisecond):
+		}
 	}
 	defer st.mu.Unlock()
 	if st.bind != nil && st.bind.PID == pid && st.bind.Start == start && st.log == "" && st.reason == convoNoLog {
@@ -1290,10 +1329,10 @@ func (s *Server) screenSays(ctx context.Context, sess *term.Session, pane string
 		logs = append(logs, c.log)
 	}
 	target := pane
-	if sess.Persistence == "tmux" {
+	if sess.CurrentPersistence() == "tmux" {
 		target = p.tmuxPane
 	}
-	out, err := sshx.Output(ctx, sess.Client(), convoScreenCommand(sess.Persistence, target, s.herdrSocks.get(sess.ID)), 256<<10)
+	out, err := sshx.Output(ctx, sess.Client(), convoScreenCommand(sess.CurrentPersistence(), target, s.herdrSocks.get(sess.ID)), 256<<10)
 	if err != nil {
 		s.recordCorraldHintSessionError(sess, HintOpLog, err)
 		return "", "", 0, false // (no screen to go by)
@@ -1920,7 +1959,7 @@ func (s *Server) refreshCodexClaims(sess *term.Session) {
 		defer cancel()
 		tScan := time.Now()
 		tmuxName := sess.CurrentTmuxSession()
-		out, _, looked, shared, err := s.runConvoScan(ctx, sess, proto.AgentLocateParams{Mode: sess.Persistence, TmuxName: tmuxName}, convoLocateCommand(sess.Persistence, tmuxName, ""), time.Time{})
+		out, _, looked, shared, err := s.runConvoScan(ctx, sess, proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: tmuxName}, convoLocateCommand(sess.CurrentPersistence(), tmuxName, ""), time.Time{})
 		if err != nil {
 			s.perfLocate(locateOp("locate.full", shared), tScan, err, 0, sess.HostID)
 			return
@@ -2109,26 +2148,29 @@ type convoState struct {
 	// began (a Codex whose log its daemon keeps), and by what the pane's
 	// screen showed of it: screenSID, of the process screenPID/screenStart,
 	// as it was at screenAt.
-	guessed       bool
-	screenAt      time.Time
-	screenPID     int64
-	screenStart   int64
-	screenSID     string
-	screenLog     string
-	screenFrom    string // (the conversation it was taken for when the screen was asked)
-	screenNo      bool   // (what its screen showed when last asked is another's: nothing is shown)
-	screenWeak    bool   // (it showed one, too little of it to take it by)
-	pane          string // (herdr) the pane it was located for
-	reason        string // why there is nothing to read, when there is not
-	sid, log      string
-	gen           int64      // changes when another log is read: what was shown does not apply
-	bind          *convoBind // the process the log is of, while there is one
-	parser        convo.Parser
-	lineage       *lineageExtractor // raw JSONL herdr child-creation extractor (reset on adopt/truncation)
-	lineageAgent  string
-	lineageSocket string
-	early         earlyTitle // (see lookEarlierTitle)
-	agent         string     // whose log: "claude", "codex" or "opencode"
+	guessed           bool
+	screenAt          time.Time
+	screenPID         int64
+	screenStart       int64
+	screenSID         string
+	screenLog         string
+	screenFrom        string    // (the conversation it was taken for when the screen was asked)
+	screenNo          bool      // (what its screen showed when last asked is another's: nothing is shown)
+	screenWeak        bool      // (it showed one, too little of it to take it by)
+	pane              string    // (herdr) the pane it was located for
+	reason            string    // why there is nothing to read, when there is not
+	locatingSince     time.Time // when this pane continuously entered convoLocating (zero when not locating)
+	locatingMissBegan time.Time // began time of the last scan that missed this active Claude pane
+	sid, log          string
+	piRealLog         string     // (pi) pinned canonical realpath verified on every read
+	gen               int64      // changes when another log is read: what was shown does not apply
+	bind              *convoBind // the process the log is of, while there is one
+	parser            convo.Parser
+	lineage           *lineageExtractor // raw JSONL herdr child-creation extractor (reset on adopt/truncation)
+	lineageAgent      string
+	lineageSocket     string
+	early             earlyTitle // (see lookEarlierTitle)
+	agent             string     // whose log: "claude", "codex" or "opencode"
 	// (A Codex in tmux: whether its title said it waits, for whom, when.)
 	cxTitleAt     time.Time
 	cxTitleFor    string
@@ -2142,6 +2184,16 @@ type convoState struct {
 	agyQueued     []convo.Queued
 	agyWaitFail   bool
 	agyWaitFailAt time.Time
+	agyMode       string
+	agyModeAt     time.Time
+	agyModeFor    string
+	// (A Devin CLI pane: whether its live screen showed an approval menu or idle input.)
+	dvWaitAt     time.Time
+	dvWaitFor    string
+	dvWait       bool
+	dvIdle       bool
+	dvWaitFail   bool
+	dvWaitFailAt time.Time
 	// (An Antigravity CLI conversation: last read of step_type=17 ERROR_MESSAGE rows from conversations/<sid>.db.)
 	agyDBAt     time.Time
 	agyDBMinIdx int
@@ -2178,11 +2230,24 @@ type convoState struct {
 	ocCursorK    int   // (OpenCode) and, stopped within its millisecond, the last row read in it
 	ocCursorID   string
 	noReaderAt   time.Time // (OpenCode, Devin) when reading found no python3
-	dvTip        int64     // (Devin) the node its line was at when last read: what is after it is read next
+	dvTip              int64 // (Devin) the node its line was at when last read: what is after it is read next
+	dvLastLiveCanceled bool  // (Devin) true ONLY when the latest live SQLite query fetched rows ending in canceled/interrupted
 	sub          bool      // a subagent's own log (see apiConversationSubagent)
 	sidechain    bool      // true for Claude Code's subagents/agent-*.jsonl (sidechain rows); false for standalone CLI sessions
 	rewindTarget string    // active pending rewind target message ID overlaid for this state's gen
 	runningSig   string    // last Running() id signature observed (nudges cmdProber on change)
+	freshMetaAt           time.Time    // cached fresh (no_log) model/effort
+	freshMetaFor          string       // agent:pid:start:session cache key
+	freshMeta             *convo.Meta
+	freshMetaInvalidAfter atomic.Int64 // unix ns; invalidated immediately on Corral model/effort switch
+	freshMetaPID          atomic.Int64
+	freshMetaStart        atomic.Int64
+	freshKnownMu          sync.Mutex
+	freshKnownFor         string
+	freshKnownModel       string
+	freshKnownEffort      string
+	freshKnownMode        string
+	freshKnownSwitched    bool
 }
 
 // newParser: a parser for the log read, a subagent's own as such (its
@@ -2366,6 +2431,66 @@ func (c *convoStates) claudeVersions(sessIDs map[string]bool) []string {
 	return versions
 }
 
+// hasAgy reports whether any active conversation state on termID is bound to agy.
+func (c *convoStates) hasAgy(termID string) bool {
+	if termID == "" {
+		return false
+	}
+	prefix := termID + "\x00"
+	c.mu.Lock()
+	var states []*convoState
+	for k, st := range c.m {
+		if strings.HasPrefix(k, prefix) && !st.idle() {
+			states = append(states, st)
+		}
+	}
+	c.mu.Unlock()
+	for _, st := range states {
+		st.mu.Lock()
+		isAgy := st.agent == "agy"
+		st.mu.Unlock()
+		if isAgy {
+			return true
+		}
+	}
+	return false
+}
+
+// claudePID returns the foreground Claude Code process PID currently bound to
+// terminal session termID (preferring the conversation matching convoSID when
+// given), or 0 if none is known. Used to honor the session's
+// CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC environment variable.
+func (c *convoStates) claudePID(termID, convoSID string) int64 {
+	if termID == "" {
+		return 0
+	}
+	prefix := termID + "\x00"
+	c.mu.Lock()
+	var states []*convoState
+	for k, st := range c.m {
+		if strings.HasPrefix(k, prefix) && !st.idle() {
+			states = append(states, st)
+		}
+	}
+	c.mu.Unlock()
+	var fallback int64
+	for _, st := range states {
+		st.mu.Lock()
+		if st.agent == "claude" && st.bind != nil && st.bind.PID > 0 {
+			if convoSID != "" && (st.bind.Session == convoSID || st.sid == convoSID) {
+				pid := st.bind.PID
+				st.mu.Unlock()
+				return pid
+			}
+			if fallback == 0 {
+				fallback = st.bind.PID
+			}
+		}
+		st.mu.Unlock()
+	}
+	return fallback
+}
+
 func (st *convoState) idle() bool {
 	return time.Since(time.Unix(0, st.used.Load())) > convoIdle
 }
@@ -2376,8 +2501,10 @@ const convoNoSession = "00000000-0000-0000-0000-000000000000"
 
 // Reasons there is nothing to show.
 const (
-	convoNoAgent = "no_agent" // no Claude Code in the pane
-	convoNoLog   = "no_log"   // it has not written its log yet (a new conversation)
+	convoNoAgent  = "no_agent"  // no Claude Code in the pane
+	convoLocating = "locating"  // herdr says an active Claude Code runs here, but the scan has not found its process yet
+	convoNotFound = "not_found" // herdr still reports active Claude Code, but locate has missed it for >60s
+	convoNoLog    = "no_log"    // it has not written its log yet (a new conversation)
 	// convoNotTold: which conversation the Codex in the pane is at cannot
 	// be told (its log is its daemon's, and what was taken for it is not
 	// what the pane shows).
@@ -2408,6 +2535,7 @@ type convoBind struct {
 	// started is when the process started (unix milliseconds; 0 when not
 	// known): what was queued before was another process's.
 	started int64
+	cwd     string
 }
 
 type convoAnswer struct {
@@ -2449,6 +2577,9 @@ type convoAnswer struct {
 	// Running is what the agent set going and left to itself: a command in
 	// the background, a subagent on its own.
 	Running []convo.Running `json:"running,omitempty"`
+	// EndedCmds are background commands from the conversation log that have
+	// finished (via <task-notification>, TaskStop, or task_status).
+	EndedCmds []convo.EndedCmd `json:"ended_cmds,omitempty"`
 	// DefaultChanged: a model switch here left the default model of new
 	// sessions changed (not put back), lately.
 	DefaultChanged bool `json:"default_changed,omitempty"`
@@ -2515,11 +2646,11 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	older := q.Get("older") == "1"
 	// (Read by an agents page in front, showing this agent: it is looked
 	// at, not alerted about meanwhile. Only the owner reads it here.)
-	if look := q.Get("look"); lookID.MatchString(look) && sess.Persistence == "herdr" && pane != "" {
+	if look := q.Get("look"); lookID.MatchString(look) && sess.CurrentPersistence() == "herdr" && pane != "" {
 		s.looks.note(sess.ID, pane, look)
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	if sess.Persistence != "herdr" && sess.Persistence != "tmux" {
+	if sess.CurrentPersistence() != "herdr" && sess.CurrentPersistence() != "tmux" {
 		perfOutcome = convoUnsupported
 		writeJSON(w, http.StatusOK, convoAnswer{Reason: convoUnsupported, Entries: []convo.Entry{}})
 		return
@@ -2528,13 +2659,24 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	// one): a tab and another page reading other panes do not take turns
 	// rebuilding a single one.
 	key := sess.ID + "\x00" // (tmux reads its active pane: the pane asked for does not matter)
-	if sess.Persistence == "herdr" {
+	if sess.CurrentPersistence() == "herdr" {
 		key += pane
 	}
 	st := s.convos.get(key)
 	defer st.done()
+	var postUnlock []func()
+	defer func() {
+		for _, fn := range postUnlock {
+			fn()
+		}
+	}()
+	reqStart := time.Now()
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	if err := r.Context().Err(); err != nil {
+		s.logConvoReadWarn(sess, pane, st.agent, "lock", reqStart, err)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 
@@ -2549,7 +2691,7 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	// (Not once one beside has failed: checks that keep failing would leave
 	// what was found shown on and on, as if current. Before answering, a
 	// failure is said.)
-	due := time.Since(st.located) > st.locateTTL()
+	due := st.located.IsZero() || s.locateNow().Sub(st.located) > st.locateTTL()
 	// (A press found another process in the pane than this shows: checked
 	// now, before answering, not in its own time beside.)
 	// (Kept till a look succeeds: one that fails leaves it for the next
@@ -2559,11 +2701,11 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	if now {
 		st.scanAfter = time.Unix(0, reloc) // (a scan begun before the press saw what was there then)
 	}
-	if due && !now && !st.relocFailed.Load() && !fresh && st.bind != nil && st.reason == "" && !(sess.Persistence == "herdr" && pane != st.pane) {
+	if due && !now && !st.relocFailed.Load() && !fresh && st.bind != nil && st.reason == "" && !(sess.CurrentPersistence() == "herdr" && pane != st.pane) {
 		s.relocateLater(sess, key, st, pane)
 		due = false
 	}
-	if fresh || due || now || (sess.Persistence == "herdr" && pane != st.pane) {
+	if fresh || due || now || (sess.CurrentPersistence() == "herdr" && pane != st.pane) {
 		err := s.locateConvo(ctx, sess, st, pane)
 		st.relocFailed.Store(err != nil) // (made before answering till one succeeds)
 		if err == nil && now {
@@ -2571,6 +2713,7 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil {
 			s.recordCorraldHintSessionError(sess, HintOpStatus, err)
+			s.logConvoReadWarn(sess, pane, st.agent, "locate", reqStart, err)
 			if errors.Is(err, sshx.ErrBusy) {
 				perfOutcome = "busy"
 				writeSSHChannelsBusy(w)
@@ -2591,7 +2734,7 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 		// message to it is refused then. herdr says busy or idle itself.)
 		if st.reason == convoNoLog && st.bind != nil && st.agent == "claude" && !st.sub {
 			now := s.convoFreshStatus(ctx, sess, st.bind)
-			if sess.Persistence != "tmux" {
+			if sess.CurrentPersistence() != "tmux" {
 				now = herdrProcStatus(now)
 			}
 			ans.AgentStatus = shellWord(now)
@@ -2604,6 +2747,34 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 				ans.AgentStatus, ans.WaitingFor = "waiting", "permission prompt"
 			}
 		}
+		if st.reason == convoNoLog && st.bind != nil && st.agent == "devin" && !st.sub {
+			waits, notifyFn := s.devinWaits(ctx, sess, st)
+			if notifyFn != nil {
+				postUnlock = append(postUnlock, notifyFn)
+			}
+			if waits {
+				ans.AgentStatus, ans.WaitingFor = "waiting", "permission prompt"
+			}
+		}
+		if st.reason == convoNoLog && st.bind != nil && !st.sub {
+			if fm := s.convoFreshDefaultMeta(ctx, sess, st); fm != nil {
+				ans.Meta = fm
+				if ans.AgentStatus == "" && sess.CurrentPersistence() == "tmux" && fm.ModelSource == "screen" {
+					ans.AgentStatus = "idle"
+				}
+			}
+			if st.agent == "agy" && (ans.Meta == nil || ans.Meta.Mode == "") {
+				if mode := s.agyScreenMode(ctx, sess, st); mode != "" {
+					if ans.Meta == nil {
+						ans.Meta = &convo.Meta{Mode: mode}
+					} else {
+						cp := *ans.Meta
+						cp.Mode = mode
+						ans.Meta = &cp
+					}
+				}
+			}
+		}
 		writeJSON(w, http.StatusOK, ans)
 		return
 	}
@@ -2611,13 +2782,21 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	if st.parser != nil {
 		prevRev = st.parser.Rev()
 	}
-	more, err := s.readConvoWith(sess, st, older)
+	var roundBeforeRead int64
+	if sess.CurrentPersistence() == "herdr" && pane != "" {
+		roundBeforeRead = s.paneRound(sess.ID, pane)
+	}
+	st.dvLastLiveCanceled = false
+	readStage := "read"
+	more, err := s.readConvoWithCtx(ctx, sess, st, older)
 	if err == nil && older && gen == st.gen {
-		err = s.readOlder(sess, st)
+		readStage = "older"
+		err = s.readOlderCtx(ctx, sess, st)
 	}
 	if err != nil {
 		s.recordCorraldHintSessionError(sess, HintOpLog, err)
 		perfOutcome = convoReadErrOutcome(err)
+		s.logConvoReadWarn(sess, pane, st.agent, readStage, reqStart, err)
 		writeFileError(w, err)
 		return
 	}
@@ -2632,7 +2811,7 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 		s.recordConvoHintBinding(sess, pane, st)
 	}
 	s.agyMergeDBErrors(ctx, sess, st, grew)
-	if sess.Persistence == "tmux" && st.agent == "codex" && st.bind != nil && (st.status == "busy" || st.status == "") {
+	if sess.CurrentPersistence() == "tmux" && st.agent == "codex" && st.bind != nil && (st.status == "busy" || st.status == "") {
 		if s.codexWaits(ctx, sess, st) {
 			st.status = "waiting:permission prompt"
 		} else if st.cxTitleFail {
@@ -2643,13 +2822,40 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	// confirmation sits on screen, and agy keeps queued follow-up prompts on
 	// screen (not in transcript_full.jsonl) until consumed. In herdr mode the
 	// Unix socket read takes ~1ms (cached 2s), so check whenever busy/unknown.
-	if st.agent == "agy" && st.bind != nil && !st.sub && (sess.Persistence == "herdr" || ((st.status == "busy" || st.status == "") && (st.agyWait || len(st.agyQueued) > 0 || st.grewAt.IsZero() || time.Since(st.grewAt) >= 1500*time.Millisecond))) {
+	if st.agent == "agy" && st.bind != nil && !st.sub && (sess.CurrentPersistence() == "herdr" || ((st.status == "busy" || st.status == "") && (st.agyWait || len(st.agyQueued) > 0 || st.grewAt.IsZero() || time.Since(st.grewAt) >= 1500*time.Millisecond))) {
 		if s.agyWaits(ctx, sess, st) {
 			st.status = "waiting:permission prompt"
 		}
 	}
 	if st.agent == "agy" && st.status != "busy" && st.status != "" && !strings.HasPrefix(st.status, "waiting:") {
 		st.agyQueued = nil
+	}
+	if st.agent == "devin" && st.bind != nil && !st.sub && (sess.CurrentPersistence() == "herdr" || ((st.status == "busy" || st.status == "" || st.dvWait) && (st.dvWait || st.grewAt.IsZero() || time.Since(st.grewAt) >= 1500*time.Millisecond))) {
+		waits, notifyFn := s.devinWaits(ctx, sess, st)
+		if notifyFn != nil {
+			postUnlock = append(postUnlock, notifyFn)
+		}
+		if waits {
+			st.status = "waiting:permission prompt"
+		} else if st.dvIdle && st.status == "busy" {
+			if d, ok := st.parser.(*convo.Devin); ok && (d.LastKind() == "r" || d.LastRejected() || d.LastCanceled()) {
+				st.status = "idle"
+			}
+		}
+		if st.dvLastLiveCanceled && sess.CurrentPersistence() == "herdr" && st.bind.Pane != "" {
+			paneID := st.bind.Pane
+			roundAt := roundBeforeRead
+			ev := doneDecisionEvidence{
+				LiveRead: true,
+				Complete: true,
+				Positive: true,
+				Round:    roundAt,
+				Source:   "devin_convo_read",
+			}
+			postUnlock = append(postUnlock, func() {
+				s.mayMarkRoundInterrupted(sess.ID, paneID, roundAt, ev)
+			})
+		}
 	}
 	ans.Available, ans.Gen, ans.Rev, ans.Older, ans.More, ans.AgentStatus = true, st.gen, st.parser.Rev(), st.older, more, st.status
 	if w, ok := strings.CutPrefix(st.status, "waiting:"); ok {
@@ -2662,7 +2868,7 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 			ans.BgCmdTasks = bgCmdTaskIDs(cmds)
 		}
 	}
-	if sess.Persistence == "herdr" && pane != "" && !st.sub && st.bind != nil {
+	if sess.CurrentPersistence() == "herdr" && pane != "" && !st.sub && st.bind != nil {
 		if p := s.herdrSocks.cmdsOf(sess.ID); p != nil {
 			cliAgents = p.cliAgentsOf(pane, st.bind.Session)
 		}
@@ -2674,13 +2880,15 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 		switch st.agent {
 		case "agy":
 			noteAgyModelFront(fk, time.Now())
-			s.warmAgyModels(sess)
 		case "codex":
 			noteCodexModelFront(fk, codexModelFront{hostID: sess.HostID, via: st.bind.Via, auth: st.bind.Auth, at: time.Now()})
 		}
 	}
 	ans.AgentStatus = shellWord(ans.AgentStatus)
 	ans.OlderCut = st.older && (st.parser.Trimmed() || st.from < 0)
+	if st.agent == "pi" && st.parser.Trimmed() {
+		ans.Older, ans.OlderCut = true, true
+	}
 	activeRewind := s.syncClaudeRewind(sess, st)
 	ans.Gen = st.gen
 	if gen != st.gen {
@@ -2696,6 +2904,45 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 			s.recordCodexQuotaSnapshot(sess, m.Quota)
 		}
 	}
+	if len(ans.Entries) == 0 && !st.older && st.bind != nil && !st.sub && (ans.Meta == nil || ans.Meta.Model == "") {
+		if fm := s.convoFreshDefaultMeta(ctx, sess, st); fm != nil {
+			if ans.Meta == nil {
+				cp := *fm
+				ans.Meta = &cp
+			} else {
+				cp := *ans.Meta
+				if cp.Model == "" {
+					cp.Model = fm.Model
+					cp.ModelSource = fm.ModelSource
+				}
+				if cp.Effort == "" {
+					cp.Effort = fm.Effort
+				}
+				if cp.Mode == "" {
+					cp.Mode = fm.Mode
+				}
+				ans.Meta = &cp
+			}
+		}
+	}
+	if st.agent == "opencode" && ans.Meta != nil && ans.Meta.Model != "" && ans.Meta.ModelName == "" {
+		if dn := s.ocModelDisplayName(ctx, sess.HostID, ans.Meta.Model); dn != "" {
+			cp := *ans.Meta
+			cp.ModelName = dn
+			ans.Meta = &cp
+		}
+	}
+	if st.agent == "agy" && st.bind != nil && !st.sub && (ans.Meta == nil || ans.Meta.Mode == "") {
+		if mode := s.agyScreenMode(ctx, sess, st); mode != "" {
+			if ans.Meta == nil {
+				ans.Meta = &convo.Meta{Mode: mode}
+			} else {
+				cp := *ans.Meta
+				cp.Mode = mode
+				ans.Meta = &cp
+			}
+		}
+	}
 	ans.Queued = st.parser.Queued()
 	if st.agent == "agy" && len(ans.Queued) == 0 && len(st.agyQueued) > 0 && (st.status == "busy" || st.status == "") {
 		ans.Queued = st.agyQueued
@@ -2705,7 +2952,26 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	if len(keptCLIs) > 0 {
 		ans.BgAgentList = keptCLIs[:min(len(keptCLIs), maxCmdsShown)]
 	}
-	if sess.Persistence == "herdr" && pane != "" && !st.sub {
+	if ended := convo.EndedCmds(st.parser); len(ended) > 0 {
+		liveIDs := make(map[string]bool, len(ans.Running)+len(keptCLIs))
+		for _, r := range ans.Running {
+			liveIDs[r.ID] = true
+			if r.Task != "" {
+				liveIDs[r.Task] = true
+			}
+		}
+		for _, cli := range keptCLIs {
+			if cli.Task != "" {
+				liveIDs[cli.Task] = true
+			}
+		}
+		for _, ec := range ended {
+			if !liveIDs[ec.ID] {
+				ans.EndedCmds = append(ans.EndedCmds, ec)
+			}
+		}
+	}
+	if sess.CurrentPersistence() == "herdr" && pane != "" && !st.sub {
 		sig := runningSigOf(ans.Running)
 		if sig != st.runningSig {
 			st.runningSig = sig
@@ -2721,6 +2987,58 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	writeJSONCompressed(w, r, http.StatusOK, ans)
 }
 
+// safeConvoErrKind maps a conversation read/locate failure to a stable,
+// content-free diagnostic category suitable for WARN logs (never echoing
+// arbitrary error messages or session content).
+func safeConvoErrKind(err error) string {
+	if err == nil {
+		return ""
+	}
+	var dbErr *devinDBError
+	var exitErr *sshx.ExitError
+	switch {
+	case errors.Is(err, sshx.ErrBusy):
+		return "ssh_channels_busy"
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, errFileTimeout):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, errSFTPUnavailable):
+		return "sftp_unavailable"
+	case errors.Is(err, fs.ErrNotExist):
+		return "not_found"
+	case errors.Is(err, fs.ErrPermission):
+		return "permission_denied"
+	case errors.As(err, &dbErr):
+		return "devin_db:" + dbErr.code
+	case errors.As(err, &exitErr):
+		return fmt.Sprintf("exit_status:%d", exitErr.Status)
+	default:
+		return fmt.Sprintf("%T", err)
+	}
+}
+
+func (s *Server) logConvoReadWarn(sess *term.Session, pane, agent, stage string, started time.Time, err error) {
+	if s == nil || s.log == nil || err == nil {
+		return
+	}
+	var sessID string
+	var hostID int64
+	if sess != nil {
+		sessID = sess.ID
+		hostID = sess.HostID
+	}
+	s.log.Warn("conversation read failed",
+		"session_id", sessID,
+		"host_id", hostID,
+		"pane", pane,
+		"agent", agent,
+		"stage", stage,
+		"elapsed_ms", max(0, time.Since(started).Milliseconds()),
+		"err_kind", safeConvoErrKind(err),
+	)
+}
+
 // convoScans: the scans of a host's processes (the locate script) that
 // reading conversations asks for, shared by the panes of one connection for
 // a few seconds (each the same scan of the whole host), and one under way
@@ -2728,8 +3046,20 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 // mode and tmux session in it). Keys are not pressed by one: sending
 // scans again, on its own.
 type convoScans struct {
-	mu sync.Mutex
-	m  map[string]*convoScan
+	mu   sync.Mutex
+	m    map[string]*convoScan
+	last map[string]*convoScan // latest successful scan per key, kept convoScanKept (read during a rescan cooldown)
+	now  func() time.Time      // optional clock override for tests
+}
+
+func (c *convoScans) nowTime() time.Time {
+	c.mu.Lock()
+	fn := c.now
+	c.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return time.Now()
 }
 
 type convoScan struct {
@@ -2743,6 +3073,45 @@ type convoScan struct {
 // convoScanShared: how long a scan stands for the other panes.
 const convoScanShared = 5 * time.Second
 
+// convoScanKept: how long the latest successful scan of a key stays readable
+// by lastSince. Longer than the forced-rescan cooldown, so a pane waiting out
+// the cooldown can still read the scan that started it.
+const convoScanKept = 30 * time.Second
+
+// convoScanKey: the cache key of cmd on sess (herdr full scans are shared
+// per host).
+func convoScanKey(sess *term.Session, cmd string) (key, sessKey string) {
+	sessKey = sess.ID + "\x00" + cmd
+	key = sessKey
+	if sess.CurrentPersistence() == "herdr" && cmd == convoLocateCommand("herdr", "", "") {
+		if hk := convoClaimHostKey(sess); hk != "" {
+			key = "host:" + hk + "\x00" + cmd
+		}
+	}
+	return key, sessKey
+}
+
+// lastSince gives the latest successful scan of cmd on sess's host begun
+// after after, if one finished within convoScanKept. It never starts a scan.
+func (c *convoScans) lastSince(sess *term.Session, cmd string, after time.Time) ([]byte, time.Time, time.Time, bool) {
+	key, _ := convoScanKey(sess, cmd)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	if c.now != nil {
+		now = c.now()
+	}
+	e := c.last[key]
+	if e == nil || now.Sub(e.at) > convoScanKept || !e.began.After(after) {
+		return nil, time.Time{}, time.Time{}, false
+	}
+	return e.out, e.at, e.began, true
+}
+
+// errScanRateLimited is returned by convoScans.runWithGate when no reusable
+// scan is available and the caller's rate-limit gate declines starting one.
+var errScanRateLimited = errors.New("conversation scan rate-limited")
+
 // run gives the output of the scan cmd on sess's host, when it was made
 // and when it began: one made within convoScanShared, or the one under
 // way, else a new one (not bound to the asking request: others may be
@@ -2752,21 +3121,43 @@ func (c *convoScans) run(ctx context.Context, sess *term.Session, cmd string, af
 }
 
 func (c *convoScans) runWith(ctx context.Context, sess *term.Session, cmd string, after time.Time, tryAlt func(context.Context) ([]byte, bool)) ([]byte, time.Time, time.Time, bool, error) {
-	key := sess.ID + "\x00" + cmd
+	out, at, began, shared, _, err := c.runWithGate(ctx, sess, cmd, after, tryAlt, nil)
+	return out, at, began, shared, err
+}
+
+func (c *convoScans) runWithGate(ctx context.Context, sess *term.Session, cmd string, after time.Time, tryAlt func(context.Context) ([]byte, bool), canStart func() bool) ([]byte, time.Time, time.Time, bool, bool, error) {
+	key, sessKey := convoScanKey(sess, cmd)
 	c.mu.Lock()
+	nowFn := c.now
+	now := time.Now()
+	if nowFn != nil {
+		now = nowFn()
+	}
 	if c.m == nil {
 		c.m = map[string]*convoScan{}
+	}
+	if c.last == nil {
+		c.last = map[string]*convoScan{}
+	}
+	for k, e := range c.last {
+		if now.Sub(e.at) > convoScanKept {
+			delete(c.last, k)
+		}
 	}
 	for k, e := range c.m {
 		select {
 		case <-e.done:
-			if time.Since(e.at) > convoScanShared {
+			if now.Sub(e.at) > convoScanShared {
 				delete(c.m, k)
 			}
 		default:
 		}
 	}
 	e, ok := c.m[key]
+	if !ok && key != sessKey {
+		e, ok = c.m[sessKey]
+	}
+	wasInFlight := false
 	if ok {
 		select {
 		case <-e.done:
@@ -2774,6 +3165,7 @@ func (c *convoScans) runWith(ctx context.Context, sess *term.Session, cmd string
 				ok = false // (failed: made again)
 			}
 		default:
+			wasInFlight = true
 		}
 		if !e.began.After(after) {
 			ok = false // (begun before what it must tell of: made again)
@@ -2781,10 +3173,21 @@ func (c *convoScans) runWith(ctx context.Context, sess *term.Session, cmd string
 	}
 	shared := ok
 	if !ok {
+		if canStart != nil && !canStart() {
+			c.mu.Unlock()
+			return nil, time.Time{}, time.Time{}, false, false, errScanRateLimited
+		}
 		// (Made beside: the one who asked first, gone, does not wait on it
 		// either; it is there for the next.)
-		e = &convoScan{done: make(chan struct{}), began: time.Now()}
+		began := now
+		if !after.IsZero() && !began.After(after) {
+			began = after.Add(time.Nanosecond)
+		}
+		e = &convoScan{done: make(chan struct{}), began: began}
 		c.m[key] = e
+		if key != sessKey {
+			delete(c.m, sessKey)
+		}
 		go func() {
 			sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 			defer cancel()
@@ -2797,16 +3200,27 @@ func (c *convoScans) runWith(ctx context.Context, sess *term.Session, cmd string
 			} else {
 				e.out, e.err = sshx.Output(sctx, sess.Client(), cmd, convoLocateMax)
 			}
-			e.at = time.Now()
+			if nowFn != nil {
+				e.at = nowFn()
+			} else {
+				e.at = time.Now()
+			}
+			if e.err == nil {
+				c.mu.Lock()
+				if prev := c.last[key]; prev == nil || e.began.After(prev.began) {
+					c.last[key] = e
+				}
+				c.mu.Unlock()
+			}
 			close(e.done)
 		}()
 	}
 	c.mu.Unlock()
 	select {
 	case <-e.done:
-		return e.out, e.at, e.began, shared, e.err
+		return e.out, e.at, e.began, shared, wasInFlight, e.err
 	case <-ctx.Done():
-		return nil, time.Time{}, time.Time{}, shared, ctx.Err()
+		return nil, time.Time{}, time.Time{}, shared, wasInFlight, ctx.Err()
 	}
 }
 
@@ -2826,7 +3240,7 @@ func (s *Server) relocateLater(sess *term.Session, key string, st *convoState, p
 		}
 		st.mu.Lock()
 		defer st.mu.Unlock()
-		if time.Since(st.located) <= st.locateTTL() || (sess.Persistence == "herdr" && pane != st.pane) {
+		if (!st.located.IsZero() && s.locateNow().Sub(st.located) <= st.locateTTL()) || (sess.CurrentPersistence() == "herdr" && pane != st.pane) {
 			return // (checked meanwhile)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -2876,14 +3290,20 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 	// where a press found another process since: that is told by a scan
 	// begun after it.)
 	tFast := time.Now()
-	if fast && sess.Persistence == "herdr" && pane != "" && st.scanAfter.IsZero() && s.locateCodexFast(ctx, sess, st, pane) {
+	if fast && sess.CurrentPersistence() == "herdr" && pane != "" && st.scanAfter.IsZero() && s.locateCodexFast(ctx, sess, st, pane) {
+		st.locatingSince, st.locatingMissBegan = time.Time{}, time.Time{}
 		s.perfObserve("locate.fast", tFast, "codex_fast", sess.HostID, "")
 		return nil
 	}
+	now := s.locateNow()
+	if sess.CurrentPersistence() == "herdr" && pane != st.pane {
+		st.locatingSince, st.locatingMissBegan = time.Time{}, time.Time{}
+	}
 	var after time.Time
 	if st.bind != nil && st.bind.Agent == "codex" && (st.bind.Session == convoNoSession || st.reason == convoNoLog) {
-		after = time.Now().Add(-time.Second)
+		after = now.Add(-time.Second)
 	}
+	hasScanAfter := !st.scanAfter.IsZero()
 	if st.scanAfter.After(after) {
 		after = st.scanAfter // (review494: begun after the press that found another process, however recent one before is)
 	}
@@ -2895,14 +3315,67 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 	// back to the full scan with identical behavior.)
 	socket := s.herdrSocks.get(sess.ID)
 	hp, hasHP := s.herdrSocks.paneOf(sess.ID, pane)
+	claudeStartupConfirm := hasHP && hp.AgentStatus == herdr.StatusBlocked && s.herdrSocks.waitKindsOf(sess.ID).isStartupConfirm(pane)
+	hostKey := convoClaimHostKey(sess)
+	locatingRetry := !hasScanAfter && sess.CurrentPersistence() == "herdr" && pane != "" && pane == st.pane && st.reason == convoLocating && herdrClaudeActive(hp, hasHP) && !claudeStartupConfirm
 	var out []byte
 	var at, looked time.Time
 	var err error
 	var l convoLocated
+	var pi *herdr.PaneProcessInfoResult
+	piFetched := false
+	scanMode := "full"
+	fullInFlight := false
 	fastHit := false
 	ocOnly := false
-	if fast && sess.Persistence == "herdr" && pane != "" && socket != "" {
-		pi := s.herdrPaneProcessInfo(ctx, sess, socket, pane)
+	cooldownShared := false
+	// While this pane is already in locating and the host is within its 10s
+	// forced-rescan cooldown, do not start a new scan. Still check the host's
+	// shared full-scan cache read-only (or wait on an in-flight scan) so a
+	// newer scan triggered by another pane can bind this pane immediately.
+	if locatingRetry && s.forceRescans.limited(hostKey) {
+		minAfter := after
+		if st.locatingMissBegan.After(minAfter) {
+			minAfter = st.locatingMissBegan
+		}
+		tScan := time.Now()
+		fullCmd := convoLocateCommand(sess.CurrentPersistence(), sess.CurrentTmuxSession(), "")
+		out, at, looked, _, fullInFlight, err = s.convoScans.runWithGate(ctx, sess, fullCmd, minAfter, nil, func() bool { return false })
+		if errors.Is(err, errScanRateLimited) {
+			// (The shared entry may be pruned after convoScanShared while the
+			// cooldown lasts longer: read the host's latest successful scan.)
+			if lo, la, lb, ok := s.convoScans.lastSince(sess, fullCmd, minAfter); ok {
+				out, at, looked, err = lo, la, lb, nil
+			}
+		}
+		if fullInFlight {
+			now = s.locateNow()
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				s.perfLocate(locateOp("locate.full", true), tScan, err, 0, sess.HostID)
+				return err
+			}
+			if !errors.Is(err, errScanRateLimited) {
+				s.perfLocate(locateOp("locate.full", true), tScan, err, 0, sess.HostID)
+			}
+			st.located = now
+			if !st.locatingSince.IsZero() && now.Sub(st.locatingSince) >= convoLocatingMaxDuration {
+				st.adopt("", "", "", convoNotFound)
+			}
+			return nil
+		}
+		l = parseConvoLocate(string(out))
+		s.perfLocate(locateOp("locate.full", true), tScan, nil, len(l.procs), sess.HostID)
+		scanMode = "shared"
+		if !l.noProc {
+			s.convoClaimed.seeAliveOn(hostKey, l, aliveCodex(l), l.now())
+		}
+		cooldownShared = true
+	}
+	if !cooldownShared && fast && sess.CurrentPersistence() == "herdr" && pane != "" && socket != "" {
+		pi = s.herdrPaneProcessInfo(ctx, sess, socket, pane)
+		piFetched = true
 		plan := planHerdrFastLocate(pi, pane, hp, hasHP)
 		switch plan.mode {
 		case herdrFastPIDs:
@@ -2914,6 +3387,10 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 				outcome := "pids_miss"
 				if _, ok := fastLocateAccept(fl, pane, socket, s.herdrSocks.sid(sess.ID, pane)); ok {
 					out, at, looked, l, fastHit = fout, fat, flooked, fl, true
+					scanMode = "fast"
+					if fshared {
+						scanMode = "shared"
+					}
 					outcome = "pids_hit"
 				}
 				s.perfLocateOutcome(locateOp("locate.fast", fshared), tPid, outcome, len(fl.procs), true, sess.HostID)
@@ -2926,35 +3403,46 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 		case herdrFastOpenCode:
 			ocOnly = true
 		}
-	} else if hasHP && sess.Persistence == "herdr" && pane != "" && socket != "" && isOpenCodeAgent(hp.Agent) {
+	} else if !cooldownShared && hasHP && sess.CurrentPersistence() == "herdr" && pane != "" && socket != "" && isOpenCodeAgent(hp.Agent) {
 		ocOnly = true
 	}
-	hostKey := convoClaimHostKey(sess)
-	if fastHit {
+	if cooldownShared {
+		// Already parsed shared full scan above.
+	} else if fastHit {
 		if !l.noProc && s.convoClaimed.needsAliveRefresh(hostKey, time.Now(), convoLocateTTL) {
 			s.refreshCodexClaims(sess)
 		}
 	} else {
 		var shared bool
 		tmuxName := sess.CurrentTmuxSession()
-		fullParams := proto.AgentLocateParams{Mode: sess.Persistence, TmuxName: tmuxName}
+		fullParams := proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: tmuxName}
 		params := fullParams
-		cmd := convoLocateCommand(sess.Persistence, tmuxName, "")
+		cmd := convoLocateCommand(sess.CurrentPersistence(), tmuxName, "")
 		base := "locate.full"
+		var fullGate func() bool
 		if ocOnly {
 			params.Only = "opencode"
-			cmd = convoLocateOpenCodeCommand(sess.Persistence, tmuxName)
+			cmd = convoLocateOpenCodeCommand(sess.CurrentPersistence(), tmuxName)
 			base = "locate.fast"
+		} else if locatingRetry {
+			fullGate = func() bool { return s.forceRescans.allow(hostKey) }
 		}
 		tScan := time.Now()
-		out, at, looked, shared, err = s.runConvoScan(ctx, sess, params, cmd, after)
+		out, at, looked, shared, fullInFlight, err = s.runConvoScanGated(ctx, sess, params, cmd, after, fullGate)
 		// (If OpenCode-only failed, fall back to full scan, which may reuse a
 		// cached full scan.)
 		if err != nil && ocOnly && ctx.Err() == nil {
 			s.perfLocate(locateOp(base, shared), tScan, err, 0, sess.HostID)
 			ocOnly, base = false, "locate.full"
 			tScan = time.Now()
-			out, at, looked, shared, err = s.runConvoScan(ctx, sess, fullParams, convoLocateCommand(sess.Persistence, tmuxName, ""), after)
+			out, at, looked, shared, fullInFlight, err = s.runConvoScanGated(ctx, sess, fullParams, convoLocateCommand(sess.CurrentPersistence(), tmuxName, ""), after, nil)
+		}
+		if errors.Is(err, errScanRateLimited) {
+			st.located = now
+			if !st.locatingSince.IsZero() && now.Sub(st.locatingSince) >= convoLocatingMaxDuration {
+				st.adopt("", "", "", convoNotFound)
+			}
+			return nil
 		}
 		// (The script ends with exit 0: an error is a scan cut short, by its size
 		// or a failure, which may leave out the agent started last. What was
@@ -2967,7 +3455,7 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 		if ocOnly && !l.noProc && !ocPaneOwn(l.procs, pane, socket) {
 			ocOnly = false
 			tFull := time.Now()
-			if out, at, looked, shared, err = s.runConvoScan(ctx, sess, fullParams, convoLocateCommand(sess.Persistence, tmuxName, ""), after); err != nil {
+			if out, at, looked, shared, fullInFlight, err = s.runConvoScanGated(ctx, sess, fullParams, convoLocateCommand(sess.CurrentPersistence(), tmuxName, ""), after, nil); err != nil {
 				s.perfLocate(locateOp("locate.full", shared), tFull, err, 0, sess.HostID)
 				return err
 			}
@@ -2977,6 +3465,11 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 			s.perfLocateOutcome(locateOp("locate.fast", shared), tScan, "opencode_fast", len(l.procs), true, sess.HostID)
 		} else {
 			s.perfLocate(locateOp(base, shared), tScan, nil, len(l.procs), sess.HostID)
+		}
+		if shared {
+			scanMode = "shared"
+		} else {
+			scanMode = "full"
 		}
 		// (Only a full scan covering this host's Codexes may refresh its
 		// Codex claim liveness; OpenCode-only scans skip Codexes.)
@@ -3005,10 +3498,99 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 		reason = convoUnsupported
 	default:
 		in := pane // (herdr: the pane asked of; tmux: the active one)
-		if sess.Persistence == "tmux" {
+		if sess.CurrentPersistence() == "tmux" {
 			in = l.tmuxActive
 		}
-		p := pickConvoProc(l.procs, sess.Persistence, in, s.herdrSocks.get(sess.ID), l.tmuxPID, l.tmuxTTY, s.herdrSocks.sid(sess.ID, pane))
+		p := pickConvoProc(l.procs, sess.CurrentPersistence(), in, s.herdrSocks.get(sess.ID), l.tmuxPID, l.tmuxTTY, s.herdrSocks.sid(sess.ID, pane))
+		claudeActiveMiss := false
+		missReason := convoNoAgent
+		if p == nil && sess.CurrentPersistence() == "herdr" && pane != "" && hasHP && isClaudeAgent(hp.Agent) {
+			missMode, missAt, missBegan, missProcs := scanMode, at, looked, len(l.procs)
+			claudeActiveMiss = herdrClaudeActive(hp, hasHP) && !claudeStartupConfirm
+			rescanOutcome := "skipped"
+			if claudeActiveMiss {
+				alreadyUncachedFull := !fastHit && !ocOnly && (scanMode == "full" || (fullInFlight && now.Sub(missBegan) < time.Second))
+				if cooldownShared {
+					rescanOutcome = "rate_limited"
+					st.located = now
+				} else if alreadyUncachedFull {
+					s.forceRescans.record(hostKey)
+					rescanOutcome = "fresh_full"
+				} else {
+					rescanOutcome = "miss"
+					tmuxName := sess.CurrentTmuxSession()
+					fullParams := proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: tmuxName}
+					tRetry := time.Now()
+					// Require a scan begun strictly after the scan that missed
+					// (missBegan) so concurrent panes/sessions on this host
+					// coalesce onto a single in-flight or just-started scan
+					// rather than each launching its own.
+					rout, rat, rlooked, rshared, _, rerr := s.runConvoScanGated(
+						ctx, sess, fullParams, convoLocateCommand(sess.CurrentPersistence(), tmuxName, ""), missBegan,
+						func() bool { return s.forceRescans.allow(hostKey) },
+					)
+					if errors.Is(rerr, errScanRateLimited) {
+						rescanOutcome = "rate_limited"
+						st.located = now
+					} else if rerr != nil {
+						s.perfLocate(locateOp("locate.full", rshared), tRetry, rerr, 0, sess.HostID)
+						if ctx.Err() != nil {
+							st.located, st.pane = prevLocated, prevPane
+							return rerr
+						}
+						rescanOutcome = "error"
+					} else {
+						rl := parseConvoLocate(string(rout))
+						s.perfLocate(locateOp("locate.full", rshared), tRetry, nil, len(rl.procs), sess.HostID)
+						l, at, looked = rl, rat, rlooked
+						st.located = at
+						if l.noProc {
+							rescanOutcome = "noproc"
+						} else {
+							s.convoClaimed.seeAliveOn(hostKey, l, aliveCodex(l), l.now())
+							s.recordLocatedProcs(sess, l, true, "", looked)
+							p = pickConvoProc(l.procs, sess.CurrentPersistence(), in, s.herdrSocks.get(sess.ID), l.tmuxPID, l.tmuxTTY, s.herdrSocks.sid(sess.ID, pane))
+							if p != nil {
+								rescanOutcome = "recovered"
+							}
+						}
+					}
+				}
+			}
+			if !l.noProc {
+				if p == nil && claudeActiveMiss {
+					if st.locatingSince.IsZero() {
+						st.locatingSince = now
+					}
+					if looked.After(st.locatingMissBegan) {
+						st.locatingMissBegan = looked
+					}
+					if now.Sub(st.locatingSince) >= convoLocatingMaxDuration {
+						missReason = convoNotFound
+					} else {
+						missReason = convoLocating
+					}
+				}
+				finalReason := missReason
+				if p != nil {
+					finalReason = ""
+				}
+				if s.locateMissLogs.allow(sess.ID, pane) {
+					if !piFetched && socket != "" {
+						pi = s.herdrPaneProcessInfo(ctx, sess, socket, pane)
+					}
+					s.logClaudeLocateMiss(sess.ID, pane, hp.AgentStatus, missMode, missAt, missProcs, len(l.procs), rescanOutcome, finalReason, pi)
+				}
+			}
+		}
+		if p != nil || !claudeActiveMiss {
+			st.locatingSince, st.locatingMissBegan = time.Time{}, time.Time{}
+		}
+		if l.noProc {
+			st.bind = nil
+			reason = convoUnsupported
+			break
+		}
 		// (OpenCode: which of its database's sessions it is at.)
 		ocWhy := ""
 		if p != nil && p.agent == "opencode" {
@@ -3029,6 +3611,9 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 		var refused bool
 		held := p != nil && p.agent == "codex" && p.log == "" // (its log, if any, its daemon's)
 		guessed, refused = s.daemonLogFor(hostKey, p, l)
+		if p != nil && p.agent == "pi" && p.piAmbiguous {
+			refused = true
+		}
 		// What the pane shows has the last word on which conversation it
 		// is at: a Codex that has begun another (/new), or resumed one,
 		// shows that one's words, as does one of two Codexes there that
@@ -3089,7 +3674,7 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 		// no other live conversation of its folder of that name, as a herdr
 		// pane's is: codexTmuxNamed.)
 		named := false
-		if sess.Persistence == "tmux" && held && p != nil && (p.log == "" || guessed) {
+		if sess.CurrentPersistence() == "tmux" && held && p != nil && (p.log == "" || guessed) {
 			if c, ok := s.codexTmuxNamed(ctx, sess, p, l); ok {
 				p.log, p.sid, guessed, refused, named = c.Path, c.Thread, false, false, true
 			}
@@ -3098,22 +3683,27 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 		st.bind = nil
 		if p != nil {
 			b := &convoBind{PID: p.pid, Start: p.start, Session: p.sid, Agent: p.agent, Pane: p.herdrPane, Via: p.ep, Auth: p.auth, ac: p.ac}
-			if sess.Persistence == "herdr" && p.herdrPane != "" {
+			if sess.CurrentPersistence() == "herdr" && p.herdrPane != "" {
 				if hp, ok := s.herdrSocks.paneDetail(sess.ID, p.herdrPane); ok {
 					b.TerminalID = hp.TerminalID
 				}
 			}
-			if sess.Persistence == "tmux" {
+			if sess.CurrentPersistence() == "tmux" {
 				b.Pane, b.Title = p.tmuxPane, l.tmuxTitle
 			}
 			// (Another process of the same session, resumed: what the one
 			// before had queued is not this one's.)
 			b.started = p.started
+			b.cwd = p.cwd
 			st.bind = b
 		}
 		switch {
 		case p == nil:
-			reason = convoNoAgent
+			if claudeActiveMiss {
+				reason = missReason
+			} else {
+				reason = convoNoAgent
+			}
 		case ocWhy != "":
 			reason, sid, agent = ocWhy, p.sid, p.agent
 		case p.log == "" && refused:
@@ -3129,7 +3719,7 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 	// (A herdr pane's Claude Code or Antigravity CLI session, as found: what
 	// herdr does not say of it, in some versions, for what its turns left
 	// running, see bgSession.)
-	if sess.Persistence == "herdr" && pane != "" {
+	if sess.CurrentPersistence() == "herdr" && pane != "" {
 		found := ""
 		if agent == "claude" || agent == "agy" {
 			found = sid // (else none there now, or another: not that one's)
@@ -3149,6 +3739,7 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 	// yet written (no_log), or a screen showing another (screenNo).)
 	if keep != nil && st.bind != nil && st.bind.PID == keep.PID && st.bind.Start == keep.Start && reason == convoNotTold && !st.screenNo {
 		st.bind = keep
+		st.locatingSince, st.locatingMissBegan = time.Time{}, time.Time{}
 		return nil
 	}
 	// (What the scan found: told for sure by a log of the process's own, or
@@ -3156,7 +3747,10 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 	// alone, it is shown, weak — no word on where keys go.)
 	st.weak = st.guessed && !(st.screenSID != "" && st.screenSID == sid)
 	st.adopt(sid, log, agent, reason)
-	if sess.Persistence == "herdr" && pane != "" && log != "" && !st.sub {
+	if agent == "pi" && log != "" && st.piRealLog == "" {
+		st.piRealLog = log
+	}
+	if sess.CurrentPersistence() == "herdr" && pane != "" && log != "" && !st.sub {
 		if lt := s.herdrSocks.lineageOf(sess.ID); lt != nil {
 			lt.notePaneLog(pane, agent, sid, log)
 		}
@@ -3167,6 +3761,9 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 // locateTTL: how long a binding stands before it is checked again (with mu
 // held).
 func (st *convoState) locateTTL() time.Duration {
+	if st.reason == convoLocating {
+		return convoLocatingTTL
+	}
 	if st.weak {
 		return convoWeakTTL
 	}
@@ -3180,6 +3777,7 @@ func (st *convoState) adopt(sid, log, agent, reason string) {
 	if sid != st.sid || log != st.log || agent != st.agent {
 		st.gen = convoGens.Add(1)
 		st.sid, st.log, st.agent = sid, log, agent
+		st.piRealLog = ""
 		st.parser = convo.New(agent)
 		st.lineage, st.lineageAgent, st.lineageSocket = nil, "", ""
 		st.offset, st.size, st.mtime, st.older, st.skipping, st.from = 0, -1, time.Time{}, false, false, 0
@@ -3188,9 +3786,13 @@ func (st *convoState) adopt(sid, log, agent, reason string) {
 		st.agyDBAt, st.agyDBMinIdx = time.Time{}, 0
 		st.long, st.strip, st.ocCursor, st.ocCursorK, st.ocCursorID = nil, b64Strip{}, 0, 0, ""
 		st.dvTip = 0
+		st.dvLastLiveCanceled = false
 		st.rewindTarget = ""
 	}
 	st.reason = reason
+	if reason != convoLocating && reason != convoNotFound {
+		st.locatingSince, st.locatingMissBegan = time.Time{}, time.Time{}
+	}
 	// (What was queued to a process of the same session before this one: not this one's.)
 	if st.parser != nil && st.bind != nil {
 		st.parser.QueueSince(st.bind.started)
@@ -3201,21 +3803,28 @@ func (st *convoState) adopt(sid, log, agent, reason string) {
 // first, then forward. A log that got shorter was replaced and is read
 // again. more says one request did not take all there is.
 func (s *Server) readConvo(sess *term.Session, st *convoState) (more bool, err error) {
-	return s.readConvoWith(sess, st, false)
+	return s.readConvoWithCtx(context.Background(), sess, st, false)
 }
 
 func (s *Server) readConvoWith(sess *term.Session, st *convoState, interactive bool) (more bool, err error) {
+	return s.readConvoWithCtx(context.Background(), sess, st, interactive)
+}
+
+func (s *Server) readConvoWithCtx(parentCtx context.Context, sess *term.Session, st *convoState, interactive bool) (more bool, err error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	if st.agent == "opencode" {
-		return false, s.readOpenCodeWith(sess, st, interactive)
+		return false, s.readOpenCodeWithCtx(parentCtx, sess, st, interactive)
 	}
 	if st.agent == "devin" {
-		return false, s.readDevinWith(sess, st, interactive)
+		return false, s.readDevinWithCtx(parentCtx, sess, st, interactive)
 	}
-	err = s.withSFTPPriority(context.Background(), sess, interactive, convoReadLimit, func(c *sftplite.Client) error {
-		if sess.Persistence == "tmux" && st.agent == "claude" && !st.sub {
+	err = s.withSFTPPriority(parentCtx, sess, interactive, convoReadLimit, func(c *sftplite.Client) error {
+		if sess.CurrentPersistence() == "tmux" && st.agent == "claude" && !st.sub {
 			st.status = convoProcStatus(c, st)
 		}
-		if sess.Persistence != "tmux" {
+		if sess.CurrentPersistence() != "tmux" {
 			// (herdr says busy or idle itself, but may lag or miss a turn start
 			// or a dialog Claude Code has open (/usage, a picker): pass through
 			// waiting:*, busy, and idle from its session file, leaving out "shell"
@@ -3225,15 +3834,23 @@ func (s *Server) readConvoWith(sess *term.Session, st *convoState, interactive b
 				st.status = herdrProcStatus(convoProcStatus(c, st))
 			}
 		}
-		// (Codex's and Agy's logs say whether they work.)
+		// (Codex's, Agy's and Pi's logs say whether they work.)
 		defer func() {
 			if cx, ok := st.parser.(*convo.Codex); ok {
 				st.status = cx.Status()
 			} else if ag, ok := st.parser.(*convo.Agy); ok {
 				st.status = ag.Status()
+			} else if pi, ok := st.parser.(*convo.Pi); ok {
+				st.status = pi.Status()
 			}
 		}()
-		fi, err := c.Stat(st.log)
+		var fi fs.FileInfo
+		var err error
+		if st.agent == "pi" {
+			fi, err = piVerifyRealPath(c, st, st.log)
+		} else {
+			fi, err = c.Stat(st.log)
+		}
 		if err != nil {
 			return err
 		}
@@ -3241,6 +3858,7 @@ func (s *Server) readConvoWith(sess *term.Session, st *convoState, interactive b
 		if size == st.size && fi.ModTime().Equal(st.mtime) && !st.more {
 			return nil
 		}
+		wasIncremental := st.size >= 0 && !st.more
 		if size < st.offset || size < st.size {
 			st.gen = convoGens.Add(1)
 			st.parser = st.newParser()
@@ -3273,6 +3891,12 @@ func (s *Server) readConvoWith(sess *term.Session, st *convoState, interactive b
 						tmp := convo.NewAgy()
 						tmp.Feed(head)
 						ag.SetTitle(tmp.Title())
+					}
+				} else if pi, ok := st.parser.(*convo.Pi); ok && !st.sub {
+					if head, herr := c.ReadRange(st.log, 0, 128<<10); herr == nil {
+						tmp := convo.NewPi()
+						tmp.Feed(head)
+						pi.SetTitle(tmp.Title())
 					}
 				}
 			}
@@ -3340,6 +3964,43 @@ func (s *Server) readConvoWith(sess *term.Session, st *convoState, interactive b
 			st.offset += int64(len(data))
 		default:
 			st.offset += int64(pos) // (the last line is still being written)
+		}
+		if pi, ok := st.parser.(*convo.Pi); ok && pi.BranchSwitched() {
+			if !wasIncremental && st.from == 0 {
+				// Mid-reload multi-chunk feed switched branches: st.parser has
+				// already rebuilt its active branch from all nodes since byte 0.
+				// Bump st.gen so clients drop entries from earlier chunks and
+				// replace with the rebuilt active branch.
+				st.gen = convoGens.Add(1)
+				pi.ClearBranchSwitched()
+			} else {
+				// Pi switched branches (new entry's parentId != previous leaf, or
+				// context_edit): verify the path is still non-symlink, then reset
+				// and re-read from the beginning, honoring the per-read cap.
+				if _, lerr := piVerifyRealPath(c, st, st.log); lerr != nil {
+					return lerr
+				}
+				st.gen = convoGens.Add(1)
+				st.parser = st.newParser()
+				st.offset, st.older, st.skipping, st.from = 0, false, false, 0
+				st.long, st.strip = nil, b64Strip{}
+				rn := min(size, int64(convoTail))
+				if rdata, rerr := c.ReadRange(st.log, 0, int(rn)); rerr == nil {
+					if rend := bytes.LastIndexByte(rdata, '\n'); rend >= 0 {
+						st.parser.Feed(rdata[:rend+1])
+						st.offset = int64(rend + 1)
+					} else if int64(len(rdata)) >= int64(convoTail) {
+						st.long = st.strip.write(make([]byte, 0, 64<<10), rdata)
+						st.offset = int64(len(rdata))
+					}
+					if np, ok := st.parser.(*convo.Pi); ok {
+						np.ClearBranchSwitched()
+					}
+					st.more = st.offset < size
+				} else {
+					return rerr
+				}
+			}
 		}
 		return nil
 	})
@@ -3430,16 +4091,23 @@ func convoTitleCommand(log, sid string, upto int64) string {
 // next request goes on before it. Nothing once entries were dropped as too
 // many.
 func (s *Server) readOlder(sess *term.Session, st *convoState) error {
+	return s.readOlderCtx(context.Background(), sess, st)
+}
+
+func (s *Server) readOlderCtx(parentCtx context.Context, sess *term.Session, st *convoState) error {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	if st.agent == "opencode" {
-		return s.readOlderOpenCode(sess, st)
+		return s.readOlderOpenCodeCtx(parentCtx, sess, st)
 	}
 	if st.agent == "devin" {
-		return s.readOlderDevin(sess, st)
+		return s.readOlderDevinCtx(parentCtx, sess, st)
 	}
 	if !st.older || st.parser.Trimmed() || (st.from <= 0 && !codexChains(st)) {
 		return nil
 	}
-	return s.withSFTP(context.Background(), sess, convoReadLimit, func(c *sftplite.Client) error {
+	return s.withSFTP(parentCtx, sess, convoReadLimit, func(c *sftplite.Client) error {
 		if st.from <= 0 {
 			switch went, err := s.codexHop(c, st); {
 			case err != nil:
@@ -3452,6 +4120,11 @@ func (s *Server) readOlder(sess *term.Session, st *convoState) error {
 		log := st.log
 		if st.olderLog != "" {
 			log = st.olderLog
+		}
+		if st.agent == "pi" {
+			if _, err := piVerifyRealPath(c, st, log); err != nil {
+				return err
+			}
 		}
 		start := max(0, st.from-convoOlderStep)
 		data, err := c.ReadRange(log, start, int(st.from-start))
@@ -3658,6 +4331,93 @@ func convoProcStatus(c *sftplite.Client, st *convoState) string {
 // elsewhere). "" when it cannot tell.
 func (s *Server) convoFreshStatus(ctx context.Context, sess *term.Session, b *convoBind) string {
 	return s.convoFreshStatusInteractive(ctx, sess, b, false)
+}
+
+// convoFreshDefaultMeta resolves the active/default model for a newly started
+// session with no conversation log yet:
+//   - OpenCode: keeps main's host-side readOpenCodeDefaultModel.
+//   - Claude Code, Codex, Antigravity (never reads config files or environ):
+//     1. Live terminal screen (Antigravity status bar, Claude Code startup
+//     banner, Codex ANSI grey-placeholder status line).
+//     2. Process /proc/<pid>/cmdline (--model / -m / Codex -c model=...).
+//     3. None found — returns nil so the UI shows "Default model" with explanation.
+func (s *Server) convoFreshDefaultMeta(ctx context.Context, sess *term.Session, st *convoState) *convo.Meta {
+	if st == nil || st.bind == nil || sess == nil || sess.Client() == nil {
+		return nil
+	}
+	b := st.bind
+	switch b.Agent {
+	case "claude", "codex", "agy", "opencode", "devin":
+	default:
+		return nil
+	}
+	began := time.Now()
+	if cached, ok := st.cachedFreshMeta(b, began); ok {
+		return cached
+	}
+	fctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	var out *convo.Meta
+	out = s.resolveFreshScreenMeta(fctx, sess, b)
+	// If the screen transiently failed to yield a model (e.g., user typed a
+	// draft or opened a picker), prefer a previously confirmed/switched model
+	// for this exact process over immutable startup argv (--model) or config
+	// defaults so an explicit switch is never overwritten by the old --model.
+	if out == nil || out.Model == "" {
+		if fb := st.fallbackFreshKnown(b); fb != nil && fb.Model != "" && (st.hasSwitchedFreshModel(b) || fb.ModelSource == "screen") {
+			if out == nil {
+				out = fb
+			} else {
+				out.Model, out.ModelSource = fb.Model, fb.ModelSource
+				if out.Effort == "" {
+					out.Effort = fb.Effort
+				}
+				if out.Mode == "" {
+					out.Mode = fb.Mode
+				}
+			}
+		}
+	}
+	if out == nil || out.Model == "" {
+		if pm := s.readFreshProcModel(fctx, sess, b); pm != nil {
+			if out == nil {
+				out = pm
+			} else {
+				out.Model, out.ModelSource = pm.Model, pm.ModelSource
+				if out.Effort == "" {
+					out.Effort = pm.Effort
+				}
+			}
+		}
+	}
+	if b.Agent == "opencode" && (out == nil || out.Model == "") {
+		if model := strings.TrimSpace(s.readOpenCodeDefaultModel(fctx, sess, b.cwd)); model != "" {
+			if out == nil {
+				out = &convo.Meta{Model: model}
+			} else {
+				out.Model = model
+			}
+		}
+	}
+	if out == nil {
+		out = st.fallbackFreshKnown(b)
+	} else if out.Model == "" {
+		if fb := st.fallbackFreshKnown(b); fb != nil && fb.Model != "" {
+			out.Model, out.ModelSource = fb.Model, fb.ModelSource
+			if out.Effort == "" {
+				out.Effort = fb.Effort
+			}
+		}
+	}
+	if b.Agent == "opencode" && out != nil && out.Model != "" && out.ModelName == "" {
+		if dn := s.ocModelDisplayName(fctx, sess.HostID, out.Model); dn != "" {
+			cp := *out
+			cp.ModelName = dn
+			out = &cp
+		}
+	}
+	st.setFreshMeta(b, began, out)
+	return out
 }
 
 func (s *Server) convoFreshStatusInteractive(ctx context.Context, sess *term.Session, b *convoBind, interactive bool) string {
@@ -3886,6 +4646,21 @@ case $gate in
   amode) agy=present gate=free ;;
   areply:*) agy=reply gate=reply:${gate#areply:} ;;
 esac
+# ("dfree:<sha256>": a message to Devin — input box present and unchanged;
+# Devin CLI: "dfree:<sha256>" checks input box present and digest unchanged;
+# "dreply:<sha256>[:<hex-label>]" checks an approval answer — input box absent,
+# screen digest unchanged, and right before Enter the highlighted option label
+# still matches <hex-label> (exit 20 without Enter/Esc on mismatch).
+dv= dvwant=
+case $gate in
+  dfree:*) dv=${gate#dfree:} gate=free ;;
+  dreply:*)
+    dv=reply _dr=${gate#dreply:}
+    case $_dr in
+      *:*) gate=reply:${_dr%%:*} dvwant=${_dr#*:} ;;
+      *)   gate=reply:$_dr dvwant= ;;
+    esac ;;
+esac
 case $rd in ''|*[!0-9]*) rd=0;; esac
 # (A message to Codex queued after its turn, its length ending "~": Tab in
 # Enter's place — Codex's own "tab to queue message", sent once its turn
@@ -3950,7 +4725,11 @@ owner() {
   if [ "$mode" = tmux ]; then os=$(tmux -u capture-pane -p -t "$p" 2>/dev/null 9>&-) || { os=; o=none; return 0; }
   else os=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || { os=; o=none; return 0; }; fi
   or=1
-  o=$(printf '%s\n' "$os" | awk -v after="$1" 'OWNERAWK' 2>/dev/null) || o=none
+  if [ "$1" = 1 ] && [ "${cmd1:-}" = '!' ] && [ -n "${f:-}" ] && [ -f "$f" ]; then
+    o=$(printf '%s\n' "$os" | awk -v after=1 -v haswant=1 'OWNERAWK' "$f" - 2>/dev/null) || o=none
+  else
+    o=$(printf '%s\n' "$os" | awk -v after="$1" 'OWNERAWK' 2>/dev/null) || o=none
+  fi
 }
 # (Claude Code's own: a text typed only where its input box is plainly the
 # conversation's — not a subagent's shown in front, nor a list holding the
@@ -4049,7 +4828,7 @@ if [ -n "$parts" ]; then
     at=$((at + x))
   done
 fi
-` + codexFdsSh + agyFdsSh + claudeConfigDirSh + `
+` + codexFdsSh + agyFdsSh + devinFdsSh + claudeConfigDirSh + `
 front() {
   stat=$(tr '\n' ' ' <"/proc/$pid/stat" 2>/dev/null) || return 1
   rest=${stat##*) }
@@ -4163,6 +4942,29 @@ front() {
     else
       [ "$agysid" = "$sid" ] || return 1
     fi
+  elif [ "$(head -c 16 "/proc/$pid/comm" 2>/dev/null)" = devin ]; then
+    kind=devin
+    [ -n "$(dv_inter "$pid")" ] || return 1
+    if [ "$sid" != 00000000-0000-0000-0000-000000000000 ]; then
+      case $sid in ''|*[!a-z0-9-]*) return 1;; esac
+    fi
+    _dvs= _dvn=0 _dvnl='
+'
+    for _kd in /proc/[0-9]*; do
+      [ "$_kd" = "/proc/$pid" ] && continue
+      [ -O "$_kd" ] && [ "$(head -c 16 "$_kd/comm" 2>/dev/null)" = devin ] || continue
+      _ks=$(tr '\n' ' ' <"$_kd/stat" 2>/dev/null) || continue
+      _kr=${_ks##*) }
+      [ "$(printf '%s' "$_kr" | cut -d' ' -f2)" = "$pid" ] || continue
+      nl=$_dvnl dv_fds "$_kd"
+      [ -n "$dvsid" ] || continue
+      if [ "$_dvs" != "$dvsid" ]; then _dvs=$dvsid _dvn=$((_dvn + 1)); fi
+    done
+    if [ "$sid" = 00000000-0000-0000-0000-000000000000 ]; then
+      [ "$_dvn" = 0 ] || return 1
+    else
+      [ "$_dvn" = 1 ] && [ "$_dvs" = "$sid" ] || return 1
+    fi
   else
     [ -n "${clcfg:-}" ] || claude_cfg_dir "/proc/$pid"
     c=$(head -c 65536 "$clcfg/sessions/$pid.json" 2>/dev/null | tr -d '\n')
@@ -4216,6 +5018,24 @@ waiting() {
     command -v sha256sum >/dev/null 2>&1 || { st=title-unread; return 0; }
     d=$(printf '%s\n' "$box" | sha256sum)
     if [ "${d%% *}" = "$agy" ]; then st=idle; else st=draft; fi
+    return 0
+  fi
+  if [ -n "$dv" ]; then
+    st=title-unread wf=
+    if [ "$mode" = tmux ]; then dvs=$(tmux -u capture-pane -p -t "$p" 2>/dev/null 9>&-) || return 0
+    elif [ "$dv" = reply ]; then dvs=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || return 0
+    else dvs=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source recent --lines 60 2>/dev/null 9>&- || HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || return 0; fi
+    [ -n "$dvs" ] || return 0
+    box=$(printf '%s\n' "$dvs" | DVBOXPIPE 2>/dev/null)
+    if [ "$dv" = reply ]; then
+      if [ -z "$box" ]; then st=waiting wf='permission prompt'; else st=idle; fi
+      return 0
+    fi
+    st=waiting
+    [ -n "$box" ] || return 0
+    command -v sha256sum >/dev/null 2>&1 || { st=title-unread; return 0; }
+    d=$(printf '%s\n' "$box" | sha256sum)
+    if [ "${d%% *}" = "$dv" ]; then st=idle; else st=draft; fi
     return 0
   fi
   if [ -n "$cxplan" ]; then
@@ -4290,7 +5110,11 @@ cc= b0= b1=
 boxread() {
   if [ "$mode" = tmux ]; then bs=$(tmux -u capture-pane -p -t "$p" 2>/dev/null 9>&-) || return 1
   else bs=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || return 1; fi
-  bx=$(printf '%s\n' "$bs" | awk 'BOXAWK')
+  if [ "${cmd1:-}" = '!' ]; then
+    bx=$(printf '%s\n' "$bs" | awk -v bang=1 'BOXAWK')
+  else
+    bx=$(printf '%s\n' "$bs" | awk 'BOXAWK')
+  fi
 }
 # (Before the paste: its box as it was, empty or a greyed suggestion — only
 # where the screen shows Claude Code's own conversation box. When the greyed
@@ -4302,7 +5126,7 @@ boxbefore() {
   owner 0
   [ "$o" = main ] || return 0
   b0=$(printf '%s\n' "$os" | awk 'BOXAWK') && cc=1
-  if [ -n "$b0" ] && [ -z "$haspic" ]; then
+  if [ -n "$b0" ] && [ -z "$haspic" ] && [ "${cmd1:-}" != '!' ]; then
     bs0=$(printf '%s' "$b0" | awk 'SQUEEZEAWK')
     bsw=$(awk 'SQUEEZEAWK' "$f")
     [ -n "$bs0" ] && [ "$bs0" = "$bsw" ] && b1=$b0
@@ -4403,6 +5227,14 @@ if [ -n "$gate" ]; then
     [ -s "$lk" ] || { rm -f "$lk"; exit 10; }
     d=$(cat "$lk" | LOOKDIGEST); rm -f "$lk"; lk=
     [ "${d%% *}" = "${gate#look:}" ] || exit 10 ;;
+  rawlook:*)
+    command -v sha256sum >/dev/null 2>&1 || exit 11
+    lk=$(mktemp) || exit 10
+    if [ "$mode" = tmux ]; then tmux -u capture-pane -p -e -t "$p" >"$lk" 2>/dev/null || { rm -f "$lk"; exit 10; }
+    else HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible --format ansi >"$lk" 2>/dev/null || { rm -f "$lk"; exit 10; }; fi
+    [ -s "$lk" ] || { rm -f "$lk"; exit 10; }
+    d=$(cat "$lk" | RAWLOOKDIGEST); rm -f "$lk"; lk=
+    [ "${d%% *}" = "${gate#rawlook:}" ] || exit 10 ;;
   reply:*)
     [ "$st" = waiting ] || exit 9
     case $wf in "permission prompt"|"input needed"|"sandbox request"|"worker request"|plan) ;; *) exit 9;; esac
@@ -4427,13 +5259,31 @@ if [ -n "$gate" ]; then
   # alone, its list out of sight, is a subagent's — review560.)
   case $len:$gate in keys:enter|keys:box:*) owned 1 0 ;; *) owned 0 0 ;; esac
 fi
+dv_check_enter() {
+  _dv_saved_k=$k
+  case $dvwant in ''|*[!0-9a-f]*) exit 20;; esac
+  if [ "$dv_moved" = 1 ]; then sleep 0.15; fi
+  front || exit 3
+  k=$_dv_saved_k
+  if [ "$mode" = tmux ]; then dvs=$(tmux -u capture-pane -p -t "$p" 2>/dev/null 9>&-) || exit 20
+  else dvs=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || exit 20; fi
+  [ -n "$dvs" ] || exit 20
+  printf '%s\n' "$dvs" | DVSELPIPE 2>/dev/null || exit 20
+}
 if [ "$mode" = tmux ]; then
   [ "$(tmux -u display-message -p -t "$p" '#{session_name}' 2>/dev/null 9>&-)" = "$sess" ] || exit 3
   if [ "$len" = keys ]; then
     front || exit 3
     [ $# -gt 0 ] && typing=1
+    dv_moved=0
     for k in "$@"; do
-      if [ "$k" = pause ]; then sleep 0.3; else tmux send-keys -t "$p" "$k" 9>&- || exit 6; fi
+      if [ "$k" = pause ]; then
+        sleep 0.3
+      else
+        if [ "$dv" = reply ] && { [ "$k" = Enter ] || [ "$k" = enter ]; }; then dv_check_enter; fi
+        tmux send-keys -t "$p" "$k" 9>&- || exit 6
+        dv_moved=1
+      fi
     done
     screen
     exit 0
@@ -4465,9 +5315,11 @@ if [ "$mode" = tmux ]; then
   screen
 else
   e=$(printf '\033')
+  cr=$(printf '\r')
   if [ "$len" = keys ]; then
     front || exit 3
     [ $# -gt 0 ] && typing=1
+    dv_moved=0
     for k in "$@"; do
       # Shift+Tab as the bytes themselves: herdr before 0.9.5 sends a
       # plain Tab for that name, which Claude Code does nothing with, so
@@ -4476,8 +5328,24 @@ else
         sleep 0.3
       elif [ "$k" = shift+tab ]; then
         HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "$e[Z" >/dev/null 2>&1 9>&- || exit 6
+        dv_moved=1
+      elif [ "$k" = alt+enter ]; then
+        _kerr=$(HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" alt+enter 2>&1 9>&-)
+        _krc=$?
+        if [ "$_krc" -ne 0 ]; then
+          case $(printf '%s' "$_kerr" | tr 'A-Z' 'a-z') in
+            *invalid_key*|*unsupported_key*|*unknown_key*|*"invalid key"*|*"unsupported key"*|*"unknown key"*)
+              front || exit 3
+              HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "${e}${cr}" >/dev/null 2>&1 9>&- || exit 6 ;;
+            *)
+              exit 6 ;;
+          esac
+        fi
+        dv_moved=1
       else
+        if [ "$dv" = reply ] && { [ "$k" = enter ] || [ "$k" = Enter ]; }; then dv_check_enter; fi
         HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" "$k" >/dev/null 2>&1 9>&- || exit 6
+        dv_moved=1
       fi
     done
     screen
@@ -4519,11 +5387,14 @@ fi`
 
 	script = strings.ReplaceAll(script, "CARDAWK", cardRegionAwk) // (see convo_card.go)
 	script = strings.ReplaceAll(script, "PANELDIGEST", panelDigestPipe)
+	script = strings.ReplaceAll(script, "RAWLOOKDIGEST", rawLookDigestPipe)
 	script = strings.ReplaceAll(script, "LOOKDIGEST", lookDigestPipe)
 	script = strings.ReplaceAll(script, "9>&-", "8>&- 9>&-")
 	script = strings.ReplaceAll(script, "STEADYSCREEN", steadyPipe)
 	script = strings.ReplaceAll(script, "OCBOXPIPE", ocBoxPipe)     // (see convo_opencode_input.go)
-	script = strings.ReplaceAll(script, "AGYBOXPIPE", agyBoxPipe)   // (see convo_agy_input.go)
+	script = strings.ReplaceAll(script, "AGYBOXPIPE", agyBoxPipe)              // (see convo_agy_input.go)
+	script = strings.ReplaceAll(script, "DVBOXPIPE", devinBoxPipe)             // (see convo_devin_input.go)
+	script = strings.ReplaceAll(script, "DVSELPIPE", devinApprovalSelectedPipe) // (see convo_devin_input.go)
 	script = strings.ReplaceAll(script, "OWNERAWK", claudeOwnerAwk) // (see convo_view.go)
 	script = strings.ReplaceAll(script, "PALETTEAWK", claudePaletteAwk)
 	script = strings.ReplaceAll(script, "BOXAWK", claudeBoxAwk)
@@ -4625,21 +5496,35 @@ var convoKeys = map[string]struct {
 	"command": {"convo.command", nil, nil},
 }
 
-// commandText: a command on the session the page may send, one line:
-// /compact (with what to keep, if said), /rename with the name, /clear.
-func commandText(s string) (string, bool) {
-	t, ok := sendText(s)
-	if !ok || strings.ContainsAny(t, "\n\t") || len(t) > 2000 {
-		return "", false
+// commandTextCheck normalizes and validates a one-line session command:
+// /compact (with what to keep, if said), /rename with the name, /clear, /new,
+// or a Codex read-only command. Returns "" as the error code when accepted.
+func commandTextCheck(s string) (string, string) {
+	t, code := sendTextCheck(s)
+	if code != "" {
+		return "", code
+	}
+	if len(t) > 2000 {
+		return "", "text_too_long"
+	}
+	if strings.ContainsAny(t, "\n\t") {
+		return "", "text_invalid"
 	}
 	switch {
 	case t == "/compact" || t == "/clear" || t == "/new" || strings.HasPrefix(t, "/compact "):
 	case strings.HasPrefix(t, "/rename ") && strings.TrimSpace(t[len("/rename "):]) != "":
 	case codexLooks[t]: // (a Codex's only: see codexCommand)
 	default:
-		return "", false
+		return "", "bad_request"
 	}
-	return t, true
+	return t, ""
+}
+
+// commandText: a command on the session the page may send, one line:
+// /compact (with what to keep, if said), /rename with the name, /clear.
+func commandText(s string) (string, bool) {
+	t, code := commandTextCheck(s)
+	return t, code == ""
 }
 
 // screenMode reads the permission mode off the bottom of Claude Code's
@@ -4683,23 +5568,71 @@ var screenModes = []struct{ on, mode string }{
 // bytes): herdr takes far more in one request (120 KB tried).
 const maxSendText = 100 << 10
 
-// sendText is a message as it may be typed into a pane: valid UTF-8, its
-// line ends as "\n", and no other control character than a tab (an Escape
-// or a Ctrl+B in it would be pressed, not typed). ok false: not so.
-func sendText(s string) (string, bool) {
-	if s == "" || len(s) > maxSendText || !utf8.ValidString(s) {
-		return "", false
-	}
-	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
-	if strings.TrimSpace(s) == "" {
-		return "", false
-	}
+// normalizeSendText cleans user text before it is typed into a terminal pane
+// (kept identical to web/src/terminal/sendText.ts:normalizeSendText):
+//   - U+2028, U+2029, \v (0x0B), \f (0x0C), U+0085 (NEL), \r\n, \r -> \n
+//   - remaining C0 control characters (other than \t and \n) and 0x7F–0x9F are
+//     deleted so no control key or escape sequence (including ESC 0x1B) reaches
+//     the terminal.
+func normalizeSendText(s string) string {
+	dirty := false
 	for _, r := range s {
-		if (r < 0x20 && r != '\n' && r != '\t') || (r >= 0x7f && r <= 0x9f) || r == 0x2028 || r == 0x2029 {
-			return "", false
+		if r == '\r' || r == '\v' || r == '\f' || r == '\u0085' || r == '\u2028' || r == '\u2029' ||
+			(r < 0x20 && r != '\n' && r != '\t') || (r >= 0x7f && r <= 0x9f) {
+			dirty = true
+			break
 		}
 	}
-	return s, true
+	if !dirty {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		i += sz
+		switch r {
+		case '\r':
+			b.WriteByte('\n')
+			if i < len(s) && s[i] == '\n' {
+				i++
+			}
+		case '\n', '\t':
+			b.WriteRune(r)
+		case '\v', '\f', '\u0085', '\u2028', '\u2029':
+			b.WriteByte('\n')
+		default:
+			if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+				continue
+			}
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// sendTextCheck normalizes a message and checks that it is valid UTF-8,
+// non-blank after normalization, and within maxSendText bytes. Returns "" as
+// the error code when accepted, or "text_invalid" / "text_too_long".
+func sendTextCheck(s string) (string, string) {
+	if !utf8.ValidString(s) {
+		return "", "text_invalid"
+	}
+	s = normalizeSendText(s)
+	if strings.TrimSpace(s) == "" {
+		return "", "text_invalid"
+	}
+	if len(s) > maxSendText {
+		return "", "text_too_long"
+	}
+	return s, ""
+}
+
+// sendText is a message as it may be typed into a pane: valid UTF-8,
+// normalized via normalizeSendText, non-blank, and within maxSendText bytes.
+func sendText(s string) (string, bool) {
+	t, code := sendTextCheck(s)
+	return t, code == ""
 }
 
 // POST /api/sessions/{id}/conversation/interrupt {"pane","pid","start","session"}
@@ -4798,13 +5731,14 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		Start   int64  `json:"start"`
 		Session string `json:"session"`
 		Text    string `json:"text"`   // (send)
-		Model   string `json:"model"`  // (model: as the picker names it)
-		Effort  string `json:"effort"` // (effort: a level of effortLevels)
+		Model  string `json:"model"`  // (model: as the picker names it)
+		Effort string `json:"effort"` // (effort: a level of effortLevels)
 		Mode    string `json:"mode"`   // (mode: the one to go to, of convoModes; none: the next)
 		// (reply: the screen answered, as screen gave it, and the keys
 		// pressed (of replyKeys, up to 4) or the text typed and Enter.)
 		Digest string   `json:"digest"`
 		Keys   []string `json:"keys"`
+		Choice string   `json:"choice"`
 		// (reply, Claude Code's: the text pasted into the row its prompt
 		// lets the person write in — a question's "Type something.", a
 		// permission's amend, a plan's "Tell Claude what to change" — and
@@ -4828,60 +5762,88 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		Only string `json:"only"`
 	}
 	err := readJSON(r, &b)
-	text, textOK := sendText(b.Text)
-	if what == "command" {
-		text, textOK = commandText(b.Text)
-	} else if what != "send" && what != "sent_missing" && what != "sent_enter" && what != "reply" {
+	var text string
+	var textCode string
+	textOK := true
+	switch what {
+	case "send", "sent_missing", "sent_enter":
+		text, textCode = sendTextCheck(b.Text)
+		textOK = textCode == ""
+	case "command":
+		text, textCode = commandTextCheck(b.Text)
+		textOK = textCode == ""
+	case "reply":
+		if b.Fill {
+			if len(b.Keys) == 0 {
+				text, textCode = fillTextCheck(b.Digest, b.Text)
+				textOK = textCode == ""
+			} else {
+				textOK = false
+			}
+		} else {
+			text, textCode = replyTextCheck(b.Digest, b.Keys, b.Text) // (keys, or a line: its own rules)
+			textOK = textCode == ""
+		}
+	default:
 		textOK = b.Text == ""
 	}
+	otherBad := false
 	if what == "panel" {
-		textOK = b.Text == "" && panelOK(b.Keys, b.Digest)
+		if b.Text != "" || !panelOK(b.Keys, b.Digest) {
+			otherBad = true
+		}
 	}
 	if what == "box_draft" {
-		textOK = b.Text == "" && (b.Action == "send" || b.Action == "clear") && hexDigest.MatchString(b.Digest)
+		if b.Text != "" || (b.Action != "send" && b.Action != "clear") || !hexDigest.MatchString(b.Digest) {
+			otherBad = true
+		}
 	}
 	if b.Action != "" && what != "box_draft" {
-		textOK = false
-	}
-	if what == "reply" {
-		textOK = replyOK(b.Digest, b.Keys, b.Text) // (keys, or a line: its own rules)
-		if b.Fill {
-			textOK = len(b.Keys) == 0 && fillOK(b.Digest, b.Text)
-		}
-		text = b.Text
+		otherBad = true
 	}
 	if b.Fill && what != "reply" {
-		textOK = false
+		otherBad = true
 	}
 	if b.Live && what != "panel" {
-		textOK = false
+		otherBad = true
 	}
 	if what != "reply" && what != "panel" && what != "box_draft" && (b.Digest != "" || len(b.Keys) > 0) {
-		textOK = false
+		otherBad = true
 	}
 	if what == "model" && (b.Model == "" || len(b.Model) > 128 || strings.ContainsFunc(b.Model, func(r rune) bool { return r < 0x20 || r == 0x7f })) {
-		textOK = false
+		otherBad = true
 	}
-	if what == "effort" && effortLevel(b.Effort) < 0 && b.Effort != "default" {
-		textOK = false
+	if what == "effort" && effortLevel(b.Effort) < 0 && b.Effort != "default" && b.Effort != "none" && b.Effort != "minimal" {
+		otherBad = true
 	}
 	// (A Codex's effort, with its model: a label its picker shows, compared, never typed.)
 	if what == "model" && (len(b.Effort) > 32 || strings.ContainsFunc(b.Effort, func(r rune) bool { return r < 0x20 || r == 0x7f })) {
-		textOK = false
+		otherBad = true
 	}
 	if b.Mode != "" && (what != "mode" || !convoModes[b.Mode]) {
-		textOK = false
+		otherBad = true
 	}
-	if err != nil || !textOK {
+	if err != nil || otherBad {
 		writeError(w, http.StatusBadRequest, "bad_request", "the pane, the process (and, to send, a message) are required")
 		return
 	}
-	if b.PID <= 0 || b.Start <= 0 || !(convoUUID.MatchString(b.Session) || ocSessionID.MatchString(b.Session)) ||
-		(sess.Persistence == "herdr" && !herdrPane.MatchString(b.Pane)) || (sess.Persistence == "tmux" && !tmuxPane.MatchString(b.Pane)) {
+	if !textOK {
+		switch textCode {
+		case "text_too_long":
+			writeError(w, http.StatusBadRequest, "text_too_long", "the message exceeds the length limit")
+		case "text_invalid":
+			writeError(w, http.StatusBadRequest, "text_invalid", "the message is empty or cannot be sent")
+		default:
+			writeError(w, http.StatusBadRequest, "bad_request", "the pane, the process (and, to send, a message) are required")
+		}
+		return
+	}
+	if b.PID <= 0 || b.Start <= 0 || !(convoUUID.MatchString(b.Session) || ocSessionID.MatchString(b.Session) || devinSessionID.MatchString(b.Session)) ||
+		(sess.CurrentPersistence() == "herdr" && !herdrPane.MatchString(b.Pane)) || (sess.CurrentPersistence() == "tmux" && !tmuxPane.MatchString(b.Pane)) {
 		writeError(w, http.StatusBadRequest, "bad_request", "the pane and the process are required")
 		return
 	}
-	if sess.Persistence != "herdr" && sess.Persistence != "tmux" {
+	if sess.CurrentPersistence() != "herdr" && sess.CurrentPersistence() != "tmux" {
 		writeError(w, http.StatusConflict, "unsupported", "only in tmux and herdr sessions")
 		return
 	}
@@ -5019,7 +5981,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	// Fast path for herdr inline PanelWindow (panel_screen and live panel keys):
 	// talk directly over herdr's Unix socket (~1ms) instead of spawning a full-host
 	// /proc scan + serial SSH shells (~1500ms) on every poll and keypress.
-	if sess.Persistence == "herdr" && socket != "" && (what == "panel_screen" || (what == "panel" && b.Live)) {
+	if sess.CurrentPersistence() == "herdr" && socket != "" && (what == "panel_screen" || (what == "panel" && b.Live)) {
 		hp, hasPane := s.herdrSocks.paneOf(sess.ID, b.Pane)
 		agyPane := s.isAgyHerdrPane(sess.ID, b.Pane)
 		codexPane := hasPane && isCodexAgent(hp.Agent)
@@ -5032,12 +5994,9 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 				return
 			}
 			turn = release
-		} else {
-			if hasPane && isDevinAgent(hp.Agent) {
-				reason = "unsupported"
-				writeError(w, http.StatusConflict, "unsupported", "Devin's conversation is only read here: reply in its terminal")
-				return
-			}
+		} else if !(hasPane && isDevinAgent(hp.Agent)) {
+			// (Devin live panel keys go through the full convoPress path below
+			// so PID, start time, session lock, and herdr conflict checks run.)
 			if codexPane && panelLetter.MatchString(b.Keys[0]) && !hexDigest.MatchString(b.Digest) {
 				reason = "bad_request"
 				writeError(w, http.StatusBadRequest, "bad_request", "a key to Codex's terminal goes with the screen it was pressed on")
@@ -5055,12 +6014,14 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			turn = release
 		}
 	}
-	// (A message or a stop to a herdr pane's Codex: its process and thread
-	// told by a short look begun now (codexFront), not a scan of every
-	// process on the host — seconds a press. Where that look does not tell
-	// it for sure: the scan, as before.)
+	// (A press to a herdr pane's Codex — send, interrupt, model/models, mode,
+	// effort, command: its process and thread told by the same short look
+	// (codexFront), not a full scan of every process on the host. Using the
+	// same identity path for model switching as for sending avoids spurious
+	// 409 agent_changed when a Codex thread is bound by pane title. Where that
+	// look does not tell it for sure: the scan, as before.)
 	var front *convoProc
-	if (what == "send" || what == "interrupt") && sess.Persistence == "herdr" {
+	if codexFrontAction(what) && sess.CurrentPersistence() == "herdr" {
 		tFast := time.Now()
 		front = s.codexFront(ctx, sess, socket, b.Pane)
 		if front != nil {
@@ -5069,11 +6030,11 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	}
 	if front == nil {
 		tmuxTarget := "" // (the pane's own terminal, for whether a process is the pane's)
-		if sess.Persistence == "tmux" {
+		if sess.CurrentPersistence() == "tmux" {
 			tmuxTarget = b.Pane
 		}
 		var plan herdrFastPlan
-		if sess.Persistence == "herdr" && b.Pane != "" && socket != "" {
+		if sess.CurrentPersistence() == "herdr" && b.Pane != "" && socket != "" {
 			hp, hasPane := s.herdrSocks.paneOf(sess.ID, b.Pane)
 			pi := s.herdrPaneProcessInfo(ctx, sess, socket, b.Pane)
 			plan = planHerdrFastLocate(pi, b.Pane, hp, hasPane)
@@ -5082,16 +6043,16 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		var l convoLocated
 		for attempt := 0; attempt < 2; attempt++ {
 			tmuxName := sess.CurrentTmuxSession()
-			params := proto.AgentLocateParams{Mode: sess.Persistence, TmuxName: tmuxName, TmuxPane: tmuxTarget}
-			cmd := convoLocateCommand(sess.Persistence, tmuxName, tmuxTarget)
+			params := proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: tmuxName, TmuxPane: tmuxTarget}
+			cmd := convoLocateCommand(sess.CurrentPersistence(), tmuxName, tmuxTarget)
 			fastTry := attempt == 0 && plan.mode != herdrFastFull
 			if fastTry {
 				if plan.mode == herdrFastPIDs {
 					params = proto.AgentLocateParams{Mode: "herdr", ShellPID: plan.shellPID, PIDs: plan.pids}
 					cmd = convoLocatePidsCommand(plan.shellPID, plan.pids)
 				} else {
-					params = proto.AgentLocateParams{Mode: sess.Persistence, TmuxName: tmuxName, Only: "opencode"}
-					cmd = convoLocateOpenCodeCommand(sess.Persistence, tmuxName)
+					params = proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: tmuxName, Only: "opencode"}
+					cmd = convoLocateOpenCodeCommand(sess.CurrentPersistence(), tmuxName)
 				}
 			}
 			op := "locate.full"
@@ -5161,14 +6122,14 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			// as reading chooses it): a Claude Code started inside it since, or a
 			// restart, is not the one the press was asked for.
 			tty := l.paneTTY // (tmux: the pane's terminal, active or not)
-			front = pickConvoProc(l.procs, sess.Persistence, b.Pane, socket, l.tmuxPID, tty, wantSID)
+			front = pickConvoProc(l.procs, sess.CurrentPersistence(), b.Pane, socket, l.tmuxPID, tty, wantSID)
 			// A Codex whose log its daemon keeps: the session this gateway gave
 			// that very process when it read its conversation (not the one asked
 			// of it, which is no word on what the pane runs).
 			if front != nil && front.agent == "codex" && front.log == "" {
 				// (Not where and when it began instead, which is no proof: where
 				// what was read is weak, or a read holds it, nothing is typed.)
-				log, sid, why := s.convoBound(sess, b.Pane, front.pid, front.start)
+				log, sid, why := s.convoBound(ctx, sess, b.Pane, front.pid, front.start)
 				switch {
 				case sid != "":
 					front.log, front.sid = log, sid
@@ -5188,7 +6149,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 						// — its first message, from the page: 11-15, a Codex begun in
 						// the terminal could not be written to from the page at all.)
 						front.sid = convoNoSession
-					} else if sess.Persistence == "tmux" {
+					} else if sess.CurrentPersistence() == "tmux" {
 						namedOK, namedErr := s.codexTmuxNamedNow(ctx, sess, front, l, pressInteractive(what))
 						if errors.Is(namedErr, sshx.ErrBusy) {
 							reason = "ssh_channels_busy"
@@ -5201,7 +6162,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 					} else {
 						front.sid = ""
 					}
-				case sess.Persistence == "tmux" && why != "busy":
+				case sess.CurrentPersistence() == "tmux" && why != "busy":
 					// (Named, its pane's title showing that name now, looked at
 					// now: as a herdr pane's codexFront — codexTmuxNamed.)
 					namedOK, namedErr := s.codexTmuxNamedNow(ctx, sess, front, l, pressInteractive(what))
@@ -5236,12 +6197,25 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			}
 		}
 	}
-	// (Devin's conversation is only read here: nothing is typed to it, nor
-	// any key pressed, from the page — its terminal for that.)
-	if front != nil && front.agent == "devin" {
-		reason = "unsupported"
-		writeError(w, http.StatusConflict, "unsupported", "Devin's conversation is only read here: reply in its terminal")
-		return
+	// Devin: require a verified session lock held by this pane's devin acp child
+	// and refuse whenever herdr's reported session disagrees with the lock.
+	// Before the first message (sid == convoNoSession), model listing/switching
+	// is allowed when herdr does not report a conflicting session ID (every
+	// keypress is still verified against PID/start/no-lock + screen digest).
+	if front != nil && front.agent == "devin" && what != "panel_screen" {
+		if (what == "models" || what == "model" || what == "effort") && front.sid == convoNoSession {
+			if sess != nil && sess.CurrentPersistence() == "herdr" && b.Pane != "" {
+				if herdrSID := s.herdrSocks.sid(sess.ID, b.Pane); herdrSID != "" {
+					reason = "cannot_verify"
+					writeError(w, http.StatusConflict, "cannot_verify", "Devin's session lock conflicts with herdr's session for this pane: reply in its terminal")
+					return
+				}
+			}
+		} else if code, msg, ok := s.devinSessionVerify(sess, front, b.Pane); !ok {
+			reason = code
+			writeError(w, http.StatusConflict, code, msg)
+			return
+		}
 	}
 	// (A Codex's screen only looked at — what it does now, for the page to
 	// say: nothing typed — needs it to be the same process, its thread not
@@ -5255,7 +6229,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	}
 	// (Claude Code's own keys and picker: not for Codex or OpenCode. A
 	// Codex in tmux is answered here, its screen read: in herdr, by herdr.)
-	codexAnswer := front.agent == "codex" && sess.Persistence == "tmux" && (what == "screen" || what == "reply")
+	codexAnswer := front.agent == "codex" && sess.CurrentPersistence() == "tmux" && (what == "screen" || what == "reply")
 	// (A Codex's own commands from the menu: /compact, /new, /rename (its
 	// thread's name, as commandText takes it); it refuses them
 	// itself while it works. Not Claude Code's /clear and /rename.)
@@ -5276,20 +6250,33 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	// (OpenCode's terminal, shown here as it is where a message to it was
 	// refused: its screen, and keys pressed there only on the screen shown —
 	// the "look" gate, whoever's the screen is.)
-	agyAnswer := front.agent == "agy" && sess.Persistence == "tmux" && (what == "screen" || what == "reply")
+	agyAnswer := front.agent == "agy" && sess.CurrentPersistence() == "tmux" && (what == "screen" || what == "reply")
 	agyCommand := front.agent == "agy" && what == "command" && (text == "/compact" || text == "/clear")
 	agyMode := front.agent == "agy" && what == "mode" && agyModes[b.Mode]
 	agyModel := front.agent == "agy" && (what == "models" || what == "model" || what == "effort")
 	agyLook := front.agent == "agy" && (what == "sent_missing" || what == "sent_enter" || what == "send_now")
 	ocMode := front.agent == "opencode" && what == "mode" && ocModes[b.Mode]
 	ocModel := front.agent == "opencode" && (what == "models" || what == "model" || what == "effort")
-	ocLive := (front.agent == "opencode" || front.agent == "codex" || front.agent == "agy") && (what == "panel_screen" || (what == "panel" && b.Live)) // (and Codex's / Agy's: terminal as it is, a key only on the screen shown)
-	if (front.agent == "codex" || front.agent == "opencode" || front.agent == "agy") && what != "send" && what != "interrupt" && !codexAnswer && !codexCommand && !codexModel && !codexLook && !ocLive && !ocMode && !ocModel && !agyAnswer && !agyCommand && !agyMode && !agyModel && !agyLook {
+	devinAnswer := front.agent == "devin" && (what == "screen" || what == "reply")
+	devinModel := front.agent == "devin" && (what == "models" || what == "model" || what == "effort")
+	devinLook := front.agent == "devin" && (what == "sent_missing" || what == "sent_enter")
+	ocLive := (front.agent == "opencode" || front.agent == "codex" || front.agent == "agy" || front.agent == "devin") && (what == "panel_screen" || (what == "panel" && b.Live)) // (and Codex's / Agy's / Devin's: terminal as it is, a key only on the screen shown)
+	if front.agent == "pi" {
+		reason = "unsupported"
+		writeError(w, http.StatusConflict, "unsupported", "pi is read-only")
+		return
+	}
+	if (front.agent == "codex" || front.agent == "opencode" || front.agent == "agy" || front.agent == "devin") && what != "send" && what != "interrupt" && !codexAnswer && !codexCommand && !codexModel && !codexLook && !ocLive && !ocMode && !ocModel && !agyAnswer && !agyCommand && !agyMode && !agyModel && !agyLook && !devinAnswer && !devinModel && !devinLook {
 		reason = "unsupported"
 		writeError(w, http.StatusConflict, "unsupported", "not for this agent")
 		return
 	}
 	if what == "effort" && b.Effort == "default" && front.agent != "opencode" {
+		reason = "bad_request"
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid effort level")
+		return
+	}
+	if what == "effort" && (b.Effort == "none" || b.Effort == "minimal") && front.agent != "opencode" && front.agent != "devin" {
 		reason = "bad_request"
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid effort level")
 		return
@@ -5315,13 +6302,16 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		return
 	}
 	if what == "models" || what == "model" {
+		if what == "model" {
+			defer s.invalidateFreshMeta(sess, b.Pane, b.PID, b.Start)
+		}
 		release := turn
 		turn = func() {} // (convoModel gives it back, once its steps have ended on the host)
 		if front.agent == "opencode" {
 			if what == "models" {
-				s.convoOpenCodeModels(w, ctx, sess, b.Session, &outcome, &reason, release)
+				s.convoOpenCodeModels(w, ctx, sess, b.Pane, b.Session, front.cwd, &outcome, &reason, release)
 			} else {
-				s.convoOpenCodeModel(w, ctx, sess, b.Session, b.Model, b.Effort, &outcome, &reason, release)
+				s.convoOpenCodeModel(w, ctx, sess, b.Pane, socket, b.PID, b.Start, b.Session, b.Model, b.Effort, &outcome, &reason, release)
 			}
 			return
 		}
@@ -5330,6 +6320,14 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 				s.convoAgyModels(w, ctx, sess, b.Pane, socket, b.PID, b.Start, b.Session, &outcome, &reason, release)
 			} else {
 				s.convoAgyModel(w, ctx, sess, b.Pane, socket, b.PID, b.Start, b.Session, b.Model, b.Effort, &outcome, &reason, release)
+			}
+			return
+		}
+		if front.agent == "devin" {
+			if what == "models" {
+				s.convoDevinModels(w, ctx, sess, b.Pane, socket, b.PID, b.Start, b.Session, front.log, &outcome, &reason, release)
+			} else {
+				s.convoDevinModel(w, ctx, sess, b.Pane, socket, b.PID, b.Start, b.Session, front.log, b.Model, b.Effort, &outcome, &reason, release)
 			}
 			return
 		}
@@ -5342,14 +6340,19 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		return
 	}
 	if what == "effort" {
+		defer s.invalidateFreshMeta(sess, b.Pane, b.PID, b.Start)
 		release := turn
 		turn = func() {} // (convoEffort gives it back, once its steps have ended on the host)
 		if front.agent == "opencode" {
-			s.convoOpenCodeEffort(w, ctx, sess, b.Session, b.Effort, &outcome, &reason, release)
+			s.convoOpenCodeEffort(w, ctx, sess, b.Pane, socket, b.PID, b.Start, b.Session, b.Effort, &outcome, &reason, release)
 			return
 		}
 		if front.agent == "agy" {
 			s.convoAgyEffort(w, ctx, sess, b.Pane, socket, b.PID, b.Start, b.Session, b.Effort, &outcome, &reason, release)
+			return
+		}
+		if front.agent == "devin" {
+			s.convoDevinEffort(w, ctx, sess, b.Pane, socket, b.PID, b.Start, b.Session, front.log, b.Effort, &outcome, &reason, release)
 			return
 		}
 		s.convoEffort(w, ctx, sess, b.Pane, socket, b.PID, b.Start, b.Session, b.Effort, &outcome, &reason, release)
@@ -5387,16 +6390,16 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		release := turn
 		turn = func() {}        // (the screen read gives it back, once it has ended on the host)
 		key := sess.ID + "\x00" // (the conversation read for it: see apiConversationSubagent)
-		if sess.Persistence == "herdr" {
+		if sess.CurrentPersistence() == "herdr" {
 			key += b.Pane
 		}
 		s.sentMissing(w, ctx, sess, b.Pane, socket, front.agent, text, key, b.Session, b.Ago, b.Only == "log", &outcome, &reason, release)
 		return
 	}
 	if what == "sent_enter" {
-		if front.agent != "claude" && front.agent != "codex" && front.agent != "agy" {
+		if front.agent != "claude" && front.agent != "codex" && front.agent != "agy" && front.agent != "devin" {
 			outcome, reason = "refused", "not_claude"
-			writeError(w, http.StatusConflict, "not_claude", "only Claude Code's, Codex's and Antigravity's input can be told apart")
+			writeError(w, http.StatusConflict, "not_claude", "only Claude Code's, Codex's, Antigravity's and Devin's input can be told apart")
 			return
 		}
 		release := turn
@@ -5427,20 +6430,20 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	// The check again and the typing or pressing, on the host in one go (see convoSendCommand).
 	var press []string
 	if (what == "reply" || what == "panel") && len(b.Keys) > 0 {
-		press = replyPress(sess.Persistence, b.Keys)
+		press = replyPress(sess.CurrentPersistence(), b.Keys)
 	} else if what != "send" && what != "reply" && what != "command" {
 		press = keys.tmux
-		if sess.Persistence == "herdr" {
+		if sess.CurrentPersistence() == "herdr" {
 			press = keys.herdr
 		}
-		// (OpenCode stops at a second Esc, "esc again to interrupt": not one
-		// right on the other, which reaches it as one key.)
-		if what == "interrupt" && front.agent == "opencode" {
+		// (OpenCode and Devin stop at a second Esc, "esc again to interrupt":
+		// not one right on the other, which reaches it as one key.)
+		if what == "interrupt" && (front.agent == "opencode" || front.agent == "devin") {
 			press = append(append(append([]string(nil), press...), "pause"), press...)
 		}
 		// (Antigravity CLI sends queued messages immediately with Alt+M.)
 		if what == "send_now" && front.agent == "agy" {
-			if sess.Persistence == "herdr" {
+			if sess.CurrentPersistence() == "herdr" {
 				press = []string{"alt+m"}
 			} else {
 				press = []string{"M-m"}
@@ -5470,6 +6473,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	}()
 	ended.Add(1)
 	gate := ""
+	menuWant := ""
 	switch {
 	case what == "reply":
 		gate = "reply:" + b.Digest
@@ -5480,7 +6484,89 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			}
 		} else if front.agent == "agy" {
 			gate = "a" + gate // (its input box is absent while it waits for an answer)
+		} else if front.agent == "devin" {
+			if len(b.Keys) == 0 {
+				ended.Done()
+				reason = "bad_request"
+				writeError(w, http.StatusBadRequest, "bad_request", "Devin approval replies require option keys or esc")
+				return
+			}
+			gate = "d" + gate // (dreply:<digest>[:<hex-target>]: input box absent, screen digest unchanged, cursor re-checked before Enter)
 		}
+		// Any approval/choice-menu Enter reply (and every Devin reply) resolves
+		// the exact expected target (name + scope) from the live screen so every
+		// backend path (corrald, tmux, SSH fallback) verifies via convo.PressMenuEnter.
+		if len(b.Keys) > 0 && (front.agent == "devin" || keysHasEnter(b.Keys)) {
+			sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
+			res, err := sshx.Exec(sctx, sess.Client(), convoScreenCommand(sess.CurrentPersistence(), b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+			scancel()
+			if errors.Is(err, sshx.ErrBusy) {
+				ended.Done()
+				reason = "busy"
+				writeSSHChannelsBusy(w)
+				return
+			}
+			if err != nil {
+				ended.Done()
+				reason = "no_screen"
+				writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
+				return
+			}
+			wantTarget, code, msg, ok := replyMenuTargetForScreen(front.agent, res.Out, b.Digest, b.Keys, b.Choice)
+			if !ok {
+				ended.Done()
+				reason = code
+				writeError(w, http.StatusConflict, code, msg)
+				return
+			}
+			if wantTarget != "" {
+				menuWant = wantTarget
+				gate += ":" + hex.EncodeToString([]byte(wantTarget))
+			}
+		}
+	case front.agent == "devin" && what == "send":
+		// (Devin CLI: verify its input box is present, idle (not working), and
+		// empty before typing so messages never land on a draft, working spinner,
+		// approval menu, or model picker; ANSI colour distinguishes grey
+		// placeholders from user drafts.)
+		refuse := func(status int, code, msg string) {
+			ended.Done()
+			reason = code
+			writeError(w, status, code, msg)
+		}
+		sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
+		res, err := sshx.Exec(sctx, sess.Client(), devinColorScreenCommand(sess.CurrentPersistence(), b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		scancel()
+		if errors.Is(err, sshx.ErrBusy) {
+			ended.Done()
+			reason = "busy"
+			writeSSHChannelsBusy(w)
+			return
+		}
+		if err != nil {
+			refuse(http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
+			return
+		}
+		plain := panelSGR.ReplaceAllString(string(res.Out), "")
+		box, boxed := convo.DevinBoxDigest([]byte(plain))
+		switch err := devinIdleInput(string(res.Out)); {
+		case errors.Is(err, errDevinAsks):
+			refuse(http.StatusConflict, "agent_waiting", err.Error())
+			return
+		case errors.Is(err, errDraft):
+			refuse(http.StatusConflict, "draft", err.Error())
+			return
+		case errors.Is(err, errBusyAgent):
+			refuse(http.StatusConflict, "working", err.Error())
+			return
+		case errors.Is(err, errDevinPicker):
+			refuse(http.StatusConflict, "dialog_open", err.Error())
+			return
+		case err != nil || !boxed:
+			refuse(http.StatusConflict, "cannot_verify", "its input is not seen on its screen: send it in the terminal")
+			return
+		}
+		gate = "dfree:" + box
 	case front.agent == "agy" && (what == "send" || what == "command"):
 		// (Antigravity CLI: verify its input box is present and empty before
 		// typing so messages and slash commands never land on a prompt or draft;
@@ -5491,7 +6577,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			writeError(w, status, code, msg)
 		}
 		sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
-		res, err := sshx.Exec(sctx, sess.Client(), agyColorScreenCommand(sess.Persistence, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		res, err := sshx.Exec(sctx, sess.Client(), agyColorScreenCommand(sess.CurrentPersistence(), b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 		scancel()
 		if errors.Is(err, sshx.ErrBusy) {
 			ended.Done()
@@ -5526,15 +6612,21 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		// message of both, 11-15 review. Where its screen cannot be read or
 		// told, as before: the host's gate still keeps it out of an approval.)
 		sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
-		res, err := sshx.Exec(sctx, sess.Client(), convoColorScreenCommand(sess.Persistence, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: pressSlotWait(what)})
+		res, err := sshx.Exec(sctx, sess.Client(), convoColorScreenCommand(sess.CurrentPersistence(), b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: pressSlotWait(what)})
 		scancel()
 		if err == nil {
 			norm := strings.ReplaceAll(string(res.Out), "\r", "")
+			plain := sgr.ReplaceAllString(norm, "")
+			if codexAnyDialogOpen(plain) {
+				ended.Done()
+				reason = "dialog_open"
+				writeError(w, http.StatusConflict, "dialog_open", "a picker or dialog is open in the terminal: close it first")
+				return
+			}
 			if codexHasDraft(norm) {
 				ended.Done()
 				reason = "draft"
 				if d, ok := codexDraftText(norm); ok {
-					plain := sgr.ReplaceAllString(norm, "")
 					if _, dig, _ := screenOf([]byte(plain)); dig != "" {
 						writeErrorExtra(w, http.StatusConflict, "draft", "its input holds words typed in the terminal", map[string]any{"draft": clip(d, 200), "digest": dig})
 						return
@@ -5557,7 +6649,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			writeError(w, status, code, msg)
 		}
 		sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
-		res, err := sshx.Exec(sctx, sess.Client(), convoScreenCommand(sess.Persistence, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		res, err := sshx.Exec(sctx, sess.Client(), convoColorScreenCommand(sess.CurrentPersistence(), b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 		scancel()
 		if errors.Is(err, sshx.ErrBusy) {
 			ended.Done()
@@ -5569,8 +6661,14 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			refuse(http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 			return
 		}
-		shown, _, _ := screenOf(res.Out)
-		box, boxed := ocBoxDigest(res.Out)
+		rawScreen := strings.ReplaceAll(string(res.Out), "\r", "")
+		if ocAnyDialogOpen(rawScreen) {
+			refuse(http.StatusConflict, "dialog_open", errOCDialogOpen.Error())
+			return
+		}
+		plainOut := []byte(sgr.ReplaceAllString(string(res.Out), ""))
+		shown, _, _ := screenOf(plainOut)
+		box, boxed := ocBoxDigest(plainOut)
 		switch err := ocIdleInput(shown); {
 		case errors.Is(err, errOcAsks):
 			refuse(http.StatusConflict, "agent_waiting", "it asks for an answer: answer it in the terminal first")
@@ -5596,7 +6694,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			writeError(w, status, code, msg)
 		}
 		sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
-		res, err := sshx.Exec(sctx, sess.Client(), convoScreenCommand(sess.Persistence, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		res, err := sshx.Exec(sctx, sess.Client(), convoScreenCommand(sess.CurrentPersistence(), b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 		scancel()
 		if errors.Is(err, sshx.ErrBusy) {
 			ended.Done()
@@ -5609,6 +6707,10 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			return
 		}
 		shown, digest, _ := screenOf(res.Out)
+		if codexAnyDialogOpen(shown) {
+			refuse(http.StatusConflict, "dialog_open", "a picker or dialog is open in the terminal: close it first")
+			return
+		}
 		switch err := codexIdleInput(shown); {
 		case errors.Is(err, errDraft):
 			ended.Done()
@@ -5662,7 +6764,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		look := func() (string, bool) {
 			sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
 			defer scancel()
-			res, err := sshx.Exec(sctx, sess.Client(), convoColorScreenCommand(sess.Persistence, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+			res, err := sshx.Exec(sctx, sess.Client(), convoColorScreenCommand(sess.CurrentPersistence(), b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 			return string(res.Out), err == nil
 		}
 		scr, ok := look()
@@ -5671,7 +6773,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 				d := strings.Join(ls, " ")
 				if what == "send" && boxSame(ls, text) && boxDigest(plain) != "" {
 					inBox, gate, press = true, "box:"+boxDigest(plain), []string{"enter"}
-					if sess.Persistence == "tmux" {
+					if sess.CurrentPersistence() == "tmux" {
 						press = []string{"Enter"}
 					}
 				} else {
@@ -5705,6 +6807,15 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		prevDone := done
 		done = func() {
 			s.agyPressed(sess, b.Pane)
+			prevDone()
+		}
+	}
+	if front.agent == "devin" {
+		s.devinPressed(sess, b.Pane)
+		defer s.devinPressed(sess, b.Pane)
+		prevDone := done
+		done = func() {
+			s.devinPressed(sess, b.Pane)
 			prevDone()
 		}
 	}
@@ -5751,9 +6862,10 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	if inBox {
 		in = "" // (Enter only: nothing pasted)
 	}
+	roundBeforePress := s.paneRound(sess.ID, b.Pane)
 	outBytes, err := s.runGated(ctx, sess, gatedReq{
 		Gate:      gate,
-		Mode:      sess.Persistence,
+		Mode:      sess.CurrentPersistence(),
 		Session:   sess.CurrentTmuxSession(),
 		Pane:      b.Pane,
 		Socket:    socket,
@@ -5768,11 +6880,40 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		Release:   done,
 		AwaitSlot: pressSlotWait(what),
 		What:      what,
+		Agent:     front.agent,
+		MenuWant:  menuWant,
 	})
 	var exitErr *sshx.ExitError
 	switch {
 	case err == nil:
 		outcome = "typed"
+		if b.Pane != "" {
+			s.notePaneInput(sess.ID, b.Pane)
+			switch what {
+			case "interrupt":
+				s.mayMarkRoundInterrupted(sess.ID, b.Pane, roundBeforePress, doneDecisionEvidence{
+					LiveRead: true,
+					Complete: true,
+					Positive: true,
+					Round:    roundBeforePress,
+					ArmNext:  true,
+					Source:   "user_stop",
+				})
+			case "send", "command", "send_now":
+				s.clearPaneDoneSuppress(sess.ID, b.Pane)
+			case "reply":
+				if front != nil && front.agent == "devin" && len(b.Keys) == 1 && b.Keys[0] == "esc" {
+					s.mayMarkRoundInterrupted(sess.ID, b.Pane, roundBeforePress, doneDecisionEvidence{
+						LiveRead: true,
+						Complete: true,
+						Positive: true,
+						Round:    roundBeforePress,
+						ArmNext:  true,
+						Source:   "user_stop",
+					})
+				}
+			}
+		}
 	case errors.Is(err, gw.ErrUnknownResult):
 		outcome = "unknown"
 		reason = "corrald_unknown_result"
@@ -5816,6 +6957,14 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		reason = "screen_changed"
 		writeError(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering")
 		return
+	case errors.As(err, &exitErr) && exitErr.Status == 20:
+		reason = "menu_changed"
+		writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
+		return
+	case errors.As(err, &exitErr) && exitErr.Status == 21:
+		reason = "menu_unreadable"
+		writeError(w, http.StatusConflict, "menu_unreadable", convo.ErrMenuUnreadable.Error())
+		return
 	case errors.As(err, &exitErr) && exitErr.Status == exitOwnerUnread:
 		reason = "no_screen"
 		writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
@@ -5851,9 +7000,9 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		// held till this one ends anyway.)
 		out := map[string]any{"ok": true}
 		sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
-		pcmd := convoColorScreenCommand(sess.Persistence, b.Pane, socket)
+		pcmd := convoColorScreenCommand(sess.CurrentPersistence(), b.Pane, socket)
 		if front.agent == "agy" {
-			pcmd = agyColorScreenCommand(sess.Persistence, b.Pane, socket)
+			pcmd = agyColorScreenCommand(sess.CurrentPersistence(), b.Pane, socket)
 		}
 		if r2, err := sshx.Exec(sctx, sess.Client(), pcmd, 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second}); err == nil {
 			text, _, _ := screenOf(r2.Out)
@@ -5918,7 +7067,7 @@ func (s *Server) apiConversationSubagent(w http.ResponseWriter, r *http.Request)
 		stKey := sess.ID + "\x00cli\x00" + cli + "\x00" + sid
 		var file string
 		var p *cmdProber
-		switch sess.Persistence {
+		switch sess.CurrentPersistence() {
 		case "herdr":
 			p = s.herdrSocks.cmdsOf(sess.ID)
 		case "tmux":
@@ -5957,7 +7106,7 @@ func (s *Server) apiConversationSubagent(w http.ResponseWriter, r *http.Request)
 	}
 	// (The conversation's own reading, as it stands: whose log it is.)
 	key := sess.ID + "\x00"
-	if sess.Persistence == "herdr" {
+	if sess.CurrentPersistence() == "herdr" {
 		key += pane
 	}
 	main := s.convos.peek(key)
@@ -6165,6 +7314,9 @@ func (s *Server) subagentAnswer(w http.ResponseWriter, r *http.Request, sess *te
 	}
 	ans := convoAnswer{Available: true, Gen: st.gen, Rev: st.parser.Rev(), Older: st.older, More: more}
 	ans.OlderCut = st.older && (st.parser.Trimmed() || st.from < 0)
+	if st.agent == "pi" && st.parser.Trimmed() {
+		ans.Older, ans.OlderCut = true, true
+	}
 	if gen != st.gen {
 		ans.Reset = true
 		rev = 0
@@ -6608,7 +7760,7 @@ CORRAL_FD_LINKS
 // only marked, if there is one: its lock is not waited for here.)
 func (s *Server) convoRelocNow(sess *term.Session, pane string) {
 	key := sess.ID + "\x00"
-	if sess.Persistence == "herdr" {
+	if sess.CurrentPersistence() == "herdr" {
 		key += pane
 	}
 	if st := s.convos.peek(key); st != nil {
@@ -6645,20 +7797,35 @@ func pressSlotWait(what string) time.Duration {
 	return 2 * time.Second
 }
 
+// codexFrontAction reports whether a convoPress action on a herdr Codex pane
+// should use the fast codexFront identity check (matching send) rather than
+// falling through to convoBound's full-host scan.
+func codexFrontAction(what string) bool {
+	switch what {
+	case "send", "send_now", "interrupt", "model", "models", "mode", "effort", "command":
+		return true
+	}
+	return false
+}
+
+func codexPaneStillFresh(panes map[string]codexPane, pane string, pid, start int64) bool {
+	c, ok := panes[pane]
+	return ok && c.Fresh && c.Unexplained == 0 && !c.Several && c.PID == pid && c.Start == start
+}
+
 // codexStillFresh: pane's Codex (pid, start) has begun no conversation yet,
 // as a look begun now finds it (Codex's own word, Fresh: of a herdr
 // server's panes, or the user's tmux server's).
 func (s *Server) codexStillFresh(ctx context.Context, sess *term.Session, socket, pane string, pid, start int64, interactive bool) (bool, error) {
 	switch {
-	case sess.Persistence == "tmux":
+	case sess.CurrentPersistence() == "tmux":
 		socket = "tmux" // (codexPanesCommand: the user's tmux server)
-	case sess.Persistence != "herdr" || socket == "":
+	case sess.CurrentPersistence() != "herdr" || socket == "":
 		return false, nil
 	}
 	panes, err := s.codexPanes.runInteractive(ctx, sess, socket, pane, interactive)
 	if err != nil {
 		return false, err
 	}
-	c, ok := panes[pane]
-	return ok && c.Fresh && !c.Several && c.PID == pid && c.Start == start, nil
+	return codexPaneStillFresh(panes, pane, pid, start), nil
 }

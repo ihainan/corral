@@ -2,6 +2,7 @@
 // what a host form lacks, how an audit entry and a time read. No React here,
 // so they can be tested on their own.
 import { getLang, hasKey, relTime, t, type I18nKey } from '../i18n'
+import type { HostCapabilities } from '../api'
 
 // The host form, as the server checks it (internal/web/api_hosts.go
 // validateHost), in the form's order: every field at fault at once, each
@@ -39,6 +40,9 @@ export type HostCheck = {
   login_tested: boolean
   open?: boolean
   installed?: 'added' | 'present'
+  capabilities?: HostCapabilities
+  jump_host_id?: number
+  jump_host_name?: string
 }
 
 // A check's finding in words. auth: how the form signs in (a refusal is of
@@ -180,4 +184,95 @@ export function spanFrom(span: DaySpan, now = new Date()): number {
 export function clockText(unix: number): string {
   const d = new Date(unix * 1000)
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+// A compact local timestamp ("12-01 14:05", with year when not this year),
+// suitable for both past and future timestamps such as invite expiration.
+export function shortDateTime(unix: number, now = Date.now()): string {
+  if (!unix) return '—'
+  const d = new Date(unix * 1000)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const day = `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+  const year = d.getFullYear() !== new Date(now).getFullYear() ? d.getFullYear() + '-' : ''
+  return `${year}${day} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+// Local calendar date bounds [from, to) in unix seconds for YYYY-MM-DD inputs.
+// End date is inclusive of that whole local day (to = next day's local midnight).
+export function dateRangeBounds(fromDate: string, toDate: string): { from: number; to: number } {
+  const parse = (s: string): [number, number, number] | null => {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s.trim())
+    if (!m) return null
+    return [Number(m[1]), Number(m[2]) - 1, Number(m[3])]
+  }
+  const f = parse(fromDate)
+  const e = parse(toDate)
+  const from = f ? Math.floor(new Date(f[0], f[1], f[2], 0, 0, 0, 0).getTime() / 1000) : 0
+  const to = e ? Math.floor(new Date(e[0], e[1], e[2] + 1, 0, 0, 0, 0).getTime() / 1000) : 0
+  return { from, to }
+}
+
+// Export filename carrying today's local date (or the chosen date range).
+export function auditExportFilename(fromDate: string, toDate: string, now = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const today = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`
+  if (fromDate && toDate) {
+    return fromDate === toDate ? `corral-audit-${fromDate}.csv` : `corral-audit-${fromDate}_${toDate}.csv`
+  }
+  if (fromDate) return `corral-audit-from-${fromDate}.csv`
+  if (toDate) return `corral-audit-to-${toDate}.csv`
+  return `corral-audit-${today}.csv`
+}
+
+export function sessionModeKey(persistence: string): I18nKey {
+  if (persistence === 'tmux') return 'admin.sessions.mode.tmux'
+  if (persistence === 'herdr') return 'admin.sessions.mode.herdr'
+  return 'admin.sessions.mode.none'
+}
+
+export const INVITES_PAGE_SIZE = 20
+
+// Visible slice of admin invites: default shows only active ("unused") invites;
+// "showAll" shows all statuses ordered newest-first. Both modes paginate 20 at a time.
+export function sliceInvites<T extends { status: string }>(
+  invites: T[],
+  showAll: boolean,
+  visibleCount: number,
+): { items: T[]; hasMore: boolean; unusedCount: number } {
+  const unusedCount = invites.reduce((n, i) => n + (i.status === 'unused' ? 1 : 0), 0)
+  const list = showAll ? invites : invites.filter((i) => i.status === 'unused')
+  const cap = Math.max(INVITES_PAGE_SIZE, visibleCount)
+  return { items: list.slice(0, cap), hasMore: list.length > cap, unusedCount }
+}
+
+// Display name for an audit entry's actor: deleted users render with the
+// preserved original username so reused usernames never conflate old records.
+export function auditUserLabel(e: { username: string; user_deleted?: boolean }): string {
+  if (e.user_deleted) return t('audit.deletedUser', { name: e.username || '—' })
+  return e.username || '—'
+}
+
+// Human-readable login method summary for a user (password, SSO, or both).
+export function userAuthMethodsText(u: { has_password: boolean; sso?: unknown[] }): string {
+  const hasSSO = !!u.sso?.length
+  if (u.has_password && hasSSO) return t('admin.detail.methodBoth')
+  if (hasSSO) return t('admin.detail.methodSSO')
+  return t('admin.detail.methodPassword')
+}
+
+// Human-readable duration for read-only login timeout policy values.
+export function formatPolicyDuration(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds))
+  if (s >= 86400) {
+    const d = Math.floor(s / 86400)
+    const h = Math.floor((s % 86400) / 3600)
+    return h > 0 ? t('dur.dh', { d, h }) : t('dur.d', { d })
+  }
+  if (s >= 3600) {
+    const h = Math.floor(s / 3600)
+    const m = Math.floor((s % 3600) / 60)
+    return m > 0 ? t('dur.hm', { h, m }) : t('dur.h', { h })
+  }
+  if (s >= 60) return t('dur.m', { m: Math.floor(s / 60) })
+  return t('dur.s', { s })
 }

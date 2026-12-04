@@ -7,7 +7,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"regexp"
+	"strconv"
 	"strings"
+
+	"github.com/ihainan/corral/internal/convo"
 )
 
 // Screen-parsing and digest helpers ported verbatim from convoGated's awk/sed
@@ -20,6 +23,8 @@ var (
 	// Claude owner / box / palette patterns (convo_view.go).
 	ownerRuleRe        = regexp.MustCompile(`^[ \t]*(?:────────|━━━━━━━━)`)
 	ownerPromptRe      = regexp.MustCompile(`^[ \t]*❯`)
+	ownerShellPromptRe = regexp.MustCompile(`^[ \t]*!(?:[ \t\x{00a0}]|$)`)
+	ownerShellPastedRe = regexp.MustCompile(`^!\[Pastedtext#[0-9]+\+([0-9]+)lines?\]$`)
 	ownerOtherMainRe   = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?◯ main(?:[ \t]|$)`)
 	ownerStopMainRe    = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?◯ main[ \t]*$`)
 	ownerListCursorRe  = regexp.MustCompile(`^[ \t]*❯[ \t]+(?:◯|●) `)
@@ -155,17 +160,21 @@ func ownerModeLine(l string) bool {
 	return strings.HasPrefix(t, "⏵") || strings.HasPrefix(t, "⏸") || strings.HasPrefix(ownerSqueeze(l), "?forshortcuts")
 }
 
-func ownerBoxStatus(foot []string, agents []bool) bool {
+func ownerKeysLine(foot []string, agents []bool) string {
 	last := ""
 	for k, l := range foot {
 		if agents[k] {
-			return ownerModeLine(last)
+			return last
 		}
 		if ownerSqueeze(l) != "" {
 			last = l
 		}
 	}
-	return false
+	return ""
+}
+
+func ownerBoxStatus(foot []string, agents []bool) bool {
+	return ownerModeLine(ownerKeysLine(foot, agents))
 }
 
 func ownerPlaceholder(box []string) bool {
@@ -183,6 +192,28 @@ func ownerPlaceholder(box []string) bool {
 
 // claudeOwner mirrors claudeOwnerAwk on `printf '%s\n' "$os"`.
 func claudeOwner(osStr string, after bool) string {
+	return claudeOwnerFor(osStr, after, "")
+}
+
+func ownerShellFooter(said string) bool {
+	return strings.Contains(said, "!forshellmode") || strings.Contains(said, "pasteagaintoexpand")
+}
+
+func ownerShellFootLine(l string) bool {
+	sq := ownerSqueeze(l)
+	return strings.HasPrefix(sq, "!forshellmode") || strings.HasPrefix(sq, "pasteagaintoexpand")
+}
+
+// claudeOwnerFor mirrors claudeOwnerAwk with optional want text for "!"
+// shell-mode matching (convo_view.go).
+func claudeOwnerFor(osStr string, after bool, want string) string {
+	bang := after && strings.HasPrefix(want, "!")
+	wantSq := ""
+	wantNL := 0
+	if bang {
+		wantSq = claudeBoxSqueeze(want)
+		wantNL = strings.Count(strings.TrimRight(strings.ReplaceAll(want, "\r", ""), "\n"), "\n")
+	}
 	lines := strings.Split(osStr, "\n")
 	for k, l := range lines {
 		lines[k] = strings.TrimSuffix(l, "\r")
@@ -192,7 +223,9 @@ func claudeOwner(osStr string, after bool) string {
 		n--
 	}
 	for i := n - 1; i >= 1; i-- {
-		if !ownerPromptRe.MatchString(lines[i]) || !ownerRuleRe.MatchString(lines[i-1]) {
+		isMain := ownerPromptRe.MatchString(lines[i])
+		isShell := !isMain && ownerShellPromptRe.MatchString(lines[i])
+		if (!isMain && !isShell) || !ownerRuleRe.MatchString(lines[i-1]) {
 			continue
 		}
 		end := -1
@@ -206,18 +239,21 @@ func claudeOwner(osStr string, after bool) string {
 			continue
 		}
 		foot := lines[end+1 : n]
+		var saidB strings.Builder
+		for _, l := range foot {
+			saidB.WriteString(ownerSqueeze(l))
+		}
+		said := saidB.String()
+		if isShell && !ownerShellFooter(said) {
+			continue
+		}
 		for _, l := range foot {
 			if ownerOtherMainRe.MatchString(l) {
 				return "subagent"
 			}
 		}
 		agents := ownerAgents(foot)
-		var saidB strings.Builder
-		for _, l := range foot {
-			saidB.WriteString(ownerSqueeze(l))
-		}
-		said := saidB.String()
-		hover := ownerBoxStatus(foot, agents)
+		hover := ownerBoxStatus(foot, agents) || (isShell && ownerShellFootLine(ownerKeysLine(foot, agents)))
 		for k, l := range foot {
 			if ownerListCursorRe.MatchString(l) && !(hover && agents[k]) {
 				return "list"
@@ -242,6 +278,26 @@ func claudeOwner(osStr string, after bool) string {
 			return "none"
 		}
 		if other > claudeOwnerFoot {
+			return "none"
+		}
+		if isShell {
+			if !bang {
+				return "none"
+			}
+			var boxB strings.Builder
+			for j := i; j < end; j++ {
+				boxB.WriteString(ownerSqueeze(lines[j]))
+			}
+			got := boxB.String()
+			if got == wantSq {
+				return "main"
+			}
+			if m := ownerShellPastedRe.FindStringSubmatch(got); m != nil {
+				pn, _ := strconv.Atoi(m[1])
+				if wantNL > 0 && (pn == wantNL || pn == wantNL+1) {
+					return "main"
+				}
+			}
 			return "none"
 		}
 		shown := false
@@ -330,12 +386,20 @@ func firstNonSpaceByte(s string) int {
 // had trailing newlines stripped by shell command substitution).
 // Returns (textWithoutTrailingNewline, found).
 func claudeBoxText(bs string) (string, bool) {
+	return claudeBoxTextFor(bs, false)
+}
+
+// claudeBoxTextFor mirrors claudeBoxAwk with optional bang=true (for "!"
+// shell-mode boxes in boxRead after pasting a "!" command).
+func claudeBoxTextFor(bs string, bang bool) (string, bool) {
 	lines := strings.Split(bs, "\n")
 	for k, l := range lines {
 		lines[k] = strings.TrimSuffix(l, "\r")
 	}
 	for i := len(lines) - 1; i >= 1; i-- {
-		if !ownerPromptRe.MatchString(lines[i]) || !ownerRuleRe.MatchString(lines[i-1]) {
+		isMain := ownerPromptRe.MatchString(lines[i])
+		isShell := !isMain && bang && ownerShellPromptRe.MatchString(lines[i])
+		if (!isMain && !isShell) || !ownerRuleRe.MatchString(lines[i-1]) {
 			continue
 		}
 		end := -1
@@ -348,18 +412,35 @@ func claudeBoxText(bs string) (string, bool) {
 		if end < 0 {
 			continue
 		}
+		if isShell {
+			var footB strings.Builder
+			for j := end + 1; j < len(lines); j++ {
+				footB.WriteString(ownerSqueeze(lines[j]))
+			}
+			if !ownerShellFooter(footB.String()) {
+				continue
+			}
+		}
 		var b strings.Builder
 		for j := i; j < end; j++ {
 			t := lines[j]
 			if j == i {
-				t = ownerPromptRe.ReplaceAllString(t, "")
+				if isShell {
+					t = strings.TrimPrefix(strings.TrimLeft(t, " \t"), "!")
+				} else {
+					t = ownerPromptRe.ReplaceAllString(t, "")
+				}
 			}
 			if j > i {
 				b.WriteByte('\n')
 			}
-			b.WriteString(strings.Join(strings.FieldsFunc(t, func(r rune) bool {
+			norm := strings.Join(strings.FieldsFunc(t, func(r rune) bool {
 				return r == ' ' || r == '\t' || r == '\u00a0'
-			}), " "))
+			}), " ")
+			if j == i && isShell {
+				b.WriteString("\t!")
+			}
+			b.WriteString(norm)
 		}
 		return b.String(), true
 	}
@@ -730,6 +811,14 @@ func lookDigest(raw []byte) string {
 	return sha256Hex(b)
 }
 
+// rawLookDigest mirrors rawLookDigestPipe: exact ANSI screen bytes with only
+// NUL, CR, and trailing newlines normalized.
+func rawLookDigest(raw []byte) string {
+	b := bytes.ReplaceAll(bytes.ReplaceAll(raw, []byte{0}, nil), []byte{'\r'}, nil)
+	b = bytes.TrimRight(b, "\n")
+	return sha256Hex(b)
+}
+
 func cardRightNote(q string) bool {
 	t := strings.TrimLeft(q, " ")
 	return len(q)-len(t) >= 24 && t != ""
@@ -919,4 +1008,140 @@ func agyBoxDigest(ags string) (string, bool) {
 		return "", false
 	}
 	return sha256Hex([]byte(strings.Join(box, "\n") + "\n")), true
+}
+
+func devinRuneWidth(r rune) int {
+	if r < 0x80 {
+		return 1
+	}
+	if (r >= 0x1100 && r <= 0x115F) || (r >= 0x2329 && r <= 0x232A) ||
+		(r >= 0x2E80 && r <= 0xA4CF && r != 0x303F) ||
+		(r >= 0xAC00 && r <= 0xD7A3) ||
+		(r >= 0xF900 && r <= 0xFAFF) ||
+		(r >= 0xFE10 && r <= 0xFE19) ||
+		(r >= 0xFE30 && r <= 0xFE6B) ||
+		(r >= 0xFF01 && r <= 0xFF60) ||
+		(r >= 0xFFE0 && r <= 0xFFE6) ||
+		r >= 0x10000 {
+		return 2
+	}
+	return 1
+}
+
+func devinDisplayWidth(s string) int {
+	w := 0
+	for _, r := range s {
+		w += devinRuneWidth(r)
+	}
+	return w
+}
+
+func isDevinBottomRule(line string) bool {
+	t := strings.TrimRight(line, " \t")
+	if len(t) < 36 {
+		return false
+	}
+	return strings.ReplaceAll(t, "─", "") == ""
+}
+
+func isDevinTopRule(line string, wantWidth int) bool {
+	t := strings.TrimRight(line, " \t")
+	if isDevinBottomRule(t) {
+		return len(t)/3 == wantWidth
+	}
+	if !strings.HasPrefix(t, "────") || !strings.HasSuffix(t, "─") || strings.Count(t, "─") < 8 {
+		return false
+	}
+	return devinDisplayWidth(t) == wantWidth
+}
+
+func isDevinStatusLine(line string) bool {
+	t := strings.TrimRight(line, " \t")
+	if t == "" {
+		return false
+	}
+	c := t[0]
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+}
+
+func isDevinSlashCompletionLine(line string) bool {
+	t := strings.TrimRight(line, " \t")
+	return strings.HasPrefix(t, "○ /") ||
+		strings.HasPrefix(t, "  /") ||
+		strings.HasPrefix(t, "❭ /") ||
+		strings.HasPrefix(t, "  ↓ ") ||
+		strings.HasPrefix(t, "↓ ")
+}
+
+// devinBox mirrors devinBoxPipe and convo.DevinBox on `printf '%s\n' "$dvs"`.
+// The bottom border must be the full-width rule directly above the status bar
+// (optionally followed by slash-completion rows), with matching top-border
+// display width and '❭' on top+1. Never falls back to rules inside a draft.
+func devinBox(dvs string) ([]string, bool) {
+	s := strings.NewReplacer("\x00", "", "\r", "").Replace(dvs)
+	s = panelSGRRe.ReplaceAllString(s, "")
+	lines := strings.Split(s, "\n")
+	for i := range lines {
+		lines[i] = strings.TrimRight(lines[i], " \t")
+	}
+	last := -1
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.TrimSpace(lines[i]) != "" {
+			last = i
+			break
+		}
+	}
+	if last < 3 {
+		return nil, false
+	}
+	statusIdx := last
+	if isDevinSlashCompletionLine(lines[statusIdx]) {
+		steps := 0
+		for statusIdx >= 0 && steps < 16 {
+			if strings.TrimSpace(lines[statusIdx]) == "" {
+				statusIdx--
+				continue
+			}
+			if !isDevinSlashCompletionLine(lines[statusIdx]) {
+				break
+			}
+			statusIdx--
+			steps++
+		}
+	}
+	if statusIdx < 3 || !isDevinStatusLine(lines[statusIdx]) {
+		return nil, false
+	}
+	bot := statusIdx - 1
+	if !isDevinBottomRule(lines[bot]) {
+		return nil, false
+	}
+	botW := len(lines[bot]) / 3
+	for i := bot - 2; i >= 0 && bot-i <= 40; i-- {
+		if !isDevinTopRule(lines[i], botW) {
+			continue
+		}
+		if strings.HasPrefix(lines[i+1], "❭") {
+			return lines[i : bot+1], true
+		}
+	}
+	return nil, false
+}
+
+func devinBoxDigest(dvs string) (string, bool) {
+	box, ok := devinBox(dvs)
+	if !ok {
+		return "", false
+	}
+	return sha256Hex([]byte(strings.Join(box, "\n") + "\n")), true
+}
+
+// devinApprovalSelectedTarget delegates to the single unified convo.MenuSelectedTarget.
+func devinApprovalSelectedTarget(raw []byte) (string, bool) {
+	return convo.MenuSelectedTarget(string(raw))
+}
+
+// devinApprovalTargetMatches delegates to the single unified convo.MenuTargetMatches.
+func devinApprovalTargetMatches(sel, want string) bool {
+	return convo.MenuTargetMatches(sel, want)
 }

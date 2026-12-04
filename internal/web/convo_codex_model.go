@@ -41,6 +41,7 @@ var (
 	codexPickerHead   = regexp.MustCompile(`^\s*Select (?:Model and Effort|Reasoning Level for (.+?))\s*$`)
 	codexPickerOption = regexp.MustCompile(`^\s*(›)?\s*(\d{1,2})\.\s+(\S.*?)\s*$`)
 	codexPickerFoot   = regexp.MustCompile(`^\s*enter (?:select|default)\b.*\besc back\b`)
+	codexDialogFootRe = regexp.MustCompile(`(?i)^\s*(?:press\s+enter\s+to\s+(?:confirm|submit)|enter\s+(?:to\s+)?(?:confirm|select|submit|default)\b.*\besc\b|↑/?↓.*\besc\b)`)
 )
 
 // parseCodexPicker reads the picker at the end of the screen: its head, its
@@ -96,10 +97,15 @@ func parseCodexPicker(screen string) codexPicker {
 		if n < 1 || (len(p.options) > 0 && n != p.options[len(p.options)-1].N+1) {
 			return codexPicker{}
 		}
+		isCurrent := false
 		if !p.effort {
-			o.label = strings.TrimSuffix(o.label, " (current)")
+			if strings.HasSuffix(o.label, " (current)") {
+				isCurrent = true
+				o.label = strings.TrimSuffix(o.label, " (current)")
+			}
+			o.label = strings.TrimSuffix(o.label, " (default)")
 		}
-		opt := modelOpt{N: n, Label: o.label, Desc: o.desc, at: m[1] != ""}
+		opt := modelOpt{N: n, Label: o.label, Desc: o.desc, Current: isCurrent, at: m[1] != ""}
 		if opt.at {
 			cursors++
 		}
@@ -141,6 +147,24 @@ func codexEffortName(label string) string {
 	return label
 }
 
+func normalizeCodexModelKey(s string) string {
+	s = strings.NewReplacer("-", " ", "_", " ").Replace(strings.TrimSpace(s))
+	return strings.ToLower(strings.Join(strings.Fields(s), " "))
+}
+
+func sameCodexModelName(a, b string) bool {
+	na, nb := normalizeCodexModelKey(a), normalizeCodexModelKey(b)
+	return na != "" && na == nb
+}
+
+func sameCodexEffort(label, want string) bool {
+	w := strings.TrimSpace(want)
+	if w == "" {
+		return false
+	}
+	return strings.EqualFold(codexEffortID(codexEffortName(label)), codexEffortID(w))
+}
+
 // codexModelSet: how many times the screen says model with effort was
 // taken for this session ("Model changed to gpt-6-sol high for this session
 // only": the model's label in lower case, its effort's id).
@@ -148,14 +172,14 @@ func codexModelSet(screen, model, effort string) int {
 	n := 0
 	// (A narrow pane wraps it: its words read as one line.)
 	for _, m := range codexModelSaid.FindAllStringSubmatch(strings.Join(strings.Fields(screen), " "), -1) {
-		if strings.EqualFold(m[1], strings.ReplaceAll(model, " ", "-")) && strings.EqualFold(m[2], codexEffortID(effort)) {
+		if sameCodexModelName(m[1], model) && strings.EqualFold(codexEffortID(m[2]), codexEffortID(effort)) {
 			n++
 		}
 	}
 	return n
 }
 
-var codexModelSaid = regexp.MustCompile(`Model changed to (\S+) (\S+) for this session only`)
+var codexModelSaid = regexp.MustCompile(`Model changed to (.+?) \(?([A-Za-z]+)\)? for this session only`)
 
 // codexEffortID: an effort as Codex says it ("Extra high" is xhigh).
 func codexEffortID(effort string) string {
@@ -171,6 +195,33 @@ func codexPickerOpen(screen string) bool {
 	lines := strings.Split(strings.TrimRight(screen, "\n"), "\n")
 	for i := len(lines) - 1; i >= 0 && len(lines)-i <= 4; i-- {
 		if codexPickerFoot.MatchString(lines[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// codexAnyDialogOpen reports whether Codex's bottom input box has been replaced
+// by an interactive picker, approval menu, or command dialog so message sending
+// never types into a stray modal. When Codex's normal bottom input box is still
+// present (codexInputSpan ok && footed), prose above it (e.g. "Press enter to
+// confirm the installation path.") is never misclassified as an open dialog.
+func codexAnyDialogOpen(screen string) bool {
+	if codexPickerOpen(screen) {
+		return true
+	}
+	lines := strings.Split(strings.TrimRight(screen, "\n"), "\n")
+	if _, _, footed, ok := codexInputSpan(lines); ok && footed {
+		return false
+	}
+	checked := 0
+	for i := len(lines) - 1; i >= 0 && checked < 6; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		checked++
+		if codexDialogFootRe.MatchString(line) {
 			return true
 		}
 	}
@@ -216,6 +267,37 @@ var (
 // edit previous message"); the flow never presses a second on a screen
 // not read again.)
 
+// codexFooterEffort extracts the active reasoning effort shown on Codex's
+// bottom status line (e.g. "gpt-6.1-sol high · ~/proj" -> "high") so a
+// model-only switch can preserve the session's previous effort.
+func codexFooterEffort(screen string) string {
+	plain := sgr.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(screen), "")
+	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
+	checked := 0
+	for i := len(lines) - 1; i >= 0 && checked < 6; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		checked++
+		dot := strings.Index(line, " · ")
+		if dot <= 0 {
+			continue
+		}
+		words := strings.Fields(strings.TrimSpace(line[:dot]))
+		if len(words) >= 2 && strings.EqualFold(words[len(words)-1], "fast") {
+			words = words[:len(words)-1]
+		}
+		if len(words) >= 2 {
+			last := strings.ToLower(words[len(words)-1])
+			if freshEffortAllowed[last] {
+				return last
+			}
+		}
+	}
+	return ""
+}
+
 // codexModelFlow opens the picker; with model "" it lists the models and
 // closes it, else it takes model with effort for this session. Each press
 // is of the screen it was decided on (codexIO), its Escapes too: one only
@@ -242,7 +324,7 @@ func codexModelFlow(do, undo codexIO, model, effort string) (opts []modelOpt, er
 	if err := codexIdleInput(screen); err != nil {
 		return nil, err
 	}
-	before := codexModelSet(screen, model, effort)
+	initialScreen := screen
 	// (Leaving: Escape on its picker read open, then read again till Codex
 	// has drawn what it did — not a second Escape on a picker it was still
 	// closing, which would land after it — review501.)
@@ -348,7 +430,7 @@ func codexModelFlow(do, undo codexIO, model, effort string) (opts []modelOpt, er
 			} else {
 				models = append(models, opt)
 			}
-			if model != "" && strings.EqualFold(opt.Label, model) {
+			if model != "" && sameCodexModelName(opt.Label, model) {
 				foundTarget = true
 			}
 		}
@@ -399,13 +481,20 @@ func codexModelFlow(do, undo codexIO, model, effort string) (opts []modelOpt, er
 		}
 		return p, nil
 	}
-	if _, err := moveTo(pk, models, func(o modelOpt) bool { return strings.EqualFold(o.Label, model) }, isModels); err != nil {
+	pk, err = moveTo(pk, models, func(o modelOpt) bool { return sameCodexModelName(o.Label, model) }, isModels)
+	if err != nil {
 		return out(err)
+	}
+	chosenModel := model
+	if cur, ok := pk.cursor(); ok && cur.Label != "" {
+		chosenModel = cur.Label
 	}
 	if err := do.press([]string{"yes"}, "", digest); err != nil {
 		return out(err)
 	}
-	ofModel := func(p codexPicker) bool { return p.ok && p.effort && strings.EqualFold(p.of, model) }
+	ofModel := func(p codexPicker) bool {
+		return p.ok && p.effort && (sameCodexModelName(p.of, chosenModel) || sameCodexModelName(p.of, model))
+	}
 	ef, err := read(ofModel)
 	if err != nil {
 		return out(err)
@@ -413,18 +502,54 @@ func codexModelFlow(do, undo codexIO, model, effort string) (opts []modelOpt, er
 	if !ofModel(ef) {
 		return out(errNotTaken)
 	}
-	if _, err := moveTo(ef, ef.options, func(o modelOpt) bool { return strings.EqualFold(codexEffortName(o.Label), effort) }, ofModel); err != nil {
-		return out(err)
+	chosenEffort := strings.TrimSpace(effort)
+	if chosenEffort != "" {
+		ef, err = moveTo(ef, ef.options, func(o modelOpt) bool { return sameCodexEffort(o.Label, chosenEffort) }, ofModel)
+		if err != nil {
+			return out(err)
+		}
+		if cur, ok := ef.cursor(); ok && cur.Label != "" {
+			chosenEffort = codexEffortName(cur.Label)
+		}
+	} else {
+		// User switched only the model without picking a new effort: preserve
+		// the session's live effort read from the current terminal screen
+		// (never a stale frontend value) if the target model supports it; else
+		// prefer the target model's (default)/(current) option or cursor.
+		keep := codexFooterEffort(initialScreen)
+		if keep != "" && slices.ContainsFunc(ef.options, func(o modelOpt) bool { return sameCodexEffort(o.Label, keep) }) {
+			ef, err = moveTo(ef, ef.options, func(o modelOpt) bool { return sameCodexEffort(o.Label, keep) }, ofModel)
+			if err != nil {
+				return out(err)
+			}
+		} else if slices.ContainsFunc(ef.options, func(o modelOpt) bool {
+			low := strings.ToLower(o.Label)
+			return strings.Contains(low, "(default)") || strings.Contains(low, "(current)")
+		}) {
+			ef, err = moveTo(ef, ef.options, func(o modelOpt) bool {
+				low := strings.ToLower(o.Label)
+				return strings.Contains(low, "(default)") || strings.Contains(low, "(current)")
+			}, ofModel)
+			if err != nil {
+				return out(err)
+			}
+		}
+		cur, ok := ef.cursor()
+		if !ok {
+			return out(errNoModel)
+		}
+		chosenEffort = codexEffortName(cur.Label)
 	}
+	before := codexModelSet(initialScreen, chosenModel, chosenEffort)
 	if err := do.press([]string{"this"}, "", digest); err != nil { // ("s": this session only)
 		return out(err)
 	}
-	scr, _, err := do.settle(func(s string) bool { return codexModelSet(s, model, effort) > before })
+	scr, _, err := do.settle(func(s string) bool { return codexModelSet(s, chosenModel, chosenEffort) > before })
 	switch {
 	case err != nil:
 		return out(err)
-	case codexModelSet(scr, model, effort) > before:
-		return []modelOpt{{Label: model, Desc: effort}}, nil
+	case codexModelSet(scr, chosenModel, chosenEffort) > before:
+		return []modelOpt{{Label: chosenModel, Desc: codexEffortID(chosenEffort)}}, nil
 	case codexPickerOpen(scr):
 		return out(errNotTaken)
 	}

@@ -1,0 +1,45 @@
+⠀⣤⣶⣦⣴⠿⢿⠿⠃  v3000.15.14
+⠀⠻⢿⠿⠃⠀⠀⠀⠀
+
+ Max · 100% remaining (resets in 5d 19h)
+
+❭ 用 shell 运行 echo hello > a.txt，然后告诉我结果
+
+ 我来运行这个命令。
+
+ ✓ echo hello > a.txt && cat a.txt && ls -l a.txt
+
+ 命令执行成功。 a.txt  已在当前目录创建，内容是  hello （6 字节，含换行），文件权限  -rw-r--r-- ，属主 user。
+
+❭ 用文件编辑工具（不要用 shell）把 a.txt 的内容改成 world
+
+ 先用 read 读取文件，再用 edit 替换内容。
+
+ ✓ Read ./a.txt · 1 lines
+ ✗ Edited ./a.txt · Tool execution was rejected by the user
+
+❭ /model
+
+ ● ~/projects/demo
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/ Type to search
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Adaptive
+  Fusion                     ◼◼◼◼◼    Medium        Lead Claude Opus…  ▾   Sidekick SWE-2 Medium  ▾   Fast Mode Off
+  Recently Used
+❭ SWE-2                    ← ◼◼◼    → High          Fast Mode Off
+  SWE-2.1                ✱   ◼◼◼◼◼    Medium        Fast Mode Off
+  Gemini 4 Argon         ✱   ◼◼◼      Medium
+  Recommended
+  SWE-2 Flash            ✱   ◼◼◼      Medium        Fast Mode Off
+  Claude Fable 5.2           ◼◼◼◼◼    Medium        Fast Mode Off
+  Claude Opus 5.5            ◼◼◼◼◼    Medium        Fast Mode Off
+  ↓ more below
+
+   FREE  · no quota consumed
+
+
+
+  ✱ New  ✱ Promotion  ✱ Beta  ✱ Use your ChatGPT plan
+
+↑↓ select · tab fast mode · ←→ reasoning effort · alt+p pin · ↵ confirm · alt+↵ this session only · esc cancel

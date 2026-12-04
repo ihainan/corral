@@ -2,10 +2,39 @@
 // browser <-> gateway /api/events/ws hint channel. Kept free of browser/React
 // globals so Node test scripts can exercise every state transition directly.
 
+export interface PushInPageAlertMsg {
+  t: 'inpage_alert'
+  title: string
+  title_zh?: string
+  body?: string
+  body_zh?: string
+  task?: string
+  task_zh?: string
+  host?: string
+  agent?: string
+  agent_zh?: string
+  parent?: string
+  parent_zh?: string
+  detail?: string
+  detail_zh?: string
+  at?: number
+  url?: string
+  targets?: string[]
+  tag?: string
+  seq?: number
+  quiet?: boolean
+  kind?: string
+  replace?: boolean
+}
+
+export type PushInPageAlert = Omit<PushInPageAlertMsg, 't'>
+
 export type PushServerMsg =
   | { t: 'convo'; session: string; pane: string }
   | { t: 'agents'; host: number }
   | { t: 'cover'; hosts: number[] }
+  | { t: 'alert_dismiss'; tag: string; seq?: number }
+  | PushInPageAlertMsg
   | { t: 'pong' }
 
 export type ConvoRequestSource = 'push' | 'poll' | 'other'
@@ -25,6 +54,7 @@ export const AGENTS_COALESCE_MS = 300
 
 export const PUSH_PING_EVERY = 30000
 export const PUSH_PONG_TIMEOUT = 10000
+export const PUSH_FOCUS_IDLE_MS = 5 * 60 * 1000
 
 export function nextReconnectDelay(attempt: number): number {
   const idx = Math.max(0, Math.min(attempt, PUSH_RECONNECT_BACKOFFS.length - 1))
@@ -54,6 +84,44 @@ export function parsePushMessage(raw: string): PushServerMsg | null {
           return { t: 'cover', hosts }
         }
         return null
+      case 'alert_dismiss':
+        if (typeof v.tag === 'string' && v.tag) {
+          const seq = typeof v.seq === 'number' && Number.isFinite(v.seq) ? v.seq : undefined
+          return seq !== undefined ? { t: 'alert_dismiss', tag: v.tag, seq } : { t: 'alert_dismiss', tag: v.tag }
+        }
+        return null
+      case 'inpage_alert': {
+        const title = typeof v.title === 'string' ? v.title : ''
+        const titleZh = typeof v.title_zh === 'string' ? v.title_zh : undefined
+        const tag = typeof v.tag === 'string' ? v.tag : undefined
+        const kind = typeof v.kind === 'string' ? v.kind : undefined
+        if (!title && !titleZh && !tag) return null
+        const msg: PushInPageAlertMsg = { t: 'inpage_alert', title }
+        if (titleZh) msg.title_zh = titleZh
+        if (typeof v.body === 'string' && v.body) msg.body = v.body
+        if (typeof v.body_zh === 'string' && v.body_zh) msg.body_zh = v.body_zh
+        if (typeof v.task === 'string' && v.task) msg.task = v.task
+        if (typeof v.task_zh === 'string' && v.task_zh) msg.task_zh = v.task_zh
+        if (typeof v.host === 'string' && v.host) msg.host = v.host
+        if (typeof v.agent === 'string' && v.agent) msg.agent = v.agent
+        if (typeof v.agent_zh === 'string' && v.agent_zh) msg.agent_zh = v.agent_zh
+        if (typeof v.parent === 'string' && v.parent) msg.parent = v.parent
+        if (typeof v.parent_zh === 'string' && v.parent_zh) msg.parent_zh = v.parent_zh
+        if (typeof v.detail === 'string' && v.detail) msg.detail = v.detail
+        if (typeof v.detail_zh === 'string' && v.detail_zh) msg.detail_zh = v.detail_zh
+        if (typeof v.at === 'number' && Number.isFinite(v.at) && v.at > 0) msg.at = v.at
+        if (typeof v.url === 'string' && v.url) msg.url = v.url
+        if (Array.isArray(v.targets)) {
+          const targets = v.targets.filter((x): x is string => typeof x === 'string' && x.length > 0)
+          if (targets.length > 0) msg.targets = targets
+        }
+        if (tag) msg.tag = tag
+        if (typeof v.seq === 'number' && Number.isFinite(v.seq)) msg.seq = v.seq
+        if (typeof v.quiet === 'boolean') msg.quiet = v.quiet
+        if (kind) msg.kind = kind
+        if (typeof v.replace === 'boolean') msg.replace = v.replace
+        return msg
+      }
       case 'pong':
         return { t: 'pong' }
       default:
@@ -194,6 +262,11 @@ const defaultTimers: TimerAPI = {
 export interface PushEventClientOptions {
   createSocket: () => SocketLike
   isHidden?: () => boolean
+  isFocused?: () => boolean
+  getSubHash?: () => string
+  getLastInputAt?: () => number
+  now?: () => number
+  focusIdleMs?: number
   timers?: TimerAPI
   pingEveryMs?: number
   pongTimeoutMs?: number
@@ -225,9 +298,18 @@ export class PushEventClient {
   private watchedUnion: number[] = []
   private convoListeners = new Set<(session: string, pane: string) => void>()
   private agentsListeners = new Set<(host: number) => void>()
+  private alertDismissListeners = new Set<(tag: string, seq?: number) => void>()
+  private inPageAlertListeners = new Set<(alert: PushInPageAlert) => void>()
   private stateListeners = new Set<() => void>()
   private readonly createSocket: () => SocketLike
   private readonly isHidden: () => boolean
+  private readonly isFocused: (() => boolean) | undefined
+  private readonly getSubHash: (() => string) | undefined
+  private readonly getLastInputAt: (() => number) | undefined
+  private readonly now: () => number
+  private readonly focusIdleMs: number
+  private lastFocused: boolean | undefined
+  private lastFocusedSub: string | undefined
   private readonly timers: TimerAPI
   private readonly pingEveryMs: number
   private readonly pongTimeoutMs: number
@@ -235,6 +317,11 @@ export class PushEventClient {
   constructor(opts: PushEventClientOptions) {
     this.createSocket = opts.createSocket
     this.isHidden = opts.isHidden ?? (() => false)
+    this.isFocused = opts.isFocused
+    this.getSubHash = opts.getSubHash
+    this.getLastInputAt = opts.getLastInputAt
+    this.now = opts.now ?? (() => Date.now())
+    this.focusIdleMs = opts.focusIdleMs ?? PUSH_FOCUS_IDLE_MS
     this.timers = opts.timers ?? defaultTimers
     this.pingEveryMs = opts.pingEveryMs ?? PUSH_PING_EVERY
     this.pongTimeoutMs = opts.pongTimeoutMs ?? PUSH_PONG_TIMEOUT
@@ -301,9 +388,49 @@ export class PushEventClient {
     return () => void this.agentsListeners.delete(fn)
   }
 
+  onAlertDismiss(fn: (tag: string, seq?: number) => void): () => void {
+    this.alertDismissListeners.add(fn)
+    return () => void this.alertDismissListeners.delete(fn)
+  }
+
+  onInPageAlert(fn: (alert: PushInPageAlert) => void): () => void {
+    this.inPageAlertListeners.add(fn)
+    return () => void this.inPageAlertListeners.delete(fn)
+  }
+
   onStateChange(fn: () => void): () => void {
     this.stateListeners.add(fn)
     return () => void this.stateListeners.delete(fn)
+  }
+
+  private computeFocusState(): { focused: boolean; sub: string } {
+    if (!this.isFocused || !this.isFocused()) {
+      return { focused: false, sub: '' }
+    }
+    if (this.getLastInputAt && this.focusIdleMs > 0) {
+      const elapsed = this.now() - this.getLastInputAt()
+      if (elapsed >= this.focusIdleMs) {
+        return { focused: false, sub: '' }
+      }
+    }
+    const sub = this.getSubHash ? this.getSubHash().trim() : ''
+    return { focused: true, sub }
+  }
+
+  syncFocus(force = false) {
+    if (!this.isFocused) return
+    if (!this.ws || this.ws.readyState !== SOCKET_OPEN) return
+    const { focused, sub } = this.computeFocusState()
+    if (!force && this.lastFocused === focused && this.lastFocusedSub === sub) return
+    this.lastFocused = focused
+    this.lastFocusedSub = sub
+    try {
+      const msg: Record<string, unknown> = { t: 'focus', focused }
+      if (focused && sub) msg.sub = sub
+      this.ws.send(JSON.stringify(msg))
+    } catch {
+      // ignore send errors; close handler will reconnect
+    }
   }
 
   private notifyState() {
@@ -342,7 +469,18 @@ export class PushEventClient {
     this.pingTimer = this.timers.setTimeout(() => {
       if (g !== this.gen || !this.ws || this.ws.readyState !== SOCKET_OPEN) return
       try {
-        this.ws.send(JSON.stringify({ t: 'ping' }))
+        if (this.isFocused) {
+          // Heartbeat carries explicit focus state (false after 5m idle) so the
+          // server only renews focus when the page is genuinely focused and active.
+          const { focused, sub } = this.computeFocusState()
+          this.lastFocused = focused
+          this.lastFocusedSub = sub
+          const msg: Record<string, unknown> = { t: 'ping', focused }
+          if (focused && sub) msg.sub = sub
+          this.ws.send(JSON.stringify(msg))
+        } else {
+          this.ws.send(JSON.stringify({ t: 'ping' }))
+        }
       } catch {
         this.handleTransportDown(g)
         return
@@ -387,6 +525,7 @@ export class PushEventClient {
       this.attempt = 0
       this.connected = true
       if (this.watchedUnion.length > 0) this.sendWatch()
+      this.syncFocus(true)
       this.schedulePing(g)
       this.notifyState()
     }
@@ -412,6 +551,14 @@ export class PushEventClient {
             this.agentsListeners.forEach((fn) => fn(msg.host))
           }
           break
+        case 'alert_dismiss':
+          this.alertDismissListeners.forEach((fn) => fn(msg.tag, msg.seq))
+          break
+        case 'inpage_alert': {
+          const { t: _t, ...alert } = msg
+          this.inPageAlertListeners.forEach((fn) => fn(alert))
+          break
+        }
         case 'pong':
           break
       }
@@ -437,6 +584,8 @@ export class PushEventClient {
     this.timers.clearTimeout(this.pingTimer)
     this.pingTimer = undefined
     this.clearPongTimer()
+    this.lastFocused = undefined
+    this.lastFocusedSub = undefined
     const ws = this.ws
     this.ws = null
     if (ws) {

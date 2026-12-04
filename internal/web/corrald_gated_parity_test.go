@@ -214,7 +214,7 @@ var (
 func buildFakeTUIAgent(t *testing.T) string {
 	t.Helper()
 	fakeTUIBinOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "corral-fake-tui-*")
+		dir, err := sharedTestDir("corral-fake-tui-*")
 		if err != nil {
 			fakeTUIBinErr = err
 			return

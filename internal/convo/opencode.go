@@ -34,6 +34,9 @@ type OpenCode struct {
 	sessModel   string
 	sessVariant string
 	sessAgent   string
+	// Configured default model from OpenCode config (fallback before any
+	// session_v2.model override or assistant message exists).
+	defaultModel string
 	// modeAt, effortAt: when the step that said meta's Mode and Effort was made.
 	modeAt, effortAt int64
 	tasks            []Task
@@ -89,8 +92,9 @@ type OpenCodeRow struct {
 	// what waits to be taken in, all of it.
 	RevertOrder int64      `json:"rvo,omitempty"`
 	Busy        *bool      `json:"busy,omitempty"`
-	Model       string     `json:"model,omitempty"`
-	Variant     string     `json:"variant,omitempty"`
+	Model        string     `json:"model,omitempty"`
+	DefaultModel string     `json:"dm,omitempty"`
+	Variant      string     `json:"variant,omitempty"`
 	Agent       string     `json:"agent,omitempty"`
 	O           int64      `json:"o,omitempty"`
 	NP          *int       `json:"np,omitempty"`
@@ -117,6 +121,7 @@ type ocMsg struct {
 	data    ocMessage
 	parts   map[string]ocPart
 	e       *Entry // (nil until it has something to show)
+	aborted *Entry // (RoleNote "[Request interrupted by user]" when Error.Name == MessageAbortedError)
 }
 
 type ocPart struct {
@@ -218,6 +223,8 @@ func (c *OpenCode) Meta() Meta {
 	m := c.meta
 	if c.sessModel != "" {
 		m.Model = c.sessModel
+	} else if m.Model == "" && c.defaultModel != "" {
+		m.Model = c.defaultModel
 	}
 	if c.sessVariant != "" {
 		m.Effort = c.sessVariant
@@ -258,6 +265,8 @@ func (c *OpenCode) First() int {
 }
 
 func (c *OpenCode) Since(rev int) []Entry { return since(c.entries, rev) }
+
+func (c *OpenCode) LastAssistantReply() (AssistantReply, bool) { return lastAssistantReply(c.entries) }
 
 // SetFloor says the first message read (created, id): what is before it
 // is read in as older (Prepend), not fed.
@@ -323,6 +332,9 @@ func (c *OpenCode) take(rows []OpenCodeRow) {
 			if r.Model != "" {
 				c.sessModel = clip(clean(r.Model), maxMeta)
 				c.sessVariant = clip(clean(r.Variant), maxMeta)
+			}
+			if r.DefaultModel != "" {
+				c.defaultModel = clip(clean(r.DefaultModel), maxMeta)
 			}
 			if r.Agent != "" {
 				c.sessAgent = clip(clean(r.Agent), maxMeta)
@@ -410,6 +422,14 @@ func (c *OpenCode) goneNow(entries []*Entry) {
 		if m := c.msgs[e.ID]; m != nil && m.e == e {
 			if g := c.gone(m); g != e.Gone {
 				e.Gone, e.Rev = g, c.rev
+			}
+			continue
+		}
+		if base, ok := strings.CutSuffix(e.ID, "-int"); ok {
+			if m := c.msgs[base]; m != nil && m.aborted == e {
+				if g := c.gone(m); g != e.Gone {
+					e.Gone, e.Rev = g, c.rev
+				}
 			}
 		}
 	}
@@ -522,17 +542,36 @@ func (c *OpenCode) show(m *ocMsg) {
 		if m.e != nil && len(m.e.Parts) > 0 {
 			m.e.Rev, m.e.Parts = c.rev, nil
 		}
-		return
+	} else {
+		if len(parts) > maxParts {
+			parts = parts[:maxParts]
+		}
+		if m.e == nil {
+			c.seq++
+			m.e = &Entry{Seq: c.seq, ID: clip(m.id, maxID), Role: role, Time: ocTime(m.created)}
+			c.entries = append(c.entries, m.e)
+		}
+		m.e.Rev, m.e.Parts = c.rev, parts
 	}
-	if len(parts) > maxParts {
-		parts = parts[:maxParts]
+	if role == RoleAssistant && m.data.Error != nil && m.data.Error.Name == "MessageAbortedError" {
+		if m.aborted == nil {
+			c.seq++
+			ts := m.updated
+			if ts == 0 {
+				ts = m.created
+			}
+			m.aborted = &Entry{
+				Seq:   c.seq,
+				Rev:   c.rev,
+				ID:    clip(m.id, maxID) + "-int",
+				Role:  RoleNote,
+				Time:  ocTime(ts),
+				Parts: []Part{textPart(KindText, "[Request interrupted by user]")},
+				Gone:  c.gone(m),
+			}
+			c.entries = append(c.entries, m.aborted)
+		}
 	}
-	if m.e == nil {
-		c.seq++
-		m.e = &Entry{Seq: c.seq, ID: clip(m.id, maxID), Role: role, Time: ocTime(m.created)}
-		c.entries = append(c.entries, m.e)
-	}
-	m.e.Rev, m.e.Parts = c.rev, parts
 }
 
 // saw takes what an answer says of the session: its model, how full the

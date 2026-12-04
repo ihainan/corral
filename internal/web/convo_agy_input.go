@@ -563,7 +563,7 @@ func (s *Server) agyWaits(ctx context.Context, sess *term.Session, st *convoStat
 	defer cancel()
 	var screen string
 	var err error
-	if sess.Persistence == "herdr" {
+	if sess.CurrentPersistence() == "herdr" {
 		socket := s.herdrSocks.get(sess.ID)
 		if socket != "" {
 			var c *herdr.Client
@@ -583,7 +583,7 @@ func (s *Server) agyWaits(ctx context.Context, sess *term.Session, st *convoStat
 		}
 	} else {
 		var res sshx.ExecResult
-		res, err = sshx.Exec(rctx, sess.Client(), agyScreenCommand(sess.Persistence, b.Pane, ""), 256<<10, sshx.ExecOptions{})
+		res, err = sshx.Exec(rctx, sess.Client(), agyScreenCommand(sess.CurrentPersistence(), b.Pane, ""), 256<<10, sshx.ExecOptions{})
 		if err == nil {
 			screen = string(res.Out)
 		}
@@ -593,8 +593,48 @@ func (s *Server) agyWaits(ctx context.Context, sess *term.Session, st *convoStat
 	if err == nil && !waits {
 		queued = agyQueuedOnScreen(screen)
 	}
+	if err == nil {
+		if m := agyModeOnScreen(screen); m != "" {
+			st.agyMode, st.agyModeAt, st.agyModeFor = m, began, who
+		}
+	}
 	st.agyWaitAt, st.agyWaitFor, st.agyWait, st.agyQueued, st.agyWaitFail, st.agyWaitFailAt = began, who, waits, queued, err != nil, time.Now()
 	return waits
+}
+
+// agyScreenMode returns the Antigravity CLI execution mode ("auto", "plan",
+// "acceptEdits", "default") parsed from the pane's live status bar, cached for
+// freshMetaTTL (4s) and invalidated immediately on agyPressed (e.g. mode switch).
+func (s *Server) agyScreenMode(ctx context.Context, sess *term.Session, st *convoState) string {
+	if st == nil || st.bind == nil || sess == nil || sess.Client() == nil {
+		return ""
+	}
+	b := st.bind
+	who := strings.Join([]string{b.Pane, strconv.FormatInt(b.PID, 10), strconv.FormatInt(b.Start, 10), b.Session}, "\x00")
+	pressed, _ := s.agyPressedMap.Load(s.convoReplyKey(sess, b.Pane))
+	at, _ := pressed.(time.Time)
+	now := time.Now()
+	if st.agyModeFor == who && st.agyMode != "" && now.Sub(st.agyModeAt) < freshMetaTTL && st.agyModeAt.After(at) {
+		return st.agyMode
+	}
+	if st.agyModeFor != who {
+		st.agyMode = ""
+		st.agyModeFor = who
+		st.agyModeAt = time.Time{}
+	}
+	rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	scr, ok := s.readFreshAgentScreen(rctx, sess, b)
+	if ok && scr != "" {
+		if m := agyModeOnScreen(scr); m != "" {
+			st.agyMode, st.agyModeAt, st.agyModeFor = m, now, who
+			return m
+		}
+	}
+	if st.agyModeFor == who {
+		return st.agyMode
+	}
+	return ""
 }
 
 // agyPressed marks keys/text/replies sent to an agy pane so the next poll

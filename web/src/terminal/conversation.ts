@@ -1,11 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { api, ApiError, authGen } from '../api'
 import { triggerCorraldHintsCheck } from '../corraldApi'
 import type { RowCmds } from './agentOrder'
-import { knownSession } from './agents'
+import { currentHerdrSnapshot, knownSession, registerKeptConvoReader } from './agents'
+import { isInterruptedTurn } from './interruptDraft'
 import { nextConvoPeers, type ConvoPeerInfo } from './peerSender'
 import { isPushHostCovered, onPushConvo, onPushStateChange, watchPushHosts } from './pushEvents'
 import { CONVO_POLL_COVERED, convoNextPollDelay, matchesConvoHint, type ConvoRequestSource } from './pushEventsLogic'
+import { convoNonePollDelay } from './convoLocateState'
+import { OPTIMISTIC_RENAME_TTL_MS, resolveKeptLogTitle, resolveWorkingSince, shouldKeepReadForSidebar, type PendingRenameTitle } from './sideState'
 
 // The conversation view's data: the agent's own log of the session in the
 // focused (herdr) or active (tmux) pane, as the gateway reads it
@@ -101,6 +104,7 @@ export interface ConvoShell {
   truncated?: boolean
   err?: string
   err_cut?: boolean
+  exit_code?: number
 }
 
 // Something that happened to the session itself (internal/convo/convo.go
@@ -135,6 +139,7 @@ export interface ConvoEvent {
   resets_at?: number // (limit) when it resets, Unix seconds
   limit_kind?: string // (limit) "five_hour", "seven_day"…
   task?: 'cmd' | 'agent' | 'monitor' // (task) work set going in the background, ended or waiting: what it was,
+  task_id?: string // (task) background task ID when reported in <task-notification>
   status?: 'done' | 'failed' | 'stopped' | 'waiting' // how it ended,
   code?: number // its exit code, if said (text: its name, a command whole where it had no description)
 }
@@ -198,9 +203,27 @@ export interface ConvoRunning {
   note?: string // (the latest it has said of itself)
   cmd?: string // (a command: the whole of it)
   cmd_cut?: boolean // (true when cmd is truncated/incomplete)
+  fromHost?: boolean // (true when cmd came only from host process scan, not conversation log)
+  cwd?: string // (a command: working directory recorded in the log when started)
   out?: string // (a command: the file its output goes to, on the host)
+  output?: string // (a command: recent output captured from the conversation log)
+  output_cut?: boolean // (true when output was truncated to its tail)
   agent?: string // (a background CLI subagent: 'agy' | 'claude' | 'codex')
   task?: string // (the parent background command's task id it was promoted from)
+}
+
+// A background command from the conversation log that has finished (metadata only).
+export interface ConvoEndedCmd {
+  id: string
+  what: string
+  ts?: string
+  ended_at?: string
+  status?: 'done' | 'failed' | 'stopped'
+  code?: number
+  cmd?: string
+  cmd_cut?: boolean
+  cwd?: string
+  out?: string
 }
 
 // An item of the agent's task list.
@@ -209,9 +232,14 @@ export interface ConvoTask {
   status: 'pending' | 'in_progress' | 'completed'
 }
 
+// Where a session's model came from before the first message is logged.
+export type ConvoModelSource = 'log' | 'screen' | 'cmdline'
+
 // What the session runs with, as its log last said it (internal/convo Meta).
 export interface ConvoMeta {
   model?: string // the model's id, as the API named it
+  model_name?: string // optional display name (e.g. OpenCode catalog name "Kimi K3" for "opencode-go/kimi-k3")
+  model_source?: ConvoModelSource // before the first message: 'screen' | 'cmdline'; omitted once logged
   mode?: string // the permission mode: default, acceptEdits, plan, auto, ...
   collab?: string // (Codex) its collaboration mode: default, plan
   effort?: string // how hard it is asked to think: low, medium, high, xhigh, max
@@ -257,6 +285,8 @@ export interface ConvoQuota {
 // totals; usd its own estimate at list prices).
 export interface ConvoCost {
   usd: number
+  acu?: number // Devin CLI: total_acu_cost
+  credits?: number // Devin CLI: total_credit_cost
   unknown?: boolean // some model's price not known: usd short of it
   added?: number
   removed?: number
@@ -298,6 +328,7 @@ interface Answer {
   meta?: ConvoMeta
   queued?: ConvoQueued[]
   running?: ConvoRunning[]
+  ended_cmds?: ConvoEndedCmd[]
   default_changed?: boolean // (a model switch here left the default of new sessions changed)
   peers?: Record<string, ConvoPeerInfo> // resolved Corral peer identities keyed by "<pid>:<proc_start>"
   gen: number
@@ -317,7 +348,7 @@ export type ConvoStatus = 'loading' | 'ready' | 'none' | 'error'
 
 export interface Convo {
   status: ConvoStatus
-  reason?: string // with 'none': no_agent, no_log, not_told, unsupported, no_reader
+  reason?: string // with 'none': no_agent, locating, not_found, no_log, not_told, unsupported, no_reader
   entries: ConvoEntry[] // (the same array while nothing in it changed)
   older: boolean // the conversation began before the first entry
   olderCut: boolean // and what is before cannot be read in as well
@@ -344,6 +375,7 @@ export interface Convo {
   meta?: ConvoMeta // (the same object while it did not change)
   queued?: ConvoQueued[] // (likewise)
   running?: ConvoRunning[] // (likewise)
+  endedCmds?: ConvoEndedCmd[] // finished background commands from the conversation log
   defaultChanged?: boolean // (a model switch here left the default of new sessions changed, lately)
   peers?: Record<string, ConvoPeerInfo> // resolved Corral peer identities keyed by "<pid>:<proc_start>"
   // Reading has failed since okAt (ms): what shows may be out of date.
@@ -362,6 +394,25 @@ const initial = (of?: string): Convo => ({ status: 'loading', entries: [], older
 // where it was. Without it, each switch drew "reading…" first: a flash.
 // (All of it from the same answer, kept when it is read: what shows from it
 // is made from it again, never from a state not yet drawn.)
+export interface KeptConvoState {
+  at: number
+  // Monotonic generation of the session's herdr summary at the moment this
+  // snapshot was read; cache is valid for herdr rows only while equal.
+  herdrGen?: number
+  available: boolean
+  bind?: ConvoBind
+  agentStatus?: 'busy' | 'idle' | 'waiting'
+  waitingFor?: string
+  asking?: boolean
+  title?: string
+  running?: ConvoRunning[]
+  endedCmds?: ConvoEndedCmd[]
+  bgCmds?: RowCmds
+  bgAgents?: { id: string; what?: string; since?: number; agent?: string; task?: string; cmd?: string }[]
+  workingSince?: number
+  interrupted?: boolean
+}
+
 interface Kept {
   gen: number
   rev: number
@@ -369,17 +420,168 @@ interface Kept {
   tail: ConvoEntry[] // its last entries, oldest first (see keptEntries)
   byseq: Map<number, ConvoEntry>
   a: Omit<Answer, 'entries' | 'gen' | 'rev' | 'reset' | 'more'>
+  summary: KeptConvoState
+  sig: string
+  rawTitle?: string
+  paneTitle?: string
+  supersededTitle?: string
+  pendingRename?: PendingRenameTitle
 }
 const kept = new Map<string, Kept>()
+const pendingRenames = new Map<string, PendingRenameTitle>()
 const KEEP = 40 // (as many as the agents' page keeps drawn — 20 tabs, each of two with a split — see its tabs)
 const keyOf = (session: string, pane?: string) => session + ' ' + (pane ?? '')
-function remember(key: string, gen: number, rev: number, byseq: Map<number, ConvoEntry>, a: Answer) {
+let keptVersion = 0
+const keptListeners = new Set<() => void>()
+const subscribeKept = (fn: () => void) => {
+  keptListeners.add(fn)
+  return () => void keptListeners.delete(fn)
+}
+const notifyKept = () => {
+  keptVersion++
+  for (const fn of keptListeners) fn()
+}
+export function useKeptConvoVersion(): number {
+  return useSyncExternalStore(subscribeKept, () => keptVersion, () => keptVersion)
+}
+
+function keptSig(summary: KeptConvoState): string {
+  return JSON.stringify({
+    herdrGen: summary.herdrGen,
+    available: summary.available,
+    bind: summary.bind,
+    agentStatus: summary.agentStatus,
+    waitingFor: summary.waitingFor,
+    asking: summary.asking,
+    title: summary.title,
+    running: summary.running,
+    endedCmds: summary.endedCmds,
+    bgCmds: summary.bgCmds,
+    bgAgents: summary.bgAgents,
+    workingSince: summary.workingSince,
+    interrupted: summary.interrupted,
+  })
+}
+
+function buildKeptSummary(
+  at: number,
+  herdrGen: number | undefined,
+  paneTitle: string | undefined,
+  allEntries: ConvoEntry[],
+  tail: ConvoEntry[],
+  facts: Omit<Answer, 'entries' | 'gen' | 'rev' | 'reset' | 'more'>,
+  prev?: Kept,
+  pending?: PendingRenameTitle,
+): { summary: KeptConvoState; sig: string; rawTitle?: string; paneTitle?: string; supersededTitle?: string; pendingRename?: PendingRenameTitle } {
+  const bgCmds = cmdsOf(facts)
+  const bgAgents = facts.bg_agent_list?.length ? facts.bg_agent_list : undefined
+  const running = facts.running?.length ? facts.running : undefined
+  const endedCmds = facts.ended_cmds?.length ? facts.ended_cmds : undefined
+  const workingSince = resolveWorkingSince(allEntries, prev?.summary, facts.bind)
+  const interrupted = isInterruptedTurn(tail)
+  const ask = asking(tail)
+  const rawTitle = facts.title || undefined
+  const titleRes = resolveKeptLogTitle({
+    rawTitle,
+    paneTitle,
+    session: facts.bind?.session ?? '',
+    now: at,
+    pendingRename: pending ?? prev?.pendingRename,
+    prev: prev ? { rawTitle: prev.rawTitle, paneTitle: prev.paneTitle, supersededTitle: prev.supersededTitle } : undefined,
+  })
+  const summary: KeptConvoState = {
+    at,
+    herdrGen,
+    available: facts.available,
+    bind: facts.bind,
+    agentStatus: facts.agent_status,
+    waitingFor: facts.waiting_for,
+    asking: ask || undefined,
+    title: titleRes.title,
+    running,
+    endedCmds,
+    bgCmds,
+    bgAgents,
+    workingSince,
+    interrupted: interrupted || undefined,
+  }
+  return {
+    summary,
+    sig: keptSig(summary),
+    rawTitle,
+    paneTitle,
+    supersededTitle: titleRes.supersededTitle,
+    pendingRename: titleRes.pendingRename,
+  }
+}
+
+function remember(
+  key: string,
+  gen: number,
+  rev: number,
+  byseq: Map<number, ConvoEntry>,
+  a: Answer,
+  snap?: { gen: number; paneTitle: string },
+) {
   const { entries: _e, gen: _g, rev: _r, reset: _x, more: _m, ...facts } = a
+  const prev = kept.get(key)
   kept.delete(key) // (the latest last: the map keeps its order of use)
-  // (Its tail sorted once here, not each time a list is drawn.)
-  const tail = [...byseq.values()].sort((x, y) => x.seq - y.seq).slice(-TAIL)
-  kept.set(key, { gen, rev, at: Date.now(), tail, byseq, a: facts })
-  while (kept.size > KEEP) kept.delete(kept.keys().next().value!)
+  // (Sorted once here: full log for workingSince, tail for glance/asking.)
+  const allEntries = [...byseq.values()].sort((x, y) => x.seq - y.seq)
+  const tail = allEntries.slice(-TAIL)
+  const at = Date.now()
+  const built = buildKeptSummary(at, snap?.gen, snap?.paneTitle, allEntries, tail, facts, prev, pendingRenames.get(key))
+  if (built.pendingRename) pendingRenames.set(key, built.pendingRename)
+  else pendingRenames.delete(key)
+  kept.set(key, {
+    gen,
+    rev,
+    at,
+    tail,
+    byseq,
+    a: facts,
+    summary: built.summary,
+    sig: built.sig,
+    rawTitle: built.rawTitle,
+    paneTitle: built.paneTitle,
+    supersededTitle: built.supersededTitle,
+    pendingRename: built.pendingRename,
+  })
+  let evicted = false
+  while (kept.size > KEEP) {
+    kept.delete(kept.keys().next().value!)
+    evicted = true
+  }
+  if (!prev || prev.sig !== built.sig || evicted) notifyKept()
+}
+
+// Optimistically update the cached title immediately after an explicit local
+// `/rename` command, bound to the log session (`bind.session`) so a subsequent
+// `/clear` into a new log session discards it immediately.
+export function noteOptimisticConvoTitle(
+  sessionId: string,
+  pane: string | undefined,
+  title: string,
+  bindSession?: string,
+  now = Date.now(),
+) {
+  const key = keyOf(sessionId, pane)
+  const nextTitle = title.trim() || undefined
+  if (!nextTitle) return
+  const cur = kept.get(key)
+  const session = bindSession ?? cur?.summary.bind?.session
+  const pending: PendingRenameTitle = { title: nextTitle, until: now + OPTIMISTIC_RENAME_TTL_MS, session }
+  pendingRenames.set(key, pending)
+  if (!cur) return
+  const summary: KeptConvoState = { ...cur.summary, title: nextTitle }
+  kept.set(key, {
+    ...cur,
+    summary,
+    sig: keptSig(summary),
+    supersededTitle: undefined,
+    pendingRename: pending,
+  })
+  notifyKept()
 }
 
 // prefetchConversation reads a pane's conversation into what is kept, as a
@@ -391,16 +593,22 @@ export async function prefetchConversation(sessionId: string, pane: string | und
   const key = keyOf(sessionId, pane)
   if (kept.has(key)) return false
   const account = authGen()
+  const snapBefore = currentHerdrSnapshot(sessionId, pane)
   const q = new URLSearchParams({ gen: '0', rev: '0' })
   if (pane) q.set('pane', pane)
-  const a = await api<Answer>('GET', `/api/sessions/${sessionId}/conversation?${q}`, undefined, { signal, timeoutMs: 25000 })
+  const a = await api<Answer>('GET', `/api/sessions/${sessionId}/conversation?${q}`, undefined, {
+    signal,
+    timeoutMs: 25000,
+  })
   if (kept.has(key) || authGen() !== account) return false
+  const snapAfter = currentHerdrSnapshot(sessionId, pane)
+  if (!shouldKeepReadForSidebar(snapBefore?.gen, snapAfter?.gen)) return false
   if (!a.available) {
-    remember(key, a.gen, 0, new Map(), a)
+    remember(key, a.gen, 0, new Map(), a, snapBefore)
     return true
   }
   const entries = a.entries.slice(-MAX)
-  remember(key, a.gen, a.rev, new Map(entries.map((e) => [e.seq, e])), a)
+  remember(key, a.gen, a.rev, new Map(entries.map((e) => [e.seq, e])), a, snapBefore)
   return true
 }
 
@@ -411,13 +619,20 @@ export async function prefetchConversation(sessionId: string, pane: string | und
 export async function conversationReadable(sessionId: string, pane: string | undefined, signal?: AbortSignal): Promise<boolean> {
   const key = keyOf(sessionId, pane)
   const account = authGen()
+  const snapBefore = currentHerdrSnapshot(sessionId, pane)
   const q = new URLSearchParams({ gen: '0', rev: '0' })
   if (pane) q.set('pane', pane)
-  const a = await api<Answer>('GET', `/api/sessions/${sessionId}/conversation?${q}`, undefined, { signal, timeoutMs: 25000 })
+  const a = await api<Answer>('GET', `/api/sessions/${sessionId}/conversation?${q}`, undefined, {
+    signal,
+    timeoutMs: 25000,
+  })
   if (authGen() !== account) throw new ApiError(0, 'aborted', 'signed out meanwhile')
   if (!kept.has(key)) {
-    const entries = a.available ? a.entries.slice(-MAX) : []
-    remember(key, a.gen, a.available ? a.rev : 0, new Map(entries.map((e) => [e.seq, e])), a)
+    const snapAfter = currentHerdrSnapshot(sessionId, pane)
+    if (shouldKeepReadForSidebar(snapBefore?.gen, snapAfter?.gen)) {
+      const entries = a.available ? a.entries.slice(-MAX) : []
+      remember(key, a.gen, a.available ? a.rev : 0, new Map(entries.map((e) => [e.seq, e])), a, snapBefore)
+    }
   }
   return a.available
 }
@@ -433,23 +648,74 @@ export function keptEntries(sessionId: string, pane: string | undefined): { entr
   return { entries: k.tail, at: k.at, peers: k.a.peers }
 }
 
+export function keptEndedCmds(sessionId: string, pane: string | undefined): ConvoEndedCmd[] | undefined {
+  const k = kept.get(keyOf(sessionId, pane))
+  return k?.a.ended_cmds?.length ? k.a.ended_cmds : undefined
+}
+
+export function keptConvoState(sessionId: string, pane: string | undefined): KeptConvoState | undefined {
+  return kept.get(keyOf(sessionId, pane))?.summary
+}
+registerKeptConvoReader(keptConvoState)
+
 // (Another account signed in, or none: nothing of the one before stays.)
 export function forgetConversations() {
+  pendingRenames.clear()
+  if (!kept.size) return
   kept.clear()
+  notifyKept()
 }
 
 const sameBind = (a?: ConvoBind, b?: ConvoBind) =>
   a === b || (!!a && !!b && a.pane === b.pane && a.terminal_id === b.terminal_id && a.pid === b.pid && a.start === b.start && a.session === b.session && a.title === b.title && a.agent === b.agent && a.via === b.via && a.auth === b.auth)
 
 const sameMeta = (a?: ConvoMeta, b?: ConvoMeta) =>
-  a === b || (!!a && !!b && a.model === b.model && a.mode === b.mode && a.effort === b.effort && a.branch === b.branch && a.forked === b.forked && a.history_partial === b.history_partial && a.context === b.context && a.window === b.window && a.window_by === b.window_by && JSON.stringify(a.cost) === JSON.stringify(b.cost) && JSON.stringify(a.quota) === JSON.stringify(b.quota) && JSON.stringify(a.answer) === JSON.stringify(b.answer) && a.turn_out === b.turn_out)
+  a === b || (!!a && !!b && a.model === b.model && a.model_source === b.model_source && a.mode === b.mode && a.effort === b.effort && a.branch === b.branch && a.forked === b.forked && a.history_partial === b.history_partial && a.context === b.context && a.window === b.window && a.window_by === b.window_by && JSON.stringify(a.cost) === JSON.stringify(b.cost) && JSON.stringify(a.quota) === JSON.stringify(b.quota) && JSON.stringify(a.answer) === JSON.stringify(b.answer) && a.turn_out === b.turn_out)
 
 const POLL = 2000
 const RETRY = 5000
 const MAX = 6000 // (entries kept, as the gateway keeps at most)
 
+function convoFromKept(key: string, was: Kept): Convo {
+  const now = Date.now()
+  const k = was.a
+  if (!k.available) {
+    return { ...initial(key), status: 'none', reason: k.reason, gen: was.gen, bind: k.bind, meta: k.meta, agentStatus: k.agent_status, waitingFor: k.waiting_for, okAt: now, changedAt: now }
+  }
+  const entries = [...was.byseq.values()].sort((x, y) => x.seq - y.seq)
+  const older = !!k.older || entries.length === MAX
+  const freshPeers = now - was.at <= 10 * 60 * 1000 ? nextConvoPeers(undefined, k.peers) : undefined
+  return {
+    ...initial(key),
+    status: 'ready',
+    entries,
+    older,
+    olderCut: older && (!!k.older_cut || entries.length === MAX),
+    gen: was.gen,
+    bind: k.bind,
+    agentStatus: k.agent_status,
+    waitingFor: k.waiting_for,
+    bgCmds: cmdsOf(k),
+    bgAgents: k.bg_agent_list?.length ? k.bg_agent_list : undefined,
+    title: k.title || undefined,
+    tasks: k.tasks?.length ? k.tasks : undefined,
+    meta: k.meta,
+    queued: k.queued?.length ? k.queued : undefined,
+    running: k.running?.length ? k.running : undefined,
+    endedCmds: k.ended_cmds?.length ? k.ended_cmds : undefined,
+    peers: freshPeers,
+    failing: false,
+    okAt: now,
+    changedAt: now,
+    of: key,
+  }
+}
+
 export function useConversation(sessionId: string, enabled: boolean, pane: string | undefined, hostId?: number): Convo {
-  const [convo, setConvo] = useState<Convo>(() => initial())
+  const initKey = enabled ? keyOf(sessionId, pane) : ''
+  const initKept = initKey ? kept.get(initKey) : undefined
+  const hydratedRef = useRef<{ key: string; kept: Kept } | null>(initKept ? { key: initKey, kept: initKept } : null)
+  const [convo, setConvo] = useState<Convo>(() => (initKept ? convoFromKept(initKey, initKept) : initial()))
   const paneRef = useRef(pane)
   paneRef.current = pane
   const effectiveHostId = hostId ?? knownSession(sessionId)?.host_id
@@ -481,6 +747,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
     let againSrc: ConvoRequestSource = 'other'
     let lastActive = false
     let lastMore = false
+    let lastLocating = false
     let lastError = false
     // The agent read as looked at (look): told it is no longer when another
     // is in front, the page is hidden or the view goes, so that it is
@@ -529,8 +796,21 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
       if (asksOlder) q.set('older', '1')
       let next = isPushHostCovered(currentHostId()) ? CONVO_POLL_COVERED : POLL
       try {
-        const a = await api<Answer>('GET', `/api/sessions/${sessionId}/conversation?${q}`, undefined, { signal: mine.signal, timeoutMs: 25000 })
+        const snapBefore = currentHerdrSnapshot(sessionId, pane)
+        const a = await api<Answer>('GET', `/api/sessions/${sessionId}/conversation?${q}`, undefined, {
+          signal: mine.signal,
+          timeoutMs: 25000,
+        })
         if (stopped || mine.signal.aborted) return
+        const snapAfter = currentHerdrSnapshot(sessionId, pane)
+        const keepForSidebar = shouldKeepReadForSidebar(snapBefore?.gen, snapAfter?.gen)
+        if (!keepForSidebar) {
+          // Herdr summary generation changed while this request was in flight:
+          // do NOT write this response into the sidebar cache under the new
+          // generation — only schedule an immediate follow-up read to fetch a
+          // snapshot guaranteed to be after the new summary generation.
+          again = true
+        }
         // (An answer for the pane that was in front: ask again for this one.)
         const now = Date.now()
         lastOk.current = now
@@ -539,6 +819,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
         if (pane !== paneRef.current) {
           lastActive = false
           lastMore = false
+          lastLocating = false
           next = 0
         } else if (!a.available) {
           wantOlder.current = null // (nothing to read before: what was asked of is gone)
@@ -547,14 +828,16 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
           byseq = new Map()
           lastActive = false
           lastMore = false
-          next = covered ? CONVO_POLL_COVERED : POLL
-          setConvo((c) =>
-            // (A new conversation's agent says what it does too: a dialog of its own open, say.)
-            c.of === key && c.status === 'none' && c.reason === a.reason && c.gen === a.gen && sameBind(c.bind, a.bind) && !c.failing && c.defaultChanged === a.default_changed && c.agentStatus === a.agent_status && c.waitingFor === a.waiting_for
+          lastLocating = a.reason === 'locating'
+          next = convoNonePollDelay(a.reason, covered, POLL, CONVO_POLL_COVERED)
+          setConvo((c) => {
+            const meta = a.meta ? (sameMeta(a.meta, c.meta) ? c.meta : a.meta) : undefined
+            // (A new conversation's agent says what it does too: a dialog of its own open, say, or its configured default model.)
+            return c.of === key && c.status === 'none' && c.reason === a.reason && c.gen === a.gen && sameBind(c.bind, a.bind) && c.meta === meta && !c.failing && c.defaultChanged === a.default_changed && c.agentStatus === a.agent_status && c.waitingFor === a.waiting_for
               ? c
-              : { ...initial(key), status: 'none', reason: a.reason, gen: a.gen, bind: a.bind, agentStatus: a.agent_status, waitingFor: a.waiting_for, okAt: now, changedAt: now, defaultChanged: a.default_changed },
-          )
-          remember(key, gen, rev, byseq, a)
+              : { ...initial(key), status: 'none', reason: a.reason, gen: a.gen, bind: a.bind, meta, agentStatus: a.agent_status, waitingFor: a.waiting_for, okAt: now, changedAt: now, defaultChanged: a.default_changed }
+          })
+          if (keepForSidebar) remember(key, gen, rev, byseq, a, snapBefore)
         } else {
           const fresh = a.reset || a.gen !== gen
           // (Answered, or another reading: asked of that no more. Asked of a
@@ -582,18 +865,20 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
             const meta = a.meta ? (sameMeta(a.meta, c.meta) ? c.meta : a.meta) : undefined
             const queued = a.queued?.length ? (JSON.stringify(a.queued) === JSON.stringify(c.queued) ? c.queued : a.queued) : undefined
             const running = a.running?.length ? (JSON.stringify(a.running) === JSON.stringify(c.running) ? c.running : a.running) : undefined
+            const endedCmds = a.ended_cmds?.length ? (JSON.stringify(a.ended_cmds) === JSON.stringify(c.endedCmds) ? c.endedCmds : a.ended_cmds) : undefined
             const told = a.quiet_ms !== undefined ? now - a.quiet_ms : undefined
             const fresh = cmdsOf(a)
             const bgCmds = fresh && JSON.stringify(fresh) === JSON.stringify(c.bgCmds) ? c.bgCmds : fresh
             const bgAgents = a.bg_agent_list?.length ? (JSON.stringify(a.bg_agent_list) === JSON.stringify(c.bgAgents) ? c.bgAgents : a.bg_agent_list) : undefined
             const peers = nextConvoPeers(c.peers, a.peers)
             const quietAt = told !== undefined && c.quietAt !== undefined && Math.abs(told - c.quietAt) < 3000 ? c.quietAt : told
-            if (!entries && c.of === key && c.status === 'ready' && c.quietAt === quietAt && c.gen === a.gen && c.older === older && c.olderCut === olderCut && c.loadingOlder === loadingOlder && sameBind(c.bind, a.bind) && c.agentStatus === a.agent_status && c.waitingFor === a.waiting_for && c.bgCmds === bgCmds && c.bgAgents === bgAgents && c.title === a.title && c.tasks === tasks && c.meta === meta && c.queued === queued && c.running === running && c.peers === peers && !c.failing && c.defaultChanged === a.default_changed) return c
-            return { ...initial(key), status: 'ready', entries: entries ?? c.entries, older, olderCut, loadingOlder, gen: a.gen, bind: a.bind, agentStatus: a.agent_status, waitingFor: a.waiting_for, bgCmds, bgAgents, quietAt, title: a.title || undefined, tasks, meta, queued, running, peers, failing: false, okAt: now, changedAt: entries ? now : c.changedAt, of: key, defaultChanged: a.default_changed }
+            if (!entries && c.of === key && c.status === 'ready' && c.quietAt === quietAt && c.gen === a.gen && c.older === older && c.olderCut === olderCut && c.loadingOlder === loadingOlder && sameBind(c.bind, a.bind) && c.agentStatus === a.agent_status && c.waitingFor === a.waiting_for && c.bgCmds === bgCmds && c.bgAgents === bgAgents && c.title === a.title && c.tasks === tasks && c.meta === meta && c.queued === queued && c.running === running && c.endedCmds === endedCmds && c.peers === peers && !c.failing && c.defaultChanged === a.default_changed) return c
+            return { ...initial(key), status: 'ready', entries: entries ?? c.entries, older, olderCut, loadingOlder, gen: a.gen, bind: a.bind, agentStatus: a.agent_status, waitingFor: a.waiting_for, bgCmds, bgAgents, quietAt, title: a.title || undefined, tasks, meta, queued, running, endedCmds, peers, failing: false, okAt: now, changedAt: entries ? now : c.changedAt, of: key, defaultChanged: a.default_changed }
           })
-          remember(key, gen, rev, byseq, a)
+          if (keepForSidebar) remember(key, gen, rev, byseq, a, snapBefore)
           lastActive = a.entries.length > 0 && !fresh
           lastMore = !!a.more
+          lastLocating = false
           next = convoNextPollDelay({ covered, active: lastActive, more: lastMore })
           if (wantOlder.current !== null) next = 0 // (asked for meanwhile)
         }
@@ -636,7 +921,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
     })
     const offPushState = onPushStateChange(() => {
       if (stopped || document.hidden || ctl || timer === undefined || lastError) return
-      const want = convoNextPollDelay({ covered: isPushHostCovered(currentHostId()), active: lastActive, more: lastMore })
+      const want = lastLocating ? POLL : convoNextPollDelay({ covered: isPushHostCovered(currentHostId()), active: lastActive, more: lastMore })
       if (scheduledMs !== null && want !== scheduledMs) {
         schedule(want, 'poll')
       }
@@ -652,16 +937,14 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
         gen = was.gen
         rev = was.rev
         byseq = new Map(was.byseq)
-        const now = Date.now()
-        const k = was.a
-        if (!k.available) setConvo({ ...initial(key), status: 'none', reason: k.reason, gen, bind: k.bind, agentStatus: k.agent_status, waitingFor: k.waiting_for, okAt: now, changedAt: now })
-        else {
-          const entries = [...byseq.values()].sort((x, y) => x.seq - y.seq)
-          const older = !!k.older || entries.length === MAX
-          const freshPeers = now - was.at <= 10 * 60 * 1000 ? nextConvoPeers(undefined, k.peers) : undefined
-          setConvo({ ...initial(key), status: 'ready', entries, older, olderCut: older && (!!k.older_cut || entries.length === MAX), gen, bind: k.bind, agentStatus: k.agent_status, waitingFor: k.waiting_for, bgCmds: cmdsOf(k), bgAgents: k.bg_agent_list?.length ? k.bg_agent_list : undefined, title: k.title || undefined, tasks: k.tasks?.length ? k.tasks : undefined, meta: k.meta, queued: k.queued?.length ? k.queued : undefined, running: k.running?.length ? k.running : undefined, peers: freshPeers, failing: false, okAt: now, changedAt: now, of: key })
+        if (hydratedRef.current && hydratedRef.current.key === key && hydratedRef.current.kept === was) {
+          hydratedRef.current = null
+          return
         }
+        hydratedRef.current = null
+        setConvo(convoFromKept(key, was))
       } else {
+        hydratedRef.current = null
         gen = 0
         rev = 0
         byseq = new Map()

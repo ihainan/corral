@@ -21,11 +21,17 @@ ARG COMMIT=
 ARG BUILDARCH TARGETOS TARGETARCH
 RUN case "${RELEASE}" in ''|*[!0-9]*) echo "RELEASE build-arg must be a positive integer (e.g. git log -1 --format=%ct)" >&2; exit 1 ;; esac \
  && [ "${RELEASE}" -gt 0 ] || { echo "RELEASE build-arg must be > 0" >&2; exit 1; } \
- && CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /corral ./cmd/corral \
+ && CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${COMMIT}" -o /corral ./cmd/corral \
  && mkdir -p /corrald/linux-amd64 /corrald/linux-arm64 \
  && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${VERSION} -X main.release=${RELEASE} -X main.commit=${COMMIT}" -o /corrald/linux-amd64/corrald ./cmd/corrald \
  && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.version=${VERSION} -X main.release=${RELEASE} -X main.commit=${COMMIT}" -o /corrald/linux-arm64/corrald ./cmd/corrald \
  && /corrald/linux-${BUILDARCH}/corrald manifest > /corrald/manifest.json
+
+# Download and SHA-256 verify pinned official herdr binaries for one-click host installation.
+FROM --platform=$BUILDPLATFORM alpine:3.22 AS herdr
+RUN apk add --no-cache curl ca-certificates
+COPY scripts/fetch-herdr.sh /tmp/fetch-herdr.sh
+RUN sh /tmp/fetch-herdr.sh --out /herdr
 
 # The image's user, time zones and data folder, made here too (files only).
 FROM --platform=$BUILDPLATFORM alpine:3.22 AS root
@@ -37,8 +43,9 @@ COPY --from=root /usr/share/zoneinfo /usr/share/zoneinfo
 COPY --from=root --chown=10001:10001 /data /data
 COPY --from=build /corral /usr/local/bin/corral
 COPY --from=build /corrald /usr/local/share/corral/corrald
+COPY --from=herdr /herdr /usr/local/share/corral/herdr
 USER corral
-ENV CORRAL_LISTEN=0.0.0.0:8080 CORRAL_DATA_DIR=/data CORRAL_CORRALD_DIR=/usr/local/share/corral/corrald
+ENV CORRAL_LISTEN=0.0.0.0:8080 CORRAL_DATA_DIR=/data CORRAL_CORRALD_DIR=/usr/local/share/corral/corrald CORRAL_HERDR_DIR=/usr/local/share/corral/herdr
 VOLUME /data
 EXPOSE 8080
 LABEL org.opencontainers.image.source=https://github.com/ihainan/corral org.opencontainers.image.licenses=Apache-2.0

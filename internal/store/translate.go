@@ -12,9 +12,11 @@ import (
 // The API key is vault-sealed in Ciphertext/WrappedKey/KeyID.
 type TranslateConfig struct {
 	UserID     int64
+	HasSaved   bool // true when a row exists in user_translate_config
 	Enabled    bool
 	Mode       string // "translate" (default) or "summarize"
 	TargetLang string
+	AuxSource  string // "", "org", or "user"
 	BaseURL    string
 	Model      string
 	Ciphertext []byte
@@ -28,8 +30,21 @@ const (
 	DefaultTranslateLang    = "zh-CN"
 	DefaultTranslateBaseURL = "https://api.deepseek.com/v1"
 	DefaultTranslateModel   = "deepseek-flash"
+	AuxSourceOrg            = "org"
+	AuxSourceUser           = "user"
 	maxCachedTranslations   = 5000
 )
+
+func normalizeAuxSource(s string) string {
+	switch strings.TrimSpace(s) {
+	case AuxSourceOrg:
+		return AuxSourceOrg
+	case AuxSourceUser:
+		return AuxSourceUser
+	default:
+		return ""
+	}
+}
 
 // TranslateConfigOf returns the user's saved thinking-translation config, or
 // defaults (enabled=false, no key) if none has been saved yet.
@@ -43,23 +58,26 @@ func (s *Store) TranslateConfigOf(ctx context.Context, userID int64) (*Translate
 	}
 	var enabled int
 	err := s.db.QueryRowContext(ctx,
-		`SELECT enabled, mode, target_lang, base_url, model, ciphertext, wrapped_key, key_id, updated_at
+		`SELECT enabled, mode, target_lang, aux_source, base_url, model, ciphertext, wrapped_key, key_id, updated_at
 		 FROM user_translate_config WHERE user_id = ?`, userID).
-		Scan(&enabled, &c.Mode, &c.TargetLang, &c.BaseURL, &c.Model, &c.Ciphertext, &c.WrappedKey, &c.KeyID, &c.UpdatedAt)
+		Scan(&enabled, &c.Mode, &c.TargetLang, &c.AuxSource, &c.BaseURL, &c.Model, &c.Ciphertext, &c.WrappedKey, &c.KeyID, &c.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return c, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	c.HasSaved = true
 	c.Enabled = enabled != 0
 	if c.Mode != "summarize" {
 		c.Mode = DefaultTranslateMode
 	}
+	c.AuxSource = normalizeAuxSource(c.AuxSource)
 	return c, nil
 }
 
-// SaveTranslateConfig upserts the user's thinking-translation config.
+// SaveTranslateConfig upserts the user's thinking-translation config including
+// the sealed API key columns (used when the API key is set or cleared).
 func (s *Store) SaveTranslateConfig(ctx context.Context, c *TranslateConfig) error {
 	now := time.Now().Unix()
 	enabled := 0
@@ -70,20 +88,51 @@ func (s *Store) SaveTranslateConfig(ctx context.Context, c *TranslateConfig) err
 	if mode != "summarize" {
 		mode = DefaultTranslateMode
 	}
+	auxSource := normalizeAuxSource(c.AuxSource)
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO user_translate_config (user_id, enabled, mode, target_lang, base_url, model, ciphertext, wrapped_key, key_id, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO user_translate_config (user_id, enabled, mode, target_lang, aux_source, base_url, model, ciphertext, wrapped_key, key_id, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(user_id) DO UPDATE SET
 		   enabled = excluded.enabled,
 		   mode = excluded.mode,
 		   target_lang = excluded.target_lang,
+		   aux_source = excluded.aux_source,
 		   base_url = excluded.base_url,
 		   model = excluded.model,
 		   ciphertext = excluded.ciphertext,
 		   wrapped_key = excluded.wrapped_key,
 		   key_id = excluded.key_id,
 		   updated_at = excluded.updated_at`,
-		c.UserID, enabled, mode, c.TargetLang, c.BaseURL, c.Model, c.Ciphertext, c.WrappedKey, c.KeyID, now)
+		c.UserID, enabled, mode, c.TargetLang, auxSource, c.BaseURL, c.Model, c.Ciphertext, c.WrappedKey, c.KeyID, now)
+	return err
+}
+
+// SaveTranslateConfigKeepKey upserts the user's non-secret thinking-translation
+// settings without touching ciphertext, wrapped_key, or key_id on an existing
+// row so concurrent `corral rekey` writes are never reverted by a stale read.
+func (s *Store) SaveTranslateConfigKeepKey(ctx context.Context, c *TranslateConfig) error {
+	now := time.Now().Unix()
+	enabled := 0
+	if c.Enabled {
+		enabled = 1
+	}
+	mode := c.Mode
+	if mode != "summarize" {
+		mode = DefaultTranslateMode
+	}
+	auxSource := normalizeAuxSource(c.AuxSource)
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO user_translate_config (user_id, enabled, mode, target_lang, aux_source, base_url, model, ciphertext, wrapped_key, key_id, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, '', ?)
+		 ON CONFLICT(user_id) DO UPDATE SET
+		   enabled = excluded.enabled,
+		   mode = excluded.mode,
+		   target_lang = excluded.target_lang,
+		   aux_source = excluded.aux_source,
+		   base_url = excluded.base_url,
+		   model = excluded.model,
+		   updated_at = excluded.updated_at`,
+		c.UserID, enabled, mode, c.TargetLang, auxSource, c.BaseURL, c.Model, now)
 	return err
 }
 

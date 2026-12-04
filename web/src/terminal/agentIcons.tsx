@@ -40,6 +40,7 @@ const MARKS: Record<string, Mark> = {
   // shown here only to say which program runs.
   devin: { name: 'Devin', vb: '0 0 600 600', d: 'M38.3 201.7V77.6c0-5.5 3-10.5 7.7-13.3l107.5-62a15 15 0 0 1 15.3 0l107.5 62c4.7 2.8 7.6 7.8 7.6 13.3V141a62.4 62.4 0 0 0 92.4 53.3l55-31.7a15 15 0 0 1 15.2 0l107.5 62c4.7 2.8 7.7 7.9 7.7 13.3V362c0 5.5-3 10.5-7.7 13.3l-107.5 62a15 15 0 0 1-15.3 0L376.8 406a62.4 62.4 0 0 0-92.9 53.1v63.4c0 5.5-3 10.5-7.6 13.2l-107.5 62.1a15 15 0 0 1-15.3 0L46 535.7a15 15 0 0 1-7.7-13.3V398.3c0-5.5 3-10.5 7.7-13.3l107.5-62a15 15 0 0 1 15.3 0l55 31.8a62.4 62.4 0 0 0 92.3-54A66 66 0 0 0 285 246a62 62 0 0 0-61.2-.6l-55.2 32a15 15 0 0 1-15.3 0L45.9 214.9a15 15 0 0 1-7.6-13.2' },
   agy: { name: 'Antigravity', color: '#3186FF', d: AGY_MASK_D, even: true, multi: 'agy' },
+  pi: { name: 'pi', d: 'M3.5 6.1A1.6 1.6 0 0 1 5.1 4.5h13.8a1.6 1.6 0 0 1 0 3.2h-2.1v8.8c0 .9.4 1.3 1.2 1.3.4 0 .7-.1 1-.2a1.3 1.3 0 0 1 1 2.4c-.7.3-1.5.5-2.3.5-2.5 0-4.1-1.5-4.1-4.1V7.7h-3.4v10.2a1.6 1.6 0 0 1-3.2 0V7.7H5.1A1.6 1.6 0 0 1 3.5 6.1z' },
   qwen: { name: 'Qwen', color: '#615CED', d: 'M19.713 2.825h-5.907c0-.251-.066-.503-.196-.728L12.819.728A1.46 1.46 0 0 0 11.559 0h-1.58c-.52 0-1 .275-1.26.728l-2.42 4.19a1.45 1.45 0 0 0 0 1.453l.791 1.37c.26.448.74.727 1.26.727h11.36c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-.79-1.37a1.46 1.46 0 0 0-1.26-.728zM.195 9.905l2.951 5.115a1.46 1.46 0 0 0-.531.531l-.791 1.37a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h4.84c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451L5.086 7.083a1.46 1.46 0 0 0-1.26-.728h-1.58c-.52 0-1 .276-1.26.728l-.79 1.37a1.45 1.45 0 0 0 0 1.452m15.888 13.367 2.951-5.115c.217.125.469.196.728.196h1.582c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-2.42-4.191a1.46 1.46 0 0 0-1.259-.728h-1.582c-.52 0-1 .276-1.259.728l-5.678 9.838a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h1.582c.52 0 1-.275 1.26-.728z', even: true },
   cursor: { name: 'Cursor', d: 'M22.106 5.68L12.5.135a.998.998 0 00-.998 0L1.893 5.68a.84.84 0 00-.419.726v11.186c0 .3.16.577.42.727l9.607 5.547a.999.999 0 00.998 0l9.608-5.547a.84.84 0 00.42-.727V6.407a.84.84 0 00-.42-.726zm-.603 1.176L12.228 22.92c-.063.108-.228.064-.228-.061V12.34a.59.59 0 00-.295-.51l-9.11-5.26c-.107-.062-.063-.228.062-.228h18.55c.264 0 .428.286.296.514z', even: true },
 }
@@ -48,10 +49,11 @@ const MARKS: Record<string, Mark> = {
 // ("claude-code", "codex-cli").
 export function agentMark(program?: string): Mark | undefined {
   if (!program) return undefined
-  const p = program.toLowerCase()
+  const p = program.toLowerCase().trim()
   if (MARKS[p]) return MARKS[p]
   if (p.includes('antigravity')) return MARKS.agy
-  const k = Object.keys(MARKS).find((m) => p.includes(m))
+  if (/^pi(?:[-_]|$)/.test(p)) return MARKS.pi
+  const k = Object.keys(MARKS).find((m) => m !== 'pi' && p.includes(m))
   return k ? MARKS[k] : undefined
 }
 
@@ -144,15 +146,46 @@ export function ModelGlyph({ model, desc, size = 14, className = 'convo-model-ic
   )
 }
 
+// Small corner check or cross badge for ended/failed background tasks (commands and subagents).
+export function AgentIconBadge({ kind }: { kind: 'done' | 'failed' }) {
+  return (
+    <span className={'agent-icon-badge is-' + kind} aria-hidden="true">
+      {kind === 'failed' ? (
+        <svg viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+          <path d="M2.8 2.8L7.2 7.2M7.2 2.8L2.8 7.2" />
+        </svg>
+      ) : (
+        <svg viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M2.2 5.3L4.1 7.2L7.8 3.1" />
+        </svg>
+      )}
+    </span>
+  )
+}
+
 // bare: the mark alone, at the size given, with no tile behind it — as the
 // agents' list and the conversation's bar draw it (redesign 11-23); a tile
 // only where the mark stands by itself.
-export function AgentIcon({ program, size = 28, dot, bare }: { program?: string; size?: number; dot?: 'blocked' | 'working' | 'done' | 'bg' | 'failed' | 'stale'; bare?: boolean }) {
+export function AgentIcon({
+  program,
+  size = 28,
+  dot,
+  badge,
+  bare,
+  muted,
+}: {
+  program?: string
+  size?: number
+  dot?: 'blocked' | 'working' | 'done' | 'bg' | 'failed' | 'stale'
+  badge?: 'done' | 'failed'
+  bare?: boolean
+  muted?: boolean
+}) {
   const m = agentMark(program)
   const glyph = bare ? size : Math.round(size * 0.58)
   return (
     <span
-      className={'agent-icon' + (m?.color ? '' : ' is-plain') + (bare ? ' is-bare' : '')}
+      className={'agent-icon' + (m?.color ? '' : ' is-plain') + (bare ? ' is-bare' : '') + (muted ? ' is-muted' : '')}
       style={{ width: size, height: size, ['--agent-color' as string]: m?.color }}
       title={m?.name ?? program}
       {...(program ? { role: 'img', 'aria-label': m?.name ?? program } : { 'aria-hidden': true })}
@@ -162,7 +195,7 @@ export function AgentIcon({ program, size = 28, dot, bare }: { program?: string;
       ) : (
         <SquareTerminal size={glyph} strokeWidth={1.75} aria-hidden="true" />
       )}
-      {dot && <span className={'agent-icon-dot is-' + dot} />}
+      {badge ? <AgentIconBadge kind={badge} /> : dot && <span className={'agent-icon-dot is-' + dot} />}
     </span>
   )
 }

@@ -1,0 +1,13 @@
+────────────────────────────────────────────────────────────
+ Run this command?
+   touch /tmp/agy-narrow-60.txt
+
+ › 1. Yes
+   2. Yes, and always allow for commands that start with
+'touch /home/demo/projects/corral-gateway/internal/web/
+handlers/very-long-workspace-subdir/extra-nested-
+directory-level/target-config-folder/agy-narrow-60.txt'
+in this workspace
+   3. No
+
+ Esc to cancel

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { Unicode11Addon } from '@xterm/addon-unicode11'
@@ -9,9 +9,12 @@ import { isActiveTerminalStatus, setLeaveGuardTerminal } from '../leaveGuard'
 import { termScheme, usePrefs } from '../prefs'
 import { isCoarse } from '../components/ui'
 import { modalShown } from '../shown'
-import { darkTheme } from './themes'
+import { chromeVars, darkTheme } from './themes'
 import type { PanelLive } from './PanelWindow'
+import { PanelTouchKeys } from './panelTouchKeys'
 import { classifyPaneWsMessage } from './paneWsMsg'
+import { terminalCtrlEnterBytes } from './sendNowKeys'
+import { remeasureTerminalOnFontLoad } from './termFont'
 import { createTerminalKeyGate, isTerminalBeforeInput, paneFocusAction, shouldResizePty, type TermDims } from './termViewKeep'
 
 const FONT_STACK = "'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', monospace"
@@ -28,17 +31,6 @@ const PANEL_THEME = {
   cursorAccent: '#14161a',
 }
 
-const TOUCH_KEYS: [string, string, string][] = [
-  ['up', '↑', '\x1b[A'],
-  ['down', '↓', '\x1b[B'],
-  ['left', '←', '\x1b[D'],
-  ['right', '→', '\x1b[C'],
-  ['tab', 'Tab', '\t'],
-  ['space', 'Space', ' '],
-  ['enter', 'Enter', '\r'],
-  ['esc', 'Esc', '\x1b'],
-]
-
 // Live single-pane terminal backed by GET /api/sessions/{id}/pane-ws
 // (`herdr terminal attach <terminal_id> --takeover`). Gives Chat Mode's dock
 // and inline terminal panels the same WebSocket + PTY interactivity as the
@@ -46,6 +38,7 @@ const TOUCH_KEYS: [string, string, string][] = [
 export function PaneTerminal({
   sid,
   pane,
+  agent,
   active,
   live,
   fullAction,
@@ -56,6 +49,7 @@ export function PaneTerminal({
 }: {
   sid: string
   pane: string
+  agent?: string
   active: boolean
   live?: PanelLive
   fullAction?: () => void
@@ -66,7 +60,8 @@ export function PaneTerminal({
 }) {
   const prefs = usePrefs()
   // (The main view's colours: the person's terminal scheme, which follows the page's light or dark — read anew on each.)
-  const schemeId = live?.main ? termScheme().id : ''
+  const mainScheme = live?.main ? termScheme() : null
+  const schemeId = mainScheme ? mainScheme.id : ''
   const screenId = useId()
   const hostRef = useRef<HTMLDivElement>(null)
   const wsRef = useRef<WebSocket | null>(null)
@@ -84,6 +79,8 @@ export function PaneTerminal({
   onInputRef.current = onInput
   const liveRef = useRef(live)
   liveRef.current = live
+  const agentRef = useRef(agent)
+  agentRef.current = agent
   const activeRef = useRef(active)
   activeRef.current = active
   const prevActiveRef = useRef(false)
@@ -127,7 +124,7 @@ export function PaneTerminal({
       for (let off = 0; off < encoded.byteLength; off += MAX_INPUT_CHUNK) {
         ws.send(encoded.subarray(off, Math.min(off + MAX_INPUT_CHUNK, encoded.byteLength)))
       }
-      if (s.includes('\r') || s.includes('\x1b') || s.includes('\x03') || s.includes('\x7f')) scheduleSettle()
+      if (s.includes('\r') || s.includes('\x1b') || s.includes('\x03') || s.includes('\x7f') || s.includes('\x18\x13')) scheduleSettle()
     },
     [scheduleSettle],
   )
@@ -172,6 +169,24 @@ export function PaneTerminal({
 
     const keyGate = createTerminalKeyGate()
     term.attachCustomKeyEventHandler((e) => {
+      if (e.type === 'keydown' && !e.isComposing) {
+        const sendNowBytes = terminalCtrlEnterBytes({
+          key: e.key,
+          ctrlKey: e.ctrlKey,
+          altKey: e.altKey,
+          metaKey: e.metaKey,
+          shiftKey: e.shiftKey,
+          keysApart: null,
+          claudeFocused: agentRef.current === 'claude',
+        })
+        if (sendNowBytes) {
+          e.preventDefault()
+          e.stopPropagation()
+          onInputRef.current?.()
+          sendBytesRef.current(sendNowBytes)
+          return false
+        }
+      }
       if (e.type === 'keydown' && e.key === 'Enter' && e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
         e.preventDefault()
         e.stopPropagation()
@@ -214,6 +229,13 @@ export function PaneTerminal({
     termRef.current = term
     fitRef.current = fit
     syncFit(false)
+    const stopFontWatch = remeasureTerminalOnFontLoad(
+      term,
+      FONT_STACK,
+      fontSize,
+      () => termRef.current === term,
+      () => syncFit(true),
+    )
 
     const act = paneFocusAction({
       active: activeRef.current,
@@ -235,6 +257,7 @@ export function PaneTerminal({
     ro.observe(el)
 
     return () => {
+      stopFontWatch()
       clearTimeout(fitTimer)
       ro.disconnect()
       keyGate.reset()
@@ -481,7 +504,7 @@ export function PaneTerminal({
         </div>
       )}
       {/* (The main view's ground in its scheme's colour, round its rows: no band of the page's round it.) */}
-      <div className="convo-pty-wrap" style={live?.main ? { background: termScheme().theme.background } : undefined}>
+      <div className="convo-pty-wrap" style={mainScheme ? { background: mainScheme.theme.background } : undefined}>
         <div
           ref={hostRef}
           className="convo-pty-term"
@@ -526,23 +549,15 @@ export function PaneTerminal({
         </div>
       )}
       {keyBar && (
-        <div className="convo-panelwin-keys">
-          {TOUCH_KEYS.map(([k, label, seq]) => (
-            <button
-              key={k}
-              type="button"
-              className="convo-panelwin-key"
-              onClick={() => {
-                onInputRef.current?.()
-                sendBytes(seq)
-              }}
-              aria-label={t('panel.sendKey', { key: label, who })}
-              title={t('panel.sendKey', { key: label, who })}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+        <PanelTouchKeys
+          who={who}
+          dark={mainScheme ? mainScheme.dark : true}
+          chromeStyle={mainScheme ? (chromeVars(mainScheme) as CSSProperties) : undefined}
+          onPress={(_k, seq) => {
+            onInputRef.current?.()
+            sendBytes(seq)
+          }}
+        />
       )}
     </div>
   )

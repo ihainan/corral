@@ -31,7 +31,8 @@ type Parser interface {
 
 // New is the parser for an agent's log: "codex", "opencode" (its session's
 // rows, see OpenCode), "agy" (Antigravity CLI's full transcript), "devin"
-// (Devin CLI's messages, as read from its database: see Devin), else Claude Code's.
+// (Devin CLI's messages, as read from its database: see Devin), "pi" (pi
+// coding agent's JSONL session tree: see Pi), else Claude Code's.
 func New(agent string) Parser {
 	switch agent {
 	case "codex":
@@ -42,6 +43,8 @@ func New(agent string) Parser {
 		return NewAgy()
 	case "devin":
 		return NewDevin()
+	case "pi":
+		return NewPi()
 	}
 	return NewClaude()
 }
@@ -174,15 +177,98 @@ type Running struct {
 	Note string `json:"note,omitempty"` // the latest it has said of itself, if any
 	// Of a command: the whole of it, and the file its output goes to (as
 	// Claude Code said when it set it going), to be looked at.
-	Cmd    string `json:"cmd,omitempty"`
-	CmdCut bool   `json:"cmd_cut,omitempty"` // true when Cmd was truncated/incomplete (disables synthetic CLI upgrade)
-	Out    string `json:"out,omitempty"`
+	Cmd       string `json:"cmd,omitempty"`
+	CmdCut    bool   `json:"cmd_cut,omitempty"` // true when Cmd was truncated/incomplete (disables synthetic CLI upgrade)
+	Cwd       string `json:"cwd,omitempty"`     // working directory recorded in the conversation log when started
+	Out       string `json:"out,omitempty"`
+	Output    string `json:"output,omitempty"`     // recent output captured from the conversation log (e.g. BashOutput/TaskOutput)
+	OutputCut bool   `json:"output_cut,omitempty"` // true when Output was truncated to its tail
 	// Of a background command recognized as a known agent CLI (agy, claude,
 	// codex): the CLI kind and the parent background task ID it came from.
 	Agent string `json:"agent,omitempty"`
 	Task  string `json:"task,omitempty"`
 
 	until time.Time // (a Monitor's: past this it has run out of time; zero: none)
+}
+
+// EndedCmd is metadata for a background command recorded in the conversation
+// log that has finished (reported via <task-notification>, TaskStop, or
+// task_status). Kept strictly from the already-read conversation log without
+// output body text.
+type EndedCmd struct {
+	ID      string `json:"id"`
+	What    string `json:"what"`
+	Time    string `json:"ts,omitempty"`
+	EndedAt string `json:"ended_at,omitempty"`
+	Status  string `json:"status,omitempty"` // "done", "failed", "stopped"
+	Code    *int   `json:"code,omitempty"`
+	Cmd     string `json:"cmd,omitempty"`
+	CmdCut  bool   `json:"cmd_cut,omitempty"`
+	Cwd     string `json:"cwd,omitempty"`
+	Out     string `json:"out,omitempty"`
+}
+
+// EndedCmds returns recently finished background command metadata parsed from
+// p's conversation log. Only Claude (*Claude) currently provides EndedCmds;
+// other parsers (such as Codex and Antigravity) return nil.
+func EndedCmds(p Parser) []EndedCmd {
+	if ep, ok := p.(interface{ EndedCmds() []EndedCmd }); ok {
+		return ep.EndedCmds()
+	}
+	return nil
+}
+
+// AssistantReply holds the text and timestamp of the latest assistant reply
+// scanned from the tail of a parser without copying the full entry history.
+type AssistantReply struct {
+	Text string
+	Time string
+}
+
+// LastAssistantReply scans backwards from the newest entry in p up to the most
+// recent non-gone user entry and returns the latest non-empty assistant text
+// reply, cloning only that single reply's text and timestamp.
+func LastAssistantReply(p Parser) (AssistantReply, bool) {
+	if p == nil {
+		return AssistantReply{}, false
+	}
+	if lp, ok := p.(interface{ LastAssistantReply() (AssistantReply, bool) }); ok {
+		return lp.LastAssistantReply()
+	}
+	entries := p.Since(0)
+	ptrs := make([]*Entry, len(entries))
+	for i := range entries {
+		ptrs[i] = &entries[i]
+	}
+	return lastAssistantReply(ptrs)
+}
+
+func lastAssistantReply(entries []*Entry) (AssistantReply, bool) {
+	for i := len(entries) - 1; i >= 0; i-- {
+		e := entries[i]
+		if e == nil || e.Gone {
+			continue
+		}
+		if e.Role == RoleUser {
+			return AssistantReply{}, false
+		}
+		if e.Role != RoleAssistant {
+			continue
+		}
+		var parts []string
+		for _, part := range e.Parts {
+			if part.Kind == KindText && strings.TrimSpace(part.Text) != "" {
+				parts = append(parts, strings.Clone(part.Text))
+			}
+		}
+		if len(parts) > 0 {
+			return AssistantReply{
+				Text: strings.Join(parts, " "),
+				Time: strings.Clone(e.Time),
+			}, true
+		}
+	}
+	return AssistantReply{}, false
 }
 
 type Part struct {
@@ -211,6 +297,7 @@ type Shell struct {
 	Truncated bool   `json:"truncated,omitempty"`
 	Err       string `json:"err,omitempty"`
 	ErrCut    bool   `json:"err_cut,omitempty"`
+	ExitCode  *int   `json:"exit_code,omitempty"`
 }
 
 // Event is something that happened to the session itself, not said by
@@ -252,6 +339,7 @@ type Event struct {
 	// (task) what it was ("cmd", "agent", "monitor"), how it ended
 	// ("done", "failed", "stopped", "waiting") and its exit code, if said.
 	Task   string `json:"task,omitempty"`
+	TaskID string `json:"task_id,omitempty"`
 	Status string `json:"status,omitempty"`
 	Code   *int   `json:"code,omitempty"`
 }
@@ -471,7 +559,14 @@ const (
 // empty (zero) until a row says it.
 type Meta struct {
 	Model string `json:"model,omitempty"` // the model's id, as the API named it
-	Mode  string `json:"mode,omitempty"`  // the permission mode: default, acceptEdits, plan, auto, ...
+	// ModelName is an optional human-readable display name for Model (e.g.
+	// OpenCode's catalog name "Kimi K3" for "opencode-go/kimi-k3").
+	ModelName string `json:"model_name,omitempty"`
+	// ModelSource says where Model came from before the first message is logged:
+	// "screen" (live terminal UI) or "cmdline" (process argv). Empty once
+	// recorded in the log.
+	ModelSource string `json:"model_source,omitempty"`
+	Mode        string `json:"mode,omitempty"` // the permission mode: default, acceptEdits, plan, auto, ...
 	// Collab: (Codex) its collaboration mode, "default" or "plan" (Shift+Tab
 	// in its terminal, /plan): apart from Mode, its approval policy.
 	Collab string `json:"collab,omitempty"`
@@ -563,11 +658,13 @@ func (q *Quota) withOlder(older *Quota) *Quota {
 	return &n
 }
 
-// Cost is a cost-state row of Claude Code's: what the session used so far.
-// USD is Claude Code's own estimate, at list prices.
+// Cost is what the session used so far: Claude Code's USD estimate (cost-state),
+// or Devin CLI's ACU and credits totals from sessions.metadata.
 type Cost struct {
-	USD     float64 `json:"usd"`
-	Unknown bool    `json:"unknown,omitempty"` // some model's price not known: USD short of it
+	USD     float64  `json:"usd"`
+	ACU     *float64 `json:"acu,omitempty"`
+	Credits *float64 `json:"credits,omitempty"`
+	Unknown bool     `json:"unknown,omitempty"` // some model's price not known: USD short of it
 	Added   int64   `json:"added,omitempty"`   // lines
 	Removed int64   `json:"removed,omitempty"`
 	APIMs   int64   `json:"api_ms,omitempty"` // time waiting on the API
@@ -602,6 +699,28 @@ type ModelCost struct {
 }
 
 const maxCostModels = 8
+
+// maxBgOutput is the byte cap for recent background command output captured
+// directly from conversation log entries (e.g. BashOutput / TaskOutput).
+const maxBgOutput = 16 << 10
+
+// tailCut keeps at most max bytes from the end of s, aligned to a UTF-8 rune
+// boundary (and a line boundary when one appears in the first half).
+func tailCut(s string, max int) (string, bool) {
+	if len(s) <= max {
+		return strings.Clone(s), false
+	}
+	from := len(s) - max
+	if from > 0 && s[from-1] != '\n' {
+		if j := strings.IndexByte(s[from:], '\n'); j >= 0 && j < max/2 && from+j+1 < len(s) {
+			from += j + 1
+		}
+	}
+	for from < len(s) && !utf8.RuneStart(s[from]) {
+		from++
+	}
+	return strings.Clone(s[from:]), true
+}
 
 // Task is one item of the agent's task list (TodoWrite, or TaskCreate and
 // TaskUpdate), as it stands.

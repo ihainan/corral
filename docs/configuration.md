@@ -10,10 +10,24 @@ All runtime configuration is supplied through environment variables. Only `CORRA
 |---|---|---|
 | `CORRAL_PUBLIC_URL` | (required) | Absolute `http://` or `https://` URL users open (for example `https://ssh.example.com`). Used for origin checks, cookies, setup links, and forwarded-port authentication. |
 | `CORRAL_EXTRA_URLS` | — | Additional URLs for the same site, comma-separated (for example an external domain alongside an internal one). Must use the same scheme as `CORRAL_PUBLIC_URL`, have no path/query/fragment/credentials, use ASCII (`xn--`) hostnames, and not fall under `CORRAL_FORWARD_DOMAIN`. Passes origin checks. Invite links follow the domain they were created from; forwarded ports and VS Code stay on `CORRAL_PUBLIC_URL`. Each domain has its own sign-in cookie. |
-| `CORRAL_MASTER_KEY` / `CORRAL_MASTER_KEY_FILE` | (required) | 32 random bytes, base64-encoded (generate with `corral genkey`). Encrypts stored SSH credentials and translation API keys. If both are set, `CORRAL_MASTER_KEY_FILE` wins. |
+| `CORRAL_MASTER_KEY` / `CORRAL_MASTER_KEY_FILE` | (required) | 32 random bytes, base64-encoded (generate with `corral genkey`). Encrypts stored SSH credentials, TOTP secrets, and translation API keys. If both are set, `CORRAL_MASTER_KEY_FILE` wins. The gateway refuses to start if missing. |
+| `CORRAL_MASTER_KEY_PREVIOUS` / `CORRAL_MASTER_KEY_PREVIOUS_FILE` | — | Optional previous master key (32 random bytes, base64-encoded, must differ from `CORRAL_MASTER_KEY`) used during key rotation. Decryption selects the matching key by each secret's stored `key_id` (falling back to any other configured key only if the `key_id` does not match); new writes always use `CORRAL_MASTER_KEY`. If both are set, `CORRAL_MASTER_KEY_PREVIOUS_FILE` wins. |
 | `CORRAL_LISTEN` | `127.0.0.1:8080` (`0.0.0.0:8080` in the container image) | TCP address the HTTP server binds to. |
 | `CORRAL_DATA_DIR` | `./data` (`/data` in the container image) | Directory storing the SQLite database and session recordings. Created with mode `0700` if missing. |
 | `CORRAL_DEFAULT_LANGUAGE` | browser language (`en` for webhooks) | Default UI language (`zh-CN` or `en`) for users who have not selected one, and language used for webhook notifications. |
+
+### Rotating the master key
+
+All stored SSH credentials, two-step authenticator (TOTP) secrets, and thinking-translation API keys are envelope-encrypted with `CORRAL_MASTER_KEY`. To rotate to a new master key without invalidating stored secrets:
+
+1. Generate a new key: `corral genkey`.
+2. Set `CORRAL_MASTER_KEY_PREVIOUS` (or `CORRAL_MASTER_KEY_PREVIOUS_FILE`) to the **current** master key.
+3. Set `CORRAL_MASTER_KEY` (or `CORRAL_MASTER_KEY_FILE`) to the **new** master key.
+4. Restart the gateway so it reads both keys (new secrets are encrypted with the new key; existing secrets remain readable via the previous key).
+5. Run `corral rekey` with the same `CORRAL_DATA_DIR`, `CORRAL_MASTER_KEY` (or `_FILE`), and `CORRAL_MASTER_KEY_PREVIOUS` (or `_FILE`). The command re-encrypts each secret in its own transaction with the current master key, performs a final verification scan, prints `processed`, `rekeyed`, `skipped`, `failed`, and `remaining` counts (never plaintext or key material), exits non-zero if `failed > 0` or `remaining > 0`, and is safe to re-run if interrupted.
+6. Only once `corral rekey` completes with `failed=0 remaining=0`, unset `CORRAL_MASTER_KEY_PREVIOUS` / `CORRAL_MASTER_KEY_PREVIOUS_FILE` and restart the gateway.
+
+If any stored secret cannot be decrypted by either key, the gateway still starts, logs one warning per unreadable secret (without plaintext), and marks affected hosts in the UI so users can re-enter their credentials.
 
 ## Network access and proxies
 
@@ -68,6 +82,14 @@ All runtime configuration is supplied through environment variables. Only `CORRA
 | `CORRAL_CORRALD_DIR` | `corrald/` next to the `corral` executable (`/usr/local/share/corral/corrald` in the container image) | Directory containing `linux-amd64/corrald` and `linux-arm64/corrald` (and optionally `manifest.json`). If missing or unreadable, the host helper daemon feature is disabled and Corral uses SSH exec and SFTP directly. |
 | `CORRAL_GATEWAY_ID` | hostname of `CORRAL_PUBLIC_URL` | Stable gateway identifier written into per-host `corrald` authorization bindings. Set explicitly if the gateway's public hostname may change while keeping existing host authorizations. |
 | `CORRAL_CORRALD_DISABLED` | `off` | Administrator kill-switch (`on`/`true`/`1` or `off`/`false`/`0`) that disables installing or using `corrald` across all hosts. |
+
+## Bundled `herdr` installer
+
+See [One-click `herdr` installation](herdr-install.md) for bundled versions, SHA-256 verification, install paths, and uninstallation.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CORRAL_HERDR_DIR` | `herdr/` next to the `corral` executable (`/usr/local/share/corral/herdr` in the container image) | Directory containing `<os>-<arch>/herdr` binaries (`linux-amd64`, `linux-arm64`, `darwin-amd64`, `darwin-arm64`) and `version.json`. If missing or empty, one-click installation falls back to manual install instructions. |
 
 ## Single sign-on
 

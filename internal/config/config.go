@@ -5,6 +5,7 @@
 package config
 
 import (
+	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -31,7 +32,8 @@ type Config struct {
 	// setup link, forwarded ports, VS Code) still use PublicURL.
 	ExtraOrigins []string
 
-	MasterKey []byte
+	MasterKey         []byte
+	PreviousMasterKey []byte
 
 	// OIDC: single sign-on with one OpenID Connect provider (nil: none).
 	OIDC *OIDCConfig
@@ -89,6 +91,39 @@ type Config struct {
 	GatewayID               string
 	CorraldAdminDisabled    bool
 	CorraldAdminDisabledEnv bool // true when CORRAL_CORRALD_DISABLED was explicitly set in env
+
+	// Bundled herdr binaries directory for one-click host installation
+	// (<os>-<arch>/herdr, default: herdr/ beside the executable).
+	HerdrDir string
+
+	// Organization-level auxiliary model (shared across side-channel tasks such as
+	// thinking translation/summarization and future session naming/voice cleanup).
+	AuxLLMBaseURL               string
+	AuxLLMModel                 string
+	AuxLLMAPIKey                string
+	AuxLLMAllowUser             bool
+	AuxLLMThoughtDefaultEnabled bool
+	AuxLLMThoughtDefaultMode    string
+	AuxLLMThoughtDefaultLang    string
+
+	// EnvSet records environment variable names that were explicitly set to a
+	// non-empty value when Load() ran. Settings locked by deployment config
+	// cannot be overridden from the admin UI.
+	EnvSet map[string]bool
+}
+
+// IsEnvSet reports whether envName was explicitly set in the process environment.
+func (c *Config) IsEnvSet(envName string) bool {
+	if c == nil {
+		return false
+	}
+	if c.EnvSet != nil && c.EnvSet[envName] {
+		return true
+	}
+	if envName == "CORRAL_CORRALD_DISABLED" && c.CorraldAdminDisabledEnv {
+		return true
+	}
+	return false
 }
 
 const (
@@ -306,13 +341,48 @@ const (
 
 func Load() (*Config, error) {
 	c := &Config{
-		Listen:             env("CORRAL_LISTEN", "127.0.0.1:8080"),
-		DataDir:            env("CORRAL_DATA_DIR", "./data"),
-		DefaultLanguage:    env("CORRAL_DEFAULT_LANGUAGE", ""), // "": each browser's own language
-		ForwardDomain:      strings.TrimPrefix(strings.ToLower(env("CORRAL_FORWARD_DOMAIN", "")), "."),
-		MaxSessionsPerUser: 20,
-		SSHMaxSessions:     9,
-		UploadMaxBytes:     100 << 20,
+		Listen:                   env("CORRAL_LISTEN", "127.0.0.1:8080"),
+		DataDir:                  env("CORRAL_DATA_DIR", "./data"),
+		DefaultLanguage:          env("CORRAL_DEFAULT_LANGUAGE", ""), // "": each browser's own language
+		ForwardDomain:            strings.TrimPrefix(strings.ToLower(env("CORRAL_FORWARD_DOMAIN", "")), "."),
+		MaxSessionsPerUser:       20,
+		SSHMaxSessions:           9,
+		UploadMaxBytes:           100 << 20,
+		AuxLLMAllowUser:          true,
+		AuxLLMThoughtDefaultMode: "translate",
+		AuxLLMThoughtDefaultLang: "zh-CN",
+		EnvSet:                   map[string]bool{},
+	}
+	for _, k := range []string{
+		"CORRAL_RECORDING",
+		"CORRAL_RECORDING_DAYS",
+		"CORRAL_RECORDING_MAX_MB",
+		"CORRAL_UPLOAD_MAX_MB",
+		"CORRAL_MAX_SESSIONS_PER_USER",
+		"CORRAL_SSH_MAX_SESSIONS",
+		"CORRAL_DETACH_TIMEOUT",
+		"CORRAL_LOGIN_IDLE_TIMEOUT",
+		"CORRAL_LOGIN_MAX_AGE",
+		"CORRAL_DEFAULT_LANGUAGE",
+		"CORRAL_CODE_SERVER",
+	} {
+		if v, ok := os.LookupEnv(k); ok && v != "" {
+			c.EnvSet[k] = true
+		}
+	}
+	for _, k := range []string{
+		"CORRAL_CORRALD_DISABLED",
+		"CORRAL_AUX_LLM_BASE_URL",
+		"CORRAL_AUX_LLM_MODEL",
+		"CORRAL_AUX_LLM_API_KEY",
+		"CORRAL_AUX_LLM_ALLOW_USER",
+		"CORRAL_AUX_LLM_THOUGHT_DEFAULT_ENABLED",
+		"CORRAL_AUX_LLM_THOUGHT_DEFAULT_MODE",
+		"CORRAL_AUX_LLM_THOUGHT_DEFAULT_LANG",
+	} {
+		if raw, ok := os.LookupEnv(k); ok && strings.TrimSpace(raw) != "" {
+			c.EnvSet[k] = true
+		}
 	}
 
 	raw := env("CORRAL_PUBLIC_URL", "")
@@ -353,6 +423,12 @@ func Load() (*Config, error) {
 
 	if c.MasterKey, err = loadMasterKey(); err != nil {
 		return nil, err
+	}
+	if c.PreviousMasterKey, err = loadPreviousMasterKey(); err != nil {
+		return nil, err
+	}
+	if len(c.PreviousMasterKey) > 0 && subtle.ConstantTimeCompare(c.MasterKey, c.PreviousMasterKey) == 1 {
+		return nil, errors.New("CORRAL_MASTER_KEY_PREVIOUS must differ from CORRAL_MASTER_KEY: previous master key is identical to current master key")
 	}
 
 	// (Blank, as unset: not a list that allows nothing.)
@@ -409,6 +485,9 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	if err := c.loadCorrald(); err != nil {
+		return nil, err
+	}
+	if err := c.loadAuxLLM(); err != nil {
 		return nil, err
 	}
 	if v := env("CORRAL_UPLOAD_MAX_MB", ""); v != "" {
@@ -561,6 +640,62 @@ func loadMasterKey() ([]byte, error) {
 	return key, nil
 }
 
+// loadPreviousMasterKey loads the optional previous master key used during
+// master key rotation (CORRAL_MASTER_KEY_PREVIOUS or CORRAL_MASTER_KEY_PREVIOUS_FILE).
+// Symmetric with loadMasterKey: if both are set, the file wins.
+func loadPreviousMasterKey() ([]byte, error) {
+	val := os.Getenv("CORRAL_MASTER_KEY_PREVIOUS")
+	fromFile := false
+	if path := os.Getenv("CORRAL_MASTER_KEY_PREVIOUS_FILE"); path != "" {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("CORRAL_MASTER_KEY_PREVIOUS_FILE: %w", err)
+		}
+		val = strings.TrimSpace(string(b))
+		fromFile = true
+	}
+	if val == "" {
+		if fromFile {
+			return nil, errors.New("CORRAL_MASTER_KEY_PREVIOUS_FILE is empty; must contain 32 bytes, base64-encoded")
+		}
+		return nil, nil
+	}
+	key, err := base64.StdEncoding.DecodeString(val)
+	if err != nil || len(key) != 32 {
+		return nil, errors.New("CORRAL_MASTER_KEY_PREVIOUS must be exactly 32 bytes, base64-encoded")
+	}
+	return key, nil
+}
+
+// RekeyConfig holds the minimal configuration needed by `corral rekey`
+// (data directory + current and optional previous master keys).
+type RekeyConfig struct {
+	DataDir           string
+	MasterKey         []byte
+	PreviousMasterKey []byte
+}
+
+// LoadRekey loads only CORRAL_DATA_DIR and the master key variables so
+// `corral rekey` can run without requiring web-server settings like CORRAL_PUBLIC_URL.
+func LoadRekey() (*RekeyConfig, error) {
+	mk, err := loadMasterKey()
+	if err != nil {
+		return nil, err
+	}
+	prev, err := loadPreviousMasterKey()
+	if err != nil {
+		return nil, err
+	}
+	if len(prev) > 0 && subtle.ConstantTimeCompare(mk, prev) == 1 {
+		return nil, errors.New("CORRAL_MASTER_KEY_PREVIOUS must differ from CORRAL_MASTER_KEY: previous master key is identical to current master key")
+	}
+	return &RekeyConfig{
+		DataDir:           env("CORRAL_DATA_DIR", "./data"),
+		MasterKey:         mk,
+		PreviousMasterKey: prev,
+	}, nil
+}
+
 func parsePrefixes(s string) ([]netip.Prefix, error) {
 	var out []netip.Prefix
 	for _, part := range strings.Split(s, ",") {
@@ -644,6 +779,14 @@ func (c *Config) loadCorrald() error {
 			c.CorraldDir = "corrald"
 		}
 	}
+	c.HerdrDir = env("CORRAL_HERDR_DIR", "")
+	if c.HerdrDir == "" {
+		if exe, err := os.Executable(); err == nil {
+			c.HerdrDir = filepath.Join(filepath.Dir(exe), "herdr")
+		} else {
+			c.HerdrDir = "herdr"
+		}
+	}
 	c.GatewayID = strings.TrimSpace(env("CORRAL_GATEWAY_ID", ""))
 	if c.GatewayID == "" && c.PublicURL != nil {
 		c.GatewayID = c.PublicURL.Hostname()
@@ -663,4 +806,102 @@ func (c *Config) loadCorrald() error {
 		c.CorraldAdminDisabled = false
 	}
 	return nil
+}
+
+func (c *Config) loadAuxLLM() error {
+	if raw := strings.TrimSpace(os.Getenv("CORRAL_AUX_LLM_BASE_URL")); raw != "" {
+		if len(raw) > 512 {
+			return fmt.Errorf("CORRAL_AUX_LLM_BASE_URL must be at most 512 characters")
+		}
+		if strings.ContainsAny(raw, "?#") {
+			return fmt.Errorf("CORRAL_AUX_LLM_BASE_URL must not include query string or fragment, got %q", raw)
+		}
+		u, err := url.Parse(raw)
+		scheme := ""
+		if u != nil {
+			scheme = strings.ToLower(u.Scheme)
+		}
+		if err != nil || (scheme != "http" && scheme != "https") || u.Host == "" || u.Hostname() == "" || u.User != nil {
+			return fmt.Errorf("CORRAL_AUX_LLM_BASE_URL must be an http(s) URL without embedded credentials, got %q", raw)
+		}
+		if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+			return fmt.Errorf("CORRAL_AUX_LLM_BASE_URL must not include query string or fragment, got %q", raw)
+		}
+		hostname := strings.ToLower(u.Hostname())
+		if strings.Contains(hostname, "%") {
+			return fmt.Errorf("CORRAL_AUX_LLM_BASE_URL host must not contain an IPv6 zone identifier, got %q", raw)
+		}
+		port := u.Port()
+		if port != "" {
+			n, perr := strconv.Atoi(port)
+			if perr != nil || n < 1 || n > 65535 {
+				return fmt.Errorf("CORRAL_AUX_LLM_BASE_URL has invalid port %q", port)
+			}
+			if (scheme == "http" && n == 80) || (scheme == "https" && n == 443) {
+				port = ""
+			} else {
+				port = strconv.Itoa(n)
+			}
+		}
+		host := hostname
+		if strings.Contains(hostname, ":") {
+			host = "[" + hostname + "]"
+		}
+		if port != "" {
+			host += ":" + port
+		}
+		c.AuxLLMBaseURL = scheme + "://" + host + strings.TrimRight(u.EscapedPath(), "/")
+	}
+	if raw := strings.TrimSpace(os.Getenv("CORRAL_AUX_LLM_MODEL")); raw != "" {
+		if len(raw) > 128 {
+			return fmt.Errorf("CORRAL_AUX_LLM_MODEL must be at most 128 characters")
+		}
+		c.AuxLLMModel = raw
+	}
+	if raw := strings.TrimSpace(os.Getenv("CORRAL_AUX_LLM_API_KEY")); raw != "" {
+		if len(raw) > 4096 {
+			return fmt.Errorf("CORRAL_AUX_LLM_API_KEY is too long")
+		}
+		c.AuxLLMAPIKey = raw
+	}
+	if raw := strings.TrimSpace(os.Getenv("CORRAL_AUX_LLM_ALLOW_USER")); raw != "" {
+		v, ok := parseEnvBool(raw)
+		if !ok {
+			return fmt.Errorf("CORRAL_AUX_LLM_ALLOW_USER must be on/off or true/false, got %q", raw)
+		}
+		c.AuxLLMAllowUser = v
+	}
+	if raw := strings.TrimSpace(os.Getenv("CORRAL_AUX_LLM_THOUGHT_DEFAULT_ENABLED")); raw != "" {
+		v, ok := parseEnvBool(raw)
+		if !ok {
+			return fmt.Errorf("CORRAL_AUX_LLM_THOUGHT_DEFAULT_ENABLED must be on/off or true/false, got %q", raw)
+		}
+		c.AuxLLMThoughtDefaultEnabled = v
+	}
+	if raw := strings.TrimSpace(os.Getenv("CORRAL_AUX_LLM_THOUGHT_DEFAULT_MODE")); raw != "" {
+		if raw != "translate" && raw != "summarize" {
+			return fmt.Errorf("CORRAL_AUX_LLM_THOUGHT_DEFAULT_MODE must be translate or summarize, got %q", raw)
+		}
+		c.AuxLLMThoughtDefaultMode = raw
+	}
+	if raw := strings.TrimSpace(os.Getenv("CORRAL_AUX_LLM_THOUGHT_DEFAULT_LANG")); raw != "" {
+		switch raw {
+		case "zh-CN", "zh-TW", "en", "ja", "ko", "fr", "de", "es":
+			c.AuxLLMThoughtDefaultLang = raw
+		default:
+			return fmt.Errorf("CORRAL_AUX_LLM_THOUGHT_DEFAULT_LANG unsupported language %q", raw)
+		}
+	}
+	return nil
+}
+
+func parseEnvBool(raw string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "on", "true", "1", "yes":
+		return true, true
+	case "off", "false", "0", "no":
+		return false, true
+	default:
+		return false, false
+	}
 }

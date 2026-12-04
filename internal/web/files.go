@@ -739,7 +739,7 @@ func (s *Server) paneCwd(ctx context.Context, sess *term.Session, pane string) (
 
 func (s *Server) paneCwdInteractive(ctx context.Context, sess *term.Session, pane string, interactive bool) (string, error) {
 	cwd := ""
-	switch sess.Persistence {
+	switch sess.CurrentPersistence() {
 	case "tmux":
 		// (A pane of its own named — the conversation's, "%3" — that pane's, where it is
 		// of this session; none: its active one. Never another's for it: review 11-15.)
@@ -1097,7 +1097,7 @@ func (s *Server) apiFilesUpload(w http.ResponseWriter, r *http.Request) {
 			mode = 0o644
 		}
 	}
-	limit := s.cfg.UploadMaxBytes
+	limit := s.sysSettings.UploadMaxBytes()
 	var written int64
 	err = f.Chmod(0o600)
 	if err == nil {
@@ -1331,7 +1331,7 @@ func geminiCommandLine(args string) bool {
 func (s *Server) pathPrefix(ctx context.Context, sess *term.Session) string {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	switch sess.Persistence {
+	switch sess.CurrentPersistence() {
 	case "herdr":
 		socket := s.herdrSocks.get(sess.ID)
 		if socket == "" {

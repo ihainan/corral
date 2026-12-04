@@ -10,7 +10,9 @@ import { whenText } from './pageText'
 import {
   formatCooldownShort,
   formatCreditsAmount,
+  formatRefreshWaitButton,
   formatResetCountdown,
+  hasRefreshingSubscriptions,
   isSubscriptionStale,
   isSubscriptionUnfetched,
   providerDisplayName,
@@ -18,6 +20,7 @@ import {
   refreshCooldownRemaining,
   scopedAllowancePct,
   sortSubscriptions,
+  startSubscriptionRefreshPoll,
   subscriptionCreditsState,
   subscriptionHostsSummary,
   subscriptionRefreshErrorKey,
@@ -142,6 +145,8 @@ function SubscriptionCard({
   const plan = quotaPlanLabel(item.plan || item.quota.plan)
   const hosts = subscriptionHostsSummary(item)
   const cooldownLeft = refreshCooldownRemaining(item.next_refresh_at, nowSec)
+  const isUpdating = !!item.refreshing
+  const showCooldown = !isUpdating && cooldownLeft > 0
   const scopedWeekly = validWeeklyScoped(item.quota.weekly_scoped)
   const hasGroups = (item.quota.groups?.length ?? 0) > 0
   const hasWindows =
@@ -171,7 +176,7 @@ function SubscriptionCard({
                 </span>
               )}
             </div>
-            {item.account_label && <span className="subs-account">{item.account_label}</span>}
+            {item.provider !== 'devin' && item.account_label && <span className="subs-account">{item.account_label}</span>}
           </div>
         </div>
         <div className="subs-act">
@@ -183,13 +188,17 @@ function SubscriptionCard({
             <button
               type="button"
               className="btn btn-sm subs-refresh-btn"
-              disabled={refreshing || !item.can_refresh || cooldownLeft > 0}
+              disabled={refreshing || isUpdating || !item.can_refresh || cooldownLeft > 0}
               title={
                 !item.can_refresh
                   ? t('subs.hostOfflineHint')
-                  : cooldownLeft > 0
-                    ? t('subs.cooldownWait', { d: formatCooldownShort(cooldownLeft, lang) })
-                    : t('subs.refreshTip')
+                  : isUpdating
+                    ? t('subs.updating')
+                    : showCooldown
+                      ? t('subs.cooldownWait', { d: formatCooldownShort(cooldownLeft, lang) })
+                      : item.provider === 'agy'
+                        ? t('subs.refreshTipAgy')
+                        : t('subs.refreshTip')
               }
               onClick={() => onRefresh(item)}
             >
@@ -197,8 +206,8 @@ function SubscriptionCard({
               <span>
                 {refreshing
                   ? t('subs.refreshing')
-                  : cooldownLeft > 0
-                    ? formatCooldownShort(cooldownLeft, lang)
+                  : showCooldown
+                    ? formatRefreshWaitButton(cooldownLeft, lang)
                     : t('subs.refresh')}
               </span>
             </button>
@@ -243,6 +252,12 @@ function SubscriptionCard({
         <span className="subs-meta" title={updatedTitle || undefined}>
           {unfetched ? t('subs.notRefreshedYet') : t('subs.updatedAt', { at: updatedWhen })}
         </span>
+        {isUpdating && (
+          <span className="subs-meta subs-updating" role="status">
+            <RefreshCw size={12} className="spin" aria-hidden="true" />
+            <span>{t('subs.updating')}</span>
+          </span>
+        )}
         {hosts.length > 0 && (
           <span className="subs-meta subs-hosts" title={hosts.join(', ')}>
             <Server size={12} aria-hidden="true" />
@@ -260,6 +275,7 @@ export function SubscriptionsSection({ heading = true }: { heading?: boolean } =
   const toast = useToast()
   const [items, setItems] = useState<SubscriptionItem[] | null>(null)
   const [failed, setFailed] = useState(false)
+  const [bgRefreshing, setBgRefreshing] = useState(false)
   const [refreshingKey, setRefreshingKey] = useState('')
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000))
 
@@ -270,12 +286,15 @@ export function SubscriptionsSection({ heading = true }: { heading?: boolean } =
     return () => window.clearInterval(id)
   }, [])
 
-  // Read cached snapshots once on mount. Never triggers provider API calls.
+  // Load subscription snapshots immediately on mount; for Antigravity, the
+  // server returns cached data right away and marks `refreshing: true` while a
+  // background singleflight read runs.
   const load = useCallback(async () => {
     setFailed(false)
     try {
       const res = await api<SubscriptionsListResponse>('GET', '/api/subscriptions')
       setItems(res.items ?? [])
+      setBgRefreshing(hasRefreshingSubscriptions(res))
       setNowSec(Math.floor(Date.now() / 1000))
     } catch {
       setFailed(true)
@@ -285,6 +304,27 @@ export function SubscriptionsSection({ heading = true }: { heading?: boolean } =
   useEffect(() => {
     void load()
   }, [load])
+
+  // Poll GET /api/subscriptions every 3s while any entry is updating in the
+  // background (capped at 40s, paused while hidden, stopped on unmount).
+  useEffect(() => {
+    if (!bgRefreshing) return
+    return startSubscriptionRefreshPoll({
+      active: true,
+      onPoll: async () => {
+        const res = await api<SubscriptionsListResponse>('GET', '/api/subscriptions')
+        const still = hasRefreshingSubscriptions(res)
+        setItems(res.items ?? [])
+        setBgRefreshing(still)
+        setNowSec(Math.floor(Date.now() / 1000))
+        return still
+      },
+      onStop: () => {
+        setBgRefreshing(false)
+        setItems((prev) => (prev ? prev.map((it) => (it.refreshing ? { ...it, refreshing: false } : it)) : prev))
+      },
+    })
+  }, [bgRefreshing])
 
   const sorted = useMemo(() => (items ? sortSubscriptions(items, nowSec) : []), [items, nowSec])
 
@@ -354,6 +394,12 @@ export function SubscriptionsSection({ heading = true }: { heading?: boolean } =
         <div className="subs-empty">
           <p className="subs-empty-title">{t('subs.emptyTitle')}</p>
           <p className="hint">{t('subs.emptyHint')}</p>
+          {bgRefreshing && (
+            <span className="subs-meta subs-updating" role="status">
+              <RefreshCw size={12} className="spin" aria-hidden="true" />
+              <span>{t('subs.updating')}</span>
+            </span>
+          )}
         </div>
       ) : (
         <div className="subs-list">

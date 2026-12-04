@@ -1,18 +1,25 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { CheckCircle2, ChevronLeft, ChevronRight, FileKey, KeyRound, PlugZap, TriangleAlert, Upload } from 'lucide-react'
-import { api, ApiError, errorText, type Host, type KeyCred } from '../api'
+import { api, ApiError, errorText, type Host, type HostCapabilities, type KeyCred } from '../api'
+import { useSession } from '../app'
 import { hasKey, t } from '../i18n'
 import { navigate } from '../router'
-import { CopyButton, Dialog, Field, LoadError, useToast } from '../components/ui'
+import { CopyButton, Dialog, DialogHead, Field, LoadError, useToast } from '../components/ui'
 import { AppLink } from '../components/AppLink'
 import { checkText, hostFormErrors, type HostCheck } from './pageText'
+import { ASK_AUTH_MISSING_KEYS, generatedKeyName, installHintSyncSeq, syncHostInstallHintMuted } from '../terminal/accessHint'
 import { AskHookRow, BellHookRow } from '../terminal/askHook'
-import { CorraldSection } from '../components/CorraldSection'
+import { HostCapabilitiesSection } from '../components/AccessTierBadge'
 import { ImportDialog } from './Keys'
 
 type Auth = Host['auth']
 
+export const HOST_PORT_PRESETS = ['22', '2222'] as const
+export const HOST_USERNAME_PRESETS = ['root', 'ubuntu', 'ec2-user', 'debian'] as const
+
 export function HostEditPage({ id }: { id?: number }) {
+  const { boot } = useSession()
+  const forbidSavedPassword = !!boot?.forbid_saved_password
   const toast = useToast()
   const editing = id !== undefined
   const [loaded, setLoaded] = useState(!editing)
@@ -20,7 +27,7 @@ export function HostEditPage({ id }: { id?: number }) {
   const [address, setAddress] = useState('')
   const [port, setPort] = useState('22')
   const [username, setUsername] = useState('')
-  const [auth, setAuth] = useState<Auth>('password')
+  const [auth, setAuth] = useState<Auth>(() => (forbidSavedPassword ? 'key' : 'password'))
   const [password, setPassword] = useState('')
   const [hadPassword, setHadPassword] = useState(false)
   const [credentialId, setCredentialId] = useState<number | null>(null)
@@ -36,6 +43,11 @@ export function HostEditPage({ id }: { id?: number }) {
   // The host's version the form shows; an edit is refused if it was saved
   // elsewhere since (stale), and the form can then be opened again.
   const [version, setVersion] = useState<number | undefined>(undefined)
+  const [sharedAccount, setSharedAccount] = useState(false)
+  const [credentialUnreadable, setCredentialUnreadable] = useState(false)
+  const [capabilities, setCapabilities] = useState<HostCapabilities | null>(null)
+  const [corraldRunning, setCorraldRunning] = useState(false)
+  const [installHintsMuted, setInstallHintsMuted] = useState(false)
   const [stale, setStale] = useState(false)
   // The connection as it was loaded: Save checks it first where it is new or
   // any of it changed (address, port, user, how it signs in, its key or
@@ -59,18 +71,24 @@ export function HostEditPage({ id }: { id?: number }) {
       .catch(() => setHostsFailed(true))
   }, [])
 
-  const fill = useCallback((h: Host) => {
+  const fill = useCallback((h: Host, hintSeq?: number) => {
     setName(h.name)
     setAddress(h.address)
     setPort(String(h.port))
     setUsername(h.username)
     setAuth(h.auth)
     setPassword('')
-    setHadPassword(h.auth === 'password')
+    setHadPassword(h.auth === 'password' && !h.credential_unreadable)
     setCredentialId(h.auth === 'key' ? h.credential_id : null)
     setJumpId(h.jump_host_id ?? null)
     if (h.jump_host_id) setAdvOpen(true)
     setVersion(h.version)
+    setSharedAccount(!!h.shared_account)
+    setCredentialUnreadable(!!h.credential_unreadable)
+    setCapabilities(h.capabilities ?? null)
+    setCorraldRunning(!!h.corrald_running)
+    const muted = syncHostInstallHintMuted(h.id, !!h.install_hints_muted, hintSeq)
+    setInstallHintsMuted(muted)
     orig.current = { address: h.address, port: String(h.port), username: h.username, auth: h.auth, credentialId: h.auth === 'key' ? h.credential_id : null, jumpId: h.jump_host_id ?? null }
     setLoaded(true)
   }, [])
@@ -85,8 +103,9 @@ export function HostEditPage({ id }: { id?: number }) {
     loadKeys()
     loadHosts()
     if (!editing) return
+    const hintSeq = installHintSyncSeq()
     api<Host>('GET', '/api/hosts/' + id)
-      .then(fill)
+      .then((h) => fill(h, hintSeq))
       .catch((e) => {
         toast(errorText(e), true)
         navigate('/', true)
@@ -97,7 +116,8 @@ export function HostEditPage({ id }: { id?: number }) {
     if (busy) return
     setBusy(true)
     try {
-      fill(await api<Host>('GET', '/api/hosts/' + id))
+      const hintSeq = installHintSyncSeq()
+      fill(await api<Host>('GET', '/api/hosts/' + id), hintSeq)
       setErrors({})
       setStale(false)
     } catch (e) {
@@ -112,7 +132,7 @@ export function HostEditPage({ id }: { id?: number }) {
     if (generating) return
     setGenerating(true)
     try {
-      const k = await api<KeyCred>('POST', '/api/credentials', { name: name ? `${name} key` : 'corral key', mode: 'generate' })
+      const k = await api<KeyCred>('POST', '/api/credentials', { name: generatedKeyName(name), mode: 'generate' })
       setKeys((ks) => [...ks, k])
       formRev.current++ // (now, not after the render: a check answering meanwhile is of the key before)
       setCredentialId(k.id)
@@ -184,6 +204,9 @@ export function HostEditPage({ id }: { id?: number }) {
   // all of it in the box by the buttons.
   const showCheck = (c: HostCheck, forSave: boolean, body: Record<string, unknown>) => {
     setCheck({ c, forSave, body })
+    if (c.ok && c.capabilities) {
+      setCapabilities(c.capabilities)
+    }
     if (!c.ok && c.field) {
       setErrors({ [c.field]: checkText(c, auth, false) })
       requestAnimationFrame(() => focusField(c.field!))
@@ -255,6 +278,28 @@ export function HostEditPage({ id }: { id?: number }) {
       showRefusal(err)
     }
   }
+  // Auto-run capability check (?check=1) or open the switch-to-key dialog (?switchKey=1) once on load.
+  const autoChecked = useRef(false)
+  const testOnlyRef = useRef(testOnly)
+  testOnlyRef.current = testOnly
+  const openSwitchToKeyRef = useRef<() => void>(() => {})
+  useEffect(() => {
+    if (!editing || !loaded || autoChecked.current) return
+    const params = new URLSearchParams(window.location.search)
+    const wantCheck = params.get('check') === '1'
+    const wantSwitchKey = params.get('switchKey') === '1'
+    if (!wantCheck && !wantSwitchKey) return
+    autoChecked.current = true
+    params.delete('check')
+    params.delete('switchKey')
+    const qs = params.toString()
+    window.history.replaceState(null, '', window.location.pathname + (qs ? '?' + qs : '') + window.location.hash)
+    if (wantSwitchKey) {
+      openSwitchToKeyRef.current()
+    } else if (wantCheck && auth !== 'ask' && !credentialUnreadable) {
+      void testOnlyRef.current()
+    }
+  }, [editing, loaded, auth, credentialUnreadable])
   // (What was checked, as it was: the form cannot change meanwhile — it is held while a check runs, and a change after drops the check.)
   const saveAnyway = () => {
     if (busy || checking || !check) return
@@ -277,6 +322,21 @@ export function HostEditPage({ id }: { id?: number }) {
 
   // The key put on the host with a password typed once (its own dialog).
   const [installing, setInstalling] = useState(false)
+  const [switchingKey, setSwitchingKey] = useState(false)
+
+  const openSwitchToKey = () => {
+    if (busy || checking || generating) return
+    const a = splitAddress(true)
+    const found = hostFormErrors({ name, address: a.address, port: a.port, username: a.username, auth: 'ask', credentialId: null })
+    if (found.length > 0) {
+      setErrors(Object.fromEntries(found.map(([f, k]) => [f, t(k)])))
+      focusField(found[0][0])
+      return
+    }
+    setErrors({})
+    setSwitchingKey(true)
+  }
+  openSwitchToKeyRef.current = openSwitchToKey
 
   const fe = (f: string) => errors[f] || undefined
   const portLong = !!check && !check.c.ok && check.c.field === 'port' && !!fe('port')
@@ -308,6 +368,22 @@ export function HostEditPage({ id }: { id?: number }) {
           <div className="port">
             <Field label={t('host.port')} htmlFor="h-port" error={portLong ? undefined : fe('port')}>
               <input id="h-port" className="input" value={port} onChange={(e) => setPort(e.target.value.replace(/\D/g, ''))} inputMode="numeric" placeholder="22" aria-invalid={!!fe('port')} aria-describedby={portLong ? 'h-port-err' : undefined} />
+              <div className="host-preset-chips" role="group" aria-label={t('host.portPresets')}>
+                {HOST_PORT_PRESETS.map((p) => {
+                  const active = (port || '22') === p
+                  return (
+                    <button
+                      key={p}
+                      type="button"
+                      className={'preset-chip' + (active ? ' is-active' : '')}
+                      aria-pressed={active}
+                      onClick={() => setPort(p)}
+                    >
+                      {p}
+                    </button>
+                  )
+                })}
+              </div>
             </Field>
           </div>
         </div>
@@ -317,8 +393,24 @@ export function HostEditPage({ id }: { id?: number }) {
             {fe('port')}
           </p>
         )}
-        <Field label={t('host.username')} htmlFor="h-user" error={fe('username')}>
+        <Field label={t('host.username')} htmlFor="h-user" error={fe('username')} hint={editing && sharedAccount ? t('host.sharedAccountNotice') : undefined}>
           <input id="h-user" className="input" value={username} onChange={(e) => setUsername(e.target.value)} autoCapitalize="none" autoCorrect="off" spellCheck={false} required aria-invalid={!!fe('username')} />
+          <div className="host-preset-chips" role="group" aria-label={t('host.usernamePresets')}>
+            {HOST_USERNAME_PRESETS.map((u) => {
+              const active = username === u
+              return (
+                <button
+                  key={u}
+                  type="button"
+                  className={'preset-chip' + (active ? ' is-active' : '')}
+                  aria-pressed={active}
+                  onClick={() => setUsername(u)}
+                >
+                  {u}
+                </button>
+              )
+            })}
+          </div>
         </Field>
         {/* (Optional: left empty, the host is called by its address — said in the box as it will be.) */}
         <Field label={t('host.name')} htmlFor="h-name" error={fe('name')} optional>
@@ -329,11 +421,18 @@ export function HostEditPage({ id }: { id?: number }) {
           <span className="field-label" id="auth-label">{t('host.auth')}</span>
           <div className="seg" role="group" aria-labelledby="auth-label">
             {(['password', 'key', 'ask'] as Auth[]).map((a) => (
-              <button type="button" key={a} aria-pressed={auth === a} onClick={() => setAuth(a)}>
+              <button
+                type="button"
+                key={a}
+                aria-pressed={auth === a}
+                disabled={a === 'password' && forbidSavedPassword}
+                onClick={() => setAuth(a)}
+              >
                 {a === 'password' ? t('host.authPassword') : a === 'key' ? t('host.authKey') : t('host.authAsk')}
               </button>
             ))}
           </div>
+          {forbidSavedPassword && <p className="hint">{t('host.savedPasswordForbiddenHint')}</p>}
           {fe('auth') && (
             <p className="err" role="alert">
               {fe('auth')}
@@ -341,13 +440,53 @@ export function HostEditPage({ id }: { id?: number }) {
           )}
         </div>
 
-        {auth === 'password' && (
-          <Field label={t('host.password')} htmlFor="h-pass" error={fe('password')} hint={hadPassword ? t('host.passwordStored') : undefined}>
-            <input id="h-pass" className="input" type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)}
-              placeholder={hadPassword ? t('host.passwordKeep') : ''} aria-invalid={!!fe('password')} />
-          </Field>
+        {editing && credentialUnreadable && auth !== 'ask' && (
+          <div className="host-check is-bad" role="alert">
+            <TriangleAlert size={18} aria-hidden="true" />
+            <div className="host-check-text">
+              <p>{t('host.credentialUnreadable')}</p>
+              <p className="hint">{t('host.credentialUnreadableHint')}</p>
+            </div>
+          </div>
         )}
-        {auth === 'ask' && <p className="hint">{t('host.askHint')}</p>}
+
+        {auth === 'password' && (
+          <>
+            <Field label={t('host.password')} htmlFor="h-pass" error={fe('password')} hint={hadPassword ? t('host.passwordStored') : undefined}>
+              <input id="h-pass" className="input" type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)}
+                placeholder={hadPassword ? t('host.passwordKeep') : ''} aria-invalid={!!fe('password')} />
+            </Field>
+            <div className="host-key-guide">
+              <KeyRound size={16} aria-hidden="true" />
+              <div className="host-key-guide-body">
+                <p>{t('host.switchKeyHint')}</p>
+                <div className="host-key-guide-acts">
+                  <button type="button" id="h-switch-key-btn" className="btn" onClick={openSwitchToKey} disabled={busy || checking || generating}>
+                    <Upload size={16} />
+                    {t('host.switchKeyBtn')}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </>
+        )}
+        {auth === 'ask' && (
+          <div className="host-ask-note">
+            <p className="host-ask-lead">{t('host.askHint')}</p>
+            <p className="host-ask-title">{t('host.askMissingTitle')}</p>
+            <ul className="host-ask-list">
+              {ASK_AUTH_MISSING_KEYS.map((k) => (
+                <li key={k}>{t(k)}</li>
+              ))}
+            </ul>
+            <div className="host-key-guide-acts">
+              <button type="button" id="h-switch-key-btn" className="btn" onClick={openSwitchToKey} disabled={busy || checking || generating}>
+                <Upload size={16} />
+                {t('host.switchKeyBtn')}
+              </button>
+            </div>
+          </div>
+        )}
         {auth === 'key' && (
           <div className="field">
             <label htmlFor="h-key">{t('host.key')}</label>
@@ -468,7 +607,73 @@ export function HostEditPage({ id }: { id?: number }) {
           }}
         />
       )}
-      {editing && loaded && <CorraldSection hostId={id} hostName={name} />}
+      {switchingKey && (
+        <SwitchToKeyDialog
+          hostName={name}
+          user={username}
+          address={address}
+          keys={keys}
+          editing={editing}
+          initialPassword={password}
+          body={(keyId) => ({
+            ...formBody({ address, username, port }),
+            auth: 'key',
+            password: '',
+            credential_id: keyId,
+            id: editing ? id : 0,
+            switch_to_key: editing,
+            ...(editing && version !== undefined ? { version } : {}),
+          })}
+          onKeyCreated={(k) => {
+            setKeys((ks) => [...ks.filter((x) => x.id !== k.id), k])
+          }}
+          onSwitched={(keyId, r) => {
+            setSwitchingKey(false)
+            setCheck(null)
+            setErrors({})
+            setStale(false)
+            formRev.current++
+            if (editing && r.switched && r.host) {
+              fill(r.host)
+              toast(t(r.installed === 'present' ? 'host.switchKey.donePresent' : 'host.switchKey.doneAdded'))
+            } else {
+              setAuth('key')
+              setCredentialId(keyId)
+              setPassword('')
+              setHadPassword(false)
+              toast(t(r.installed === 'present' ? 'host.switchKey.doneNewPresent' : 'host.switchKey.doneNewAdded'))
+            }
+          }}
+          onStale={() => {
+            setSwitchingKey(false)
+            setStale(true)
+            setErrors({ '': t('error.host_changed') })
+          }}
+          onClose={() => setSwitchingKey(false)}
+        />
+      )}
+      {(editing ? loaded : capabilities !== null) && (
+        <HostCapabilitiesSection
+          hostId={id}
+          hostName={name}
+          hostTarget={username && address ? `${username}@${address}` : undefined}
+          editing={editing}
+          auth={auth}
+          credentialUnreadable={credentialUnreadable}
+          caps={capabilities}
+          corraldRunning={corraldRunning}
+          onCorraldRunningChange={setCorraldRunning}
+          installHintsMuted={installHintsMuted}
+          onInstallHintsMutedChange={setInstallHintsMuted}
+          checking={checking}
+          onRecheck={() => void testOnly()}
+          onSwitchToKey={openSwitchToKey}
+          onCapsChange={(nextCaps, nextHost) => {
+            setCapabilities(nextCaps)
+            if (nextHost) setCorraldRunning(!!nextHost.corrald_running)
+          }}
+        />
+      )}
       {editing && loaded && <AskHookRow hostId={id} hostName={name} />}
       {editing && loaded && <BellHookRow hostId={id} hostName={name} />}
     </main>
@@ -486,6 +691,13 @@ function CheckNote({ c, auth, onSaveAnyway, busy }: { c: HostCheck; auth: Auth; 
         {/* (A reason on a field: said there; here, that it is, and what more there is to it.) */}
         <p>{c.ok || !c.field ? checkText(c, auth) : t('host.check.seeField')}</p>
         {!c.ok && c.field && c.stage === 'hostkey' && c.expected && <p className="host-check-fp">{t('host.check.hostkeyDetail', { expected: c.expected, got: c.fingerprint ?? '' })}</p>}
+        {!c.ok && c.stage === 'jump' && c.reason === 'credential_unreadable' && c.jump_host_id && (
+          <div className="host-check-acts">
+            <AppLink className="btn" href={`/hosts/${c.jump_host_id}/edit`}>
+              {t('host.check.jump.editBtn', { name: c.jump_host_name || `#${c.jump_host_id}` })}
+            </AppLink>
+          </div>
+        )}
         {c.ok && c.fingerprint && <p className="host-check-fp">{t('host.check.fingerprint', { fp: c.fingerprint })}</p>}
         {onSaveAnyway && (
           <div className="host-check-acts">
@@ -555,6 +767,139 @@ function InstallKeyDialog({ body, user, address, onClose, onDone }: { body: () =
               {going ? t('host.connecting') : t('host.install.go')}
             </button>
           )}
+        </div>
+      </form>
+    </Dialog>
+  )
+}
+
+type SwitchKeyCheck = HostCheck & { switched?: boolean; host?: Host }
+
+// One-step guided flow from "Saved password" to "Key": uses the password once
+// (never saved or logged), generates or picks a Corral key, appends its public
+// key to ~/.ssh/authorized_keys, verifies key login, and automatically switches.
+// On failure, the original login method is left untouched and the reason shown.
+function SwitchToKeyDialog({
+  hostName,
+  user,
+  address,
+  keys,
+  editing,
+  initialPassword,
+  body,
+  onKeyCreated,
+  onSwitched,
+  onStale,
+  onClose,
+}: {
+  hostName: string
+  user: string
+  address: string
+  keys: KeyCred[]
+  editing: boolean
+  initialPassword: string
+  body: (keyId: number) => Record<string, unknown>
+  onKeyCreated: (k: KeyCred) => void
+  onSwitched: (keyId: number, res: SwitchKeyCheck) => void
+  onStale: () => void
+  onClose: () => void
+}) {
+  const [choice, setChoice] = useState<string>('new')
+  const [pw, setPw] = useState(initialPassword)
+  const [going, setGoing] = useState(false)
+  const [res, setRes] = useState<SwitchKeyCheck | null>(null)
+  const [err, setErr] = useState('')
+  // Reuse a key generated inside this dialog if the user retries after a wrong password.
+  const generatedKeyId = useRef<number | null>(null)
+
+  const go = async (e: FormEvent) => {
+    e.preventDefault()
+    if (going || !pw) return
+    setGoing(true)
+    setErr('')
+    setRes(null)
+    try {
+      let useKeyId: number
+      if (choice === 'new') {
+        if (generatedKeyId.current !== null) {
+          useKeyId = generatedKeyId.current
+        } else {
+          const k = await api<KeyCred>('POST', '/api/credentials', { name: generatedKeyName(hostName), mode: 'generate' })
+          generatedKeyId.current = k.id
+          useKeyId = k.id
+          onKeyCreated(k)
+        }
+      } else {
+        useKeyId = Number(choice)
+      }
+      const r = await api<SwitchKeyCheck>('POST', '/api/hosts/install-key', { ...body(useKeyId), install_password: pw }, { timeoutMs: 90000 })
+      if (r.ok) {
+        setPw('')
+        onSwitched(useKeyId, r)
+        return
+      }
+      setRes(r)
+    } catch (x) {
+      if (editing && x instanceof ApiError && x.code === 'host_changed') {
+        onStale()
+        return
+      }
+      setErr(x instanceof ApiError && x.code === 'invalid_field' ? fieldMessage(x.field, x.message) : errorText(x))
+    } finally {
+      setGoing(false)
+    }
+  }
+
+  return (
+    <Dialog title={t('host.switchKey.title')} onClose={onClose} busy={going} hideTitle className="dlg switch-key-dialog">
+      <DialogHead
+        title={t('host.switchKey.title')}
+        sub={t('host.switchKey.sub', { target: (user || '?') + '@' + (address || '?') })}
+        icon={<KeyRound size={18} />}
+        tile
+        onClose={() => {
+          if (!going) onClose()
+        }}
+      />
+      <form className="dlg-form" onSubmit={go} noValidate>
+        <div className="dlg-body">
+          {keys.length > 0 ? (
+            <Field label={t('host.key')} htmlFor="h-switch-key">
+              <select id="h-switch-key" className="select" value={choice} onChange={(e) => setChoice(e.target.value)} disabled={going}>
+                <option value="new">{t('host.switchKey.newKey')}</option>
+                {keys.map((k) => (
+                  <option key={k.id} value={String(k.id)}>{k.name}</option>
+                ))}
+              </select>
+            </Field>
+          ) : (
+            <p className="hint switch-key-hint">{t('host.switchKey.autoGenHint')}</p>
+          )}
+          <Field
+            label={t('host.install.password')}
+            htmlFor="h-switch-pass"
+            hint={t('host.install.passwordHint')}
+            error={res && !res.ok && res.field === 'install_password' ? checkText(res, 'key') : undefined}
+          >
+            <input id="h-switch-pass" className="input" type="password" autoComplete="off" value={pw} onChange={(e) => setPw(e.target.value)} disabled={going} />
+          </Field>
+          {res && !res.ok && res.field !== 'install_password' && (
+            <div className="host-check is-bad" role="alert">
+              <TriangleAlert size={18} aria-hidden="true" />
+              <div className="host-check-text">
+                <p>{checkText(res, 'key')}</p>
+              </div>
+            </div>
+          )}
+          {err && <p className="err" role="alert">{err}</p>}
+        </div>
+        <div className="dlg-foot">
+          <button type="button" className="btn" onClick={onClose} disabled={going}>
+            {t('common.cancel')}
+          </button>
+          <button className="btn btn-primary" disabled={going || !pw} aria-busy={going}>
+            {going ? t('host.switchKey.going') : t('host.switchKey.go')}
+          </button>
         </div>
       </form>
     </Dialog>

@@ -145,6 +145,8 @@ func (c *Agy) First() int {
 
 func (c *Agy) Since(rev int) []Entry { return since(c.entries, rev) }
 
+func (c *Agy) LastAssistantReply() (AssistantReply, bool) { return lastAssistantReply(c.entries) }
+
 func (c *Agy) Feed(lines []byte) {
 	c.rev++
 	for len(lines) > 0 {

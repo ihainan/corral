@@ -10,6 +10,10 @@ const { outputText } = ts.transpileModule(src, {
 })
 const {
   SUBSCRIPTION_STALE_SEC,
+  SUBSCRIPTION_POLL_EVERY_MS,
+  SUBSCRIPTION_POLL_MAX_MS,
+  hasRefreshingSubscriptions,
+  startSubscriptionRefreshPoll,
   isSubscriptionStale,
   isSubscriptionUnfetched,
   validWeeklyScoped,
@@ -18,6 +22,8 @@ const {
   subscriptionCreditsState,
   refreshCooldownRemaining,
   formatCooldownShort,
+  formatRefreshWaitButton,
+  subscriptionRefreshCooldownMinutes,
   formatResetCountdown,
   subscriptionWindowState,
   providerDisplayName,
@@ -42,6 +48,19 @@ assert.equal(refreshCooldownRemaining(now + 125, now), 125)
 assert.equal(formatCooldownShort(125, 'zh-CN'), '2 分 5 秒')
 assert.equal(formatCooldownShort(125, 'en'), '2m 5s')
 assert.equal(formatCooldownShort(300, 'en'), '5m')
+
+// Refresh wait button copy ("how long until next refresh") and provider cooldown cadence.
+assert.equal(formatRefreshWaitButton(0, 'zh-CN'), '')
+assert.equal(formatRefreshWaitButton(-10, 'en'), '')
+assert.equal(formatRefreshWaitButton(45, 'zh-CN'), '45 秒后可刷新')
+assert.equal(formatRefreshWaitButton(45, 'en'), 'Wait 45s')
+assert.equal(formatRefreshWaitButton(900, 'zh-CN'), '15 分钟后可刷新')
+assert.equal(formatRefreshWaitButton(900, 'en'), 'Wait 15m')
+assert.equal(formatRefreshWaitButton(865, 'zh-CN'), '14 分 25 秒后可刷新')
+assert.equal(formatRefreshWaitButton(865, 'en'), 'Wait 14m 25s')
+assert.equal(subscriptionRefreshCooldownMinutes('agy'), 15)
+assert.equal(subscriptionRefreshCooldownMinutes('claude'), 5)
+assert.equal(subscriptionRefreshCooldownMinutes('opencode'), 5)
 
 // Reset countdown formatting.
 assert.equal(formatResetCountdown(now + 37 * 3600, now, 'en'), '1d 13h')
@@ -145,5 +164,213 @@ assert.deepEqual(subscriptionWindowState({ used: 50, resets_at: now + 3600, limi
   expired: false,
   tone: 'danger',
 })
+
+// Background refresh detection & polling policy (3s interval, 40s max, stop on done/hidden/unmount).
+assert.equal(SUBSCRIPTION_POLL_EVERY_MS, 3000)
+assert.equal(SUBSCRIPTION_POLL_MAX_MS, 40000)
+assert.equal(hasRefreshingSubscriptions(null), false)
+assert.equal(hasRefreshingSubscriptions({ items: [] }), false)
+assert.equal(hasRefreshingSubscriptions({ refreshing: true, items: [] }), true)
+assert.equal(hasRefreshingSubscriptions({ items: [{ refreshing: false }, { refreshing: true }] }), true)
+assert.equal(hasRefreshingSubscriptions({ items: [{ refreshing: false }] }), false)
+
+function makePollHarness({ hidden = false, nowMs = 1_000_000 } = {}) {
+  let curNow = nowMs
+  let isHidden = hidden
+  let nextTimerId = 1
+  const timers = new Map()
+  const visListeners = new Set()
+
+  const setTimer = (fn, ms) => {
+    const id = nextTimerId++
+    timers.set(id, { fn, at: curNow + ms })
+    return id
+  }
+  const clearTimer = (id) => {
+    timers.delete(id)
+  }
+  const advance = async (ms) => {
+    const target = curNow + ms
+    while (true) {
+      let dueId = null
+      let dueEntry = null
+      for (const [id, ent] of timers) {
+        if (ent.at <= target && (!dueEntry || ent.at < dueEntry.at)) {
+          dueId = id
+          dueEntry = ent
+        }
+      }
+      if (!dueEntry) break
+      curNow = dueEntry.at
+      timers.delete(dueId)
+      dueEntry.fn()
+      await Promise.resolve()
+      await Promise.resolve()
+    }
+    curNow = target
+  }
+  const setHidden = (v) => {
+    isHidden = v
+    for (const fn of visListeners) fn()
+  }
+
+  return {
+    timers,
+    visListeners,
+    setTimer,
+    clearTimer,
+    advance,
+    setHidden,
+    isHidden: () => isHidden,
+    addVisibilityListener: (fn) => {
+      visListeners.add(fn)
+      return () => visListeners.delete(fn)
+    },
+    now: () => curNow,
+  }
+}
+
+// 1. Inactive does nothing.
+{
+  const h = makePollHarness()
+  let polls = 0
+  const stop = startSubscriptionRefreshPoll({
+    active: false,
+    onPoll: async () => {
+      polls++
+      return true
+    },
+    isHidden: h.isHidden,
+    addVisibilityListener: h.addVisibilityListener,
+    setTimer: h.setTimer,
+    clearTimer: h.clearTimer,
+    now: h.now,
+  })
+  await h.advance(10_000)
+  assert.equal(polls, 0)
+  assert.equal(h.timers.size, 0)
+  assert.equal(h.visListeners.size, 0)
+  stop()
+}
+
+// 2. Polls every 3s while visible and stops immediately once no items are refreshing.
+{
+  const h = makePollHarness()
+  let polls = 0
+  let stopped = 0
+  startSubscriptionRefreshPoll({
+    active: true,
+    onPoll: async () => {
+      polls++
+      return polls < 3
+    },
+    onStop: () => stopped++,
+    isHidden: h.isHidden,
+    addVisibilityListener: h.addVisibilityListener,
+    setTimer: h.setTimer,
+    clearTimer: h.clearTimer,
+    now: h.now,
+  })
+  await h.advance(2999)
+  assert.equal(polls, 0)
+  await h.advance(1)
+  assert.equal(polls, 1)
+  await h.advance(3000)
+  assert.equal(polls, 2)
+  await h.advance(3000)
+  assert.equal(polls, 3)
+  assert.equal(stopped, 1)
+  assert.equal(h.timers.size, 0)
+  assert.equal(h.visListeners.size, 0)
+  await h.advance(15_000)
+  assert.equal(polls, 3, 'must not poll after refreshing clears')
+}
+
+// 3. Caps polling at 40s even if server still reports refreshing=true.
+{
+  const h = makePollHarness()
+  let polls = 0
+  let stopped = 0
+  startSubscriptionRefreshPoll({
+    active: true,
+    onPoll: async () => {
+      polls++
+      return true
+    },
+    onStop: () => stopped++,
+    isHidden: h.isHidden,
+    addVisibilityListener: h.addVisibilityListener,
+    setTimer: h.setTimer,
+    clearTimer: h.clearTimer,
+    now: h.now,
+  })
+  await h.advance(60_000)
+  assert.equal(polls, 13, 'floor(39000/3000) = 13 polls before 40s cap')
+  assert.equal(stopped, 1, 'must invoke onStop at 40s cap')
+  assert.equal(h.timers.size, 0)
+  assert.equal(h.visListeners.size, 0)
+}
+
+// 4. Page hidden stops polling (0 requests while hidden); resumes if visible again before 40s, stops if past 40s.
+{
+  const h = makePollHarness()
+  let polls = 0
+  let stopped = 0
+  startSubscriptionRefreshPoll({
+    active: true,
+    onPoll: async () => {
+      polls++
+      return true
+    },
+    onStop: () => stopped++,
+    isHidden: h.isHidden,
+    addVisibilityListener: h.addVisibilityListener,
+    setTimer: h.setTimer,
+    clearTimer: h.clearTimer,
+    now: h.now,
+  })
+  await h.advance(3000)
+  assert.equal(polls, 1)
+  h.setHidden(true)
+  assert.equal(h.timers.size, 0, 'hiding page must clear scheduled poll timer')
+  await h.advance(15_000)
+  assert.equal(polls, 1, 'must not poll while page is hidden')
+  h.setHidden(false)
+  await h.advance(3000)
+  assert.equal(polls, 2, 'resumes polling when visible again within 40s')
+  h.setHidden(true)
+  await h.advance(30_000) // total elapsed > 40s
+  h.setHidden(false)
+  assert.equal(stopped, 1, 'returning after 40s cap stops immediately')
+  assert.equal(polls, 2, 'no extra poll after 40s cap')
+}
+
+// 5. Unmount cleanup cancels timers and listeners immediately.
+{
+  const h = makePollHarness()
+  let polls = 0
+  const stop = startSubscriptionRefreshPoll({
+    active: true,
+    onPoll: async () => {
+      polls++
+      return true
+    },
+    isHidden: h.isHidden,
+    addVisibilityListener: h.addVisibilityListener,
+    setTimer: h.setTimer,
+    clearTimer: h.clearTimer,
+    now: h.now,
+  })
+  stop()
+  await h.advance(10_000)
+  assert.equal(polls, 0)
+  assert.equal(h.timers.size, 0)
+  assert.equal(h.visListeners.size, 0)
+}
+
+// 6. Subscriptions.tsx wires startSubscriptionRefreshPoll and renders the updating indicator.
+const pageSrc = readFileSync(fileURLToPath(new URL('../src/pages/Subscriptions.tsx', import.meta.url)), 'utf8')
+assert.match(pageSrc, /startSubscriptionRefreshPoll\(/, 'Subscriptions.tsx must use startSubscriptionRefreshPoll')
+assert.match(pageSrc, /t\('subs\.updating'\)/, 'Subscriptions.tsx must display subs.updating indicator')
 
 console.log('subscriptions: all tests passed')

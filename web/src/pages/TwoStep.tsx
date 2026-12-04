@@ -1,13 +1,15 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Copy, Download, ShieldCheck } from 'lucide-react'
 import { encode } from 'uqr'
-import { api, ApiError, errorText } from '../api'
+import { api, ApiError, errorText, type Me } from '../api'
 import { t } from '../i18n'
 import { useSession } from '../app'
 import { Dialog, Field, LoadError, copyText, isCoarse, useToast } from '../components/ui'
 import { saveFile } from '../saveFile'
+import { syncPrefsFromServer } from '../prefs'
+import { AuthFrame } from './Auth'
 
-type Status = { on: boolean; recovery_left: number }
+type Status = { on: boolean; recovery_left: number; required?: boolean }
 
 // A pasted one-time code may come with spaces ("123 456"); recovery codes
 // are passed on as typed (the server ignores case, spaces and dashes).
@@ -49,10 +51,13 @@ export function TwoStepSetting() {
   // (No password: single sign-on its only way in, the provider's own second step its second step.)
   if (me?.has_password === false && !status?.on) {
     return (
-      <div className="setting">
-        <div className="setting-label">
-          <span>{t('totp.title')}</span>
-          <span className="hint">{t('totp.bySSO')}</span>
+      <div className="setting" data-setting-item="twoStep">
+        <div className="setting-head">
+          <span className="setting-row-ic" aria-hidden="true"><ShieldCheck size={15} strokeWidth={1.75} /></span>
+          <div className="setting-label">
+            <span>{t('totp.title')}</span>
+            <span className="hint">{t('totp.bySSO')}</span>
+          </div>
         </div>
       </div>
     )
@@ -60,28 +65,40 @@ export function TwoStepSetting() {
   return (
     // (Off, one button at the right as the password row's; on, two that go
     // under the words on a narrow screen — ux1101 PG-24.)
-    <div className={'setting' + (status?.on ? ' setting-wide' : '')}>
-      <div className="setting-label">
-        <span>{t('totp.title')}</span>
-        {failed ? (
-          <LoadError onRetry={load} />
-        ) : status === null ? (
-          <span className="hint">{t('common.loading')}</span>
-        ) : status.on ? (
-          <span className="hint">
-            {t('totp.onLead')}
-            {status.recovery_left <= 3 ? <span className="warn-text">{t('totp.fewLeft', { n: status.recovery_left })}</span> : t('totp.left', { n: status.recovery_left })}
-          </span>
-        ) : (
-          <span className="hint">{t('totp.offLead')}</span>
-        )}
+    <div className={'setting' + (status?.on ? ' setting-wide' : '')} data-setting-item="twoStep">
+      <div className="setting-head">
+        <span className="setting-row-ic" aria-hidden="true"><ShieldCheck size={15} strokeWidth={1.75} /></span>
+        <div className="setting-label">
+          <span>{t('totp.title')}</span>
+          {failed ? (
+            <LoadError onRetry={load} />
+          ) : status === null ? (
+            <span className="hint">{t('common.loading')}</span>
+          ) : status.on ? (
+            <span className="hint">
+              {t('totp.onLead')}
+              {status.recovery_left <= 3 ? <span className="warn-text">{t('totp.fewLeft', { n: status.recovery_left })}</span> : t('totp.left', { n: status.recovery_left })}
+              {status.required ? ' ' + t('totp.requiredByAdmin') : ''}
+            </span>
+          ) : (
+            <span className="hint">{t('totp.offLead')}</span>
+          )}
+        </div>
       </div>
       {status && !failed && (
         <div className="setting-control">
           {status.on ? (
             <>
               <button className="btn" onClick={() => setDialog('recovery')}>{t('totp.newCodes')}</button>
-              <button className="btn btn-ghost danger-text" aria-label={t('totp.turnOff')} onClick={() => setDialog('disable')}>{t('totp.off')}</button>
+              <button
+                className="btn btn-ghost danger-text"
+                aria-label={t('totp.turnOff')}
+                disabled={!!status.required}
+                title={status.required ? t('totp.requiredByAdmin') : undefined}
+                onClick={() => setDialog('disable')}
+              >
+                {t('totp.off')}
+              </button>
             </>
           ) : (
             <button className="btn" aria-label={t('totp.turnOn')} onClick={() => setDialog('enrol')}>{t('totp.on')}</button>
@@ -334,5 +351,170 @@ function ConfirmDialog({ kind, onClose, onDone }: { kind: 'recovery' | 'disable'
         </form>
       )}
     </Dialog>
+  )
+}
+
+// Mandatory two-step setup page shown when the administrator's require_totp
+// security policy is enabled for password-logged-in users who have not yet
+// enabled two-step sign-in. Works across phone (390px), tablet (820/1180px),
+// and desktop (1440px) widths.
+export function RequireTwoStepPage() {
+  const { me, setMe } = useSession()
+  const toast = useToast()
+  const busyRef = useRef(false)
+  const [password, setPassword] = useState('')
+  const [setup, setSetup] = useState<{ secret: string; uri: string } | null>(null)
+  const [code, setCode] = useState('')
+  const [codes, setCodes] = useState<string[] | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  const run = async (f: () => Promise<void>) => {
+    if (busyRef.current) return
+    busyRef.current = true
+    setBusy(true)
+    setError('')
+    try {
+      await f()
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'no_enrolment') {
+        setSetup(null)
+        setCode('')
+        setError(t('totp.expired'))
+        return
+      }
+      setError(errorText(err))
+    } finally {
+      busyRef.current = false
+      setBusy(false)
+    }
+  }
+
+  const begin = (e: FormEvent) => {
+    e.preventDefault()
+    void run(async () => {
+      setSetup(await api<{ secret: string; uri: string }>('POST', '/api/me/totp/begin', { password }))
+      setPassword('')
+    })
+  }
+
+  const enable = (e: FormEvent) => {
+    e.preventDefault()
+    void run(async () => {
+      const r = await api<{ recovery_codes: string[] }>('POST', '/api/me/totp/enable', { code: normCode(code) })
+      setCodes(r.recovery_codes)
+    })
+  }
+
+  const finish = () => {
+    void run(async () => {
+      const u = await api<Me>('GET', '/api/me')
+      setMe(u)
+      syncPrefsFromServer(u.id)
+    })
+  }
+
+  const signOut = async () => {
+    if (busyRef.current) return
+    try {
+      await api('POST', '/api/logout')
+      setMe(null)
+    } catch (err) {
+      setError(errorText(err))
+    }
+  }
+
+  const stepRef = useStepFocus(codes ? 2 : setup ? 1 : 0)
+  const spaced = setup?.secret.replace(/(.{4})/g, '$1 ').trim() ?? ''
+
+  return (
+    <AuthFrame
+      title={t('totp.requiredTitle')}
+      intro={codes ? undefined : t('totp.requiredIntro', { name: me?.display_name || me?.username || '' })}
+    >
+      {codes ? (
+        <div className="form">
+          <RecoveryCodes codes={codes} leadRef={stepRef} />
+          {error && <p className="err" role="alert">{error}</p>}
+          <button type="button" className="btn btn-primary btn-block" disabled={busy} onClick={finish}>
+            {t('totp.continueApp')}
+          </button>
+        </div>
+      ) : setup ? (
+        <form className="form" onSubmit={enable}>
+          <p className="lead" ref={stepRef} tabIndex={-1}>{t('totp.scanLead')}</p>
+          {isCoarse() && (
+            <div className="totp-phone">
+              <p>{t('totp.samePhone')}</p>
+              <button
+                type="button"
+                className="btn"
+                onClick={async () => {
+                  if (await copyText(setup.secret)) toast(t('common.copied'))
+                }}
+              >
+                <Copy size={15} /> {t('totp.copyKey')}
+              </button>
+            </div>
+          )}
+          <div className="qr-wrap">
+            <QRCode text={setup.uri} label={t('totp.qrLabel')} />
+          </div>
+          <div className="totp-secret">
+            <span className="hint">{t('totp.manual')}</span>
+            <button
+              type="button"
+              className="link-btn mono"
+              onClick={async () => {
+                if (await copyText(setup.secret)) toast(t('common.copied'))
+              }}
+            >
+              {spaced}
+            </button>
+          </div>
+          <Field label={t('login.code')} htmlFor="req-totp-code">
+            <input
+              id="req-totp-code"
+              className="input mono code-input"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              value={code}
+              onChange={(e) => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+              required
+              data-touch-nofocus
+            />
+          </Field>
+          {error && <p className="err" role="alert">{error}</p>}
+          <button className="btn btn-primary btn-block" disabled={busy || code.length !== 6}>
+            {t('totp.confirm')}
+          </button>
+          <button type="button" className="btn btn-ghost btn-block" disabled={busy} onClick={() => void signOut()}>
+            {t('newpw.signOut')}
+          </button>
+        </form>
+      ) : (
+        <form className="form" onSubmit={begin}>
+          <p className="lead" ref={stepRef} tabIndex={-1}>{t('totp.passwordLead')}</p>
+          <Field label={t('login.password')} htmlFor="req-totp-pass">
+            <input
+              id="req-totp-pass"
+              className="input"
+              type="password"
+              autoComplete="current-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              required
+            />
+          </Field>
+          {error && <p className="err" role="alert">{error}</p>}
+          <button className="btn btn-primary btn-block" disabled={busy || !password}>
+            {t('totp.next')}
+          </button>
+          <button type="button" className="btn btn-ghost btn-block" disabled={busy} onClick={() => void signOut()}>
+            {t('newpw.signOut')}
+          </button>
+        </form>
+      )}
+    </AuthFrame>
   )
 }

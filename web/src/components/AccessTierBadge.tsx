@@ -1,0 +1,682 @@
+import { useEffect, useState, type SyntheticEvent } from 'react'
+import { Check, Copy, Download, KeyRound, Layers, PlugZap, RotateCw, Settings2, Terminal } from 'lucide-react'
+import { api, type HerdrInstallStatus, type Host, type HostCapabilities } from '../api'
+import { relTime, t } from '../i18n'
+import { navigate } from '../router'
+import { usePrefs } from '../prefs'
+import { copyText, Dialog, useToast } from './ui'
+import { CorraldSection } from './CorraldSection'
+import { HerdrInstallDialog } from './HerdrInstallDialog'
+import {
+  dismissPlainHintHost,
+  hostExperienceLevel,
+  restorePlainHintHost,
+  tierBadgeKey,
+  tierMissingItems,
+  tmuxInstallCommand,
+  type ExperienceLevel,
+} from '../terminal/accessHint'
+import { herdrStepLabelKey, shouldOfferHerdrInstall } from '../terminal/herdrInstallLogic'
+
+export interface AccessTierContext {
+  hostId?: number
+  hostName?: string
+  hostTarget?: string
+  level: ExperienceLevel
+  auth?: 'password' | 'key' | 'ask'
+  credentialUnreadable?: boolean
+  tmux?: string
+  herdr?: string
+  os?: string
+  distro?: string
+  corraldRunning?: boolean
+  sessionPersistence?: 'none' | 'tmux' | 'herdr'
+  isPlainSession?: boolean
+  installHintsMuted?: boolean
+}
+
+// Stop React synthetic events fired inside a portaled Dialog from bubbling up
+// the React component tree into clickable ancestor rows (e.g. Hosts table rows).
+const stopPortalEvent = (e: SyntheticEvent) => {
+  e.stopPropagation()
+}
+
+export function AccessTierBadge({
+  ctx,
+  mode = 'dialog',
+  expanded,
+  onToggle,
+  onHostEdit,
+  onCheckHost,
+  onSwitchToKey,
+  onReopen,
+  onInstallHerdr,
+  onHerdrInstalled,
+  onMuted,
+  className,
+}: {
+  ctx: AccessTierContext
+  mode?: 'dialog' | 'inline'
+  expanded?: boolean
+  onToggle?: () => void
+  onHostEdit?: () => void
+  onCheckHost?: () => void
+  onSwitchToKey?: () => void
+  onReopen?: (kind: 'herdr' | 'mux') => void
+  onInstallHerdr?: () => void
+  onHerdrInstalled?: (st: HerdrInstallStatus) => void
+  onMuted?: () => void
+  className?: string
+}) {
+  const [open, setOpen] = useState(false)
+  const [installOpen, setInstallOpen] = useState(false)
+  const badgeKey = tierBadgeKey(ctx.level)
+  if (!badgeKey && !installOpen) return null
+
+  const label = badgeKey ? t(badgeKey) : ''
+  const isBasic = ctx.level === 'basic'
+  const isOpen = mode === 'inline' ? !!expanded : open
+
+  const triggerInstallHerdr = () => {
+    setOpen(false)
+    if (onInstallHerdr) {
+      onInstallHerdr()
+    } else if (ctx.hostId) {
+      setInstallOpen(true)
+    }
+  }
+
+  return (
+    <>
+      {badgeKey && (
+        <button
+          type="button"
+          className={'access-tier-badge ' + (isBasic ? 'is-basic' : 'is-standard') + (className ? ' ' + className : '')}
+          aria-expanded={isOpen}
+          aria-label={t('access.badge.aria', { level: label })}
+          onPointerDown={stopPortalEvent}
+          onMouseDown={stopPortalEvent}
+          onDoubleClick={stopPortalEvent}
+          onClick={(e) => {
+            e.preventDefault()
+            e.stopPropagation()
+            if (mode === 'inline') {
+              onToggle?.()
+            } else {
+              setOpen(true)
+            }
+          }}
+        >
+          {label}
+        </button>
+      )}
+      {mode === 'dialog' && open && (
+        <span
+          className="access-tier-portal-stop"
+          onClick={stopPortalEvent}
+          onDoubleClick={stopPortalEvent}
+          onPointerDown={stopPortalEvent}
+          onPointerUp={stopPortalEvent}
+          onMouseDown={stopPortalEvent}
+          onKeyDown={stopPortalEvent}
+        >
+          <Dialog
+            title={t(isBasic ? 'access.detail.basicTitle' : 'access.detail.standardTitle')}
+            sub={ctx.hostName}
+            icon={isBasic ? <Terminal size={18} /> : <Layers size={18} />}
+            onClose={() => setOpen(false)}
+            className="access-tier-dialog"
+          >
+            <AccessTierDetails
+              ctx={ctx}
+              onActionDone={() => setOpen(false)}
+              onHostEdit={onHostEdit}
+              onCheckHost={onCheckHost}
+              onSwitchToKey={onSwitchToKey}
+              onReopen={onReopen}
+              onInstallHerdr={ctx.hostId || onInstallHerdr ? triggerInstallHerdr : undefined}
+              onMuted={onMuted}
+            />
+            <div className="dialog-actions">
+              <button type="button" className="btn" onClick={() => setOpen(false)}>
+                {t('common.close')}
+              </button>
+            </div>
+          </Dialog>
+        </span>
+      )}
+      {installOpen && ctx.hostId && (
+        <HerdrInstallDialog
+          hostId={ctx.hostId}
+          hostName={ctx.hostName || ''}
+          auth={ctx.auth}
+          hostTarget={ctx.hostTarget}
+          onInstalled={onHerdrInstalled}
+          onOpenHerdr={onReopen ? () => onReopen('herdr') : undefined}
+          onClose={() => setInstallOpen(false)}
+        />
+      )}
+    </>
+  )
+}
+
+export function AccessTierDetails({
+  ctx,
+  onActionDone,
+  onHostEdit,
+  onCheckHost,
+  onSwitchToKey,
+  onReopen,
+  onInstallHerdr,
+  onMuted,
+}: {
+  ctx: AccessTierContext
+  onActionDone?: () => void
+  onHostEdit?: () => void
+  onCheckHost?: () => void
+  onSwitchToKey?: () => void
+  onReopen?: (kind: 'herdr' | 'mux') => void
+  onInstallHerdr?: () => void
+  onMuted?: () => void
+}) {
+  const [copied, setCopied] = useState<'tmux' | null>(null)
+  const [muting, setMuting] = useState(false)
+  const items = tierMissingItems({
+    level: ctx.level,
+    auth: ctx.auth,
+    credential_unreadable: ctx.credentialUnreadable,
+    tmux: ctx.tmux,
+    herdr: ctx.herdr,
+    corrald_running: ctx.corraldRunning,
+    sessionPersistence: ctx.sessionPersistence,
+    isPlainSession: ctx.isPlainSession,
+  })
+  const tmuxCmd = tmuxInstallCommand(ctx.os, ctx.distro)
+
+  const copyCmd = async (cmd: string) => {
+    if (await copyText(cmd)) {
+      setCopied('tmux')
+      window.setTimeout(() => setCopied((cur) => (cur === 'tmux' ? null : cur)), 1500)
+    }
+  }
+
+  const goHostSettings = () => {
+    onActionDone?.()
+    if (onHostEdit) {
+      onHostEdit()
+    } else if (ctx.hostId) {
+      navigate(`/hosts/${ctx.hostId}/edit`)
+    }
+  }
+
+  const goCheckHost = () => {
+    onActionDone?.()
+    if (onCheckHost) {
+      onCheckHost()
+    } else if (ctx.hostId) {
+      navigate(`/hosts/${ctx.hostId}/edit?check=1`)
+    }
+  }
+
+  const goSwitchToKey = () => {
+    onActionDone?.()
+    if (onSwitchToKey) {
+      onSwitchToKey()
+    } else if (ctx.hostId) {
+      navigate(`/hosts/${ctx.hostId}/edit?switchKey=1`)
+    }
+  }
+
+  const triggerReopen = (kind: 'herdr' | 'mux') => {
+    onActionDone?.()
+    onReopen?.(kind)
+  }
+
+  const muteHost = async () => {
+    if (!ctx.hostId || muting) return
+    setMuting(true)
+    dismissPlainHintHost(ctx.hostId)
+    try {
+      await api('PUT', `/api/hosts/${ctx.hostId}/install-hints`, { muted: true })
+    } catch {
+      /* local dismissal already persisted */
+    } finally {
+      setMuting(false)
+      onMuted?.()
+      onActionDone?.()
+    }
+  }
+
+  return (
+    <div className="access-tier-detail">
+      <p className="access-tier-lead">
+        {t(ctx.level === 'standard' ? 'access.detail.nextFull' : 'access.detail.nextStandard')}
+      </p>
+      <ul className="access-tier-list">
+        {items.map((item) => (
+          <li key={item.id} className="access-tier-item">
+            <p className="access-tier-desc">{t(item.descKey)}</p>
+            {(item.action === 'install_herdr' || item.action === 'install_mux') && (
+              <div className="access-tier-cmds">
+                {onInstallHerdr && (
+                  <div className="access-tier-acts">
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => {
+                        onActionDone?.()
+                        onInstallHerdr()
+                      }}
+                    >
+                      <Download size={15} aria-hidden="true" />
+                      {t('herdrInstall.btn')}
+                    </button>
+                  </div>
+                )}
+                {item.action === 'install_mux' && (
+                  <div className="access-tier-cmd">
+                    <span className="access-tier-cmd-label">{t('term.plainHint.tmuxLabel')}</span>
+                    <div className="access-tier-cmd-box">
+                      <code>{tmuxCmd}</code>
+                      <button
+                        type="button"
+                        className="btn access-tier-copy"
+                        aria-label={t('common.copy')}
+                        onClick={() => void copyCmd(tmuxCmd)}
+                      >
+                        {copied === 'tmux' ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+            {item.action === 'check_host' && ctx.auth !== 'ask' && (ctx.hostId || onCheckHost) && (
+              <div className="access-tier-acts">
+                <button type="button" className="btn" onClick={goCheckHost}>
+                  <PlugZap size={15} aria-hidden="true" />
+                  {t('access.act.checkHost')}
+                </button>
+              </div>
+            )}
+            {item.action === 'switch_to_key' && (ctx.hostId || onSwitchToKey) && (
+              <div className="access-tier-acts">
+                <button type="button" className="btn" onClick={goSwitchToKey}>
+                  <KeyRound size={15} aria-hidden="true" />
+                  {t('host.switchKeyBtn')}
+                </button>
+              </div>
+            )}
+            {(item.action === 'reopen_herdr' || item.action === 'reopen_mux') && onReopen && (
+              <div className="access-tier-acts">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => triggerReopen(item.action === 'reopen_herdr' ? 'herdr' : 'mux')}
+                >
+                  <RotateCw size={15} aria-hidden="true" />
+                  {t(
+                    item.id === 'plain_session_herdr'
+                      ? 'access.act.reopenInHerdr'
+                      : item.action === 'reopen_herdr'
+                        ? 'access.act.reopenHerdr'
+                        : 'access.act.reopenMux',
+                  )}
+                </button>
+              </div>
+            )}
+            {(item.action === 'edit_auth' || item.action === 'reenter_cred' || item.action === 'enable_corrald') && ctx.hostId && (
+              <div className="access-tier-acts">
+                <button type="button" className="btn" onClick={goHostSettings}>
+                  <Settings2 size={15} aria-hidden="true" />
+                  {t(
+                    item.action === 'reenter_cred'
+                      ? 'access.act.reenterCred'
+                      : item.action === 'enable_corrald'
+                        ? 'access.act.enableCorrald'
+                        : 'access.act.hostSettings',
+                  )}
+                </button>
+              </div>
+            )}
+          </li>
+        ))}
+      </ul>
+      {ctx.hostId && !ctx.installHintsMuted && items.some((i) => i.action === 'install_herdr' || i.action === 'install_mux') && (
+        <div className="access-tier-foot">
+          <button type="button" className="link-btn access-tier-mute" disabled={muting} onClick={() => void muteHost()}>
+            {t('access.act.muteHost')}
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function capChipStatus(state: string | undefined): 'ok' | 'missing' | 'unknown' {
+  if (state === 'installed') return 'ok'
+  if (state === 'missing') return 'missing'
+  return 'unknown'
+}
+
+function capValueText(state: string | undefined, version: string | undefined): string {
+  if (state === 'installed') {
+    return version ? version : t('hostCaps.installedNoVer')
+  }
+  if (state === 'missing') return t('hostCaps.missing')
+  return t('hostCaps.unknown')
+}
+
+function osArchText(caps: HostCapabilities | null | undefined): string {
+  if (!caps) return t('hostCaps.unknown')
+  const os = caps.os?.trim() || ''
+  const arch = caps.arch?.trim() || caps.machine?.trim() || ''
+  if (!os && !arch) return t('hostCaps.unknown')
+  return `${os || t('hostCaps.unknown')} · ${arch || t('hostCaps.unknown')}`
+}
+
+export function HostCapabilitiesSection({
+  hostId,
+  hostName,
+  hostTarget,
+  editing,
+  auth,
+  credentialUnreadable,
+  caps,
+  corraldRunning,
+  onCorraldRunningChange,
+  installHintsMuted,
+  onInstallHintsMutedChange,
+  checking,
+  onRecheck,
+  onSwitchToKey,
+  onCapsChange,
+}: {
+  hostId?: number
+  hostName: string
+  hostTarget?: string
+  editing: boolean
+  auth: 'password' | 'key' | 'ask'
+  credentialUnreadable?: boolean
+  caps: HostCapabilities | null
+  corraldRunning: boolean
+  onCorraldRunningChange: (running: boolean) => void
+  installHintsMuted: boolean
+  onInstallHintsMutedChange: (muted: boolean) => void
+  checking: boolean
+  onRecheck: () => void
+  onSwitchToKey?: () => void
+  onCapsChange?: (caps: HostCapabilities, host?: Host) => void
+}) {
+  const toast = useToast()
+  const prefs = usePrefs()
+  const [savingMute, setSavingMute] = useState(false)
+  const [herdrInstallOpen, setHerdrInstallOpen] = useState(false)
+  const [herdrJob, setHerdrJob] = useState<HerdrInstallStatus | null>(null)
+  const [copiedTmux, setCopiedTmux] = useState(false)
+
+  // Check if a herdr installation is already running or just completed on this
+  // host (e.g. user left the page during installation and came back).
+  useEffect(() => {
+    if (!editing || hostId === undefined) return
+    let alive = true
+    const loadJob = async () => {
+      try {
+        const st = await api<HerdrInstallStatus>('GET', `/api/hosts/${hostId}/install-herdr`)
+        if (!alive) return
+        setHerdrJob(st)
+        if (st.state === 'succeeded' && st.capabilities) {
+          onCapsChange?.(st.capabilities, st.host)
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    void loadJob()
+    return () => {
+      alive = false
+    }
+  }, [editing, hostId])
+
+  useEffect(() => {
+    if (!editing || hostId === undefined || herdrJob?.state !== 'running') return
+    let alive = true
+    const timer = window.setInterval(async () => {
+      try {
+        const st = await api<HerdrInstallStatus>('GET', `/api/hosts/${hostId}/install-herdr`)
+        if (!alive) return
+        setHerdrJob(st)
+        if (st.state === 'succeeded' && st.capabilities) {
+          onCapsChange?.(st.capabilities, st.host)
+        }
+      } catch {
+        /* ignore */
+      }
+    }, 600)
+    return () => {
+      alive = false
+      window.clearInterval(timer)
+    }
+  }, [editing, hostId, herdrJob?.state, onCapsChange])
+
+  const level = hostExperienceLevel({
+    auth,
+    credential_unreadable: credentialUnreadable,
+    capabilities: caps,
+    corrald_running: corraldRunning,
+  })
+  const tierLabel =
+    level === 'full'
+      ? t('access.tier.full')
+      : level === 'standard'
+        ? t('access.tier.standard')
+        : level === 'basic'
+          ? t('access.tier.basic')
+          : t('access.tier.unknown')
+  const herdrRunning = herdrJob?.state === 'running'
+  const showHerdrAction = editing && hostId !== undefined && (herdrRunning || shouldOfferHerdrInstall(caps))
+  const tmuxCmd = tmuxInstallCommand(caps?.os, caps?.distro)
+  const copyTmux = async () => {
+    if (await copyText(tmuxCmd)) {
+      setCopiedTmux(true)
+      window.setTimeout(() => setCopiedTmux(false), 1500)
+    }
+  }
+
+  const toggleHostHints = async (enabled: boolean) => {
+    if (!editing || !hostId || savingMute) return
+    const nextMuted = !enabled
+    setSavingMute(true)
+    onInstallHintsMutedChange(nextMuted)
+    if (nextMuted) dismissPlainHintHost(hostId)
+    else restorePlainHintHost(hostId)
+    try {
+      await api('PUT', `/api/hosts/${hostId}/install-hints`, { muted: nextMuted })
+    } catch {
+      onInstallHintsMutedChange(!nextMuted)
+      if (nextMuted) restorePlainHintHost(hostId)
+      else dismissPlainHintHost(hostId)
+      toast(t('error.internal'), true)
+    } finally {
+      setSavingMute(false)
+    }
+  }
+
+  return (
+    <section className="host-caps-sec" aria-labelledby="host-caps-title">
+      <div className="host-caps-head">
+        <div className="host-caps-head-text">
+          <h3 id="host-caps-title">{t('hostCaps.title')}</h3>
+          <span className="host-caps-checked">
+            {caps?.checked_at
+              ? t('hostCaps.checkedAt', { when: relTime(caps.checked_at) })
+              : auth === 'ask'
+                ? t('access.missing.askUncheckedCaps')
+                : t('hostCaps.neverChecked')}
+          </span>
+        </div>
+        {auth === 'ask' ? (
+          onSwitchToKey ? (
+            <button type="button" className="btn host-caps-recheck" onClick={onSwitchToKey} disabled={checking}>
+              <KeyRound size={16} aria-hidden="true" />
+              {t('host.switchKeyBtn')}
+            </button>
+          ) : null
+        ) : (
+          <button type="button" className="btn host-caps-recheck" onClick={onRecheck} disabled={checking}>
+            <PlugZap size={16} aria-hidden="true" />
+            {checking ? t('hostCaps.checking') : t('hostCaps.checkNow')}
+          </button>
+        )}
+      </div>
+
+      <div className="host-caps-group">
+        <div className="host-caps-row">
+          <span className="host-caps-k">{t('access.tier.label')}</span>
+          <span className={'host-caps-tier is-' + (level || 'unknown')}>{tierLabel}</span>
+        </div>
+
+        <div className="host-caps-row is-chips">
+          <div className="host-cap-chips">
+            <span className={'host-cap-chip is-' + capChipStatus(caps?.herdr)}>
+              <span className="host-cap-dot" aria-hidden="true" />
+              <span className="host-cap-name">herdr</span>
+              <span className="host-cap-val">{capValueText(caps?.herdr, caps?.herdr_version)}</span>
+            </span>
+            <span className={'host-cap-chip is-' + capChipStatus(caps?.tmux)}>
+              <span className="host-cap-dot" aria-hidden="true" />
+              <span className="host-cap-name">tmux</span>
+              <span className="host-cap-val">{capValueText(caps?.tmux, caps?.tmux_version)}</span>
+            </span>
+            <span className={'host-cap-chip is-' + (caps?.os || caps?.arch || caps?.machine ? 'info' : 'unknown')}>
+              <span className="host-cap-name">{t('hostCaps.sysArch')}</span>
+              <span className="host-cap-val">{osArchText(caps)}</span>
+            </span>
+            {caps?.agents && (() => {
+              const all = ['claude', 'codex', 'opencode', 'agy', 'devin', 'pi'] as const
+              const installed = all.filter((k) => caps.agents?.[k] === 'installed')
+              const known = all.some((k) => caps.agents?.[k] === 'installed' || caps.agents?.[k] === 'missing')
+              if (!known) return null
+              return (
+                <span className={'host-cap-chip is-' + (installed.length > 0 ? 'ok' : 'missing')}>
+                  <span className="host-cap-dot" aria-hidden="true" />
+                  <span className="host-cap-name">{t('hostCaps.agents')}</span>
+                  <span className="host-cap-val">
+                    {installed.length > 0 ? installed.map((k) => t(`newAgent.kind.${k}`)).join(', ') : t('hostCaps.agentsNone')}
+                  </span>
+                </span>
+              )
+            })()}
+          </div>
+        </div>
+
+        {showHerdrAction && (
+          <div className="host-caps-row">
+            <div className="host-caps-herdr-row">
+              <div className="host-caps-herdr-info">
+                <span className="host-caps-herdr-title">
+                  {herdrRunning
+                    ? t('herdrInstall.runningBanner', { step: t(herdrStepLabelKey(herdrJob?.step)) })
+                    : caps?.herdr === 'installed'
+                      ? t('herdrInstall.upgradeBtn')
+                      : t('herdrInstall.btn')}
+                </span>
+                <span className="host-caps-herdr-sub">
+                  {t('herdrInstall.factPath')} · {t('herdrInstall.factNoRoot')}
+                </span>
+              </div>
+              <button
+                type="button"
+                className={'btn host-caps-herdr-btn' + (herdrRunning ? '' : ' btn-primary')}
+                onClick={() => setHerdrInstallOpen(true)}
+              >
+                <Download size={15} aria-hidden="true" />
+                {herdrRunning
+                  ? t('herdrInstall.viewProgress')
+                  : caps?.herdr === 'installed'
+                    ? t('herdrInstall.upgradeBtn')
+                    : t('herdrInstall.btn')}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {caps?.tmux === 'missing' && (
+          <div className="host-caps-row">
+            <div className="access-tier-cmd" style={{ width: '100%' }}>
+              <span className="access-tier-cmd-label">{t('term.plainHint.tmuxLabel')}</span>
+              <div className="access-tier-cmd-box">
+                <code>{tmuxCmd}</code>
+                <button
+                  type="button"
+                  className="btn access-tier-copy"
+                  aria-label={copiedTmux ? t('common.copied') : t('common.copy')}
+                  onClick={() => void copyTmux()}
+                >
+                  {copiedTmux ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {editing && hostId !== undefined && (
+          <div className="host-caps-row is-switch">
+            <label className="setting">
+              <span className="setting-label">
+                <span>{t('hostCaps.installHints')}</span>
+                <span className="hint">
+                  {prefs.installHints === 'never' ? t('hostCaps.globalOff') : t('hostCaps.installHintsHint')}
+                </span>
+              </span>
+              <span className="setting-control">
+                <input
+                  type="checkbox"
+                  role="switch"
+                  className="switch"
+                  checked={!installHintsMuted}
+                  disabled={savingMute}
+                  onChange={(e) => void toggleHostHints(e.target.checked)}
+                />
+              </span>
+            </label>
+            {prefs.installHints === 'never' && (
+              <button type="button" className="btn host-caps-settings-btn" onClick={() => navigate('/settings')}>
+                {t('hostCaps.openSettings')}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {editing && hostId !== undefined && (
+        <CorraldSection
+          hostId={hostId}
+          hostName={hostName}
+          embedded
+          onRunningChange={onCorraldRunningChange}
+        />
+      )}
+      {herdrInstallOpen && editing && hostId !== undefined && (
+        <HerdrInstallDialog
+          hostId={hostId}
+          hostName={hostName}
+          auth={auth}
+          hostTarget={hostTarget}
+          onInstalled={(st) => {
+            setHerdrJob(st)
+            if (st.capabilities) {
+              onCapsChange?.(st.capabilities, st.host)
+            }
+          }}
+          onClose={() => {
+            setHerdrInstallOpen(false)
+            void api<HerdrInstallStatus>('GET', `/api/hosts/${hostId}/install-herdr`)
+              .then((st) => setHerdrJob(st))
+              .catch(() => {})
+          }}
+        />
+      )}
+    </section>
+  )
+}

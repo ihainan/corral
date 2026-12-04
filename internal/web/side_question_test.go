@@ -25,12 +25,13 @@ func TestSideQuestionText(t *testing.T) {
 		{"   \n ", "", false},
 		{"- a list item?", "- a list item?", true},
 		{"  --help", "--help", true},
-		{"bell\a", "", false},
-		{"esc\x1b[2J", "", false},
-		{"nul\x00", "", false},
-		{"cr\rx", "", false},
-		{"del\x7f", "", false},
-		{"sep\u2028x", "", false},
+		{"bell\a", "bell", true},
+		{"esc\x1b[2J", "esc[2J", true},
+		{"nul\x00", "nul", true},
+		{"cr\rx", "cr\nx", true},
+		{"del\x7f", "del", true},
+		{"sep\u2028x", "sep\nx", true},
+		{"\x1b\x00\u2028 ", "", false},
 		{"bad\xffutf8", "", false},
 		{strings.Repeat("问", sideQuestionMax), strings.Repeat("问", sideQuestionMax), true},
 		{strings.Repeat("问", sideQuestionMax+1), "", false},
@@ -365,7 +366,7 @@ func TestSideQuestionEndpoint(t *testing.T) {
 	}
 	for i, bad := range []func(m map[string]any){
 		func(m map[string]any) { m["question"] = "" },
-		func(m map[string]any) { m["question"] = "a\x1bb" },
+		func(m map[string]any) { m["question"] = "\x1b\x00  " }, // (control characters only: nothing once normalized)
 		func(m map[string]any) { m["question"] = strings.Repeat("x", sideQuestionMax+1) },
 		func(m map[string]any) { m["model"] = "--bare" },
 		func(m map[string]any) { m["model"] = "a b" },

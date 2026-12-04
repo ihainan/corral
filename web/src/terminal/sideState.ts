@@ -1,5 +1,6 @@
 import type { AgentStatus } from './agents'
-import type { BgAgentLike, RowCmds, RowTask } from './agentOrder'
+import type { I18nKey } from '../i18n'
+import type { BgAgentLike, ConvoListRow, RowCmds, RowTask } from './agentOrder'
 
 // Shared reconciliation rules between herdr's periodic summary and the live
 // conversation stream so the sidebar and conversation view agree on status,
@@ -36,9 +37,67 @@ export interface RunningTaskLike {
   note?: string
   cmd?: string
   cmd_cut?: boolean
+  fromHost?: boolean
+  cwd?: string
   out?: string
+  output?: string
+  output_cut?: boolean
   agent?: string
   task?: string
+}
+
+export interface EndedCmdLike {
+  id: string
+  what: string
+  ts?: string
+  ended_at?: string
+  status?: 'done' | 'failed' | 'stopped'
+  code?: number
+  cmd?: string
+  cmd_cut?: boolean
+  cwd?: string
+  out?: string
+}
+
+export interface LogToolPartLike {
+  kind: string
+  tool?: {
+    id?: string
+    name: string
+    detail?: string
+    done?: boolean
+    error?: boolean
+    result?: string
+    result_tail?: string
+    truncated?: boolean
+  }
+  event?: {
+    kind: string
+    task?: string
+    task_id?: string
+    status?: string
+    code?: number
+    text?: string
+  }
+}
+
+export interface LogEntryLike {
+  gone?: boolean
+  ts?: string
+  parts: readonly LogToolPartLike[]
+}
+
+export interface RedirectFile {
+  name: string
+  path: string
+  display: string
+}
+
+export interface BgCmdExitInfo {
+  status: 'done' | 'failed' | 'stopped'
+  code?: number
+  endedAt?: string
+  durationMs?: number
 }
 
 export interface EntryLike {
@@ -77,7 +136,8 @@ export function reconcileAgentStatus(input: ReconcileStatusInput): ReconcileStat
 
   const ownCC = (input.convoAgent ?? 'claude') === 'claude'
   const ownAgy = input.convoAgent === 'agy'
-  const asks = (ownCC || ownAgy) && input.convoStatus === 'waiting' && answerableWaitingFor(input.convoWaitingFor)
+  const ownDevin = input.convoAgent === 'devin'
+  const asks = (ownCC || ownAgy || ownDevin) && input.convoStatus === 'waiting' && answerableWaitingFor(input.convoWaitingFor)
 
   if (asks && herdrSide !== 'unknown') {
     const since = input.herdrRawStatus === 'blocked' ? input.herdrSince : (input.convoWorkingSince ?? input.herdrSince)
@@ -102,14 +162,81 @@ const normCmd = (s?: string) => (s ?? '').replace(/\s+/g, ' ').trim()
 
 const isSyntheticHostCmd = (id: string) => /^(?:monitor|codex|agy)-\d+$/.test(id)
 
-function sameCmdText(a?: string, b?: string): boolean {
-  const x = normCmd(a)
-  const y = normCmd(b)
-  if (!x || !y) return false
-  if (x === y) return true
-  const short = x.length <= y.length ? x : y
-  const long = x.length <= y.length ? y : x
-  return short.length >= 8 && long.startsWith(short)
+// herdr_bgcmd.go cmdTitle truncates host-scanned commands at 80 runes.
+const HOST_CMD_TITLE_MAX = 80
+export const isHostTitleCut = (title?: string): boolean => !!title && Array.from(title).length >= HOST_CMD_TITLE_MAX
+
+// Maximum start-time difference (ms) for two background command records with
+// different IDs and verbatim-identical untruncated commands to be treated as
+// the same execution.
+export const BG_CMD_SAME_START_MS = 5000
+
+export interface BgCmdIdentity {
+  id?: string
+  cmd?: string
+  cmdCut?: boolean
+  sinceMs?: number
+}
+
+export function parseBgStartMs(ts?: string | number): number | undefined {
+  if (typeof ts === 'number') return Number.isFinite(ts) && ts > 0 ? ts : undefined
+  if (!ts) return undefined
+  const ms = Date.parse(ts)
+  return Number.isFinite(ms) && ms > 0 ? ms : undefined
+}
+
+function isTaskCmdCut(x: { id: string; cmd?: string; cmd_cut?: boolean; fromHost?: boolean }): boolean {
+  return !!x.cmd_cut || ((!!x.fromHost || isSyntheticHostCmd(x.id)) && isHostTitleCut(x.cmd))
+}
+
+function taskCmdIdentity(x: RowTask): BgCmdIdentity {
+  return { id: x.id, cmd: x.cmd, cmdCut: isTaskCmdCut(x), sinceMs: parseBgStartMs(x.since) }
+}
+
+function runningCmdIdentity(r: RunningTaskLike): BgCmdIdentity {
+  return { id: r.id, cmd: r.cmd, cmdCut: isTaskCmdCut(r), sinceMs: parseBgStartMs(r.ts) }
+}
+
+function hostCmdIdentity(c: RowCmds['list'][number]): BgCmdIdentity {
+  return { id: c.task, cmd: c.title, cmdCut: isHostTitleCut(c.title), sinceMs: parseBgStartMs(c.since) }
+}
+
+function endedCmdIdentity(ec: EndedCmdLike): BgCmdIdentity & { endedAtMs?: number } {
+  return {
+    id: ec.id,
+    cmd: ec.cmd,
+    cmdCut: !!ec.cmd_cut,
+    sinceMs: parseBgStartMs(ec.ts),
+    endedAtMs: parseBgStartMs(ec.ended_at),
+  }
+}
+
+// Single identity entry point for background commands. Two records refer to
+// the same command execution if and only if:
+// - their non-empty task IDs are strictly identical; OR
+// - both have non-empty, untruncated, verbatim-identical full command strings
+//   (no whitespace normalization, no prefix matching) AND both have start times
+//   within BG_CMD_SAME_START_MS (5s). Missing start time on either side => false.
+export function sameBgCmd(a: BgCmdIdentity, b: BgCmdIdentity): boolean {
+  if (a.id && b.id && a.id === b.id) return true
+  if (a.cmdCut || b.cmdCut) return false
+  if (!a.cmd || !b.cmd || a.cmd !== b.cmd) return false
+  if (a.sinceMs === undefined || b.sinceMs === undefined) return false
+  return Math.abs(a.sinceMs - b.sinceMs) <= BG_CMD_SAME_START_MS
+}
+
+// Reports whether a host-scanned live command record is superseded by a
+// confirmed ended command from the conversation log. A host command whose start
+// time is strictly later than the ended record's end time is guaranteed to be a
+// new execution and is never superseded.
+export function isHostCmdSupersededByEnded(
+  host: BgCmdIdentity,
+  ended: BgCmdIdentity & { endedAtMs?: number },
+): boolean {
+  if (host.sinceMs !== undefined && ended.endedAtMs !== undefined && host.sinceMs > ended.endedAtMs) {
+    return false
+  }
+  return sameBgCmd(host, ended)
 }
 
 // mergeRowTasks combines herdr's periodic host-scan tasks with the live
@@ -120,7 +247,7 @@ function sameCmdText(a?: string, b?: string): boolean {
 export function mergeRowTasks(
   herdrTasks: RowTask[] | undefined,
   convoRunning: RunningTaskLike[] | undefined,
-  opts?: { blocked?: boolean; lost?: boolean },
+  opts?: { blocked?: boolean; lost?: boolean; endedCmds?: readonly EndedCmdLike[] },
 ): RowTask[] | undefined {
   if (opts?.lost || opts?.blocked) return undefined
   const agents: RowTask[] = []
@@ -161,6 +288,7 @@ export function mergeRowTasks(
   for (let i = cmds.length - 1; i >= 0; i--) {
     if (promotedTasks.has(cmds[i].id)) cmds.splice(i, 1)
   }
+  const liveLogCmdIds = new Set<string>()
   for (const r of convoRunning ?? []) {
     if (!r.id) continue
     const parsed = r.ts ? Date.parse(r.ts) : NaN
@@ -188,29 +316,723 @@ export function mergeRowTasks(
       }
     } else {
       if (promotedTasks.has(r.id)) continue
+      liveLogCmdIds.add(r.id)
+      const rIdent = runningCmdIdentity(r)
       const hit =
         cmds.find((x) => x.id === r.id) ??
-        cmds.find((x) => isSyntheticHostCmd(x.id) && (sameCmdText(x.cmd || x.name, r.cmd || r.what) || sameCmdText(x.name, r.what)))
+        cmds.find((x) => sameBgCmd(taskCmdIdentity(x), rIdent))
       if (hit) {
         if (isSyntheticHostCmd(hit.id)) hit.id = r.id
-        if (!hit.name && (r.what || r.cmd)) hit.name = r.what || r.cmd || ''
-        if (!hit.cmd && r.cmd) hit.cmd = r.cmd
+        const logHasDesc = !!r.what && (!r.cmd || normCmd(r.what) !== normCmd(r.cmd))
+        const hitIsCmdFallback = !hit.name || (!!hit.cmd && normCmd(hit.name) === normCmd(hit.cmd))
+        if (logHasDesc && hitIsCmdFallback) hit.name = r.what
+        else if (!hit.name && (r.what || r.cmd)) hit.name = r.what || r.cmd || ''
+        if (r.cmd && (!hit.cmd || hit.cmd_cut || hit.fromHost || (!r.cmd_cut && r.cmd.length > hit.cmd.length))) {
+          hit.cmd = r.cmd
+          hit.cmd_cut = !!r.cmd_cut
+          hit.fromHost = undefined
+        }
+        if (!hit.cwd && r.cwd) hit.cwd = r.cwd
         if (!hit.out && r.out) hit.out = r.out
         if (!hit.since && since) hit.since = since
+        hit.live = true
       } else {
         cmds.push({
           kind: 'cmd',
           id: r.id,
           name: r.what || r.cmd || '',
           cmd: r.cmd || undefined,
+          cmd_cut: r.cmd_cut,
+          cwd: r.cwd || undefined,
           since,
           out: r.out || undefined,
+          live: true,
         })
       }
     }
   }
+  // When the conversation log has already confirmed a command ended, drop any
+  // stale host-scan live item that matches via sameBgCmd (unless the host item
+  // started strictly after the ended record's end time, i.e., a new run).
+  const confirmedEnded = (opts?.endedCmds ?? []).filter((ec) => !!ec.id && !liveLogCmdIds.has(ec.id) && !promotedTasks.has(ec.id))
+  if (confirmedEnded.length > 0) {
+    const endedIdents = confirmedEnded.map(endedCmdIdentity)
+    for (let i = cmds.length - 1; i >= 0; i--) {
+      const x = cmds[i]
+      if (liveLogCmdIds.has(x.id)) continue
+      const xIdent = taskCmdIdentity(x)
+      if (endedIdents.some((ec) => isHostCmdSupersededByEnded(xIdent, ec))) {
+        cmds.splice(i, 1)
+      }
+    }
+  }
+  const seenCmdIds = new Set(cmds.map((x) => x.id))
+  for (const ec of confirmedEnded) {
+    if (seenCmdIds.has(ec.id)) continue
+    seenCmdIds.add(ec.id)
+    const startedMs = ec.ts ? Date.parse(ec.ts) : NaN
+    const endedMs = ec.ended_at ? Date.parse(ec.ended_at) : NaN
+    const since =
+      Number.isFinite(startedMs) && startedMs > 0
+        ? startedMs
+        : Number.isFinite(endedMs) && endedMs > 0
+          ? endedMs
+          : undefined
+    const endedAt = Number.isFinite(endedMs) && endedMs > 0 ? endedMs : undefined
+    cmds.push({
+      kind: 'cmd',
+      id: ec.id,
+      name: ec.what || ec.cmd || '',
+      cmd: ec.cmd || undefined,
+      cmd_cut: ec.cmd_cut,
+      cwd: ec.cwd || undefined,
+      since,
+      endedAt,
+      status: ec.status,
+      code: ec.code,
+      out: ec.out || undefined,
+      live: false,
+    })
+  }
   const out = [...agents, ...cmds]
   return out.length ? out : undefined
+}
+
+export interface AgentBgTasksInput {
+  herdrTasks?: RowTask[]
+  convoRunning?: RunningTaskLike[]
+  endedCmds?: readonly EndedCmdLike[]
+  rawCmds?: RowCmds
+  lost?: boolean
+}
+
+export interface AgentBgTasks {
+  tasks: RowTask[] | undefined
+  live: RowTask[]
+  ended: RowTask[]
+  overflowCount: number
+  count: number
+}
+
+// summarizeBgTasks partitions a merged RowTask list into live background items
+// (running commands and kind==='agent' background tasks) and ended items, and
+// derives total command count and overflow count without cross-source ID addition:
+//   cmdCount = max(liveCmdCount, rawCmds.n)
+//   overflowCount = max(0, cmdCount - liveCmdCount)
+//   count = cmdCount + liveAgentCount
+// Intentional trade-off: when commands have already ended in the conversation
+// log while the periodic host-scan snapshot (rawCmds.n) has not refreshed yet,
+// count/overflowCount may briefly show the stale host total and self-correct on
+// the next host scan. This prevents double-counting when host-scan and log IDs
+// differ across backend truncation (maxCmdsShown=8).
+export function summarizeBgTasks(
+  tasks: readonly RowTask[] | undefined,
+  opts?: { rawCmds?: RowCmds; lost?: boolean; bgOverflow?: number },
+): AgentBgTasks {
+  if (opts?.lost) {
+    return { tasks: undefined, live: [], ended: [], overflowCount: 0, count: 0 }
+  }
+  const live: RowTask[] = []
+  const ended: RowTask[] = []
+  let liveCmdCount = 0
+  let liveAgentCount = 0
+  for (const x of tasks ?? []) {
+    if (x.live === false) {
+      ended.push(x)
+    } else if (x.kind === 'cmd') {
+      live.push(x)
+      liveCmdCount++
+    } else if (x.kind === 'agent') {
+      live.push(x)
+      liveAgentCount++
+    }
+  }
+  const hostCmdCount = Math.max(0, opts?.rawCmds?.n ?? 0)
+  const knownCmdCount = liveCmdCount + Math.max(0, opts?.bgOverflow ?? 0)
+  const cmdCount = Math.max(knownCmdCount, hostCmdCount)
+  const overflowCount = Math.max(0, cmdCount - liveCmdCount)
+  return {
+    tasks: tasks?.length ? [...tasks] : undefined,
+    live,
+    ended,
+    overflowCount,
+    count: cmdCount + liveAgentCount,
+  }
+}
+
+export interface ParentChildCounts {
+  /** Number shown on the parent fold button: active (working/blocked) nested subagents + running background tasks from summarizeBgTasks. */
+  count: number
+  /** Total nested subagent rows under this parent (all statuses). */
+  subagentCount: number
+  /** Active nested subagent rows (working, live-blocked, or with running background work). */
+  activeSubagentCount: number
+  /** Inactive nested subagent rows (idle, done, failed, or lost). */
+  inactiveSubagentCount: number
+  /** Idle/done/lost nested subagent rows (excludes failed and active subagents). */
+  idleSubagentCount: number
+  /** Failed nested subagent rows (kept visible outside the fold; excluded from idle/ended wording). */
+  failedSubagentCount: number
+  /** Running background CLI subagents (`live !== false`). */
+  runningCliCount: number
+  /** Running native non-CLI background subagents (`live !== false`). */
+  runningNativeAgentCount: number
+  /** Running background commands (`live !== false`, including host-truncated overflow). */
+  runningCmdCount: number
+  /** Total running background tasks, strictly matching summarizeBgTasks().count. */
+  runningBgCount: number
+  /** Ended/failed background commands (`live === false`). */
+  endedCmdCount: number
+  /** Ended/failed background CLI subagents (`live === false`). */
+  endedCliCount: number
+  /** Total ended/failed child-row background tasks (`endedCmdCount + endedCliCount`). */
+  endedBgCount: number
+  /** Whether the parent fold button should be rendered (true even when `count === 0` if inactive subagents or ended child tasks exist). */
+  hasToggle: boolean
+}
+
+export type SubagentRowLike = Pick<
+  ConvoListRow,
+  'status' | 'liveStatus' | 'bg' | 'cmds' | 'tasks' | 'bgOverflow' | 'lost' | 'failed'
+>
+
+// Tracks currently visible detail-panel task IDs across all visible panes
+// (single view, split panes, etc.) so the sidebar keeps every currently open
+// ended task unfolded regardless of which split side is focused.
+export interface OpenTaskRegistry {
+  set: (sourceId: string, ids: Iterable<string> | undefined) => void
+  remove: (sourceId: string) => void
+  snapshot: () => ReadonlySet<string> | undefined
+  subscribe: (listener: () => void) => () => void
+}
+
+// Legacy localStorage key formerly used to persist idle-fold expansion.
+// Cleared once on page load so returning users start with finished items folded.
+export const LEGACY_SIDE_IDLE_OPEN_KEY = 'corral.convo.idleOpen'
+
+export function clearLegacyIdleExpanded(
+  key: string = LEGACY_SIDE_IDLE_OPEN_KEY,
+  storage?: Pick<Storage, 'removeItem'> | null,
+): void {
+  try {
+    const target = storage === undefined ? (typeof window !== 'undefined' ? window.localStorage : null) : storage
+    target?.removeItem(key)
+  } catch {
+    /* unavailable or blocked */
+  }
+}
+
+export interface IdleExpandedScopeInput {
+  /** Phone stack layout (`!bar`). */
+  isPhone?: boolean
+  /** Phone list screen (`stack && screen === 'list'`): no conversation selected. */
+  isPhoneList?: boolean
+  /** Focused workspace tab (`getFocusedTab(workspace)`), authoritative on desktop/tablet even when ended or unresolved. */
+  frontTab?: { id?: string; key?: string; s?: string; pane?: string } | null
+  /** Active selection pick (`pick`), authoritative on phone chat or before a tab exists. */
+  pick?: { s?: string; pane?: string; key?: string } | null
+  /** Fallback key only when neither a tab nor a pick exists (e.g. first visit before any tab is created). */
+  fallbackKey?: string | null
+}
+
+function scopeFromSessionPane(s?: string, pane?: string): string | null {
+  if (!s) return null
+  return `session:${s}\0${pane ?? ''}`
+}
+
+// Derives the authoritative conversation scope for idle-fold reset strictly
+// from the page's selected tab/pick identity (never from list rows/entries).
+// Keeps identity stable when an entry is temporarily missing from polling or
+// not yet present for a newly started agent, distinguishes distinct ended tabs,
+// and returns null only when no conversation is selected (empty workspace or
+// phone list screen).
+export function resolveIdleExpandedScope(input: IdleExpandedScopeInput): string | null {
+  if (input.isPhoneList) return null
+  if (!input.isPhone && input.frontTab) {
+    // (Session + pane first: a pick parsed from the URL has no key yet and
+    // gains one on reselect; the same conversation must keep one identity.)
+    const t = input.frontTab
+    const sp = scopeFromSessionPane(t.s, t.pane)
+    if (sp) return sp
+    if (t.key) return t.key
+    if (t.id) return `tab:${t.id}`
+  }
+  if (input.pick) {
+    const p = input.pick
+    const sp = scopeFromSessionPane(p.s, p.pane)
+    if (sp) return sp
+    if (p.key) return p.key
+  }
+  if (input.fallbackKey) return input.fallbackKey
+  return null
+}
+
+export interface IdleExpandedStore {
+  /** Current immutable list of expanded owner keys (top-level parents & nested subagents). */
+  snapshot: () => readonly string[]
+  /** Effective expanded keys for `conversationKey` (returns empty immediately when switching before layout sync commits). */
+  effectiveFor: (conversationKey: string | null) => readonly string[]
+  /** Subscribe to changes; returns unsubscribe function. */
+  subscribe: (listener: () => void) => () => void
+  /** Toggle a parent or nested subagent fold row in memory only (never touches localStorage). */
+  toggle: (key: string) => readonly string[]
+  /** Collapse all expanded fold rows immediately. */
+  reset: () => void
+  /**
+   * Synchronize the active conversation scope. When the active conversation
+   * changes, all expanded fold rows collapse automatically; staying in the
+   * same conversation preserves whatever the user expanded.
+   */
+  syncConversation: (conversationKey: string | null) => boolean
+  /** Current tracked conversation key. */
+  conversationKey: () => string | null
+}
+
+const EMPTY_IDLE_EXPANDED: readonly string[] = Object.freeze([])
+
+export function createIdleExpandedStore(opts?: {
+  clearLegacy?: boolean
+  legacyKey?: string
+  storage?: Pick<Storage, 'removeItem'> | null
+}): IdleExpandedStore {
+  if (opts?.clearLegacy !== false) {
+    clearLegacyIdleExpanded(opts?.legacyKey ?? LEGACY_SIDE_IDLE_OPEN_KEY, opts?.storage)
+  }
+  let expanded: readonly string[] = EMPTY_IDLE_EXPANDED
+  let activeKey: string | null = null
+  let hasSynced = false
+  const listeners = new Set<() => void>()
+
+  const notify = () => {
+    for (const fn of listeners) fn()
+  }
+
+  return {
+    snapshot() {
+      return expanded
+    },
+    effectiveFor(conversationKey: string | null) {
+      if (hasSynced && conversationKey !== activeKey) return EMPTY_IDLE_EXPANDED
+      return expanded
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+    toggle(key: string) {
+      const next = expanded.includes(key) ? expanded.filter((x) => x !== key) : [...expanded, key]
+      expanded = next.length === 0 ? EMPTY_IDLE_EXPANDED : Object.freeze(next)
+      notify()
+      return expanded
+    },
+    reset() {
+      if (expanded.length === 0) return
+      expanded = EMPTY_IDLE_EXPANDED
+      notify()
+    },
+    syncConversation(conversationKey: string | null) {
+      if (!hasSynced) {
+        hasSynced = true
+        activeKey = conversationKey
+        return false
+      }
+      if (conversationKey === activeKey) return false
+      activeKey = conversationKey
+      if (expanded.length === 0) return false
+      expanded = EMPTY_IDLE_EXPANDED
+      notify()
+      return true
+    },
+    conversationKey() {
+      return activeKey
+    },
+  }
+}
+
+function sameStringSet(a: ReadonlySet<string> | undefined, b: ReadonlySet<string> | undefined): boolean {
+  if (a === b) return true
+  if (!a || !b || a.size !== b.size) return false
+  for (const x of a) if (!b.has(x)) return false
+  return true
+}
+
+export function createOpenTaskRegistry(): OpenTaskRegistry {
+  const sources = new Map<string, Set<string>>()
+  const listeners = new Set<() => void>()
+  let cached: ReadonlySet<string> | undefined
+
+  const notify = () => {
+    for (const fn of listeners) fn()
+  }
+
+  const recompute = () => {
+    const union = new Set<string>()
+    for (const ids of sources.values()) {
+      for (const id of ids) union.add(id)
+    }
+    const next: ReadonlySet<string> | undefined = union.size > 0 ? union : undefined
+    if (sameStringSet(cached, next)) return
+    cached = next
+    notify()
+  }
+
+  return {
+    set(sourceId: string, ids: Iterable<string> | undefined) {
+      const next = new Set<string>()
+      if (ids) {
+        for (const id of ids) {
+          if (id) next.add(id)
+        }
+      }
+      if (next.size === 0) {
+        if (sources.delete(sourceId)) recompute()
+        return
+      }
+      const prev = sources.get(sourceId)
+      if (sameStringSet(prev, next)) return
+      sources.set(sourceId, next)
+      recompute()
+    },
+    remove(sourceId: string) {
+      if (sources.delete(sourceId)) recompute()
+    },
+    snapshot() {
+      return cached
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+  }
+}
+
+// Reports whether a nested subagent row is actively working or waiting for confirmation
+// (idle, done, failed, and lost subagents are excluded from the parent chip number).
+export function isActiveSubagentRow(r: SubagentRowLike): boolean {
+  if (r.lost) return false
+  const st = r.liveStatus ?? r.status
+  if (st === 'blocked' || st === 'working') return true
+  if (r.bg === 'running') return true
+  return (
+    summarizeBgTasks(r.tasks, {
+      rawCmds: r.tasks ? undefined : r.cmds,
+      lost: r.lost,
+      bgOverflow: r.bgOverflow,
+    }).count > 0
+  )
+}
+
+// Single source of truth for a parent row's fold-button count and toggle visibility
+// across desktop sidebar, phone list, and tablet picker. Counts only active
+// (working/blocked) nested subagents plus running background tasks directly via
+// summarizeBgTasks (including r.bgOverflow), staying strictly aligned with the
+// conversation header's "后台 N" badge.
+export function parentChildCounts(
+  row: Pick<ConvoListRow, 'cmds' | 'tasks' | 'bgOverflow' | 'lost'>,
+  nestedChildren: readonly SubagentRowLike[] = [],
+): ParentChildCounts {
+  const subagentCount = nestedChildren.length
+  let activeSubagentCount = 0
+  let failedSubagentCount = 0
+  for (const child of nestedChildren) {
+    if (isActiveSubagentRow(child)) activeSubagentCount++
+    else if (!child.lost && child.failed) failedSubagentCount++
+  }
+  const inactiveSubagentCount = subagentCount - activeSubagentCount
+  const idleSubagentCount = inactiveSubagentCount - failedSubagentCount
+  const bg = summarizeBgTasks(row.tasks, {
+    rawCmds: row.tasks ? undefined : row.cmds,
+    lost: row.lost,
+    bgOverflow: row.bgOverflow,
+  })
+  let runningCliCount = 0
+  let runningNativeAgentCount = 0
+  let liveCmdCount = 0
+  for (const x of bg.live) {
+    if (x.kind === 'cmd') liveCmdCount++
+    else if (x.kind === 'agent' && x.agent) runningCliCount++
+    else if (x.kind === 'agent') runningNativeAgentCount++
+  }
+  let endedCmdCount = 0
+  let endedCliCount = 0
+  for (const x of bg.ended) {
+    if (x.kind === 'cmd') endedCmdCount++
+    else if (x.kind === 'agent' && x.agent) endedCliCount++
+  }
+  const runningCmdCount = liveCmdCount + bg.overflowCount
+  const runningBgCount = bg.count
+  const endedBgCount = endedCmdCount + endedCliCount
+  const count = activeSubagentCount + runningBgCount
+  const hasToggle = subagentCount > 0 || runningCliCount > 0 || runningCmdCount > 0 || endedBgCount > 0
+  return {
+    count,
+    subagentCount,
+    activeSubagentCount,
+    inactiveSubagentCount,
+    idleSubagentCount,
+    failedSubagentCount,
+    runningCliCount,
+    runningNativeAgentCount,
+    runningCmdCount,
+    runningBgCount,
+    endedCmdCount,
+    endedCliCount,
+    endedBgCount,
+    hasToggle,
+  }
+}
+
+export type ParentToggleTranslator = (key: I18nKey, params?: Record<string, string | number>) => string
+
+// Builds accurate aria-label and title strings for a parent row's fold button,
+// including arrow-only buttons when only inactive subagents or ended background
+// tasks remain (count === 0).
+export function parentToggleLabels(
+  counts: ParentChildCounts,
+  collapsed: boolean,
+  tr: ParentToggleTranslator,
+): { ariaLabel: string; title: string } {
+  if (counts.count === 0 && (counts.endedBgCount > 0 || counts.inactiveSubagentCount > 0)) {
+    const failedSubs = counts.failedSubagentCount
+    const idleSubs = counts.idleSubagentCount
+    const endedBg = counts.endedBgCount
+    if (failedSubs > 0) {
+      if (idleSubs === 0 && endedBg === 0) {
+        const key: I18nKey = collapsed
+          ? failedSubs === 1
+            ? 'convo.lineage.expandFailedSub1'
+            : 'convo.lineage.expandFailedSubs'
+          : failedSubs === 1
+            ? 'convo.lineage.collapseFailedSub1'
+            : 'convo.lineage.collapseFailedSubs'
+        const label = tr(key, { n: failedSubs })
+        return { ariaLabel: label, title: label }
+      }
+      const parts: string[] = [
+        tr(failedSubs === 1 ? 'convo.lineage.partFailedSub1' : 'convo.lineage.partFailedSubs', { n: failedSubs }),
+      ]
+      if (idleSubs > 0 && endedBg === 0) {
+        parts.push(tr(idleSubs === 1 ? 'convo.lineage.idleFold1' : 'convo.lineage.idleFold', { n: idleSubs }))
+      } else if (idleSubs > 0 && endedBg > 0) {
+        const rest = idleSubs + endedBg
+        parts.push(tr(rest === 1 ? 'convo.lineage.idleFoldMixed1' : 'convo.lineage.idleFoldMixed', { n: rest }))
+      } else if (counts.endedCmdCount > 0 && counts.endedCliCount === 0) {
+        const n = counts.endedCmdCount
+        parts.push(tr(n === 1 ? 'convo.lineage.idleFoldCmds1' : 'convo.lineage.idleFoldCmds', { n }))
+      } else if (endedBg > 0) {
+        parts.push(tr(endedBg === 1 ? 'convo.lineage.partEndedTask1' : 'convo.lineage.partEndedTasks', { n: endedBg }))
+      }
+      const label = tr(collapsed ? 'convo.lineage.expandWhat' : 'convo.lineage.collapseWhat', {
+        what: parts.join(tr('convo.bgTasks.and')),
+      })
+      return { ariaLabel: label, title: label }
+    }
+    if (idleSubs > 0 && endedBg === 0) {
+      const n = idleSubs
+      const key: I18nKey = collapsed
+        ? n === 1
+          ? 'convo.lineage.expandEndedSub1'
+          : 'convo.lineage.expandEndedSubs'
+        : n === 1
+          ? 'convo.lineage.collapseEndedSub1'
+          : 'convo.lineage.collapseEndedSubs'
+      const label = tr(key, { n })
+      return { ariaLabel: label, title: label }
+    }
+    if (idleSubs > 0 && endedBg > 0) {
+      const n = idleSubs + endedBg
+      const key: I18nKey = collapsed
+        ? n === 1
+          ? 'convo.lineage.expandEndedItem1'
+          : 'convo.lineage.expandEndedItems'
+        : n === 1
+          ? 'convo.lineage.collapseEndedItem1'
+          : 'convo.lineage.collapseEndedItems'
+      const label = tr(key, { n })
+      return { ariaLabel: label, title: label }
+    }
+    const onlyCmds = counts.endedCmdCount > 0 && counts.endedCliCount === 0
+    const n = onlyCmds ? counts.endedCmdCount : counts.endedBgCount
+    const key: I18nKey = onlyCmds
+      ? collapsed
+        ? n === 1
+          ? 'convo.lineage.expandEndedCmd1'
+          : 'convo.lineage.expandEndedCmds'
+        : n === 1
+          ? 'convo.lineage.collapseEndedCmd1'
+          : 'convo.lineage.collapseEndedCmds'
+      : collapsed
+        ? n === 1
+          ? 'convo.lineage.expandEndedTask1'
+          : 'convo.lineage.expandEndedTasks'
+        : n === 1
+          ? 'convo.lineage.collapseEndedTask1'
+          : 'convo.lineage.collapseEndedTasks'
+    const label = tr(key, { n })
+    return { ariaLabel: label, title: label }
+  }
+  if (
+    counts.activeSubagentCount === 0 &&
+    counts.runningCliCount === 0 &&
+    counts.runningNativeAgentCount === 0 &&
+    counts.runningCmdCount > 0
+  ) {
+    const n = counts.count
+    const ariaKey: I18nKey = collapsed
+      ? n === 1
+        ? 'convo.lineage.expandRunningCmd1'
+        : 'convo.lineage.expandRunningCmds'
+      : n === 1
+        ? 'convo.lineage.collapseRunningCmd1'
+        : 'convo.lineage.collapseRunningCmds'
+    return {
+      ariaLabel: tr(ariaKey, { n }),
+      title: n === 1 ? tr('convo.bgCmds1') : tr('convo.bgCmds', { n }),
+    }
+  }
+  return {
+    ariaLabel: tr('convo.lineage.toggleChildren'),
+    title: tr('convo.lineage.subCount', { n: counts.count }),
+  }
+}
+
+// resolveAgentBgTasks builds the unified background task list (live + ended +
+// host-scan overflow) for an agent regardless of whether it is working, blocked,
+// or idle (only suppressed when herdr is lost). Shared by sidebar/phone list rows
+// and the conversation header/sheet without altering liveRowCmds's turnOver gate.
+export function resolveAgentBgTasks(input: AgentBgTasksInput): AgentBgTasks {
+  if (input.lost) {
+    return { tasks: undefined, live: [], ended: [], overflowCount: 0, count: 0 }
+  }
+  const merged = mergeRowTasks(input.herdrTasks, input.convoRunning, {
+    lost: input.lost,
+    endedCmds: input.endedCmds,
+  })
+  return summarizeBgTasks(merged, {
+    rawCmds: input.rawCmds,
+    lost: input.lost,
+  })
+}
+
+// shouldKeepBgSheetOpen determines whether the phone background-tasks bottom
+// sheet may stay open. When the list becomes empty, the caller must clear its
+// open state so a later background task never auto-opens the sheet and steals focus.
+export function shouldKeepBgSheetOpen(opts: {
+  open: boolean
+  active: boolean
+  dockable: boolean
+  liveCount: number
+  endedCount: number
+  overflowCount: number
+}): boolean {
+  return opts.open && opts.active && !opts.dockable && (opts.liveCount > 0 || opts.endedCount > 0 || opts.overflowCount > 0)
+}
+
+// liveRowCmds derives the parent row's active RowCmds from the exact same
+// merged/deduplicated task list used to render child rows, so parent bg/working
+// state, tab marks, and conversation headers stay strictly consistent when an
+// ended command supersedes a stale host-scan snapshot.
+export function liveRowCmds(
+  mergedTasks: readonly RowTask[] | undefined,
+  opts?: {
+    rawCmds?: RowCmds
+    endedCmds?: readonly EndedCmdLike[]
+    turnOver?: boolean
+    blocked?: boolean
+    lost?: boolean
+  },
+): RowCmds | undefined {
+  if (opts?.lost || opts?.blocked || opts?.turnOver === false) return undefined
+  const liveCmds = (mergedTasks ?? []).filter((x) => x.kind === 'cmd' && x.live !== false)
+  const raw = opts?.rawCmds
+  const liveIds = new Set(liveCmds.map((x) => x.id))
+  const promotedIds = new Set(
+    (mergedTasks ?? []).filter((x) => x.kind === 'agent' && !!x.agent && !!x.task).map((x) => x.task!),
+  )
+  const endedIds = new Set((opts?.endedCmds ?? []).map((e) => e.id).filter(Boolean))
+  const rawListIds = new Set((raw?.list ?? []).map((c) => c.task).filter(Boolean))
+
+  const overflowTasks: string[] = []
+  let overflowCount = 0
+  if (raw?.tasks?.length) {
+    const seenOverflow = new Set<string>()
+    for (const id of raw.tasks) {
+      if (!id || rawListIds.has(id) || liveIds.has(id) || promotedIds.has(id) || endedIds.has(id) || seenOverflow.has(id)) {
+        continue
+      }
+      seenOverflow.add(id)
+      overflowTasks.push(id)
+    }
+    overflowCount = overflowTasks.length
+  } else if (raw && raw.n > raw.list.length) {
+    overflowCount = raw.n - raw.list.length
+  }
+
+  const total = liveCmds.length + overflowCount
+  if (total === 0) return undefined
+  return {
+    n: total,
+    list: liveCmds.map((x) => ({
+      task: x.id,
+      title: x.cmd || x.name || undefined,
+      desc: x.cmd && x.name && x.name !== x.cmd ? x.name : undefined,
+      since: x.since,
+      out: x.out,
+    })),
+    ...(overflowTasks.length ? { tasks: [...liveCmds.map((x) => x.id), ...overflowTasks] } : {}),
+  }
+}
+
+// buildWorkItems builds the deduplicated list of currently running background
+// items (subagents + commands) for the panel prev/next stepper using sameBgCmd
+// as the sole identity rule, and skips stale host-scanned commands superseded
+// by confirmed endedCmds (while preserving newer runs started after ended_at).
+export function buildWorkItems(
+  runningItems: readonly RunningTaskLike[],
+  hostCmds: RowCmds | undefined,
+  opts?: { subsOk?: boolean; isSubId?: (id: string) => boolean; endedCmds?: readonly EndedCmdLike[] },
+): RunningTaskLike[] {
+  const subsOk = opts?.subsOk ?? true
+  const isSubId = opts?.isSubId ?? (() => true)
+  const base = runningItems.filter((r) => (r.kind === 'agent' && isSubId(r.id) && (subsOk || !!r.agent)) || r.kind === 'cmd')
+  const seen = new Set(base.map((r) => r.id))
+  const baseCmds = base.filter((r) => r.kind === 'cmd')
+  const baseCmdIdents = baseCmds.map(runningCmdIdentity)
+  const matchedBase = new Set<number>()
+  const endedIdents = (opts?.endedCmds ?? []).filter((ec) => !!ec.id && !seen.has(ec.id)).map(endedCmdIdentity)
+  for (const c of hostCmds?.list ?? []) {
+    if (!c.task || seen.has(c.task)) continue
+    const cIdent = hostCmdIdentity(c)
+    if (endedIdents.some((ec) => isHostCmdSupersededByEnded(cIdent, ec))) {
+      continue
+    }
+    let dup = false
+    for (let i = 0; i < baseCmds.length; i++) {
+      if (matchedBase.has(i)) continue
+      if (sameBgCmd(cIdent, baseCmdIdents[i])) {
+        matchedBase.add(i)
+        dup = true
+        break
+      }
+    }
+    if (dup) continue
+    seen.add(c.task)
+    base.push({
+      id: c.task,
+      kind: 'cmd',
+      what: c.desc || c.title || '',
+      cmd: c.title || undefined,
+      cmd_cut: cIdent.cmdCut || undefined,
+      fromHost: true,
+      out: c.out,
+      ts: c.since ? new Date(c.since).toISOString() : undefined,
+    })
+  }
+  return base
 }
 
 // conversationRunningItems builds the unified list of running background items
@@ -224,7 +1046,7 @@ export function conversationRunningItems(
   convoRunning: RunningTaskLike[] | undefined,
   agentTasks: RowTask[] | undefined,
 ): RunningTaskLike[] {
-  const cliFromTasks = (agentTasks ?? []).filter((x) => x.kind === 'agent' && !!x.agent)
+  const cliFromTasks = (agentTasks ?? []).filter((x) => x.kind === 'agent' && !!x.agent && x.live !== false)
   const promotedByTask = new Map<string, RowTask[]>()
   for (const x of cliFromTasks) {
     if (!x.task) continue
@@ -576,7 +1398,7 @@ export function resolveSubPeers<P>(opts: {
 
 // convoLastUserMs returns the unix-ms timestamp of the latest non-mid, non-gone
 // user message in the conversation (matching the conversation header's timer).
-export function convoLastUserMs(entries: EntryLike[]): number | undefined {
+export function convoLastUserMs(entries: readonly EntryLike[]): number | undefined {
   for (let i = entries.length - 1; i >= 0; i--) {
     const e = entries[i]
     if (e.role === 'user' && !e.mid && !e.gone && e.ts) {
@@ -609,7 +1431,412 @@ export interface AgentMarkInput {
   failed?: string | boolean
   lost?: boolean
   /** Its background tasks: an agent CLI among them counts as background work, as commands do. */
-  tasks?: readonly { kind: string; agent?: string }[]
+  tasks?: readonly { kind: string; agent?: string; live?: boolean }[]
+}
+
+const BG_LOG_OUTPUT_TAG = /<output>([\s\S]*?)<\/output>/
+const BG_LOG_OUTPUT_MAX = 16 * 1024
+const MAX_REDIRECT_FILES = 8
+
+const IGNORED_REDIRECT_PATHS = new Set(['/dev/null', '/dev/stdout', '/dev/stderr', '/dev/stdin', '/dev/tty'])
+// Strict allowlist for redirect extraction: reject multiline commands, here-docs
+// / input redirects (<), quotes, backticks, variables ($), tilde (~), globs,
+// subshells/groups, semicolons, backslashes, comments, and logical OR (||).
+const FORBIDDEN_REDIRECT_SYNTAX = /[\r\n'"`$~*?[\]{}();\\<#]|\|\|/
+const PLAIN_REDIRECT_TOKEN = /^[A-Za-z0-9._/-]+$/
+
+function normalizePosixPath(p: string): string {
+  const isHome = p === '~' || p.startsWith('~/')
+  const isAbs = p.startsWith('/')
+  const body = isHome ? p.slice(2) : isAbs ? p.slice(1) : p
+  const segs: string[] = []
+  for (const s of body.split('/')) {
+    if (!s || s === '.') continue
+    if (s === '..') {
+      if (segs.length && segs[segs.length - 1] !== '..') segs.pop()
+      else if (!isAbs && !isHome) segs.push('..')
+    } else {
+      segs.push(s)
+    }
+  }
+  if (isHome) return segs.length ? '~/' + segs.join('/') : '~'
+  if (isAbs) return '/' + segs.join('/')
+  return segs.join('/')
+}
+
+function resolveAgainstDir(raw: string, baseDir: string | undefined): string | null {
+  if (raw.startsWith('/')) return normalizePosixPath(raw)
+  if (!baseDir) return null
+  const base = baseDir.trim()
+  if (!base || (!base.startsWith('/') && base !== '~' && !base.startsWith('~/'))) return null
+  return normalizePosixPath(base.replace(/\/+$/, '') + '/' + raw)
+}
+
+function isIgnoredRedirectPath(p: string): boolean {
+  return IGNORED_REDIRECT_PATHS.has(p) || p.startsWith('/dev/fd/')
+}
+
+function isPlainPathToken(tok: string): boolean {
+  if (!tok || !PLAIN_REDIRECT_TOKEN.test(tok)) return false
+  if (tok.startsWith('-') || tok.endsWith('/')) return false
+  if (/^\d+$/.test(tok)) return false
+  return true
+}
+
+function toRedirectFile(raw: string, baseDir: string | undefined): RedirectFile | null {
+  if (!isPlainPathToken(raw) || isIgnoredRedirectPath(raw)) return null
+  const resolved = resolveAgainstDir(raw, baseDir)
+  if (!resolved) return null
+  const slash = resolved.lastIndexOf('/')
+  const name = slash >= 0 ? resolved.slice(slash + 1) : resolved
+  if (!name || name === '.' || name === '..') return null
+  const display = !raw.startsWith('/') ? raw : resolved.replace(/^\/(?:home|Users)\/[^/]+(?=\/|$)|^\/root(?=\/|$)/, '~')
+  return { name, path: resolved, display }
+}
+
+// extractRedirectFiles strictly lists redirected output files ONLY when the
+// entire command is complete (not truncated) and matches the simple, certain
+// form: optional single `cd <plain-path> &&` + one command ending in
+// `> <file>`, `>> <file>`, `2>&1`, or `| tee [-a] <file>` where every path
+// is a plain token ([A-Za-z0-9._/-]+). Any shell metacharacters, here-docs,
+// quotes, variables, globs, subshells, loops, pipelines, or ambiguity returns [].
+export function extractRedirectFiles(
+  cmd: string | undefined,
+  sessionCwd?: string,
+  opts?: { complete?: boolean },
+): RedirectFile[] {
+  if (opts?.complete === false || !cmd) return []
+  const trimmed = cmd.replace(/^[ \t]+|[ \t]+$/g, '')
+  if (!trimmed || FORBIDDEN_REDIRECT_SYNTAX.test(trimmed)) return []
+
+  let baseDir = sessionCwd?.trim() ? normalizePosixPath(sessionCwd.trim()) : undefined
+  if (baseDir && !baseDir.startsWith('/') && baseDir !== '~' && !baseDir.startsWith('~/')) baseDir = undefined
+
+  let body = trimmed
+  if (/^cd[ \t]/.test(body)) {
+    const cdMatch = /^cd[ \t]+([^ \t&|>]+)[ \t]+&&[ \t]+(.+)$/.exec(body)
+    if (!cdMatch) return []
+    const dir = cdMatch[1]
+    if (!isPlainPathToken(dir)) return []
+    const nextDir = resolveAgainstDir(dir, baseDir)
+    if (!nextDir) return []
+    baseDir = nextDir
+    body = cdMatch[2].trim()
+  }
+
+  // Only one optional leading `cd <dir> &&` is allowed; reject any remaining &&.
+  if (!body || body.includes('&&') || /^cd(?:[ \t]|$)/.test(body)) return []
+
+  if (body.includes('|')) {
+    const parts = body.split('|')
+    if (parts.length !== 2) return []
+    const left = parts[0].trim().replace(/[ \t]+2>&1$/, '').trim()
+    const right = parts[1].trim()
+    if (!left || /[>&|]/.test(left)) return []
+    const teeMatch = /^tee(?:[ \t]+-a)?[ \t]+([A-Za-z0-9._/-]+)(?:[ \t]+2>&1)?$/.exec(right)
+    if (!teeMatch) return []
+    const raw = teeMatch[1]
+    if (isIgnoredRedirectPath(raw)) return []
+    const f = toRedirectFile(raw, baseDir)
+    return f ? [f] : []
+  }
+
+  let rest = body
+  const rawTargets: string[] = []
+  while (rest) {
+    const fdDup = /(?:^|[ \t]+)2>&1$/.exec(rest)
+    if (fdDup) {
+      rest = rest.slice(0, fdDup.index).trimEnd()
+      continue
+    }
+    const redir = /(?:^|[ \t]+)(?:[12]?>>|[12]?>)[ \t]*([A-Za-z0-9._/-]+)$/.exec(rest)
+    if (redir) {
+      const target = redir[1]
+      if (!isPlainPathToken(target)) return []
+      if (!isIgnoredRedirectPath(target)) rawTargets.push(target)
+      rest = rest.slice(0, redir.index).trimEnd()
+      continue
+    }
+    break
+  }
+
+  if (!rest || /[>&|]/.test(rest) || rawTargets.length === 0) return []
+
+  rawTargets.reverse()
+  const seen = new Set<string>()
+  const out: RedirectFile[] = []
+  for (const raw of rawTargets) {
+    if (out.length >= MAX_REDIRECT_FILES) break
+    const f = toRedirectFile(raw, baseDir)
+    if (!f) return []
+    if (seen.has(f.path)) continue
+    seen.add(f.path)
+    out.push(f)
+  }
+  return out
+}
+
+function trimTail(text: string, max: number): { text: string; cut: boolean } {
+  if (text.length <= max) return { text, cut: false }
+  let from = text.length - max
+  const nl = text.indexOf('\n', from)
+  if (nl >= from && nl - from < max / 2 && nl + 1 < text.length) from = nl + 1
+  return { text: text.slice(from), cut: true }
+}
+
+function stripBgOutputTags(raw: string): string {
+  const tagged = BG_LOG_OUTPUT_TAG.exec(raw)
+  if (tagged) return tagged[1].trim()
+  let s = raw
+  const openIdx = s.indexOf('<output>')
+  if (openIdx >= 0) s = s.slice(openIdx + '<output>'.length)
+  const closeIdx = s.lastIndexOf('</output>')
+  if (closeIdx >= 0) s = s.slice(0, closeIdx)
+  s = s.replace(/<\/?(?:output|retrieval_status|task_id|status|task_type|exit_code)>/g, '')
+  return s.trim()
+}
+
+type BgOut = { text: string; cut: boolean }
+
+function isFullerSameOutput(fuller: BgOut, shorter: BgOut): boolean {
+  if (fuller.text === shorter.text) return !fuller.cut || shorter.cut
+  return shorter.cut && fuller.text.length > shorter.text.length && fuller.text.endsWith(shorter.text)
+}
+
+function preferNewerComplete(newer: BgOut | null, older: BgOut | null): BgOut | null {
+  if (!newer) return older
+  if (!older) return newer
+  if (newer.cut && !older.cut) return older
+  if (isFullerSameOutput(older, newer)) return older
+  return newer
+}
+
+// findBgCmdLogOutput searches ALL already-loaded BashOutput/TaskOutput results
+// for taskId and picks the newest complete (untruncated) output; if every
+// recorded result is truncated, returns the longest one (ties prefer newer).
+export function findBgCmdLogOutput(
+  entries: readonly LogEntryLike[] | undefined,
+  taskId: string | undefined,
+): { text: string; cut: boolean } | null {
+  const id = (taskId ?? '').trim()
+  if (!id || !entries?.length) return null
+  let bestCut: { text: string; cut: boolean } | null = null
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i]
+    if (e.gone) continue
+    for (let j = e.parts.length - 1; j >= 0; j--) {
+      const p = e.parts[j]
+      if (p.kind !== 'tool' || !p.tool || p.tool.error) continue
+      const t = p.tool
+      if (t.name !== 'BashOutput' && t.name !== 'TaskOutput') continue
+      if ((t.detail ?? '').trim() !== id) continue
+      const raw = t.result_tail || t.result || ''
+      const cleaned = stripBgOutputTags(raw)
+      if (!cleaned) continue
+      const trimmed = trimTail(cleaned, BG_LOG_OUTPUT_MAX)
+      const cut = !!t.truncated || !!t.result_tail || trimmed.cut
+      const cand = { text: trimmed.text, cut }
+      if (!cut) return cand
+      if (!bestCut || cand.text.length > bestCut.text.length) bestCut = cand
+    }
+  }
+  return bestCut
+}
+
+// findBgCmdExitInfo looks up the ended background command's exit status, exit
+// code, and elapsed duration from already-loaded conversation entries.
+export function findBgCmdExitInfo(
+  entries: readonly LogEntryLike[] | undefined,
+  taskId: string | undefined,
+  what?: string,
+  cmd?: string,
+  startTs?: string,
+): BgCmdExitInfo | null {
+  if (!entries?.length) return null
+  const id = (taskId ?? '').trim()
+  const startMs = startTs ? Date.parse(startTs) : NaN
+  const durationOf = (endTs?: string): number | undefined => {
+    const endMs = endTs ? Date.parse(endTs) : NaN
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) return undefined
+    return endMs - startMs
+  }
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i]
+    if (e.gone) continue
+    for (let j = e.parts.length - 1; j >= 0; j--) {
+      const p = e.parts[j]
+      if (p.kind === 'event' && p.event?.kind === 'task' && (p.event.task === 'cmd' || p.event.task === 'monitor')) {
+        const ev = p.event
+        if (ev.status !== 'done' && ev.status !== 'failed' && ev.status !== 'stopped') continue
+        const byId = !!id && !!ev.task_id && ev.task_id === id
+        const byText = !ev.task_id && !!ev.text && ((!!what && ev.text === what) || (!!cmd && ev.text === cmd))
+        if (!byId && !byText) continue
+        return {
+          status: ev.status,
+          code: ev.code,
+          endedAt: e.ts,
+          durationMs: durationOf(e.ts),
+        }
+      }
+      if (p.kind === 'tool' && p.tool && id && p.tool.id === id && p.tool.done) {
+        return {
+          status: p.tool.error ? 'failed' : 'done',
+          endedAt: e.ts,
+          durationMs: durationOf(e.ts),
+        }
+      }
+    }
+  }
+  return null
+}
+
+// resolveBgCmdPanel merges the opened background command snapshot with live
+// convo.running, hostCmds, agentTasks, and already-loaded conversation entries
+// so the read-only command panel always shows the richest available data
+// (full command, start time, working directory, running/ended state, exit info,
+// recent log output, and any detected redirected output files).
+export function resolveBgCmdPanel(opts: {
+  bgCmd: RunningTaskLike
+  running?: readonly RunningTaskLike[]
+  endedCmds?: readonly EndedCmdLike[]
+  hostCmds?: RowCmds
+  agentTasks?: readonly RowTask[]
+  entries?: readonly LogEntryLike[]
+  sessionCwd?: string
+}): {
+  item: RunningTaskLike
+  gone: boolean
+  logOut: { text: string; cut: boolean } | null
+  exitInfo: BgCmdExitInfo | null
+  cwd?: string
+  redirectFiles: RedirectFile[]
+} {
+  const { bgCmd, running, endedCmds, hostCmds, agentTasks, entries, sessionCwd } = opts
+  const bgIdent = runningCmdIdentity(bgCmd)
+  const liveRun =
+    running?.find((x) => x.kind === 'cmd' && x.id === bgCmd.id) ??
+    running?.find((x) => x.kind === 'cmd' && sameBgCmd(runningCmdIdentity(x), bgIdent))
+  const endedHit =
+    !liveRun
+      ? endedCmds?.find((x) => x.id === bgCmd.id) ??
+        endedCmds?.find((x) => isHostCmdSupersededByEnded(bgIdent, endedCmdIdentity(x)))
+      : undefined
+  const hostHit = hostCmds?.list.find((c) => c.task === (liveRun?.id ?? bgCmd.id)) ?? hostCmds?.list.find((c) => c.task === bgCmd.id)
+  const taskHit = agentTasks?.find((x) => x.kind === 'cmd' && (x.id === (liveRun?.id ?? endedHit?.id ?? bgCmd.id) || x.id === bgCmd.id))
+
+  const id = liveRun?.id ?? endedHit?.id ?? bgCmd.id
+  const what = liveRun?.what || endedHit?.what || bgCmd.what || hostHit?.desc || hostHit?.title || ''
+
+  let cmd: string | undefined
+  let cmdComplete = false
+  let cmdCut: boolean | undefined
+  let fromHost = false
+  if (liveRun?.cmd) {
+    cmd = liveRun.cmd
+    cmdCut = liveRun.cmd_cut
+    cmdComplete = !liveRun.cmd_cut
+  } else if (endedHit?.cmd) {
+    cmd = endedHit.cmd
+    cmdCut = endedHit.cmd_cut
+    cmdComplete = !endedHit.cmd_cut
+  } else if (bgCmd.cmd) {
+    cmd = bgCmd.cmd
+    cmdCut = bgCmd.cmd_cut
+    const fromHostOnly = !!bgCmd.fromHost || (!!hostHit && normCmd(bgCmd.cmd) === normCmd(hostHit.title))
+    fromHost = fromHostOnly
+    cmdComplete = !bgCmd.cmd_cut && !isSyntheticHostCmd(bgCmd.id) && !fromHostOnly
+  } else if (hostHit?.title) {
+    cmd = hostHit.title
+    cmdCut = isHostTitleCut(hostHit.title) || undefined
+    fromHost = true
+    cmdComplete = false
+  }
+
+  const cwd = liveRun?.cwd || endedHit?.cwd || bgCmd.cwd || taskHit?.cwd || sessionCwd || undefined
+  const out = liveRun?.out || endedHit?.out || bgCmd.out || hostHit?.out || taskHit?.out || undefined
+  const ts =
+    liveRun?.ts ||
+    endedHit?.ts ||
+    bgCmd.ts ||
+    (hostHit?.since ? new Date(hostHit.since).toISOString() : undefined) ||
+    (taskHit?.since ? new Date(taskHit.since).toISOString() : undefined)
+  const note = liveRun?.note || bgCmd.note || undefined
+
+  // Unified "newest & most complete" output rule:
+  // - While live, liveRun.output carries the parser's latest 16 KiB structured
+  //   stdout/stderr from every BashOutput/TaskOutput (never "ok", never 4 KiB
+  //   result_tail), so it takes precedence unless entryOut is complete while
+  //   liveRun is truncated/absent.
+  // - Once ended, entryOut beats a stale snapshot ONLY when it does not
+  //   downgrade a complete (or fuller tail) output to a truncated result_tail.
+  const entryOut = findBgCmdLogOutput(entries, id)
+  const liveOut: BgOut | null = liveRun?.output ? { text: liveRun.output, cut: !!liveRun.output_cut } : null
+  const snapOut: BgOut | null = bgCmd.output ? { text: bgCmd.output, cut: !!bgCmd.output_cut } : null
+  const bestLogOut = liveOut ? preferNewerComplete(liveOut, entryOut) : entryOut
+  const logOut = preferNewerComplete(bestLogOut, snapOut)
+
+  const gone = !liveRun && (!!endedHit || (!hostHit && !(taskHit && taskHit.live !== false)))
+  let exitInfo: BgCmdExitInfo | null = null
+  if (gone) {
+    const entryExit = findBgCmdExitInfo(entries, id, what, cmd, ts)
+    const calcDuration = (endTs?: string): number | undefined => {
+      const startMs = ts ? Date.parse(ts) : NaN
+      const endMs = endTs ? Date.parse(endTs) : NaN
+      if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) return undefined
+      return endMs - startMs
+    }
+    if (entryExit) {
+      const endedAt = entryExit.endedAt || endedHit?.ended_at
+      exitInfo = {
+        status: entryExit.status,
+        code: entryExit.code ?? endedHit?.code,
+        endedAt,
+        durationMs: entryExit.durationMs ?? calcDuration(endedAt),
+      }
+    } else if (endedHit) {
+      const endedAt = endedHit.ended_at
+      exitInfo = {
+        status: endedHit.status ?? 'done',
+        code: endedHit.code,
+        endedAt,
+        durationMs: calcDuration(endedAt),
+      }
+    } else if (taskHit && taskHit.live === false && taskHit.status) {
+      const endedAt = taskHit.endedAt ? new Date(taskHit.endedAt).toISOString() : undefined
+      exitInfo = {
+        status: taskHit.status,
+        code: taskHit.code,
+        endedAt,
+        durationMs: calcDuration(endedAt),
+      }
+    }
+  }
+
+  const redirectFiles = extractRedirectFiles(cmd, cwd, { complete: cmdComplete })
+
+  return {
+    item: {
+      ...bgCmd,
+      ...(liveRun ?? {}),
+      id,
+      kind: 'cmd',
+      what,
+      cmd,
+      cmd_cut: cmdCut,
+      fromHost: fromHost || undefined,
+      cwd,
+      out,
+      ts,
+      note,
+      output: logOut?.text,
+      output_cut: logOut?.cut,
+    },
+    gone,
+    logOut,
+    exitInfo,
+    cwd,
+    redirectFiles,
+  }
 }
 
 export function agentStatusMark(input: AgentMarkInput): AgentStatusMark {
@@ -620,8 +1847,285 @@ export function agentStatusMark(input: AgentMarkInput): AgentStatusMark {
   if (input.bg === 'running') return 'bg'
   if (st === 'working') return 'working'
   const hasCmds = typeof input.cmds === 'boolean' ? input.cmds : !!(input.cmds && (input.cmds.n === undefined || input.cmds.n > 0))
-  if (hasCmds || input.tasks?.some((x) => x.kind === 'agent' && !!x.agent)) return 'bg'
+  if (hasCmds || input.tasks?.some((x) => x.kind === 'agent' && !!x.agent && x.live !== false)) return 'bg'
   if (input.bg === 'stale') return 'stale'
   if (st === 'done') return 'done'
   return ''
+}
+
+export interface WorkingSinceBindLike {
+  pane?: string
+  pid?: number
+  start?: number
+  session?: string
+  agent?: string
+}
+
+// Same bound agent process/session (ignoring volatile fields such as pane title
+// so a mid-turn rename or late Codex session ID binding does not lose state).
+export function sameSessionBind(a?: WorkingSinceBindLike, b?: WorkingSinceBindLike): boolean {
+  return (
+    !!a &&
+    !!b &&
+    a.pane === b.pane &&
+    a.pid === b.pid &&
+    a.start === b.start &&
+    a.agent === b.agent &&
+    (!a.session || !b.session || a.session === b.session)
+  )
+}
+
+// Compute the active turn's start timestamp from the full retained log (not
+// just a 40-entry tail). If the latest user entry has rotated out of the
+// retained window while the same bound session continues, preserve the
+// previously known turn start instead of falling back to `kept.at`.
+export function resolveWorkingSince(
+  allEntries: readonly EntryLike[],
+  prev?: { bind?: WorkingSinceBindLike; workingSince?: number },
+  nextBind?: WorkingSinceBindLike,
+): number | undefined {
+  const fromLog = convoLastUserMs(allEntries)
+  if (fromLog !== undefined) return fromLog
+  if (prev?.workingSince && sameSessionBind(prev.bind, nextBind)) return prev.workingSince
+  return undefined
+}
+
+export interface HerdrSummaryFingerprintInput {
+  paneId: string
+  session?: string
+  rawStatus: string
+  lost?: boolean
+  since?: number
+  round?: number
+  rawBg?: string
+  bgN?: number
+  bgSince?: number
+  failed?: string
+  interrupted?: boolean
+  waitKind?: string
+  paneTitle: string // spinner-stripped paneTitle(a.title)
+  label?: string
+  threadTitle?: string
+  bgCmds?: number
+  bgCmdTasks?: readonly string[]
+  bgCmdList?: readonly { task?: string; title?: string; desc?: string; since?: number; out?: string }[]
+  bgAgentList?: readonly { id?: string; what?: string; since?: number; agent?: string; task?: string; cmd?: string }[]
+}
+
+// Deterministic content fingerprint of every server-reported field of a herdr
+// agent summary (excluding client-local derivations like `ackBg`-adjusted
+// status/bg), including all displayed bg_cmd_list / bg_agent_list item
+// attributes (since/title/desc/out, task/agent/cmd/what/id).
+export function herdrSummaryFingerprint(input: HerdrSummaryFingerprintInput): string {
+  return JSON.stringify([
+    input.paneId,
+    input.session ?? '',
+    input.rawStatus,
+    input.lost ? 1 : 0,
+    input.since ?? 0,
+    input.round ?? 0,
+    input.rawBg ?? '',
+    input.bgN ?? 0,
+    input.bgSince ?? 0,
+    input.failed ?? '',
+    input.interrupted ? 1 : 0,
+    input.waitKind ?? '',
+    input.paneTitle,
+    input.label ?? '',
+    input.threadTitle ?? '',
+    input.bgCmds ?? 0,
+    input.bgCmdTasks ? [...input.bgCmdTasks] : [],
+    input.bgCmdList
+      ? input.bgCmdList.map((c) => [c.task ?? '', c.title ?? '', c.desc ?? '', c.since ?? 0, c.out ?? ''])
+      : [],
+    input.bgAgentList
+      ? input.bgAgentList.map((x) => [x.id ?? '', x.what ?? '', x.since ?? 0, x.agent ?? '', x.task ?? '', x.cmd ?? ''])
+      : [],
+  ])
+}
+
+// Monotonic per-session herdr summary generation tracker: every fingerprint
+// change increments the generation counter by 1 so an A -> B -> A revert
+// advances 1 -> 2 -> 3 and NEVER resurrects an invalidated cache snapshot.
+export interface HerdrGenTracker {
+  observe(key: string, fingerprint: string): number
+  current(key: string): number
+  clear(): void
+}
+
+export function createHerdrGenTracker(): HerdrGenTracker {
+  const map = new Map<string, { fp: string; gen: number }>()
+  return {
+    observe(key: string, fingerprint: string): number {
+      const prev = map.get(key)
+      if (!prev) {
+        map.set(key, { fp: fingerprint, gen: 1 })
+        return 1
+      }
+      if (prev.fp === fingerprint) return prev.gen
+      const nextGen = prev.gen + 1
+      map.set(key, { fp: fingerprint, gen: nextGen })
+      return nextGen
+    },
+    current(key: string): number {
+      return map.get(key)?.gen ?? 0
+    },
+    clear() {
+      map.clear()
+    },
+  }
+}
+
+// Whether a completed `/conversation` read may be committed to the sidebar
+// cache: for herdr sessions, the summary generation at response arrival must
+// still match the generation captured when the request was issued (never stamp
+// an in-flight response with a newer generation). Non-herdr/tmux reads have no
+// herdr generation (both undefined) and are always accepted.
+export function shouldKeepReadForSidebar(genBefore?: number, genAfter?: number): boolean {
+  if (genBefore === undefined && genAfter === undefined) return true
+  return genBefore !== undefined && genBefore > 0 && genAfter === genBefore
+}
+
+// How long a local `/rename` optimistic title stays protected from stale log
+// reads before timing out if the CLI never writes the new title to the log.
+export const OPTIMISTIC_RENAME_TTL_MS = 60_000
+
+export interface PendingRenameTitle {
+  title: string
+  until: number
+  /** Bound log session id when `/rename` was sent; changing sessions (e.g. `/clear`) drops it. */
+  session?: string
+}
+
+// Resolve whether a conversation log title should be exposed in the cached
+// summary:
+// 1. While a local `/rename` optimistic title is pending (same bound log
+//    session, within 60s, not yet echoed by the log), preserve the optimistic
+//    title so an immediate stale log read never overwrites sidebar/tab titles,
+//    unless herdr's pane title changed externally to a different name.
+// 2. Otherwise, if herdr's pane title changed externally while the log's own
+//    title stayed unchanged, treat that old log title as superseded until the
+//    log records a different title.
+export function resolveKeptLogTitle(opts: {
+  rawTitle?: string
+  paneTitle?: string
+  session?: string
+  now?: number
+  pendingRename?: PendingRenameTitle
+  prev?: { rawTitle?: string; paneTitle?: string; supersededTitle?: string }
+}): { title?: string; supersededTitle?: string; pendingRename?: PendingRenameTitle } {
+  const raw = opts.rawTitle || undefined
+  const now = opts.now ?? Date.now()
+  const sessionMismatch =
+    !!opts.pendingRename?.session &&
+    opts.session !== undefined &&
+    opts.session !== opts.pendingRename.session
+  const pending =
+    opts.pendingRename &&
+    opts.pendingRename.title &&
+    !sessionMismatch &&
+    now < opts.pendingRename.until
+      ? opts.pendingRename
+      : undefined
+  if (pending) {
+    if (raw === pending.title) {
+      return { title: raw, supersededTitle: undefined, pendingRename: undefined }
+    }
+    const externallyRenamedElsewhere =
+      opts.prev?.paneTitle !== undefined &&
+      opts.paneTitle !== undefined &&
+      opts.paneTitle !== opts.prev.paneTitle &&
+      opts.paneTitle !== pending.title
+    if (!externallyRenamedElsewhere) {
+      return { title: pending.title, supersededTitle: undefined, pendingRename: pending }
+    }
+  }
+  if (!raw) return { title: undefined, supersededTitle: undefined, pendingRename: undefined }
+  const prev = opts.prev
+  if (prev?.supersededTitle && raw === prev.supersededTitle) {
+    return { title: undefined, supersededTitle: prev.supersededTitle, pendingRename: undefined }
+  }
+  if (
+    prev &&
+    prev.rawTitle === raw &&
+    prev.paneTitle !== undefined &&
+    opts.paneTitle !== undefined &&
+    prev.paneTitle !== opts.paneTitle
+  ) {
+    return { title: undefined, supersededTitle: raw, pendingRename: undefined }
+  }
+  return { title: raw, supersededTitle: undefined, pendingRename: undefined }
+}
+
+export interface KeptConvoOverlayLike {
+  herdrGen?: number
+  available: boolean
+  bind?: WorkingSinceBindLike
+  agentStatus?: 'busy' | 'idle' | 'waiting'
+  waitingFor?: string
+  title?: string
+  running?: RunningTaskLike[]
+  endedCmds?: EndedCmdLike[]
+  workingSince?: number
+  interrupted?: boolean
+}
+
+export interface HerdrKeptOverlayInput {
+  herdr: {
+    paneId: string
+    session?: string
+    lost?: boolean
+    gen: number
+  }
+  kept?: KeptConvoOverlayLike
+}
+
+export interface HerdrKeptOverlayResult {
+  usable: boolean
+  convoLive: boolean
+  convoAgent?: string
+  convoStatus?: 'busy' | 'idle' | 'waiting'
+  convoWaitingFor?: string
+  convoWorkingSince?: number
+  interrupted: boolean
+  convoRunning?: RunningTaskLike[]
+  endedCmds?: EndedCmdLike[]
+  cachedTitle?: string
+}
+
+// Single unified monotonic-generation cache overlay for herdr rows (zero
+// timestamp comparisons, irreversible invalidation):
+// - A cached conversation snapshot is valid if and only if it matches the
+//   pane/session AND its recorded `herdrGen` strictly equals the session's
+//   current monotonic herdr generation (`herdr.gen`).
+// - Whenever ANY sidebar-relevant field of the herdr summary changes, the
+//   generation increments irreversibly (A -> B -> A yields 1 -> 2 -> 3),
+//   invalidating all cache-derived fields atomically.
+export function resolveHerdrKeptOverlay(input: HerdrKeptOverlayInput): HerdrKeptOverlayResult {
+  const { herdr, kept } = input
+  const samePane =
+    !herdr.lost &&
+    !!kept?.bind &&
+    kept.bind.pane === herdr.paneId &&
+    (!herdr.session || !kept.bind.session || kept.bind.session === herdr.session)
+  const usable = samePane && !!kept?.herdrGen && herdr.gen > 0 && kept.herdrGen === herdr.gen
+  if (!usable || !kept) {
+    return {
+      usable: false,
+      convoLive: false,
+      interrupted: false,
+    }
+  }
+  return {
+    usable: true,
+    convoLive: true,
+    convoAgent: kept.bind?.agent,
+    convoStatus: kept.agentStatus,
+    convoWaitingFor: kept.waitingFor,
+    convoWorkingSince: kept.workingSince,
+    interrupted: !!kept.interrupted,
+    convoRunning: kept.available ? kept.running : undefined,
+    endedCmds: kept.endedCmds,
+    cachedTitle: kept.title || undefined,
+  }
 }

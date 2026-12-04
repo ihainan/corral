@@ -188,11 +188,14 @@ func TestOpenCodeTrouble(t *testing.T) {
 		`{"k":"m","id":"msg_2","c":20,"u":22,"d":"{\"role\":\"assistant\",\"time\":{\"created\":20},\"error\":{\"name\":\"MessageAbortedError\",\"data\":{\"message\":\"aborted\"}}}"}` + "\n" +
 		`{"k":"p","id":"prt_2","m":"msg_2","c":21,"u":21,"d":"{\"type\":\"text\",\"text\":\"half\"}"}` + "\n"))
 	es := c.Since(0)
-	if len(es) != 2 || es[0].Parts[0].Trouble == nil || es[0].Parts[0].Trouble.Status != 429 || es[0].Parts[0].Trouble.Text != "Rate limit exceeded" {
+	if len(es) != 3 || es[0].Parts[0].Trouble == nil || es[0].Parts[0].Trouble.Status != 429 || es[0].Parts[0].Trouble.Text != "Rate limit exceeded" {
 		t.Fatalf("an error: %+v", es)
 	}
 	if len(es[1].Parts) != 1 || es[1].Parts[0].Kind != KindText {
 		t.Errorf("stopped by the person is no trouble: %+v", es[1].Parts)
+	}
+	if es[2].Role != RoleNote || len(es[2].Parts) != 1 || es[2].Parts[0].Text != "[Request interrupted by user]" {
+		t.Errorf("aborted assistant turn must emit interrupted note: %+v", es[2])
 	}
 	if c.Status() != "idle" {
 		t.Errorf("ended in an error: %s", c.Status())

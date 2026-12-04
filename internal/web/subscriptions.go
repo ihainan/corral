@@ -19,18 +19,36 @@ import (
 // GET  /api/subscriptions
 // POST /api/subscriptions/refresh
 //
-// The Subscriptions overview displays quota snapshots already collected across
-// the user's hosts and persisted in SQLite. Opening the page makes zero SSH or
-// provider calls. Manual refresh is strictly opt-in (user click only) and
-// rate-limited per (user, provider, account) to at most once every 5 minutes
-// in SQLite.
+// The Subscriptions overview displays quota snapshots collected across the
+// user's hosts and persisted in SQLite. For Antigravity, GET /api/subscriptions
+// returns cached snapshots immediately without waiting on SSH; if an online
+// host's Antigravity snapshot is missing (active agy pane) or older than
+// 15 minutes and limits allow, it launches a background singleflight
+// `agy -p /usage` & `/credits` fetch and sets `refreshing: true` on the
+// response (and on affected items) so the UI can poll until completion.
+// Manual refresh is opt-in (user click only) and rate-limited per
+// (user, provider, account) in SQLite (15 minutes for Antigravity, 5 minutes
+// for Claude Code and OpenCode).
 
 const (
 	subscriptionRefreshCooldown = 5 * time.Minute
 	subscriptionManualTimeout   = 35 * time.Second
 )
 
+func subscriptionCooldownFor(provider string) time.Duration {
+	if provider == "agy" {
+		return agyQuotaEvery
+	}
+	return subscriptionRefreshCooldown
+}
+
 var errSubscriptionAccountChanged = errors.New("subscription account changed on host")
+
+type agyThrottledError struct {
+	nextAt time.Time
+}
+
+func (e *agyThrottledError) Error() string { return "antigravity quota rate limited" }
 
 type subscriptionItem struct {
 	Provider      string                   `json:"provider"`
@@ -46,12 +64,14 @@ type subscriptionItem struct {
 	CanRefresh    bool                     `json:"can_refresh"`
 	RefreshReason string                   `json:"refresh_reason,omitempty"`
 	NextRefreshAt int64                    `json:"next_refresh_at,omitempty"`
+	Refreshing    bool                     `json:"refreshing,omitempty"` // true while an on-demand background refresh is in flight
 }
 
 type subscriptionsListResponse struct {
 	Items           []subscriptionItem `json:"items"`
 	ServerTime      int64              `json:"server_time"`
 	CooldownSeconds int64              `json:"cooldown_seconds"`
+	Refreshing      bool               `json:"refreshing,omitempty"` // true while any on-demand background refresh is in flight
 }
 
 type subscriptionRefreshRequest struct {
@@ -225,19 +245,27 @@ func (s *Server) subscriptionItemOf(sn *store.SubscriptionSnapshot, ownerID, now
 		UpdatedAt:    sn.UpdatedAt,
 		SeenAt:       sn.SeenAt,
 	}
-	cooldownSec := int64(subscriptionRefreshCooldown / time.Second)
+	cooldownSec := int64(subscriptionCooldownFor(sn.Provider) / time.Second)
 	effectiveLastRefresh := sn.LastRefreshAt
-	if sn.Provider == "opencode" && s.store != nil {
-		targetHostID := sn.HostID
-		if sess := s.findRunningSessionForHosts(ownerID, sn.HostID, sn.Hosts); sess != nil {
-			targetHostID = sess.HostID
+	targetHostID := sn.HostID
+	if sess := s.findRunningSessionForHosts(ownerID, sn.HostID, sn.Hosts); sess != nil {
+		targetHostID = sess.HostID
+	}
+	if (sn.Provider == "opencode" || sn.Provider == "agy") && s.store != nil && targetHostID > 0 {
+		rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if hostLast, err := s.store.GetSubscriptionHostRefreshAt(rctx, ownerID, targetHostID, sn.Provider); err == nil && hostLast > effectiveLastRefresh {
+			effectiveLastRefresh = hostLast
+		}
+		rcancel()
+	}
+	if sn.Provider == "agy" {
+		if sn.UpdatedAt > effectiveLastRefresh {
+			effectiveLastRefresh = sn.UpdatedAt
 		}
 		if targetHostID > 0 {
-			rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
-			if hostLast, err := s.store.GetSubscriptionHostRefreshAt(rctx, ownerID, targetHostID, sn.Provider); err == nil && hostLast > effectiveLastRefresh {
-				effectiveLastRefresh = hostLast
+			if memLast := s.agyQuota.lastRun(fmt.Sprintf("%d\x00%d", ownerID, targetHostID)); !memLast.IsZero() && memLast.Unix() > effectiveLastRefresh {
+				effectiveLastRefresh = memLast.Unix()
 			}
-			rcancel()
 		}
 	}
 	if effectiveLastRefresh > 0 && effectiveLastRefresh+cooldownSec > now {
@@ -258,12 +286,123 @@ func (s *Server) subscriptionItemOf(sn *store.SubscriptionSnapshot, ownerID, now
 		item.CanRefresh = false
 		item.RefreshReason = "passive_only"
 	}
+	if sn.Provider == "devin" {
+		// Never expose historical email labels saved for Devin accounts.
+		item.AccountLabel = ""
+	}
 	return item
 }
 
-// GET /api/subscriptions — returns all cached subscription snapshots owned by
-// the signed-in user. Strictly read-only against SQLite; makes zero SSH or
-// provider calls.
+func (s *Server) sessionHasAgyPane(sessID string) bool {
+	if snap, ok := s.herdrSocks.snapshotOf(sessID); ok && snap != nil {
+		for _, p := range snap.Panes {
+			if isAgyAgent(p.Agent) {
+				return true
+			}
+		}
+	}
+	prefix := sessID + "\x00"
+	found := false
+	s.agyPanes.Range(func(k, _ any) bool {
+		if ks, ok := k.(string); ok && strings.HasPrefix(ks, prefix) {
+			found = true
+			return false
+		}
+		return true
+	})
+	if found {
+		return true
+	}
+	return s.convos.hasAgy(sessID)
+}
+
+// refreshStaleAgyOnSubscriptionsView starts non-blocking on-demand Antigravity
+// quota refreshes when a user opens the Subscriptions page, strictly only for
+// online hosts whose cached snapshot is missing (with an active agy pane) or
+// older than 15 minutes, and only when both gateway memory and SQLite host
+// cooldowns allow. Never waits for SSH; returns the set of host IDs that have
+// an in-flight refresh (newly started or already running).
+func (s *Server) refreshStaleAgyOnSubscriptionsView(ctx context.Context, ownerID int64, snaps []*store.SubscriptionSnapshot, nowTime time.Time) map[int64]bool {
+	if s.terms == nil {
+		return nil
+	}
+	nowSec := nowTime.Unix()
+	agyCooldownSec := int64(agyQuotaEvery / time.Second)
+	freshHosts := map[int64]bool{}
+	for _, sn := range snaps {
+		if sn.Provider != "agy" {
+			continue
+		}
+		if sn.UpdatedAt > 0 && nowSec-sn.UpdatedAt < agyCooldownSec {
+			if sn.HostID > 0 {
+				freshHosts[sn.HostID] = true
+			}
+			for _, h := range sn.Hosts {
+				if h.HostID > 0 {
+					freshHosts[h.HostID] = true
+				}
+			}
+		}
+	}
+	targets := map[int64]*term.Session{}
+	for _, sn := range snaps {
+		if sn.Provider != "agy" || freshHosts[sn.HostID] {
+			continue
+		}
+		if sess := s.findRunningSessionForHosts(ownerID, sn.HostID, sn.Hosts); sess != nil && !freshHosts[sess.HostID] {
+			targets[sess.HostID] = sess
+		}
+	}
+	for _, sess := range s.terms.RunningAll() {
+		if sess.OwnerID != ownerID || sess.State() != term.StateRunning || sess.HostID <= 0 {
+			continue
+		}
+		if freshHosts[sess.HostID] || targets[sess.HostID] != nil {
+			continue
+		}
+		if s.sessionHasAgyPane(sess.ID) {
+			targets[sess.HostID] = sess
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	var refreshing map[int64]bool
+	markRefreshing := func(hid int64) {
+		if refreshing == nil {
+			refreshing = map[int64]bool{}
+		}
+		refreshing[hid] = true
+	}
+	for _, sess := range targets {
+		cacheKey := fmt.Sprintf("%d\x00%d", ownerID, sess.HostID)
+		if s.agyQuota.isInFlight(cacheKey) {
+			markRefreshing(sess.HostID)
+			continue
+		}
+		if !s.agyQuota.nextAllowed(cacheKey, nowTime).IsZero() {
+			continue
+		}
+		if s.store != nil {
+			rctx, rcancel := context.WithTimeout(ctx, 2*time.Second)
+			hostLast, herr := s.store.GetSubscriptionHostRefreshAt(rctx, ownerID, sess.HostID, "agy")
+			rcancel()
+			if herr == nil && hostLast > 0 && nowSec-hostLast < agyCooldownSec {
+				continue
+			}
+		}
+		if s.startAgyQuotaAsync(ctx, sess) {
+			markRefreshing(sess.HostID)
+		}
+	}
+	return refreshing
+}
+
+// GET /api/subscriptions — immediately returns all cached subscription snapshots
+// owned by the signed-in user. For Antigravity, kicks off a background
+// singleflight refresh only when an online host's cached data is missing or
+// older than 15 minutes (subject to 15-minute limits), marking `refreshing: true`
+// on the response and affected items until the background fetch finishes.
 func (s *Server) apiListSubscriptions(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	snaps, err := s.store.ListSubscriptionSnapshots(r.Context(), u.ID)
@@ -271,21 +410,37 @@ func (s *Server) apiListSubscriptions(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
-	now := time.Now().Unix()
+	nowTime := s.agyQuota.now()
+	refreshingHosts := s.refreshStaleAgyOnSubscriptionsView(r.Context(), u.ID, snaps, nowTime)
+	now := nowTime.Unix()
 	items := make([]subscriptionItem, 0, len(snaps))
 	for _, sn := range snaps {
-		items = append(items, s.subscriptionItemOf(sn, u.ID, now))
+		item := s.subscriptionItemOf(sn, u.ID, now)
+		if sn.Provider == "agy" && len(refreshingHosts) > 0 {
+			if refreshingHosts[sn.HostID] {
+				item.Refreshing = true
+			} else {
+				for _, h := range sn.Hosts {
+					if refreshingHosts[h.HostID] {
+						item.Refreshing = true
+						break
+					}
+				}
+			}
+		}
+		items = append(items, item)
 	}
 	writeJSON(w, http.StatusOK, subscriptionsListResponse{
 		Items:           items,
 		ServerTime:      now,
 		CooldownSeconds: int64(subscriptionRefreshCooldown / time.Second),
+		Refreshing:      len(refreshingHosts) > 0,
 	})
 }
 
 // POST /api/subscriptions/refresh — manually refreshes a single account on
-// user click, strictly rate-limited in SQLite to at least 5 minutes per
-// (user, provider, account_key).
+// user click, strictly rate-limited in SQLite (15 minutes for Antigravity,
+// 5 minutes for Claude Code and OpenCode).
 func (s *Server) apiRefreshSubscription(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	var req subscriptionRefreshRequest
@@ -331,7 +486,40 @@ func (s *Server) apiRefreshSubscription(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	cooldownSec := int64(subscriptionRefreshCooldown / time.Second)
+	cooldownSec := int64(subscriptionCooldownFor(req.Provider) / time.Second)
+	targetHostID := sn.HostID
+	targetHost := sn.HostName
+	if sess != nil {
+		targetHostID = sess.HostID
+		targetHost = sess.HostName
+	}
+	// Antigravity is strictly capped at once every 15 minutes across all triggers
+	// (popover, Subscriptions open, manual Refresh, and gateway memory).
+	if req.Provider == "agy" {
+		nowTime := s.agyQuota.now()
+		nowSec := nowTime.Unix()
+		var nextSec int64
+		if sn.UpdatedAt > 0 && nowSec-sn.UpdatedAt < cooldownSec {
+			nextSec = sn.UpdatedAt + cooldownSec
+		}
+		if targetHostID > 0 {
+			if memNext := s.agyQuota.nextAllowed(fmt.Sprintf("%d\x00%d", u.ID, targetHostID), nowTime); !memNext.IsZero() && memNext.Unix() > nextSec {
+				nextSec = memNext.Unix()
+			}
+		}
+		if nextSec > nowSec {
+			retryAfter := nextSec - nowSec
+			if retryAfter < 1 {
+				retryAfter = 1
+			}
+			writeErrorExtra(w, http.StatusTooManyRequests, "rate_limited", "please wait before refreshing this account again", map[string]any{
+				"retry_after":     retryAfter,
+				"next_refresh_at": nextSec,
+			})
+			return
+		}
+	}
+
 	prevRefreshAt := sn.LastRefreshAt
 	allowed, retryAfter, nextAt, err := s.store.TryClaimSubscriptionRefresh(r.Context(), u.ID, req.Provider, req.AccountKey, cooldownSec)
 	if errors.Is(err, store.ErrNotFound) {
@@ -351,16 +539,9 @@ func (s *Server) apiRefreshSubscription(w http.ResponseWriter, r *http.Request) 
 	}
 	claimedAt := nextAt - cooldownSec
 
-	targetHostID := sn.HostID
-	targetHost := sn.HostName
-	if sess != nil {
-		targetHostID = sess.HostID
-		targetHost = sess.HostName
-	}
-	// For OpenCode, also check and claim a durable (user, host, provider) cooldown
-	// BEFORE any remote call (covering placeholders and workspace switches); once
-	// claimed it is never released on rejection or account_changed.
-	if req.Provider == "opencode" && targetHostID > 0 {
+	// For OpenCode and Antigravity, also check and claim a durable
+	// (user, host, provider) cooldown BEFORE any remote call.
+	if (req.Provider == "opencode" || req.Provider == "agy") && targetHostID > 0 {
 		hostAllowed, hostRetry, hostNextAt, herr := s.store.TryClaimSubscriptionHostRefresh(r.Context(), u.ID, targetHostID, req.Provider, cooldownSec)
 		if herr != nil {
 			rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -402,6 +583,23 @@ func (s *Server) apiRefreshSubscription(w http.ResponseWriter, r *http.Request) 
 		resolvedKey, refreshErr = s.refreshSubscriptionOnSession(ctx, sess, req.Provider, req.AccountKey)
 	}
 	if refreshErr != nil {
+		var agyThrottled *agyThrottledError
+		if errors.As(refreshErr, &agyThrottled) {
+			nowSec := s.agyQuota.now().Unix()
+			nextSec := agyThrottled.nextAt.Unix()
+			if nextSec <= nowSec {
+				nextSec = nowSec + cooldownSec
+			}
+			retryAfter := nextSec - nowSec
+			if retryAfter < 1 {
+				retryAfter = 1
+			}
+			writeErrorExtra(w, http.StatusTooManyRequests, "rate_limited", "please wait before refreshing this account again", map[string]any{
+				"retry_after":     retryAfter,
+				"next_refresh_at": nextSec,
+			})
+			return
+		}
 		if errors.Is(refreshErr, errSubscriptionAccountChanged) {
 			// Never release OpenCode cooldowns on account_changed; Claude keeps its existing rollback.
 			if req.Provider != "opencode" {
@@ -439,7 +637,7 @@ func (s *Server) apiRefreshSubscription(w http.ResponseWriter, r *http.Request) 
 		s.internalError(w, r, err)
 		return
 	}
-	now := time.Now().Unix()
+	now := s.agyQuota.now().Unix()
 	writeJSON(w, http.StatusOK, subscriptionRefreshResponse{
 		Item:            s.subscriptionItemOf(updated, u.ID, now),
 		ServerTime:      now,
@@ -451,12 +649,16 @@ func (s *Server) refreshSubscriptionOnSession(ctx context.Context, sess *term.Se
 	now := time.Now()
 	switch provider {
 	case "agy":
-		q, err := s.fetchAgyQuota(ctx, sess)
+		q, throttled, nextAt, err := s.readAgyQuotaOnDemand(ctx, sess, nil)
+		if throttled {
+			return "", &agyThrottledError{nextAt: nextAt}
+		}
 		if err != nil {
 			return "", err
 		}
-		cacheKey := fmt.Sprintf("%d\x00%d", sess.OwnerID, sess.HostID)
-		s.agyQuota.putCached(cacheKey, q, now)
+		if !q.Known {
+			return "", errors.New("antigravity quota unavailable")
+		}
 		return expectedAccountKey, nil
 
 	case "opencode":
@@ -506,7 +708,8 @@ func (s *Server) refreshSubscriptionOnSession(ctx context.Context, sess *term.Se
 		// and on-host (~/.cache/corral/usage-asked) before invoking `claude -p /usage`.
 		old := !q.Known || time.Now().Unix()-q.UpdatedAt >= int64(quotaEvery/time.Second)
 		if signedIn && old && s.quotaRuns.due(fmt.Sprintf("%d\x00%d", sess.OwnerID, sess.HostID), now) {
-			_, _ = sshx.Exec(ctx, sess.Client(), quotaRefreshCommand(), 4<<10, sshx.ExecOptions{})
+			claudePID := s.convos.claudePID(sess.ID, "")
+			_, _ = sshx.Exec(ctx, sess.Client(), quotaRefreshCommand(claudePID), 4<<10, sshx.ExecOptions{})
 			if q2, acc2, signedIn2, err2 := readClaude(); err2 == nil {
 				q, accUUID, signedIn = q2, acc2, signedIn2
 			}

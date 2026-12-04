@@ -141,7 +141,7 @@ The gateway verifies the digests and uploads the files to the host over SSH.
 
 Nothing needs to be installed on target hosts for Corral to work:
 
-- **Multiplexers (`tmux` or `herdr`)**: When [tmux](https://github.com/tmux/tmux) or [herdr](https://herdr.dev) is present on a host, opening the host lists its existing sessions (including stopped `herdr` sessions, which restart on open) and offers to create a new one. Sessions running inside `tmux` or `herdr` survive gateway restarts and can also be attached locally. Hosts with neither open a plain login shell.
+- **Multiplexers (`tmux` or `herdr`)**: When [tmux](https://github.com/tmux/tmux) or [herdr](https://herdr.dev) is present on a host, opening the host lists its existing sessions (including stopped `herdr` sessions, which restart on open) and offers to create a new one. Sessions running inside `tmux` or `herdr` survive gateway restarts and can also be attached locally. Hosts with neither open a plain login shell. Users can also install `herdr` in one click from the gateway without root or host internet access; see [One-click `herdr` installation](herdr-install.md).
 - **SFTP subsystem**: The file browser and image/file uploads require OpenSSH's SFTP subsystem (enabled by default in standard OpenSSH installations).
 - **Agents workbench**: Reading coding agent conversations and process metadata requires Linux hosts with `/proc`.
 - **Optional host helper daemon (`corrald`)**: Users can opt in per host to install `corrald` under their own system account (`~/.local/lib/corral/`). It serves agent status and conversation reads over a local Unix domain socket forwarded through the existing SSH connection, reducing SSH session channel usage and providing immediate status updates. It requires no root privileges, opens no network ports, makes no outbound connections, and exits after 10 minutes with no connected gateway. Administrators can disable it globally with `CORRAL_CORRALD_DISABLED=on`.
@@ -156,3 +156,11 @@ Terminals close when the gateway stops, while `tmux` and `herdr` sessions keep r
 - Still exist on the target host (Corral never creates a new multiplexer session during restore).
 
 Each restore attempt is recorded in the audit log as `session.restore`. Give the process enough shutdown time (`--stop-timeout 30` or `stop_grace_period: 30s`) so active sessions are recorded cleanly before exit.
+
+## Agent subscriptions and shared hosts
+
+Personal AI subscriptions (such as Claude Pro/Max, ChatGPT/Codex, or Google AI) are intended for individual use only. When deploying Corral for a team:
+
+- Give each person their own Linux account on target hosts, or ensure each person uses their own CLI login.
+- For shared hosts or team workflows, use team/enterprise plans or API keys rather than sharing a personal subscription login across users.
+- Corral does not read, extract, or forward provider login tokens or OAuth credentials.

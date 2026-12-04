@@ -684,3 +684,242 @@ func TestCredentialFingerprint(t *testing.T) {
 		t.Error("a line not parsed has none")
 	}
 }
+
+// Guided switch from saved password to key (switch_to_key=true):
+// - Creates missing ~/.ssh (700) and authorized_keys (600)
+// - Does not duplicate an already-present key and preserves existing entries
+// - Leaves host auth unchanged (still password) on auth or install failure
+// - On success switches host to AuthKey and deletes old password credential
+func TestHostInstallKeySwitchToKey(t *testing.T) {
+	h := newHarness(t)
+	a := h.member(h.admin(), "alice")
+	home := t.TempDir()
+	srv := h.sshServer(home)
+	ak := filepath.Join(home, ".ssh", "authorized_keys")
+	srv.AcceptKeysFrom(ak)
+	srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool { return strings.HasPrefix(cmd, "sh -c ") }))
+
+	// Create a saved-password host.
+	r := a.do("POST", "/api/hosts", checkForm(srv.Addr.Port, map[string]any{"name": "devbox"}))
+	mustStatus(t, r, 201, "create host")
+	hostID := int64(r.json()["id"].(float64))
+	hostVersion := int64(r.json()["version"].(float64))
+	ownerID := int64(a.do("GET", "/api/me", nil).json()["id"].(float64))
+	origHost, err := h.store.Host(t.Context(), ownerID, hostID)
+	if err != nil || origHost.Auth != store.AuthPassword || origHost.CredentialID == nil {
+		t.Fatalf("initial host: %+v (%v)", origHost, err)
+	}
+	oldPasswordCredID := *origHost.CredentialID
+
+	// Generate a Corral key.
+	r = a.do("POST", "/api/credentials", map[string]any{"name": "devbox key", "mode": "generate"})
+	mustStatus(t, r, 201, "generate key")
+	keyID := int64(r.json()["id"].(float64))
+	pub := r.json()["public_key"].(string)
+
+	switchReq := func(pw string, ver int64) map[string]any {
+		return checkForm(srv.Addr.Port, map[string]any{
+			"id":               hostID,
+			"name":             "devbox",
+			"auth":             "key",
+			"credential_id":    keyID,
+			"password":         "",
+			"install_password": pw,
+			"switch_to_key":    true,
+			"version":          ver,
+		})
+	}
+
+	// 1. Wrong password: fails, host stays AuthPassword.
+	r = a.do("POST", "/api/hosts/install-key", switchReq("wrong-pass", hostVersion))
+	mustStatus(t, r, 200, "wrong password")
+	if j := r.json(); j["ok"] == true || j["stage"] != "auth" || j["field"] != "install_password" || j["switched"] == true {
+		t.Fatalf("wrong password result: %s", r.Body)
+	}
+	afterFail, _ := h.store.Host(t.Context(), ownerID, hostID)
+	if afterFail.Auth != store.AuthPassword || afterFail.CredentialID == nil || *afterFail.CredentialID != oldPasswordCredID {
+		t.Fatalf("host mutated on wrong password: %+v", afterFail)
+	}
+
+	// 2. Install failure (authorized_keys is a symlink): fails, host stays AuthPassword.
+	os.MkdirAll(filepath.Join(home, ".ssh"), 0o700)
+	realFile := filepath.Join(home, "target_keys")
+	os.WriteFile(realFile, []byte(""), 0o600)
+	os.Symlink(realFile, ak)
+	r = a.do("POST", "/api/hosts/install-key", switchReq("alice-pass", hostVersion))
+	mustStatus(t, r, 200, "symlink failure")
+	if j := r.json(); j["ok"] == true || j["stage"] != "install" || j["reason"] != "link" || j["switched"] == true {
+		t.Fatalf("symlink failure result: %s", r.Body)
+	}
+	afterSymlink, _ := h.store.Host(t.Context(), ownerID, hostID)
+	if afterSymlink.Auth != store.AuthPassword || afterSymlink.CredentialID == nil || *afterSymlink.CredentialID != oldPasswordCredID {
+		t.Fatalf("host mutated on install failure: %+v", afterSymlink)
+	}
+
+	// 3. No .ssh directory: creates .ssh (700) and authorized_keys (600), switches host to AuthKey, deletes old password credential.
+	os.RemoveAll(filepath.Join(home, ".ssh"))
+	r = a.do("POST", "/api/hosts/install-key", switchReq("alice-pass", hostVersion))
+	mustStatus(t, r, 200, "switch to key")
+	j := r.json()
+	if j["ok"] != true || j["installed"] != "added" || j["switched"] != true {
+		t.Fatalf("switch success result: %s", r.Body)
+	}
+	if fi, err := os.Stat(filepath.Join(home, ".ssh")); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Errorf(".ssh perm: %v %v", fi, err)
+	}
+	if fi, err := os.Stat(ak); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("authorized_keys perm: %v %v", fi, err)
+	}
+	afterSwitch, err := h.store.Host(t.Context(), ownerID, hostID)
+	if err != nil || afterSwitch.Auth != store.AuthKey || afterSwitch.CredentialID == nil || *afterSwitch.CredentialID != keyID {
+		t.Fatalf("host after switch: %+v (%v)", afterSwitch, err)
+	}
+	if _, err := h.store.Credential(t.Context(), ownerID, oldPasswordCredID); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("old password credential still present: %v", err)
+	}
+
+	// 4. Existing authorized_keys with another key + already-present Corral key: no duplication, existing line kept.
+	otherLine := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOtherKeyOtherKeyOtherKeyOtherKeyOtherKeyOth other@x"
+	existingContent := otherLine + "\n" + strings.TrimSpace(pub) + "\n"
+	os.WriteFile(ak, []byte(existingContent), 0o600)
+	r = a.do("POST", "/api/hosts/install-key", switchReq("alice-pass", afterSwitch.Version))
+	mustStatus(t, r, 200, "already present")
+	if j := r.json(); j["ok"] != true || j["installed"] != "present" || j["switched"] != true {
+		t.Fatalf("already present result: %s", r.Body)
+	}
+	gotBytes, _ := os.ReadFile(ak)
+	if string(gotBytes) != existingContent {
+		t.Errorf("authorized_keys modified when key was already present: got %q, want %q", string(gotBytes), existingContent)
+	}
+
+	// 5. Audit log never stores passwords.
+	rows, _ := h.store.ListAudit(t.Context(), store.AuditQuery{Limit: 500})
+	for _, e := range rows {
+		if strings.Contains(string(e.Detail), "alice-pass") || strings.Contains(string(e.Detail), "wrong-pass") {
+			t.Errorf("password leaked in audit %s: %s", e.Action, e.Detail)
+		}
+	}
+}
+
+// Concurrent DELETE /api/credentials/{id} interleaved with switch_to_key must
+// never leave the host with auth=key and credential_id=NULL.
+func TestConcurrentDeleteCredentialDuringSwitchToKey(t *testing.T) {
+	t.Run("switch_commits_between_delete_check_and_exec", func(t *testing.T) {
+		h := newHarness(t)
+		a := h.member(h.admin(), "alice")
+		home := t.TempDir()
+		srv := h.sshServer(home)
+		ak := filepath.Join(home, ".ssh", "authorized_keys")
+		srv.AcceptKeysFrom(ak)
+		srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool { return strings.HasPrefix(cmd, "sh -c ") }))
+
+		r := a.do("POST", "/api/hosts", checkForm(srv.Addr.Port, map[string]any{"name": "devbox"}))
+		mustStatus(t, r, 201, "create host")
+		hostID := int64(r.json()["id"].(float64))
+		hostVer := int64(r.json()["version"].(float64))
+		ownerID := int64(a.do("GET", "/api/me", nil).json()["id"].(float64))
+
+		r = a.do("POST", "/api/credentials", map[string]any{"name": "devbox key", "mode": "generate"})
+		mustStatus(t, r, 201, "generate key")
+		keyID := int64(r.json()["id"].(float64))
+
+		paused := make(chan struct{})
+		resume := make(chan struct{})
+		prevHook := beforeDeleteCredential
+		beforeDeleteCredential = func() {
+			close(paused)
+			<-resume
+		}
+		t.Cleanup(func() { beforeDeleteCredential = prevHook })
+
+		delDone := make(chan resp, 1)
+		go func() {
+			delDone <- a.do("DELETE", "/api/credentials/"+strconv.FormatInt(keyID, 10), nil)
+		}()
+
+		// Wait until DELETE has passed its initial host-usage check and is about to execute DeleteCredential.
+		<-paused
+
+		// Switch the host to keyID while DELETE is paused.
+		sw := a.do("POST", "/api/hosts/install-key", checkForm(srv.Addr.Port, map[string]any{
+			"id": hostID, "name": "devbox", "auth": "key", "credential_id": keyID,
+			"password": "", "install_password": "alice-pass", "switch_to_key": true, "version": hostVer,
+		}))
+		mustStatus(t, sw, 200, "switch to key")
+		if j := sw.json(); j["ok"] != true || j["switched"] != true {
+			t.Fatalf("switch failed: %s", sw.Body)
+		}
+
+		// Resume DELETE: SQL atomic guard must refuse it with 409 in_use.
+		close(resume)
+		delResp := <-delDone
+		if delResp.Status != 409 || delResp.code() != "in_use" {
+			t.Fatalf("concurrent delete = %d %s, want 409 in_use", delResp.Status, delResp.Body)
+		}
+
+		// Final invariant: host has auth=key and its referenced credential still exists.
+		gotHost, err := h.store.Host(t.Context(), ownerID, hostID)
+		if err != nil || gotHost.Auth != store.AuthKey || gotHost.CredentialID == nil || *gotHost.CredentialID != keyID {
+			t.Fatalf("host left inconsistent: %+v (%v)", gotHost, err)
+		}
+		if _, err := h.store.Credential(t.Context(), ownerID, keyID); err != nil {
+			t.Fatalf("referenced key credential was deleted: %v", err)
+		}
+	})
+
+	t.Run("delete_commits_before_switch_updates_host", func(t *testing.T) {
+		h := newHarness(t)
+		a := h.member(h.admin(), "alice")
+		home := t.TempDir()
+		srv := h.sshServer(home)
+		ak := filepath.Join(home, ".ssh", "authorized_keys")
+		srv.AcceptKeysFrom(ak)
+		srv.HandleExec(testutil.ShellExec(home, func(cmd string) bool { return strings.HasPrefix(cmd, "sh -c ") }))
+
+		r := a.do("POST", "/api/hosts", checkForm(srv.Addr.Port, map[string]any{"name": "devbox"}))
+		mustStatus(t, r, 201, "create host")
+		hostID := int64(r.json()["id"].(float64))
+		hostVer := int64(r.json()["version"].(float64))
+		ownerID := int64(a.do("GET", "/api/me", nil).json()["id"].(float64))
+		origHost, _ := h.store.Host(t.Context(), ownerID, hostID)
+		oldPasswordCredID := *origHost.CredentialID
+
+		r = a.do("POST", "/api/credentials", map[string]any{"name": "devbox key", "mode": "generate"})
+		mustStatus(t, r, 201, "generate key")
+		keyID := int64(r.json()["id"].(float64))
+
+		// Delete the key while installKey is in flight (via srv.BeforeAuth on the second dial or during exec).
+		var deletedOnce bool
+		baseExec := testutil.ShellExec(home, func(cmd string) bool { return strings.HasPrefix(cmd, "sh -c ") })
+		srv.HandleExec(func(cmd string) func(ssh.Channel) {
+			fn := baseExec(cmd)
+			if fn == nil {
+				return nil
+			}
+			return func(ch ssh.Channel) {
+				fn(ch)
+				if !deletedOnce {
+					deletedOnce = true
+					_ = h.store.DeleteCredential(context.Background(), ownerID, keyID)
+				}
+			}
+		})
+
+		sw := a.do("POST", "/api/hosts/install-key", checkForm(srv.Addr.Port, map[string]any{
+			"id": hostID, "name": "devbox", "auth": "key", "credential_id": keyID,
+			"password": "", "install_password": "alice-pass", "switch_to_key": true, "version": hostVer,
+		}))
+		if sw.Status != 422 || sw.code() != "invalid_field" {
+			t.Fatalf("switch after key deleted = %d %s, want 422 invalid_field", sw.Status, sw.Body)
+		}
+
+		// Final invariant: host stayed AuthPassword and its old password credential was NOT deleted.
+		gotHost, err := h.store.Host(t.Context(), ownerID, hostID)
+		if err != nil || gotHost.Auth != store.AuthPassword || gotHost.CredentialID == nil || *gotHost.CredentialID != oldPasswordCredID {
+			t.Fatalf("host mutated after key vanished: %+v (%v)", gotHost, err)
+		}
+		if _, err := h.store.Credential(t.Context(), ownerID, oldPasswordCredID); err != nil {
+			t.Fatalf("old password credential was deleted: %v", err)
+		}
+	})
+}

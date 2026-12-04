@@ -59,6 +59,17 @@ func open(dsn string) (*Store, error) {
 
 func (s *Store) Close() error { return s.db.Close() }
 
+// SetClock overrides the store's clock (used by tests to advance time).
+func (s *Store) SetClock(fn func() time.Time) {
+	if fn == nil {
+		fn = time.Now
+	}
+	s.now = fn
+}
+
+// Now returns the store's current time (respects SetClock in tests).
+func (s *Store) Now() time.Time { return s.now() }
+
 func (s *Store) unix() int64      { return s.now().Unix() }
 func (s *Store) unixMilli() int64 { return s.now().UnixMilli() }
 

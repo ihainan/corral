@@ -113,9 +113,9 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
 	ended.Add(1)
-	scrCmd := convoScreenCommand(sess.Persistence, pane, socket)
+	scrCmd := convoScreenCommand(sess.CurrentPersistence(), pane, socket)
 	if agent == "agy" {
-		scrCmd = agyScreenCommand(sess.Persistence, pane, socket)
+		scrCmd = agyScreenCommand(sess.CurrentPersistence(), pane, socket)
 	}
 	res, err := sshx.Exec(ctx, sess.Client(), scrCmd, 256<<10, sshx.ExecOptions{Release: ended.Done, Interactive: true, AwaitSlot: 2 * time.Second})
 	if err != nil {
@@ -147,7 +147,7 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 		// so a busy connection refuses immediately rather than pressing against a stale screen.
 		outBytes, err := s.runGated(ctx, sess, gatedReq{
 			Gate:    gate,
-			Mode:    sess.Persistence,
+			Mode:    sess.CurrentPersistence(),
 			Session: sess.CurrentTmuxSession(),
 			Pane:    pane,
 			Socket:  socket,
@@ -219,9 +219,15 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 		}
 		switch now {
 		case target:
+			if agent == "agy" {
+				s.agyPressed(sess, pane)
+			}
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": now, "pressed": true})
 			return
 		case "":
+			if agent == "agy" {
+				s.agyPressed(sess, pane)
+			}
 			*reason = "unsure"
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": "", "pressed": true})
 			return
@@ -230,6 +236,9 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": now, "pressed": true, "missing": true})
 			return
 		}
+	}
+	if agent == "agy" {
+		s.agyPressed(sess, pane)
 	}
 	// (Neither there nor back where it began: switched meanwhile from
 	// elsewhere, say. Where it is, as the screen last said.)

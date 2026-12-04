@@ -3,7 +3,10 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"maps"
+	"slices"
 	"strings"
 )
 
@@ -15,7 +18,27 @@ const (
 	PersistNone  = "none"
 	PersistTmux  = "tmux"
 	PersistHerdr = "herdr"
+
+	CapUnknown   = "unknown"
+	CapMissing   = "missing"
+	CapInstalled = "installed"
 )
+
+// HostCapabilities holds cached remote capability probe results for a host.
+// Any item that could not be read stays empty / CapUnknown rather than CapMissing.
+type HostCapabilities struct {
+	Tmux          string            `json:"tmux"`
+	TmuxVersion   string            `json:"tmux_version,omitempty"`
+	Herdr         string            `json:"herdr"`
+	HerdrVersion  string            `json:"herdr_version,omitempty"`
+	OS            string            `json:"os,omitempty"`
+	Arch          string            `json:"arch,omitempty"`
+	Machine       string            `json:"machine,omitempty"`
+	Distro        string            `json:"distro,omitempty"`
+	Agents        map[string]string `json:"agents,omitempty"`
+	AgentVersions map[string]string `json:"agent_versions,omitempty"`
+	CheckedAt     int64             `json:"checked_at,omitempty"`
+}
 
 type Host struct {
 	ID              int64  `json:"id"`
@@ -39,15 +62,26 @@ type Host struct {
 	// ConnVersion changes with every edit to what a connection to the host
 	// is (target, user, authentication, saved password) or the key it trusts.
 	ConnVersion int64 `json:"-"`
+	// Cached host capability check result (JSON + checked_at in hosts table).
+	Capabilities      *HostCapabilities `json:"capabilities,omitempty"`
+	InstallHintsMuted bool              `json:"install_hints_muted,omitempty"`
+	// Computed by the web layer (not stored in SQLite):
+	CredentialUnreadable bool   `json:"credential_unreadable,omitempty"`
+	CorraldRunning       bool   `json:"corrald_running,omitempty"`
+	ExperienceLevel      string `json:"experience_level,omitempty"`
 }
 
-const hostCols = `id, owner_id, name, address, port, username, auth, credential_id, persistence, tmux_session, herdr_session, created_at, updated_at, last_connected_at, conn_version, version, jump_host_id`
+const hostCols = `id, owner_id, name, address, port, username, auth, credential_id, persistence, tmux_session, herdr_session, created_at, updated_at, last_connected_at, conn_version, version, jump_host_id, capabilities_json, capabilities_checked_at, install_hints_muted`
 
 func scanHost(row interface{ Scan(...any) error }) (*Host, error) {
 	h := &Host{}
 	var cred, jump sql.NullInt64
+	var capsJSON string
+	var capsCheckedAt int64
+	var hintsMuted int
 	err := row.Scan(&h.ID, &h.OwnerID, &h.Name, &h.Address, &h.Port, &h.Username, &h.Auth, &cred,
-		&h.Persistence, &h.TmuxSession, &h.HerdrSession, &h.CreatedAt, &h.UpdatedAt, &h.LastConnectedAt, &h.ConnVersion, &h.Version, &jump)
+		&h.Persistence, &h.TmuxSession, &h.HerdrSession, &h.CreatedAt, &h.UpdatedAt, &h.LastConnectedAt, &h.ConnVersion, &h.Version, &jump,
+		&capsJSON, &capsCheckedAt, &hintsMuted)
 	if err != nil {
 		return nil, notFound(err)
 	}
@@ -56,6 +90,16 @@ func scanHost(row interface{ Scan(...any) error }) (*Host, error) {
 	}
 	if jump.Valid {
 		h.JumpHostID = &jump.Int64
+	}
+	h.InstallHintsMuted = hintsMuted != 0
+	if capsJSON != "" {
+		var caps HostCapabilities
+		if json.Unmarshal([]byte(capsJSON), &caps) == nil {
+			if capsCheckedAt > 0 {
+				caps.CheckedAt = capsCheckedAt
+			}
+			h.Capabilities = &caps
+		}
 	}
 	return h, nil
 }
@@ -87,6 +131,21 @@ func (s *Store) Host(ctx context.Context, ownerID, id int64) (*Host, error) {
 // save, so concurrent edits cannot build a chain.
 var ErrJumpConflict = errors.New("the jump host cannot be used")
 
+// ErrCredentialMissing: the private-key credential referenced by a host update
+// does not exist (e.g. deleted concurrently) or does not belong to the owner.
+var ErrCredentialMissing = errors.New("credential not found")
+
+// ErrSavedPasswordForbidden: the administrator security policy forbids saving
+// host passwords.
+var ErrSavedPasswordForbidden = errors.New("saving host passwords is disabled by administrator policy")
+
+// CountHosts returns the number of hosts owned by ownerID.
+func (s *Store) CountHosts(ctx context.Context, ownerID int64) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM hosts WHERE owner_id = ?`, ownerID).Scan(&n)
+	return n, err
+}
+
 // jumpOK is the SQL condition (with its arguments) that a host (id; 0 for a
 // new one) with jump host jump and authentication auth keeps jump hosts one
 // level deep, each with a saved credential.
@@ -102,14 +161,23 @@ func jumpOK(ownerID, id int64, jump *int64, auth string) (string, []any) {
 func (s *Store) CreateHost(ctx context.Context, h *Host) (*Host, error) {
 	now := s.unix()
 	cond, args := jumpOK(h.OwnerID, 0, h.JumpHostID, h.Auth)
+	policyCond := ""
+	if h.Auth == AuthPassword {
+		policyCond = ` AND NOT EXISTS (SELECT 1 FROM security_policy WHERE id = 1 AND forbid_saved_password = 1)`
+	}
 	res, err := s.db.ExecContext(ctx,
 		`INSERT INTO hosts (owner_id, name, address, port, username, auth, credential_id, persistence, tmux_session, herdr_session, created_at, updated_at, jump_host_id)
-		 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE `+cond,
+		 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE `+cond+policyCond,
 		append([]any{h.OwnerID, h.Name, h.Address, h.Port, h.Username, h.Auth, h.CredentialID, h.Persistence, h.TmuxSession, h.HerdrSession, now, now, h.JumpHostID}, args...)...)
 	if err != nil {
 		return nil, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
+		if h.Auth == AuthPassword {
+			if pol, perr := s.SecurityPolicy(ctx); perr == nil && pol.ForbidSavedPassword {
+				return nil, ErrSavedPasswordForbidden
+			}
+		}
 		return nil, ErrJumpConflict
 	}
 	// Saved: from here on a host is returned, also if reading it back fails.
@@ -127,6 +195,9 @@ func (s *Store) CreateHost(ctx context.Context, h *Host) (*Host, error) {
 // and bumps that; with newConn it also bumps the connection version, its
 // own and that of the hosts reached through it.
 func (s *Store) UpdateHost(ctx context.Context, h *Host, newConn bool) error {
+	if h.Auth == AuthKey && h.CredentialID == nil {
+		return ErrCredentialMissing
+	}
 	bump := 0
 	if newConn {
 		bump = 1
@@ -137,20 +208,44 @@ func (s *Store) UpdateHost(ctx context.Context, h *Host, newConn bool) error {
 	}
 	defer tx.Rollback()
 	cond, args := jumpOK(h.OwnerID, h.ID, h.JumpHostID, h.Auth)
+	queryArgs := append([]any{h.Name, h.Address, h.Port, h.Username, h.Auth, h.CredentialID, h.Persistence, h.TmuxSession, h.HerdrSession, h.JumpHostID, s.unix(), bump,
+		h.OwnerID, h.ID, h.Version}, args...)
+	credCond := ""
+	if h.Auth == AuthKey {
+		credCond = ` AND EXISTS (SELECT 1 FROM credentials WHERE owner_id = ? AND id = ? AND kind = ?)`
+		queryArgs = append(queryArgs, h.OwnerID, *h.CredentialID, CredPrivateKey)
+	}
+	policyCond := ""
+	if h.Auth == AuthPassword {
+		policyCond = ` AND NOT EXISTS (SELECT 1 FROM security_policy WHERE id = 1 AND forbid_saved_password = 1)`
+	}
 	res, err := tx.ExecContext(ctx,
 		`UPDATE hosts SET name = ?, address = ?, port = ?, username = ?, auth = ?, credential_id = ?, persistence = ?, tmux_session = ?,
 		   herdr_session = ?, jump_host_id = ?, updated_at = ?, conn_version = conn_version + ?, version = version + 1
-		 WHERE owner_id = ? AND id = ? AND version = ? AND `+cond,
-		append([]any{h.Name, h.Address, h.Port, h.Username, h.Auth, h.CredentialID, h.Persistence, h.TmuxSession, h.HerdrSession, h.JumpHostID, s.unix(), bump,
-			h.OwnerID, h.ID, h.Version}, args...)...)
+		 WHERE owner_id = ? AND id = ? AND version = ? AND `+cond+credCond+policyCond,
+		queryArgs...)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		// Changed or gone since (ErrNotFound), or the jump hosts no longer allow it.
+		// Changed or gone since (ErrNotFound), policy forbade passwords,
+		// credential vanished concurrently (ErrCredentialMissing), or the jump
+		// hosts no longer allow it.
 		var v int64
 		if err := tx.QueryRowContext(ctx, `SELECT version FROM hosts WHERE owner_id = ? AND id = ?`, h.OwnerID, h.ID).Scan(&v); err != nil || v != h.Version {
 			return ErrNotFound
+		}
+		if h.Auth == AuthPassword {
+			var forbid int
+			if err := tx.QueryRowContext(ctx, `SELECT forbid_saved_password FROM security_policy WHERE id = 1`).Scan(&forbid); err == nil && forbid != 0 {
+				return ErrSavedPasswordForbidden
+			}
+		}
+		if h.Auth == AuthKey {
+			var ok int
+			if err := tx.QueryRowContext(ctx, `SELECT 1 FROM credentials WHERE owner_id = ? AND id = ? AND kind = ?`, h.OwnerID, *h.CredentialID, CredPrivateKey).Scan(&ok); err != nil {
+				return ErrCredentialMissing
+			}
 		}
 		return ErrJumpConflict
 	}
@@ -257,6 +352,60 @@ func (s *Store) ForgetHostKey(ctx context.Context, ownerID, hostID int64) error 
 	return err
 }
 
+// HasSharedHostAccount reports whether any other Corral user on this gateway
+// binds the same remote host account (matching pinned host key fingerprint and
+// Linux username, or corrald_hosts binding). Used only to show a non-blocking
+// advisory notice on the host settings page without exposing other users' info.
+func (s *Store) HasSharedHostAccount(ctx context.Context, ownerID, hostID int64) (bool, error) {
+	var username, pinnedFP, boundFP, boundUser string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT h.username,
+		       COALESCE(k.fingerprint, ''),
+		       COALESCE(ch.bound_fingerprint, ''),
+		       COALESCE(ch.bound_username, '')
+		FROM hosts h
+		LEFT JOIN host_keys k ON k.host_id = h.id
+		LEFT JOIN corrald_hosts ch ON ch.host_id = h.id AND ch.state != 'off'
+		WHERE h.owner_id = ? AND h.id = ?`, ownerID, hostID).
+		Scan(&username, &pinnedFP, &boundFP, &boundUser)
+	if err != nil {
+		return false, notFound(err)
+	}
+	if boundFP != "" && boundUser != "" {
+		if peers, perr := s.CorraldPeersByBinding(ctx, boundFP, boundUser); perr == nil {
+			for _, p := range peers {
+				if p.OwnerID != ownerID {
+					return true, nil
+				}
+			}
+		}
+	}
+	fp := pinnedFP
+	if fp == "" {
+		fp = boundFP
+	}
+	user := username
+	if user == "" {
+		user = boundUser
+	}
+	if fp == "" || user == "" {
+		return false, nil
+	}
+	var other int
+	err = s.db.QueryRowContext(ctx, `
+		SELECT 1 FROM hosts h
+		JOIN host_keys k ON k.host_id = h.id
+		WHERE h.owner_id != ? AND k.fingerprint = ? AND h.username = ?
+		LIMIT 1`, ownerID, fp, user).Scan(&other)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // Credentials --------------------------------------------------------------
 
 const (
@@ -333,8 +482,46 @@ func (s *Store) RenameCredential(ctx context.Context, ownerID, id int64, name st
 		`UPDATE credentials SET name = ?, updated_at = ? WHERE owner_id = ? AND id = ?`, name, s.unix(), ownerID, id))
 }
 
+// DeleteCredential atomically removes a credential owned by ownerID only when
+// no host references it. Returns ErrInUse if any host still uses it, or
+// ErrNotFound if it does not exist or is not owned by ownerID.
 func (s *Store) DeleteCredential(ctx context.Context, ownerID, id int64) error {
-	return affectedOrNotFound(s.db.ExecContext(ctx, `DELETE FROM credentials WHERE owner_id = ? AND id = ?`, ownerID, id))
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM credentials
+		 WHERE owner_id = ? AND id = ?
+		   AND NOT EXISTS (SELECT 1 FROM hosts WHERE credential_id = ?)`,
+		ownerID, id, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
+	}
+	var exists int
+	if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM credentials WHERE owner_id = ? AND id = ?`, ownerID, id).Scan(&exists); err != nil {
+		return notFound(err)
+	}
+	return ErrInUse
+}
+
+// HostsUsingCredential lists the names of the owner's hosts referencing credID.
+func (s *Store) HostsUsingCredential(ctx context.Context, ownerID, credID int64) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT name FROM hosts WHERE owner_id = ? AND credential_id = ? ORDER BY name COLLATE NOCASE, id`,
+		ownerID, credID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
 }
 
 // AskHookDeclined: whether the owner said no to the gateway putting Claude
@@ -380,4 +567,115 @@ func (s *Store) AskHookCreated(ctx context.Context, ownerID, hostID int64) (int6
 func (s *Store) SetAskHookCreated(ctx context.Context, ownerID, hostID, version int64) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE hosts SET ask_hook_created = ? WHERE owner_id = ? AND id = ?`, version, ownerID, hostID)
 	return err
+}
+
+// SaveHostCapabilities caches capability probe results on a host record.
+// Passing nil clears the cached capabilities.
+func (s *Store) SaveHostCapabilities(ctx context.Context, ownerID, hostID int64, caps *HostCapabilities) error {
+	if caps == nil {
+		return s.ClearHostCapabilities(ctx, ownerID, hostID)
+	}
+	cp := *caps
+	cp.Agents = maps.Clone(caps.Agents)
+	cp.AgentVersions = maps.Clone(caps.AgentVersions)
+	if cp.CheckedAt == 0 {
+		cp.CheckedAt = s.unix()
+	}
+	b, err := json.Marshal(&cp)
+	if err != nil {
+		return err
+	}
+	return affectedOrNotFound(s.db.ExecContext(ctx,
+		`UPDATE hosts SET capabilities_json = ?, capabilities_checked_at = ? WHERE owner_id = ? AND id = ?`,
+		string(b), cp.CheckedAt, ownerID, hostID))
+}
+
+// SaveHostCapabilitiesIfMatch atomically caches capability probe results on a
+// host record only when its endpoint and username still match what was probed,
+// eliminating TOCTOU races with concurrent host edits.
+func (s *Store) SaveHostCapabilitiesIfMatch(
+	ctx context.Context,
+	ownerID, hostID int64,
+	address string,
+	port int,
+	username string,
+	jumpHostID *int64,
+	caps *HostCapabilities,
+) (bool, error) {
+	if caps == nil {
+		return false, nil
+	}
+	cp := *caps
+	cp.Agents = maps.Clone(caps.Agents)
+	cp.AgentVersions = maps.Clone(caps.AgentVersions)
+	if cp.CheckedAt == 0 {
+		cp.CheckedAt = s.unix()
+	}
+	b, err := json.Marshal(&cp)
+	if err != nil {
+		return false, err
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE hosts
+		 SET capabilities_json = ?, capabilities_checked_at = ?
+		 WHERE owner_id = ? AND id = ?
+		   AND address = ? AND port = ? AND username = ?
+		   AND jump_host_id IS ?`,
+		string(b), cp.CheckedAt, ownerID, hostID, address, port, username, jumpHostID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// ClearHostCapabilities drops cached capabilities when a host's endpoint or user changes.
+func (s *Store) ClearHostCapabilities(ctx context.Context, ownerID, hostID int64) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE hosts SET capabilities_json = '', capabilities_checked_at = 0 WHERE owner_id = ? AND id = ?`,
+		ownerID, hostID)
+	return err
+}
+
+// SetHostInstallHintsMuted sets or clears the per-host install suggestion mute flag.
+func (s *Store) SetHostInstallHintsMuted(ctx context.Context, ownerID, hostID int64, muted bool) error {
+	m := 0
+	if muted {
+		m = 1
+	}
+	return affectedOrNotFound(s.db.ExecContext(ctx,
+		`UPDATE hosts SET install_hints_muted = ? WHERE owner_id = ? AND id = ?`,
+		m, ownerID, hostID))
+}
+
+// ListCorraldRunningHostIDs returns the set of host IDs owned by ownerID whose
+// helper daemon (corrald) is effectively running for ownerID (state == 'running'
+// and ownerID is NOT in paused_users_json, matching gw.EffectiveUserState).
+func (s *Store) ListCorraldRunningHostIDs(ctx context.Context, ownerID int64) (map[int64]bool, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT ch.host_id, ch.paused_users_json
+		 FROM corrald_hosts ch
+		 JOIN hosts h ON h.id = ch.host_id
+		 WHERE h.owner_id = ? AND ch.state = 'running'`,
+		ownerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]bool{}
+	for rows.Next() {
+		var id int64
+		var pausedJSON string
+		if err := rows.Scan(&id, &pausedJSON); err != nil {
+			return nil, err
+		}
+		if pausedJSON != "" && pausedJSON != "[]" {
+			var paused []int64
+			if json.Unmarshal([]byte(pausedJSON), &paused) == nil && slices.Contains(paused, ownerID) {
+				continue
+			}
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
 }

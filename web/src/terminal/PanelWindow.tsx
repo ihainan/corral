@@ -8,6 +8,7 @@ import { AppLink } from '../components/AppLink'
 import { ansiLines, type AnsiRun } from './ansi'
 import { readNoticeDialog, type NoticeAction } from './noticeDialog'
 import { PaneTerminal } from './PaneTerminal'
+import { PanelTouchKeys, TOUCH_KEYS } from './panelTouchKeys'
 import { claimPaneTerminal } from './termViewKeep'
 import type { ScreenBlocker } from './liveTerminalPolicy'
 
@@ -43,8 +44,7 @@ function keyOf(e: React.KeyboardEvent): string | null {
   return /^[A-Za-z0-9._/]$/.test(e.key) ? e.key : null
 }
 
-const TOUCH_KEYS: [string, string][] = [['up', '↑'], ['down', '↓'], ['left', '←'], ['right', '→'], ['tab', 'Tab'], ['space', 'Space'], ['enter', 'Enter'], ['esc', 'Esc']]
-const KEY_WORD: Record<string, string> = Object.fromEntries([...TOUCH_KEYS, ['shift+tab', 'Shift+Tab'], ['backspace', 'Backspace']])
+const KEY_WORD: Record<string, string> = Object.fromEntries([...TOUCH_KEYS.map((k) => [k.id, k.label]), ['shift+tab', 'Shift+Tab'], ['backspace', 'Backspace']])
 const keyWord = (k: string) => KEY_WORD[k] ?? k
 const NOTICE_LABELS: Record<string, I18nKey> = {
   continue: 'notice.act.continue',
@@ -99,7 +99,7 @@ export type PanelLive = { onClose?: () => void; onFull?: () => void; note?: stri
 const PTY_TRIES = 2
 // active: in sight (its screen read, said when old); keys: whether it may take the keys as it comes — not so the side
 // of a split without them (review of 36e1069). Unsaid, as active.
-export function PanelWindow({ sid, active, keys, press, onSettled, toast, live, onFull, onInput }: { live?: PanelLive; sid: string; active: boolean; keys?: boolean; press: () => Record<string, unknown>; onSettled: () => void; toast: (s: string, bad?: boolean) => void; onFull?: () => void; onInput?: () => void }) {
+export function PanelWindow({ sid, agent, active, keys, press, onSettled, toast, live, onFull, onInput }: { live?: PanelLive; sid: string; agent?: string; active: boolean; keys?: boolean; press: () => Record<string, unknown>; onSettled: () => void; toast: (s: string, bad?: boolean) => void; onFull?: () => void; onInput?: () => void }) {
   const [screen, setScreen] = useState({ text: '', digest: '' })
   const [loaded, setLoaded] = useState(false)
   const [pumping, setPumping] = useState(false)
@@ -423,6 +423,7 @@ export function PanelWindow({ sid, active, keys, press, onSettled, toast, live, 
         key={ptyTry}
         sid={sid}
         pane={paneId}
+        agent={agent}
         active={keys ?? active}
         live={live}
         fullAction={fullAction}
@@ -511,7 +512,7 @@ export function PanelWindow({ sid, active, keys, press, onSettled, toast, live, 
     </span>
   )
   return (
-    <div className="convo-panelwin" role="group" aria-label={t(live ? 'panel.liveTitle' : 'panel.title')}>
+    <div className={'convo-panelwin' + (live?.main ? ' is-main' : '')} role="group" aria-label={t(live ? 'panel.liveTitle' : 'panel.title')}>
       {/* (Bare — the dock's tab: no line over it, its whole-terminal button in the tab row; one only to go back to a card.) */}
       {(!live?.bare || (allowNotice && notice && rawView)) && (
       <div className={'convo-panelwin-head' + (live ? ' is-live' : '')}>
@@ -621,14 +622,13 @@ export function PanelWindow({ sid, active, keys, press, onSettled, toast, live, 
         </p>
       )}
       {keyBar ? (
-        <div className={'convo-panelwin-keys' + (isCoarse() ? '' : ' is-compact')}>
-          {TOUCH_KEYS.map(([k, label]) => (
-            <button key={k} type="button" className="convo-panelwin-key" onClick={() => send(k)} aria-label={t('panel.sendKey', { key: label, who })} title={t('panel.sendKey', { key: label, who })}>
-              {label}
-            </button>
-          ))}
-          {keyStatus}
-        </div>
+        <PanelTouchKeys
+          who={who}
+          dark
+          compact={!isCoarse()}
+          onPress={(k) => send(k)}
+          status={keyStatus}
+        />
       ) : (
         <p className="convo-panelwin-note convo-panelwin-statline">{keyStatus}</p>
       )}

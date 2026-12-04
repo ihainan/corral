@@ -8,7 +8,7 @@ import { useSession } from '../app'
 import { Eye, EyeOff, KeyRound } from 'lucide-react'
 import { BrandMark, Field, isCoarse } from '../components/ui'
 
-function AuthFrame({ title, titleHidden, intro, children }: { title: string; titleHidden?: boolean; intro?: string; children: React.ReactNode }) {
+export function AuthFrame({ title, titleHidden, intro, children }: { title: string; titleHidden?: boolean; intro?: string; children: React.ReactNode }) {
   return (
     <div className="auth-wrap">
       <main className="auth">
@@ -72,7 +72,7 @@ export function LoginPage() {
   const [challenge, setChallenge] = useState('') // set once the password was right and a code is due
   const signedIn = (user: Me) => {
     setMe(user)
-    if (!user.must_change_password) syncPrefsFromServer(user.id)
+    if (!user.must_change_password && !user.mfa_required) syncPrefsFromServer(user.id)
     navigate(nextPath(), true)
   }
   const submit = async (e: FormEvent) => {
@@ -309,7 +309,7 @@ export function InvitePage({ token }: { token: string }) {
         onSubmit={async (v) => {
           const r = await api<{ user: Me }>('POST', '/api/invites/' + encodeURIComponent(token) + '/redeem', v)
           setMe(r.user)
-          syncPrefsFromServer(r.user.id)
+          if (!r.user.must_change_password && !r.user.mfa_required) syncPrefsFromServer(r.user.id)
           navigate('/', true)
         }}
       />
@@ -336,7 +336,7 @@ export function NewPasswordPage() {
       await api('POST', '/api/me/password', { current, next })
       const u = await api<Me>('GET', '/api/me')
       setMe(u)
-      syncPrefsFromServer(u.id)
+      if (!u.must_change_password && !u.mfa_required) syncPrefsFromServer(u.id)
     } catch (err) {
       const code = err instanceof ApiError ? err.code : ''
       setError({ field: code === 'wrong_password' ? 'current' : code === 'weak_password' || code === 'same_password' ? 'next' : undefined, text: errorText(err) })

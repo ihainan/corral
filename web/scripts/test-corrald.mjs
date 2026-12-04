@@ -19,6 +19,7 @@ const {
   corraldHintMessageKey,
   corraldSectionModel,
   corraldStatusBarModel,
+  corraldStatusBarTextKeys,
   createCorraldHintController,
   createCorraldNoticeFetcher,
   degradedCaps,
@@ -415,6 +416,44 @@ function baseStatus(overrides = {}) {
   })
   for (const hidden of ['off', 'installing', 'stopped', 'paused', 'lost', 'error', 'removing', 'remove_pending', 'rebind', 'incompatible']) {
     assert.equal(corraldStatusBarModel(baseStatus({ state: hidden, version: '0.3.1' })), null, `status bar should hide ${hidden}`)
+  }
+
+  // Issue 19: status bar label never includes version; full version goes into tooltip title.
+  const longVer = 'v0.2.0-workbench-20261128-2335-41d32f4'
+  assert.deepEqual(corraldStatusBarTextKeys({ kind: 'running', version: longVer, degraded: false }), {
+    labelKey: 'corrald.statusBar',
+    titleKey: 'corrald.statusBarTitle',
+    version: longVer,
+  })
+  assert.deepEqual(corraldStatusBarTextKeys({ kind: 'updating', version: longVer, degraded: false }), {
+    labelKey: 'corrald.statusBarUpdating',
+    titleKey: 'corrald.statusBarTitleUpdating',
+    version: longVer,
+  })
+  assert.deepEqual(corraldStatusBarTextKeys({ kind: 'running', version: longVer, degraded: true }), {
+    labelKey: 'corrald.statusBarDegraded',
+    titleKey: 'corrald.statusBarTitleDegraded',
+    version: longVer,
+  })
+  assert.deepEqual(corraldStatusBarTextKeys({ kind: 'running', version: '', degraded: false }), {
+    labelKey: 'corrald.statusBar',
+    titleKey: 'corrald.statusBarHint',
+    version: '',
+  })
+  const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
+  for (const key of ['corrald.statusBar', 'corrald.statusBarUpdating', 'corrald.statusBarDegraded']) {
+    const matches = [...i18nSrc.matchAll(new RegExp(`'${key.replace('.', '\\.')}':\\s*'([^']*)'`, 'g'))]
+    assert.equal(matches.length, 2, `${key} should exist in both zh and en`)
+    for (const m of matches) {
+      assert.equal(m[1].includes('{version}'), false, `${key} label must not embed {version}: ${m[1]}`)
+    }
+  }
+  for (const key of ['corrald.statusBarTitle', 'corrald.statusBarTitleUpdating', 'corrald.statusBarTitleDegraded']) {
+    const matches = [...i18nSrc.matchAll(new RegExp(`'${key.replace('.', '\\.')}':\\s*'([^']*)'`, 'g'))]
+    assert.equal(matches.length, 2, `${key} should exist in both zh and en`)
+    for (const m of matches) {
+      assert.equal(m[1].includes('{version}'), true, `${key} tooltip must include {version}: ${m[1]}`)
+    }
   }
 }
 

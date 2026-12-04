@@ -114,13 +114,21 @@ func (s *Server) tryCorraldLocateBudget(ctx context.Context, sess *term.Session,
 // preferring corrald agent.locate when available and falling back to the
 // original SSH script cmd while keeping the convoScans cache key unchanged.
 func (s *Server) runConvoScan(ctx context.Context, sess *term.Session, params proto.AgentLocateParams, cmd string, after time.Time) ([]byte, time.Time, time.Time, bool, error) {
+	out, at, began, shared, _, err := s.runConvoScanGated(ctx, sess, params, cmd, after, nil)
+	return out, at, began, shared, err
+}
+
+// runConvoScanGated is runConvoScan that also reports whether the caller joined
+// an already in-flight scan (wasInFlight) and optionally consults canStart
+// under the convoScans lock only if a brand-new host scan must be launched.
+func (s *Server) runConvoScanGated(ctx context.Context, sess *term.Session, params proto.AgentLocateParams, cmd string, after time.Time, canStart func() bool) ([]byte, time.Time, time.Time, bool, bool, error) {
 	// Capture the caller's RPC time budget BEFORE convoScans detaches ctx via
 	// context.WithoutCancel so a hung corrald still leaves time for SSH fallback
 	// within the caller's original deadline (C-5).
 	budget := corraldBudgetDuration(ctx)
-	return s.convoScans.runWith(ctx, sess, cmd, after, func(sctx context.Context) ([]byte, bool) {
+	return s.convoScans.runWithGate(ctx, sess, cmd, after, func(sctx context.Context) ([]byte, bool) {
 		return s.tryCorraldLocateBudget(sctx, sess, params, budget)
-	})
+	}, canStart)
 }
 
 // tryCorraldTails attempts to read log tails via corrald's convo.tails RPC.

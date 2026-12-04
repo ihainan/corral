@@ -76,7 +76,12 @@ func (s *Server) apiTOTPStatus(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"on": u.TOTP, "recovery_left": n})
+	required := false
+	if pol, perr := s.store.SecurityPolicy(r.Context()); perr == nil && pol.RequireTOTP {
+		_, _, _, isSSO, _ := s.store.OIDCLoginOf(r.Context(), loginHash(r))
+		required = !isSSO
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"on": u.TOTP, "recovery_left": n, "required": required})
 }
 
 func (s *Server) apiTOTPBegin(w http.ResponseWriter, r *http.Request) {
@@ -124,6 +129,13 @@ type passwordAndCode struct {
 }
 
 func (s *Server) apiTOTPDisable(w http.ResponseWriter, r *http.Request) {
+	if pol, perr := s.store.SecurityPolicy(r.Context()); perr == nil && pol.RequireTOTP {
+		_, _, _, isSSO, _ := s.store.OIDCLoginOf(r.Context(), loginHash(r))
+		if !isSSO {
+			writeError(w, http.StatusForbidden, "mfa_required", "two-step sign-in is required by your administrator and cannot be turned off")
+			return
+		}
+	}
 	var b passwordAndCode
 	if err := readJSON(r, &b); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())

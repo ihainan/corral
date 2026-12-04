@@ -7,12 +7,14 @@ import { t } from '../i18n'
 import { navigate } from '../router'
 import { PhoneBack, useSession } from '../app'
 import { AppLink } from '../components/AppLink'
-import { termScheme } from '../prefs'
+import { setChromeColor, termScheme, usePrefs } from '../prefs'
+import { holdTermMode } from '../terminal/chatSend'
+import { remeasureTerminalOnFontLoad } from '../terminal/termFont'
 import { chromeVars } from '../terminal/themes'
 import { formatSize } from '../terminal/FilesDialog'
 import { Confirm, EmptyState, LoadError, Menu, isCoarse, useToast } from '../components/ui'
 import { local } from '../storage'
-import { deskRowKey, useDeskPages } from '../workbench'
+import { deskRowKey, shouldActivateDeskRowOnClick, shouldActivateDeskRowOnDoubleClick, useCoarse, useDeskPages } from '../workbench'
 import { byDay, clockText, durationText, spanFrom, type DaySpan } from './pageText'
 
 const FONT_STACK = "'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', monospace"
@@ -222,6 +224,8 @@ export function RecordingsPage() {
   // A desktop's (UI 12): the filters in the toolbar, each day's recordings rows of a table (host and whose, when it
   // began, how long, how big); a row chosen by a click or ↑↓, played by a double click or Return.
   const desk = useDeskPages()
+  const coarse = useCoarse()
+  const rowPointerType = useRef<string | null>(null)
   const [sel, setSel] = useState(back?.opened ?? '') // (back from one: it, chosen)
   const pageEl = useRef<HTMLElement>(null)
   if (desk) {
@@ -330,10 +334,20 @@ export function RecordingsPage() {
                         className={on ? 'is-sel' : undefined}
                         aria-selected={on}
                         tabIndex={on || (at < 0 && r.id === flat[0].id) ? 0 : -1}
-                        title={t('rec.rowHint')}
-                        onClick={() => setSel(r.id)}
+                        title={t(coarse ? 'rec.rowHintTouch' : 'rec.rowHint')}
+                        onPointerDown={(e) => {
+                          rowPointerType.current = e.pointerType || null
+                        }}
+                        onClick={(e) => {
+                          setSel(r.id)
+                          const pt = (e.nativeEvent as PointerEvent).pointerType || rowPointerType.current
+                          if (shouldActivateDeskRowOnClick(e.target, coarse, pt)) open(r)
+                        }}
                         onFocus={() => setSel(r.id)}
-                        onDoubleClick={() => open(r)}
+                        onDoubleClick={(e) => {
+                          const pt = (e.nativeEvent as PointerEvent).pointerType || rowPointerType.current
+                          if (shouldActivateDeskRowOnDoubleClick(coarse, pt)) open(r)
+                        }}
                         onContextMenu={(e) => {
                           const b = e.currentTarget.querySelector<HTMLElement>('.desk-col-menu .icon-btn')
                           if (!b) return
@@ -356,7 +370,7 @@ export function RecordingsPage() {
                         </td>
                         <td className="tnum desk-dim">{!live && r.bytes >= 0 ? formatSize(r.bytes) : ''}</td>
                         {admin && (
-                          <td className="desk-col-menu" onDoubleClick={(e) => e.stopPropagation()}>
+                          <td className="desk-col-menu" onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
                             <Menu
                               label={r.host_name}
                               button={(o, toggle) => (
@@ -584,6 +598,7 @@ export function RecordingPlayerPage({ id }: { id: string }) {
   const shown = useRef(0) // events given to the terminal so far
   const posRef = useRef(0)
   posRef.current = pos
+  usePrefs() // subscribe to preference and system theme changes so paused playback stays in sync
   const scheme = termScheme()
 
   const toast = useToast()
@@ -623,10 +638,13 @@ export function RecordingPlayerPage({ id }: { id: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id])
   // A full-screen page like the terminal: the document behind does not scroll.
+  useEffect(() => holdTermMode(), [])
   useEffect(() => {
-    document.documentElement.classList.add('term-mode')
-    return () => document.documentElement.classList.remove('term-mode')
-  }, [])
+    const desktopBar = window.matchMedia('(pointer: fine)').matches
+    setChromeColor(desktopBar ? (scheme.dark ? '#15181d' : '#f6f7f9') : (scheme.theme.background ?? null))
+    document.documentElement.classList.toggle('term-dark', scheme.dark)
+    if (screen.current) screen.current.term.options.theme = scheme.theme
+  }, [scheme])
 
   const times = useMemo(() => (cast ? playTimes(cast.events, skipIdle) : []), [cast, skipIdle])
   // (Its first output's time: at 0 itself a screen is empty — a recording's first output comes a moment after it
@@ -719,9 +737,20 @@ export function RecordingPlayerPage({ id }: { id: string }) {
     screen.current = sc
     fitFor.current = '' // (a new terminal, at the base letters: its size guessed again — review a5cd0ee)
     shown.current = 0
+    const stopFontWatch = remeasureTerminalOnFontLoad(
+      sc.term,
+      FONT_STACK,
+      BASE_FONT,
+      () => screen.current === sc,
+      () => {
+        fitFor.current = ''
+        refit()
+      },
+    )
     requestAnimationFrame(refit)
     window.addEventListener('resize', refit)
     return () => {
+      stopFontWatch()
       window.removeEventListener('resize', refit)
       sc.dispose()
       if (screen.current === sc) screen.current = null

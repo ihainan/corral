@@ -200,6 +200,23 @@ func TestKeptAgyAndCodexModelsCache(t *testing.T) {
 		t.Fatalf("unexpected agy kept response: %v %s", err, rec.Body.String())
 	}
 
+	// Verify agy models cache expires after agyModelCacheTTL (6h) and does not
+	// trigger any background refresh when served by keptAgyModels.
+	if agyModelCacheTTL != 6*time.Hour {
+		t.Fatalf("agyModelCacheTTL = %v, want 6h", agyModelCacheTTL)
+	}
+	// Stale entry older than 6h is a cache miss (only fetched when user opens picker).
+	if err := st.PutModelList(ctx, agyModelStoreKey(agyHost), time.Now().Add(-7*time.Hour).Unix(), raw); err != nil {
+		t.Fatal(err)
+	}
+	agyModelsCacheMu.Lock()
+	delete(agyModelsCache, agyHost)
+	agyModelsCacheMu.Unlock()
+	recExpired := httptest.NewRecorder()
+	if srv.keptAgyModels(recExpired, ctx, sess, "w1:p1", 10, 20, "sid-agy", &outcome, &reason) {
+		t.Fatalf("expected keptAgyModels miss after 6h TTL")
+	}
+
 	// 2. Codex models persisted to SQLite, served without SSH, and cleared on forgetCodexModels.
 	const cxHost int64 = 9902
 	t.Cleanup(func() {

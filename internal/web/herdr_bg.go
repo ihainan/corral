@@ -61,17 +61,23 @@ const (
 )
 
 type bgPane struct {
-	session string
-	round   int64
-	state   string
-	n       int
-	since   int64 // (unix ms) when the turn ended, as this gateway saw it
-	tries   int
-	far     bool // (its end had no turn record: read further back)
-	due     time.Time
-	settled chan struct{} // closed once it is no longer checking
-	said    string        // what the agent said last in the turn read (see lastSaidIn)
-	failed  string        // the API error the turn read ended on (see failedIn)
+	session     string
+	round       int64
+	state       string
+	n           int
+	since       int64 // (unix ms) when the turn ended, as this gateway saw it
+	turnStart   time.Time
+	tries       int
+	far         bool // (its end had no turn record: read further back)
+	due         time.Time
+	settled     chan struct{} // closed once it is no longer checking
+	said        string        // what the agent said last in the turn read (see lastSaidIn)
+	failed      string        // the API error the turn read ended on (see failedIn)
+	failedFresh bool          // true only when failed is proven to belong to this turn (via prior UUID or turnStart baseline)
+	interrupted bool          // true when the latest turn ended via user interrupt ("[Request interrupted by user...]")
+	liveRead    bool          // true ONLY after probe() performed an actual live host log read for readRound
+	readRound   int64         // the exact round number whose live host log read produced the above fields
+	sawIdle     bool          // true once StatusIdle was observed after this pane's Done round
 }
 
 // bgProber is one herdr watcher's: of its Claude panes, what each left
@@ -80,6 +86,14 @@ type bgProber struct {
 	mu    sync.Mutex
 	panes map[string]*bgPane
 	taken map[string]string // agent session → the uuid of its last turn record taken
+	// takenInterrupt: agent session → key of the last interrupt marker already
+	// consumed by an interrupted round, so a subsequent completed round does
+	// not mistake the previous round's interrupt for its own while waiting for
+	// its new turn_duration record to flush.
+	takenInterrupt map[string]string
+	// workSince: pane → when this watcher last saw the pane enter working,
+	// used as a baseline on the very first probe before taken has a prior UUID.
+	workSince map[string]time.Time
 	// models: pane → the model its agent session's last turn read was of,
 	// kept across its turns (a pane at work is not among panes).
 	models map[string]paneModel
@@ -90,22 +104,30 @@ type bgProber struct {
 	// back, no turn's end told meanwhile (two changes in one snapshot): the
 	// "finished" held back goes.
 	back func(pane string)
+	// onInterrupt: invoked after a live probe confirms an interrupt for round,
+	// routing through the server's whitelist gate (mayMarkRoundInterrupted).
+	onInterrupt func(pane string, round int64, ev doneDecisionEvidence)
 }
 
 // bgRecord is a log's last turn record: its uuid, and the subagents out.
 type bgRecord struct {
-	uuid    string
-	n       int
-	said    string // (the agent's last words before the record: lastSaidIn)
-	failed  string // (the API error the turn ended on: failedIn)
-	model   string // (the model its last answer was of: modelIn)
-	readErr bool   // (an existing log failed to read on the host; distinct from missing)
+	uuid               string
+	n                  int
+	said               string    // (the agent's last words before the record: lastSaidIn)
+	failed             string    // (the API error the turn ended on: failedIn)
+	model              string    // (the model its last answer was of: modelIn)
+	ts                 time.Time // (the turn_duration record's timestamp, when present)
+	afterTurn          bool      // (true when non-sidechain turn messages exist after the turn_duration record)
+	interrupted        bool      // (true when the latest turn ended via user interrupt)
+	interruptUUID      string    // (uuid of the interrupt marker row, when present)
+	interruptAfterTurn bool      // (true when the interrupt marker appears after the latest turn_duration record in log order)
+	readErr            bool      // (an existing log failed to read on the host; distinct from missing)
 }
 
 type paneModel struct{ session, model string }
 
 func newBgProber(read func(context.Context, []string, int) (map[string]bgRecord, error)) *bgProber {
-	return &bgProber{panes: map[string]*bgPane{}, taken: map[string]string{}, models: map[string]paneModel{}, wake: make(chan struct{}, 1), read: read}
+	return &bgProber{panes: map[string]*bgPane{}, taken: map[string]string{}, takenInterrupt: map[string]string{}, workSince: map[string]time.Time{}, models: map[string]paneModel{}, wake: make(chan struct{}, 1), read: read}
 }
 
 // consider: pane's agent is in status (in round, of agent session session):
@@ -114,12 +136,32 @@ func newBgProber(read func(context.Context, []string, int) (map[string]bgRecord,
 func (p *bgProber) consider(pane, agent, status, session string, round int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.workSince == nil {
+		p.workSince = map[string]time.Time{}
+	}
+	if status == herdr.StatusWorking {
+		if _, exists := p.workSince[pane]; !exists {
+			p.workSince[pane] = time.Now()
+		}
+		if len(p.workSince) > maxBgTaken {
+			for pn := range p.workSince {
+				if p.panes[pn] == nil && pn != pane && len(p.workSince) > maxBgTaken {
+					delete(p.workSince, pn)
+				}
+			}
+		}
+	} else if status == herdr.StatusGone {
+		delete(p.workSince, pane)
+	}
 	b := p.panes[pane]
 	ended := status == herdr.StatusDone || status == herdr.StatusIdle
 	if session == "" && ended && b != nil && strings.Contains(strings.ToLower(agent), "claude") {
-		// (Its session not told this time — the gateway's reading of it
-		// busy just now, say: what was known of the same turn stands.)
-		b.round = round
+		// (Its session not told this time — keep what was known, but NEVER
+		// overwrite b.round so a prior round's result cannot be rebound to a
+		// newer round.)
+		if status == herdr.StatusIdle {
+			b.sawIdle = true
+		}
 		return
 	}
 	if !strings.Contains(strings.ToLower(agent), "claude") || !convoUUID.MatchString(session) || !ended {
@@ -131,13 +173,26 @@ func (p *bgProber) consider(pane, agent, status, session string, round int64) {
 	}
 	session = strings.ToLower(session)
 	if b != nil && b.session == session {
-		b.round = round // (done, then idle: the same turn's end)
-		return
+		if status == herdr.StatusIdle {
+			// Done → Idle is the same turn's end: keep without re-reading and
+			// WITHOUT updating b.round.
+			b.sawIdle = true
+			return
+		}
+		if !b.sawIdle {
+			// Repeated Done snapshot for the same turn: keep WITHOUT rebinding
+			// b.round to any different round number.
+			return
+		}
+		// Done → Idle → Done (working snapshot missed in between): start a
+		// fresh live probe for the new Done round instead of reusing the old one.
 	}
 	if b != nil {
 		b.settle()
 	}
-	p.panes[pane] = &bgPane{session: session, round: round, state: bgChecking, since: time.Now().UnixMilli(), due: time.Now(), settled: make(chan struct{})}
+	turnStart := p.workSince[pane]
+	delete(p.workSince, pane)
+	p.panes[pane] = &bgPane{session: session, round: round, state: bgChecking, since: time.Now().UnixMilli(), turnStart: turnStart, due: time.Now(), settled: make(chan struct{})}
 	select {
 	case p.wake <- struct{}{}:
 	default:
@@ -186,6 +241,46 @@ func (p *bgProber) said(pane string, round int64) string {
 	return b.said
 }
 
+// failed: the API error kind the turn of round ended on, as read at its end
+// ("" where none, not read, not proven fresh for this turn, or of another
+// round). After await.
+func (p *bgProber) failed(pane string, round int64) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	b := p.panes[pane]
+	if b == nil || (round != 0 && b.round != round) || b.state == bgChecking || !b.failedFresh {
+		return ""
+	}
+	return b.failed
+}
+
+// interrupted reports whether the turn of round ended via user interrupt. After await.
+func (p *bgProber) interrupted(pane string, round int64) bool {
+	return p.interruptedEvidence(pane, round).allowedFor(round)
+}
+
+// interruptedEvidence returns honest whitelist evidence for a Claude Code
+// interrupt detected by bgProber. LiveRead is true ONLY when probe() actually
+// performed a live host log read for this exact round (b.liveRead &&
+// b.readRound == round && b.round == round && round > 0); any in-memory or
+// reused state reports LiveRead=false.
+func (p *bgProber) interruptedEvidence(pane string, round int64) doneDecisionEvidence {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	b := p.panes[pane]
+	if b == nil || b.state == bgChecking || !b.interrupted {
+		return doneDecisionEvidence{}
+	}
+	live := b.liveRead && round > 0 && b.readRound == round && b.round == round
+	return doneDecisionEvidence{
+		LiveRead: live,
+		Complete: live,
+		Positive: b.interrupted,
+		Round:    b.readRound,
+		Source:   "claude_bg_prober",
+	}
+}
+
 func (p *bgProber) setBack(f func(pane string)) {
 	p.mu.Lock()
 	p.back = f
@@ -198,7 +293,15 @@ func (p *bgProber) setPoke(f func()) {
 	p.mu.Unlock()
 }
 
-// decorate tells sum's agents what they left running.
+func (p *bgProber) setOnInterrupt(f func(pane string, round int64, ev doneDecisionEvidence)) {
+	p.mu.Lock()
+	p.onInterrupt = f
+	p.mu.Unlock()
+}
+
+// decorate tells sum's agents what they left running. It NEVER mutates
+// StatusDone to StatusIdle directly: interrupt suppression flows strictly
+// through the whitelist gate (mayMarkRoundInterrupted → seenRounds.withSeen).
 func (p *bgProber) decorate(sum *herdrSummary) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -285,7 +388,13 @@ func (p *bgProber) once(ctx context.Context) {
 	got, err := p.read(rctx, sessions, tail)
 	cancel()
 	changed := false
+	type bgIntEv struct {
+		pane  string
+		round int64
+		ev    doneDecisionEvidence
+	}
 	var backs []string
+	var interrupts []bgIntEv
 	p.mu.Lock()
 	now = time.Now()
 	for pane, b := range due {
@@ -310,8 +419,43 @@ func (p *bgProber) once(ctx context.Context) {
 			}
 		}
 		was, have := p.taken[b.session]
+		if p.takenInterrupt == nil {
+			p.takenInterrupt = map[string]string{}
+		}
+		intKey := bgInterruptKey(r)
+		// Determine interrupt freshness strictly by log-internal ordering and
+		// UUIDs (never comparing remote log timestamps against gateway clock):
+		//  - not already consumed by a prior interrupted round (takenInterrupt),
+		//  - and either no prior turn_duration UUID exists, or the interrupt
+		//    appears after the latest turn_duration in log order, or the latest
+		//    turn_duration itself is a brand-new UUID (!have || r.uuid != was).
+		freshInterrupt := r.interrupted &&
+			(intKey == "" || p.takenInterrupt[b.session] != intKey) &&
+			(r.uuid == "" || r.interruptAfterTurn || !have || r.uuid != was)
 		switch {
 		case err != nil || !ok || r.readErr || r.uuid == "":
+			if err == nil && ok && !r.readErr && freshInterrupt {
+				if intKey != "" {
+					p.takenInterrupt[b.session] = intKey
+				}
+				changed = changed || !b.interrupted || b.state != bgNone
+				b.state, b.n, b.said, b.failed, b.failedFresh, b.interrupted = bgNone, 0, "", "", false, true
+				b.liveRead, b.readRound = true, b.round
+				b.due = now.Add(bgRecheck)
+				b.settle()
+				interrupts = append(interrupts, bgIntEv{
+					pane:  pane,
+					round: b.round,
+					ev: doneDecisionEvidence{
+						LiveRead: true,
+						Complete: true,
+						Positive: true,
+						Round:    b.round,
+						Source:   "claude_bg_prober",
+					},
+				})
+				continue
+			}
 			if err == nil && ok && !r.readErr {
 				b.far = true // (none near the end: further back next)
 			}
@@ -328,6 +472,28 @@ func (p *bgProber) once(ctx context.Context) {
 				b.due = now.Add(bgRetry)
 			}
 		case b.state == bgChecking && have && r.uuid == was:
+			if freshInterrupt {
+				if intKey != "" {
+					p.takenInterrupt[b.session] = intKey
+				}
+				changed = changed || !b.interrupted || b.state != bgNone
+				b.state, b.n, b.said, b.failed, b.failedFresh, b.interrupted = bgNone, 0, "", "", false, true
+				b.liveRead, b.readRound = true, b.round
+				b.due = now.Add(bgRecheck)
+				b.settle()
+				interrupts = append(interrupts, bgIntEv{
+					pane:  pane,
+					round: b.round,
+					ev: doneDecisionEvidence{
+						LiveRead: true,
+						Complete: true,
+						Positive: true,
+						Round:    b.round,
+						Source:   "claude_bg_prober",
+					},
+				})
+				continue
+			}
 			b.tries++ // (the last turn's: this one's not written yet)
 			if b.tries >= bgTries {
 				b.state = bgUnknown
@@ -340,6 +506,11 @@ func (p *bgProber) once(ctx context.Context) {
 			b.due = now.Add(bgRecheck)
 		default:
 			p.taken[b.session] = r.uuid
+			if freshInterrupt && intKey != "" {
+				p.takenInterrupt[b.session] = intKey
+			} else if !r.interrupted {
+				delete(p.takenInterrupt, b.session)
+			}
 			state := bgNone
 			if r.n > 0 {
 				state = bgRunning
@@ -347,10 +518,30 @@ func (p *bgProber) once(ctx context.Context) {
 			if b.state == bgRunning && state == bgNone {
 				backs = append(backs, pane)
 			}
-			changed = changed || state != b.state || r.n != b.n || r.failed != b.failed
-			b.state, b.n, b.said, b.failed = state, r.n, r.said, r.failed
+			// Only trust r.failed for "stopped with an error" notifications when
+			// this turn_duration record is proven to belong to the current turn:
+			// either we already had a prior turn UUID baseline (have && r.uuid != was),
+			// or we recorded turnStart and the record carries a timestamp at/after it,
+			// AND no newer turn messages appear after the turn_duration record.
+			fresh := !r.afterTurn && ((have && r.uuid != was) || (!b.turnStart.IsZero() && !r.ts.IsZero() && !r.ts.Before(b.turnStart)))
+			changed = changed || state != b.state || r.n != b.n || r.failed != b.failed || freshInterrupt != b.interrupted
+			b.state, b.n, b.said, b.failed, b.failedFresh, b.interrupted = state, r.n, r.said, r.failed, fresh, freshInterrupt
+			b.liveRead, b.readRound = true, b.round
 			b.due = now.Add(bgRecheck)
 			b.settle()
+			if freshInterrupt {
+				interrupts = append(interrupts, bgIntEv{
+					pane:  pane,
+					round: b.round,
+					ev: doneDecisionEvidence{
+						LiveRead: true,
+						Complete: true,
+						Positive: true,
+						Round:    b.round,
+						Source:   "claude_bg_prober",
+					},
+				})
+			}
 		}
 	}
 	// (Kept across turns, the pane at work meanwhile: what tells this turn's
@@ -365,9 +556,21 @@ func (p *bgProber) once(ctx context.Context) {
 				delete(p.taken, s)
 			}
 		}
+		if len(p.takenInterrupt) > maxBgTaken {
+			for s := range p.takenInterrupt {
+				if !live[s] && len(p.takenInterrupt) > maxBgTaken {
+					delete(p.takenInterrupt, s)
+				}
+			}
+		}
 	}
-	poke, back := p.poke, p.back
+	poke, back, onInt := p.poke, p.back, p.onInterrupt
 	p.mu.Unlock()
+	if onInt != nil {
+		for _, it := range interrupts {
+			onInt(it.pane, it.round, it.ev)
+		}
+	}
 	if changed && poke != nil {
 		poke()
 	}
@@ -390,6 +593,9 @@ func (s *Server) bgSession(sess *term.Session, pane, said string) string {
 		return sid
 	}
 	socket := s.herdrSocks.get(sess.ID)
+	if socket == "" || s.terms == nil {
+		return ""
+	}
 	for _, o := range s.terms.Running(sess.OwnerID, sess.HostID) {
 		if o.ID != sess.ID && socket != "" && s.herdrSocks.get(o.ID) == socket {
 			if sid := s.herdrSocks.locatedOf(o.ID, pane); sid != "" {
@@ -513,22 +719,29 @@ func parseBgTails(out []byte) map[string]bgRecord {
 				continue
 			}
 			var r struct {
-				Type    string `json:"type"`
-				Subtype string `json:"subtype"`
-				UUID    string `json:"uuid"`
-				Pending *int   `json:"pendingBackgroundAgentCount"`
-				Side    bool   `json:"isSidechain"`
+				Type      string `json:"type"`
+				Subtype   string `json:"subtype"`
+				UUID      string `json:"uuid"`
+				Timestamp string `json:"timestamp"`
+				Pending   *int   `json:"pendingBackgroundAgentCount"`
+				Side      bool   `json:"isSidechain"`
 			}
 			if json.Unmarshal(l, &r) != nil || r.Type != "system" || r.Subtype != "turn_duration" || r.Side || r.UUID == "" {
 				continue // (cut by the tail's start, or not the record)
 			}
 			rec.uuid = clipStr(r.UUID, 128)
+			if r.Timestamp != "" {
+				if ts, err := time.Parse(time.RFC3339Nano, r.Timestamp); err == nil {
+					rec.ts = ts
+				}
+			}
 			if r.Pending != nil && *r.Pending > 0 {
 				rec.n = min(*r.Pending, 999)
 			}
 			at = i
 			rec.said = lastSaidIn(lines[:i])
 			rec.failed = failedIn(lines[:i])
+			rec.afterTurn = hasTurnActivityAfter(lines[i+1:])
 			break
 		}
 		// (Those back since, with no turn begun after — Claude Code at rest,
@@ -545,6 +758,10 @@ func parseBgTails(out []byte) map[string]bgRecord {
 			}
 			rec.n = max(rec.n-len(back), 0)
 		}
+		intFound, intUUID, intIdx := interruptedIn(lines)
+		rec.interrupted = intFound
+		rec.interruptUUID = intUUID
+		rec.interruptAfterTurn = intFound && (at < 0 || intIdx > at)
 		rec.model = modelIn(lines)
 		got[sid] = rec
 	}
@@ -608,8 +825,10 @@ func lastSaidIn(lines [][]byte) string {
 			continue
 		}
 		var blocks []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
+			Type      string `json:"type"`
+			Text      string `json:"text"`
+			Thinking  string `json:"thinking"`
+			Signature string `json:"signature"`
 		}
 		var words string
 		if json.Unmarshal(r.Message.Content, &words) != nil {
@@ -637,6 +856,8 @@ func lastSaidIn(lines [][]byte) string {
 		for _, b := range blocks {
 			if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
 				parts = append(parts, b.Text)
+			} else if b.Type == "thinking" && convo.ClaudeThinkingTag(b.Signature) == "narration" && strings.TrimSpace(b.Thinking) != "" {
+				parts = append(parts, b.Thinking)
 			}
 		}
 		if len(parts) == 0 {
@@ -645,6 +866,51 @@ func lastSaidIn(lines [][]byte) string {
 		return oneLineSaid(strings.Join(parts, "\n"))
 	}
 	return ""
+}
+
+// hasTurnActivityAfter reports whether lines (following the latest
+// turn_duration record) contain any non-sidechain assistant message or
+// non-meta user text message, indicating a newer turn has already written
+// output whose turn_duration has not yet been flushed.
+func hasTurnActivityAfter(lines [][]byte) bool {
+	for _, l := range lines {
+		isUser := bytes.Contains(l, []byte(`"type":"user"`))
+		if !isUser && !bytes.Contains(l, []byte(`"type":"assistant"`)) {
+			continue
+		}
+		var r struct {
+			Type    string `json:"type"`
+			Side    bool   `json:"isSidechain"`
+			Meta    bool   `json:"isMeta"`
+			Message struct {
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(l, &r) != nil || r.Side {
+			continue
+		}
+		if r.Type == "assistant" {
+			return true
+		}
+		if r.Type == "user" && !r.Meta {
+			var words string
+			if json.Unmarshal(r.Message.Content, &words) == nil && strings.TrimSpace(words) != "" {
+				return true
+			}
+			var blocks []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			}
+			if json.Unmarshal(r.Message.Content, &blocks) == nil {
+				for _, b := range blocks {
+					if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 // failedIn: the kind of the API error a turn ended on, of lines (a log's
@@ -706,7 +972,75 @@ func failedIn(lines [][]byte) string {
 	return ""
 }
 
-// errorKind: the kind of an API error as Claude Code names them.
+// bgInterruptKey returns a stable identity for an interrupt marker in r so the
+// same marker cannot be consumed by two consecutive rounds.
+func bgInterruptKey(r bgRecord) string {
+	if !r.interrupted {
+		return ""
+	}
+	if r.interruptUUID != "" {
+		return "u:" + r.interruptUUID
+	}
+	return "after:" + r.uuid
+}
+
+// interruptedIn reports whether the latest non-sidechain conversational event
+// in lines is a Claude Code user-interrupt marker ("[Request interrupted by
+// user...]"), stopping at the latest normal assistant reply or user prompt,
+// along with that marker's uuid and line index in lines.
+func interruptedIn(lines [][]byte) (bool, string, int) {
+	for i := len(lines) - 1; i >= 0; i-- {
+		l := lines[i]
+		isUser := bytes.Contains(l, []byte(`"type":"user"`))
+		if !isUser && !bytes.Contains(l, []byte(`"type":"assistant"`)) {
+			continue
+		}
+		var r struct {
+			Type    string `json:"type"`
+			UUID    string `json:"uuid"`
+			Side    bool   `json:"isSidechain"`
+			Meta    bool   `json:"isMeta"`
+			Message struct {
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(l, &r) != nil || r.Side {
+			continue
+		}
+		if r.Type == "assistant" {
+			return false, "", -1
+		}
+		var words string
+		var texts []string
+		if json.Unmarshal(r.Message.Content, &words) == nil {
+			if strings.TrimSpace(words) != "" {
+				texts = append(texts, words)
+			}
+		} else {
+			var blocks []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			}
+			if json.Unmarshal(r.Message.Content, &blocks) == nil {
+				for _, b := range blocks {
+					if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
+						texts = append(texts, b.Text)
+					}
+				}
+			}
+		}
+		for _, tx := range texts {
+			t := strings.TrimSpace(tx)
+			if strings.HasPrefix(t, "[Request interrupted by user") && strings.HasSuffix(t, "]") && len(t) < 80 {
+				return true, r.UUID, i
+			}
+		}
+		if !r.Meta && len(texts) > 0 {
+			return false, "", -1
+		}
+	}
+	return false, "", -1
+}
 var errorKind = regexp.MustCompile(`^[a-z][a-z0-9_]{0,39}$`)
 
 // endedIn is the subagents a log's line says ended (their task ids): a notice of

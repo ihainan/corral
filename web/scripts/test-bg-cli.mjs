@@ -69,7 +69,8 @@ function makeRow(partial) {
 
 // 2. Mixed background work: CLI subagents (agy, claude) + native Claude Task
 // subagent + plain commands (including an unresolved agy fallback).
-// CLI subagents go to cliAgents; native subagent and plain commands stay in bgTasks.
+// CLI subagents go to cliAgents, plain commands go to bgCmds (both rendered as
+// subagent-style child rows), and only native non-CLI Task subagents stay in bgTasks.
 {
   const tasks = rowTasks(
     [
@@ -86,7 +87,7 @@ function makeRow(partial) {
       ],
     },
   )
-  const { cliAgents, bgTasks } = splitRowTasks(tasks)
+  const { cliAgents, bgCmds, bgTasks } = splitRowTasks(tasks)
   assert.deepEqual(
     cliAgents.map((x) => [x.agent, x.id, x.name]),
     [
@@ -95,11 +96,12 @@ function makeRow(partial) {
     ],
   )
   assert.deepEqual(
+    bgCmds.map((x) => [x.kind, x.id, x.live]),
+    [['cmd', 'b3', true]],
+  )
+  assert.deepEqual(
     bgTasks.map((x) => [x.kind, x.id]),
-    [
-      ['agent', 'native001'],
-      ['cmd', 'b3'],
-    ],
+    [['agent', 'native001']],
   )
 }
 
@@ -116,13 +118,14 @@ function makeRow(partial) {
   ]
   const merged = mergeRowTasks(herdrTasks, convoRunning)
   assert.ok(merged)
-  const { cliAgents, bgTasks } = splitRowTasks(merged)
+  const { cliAgents, bgCmds, bgTasks } = splitRowTasks(merged)
   assert.equal(cliAgents.length, 1)
   assert.equal(cliAgents[0].id, '11111111-2222-4333-8444-555555555501')
   assert.deepEqual(
-    bgTasks.map((x) => [x.kind, x.id]),
-    [['cmd', 'b9']],
+    bgCmds.map((x) => [x.kind, x.id, x.live]),
+    [['cmd', 'b9', true]],
   )
+  assert.equal(bgTasks.length, 0)
 
   // Command finishes: next herdr scan omits it and convo.running omits it.
   const afterExit = mergeRowTasks(rowTasks([], undefined), [])

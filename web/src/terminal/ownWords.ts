@@ -374,6 +374,7 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
     await tries(target, s, (t) => same(t) && cursorRow(t)?.n === r.n && r.ready(cursorRow(t)!.rest), (x) => fill({ digest: x.digest, text }))
   } catch (e) {
     if (unknownResult(e)) throw e
+    if (e instanceof ApiError && (e.code === 'text_invalid' || e.code === 'text_too_long')) throw e
     if (e instanceof NotAsShown || refusal(e)) throw new NotAsShown() // (refused before anything was typed)
     throw new Filled()
   }

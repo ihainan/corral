@@ -57,9 +57,9 @@ func panelOK(keys []string, digest string) bool {
 func (s *Server) convoPanelScreen(w http.ResponseWriter, ctx context.Context, sess *term.Session, agent, pane, socket string, outcome, reason *string, release func()) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	cmd := convoColorScreenCommand(sess.Persistence, pane, socket)
+	cmd := convoColorScreenCommand(sess.CurrentPersistence(), pane, socket)
 	if agent == "agy" {
-		cmd = agyColorScreenCommand(sess.Persistence, pane, socket)
+		cmd = agyColorScreenCommand(sess.CurrentPersistence(), pane, socket)
 	}
 	res, err := sshx.Exec(ctx, sess.Client(), cmd, 512<<10, sshx.ExecOptions{Release: release})
 	if err != nil {
@@ -195,6 +195,7 @@ func (s *Server) convoHerdrPanelKey(w http.ResponseWriter, ctx context.Context, 
 		return true
 	}
 	*outcome = "typed"
+	s.notePaneInput(sess.ID, pane)
 	// Brief pause so the TUI processes the key before reading the updated screen.
 	select {
 	case <-ctx.Done():
@@ -828,6 +829,18 @@ func lookDigest(raw []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
+
+// rawLookDigest hashes the exact ANSI screen bytes verbatim (preserving all
+// SGR color sequences and spacing; normalizing only NUL, CR, and trailing
+// newlines) so any highlight move or modal change invalidates the gate.
+func rawLookDigest(raw []byte) string {
+	b := bytes.ReplaceAll(bytes.ReplaceAll(raw, []byte{0}, nil), []byte{'\r'}, nil)
+	b = bytes.TrimRight(b, "\n")
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+const rawLookDigestPipe = `tr -d '\000\r' | LC_ALL=C awk '{a[NR]=$0} END {n=NR; while(n>0 && a[n]=="") n--; for(i=1;i<=n;i++) printf "%s%s", (i>1 ? "\n" : ""), a[i]}' | sha256sum`
 
 // lookDigestPipe: lookDigest as a shell pipeline, of what comes in.
 var lookDigestPipe = func() string {

@@ -1,0 +1,20 @@
+{"type":"session","version":3,"id":"00000000-0000-7000-8000-000000000001","timestamp":"2026-01-15T10:00:00.000Z","cwd":"/home/user/proj"}
+{"type":"model_change","id":"e001","parentId":null,"timestamp":"2026-01-15T10:00:00.100Z","provider":"mock","modelId":"mock-1"}
+{"type":"thinking_level_change","id":"e002","parentId":"e001","timestamp":"2026-01-15T10:00:00.200Z","thinkingLevel":"medium"}
+{"type":"message","id":"e003","parentId":"e002","timestamp":"2026-01-15T10:00:00.300Z","message":{"role":"system","content":"You are a helpful coding assistant."}}
+{"type":"message","id":"e004","parentId":"e003","timestamp":"2026-01-15T10:00:01.000Z","message":{"role":"user","content":"list the files here"}}
+{"type":"message","id":"e005","parentId":"e004","timestamp":"2026-01-15T10:00:01.500Z","message":{"role":"assistant","provider":"mock","model":"mock-1","stopReason":"toolUse","content":[{"type":"thinking","thinking":"I should run ls to inspect the workspace."},{"type":"toolCall","id":"call_ls","name":"bash","arguments":{"command":"ls -la"}}]}}
+{"type":"message","id":"e006","parentId":"e005","timestamp":"2026-01-15T10:00:02.000Z","message":{"role":"toolResult","toolCallId":"call_ls","toolName":"bash","isError":false,"content":[{"type":"text","text":"notes.md\nREADME.md\n"}]}}
+{"type":"message","id":"e007","parentId":"e006","timestamp":"2026-01-15T10:00:02.500Z","message":{"role":"assistant","provider":"mock","model":"mock-1","stopReason":"stop","content":[{"type":"text","text":"There are **two** files here: notes.md and README.md."}]}}
+{"type":"message","id":"e008","parentId":"e007","timestamp":"2026-01-15T10:00:03.000Z","message":{"role":"user","content":"read notes.md please"}}
+{"type":"message","id":"e009","parentId":"e008","timestamp":"2026-01-15T10:00:03.500Z","message":{"role":"assistant","provider":"mock","model":"mock-1","stopReason":"toolUse","content":[{"type":"thinking","thinking":"Let me read notes.md."},{"type":"toolCall","id":"call_read","name":"read","arguments":{"path":"notes.md"}}]}}
+{"type":"message","id":"e010","parentId":"e009","timestamp":"2026-01-15T10:00:04.000Z","message":{"role":"toolResult","toolCallId":"call_read","toolName":"read","isError":false,"content":[{"type":"text","text":"# Notes\nhello from synthetic workspace\n"}]}}
+{"type":"message","id":"e011","parentId":"e010","timestamp":"2026-01-15T10:00:04.500Z","message":{"role":"assistant","provider":"mock","model":"mock-1","stopReason":"stop","content":[{"type":"text","text":"The notes say hello."}]}}
+{"type":"message","id":"e012","parentId":"e011","timestamp":"2026-01-15T10:00:05.000Z","message":{"role":"user","content":"run exit 3"}}
+{"type":"message","id":"e013","parentId":"e012","timestamp":"2026-01-15T10:00:05.500Z","message":{"role":"assistant","provider":"mock","model":"mock-1","stopReason":"toolUse","content":[{"type":"toolCall","id":"call_fail","name":"bash","arguments":{"command":"exit 3"}}]}}
+{"type":"message","id":"e014","parentId":"e013","timestamp":"2026-01-15T10:00:06.000Z","message":{"role":"toolResult","toolCallId":"call_fail","toolName":"bash","isError":true,"content":[{"type":"text","text":"Command exited with code 3"}]}}
+{"type":"message","id":"e015","parentId":"e014","timestamp":"2026-01-15T10:00:06.500Z","message":{"role":"assistant","provider":"mock","model":"mock-1","stopReason":"stop","content":[{"type":"text","text":"That command failed with code 3."}]}}
+{"type":"thinking_level_change","id":"e016","parentId":"e015","timestamp":"2026-01-15T10:00:07.000Z","thinkingLevel":"high"}
+{"type":"message","id":"e017","parentId":"e016","timestamp":"2026-01-15T10:00:07.500Z","message":{"role":"user","content":"hi again"}}
+{"type":"message","id":"e018","parentId":"e017","timestamp":"2026-01-15T10:00:08.000Z","message":{"role":"assistant","provider":"mock","model":"mock-1","stopReason":"stop","content":[{"type":"text","text":"ok"}]}}
+{"type":"message","id":"e019","parentId":"e018","timestamp":"2026-01-15T10:00:08.500Z","message":{"role":"bashExecution","command":"echo bang-from-user","output":"bang-from-user\n","exitCode":0,"cancelled":false,"truncated":false}}

@@ -12,6 +12,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/gw"
 	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/term"
@@ -66,9 +67,11 @@ func (s *Server) sentMissing(w http.ResponseWriter, ctx context.Context, sess *t
 		writeJSON(w, http.StatusOK, map[string]any{"went": went})
 		return
 	}
-	scrCmd := convoScreenCommand(sess.Persistence, pane, socket)
+	scrCmd := convoScreenCommand(sess.CurrentPersistence(), pane, socket)
 	if agent == "agy" {
-		scrCmd = agyScreenCommand(sess.Persistence, pane, socket)
+		scrCmd = agyScreenCommand(sess.CurrentPersistence(), pane, socket)
+	} else if agent == "devin" {
+		scrCmd = devinColorScreenCommand(sess.CurrentPersistence(), pane, socket)
 	}
 	res, err := sshx.Exec(ctx, sess.Client(), scrCmd, 256<<10, sshx.ExecOptions{Release: release})
 	if err != nil {
@@ -87,6 +90,9 @@ func (s *Server) sentMissing(w http.ResponseWriter, ctx context.Context, sess *t
 		waiting, known = codexInInput(screen, text)
 	} else if agent == "agy" {
 		waiting, known = agyInInput(screen, text)
+	} else if agent == "devin" {
+		waiting, known = devinInInput(screen, text)
+		screen = panelSGR.ReplaceAllString(screen, "")
 	}
 	// (Claude Code's: who has its input box now — a subagent's conversation
 	// shown in front, a list holding the keys — where a message typed then
@@ -132,9 +138,11 @@ func (s *Server) sentEnter(w http.ResponseWriter, ctx context.Context, sess *ter
 			release()
 		}()
 	}()
-	scrCmd := convoScreenCommand(sess.Persistence, pane, socket)
+	scrCmd := convoScreenCommand(sess.CurrentPersistence(), pane, socket)
 	if agent == "agy" {
-		scrCmd = agyScreenCommand(sess.Persistence, pane, socket)
+		scrCmd = agyScreenCommand(sess.CurrentPersistence(), pane, socket)
+	} else if agent == "devin" {
+		scrCmd = devinColorScreenCommand(sess.CurrentPersistence(), pane, socket)
 	}
 	res, err := sshx.Exec(ctx, sess.Client(), scrCmd, 256<<10, sshx.ExecOptions{Release: held.Done, Interactive: true, AwaitSlot: 2 * time.Second})
 	if err != nil {
@@ -152,6 +160,8 @@ func (s *Server) sentEnter(w http.ResponseWriter, ctx context.Context, sess *ter
 		whole = func(screen, text string) bool { return codexTypedIn(screen, text, true) }
 	} else if agent == "agy" {
 		whole = agyTypedWhole
+	} else if agent == "devin" {
+		whole = devinTypedWhole
 	}
 	if !whole(string(res.Out), text) {
 		*outcome, *reason = "refused", "not_in_input"
@@ -159,22 +169,33 @@ func (s *Server) sentEnter(w http.ResponseWriter, ctx context.Context, sess *ter
 		return
 	}
 	enter := []string{"enter"}
-	if sess.Persistence == "tmux" {
+	if sess.CurrentPersistence() == "tmux" {
 		enter = []string{"Enter"}
 	}
-	held.Add(1)
 	freeGate := "enter" // (as "free", the box not brought back in front: the words in it are ours, where they are — agent-view.md)
 	if agent == "codex" {
 		freeGate = "cfree" // (whether Codex waits, its title says — an approval come meanwhile is not answered by this Enter: review502)
 	} else if agent == "agy" {
 		freeGate = "amode" // (agy's input box present: Enter goes there, never into a prompt)
+	} else if agent == "devin" {
+		// Require the host-side input box digest right before pressing Enter to
+		// match the exact draft verified above, so edits or replacements after
+		// this check are refused on the host.
+		boxDigest, boxed := convo.DevinBoxDigest(res.Out)
+		if !boxed {
+			*outcome, *reason = "refused", "not_in_input"
+			writeJSON(w, http.StatusOK, map[string]any{"pressed": false})
+			return
+		}
+		freeGate = "dfree:" + boxDigest
 	}
+	held.Add(1)
 	// Terminal keypress after verifying the input box: intentionally AwaitSlot: 0
 	// so a busy connection refuses immediately instead of sending Enter after the
 	// user may have edited the input box.
 	_, err = s.runGated(ctx, sess, gatedReq{
 		Gate:    freeGate,
-		Mode:    sess.Persistence,
+		Mode:    sess.CurrentPersistence(),
 		Session: sess.CurrentTmuxSession(),
 		Pane:    pane,
 		Socket:  socket,
@@ -213,6 +234,10 @@ func (s *Server) sentEnter(w http.ResponseWriter, ctx context.Context, sess *ter
 	case errors.As(err, &exitErr) && exitErr.Status == 9:
 		*outcome, *reason = "refused", "agent_waiting"
 		writeError(w, http.StatusConflict, "agent_waiting", "it waits for an answer, or has a dialog open: answer it first")
+		return
+	case errors.As(err, &exitErr) && exitErr.Status == 17:
+		*outcome, *reason = "refused", "screen_changed"
+		writeError(w, http.StatusConflict, "screen_changed", "the input box changed since it was checked: nothing pressed")
 		return
 	case errors.As(err, &exitErr) && exitErr.Status == exitOwnerUnread:
 		*outcome, *reason = "refused", "no_screen"

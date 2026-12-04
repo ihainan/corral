@@ -34,7 +34,7 @@ func (s *Server) apiConversationSuggestion(w http.ResponseWriter, r *http.Reques
 func (s *Server) suggestion(w http.ResponseWriter, ctx context.Context, sess *term.Session, pane, socket, agent string, outcome, reason *string, release func()) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	res, err := sshx.Exec(ctx, sess.Client(), convoColorScreenCommand(sess.Persistence, pane, socket), 512<<10, sshx.ExecOptions{Release: release})
+	res, err := sshx.Exec(ctx, sess.Client(), convoColorScreenCommand(sess.CurrentPersistence(), pane, socket), 512<<10, sshx.ExecOptions{Release: release})
 	if err != nil {
 		if errors.Is(err, sshx.ErrBusy) {
 			*outcome, *reason = "refused", "ssh_channels_busy"
@@ -74,7 +74,12 @@ func (s *Server) suggestion(w http.ResponseWriter, ctx context.Context, sess *te
 		}
 		if d, ok := codexDraftText(norm); ok {
 			if _, dig, _ := screenOf([]byte(plain)); dig != "" {
-				out["box_draft"] = map[string]any{"text": clip(d, 200), "digest": dig}
+				clipped := clip(d, 200)
+				bd := map[string]any{"text": clipped, "digest": dig}
+				if clipped != d {
+					bd["truncated"] = true
+				}
+				out["box_draft"] = bd
 			}
 		}
 		writeJSON(w, http.StatusOK, out)
@@ -89,7 +94,13 @@ func (s *Server) suggestion(w http.ResponseWriter, ctx context.Context, sess *te
 		}
 		if ls, ok := boxDraftLines(string(res.Out)); ok && len(ls) > 0 {
 			if dig := boxDigest(plain); dig != "" {
-				out["box_draft"] = map[string]any{"text": clip(strings.Join(ls, " "), 200), "digest": dig}
+				full := strings.Join(ls, " ")
+				clipped := clip(full, 200)
+				bd := map[string]any{"text": clipped, "digest": dig}
+				if clipped != full {
+					bd["truncated"] = true
+				}
+				out["box_draft"] = bd
 			}
 		}
 		// (Compacting: its log says nothing till it is done, a minute or two
@@ -118,7 +129,7 @@ else HERDR_SOCKET_PATH=$3 herdr pane read "$2" --source visible --format ansi 2>
 // suggestion as words. Read only when that screen shows words in the box.
 func (s *Server) greyedSuggestion(ctx context.Context, sess *term.Session, pane, socket string, running *sync.WaitGroup) string {
 	running.Add(1)
-	res, err := sshx.Exec(ctx, sess.Client(), convoColorScreenCommand(sess.Persistence, pane, socket), 512<<10, sshx.ExecOptions{Release: running.Done, Interactive: true, AwaitSlot: 2 * time.Second})
+	res, err := sshx.Exec(ctx, sess.Client(), convoColorScreenCommand(sess.CurrentPersistence(), pane, socket), 512<<10, sshx.ExecOptions{Release: running.Done, Interactive: true, AwaitSlot: 2 * time.Second})
 	if err != nil || claudeOwner(sgr.ReplaceAllString(string(res.Out), ""), false) != "main" {
 		return ""
 	}

@@ -1,27 +1,26 @@
 // The dock: a panel beside the thread on a wide screen (over it, from the
 // right, where the thread would keep too little of its own — as the turn's
 // panels are), its tabs what the agent's work is looked at in without a
-// dialog over it: the Changes of its folder, its Files, its Terminal as it
-// is now. Shown in the slot those panels are in, and put aside
-// while one of them is open. Opened from the bar's toggle or the card's
-// counts; whether it is open, its tab and its width are the person's (kept
-// in this browser); what each tab shows is per conversation, kept while the
-// page is.
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
-import { FolderOpen, GitCompareArrows, Info, Maximize2, Minimize2, SquareArrowOutUpRight, SquareTerminal, X } from 'lucide-react'
+// dialog over it: its Info, the Changes of its folder, and its Files. Shown
+// in the slot those panels are in, and put aside while one of them is open.
+// Opened from the bar's toggle or the card's counts; whether it is open, its
+// tab and its width are the person's (kept in this browser); what each tab
+// shows is per conversation, kept while the page is.
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
+import { FolderOpen, GitCompareArrows, Info, Maximize2, Minimize2, X } from 'lucide-react'
 import { api } from '../api'
 import { t } from '../i18n'
-import { usePrefs } from '../prefs'
+import { refreshChromeColor, usePrefs } from '../prefs'
 import { ChangesBody, useChanges, type ChangesActs, type ChangesAgainst } from './changesView'
-import { PanelWindow } from './PanelWindow'
 import { FilesBrowser } from './FilesDialog'
 import { TextPreview } from './textPreview'
 import { CardBody, type CardActs, type CardData } from './sessionCard'
 import type { LineSpan } from './paths'
+import { DOCK_TABS, DOCK_W, dockKept, keepDock, normalizeDockTab, type DockTab } from './dockState'
 
-export type DockTab = 'info' | 'changes' | 'files' | 'terminal'
-const TABS: DockTab[] = ['info', 'changes', 'files', 'terminal']
-const TAB_WORD = { info: 'dock.info', changes: 'dock.changes', files: 'dock.files', terminal: 'dock.terminal' } as const
+export { DOCK_W, dockKept, keepDock, type DockTab }
+
+const TAB_WORD = { info: 'dock.info', changes: 'dock.changes', files: 'dock.files' } as const
 
 // What the page asks of the Files tab (AgentsChat's file acts, where there is
 // a dock): a text file looked at (at its lines), a folder opened, a file shown
@@ -29,42 +28,9 @@ const TAB_WORD = { info: 'dock.info', changes: 'dock.changes', files: 'dock.file
 export type FilesAsk = { kind: 'file' | 'open' | 'reveal'; path: string; lines?: LineSpan; n: number }
 export type DockSink = { file: (path: string, lines?: LineSpan) => void; files: (path: string, dir: boolean) => void }
 
-// What the Terminal tab is given: whether the pane's screen can be shown
-// here (liveFor: AgentsChat's one switch for it), what a key is pressed with,
-// the whole terminal.
-// (letters: a letter pressed only on the screen shown — Codex's, as the composer's live panel.)
-export type DockTerminal = { can: boolean; press: () => Record<string, unknown>; onFull: () => void; letters?: boolean; who?: string; onComposer?: () => void; onInput?: () => void }
-
-// The person's: kept in this browser (none there — private, blocked: as at first).
-const KEY = 'corral.dock'
-// (big: expanded over the thread's column — kept too, for every agent: one setting of the browser's, as its being
-// open is; doc item 39, 11-24. Read by each conversation as an agent comes in, not said live to a split's other.)
-type Kept = { open: boolean; tab: DockTab; width: number; big: boolean }
-export const DOCK_W = { min: 320, max: 720, at: 420 }
-export function dockKept(): Kept {
-  try {
-    const v = JSON.parse(localStorage.getItem(KEY) ?? 'null') as Partial<Kept> | null
-    return {
-      open: v?.open === true,
-      tab: v?.tab && TABS.includes(v.tab) ? v.tab : 'info',
-      width: typeof v?.width === 'number' ? Math.min(DOCK_W.max, Math.max(DOCK_W.min, v.width)) : DOCK_W.at,
-      big: v?.big === true,
-    }
-  } catch {
-    return { open: false, tab: 'info', width: DOCK_W.at, big: false }
-  }
-}
-export function keepDock(k: Partial<Kept>) {
-  try {
-    localStorage.setItem(KEY, JSON.stringify({ ...dockKept(), ...k }))
-  } catch {
-    /* (not kept: as it is now, this page) */
-  }
-}
-
 // Per conversation, while the page is: which of the Changes it showed; and
-// the card's tap last taken (each taken once: a later remount — back from
-// the Terminal tab — shows what was chosen since, not the tap again).
+// the card's tap last taken (each taken once: a later remount shows what was
+// chosen since, not the tap again).
 const against = new Map<string, ChangesAgainst>()
 const tapTaken = new Map<string, number>()
 // The Files tab's, per conversation: the folder it was in, the file it showed.
@@ -98,8 +64,6 @@ export function Dock({
   start,
   ask,
   onInsert,
-  terminal,
-  noTerminal,
   acts,
   over,
   expanded,
@@ -109,20 +73,16 @@ export function Dock({
   onWidth,
   onClose,
   active,
-  onSettled,
-  toast,
 }: {
   of: string // (the conversation: "<session> <pane>")
   pane: string // (its pane: of's, or a tmux session's conversation's own)
-  ident: string // (the agent there now — its process and session: another, /resume or a new one in the pane, is shown anew, no key of the last one's screen going to it)
+  ident: string // (the agent there now — its process and session: another, /resume or a new one in the pane, is shown anew)
   tab: DockTab
   onTab: (t: DockTab) => void
-  info?: { data: CardData; acts: CardActs }
+  info?: { data: CardData; acts: CardActs; quota?: ReactNode }
   start?: { against: ChangesAgainst; base?: string; n: number } // (the card's counts tapped: that reading, n each time)
   ask?: FilesAsk // (the Files tab asked for a file or a folder)
   onInsert: (path: string) => void // (a path put in the composer, from the Files tab)
-  terminal?: DockTerminal
-  noTerminal?: boolean // (the conversation shows its terminal in its own place, the main view: not twice, nor two connections to one pane)
   acts?: ChangesActs
   over: boolean // (over the thread, not beside it)
   expanded: number // (over the whole of the thread's column, this wide — the side list left in sight: for a screen wider than the dock; 0: not)
@@ -132,18 +92,23 @@ export function Dock({
   onWidth: (w: number) => void
   onClose: () => void
   active: boolean
-  onSettled: () => void
-  toast: (s: string, bad?: boolean) => void
 }) {
   usePrefs()
-  const tabs = noTerminal ? TABS.filter((k) => k !== 'terminal') : TABS
-  const tab: DockTab = noTerminal && tabAsked === 'terminal' ? 'info' : tabAsked
+  const tabs = DOCK_TABS
+  const tab: DockTab = normalizeDockTab(tabAsked)
   const uid = useId() // (its tabs' and panels' ids its own: another agent's dock, kept in a tab behind, or the split's, has its own)
   const sid = of.split(' ')[0]
   const [filesShown, setFilesShown] = useState(tab === 'files')
   useEffect(() => {
     if (tab === 'files') setFilesShown(true)
   }, [tab])
+  // When an overlay right dock closes (or returns beside the thread), nudge iOS
+  // theme-color so Safari re-samples the status bar cleanly.
+  const isOver = over || expanded > 0
+  useEffect(() => {
+    if (!isOver) return
+    return () => refreshChromeColor()
+  }, [isOver])
   const root = useRef<HTMLElement>(null)
   // (Tabs as a tablist: the arrows between them, Home and End; the one shown the one reached by Tab.)
   const tabKeys = (e: ReactKeyboardEvent) => {
@@ -216,16 +181,11 @@ export function Dock({
               tabIndex={tab === k ? 0 : -1}
               onClick={() => onTab(k)}
             >
-              {k === 'info' ? <Info size={14} strokeWidth={1.75} /> : k === 'changes' ? <GitCompareArrows size={14} strokeWidth={1.75} /> : k === 'files' ? <FolderOpen size={14} strokeWidth={1.75} /> : <SquareTerminal size={14} strokeWidth={1.75} />}
+              {k === 'info' ? <Info size={14} strokeWidth={1.75} /> : k === 'changes' ? <GitCompareArrows size={14} strokeWidth={1.75} /> : <FolderOpen size={14} strokeWidth={1.75} />}
               {t(TAB_WORD[k])}
             </button>
           ))}
         </div>
-        {tab === 'terminal' && terminal?.can && (
-          <button type="button" className="icon-btn convo-tray-full" onClick={terminal.onFull} aria-label={t('panel.full')} title={t('panel.full')}>
-            <SquareArrowOutUpRight size={16} strokeWidth={1.75} />
-          </button>
-        )}
         {(canExpand || !!expanded) && (
           <button type="button" className="icon-btn convo-tray-expand" aria-pressed={!!expanded} onClick={() => onExpand(!expanded)} aria-label={t(expanded ? 'dock.collapse' : 'dock.expand')} title={t(expanded ? 'dock.collapse' : 'dock.expand')}>
             {expanded ? <Minimize2 size={16} strokeWidth={1.75} /> : <Maximize2 size={16} strokeWidth={1.75} />}
@@ -246,23 +206,12 @@ export function Dock({
           info ? (
             <div className="convo-tray-info">
               <div className="scard">
-                <CardBody key={of + ' ' + ident} data={info.data} acts={info.acts} close={() => {}} />
+                <CardBody key={of + ' ' + ident} data={info.data} acts={info.acts} quota={info.quota} close={() => {}} />
               </div>
             </div>
           ) : null
-        ) : tab === 'changes' ? (
-          <DockChanges key={of + ' ' + ident} of={of} sid={sid} pane={pane} start={start} acts={acts} />
-        ) : terminal?.can ? (
-          <PanelWindow key={of + ' ' + ident} sid={sid} active={active} press={terminal.press} onSettled={onSettled} onInput={terminal.onInput} toast={toast} live={{ bare: true, onFull: terminal.onFull, letters: terminal.letters, who: terminal.who, onComposer: terminal.onComposer, onLeave: () => root.current?.querySelector<HTMLElement>('.convo-tray-tab[aria-selected="true"]')?.focus() }} />
         ) : (
-          <div className="convo-tray-note">
-            <p>{t('dock.noScreen')}</p>
-            {terminal && (
-              <button type="button" className="btn" onClick={terminal.onFull}>
-                <SquareTerminal size={15} /> {t('convo.showTerminal')}
-              </button>
-            )}
-          </div>
+          <DockChanges key={of + ' ' + ident} of={of} sid={sid} pane={pane} start={start} acts={acts} />
         )}
       </div>
     </aside>

@@ -1,0 +1,15 @@
+                                         Select model                                     esc
+                                         kimi
+                                         Kimi K3                           Default / OpenCode
+                                         Kimi K3                                  OpenCode Go
+                                         Kimi K3.1 Pro                     Default / OpenCode
+                                         Kimi K3.1 Pro                            OpenCode Go
+                                         Connect an integration    Usage        Favorite
+                                         ctrl+a                    ctrl+u       ctrl+f
+                             ┃
+                             ┃  Ask anything… "Fix a TODO in the codebase"
+                             ┃
+                             ┃  Build · DeepSeek V4.1 Flash 1017 OpenCode Go · high
+                             ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                             ~/proj                                    shift+tab agents  ctrl+p commands
+  ⊙ 1 plugin failed /plugins                                                                                                  2.2.6

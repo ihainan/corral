@@ -25,12 +25,14 @@ import (
 	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
-	"github.com/ihainan/corral/internal/vault"
 	"github.com/ihainan/corral/internal/web"
 	webui "github.com/ihainan/corral/web"
 )
 
-var version = "dev"
+var (
+	version = "dev"
+	commit  = ""
+)
 
 func main() {
 	if len(os.Args) > 1 {
@@ -46,9 +48,16 @@ func main() {
 		case "version":
 			fmt.Println(version)
 			return
+		case "rekey":
+			log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+			if err := runRekey(context.Background(), os.Stdout, log); err != nil {
+				log.Error("rekey failed", "err", err)
+				os.Exit(1)
+			}
+			return
 		case "serve":
 		default:
-			fmt.Fprintf(os.Stderr, "usage: corral [serve|genkey|version]\n")
+			fmt.Fprintf(os.Stderr, "usage: corral [serve|genkey|rekey|version]\n")
 			os.Exit(2)
 		}
 	}
@@ -65,7 +74,7 @@ func run(log *slog.Logger) error {
 		return err
 	}
 	if cfg.SSHMaxSessions > 0 {
-		sshx.MaxSessionChannels = cfg.SSHMaxSessions
+		sshx.SetMaxSessionChannels(cfg.SSHMaxSessions)
 	}
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return err
@@ -81,10 +90,11 @@ func run(log *slog.Logger) error {
 	}
 	defer st.Close()
 
-	v, err := vault.New(cfg.MasterKey)
+	v, err := newVault(cfg.MasterKey, cfg.PreviousMasterKey)
 	if err != nil {
 		return err
 	}
+	auditSecretsAtStartup(context.Background(), st, v, log)
 	authSvc := auth.NewService(st, cfg.LoginIdleTimeout, cfg.LoginAbsoluteLimit)
 	terms := term.NewManager(cfg.DetachTimeout, cfg.MaxSessionsPerUser)
 	terms.OnEnd = func(s *term.Session, state string, d time.Duration) {
@@ -96,6 +106,7 @@ func run(log *slog.Logger) error {
 			"", map[string]any{"session": s.ID, "state": state, "seconds": int(d.Seconds())})
 	}
 	web.Version = version
+	web.Commit = commit
 
 	static := webui.FS()
 	// For frontend development: serve files straight from a build directory.
@@ -130,7 +141,7 @@ func run(log *slog.Logger) error {
 			"url", cfg.Origin()+"/setup#"+tok)
 	}
 
-	go pruneLogins(ctx, st, cfg)
+	go pruneLogins(ctx, st, authSvc)
 
 	// The sessions kept open over a restart (see internal/web/tabs.go):
 	// turned off, the ones kept are forgotten before anyone can connect.
@@ -268,12 +279,13 @@ func splitList(s string) []string {
 	return out
 }
 
-func pruneLogins(ctx context.Context, st *store.Store, cfg *config.Config) {
+func pruneLogins(ctx context.Context, st *store.Store, authSvc *auth.Service) {
 	t := time.NewTicker(time.Hour)
 	defer t.Stop()
 	for {
 		now := time.Now()
-		_ = st.PruneLoginSessions(ctx, now.Add(-cfg.LoginIdleTimeout).Unix(), now.Add(-cfg.LoginAbsoluteLimit).Unix())
+		idle, maxAge := authSvc.Timeouts()
+		_ = st.PruneLoginSessions(ctx, now.Add(-idle).Unix(), now.Add(-maxAge).Unix())
 		select {
 		case <-ctx.Done():
 			return

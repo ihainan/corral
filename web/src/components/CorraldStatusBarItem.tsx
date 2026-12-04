@@ -8,7 +8,7 @@ import {
   triggerCorraldNoticesCheck,
   type CorraldStatus,
 } from '../corraldApi'
-import { corraldStatusBarModel, detectCorraldTransition, shouldPollCorrald } from '../corraldLogic'
+import { corraldStatusBarModel, corraldStatusBarTextKeys, detectCorraldTransition, shouldPollCorrald } from '../corraldLogic'
 import { t } from '../i18n'
 import { navigate } from '../router'
 import { StatusItem } from '../workbench'
@@ -121,19 +121,14 @@ export function CorraldStatusBarItem({ hostId }: { hostId: number; hostName?: st
   const model = corraldStatusBarModel(status)
   if (!model) return null
 
-  const label =
-    model.kind === 'updating'
-      ? model.version
-        ? t('corrald.statusBarUpdating', { version: model.version })
-        : t('corrald.statusBarUpdatingNoVer')
-      : model.version
-        ? t('corrald.statusBar', { version: model.version })
-        : t('corrald.statusBarNoVer')
+  const { labelKey, titleKey, version } = corraldStatusBarTextKeys(model)
+  const label = t(labelKey)
+  const title = version ? t(titleKey, { version }) : t(titleKey)
 
   return (
     <StatusItem
       onClick={() => navigate(`/hosts/${hostId}/edit`)}
-      title={t('corrald.statusBarHint')}
+      title={title}
       tone={model.degraded ? 'warn' : undefined}
     >
       {label}

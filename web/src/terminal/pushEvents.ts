@@ -1,4 +1,5 @@
-import { PushEventClient, type SocketLike } from './pushEventsLogic'
+import { PUSH_SUBSCRIPTION_CHANGE_EVENT, pushEndpointHash } from '../push'
+import { PUSH_FOCUS_IDLE_MS, PushEventClient, type PushInPageAlert, type SocketLike } from './pushEventsLogic'
 
 // Per-tab singleton WebSocket client for /api/events/ws hint push.
 
@@ -7,13 +8,64 @@ function eventsWsURL(): string {
   return `${proto}//${location.host}/api/events/ws`
 }
 
+function isPageFocused(): boolean {
+  if (typeof document === 'undefined') return false
+  if (document.hidden) return false
+  return typeof document.hasFocus === 'function' ? document.hasFocus() : true
+}
+
+let cachedSubHash = ''
+let lastInputAt = Date.now()
+
 const client = new PushEventClient({
   createSocket: () => new WebSocket(eventsWsURL()) as unknown as SocketLike,
   isHidden: () => typeof document !== 'undefined' && document.hidden,
+  isFocused: isPageFocused,
+  getSubHash: () => cachedSubHash,
+  getLastInputAt: () => lastInputAt,
 })
 
+function refreshSubHash() {
+  void pushEndpointHash().then((h) => {
+    if (h !== cachedSubHash) {
+      cachedSubHash = h
+      client.syncFocus()
+    }
+  })
+}
+
+function noteUserInput() {
+  const now = Date.now()
+  const wasIdle = now - lastInputAt >= PUSH_FOCUS_IDLE_MS
+  if (now - lastInputAt >= 1000 || wasIdle) {
+    lastInputAt = now
+    if (wasIdle) client.syncFocus()
+  }
+}
+
 if (typeof window !== 'undefined') {
+  refreshSubHash()
   window.addEventListener('online', () => client.reconnectNow())
+  window.addEventListener(PUSH_SUBSCRIPTION_CHANGE_EVENT, refreshSubHash)
+  window.addEventListener('focus', () => {
+    lastInputAt = Date.now()
+    if (!cachedSubHash) refreshSubHash()
+    client.syncFocus()
+  })
+  window.addEventListener('blur', () => client.syncFocus())
+  window.addEventListener('pagehide', () => client.syncFocus())
+  for (const ev of ['keydown', 'pointerdown', 'pointermove', 'touchstart'] as const) {
+    window.addEventListener(ev, noteUserInput, { passive: true, capture: true })
+  }
+}
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      lastInputAt = Date.now()
+      if (!cachedSubHash) refreshSubHash()
+    }
+    client.syncFocus()
+  })
 }
 
 export function setPushEventsActive(active: boolean) {
@@ -42,6 +94,14 @@ export function onPushConvo(fn: (session: string, pane: string) => void): () => 
 
 export function onPushAgents(fn: (host: number) => void): () => void {
   return client.onAgents(fn)
+}
+
+export function onPushAlertDismiss(fn: (tag: string, seq?: number) => void): () => void {
+  return client.onAlertDismiss(fn)
+}
+
+export function onPushInPageAlert(fn: (alert: PushInPageAlert) => void): () => void {
+  return client.onInPageAlert(fn)
 }
 
 export function onPushStateChange(fn: () => void): () => void {

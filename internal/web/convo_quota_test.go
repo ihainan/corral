@@ -1,13 +1,16 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -213,8 +216,8 @@ func TestQuotaRefreshOnTheHost(t *testing.T) {
 	seen := filepath.Join(home, "asked")
 	os.WriteFile(filepath.Join(bin, "claude"), []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> "+seen+"\n"), 0o755)
 	run := func() {
-		c := exec.Command("sh", "-c", quotaRefreshCommand())
-		c.Env = append(os.Environ(), "HOME="+home)
+		c := exec.Command("sh", "-c", quotaRefreshCommand(0))
+		c.Env = append(os.Environ(), "HOME="+home, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=")
 		if err := c.Run(); err != nil {
 			t.Fatal(err)
 		}
@@ -235,177 +238,141 @@ func TestQuotaRefreshOnTheHost(t *testing.T) {
 	}
 }
 
-func TestQuotaOfAgyUsage(t *testing.T) {
-	raw := []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
-		{"name":"Gemini Models","buckets":[
-			{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.4768,"reset_time":"2026-11-26T12:20:38Z"},
-			{"id":"gemini-5h","window":"5h","remaining_fraction":0.8371,"reset_time":"2026-11-21T05:24:40Z"}
-		]},
-		{"name":"Claude and GPT models","buckets":[
-			{"id":"3p-weekly","window":"weekly","remaining_fraction":1,"reset_time":"2026-11-28T01:04:04Z"},
-			{"id":"3p-5h","window":"5h","remaining_fraction":1,"reset_time":"2026-11-21T06:04:04Z"}
-		]},
-		{"name":"Gemini 4 Argon","buckets":[
-			{"id":"gemini-argon-wtu-weekly","window":"weekly","remaining_fraction":1,"reset_time":"2026-11-28T01:04:04Z"}
-		]}
-	]}}}`)
-	now := time.Date(2026, 11, 21, 1, 5, 0, 0, time.UTC)
-	q, ok := quotaOfAgyUsage(raw, now)
-	if !ok || !q.Known || len(q.Groups) != 3 {
-		t.Fatalf("got ok=%v q=%+v", ok, q)
+func TestQuotaRefreshRespectsDisableNonessentialTraffic(t *testing.T) {
+	cmdStr := quotaRefreshCommand(0)
+	if strings.Contains(cmdStr, "unset CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC") {
+		t.Fatalf("quotaRefreshCommand must not unset CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: %s", cmdStr)
 	}
-	if q.Groups[0].Name != "Gemini Models" || q.Groups[0].FiveHour == nil || q.Groups[0].Weekly == nil {
-		t.Fatalf("group 0 = %+v", q.Groups[0])
-	}
-	if q.Groups[0].FiveHour.Used < 16 || q.Groups[0].FiveHour.Used > 16.5 {
-		t.Fatalf("5h used = %v, want ~16.3", q.Groups[0].FiveHour.Used)
-	}
-	if q.Groups[0].Weekly.Used < 52 || q.Groups[0].Weekly.Used > 52.5 {
-		t.Fatalf("weekly used = %v, want ~52.3", q.Groups[0].Weekly.Used)
-	}
-	if q.Groups[1].FiveHour.Used != 0 || q.Groups[2].FiveHour != nil || q.Groups[2].Weekly.Used != 0 {
-		t.Fatalf("groups 1/2 = %+v / %+v", q.Groups[1], q.Groups[2])
-	}
-	if _, ok := quotaOfAgyUsage([]byte(`not json`), now); ok {
-		t.Fatal("expected invalid json to fail")
-	}
-	cmd := exec.Command("sh", "-n")
-	cmd.Stdin = strings.NewReader(agyQuotaCommand())
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("agyQuotaCommand sh -n failed: %v\n%s", err, out)
-	}
-}
-
-func TestAgyQuotaPollerStaleWhileRevalidateAndSingleflight(t *testing.T) {
-	now := time.Date(2026, 11, 22, 11, 0, 0, 0, time.UTC)
-	var mu sync.Mutex
-	clock := func() time.Time {
-		mu.Lock()
-		defer mu.Unlock()
-		return now
-	}
-	advance := func(d time.Duration) {
-		mu.Lock()
-		now = now.Add(d)
-		mu.Unlock()
+	shCheck := exec.Command("sh", "-n")
+	shCheck.Stdin = strings.NewReader(cmdStr)
+	if out, err := shCheck.CombinedOutput(); err != nil {
+		t.Fatalf("quotaRefreshCommand sh -n failed: %v\n%s", err, out)
 	}
 
-	p := &agyQuotaPoller{nowFn: clock}
-	var calls int
-	gate := make(chan struct{})
-	fetch := func(ctx context.Context) (quotaInfo, error) {
-		mu.Lock()
-		calls++
-		n := calls
-		mu.Unlock()
-		if n == 1 {
-			<-gate
-		}
-		return quotaInfo{Known: true, UpdatedAt: clock().Unix(), Groups: []quotaGroup{{Name: "Gemini", FiveHour: &quotaWindow{Used: float64(n * 10)}}}}, nil
-	}
-
-	// Two concurrent cold requests coalesce into a single fetch.
-	errCh := make(chan error, 2)
-	qCh := make(chan quotaInfo, 2)
-	for i := 0; i < 2; i++ {
-		go func() {
-			q, err := p.getOrRefresh(context.Background(), "1\x001", fetch)
-			errCh <- err
-			qCh <- q
-		}()
-	}
-	time.Sleep(30 * time.Millisecond)
-	close(gate)
-	for i := 0; i < 2; i++ {
-		if err := <-errCh; err != nil {
-			t.Fatalf("cold fetch err: %v", err)
-		}
-		q := <-qCh
-		if !q.Known || len(q.Groups) != 1 || q.Groups[0].FiveHour.Used != 10 {
-			t.Fatalf("unexpected cold quota: %+v", q)
-		}
-	}
-	mu.Lock()
-	if calls != 1 {
-		t.Fatalf("expected singleflight 1 call, got %d", calls)
-	}
-	mu.Unlock()
-
-	// Advance past fresh TTL (within stale window): returns cached immediately and triggers async refresh.
-	advance(agyQuotaFresh + time.Second)
-	q, err := p.getOrRefresh(context.Background(), "1\x001", fetch)
-	if err != nil || !q.Known || q.Groups[0].FiveHour.Used != 10 {
-		t.Fatalf("stale-while-revalidate should return cached immediately: %+v %v", q, err)
-	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		ent, ok := p.getCached("1\x001")
-		if ok && len(ent.q.Groups) == 1 && ent.q.Groups[0].FiveHour.Used == 20 {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("expected async background refresh to update cached quota to 20")
-}
-
-func TestQuotaOfAgyUsageWithCreditsPlan(t *testing.T) {
-	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
-	usageJSON := `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
-		{"name":"Gemini Models","buckets":[
-			{"id":"gemini-5h","window":"5h","remaining_fraction":0.99,"reset_time":"2026-11-26T17:00:00Z"},
-			{"id":"gemini-weekly","window":"weekly","remaining_fraction":1,"reset_time":"2026-12-03T12:00:00Z"}
-		]}
-	]}}}`
-	creditsUltra := `{"status":"SUCCESS","command":{"name":"credits","data":{"remaining_credits":25000,"plan_name":"Google AI Ultra","upgrade_uri":"https://one.google.com"}}}`
-	creditsPro := `{"status":"SUCCESS","command":{"name":"credits","data":{"remaining_credits":1000,"plan_name":"  Google AI   Pro  "}}}`
-	creditsUnknown := `{"status":"SUCCESS","command":{"name":"credits","data":{"remaining_credits":0,"plan_name":"Unknown"}}}`
-	creditsEmpty := `{"status":"SUCCESS","command":{"name":"credits","data":{"remaining_credits":0}}}`
-
-	q, ok := quotaOfAgyUsage([]byte(usageJSON+"\n"+creditsUltra), now)
-	if !ok || !q.Known || q.Plan != "Google AI Ultra" || len(q.Groups) != 1 {
-		t.Fatalf("usage + ultra credits: ok=%v q=%+v", ok, q)
-	}
-	q, ok = quotaOfAgyUsage([]byte(usageJSON+"\n"+creditsPro), now)
-	if !ok || !q.Known || q.Plan != "Google AI Pro" {
-		t.Fatalf("usage + pro credits: ok=%v q=%+v", ok, q)
-	}
-	// Unknown or missing plan_name must remain empty (never "Unknown").
-	for _, tail := range []string{creditsUnknown, creditsEmpty, `{"status":"ERROR"}`, `warning: credits unavailable`} {
-		q, ok := quotaOfAgyUsage([]byte(usageJSON+"\n"+tail), now)
-		if !ok || !q.Known || q.Plan != "" || len(q.Groups) != 1 {
-			t.Errorf("tail %q: ok=%v q=%+v", tail, ok, q)
-		}
-	}
-	// Credits alone without usage must not pass as valid quota.
-	if _, ok := quotaOfAgyUsage([]byte(creditsUltra), now); ok {
-		t.Error("credits without usage should fail")
-	}
-
-	// Verify agyQuotaCommand runs both /usage and /credits and tolerates /credits failure.
 	home := t.TempDir()
 	bin := filepath.Join(home, ".local", "bin")
 	os.MkdirAll(bin, 0o755)
-	fakeAgy := filepath.Join(bin, "agy")
-	os.WriteFile(fakeAgy, []byte("#!/bin/sh\nif [ \"$2\" = \"/usage\" ]; then\n  printf '%s\\n' '"+usageJSON+"'\nelif [ \"$2\" = \"/credits\" ]; then\n  printf '%s\\n' '"+creditsUltra+"'\nfi\n"), 0o755)
-	c := exec.Command("sh", "-c", agyQuotaCommand())
-	c.Env = append(os.Environ(), "HOME="+home)
-	out, err := c.Output()
+	seen := filepath.Join(home, "asked")
+	os.WriteFile(filepath.Join(bin, "claude"), []byte("#!/bin/sh\nprintf 'ran\\n' >> "+seen+"\n"), 0o755)
+
+	// 1. Shell environment sets CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 -> must skip.
+	c1 := exec.Command("sh", "-c", quotaRefreshCommand(0))
+	c1.Env = append(os.Environ(), "HOME="+home, "CLAUDE_CONFIG_DIR=", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1")
+	out1, err := c1.Output()
 	if err != nil {
-		t.Fatalf("agyQuotaCommand exec failed: %v", err)
+		t.Fatalf("shell env skip run failed: %v", err)
 	}
-	if q, ok := quotaOfAgyUsage(out, now); !ok || !q.Known || q.Plan != "Google AI Ultra" {
-		t.Fatalf("agyQuotaCommand parsed: ok=%v q=%+v out=%q", ok, q, out)
+	if strings.TrimSpace(string(out1)) != "skipped" {
+		t.Fatalf("expected skipped output, got %q", string(out1))
 	}
-	// If /credits exits non-zero, /usage output is still returned cleanly.
-	os.WriteFile(fakeAgy, []byte("#!/bin/sh\nif [ \"$2\" = \"/usage\" ]; then\n  printf '%s\\n' '"+usageJSON+"'\nelse\n  exit 1\nfi\n"), 0o755)
-	c = exec.Command("sh", "-c", agyQuotaCommand())
-	c.Env = append(os.Environ(), "HOME="+home)
-	out, err = c.Output()
+	if b, _ := os.ReadFile(seen); len(b) != 0 {
+		t.Fatalf("claude must not run when shell has CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1, got %q", b)
+	}
+
+	// 2. Target Claude process /proc/<pid>/environ sets CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 -> must skip.
+	if _, err := os.Stat("/proc/self/environ"); err == nil {
+		sleeper := exec.Command("sh", "-c", "sleep 10")
+		sleeper.Env = append(os.Environ(), "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1")
+		if err := sleeper.Start(); err != nil {
+			t.Fatalf("start sleeper: %v", err)
+		}
+		c2 := exec.Command("sh", "-c", quotaRefreshCommand(int64(sleeper.Process.Pid)))
+		c2.Env = append(os.Environ(), "HOME="+home, "CLAUDE_CONFIG_DIR=", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=")
+		out2, err := c2.Output()
+		_ = sleeper.Process.Kill()
+		_ = sleeper.Wait()
+		if err != nil {
+			t.Fatalf("proc environ skip run failed: %v", err)
+		}
+		if strings.TrimSpace(string(out2)) != "skipped" {
+			t.Fatalf("expected skipped output for pid, got %q", string(out2))
+		}
+		if b, _ := os.ReadFile(seen); len(b) != 0 {
+			t.Fatalf("claude must not run when /proc/<pid>/environ sets CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1, got %q", b)
+		}
+
+		// 3. pid == 0 (e.g. manual refresh from Subscriptions page without opening
+		//    the conversation): host scan finds a running user-owned `claude` process
+		//    with CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 and skips.
+		if sleepBin, err := exec.LookPath("sleep"); err == nil {
+			fakeProcDir := t.TempDir()
+			fakeClaudeProc := filepath.Join(fakeProcDir, "claude")
+			if err := os.Symlink(sleepBin, fakeClaudeProc); err != nil {
+				t.Fatalf("symlink sleep -> claude: %v", err)
+			}
+			clProc := exec.Command(fakeClaudeProc, "10")
+			clProc.Env = append(os.Environ(), "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "SECRET_TOKEN=must-not-leak")
+			if err := clProc.Start(); err != nil {
+				t.Fatalf("start fake claude proc: %v", err)
+			}
+			c3 := exec.Command("sh", "-c", quotaRefreshCommand(0))
+			c3.Env = append(os.Environ(), "HOME="+home, "CLAUDE_CONFIG_DIR=", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=")
+			out3, err := c3.Output()
+			if err != nil {
+				_ = clProc.Process.Kill()
+				_ = clProc.Wait()
+				t.Fatalf("pid=0 proc scan skip run failed: %v", err)
+			}
+			if strings.TrimSpace(string(out3)) != "skipped" || strings.Contains(string(out3), "must-not-leak") {
+				_ = clProc.Process.Kill()
+				_ = clProc.Wait()
+				t.Fatalf("expected clean 'skipped' output from proc scan, got %q", string(out3))
+			}
+
+			// 3b. Stale/dead positive pid: /proc/<pid>/environ is gone, but the host
+			//     scan must still run and find the user's live `claude` process with
+			//     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1.
+			deadProc := exec.Command("sh", "-c", "exit 0")
+			if err := deadProc.Run(); err != nil {
+				_ = clProc.Process.Kill()
+				_ = clProc.Wait()
+				t.Fatalf("run short-lived proc for stale pid: %v", err)
+			}
+			stalePID := int64(deadProc.Process.Pid)
+			c3b := exec.Command("sh", "-c", quotaRefreshCommand(stalePID))
+			c3b.Env = append(os.Environ(), "HOME="+home, "CLAUDE_CONFIG_DIR=", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=")
+			out3b, err := c3b.Output()
+			_ = clProc.Process.Kill()
+			_ = clProc.Wait()
+			if err != nil {
+				t.Fatalf("stale positive pid proc scan skip run failed: %v", err)
+			}
+			if strings.TrimSpace(string(out3b)) != "skipped" || strings.Contains(string(out3b), "must-not-leak") {
+				t.Fatalf("expected clean 'skipped' output for stale pid=%d, got %q", stalePID, string(out3b))
+			}
+			if b, _ := os.ReadFile(seen); len(b) != 0 {
+				t.Fatalf("claude must not run when proc scan finds CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1, got %q", b)
+			}
+		}
+	}
+
+	// 4. ~/.claude/settings.json sets env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC -> must skip on host without leaking secrets.
+	cfgDir := filepath.Join(home, ".claude")
+	os.MkdirAll(cfgDir, 0o700)
+	settingsPath := filepath.Join(cfgDir, "settings.json")
+	os.WriteFile(settingsPath, []byte(`{"apiKey":"sk-settings-secret","env":{"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC":"1"}}`), 0o600)
+	c4 := exec.Command("sh", "-c", quotaRefreshCommand(0))
+	c4.Env = append(os.Environ(), "HOME="+home, "CLAUDE_CONFIG_DIR=", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=")
+	out4, err := c4.Output()
 	if err != nil {
-		t.Fatalf("agyQuotaCommand should tolerate /credits failure: %v", err)
+		t.Fatalf("settings.json skip run failed: %v", err)
 	}
-	if q, ok := quotaOfAgyUsage(out, now); !ok || !q.Known || q.Plan != "" {
-		t.Fatalf("agyQuotaCommand without credits: ok=%v q=%+v", ok, q)
+	if strings.TrimSpace(string(out4)) != "skipped" || strings.Contains(string(out4), "sk-settings-secret") {
+		t.Fatalf("expected clean 'skipped' output from settings.json check, got %q", string(out4))
+	}
+	if b, _ := os.ReadFile(seen); len(b) != 0 {
+		t.Fatalf("claude must not run when settings.json disables nonessential traffic, got %q", b)
+	}
+	os.Remove(settingsPath)
+
+	// 5. When unset (or =0), claude runs normally.
+	c5 := exec.Command("sh", "-c", quotaRefreshCommand(0))
+	c5.Env = append(os.Environ(), "HOME="+home, "CLAUDE_CONFIG_DIR=", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=0")
+	if err := c5.Run(); err != nil {
+		t.Fatalf("normal run failed: %v", err)
+	}
+	if b, _ := os.ReadFile(seen); strings.Count(string(b), "\n") != 1 {
+		t.Fatalf("expected claude to run once when CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=0, got %q", b)
 	}
 }
 
@@ -548,4 +515,399 @@ func TestClaudePlanCache(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("expected background completion of slow fetch to populate cache")
+}
+
+func TestQuotaOfAgyUsage(t *testing.T) {
+	raw := []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+		{"name":"Gemini Models","buckets":[
+			{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.4768,"reset_time":"2026-11-26T12:20:38Z"},
+			{"id":"gemini-5h","window":"5h","remaining_fraction":0.8371,"reset_time":"2026-11-21T05:24:40Z"}
+		]},
+		{"name":"Claude and GPT models","buckets":[
+			{"id":"3p-weekly","window":"weekly","remaining_fraction":1,"reset_time":"2026-11-28T01:04:04Z"},
+			{"id":"3p-5h","window":"5h","remaining_fraction":1,"reset_time":"2026-11-21T06:04:04Z"}
+		]},
+		{"name":"Gemini 4 Argon","buckets":[
+			{"id":"gemini-argon-wtu-weekly","window":"weekly","remaining_fraction":1,"reset_time":"2026-11-28T01:04:04Z"}
+		]}
+	]}}}`)
+	now := time.Date(2026, 11, 21, 1, 5, 0, 0, time.UTC)
+	q, ok := quotaOfAgyUsage(raw, now)
+	if !ok || !q.Known || len(q.Groups) != 3 {
+		t.Fatalf("got ok=%v q=%+v", ok, q)
+	}
+	if q.Groups[0].Name != "Gemini Models" || q.Groups[0].FiveHour == nil || q.Groups[0].Weekly == nil {
+		t.Fatalf("group 0 = %+v", q.Groups[0])
+	}
+	if q.Groups[0].FiveHour.Used < 16 || q.Groups[0].FiveHour.Used > 16.5 {
+		t.Fatalf("5h used = %v, want ~16.3", q.Groups[0].FiveHour.Used)
+	}
+	if q.Groups[0].Weekly.Used < 52 || q.Groups[0].Weekly.Used > 52.5 {
+		t.Fatalf("weekly used = %v, want ~52.3", q.Groups[0].Weekly.Used)
+	}
+	if q.Groups[1].FiveHour.Used != 0 || q.Groups[2].FiveHour != nil || q.Groups[2].Weekly.Used != 0 {
+		t.Fatalf("groups 1/2 = %+v / %+v", q.Groups[1], q.Groups[2])
+	}
+	if q.UpdatedAt != now.Unix() {
+		t.Fatalf("UpdatedAt = %d, want %d", q.UpdatedAt, now.Unix())
+	}
+	if _, ok := quotaOfAgyUsage([]byte(`not json`), now); ok {
+		t.Fatal("expected invalid json to fail")
+	}
+	cmd := exec.Command("sh", "-n")
+	cmd.Stdin = strings.NewReader(agyQuotaCommand())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("agyQuotaCommand sh -n failed: %v\n%s", err, out)
+	}
+}
+
+func TestQuotaOfAgyUsageWithCreditsPlan(t *testing.T) {
+	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	usageJSON := `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+		{"name":"Gemini Models","buckets":[
+			{"id":"gemini-5h","window":"5h","remaining_fraction":0.99,"reset_time":"2026-11-26T17:00:00Z"},
+			{"id":"gemini-weekly","window":"weekly","remaining_fraction":1,"reset_time":"2026-12-03T12:00:00Z"}
+		]}
+	]}}}`
+	creditsUltra := `{"status":"SUCCESS","command":{"name":"credits","data":{"remaining_credits":25000,"plan_name":"Google AI Ultra","upgrade_uri":"https://one.google.com"}}}`
+	creditsPro := `{"status":"SUCCESS","command":{"name":"credits","data":{"remaining_credits":1000,"plan_name":"  Google AI   Pro  "}}}`
+	creditsUnknown := `{"status":"SUCCESS","command":{"name":"credits","data":{"remaining_credits":0,"plan_name":"Unknown"}}}`
+	creditsEmpty := `{"status":"SUCCESS","command":{"name":"credits","data":{"remaining_credits":0}}}`
+
+	q, ok := quotaOfAgyUsage([]byte(usageJSON+"\n"+creditsUltra), now)
+	if !ok || !q.Known || q.Plan != "Google AI Ultra" || len(q.Groups) != 1 {
+		t.Fatalf("usage + ultra credits: ok=%v q=%+v", ok, q)
+	}
+	q, ok = quotaOfAgyUsage([]byte(usageJSON+"\n"+creditsPro), now)
+	if !ok || !q.Known || q.Plan != "Google AI Pro" {
+		t.Fatalf("usage + pro credits: ok=%v q=%+v", ok, q)
+	}
+	// Unknown or missing plan_name must remain empty (never "Unknown").
+	for _, tail := range []string{creditsUnknown, creditsEmpty, `{"status":"ERROR"}`, `warning: credits unavailable`} {
+		q, ok := quotaOfAgyUsage([]byte(usageJSON+"\n"+tail), now)
+		if !ok || !q.Known || q.Plan != "" || len(q.Groups) != 1 {
+			t.Errorf("tail %q: ok=%v q=%+v", tail, ok, q)
+		}
+	}
+	// Credits alone without usage must not pass as valid quota.
+	if _, ok := quotaOfAgyUsage([]byte(creditsUltra), now); ok {
+		t.Error("credits without usage should fail")
+	}
+	// Real agy output where /credits has only remaining_credits (no plan_name) and
+	// a 100%-remaining bucket uses epoch reset_time.
+	realUsage := `{"conversation_id":"","status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.2320464551448822,"reset_time":"2026-12-03T07:01:52Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.9241782426834106,"reset_time":"2026-12-01T07:14:17Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},{"id":"3p-5h","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}`
+	realCredits := `{"conversation_id":"","status":"SUCCESS","command":{"name":"credits","data":{"remaining_credits":0}}}`
+	q, ok = quotaOfAgyUsage([]byte(realUsage+"\n\n"+realCredits), now)
+	if !ok || !q.Known || q.Plan != "" || len(q.Groups) != 2 {
+		t.Fatalf("real agy output: ok=%v q=%+v", ok, q)
+	}
+	if q.Groups[0].Weekly == nil || q.Groups[0].Weekly.Used < 76.5 || q.Groups[0].Weekly.Used > 77.0 {
+		t.Fatalf("real agy gemini weekly used = %+v, want ~76.8", q.Groups[0].Weekly)
+	}
+}
+
+func TestAgyQuotaCommandHostMarkerAndLoginChecks(t *testing.T) {
+	now := time.Now()
+	usageJSON := `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.75,"reset_time":"2026-12-02T17:00:00Z"}]}]}}}`
+	creditsJSON := `{"status":"SUCCESS","command":{"name":"credits","data":{"remaining_credits":25000,"plan_name":"Google AI Ultra"}}}`
+
+	home := t.TempDir()
+	bin := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logFile := filepath.Join(home, "agy-calls.log")
+	markerPath := filepath.Join(home, ".cache", "corral", "agy-usage-asked")
+
+	runCmd := func(extraPath string) ([]byte, error) {
+		c := exec.Command("sh", "-c", agyQuotaCommand())
+		pathEnv := "/usr/bin:/bin"
+		if extraPath != "" {
+			pathEnv = extraPath + ":" + pathEnv
+		}
+		c.Env = []string{"HOME=" + home, "PATH=" + pathEnv}
+		return c.Output()
+	}
+
+	// 1. No agy binary on host -> exits 127 without creating marker.
+	if _, err := runCmd(""); err == nil {
+		t.Fatal("expected exit 127 when agy is missing")
+	} else {
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) || ee.ExitCode() != 127 {
+			t.Fatalf("expected exit 127, got %v", err)
+		}
+	}
+	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+		t.Fatalf("marker must not be created when agy is missing")
+	}
+
+	// Install fake agy binary.
+	fakeAgy := filepath.Join(bin, "agy")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + logFile + "\nif [ \"$2\" = \"/usage\" ]; then\n  printf '%s\\n' '" + usageJSON + "'\nelif [ \"$2\" = \"/credits\" ]; then\n  printf '%s\\n' '" + creditsJSON + "'\nfi\n"
+	if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. agy binary present, but ~/.gemini/antigravity-cli missing (not signed in) -> exits 0, runs 0 times, no marker.
+	out, err := runCmd("")
+	if err != nil {
+		t.Fatalf("not signed in run failed: %v", err)
+	}
+	if len(bytes.TrimSpace(out)) != 0 {
+		t.Fatalf("expected empty output when not signed in, got %q", out)
+	}
+	if b, _ := os.ReadFile(logFile); len(b) != 0 {
+		t.Fatalf("agy must not run when ~/.gemini/antigravity-cli does not exist, got %q", b)
+	}
+	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+		t.Fatalf("marker must not be created when not signed in")
+	}
+
+	// 3. Create ~/.gemini/antigravity-cli -> first run invokes /usage + /credits and writes marker.
+	if err := os.MkdirAll(filepath.Join(home, ".gemini", "antigravity-cli"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	out, err = runCmd("")
+	if err != nil {
+		t.Fatalf("first agyQuotaCommand failed: %v", err)
+	}
+	if q, ok := quotaOfAgyUsage(out, now); !ok || !q.Known || q.Plan != "Google AI Ultra" {
+		t.Fatalf("first run parse failed: ok=%v q=%+v out=%q", ok, q, out)
+	}
+	if b, _ := os.ReadFile(logFile); strings.Count(string(b), "\n") != 2 {
+		t.Fatalf("expected 2 agy invocations (/usage + /credits), got %q", b)
+	}
+
+	// 4. Second run within 15 min -> host marker blocks it and prints "throttled <mtime>", zero new agy runs.
+	out2, err := runCmd("")
+	if err != nil {
+		t.Fatalf("throttled run failed: %v", err)
+	}
+	if hostLast, throttled := parseAgyThrottled(out2, time.Now().Add(time.Second)); !throttled || hostLast.IsZero() {
+		t.Fatalf("expected throttled output with mtime, got %q (throttled=%v last=%v)", out2, throttled, hostLast)
+	}
+	if b, _ := os.ReadFile(logFile); strings.Count(string(b), "\n") != 2 {
+		t.Fatalf("second run within 15 min must not invoke agy, got %q", b)
+	}
+
+	// 5. Backdate marker past 15 minutes and test /credits failure tolerance.
+	failCreditsScript := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + logFile + "\nif [ \"$2\" = \"/usage\" ]; then\n  printf '%s\\n' '" + usageJSON + "'\nelse\n  exit 1\nfi\n"
+	if err := os.WriteFile(fakeAgy, []byte(failCreditsScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-agyQuotaEvery - time.Minute)
+	if err := os.Chtimes(markerPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+	out3, err := runCmd("")
+	if err != nil {
+		t.Fatalf("post-15m run should tolerate /credits failure: %v", err)
+	}
+	if q, ok := quotaOfAgyUsage(out3, now); !ok || !q.Known || q.Plan != "" {
+		t.Fatalf("post-15m parse without credits: ok=%v q=%+v", ok, q)
+	}
+	if b, _ := os.ReadFile(logFile); strings.Count(string(b), "\n") != 4 {
+		t.Fatalf("expected 4 total agy invocations after 15m, got %q", b)
+	}
+}
+
+func TestAgyQuotaCommandParallelAndCleanupOnFailure(t *testing.T) {
+	shCheck := exec.Command("sh", "-n")
+	shCheck.Stdin = strings.NewReader(agyQuotaClearMarkerCommand())
+	if out, err := shCheck.CombinedOutput(); err != nil {
+		t.Fatalf("agyQuotaClearMarkerCommand sh -n failed: %v\n%s", err, out)
+	}
+
+	usageJSON := `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.8,"reset_time":"2026-12-02T17:00:00Z"}]}]}}}`
+	creditsJSON := `{"status":"SUCCESS","command":{"name":"credits","data":{"remaining_credits":500,"plan_name":"Google AI Pro"}}}`
+
+	home := t.TempDir()
+	bin := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".gemini", "antigravity-cli"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fakeAgy := filepath.Join(bin, "agy")
+	markerPath := filepath.Join(home, ".cache", "corral", "agy-usage-asked")
+	corralCache := filepath.Join(home, ".cache", "corral")
+
+	runCmd := func() ([]byte, error) {
+		c := exec.Command("sh", "-c", agyQuotaCommand())
+		c.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+		return c.Output()
+	}
+
+	assertNoTempFiles := func(label string) {
+		t.Helper()
+		entries, _ := os.ReadDir(corralCache)
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), "agy-usage.") || strings.HasPrefix(e.Name(), "agy-credits.") {
+				t.Fatalf("%s: leftover temp file %q in %s", label, e.Name(), corralCache)
+			}
+		}
+	}
+
+	// 1. /usage and /credits run in parallel: two 300ms calls finish well under 600ms,
+	//    preserve usage-then-credits output order, and clean up temp files.
+	parallelScript := "#!/bin/sh\nsleep 0.3\nif [ \"$2\" = \"/usage\" ]; then\n  printf '%s\\n' '" + usageJSON + "'\nelif [ \"$2\" = \"/credits\" ]; then\n  printf '%s\\n' '" + creditsJSON + "'\nfi\n"
+	if err := os.WriteFile(fakeAgy, []byte(parallelScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	out, err := runCmd()
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("parallel run failed: %v", err)
+	}
+	if elapsed >= 550*time.Millisecond {
+		t.Fatalf("expected /usage and /credits to run in parallel (<550ms), took %v", elapsed)
+	}
+	if q, ok := quotaOfAgyUsage(out, time.Now()); !ok || !q.Known || q.Plan != "Google AI Pro" {
+		t.Fatalf("parallel output parse failed: ok=%v q=%+v out=%q", ok, q, out)
+	}
+	assertNoTempFiles("parallel success")
+	// Remove marker before testing failure scenarios.
+	_ = os.Remove(markerPath)
+
+	// 2. Non-zero /usage exit removes marker and temp files so host is not locked out.
+	failScript := "#!/bin/sh\nif [ \"$2\" = \"/usage\" ]; then\n  exit 2\nelse\n  sleep 0.5\nfi\n"
+	if err := os.WriteFile(fakeAgy, []byte(failScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runCmd(); err == nil {
+		t.Fatal("expected error when /usage exits 2")
+	}
+	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+		t.Fatalf("marker must be deleted when /usage exits non-zero")
+	}
+	assertNoTempFiles("non-zero usage")
+
+	// 3. Invalid /usage payload (missing "groups") removes marker and temp files.
+	badJSONScript := "#!/bin/sh\nif [ \"$2\" = \"/usage\" ]; then\n  printf 'not json\\n'\nfi\n"
+	if err := os.WriteFile(fakeAgy, []byte(badJSONScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runCmd(); err == nil {
+		t.Fatal("expected error when /usage returns unparseable output")
+	}
+	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+		t.Fatalf("marker must be deleted when /usage output has no groups")
+	}
+	assertNoTempFiles("invalid usage")
+
+	// 4. Signal termination (SIGTERM, simulating timeout) interrupts wait immediately
+	//    and removes marker + temp files via trap.
+	slowScript := "#!/bin/sh\nexec sleep 10\n"
+	if err := os.WriteFile(fakeAgy, []byte(slowScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c := exec.Command("sh", "-c", "exec "+agyQuotaCommand())
+	c.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(markerPath); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	tSig := time.Now()
+	_ = c.Process.Signal(syscall.SIGTERM)
+	_ = c.Wait()
+	if time.Since(tSig) >= 2*time.Second {
+		t.Fatalf("SIGTERM cleanup took %v, expected immediate trap exit", time.Since(tSig))
+	}
+	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+		t.Fatalf("marker must be deleted on SIGTERM")
+	}
+	assertNoTempFiles("signal termination")
+}
+
+func TestAgyQuotaCacheRateLimitAndSingleflight(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	c := &agyQuotaCache{nowFn: clock}
+	var calls int
+	gate := make(chan struct{})
+	fetch := func(ctx context.Context) (quotaInfo, bool, time.Time, error) {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if n == 1 {
+			<-gate
+		}
+		return quotaInfo{
+			Known:     true,
+			UpdatedAt: clock().Unix(),
+			Groups:    []quotaGroup{{Name: "Gemini Models", FiveHour: &quotaWindow{Used: float64(n * 10)}}},
+		}, false, time.Time{}, nil
+	}
+
+	// 1. Two concurrent cold requests coalesce into a single fetch.
+	errCh := make(chan error, 2)
+	qCh := make(chan quotaInfo, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			q, _, _, err := c.getOrFetch(context.Background(), "1\x001", nil, fetch)
+			errCh <- err
+			qCh <- q
+		}()
+	}
+	time.Sleep(25 * time.Millisecond)
+	close(gate)
+	for i := 0; i < 2; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("cold fetch err: %v", err)
+		}
+		q := <-qCh
+		if !q.Known || len(q.Groups) != 1 || q.Groups[0].FiveHour.Used != 10 {
+			t.Fatalf("unexpected cold quota: %+v", q)
+		}
+	}
+	mu.Lock()
+	if calls != 1 {
+		t.Fatalf("expected singleflight 1 call, got %d", calls)
+	}
+	mu.Unlock()
+
+	// 2. Within 15 minutes (even at 14m59s): returns cached immediately, zero new calls.
+	advance(agyQuotaEvery - time.Second)
+	q, throttled, _, err := c.getOrFetch(context.Background(), "1\x001", nil, fetch)
+	if err != nil || throttled || !q.Known || q.Groups[0].FiveHour.Used != 10 {
+		t.Fatalf("within 15m expected cached 10: q=%+v throttled=%v err=%v", q, throttled, err)
+	}
+	mu.Lock()
+	if calls != 1 {
+		t.Fatalf("within 15m must not fetch again, got %d calls", calls)
+	}
+	mu.Unlock()
+
+	// 3. Past 15 minutes: fetches once and updates cache.
+	advance(2 * time.Second)
+	q, throttled, _, err = c.getOrFetch(context.Background(), "1\x001", nil, fetch)
+	if err != nil || throttled || !q.Known || q.Groups[0].FiveHour.Used != 20 {
+		t.Fatalf("after 15m expected refreshed 20: q=%+v throttled=%v err=%v", q, throttled, err)
+	}
+	mu.Lock()
+	if calls != 2 {
+		t.Fatalf("after 15m expected 2 total calls, got %d", calls)
+	}
+	mu.Unlock()
 }

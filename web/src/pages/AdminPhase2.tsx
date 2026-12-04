@@ -1,0 +1,1067 @@
+import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { ChevronLeft, ExternalLink, Lock, ShieldAlert, Trash2, TriangleAlert, X } from 'lucide-react'
+import {
+  api,
+  errorText,
+  type AdminSecurityPolicy,
+  type AdminSession,
+  type AdminUser,
+  type AdminUserDetail,
+  type SavedPasswordImpact,
+} from '../api'
+import { t } from '../i18n'
+import { useSession } from '../app'
+import { navigate } from '../router'
+import { AppLink } from '../components/AppLink'
+import { Avatar } from '../components/Avatar'
+import { Confirm, Dialog, Field, LoadError, useToast } from '../components/ui'
+import { Switch } from '../components/SettingsControls'
+import {
+  auditAction,
+  auditDetail,
+  auditTarget,
+  formatPolicyDuration,
+  sessionHosts,
+  sessionModeKey,
+  shortDateTime,
+  userAuthMethodsText,
+  whenText,
+} from './pageText'
+
+// F. Delete user confirmation dialog (requires typing exact username).
+
+export function DeleteUserDialog({
+  user,
+  initialDetail,
+  onClose,
+  onDeleted,
+}: {
+  user: Pick<AdminUser, 'id' | 'username' | 'display_name'>
+  initialDetail?: AdminUserDetail | null
+  onClose: () => void
+  onDeleted: () => void
+}) {
+  const toast = useToast()
+  const [detail, setDetail] = useState<AdminUserDetail | null>(initialDetail ?? null)
+  const [loading, setLoading] = useState(!initialDetail)
+  const [loadFailed, setLoadFailed] = useState(false)
+  const [typed, setTyped] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  const fetchDetail = useCallback(() => {
+    setLoading(true)
+    setLoadFailed(false)
+    api<AdminUserDetail>('GET', '/api/admin/users/' + user.id)
+      .then((d) => {
+        setDetail(d)
+        setLoading(false)
+      })
+      .catch(() => {
+        setLoadFailed(true)
+        setLoading(false)
+      })
+  }, [user.id])
+
+  useEffect(() => {
+    if (!initialDetail) fetchDetail()
+  }, [initialDetail, fetchDetail])
+
+  const name = user.display_name || user.username
+  const matched = typed.trim() === user.username
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault()
+    if (busy || !matched) return
+    setBusy(true)
+    setError('')
+    try {
+      const res = await api<{
+        recordings_failed?: number
+        connections_disconnected?: number
+      }>('DELETE', '/api/admin/users/' + user.id)
+      const recFailed = res?.recordings_failed ?? 0
+      if (recFailed > 0) {
+        toast(t('admin.deleteDoneRecordingsFailed', { name, n: recFailed }), true)
+      } else {
+        toast(t('admin.deleteDone', { name }))
+      }
+      onDeleted()
+      onClose()
+    } catch (err) {
+      setError(errorText(err))
+      setBusy(false)
+    }
+  }
+
+  const hostCount = detail?.host_count ?? 0
+  const recCount = detail?.recording_count ?? 0
+
+  return (
+    <Dialog
+      title={t('admin.deleteTitle', { name })}
+      onClose={onClose}
+      busy={busy}
+      guard={!!typed || busy}
+      icon={<Trash2 size={18} />}
+      tone="danger"
+      className="admin-delete-dialog"
+    >
+      <form className="form" onSubmit={submit}>
+        <p className="lead">{t('admin.deleteLead')}</p>
+        {loading ? (
+          <p className="hint">{t('common.loading')}</p>
+        ) : loadFailed ? (
+          <LoadError onRetry={fetchDetail} />
+        ) : (
+          <ul className="admin-impact-list">
+            <li>{t('admin.deleteItemHosts', { n: hostCount })}</li>
+            <li>{t('admin.deleteItemRecordings', { n: recCount })}</li>
+            <li>{t('admin.deleteItemAccount')}</li>
+          </ul>
+        )}
+        <p className="hint">{t('admin.deleteRemoteSessionsNote')}</p>
+        <p className="hint">{t('admin.deleteAuditKeep', { username: user.username })}</p>
+        <Field label={t('admin.deleteTypeLabel', { username: user.username })} htmlFor="del-user-confirm" error={error || undefined}>
+          <input
+            id="del-user-confirm"
+            className="input mono"
+            value={typed}
+            onChange={(e) => setTyped(e.target.value)}
+            onFocus={(e) => e.currentTarget.scrollIntoView({ block: 'nearest' })}
+            placeholder={t('admin.deleteTypePlaceholder', { username: user.username })}
+            autoComplete="off"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            disabled={busy}
+          />
+        </Field>
+        <div className="dialog-actions">
+          <button type="button" className="btn" onClick={onClose} disabled={busy}>
+            {t('common.cancel')}
+          </button>
+          <button className="btn btn-danger" disabled={busy || loading || loadFailed || !matched}>
+            {t('admin.deleteConfirm')}
+          </button>
+        </div>
+      </form>
+    </Dialog>
+  )
+}
+
+// G. Security policy panel (require two-step sign-in, forbid saved passwords,
+// read-only login timeout display).
+
+export function ForbidPasswordConfirmDialog({
+  impact,
+  onClose,
+  onConfirm,
+}: {
+  impact: SavedPasswordImpact
+  onClose: () => void
+  onConfirm: () => Promise<void>
+}) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const submit = async () => {
+    if (busy) return
+    setBusy(true)
+    setError('')
+    try {
+      await onConfirm()
+      onClose()
+    } catch (err) {
+      setError(errorText(err))
+      setBusy(false)
+    }
+  }
+  return (
+    <Dialog
+      title={t('admin.security.forbidPwConfirmTitle')}
+      onClose={onClose}
+      busy={busy}
+      guard={busy}
+      icon={<ShieldAlert size={18} />}
+      tone="warn"
+      className="admin-policy-dialog"
+    >
+      {impact.total_hosts === 0 ? (
+        <p className="lead">{t('admin.security.forbidPwConfirmEmpty')}</p>
+      ) : (
+        <>
+          <p className="lead">{t('admin.security.forbidPwConfirmLead', { n: impact.total_hosts })}</p>
+          <ul className="admin-impact-list">
+            {impact.by_user.map((u) => (
+              <li key={u.user_id}>
+                {t('admin.security.forbidPwUserRow', {
+                  name: u.display_name && u.display_name !== u.username ? `${u.display_name} (${u.username})` : u.username,
+                  n: u.count,
+                })}
+              </li>
+            ))}
+          </ul>
+          {impact.jump_hosts.length > 0 && (
+            <div className="admin-jump-warn" role="alert">
+              <div className="admin-jump-warn-head">
+                <TriangleAlert size={16} aria-hidden="true" />
+                <span>{t('admin.security.forbidPwJumpTitle')}</span>
+              </div>
+              <ul className="admin-impact-list">
+                {impact.jump_hosts.map((j) => (
+                  <li key={j.host_id}>
+                    {t('admin.security.forbidPwJumpRow', {
+                      owner: j.owner_display_name || j.owner_username,
+                      host: j.host_name,
+                      n: j.dependent_count,
+                      deps: j.dependent_names.join('、'),
+                    })}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </>
+      )}
+      {error && <p className="err" role="alert">{error}</p>}
+      <div className="dialog-actions">
+        <button type="button" className="btn" onClick={onClose} disabled={busy}>
+          {t('common.cancel')}
+        </button>
+        <button type="button" className="btn btn-danger" onClick={() => void submit()} disabled={busy}>
+          {t('admin.security.forbidPwConfirmBtn')}
+        </button>
+      </div>
+    </Dialog>
+  )
+}
+
+// Security policy rows embedded inside Admin System Settings -> Security & sign-in.
+// Keeps calling the existing GET/PUT /api/admin/security-policy endpoints and
+// preserves the saved-password impact confirmation dialog.
+export function SecurityPolicyRows({
+  onDialog,
+}: {
+  onDialog: (node: React.ReactNode) => void
+}) {
+  const { patchBoot } = useSession()
+  const toast = useToast()
+  const [policy, setPolicy] = useState<AdminSecurityPolicy | null>(null)
+  const [failed, setFailed] = useState(false)
+  const [busy, setBusy] = useState(false)
+
+  const load = useCallback(() => {
+    setFailed(false)
+    return api<AdminSecurityPolicy>('GET', '/api/admin/security-policy')
+      .then((p) => {
+        setPolicy(p)
+        return p
+      })
+      .catch(() => {
+        setFailed(true)
+        return null
+      })
+  }, [])
+
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  const setRequireTotp = async (next: boolean) => {
+    if (!policy || busy || policy.require_totp === next) return
+    if (next && !policy.current_admin_can_require_totp) {
+      toast(t('error.admin_totp_required'), true)
+      return
+    }
+    setBusy(true)
+    try {
+      const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { require_totp: next })
+      setPolicy(updated)
+      patchBoot({ require_totp: updated.require_totp })
+      toast(t('settings.saved'))
+    } catch (e) {
+      toast(errorText(e), true)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const toggleForbidPassword = async (next: boolean) => {
+    if (!policy || busy || policy.forbid_saved_password === next) return
+    if (!next) {
+      setBusy(true)
+      try {
+        const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { forbid_saved_password: false })
+        setPolicy(updated)
+        patchBoot({ forbid_saved_password: false })
+        toast(t('settings.saved'))
+      } catch (e) {
+        toast(errorText(e), true)
+      } finally {
+        setBusy(false)
+      }
+      return
+    }
+    setBusy(true)
+    const fresh = await load()
+    setBusy(false)
+    if (!fresh) return
+    const impact: SavedPasswordImpact = fresh.saved_password_impact ?? { total_hosts: 0, by_user: [], jump_hosts: [] }
+    onDialog(
+      <ForbidPasswordConfirmDialog
+        impact={impact}
+        onClose={() => onDialog(null)}
+        onConfirm={async () => {
+          const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { forbid_saved_password: true })
+          setPolicy(updated)
+          patchBoot({ forbid_saved_password: true })
+          const clearedN = updated.cleared?.hosts_cleared ?? 0
+          toast(clearedN > 0 ? t('admin.security.forbidPwClearedDone', { n: clearedN }) : t('admin.security.forbidPwDone'))
+        }}
+      />,
+    )
+  }
+
+  if (failed) {
+    return (
+      <div className="admin-sys-item admin-sys-sec-state">
+        <LoadError onRetry={() => void load()} />
+      </div>
+    )
+  }
+  if (!policy) {
+    return (
+      <div className="admin-sys-item admin-sys-sec-state">
+        <p className="loading">{t('common.loading')}</p>
+      </div>
+    )
+  }
+
+  return (
+    <>
+      <Switch
+        className="admin-sys-switch"
+        itemId="security_require_totp"
+        label={t('admin.security.requireTotp')}
+        hint={t('admin.security.requireTotpDesc')}
+        checked={policy.require_totp}
+        disabled={busy || (!policy.require_totp && !policy.current_admin_can_require_totp)}
+        onChange={(next) => void setRequireTotp(next)}
+        footer={
+          <>
+            <span className="admin-sys-default-note">
+              {policy.users_without_totp > 0
+                ? t('admin.security.requireTotpUnsetCount', { n: policy.users_without_totp })
+                : t('admin.security.requireTotpAllSet')}
+            </span>
+            {!policy.require_totp && !policy.current_admin_can_require_totp && (
+              <span className="admin-security-warn" role="status">
+                {t('admin.security.requireTotpSelfNeed')}
+              </span>
+            )}
+          </>
+        }
+      />
+      <Switch
+        className="admin-sys-switch"
+        itemId="security_forbid_saved_password"
+        label={t('admin.security.forbidPw')}
+        hint={t('admin.security.forbidPwDesc')}
+        checked={policy.forbid_saved_password}
+        disabled={busy}
+        onChange={(next) => void toggleForbidPassword(next)}
+      />
+    </>
+  )
+}
+
+export function SecurityPolicyPanel({
+  desk,
+  onDialog,
+}: {
+  desk?: boolean
+  onDialog: (node: React.ReactNode) => void
+}) {
+  const { patchBoot } = useSession()
+  const toast = useToast()
+  const [policy, setPolicy] = useState<AdminSecurityPolicy | null>(null)
+  const [failed, setFailed] = useState(false)
+  const [busy, setBusy] = useState(false)
+
+  const load = useCallback(() => {
+    setFailed(false)
+    return api<AdminSecurityPolicy>('GET', '/api/admin/security-policy')
+      .then((p) => {
+        setPolicy(p)
+        return p
+      })
+      .catch(() => {
+        setFailed(true)
+        return null
+      })
+  }, [])
+
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  const setRequireTotp = async (next: boolean) => {
+    if (!policy || busy || policy.require_totp === next) return
+    if (next && !policy.current_admin_can_require_totp) {
+      toast(t('error.admin_totp_required'), true)
+      return
+    }
+    setBusy(true)
+    try {
+      const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { require_totp: next })
+      setPolicy(updated)
+      patchBoot({ require_totp: updated.require_totp })
+      toast(t('settings.saved'))
+    } catch (e) {
+      toast(errorText(e), true)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const toggleForbidPassword = async (next: boolean) => {
+    if (!policy || busy || policy.forbid_saved_password === next) return
+    if (!next) {
+      setBusy(true)
+      try {
+        const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { forbid_saved_password: false })
+        setPolicy(updated)
+        patchBoot({ forbid_saved_password: false })
+        toast(t('settings.saved'))
+      } catch (e) {
+        toast(errorText(e), true)
+      } finally {
+        setBusy(false)
+      }
+      return
+    }
+    // Fetch fresh impact numbers right before opening the confirmation dialog.
+    setBusy(true)
+    const fresh = await load()
+    setBusy(false)
+    if (!fresh) return
+    const impact: SavedPasswordImpact = fresh.saved_password_impact ?? { total_hosts: 0, by_user: [], jump_hosts: [] }
+    onDialog(
+      <ForbidPasswordConfirmDialog
+        impact={impact}
+        onClose={() => onDialog(null)}
+        onConfirm={async () => {
+          const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { forbid_saved_password: true })
+          setPolicy(updated)
+          patchBoot({ forbid_saved_password: true })
+          const clearedN = updated.cleared?.hosts_cleared ?? 0
+          toast(clearedN > 0 ? t('admin.security.forbidPwClearedDone', { n: clearedN }) : t('admin.security.forbidPwDone'))
+        }}
+      />,
+    )
+  }
+
+  return (
+    <section className={desk ? 'admin-desk-section admin-security-section' : 'section admin-section admin-security-section'} aria-labelledby="admin-security-title">
+      <div className="admin-section-head">
+        <Lock size={16} aria-hidden="true" />
+        <h2 id="admin-security-title">{t('admin.security.title')}</h2>
+      </div>
+      {failed ? (
+        <div className={desk ? 'admin-desk-body' : undefined}>
+          <LoadError onRetry={() => void load()} />
+        </div>
+      ) : !policy ? (
+        <p className={desk ? 'loading admin-desk-body' : 'loading'}>{t('common.loading')}</p>
+      ) : (
+        <div className={desk ? 'admin-security-list is-desk' : 'admin-security-list'}>
+          <div className="admin-security-item">
+            <div className="admin-security-text">
+              <h3 id="sec-req-totp">{t('admin.security.requireTotp')}</h3>
+              <p className="admin-security-desc">{t('admin.security.requireTotpDesc')}</p>
+              <p className="admin-security-meta">
+                {policy.users_without_totp > 0
+                  ? t('admin.security.requireTotpUnsetCount', { n: policy.users_without_totp })
+                  : t('admin.security.requireTotpAllSet')}
+              </p>
+              {!policy.require_totp && !policy.current_admin_can_require_totp && (
+                <p className="admin-security-warn" role="status">
+                  {t('admin.security.requireTotpSelfNeed')}
+                </p>
+              )}
+            </div>
+            <div className="seg admin-security-seg" role="group" aria-labelledby="sec-req-totp">
+              <button
+                type="button"
+                aria-pressed={policy.require_totp}
+                disabled={busy || (!policy.require_totp && !policy.current_admin_can_require_totp)}
+                onClick={() => void setRequireTotp(true)}
+              >
+                {t('admin.security.turnOn')}
+              </button>
+              <button
+                type="button"
+                aria-pressed={!policy.require_totp}
+                disabled={busy}
+                onClick={() => void setRequireTotp(false)}
+              >
+                {t('admin.security.turnOff')}
+              </button>
+            </div>
+          </div>
+
+          <div className="admin-security-item">
+            <div className="admin-security-text">
+              <h3 id="sec-forbid-pw">{t('admin.security.forbidPw')}</h3>
+              <p className="admin-security-desc">{t('admin.security.forbidPwDesc')}</p>
+            </div>
+            <div className="seg admin-security-seg" role="group" aria-labelledby="sec-forbid-pw">
+              <button
+                type="button"
+                aria-pressed={policy.forbid_saved_password}
+                disabled={busy}
+                onClick={() => void toggleForbidPassword(true)}
+              >
+                {t('admin.security.turnOn')}
+              </button>
+              <button
+                type="button"
+                aria-pressed={!policy.forbid_saved_password}
+                disabled={busy}
+                onClick={() => void toggleForbidPassword(false)}
+              >
+                {t('admin.security.turnOff')}
+              </button>
+            </div>
+          </div>
+
+          <div className="admin-security-item admin-security-readonly">
+            <div className="admin-security-text">
+              <h3>{t('admin.security.timeoutsTitle')}</h3>
+              <p className="admin-security-desc">
+                {policy.login_idle_timeout_locked && policy.login_max_age_locked
+                  ? t('admin.security.timeoutsLocked')
+                  : policy.login_idle_timeout_locked || policy.login_max_age_locked
+                    ? t('admin.security.timeoutsPartialLocked')
+                    : t('admin.security.timeoutsManaged')}
+              </p>
+              {!(policy.login_idle_timeout_locked && policy.login_max_age_locked) && (
+                <p className="admin-security-meta">
+                  <AppLink className="link-btn admin-security-link" href="/admin/settings">
+                    {t('admin.security.timeoutsOpenSettings')}
+                  </AppLink>
+                </p>
+              )}
+            </div>
+            <dl className="admin-security-kv">
+              <div>
+                <dt>{t('admin.security.idleTimeout')}</dt>
+                <dd className="tnum">{formatPolicyDuration(policy.login_idle_timeout_seconds)}</dd>
+              </div>
+              <div>
+                <dt>{t('admin.security.maxAge')}</dt>
+                <dd className="tnum">{formatPolicyDuration(policy.login_max_age_seconds)}</dd>
+              </div>
+            </dl>
+          </div>
+        </div>
+      )}
+    </section>
+  )
+}
+
+// E. User detail drawer (desktop / tablet landscape right-side aside).
+
+export function UserDetailAside({
+  user,
+  onClose,
+  onEndSession,
+  onDelete,
+  canDelete,
+  refreshKey,
+}: {
+  user: AdminUser
+  onClose: () => void
+  onEndSession: (s: AdminSession) => void
+  onDelete?: (detail: AdminUserDetail | null) => void
+  canDelete?: boolean
+  refreshKey: number
+}) {
+  const [detail, setDetail] = useState<AdminUserDetail | null>(null)
+  const [failed, setFailed] = useState(false)
+
+  const load = useCallback(() => {
+    setFailed(false)
+    api<AdminUserDetail>('GET', '/api/admin/users/' + user.id)
+      .then(setDetail)
+      .catch(() => setFailed(true))
+  }, [user.id])
+
+  useEffect(() => {
+    setDetail(null)
+    load()
+  }, [load, refreshKey])
+
+  const hostsMap = sessionHosts(detail?.recent_audit ?? [])
+  const displayName = detail?.display_name || user.display_name || user.username
+  const d = detail
+
+  return (
+    <aside className="desk-aside admin-user-aside" aria-label={displayName}>
+      <div className="desk-aside-head">
+        <h2>{displayName}</h2>
+        <AppLink
+          className="icon-btn"
+          href={`/admin/users/${user.id}`}
+          aria-label={t('admin.detail.openFull')}
+          title={t('admin.detail.openFull')}
+        >
+          <ExternalLink size={15} />
+        </AppLink>
+        <button type="button" className="icon-btn" onClick={onClose} aria-label={t('common.close')} title={t('common.close')}>
+          <X size={16} />
+        </button>
+      </div>
+      <div className="desk-aside-who">
+        <Avatar id={user.id} at={user.avatar_at} name={displayName} className="desk-avatar is-large" />
+        <div className="desk-aside-who-t">
+          <span className="desk-mono">{user.username}</span>
+          <span className="desk-dim">
+            {user.role === 'admin' ? t('admin.roleAdmin') : t('admin.roleMember')}
+            {' · '}
+            {user.disabled ? <span className="state-danger">{t('admin.detail.statusDisabled')}</span> : t('admin.detail.statusEnabled')}
+          </span>
+        </div>
+      </div>
+
+      {failed ? (
+        <div className="admin-aside-pad">
+          <LoadError onRetry={load} />
+        </div>
+      ) : !d ? (
+        <p className="loading admin-aside-pad">{t('common.loading')}</p>
+      ) : (
+        <>
+          <dl className="desk-aside-list">
+            <div>
+              <dt>{t('admin.detail.loginMethods')}</dt>
+              <dd>{userAuthMethodsText(d)}</dd>
+            </div>
+            {!!d.sso?.length && (
+              <div>
+                <dt>{t('admin.aside.sso')}</dt>
+                <dd>
+                  <ul className="desk-aside-links">
+                    {d.sso.map((x) => (
+                      <li key={x.subject}>{[x.name, x.email || x.username_hint].filter(Boolean).join(' · ') || x.subject}</li>
+                    ))}
+                  </ul>
+                </dd>
+              </div>
+            )}
+            <div>
+              <dt>{t('admin.detail.twoStep')}</dt>
+              <dd>{d.totp ? t('admin.detail.twoStepOn') : t('admin.detail.twoStepOff')}</dd>
+            </div>
+            <div>
+              <dt>{t('admin.detail.lastLogin')}</dt>
+              <dd>
+                {d.last_login_at ? (
+                  <>
+                    <span className="tnum">{new Date(d.last_login_at * 1000).toLocaleString()}</span>
+                    {d.last_login_ip ? <span className="admin-aside-ip mono">{d.last_login_ip}</span> : null}
+                  </>
+                ) : (
+                  t('admin.detail.lastLoginNever')
+                )}
+              </dd>
+            </div>
+            <div>
+              <dt>{t('admin.detail.hosts')}</dt>
+              <dd className="tnum">{t('admin.detail.hostsCount', { n: d.host_count })}</dd>
+            </div>
+            <div>
+              <dt>{t('admin.col.created')}</dt>
+              <dd className="tnum">{new Date(d.created_at * 1000).toLocaleString()}</dd>
+            </div>
+          </dl>
+
+          <div className="admin-aside-block">
+            <div className="admin-aside-subhead">
+              <h3>{t('admin.detail.onlineSessions')}</h3>
+              <span className="desk-n">{d.sessions.length}</span>
+            </div>
+            {d.sessions.length === 0 ? (
+              <p className="hint">{t('admin.detail.noSessions')}</p>
+            ) : (
+              <ul className="admin-aside-cards">
+                {d.sessions.map((s) => (
+                  <li className="admin-card" key={s.id}>
+                    <div className="admin-card-top">
+                      <span className="admin-card-title">{s.host_name}</span>
+                      <span className="admin-badge">{t(sessionModeKey(s.persistence))}</span>
+                    </div>
+                    <dl className="admin-card-meta">
+                      <div>
+                        <dt>{t('admin.sessions.col.started')}</dt>
+                        <dd className="tnum">{whenText(s.created_at)}</dd>
+                      </div>
+                      <div>
+                        <dt>{t('admin.sessions.col.activity')}</dt>
+                        <dd className="tnum">{whenText(s.last_activity_at)}</dd>
+                      </div>
+                    </dl>
+                    <div className="admin-card-actions">
+                      <button type="button" className="btn btn-danger-ghost admin-row-btn" onClick={() => onEndSession(s)}>
+                        {t('admin.sessions.end')}
+                      </button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
+          <div className="admin-aside-block">
+            <div className="admin-aside-subhead">
+              <h3>{t('admin.detail.recentAudit')}</h3>
+              <AppLink className="link-btn" href={`/admin/audit?user=${d.id}`}>
+                {t('admin.detail.viewAllAudit')}
+              </AppLink>
+            </div>
+            {d.recent_audit.length === 0 ? (
+              <p className="hint">{t('admin.detail.noAudit')}</p>
+            ) : (
+              <ul className="admin-aside-audit">
+                {d.recent_audit.map((e) => {
+                  const target = auditTarget(e.target, hostsMap)
+                  const det = auditDetail(e.detail)
+                  return (
+                    <li key={e.id} className="admin-aside-audit-item">
+                      <div className="admin-aside-audit-top">
+                        <span className="admin-aside-audit-act">{auditAction(e.action)}</span>
+                        <span className="tnum desk-dim" title={new Date(e.ts * 1000).toLocaleString()}>
+                          {whenText(e.ts)}
+                        </span>
+                      </div>
+                      {(target || e.ip || det.length > 0) && (
+                        <div className="admin-aside-audit-sub">
+                          {[target, det.join(' · '), e.ip].filter(Boolean).join(' · ')}
+                        </div>
+                      )}
+                    </li>
+                  )
+                })}
+              </ul>
+            )}
+          </div>
+
+          {canDelete && onDelete && (
+            <div className="admin-aside-block">
+              <button type="button" className="btn btn-danger-ghost btn-block" onClick={() => onDelete(d)}>
+                <Trash2 size={15} />
+                {t('admin.delete')}
+              </button>
+            </div>
+          )}
+        </>
+      )}
+    </aside>
+  )
+}
+
+// E. User detail standalone / full-screen page (/admin/users/:id).
+// Used directly on phone (390px) & tablet portrait (820px), and reachable
+// from desktop/tablet landscape via the aside's "Full page" button.
+
+export function AdminUserDetailPage({ id }: { id: number }) {
+  const { me } = useSession()
+  const toast = useToast()
+  const [detail, setDetail] = useState<AdminUserDetail | null>(null)
+  const [notFound, setNotFound] = useState(false)
+  const [failed, setFailed] = useState(false)
+  const [dialog, setDialog] = useState<React.ReactNode>(null)
+
+  const load = useCallback(() => {
+    setFailed(false)
+    setNotFound(false)
+    api<AdminUserDetail>('GET', '/api/admin/users/' + id)
+      .then(setDetail)
+      .catch((err) => {
+        if (err && typeof err === 'object' && 'status' in err && (err as { status: number }).status === 404) {
+          setNotFound(true)
+        } else {
+          setFailed(true)
+        }
+      })
+  }, [id])
+
+  useEffect(() => {
+    load()
+  }, [load])
+
+  const confirmEndSession = (s: AdminSession) =>
+    setDialog(
+      <Confirm
+        title={t('admin.sessions.endConfirmTitle')}
+        body={t('admin.sessions.endConfirmBody', {
+          user: s.user_display_name || s.username,
+          host: s.host_name,
+          mode: t(sessionModeKey(s.persistence)),
+        })}
+        confirm={t('admin.sessions.end')}
+        danger
+        onClose={() => setDialog(null)}
+        onConfirm={async () => {
+          await api('POST', '/api/admin/sessions/' + encodeURIComponent(s.id) + '/end')
+          toast(t('admin.sessions.endDone'))
+          load()
+        }}
+      />,
+    )
+
+  const openDelete = () => {
+    if (!detail) return
+    setDialog(
+      <DeleteUserDialog
+        user={detail}
+        initialDetail={detail}
+        onClose={() => setDialog(null)}
+        onDeleted={() => navigate('/admin/users', true)}
+      />,
+    )
+  }
+
+  const hostsMap = sessionHosts(detail?.recent_audit ?? [])
+  const canDelete = !!(detail && detail.disabled && detail.id !== me?.id)
+
+  return (
+    <main className="page admin-detail-page">
+      <div className="page-head">
+        <AppLink className="icon-btn" href="/admin/users" aria-label={t('admin.detail.back')} title={t('admin.detail.back')}>
+          <ChevronLeft size={20} />
+        </AppLink>
+        <h1>{detail ? detail.display_name || detail.username : t('admin.detail.title')}</h1>
+        {canDelete && (
+          <button type="button" className="btn btn-danger-ghost" onClick={openDelete}>
+            <Trash2 size={16} />
+            {t('admin.delete')}
+          </button>
+        )}
+      </div>
+
+      {notFound ? (
+        <p className="hint">{t('admin.detail.notFound')}</p>
+      ) : failed ? (
+        <LoadError onRetry={load} />
+      ) : !detail ? (
+        <p className="loading">{t('common.loading')}</p>
+      ) : (
+        <>
+          <section className="admin-detail-summary" aria-label={t('admin.detail.title')}>
+            <div className="admin-detail-who">
+              <Avatar id={detail.id} at={detail.avatar_at} name={detail.display_name || detail.username} className="desk-avatar is-large" />
+              <div className="admin-detail-who-text">
+                <div className="admin-detail-name">
+                  <span>{detail.display_name || detail.username}</span>
+                  {detail.id === me?.id && <span className="you">{t('admin.you')}</span>}
+                </div>
+                <div className="admin-detail-sub">
+                  <span className="mono">{detail.username}</span>
+                  {' · '}
+                  <span>{detail.role === 'admin' ? t('admin.roleAdmin') : t('admin.roleMember')}</span>
+                  {' · '}
+                  <span className={detail.disabled ? 'state-danger' : undefined}>
+                    {detail.disabled ? t('admin.detail.statusDisabled') : t('admin.detail.statusEnabled')}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <dl className="admin-detail-grid">
+              <div>
+                <dt>{t('admin.detail.status')}</dt>
+                <dd className={detail.disabled ? 'state-danger' : undefined}>
+                  {detail.disabled ? t('admin.detail.statusDisabled') : t('admin.detail.statusEnabled')}
+                </dd>
+              </div>
+              <div>
+                <dt>{t('admin.detail.loginMethods')}</dt>
+                <dd>{userAuthMethodsText(detail)}</dd>
+              </div>
+              <div>
+                <dt>{t('admin.detail.twoStep')}</dt>
+                <dd>{detail.totp ? t('admin.detail.twoStepOn') : t('admin.detail.twoStepOff')}</dd>
+              </div>
+              <div>
+                <dt>{t('admin.detail.hosts')}</dt>
+                <dd className="tnum">{t('admin.detail.hostsCount', { n: detail.host_count })}</dd>
+              </div>
+              <div>
+                <dt>{t('admin.detail.lastLogin')}</dt>
+                <dd className="tnum">
+                  {detail.last_login_at ? new Date(detail.last_login_at * 1000).toLocaleString() : t('admin.detail.lastLoginNever')}
+                </dd>
+              </div>
+              <div>
+                <dt>{t('admin.detail.lastLoginIP')}</dt>
+                <dd className="mono">{detail.last_login_ip || '—'}</dd>
+              </div>
+              <div>
+                <dt>{t('admin.col.created')}</dt>
+                <dd className="tnum">{new Date(detail.created_at * 1000).toLocaleString()}</dd>
+              </div>
+              {!!detail.sso?.length && (
+                <div>
+                  <dt>{t('admin.aside.sso')}</dt>
+                  <dd>{detail.sso.map((x) => [x.name, x.email || x.username_hint].filter(Boolean).join(' · ') || x.subject).join('; ')}</dd>
+                </div>
+              )}
+            </dl>
+          </section>
+
+          <section className="section admin-section" aria-labelledby="detail-sessions-title">
+            <div className="admin-section-head">
+              <h2 id="detail-sessions-title">{t('admin.detail.onlineSessions')}</h2>
+              <span className="desk-n">{detail.sessions.length}</span>
+            </div>
+            {detail.sessions.length === 0 ? (
+              <p className="hint">{t('admin.detail.noSessions')}</p>
+            ) : (
+              <>
+                <table className="admin-table admin-detail-sessions-table" aria-label={t('admin.detail.onlineSessions')}>
+                  <thead>
+                    <tr>
+                      <th className="admin-col-host">{t('admin.sessions.col.host')}</th>
+                      <th className="admin-col-mode">{t('admin.sessions.col.mode')}</th>
+                      <th className="admin-col-when">{t('admin.sessions.col.started')}</th>
+                      <th className="admin-col-when">{t('admin.sessions.col.activity')}</th>
+                      <th className="admin-col-action">{t('admin.sessions.col.action')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {detail.sessions.map((s) => (
+                      <tr key={s.id}>
+                        <td title={s.host_name}>{s.host_name}</td>
+                        <td className="desk-dim">{t(sessionModeKey(s.persistence))}</td>
+                        <td className="tnum desk-dim" title={new Date(s.created_at * 1000).toLocaleString()}>{whenText(s.created_at)}</td>
+                        <td className="tnum desk-dim" title={new Date(s.last_activity_at * 1000).toLocaleString()}>{whenText(s.last_activity_at)}</td>
+                        <td className="admin-col-action">
+                          <button type="button" className="btn btn-danger-ghost admin-row-btn" onClick={() => confirmEndSession(s)}>
+                            {t('admin.sessions.end')}
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                <ul className="admin-cards" aria-label={t('admin.detail.onlineSessions')}>
+                  {detail.sessions.map((s) => (
+                    <li className="admin-card" key={s.id}>
+                      <div className="admin-card-top">
+                        <span className="admin-card-title">{s.host_name}</span>
+                        <span className="admin-badge">{t(sessionModeKey(s.persistence))}</span>
+                      </div>
+                      <dl className="admin-card-meta">
+                        <div>
+                          <dt>{t('admin.sessions.col.started')}</dt>
+                          <dd className="tnum">{whenText(s.created_at)}</dd>
+                        </div>
+                        <div>
+                          <dt>{t('admin.sessions.col.activity')}</dt>
+                          <dd className="tnum">{whenText(s.last_activity_at)}</dd>
+                        </div>
+                      </dl>
+                      <div className="admin-card-actions">
+                        <button type="button" className="btn btn-danger-ghost" onClick={() => confirmEndSession(s)}>
+                          {t('admin.sessions.end')}
+                        </button>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+          </section>
+
+          <section className="section admin-section" aria-labelledby="detail-audit-title">
+            <div className="admin-section-head">
+              <h2 id="detail-audit-title">{t('admin.detail.recentAudit')}</h2>
+              <div className="spacer" />
+              <AppLink className="btn" href={`/admin/audit?user=${detail.id}`}>
+                {t('admin.detail.viewAllAudit')}
+              </AppLink>
+            </div>
+            {detail.recent_audit.length === 0 ? (
+              <p className="hint">{t('admin.detail.noAudit')}</p>
+            ) : (
+              <>
+                <table className="admin-table admin-detail-audit-table" aria-label={t('admin.detail.recentAudit')}>
+                  <thead>
+                    <tr>
+                      <th className="admin-col-when">{t('audit.time')}</th>
+                      <th className="admin-col-act">{t('audit.action')}</th>
+                      <th className="admin-col-target">{t('audit.target')}</th>
+                      <th className="admin-col-ip">{t('audit.ip')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {detail.recent_audit.map((e) => {
+                      const target = auditTarget(e.target, hostsMap)
+                      const det = auditDetail(e.detail)
+                      return (
+                        <tr key={e.id}>
+                          <td className="tnum desk-dim" title={new Date(e.ts * 1000).toLocaleString()}>{shortDateTime(e.ts)}</td>
+                          <td title={e.action}>{auditAction(e.action)}</td>
+                          <td title={[e.target, ...auditDetail(e.detail, true)].filter(Boolean).join('\n')}>
+                            {[target, det.join(' · ')].filter(Boolean).join(' · ') || '—'}
+                          </td>
+                          <td className="mono desk-dim" title={e.ip}>{e.ip || '—'}</td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+                <ul className="admin-cards" aria-label={t('admin.detail.recentAudit')}>
+                  {detail.recent_audit.map((e) => {
+                    const target = auditTarget(e.target, hostsMap)
+                    const det = auditDetail(e.detail)
+                    return (
+                      <li className="admin-card" key={e.id}>
+                        <div className="admin-card-top">
+                          <span className="admin-card-title">{auditAction(e.action)}</span>
+                          <span className="tnum desk-dim">{shortDateTime(e.ts)}</span>
+                        </div>
+                        <dl className="admin-card-meta">
+                          {target && (
+                            <div>
+                              <dt>{t('audit.target')}</dt>
+                              <dd>{target}</dd>
+                            </div>
+                          )}
+                          {e.ip && (
+                            <div>
+                              <dt>{t('audit.ip')}</dt>
+                              <dd className="mono">{e.ip}</dd>
+                            </div>
+                          )}
+                          {det.length > 0 && (
+                            <div className="admin-card-span">
+                              <dt>{t('audit.detail')}</dt>
+                              <dd>{det.join(' · ')}</dd>
+                            </div>
+                          )}
+                        </dl>
+                      </li>
+                    )
+                  })}
+                </ul>
+              </>
+            )}
+          </section>
+        </>
+      )}
+      {dialog}
+    </main>
+  )
+}

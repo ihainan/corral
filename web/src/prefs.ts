@@ -8,8 +8,11 @@ import { sanitizeLayout, type KeyLayout } from './terminal/layout'
 // Per-user preferences. Cached locally for a fast first paint, synced to the
 // server so a phone and a laptop share them.
 
+export type Theme = 'system' | 'light' | 'dark'
+
 export interface Prefs {
-  theme: 'system' | 'light' | 'dark'
+  // Stored per device in localStorage (corral.theme), never synced to the server.
+  theme: Theme
   // Terminal colours are separate from the page theme: most people want a
   // dark terminal even in a light UI. A scheme id, or "ui" (see resolveScheme).
   termTheme: string
@@ -31,15 +34,25 @@ export interface Prefs {
   pinFixedOrder: boolean // keep pinned rows in manual order instead of re-sorting them by activity
   sidebarNestChildren: boolean // nest herdr child agents under their parent row
   // A sound on this device when an agent finishes ("done"), or also when it comes to need the person ("all"); its tone;
-  // a program's own bell in a terminal too (see terminal/chime.ts). The gateway's "finished" alert is heard too, unless "off".
+  // a program's own bell in a terminal too (see terminal/chime.ts).
   chime: 'off' | 'done' | 'all'
   chimeTone: 'bell' | 'soft' | 'ping'
   chimeBells: boolean
+  // Server-evaluated push notification preferences (shared across devices).
+  notifyNeeds: boolean
+  notifyFailed: boolean
+  notifyDone: boolean
+  notifyDoneSound: boolean
+  notifySubagents: 'needs' | 'all' | 'off'
+  notifySubagentDelay: 0 | 30 | 60 | 120
+  notifyBells: boolean
+  webhook: string
   // With a terminal focused, whose keys are they: the terminal's (Corral's own shortcuts
   // that a terminal could use let go) or Corral's (workbench 11-23).
   keysFirst: 'terminal' | 'corral'
   confirmLeave: boolean // confirm before closing/refreshing with open terminals or unsent drafts
   corraldHints: boolean // show a one-time contextual helper daemon hint when a host hits a solvable SSH issue
+  installHints: 'ask' | 'never' // whether to show herdr/tmux install suggestions when missing
 }
 
 // A key of one's own: what it is called on the key bar, and what it sends
@@ -53,12 +66,59 @@ export const maxPinned = 20 // (as the server's maxPinned)
 
 // Phones get a slightly smaller default so common output fits without wrapping.
 const phone = window.matchMedia('(pointer: coarse) and (max-width: 599px)').matches
-const defaults: Prefs = { theme: 'system', termTheme: 'corral-dark', termThemeDark: 'corral-dark', termThemeLight: 'corral-light', fontSize: phone ? 13 : 14, keybar: true, optionIsMeta: true, webgl: false, remoteClipboard: true, tapKeyboard: false, composerEnter: 'send', customKeys: [], keyLayout: null, pinnedAgents: [], sidebarGroup: 'status', sidebarSort: 'recent', pinFixedOrder: false, sidebarNestChildren: true, chime: 'all', chimeTone: 'bell', chimeBells: true, keysFirst: 'terminal', confirmLeave: true, corraldHints: true }
+const defaults: Prefs = { theme: 'system', termTheme: 'corral-dark', termThemeDark: 'corral-dark', termThemeLight: 'corral-light', fontSize: phone ? 13 : 14, keybar: true, optionIsMeta: true, webgl: false, remoteClipboard: true, tapKeyboard: false, composerEnter: 'send', customKeys: [], keyLayout: null, pinnedAgents: [], sidebarGroup: 'status', sidebarSort: 'recent', pinFixedOrder: false, sidebarNestChildren: true, chime: 'all', chimeTone: 'bell', chimeBells: true, notifyNeeds: true, notifyFailed: true, notifyDone: true, notifyDoneSound: false, notifySubagents: 'needs', notifySubagentDelay: 30, notifyBells: true, webhook: '', keysFirst: 'terminal', confirmLeave: true, corraldHints: true, installHints: 'ask' }
 
 // The local copy is kept per account (several people may share a device);
 // until the account is known the last one used here paints the first frame.
 const LAST = 'corral.prefs.last'
 const cacheKey = (uid: number | null) => (uid === null ? null : 'corral.prefs.' + uid)
+// Page theme is per device (not per account and never synced to the server),
+// matching corral.lang in i18n.ts.
+export const THEME_KEY = 'corral.theme'
+
+function parseTheme(v: unknown): Theme | null {
+  return v === 'system' || v === 'light' || v === 'dark' ? v : null
+}
+
+// One-time migration: when corral.theme does not exist yet on this device,
+// seed it from this device's existing prefs cache so upgrading does not jump colours.
+function readLegacyTheme(): Theme | null {
+  try {
+    const key = cacheKey(Number(localStorage.getItem(LAST) ?? NaN))
+    const raw = key && !key.endsWith('NaN') ? localStorage.getItem(key) : null
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, unknown> | null
+      const found = parseTheme(parsed?.theme)
+      if (found) return found
+    }
+  } catch {
+    /* ignore */
+  }
+  return null
+}
+
+function readDeviceTheme(): Theme {
+  try {
+    const saved = localStorage.getItem(THEME_KEY)
+    if (saved !== null) return parseTheme(saved) ?? 'system'
+  } catch {
+    return 'system'
+  }
+  const legacy = readLegacyTheme()
+  if (legacy) {
+    writeDeviceTheme(legacy)
+    return legacy
+  }
+  return 'system'
+}
+
+function writeDeviceTheme(theme: Theme) {
+  try {
+    localStorage.setItem(THEME_KEY, theme)
+  } catch {
+    /* ignore */
+  }
+}
 
 function readCache(uid: number | null): Prefs {
   try {
@@ -75,7 +135,7 @@ let owner: number | null = null
 // synced is the account whose settings have come from the server on this
 // page; until then the values are the local cache's or the defaults.
 let synced: number | null = null
-let state: Prefs = readCache(null)
+let state: Prefs = { ...readCache(null), theme: readDeviceTheme() }
 const subs = new Set<() => void>()
 
 // write is false when the cache already holds the state (another tab wrote
@@ -83,7 +143,10 @@ const subs = new Set<() => void>()
 function emit(write = true) {
   try {
     const key = cacheKey(owner)
-    if (key && write) localStorage.setItem(key, JSON.stringify(state))
+    if (key && write) {
+      const { theme: _theme, ...syncedState } = state
+      localStorage.setItem(key, JSON.stringify(syncedState))
+    }
   } catch {
     /* ignore */
   }
@@ -124,30 +187,53 @@ export function freezePrefs(on: boolean) {
   if (!on && pending.size) save()
 }
 
-export function setPrefs(patch: Partial<Prefs>) {
-  if (frozen) return
-  state = { ...state, ...patch }
+function applyPatch(patch: Partial<Prefs>): boolean {
+  const next = { ...state, ...patch }
+  if (patch.theme !== undefined) {
+    const theme = parseTheme(patch.theme) ?? 'system'
+    next.theme = theme
+    writeDeviceTheme(theme)
+  }
+  state = next
+  let hasRemote = false
   for (const [k, v] of Object.entries(patch)) {
+    if (k === 'theme') continue
+    hasRemote = true
     edits++
     editedAt.set(k, edits)
     pending.set(k, { value: v, edit: edits })
   }
-  emit()
+  emit(hasRemote)
+  return hasRemote
+}
+
+export function setPrefs(patch: Partial<Prefs>) {
+  if (frozen) return
+  if (!applyPatch(patch)) return
   clearTimeout(saveTimer)
   saveTimer = window.setTimeout(save, 600)
 }
 
 export function setPrefsNow(patch: Partial<Prefs>): Promise<void> {
   if (frozen) return Promise.resolve()
-  state = { ...state, ...patch }
-  for (const [k, v] of Object.entries(patch)) {
-    edits++
-    editedAt.set(k, edits)
-    pending.set(k, { value: v, edit: edits })
-  }
-  emit()
+  if (!applyPatch(patch)) return queue
   save()
   return queue
+}
+
+// savePrefStrict writes a single server-validated setting immediately and
+// throws ApiError on failure without overwriting local state (used for webhook).
+export async function savePrefStrict<K extends keyof Prefs>(key: K, value: Prefs[K]): Promise<void> {
+  if (frozen || owner === null) return
+  const gen = generation
+  const reqSeq = ++seq
+  await api('PATCH', '/api/me/settings', { user: owner, writer, seq: reqSeq, set: { [key]: value } })
+  if (gen !== generation) return
+  pending.delete(key)
+  edits++
+  editedAt.set(key, edits)
+  state = { ...state, [key]: value }
+  emit(true)
 }
 
 function save() {
@@ -170,8 +256,8 @@ function save() {
         // Accepted or superseded by this page's own newer request: either way
         // done, unless the field changed again meanwhile.
         for (const [k, v] of sent) if (pending.get(k)?.edit === v.edit) pending.delete(k)
-      } else if (res.status === 400 || res.status === 401 || res.status === 409) {
-        // Refused for good: invalid, signed out, or now another account.
+      } else if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 409 || res.status === 422) {
+        // Refused for good: invalid, disabled, signed out, or now another account.
         for (const [k, v] of sent) if (pending.get(k)?.edit === v.edit) pending.delete(k)
         if (res.status === 401) unauthorized(sentAt) // signed out: let the app notice
       } else scheduleRetry()
@@ -226,11 +312,21 @@ window.addEventListener('pagehide', flush)
 let lastSync = 0
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') return flush()
+  refreshChromeColor()
   if (pending.size) save()
   if (owner !== null && Date.now() - lastSync > 10_000) void syncPrefsFromServer(owner)
 })
 
 window.addEventListener('storage', (e) => {
+  // Another tab changed this device's theme (or cleared storage): follow it at once.
+  if (e.key === THEME_KEY || e.key === null) {
+    const next = e.key === THEME_KEY ? (parseTheme(e.newValue) ?? 'system') : readDeviceTheme()
+    if (next !== state.theme) {
+      state = { ...state, theme: next }
+      emit(false)
+    }
+    if (e.key === THEME_KEY) return
+  }
   // Another tab signed in as someone else: this page's account is gone.
   if (e.key === LAST && owner !== null && e.newValue !== String(owner)) reloadPage()
   // Another tab of this browser changed a setting: follow it at once, except
@@ -261,19 +357,23 @@ export function resetPrefsSession() {
 }
 
 // Values from the server or the local cache are checked, not trusted.
+// theme is intentionally omitted: it lives per device in corral.theme.
 function sanitize(raw: unknown): Partial<Prefs> {
   const o = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
   const out: Partial<Prefs> = {}
-  if (o.theme === 'system' || o.theme === 'light' || o.theme === 'dark') out.theme = o.theme
   for (const k of ['termTheme', 'termThemeDark', 'termThemeLight'] as const) if (typeof o[k] === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(o[k] as string)) out[k] = o[k] as string
   if (Number.isInteger(o.fontSize) && (o.fontSize as number) >= 9 && (o.fontSize as number) <= 28) out.fontSize = o.fontSize as number
   if (o.composerEnter === 'send' || o.composerEnter === 'newline') out.composerEnter = o.composerEnter
   if (o.keysFirst === 'terminal' || o.keysFirst === 'corral') out.keysFirst = o.keysFirst
+  if (o.installHints === 'ask' || o.installHints === 'never') out.installHints = o.installHints
   if (o.chime === 'off' || o.chime === 'done' || o.chime === 'all') out.chime = o.chime
   if (o.chimeTone === 'bell' || o.chimeTone === 'soft' || o.chimeTone === 'ping') out.chimeTone = o.chimeTone
+  if (o.notifySubagents === 'needs' || o.notifySubagents === 'all' || o.notifySubagents === 'off') out.notifySubagents = o.notifySubagents
+  if (o.notifySubagentDelay === 0 || o.notifySubagentDelay === 30 || o.notifySubagentDelay === 60 || o.notifySubagentDelay === 120) out.notifySubagentDelay = o.notifySubagentDelay
+  if (typeof o.webhook === 'string' && o.webhook.length <= 2048) out.webhook = o.webhook
   if (o.sidebarGroup === 'status' || o.sidebarGroup === 'project' || o.sidebarGroup === 'session') out.sidebarGroup = o.sidebarGroup
   if (o.sidebarSort === 'recent' || o.sidebarSort === 'smart' || o.sidebarSort === 'name') out.sidebarSort = o.sidebarSort
-  for (const k of ['keybar', 'optionIsMeta', 'webgl', 'remoteClipboard', 'tapKeyboard', 'chimeBells', 'pinFixedOrder', 'sidebarNestChildren', 'confirmLeave', 'corraldHints'] as const) if (typeof o[k] === 'boolean') out[k] = o[k] as boolean
+  for (const k of ['keybar', 'optionIsMeta', 'webgl', 'remoteClipboard', 'tapKeyboard', 'chimeBells', 'notifyNeeds', 'notifyFailed', 'notifyDone', 'notifyDoneSound', 'notifyBells', 'pinFixedOrder', 'sidebarNestChildren', 'confirmLeave', 'corraldHints'] as const) if (typeof o[k] === 'boolean') out[k] = o[k] as boolean
   if (Array.isArray(o.customKeys) && o.customKeys.length <= maxCustomKeys) {
     const text = (v: unknown, max: number) => typeof v === 'string' && v.trim() !== '' && [...v].length <= max && !controlChars.test(v)
     const keys = o.customKeys.filter((k): k is CustomKey => !!k && typeof k === 'object' && text(k.label, 12) && text(k.keys, 200))
@@ -290,7 +390,7 @@ export async function syncPrefsFromServer(userId: number) {
   if (owner !== userId) {
     resetPrefsSession()
     owner = userId
-    state = readCache(userId)
+    state = { ...readCache(userId), theme: state.theme }
     try {
       localStorage.setItem(LAST, String(userId))
     } catch {
@@ -360,15 +460,76 @@ export function isTermDark(): boolean {
 }
 
 // The browser chrome colour (status bar, tab strip) follows the page, or the
-// terminal while one is open.
+// terminal while one is open. Kept in sync with --chrome-bg for the fixed
+// status-bar band (app.css .status-bar-band) as well as meta[name="theme-color"].
 let chromeOverride: string | null = null
+let chromeRefreshRaf = 0
+let chromeRefreshSeq = 0
+
+export function getChromeColor(): string {
+  return chromeOverride ?? (isDark() ? '#0f1115' : '#ffffff')
+}
+
+function writeThemeColor(c: string) {
+  document.querySelectorAll('meta[name="theme-color"]').forEach((m) => m.setAttribute('content', c))
+}
+
+function nudgeHexColor(c: string): string {
+  const m6 = /^#([0-9a-f]{6})$/i.exec(c.trim())
+  if (m6) {
+    const hex = m6[1]
+    const b = parseInt(hex.slice(4, 6), 16) ^ 1
+    return '#' + hex.slice(0, 4) + b.toString(16).padStart(2, '0')
+  }
+  const m3 = /^#([0-9a-f]{3})$/i.exec(c.trim())
+  if (m3) {
+    const [r, g, b] = m3[1]
+    const nb = parseInt(b + b, 16) ^ 1
+    return '#' + r + r + g + g + nb.toString(16).padStart(2, '0')
+  }
+  return c === '#fffffe' ? '#ffffff' : '#fffffe'
+}
+
+function cancelChromeRefresh() {
+  chromeRefreshSeq++
+  if (chromeRefreshRaf) {
+    if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(chromeRefreshRaf)
+    chromeRefreshRaf = 0
+  }
+}
+
 export function setChromeColor(c: string | null) {
   chromeOverride = c
   paintChrome()
 }
+
+// Re-assert theme-color with a 1-LSB temporary nudge and restore on the next
+// animation frame so iOS Safari / standalone PWAs re-sample the status bar
+// after an overlay scrim closes or the app returns to the foreground.
+export function refreshChromeColor() {
+  cancelChromeRefresh()
+  const c = getChromeColor()
+  document.documentElement.style?.setProperty('--chrome-bg', c)
+  writeThemeColor(nudgeHexColor(c))
+  const token = chromeRefreshSeq
+  if (typeof requestAnimationFrame === 'function') {
+    chromeRefreshRaf = requestAnimationFrame(() => {
+      chromeRefreshRaf = 0
+      if (token !== chromeRefreshSeq) return
+      const cur = getChromeColor()
+      document.documentElement.style?.setProperty('--chrome-bg', cur)
+      writeThemeColor(cur)
+    })
+  } else {
+    writeThemeColor(c)
+  }
+}
+
 function paintChrome() {
-  const c = chromeOverride ?? (isDark() ? '#0f1115' : '#ffffff')
-  document.querySelectorAll('meta[name="theme-color"]').forEach((m) => m.setAttribute('content', c))
+  cancelChromeRefresh()
+  const c = getChromeColor()
+  document.documentElement.style?.setProperty('--chrome-bg', c)
+  writeThemeColor(c)
 }
 
 // (Which theme was last put on: the transitions held off only as it changes.)

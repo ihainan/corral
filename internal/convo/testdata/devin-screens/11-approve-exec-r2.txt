@@ -1,0 +1,13 @@
+⠀⣴⣾⣶⡄⠀⠀⠀⠀
+⠀⠛⠿⠟⠻⣶⣾⣶⡄  Devin CLI
+⠀⣤⣶⣦⣴⠿⢿⠿⠃  v3000.16.11
+⠀⠻⢿⠿⠃⠀⠀⠀⠀
+ Max · 100% remaining (resets in 3d 19h)
+❭ /model
+❭ 请运行 shell 命令 touch approved-by-devin.txt，然后告诉我是否成功。
+ ● Running command
+ └ $ touch approved-by-devin.txt
+❭ Allow       ← ◼◼◼◼ → Once     Exec(touch)
+  Bypass mode
+  Deny
+↑↓ select · ←→ 1-4 scope · e edit · ↵ confirm · esc cancel

@@ -4,6 +4,8 @@ package agent
 
 import (
 	"context"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,7 +16,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/proto"
+	"github.com/ihainan/corral/internal/herdr/wire"
 )
 
 const (
@@ -22,14 +26,14 @@ const (
 
 	// Timings preserved verbatim from convoGated (Claude Code, Codex, agy, and
 	// OpenCode are sensitive to paste/key/screen pacing).
-	gatedPastePause    = 300 * time.Millisecond
-	gatedKeyPause      = 300 * time.Millisecond
-	gatedPalettePause  = 300 * time.Millisecond
-	gatedScreenPause   = 700 * time.Millisecond
-	gatedPollStep      = 100 * time.Millisecond
-	gatedPastedIters   = 47
-	gatedTakenWaitIter = 30
-	gatedTakenChkIter  = 10
+	gatedPastePause = 300 * time.Millisecond
+	gatedKeyPause   = 300 * time.Millisecond
+	gatedPalettePause     = 300 * time.Millisecond
+	gatedScreenPause      = 700 * time.Millisecond
+	gatedPollStep         = 100 * time.Millisecond
+	gatedPastedIters      = 47
+	gatedTakenWaitIter    = 30
+	gatedTakenChkIter     = 10
 )
 
 var (
@@ -143,6 +147,7 @@ func ActionCapForGate(gate string) string {
 		strings.HasPrefix(gate, "creply:"),
 		strings.HasPrefix(gate, "preply:"),
 		strings.HasPrefix(gate, "areply:"),
+		strings.HasPrefix(gate, "dreply:"),
 		strings.HasPrefix(gate, "card:"):
 		return proto.ActionAnswerCard
 	default:
@@ -244,11 +249,14 @@ func allCharsIn(s string, fn func(byte) bool) bool {
 }
 
 type parsedGate struct {
-	gate   string
-	cx     bool
-	cxplan bool
-	oc     string
-	agy    string
+	gate        string
+	cx          bool
+	cxplan      bool
+	oc          string
+	agy         string
+	dv          string
+	menuWant    string
+	menuWantBad bool
 }
 
 func parseGate(raw string) parsedGate {
@@ -276,6 +284,24 @@ func parseGate(raw string) parsedGate {
 	case strings.HasPrefix(g.gate, "areply:"):
 		g.agy = "reply"
 		g.gate = "reply:" + strings.TrimPrefix(g.gate, "areply:")
+	case strings.HasPrefix(g.gate, "dfree:"):
+		g.dv = strings.TrimPrefix(g.gate, "dfree:")
+		g.gate = "free"
+	case strings.HasPrefix(g.gate, "dreply:"):
+		g.dv = "reply"
+		g.gate = "reply:" + strings.TrimPrefix(g.gate, "dreply:")
+	}
+	if strings.HasPrefix(g.gate, "reply:") {
+		rest := strings.TrimPrefix(g.gate, "reply:")
+		if dig, hexTarget, ok := strings.Cut(rest, ":"); ok {
+			g.gate = "reply:" + dig
+			b, err := hex.DecodeString(hexTarget)
+			if err != nil || len(b) == 0 {
+				g.menuWantBad = true
+			} else {
+				g.menuWant = string(b)
+			}
+		}
 	}
 	return g
 }
@@ -319,6 +345,9 @@ type gatedRun struct {
 // Send executes a single gated pane send/key/answer operation.
 func (ps *PaneSender) Send(ctx context.Context, p proto.PaneSendParams) proto.PaneSendResult {
 	pg := parseGate(p.Gate)
+	if pg.menuWantBad {
+		return proto.PaneSendResult{Exit: 4}
+	}
 	rd := p.Read
 	if rd < 0 {
 		rd = 0
@@ -467,7 +496,11 @@ func (r *gatedRun) owner(after bool) {
 	}
 	r.orOK = true
 	r.osStr = strings.TrimRight(string(raw), "\n")
-	r.oVal = claudeOwner(r.osStr, after)
+	want := ""
+	if after && r.cmd1 == '!' && !r.ls.isKeys {
+		want = string(r.p.Text)
+	}
+	r.oVal = claudeOwnerFor(r.osStr, after, want)
 }
 
 func (r *gatedRun) owned(after, typed bool) int {
@@ -611,6 +644,46 @@ func (r *gatedRun) front() bool {
 		} else if agysid != r.p.SID {
 			return false
 		}
+	case "devin":
+		r.kind = "devin"
+		if !loc.dvInter(r.pidStr) {
+			return false
+		}
+		if r.p.SID != zeroSessionID && !isDevinLockID(r.p.SID) {
+			return false
+		}
+		dvs, dvn := "", 0
+		for _, kpid := range loc.listProcPIDs() {
+			if kpid == r.pidStr {
+				continue
+			}
+			kdir := filepath.Join(loc.procRoot, kpid)
+			if !loc.rd.ownedByUID(proto.ReadProc, kdir, loc.uid) {
+				continue
+			}
+			kcomm, ok := loc.readCommRaw(kpid)
+			if !ok || kcomm != "devin" {
+				continue
+			}
+			if loc.ppidOf(kpid) != r.pidStr {
+				continue
+			}
+			dvsid, _, _ := loc.dvFds(kdir)
+			if dvsid == "" {
+				continue
+			}
+			if dvsid != dvs {
+				dvs = dvsid
+				dvn++
+			}
+		}
+		if r.p.SID == zeroSessionID {
+			if dvn != 0 {
+				return false
+			}
+		} else if dvn != 1 || dvs != r.p.SID {
+			return false
+		}
 	default:
 		sessPath := r.clcfg + "/sessions/" + r.pidStr + ".json"
 		raw, err := loc.rd.readFileLimit(proto.ReadAgentLogsClaude, sessPath, 65536)
@@ -712,6 +785,36 @@ func (r *gatedRun) waiting() {
 			return
 		}
 		if d == r.pg.agy {
+			r.st = "idle"
+		} else {
+			r.st = "draft"
+		}
+		return
+	}
+	if r.pg.dv != "" {
+		r.st, r.wf = "title-unread", ""
+		raw, ok := r.readPlainScreen(r.pg.dv != "reply")
+		if !ok {
+			return
+		}
+		dvs := strings.TrimRight(string(raw), "\n")
+		if dvs == "" {
+			return
+		}
+		d, hasBox := devinBoxDigest(dvs)
+		if r.pg.dv == "reply" {
+			if !hasBox {
+				r.st, r.wf = "waiting", "permission prompt"
+			} else {
+				r.st = "idle"
+			}
+			return
+		}
+		r.st = "waiting"
+		if !hasBox {
+			return
+		}
+		if d == r.pg.dv {
 			r.st = "idle"
 		} else {
 			r.st = "draft"
@@ -832,6 +935,14 @@ func (r *gatedRun) checkInitialGate() int {
 		if lookDigest(raw) != strings.TrimPrefix(g, "look:") {
 			return 10
 		}
+	case strings.HasPrefix(g, "rawlook:"):
+		raw, ok := r.readANSIScreen(false)
+		if !ok || len(raw) == 0 {
+			return 10
+		}
+		if rawLookDigest(raw) != strings.TrimPrefix(g, "rawlook:") {
+			return 10
+		}
 	case strings.HasPrefix(g, "reply:"):
 		if r.st != "waiting" {
 			return 9
@@ -872,7 +983,7 @@ func (r *gatedRun) boxRead() (string, bool) {
 		return "", false
 	}
 	bs := strings.TrimRight(string(raw), "\n")
-	txt, _ := claudeBoxText(bs)
+	txt, _ := claudeBoxTextFor(bs, r.cmd1 == '!')
 	return txt, true
 }
 
@@ -891,7 +1002,7 @@ func (r *gatedRun) boxBefore() {
 	}
 	r.b0, _ = claudeBoxText(r.osStr)
 	r.cc = true
-	if r.b0 != "" && !r.ls.haspic {
+	if r.b0 != "" && !r.ls.haspic && r.cmd1 != '!' {
 		bs0 := claudeBoxSqueeze(r.b0)
 		bsw := claudeBoxSqueeze(string(r.p.Text))
 		if bs0 != "" && bs0 == bsw {
@@ -1026,6 +1137,54 @@ func (r *gatedRun) nextBufName() string {
 	return fmt.Sprintf("corral-send-%d-%d", os.Getpid(), r.ps.bufSeq.Add(1))
 }
 
+var errMenuNotInFront = errors.New("pane agent not in front")
+
+// sendReplyMenuEnter routes every approval/choice-menu Enter through the single
+// unified convo.PressMenuEnterFor verifier: re-checks front process, re-reads
+// the live screen, verifies the highlighted item's exact name + scope matches
+// r.pg.menuWant (never allowing an empty target), and only then invokes
+// sendEnter.
+func (r *gatedRun) sendReplyMenuEnter(moved bool, sendEnter func(context.Context) error) int {
+	agentKind := ""
+	switch {
+	case r.pg.dv == "reply":
+		agentKind = "devin"
+	case r.pg.cx || r.pg.cxplan:
+		agentKind = "codex"
+	case r.pg.agy == "reply":
+		agentKind = "agy"
+	}
+	err := convo.PressMenuEnterFor(
+		r.ctx,
+		agentKind,
+		r.pg.menuWant,
+		moved,
+		func(ctx context.Context) (string, error) {
+			if !r.front() {
+				return "", errMenuNotInFront
+			}
+			raw, ok := r.readPlainScreen(false)
+			if !ok {
+				return "", convo.ErrMenuUnreadable
+			}
+			return string(raw), nil
+		},
+		sendEnter,
+	)
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, errMenuNotInFront):
+		return 3
+	case errors.Is(err, convo.ErrMenuUnreadable):
+		return 21
+	case errors.Is(err, convo.ErrMenuChanged):
+		return 20
+	default:
+		return 6
+	}
+}
+
 func (r *gatedRun) runTmux() proto.PaneSendResult {
 	rawSess, err := r.ps.tmux.QueryPaneSessionName(r.ctx, r.p.Pane)
 	if err != nil || strings.TrimRight(string(rawSess), "\n") != r.p.Session {
@@ -1039,6 +1198,7 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 		if len(r.p.Keys) > 0 {
 			r.typing = true
 		}
+		moved := false
 		for _, k := range r.p.Keys {
 			if k == "pause" {
 				if !r.sleep(gatedKeyPause) {
@@ -1046,9 +1206,19 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 				}
 				continue
 			}
+			if strings.HasPrefix(r.pg.gate, "reply:") && (k == "Enter" || k == "enter") {
+				if code := r.sendReplyMenuEnter(moved, func(ctx context.Context) error {
+					return r.ps.tmux.SendKey(ctx, r.actionCap, r.p.Pane, k)
+				}); code != 0 {
+					return proto.PaneSendResult{Exit: code}
+				}
+				moved = true
+				continue
+			}
 			if err := r.ps.tmux.SendKey(r.ctx, r.actionCap, r.p.Pane, k); err != nil {
 				return proto.PaneSendResult{Exit: 6}
 			}
+			moved = true
 		}
 		out, rc := r.readFinalScreen()
 		return proto.PaneSendResult{Exit: rc, Out: out}
@@ -1136,20 +1306,48 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 		if len(r.p.Keys) > 0 {
 			r.typing = true
 		}
+		moved := false
 		for _, k := range r.p.Keys {
 			if k == "pause" {
 				if !r.sleep(gatedKeyPause) {
 					return proto.PaneSendResult{Exit: 6}
 				}
-			} else if k == "shift+tab" {
+				continue
+			}
+			if strings.HasPrefix(r.pg.gate, "reply:") && (k == "enter" || k == "Enter") {
+				if code := r.sendReplyMenuEnter(moved, func(ctx context.Context) error {
+					return r.ps.herdr.SendKeys(ctx, r.actionCap, r.p.Socket, r.p.Pane, []string{k})
+				}); code != 0 {
+					return proto.PaneSendResult{Exit: code}
+				}
+				moved = true
+				continue
+			}
+			if k == "shift+tab" {
 				if err := r.ps.herdr.SendText(r.ctx, r.actionCap, r.p.Socket, r.p.Pane, "\x1b[Z"); err != nil {
 					return proto.PaneSendResult{Exit: 6}
+				}
+			} else if k == "alt+enter" {
+				if err := r.ps.herdr.SendKeys(r.ctx, r.actionCap, r.p.Socket, r.p.Pane, []string{"alt+enter"}); err != nil {
+					// Fallback to ESC+CR ONLY when herdr explicitly rejected the key name
+					// before execution (unsupported/invalid key); transport/timeout/unknown
+					// errors are uncertain and MUST NOT resend.
+					if !isHerdrUnsupportedKeyErr(err) {
+						return proto.PaneSendResult{Exit: 6}
+					}
+					if !r.front() {
+						return proto.PaneSendResult{Exit: 3}
+					}
+					if err2 := r.ps.herdr.SendText(r.ctx, r.actionCap, r.p.Socket, r.p.Pane, "\x1b\r"); err2 != nil {
+						return proto.PaneSendResult{Exit: 6}
+					}
 				}
 			} else {
 				if err := r.ps.herdr.SendKeys(r.ctx, r.actionCap, r.p.Socket, r.p.Pane, []string{k}); err != nil {
 					return proto.PaneSendResult{Exit: 6}
 				}
 			}
+			moved = true
 		}
 		out, rc := r.readFinalScreen()
 		return proto.PaneSendResult{Exit: rc, Out: out}
@@ -1215,4 +1413,20 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 	}
 	out, rc := r.readFinalScreen()
 	return proto.PaneSendResult{Exit: rc, Out: out}
+}
+
+// isHerdrUnsupportedKeyErr reports whether err is an explicit herdr API
+// rejection proving the named key was unsupported and NOT delivered to the
+// pane. Any transport, timeout, or unknown error returns false so callers never
+// blindly resend a key whose delivery is uncertain.
+func isHerdrUnsupportedKeyErr(err error) bool {
+	var apiErr *wire.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(apiErr.Code)) {
+	case "invalid_key", "unsupported_key", "unknown_key":
+		return true
+	}
+	return false
 }

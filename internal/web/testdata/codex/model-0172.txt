@@ -1,0 +1,48 @@
+╭─────────────────────────────────────────────────╮
+│ ✨ Update available! 0.172.0 -> 0.173.0         │
+│ Run npm install -g @openai/codex to update.     │
+│                                                 │
+│ See full release notes:                         │
+│ https://github.com/openai/codex/releases/latest │
+╰─────────────────────────────────────────────────╯
+
+
+  >_ OpenAI Codex (v0.172.0)
+     ~/proj
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  Select Model and Effort
+
+
+  1. GPT-6.2-Sol            Fast, go-to model for coding and everyday work.
+  2. GPT-6.2-Astra          Our most capable model for complex coding and professional work.
+  3. GPT-6.1 Terra          Efficient model that excels at visual understanding and computer use.
+› 4. GPT-6.1-Sol (current)  Previous generation model for coding and everyday work.
+  5. GPT-6-Astra            Previous generation model for complex coding and professional work.
+  6. GPT-6-Sol              Legacy model for coding and everyday work.
+  7. GPT-6-Luna             Fast and affordable model for easier tasks.
+  8. GPT-5.6-Sol            Legacy model for coding and everyday work.
+↓
+  enter select · esc back

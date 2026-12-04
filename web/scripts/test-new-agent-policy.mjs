@@ -1,0 +1,379 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import ts from 'typescript'
+
+const srcPath = fileURLToPath(new URL('../src/terminal/newAgentPolicy.ts', import.meta.url))
+const src = readFileSync(srcPath, 'utf8')
+const { outputText } = ts.transpileModule(src, {
+  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+})
+const {
+  STARTABLE_AGENT_KINDS,
+  resolveHostAgentKinds,
+  pickDefaultAgentKind,
+  readLastKindForHost,
+  writeLastKindForHost,
+  agentSupportsStartupModel,
+  isValidStartupModel,
+  resolveProvisionalEntry,
+} = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
+
+const tabPolicySrc = readFileSync(fileURLToPath(new URL('../src/terminal/agentTabPolicy.ts', import.meta.url)), 'utf8')
+const tabPolicyOut = ts.transpileModule(tabPolicySrc, {
+  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+}).outputText
+const { openAgentTab } = await import(
+  `data:text/javascript;base64,${Buffer.from(tabPolicyOut).toString('base64')}`
+)
+
+// 1. Host agent kind filtering:
+// - Unknown / old cached data / empty map / all-unknown -> show all 5 kinds.
+for (const agents of [
+  undefined,
+  null,
+  {},
+  { claude: 'unknown', codex: 'unknown', opencode: 'unknown', agy: 'unknown', devin: 'unknown' },
+]) {
+  assert.deepEqual(resolveHostAgentKinds(agents), {
+    kinds: [...STARTABLE_AGENT_KINDS],
+    known: false,
+  })
+}
+
+// - Known detection filters strictly to installed kinds in canonical order (pi excluded).
+assert.deepEqual(
+  resolveHostAgentKinds({
+    devin: 'installed',
+    codex: 'installed',
+    claude: 'missing',
+    opencode: 'missing',
+    agy: 'missing',
+    pi: 'installed',
+  }),
+  { kinds: ['codex', 'devin'], known: true },
+)
+
+// - None installed -> empty kinds with known: true (UI renders explanation instead of empty list).
+assert.deepEqual(
+  resolveHostAgentKinds({
+    claude: 'missing',
+    codex: 'missing',
+    opencode: 'missing',
+    agy: 'missing',
+    devin: 'missing',
+    pi: 'missing',
+  }),
+  { kinds: [], known: true },
+)
+
+// 2. Default kind selection rules:
+// - Uses last kind for host when installed.
+assert.equal(pickDefaultAgentKind(['claude', 'codex', 'devin'], 'devin'), 'devin')
+assert.equal(pickDefaultAgentKind(['codex', 'opencode'], 'opencode'), 'opencode')
+
+// - Falls back to canonical order (claude -> codex -> opencode -> agy -> devin) when last kind is missing or unset.
+assert.equal(pickDefaultAgentKind(['claude', 'codex'], 'devin'), 'claude')
+assert.equal(pickDefaultAgentKind(['codex', 'agy', 'devin'], null), 'codex')
+assert.equal(pickDefaultAgentKind(['opencode', 'devin'], 'claude'), 'opencode')
+assert.equal(pickDefaultAgentKind(['agy', 'devin'], undefined), 'agy')
+assert.equal(pickDefaultAgentKind(['devin'], undefined), 'devin')
+assert.equal(pickDefaultAgentKind([], 'claude'), null)
+
+// 3. Per-host last-used kind storage (different hosts keep separate defaults).
+const mem = new Map()
+const store = {
+  get: (k) => mem.get(k) ?? null,
+  set: (k, v) => mem.set(k, v),
+}
+assert.equal(readLastKindForHost(store, 1), null)
+writeLastKindForHost(store, 1, 'codex')
+writeLastKindForHost(store, 2, 'devin')
+assert.equal(readLastKindForHost(store, 1), 'codex')
+assert.equal(readLastKindForHost(store, 2), 'devin')
+assert.equal(readLastKindForHost(store, 3), null)
+// Host 1 picks codex; host 2 (if devin uninstalled, only claude+agy) falls back to claude; host 3 defaults to claude.
+assert.equal(pickDefaultAgentKind(['claude', 'codex', 'devin'], readLastKindForHost(store, 1)), 'codex')
+assert.equal(pickDefaultAgentKind(['claude', 'agy'], readLastKindForHost(store, 2)), 'claude')
+assert.equal(pickDefaultAgentKind(['claude', 'codex', 'devin'], readLastKindForHost(store, 3)), 'claude')
+
+// 4. Model field support and validation.
+for (const k of STARTABLE_AGENT_KINDS) {
+  assert.equal(agentSupportsStartupModel(k), true, `expected ${k} to support startup model`)
+}
+assert.equal(agentSupportsStartupModel(null), false)
+for (const ok of ['', 'opus', 'opus[1m]', 'claude-opus-5-5', 'gpt-5.3-codex', 'opencode-go/deepseek-v4-pro', 'gemini-4-neon-high', 'swe-2-high']) {
+  assert.equal(isValidStartupModel(ok), true, `valid model rejected: ${ok}`)
+}
+for (const bad of ['-m', '--evil', 'opus; rm -rf /', 'gpt$(id)', 'gpt`id`', 'a | b', 'Opus 5.5', 'a\nb']) {
+  assert.equal(isValidStartupModel(bad), false, `invalid model accepted: ${bad}`)
+}
+
+// 5. Starting a new agent while another agent is already open switches immediately
+//    to the new pane (pinned tab + provisional entry before herdr/sessions catches up).
+{
+  const sess = { id: 'sess1', host_id: 1, persistence: 'herdr', mux_session: 'corraltest' }
+  const existingEntry = { key: '1|corraltest|w1:p1', s: sess, pane: 'w1:p1' }
+  const initialTabs = [{ id: 'tab-1', key: existingEntry.key, s: sess.id, pane: 'w1:p1' }]
+  let seq = 1
+  const newKey = '1|corraltest|w2:p1'
+  const arriving = {
+    s: sess,
+    pane: 'w2:p1',
+    key: newKey,
+    until: Date.now() + 30000,
+    openInSplit: false,
+    kind: 'opencode',
+    label: 'proj',
+    dir: '~/proj',
+  }
+  const tabRes = openAgentTab(
+    initialTabs,
+    'tab-1',
+    { key: newKey, s: sess.id, pane: 'w2:p1' },
+    'pinned',
+    () => `tab-${++seq}`,
+    new Set([existingEntry.key]),
+  )
+  assert.equal(tabRes.tabs.length, 2, 'new agent opens a new pinned tab alongside the previously open agent')
+  assert.equal(tabRes.front, 'tab-2', 'front tab switches immediately to the newly started agent')
+  assert.equal(tabRes.tabs[1].key, newKey)
+
+  // Before entries includes w2:p1, picked is undefined -> provisional entry resolves immediately.
+  const pick = { s: sess.id, pane: 'w2:p1', key: newKey }
+  const prov = resolveProvisionalEntry(pick, undefined, arriving)
+  assert.deepEqual(prov, { key: newKey, s: sess, pane: 'w2:p1' })
+
+  // If user switches back to the old agent tab while arriving, provisional does NOT hijack it.
+  assert.equal(resolveProvisionalEntry({ s: sess.id, pane: 'w1:p1', key: existingEntry.key }, existingEntry, arriving), undefined)
+  assert.equal(resolveProvisionalEntry({ s: sess.id, pane: 'w1:p1', key: existingEntry.key }, undefined, arriving), undefined)
+
+  // Once entries includes w2:p1 (picked is defined), provisional steps aside cleanly.
+  const realEntry = { key: newKey, s: sess, pane: 'w2:p1' }
+  assert.equal(resolveProvisionalEntry(pick, realEntry, arriving), undefined)
+}
+
+// 6. Static wiring checks on NewAgentDialog, AgentsChat, i18n, and responsive/touch CSS.
+const newAgentTsx = readFileSync(fileURLToPath(new URL('../src/terminal/newAgent.tsx', import.meta.url)), 'utf8')
+const agentsChatTsx = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx', import.meta.url)), 'utf8')
+const i18nTs = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
+const termCss = readFileSync(fileURLToPath(new URL('../src/styles/terminal.css', import.meta.url)), 'utf8')
+
+assert.match(newAgentTsx, /resolveHostAgentKinds/)
+assert.match(newAgentTsx, /pickDefaultAgentKind/)
+assert.match(newAgentTsx, /writeLastKindForHost/)
+assert.match(newAgentTsx, /agent-models\?kind=/)
+assert.match(newAgentTsx, /newAgent\.noneInstalled/)
+assert.match(newAgentTsx, /newAgent\.modelDefault/)
+assert.match(agentsChatTsx, /resolveProvisionalEntry\(pick, picked, arriving\)/)
+assert.match(agentsChatTsx, /choose\(existing \?\? \{ key, s, pane: pane \|\| undefined \}, 'tab'\)/)
+assert.match(i18nTs, /'newAgent\.noneInstalled':/)
+assert.match(i18nTs, /'newAgent\.modelDefault': '默认（由智能体决定）'/)
+assert.match(i18nTs, /'newAgent\.modelDefault': 'Default \(agent decides\)'/)
+assert.match(i18nTs, /'convo\.startingAgent':/)
+assert.match(termCss, /\.new-agent-kinds \{\s*display: grid;\s*grid-auto-flow: column;\s*grid-auto-columns: minmax\(0, 1fr\);/)
+assert.match(termCss, /@container new-agent \(max-width: 459\.98px\) \{[\s\S]*?\.new-agent-kinds button:last-child:nth-child\(odd\) \{\s*grid-column: 1 \/ -1;/)
+assert.doesNotMatch(termCss, /\.new-agent-kinds button > span \{[^}]*text-overflow:\s*ellipsis/)
+assert.doesNotMatch(termCss, /\.new-agent-kind-name \{[^}]*text-overflow:\s*ellipsis/)
+assert.match(termCss, /\.new-agent-kinds button, \.new-agent-more-toggle \{ min-height: 44px; \}/)
+assert.match(newAgentTsx, /role="radiogroup"/)
+assert.match(newAgentTsx, /role="radio"/)
+assert.match(newAgentTsx, /tabIndex=\{tabbable \? 0 : -1\}/)
+assert.match(newAgentTsx, /e\.key === 'ArrowRight' \|\| e\.key === 'ArrowDown'/)
+assert.match(agentsChatTsx, /agents\.onlyMineAria/)
+assert.match(agentsChatTsx, /agents\.onlyMineCount/)
+assert.match(i18nTs, /'agents\.onlyMineCount': '待处理 \{n\}'/)
+assert.match(i18nTs, /'agents\.onlyMineCount': 'Waiting \{n\}'/)
+assert.match(i18nTs, /'agents\.onlyMineAria': '只看待处理的智能体（\{n\} 个）'/)
+
+// 7. Regression guards for code-review items:
+// - NewAgentDialog model reset/fetch effect depends on stable sessId/sessHostId, not the polled sess object.
+assert.match(newAgentTsx, /const sessId = sess\?\.id/)
+assert.match(newAgentTsx, /const sessHostId = sess\?\.host_id/)
+assert.match(newAgentTsx, /\}, \[tab, sessId, sessHostId, kind, noneInstalled\]\)/)
+// - Closing a newly started provisional tab cancels `arriving` so polling never re-opens it.
+assert.match(agentsChatTsx, /setArriving\(\(a\) => \(a && closedKeys\.has\(a\.key\) \? null : a\)\)/)
+assert.match(agentsChatTsx, /setArriving\(\(a\) => \(a && a\.key === key \? null : a\)\)/)
+// - Stuck OpenCode picker reports explicit error instead of claiming exit.
+assert.match(agentsChatTsx, /if \(e\.code === 'opencode_picker_open'\) return t\('convo\.err\.opencodePickerOpen'\)/)
+assert.match(i18nTs, /'convo\.err\.opencodePickerOpen':/)
+// - NewAgentDialog keeps dialog open on failure, displays prominent Chinese error alert,
+//   and preserves idempotency key on network/timeout/unknown/in_progress while resetting on clean retries.
+assert.match(newAgentTsx, /busy=\{busy\} className="new-agent-dialog"/)
+assert.match(newAgentTsx, /className="err new-agent-err" role="alert"/)
+assert.match(newAgentTsx, /newAgent\.shellNotReady/)
+assert.match(newAgentTsx, /newAgent\.herdrNoAnswer/)
+assert.match(newAgentTsx, /err\.code === 'network'\s*\|\|\s*err\.code === 'aborted'\s*\|\|\s*err\.code === 'unknown'\s*\|\|\s*err\.code === 'in_progress'/)
+assert.match(newAgentTsx, /if \(!keepKey\) \{\s*keyFor\.sig = ''/)
+assert.match(i18nTs, /'newAgent\.shellNotReady':/)
+assert.match(i18nTs, /'newAgent\.herdrNoAnswer':/)
+assert.match(i18nTs, /'newAgent\.sshBusy':/)
+
+// 8. Rules-of-Hooks guard for NewAgentDialog:
+// (a) AST check: every React hook call in NewAgentDialog must appear before the first early return.
+{
+  const sf = ts.createSourceFile('newAgent.tsx', newAgentTsx, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+  let fnNode = null
+  const findFn = (node) => {
+    if (ts.isFunctionDeclaration(node) && node.name?.text === 'NewAgentDialog') {
+      fnNode = node
+      return
+    }
+    ts.forEachChild(node, findFn)
+  }
+  findFn(sf)
+  assert.ok(fnNode?.body, 'expected NewAgentDialog function body')
+
+  let firstReturnPos = Infinity
+  const findFirstReturn = (node) => {
+    if (node !== fnNode && (ts.isFunctionLike(node))) return
+    if (ts.isReturnStatement(node) && node.pos < firstReturnPos) firstReturnPos = node.pos
+    ts.forEachChild(node, findFirstReturn)
+  }
+  findFirstReturn(fnNode.body)
+  assert.ok(Number.isFinite(firstReturnPos), 'expected return statement inside NewAgentDialog')
+
+  const lateHooks = []
+  const findHooks = (node) => {
+    if (node !== fnNode && ts.isFunctionLike(node)) return
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && /^use[A-Z]/.test(node.expression.text)) {
+      if (node.pos > firstReturnPos) {
+        const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
+        lateHooks.push(`${node.expression.text} at line ${line}`)
+      }
+    }
+    ts.forEachChild(node, findHooks)
+  }
+  findHooks(fnNode.body)
+  assert.deepEqual(lateHooks, [], `NewAgentDialog has hooks after an early return: ${lateHooks.join(', ')}`)
+}
+
+// (b) Behavioral test: rendering NewAgentDialog on a host with no session and clicking
+// "choose other host" switches to the main form without changing hook count.
+{
+  const patchedNewAgent = newAgentTsx
+    .replace(/^import \{[^}]+\} from 'react'\r?\n/m, 'const { useEffect, useMemo, useRef, useState } = globalThis.__naReact;\n')
+    .replace(/^import \{[^}]+\} from 'lucide-react'\r?\n/m, 'const Bot = () => null, Check = () => null, ChevronDown = () => null, Download = () => null, Folder = () => null, GitFork = () => null, History = () => null, Search = () => null, X = () => null;\n')
+    .replace(/^import \{[^}]+\} from '\.\.\/api'\r?\n/m, 'const api = async () => ({}), ApiError = class extends Error {}, errorText = (e) => String(e);\n')
+    .replace(/^import \{ t \} from '\.\.\/i18n'\r?\n/m, 'const t = (k) => k;\n')
+    .replace(/^import \{ Dialog \} from '\.\.\/components\/ui'\r?\n/m, 'const Dialog = ({ children }) => children;\n')
+    .replace(/^import \{ HerdrInstallDialog \} from '\.\.\/components\/HerdrInstallDialog'\r?\n/m, 'const HerdrInstallDialog = () => null;\n')
+    .replace(/^import \{ local \} from '\.\.\/storage'\r?\n/m, 'const local = { get: () => null, set: () => {} };\n')
+    .replace(/^import \{ AgentGlyph \} from '\.\/agentIcons'\r?\n/m, 'const AgentGlyph = () => null;\n')
+    .replace(/^import \{[\s\S]*?\} from '\.\/newAgentPolicy'\r?\n/m, 'const { agentSupportsStartupModel, isValidStartupModel, pickDefaultAgentKind, readLastKindForHost, resolveHostAgentKinds, STARTABLE_AGENT_KINDS, writeLastKindForHost } = globalThis.__naPolicy;\n')
+    .replace(/^import \{ normalizeSendText \} from '\.\/sendText'\r?\n/m, 'const normalizeSendText = (s) => s;\n')
+    .replace(/^import \{ resolveInitialAgentSession \} from '\.\.\/paletteLogic'\r?\n/m, 'const resolveInitialAgentSession = (sessions, initialId, hostId) => { if (hostId !== undefined) { const m = sessions.find((s) => s.host_id === hostId); return { sessionId: m ? m.id : "", requestedHostMissing: !m }; } return { sessionId: initialId || sessions[0]?.id || "", requestedHostMissing: false }; };\n')
+
+  const naOut = ts.transpileModule(patchedNewAgent, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React },
+  }).outputText
+
+  const slots = []
+  let cursor = 0
+  let prevCount = null
+  const bump = (kind) => {
+    const i = cursor++
+    if (prevCount !== null) {
+      if (i >= prevCount) throw new Error('Rendered more hooks than during the previous render.')
+      if (slots[i].kind !== kind) throw new Error(`Hook order changed at slot ${i}: ${slots[i].kind} -> ${kind}`)
+    }
+    return i
+  }
+  globalThis.React = {
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+    Fragment: Symbol('Fragment'),
+  }
+  globalThis.__naReact = {
+    useState: (init) => {
+      const i = bump('useState')
+      if (!slots[i]) slots[i] = { kind: 'useState', value: typeof init === 'function' ? init() : init }
+      const set = (next) => {
+        slots[i].value = typeof next === 'function' ? next(slots[i].value) : next
+      }
+      return [slots[i].value, set]
+    },
+    useRef: (init) => {
+      const i = bump('useRef')
+      if (!slots[i]) slots[i] = { kind: 'useRef', value: { current: init } }
+      return slots[i].value
+    },
+    useMemo: (fn, deps) => {
+      const i = bump('useMemo')
+      const prev = slots[i]
+      if (!prev || !deps || deps.length !== prev.deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]))) {
+        slots[i] = { kind: 'useMemo', deps: deps ?? [], value: fn() }
+      }
+      return slots[i].value
+    },
+    useEffect: (_fn, deps) => {
+      const i = bump('useEffect')
+      slots[i] = { kind: 'useEffect', deps }
+    },
+  }
+  globalThis.__naPolicy = {
+    agentSupportsStartupModel,
+    isValidStartupModel,
+    pickDefaultAgentKind,
+    readLastKindForHost,
+    resolveHostAgentKinds,
+    STARTABLE_AGENT_KINDS,
+    writeLastKindForHost,
+  }
+
+  const { NewAgentDialog } = await import(`data:text/javascript;base64,${Buffer.from(naOut).toString('base64')}`)
+
+  const findEl = (node, pred) => {
+    if (!node || typeof node !== 'object') return null
+    if (Array.isArray(node)) {
+      for (const x of node) {
+        const hit = findEl(x, pred)
+        if (hit) return hit
+      }
+      return null
+    }
+    if (pred(node)) return node
+    return findEl(node.props?.children, pred) || findEl(node.children, pred)
+  }
+
+  const renderOnce = (props) => {
+    cursor = 0
+    const tree = NewAgentDialog(props)
+    if (prevCount !== null && cursor !== prevCount) {
+      throw new Error(`Rendered fewer hooks than expected (${cursor} vs ${prevCount}).`)
+    }
+    prevCount = cursor
+    return tree
+  }
+
+  const otherSess = {
+    id: 's-101',
+    host_id: 101,
+    host_name: '101',
+    state: 'running',
+    persistence: 'herdr',
+    meta: { t: 'herdr', workspaces: [] },
+  }
+  const props = {
+    sessions: [otherSess],
+    initialHostId: 999,
+    initialHostName: 'empty-host',
+    onDone: () => {},
+    onClose: () => {},
+  }
+
+  // First render: requested host 999 has no session -> renders the "no session on host" dialog.
+  const firstTree = renderOnce(props)
+  const chooseOtherBtn = findEl(
+    firstTree,
+    (n) => n.type === 'button' && JSON.stringify(n.children).includes('newAgent.chooseOtherHost'),
+  )
+  assert.ok(chooseOtherBtn, 'expected "choose other host" button on missing-host branch')
+
+  // Click "choose other host" -> clears hostLock and selects s-101, then re-render.
+  chooseOtherBtn.props.onClick()
+  const secondTree = renderOnce(props)
+  const radioGroup = findEl(secondTree, (n) => n.props?.role === 'radiogroup' && n.props?.className === 'new-agent-kinds')
+  assert.ok(radioGroup, 'expected card radiogroup after switching from missing-host branch to available session')
+}
+
+console.log('new agent policy tests: ok')

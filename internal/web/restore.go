@@ -236,7 +236,7 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 	if t.IdleSince == 0 {
 		idle = time.Unix(t.AliveAt, 0)
 	}
-	if now.Sub(idle) > s.cfg.DetachTimeout {
+	if now.Sub(idle) > s.sysSettings.DetachTimeout() {
 		drop("skipped:idle")
 		return
 	}
@@ -245,7 +245,7 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 			out.outcome = "gone" // (this gateway's own: recorded after the records were read)
 			return
 		}
-		if rs.HostConfig == t.HostConfig && rs.Persistence == t.Kind && sameMux(sessionKind(t.Kind), rs.Info().MuxSession, t.Name) {
+		if rs.HostConfig == t.HostConfig && rs.CurrentPersistence() == t.Kind && sameMux(sessionKind(t.Kind), rs.Info().MuxSession, t.Name) {
 			// (Its record took this one's place as it was opened: not reached.)
 			if _, err := s.store.OpenTabByID(ctx, t.OwnerID, rs.ID); err == nil {
 				drop("reused")
@@ -474,8 +474,11 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 		out.outcome = "cancelled:revoked"
 		return
 	}
-	if sess.Persistence == store.PersistHerdr {
+	if sess.CurrentPersistence() == store.PersistHerdr {
 		go s.watchHerdr(sess, h)
+	}
+	if sess.CurrentPersistence() == store.PersistTmux {
+		s.bindTmuxSessionIDOnAttach(parent, sess)
 	}
 	{
 		fp := ""

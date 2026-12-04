@@ -1,0 +1,66 @@
+[
+  {
+    "name": "claude-narrow-60-permanent-allow",
+    "agent": "claude",
+    "file": "claude-narrow-60-permanent-allow.txt",
+    "selected": 0,
+    "labels": [
+      "Yes",
+      "Yes, and always allow access to /home/demo/projects/corral-gateway/internal/web/ handlers/very-long-workspace-subdir/extra-nested- directory-level/target-config-folder/subpath from this project (permanent rule for all future commands in this directory)",
+      "No"
+    ]
+  },
+  {
+    "name": "codex-narrow-60-wrapped-hyphen",
+    "agent": "codex",
+    "file": "codex-narrow-60-wrapped-hyphen.txt",
+    "selected": 0,
+    "labels": [
+      "Yes, proceed (y)",
+      "Yes, and don't ask again for commands that start with `touch /home/demo/projects/corral-gateway/very-long-service-name/internal/pkg/sub-module/made-by-codex-narrow-test.txt` in this workspace permanently (p)",
+      "No, and tell Codex what to do differently (esc)"
+    ]
+  },
+  {
+    "name": "agy-narrow-60-col0-wrap",
+    "agent": "agy",
+    "file": "agy-narrow-60-col0-wrap.txt",
+    "selected": 0,
+    "labels": [
+      "Yes",
+      "Yes, and always allow for commands that start with 'touch /home/demo/projects/corral-gateway/internal/web/ handlers/very-long-workspace-subdir/extra-nested- directory-level/target-config-folder/agy-narrow-60.txt' in this workspace",
+      "No"
+    ]
+  },
+  {
+    "name": "agy-boxed-trust",
+    "agent": "agy",
+    "file": "agy-boxed-trust.txt",
+    "selected": 0,
+    "labels": [
+      "Yes, I trust this folder",
+      "No, exit"
+    ]
+  },
+  {
+    "name": "codex-0.172-trust-after",
+    "agent": "codex",
+    "file": "../../../web/testdata/trust-screens/codex-0.172-trust-after.txt",
+    "selected": 0,
+    "labels": [
+      "Trust and continue",
+      "Back to Agent Command Center"
+    ]
+  },
+  {
+    "name": "devin-3000.16.11-approval",
+    "agent": "devin",
+    "file": "../devin-screens/11-approve-exec-r2.txt",
+    "selected": 0,
+    "labels": [
+      "Allow",
+      "Bypass mode",
+      "Deny"
+    ]
+  }
+]

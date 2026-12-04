@@ -107,7 +107,7 @@ func TestOldRecordingsArePruned(t *testing.T) {
 		t.Fatal("a fresh recording was pruned")
 	}
 	old := time.Now().AddDate(0, 0, -31).Unix()
-	if err := h.store.SetRecordingStart(t.Context(), id, old); err != nil {
+	if err := h.store.SetRecordingEnd(t.Context(), id, old); err != nil {
 		t.Fatal(err)
 	}
 	h.srv.pruneRecordingsOnce()
@@ -117,6 +117,76 @@ func TestOldRecordingsArePruned(t *testing.T) {
 	if _, err := os.Stat(h.srv.recordingPath(id)); !os.IsNotExist(err) {
 		t.Fatal("old file kept")
 	}
+}
+
+func TestRecordingRetentionPrunesByEndTime(t *testing.T) {
+	h := newHarness(t, withRecording(t))
+	admin := h.admin()
+	srv := h.sshServer(t.TempDir())
+
+	// Shorten retention to 1 day via system settings.
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{SettingRecordingDays: 1},
+	}), 200, "set recording_days=1")
+
+	openRec := func() string {
+		r := admin.do("POST", "/api/sessions", map[string]any{"host_id": h.hostFor(admin, srv.Addr.Port)})
+		mustStatus(t, r, 201, "open session")
+		return r.json()["id"].(string)
+	}
+
+	// 1. Long-running session started 2 days ago and still recording (ended_at == 0): must NOT be pruned.
+	liveID := openRec()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := h.store.RecordingByID(t.Context(), liveID); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("live recording row never created")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	twoDaysAgo := time.Now().AddDate(0, 0, -2).Unix()
+	if err := h.store.SetRecordingStart(t.Context(), liveID, twoDaysAgo); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Recording started 2 days ago but ended just now: must NOT be pruned.
+	justEndedID := openRec()
+	mustStatus(t, admin.do("DELETE", "/api/sessions/"+justEndedID, nil), 200, "close just-ended")
+	waitFinished(t, h, justEndedID)
+	if err := h.store.SetRecordingStart(t.Context(), justEndedID, twoDaysAgo); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Recording ended 2 days ago: MUST be pruned.
+	expiredID := openRec()
+	mustStatus(t, admin.do("DELETE", "/api/sessions/"+expiredID, nil), 200, "close expired")
+	waitFinished(t, h, expiredID)
+	threeDaysAgo := time.Now().AddDate(0, 0, -3).Unix()
+	if err := h.store.SetRecordingStart(t.Context(), expiredID, threeDaysAgo); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.SetRecordingEnd(t.Context(), expiredID, twoDaysAgo); err != nil {
+		t.Fatal(err)
+	}
+
+	h.srv.pruneRecordingsOnce()
+
+	if _, err := h.store.RecordingByID(t.Context(), liveID); err != nil {
+		t.Fatalf("still-recording session was pruned: %v", err)
+	}
+	if _, err := h.store.RecordingByID(t.Context(), justEndedID); err != nil {
+		t.Fatalf("recently-ended recording started 2d ago was pruned: %v", err)
+	}
+	if _, err := h.store.RecordingByID(t.Context(), expiredID); err == nil {
+		t.Fatal("recording ended 2d ago was not pruned")
+	}
+
+	// Clean up live session before test teardown.
+	mustStatus(t, admin.do("DELETE", "/api/sessions/"+liveID, nil), 200, "close live")
+	waitFinished(t, h, liveID)
 }
 
 func TestShutdownCompletesRecordings(t *testing.T) {

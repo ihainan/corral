@@ -3,10 +3,13 @@ package web
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"log/slog"
 	"path"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ihainan/corral/internal/herdr"
@@ -289,14 +292,14 @@ func planHerdrFastLocate(pi *herdr.PaneProcessInfoResult, pane string, hp herdr.
 	if hasHP && isOpenCodeAgent(hp.Agent) {
 		fallback.mode = herdrFastOpenCode
 	}
-	if hasHP && isCodexAgent(hp.Agent) {
+	if hasHP && (isCodexAgent(hp.Agent) || isDevinAgent(hp.Agent) || isPiAgent(hp.Agent)) {
 		return herdrFastPlan{mode: herdrFastFull}
 	}
 	if pi == nil || pane == "" || (pi.PaneID != "" && pi.PaneID != pane) || pi.ShellPID <= 0 || len(pi.ForegroundProcesses) == 0 {
 		return fallback
 	}
 	for _, pr := range pi.ForegroundProcesses {
-		if isCodexProc(pr) {
+		if isCodexProc(pr) || strings.EqualFold(pr.Name, "devin") || strings.EqualFold(pr.Name, "pi") {
 			return herdrFastPlan{mode: herdrFastFull}
 		}
 		if isOpenCodeProc(pr) {
@@ -407,4 +410,231 @@ func (s *Server) herdrPaneProcessInfo(ctx context.Context, sess *term.Session, s
 		return nil
 	}
 	return pi
+}
+
+const (
+	convoLocateMissLogInterval = time.Minute
+	convoForceRescanInterval   = 10 * time.Second
+	convoLocatingTTL           = 3 * time.Second
+	convoLocatingMaxDuration   = 60 * time.Second
+)
+
+// locateThrottle rate-limits per-host forced uncached full rescans (at most
+// once per convoForceRescanInterval per hostKey), with bounded expiration
+// cleanup and an injectable clock for tests.
+type locateThrottle struct {
+	mu   sync.Mutex
+	last map[string]time.Time
+	now  func() time.Time // optional clock override for tests
+}
+
+func (t *locateThrottle) nowTime() time.Time {
+	if t != nil && t.now != nil {
+		return t.now()
+	}
+	return time.Now()
+}
+
+func (t *locateThrottle) pruneLocked(now time.Time) {
+	if len(t.last) >= 256 {
+		for k, ts := range t.last {
+			if now.Sub(ts) >= convoForceRescanInterval {
+				delete(t.last, k)
+			}
+		}
+	}
+}
+
+// limited reports whether hostKey is still within the forced-rescan cooldown
+// without recording a new timestamp.
+func (t *locateThrottle) limited(hostKey string) bool {
+	now := t.nowTime()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if prev, ok := t.last[hostKey]; ok {
+		if now.Sub(prev) < convoForceRescanInterval {
+			return true
+		}
+		delete(t.last, hostKey)
+	}
+	return false
+}
+
+// allow reports whether hostKey may run a forced rescan now; if so, it stamps
+// hostKey and returns true.
+func (t *locateThrottle) allow(hostKey string) bool {
+	now := t.nowTime()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.last == nil {
+		t.last = map[string]time.Time{}
+	}
+	if prev, ok := t.last[hostKey]; ok && now.Sub(prev) < convoForceRescanInterval {
+		return false
+	}
+	t.pruneLocked(now)
+	t.last[hostKey] = now
+	return true
+}
+
+// record marks hostKey as having just completed an uncached full scan.
+func (t *locateThrottle) record(hostKey string) {
+	now := t.nowTime()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.last == nil {
+		t.last = map[string]time.Time{}
+	}
+	t.pruneLocked(now)
+	t.last[hostKey] = now
+}
+
+// locateNow returns the current time for locate TTLs and locating durations.
+func (s *Server) locateNow() time.Time {
+	if s != nil && s.locateNowFn != nil {
+		return s.locateNowFn()
+	}
+	return time.Now()
+}
+
+// setLocateClock injects a shared clock across locate TTLs, convoScans,
+// forceRescans, and locateMissLogs for deterministic tests.
+func (s *Server) setLocateClock(fn func() time.Time) {
+	s.locateNowFn = fn
+	s.convoScans.mu.Lock()
+	s.convoScans.now = fn
+	s.convoScans.mu.Unlock()
+	s.forceRescans.mu.Lock()
+	s.forceRescans.now = fn
+	s.forceRescans.mu.Unlock()
+	s.locateMissLogs.mu.Lock()
+	s.locateMissLogs.now = fn
+	s.locateMissLogs.mu.Unlock()
+}
+
+// locateMissLogger rate-limits per-pane WARN logs when herdr reports Claude
+// Code in a pane but process scanning returns no_agent (at most once a minute
+// per session+pane).
+type locateMissLogger struct {
+	mu   sync.Mutex
+	last map[string]time.Time
+	now  func() time.Time // optional clock override for tests
+}
+
+func (l *locateMissLogger) nowTime() time.Time {
+	if l != nil && l.now != nil {
+		return l.now()
+	}
+	return time.Now()
+}
+
+func (l *locateMissLogger) allow(sessionID, pane string) bool {
+	now := l.nowTime()
+	key := sessionID + "\x00" + pane
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.last == nil {
+		l.last = map[string]time.Time{}
+	}
+	if prev, ok := l.last[key]; ok && now.Sub(prev) < convoLocateMissLogInterval {
+		return false
+	}
+	if len(l.last) >= 256 {
+		for k, ts := range l.last {
+			if now.Sub(ts) >= convoLocateMissLogInterval {
+				delete(l.last, k)
+			}
+		}
+	}
+	l.last[key] = now
+	return true
+}
+
+// herdrClaudeActive reports whether herdr says this pane runs an active
+// (already-started) Claude Code session rather than one still starting up.
+func herdrClaudeActive(hp herdr.Pane, hasHP bool) bool {
+	if !hasHP || !isClaudeAgent(hp.Agent) {
+		return false
+	}
+	switch hp.AgentStatus {
+	case herdr.StatusWorking, herdr.StatusBlocked, herdr.StatusDone:
+		return true
+	}
+	return false
+}
+
+// formatPaneProcsForLog extracts only PID and sanitized program name from
+// pane.process_info — never command-line arguments or environment variables.
+func formatPaneProcsForLog(pi *herdr.PaneProcessInfoResult) (shellPID int, procs []string) {
+	if pi == nil {
+		return 0, nil
+	}
+	shellPID = pi.ShellPID
+	if len(pi.ForegroundProcesses) == 0 {
+		return shellPID, nil
+	}
+	limit := min(len(pi.ForegroundProcesses), 16)
+	procs = make([]string, 0, limit)
+	for _, pr := range pi.ForegroundProcesses[:limit] {
+		name := sanitizeLogProcName(pr.Name)
+		if name == "" {
+			name = "?"
+		}
+		procs = append(procs, fmt.Sprintf("%d:%s", pr.PID, name))
+	}
+	return shellPID, procs
+}
+
+func sanitizeLogProcName(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
+	}
+	if i := strings.IndexAny(name, " \t\r\n"); i >= 0 {
+		name = name[:i]
+	}
+	if i := strings.LastIndexByte(name, '/'); i >= 0 {
+		name = name[i+1:]
+	}
+	name = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, name)
+	if len(name) > 64 {
+		name = name[:64]
+	}
+	return name
+}
+
+func (s *Server) logClaudeLocateMiss(sessionID, pane, herdrStatus, scanMode string, scanAt time.Time, procs, rescanProcs int, rescan, reason string, pi *herdr.PaneProcessInfoResult) {
+	var scanAge time.Duration
+	if !scanAt.IsZero() {
+		scanAge = s.locateMissLogs.nowTime().Sub(scanAt).Round(time.Millisecond)
+		if scanAge < 0 {
+			scanAge = 0
+		}
+	}
+	shellPID, paneProcs := formatPaneProcsForLog(pi)
+	log := slog.Default()
+	if s != nil && s.log != nil {
+		log = s.log
+	}
+	attrs := []any{
+		"session", sessionID,
+		"pane", pane,
+		"scan_mode", scanMode,
+		"scan_age", scanAge,
+		"procs", procs,
+		"shell_pid", shellPID,
+		"pane_procs", paneProcs,
+		"herdr_status", herdrStatus,
+		"rescan", rescan,
+		"reason", reason,
+	}
+	if rescan != "skipped" {
+		attrs = append(attrs, "rescan_procs", rescanProcs)
+	}
+	log.Warn("conversation locate missed claude process reported by herdr", attrs...)
 }

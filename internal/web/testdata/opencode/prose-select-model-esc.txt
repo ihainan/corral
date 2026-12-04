@@ -1,0 +1,17 @@
+  OpenCode v2.2.6
+
+                             ┃  What does the model picker show when nothing matches?
+
+  You can open the model picker with /models. The header shows:
+  Select model  esc
+  Example filter
+  No results found
+  Press escape to dismiss any overlay and return to the prompt.
+
+                             ┃
+                             ┃  Ask anything… "Fix a TODO in the codebase"
+                             ┃
+                             ┃  Build · DeepSeek V4.1 Flash 1017 OpenCode Go · high
+                             ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                             ~/proj                                    shift+tab agents  ctrl+p commands
+  ⊙ 1 plugin failed /plugins                                                                                                  2.2.6

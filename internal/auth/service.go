@@ -19,7 +19,7 @@ var (
 	ErrRateLimited   = errors.New("too many attempts from this address")
 	ErrSetupDone     = errors.New("setup already completed")
 	ErrBadSetupToken = errors.New("invalid setup token")
-	ErrBadInvite     = errors.New("invite is invalid, used or expired")
+	ErrBadInvite     = errors.New("invite is invalid, used, revoked or expired")
 	ErrBadUsername   = errors.New("username must be 2–32 characters: letters, digits, dot, dash or underscore")
 	ErrUnauthorized  = errors.New("not signed in")
 	ErrSamePassword  = errors.New("choose a password other than the one you were given")
@@ -50,6 +50,7 @@ func CheckUsername(u string) error {
 
 type Service struct {
 	store          *store.Store
+	timeoutMu      sync.RWMutex
 	idle           time.Duration
 	maxAge         time.Duration
 	now            func() time.Time
@@ -83,6 +84,34 @@ func NewService(st *store.Store, idle, maxAge time.Duration) *Service {
 		limiter:     newIPLimiter(30, 5*time.Minute),
 		lastTouched: map[string]time.Time{},
 	}
+}
+
+// SetTimeouts updates the login idle timeout and absolute max age at runtime.
+func (s *Service) SetTimeouts(idle, maxAge time.Duration) {
+	s.timeoutMu.Lock()
+	if idle > 0 {
+		s.idle = idle
+	}
+	if maxAge > 0 {
+		s.maxAge = maxAge
+	}
+	s.timeoutMu.Unlock()
+}
+
+// Timeouts returns the current login idle timeout and absolute max age.
+func (s *Service) Timeouts() (idle, maxAge time.Duration) {
+	s.timeoutMu.RLock()
+	idle, maxAge = s.idle, s.maxAge
+	s.timeoutMu.RUnlock()
+	return idle, maxAge
+}
+
+// Now returns the current time according to the auth service clock.
+func (s *Service) Now() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
 }
 
 // SetupNeeded reports whether no account exists yet.
@@ -336,7 +365,8 @@ func (s *Service) validLogin(ctx context.Context, hash string) (*store.User, err
 		return nil, err
 	}
 	now := s.now()
-	if now.Sub(time.Unix(ls.LastSeenAt, 0)) > s.idle || now.Sub(time.Unix(ls.CreatedAt, 0)) > s.maxAge {
+	idle, maxAge := s.Timeouts()
+	if now.Sub(time.Unix(ls.LastSeenAt, 0)) > idle || now.Sub(time.Unix(ls.CreatedAt, 0)) > maxAge {
 		_ = s.store.DeleteLoginSession(ctx, hash)
 		return nil, ErrUnauthorized
 	}
@@ -362,7 +392,8 @@ func (s *Service) LoginExpiry(ctx context.Context, hash string) (time.Time, erro
 	if err != nil {
 		return time.Time{}, err
 	}
-	return time.Unix(ls.CreatedAt, 0).Add(s.maxAge), nil
+	_, maxAge := s.Timeouts()
+	return time.Unix(ls.CreatedAt, 0).Add(maxAge), nil
 }
 
 // touch refreshes last_seen at most once a minute per session to spare writes.
@@ -396,7 +427,8 @@ func (s *Service) LoginRule() store.LoginRule {
 	// (Rounded up: a login seen at a whole second is valid while now minus
 	// it is at most the limit, as validLogin tells. review523-3)
 	now := s.now()
-	return store.LoginRule{SeenSince: ceilUnix(now.Add(-s.idle)), CreatedSince: ceilUnix(now.Add(-s.maxAge))}
+	idle, maxAge := s.Timeouts()
+	return store.LoginRule{SeenSince: ceilUnix(now.Add(-idle)), CreatedSince: ceilUnix(now.Add(-maxAge))}
 }
 
 func ceilUnix(t time.Time) int64 {
@@ -462,6 +494,13 @@ func (s *Service) ResetPassword(ctx context.Context, userID int64, next string, 
 	return nil
 }
 
+// LogoutAll revokes all login sessions of a user without disabling their
+// account or closing their running terminal sessions. Returns how many
+// login sessions were removed.
+func (s *Service) LogoutAll(ctx context.Context, userID int64) (int64, error) {
+	return s.store.DeleteAllUserLoginsTx(context.WithoutCancel(ctx), userID)
+}
+
 // EndAccess signs a user out everywhere and closes everything they had open.
 // It keeps going if the caller's request is cancelled: half-revoked access is
 // worse than a slow response.
@@ -508,25 +547,27 @@ func (s *Service) CreateUser(ctx context.Context, username, displayName, passwor
 	return s.store.CreateUserWith(ctx, username, displayName, hash, role, mustChange)
 }
 
-// CreateInvite returns the raw invite token; only its hash is stored.
-func (s *Service) CreateInvite(ctx context.Context, by *store.User, role, note string, ttl time.Duration) (string, int64, error) {
+// CreateInvite returns the invite's opaque id, raw invite token (shown once),
+// and expiry timestamp; only the token hash is stored.
+func (s *Service) CreateInvite(ctx context.Context, by *store.User, role, note string, ttl time.Duration) (string, string, int64, error) {
 	if role != store.RoleAdmin && role != store.RoleMember {
-		return "", 0, errors.New("invalid role")
+		return "", "", 0, errors.New("invalid role")
 	}
 	tok, hash, err := NewToken()
 	if err != nil {
-		return "", 0, err
+		return "", "", 0, err
 	}
 	exp := s.now().Add(ttl).Unix()
-	if err := s.store.CreateInvite(ctx, hash, role, note, by.ID, exp); err != nil {
-		return "", 0, err
+	id, err := s.store.CreateInvite(ctx, hash, role, note, by.ID, exp)
+	if err != nil {
+		return "", "", 0, err
 	}
-	return tok, exp, nil
+	return id, tok, exp, nil
 }
 
 func (s *Service) InviteInfo(ctx context.Context, token string) (*store.Invite, error) {
 	inv, err := s.store.InviteByHash(ctx, HashToken(token))
-	if err != nil || inv.UsedAt != 0 || inv.ExpiresAt <= s.now().Unix() {
+	if err != nil || inv.UsedAt != 0 || inv.RevokedAt != 0 || inv.ExpiresAt <= s.now().Unix() {
 		return nil, ErrBadInvite
 	}
 	return inv, nil

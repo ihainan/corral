@@ -80,7 +80,7 @@ func roomyWanted(own, area rect, cols, rows int) bool {
 func (s *Server) roomyPane(ctx context.Context, sess *term.Session, pane, socket string) (back func()) {
 	back = func() {}
 	cols, rows := sess.Size()
-	if sess.Persistence != "herdr" || (cols >= roomyCols && rows >= roomyRows) {
+	if sess.CurrentPersistence() != "herdr" || (cols >= roomyCols && rows >= roomyRows) {
 		return
 	}
 	lctx, cancel := context.WithTimeout(ctx, 5*time.Second)

@@ -821,7 +821,7 @@ func parseEnvExecOutput(out []byte) (sessionID string, pid int, procName string,
 // readPaneEnviron locates the foreground process of sess/pane and reads its
 // /proc/<pid>/environ on demand.
 func (s *Server) readPaneEnviron(ctx context.Context, sess *term.Session, pane string) (pid int, procName string, vars []rawEnvVar, reason string, truncated bool, err error) {
-	switch sess.Persistence {
+	switch sess.CurrentPersistence() {
 	case "herdr":
 		if !herdrPaneID.MatchString(pane) {
 			return 0, "", nil, "bad_pane", false, nil
@@ -882,11 +882,11 @@ func (s *Server) apiPaneEnv(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pane := strings.TrimSpace(r.URL.Query().Get("pane"))
-	if sess.Persistence == "herdr" && !herdrPaneID.MatchString(pane) {
+	if sess.CurrentPersistence() == "herdr" && !herdrPaneID.MatchString(pane) {
 		writeError(w, http.StatusBadRequest, "bad_request", "valid pane id is required")
 		return
 	}
-	if sess.Persistence == "tmux" && pane != "" && !tmuxPaneID.MatchString(pane) {
+	if sess.CurrentPersistence() == "tmux" && pane != "" && !tmuxPaneID.MatchString(pane) {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid tmux pane id")
 		return
 	}
@@ -905,7 +905,7 @@ func (s *Server) apiPaneEnv(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := paneEnvResponse{
-		Mode:      sess.Persistence,
+		Mode:      sess.CurrentPersistence(),
 		Pane:      pane,
 		PID:       pid,
 		Process:   procName,
@@ -954,11 +954,11 @@ func (s *Server) apiPaneEnvReveal(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid variable name")
 		return
 	}
-	if sess.Persistence == "herdr" && !herdrPaneID.MatchString(pane) {
+	if sess.CurrentPersistence() == "herdr" && !herdrPaneID.MatchString(pane) {
 		writeError(w, http.StatusBadRequest, "bad_request", "valid pane id is required")
 		return
 	}
-	if sess.Persistence == "tmux" && pane != "" && !tmuxPaneID.MatchString(pane) {
+	if sess.CurrentPersistence() == "tmux" && pane != "" && !tmuxPaneID.MatchString(pane) {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid tmux pane id")
 		return
 	}

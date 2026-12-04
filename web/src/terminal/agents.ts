@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react'
 import { api, type HerdrAgent, type Host, type SessionInfo } from '../api'
+import { getPrefs, usePrefs } from '../prefs'
 import { isPushConnected, isPushHostCovered, onPushAgents, onPushStateChange, watchPushHosts } from './pushEvents'
 import { agentsNextPollDelay, allVisibleHostsCovered, createAgentsHintCoalescer } from './pushEventsLogic'
 import { agentKey } from './sessionName'
+import { createHerdrGenTracker, herdrSummaryFingerprint, resolveHerdrKeptOverlay, type KeptConvoOverlayLike } from './sideState'
 
 // The agents of the sessions the gateway has open, as the Agents page and
 // the conversation view's list show them: what herdr reports for each herdr
@@ -72,8 +74,9 @@ export const isCodex = (name?: string) => !!name && /codex/i.test(name)
 export const isOpenCode = (name?: string) => !!name && /opencode/i.test(name)
 export const isAgy = (name?: string) => !!name && /^(?:agy|antigravity)/i.test(name)
 export const isDevin = (name?: string) => !!name && /^devin/i.test(name)
-// (Whose conversation is read: Claude Code's, Codex's and Antigravity's logs, OpenCode's and Devin's databases.)
-export const readsLog = (name?: string) => isClaude(name) || isCodex(name) || isOpenCode(name) || isAgy(name) || isDevin(name)
+export const isPi = (name?: string) => !!name && /^pi(?:[-_]|$)/i.test(name.trim())
+// (Whose conversation is read: Claude Code's, Codex's, Antigravity's, and pi's logs, OpenCode's and Devin's databases.)
+export const readsLog = (name?: string) => isClaude(name) || isCodex(name) || isOpenCode(name) || isAgy(name) || isDevin(name) || isPi(name)
 
 // A pane's title without the mark Claude Code puts before it (its spinner's
 // frames, ◐ and the like while it works, ✳ when idle).
@@ -85,7 +88,7 @@ export const paneTitle = (s: string) => s.replace(/^[\s·✢✳✶✻✽*⠀-⣿
 // folder (a row says that already, or need not); else the pane's title.
 // (Nor where it is only the command the agent was started by — "claude
 // --enable-auto-mode" — as its pane shows it till the agent names it: 11-15.)
-const LAUNCH = /^(?:claude|codex|opencode|gemini|agy|devin)(?:\s+-\S+(?:\s+[^-\s]\S*)?)*$/
+const LAUNCH = /^(?:claude|codex|opencode|gemini|agy|devin|pi)(?:\s+-\S+(?:\s+[^-\s]\S*)?)*$/
 export const paneName = (a: HerdrAgent) => {
   if (a.thread_title) return a.thread_title
   // (Devin titles its pane "devin: <its session's title>", the folder's name till it has one.)
@@ -180,7 +183,7 @@ export function noteVisibleHosts(ids: number[]) {
 export function forgetSessions() {
   lastList = null
   visibleHostIds = null
-  convoTitles.clear() // (the titles read: another's agents' as well)
+  herdrGens.clear()
   listFailed = false
   told()
   visibleHostListeners.forEach((f) => f())
@@ -198,6 +201,7 @@ export function noteSessions(all: SessionInfo[] | null, at = 0) {
   else {
     rawList = all.filter((x) => x.state === 'running')
     lastList = withExpected(rawList)
+    observeHerdrGenerations(lastList)
     markRead(lastList, at)
     listFailed = false
   }
@@ -233,6 +237,7 @@ export function expectSession(id: string, apply: (s: SessionInfo) => SessionInfo
   expects.push({ id, apply, seen, until: Date.now() + ms })
   if (rawList) {
     lastList = withExpected(rawList)
+    observeHerdrGenerations(lastList)
     markRead(lastList, listReadAt.get(rawList) ?? 0)
   }
   told()
@@ -266,10 +271,14 @@ export function renamedHerdr(s: SessionInfo, ws?: { id: string; label: string },
 // (several tabs may show one herdr session), as herdr's summaries say; a
 // summary herdr lost since counts for nothing (it was so then, not now).
 export function waitingAgents(list: SessionInfo[]): number {
+  const skipSub = getPrefs().notifySubagents === 'off'
   const seen = new Set<string>()
   for (const s of list) {
     if (s.meta?.t !== 'herdr' || s.meta.lost) continue
-    for (const w of s.meta.workspaces) for (const a of w.agents) if (a.status === 'blocked') seen.add(agentKey(s, a.pane_id))
+    for (const w of s.meta.workspaces)
+      for (const a of w.agents) {
+        if (a.status === 'blocked' && !(skipSub && a.parent_pane)) seen.add(agentKey(s, a.pane_id))
+      }
   }
   return seen.size
 }
@@ -311,7 +320,23 @@ export function sessionAgents(s: SessionInfo): { waiting: number; working: numbe
   // (A herdr session herdr has said nothing of yet, as it starts: not known —
   // told so, not as all well — review b006ffd.)
   if (s.meta?.t !== 'herdr') return s.persistence === 'herdr' ? { waiting: 0, working: 0, done: 0, lost: true } : null
-  const n = (st: string) => s.meta!.t === 'herdr' ? s.meta!.workspaces.reduce((k, w) => k + w.agents.filter((a) => a.status === st).length, 0) : 0
+  // Subagent completion is excluded from done badge counts unless notifySubagents === 'all';
+  // subagent waiting is excluded when notifySubagents === 'off'.
+  const subMode = getPrefs().notifySubagents
+  const n = (st: string) =>
+    s.meta!.t === 'herdr'
+      ? s.meta!.workspaces.reduce(
+          (k, w) =>
+            k +
+            w.agents.filter((a) => {
+              if (a.status !== st) return false
+              if (st === 'done' && a.parent_pane && subMode !== 'all') return false
+              if (st === 'blocked' && a.parent_pane && subMode === 'off') return false
+              return true
+            }).length,
+          0,
+        )
+      : 0
   return { waiting: n('blocked'), working: n('working'), done: n('done'), lost: !!s.meta.lost }
 }
 
@@ -329,6 +354,7 @@ const sessionHostIds = (list: SessionInfo[] | null): number[] => {
 }
 
 export function useWaitingCount(poll: boolean): { n: number | null; working: number | null; stale: boolean } {
+  const { notifySubagents } = usePrefs()
   const read = () => ({ n: lastList ? waitingAgents(lastList) : null, working: lastList ? workingAgents(lastList) : null, stale: listFailed })
   const [v, setV] = useState(read)
   useEffect(() => {
@@ -339,7 +365,7 @@ export function useWaitingCount(poll: boolean): { n: number | null; working: num
     listeners.add(f)
     f()
     return () => void listeners.delete(f)
-  }, [])
+  }, [notifySubagents])
   useEffect(() => {
     if (!poll) return
     let stopped = false
@@ -459,20 +485,83 @@ export function useWaitingCount(poll: boolean): { n: number | null; working: num
   return v
 }
 
-// The titles read of agents' logs, by agent key, with what its pane's title
-// was then and its session (see keptTitle in AgentsChat): one map for the
-// page, the list and the command palette naming an agent alike.
-export type ConvoTitles = Map<string, { title: string; pane: string; session: string }>
-export const convoTitles: ConvoTitles = new Map()
-// A row's title as its log was read, if still its: its pane not renamed since, its session the same.
+const herdrGens = createHerdrGenTracker()
+
+type KeptStateReader = (sessionId: string, pane: string | undefined) => KeptConvoOverlayLike | undefined
+let readKeptState: KeptStateReader | null = null
+export function registerKeptConvoReader(fn: KeptStateReader) {
+  readKeptState = fn
+}
+
+// A row's title as its log was read, validated through the exact same
+// monotonic herdr generation check as the sidebar (single source of truth for
+// command palette, status bar list, sidebar, and tabs).
 export function titleRead(r: AgentRow): string | undefined {
-  const k = convoTitles.get(r.key)
-  if (!k || paneTitle(r.a.title) !== k.pane) return undefined
-  return r.a.session && k.session && r.a.session !== k.session ? undefined : k.title
+  const kept = readKeptState?.(r.s.id, r.a.pane_id)
+  if (!kept) return undefined
+  return resolveHerdrKeptOverlay({
+    herdr: {
+      paneId: r.a.pane_id,
+      session: r.a.session,
+      lost: r.lost,
+      gen: herdrRowGen(r),
+    },
+    kept,
+  }).cachedTitle
 }
 
 // A session as the last list read has it (null when it has none).
 export const knownSession = (id: string): SessionInfo | null => lastList?.find((x) => x.id === id) ?? null
+
+export function herdrRowFingerprint(r: Pick<AgentRow, 'a' | 'lost'>): string {
+  return herdrSummaryFingerprint({
+    paneId: r.a.pane_id,
+    session: r.a.session,
+    rawStatus: r.a.status,
+    lost: r.lost,
+    since: r.a.since,
+    round: r.a.round,
+    rawBg: r.a.bg,
+    bgN: r.a.bg_n,
+    bgSince: r.a.bg_since,
+    failed: r.a.failed,
+    interrupted: r.a.interrupted,
+    waitKind: r.a.wait_kind,
+    paneTitle: paneTitle(r.a.title),
+    label: r.a.label,
+    threadTitle: r.a.thread_title,
+    bgCmds: r.a.bg_cmds,
+    bgCmdTasks: r.a.bg_cmd_tasks,
+    bgCmdList: r.a.bg_cmd_list,
+    bgAgentList: r.a.bg_agent_list,
+  })
+}
+
+// Pure read-only lookup of a row's current summary generation. Generations
+// ONLY advance in observeHerdrGenerations() when a new session list arrives
+// (noteSessions / expectSession) — never during render or snapshot reads.
+export function herdrRowGen(r: Pick<AgentRow, 'key'>): number {
+  return herdrGens.current(r.key)
+}
+
+function observeHerdrGenerations(list: SessionInfo[]) {
+  for (const r of listAgents(list).rows) {
+    herdrGens.observe(r.key, herdrRowFingerprint(r))
+  }
+}
+
+// Snapshot of the current monotonic herdr summary generation & normalized pane
+// title for a (sessionId, pane) pair from the latest received session list.
+export function currentHerdrSnapshot(sessionId: string, pane: string | undefined): { gen: number; paneTitle: string } | undefined {
+  if (!pane || !lastList) return undefined
+  const s = lastList.find((x) => x.id === sessionId)
+  if (!s || s.persistence !== 'herdr') return undefined
+  const key = agentKey(s, pane)
+  const { rows } = listAgents(lastList)
+  const hit = rows.find((r) => r.key === key)
+  if (!hit) return undefined
+  return { gen: herdrRowGen(hit), paneTitle: paneTitle(hit.a.title) }
+}
 
 export function useRunningSessions(on: boolean, every = 3000): { sessions: SessionInfo[] | null; failed: boolean } {
   const [sessions, setSessions] = useState<SessionInfo[] | null>(() => lastList)

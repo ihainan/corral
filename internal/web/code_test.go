@@ -34,7 +34,9 @@ func TestMain(m *testing.M) {
 		fakeCodeServer(os.Args[1:])
 		return
 	}
-	os.Exit(m.Run())
+	code := m.Run()
+	removeSharedTestDirs()
+	os.Exit(code)
 }
 
 // fakeCodeServer stands in for code-server: it listens on --socket, answers

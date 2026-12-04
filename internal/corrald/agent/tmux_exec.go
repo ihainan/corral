@@ -53,8 +53,9 @@ var (
 		"Right":  true,
 		"C-x":    true,
 		"C-s":    true,
-		"C-c":    true,
-		"M-m":    true,
+		"C-c":     true,
+		"M-m":     true,
+		"M-Enter": true,
 	}
 )
 

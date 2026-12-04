@@ -24,6 +24,7 @@ import {
   type CorraldRemoveOutcome,
 } from '../corraldLogic'
 import { hasKey, relTime, t, type I18nKey } from '../i18n'
+import { isCorraldEffectivelyRunning } from '../terminal/accessHint'
 import { navigate } from '../router'
 import { copyText, useToast } from './ui'
 import {
@@ -52,7 +53,17 @@ function formatUptime(sec: number): string {
   return t('corrald.uptimeDays', { d: days })
 }
 
-export function CorraldSection({ hostId, hostName }: { hostId: number; hostName: string }) {
+export function CorraldSection({
+  hostId,
+  hostName,
+  embedded = false,
+  onRunningChange,
+}: {
+  hostId: number
+  hostName: string
+  embedded?: boolean
+  onRunningChange?: (running: boolean) => void
+}) {
   const toast = useToast()
   const [status, setStatus] = useState<CorraldStatus | null>(null)
   const [available, setAvailable] = useState<boolean | null>(null)
@@ -79,6 +90,7 @@ export function CorraldSection({ hostId, hostName }: { hostId: number; hostName:
       if (next === null) {
         setAvailable(false)
         setStatus(null)
+        onRunningChange?.(false)
         publishHostCorrald(hostId, null, true)
         return
       }
@@ -86,6 +98,7 @@ export function CorraldSection({ hostId, hostName }: { hostId: number; hostName:
       prevRef.current = next
       setAvailable(true)
       setStatus(next)
+      onRunningChange?.(isCorraldEffectivelyRunning(next))
       publishHostCorrald(hostId, next, false)
 
       const tr = detectCorraldTransition(prev, next)
@@ -134,7 +147,7 @@ export function CorraldSection({ hostId, hostName }: { hostId: number; hostName:
         toast(t('corrald.cancelled'))
       }
     },
-    [hostId, hostName, toast],
+    [hostId, hostName, toast, onRunningChange],
   )
 
   const refresh = useCallback(
@@ -406,9 +419,10 @@ export function CorraldSection({ hostId, hostName }: { hostId: number; hostName:
     )
   }
 
+  const Wrap = embedded ? 'div' : 'section'
   return (
-    <section className="corrald-sec" aria-labelledby="corrald-sec-title">
-      <h3 id="corrald-sec-title">{t('corrald.title')}</h3>
+    <Wrap className={embedded ? 'corrald-embedded' : 'corrald-sec'} aria-labelledby="corrald-sec-title">
+      {embedded ? <h4 id="corrald-sec-title">{t('corrald.title')}</h4> : <h3 id="corrald-sec-title">{t('corrald.title')}</h3>}
       <div className="corrald-group">
         {model.scopeChange && (
           <>
@@ -784,6 +798,6 @@ export function CorraldSection({ hostId, hostName }: { hostId: number; hostName:
           onClose={() => setChangelogOpen(false)}
         />
       )}
-    </section>
+    </Wrap>
   )
 }

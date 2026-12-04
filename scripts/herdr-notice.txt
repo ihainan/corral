@@ -1,0 +1,9 @@
+Bundled host binaries
+=====================
+
+herdr 0.9.5 (Apache-2.0)
+------------------------
+
+Corral container images bundle official prebuilt binaries of herdr
+(https://github.com/herdrdev/herdr) for optional one-click installation on
+user-authorized target hosts.

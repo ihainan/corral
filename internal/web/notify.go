@@ -7,17 +7,18 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"path"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/notify"
 	"github.com/ihainan/corral/internal/store"
@@ -173,10 +174,16 @@ func (s *Server) paneWatched(session, pane string) bool {
 // of that reading.) Only leaf locks: it is counted while alerts are sent
 // under others.
 func (s *Server) agentsWaiting(user int64) int {
+	skipSub := s.notifyPrefsPeek(user).NotifySubagents == "off"
 	n := 0
-	for _, snap := range s.herdrSocks.snapshotsOf(user) {
-		for _, p := range snap.Panes {
+	for _, item := range s.herdrSocks.snapshotsOfWithLineage(user) {
+		for _, p := range item.snap.Panes {
 			if p.AgentStatus == herdr.StatusBlocked {
+				if skipSub && item.lt != nil {
+					if _, isSub := item.lt.parentOf(p.ID); isSub {
+						continue
+					}
+				}
 				n++
 			}
 		}
@@ -189,11 +196,13 @@ func (s *Server) agentsWaiting(user int64) int {
 // session): which wait is under way, the "needs you" alert sent for it, and
 // the single-use tokens its buttons answer with.
 type waitAlerts struct {
-	mu      sync.Mutex
-	seq     uint64
-	waiting map[string]uint64     // tag → the wait under way
-	sent    map[string]*waitAlert // tag → the alert shown for it
-	tokens  map[string]*waitAlert // a button's token → its alert
+	mu        sync.Mutex
+	seq       uint64
+	waiting   map[string]uint64        // tag → the wait under way
+	cancels   map[string]chan struct{} // tag → closed when that wait ends or is superseded
+	lastInput map[string]time.Time     // tag → timestamp of last real input sent to that pane
+	sent      map[string]*waitAlert    // tag → the alert shown for it
+	tokens    map[string]*waitAlert    // a button's token → its alert
 }
 
 // current says whether a wait is still the one under way for its tag.
@@ -203,17 +212,81 @@ func (a *waitAlerts) current(tag string, wait uint64) bool {
 	return a.waiting[tag] == wait
 }
 
+// doneCh returns a channel closed once wait for tag ends (or an already-closed
+// channel if wait is no longer current).
+func (a *waitAlerts) doneCh(tag string, wait uint64) <-chan struct{} {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.waiting[tag] != wait {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}
+	if a.cancels == nil {
+		a.cancels = map[string]chan struct{}{}
+	}
+	ch := a.cancels[tag]
+	if ch == nil {
+		ch = make(chan struct{})
+		a.cancels[tag] = ch
+	}
+	return ch
+}
+
+// noteInput records the timestamp of real user/agent input on tag.
+func (a *waitAlerts) noteInput(tag string, at time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.lastInput == nil {
+		a.lastInput = map[string]time.Time{}
+	}
+	if len(a.lastInput) > 5000 {
+		for k := range a.lastInput {
+			if _, active := a.waiting[k]; !active && a.sent[k] == nil {
+				delete(a.lastInput, k)
+			}
+		}
+	}
+	if at.After(a.lastInput[tag]) {
+		a.lastInput[tag] = at
+	}
+}
+
+// lastInputAt returns the timestamp of the last recorded input for tag.
+func (a *waitAlerts) lastInputAt(tag string) time.Time {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.lastInput[tag]
+}
+
+// forgetPane removes per-pane input tracking when a pane disappears.
+func (a *waitAlerts) forgetPane(tag string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.lastInput, tag)
+}
+
 // waitAlert is a "needs you" alert sent for one wait.
 type waitAlert struct {
-	tag     string
-	wait    uint64
-	user    int64
-	session string
-	pane    string
-	digest  string          // of the screen the alert was made from
-	keys    map[string]bool // the choices its buttons press
-	token   string
-	at      time.Time
+	tag      string
+	wait     uint64
+	user     int64
+	session  string
+	pane     string
+	digest   string          // of the screen the alert was made from
+	keys     map[string]bool // the choices its buttons press
+	token    string
+	at       time.Time
+	taskEn   string
+	taskZh   string
+	ctxEn    string
+	ctxZh    string
+	host     string
+	agentEn  string
+	agentZh  string
+	parentEn string
+	parentZh string
+	subagent bool
 }
 
 // tokenTTL is how long an alert's buttons answer.
@@ -224,18 +297,29 @@ func (a *waitAlerts) begin(tag string) uint64 {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.waiting == nil {
-		a.waiting, a.sent, a.tokens = map[string]uint64{}, map[string]*waitAlert{}, map[string]*waitAlert{}
+		a.waiting, a.cancels, a.sent, a.tokens = map[string]uint64{}, map[string]chan struct{}{}, map[string]*waitAlert{}, map[string]*waitAlert{}
+	}
+	if a.cancels == nil {
+		a.cancels = map[string]chan struct{}{}
 	}
 	if len(a.waiting) > 5000 { // (waits of sessions gone without ending)
+		for _, ch := range a.cancels {
+			close(ch)
+		}
 		a.waiting = map[string]uint64{}
+		a.cancels = map[string]chan struct{}{}
 	}
 	for k, al := range a.tokens {
 		if time.Since(al.at) > tokenTTL {
 			delete(a.tokens, k)
 		}
 	}
+	if prev := a.cancels[tag]; prev != nil {
+		close(prev)
+	}
 	a.seq++
 	a.waiting[tag] = a.seq
+	a.cancels[tag] = make(chan struct{})
 	return a.seq
 }
 
@@ -281,6 +365,10 @@ func (a *waitAlerts) end(tag string) *waitAlert {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	delete(a.waiting, tag)
+	if ch := a.cancels[tag]; ch != nil {
+		close(ch)
+		delete(a.cancels, tag)
+	}
 	al := a.sent[tag]
 	delete(a.sent, tag)
 	if al != nil {
@@ -289,8 +377,10 @@ func (a *waitAlerts) end(tag string) *waitAlert {
 	return al
 }
 
-// endSession ends every wait of a session (it finished).
+// endSession ends every wait and removes all per-pane records for a session
+// that finished (including panes that have not yet sent a notification).
 func (a *waitAlerts) endSession(sessionID string) []*waitAlert {
+	prefix := waitTagPrefix(sessionID)
 	a.mu.Lock()
 	var tags []string
 	for tag, al := range a.sent {
@@ -299,8 +389,23 @@ func (a *waitAlerts) endSession(sessionID string) []*waitAlert {
 		}
 	}
 	for tag := range a.waiting {
-		if strings.HasPrefix(tag, waitTagPrefix(sessionID)) {
+		if strings.HasPrefix(tag, prefix) {
 			delete(a.waiting, tag)
+			if ch := a.cancels[tag]; ch != nil {
+				close(ch)
+				delete(a.cancels, tag)
+			}
+		}
+	}
+	for tag := range a.cancels {
+		if strings.HasPrefix(tag, prefix) {
+			close(a.cancels[tag])
+			delete(a.cancels, tag)
+		}
+	}
+	for tag := range a.lastInput {
+		if strings.HasPrefix(tag, prefix) {
+			delete(a.lastInput, tag)
 		}
 	}
 	a.mu.Unlock()
@@ -335,84 +440,746 @@ func randomToken() string {
 	return hex.EncodeToString(b)
 }
 
-// How long after an agent starts waiting its screen is read for the alert
-// (the question drawn), and how long the reading may take.
+// Timing parameters for alert screen reads, confirmation waits, subagent
+// delays, lineage confirmation, and terminal bell dedup (package vars so tests
+// can shorten or inject them).
 var (
-	waitScreenDelay   = 700 * time.Millisecond
-	waitScreenTimeout = 5 * time.Second
+	notifyTimingMu       sync.RWMutex
+	waitScreenDelay      = 700 * time.Millisecond
+	waitConfirmDelays    = []time.Duration{2300 * time.Millisecond, 3000 * time.Millisecond} // cumulative ~3s, ~6s
+	waitScreenTimeout    = 5 * time.Second
+	subagentNotifyDelay  = 30 * time.Second
+	lineageConfirmWait   = 3 * time.Second
+	herdrBellDedupWindow = 3 * time.Second
+
+	// Test hooks (nil in production).
+	waitScreenHook  func(sess *term.Session, pane string) (text, digest string, ok bool)
+	sendAlertHook   func(userID int64, note notify.Note) bool
+	turnOutcomeHook func(sess *term.Session, tr herdr.Transition, round int64) (turnOutcome, bool)
+	subagentDelayFn func(seconds int) time.Duration
+	notifyNowFn     func() time.Time
 )
 
-// onHerdrTransition alerts on "needs you" and on finishing work, and
-// replaces a "needs you" alert once the agent no longer waits.
-func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.Transition) {
-	if s.notifier == nil {
+type notifyTimingCfg struct {
+	screenDelay   time.Duration
+	confirmDelays []time.Duration
+	subDelay      time.Duration
+	subDelayFn    func(seconds int) time.Duration
+	lineageWait   time.Duration
+	bellDedup     time.Duration
+}
+
+func readNotifyTiming() notifyTimingCfg {
+	notifyTimingMu.RLock()
+	defer notifyTimingMu.RUnlock()
+	return notifyTimingCfg{
+		screenDelay:   waitScreenDelay,
+		confirmDelays: append([]time.Duration(nil), waitConfirmDelays...),
+		subDelay:      subagentNotifyDelay,
+		subDelayFn:    subagentDelayFn,
+		lineageWait:   lineageConfirmWait,
+		bellDedup:     herdrBellDedupWindow,
+	}
+}
+
+func (cfg notifyTimingCfg) subagentDelay(seconds int) time.Duration {
+	if seconds <= 0 {
+		return 0
+	}
+	if cfg.subDelayFn != nil {
+		return cfg.subDelayFn(seconds)
+	}
+	return time.Duration(seconds) * cfg.subDelay / 30
+}
+
+func notifyNow() time.Time {
+	notifyTimingMu.RLock()
+	fn := notifyNowFn
+	notifyTimingMu.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+	return time.Now()
+}
+
+func (s *Server) noteHerdrAgentAlert(sessionID string) {
+	if s == nil || sessionID == "" {
 		return
 	}
-	// Who it is, as the agents list names it — the pane's own name, else
-	// its workspace's — not the program's ("codex 已完成" said nothing of
-	// which, 11-14); the program's name where neither is given, and with
-	// the host under it.
-	prog, progZh := agentProgram(tr.Pane.Agent)
-	agent := strings.TrimSpace(tr.Pane.Label)
-	if agent == "" && tr.Workspace != "~" {
-		agent = strings.TrimSpace(tr.Workspace)
+	now := notifyNow()
+	s.herdrAlertMu.Lock()
+	defer s.herdrAlertMu.Unlock()
+	if s.herdrAlertAt == nil {
+		s.herdrAlertAt = map[string]time.Time{}
 	}
-	if agent == "" {
-		agent = prog
+	if len(s.herdrAlertAt) > 2048 {
+		for k, at := range s.herdrAlertAt {
+			if now.Sub(at) > time.Minute {
+				delete(s.herdrAlertAt, k)
+			}
+		}
 	}
-	agentZh := agent
-	if agent == prog {
-		agentZh = progZh
+	s.herdrAlertAt[sessionID] = now
+}
+
+func (s *Server) recentHerdrAgentAlert(sessionID string) bool {
+	if s == nil || sessionID == "" {
+		return false
 	}
-	where := h.Name
-	if tr.Workspace != "" && tr.Workspace != "~" && tr.Workspace != agent {
-		where += " · " + tr.Workspace
+	win := readNotifyTiming().bellDedup
+	if win <= 0 {
+		return false
 	}
-	if agent != prog {
-		where += " · " + prog
+	now := notifyNow()
+	s.herdrAlertMu.Lock()
+	at, ok := s.herdrAlertAt[sessionID]
+	s.herdrAlertMu.Unlock()
+	return ok && now.Sub(at) < win
+}
+
+func (s *Server) forgetHerdrAgentAlert(sessionID string) {
+	if s == nil || sessionID == "" {
+		return
 	}
+	s.herdrAlertMu.Lock()
+	delete(s.herdrAlertAt, sessionID)
+	s.herdrAlertMu.Unlock()
+}
+
+func getSendAlertHook() func(userID int64, note notify.Note) bool {
+	notifyTimingMu.RLock()
+	defer notifyTimingMu.RUnlock()
+	return sendAlertHook
+}
+
+func getWaitScreenHook() func(sess *term.Session, pane string) (text, digest string, ok bool) {
+	notifyTimingMu.RLock()
+	defer notifyTimingMu.RUnlock()
+	return waitScreenHook
+}
+
+func getTurnOutcomeHook() func(sess *term.Session, tr herdr.Transition, round int64) (turnOutcome, bool) {
+	notifyTimingMu.RLock()
+	defer notifyTimingMu.RUnlock()
+	return turnOutcomeHook
+}
+
+// sessRunning reports whether sess is still active (not exited/closed/lost and
+// its Finished channel is not closed). A zero-value State (unit test struct)
+// counts as running unless Finished() is already closed.
+func sessRunning(sess *term.Session) bool {
+	if sess == nil {
+		return false
+	}
+	if st := sess.State(); st != "" && st != term.StateRunning {
+		return false
+	}
+	if ch := sess.Finished(); ch != nil {
+		select {
+		case <-ch:
+			return false
+		default:
+		}
+	}
+	return true
+}
+
+// sessionCtx returns a context that cancels as soon as sess finishes (or when
+// the returned cancel func is called).
+func sessionCtx(sess *term.Session) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	if sess == nil {
+		cancel()
+		return ctx, cancel
+	}
+	if !sessRunning(sess) {
+		cancel()
+		return ctx, cancel
+	}
+	if ch := sess.Finished(); ch != nil {
+		go func() {
+			select {
+			case <-ch:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+	}
+	return ctx, cancel
+}
+
+// notePaneInput records that real input was sent to pane (herdr pane_input
+// event or Corral sending keys to the pane).
+func (s *Server) notePaneInput(sessionID, paneID string) {
+	if s == nil || len(sessionID) < 8 || paneID == "" {
+		return
+	}
+	s.waitAlerts.noteInput(waitTagPrefix(sessionID)+strings.ReplaceAll(paneID, ":", "-"), time.Now())
+}
+
+// forgetPaneWait stops any pending wait timer and deletes per-pane input state
+// when a pane disappears.
+func (s *Server) forgetPaneWait(sessionID, paneID string) {
+	if s == nil || len(sessionID) < 8 || paneID == "" {
+		return
+	}
+	tag := waitTagPrefix(sessionID) + strings.ReplaceAll(paneID, ":", "-")
+	// (Only the timer and input state: a sent alert stays so the blocked→gone
+	// transition that follows can replace it on the devices; endSession clears
+	// whatever is left.)
+	s.waitAlerts.forgetPane(tag)
+}
+
+// noteHerdrPaneEvent inspects a herdr event envelope: only real input events
+// (pane_input / pane.input) update lastInput, and pane close events clean up
+// per-pane records. Ordinary pane_updated metadata events are ignored.
+func (s *Server) noteHerdrPaneEvent(sessionID, event string, data json.RawMessage) {
+	isInput := false
+	isClosed := false
+	switch event {
+	case "pane_input", "pane.input":
+		isInput = true
+	case "pane_closed", "pane.closed", "pane_removed", "pane.removed":
+		isClosed = true
+	default:
+		return
+	}
+	var payload struct {
+		PaneID string `json:"pane_id"`
+		Pane   *struct {
+			PaneID string `json:"pane_id"`
+			ID     string `json:"id"`
+		} `json:"pane"`
+	}
+	if json.Unmarshal(data, &payload) != nil {
+		return
+	}
+	pid := payload.PaneID
+	if pid == "" && payload.Pane != nil {
+		if payload.Pane.PaneID != "" {
+			pid = payload.Pane.PaneID
+		} else {
+			pid = payload.Pane.ID
+		}
+	}
+	if pid == "" {
+		return
+	}
+	if isInput {
+		s.notePaneInput(sessionID, pid)
+	} else if isClosed {
+		s.forgetPaneWait(sessionID, pid)
+	}
+}
+
+func (s *Server) sendNoteOutcome(ctx context.Context, userID int64, note notify.Note) notify.SendOutcome {
+	if s != nil && s.closed.Load() {
+		return notify.SendDropped
+	}
+	if hook := getSendAlertHook(); hook != nil {
+		if hook(userID, note) {
+			return notify.SendSent
+		}
+		return notify.SendDropped
+	}
+	if s.notifier == nil {
+		return notify.SendDropped
+	}
+	return s.notifier.SendWithOutcome(ctx, userID, note)
+}
+
+func (s *Server) sendNote(ctx context.Context, userID int64, note notify.Note) bool {
+	return s.sendNoteOutcome(ctx, userID, note) == notify.SendSent
+}
+
+// sendHerdrAgentNote is the single exit for all herdr agent notifications
+// (waiting, done/failed, and replacements). When recordDedup is true and the
+// alert was sent or queued into the rate-limit summary, it updates the
+// session's 3-second terminal-alert deduplication timestamp.
+func (s *Server) sendHerdrAgentNote(ctx context.Context, sessID string, userID int64, note notify.Note, recordDedup bool) notify.SendOutcome {
+	out := s.sendNoteOutcome(ctx, userID, note)
+	if recordDedup && (out == notify.SendSent || out == notify.SendHeld) {
+		s.noteHerdrAgentAlert(sessID)
+	}
+	return out
+}
+
+// allowSummaryItem re-checks the user's current notification preferences
+// before an end-of-window rate-limit summary is sent.
+func (s *Server) allowSummaryItem(userID int64, item notify.SummaryItem) bool {
+	prefs := s.notifyPrefs(userID)
+	if item.Subagent {
+		if prefs.NotifySubagents == "off" {
+			return false
+		}
+		if item.Kind == notify.SummaryFailed && prefs.NotifySubagents != "all" {
+			return false
+		}
+	}
+	switch item.Kind {
+	case notify.SummaryNeeds:
+		return prefs.NotifyNeeds
+	case notify.SummaryFailed:
+		return prefs.NotifyFailed
+	default:
+		return false
+	}
+}
+
+func (s *Server) paneParent(sessionID, pane string) (string, bool) {
+	if s == nil {
+		return "", false
+	}
+	lt := s.herdrSocks.lineageOf(sessionID)
+	if lt == nil {
+		return "", false
+	}
+	return lt.parentOf(pane)
+}
+
+func (s *Server) paneParentWait(ctx context.Context, sessionID, pane string) (string, bool) {
+	if s == nil {
+		return "", false
+	}
+	lt := s.herdrSocks.lineageOf(sessionID)
+	if lt == nil {
+		return "", false
+	}
+	wctx, cancel := context.WithTimeout(ctx, readNotifyTiming().lineageWait)
+	defer cancel()
+	return lt.waitParent(wctx, pane)
+}
+
+// waitKindTracker keeps the classified waitKind of currently-blocked herdr
+// panes so herdr summaries (and parent conversations' waiting-subagent banners)
+// display the exact same wait type as push notifications, without waiting for
+// subagent notification delays.
+type waitKindTracker struct {
+	mu              sync.Mutex
+	kinds           map[string]string
+	overrideBlocked map[string]string
+	poke            func()
+}
+
+func newWaitKindTracker() *waitKindTracker {
+	return &waitKindTracker{kinds: map[string]string{}, overrideBlocked: map[string]string{}}
+}
+
+func (w *waitKindTracker) setPoke(fn func()) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.poke = fn
+	w.mu.Unlock()
+}
+
+func normalizeWaitKindWire(kind waitKind) string {
+	switch kind {
+	case waitKindApprove, waitKindQuestion, waitKindPlan, waitKindConfirm, waitKindRelogin:
+		return string(kind)
+	default:
+		return string(alertWaiting)
+	}
+}
+
+func (w *waitKindTracker) set(pane string, kind waitKind) {
+	if w == nil || pane == "" {
+		return
+	}
+	v := normalizeWaitKindWire(kind)
+	w.mu.Lock()
+	if w.kinds == nil {
+		w.kinds = map[string]string{}
+	}
+	changed := w.kinds[pane] != v
+	if changed {
+		w.kinds[pane] = v
+	}
+	poke := w.poke
+	w.mu.Unlock()
+	if changed && poke != nil {
+		poke()
+	}
+}
+
+func (w *waitKindTracker) clear(pane string) {
+	if w == nil || pane == "" {
+		return
+	}
+	w.mu.Lock()
+	_, had := w.kinds[pane]
+	if had {
+		delete(w.kinds, pane)
+	}
+	poke := w.poke
+	w.mu.Unlock()
+	if had && poke != nil {
+		poke()
+	}
+}
+
+func (w *waitKindTracker) setOverrideBlocked(pane string, kind waitKind) {
+	if w == nil || pane == "" {
+		return
+	}
+	v := normalizeWaitKindWire(kind)
+	w.mu.Lock()
+	if w.overrideBlocked == nil {
+		w.overrideBlocked = map[string]string{}
+	}
+	changed := w.overrideBlocked[pane] != v
+	if changed {
+		w.overrideBlocked[pane] = v
+	}
+	poke := w.poke
+	w.mu.Unlock()
+	if changed && poke != nil {
+		poke()
+	}
+}
+
+func (w *waitKindTracker) clearOverrideBlocked(pane string) {
+	if w == nil || pane == "" {
+		return
+	}
+	w.mu.Lock()
+	_, had := w.overrideBlocked[pane]
+	if had {
+		delete(w.overrideBlocked, pane)
+	}
+	poke := w.poke
+	w.mu.Unlock()
+	if had && poke != nil {
+		poke()
+	}
+}
+
+func (w *waitKindTracker) hasOverrideBlocked(pane string) bool {
+	if w == nil || pane == "" {
+		return false
+	}
+	w.mu.Lock()
+	ok := w.overrideBlocked[pane] != ""
+	w.mu.Unlock()
+	return ok
+}
+
+func (w *waitKindTracker) isStartupConfirm(pane string) bool {
+	if w == nil || pane == "" {
+		return false
+	}
+	w.mu.Lock()
+	k := w.kinds[pane]
+	w.mu.Unlock()
+	return k == string(waitKindConfirm) || k == string(waitKindRelogin)
+}
+
+func (w *waitKindTracker) decorate(sum *herdrSummary) {
+	if w == nil || sum == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.kinds) == 0 && len(w.overrideBlocked) == 0 {
+		return
+	}
+	for wi := range sum.Workspaces {
+		for ai := range sum.Workspaces[wi].Agents {
+			a := &sum.Workspaces[wi].Agents[ai]
+			if k := w.overrideBlocked[a.PaneID]; k != "" {
+				if a.Status == herdr.StatusWorking || a.Status == herdr.StatusDone || a.Status == herdr.StatusIdle {
+					a.Status = herdr.StatusBlocked
+					a.WaitKind = k
+					continue
+				}
+				// Real forward transitions (StatusGone) and live screen probes
+				// / devinPressed clear overrideBlocked explicitly.
+			}
+			if a.Status == herdr.StatusBlocked {
+				if k := w.kinds[a.PaneID]; k != "" {
+					a.WaitKind = k
+				}
+			} else {
+				delete(w.kinds, a.PaneID)
+			}
+		}
+	}
+}
+
+func (s *Server) setPaneBlockedOverride(sessionID, paneID string, kind waitKind) {
+	if s == nil || sessionID == "" || paneID == "" {
+		return
+	}
+	if wt := s.herdrSocks.waitKindsOf(sessionID); wt != nil {
+		wt.setOverrideBlocked(paneID, kind)
+	}
+}
+
+func (s *Server) clearPaneBlockedOverride(sessionID, paneID string) {
+	if s == nil || sessionID == "" || paneID == "" {
+		return
+	}
+	if wt := s.herdrSocks.waitKindsOf(sessionID); wt != nil {
+		wt.clearOverrideBlocked(paneID)
+	}
+}
+
+func (s *Server) setPaneWaitKind(sessionID, paneID string, kind waitKind) {
+	if s == nil || sessionID == "" || paneID == "" {
+		return
+	}
+	if wt := s.herdrSocks.waitKindsOf(sessionID); wt != nil {
+		wt.set(paneID, kind)
+	}
+}
+
+// startupDoneProbeHook is an optional test seam returning the live pane screen
+// and an optional hasUser override (+1 has user turn, -1 confirmed no user turn,
+// 0 unknown) for startupSuppressEvidence.
+var (
+	startupDoneProbeMu sync.RWMutex
+	startupDoneProbeFn func(sess *term.Session, pane herdr.Pane) (screen string, hasUser int, ok bool)
+)
+
+func setStartupDoneProbeHook(fn func(sess *term.Session, pane herdr.Pane) (screen string, hasUser int, ok bool)) {
+	startupDoneProbeMu.Lock()
+	startupDoneProbeFn = fn
+	startupDoneProbeMu.Unlock()
+}
+
+func getStartupDoneProbeHook() func(sess *term.Session, pane herdr.Pane) (screen string, hasUser int, ok bool) {
+	startupDoneProbeMu.RLock()
+	fn := startupDoneProbeFn
+	startupDoneProbeMu.RUnlock()
+	return fn
+}
+
+func convoHasUserTurn(p convo.Parser) bool {
+	if p == nil {
+		return false
+	}
+	if d, ok := p.(*convo.Devin); ok {
+		return d.HasUserTurn()
+	}
+	if p.Trimmed() && p.First() > 0 {
+		return true
+	}
+	for _, e := range p.Since(0) {
+		if e.Role == convo.RoleUser {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) readPaneScreenForStartupCheck(ctx context.Context, sess *term.Session, pane herdr.Pane) string {
+	if s == nil || sess == nil || sess.Client() == nil || pane.ID == "" {
+		return ""
+	}
+	socket := s.herdrSocks.get(sess.ID)
+	if socket == "" {
+		return ""
+	}
+	pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	c, err := herdr.DialWait(pctx, sess.Client(), socket, time.Second)
+	if err != nil {
+		return ""
+	}
+	defer c.Close()
+	shown, _, _, err := paneScreenCutFor(pctx, c, pane.ID, isAgyAgent(pane.Agent))
+	if err != nil {
+		return ""
+	}
+	return shown
+}
+
+func (s *Server) clearPaneDoneSuppress(sessionID, paneID string) {
+	if s == nil || sessionID == "" || paneID == "" {
+		return
+	}
+	if rs := s.herdrSocks.roundsOf(sessionID); rs != nil {
+		rs.clearSuppress(paneID)
+	}
+}
+
+func (s *Server) isPaneDoneSuppressed(sessionID, paneID string, round int64) bool {
+	if s == nil || sessionID == "" || paneID == "" {
+		return false
+	}
+	if rs := s.herdrSocks.roundsOf(sessionID); rs != nil {
+		return rs.isSuppressed(paneID, round)
+	}
+	return false
+}
+
+func (s *Server) clearPaneWaitKind(sessionID, paneID string) {
+	if s == nil || sessionID == "" || paneID == "" {
+		return
+	}
+	if wt := s.herdrSocks.waitKindsOf(sessionID); wt != nil {
+		wt.clear(paneID)
+	}
+}
+
+// probeSubagentWaitKind reads a blocked confirmed subagent's screen/log once
+// after waitScreenDelay to classify its wait_kind for the parent conversation
+// banner, even when push alerts are disabled or suppressed by preferences.
+func (s *Server) probeSubagentWaitKind(sess *term.Session, tr herdr.Transition, wait uint64, tag string) {
+	timing := readNotifyTiming()
+	doneCh := s.waitAlerts.doneCh(tag, wait)
+	finishedCh := sess.Finished()
+	if timing.screenDelay > 0 {
+		tm := time.NewTimer(timing.screenDelay)
+		defer tm.Stop()
+		select {
+		case <-tm.C:
+		case <-doneCh:
+			return
+		case <-finishedCh:
+			return
+		}
+	}
+	if !s.waitAlerts.current(tag, wait) || !sessRunning(sess) {
+		return
+	}
+	w, _ := s.readWaitAsk(sess, tr.Pane)
+	if !s.waitAlerts.current(tag, wait) || !sessRunning(sess) {
+		return
+	}
+	s.setPaneWaitKind(sess.ID, tr.Pane.ID, w.kind)
+}
+
+func (s *Server) paneFailed(sessionID, pane string, round int64) string {
+	if s == nil {
+		return ""
+	}
+	if p := s.herdrSocks.bgOf(sessionID); p != nil {
+		return p.failed(pane, round)
+	}
+	return ""
+}
+
+// onHerdrTransition alerts on "needs you", error stops, and finishing work,
+// and replaces a "needs you" alert once the agent no longer waits.
+func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.Transition) {
 	tag := waitTagPrefix(sess.ID) + strings.ReplaceAll(tr.Pane.ID, ":", "-")
+	if tr.From == herdr.StatusBlocked && tr.To != herdr.StatusBlocked {
+		s.clearPaneWaitKind(sess.ID, tr.Pane.ID)
+	}
+	if tr.To == herdr.StatusGone {
+		s.clearPaneWaitKind(sess.ID, tr.Pane.ID)
+		s.waitAlerts.forgetPane(tag)
+		if tr.From != herdr.StatusBlocked {
+			s.waitAlerts.end(tag)
+		}
+	}
+	if s.notifier == nil && getSendAlertHook() == nil {
+		if tr.From == herdr.StatusBlocked && tr.To != herdr.StatusBlocked {
+			s.waitAlerts.end(tag)
+		}
+		if tr.To == herdr.StatusGone {
+			s.waitAlerts.end(tag)
+		}
+		if tr.To == herdr.StatusBlocked {
+			wait := s.waitAlerts.begin(tag)
+			if logAsk, ok := s.pendingLogAsk(sess.ID, tr.Pane); ok {
+				s.setPaneWaitKind(sess.ID, tr.Pane.ID, logAsk.kind)
+			}
+			if _, isSub := s.paneParent(sess.ID, tr.Pane.ID); isSub {
+				s.notifyWg.Add(1)
+				go func() {
+					defer s.notifyWg.Done()
+					s.probeSubagentWaitKind(sess, tr, wait, tag)
+				}()
+			}
+		}
+		return
+	}
 	// The round this change began (see seenRounds): a "finished" that waits
 	// to know what was left running goes only if it is the round still.
 	var round int64
+	var roundStart time.Time
 	if rs := s.herdrSocks.roundsOf(sess.ID); rs != nil {
 		if x, ok := rs.current(tr.Pane.ID); ok {
 			round = x.n
 		}
+		if ts := rs.turnStart(tr.Pane.ID); ts > 0 {
+			roundStart = time.UnixMilli(ts)
+		}
 	}
 	still := func() bool {
+		if !sessRunning(sess) {
+			return false
+		}
 		rs := s.herdrSocks.roundsOf(sess.ID)
-		if rs == nil || round == 0 {
+		if round == 0 {
 			return true // (no rounds kept: as before, at once)
+		}
+		if rs == nil {
+			// rounds existed when this transition began; nil now means the
+			// watcher/session shut down while we were waiting.
+			return false
 		}
 		x, ok := rs.current(tr.Pane.ID)
 		return ok && x.n == round && x.status == herdr.StatusDone
 	}
 	// moved: the pane is in another round now.
 	moved := func() bool {
+		if !sessRunning(sess) {
+			return true
+		}
 		rs := s.herdrSocks.roundsOf(sess.ID)
-		if rs == nil || round == 0 {
+		if round == 0 {
 			return false
+		}
+		if rs == nil {
+			return true
 		}
 		x, ok := rs.current(tr.Pane.ID)
 		return !ok || x.n != round
 	}
-	// Opened, the alert shows this agent on the agents page: its question's
-	// card whole, what it did; its terminal a tap away. (A terminal's own
-	// alerts, a bell, open its terminal: see onTerminalAlert.)
-	note := notify.Note{Body: where, BodyZh: where, URL: agentAddress(sess.ID, tr.Pane.ID), Tag: tag}
+	addr := agentAddress(sess.ID, tr.Pane.ID)
 	// Waiting no more: the alert on the devices is replaced, also while the
 	// session is looked at (that is often where it was answered).
 	if tr.From == herdr.StatusBlocked && tr.To != herdr.StatusBlocked {
 		if al := s.waitAlerts.end(tag); al != nil {
-			note.Replace, note.Quiet = true, true
-			note.Title, note.TitleZh = agent+" no longer waits for you", agentZh+" 不再等你了"
-			if tr.To != herdr.StatusDone {
-				s.replaceAlert(sess.OwnerID, al, note)
+			parentPane := ""
+			if al.subagent {
+				parentPane, _ = s.paneParent(sess.ID, tr.Pane.ID)
+			}
+			who := s.alertWhoDetail(sess, h, tr, parentPane)
+			if al.taskEn != "" && who.taskEn == "" {
+				who.taskEn, who.taskZh = al.taskEn, al.taskZh
+			}
+			if al.ctxEn != "" && who.ctxEn == "" {
+				who.ctxEn, who.ctxZh = al.ctxEn, al.ctxZh
+			}
+			if al.host != "" && who.host == "" {
+				who.host = al.host
+			}
+			if al.agentEn != "" && who.agentEn == "" {
+				who.agentEn, who.agentZh = al.agentEn, al.agentZh
+			}
+			if al.parentEn != "" && who.parentEn == "" {
+				who.parentEn, who.parentZh = al.parentEn, al.parentZh
+			}
+			tEn, tZh, bEn, bZh := alertText(alertHandled, al.subagent, who.taskEn, who.taskZh, "", "", who.ctxEn, who.ctxZh)
+			note := notify.Note{
+				Title: tEn, TitleZh: tZh, Body: bEn, BodyZh: bZh,
+				URL: addr, Tag: tag, Replace: true, Quiet: true, Kind: "handled",
+			}
+			who.applyTo(&note)
+			prefs := s.notifyPrefs(sess.OwnerID)
+			if tr.To != herdr.StatusDone || (al.subagent && prefs.NotifySubagents != "all") || s.isPaneDoneSuppressed(sess.ID, tr.Pane.ID, round) {
+				s.replaceAlert(sess.OwnerID, al, note, false)
 				return
 			}
 			// (Finished, unless subagents it sent off are still out.)
+			s.notifyWg.Add(1)
 			go func() {
+				defer s.notifyWg.Done()
 				st := s.bgAwait(sess.ID, tr.Pane.ID, round)
 				if moved() {
 					// (Another round since, which tells of itself: this one's
@@ -420,28 +1187,104 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 					// till then.)
 					return
 				}
+				sctx, scancel := sessionCtx(sess)
+				pPane, isSub := s.paneParentWait(sctx, sess.ID, tr.Pane.ID)
+				scancel()
+				if !sessRunning(sess) || moved() {
+					return
+				}
+				prefs := s.notifyPrefs(sess.OwnerID)
+				if isSub && prefs.NotifySubagents != "all" {
+					s.replaceAlert(sess.OwnerID, al, note, false)
+					return
+				}
 				// (Not known in time: finished, as before there was any reading.)
-				if st != bgRunning && st != bgMoved && still() {
-					body, bodyZh := s.doneBody(sess, tr, round, where)
+				upgraded := false
+				if st != bgRunning && st != bgMoved && still() && !s.isPaneDoneSuppressed(sess.ID, tr.Pane.ID, round) && (prefs.NotifyDone || prefs.NotifyFailed) {
+					outcome := s.turnOutcomeFor(sess, tr, round)
+					if moved() || !still() {
+						return
+					}
+					if outcome.interrupted {
+						if s.mayMarkRoundInterrupted(sess.ID, tr.Pane.ID, round, outcome.interruptEv) {
+							s.replaceAlert(sess.OwnerID, al, note, false)
+							return
+						}
+					}
+					if ev := s.startupSuppressEvidence(context.Background(), sess, tr.Pane, round, outcome); s.maySuppressDone(sess.ID, tr.Pane.ID, round, ev) {
+						s.replaceAlert(sess.OwnerID, al, note, false)
+						return
+					}
+					var reasonEn, reasonZh, detailEn, detailZh string
+					kind := alertDone
+					allow := prefs.NotifyDone
+					quiet := !prefs.NotifyDoneSound
+					if outcome.failKind != "" {
+						kind = alertFailed
+						allow = prefs.NotifyFailed
+						quiet = false
+						reasonEn, reasonZh = failedReason(outcome.failKind)
+						detailEn, detailZh = inPageDetailLine(reasonEn), inPageDetailLine(reasonZh)
+					} else if allow {
+						reason := doneReasonFromSaid(outcome.said, tr.Pane.Title, tr.Pane.Agent)
+						reasonEn, reasonZh = reason, reason
+						rawSaid := outcome.said
+						if strings.TrimSpace(rawSaid) == "" {
+							rawSaid = s.lastConvoAssistantReply(sess.ID, tr.Pane, roundStart)
+						}
+						detail := doneDetailFromSaid(rawSaid, tr.Pane.Title, tr.Pane.Agent)
+						detailEn, detailZh = detail, detail
+					}
 					// (Looked at again after that read on the host: another round
 					// begun meanwhile tells of itself — review r2c-4.)
 					if moved() {
 						return
 					}
-					if still() {
-						note.Title, note.TitleZh = agent+" finished", agentZh+" 已完成"
-						note.Body, note.BodyZh = body, bodyZh
+					if allow && still() {
+						sub := al.subagent || isSub
+						if sub && pPane != "" && !al.subagent {
+							who = s.alertWhoDetail(sess, h, tr, pPane)
+						}
+						tEn, tZh, bEn, bZh = alertText(kind, sub, who.taskEn, who.taskZh, reasonEn, reasonZh, who.ctxEn, who.ctxZh)
+						note.Title, note.TitleZh = tEn, tZh
+						note.Body, note.BodyZh = bEn, bZh
+						who.applyTo(&note)
+						note.Detail, note.DetailZh = detailEn, detailZh
+						note.Quiet = quiet
+						note.Subagent = sub
+						if kind == alertFailed {
+							note.Kind = "failed"
+							note.SummaryKind = notify.SummaryFailed
+						} else {
+							note.Kind = "done"
+						}
+						upgraded = true
 					}
 				}
-				s.replaceAlert(sess.OwnerID, al, note)
+				s.replaceAlert(sess.OwnerID, al, note, upgraded)
 			}()
 			return
 		}
 	}
 	if tr.To == herdr.StatusBlocked {
 		wait := s.waitAlerts.begin(tag) // (also while looked at: a later alert must not be for this wait)
-		if !s.paneWatched(sess.ID, tr.Pane.ID) {
-			go s.alertWaiting(sess, tr, wait, note, agent, agentZh)
+		if logAsk, ok := s.pendingLogAsk(sess.ID, tr.Pane); ok {
+			s.setPaneWaitKind(sess.ID, tr.Pane.ID, logAsk.kind)
+		}
+		prefs := s.notifyPrefs(sess.OwnerID)
+		_, isSub := s.paneParent(sess.ID, tr.Pane.ID)
+		if !s.paneWatched(sess.ID, tr.Pane.ID) && prefs.NotifyNeeds && !(isSub && prefs.NotifySubagents == "off") {
+			s.notifyWg.Add(1)
+			go func() {
+				defer s.notifyWg.Done()
+				s.alertWaiting(sess, h, tr, wait, tag)
+			}()
+		} else if isSub {
+			s.notifyWg.Add(1)
+			go func() {
+				defer s.notifyWg.Done()
+				s.probeSubagentWaitKind(sess, tr, wait, tag)
+			}()
 		}
 		return
 	}
@@ -449,63 +1292,286 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 		return
 	}
 	if tr.To == herdr.StatusDone && tr.From == herdr.StatusWorking {
+		if s.isPaneDoneSuppressed(sess.ID, tr.Pane.ID, round) {
+			return
+		}
+		if p := s.notifyPrefs(sess.OwnerID); !p.NotifyDone && !p.NotifyFailed {
+			return
+		}
 		doneAt := time.Now().UnixMilli()
-		note.Title, note.TitleZh, note.Quiet = agent+" finished", agentZh+" 已完成", true
 		// Not while subagents it sent off are out (it works on once they
 		// are back); and only if, once that is known, it is done still, in
 		// the same round, with no one looking.
+		s.notifyWg.Add(1)
 		go func() {
+			defer s.notifyWg.Done()
 			// (Not known in time — a slow host — it goes, as before there was
 			// any reading: one too many over one never sent.)
 			if st := s.bgAwait(sess.ID, tr.Pane.ID, round); st == bgRunning || st == bgMoved {
 				return
 			}
+			// Subagent completion (and subagent errors) do not send push alerts
+			// unless notifySubagents == "all"; wait up to lineageConfirmWait
+			// bound to session lifetime when lineage is not yet decided.
+			sctx, scancel := sessionCtx(sess)
+			parentPane, isSub := s.paneParentWait(sctx, sess.ID, tr.Pane.ID)
+			scancel()
+			if !sessRunning(sess) {
+				return
+			}
+			prefs := s.notifyPrefs(sess.OwnerID)
+			if isSub && prefs.NotifySubagents != "all" {
+				return
+			}
 			if !still() || s.paneWatched(sess.ID, tr.Pane.ID) {
 				return
 			}
+			// Devin CLI 3000.16+: herdr may report "done" while Devin sits on a
+			// command/edit approval menu (e.g. "Allow ← ◼◼◼◼ → Once Exec(...)").
+			// Check the live screen before sending a false "Done" notification.
+			if isDevinAgent(tr.Pane.Agent) {
+				if app, waits := s.probeDevinApprovalScreen(context.Background(), sess, tr.Pane.ID); waits {
+					s.setPaneBlockedOverride(sess.ID, tr.Pane.ID, waitKindApprove)
+					btr := tr
+					btr.To = herdr.StatusBlocked
+					btr.Pane.AgentStatus = herdr.StatusBlocked
+					if title := convo.DevinApprovalSummary(app); title != "" {
+						btr.Pane.Title = title
+					}
+					s.onHerdrTransition(sess, h, btr)
+					return
+				}
+			}
 			// (Its log not written for a while before: herdr telling
 			// "done" again, nothing done — doneQuiet. Not known: it goes.)
-			lctx, cancel := context.WithTimeout(context.Background(), seenRecheckWait)
-			wrote, known := s.paneLogWrote(lctx, sess, tr.Pane)
-			cancel()
-			if known && doneQuiet(wrote, doneAt) {
+			if sess.Client() != nil {
+				lctx, cancel := context.WithTimeout(context.Background(), seenRecheckWait)
+				wrote, known := s.paneLogWrote(lctx, sess, tr.Pane)
+				cancel()
+				if known && doneQuiet(wrote, doneAt) {
+					return
+				}
+			}
+			if !isSub {
+				parentPane = ""
+			}
+			who := s.alertWhoDetail(sess, h, tr, parentPane)
+			outcome := s.turnOutcomeFor(sess, tr, round)
+			if !still() {
 				return
 			}
-			note.Body, note.BodyZh = s.doneBody(sess, tr, round, where)
+			if outcome.interrupted {
+				if s.mayMarkRoundInterrupted(sess.ID, tr.Pane.ID, round, outcome.interruptEv) {
+					return
+				}
+			}
+			if s.isPaneDoneSuppressed(sess.ID, tr.Pane.ID, round) {
+				return
+			}
+			if ev := s.startupSuppressEvidence(context.Background(), sess, tr.Pane, round, outcome); s.maySuppressDone(sess.ID, tr.Pane.ID, round, ev) {
+				return
+			}
+			var note notify.Note
+			if outcome.failKind != "" {
+				if !prefs.NotifyFailed {
+					return
+				}
+				reasonEn, reasonZh := failedReason(outcome.failKind)
+				tEn, tZh, bEn, bZh := alertText(alertFailed, isSub, who.taskEn, who.taskZh, reasonEn, reasonZh, who.ctxEn, who.ctxZh)
+				note = notify.Note{
+					Title: tEn, TitleZh: tZh, Body: bEn, BodyZh: bZh,
+					Detail: inPageDetailLine(reasonEn), DetailZh: inPageDetailLine(reasonZh),
+					SummaryKind: notify.SummaryFailed, Subagent: isSub,
+					URL: addr, Tag: tag, Quiet: false, Kind: "failed",
+				}
+				who.applyTo(&note)
+			} else {
+				if !prefs.NotifyDone {
+					return
+				}
+				reason := doneReasonFromSaid(outcome.said, tr.Pane.Title, tr.Pane.Agent)
+				rawSaid := outcome.said
+				if strings.TrimSpace(rawSaid) == "" {
+					rawSaid = s.lastConvoAssistantReply(sess.ID, tr.Pane, roundStart)
+				}
+				detail := doneDetailFromSaid(rawSaid, tr.Pane.Title, tr.Pane.Agent)
+				tEn, tZh, bEn, bZh := alertText(alertDone, isSub, who.taskEn, who.taskZh, reason, reason, who.ctxEn, who.ctxZh)
+				note = notify.Note{
+					Title: tEn, TitleZh: tZh, Body: bEn, BodyZh: bZh,
+					Detail: detail, DetailZh: detail,
+					URL: addr, Tag: tag, Quiet: !prefs.NotifyDoneSound, Kind: "done",
+				}
+				who.applyTo(&note)
+			}
 			// (The last look, after all that is read on the host: meanwhile at
 			// work again, waiting, or looked at — none goes. review r2a-8, r2b-4.)
 			if !still() || s.paneWatched(sess.ID, tr.Pane.ID) {
 				return
 			}
-			// (Heard, for one who asked for a sound when an agent finishes.)
-			note.Quiet = !s.chimeOnDone(sess.OwnerID)
-			s.notifier.Send(context.Background(), sess.OwnerID, note)
+			s.sendHerdrAgentNote(context.Background(), sess.ID, sess.OwnerID, note, true)
 		}()
 	}
 }
 
-// doneBody: a finished alert's words — what the agent said last (its first
-// words, the marks of its Markdown left out), then where it is; where it
-// said nothing known, its terminal's title if that says anything, then
-// where. Read after bgAwait (lastAnswer's read is that one's).
-func (s *Server) doneBody(sess *term.Session, tr herdr.Transition, round int64, where string) (string, string) {
-	said := plainWords(s.lastAnswer(sess, tr, round))
-	if said == "" && titleSays(tr.Pane.Title, tr.Pane.Agent) {
-		said = truncate(maskSecrets(tr.Pane.Title), doneSaidMax)
+func doneReasonFromSaid(rawSaid, title, agent string) string {
+	said := plainWords(rawSaid)
+	if said == "" && titleSays(title, agent) {
+		said = clipWords(maskSecrets(title), alertReasonMax)
 	}
-	if said == "" {
-		return where, where
+	return said
+}
+
+// doneDetailFromSaid produces the ~160-rune plain-text summary of an agent's
+// last assistant reply for rich in-page alert cards: masks secrets and strips
+// Markdown on the complete text BEFORE clipping, and falls back to a meaningful
+// terminal title.
+func doneDetailFromSaid(rawSaid, title, agent string) string {
+	said := maskSecrets(rawSaid)
+	said = stripMarkdown(said)
+	said = maskSecrets(normalizeSpace(said))
+	if said != "" {
+		return clipWords(said, inPageDetailMax)
 	}
-	return said + "\n" + where, said + "\n" + where
+	if titleSays(title, agent) {
+		return clipWords(maskSecrets(normalizeSpace(title)), inPageDetailMax)
+	}
+	return ""
+}
+
+func canonicalAgentKind(agent string) string {
+	switch {
+	case isClaudeAgent(agent):
+		return "claude"
+	case isCodexAgent(agent):
+		return "codex"
+	case isOpenCodeAgent(agent):
+		return "opencode"
+	case isAgyAgent(agent):
+		return "agy"
+	case isDevinAgent(agent):
+		return "devin"
+	case isPiAgent(agent):
+		return "pi"
+	default:
+		return strings.ToLower(strings.TrimSpace(agent))
+	}
+}
+
+func parseConvoEntryTime(ts string) (time.Time, bool) {
+	ts = strings.TrimSpace(ts)
+	if ts == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+	} {
+		if t, err := time.Parse(layout, ts); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// lastConvoAssistantReply peeks the already-parsed in-memory conversation
+// state for pane (never issuing SSH reads) and returns the text of the latest
+// assistant reply since the last user message, or "" when unavailable.
+//
+// Fallback is strictly gated on:
+//  1. matching canonical agent type (pane.Agent vs cached st.agent),
+//  2. non-empty matching session ID (paneSID vs cached st.sid; never falls back
+//     when either session ID is missing),
+//  3. a valid entry timestamp at or after roundStart (adjusted by host clock
+//     offset when known).
+//
+// Scans backwards from the parser's tail without copying the full history.
+func (s *Server) lastConvoAssistantReply(sessionID string, pane herdr.Pane, roundStart time.Time) string {
+	if s == nil || sessionID == "" || pane.ID == "" || roundStart.IsZero() {
+		return ""
+	}
+	paneAgent := canonicalAgentKind(pane.Agent)
+	paneSID := strings.TrimSpace(agentSession(pane))
+	if paneAgent == "" || paneSID == "" {
+		return ""
+	}
+	st := s.convos.peek(sessionID + "\x00" + pane.ID)
+	if st == nil {
+		return ""
+	}
+	st.mu.Lock()
+	var reply convo.AssistantReply
+	var ok bool
+	if st.parser != nil && st.reason == "" && !st.sub &&
+		canonicalAgentKind(st.agent) == paneAgent &&
+		st.sid != "" && strings.EqualFold(paneSID, strings.TrimSpace(st.sid)) {
+		reply, ok = convo.LastAssistantReply(st.parser)
+	}
+	st.mu.Unlock()
+	if !ok || strings.TrimSpace(reply.Text) == "" {
+		return ""
+	}
+	entryAt, validTime := parseConvoEntryTime(reply.Time)
+	if !validTime {
+		return ""
+	}
+	if lt := s.herdrSocks.lineageOf(sessionID); lt != nil {
+		if off, known := lt.clockOffset(); known {
+			entryAt = entryAt.Add(-time.Duration(off) * time.Millisecond)
+		}
+	}
+	if entryAt.Before(roundStart) {
+		return ""
+	}
+	return reply.Text
+}
+
+var (
+	mdFenceRe      = regexp.MustCompile("(?m)```[a-zA-Z0-9_.+-]*")
+	mdImageRe      = regexp.MustCompile(`!\[([^\]]*)\]\([^)]*\)`)
+	mdLinkRe       = regexp.MustCompile(`\[([^\]]*)\]\([^)]*\)`)
+	mdHeadingRe    = regexp.MustCompile(`(?m)(?:^|\s)#{1,6}\s+`)
+	mdBlockquoteRe = regexp.MustCompile(`(?m)^\s*>\s*`)
+	mdHRRe         = regexp.MustCompile(`(?m)^\s*([-*_]){3,}\s*$`)
+	mdListRe       = regexp.MustCompile(`(?m)(?:^|\s)(?:[-*+]|\d+\.)\s+`)
+	mdStrongRe     = regexp.MustCompile(`\*\*|__|~~|` + "`+")
+	mdItalicStarRe = regexp.MustCompile(`(^|[\s(\[{"'（【「])\*([^\s*][^*]*?[^\s*]|[^\s*])\*($|[\s.,;:!?)\]}"'）。，！？；：])`)
+)
+
+// stripMarkdown strips common Markdown formatting (fenced code markers,
+// images, links, headings, blockquotes, list bullets, bold/italic/code marks)
+// while keeping readable prose text. Works on both raw multiline Markdown and
+// already whitespace-flattened strings.
+func stripMarkdown(s string) string {
+	s = mdFenceRe.ReplaceAllString(s, " ")
+	s = mdImageRe.ReplaceAllString(s, "$1")
+	s = mdLinkRe.ReplaceAllString(s, "$1")
+	s = mdHRRe.ReplaceAllString(s, " ")
+	s = mdBlockquoteRe.ReplaceAllString(s, "")
+	s = mdHeadingRe.ReplaceAllString(s, " ")
+	s = mdListRe.ReplaceAllString(s, " ")
+	s = mdStrongRe.ReplaceAllString(s, "")
+	s = mdItalicStarRe.ReplaceAllString(s, "$1$2$3")
+	return s
+}
+
+// doneReason returns body line 1 for a finished alert — the agent's last words
+// (stripped of Markdown), else its terminal title when meaningful, else "".
+// Read after bgAwait (lastAnswer's read is that one's).
+func (s *Server) doneReason(sess *term.Session, tr herdr.Transition, round int64) string {
+	return doneReasonFromSaid(s.lastAnswer(sess, tr, round), tr.Pane.Title, tr.Pane.Agent)
 }
 
 const doneSaidMax = 120
 
 var mdMarks = regexp.MustCompile("(\\*\\*|__|`+|^#{1,6}\\s+|(^|\\s)[-*+]\\s+|(^|\\s)\\d+\\.\\s+|\\[([^\\]]*)\\]\\([^)]*\\))")
 
-// plainWords: an answer as a line of an alert — Markdown's marks out (a
-// link its words), cut at a sentence's end where one falls early enough.
+// plainWords: an answer as a line of an alert — masks secrets and strips
+// Markdown's marks (a link keeps its words) on the complete text before
+// cutting at a sentence's end where one falls early enough.
 func plainWords(s string) string {
+	s = maskSecrets(s)
 	s = mdMarks.ReplaceAllStringFunc(s, func(m string) string {
 		if sub := mdMarks.FindStringSubmatch(m); sub != nil && sub[4] != "" {
 			return sub[4]
@@ -583,7 +1649,7 @@ func titleSays(title, program string) bool {
 	// Told by its first word, the program's: "修复 --help 输出格式" is words.)
 	first := strings.ToLower(path.Base(strings.Fields(t)[0]))
 	switch first {
-	case strings.ToLower(program), "agy", "claude", "codex", "opencode", "gemini", "devin":
+	case strings.ToLower(program), "agy", "claude", "codex", "opencode", "gemini", "devin", "pi":
 		return false
 	}
 	return true
@@ -606,6 +1672,8 @@ func agentProgram(a string) (string, string) {
 		return "Antigravity CLI", "Antigravity CLI"
 	case "devin", "devin-cli":
 		return "Devin", "Devin"
+	case "pi", "pi-coding-agent":
+		return "pi", "pi"
 	}
 	return a, a
 }
@@ -624,18 +1692,29 @@ func (s *Server) bgAwait(session, pane string, round int64) string {
 }
 
 // replaceAlert replaces an alert, unless the agent waits again meanwhile.
-func (s *Server) replaceAlert(user int64, al *waitAlert, note notify.Note) {
-	s.waitAlerts.sendReplacement(al.tag, func() bool { return s.notifier.Send(context.Background(), user, note) })
+func (s *Server) replaceAlert(user int64, al *waitAlert, note notify.Note, recordDedup bool) {
+	s.waitAlerts.sendReplacement(al.tag, func() bool {
+		out := s.sendHerdrAgentNote(context.Background(), al.session, user, note, recordDedup)
+		return out == notify.SendSent || out == notify.SendHeld
+	})
 }
 
-// endSessionAlerts replaces the "needs you" alerts of a session that ended.
+// endSessionAlerts cleans up all wait state for a session that ended and
+// replaces any already-sent "needs you" alerts.
 func (s *Server) endSessionAlerts(sess *term.Session) {
-	if s.notifier == nil {
+	s.forgetHerdrAgentAlert(sess.ID)
+	ended := s.waitAlerts.endSession(sess.ID)
+	if s.notifier == nil && getSendAlertHook() == nil {
 		return
 	}
-	for _, al := range s.waitAlerts.endSession(sess.ID) {
-		note := notify.Note{Title: sess.HostName + ": session ended", TitleZh: sess.HostName + "：会话已结束", URL: "/", Tag: al.tag, Quiet: true, Replace: true}
-		s.replaceAlert(sess.OwnerID, al, note)
+	for _, al := range ended {
+		taskEn, taskZh := al.taskEn, al.taskZh
+		if taskEn == "" {
+			taskEn, taskZh = sess.HostName, sess.HostName
+		}
+		tEn, tZh, bEn, bZh := alertText(alertSessionEnded, false, taskEn, taskZh, "", "", al.ctxEn, al.ctxZh)
+		note := notify.Note{Title: tEn, TitleZh: tZh, Body: bEn, BodyZh: bZh, URL: "/", Tag: al.tag, Quiet: true, Replace: true, Kind: "session_ended"}
+		s.replaceAlert(sess.OwnerID, al, note, false)
 	}
 }
 
@@ -645,53 +1724,288 @@ func agentAddress(session, pane string) string {
 	return "/agents?s=" + url.QueryEscape(session) + "&pane=" + url.QueryEscape(pane)
 }
 
-// alertWaiting sends "needs you" with what the agent asks, read from its
-// screen. When the agent asks with a menu and all it shows with it fits in
-// the alert, the first and last choices become buttons, answering with a
-// single-use token while this wait lasts and the screen is unchanged.
-// Without the screen (herdr slow or gone) the alert goes as it is.
-func (s *Server) alertWaiting(sess *term.Session, tr herdr.Transition, wait uint64, note notify.Note, agent, agentZh string) {
-	note.Title, note.TitleZh = agent+" needs you", agentZh+" 在等你处理"
-	note.Distinct = true // (another wait than the last alert of this pane)
-	al := &waitAlert{tag: note.Tag, wait: wait, user: sess.OwnerID, session: sess.ID, pane: tr.Pane.ID}
-	if text, digest, ok := s.waitingScreen(sess, tr.Pane.ID); ok {
-		w := waitQuestion(text)
-		if w.question != "" {
-			note.Body += "\n" + w.question
+// alertWaiting sends an actionable wait notification after reading the pane's
+// log/screen. When no concrete question is found, it waits and re-reads at 3s
+// and 6s (confirm wait) before falling back to "Waiting for you". Subagents
+// wait subagentNotifyDelay (30s) from the start of the wait (re-arming from
+// the latest real input or screen digest change if either changed before the
+// timer fires).
+func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transition, wait uint64, tag string) {
+	waitStart := time.Now()
+	timing := readNotifyTiming()
+	doneCh := s.waitAlerts.doneCh(tag, wait)
+	finishedCh := sess.Finished()
+	sleepWait := func(d time.Duration) bool {
+		if d <= 0 {
+			return s.waitAlerts.current(tag, wait) && sessRunning(sess)
 		}
-		if w.complete && len(w.menu) >= 2 {
-			first, last := w.menu[0], w.menu[len(w.menu)-1]
-			// A button shows its whole choice, or there is none.
-			if len([]rune(first.label)) <= waitLabelMax && len([]rune(last.label)) <= waitLabelMax {
-				al.digest, al.token, al.keys = digest, randomToken(), map[string]bool{}
-				for _, c := range []waitChoice{first, last} {
-					note.Actions = append(note.Actions, notify.Action{Action: c.key, Title: c.label})
-					al.keys[c.key] = true
-				}
-				note.Answer = al.token
-			}
+		tm := time.NewTimer(d)
+		defer tm.Stop()
+		select {
+		case <-tm.C:
+			return s.waitAlerts.current(tag, wait) && sessRunning(sess)
+		case <-doneCh:
+			return false
+		case <-finishedCh:
+			return false
 		}
-	} else if tr.Pane.Title != "" {
-		note.Body += "\n" + truncate(tr.Pane.Title, 120)
 	}
-	note.BodyZh = note.Body
-	// Looked at meanwhile (the screen was being read): no alert.
-	if s.paneWatched(sess.ID, tr.Pane.ID) || sess.State() != term.StateRunning {
+	// waitSubagentDelay records initial (t0, d0) and arms a single timer for
+	// t0 + delay. When it fires, it re-reads the screen (d1) and
+	// lastInput: if status left waiting it aborts; if lastInput > t0 or d1 != d0
+	// it re-arms from the latest change time with d0 = d1; otherwise it returns
+	// true to send the alert.
+	waitSubagentDelay := func(t0 time.Time, delay time.Duration) bool {
+		if delay <= 0 {
+			return s.waitAlerts.current(tag, wait) && !s.paneWatched(sess.ID, tr.Pane.ID) && sessRunning(sess)
+		}
+		text0, d0, hasD0 := s.readPaneScreen(sess, tr.Pane.ID)
+		if !s.waitAlerts.current(tag, wait) || !sessRunning(sess) {
+			return false
+		}
+		if hasD0 {
+			w0 := waitQuestionFor(tr.Pane.Agent, text0)
+			if w0.kind == waitKindUnknown {
+				if logAsk, hasLog := s.pendingLogAsk(sess.ID, tr.Pane); hasLog {
+					w0 = logAsk
+				}
+			}
+			s.setPaneWaitKind(sess.ID, tr.Pane.ID, w0.kind)
+		}
+		if s.paneWatched(sess.ID, tr.Pane.ID) {
+			return false
+		}
+		if li := s.waitAlerts.lastInputAt(tag); li.After(t0) {
+			t0 = li
+		}
+		for {
+			if rem := time.Until(t0.Add(delay)); rem > 0 {
+				if !sleepWait(rem) {
+					return false
+				}
+			}
+			if !s.waitAlerts.current(tag, wait) || s.paneWatched(sess.ID, tr.Pane.ID) || !sessRunning(sess) {
+				return false
+			}
+			now := time.Now()
+			_, d1, hasD1 := s.readPaneScreen(sess, tr.Pane.ID)
+			if !s.waitAlerts.current(tag, wait) || s.paneWatched(sess.ID, tr.Pane.ID) || !sessRunning(sess) {
+				return false
+			}
+			li := s.waitAlerts.lastInputAt(tag)
+			inputChanged := li.After(t0)
+			screenChanged := hasD0 && hasD1 && d0 != "" && d1 != "" && d1 != d0
+			if inputChanged || screenChanged {
+				newT0 := t0
+				if inputChanged && li.After(newT0) {
+					newT0 = li
+				}
+				if screenChanged && now.After(newT0) {
+					newT0 = now
+				}
+				if !newT0.After(t0) {
+					newT0 = now
+				}
+				t0 = newT0
+				if hasD1 && d1 != "" {
+					d0, hasD0 = d1, true
+				}
+				continue
+			}
+			return true
+		}
+	}
+
+	if !sleepWait(timing.screenDelay) {
 		return
 	}
-	s.waitAlerts.send(al, func() bool { return s.notifier.Send(context.Background(), sess.OwnerID, note) })
+	if !s.waitAlerts.current(tag, wait) || s.paneWatched(sess.ID, tr.Pane.ID) || !sessRunning(sess) {
+		return
+	}
+
+	prefs := s.notifyPrefs(sess.OwnerID)
+	if !prefs.NotifyNeeds {
+		return
+	}
+	parentPane, isSub := s.paneParent(sess.ID, tr.Pane.ID)
+	if isSub && prefs.NotifySubagents == "off" {
+		return
+	}
+	var (
+		w      waitAsk
+		digest string
+	)
+	subDelay := timing.subagentDelay(prefs.NotifySubagentDelay)
+	if isSub && subDelay > 0 {
+		if !waitSubagentDelay(waitStart, subDelay) {
+			return
+		}
+		parentPane, isSub = s.paneParent(sess.ID, tr.Pane.ID)
+		w, digest = s.readWaitAsk(sess, tr.Pane)
+		if s.waitAlerts.current(tag, wait) {
+			s.setPaneWaitKind(sess.ID, tr.Pane.ID, w.kind)
+		}
+	} else {
+		w, digest = s.readWaitAsk(sess, tr.Pane)
+		if s.waitAlerts.current(tag, wait) {
+			s.setPaneWaitKind(sess.ID, tr.Pane.ID, w.kind)
+		}
+		if w.kind == waitKindUnknown {
+			for _, d := range timing.confirmDelays {
+				if !sleepWait(d) {
+					return
+				}
+				if !s.waitAlerts.current(tag, wait) || s.paneWatched(sess.ID, tr.Pane.ID) || !sessRunning(sess) {
+					return
+				}
+				// Re-check lineage in case this pane was confirmed as a subagent meanwhile.
+				if !isSub {
+					if p, sub := s.paneParent(sess.ID, tr.Pane.ID); sub {
+						parentPane, isSub = p, true
+						prefs = s.notifyPrefs(sess.OwnerID)
+						if !prefs.NotifyNeeds || prefs.NotifySubagents == "off" {
+							return
+						}
+						subDelay = timing.subagentDelay(prefs.NotifySubagentDelay)
+						if subDelay > 0 {
+							if !waitSubagentDelay(waitStart, subDelay) {
+								return
+							}
+							parentPane, isSub = s.paneParent(sess.ID, tr.Pane.ID)
+							w, digest = s.readWaitAsk(sess, tr.Pane)
+							if s.waitAlerts.current(tag, wait) {
+								s.setPaneWaitKind(sess.ID, tr.Pane.ID, w.kind)
+							}
+							break
+						}
+					}
+				}
+				w, digest = s.readWaitAsk(sess, tr.Pane)
+				if s.waitAlerts.current(tag, wait) {
+					s.setPaneWaitKind(sess.ID, tr.Pane.ID, w.kind)
+				}
+				if w.kind != waitKindUnknown {
+					break
+				}
+			}
+		}
+	}
+
+	// Looked at, settings changed, or session ended meanwhile: no alert.
+	if !s.waitAlerts.current(tag, wait) || s.paneWatched(sess.ID, tr.Pane.ID) || !sessRunning(sess) {
+		return
+	}
+	prefs = s.notifyPrefs(sess.OwnerID)
+	if !prefs.NotifyNeeds || (isSub && prefs.NotifySubagents == "off") {
+		return
+	}
+
+	who := s.alertWhoDetail(sess, h, tr, parentPane)
+	rawEn, rawZh := w.reasonFor(tr.Pane.Agent)
+	tEn, tZh, bEn, bZh := alertText(w.kind.alertKind(), isSub, who.taskEn, who.taskZh, rawEn, rawZh, who.ctxEn, who.ctxZh)
+	note := notify.Note{
+		Title:       tEn,
+		TitleZh:     tZh,
+		Body:        bEn,
+		BodyZh:      bZh,
+		Detail:      inPageDetailLine(rawEn),
+		DetailZh:    inPageDetailLine(rawZh),
+		SummaryKind: notify.SummaryNeeds,
+		Subagent:    isSub,
+		URL:         agentAddress(sess.ID, tr.Pane.ID),
+		Tag:         tag,
+		Distinct:    true, // (another wait than the last alert of this pane)
+		Quiet:       false,
+		Kind:        "needs",
+	}
+	who.applyTo(&note)
+	al := &waitAlert{
+		tag:      tag,
+		wait:     wait,
+		user:     sess.OwnerID,
+		session:  sess.ID,
+		pane:     tr.Pane.ID,
+		taskEn:   who.taskEn,
+		taskZh:   who.taskZh,
+		ctxEn:    who.ctxEn,
+		ctxZh:    who.ctxZh,
+		host:     who.host,
+		agentEn:  who.agentEn,
+		agentZh:  who.agentZh,
+		parentEn: who.parentEn,
+		parentZh: who.parentZh,
+		subagent: isSub,
+	}
+	firstLine := func(s string) string {
+		if i := strings.IndexByte(s, '\n'); i >= 0 {
+			return s[:i]
+		}
+		return s
+	}
+	// Buttons are attached ONLY when the final displayed body line matches the
+	// raw unmasked, unclipped screen prompt verbatim apart from whitespace.
+	if w.complete && exactAlertDisplay(rawEn, rawZh, firstLine(bEn), firstLine(bZh)) && len(w.menu) >= 2 && digest != "" {
+		first, last := w.menu[0], w.menu[len(w.menu)-1]
+		firstZh, lastZh := translateChoiceZh(first.label), translateChoiceZh(last.label)
+		// A button shows its whole, unmasked choice, or there is none.
+		if len([]rune(first.label)) <= waitLabelMax && len([]rune(last.label)) <= waitLabelMax &&
+			maskSecrets(first.label) == first.label && maskSecrets(last.label) == last.label &&
+			maskSecrets(firstZh) == firstZh && maskSecrets(lastZh) == lastZh {
+			al.digest, al.token, al.keys = digest, randomToken(), map[string]bool{}
+			for _, item := range []struct {
+				c  waitChoice
+				zh string
+			}{{first, firstZh}, {last, lastZh}} {
+				note.Actions = append(note.Actions, notify.Action{
+					Action:  item.c.key,
+					Title:   item.c.label,
+					TitleZh: item.zh,
+				})
+				al.keys[item.c.key] = true
+			}
+			note.Answer = al.token
+		}
+	}
+	s.waitAlerts.send(al, func() bool {
+		out := s.sendHerdrAgentNote(context.Background(), sess.ID, sess.OwnerID, note, true)
+		return out == notify.SendSent || out == notify.SendHeld
+	})
 }
 
-// waitingScreen reads a waiting pane's screen, shortly after it started to
-// wait.
-func (s *Server) waitingScreen(sess *term.Session, pane string) (text, digest string, ok bool) {
-	select {
-	case <-time.After(waitScreenDelay):
-	case <-sess.Finished():
-		return "", "", false
+// readWaitAsk reads what a waiting agent is asking.
+// If the live screen shows a question/command and numbered menu, use ONLY the
+// screen's question, menu, and digest (never merging cached log questions with
+// screen menus). Otherwise, if the in-memory conversation log has a pending
+// AskUserQuestion/ExitPlanMode, return it as body text only (no buttons, no
+// digest).
+func (s *Server) readWaitAsk(sess *term.Session, pane herdr.Pane) (waitAsk, string) {
+	if text, digest, ok := s.readPaneScreen(sess, pane.ID); ok {
+		scrAsk := waitQuestionFor(pane.Agent, text)
+		if scrAsk.kind != waitKindUnknown && len(scrAsk.menu) >= 2 && (scrAsk.question != "" || scrAsk.command != "") {
+			return scrAsk, digest
+		}
+		if logAsk, hasLog := s.pendingLogAsk(sess.ID, pane); hasLog {
+			logAsk.menu = nil
+			logAsk.complete = false
+			return logAsk, ""
+		}
+		return scrAsk, digest
+	}
+	if logAsk, hasLog := s.pendingLogAsk(sess.ID, pane); hasLog {
+		logAsk.menu = nil
+		logAsk.complete = false
+		return logAsk, ""
+	}
+	return waitAsk{kind: waitKindUnknown}, ""
+}
+
+// readPaneScreen reads a waiting pane's screen via herdr (or waitScreenHook in tests).
+func (s *Server) readPaneScreen(sess *term.Session, pane string) (text, digest string, ok bool) {
+	if hook := getWaitScreenHook(); hook != nil {
+		return hook(sess, pane)
 	}
 	socket := s.herdrSocks.get(sess.ID)
-	if socket == "" {
+	if socket == "" || sess.Client() == nil {
 		return "", "", false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), waitScreenTimeout)
@@ -740,27 +2054,10 @@ func (s *Server) apiAlertAnswer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "herdr_unavailable", "herdr is not available in this session")
 		return
 	}
-	s.replyToPane(w, r, sess, socket, al.pane, al.digest, []string{b.Key}, "", func() bool { return s.waitAlerts.current(al.tag, al.wait) })
+	s.replyToPane(w, r, sess, socket, al.pane, al.digest, []string{b.Key}, "", "", func() bool { return s.waitAlerts.current(al.tag, al.wait) })
 }
 
 type waitChoice struct{ key, label string }
-
-// As the reply dialog reads a menu (ReplyDialog.tsx, choices): numbered
-// lines in a row, one marked as selected, followed by at most a few lines
-// of blank space, borders or key hints.
-var (
-	waitMenuLine = regexp.MustCompile(`^[\s│|]*([❯›>▶→●◉])?\s*([1-9])[.)]\s+(\S.*?)\s*[│|]?\s*$`)
-	waitBorder   = regexp.MustCompile(`^[\s│|╭╮╰╯─━┌┐└┘]*$`)
-	waitKeyHint  = regexp.MustCompile(`(?i)\b(esc|cancel|confirm)\b`)
-	// A line that is a border alone: the top of a prompt's box or rule.
-	waitRuleLine = regexp.MustCompile(`^\s*[╭┌]?[─━]{3,}[╮┐]?\s*$`)
-)
-
-// isHint: blank space, a border, or a short line of key hints ("Esc to
-// cancel"); a longer line may say more (a warning) and is no hint.
-func isHint(l string) bool {
-	return waitBorder.MatchString(l) || (len([]rune(strings.TrimSpace(l))) <= waitHintMax && waitKeyHint.MatchString(l))
-}
 
 const (
 	waitQuestionMax = 300 // characters of the question in an alert
@@ -768,75 +2065,6 @@ const (
 	waitHintMax     = 40  // characters of a line of key hints
 	waitAboveMax    = 12  // lines above a menu looked at for its box
 )
-
-type waitAsk struct {
-	question string       // what the agent shows with its question, one line
-	menu     []waitChoice // its choices, when it asks with a menu
-	complete bool         // the question is all of the menu's box: buttons may answer it
-}
-
-// waitQuestion finds what a waiting agent asks at the end of its screen: the
-// text above its menu of choices, up to the top of the box or rule the
-// menu is drawn in (complete when found within waitAboveMax lines and short
-// enough to show whole); without a menu, its last lines.
-func waitQuestion(text string) waitAsk {
-	lines := strings.Split(text, "\n")
-	end := len(lines)
-	for end > 0 && !waitMenuLine.MatchString(lines[end-1]) && isHint(lines[end-1]) && len(lines)-end < 3 {
-		end--
-	}
-	var menu []waitChoice
-	marked, start := 0, end
-	for i := end - 1; i >= 0; i-- {
-		m := waitMenuLine.FindStringSubmatch(lines[i])
-		if m == nil {
-			break
-		}
-		menu = append([]waitChoice{{key: m[2], label: m[3]}}, menu...)
-		if m[1] != "" {
-			marked++
-		}
-		start = i
-	}
-	inOrder := true
-	for i, c := range menu {
-		inOrder = inOrder && c.key == strconv.Itoa(i+1)
-	}
-	trimmed := func(i int) string { return strings.Trim(lines[i], " \t│|╭╮╰╯─━┌┐└┘") }
-	if len(menu) < 2 || !inOrder || marked != 1 {
-		// No menu: the last three lines of text.
-		var q []string
-		for i := len(lines) - 1; i >= 0 && len(q) < 3 && len(lines)-i <= 40; i-- {
-			if l := trimmed(i); l != "" && !isHint(l) {
-				q = append([]string{l}, q...)
-			} else if len(q) > 0 {
-				break
-			}
-		}
-		return waitAsk{question: clip(strings.Join(q, " "), waitQuestionMax)}
-	}
-	var q []string
-	top := false
-	for i := start - 1; i >= 0 && start-i <= waitAboveMax; i-- {
-		if waitRuleLine.MatchString(lines[i]) {
-			top = true
-			break
-		}
-		if l := trimmed(i); l != "" {
-			q = append([]string{l}, q...)
-		}
-	}
-	joined := strings.Join(q, " ")
-	complete := top && len(q) > 0 && len([]rune(joined)) <= waitQuestionMax
-	if !complete && !top {
-		// Without its box, the lines right above the menu.
-		if len(q) > 3 {
-			q = q[len(q)-3:]
-		}
-		joined = strings.Join(q, " ")
-	}
-	return waitAsk{question: clip(joined, waitQuestionMax), menu: menu, complete: complete}
-}
 
 // clip shortens s to n characters, the last one an ellipsis.
 func clip(s string, n int) string {
@@ -847,16 +2075,53 @@ func clip(s string, n int) string {
 }
 
 // onTerminalAlert handles bells and OSC 9/777 notifications from programs.
+// Plain BEL (empty message) rings in-page only and never sends a push alert;
+// OSC 9/777 notifications with a message push when notifyBells is enabled,
+// unless suppressed in a herdr session within herdrBellDedupWindow (3s) of an
+// agent notification for the same session.
 func (s *Server) onTerminalAlert(sess *term.Session, a term.Alert) {
-	if s.notifier == nil || s.vis.watched(sess.ID) {
+	if (s.notifier == nil && getSendAlertHook() == nil) || s.vis.watched(sess.ID) {
 		return
 	}
-	body, bodyZh := a.Message, a.Message
-	if body == "" {
-		body, bodyZh = "The terminal rang the bell.", "终端发出了提醒。"
+	msg := strings.TrimSpace(a.Message)
+	if msg == "" {
+		// Plain BEL: in-page chime only (never pushed).
+		return
 	}
-	s.notifier.Send(context.Background(), sess.OwnerID, notify.Note{
-		Title: sess.HostName, TitleZh: sess.HostName, Body: body, BodyZh: bodyZh, URL: "/t/" + sess.ID, Tag: "term-" + sess.ID[:8],
+	if !s.notifyPrefs(sess.OwnerID).NotifyBells {
+		return
+	}
+	info := sess.Info()
+	isHerdr := info.Persistence == "herdr" || s.herdrSocks.get(sess.ID) != ""
+	if isHerdr && s.recentHerdrAgentAlert(sess.ID) {
+		return
+	}
+	sessName := terminalSessionName(info)
+	ctx := ""
+	if h := strings.TrimSpace(info.HostName); h != "" && h != sessName {
+		ctx = h
+	}
+	tEn, tZh, bEn, bZh := alertText(alertTerminal, false, sessName, sessName, msg, msg, ctx, ctx)
+	tag := "term-" + sess.ID
+	if len(sess.ID) > 8 {
+		tag = "term-" + sess.ID[:8]
+	}
+	detail := inPageDetailLine(msg)
+	s.sendNote(context.Background(), sess.OwnerID, notify.Note{
+		Title:    tEn,
+		TitleZh:  tZh,
+		Body:     bEn,
+		BodyZh:   bZh,
+		Task:     clipWords(maskSecrets(normalizeSpace(sessName)), inPageTaskMax),
+		TaskZh:   clipWords(maskSecrets(normalizeSpace(sessName)), inPageTaskMax),
+		Host:     strings.TrimSpace(maskSecrets(normalizeSpace(info.HostName))),
+		Agent:    "Terminal",
+		AgentZh:  "终端",
+		Detail:   detail,
+		DetailZh: detail,
+		URL:      "/t/" + sess.ID,
+		Tag:      tag,
+		Kind:     "needs",
 	})
 }
 
@@ -867,7 +2132,7 @@ var maxPushSubscriptionsPerUser = 10
 
 func (s *Server) apiPushInfo(w http.ResponseWriter, r *http.Request) {
 	if s.notifier == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"enabled": false})
+		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "webhook_prefixes": []string{}})
 		return
 	}
 	subs, err := s.store.PushSubscriptions(r.Context(), currentUser(r).ID)
@@ -876,7 +2141,11 @@ func (s *Server) apiPushInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"enabled": true, "public_key": s.notifier.PublicKey(), "devices": subs, "webhooks": s.notifier.WebhooksEnabled(),
+		"enabled":          true,
+		"public_key":       s.notifier.PublicKey(),
+		"devices":          subs,
+		"webhooks":         s.notifier.WebhooksEnabled(),
+		"webhook_prefixes": s.notifier.WebhookPrefixes(),
 	})
 }
 
@@ -954,7 +2223,7 @@ func (s *Server) apiPushTest(w http.ResponseWriter, r *http.Request) {
 	}
 	s.notifier.Send(r.Context(), currentUser(r).ID, notify.Note{
 		Title: "Corral", Body: "This is a test notification.", TitleZh: "Corral", BodyZh: "这是一条测试通知。", URL: "/settings",
-		Tag: fmt.Sprintf("test-%d", time.Now().Unix()),
+		Tag: fmt.Sprintf("test-%d", time.Now().Unix()), Kind: "test",
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

@@ -4,6 +4,7 @@ import { Check, CircleAlert, CircleCheck, CircleHelp, Copy, Info, TriangleAlert,
 import { errorText } from '../api'
 import { t } from '../i18n'
 import { isPlainPrimaryClick } from '../linkPolicy'
+import { refreshChromeColor } from '../prefs'
 import { AppLink } from './AppLink'
 
 export const isCoarse = () => window.matchMedia('(pointer: coarse)').matches
@@ -69,23 +70,40 @@ function useLayer() {
 
 // Focus handling for modal layers: focus moves in on open, Tab stays inside,
 // Escape closes, and focus returns to where it was afterwards.
-export function useFocusTrap<T extends HTMLElement>(onClose: () => void) {
+// pinFocus: optional selector for a single control that Tab/Shift+Tab must
+// keep focus pinned to (e.g. command palette's combobox, where list items are
+// navigated with Arrow keys instead of Tab).
+export function useFocusTrap<T extends HTMLElement>(
+  onClose: () => void,
+  pinFocus?: string,
+  returnFocus?: () => HTMLElement | null,
+) {
   const ref = useRef<T>(null)
   const closeRef = useRef(onClose)
   closeRef.current = onClose
+  const pinRef = useRef(pinFocus)
+  pinRef.current = pinFocus
+  const returnFocusRef = useRef(returnFocus)
+  returnFocusRef.current = returnFocus
   const isTop = useLayer()
   useEffect(() => {
     const prev = document.activeElement as HTMLElement | null
     const root = ref.current
     leaveField()
     const focusables = () =>
-      [...(root?.querySelectorAll<HTMLElement>('a[href], button:not([disabled]), input:not([disabled]), select, textarea, [tabindex]:not([tabindex="-1"])') ?? [])]
-        .filter((el) => el.offsetParent !== null || el === document.activeElement)
+      [
+        ...(root?.querySelectorAll<HTMLElement>(
+          'a[href]:not([tabindex="-1"]), button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])',
+        ) ?? []),
+      ].filter((el) => el.offsetParent !== null || el === document.activeElement)
     // Fields marked data-touch-nofocus are skipped on touch screens, where
     // focusing them would pop the keyboard over the content.
     const skip = isCoarse() ? ':not([data-touch-nofocus])' : ''
     // (Not a dialog's close in its corner: Enter there would shut it — 11-14.)
-    const first = root?.querySelector<HTMLElement>(`input${skip}, textarea${skip}, select${skip}`) ?? focusables().find((el) => !el.classList.contains('dialog-x') && !(isCoarse() && el.hasAttribute('data-touch-nofocus')))
+    const first =
+      (pinRef.current ? root?.querySelector<HTMLElement>(pinRef.current) : null) ??
+      root?.querySelector<HTMLElement>(`input${skip}, textarea${skip}, select${skip}`) ??
+      focusables().find((el) => !el.classList.contains('dialog-x') && !(isCoarse() && el.hasAttribute('data-touch-nofocus')))
     first?.focus()
     const onKey = (e: KeyboardEvent) => {
       if (!isTop()) return
@@ -95,6 +113,14 @@ export function useFocusTrap<T extends HTMLElement>(onClose: () => void) {
         return
       }
       if (e.key !== 'Tab') return
+      if (pinRef.current) {
+        const pinned = root?.querySelector<HTMLElement>(pinRef.current)
+        if (pinned) {
+          e.preventDefault()
+          if (document.activeElement !== pinned) pinned.focus()
+          return
+        }
+      }
       const list = focusables()
       if (list.length === 0) {
         e.preventDefault()
@@ -112,7 +138,8 @@ export function useFocusTrap<T extends HTMLElement>(onClose: () => void) {
     document.addEventListener('keydown', onKey, true)
     return () => {
       document.removeEventListener('keydown', onKey, true)
-      restoreFocus(prev, root)
+      const explicit = returnFocusRef.current?.() ?? null
+      restoreFocus(explicit && explicit.isConnected ? explicit : prev, root)
     }
   }, [])
   return ref
@@ -145,19 +172,24 @@ export function swallowNextClick() {
 
 let openDialogs = 0
 
-export function Dialog(props: { title: string; onClose: () => void; children: ReactNode; sheet?: boolean; hideTitle?: boolean; wide?: boolean; seeThrough?: boolean; guard?: boolean; busy?: boolean; icon?: ReactNode; tone?: 'danger' | 'warn'; sub?: ReactNode; className?: string; dialogProps?: React.HTMLAttributes<HTMLDivElement> }) {
-  const dismiss = () => !props.guard && !props.busy && props.onClose()
-  const ref = useFocusTrap<HTMLDivElement>(dismiss)
-  const backDown = useRef(false)
+function useModalBackdrop() {
   useEffect(() => {
     if (++openDialogs === 1) document.documentElement.classList.add('modal-open')
     return () => {
       if (--openDialogs <= 0) {
         openDialogs = 0
         document.documentElement.classList.remove('modal-open')
+        refreshChromeColor()
       }
     }
   }, [])
+}
+
+export function Dialog(props: { title: string; onClose: () => void; children: ReactNode; sheet?: boolean; hideTitle?: boolean; wide?: boolean; seeThrough?: boolean; guard?: boolean; busy?: boolean; icon?: ReactNode; tone?: 'danger' | 'warn'; sub?: ReactNode; className?: string; pinFocus?: string; returnFocus?: () => HTMLElement | null; dialogProps?: React.HTMLAttributes<HTMLDivElement> }) {
+  const dismiss = () => !props.guard && !props.busy && props.onClose()
+  const ref = useFocusTrap<HTMLDivElement>(dismiss, props.pinFocus, props.returnFocus)
+  const backDown = useRef(false)
+  useModalBackdrop()
   useSheetDrag(ref, props.sheet !== false && !props.guard && !props.busy, props.onClose)
   return createPortal(
     <div
@@ -319,14 +351,14 @@ export function HeadTool(props: { label: string; onClick: () => void; children: 
   )
 }
 
-export function Confirm(props: { title: string; body: string; confirm: string; danger?: boolean; onConfirm: () => Promise<void> | void; onClose: () => void }) {
+export function Confirm(props: { title: string; body: string; confirm: string; danger?: boolean; returnFocus?: () => HTMLElement | null; onConfirm: () => Promise<void> | void; onClose: () => void }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   // Once confirmed, the request cannot be called back: the dialog stays
   // until it is answered (closing it would look like cancelling).
   const close = () => !busy && props.onClose()
   return (
-    <Dialog title={props.title} onClose={close} busy={busy} icon={props.danger ? <TriangleAlert size={18} /> : <CircleHelp size={18} />} tone={props.danger ? 'danger' : undefined}>
+    <Dialog title={props.title} onClose={close} busy={busy} returnFocus={props.returnFocus} icon={props.danger ? <TriangleAlert size={18} /> : <CircleHelp size={18} />} tone={props.danger ? 'danger' : undefined}>
       <p className="lead">{props.body}</p>
       {error && <p className="err" role="alert">{error}</p>}
       <div className="dialog-actions">
@@ -371,6 +403,7 @@ export function Alert(props: {
   icon?: boolean
   onClose: () => void
   canClose?: boolean
+  returnFocus?: () => HTMLElement | null
   children?: ReactNode
   actions?: AlertAction[]
   live?: string
@@ -387,17 +420,11 @@ export function Alert(props: {
   closeRef.current = () => {
     if (canClose) props.onClose()
   }
+  const returnFocusRef = useRef(props.returnFocus)
+  returnFocusRef.current = props.returnFocus
   const isTop = useLayer()
 
-  useEffect(() => {
-    if (++openDialogs === 1) document.documentElement.classList.add('modal-open')
-    return () => {
-      if (--openDialogs <= 0) {
-        openDialogs = 0
-        document.documentElement.classList.remove('modal-open')
-      }
-    }
-  }, [])
+  useModalBackdrop()
 
   useEffect(() => {
     const prev = document.activeElement as HTMLElement | null
@@ -405,8 +432,11 @@ export function Alert(props: {
     leaveField()
     titleRef.current?.focus()
     const focusables = () =>
-      [...(root?.querySelectorAll<HTMLElement>('a[href], button:not([disabled]), input:not([disabled]), select, textarea, [tabindex]:not([tabindex="-1"])') ?? [])]
-        .filter((el) => el.offsetParent !== null || el === document.activeElement)
+      [
+        ...(root?.querySelectorAll<HTMLElement>(
+          'a[href]:not([tabindex="-1"]), button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])',
+        ) ?? []),
+      ].filter((el) => el.offsetParent !== null || el === document.activeElement)
     const onKey = (e: KeyboardEvent) => {
       if (!isTop()) return
       if (e.key === 'Escape') {
@@ -436,7 +466,8 @@ export function Alert(props: {
     document.addEventListener('keydown', onKey, true)
     return () => {
       document.removeEventListener('keydown', onKey, true)
-      restoreFocus(prev, root)
+      const explicit = returnFocusRef.current?.() ?? null
+      restoreFocus(explicit && explicit.isConnected ? explicit : prev, root)
     }
   }, [isTop])
 
@@ -567,25 +598,27 @@ export function Menu(props: { label: string; heading?: string; button: (open: bo
 // sheet, what they are of (a file's name, "switch session"): a popover shows
 // beside what opened it, a sheet does not (ux1101 T22).
 export function MenuLayer(props: { label: string; heading?: string; anchor: DOMRect; at?: 'below' | 'point'; sheet: boolean; trigger: () => HTMLElement | null; items: MenuItem[]; note?: string; onClose: () => void }) {
-  const { onClose } = props
+  const onCloseRef = useRef(props.onClose)
+  onCloseRef.current = props.onClose
   useEffect(() => {
-    window.addEventListener(CLOSE_MENUS, onClose)
-    return () => window.removeEventListener(CLOSE_MENUS, onClose)
-  }, [onClose])
+    const close = () => onCloseRef.current()
+    window.addEventListener(CLOSE_MENUS, close)
+    return () => window.removeEventListener(CLOSE_MENUS, close)
+  }, [])
   return props.sheet ? (
-    <Dialog title={props.label} onClose={onClose} hideTitle>
+    <Dialog title={props.label} onClose={props.onClose} hideTitle returnFocus={props.trigger}>
       <div className="handle" aria-hidden="true" />
       {props.heading && <div className="sheet-heading">{props.heading}</div>}
       {props.note && <div className="menu-note">{props.note}</div>}
       <div className="sheet-list" role="menu" onKeyDown={menuKeys}>
-        {props.items.map((it, i) => <MenuEntry key={i} item={it} close={onClose} />)}
+        {props.items.map((it, i) => <MenuEntry key={i} item={it} close={props.onClose} />)}
       </div>
-      <button className="btn btn-block" onClick={onClose}>{t('common.cancel')}</button>
+      <button className="btn btn-block" onClick={props.onClose}>{t('common.cancel')}</button>
     </Dialog>
   ) : (
-    <Popover anchor={props.anchor} at={props.at ?? 'below'} trigger={props.trigger} onClose={onClose} label={props.label}>
+    <Popover anchor={props.anchor} at={props.at ?? 'below'} trigger={props.trigger} onClose={props.onClose} label={props.label}>
       {props.note && <div className="menu-note">{props.note}</div>}
-      {props.items.map((it, i) => <MenuEntry key={i} item={it} close={onClose} />)}
+      {props.items.map((it, i) => <MenuEntry key={i} item={it} close={props.onClose} />)}
     </Popover>
   )
 }
@@ -689,6 +722,12 @@ function menuKeys(e: React.KeyboardEvent<HTMLElement>) {
 function Popover({ anchor, at, trigger, onClose, label, children }: { anchor: DOMRect; at: 'below' | 'point'; trigger: () => HTMLElement | null; onClose: () => void; label: string; children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null)
   const isTop = useLayer()
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+  const triggerRef = useRef(trigger)
+  triggerRef.current = trigger
+  const isTopRef = useRef(isTop)
+  isTopRef.current = isTop
   const [pos, setPos] = useState<{ top: number; left: number; maxHeight: number } | null>(null)
   // Placed below the trigger if it fits, else above, else wherever there is
   // more room with the list scrolling inside. Re-placed when the content
@@ -717,38 +756,41 @@ function Popover({ anchor, at, trigger, onClose, label, children }: { anchor: DO
   useEffect(() => {
     // The trigger toggles the menu itself; treating it as "outside" would
     // close on pointerdown and reopen on click.
-    const outside = (t: EventTarget | null) => !ref.current?.contains(t as Node) && !trigger()?.contains(t as Node)
+    const outside = (t: EventTarget | null) => !ref.current?.contains(t as Node) && !triggerRef.current()?.contains(t as Node)
     const onDown = (e: PointerEvent) => {
       if (!outside(e.target)) return
       // (A press of the main button only is followed by a click to swallow: a right press makes none, and the next
       // click — a row's right click opening its own menu, say — is not this press's.)
       if (e.button === 0) swallowNextClick()
-      onClose()
+      onCloseRef.current()
     }
     const onKey = (e: KeyboardEvent) => {
-      if (!isTop()) return
+      if (!isTopRef.current()) return
       if (e.key === 'Escape') {
         e.stopPropagation()
-        onClose()
-        trigger()?.focus()
+        onCloseRef.current()
+        triggerRef.current()?.focus()
       } else if (e.key === 'Tab') {
-        onClose()
-        trigger()?.focus()
+        onCloseRef.current()
+        triggerRef.current()?.focus()
       }
     }
-    const onScroll = (e: Event) => outside(e.target) && onClose()
+    const onResize = () => onCloseRef.current()
+    const onScroll = (e: Event) => outside(e.target) && onCloseRef.current()
     document.addEventListener('pointerdown', onDown, true)
     document.addEventListener('keydown', onKey, true)
-    window.addEventListener('resize', onClose)
+    window.addEventListener('resize', onResize)
     window.addEventListener('scroll', onScroll, true)
+    // Focus the first pickable item once on open; subsequent parent re-renders
+    // (e.g. background polling) must not yank focus back from the user's selection.
     ref.current?.querySelector<HTMLElement>(PICKABLE)?.focus()
     return () => {
       document.removeEventListener('pointerdown', onDown, true)
       document.removeEventListener('keydown', onKey, true)
-      window.removeEventListener('resize', onClose)
+      window.removeEventListener('resize', onResize)
       window.removeEventListener('scroll', onScroll, true)
     }
-  }, [onClose, trigger, isTop])
+  }, [])
   return createPortal(
     <div ref={ref} className="menu" role="menu" aria-label={label} onKeyDown={menuKeys} style={pos ? { top: pos.top, left: pos.left, maxHeight: pos.maxHeight } : { top: -9999, left: -9999 }}>
       {children}
@@ -838,6 +880,78 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   )
   const normal = items.filter((i) => !i.corner)
   const corners = items.filter((i) => i.corner)
+  const hasCorners = corners.length > 0
+  const [cornerAnchor, setCornerAnchor] = useState<{ place: 'top' | 'bottom'; offset: number } | null>(null)
+  useEffect(() => {
+    if (!hasCorners || typeof window === 'undefined' || typeof document === 'undefined') {
+      setCornerAnchor(null)
+      return
+    }
+    const measure = () => {
+      // Keep desktop mouse top-right placement untouched; only relocate on touch devices so
+      // .toasts-corner never covers header buttons, search bars, or bottom navigation/status bars.
+      const touchDevice = window.matchMedia?.('(any-pointer: coarse)').matches ?? false
+      if (!touchDevice) {
+        setCornerAnchor(null)
+        return
+      }
+      const vw = window.innerWidth
+      const vh = window.innerHeight
+      const isVis = (el: Element | null): el is HTMLElement => {
+        if (!el || !(el instanceof HTMLElement) || !el.isConnected) return false
+        if (el.closest('[inert], .inactive')) return false
+        const cs = getComputedStyle(el)
+        if (cs.display === 'none' || cs.visibility === 'hidden') return false
+        const r = el.getBoundingClientRect()
+        return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < vh
+      }
+      const convoBody = [...document.querySelectorAll('.term-root:not(.inactive) .convo-body')].find(isVis)
+      if (convoBody) {
+        // Inside a conversation (phone or tablet): anchor strictly below header/tab/lineage/nudge bars.
+        let topBottom = Math.max(0, Math.round(convoBody.getBoundingClientRect().top))
+        for (const bar of document.querySelectorAll('.term-root:not(.inactive) :is(.term-bar, .convo-bar, .convo-lineage-bar, .convo-nudge)')) {
+          if (!isVis(bar)) continue
+          const r = bar.getBoundingClientRect()
+          if (r.top < vh * 0.4 && r.bottom > topBottom) topBottom = Math.round(r.bottom)
+        }
+        setCornerAnchor((prev) => (prev?.place === 'top' && prev.offset === topBottom + 8 ? prev : { place: 'top', offset: topBottom + 8 }))
+        return
+      }
+      // List / Hosts / Admin / Settings pages on touch: anchor at bottom above tabbar or status bar so
+      // top headers ("添加主机", "+", search, filters) and first-row actions are never occluded.
+      let bottomClear = 12
+      const tabbar = [...document.querySelectorAll('.tabbar')].find(isVis)
+      if (tabbar && vw < 760) {
+        bottomClear = Math.max(bottomClear, Math.round(vh - tabbar.getBoundingClientRect().top) + 12)
+      }
+      const status = [...document.querySelectorAll('footer.wb-status')].find(isVis)
+      if (status) {
+        bottomClear = Math.max(bottomClear, Math.round(vh - status.getBoundingClientRect().top) + 12)
+      }
+      setCornerAnchor((prev) => (prev?.place === 'bottom' && prev.offset === bottomClear ? prev : { place: 'bottom', offset: bottomClear }))
+    }
+    let raf = 0
+    const schedule = () => {
+      cancelAnimationFrame(raf)
+      raf = requestAnimationFrame(measure)
+    }
+    measure()
+    window.addEventListener('resize', schedule)
+    window.addEventListener('scroll', schedule, { passive: true, capture: true })
+    const mo = new MutationObserver(schedule)
+    if (document.body) mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'inert'] })
+    return () => {
+      cancelAnimationFrame(raf)
+      window.removeEventListener('resize', schedule)
+      window.removeEventListener('scroll', schedule, true)
+      mo.disconnect()
+    }
+  }, [hasCorners])
+  const cornerStyle: React.CSSProperties | undefined = cornerAnchor
+    ? cornerAnchor.place === 'top'
+      ? { top: `${cornerAnchor.offset}px`, bottom: 'auto' }
+      : { top: 'auto', bottom: `${cornerAnchor.offset}px` }
+    : undefined
   return (
     <ToastCtx.Provider value={push}>
       {children}
@@ -862,7 +976,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         ))}
       </div>
       {corners.length > 0 && (
-        <div className="toasts-corner" aria-live="polite">
+        <div className="toasts-corner" aria-live="polite" style={cornerStyle}>
           {corners.map((i) => (
             <div key={i.id} className="toast-note" role={i.error ? 'alert' : 'status'}>
               <img className="toast-note-icon" src={i.icon || '/icons/icon.svg'} alt="" width={28} height={28} aria-hidden="true" />

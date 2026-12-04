@@ -406,6 +406,21 @@ func (s *Service) ResetTOTP(ctx context.Context, userID int64) error {
 	return s.store.DisableTOTP(ctx, userID, store.OwnChange{})
 }
 
+// ForgetUser drops all in-memory MFA state (enrolment, failure counters, and
+// pending login challenges) for a deleted user.
+func (s *Service) ForgetUser(userID int64) {
+	m := s.mfa()
+	m.mu.Lock()
+	delete(m.enrol, userID)
+	delete(m.fails, userID)
+	for h, c := range m.challenges {
+		if c.userID == userID {
+			delete(m.challenges, h)
+		}
+	}
+	m.mu.Unlock()
+}
+
 // confirmPassword re-checks the password of a signed-in user before a
 // change to how they sign in; wrong ones count like wrong codes.
 func (s *Service) confirmPassword(u *store.User, password string) error {

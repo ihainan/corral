@@ -74,6 +74,8 @@ func codexTitleParts(agent, title, cwd string) (thread string, bare bool) {
 
 var homeDir = regexp.MustCompile(`^(?:/home/[^/]+|/Users/[^/]+|/root)$`)
 
+func isClaudeAgent(agent string) bool { return strings.Contains(strings.ToLower(agent), "claude") }
+
 func isCodexAgent(agent string) bool { return strings.Contains(strings.ToLower(agent), "codex") }
 
 // isOpenCodeAgent: herdr says the pane runs OpenCode (as the page tells it: agents.ts isOpenCode).
@@ -170,6 +172,16 @@ func (c *codexTitler) track(sum *herdrSummary) {
 		default:
 		}
 	}
+}
+
+// titleOf returns the cached Codex thread title for pane, or "".
+func (c *codexTitler) titleOf(pane string) string {
+	if c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.found[pane]
 }
 
 // decorate gives each Codex pane whose title is bare its thread's name,

@@ -18,19 +18,22 @@ export interface ScreenOption {
 export type AskScreen =
   | {
       kind: 'question'
-      tabs: { label: string; answered: boolean }[] // (none for a lone question)
+      tabs: { label: string; answered: boolean }[] // (none for a lone question, or when scrolled off)
       question: string
-      options: ScreenOption[] // its choices, then "Type something" (own: its number)
+      options: ScreenOption[] // its choices (visible window when partial), then "Type something" (own: its number)
       own?: number
       multi: boolean // ticks
       beside: boolean // previews beside: a number only moves the cursor
       submit?: { cursor: boolean } // (a choice of many) the line that goes on
+      partial?: boolean // header/question or some choices scrolled off (matched against the log only)
     }
   | { kind: 'review'; answers: { question: string; answer: string }[]; incomplete: boolean; options: ScreenOption[] }
   | { kind: 'plan'; options: ScreenOption[] }
   | { kind: 'unknown' }
 
-const optionLine = /^\s*(❯)?\s*(\d{1,2})\.\s+(?:\[( |✔)\]\s+)?(.*?)\s*$/
+const optionLine = /^\s*(?:[↑↓]\s*)?(❯)?(?:\s*[↑↓])?\s*(\d{1,2})\.\s+(?:\[( |✔)\]\s+)?(.*?)\s*$/
+const scrolledOptLine = /^\s*[↑↓]\s*\d{1,2}\.\s+/
+const chatLine = /^\s*(?:(\d{1,2})\.\s+)?Chat about this\s*$/i
 const multiTabLine = /^\s*←\s+(?:[☐☒☑]\s+\S.*?\s+)+[✔✓]\s+Submit(?:\s+→)?\s*$/
 const submitTabLine = /^\s*(?:←\s+)?(?:[☐☒]\s+\S.*?\s*)+[✔✓]\s+Submit(?:\s+→)?\s*$/
 const loneTabLine = /^\s*[☐☒]\s+\S.*$/
@@ -104,15 +107,31 @@ function lastLines(text: string): string[] {
 // ran to the column's edge, and is then known by its start: see askCard.)
 function options(lines: string[], beside = false): ScreenOption[] {
   const out: ScreenOption[] = []
+  let optIndent = -1
   for (const l of lines) {
     const m = optionLine.exec(besideAt(l))
     if (!m) {
       const last = out[out.length - 1]
-      const words = besideAt(l).trim()
-      // (Its own hint, under the last choice, is no choice's.)
-      if (beside && last && words && !/^[\u2500-\u257f]/.test(words) && !/^Notes: press n/.test(words)) last.under = (last.under ?? '') + words
+      const left = besideAt(l)
+      const words = left.trim()
+      const indent = left.search(/\S/)
+      // (Its own hint, under the last choice, is no choice's; in a beside layout,
+      // ignore right-column lines indented far past the option label column, such
+      // as a wrapped "Notes: press n to add notes" line.)
+      if (
+        beside &&
+        last &&
+        words &&
+        !/^[\u2500-\u257f]/.test(words) &&
+        !/^Notes: press n/.test(words) &&
+        !scrollNote.test(words) &&
+        (optIndent < 0 || indent <= optIndent + 8)
+      ) {
+        last.under = (last.under ?? '') + words
+      }
       continue
     }
+    if (optIndent < 0) optIndent = l.indexOf(m[2] + '.')
     out.push({ n: Number(m[2]), label: m[4], cursor: !!m[1], ...(m[3] !== undefined ? { ticked: m[3] === '✔' } : {}), ...(beside && edge(l) ? { cut: true } : {}) })
   }
   return out
@@ -133,7 +152,7 @@ function described(lines: string[]): ScreenOption[] {
     }
     const last = out[out.length - 1]
     const words = l.trim()
-    if (!last || !words || /^(❯\s*)?Submit$/.test(words) || l.search(/\S/) <= indent) continue
+    if (!last || !words || /^(❯\s*)?Submit$/.test(words) || scrollNote.test(words) || l.search(/\S/) <= indent) continue
     last.desc = last.desc ? last.desc + ' ' + words : words
   }
   return out
@@ -181,6 +200,10 @@ export function askLead(text: string): string[] {
 // them (or, cursorElsewhere, on none: a question's Submit line).
 const whole = (o: ScreenOption[], cursorElsewhere = false) =>
   o.length > 0 && o.every((x, i) => x.n === i + 1) && o.filter((x) => x.cursor).length === (cursorElsewhere ? 0 : 1)
+// A scrolled slice of a menu: contiguous ascending numbers (starting >= 1),
+// the cursor on one of them (or on Submit).
+const contiguous = (o: ScreenOption[], cursorElsewhere = false) =>
+  o.length > 0 && o[0].n >= 1 && o.every((x, i) => x.n === o[0].n + i) && o.filter((x) => x.cursor).length === (cursorElsewhere ? 0 : 1)
 
 // (Lines after a menu that are its own: known key hint segments, its file.
 // Anything else: the menu is not the last thing on the screen, so not what a
@@ -203,6 +226,8 @@ const hintLine = (l: string) => {
   return parts.length > 0 && parts.every((p) => hintSegments.some((h) => h.test(p)))
 }
 const tailOK = (rest: string[]) => rest.length <= 4 && rest.every((l) => !l.trim() || /^[\s\u2500-\u257f]+$/.test(l) || hintLine(l))
+const askHintTailOK = (tail: string[]) =>
+  tail.length > 0 && tail.length <= 3 && (tailOK(tail) || hintLine(tail.map((l) => l.trim()).filter(Boolean).join(' ')))
 
 // Parse Claude Code's "Review your answers" page, which may appear with or
 // without "Ready to submit your answers?", with a leading "│" gutter and
@@ -295,24 +320,95 @@ export function readAskScreen(text: string): AskScreen {
   // (The key hints, last: wrapped on a narrow screen.)
   const hint = lines.findLastIndex((l, i) => /Enter to select/.test(l) && /navigate/.test(l + ' ' + (lines[i + 1] ?? '')))
   // A question: its tabs (or a lone one's header), the question, its choices
-  // to the rule above "Chat about this", the key hints last.
+  // to the rule above "Chat about this", the key hints last. On a narrow pane
+  // the dialog may scroll, clipping the header/question and/or some choices:
+  // those parse as partial (matched against the unfinished log call only).
   if (hint >= 0 && hint >= lines.length - 3) {
     const top = findTabTop(lines, hint)
-    if (top < 0) return { kind: 'unknown' }
-    const tabs = parseTabs(lines[top])
-    const body = lines.slice(top + 1, hint)
-    const first = body.findIndex((l) => optionLine.test(besideAt(l)))
-    if (first <= 0) return { kind: 'unknown' }
-    const headLines = body.slice(0, first)
-    const afterFirst = body.slice(first)
-    const end = afterFirst.findIndex((l) => rule.test(l))
-    const optBlock = end >= 0 ? afterFirst.slice(0, end) : afterFirst
-    // (A long question is drawn with a bar at its left, "│", on each line.)
-    const question = headLines
-      .filter((l) => !rule.test(l))
-      .map(stripBar)
-      .filter((l) => !!l && !scrollNote.test(l))
-      .join(' ')
+    if (top < 0 && !askHintTailOK(lines.slice(hint))) return { kind: 'unknown' }
+    // Strip trailing footer chrome between the options and the key hint:
+    // blank lines, scroll notes ("↑ 7 more lines"), non-cursor "Chat about this",
+    // and the divider rule directly above "Chat about this".
+    let optEnd = hint - 1
+    let sawFooterScroll = false
+    let chatN: number | undefined
+    let sawChat = false
+    while (optEnd >= 0) {
+      const l = lines[optEnd]
+      if (!l.trim()) {
+        optEnd--
+        continue
+      }
+      if (scrollNote.test(stripBar(l))) {
+        sawFooterScroll = true
+        optEnd--
+        continue
+      }
+      if (!l.includes('❯') && chatLine.test(l)) {
+        const cm = chatLine.exec(l)!
+        if (cm[1]) chatN = Number(cm[1])
+        sawChat = true
+        optEnd--
+        continue
+      }
+      if (sawChat && rule.test(l)) {
+        optEnd--
+        break
+      }
+      break
+    }
+    if (optEnd < 0) return { kind: 'unknown' }
+
+    let tabs: { label: string; answered: boolean }[] = []
+    let question = ''
+    let optBlock: string[]
+    let headLines: string[] = []
+
+    if (top >= 0) {
+      if (optEnd <= top) return { kind: 'unknown' }
+      tabs = parseTabs(lines[top])
+      const body = lines.slice(top + 1, optEnd + 1)
+      const first = body.findIndex((l) => optionLine.test(besideAt(l)))
+      if (first <= 0) return { kind: 'unknown' }
+      headLines = body.slice(0, first)
+      const afterFirst = body.slice(first)
+      const end = afterFirst.findIndex((l) => rule.test(l))
+      optBlock = end >= 0 ? afterFirst.slice(0, end) : afterFirst
+      // (A long question is drawn with a bar at its left, "│", on each line.)
+      question = headLines
+        .filter((l) => !rule.test(l))
+        .map(stripBar)
+        .filter((l) => !!l && !scrollNote.test(l))
+        .join(' ')
+    } else {
+      // Tab header (and possibly question text) scrolled off the top.
+      // Scan backwards from optEnd up to any dialog boundary (rule, review, or earlier hint).
+      let start = optEnd
+      while (start >= 0 && !rule.test(lines[start]) && !/^\s*Review your answers\s*$/.test(lines[start]) && !hintLine(lines[start])) start--
+      const region = lines.slice(start + 1, optEnd + 1)
+      // Walk backwards to locate the contiguous numbered option run at the bottom
+      // of the viewport without taking numbered prose above option 1.
+      let first = -1
+      let wantNum = 0
+      for (let i = region.length - 1; i >= 0; i--) {
+        const m = optionLine.exec(besideAt(region[i]))
+        if (!m) continue
+        const num = Number(m[2])
+        if (wantNum === 0) {
+          wantNum = num
+          first = i
+        } else if (num === wantNum - 1) {
+          wantNum = num
+          first = i
+        } else {
+          return { kind: 'unknown' }
+        }
+        if (wantNum === 1) break
+      }
+      if (first < 0) return { kind: 'unknown' }
+      optBlock = region.slice(first)
+    }
+
     const besideNow = optBlock.some((l) => /\s{3,}[\u2500-\u257f]/.test(l)) || optBlock.some((l) => /Notes: press n/.test(l))
     let opts = besideNow ? options(optBlock, true) : described(optBlock)
     // (Some versions draw "Chat about this" after "Type something." without a divider rule.)
@@ -320,14 +416,48 @@ export function readAskScreen(text: string): AskScreen {
       opts = opts.slice(0, -1)
     }
     const isSubmitMenu = opts.length === 2 && /^Submit answers$/.test(opts[0].label) && /^Cancel$/.test(opts[1].label)
-    if (isSubmitMenu && headLines.some((l) => /^\s*Review your answers\s*$/.test(l))) return { kind: 'unknown' }
+    if (isSubmitMenu && (top < 0 || headLines.some((l) => /^\s*Review your answers\s*$/.test(l)))) return { kind: 'unknown' }
     const sub = optBlock.find((l) => /^\s*(❯\s*)?Submit\s*$/.test(l))
-    if (!question || !whole(opts, !!sub && /❯/.test(sub))) return { kind: 'unknown' }
+    const subCursor = !!sub && /❯/.test(sub)
+
+    if (top < 0 && !besideNow) {
+      const lastOptIdx = optBlock.findLastIndex((l) => optionLine.test(l))
+      if (lastOptIdx < 0) return { kind: 'unknown' }
+      const lm = optionLine.exec(optBlock[lastOptIdx])!
+      const lastIndent = optBlock[lastOptIdx].indexOf(lm[2] + '.')
+      for (const l of optBlock.slice(lastOptIdx + 1)) {
+        const w = l.trim()
+        if (!w || /^\s*(❯\s*)?Submit\s*$/.test(l) || scrollNote.test(stripBar(l))) continue
+        if (l.search(/\S/) <= lastIndent) return { kind: 'unknown' }
+      }
+    }
+
     const own = opts.find((o) => ownLabel.test(o.label))?.n
+    const hasScrollArrow = optBlock.some((l) => scrolledOptLine.test(besideAt(l)))
+    const hasChatGap = chatN !== undefined && opts.length > 0 && chatN > opts[opts.length - 1].n + 1
+    const isPartial = top < 0 || !whole(opts, subCursor) || hasScrollArrow || hasChatGap || (sawFooterScroll && own === undefined)
+
+    if (isPartial) {
+      if (!contiguous(opts, subCursor)) return { kind: 'unknown' }
+      if (top >= 0 && !question) return { kind: 'unknown' }
+    } else {
+      if (!question || !whole(opts, subCursor)) return { kind: 'unknown' }
+    }
+
     const multi = opts.some((o) => o.ticked !== undefined)
     const beside = besideNow
     // (Tabs of one question shown as one: a lone question.)
-    return { kind: 'question', tabs: tabs.length > 1 ? tabs : [], question, options: opts, ...(own ? { own } : {}), multi, beside, ...(sub ? { submit: { cursor: /❯/.test(sub) } } : {}) }
+    return {
+      kind: 'question',
+      tabs: tabs.length > 1 ? tabs : [],
+      question,
+      options: opts,
+      ...(own ? { own } : {}),
+      multi,
+      beside,
+      ...(sub ? { submit: { cursor: subCursor } } : {}),
+      ...(isPartial ? { partial: true } : {}),
+    }
   }
   // (Codex's plan put to the person — plan mode, 0.167: "Implement this
   // plan?", its choices marked "›", what each does beside it, its keys

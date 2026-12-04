@@ -12,14 +12,29 @@ import (
 	"github.com/ihainan/corral/internal/netguard"
 	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/store"
+	"github.com/ihainan/corral/internal/vault"
 )
 
 var (
-	errJumpGone         = errors.New("the jump host no longer exists")
-	errJumpChained      = errors.New("the jump host is itself reached through another host")
-	errJumpNoCredential = errors.New("the jump host has no saved password or key")
-	errJumpNotTrusted   = errors.New("connect to the jump host directly once first, to check its host key")
+	errJumpGone                 = errors.New("the jump host no longer exists")
+	errJumpChained              = errors.New("the jump host is itself reached through another host")
+	errJumpNoCredential         = errors.New("the jump host has no saved password or key")
+	errJumpCredentialUnreadable = errors.New("the jump host's stored credential cannot be decrypted")
+	errJumpNotTrusted           = errors.New("connect to the jump host directly once first, to check its host key")
 )
+
+type jumpCredentialUnreadableError struct {
+	HostID   int64
+	HostName string
+}
+
+func (e *jumpCredentialUnreadableError) Error() string {
+	return errJumpCredentialUnreadable.Error()
+}
+
+func (e *jumpCredentialUnreadableError) Is(target error) bool {
+	return target == errJumpCredentialUnreadable
+}
 
 // storedTarget is what reaching h takes with what is stored: its saved
 // credential, the key pinned for it, and its jump host if it has one.
@@ -68,6 +83,9 @@ func (s *Server) jumpTarget(ctx context.Context, h *store.Host) (*sshx.Target, i
 	}
 	_, sec, err := s.openCredential(ctx, j.OwnerID, *j.CredentialID)
 	if err != nil {
+		if errors.Is(err, vault.ErrDecrypt) {
+			return nil, 0, &jumpCredentialUnreadableError{HostID: j.ID, HostName: j.Name}
+		}
 		return nil, 0, err
 	}
 	k, err := s.store.HostKey(ctx, j.OwnerID, j.ID)
@@ -84,6 +102,8 @@ func jumpProblem(err error) string {
 	switch {
 	case errors.Is(err, errJumpGone), errors.Is(err, errJumpChained):
 		return "jump_invalid"
+	case errors.Is(err, errJumpCredentialUnreadable):
+		return "credential_unreadable"
 	case errors.Is(err, errJumpNoCredential):
 		return "jump_no_credential"
 	case errors.Is(err, errJumpNotTrusted):
@@ -98,6 +118,13 @@ func jumpProblem(err error) string {
 
 // writeJumpError answers a request that failed on the way through a jump host.
 func writeJumpError(w http.ResponseWriter, err error) {
+	var jcu *jumpCredentialUnreadableError
+	if errors.As(err, &jcu) {
+		writeErrorExtra(w, http.StatusConflict, "credential_unreadable",
+			"jump host stored credential cannot be decrypted; please re-enter it",
+			map[string]any{"jump_host_id": jcu.HostID, "jump_host_name": jcu.HostName})
+		return
+	}
 	code := jumpProblem(err)
 	if code == "" {
 		code = "jump_failed"

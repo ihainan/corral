@@ -1,0 +1,195 @@
+import type { Host, OpenChoice, SessionInfo, SharedSession } from '../api'
+
+export const HOSTS_SEARCH_THRESHOLD = 6
+export const SWIPE_EDGE_GUARD_PX = 20
+export const SWIPE_DIRECTION_RATIO = 1.5
+
+export interface SessionAgentSummary {
+  waiting: number
+  working: number
+  done: number
+  lost: boolean
+}
+
+export type SessionIconKind = 'agent' | 'terminal'
+
+export interface SessionRowModel {
+  id: string
+  title: string
+  hostName: string
+  statusText: string
+  subtitle: string
+  needsAttention: boolean
+  iconKind: SessionIconKind
+  confirmLabel: string
+  menuLabel: string
+}
+
+export interface HostRowMeta {
+  text: string
+  needsAttention: boolean
+  isCount: boolean
+}
+
+export function shouldShowHostsSearch(
+  hostCount: number,
+  runningCount: number,
+  query: string,
+  sharedCount = 0,
+): boolean {
+  return (
+    query.trim() !== '' ||
+    hostCount >= HOSTS_SEARCH_THRESHOLD ||
+    runningCount >= HOSTS_SEARCH_THRESHOLD ||
+    sharedCount >= HOSTS_SEARCH_THRESHOLD
+  )
+}
+
+export function shouldShowHostsSort(hostCount: number, isPhone: boolean): boolean {
+  if (hostCount <= 0) return false
+  return !isPhone || hostCount >= HOSTS_SEARCH_THRESHOLD
+}
+
+export function shouldLockHorizontalSwipe(opts: {
+  dx: number
+  dy: number
+  startX: number
+  wasOpen: boolean
+}): boolean {
+  const { dx, dy, startX, wasOpen } = opts
+  if (startX < SWIPE_EDGE_GUARD_PX) return false
+  if (!(dx < 0 || wasOpen)) return false
+  return Math.abs(dx) > Math.abs(dy) * SWIPE_DIRECTION_RATIO
+}
+
+export function sessionHasAgents(s: SessionInfo, ag: SessionAgentSummary | null): boolean {
+  if (ag && (ag.waiting > 0 || ag.working > 0 || ag.done > 0)) return true
+  if (s.meta?.t === 'herdr') {
+    return s.meta.workspaces.some((w) => w.agents.length > 0)
+  }
+  return false
+}
+
+export function buildSessionRowModel(opts: {
+  session: SessionInfo
+  which: string
+  agents: SessionAgentSummary | null
+  stale: boolean
+  relCreated: string
+  tr: (key: string, params?: Record<string, string | number>) => string
+}): SessionRowModel {
+  const { session: s, which, agents: ag, stale, relCreated, tr } = opts
+  const unknown = !!ag && (ag.lost || stale)
+  const waiting = ag && !unknown ? ag.waiting : 0
+  const done = ag && !unknown ? ag.done : 0
+  const working = ag && !unknown ? ag.working : 0
+
+  const statusText = unknown
+    ? tr('hosts.agentsUnknown')
+    : waiting > 0
+      ? tr('hosts.herdrWaiting', { n: waiting })
+      : done > 0
+        ? tr('hosts.herdrDone', { n: done })
+        : working > 0
+          ? tr('hosts.herdrWorking', { n: working })
+          : ''
+
+  const extraTitle = s.title && s.title !== which ? s.title : ''
+  // Status leads so truncation on narrow screens never hides it; keep any
+  // distinct session title visible right after status (or after host when idle).
+  const subtitle = statusText
+    ? [statusText, extraTitle, s.host_name, relCreated].filter(Boolean).join(' · ')
+    : [s.host_name, extraTitle, relCreated].filter(Boolean).join(' · ')
+  const confirmLabel = `${which}${s.title ? ' · ' + s.title : ''}`
+  const menuLabel = `${s.host_name} · ${which}`
+
+  return {
+    id: s.id,
+    title: which,
+    hostName: s.host_name,
+    statusText,
+    subtitle,
+    needsAttention: waiting > 0,
+    iconKind: sessionHasAgents(s, ag) ? 'agent' : 'terminal',
+    confirmLabel,
+    menuLabel,
+  }
+}
+
+export function buildHostRowMeta(opts: {
+  host: Host
+  runningCount: number
+  waitingCount: number
+  busy: boolean
+  relLastConnected: string
+  tr: (key: string, params?: Record<string, string | number>) => string
+}): HostRowMeta {
+  const { runningCount, waitingCount, busy, relLastConnected, tr } = opts
+  if (busy) {
+    return { text: tr('hosts.connecting'), needsAttention: false, isCount: false }
+  }
+  if (runningCount > 0) {
+    const text =
+      runningCount === 1
+        ? tr('hosts.sessionCountOne')
+        : tr('hosts.sessionCount', { n: runningCount })
+    return { text, needsAttention: waitingCount > 0, isCount: true }
+  }
+  if (relLastConnected) {
+    return { text: relLastConnected, needsAttention: false, isCount: false }
+  }
+  return { text: '', needsAttention: false, isCount: false }
+}
+
+export function formatHostSubtitle(h: Host, allHosts: Host[] | null, viaLabel: (name: string) => string): string {
+  const base = `${h.username}@${h.address}${h.port !== 22 ? ':' + h.port : ''}`
+  if (!h.jump_host_id) return base
+  const jumpName = allHosts?.find((x) => x.id === h.jump_host_id)?.name ?? '?'
+  return `${base} · ${viaLabel(jumpName)}`
+}
+
+export function newSessionChoiceForHost(h: Host): OpenChoice {
+  if (h.capabilities?.herdr === 'installed' || h.persistence === 'herdr') {
+    return { kind: 'herdr_new' }
+  }
+  if (h.capabilities?.tmux === 'installed' || h.persistence === 'tmux') {
+    return { kind: 'tmux_new' }
+  }
+  return { kind: 'shell' }
+}
+
+export function filterHostsList(hosts: Host[], query: string, order: 'name' | 'recent'): Host[] {
+  const needle = query.trim().toLowerCase()
+  return hosts
+    .filter((h) => !needle || [h.name, h.address, h.username].some((x) => x.toLowerCase().includes(needle)))
+    .sort((a, b) => (order === 'recent' ? b.last_connected_at - a.last_connected_at : 0) || a.name.localeCompare(b.name) || a.id - b.id)
+}
+
+export function filterRunningSessions(sessions: SessionInfo[], whichOf: (s: SessionInfo) => string, query: string): SessionInfo[] {
+  const needle = query.trim().toLowerCase()
+  if (!needle) return sessions
+  return sessions.filter((s) =>
+    [whichOf(s), s.host_name, s.title, s.display_name ?? '', s.mux_session ?? ''].some((x) => x.toLowerCase().includes(needle)),
+  )
+}
+
+export function filterSharedSessions(shared: SharedSession[], query: string): SharedSession[] {
+  const needle = query.trim().toLowerCase()
+  if (!needle) return shared
+  return shared.filter((s) =>
+    [s.host_name, s.title, s.owner_name].some((x) => (x ?? '').toLowerCase().includes(needle)),
+  )
+}
+
+export function buildCloseSessionConfirmTitle(opts: {
+  hostName: string
+  label: string
+  startedWhen: string
+  sessionId: string
+  tr: (key: string, params?: Record<string, string | number>) => string
+}): string {
+  const { hostName, label, startedWhen, sessionId, tr } = opts
+  return tr('hosts.closeSessionOf', {
+    name: `${hostName}：${label}（${tr('hosts.startedAgo', { when: startedWhen })} · #${sessionId.slice(0, 6)}）`,
+  })
+}

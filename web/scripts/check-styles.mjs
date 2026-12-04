@@ -5,11 +5,12 @@
 // quote — is refused, whatever draws it: a left border of 2px or more, an
 // inset shadow on one side. The one current or of a kind is told by a tint
 // or the weight of its words. (A 1px rule between two panes is a divider,
-// not a bar: allowed.) Asked three times already (08-04, 10-21, 11-04):
+// not a bar: allowed.) Asked five times already (08-04, 10-21, 11-04, 11-28, 12-03):
 // checked here so that it cannot come back unseen.
 import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { checkSegFlexRules } from './seg-style-guard.mjs'
 
 const web = fileURLToPath(new URL('..', import.meta.url))
 const RULES = [
@@ -43,6 +44,19 @@ for (const f of files.filter((x) => x.endsWith('.css'))) {
     if (!/-grip\b/.test(m[1]) && /(?:^|[;\s])width\s*:\s*[2-4](?:\.\d+)?px/.test(body) && /(?:^|[;\s])top\s*:/.test(body) && /(?:^|[;\s])bottom\s*:/.test(body) && /background/.test(body)) {
       const line = text.slice(0, m.index + m[1].length).split('\n').length
       bad.push(`${relative(web, f)}:${line}: a thin box drawn along an edge (a bar): ${m[1].trim().slice(0, 120)}`)
+    }
+  }
+}
+// (Or as an element of its own: a span 3px wide stretched down the side of
+// a flex card, the fifth way, 12-03 — the in-page alert's tone strip.)
+for (const f of files.filter((x) => x.endsWith('.css'))) {
+  const text = readFileSync(f, 'utf8')
+  for (const m of text.matchAll(/([^{}]*)\{([^{}]*)\}/g)) {
+    const body = m[2]
+    if (/::?(?:before|after)/.test(m[1]) || /-grip\b/.test(m[1])) continue
+    if (/(?:^|[;\s])width\s*:\s*[2-6](?:\.\d+)?px/.test(body) && /(?:align-self\s*:\s*stretch|(?:^|[;\s])height\s*:\s*100%)/.test(body) && /background/.test(body)) {
+      const line = text.slice(0, m.index + m[1].length).split('\n').length
+      bad.push(`${relative(web, f)}:${line}: a thin element stretched along an edge (a bar): ${m[1].trim().slice(0, 120)}`)
     }
   }
 }
@@ -201,3 +215,17 @@ if (linkSaves.length) {
   process.exit(1)
 }
 console.log('saves: through saveFile.ts only')
+
+// A .seg modifier class given `flex: none` or `flex: 0 0 auto` must also set
+// `width: auto` so it does not inherit `.seg`'s `width: 100%` and crush
+// sibling text in a horizontal flex row (12-02, .admin-security-seg).
+const segFailures = checkSegFlexRules(
+  ['app.css', 'terminal.css'].map((f) => ({ name: f, content: readFileSync(join(web, 'src/styles', f), 'utf8') })),
+  files.filter((f) => f.endsWith('.tsx')).map((f) => readFileSync(f, 'utf8')),
+)
+if (segFailures.length) {
+  console.error(segFailures.join('\n'))
+  console.error('every .seg modifier with flex: none / 0 0 auto must also set width: auto (override to width: 100% in narrow @media if needed)')
+  process.exit(1)
+}
+console.log('styles: .seg modifiers with flex: none / 0 0 auto set width: auto')

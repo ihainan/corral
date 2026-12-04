@@ -52,9 +52,7 @@ func (s *Server) startRecordings() error {
 	}
 	s.rec = &recState{active: map[string]bool{}, stop: make(chan struct{}), done: make(chan struct{})}
 	s.finishStale()
-	if s.cfg.Recording {
-		s.terms.NewRecorder = s.newRecorder
-	}
+	s.terms.NewRecorder = s.newRecorder
 	go s.pruneRecordings()
 	return nil
 }
@@ -109,7 +107,7 @@ func (s *Server) finishStale() {
 // recorder's own goroutine. A recording that cannot be made is logged and
 // audited; the session goes on without one.
 func (s *Server) newRecorder(sess *term.Session) term.Recorder {
-	if !recordingIDRE.MatchString(sess.ID) {
+	if !s.sysSettings.Recording() || !recordingIDRE.MatchString(sess.ID) {
 		return nil
 	}
 	info := sess.Info()
@@ -167,7 +165,7 @@ func (s *Server) newRecorder(sess *term.Session) term.Recorder {
 			time.Sleep(time.Duration(i+1) * time.Second)
 		}
 	}
-	return record.New(info.Cols, info.Rows, sess.HostName, s.cfg.RecordingMaxBytes, open, done)
+	return record.New(info.Cols, info.Rows, sess.HostName, s.sysSettings.RecordingMaxBytes(), open, done)
 }
 
 func (s *Server) pruneRecordings() {
@@ -189,7 +187,7 @@ func (s *Server) pruneRecordings() {
 func (s *Server) pruneRecordingsOnce() {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	cutoff := time.Now().AddDate(0, 0, -s.cfg.RecordingDays).Unix()
+	cutoff := time.Now().AddDate(0, 0, -s.sysSettings.RecordingDays()).Unix()
 	ids, err := s.store.RecordingsBefore(ctx, cutoff)
 	if err != nil {
 		return
@@ -236,7 +234,7 @@ func (s *Server) apiListRecordings(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
-	out := map[string]any{"recordings": list, "enabled": s.cfg.Recording, "days": s.cfg.RecordingDays}
+	out := map[string]any{"recordings": list, "enabled": s.sysSettings.Recording(), "days": s.sysSettings.RecordingDays()}
 	// (What it can be narrowed to: asked for with the first page.)
 	if qv.Get("choices") == "1" {
 		hosts, owners, err := s.store.RecordingChoices(r.Context(), owner)

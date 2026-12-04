@@ -4,6 +4,7 @@ import { api, ApiError, choiceOf, errorText, type Host, type HostChoices, type O
 import { hasKey, t } from './i18n'
 import { Dialog, Field, useToast } from './components/ui'
 import { OpenPicker, rememberChoice } from './pages/OpenPicker'
+import { installHintSyncSeq } from './terminal/accessHint'
 
 // Rough terminal size for the first frame, before xterm measures the real one.
 export function estimateSize() {
@@ -16,7 +17,7 @@ export function estimateSize() {
 type Pending =
   | { kind: 'password'; host: Host; accept?: string; keepCorrald?: boolean; choice?: OpenChoice }
   | { kind: 'hostkey'; host: Host; expected: string; got: string; corraldEnabled?: boolean; password?: string; choice?: OpenChoice }
-  | { kind: 'choose'; host: Host; found: HostChoices; error?: string }
+  | { kind: 'choose'; host: Host; found: HostChoices; hintSeq: number; error?: string }
   | null
 
 // useConnect opens a session to a host and resolves the interactive cases
@@ -59,6 +60,7 @@ export function useConnect(onOpen: (s: SessionInfo) => void): {
     if (inflight.current) return 'done' // a second tap while connecting does nothing
     inflight.current = true
     const mine = ++attempt.current
+    const hintSeq = installHintSyncSeq()
     setBusyHost(h.id)
     try {
       // reused: an already running tmux/herdr session was returned, which
@@ -75,7 +77,7 @@ export function useConnect(onOpen: (s: SessionInfo) => void): {
       if ('choose' in s) {
         // The host was asked what it has: the user picks (the connection is
         // kept a minute for it). Gone back meanwhile, it simply expires.
-        if (mine === attempt.current) setPending({ kind: 'choose', host: h, found: s })
+        if (mine === attempt.current) setPending({ kind: 'choose', host: h, found: s, hintSeq })
         return 'done'
       }
       if (mine !== attempt.current) {
@@ -204,11 +206,35 @@ export function useConnect(onOpen: (s: SessionInfo) => void): {
       <OpenPicker
         host={p.host}
         found={p.found}
+        syncSeq={p.hintSeq}
         busy={busyHost === p.host.id}
         error={p.error}
         onClearError={() => setPending((cur) => (cur?.kind === 'choose' && cur.error ? { ...cur, error: undefined } : cur))}
+        onHerdrInstalled={(st) => {
+          const updatedHost = st.host ?? p.host
+          // Update picker choices immediately so herdr appears even before re-probing.
+          setPending((cur) =>
+            cur?.kind === 'choose'
+              ? {
+                  ...cur,
+                  host: updatedHost,
+                  found: {
+                    ...cur.found,
+                    pending: '',
+                    choose: {
+                      ...cur.found.choose,
+                      herdr: true,
+                      unknown: false,
+                      experience_level: updatedHost.experience_level ?? cur.found.choose.experience_level,
+                    },
+                  },
+                }
+              : cur,
+          )
+        }}
+        onOpenHerdr={() => void open(p.host, undefined, undefined, { kind: 'herdr_new' })}
         onClose={cancel}
-        onPick={(choice) => void open(p.host, undefined, undefined, choice, p.found.pending)}
+        onPick={(choice) => void open(p.host, undefined, undefined, choice, p.found.pending || undefined)}
       />
     )
   }

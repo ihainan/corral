@@ -5,6 +5,7 @@ package agent
 import (
 	"bytes"
 	"encoding/json"
+	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -29,6 +30,7 @@ var (
 	nonCompactModelChar = regexp.MustCompile(`[^A-Za-z0-9._:-]`)
 	codexMPArgRe        = regexp.MustCompile(`^model_provider[ \t]*=`)
 	codexCfgMPArgRe     = regexp.MustCompile(`^--config=model_provider[ \t]*=`)
+	piSessionFileRe     = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}(?:-[0-9]{1,9})?Z_([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.jsonl$`)
 )
 
 // --- Claude Code helpers (claudeConfigDirSh, emit_claude, claude_ep) ---
@@ -1327,7 +1329,7 @@ func (l *Locator) dvInter(pid string) bool {
 	return true
 }
 
-func (l *Locator) dvFds(pidDir string) (dvsid, dvdb string) {
+func (l *Locator) dvFds(pidDir string) (dvsid, dvdb, dvdir string) {
 	dvn := 0
 	for _, link := range l.listFDLinks(pidDir) {
 		if strings.ContainsRune(link, '\n') {
@@ -1344,6 +1346,7 @@ func (l *Locator) dvFds(pidDir string) (dvsid, dvdb string) {
 			}
 			if id != dvsid {
 				dvsid = id
+				dvdir = link[:idx+len("/devin/cli")]
 				dvn++
 			}
 		} else if strings.HasSuffix(link, "/devin/cli/sessions.db") {
@@ -1352,8 +1355,9 @@ func (l *Locator) dvFds(pidDir string) (dvsid, dvdb string) {
 	}
 	if dvn > 1 {
 		dvsid = ""
+		dvdir = ""
 	}
-	return dvsid, dvdb
+	return dvsid, dvdb, dvdir
 }
 
 func isDevinLockID(s string) bool {
@@ -1381,4 +1385,263 @@ func (l *Locator) selfClaudeConfigDir() string {
 		return *l.claudeConfigDirOverride
 	}
 	return l.rd.readSelfEnv(proto.ReadEnvClaudeConfigDir)
+}
+
+// --- pi coding agent helpers (piFdsSh, piLocateSh) ---
+
+// isPiExePath reports whether /proc/<pid>/exe resolves to node, bun, or pi
+// (stripping Linux's " (deleted)" suffix when an executable is replaced).
+func isPiExePath(exe string) bool {
+	if exe == "" {
+		return false
+	}
+	exe = strings.TrimSuffix(exe, " (deleted)")
+	switch path.Base(exe) {
+	case "node", "bun", "pi":
+		return true
+	}
+	return false
+}
+
+func piTrimTrailingSlash(p string) string {
+	for p != "/" && strings.HasSuffix(p, "/") {
+		p = strings.TrimSuffix(p, "/")
+	}
+	return p
+}
+
+// piNormPath mirrors pi_norm_path in piFdsSh.
+func piNormPath(raw, cwd, home string) (string, bool) {
+	if raw == "" || strings.ContainsAny(raw, "\n\t\x01\x1f") {
+		return "", false
+	}
+	home = piTrimTrailingSlash(home)
+	p := raw
+	switch {
+	case p == "~":
+		p = home
+	case strings.HasPrefix(p, "~/"):
+		p = home + "/" + strings.TrimPrefix(p, "~/")
+	case strings.HasPrefix(p, "/"):
+	default:
+		if !strings.HasPrefix(cwd, "/") {
+			return "", false
+		}
+		p = cwd + "/" + p
+	}
+	for strings.Contains(p, "//") {
+		p = strings.ReplaceAll(p, "//", "/")
+	}
+	p = piTrimTrailingSlash(p)
+	if strings.Contains("/"+p+"/", "/../") || strings.Contains("/"+p+"/", "/./") {
+		return "", false
+	}
+	return p, true
+}
+
+// piRealPath resolves p's canonical path (following symlinks via EvalSymlinks)
+// and strips trailing slashes except "/".
+func (l *Locator) piRealPath(p string) (string, bool) {
+	if p == "" {
+		return "", false
+	}
+	real, err := l.rd.evalSymlinks(proto.ReadAgentLogsPi, p)
+	if err != nil || real == "" || !strings.HasPrefix(real, "/") {
+		return "", false
+	}
+	return piTrimTrailingSlash(real), true
+}
+
+func piPathUnder(child, parent string) bool {
+	if child == "" || parent == "" || !strings.HasPrefix(child, "/") || !strings.HasPrefix(parent, "/") {
+		return false
+	}
+	if parent == "/" {
+		return child != "/" && strings.HasPrefix(child, "/")
+	}
+	return strings.HasPrefix(child, parent+"/")
+}
+
+// piProjDir mirrors pi_proj_dir in piFdsSh and session-manager.ts:595.
+func piProjDir(cwd string) string {
+	s := piTrimTrailingSlash(cwd)
+	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, `\`) {
+		s = s[1:]
+	}
+	s = strings.NewReplacer("/", "-", `\`, "-", ":", "-").Replace(s)
+	return "--" + s + "--"
+}
+
+func piFileSID(name string) (string, bool) {
+	m := piSessionFileRe.FindStringSubmatch(name)
+	if m == nil {
+		return "", false
+	}
+	return m[1], true
+}
+
+func (l *Locator) piHeaderCwd(filePath string) (string, bool) {
+	head, err := l.rd.readFileLimit(proto.ReadAgentLogsPi, filePath, 8192)
+	if err != nil || len(head) == 0 {
+		return "", false
+	}
+	if i := bytes.IndexByte(head, '\n'); i >= 0 {
+		head = head[:i]
+	}
+	var hdr struct {
+		Type string `json:"type"`
+		Cwd  string `json:"cwd"`
+	}
+	if json.Unmarshal(head, &hdr) != nil || hdr.Type != "session" {
+		return "", false
+	}
+	cwd := piTrimTrailingSlash(hdr.Cwd)
+	if cwd == "" {
+		return "", false
+	}
+	return cwd, true
+}
+
+func (l *Locator) piSettingsSessionDir(agentDir, cwd string) (string, bool) {
+	realHome, ok := l.piRealPath(l.home)
+	if !ok {
+		return "", false
+	}
+	dirInfo, err := l.rd.stat(proto.ReadAgentLogsPi, agentDir)
+	if err != nil || !dirInfo.IsDir() || !l.rd.ownedByUID(proto.ReadAgentLogsPi, agentDir, l.uid) {
+		return "", false
+	}
+	realAgent, ok := l.piRealPath(agentDir)
+	if !ok || !piPathUnder(realAgent, realHome) {
+		return "", false
+	}
+	sf := agentDir + "/settings.json"
+	info, err := l.rd.lstat(proto.ReadAgentLogsPi, sf)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || !l.rd.ownedByUID(proto.ReadAgentLogsPi, sf, l.uid) {
+		return "", false
+	}
+	realSF, ok := l.piRealPath(sf)
+	if !ok || !piPathUnder(realSF, realAgent) {
+		return "", false
+	}
+	raw, err := l.rd.readFileLimit(proto.ReadAgentLogsPi, realSF, 65536)
+	if err != nil || len(raw) == 0 {
+		return "", false
+	}
+	defer clear(raw)
+	// Read ONLY the "sessionDir" key.
+	c := strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(string(raw))
+	v := jsonStr(c, "sessionDir")
+	if v == "" || strings.ContainsRune(v, '\\') {
+		return "", false
+	}
+	return piNormPath(v, cwd, l.home)
+}
+
+func (l *Locator) piResolveDir(pidDir, cwd string) (sessDir string, flat bool) {
+	kvs, _ := l.rd.readProcEnv(pidDir, proto.ReadEnvPiCodingAgentSessionDir, proto.ReadEnvPiCodingAgentDir)
+	kvs = capEnvKVs(kvs, 4096)
+	senv := firstEnvVal(kvs, "PI_CODING_AGENT_SESSION_DIR")
+	aenv := firstEnvVal(kvs, "PI_CODING_AGENT_DIR")
+
+	home := piTrimTrailingSlash(l.home)
+	if senv != "" {
+		if p, ok := piNormPath(senv, cwd, home); ok {
+			return p, true
+		}
+		return "", false
+	}
+	agentDir := home + "/.pi/agent"
+	if aenv != "" {
+		p, ok := piNormPath(aenv, cwd, home)
+		if !ok {
+			return "", false
+		}
+		agentDir = p
+	}
+	if sd, ok := l.piSettingsSessionDir(agentDir, cwd); ok {
+		return sd, true
+	}
+	if cwd == "" {
+		return "", false
+	}
+	return agentDir + "/sessions/" + piProjDir(cwd), false
+}
+
+func (l *Locator) piNewestFile(sessDir string, flat bool, cwd string) (bestPath, bestSID, bestMsStr string) {
+	dirInfo, err := l.rd.stat(proto.ReadAgentLogsPi, sessDir)
+	if err != nil || !dirInfo.IsDir() || !l.rd.ownedByUID(proto.ReadAgentLogsPi, sessDir, l.uid) {
+		return "", "", ""
+	}
+	realHome, ok := l.piRealPath(l.home)
+	if !ok {
+		return "", "", ""
+	}
+	realDir, ok := l.piRealPath(sessDir)
+	if !ok || !piPathUnder(realDir, realHome) {
+		return "", "", ""
+	}
+	names, err := l.rd.readDirNames(proto.ReadAgentLogsPi, sessDir)
+	if err != nil {
+		return "", "", ""
+	}
+	sort.Strings(names)
+	normCwd := piTrimTrailingSlash(cwd)
+	if normCwd == "" {
+		return "", "", ""
+	}
+
+	var bestSec int64
+	var bestMs int
+	var bestName string
+	for _, name := range names {
+		sid, ok := piFileSID(name)
+		if !ok {
+			continue
+		}
+		full := sessDir + "/" + name
+		info, err := l.rd.lstat(proto.ReadAgentLogsPi, full)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			continue
+		}
+		if !l.rd.ownedByUID(proto.ReadAgentLogsPi, full, l.uid) {
+			continue
+		}
+		realFile, ok := l.piRealPath(full)
+		if !ok || !piPathUnder(realFile, realDir) {
+			continue
+		}
+		hcwd, ok := l.piHeaderCwd(realFile)
+		if !ok || hcwd != normCwd {
+			continue
+		}
+		mt := info.ModTime()
+		sec := mt.Unix()
+		ms := mt.Nanosecond() / 1e6
+		if bestPath == "" || sec > bestSec || (sec == bestSec && ms > bestMs) || (sec == bestSec && ms == bestMs && name > bestName) {
+			bestPath = realFile
+			bestSID = sid
+			bestSec = sec
+			bestMs = ms
+			bestName = name
+		}
+	}
+	if bestPath != "" {
+		bestMsStr = strconv.FormatInt(bestSec, 10) + leftPad3(bestMs)
+	}
+	return bestPath, bestSID, bestMsStr
+}
+
+func leftPad3(n int) string {
+	if n < 0 {
+		n = 0
+	}
+	if n > 999 {
+		n = 999
+	}
+	s := strconv.Itoa(n)
+	for len(s) < 3 {
+		s = "0" + s
+	}
+	return s
 }

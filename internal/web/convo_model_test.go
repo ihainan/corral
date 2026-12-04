@@ -326,3 +326,26 @@ func TestModelFlowCareful(t *testing.T) {
 		t.Errorf("nothing said: %v", err)
 	}
 }
+
+func TestParseModelPickerDefaultCurrentTransfer(t *testing.T) {
+	scr := strings.Join([]string{
+		"   Select model",
+		"   Switch between Claude models. Your pick becomes the default for new sessions.",
+		"   ❯ 1.  Default (recommended) ✔  Sonnet 5.5 · Best for everyday tasks",
+		"     2.  Opus 5.5                 Most capable for complex work",
+		"     3.  Sonnet 5.5               Everyday coding model",
+		"     4.  Haiku 5.5                Fastest for quick answers",
+		"   Enter to set as default · s to use this session only · Esc to cancel",
+	}, "\n")
+	pk := parseModelPicker(scr)
+	if !pk.ok {
+		t.Fatalf("parseModelPicker failed")
+	}
+	opts := pk.offered()
+	if len(opts) != 3 {
+		t.Fatalf("offered len = %d, want 3: %+v", len(opts), opts)
+	}
+	if opts[0].Current || !opts[1].Current || opts[1].Label != "Sonnet 5.5" || opts[2].Current {
+		t.Fatalf("expected Sonnet 5.5 to inherit Current=true from Default row, got %+v", opts)
+	}
+}

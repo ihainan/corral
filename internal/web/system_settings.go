@@ -1,0 +1,1444 @@
+package web
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ihainan/corral/internal/config"
+	"github.com/ihainan/corral/internal/store"
+	"github.com/ihainan/corral/internal/vault"
+)
+
+// System setting keys persisted in system_settings (and system_secrets for secret values).
+const (
+	SettingRecording                   = "recording"
+	SettingRecordingDays               = "recording_days"
+	SettingRecordingMaxMB              = "recording_max_mb"
+	SettingUploadMaxMB                 = "upload_max_mb"
+	SettingMaxSessionsPerUser          = "max_sessions_per_user"
+	SettingSSHMaxSessions              = "ssh_max_sessions"
+	SettingDetachTimeout               = "detach_timeout"
+	SettingLoginIdleTimeout            = "login_idle_timeout"
+	SettingLoginMaxAge                 = "login_max_age"
+	SettingDefaultLanguage             = "default_language"
+	SettingCodeServer                  = "code_server"
+	SettingCorraldEnabled              = "corrald_enabled"
+	SettingAuxLLMBaseURL               = "aux_llm_base_url"
+	SettingAuxLLMModel                 = "aux_llm_model"
+	SettingAuxLLMAPIKey                = "aux_llm_api_key"
+	SettingAuxLLMAllowUser             = "aux_llm_allow_user"
+	SettingAuxLLMThoughtDefaultEnabled = "aux_llm_thought_default_enabled"
+	SettingAuxLLMThoughtDefaultMode    = "aux_llm_thought_default_mode"
+	SettingAuxLLMThoughtDefaultLang    = "aux_llm_thought_default_lang"
+)
+
+// Setting sources in precedence order: env > db > default.
+const (
+	SettingSourceEnv     = "env"
+	SettingSourceDB      = "db"
+	SettingSourceDefault = "default"
+)
+
+// Setting lock reasons when a setting cannot be changed via the admin UI.
+const (
+	SettingLockEnv             = "env"
+	SettingLockRestartRequired = "restart_required"
+)
+
+// Validation bounds shared by backend validation and API metadata.
+const (
+	defaultRecordingDays      = 30
+	minRecordingDays          = 1
+	maxRecordingDays          = 3650
+
+	defaultRecordingMaxMB     = 200
+	minRecordingMaxMB         = 1
+	maxRecordingMaxMB         = 100000
+
+	defaultUploadMaxMB        = 100
+	minUploadMaxMB            = 1
+	maxUploadMaxMB            = 10240
+
+	defaultMaxSessionsPerUser = 20
+	minMaxSessionsPerUser     = 1
+	maxMaxSessionsPerUser     = 1000
+
+	defaultSSHMaxSessions     = 9
+	minSSHMaxSessions         = 4
+	maxSSHMaxSessions         = 1000
+
+	defaultDetachTimeout      = 24 * time.Hour
+	minDetachTimeout          = 1 * time.Minute
+	maxDetachTimeout          = 30 * 24 * time.Hour
+
+	defaultLoginIdleTimeout   = 7 * 24 * time.Hour
+	minLoginIdleTimeout       = 5 * time.Minute
+	maxLoginIdleTimeout       = 365 * 24 * time.Hour
+
+	defaultLoginMaxAge        = 30 * 24 * time.Hour
+	minLoginMaxAge            = 5 * time.Minute
+	maxLoginMaxAge            = 365 * 24 * time.Hour
+)
+
+type settingSpec struct {
+	Key     string
+	Env     string
+	Group   string
+	Type    string // "bool", "int", "duration", "enum", "string", "secret"
+	Unit    string // optional display unit ("days", "mb", "sessions")
+	Min     *int64
+	Max     *int64
+	Options []string
+}
+
+func i64p(v int64) *int64 { return &v }
+
+var systemSettingSpecs = []settingSpec{
+	{Key: SettingAuxLLMBaseURL, Env: "CORRAL_AUX_LLM_BASE_URL", Group: "aux_llm", Type: "string"},
+	{Key: SettingAuxLLMModel, Env: "CORRAL_AUX_LLM_MODEL", Group: "aux_llm", Type: "string"},
+	{Key: SettingAuxLLMAPIKey, Env: "CORRAL_AUX_LLM_API_KEY", Group: "aux_llm", Type: "secret"},
+	{Key: SettingAuxLLMAllowUser, Env: "CORRAL_AUX_LLM_ALLOW_USER", Group: "aux_llm", Type: "bool"},
+	{Key: SettingAuxLLMThoughtDefaultEnabled, Env: "CORRAL_AUX_LLM_THOUGHT_DEFAULT_ENABLED", Group: "aux_llm", Type: "bool"},
+	{Key: SettingAuxLLMThoughtDefaultMode, Env: "CORRAL_AUX_LLM_THOUGHT_DEFAULT_MODE", Group: "aux_llm", Type: "enum", Options: []string{"translate", "summarize"}},
+	{Key: SettingAuxLLMThoughtDefaultLang, Env: "CORRAL_AUX_LLM_THOUGHT_DEFAULT_LANG", Group: "aux_llm", Type: "enum", Options: []string{"zh-CN", "zh-TW", "en", "ja", "ko", "fr", "de", "es"}},
+	{Key: SettingRecording, Env: "CORRAL_RECORDING", Group: "recording", Type: "bool"},
+	{Key: SettingRecordingDays, Env: "CORRAL_RECORDING_DAYS", Group: "recording", Type: "int", Unit: "days", Min: i64p(minRecordingDays), Max: i64p(maxRecordingDays)},
+	{Key: SettingRecordingMaxMB, Env: "CORRAL_RECORDING_MAX_MB", Group: "recording", Type: "int", Unit: "mb", Min: i64p(minRecordingMaxMB), Max: i64p(maxRecordingMaxMB)},
+	{Key: SettingUploadMaxMB, Env: "CORRAL_UPLOAD_MAX_MB", Group: "files", Type: "int", Unit: "mb", Min: i64p(minUploadMaxMB), Max: i64p(maxUploadMaxMB)},
+	{Key: SettingMaxSessionsPerUser, Env: "CORRAL_MAX_SESSIONS_PER_USER", Group: "sessions", Type: "int", Unit: "sessions", Min: i64p(minMaxSessionsPerUser), Max: i64p(maxMaxSessionsPerUser)},
+	{Key: SettingSSHMaxSessions, Env: "CORRAL_SSH_MAX_SESSIONS", Group: "sessions", Type: "int", Unit: "sessions", Min: i64p(minSSHMaxSessions), Max: i64p(maxSSHMaxSessions)},
+	{Key: SettingDetachTimeout, Env: "CORRAL_DETACH_TIMEOUT", Group: "sessions", Type: "duration", Min: i64p(int64(minDetachTimeout.Seconds())), Max: i64p(int64(maxDetachTimeout.Seconds()))},
+	{Key: SettingLoginIdleTimeout, Env: "CORRAL_LOGIN_IDLE_TIMEOUT", Group: "auth", Type: "duration", Min: i64p(int64(minLoginIdleTimeout.Seconds())), Max: i64p(int64(maxLoginIdleTimeout.Seconds()))},
+	{Key: SettingLoginMaxAge, Env: "CORRAL_LOGIN_MAX_AGE", Group: "auth", Type: "duration", Min: i64p(int64(minLoginMaxAge.Seconds())), Max: i64p(int64(maxLoginMaxAge.Seconds()))},
+	{Key: SettingDefaultLanguage, Env: "CORRAL_DEFAULT_LANGUAGE", Group: "general", Type: "enum", Options: []string{"", "zh-CN", "en"}},
+	{Key: SettingCodeServer, Env: "CORRAL_CODE_SERVER", Group: "features", Type: "bool"},
+	{Key: SettingCorraldEnabled, Env: "CORRAL_CORRALD_DISABLED", Group: "features", Type: "bool"},
+}
+
+var systemSettingSpecByKey = func() map[string]settingSpec {
+	m := make(map[string]settingSpec, len(systemSettingSpecs))
+	for _, sp := range systemSettingSpecs {
+		m[sp.Key] = sp
+	}
+	return m
+}()
+
+type settingError struct {
+	Status  int
+	Code    string
+	Message string
+	Field   string
+	Env     string
+}
+
+func (e *settingError) Error() string { return e.Message }
+
+// orgAuxLLMSnapshot is an immutable, atomically published view of the
+// organization auxiliary model connection. All callers read a single snapshot
+// so BaseURL, Model, APIKey, AllowUser, and Version are always from the same
+// committed configuration generation.
+type orgAuxLLMSnapshot struct {
+	Configured     bool
+	BaseURL        string
+	Model          string
+	APIKey         string
+	KeySet         bool
+	KeyHint        string
+	KeyFingerprint string
+	DecryptErr     error
+	AllowUser      bool
+	Version        uint64
+	ConfigTag      string // opaque 16-hex version tag safe to send to clients
+}
+
+type resolvedSettings struct {
+	recording                   bool
+	recordingDays               int
+	recordingMaxBytes           int64
+	uploadMaxBytes              int64
+	maxSessionsPerUser          int
+	sshMaxSessions              int
+	detachTimeout               time.Duration
+	loginIdleTimeout            time.Duration
+	loginMaxAge                 time.Duration
+	defaultLanguage             string
+	codeServer                  bool
+	corraldEnabled              bool
+	auxOrg                      orgAuxLLMSnapshot
+	auxLLMThoughtDefaultEnabled bool
+	auxLLMThoughtDefaultMode    string
+	auxLLMThoughtDefaultLang    string
+}
+
+// systemSettings caches effective runtime settings with precedence:
+// environment variable > database (system_settings) > default.
+// writeMu serializes DB writes, DB reads, cache publication, and runtime apply
+// so concurrent updates can never leave DB, cache, and live state inconsistent.
+type systemSettings struct {
+	cfg   *config.Config
+	store *store.Store
+	vault *vault.Vault
+
+	writeMu       sync.Mutex
+	mu            sync.RWMutex
+	rows          map[string]*store.SystemSettingRow
+	auxKeyRow     *store.SystemSecretRow
+	auxOrgVersion uint64
+	resolved      resolvedSettings
+	onApply       func(ctx context.Context, prev, next resolvedSettings, syncSSHMax bool)
+	afterCommit   func() // optional test hook invoked after DB commit and before cache reload
+}
+
+func newSystemSettings(cfg *config.Config, st *store.Store, v *vault.Vault) *systemSettings {
+	ss := &systemSettings{
+		cfg:           cfg,
+		store:         st,
+		vault:         v,
+		rows:          map[string]*store.SystemSettingRow{},
+		auxOrgVersion: 1,
+	}
+	ss.resolved = ss.compute(ss.rows, nil, ss.auxOrgVersion)
+	_ = ss.Reload(context.Background())
+	return ss
+}
+
+// Reload refreshes the in-memory cache from SQLite. On query error it preserves
+// the previous cache intact and returns the error.
+func (ss *systemSettings) Reload(ctx context.Context) error {
+	ss.writeMu.Lock()
+	defer ss.writeMu.Unlock()
+	return ss.reloadLocked(ctx)
+}
+
+func (ss *systemSettings) reloadLocked(ctx context.Context) error {
+	rows := map[string]*store.SystemSettingRow{}
+	var auxKeyRow *store.SystemSecretRow
+	if ss.store != nil {
+		list, sec, err := ss.store.ListSystemSettingsAndSecret(ctx, store.SystemSecretAuxLLMAPIKey)
+		if err != nil {
+			return err
+		}
+		for _, r := range list {
+			rows[r.Key] = r
+		}
+		auxKeyRow = sec
+		// Compatibility fallback for tests or upgrades that populated legacy app_settings directly.
+		if _, has := rows[SettingCorraldEnabled]; !has {
+			v, ok, err := ss.store.AppSetting(ctx, corraldPolicySettingKey)
+			if err != nil {
+				return err
+			}
+			if ok {
+				val := "true"
+				if v == "disabled" {
+					val = "false"
+				}
+				rows[SettingCorraldEnabled] = &store.SystemSettingRow{Key: SettingCorraldEnabled, Value: val}
+			}
+		}
+	}
+	prevOrg := ss.resolved.auxOrg
+	nextVer := ss.auxOrgVersion
+	if nextVer == 0 {
+		nextVer = 1
+	}
+	candidate := ss.compute(rows, auxKeyRow, nextVer)
+	if prevOrg.BaseURL != candidate.auxOrg.BaseURL ||
+		prevOrg.Model != candidate.auxOrg.Model ||
+		prevOrg.KeySet != candidate.auxOrg.KeySet ||
+		prevOrg.APIKey != candidate.auxOrg.APIKey ||
+		prevOrg.AllowUser != candidate.auxOrg.AllowUser ||
+		(prevOrg.DecryptErr == nil) != (candidate.auxOrg.DecryptErr == nil) {
+		nextVer++
+		candidate = ss.compute(rows, auxKeyRow, nextVer)
+	}
+	ss.auxOrgVersion = nextVer
+	ss.mu.Lock()
+	ss.rows = rows
+	ss.auxKeyRow = auxKeyRow
+	ss.resolved = candidate
+	ss.mu.Unlock()
+	return nil
+}
+
+func (ss *systemSettings) hasExplicitSSHMaxSessions() bool {
+	if ss.cfg != nil && (ss.cfg.IsEnvSet("CORRAL_SSH_MAX_SESSIONS") || ss.cfg.SSHMaxSessions > 0) {
+		return true
+	}
+	ss.mu.RLock()
+	_, hasDB := ss.rows[SettingSSHMaxSessions]
+	ss.mu.RUnlock()
+	return hasDB
+}
+
+func auxKeyFingerprint(apiKey string) string {
+	if apiKey == "" {
+		return "none"
+	}
+	sum := sha256.Sum256([]byte("corral-aux-key-fp:" + apiKey))
+	return hex.EncodeToString(sum[:8])
+}
+
+func auxOrgConfigTag(baseURL, model, keyFP string, ver uint64) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("org|%d|%s|%s|%s", ver, baseURL, model, keyFP)))
+	return hex.EncodeToString(sum[:8])
+}
+
+func (ss *systemSettings) compute(rows map[string]*store.SystemSettingRow, auxKeyRow *store.SystemSecretRow, auxOrgVersion uint64) resolvedSettings {
+	org := orgAuxLLMSnapshot{
+		BaseURL:   ss.baseAuxLLMBaseURL(),
+		Model:     ss.baseAuxLLMModel(),
+		KeySet:    ss.baseAuxLLMAPIKeySet(),
+		KeyHint:   ss.baseAuxLLMAPIKeyHint(),
+		AllowUser: ss.baseAuxLLMAllowUser(),
+		Version:   auxOrgVersion,
+	}
+	if ss.cfg != nil && ss.cfg.IsEnvSet("CORRAL_AUX_LLM_API_KEY") {
+		org.APIKey = ss.cfg.AuxLLMAPIKey
+	}
+
+	res := resolvedSettings{
+		recording:                   ss.baseRecording(),
+		recordingDays:               ss.baseRecordingDays(),
+		recordingMaxBytes:           ss.baseRecordingMaxBytes(),
+		uploadMaxBytes:              ss.baseUploadMaxBytes(),
+		maxSessionsPerUser:          ss.baseMaxSessionsPerUser(),
+		sshMaxSessions:              ss.baseSSHMaxSessions(),
+		detachTimeout:               ss.baseDetachTimeout(),
+		loginIdleTimeout:            ss.baseLoginIdleTimeout(),
+		loginMaxAge:                 ss.baseLoginMaxAge(),
+		defaultLanguage:             ss.baseDefaultLanguage(),
+		codeServer:                  ss.baseCodeServer(),
+		corraldEnabled:              ss.baseCorraldEnabled(),
+		auxOrg:                      org,
+		auxLLMThoughtDefaultEnabled: ss.baseAuxLLMThoughtDefaultEnabled(),
+		auxLLMThoughtDefaultMode:    ss.baseAuxLLMThoughtDefaultMode(),
+		auxLLMThoughtDefaultLang:    ss.baseAuxLLMThoughtDefaultLang(),
+	}
+
+	// Apply database overrides only when not locked by environment or prerequisite.
+	if !ss.isLocked(SettingRecording) {
+		if r := rows[SettingRecording]; r != nil {
+			if b, err := strconv.ParseBool(r.Value); err == nil {
+				res.recording = b
+			}
+		}
+	}
+	if !ss.isLocked(SettingRecordingDays) {
+		if r := rows[SettingRecordingDays]; r != nil {
+			if n, err := strconv.Atoi(r.Value); err == nil && n >= minRecordingDays && n <= maxRecordingDays {
+				res.recordingDays = n
+			}
+		}
+	}
+	if !ss.isLocked(SettingRecordingMaxMB) {
+		if r := rows[SettingRecordingMaxMB]; r != nil {
+			if n, err := strconv.Atoi(r.Value); err == nil && n >= minRecordingMaxMB && n <= maxRecordingMaxMB {
+				res.recordingMaxBytes = int64(n) << 20
+			}
+		}
+	}
+	if !ss.isLocked(SettingUploadMaxMB) {
+		if r := rows[SettingUploadMaxMB]; r != nil {
+			if n, err := strconv.Atoi(r.Value); err == nil && n >= minUploadMaxMB && n <= maxUploadMaxMB {
+				res.uploadMaxBytes = int64(n) << 20
+			}
+		}
+	}
+	if !ss.isLocked(SettingMaxSessionsPerUser) {
+		if r := rows[SettingMaxSessionsPerUser]; r != nil {
+			if n, err := strconv.Atoi(r.Value); err == nil && n >= minMaxSessionsPerUser && n <= maxMaxSessionsPerUser {
+				res.maxSessionsPerUser = n
+			}
+		}
+	}
+	if !ss.isLocked(SettingSSHMaxSessions) {
+		if r := rows[SettingSSHMaxSessions]; r != nil {
+			if n, err := strconv.Atoi(r.Value); err == nil && n >= minSSHMaxSessions && n <= maxSSHMaxSessions {
+				res.sshMaxSessions = n
+			}
+		}
+	}
+	if !ss.isLocked(SettingDetachTimeout) {
+		if r := rows[SettingDetachTimeout]; r != nil {
+			if d, err := parseSettingDuration(r.Value); err == nil && d >= minDetachTimeout && d <= maxDetachTimeout {
+				res.detachTimeout = d
+			}
+		}
+	}
+	if !ss.isLocked(SettingLoginIdleTimeout) {
+		if r := rows[SettingLoginIdleTimeout]; r != nil {
+			if d, err := parseSettingDuration(r.Value); err == nil && d >= minLoginIdleTimeout && d <= maxLoginIdleTimeout {
+				res.loginIdleTimeout = d
+			}
+		}
+	}
+	if !ss.isLocked(SettingLoginMaxAge) {
+		if r := rows[SettingLoginMaxAge]; r != nil {
+			if d, err := parseSettingDuration(r.Value); err == nil && d >= minLoginMaxAge && d <= maxLoginMaxAge {
+				res.loginMaxAge = d
+			}
+		}
+	}
+	if !ss.isLocked(SettingDefaultLanguage) {
+		if r := rows[SettingDefaultLanguage]; r != nil {
+			if isValidLanguage(r.Value) {
+				res.defaultLanguage = r.Value
+			}
+		}
+	}
+	if !ss.isLocked(SettingCodeServer) {
+		if r := rows[SettingCodeServer]; r != nil {
+			if b, err := strconv.ParseBool(r.Value); err == nil {
+				res.codeServer = b
+			}
+		}
+	}
+	if !ss.isLocked(SettingCorraldEnabled) {
+		if r := rows[SettingCorraldEnabled]; r != nil {
+			if b, err := strconv.ParseBool(r.Value); err == nil {
+				res.corraldEnabled = b
+			}
+		}
+	}
+	if !ss.isLocked(SettingAuxLLMBaseURL) {
+		if r := rows[SettingAuxLLMBaseURL]; r != nil {
+			if s := strings.TrimSpace(r.Value); s == "" {
+				res.auxOrg.BaseURL = ""
+			} else if u, err := normalizeTranslateBaseURL(s); err == nil {
+				res.auxOrg.BaseURL = u
+			}
+		}
+	}
+	if !ss.isLocked(SettingAuxLLMModel) {
+		if r := rows[SettingAuxLLMModel]; r != nil {
+			if m := strings.TrimSpace(r.Value); len(m) <= translateMaxModelLen {
+				res.auxOrg.Model = m
+			}
+		}
+	}
+	if !ss.isLocked(SettingAuxLLMAPIKey) {
+		if auxKeyRow != nil && len(auxKeyRow.Ciphertext) > 0 {
+			res.auxOrg.KeySet = true
+			res.auxOrg.KeyHint = auxKeyRow.Hint
+			if ss.vault == nil {
+				res.auxOrg.DecryptErr = errors.New("vault is not initialized")
+			} else {
+				plain, err := ss.vault.Open(vault.Sealed{
+					Ciphertext: auxKeyRow.Ciphertext,
+					WrappedKey: auxKeyRow.WrappedKey,
+					KeyID:      auxKeyRow.KeyID,
+				}, auxLLMKeyAAD())
+				if err != nil {
+					res.auxOrg.DecryptErr = err
+				} else {
+					res.auxOrg.APIKey = string(plain)
+				}
+			}
+		} else {
+			res.auxOrg.KeySet = false
+			res.auxOrg.KeyHint = ""
+			res.auxOrg.APIKey = ""
+			res.auxOrg.DecryptErr = nil
+		}
+	}
+	if !ss.isLocked(SettingAuxLLMAllowUser) {
+		if r := rows[SettingAuxLLMAllowUser]; r != nil {
+			if b, err := strconv.ParseBool(r.Value); err == nil {
+				res.auxOrg.AllowUser = b
+			}
+		}
+	}
+	res.auxOrg.Configured = res.auxOrg.BaseURL != "" && res.auxOrg.Model != ""
+	res.auxOrg.KeyFingerprint = auxKeyFingerprint(res.auxOrg.APIKey)
+	res.auxOrg.ConfigTag = auxOrgConfigTag(res.auxOrg.BaseURL, res.auxOrg.Model, res.auxOrg.KeyFingerprint, res.auxOrg.Version)
+	if !ss.isLocked(SettingAuxLLMThoughtDefaultEnabled) {
+		if r := rows[SettingAuxLLMThoughtDefaultEnabled]; r != nil {
+			if b, err := strconv.ParseBool(r.Value); err == nil {
+				res.auxLLMThoughtDefaultEnabled = b
+			}
+		}
+	}
+	if !ss.isLocked(SettingAuxLLMThoughtDefaultMode) {
+		if r := rows[SettingAuxLLMThoughtDefaultMode]; r != nil {
+			if m, ok := normalizeTranslateMode(r.Value); ok {
+				res.auxLLMThoughtDefaultMode = m
+			}
+		}
+	}
+	if !ss.isLocked(SettingAuxLLMThoughtDefaultLang) {
+		if r := rows[SettingAuxLLMThoughtDefaultLang]; r != nil {
+			lang := strings.TrimSpace(r.Value)
+			if _, ok := translateLangNames[lang]; ok {
+				res.auxLLMThoughtDefaultLang = lang
+			}
+		}
+	}
+	return res
+}
+
+func (ss *systemSettings) lockReason(key string) string {
+	sp, ok := systemSettingSpecByKey[key]
+	if !ok {
+		return ""
+	}
+	if ss.cfg != nil && ss.cfg.IsEnvSet(sp.Env) {
+		return SettingLockEnv
+	}
+	if key == SettingCodeServer {
+		if ss.cfg == nil || ss.cfg.ForwardDomain == "" || len(ss.cfg.CodeServerSHA256) == 0 {
+			return SettingLockRestartRequired
+		}
+	}
+	return ""
+}
+
+func (ss *systemSettings) isLocked(key string) bool {
+	return ss.lockReason(key) != ""
+}
+
+func (ss *systemSettings) baseRecording() bool {
+	if ss.cfg != nil {
+		return ss.cfg.Recording
+	}
+	return false
+}
+
+func (ss *systemSettings) baseRecordingDays() int {
+	if ss.cfg != nil && ss.cfg.RecordingDays > 0 {
+		return ss.cfg.RecordingDays
+	}
+	return defaultRecordingDays
+}
+
+func (ss *systemSettings) baseRecordingMaxBytes() int64 {
+	if ss.cfg != nil && ss.cfg.RecordingMaxBytes > 0 {
+		return ss.cfg.RecordingMaxBytes
+	}
+	return defaultRecordingMaxMB << 20
+}
+
+func (ss *systemSettings) baseUploadMaxBytes() int64 {
+	if ss.cfg != nil && ss.cfg.UploadMaxBytes > 0 {
+		return ss.cfg.UploadMaxBytes
+	}
+	return defaultUploadMaxMB << 20
+}
+
+func (ss *systemSettings) baseMaxSessionsPerUser() int {
+	if ss.cfg != nil && ss.cfg.MaxSessionsPerUser > 0 {
+		return ss.cfg.MaxSessionsPerUser
+	}
+	return defaultMaxSessionsPerUser
+}
+
+func (ss *systemSettings) baseSSHMaxSessions() int {
+	if ss.cfg != nil && ss.cfg.SSHMaxSessions > 0 {
+		return ss.cfg.SSHMaxSessions
+	}
+	return defaultSSHMaxSessions
+}
+
+func (ss *systemSettings) baseDetachTimeout() time.Duration {
+	if ss.cfg != nil && ss.cfg.DetachTimeout > 0 {
+		return ss.cfg.DetachTimeout
+	}
+	return defaultDetachTimeout
+}
+
+func (ss *systemSettings) baseLoginIdleTimeout() time.Duration {
+	if ss.cfg != nil && ss.cfg.LoginIdleTimeout > 0 {
+		return ss.cfg.LoginIdleTimeout
+	}
+	return defaultLoginIdleTimeout
+}
+
+func (ss *systemSettings) baseLoginMaxAge() time.Duration {
+	if ss.cfg != nil && ss.cfg.LoginAbsoluteLimit > 0 {
+		return ss.cfg.LoginAbsoluteLimit
+	}
+	return defaultLoginMaxAge
+}
+
+func (ss *systemSettings) baseDefaultLanguage() string {
+	if ss.cfg != nil {
+		return ss.cfg.DefaultLanguage
+	}
+	return ""
+}
+
+func (ss *systemSettings) baseCodeServer() bool {
+	if ss.cfg != nil {
+		return ss.cfg.CodeServer
+	}
+	return false
+}
+
+func (ss *systemSettings) baseCorraldEnabled() bool {
+	if ss.cfg != nil {
+		return !ss.cfg.CorraldAdminDisabled
+	}
+	return true
+}
+
+func (ss *systemSettings) baseAuxLLMBaseURL() string {
+	if ss.cfg != nil && ss.cfg.IsEnvSet("CORRAL_AUX_LLM_BASE_URL") {
+		return ss.cfg.AuxLLMBaseURL
+	}
+	return ""
+}
+
+func (ss *systemSettings) baseAuxLLMModel() string {
+	if ss.cfg != nil && ss.cfg.IsEnvSet("CORRAL_AUX_LLM_MODEL") {
+		return ss.cfg.AuxLLMModel
+	}
+	return ""
+}
+
+func (ss *systemSettings) baseAuxLLMAPIKeySet() bool {
+	if ss.cfg != nil && ss.cfg.IsEnvSet("CORRAL_AUX_LLM_API_KEY") {
+		return ss.cfg.AuxLLMAPIKey != ""
+	}
+	return false
+}
+
+func (ss *systemSettings) baseAuxLLMAPIKeyHint() string {
+	if ss.cfg != nil && ss.cfg.IsEnvSet("CORRAL_AUX_LLM_API_KEY") {
+		return secretHint(ss.cfg.AuxLLMAPIKey)
+	}
+	return ""
+}
+
+func (ss *systemSettings) baseAuxLLMAllowUser() bool {
+	if ss.cfg != nil && ss.cfg.IsEnvSet("CORRAL_AUX_LLM_ALLOW_USER") {
+		return ss.cfg.AuxLLMAllowUser
+	}
+	return true
+}
+
+func (ss *systemSettings) baseAuxLLMThoughtDefaultEnabled() bool {
+	if ss.cfg != nil && ss.cfg.IsEnvSet("CORRAL_AUX_LLM_THOUGHT_DEFAULT_ENABLED") {
+		return ss.cfg.AuxLLMThoughtDefaultEnabled
+	}
+	return false
+}
+
+func (ss *systemSettings) baseAuxLLMThoughtDefaultMode() string {
+	if ss.cfg != nil && ss.cfg.IsEnvSet("CORRAL_AUX_LLM_THOUGHT_DEFAULT_MODE") {
+		if m, ok := normalizeTranslateMode(ss.cfg.AuxLLMThoughtDefaultMode); ok {
+			return m
+		}
+	}
+	return store.DefaultTranslateMode
+}
+
+func (ss *systemSettings) baseAuxLLMThoughtDefaultLang() string {
+	if ss.cfg != nil && ss.cfg.IsEnvSet("CORRAL_AUX_LLM_THOUGHT_DEFAULT_LANG") {
+		if _, ok := translateLangNames[ss.cfg.AuxLLMThoughtDefaultLang]; ok {
+			return ss.cfg.AuxLLMThoughtDefaultLang
+		}
+	}
+	return store.DefaultTranslateLang
+}
+
+func secretHint(raw string) string {
+	if len(raw) < 8 {
+		return ""
+	}
+	tail := raw[len(raw)-4:]
+	for i := 0; i < len(tail); i++ {
+		if tail[i] < 0x21 || tail[i] > 0x7e {
+			return ""
+		}
+	}
+	return tail
+}
+
+func auxLLMKeyAAD() []byte {
+	return (store.SealedSecret{
+		Table: store.SealedKindSystemSecret,
+		Name:  store.SystemSecretAuxLLMAPIKey,
+	}).AAD()
+}
+
+// Thread-safe cached getters used across the server.
+
+func (ss *systemSettings) Recording() bool {
+	ss.mu.RLock()
+	v := ss.resolved.recording
+	ss.mu.RUnlock()
+	return v
+}
+
+func (ss *systemSettings) RecordingDays() int {
+	ss.mu.RLock()
+	v := ss.resolved.recordingDays
+	ss.mu.RUnlock()
+	return v
+}
+
+func (ss *systemSettings) RecordingMaxBytes() int64 {
+	ss.mu.RLock()
+	v := ss.resolved.recordingMaxBytes
+	ss.mu.RUnlock()
+	return v
+}
+
+func (ss *systemSettings) UploadMaxBytes() int64 {
+	ss.mu.RLock()
+	v := ss.resolved.uploadMaxBytes
+	ss.mu.RUnlock()
+	return v
+}
+
+func (ss *systemSettings) MaxSessionsPerUser() int {
+	ss.mu.RLock()
+	v := ss.resolved.maxSessionsPerUser
+	ss.mu.RUnlock()
+	return v
+}
+
+func (ss *systemSettings) SSHMaxSessions() int {
+	ss.mu.RLock()
+	v := ss.resolved.sshMaxSessions
+	ss.mu.RUnlock()
+	return v
+}
+
+func (ss *systemSettings) DetachTimeout() time.Duration {
+	ss.mu.RLock()
+	v := ss.resolved.detachTimeout
+	ss.mu.RUnlock()
+	return v
+}
+
+func (ss *systemSettings) LoginIdleTimeout() time.Duration {
+	ss.mu.RLock()
+	v := ss.resolved.loginIdleTimeout
+	ss.mu.RUnlock()
+	return v
+}
+
+func (ss *systemSettings) LoginMaxAge() time.Duration {
+	ss.mu.RLock()
+	v := ss.resolved.loginMaxAge
+	ss.mu.RUnlock()
+	return v
+}
+
+func (ss *systemSettings) DefaultLanguage() string {
+	ss.mu.RLock()
+	v := ss.resolved.defaultLanguage
+	ss.mu.RUnlock()
+	return v
+}
+
+func (ss *systemSettings) CodeServer() bool {
+	ss.mu.RLock()
+	v := ss.resolved.codeServer
+	ss.mu.RUnlock()
+	return v
+}
+
+func (ss *systemSettings) CorraldEnabled() bool {
+	ss.mu.RLock()
+	v := ss.resolved.corraldEnabled
+	ss.mu.RUnlock()
+	return v
+}
+
+// AuxOrgSnapshot returns a single immutable snapshot of the organization
+// auxiliary model configuration (BaseURL, Model, APIKey, AllowUser, Version).
+func (ss *systemSettings) AuxOrgSnapshot() orgAuxLLMSnapshot {
+	ss.mu.RLock()
+	v := ss.resolved.auxOrg
+	ss.mu.RUnlock()
+	return v
+}
+
+func (ss *systemSettings) AuxLLMBaseURL() string {
+	return ss.AuxOrgSnapshot().BaseURL
+}
+
+func (ss *systemSettings) AuxLLMModel() string {
+	return ss.AuxOrgSnapshot().Model
+}
+
+func (ss *systemSettings) AuxLLMOrgConfigured() bool {
+	return ss.AuxOrgSnapshot().Configured
+}
+
+func (ss *systemSettings) AuxLLMAllowUser() bool {
+	return ss.AuxOrgSnapshot().AllowUser
+}
+
+func (ss *systemSettings) AuxLLMThoughtDefaultEnabled() bool {
+	ss.mu.RLock()
+	v := ss.resolved.auxLLMThoughtDefaultEnabled
+	ss.mu.RUnlock()
+	return v
+}
+
+func (ss *systemSettings) AuxLLMThoughtDefaultMode() string {
+	ss.mu.RLock()
+	v := ss.resolved.auxLLMThoughtDefaultMode
+	ss.mu.RUnlock()
+	return v
+}
+
+func (ss *systemSettings) AuxLLMThoughtDefaultLang() string {
+	ss.mu.RLock()
+	v := ss.resolved.auxLLMThoughtDefaultLang
+	ss.mu.RUnlock()
+	return v
+}
+
+func (ss *systemSettings) snapshot() resolvedSettings {
+	ss.mu.RLock()
+	v := ss.resolved
+	ss.mu.RUnlock()
+	return v
+}
+
+// adminSettingView is one item in GET /api/admin/settings.
+type adminSettingView struct {
+	Key          string   `json:"key"`
+	Env          string   `json:"env"`
+	Group        string   `json:"group"`
+	Type         string   `json:"type"`
+	Unit         string   `json:"unit,omitempty"`
+	Value        any      `json:"value"`
+	DefaultValue any      `json:"default_value"`
+	SecretHint   string   `json:"secret_hint,omitempty"`
+	Min          *int64   `json:"min,omitempty"`
+	Max          *int64   `json:"max,omitempty"`
+	Options      []string `json:"options,omitempty"`
+	Source       string   `json:"source"`
+	Locked       bool     `json:"locked"`
+	LockReason   string   `json:"lock_reason,omitempty"`
+	UpdatedAt    int64    `json:"updated_at,omitempty"`
+	UpdatedBy    string   `json:"updated_by,omitempty"`
+}
+
+func (ss *systemSettings) Views() []adminSettingView {
+	ss.mu.RLock()
+	rows := ss.rows
+	auxKeyRow := ss.auxKeyRow
+	res := ss.resolved
+	ss.mu.RUnlock()
+
+	out := make([]adminSettingView, 0, len(systemSettingSpecs))
+	for _, sp := range systemSettingSpecs {
+		lockReason := ss.lockReason(sp.Key)
+		row := rows[sp.Key]
+		source := SettingSourceDefault
+		if lockReason == SettingLockEnv {
+			source = SettingSourceEnv
+		} else if sp.Key == SettingAuxLLMAPIKey {
+			if lockReason == "" && auxKeyRow != nil && len(auxKeyRow.Ciphertext) > 0 {
+				source = SettingSourceDB
+			}
+		} else if lockReason == "" && row != nil {
+			source = SettingSourceDB
+		}
+		v := adminSettingView{
+			Key:          sp.Key,
+			Env:          sp.Env,
+			Group:        sp.Group,
+			Type:         sp.Type,
+			Unit:         sp.Unit,
+			Value:        resolvedAPIValue(sp.Key, res),
+			DefaultValue: ss.defaultAPIValue(sp.Key),
+			Min:          sp.Min,
+			Max:          sp.Max,
+			Options:      sp.Options,
+			Source:       source,
+			Locked:       lockReason != "",
+			LockReason:   lockReason,
+		}
+		if sp.Key == SettingAuxLLMAPIKey {
+			v.SecretHint = res.auxOrg.KeyHint
+			if source == SettingSourceDB && auxKeyRow != nil {
+				v.UpdatedAt = auxKeyRow.UpdatedAt
+				v.UpdatedBy = auxKeyRow.UpdatedByUsername
+			}
+		} else if source == SettingSourceDB && row != nil {
+			v.UpdatedAt = row.UpdatedAt
+			v.UpdatedBy = row.UpdatedByUsername
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+func resolvedAPIValue(key string, res resolvedSettings) any {
+	switch key {
+	case SettingRecording:
+		return res.recording
+	case SettingRecordingDays:
+		return res.recordingDays
+	case SettingRecordingMaxMB:
+		return int(res.recordingMaxBytes >> 20)
+	case SettingUploadMaxMB:
+		return int(res.uploadMaxBytes >> 20)
+	case SettingMaxSessionsPerUser:
+		return res.maxSessionsPerUser
+	case SettingSSHMaxSessions:
+		return res.sshMaxSessions
+	case SettingDetachTimeout:
+		return int64(res.detachTimeout.Seconds())
+	case SettingLoginIdleTimeout:
+		return int64(res.loginIdleTimeout.Seconds())
+	case SettingLoginMaxAge:
+		return int64(res.loginMaxAge.Seconds())
+	case SettingDefaultLanguage:
+		return res.defaultLanguage
+	case SettingCodeServer:
+		return res.codeServer
+	case SettingCorraldEnabled:
+		return res.corraldEnabled
+	case SettingAuxLLMBaseURL:
+		return res.auxOrg.BaseURL
+	case SettingAuxLLMModel:
+		return res.auxOrg.Model
+	case SettingAuxLLMAPIKey:
+		return res.auxOrg.KeySet
+	case SettingAuxLLMAllowUser:
+		return res.auxOrg.AllowUser
+	case SettingAuxLLMThoughtDefaultEnabled:
+		return res.auxLLMThoughtDefaultEnabled
+	case SettingAuxLLMThoughtDefaultMode:
+		return res.auxLLMThoughtDefaultMode
+	case SettingAuxLLMThoughtDefaultLang:
+		return res.auxLLMThoughtDefaultLang
+	default:
+		return nil
+	}
+}
+
+func (ss *systemSettings) defaultAPIValue(key string) any {
+	switch key {
+	case SettingRecording:
+		return false
+	case SettingRecordingDays:
+		return defaultRecordingDays
+	case SettingRecordingMaxMB:
+		return defaultRecordingMaxMB
+	case SettingUploadMaxMB:
+		return defaultUploadMaxMB
+	case SettingMaxSessionsPerUser:
+		return defaultMaxSessionsPerUser
+	case SettingSSHMaxSessions:
+		return defaultSSHMaxSessions
+	case SettingDetachTimeout:
+		return int64(defaultDetachTimeout.Seconds())
+	case SettingLoginIdleTimeout:
+		return int64(defaultLoginIdleTimeout.Seconds())
+	case SettingLoginMaxAge:
+		return int64(defaultLoginMaxAge.Seconds())
+	case SettingDefaultLanguage:
+		return ""
+	case SettingCodeServer:
+		return ss.cfg != nil && ss.cfg.ForwardDomain != ""
+	case SettingCorraldEnabled:
+		return true
+	case SettingAuxLLMBaseURL:
+		return ""
+	case SettingAuxLLMModel:
+		return ""
+	case SettingAuxLLMAPIKey:
+		return false
+	case SettingAuxLLMAllowUser:
+		return true
+	case SettingAuxLLMThoughtDefaultEnabled:
+		return false
+	case SettingAuxLLMThoughtDefaultMode:
+		return store.DefaultTranslateMode
+	case SettingAuxLLMThoughtDefaultLang:
+		return store.DefaultTranslateLang
+	default:
+		return nil
+	}
+}
+
+func auditValueFor(key string, apiVal any) any {
+	sp, ok := systemSettingSpecByKey[key]
+	if !ok {
+		return apiVal
+	}
+	if sp.Type == "duration" {
+		if secs, ok := apiVal.(int64); ok {
+			return formatCanonicalDuration(time.Duration(secs) * time.Second)
+		}
+	}
+	if key == SettingDefaultLanguage {
+		if s, ok := apiVal.(string); ok && s == "" {
+			return "auto"
+		}
+	}
+	return apiVal
+}
+
+type settingChange struct {
+	Key    string
+	OldVal any
+	NewVal any
+}
+
+// Update validates and persists a batch of setting values, refreshes the cache,
+// and applies the new state to runtime components atomically under writeMu.
+// Returns the list of changed settings (for audit logging) and the before/after
+// resolved snapshots.
+func (ss *systemSettings) Update(ctx context.Context, raw map[string]json.RawMessage, actorID *int64) ([]settingChange, resolvedSettings, resolvedSettings, error) {
+	if len(raw) == 0 {
+		return nil, resolvedSettings{}, resolvedSettings{}, &settingError{Status: 400, Code: "bad_request", Message: "values must not be empty"}
+	}
+	ss.writeMu.Lock()
+	defer ss.writeMu.Unlock()
+
+	ss.mu.RLock()
+	before := ss.resolved
+	existingRows := make(map[string]*store.SystemSettingRow, len(ss.rows))
+	for k, r := range ss.rows {
+		existingRows[k] = r
+	}
+	existingAuxKey := ss.auxKeyRow != nil && len(ss.auxKeyRow.Ciphertext) > 0
+	ss.mu.RUnlock()
+
+	toWrite := map[string]string{}
+	var changes []settingChange
+	var auxKeyOp string // "", "set", "clear"
+	var auxKeyPlain string
+
+	// Validate every key before writing anything to the database.
+	for _, sp := range systemSettingSpecs {
+		rawVal, ok := raw[sp.Key]
+		if !ok {
+			continue
+		}
+		if reason := ss.lockReason(sp.Key); reason != "" {
+			if reason == SettingLockEnv {
+				return nil, before, before, &settingError{
+					Status:  409,
+					Code:    "env_override",
+					Message: fmt.Sprintf("%s is controlled by deployment configuration (%s)", sp.Key, sp.Env),
+					Field:   sp.Key,
+					Env:     sp.Env,
+				}
+			}
+			return nil, before, before, &settingError{
+				Status:  409,
+				Code:    "restart_required",
+				Message: fmt.Sprintf("%s requires deployment configuration and a server restart to enable", sp.Key),
+				Field:   sp.Key,
+			}
+		}
+		if sp.Type == "secret" {
+			var s string
+			if err := json.Unmarshal(rawVal, &s); err != nil {
+				return nil, before, before, &settingError{
+					Status:  400,
+					Code:    "invalid_value",
+					Message: fmt.Sprintf("%s must be a string", sp.Key),
+					Field:   sp.Key,
+				}
+			}
+			s = strings.TrimSpace(s)
+			if len(s) > translateMaxKeyLen {
+				return nil, before, before, &settingError{
+					Status:  400,
+					Code:    "invalid_value",
+					Message: "API key is too long",
+					Field:   sp.Key,
+				}
+			}
+			if s == "" {
+				if existingAuxKey {
+					auxKeyOp = "clear"
+					changes = append(changes, settingChange{
+						Key:    sp.Key,
+						OldVal: "set",
+						NewVal: "unset",
+					})
+				}
+			} else {
+				if ss.vault == nil {
+					return nil, before, before, errors.New("vault is not initialized")
+				}
+				auxKeyOp = "set"
+				auxKeyPlain = s
+				oldState := "unset"
+				newState := "set"
+				if existingAuxKey {
+					oldState = "set"
+					newState = "updated"
+				}
+				changes = append(changes, settingChange{
+					Key:    sp.Key,
+					OldVal: oldState,
+					NewVal: newState,
+				})
+			}
+			continue
+		}
+		dbStr, parsedAPIVal, err := parseAndValidateSetting(sp, rawVal)
+		if err != nil {
+			var se *settingError
+			if errors.As(err, &se) {
+				return nil, before, before, se
+			}
+			return nil, before, before, &settingError{Status: 400, Code: "invalid_value", Message: err.Error(), Field: sp.Key}
+		}
+		oldAPIVal := resolvedAPIValue(sp.Key, before)
+		if oldAPIVal == parsedAPIVal && existingRows[sp.Key] == nil {
+			// Still at default and no DB override exists: no-op.
+			continue
+		}
+		if oldAPIVal == parsedAPIVal && existingRows[sp.Key] != nil && existingRows[sp.Key].Value == dbStr {
+			continue
+		}
+		toWrite[sp.Key] = dbStr
+		if oldAPIVal != parsedAPIVal {
+			changes = append(changes, settingChange{
+				Key:    sp.Key,
+				OldVal: auditValueFor(sp.Key, oldAPIVal),
+				NewVal: auditValueFor(sp.Key, parsedAPIVal),
+			})
+		}
+	}
+	// Reject any unknown keys.
+	for k := range raw {
+		if _, ok := systemSettingSpecByKey[k]; !ok {
+			return nil, before, before, &settingError{
+				Status:  400,
+				Code:    "invalid_setting",
+				Message: fmt.Sprintf("unknown setting %q", k),
+				Field:   k,
+			}
+		}
+	}
+
+	if len(toWrite) == 0 && auxKeyOp == "" {
+		return nil, before, before, nil
+	}
+	var secretRow *store.SystemSecretRow
+	if auxKeyOp == "set" {
+		sealed, err := ss.vault.Seal([]byte(auxKeyPlain), auxLLMKeyAAD())
+		if err != nil {
+			return nil, before, before, err
+		}
+		secretRow = &store.SystemSecretRow{
+			Name:       store.SystemSecretAuxLLMAPIKey,
+			Ciphertext: sealed.Ciphertext,
+			WrappedKey: sealed.WrappedKey,
+			KeyID:      sealed.KeyID,
+			Hint:       secretHint(auxKeyPlain),
+			UpdatedBy:  actorID,
+		}
+	}
+	if err := ss.store.SetSystemSettingsAndSecret(ctx, toWrite, auxKeyOp, secretRow, store.SystemSecretAuxLLMAPIKey, actorID); err != nil {
+		return nil, before, before, err
+	}
+	if ss.afterCommit != nil {
+		ss.afterCommit()
+	}
+	// Once committed, sync legacy app_settings, reload cache, and apply to
+	// runtime using a detached bounded context so request cancellation after
+	// commit can never leave cache/runtime stale or reverted to defaults.
+	bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if v, ok := toWrite[SettingCorraldEnabled]; ok {
+		pol := "allowed"
+		if v == "false" {
+			pol = "disabled"
+		}
+		_ = ss.store.SetAppSetting(bgCtx, corraldPolicySettingKey, pol)
+	}
+	if err := ss.reloadLocked(bgCtx); err != nil {
+		return nil, before, before, err
+	}
+	after := ss.snapshot()
+	_, sshTouched := raw[SettingSSHMaxSessions]
+	if ss.onApply != nil {
+		ss.onApply(bgCtx, before, after, sshTouched)
+	}
+	return changes, before, after, nil
+}
+
+// Reset removes the DB override for key, restores its default value, reloads
+// cache, and applies runtime changes atomically under writeMu.
+func (ss *systemSettings) Reset(ctx context.Context, key string) (*settingChange, bool, resolvedSettings, resolvedSettings, error) {
+	sp, ok := systemSettingSpecByKey[key]
+	if !ok {
+		return nil, false, resolvedSettings{}, resolvedSettings{}, &settingError{
+			Status:  404,
+			Code:    "not_found",
+			Message: fmt.Sprintf("unknown setting %q", key),
+			Field:   key,
+		}
+	}
+	if reason := ss.lockReason(key); reason != "" {
+		if reason == SettingLockEnv {
+			return nil, false, resolvedSettings{}, resolvedSettings{}, &settingError{
+				Status:  409,
+				Code:    "env_override",
+				Message: fmt.Sprintf("%s is controlled by deployment configuration (%s)", sp.Key, sp.Env),
+				Field:   sp.Key,
+				Env:     sp.Env,
+			}
+		}
+		return nil, false, resolvedSettings{}, resolvedSettings{}, &settingError{
+			Status:  409,
+			Code:    "restart_required",
+			Message: fmt.Sprintf("%s requires deployment configuration and a server restart to change", sp.Key),
+			Field:   sp.Key,
+		}
+	}
+
+	ss.writeMu.Lock()
+	defer ss.writeMu.Unlock()
+
+	before := ss.snapshot()
+	var existed bool
+	var err error
+	if key == SettingAuxLLMAPIKey {
+		existed, err = ss.store.DeleteSystemSecret(ctx, store.SystemSecretAuxLLMAPIKey)
+	} else {
+		existed, err = ss.store.DeleteSystemSetting(ctx, key)
+	}
+	if err != nil {
+		return nil, false, before, before, err
+	}
+	if ss.afterCommit != nil {
+		ss.afterCommit()
+	}
+	bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if key == SettingCorraldEnabled {
+		if _, hasLegacy, _ := ss.store.AppSetting(bgCtx, corraldPolicySettingKey); hasLegacy {
+			existed = true
+		}
+		_ = ss.store.DeleteAppSetting(bgCtx, corraldPolicySettingKey)
+	}
+	if err := ss.reloadLocked(bgCtx); err != nil {
+		return nil, false, before, before, err
+	}
+	after := ss.snapshot()
+	if ss.onApply != nil {
+		ss.onApply(bgCtx, before, after, key == SettingSSHMaxSessions)
+	}
+	if !existed {
+		return nil, false, before, after, nil
+	}
+	if key == SettingAuxLLMAPIKey {
+		return &settingChange{
+			Key:    key,
+			OldVal: "set",
+			NewVal: "unset",
+		}, true, before, after, nil
+	}
+	oldAPIVal := resolvedAPIValue(key, before)
+	newAPIVal := resolvedAPIValue(key, after)
+	return &settingChange{
+		Key:    key,
+		OldVal: auditValueFor(key, oldAPIVal),
+		NewVal: auditValueFor(key, newAPIVal),
+	}, true, before, after, nil
+}
+
+// SetCorraldPolicy persists corrald policy from the legacy /api/admin/corrald
+// endpoint under writeMu so it stays strictly serialized with /api/admin/settings.
+func (ss *systemSettings) SetCorraldPolicy(ctx context.Context, allowed bool, actorID *int64) error {
+	ss.writeMu.Lock()
+	defer ss.writeMu.Unlock()
+	before := ss.snapshot()
+	val := "allowed"
+	boolVal := "true"
+	if !allowed {
+		val = "disabled"
+		boolVal = "false"
+	}
+	if err := ss.store.SetAppSetting(ctx, corraldPolicySettingKey, val); err != nil {
+		return err
+	}
+	bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if err := ss.store.SetSystemSetting(bgCtx, SettingCorraldEnabled, boolVal, actorID); err != nil {
+		return err
+	}
+	if err := ss.reloadLocked(bgCtx); err != nil {
+		return err
+	}
+	after := ss.snapshot()
+	if ss.onApply != nil {
+		ss.onApply(bgCtx, before, after, false)
+	}
+	return nil
+}
+
+func parseAndValidateSetting(sp settingSpec, raw json.RawMessage) (string, any, error) {
+	switch sp.Type {
+	case "bool":
+		var b bool
+		if err := json.Unmarshal(raw, &b); err != nil {
+			return "", nil, &settingError{Status: 400, Code: "invalid_value", Message: fmt.Sprintf("%s must be a boolean", sp.Key), Field: sp.Key}
+		}
+		return strconv.FormatBool(b), b, nil
+
+	case "int":
+		n, err := parseStrictInt64(raw)
+		if err != nil {
+			return "", nil, &settingError{Status: 400, Code: "invalid_value", Message: fmt.Sprintf("%s must be an integer", sp.Key), Field: sp.Key}
+		}
+		if (sp.Min != nil && n < *sp.Min) || (sp.Max != nil && n > *sp.Max) {
+			return "", nil, &settingError{
+				Status:  400,
+				Code:    "invalid_value",
+				Message: fmt.Sprintf("%s must be between %d and %d", sp.Key, *sp.Min, *sp.Max),
+				Field:   sp.Key,
+			}
+		}
+		return strconv.FormatInt(n, 10), int(n), nil
+
+	case "duration":
+		var secs int64
+		if n, err := parseStrictInt64(raw); err == nil {
+			secs = n
+		} else {
+			var s string
+			if err := json.Unmarshal(raw, &s); err != nil {
+				return "", nil, &settingError{Status: 400, Code: "invalid_value", Message: fmt.Sprintf("%s must be a duration in seconds or duration string", sp.Key), Field: sp.Key}
+			}
+			d, err := parseSettingDuration(s)
+			if err != nil || d%time.Second != 0 {
+				return "", nil, &settingError{Status: 400, Code: "invalid_value", Message: fmt.Sprintf("%s has an invalid duration", sp.Key), Field: sp.Key}
+			}
+			secs = int64(d / time.Second)
+		}
+		if (sp.Min != nil && secs < *sp.Min) || (sp.Max != nil && secs > *sp.Max) {
+			return "", nil, &settingError{
+				Status:  400,
+				Code:    "invalid_value",
+				Message: fmt.Sprintf("%s must be between %s and %s", sp.Key, formatCanonicalDuration(time.Duration(*sp.Min)*time.Second), formatCanonicalDuration(time.Duration(*sp.Max)*time.Second)),
+				Field:   sp.Key,
+			}
+		}
+		d := time.Duration(secs) * time.Second
+		return formatCanonicalDuration(d), secs, nil
+
+	case "enum":
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return "", nil, &settingError{Status: 400, Code: "invalid_value", Message: fmt.Sprintf("%s must be a string", sp.Key), Field: sp.Key}
+		}
+		s = strings.TrimSpace(s)
+		valid := false
+		for _, opt := range sp.Options {
+			if s == opt {
+				valid = true
+				break
+			}
+		}
+		if !valid {
+			return "", nil, &settingError{
+				Status:  400,
+				Code:    "invalid_value",
+				Message: fmt.Sprintf("%s must be one of %v", sp.Key, sp.Options),
+				Field:   sp.Key,
+			}
+		}
+		return s, s, nil
+
+	case "string":
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return "", nil, &settingError{Status: 400, Code: "invalid_value", Message: fmt.Sprintf("%s must be a string", sp.Key), Field: sp.Key}
+		}
+		s = strings.TrimSpace(s)
+		switch sp.Key {
+		case SettingAuxLLMBaseURL:
+			if s == "" {
+				return "", "", nil
+			}
+			u, err := normalizeTranslateBaseURL(s)
+			if err != nil {
+				return "", nil, &settingError{Status: 400, Code: "invalid_value", Message: err.Error(), Field: sp.Key}
+			}
+			return u, u, nil
+		case SettingAuxLLMModel:
+			if len(s) > translateMaxModelLen {
+				return "", nil, &settingError{Status: 400, Code: "invalid_value", Message: "model must be at most 128 characters", Field: sp.Key}
+			}
+			return s, s, nil
+		default:
+			return s, s, nil
+		}
+
+	default:
+		return "", nil, fmt.Errorf("unsupported setting type %q", sp.Type)
+	}
+}
+
+func parseStrictInt64(raw json.RawMessage) (int64, error) {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s[0] == '"' || s == "null" || s == "true" || s == "false" {
+		return 0, errors.New("not a number")
+	}
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return n, nil
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f {
+		return 0, errors.New("not an integer")
+	}
+	if f < math.MinInt64 || f > math.MaxInt64 {
+		return 0, errors.New("integer overflow")
+	}
+	return int64(f), nil
+}
+
+func parseSettingDuration(s string) (time.Duration, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, errors.New("empty duration")
+	}
+	// Support whole-day shorthand such as "7d" or "30d".
+	if strings.HasSuffix(s, "d") && len(s) > 1 {
+		daysStr := strings.TrimSuffix(s, "d")
+		if days, err := strconv.ParseInt(daysStr, 10, 64); err == nil && days > 0 && days <= 3650 {
+			return time.Duration(days) * 24 * time.Hour, nil
+		}
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d <= 0 {
+		return 0, errors.New("invalid duration")
+	}
+	return d, nil
+}
+
+func formatCanonicalDuration(d time.Duration) string {
+	secs := int64(d / time.Second)
+	if secs <= 0 {
+		return "0s"
+	}
+	if secs%3600 == 0 {
+		return fmt.Sprintf("%dh", secs/3600)
+	}
+	if secs%60 == 0 {
+		return fmt.Sprintf("%dm", secs/60)
+	}
+	return fmt.Sprintf("%ds", secs)
+}
+
+func isValidLanguage(s string) bool {
+	return s == "" || s == "zh-CN" || s == "en"
+}

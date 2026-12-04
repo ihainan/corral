@@ -7,7 +7,7 @@ import { Unicode11Addon } from '@xterm/addon-unicode11'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import { openTerminalLink } from '../components/AppLink'
 import { WebglAddon } from '@xterm/addon-webgl'
-import { ArrowUp, Bot, Check, ChevronDown, ChevronLeft, CircleStop, Code2, CornerDownLeft, Eye, FolderOpen, Globe, History, ImagePlus, MessageCircleReply, MessagesSquare, MoreVertical, Minus, Palette, Paperclip, Plus, TextCursorInput, TextSelect, Keyboard as KeyboardIcon, Power, RotateCw, Server, SquarePen, X } from 'lucide-react'
+import { ArrowUp, Bot, Check, ChevronDown, ChevronLeft, CircleStop, Code2, Copy, CornerDownLeft, Eye, FolderOpen, Globe, History, ImagePlus, MessageCircleReply, MessagesSquare, MoreVertical, Minus, Palette, Paperclip, Plus, TextCursorInput, TextSelect, Keyboard as KeyboardIcon, Power, RotateCw, Server, SquarePen, X } from 'lucide-react'
 import { api, ApiError, choiceOf, errorText, uploadFile, type HerdrAgent, type HerdrSummary, type Host, type OpenChoice, type SessionInfo, probeBootstrap } from '../api'
 import { t } from '../i18n'
 import { navigate } from '../router'
@@ -27,6 +27,7 @@ import { useCompletion } from '../terminal/Completion'
 import { SchemeDialog } from '../terminal/SchemePicker'
 import { ShortcutPanel, lastPanelPage } from '../terminal/ShortcutPanel'
 import { panelPages, type Shortcut } from '../terminal/shortcuts'
+import { isHerdrClaudeFocused, terminalCtrlEnterBytes } from '../terminal/sendNowKeys'
 import { layoutIn } from '../terminal/layout'
 import { atCursor, inPromptBox } from '../terminal/prompt'
 import { ReplyDialog } from '../terminal/ReplyDialog'
@@ -39,6 +40,8 @@ import { offerAlerts } from '../push'
 import { adoptComposer, composerWasOpen, rememberComposer } from '../terminal/composerOpen'
 import { promptSuggestion } from '../terminal/suggestion'
 import { agentKey, sessionWhich } from '../terminal/sessionName'
+import { canEndRemoteSession } from '../terminal/endSessionPolicy'
+import { EndSessionConfirm } from '../terminal/EndSessionConfirm'
 import { notifyAgentClosed } from '../terminal/agentTabPolicy'
 import { SESSION_RENAMED_EVENT, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
 import { RenameSessionDialog } from '../terminal/RenameSessionDialog'
@@ -51,6 +54,10 @@ import { useComposerFit } from '../terminal/autosize'
 import { useSession, VERSION_EVENT } from '../app'
 import { Rail, StatusBar, StatusItem, useWorkbench } from '../workbench'
 import { CorraldStatusBarItem } from '../components/CorraldStatusBarItem'
+import { readCachedCorrald, subscribeAdminCorraldPolicy, subscribeHostCorrald } from '../corraldApi'
+import { AccessTierBadge } from '../components/AccessTierBadge'
+import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
+import { applySessionFallbackMeta, createSessionInfoGuard, dismissPlainHintHost, installHintSyncSeq, isCorraldEffectivelyRunning, isSessionFallbackMeta, PLAIN_HINT_EVENT, plainTerminalBannerModel, sessionExperienceLevel, syncHostInstallHintMuted, tmuxInstallCommand, type SessionInfoGuard } from '../terminal/accessHint'
 import { geminiPath, shellPath } from '../terminal/paths'
 import { agentWho, BellFilter, ChimeCounter, chime, oscNotice } from '../terminal/chime'
 import { keyboardIsUp } from '../keyboard'
@@ -337,6 +344,8 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   const [sessionsFailed, setSessionsFailed] = useState(false)
   // False from a disconnect until this connection sends a new herdr summary.
   const [herdrFresh, setHerdrFresh] = useState(true)
+  const claudeFocusedRef = useRef(false)
+  claudeFocusedRef.current = isHerdrClaudeFocused(herdr, herdrFresh)
   // The agent being answered, and the pane a notification asked to answer
   // (?reply=<pane>), opened once this connection's summary has come.
   const [replyTo, setReplyTo] = useState<HerdrAgent | null>(null)
@@ -519,11 +528,18 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   }, [])
   const activeMods = (): Mods => ({ ctrl: mods.current.ctrl !== 'off', alt: mods.current.alt !== 'off', shift: false })
 
-  // Session metadata (host name, host id for reconnect).
+  // Session metadata (host name, host id for reconnect). Guarded so an older
+  // response never overwrites a newer one or a WebSocket plain-shell fallback
+  // notice, while slow responses that overlap the next poll still apply.
+  const infoGuardRef = useRef<SessionInfoGuard | null>(null)
+  if (!infoGuardRef.current) infoGuardRef.current = createSessionInfoGuard()
   const loadInfo = useCallback(() => {
+    const guard = infoGuardRef.current!
+    const seq = guard.beginFetch()
     if (watch) {
       api<SessionInfo & { owner_name: string }>('GET', '/api/shared/' + id)
         .then((s) => {
+          if (!guard.acceptFetch(seq)) return
           setInfo(s)
           setOwner(s.owner_name)
         })
@@ -532,6 +548,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     }
     api<SessionInfo[]>('GET', '/api/sessions')
       .then((list) => {
+        if (!guard.acceptFetch(seq)) return
         const s = list.find((x) => x.id === id)
         if (s) {
           setInfo(s)
@@ -543,7 +560,12 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       })
       .catch(() => {})
   }, [id, watch])
-  useEffect(loadInfo, [loadInfo])
+  useEffect(() => {
+    loadInfo()
+    return () => infoGuardRef.current?.invalidate()
+  }, [loadInfo])
+  const loadInfoRef = useRef(loadInfo)
+  loadInfoRef.current = loadInfo
   // Kept current: a recording stops at its size limit, and others start or
   // stop watching; the status says both.
   useEffect(() => {
@@ -1069,7 +1091,16 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         requestAnimationFrame(applyScale)
       },
       onMeta: (m) => {
-        if (watch) return // herdr belongs to the owner
+        if (watch) return // herdr / session meta belongs to the owner
+        if (isSessionFallbackMeta(m)) {
+          infoGuardRef.current?.applyFallback()
+          setHerdr(null)
+          setHerdrFresh(false)
+          setInfo((cur) => applySessionFallbackMeta(cur, m))
+          local.set('corral.sessOpen.' + id, JSON.stringify({ kind: 'shell' }))
+          loadInfoRef.current()
+          return
+        }
         const sum = m as HerdrSummary
         if (!sum.lost) {
           const now = new Map<string, { done: number; needs: number }>()
@@ -1538,6 +1569,25 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         out(specialKey('Enter', { ctrl: true, alt: false, shift: e.shiftKey }, false, keysApart()))
         return false
       }
+      // Ctrl+Enter fallback when keysApart is null (e.g. inside herdr where kitty
+      // keyboard protocol does not reach the browser): send Claude Code's Ctrl+X Ctrl+S
+      // only when Claude Code is confirmed in the focused pane.
+      const sendNowBytes = terminalCtrlEnterBytes({
+        key: e.key,
+        ctrlKey: e.ctrlKey,
+        altKey: e.altKey,
+        metaKey: e.metaKey,
+        shiftKey: e.shiftKey,
+        keysApart: keysApart(),
+        claudeFocused: claudeFocusedRef.current,
+      })
+      if (sendNowBytes) {
+        e.preventDefault()
+        takeOverRef.current()
+        settleRef.current()
+        out(sendNowBytes)
+        return false
+      }
       if (e.key === 'Enter' && e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
         e.preventDefault()
         takeOverRef.current()
@@ -1620,13 +1670,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     // stays at that size (only its scale changes).
     safeFitRef.current()
   }, [prefs])
-  useEffect(() => {
-    const release = holdTermMode()
-    return () => {
-      release()
-      if (!document.documentElement.classList.contains('term-mode')) setChromeColor(null)
-    }
-  }, [])
+  useEffect(() => holdTermMode(), [])
   // A tab brought to the front: its colours, its size (the window may have
   // changed meanwhile) and, on a desktop, the keyboard. Sent to the back:
   // open menus close (dialogs are not drawn while hidden, see below).
@@ -2302,8 +2346,9 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   hostRef.current = hostIdForReconnect
   // (A tab in the back opened again stays in the back: its new session shows up as a tab.)
   const { connect, cancel: cancelConnect, busyHost, dialogs } = useConnect((s) => activeRef.current && navigate('/t/' + s.id, true))
-  // Closed as the gateway stopped (internal/term: ReasonShutdown).
+  // Closed as the gateway stopped (internal/term: ReasonShutdown) or ended by an administrator (ReasonAdminEnded).
   const gatewayStopped = end?.state === 'closed' && end.reason === 'server shutting down'
+  const adminEnded = end?.state === 'closed' && end.reason === 'ended by administrator'
   // What this terminal was opened as, again (no choosing).
   const againChoice = (): OpenChoice | undefined => {
     const c = info ? choiceOf(info) : undefined
@@ -2475,7 +2520,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       .catch(() => toast(t('term.sessionsFailed'), true))
   }
   const [waitingOpen, setWaitingOpen] = useState(false) // (it stays while open, even with none left)
-  const countOf = (st: string) => (herdr && !herdrStale && !ended && !watch ? herdr.workspaces.reduce((n, w) => n + w.agents.filter((a) => a.status === st).length, 0) : 0)
+  const countOf = (st: string) => (herdr && !herdrStale && !ended && !watch ? herdr.workspaces.reduce((n, w) => n + w.agents.filter((a) => a.status === st && (st !== 'done' || !a.parent_pane)).length, 0) : 0)
   const doneCount = countOf('done')
   const workingCount = countOf('working')
   useEffect(() => {
@@ -2483,7 +2528,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   }, [onInfo, id, statusClass, statusText, waiting.length, doneCount, workingCount, probing, autoIn, autoWaiting, connecting])
 
   const endText = status === 'revoked' ? t('watch.revoked') : status === 'gone' ? (watch ? t('watch.gone') : t('term.ended.gone')) :
-    end ? (end.state === 'exited' ? t('term.ended.exited', { code: end.code }) : end.state === 'lost' ? t('term.ended.lost') : gatewayStopped ? t('term.ended.restart') : t('term.ended.closed')) :
+    end ? (end.state === 'exited' ? t('term.ended.exited', { code: end.code }) : end.state === 'lost' ? t('term.ended.lost') : gatewayStopped ? t('term.ended.restart') : adminEnded ? t('term.ended.admin') : t('term.ended.closed')) :
     ended ? t('term.ended.closed') : ''
 
   const loadSessions = () => {
@@ -2552,7 +2597,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   const moreItems = (): (MenuItem | null)[] => watch ? watchItems() : [
     // The agent in the pane in front, on the agents page (its conversation
     // there): only one that page reads, and only while herdr's word is fresh.
-    !ended && herdr && !herdr.lost && herdr.focused_pane && ['claude', 'codex', 'opencode', 'agy', 'devin'].includes(herdr.focused_agent ?? '')
+    !ended && herdr && !herdr.lost && herdr.focused_pane && ['claude', 'codex', 'opencode', 'agy', 'devin', 'pi'].includes(herdr.focused_agent ?? '')
       ? { label: t('term.openChat'), icon: <MessagesSquare size={16} />, onSelect: () => navigate('/agents?' + new URLSearchParams({ s: id, pane: herdr.focused_pane! })) }
       : null,
     { label: t('term.upload'), icon: <ImagePlus size={16} />, onSelect: () => fileRef.current?.click() },
@@ -2569,16 +2614,18 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     ended
       ? null
       : {
-          label: t('term.closeSession'),
-          icon: <Power size={16} />,
+          // (tmux/herdr: this only disconnects — the host session goes on; "End session" below stops it.
+          // Plain SSH: closing really ends what runs, so it keeps that name.)
+          label: canEndRemoteSession(info) ? t('term.disconnect') : t('term.closeSession'),
+          icon: <X size={16} />,
           danger: true,
           separator: true,
           onSelect: () =>
             setConfirm(
               <Confirm
-                title={t('term.closeSession')}
-                body={t('hosts.closeSessionConfirm') + (tabs ? t('term.closeSessionTab') : '')}
-                confirm={t('term.closeSession')}
+                title={canEndRemoteSession(info) ? t('term.disconnect') : t('term.closeSession')}
+                body={(canEndRemoteSession(info) ? t('term.disconnectConfirm') : t('hosts.closeSessionConfirm')) + (tabs ? t('term.closeSessionTab') : '')}
+                confirm={canEndRemoteSession(info) ? t('term.disconnect') : t('term.closeSession')}
                 danger
                 onClose={() => setConfirm(null)}
                 onConfirm={async () => {
@@ -2589,6 +2636,26 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
               />,
             ),
         },
+    !ended && info && canEndRemoteSession(info)
+      ? {
+          label: t('tabs.menu.endSession'),
+          icon: <Power size={16} />,
+          danger: true,
+          onSelect: () => {
+            setConfirm(
+              <EndSessionConfirm
+                session={{ ...info, meta: herdr ?? info.meta }}
+                all={sessions ?? [info]}
+                onClose={() => setConfirm(null)}
+                onEnded={() => {
+                  if (onEnd) onEnd()
+                  else navigate('/', true)
+                }}
+              />,
+            )
+          },
+        }
+      : null,
   ]
 
   // The composer, under the terminal.
@@ -2728,6 +2795,128 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     </div>
   )
 
+  const [plainHintRev, setPlainHintRev] = useState(0)
+  const [plainInstallOpen, setPlainInstallOpen] = useState(false)
+  const [plainCopied, setPlainCopied] = useState<'herdr' | 'tmux' | null>(null)
+  const [hostMeta, setHostMeta] = useState<Host | null>(null)
+  const [liveCorrald, setLiveCorrald] = useState<boolean | null>(null)
+  useEffect(() => {
+    if (watch || !info?.host_id) {
+      setHostMeta(null)
+      setLiveCorrald(null)
+      return
+    }
+    const hostId = info.host_id
+    let alive = true
+    let pubSeq = 0
+    const cached = readCachedCorrald(hostId)
+    setLiveCorrald(cached !== undefined ? !cached.unavailable && isCorraldEffectivelyRunning(cached.status) : null)
+
+    const fetchHostMeta = () => {
+      const reqSeq = pubSeq
+      const hintSeq = installHintSyncSeq()
+      api<Host>('GET', '/api/hosts/' + hostId)
+        .then((h) => {
+          if (!alive) return
+          const muted = syncHostInstallHintMuted(h.id, !!h.install_hints_muted, hintSeq)
+          setHostMeta({ ...h, install_hints_muted: muted })
+          if (reqSeq === pubSeq) setLiveCorrald(null)
+        })
+        .catch(() => {})
+    }
+    fetchHostMeta()
+
+    const unsubHost = subscribeHostCorrald(hostId, (st, unavailable) => {
+      if (!alive) return
+      pubSeq++
+      const running = !unavailable && isCorraldEffectivelyRunning(st)
+      setLiveCorrald(running)
+      setHostMeta((h) => (h && h.id === hostId ? { ...h, corrald_running: running } : h))
+    })
+    const unsubPolicy = subscribeAdminCorraldPolicy((adminDisabled) => {
+      if (!alive) return
+      pubSeq++
+      if (adminDisabled) {
+        setLiveCorrald(false)
+        setHostMeta((h) => (h && h.id === hostId ? { ...h, corrald_running: false } : h))
+      } else {
+        fetchHostMeta()
+      }
+    })
+    const onVis = () => {
+      if (document.visibilityState === 'visible') fetchHostMeta()
+    }
+    document.addEventListener('visibilitychange', onVis)
+    return () => {
+      alive = false
+      unsubHost()
+      unsubPolicy()
+      document.removeEventListener('visibilitychange', onVis)
+    }
+  }, [watch, info?.host_id])
+  useEffect(() => {
+    const sync = () => setPlainHintRev((n) => n + 1)
+    window.addEventListener(PLAIN_HINT_EVENT, sync)
+    window.addEventListener('storage', sync)
+    return () => {
+      window.removeEventListener(PLAIN_HINT_EVENT, sync)
+      window.removeEventListener('storage', sync)
+    }
+  }, [])
+  const effectiveCorraldRunning = liveCorrald !== null ? liveCorrald : !!hostMeta?.corrald_running
+  const plainBanner = useMemo(
+    () =>
+      plainTerminalBannerModel(info, {
+        watch,
+        ended,
+        globalMode: prefs.installHints,
+        hostMuted: hostMeta?.install_hints_muted,
+        auth: hostMeta?.auth,
+        credential_unreadable: hostMeta?.credential_unreadable,
+        tmux: hostMeta?.capabilities?.tmux,
+        herdr: hostMeta?.capabilities?.herdr,
+        corrald_running: effectiveCorraldRunning,
+      }),
+    [info, watch, ended, prefs.installHints, hostMeta, effectiveCorraldRunning, plainHintRev],
+  )
+  const sessionTier = useMemo(
+    () =>
+      info
+        ? sessionExperienceLevel({
+            persistence: info.persistence,
+            auth: hostMeta?.auth,
+            credential_unreadable: hostMeta?.credential_unreadable,
+            corrald_running: effectiveCorraldRunning,
+          })
+        : '',
+    [info, hostMeta, effectiveCorraldRunning],
+  )
+  const reopenSession = async (kind: 'herdr' | 'mux') => {
+    if (!info?.host_id) return
+    stopAuto()
+    reconnectGen.current++
+    cancelConnect()
+    try {
+      const h = hostMeta && hostMeta.id === info.host_id ? hostMeta : await api<Host>('GET', '/api/hosts/' + info.host_id)
+      if (pageGone.current) return
+      if (kind === 'herdr') {
+        fresh.connect(h, { kind: 'herdr_new' })
+      } else {
+        fresh.connect(h)
+      }
+    } catch (e) {
+      if (!pageGone.current) toast(errorText(e), true)
+    }
+  }
+  const [herdrInstallOpen, setHerdrInstallOpen] = useState(false)
+  const plainTmuxCmd = tmuxInstallCommand(hostMeta?.capabilities?.os, hostMeta?.capabilities?.distro)
+  const copyPlainInstallCmd = async (which: 'herdr' | 'tmux', cmd: string) => {
+    if (await copyToClipboard(cmd)) {
+      setPlainCopied(which)
+      window.setTimeout(() => setPlainCopied((cur) => (cur === which ? null : cur)), 1500)
+    }
+  }
+
   return (
     <div
       className={'term-root ' + (scheme.dark ? 'dark' : 'light') + (active ? '' : ' inactive') + (wbOn ? ' wb-on' : '')}
@@ -2845,6 +3034,31 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
             )}
           />
         )}
+        {!ended && !watch && info && (
+          <AccessTierBadge
+            ctx={{
+              hostId: info.host_id,
+              hostName: info.host_name,
+              hostTarget: hostMeta ? `${hostMeta.username}@${hostMeta.address}` : undefined,
+              level: sessionTier,
+              auth: hostMeta?.auth,
+              credentialUnreadable: hostMeta?.credential_unreadable,
+              tmux: info.persistence === 'tmux' ? 'installed' : hostMeta?.capabilities?.tmux,
+              herdr: info.persistence === 'herdr' ? 'installed' : hostMeta?.capabilities?.herdr,
+              os: hostMeta?.capabilities?.os,
+              distro: hostMeta?.capabilities?.distro,
+              corraldRunning: effectiveCorraldRunning,
+              sessionPersistence: info.persistence,
+              isPlainSession: info.persistence === 'none',
+              installHintsMuted: hostMeta?.install_hints_muted,
+            }}
+            onCheckHost={() => navigate(`/hosts/${info.host_id}/edit?check=1`)}
+            onSwitchToKey={() => navigate(`/hosts/${info.host_id}/edit?switchKey=1`)}
+            onReopen={(kind) => void reopenSession(kind)}
+            onInstallHerdr={() => setHerdrInstallOpen(true)}
+            onMuted={() => setHostMeta((h) => (h ? { ...h, install_hints_muted: true } : h))}
+          />
+        )}
         {!ended && !watch && (
           <button className="icon-btn" aria-pressed={composer} onClick={toggleComposer} aria-label={t('term.composer')} title={t('term.composer') + (isTouch ? '' : isMac ? ' (⇧⌘↩)' : ' (Ctrl+Shift+Enter)')}>
             <SquarePen size={19} />
@@ -2869,6 +3083,129 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
           )}
         />
       </header>
+
+      {plainBanner.show && plainBanner.item && info && (
+        <div className={'term-plain-hint' + (plainInstallOpen && plainBanner.item.action === 'install_mux' ? ' is-open' : '')} role="region" aria-label={t('term.plainHint.region')}>
+          <div className="term-plain-hint-row">
+            <p className="term-plain-hint-text">{t(plainBanner.item.descKey)}</p>
+            <div className="term-plain-hint-acts">
+              {plainBanner.item.action === 'install_mux' && (
+                <>
+                  <button
+                    type="button"
+                    className="term-plain-hint-toggle"
+                    onClick={() => setHerdrInstallOpen(true)}
+                  >
+                    <span>{t('herdrInstall.btn')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="term-plain-hint-toggle"
+                    aria-expanded={plainInstallOpen}
+                    onClick={() => setPlainInstallOpen((o) => !o)}
+                  >
+                    <span>{t(plainInstallOpen ? 'term.plainHint.hideInstall' : 'term.plainHint.howInstall')}</span>
+                    <ChevronDown size={14} className={'term-plain-hint-chev' + (plainInstallOpen ? ' is-open' : '')} aria-hidden="true" />
+                  </button>
+                </>
+              )}
+              {plainBanner.item.action === 'reopen_herdr' && (
+                <button
+                  type="button"
+                  className="term-plain-hint-toggle"
+                  onClick={() => void reopenSession('herdr')}
+                >
+                  <span>{t('access.act.reopenInHerdr')}</span>
+                </button>
+              )}
+              {plainBanner.item.action === 'reopen_mux' && (
+                <button
+                  type="button"
+                  className="term-plain-hint-toggle"
+                  onClick={() => void reopenSession('mux')}
+                >
+                  <span>{t('access.act.reopenMux')}</span>
+                </button>
+              )}
+              {plainBanner.item.action === 'check_host' && hostMeta?.auth !== 'ask' && (
+                <button
+                  type="button"
+                  className="term-plain-hint-toggle"
+                  onClick={() => navigate(`/hosts/${info.host_id}/edit?check=1`)}
+                >
+                  <span>{t('access.act.checkHost')}</span>
+                </button>
+              )}
+              {plainBanner.item.action === 'switch_to_key' && (
+                <button
+                  type="button"
+                  className="term-plain-hint-toggle"
+                  onClick={() => navigate(`/hosts/${info.host_id}/edit?switchKey=1`)}
+                >
+                  <span>{t('host.switchKeyBtn')}</span>
+                </button>
+              )}
+              {(plainBanner.item.action === 'reenter_cred' || plainBanner.item.action === 'edit_auth') && (
+                <button
+                  type="button"
+                  className="term-plain-hint-toggle"
+                  onClick={() => navigate(`/hosts/${info.host_id}/edit`)}
+                >
+                  <span>{t(plainBanner.item.action === 'reenter_cred' ? 'access.act.reenterCred' : 'access.act.hostSettings')}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="term-plain-hint-close"
+                aria-label={t('term.plainHint.close')}
+                title={t('term.plainHint.close')}
+                onClick={() => {
+                  setPlainInstallOpen(false)
+                  dismissPlainHintHost(info.host_id)
+                  setHostMeta((h) => (h ? { ...h, install_hints_muted: true } : h))
+                  void api('PUT', '/api/hosts/' + info.host_id + '/install-hints', { muted: true }).catch(() => {})
+                }}
+              >
+                <X size={16} aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+          {plainInstallOpen && plainBanner.item.action === 'install_mux' && (
+            <div className="term-plain-hint-detail">
+              <p className="term-plain-hint-why">{t('term.plainHint.impact')}</p>
+              <div className="term-plain-hint-cmds">
+                <div className="term-plain-hint-cmd">
+                  <span className="term-plain-hint-cmd-label">{t('term.plainHint.herdrLabel')}</span>
+                  <div className="access-tier-acts">
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => setHerdrInstallOpen(true)}
+                    >
+                      {t('herdrInstall.btn')}
+                    </button>
+                  </div>
+                </div>
+                <div className="term-plain-hint-cmd">
+                  <span className="term-plain-hint-cmd-label">{t('term.plainHint.tmuxLabel')}</span>
+                  <div className="term-plain-hint-cmd-box">
+                    <code>{plainTmuxCmd}</code>
+                    <button
+                      type="button"
+                      className="term-plain-hint-copy"
+                      aria-label={plainCopied === 'tmux' ? t('common.copied') : t('common.copy')}
+                      title={plainCopied === 'tmux' ? t('common.copied') : t('common.copy')}
+                      onClick={() => void copyPlainInstallCmd('tmux', plainTmuxCmd)}
+                    >
+                      {plainCopied === 'tmux' ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {paused && <div className="term-paused" role="status">{watch ? t('watch.paused') : t('term.paused')}</div>}
       {status === 'full' && (
@@ -3045,6 +3382,23 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
           {info?.host_id ? <CorraldStatusBarItem hostId={info.host_id} hostName={info.host_name} /> : null}
           {statusClass !== 's-open' && <span>{statusText}</span>}
         </StatusBar>
+      )}
+      {herdrInstallOpen && info && (
+        <HerdrInstallDialog
+          hostId={info.host_id}
+          hostName={info.host_name}
+          auth={hostMeta?.auth}
+          hostTarget={hostMeta ? `${hostMeta.username}@${hostMeta.address}` : undefined}
+          onInstalled={(st) => {
+            if (st.host) {
+              setHostMeta(st.host)
+            } else if (st.capabilities) {
+              setHostMeta((h) => (h ? { ...h, capabilities: st.capabilities } : h))
+            }
+          }}
+          onOpenHerdr={() => void reopenSession('herdr')}
+          onClose={() => setHerdrInstallOpen(false)}
+        />
       )}
     </div>
   )

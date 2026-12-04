@@ -385,7 +385,16 @@ for q in sorted(procs, key=lambda q: (q['pane'], q['pid'])):
                         live_other += 1
         except sqlite3.Error:
             live_other = None
-    fresh = '1' if q['sub'] == '' and not q['any'] and begun is not None and len(begun) == 0 and live_other == 0 else '0'
+    # On herdr, the pane's exact (pid, start) is identified via HERDR_PANE_ID
+    # so another active Codex in the same folder does not block a newly started
+    # Codex from sending its first message — but ONLY when every other live
+    # conversation in this folder can be accounted for by another running
+    # interactive Codex process (not already holding a rollout fd) AND nothing
+    # talked in since this process started is unexplained (unexplained == 0).
+    other_daemon = len([o for o in procs if o is not q and o['home'] == q['home'] and o['cwd'] == q['cwd'] and o['sub'] == '' and not o['own_fd']])
+    begun_unowned = None if begun is None else [x for x in begun if (q['home'], x) not in others]
+    live_ok = (live_other == 0) if tmux else (live_other is not None and live_other <= other_daemon)
+    fresh = '1' if q['sub'] == '' and not q['any'] and not tid and unexplained == 0 and begun_unowned is not None and len(begun_unowned) == 0 and live_ok else '0'
     # (Of its name, other live conversations of its folder: a title is no word on which of them.)
     same = 0
     if name:
@@ -791,7 +800,7 @@ func (s *Server) locateCodexFast(ctx context.Context, sess *term.Session, st *co
 		b := &convoBind{PID: f.PID, Start: f.Start, Session: convoNoSession, Agent: "codex", Pane: pane, started: f.Started, Via: f.Via}
 		st.bind = b
 		st.weak = true // (looked for again at each read till its first message: see apiConversation's fresh)
-		st.located, st.pane = time.Now(), pane
+		st.located, st.pane = s.locateNow(), pane
 		st.guessed = false
 		st.adopt(convoNoSession, "", "codex", convoNoLog)
 		return true
@@ -799,9 +808,9 @@ func (s *Server) locateCodexFast(ctx context.Context, sess *term.Session, st *co
 	b := &convoBind{PID: c.PID, Start: c.Start, Session: c.Thread, Agent: "codex", Pane: pane, started: c.Started, Via: c.Via}
 	st.bind = b
 	st.weak = c.Src != "fd" // (see convoState.weak)
-	st.located, st.pane = time.Now(), pane
+	st.located, st.pane = s.locateNow(), pane
 	if st.weak {
-		st.located = time.Now().Add(codexWeakFirst - convoWeakTTL) // (checked by the scan beside soon, not in 30 s)
+		st.located = s.locateNow().Add(codexWeakFirst - convoWeakTTL) // (checked by the scan beside soon, not in 30 s)
 	}
 	st.guessed = false
 	st.adopt(c.Thread, c.Path, "codex", "")

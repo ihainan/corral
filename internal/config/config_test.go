@@ -2,6 +2,7 @@ package config
 
 import (
 	"net/netip"
+	"os"
 	"strings"
 	"testing"
 )
@@ -329,5 +330,204 @@ func TestOIDCConfig(t *testing.T) {
 	c, err := loadOIDC()
 	if err != nil || strings.Join(c.Scopes, " ") != "openid profile email groups" || c.GroupsClaim != "groups" {
 		t.Errorf("%+v %v", c, err)
+	}
+}
+
+func TestPreviousMasterKeyConfig(t *testing.T) {
+	k1 := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	k2 := "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+	k3 := "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
+
+	t.Setenv("CORRAL_PUBLIC_URL", "https://ssh.example.com")
+	t.Setenv("CORRAL_MASTER_KEY", k1)
+	t.Setenv("CORRAL_MASTER_KEY_FILE", "")
+	t.Setenv("CORRAL_MASTER_KEY_PREVIOUS", "")
+	t.Setenv("CORRAL_MASTER_KEY_PREVIOUS_FILE", "")
+
+	// Unset previous key is optional.
+	c, err := Load()
+	if err != nil {
+		t.Fatalf("load without previous key: %v", err)
+	}
+	if c.PreviousMasterKey != nil {
+		t.Fatalf("want nil PreviousMasterKey, got %d bytes", len(c.PreviousMasterKey))
+	}
+
+	// Env variable loads 32-byte previous key.
+	t.Setenv("CORRAL_MASTER_KEY_PREVIOUS", k2)
+	c, err = Load()
+	if err != nil {
+		t.Fatalf("load with previous env: %v", err)
+	}
+	if len(c.PreviousMasterKey) != 32 || c.PreviousMasterKey[0] != 1 {
+		t.Fatalf("unexpected PreviousMasterKey: %v", c.PreviousMasterKey)
+	}
+
+	// File wins over env (symmetric with CORRAL_MASTER_KEY_FILE).
+	f := t.TempDir() + "/prev.key"
+	if err := os.WriteFile(f, []byte(k3+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CORRAL_MASTER_KEY_PREVIOUS_FILE", f)
+	c, err = Load()
+	if err != nil {
+		t.Fatalf("load with previous file: %v", err)
+	}
+	if len(c.PreviousMasterKey) != 32 || c.PreviousMasterKey[0] != 2 {
+		t.Fatalf("expected file key to win, got byte 0 = %d", c.PreviousMasterKey[0])
+	}
+
+	// Empty previous key file is rejected cleanly without leaking anything.
+	emptyFile := t.TempDir() + "/empty.key"
+	if err := os.WriteFile(emptyFile, []byte("  \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CORRAL_MASTER_KEY_PREVIOUS_FILE", emptyFile)
+	if _, err := Load(); err == nil {
+		t.Fatal("expected error for empty CORRAL_MASTER_KEY_PREVIOUS_FILE")
+	}
+
+	// Invalid previous key env is rejected and error never echoes the raw value.
+	badSecret := "not-valid-base64-secret-value-xyz"
+	t.Setenv("CORRAL_MASTER_KEY_PREVIOUS_FILE", "")
+	t.Setenv("CORRAL_MASTER_KEY_PREVIOUS", badSecret)
+	if _, err := Load(); err == nil || strings.Contains(err.Error(), badSecret) {
+		t.Fatalf("bad previous key: err=%v", err)
+	}
+
+	// Missing current master key still refuses to start even if previous is set.
+	t.Setenv("CORRAL_MASTER_KEY", "")
+	t.Setenv("CORRAL_MASTER_KEY_PREVIOUS", k2)
+	if _, err := Load(); err == nil {
+		t.Fatal("missing CORRAL_MASTER_KEY must still fail even when previous key is set")
+	}
+
+	// LoadRekey works without CORRAL_PUBLIC_URL.
+	t.Setenv("CORRAL_PUBLIC_URL", "")
+	t.Setenv("CORRAL_MASTER_KEY", k1)
+	t.Setenv("CORRAL_MASTER_KEY_PREVIOUS", k2)
+	rc, err := LoadRekey()
+	if err != nil {
+		t.Fatalf("LoadRekey without PUBLIC_URL: %v", err)
+	}
+	if len(rc.MasterKey) != 32 || len(rc.PreviousMasterKey) != 32 {
+		t.Fatalf("LoadRekey keys missing: %+v", rc)
+	}
+
+	// Identical current and previous master keys must be rejected by both Load and LoadRekey.
+	t.Setenv("CORRAL_PUBLIC_URL", "https://ssh.example.com")
+	t.Setenv("CORRAL_MASTER_KEY", k1)
+	t.Setenv("CORRAL_MASTER_KEY_PREVIOUS", k1)
+	if _, err := Load(); err == nil {
+		t.Fatal("Load must reject identical current and previous master key")
+	} else if strings.Contains(err.Error(), k1) {
+		t.Fatalf("error leaked master key: %v", err)
+	}
+	if _, err := LoadRekey(); err == nil {
+		t.Fatal("LoadRekey must reject identical current and previous master key")
+	} else if strings.Contains(err.Error(), k1) {
+		t.Fatalf("LoadRekey error leaked master key: %v", err)
+	}
+}
+
+func TestLoadEnvSetTracking(t *testing.T) {
+	t.Setenv("CORRAL_PUBLIC_URL", "https://ssh.example.com")
+	t.Setenv("CORRAL_MASTER_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+	t.Setenv("CORRAL_FORWARD_DOMAIN", "fwd.example.com")
+	t.Setenv("CORRAL_RECORDING", "off")
+	t.Setenv("CORRAL_UPLOAD_MAX_MB", "64")
+	t.Setenv("CORRAL_CORRALD_DISABLED", "off")
+	t.Setenv("CORRAL_RECORDING_DAYS", "")
+	t.Setenv("CORRAL_DEFAULT_LANGUAGE", "")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.IsEnvSet("CORRAL_RECORDING") {
+		t.Fatal("expected CORRAL_RECORDING to be marked env-set even when matching default")
+	}
+	if !cfg.IsEnvSet("CORRAL_UPLOAD_MAX_MB") {
+		t.Fatal("expected CORRAL_UPLOAD_MAX_MB to be marked env-set")
+	}
+	if !cfg.IsEnvSet("CORRAL_CORRALD_DISABLED") {
+		t.Fatal("expected CORRAL_CORRALD_DISABLED to be marked env-set")
+	}
+	if cfg.IsEnvSet("CORRAL_RECORDING_DAYS") {
+		t.Fatal("expected unset CORRAL_RECORDING_DAYS not to be marked env-set")
+	}
+	if cfg.IsEnvSet("CORRAL_DEFAULT_LANGUAGE") {
+		t.Fatal("expected unset CORRAL_DEFAULT_LANGUAGE not to be marked env-set")
+	}
+}
+
+func TestLoadAuxLLMEnvVars(t *testing.T) {
+	t.Setenv("CORRAL_PUBLIC_URL", "https://ssh.example.com")
+	t.Setenv("CORRAL_MASTER_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+	t.Setenv("CORRAL_AUX_LLM_BASE_URL", "http://10.0.0.8:8080/v1/")
+	t.Setenv("CORRAL_AUX_LLM_MODEL", "qwen3-8b")
+	t.Setenv("CORRAL_AUX_LLM_API_KEY", "sk-internal-1234")
+	t.Setenv("CORRAL_AUX_LLM_ALLOW_USER", "off")
+	t.Setenv("CORRAL_AUX_LLM_THOUGHT_DEFAULT_ENABLED", "on")
+	t.Setenv("CORRAL_AUX_LLM_THOUGHT_DEFAULT_MODE", "summarize")
+	t.Setenv("CORRAL_AUX_LLM_THOUGHT_DEFAULT_LANG", "en")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.AuxLLMBaseURL != "http://10.0.0.8:8080/v1" || cfg.AuxLLMModel != "qwen3-8b" || cfg.AuxLLMAPIKey != "sk-internal-1234" {
+		t.Fatalf("unexpected aux llm config: %+v", cfg)
+	}
+	if cfg.AuxLLMAllowUser != false || cfg.AuxLLMThoughtDefaultEnabled != true || cfg.AuxLLMThoughtDefaultMode != "summarize" || cfg.AuxLLMThoughtDefaultLang != "en" {
+		t.Fatalf("unexpected aux llm policy config: %+v", cfg)
+	}
+	for _, k := range []string{
+		"CORRAL_AUX_LLM_BASE_URL",
+		"CORRAL_AUX_LLM_MODEL",
+		"CORRAL_AUX_LLM_API_KEY",
+		"CORRAL_AUX_LLM_ALLOW_USER",
+		"CORRAL_AUX_LLM_THOUGHT_DEFAULT_ENABLED",
+		"CORRAL_AUX_LLM_THOUGHT_DEFAULT_MODE",
+		"CORRAL_AUX_LLM_THOUGHT_DEFAULT_LANG",
+	} {
+		if !cfg.IsEnvSet(k) {
+			t.Errorf("expected %s to be marked env-set", k)
+		}
+	}
+
+	// Reject embedded credentials in CORRAL_AUX_LLM_BASE_URL.
+	t.Setenv("CORRAL_AUX_LLM_BASE_URL", "http://user:pass@10.0.0.8/v1")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected Load to reject embedded credentials in CORRAL_AUX_LLM_BASE_URL")
+	}
+
+	// Reject IPv6 zone identifier in CORRAL_AUX_LLM_BASE_URL.
+	t.Setenv("CORRAL_AUX_LLM_BASE_URL", "http://[::1%25lo]:8080/v1")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected Load to reject IPv6 zone identifier in CORRAL_AUX_LLM_BASE_URL")
+	}
+
+	// Reject query strings and fragments (including bare '?' or '#').
+	for _, bad := range []string{
+		"https://api.openai.com/v1?",
+		"https://api.openai.com/v1?foo=bar",
+		"https://api.openai.com/v1#frag",
+		"https://api.openai.com/v1#",
+	} {
+		t.Setenv("CORRAL_AUX_LLM_BASE_URL", bad)
+		if _, err := Load(); err == nil {
+			t.Fatalf("expected Load to reject CORRAL_AUX_LLM_BASE_URL=%q", bad)
+		}
+	}
+
+	// Canonicalizes uppercase scheme/host, default port, and trailing slash.
+	t.Setenv("CORRAL_AUX_LLM_BASE_URL", "HTTPS://API.OpenAI.COM:443/v1/")
+	cfgNorm, err := Load()
+	if err != nil {
+		t.Fatalf("Load normalized URL: %v", err)
+	}
+	if cfgNorm.AuxLLMBaseURL != "https://api.openai.com/v1" {
+		t.Fatalf("expected normalized URL https://api.openai.com/v1, got %q", cfgNorm.AuxLLMBaseURL)
 	}
 }

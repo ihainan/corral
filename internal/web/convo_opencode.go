@@ -58,14 +58,49 @@ const (
 //	tail  <sid> <n>                    the last n messages, with their parts
 //	older <sid> <c> <id> <n>           the n messages before (c, id), with theirs
 //	find  <cwd> <since>                the latest top-level session begun in cwd and written since
-const ocQueryScript = `import sqlite3, json, sys, time
+// ocCfgModelPy is shared by ocQueryScript and ocDefaultModelScript so both
+// extract only the configured default model ("provider/model") on the host
+// without ever transmitting opencode.json / config.json (which may hold API
+// keys) back to the gateway.
+const ocCfgModelPy = `def cfg_model(cwd):
+    paths = []
+    if isinstance(cwd, str) and cwd:
+        paths += [os.path.join(cwd, 'opencode.json'), os.path.join(cwd, 'opencode.jsonc')]
+    xdg = os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config')
+    for n in ('opencode.json', 'opencode.jsonc', 'config.json'):
+        paths.append(os.path.join(xdg, 'opencode', n))
+    for p in paths:
+        try:
+            with open(p, 'r', encoding='utf-8') as f:
+                raw = f.read(65536)
+        except Exception:
+            continue
+        raw = re.sub(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/', lambda m: m.group(0) if m.group(0).startswith('"') else '', raw)
+        raw = re.sub(r',(\s*[}\]])', r'\1', raw)
+        try:
+            d = json.loads(raw)
+        except Exception:
+            continue
+        if isinstance(d, dict):
+            m = d.get('model')
+            if isinstance(m, str) and '/' in m and len(m.strip()) <= 200:
+                return m.strip()
+            ag = d.get('agent')
+            if isinstance(ag, dict) and isinstance(ag.get('build'), dict):
+                bm = ag['build'].get('model')
+                if isinstance(bm, str) and '/' in bm and len(bm.strip()) <= 200:
+                    return bm.strip()
+    return ''
+`
+
+const ocQueryScript = `import sqlite3, json, os, re, sys, time
 from urllib.parse import quote
 db, mode = sys.argv[1], sys.argv[2]
 BUDGET = 6 << 20
 c = sqlite3.connect('file:' + quote(db) + '?mode=ro', uri=True, timeout=5, isolation_level=None)
 c.execute('begin')
 out = sys.stdout
-def cut(s, n):
+` + ocCfgModelPy + `def cut(s, n):
     return s[:n] if isinstance(s, str) and len(s) > n else s
 def slim_msg(d):
     try:
@@ -156,15 +191,22 @@ except sqlite3.OperationalError:
     V2 = False
 def num(x):
     return x if isinstance(x, int) and not isinstance(x, bool) else 0
+sess_dir = ''
 if V2:
     try:
-        r = c.execute('select title, revert, time_busy, time_idle, model, agent from session_v2 where id = ?', (sid,)).fetchone()
+        r = c.execute('select title, revert, time_busy, time_idle, model, agent, directory from session_v2 where id = ?', (sid,)).fetchone()
+        if r and len(r) > 6 and isinstance(r[6], str):
+            sess_dir = r[6]
     except sqlite3.OperationalError:
-        r0 = c.execute('select title, revert, time_busy, time_idle from session_v2 where id = ?', (sid,)).fetchone()
-        r = (r0 + (None, None)) if r0 else None
+        r0 = c.execute('select title, revert, time_busy, time_idle, directory from session_v2 where id = ?', (sid,)).fetchone()
+        if r0 and len(r0) > 4 and isinstance(r0[4], str):
+            sess_dir = r0[4]
+        r = (r0[:4] + (None, None)) if r0 else None
 else:
     try:
-        r = c.execute('select title, revert from session where id = ?', (sid,)).fetchone()
+        r = c.execute('select title, revert, directory from session where id = ?', (sid,)).fetchone()
+        if r and len(r) > 2 and isinstance(r[2], str):
+            sess_dir = r[2]
     except sqlite3.OperationalError:  # (an OpenCode without /undo's column)
         r = c.execute('select title, null from session where id = ?', (sid,)).fetchone()
 if not r:
@@ -199,6 +241,10 @@ if V2:
                 s['model'] = ((pid + '/' + mid) if pid else mid)[:200]
             if isinstance(sm.get('variant'), str) and sm.get('variant'):
                 s['variant'] = sm['variant'][:64]
+if 'model' not in s:
+    dm = cfg_model(sess_dir)
+    if dm:
+        s['dm'] = dm
 out.write(line(s))
 def mrow(m):
     return line({'k': 'm', 'id': m[0], 'c': m[1], 'u': m[2], 'd': slim_msg(m[3])})
@@ -408,7 +454,7 @@ func ocTitleFromPane(raw string) (string, bool) {
 // herdr/tmux and does not collide with another live OpenCode pane in the same
 // directory.
 func (s *Server) ocPaneTitle(sess *term.Session, pane, cwd string, l convoLocated) (string, bool) {
-	if sess.Persistence == "herdr" {
+	if sess.CurrentPersistence() == "herdr" {
 		snap, ok := s.herdrSocks.snapshotOf(sess.ID)
 		if !ok || snap == nil {
 			return "", false
@@ -451,7 +497,7 @@ func (s *Server) ocPaneTitle(sess *term.Session, pane, cwd string, l convoLocate
 		}
 		return title, true
 	}
-	if sess.Persistence == "tmux" && pane == l.tmuxActive {
+	if sess.CurrentPersistence() == "tmux" && pane == l.tmuxActive {
 		return ocTitleFromPane(l.tmuxTitle)
 	}
 	return "", false
@@ -472,7 +518,7 @@ func (s *Server) ocSessionOf(ctx context.Context, sess *term.Session, p *convoPr
 func (s *Server) ocSessionOfInteractive(ctx context.Context, sess *term.Session, p *convoProc, pane string, l convoLocated, interactive bool) (sid, why string, err error) {
 	// (OpenCode 2's: herdr is told by its background service, as the pane
 	// that began it — another's session, maybe: not taken.)
-	if sess.Persistence == "herdr" && !p.ocService {
+	if sess.CurrentPersistence() == "herdr" && !p.ocService {
 		if v := s.herdrSocks.sid(sess.ID, pane); ocSessionID.MatchString(v) {
 			return v, "", nil
 		}
@@ -611,15 +657,19 @@ func (c *ocContests) ended(key string, at, seen int64) {
 // readOpenCode reads what is new of the session st is of: at first its last
 // ocTail messages, then the rows written since the last look.
 func (s *Server) readOpenCode(sess *term.Session, st *convoState) error {
-	return s.readOpenCodeWith(sess, st, false)
+	return s.readOpenCodeWithCtx(context.Background(), sess, st, false)
 }
 
 func (s *Server) readOpenCodeWith(sess *term.Session, st *convoState, interactive bool) error {
+	return s.readOpenCodeWithCtx(context.Background(), sess, st, interactive)
+}
+
+func (s *Server) readOpenCodeWithCtx(parentCtx context.Context, sess *term.Session, st *convoState, interactive bool) error {
 	if !ocSessionID.MatchString(st.sid) {
 		return nil
 	}
 	if st.size < 0 {
-		return s.ocRead(sess, st, "tail", interactive, strconv.Itoa(ocTail))
+		return s.ocReadCtx(parentCtx, sess, st, "tail", true, strconv.Itoa(ocTail))
 	}
 	args := []string{strconv.FormatInt(st.ocCursor, 10), strconv.Itoa(st.ocCursorK), st.ocCursorID}
 	// (With the first message read and how many of those read are made
@@ -629,11 +679,15 @@ func (s *Server) readOpenCodeWith(sess *term.Session, st *convoState, interactiv
 			args = append(args, strconv.FormatInt(fc, 10), fid, strconv.Itoa(oc.KnownBefore(st.ocCursor)))
 		}
 	}
-	return s.ocRead(sess, st, "since", interactive, args...)
+	return s.ocReadCtx(parentCtx, sess, st, "since", interactive, args...)
 }
 
 // readOlderOpenCode reads in the messages before the first read.
 func (s *Server) readOlderOpenCode(sess *term.Session, st *convoState) error {
+	return s.readOlderOpenCodeCtx(context.Background(), sess, st)
+}
+
+func (s *Server) readOlderOpenCodeCtx(parentCtx context.Context, sess *term.Session, st *convoState) error {
 	oc, ok := st.parser.(*convo.OpenCode)
 	if !st.older || !ok || oc.Trimmed() || !ocSessionID.MatchString(st.sid) {
 		return nil
@@ -642,7 +696,7 @@ func (s *Server) readOlderOpenCode(sess *term.Session, st *convoState) error {
 	if !ok || !ocMessageID.MatchString(fid) {
 		return nil
 	}
-	return s.ocRead(sess, st, "older", true, strconv.FormatInt(fc, 10), fid, strconv.Itoa(ocTail))
+	return s.ocReadCtx(parentCtx, sess, st, "older", true, strconv.FormatInt(fc, 10), fid, strconv.Itoa(ocTail))
 }
 
 // ocMessageID: an OpenCode message's id; ocRowID: a message's or a part's.
@@ -652,9 +706,16 @@ var (
 )
 
 func (s *Server) ocRead(sess *term.Session, st *convoState, mode string, interactive bool, args ...string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), convoReadLimit)
+	return s.ocReadCtx(context.Background(), sess, st, mode, interactive, args...)
+}
+
+func (s *Server) ocReadCtx(parentCtx context.Context, sess *term.Session, st *convoState, mode string, interactive bool, args ...string) error {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, convoReadLimit)
 	defer cancel()
-	interactive = interactive || mode == "older"
+	interactive = interactive || mode == "older" || mode == "tail"
 	var await time.Duration
 	if interactive {
 		await = 2 * time.Second

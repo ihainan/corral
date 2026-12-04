@@ -305,17 +305,16 @@ func TestPaneSocketSetupFailureHoldsSlotUntilChannelEnds(t *testing.T) {
 			srv := h.sshServer(t.TempDir())
 			fr := newPaneFreezer(t, srv.Addr.String())
 
-			// First session channel is the main terminal (handled normally);
-			// subsequent session channels are pane-ws channels where we inject
-			// the failure and freeze client->server so CHANNEL_CLOSE is never
-			// answered by golang.org/x/crypto/ssh's server mux.
-			var sessCount atomic.Int32
+			// Arm fault injection only after POST /api/sessions finishes so
+			// neither the main terminal nor attach-time probes (such as
+			// bindTmuxSessionIDOnAttach) are intercepted; once armed, the
+			// pane-ws session channel injects the failure and freezes
+			// client->server so CHANNEL_CLOSE is never answered by
+			// golang.org/x/crypto/ssh's server mux.
+			var injectFault atomic.Bool
 			srv.HandleChannel(func(nc ssh.NewChannel) bool {
-				if nc.ChannelType() != "session" {
+				if nc.ChannelType() != "session" || !injectFault.Load() {
 					return false
-				}
-				if sessCount.Add(1) == 1 {
-					return false // main terminal uses default handler
 				}
 				ch, reqs, err := nc.Accept()
 				if err != nil {
@@ -382,6 +381,7 @@ func TestPaneSocketSetupFailureHoldsSlotUntilChannelEnds(t *testing.T) {
 					Panes: []herdr.Pane{{ID: "w1:p1", TerminalID: "term_fail_1"}},
 				}, time.Now()
 			}, nil)
+			injectFault.Store(true)
 
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()

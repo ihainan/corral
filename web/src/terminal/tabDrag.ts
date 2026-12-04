@@ -12,6 +12,13 @@ interface Drag {
   to: number
   dx: number
   w: number // the dragged tab's width and the gap after it: what the others move by
+  outside?: boolean
+}
+
+export interface TabDragExtOpts {
+  allowSingle?: boolean
+  onExternalMove?: (info: { id: string; clientX: number; clientY: number; outsideBar: boolean }) => boolean
+  onExternalEnd?: (info: { id: string; commit: boolean }) => boolean
 }
 const DRAG_MOUSE_PX = 4
 const DRAG_HOLD_MS = 300
@@ -65,21 +72,35 @@ export function showFront(nav: HTMLElement | null) {
   const box = nav.getBoundingClientRect()
   const t = getComputedStyle(x).transform
   const left = r.left - (t && t !== 'none' ? new DOMMatrixReadOnly(t).m41 : 0) - box.left + nav.scrollLeft
-  // Keep room for the active tab's outward bottom fillets on both sides.
-  const pad = 10
+  // Keep room for the active tab's outward bottom fillets (and the 28px edge fade when overflowing).
+  const overflowing = nav.scrollWidth > nav.clientWidth + 1
+  const pad = overflowing ? Math.min(28, Math.max(10, Math.floor((nav.clientWidth - r.width) / 2))) : 10
   if (left - pad < nav.scrollLeft) nav.scrollLeft = Math.max(0, left - pad)
   else if (left + r.width + pad > nav.scrollLeft + nav.clientWidth) nav.scrollLeft = left + r.width + pad - nav.clientWidth
 }
 
-export function useTabDrag(nav: React.RefObject<HTMLElement | null>, ids: string[], current: string, onMove: (id: string, to: number) => void) {
+export function useTabDrag(
+  nav: React.RefObject<HTMLElement | null>,
+  ids: string[],
+  current: string,
+  onMove: (id: string, to: number) => void,
+  opts?: TabDragExtOpts,
+) {
   const [drag, setDrag] = useState<Drag | null>(null)
+  const optsRef = useRef(opts)
+  optsRef.current = opts
+  const onMoveRef = useRef(onMove)
+  onMoveRef.current = onMove
   const cur = useRef<{
     id: string
     from: number
     pointer: number
     x0: number // where the pointer went down (client)
+    y0: number
     x: number // where it is
+    y: number
     on: boolean
+    extActive?: boolean
     at?: number // where it went down in the bar's content, once dragging
     tabs?: { left: number; width: number }[] // the draggable tabs, in the bar's content
     gap?: number
@@ -100,6 +121,26 @@ export function useTabDrag(nav: React.RefObject<HTMLElement | null>, ids: string
     const el = nav.current
     if (!d?.on || !el || !d.tabs || d.at === undefined) return
     const box = el.getBoundingClientRect()
+    const ext = optsRef.current
+    const pad = 12
+    const outsideBar =
+      d.y < box.top - pad || d.y > box.bottom + pad || d.x < box.left - pad || d.x > box.right + pad
+    if (ext?.onExternalMove) {
+      d.extActive = true
+      const claimed = ext.onExternalMove({ id: d.id, clientX: d.x, clientY: d.y, outsideBar })
+      if (outsideBar || claimed) {
+        const me = d.tabs[d.from]
+        d.to = d.from
+        setDrag({ id: d.id, from: d.from, to: d.from, dx: 0, w: (me?.width ?? 0) + (d.gap ?? 0), outside: true })
+        return
+      }
+    }
+    if (d.tabs.length < 2) {
+      const me = d.tabs[d.from]
+      d.to = d.from
+      setDrag({ id: d.id, from: d.from, to: d.from, dx: 0, w: (me?.width ?? 0) + (d.gap ?? 0), outside: false })
+      return
+    }
     const me = d.tabs[d.from]
     const first = d.tabs[0]
     const last = d.tabs[d.tabs.length - 1]
@@ -112,7 +153,7 @@ export function useTabDrag(nav: React.RefObject<HTMLElement | null>, ids: string
     let to = 0
     d.tabs.forEach((r, j) => j !== d.from && r.left + r.width / 2 < px && to++)
     d.to = to
-    setDrag({ id: d.id, from: d.from, to, dx, w: me.width + (d.gap ?? 0) })
+    setDrag({ id: d.id, from: d.from, to, dx, w: me.width + (d.gap ?? 0), outside: false })
   }
 
   // The bar scrolls while the pointer is near either end of it.
@@ -121,7 +162,8 @@ export function useTabDrag(nav: React.RefObject<HTMLElement | null>, ids: string
     const el = nav.current
     if (!d?.on || !el) return
     const box = el.getBoundingClientRect()
-    const by = d.x < box.left + DRAG_EDGE_PX ? -8 : d.x > box.right - DRAG_EDGE_PX ? 8 : 0
+    const inBarY = d.y >= box.top - 12 && d.y <= box.bottom + 12
+    const by = inBarY ? (d.x < box.left + DRAG_EDGE_PX ? -8 : d.x > box.right - DRAG_EDGE_PX ? 8 : 0) : 0
     if (by && el.scrollWidth > el.clientWidth) {
       el.scrollLeft += by
       update()
@@ -143,7 +185,8 @@ export function useTabDrag(nav: React.RefObject<HTMLElement | null>, ids: string
       const r = t.getBoundingClientRect()
       return { left: r.left - box.left + el.scrollLeft, width: r.width }
     })
-    if (tabs.length < 2 || !tabs[d.from]) return d.stop()
+    const minTabs = optsRef.current?.allowSingle ? 1 : 2
+    if (tabs.length < minTabs || !tabs[d.from]) return d.stop()
     d.on = true
     d.tabs = tabs
     d.gap = parseFloat(getComputedStyle(el).columnGap) || 0
@@ -153,25 +196,33 @@ export function useTabDrag(nav: React.RefObject<HTMLElement | null>, ids: string
   }
 
   const onPointerDown = (e: React.PointerEvent, id: string, from: number) => {
-    if (e.button !== 0 || cur.current || ids.length < 2) return
+    const minTabs = optsRef.current?.allowSingle ? 1 : 2
+    if (e.button !== 0 || cur.current || ids.length < minTabs) return
     const mouse = e.pointerType === 'mouse'
     const pointer = e.pointerId
     const move = (ev: PointerEvent) => {
       const d = cur.current
       if (!d || d.dead || ev.pointerId !== pointer) return
       d.x = ev.clientX
+      d.y = ev.clientY
+      const dist = optsRef.current?.onExternalMove ? Math.hypot(d.x - d.x0, d.y - d.y0) : Math.abs(d.x - d.x0)
       if (d.on) update()
-      else if (mouse && Math.abs(d.x - d.x0) > DRAG_MOUSE_PX) begin()
-      else if (!mouse && Math.abs(d.x - d.x0) > DRAG_SLOP_PX) d.stop()
+      else if (mouse && dist > DRAG_MOUSE_PX) begin()
+      else if (!mouse && dist > DRAG_SLOP_PX) d.stop()
     }
     const up = (ev: PointerEvent) => {
       const d = cur.current
       if (!d || ev.pointerId !== pointer) return
       if (d.on || d.dead) endedAt.current = performance.now()
-      if (d.on && d.to !== undefined && d.to !== d.from) {
+      let handledExternally = false
+      if (d.on && d.extActive && optsRef.current?.onExternalEnd) {
+        d.extActive = false
+        handledExternally = optsRef.current.onExternalEnd({ id: d.id, commit: true })
+      }
+      if (!handledExternally && d.on && d.to !== undefined && d.to !== d.from) {
         moved.current = true
         dropped.current = performance.now()
-        onMove(d.id, d.to)
+        onMoveRef.current(d.id, d.to)
       }
       d.stop()
     }
@@ -188,6 +239,10 @@ export function useTabDrag(nav: React.RefObject<HTMLElement | null>, ids: string
       const d = cur.current
       if (d?.hold) clearTimeout(d.hold)
       if (d?.frame) cancelAnimationFrame(d.frame)
+      if (d?.extActive && optsRef.current?.onExternalEnd) {
+        d.extActive = false
+        optsRef.current.onExternalEnd({ id: d.id, commit: false })
+      }
       cur.current = null
       window.removeEventListener('pointermove', move)
       window.removeEventListener('pointerup', up)
@@ -202,13 +257,17 @@ export function useTabDrag(nav: React.RefObject<HTMLElement | null>, ids: string
       const d = cur.current
       if (d?.dead) return // (let go of already: the release is still awaited)
       if (!d?.on) return stop()
+      if (d.extActive && optsRef.current?.onExternalEnd) {
+        d.extActive = false
+        optsRef.current.onExternalEnd({ id: d.id, commit: false })
+      }
       d.on = false
       d.dead = true
       if (d.frame) cancelAnimationFrame(d.frame)
       setDrag(null)
     }
     const drawnAt = nav.current?.querySelectorAll<HTMLElement>('.term-tab[data-place]')[from]?.getBoundingClientRect().left
-    cur.current = { id, from, pointer, x0: e.clientX, x: e.clientX, on: false, drawnAt, stop, drop }
+    cur.current = { id, from, pointer, x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY, on: false, drawnAt, stop, drop }
     window.addEventListener('pointermove', move)
     window.addEventListener('pointerup', up)
     window.addEventListener('pointercancel', cancel)
@@ -241,7 +300,7 @@ export function useTabDrag(nav: React.RefObject<HTMLElement | null>, ids: string
 
   // Where tab j of the draggable ones is drawn meanwhile.
   const offset = (j: number): number => {
-    if (!drag) return 0
+    if (!drag || drag.outside) return 0
     if (j === drag.from) return drag.dx
     if (drag.from < drag.to && j > drag.from && j <= drag.to) return -drag.w
     if (drag.to < drag.from && j >= drag.to && j < drag.from) return drag.w

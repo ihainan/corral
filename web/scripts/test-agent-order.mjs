@@ -9,7 +9,20 @@ const { outputText } = ts.transpileModule(src, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 })
 const mod = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
-const { buildAgentGroups, listOrder, normalizeProjectPath, projectLabels, reorderPinned, visibleNestedChildKeys } = mod
+const {
+  buildAgentGroups,
+  childProgressOf,
+  isFoldableIdleChild,
+  listOrder,
+  normalizeProjectPath,
+  projectLabels,
+  reorderPinned,
+  rowFailedOf,
+  splitIdleChildEntries,
+  splitIdleChildren,
+  visibleNavEntries,
+  visibleNestedChildKeys,
+} = mod
 
 function row(partial) {
   return {
@@ -219,17 +232,18 @@ assert.equal(labels.get('~'), '~')
     // being detached into todo (collapsed UI surfaces live-blocked children in place).
     assert.equal(todoGrp, undefined, `mode=${group}`)
     assert.equal(pinnedGrp.blockedCount, 1, `mode=${group}`)
-    // pinA stays first (pinFixed), with subBlocked at top of its subtree, then sub2, sub1, then pinB.
-    assert.deepEqual(pinnedGrp.rows.map((r) => r.key), ['pinA', 'subBlocked', 'sub2', 'sub1', 'pinB'])
-    assert.deepEqual(pinnedGrp.rows[0].childKeys, ['subBlocked', 'sub2', 'sub1'])
+    // pinA stays first (pinFixed), with subBlocked at top of its subtree, then sub1, sub2 (stable creation order), then pinB.
+    assert.deepEqual(pinnedGrp.rows.map((r) => r.key), ['pinA', 'subBlocked', 'sub1', 'sub2', 'pinB'])
+    assert.deepEqual(pinnedGrp.rows[0].childKeys, ['subBlocked', 'sub1', 'sub2'])
     assert.equal(pinnedGrp.rows[1].nestDepth, 1)
     assert.equal(pinnedGrp.rows[1].nestedParentKey, 'pinA')
     assert.equal(pinnedGrp.rows[1].viaParentTitle, undefined)
     assert.equal(pinnedGrp.rows[2].nestDepth, 1)
     assert.equal(pinnedGrp.rows[2].nestedParentKey, 'pinA')
-    assert.equal(pinnedGrp.rows[2].viaParentTitle, 'antigravity')
+    assert.equal(pinnedGrp.rows[2].viaParentTitle, undefined)
     assert.equal(pinnedGrp.rows[3].nestDepth, 1)
     assert.equal(pinnedGrp.rows[3].nestedParentKey, 'pinA')
+    assert.equal(pinnedGrp.rows[3].viaParentTitle, 'antigravity')
     // Descendants must NOT be duplicated in any other group.
     const allKeys = groups.flatMap((g) => g.rows.map((r) => r.key))
     assert.equal(allKeys.length, new Set(allKeys).size)
@@ -268,6 +282,191 @@ assert.equal(labels.get('~'), '~')
   // Search filter excluding the parent promotes matching child to top level -> NOT nested.
   const filteredOnlyChild = visibleNestedChildKeys(rows.filter((r) => r.key === 'nested'), { group: 'status', sort: 'recent', nestChildren: true })
   assert.equal(filteredOnlyChild.size, 0)
+}
+
+// 12. Subagent completion does NOT pull parent tree into "For you" or increment doneCount
+// (while subagent blocked still does), consistently in both nested and flat modes.
+{
+  const rows = [
+    row({ key: 'parent', title: 'Main Orchestrator', status: 'idle', since: 100, projectKey: '/repo/a' }),
+    row({ key: 'childDone', title: 'Finished Subagent', status: 'done', since: 300, projectKey: '/repo/a', parentKey: 'parent' }),
+    row({ key: 'topDone', title: 'Finished Top-Level', status: 'done', since: 200, projectKey: '/repo/b' }),
+  ]
+
+  // Nested Status mode: parent + childDone stay in idle (NOT todo); only topDone is in todo.
+  const nested = buildAgentGroups(rows, { group: 'status', sort: 'recent', nestChildren: true })
+  const todoNested = nested.find((g) => g.kind === 'todo')
+  const idleNested = nested.find((g) => g.kind === 'idle')
+  assert.ok(todoNested)
+  assert.ok(idleNested)
+  assert.deepEqual(todoNested.rows.map((r) => r.key), ['topDone'])
+  assert.equal(todoNested.doneCount, 1)
+  assert.deepEqual(idleNested.rows.map((r) => r.key), ['parent', 'childDone'])
+  assert.equal(idleNested.doneCount, 0)
+
+  // Flat Status mode: childDone is also excluded from todo and doneCount.
+  const flat = buildAgentGroups(rows, { group: 'status', sort: 'recent', nestChildren: false })
+  const todoFlat = flat.find((g) => g.kind === 'todo')
+  const idleFlat = flat.find((g) => g.kind === 'idle')
+  assert.deepEqual(todoFlat.rows.map((r) => r.key), ['topDone'])
+  assert.equal(todoFlat.doneCount, 1)
+  assert.deepEqual(idleFlat.rows.map((r) => r.key), ['childDone', 'parent'])
+  assert.equal(idleFlat.doneCount, 0)
+
+  // Project mode: group doneCount also ignores subagent completion.
+  const proj = buildAgentGroups(rows, { group: 'project', sort: 'recent', nestChildren: true })
+  assert.equal(proj.find((g) => g.label === 'a').doneCount, 0)
+  assert.equal(proj.find((g) => g.label === 'b').doneCount, 1)
+
+  // Fix #10: Search filtering out the parent MUST still recognize childDone as
+  // a live subagent (via allKeys) and NOT move it to todo or increment doneCount.
+  const allKeys = rows.map((r) => r.key)
+  const searchedOnlyChild = [rows[1]] // only childDone matched search
+  for (const nestChildren of [true, false]) {
+    const filteredGroups = buildAgentGroups(searchedOnlyChild, { group: 'status', sort: 'recent', nestChildren, allKeys })
+    assert.equal(filteredGroups.find((g) => g.kind === 'todo'), undefined, `search nest=${nestChildren} must not put childDone in todo`)
+    const idleGrp = filteredGroups.find((g) => g.kind === 'idle')
+    assert.ok(idleGrp, `search nest=${nestChildren} should place childDone in idle`)
+    assert.equal(idleGrp.doneCount, 0, `search nest=${nestChildren} doneCount must stay 0`)
+  }
+  const projFiltered = buildAgentGroups(searchedOnlyChild, { group: 'project', sort: 'recent', nestChildren: true, allKeys })
+  assert.equal(projFiltered.find((g) => g.label === 'a').doneCount, 0)
+}
+
+// 13. fix6_stable_child_tiebreak_when_createdAt_equal_or_missing
+{
+  // Repro from browser acceptance: 6 children recorded with identical createdAt (1000)
+  // while upstream listAgents pre-sorts working rows ahead of idle rows on each poll.
+  const wave1 = [
+    row({ key: 'p', title: 'Parent', status: 'idle', since: 100 }),
+    row({ key: 'c2', title: 'C2', status: 'working', since: 500, parentKey: 'p', createdAt: 1000 }),
+    row({ key: 'c1', title: 'C1', status: 'idle', since: 400, parentKey: 'p', createdAt: 1000 }),
+    row({ key: 'c4', title: 'C4', status: 'idle', since: 300, parentKey: 'p', createdAt: 1000 }),
+    row({ key: 'c3', title: 'C3', status: 'idle', since: 200, parentKey: 'p', createdAt: 1000 }),
+  ]
+  // Next poll: c1 starts working and c2 becomes idle, so upstream puts c1 ahead of c2.
+  const wave2 = [
+    row({ key: 'p', title: 'Parent', status: 'idle', since: 100 }),
+    row({ key: 'c1', title: 'C1', status: 'working', since: 600, parentKey: 'p', createdAt: 1000 }),
+    row({ key: 'c2', title: 'C2', status: 'idle', since: 550, parentKey: 'p', createdAt: 1000 }),
+    row({ key: 'c3', title: 'C3', status: 'idle', since: 200, parentKey: 'p', createdAt: 1000 }),
+    row({ key: 'c4', title: 'C4', status: 'idle', since: 300, parentKey: 'p', createdAt: 1000 }),
+  ]
+  const g1 = buildAgentGroups(wave1, { group: 'status', sort: 'recent', nestChildren: true })
+  const g2 = buildAgentGroups(wave2, { group: 'status', sort: 'recent', nestChildren: true })
+  assert.deepEqual(g1[0].rows.map((r) => r.key), ['p', 'c1', 'c2', 'c3', 'c4'])
+  assert.deepEqual(g2[0].rows.map((r) => r.key), ['p', 'c1', 'c2', 'c3', 'c4'])
+
+  // Same guarantee when createdAt is missing on all children.
+  const noTs1 = wave1.map((r) => ({ ...r, createdAt: undefined }))
+  const noTs2 = wave2.map((r) => ({ ...r, createdAt: undefined }))
+  assert.deepEqual(
+    buildAgentGroups(noTs1, { group: 'status', sort: 'recent', nestChildren: true })[0].rows.map((r) => r.key),
+    ['p', 'c1', 'c2', 'c3', 'c4'],
+  )
+  assert.deepEqual(
+    buildAgentGroups(noTs2, { group: 'status', sort: 'recent', nestChildren: true })[0].rows.map((r) => r.key),
+    ['p', 'c1', 'c2', 'c3', 'c4'],
+  )
+}
+
+// 14. fix7_failed_child_preserved_after_read
+{
+  // Backend/poller failure tag stays attached when status transitions from done -> idle after read.
+  assert.equal(rowFailedOf({ a: { failed: 'rate_limit' } }, 'done'), 'rate_limit')
+  assert.equal(rowFailedOf({ a: { failed: 'rate_limit' } }, 'idle'), 'rate_limit')
+  assert.equal(rowFailedOf({ a: { failed: 'rate_limit' } }, 'working'), undefined)
+
+  const readFailed = row({ key: 'f1', title: 'Read Failed', status: 'idle', failed: 'rate_limit', parentKey: 'p', createdAt: 10 })
+  const idleKids = [
+    row({ key: 'i1', title: 'Idle 1', status: 'idle', parentKey: 'p', createdAt: 20 }),
+    row({ key: 'i2', title: 'Idle 2', status: 'idle', parentKey: 'p', createdAt: 30 }),
+    row({ key: 'i3', title: 'Idle 3', status: 'idle', parentKey: 'p', createdAt: 40 }),
+  ]
+  // Progress MUST NOT count readFailed as completed: 3 idle done out of 4 total.
+  assert.deepEqual(childProgressOf([readFailed, ...idleKids], 0), { done: 3, total: 4 })
+  // Read failed child folds immediately with idle children (IDLE_CHILDREN_KEEP = 0) while preserving its failed count.
+  assert.equal(isFoldableIdleChild(readFailed), true)
+  const sp = splitIdleChildren([readFailed, ...idleKids], false)
+  assert.deepEqual(sp.visible.map((r) => r.key), [])
+  assert.deepEqual(sp.folded.map((r) => r.key), ['f1', 'i1', 'i2', 'i3'])
+  const spEntries = splitIdleChildEntries([readFailed, ...idleKids].map((r) => ({ kind: 'row', row: r })), false)
+  assert.equal(spEntries.foldedCount, 4)
+  assert.equal(spEntries.foldedFailedCount, 1)
+}
+
+// 15. fix8_inSplit_child_never_folded_or_hidden
+{
+  const rows = [
+    row({ key: 'p', title: 'Parent', status: 'idle', since: 100 }),
+    row({ key: 'i1', title: 'Idle 1', status: 'idle', since: 200, parentKey: 'p', createdAt: 10 }),
+    row({ key: 'i2', title: 'Idle 2', status: 'idle', since: 210, parentKey: 'p', createdAt: 20 }),
+    row({ key: 'i3', title: 'Idle 3', status: 'idle', since: 220, parentKey: 'p', createdAt: 30 }),
+    row({ key: 'splitKid', title: 'Right Split Child', status: 'idle', inSplit: true, since: 230, parentKey: 'p', createdAt: 40 }),
+  ]
+
+  assert.equal(isFoldableIdleChild(rows[4]), false)
+  const sp = splitIdleChildren(rows.slice(1), false)
+  assert.deepEqual(sp.visible.map((r) => r.key), ['splitKid'])
+  assert.deepEqual(sp.folded.map((r) => r.key), ['i1', 'i2', 'i3'])
+
+  // Expanded parent with idle folding: splitKid remains in listOrder and visibleNavEntries; all 3 idle children fold.
+  assert.deepEqual(
+    listOrder(rows, { group: 'status', sort: 'recent', nestChildren: true }).map((r) => r.key),
+    ['p', 'splitKid'],
+  )
+  const nav = visibleNavEntries(rows, { group: 'status', sort: 'recent', nestChildren: true })
+  assert.deepEqual(
+    nav.map((e) => (e.kind === 'row' ? e.key : `fold:${e.count}`)),
+    ['p', 'splitKid', 'fold:3'],
+  )
+
+  // Collapsed parent: splitKid stays visible just like current.
+  assert.deepEqual(
+    listOrder(rows, { group: 'status', sort: 'recent', nestChildren: true, collapsedParents: ['p'] }).map((r) => r.key),
+    ['p', 'splitKid'],
+  )
+}
+
+// 16. Under IDLE_CHILDREN_KEEP=0, selecting an idle child keeps only itself
+// visible (via current) without popping out other folded siblings, and the
+// folded count decrements by exactly 1.
+{
+  const makeKids = (currentKey) => [
+    row({ key: 'c1', title: 'Newest Idle', status: 'idle', since: 300, parentKey: 'p', createdAt: 10, current: currentKey === 'c1' }),
+    row({ key: 'c2', title: 'Second Idle', status: 'idle', since: 200, parentKey: 'p', createdAt: 20, current: currentKey === 'c2' }),
+    row({ key: 'c3', title: 'Oldest Idle', status: 'idle', since: 100, parentKey: 'p', createdAt: 30, current: currentKey === 'c3' }),
+  ]
+  const base = splitIdleChildren(makeKids(null), false)
+  assert.deepEqual(base.visible.map((r) => r.key), [])
+  assert.deepEqual(base.folded.map((r) => r.key), ['c1', 'c2', 'c3'])
+
+  const clickC1 = splitIdleChildren(makeKids('c1'), false)
+  assert.deepEqual(clickC1.visible.map((r) => r.key), ['c1'])
+  assert.deepEqual(clickC1.folded.map((r) => r.key), ['c2', 'c3'])
+
+  const clickC3 = splitIdleChildren(makeKids('c3'), false)
+  assert.deepEqual(clickC3.visible.map((r) => r.key), ['c3'])
+  assert.deepEqual(clickC3.folded.map((r) => r.key), ['c1', 'c2'])
+
+  // Same guarantee for unified splitIdleChildEntries (mixed subagents + ended commands).
+  const endedCmds = [
+    { kind: 'cmd', id: 'ec-1', name: 'Ended 1', since: 10, endedAt: 50, live: false },
+    { kind: 'cmd', id: 'ec-2', name: 'Ended 2', since: 20, endedAt: 60, live: false },
+  ]
+  const entriesBase = [...makeKids(null).map((r) => ({ kind: 'row', row: r })), ...endedCmds.map((t) => ({ kind: 'task', task: t }))]
+  const entriesClickC1 = [...makeKids('c1').map((r) => ({ kind: 'row', row: r })), ...endedCmds.map((t) => ({ kind: 'task', task: t }))]
+  const spBase = splitIdleChildEntries(entriesBase, false)
+  const spClickC1 = splitIdleChildEntries(entriesClickC1, false)
+  assert.equal(spBase.foldedCount, 5)
+  assert.equal(spClickC1.foldedCount, 4, 'selecting an idle child must decrement foldedCount by exactly 1')
+  assert.equal(spClickC1.foldedAgentCount, 2)
+  assert.equal(spClickC1.foldedCmdCount, 2)
+  assert.deepEqual(
+    spClickC1.visible.map((e) => (e.kind === 'row' ? e.row.key : e.task.id)),
+    ['c1'],
+    'no folded siblings or ended commands may pop out when an idle child becomes current',
+  )
 }
 
 console.log('agentOrder: all tests passed')

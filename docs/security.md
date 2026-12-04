@@ -6,7 +6,8 @@ Report security vulnerabilities privately rather than opening a public issue: se
 
 ## Core precautions
 
-- **Keep the master key and the database apart.** Stored SSH credentials (and optional translation API keys) are encrypted with `CORRAL_MASTER_KEY`; anyone with both the key and the SQLite database can decrypt them. Back up `CORRAL_DATA_DIR` separately from the master key (keep the key in a secret store or a file excluded from database backups).
+- **Keep the master key and the database apart.** Stored SSH credentials, two-step authenticator secrets, and optional translation API keys are envelope-encrypted (a random AES-256-GCM data key per secret, wrapped by `CORRAL_MASTER_KEY` with row-bound associated data); anyone with both the key and the SQLite database can decrypt them. Back up `CORRAL_DATA_DIR` separately from the master key (keep the key in a secret store, systemd-creds, Docker secret, or a file excluded from database backups).
+- **Master key rotation.** To replace `CORRAL_MASTER_KEY` without losing stored credentials, set `CORRAL_MASTER_KEY_PREVIOUS` (or `CORRAL_MASTER_KEY_PREVIOUS_FILE`) to the old key (must differ from the new key), switch `CORRAL_MASTER_KEY` to the new key, restart the gateway, run `corral rekey` until it reports `failed=0 remaining=0`, and then remove the previous key. Decryption selects the matching configured key by each secret's stored `key_id`. See [Configuration](configuration.md#rotating-the-master-key). Secrets that neither key can decrypt do not prevent startup: each is logged once without plaintext, and affected hosts prompt the user to re-enter credentials.
 - **The gateway acts with its users' SSH credentials.** Run Corral on a machine you trust as much as the hosts behind it.
 - **Restrict SSH destinations on shared gateways.** By default, users may connect anywhere except loopback (`127.0.0.0/8`, `::1/128`) and always-denied ranges, including the public internet and the gateway machine's non-loopback addresses. On a multi-user gateway, set `CORRAL_ALLOWED_NETWORKS` to the networks containing your hosts (for example `10.0.0.0/8,100.64.0.0/10` for a LAN and Tailscale) so signed-in users cannot use the gateway's network position to probe other addresses or ports.
 - **Inform users before enabling session recording.** Recordings capture terminal screen output and are stored unencrypted under `CORRAL_DATA_DIR/recordings`.
@@ -35,6 +36,13 @@ Terminals end when the gateway stops, while `tmux` and `herdr` sessions keep run
 
 - **Recordings** capture whatever the terminal screen displayed: echoed input appears, while passwords typed at prompts that disable echo do not. Owners can view their own recordings; administrators can view everyone's and delete recordings. Watching a recording is recorded in the audit log, and terminals display an indicator while recording is active.
 - **Read-only watching** shares a live terminal screen (including recent scrollback) with users added by the session owner. Watchers cannot type, resize, browse files, or view the session owner's agent conversation logs.
+
+## Agent subscriptions and shared hosts
+
+- Personal AI subscriptions (such as Claude Pro/Max, ChatGPT/Codex, or Google AI) are licensed for individual use only.
+- On multi-user deployments, each person should use their own Linux host account or their own CLI login. Teams sharing hosts should use team or enterprise plans, or API keys, rather than sharing a personal subscription login.
+- Corral does not read, extract, or forward provider login tokens or OAuth credentials.
+- Subscription quota checks never poll Antigravity in the background: Corral runs the unmodified official CLI (`agy -p /usage` and `/credits`) on demand only when someone opens the conversation quota popover or the Subscriptions page / clicks Refresh, capped at once every 15 minutes per account on each host.
 
 ## Host helper daemon (`corrald`)
 

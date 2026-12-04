@@ -257,3 +257,76 @@ func TestStartAccountsTerminalInSessionLedger(t *testing.T) {
 		}
 	}
 }
+
+// muxProbe strips per-session markers cleanly even when split across 1-byte
+// reads and surrounded by MOTD / notice output.
+func TestMuxProbeStripsSplitMarkers(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		marker string
+		wantFB bool
+	}{
+		{name: "fallback", marker: "\x1b]777;corral-fallback;deadbeef01234567\x07", wantFB: true},
+		{name: "mux_ok", marker: "\x1b]777;corral-mux-ok;deadbeef01234567\x07", wantFB: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
+			p := newMuxProbe("deadbeef01234567", now)
+			input := "MOTD line\r\n" + tc.marker + "[corral] body\r\n"
+			var got []byte
+			var sawFB bool
+			for i := 0; i < len(input); i++ {
+				out, fb := p.filter([]byte{input[i]}, now.Add(time.Second))
+				got = append(got, out...)
+				if fb {
+					sawFB = true
+				}
+			}
+			if string(got) != "MOTD line\r\n[corral] body\r\n" {
+				t.Fatalf("filtered = %q, want %q", string(got), "MOTD line\r\n[corral] body\r\n")
+			}
+			if sawFB != tc.wantFB {
+				t.Fatalf("filter fellBack = %v, want %v", sawFB, tc.wantFB)
+			}
+			select {
+			case fb := <-p.ch:
+				if fb != tc.wantFB {
+					t.Fatalf("ch fellBack = %v, want %v", fb, tc.wantFB)
+				}
+			default:
+				t.Fatal("marker was not signaled")
+			}
+		})
+	}
+}
+
+// muxProbe stops scanning and flushes any held trailing partial ESC bytes once
+// either its byte budget or late time window expires.
+func TestMuxProbeBoundsByBytesAndTime(t *testing.T) {
+	t.Run("byte_limit", func(t *testing.T) {
+		now := time.Now()
+		p := newMuxProbe("deadbeef01234567", now)
+		p.maxBytes = 16
+		out1, fb1 := p.filter([]byte("hello\x1b]777;"), now)
+		if fb1 || string(out1) != "hello" {
+			t.Fatalf("chunk1 = (%q, %v), want (\"hello\", false)", string(out1), fb1)
+		}
+		out2, fb2 := p.filter([]byte("more output past cap"), now)
+		if fb2 || !p.done || string(out2) != "\x1b]777;more output past cap" {
+			t.Fatalf("chunk2 = (%q, %v, done=%v), want flushed buffer & done=true", string(out2), fb2, p.done)
+		}
+	})
+
+	t.Run("time_limit", func(t *testing.T) {
+		now := time.Now()
+		p := newMuxProbe("deadbeef01234567", now)
+		out1, fb1 := p.filter([]byte("banner\x1b]777;"), now.Add(time.Second))
+		if fb1 || p.done || string(out1) != "banner" {
+			t.Fatalf("at +1s = (%q, %v, done=%v), want active probe past 400ms", string(out1), fb1, p.done)
+		}
+		out2, fb2 := p.filter([]byte("tail"), now.Add(fallbackLateWindow+time.Second))
+		if fb2 || !p.done || string(out2) != "\x1b]777;tail" {
+			t.Fatalf("past deadline = (%q, %v, done=%v), want flushed buffer & done=true", string(out2), fb2, p.done)
+		}
+	})
+}

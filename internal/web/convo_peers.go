@@ -224,7 +224,7 @@ func sanitizePeerLabel(s string, maxRunes int) string {
 }
 
 var (
-	peerLaunchCmdRe = regexp.MustCompile(`^(?:claude|codex|opencode|gemini|agy|devin)(?:\s+-\S+(?:\s+[^-\s]\S*)?)*$`)
+	peerLaunchCmdRe = regexp.MustCompile(`^(?:claude|codex|opencode|gemini|agy|devin|pi)(?:\s+-\S+(?:\s+[^-\s]\S*)?)*$`)
 	peerHomeDirRe   = regexp.MustCompile(`^(?:/home/[^/]+|/Users/[^/]+|/root)$`)
 )
 
@@ -278,6 +278,8 @@ func normalizePeerProgram(agent string) string {
 		return "agy"
 	case strings.HasPrefix(a, "devin"):
 		return "devin"
+	case a == "pi" || strings.HasPrefix(a, "pi-") || strings.HasPrefix(a, "pi_"):
+		return "pi"
 	default:
 		return a
 	}
@@ -507,7 +509,7 @@ func (s *Server) recordLocatedProcs(sess *term.Session, l convoLocated, full boo
 	// Non-full scan (e.g. fast single-pane PID locate or OpenCode-only scan):
 	// update ONLY the exact pane covered on sess; never touch other panes.
 	if !full {
-		if sess.Persistence != "herdr" || coveredPane == "" {
+		if sess.CurrentPersistence() != "herdr" || coveredPane == "" {
 			return
 		}
 		sock := s.herdrSocks.get(sess.ID)
@@ -532,7 +534,7 @@ func (s *Server) recordLocatedProcs(sess *term.Session, l convoLocated, full boo
 	aliveSess := make(map[string]bool, len(running))
 	for _, rs := range running {
 		aliveSess[rs.ID] = true
-		if rs.Persistence == "herdr" {
+		if rs.CurrentPersistence() == "herdr" {
 			if sock := s.herdrSocks.get(rs.ID); sock != "" {
 				herdrBySock[sock] = rs
 			}
@@ -570,7 +572,7 @@ func (s *Server) recordLocatedProcs(sess *term.Session, l convoLocated, full boo
 	}
 
 	// Tmux mapping is replaced strictly by scans of that tmux session itself.
-	if sess.Persistence == "tmux" {
+	if sess.CurrentPersistence() == "tmux" {
 		var slot *livePaneSlot
 		if l.tmuxActive != "" && l.tmuxPID != "" {
 			if p := pickConvoProc(l.procs, "tmux", l.tmuxActive, "", l.tmuxPID, l.tmuxTTY, ""); p != nil && p.pid > 0 && p.start > 0 {
@@ -622,7 +624,7 @@ func (s *Server) resolveConvoPeers(sess *term.Session, st *convoState) map[strin
 	snapIndexes := map[string]*herdrSnapIndex{}
 	sameWsBySess := map[string]map[string]bool{}
 	for _, rs := range running {
-		if rs.Persistence == "herdr" {
+		if rs.CurrentPersistence() == "herdr" {
 			if snap, ok := s.herdrSocks.snapshotOf(rs.ID); ok {
 				idx := indexHerdrSnapshot(snap)
 				snapIndexes[rs.ID] = idx
@@ -651,7 +653,7 @@ func (s *Server) resolveConvoPeers(sess *term.Session, st *convoState) map[strin
 				}
 				entry := slot.entry
 				pi := entry.info
-				if rs.Persistence == "herdr" {
+				if rs.CurrentPersistence() == "herdr" {
 					hp, wsLabel, paneExists := snapIndexes[rs.ID].lookup(pi.Pane)
 					if !paneExists || hp.AgentStatus == herdr.StatusGone {
 						continue

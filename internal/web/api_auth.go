@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"sort"
@@ -41,6 +42,9 @@ type meView struct {
 	// The password was set by an administrator: nothing but changing it (and
 	// signing out) is allowed until then.
 	MustChangePassword bool `json:"must_change_password,omitempty"`
+	// Security policy requires two-step sign-in on this password login: only
+	// TOTP setup, /api/me and /api/logout are allowed until enabled.
+	MFARequired bool `json:"mfa_required,omitempty"`
 	// HasPassword: false for an account single sign-on is the only way into.
 	HasPassword bool `json:"has_password"`
 	// SSO: its bindings to single sign-on (where asked for: Settings).
@@ -53,32 +57,48 @@ func viewMe(u *store.User) *meView {
 	return &meView{ID: u.ID, Username: u.Username, DisplayName: u.DisplayName, Role: u.Role, TOTP: u.TOTP, MustChangePassword: u.MustChangePassword, HasPassword: u.HasPassword(), AvatarAt: u.AvatarAt}
 }
 
+func (s *Server) viewMeFor(ctx context.Context, u *store.User, sessionHash string) *meView {
+	v := viewMe(u)
+	v.MFARequired = s.mfaRequiredFor(ctx, u, sessionHash)
+	return v
+}
+
 func (s *Server) apiBootstrap(w http.ResponseWriter, r *http.Request) {
 	needed, err := s.auth.SetupNeeded(r.Context())
 	if err != nil {
 		s.internalError(w, r, err)
 		return
 	}
+	rec := s.sysSettings.Recording()
 	out := map[string]any{
 		"version":          Version,
 		"instance":         instance,
 		"setup_needed":     needed,
-		"default_language": s.cfg.DefaultLanguage,
+		"default_language": s.sysSettings.DefaultLanguage(),
 		"forwarding":       s.cfg.ForwardDomain != "",
-		"code":             s.cfg.CodeServer,
-		"upload_max_bytes": s.cfg.UploadMaxBytes,
-		"recording":        s.cfg.Recording,
+		"code":             s.sysSettings.CodeServer(),
+		"upload_max_bytes": s.sysSettings.UploadMaxBytes(),
+		"recording":        rec,
 		"user":             nil,
 		"local_login":      s.cfg.LocalLogin,
+		"herdr_install":    s.herdrDist != nil,
+	}
+	if s.herdrDist != nil {
+		out["herdr_version"] = s.herdrDist.Version
 	}
 	if s.oidc != nil {
 		out["oidc"] = map[string]any{"enabled": true, "button": s.oidc.Button()}
 	}
+	if pol, perr := s.store.SecurityPolicy(r.Context()); perr == nil {
+		out["require_totp"] = pol.RequireTOTP
+		out["forbid_saved_password"] = pol.ForbidSavedPassword
+	}
 	if u := currentUser(r); u != nil {
-		out["user"] = viewMe(u)
+		me := s.viewMeFor(r.Context(), u, loginHash(r))
+		out["user"] = me
 		// Recordings stay reachable after recording was turned off. (Not said
-		// to an account that must choose its password first.)
-		if !s.cfg.Recording && !u.MustChangePassword {
+		// to an account that must choose its password or set up two-step first.)
+		if !rec && !u.MustChangePassword && !me.MFARequired {
 			owner := u.ID
 			if u.IsAdmin() {
 				owner = 0
@@ -87,7 +107,7 @@ func (s *Server) apiBootstrap(w http.ResponseWriter, r *http.Request) {
 			out["recordings"] = has
 		}
 	}
-	if s.cfg.Recording {
+	if rec {
 		out["recordings"] = true
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -162,7 +182,7 @@ func (s *Server) apiLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auditAs(r, u, "login.success", u.Username, nil)
 	s.setSessionCookie(w, tok)
-	writeJSON(w, http.StatusOK, map[string]any{"user": viewMe(u)})
+	writeJSON(w, http.StatusOK, map[string]any{"user": s.viewMeFor(r.Context(), u, auth.HashToken(tok))})
 }
 
 func (s *Server) signIn(w http.ResponseWriter, r *http.Request, u *store.User) {
@@ -172,7 +192,7 @@ func (s *Server) signIn(w http.ResponseWriter, r *http.Request, u *store.User) {
 		return
 	}
 	s.setSessionCookie(w, tok)
-	writeJSON(w, http.StatusOK, map[string]any{"user": viewMe(u)})
+	writeJSON(w, http.StatusOK, map[string]any{"user": s.viewMeFor(r.Context(), u, auth.HashToken(tok))})
 }
 
 func (s *Server) apiLogout(w http.ResponseWriter, r *http.Request) {
@@ -200,7 +220,7 @@ func (s *Server) apiLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) apiMe(w http.ResponseWriter, r *http.Request) {
-	me := viewMe(currentUser(r))
+	me := s.viewMeFor(r.Context(), currentUser(r), loginHash(r))
 	if s.oidc != nil {
 		ids, err := s.store.IdentitiesOf(r.Context(), me.ID)
 		if err != nil {
@@ -305,6 +325,13 @@ var settingRules = map[string]func(json.RawMessage) bool{
 	"pinFixedOrder":       isBool,
 	"sidebarNestChildren": isBool,
 	"webhook":             webhookURL,
+	"notifyNeeds":         isBool,
+	"notifyFailed":        isBool,
+	"notifyDone":          isBool,
+	"notifyDoneSound":     isBool,
+	"notifySubagents":     oneOf("needs", "all", "off"),
+	"notifySubagentDelay": intOneOf(0, 30, 60, 120),
+	"notifyBells":         isBool,
 	"chime":               oneOf("off", "done", "all"),
 	"chimeTone":           oneOf("bell", "soft", "ping"),
 	"chimeBells":          isBool,
@@ -312,6 +339,7 @@ var settingRules = map[string]func(json.RawMessage) bool{
 	"keysFirst":    oneOf("terminal", "corral"),
 	"confirmLeave": isBool,
 	"corraldHints": isBool,
+	"installHints": oneOf("ask", "never"),
 }
 
 // validSetting is true for a known setting with a valid value. null is no
@@ -342,14 +370,29 @@ func intRange(lo, hi int) func(json.RawMessage) bool {
 	}
 }
 
-// webhookURL is empty (off) or an https URL without spaces; whether its
-// prefix is allowed is checked when sending.
+func intOneOf(vals ...int) func(json.RawMessage) bool {
+	return func(raw json.RawMessage) bool {
+		var v int
+		return json.Unmarshal(raw, &v) == nil && slices.Contains(vals, v) && strings.TrimSpace(string(raw)) == strconv.Itoa(v)
+	}
+}
+
+// webhookURL is empty (off) or an http(s) URL without spaces or control
+// characters; whether webhooks are enabled and the prefix is allowed is
+// checked in apiPatchSettings and when sending.
 func webhookURL(raw json.RawMessage) bool {
 	var v string
 	if json.Unmarshal(raw, &v) != nil || len(v) > 2048 {
 		return false
 	}
-	return v == "" || (strings.HasPrefix(v, "https://") && len(v) > len("https://") && !strings.ContainsAny(v, " \t\r\n"))
+	if v == "" {
+		return true
+	}
+	if strings.ContainsAny(v, " \t\r\n") || strings.ContainsFunc(v, unicode.IsControl) {
+		return false
+	}
+	u, err := url.Parse(v)
+	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && u.User == nil && u.Opaque == ""
 }
 
 // customKeys are the user's own keys on the key bar: at most maxCustomKeys
@@ -502,8 +545,12 @@ func (s *Server) apiGetSettings(w http.ResponseWriter, r *http.Request) {
 	if json.Unmarshal([]byte(data), &obj) != nil || obj == nil {
 		obj = map[string]json.RawMessage{}
 	}
+	webhooksOn := s.notifier != nil && s.notifier.WebhooksEnabled()
 	out := map[string]json.RawMessage{}
 	for k, v := range obj {
+		if k == "webhook" && !webhooksOn {
+			continue
+		}
 		if validSetting(k, v) { // stored before validation existed: skip what no longer passes
 			out[k] = v
 		}
@@ -535,6 +582,18 @@ func (s *Server) apiPatchSettings(w http.ResponseWriter, r *http.Request) {
 		if !validSetting(k, v) {
 			writeError(w, http.StatusBadRequest, "bad_setting", "unknown setting or invalid value: "+k)
 			return
+		}
+		if k == "webhook" {
+			if s.notifier == nil || !s.notifier.WebhooksEnabled() {
+				writeError(w, http.StatusForbidden, "webhooks_disabled", "webhooks are not enabled by the administrator")
+				return
+			}
+			var rawURL string
+			_ = json.Unmarshal(v, &rawURL)
+			if rawURL != "" && s.notifier.CheckWebhook(rawURL) != nil {
+				writeError(w, http.StatusUnprocessableEntity, "webhook_not_allowed", "webhook URL is not allowed by the administrator")
+				return
+			}
 		}
 	}
 	var accepted, superseded []string
@@ -634,6 +693,7 @@ func (s *Server) apiPatchSettings(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
+	s.invalidateNotifyPrefs(currentUser(r).ID)
 	if slices.Contains(accepted, "webhook") {
 		s.reconcileCorraldWatchForUser(currentUser(r).ID)
 	}
@@ -647,7 +707,7 @@ var errSettingsTooLarge = errors.New("settings too large")
 func (s *Server) apiInviteInfo(w http.ResponseWriter, r *http.Request) {
 	inv, err := s.auth.InviteInfo(r.Context(), r.PathValue("token"))
 	if err != nil {
-		writeError(w, http.StatusNotFound, "bad_invite", "this invite link is invalid, used or expired")
+		writeError(w, http.StatusNotFound, "bad_invite", "this invite link is invalid, used, revoked or expired")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"role": inv.Role, "expires_at": inv.ExpiresAt})
@@ -764,6 +824,10 @@ func (s *Server) apiAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	// One transaction: the change is refused if it would leave no active administrator.
 	if err := s.store.UpdateUserGuarded(r.Context(), id, b.Role, b.Disabled); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "no such user")
+			return
+		}
 		if errors.Is(err, store.ErrLastAdmin) {
 			writeError(w, http.StatusConflict, "last_admin", "at least one active administrator must remain")
 			return
@@ -858,13 +922,14 @@ func (s *Server) apiAdminCreateInvite(w http.ResponseWriter, r *http.Request) {
 	if b.TTLHours <= 0 || b.TTLHours > 24*30 {
 		b.TTLHours = 72
 	}
-	tok, exp, err := s.auth.CreateInvite(r.Context(), currentUser(r), b.Role, truncate(strings.TrimSpace(b.Note), 120), time.Duration(b.TTLHours)*time.Hour)
+	id, tok, exp, err := s.auth.CreateInvite(r.Context(), currentUser(r), b.Role, truncate(strings.TrimSpace(b.Note), 120), time.Duration(b.TTLHours)*time.Hour)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid", err.Error())
 		return
 	}
-	s.audit(r, "invite.create", b.Role, map[string]any{"note": b.Note, "expires_at": exp})
+	s.audit(r, "invite.create", b.Role, map[string]any{"invite": id, "note": b.Note, "expires_at": exp})
 	writeJSON(w, http.StatusOK, map[string]any{
+		"id": id,
 		// (By the way it was asked from: one made from outside opens from outside.)
 		"url":        s.originOf(r) + "/invite/" + tok,
 		"expires_at": exp,
@@ -892,13 +957,16 @@ var auditKinds = map[string][]string{
 	"hosts":    {"host", "hostkey", "credential", "corrald"},
 	"sessions": {"session", "recording", "file", "forward", "code"},
 	"agents":   {"convo", "agents", "herdr"},
+	"settings": {"settings"},
 }
 
-func (s *Server) apiAdminAudit(w http.ResponseWriter, r *http.Request) {
+func (s *Server) parseAuditQuery(r *http.Request, allowBefore bool) (store.AuditQuery, bool) {
 	q := store.AuditQuery{Limit: 100}
-	if v := r.URL.Query().Get("before"); v != "" {
-		if n, err := parseInt(v); err == nil {
-			q.BeforeID = n
+	if allowBefore {
+		if v := r.URL.Query().Get("before"); v != "" {
+			if n, err := parseInt(v); err == nil {
+				q.BeforeID = n
+			}
 		}
 	}
 	if v := r.URL.Query().Get("user"); v != "" {
@@ -907,6 +975,7 @@ func (s *Server) apiAdminAudit(w http.ResponseWriter, r *http.Request) {
 			// (Their name too: a failed sign-in as them has no id — it is shown with theirs.)
 			if u, err := s.store.UserByID(r.Context(), n); err == nil {
 				q.SignInAs = u.Username
+				q.SignInSince = u.CreatedAt
 			}
 		}
 	}
@@ -921,8 +990,7 @@ func (s *Server) apiAdminAudit(w http.ResponseWriter, r *http.Request) {
 	default:
 		heads, ok := auditKinds[k]
 		if !ok {
-			writeError(w, http.StatusBadRequest, "invalid", "unknown kind")
-			return
+			return q, false
 		}
 		q.Heads = heads
 	}
@@ -932,6 +1000,15 @@ func (s *Server) apiAdminAudit(w http.ResponseWriter, r *http.Request) {
 				*p = n
 			}
 		}
+	}
+	return q, true
+}
+
+func (s *Server) apiAdminAudit(w http.ResponseWriter, r *http.Request) {
+	q, ok := s.parseAuditQuery(r, true)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid", "unknown kind")
+		return
 	}
 	entries, err := s.store.ListAudit(r.Context(), q)
 	if err != nil {

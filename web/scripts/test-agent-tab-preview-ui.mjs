@@ -95,6 +95,12 @@ function loadAskCardFns(hooks) {
     cardTicks,
     keepDraft: () => {},
     ownOK: (s) => s.trim().length > 0,
+    normalizeInlineText: (s) =>
+      s
+        .replace(/\r\n/g, '\n')
+        .replace(/[\r\v\f\u0085\u2028\u2029]/g, '\n')
+        .replace(/[\u0000-\u0008\u000e-\u001f\u007f-\u009f]/g, '')
+        .replace(/[\n\t]+/g, ' '),
     choiceText: (l) => ({ text: l }),
     lasting: (l) => (/always/i.test(l) ? 'rule' : ''),
     Markdown: ({ text }) => React.createElement('div', null, text),
@@ -112,6 +118,7 @@ function loadAskCardFns(hooks) {
     withAlive: (t) => t,
     Unsure: class Unsure extends Error {},
     ApiError: class ApiError extends Error {},
+    errorText: (e) => e?.message || '',
     isCorraldUnknownResult: () => false,
     NotAsShown: class NotAsShown extends Error {},
     Filled: class Filled extends Error {},
@@ -251,6 +258,7 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
   const ReviewPanelStub = (p) => React.createElement('ReviewPanelStub', p)
   const PlanPanelStub = (p) => React.createElement('PlanPanelStub', p)
   const OwnBoxStub = (p) => React.createElement('OwnBoxStub', p)
+  const AmendBoxStub = (p) => React.createElement('AmendBoxStub', p)
   const askHooks = makeHooks()
   const { useDrive } = loadAskCardFns(askHooks)
   const env = {
@@ -292,6 +300,7 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     ReviewPanel: ReviewPanelStub,
     PlanPanel: PlanPanelStub,
     OwnBox: OwnBoxStub,
+    AmendBox: AmendBoxStub,
     PanelWindow: (p) => React.createElement('PanelWindowStub', p),
     AskHookHint: () => null,
     LoadError: () => null,
@@ -301,8 +310,15 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     ownWords: () => new Promise(() => {}),
     permissionAmend: (n, y) => ({ n, y }),
     codexAnswerWith: () => new Promise(() => {}),
+    normalizeInlineText: (s) =>
+      s
+        .replace(/\r\n/g, '\n')
+        .replace(/[\r\v\f\u0085\u2028\u2029]/g, '\n')
+        .replace(/[\u0000-\u0008\u000e-\u001f\u007f-\u009f]/g, '')
+        .replace(/[\n\t]+/g, ' '),
     isCorraldUnknownResult: () => false,
     ApiError: class ApiError extends Error {},
+    errorText: (e) => e?.message || '',
     NotAsShown: class NotAsShown extends Error {},
     Filled: class Filled extends Error {},
     MaybeSent: class MaybeSent extends Error {},
@@ -316,7 +332,7 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     'env',
     `with (env) {\n${code}\nreturn { useReply, useConfirm, InlineReply }\n}`,
   )(env)
-  return { ...fns, AskPanelStub, OwnBoxStub, PlanPanelStub, ReviewPanelStub, target, screen }
+  return { ...fns, AskPanelStub, OwnBoxStub, AmendBoxStub, PlanPanelStub, ReviewPanelStub, target, screen }
 }
 
 {
@@ -370,12 +386,14 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
   })
   assert.ok(setScreenRef)
 
-  // 1d. Permission card's Yes/No OwnBoxes must receive onTyped!
-  const permOwnBoxes = findAll(tree, (el) => el.type === env2.OwnBoxStub)
-  assert.equal(permOwnBoxes.length, 2, 'permission card should render No and Yes OwnBox')
-  for (const ob of permOwnBoxes) {
-    assert.equal(typeof ob.props.onTyped, 'function', 'permission OwnBox must receive onTyped')
-  }
+  // 1d. Permission card renders a single AmendBox (with onTyped, onNo, onYes) and hides the redundant convo-ask-text form!
+  const permAmendBoxes = findAll(tree, (el) => el.type === env2.AmendBoxStub)
+  assert.equal(permAmendBoxes.length, 1, 'permission card should render one combined AmendBox')
+  assert.equal(typeof permAmendBoxes[0].props.onTyped, 'function', 'permission AmendBox must receive onTyped')
+  assert.equal(typeof permAmendBoxes[0].props.onNo, 'function', 'permission AmendBox must receive onNo')
+  assert.equal(typeof permAmendBoxes[0].props.onYes, 'function', 'permission AmendBox must receive onYes')
+  const extraForms = findAll(tree, (el) => el.type === 'form' && el.props.className?.includes('convo-ask-text'))
+  assert.equal(extraForms.length, 0, 'permission card with AmendBox must not render redundant third convo-ask-text form')
 
   // 2a. Clicking option "1. Yes" while reply request is still pending must pin A IMMEDIATELY!
   const optBtns = findAll(tree, (el) => el.type === 'button' && el.props.className?.includes('convo-ask-opt'))
@@ -404,6 +422,27 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
   capturedKeys[capturedKeys.length - 1]('1')
   assert.ok(interactCalls >= 1, 'pressing answer key must pin immediately')
   assert.equal(tabs[0].preview, undefined)
+
+  // 2c-bis. While screen is still null (loading) or unpainted (no choices/footer yet),
+  //         InlineReply must render common.loading instead of fallback "Press Enter / Esc" buttons!
+  {
+    const loadingHooks = makeHooks()
+    const loadEnv = loadInlineReplyEnv(loadingHooks, { screen: null, opts: [], readState: { kind: 'unknown' }, target })
+    const loadTree = loadEnv.InlineReply({ target, onAnswered: () => {} })
+    assert.equal(loadTree.props.className, 'convo-ask-sent', 'unloaded screen must show loading status, not fallback buttons')
+    assert.equal(loadTree.props.children, 'common.loading')
+  }
+  {
+    const unpaintedScreen = { text: '● Creating empty file approved-2.txt\n  ⎿  $ touch approved-2.txt', digest: 'dig-unpainted' }
+    const unpaintedHooks = makeHooks()
+    const uOrig = unpaintedHooks.useState.bind(unpaintedHooks)
+    let uIdx = 0
+    unpaintedHooks.useState = (init) => (uIdx++ === 2 ? uOrig(unpaintedScreen) : uOrig(init))
+    const uEnv = loadInlineReplyEnv(unpaintedHooks, { screen: unpaintedScreen, opts: [], readState: { kind: 'unknown' }, target })
+    const uTree = uEnv.InlineReply({ target, onAnswered: () => {} })
+    assert.equal(uTree.props.className, 'convo-ask-sent', 'unpainted approval screen must stay in loading state while settling')
+    assert.equal(uTree.props.children, 'common.loading')
+  }
 }
 
 {
@@ -478,7 +517,7 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     ts.forEachChild(node, visit)
   }
   visit(agentsChatFile)
-  assert.equal(jsxAttrs.length, 2, 'expected primary and secondary AgentChat elements')
+  assert.ok(jsxAttrs.length >= 1, 'expected unified AgentChat element in AgentsChat.tsx')
 
   // Execute the ACTUAL onInteract expressions from AgentsChat.tsx with stack = true!
   let tabs = [{ id: 't1', key: 'A', s: 's1', preview: true }]
@@ -496,7 +535,7 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
 
   // Full phone-resize reproduction: desktop opens preview A -> narrow to phone (stack=true) ->
   // interact in A -> open B via sync effect -> widen back to desktop -> A must still be kept!
-  const primaryExpr = jsxAttrs[1]
+  const primaryExpr = jsxAttrs[jsxAttrs.length - 1]
   const primaryOnInteract = new Function(
     'stack',
     'k',
@@ -536,12 +575,13 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
   }
   visitInline(agentsChatFile)
   assert.equal(inlineReplyChecked, true)
-  assert.ok(agentsChatSrc.includes('expandSplitAgentTab'))
+  assert.ok(agentsChatSrc.includes('mergeGroupsInWorkspace'))
 }
 
 // ============================================================================
-// 4. P2: Expanding the secondary split pane in AgentsChat.tsx must clear the
-//    old split and open B as an independent pinned tab (not restore A|B split).
+// 4. P2: Expanding/merging a split editor group in AgentsChat.tsx collapses
+//    back to a single group, keeps both tabs, pins the focused tab B, and
+//    updates URL/pick cleanly without restoring the split.
 // ============================================================================
 {
   const agentsFn = agentsChatFile.statements.find((s) => ts.isFunctionDeclaration(s) && s.name?.text === 'AgentsChat')
@@ -553,45 +593,45 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
       if (ts.isIdentifier(d.name) && d.initializer) decls.set(d.name.text, d.initializer.getText(agentsChatFile))
     }
   }
-  for (const name of ['pinTab', 'pinTabByKey', 'choose', 'goTab', 'expandSplit']) {
+  for (const name of ['syncPickToTab', 'pinTab', 'pinTabByKey', 'choose', 'goTab', 'expandSplit']) {
     assert.ok(decls.has(name), `expected ${name} in AgentsChat`)
   }
 
-  const bundle = ['pinTab', 'pinTabByKey', 'choose', 'goTab', 'expandSplit']
+  const bundle = ['syncPickToTab', 'pinTab', 'pinTabByKey', 'choose', 'goTab', 'expandSplit']
     .map((n) => `const ${n} = ${decls.get(n)}`)
     .join('\n')
   const js = ts.transpileModule(bundle, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
   }).outputText
 
-  const entryA = { key: 'A', s: { id: 's1' }, pane: 'p1' }
-  const entryB = { key: 'B', s: { id: 's1' }, pane: 'p2' }
-  const tabsRef = { current: [{ id: 't1', key: 'A', s: 's1', pane: 'p1', split: 'B', focus: 'secondary' }] }
-  const frontRef = { current: 't1' }
-  const splitSeen = { current: { cur: 'A', split: 'B' } }
-  const pickKey = { current: { s: 's1', pane: 'p1', key: 'A' } }
+  const workspaceRef = {
+    current: {
+      groups: [
+        { id: 'g1', tabs: [{ id: 't1', key: 'A', s: 's1', pane: 'p1' }], front: 't1' },
+        { id: 'g2', tabs: [{ id: 't2', key: 'B', s: 's1', pane: 'p2', preview: true }], front: 't2' },
+      ],
+      focusedGroupId: 'g2',
+      direction: 'row',
+      ratioRow: 50,
+      ratioCol: 50,
+    },
+  }
+  const pickKey = { current: { s: 's1', pane: 'p2', key: 'B' } }
   const activeRef = { current: true }
   const named = { current: false }
-  let splitKey = 'B'
-  let focusedPane = 'secondary'
-  let pick = { s: 's1', pane: 'p1', key: 'A' }
+  let pick = { s: 's1', pane: 'p2', key: 'B' }
   let navTo = ''
   let idSeq = 0
 
   const env = {
     ...policy,
-    tabsRef,
-    frontRef,
-    splitSeen,
+    workspaceRef,
     pickKey,
     activeRef,
     named,
-    entries: [entryA, entryB],
-    splitEntry: entryB,
     stack: false,
     screen: 'chat',
     pick,
-    focusedPane,
     LAST: 'corral.last',
     local: { set() {} },
     history: { state: null },
@@ -599,17 +639,8 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     newTabId: () => `t-new-${++idSeq}`,
     tabPick: (x) => ({ s: x.s, pane: x.pane, key: x.key }),
     chatAddress: (x) => `/agents?s=${'s' in x && typeof x.s === 'object' ? x.s.id : x.s}&pane=${x.pane ?? ''}`,
-    putTabs: (l) => {
-      tabsRef.current = l
-    },
-    putFront: (id) => {
-      frontRef.current = id
-    },
-    setSplitKey: (v) => {
-      splitKey = v
-    },
-    setFocusedPane: (v) => {
-      focusedPane = v
+    putWorkspace: (w) => {
+      workspaceRef.current = w
     },
     setPick: (v) => {
       pick = v
@@ -623,17 +654,14 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
   }
   const { expandSplit } = new Function('env', `with (env) {\n${js}\nreturn { expandSplit }\n}`)(env)
 
-  expandSplit()
+  expandSplit('t2')
 
-  assert.equal(splitKey, null, 'expandSplit must clear splitKey instead of restoring the old split')
-  assert.equal(focusedPane, 'primary', 'expandSplit must focus primary pane')
-  assert.equal(tabsRef.current.length, 2, 'expandSplit must leave A open and give B its own tab')
-  assert.equal(tabsRef.current[0].key, 'A')
-  assert.equal(tabsRef.current[0].split, undefined, 'A tab must have split cleared')
-  assert.equal(tabsRef.current[1].key, 'B')
-  assert.equal(tabsRef.current[1].split, undefined, 'expanded B tab must not have split')
-  assert.equal(tabsRef.current[1].preview, undefined, 'expanded B tab must be pinned (not preview)')
-  assert.equal(frontRef.current, tabsRef.current[1].id, 'front tab must switch to independent B tab')
+  assert.equal(workspaceRef.current.groups.length, 1, 'expandSplit must collapse back to a single group')
+  assert.equal(workspaceRef.current.groups[0].tabs.length, 2, 'expandSplit must keep both A and B tabs')
+  assert.equal(workspaceRef.current.groups[0].tabs[0].key, 'A')
+  assert.equal(workspaceRef.current.groups[0].tabs[1].key, 'B')
+  assert.equal(workspaceRef.current.groups[0].tabs[1].preview, undefined, 'expanded B tab must be pinned (not preview)')
+  assert.equal(workspaceRef.current.groups[0].front, 't2', 'front tab must switch to B')
   assert.equal(pick.key, 'B', 'pick must switch to B')
   assert.equal(navTo, '/agents?s=s1&pane=p2')
 }
@@ -747,7 +775,7 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     SAID_FOR: 2000,
     STALE: 3000,
     PTY_TRIES: 2,
-    TOUCH_KEYS: [],
+    PanelTouchKeys: (p) => React.createElement('PanelTouchKeysStub', p),
     document: { hidden: false },
     setTimeout,
     clearTimeout,
@@ -806,6 +834,7 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
   const paneTermFile = parseTsx('../src/terminal/PaneTerminal.tsx')
   const paneWsSrc = readSrc('../src/terminal/paneWsMsg.ts')
   const termKeepSrc = readSrc('../src/terminal/termViewKeep.ts')
+  const sendNowSrc = readSrc('../src/terminal/sendNowKeys.ts')
   const paneWsMod = await import(
     `data:text/javascript;base64,${Buffer.from(
       ts.transpileModule(paneWsSrc, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText,
@@ -814,6 +843,11 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
   const termKeepMod = await import(
     `data:text/javascript;base64,${Buffer.from(
       ts.transpileModule(termKeepSrc, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText,
+    ).toString('base64')}`
+  )
+  const sendNowMod = await import(
+    `data:text/javascript;base64,${Buffer.from(
+      ts.transpileModule(sendNowSrc, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText,
     ).toString('base64')}`
   )
   assert.equal('isUserTerminalInput' in paneWsMod, false, 'paneWsMsg.ts must not classify PTY bytes')
@@ -888,13 +922,11 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     },
     useLayoutEffect() {},
     usePrefs: () => ({ fontSize: 13, optionIsMeta: true }),
-    termScheme: () => ({ id: 'dark', theme: { background: '#000' } }),
+    termScheme: () => ({ id: 'dark', dark: true, theme: { background: '#000' } }),
+    chromeVars: () => ({}),
     isCoarse: () => true,
     t: (k) => k,
-    TOUCH_KEYS: [
-      ['enter', 'Enter', '\r'],
-      ['esc', 'Esc', '\x1b'],
-    ],
+    PanelTouchKeys: (p) => React.createElement('PanelTouchKeysStub', p),
     MAX_INPUT_CHUNK: 256 * 1024,
     PING_EVERY_MS: 25000,
     PONG_TIMEOUT_MS: 12000,
@@ -911,6 +943,8 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     isActiveTerminalStatus: () => true,
     setLeaveGuardTerminal: () => {},
     classifyPaneWsMessage: paneWsMod.classifyPaneWsMessage,
+    terminalCtrlEnterBytes: sendNowMod.terminalCtrlEnterBytes,
+    remeasureTerminalOnFontLoad: () => () => {},
     createTerminalKeyGate: termKeepMod.createTerminalKeyGate,
     isTerminalBeforeInput: termKeepMod.isTerminalBeforeInput,
     paneFocusAction: () => 'none',
@@ -1053,9 +1087,9 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
   assert.equal(tabs[0].preview, undefined)
 
   resetPreview()
-  const [enterBtn] = findAll(tree, (el) => el.type === 'button' && el.props.className === 'convo-panelwin-key')
-  assert.ok(enterBtn, 'PaneTerminal should render touch key button when isCoarse()')
-  enterBtn.props.onClick()
+  const [touchBar] = findAll(tree, (el) => el.type === env.PanelTouchKeys)
+  assert.ok(touchBar, 'PaneTerminal should render PanelTouchKeys when isCoarse()')
+  touchBar.props.onPress('enter', '\r')
   assert.equal(pinCalls, 1, 'touch key bar click while WebSocket is closed must still pin immediately')
   assert.equal(tabs[0].preview, undefined)
   assert.equal(sentFrames.length, beforeSent, 'no WS frames sent while disconnected')
@@ -1078,8 +1112,9 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
   assert.equal(pinCalls, 1, 'mobile soft keyboard beforeinput insertText must pin immediately')
   assert.equal(tabs[0].preview, undefined)
 
-  // Verify every PanelWindow in AgentsChat.tsx, Conversation.tsx, and dock.tsx passes onInput.
-  for (const rel of ['../src/pages/AgentsChat.tsx', '../src/terminal/Conversation.tsx', '../src/terminal/dock.tsx']) {
+  // Verify every PanelWindow in AgentsChat.tsx and Conversation.tsx passes onInput
+  // (dock.tsx no longer renders a Terminal tab / PanelWindow).
+  for (const rel of ['../src/pages/AgentsChat.tsx', '../src/terminal/Conversation.tsx']) {
     const sf = parseTsx(rel)
     let count = 0
     function checkPanel(node) {

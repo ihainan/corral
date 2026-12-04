@@ -7,6 +7,7 @@ export interface Me {
   role: 'admin' | 'member'
   totp?: boolean // two-step sign-in is on
   must_change_password?: boolean // an administrator set the password: choose one's own first
+  mfa_required?: boolean // security policy requires setting up two-step sign-in first
   has_password?: boolean // false: single sign-on is its only way in
   sso?: SSOIdentity[] // its bindings to single sign-on (GET /api/me)
   avatar_at?: number // when its picture was set (none: it has none — its initial is shown)
@@ -37,6 +38,51 @@ export interface Bootstrap {
   user: Me | null
   oidc?: { enabled: boolean; button: string } // single sign-on is set up
   local_login?: 'all' | 'admins' | 'off' // who may sign in with a password
+  herdr_install?: boolean // gateway bundles herdr binaries for one-click install
+  herdr_version?: string // bundled herdr version (e.g. "0.9.5")
+  require_totp?: boolean // security policy: require two-step sign-in for password logins
+  forbid_saved_password?: boolean // security policy: forbid saving host passwords
+}
+
+export type CapState = 'installed' | 'missing' | 'unknown'
+export type AgentCapKind = 'claude' | 'codex' | 'opencode' | 'agy' | 'devin' | 'pi'
+export type ExperienceLevel = 'full' | 'standard' | 'basic' | ''
+
+export interface HostCapabilities {
+  tmux: CapState
+  tmux_version?: string
+  herdr: CapState
+  herdr_version?: string
+  os?: string
+  arch?: string
+  machine?: string
+  distro?: string
+  agents?: Partial<Record<AgentCapKind, CapState>>
+  agent_versions?: Partial<Record<AgentCapKind, string>>
+  checked_at?: number
+}
+
+export interface HerdrInstallStatus {
+  available: boolean
+  bundled_version?: string
+  state: 'idle' | 'running' | 'succeeded' | 'failed'
+  step?: string
+  op_id?: string
+  installed_version?: string
+  installed_path?: string
+  error?: string
+  detail?: string
+  os?: string
+  arch?: string
+  machine?: string
+  distro?: string
+  existing_version?: string
+  can_replace?: boolean
+  expected?: string
+  got?: string
+  host?: Host
+  capabilities?: HostCapabilities
+  updated_at?: number
 }
 
 export interface Host {
@@ -55,6 +101,12 @@ export interface Host {
   updated_at: number
   last_connected_at: number
   version: number // changes with every saved edit; sent back with an edit
+  shared_account?: boolean // true when another Corral user binds the same host account
+  capabilities?: HostCapabilities
+  install_hints_muted?: boolean
+  credential_unreadable?: boolean
+  corrald_running?: boolean
+  experience_level?: ExperienceLevel
 }
 
 export interface KeyCred {
@@ -64,6 +116,14 @@ export interface KeyCred {
   public_key: string
   fingerprint: string // SHA256:…, as ssh-keygen -l shows it ('' for one not parsed)
   created_at: number
+  unreadable?: boolean
+}
+
+export interface SessionMetaNotice {
+  t: 'meta'
+  persistence?: 'none' | 'tmux' | 'herdr'
+  mux_session?: string
+  no_mux?: boolean
 }
 
 export interface SessionInfo {
@@ -78,9 +138,10 @@ export interface SessionInfo {
   title: string
   recording?: boolean // its output is being recorded
   watching?: number // windows of others watching it
-  meta?: HerdrSummary // last side information published by the session
+  meta?: HerdrSummary | SessionMetaNotice // last side information published by the session
   persistence?: 'none' | 'tmux' | 'herdr' // what the shell runs in
   mux_session?: string // the tmux or herdr session ('' for herdr's default)
+  no_mux?: boolean // plain shell opened because tmux/herdr is missing on the host
   display_name?: string // optional Corral display name (e.g. herdr alias or plain shell name)
   preview_rev?: number // counts the screens windows sent (see SessionPreview)
 }
@@ -107,6 +168,8 @@ export interface HostChoices {
     herdr: boolean
     herdr_sessions: { name: string; display_name?: string; default: boolean; running: boolean }[]
     unknown?: boolean
+    corrald_running?: boolean
+    experience_level?: ExperienceLevel
   }
   running: { id: string; kind: 'shell' | 'tmux' | 'herdr'; name: string; display_name?: string; title: string; created_at: number }[]
   pending: string
@@ -135,15 +198,161 @@ export interface AdminUser {
   sso?: SSOIdentity[] // its bindings to single sign-on
 }
 
+// Metadata only: never includes terminal content, window title, screen preview, or agent state.
+export interface AdminSession {
+  id: string
+  user_id: number
+  username: string
+  user_display_name: string
+  user_avatar_at?: number
+  host_name: string
+  persistence: 'none' | 'tmux' | 'herdr'
+  created_at: number
+  last_activity_at: number
+}
+
+export type AdminInviteStatus = 'unused' | 'used' | 'expired' | 'revoked'
+
+export interface AdminInvite {
+  id: string
+  role: 'admin' | 'member'
+  note: string
+  created_by: number
+  created_by_username: string
+  created_by_display_name: string
+  created_at: number
+  expires_at: number
+  used_at?: number
+  used_by_username?: string
+  revoked_at?: number
+  status: AdminInviteStatus
+}
+
 export interface AuditEntry {
   id: number
   ts: number
   user_id: number | null
   username: string
+  user_deleted?: boolean
   action: string
   target: string
   ip: string
   detail: Record<string, unknown>
+}
+
+export interface AdminUserDetail {
+  id: number
+  username: string
+  display_name: string
+  role: 'admin' | 'member'
+  disabled: boolean
+  has_password: boolean
+  sso?: SSOIdentity[]
+  totp: boolean
+  created_at: number
+  last_login_at?: number
+  last_login_ip?: string
+  last_seen_at?: number
+  avatar_at?: number
+  host_count: number
+  recording_count: number
+  open_sessions: number
+  sessions: AdminSession[]
+  recent_audit: AuditEntry[]
+}
+
+export interface SavedPasswordUserImpact {
+  user_id: number
+  username: string
+  display_name: string
+  count: number
+}
+
+export interface SavedPasswordJumpHostImpact {
+  host_id: number
+  host_name: string
+  owner_id: number
+  owner_username: string
+  owner_display_name: string
+  dependent_count: number
+  dependent_names: string[]
+}
+
+export interface SavedPasswordImpact {
+  total_hosts: number
+  by_user: SavedPasswordUserImpact[]
+  jump_hosts: SavedPasswordJumpHostImpact[]
+}
+
+export interface ClearedPasswordsSummary {
+  hosts_cleared: number
+  credentials_deleted: number
+  jump_hosts?: SavedPasswordJumpHostImpact[]
+}
+
+export interface AdminSecurityPolicy {
+  require_totp: boolean
+  forbid_saved_password: boolean
+  updated_at?: number
+  users_without_totp: number
+  current_admin_can_require_totp: boolean
+  current_login_is_sso: boolean
+  login_idle_timeout_seconds: number
+  login_max_age_seconds: number
+  login_idle_timeout_locked?: boolean
+  login_max_age_locked?: boolean
+  saved_password_impact?: SavedPasswordImpact
+  cleared?: ClearedPasswordsSummary
+}
+
+export interface AdminSystemStatus {
+  version: string
+  commit: string
+  started_at: number
+  uptime_seconds: number
+  data_dir_bytes: number
+  recordings_dir_bytes: number
+  disk_usage_updated_at?: number
+  disk_usage_calculating?: boolean
+  online_sessions: number
+  corrald_enabled: boolean
+  corrald_available: boolean
+}
+
+export type AdminSettingSource = 'env' | 'db' | 'default'
+export type AdminSettingLockReason = '' | 'env' | 'restart_required'
+export type AdminSettingType = 'bool' | 'int' | 'duration' | 'enum' | 'string' | 'secret'
+
+export interface AdminSettingItem {
+  key: string
+  env: string
+  group: string
+  type: AdminSettingType
+  unit?: string
+  value: boolean | number | string
+  default_value: boolean | number | string
+  secret_hint?: string
+  min?: number
+  max?: number
+  options?: string[]
+  source: AdminSettingSource
+  locked: boolean
+  lock_reason?: AdminSettingLockReason
+  updated_at?: number
+  updated_by?: string
+}
+
+export interface AdminAuxLLMTestResult {
+  ok: boolean
+  mode?: string
+  original?: string
+  sample: string
+  latency_ms: number
+}
+
+export interface AdminSystemSettingsResponse {
+  status: AdminSystemStatus
+  settings: AdminSettingItem[]
 }
 
 export class ApiError extends Error {
@@ -165,6 +374,9 @@ export class ApiError extends Error {
       const why = 'reason.' + String(this.extra.reason ?? '')
       return t('error.jump_failed') + (hasKey(why) ? t('reason.wrap', { reason: t(why as Parameters<typeof t>[0]) }) : '')
     }
+    if (this.code === 'credential_unreadable' && typeof this.extra.jump_host_name === 'string' && this.extra.jump_host_name) {
+      return t('error.jump_credential_unreadable_named', { name: this.extra.jump_host_name })
+    }
     const key = 'error.' + this.code
     if (hasKey(key)) return t(key)
     if (this.code === 'network') return t('error.network')
@@ -178,6 +390,10 @@ export class ApiError extends Error {
 let onUnauthorized: (() => void) | null = null
 export function setUnauthorizedHandler(fn: () => void) {
   onUnauthorized = fn
+}
+let onMFARequired: (() => void) | null = null
+export function setMFARequiredHandler(fn: () => void) {
+  onMFARequired = fn
 }
 
 // Counts sign-ins and sign-outs on this page. A 401 only signs the page out
@@ -223,6 +439,9 @@ function takeEarly(path: string): Early | undefined {
 }
 export function unauthorized(sentAt: number) {
   if (sentAt === authGeneration && onUnauthorized) onUnauthorized()
+}
+export function mfaRequired(sentAt: number) {
+  if (sentAt === authGeneration && onMFARequired) onMFARequired()
 }
 
 export interface ApiOptions {
@@ -275,6 +494,7 @@ export async function api<T>(method: string, path: string, body?: unknown, opts:
   }
   if (!res.ok) {
     if (res.status === 401 && path !== '/api/login') unauthorized(sentAt)
+    if (res.status === 403 && data?.error === 'mfa_required' && path !== '/api/me/totp/disable') mfaRequired(sentAt)
     throw new ApiError(res.status, data?.error ?? data?.code ?? 'internal', data?.message ?? '', data?.extra)
   }
   return data as T
@@ -306,6 +526,7 @@ export async function postFile<T = { path: string }>(url: string, file: Blob, on
       }
       if (xhr.status >= 200 && xhr.status < 300) return resolve(data)
       if (xhr.status === 401) unauthorized(sentAt)
+      if (xhr.status === 403 && data?.error === 'mfa_required') mfaRequired(sentAt)
       reject(new ApiError(xhr.status, data?.error ?? data?.code ?? 'internal', data?.message ?? '', data?.extra))
     }
     xhr.onerror = () => reject(new ApiError(0, 'network', t('error.network')))
@@ -367,6 +588,11 @@ export interface HerdrAgent {
   parent_term_id?: string
   parent_session?: string
   lineage_source?: 'corral_spawn' | 'metadata' | 'tool_log' | 'manual'
+  created_at?: number // (unix ms) when this pane or its lineage edge was created
+  // When status === 'blocked', the classified wait kind matching askTextData.json.
+  wait_kind?: 'approve' | 'question' | 'plan' | 'confirm' | 'relogin' | 'waiting'
+  // True when the pane's latest ended turn was interrupted by the user.
+  interrupted?: boolean
 }
 
 export interface HerdrWorkspace {

@@ -1432,11 +1432,14 @@ func TestAcquireLockMutualExclusionWithUnlink(t *testing.T) {
 					violations.Add(1)
 				}
 				time.Sleep(2 * time.Millisecond)
+				// Leave the critical section before any unlink: once the path is
+				// unlinked a newcomer creates a fresh inode and may lock it at once,
+				// which is the intended hand-off (uninstall unlinks as its last step).
+				active.Add(-1)
 				if i%3 == 0 {
 					// Unlink while holding lock (last-machine uninstall pattern).
 					_ = os.Remove(lockPath)
 				}
-				active.Add(-1)
 				_ = lk.Release()
 			}
 		}(g)

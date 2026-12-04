@@ -5,6 +5,8 @@
 // Refusals of a switch made before any key was pressed (see convoPress, convoModeTo).
 export const NOTHING_PRESSED: readonly string[] = [
   'bad_request',
+  'text_invalid',
+  'text_too_long',
   'unauthorized',
   'unsupported',
   'busy',

@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { modalShown } from '../shown'
-import { ArrowLeftToLine, ArrowRightToLine, Bot, ChevronLeft, ExternalLink, Link2, Plus, Server, SquareTerminal, TextCursorInput, X } from 'lucide-react'
+import { ArrowLeftToLine, ArrowRightToLine, Bot, ChevronLeft, ExternalLink, Link2, Plus, Power, Server, SquareTerminal, TextCursorInput, X } from 'lucide-react'
 import { AgentsChat } from './AgentsChat'
 import { api, authGen, choiceOf, probeBootstrap, type OpenChoice, type SessionInfo } from '../api'
+import { canEndRemoteSession } from '../terminal/endSessionPolicy'
+import { EndSessionConfirm } from '../terminal/EndSessionConfirm'
 import { sessionWhich } from '../terminal/sessionName'
 import { renameOrderEntries, SESSION_RENAMED_EVENT, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
 import { RenameSessionDialog } from '../terminal/RenameSessionDialog'
@@ -18,8 +20,9 @@ import type { TabInfo } from './Terminal'
 import { TerminalPage } from './lazyPages'
 import { NewTabDialog } from '../terminal/NewSessionDialog'
 import { showFront, useTabDrag, useTabSlide } from '../terminal/tabDrag'
+import { holdTermMode } from '../terminal/chatSend'
 import { chromeVars, corralDark, corralLight } from '../terminal/themes'
-import { isDark, usePrefs } from '../prefs'
+import { isDark, setChromeColor, usePrefs } from '../prefs'
 import { Rail, StatusBar, useWorkbench } from '../workbench'
 
 // Tabs where there is room for them: desktops and tablets (an iPad with a
@@ -511,8 +514,9 @@ export function TerminalTabs({ current }: { current: string }) {
     load()
   }
 
-  // Closing a tab ends its session (no key does: see above): asked first, as the terminal's own "end session" is.
+  // Closing a tab detaches from the gateway session; ending a session kills tmux / stops herdr on the host.
   const [closing, setClosing] = useState<SessionInfo | null>(null)
+  const [ending, setEnding] = useState<SessionInfo | null>(null)
   // (Several at once, from a tab's menu: the others, or those to its right.)
   const [closingMany, setClosingMany] = useState<{ keep: SessionInfo; list: SessionInfo[] } | null>(null)
   const [renaming, setRenaming] = useState<SessionInfo | null>(null)
@@ -557,7 +561,7 @@ export function TerminalTabs({ current }: { current: string }) {
   }, [])
 
   // (The agents' page draws its own tabs, its conversations': from here only the way to the terminals' page.)
-  const bar = agents ? <PageSwitch agentsPage waiting={waitingAgents(tabs)} /> : <TabBar tabs={tabs} current={current} infos={infos} onNew={() => setNewOpen(true)} onMove={move} onRename={setRenaming} onClose={setClosing} onCloseMany={(keep, list) => setClosingMany({ keep, list })} />
+  const bar = agents ? <PageSwitch agentsPage waiting={waitingAgents(tabs)} /> : <TabBar tabs={tabs} current={current} infos={infos} onNew={() => setNewOpen(true)} onMove={move} onRename={setRenaming} onClose={setClosing} onCloseMany={(keep, list) => setClosingMany({ keep, list })} onEnd={setEnding} />
   // (The tab shown is drawn in the same frame as the one left goes: not a
   // frame later, once the effect above has mounted it — a frame of neither,
   // the page's own background, flashed between them.)
@@ -603,9 +607,9 @@ export function TerminalTabs({ current }: { current: string }) {
       {renaming && <RenameSessionDialog session={renaming} onClose={() => setRenaming(null)} />}
       {closing && (
         <Confirm
-          title={t('term.closeSession')}
+          title={canEndRemoteSession(closing) ? t('tabs.close') : t('term.closeSession')}
           body={t('tabs.closeConfirm', { name: (closing.host_name ?? '') + ' · ' + sessionWhich(closing, tabs) })}
-          confirm={t('term.closeSession')}
+          confirm={canEndRemoteSession(closing) ? t('tabs.close') : t('term.closeSession')}
           danger
           onClose={() => setClosing(null)}
           onConfirm={async () => {
@@ -614,11 +618,19 @@ export function TerminalTabs({ current }: { current: string }) {
           }}
         />
       )}
+      {ending && (
+        <EndSessionConfirm
+          session={ending}
+          all={tabs}
+          onClose={() => setEnding(null)}
+          onEnded={() => endTab(ending.id)}
+        />
+      )}
     </>
   )
 }
 
-function TabBar(p: { tabs: SessionInfo[]; current: string; infos: Record<string, TabInfo>; onNew: () => void; onMove: (id: string, to: number) => void; onRename: (s: SessionInfo) => void; onClose: (s: SessionInfo) => void; onCloseMany: (keep: SessionInfo, list: SessionInfo[]) => void }) {
+function TabBar(p: { tabs: SessionInfo[]; current: string; infos: Record<string, TabInfo>; onNew: () => void; onMove: (id: string, to: number) => void; onRename: (s: SessionInfo) => void; onClose: (s: SessionInfo) => void; onCloseMany: (keep: SessionInfo, list: SessionInfo[]) => void; onEnd: (s: SessionInfo) => void }) {
   const toast = useToast()
   // A tab's own menu, at a right click (or the menu key) — as a browser's
   // tabs have one (11-15): open it in a window of its own, copy its link, a
@@ -641,6 +653,9 @@ function TabBar(p: { tabs: SessionInfo[]; current: string; infos: Record<string,
       { label: t('tabs.close'), icon: <X size={16} />, separator: true, danger: true, onSelect: () => p.onClose(s) },
       { label: t('tabs.menu.closeOthers', { n: others.length }), icon: <span className="menu-icon-space" />, danger: true, disabled: !others.length, onSelect: () => p.onCloseMany(s, others) },
       { label: t('tabs.menu.closeRight', { n: right.length }), icon: <span className="menu-icon-space" />, danger: true, disabled: !right.length, onSelect: () => p.onCloseMany(s, right) },
+      ...(canEndRemoteSession(s)
+        ? [{ label: t('tabs.menu.endSession'), icon: <Power size={16} />, danger: true, separator: true, onSelect: () => p.onEnd(s) }]
+        : []),
     ]
   }
   const menuTab = menu && p.tabs.find((x) => x.id === menu.id)
@@ -702,7 +717,7 @@ function TabBar(p: { tabs: SessionInfo[]; current: string; infos: Record<string,
         )
         const quiet = !info || info.status === 's-open'
         // Agents: as the tab's page tells (mounted), else as the session list last said.
-        const count = (st: string) => (s.meta?.t === 'herdr' && !s.meta.lost ? s.meta.workspaces.reduce((n, w) => n + w.agents.filter((a) => a.status === st).length, 0) : 0)
+        const count = (st: string) => (s.meta?.t === 'herdr' && !s.meta.lost ? s.meta.workspaces.reduce((n, w) => n + w.agents.filter((a) => a.status === st && (st !== 'done' || !a.parent_pane)).length, 0) : 0)
         const waiting = info ? info.waiting : count('blocked')
         const done = info ? info.done : count('done')
         const working = info ? info.working : count('working')
@@ -740,7 +755,14 @@ function TabBar(p: { tabs: SessionInfo[]; current: string; infos: Record<string,
             type="button"
             className="term-tab-main"
             aria-current={s.id === p.current ? 'page' : undefined}
-            onClick={() => !dragged() && s.id !== p.current && navigate('/t/' + s.id, true)}
+            onClick={(e) => {
+              if (dragged()) return
+              if (s.id !== p.current) return navigate('/t/' + s.id, true)
+              const pt = (e.nativeEvent as PointerEvent).pointerType
+              if (s.host_name && (pt ? pt === 'touch' || pt === 'pen' : isCoarse())) {
+                setMenu({ id: s.id, anchor: e.currentTarget.getBoundingClientRect() })
+              }
+            }}
           >
             {/* (A connection's trouble before agents at work: it is the one to see to.) */}
             {!quiet && <span className={'term-tab-dot ' + info.status} aria-hidden="true" />}
@@ -830,6 +852,12 @@ function TerminalsHome({ bar, none, onNew }: { bar: React.ReactNode; none: boole
   const wb = useWorkbench()
   usePrefs() // (drawn again when the theme changes, the system's included)
   const scheme = isDark() ? corralDark : corralLight
+  useEffect(() => holdTermMode(), [])
+  useEffect(() => {
+    const desktopBar = window.matchMedia('(pointer: fine)').matches
+    setChromeColor(desktopBar ? (scheme.dark ? '#15181d' : '#f6f7f9') : null)
+    document.documentElement.classList.toggle('term-dark', scheme.dark)
+  }, [scheme])
   return (
     <div className={'term-root terms-home ' + (scheme.dark ? 'dark' : 'light') + (wb ? ' wb-on' : '')} style={chromeVars(scheme) as React.CSSProperties}>
       <header className="term-bar">

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"golang.org/x/crypto/ssh"
@@ -649,6 +650,7 @@ func TestRenameTmuxConcurrentFirstBindConflict(t *testing.T) {
 
 	resolveStarted := make(chan struct{})
 	resolveRelease := make(chan struct{})
+	var allowResolve atomic.Bool
 	var renameMu sync.Mutex
 	renameCalls := 0
 
@@ -672,6 +674,11 @@ func TestRenameTmuxConcurrentFirstBindConflict(t *testing.T) {
 		}
 		if strings.Contains(cmd, "#{session_id}") {
 			return func(ch ssh.Channel) {
+				if !allowResolve.Load() {
+					// Simulate attach-time bind failing so we exercise rename's lazy-bind fallback.
+					ch.SendRequest("exit-status", false, []byte{0, 0, 0, 1})
+					return
+				}
 				close(resolveStarted)
 				<-resolveRelease
 				// Simulate read-only Step 1 resolving replacement session $2.
@@ -710,6 +717,7 @@ func TestRenameTmuxConcurrentFirstBindConflict(t *testing.T) {
 
 	// Start rename while boundID is empty; while read-only Step 1 is in flight,
 	// bind session to $0; then let Step 1 report $2. Step 2 (rename-session) must NEVER run.
+	allowResolve.Store(true)
 	done := make(chan resp, 1)
 	go func() {
 		done <- admin.do("PUT", "/api/sessions/"+sid+"/name", map[string]any{"name": "backend-new"})

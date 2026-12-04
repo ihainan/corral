@@ -245,7 +245,7 @@ func (s *Server) convoEffort(w http.ResponseWriter, ctx context.Context, sess *t
 			press = []string{} // (none: the screen only)
 		}
 		for _, k := range keys {
-			if sess.Persistence == "herdr" {
+			if sess.CurrentPersistence() == "herdr" {
 				press = append(press, modelKeys[k][0])
 			} else {
 				press = append(press, modelKeys[k][1])
@@ -263,7 +263,7 @@ func (s *Server) convoEffort(w http.ResponseWriter, ctx context.Context, sess *t
 		// busy connection refuses immediately rather than pressing against a stale picker state.
 		outBytes, err := s.runGated(ctx, sess, gatedReq{
 			Gate:    gate,
-			Mode:    sess.Persistence,
+			Mode:    sess.CurrentPersistence(),
 			Session: sess.CurrentTmuxSession(),
 			Pane:    pane,
 			Socket:  socket,

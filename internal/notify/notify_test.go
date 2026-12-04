@@ -1,6 +1,7 @@
 package notify
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
@@ -13,6 +14,7 @@ import (
 	mrand "math/rand"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,11 +35,17 @@ func newTestNotifier(t *testing.T, opt Options) (*Notifier, *store.Store) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(n.Stop)
 	return n, st
 }
 
 func TestWebhookPrefixesMatchWholeHostAndSegments(t *testing.T) {
 	n, _ := newTestNotifier(t, Options{WebhookPrefixes: []string{"https://hooks.example.com", "https://api.example.com:8443/hooks/team"}})
+	gotPrefixes := n.WebhookPrefixes()
+	wantPrefixes := []string{"https://hooks.example.com/", "https://api.example.com:8443/hooks/team/"}
+	if len(gotPrefixes) != len(wantPrefixes) || gotPrefixes[0] != wantPrefixes[0] || gotPrefixes[1] != wantPrefixes[1] {
+		t.Fatalf("WebhookPrefixes() = %v, want %v", gotPrefixes, wantPrefixes)
+	}
 	for _, ok := range []string{
 		"https://hooks.example.com", "https://hooks.example.com/", "https://HOOKS.example.com/any/path?x=1",
 		"https://api.example.com:8443/hooks/team", "https://api.example.com:8443/hooks/team/", "https://api.example.com:8443/hooks/team/abc",
@@ -75,6 +83,35 @@ func TestAmbiguousWebhookPrefixesAreRejected(t *testing.T) {
 		if err == nil {
 			t.Errorf("prefix %q accepted", p)
 		}
+	}
+}
+
+func TestWebhookPrefixSharedCases(t *testing.T) {
+	raw, err := os.ReadFile("testdata/webhook_prefix_cases.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct {
+		Name     string   `json:"name"`
+		Prefixes []string `json:"prefixes"`
+		URL      string   `json:"url"`
+		Allowed  bool     `json:"allowed"`
+	}
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatal(err)
+	}
+	if len(cases) == 0 {
+		t.Fatal("shared webhook prefix cases must not be empty")
+	}
+	for _, tc := range cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			n, _ := newTestNotifier(t, Options{WebhookPrefixes: tc.Prefixes})
+			err := n.CheckWebhook(tc.URL)
+			got := err == nil
+			if got != tc.Allowed {
+				t.Fatalf("CheckWebhook(%q) with %v => allowed=%v (err=%v), want %v", tc.URL, tc.Prefixes, got, err, tc.Allowed)
+			}
+		})
 	}
 }
 
@@ -384,5 +421,1366 @@ func TestNotesSayTheBadge(t *testing.T) {
 		if b, _ := json.Marshal(note); !strings.Contains(string(b), want) {
 			t.Fatalf("user %d: %s, want %s in it", u, b, want)
 		}
+	}
+}
+
+func TestRateLimitSummaryDeliversAllNames(t *testing.T) {
+	type hookPayload struct {
+		Title string `json:"title"`
+		Body  string `json:"body"`
+		URL   string `json:"url"`
+	}
+	var mu sync.Mutex
+	var got []hookPayload
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var b hookPayload
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		mu.Lock()
+		got = append(got, b)
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	n, st := newTestNotifier(t, Options{WebhookPrefixes: []string{srv.URL + "/"}, WebhookChinese: true})
+	n.http.Transport = srv.Client().Transport
+	n.rateMax = 2
+	n.rateWindow = 80 * time.Millisecond
+
+	ctx := context.Background()
+	u, err := st.CreateUser(ctx, "alice", "", "x", store.RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveUserSettings(ctx, u.ID, `{"webhook":"`+srv.URL+`/hook"}`); err != nil {
+		t.Fatal(err)
+	}
+
+	// First 2 pass immediately; next 3 (A needs, B failed, C needs) are held.
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Approval needed: X1", TitleZh: "需要批准：X1", Task: "X1", TaskZh: "X1", SummaryKind: SummaryNeeds, Tag: "t1", URL: "/agents?s=s1&pane=p1"}); out != SendSent {
+		t.Fatalf("first note outcome = %v, want SendSent", out)
+	}
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Approval needed: X2", TitleZh: "需要批准：X2", Task: "X2", TaskZh: "X2", SummaryKind: SummaryNeeds, Tag: "t2", URL: "/agents?s=s1&pane=p2"}); out != SendSent {
+		t.Fatalf("second note outcome = %v, want SendSent", out)
+	}
+	for _, item := range []struct {
+		name string
+		kind SummaryKind
+	}{
+		{"A", SummaryNeeds},
+		{"B", SummaryFailed},
+		{"C", SummaryNeeds},
+	} {
+		out := n.SendWithOutcome(ctx, u.ID, Note{
+			Title: "Approval needed: " + item.name, TitleZh: "需要批准：" + item.name,
+			Task: item.name, TaskZh: item.name, SummaryKind: item.kind,
+			Tag: "tag-" + item.name, URL: "/agents?s=s1&pane=" + item.name,
+		})
+		if out != SendHeld {
+			t.Fatalf("note %s outcome = %v, want SendHeld", item.name, out)
+		}
+	}
+	// Low-priority done / terminal alerts (SummaryNone) are dropped, NOT held.
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Done: D", TitleZh: "已完成：D", Task: "D", TaskZh: "D", Tag: "tag-D", Quiet: true}); out != SendDropped {
+		t.Fatalf("done note outcome = %v, want SendDropped", out)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		count := len(got)
+		mu.Unlock()
+		if count >= 3 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 3 {
+		t.Fatalf("got %d delivered notes (%+v), want 3 (2 immediate + 1 summary)", len(got), got)
+	}
+	summary := got[2]
+	if summary.Title != "3 个智能体需要你：A、B（出错停止）、C" {
+		t.Fatalf("summary title = %q, want %q", summary.Title, "3 个智能体需要你：A、B（出错停止）、C")
+	}
+	if summary.URL != "/agents?group=needs" {
+		t.Fatalf("summary URL = %q, want /agents?group=needs", summary.URL)
+	}
+}
+
+func TestRateLimitSummaryTruncatesManyNamesAndDedupsDisplayNames(t *testing.T) {
+	items := make([]SummaryItem, 0, 8)
+	for _, name := range []string{"A", "B", "C", "D", "E", "F", "G", "H"} {
+		items = append(items, SummaryItem{Tag: "t-" + name, NameEn: name, NameZh: name, Kind: SummaryNeeds})
+	}
+	note := buildSummaryNote(items)
+	if note.Tag != "summary" || note.URL != "/agents?group=needs" {
+		t.Fatalf("unexpected summary metadata: tag=%q url=%q", note.Tag, note.URL)
+	}
+	wantZh := "8 个智能体需要你：A、B、C、D、E 等 8 个"
+	if note.TitleZh != wantZh {
+		t.Fatalf("TitleZh = %q, want %q", note.TitleZh, wantZh)
+	}
+	wantEn := "8 agents need you: A, B, C, D, E and 3 more"
+	if note.Title != wantEn {
+		t.Fatalf("Title = %q, want %q", note.Title, wantEn)
+	}
+
+	// Mixed needs + failed bilingual formatting.
+	mixed := buildSummaryNote([]SummaryItem{
+		{Tag: "t1", NameEn: "A", NameZh: "A", Kind: SummaryNeeds},
+		{Tag: "t2", NameEn: "B", NameZh: "B", Kind: SummaryFailed},
+		{Tag: "t3", NameEn: "C", NameZh: "C", Kind: SummaryNeeds},
+	})
+	if mixed.TitleZh != "3 个智能体需要你：A、B（出错停止）、C" || mixed.Title != "3 agents need you: A, B (error), C" {
+		t.Fatalf("mixed summary = (%q, %q)", mixed.TitleZh, mixed.Title)
+	}
+
+	// All-failed formatting.
+	failedOnly := buildSummaryNote([]SummaryItem{
+		{Tag: "f1", NameEn: "Alpha", NameZh: "Alpha", Kind: SummaryFailed},
+		{Tag: "f2", NameEn: "Beta", NameZh: "Beta", Kind: SummaryFailed},
+	})
+	if failedOnly.TitleZh != "2 个智能体出错停止：Alpha、Beta" || failedOnly.Title != "2 agents stopped with an error: Alpha, Beta" {
+		t.Fatalf("failed-only summary = (%q, %q)", failedOnly.TitleZh, failedOnly.Title)
+	}
+
+	// Same display name across different panes is deduplicated and does not consume slots.
+	dupNames := buildSummaryNote([]SummaryItem{
+		{Tag: "p1", NameEn: "Proj", NameZh: "Proj", Kind: SummaryNeeds},
+		{Tag: "p2", NameEn: "Proj", NameZh: "Proj", Kind: SummaryNeeds},
+		{Tag: "p3", NameEn: "Proj", NameZh: "Proj", Kind: SummaryNeeds},
+		{Tag: "p4", NameEn: "Other", NameZh: "Other", Kind: SummaryNeeds},
+	})
+	if dupNames.TitleZh != "4 个智能体需要你：Proj、Other" || dupNames.Title != "4 agents need you: Proj, Other" {
+		t.Fatalf("deduped summary = (%q, %q)", dupNames.TitleZh, dupNames.Title)
+	}
+	sixWithDup := buildSummaryNote([]SummaryItem{
+		{Tag: "p1", NameEn: "A", NameZh: "A", Kind: SummaryNeeds},
+		{Tag: "p2", NameEn: "A", NameZh: "A", Kind: SummaryNeeds},
+		{Tag: "p3", NameEn: "B", NameZh: "B", Kind: SummaryNeeds},
+		{Tag: "p4", NameEn: "C", NameZh: "C", Kind: SummaryNeeds},
+		{Tag: "p5", NameEn: "D", NameZh: "D", Kind: SummaryNeeds},
+		{Tag: "p6", NameEn: "E", NameZh: "E", Kind: SummaryNeeds},
+	})
+	if strings.Contains(sixWithDup.TitleZh, "等") || sixWithDup.TitleZh != "6 个智能体需要你：A、B、C、D、E" {
+		t.Fatalf("duplicate name consumed display slot: %q", sixWithDup.TitleZh)
+	}
+
+	// Same display name with both SummaryNeeds and SummaryFailed merges into a
+	// single entry whose kind is SummaryFailed (regardless of order), without
+	// consuming two display slots.
+	sameNameBothKinds := buildSummaryNote([]SummaryItem{
+		{Tag: "p1", NameEn: "A", NameZh: "A", Kind: SummaryNeeds},
+		{Tag: "p2", NameEn: "A", NameZh: "A", Kind: SummaryFailed},
+		{Tag: "p3", NameEn: "B", NameZh: "B", Kind: SummaryNeeds},
+	})
+	if sameNameBothKinds.TitleZh != "3 个智能体需要你：A（出错停止）、B" || sameNameBothKinds.Title != "3 agents need you: A (error), B" {
+		t.Fatalf("same-name mixed kinds = (%q, %q)", sameNameBothKinds.TitleZh, sameNameBothKinds.Title)
+	}
+	sameNameRevOrder := buildSummaryNote([]SummaryItem{
+		{Tag: "p1", NameEn: "A", NameZh: "A", Kind: SummaryFailed},
+		{Tag: "p2", NameEn: "A", NameZh: "A", Kind: SummaryNeeds},
+		{Tag: "p3", NameEn: "B", NameZh: "B", Kind: SummaryNeeds},
+	})
+	if sameNameRevOrder.TitleZh != "3 个智能体需要你：A（出错停止）、B" || sameNameRevOrder.Title != "3 agents need you: A (error), B" {
+		t.Fatalf("same-name reverse order = (%q, %q)", sameNameRevOrder.TitleZh, sameNameRevOrder.Title)
+	}
+	sixWithSameNameBothKinds := buildSummaryNote([]SummaryItem{
+		{Tag: "p1", NameEn: "A", NameZh: "A", Kind: SummaryNeeds},
+		{Tag: "p2", NameEn: "A", NameZh: "A", Kind: SummaryFailed},
+		{Tag: "p3", NameEn: "B", NameZh: "B", Kind: SummaryNeeds},
+		{Tag: "p4", NameEn: "C", NameZh: "C", Kind: SummaryNeeds},
+		{Tag: "p5", NameEn: "D", NameZh: "D", Kind: SummaryNeeds},
+		{Tag: "p6", NameEn: "E", NameZh: "E", Kind: SummaryNeeds},
+	})
+	if strings.Contains(sixWithSameNameBothKinds.TitleZh, "等") || sixWithSameNameBothKinds.TitleZh != "6 个智能体需要你：A（出错停止）、B、C、D、E" {
+		t.Fatalf("same-name mixed kinds consumed two slots: %q", sixWithSameNameBothKinds.TitleZh)
+	}
+}
+
+func TestRateLimitSummaryDropsSilentOnlyAndReappliesFilter(t *testing.T) {
+	type hookPayload struct {
+		Title string `json:"title"`
+		URL   string `json:"url"`
+	}
+	var mu sync.Mutex
+	var got []hookPayload
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var b hookPayload
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		mu.Lock()
+		got = append(got, b)
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	n, st := newTestNotifier(t, Options{WebhookPrefixes: []string{srv.URL + "/"}, WebhookChinese: true})
+	n.http.Transport = srv.Client().Transport
+	n.rateMax = 1
+	n.rateWindow = 70 * time.Millisecond
+
+	ctx := context.Background()
+	u, _ := st.CreateUser(ctx, "silent-user", "", "x", store.RoleMember)
+	_ = st.SaveUserSettings(ctx, u.ID, `{"webhook":"`+srv.URL+`/hook"}`)
+
+	// Only SummaryNone (done / terminal) alerts exceed rate limit -> NO summary sent.
+	n.SendWithOutcome(ctx, u.ID, Note{Title: "First", TitleZh: "第一", Tag: "s0"})
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Done: X", TitleZh: "已完成：X", Task: "X", TaskZh: "X", Tag: "s1", Quiet: true}); out != SendDropped {
+		t.Fatalf("done overflow outcome = %v, want SendDropped", out)
+	}
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Terminal alert: T", TitleZh: "终端提醒：T", Task: "T", TaskZh: "T", Tag: "s2"}); out != SendDropped {
+		t.Fatalf("terminal overflow outcome = %v, want SendDropped", out)
+	}
+	time.Sleep(130 * time.Millisecond)
+	mu.Lock()
+	if len(got) != 1 {
+		mu.Unlock()
+		t.Fatalf("silent/non-summary overflow sent summary: got %+v, want only 1 initial note", got)
+	}
+	got = nil
+	mu.Unlock()
+
+	// Filter callback disables all held items during the window -> NO summary sent.
+	var allowAll atomic.Bool
+	allowAll.Store(true)
+	n.SetSummaryFilter(func(_ int64, item SummaryItem) bool {
+		return allowAll.Load() && !item.Subagent
+	})
+	n.SendWithOutcome(ctx, u.ID, Note{Title: "Window2", TitleZh: "窗口2", Tag: "w2-0"})
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Need: Sub", TitleZh: "子智能体需要批准：Sub", Task: "Sub", TaskZh: "Sub", SummaryKind: SummaryNeeds, Subagent: true, Tag: "w2-sub"}); out != SendHeld {
+		t.Fatalf("subagent note outcome = %v, want SendHeld", out)
+	}
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Need: Top", TitleZh: "需要批准：Top", Task: "Top", TaskZh: "Top", SummaryKind: SummaryNeeds, Tag: "w2-top"}); out != SendHeld {
+		t.Fatalf("top note outcome = %v, want SendHeld", out)
+	}
+	// Disable needs before window ends -> everything filtered out.
+	allowAll.Store(false)
+	time.Sleep(130 * time.Millisecond)
+	mu.Lock()
+	if len(got) != 1 {
+		mu.Unlock()
+		t.Fatalf("filtered-out summary still delivered: got %+v, want only 1 initial note", got)
+	}
+	mu.Unlock()
+}
+
+func TestRateLimitSummaryOldTimerDoesNotFlushNewSummary(t *testing.T) {
+	n, _ := newTestNotifier(t, Options{})
+	ctx := context.Background()
+	n.rateMax = 1
+	n.rateWindow = time.Hour // keep real timers from firing during the test
+
+	// Fill window and create held summary #1.
+	n.SendWithOutcome(ctx, 42, Note{Title: "First", Tag: "t0"})
+	if out := n.SendWithOutcome(ctx, 42, Note{Title: "Need: Old", Task: "Old", TaskZh: "Old", SummaryKind: SummaryNeeds, Tag: "t-old"}); out != SendHeld {
+		t.Fatalf("old held outcome = %v, want SendHeld", out)
+	}
+	n.mu.Lock()
+	oldSummary := n.held[42]
+	n.mu.Unlock()
+	if oldSummary == nil {
+		t.Fatal("expected oldSummary")
+	}
+
+	// Clear summary #1 via Replace, then create brand-new summary #2.
+	n.SendWithOutcome(ctx, 42, Note{Title: "Handled: Old", Tag: "t-old", Replace: true, Quiet: true})
+	if out := n.SendWithOutcome(ctx, 42, Note{Title: "Need: New", Task: "New", TaskZh: "New", SummaryKind: SummaryNeeds, Tag: "t-new"}); out != SendHeld {
+		t.Fatalf("new held outcome = %v, want SendHeld", out)
+	}
+	n.mu.Lock()
+	newSummary := n.held[42]
+	n.mu.Unlock()
+	if newSummary == nil || newSummary == oldSummary || newSummary.id == oldSummary.id {
+		t.Fatalf("expected distinct newSummary instance: old=%+v new=%+v", oldSummary, newSummary)
+	}
+
+	// Simulate the stale timer callback for oldSummary running now.
+	n.flushHeld(42, oldSummary)
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.held[42] != newSummary || len(n.held[42].items) != 1 || n.held[42].items[0].Tag != "t-new" {
+		t.Fatalf("old timer flushed or corrupted newSummary: held=%+v", n.held[42])
+	}
+}
+
+func TestRateLimitSummaryDedupsAndClearsOnReplaceAndRevoke(t *testing.T) {
+	type hookPayload struct {
+		Title string `json:"title"`
+		URL   string `json:"url"`
+	}
+	var mu sync.Mutex
+	var got []hookPayload
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var b hookPayload
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		mu.Lock()
+		got = append(got, b)
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	n, st := newTestNotifier(t, Options{WebhookPrefixes: []string{srv.URL + "/"}, WebhookChinese: true})
+	n.http.Transport = srv.Client().Transport
+	n.rateMax = 1
+	n.rateWindow = 80 * time.Millisecond
+
+	ctx := context.Background()
+	u, _ := st.CreateUser(ctx, "bob", "", "x", store.RoleMember)
+	_ = st.SaveUserSettings(ctx, u.ID, `{"webhook":"`+srv.URL+`/hook"}`)
+
+	n.SendWithOutcome(ctx, u.ID, Note{Title: "First", TitleZh: "第一", Task: "First", TaskZh: "第一", SummaryKind: SummaryNeeds, Tag: "t0"})
+	// Held: Alpha (twice with same tag -> deduped), Beta (then replaced -> removed), Gamma.
+	n.SendWithOutcome(ctx, u.ID, Note{Title: "Approval needed: Alpha", TitleZh: "需要批准：Alpha", Task: "Alpha", TaskZh: "Alpha", SummaryKind: SummaryNeeds, Tag: "t-a"})
+	n.SendWithOutcome(ctx, u.ID, Note{Title: "Approval needed: Alpha", TitleZh: "需要批准：Alpha", Task: "Alpha", TaskZh: "Alpha", SummaryKind: SummaryNeeds, Tag: "t-a"})
+	n.SendWithOutcome(ctx, u.ID, Note{Title: "Approval needed: Beta", TitleZh: "需要批准：Beta", Task: "Beta", TaskZh: "Beta", SummaryKind: SummaryNeeds, Tag: "t-b"})
+	n.SendWithOutcome(ctx, u.ID, Note{Title: "Approval needed: Gamma", TitleZh: "需要批准：Gamma", Task: "Gamma", TaskZh: "Gamma", SummaryKind: SummaryNeeds, Tag: "t-g"})
+	// Beta gets handled before the window ends.
+	n.SendWithOutcome(ctx, u.ID, Note{Title: "Handled: Beta", TitleZh: "已处理：Beta", Tag: "t-b", Replace: true, Quiet: true})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		count := len(got)
+		mu.Unlock()
+		if count >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	if len(got) != 2 {
+		mu.Unlock()
+		t.Fatalf("got %d webhook notes (%+v), want 2", len(got), got)
+	}
+	if got[1].Title != "2 个智能体需要你：Alpha、Gamma" {
+		title := got[1].Title
+		mu.Unlock()
+		t.Fatalf("summary title = %q, want %q", title, "2 个智能体需要你：Alpha、Gamma")
+	}
+	mu.Unlock()
+
+	// Verify Revoke cancels any pending summary.
+	u2, _ := st.CreateUser(ctx, "carol", "", "x", store.RoleMember)
+	_ = st.SaveUserSettings(ctx, u2.ID, `{"webhook":"`+srv.URL+`/hook"}`)
+	n.SendWithOutcome(ctx, u2.ID, Note{Title: "One", SummaryKind: SummaryNeeds, Tag: "c0"})
+	n.SendWithOutcome(ctx, u2.ID, Note{Title: "Held", Task: "Held", TaskZh: "Held", SummaryKind: SummaryNeeds, Tag: "c1"})
+	n.Revoke(u2.ID)
+	time.Sleep(150 * time.Millisecond)
+	n.mu.Lock()
+	if _, still := n.held[u2.ID]; still {
+		n.mu.Unlock()
+		t.Fatal("revoked user still had held summary")
+	}
+	n.mu.Unlock()
+}
+
+// Fix2 #3: flushHeld keeps items in n.held[userID] while running summaryFilter
+// outside n.mu; a concurrent replacement removes its item from h.items without
+// pushing a phantom "Handled" notification to devices, and the flushed summary
+// omits that item (or is skipped entirely when nothing remains).
+func TestFlushHeldConcurrentReplaceRemovesItemWithoutPushingHandled(t *testing.T) {
+	type hookPayload struct {
+		Title string `json:"title"`
+		URL   string `json:"url"`
+	}
+	var mu sync.Mutex
+	var hooks []hookPayload
+	var pushes atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/hook") {
+			var b hookPayload
+			_ = json.NewDecoder(r.Body).Decode(&b)
+			mu.Lock()
+			hooks = append(hooks, b)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		pushes.Add(1)
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer srv.Close()
+
+	n, st := newTestNotifier(t, Options{
+		ExtraPushHosts:  []string{"127.0.0.1"},
+		WebhookPrefixes: []string{srv.URL + "/hook"},
+		WebhookChinese:  true,
+		LoginValid:      func(context.Context, string) (bool, error) { return true, nil },
+	})
+	n.http.Transport = srv.Client().Transport
+	n.rateMax = 1
+	n.rateWindow = 60 * time.Millisecond
+
+	ctx := context.Background()
+	u, err := st.CreateUser(ctx, "flush-race", "", "x", store.RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateLoginSession(ctx, "live", u.ID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	s := testSubscription(t, srv.URL+"/push")
+	s.UserID, s.LoginHash = u.ID, "live"
+	if _, err := st.SavePushSubscription(ctx, s, 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveUserSettings(ctx, u.ID, `{"webhook":"`+srv.URL+`/hook/a"}`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Part A: two held items (A, B); B is replaced while summaryFilter runs ->
+	// no "Handled" pushed, summary contains only A.
+	filterEntered := make(chan struct{})
+	filterRelease := make(chan struct{})
+	var enteredOnce sync.Once
+	n.SetSummaryFilter(func(_ int64, item SummaryItem) bool {
+		if item.Tag == "t-b" {
+			enteredOnce.Do(func() { close(filterEntered) })
+			<-filterRelease
+		}
+		return true
+	})
+
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Init", TitleZh: "初始", SummaryKind: SummaryNeeds, Tag: "t0"}); out != SendSent {
+		t.Fatalf("t0 outcome = %v, want SendSent", out)
+	}
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Need: A", TitleZh: "需要批准：A", Task: "A", TaskZh: "A", SummaryKind: SummaryNeeds, Tag: "t-a"}); out != SendHeld {
+		t.Fatalf("t-a outcome = %v, want SendHeld", out)
+	}
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Need: B", TitleZh: "需要批准：B", Task: "B", TaskZh: "B", SummaryKind: SummaryNeeds, Tag: "t-b"}); out != SendHeld {
+		t.Fatalf("t-b outcome = %v, want SendHeld", out)
+	}
+
+	select {
+	case <-filterEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("flushHeld did not enter summaryFilter in time")
+	}
+
+	// Replace B while flushHeld is outside n.mu running summaryFilter.
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Handled: B", TitleZh: "已处理：B", Tag: "t-b", Replace: true, Quiet: true}); out != SendDropped {
+		t.Fatalf("replace during flushHeld filter outcome = %v, want SendDropped", out)
+	}
+	close(filterRelease)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		c := len(hooks)
+		mu.Unlock()
+		if c >= 2 && pushes.Load() >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	time.Sleep(60 * time.Millisecond)
+	mu.Lock()
+	if len(hooks) != 2 {
+		t.Fatalf("hooks = %+v, want 2 (initial + summary)", hooks)
+	}
+	if hooks[1].Title != "1 个智能体需要你：A" {
+		t.Fatalf("summary title = %q, want %q", hooks[1].Title, "1 个智能体需要你：A")
+	}
+	mu.Unlock()
+	if p := pushes.Load(); p != 2 {
+		t.Fatalf("device pushes = %d, want 2 (no phantom Handled push)", p)
+	}
+
+	// Part B: single held item removed during summaryFilter -> neither summary
+	// nor "Handled" is pushed.
+	time.Sleep(80 * time.Millisecond) // expire previous rate window
+	mu.Lock()
+	hooks = nil
+	mu.Unlock()
+	pushes.Store(0)
+
+	entered2 := make(chan struct{})
+	release2 := make(chan struct{})
+	var once2 sync.Once
+	n.SetSummaryFilter(func(_ int64, item SummaryItem) bool {
+		if item.Tag == "t-only" {
+			once2.Do(func() { close(entered2) })
+			<-release2
+		}
+		return true
+	})
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Init2", TitleZh: "初始2", SummaryKind: SummaryNeeds, Tag: "t0-2"}); out != SendSent {
+		t.Fatalf("t0-2 outcome = %v, want SendSent", out)
+	}
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Need: Only", TitleZh: "需要批准：Only", Task: "Only", TaskZh: "Only", SummaryKind: SummaryNeeds, Tag: "t-only"}); out != SendHeld {
+		t.Fatalf("t-only outcome = %v, want SendHeld", out)
+	}
+	select {
+	case <-entered2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second flushHeld did not enter summaryFilter in time")
+	}
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Handled: Only", TitleZh: "已处理：Only", Tag: "t-only", Replace: true, Quiet: true}); out != SendDropped {
+		t.Fatalf("replace single item during filter outcome = %v, want SendDropped", out)
+	}
+	close(release2)
+
+	time.Sleep(120 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(hooks) != 1 {
+		t.Fatalf("hooks after removing sole held item during filter = %+v, want 1 (init only)", hooks)
+	}
+	if p := pushes.Load(); p != 1 {
+		t.Fatalf("device pushes after removing sole held item = %d, want 1 (init only)", p)
+	}
+}
+
+// Fix2 #4: When a tag is still held in the pending summary and a replacement
+// arrives with SummaryFailed, it upgrades the held item in place (returns
+// SendHeld without pushing separately) so the summary carries the error and
+// both devices and webhook receive it. A replacement for an already-sent tag
+// still goes through the normal replacement path (SendSent).
+func TestHeldItemUpgradedToFailedShipsInSummaryAndWebhook(t *testing.T) {
+	type hookPayload struct {
+		Title string `json:"title"`
+		URL   string `json:"url"`
+	}
+	var mu sync.Mutex
+	var hooks []hookPayload
+	var pushes atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/hook") {
+			var b hookPayload
+			_ = json.NewDecoder(r.Body).Decode(&b)
+			mu.Lock()
+			hooks = append(hooks, b)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		pushes.Add(1)
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer srv.Close()
+
+	n, st := newTestNotifier(t, Options{
+		ExtraPushHosts:  []string{"127.0.0.1"},
+		WebhookPrefixes: []string{srv.URL + "/hook"},
+		WebhookChinese:  true,
+		LoginValid:      func(context.Context, string) (bool, error) { return true, nil },
+	})
+	n.http.Transport = srv.Client().Transport
+	n.rateMax = 1
+	n.rateWindow = 100 * time.Millisecond
+
+	ctx := context.Background()
+	u, err := st.CreateUser(ctx, "upgrade-fail", "", "x", store.RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateLoginSession(ctx, "live", u.ID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	s := testSubscription(t, srv.URL+"/push")
+	s.UserID, s.LoginHash = u.ID, "live"
+	if _, err := st.SavePushSubscription(ctx, s, 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveUserSettings(ctx, u.ID, `{"webhook":"`+srv.URL+`/hook/a"}`); err != nil {
+		t.Fatal(err)
+	}
+
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "First", TitleZh: "第一", SummaryKind: SummaryNeeds, Tag: "t0"}); out != SendSent {
+		t.Fatalf("t0 outcome = %v, want SendSent", out)
+	}
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Need: A", TitleZh: "需要批准：A", Task: "A", TaskZh: "A", SummaryKind: SummaryNeeds, Tag: "t-a"}); out != SendHeld {
+		t.Fatalf("t-a outcome = %v, want SendHeld", out)
+	}
+	if out := n.SendWithOutcome(ctx, u.ID, Note{Title: "Need: B", TitleZh: "需要批准：B", Task: "B", TaskZh: "B", SummaryKind: SummaryNeeds, Tag: "t-b"}); out != SendHeld {
+		t.Fatalf("t-b outcome = %v, want SendHeld", out)
+	}
+
+	// Upgrade held t-b to SummaryFailed: must stay in summary (SendHeld) and NOT push separately.
+	if out := n.SendWithOutcome(ctx, u.ID, Note{
+		Title: "Stopped with an error: B", TitleZh: "出错停止：B",
+		Task: "B", TaskZh: "B",
+		SummaryKind: SummaryFailed, Tag: "t-b", Replace: true, Quiet: false,
+	}); out != SendHeld {
+		t.Fatalf("upgrade held item to failed outcome = %v, want SendHeld", out)
+	}
+
+	// Wait for summary flush at end of window.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		c := len(hooks)
+		mu.Unlock()
+		if c >= 2 && pushes.Load() >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	time.Sleep(60 * time.Millisecond)
+	mu.Lock()
+	if len(hooks) != 2 {
+		t.Fatalf("hooks = %+v, want 2 (initial + upgraded summary)", hooks)
+	}
+	if hooks[1].Title != "2 个智能体需要你：A、B（出错停止）" || hooks[1].URL != "/agents?group=needs" {
+		t.Fatalf("summary webhook = %+v, want A + B(出错停止)", hooks[1])
+	}
+	mu.Unlock()
+	if p := pushes.Load(); p != 2 {
+		t.Fatalf("device pushes = %d, want 2 (no separate failed replacement push)", p)
+	}
+
+	// Replacing an already-sent tag (not in held) still takes the normal replacement path.
+	if out := n.SendWithOutcome(ctx, u.ID, Note{
+		Title: "Stopped with an error: First", TitleZh: "出错停止：第一",
+		SummaryKind: SummaryFailed, Tag: "t0", Replace: true, Quiet: false,
+	}); out != SendSent {
+		t.Fatalf("replace already-sent tag outcome = %v, want SendSent", out)
+	}
+}
+
+// TestSummaryNoteCarriesTargets verifies that:
+//   - Normal rate-limit summary notes keep deduplicated Targets in the
+//     marshaled push payload;
+//   - Missing URL on any item omits Targets so the client does not wrongly
+//     suppress the summary;
+//   - A 50-target summary whose raw JSON exceeds 4096 bytes drops Targets via
+//     marshalPushPayload so the encrypted Web Push stays within the 4096-byte
+//     limit and delivers cleanly;
+//   - Any oversized note sheds optional fields progressively to stay within
+//     maxPushPayloadBytes.
+func TestSummaryNoteCarriesTargets(t *testing.T) {
+	note := buildSummaryNote([]SummaryItem{
+		{Tag: "t1", URL: "/agents?s=s1&pane=w1%3Ap2", NameEn: "A", NameZh: "A", Kind: SummaryNeeds, Subagent: true},
+		{Tag: "t2", URL: "/agents?s=s1&pane=w1%3Ap3", NameEn: "B", NameZh: "B", Kind: SummaryNeeds, Subagent: true},
+		{Tag: "t3", URL: "/agents?s=s1&pane=w1%3Ap2", NameEn: "A2", NameZh: "A2", Kind: SummaryFailed, Subagent: true},
+	})
+	want := []string{"/agents?s=s1&pane=w1%3Ap2", "/agents?s=s1&pane=w1%3Ap3"}
+	if len(note.Targets) != len(want) || note.Targets[0] != want[0] || note.Targets[1] != want[1] {
+		t.Fatalf("summary Targets = %v, want %v", note.Targets, want)
+	}
+	normalPayload := marshalPushPayload(note)
+	if len(normalPayload) > maxPushPayloadBytes {
+		t.Fatalf("normal summary payload = %d bytes, want <= %d", len(normalPayload), maxPushPayloadBytes)
+	}
+	var decodedNormal Note
+	if err := json.Unmarshal(normalPayload, &decodedNormal); err != nil {
+		t.Fatalf("unmarshal normal payload: %v", err)
+	}
+	if len(decodedNormal.Targets) != 2 {
+		t.Fatalf("normal summary kept Targets = %v, want 2 targets", decodedNormal.Targets)
+	}
+
+	// Missing URL on any item omits Targets so the client will not wrongly suppress.
+	incomplete := buildSummaryNote([]SummaryItem{
+		{Tag: "t1", URL: "/agents?s=s1&pane=w1%3Ap2", NameEn: "A", NameZh: "A", Kind: SummaryNeeds},
+		{Tag: "t2", URL: "", NameEn: "B", NameZh: "B", Kind: SummaryNeeds},
+	})
+	if len(incomplete.Targets) != 0 {
+		t.Fatalf("incomplete summary Targets = %v, want empty", incomplete.Targets)
+	}
+
+	// 50-target summary: raw JSON exceeds 4096 bytes; marshalPushPayload strips
+	// Targets so the payload fits comfortably within maxPushPayloadBytes and
+	// encrypts + delivers end-to-end without error.
+	many := make([]SummaryItem, 50)
+	for i := range many {
+		many[i] = SummaryItem{
+			Tag:      fmt.Sprintf("agent-%02d", i),
+			URL:      fmt.Sprintf("/agents?s=0123456789abcdef0123456789abcdef&pane=workspace-01%%3Apane-%04d", i),
+			NameEn:   fmt.Sprintf("Task %02d", i),
+			NameZh:   fmt.Sprintf("任务 %02d", i),
+			Kind:     SummaryNeeds,
+			Subagent: true,
+		}
+	}
+	bigNote := buildSummaryNote(many)
+	rawBig, _ := json.Marshal(bigNote)
+	if len(rawBig) <= 4096 {
+		t.Fatalf("expected 50-target raw JSON > 4096 bytes to reproduce overflow, got %d", len(rawBig))
+	}
+	safeBig := marshalPushPayload(bigNote)
+	if len(safeBig) > maxPushPayloadBytes {
+		t.Fatalf("safe 50-target payload = %d bytes, want <= %d", len(safeBig), maxPushPayloadBytes)
+	}
+	var decodedBig Note
+	if err := json.Unmarshal(safeBig, &decodedBig); err != nil {
+		t.Fatalf("unmarshal safe big payload: %v", err)
+	}
+	if len(decodedBig.Targets) != 0 {
+		t.Fatalf("oversized summary should strip Targets, got %d", len(decodedBig.Targets))
+	}
+	if decodedBig.Title == "" || decodedBig.URL != "/agents?group=needs" {
+		t.Fatalf("stripped summary lost core fields: %+v", decodedBig)
+	}
+
+	// End-to-end Web Push encryption & delivery of the 50-target summary succeeds.
+	ctx := context.Background()
+	var pushes atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pushes.Add(1)
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer srv.Close()
+	n, st := newTestNotifier(t, Options{
+		ExtraPushHosts: []string{"127.0.0.1"},
+		LoginValid:     func(context.Context, string) (bool, error) { return true, nil },
+		Transport:      srv.Client().Transport,
+	})
+	u, err := st.CreateUser(ctx, "bigsummary", "", "x", store.RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateLoginSession(ctx, "lh", u.ID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	s := testSubscription(t, srv.URL+"/push")
+	s.UserID, s.LoginHash = u.ID, "lh"
+	if _, err := st.SavePushSubscription(ctx, s, 10); err != nil {
+		t.Fatal(err)
+	}
+	if out := n.SendWithOutcome(ctx, u.ID, bigNote); out != SendSent {
+		t.Fatalf("SendWithOutcome(bigNote) = %v, want SendSent", out)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && pushes.Load() < 1 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if pushes.Load() != 1 {
+		t.Fatalf("50-target summary pushes delivered = %d, want 1", pushes.Load())
+	}
+
+	// Any oversized regular note sheds in-page enrichment first, then Actions/Body,
+	// to stay <= maxPushPayloadBytes while preserving core mobile push fields.
+	richOverBudget := Note{
+		Title:    "Approval needed: Build",
+		TitleZh:  "需要批准：Build",
+		Body:     "Claude Code wants to run: go test ./...",
+		BodyZh:   "Claude Code 要运行命令：go test ./...",
+		Host:     "prod-dev-box",
+		Agent:    "Claude Code",
+		Detail:   strings.Repeat("d", 3200),
+		DetailZh: strings.Repeat("摘", 600),
+		At:       1733110000000,
+		URL:      "/agents?s=s1&pane=p1",
+		Tag:      "rich-over",
+		Actions:  []Action{{Action: "1", Title: "Yes", TitleZh: "允许"}},
+		Answer:   "tok-rich",
+		Kind:     "needs",
+	}
+	safeRich := marshalPushPayload(richOverBudget)
+	if len(safeRich) > maxPushPayloadBytes {
+		t.Fatalf("rich over-budget payload = %d bytes, want <= %d", len(safeRich), maxPushPayloadBytes)
+	}
+	var decodedRich Note
+	if err := json.Unmarshal(safeRich, &decodedRich); err != nil {
+		t.Fatalf("unmarshal safeRich: %v", err)
+	}
+	if decodedRich.Detail != "" || decodedRich.DetailZh != "" {
+		t.Fatalf("expected rich detail fields shed first, got detail=%q", decodedRich.Detail)
+	}
+	if decodedRich.Body != richOverBudget.Body || decodedRich.Answer != richOverBudget.Answer || len(decodedRich.Actions) != 1 {
+		t.Fatalf("core push fields/actions must remain intact after shedding enrichment: %+v", decodedRich)
+	}
+
+	hugeNote := Note{
+		Title:   "Approval needed: Build",
+		TitleZh: "需要批准：Build",
+		Body:    strings.Repeat("x", 4000),
+		BodyZh:  strings.Repeat("字", 1500),
+		URL:     "/agents?s=s1&pane=p1",
+		Tag:     "huge",
+		Actions: []Action{{Action: "y", Title: "Approve", TitleZh: "批准"}},
+		Answer:  "tok-123",
+		Kind:    "needs",
+	}
+	safeHuge := marshalPushPayload(hugeNote)
+	if len(safeHuge) > maxPushPayloadBytes {
+		t.Fatalf("huge regular note payload = %d bytes, want <= %d", len(safeHuge), maxPushPayloadBytes)
+	}
+}
+
+// TestAllSkippedDoneDoesNotConsumeQuotaOrBlockFailed covers fix4 item 1:
+//   - Repro A: all-skipped done must not block a subsequent same-tag failed
+//     within minGap, AND even a partially-skipped (sent) done must not block
+//     a subsequent same-tag failed/needs within minGap.
+//   - Repro B: 10 all-skipped done alerts within a minute must not consume the
+//     per-minute rate limit, so a following non-summarizable terminal OSC alert
+//     (Kind="needs", SummaryKind=SummaryNone) is still delivered.
+//   - Partial skip (at least one unfocused device receives the done alert)
+//     still accounts normally against rateMax.
+//   - All-skipped Replace ("handled") still invokes onSkipReplace with seq > 0.
+func TestAllSkippedDoneDoesNotConsumeQuotaOrBlockFailed(t *testing.T) {
+	ctx := context.Background()
+	var hitMu sync.Mutex
+	hits := map[string]int{}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitMu.Lock()
+		hits[r.URL.Path]++
+		hitMu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer srv.Close()
+
+	countOf := func(path string) int {
+		hitMu.Lock()
+		defer hitMu.Unlock()
+		return hits[path]
+	}
+	waitCount := func(path string, want int) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if countOf(path) >= want {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("push count for %s = %d, want >= %d", path, countOf(path), want)
+	}
+
+	n, st := newTestNotifier(t, Options{
+		ExtraPushHosts: []string{"127.0.0.1"},
+		LoginValid:     func(context.Context, string) (bool, error) { return true, nil },
+		Transport:      srv.Client().Transport,
+		RateMax:        10,
+		RateWindow:     time.Minute,
+	})
+
+	u1, err := st.CreateUser(ctx, "all-focused", "", "x", store.RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateLoginSession(ctx, "lh1", u1.ID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	ep1 := srv.URL + "/push/u1-A"
+	hash1 := EndpointHash(ep1)
+	s1 := testSubscription(t, ep1)
+	s1.UserID, s1.LoginHash = u1.ID, "lh1"
+	if _, err := st.SavePushSubscription(ctx, s1, 10); err != nil {
+		t.Fatal(err)
+	}
+
+	// Second user with two devices: A focused, B unfocused (partial skip).
+	u2, err := st.CreateUser(ctx, "partial-focused", "", "x", store.RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateLoginSession(ctx, "lh2a", u2.ID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateLoginSession(ctx, "lh2b", u2.ID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	ep2A := srv.URL + "/push/u2-A"
+	ep2B := srv.URL + "/push/u2-B"
+	hash2A := EndpointHash(ep2A)
+	s2A := testSubscription(t, ep2A)
+	s2A.UserID, s2A.LoginHash = u2.ID, "lh2a"
+	s2B := testSubscription(t, ep2B)
+	s2B.UserID, s2B.LoginHash = u2.ID, "lh2b"
+	if _, err := st.SavePushSubscription(ctx, s2A, 10); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SavePushSubscription(ctx, s2B, 10); err != nil {
+		t.Fatal(err)
+	}
+
+	var skipMu sync.Mutex
+	type skipEvent struct {
+		userID int64
+		hash   string
+		tag    string
+		seq    int64
+	}
+	var skippedReplaces []skipEvent
+	n.SetSkipFocusedSubscription(
+		func(userID int64, endpointHash string) bool {
+			return (userID == u1.ID && endpointHash == hash1) || (userID == u2.ID && endpointHash == hash2A)
+		},
+		func(userID int64, endpointHash, tag string, seq int64) {
+			skipMu.Lock()
+			skippedReplaces = append(skippedReplaces, skipEvent{userID: userID, hash: endpointHash, tag: tag, seq: seq})
+			skipMu.Unlock()
+		},
+	)
+
+	// Repro A (all subscriptions focused): done is dropped before accounting;
+	// immediate same-tag failed is NOT blocked by minGap and delivers to A.
+	if out := n.SendWithOutcome(ctx, u1.ID, Note{
+		Title: "Done: P1", URL: "/agents?s=s1&pane=p1", Tag: "pane-1", Kind: "done",
+	}); out != SendDropped {
+		t.Fatalf("all-skipped done outcome = %v, want SendDropped", out)
+	}
+	if out := n.SendWithOutcome(ctx, u1.ID, Note{
+		Title: "Stopped with an error: P1", URL: "/agents?s=s1&pane=p1", Tag: "pane-1", Kind: "failed", SummaryKind: SummaryFailed,
+	}); out != SendSent {
+		t.Fatalf("same-tag failed after all-skipped done outcome = %v, want SendSent", out)
+	}
+	waitCount("/push/u1-A", 1)
+
+	// Repro B (all subscriptions focused): 10 done alerts on distinct panes
+	// consume ZERO rate-limit quota; subsequent OSC needs alert (SummaryNone)
+	// still delivers instead of being permanently dropped.
+	for i := 0; i < 10; i++ {
+		if out := n.SendWithOutcome(ctx, u1.ID, Note{
+			Title: fmt.Sprintf("Done: %d", i), URL: "/agents?s=s1&pane=p", Tag: fmt.Sprintf("done-%d", i), Kind: "done",
+		}); out != SendDropped {
+			t.Fatalf("all-skipped done #%d outcome = %v, want SendDropped", i, out)
+		}
+	}
+	if out := n.SendWithOutcome(ctx, u1.ID, Note{
+		Title: "Terminal alert", URL: "/t/sess1", Tag: "osc-1", Kind: "needs", SummaryKind: SummaryNone,
+	}); out != SendSent {
+		t.Fatalf("OSC needs after 10 all-skipped dones outcome = %v, want SendSent", out)
+	}
+	waitCount("/push/u1-A", 2)
+
+	// All-skipped Replace ("handled") still returns SendDropped and invokes onSkipReplace with seq > 0.
+	if out := n.SendWithOutcome(ctx, u1.ID, Note{
+		Title: "Handled: P1", URL: "/agents?s=s1&pane=p1", Tag: "pane-1", Kind: "handled", Replace: true, Quiet: true,
+	}); out != SendDropped {
+		t.Fatalf("all-skipped handled outcome = %v, want SendDropped", out)
+	}
+	skipMu.Lock()
+	if len(skippedReplaces) != 1 || skippedReplaces[0].tag != "pane-1" || skippedReplaces[0].hash != hash1 || skippedReplaces[0].seq <= 0 {
+		t.Fatalf("skippedReplaces = %+v, want 1 entry for u1/pane-1 with seq>0", skippedReplaces)
+	}
+	skipMu.Unlock()
+
+	// Partial skip (u2: A focused, B unfocused): done still sends to B and
+	// charges rate-limit quota; same-tag failed immediately after done STILL
+	// passes minGap and reaches both A and B; 10 sent alerts DO hit rateMax.
+	if out := n.SendWithOutcome(ctx, u2.ID, Note{
+		Title: "Done: Shared", URL: "/agents?s=s1&pane=p2", Tag: "u2-p2", Kind: "done",
+	}); out != SendSent {
+		t.Fatalf("partially-skipped done outcome = %v, want SendSent", out)
+	}
+	waitCount("/push/u2-B", 1)
+	if out := n.SendWithOutcome(ctx, u2.ID, Note{
+		Title: "Stopped with an error: Shared", URL: "/agents?s=s1&pane=p2", Tag: "u2-p2", Kind: "failed", SummaryKind: SummaryFailed,
+	}); out != SendSent {
+		t.Fatalf("same-tag failed after sent done outcome = %v, want SendSent", out)
+	}
+	waitCount("/push/u2-A", 1)
+	waitCount("/push/u2-B", 2)
+
+	// Fill remaining 8 slots of rateMax=10 with partially-skipped dones -> 11th is rate-limited.
+	for i := 0; i < 8; i++ {
+		if out := n.SendWithOutcome(ctx, u2.ID, Note{
+			Title: fmt.Sprintf("Done %d", i), URL: "/agents?s=s1&pane=p", Tag: fmt.Sprintf("u2-d-%d", i), Kind: "done",
+		}); out != SendSent {
+			t.Fatalf("partially-skipped done #%d outcome = %v, want SendSent", i, out)
+		}
+	}
+	if out := n.SendWithOutcome(ctx, u2.ID, Note{
+		Title: "Done over limit", URL: "/agents?s=s1&pane=p", Tag: "u2-over", Kind: "done",
+	}); out != SendDropped {
+		t.Fatalf("partially-skipped done past rateMax outcome = %v, want SendDropped", out)
+	}
+}
+
+func TestPushRejectedLogIncludesBodySnippetAndNoSecrets(t *testing.T) {
+	ctx := context.Background()
+	longErr := "VapidPkHashMismatch:\nsecond-line\r\n" + strings.Repeat("Z", 400)
+	doneCh := make(chan struct{}, 1)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, longErr)
+		select {
+		case doneCh <- struct{}{}:
+		default:
+		}
+	}))
+	defer srv.Close()
+
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	var logMu sync.Mutex
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&lockedWriter{mu: &logMu, w: &logBuf}, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	n, err := New(ctx, st, logger, Options{
+		ExtraPushHosts: []string{"127.0.0.1"},
+		LoginValid:     func(context.Context, string) (bool, error) { return true, nil },
+		Transport:      srv.Client().Transport,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(n.Stop)
+
+	u, err := st.CreateUser(ctx, "reject-user", "", "x", store.RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateLoginSession(ctx, "lh-rej", u.ID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	ep := srv.URL + "/push/secret-token-xyz"
+	sub := testSubscription(t, ep)
+	sub.UserID, sub.LoginHash = u.ID, "lh-rej"
+	if _, err := st.SavePushSubscription(ctx, sub, 10); err != nil {
+		t.Fatal(err)
+	}
+
+	secretTitle := "Approval needed: TOPSECRET_PAYLOAD_999"
+	secretBody := "SECRET_BODY_888"
+	if !n.Send(ctx, u.ID, Note{
+		Title: secretTitle,
+		Body:  secretBody,
+		URL:   "/agents?s=s1&pane=w1:p1",
+		Tag:   "herdr-12345678-w1-p1",
+		Kind:  "needs",
+	}) {
+		t.Fatal("Send returned false")
+	}
+
+	select {
+	case <-doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for rejected push")
+	}
+
+	// Wait briefly for pushOne to finish logging after the HTTP handler returned.
+	deadline := time.Now().Add(3 * time.Second)
+	var line string
+	for time.Now().Before(deadline) {
+		logMu.Lock()
+		out := logBuf.String()
+		logMu.Unlock()
+		if strings.Contains(out, "push: rejected") {
+			line = out
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if line == "" {
+		t.Fatal("expected WARN log for push: rejected")
+	}
+	// Single log entry (at most one trailing newline from slog TextHandler).
+	if strings.Count(strings.TrimRight(line, "\n"), "\n") != 0 {
+		t.Fatalf("rejected log must be single-line, got:\n%s", line)
+	}
+	for _, want := range []string{
+		"level=WARN",
+		`msg="push: rejected"`,
+		fmt.Sprintf("user=%d", u.ID),
+		"status=400",
+		"kind=needs",
+		"payload_bytes=",
+		"topic=herdr-12345678-w1-p1",
+		"VapidPkHashMismatch: second-line",
+	} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("rejected log missing %q:\n%s", want, line)
+		}
+	}
+	// Response body snippet is capped at 300 bytes (400 'Z's cannot all appear).
+	if strings.Contains(line, strings.Repeat("Z", 301)) {
+		t.Fatalf("rejected log body exceeded 300 bytes:\n%s", line)
+	}
+	// Must never leak endpoint, subscription keys, VAPID private key, or payload text.
+	for _, forbidden := range []string{ep, "secret-token-xyz", sub.P256dh, sub.Auth, n.vapidPrivate, secretTitle, secretBody} {
+		if forbidden != "" && strings.Contains(line, forbidden) {
+			t.Fatalf("rejected log leaked sensitive value %q:\n%s", forbidden, line)
+		}
+	}
+}
+
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+func TestInPageAlertRateLimitMinGapAndSummary(t *testing.T) {
+	ctx := context.Background()
+	var hitMu sync.Mutex
+	hits := map[string]int{}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitMu.Lock()
+		hits[r.URL.Path]++
+		hitMu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer srv.Close()
+
+	countOf := func(path string) int {
+		hitMu.Lock()
+		defer hitMu.Unlock()
+		return hits[path]
+	}
+
+	n, st := newTestNotifier(t, Options{
+		ExtraPushHosts: []string{"127.0.0.1"},
+		LoginValid:     func(context.Context, string) (bool, error) { return true, nil },
+		Transport:      srv.Client().Transport,
+		RateMax:        3,
+		RateWindow:     120 * time.Millisecond,
+	})
+
+	u, err := st.CreateUser(ctx, "inpage-rl", "", "x", store.RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateLoginSession(ctx, "lh-ip", u.ID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	ep := srv.URL + "/push/focused"
+	hash := EndpointHash(ep)
+	sub := testSubscription(t, ep)
+	sub.UserID, sub.LoginHash = u.ID, "lh-ip"
+	if _, err := st.SavePushSubscription(ctx, sub, 10); err != nil {
+		t.Fatal(err)
+	}
+
+	var inPageMu sync.Mutex
+	var inPage []Note
+	var skippedReplaces []string
+	n.SetSkipFocusedSubscription(
+		func(userID int64, endpointHash string) bool {
+			return userID == u.ID && endpointHash == hash
+		},
+		func(userID int64, endpointHash, tag string, seq int64) {
+			inPageMu.Lock()
+			skippedReplaces = append(skippedReplaces, tag)
+			inPageMu.Unlock()
+		},
+	)
+	n.SetInPageAlert(func(userID int64, note Note) map[string]struct{} {
+		if userID != u.ID {
+			return nil
+		}
+		inPageMu.Lock()
+		inPage = append(inPage, note)
+		inPageMu.Unlock()
+		return map[string]struct{}{hash: {}}
+	})
+
+	waitInPage := func(want int) []Note {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			inPageMu.Lock()
+			nGot := len(inPage)
+			snap := append([]Note(nil), inPage...)
+			inPageMu.Unlock()
+			if nGot >= want {
+				return snap
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		inPageMu.Lock()
+		defer inPageMu.Unlock()
+		t.Fatalf("inPage count = %d, want >= %d", len(inPage), want)
+		return nil
+	}
+
+	// 1. First done alert delivers via inPage while skipping Web Push on focused device.
+	if out := n.SendWithOutcome(ctx, u.ID, Note{
+		Title: "Done: A", URL: "/agents?s=s1&pane=p1", Tag: "pane-1", Kind: "done",
+	}); out != SendSent {
+		t.Fatalf("done #1 outcome = %v, want SendSent", out)
+	}
+	// Duplicate same-tag done within minGap is collapsed (not delivered twice).
+	if out := n.SendWithOutcome(ctx, u.ID, Note{
+		Title: "Done: A again", URL: "/agents?s=s1&pane=p1", Tag: "pane-1", Kind: "done",
+	}); out != SendDropped {
+		t.Fatalf("duplicate same-tag done outcome = %v, want SendDropped", out)
+	}
+	// Same-tag failed immediately after done bypasses minGap and hits both inPage + push.
+	if out := n.SendWithOutcome(ctx, u.ID, Note{
+		Title: "Stopped with an error: A", URL: "/agents?s=s1&pane=p1", Tag: "pane-1", Kind: "failed", SummaryKind: SummaryFailed,
+	}); out != SendSent {
+		t.Fatalf("same-tag failed after done outcome = %v, want SendSent", out)
+	}
+	// Third alert fills rateMax=3.
+	if out := n.SendWithOutcome(ctx, u.ID, Note{
+		Title: "Done: B", URL: "/agents?s=s1&pane=p2", Tag: "pane-2", Kind: "done",
+	}); out != SendSent {
+		t.Fatalf("done #2 outcome = %v, want SendSent", out)
+	}
+	// Fourth done alert exceeds rateMax=3 -> dropped (no spam on inPage either).
+	if out := n.SendWithOutcome(ctx, u.ID, Note{
+		Title: "Done: C over limit", URL: "/agents?s=s1&pane=p3", Tag: "pane-3", Kind: "done",
+	}); out != SendDropped {
+		t.Fatalf("over-limit done outcome = %v, want SendDropped", out)
+	}
+	// Rate-limited needs alert is held and flushed at window end to inPage with targets.
+	if out := n.SendWithOutcome(ctx, u.ID, Note{
+		Title: "Approval needed: D", Task: "D", URL: "/agents?s=s1&pane=p4", Tag: "pane-4", Kind: "needs", SummaryKind: SummaryNeeds,
+	}); out != SendHeld {
+		t.Fatalf("over-limit needs outcome = %v, want SendHeld", out)
+	}
+
+	got := waitInPage(4)
+	if got[0].Kind != "done" || got[1].Kind != "failed" || got[2].Kind != "done" || got[3].Tag != "summary" {
+		t.Fatalf("unexpected inPage sequence: %+v", got)
+	}
+	if len(got[3].Targets) != 1 || got[3].Targets[0] != "/agents?s=s1&pane=p4" {
+		t.Fatalf("summary targets = %v, want [/agents?s=s1&pane=p4]", got[3].Targets)
+	}
+	for i := 1; i < len(got); i++ {
+		if got[i].Seq <= got[i-1].Seq {
+			t.Fatalf("seqs not strictly increasing: %d <= %d", got[i].Seq, got[i-1].Seq)
+		}
+	}
+	// Only failed + summary pushed to focused device (the 2 done alerts skipped push).
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && countOf("/push/focused") < 2 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if gotPush := countOf("/push/focused"); gotPush != 2 {
+		t.Fatalf("focused push count = %d, want 2 (only failed + summary)", gotPush)
+	}
+
+	// Replace:true with Kind:"done" delivers inPage without invoking onSkipReplace;
+	// Replace:true with Kind:"handled" invokes onSkipReplace.
+	if out := n.SendWithOutcome(ctx, u.ID, Note{
+		Title: "Done: Replaced", URL: "/agents?s=s1&pane=p5", Tag: "pane-5", Kind: "done", Replace: true,
+	}); out != SendSent {
+		t.Fatalf("replace done outcome = %v, want SendSent", out)
+	}
+	if out := n.SendWithOutcome(ctx, u.ID, Note{
+		Title: "Handled: Replaced", URL: "/agents?s=s1&pane=p6", Tag: "pane-6", Kind: "handled", Replace: true, Quiet: true,
+	}); out != SendSent {
+		t.Fatalf("replace handled outcome = %v, want SendSent", out)
+	}
+	waitInPage(6)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		inPageMu.Lock()
+		nSkip := len(skippedReplaces)
+		inPageMu.Unlock()
+		if nSkip >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	inPageMu.Lock()
+	if len(skippedReplaces) != 1 || skippedReplaces[0] != "pane-6" {
+		inPageMu.Unlock()
+		t.Fatalf("skippedReplaces = %v, want [pane-6] (must not fire for replace done)", skippedReplaces)
+	}
+	inPageMu.Unlock()
+}
+
+func TestPushGoneAndNotFoundLogInfoAndDeleteSubscription(t *testing.T) {
+	for _, code := range []int{http.StatusNotFound, http.StatusGone} {
+		t.Run(fmt.Sprintf("status_%d", code), func(t *testing.T) {
+			ctx := context.Background()
+			doneCh := make(chan struct{}, 1)
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(code)
+				_, _ = io.WriteString(w, "UNREGISTERED_SUBSCRIPTION_BODY")
+				select {
+				case doneCh <- struct{}{}:
+				default:
+				}
+			}))
+			defer srv.Close()
+
+			st, err := store.OpenMemory()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { st.Close() })
+
+			var logMu sync.Mutex
+			var logBuf bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&lockedWriter{mu: &logMu, w: &logBuf}, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+			n, err := New(ctx, st, logger, Options{
+				ExtraPushHosts: []string{"127.0.0.1"},
+				LoginValid:     func(context.Context, string) (bool, error) { return true, nil },
+				Transport:      srv.Client().Transport,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(n.Stop)
+
+			u, err := st.CreateUser(ctx, fmt.Sprintf("gone-%d", code), "", "x", store.RoleMember)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := st.CreateLoginSession(ctx, "lh-gone", u.ID, "", ""); err != nil {
+				t.Fatal(err)
+			}
+			ep := srv.URL + "/push/dead-endpoint-secret"
+			sub := testSubscription(t, ep)
+			sub.UserID, sub.LoginHash = u.ID, "lh-gone"
+			if _, err := st.SavePushSubscription(ctx, sub, 10); err != nil {
+				t.Fatal(err)
+			}
+
+			secretTitle := "Approval needed: SECRET_TITLE_410"
+			if !n.Send(ctx, u.ID, Note{
+				Title: secretTitle,
+				Body:  "SECRET_BODY_410",
+				URL:   "/agents?s=s1&pane=p1",
+				Tag:   "herdr-dead-p1",
+				Kind:  "needs",
+			}) {
+				t.Fatal("Send returned false")
+			}
+
+			select {
+			case <-doneCh:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for push request")
+			}
+
+			deadline := time.Now().Add(3 * time.Second)
+			var line string
+			for time.Now().Before(deadline) {
+				subs, err := st.PushSubscriptions(ctx, u.ID)
+				logMu.Lock()
+				out := logBuf.String()
+				logMu.Unlock()
+				if err == nil && len(subs) == 0 && strings.Contains(out, "push: subscription gone, deleting") {
+					line = out
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if line == "" {
+				logMu.Lock()
+				got := logBuf.String()
+				logMu.Unlock()
+				t.Fatalf("expected INFO log and deleted subscription for status %d, got log: %q", code, got)
+			}
+			for _, want := range []string{
+				"level=INFO",
+				`msg="push: subscription gone, deleting"`,
+				fmt.Sprintf("user=%d", u.ID),
+				fmt.Sprintf("status=%d", code),
+				"kind=needs",
+			} {
+				if !strings.Contains(line, want) {
+					t.Fatalf("gone log missing %q:\n%s", want, line)
+				}
+			}
+			for _, forbidden := range []string{ep, "dead-endpoint-secret", sub.P256dh, sub.Auth, n.vapidPrivate, secretTitle, "SECRET_BODY_410"} {
+				if forbidden != "" && strings.Contains(line, forbidden) {
+					t.Fatalf("gone log leaked sensitive value %q:\n%s", forbidden, line)
+				}
+			}
+		})
 	}
 }

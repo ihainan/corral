@@ -10,9 +10,9 @@ import (
 	"regexp"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/term"
 )
@@ -42,7 +42,7 @@ func (s *Server) apiConversationReply(w http.ResponseWriter, r *http.Request) {
 func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *term.Session, pane, socket string, outcome, reason *string, release func()) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	res, err := sshx.Exec(ctx, sess.Client(), convoScreenJoinedCommand(sess.Persistence, pane, socket), 512<<10+unwrapMax+64, sshx.ExecOptions{Release: release, Interactive: true, AwaitSlot: 2 * time.Second})
+	res, err := sshx.Exec(ctx, sess.Client(), convoScreenJoinedCommand(sess.CurrentPersistence(), pane, socket), 512<<10+unwrapMax+64, sshx.ExecOptions{Release: release, Interactive: true, AwaitSlot: 2 * time.Second})
 	var shown []byte
 	var joined string
 	if err == nil {
@@ -98,34 +98,65 @@ func gateRefused(err error) bool {
 	return errors.As(err, &e) && (e.Status == 9 || e.Status == 5 || e.Status == exitOwnerUnread || (e.Status >= exitOwnerSubagent && e.Status <= exitOwnerLast))
 }
 
-// replyOK: an answer is a digest and keys (of replyKeys, one to four) or a
-// line of text (not both).
-func replyOK(digest string, keys []string, text string) bool {
+// replyTextCheck validates a reply (a digest plus either 1–4 replyKeys or a
+// single-line text normalized via normalizeSendText). Returns "" as the error
+// code when accepted, or "text_invalid" / "text_too_long" / "bad_request".
+func replyTextCheck(digest string, keys []string, text string) (string, string) {
 	if !hexDigest.MatchString(digest) {
-		return false
+		return "", "bad_request"
 	}
 	switch {
 	case text != "" && len(keys) == 0:
-		return utf8.RuneCountInString(text) <= maxReplyText && utf8.ValidString(text) && !strings.ContainsFunc(text, unicode.IsControl)
-	case text == "" && len(keys) >= 1 && len(keys) <= 4:
-		for _, k := range keys {
-			if !replyKeys[k] {
-				return false
-			}
+		if !utf8.ValidString(text) {
+			return "", "text_invalid"
 		}
-		return true
+		norm := normalizeSendText(text)
+		if strings.TrimSpace(norm) == "" || strings.ContainsAny(norm, "\n\t") {
+			return "", "text_invalid"
+		}
+		if utf8.RuneCountInString(norm) > maxReplyText {
+			return "", "text_too_long"
+		}
+		return norm, ""
+	case text == "" && validReplyKeys(keys):
+		return "", ""
 	}
-	return false
+	return "", "bad_request"
 }
 
-// fillOK: a text to paste into a prompt's row to write in (Fill): the
-// screen answered a digest; one line, of 1 to maxFillText characters, not
-// blank, no control character nor line or paragraph separator (each would
-// end the row, or be a key) — review508.
+// replyOK: an answer is a digest and keys (of replyKeys, one to four) or a
+// line of text (not both).
+func replyOK(digest string, keys []string, text string) bool {
+	_, code := replyTextCheck(digest, keys, text)
+	return code == ""
+}
+
+// fillTextCheck normalizes and validates a text to paste into a prompt's row
+// to write in (Fill): the screen answered a digest; one line, of 1 to
+// maxFillText runes, not blank, no line break or tab after normalizeSendText
+// (each would end the row, or be a key) — review508.
+func fillTextCheck(digest, text string) (string, string) {
+	if !hexDigest.MatchString(digest) {
+		return "", "bad_request"
+	}
+	if !utf8.ValidString(text) {
+		return "", "text_invalid"
+	}
+	norm := normalizeSendText(text)
+	n := utf8.RuneCountInString(norm)
+	if n < 1 || strings.TrimSpace(norm) == "" || strings.ContainsAny(norm, "\n\t") {
+		return "", "text_invalid"
+	}
+	if n > maxFillText {
+		return "", "text_too_long"
+	}
+	return norm, ""
+}
+
+// fillOK reports whether digest and text are accepted by fillTextCheck.
 func fillOK(digest, text string) bool {
-	n := utf8.RuneCountInString(text)
-	return hexDigest.MatchString(digest) && utf8.ValidString(text) && n >= 1 && n <= maxFillText && strings.TrimSpace(text) != "" &&
-		!strings.ContainsFunc(text, func(r rune) bool { return unicode.IsControl(r) || r == '\u2028' || r == '\u2029' })
+	_, code := fillTextCheck(digest, text)
+	return code == ""
 }
 
 const maxFillText = 1000
@@ -152,8 +183,112 @@ func replyPress(mode string, keys []string) []string {
 // id is its server's, of that user on that host; a herdr pane's, its
 // server's (its socket on that host).
 func (s *Server) convoReplyKey(sess *term.Session, pane string) string {
-	if sess.Persistence == "tmux" {
+	if sess.CurrentPersistence() == "tmux" {
 		return fmt.Sprintf("tmux\x00%d\x00%d\x00%s", sess.OwnerID, sess.HostID, pane)
 	}
 	return fmt.Sprintf("herdr\x00%d\x00%d\x00%s\x00%s", sess.OwnerID, sess.HostID, s.herdrSocks.get(sess.ID), pane)
+}
+
+func validReplyKeys(keys []string) bool {
+	if len(keys) == 0 || len(keys) > 9 {
+		return false
+	}
+	for _, k := range keys {
+		if !replyKeys[k] {
+			return false
+		}
+	}
+	if len(keys) <= 4 {
+		return true
+	}
+	// Sequences longer than 4 keys are permitted ONLY for single-direction
+	// arrow navigation followed by enter (for menus with 5–9 choices).
+	if keys[len(keys)-1] != "enter" {
+		return false
+	}
+	dir := keys[0]
+	if dir != "up" && dir != "down" {
+		return false
+	}
+	for _, k := range keys[:len(keys)-1] {
+		if k != dir {
+			return false
+		}
+	}
+	return true
+}
+
+func keysHasEnter(keys []string) bool {
+	for _, k := range keys {
+		if k == "enter" || k == "Enter" {
+			return true
+		}
+	}
+	return false
+}
+
+func isReplyGate(gate string) bool {
+	return strings.HasPrefix(gate, "reply:") ||
+		strings.HasPrefix(gate, "creply:") ||
+		strings.HasPrefix(gate, "preply:") ||
+		strings.HasPrefix(gate, "areply:") ||
+		strings.HasPrefix(gate, "dreply:")
+}
+
+// replyGateWithDigest replaces the digest (and drops any trailing :<hex> target)
+// on a reply gate prefix (reply:, creply:, preply:, areply:, dreply:).
+func replyGateWithDigest(gate, digest string) string {
+	prefix, _, ok := strings.Cut(gate, ":")
+	if !ok {
+		return gate
+	}
+	return prefix + ":" + digest
+}
+
+// stripReplyGateTarget removes any trailing :<hex> menu target from a reply
+// gate, returning "<prefix>:<digest>".
+func stripReplyGateTarget(gate string) string {
+	prefix, rest, ok := strings.Cut(gate, ":")
+	if !ok {
+		return gate
+	}
+	dig, _, _ := strings.Cut(rest, ":")
+	return prefix + ":" + dig
+}
+
+// replyMenuTargetForScreen validates that rawScreen still matches wantDigest
+// and resolves the exact menu target (label + scope when present) that keys
+// will confirm. Fail-closed for every Enter reply across all agents: if the
+// cursor option or target option cannot be read, or if wantChoice from the
+// frontend disagrees with the backend target, refuses with 409 menu_unreadable
+// without sending any keys.
+func replyMenuTargetForScreen(agent string, rawScreen []byte, wantDigest string, keys []string, wantChoice string) (wantTarget, code, msg string, ok bool) {
+	if agent == "devin" {
+		target, c, m, matched := devinReplyMatchesScreen(rawScreen, wantDigest, keys)
+		if !matched {
+			return "", c, m, false
+		}
+		if keysHasEnter(keys) {
+			if target == "" {
+				return "", "menu_unreadable", convo.ErrMenuUnreadable.Error(), false
+			}
+			if strings.TrimSpace(wantChoice) != "" && !convo.MenuChoiceMatchesTarget(wantChoice, target) {
+				return "", "menu_unreadable", convo.ErrMenuUnreadable.Error(), false
+			}
+		}
+		return target, "", "", true
+	}
+	_, curDigest, _ := screenOf(rawScreen)
+	if curDigest != wantDigest {
+		return "", "screen_changed", "the screen changed; look again before answering", false
+	}
+	if len(keys) == 0 || !keysHasEnter(keys) {
+		return "", "", "", true
+	}
+	plain := panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(string(rawScreen)), "")
+	target, err := convo.ResolveMenuEnterTarget(agent, plain, keys, wantChoice)
+	if err != nil || target == "" {
+		return "", "menu_unreadable", convo.ErrMenuUnreadable.Error(), false
+	}
+	return target, "", "", true
 }

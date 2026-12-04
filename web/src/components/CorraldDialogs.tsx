@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Check, Copy } from 'lucide-react'
+import { Check, ChevronRight, Copy, Sparkles } from 'lucide-react'
 import { ApiError, errorText, type Host } from '../api'
 import {
   deleteHostWithOptions,
@@ -278,44 +278,84 @@ export function CorraldChangelogDialog({ currentVersion, onClose }: { currentVer
 
   const lang = getLang()
   const isZh = lang.toLowerCase().startsWith('zh')
+  const linesOf = (entry: NonNullable<CorraldChangelog['entries']>[number]) =>
+    isZh ? (entry.zh?.length ? entry.zh : entry.en) : (entry.en?.length ? entry.en : entry.zh)
   const entries = (data?.entries ?? []).filter((entry) => {
-    const lines = isZh ? (entry.zh?.length ? entry.zh : entry.en) : (entry.en?.length ? entry.en : entry.zh)
+    const lines = linesOf(entry)
     return Array.isArray(lines) && lines.length > 0
   })
+  const latest = entries[0]
+  const older = entries.slice(1)
+  const isCurrentEntry = (entry: (typeof entries)[number], idx: number) =>
+    idx === 0 &&
+    !!data?.current_version &&
+    (entry.version === data.current_version ||
+      entry.version.replace(/^v/, '') === data.current_version.replace(/^v/, '').split('-')[0])
+  const countLabel = (n: number) =>
+    n === 1 ? t('corrald.changelogCountOne') : t('corrald.changelogCount', { n })
 
   return (
-    <Dialog title={t('corrald.changelogTitle')} onClose={onClose} wide hideTitle className="dlg corrald-readme-dialog">
-      <DialogHead title={t('corrald.changelogTitle')} onClose={onClose} />
+    <Dialog title={t('corrald.changelogTitle')} onClose={onClose} wide hideTitle className="dlg corrald-changelog-dialog">
+      <DialogHead
+        title={t('corrald.changelogTitle')}
+        sub={data?.current_version ? t('corrald.changelogSub', { version: data.current_version }) : undefined}
+        icon={<Sparkles size={18} />}
+        tile
+        onClose={onClose}
+      />
       <div className="dlg-body">
         {loading ? (
           <p className="loading">{t('common.loading')}</p>
         ) : failed ? (
           <LoadError onRetry={() => load()} />
-        ) : entries.length === 0 ? (
+        ) : !latest ? (
           <p className="hint">{t('corrald.changelogEmpty')}</p>
         ) : (
           <div className="corrald-changelog">
-            {entries.map((entry, idx) => {
-              const lines = isZh ? (entry.zh?.length ? entry.zh : entry.en) : (entry.en?.length ? entry.en : entry.zh)
-              const isCurrent =
-                idx === 0 &&
-                !!data?.current_version &&
-                (entry.version === data.current_version ||
-                  entry.version.replace(/^v/, '') === data.current_version.replace(/^v/, '').split('-')[0])
-              return (
-                <section className="corrald-changelog-ver" key={entry.version}>
-                  <h3>
-                    <span>{entry.version}</span>
-                    {isCurrent && <span className="corrald-changelog-tag">{t('corrald.changelogCurrent')}</span>}
-                  </h3>
-                  <ul>
-                    {lines.map((line, i) => (
-                      <li key={i}>{line}</li>
-                    ))}
-                  </ul>
-                </section>
-              )
-            })}
+            <section className="corrald-changelog-ver is-latest" key={latest.version}>
+              <div className="corrald-changelog-ver-head">
+                <div className="corrald-changelog-ver-id">
+                  <h3 className="corrald-changelog-ver-num">{latest.version}</h3>
+                  {isCurrentEntry(latest, 0) && (
+                    <span className="corrald-changelog-tag">{t('corrald.changelogCurrent')}</span>
+                  )}
+                </div>
+                <span className="corrald-changelog-count">{countLabel(linesOf(latest).length)}</span>
+              </div>
+              <ul className="corrald-changelog-list">
+                {linesOf(latest).map((line, i) => (
+                  <li key={i}>
+                    <span className="corrald-changelog-dot" aria-hidden="true" />
+                    <span className="corrald-changelog-item-text">{line}</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+            {older.length > 0 && (
+              <div className="corrald-changelog-older">
+                <p className="corrald-changelog-older-label">{t('corrald.changelogOlder')}</p>
+                {older.map((entry) => {
+                  const lines = linesOf(entry)
+                  return (
+                    <details className="corrald-changelog-ver is-older" key={entry.version}>
+                      <summary className="corrald-changelog-summary">
+                        <ChevronRight size={16} className="corrald-changelog-chev" aria-hidden="true" />
+                        <span className="corrald-changelog-ver-num">{entry.version}</span>
+                        <span className="corrald-changelog-count">{countLabel(lines.length)}</span>
+                      </summary>
+                      <ul className="corrald-changelog-list is-older">
+                        {lines.map((line, i) => (
+                          <li key={i}>
+                            <span className="corrald-changelog-dot" aria-hidden="true" />
+                            <span className="corrald-changelog-item-text">{line}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </details>
+                  )
+                })}
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -586,11 +626,13 @@ export function CorraldRemoveAlert({
 export function DeleteHostAlert({
   host,
   codeEnabled,
+  returnFocus,
   onDeleted,
   onClose,
 }: {
   host: Host
   codeEnabled: boolean
+  returnFocus?: () => HTMLElement | null
   onDeleted: () => void
   onClose: () => void
 }) {
@@ -663,6 +705,7 @@ export function DeleteHostAlert({
           title={t('hosts.unreachableTitle', { name: host.name })}
           viewKey="unreachable"
           onClose={onClose}
+          returnFocus={returnFocus}
           live={t('hosts.unreachableBody')}
           actions={[
             { label: copiedCmd ? t('common.copied') : t('corrald.copyCmd'), onClick: () => void copyCmd() },
@@ -694,6 +737,7 @@ export function DeleteHostAlert({
         title={title}
         viewKey={`delete-${outcome.outcome}`}
         onClose={onClose}
+        returnFocus={returnFocus}
         live={body}
         actions={[
           { label: copiedCmd ? t('common.copied') : t('corrald.copyCmd'), onClick: () => void copyCmd() },
@@ -714,6 +758,7 @@ export function DeleteHostAlert({
       viewKey="delete-host"
       onClose={onClose}
       canClose={!busy}
+      returnFocus={returnFocus}
       actions={[
         { label: t('common.cancel'), onClick: onClose, disabled: busy },
         { label: t('common.delete'), tone: 'danger', onClick: () => void submit(), disabled: busy },

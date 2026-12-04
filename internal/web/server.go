@@ -17,11 +17,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ihainan/corral/internal/auth"
 	"github.com/ihainan/corral/internal/config"
 	"github.com/ihainan/corral/internal/corrald/gw"
+	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/netguard"
 	"github.com/ihainan/corral/internal/notify"
 	"github.com/ihainan/corral/internal/perf"
@@ -77,6 +79,7 @@ type Server struct {
 	rewinds                rewindStore      // pending Claude Code in-place rewinds (lost on gateway restart)
 	cxPressed              sync.Map         // convoReplyKey → time.Time: when keys or text last went to a Codex's pane (its title read before, stale)
 	agyPressedMap          sync.Map         // convoReplyKey → time.Time: when keys or text last went to an agy pane (its screen wait check before, stale)
+	dvPressedMap           sync.Map         // convoReplyKey → time.Time: when keys or text last went to a Devin pane (its screen wait check before, stale)
 	agyPanes               sync.Map         // sessID+"\x00"+pane → bool: herdr panes Corral bound to agy (fallback when herdr omits hp.Agent)
 	tmuxCmds               sync.Map         // tmux session id → *cmdProber: commands its Claude Code left running (see convo_tmux_cmds.go)
 	picks                  pendingConns     // connections kept while the user picks what to open
@@ -87,19 +90,27 @@ type Server struct {
 	fwd                    *forwarder
 	code                   codeServers
 	vis                    visibility
-	looks                  paneLooks  // (agents shown on an agents page now: see paneWatched)
-	waitAlerts             waitAlerts // "needs you" alerts shown, to replace when no longer true
+	looks                  paneLooks        // (agents shown on an agents page now: see paneWatched)
+	waitAlerts             waitAlerts       // "needs you" alerts shown, to replace when no longer true
+	notifyWg               sync.WaitGroup   // tracks async notification goroutines spawned by onHerdrTransition
+	closed                 atomic.Bool      // set by Close() so late goroutines never fire notifications after shutdown
+	notifyPrefsCache       notifyPrefsCache // per-user cached notification preferences (invalidated on settings write)
+	herdrAlertMu           sync.Mutex
+	herdrAlertAt           map[string]time.Time // session ID → last agent notification time (for 3s bell dedup)
 	translateFlight        translateFlightState
 	translateClient        *http.Client // test hook; nil uses translateDefaultClient
 	translateClientOnce    sync.Once
 	translateDefaultClient *http.Client
+	adminAuxClient         *http.Client // test hook; nil uses adminAuxDefaultClient
+	adminAuxClientOnce     sync.Once
+	adminAuxDefaultClient  *http.Client
 	complete               completions                                                                                      // the composer's completion listings, per session and folder
 	convos                 convoStates                                                                                      // the conversation view's logs being read, per session
 	subConvos              convoStates                                                                                      // and the logs of subagents opened from them
 	subScans               subScanSeen                                                                                      // what their logs said last (convo_subscan.go)
 	quotaRuns              quotaRuns                                                                                        // when Claude Code was last asked for its quota (convo_quota.go)
 	claudePlan             claudePlanCache                                                                                  // cached Claude Code subscription tier from `claude auth status`
-	agyQuota               agyQuotaPoller                                                                                   // background periodic & stale-while-revalidate Antigravity quota cache
+	agyQuota               agyQuotaCache                                                                                    // on-demand Antigravity quota cache & 15-min throttle (no background polling)
 	codexQuotaSeen         codexQuotaRecorded                                                                               // deduplicates passive Codex rollout quota writes to SQLite
 	devinQuotaSeen         hostThrottle                                                                                     // throttles passive Devin local cache reads per (owner, host)
 	opencodeHostSeen       hostThrottle                                                                                     // deduplicates passive OpenCode host registration in SQLite
@@ -109,6 +120,11 @@ type Server struct {
 	claudeLists            sessionLists                                                                                     // Claude Code's sessions of a folder, as last listed
 	histLocks              histLocks                                                                                        // one reading of a session's input history at a time
 	convoScans             convoScans                                                                                       // scans of a host's processes, shared by its panes for a moment
+	forceRescans           locateThrottle                                                                                   // per-host 10s rate limit for forced full rescans on active Claude miss
+	locateMissLogs         locateMissLogger                                                                                 // per-pane rate limit for herdr Claude locate-miss WARN logs
+	locateNowFn            func() time.Time                                                                                 // optional test clock shared by locate TTL, locating timeout, and throttles
+	afterRevokeInvite      func()                                                                                           // optional test hook called right after RevokeInvite commits, before audit
+	auditExportBusy        atomic.Bool                                                                                      // at most one audit CSV export in flight at a time
 	peers                  peerLocateCache                                                                                  // latest locate scan's live (pid, procStart) -> Corral agent map per session
 	askHook                askHooks                                                                                         // Claude Code's question hook in hosts' settings: changes under way, what was read (askhook.go)
 
@@ -127,7 +143,15 @@ type Server struct {
 	corraldHints        corraldHintTracker
 	corraldNotify       corraldNotifier
 	onCorraldNotifySend func(userID int64, note notify.Note) // test hook, nil in production
+	herdrDist           *herdr.Dist
+	herdrInstall        herdrInstallManager
 	events              *eventHub
+	startedAt           time.Time
+	sysSettings         *systemSettings
+	diskUsage           *diskUsageCache
+
+	loginExpiryMu sync.Mutex
+	loginExpiryCh chan struct{} // closed and replaced whenever login timeouts change
 }
 
 type liveSocket struct {
@@ -155,7 +179,15 @@ func New(d Deps) *Server {
 	s := &Server{cfg: d.Config, store: d.Store, auth: d.Auth, vault: d.Vault, guard: d.Guard, terms: d.Terms,
 		log: d.Log, mux: http.NewServeMux(), static: d.Static, socks: map[int64]map[*liveSocket]struct{}{},
 		pending: map[int64]map[*liveSocket]struct{}{}, herdrSocks: herdrSockets{path: map[string]string{}},
-		notifier: d.Notifier, vis: visibility{seen: map[string]map[*liveSocket]bool{}}, fwd: newForwarder(), files: newSFTPPool(), code: codeServers{jobs: map[[2]int64]*codeJob{}}, perf: perf.New(perf.Options{})}
+		notifier: d.Notifier, vis: visibility{seen: map[string]map[*liveSocket]bool{}}, fwd: newForwarder(), files: newSFTPPool(), code: codeServers{jobs: map[[2]int64]*codeJob{}}, perf: perf.New(perf.Options{}), startedAt: time.Now(),
+		loginExpiryCh: make(chan struct{})}
+	s.sysSettings = newSystemSettings(s.cfg, s.store, s.vault)
+	s.sysSettings.onApply = s.applySystemSettingsSnapshot
+	initSnap := s.sysSettings.snapshot()
+	s.applySystemSettingsSnapshot(context.Background(), initSnap, initSnap, s.sysSettings.hasExplicitSSHMaxSessions())
+	if s.cfg != nil && s.cfg.DataDir != "" {
+		s.diskUsage = newDiskUsageCache(s.cfg.DataDir, s.recordingsDir(), diskUsageDefaultTTL)
+	}
 	s.restores.ctx, s.restores.stop = context.WithCancel(context.Background())
 	s.events = newEventHub(s)
 	s.auth.SetLocalLogin(s.cfg.LocalLogin)
@@ -167,6 +199,9 @@ func New(d Deps) *Server {
 	}
 	if s.notifier != nil {
 		s.notifier.SetBadges(s.agentsWaiting) // (the app icon's number: agents waiting)
+		s.notifier.SetSummaryFilter(s.allowSummaryItem)
+		s.notifier.SetSkipFocusedSubscription(s.events.IsSubscriptionFocused, s.events.BroadcastAlertDismiss)
+		s.notifier.SetInPageAlert(s.events.BroadcastInPageAlert)
 	}
 	s.fwd.wg.Add(1)
 	go s.fwd.reap()
@@ -193,7 +228,9 @@ func New(d Deps) *Server {
 		s.cancelRestores(userID, 0)
 		s.closeUserForwards(userID)
 		s.forgetUserCode(userID)
+		s.forgetUserHerdrInstall(userID)
 		s.corraldHints.forgetUser(userID)
+		s.invalidateNotifyPrefs(userID)
 		if s.notifier != nil {
 			s.notifier.Revoke(userID)
 		}
@@ -221,6 +258,7 @@ func New(d Deps) *Server {
 	}
 	s.perfDaily = newCorraldPerfDaily(s.store, s.log, 0, nil)
 	s.initCorrald()
+	s.initHerdrDist()
 	if s.cfg.DataDir != "" {
 		if err := s.startRecordings(); err != nil {
 			s.log.Error("cannot prepare session recordings; sessions are not recorded", "err", err)
@@ -271,6 +309,7 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /api/me/translate", SignedIn, s.apiGetTranslateConfig)
 	s.handle("PUT /api/me/translate", SignedIn, s.apiPutTranslateConfig)
 	s.handle("POST /api/me/translate/test", SignedIn, s.apiTestTranslateConfig)
+	s.handle("POST /api/me/translate/models", SignedIn, s.apiListUserTranslateModels)
 	s.handle("POST /api/translate/thoughts", SignedIn, s.apiTranslateThoughts)
 	s.handle("GET /api/me/totp", SignedIn, s.apiTOTPStatus)
 	s.handle("POST /api/me/totp/begin", SignedIn, s.apiTOTPBegin)
@@ -286,6 +325,9 @@ func (s *Server) registerRoutes() {
 	s.handle("PUT /api/hosts/{id}", SignedIn, s.apiUpdateHost)
 	s.handle("DELETE /api/hosts/{id}", SignedIn, s.apiDeleteHost)
 	s.handle("GET /api/hosts/{id}/hostkey", SignedIn, s.apiGetHostKey)
+	s.handle("PUT /api/hosts/{id}/install-hints", SignedIn, s.apiSetHostInstallHints)
+	s.handle("GET /api/hosts/{id}/install-herdr", SignedIn, s.apiGetHerdrInstall)
+	s.handle("POST /api/hosts/{id}/install-herdr", SignedIn, s.apiInstallHerdr)
 
 	s.handle("GET /api/credentials", SignedIn, s.apiListCredentials)
 	s.handle("POST /api/credentials", SignedIn, s.apiCreateCredential)
@@ -295,6 +337,7 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /api/sessions", SignedIn, s.apiListSessions)
 	s.handle("POST /api/sessions", SignedIn, s.apiOpenSession)
 	s.handle("PUT /api/sessions/{id}/name", SignedIn, s.apiRenameSession)
+	s.handle("POST /api/sessions/{id}/end", SignedIn, s.apiEndSession)
 	s.handle("DELETE /api/sessions/{id}", SignedIn, s.apiCloseSession)
 	s.handle("GET /api/sessions/{id}/ws", SignedIn, s.apiSessionSocket)
 	s.handle("GET /api/sessions/{id}/pane-ws", SignedIn, s.apiPaneSocket)
@@ -337,6 +380,7 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /api/sessions/{id}/conversation/quota", SignedIn, s.apiConversationQuota)
 	s.handle("GET /api/sessions/{id}/conversation/image", SignedIn, s.apiConversationImage)
 	s.handle("POST /api/sessions/{id}/agents", SignedIn, s.apiNewAgent)
+	s.handle("GET /api/sessions/{id}/agent-models", SignedIn, s.apiAgentModels)
 	s.handle("GET /api/sessions/{id}/agent-sessions", SignedIn, s.apiAgentSessions)
 	s.handle("GET /api/sessions/{id}/claude-sessions", SignedIn, s.apiClaudeSessions)
 	s.handle("GET /api/sessions/{id}/codex-sessions", SignedIn, s.apiCodexSessions)
@@ -361,6 +405,7 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /api/sessions/{id}/files/download", SignedIn, s.apiFilesDownload)
 	s.handle("GET /api/sessions/{id}/files/view", SignedIn, s.apiFilesView)
 	s.handle("GET /api/sessions/{id}/files/text", SignedIn, s.apiFilesText)
+	s.handleWrapped("GET /api/sessions/{id}/files/html", SignedIn, s.htmlPreviewErrors, s.apiFilesHTML)
 	s.handle("POST /api/sessions/{id}/files/upload", SignedIn, s.apiFilesUpload)
 	s.handle("POST /api/sessions/{id}/files/mkdir", SignedIn, s.apiFilesMkdir)
 	s.handle("POST /api/sessions/{id}/files/rename", SignedIn, s.apiFilesRename)
@@ -408,16 +453,31 @@ func (s *Server) registerRoutes() {
 
 	// Admin
 	s.handle("GET /api/admin/users", AdminOnly, s.apiAdminListUsers)
+	s.handle("GET /api/admin/users/{id}", AdminOnly, s.apiAdminGetUser)
 	s.handle("PUT /api/admin/users/{id}", AdminOnly, s.apiAdminUpdateUser)
+	s.handle("DELETE /api/admin/users/{id}", AdminOnly, s.apiAdminDeleteUser)
 	s.handle("POST /api/admin/users/{id}/password", AdminOnly, s.apiAdminResetPassword)
 	s.handle("POST /api/admin/users/{id}/totp/reset", AdminOnly, s.apiAdminResetTOTP)
+	s.handle("POST /api/admin/users/{id}/logout", AdminOnly, s.apiAdminLogoutUser)
 	s.handle("DELETE /api/admin/users/{id}/oidc", AdminOnly, s.apiAdminOIDCUnlink)
 	s.handle("POST /api/admin/users", AdminOnly, s.apiAdminCreateUser)
+	s.handle("GET /api/admin/sessions", AdminOnly, s.apiAdminListSessions)
+	s.handle("POST /api/admin/sessions/{id}/end", AdminOnly, s.apiAdminEndSession)
+	s.handle("GET /api/admin/invites", AdminOnly, s.apiAdminListInvites)
 	s.handle("POST /api/admin/invites", AdminOnly, s.apiAdminCreateInvite)
+	s.handle("POST /api/admin/invites/{id}/revoke", AdminOnly, s.apiAdminRevokeInvite)
 	s.handle("GET /api/admin/audit", AdminOnly, s.apiAdminAudit)
+	s.handle("GET /api/admin/audit/export", AdminOnly, s.apiAdminAuditExport)
 	s.handle("GET /api/admin/perf", AdminOnly, s.apiAdminPerf)
 	s.handle("GET /api/admin/corrald", AdminOnly, s.apiAdminGetCorrald)
 	s.handle("PUT /api/admin/corrald", AdminOnly, s.apiAdminPutCorrald)
+	s.handle("GET /api/admin/security-policy", AdminOnly, s.apiAdminGetSecurityPolicy)
+	s.handle("PUT /api/admin/security-policy", AdminOnly, s.apiAdminPutSecurityPolicy)
+	s.handle("GET /api/admin/settings", AdminOnly, s.apiAdminGetSettings)
+	s.handle("PUT /api/admin/settings", AdminOnly, s.apiAdminPutSettings)
+	s.handle("DELETE /api/admin/settings/{key}", AdminOnly, s.apiAdminResetSetting)
+	s.handle("POST /api/admin/settings/aux-llm/test", AdminOnly, s.apiAdminTestAuxLLM)
+	s.handle("POST /api/admin/settings/aux-llm/models", AdminOnly, s.apiAdminListAuxLLMModels)
 
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
 	s.mux.Handle("/api/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -445,6 +505,12 @@ func (s *Server) handle(pattern string, access Access, h http.HandlerFunc) {
 	s.mux.Handle(pattern, s.guardRequest(access, h))
 }
 
+func (s *Server) handleWrapped(pattern string, access Access, wrap func(http.Handler) http.Handler, h http.HandlerFunc) {
+	method, path, _ := strings.Cut(pattern, " ")
+	s.routes = append(s.routes, Route{Method: method, Pattern: path, Access: access})
+	s.mux.Handle(pattern, wrap(s.guardRequest(access, h)))
+}
+
 // guardRequest applies the cross-site check and the declared access level.
 func (s *Server) guardRequest(access Access, h http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -460,17 +526,32 @@ func (s *Server) guardRequest(access Access, h http.HandlerFunc) http.Handler {
 		if access != Public || r.Method != http.MethodGet {
 			r.Body = http.MaxBytesReader(w, r.Body, s.bodyLimit(r))
 		}
-		u, hash, err := s.auth.Authenticate(r.Context(), s.sessionCookie(r))
+		tok := s.sessionCookie(r)
+		u, hash, err := s.auth.Authenticate(r.Context(), tok)
 		if err == nil {
 			ctx := context.WithValue(r.Context(), userKey, u)
 			ctx = context.WithValue(ctx, loginKey, hash)
 			r = r.WithContext(ctx)
+			if r.Header.Get("Upgrade") == "" {
+				s.syncSessionCookieExpiry(w, r, tok, hash)
+			}
 		}
-		// A password someone else set: only changing it, seeing who one is and
-		// signing out, until it is changed.
-		if err == nil && access != Public && u.MustChangePassword && !mustChangeAllowed[r.Pattern] {
-			writeError(w, http.StatusForbidden, "password_change_required", "choose your own password first")
-			return
+		// Enforce account-setup gates in order: a forced password change runs
+		// before required two-step sign-in so an account needing both never
+		// deadlocks. SSO logins are exempt from require_totp.
+		if err == nil && access != Public {
+			switch s.sessionGate(r.Context(), u, hash) {
+			case "password_change_required":
+				if !mustChangeAllowed[r.Pattern] {
+					writeError(w, http.StatusForbidden, "password_change_required", "choose your own password first")
+					return
+				}
+			case "mfa_required":
+				if !mfaSetupAllowed[r.Pattern] {
+					writeError(w, http.StatusForbidden, "mfa_required", "two-step sign-in is required by your administrator")
+					return
+				}
+			}
 		}
 		switch access {
 		case SignedIn:
@@ -499,9 +580,55 @@ var mustChangeAllowed = map[string]bool{
 	"POST /api/logout":      true,
 }
 
+// The routes a password-signed-in account without TOTP may use while the
+// require_totp security policy is active.
+var mfaSetupAllowed = map[string]bool{
+	"GET /api/me":              true,
+	"POST /api/logout":         true,
+	"GET /api/me/totp":         true,
+	"POST /api/me/totp/begin":  true,
+	"POST /api/me/totp/enable": true,
+}
+
+// sessionGate returns the active setup gate ("password_change_required" or
+// "mfa_required") that blocks a signed-in session from accessing normal APIs,
+// terminals, and forwarded ports. Password change always takes precedence over
+// two-step setup so an account requiring both can complete them in order.
+func (s *Server) sessionGate(ctx context.Context, u *store.User, sessionHash string) string {
+	if u == nil {
+		return ""
+	}
+	if u.MustChangePassword {
+		return "password_change_required"
+	}
+	if s.mfaRequiredFor(ctx, u, sessionHash) {
+		return "mfa_required"
+	}
+	return ""
+}
+
+// mfaRequiredFor reports whether the given signed-in user and login session
+// must set up two-step sign-in before accessing regular endpoints.
+// SSO sessions (recorded in oidc_logins) are exempt.
+func (s *Server) mfaRequiredFor(ctx context.Context, u *store.User, sessionHash string) bool {
+	if u == nil || u.TOTP {
+		return false
+	}
+	pol, err := s.store.SecurityPolicy(ctx)
+	if err != nil || !pol.RequireTOTP {
+		return false
+	}
+	if sessionHash != "" {
+		if _, _, _, isSSO, err := s.store.OIDCLoginOf(ctx, sessionHash); err == nil && isSSO {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) bodyLimit(r *http.Request) int64 {
 	if strings.HasSuffix(r.URL.Path, "/upload") {
-		return s.cfg.UploadMaxBytes + 1<<20
+		return s.sysSettings.UploadMaxBytes() + 1<<20
 	}
 	return 1 << 20
 }
@@ -543,11 +670,110 @@ func (s *Server) sessionCookie(r *http.Request) string {
 	return c.Value
 }
 
+const cookieExpirySyncThreshold = 5 // seconds of drift tolerated before re-issuing Set-Cookie
+
 func (s *Server) setSessionCookie(w http.ResponseWriter, token string) {
+	maxAgeSec := int(s.sysSettings.LoginMaxAge().Seconds())
+	if maxAgeSec < 1 {
+		maxAgeSec = 1
+	}
+	s.setSessionCookieWithMaxAge(w, token, maxAgeSec)
+	if token != "" && s.store != nil {
+		_ = s.store.SetLoginCookieMaxAge(context.Background(), auth.HashToken(token), int64(maxAgeSec))
+	}
+}
+
+func (s *Server) setSessionCookieWithMaxAge(w http.ResponseWriter, token string, maxAgeSeconds int) {
+	if maxAgeSeconds < 1 {
+		maxAgeSeconds = 1
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name: s.cookieName(), Value: token, Path: "/", HttpOnly: true, Secure: s.cfg.SecureCookies(),
-		SameSite: http.SameSiteLaxMode, MaxAge: int(s.cfg.LoginAbsoluteLimit.Seconds()),
+		SameSite: http.SameSiteLaxMode, MaxAge: maxAgeSeconds,
 	})
+}
+
+func (s *Server) notifyLoginTimeoutsChanged() {
+	s.loginExpiryMu.Lock()
+	close(s.loginExpiryCh)
+	s.loginExpiryCh = make(chan struct{})
+	s.loginExpiryMu.Unlock()
+}
+
+func (s *Server) loginTimeoutSignal() <-chan struct{} {
+	s.loginExpiryMu.Lock()
+	ch := s.loginExpiryCh
+	s.loginExpiryMu.Unlock()
+	return ch
+}
+
+// syncSessionCookieExpiry compares the login's current expected absolute expiry
+// (created_at + current login_max_age) against the persisted cookie_expires_at
+// last issued for this login. When they differ by more than a small threshold
+// (e.g. after changing login_max_age, including across gateway restarts), it
+// re-issues Set-Cookie with the remaining lifetime and persists the new expiry.
+// Server-side authentication still enforces shortened lifetimes immediately.
+func (s *Server) syncSessionCookieExpiry(w http.ResponseWriter, r *http.Request, token, hash string) {
+	if token == "" || hash == "" || s.store == nil || s.auth == nil {
+		return
+	}
+	ls, err := s.store.LoginSessionByHash(r.Context(), hash)
+	if err != nil {
+		return
+	}
+	_, maxAge := s.auth.Timeouts()
+	wantExpiresAt := ls.CreatedAt + int64(maxAge.Seconds())
+	rem := wantExpiresAt - s.auth.Now().Unix()
+	if rem < 1 {
+		return
+	}
+	diff := wantExpiresAt - ls.CookieExpiresAt
+	// (Only ever lengthened: a shorter limit is enforced here on every request,
+	// so the browser never needs a shorter cookie — and a slow response that
+	// carried one could otherwise outlive an extension made meanwhile.)
+	if diff <= cookieExpirySyncThreshold {
+		return
+	}
+	s.setSessionCookieWithMaxAge(w, token, int(rem))
+	_ = s.store.SetLoginCookieExpiresAt(r.Context(), hash, wantExpiresAt)
+}
+
+// withDynamicLoginExpiry returns a child context that cancels when the login
+// reaches its current expiry (recalculated dynamically if login_max_age changes
+// while the connection is open).
+func (s *Server) withDynamicLoginExpiry(parent context.Context, hash string) (context.Context, context.CancelFunc, func() bool) {
+	ctx, cancel := context.WithCancel(parent)
+	var expired atomic.Bool
+	go func() {
+		for {
+			sig := s.loginTimeoutSignal()
+			expiry, err := s.auth.LoginExpiry(ctx, hash)
+			if err != nil {
+				if ctx.Err() == nil {
+					expired.Store(true)
+					cancel()
+				}
+				return
+			}
+			rem := expiry.Sub(s.auth.Now())
+			if rem <= 0 {
+				expired.Store(true)
+				cancel()
+				return
+			}
+			wait := min(rem, loginRecheck)
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-sig:
+				timer.Stop()
+			case <-timer.C:
+			}
+		}
+	}()
+	return ctx, cancel, expired.Load
 }
 
 func (s *Server) clearSessionCookie(w http.ResponseWriter) {
@@ -698,16 +924,19 @@ func (s *Server) closeOtherLogins(userID int64, keep string) {
 	}
 }
 
-// closeSockets closes a user's open terminal sockets and cancels connections
-// being set up; with loginHash set, only those of that browser login.
-func (s *Server) closeSockets(userID int64, loginHash string) {
+// closeSockets closes a user's open terminal, watch, pane, and events sockets
+// and cancels in-flight connections/transfers; with loginHash set, only those
+// of that browser login. Returns the number of tracked connections cancelled.
+func (s *Server) closeSockets(userID int64, loginHash string) int {
 	s.picks.dropLogins(userID, func(l string) bool { return loginHash == "" || l == loginHash })
 	s.sockMu.Lock()
 	defer s.sockMu.Unlock()
+	closed := 0
 	for _, set := range []map[*liveSocket]struct{}{s.socks[userID], s.pending[userID]} {
 		for ls := range set {
 			if loginHash == "" || ls.loginHash == loginHash {
 				ls.cancel()
+				closed++
 			}
 		}
 	}
@@ -717,6 +946,7 @@ func (s *Server) closeSockets(userID int64, loginHash string) {
 			s.notifier.RevokeLogin(userID, loginHash)
 		}
 	}
+	return closed
 }
 
 // helpers ------------------------------------------------------------------
@@ -796,13 +1026,20 @@ func pathID(r *http.Request) (int64, bool) {
 	return id, err == nil && id > 0
 }
 
+const auditWriteTimeout = 5 * time.Second
+
+// audit records an already-completed action using a context detached from
+// request cancellation (with a short timeout) so a client disconnecting right
+// after a state change commits cannot drop the audit record.
 func (s *Server) audit(r *http.Request, action, target string, detail map[string]any) {
 	var uid *int64
 	name := ""
 	if u := currentUser(r); u != nil {
 		uid, name = &u.ID, u.Username
 	}
-	if err := s.store.Audit(r.Context(), uid, name, action, target, s.clientIP(r), detail); err != nil {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), auditWriteTimeout)
+	defer cancel()
+	if err := s.store.Audit(ctx, uid, name, action, target, s.clientIP(r), detail); err != nil {
 		s.log.Error("audit write failed", "action", action, "err", err)
 	}
 }
@@ -813,7 +1050,9 @@ func (s *Server) auditAs(r *http.Request, u *store.User, action, target string, 
 	if u != nil {
 		uid, name = &u.ID, u.Username
 	}
-	if err := s.store.Audit(r.Context(), uid, name, action, target, s.clientIP(r), detail); err != nil {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), auditWriteTimeout)
+	defer cancel()
+	if err := s.store.Audit(ctx, uid, name, action, target, s.clientIP(r), detail); err != nil {
 		s.log.Error("audit write failed", "action", action, "err", err)
 	}
 }

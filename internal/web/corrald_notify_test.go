@@ -1274,9 +1274,21 @@ func TestCorraldNotify_DisconnectSettingsAndIndependentSockets(t *testing.T) {
 // covering every non-corrald regression from review p2c-b (items 2, 3, 4, 6, 7).
 func TestNoCorrald_Main41d32f4Parity_P2cbScenarios(t *testing.T) {
 	env := setupCorraldNotifyEnv(t, false)
+	notifyTimingMu.Lock()
 	origDelay := waitScreenDelay
+	origConfirm := waitConfirmDelays
+	origLineage := lineageConfirmWait
 	waitScreenDelay = 80 * time.Millisecond
-	t.Cleanup(func() { waitScreenDelay = origDelay })
+	waitConfirmDelays = []time.Duration{20 * time.Millisecond, 20 * time.Millisecond}
+	lineageConfirmWait = 50 * time.Millisecond
+	notifyTimingMu.Unlock()
+	t.Cleanup(func() {
+		notifyTimingMu.Lock()
+		waitScreenDelay = origDelay
+		waitConfirmDelays = origConfirm
+		lineageConfirmWait = origLineage
+		notifyTimingMu.Unlock()
+	})
 
 	hostRec, err := env.h.store.Host(context.Background(), env.uid, env.hostID)
 	if err != nil {
@@ -1321,7 +1333,7 @@ func TestNoCorrald_Main41d32f4Parity_P2cbScenarios(t *testing.T) {
 	env.h.srv.endSessionAlerts(sessA)
 
 	wh2 := waitWebhook(t, env.webhooks, 3*time.Second)
-	if wh2.Title != "two-sess needs you" || wh2.URL != agentAddress(sessB.ID, "w1:p2") {
+	if wh2.Title != "Waiting for you: two-sess" || wh2.URL != agentAddress(sessB.ID, "w1:p2") {
 		t.Fatalf("p2c-b #2: expected live session B to deliver alert, got %+v", wh2)
 	}
 
@@ -1342,8 +1354,10 @@ func TestNoCorrald_Main41d32f4Parity_P2cbScenarios(t *testing.T) {
 		t.Fatalf("p2c-b #3: expected endSessionAlerts to consume waitAlerts.sent[%q]", wantTagB)
 	}
 
-	// p2c-b #4: blocked->done with bgRunning then bg.setBack replay delivers "finished".
+	// p2c-b #4: blocked->done with bgRunning then bg.setBack replay delivers "Done".
+	notifyTimingMu.Lock()
 	waitScreenDelay = time.Millisecond
+	notifyTimingMu.Unlock()
 	sess4 := startNotifySession(t, env, env.uid, env.hostID, env.hostName, "herdr", "/tmp/herdr-test/p2cb-4.sock")
 	tr4 := herdr.Transition{
 		Pane: herdr.Pane{
@@ -1392,7 +1406,7 @@ func TestNoCorrald_Main41d32f4Parity_P2cbScenarios(t *testing.T) {
 	tr4.From = herdr.StatusWorking
 	env.h.srv.onHerdrTransition(sess4, hostRec, tr4)
 	whFin := waitWebhook(t, env.webhooks, 3*time.Second)
-	if whFin.Title != "bg-legacy finished" || !strings.Contains(whFin.Body, "Subagents completed.") {
+	if whFin.Title != "Done: bg-legacy" || !strings.Contains(whFin.Body, "Subagents completed.") {
 		t.Fatalf("p2c-b #4: expected finished alert on bg.setBack replay, got %+v", whFin)
 	}
 
@@ -1418,7 +1432,7 @@ func TestNoCorrald_Main41d32f4Parity_P2cbScenarios(t *testing.T) {
 	sess6B := startNotifySession(t, env, env.uid, env.hostID, env.hostName, "herdr", sock6)
 	env.h.srv.onHerdrTransition(sess6B, hostRec, tr6)
 	wh6B := waitWebhook(t, env.webhooks, 3*time.Second)
-	if wh6B.Title != "old-herdr needs you" || wh6B.URL != agentAddress(sess6B.ID, "w1:p6") {
+	if wh6B.Title != "Waiting for you: old-herdr" || wh6B.URL != agentAddress(sess6B.ID, "w1:p6") {
 		t.Fatalf("p2c-b #6: fresh session 6B working->blocked must not be swallowed, got %+v", wh6B)
 	}
 

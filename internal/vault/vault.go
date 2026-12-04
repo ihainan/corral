@@ -12,13 +12,25 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
 )
 
+// ErrDecrypt is returned when a sealed secret cannot be decrypted with any
+// master key known to the vault (unknown key id, wrong master key, corrupted
+// ciphertext, or mismatched associated data).
+var ErrDecrypt = errors.New("vault: cannot decrypt secret")
+
+type keyEntry struct {
+	id  string
+	key []byte
+}
+
 type Vault struct {
 	keys    map[string][]byte
+	order   []keyEntry // current first, then older keys in supplied order
 	current string
 }
 
@@ -34,15 +46,45 @@ func New(master []byte, older ...[]byte) (*Vault, error) {
 		return nil, errors.New("vault: master key must be 32 bytes")
 	}
 	v := &Vault{keys: map[string][]byte{}}
-	for _, k := range append(older, master) {
+	add := func(k []byte) error {
+		if len(k) != 32 {
+			return errors.New("vault: master key must be 32 bytes")
+		}
+		cp := make([]byte, 32)
+		copy(cp, k)
+		id := keyID(cp)
+		if _, exists := v.keys[id]; !exists {
+			v.keys[id] = cp
+			v.order = append(v.order, keyEntry{id: id, key: cp})
+		}
+		return nil
+	}
+	if err := add(master); err != nil {
+		return nil, err
+	}
+	v.current = v.order[0].id
+	for _, k := range older {
+		if len(k) == 0 {
+			continue
+		}
 		if len(k) != 32 {
 			return nil, errors.New("vault: master key must be 32 bytes")
 		}
-		v.keys[keyID(k)] = k
+		if subtle.ConstantTimeCompare(master, k) == 1 {
+			return nil, errors.New("vault: previous master key must differ from current master key")
+		}
+		if err := add(k); err != nil {
+			return nil, err
+		}
 	}
-	v.current = keyID(master)
 	return v, nil
 }
+
+// CurrentKeyID returns the identifier of the active master key used by Seal.
+func (v *Vault) CurrentKeyID() string { return v.current }
+
+// IsCurrent reports whether keyID matches the active master key.
+func (v *Vault) IsCurrent(keyID string) bool { return keyID != "" && keyID == v.current }
 
 func keyID(k []byte) string {
 	sum := sha256.Sum256(append([]byte("corral-master-key-id:"), k...))
@@ -51,6 +93,7 @@ func keyID(k []byte) string {
 
 func (v *Vault) Seal(plaintext, aad []byte) (Sealed, error) {
 	dek := make([]byte, 32)
+	defer clear(dek)
 	if _, err := rand.Read(dek); err != nil {
 		return Sealed{}, err
 	}
@@ -66,19 +109,66 @@ func (v *Vault) Seal(plaintext, aad []byte) (Sealed, error) {
 }
 
 func (v *Vault) Open(s Sealed, aad []byte) ([]byte, error) {
-	mk, ok := v.keys[s.KeyID]
-	if !ok {
-		return nil, fmt.Errorf("vault: secret was sealed with unknown master key %s", s.KeyID)
+	// Select the key matching s.KeyID first; if that key does not decrypt the
+	// wrapped DEK (or s.KeyID matches no configured key), fall back to trying
+	// the remaining configured keys in order.
+	unwrapAAD := []byte("dek:" + s.KeyID)
+	var dek []byte
+	var err error
+	for _, e := range v.order {
+		if e.id != s.KeyID {
+			continue
+		}
+		dek, err = gcmOpen(e.key, s.WrappedKey, unwrapAAD)
+		if err == nil {
+			break
+		}
 	}
-	dek, err := gcmOpen(mk, s.WrappedKey, []byte("dek:"+s.KeyID))
-	if err != nil {
-		return nil, errors.New("vault: cannot unwrap data key")
+	if dek == nil {
+		for _, e := range v.order {
+			if e.id == s.KeyID {
+				continue
+			}
+			if d, uerr := gcmOpen(e.key, s.WrappedKey, unwrapAAD); uerr == nil {
+				dek = d
+				break
+			}
+		}
 	}
+	if dek == nil {
+		if _, ok := v.keys[s.KeyID]; !ok {
+			return nil, fmt.Errorf("%w: unknown master key %s", ErrDecrypt, s.KeyID)
+		}
+		return nil, fmt.Errorf("%w: cannot unwrap data key", ErrDecrypt)
+	}
+	defer clear(dek)
 	pt, err := gcmOpen(dek, s.Ciphertext, aad)
 	if err != nil {
-		return nil, errors.New("vault: cannot decrypt secret")
+		return nil, fmt.Errorf("%w: payload mismatch", ErrDecrypt)
 	}
 	return pt, nil
+}
+
+// CanOpen reports whether s can be decrypted under aad without returning
+// plaintext to the caller.
+func (v *Vault) CanOpen(s Sealed, aad []byte) bool {
+	pt, err := v.Open(s, aad)
+	if err != nil {
+		return false
+	}
+	clear(pt)
+	return true
+}
+
+// Rewrap decrypts s under aad and re-seals it under the current master key
+// with a fresh data encryption key. Plaintext is cleared before returning.
+func (v *Vault) Rewrap(s Sealed, aad []byte) (Sealed, error) {
+	pt, err := v.Open(s, aad)
+	if err != nil {
+		return Sealed{}, err
+	}
+	defer clear(pt)
+	return v.Seal(pt, aad)
 }
 
 func gcmSeal(key, plaintext, aad []byte) ([]byte, error) {

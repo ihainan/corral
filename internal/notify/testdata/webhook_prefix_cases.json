@@ -1,0 +1,152 @@
+[
+  {
+    "name": "whole host without trailing slash matches root and subpath",
+    "prefixes": ["https://hooks.example.com"],
+    "url": "https://hooks.example.com/any/path?x=1",
+    "allowed": true
+  },
+  {
+    "name": "host comparison is case insensitive",
+    "prefixes": ["https://api.day.app/"],
+    "url": "https://API.DAY.APP/my-key?group=corral",
+    "allowed": true
+  },
+  {
+    "name": "explicit default port 443 in prefix rejects URL without port",
+    "prefixes": ["https://api.day.app:443/"],
+    "url": "https://api.day.app/my-key",
+    "allowed": false
+  },
+  {
+    "name": "explicit default port 443 in prefix matches URL with explicit 443",
+    "prefixes": ["https://api.day.app:443/"],
+    "url": "https://api.day.app:443/my-key",
+    "allowed": true
+  },
+  {
+    "name": "prefix without port rejects URL with explicit default port 443",
+    "prefixes": ["https://api.day.app/"],
+    "url": "https://api.day.app:443/my-key",
+    "allowed": false
+  },
+  {
+    "name": "explicit default port 80 on http rejects URL without port",
+    "prefixes": ["http://hooks.example.com:80/"],
+    "url": "http://hooks.example.com/hook",
+    "allowed": false
+  },
+  {
+    "name": "explicit default port 80 on http matches URL with explicit 80",
+    "prefixes": ["http://hooks.example.com:80/"],
+    "url": "http://hooks.example.com:80/hook",
+    "allowed": true
+  },
+  {
+    "name": "specific Bark device key prefix without slash matches exact device URL",
+    "prefixes": ["https://api.day.app/my-real-device-key"],
+    "url": "https://api.day.app/my-real-device-key",
+    "allowed": true
+  },
+  {
+    "name": "specific Bark device key prefix with slash matches device URL without slash",
+    "prefixes": ["https://api.day.app/my-real-device-key/"],
+    "url": "https://api.day.app/my-real-device-key",
+    "allowed": true
+  },
+  {
+    "name": "specific Bark device key prefix rejects sibling device key",
+    "prefixes": ["https://api.day.app/my-real-device-key/"],
+    "url": "https://api.day.app/my-real-device-key-2",
+    "allowed": false
+  },
+  {
+    "name": "host prefix spoofing is rejected",
+    "prefixes": ["https://api.day.app/"],
+    "url": "https://api.day.app.evil.example/key",
+    "allowed": false
+  },
+  {
+    "name": "scheme mismatch is rejected",
+    "prefixes": ["https://api.day.app/"],
+    "url": "http://api.day.app/key",
+    "allowed": false
+  },
+  {
+    "name": "userinfo in candidate URL is rejected",
+    "prefixes": ["https://api.day.app/"],
+    "url": "https://user@api.day.app/key",
+    "allowed": false
+  },
+  {
+    "name": "userinfo host confusion is rejected",
+    "prefixes": ["https://api.day.app/"],
+    "url": "https://api.day.app@evil.example/key",
+    "allowed": false
+  },
+  {
+    "name": "path prefix enforces whole segment boundary",
+    "prefixes": ["https://api.example.com:8443/hooks/team"],
+    "url": "https://api.example.com:8443/hooks/teammate",
+    "allowed": false
+  },
+  {
+    "name": "path prefix allows nested segment",
+    "prefixes": ["https://api.example.com:8443/hooks/team"],
+    "url": "https://api.example.com:8443/hooks/team/abc",
+    "allowed": true
+  },
+  {
+    "name": "dot-dot traversal is rejected",
+    "prefixes": ["https://api.example.com:8443/hooks/team"],
+    "url": "https://api.example.com:8443/hooks/team/../../admin",
+    "allowed": false
+  },
+  {
+    "name": "percent-encoded dot-dot traversal is rejected",
+    "prefixes": ["https://api.example.com:8443/hooks/team"],
+    "url": "https://api.example.com:8443/hooks/team/%2e%2e/admin",
+    "allowed": false
+  },
+  {
+    "name": "percent-encoded slash dot-dot traversal is rejected",
+    "prefixes": ["https://api.example.com:8443/hooks/team"],
+    "url": "https://api.example.com:8443/hooks/team%2F..%2Fadmin",
+    "allowed": false
+  },
+  {
+    "name": "non-ASCII prefix matches uppercase percent-encoded candidate path",
+    "prefixes": ["https://hooks.example.com/团队"],
+    "url": "https://hooks.example.com/%E5%9B%A2%E9%98%9F/notify",
+    "allowed": true
+  },
+  {
+    "name": "uppercase percent-encoded prefix matches raw non-ASCII candidate path",
+    "prefixes": ["https://hooks.example.com/%E5%9B%A2%E9%98%9F/"],
+    "url": "https://hooks.example.com/团队/通知",
+    "allowed": true
+  },
+  {
+    "name": "non-ASCII prefix matches raw non-ASCII candidate path",
+    "prefixes": ["https://hooks.example.com/团队/"],
+    "url": "https://hooks.example.com/团队/告警",
+    "allowed": true
+  },
+  {
+    "name": "non-ASCII prefix rejects sibling non-ASCII segment",
+    "prefixes": ["https://hooks.example.com/团队"],
+    "url": "https://hooks.example.com/团队2/告警",
+    "allowed": false
+  },
+  {
+    "name": "non-ASCII prefix rejects lowercase percent-encoded candidate matching Go EscapedPath",
+    "prefixes": ["https://hooks.example.com/团队"],
+    "url": "https://hooks.example.com/%e5%9b%a2%e9%98%9f/notify",
+    "allowed": false
+  },
+  {
+    "name": "mixed lowercase hex and raw non-ASCII falls back to uppercase EscapedPath and matches",
+    "prefixes": ["https://hooks.example.com/团队"],
+    "url": "https://hooks.example.com/%e5%9b%a2%e9%98%9f/通知",
+    "allowed": true
+  }
+]

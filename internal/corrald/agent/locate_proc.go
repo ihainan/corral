@@ -407,6 +407,8 @@ func agentLogCap(agent string) string {
 		return proto.ReadAgentLogsDevin
 	case "agy":
 		return proto.ReadAgentLogsAgy
+	case "pi":
+		return proto.ReadAgentLogsPi
 	default:
 		return proto.ReadAgentLogsClaude
 	}

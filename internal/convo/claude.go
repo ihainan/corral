@@ -2,6 +2,8 @@ package convo
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"html"
 	"regexp"
@@ -73,9 +75,15 @@ type Claude struct {
 	// running: work set going and left to itself (a command in the
 	// background, a subagent on its own), until it is told to have ended;
 	// runOrder keeps them as they were set going.
-	running  map[string]Running
-	resultAt string // the time of the row whose results are being read
-	runOrder []string
+	running    map[string]Running
+	endedCmds  map[string]EndedCmd // finished background commands (metadata only) kept from the log
+	endedOrder []string
+	pendingEnd map[string]pendingEnd    // terminal task_status/TaskStop/untyped notices awaiting start row to classify cmd vs agent
+	bgOut      map[string]bgOutputEntry // latest log-captured output per background task ID
+	resultAt  string                   // the time of the row whose results are being read
+	resultCwd string                   // the cwd of the row whose results are being read
+	lastCwd   string                   // latest cwd observed in the conversation log
+	runOrder  []string
 	// ranOut: told to have ended before what set it going was read (the
 	// log read from its middle, or a notice that came first), with the
 	// line it was told on (ranBefore: in a part of the log before this one).
@@ -163,6 +171,7 @@ type orphan struct {
 	b       claudeBlock
 	account json.RawMessage
 	at      string // (the time of the row it came in)
+	cwd     string // (the cwd of the row it came in)
 }
 
 type toolRef struct {
@@ -327,6 +336,30 @@ func (c *Claude) Running() []Running {
 	return out
 }
 
+// maxEndedCmds bounds how many ended background commands are retained per log.
+const maxEndedCmds = 32
+
+// EndedCmds returns finished background commands observed in the conversation
+// log (in appearance order, excluding any ID currently running).
+func (c *Claude) EndedCmds() []EndedCmd {
+	if len(c.endedOrder) == 0 {
+		return nil
+	}
+	out := make([]EndedCmd, 0, len(c.endedOrder))
+	for _, id := range c.endedOrder {
+		if _, live := c.running[id]; live {
+			continue
+		}
+		if ec, ok := c.endedCmds[id]; ok {
+			out = append(out, ec)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // maxMonitorEvent: of what a Monitor's event said, how much is shown in the
 // conversation (its whole is in its output, and with the agent).
 const maxMonitorEvent = 300
@@ -446,6 +479,9 @@ func (c *Claude) Feed(lines []byte) {
 // Since copies the entries changed after revision rev, in order.
 func (c *Claude) Since(rev int) []Entry { return since(c.entries, rev) }
 
+// LastAssistantReply scans from the tail without copying history.
+func (c *Claude) LastAssistantReply() (AssistantReply, bool) { return lastAssistantReply(c.entries) }
+
 // since copies the entries changed after revision rev, in order.
 func since(entries []*Entry, rev int) []Entry {
 	out := []Entry{}
@@ -521,8 +557,10 @@ func (c *Claude) Prepend(other Parser) {
 	for id, r := range c.orphans {
 		if _, ok := o.tools[id]; ok {
 			o.resultAt = r.at
+			o.resultCwd = r.cwd
 			o.result(r.b, r.account)
 			o.resultAt = ""
+			o.resultCwd = ""
 			delete(c.orphans, id)
 		}
 	}
@@ -547,6 +585,15 @@ func (c *Claude) Prepend(other Parser) {
 			if _, noted := c.ranOut[id]; noted {
 				c.ranOut[id] = 0 // (told before all c read)
 			}
+			if pe, ok := o.pendingEnd[id]; ok {
+				if _, live := c.running[id]; !live {
+					if _, done := c.endedCmds[id]; !done {
+						if _, has := c.pendingEnd[id]; !has {
+							c.notePendingEnd(id, pe)
+						}
+					}
+				}
+			}
 		}
 	}
 	for _, id := range o.runOrder {
@@ -555,14 +602,61 @@ func (c *Claude) Prepend(other Parser) {
 			continue
 		}
 		if _, over := c.ranOut[id]; !there || over {
+			if there {
+				if r.Kind == "cmd" {
+					c.resolveEndedCmd(r)
+				}
+				delete(c.pendingEnd, id)
+			}
 			delete(c.ranOut, id)
 			continue
 		}
 		if _, 已 := c.running[id]; 已 || len(c.running) >= maxRunning {
 			continue
 		}
+		if newer, ok := c.bgOut[id]; ok && newer.text != "" {
+			r.Output, r.OutputCut = newer.text, newer.cut
+		}
 		c.running[id] = r
 		c.runOrder = append([]string{id}, c.runOrder...)
+	}
+	if len(o.endedOrder) > 0 {
+		var earlier []string
+		for _, id := range o.endedOrder {
+			ec, ok := o.endedCmds[id]
+			if !ok {
+				continue
+			}
+			if _, live := c.running[id]; live {
+				continue
+			}
+			if cur, exists := c.endedCmds[id]; exists {
+				c.endedCmds[id] = mergeEndedCmd(cur, ec)
+				continue
+			}
+			if c.endedCmds == nil {
+				c.endedCmds = map[string]EndedCmd{}
+			}
+			c.endedCmds[id] = ec
+			earlier = append(earlier, id)
+		}
+		if len(earlier) > 0 {
+			c.endedOrder = append(earlier, c.endedOrder...)
+			c.trimEndedCmds()
+		}
+	}
+	for id, entry := range o.bgOut {
+		if entry.text == "" {
+			continue
+		}
+		if _, exists := c.bgOut[id]; !exists {
+			if c.bgOut == nil {
+				c.bgOut = map[string]bgOutputEntry{}
+			}
+			if len(c.bgOut) < maxRunning*4 {
+				c.bgOut[id] = entry
+			}
+		}
 	}
 	// What the part before said each subagent was sent off for, and which
 	// it set going again (so that a part before that one does not end or
@@ -798,6 +892,7 @@ type claudeRow struct {
 	LogicalParent    string          `json:"logicalParentUuid"` // (across a compaction, where parentUuid is empty)
 	Retracted        []string        `json:"retractedMessageUuids"`
 	Timestamp        string          `json:"timestamp"`
+	Cwd              string          `json:"cwd"`
 	IsMeta           bool            `json:"isMeta"`
 	IsSidechain      bool            `json:"isSidechain"`
 	IsCompactSummary bool            `json:"isCompactSummary"`
@@ -897,6 +992,8 @@ type claudeRow struct {
 		TaskID       string `json:"taskId"`
 		Status       string `json:"status"`
 		DeltaSummary string `json:"deltaSummary"`
+		Description  string `json:"description"`
+		Timestamp    string `json:"timestamp"`
 		// (goal_status: /goal's condition set, or judged)
 		Met       json.RawMessage `json:"met"`
 		Sentinel  json.RawMessage `json:"sentinel"`
@@ -948,12 +1045,94 @@ type claudeBlock struct {
 	Type      string          `json:"type"`
 	Text      string          `json:"text"`
 	Thinking  string          `json:"thinking"`
+	Signature string          `json:"signature"`
 	ID        string          `json:"id"`
 	Name      string          `json:"name"`
 	Input     json.RawMessage `json:"input"`
 	ToolUseID string          `json:"tool_use_id"`
 	Content   json.RawMessage `json:"content"`
 	IsError   bool            `json:"is_error"`
+}
+
+// ClaudeThinkingTag extracts the thinking-block kind ("narration", "thinking",
+// etc.) from a Claude Code thinking block's base64-encoded protobuf signature:
+// field 2 (length-delimited) -> field 1 (length-delimited) -> field 8 (string).
+// Any missing, malformed, truncated, or unparseable input returns "".
+func ClaudeThinkingTag(sig string) string {
+	sig = strings.TrimSpace(sig)
+	if sig == "" {
+		return ""
+	}
+	b, err := base64.StdEncoding.DecodeString(sig)
+	if err != nil {
+		b, err = base64.RawStdEncoding.DecodeString(strings.TrimRight(sig, "="))
+		if err != nil {
+			return ""
+		}
+	}
+	f2, ok := protoLengthDelimited(b, 2)
+	if !ok {
+		return ""
+	}
+	f1, ok := protoLengthDelimited(f2, 1)
+	if !ok {
+		return ""
+	}
+	f8, ok := protoLengthDelimited(f1, 8)
+	if !ok || !utf8.Valid(f8) {
+		return ""
+	}
+	return string(f8)
+}
+
+// protoLengthDelimited scans a protobuf message for the first length-delimited
+// field with field number want, returning its payload bytes without panicking
+// on truncated, overflowed, or malformed wire input.
+func protoLengthDelimited(b []byte, want uint64) ([]byte, bool) {
+	for len(b) > 0 {
+		tag, n := binary.Uvarint(b)
+		if n <= 0 {
+			return nil, false
+		}
+		b = b[n:]
+		fieldNum := tag >> 3
+		wireType := tag & 7
+		if fieldNum == 0 {
+			return nil, false
+		}
+		switch wireType {
+		case 0: // varint
+			_, n := binary.Uvarint(b)
+			if n <= 0 {
+				return nil, false
+			}
+			b = b[n:]
+		case 1: // 64-bit
+			if len(b) < 8 {
+				return nil, false
+			}
+			b = b[8:]
+		case 2: // length-delimited
+			ln, n := binary.Uvarint(b)
+			if n <= 0 || ln > uint64(len(b)-n) {
+				return nil, false
+			}
+			b = b[n:]
+			val := b[:ln]
+			b = b[ln:]
+			if fieldNum == want {
+				return val, true
+			}
+		case 5: // 32-bit
+			if len(b) < 4 {
+				return nil, false
+			}
+			b = b[4:]
+		default:
+			return nil, false
+		}
+	}
+	return nil, false
 }
 
 func (c *Claude) line(b []byte) {
@@ -1305,6 +1484,12 @@ func (c *Claude) user(r *claudeRow) {
 	if r.IsMeta || isPeerOrigin(r.Origin) {
 		if r.IsMeta {
 			c.imageSources(r)
+			// Some Claude Code builds write "[Request interrupted by user...]" as an
+			// isMeta user row; preserve it as RoleNote so the interrupted marker still shows.
+			if s := strings.TrimSpace(extractClaudeText(r.Message.Content)); strings.HasPrefix(s, "[Request interrupted by user") && strings.HasSuffix(s, "]") && len(s) < 80 {
+				c.add(r, RoleNote, []Part{textPart(KindText, s)})
+				return
+			}
 		}
 		// (Not shown. But one Claude Code sent on its own may be what waited:
 		// another session's message, a scheduled task's prompt, which it
@@ -1329,7 +1514,7 @@ func (c *Claude) user(r *claudeRow) {
 		c.rewound()
 		n, notice := noticeOf(s)
 		if notice {
-			c.ended(n)
+			c.ended(n, r.Timestamp)
 		}
 		if r.IsCompactSummary {
 			c.compacted()
@@ -1394,8 +1579,12 @@ func (c *Claude) user(r *claudeRow) {
 	}
 	var parts, notes []Part
 	pics := 0 // (the pictures of the row so far: which one each is, to be had again, ImageOf)
+	if cwd := strings.TrimSpace(clip(clean(r.Cwd), maxDetail)); cwd != "" {
+		c.lastCwd = cwd
+	}
 	c.resultAt = clip(r.Timestamp, 64)
-	defer func() { c.resultAt = "" }()
+	c.resultCwd = strings.TrimSpace(clip(clean(r.Cwd), maxDetail))
+	defer func() { c.resultAt, c.resultCwd = "", "" }()
 	for _, b := range blocks {
 		switch b.Type {
 		case "tool_result":
@@ -1406,7 +1595,7 @@ func (c *Claude) user(r *claudeRow) {
 			}
 		case "text":
 			if n, notice := noticeOf(b.Text); notice {
-				c.ended(n)
+				c.ended(n, r.Timestamp)
 				if ev := taskEnded(n); ev != nil {
 					notes = append(notes, Part{Kind: KindEvent, Event: ev})
 					continue
@@ -1934,7 +2123,7 @@ func (c *Claude) queued(r *claudeRow) {
 			if n, notice := noticeOf(s); notice {
 				s = n
 			}
-			c.ended(s) // (what it says of work set going: ended, or at it still)
+			c.ended(s, r.Timestamp) // (what it says of work set going: ended, or at it still)
 			if ev := taskEnded(s); ev != nil {
 				c.add(r, RoleNote, []Part{{Kind: KindEvent, Event: ev}})
 				return
@@ -2045,7 +2234,11 @@ func (c *Claude) attached(r *claudeRow) bool {
 		return c.noted(r, "changed", p, "")
 	case "task_status":
 		// What Claude Code says of background work of its own accord.
-		c.taskStatusSaid(a.TaskID, a.Status, a.DeltaSummary)
+		at := a.Timestamp
+		if at == "" {
+			at = r.Timestamp
+		}
+		c.taskStatusSaid(a.TaskID, a.Status, a.DeltaSummary, a.Description, at)
 		return true // (read; nothing of it to show in the thread, the bar says it)
 	case "file", "directory":
 		whole := a.Filename
@@ -2166,6 +2359,9 @@ func (c *Claude) wroteFile(path string) {
 }
 
 func (c *Claude) assistant(r *claudeRow) {
+	if cwd := strings.TrimSpace(clip(clean(r.Cwd), maxDetail)); cwd != "" {
+		c.lastCwd = cwd
+	}
 	if ev := limitOf(r); ev != nil {
 		c.add(r, RoleNote, []Part{{Kind: KindEvent, Event: ev}})
 		return
@@ -2204,7 +2400,11 @@ func (c *Claude) assistant(r *claudeRow) {
 				parts = append(parts, textPart(KindText, b.Text))
 			}
 		case "thinking":
-			if strings.TrimSpace(b.Thinking) != "" {
+			if ClaudeThinkingTag(b.Signature) == "narration" {
+				if t := strings.TrimSpace(b.Thinking); t != "" && t != "(no content)" {
+					parts = append(parts, textPart(KindText, b.Thinking))
+				}
+			} else if strings.TrimSpace(b.Thinking) != "" {
 				parts = append(parts, textPart(KindThinking, b.Thinking))
 			}
 		case "tool_use", "server_tool_use":
@@ -2426,7 +2626,7 @@ func (c *Claude) result(b claudeBlock, account json.RawMessage) {
 			c.orphans = map[string]orphan{}
 		}
 		if len(c.orphans) < maxOrphans && b.ToolUseID != "" {
-			c.orphans[b.ToolUseID] = orphan{b, append(json.RawMessage(nil), account...), c.resultAt}
+			c.orphans[b.ToolUseID] = orphan{b, append(json.RawMessage(nil), account...), c.resultAt, c.resultCwd}
 			if !b.IsError {
 				c.taskSaid(taskOp{orphan: b.ToolUseID})
 			}
@@ -2445,7 +2645,13 @@ func (c *Claude) result(b claudeBlock, account json.RawMessage) {
 	// Work the agent stopped itself has ended, though nothing is sent to
 	// say so (the notice only comes for work that ends of its own accord).
 	if ref.t.Name == "TaskStop" && !b.IsError {
-		c.endRun(clip(ref.t.Detail, maxID))
+		at := c.resultAt
+		if at == "" {
+			at = ref.e.Time
+		}
+		// Do not hardcode Task:"cmd": TaskStop can stop either a background
+		// command or a subagent. Unknown kinds stay pending until start is read.
+		c.finishRun(clip(ref.t.Detail, maxID), at, &Event{Kind: EventTask, Status: "stopped"}, "")
 	}
 	if !b.IsError {
 		ref.t.Add, ref.t.Del = madeLines(ref.t.Name, account, ref.t.Add, ref.t.Del)
@@ -2469,6 +2675,16 @@ func (c *Claude) result(b claudeBlock, account json.RawMessage) {
 			at = ref.e.Time
 		}
 		c.setGoing(ref.t, account, at, text, ref.line)
+		if ref.t.Name == "BashOutput" || ref.t.Name == "TaskOutput" {
+			if structOut := bgAccountOutput(account); structOut != "" {
+				text = structOut
+			}
+			if tid := bgOutputTaskID(ref.t.Detail, account); tid != "" {
+				if out := bgResultOutput(account, text); out != "" {
+					c.noteBgOutput(tid, out)
+				}
+			}
+		}
 		// What a command changed, as Claude Code reports it: the files, each
 		// with its patch. The lines of the turn's changes count them too.
 		if files, more := bashFiles(account); len(files) > 0 {
@@ -2705,6 +2921,26 @@ func (c *Claude) setGoing(t *Tool, account json.RawMessage, at, said string, cal
 	if line, over := c.ranOut[id]; over {
 		delete(c.ranOut, id)
 		if !resumed || line > called {
+			if kind == "cmd" {
+				what := t.Title
+				if what == "" {
+					what = t.Detail
+				}
+				r := Running{ID: id, What: clip(clean(what), maxTitle), Kind: kind, Time: at}
+				var ccut bool
+				r.Cmd, ccut = cut(clean(t.Detail), maxDetail)
+				r.CmdCut = t.detailCut || ccut
+				if cwd := c.resultCwd; cwd != "" {
+					r.Cwd = cwd
+				} else if c.lastCwd != "" {
+					r.Cwd = c.lastCwd
+				}
+				if m := bgOutFile.FindStringSubmatch(said); m != nil {
+					r.Out = clip(clean(m[1]), maxDetail)
+				}
+				c.resolveEndedCmd(r)
+			}
+			delete(c.pendingEnd, id)
 			return
 		}
 	}
@@ -2730,8 +2966,20 @@ func (c *Claude) setGoing(t *Tool, account json.RawMessage, at, said string, cal
 		var ccut bool
 		r.Cmd, ccut = cut(clean(t.Detail), maxDetail)
 		r.CmdCut = t.detailCut || ccut
+		if cwd := c.resultCwd; cwd != "" {
+			r.Cwd = cwd
+		} else if c.lastCwd != "" {
+			r.Cwd = c.lastCwd
+		}
 		if m := bgOutFile.FindStringSubmatch(said); m != nil {
 			r.Out = clip(clean(m[1]), maxDetail)
+		}
+		if initOut := bgAccountOutput(account); initOut != "" {
+			r.Output, r.OutputCut = tailCut(initOut, maxBgOutput)
+			c.noteBgOutput(id, initOut)
+		}
+		if newer, ok := c.bgOut[id]; ok && newer.text != "" {
+			r.Output, r.OutputCut = newer.text, newer.cut
 		}
 	}
 	c.running[id] = r
@@ -2740,12 +2988,14 @@ func (c *Claude) setGoing(t *Tool, account json.RawMessage, at, said string, cal
 
 // ended: what the agent was told of work it set going — that it has ended
 // (a status), or what it said of itself meanwhile (an event).
-func (c *Claude) ended(s string) {
+func (c *Claude) ended(s, at string) {
 	// The file the work writes as it goes is the agent's own, however
 	// Claude Code later reports that file as changed (see attached).
+	outPath := ""
 	if f := taskOutFile.FindStringSubmatch(s); f != nil {
 		if p, _ := cut(clean(strings.TrimSpace(f[1])), maxDetail); p != "" {
 			c.wroteFile(p)
+			outPath = p
 		}
 	}
 	// One notice may be of several at once: a session that ended with work
@@ -2755,13 +3005,33 @@ func (c *Claude) ended(s string) {
 	if ids == nil {
 		return
 	}
-	over := taskStatus.MatchString(s)
+	ev := taskEnded(s)
+	rawStatus := ""
+	if sm := taskStatus.FindStringSubmatch(s); sm != nil {
+		rawStatus = strings.TrimSpace(sm[1])
+	}
+	over := rawStatus != ""
 	var note string
-	if ev := taskEvent.FindStringSubmatch(s); ev != nil {
-		note = clip(clean(strings.TrimSpace(ev[1])), maxTitle)
+	expired := false
+	if evTag := taskEvent.FindStringSubmatch(s); evTag != nil {
+		note = clip(clean(strings.TrimSpace(evTag[1])), maxTitle)
 		// (A Monitor that ran out of time says so as one of its events,
 		// with no status: it is over all the same.)
-		over = over || monitorExpired.MatchString(strings.TrimSpace(ev[1]))
+		expired = monitorExpired.MatchString(strings.TrimSpace(evTag[1]))
+		over = over || expired
+	}
+	if ev == nil && over {
+		st := normalizeTaskStatus(rawStatus)
+		if st == "" {
+			if expired {
+				st = "stopped"
+			} else if sm := taskSummary.FindStringSubmatch(s); sm != nil && strings.Contains(strings.ToLower(sm[1]), "didn't finish") {
+				st = "stopped"
+			} else {
+				st = "done"
+			}
+		}
+		ev = &Event{Kind: EventTask, Status: st}
 	}
 	for _, m := range ids {
 		id := clip(strings.TrimSpace(m[1]), maxID)
@@ -2769,13 +3039,226 @@ func (c *Claude) ended(s string) {
 			continue
 		}
 		if over {
-			c.endRun(id)
+			c.finishRun(id, at, ev, outPath)
 			continue
 		}
 		if r, ok := c.running[id]; ok && note != "" {
 			r.Note = note
 			c.running[id] = r
 		}
+	}
+}
+
+type pendingEnd struct {
+	status  string
+	endedAt string
+	code    *int
+	out     string
+	what    string
+}
+
+func normalizeTaskStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "failed", "error":
+		return "failed"
+	case "stopped", "killed", "cancelled", "canceled":
+		return "stopped"
+	case "completed", "finished", "done":
+		return "done"
+	default:
+		return ""
+	}
+}
+
+func cloneIntPtr(p *int) *int {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func mergeEndedCmd(cur, earlier EndedCmd) EndedCmd {
+	if cur.What == "" || (cur.Cmd != "" && cur.What == cur.Cmd && earlier.What != "" && earlier.What != earlier.Cmd) {
+		if earlier.What != "" {
+			cur.What = earlier.What
+		}
+	}
+	if cur.Time == "" {
+		cur.Time = earlier.Time
+	}
+	if cur.EndedAt == "" {
+		cur.EndedAt = earlier.EndedAt
+	}
+	if cur.Status == "" {
+		cur.Status = earlier.Status
+	}
+	if cur.Code == nil && earlier.Code != nil {
+		cur.Code = cloneIntPtr(earlier.Code)
+	}
+	if cur.Cmd == "" || (cur.CmdCut && earlier.Cmd != "" && !earlier.CmdCut) {
+		cur.Cmd = earlier.Cmd
+		cur.CmdCut = earlier.CmdCut
+	}
+	if cur.Cwd == "" {
+		cur.Cwd = earlier.Cwd
+	}
+	if cur.Out == "" {
+		cur.Out = earlier.Out
+	}
+	return cur
+}
+
+func (c *Claude) trimEndedCmds() {
+	for len(c.endedOrder) > maxEndedCmds {
+		drop := c.endedOrder[0]
+		c.endedOrder = c.endedOrder[1:]
+		delete(c.endedCmds, drop)
+	}
+}
+
+func (c *Claude) recordEndedCmd(ec EndedCmd) {
+	if ec.ID == "" {
+		return
+	}
+	if c.endedCmds == nil {
+		c.endedCmds = map[string]EndedCmd{}
+	}
+	if cur, exists := c.endedCmds[ec.ID]; exists {
+		c.endedCmds[ec.ID] = mergeEndedCmd(cur, ec)
+		return
+	}
+	c.endedCmds[ec.ID] = ec
+	c.endedOrder = append(c.endedOrder, ec.ID)
+	c.trimEndedCmds()
+}
+
+func (c *Claude) notePendingEnd(id string, pe pendingEnd) {
+	if id == "" {
+		return
+	}
+	if c.pendingEnd == nil {
+		c.pendingEnd = map[string]pendingEnd{}
+	}
+	if cur, exists := c.pendingEnd[id]; exists {
+		if cur.status == "" {
+			cur.status = pe.status
+		}
+		if cur.endedAt == "" {
+			cur.endedAt = pe.endedAt
+		}
+		if cur.code == nil && pe.code != nil {
+			cur.code = cloneIntPtr(pe.code)
+		}
+		if cur.out == "" {
+			cur.out = pe.out
+		}
+		if cur.what == "" {
+			cur.what = pe.what
+		}
+		c.pendingEnd[id] = cur
+		return
+	}
+	if len(c.pendingEnd) >= maxRunning*4 {
+		for k := range c.pendingEnd {
+			delete(c.pendingEnd, k)
+			break
+		}
+	}
+	c.pendingEnd[id] = pe
+}
+
+func (c *Claude) resolveEndedCmd(r Running) {
+	if r.ID == "" || r.Kind != "cmd" {
+		return
+	}
+	earlier := EndedCmd{
+		ID:     r.ID,
+		What:   r.What,
+		Time:   r.Time,
+		Cmd:    r.Cmd,
+		CmdCut: r.CmdCut,
+		Cwd:    r.Cwd,
+		Out:    r.Out,
+	}
+	if cur, ok := c.endedCmds[r.ID]; ok {
+		c.endedCmds[r.ID] = mergeEndedCmd(cur, earlier)
+		return
+	}
+	if pe, ok := c.pendingEnd[r.ID]; ok {
+		ec := earlier
+		ec.EndedAt = pe.endedAt
+		ec.Status = pe.status
+		if ec.Status == "" {
+			ec.Status = "done"
+		}
+		ec.Code = cloneIntPtr(pe.code)
+		if ec.Out == "" && pe.out != "" {
+			ec.Out = pe.out
+		}
+		if ec.What == "" && pe.what != "" {
+			ec.What = pe.what
+		}
+		c.recordEndedCmd(ec)
+	}
+}
+
+func (c *Claude) finishRun(id, at string, ev *Event, outPath string) {
+	if id == "" {
+		return
+	}
+	r, wasLive := c.running[id]
+	c.endRun(id)
+	if wasLive {
+		delete(c.pendingEnd, id)
+		if r.Kind != "cmd" {
+			return
+		}
+		ec := EndedCmd{
+			ID:      r.ID,
+			What:    r.What,
+			Time:    r.Time,
+			EndedAt: at,
+			Status:  "done",
+			Cmd:     r.Cmd,
+			CmdCut:  r.CmdCut,
+			Cwd:     r.Cwd,
+			Out:     r.Out,
+		}
+		if ec.Out == "" && outPath != "" {
+			ec.Out = outPath
+		}
+		if ev != nil && (ev.Status == "done" || ev.Status == "failed" || ev.Status == "stopped") {
+			ec.Status = ev.Status
+			ec.Code = cloneIntPtr(ev.Code)
+			if ec.What == "" && ev.Text != "" {
+				ec.What = ev.Text
+			}
+		}
+		c.recordEndedCmd(ec)
+		return
+	}
+	if ev != nil && (ev.Task == "cmd" || ev.Task == "monitor") && (ev.Status == "done" || ev.Status == "failed" || ev.Status == "stopped") {
+		delete(c.pendingEnd, id)
+		ec := EndedCmd{
+			ID:      id,
+			What:    ev.Text,
+			EndedAt: at,
+			Status:  ev.Status,
+			Code:    cloneIntPtr(ev.Code),
+			Out:     outPath,
+		}
+		c.recordEndedCmd(ec)
+		return
+	}
+	if ev != nil && ev.Task == "" && (ev.Status == "done" || ev.Status == "failed" || ev.Status == "stopped") {
+		c.notePendingEnd(id, pendingEnd{
+			status:  ev.Status,
+			endedAt: at,
+			code:    cloneIntPtr(ev.Code),
+			out:     outPath,
+			what:    ev.Text,
+		})
 	}
 }
 
@@ -2825,23 +3308,125 @@ func (c *Claude) endRun(id string) {
 	c.runOrder = slices.DeleteFunc(c.runOrder, func(x string) bool { return x == id })
 }
 
-// taskSaid takes in what Claude Code says of a background task of its own
+// taskStatusSaid takes in what Claude Code says of a background task of its own
 // accord (a "task_status" attachment): that it has ended, or what it has
 // said of itself since. Without this, work the agent stopped itself stays
 // on the list as going for as long as the conversation is read.
-func (c *Claude) taskStatusSaid(id, status, note string) {
+func (c *Claude) taskStatusSaid(id, status, note, desc, at string) {
 	id = clip(id, maxID)
 	if id == "" {
 		return
 	}
 	if status != "" && status != "running" && status != "pending" {
-		c.endRun(id)
+		st := normalizeTaskStatus(status)
+		if st == "" {
+			st = "done"
+		}
+		c.finishRun(id, at, &Event{Kind: EventTask, Status: st, Text: clip(clean(strings.TrimSpace(desc)), maxTitle)}, "")
 		return
 	}
 	if r, ok := c.running[id]; ok && note != "" {
 		r.Note = clip(clean(strings.TrimSpace(note)), maxTitle)
 		c.running[id] = r
 	}
+}
+
+type bgOutputEntry struct {
+	text string
+	cut  bool
+}
+
+var bgOutputTag = regexp.MustCompile(`(?s)<output>(.*?)</output>`)
+
+func (c *Claude) noteBgOutput(id, raw string) {
+	id = clip(strings.TrimSpace(id), maxID)
+	text := strings.TrimSpace(clean(raw))
+	if id == "" || text == "" {
+		return
+	}
+	clipped, truncated := tailCut(text, maxBgOutput)
+	entry := bgOutputEntry{text: clipped, cut: truncated}
+	if c.bgOut == nil {
+		c.bgOut = map[string]bgOutputEntry{}
+	}
+	if _, exists := c.bgOut[id]; exists || len(c.bgOut) < maxRunning*4 {
+		c.bgOut[id] = entry
+	}
+	if r, ok := c.running[id]; ok && r.Kind == "cmd" {
+		r.Output, r.OutputCut = entry.text, entry.cut
+		c.running[id] = r
+	}
+}
+
+func bgOutputTaskID(detail string, account json.RawMessage) string {
+	if id := clip(strings.TrimSpace(detail), maxID); id != "" {
+		return id
+	}
+	if len(account) == 0 {
+		return ""
+	}
+	var a struct {
+		BashID  string `json:"bash_id"`
+		TaskID  string `json:"task_id"`
+		ShellID string `json:"shell_id"`
+		Task    struct {
+			TaskID string `json:"task_id"`
+			ID     string `json:"id"`
+		} `json:"task"`
+	}
+	if json.Unmarshal(account, &a) != nil {
+		return ""
+	}
+	for _, s := range []string{a.BashID, a.TaskID, a.ShellID, a.Task.TaskID, a.Task.ID} {
+		if id := clip(strings.TrimSpace(s), maxID); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+func bgAccountOutput(account json.RawMessage) string {
+	if len(account) == 0 {
+		return ""
+	}
+	var a struct {
+		Stdout string `json:"stdout"`
+		Stderr string `json:"stderr"`
+		Output string `json:"output"`
+		Task   struct {
+			Output string `json:"output"`
+		} `json:"task"`
+	}
+	if json.Unmarshal(account, &a) != nil {
+		return ""
+	}
+	var parts []string
+	if s := strings.TrimSpace(clean(a.Stdout)); s != "" {
+		parts = append(parts, s)
+	}
+	if s := strings.TrimSpace(clean(a.Stderr)); s != "" {
+		parts = append(parts, s)
+	}
+	if len(parts) > 0 {
+		return strings.Join(parts, "\n")
+	}
+	if s := strings.TrimSpace(clean(a.Output)); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(clean(a.Task.Output)); s != "" {
+		return s
+	}
+	return ""
+}
+
+func bgResultOutput(account json.RawMessage, fallback string) string {
+	if out := bgAccountOutput(account); out != "" {
+		return out
+	}
+	if m := bgOutputTag.FindStringSubmatch(fallback); m != nil {
+		return strings.TrimSpace(clean(m[1]))
+	}
+	return strings.TrimSpace(clean(fallback))
 }
 
 // handbackReport: the report a subagent handed back, as Claude Code keeps
@@ -3221,6 +3806,11 @@ func taskEnded(s string) *Event {
 		return nil
 	}
 	ev := &Event{Kind: EventTask, Task: map[string]string{"Background command": "cmd", "Agent": "agent", "Monitor": "monitor"}[m[1]]}
+	if idm := taskID.FindStringSubmatch(t); idm != nil {
+		if id := clip(strings.TrimSpace(idm[1]), maxID); id != "" && !strings.HasPrefix(id, "__orphan_summary") {
+			ev.TaskID = id
+		}
+	}
 	how := m[3]
 	switch {
 	case taskDone.MatchString(how):
@@ -3445,6 +4035,8 @@ func toolInput(name string, raw json.RawMessage) (title, detail, old, new string
 		return d(str("description")), cmd, "", "", cut
 	case "TaskStop":
 		return "", d(str("task_id")), "", "", false
+	case "BashOutput", "TaskOutput":
+		return "", d(told(in, "bash_id", "task_id", "shell_id")), "", "", false
 	case "Artifact":
 		// Which of the tool's doings it is (publishing, when it does not say).
 		act := str("action")

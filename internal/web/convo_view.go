@@ -79,6 +79,24 @@ END { exit !(count > 0) }
 // (Words are matched with spaces taken out, across the lines they wrap to
 // in a narrow pane.)
 func claudeOwner(screen string, after bool) string {
+	return claudeOwnerFor(screen, after, "")
+}
+
+// claudeOwnerFor is claudeOwner with the message text being sent (want).
+// Only when after is true and want begins with "!" (Claude Code's shell mode:
+// the prompt switches from "❯" to "!" with "! for shell mode" or "paste again
+// to expand" in the footer) does it accept a shell-mode input box — and only
+// when the box's squeezed contents match want or hold a folded paste
+// placeholder ("! [Pasted text #N +M lines]") whose line count matches want.
+// Any other message (or after=false) still refuses a shell-mode input box.
+func claudeOwnerFor(screen string, after bool, want string) string {
+	bang := after && strings.HasPrefix(want, "!")
+	wantSq := ""
+	wantNL := 0
+	if bang {
+		wantSq = claudeBoxSqueeze(want)
+		wantNL = strings.Count(strings.TrimRight(strings.ReplaceAll(want, "\r", ""), "\n"), "\n")
+	}
 	// (As the awk reads it: a CR only at a line's end taken off; blank, a
 	// line of spaces, tabs and no-break spaces only — review551-3.)
 	lines := strings.Split(screen, "\n")
@@ -90,7 +108,9 @@ func claudeOwner(screen string, after bool) string {
 		n--
 	}
 	for i := n - 1; i >= 1; i-- {
-		if !ownerPrompt.MatchString(lines[i]) || !ownerRule.MatchString(lines[i-1]) {
+		isMain := ownerPrompt.MatchString(lines[i])
+		isShell := !isMain && ownerShellPrompt.MatchString(lines[i])
+		if (!isMain && !isShell) || !ownerRule.MatchString(lines[i-1]) {
 			continue
 		}
 		end := -1
@@ -104,6 +124,10 @@ func claudeOwner(screen string, after bool) string {
 			continue
 		}
 		foot := lines[end+1 : n]
+		said := ownerSqueeze(strings.Join(foot, ""))
+		if isShell && !ownerShellFooter(said) {
+			continue
+		}
 		for _, l := range foot {
 			if ownerOtherMain.MatchString(l) {
 				return "subagent"
@@ -117,13 +141,12 @@ func claudeOwner(screen string, after bool) string {
 		// elsewhere. The list's rows are left out of the count of status
 		// lines only: many subagents are no dialog.)
 		agents := ownerAgents(foot)
-		said := ownerSqueeze(strings.Join(foot, ""))
 		// (A ❯ on a row of the list where the box's own status line is drawn
 		// over it: where it was last clicked or tapped (a mouse-reporting
 		// terminal), not the list's cursor — that one takes the status line's
 		// place with its keys. Read as the cursor, it refused every message
 		// once main's row had been tapped to go back to it — agent-view.md.)
-		hover := ownerBoxStatus(foot, agents)
+		hover := ownerBoxStatus(foot, agents) || (isShell && ownerShellFootLine(ownerKeysLine(foot, agents)))
 		for k, l := range foot {
 			if ownerListCursor.MatchString(l) && !(hover && agents[k]) {
 				return "list"
@@ -150,6 +173,26 @@ func claudeOwner(screen string, after bool) string {
 			return "none"
 		}
 		if other > ownerFoot {
+			return "none"
+		}
+		if isShell {
+			if !bang {
+				return "none"
+			}
+			var box strings.Builder
+			for j := i; j < end; j++ {
+				box.WriteString(ownerSqueeze(lines[j]))
+			}
+			got := box.String()
+			if got == wantSq {
+				return "main"
+			}
+			if m := ownerShellPasted.FindStringSubmatch(got); m != nil {
+				pn, _ := strconv.Atoi(m[1])
+				if wantNL > 0 && (pn == wantNL || pn == wantNL+1) {
+					return "main"
+				}
+			}
 			return "none"
 		}
 		// (The list showing main as the one shown ("● main"): the box is the
@@ -352,18 +395,38 @@ func boxDigest(screen string) string {
 }
 
 // claudeBoxAwk is boxDigest's words on the host (the hashing: sha256sum).
+// When invoked with -v bang=1 (after pasting a "!" shell-mode command), it
+// also reads a "!" shell-mode box (with "! for shell mode" in its footer),
+// prefixing "\t!" so pasted()/taken() can tell it apart from any normal ❯ box.
 var claudeBoxAwk = strings.ReplaceAll(`function isrule(s) { sub(/^[ \t]*/, "", s); return index(s, "────────") == 1 || index(s, "━━━━━━━━") == 1 }
 function isprompt(s) { sub(/^[ \t]*/, "", s); return index(s, "❯") == 1 }
+function isshellprompt(s) { sub(/^[ \t]*/, "", s); return s ~ /^!([ \t]|NBSP|$)/ }
 function squeeze(s) { gsub(/[ \t]/, "", s); gsub(/NBSP/, "", s); return s }
 { sub(/\r$/, ""); L[NR] = $0 }
 END {
   for (i = NR; i >= 2; i--) {
-    if (!isprompt(L[i]) || !isrule(L[i-1])) continue
+    sh = 0
+    if (isprompt(L[i])) {
+    } else if (bang == 1 && isshellprompt(L[i])) {
+      sh = 1
+    } else continue
+    if (!isrule(L[i-1])) continue
     e = 0
     for (j = i + 1; j <= NR; j++) if (isrule(L[j])) { e = j; break }
     if (!e) continue
+    if (sh) {
+      f = ""
+      for (j = e + 1; j <= NR; j++) f = f squeeze(L[j])
+      if (!index(f, "!forshellmode") && !index(f, "pasteagaintoexpand")) continue
+    }
     b = ""
-    for (j = i; j < e; j++) { t = L[j]; if (j == i) sub(/^[ \t]*❯/, "", t); gsub(/NBSP/, " ", t); gsub(/[ \t]+/, " ", t); sub(/^ /, "", t); sub(/ $/, "", t); b = (j == i) ? t : b "\n" t }
+    for (j = i; j < e; j++) {
+      t = L[j]
+      if (j == i) { if (sh) sub(/^[ \t]*!/, "", t); else sub(/^[ \t]*❯/, "", t) }
+      gsub(/NBSP/, " ", t); gsub(/[ \t]+/, " ", t); sub(/^ /, "", t); sub(/ $/, "", t)
+      if (j == i && sh) t = "\t!" t
+      b = (j == i) ? t : b "\n" t
+    }
     print b; exit
   }
 }`, "NBSP", "\u00a0")
@@ -381,22 +444,66 @@ func ownerSqueeze(s string) string {
 	}, s)
 }
 
+func claudeBoxSqueeze(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == ' ' || r == '\t' || r == '\r' || r == '\n' || r == '\u00a0' {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+func ownerShellFooter(said string) bool {
+	return strings.Contains(said, "!forshellmode") || strings.Contains(said, "pasteagaintoexpand")
+}
+
+func ownerShellFootLine(l string) bool {
+	sq := ownerSqueeze(l)
+	return strings.HasPrefix(sq, "!forshellmode") || strings.HasPrefix(sq, "pasteagaintoexpand")
+}
+
 var (
-	ownerRule       = regexp.MustCompile(`^[ \t]*(?:[─]{8}|[━]{8})`)
-	ownerPrompt     = regexp.MustCompile(`^[ \t]*❯`)
-	ownerOtherMain  = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?◯ main(?:[ \t]|$)`)
-	ownerListCursor = regexp.MustCompile(`^[ \t]*❯[ \t]+[◯●] `)
-	ownerAgentRow   = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?[◯●] [^ \t]+(?:[ \t][ \t]+.*|[ \t]*)$`)
-	ownerMainRow    = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?[◯●] main[ \t]*$`)
-	ownerChoice     = regexp.MustCompile(`^[ \t]*\d+\.[ \t]`)
+	ownerRule        = regexp.MustCompile(`^[ \t]*(?:[─]{8}|[━]{8})`)
+	ownerPrompt      = regexp.MustCompile(`^[ \t]*❯`)
+	ownerShellPrompt = regexp.MustCompile(`^[ \t]*!(?:[ \t\x{00a0}]|$)`)
+	ownerShellPasted = regexp.MustCompile(`^!\[Pastedtext#[0-9]+\+([0-9]+)lines?\]$`)
+	ownerOtherMain   = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?◯ main(?:[ \t]|$)`)
+	ownerListCursor  = regexp.MustCompile(`^[ \t]*❯[ \t]+[◯●] `)
+	ownerAgentRow    = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?[◯●] [^ \t]+(?:[ \t][ \t]+.*|[ \t]*)$`)
+	ownerMainRow     = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?[◯●] main[ \t]*$`)
+	ownerChoice      = regexp.MustCompile(`^[ \t]*\d+\.[ \t]`)
 )
 
 // claudeOwnerAwk is claudeOwner as an awk program (POSIX: busybox's, mawk,
-// gawk; any locale): the screen on its input, after=1 for "after", the
-// owner printed. (Its characters as bytes: ❯ ◯ ● ─ ━ ↑ ↓, and the no-break
-// space put in by the gateway, NBSP below.)
-var claudeOwnerAwk = strings.ReplaceAll(`function isrule(s) { sub(/^[ \t]*/, "", s); return index(s, "────────") == 1 || index(s, "━━━━━━━━") == 1 }
+// gawk; any locale): the screen on its input, after=1 for "after", optional
+// haswant=1 with want-file as ARGV[1] and "-" as ARGV[2] (for "!" shell mode
+// matching without -v backslash expansion), the owner printed. (Its characters
+// as bytes: ❯ ◯ ● ─ ━ ↑ ↓, and the no-break space put in by the gateway,
+// NBSP below.)
+var claudeOwnerAwk = strings.ReplaceAll(`BEGIN {
+  bang = 0; want = ""; wnl = 0
+  if (haswant == 1 && ARGC > 1) {
+    wf = ARGV[1]; ARGV[1] = ""
+    first = 1; wtot = 0; wlast = 0
+    while ((getline wl < wf) > 0) {
+      wtot++
+      gsub(/\r/, "", wl)
+      if (wl != "") wlast = wtot
+      if (first) {
+        if (substr(wl, 1, 1) == "!") bang = 1
+        first = 0
+      }
+      want = want squeeze(wl)
+    }
+    close(wf)
+    if (wlast > 1) wnl = wlast - 1
+  }
+  if (after != 1) bang = 0
+}
+function isrule(s) { sub(/^[ \t]*/, "", s); return index(s, "────────") == 1 || index(s, "━━━━━━━━") == 1 }
 function isprompt(s) { sub(/^[ \t]*/, "", s); return index(s, "❯") == 1 }
+function isshellprompt(s) { sub(/^[ \t]*/, "", s); return s ~ /^!([ \t]|NBSP|$)/ }
+function isshellfoot(f) { return index(f, "!forshellmode") || index(f, "pasteagaintoexpand") }
 function squeeze(s) { gsub(/[ \t]/, "", s); gsub(/NBSP/, "", s); return s }
 function agentrow(s) { return s ~ /^[ \t]*(❯[ \t]+)?(◯|●) [^ \t]+([ \t][ \t]+.*|[ \t]*)$/ }
 function mainrow(s) { return s ~ /^[ \t]*(❯[ \t]+)?(◯|●) main[ \t]*$/ }
@@ -407,10 +514,18 @@ END {
   n = NR
   while (n > 0 && squeeze(L[n]) == "") n--
   for (i = n; i >= 2; i--) {
-    if (!isprompt(L[i]) || !isrule(L[i-1])) continue
+    shbox = 0
+    if (isprompt(L[i])) {
+    } else if (isshellprompt(L[i])) {
+      shbox = 1
+    } else continue
+    if (!isrule(L[i-1])) continue
     e = 0
     for (j = i + 1; j <= n; j++) if (isrule(L[j])) { e = j; break }
     if (!e) continue
+    f = ""
+    for (j = e + 1; j <= n; j++) f = f squeeze(L[j])
+    if (shbox && !isshellfoot(f)) continue
     for (j = e + 1; j <= n; j++) if (L[j] ~ /^[ \t]*(❯[ \t]+)?◯ main([ \t]|$)/) { print "subagent"; exit }
     for (j = e + 1; j <= n; j++) A[j] = 0
     j = e + 1
@@ -423,13 +538,11 @@ END {
     }
     hv = 0; kl = ""
     for (j = e + 1; j <= n; j++) {
-      if (A[j]) { hv = modeline(kl); break }
+      if (A[j]) { hv = modeline(kl) || (shbox && (index(squeeze(kl), "!forshellmode") == 1 || index(squeeze(kl), "pasteagaintoexpand") == 1)); break }
       if (squeeze(L[j]) != "") kl = L[j]
     }
-    f = ""
     for (j = e + 1; j <= n; j++) {
       if (L[j] ~ /^[ \t]*❯[ \t]+(◯|●) / && !(hv && A[j])) { print "list"; exit }
-      f = f squeeze(L[j])
     }
     if (index(f, "↑/↓toselect")) { print "list"; exit }
     if (index(f, "entertoreturn")) { print "sessions"; exit }
@@ -440,6 +553,20 @@ END {
     }
     if (index(f, "Esctocancel") || index(f, "Entertoselect") || index(f, "Entertoconfirm")) { print "none"; exit }
     if (other > FOOT) { print "none"; exit }
+    if (shbox) {
+      if (!bang) { print "none"; exit }
+      b = ""
+      for (j = i; j < e; j++) b = b squeeze(L[j])
+      if (b == want) { print "main"; exit }
+      if (b ~ /^!\[Pastedtext#[0-9]+\+[0-9]+lines?\]$/) {
+        pn = b
+        sub(/^!\[Pastedtext#[0-9]+\+/, "", pn)
+        sub(/lines?\]$/, "", pn)
+        pn = pn + 0
+        if (wnl > 0 && (pn == wnl || pn == wnl + 1)) { print "main"; exit }
+      }
+      print "none"; exit
+    }
     sh = 0
     for (j = e + 1; j <= n; j++) if (A[j] && mainrow(L[j]) && L[j] ~ /●/) sh = 1
     if (after != 1 && !sh) {

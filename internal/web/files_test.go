@@ -854,13 +854,38 @@ func TestCodexTmuxNamedNowInteractiveAndBusy(t *testing.T) {
 	}
 
 	// 3) At 9/9 full cap, interactive codexTmuxNamedNow MUST return sshx.ErrBusy.
+	// Wait explicitly until the previous sshx.Exec's deferred release() has
+	// returned its Aux slot to the ledger (7/9) before acquiring the last 2
+	// slots, so neither the acquire nor the subsequent 9/9 check races with it.
+	waitInUse := func(want int, what string) bool {
+		deadline := time.Now().Add(2 * time.Second)
+		for sshx.SessionInUse(sess.Client()) != want {
+			if time.Now().After(deadline) {
+				t.Errorf("timed out waiting for %s slot release: inUse=%d, want %d", what, sshx.SessionInUse(sess.Client()), want)
+				return false
+			}
+			time.Sleep(time.Millisecond)
+		}
+		return true
+	}
+	if !waitInUse(7, "codexTmuxNamedNow") {
+		t.FailNow()
+	}
 	extra := make([]func(), 0, 2)
+	t.Cleanup(func() {
+		for _, rel := range extra {
+			rel()
+		}
+	})
 	for range 2 {
 		rel, err := sshx.AcquireSession(context.Background(), sess.Client(), sshx.SessionSFTP, true, 0)
 		if err != nil {
 			t.Fatalf("fill last 2 sftp: %v", err)
 		}
 		extra = append(extra, rel)
+	}
+	if got := sshx.SessionInUse(sess.Client()); got != 9 {
+		t.Fatalf("ledger count before busy codexTmuxNamedNow = %d, want 9", got)
 	}
 	frontBusy := *proc
 	ok, err = h.srv.codexTmuxNamedNow(context.Background(), sess, &frontBusy, located, true)
@@ -873,6 +898,7 @@ func TestCodexTmuxNamedNowInteractiveAndBusy(t *testing.T) {
 	for _, rel := range extra {
 		rel()
 	}
+	extra = nil
 	var (
 		hookHeld    []func()
 		namedCalled bool
@@ -882,13 +908,8 @@ func TestCodexTmuxNamedNowInteractiveAndBusy(t *testing.T) {
 		// Wait explicitly until locate's deferred release() has returned its Aux
 		// slot to the ledger (7/9) before acquiring the last 2 slots, so locate
 		// cannot release a slot after we fill to 9/9.
-		deadline := time.Now().Add(2 * time.Second)
-		for sshx.SessionInUse(sess.Client()) != 7 {
-			if time.Now().After(deadline) {
-				t.Errorf("timed out waiting for locate slot release: inUse=%d, want 7", sshx.SessionInUse(sess.Client()))
-				return
-			}
-			time.Sleep(time.Millisecond)
+		if !waitInUse(7, "locate") {
+			return
 		}
 		for range 2 {
 			rel, aerr := sshx.AcquireSession(context.Background(), sess.Client(), sshx.SessionSFTP, true, 0)

@@ -150,6 +150,7 @@ func parseModelPicker(screen string) modelPicker {
 			rows[i].opt.at = false
 		}
 	}
+	var defaultCurrentDesc string
 	for _, r := range rows {
 		o := r.opt
 		// A plain-text read has lost whether the pane broke a line within
@@ -161,10 +162,56 @@ func parseModelPicker(screen string) modelPicker {
 		o.Desc = strings.Join(r.parts, " ")
 		if strings.HasPrefix(o.Label, "Default") || o.Label == "More models" ||
 			strings.ContainsAny(o.Label, "…") || o.Label == "" || len(o.Label) > 64 {
+			if strings.HasPrefix(o.Label, "Default") && o.Current && o.Desc != "" {
+				defaultCurrentDesc = o.Desc
+			}
 			p.opts = append(p.opts, modelOpt{N: o.N, at: o.at})
 			continue
 		}
 		p.opts = append(p.opts, o)
+	}
+	// When the active choice is "Default (recommended) ✔  Sonnet 5.5 · ...",
+	// transfer Current to the corresponding offered model row so the UI marks
+	// the actually running model in the list.
+	if defaultCurrentDesc != "" {
+		hasCur := false
+		for _, o := range p.opts {
+			if o.Label != "" && o.Current {
+				hasCur = true
+				break
+			}
+		}
+		if !hasCur {
+			want := defaultCurrentDesc
+			if i := strings.IndexRune(want, '·'); i > 0 {
+				want = want[:i]
+			}
+			want, _ = splitClaudeModelAndEffort(want)
+			wantBase := want
+			if i := strings.Index(wantBase, " ("); i > 0 {
+				wantBase = strings.TrimSpace(wantBase[:i])
+			}
+			matched := -1
+			for i, o := range p.opts {
+				if o.Label == "" {
+					continue
+				}
+				if strings.EqualFold(o.Label, want) {
+					matched = i
+					break
+				}
+				oBase := o.Label
+				if j := strings.Index(oBase, " ("); j > 0 {
+					oBase = strings.TrimSpace(oBase[:j])
+				}
+				if matched < 0 && wantBase != "" && strings.EqualFold(oBase, wantBase) {
+					matched = i
+				}
+			}
+			if matched >= 0 {
+				p.opts[matched].Current = true
+			}
+		}
 	}
 	p.ok = len(p.opts) > 0
 	return p
@@ -957,7 +1004,7 @@ func (s *Server) convoModel(w http.ResponseWriter, ctx context.Context, sess *te
 			press = []string{} // (none: the screen only)
 		}
 		for _, k := range keys {
-			if sess.Persistence == "herdr" {
+			if sess.CurrentPersistence() == "herdr" {
 				press = append(press, modelKeys[k][0])
 			} else {
 				press = append(press, modelKeys[k][1])
@@ -981,7 +1028,7 @@ func (s *Server) convoModel(w http.ResponseWriter, ctx context.Context, sess *te
 		// busy connection refuses immediately rather than pressing against a stale picker state.
 		outBytes, err := s.runGated(ctx, sess, gatedReq{
 			Gate:    gate,
-			Mode:    sess.Persistence,
+			Mode:    sess.CurrentPersistence(),
 			Session: sess.CurrentTmuxSession(),
 			Pane:    pane,
 			Socket:  socket,
@@ -1011,7 +1058,7 @@ func (s *Server) convoModel(w http.ResponseWriter, ctx context.Context, sess *te
 	}
 	// (Codex's: the screen whole and its digest; keys pressed only on it.)
 	look := func() (string, string, error) {
-		if sess.Persistence == "herdr" && socket != "" {
+		if sess.CurrentPersistence() == "herdr" && socket != "" {
 			if c, derr := herdr.DialWait(ctx, sess.Client(), socket, 2*time.Second); derr == nil {
 				text, rerr := c.ReadPaneSource(ctx, pane, "visible", 0)
 				c.Close()
@@ -1022,7 +1069,7 @@ func (s *Server) convoModel(w http.ResponseWriter, ctx context.Context, sess *te
 			}
 		}
 		running.Add(1)
-		res, err := sshx.Exec(ctx, sess.Client(), convoScreenCommand(sess.Persistence, pane, socket), 512<<10, sshx.ExecOptions{Release: running.Done, Interactive: true, AwaitSlot: 2 * time.Second})
+		res, err := sshx.Exec(ctx, sess.Client(), convoScreenCommand(sess.CurrentPersistence(), pane, socket), 512<<10, sshx.ExecOptions{Release: running.Done, Interactive: true, AwaitSlot: 2 * time.Second})
 		if err != nil {
 			return "", "", err
 		}
@@ -1036,7 +1083,7 @@ func (s *Server) convoModel(w http.ResponseWriter, ctx context.Context, sess *te
 			lctx, lcancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
 			defer lcancel()
 			running.Add(1)
-			res, err := sshx.Exec(lctx, sess.Client(), convoScreenCommand(sess.Persistence, pane, socket), 512<<10, sshx.ExecOptions{Release: running.Done, Interactive: true, AwaitSlot: 2 * time.Second})
+			res, err := sshx.Exec(lctx, sess.Client(), convoScreenCommand(sess.CurrentPersistence(), pane, socket), 512<<10, sshx.ExecOptions{Release: running.Done, Interactive: true, AwaitSlot: 2 * time.Second})
 			if err != nil {
 				return "", "", err
 			}
@@ -1083,8 +1130,12 @@ func (s *Server) convoModel(w http.ResponseWriter, ctx context.Context, sess *te
 			noteOffered(procKey, opts, time.Now())
 			noteOffered(kinKey, opts, time.Now())
 			if rows, jerr := json.Marshal(opts); jerr == nil {
-				if perr := s.store.PutModelList(context.WithoutCancel(ctx), kinKey, time.Now().Unix(), rows); perr != nil {
+				nowUnix := time.Now().Unix()
+				if perr := s.store.PutModelList(context.WithoutCancel(ctx), kinKey, nowUnix, rows); perr != nil {
 					slog.Warn("model list: not kept in the store", "session", sess.ID, "err", perr)
+				}
+				if sess.HostID > 0 {
+					_ = s.store.PutModelList(context.WithoutCancel(ctx), claudeHostModelStoreKey(sess.HostID), nowUnix, rows)
 				}
 			}
 			lineListMu.Unlock()
@@ -1120,11 +1171,28 @@ func (s *Server) convoModel(w http.ResponseWriter, ctx context.Context, sess *te
 	case err == nil:
 		*outcome = "typed"
 		if target == "" {
+			for _, o := range opts {
+				if o.Current && o.Label != "" {
+					s.rememberFreshModel(sess, pane, pid, start, sid, o.Label, "")
+					break
+				}
+			}
 			writeJSON(w, http.StatusOK, map[string]any{"models": opts, "restored": restored, "restore_failed": restoreFailed})
 		} else {
-			res := map[string]any{"ok": true, "model": target, "restored": restored, "restore_failed": restoreFailed}
-			if effort != "" {
-				res["effort"] = effort
+			chosenModel := target
+			chosenEffort := effort
+			if codex && len(opts) == 1 {
+				if opts[0].Label != "" {
+					chosenModel = opts[0].Label
+				}
+				if opts[0].Desc != "" {
+					chosenEffort = opts[0].Desc
+				}
+			}
+			s.rememberFreshModel(sess, pane, pid, start, sid, chosenModel, chosenEffort)
+			res := map[string]any{"ok": true, "model": chosenModel, "restored": restored, "restore_failed": restoreFailed}
+			if chosenEffort != "" {
+				res["effort"] = chosenEffort
 			}
 			writeJSON(w, http.StatusOK, res)
 		}

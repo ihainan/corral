@@ -44,6 +44,8 @@ func herdrAgentKind(agent string, agyPane bool) string {
 		return "codex"
 	case isOpenCodeAgent(agent):
 		return "opencode"
+	case isDevinAgent(agent):
+		return "devin"
 	default:
 		return "claude"
 	}
@@ -192,6 +194,25 @@ func inspectScreenBlocker(agent, ansiScreen string, waiting bool) screenBlocker 
 			return screenBlocker{Code: "no_input"}
 		}
 
+	case "devin":
+		switch err := devinIdleInput(norm); {
+		case err == nil:
+			if waiting {
+				return screenBlocker{Code: "agent_waiting"}
+			}
+			return screenBlocker{}
+		case errors.Is(err, errDraft):
+			return screenBlocker{Code: "draft"}
+		case errors.Is(err, errDevinAsks):
+			return screenBlocker{Code: "agent_waiting"}
+		case errors.Is(err, errDevinPicker):
+			return screenBlocker{Code: "picker"}
+		case errors.Is(err, errBusyAgent):
+			return screenBlocker{}
+		default:
+			return screenBlocker{Code: "no_input"}
+		}
+
 	default:
 		return screenBlocker{}
 	}
@@ -211,7 +232,7 @@ func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess
 			release()
 		}()
 	}()
-	res, err := sshx.Exec(ctx, sess.Client(), convoColorScreenCommand(sess.Persistence, pane, socket), 512<<10, sshx.ExecOptions{Release: held.Done, Interactive: true, AwaitSlot: 2 * time.Second})
+	res, err := sshx.Exec(ctx, sess.Client(), convoColorScreenCommand(sess.CurrentPersistence(), pane, socket), 512<<10, sshx.ExecOptions{Release: held.Done, Interactive: true, AwaitSlot: 2 * time.Second})
 	if err != nil {
 		if errors.Is(err, sshx.ErrBusy) {
 			*outcome, *reason = "refused", "ssh_channels_busy"
@@ -290,7 +311,7 @@ func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess
 	if action == "clear" {
 		keys = []string{"ctrl+c"}
 	}
-	if sess.Persistence == "tmux" {
+	if sess.CurrentPersistence() == "tmux" {
 		if action == "clear" {
 			keys = []string{"C-c"}
 		} else {
@@ -312,7 +333,7 @@ func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess
 	// Enter or Ctrl+C after the user may have edited the input box.
 	_, err = s.runGated(ctx, sess, gatedReq{
 		Gate:      gate,
-		Mode:      sess.Persistence,
+		Mode:      sess.CurrentPersistence(),
 		Session:   sess.CurrentTmuxSession(),
 		Pane:      pane,
 		Socket:    socket,
