@@ -483,6 +483,20 @@ export function useDictation(opts: UseDictationOptions): DictationController {
     dispatch({ type: 'DISMISS' })
   }, [])
 
+  // Cancel active dictation on Escape even if focus moved off the textarea (e.g. mic button).
+  useEffect(() => {
+    if (!isDictationActive(state)) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return
+      if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return
+      e.preventDefault()
+      e.stopPropagation()
+      cancel()
+    }
+    document.addEventListener('keydown', onKey, true)
+    return () => document.removeEventListener('keydown', onKey, true)
+  }, [state.phase, cancel])
+
   // Cleanup on unmount: always stop tracks, close AudioContext, abort in-flight request.
   useEffect(() => {
     aliveRef.current = true

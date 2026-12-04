@@ -73,6 +73,11 @@ import {
 import { agentKey, sessionWhich } from '../terminal/sessionName'
 import { buildPeerTitles, peerHref, sidebarHerdrTitle, type PeerPickHow } from '../terminal/peerSender'
 import { firstShown, hideBox, keptBox, KeptView, letGoBox, modalShown, useEffectOnChange, useShownAt, useWhenGone, type KeptBox } from '../shown'
+import { useDictation } from '../speech/useDictation'
+import { isDictationShortcut } from '../speech/logic'
+import { MicButton } from '../speech/MicButton'
+import { DictationBar } from '../speech/DictationBar'
+import { SpeechNoticeDialog } from '../speech/NoticeDialog'
 import { Rail, StatusBar, StatusItem, useWorkbench } from '../workbench'
 import { CorraldStatusBarItem } from '../components/CorraldStatusBarItem'
 import { isCorraldUnknownResult } from '../corraldLogic'
@@ -2756,7 +2761,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
 }) {
   const kActive = keysActive ?? active
   const download = useDownload() // (a host file saved, and said so: picture.tsx)
-  const { boot } = useSession()
+  const { boot, me } = useSession()
   // (A task its side-list row hangs under it, tapped: for the conversation to open — UI item 8.)
   const taskAsked = useTaskAsked(cur.key)
   const [portsOpen, setPortsOpen] = useState(false)
@@ -3843,6 +3848,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   }
   // (One picked from a history: in the composer, the cursor at its end; not sent.)
   const putBack = (h: string) => {
+    if (dictation.busy) return toast(t('speech.waitFinish'), true)
     showSent(h)
     requestAnimationFrame(() => {
       const el = field.current
@@ -3895,6 +3901,17 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     field.current = el
     setFieldEl(el)
   }, [])
+  const dictation = useDictation({
+    target: 'chat',
+    enabled: !pi,
+    userId: me?.id,
+    draftKey,
+    draft,
+    setDraft,
+    fieldRef: field,
+    onBeforeInsert: () => onInteract?.(),
+    onToast: toast,
+  })
   const completion = useCompletion({ sessionId: sid, field, draft, setDraft, agent: row?.a.agent ?? convo.bind?.agent ?? (agy ? 'agy' : codex ? 'codex' : 'claude'), pane: herdr ? cur.pane : convo.bind?.pane })
   // The commands button: a "/" put where a command goes, for the list that opens on one (the
   // same as typed: typing on narrows it). With words in the box it goes in front of them, the
@@ -4056,6 +4073,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   const [dragOver, setDragOver] = useState(false)
   // Going through what was sent (Up at the box's start, Down at its end).
   const historyStep = (dir: -1 | 1): boolean => {
+    if (dictation.busy) return false
     if (histPos.current === null && dir > 0) return false
     const h = sentHistory()
     let pos = histPos.current !== null ? h.lastIndexOf(histPos.current) : h.length
@@ -4533,6 +4551,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   // (queue: a Codex's, queued after its turn — Tab, its own "tab to queue
   // message" — not into the turn it is at, as Enter is.)
   const send = (queue?: true) => {
+    if (dictation.busy) return toast(t('speech.waitFinish'), true)
     const b = convo.bind
     if (sending || (!draft.trim() && !up)) return
     if (blocked || !b) return toast(blocked ?? t('agents.cannotSend'), true)
@@ -4804,6 +4823,8 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
           }}
         />
       )}
+      <DictationBar dictation={dictation} isTouch={isTouch} />
+      <SpeechNoticeDialog dictation={dictation} />
       <div className="composer-box">
         <AttachStrip
           draft={draft}
@@ -4860,6 +4881,16 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
           }}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing || e.keyCode === 229) return
+            if (dictation.visible && isDictationShortcut(e)) {
+              e.preventDefault()
+              dictation.toggle()
+              return
+            }
+            if (e.key === 'Escape' && dictation.busy) {
+              e.preventDefault()
+              dictation.cancel()
+              return
+            }
             if (e.key === 'Tab' && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey && !draft && suggestion) {
               e.preventDefault()
               takeSuggestion()
@@ -5014,6 +5045,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
             </button>
           )}
           <ComposerModelSlot shown={!(waits && agent?.status === 'blocked') && !askHides && !panelOpen} />
+          <MicButton dictation={dictation} isTouch={isTouch} />
           {stopShown ? (
             <button type="button" className="composer-send is-stop" onClick={() => press('stop')} aria-label={t('convo.stop')} title={t('convo.stop') + (isTouch ? '' : ' (Esc)')}>
               <Square size={14} fill="currentColor" strokeWidth={0} />

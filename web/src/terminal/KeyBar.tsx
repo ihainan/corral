@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { Keyboard } from 'lucide-react'
+import { Keyboard, Mic } from 'lucide-react'
 import type { SpecialKey } from './keys'
 import { t } from '../i18n'
 import { builtins, isBuiltin, longOf, type KeyLayout, type LayoutKey } from './layout'
@@ -112,6 +112,7 @@ export interface KeyBarProps {
   onPanel: () => void // the shortcut panel (long press on Ctrl, or its key)
   onKeyboard: () => void
   onKeyboardDown: () => void
+  onMic?: () => void // open composer and start voice dictation (shown when composer is closed)
   panel?: ReactNode // shown above the bar
 }
 
@@ -231,6 +232,20 @@ export function KeyBar(p: KeyBarProps) {
         )}
       </div>
       <div className="kb-group kb-fixed">
+        {p.onMic && (
+          <button
+            type="button"
+            tabIndex={-1}
+            className="kb-key"
+            aria-label={t('speech.mic')}
+            title={t('speech.mic')}
+            data-speech-keybar-mic=""
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => p.onMic?.()}
+          >
+            <Mic size={17} />
+          </button>
+        )}
         <Key label={<Keyboard size={18} />} aria={t('term.keyboard')} describedBy={uid + '-kb'} onPress={p.onKeyboard} onDown={p.onKeyboardDown} onLong={() => p.onKey('Enter')} hint />
       </div>
     </div>
