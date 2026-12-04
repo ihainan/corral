@@ -1,8 +1,41 @@
-import { defineConfig } from 'vite'
+import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
+import { createHash } from 'node:crypto'
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { brotliCompressSync, constants, gzipSync } from 'node:zlib'
+
+// Emit the AudioWorklet script as a same-origin hashed file under /assets/
+// (never inlined as data: or blob:, compatible with CSP script-src 'self'
+// and cached automatically by public/sw.js).
+const WORKLET_VIRTUAL = 'virtual:speech-worklet-url'
+const WORKLET_RESOLVED = '\0' + WORKLET_VIRTUAL
+const WORKLET_SRC = 'src/speech/pcm-worklet.js'
+function speechWorkletAsset(): Plugin {
+  let isBuild = false
+  let assetFileName = ''
+  return {
+    name: 'speech-worklet-asset',
+    configResolved(cfg) {
+      isBuild = cfg.command === 'build'
+    },
+    buildStart() {
+      if (!isBuild) return
+      const source = readFileSync(WORKLET_SRC, 'utf8')
+      const hash = createHash('sha256').update(source).digest('hex').slice(0, 8)
+      assetFileName = `assets/pcm-worklet-${hash}.js`
+      this.emitFile({ type: 'asset', fileName: assetFileName, source })
+    },
+    resolveId(id) {
+      if (id === WORKLET_VIRTUAL) return WORKLET_RESOLVED
+    },
+    load(id) {
+      if (id !== WORKLET_RESOLVED) return
+      const url = isBuild ? `/${assetFileName}` : `/${WORKLET_SRC}`
+      return `export default ${JSON.stringify(url)}\n`
+    },
+  }
+}
 
 // The Go binary embeds web/dist; keep the placeholder so `go build` works on a clean checkout.
 const keepPlaceholder = {
@@ -33,7 +66,7 @@ const precompress = {
 }
 
 export default defineConfig({
-  plugins: [react(), keepPlaceholder, precompress],
+  plugins: [react(), speechWorkletAsset(), keepPlaceholder, precompress],
   build: {
     outDir: 'dist',
     emptyOutDir: true,
