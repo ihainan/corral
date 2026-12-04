@@ -1784,3 +1784,161 @@ func TestPushGoneAndNotFoundLogInfoAndDeleteSubscription(t *testing.T) {
 		})
 	}
 }
+
+func TestCancelHeldRemovesMatchingTagsWithoutPush(t *testing.T) {
+	ctx := context.Background()
+
+	type hookPayload struct {
+		Path  string
+		Title string `json:"title"`
+		Body  string `json:"body"`
+		URL   string `json:"url"`
+	}
+	hooks := make(chan hookPayload, 16)
+	hookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p hookPayload
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		p.Path = r.URL.Path
+		hooks <- p
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer hookSrv.Close()
+
+	waitHook := func(t *testing.T) hookPayload {
+		t.Helper()
+		select {
+		case p := <-hooks:
+			return p
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for webhook")
+			return hookPayload{}
+		}
+	}
+	assertNoHook := func(t *testing.T, wait time.Duration) {
+		t.Helper()
+		select {
+		case p := <-hooks:
+			t.Fatalf("unexpected webhook sent: %+v", p)
+		case <-time.After(wait):
+		}
+	}
+
+	setupUsers := func(t *testing.T, rateWindow time.Duration) (*Notifier, int64, int64) {
+		t.Helper()
+		n, st := newTestNotifier(t, Options{
+			WebhookPrefixes: []string{hookSrv.URL + "/"},
+			RateMax:         1,
+			RateWindow:      rateWindow,
+		})
+		u1, err := st.CreateUser(ctx, "cancel-u1", "", "x", store.RoleMember)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u2, err := st.CreateUser(ctx, "cancel-u2", "", "x", store.RoleMember)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SaveUserSettings(ctx, u1.ID, fmt.Sprintf(`{"webhook":%q}`, hookSrv.URL+"/u1")); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SaveUserSettings(ctx, u2.ID, fmt.Sprintf(`{"webhook":%q}`, hookSrv.URL+"/u2")); err != nil {
+			t.Fatal(err)
+		}
+		return n, u1.ID, u2.ID
+	}
+
+	t.Run("PartialAndFullCancelWithUserIsolation", func(t *testing.T) {
+		n, u1, u2 := setupUsers(t, 200*time.Millisecond)
+
+		// Consume RateMax=1 for both users.
+		if got := n.SendWithOutcome(ctx, u1, Note{Title: "A0 needs you", Task: "A0", URL: "/agents", Tag: "t0", Kind: "needs", SummaryKind: SummaryNeeds}); got != SendSent {
+			t.Fatalf("u1 initial outcome = %v, want SendSent", got)
+		}
+		_ = waitHook(t)
+		if got := n.SendWithOutcome(ctx, u2, Note{Title: "B0 needs you", Task: "B0", URL: "/agents", Tag: "t0", Kind: "needs", SummaryKind: SummaryNeeds}); got != SendSent {
+			t.Fatalf("u2 initial outcome = %v, want SendSent", got)
+		}
+		_ = waitHook(t)
+
+		// Hold two items for u1 (t1, t2) and one item for u2 (t1).
+		if got := n.SendWithOutcome(ctx, u1, Note{Title: "A1 needs you", Task: "A1", URL: "/agents", Tag: "t1", Kind: "needs", SummaryKind: SummaryNeeds}); got != SendHeld {
+			t.Fatalf("u1 t1 outcome = %v, want SendHeld", got)
+		}
+		if got := n.SendWithOutcome(ctx, u1, Note{Title: "A2 needs you", Task: "A2", URL: "/agents", Tag: "t2", Kind: "needs", SummaryKind: SummaryNeeds}); got != SendHeld {
+			t.Fatalf("u1 t2 outcome = %v, want SendHeld", got)
+		}
+		if got := n.SendWithOutcome(ctx, u2, Note{Title: "B1 needs you", Task: "B1", URL: "/agents", Tag: "t1", Kind: "needs", SummaryKind: SummaryNeeds}); got != SendHeld {
+			t.Fatalf("u2 t1 outcome = %v, want SendHeld", got)
+		}
+
+		// Cancelling unknown tag is a no-op; cancelling t1 for u1 removes only u1's t1.
+		if removed := n.CancelHeld(u1, "does-not-exist", ""); removed != 0 {
+			t.Fatalf("CancelHeld unknown = %d, want 0", removed)
+		}
+		if removed := n.CancelHeld(u1, "t1"); removed != 1 {
+			t.Fatalf("CancelHeld u1 t1 = %d, want 1", removed)
+		}
+
+		// Both users flush their remaining items: u1 gets only A2, u2 still gets B1.
+		got1 := waitHook(t)
+		got2 := waitHook(t)
+		byPath := map[string]hookPayload{got1.Path: got1, got2.Path: got2}
+		if !strings.Contains(byPath["/u1"].Title, "A2") || strings.Contains(byPath["/u1"].Title, "A1") {
+			t.Fatalf("u1 summary must contain only A2, got %+v", byPath["/u1"])
+		}
+		if !strings.Contains(byPath["/u2"].Title, "B1") {
+			t.Fatalf("u2 summary must still contain B1 (user isolation), got %+v", byPath["/u2"])
+		}
+
+		// Next window: hold two tags for u1 and cancel ALL of them -> zero webhook.
+		if got := n.SendWithOutcome(ctx, u1, Note{Title: "A3 needs you", Task: "A3", URL: "/agents", Tag: "t3", Kind: "needs", SummaryKind: SummaryNeeds}); got != SendHeld {
+			t.Fatalf("u1 t3 outcome = %v, want SendHeld", got)
+		}
+		if got := n.SendWithOutcome(ctx, u1, Note{Title: "A4 needs you", Task: "A4", URL: "/agents", Tag: "t4", Kind: "needs", SummaryKind: SummaryNeeds}); got != SendHeld {
+			t.Fatalf("u1 t4 outcome = %v, want SendHeld", got)
+		}
+		if removed := n.CancelHeld(u1, "t3", "t4"); removed != 2 {
+			t.Fatalf("CancelHeld u1 t3+t4 = %d, want 2", removed)
+		}
+		assertNoHook(t, 350*time.Millisecond)
+	})
+
+	t.Run("CancelDuringFlushFilterOmitsItemWithoutPush", func(t *testing.T) {
+		n, u1, _ := setupUsers(t, 60*time.Millisecond)
+
+		inFilter := make(chan struct{}, 1)
+		releaseFilter := make(chan struct{})
+		n.SetSummaryFilter(func(userID int64, item SummaryItem) bool {
+			if userID == u1 && item.Tag == "race-tag" {
+				select {
+				case inFilter <- struct{}{}:
+				default:
+				}
+				<-releaseFilter
+			}
+			return true
+		})
+
+		if got := n.SendWithOutcome(ctx, u1, Note{Title: "Init", Task: "Init", URL: "/agents", Tag: "init", Kind: "needs", SummaryKind: SummaryNeeds}); got != SendSent {
+			t.Fatalf("init outcome = %v, want SendSent", got)
+		}
+		_ = waitHook(t)
+		if got := n.SendWithOutcome(ctx, u1, Note{Title: "Race", Task: "Race", URL: "/agents", Tag: "race-tag", Kind: "needs", SummaryKind: SummaryNeeds}); got != SendHeld {
+			t.Fatalf("race outcome = %v, want SendHeld", got)
+		}
+
+		// Wait until flushHeld is inside summaryFilter (h.flushing == true),
+		// then cancel the item concurrently before releasing the filter.
+		select {
+		case <-inFilter:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for flushHeld to enter summaryFilter")
+		}
+		if removed := n.CancelHeld(u1, "race-tag"); removed != 1 {
+			close(releaseFilter)
+			t.Fatalf("CancelHeld during flush = %d, want 1", removed)
+		}
+		close(releaseFilter)
+		assertNoHook(t, 200*time.Millisecond)
+	})
+}

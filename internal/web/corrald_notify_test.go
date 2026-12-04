@@ -594,8 +594,8 @@ func TestCorraldNotify_SendOncePerBlockedNoReplacementsReAlertsAfterLeave(t *tes
 		t.Fatalf("unexpected webhook payload: %+v", wh)
 	}
 
-	// (c) Repeated blocked events while still blocked (same seq, empty seq, or
-	// even higher seq without leaving blocked) MUST NOT send again.
+	// (c) Replayed/duplicate blocked events while still blocked (same seq,
+	// lower/stale seq, or empty seq) MUST NOT send again.
 	for _, ev := range []proto.AgentStatusEventData{
 		{
 			Socket: herdrSock, PaneID: "w1:p1", Workspace: "corral", Agent: "claude", Label: "phase2c",
@@ -603,11 +603,11 @@ func TestCorraldNotify_SendOncePerBlockedNoReplacementsReAlertsAfterLeave(t *tes
 		},
 		{
 			Socket: herdrSock, PaneID: "w1:p1", Workspace: "corral", Agent: "claude", Label: "phase2c",
-			From: herdr.StatusBlocked, To: herdr.StatusBlocked,
+			TerminalID: "term-1", StateSeq: 10, From: herdr.StatusBlocked, To: herdr.StatusBlocked,
 		},
 		{
 			Socket: herdrSock, PaneID: "w1:p1", Workspace: "corral", Agent: "claude", Label: "phase2c",
-			TerminalID: "term-1", StateSeq: 12, From: herdr.StatusBlocked, To: herdr.StatusBlocked,
+			From: herdr.StatusBlocked, To: herdr.StatusBlocked,
 		},
 	} {
 		env.daemon.emitStatus(ev)
@@ -1721,9 +1721,17 @@ func TestCorraldNotify_AtomicSeqCheckedCleanupNeverDeletesNewerGeneration(t *tes
 	if res1 != enterBlockedOK || seq1 == 0 {
 		t.Fatalf("enterBlocked gen1 failed: seq=%d res=%v", seq1, res1)
 	}
-	// Duplicate while still blocked is refused.
-	if _, dupRes, _ := cn.enterBlocked(key, "tid-1", 2); dupRes != enterBlockedDuplicate {
-		t.Fatalf("expected duplicate while still blocked, got %v", dupRes)
+	// Replay of same (TerminalID, StateSeq) while still blocked is refused.
+	if _, dupRes, _ := cn.enterBlocked(key, "tid-1", 1); dupRes != enterBlockedDuplicate {
+		t.Fatalf("expected duplicate for same (tid, stateSeq), got %v", dupRes)
+	}
+	// Strictly higher StateSeq starts a new wait round in-place without double-counting.
+	seq1b, res1b, _ := cn.enterBlocked(key, "tid-1", 2)
+	if res1b != enterBlockedOK || seq1b <= seq1 {
+		t.Fatalf("expected higher stateSeq to start new round: seq1=%d seq1b=%d res=%v", seq1, seq1b, res1b)
+	}
+	if got := cn.countWaiting(7, nil); got != 1 {
+		t.Fatalf("expected countWaiting=1 after in-place round update, got %d", got)
 	}
 
 	// Leave blocked, then enter generation 2.
@@ -1765,4 +1773,440 @@ func TestCorraldNotify_AtomicSeqCheckedCleanupNeverDeletesNewerGeneration(t *tes
 	if got := cn.countWaiting(7, nil); got != 0 {
 		t.Fatalf("expected countWaiting=0 after final clearAccount, got %d", got)
 	}
+}
+
+// 12. Review-j #1 [P1]: higher StateSeq or new TerminalID while already
+// blocked represents a new wait round (e.g. blocked->working->blocked coalesced
+// between snapshots or transient read failure recovery) and MUST alert again on
+// the same tag, whereas same/lower StateSeq or empty identity replays MUST be
+// suppressed.
+func TestCorraldNotify_ReviewJ1_NewBlockedRoundByStateSeqVsReplay(t *testing.T) {
+	env := setupCorraldNotifyEnv(t, true)
+	origCap := corraldMaxBlockedPerUser
+	corraldMaxBlockedPerUser = 1
+	t.Cleanup(func() { corraldMaxBlockedPerUser = origCap })
+
+	const sock = "/tmp/herdr-test/review-j1.sock"
+
+	// Initial wait round at (term-r1, seq=2) -> alerts once and occupies the 1/1 slot.
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket:     sock,
+		PaneID:     "w1:p1",
+		Workspace:  "corral",
+		Agent:      "claude",
+		Label:      "alpha",
+		TerminalID: "term-r1",
+		StateSeq:   2,
+		From:       herdr.StatusWorking,
+		To:         herdr.StatusBlocked,
+	})
+	n1 := waitNote(t, env.notes, 3*time.Second)
+	if env.h.srv.agentsWaiting(env.uid) != 1 {
+		t.Fatalf("expected agentsWaiting=1, got %d", env.h.srv.agentsWaiting(env.uid))
+	}
+
+	// Replays/duplicates of the same blocked state MUST NOT send again:
+	// same StateSeq, lower/out-of-order StateSeq, and empty TerminalID/StateSeq.
+	for _, ev := range []proto.AgentStatusEventData{
+		{
+			Socket: sock, PaneID: "w1:p1", Workspace: "corral", Agent: "claude", Label: "alpha",
+			TerminalID: "term-r1", StateSeq: 2, From: herdr.StatusBlocked, To: herdr.StatusBlocked,
+		},
+		{
+			Socket: sock, PaneID: "w1:p1", Workspace: "corral", Agent: "claude", Label: "alpha",
+			TerminalID: "term-r1", StateSeq: 1, From: herdr.StatusBlocked, To: herdr.StatusBlocked,
+		},
+		{
+			Socket: sock, PaneID: "w1:p1", Workspace: "corral", Agent: "claude", Label: "alpha",
+			From: herdr.StatusBlocked, To: herdr.StatusBlocked,
+		},
+	} {
+		env.daemon.emitStatus(ev)
+	}
+	assertNoNote(t, env.notes, 180*time.Millisecond)
+
+	// Coalesced blocked->working->blocked between snapshots (or after transient read
+	// failure) reports From=blocked, To=blocked with strictly higher StateSeq=5:
+	// MUST alert again on the SAME tag, even while at per-user cap (1/1), without
+	// double-counting agentsWaiting.
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket:     sock,
+		PaneID:     "w1:p1",
+		Workspace:  "corral",
+		Agent:      "claude",
+		Label:      "alpha",
+		TerminalID: "term-r1",
+		StateSeq:   5,
+		From:       herdr.StatusBlocked,
+		To:         herdr.StatusBlocked,
+	})
+	n2 := waitNote(t, env.notes, 3*time.Second)
+	if n2.Note.Tag != n1.Note.Tag || n2.Note.Replace || n2.Note.Title != "alpha needs you" {
+		t.Fatalf("expected new round alert on tag %q, got %+v", n1.Note.Tag, n2.Note)
+	}
+	if env.h.srv.agentsWaiting(env.uid) != 1 {
+		t.Fatalf("expected agentsWaiting=1 after updating existing blocked slot, got %d", env.h.srv.agentsWaiting(env.uid))
+	}
+
+	// Replaying seq=5 MUST be suppressed.
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket:     sock,
+		PaneID:     "w1:p1",
+		Workspace:  "corral",
+		Agent:      "claude",
+		Label:      "alpha",
+		TerminalID: "term-r1",
+		StateSeq:   5,
+		From:       herdr.StatusBlocked,
+		To:         herdr.StatusBlocked,
+	})
+	assertNoNote(t, env.notes, 150*time.Millisecond)
+
+	// In-place terminal replacement (different TerminalID, lower StateSeq=1, no gone)
+	// MUST also be treated as a new round on the same tag.
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket:     sock,
+		PaneID:     "w1:p1",
+		Workspace:  "corral",
+		Agent:      "claude",
+		Label:      "alpha-new",
+		TerminalID: "term-r2",
+		StateSeq:   1,
+		From:       herdr.StatusBlocked,
+		To:         herdr.StatusBlocked,
+	})
+	n3 := waitNote(t, env.notes, 3*time.Second)
+	if n3.Note.Tag != n1.Note.Tag || n3.Note.Title != "alpha-new needs you" {
+		t.Fatalf("expected new-terminal round alert on tag %q, got %+v", n1.Note.Tag, n3.Note)
+	}
+	if env.h.srv.agentsWaiting(env.uid) != 1 {
+		t.Fatalf("expected agentsWaiting=1 after terminal replacement, got %d", env.h.srv.agentsWaiting(env.uid))
+	}
+}
+
+// 13. Review-j #2 [P2]: disabling notifyNeeds (causing agent.watch unsubscribe)
+// clears all in-memory corrald records for that user without sending any push,
+// so re-enabling does not misidentify a fresh wait as the old one, vanished
+// panes cannot leak quota, and other users on the same account stay intact.
+func TestCorraldNotify_ReviewJ2_DisableNotifyNeedsClearsUserState(t *testing.T) {
+	env := setupCorraldNotifyEnv(t, true)
+	origCap := corraldMaxBlockedPerUser
+	corraldMaxBlockedPerUser = 1
+	t.Cleanup(func() { corraldMaxBlockedPerUser = origCap })
+
+	const sock = "/tmp/herdr-test/review-j2.sock"
+	patchNeeds := func(seq int, enabled bool) {
+		t.Helper()
+		mustStatus(t, env.admin.do("PATCH", "/api/me/settings", map[string]any{
+			"user":   env.uid,
+			"writer": "corrald-j2-test",
+			"seq":    seq,
+			"set":    map[string]any{"notifyNeeds": enabled},
+		}), http.StatusOK, "patch notifyNeeds")
+	}
+
+	// Pane enters blocked and fills admin's 1/1 quota.
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket:     sock,
+		PaneID:     "w1:p1",
+		Workspace:  "corral",
+		Agent:      "claude",
+		Label:      "p1",
+		TerminalID: "term-j2",
+		StateSeq:   2,
+		From:       herdr.StatusWorking,
+		To:         herdr.StatusBlocked,
+	})
+	_ = waitNote(t, env.notes, 3*time.Second)
+	_ = waitWebhook(t, env.webhooks, 3*time.Second)
+	if env.h.srv.agentsWaiting(env.uid) != 1 {
+		t.Fatalf("expected agentsWaiting=1 before disabling notifyNeeds, got %d", env.h.srv.agentsWaiting(env.uid))
+	}
+
+	// Disable notifyNeeds -> clears admin's in-memory records immediately without
+	// sending any push, and triggers agent.unwatch.
+	for len(env.daemon.unwatchCh) > 0 {
+		<-env.daemon.unwatchCh
+	}
+	patchNeeds(1, false)
+	select {
+	case <-env.daemon.unwatchCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected agent.unwatch after disabling notifyNeeds")
+	}
+	if got := env.h.srv.agentsWaiting(env.uid); got != 0 {
+		t.Fatalf("expected agentsWaiting=0 after disabling notifyNeeds, got %d", got)
+	}
+	assertNoNote(t, env.notes, 150*time.Millisecond)
+	assertNoWebhook(t, env.webhooks, 50*time.Millisecond)
+
+	// Re-enable notifyNeeds -> agent.watch resubscribes.
+	for len(env.daemon.watchCh) > 0 {
+		<-env.daemon.watchCh
+	}
+	patchNeeds(2, true)
+	select {
+	case <-env.daemon.watchCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected agent.watch after re-enabling notifyNeeds")
+	}
+
+	// Suppose w1:p1 recovered while unsubscribed (gateway never saw working), and
+	// later enters a fresh wait (even with the same seq=2 or higher seq=4), AND
+	// a new pane w1:p2 can use the freed quota slot without cap refusal.
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket:     sock,
+		PaneID:     "w1:p1",
+		Workspace:  "corral",
+		Agent:      "claude",
+		Label:      "p1-again",
+		TerminalID: "term-j2",
+		StateSeq:   2,
+		From:       herdr.StatusWorking,
+		To:         herdr.StatusBlocked,
+	})
+	got := waitNote(t, env.notes, 3*time.Second)
+	if got.Note.Title != "p1-again needs you" {
+		t.Fatalf("expected first alert after off/on to deliver, got %+v", got.Note)
+	}
+
+	// Verify isolation: disabling admin's notifyNeeds does NOT clear bob's state.
+	bobUID, _ := attachSecondUserOnSameAccount(t, env, "bob-j2")
+	corraldMaxBlockedPerUser = 4
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket:     sock,
+		PaneID:     "w1:p2",
+		Workspace:  "corral",
+		Agent:      "claude",
+		Label:      "shared-p2",
+		TerminalID: "term-j2-b",
+		StateSeq:   1,
+		From:       herdr.StatusWorking,
+		To:         herdr.StatusBlocked,
+	})
+	_ = waitNote(t, env.notes, 3*time.Second)
+	_ = waitNote(t, env.notes, 3*time.Second)
+	if env.h.srv.agentsWaiting(env.uid) != 2 || env.h.srv.agentsWaiting(bobUID) != 1 {
+		t.Fatalf("unexpected counts before admin off: admin=%d bob=%d",
+			env.h.srv.agentsWaiting(env.uid), env.h.srv.agentsWaiting(bobUID))
+	}
+	patchNeeds(3, false)
+	if env.h.srv.agentsWaiting(env.uid) != 0 || env.h.srv.agentsWaiting(bobUID) != 1 {
+		t.Fatalf("disabling admin notifyNeeds must clear only admin: admin=%d bob=%d",
+			env.h.srv.agentsWaiting(env.uid), env.h.srv.agentsWaiting(bobUID))
+	}
+}
+
+// 14. Review-j #3 [P2]: corrald resolves subagent status from persisted
+// agent_lineage (the same store source as the terminal path, zero remote RPCs),
+// suppressing confirmed subagents when notifySubagents="off" and propagating
+// Note.Subagent=true when allowed.
+func TestCorraldNotify_ReviewJ3_SubagentLineageHonorsNotifySubagentsOff(t *testing.T) {
+	env := setupCorraldNotifyEnv(t, true)
+	const sock = "/tmp/herdr-test/review-j3.sock"
+
+	h, err := env.h.store.Host(context.Background(), env.uid, env.hostID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvKey := herdrServerKey(h, sock)
+
+	// Persist confirmed parent->child relation for w1:p2 (term-child).
+	if _, err := env.h.store.UpsertAgentLineage(context.Background(), store.AgentLineage{
+		OwnerID:      env.uid,
+		HostID:       env.hostID,
+		Server:       srvKey,
+		ChildPane:    "w1:p2",
+		ChildTermID:  "term-child",
+		ParentPane:   "w1:p1",
+		ParentTermID: "term-parent",
+		Source:       store.LineageManual,
+		State:        store.LineageConfirmed,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Persist a rejected tombstone for w1:p3 (term-rej): NOT a subagent.
+	if err := env.h.store.RejectAgentLineage(context.Background(), env.uid, env.hostID, srvKey, "w1:p3", "term-rej", "", time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+
+	patchSub := func(seq int, mode string) {
+		t.Helper()
+		mustStatus(t, env.admin.do("PATCH", "/api/me/settings", map[string]any{
+			"user":   env.uid,
+			"writer": "corrald-j3-test",
+			"seq":    seq,
+			"set":    map[string]any{"notifySubagents": mode},
+		}), http.StatusOK, "patch notifySubagents")
+	}
+
+	patchSub(1, "off")
+
+	// Confirmed subagent w1:p2 (same TerminalID) MUST be suppressed when notifySubagents=off.
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket: sock, PaneID: "w1:p2", Workspace: "corral", Agent: "claude", Label: "sub-worker",
+		TerminalID: "term-child", StateSeq: 1, From: herdr.StatusWorking, To: herdr.StatusBlocked,
+	})
+	assertNoNote(t, env.notes, 180*time.Millisecond)
+	if got := env.h.srv.agentsWaiting(env.uid); got != 0 {
+		t.Fatalf("suppressed subagent must not record blocked state, got agentsWaiting=%d", got)
+	}
+
+	// A different terminal reusing w1:p2 (different TerminalID) is NOT that subagent -> MUST alert.
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket: sock, PaneID: "w1:p2", Workspace: "corral", Agent: "claude", Label: "reused-top",
+		TerminalID: "term-unrelated", StateSeq: 1, From: herdr.StatusWorking, To: herdr.StatusBlocked,
+	})
+	nReused := waitNote(t, env.notes, 3*time.Second)
+	if nReused.Note.Title != "reused-top needs you" || nReused.Note.Subagent {
+		t.Fatalf("expected top-level alert for unrelated occupant on w1:p2, got %+v", nReused.Note)
+	}
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket: sock, PaneID: "w1:p2", Workspace: "corral", Agent: "claude", Label: "reused-top",
+		TerminalID: "term-unrelated", StateSeq: 2, From: herdr.StatusBlocked, To: herdr.StatusWorking,
+	})
+	waitForAgentsWaiting(t, env.h.srv, env.uid, 0, 2*time.Second)
+
+	// Rejected lineage w1:p3 -> NOT a subagent -> MUST alert.
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket: sock, PaneID: "w1:p3", Workspace: "corral", Agent: "claude", Label: "unlinked-p3",
+		TerminalID: "term-rej", StateSeq: 1, From: herdr.StatusWorking, To: herdr.StatusBlocked,
+	})
+	nRej := waitNote(t, env.notes, 3*time.Second)
+	if nRej.Note.Title != "unlinked-p3 needs you" || nRej.Note.Subagent {
+		t.Fatalf("expected top-level alert for rejected lineage pane, got %+v", nRej.Note)
+	}
+
+	// Top-level pane w1:p1 (no lineage row) -> MUST alert.
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket: sock, PaneID: "w1:p1", Workspace: "corral", Agent: "claude", Label: "parent-p1",
+		TerminalID: "term-parent", StateSeq: 1, From: herdr.StatusWorking, To: herdr.StatusBlocked,
+	})
+	nTop := waitNote(t, env.notes, 3*time.Second)
+	if nTop.Note.Title != "parent-p1 needs you" || nTop.Note.Subagent {
+		t.Fatalf("expected top-level alert for parent pane, got %+v", nTop.Note)
+	}
+
+	// Re-enable notifySubagents="needs" -> confirmed subagent w1:p2 MUST alert with Subagent=true.
+	patchSub(2, "needs")
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket: sock, PaneID: "w1:p2", Workspace: "corral", Agent: "claude", Label: "sub-worker",
+		TerminalID: "term-child", StateSeq: 2, From: herdr.StatusWorking, To: herdr.StatusBlocked,
+	})
+	nSub := waitNote(t, env.notes, 3*time.Second)
+	if nSub.Note.Title != "sub-worker needs you" || !nSub.Note.Subagent {
+		t.Fatalf("expected subagent alert with Subagent=true, got %+v", nSub.Note)
+	}
+}
+
+// 15. Review-j #4 [P2]: rate-limited corrald alerts held in SummaryNeeds MUST
+// be cancelled (without sending any push) when the pane leaves blocked, goes
+// gone, or the host/user/server disconnects, pauses, detaches, unsubscribes,
+// or shuts down.
+func TestCorraldNotify_ReviewJ4_CancelRateLimitedSummaryOnLifecycleClear(t *testing.T) {
+	const sock = "/tmp/herdr-test/review-j4.sock"
+
+	setupRateLimited := func(t *testing.T, rateWindow time.Duration) *corraldNotifyEnv {
+		t.Helper()
+		env := setupCorraldNotifyEnv(t, true)
+		env.h.srv.notifier.Stop()
+		n, err := notify.New(context.Background(), env.h.store, slog.New(slog.NewTextHandler(io.Discard, nil)), notify.Options{
+			LoginValid:      env.h.auth.LoginValid,
+			WebhookPrefixes: []string{env.hookBase + "/"},
+			RateMax:         1,
+			RateWindow:      rateWindow,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(n.Stop)
+		n.SetBadges(env.h.srv.agentsWaiting)
+		n.SetSummaryFilter(env.h.srv.allowSummaryItem)
+		env.h.srv.notifier = n
+		return env
+	}
+
+	emit := func(env *corraldNotifyEnv, pane string, seq int64, from, to string) {
+		env.h.srv.onCorraldAgentStatus([]gw.HostUserRef{{
+			HostID: env.hostID, UserID: env.uid, Fingerprint: env.fp, SSHUser: "testuser",
+		}}, proto.AgentStatusEventData{
+			Socket: sock, PaneID: pane, Workspace: "corral", Agent: "claude", Label: pane,
+			TerminalID: "term-" + pane, StateSeq: seq, From: from, To: to,
+		})
+	}
+
+	t.Run("LeaveAndGoneCancelHeld", func(t *testing.T) {
+		env := setupRateLimited(t, 250*time.Millisecond)
+		emit(env, "w1:p1", 1, herdr.StatusWorking, herdr.StatusBlocked)
+		_ = waitWebhook(t, env.webhooks, 3*time.Second)
+
+		// p2 and p3 are rate-limited into SummaryNeeds.
+		emit(env, "w1:p2", 1, herdr.StatusWorking, herdr.StatusBlocked)
+		emit(env, "w1:p3", 1, herdr.StatusWorking, herdr.StatusBlocked)
+
+		// p2 leaves blocked; p3 goes gone -> both cancelled from held summary, no push.
+		emit(env, "w1:p2", 2, herdr.StatusBlocked, herdr.StatusWorking)
+		emit(env, "w1:p3", 1, herdr.StatusBlocked, "gone")
+		assertNoWebhook(t, env.webhooks, 450*time.Millisecond)
+	})
+
+	t.Run("LeaveOneKeepsOtherInSummary", func(t *testing.T) {
+		env := setupRateLimited(t, 250*time.Millisecond)
+		emit(env, "w1:p1", 1, herdr.StatusWorking, herdr.StatusBlocked)
+		_ = waitWebhook(t, env.webhooks, 3*time.Second)
+
+		emit(env, "w1:p2", 1, herdr.StatusWorking, herdr.StatusBlocked)
+		emit(env, "w1:p3", 1, herdr.StatusWorking, herdr.StatusBlocked)
+		emit(env, "w1:p2", 2, herdr.StatusBlocked, herdr.StatusWorking)
+
+		wh := waitWebhook(t, env.webhooks, 3*time.Second)
+		if !strings.Contains(wh.Title, "w1:p3") || strings.Contains(wh.Title, "w1:p2") {
+			t.Fatalf("summary must contain only still-blocked w1:p3, got %+v", wh)
+		}
+	})
+
+	t.Run("DisconnectCancelsHeld", func(t *testing.T) {
+		env := setupRateLimited(t, 250*time.Millisecond)
+		emit(env, "w1:p1", 1, herdr.StatusWorking, herdr.StatusBlocked)
+		_ = waitWebhook(t, env.webhooks, 3*time.Second)
+
+		emit(env, "w1:p2", 1, herdr.StatusWorking, herdr.StatusBlocked)
+		env.daemon.closeConns()
+		waitForAgentsWaiting(t, env.h.srv, env.uid, 0, 2*time.Second)
+		assertNoWebhook(t, env.webhooks, 450*time.Millisecond)
+	})
+
+	t.Run("PauseCancelsHeld", func(t *testing.T) {
+		env := setupRateLimited(t, 250*time.Millisecond)
+		emit(env, "w1:p1", 1, herdr.StatusWorking, herdr.StatusBlocked)
+		_ = waitWebhook(t, env.webhooks, 3*time.Second)
+
+		emit(env, "w1:p2", 1, herdr.StatusWorking, herdr.StatusBlocked)
+		if err := env.h.srv.corrald.Pause(context.Background(), env.uid, env.hostID, "admin"); err != nil {
+			t.Fatalf("Pause failed: %v", err)
+		}
+		waitForAgentsWaiting(t, env.h.srv, env.uid, 0, 2*time.Second)
+		assertNoWebhook(t, env.webhooks, 450*time.Millisecond)
+	})
+
+	t.Run("DetachCancelsHeld", func(t *testing.T) {
+		env := setupRateLimited(t, 250*time.Millisecond)
+		emit(env, "w1:p1", 1, herdr.StatusWorking, herdr.StatusBlocked)
+		_ = waitWebhook(t, env.webhooks, 3*time.Second)
+
+		emit(env, "w1:p2", 1, herdr.StatusWorking, herdr.StatusBlocked)
+		env.h.srv.corrald.DetachHost(env.hostID)
+		waitForAgentsWaiting(t, env.h.srv, env.uid, 0, 2*time.Second)
+		assertNoWebhook(t, env.webhooks, 450*time.Millisecond)
+	})
+
+	t.Run("BeginShutdownCancelsHeld", func(t *testing.T) {
+		env := setupRateLimited(t, 250*time.Millisecond)
+		emit(env, "w1:p1", 1, herdr.StatusWorking, herdr.StatusBlocked)
+		_ = waitWebhook(t, env.webhooks, 3*time.Second)
+
+		emit(env, "w1:p2", 1, herdr.StatusWorking, herdr.StatusBlocked)
+		env.h.srv.BeginShutdown(context.Background())
+		assertNoWebhook(t, env.webhooks, 450*time.Millisecond)
+	})
 }

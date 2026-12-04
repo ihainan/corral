@@ -134,19 +134,19 @@ type Note struct {
 	// Rich in-page alert fields for focused browser cards. Ignored by OS/mobile
 	// system notifications and webhooks, and shed first by marshalPushPayload
 	// if over the Web Push payload budget.
-	Host     string `json:"host,omitempty"`
-	Agent    string `json:"agent,omitempty"`
-	AgentZh  string `json:"agent_zh,omitempty"`
-	Parent   string `json:"parent,omitempty"`
-	ParentZh string `json:"parent_zh,omitempty"`
-	Detail   string `json:"detail,omitempty"`
-	DetailZh string `json:"detail_zh,omitempty"`
-	At       int64  `json:"at,omitempty"` // Unix milliseconds when the alert was emitted
-	URL      string `json:"url"`          // path inside Corral to open on tap
-	Targets []string `json:"targets,omitempty"` // covered target URLs for rate-limit summary alerts
-	Tag     string   `json:"tag"`               // same tag replaces the previous alert on the device
-	Quiet   bool   `json:"quiet"`          // informational: no banner on platforms that support it
-	Kind    string `json:"kind,omitempty"` // "needs", "failed", "done", "handled", "session_ended", "test"
+	Host     string   `json:"host,omitempty"`
+	Agent    string   `json:"agent,omitempty"`
+	AgentZh  string   `json:"agent_zh,omitempty"`
+	Parent   string   `json:"parent,omitempty"`
+	ParentZh string   `json:"parent_zh,omitempty"`
+	Detail   string   `json:"detail,omitempty"`
+	DetailZh string   `json:"detail_zh,omitempty"`
+	At       int64    `json:"at,omitempty"`      // Unix milliseconds when the alert was emitted
+	URL      string   `json:"url"`               // path inside Corral to open on tap
+	Targets  []string `json:"targets,omitempty"` // covered target URLs for rate-limit summary alerts
+	Tag      string   `json:"tag"`               // same tag replaces the previous alert on the device
+	Quiet    bool     `json:"quiet"`             // informational: no banner on platforms that support it
+	Kind     string   `json:"kind,omitempty"`    // "needs", "failed", "done", "handled", "session_ended", "test"
 	// Buttons, on the platforms that show them (not iOS): each answers with
 	// its Action, using Answer.
 	Actions []Action `json:"actions,omitempty"`
@@ -205,7 +205,7 @@ type Notifier struct {
 	mu            sync.Mutex
 	recent        map[string]recentEntry // per user+tag, to collapse bursts
 	minGap        time.Duration
-	sent          map[int64][]time.Time // per user, the alerts of the last rateWindow
+	sent          map[int64][]time.Time  // per user, the alerts of the last rateWindow
 	rateMax       int                    // at most this many per user in rateWindow
 	rateWindow    time.Duration          // sliding window for per-user rate limit
 	held          map[int64]*heldSummary // per user, alerts held past rateMax until window ends
@@ -219,8 +219,8 @@ type Notifier struct {
 	pushes, hooks lines
 	revoked       map[int64]uint64 // per user, bumped when access ends; older queued notes are dropped
 	sending       map[*sending]struct{}
-	badgeOf       func(userID int64) int                        // (SetBadges; nil: no badge said)
-	summaryFilter func(userID int64, item SummaryItem) bool     // (SetSummaryFilter; nil: keep all)
+	badgeOf       func(userID int64) int                       // (SetBadges; nil: no badge said)
+	summaryFilter func(userID int64, item SummaryItem) bool    // (SetSummaryFilter; nil: keep all)
 	skipSub       func(userID int64, endpointHash string) bool // (SetSkipFocusedSubscription; nil: never skip)
 	onSkipReplace func(userID int64, endpointHash, tag string, seq int64)
 	onInPageAlert func(userID int64, note Note) map[string]struct{} // (SetInPageAlert; returns subscription hashes that received WS inpage_alert)
@@ -1072,6 +1072,51 @@ func (n *Notifier) Stop() {
 		}
 		delete(n.held, u)
 	}
+}
+
+// CancelHeld silently removes any pending rate-limited summary items for userID
+// matching tags without sending any notification. If removing them leaves the
+// user's pending summary empty (and not currently flushing), its timer is
+// stopped and cleared. Returns the number of items removed.
+func (n *Notifier) CancelHeld(userID int64, tags ...string) int {
+	if n == nil || userID <= 0 || len(tags) == 0 {
+		return 0
+	}
+	want := make(map[string]struct{}, len(tags))
+	for _, tag := range tags {
+		if tag != "" {
+			want[tag] = struct{}{}
+		}
+	}
+	if len(want) == 0 {
+		return 0
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	h := n.held[userID]
+	if h == nil || len(h.items) == 0 {
+		return 0
+	}
+	kept := h.items[:0]
+	removed := 0
+	for _, it := range h.items {
+		if _, drop := want[it.Tag]; drop {
+			removed++
+			continue
+		}
+		kept = append(kept, it)
+	}
+	if removed == 0 {
+		return 0
+	}
+	h.items = kept
+	if len(h.items) == 0 && !h.flushing {
+		if h.timer != nil {
+			h.timer.Stop()
+		}
+		delete(n.held, userID)
+	}
+	return removed
 }
 
 // lines are the notes waiting per user, oldest first (guarded by n.mu); a
