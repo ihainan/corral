@@ -183,3 +183,30 @@ func (s *Server) invalidateNotifyPrefs(userID int64) {
 	}
 	s.notifyPrefsCache.invalidate(userID)
 }
+
+// allowsNeeds reports whether user notification preferences allow sending a
+// "needs you" (blocked) alert for an agent (top-level or subagent).
+func (p notifyPrefs) allowsNeeds(isSubagent bool) bool {
+	return p.NotifyNeeds && !(isSubagent && p.NotifySubagents == "off")
+}
+
+// canSendNeedsAlert evaluates the shared "needs you" delivery conditions used
+// by both the terminal herdr watcher path (onHerdrTransition / alertWaiting)
+// and the corrald offline notification path:
+//   - server is open,
+//   - user is not actively watching the agent (watched == false),
+//   - notifyNeeds is enabled, and
+//   - for subagents, notifySubagents is not "off".
+//
+// Returns the evaluated notifyPrefs alongside the decision so callers that also
+// need NotifySubagentDelay avoid a second lookup.
+func (s *Server) canSendNeedsAlert(userID int64, isSubagent, watched bool) (notifyPrefs, bool) {
+	if s == nil || s.closed.Load() || watched {
+		return notifyPrefs{}, false
+	}
+	prefs := s.notifyPrefs(userID)
+	if !prefs.allowsNeeds(isSubagent) {
+		return prefs, false
+	}
+	return prefs, true
+}

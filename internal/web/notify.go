@@ -708,18 +708,13 @@ func (s *Server) sendHerdrAgentNote(ctx context.Context, sessID string, userID i
 // before an end-of-window rate-limit summary is sent.
 func (s *Server) allowSummaryItem(userID int64, item notify.SummaryItem) bool {
 	prefs := s.notifyPrefs(userID)
-	if item.Subagent {
-		if prefs.NotifySubagents == "off" {
-			return false
-		}
-		if item.Kind == notify.SummaryFailed && prefs.NotifySubagents != "all" {
-			return false
-		}
-	}
 	switch item.Kind {
 	case notify.SummaryNeeds:
-		return prefs.NotifyNeeds
+		return prefs.allowsNeeds(item.Subagent)
 	case notify.SummaryFailed:
+		if item.Subagent && prefs.NotifySubagents != "all" {
+			return false
+		}
 		return prefs.NotifyFailed
 	default:
 		return false
@@ -1271,9 +1266,8 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 		if logAsk, ok := s.pendingLogAsk(sess.ID, tr.Pane); ok {
 			s.setPaneWaitKind(sess.ID, tr.Pane.ID, logAsk.kind)
 		}
-		prefs := s.notifyPrefs(sess.OwnerID)
 		_, isSub := s.paneParent(sess.ID, tr.Pane.ID)
-		if !s.paneWatched(sess.ID, tr.Pane.ID) && prefs.NotifyNeeds && !(isSub && prefs.NotifySubagents == "off") {
+		if _, ok := s.canSendNeedsAlert(sess.OwnerID, isSub, s.paneWatched(sess.ID, tr.Pane.ID)); ok {
 			s.notifyWg.Add(1)
 			go func() {
 				defer s.notifyWg.Done()
@@ -1819,16 +1813,13 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 	if !sleepWait(timing.screenDelay) {
 		return
 	}
-	if !s.waitAlerts.current(tag, wait) || s.paneWatched(sess.ID, tr.Pane.ID) || !sessRunning(sess) {
+	if !s.waitAlerts.current(tag, wait) || !sessRunning(sess) {
 		return
 	}
 
-	prefs := s.notifyPrefs(sess.OwnerID)
-	if !prefs.NotifyNeeds {
-		return
-	}
 	parentPane, isSub := s.paneParent(sess.ID, tr.Pane.ID)
-	if isSub && prefs.NotifySubagents == "off" {
+	prefs, ok := s.canSendNeedsAlert(sess.OwnerID, isSub, s.paneWatched(sess.ID, tr.Pane.ID))
+	if !ok {
 		return
 	}
 	var (
@@ -1862,8 +1853,9 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 				if !isSub {
 					if p, sub := s.paneParent(sess.ID, tr.Pane.ID); sub {
 						parentPane, isSub = p, true
-						prefs = s.notifyPrefs(sess.OwnerID)
-						if !prefs.NotifyNeeds || prefs.NotifySubagents == "off" {
+						var ok bool
+						prefs, ok = s.canSendNeedsAlert(sess.OwnerID, true, false)
+						if !ok {
 							return
 						}
 						subDelay = timing.subagentDelay(prefs.NotifySubagentDelay)
@@ -1892,11 +1884,10 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 	}
 
 	// Looked at, settings changed, or session ended meanwhile: no alert.
-	if !s.waitAlerts.current(tag, wait) || s.paneWatched(sess.ID, tr.Pane.ID) || !sessRunning(sess) {
+	if !s.waitAlerts.current(tag, wait) || !sessRunning(sess) {
 		return
 	}
-	prefs = s.notifyPrefs(sess.OwnerID)
-	if !prefs.NotifyNeeds || (isSub && prefs.NotifySubagents == "off") {
+	if _, ok := s.canSendNeedsAlert(sess.OwnerID, isSub, s.paneWatched(sess.ID, tr.Pane.ID)); !ok {
 		return
 	}
 

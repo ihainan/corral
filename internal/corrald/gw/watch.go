@@ -30,9 +30,9 @@ type watchRegistration struct {
 // HostUserRef identifies one (hostID, userID) attachment on a shared corrald connection,
 // together with the canonical remote account identity (SSH host-key fingerprint + login user).
 // ConnectionLost is true when the shared connection itself dropped, closed, or switched
-// clients (including hot updates and reconnects), so the notifier must clear and replace
-// alerts for the account unconditionally rather than checking whether a new pending client
-// is already live.
+// clients (including hot updates and reconnects), so the notifier must clear tracked
+// blocked state for the account unconditionally rather than checking whether a new pending
+// client is already live.
 type HostUserRef struct {
 	HostID         int64
 	UserID         int64

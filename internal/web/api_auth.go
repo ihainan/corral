@@ -694,7 +694,7 @@ func (s *Server) apiPatchSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.invalidateNotifyPrefs(currentUser(r).ID)
-	if slices.Contains(accepted, "webhook") {
+	if slices.Contains(accepted, "webhook") || slices.Contains(accepted, "notifyNeeds") {
 		s.reconcileCorraldWatchForUser(currentUser(r).ID)
 	}
 	sort.Strings(accepted)

@@ -3984,7 +3984,7 @@ func (m *Manager) reconnectSharedConn(ctx context.Context, sc *sharedConn, overr
 	// Register newClient as pendingClient BEFORE Resume: once pendingClient is
 	// registered, events from the old client are immediately dropped regardless
 	// of seq, and we serialize behind any in-flight old-client event to clear
-	// and silently replace all prior corrald alerts before Resume begins.
+	// prior corrald blocked state before Resume begins.
 	sc.mu.Lock()
 	sc.pendingClient = newClient
 	sc.pendingHello = hello
@@ -4174,7 +4174,7 @@ func (m *Manager) monitorConn(sc *sharedConn, client *Client) {
 			})
 			// Any loss of the active connection (including during hot update or
 			// StateLost/reconnecting, unless a replacement pendingClient has
-			// already taken over) immediately replaces and drops corrald alerts.
+			// already taken over) immediately drops corrald blocked state.
 			if isCurrent && !hasPending {
 				sc.eventMu.Lock()
 				sc.mu.Lock()

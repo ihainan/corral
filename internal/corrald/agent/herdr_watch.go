@@ -485,10 +485,9 @@ func (m *herdrStatusMonitor) diffAndEmit(ctx context.Context, sockPath string, p
 				// gone) so a subsequent blocked transition with a new seq is
 				// not masked by a stale blocked prev.
 				fresh, freshWS := applyRecheckPane(effective, p.ID, recheckSnap)
-				// If the pane was previously blocked (so a live reminder may
-				// already be on the user's device), emit the transition out of
-				// blocked so the gateway replaces the old reminder instead of
-				// swallowing it when updating the baseline.
+				// If the pane was previously blocked, emit the transition out
+				// of blocked so the gateway clears its in-memory blocked state
+				// instead of swallowing it when updating the baseline.
 				if from == "blocked" {
 					if fresh != nil && fresh.AgentStatus != "" {
 						ws := freshWS
