@@ -4,6 +4,7 @@ import {
   ChevronRight,
   HardDrive,
   Lock,
+  Mic,
   RotateCcw,
   Save,
   ShieldCheck,
@@ -26,7 +27,7 @@ import { Dialog, LoadError, useToast } from '../components/ui'
 import { Seg, Setting, Switch } from '../components/SettingsControls'
 import { LlmConnectionDialog, type LlmConnectionValue } from '../components/LlmConnectionDialog'
 import { LlmProviderIcon } from '../components/LlmProviderIcon'
-import { describeLlmConnection } from '../lib/llmProviders'
+import { SPEECH_PROVIDER_PRESETS, describeLlmConnection } from '../lib/llmProviders'
 import { markTranslateConfigStale } from '../terminal/thoughtTranslate'
 import { useDeskPages } from '../workbench'
 import { SecurityPolicyRows } from './AdminPhase2'
@@ -34,10 +35,13 @@ import {
   AUX_CONN_KEYS,
   AUX_THOUGHT_DEFAULT_KEYS,
   DISK_POLL_INTERVAL_MS,
+  SPEECH_CONN_KEYS,
   applyResetToAuxDefaultsDraft,
   buildAuxConnSavePayload,
   buildAuxConnTestPayload,
   buildAuxThoughtDefaultsSavePayload,
+  buildSpeechConnSavePayload,
+  buildSpeechConnTestPayload,
   canResetSetting,
   clearFieldError,
   collectPageSettingsChanges,
@@ -54,6 +58,7 @@ import {
   initialCustomExpandedFromSettings,
   isAuxConnectionKey,
   isAuxThoughtDefaultKey,
+  isSpeechConnectionKey,
   isDifferentFromDefault,
   isSettingControlDisabled,
   mergeKeysIntoDraft,
@@ -83,6 +88,8 @@ function renderGroupIcon(group: string): ReactNode {
   switch (group) {
     case 'aux_llm':
       return <Sparkles {...p} />
+    case 'speech':
+      return <Mic {...p} />
     case 'storage':
       return <HardDrive {...p} />
     case 'sessions':
@@ -218,6 +225,93 @@ function AuxConnectionSummaryRow({
         ) : (
           <p className="admin-sys-desc">
             {t('llm.conn.unconfigured')} · {t('admin.sysSettings.auxConn.unsetHint')}
+          </p>
+        )}
+      </div>
+      <div className="admin-sys-controls">
+        <button
+          type="button"
+          className="btn admin-sys-aux-btn"
+          disabled={busy || allLocked}
+          onClick={onOpen}
+        >
+          {t(summary.configured ? 'llm.conn.edit' : 'llm.conn.configure')}
+        </button>
+      </div>
+    </div>
+  )
+}
+
+function SpeechConnectionSummaryRow({
+  urlItem,
+  modelItem,
+  keyItem,
+  busy,
+  onOpen,
+}: {
+  urlItem?: AdminSettingItem
+  modelItem?: AdminSettingItem
+  keyItem?: AdminSettingItem
+  busy: boolean
+  onOpen: () => void
+}) {
+  const lang = getLang()
+  const baseUrl = String(urlItem?.value ?? '').trim()
+  const model = String(modelItem?.value ?? '').trim()
+  const keySet = Boolean(keyItem?.value)
+  const keyHint = keyItem?.secret_hint
+  const summary = describeLlmConnection({
+    baseUrl,
+    model,
+    scope: 'admin',
+    lang,
+    customLabel: t('llm.conn.custom'),
+    presets: SPEECH_PROVIDER_PRESETS,
+  })
+
+  const sources = [urlItem?.source, modelItem?.source, keyItem?.source].filter(Boolean)
+  const effectiveSource: AdminSettingItem['source'] = sources.includes('env')
+    ? 'env'
+    : sources.includes('db')
+      ? 'db'
+      : 'default'
+
+  const allLocked = Boolean(urlItem?.locked && modelItem?.locked && keyItem?.locked)
+  const keyText = keySet
+    ? keyHint
+      ? t('llm.conn.keyStatusSetHint', { hint: keyHint })
+      : t('llm.conn.keyStatusSet')
+    : t('llm.conn.keyStatusUnset')
+
+  return (
+    <div className={'admin-sys-item admin-sys-aux-summary' + (allLocked ? ' is-locked' : '')}>
+      <div className="admin-sys-info">
+        <div className="admin-sys-head">
+          <span className="admin-sys-label">{t('admin.sysSettings.speechConn.label')}</span>
+          {effectiveSource !== 'default' && (
+            <span className={'admin-sys-badge is-' + effectiveSource}>{settingSourceLabel(effectiveSource)}</span>
+          )}
+        </div>
+        {summary.configured ? (
+          <div className="admin-sys-aux-detail">
+            <span className="admin-sys-aux-provider">
+              <LlmProviderIcon provider={summary.providerId} size={16} />
+              <span>{summary.providerName}</span>
+            </span>
+            <span className="admin-sys-aux-sep" aria-hidden="true">·</span>
+            <span className="admin-sys-aux-model mono">{summary.model}</span>
+            {summary.host && (
+              <>
+                <span className="admin-sys-aux-sep" aria-hidden="true">·</span>
+                <span className="admin-sys-aux-host mono">{summary.host}</span>
+              </>
+            )}
+            <span className="admin-sys-aux-sep" aria-hidden="true">·</span>
+            <span className="admin-sys-aux-key">{keyText}</span>
+          </div>
+        ) : (
+          <p className="admin-sys-desc">
+            {t('llm.conn.unconfigured')} · {t('admin.sysSettings.speechConn.unsetHint')}
           </p>
         )}
       </div>
@@ -777,6 +871,7 @@ export function AdminSystemSettingsPage() {
   const [saving, setSaving] = useState(false)
   const [resettingKey, setResettingKey] = useState<string | null>(null)
   const [auxDialogOpen, setAuxDialogOpen] = useState(false)
+  const [speechDialogOpen, setSpeechDialogOpen] = useState(false)
   const [defaultsDialogOpen, setDefaultsDialogOpen] = useState(false)
   const [securityDialog, setSecurityDialog] = useState<ReactNode>(null)
   const scrolledHashRef = useRef(false)
@@ -879,6 +974,9 @@ export function AdminSystemSettingsPage() {
   const auxUrlItem = byKey.get('aux_llm_base_url')
   const auxModelItem = byKey.get('aux_llm_model')
   const auxKeyItem = byKey.get('aux_llm_api_key')
+  const speechUrlItem = byKey.get('speech_base_url')
+  const speechModelItem = byKey.get('speech_model')
+  const speechKeyItem = byKey.get('speech_api_key')
   const auxThoughtDefaultItems = useMemo(
     () => (data?.settings ?? []).filter((x) => isAuxThoughtDefaultKey(x.key)),
     [data],
@@ -1032,6 +1130,51 @@ export function AdminSystemSettingsPage() {
     return (res.models ?? []).map((m) => m.id)
   }
 
+  const handleSpeechConnSave = async (val: LlmConnectionValue) => {
+    if (!data) return
+    const { values, errors } = buildSpeechConnSavePayload(data.settings, val)
+    const firstErr = Object.values(errors)[0]
+    if (firstErr) {
+      throw new Error(firstErr)
+    }
+    if (Object.keys(values).length === 0) {
+      return
+    }
+    const updated = await api<AdminSystemSettingsResponse>('PUT', '/api/admin/settings', { values })
+    setData(updated)
+    setDraft((prev) => mergeKeysIntoDraft(prev, updated.settings, SPEECH_CONN_KEYS))
+    setFieldErrors((prev) => {
+      let next = prev
+      for (const k of SPEECH_CONN_KEYS) next = clearFieldError(next, k)
+      return next
+    })
+    toast(t('settings.saved'))
+  }
+
+  const handleSpeechConnTest = async (val: LlmConnectionValue) => {
+    if (!data) throw new Error(t('llm.conn.needUrlAndModel'))
+    const { canTest, payload } = buildSpeechConnTestPayload(data.settings, val)
+    if (!canTest) throw new Error(t('llm.conn.needUrlAndModel'))
+    return api<AdminAuxLLMTestResult>('POST', '/api/admin/settings/speech/test', payload)
+  }
+
+  const handleSpeechFetchModels = async (val: {
+    baseUrl: string
+    apiKey: string
+    signal?: AbortSignal
+  }): Promise<string[]> => {
+    const payload: { base_url?: string; api_key?: string } = {}
+    if (!speechUrlItem?.locked && val.baseUrl) payload.base_url = val.baseUrl
+    if (!speechKeyItem?.locked && val.apiKey) payload.api_key = val.apiKey
+    const res = await api<{ models: { id: string }[] }>(
+      'POST',
+      '/api/admin/settings/speech/models',
+      payload,
+      { signal: val.signal },
+    )
+    return (res.models ?? []).map((m) => m.id)
+  }
+
   const body =
     data === null && failed ? (
       <div className={desk ? 'admin-desk-body' : undefined}>
@@ -1048,7 +1191,9 @@ export function AdminSystemSettingsPage() {
             const visibleItems =
               g.group === 'aux_llm'
                 ? g.items.filter((x) => !isAuxConnectionKey(x.key) && !isAuxThoughtDefaultKey(x.key))
-                : g.items
+                : g.group === 'speech'
+                  ? g.items.filter((x) => !isSpeechConnectionKey(x.key))
+                  : g.items
             return (
               <section
                 key={g.group}
@@ -1068,6 +1213,15 @@ export function AdminSystemSettingsPage() {
                       keyItem={auxKeyItem}
                       busy={saving || !!resettingKey}
                       onOpen={() => setAuxDialogOpen(true)}
+                    />
+                  )}
+                  {g.group === 'speech' && (
+                    <SpeechConnectionSummaryRow
+                      urlItem={speechUrlItem}
+                      modelItem={speechModelItem}
+                      keyItem={speechKeyItem}
+                      busy={saving || !!resettingKey}
+                      onOpen={() => setSpeechDialogOpen(true)}
                     />
                   )}
                   {visibleItems.map((item) => (
@@ -1145,6 +1299,32 @@ export function AdminSystemSettingsPage() {
             onTest={handleAuxConnTest}
             onFetchModels={handleAuxFetchModels}
             onClose={() => setAuxDialogOpen(false)}
+          />
+        )}
+
+        {speechDialogOpen && (
+          <LlmConnectionDialog
+            scope="admin"
+            presets={SPEECH_PROVIDER_PRESETS}
+            icon={<Mic size={18} />}
+            modelHint={t('admin.sysSettings.speechConn.modelHint')}
+            title={t('admin.sysSettings.speechConn.dialogTitle')}
+            subtitle={t('admin.sysSettings.speechConn.dialogSub')}
+            initialBaseUrl={String(speechUrlItem?.value ?? '')}
+            initialModel={String(speechModelItem?.value ?? '')}
+            hasSavedKey={Boolean(speechKeyItem?.value)}
+            savedKeyHint={speechKeyItem?.secret_hint}
+            locks={{
+              baseUrl: speechUrlItem?.locked ? settingLockText(speechUrlItem) : undefined,
+              model: speechModelItem?.locked ? settingLockText(speechModelItem) : undefined,
+              apiKey: speechKeyItem?.locked ? settingLockText(speechKeyItem) : undefined,
+            }}
+            allowEmptyClear={!speechUrlItem?.locked && !speechModelItem?.locked}
+            canClearKey={Boolean(speechKeyItem?.value && !speechKeyItem.locked)}
+            onSave={handleSpeechConnSave}
+            onTest={handleSpeechConnTest}
+            onFetchModels={handleSpeechFetchModels}
+            onClose={() => setSpeechDialogOpen(false)}
           />
         )}
 

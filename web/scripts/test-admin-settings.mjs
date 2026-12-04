@@ -799,7 +799,7 @@ const ALL_KEYS = [
   assert.equal(providers.resolveProviderForUrlInput('http://localhost:11434/v1', 'admin'), 'ollama')
   assert.equal(providers.resolveProviderForUrlInput('http://localhost:11434/v1', 'user'), 'custom')
   assert.equal(providers.resolveProviderForUrlInput('', 'admin'), 'custom')
-  assert.ok(dlgSrc.includes('resolveProviderForUrlInput(nextUrl, scope)'), 'URL input onChange live-updates selected provider')
+  assert.ok(dlgSrc.includes('resolveProviderForUrlInput(nextUrl, scope, presets)'), 'URL input onChange live-updates selected provider')
 }
 
 // 14. Phase 2B: 5 merged groups, new-user defaults dialog, presets + custom toggle,
@@ -807,9 +807,10 @@ const ALL_KEYS = [
 {
   i18n.setLang('zh-CN')
 
-  // 14a. 5 merged groups and unified helper-daemon terminology.
-  assert.deepEqual([...logic.SETTING_GROUP_ORDER], ['aux_llm', 'storage', 'sessions', 'security', 'features'])
+  // 14a. 6 merged groups (including speech) and unified helper-daemon terminology.
+  assert.deepEqual([...logic.SETTING_GROUP_ORDER], ['aux_llm', 'speech', 'storage', 'sessions', 'security', 'features'])
   assert.equal(i18n.t('admin.sysSettings.group.aux_llm'), '辅助模型')
+  assert.equal(i18n.t('admin.sysSettings.group.speech'), '语音输入')
   assert.equal(i18n.t('admin.sysSettings.group.storage'), '存储与录像')
   assert.equal(i18n.t('admin.sysSettings.group.sessions'), '会话与连接')
   assert.equal(i18n.t('admin.sysSettings.group.security'), '安全与登录')
@@ -1016,6 +1017,115 @@ const ALL_KEYS = [
     assert.ok(css.includes('grid-template-columns: repeat(3, minmax(0, 1fr));') && css.includes("data-chip-count='4'"), 'mobile preset chips use equal-width grid with no orphan Custom chip')
     assert.ok(adminSysSrc.includes('titleAction={resetButton}') && adminSysSrc.includes('admin-sys-reset-link'), 'Reset button placed uniformly in title line as a compact text button')
     assert.equal(adminSysSrc.includes('extra={resetButton}'), false, 'Switch row no longer puts Reset button beside switch')
+  }
+
+  // 16. Speech input settings group: presets, shared connection dialog, and daily quota chips.
+  {
+    const providers = await import(loadTs('../src/lib/llmProviders.ts'))
+    i18n.setLang('zh-CN')
+    assert.deepEqual(
+      providers.SPEECH_PROVIDER_PRESETS.map((p) => p.id),
+      ['bailian', 'openai', 'openrouter', 'groq', 'siliconflow'],
+      'speech provider presets list matches spec with Bailian default first',
+    )
+    assert.equal(providers.SPEECH_PROVIDER_PRESETS[0].defaultModel, 'qwen3-asr-flash')
+    assert.equal(providers.SPEECH_PROVIDER_PRESETS[1].defaultModel, 'gpt-transcribe')
+    assert.equal(providers.SPEECH_PROVIDER_PRESETS[2].defaultModel, 'qwen/qwen3-asr-1.7b')
+    assert.equal(providers.SPEECH_PROVIDER_PRESETS[3].defaultModel, 'whisper-large-v3-turbo')
+    assert.equal(providers.SPEECH_PROVIDER_PRESETS[4].defaultModel, 'FunAudioLLM/SenseVoiceSmall')
+
+    // URL inference against speech presets (including /chat/completions and /audio/transcriptions suffixes).
+    assert.equal(
+      providers.inferLlmProviderFromUrl('https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions', 'admin', providers.SPEECH_PROVIDER_PRESETS)?.id,
+      'bailian',
+    )
+    assert.equal(
+      providers.inferLlmProviderFromUrl('https://api.openai.com/v1/audio/transcriptions', 'user', providers.SPEECH_PROVIDER_PRESETS)?.id,
+      'openai',
+    )
+    assert.equal(
+      providers.describeLlmConnection({
+        baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+        model: 'qwen3-asr-flash',
+        scope: 'admin',
+        lang: 'zh-CN',
+        customLabel: '自定义',
+        presets: providers.SPEECH_PROVIDER_PRESETS,
+      }).providerName,
+      '阿里云百炼',
+    )
+
+    // Daily quota chips: 0 (unlimited) / 30 / 60 / 120 minutes + custom.
+    const dailyItem = {
+      key: 'speech_daily_minutes',
+      env: 'CORRAL_SPEECH_DAILY_MINUTES',
+      group: 'speech',
+      type: 'int',
+      unit: 'minutes',
+      value: 60,
+      default_value: 60,
+      min: 0,
+      max: 1440,
+      source: 'default',
+      locked: false,
+    }
+    assert.deepEqual([...logic.getSettingPresets('speech_daily_minutes')], [0, 30, 60, 120])
+    assert.equal(logic.formatPresetChipLabel(dailyItem, 0), '不限')
+    assert.equal(logic.formatPresetChipLabel(dailyItem, 30), '30 分钟')
+    assert.equal(logic.formatPresetChipLabel(dailyItem, 60), '60 分钟')
+    assert.equal(logic.formatPresetChipLabel(dailyItem, 120), '120 分钟')
+    assert.equal(logic.formatSettingValue(dailyItem, 0), '不限')
+    assert.equal(logic.formatSettingValue(dailyItem, 60), '60 分钟')
+    assert.equal(logic.matchesSettingPreset(dailyItem, '0'), 0)
+    assert.equal(logic.matchesSettingPreset(dailyItem, '45'), null)
+    assert.equal(logic.isCustomInputVisible(dailyItem, '45', false), true)
+    assert.equal(logic.validateSettingDraft(dailyItem, '0').ok, true)
+    assert.equal(logic.validateSettingDraft(dailyItem, '1440').ok, true)
+    assert.equal(logic.validateSettingDraft(dailyItem, '-1').ok, false)
+    assert.equal(logic.validateSettingDraft(dailyItem, '1441').ok, false)
+
+    i18n.setLang('en')
+    assert.equal(logic.formatPresetChipLabel(dailyItem, 0), 'Unlimited')
+    assert.equal(logic.formatPresetChipLabel(dailyItem, 60), '60 min')
+    i18n.setLang('zh-CN')
+
+    // Speech connection save & test payload helpers.
+    const speechItems = [
+      { key: 'speech_base_url', env: 'CORRAL_SPEECH_BASE_URL', group: 'speech', type: 'string', value: '', default_value: '', source: 'default', locked: false },
+      { key: 'speech_model', env: 'CORRAL_SPEECH_MODEL', group: 'speech', type: 'string', value: '', default_value: '', source: 'default', locked: false },
+      { key: 'speech_api_key', env: 'CORRAL_SPEECH_API_KEY', group: 'speech', type: 'secret', value: false, default_value: false, source: 'default', locked: false },
+      { key: 'speech_allow_user', env: 'CORRAL_SPEECH_ALLOW_USER', group: 'speech', type: 'bool', value: true, default_value: true, source: 'default', locked: false },
+      dailyItem,
+    ]
+    const saveRes = logic.buildSpeechConnSavePayload(speechItems, {
+      baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1/',
+      model: 'qwen3-asr-flash',
+      apiKey: 'sk-speech-key',
+    })
+    assert.deepEqual(saveRes.errors, {})
+    assert.deepEqual(saveRes.values, {
+      speech_base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+      speech_model: 'qwen3-asr-flash',
+      speech_api_key: 'sk-speech-key',
+    })
+
+    const testRes = logic.buildSpeechConnTestPayload(speechItems, {
+      baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+      model: 'qwen3-asr-flash',
+      apiKey: 'sk-speech-key',
+    })
+    assert.equal(testRes.canTest, true)
+    assert.deepEqual(testRes.payload, {
+      base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+      model: 'qwen3-asr-flash',
+      api_key: 'sk-speech-key',
+    })
+
+    // Shared LlmConnectionDialog is reused with presets={SPEECH_PROVIDER_PRESETS}.
+    assert.ok(adminSysSrc.includes('SpeechConnectionSummaryRow'), 'AdminSystemSettings renders SpeechConnectionSummaryRow')
+    assert.ok(adminSysSrc.includes('presets={SPEECH_PROVIDER_PRESETS}'), 'AdminSystemSettings passes SPEECH_PROVIDER_PRESETS to shared LlmConnectionDialog')
+    assert.ok(adminSysSrc.includes("'/api/admin/settings/speech/test'"), 'AdminSystemSettings tests speech via admin speech endpoint')
+    assert.ok(adminSysSrc.includes("'/api/admin/settings/speech/models'"), 'AdminSystemSettings fetches speech models via admin endpoint')
   }
 }
 
