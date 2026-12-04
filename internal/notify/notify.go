@@ -170,6 +170,10 @@ type Note struct {
 	// Subagent marks alerts originating from a dispatched sub-agent pane so
 	// summary filtering can re-apply user preferences before flushing.
 	Subagent bool `json:"-"`
+	// HeldToken optionally tags a rate-limited summary item with a caller-owned
+	// monotonic round/generation token so CancelHeldRefs can cancel only a
+	// specific wait round without affecting a newer round on the same Tag.
+	HeldToken uint64 `json:"-"`
 	// Seq orders the alerts of a tag (set by Send): a device that gets an
 	// older one after a newer one (pushes can overtake each other) keeps
 	// showing the newer.
@@ -445,12 +449,21 @@ const (
 // SummaryItem describes one rate-limited alert queued for the end-of-window
 // summary (passed to the SetSummaryFilter callback before flushing).
 type SummaryItem struct {
-	Tag      string
-	URL      string
-	NameEn   string
-	NameZh   string
-	Kind     SummaryKind
-	Subagent bool
+	Tag       string
+	HeldToken uint64
+	URL       string
+	NameEn    string
+	NameZh    string
+	Kind      SummaryKind
+	Subagent  bool
+}
+
+// HeldRef identifies a pending rate-limited summary item by Tag and an optional
+// HeldToken. When Token != 0, CancelHeldRefs removes the item only if its
+// HeldToken equals Token; when Token == 0, any item with Tag matches.
+type HeldRef struct {
+	Tag   string
+	Token uint64
 }
 
 // defaultRateWindow is the window of the per-user limit (rateMax alerts in it).
@@ -873,17 +886,21 @@ func (n *Notifier) holdRateLimitedLocked(userID int64, note Note, now, windowEnd
 		n.held[userID] = h
 	}
 	item := SummaryItem{
-		Tag:      note.Tag,
-		URL:      note.URL,
-		NameEn:   nameEn,
-		NameZh:   nameZh,
-		Kind:     note.SummaryKind,
-		Subagent: note.Subagent,
+		Tag:       note.Tag,
+		HeldToken: note.HeldToken,
+		URL:       note.URL,
+		NameEn:    nameEn,
+		NameZh:    nameZh,
+		Kind:      note.SummaryKind,
+		Subagent:  note.Subagent,
 	}
 	updated := false
 	if note.Tag != "" {
 		for i := range h.items {
 			if h.items[i].Tag == note.Tag {
+				if h.items[i].HeldToken != 0 && note.HeldToken != 0 && note.HeldToken < h.items[i].HeldToken {
+					return false
+				}
 				h.items[i] = item
 				updated = true
 				break
@@ -1082,13 +1099,45 @@ func (n *Notifier) CancelHeld(userID int64, tags ...string) int {
 	if n == nil || userID <= 0 || len(tags) == 0 {
 		return 0
 	}
-	want := make(map[string]struct{}, len(tags))
+	refs := make([]HeldRef, 0, len(tags))
 	for _, tag := range tags {
 		if tag != "" {
-			want[tag] = struct{}{}
+			refs = append(refs, HeldRef{Tag: tag})
 		}
 	}
-	if len(want) == 0 {
+	return n.CancelHeldRefs(userID, refs...)
+}
+
+// CancelHeldRefs silently removes pending rate-limited summary items for userID
+// matching refs without sending any notification. A ref with Token != 0 matches
+// only an item whose HeldToken equals Token, preventing a stale cleanup from
+// dropping a newer round that reused the same Tag; a ref with Token == 0 matches
+// any item with that Tag. If removing them leaves the user's pending summary
+// empty (and not currently flushing), its timer is stopped and cleared. Returns
+// the number of items removed.
+func (n *Notifier) CancelHeldRefs(userID int64, refs ...HeldRef) int {
+	if n == nil || userID <= 0 || len(refs) == 0 {
+		return 0
+	}
+	var wantAny map[string]struct{}
+	var wantExact map[HeldRef]struct{}
+	for _, ref := range refs {
+		if ref.Tag == "" {
+			continue
+		}
+		if ref.Token == 0 {
+			if wantAny == nil {
+				wantAny = make(map[string]struct{})
+			}
+			wantAny[ref.Tag] = struct{}{}
+		} else {
+			if wantExact == nil {
+				wantExact = make(map[HeldRef]struct{})
+			}
+			wantExact[ref] = struct{}{}
+		}
+	}
+	if len(wantAny) == 0 && len(wantExact) == 0 {
 		return 0
 	}
 	n.mu.Lock()
@@ -1100,7 +1149,9 @@ func (n *Notifier) CancelHeld(userID int64, tags ...string) int {
 	kept := h.items[:0]
 	removed := 0
 	for _, it := range h.items {
-		if _, drop := want[it.Tag]; drop {
+		_, dropAny := wantAny[it.Tag]
+		_, dropExact := wantExact[HeldRef{Tag: it.Tag, Token: it.HeldToken}]
+		if dropAny || dropExact {
 			removed++
 			continue
 		}

@@ -532,7 +532,7 @@ func TestHerdrStatusMonitorAbortsBlockedIfMovedDuringScreenRead(t *testing.T) {
 		Label:       "racy",
 		TerminalID:  "t-1",
 		StateSeq:    2,
-	}, "corral", "working", "blocked")
+	}, "corral", "working", "blocked", nil)
 
 	select {
 	case ev := <-emitted:
@@ -1490,5 +1490,100 @@ func TestHerdrStatusMonitorAbortedBlockedRecheckEmitsLeaveBlocked(t *testing.T) 
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for gone event when pane disappeared during recheck")
+	}
+}
+
+// TestHerdrStatusMonitorBlockedIncludesLiveAgentPanes verifies that blocked
+// transitions carry the live agent panes from the authoritative snapshot (for
+// terminal-consistent parent-liveness lineage checks) and omit closed panes or
+// plain shells.
+func TestHerdrStatusMonitorBlockedIncludesLiveAgentPanes(t *testing.T) {
+	home := t.TempDir()
+	procRoot := t.TempDir()
+	uid := uint32(os.Geteuid())
+
+	fh := startFakeLocalHerdr(t, herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "corral"}},
+		Panes: []herdrPane{
+			{ID: "w1:p1", WorkspaceID: "w1", AgentStatus: "working", Agent: "claude", Label: "parent", TerminalID: "t-parent", StateSeq: 1},
+			{ID: "w1:p2", WorkspaceID: "w1", AgentStatus: "working", Agent: "claude", Label: "child", TerminalID: "t-child", StateSeq: 1},
+			{ID: "w1:p3", WorkspaceID: "w1", AgentStatus: "", Agent: "", Label: "shell", TerminalID: "t-shell"},
+		},
+	})
+
+	val := NewPathValidator(home, uid, procRoot)
+	val.UpdateHerdrSockets("watch", []string{fh.sockPath})
+	rd := newCapReader(procRoot)
+	herdrExec := NewHerdrExecutor(uid, rd, val)
+
+	statusCh := make(chan proto.AgentStatusEventData, 16)
+	mon := newHerdrStatusMonitor(herdrExec, rd, func(eventName string, data any) (proto.Event, error) {
+		if eventName == proto.EventAgentStatus {
+			if ev, ok := data.(proto.AgentStatusEventData); ok {
+				statusCh <- ev
+			}
+		}
+		return proto.Event{Event: eventName}, nil
+	}, nil, nil, 10*time.Millisecond, 15*time.Millisecond)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		mon.stopAll()
+	}()
+
+	mon.sync(ctx, []string{fh.sockPath})
+	fh.waitSubscriber(t, 3*time.Second)
+
+	// Child becomes blocked while parent is still alive: LivePanes must contain
+	// both w1:p1 and w1:p2, and omit non-agent shell w1:p3.
+	fh.update(herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "corral"}},
+		Panes: []herdrPane{
+			{ID: "w1:p1", WorkspaceID: "w1", AgentStatus: "working", Agent: "claude", Label: "parent", TerminalID: "t-parent", StateSeq: 1},
+			{ID: "w1:p2", WorkspaceID: "w1", AgentStatus: "blocked", Agent: "claude", Label: "child", TerminalID: "t-child", StateSeq: 2},
+			{ID: "w1:p3", WorkspaceID: "w1", AgentStatus: "", Agent: "", Label: "shell", TerminalID: "t-shell"},
+		},
+	}, "Approve?")
+
+	select {
+	case ev := <-statusCh:
+		if ev.PaneID != "w1:p2" || ev.To != "blocked" {
+			t.Fatalf("expected w1:p2 blocked, got %+v", ev)
+		}
+		byPane := make(map[string]proto.AgentLivePane, len(ev.LivePanes))
+		for _, lp := range ev.LivePanes {
+			byPane[lp.PaneID] = lp
+		}
+		if len(byPane) != 2 || byPane["w1:p1"].TerminalID != "t-parent" || byPane["w1:p2"].TerminalID != "t-child" {
+			t.Fatalf("expected LivePanes={w1:p1(t-parent), w1:p2(t-child)}, got %+v", ev.LivePanes)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for blocked event with live parent")
+	}
+
+	// Parent closes and child enters a new blocked round: LivePanes must omit w1:p1.
+	fh.update(herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "corral"}},
+		Panes: []herdrPane{
+			{ID: "w1:p2", WorkspaceID: "w1", AgentStatus: "blocked", Agent: "claude", Label: "child", TerminalID: "t-child", StateSeq: 4},
+		},
+	}, "Approve again?")
+
+	var gotChildBlocked *proto.AgentStatusEventData
+	deadline := time.After(3 * time.Second)
+	for gotChildBlocked == nil {
+		select {
+		case ev := <-statusCh:
+			if ev.PaneID == "w1:p2" && ev.To == "blocked" && ev.StateSeq == 4 {
+				cp := ev
+				gotChildBlocked = &cp
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for orphan blocked(seq=4) event")
+		}
+	}
+	if len(gotChildBlocked.LivePanes) != 1 || gotChildBlocked.LivePanes[0].PaneID != "w1:p2" {
+		t.Fatalf("expected LivePanes=[w1:p2] after parent closed, got %+v", gotChildBlocked.LivePanes)
 	}
 }

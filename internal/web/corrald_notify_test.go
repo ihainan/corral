@@ -1717,28 +1717,31 @@ func TestCorraldNotify_AtomicSeqCheckedCleanupNeverDeletesNewerGeneration(t *tes
 	key := corraldAgentKey{userID: 7, acct: acct, socket: "/tmp/h.sock", paneID: "w1:p1"}
 
 	// Generation 1 entered.
-	seq1, res1, _ := cn.enterBlocked(key, "tid-1", 1)
-	if res1 != enterBlockedOK || seq1 == 0 {
-		t.Fatalf("enterBlocked gen1 failed: seq=%d res=%v", seq1, res1)
+	seq1, prev1, res1, _ := cn.enterBlocked(key, "tid-1", 1)
+	if res1 != enterBlockedOK || seq1 == 0 || prev1 != 0 {
+		t.Fatalf("enterBlocked gen1 failed: seq=%d prev=%d res=%v", seq1, prev1, res1)
 	}
 	// Replay of same (TerminalID, StateSeq) while still blocked is refused.
-	if _, dupRes, _ := cn.enterBlocked(key, "tid-1", 1); dupRes != enterBlockedDuplicate {
+	if _, _, dupRes, _ := cn.enterBlocked(key, "tid-1", 1); dupRes != enterBlockedDuplicate {
 		t.Fatalf("expected duplicate for same (tid, stateSeq), got %v", dupRes)
 	}
-	// Strictly higher StateSeq starts a new wait round in-place without double-counting.
-	seq1b, res1b, _ := cn.enterBlocked(key, "tid-1", 2)
-	if res1b != enterBlockedOK || seq1b <= seq1 {
-		t.Fatalf("expected higher stateSeq to start new round: seq1=%d seq1b=%d res=%v", seq1, seq1b, res1b)
+	// Strictly higher StateSeq starts a new wait round in-place without double-counting,
+	// returning the superseded round's token in prevSeq.
+	seq1b, prev1b, res1b, _ := cn.enterBlocked(key, "tid-1", 2)
+	if res1b != enterBlockedOK || seq1b <= seq1 || prev1b != seq1 {
+		t.Fatalf("expected higher stateSeq to start new round: seq1=%d seq1b=%d prev1b=%d res=%v", seq1, seq1b, prev1b, res1b)
 	}
 	if got := cn.countWaiting(7, nil); got != 1 {
 		t.Fatalf("expected countWaiting=1 after in-place round update, got %d", got)
 	}
 
 	// Leave blocked, then enter generation 2.
-	cn.leaveBlocked(key)
-	seq2, res2, _ := cn.enterBlocked(key, "tid-1", 3)
-	if res2 != enterBlockedOK || seq2 <= seq1 {
-		t.Fatalf("enterBlocked gen2 failed: seq1=%d seq2=%d res=%v", seq1, seq2, res2)
+	if leftSeq, ok := cn.leaveBlocked(key); !ok || leftSeq != seq1b {
+		t.Fatalf("leaveBlocked returned (%d, %v), want (%d, true)", leftSeq, ok, seq1b)
+	}
+	seq2, prev2, res2, _ := cn.enterBlocked(key, "tid-1", 3)
+	if res2 != enterBlockedOK || seq2 <= seq1b || prev2 != 0 {
+		t.Fatalf("enterBlocked gen2 failed: seq1b=%d seq2=%d prev2=%d res=%v", seq1b, seq2, prev2, res2)
 	}
 
 	// Stale generation-1 cleanup must be a no-op and leave generation 2 intact.
@@ -2042,10 +2045,16 @@ func TestCorraldNotify_ReviewJ3_SubagentLineageHonorsNotifySubagentsOff(t *testi
 
 	patchSub(1, "off")
 
-	// Confirmed subagent w1:p2 (same TerminalID) MUST be suppressed when notifySubagents=off.
+	liveWithParent := []proto.AgentLivePane{
+		{PaneID: "w1:p1", Agent: "claude", AgentStatus: herdr.StatusWorking, TerminalID: "term-parent"},
+		{PaneID: "w1:p2", Agent: "claude", AgentStatus: herdr.StatusBlocked, TerminalID: "term-child"},
+	}
+
+	// Confirmed subagent w1:p2 (same TerminalID, live parent w1:p1) MUST be suppressed when notifySubagents=off.
 	env.daemon.emitStatus(proto.AgentStatusEventData{
 		Socket: sock, PaneID: "w1:p2", Workspace: "corral", Agent: "claude", Label: "sub-worker",
 		TerminalID: "term-child", StateSeq: 1, From: herdr.StatusWorking, To: herdr.StatusBlocked,
+		LivePanes: liveWithParent,
 	})
 	assertNoNote(t, env.notes, 180*time.Millisecond)
 	if got := env.h.srv.agentsWaiting(env.uid); got != 0 {
@@ -2056,6 +2065,10 @@ func TestCorraldNotify_ReviewJ3_SubagentLineageHonorsNotifySubagentsOff(t *testi
 	env.daemon.emitStatus(proto.AgentStatusEventData{
 		Socket: sock, PaneID: "w1:p2", Workspace: "corral", Agent: "claude", Label: "reused-top",
 		TerminalID: "term-unrelated", StateSeq: 1, From: herdr.StatusWorking, To: herdr.StatusBlocked,
+		LivePanes: []proto.AgentLivePane{
+			{PaneID: "w1:p1", Agent: "claude", AgentStatus: herdr.StatusWorking, TerminalID: "term-parent"},
+			{PaneID: "w1:p2", Agent: "claude", AgentStatus: herdr.StatusBlocked, TerminalID: "term-unrelated"},
+		},
 	})
 	nReused := waitNote(t, env.notes, 3*time.Second)
 	if nReused.Note.Title != "reused-top needs you" || nReused.Note.Subagent {
@@ -2071,6 +2084,10 @@ func TestCorraldNotify_ReviewJ3_SubagentLineageHonorsNotifySubagentsOff(t *testi
 	env.daemon.emitStatus(proto.AgentStatusEventData{
 		Socket: sock, PaneID: "w1:p3", Workspace: "corral", Agent: "claude", Label: "unlinked-p3",
 		TerminalID: "term-rej", StateSeq: 1, From: herdr.StatusWorking, To: herdr.StatusBlocked,
+		LivePanes: []proto.AgentLivePane{
+			{PaneID: "w1:p1", Agent: "claude", AgentStatus: herdr.StatusWorking, TerminalID: "term-parent"},
+			{PaneID: "w1:p3", Agent: "claude", AgentStatus: herdr.StatusBlocked, TerminalID: "term-rej"},
+		},
 	})
 	nRej := waitNote(t, env.notes, 3*time.Second)
 	if nRej.Note.Title != "unlinked-p3 needs you" || nRej.Note.Subagent {
@@ -2081,17 +2098,21 @@ func TestCorraldNotify_ReviewJ3_SubagentLineageHonorsNotifySubagentsOff(t *testi
 	env.daemon.emitStatus(proto.AgentStatusEventData{
 		Socket: sock, PaneID: "w1:p1", Workspace: "corral", Agent: "claude", Label: "parent-p1",
 		TerminalID: "term-parent", StateSeq: 1, From: herdr.StatusWorking, To: herdr.StatusBlocked,
+		LivePanes: []proto.AgentLivePane{
+			{PaneID: "w1:p1", Agent: "claude", AgentStatus: herdr.StatusBlocked, TerminalID: "term-parent"},
+		},
 	})
 	nTop := waitNote(t, env.notes, 3*time.Second)
 	if nTop.Note.Title != "parent-p1 needs you" || nTop.Note.Subagent {
 		t.Fatalf("expected top-level alert for parent pane, got %+v", nTop.Note)
 	}
 
-	// Re-enable notifySubagents="needs" -> confirmed subagent w1:p2 MUST alert with Subagent=true.
+	// Re-enable notifySubagents="needs" -> confirmed subagent w1:p2 (with live parent) MUST alert with Subagent=true.
 	patchSub(2, "needs")
 	env.daemon.emitStatus(proto.AgentStatusEventData{
 		Socket: sock, PaneID: "w1:p2", Workspace: "corral", Agent: "claude", Label: "sub-worker",
 		TerminalID: "term-child", StateSeq: 2, From: herdr.StatusWorking, To: herdr.StatusBlocked,
+		LivePanes: liveWithParent,
 	})
 	nSub := waitNote(t, env.notes, 3*time.Second)
 	if nSub.Note.Title != "sub-worker needs you" || !nSub.Note.Subagent {
@@ -2209,4 +2230,261 @@ func TestCorraldNotify_ReviewJ4_CancelRateLimitedSummaryOnLifecycleClear(t *test
 		env.h.srv.BeginShutdown(context.Background())
 		assertNoWebhook(t, env.webhooks, 450*time.Millisecond)
 	})
+}
+
+// 16. Review-k #1: a new blocked round (higher StateSeq) superseding a
+// rate-limited earlier round on the same tag MUST cancel the earlier round's
+// held summary item before sending the new alert — even while flushHeld is
+// currently running summaryFilter outside Notifier.mu.
+func TestCorraldNotify_ReviewK1_NewRoundCancelsStaleHeldSummary(t *testing.T) {
+	env := setupCorraldNotifyEnv(t, true)
+	env.h.srv.notifier.Stop()
+	n, err := notify.New(context.Background(), env.h.store, slog.New(slog.NewTextHandler(io.Discard, nil)), notify.Options{
+		LoginValid:      env.h.auth.LoginValid,
+		WebhookPrefixes: []string{env.hookBase + "/"},
+		RateMax:         1,
+		RateWindow:      100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(n.Stop)
+	n.SetBadges(env.h.srv.agentsWaiting)
+	env.h.srv.notifier = n
+
+	inFilter := make(chan struct{}, 1)
+	releaseFilter := make(chan struct{})
+	n.SetSummaryFilter(func(uid int64, it notify.SummaryItem) bool {
+		if uid == env.uid && strings.Contains(it.NameEn, "old-round") {
+			select {
+			case inFilter <- struct{}{}:
+			default:
+			}
+			<-releaseFilter
+		}
+		return env.h.srv.allowSummaryItem(uid, it)
+	})
+
+	const sock = "/tmp/herdr-test/review-k1.sock"
+	emit := func(pane, label string, seq int64) {
+		env.h.srv.onCorraldAgentStatus([]gw.HostUserRef{{
+			HostID: env.hostID, UserID: env.uid, Fingerprint: env.fp, SSHUser: "testuser",
+		}}, proto.AgentStatusEventData{
+			Socket: sock, PaneID: pane, Workspace: "corral", Agent: "claude", Label: label,
+			TerminalID: "term-" + pane, StateSeq: seq, From: herdr.StatusBlocked, To: herdr.StatusBlocked,
+		})
+	}
+
+	// Primer consumes RateMax=1.
+	emit("w1:p1", "primer", 2)
+	_ = waitWebhook(t, env.webhooks, 3*time.Second)
+
+	// Old round is rate-limited into held summary.
+	emit("w1:p2", "old-round", 2)
+	select {
+	case <-inFilter:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for flushHeld to enter summaryFilter")
+	}
+
+	// Rate window has elapsed while flushHeld is in summaryFilter: new round
+	// with higher StateSeq supersedes old round and sends immediately.
+	emit("w1:p2", "new-round", 5)
+	newNote := waitWebhook(t, env.webhooks, 3*time.Second)
+	if !strings.Contains(newNote.Title, "new-round") {
+		close(releaseFilter)
+		t.Fatalf("expected immediate new-round alert, got %+v", newNote)
+	}
+
+	// Releasing flushHeld MUST NOT deliver a stale summary containing old-round.
+	close(releaseFilter)
+	assertNoWebhook(t, env.webhooks, 300*time.Millisecond)
+}
+
+// 17. Review-k #2: a concurrent cleanup (dropUser / clearAccount / leaveBlocked)
+// that clears blocked records before calling CancelHeldRefs MUST NOT cancel a
+// newer wait round that concurrently registered and entered the held summary on
+// the same deterministic tag.
+func TestCorraldNotify_ReviewK2_CleanupDoesNotCancelConcurrentNewRound(t *testing.T) {
+	const sock = "/tmp/herdr-test/review-k2.sock"
+
+	runCase := func(t *testing.T, clearOnly func(env *corraldNotifyEnv) []notify.HeldRef) {
+		t.Helper()
+		env := setupCorraldNotifyEnv(t, true)
+		env.h.srv.notifier.Stop()
+		n, err := notify.New(context.Background(), env.h.store, slog.New(slog.NewTextHandler(io.Discard, nil)), notify.Options{
+			LoginValid:      env.h.auth.LoginValid,
+			WebhookPrefixes: []string{env.hookBase + "/"},
+			RateMax:         1,
+			RateWindow:      250 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(n.Stop)
+		n.SetBadges(env.h.srv.agentsWaiting)
+		n.SetSummaryFilter(env.h.srv.allowSummaryItem)
+		env.h.srv.notifier = n
+
+		emit := func(pane, label string, seq int64) {
+			env.h.srv.onCorraldAgentStatus([]gw.HostUserRef{{
+				HostID: env.hostID, UserID: env.uid, Fingerprint: env.fp, SSHUser: "testuser",
+			}}, proto.AgentStatusEventData{
+				Socket: sock, PaneID: pane, Workspace: "corral", Agent: "claude", Label: label,
+				TerminalID: "term-" + pane, StateSeq: seq, From: herdr.StatusBlocked, To: herdr.StatusBlocked,
+			})
+		}
+
+		// Primer consumes RateMax=1.
+		emit("w1:p1", "primer", 2)
+		_ = waitWebhook(t, env.webhooks, 3*time.Second)
+
+		// Old round is rate-limited into held summary.
+		emit("w1:p2", "old-round", 2)
+
+		// Interleave cleanup at its unlock boundary before CancelHeldRefs:
+		// a concurrent new round enters blocked and gets held under the same
+		// tag before the old cleanup cancels held items.
+		cleared := clearOnly(env)
+		if len(cleared) == 0 {
+			t.Fatal("expected cleanup to return cleared HeldRefs")
+		}
+		emit("w1:p2", "new-round", 5)
+		env.h.srv.cancelCorraldHeldSummaries(env.uid, cleared...)
+
+		// The new round's held summary MUST still flush (never dropped by old cleanup).
+		wh := waitWebhook(t, env.webhooks, 3*time.Second)
+		if !strings.Contains(wh.Title, "new-round") || strings.Contains(wh.Title, "old-round") {
+			t.Fatalf("expected new-round summary to flush intact, got %+v", wh)
+		}
+	}
+
+	t.Run("DropUser", func(t *testing.T) {
+		runCase(t, func(env *corraldNotifyEnv) []notify.HeldRef {
+			return env.h.srv.corraldNotify.dropUser(env.uid)
+		})
+	})
+	t.Run("ClearAccount", func(t *testing.T) {
+		runCase(t, func(env *corraldNotifyEnv) []notify.HeldRef {
+			return env.h.srv.corraldNotify.clearAccount(env.uid, hostAccountID{fingerprint: env.fp, username: "testuser"})
+		})
+	})
+	t.Run("LeaveBlocked", func(t *testing.T) {
+		runCase(t, func(env *corraldNotifyEnv) []notify.HeldRef {
+			acct := hostAccountID{fingerprint: env.fp, username: "testuser"}
+			key := corraldAgentKey{userID: env.uid, acct: acct, socket: sock, paneID: "w1:p2"}
+			prevSeq, ok := env.h.srv.corraldNotify.leaveBlocked(key)
+			if !ok {
+				return nil
+			}
+			return []notify.HeldRef{{Tag: corraldAlertTag(env.uid, acct, sock, "w1:p2"), Token: prevSeq}}
+		})
+	})
+}
+
+// 18. Review-k #3: when a persisted confirmed parent pane is no longer alive
+// (closed/gone), corrald MUST classify the orphan child as a top-level agent
+// (matching terminal path resolveLineageEdges), so notifySubagents="off" does
+// not suppress its alert.
+func TestCorraldNotify_ReviewK3_OrphanSubagentTreatedAsTopLevelLikeTerminal(t *testing.T) {
+	env := setupCorraldNotifyEnv(t, true)
+	const sock = "/tmp/herdr-test/review-k3.sock"
+
+	h, err := env.h.store.Host(context.Background(), env.uid, env.hostID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvKey := herdrServerKey(h, sock)
+	row := store.AgentLineage{
+		OwnerID:      env.uid,
+		HostID:       env.hostID,
+		Server:       srvKey,
+		ChildPane:    "w1:p2",
+		ChildTermID:  "term-child",
+		ParentPane:   "w1:p1",
+		ParentTermID: "term-parent",
+		Source:       store.LineageManual,
+		State:        store.LineageConfirmed,
+	}
+	if _, err := env.h.store.UpsertAgentLineage(context.Background(), row); err != nil {
+		t.Fatal(err)
+	}
+	mustStatus(t, env.admin.do("PATCH", "/api/me/settings", map[string]any{
+		"user":   env.uid,
+		"writer": "corrald-k3-test",
+		"seq":    1,
+		"set":    map[string]any{"notifySubagents": "off"},
+	}), http.StatusOK, "patch notifySubagents=off")
+
+	// 1. Live parent w1:p1 present with matching occupant: both terminal and offline
+	// classify w1:p2 as subagent -> suppressed when notifySubagents="off".
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket: sock, PaneID: "w1:p2", Workspace: "corral", Agent: "claude", Label: "attached-child",
+		TerminalID: "term-child", StateSeq: 1, From: herdr.StatusWorking, To: herdr.StatusBlocked,
+		LivePanes: []proto.AgentLivePane{
+			{PaneID: "w1:p1", Agent: "claude", AgentStatus: herdr.StatusWorking, TerminalID: "term-parent"},
+			{PaneID: "w1:p2", Agent: "claude", AgentStatus: herdr.StatusBlocked, TerminalID: "term-child"},
+		},
+	})
+	assertNoNote(t, env.notes, 180*time.Millisecond)
+
+	// 2. Orphan: parent w1:p1 closed (only w1:p2 live). Terminal path treats w1:p2
+	// as top-level; offline corrald MUST also treat w1:p2 as top-level and alert.
+	termEdges := resolveLineageEdges(
+		[]store.AgentLineage{row},
+		map[string]livePaneInfo{"w1:p2": {PaneID: "w1:p2", TerminalID: "term-child", Agent: "claude", Status: herdr.StatusBlocked}},
+		map[string]bool{"w1:p2": true},
+	)
+	if _, isSub := termEdges["w1:p2"]; isSub {
+		t.Fatalf("sanity check: terminal resolveLineageEdges must treat orphan w1:p2 as top-level")
+	}
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket: sock, PaneID: "w1:p2", Workspace: "corral", Agent: "claude", Label: "orphan-child",
+		TerminalID: "term-child", StateSeq: 2, From: herdr.StatusWorking, To: herdr.StatusBlocked,
+		LivePanes: []proto.AgentLivePane{
+			{PaneID: "w1:p2", Agent: "claude", AgentStatus: herdr.StatusBlocked, TerminalID: "term-child"},
+		},
+	})
+	n := waitNote(t, env.notes, 3*time.Second)
+	if n.Note.Title != "orphan-child needs you" || n.Note.Subagent {
+		t.Fatalf("expected top-level alert for orphan child, got %+v", n.Note)
+	}
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket: sock, PaneID: "w1:p2", Workspace: "corral", Agent: "claude", Label: "orphan-child",
+		TerminalID: "term-child", StateSeq: 3, From: herdr.StatusBlocked, To: herdr.StatusWorking,
+	})
+	waitForAgentsWaiting(t, env.h.srv, env.uid, 0, 2*time.Second)
+
+	// 3. Parent pane reused by a different terminal occupant -> treated as top-level.
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket: sock, PaneID: "w1:p2", Workspace: "corral", Agent: "claude", Label: "reused-parent-child",
+		TerminalID: "term-child", StateSeq: 4, From: herdr.StatusWorking, To: herdr.StatusBlocked,
+		LivePanes: []proto.AgentLivePane{
+			{PaneID: "w1:p1", Agent: "claude", AgentStatus: herdr.StatusWorking, TerminalID: "term-other-parent"},
+			{PaneID: "w1:p2", Agent: "claude", AgentStatus: herdr.StatusBlocked, TerminalID: "term-child"},
+		},
+	})
+	nReused := waitNote(t, env.notes, 3*time.Second)
+	if nReused.Note.Title != "reused-parent-child needs you" || nReused.Note.Subagent {
+		t.Fatalf("expected top-level alert when parent pane was reused, got %+v", nReused.Note)
+	}
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket: sock, PaneID: "w1:p2", Workspace: "corral", Agent: "claude", Label: "reused-parent-child",
+		TerminalID: "term-child", StateSeq: 5, From: herdr.StatusBlocked, To: herdr.StatusWorking,
+	})
+	waitForAgentsWaiting(t, env.h.srv, env.uid, 0, 2*time.Second)
+
+	// 4. Parent pane no longer running an agent (Agent == "") -> treated as top-level.
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket: sock, PaneID: "w1:p2", Workspace: "corral", Agent: "claude", Label: "shell-parent-child",
+		TerminalID: "term-child", StateSeq: 6, From: herdr.StatusWorking, To: herdr.StatusBlocked,
+		LivePanes: []proto.AgentLivePane{
+			{PaneID: "w1:p1", Agent: "", AgentStatus: "", TerminalID: "term-parent"},
+			{PaneID: "w1:p2", Agent: "claude", AgentStatus: herdr.StatusBlocked, TerminalID: "term-child"},
+		},
+	})
+	nShell := waitNote(t, env.notes, 3*time.Second)
+	if nShell.Note.Title != "shell-parent-child needs you" || nShell.Note.Subagent {
+		t.Fatalf("expected top-level alert when parent pane has no live agent, got %+v", nShell.Note)
+	}
 }

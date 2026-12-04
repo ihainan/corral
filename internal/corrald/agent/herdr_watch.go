@@ -247,7 +247,7 @@ func (m *herdrStatusMonitor) emitAllGone(ctx context.Context, sockPath string, p
 		labels[ws.ID] = ws.Label
 	}
 	for _, p := range prev.Panes {
-		m.emitTransition(ctx, sockPath, p, labels[p.WorkspaceID], p.AgentStatus, "gone")
+		m.emitTransition(ctx, sockPath, p, labels[p.WorkspaceID], p.AgentStatus, "gone", nil)
 	}
 }
 
@@ -478,7 +478,7 @@ func (m *herdrStatusMonitor) diffAndEmit(ctx context.Context, sockPath string, p
 					(prevP.TerminalID != p.TerminalID || prevP.StateSeq != p.StateSeq))
 		}
 		if changed {
-			if recheckSnap := m.emitTransition(ctx, sockPath, p, labels[p.WorkspaceID], from, p.AgentStatus); recheckSnap != nil {
+			if recheckSnap := m.emitTransition(ctx, sockPath, p, labels[p.WorkspaceID], from, p.AgentStatus, snap); recheckSnap != nil {
 				// A blocked alert was aborted after re-checking a fresher
 				// snapshot where the pane had already moved on. Update this
 				// pane in effective to the re-checked state (or remove it if
@@ -497,9 +497,9 @@ func (m *herdrStatusMonitor) diffAndEmit(ctx context.Context, sockPath string, p
 						if ws == "" {
 							ws = labels[p.WorkspaceID]
 						}
-						m.emitTransition(ctx, sockPath, *fresh, ws, "blocked", fresh.AgentStatus)
+						m.emitTransition(ctx, sockPath, *fresh, ws, "blocked", fresh.AgentStatus, nil)
 					} else {
-						m.emitTransition(ctx, sockPath, p, labels[p.WorkspaceID], "blocked", "gone")
+						m.emitTransition(ctx, sockPath, p, labels[p.WorkspaceID], "blocked", "gone", nil)
 					}
 				}
 			}
@@ -507,7 +507,7 @@ func (m *herdrStatusMonitor) diffAndEmit(ctx context.Context, sockPath string, p
 	}
 	for _, p := range prev.Panes {
 		if !seen[p.ID] {
-			m.emitTransition(ctx, sockPath, p, labels[p.WorkspaceID], p.AgentStatus, "gone")
+			m.emitTransition(ctx, sockPath, p, labels[p.WorkspaceID], p.AgentStatus, "gone", nil)
 		}
 	}
 	return effective
@@ -547,7 +547,39 @@ func applyRecheckPane(effective *herdrSnapshot, paneID string, recheckSnap *herd
 	return fresh, wsLabel
 }
 
-func (m *herdrStatusMonitor) emitTransition(ctx context.Context, sockPath string, p herdrPane, workspace, from, to string) *herdrSnapshot {
+func liveAgentPanesFromSnapshot(snap *herdrSnapshot) []proto.AgentLivePane {
+	if snap == nil {
+		return nil
+	}
+	seen := make(map[string]bool, len(snap.Panes))
+	out := make([]proto.AgentLivePane, 0, len(snap.Panes))
+	add := func(p herdrPane) {
+		if p.ID == "" || seen[p.ID] || p.Agent == "" || p.AgentStatus == "gone" {
+			return
+		}
+		seen[p.ID] = true
+		sess := ""
+		if p.AgentSession != nil {
+			sess = p.AgentSession.Value
+		}
+		out = append(out, proto.AgentLivePane{
+			PaneID:       p.ID,
+			Agent:        p.Agent,
+			AgentStatus:  p.AgentStatus,
+			TerminalID:   p.TerminalID,
+			AgentSession: sess,
+		})
+	}
+	for _, p := range snap.Panes {
+		add(p)
+	}
+	for _, p := range snap.Agents {
+		add(p)
+	}
+	return out
+}
+
+func (m *herdrStatusMonitor) emitTransition(ctx context.Context, sockPath string, p herdrPane, workspace, from, to string, snap *herdrSnapshot) *herdrSnapshot {
 	ev := proto.AgentStatusEventData{
 		Socket:     sockPath,
 		PaneID:     p.ID,
@@ -564,6 +596,7 @@ func (m *herdrStatusMonitor) emitTransition(ctx context.Context, sockPath string
 		ev.AgentSession = p.AgentSession.Value
 	}
 	if to == "blocked" {
+		liveSnap := snap
 		rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		text, err := m.herdr.ReadPane(rctx, sockPath, p.ID, "visible", 80, false)
 		cancel()
@@ -577,9 +610,9 @@ func (m *herdrStatusMonitor) emitTransition(ctx context.Context, sockPath string
 			ev.ScreenText = text
 		}
 		// Re-check that the pane is still blocked after the screen read.
-		if snap, serr := m.fetchSnapshot(ctx, sockPath); serr == nil && snap != nil {
+		if recheck, serr := m.fetchSnapshot(ctx, sockPath); serr == nil && recheck != nil {
 			stillBlocked := false
-			for _, cur := range snap.Panes {
+			for _, cur := range recheck.Panes {
 				if cur.ID == p.ID {
 					if cur.AgentStatus == "blocked" {
 						stillBlocked = true
@@ -594,9 +627,11 @@ func (m *herdrStatusMonitor) emitTransition(ctx context.Context, sockPath string
 				}
 			}
 			if !stillBlocked {
-				return snap
+				return recheck
 			}
+			liveSnap = recheck
 		}
+		ev.LivePanes = liveAgentPanesFromSnapshot(liveSnap)
 	}
 	if to == "done" && (from == "working" || from == "blocked") && m.lookupLog != nil {
 		if logPath := m.lookupLog(sockPath, p.ID); logPath != "" {

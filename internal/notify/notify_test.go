@@ -1941,4 +1941,45 @@ func TestCancelHeldRemovesMatchingTagsWithoutPush(t *testing.T) {
 		close(releaseFilter)
 		assertNoHook(t, 200*time.Millisecond)
 	})
+
+	t.Run("CancelHeldRefsMatchesTokenAndProtectsNewerRound", func(t *testing.T) {
+		n, u1, _ := setupUsers(t, 200*time.Millisecond)
+
+		if got := n.SendWithOutcome(ctx, u1, Note{Title: "Init", Task: "Init", URL: "/agents", Tag: "init", Kind: "needs", SummaryKind: SummaryNeeds}); got != SendSent {
+			t.Fatalf("init outcome = %v, want SendSent", got)
+		}
+		_ = waitHook(t)
+
+		// Round 1 held on tag "t1".
+		if got := n.SendWithOutcome(ctx, u1, Note{Title: "Round1", Task: "Round1", URL: "/agents", Tag: "t1", Kind: "needs", SummaryKind: SummaryNeeds, HeldToken: 1}); got != SendHeld {
+			t.Fatalf("round1 outcome = %v, want SendHeld", got)
+		}
+		// Newer round 2 supersedes round 1 on the same tag "t1".
+		if got := n.SendWithOutcome(ctx, u1, Note{Title: "Round2", Task: "Round2", URL: "/agents", Tag: "t1", Kind: "needs", SummaryKind: SummaryNeeds, HeldToken: 2}); got != SendHeld {
+			t.Fatalf("round2 outcome = %v, want SendHeld", got)
+		}
+		// Out-of-order older round 1 MUST NOT overwrite newer round 2.
+		if got := n.SendWithOutcome(ctx, u1, Note{Title: "Stale1", Task: "Stale1", URL: "/agents", Tag: "t1", Kind: "needs", SummaryKind: SummaryNeeds, HeldToken: 1}); got != SendDropped {
+			t.Fatalf("out-of-order round1 outcome = %v, want SendDropped", got)
+		}
+		// Stale cleanup for token 1 MUST NOT remove round 2.
+		if removed := n.CancelHeldRefs(u1, HeldRef{Tag: "t1", Token: 1}); removed != 0 {
+			t.Fatalf("CancelHeldRefs stale token = %d, want 0", removed)
+		}
+
+		// Round 2 flushes intact.
+		got := waitHook(t)
+		if !strings.Contains(got.Title, "Round2") || strings.Contains(got.Title, "Round1") || strings.Contains(got.Title, "Stale1") {
+			t.Fatalf("expected Round2 summary, got %+v", got)
+		}
+
+		// Matching token removes the item cleanly without sending.
+		if got := n.SendWithOutcome(ctx, u1, Note{Title: "Round3", Task: "Round3", URL: "/agents", Tag: "t1", Kind: "needs", SummaryKind: SummaryNeeds, HeldToken: 3}); got != SendHeld {
+			t.Fatalf("round3 outcome = %v, want SendHeld", got)
+		}
+		if removed := n.CancelHeldRefs(u1, HeldRef{Tag: "t1", Token: 3}); removed != 1 {
+			t.Fatalf("CancelHeldRefs matching token = %d, want 1", removed)
+		}
+		assertNoHook(t, 350*time.Millisecond)
+	})
 }
