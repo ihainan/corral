@@ -375,6 +375,15 @@ func (n *Notifier) PublicKey() string { return n.vapidPublic }
 
 func (n *Notifier) WebhooksEnabled() bool { return len(n.webhookPrefix) > 0 }
 
+// WebhookPrefixes returns the normalized administrator-allowed webhook URL prefixes.
+func (n *Notifier) WebhookPrefixes() []string {
+	out := make([]string, 0, len(n.webhookPrefix))
+	for _, p := range n.webhookPrefix {
+		out = append(out, p.scheme+"://"+p.host+p.path)
+	}
+	return out
+}
+
 var ErrEndpointNotAllowed = errors.New("push endpoint is not a known push service")
 
 // CheckEndpoint validates a browser-provided push endpoint before we store it.

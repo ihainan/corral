@@ -2131,7 +2131,7 @@ var maxPushSubscriptionsPerUser = 10
 
 func (s *Server) apiPushInfo(w http.ResponseWriter, r *http.Request) {
 	if s.notifier == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"enabled": false})
+		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "webhook_prefixes": []string{}})
 		return
 	}
 	subs, err := s.store.PushSubscriptions(r.Context(), currentUser(r).ID)
@@ -2140,7 +2140,11 @@ func (s *Server) apiPushInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"enabled": true, "public_key": s.notifier.PublicKey(), "devices": subs, "webhooks": s.notifier.WebhooksEnabled(),
+		"enabled":          true,
+		"public_key":       s.notifier.PublicKey(),
+		"devices":          subs,
+		"webhooks":         s.notifier.WebhooksEnabled(),
+		"webhook_prefixes": s.notifier.WebhookPrefixes(),
 	})
 }
 

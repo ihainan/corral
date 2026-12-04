@@ -40,6 +40,11 @@ func newTestNotifier(t *testing.T, opt Options) (*Notifier, *store.Store) {
 
 func TestWebhookPrefixesMatchWholeHostAndSegments(t *testing.T) {
 	n, _ := newTestNotifier(t, Options{WebhookPrefixes: []string{"https://hooks.example.com", "https://api.example.com:8443/hooks/team"}})
+	gotPrefixes := n.WebhookPrefixes()
+	wantPrefixes := []string{"https://hooks.example.com/", "https://api.example.com:8443/hooks/team/"}
+	if len(gotPrefixes) != len(wantPrefixes) || gotPrefixes[0] != wantPrefixes[0] || gotPrefixes[1] != wantPrefixes[1] {
+		t.Fatalf("WebhookPrefixes() = %v, want %v", gotPrefixes, wantPrefixes)
+	}
 	for _, ok := range []string{
 		"https://hooks.example.com", "https://hooks.example.com/", "https://HOOKS.example.com/any/path?x=1",
 		"https://api.example.com:8443/hooks/team", "https://api.example.com:8443/hooks/team/", "https://api.example.com:8443/hooks/team/abc",

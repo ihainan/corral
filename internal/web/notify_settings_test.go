@@ -92,13 +92,16 @@ func TestNotifySettingsAPIValidationAndWebhookGate(t *testing.T) {
 	if pushInfo["webhooks"] != false {
 		t.Fatalf("GET /api/push webhooks = %v, want false", pushInfo["webhooks"])
 	}
+	if prefixes, ok := pushInfo["webhook_prefixes"].([]any); !ok || len(prefixes) != 0 {
+		t.Fatalf("GET /api/push webhook_prefixes = %#v, want empty list", pushInfo["webhook_prefixes"])
+	}
 	mustStatus(t, patch(50, map[string]any{"webhook": "https://hooks.example.com/a"}), http.StatusForbidden, "webhook rejected when disabled")
 	mustStatus(t, patch(51, map[string]any{"webhook": ""}), http.StatusForbidden, "webhook clear rejected when disabled")
 
-	// With webhooks enabled for an allowed prefix, allowed URL saves,
+	// With webhooks enabled for allowed prefixes, allowed URL saves,
 	// disallowed prefix is rejected (422), and empty string clears (200).
 	nWithHook, err := notify.New(context.Background(), h.store, slog.New(slog.NewTextHandler(io.Discard, nil)), notify.Options{
-		WebhookPrefixes: []string{"https://hooks.example.com/team/"},
+		WebhookPrefixes: []string{"https://hooks.example.com/team/", "https://api.day.app"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -109,6 +112,9 @@ func TestNotifySettingsAPIValidationAndWebhookGate(t *testing.T) {
 	pushInfo = admin.do("GET", "/api/push", nil).json()
 	if pushInfo["webhooks"] != true {
 		t.Fatalf("GET /api/push webhooks = %v, want true", pushInfo["webhooks"])
+	}
+	if prefixes, ok := pushInfo["webhook_prefixes"].([]any); !ok || len(prefixes) != 2 || prefixes[0] != "https://hooks.example.com/team/" || prefixes[1] != "https://api.day.app/" {
+		t.Fatalf("GET /api/push webhook_prefixes = %#v, want [https://hooks.example.com/team/ https://api.day.app/]", pushInfo["webhook_prefixes"])
 	}
 	mustStatus(t, patch(60, map[string]any{"webhook": "https://evil.example.com/team/x"}), http.StatusUnprocessableEntity, "disallowed webhook prefix")
 	mustStatus(t, patch(61, map[string]any{"webhook": "https://hooks.example.com/team/abc?token=1"}), http.StatusOK, "allowed webhook prefix")
