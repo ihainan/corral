@@ -346,10 +346,14 @@ func TestRekeyReportsRemainingAndRejectsIdenticalKeys(t *testing.T) {
 	if sum.Failed != 0 || sum.Remaining != 0 {
 		t.Fatalf("want failed=0 remaining=0, got %+v", sum)
 	}
+	prev, err := st.TranslateConfigOf(ctx, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := st.SaveTranslateConfigKeepKey(ctx, &store.TranslateConfig{
 		UserID: uid, Enabled: false, Mode: "polish", TargetLang: "en",
-		BaseURL: "https://api.example.com/v1", Model: "m2",
-	}); err != nil {
+		BaseURL: prev.BaseURL, Model: "m2",
+	}, prev.HasSaved, prev.BaseURL, len(prev.Ciphertext) > 0); err != nil {
 		t.Fatalf("SaveTranslateConfigKeepKey: %v", err)
 	}
 	tc, err := st.TranslateConfigOf(ctx, uid)
