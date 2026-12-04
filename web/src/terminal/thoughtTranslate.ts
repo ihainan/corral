@@ -260,6 +260,14 @@ export async function testTranslateConfig(draft?: {
   return api<TranslateTestResult>('POST', '/api/me/translate/test', draft ?? {})
 }
 
+export async function fetchUserTranslateModels(draft: {
+  base_url?: string
+  api_key?: string
+}): Promise<string[]> {
+  const res = await api<{ models: { id: string }[] }>('POST', '/api/me/translate/models', draft)
+  return (res.models ?? []).map((m) => m.id)
+}
+
 // Fast client-side script check mirroring internal/web/translate.go needsThoughtTranslation.
 // Strips code blocks, inline code, URLs, and Unix paths so code-heavy reasoning
 // is classified purely by its natural-language prose.

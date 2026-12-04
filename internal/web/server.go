@@ -303,6 +303,7 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /api/me/translate", SignedIn, s.apiGetTranslateConfig)
 	s.handle("PUT /api/me/translate", SignedIn, s.apiPutTranslateConfig)
 	s.handle("POST /api/me/translate/test", SignedIn, s.apiTestTranslateConfig)
+	s.handle("POST /api/me/translate/models", SignedIn, s.apiListUserTranslateModels)
 	s.handle("POST /api/translate/thoughts", SignedIn, s.apiTranslateThoughts)
 	s.handle("GET /api/me/totp", SignedIn, s.apiTOTPStatus)
 	s.handle("POST /api/me/totp/begin", SignedIn, s.apiTOTPBegin)
@@ -470,6 +471,7 @@ func (s *Server) registerRoutes() {
 	s.handle("PUT /api/admin/settings", AdminOnly, s.apiAdminPutSettings)
 	s.handle("DELETE /api/admin/settings/{key}", AdminOnly, s.apiAdminResetSetting)
 	s.handle("POST /api/admin/settings/aux-llm/test", AdminOnly, s.apiAdminTestAuxLLM)
+	s.handle("POST /api/admin/settings/aux-llm/models", AdminOnly, s.apiAdminListAuxLLMModels)
 
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
 	s.mux.Handle("/api/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

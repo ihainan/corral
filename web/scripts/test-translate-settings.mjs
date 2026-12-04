@@ -414,4 +414,72 @@ const logic = await import(logicUrl)
   assert.equal(stLazy.text, '懒刷新后的译文C')
 }
 
+// 6. Personal connection dialog helpers & UI contract:
+//    - blank API key keeps saved key intact
+//    - personal dialog uses scope="user" (no Ollama)
+//    - no bottom Save/Test bar in Settings page; mode & target language save immediately
+//    - zh-CN category label uses Chinese "对话模式"
+{
+  i18n.setLang('zh-CN')
+  assert.equal(i18n.t('settings.cat.chat'), '对话模式')
+
+  const saveNoKey = logic.buildUserConnectionSavePatch({
+    baseUrl: 'https://api.deepseek.com/v1',
+    model: 'deepseek-flash',
+    apiKey: '',
+  })
+  assert.deepEqual(saveNoKey, {
+    aux_source: 'user',
+    base_url: 'https://api.deepseek.com/v1',
+    model: 'deepseek-flash',
+  })
+  assert.equal('api_key' in saveNoKey, false, 'blank API key must not overwrite saved key')
+
+  const saveWithKey = logic.buildUserConnectionSavePatch({
+    baseUrl: 'https://api.deepseek.com/v1',
+    model: 'deepseek-flash',
+    apiKey: 'sk-new-personal',
+  })
+  assert.deepEqual(saveWithKey, {
+    aux_source: 'user',
+    base_url: 'https://api.deepseek.com/v1',
+    model: 'deepseek-flash',
+    api_key: 'sk-new-personal',
+  })
+
+  const cfg = {
+    enabled: true,
+    mode: 'summarize',
+    target_lang: 'en',
+    aux_source: 'user',
+    active_source: 'user',
+    active_model: 'deepseek-flash',
+    org_aux: { configured: true, model: 'gpt-4o-mini', allow_user: true },
+    base_url: 'https://api.deepseek.com/v1',
+    model: 'deepseek-flash',
+    has_key: true,
+  }
+  assert.equal(logic.hasPersonalConnectionConfigured(cfg), true)
+  assert.equal(logic.hasPersonalConnectionConfigured({ ...cfg, base_url: '', model: '' }), false)
+
+  const testPayload = logic.buildUserConnectionTestPayload(cfg, {
+    baseUrl: 'https://openrouter.ai/api/v1',
+    model: 'google/gemini-2.5-flash-lite',
+    apiKey: '',
+  })
+  assert.deepEqual(testPayload, {
+    aux_source: 'user',
+    mode: 'summarize',
+    target_lang: 'en',
+    base_url: 'https://openrouter.ai/api/v1',
+    model: 'google/gemini-2.5-flash-lite',
+  })
+
+  const settingsSrc = readFileSync(fileURLToPath(new URL('../src/pages/Settings.tsx', import.meta.url)), 'utf8')
+  assert.ok(settingsSrc.includes('LlmConnectionDialog') && settingsSrc.includes('scope="user"'), 'Settings uses shared LlmConnectionDialog with user scope')
+  assert.ok(!settingsSrc.includes('sm-card-foot'), 'removed bottom test/save footer bar from thinking translation card')
+  assert.ok(settingsSrc.includes('updateImmediate({ mode: v })'), 'display mode saves immediately')
+  assert.ok(settingsSrc.includes('updateImmediate({ target_lang: e.target.value })'), 'target language saves immediately')
+}
+
 console.log('translate settings: all tests passed')

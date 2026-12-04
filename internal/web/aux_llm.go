@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -937,5 +938,270 @@ func (s *Server) apiAdminTestAuxLLM(w http.ResponseWriter, r *http.Request) {
 		"original":   sampleIn,
 		"sample":     out,
 		"latency_ms": time.Since(t0).Milliseconds(),
+	})
+}
+
+const (
+	auxModelsMaxRespBytes = 2 << 20
+	auxModelsMaxItems     = 2000
+)
+
+var auxModelsTimeout = 15 * time.Second
+
+type auxModelItem struct {
+	ID string `json:"id"`
+}
+
+func auxModelsEndpointURL(baseURL string) (string, error) {
+	norm, err := normalizeTranslateBaseURL(baseURL)
+	if err != nil {
+		return "", err
+	}
+	u, err := url.Parse(norm)
+	if err != nil {
+		return "", err
+	}
+	if strings.HasSuffix(u.Path, "/chat/completions") {
+		u.Path = strings.TrimSuffix(u.Path, "/chat/completions")
+	}
+	if strings.HasSuffix(u.Path, "/models") {
+		return u.String(), nil
+	}
+	return url.JoinPath(u.String(), "models")
+}
+
+func (s *Server) fetchAuxModels(ctx context.Context, baseURL, apiKey string, adminRules bool) ([]auxModelItem, error) {
+	endpoint, err := auxModelsEndpointURL(baseURL)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	resp, err := s.auxHTTPClient(adminRules).Do(req)
+	if err != nil {
+		return nil, classifyAuxTransportErr(err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, auxModelsMaxRespBytes))
+	if err != nil {
+		return nil, classifyAuxTransportErr(err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := strings.TrimSpace(string(raw))
+		if len(msg) > 512 {
+			msg = msg[:512]
+		}
+		return nil, &auxLLMCallError{
+			Kind:       "upstream_status",
+			StatusCode: resp.StatusCode,
+			Detail:     msg,
+		}
+	}
+	var parsed struct {
+		Data []struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"data"`
+		Models []struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, &auxLLMCallError{Kind: "invalid_response"}
+	}
+	seen := make(map[string]struct{})
+	ids := make([]string, 0, len(parsed.Data)+len(parsed.Models))
+	add := func(rawID string) {
+		id := strings.TrimSpace(rawID)
+		if id == "" || len(id) > translateMaxModelLen {
+			return
+		}
+		if _, ok := seen[id]; ok {
+			return
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	for _, m := range parsed.Data {
+		if m.ID != "" {
+			add(m.ID)
+		} else {
+			add(m.Name)
+		}
+	}
+	if len(ids) == 0 {
+		for _, m := range parsed.Models {
+			if m.ID != "" {
+				add(m.ID)
+			} else {
+				add(m.Name)
+			}
+		}
+	}
+	sort.Strings(ids)
+	if len(ids) > auxModelsMaxItems {
+		ids = ids[:auxModelsMaxItems]
+	}
+	out := make([]auxModelItem, len(ids))
+	for i, id := range ids {
+		out[i] = auxModelItem{ID: id}
+	}
+	return out, nil
+}
+
+// POST /api/admin/settings/aux-llm/models
+func (s *Server) apiAdminListAuxLLMModels(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		BaseURL string `json:"base_url"`
+		APIKey  string `json:"api_key"`
+	}
+	if r.ContentLength != 0 {
+		if err := readJSON(r, &b); err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+	}
+
+	snap := s.sysSettings.AuxOrgSnapshot()
+	baseURL := snap.BaseURL
+	if raw := strings.TrimSpace(b.BaseURL); raw != "" {
+		norm, err := normalizeTranslateBaseURL(raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		if s.sysSettings.lockReason(SettingAuxLLMBaseURL) == SettingLockEnv && !sameNormalizedAuxURL(norm, snap.BaseURL) {
+			writeErrorExtra(w, http.StatusConflict, "env_override", "aux_llm_base_url is controlled by deployment configuration (CORRAL_AUX_LLM_BASE_URL)", map[string]any{
+				"field": SettingAuxLLMBaseURL,
+				"env":   "CORRAL_AUX_LLM_BASE_URL",
+			})
+			return
+		}
+		baseURL = norm
+	}
+	if baseURL == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "base URL is required")
+		return
+	}
+
+	apiKey := strings.TrimSpace(b.APIKey)
+	if len(apiKey) > translateMaxKeyLen {
+		writeError(w, http.StatusBadRequest, "bad_request", "API key is too long")
+		return
+	}
+	if apiKey != "" && s.sysSettings.lockReason(SettingAuxLLMAPIKey) == SettingLockEnv {
+		writeErrorExtra(w, http.StatusConflict, "env_override", "aux_llm_api_key is controlled by deployment configuration (CORRAL_AUX_LLM_API_KEY)", map[string]any{
+			"field": SettingAuxLLMAPIKey,
+			"env":   "CORRAL_AUX_LLM_API_KEY",
+		})
+		return
+	}
+	if apiKey == "" {
+		if snap.BaseURL != "" && sameNormalizedAuxURL(baseURL, snap.BaseURL) {
+			if snap.DecryptErr != nil {
+				s.internalError(w, r, snap.DecryptErr)
+				return
+			}
+			apiKey = snap.APIKey
+		} else if snap.KeySet {
+			writeError(w, http.StatusBadRequest, "api_key_required", "API key is required when querying a different endpoint URL")
+			return
+		}
+	}
+
+	tctx, cancel := context.WithTimeout(r.Context(), auxModelsTimeout)
+	defer cancel()
+	models, err := s.fetchAuxModels(tctx, baseURL, apiKey, true)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "models_fetch_failed", formatAuxErrorForAdminOrSelfTest(err, apiKey))
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"models": models,
+	})
+}
+
+// POST /api/me/translate/models
+func (s *Server) apiListUserTranslateModels(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		BaseURL string `json:"base_url"`
+		APIKey  string `json:"api_key"`
+	}
+	if r.ContentLength != 0 {
+		if err := readJSON(r, &b); err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+	}
+
+	var snap orgAuxLLMSnapshot
+	if s.sysSettings != nil {
+		snap = s.sysSettings.AuxOrgSnapshot()
+	} else {
+		snap.AllowUser = true
+	}
+	if !snap.AllowUser {
+		writeError(w, http.StatusConflict, "aux_llm_locked", "auxiliary model connection is managed by the administrator")
+		return
+	}
+
+	uid := currentUser(r).ID
+	cfg, err := s.effectiveTranslateConfig(r.Context(), uid)
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+
+	baseURL := cfg.BaseURL
+	if raw := strings.TrimSpace(b.BaseURL); raw != "" {
+		baseURL, err = normalizeTranslateBaseURL(raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+	} else {
+		baseURL, err = normalizeTranslateBaseURL(baseURL)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+	}
+
+	apiKey := strings.TrimSpace(b.APIKey)
+	if len(apiKey) > translateMaxKeyLen {
+		writeError(w, http.StatusBadRequest, "bad_request", "API key is too long")
+		return
+	}
+	if apiKey == "" {
+		if sameNormalizedAuxURL(baseURL, cfg.BaseURL) {
+			apiKey, err = s.openTranslateKey(cfg)
+			if err != nil {
+				s.internalError(w, r, err)
+				return
+			}
+		} else if len(cfg.Ciphertext) > 0 {
+			writeError(w, http.StatusBadRequest, "api_key_required", "API key is required when querying a different endpoint URL")
+			return
+		}
+	}
+
+	tctx, cancel := context.WithTimeout(r.Context(), auxModelsTimeout)
+	defer cancel()
+	models, err := s.fetchAuxModels(tctx, baseURL, apiKey, false)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "models_fetch_failed", formatAuxErrorForAdminOrSelfTest(err, apiKey))
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"models": models,
 	})
 }

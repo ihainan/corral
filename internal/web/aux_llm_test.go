@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ihainan/corral/internal/config"
 	"github.com/ihainan/corral/internal/store"
@@ -1400,5 +1401,186 @@ func TestAuxLLMProxyDomainResolutionPolicy(t *testing.T) {
 	}
 	if proxyHits.Load() != 1 {
 		t.Fatalf("proxy must not be contacted on user test local DNS failure (hits=%d)", proxyHits.Load())
+	}
+}
+
+func TestAuxLLMListModelsAdminAndUser(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	bob := h.member(admin, "bob")
+
+	var internalHits atomic.Int32
+	var lastAuth atomic.Value
+	internalGW := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		internalHits.Add(1)
+		lastAuth.Store(r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]any{
+				{"id": "qwen3:8b"},
+				{"id": "llama3.2:3b"},
+				{"id": "qwen3:8b"},
+				{"id": ""},
+			},
+		})
+	}))
+	defer internalGW.Close()
+
+	// 1. Member cannot call admin models endpoint.
+	mustStatus(t, bob.do("POST", "/api/admin/settings/aux-llm/models", map[string]any{
+		"base_url": internalGW.URL + "/v1",
+	}), http.StatusForbidden, "member cannot call admin models endpoint")
+
+	// 2. User models endpoint rejects loopback and private network addresses with zero hits.
+	for _, blockedURL := range []string{
+		internalGW.URL + "/v1",
+		"http://localhost:11434/v1",
+		"http://127.0.0.1:11434/v1",
+		"http://10.0.0.10:8080/v1",
+		"http://192.168.1.50/v1",
+	} {
+		rBlocked := bob.do("POST", "/api/me/translate/models", map[string]any{
+			"base_url": blockedURL,
+			"api_key":  "sk-user-probe",
+		})
+		mustStatus(t, rBlocked, http.StatusBadGateway, "user models must reject private/loopback "+blockedURL)
+		if !strings.Contains(strings.ToLower(string(rBlocked.Body)), "blocked") {
+			t.Fatalf("expected blocked SSRF error for %s, got: %s", blockedURL, rBlocked.Body)
+		}
+	}
+	if internalHits.Load() != 0 {
+		t.Fatalf("internal gateway must not receive user models probe, got %d hits", internalHits.Load())
+	}
+
+	// 3. Invalid URLs return 400 bad_request.
+	for _, badURL := range []string{
+		"ftp://api.openai.com/v1",
+		"https://api.openai.com/v1?foo=bar",
+		"https://api.openai.com/v1#frag",
+		"https://user:pass@api.openai.com/v1",
+	} {
+		mustStatus(t, bob.do("POST", "/api/me/translate/models", map[string]any{
+			"base_url": badURL,
+		}), http.StatusBadRequest, "invalid user models URL "+badURL)
+		mustStatus(t, admin.do("POST", "/api/admin/settings/aux-llm/models", map[string]any{
+			"base_url": badURL,
+		}), http.StatusBadRequest, "invalid admin models URL "+badURL)
+	}
+
+	// 4. Admin CAN query loopback/local gateway (e.g. Ollama) and gets sorted deduplicated IDs.
+	rAdmin := admin.do("POST", "/api/admin/settings/aux-llm/models", map[string]any{
+		"base_url": internalGW.URL + "/v1/",
+		"api_key":  "sk-admin-key",
+	})
+	mustStatus(t, rAdmin, http.StatusOK, "admin list models from loopback")
+	if internalHits.Load() != 1 {
+		t.Fatalf("expected 1 hit on internal gateway, got %d", internalHits.Load())
+	}
+	if got, _ := lastAuth.Load().(string); got != "Bearer sk-admin-key" {
+		t.Fatalf("expected Bearer sk-admin-key, got %q", got)
+	}
+	var adminResp struct {
+		Models []auxModelItem `json:"models"`
+	}
+	if err := json.Unmarshal(rAdmin.Body, &adminResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(adminResp.Models) != 2 || adminResp.Models[0].ID != "llama3.2:3b" || adminResp.Models[1].ID != "qwen3:8b" {
+		t.Fatalf("unexpected models list: %+v", adminResp.Models)
+	}
+
+	// 5. Saved org key is reused ONLY when normalized URL matches, never for another URL.
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{
+			"aux_llm_base_url": internalGW.URL + "/v1",
+			"aux_llm_model":    "qwen3:8b",
+			"aux_llm_api_key":  "sk-saved-org-secret",
+		},
+	}), http.StatusOK, "save org aux settings")
+
+	rReuse := admin.do("POST", "/api/admin/settings/aux-llm/models", map[string]any{
+		"base_url": internalGW.URL + "/v1/",
+	})
+	mustStatus(t, rReuse, http.StatusOK, "admin models reuses saved key on same normalized URL")
+	if got, _ := lastAuth.Load().(string); got != "Bearer sk-saved-org-secret" {
+		t.Fatalf("expected saved org key reuse, got %q", got)
+	}
+
+	rDiffURL := admin.do("POST", "/api/admin/settings/aux-llm/models", map[string]any{
+		"base_url": internalGW.URL + "/v2",
+	})
+	mustStatus(t, rDiffURL, http.StatusBadRequest, "admin models refuses saved key on different URL")
+	if !strings.Contains(string(rDiffURL.Body), "api_key_required") {
+		t.Fatalf("expected api_key_required, got: %s", rDiffURL.Body)
+	}
+
+	// 6. User models endpoint returns 409 aux_llm_locked when admin locks personal overrides.
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{
+			"aux_llm_allow_user": false,
+		},
+	}), http.StatusOK, "lock user override")
+	rLocked := bob.do("POST", "/api/me/translate/models", map[string]any{
+		"base_url": "https://api.openai.com/v1",
+		"api_key":  "sk-bob",
+	})
+	mustStatus(t, rLocked, http.StatusConflict, "locked user cannot list personal models")
+	if !strings.Contains(string(rLocked.Body), "aux_llm_locked") {
+		t.Fatalf("expected aux_llm_locked, got: %s", rLocked.Body)
+	}
+
+	// Unlock and verify user models works when transport permits the upstream, reusing user's own saved key only.
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{
+			"aux_llm_allow_user": true,
+		},
+	}), http.StatusOK, "unlock user override")
+	h.srv.translateClient = internalGW.Client()
+	mustStatus(t, bob.do("PUT", "/api/me/translate", map[string]any{
+		"aux_source": "user",
+		"base_url":   internalGW.URL + "/v1",
+		"model":      "qwen3:8b",
+		"api_key":    "sk-bob-personal",
+	}), http.StatusOK, "save bob personal translate config")
+
+	rBobOK := bob.do("POST", "/api/me/translate/models", map[string]any{
+		"base_url": internalGW.URL + "/v1",
+	})
+	mustStatus(t, rBobOK, http.StatusOK, "user list models with saved personal key")
+	if got, _ := lastAuth.Load().(string); got != "Bearer sk-bob-personal" {
+		t.Fatalf("expected bob personal key, got %q", got)
+	}
+	rBobDiff := bob.do("POST", "/api/me/translate/models", map[string]any{
+		"base_url": internalGW.URL + "/other/v1",
+	})
+	mustStatus(t, rBobDiff, http.StatusBadRequest, "user models refuses saved personal key on different URL")
+}
+
+func TestAuxLLMListModelsTimeout(t *testing.T) {
+	prevTimeout := auxModelsTimeout
+	auxModelsTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { auxModelsTimeout = prevTimeout })
+
+	slowGW := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(2 * time.Second):
+		case <-r.Context().Done():
+		}
+	}))
+	defer slowGW.Close()
+
+	h := newHarness(t)
+	admin := h.admin()
+	rSlow := admin.do("POST", "/api/admin/settings/aux-llm/models", map[string]any{
+		"base_url": slowGW.URL + "/v1",
+		"api_key":  "sk-slow",
+	})
+	mustStatus(t, rSlow, http.StatusBadGateway, "slow models upstream must time out")
+	if !strings.Contains(strings.ToLower(string(rSlow.Body)), "timed out") {
+		t.Fatalf("expected timed out error, got: %s", rSlow.Body)
 	}
 }

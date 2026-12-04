@@ -7,6 +7,13 @@ import { formatPolicyDuration } from './pageText'
 
 export const DISK_POLL_INTERVAL_MS = 2000
 
+export const AUX_CONN_KEYS = ['aux_llm_base_url', 'aux_llm_model', 'aux_llm_api_key'] as const
+export type AuxConnKey = (typeof AUX_CONN_KEYS)[number]
+
+export function isAuxConnectionKey(key: string): key is AuxConnKey {
+  return key === 'aux_llm_base_url' || key === 'aux_llm_model' || key === 'aux_llm_api_key'
+}
+
 export function shouldPollDiskStatus(status: AdminSystemStatus | null | undefined): boolean {
   return Boolean(status?.disk_usage_calculating)
 }
@@ -84,6 +91,23 @@ export function draftFromSettings(items: AdminSettingItem[]): SettingDraftMap {
   return out
 }
 
+// mergeKeysIntoDraft updates only the named keys (and any locked items) from
+// nextItems while preserving unsaved edits on all other settings.
+export function mergeKeysIntoDraft(
+  prevDraft: SettingDraftMap,
+  nextItems: AdminSettingItem[],
+  keys: readonly string[],
+): SettingDraftMap {
+  const target = new Set(keys)
+  const out: SettingDraftMap = { ...prevDraft }
+  for (const item of nextItems) {
+    if (target.has(item.key) || item.locked || !(item.key in out)) {
+      out[item.key] = draftValueFromItem(item)
+    }
+  }
+  return out
+}
+
 // mergeResetIntoDraft updates only the reset key (and any locked items) from
 // nextItems while preserving unsaved edits on all other settings.
 export function mergeResetIntoDraft(
@@ -91,13 +115,7 @@ export function mergeResetIntoDraft(
   nextItems: AdminSettingItem[],
   resetKey: string,
 ): SettingDraftMap {
-  const out: SettingDraftMap = { ...prevDraft }
-  for (const item of nextItems) {
-    if (item.key === resetKey || item.locked || !(item.key in out)) {
-      out[item.key] = draftValueFromItem(item)
-    }
-  }
-  return out
+  return mergeKeysIntoDraft(prevDraft, nextItems, [resetKey])
 }
 
 export function clearFieldError(
@@ -213,7 +231,7 @@ export function formatSettingRange(item: AdminSettingItem): string {
     })
   }
   if (item.type === 'bool') {
-    return t('admin.sysSettings.range.bool')
+    return ''
   }
   if (item.type === 'enum' && item.key === 'default_language') {
     return t('admin.sysSettings.range.language')
@@ -341,6 +359,55 @@ export function collectSettingsChanges(
     }
   }
   return { values, errors, dirtyKeys }
+}
+
+// collectPageSettingsChanges collects dirty changes for non-connection page settings
+// so saving the page never interferes with the auxiliary model connection dialog.
+export function collectPageSettingsChanges(
+  items: AdminSettingItem[],
+  draft: SettingDraftMap,
+): {
+  values: Record<string, boolean | number | string>
+  errors: Record<string, string>
+  dirtyKeys: string[]
+} {
+  return collectSettingsChanges(
+    items.filter((x) => !isAuxConnectionKey(x.key)),
+    draft,
+  )
+}
+
+// buildAuxConnSavePayload validates and collects ONLY the three auxiliary model
+// connection keys (base_url, model, api_key) for atomic PUT /api/admin/settings.
+// Leaving apiKey empty omits aux_llm_api_key so the server preserves the stored key.
+export function buildAuxConnSavePayload(
+  items: AdminSettingItem[],
+  val: { baseUrl: string; model: string; apiKey: string },
+): {
+  values: Record<string, boolean | number | string>
+  errors: Record<string, string>
+} {
+  const connItems = items.filter((x) => isAuxConnectionKey(x.key))
+  const connDraft: SettingDraftMap = {
+    aux_llm_base_url: val.baseUrl,
+    aux_llm_model: val.model,
+    aux_llm_api_key: val.apiKey,
+  }
+  const { values, errors } = collectSettingsChanges(connItems, connDraft)
+  return { values, errors }
+}
+
+export function buildAuxConnTestPayload(
+  items: AdminSettingItem[],
+  draft: SettingDraftMap,
+  val: { baseUrl: string; model: string; apiKey: string },
+): { canTest: boolean; payload: AuxLLMTestPayload } {
+  return buildAuxLLMTestState(items, {
+    ...draft,
+    aux_llm_base_url: val.baseUrl,
+    aux_llm_model: val.model,
+    aux_llm_api_key: val.apiKey,
+  })
 }
 
 export interface AuxLLMTestPayload {

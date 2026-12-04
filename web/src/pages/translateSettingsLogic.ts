@@ -243,3 +243,44 @@ export function buildUserTranslateTestPayload(
     ...(draft.apiKey.trim() ? { api_key: draft.apiKey.trim() } : {}),
   }
 }
+
+export function hasPersonalConnectionConfigured(config: TranslateConfig | null): boolean {
+  return Boolean(config?.base_url?.trim() && config?.model?.trim())
+}
+
+export function buildUserConnectionSavePatch(val: {
+  baseUrl: string
+  model: string
+  apiKey: string
+}): TranslateConfigPatch {
+  const patch: TranslateConfigPatch = {
+    aux_source: 'user',
+    base_url: val.baseUrl.trim(),
+    model: val.model.trim(),
+  }
+  if (val.apiKey.trim()) {
+    patch.api_key = val.apiKey.trim()
+  }
+  return patch
+}
+
+export function buildUserConnectionTestPayload(
+  config: TranslateConfig | null,
+  val: { baseUrl: string; model: string; apiKey: string },
+): {
+  aux_source: AuxSource
+  mode: TranslateMode
+  target_lang: string
+  base_url: string
+  model: string
+  api_key?: string
+} {
+  return {
+    aux_source: 'user',
+    mode: config?.mode === 'summarize' ? 'summarize' : 'translate',
+    target_lang: config?.target_lang || 'zh-CN',
+    base_url: val.baseUrl.trim(),
+    model: val.model.trim(),
+    ...(val.apiKey.trim() ? { api_key: val.apiKey.trim() } : {}),
+  }
+}

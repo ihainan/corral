@@ -9,17 +9,22 @@ import {
   type AdminSystemSettingsResponse,
   type AdminSystemStatus,
 } from '../api'
-import { t } from '../i18n'
+import { getLang, t } from '../i18n'
 import { PhoneBack, useSession } from '../app'
 import { LoadError, useToast } from '../components/ui'
+import { LlmConnectionDialog, type LlmConnectionValue } from '../components/LlmConnectionDialog'
+import { LlmProviderIcon } from '../components/LlmProviderIcon'
+import { describeLlmConnection } from '../lib/llmProviders'
 import { markTranslateConfigStale } from '../terminal/thoughtTranslate'
 import { useDeskPages } from '../workbench'
 import {
+  AUX_CONN_KEYS,
   DISK_POLL_INTERVAL_MS,
-  buildAuxLLMTestState,
+  buildAuxConnSavePayload,
+  buildAuxConnTestPayload,
   canResetSetting,
   clearFieldError,
-  collectSettingsChanges,
+  collectPageSettingsChanges,
   draftFromSettings,
   enumOptionLabel,
   formatBytes,
@@ -27,7 +32,9 @@ import {
   formatSettingValue,
   formatUptime,
   groupSettings,
+  isAuxConnectionKey,
   isSettingControlDisabled,
+  mergeKeysIntoDraft,
   mergeResetIntoDraft,
   mergeStatusOnly,
   settingDesc,
@@ -60,13 +67,16 @@ function SystemStatusPanel({ status, desk }: { status: AdminSystemStatus; desk: 
       : ''
 
   return (
-    <section className={desk ? 'admin-desk-section admin-sys-status-section' : 'section admin-section admin-sys-status-section'} aria-labelledby="admin-sys-status-title">
+    <section
+      className={desk ? 'admin-sys-section admin-sys-status-section' : 'section admin-section admin-sys-status-section'}
+      aria-labelledby="admin-sys-status-title"
+    >
       <div className="admin-section-head">
         <Activity size={16} aria-hidden="true" />
         <h2 id="admin-sys-status-title">{t('admin.sysSettings.status.title')}</h2>
         {diskHint && <span className="admin-sys-status-updated">{diskHint}</span>}
       </div>
-      <dl className={desk ? 'admin-sys-status-grid is-desk' : 'admin-sys-status-grid'}>
+      <dl className="admin-sys-status-grid">
         <div className="admin-sys-stat">
           <dt>{t('admin.sysSettings.status.version')}</dt>
           <dd className="mono">{versionText}</dd>
@@ -93,6 +103,90 @@ function SystemStatusPanel({ status, desk }: { status: AdminSystemStatus; desk: 
         </div>
       </dl>
     </section>
+  )
+}
+
+function AuxConnectionSummaryRow({
+  urlItem,
+  modelItem,
+  keyItem,
+  busy,
+  onOpen,
+}: {
+  urlItem?: AdminSettingItem
+  modelItem?: AdminSettingItem
+  keyItem?: AdminSettingItem
+  busy: boolean
+  onOpen: () => void
+}) {
+  const lang = getLang()
+  const baseUrl = String(urlItem?.value ?? '').trim()
+  const model = String(modelItem?.value ?? '').trim()
+  const keySet = Boolean(keyItem?.value)
+  const keyHint = keyItem?.secret_hint
+  const summary = describeLlmConnection({
+    baseUrl,
+    model,
+    scope: 'admin',
+    lang,
+    customLabel: t('llm.conn.custom'),
+  })
+
+  const sources = [urlItem?.source, modelItem?.source, keyItem?.source].filter(Boolean)
+  const effectiveSource: AdminSettingItem['source'] = sources.includes('env')
+    ? 'env'
+    : sources.includes('db')
+      ? 'db'
+      : 'default'
+
+  const allLocked = Boolean(urlItem?.locked && modelItem?.locked && keyItem?.locked)
+  const keyText = keySet
+    ? keyHint
+      ? t('llm.conn.keyStatusSetHint', { hint: keyHint })
+      : t('llm.conn.keyStatusSet')
+    : t('llm.conn.keyStatusUnset')
+
+  return (
+    <div className={'admin-sys-item admin-sys-aux-summary' + (allLocked ? ' is-locked' : '')}>
+      <div className="admin-sys-info">
+        <div className="admin-sys-head">
+          <span className="admin-sys-label">{t('admin.sysSettings.auxConn.label')}</span>
+          <span className={'admin-sys-badge is-' + effectiveSource}>{settingSourceLabel(effectiveSource)}</span>
+        </div>
+        {summary.configured ? (
+          <div className="admin-sys-aux-detail">
+            <span className="admin-sys-aux-provider">
+              <LlmProviderIcon provider={summary.providerId} size={16} />
+              <span>{summary.providerName}</span>
+            </span>
+            <span className="admin-sys-aux-sep" aria-hidden="true">·</span>
+            <span className="admin-sys-aux-model mono">{summary.model}</span>
+            {summary.host && (
+              <>
+                <span className="admin-sys-aux-sep" aria-hidden="true">·</span>
+                <span className="admin-sys-aux-host mono">{summary.host}</span>
+              </>
+            )}
+            <span className="admin-sys-aux-sep" aria-hidden="true">·</span>
+            <span className="admin-sys-aux-key">{keyText}</span>
+          </div>
+        ) : (
+          <p className="admin-sys-desc">
+            {t('llm.conn.unconfigured')} · {t('admin.sysSettings.auxConn.unsetHint')}
+          </p>
+        )}
+      </div>
+      <div className="admin-sys-controls">
+        <button
+          type="button"
+          className="btn admin-sys-aux-btn"
+          disabled={busy || allLocked}
+          onClick={onOpen}
+        >
+          {t(summary.configured ? 'llm.conn.edit' : 'llm.conn.configure')}
+        </button>
+      </div>
+    </div>
   )
 }
 
@@ -128,6 +222,8 @@ function SettingRow({
   const unitChoices: DurationUnit[] =
     durationVal.unit === 's' ? ['s', ...DURATION_UNITS] : DURATION_UNITS
 
+  const showMeta = item.type !== 'bool' || item.source !== 'default'
+
   return (
     <div className={'admin-sys-item' + (item.locked ? ' is-locked' : '') + (error ? ' has-error' : '')}>
       <div className="admin-sys-info">
@@ -135,20 +231,24 @@ function SettingRow({
           <label className="admin-sys-label" htmlFor={item.type === 'bool' ? undefined : inputId} id={`${inputId}-label`}>
             {settingLabel(item.key)}
           </label>
-          <span className={'admin-sys-badge is-' + item.source}>{settingSourceLabel(item.source)}</span>
+          {item.source !== 'default' && (
+            <span className={'admin-sys-badge is-' + item.source}>{settingSourceLabel(item.source)}</span>
+          )}
         </div>
         <p className="admin-sys-desc">{settingDesc(item.key)}</p>
-        <div className="admin-sys-meta">
-          <span>
-            {t('admin.sysSettings.effectiveValue', { value: formatSettingValue(item, item.value) })}
-          </span>
-          {item.source !== 'default' && (
+        {showMeta && (
+          <div className="admin-sys-meta">
             <span>
-              {t('admin.sysSettings.defaultValue', { value: formatSettingValue(item, item.default_value) })}
+              {t('admin.sysSettings.effectiveValue', { value: formatSettingValue(item, item.value) })}
             </span>
-          )}
-          {rangeText && <span>{rangeText}</span>}
-        </div>
+            {item.source !== 'default' && (
+              <span>
+                {t('admin.sysSettings.defaultValue', { value: formatSettingValue(item, item.default_value) })}
+              </span>
+            )}
+            {rangeText && <span>{rangeText}</span>}
+          </div>
+        )}
         {item.locked && lockText && (
           <p className="admin-sys-lock" role="note">
             <Lock size={13} aria-hidden="true" />
@@ -238,19 +338,8 @@ function SettingRow({
           <input
             id={inputId}
             type="text"
-            className={
-              item.key === 'aux_llm_base_url' || item.key === 'aux_llm_model'
-                ? 'input mono admin-sys-text'
-                : 'input admin-sys-text'
-            }
+            className="input admin-sys-text"
             value={typeof draftVal === 'string' ? draftVal : ''}
-            placeholder={
-              item.key === 'aux_llm_base_url'
-                ? 'https://api.openai.com/v1'
-                : item.key === 'aux_llm_model'
-                  ? 'gpt-4o-mini'
-                  : ''
-            }
             autoCapitalize="none"
             autoCorrect="off"
             spellCheck={false}
@@ -301,7 +390,7 @@ function SettingRow({
             disabled={busy || resetting}
             onClick={onReset}
           >
-            <RotateCcw size={14} aria-hidden="true" />
+            <RotateCcw size={13} aria-hidden="true" />
             <span>{item.type === 'secret' ? t('admin.sysSettings.clearSecret') : t('admin.sysSettings.resetDefault')}</span>
           </button>
         )}
@@ -320,8 +409,7 @@ export function AdminSystemSettingsPage() {
   const [failed, setFailed] = useState(false)
   const [saving, setSaving] = useState(false)
   const [resettingKey, setResettingKey] = useState<string | null>(null)
-  const [auxTesting, setAuxTesting] = useState(false)
-  const [auxTestState, setAuxTestState] = useState<{ ok: boolean; latency?: number; sample?: string; error?: string } | null>(null)
+  const [auxDialogOpen, setAuxDialogOpen] = useState(false)
 
   const syncBootFromSettings = useCallback(
     (items: AdminSettingItem[]) => {
@@ -396,20 +484,18 @@ export function AdminSystemSettingsPage() {
 
   const groups = useMemo(() => (data ? groupSettings(data.settings) : []), [data])
   const pending = useMemo(
-    () => (data ? collectSettingsChanges(data.settings, draft) : { values: {}, errors: {}, dirtyKeys: [] }),
-    [data, draft],
-  )
-  const auxTest = useMemo(
-    () => (data ? buildAuxLLMTestState(data.settings, draft) : { canTest: false, payload: {} }),
+    () => (data ? collectPageSettingsChanges(data.settings, draft) : { values: {}, errors: {}, dirtyKeys: [] }),
     [data, draft],
   )
   const hasChanges = pending.dirtyKeys.length > 0
 
+  const byKey = useMemo(() => new Map((data?.settings ?? []).map((x) => [x.key, x])), [data])
+  const auxUrlItem = byKey.get('aux_llm_base_url')
+  const auxModelItem = byKey.get('aux_llm_model')
+  const auxKeyItem = byKey.get('aux_llm_api_key')
+
   const setDraftValue = (key: string, val: SettingDraftValue) => {
     setDraft((prev) => ({ ...prev, [key]: val }))
-    if (key.startsWith('aux_llm_')) {
-      setAuxTestState(null)
-    }
     setFieldErrors((prev) => {
       if (!(key in prev)) return prev
       const next = { ...prev }
@@ -418,28 +504,10 @@ export function AdminSystemSettingsPage() {
     })
   }
 
-  const handleAuxTest = async () => {
-    if (!data || auxTesting || saving || resettingKey) return
-    if (!auxTest.canTest) {
-      setAuxTestState({ ok: false, error: t('admin.sysSettings.auxTest.needEndpoint') })
-      return
-    }
-    setAuxTesting(true)
-    setAuxTestState(null)
-    try {
-      const res = await api<AdminAuxLLMTestResult>('POST', '/api/admin/settings/aux-llm/test', auxTest.payload)
-      setAuxTestState({ ok: true, latency: res.latency_ms, sample: res.sample })
-    } catch (err) {
-      setAuxTestState({ ok: false, error: errorText(err) })
-    } finally {
-      setAuxTesting(false)
-    }
-  }
-
   const handleSave = async (e?: FormEvent) => {
     e?.preventDefault()
     if (!data || saving || resettingKey) return
-    const check = collectSettingsChanges(data.settings, draft)
+    const check = collectPageSettingsChanges(data.settings, draft)
     if (Object.keys(check.errors).length > 0) {
       setFieldErrors(check.errors)
       toast(t('admin.sysSettings.fixErrors'), true)
@@ -491,6 +559,53 @@ export function AdminSystemSettingsPage() {
     }
   }
 
+  // Save ONLY the 3 auxiliary model connection keys atomically without touching or
+  // losing unsaved edits on any other settings on the page.
+  const handleAuxConnSave = async (val: LlmConnectionValue) => {
+    if (!data) return
+    const { values, errors } = buildAuxConnSavePayload(data.settings, val)
+    const firstErr = Object.values(errors)[0]
+    if (firstErr) {
+      throw new Error(firstErr)
+    }
+    if (Object.keys(values).length === 0) {
+      return
+    }
+    const updated = await api<AdminSystemSettingsResponse>('PUT', '/api/admin/settings', { values })
+    setData(updated)
+    setDraft((prev) => mergeKeysIntoDraft(prev, updated.settings, AUX_CONN_KEYS))
+    setFieldErrors((prev) => {
+      let next = prev
+      for (const k of AUX_CONN_KEYS) next = clearFieldError(next, k)
+      return next
+    })
+    markTranslateConfigStale({ broadcast: true })
+    toast(t('settings.saved'))
+  }
+
+  const handleAuxConnTest = async (val: LlmConnectionValue) => {
+    if (!data) throw new Error(t('llm.conn.needUrlAndModel'))
+    const { canTest, payload } = buildAuxConnTestPayload(data.settings, draft, val)
+    if (!canTest) throw new Error(t('llm.conn.needUrlAndModel'))
+    return api<AdminAuxLLMTestResult>('POST', '/api/admin/settings/aux-llm/test', payload)
+  }
+
+  const handleAuxFetchModels = async (val: { baseUrl: string; apiKey: string }): Promise<string[]> => {
+    const payload: { base_url?: string; api_key?: string } = {}
+    if (!auxUrlItem?.locked && val.baseUrl) payload.base_url = val.baseUrl
+    if (!auxKeyItem?.locked && val.apiKey) payload.api_key = val.apiKey
+    const res = await api<{ models: { id: string }[] }>('POST', '/api/admin/settings/aux-llm/models', payload)
+    return (res.models ?? []).map((m) => m.id)
+  }
+
+  const handleAuxClearKey = async () => {
+    const updated = await api<AdminSystemSettingsResponse>('DELETE', '/api/admin/settings/aux_llm_api_key')
+    setData(updated)
+    setDraft((prev) => mergeResetIntoDraft(prev, updated.settings, 'aux_llm_api_key'))
+    markTranslateConfigStale({ broadcast: true })
+    toast(t('admin.sysSettings.resetDone'))
+  }
+
   const saveButton = (
     <button
       type="submit"
@@ -515,63 +630,49 @@ export function AdminSystemSettingsPage() {
         <SystemStatusPanel status={data.status} desk={desk} />
         <form id="admin-sys-settings-form" className="admin-sys-form" onSubmit={(e) => void handleSave(e)} noValidate>
           <p className="admin-sys-note">{t('admin.sysSettings.hotReloadNote')}</p>
-          {groups.map((g) => (
-            <section
-              key={g.group}
-              className={desk ? 'admin-desk-section admin-sys-group' : 'section admin-section admin-sys-group'}
-              aria-labelledby={`sys-group-${g.group}`}
-            >
-              <div className="admin-section-head">
-                {g.group === 'aux_llm' ? (
-                  <Sparkles size={16} aria-hidden="true" />
-                ) : (
-                  <SlidersHorizontal size={16} aria-hidden="true" />
-                )}
-                <h2 id={`sys-group-${g.group}`}>{settingGroupTitle(g.group)}</h2>
-              </div>
-              <div className={desk ? 'admin-sys-list is-desk' : 'admin-sys-list'}>
-                {g.items.map((item) => (
-                  <SettingRow
-                    key={item.key}
-                    item={item}
-                    draftVal={draft[item.key]}
-                    error={fieldErrors[item.key]}
-                    busy={saving}
-                    resetting={resettingKey === item.key}
-                    onChange={(val) => setDraftValue(item.key, val)}
-                    onReset={() => void handleReset(item.key)}
-                  />
-                ))}
-                {g.group === 'aux_llm' && (
-                  <div className="admin-sys-aux-test">
-                    <div className="admin-sys-aux-test-info">
-                      <p className="admin-sys-aux-test-hint">{t('admin.sysSettings.auxTest.hint')}</p>
-                      {auxTestState && (
-                        <p
-                          className={auxTestState.ok ? 'admin-sys-aux-test-ok' : 'admin-sys-aux-test-err'}
-                          title={auxTestState.ok ? auxTestState.sample : auxTestState.error}
-                          role={auxTestState.ok ? 'status' : 'alert'}
-                        >
-                          {auxTestState.ok
-                            ? t('admin.sysSettings.auxTest.ok', { ms: auxTestState.latency ?? 0 })
-                            : auxTestState.error}
-                        </p>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      className="btn admin-sys-aux-test-btn"
-                      disabled={auxTesting || saving || !!resettingKey || !auxTest.canTest}
-                      onClick={() => void handleAuxTest()}
-                    >
-                      {t(auxTesting ? 'admin.sysSettings.auxTest.testing' : 'admin.sysSettings.auxTest.button')}
-                    </button>
-                  </div>
-                )}
-              </div>
-            </section>
-          ))}
-          <div className={desk ? 'admin-sys-footer is-desk' : 'admin-sys-footer'}>
+          {groups.map((g) => {
+            const visibleItems = g.group === 'aux_llm' ? g.items.filter((x) => !isAuxConnectionKey(x.key)) : g.items
+            return (
+              <section
+                key={g.group}
+                className={desk ? 'admin-sys-section admin-sys-group' : 'section admin-section admin-sys-group'}
+                aria-labelledby={`sys-group-${g.group}`}
+              >
+                <div className="admin-section-head">
+                  {g.group === 'aux_llm' ? (
+                    <Sparkles size={16} aria-hidden="true" />
+                  ) : (
+                    <SlidersHorizontal size={16} aria-hidden="true" />
+                  )}
+                  <h2 id={`sys-group-${g.group}`}>{settingGroupTitle(g.group)}</h2>
+                </div>
+                <div className="admin-sys-list">
+                  {g.group === 'aux_llm' && (
+                    <AuxConnectionSummaryRow
+                      urlItem={auxUrlItem}
+                      modelItem={auxModelItem}
+                      keyItem={auxKeyItem}
+                      busy={saving || !!resettingKey}
+                      onOpen={() => setAuxDialogOpen(true)}
+                    />
+                  )}
+                  {visibleItems.map((item) => (
+                    <SettingRow
+                      key={item.key}
+                      item={item}
+                      draftVal={draft[item.key]}
+                      error={fieldErrors[item.key]}
+                      busy={saving}
+                      resetting={resettingKey === item.key}
+                      onChange={(val) => setDraftValue(item.key, val)}
+                      onReset={() => void handleReset(item.key)}
+                    />
+                  ))}
+                </div>
+              </section>
+            )
+          })}
+          <div className="admin-sys-footer">
             {hasChanges && (
               <span className="admin-sys-dirty">{t('admin.sysSettings.unsavedCount', { n: pending.dirtyKeys.length })}</span>
             )}
@@ -579,19 +680,43 @@ export function AdminSystemSettingsPage() {
             {saveButton}
           </div>
         </form>
+        {auxDialogOpen && (
+          <LlmConnectionDialog
+            scope="admin"
+            title={t('admin.sysSettings.auxConn.dialogTitle')}
+            subtitle={t('admin.sysSettings.auxConn.dialogSub')}
+            initialBaseUrl={String(auxUrlItem?.value ?? '')}
+            initialModel={String(auxModelItem?.value ?? '')}
+            hasSavedKey={Boolean(auxKeyItem?.value)}
+            savedKeyHint={auxKeyItem?.secret_hint}
+            locks={{
+              baseUrl: auxUrlItem?.locked ? settingLockText(auxUrlItem) : undefined,
+              model: auxModelItem?.locked ? settingLockText(auxModelItem) : undefined,
+              apiKey: auxKeyItem?.locked ? settingLockText(auxKeyItem) : undefined,
+            }}
+            allowEmptyClear={!auxUrlItem?.locked && !auxModelItem?.locked}
+            onSave={handleAuxConnSave}
+            onTest={handleAuxConnTest}
+            onFetchModels={handleAuxFetchModels}
+            onClearKey={auxKeyItem && !auxKeyItem.locked ? handleAuxClearKey : undefined}
+            onClose={() => setAuxDialogOpen(false)}
+          />
+        )}
       </div>
     )
 
   if (desk) {
     return (
       <main className="page page-desk admin-sys-page">
-        <div className="desk-bar">
-          <h1>{t('admin.sysSettings.title')}</h1>
-          <div className="spacer" />
-          {hasChanges && (
-            <span className="admin-sys-dirty">{t('admin.sysSettings.unsavedCount', { n: pending.dirtyKeys.length })}</span>
-          )}
-          {saveButton}
+        <div className="desk-bar admin-sys-bar">
+          <div className="admin-sys-bar-inner">
+            <h1>{t('admin.sysSettings.title')}</h1>
+            <div className="spacer" />
+            {hasChanges && (
+              <span className="admin-sys-dirty">{t('admin.sysSettings.unsavedCount', { n: pending.dirtyKeys.length })}</span>
+            )}
+            {saveButton}
+          </div>
         </div>
         <div className="desk-scroll">{body}</div>
       </main>

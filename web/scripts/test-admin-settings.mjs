@@ -561,4 +561,138 @@ const ALL_KEYS = [
   assert.equal(grouped[0].group, 'aux_llm')
 }
 
+// 10. Auxiliary model connection dialog isolation & provider catalog tests.
+{
+  const providersUrl = loadTs('../src/lib/llmProviders.ts')
+  const providers = await import(providersUrl)
+
+  // Admin scope includes Ollama; user scope MUST NOT include Ollama.
+  const adminList = providers.llmProvidersForScope('admin')
+  const userList = providers.llmProvidersForScope('user')
+  assert.ok(adminList.some((p) => p.id === 'ollama'), 'admin scope includes Ollama')
+  assert.ok(!userList.some((p) => p.id === 'ollama'), 'user scope excludes Ollama')
+  assert.equal(adminList.length, 11)
+  assert.equal(userList.length, 10)
+
+  // Selecting a preset supplies its canonical URL and recommended lightweight model.
+  const openrouter = providers.getLlmProviderPreset('openrouter')
+  assert.equal(openrouter.baseUrl, 'https://openrouter.ai/api/v1')
+  assert.ok(openrouter.defaultModel.length > 0)
+  assert.equal(providers.getLlmProviderPreset('custom'), undefined)
+
+  // URL-to-preset inference handles trailing slashes, uppercase scheme/host, default ports,
+  // /chat/completions suffix, and regional aliases.
+  assert.equal(providers.inferLlmProviderFromUrl('https://api.openai.com/v1/', 'admin')?.id, 'openai')
+  assert.equal(providers.inferLlmProviderFromUrl('HTTPS://API.OPENAI.COM:443/v1///', 'user')?.id, 'openai')
+  assert.equal(providers.inferLlmProviderFromUrl('https://openrouter.ai/api/v1/chat/completions', 'user')?.id, 'openrouter')
+  assert.equal(providers.inferLlmProviderFromUrl('https://generativelanguage.googleapis.com/v1beta/openai/', 'user')?.id, 'gemini')
+  assert.equal(providers.inferLlmProviderFromUrl('https://api.anthropic.com/v1/', 'user')?.id, 'anthropic')
+  assert.equal(providers.inferLlmProviderFromUrl('https://api.deepseek.com', 'user')?.id, 'deepseek')
+  assert.equal(providers.inferLlmProviderFromUrl('https://dashscope-intl.aliyuncs.com/compatible-mode/v1/', 'user')?.id, 'bailian')
+  assert.equal(providers.inferLlmProviderFromUrl('https://api.siliconflow.com/v1', 'user')?.id, 'siliconflow')
+  assert.equal(providers.inferLlmProviderFromUrl('https://api.moonshot.ai/v1/', 'user')?.id, 'moonshot')
+  assert.equal(providers.inferLlmProviderFromUrl('https://api.z.ai/api/paas/v4/', 'user')?.id, 'zhipu')
+  assert.equal(providers.inferLlmProviderFromUrl('http://localhost:11434/v1/', 'admin')?.id, 'ollama')
+  assert.equal(providers.inferLlmProviderFromUrl('http://127.0.0.1:11434/v1', 'admin')?.id, 'ollama')
+  assert.equal(providers.inferLlmProviderFromUrl('http://localhost:11434/v1', 'user'), null, 'user scope treats localhost as custom')
+  assert.equal(providers.inferLlmProviderFromUrl('https://gateway.corp.example/v1', 'admin'), null, 'unknown URL maps to custom')
+
+  // Summary descriptor returns preset name or custom + hostname.
+  const knownSummary = providers.describeLlmConnection({
+    baseUrl: 'https://openrouter.ai/api/v1/',
+    model: 'google/gemini-2.5-flash-lite',
+    scope: 'admin',
+    lang: 'zh-CN',
+    customLabel: '自定义',
+  })
+  assert.equal(knownSummary.configured, true)
+  assert.equal(knownSummary.providerId, 'openrouter')
+  assert.equal(knownSummary.providerName, 'OpenRouter')
+  assert.equal(knownSummary.host, 'openrouter.ai')
+
+  const customSummary = providers.describeLlmConnection({
+    baseUrl: 'https://llm.example.org:8443/v1',
+    model: 'my-model',
+    scope: 'admin',
+    lang: 'zh-CN',
+    customLabel: '自定义',
+  })
+  assert.equal(customSummary.configured, true)
+  assert.equal(customSummary.providerId, 'custom')
+  assert.equal(customSummary.providerName, '自定义')
+  assert.equal(customSummary.host, 'llm.example.org:8443')
+
+  // Dialog save submits ONLY the 3 aux connection keys; blank API key keeps existing key;
+  // merging the response preserves all other unsaved page drafts.
+  const fullItems = [
+    { key: 'aux_llm_base_url', env: 'CORRAL_AUX_LLM_BASE_URL', group: 'aux_llm', type: 'string', value: 'https://api.openai.com/v1', default_value: '', source: 'db', locked: false },
+    { key: 'aux_llm_model', env: 'CORRAL_AUX_LLM_MODEL', group: 'aux_llm', type: 'string', value: 'gpt-4o-mini', default_value: '', source: 'db', locked: false },
+    { key: 'aux_llm_api_key', env: 'CORRAL_AUX_LLM_API_KEY', group: 'aux_llm', type: 'secret', value: true, default_value: false, secret_hint: '1234', source: 'db', locked: false },
+    { key: 'aux_llm_allow_user', env: 'CORRAL_AUX_LLM_ALLOW_USER', group: 'aux_llm', type: 'bool', value: true, default_value: true, source: 'default', locked: false },
+    { key: 'upload_max_mb', env: 'CORRAL_UPLOAD_MAX_MB', group: 'files', type: 'int', unit: 'mb', value: 100, default_value: 100, min: 1, max: 10240, source: 'default', locked: false },
+  ]
+  const pageDraft = {
+    ...logic.draftFromSettings(fullItems),
+    upload_max_mb: '250', // unsaved edit on another setting!
+    aux_llm_allow_user: false, // unsaved edit on another switch!
+  }
+
+  // Page save ignores the 3 aux connection keys.
+  const pagePending = logic.collectPageSettingsChanges(fullItems, {
+    ...pageDraft,
+    aux_llm_base_url: 'https://should-not-submit.example/v1',
+  })
+  assert.deepEqual(Object.keys(pagePending.values).sort(), ['aux_llm_allow_user', 'upload_max_mb'])
+
+  // Dialog save with blank API key submits ONLY changed connection keys (omits aux_llm_api_key and page drafts).
+  const connSaveKeepKey = logic.buildAuxConnSavePayload(fullItems, {
+    baseUrl: 'https://openrouter.ai/api/v1',
+    model: 'google/gemini-2.5-flash-lite',
+    apiKey: '',
+  })
+  assert.deepEqual(connSaveKeepKey.errors, {})
+  assert.deepEqual(connSaveKeepKey.values, {
+    aux_llm_base_url: 'https://openrouter.ai/api/v1',
+    aux_llm_model: 'google/gemini-2.5-flash-lite',
+  })
+  assert.equal('aux_llm_api_key' in connSaveKeepKey.values, false, 'blank API key must keep stored key')
+  assert.equal('upload_max_mb' in connSaveKeepKey.values, false, 'must not submit other unsaved settings')
+
+  // Dialog save with new API key includes all 3 connection keys atomically.
+  const connSaveWithKey = logic.buildAuxConnSavePayload(fullItems, {
+    baseUrl: 'https://openrouter.ai/api/v1',
+    model: 'google/gemini-2.5-flash-lite',
+    apiKey: 'sk-or-new-key',
+  })
+  assert.deepEqual(connSaveWithKey.values, {
+    aux_llm_base_url: 'https://openrouter.ai/api/v1',
+    aux_llm_model: 'google/gemini-2.5-flash-lite',
+    aux_llm_api_key: 'sk-or-new-key',
+  })
+
+  // Merging dialog save result into draft updates ONLY the 3 aux connection keys and preserves page edits.
+  const afterServerItems = fullItems.map((it) =>
+    it.key === 'aux_llm_base_url'
+      ? { ...it, value: 'https://openrouter.ai/api/v1' }
+      : it.key === 'aux_llm_model'
+        ? { ...it, value: 'google/gemini-2.5-flash-lite' }
+        : it,
+  )
+  const mergedDraft = logic.mergeKeysIntoDraft(pageDraft, afterServerItems, logic.AUX_CONN_KEYS)
+  assert.equal(mergedDraft.aux_llm_base_url, 'https://openrouter.ai/api/v1')
+  assert.equal(mergedDraft.aux_llm_model, 'google/gemini-2.5-flash-lite')
+  assert.equal(mergedDraft.upload_max_mb, '250', 'unsaved upload_max_mb preserved after dialog save')
+  assert.equal(mergedDraft.aux_llm_allow_user, false, 'unsaved aux_llm_allow_user preserved after dialog save')
+
+  // Component contract checks: dialog handles test result inside dialog, cancel closes without saving,
+  // and model fetch failure still allows manual typing.
+  const dlgSrc = readFileSync(fileURLToPath(new URL('../src/components/LlmConnectionDialog.tsx', import.meta.url)), 'utf8')
+  assert.ok(dlgSrc.includes('llm-conn-status'), 'test result rendered inside dialog')
+  assert.ok(dlgSrc.includes("t('common.cancel')") && dlgSrc.includes('onClick={close}'), 'cancel closes without saving')
+  assert.ok(dlgSrc.includes('llm.conn.modelsFailed') && !dlgSrc.includes('disabled={Boolean(modelsError)}'), 'model input stays editable when fetching models fails')
+  const adminPageSrc = readFileSync(fileURLToPath(new URL('../src/pages/AdminSystemSettings.tsx', import.meta.url)), 'utf8')
+  assert.ok(adminPageSrc.includes('LlmConnectionDialog') && adminPageSrc.includes('scope="admin"'), 'admin page uses shared LlmConnectionDialog')
+  assert.ok(!adminPageSrc.includes('admin-sys-aux-test'), 'inline page test block moved into dialog')
+}
+
 console.log('admin system settings: all tests passed')
