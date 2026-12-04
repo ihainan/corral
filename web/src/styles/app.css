@@ -1035,12 +1035,14 @@ label.setting { cursor: pointer; }
   .setting:has(.input:not(.switch)),
   .setting:has(select),
   .setting:has(.settings-inline),
+  .setting:has(.font-size-ctl),
   .setting:has(.sm-key-inline),
   .setting-wide { flex-direction: column; align-items: stretch; gap: 8px; }
   .setting:has(.seg):has(.setting-label .hint) > .setting-control,
   .setting:has(.input:not(.switch)) > .setting-control,
   .setting:has(select) > .setting-control,
   .setting:has(.settings-inline) > .setting-control,
+  .setting:has(.font-size-ctl) > .setting-control,
   .setting:has(.sm-key-inline) > .setting-control,
   .setting-wide > .setting-control { align-self: stretch; width: 100%; flex-wrap: wrap; justify-content: flex-start; }
   .setting:has(.seg):has(.setting-label .hint) .seg,
@@ -1056,8 +1058,10 @@ label.setting { cursor: pointer; }
 }
 @container settings-group (max-width: 440px) {
   .setting:has(.scheme-btn),
+  .setting.webhook-bark-row,
   .setting:has(.setting-control > :nth-child(2)) { flex-direction: column; align-items: stretch; gap: 8px; }
   .setting:has(.scheme-btn) > .setting-control,
+  .setting.webhook-bark-row > .setting-control,
   .setting:has(.setting-control > :nth-child(2)) > .setting-control { align-self: stretch; width: 100%; flex-wrap: wrap; justify-content: flex-start; }
   .setting:has(.scheme-btn) .scheme-btn { width: 100%; justify-content: space-between; }
   .setting:has(.seg):not(:has(.setting-label .hint)) .seg button { padding: 0 10px; }
@@ -4361,4 +4365,385 @@ details.adv > .form { margin-top: 16px; }
   min-height: 44px;
   padding: 0 20px;
 }
+
+/* Personal Settings Phase 2A: row icons, subpages, presets, InfoTip ---------- */
+
+.setting-head {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.setting:not(:has(.setting-label .hint)):not(:has(.info-tip-body)) .setting-head {
+  align-items: center;
+}
+.setting-row-ic {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  color: var(--fg-3);
+}
+.setting:has(.setting-label .hint) .setting-row-ic,
+.setting:has(.info-tip-body) .setting-row-ic {
+  margin-top: 1px;
+}
+.setting-title-line {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.setting-switch-label {
+  cursor: pointer;
+}
+.setting-switch-row.is-disabled .setting-switch-label {
+  cursor: default;
+  color: var(--fg-3);
+}
+.setting-nav-summary {
+  flex: none;
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  color: var(--fg-3);
+}
+@media (max-width: 520px) {
+  .setting-nav-summary { max-width: 120px; }
+}
+
+/* InfoTip disclosure */
+.info-tip {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.info-tip-btn {
+  position: relative;
+  width: 22px;
+  height: 22px;
+  min-width: 22px;
+  min-height: 22px;
+  border-radius: 50%;
+  color: var(--fg-3);
+}
+.info-tip-btn:hover,
+.info-tip-btn.is-open {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+@media (pointer: coarse) {
+  .info-tip-btn::after {
+    content: '';
+    position: absolute;
+    inset: -11px;
+  }
+}
+.info-tip-body {
+  display: block;
+  margin-top: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--bg-subtle);
+  color: var(--fg-2);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  font-weight: 400;
+  max-width: 56ch;
+}
+
+/* 3-level breadcrumb & search highlight */
+.sm-crumb-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+.sm-sub-back {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--r-sm);
+  color: var(--fg-2);
+}
+.sm-sub-back:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+.sm-crumb-btn {
+  padding: 2px 6px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: none;
+  color: var(--fg-2);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.sm-crumb-btn:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+.sm-crumb-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+@media (pointer: coarse) {
+  .sm-crumb-btn { min-height: 44px; padding: 0 8px; }
+}
+
+.is-search-hit {
+  animation: settings-hit 1.8s var(--ease);
+}
+@keyframes settings-hit {
+  0% { background: var(--accent-soft); }
+  70% { background: var(--accent-soft); }
+  100% { background: transparent; }
+}
+
+/* Mobile & touch settings home, search, and subpage header */
+.settings-mobile-search {
+  margin-bottom: 16px;
+}
+.settings-mobile-search .sm-search {
+  height: 40px;
+  padding: 0 10px 0 12px;
+  background: var(--surface);
+}
+@media (pointer: coarse) {
+  .settings-mobile-search .sm-search { height: 44px; }
+  .settings-mobile-search .sm-search-clear { width: 44px; height: 44px; }
+}
+.settings-mobile-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+.settings-back-btn {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  color: var(--fg-2);
+}
+@media (pointer: coarse) {
+  .settings-back-btn { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
+}
+.settings-mobile-head-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.settings-mobile-head-text > h1 {
+  margin: 0;
+  font-size: var(--fs-h2);
+  line-height: var(--lh-h2);
+  font-weight: 600;
+  color: var(--fg);
+}
+.settings-mobile-crumb {
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  flex-wrap: wrap;
+}
+.settings-mobile-crumb .sm-crumb-btn {
+  min-height: 0;
+  padding: 0 4px;
+}
+.settings-cat-row {
+  padding-top: 12px;
+  padding-bottom: 12px;
+}
+.settings-cat-summary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.phone-only-section {
+  display: none;
+}
+@media (max-width: 759.98px) {
+  .phone-only-section { display: flex; }
+}
+
+/* Font size quick-select presets alongside stepper */
+.font-size-ctl {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.font-presets {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.font-preset-chip {
+  min-width: 32px;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--bg-subtle);
+  color: var(--fg-2);
+  font: inherit;
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  cursor: pointer;
+}
+.font-preset-chip:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+.font-preset-chip.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+.font-preset-chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+@media (pointer: coarse) {
+  .font-preset-chip { min-width: 44px; min-height: 44px; height: 44px; padding: 0 10px; }
+}
+
+/* Webhook allowed prefixes */
+.webhook-prefix-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.webhook-prefix-chip {
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--bg-subtle);
+  color: var(--fg-2);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  overflow-wrap: anywhere;
+}
+
+/* CustomKeys modal dialog + presets */
+.kl-head-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.kl-head-row > h2 {
+  margin: 0;
+}
+.dialog.ck-dialog {
+  max-width: 600px;
+}
+.ck-dialog-form {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+.ck-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.ck-dialog-foot {
+  justify-content: flex-end;
+}
+.ck-presets {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ck-presets-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ck-preset-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ck-preset-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--surface);
+  color: var(--fg);
+  font: inherit;
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  cursor: pointer;
+  transition: border-color 0.12s var(--ease), background 0.12s var(--ease);
+}
+.ck-preset-chip:hover {
+  background: var(--bg-hover);
+  border-color: var(--line-strong);
+}
+.ck-preset-chip.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+.ck-preset-chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.ck-preset-name {
+  font-weight: 500;
+}
+.ck-preset-code {
+  color: var(--fg-3);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+}
+.ck-preset-chip.is-active .ck-preset-code {
+  color: var(--accent-text);
+}
+.ck-field-with-info {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ck-field-label-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+@media (pointer: coarse) {
+  .ck-preset-chip { min-height: 44px; padding: 6px 12px; }
+  .ck-dialog .dlg-close { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
+  .ck-dialog-foot > .btn { min-height: 44px; }
+}
+@media (max-width: 520px) {
+  .ck-dialog-foot { gap: 8px; }
+  .ck-dialog-foot > .btn { min-height: 44px; }
+}
+
 

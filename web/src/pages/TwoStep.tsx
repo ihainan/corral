@@ -51,10 +51,13 @@ export function TwoStepSetting() {
   // (No password: single sign-on its only way in, the provider's own second step its second step.)
   if (me?.has_password === false && !status?.on) {
     return (
-      <div className="setting">
-        <div className="setting-label">
-          <span>{t('totp.title')}</span>
-          <span className="hint">{t('totp.bySSO')}</span>
+      <div className="setting" data-setting-item="twoStep">
+        <div className="setting-head">
+          <span className="setting-row-ic" aria-hidden="true"><ShieldCheck size={15} strokeWidth={1.75} /></span>
+          <div className="setting-label">
+            <span>{t('totp.title')}</span>
+            <span className="hint">{t('totp.bySSO')}</span>
+          </div>
         </div>
       </div>
     )
@@ -62,22 +65,25 @@ export function TwoStepSetting() {
   return (
     // (Off, one button at the right as the password row's; on, two that go
     // under the words on a narrow screen — ux1101 PG-24.)
-    <div className={'setting' + (status?.on ? ' setting-wide' : '')}>
-      <div className="setting-label">
-        <span>{t('totp.title')}</span>
-        {failed ? (
-          <LoadError onRetry={load} />
-        ) : status === null ? (
-          <span className="hint">{t('common.loading')}</span>
-        ) : status.on ? (
-          <span className="hint">
-            {t('totp.onLead')}
-            {status.recovery_left <= 3 ? <span className="warn-text">{t('totp.fewLeft', { n: status.recovery_left })}</span> : t('totp.left', { n: status.recovery_left })}
-            {status.required ? ' ' + t('totp.requiredByAdmin') : ''}
-          </span>
-        ) : (
-          <span className="hint">{t('totp.offLead')}</span>
-        )}
+    <div className={'setting' + (status?.on ? ' setting-wide' : '')} data-setting-item="twoStep">
+      <div className="setting-head">
+        <span className="setting-row-ic" aria-hidden="true"><ShieldCheck size={15} strokeWidth={1.75} /></span>
+        <div className="setting-label">
+          <span>{t('totp.title')}</span>
+          {failed ? (
+            <LoadError onRetry={load} />
+          ) : status === null ? (
+            <span className="hint">{t('common.loading')}</span>
+          ) : status.on ? (
+            <span className="hint">
+              {t('totp.onLead')}
+              {status.recovery_left <= 3 ? <span className="warn-text">{t('totp.fewLeft', { n: status.recovery_left })}</span> : t('totp.left', { n: status.recovery_left })}
+              {status.required ? ' ' + t('totp.requiredByAdmin') : ''}
+            </span>
+          ) : (
+            <span className="hint">{t('totp.offLead')}</span>
+          )}
+        </div>
       </div>
       {status && !failed && (
         <div className="setting-control">

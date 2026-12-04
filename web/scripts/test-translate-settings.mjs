@@ -418,10 +418,10 @@ const logic = await import(logicUrl)
 //    - blank API key keeps saved key intact
 //    - personal dialog uses scope="user" (no Ollama)
 //    - no bottom Save/Test bar in Settings page; mode & target language save immediately
-//    - zh-CN category label uses Chinese "对话模式"
+//    - zh-CN category label uses Chinese "对话"
 {
   i18n.setLang('zh-CN')
-  assert.equal(i18n.t('settings.cat.chat'), '对话模式')
+  assert.equal(i18n.t('settings.cat.chat'), '对话')
 
   const saveNoKey = logic.buildUserConnectionSavePatch({
     baseUrl: 'https://api.deepseek.com/v1',

@@ -1,21 +1,93 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { ArrowLeft, Bot, ChevronRight, Film, Gauge, Keyboard, KeyRound, Lock, LogOut, Minus, Plus, ScrollText, Search, ServerCog, SlidersHorizontal, SquareTerminal, User, Users, X } from 'lucide-react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import {
+  ArrowLeft,
+  ArrowUpDown,
+  AudioLines,
+  Bell,
+  BellDot,
+  BellRing,
+  Bot,
+  ChevronRight,
+  CircleAlert,
+  CircleCheck,
+  Clipboard,
+  Columns2,
+  Command,
+  CornerDownLeft,
+  Cpu,
+  Download,
+  Eye,
+  FileText,
+  Film,
+  Gauge,
+  GitBranch,
+  Globe,
+  Hand,
+  Image,
+  Info,
+  Keyboard,
+  KeyRound,
+  Languages,
+  Layers,
+  Link2,
+  Lock,
+  LogOut,
+  Minus,
+  Palette,
+  PanelLeft,
+  Pin,
+  PinOff,
+  Plug,
+  Plus,
+  ScrollText,
+  Search,
+  Send,
+  ServerCog,
+  ShieldAlert,
+  SlidersHorizontal,
+  Sparkles,
+  SquareTerminal,
+  Terminal,
+  Timer,
+  Type,
+  User,
+  Users,
+  Volume1,
+  Volume2,
+  Webhook,
+  X,
+} from 'lucide-react'
 import { disablePush, enablePush, pushState, syncPush, type PushState } from '../push'
 import { api, ApiError, authGen, errorText, type Me } from '../api'
 import { getLang, hasKey, setLang, t, type Lang } from '../i18n'
 import { reloadPage } from '../leaveGuard'
 import { savePrefStrict, setPrefs, setPrefsNow, usePrefs } from '../prefs'
 import { triggerCorraldHintsCheck } from '../corraldApi'
-import { navigate } from '../router'
+import { navigate, usePath } from '../router'
 import { rememberSettingsScroll, signOut, takeSettingsScroll, useSession } from '../app'
 import { Confirm, Dialog, Field, isCoarse, LoadError, useToast } from '../components/ui'
+import { InfoTip, Seg, Setting, SettingNavRow, Switch } from '../components/SettingsControls'
 import { LlmConnectionDialog, type LlmConnectionValue } from '../components/LlmConnectionDialog'
 import { LlmProviderIcon } from '../components/LlmProviderIcon'
 import { describeLlmConnection } from '../lib/llmProviders'
 import { AppLink } from '../components/AppLink'
 import { isPlainPrimaryClick } from '../linkPolicy'
-import { filterSettingsNav, fullPageSettingsSections, SETTINGS_CATS, type SettingsCatId, type SettingsIconKey } from './settingsNav'
-import { CurrentScheme, SchemeDialog } from '../terminal/SchemePicker'
+import {
+  buildSettingsPath,
+  filterSettingsNav,
+  fullPageSettingsSections,
+  getCatDef,
+  getSubpageDef,
+  parseSettingsPath,
+  SETTINGS_CATS,
+  type SettingsCatId,
+  type SettingsIconKey,
+  type SettingsItemDef,
+  type SettingsLinkDef,
+  type SettingsSubId,
+} from './settingsNav'
+import { BARK_PRESET_TEMPLATE, FONT_SIZE_PRESETS, isBarkWebhookAllowed } from './settingsPresets'
+import { CurrentScheme, SchemeDialog, useCurrentSchemeName } from '../terminal/SchemePicker'
 import { TwoStepSetting } from './TwoStep'
 import { ssoErrorText } from './Auth'
 import { CustomKeysSection } from './CustomKeys'
@@ -34,6 +106,7 @@ import {
 } from './translateSettingsLogic'
 import { Avatar, AvatarTooLarge, squareAvatar } from '../components/Avatar'
 import { SubscriptionsSection } from './Subscriptions'
+import { isBuiltin, layoutIn } from '../terminal/layout'
 
 // Desktop Settings modal event: opens the two-column native-style Settings
 // dialog over the current workspace (preserving live agents & terminals).
@@ -44,7 +117,7 @@ export function isDesktopSettings(): boolean {
 }
 export function openSettingsModal(cat?: SettingsCatId) {
   if (isDesktopSettings()) window.dispatchEvent(new CustomEvent(OPEN_SETTINGS, { detail: { cat } }))
-  else navigate(cat === 'subscriptions' ? '/subscriptions' : '/settings')
+  else navigate(cat === 'subscriptions' ? '/subscriptions' : cat ? buildSettingsPath(cat) : '/settings')
 }
 
 function useDesktopSettings(): boolean {
@@ -58,7 +131,29 @@ function useDesktopSettings(): boolean {
   return ok
 }
 
-export type { SettingsCatId } from './settingsNav'
+function isTouchScreen(): boolean {
+  if (isCoarse()) return true
+  const hasTouch =
+    navigator.maxTouchPoints > 0 ||
+    'ontouchstart' in window ||
+    window.matchMedia('(any-pointer: coarse)').matches
+  return hasTouch && /iPhone|iPad|Android|Mobile/i.test(navigator.userAgent)
+}
+
+function useCoarsePointer(): boolean {
+  const [coarse, setCoarse] = useState(isTouchScreen)
+  useEffect(() => {
+    const mq = window.matchMedia('(pointer: coarse)')
+    const on = () => setCoarse(isTouchScreen())
+    mq.addEventListener('change', on)
+    return () => mq.removeEventListener('change', on)
+  }, [])
+  return coarse
+}
+
+export type { SettingsCatId, SettingsSubId } from './settingsNav'
+
+const ROW_ICON = { size: 15, strokeWidth: 1.75, 'aria-hidden': true as const }
 
 function renderSettingsIcon(key: SettingsIconKey, p: { size: number; strokeWidth: number; 'aria-hidden': true; className?: string }): ReactNode {
   switch (key) {
@@ -66,6 +161,8 @@ function renderSettingsIcon(key: SettingsIconKey, p: { size: number; strokeWidth
       return <SlidersHorizontal {...p} />
     case 'bot':
       return <Bot {...p} />
+    case 'bell':
+      return <Bell {...p} />
     case 'terminal':
       return <SquareTerminal {...p} />
     case 'keyboard':
@@ -90,42 +187,89 @@ const FONT_MIN = 9
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform)
 const FONT_MAX = 28
 
-function Setting(props: { label: string; hint?: ReactNode; id?: string; children: ReactNode }) {
-  return (
-    <div className="setting">
-      <div className="setting-label">
-        <span id={props.id}>{props.label}</span>
-        {props.hint && <span className="hint">{props.hint}</span>}
-      </div>
-      <div className="setting-control">{props.children}</div>
-    </div>
-  )
+type PushInfo = {
+  enabled: boolean
+  public_key?: string
+  webhooks?: boolean
+  webhook_prefixes?: string[]
+  devices?: { id: number; user_agent: string; created_at: number }[]
 }
 
-function Switch(props: { label: string; checked: boolean; onChange: (v: boolean) => void; hint?: ReactNode }) {
-  return (
-    <label className="setting">
-      <span className="setting-label">
-        <span>{props.label}</span>
-        {props.hint && <span className="hint">{props.hint}</span>}
-      </span>
-      <span className="setting-control">
-        <input type="checkbox" role="switch" className="switch" checked={props.checked} onChange={(e) => props.onChange(e.target.checked)} />
-      </span>
-    </label>
-  )
+// What the notification section shows: a server-side reason it cannot work,
+// a browser state, or "registered" only once the server has confirmed it.
+type PushView = PushState | 'loading' | 'load-failed' | 'unregistered'
+
+function usePushInfo() {
+  const [info, setInfo] = useState<PushInfo | null>(null)
+  const [view, setView] = useState<PushView>('loading')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  const refresh = useCallback(async () => {
+    setError('')
+    let i: PushInfo
+    try {
+      i = await api<PushInfo>('GET', '/api/push')
+    } catch {
+      setView('load-failed')
+      return
+    }
+    setInfo(i)
+    if (!i.enabled) {
+      setView('off')
+      return
+    }
+    const st = await pushState().catch((): PushState => 'unsupported')
+    // A subscription that exists in the browser but not on the server for
+    // this account would never deliver, so confirm it before saying "on".
+    if (st === 'on' && !(await syncPush())) {
+      setView('unregistered')
+      return
+    }
+    setView(st)
+  }, [])
+
+  useEffect(() => {
+    void refresh()
+  }, [refresh])
+
+  const run = useCallback(async (fn: () => Promise<unknown>, failText: string) => {
+    if (busy) return
+    setBusy(true)
+    setError('')
+    try {
+      await fn()
+    } catch (e) {
+      setError(failText + (e instanceof Error && e.message ? ' ' + errorText(e) : ''))
+    } finally {
+      setBusy(false)
+    }
+  }, [busy])
+
+  return { info, view, busy, error, refresh, run }
 }
 
-function Seg<T extends string>(props: { labelledBy: string; value: T; options: [T, string][]; onChange: (v: T) => void }) {
-  return (
-    <div className="seg" role="group" aria-labelledby={props.labelledBy}>
-      {props.options.map(([v, label]) => (
-        <button key={v} type="button" aria-pressed={props.value === v} onClick={() => props.onChange(v)}>
-          {label}
-        </button>
-      ))}
-    </div>
-  )
+function useSearchItemFocus(
+  containerRef: React.RefObject<HTMLElement | null>,
+  targetItemId: string | null,
+  onConsumed: () => void,
+  deps: unknown[],
+) {
+  useEffect(() => {
+    if (!targetItemId) return
+    const root = containerRef.current ?? document
+    const find = () => root.querySelector<HTMLElement>(`[data-setting-item="${targetItemId}"]`)
+    const el = find()
+    if (!el) return
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    el.classList.remove('is-search-hit')
+    void el.offsetWidth
+    el.classList.add('is-search-hit')
+    const timer = window.setTimeout(() => el.classList.remove('is-search-hit'), 1800)
+    onConsumed()
+    return () => window.clearTimeout(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [targetItemId, ...deps])
 }
 
 type ImmediateTranslatePatch = {
@@ -289,7 +433,7 @@ function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
   }
 
   return (
-    <section className="section" data-settings-translate="">
+    <section className="section" data-settings-translate="" data-setting-item="translate">
       <div className="sm-sec-head">
         <h2>{t('settings.translate')}</h2>
         {ui.badgeText && (
@@ -302,12 +446,14 @@ function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
         <Switch
           label={t('settings.translateEnable')}
           hint={t('settings.translateEnableHint')}
+          icon={<Sparkles {...ROW_ICON} />}
           checked={enabled}
           onChange={toggleEnabled}
         />
         <Setting
           label={t('settings.translateMode')}
           hint={t(mode === 'summarize' ? 'settings.translateModeSummarizeHint' : 'settings.translateModeTranslateHint')}
+          icon={<Columns2 {...ROW_ICON} />}
           id={modeId}
         >
           <Seg
@@ -317,7 +463,7 @@ function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
             onChange={handleModeChange}
           />
         </Setting>
-        <Setting label={t('settings.translateLang')} id={langId}>
+        <Setting label={t('settings.translateLang')} icon={<Globe {...ROW_ICON} />} id={langId}>
           <select
             className="input sm-select"
             aria-labelledby={langId}
@@ -334,6 +480,7 @@ function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
           <Setting
             label={t('settings.translateSource')}
             hint={ui.activeLabel || undefined}
+            icon={<Cpu {...ROW_ICON} />}
             id={srcId}
           >
             <Seg
@@ -367,6 +514,7 @@ function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
           <Setting
             label={t('settings.translateOrgModelLabel')}
             hint={ui.locked ? undefined : t('settings.translateOrgModelHint')}
+            icon={<Cpu {...ROW_ICON} />}
             id={orgModelId}
           >
             <span className="sm-aux-model mono" aria-labelledby={orgModelId}>
@@ -378,6 +526,7 @@ function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
         {ui.showPersonalForm && (
           <Setting
             label={t('settings.translateUserConnLabel')}
+            icon={<Plug {...ROW_ICON} />}
             hint={
               personalSummary.configured ? (
                 <span className="user-aux-summary">
@@ -433,30 +582,1084 @@ function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
   )
 }
 
-function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; initialCat?: SettingsCatId; onClose?: () => void }) {
+function validWebhookInput(raw: string): boolean {
+  if (raw === '') return true
+  if (raw.length > 2048 || /\s/.test(raw)) return false
+  try {
+    const u = new URL(raw)
+    return (u.protocol === 'https:' || u.protocol === 'http:') && !!u.hostname && !u.username && !u.password
+  } catch {
+    return false
+  }
+}
+
+function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
+  const toast = useToast()
+  const prefs = usePrefs()
+  const webhookId = useId()
+  const inputRef = useRef<HTMLTextAreaElement>(null)
+  const [webhookDraft, setWebhookDraft] = useState(prefs.webhook)
+  const [webhookBusy, setWebhookBusy] = useState(false)
+  const [webhookErr, setWebhookErr] = useState('')
+  const syncedWebhookRef = useRef(prefs.webhook)
+
+  useEffect(() => {
+    if (prefs.webhook !== syncedWebhookRef.current) {
+      syncedWebhookRef.current = prefs.webhook
+      setWebhookDraft(prefs.webhook)
+      setWebhookErr('')
+    }
+  }, [prefs.webhook])
+
+  const submitWebhook = async (raw: string) => {
+    if (webhookBusy) return
+    const next = raw.replace(/[\r\n]+/g, '').trim()
+    if (!validWebhookInput(next)) {
+      setWebhookErr(t('push.webhookInvalid'))
+      return
+    }
+    setWebhookBusy(true)
+    setWebhookErr('')
+    try {
+      await savePrefStrict('webhook', next)
+      syncedWebhookRef.current = next
+      setWebhookDraft(next)
+      toast(t(next ? 'push.webhookSaved' : 'push.webhookCleared'))
+    } catch (e) {
+      if (e instanceof ApiError) {
+        if (e.code === 'webhooks_disabled') setWebhookErr(t('push.webhookDisabled'))
+        else if (e.code === 'webhook_not_allowed') setWebhookErr(t('push.webhookNotAllowed'))
+        else if (e.code === 'bad_setting') setWebhookErr(t('push.webhookInvalid'))
+        else setWebhookErr(errorText(e))
+      } else {
+        setWebhookErr(errorText(e))
+      }
+    } finally {
+      setWebhookBusy(false)
+    }
+  }
+
+  const info = push.info
+  const prefixes = info?.webhook_prefixes ?? []
+  const webhooksEnabled = Boolean(info?.webhooks)
+  const barkAllowed = webhooksEnabled && isBarkWebhookAllowed(prefixes)
+  const webhookTrimmed = webhookDraft.replace(/[\r\n]+/g, '').trim()
+  const webhookDirty = webhookTrimmed !== prefs.webhook
+
+  const applyBarkPreset = () => {
+    if (!barkAllowed) return
+    setWebhookDraft(BARK_PRESET_TEMPLATE)
+    setWebhookErr('')
+    requestAnimationFrame(() => {
+      const el = inputRef.current
+      if (!el) return
+      el.focus()
+      el.setSelectionRange(BARK_PRESET_TEMPLATE.length, BARK_PRESET_TEMPLATE.length)
+    })
+  }
+
+  if (push.view === 'loading') {
+    return (
+      <section className="section">
+        <p className="loading">{t('common.loading')}</p>
+      </section>
+    )
+  }
+  if (push.view === 'load-failed') {
+    return (
+      <section className="section">
+        <p className="inline-error" role="alert">
+          <span>{t('common.loadFailed')}</span>
+          <button type="button" className="link-btn" onClick={() => void push.refresh()}>{t('common.retry')}</button>
+        </p>
+      </section>
+    )
+  }
+
+  return (
+    <>
+      <section className="section">
+        <h2>{t('push.webhookPrefixesTitle')}</h2>
+        <div className="settings-group">
+          <div className="setting setting-stack">
+            <div className="setting-label">
+              <span className="hint">{prefixes.length > 0 ? t('push.webhookPrefixesHint') : t('push.webhookPrefixesNone')}</span>
+            </div>
+            {prefixes.length > 0 && (
+              <ul className="webhook-prefix-list" aria-label={t('push.webhookPrefixesTitle')}>
+                {prefixes.map((p) => (
+                  <li key={p} className="webhook-prefix-chip mono">{p}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>
+      </section>
+
+      <section className="section">
+        <h2>{t('push.webhookPresetsTitle')}</h2>
+        <div className="settings-group">
+          <Setting
+            label="Bark"
+            icon={<BellRing {...ROW_ICON} />}
+            className="webhook-bark-row"
+            hint={
+              barkAllowed
+                ? t('push.webhookBarkDesc')
+                : webhooksEnabled
+                  ? t('push.webhookBarkUnavailable')
+                  : t('push.webhookBarkDisabled')
+            }
+            info={t('push.webhookPayloadInfo')}
+          >
+            <button
+              type="button"
+              className="btn"
+              disabled={!barkAllowed || webhookBusy}
+              onClick={applyBarkPreset}
+            >
+              {t('push.webhookBarkUse')}
+            </button>
+          </Setting>
+        </div>
+      </section>
+
+      {info?.webhooks && (
+        <section className="section" data-setting-item="webhook">
+          <h2>{t('push.webhookAddrTitle')}</h2>
+          <div className="settings-group">
+            <div className="setting setting-stack">
+              <div className="setting-label">
+                <span className="setting-title-line">
+                  <label htmlFor={webhookId}>{t('push.webhook')}</label>
+                  <InfoTip label={t('push.webhook')}>{t('push.webhookPayloadInfo')}</InfoTip>
+                </span>
+                <span className="hint">{t('push.webhookHint')}</span>
+              </div>
+              <div className="push-webhook-wrap">
+                <textarea
+                  ref={inputRef}
+                  id={webhookId}
+                  className="input mono push-webhook-input"
+                  rows={2}
+                  value={webhookDraft}
+                  onChange={(e) => {
+                    setWebhookDraft(e.target.value.replace(/[\r\n]+/g, ''))
+                    setWebhookErr('')
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault()
+                      if (webhookDirty) void submitWebhook(webhookDraft)
+                    }
+                  }}
+                  placeholder={barkAllowed ? t('push.webhookBarkPlaceholder') : t('push.webhookPlaceholder')}
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  aria-invalid={!!webhookErr}
+                />
+                <div className="push-webhook-acts">
+                  {(prefs.webhook || webhookDraft) && (
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={webhookBusy}
+                      onClick={() => void submitWebhook('')}
+                    >
+                      {t('push.webhookClear')}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={webhookBusy || !webhookDirty}
+                    onClick={() => void submitWebhook(webhookDraft)}
+                  >
+                    {t(webhookBusy ? 'common.saving' : 'common.save')}
+                  </button>
+                </div>
+                {webhookErr && <p className="err push-webhook-err" role="alert">{webhookErr}</p>}
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+    </>
+  )
+}
+
+function NotificationsHome({
+  push,
+  onOpenSub,
+}: {
+  push: ReturnType<typeof usePushInfo>
+  onOpenSub: (sub: SettingsSubId) => void
+}) {
+  const toast = useToast()
+  const prefs = usePrefs()
+  const chimeId = useId()
+  const chimeToneId = useId()
+
+  let deviceBody: ReactNode = null
+  if (push.view === 'needs-home-screen') {
+    deviceBody = (
+      <div className="setting setting-stack push-device-row" data-setting-item="pushDevice">
+        <div className="setting-label">
+          <span className="setting-title-line">
+            <span>{t('push.thisDevice')}</span>
+            <InfoTip label={t('push.thisDevice')}>{t('push.needsHomeScreenInfo')}</InfoTip>
+          </span>
+          <span className="hint">{t('push.needsHomeScreen')}</span>
+        </div>
+      </div>
+    )
+  } else if (push.view === 'unsupported') {
+    deviceBody = <p className="hint push-device-note" data-setting-item="pushDevice">{t('push.unsupported')}</p>
+  } else if (push.view === 'denied') {
+    deviceBody = (
+      <p className="hint push-denied push-device-note" data-setting-item="pushDevice">
+        <span>{t('push.denied')}</span>{' '}
+        <button type="button" className="link-btn" onClick={() => void push.refresh()}>{t('push.recheck')}</button>
+      </p>
+    )
+  } else {
+    const on = push.view === 'on'
+    deviceBody = (
+      <>
+        <Switch
+          label={t('push.thisDevice')}
+          icon={<Bell {...ROW_ICON} />}
+          itemId="pushDevice"
+          hint={
+            <span className={push.view === 'unregistered' ? 'state-danger' : undefined}>
+              {push.view === 'unregistered' ? t('push.unregistered') : on ? t('push.enabled') : t('push.offHint')}
+            </span>
+          }
+          checked={on}
+          disabled={push.busy}
+          onChange={(checked) =>
+            void push.run(async () => {
+              if (checked) await enablePush(push.info!.public_key!)
+              else await disablePush()
+              await push.refresh()
+            }, checked ? t('push.failed') : t('push.disableFailed'))
+          }
+        />
+        {on && (
+          <Setting label={t('push.test')} hint={t('push.testHint')} icon={<Send {...ROW_ICON} />}>
+            <button
+              type="button"
+              className="btn"
+              disabled={push.busy}
+              onClick={() =>
+                void push.run(async () => {
+                  await api('POST', '/api/push/test')
+                  toast(t('push.testSent'))
+                }, t('push.testFailed'))
+              }
+            >
+              {t('push.testSend')}
+            </button>
+          </Setting>
+        )}
+      </>
+    )
+  }
+
+  let pushBody: ReactNode = null
+  if (push.view === 'loading') pushBody = <p className="loading">{t('common.loading')}</p>
+  else if (push.view === 'load-failed') {
+    pushBody = (
+      <p className="inline-error" role="alert">
+        <span>{t('common.loadFailed')}</span>
+        <button type="button" className="link-btn" onClick={() => void push.refresh()}>{t('common.retry')}</button>
+      </p>
+    )
+  } else if (push.info && !push.info.enabled) {
+    pushBody = <p className="hint">{t('push.unavailable')}</p>
+  } else {
+    pushBody = (
+      <div className="settings-group">
+        {deviceBody}
+        <Switch
+          label={t('push.notifyNeeds')}
+          hint={t('push.notifyNeedsHint')}
+          icon={<BellRing {...ROW_ICON} />}
+          itemId="notifyNeeds"
+          checked={prefs.notifyNeeds}
+          onChange={(v) => setPrefs({ notifyNeeds: v })}
+        />
+        <Switch
+          label={t('push.notifyFailed')}
+          hint={t('push.notifyFailedHint')}
+          icon={<CircleAlert {...ROW_ICON} />}
+          itemId="notifyFailed"
+          checked={prefs.notifyFailed}
+          onChange={(v) => setPrefs({ notifyFailed: v })}
+        />
+        <Switch
+          label={t('push.notifyDone')}
+          hint={t('push.notifyDoneHint')}
+          icon={<CircleCheck {...ROW_ICON} />}
+          itemId="notifyDone"
+          checked={prefs.notifyDone}
+          onChange={(v) => setPrefs({ notifyDone: v })}
+        />
+        {prefs.notifyDone && (
+          <Switch
+            label={t('push.notifyDoneSound')}
+            hint={t('push.notifyDoneSoundHint')}
+            icon={<Volume1 {...ROW_ICON} />}
+            checked={prefs.notifyDoneSound}
+            onChange={(v) => setPrefs({ notifyDoneSound: v })}
+          />
+        )}
+      </div>
+    )
+  }
+
+  const webhookSummary =
+    push.info == null
+      ? undefined
+      : !push.info.webhooks
+        ? t('settings.status.disabledByAdmin')
+        : prefs.webhook
+          ? t('settings.status.configured')
+          : t('settings.status.unconfigured')
+
+  return (
+    <>
+      <section className="section">
+        <h2>{t('settings.chime')}</h2>
+        <div className="settings-group">
+          <Setting label={t('settings.chimeWhen')} hint={t('settings.chimeWhenHint')} icon={<Volume2 {...ROW_ICON} />} id={chimeId} itemId="chime">
+            <Seg
+              labelledBy={chimeId}
+              value={prefs.chime}
+              options={[['off', t('settings.chimeOff')], ['done', t('settings.chimeDone')], ['all', t('settings.chimeAll')]]}
+              onChange={(v) => setPrefs({ chime: v })}
+            />
+          </Setting>
+          {prefs.chime !== 'off' && (
+            <Setting label={t('settings.chimeTone')} icon={<AudioLines {...ROW_ICON} />} id={chimeToneId} itemId="chimeTone">
+              <div className="settings-inline">
+                <Seg
+                  labelledBy={chimeToneId}
+                  value={prefs.chimeTone}
+                  options={[['bell', t('settings.chimeToneBell')], ['soft', t('settings.chimeToneSoft')], ['ping', t('settings.chimeTonePing')]]}
+                  onChange={(v) => (setPrefs({ chimeTone: v }), playChime(v))}
+                />
+                <button type="button" className="btn" onClick={() => playChime(prefs.chimeTone)}>
+                  {t('settings.chimeTry')}
+                </button>
+              </div>
+            </Setting>
+          )}
+        </div>
+      </section>
+
+      <section className="section">
+        <h2>{t('push.title')}</h2>
+        {pushBody}
+        {push.error && <p className="err" role="alert">{push.error}</p>}
+      </section>
+
+      <section className="section">
+        <h2>{t('settings.section.more')}</h2>
+        <div className="settings-group">
+          <SettingNavRow
+            label={t('settings.sub.advanced')}
+            hint={t('settings.sub.notifyAdvHint')}
+            icon={<SlidersHorizontal {...ROW_ICON} />}
+            onClick={() => onOpenSub('advanced')}
+          />
+          <SettingNavRow
+            label={t('settings.sub.webhook')}
+            hint={t('settings.sub.webhookHint')}
+            summary={webhookSummary}
+            icon={<Webhook {...ROW_ICON} />}
+            onClick={() => onOpenSub('webhook')}
+          />
+        </div>
+      </section>
+    </>
+  )
+}
+
+function NotificationsAdvancedSubpage() {
+  const prefs = usePrefs()
+  const subagentsId = useId()
+  const subdelayId = useId()
+  const installId = useId()
+
+  return (
+    <>
+      <section className="section">
+        <h2>{t('settings.section.notifyDetails')}</h2>
+        <div className="settings-group">
+          <Setting label={t('push.subagents')} hint={t('push.subagentsHint')} icon={<Bot {...ROW_ICON} />} id={subagentsId} itemId="notifySubagents">
+            <Seg
+              labelledBy={subagentsId}
+              value={prefs.notifySubagents}
+              options={[
+                ['needs', t('push.subagentsNeeds')],
+                ['all', t('push.subagentsAll')],
+                ['off', t('push.subagentsOff')],
+              ]}
+              onChange={(v) => setPrefs({ notifySubagents: v })}
+            />
+          </Setting>
+          {prefs.notifySubagents !== 'off' && (
+            <Setting label={t('push.subagentDelay')} hint={t('push.subagentDelayHint')} icon={<Timer {...ROW_ICON} />} id={subdelayId} itemId="notifySubagentDelay">
+              <Seg
+                labelledBy={subdelayId}
+                value={String(prefs.notifySubagentDelay)}
+                options={[
+                  ['0', t('push.delay0')],
+                  ['30', t('push.delay30')],
+                  ['60', t('push.delay60')],
+                  ['120', t('push.delay120')],
+                ]}
+                onChange={(v) => setPrefs({ notifySubagentDelay: Number(v) as 0 | 30 | 60 | 120 })}
+              />
+            </Setting>
+          )}
+          <Switch
+            label={t('push.notifyBells')}
+            hint={t('push.notifyBellsHint')}
+            icon={<Terminal {...ROW_ICON} />}
+            itemId="notifyBells"
+            checked={prefs.notifyBells}
+            onChange={(v) => setPrefs({ notifyBells: v })}
+          />
+          <Switch
+            label={t('settings.chimeBells')}
+            hint={prefs.chime === 'off' ? t('settings.chimeOffNote') : t('settings.chimeBellsHint')}
+            info={prefs.chime === 'off' ? t('settings.chimeBellsHint') : undefined}
+            icon={<BellDot {...ROW_ICON} />}
+            itemId="chimeBells"
+            checked={prefs.chimeBells}
+            onChange={(v) => setPrefs({ chimeBells: v })}
+          />
+        </div>
+      </section>
+
+      <section className="section">
+        <h2>{t('settings.section.inAppHints')}</h2>
+        <div className="settings-group">
+          <Switch
+            label={t('settings.corraldHints')}
+            hint={t('settings.corraldHintsHint')}
+            icon={<Cpu {...ROW_ICON} />}
+            itemId="corraldHints"
+            checked={prefs.corraldHints}
+            onChange={(v) => {
+              void setPrefsNow({ corraldHints: v }).then(() => {
+                if (v) triggerCorraldHintsCheck({ resetSession: true })
+              })
+            }}
+          />
+          <Setting label={t('settings.installHints')} hint={t('settings.installHintsHint')} icon={<Download {...ROW_ICON} />} id={installId} itemId="installHints">
+            <Seg
+              labelledBy={installId}
+              value={prefs.installHints}
+              options={[
+                ['ask', t('settings.installHints.ask')],
+                ['never', t('settings.installHints.never')],
+              ]}
+              onChange={(m) => void setPrefsNow({ installHints: m })}
+            />
+          </Setting>
+        </div>
+      </section>
+    </>
+  )
+}
+
+interface SettingsContentProps {
+  cat: SettingsCatId
+  sub: SettingsSubId | null
+  coarse: boolean
+  desktopView?: boolean
+  modal?: boolean
+  onClose?: () => void
+  onOpenSub: (sub: SettingsSubId) => void
+  onProfileDirty: (dirty: boolean) => void
+  onTranslateDirty: (dirty: boolean) => void
+  lang: Lang
+  onRequestLang: (next: Lang) => void
+  onOpenSchemes: () => void
+  push: ReturnType<typeof usePushInfo>
+}
+
+function SettingsCategoryContent(props: SettingsContentProps) {
+  const { cat, sub, coarse, desktopView, modal, onClose, onOpenSub, onProfileDirty, onTranslateDirty, lang, onRequestLang, onOpenSchemes, push } = props
   const { me, setMe, boot } = useSession()
   const prefs = usePrefs()
   const reader = useScreenReader()
   const toast = useToast()
+
+  const themeId = useId()
+  const langId = useId()
+  const keysFirstId = useId()
+  const ceId = useId()
+  const grpId = useId()
+  const srtId = useId()
+  const pinId = useId()
+  const ttId = useId()
+  const fsId = useId()
+
+  const stepFont = (d: number) => setPrefs({ fontSize: Math.min(FONT_MAX, Math.max(FONT_MIN, prefs.fontSize + d)) })
+
+  switch (cat) {
+    case 'general':
+      if (sub === 'shortcuts' && !coarse) {
+        return (
+          <section className="section" data-setting-item="shortcuts">
+            <h2>{t('settings.sub.shortcuts')}</h2>
+            <div className="settings-group">
+              <Setting label={t('settings.general.scSettings')}>
+                <span className="sm-kbd">{isMac ? '⌘,' : 'Ctrl+,'}</span>
+              </Setting>
+              {isMac && (
+                <Setting label={t('settings.general.scPalette')}>
+                  <span className="sm-kbd">⌘K</span>
+                </Setting>
+              )}
+              <Setting label={t('settings.general.scSearch')}>
+                <span className="sm-kbd">{isMac ? '⌘P' : 'Ctrl+P'}</span>
+              </Setting>
+              <Setting label={t('settings.general.scSidebar')}>
+                <span className="sm-kbd">{isMac ? '⌘B' : 'Ctrl+B'}</span>
+              </Setting>
+              <Setting label={t('settings.general.scSwitch')}>
+                <span className="sm-kbd">{isMac ? '⌥↑↓' : 'Alt+↑↓'}</span>
+              </Setting>
+              <Setting label={t('settings.general.scRail')}>
+                <span className="sm-kbd">{isMac ? '⌥1–9' : 'Alt+1–9'}</span>
+              </Setting>
+              <Setting label={t('settings.general.scTermView')}>
+                <span className="sm-kbd">Ctrl+`</span>
+              </Setting>
+            </div>
+          </section>
+        )
+      }
+      if (sub === 'advanced') {
+        return (
+          <section className="section">
+            <h2>{t('settings.sub.advanced')}</h2>
+            <div className="settings-group">
+              {!coarse && (
+                <Setting
+                  label={t('settings.general.keysFirst')}
+                  id={keysFirstId}
+                  itemId="keysFirst"
+                  icon={<Keyboard {...ROW_ICON} />}
+                  hint={t(prefs.keysFirst === 'corral' ? 'settings.general.keysFirstCorralHint' : 'settings.general.keysFirstTermHint')}
+                  info={t(prefs.keysFirst === 'corral' ? 'settings.general.keysFirstCorralInfo' : 'settings.general.keysFirstTermInfo')}
+                >
+                  <Seg
+                    labelledBy={keysFirstId}
+                    value={prefs.keysFirst}
+                    options={[['terminal', t('settings.general.keysFirstTerm')], ['corral', t('settings.general.keysFirstCorral')]]}
+                    onChange={(v) => setPrefs({ keysFirst: v })}
+                  />
+                </Setting>
+              )}
+              <Switch
+                label={t('settings.confirmLeave')}
+                icon={<ShieldAlert {...ROW_ICON} />}
+                itemId="confirmLeave"
+                hint={t('settings.confirmLeaveHint')}
+                info={t('settings.confirmLeaveInfo', { key: isMac ? '⌘W' : 'Ctrl+W' })}
+                checked={prefs.confirmLeave}
+                onChange={(v) => setPrefs({ confirmLeave: v })}
+              />
+            </div>
+          </section>
+        )
+      }
+      if (sub === 'about') {
+        return (
+          <section className="section">
+            <h2>{t('settings.sub.about')}</h2>
+            <div className="settings-group">
+              <div className="setting">
+                <span className="setting-row-ic" aria-hidden="true"><Info {...ROW_ICON} /></span>
+                <div className="setting-label">
+                  <span>Corral</span>
+                  <span className="hint">{t('settings.about.appDesc')}</span>
+                </div>
+              </div>
+              <AppLink className="setting setting-link" href="/THIRD-PARTY-NOTICES.txt" newTab data-setting-item="notices">
+                <span className="setting-row-ic" aria-hidden="true"><FileText {...ROW_ICON} /></span>
+                <span className="setting-label"><span>{t('settings.notices')}</span></span>
+                <ChevronRight size={15} className="chev" aria-hidden="true" />
+              </AppLink>
+            </div>
+          </section>
+        )
+      }
+      return (
+        <>
+          <section className="section">
+            <h2>{t('settings.appearance')}</h2>
+            <div className="settings-group">
+              <Setting label={t('settings.theme')} hint={t('settings.themeHint')} icon={<Palette {...ROW_ICON} />} id={themeId} itemId="theme">
+                <Seg
+                  labelledBy={themeId}
+                  value={prefs.theme}
+                  options={[['system', t('settings.themeSystem')], ['light', t('settings.themeLight')], ['dark', t('settings.themeDark')]]}
+                  onChange={(v) => setPrefs({ theme: v })}
+                />
+              </Setting>
+              <Setting label={t('settings.language')} icon={<Languages {...ROW_ICON} />} id={langId} itemId="language">
+                <Seg
+                  labelledBy={langId}
+                  value={lang}
+                  options={[['zh-CN', '简体中文'], ['en', 'English']]}
+                  onChange={(v) => {
+                    if (v !== lang) onRequestLang(v)
+                  }}
+                />
+              </Setting>
+            </div>
+          </section>
+          <section className="section">
+            <h2>{t('settings.section.more')}</h2>
+            <div className="settings-group">
+              {!coarse && (
+                <SettingNavRow
+                  label={t('settings.sub.shortcuts')}
+                  hint={t('settings.sub.shortcutsHint')}
+                  icon={<Command {...ROW_ICON} />}
+                  onClick={() => onOpenSub('shortcuts')}
+                />
+              )}
+              <SettingNavRow
+                label={t('settings.sub.advanced')}
+                hint={t(coarse ? 'settings.sub.generalAdvHintTouch' : 'settings.sub.generalAdvHint')}
+                icon={<SlidersHorizontal {...ROW_ICON} />}
+                onClick={() => onOpenSub('advanced')}
+              />
+              <SettingNavRow
+                label={t('settings.sub.about')}
+                hint={t('settings.sub.aboutHint')}
+                icon={<Info {...ROW_ICON} />}
+                onClick={() => onOpenSub('about')}
+              />
+            </div>
+          </section>
+        </>
+      )
+
+    case 'chat':
+      if (sub === 'sidebar') {
+        return (
+          <section className="section">
+            <h2>{t('settings.sub.sidebar')}</h2>
+            <div className="settings-group">
+              <Setting label={t('convo.order.groupBy')} icon={<Layers {...ROW_ICON} />} id={grpId} itemId="sidebarGroup">
+                <Seg
+                  labelledBy={grpId}
+                  value={prefs.sidebarGroup}
+                  options={[['status', t('convo.order.groupStatus')], ['project', t('convo.order.groupProject')], ['session', t('convo.order.groupSession')]]}
+                  onChange={(v) => setPrefs({ sidebarGroup: v })}
+                />
+              </Setting>
+              <Setting label={t('convo.order.sortBy')} icon={<ArrowUpDown {...ROW_ICON} />} id={srtId} itemId="sidebarSort">
+                <Seg
+                  labelledBy={srtId}
+                  value={prefs.sidebarSort}
+                  options={[['recent', t('convo.order.sortRecent')], ['smart', t('convo.order.sortSmart')], ['name', t('convo.order.sortName')]]}
+                  onChange={(v) => setPrefs({ sidebarSort: v })}
+                />
+              </Setting>
+              <Switch
+                label={t('convo.order.nestChildren')}
+                icon={<GitBranch {...ROW_ICON} />}
+                itemId="sidebarNestChildren"
+                checked={prefs.sidebarNestChildren}
+                onChange={(v) => setPrefs({ sidebarNestChildren: v })}
+              />
+              <Switch
+                label={t('convo.order.pinFixed')}
+                icon={<Pin {...ROW_ICON} />}
+                itemId="pinFixedOrder"
+                checked={prefs.pinFixedOrder}
+                onChange={(v) => setPrefs({ pinFixedOrder: v })}
+              />
+              <Setting
+                label={t('settings.pinned')}
+                hint={prefs.pinnedAgents.length ? t('settings.pinnedHint', { n: prefs.pinnedAgents.length }) : t('settings.pinnedNone')}
+                icon={<PinOff {...ROW_ICON} />}
+                id={pinId}
+                itemId="pinnedAgents"
+              >
+                <button type="button" className="btn" aria-describedby={pinId} disabled={!prefs.pinnedAgents.length} onClick={() => setPrefs({ pinnedAgents: [] })}>
+                  {t('settings.unpinAll')}
+                </button>
+              </Setting>
+            </div>
+          </section>
+        )
+      }
+      {
+        const groupText =
+          prefs.sidebarGroup === 'status'
+            ? t('convo.order.groupStatus')
+            : prefs.sidebarGroup === 'project'
+              ? t('convo.order.groupProject')
+              : t('convo.order.groupSession')
+        const sortText =
+          prefs.sidebarSort === 'recent'
+            ? t('convo.order.sortRecent')
+            : prefs.sidebarSort === 'smart'
+              ? t('convo.order.sortSmart')
+              : t('convo.order.sortName')
+        return (
+          <>
+            <section className="section">
+              <h2>{t('settings.chat.composerSidebar')}</h2>
+              <div className="settings-group">
+                {!coarse && (
+                  <Setting
+                    label={t('settings.composerEnter')}
+                    hint={t('settings.composerEnterHint')}
+                    info={t('settings.composerEnterInfo', { mod: isMac ? t('settings.modEnterMac') : t('settings.modEnterOther') })}
+                    icon={<CornerDownLeft {...ROW_ICON} />}
+                    id={ceId}
+                    itemId="composerEnter"
+                  >
+                    <Seg
+                      labelledBy={ceId}
+                      value={prefs.composerEnter}
+                      options={[['send', t('settings.composerEnterSend')], ['newline', t('settings.composerEnterNewline')]]}
+                      onChange={(v) => setPrefs({ composerEnter: v })}
+                    />
+                  </Setting>
+                )}
+                <SettingNavRow
+                  label={t('settings.sub.sidebar')}
+                  hint={t('settings.sub.sidebarHint')}
+                  summary={`${groupText} · ${sortText}`}
+                  icon={<PanelLeft {...ROW_ICON} />}
+                  onClick={() => onOpenSub('sidebar')}
+                />
+              </div>
+            </section>
+            <TranslateSettingsCard onDirty={onTranslateDirty} />
+          </>
+        )
+      }
+
+    case 'notifications':
+      if (sub === 'advanced') return <NotificationsAdvancedSubpage />
+      if (sub === 'webhook') return <WebhookSubpage push={push} />
+      return <NotificationsHome push={push} onOpenSub={onOpenSub} />
+
+    case 'terminal':
+      if (sub === 'advanced') {
+        return (
+          <section className="section">
+            <h2>{t('settings.terminal.behavior')}</h2>
+            <div className="settings-group">
+              {isMac && !coarse && (
+                <Switch
+                  label={t('settings.optionIsMeta')}
+                  hint={t('settings.optionIsMetaHint')}
+                  icon={<Command {...ROW_ICON} />}
+                  itemId="optionIsMeta"
+                  checked={prefs.optionIsMeta}
+                  onChange={(v) => setPrefs({ optionIsMeta: v })}
+                />
+              )}
+              <Switch
+                label={t('settings.webgl')}
+                hint={t('settings.webglHint')}
+                icon={<Cpu {...ROW_ICON} />}
+                itemId="webgl"
+                checked={prefs.webgl}
+                onChange={(v) => setPrefs({ webgl: v })}
+              />
+              <Switch
+                label={t('settings.remoteClipboard')}
+                hint={t('settings.remoteClipboardHint')}
+                icon={<Clipboard {...ROW_ICON} />}
+                itemId="remoteClipboard"
+                checked={prefs.remoteClipboard}
+                onChange={(v) => setPrefs({ remoteClipboard: v })}
+              />
+              <Switch
+                label={t('settings.screenReader')}
+                hint={t('settings.screenReaderHint')}
+                icon={<Eye {...ROW_ICON} />}
+                itemId="screenReader"
+                checked={reader}
+                onChange={setScreenReader}
+              />
+            </div>
+          </section>
+        )
+      }
+      return (
+        <>
+          <section className="section">
+            <h2>{t('settings.terminal.display')}</h2>
+            <div className="settings-group">
+              <Setting label={t('settings.termTheme')} icon={<Palette {...ROW_ICON} />} id={ttId} itemId="termTheme">
+                <button type="button" className="btn scheme-btn" aria-labelledby={`${ttId} ${ttId}-v`} onClick={onOpenSchemes}>
+                  <span id={`${ttId}-v`}><CurrentScheme /></span>
+                  <ChevronRight size={15} />
+                </button>
+              </Setting>
+              <Setting label={t('settings.fontSize')} icon={<Type {...ROW_ICON} />} id={fsId} itemId="fontSize">
+                <div className="font-size-ctl">
+                  <div className="font-presets" role="group" aria-label={t('settings.fontSizePresets')}>
+                    {FONT_SIZE_PRESETS.map((sz) => (
+                      <button
+                        key={sz}
+                        type="button"
+                        className={'font-preset-chip' + (prefs.fontSize === sz ? ' is-active' : '')}
+                        aria-pressed={prefs.fontSize === sz}
+                        onClick={() => setPrefs({ fontSize: sz })}
+                      >
+                        {sz}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="stepper" role="group" aria-labelledby={fsId}>
+                    <button type="button" className="icon-btn" aria-label={t('settings.fontSmaller')} disabled={prefs.fontSize <= FONT_MIN} onClick={() => stepFont(-1)}>
+                      <Minus size={15} />
+                    </button>
+                    <span className="value" aria-live="polite">{prefs.fontSize}</span>
+                    <button type="button" className="icon-btn" aria-label={t('settings.fontLarger')} disabled={prefs.fontSize >= FONT_MAX} onClick={() => stepFont(1)}>
+                      <Plus size={15} />
+                    </button>
+                  </div>
+                </div>
+              </Setting>
+            </div>
+          </section>
+          <section className="section">
+            <h2>{t('settings.section.more')}</h2>
+            <div className="settings-group">
+              <SettingNavRow
+                label={t('settings.sub.advanced')}
+                hint={t('settings.sub.termAdvHint')}
+                icon={<SlidersHorizontal {...ROW_ICON} />}
+                onClick={() => onOpenSub('advanced')}
+              />
+            </div>
+          </section>
+        </>
+      )
+
+    case 'touch':
+      return (
+        <>
+          <section className="section">
+            <h2>{t('settings.touch')}</h2>
+            <div className="settings-group">
+              <Switch
+                label={t('settings.keybar')}
+                icon={<Keyboard {...ROW_ICON} />}
+                itemId="keybar"
+                checked={prefs.keybar}
+                onChange={(v) => setPrefs({ keybar: v })}
+              />
+              {prefs.keybar && (
+                <Switch
+                  label={t('settings.tapKeyboard')}
+                  hint={t('settings.tapKeyboardHint')}
+                  info={t('settings.tapKeyboardInfo')}
+                  icon={<Hand {...ROW_ICON} />}
+                  itemId="tapKeyboard"
+                  checked={prefs.tapKeyboard}
+                  onChange={(v) => setPrefs({ tapKeyboard: v })}
+                />
+              )}
+            </div>
+          </section>
+          <div className="sm-card-wrap" data-setting-item="customKeys">
+            <CustomKeysSection />
+          </div>
+        </>
+      )
+
+    case 'subscriptions':
+      return (
+        <div data-setting-item="subscriptions">
+          <SubscriptionsSection />
+        </div>
+      )
+
+    case 'account':
+      return (
+        <>
+          <section className="section">
+            <h2>{t('settings.account')}</h2>
+            <div className="settings-group">
+              <div className="sm-profile-banner">
+                <Avatar id={me?.id} at={me?.avatar_at} name={me?.display_name || me?.username || '?'} className="sm-avatar" />
+                <div className="sm-profile-meta">
+                  <span className="sm-profile-name">{me?.display_name || me?.username}</span>
+                  <span className="hint">
+                    @{me?.username}
+                    {me?.role === 'admin' ? ` · ${t('admin.roleAdmin')}` : ''}
+                  </span>
+                </div>
+              </div>
+              <AvatarSetting preview={false} />
+              <ProfileSetting onDirty={onProfileDirty} />
+            </div>
+          </section>
+          <section className="section">
+            <h2>{t('settings.account.security')}</h2>
+            <div className="settings-group">
+              <PasswordSetting />
+              {boot?.oidc?.enabled && <SSOSetting />}
+              <TwoStepSetting />
+            </div>
+          </section>
+          {modal ? (
+            <section className="section">
+              <h2>{t('settings.account.session')}</h2>
+              <div className="settings-group">
+                <Setting label={t('nav.signOut')} hint={me?.username} icon={<LogOut {...ROW_ICON} />}>
+                  <button type="button" className="btn" onClick={() => { onClose?.(); void signOut(setMe, toast) }}>
+                    <LogOut size={14} strokeWidth={1.75} aria-hidden="true" />
+                    <span>{t('nav.signOut')}</span>
+                  </button>
+                </Setting>
+              </div>
+            </section>
+          ) : !desktopView ? (
+            <section className="section phone-only-section">
+              <div className="settings-group">
+                <button type="button" className="setting setting-link phone-only" onClick={() => signOut(setMe, toast)}>
+                  <LogOut size={18} strokeWidth={1.75} className="row-icon" aria-hidden="true" />
+                  <span className="setting-label">
+                    <span>{t('nav.signOut')}</span>
+                    <span className="hint">{me?.username}</span>
+                  </span>
+                </button>
+              </div>
+            </section>
+          ) : null}
+        </>
+      )
+  }
+}
+
+function SettingsSearchResults(props: {
+  items: SettingsItemDef[]
+  links: SettingsLinkDef[]
+  onSelectItem: (item: SettingsItemDef) => void
+  onSelectLink?: (e: React.MouseEvent<HTMLAnchorElement>) => void
+}) {
+  if (props.items.length === 0 && props.links.length === 0) {
+    return <p className="sm-empty">{t('settings.searchNone')}</p>
+  }
+  return (
+    <>
+      {props.items.length > 0 && (
+        <section className="section">
+          <h2>{t('settings.searchResults')}</h2>
+          <div className="settings-group">
+            {props.items.map((item) => {
+              const catDef = getCatDef(item.cat)
+              const subDef = item.sub ? getSubpageDef(item.cat, item.sub) : null
+              const pathLabel = subDef ? `${t(catDef.labelKey)} / ${t(subDef.labelKey)}` : t(catDef.labelKey)
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  className="setting setting-link"
+                  onClick={() => props.onSelectItem(item)}
+                >
+                  {renderSettingsIcon(catDef.iconKey, { size: 15, strokeWidth: 1.75, 'aria-hidden': true, className: 'row-icon' })}
+                  <span className="setting-label">
+                    <span>{t(item.labelKey)}</span>
+                    <span className="hint">{pathLabel}</span>
+                  </span>
+                  <ChevronRight size={15} className="chev" aria-hidden="true" />
+                </button>
+              )
+            })}
+          </div>
+        </section>
+      )}
+      {props.links.length > 0 && (
+        <section className="section">
+          <h2>{t('settings.more')}</h2>
+          <div className="settings-group">
+            {props.links.map((link) => (
+              <AppLink
+                key={link.id}
+                href={link.href}
+                className="setting setting-link"
+                onClick={props.onSelectLink}
+              >
+                {renderSettingsIcon(link.iconKey, { size: 15, strokeWidth: 1.75, 'aria-hidden': true, className: 'row-icon' })}
+                <span className="setting-label"><span>{t(link.labelKey)}</span></span>
+                <ChevronRight size={15} className="chev" aria-hidden="true" />
+              </AppLink>
+            ))}
+          </div>
+        </section>
+      )}
+    </>
+  )
+}
+
+function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; initialCat?: SettingsCatId; onClose?: () => void }) {
+  const { me, boot } = useSession()
+  const path = usePath()
+  const urlRoute = useMemo(() => (modal ? { cat: null, sub: null } : parseSettingsPath(path)), [modal, path])
+  const push = usePushInfo()
   const [lang, setLangState] = useState<Lang>(getLang())
   const [profileDirty, setProfileDirty] = useState(false)
   const [translateDirty, setTranslateDirty] = useState(false)
   const [schemesOpen, setSchemesOpen] = useState(false)
   const [langAsk, setLangAsk] = useState<Lang | null>(null)
-  const [cat, setCat] = useState<SettingsCatId>(initialCat ?? 'general')
+  const [modalCat, setModalCat] = useState<SettingsCatId>(initialCat ?? 'general')
+  const [modalSub, setModalSub] = useState<SettingsSubId | null>(null)
   const [query, setQuery] = useState('')
+  const [focusItemId, setFocusItemId] = useState<string | null>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const bodyRef = useRef<HTMLDivElement>(null)
+
   useEffect(() => {
-    if (initialCat) setCat(initialCat)
-  }, [initialCat])
+    if (modal && initialCat) {
+      setModalCat(initialCat)
+      setModalSub(null)
+    }
+  }, [modal, initialCat])
+
+  // Redirect /settings?sso=... to account on desktop page too
+  useEffect(() => {
+    if (modal) return
+    const q = new URLSearchParams(location.search)
+    if ((q.has('sso') || q.has('sso_error')) && urlRoute.cat !== 'account') {
+      navigate('/settings/account' + location.search, true)
+    }
+  }, [modal, urlRoute.cat])
+
+  const cat: SettingsCatId = modal ? modalCat : (urlRoute.cat ?? 'general')
+  const sub: SettingsSubId | null = modal ? modalSub : urlRoute.sub
 
   const switchLang = (v: Lang) => {
     setLang(v)
     setLangState(v)
     reloadPage()
   }
-  const stepFont = (d: number) => setPrefs({ fontSize: Math.min(FONT_MAX, Math.max(FONT_MIN, prefs.fontSize + d)) })
+  const requestLang = (v: Lang) => {
+    if (v !== lang && (profileDirty || translateDirty)) setLangAsk(v)
+    else if (v !== lang) switchLang(v)
+  }
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -472,291 +1675,33 @@ function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; in
 
   const isAdmin = me?.role === 'admin'
   const hasRecordings = !!boot?.recordings
-  const { cats: matchedCats, links: matchedLinks, groups: navGroups } = useMemo(
-    () => filterSettingsNav({ query, isAdmin, hasRecordings }),
+  const { cats: matchedCats, links: matchedLinks, groups: navGroups, items: matchedItems } = useMemo(
+    () => filterSettingsNav({ query, isAdmin, hasRecordings, coarse: false }),
     [query, isAdmin, hasRecordings],
   )
 
   const activeCat = matchedCats.some((c) => c.id === cat) ? cat : (matchedCats[0]?.id ?? cat)
-  const activeDef = SETTINGS_CATS.find((c) => c.id === activeCat) ?? SETTINGS_CATS[0]
-  const crumbLabel = matchedCats.length > 0 ? t(activeDef.labelKey) : navGroups[0] ? t(navGroups[0].labelKey) : t(activeDef.labelKey)
+  const activeDef = getCatDef(activeCat)
+  const activeSubDef = sub ? getSubpageDef(activeCat, sub) : null
+  const searching = query.trim().length > 0
 
-  const selectCat = (id: SettingsCatId) => {
-    setCat(id)
+  const selectCat = (id: SettingsCatId, nextSub: SettingsSubId | null = null) => {
+    if (modal) {
+      setModalCat(id)
+      setModalSub(nextSub)
+    } else {
+      navigate(buildSettingsPath(id, nextSub))
+    }
     bodyRef.current?.scrollTo({ top: 0 })
   }
 
-  const renderCategory = (id: SettingsCatId): ReactNode => {
-    switch (id) {
-      case 'general':
-        return (
-          <>
-            <section className="section">
-              <h2>{t('settings.appearance')}</h2>
-              <div className="settings-group">
-                <Setting label={t('settings.theme')} hint={t('settings.themeHint')} id="sm-theme-l">
-                  <Seg
-                    labelledBy="sm-theme-l"
-                    value={prefs.theme}
-                    options={[['system', t('settings.themeSystem')], ['light', t('settings.themeLight')], ['dark', t('settings.themeDark')]]}
-                    onChange={(v) => setPrefs({ theme: v })}
-                  />
-                </Setting>
-                <Setting label={t('settings.language')} id="sm-lang-l">
-                  <Seg
-                    labelledBy="sm-lang-l"
-                    value={lang}
-                    options={[['zh-CN', '简体中文'], ['en', 'English']]}
-                    onChange={(v) => {
-                      if (v !== lang && (profileDirty || translateDirty)) setLangAsk(v)
-                      else if (v !== lang) switchLang(v)
-                    }}
-                  />
-                </Setting>
-              </div>
-            </section>
-            <section className="section">
-              <h2>{t('settings.general.shortcuts')}</h2>
-              <div className="settings-group">
-                <Setting label={t('settings.general.scSettings')}>
-                  <span className="sm-kbd">{isMac ? '⌘,' : 'Ctrl+,'}</span>
-                </Setting>
-                {isMac && (
-                  <Setting label={t('settings.general.scPalette')}>
-                    <span className="sm-kbd">⌘K</span>
-                  </Setting>
-                )}
-                <Setting label={t('settings.general.scSearch')}>
-                  <span className="sm-kbd">{isMac ? '⌘P' : 'Ctrl+P'}</span>
-                </Setting>
-                <Setting label={t('settings.general.scSidebar')}>
-                  <span className="sm-kbd">{isMac ? '⌘B' : 'Ctrl+B'}</span>
-                </Setting>
-                <Setting label={t('settings.general.scSwitch')}>
-                  <span className="sm-kbd">{isMac ? '⌥↑↓' : 'Alt+↑↓'}</span>
-                </Setting>
-                <Setting label={t('settings.general.scRail')}>
-                  <span className="sm-kbd">{isMac ? '⌥1–9' : 'Alt+1–9'}</span>
-                </Setting>
-                <Setting label={t('settings.general.scTermView')}>
-                  <span className="sm-kbd">Ctrl+`</span>
-                </Setting>
-                {/* (Who has a key a terminal could use, a terminal focused: workbench 11-23.) */}
-                <Setting label={t('settings.general.keysFirst')} id="sm-keysfirst-l" hint={t(prefs.keysFirst === 'corral' ? 'settings.general.keysFirstCorralHint' : 'settings.general.keysFirstTermHint')}>
-                  <Seg
-                    labelledBy="sm-keysfirst-l"
-                    value={prefs.keysFirst}
-                    options={[['terminal', t('settings.general.keysFirstTerm')], ['corral', t('settings.general.keysFirstCorral')]]}
-                    onChange={(v) => setPrefs({ keysFirst: v })}
-                  />
-                </Setting>
-                <Switch
-                  label={t('settings.confirmLeave')}
-                  hint={t('settings.confirmLeaveHint', { key: isMac ? '⌘W' : 'Ctrl+W' })}
-                  checked={prefs.confirmLeave}
-                  onChange={(v) => setPrefs({ confirmLeave: v })}
-                />
-                <AppLink className="setting setting-link" href="/THIRD-PARTY-NOTICES.txt" newTab>
-                  <span className="setting-label"><span>{t('settings.notices')}</span></span>
-                  <ChevronRight size={15} className="chev" aria-hidden="true" />
-                </AppLink>
-              </div>
-            </section>
-          </>
-        )
-      case 'chat':
-        return (
-          <>
-            <section className="section">
-              <h2>{t('settings.chat.composerSidebar')}</h2>
-              <div className="settings-group">
-                <Setting label={t('settings.composerEnter')} hint={t('settings.composerEnterHint', { mod: isMac ? t('settings.modEnterMac') : t('settings.modEnterOther') })} id="sm-ce-l">
-                  <Seg
-                    labelledBy="sm-ce-l"
-                    value={prefs.composerEnter}
-                    options={[['send', t('settings.composerEnterSend')], ['newline', t('settings.composerEnterNewline')]]}
-                    onChange={(v) => setPrefs({ composerEnter: v })}
-                  />
-                </Setting>
-                <Setting label={t('convo.order.groupBy')} id="sm-grp-l">
-                  <Seg
-                    labelledBy="sm-grp-l"
-                    value={prefs.sidebarGroup}
-                    options={[['status', t('convo.order.groupStatus')], ['project', t('convo.order.groupProject')], ['session', t('convo.order.groupSession')]]}
-                    onChange={(v) => setPrefs({ sidebarGroup: v })}
-                  />
-                </Setting>
-                <Setting label={t('convo.order.sortBy')} id="sm-srt-l">
-                  <Seg
-                    labelledBy="sm-srt-l"
-                    value={prefs.sidebarSort}
-                    options={[['recent', t('convo.order.sortRecent')], ['smart', t('convo.order.sortSmart')], ['name', t('convo.order.sortName')]]}
-                    onChange={(v) => setPrefs({ sidebarSort: v })}
-                  />
-                </Setting>
-                <Switch label={t('convo.order.nestChildren')} checked={prefs.sidebarNestChildren} onChange={(v) => setPrefs({ sidebarNestChildren: v })} />
-                <Switch label={t('convo.order.pinFixed')} checked={prefs.pinFixedOrder} onChange={(v) => setPrefs({ pinFixedOrder: v })} />
-                <Setting label={t('settings.pinned')} hint={prefs.pinnedAgents.length ? t('settings.pinnedHint', { n: prefs.pinnedAgents.length }) : t('settings.pinnedNone')} id="sm-pin-l">
-                  <button type="button" className="btn" aria-describedby="sm-pin-l" disabled={!prefs.pinnedAgents.length} onClick={() => setPrefs({ pinnedAgents: [] })}>
-                    {t('settings.unpinAll')}
-                  </button>
-                </Setting>
-              </div>
-            </section>
-            <TranslateSettingsCard onDirty={setTranslateDirty} />
-            <section className="section">
-              <h2>{t('settings.chat.alerts')}</h2>
-              <div className="settings-group">
-                <Setting label={t('settings.chimeWhen')} hint={t('settings.chimeWhenHint')} id="sm-chime-l">
-                  <Seg
-                    labelledBy="sm-chime-l"
-                    value={prefs.chime}
-                    options={[['off', t('settings.chimeOff')], ['done', t('settings.chimeDone')], ['all', t('settings.chimeAll')]]}
-                    onChange={(v) => setPrefs({ chime: v })}
-                  />
-                </Setting>
-                {prefs.chime !== 'off' && (
-                  <>
-                    <Setting label={t('settings.chimeTone')} id="sm-chime-tone-l">
-                      <div className="settings-inline">
-                        <Seg
-                          labelledBy="sm-chime-tone-l"
-                          value={prefs.chimeTone}
-                          options={[['bell', t('settings.chimeToneBell')], ['soft', t('settings.chimeToneSoft')], ['ping', t('settings.chimeTonePing')]]}
-                          onChange={(v) => (setPrefs({ chimeTone: v }), playChime(v))}
-                        />
-                        <button type="button" className="btn" onClick={() => playChime(prefs.chimeTone)}>
-                          {t('settings.chimeTry')}
-                        </button>
-                      </div>
-                    </Setting>
-                    <Switch label={t('settings.chimeBells')} hint={t('settings.chimeBellsHint')} checked={prefs.chimeBells} onChange={(v) => setPrefs({ chimeBells: v })} />
-                  </>
-                )}
-              </div>
-            </section>
-            <PushSection />
-          </>
-        )
-      case 'terminal':
-        return (
-          <>
-            <section className="section">
-              <h2>{t('settings.terminal.display')}</h2>
-              <div className="settings-group">
-                <Setting label={t('settings.termTheme')} id="sm-tt-l">
-                  <button type="button" className="btn scheme-btn" aria-labelledby="sm-tt-l sm-tt-v" onClick={() => setSchemesOpen(true)}>
-                    <span id="sm-tt-v"><CurrentScheme /></span>
-                    <ChevronRight size={15} />
-                  </button>
-                </Setting>
-                <Setting label={t('settings.fontSize')} id="sm-fs-l">
-                  <div className="stepper" role="group" aria-labelledby="sm-fs-l">
-                    <button type="button" className="icon-btn" aria-label={t('settings.fontSmaller')} disabled={prefs.fontSize <= FONT_MIN} onClick={() => stepFont(-1)}>
-                      <Minus size={15} />
-                    </button>
-                    <span className="value" aria-live="polite">{prefs.fontSize}</span>
-                    <button type="button" className="icon-btn" aria-label={t('settings.fontLarger')} disabled={prefs.fontSize >= FONT_MAX} onClick={() => stepFont(1)}>
-                      <Plus size={15} />
-                    </button>
-                  </div>
-                </Setting>
-              </div>
-            </section>
-            <section className="section">
-              <h2>{t('settings.terminal.behavior')}</h2>
-              <div className="settings-group">
-                {isMac && <Switch label={t('settings.optionIsMeta')} hint={t('settings.optionIsMetaHint')} checked={prefs.optionIsMeta} onChange={(v) => setPrefs({ optionIsMeta: v })} />}
-                <Switch label={t('settings.webgl')} hint={t('settings.webglHint')} checked={prefs.webgl} onChange={(v) => setPrefs({ webgl: v })} />
-                <Switch label={t('settings.remoteClipboard')} hint={t('settings.remoteClipboardHint')} checked={prefs.remoteClipboard} onChange={(v) => setPrefs({ remoteClipboard: v })} />
-                <Switch label={t('settings.screenReader')} hint={t('settings.screenReaderHint')} checked={reader} onChange={setScreenReader} />
-              </div>
-            </section>
-          </>
-        )
-      case 'touch':
-        return (
-          <>
-            <section className="section">
-              <h2>{t('settings.touch')}</h2>
-              <div className="settings-group">
-                <Switch label={t('settings.keybar')} checked={prefs.keybar} onChange={(v) => setPrefs({ keybar: v })} />
-                {prefs.keybar && <Switch label={t('settings.tapKeyboard')} hint={t('settings.tapKeyboardHint')} checked={prefs.tapKeyboard} onChange={(v) => setPrefs({ tapKeyboard: v })} />}
-              </div>
-            </section>
-            <div className="sm-card-wrap">
-              <CustomKeysSection />
-            </div>
-          </>
-        )
-      case 'subscriptions':
-        return <SubscriptionsSection />
-      case 'account':
-        return (
-          <>
-            <section className="section">
-              <h2>{t('settings.account')}</h2>
-              <div className="settings-group">
-                <div className="sm-profile-banner">
-                  <Avatar id={me?.id} at={me?.avatar_at} name={me?.display_name || me?.username || '?'} className="sm-avatar" />
-                  <div className="sm-profile-meta">
-                    <span className="sm-profile-name">{me?.display_name || me?.username}</span>
-                    <span className="hint">@{me?.username}{me?.role === 'admin' ? ' · Admin' : ''}</span>
-                  </div>
-                </div>
-                <AvatarSetting preview={false} />
-                <ProfileSetting onDirty={setProfileDirty} />
-                <Switch
-                  label={t('settings.corraldHints')}
-                  hint={t('settings.corraldHintsHint')}
-                  checked={prefs.corraldHints}
-                  onChange={(v) => {
-                    void setPrefsNow({ corraldHints: v }).then(() => {
-                      if (v) triggerCorraldHintsCheck({ resetSession: true })
-                    })
-                  }}
-                />
-                <Setting label={t('settings.installHints')} hint={t('settings.installHintsHint')}>
-                  <div className="seg" role="group" aria-label={t('settings.installHints')}>
-                    {(['ask', 'never'] as const).map((m) => (
-                      <button
-                        key={m}
-                        type="button"
-                        aria-pressed={prefs.installHints === m}
-                        onClick={() => void setPrefsNow({ installHints: m })}
-                      >
-                        {t(m === 'ask' ? 'settings.installHints.ask' : 'settings.installHints.never')}
-                      </button>
-                    ))}
-                  </div>
-                </Setting>
-              </div>
-            </section>
-            <section className="section">
-              <h2>{t('settings.account.security')}</h2>
-              <div className="settings-group">
-                <PasswordSetting />
-                {boot?.oidc?.enabled && <SSOSetting />}
-                <TwoStepSetting />
-              </div>
-            </section>
-            {modal && (
-              <section className="section">
-                <h2>{t('settings.account.session')}</h2>
-                <div className="settings-group">
-                  <Setting label={t('nav.signOut')} hint={me?.username}>
-                    <button type="button" className="btn" onClick={() => { onClose?.(); void signOut(setMe, toast) }}>
-                      <LogOut size={14} strokeWidth={1.75} aria-hidden="true" />
-                      <span>{t('nav.signOut')}</span>
-                    </button>
-                  </Setting>
-                </div>
-              </section>
-            )}
-          </>
-        )
-    }
+  const handleSelectSearchItem = (item: SettingsItemDef) => {
+    setQuery('')
+    selectCat(item.cat, item.sub ?? null)
+    setFocusItemId(item.id)
   }
+
+  useSearchItemFocus(bodyRef, focusItemId, () => setFocusItemId(null), [activeCat, sub, searching])
 
   return (
     <div className={'sm-shell' + (modal ? ' is-modal' : ' is-page')}>
@@ -779,6 +1724,12 @@ function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; in
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && searching && matchedItems.length > 0) {
+                  e.preventDefault()
+                  handleSelectSearchItem(matchedItems[0])
+                }
+              }}
               placeholder={t('settings.searchPlaceholder')}
               aria-label={t('settings.searchPlaceholder')}
             />
@@ -800,8 +1751,11 @@ function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; in
                   key={item.id}
                   type="button"
                   className="sm-nav-item"
-                  aria-current={matchedCats.length > 0 && activeCat === item.id ? 'page' : undefined}
-                  onClick={() => selectCat(item.id)}
+                  aria-current={!searching && activeCat === item.id ? 'page' : undefined}
+                  onClick={() => {
+                    setQuery('')
+                    selectCat(item.id, null)
+                  }}
                 >
                   {renderSettingsIcon(item.iconKey, { size: 15, strokeWidth: 1.75, 'aria-hidden': true })}
                   <span>{t(item.labelKey)}</span>
@@ -828,10 +1782,39 @@ function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; in
       </aside>
       <div className="sm-main">
         <header className="sm-head">
-          <div className="sm-crumb">
-            <span className="sm-crumb-root">{t('settings.title')}</span>
-            <span className="sm-crumb-sep" aria-hidden="true">/</span>
-            <span className="sm-crumb-cur">{crumbLabel}</span>
+          <div className="sm-crumb-bar">
+            {!searching && activeSubDef && (
+              <button
+                type="button"
+                className="icon-btn sm-sub-back"
+                aria-label={t('settings.back')}
+                title={t('settings.back')}
+                onClick={() => selectCat(activeCat, null)}
+              >
+                <ArrowLeft size={15} strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            )}
+            <nav className="sm-crumb" aria-label={t('settings.title')}>
+              <span className="sm-crumb-root">{t('settings.title')}</span>
+              <span className="sm-crumb-sep" aria-hidden="true">/</span>
+              {searching ? (
+                <span className="sm-crumb-cur">{t('settings.searchResults')}</span>
+              ) : activeSubDef ? (
+                <>
+                  <button
+                    type="button"
+                    className="sm-crumb-btn"
+                    onClick={() => selectCat(activeCat, null)}
+                  >
+                    {t(activeDef.labelKey)}
+                  </button>
+                  <span className="sm-crumb-sep" aria-hidden="true">/</span>
+                  <span className="sm-crumb-cur">{t(activeSubDef.labelKey)}</span>
+                </>
+              ) : (
+                <span className="sm-crumb-cur">{t(activeDef.labelKey)}</span>
+              )}
+            </nav>
           </div>
           {modal && onClose && (
             <button type="button" className="icon-btn sm-close" onClick={onClose} aria-label={t('common.close')} title={t('common.close')}>
@@ -840,34 +1823,31 @@ function SettingsWorkbench({ modal, initialCat, onClose }: { modal?: boolean; in
           )}
         </header>
         <div className="sm-body" ref={bodyRef}>
-          {matchedCats.length > 0 ? (
-            renderCategory(activeCat)
-          ) : matchedLinks.length > 0 ? (
-            navGroups
-              .filter((g) => g.links.length > 0)
-              .map((g) => (
-                <section key={g.id} className="section">
-                  <h2>{t(g.labelKey)}</h2>
-                  <div className="settings-group">
-                    {g.links.map((link) => (
-                      <AppLink
-                        key={link.id}
-                        href={link.href}
-                        className="setting setting-link"
-                        onClick={(e) => {
-                          if (isPlainPrimaryClick(e)) onClose?.()
-                        }}
-                      >
-                        {renderSettingsIcon(link.iconKey, { size: 16, strokeWidth: 1.75, 'aria-hidden': true, className: 'row-icon' })}
-                        <span className="setting-label"><span>{t(link.labelKey)}</span></span>
-                        <ChevronRight size={15} className="chev" aria-hidden="true" />
-                      </AppLink>
-                    ))}
-                  </div>
-                </section>
-              ))
+          {searching ? (
+            <SettingsSearchResults
+              items={matchedItems}
+              links={matchedLinks}
+              onSelectItem={handleSelectSearchItem}
+              onSelectLink={(e) => {
+                if (isPlainPrimaryClick(e)) onClose?.()
+              }}
+            />
           ) : (
-            <p className="sm-empty">{t('settings.searchNone')}</p>
+            <SettingsCategoryContent
+              cat={activeCat}
+              sub={activeSubDef?.id ?? null}
+              coarse={false}
+              desktopView
+              modal={modal}
+              onClose={onClose}
+              onOpenSub={(s) => selectCat(activeCat, s)}
+              onProfileDirty={setProfileDirty}
+              onTranslateDirty={setTranslateDirty}
+              lang={lang}
+              onRequestLang={requestLang}
+              onOpenSchemes={() => setSchemesOpen(true)}
+              push={push}
+            />
           )}
         </div>
       </div>
@@ -887,32 +1867,122 @@ export function SettingsDialog({ initialCat, onClose }: { initialCat?: SettingsC
   )
 }
 
+function useCategorySummaries(push: ReturnType<typeof usePushInfo>, lang: Lang): Record<SettingsCatId, ReactNode> {
+  const { me } = useSession()
+  const prefs = usePrefs()
+  const schemeName = useCurrentSchemeName()
+  const { config: translateCfg } = useTranslateConfig()
+
+  const themeText =
+    prefs.theme === 'system'
+      ? t('settings.themeSystem')
+      : prefs.theme === 'light'
+        ? t('settings.themeLight')
+        : t('settings.themeDark')
+  const langText = lang === 'zh-CN' ? '简体中文' : 'English'
+
+  const groupText =
+    prefs.sidebarGroup === 'status'
+      ? t('convo.order.groupStatus')
+      : prefs.sidebarGroup === 'project'
+        ? t('convo.order.groupProject')
+        : t('convo.order.groupSession')
+  const translateText = translateCfg?.enabled ? t('settings.status.translateOn') : t('settings.status.translateOff')
+
+  const chimeText =
+    prefs.chime === 'off'
+      ? t('settings.chimeOff')
+      : prefs.chime === 'done'
+        ? t('settings.chimeDone')
+        : t('settings.chimeAll')
+  const toneText =
+    prefs.chimeTone === 'bell'
+      ? t('settings.chimeToneBell')
+      : prefs.chimeTone === 'soft'
+        ? t('settings.chimeToneSoft')
+        : t('settings.chimeTonePing')
+  const notifyParts = [chimeText]
+  if (prefs.chime !== 'off') notifyParts.push(toneText)
+  if (push.view === 'on') notifyParts.push(t('push.enabled'))
+
+  const layout = layoutIn(prefs.keyLayout, prefs.customKeys)
+  const ownKeys = [...layout.pinned, ...layout.row].filter((k) => !isBuiltin(k)).length
+  const touchParts = [prefs.keybar ? t('settings.status.on') : t('settings.status.off')]
+  if (ownKeys > 0) touchParts.push(t('settings.status.customKeyCount', { n: ownKeys }))
+
+  const accountSummary = me?.display_name
+    ? `${me.display_name} (@${me.username})`
+    : me?.username
+      ? `@${me.username}`
+      : ''
+
+  return {
+    general: `${themeText} · ${langText}`,
+    chat: `${groupText} · ${translateText}`,
+    notifications: notifyParts.join(' · '),
+    terminal: `${schemeName} · ${prefs.fontSize}`,
+    touch: touchParts.join(' · '),
+    account: accountSummary,
+    subscriptions: t('subs.entryHint'),
+  }
+}
+
 export function SettingsPage() {
   const desktop = useDesktopSettings()
-  const { me, setMe, boot } = useSession()
-  const prefs = usePrefs()
-  const reader = useScreenReader()
-  const toast = useToast()
+  const coarse = useCoarsePointer()
+  const path = usePath()
+  const { me, boot } = useSession()
+  const push = usePushInfo()
   const [lang, setLangState] = useState<Lang>(getLang())
   const [profileDirty, setProfileDirty] = useState(false)
   const [translateDirty, setTranslateDirty] = useState(false)
   const [schemesOpen, setSchemesOpen] = useState(false)
   const [langAsk, setLangAsk] = useState<Lang | null>(null)
+  const [query, setQuery] = useState('')
+  const [focusItemId, setFocusItemId] = useState<string | null>(null)
+  const pageRef = useRef<HTMLElement>(null)
+
+  const routeState = useMemo(() => parseSettingsPath(path), [path])
+  const summaries = useCategorySummaries(push, lang)
+
   const switchLang = (v: Lang) => {
     setLang(v)
     setLangState(v)
     reloadPage()
   }
-  // Back from a page opened here (phones): where the list was.
-  useLayoutEffect(() => {
+  const requestLang = (v: Lang) => {
+    if (v !== lang && (profileDirty || translateDirty)) setLangAsk(v)
+    else if (v !== lang) switchLang(v)
+  }
+
+  // OIDC callback lands on /settings?sso=linked or ?sso_error=... — jump to account so SSOSetting handles it.
+  useEffect(() => {
     if (desktop) return
+    const q = new URLSearchParams(location.search)
+    if ((q.has('sso') || q.has('sso_error')) && routeState.cat !== 'account') {
+      navigate('/settings/account' + location.search, true)
+    }
+  }, [desktop, routeState.cat])
+
+  // Back from a page opened here (phones): restore home scroll.
+  useLayoutEffect(() => {
+    if (desktop || routeState.cat !== null) return
     const y = takeSettingsScroll()
     if (y) window.scrollTo(0, y)
-  }, [desktop])
+  }, [desktop, routeState.cat])
+
+  useSearchItemFocus(pageRef, focusItemId, () => setFocusItemId(null), [routeState.cat, routeState.sub])
+
   const morePage = () => {
     rememberSettingsScroll()
   }
-  const stepFont = (d: number) => setPrefs({ fontSize: Math.min(FONT_MAX, Math.max(FONT_MIN, prefs.fontSize + d)) })
+
+  const isAdmin = me?.role === 'admin'
+  const hasRecordings = !!boot.recordings
+  const { items: matchedItems, links: matchedLinks } = useMemo(
+    () => filterSettingsNav({ query, isAdmin, hasRecordings, coarse }),
+    [query, isAdmin, hasRecordings, coarse],
+  )
 
   if (desktop) {
     return (
@@ -922,234 +1992,160 @@ export function SettingsPage() {
     )
   }
 
-  const pageSections = fullPageSettingsSections({
-    isAdmin: me?.role === 'admin',
-    hasRecordings: !!boot.recordings,
-  })
+  const pageSections = fullPageSettingsSections({ isAdmin, hasRecordings })
+  const searching = query.trim().length > 0
 
+  const activeCat = routeState.cat
+  const activeSubDef = activeCat && routeState.sub ? getSubpageDef(activeCat, routeState.sub) : null
+  const validSub = activeSubDef && !(coarse && activeSubDef.desktopOnly) ? activeSubDef : null
+
+  const openCat = (c: SettingsCatId, s: SettingsSubId | null = null) => {
+    if (activeCat === null) rememberSettingsScroll()
+    navigate(buildSettingsPath(c, s))
+    window.scrollTo({ top: 0 })
+  }
+
+  const handleSelectSearchItem = (item: SettingsItemDef) => {
+    setQuery('')
+    openCat(item.cat, item.sub ?? null)
+    setFocusItemId(item.id)
+  }
+
+  // Category or subpage view (mobile & touch tablet)
+  if (activeCat) {
+    const catDef = getCatDef(activeCat)
+    const backHref = validSub ? buildSettingsPath(activeCat) : '/settings'
+    return (
+      <main className="page page-form page-settings" ref={pageRef}>
+        <div className="page-head settings-mobile-head">
+          <button
+            type="button"
+            className="icon-btn settings-back-btn"
+            aria-label={t('settings.back')}
+            onClick={() => navigate(backHref)}
+          >
+            <ArrowLeft size={20} strokeWidth={1.75} aria-hidden="true" />
+          </button>
+          <div className="settings-mobile-head-text">
+            <nav className="sm-crumb settings-mobile-crumb" aria-label={t('settings.title')}>
+              <button type="button" className="sm-crumb-btn" onClick={() => navigate('/settings')}>
+                {t('settings.title')}
+              </button>
+              {validSub && (
+                <>
+                  <span className="sm-crumb-sep" aria-hidden="true">/</span>
+                  <button type="button" className="sm-crumb-btn" onClick={() => navigate(buildSettingsPath(activeCat))}>
+                    {t(catDef.labelKey)}
+                  </button>
+                </>
+              )}
+            </nav>
+            <h1>{validSub ? t(validSub.labelKey) : t(catDef.labelKey)}</h1>
+          </div>
+        </div>
+
+        <SettingsCategoryContent
+          cat={activeCat}
+          sub={validSub?.id ?? null}
+          coarse={coarse}
+          onOpenSub={(s) => openCat(activeCat, s)}
+          onProfileDirty={setProfileDirty}
+          onTranslateDirty={setTranslateDirty}
+          lang={lang}
+          onRequestLang={requestLang}
+          onOpenSchemes={() => setSchemesOpen(true)}
+          push={push}
+        />
+
+        {schemesOpen && <SchemeDialog onClose={() => setSchemesOpen(false)} />}
+        {langAsk && (
+          <Confirm title={t('settings.langTitle')} body={t('settings.langUnsaved')} confirm={t('settings.langSwitch')} onClose={() => setLangAsk(null)} onConfirm={() => switchLang(langAsk)} />
+        )}
+      </main>
+    )
+  }
+
+  // Settings Home (mobile & touch tablet): category list + bottom admin/more group
   return (
-    <main className="page page-form page-settings">
+    <main className="page page-form page-settings" ref={pageRef}>
       <div className="page-head"><h1>{t('settings.title')}</h1></div>
 
-      {/* Full-page settings (phones and touch tablets): surface administration
-          and recordings at the top so they are reachable on both phone and tablet
-          without duplicating entries in the desktop Settings modal. */}
-      {pageSections.map((sec) => (
-        <section key={sec.id} className="section" data-settings-section={sec.id}>
-          <h2>{t(sec.labelKey)}</h2>
-          <div className="settings-group">
-            {sec.links.map((link) => (
-              <AppLink key={link.id} className="setting setting-link" href={link.href} onClick={morePage}>
-                {renderSettingsIcon(link.iconKey, { size: 18, strokeWidth: 1.75, 'aria-hidden': true, className: 'row-icon' })}
-                <span className="setting-label">{t(link.labelKey)}</span>
-                <ChevronRight size={16} className="chev" aria-hidden="true" />
-              </AppLink>
-            ))}
-          </div>
-        </section>
-      ))}
-
-      <section className="section">
-        <h2>{t('settings.appearance')}</h2>
-        <div className="settings-group">
-          <Setting label={t('settings.theme')} hint={t('settings.themeHint')} id="theme-l">
-            <Seg
-              labelledBy="theme-l"
-              value={prefs.theme}
-              options={[['system', t('settings.themeSystem')], ['light', t('settings.themeLight')], ['dark', t('settings.themeDark')]]}
-              onChange={(v) => setPrefs({ theme: v })}
-            />
-          </Setting>
-          <Setting label={t('settings.language')} id="lang-l">
-            <Seg
-              labelledBy="lang-l"
-              value={lang}
-              options={[['zh-CN', '简体中文'], ['en', 'English']]}
-              onChange={(v) => {
-                // (The page reloads: a display name typed and not saved would go — ux1101 PG-55.)
-                if (v !== lang && (profileDirty || translateDirty)) setLangAsk(v)
-                else if (v !== lang) switchLang(v)
-              }}
-            />
-          </Setting>
-        </div>
-      </section>
-
-      <section className="section">
-        <h2>{t('settings.terminal')}</h2>
-        <div className="settings-group">
-          <Setting label={t('settings.termTheme')} id="tt-l">
-            <button type="button" className="btn scheme-btn" aria-labelledby="tt-l tt-v" onClick={() => setSchemesOpen(true)}>
-              <span id="tt-v"><CurrentScheme /></span>
-              <ChevronRight size={16} />
-            </button>
-          </Setting>
-          <Setting label={t('settings.fontSize')} id="fs-l">
-            <div className="stepper" role="group" aria-labelledby="fs-l">
-              <button type="button" className="icon-btn" aria-label={t('settings.fontSmaller')} disabled={prefs.fontSize <= FONT_MIN} onClick={() => stepFont(-1)}>
-                <Minus size={16} />
-              </button>
-              <span className="value" aria-live="polite">{prefs.fontSize}</span>
-              <button type="button" className="icon-btn" aria-label={t('settings.fontLarger')} disabled={prefs.fontSize >= FONT_MAX} onClick={() => stepFont(1)}>
-                <Plus size={16} />
-              </button>
-            </div>
-          </Setting>
-          <Switch label={t('settings.webgl')} hint={t('settings.webglHint')} checked={prefs.webgl} onChange={(v) => setPrefs({ webgl: v })} />
-          <Switch label={t('settings.screenReader')} hint={t('settings.screenReaderHint')} checked={reader} onChange={setScreenReader} />
-          <Switch label={t('settings.remoteClipboard')} hint={t('settings.remoteClipboardHint')} checked={prefs.remoteClipboard} onChange={(v) => setPrefs({ remoteClipboard: v })} />
-        </div>
-      </section>
-
-      {schemesOpen && <SchemeDialog onClose={() => setSchemesOpen(false)} />}
-      {langAsk && (
-        <Confirm title={t('settings.langTitle')} body={t('settings.langUnsaved')} confirm={t('settings.langSwitch')} onClose={() => setLangAsk(null)} onConfirm={() => switchLang(langAsk)} />
-      )}
-
-      <section className="section">
-        <h2>{t('settings.keyboard')}</h2>
-        <div className="settings-group">
-          <Setting label={t('settings.composerEnter')} hint={t('settings.composerEnterHint', { mod: isMac ? t('settings.modEnterMac') : t('settings.modEnterOther') })} id="ce-l">
-            <Seg
-              labelledBy="ce-l"
-              value={prefs.composerEnter}
-              options={[['send', t('settings.composerEnterSend')], ['newline', t('settings.composerEnterNewline')]]}
-              onChange={(v) => setPrefs({ composerEnter: v })}
-            />
-          </Setting>
-          {/* (Option is a Mac key: elsewhere the setting means nothing — ux1101 PG-23.) */}
-          {isMac && <Switch label={t('settings.optionIsMeta')} hint={t('settings.optionIsMetaHint')} checked={prefs.optionIsMeta} onChange={(v) => setPrefs({ optionIsMeta: v })} />}
-          <Switch
-            label={t('settings.confirmLeave')}
-            hint={t('settings.confirmLeaveHint', { key: isMac ? '⌘W' : 'Ctrl+W' })}
-            checked={prefs.confirmLeave}
-            onChange={(v) => setPrefs({ confirmLeave: v })}
-          />
-        </div>
-      </section>
-
-      <section className="section">
-        <h2>{t('settings.agents')}</h2>
-        <div className="settings-group">
-          {/* (Pinned at the top of the agents page: let go of all at once, those out of sight too.) */}
-          <Setting label={t('settings.pinned')} hint={prefs.pinnedAgents.length ? t('settings.pinnedHint', { n: prefs.pinnedAgents.length }) : t('settings.pinnedNone')} id="pin-l">
-            <button type="button" className="btn" aria-describedby="pin-l" disabled={!prefs.pinnedAgents.length} onClick={() => setPrefs({ pinnedAgents: [] })}>
-              {t('settings.unpinAll')}
-            </button>
-          </Setting>
-        </div>
-      </section>
-
-      <TranslateSettingsCard onDirty={setTranslateDirty} />
-
-      {/* (A sound on this device when an agent finishes, needs you, or a program rings: terminal/chime.ts.) */}
-      <section className="section">
-        <h2>{t('settings.chime')}</h2>
-        <div className="settings-group">
-          <Setting label={t('settings.chimeWhen')} hint={t('settings.chimeWhenHint')} id="chime-l">
-            <Seg
-              labelledBy="chime-l"
-              value={prefs.chime}
-              options={[['off', t('settings.chimeOff')], ['done', t('settings.chimeDone')], ['all', t('settings.chimeAll')]]}
-              onChange={(v) => setPrefs({ chime: v })}
-            />
-          </Setting>
-          {prefs.chime !== 'off' && (
-            <>
-              <Setting label={t('settings.chimeTone')} id="chime-tone-l">
-                <div className="settings-inline">
-                  <Seg
-                    labelledBy="chime-tone-l"
-                    value={prefs.chimeTone}
-                    options={[['bell', t('settings.chimeToneBell')], ['soft', t('settings.chimeToneSoft')], ['ping', t('settings.chimeTonePing')]]}
-                    onChange={(v) => (setPrefs({ chimeTone: v }), playChime(v))}
-                  />
-                  <button type="button" className="btn" onClick={() => playChime(prefs.chimeTone)}>
-                    {t('settings.chimeTry')}
-                  </button>
-                </div>
-              </Setting>
-              <Switch label={t('settings.chimeBells')} hint={t('settings.chimeBellsHint')} checked={prefs.chimeBells} onChange={(v) => setPrefs({ chimeBells: v })} />
-            </>
-          )}
-        </div>
-      </section>
-
-      <section className="section">
-        <h2>{t('settings.touch')}</h2>
-        <div className="settings-group">
-          <Switch label={t('settings.keybar')} checked={prefs.keybar} onChange={(v) => setPrefs({ keybar: v })} />
-          {prefs.keybar && <Switch label={t('settings.tapKeyboard')} hint={t('settings.tapKeyboardHint')} checked={prefs.tapKeyboard} onChange={(v) => setPrefs({ tapKeyboard: v })} />}
-        </div>
-      </section>
-
-      <CustomKeysSection />
-
-      <PushSection />
-
-      <section className="section">
-        <h2>{t('settings.account')}</h2>
-        <div className="settings-group">
-          <AppLink className="setting setting-link" href="/subscriptions" onClick={morePage}>
-            <Gauge size={18} strokeWidth={1.75} className="row-icon" />
-            <span className="setting-label">
-              {t('nav.subscriptions')}
-              <span className="hint">{t('subs.entryHint')}</span>
-            </span>
-            <ChevronRight size={16} className="chev" />
-          </AppLink>
-          <AvatarSetting preview />
-          <ProfileSetting onDirty={setProfileDirty} />
-          <PasswordSetting />
-          {boot?.oidc?.enabled && <SSOSetting />}
-          <TwoStepSetting />
-          <Switch
-            label={t('settings.corraldHints')}
-            hint={t('settings.corraldHintsHint')}
-            checked={prefs.corraldHints}
-            onChange={(v) => {
-              void setPrefsNow({ corraldHints: v }).then(() => {
-                if (v) triggerCorraldHintsCheck({ resetSession: true })
-              })
+      <div className="settings-mobile-search">
+        <label className="sm-search">
+          <Search size={15} strokeWidth={1.75} className="sm-search-ic" aria-hidden="true" />
+          <input
+            type="text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && searching && matchedItems.length > 0) {
+                e.preventDefault()
+                handleSelectSearchItem(matchedItems[0])
+              }
             }}
+            placeholder={t('settings.searchPlaceholder')}
+            aria-label={t('settings.searchPlaceholder')}
           />
-          <Setting label={t('settings.installHints')} hint={t('settings.installHintsHint')}>
-            <div className="seg" role="group" aria-label={t('settings.installHints')}>
-              {(['ask', 'never'] as const).map((m) => (
+          {query && (
+            <button type="button" className="icon-btn sm-search-clear" onClick={() => setQuery('')} aria-label={t('settings.searchClear')}>
+              <X size={14} aria-hidden="true" />
+            </button>
+          )}
+        </label>
+      </div>
+
+      {searching ? (
+        <SettingsSearchResults
+          items={matchedItems}
+          links={matchedLinks}
+          onSelectItem={handleSelectSearchItem}
+          onSelectLink={morePage}
+        />
+      ) : (
+        <>
+          <section className="section" data-settings-home-list="">
+            <div className="settings-group">
+              {SETTINGS_CATS.map((catItem) => (
                 <button
-                  key={m}
+                  key={catItem.id}
                   type="button"
-                  aria-pressed={prefs.installHints === m}
-                  onClick={() => void setPrefsNow({ installHints: m })}
+                  className="setting setting-link settings-cat-row"
+                  data-settings-cat={catItem.id}
+                  onClick={() => openCat(catItem.id)}
                 >
-                  {t(m === 'ask' ? 'settings.installHints.ask' : 'settings.installHints.never')}
+                  {renderSettingsIcon(catItem.iconKey, { size: 18, strokeWidth: 1.75, 'aria-hidden': true, className: 'row-icon' })}
+                  <span className="setting-label">
+                    <span>{t(catItem.labelKey)}</span>
+                    <span className="hint settings-cat-summary">{summaries[catItem.id]}</span>
+                  </span>
+                  <ChevronRight size={16} className="chev" aria-hidden="true" />
                 </button>
               ))}
             </div>
-          </Setting>
-          {/* Phones have no sidebar: sign-out is the account's last row. (Not
-              in red: signing out loses nothing — ux1101 PG-56.) */}
-          <button className="setting setting-link phone-only" onClick={() => signOut(setMe, toast)}>
-            <LogOut size={18} strokeWidth={1.75} className="row-icon" />
-            <span className="setting-label">
-              {t('nav.signOut')}
-              <span className="hint">{me?.username}</span>
-            </span>
-          </button>
-        </div>
-      </section>
+          </section>
 
-      <p className="notices">
-        <AppLink href="/THIRD-PARTY-NOTICES.txt" newTab>{t('settings.notices')}</AppLink>
-      </p>
+          {pageSections.map((sec) => (
+            <section key={sec.id} className="section" data-settings-section={sec.id}>
+              <h2>{t(sec.labelKey)}</h2>
+              <div className="settings-group">
+                {sec.links.map((link) => (
+                  <AppLink key={link.id} className="setting setting-link" href={link.href} onClick={morePage}>
+                    {renderSettingsIcon(link.iconKey, { size: 18, strokeWidth: 1.75, 'aria-hidden': true, className: 'row-icon' })}
+                    <span className="setting-label"><span>{t(link.labelKey)}</span></span>
+                    <ChevronRight size={16} className="chev" aria-hidden="true" />
+                  </AppLink>
+                ))}
+              </div>
+            </section>
+          ))}
+        </>
+      )}
     </main>
   )
 }
 
-// The display name, edited in place; Save shows once it differs.
 // The account's picture (doc UI item 6, 11-24): chosen from the device, made a
-// small square in the browser (squareAvatar) and only then sent. preview: shown
-// in the row itself — the dialog's account part has it in its head already.
+// small square in the browser (squareAvatar) and only then sent.
 function AvatarSetting({ preview }: { preview: boolean }) {
   const { me, patchMe } = useSession()
   const toast = useToast()
@@ -1160,7 +2156,6 @@ function AvatarSetting({ preview }: { preview: boolean }) {
     if (!f || busy) return
     setBusy(true)
     try {
-      // (Of the account it was chosen for: one signed out meanwhile, another in, is not sent it — review of 11-24.)
       const gen = authGen()
       let pic: Blob
       try {
@@ -1170,7 +2165,6 @@ function AvatarSetting({ preview }: { preview: boolean }) {
         return
       }
       if (gen !== authGen()) return
-      // (Not waited on for ever: one stuck left the button off, the picker never opened again.)
       const m = await api<Me>('PUT', '/api/me/avatar', pic, { timeoutMs: 30000 })
       if (gen !== authGen()) return
       patchMe({ avatar_at: m.avatar_at })
@@ -1179,7 +2173,7 @@ function AvatarSetting({ preview }: { preview: boolean }) {
       toast(errorText(err), true)
     } finally {
       setBusy(false)
-      if (input.current) input.current.value = '' // (the same file chosen again is a change too)
+      if (input.current) input.current.value = ''
     }
   }
   const remove = async () => {
@@ -1198,10 +2192,8 @@ function AvatarSetting({ preview }: { preview: boolean }) {
     }
   }
   return (
-    <Setting label={t('settings.avatar')} hint={t('settings.avatarHint')}>
+    <Setting label={t('settings.avatar')} hint={t('settings.avatarHint')} icon={<Image {...ROW_ICON} />} itemId="avatar">
       {preview && <Avatar id={me?.id} at={me?.avatar_at} name={me?.display_name || me?.username || '?'} className="sm-avatar" />}
-      {/* (A label round the file input, not a button clicking a hidden one: the browser's own way to its
-          picker — a click made by script is not let open it everywhere; user report of 11-24, "no picker".) */}
       <label className={'btn avatar-pick' + (busy ? ' is-busy' : '')} aria-disabled={busy || undefined}>
         <input ref={input} type="file" accept="image/*" className="sr-only" disabled={busy} onChange={(e) => void send(e.target.files?.[0])} />
         {t(has ? 'settings.avatarChange' : 'settings.avatarSet')}
@@ -1229,7 +2221,7 @@ function ProfileSetting({ onDirty }: { onDirty: (dirty: boolean) => void }) {
     try {
       const gen = authGen()
       const m = await api<Me>('PUT', '/api/me', { display_name: display })
-      if (gen === authGen()) patchMe({ display_name: m.display_name }) // (its name only: a picture set meanwhile stays)
+      if (gen === authGen()) patchMe({ display_name: m.display_name })
       toast(t('settings.saved'))
     } catch (err) {
       toast(errorText(err), true)
@@ -1238,10 +2230,13 @@ function ProfileSetting({ onDirty }: { onDirty: (dirty: boolean) => void }) {
     }
   }
   return (
-    <form className="setting setting-wide" onSubmit={save}>
-      <div className="setting-label">
-        <label htmlFor="s-display">{t('settings.displayName')}</label>
-        <span className="hint" id="s-display-hint">{t('settings.username', { name: me?.username ?? '' })}</span>
+    <form className="setting setting-wide" onSubmit={save} data-setting-item="displayName">
+      <div className="setting-head">
+        <span className="setting-row-ic" aria-hidden="true"><User {...ROW_ICON} /></span>
+        <div className="setting-label">
+          <label htmlFor="s-display">{t('settings.displayName')}</label>
+          <span className="hint" id="s-display-hint">{t('settings.username', { name: me?.username ?? '' })}</span>
+        </div>
       </div>
       <div className="setting-control">
         <input id="s-display" className="input" aria-describedby="s-display-hint" value={display} onChange={(e) => setDisplay(e.target.value)} />
@@ -1254,19 +2249,15 @@ function ProfileSetting({ onDirty }: { onDirty: (dirty: boolean) => void }) {
 function PasswordSetting() {
   const [open, setOpen] = useState(false)
   const { me } = useSession()
-  // (Single sign-on its only way in: no password to change — an administrator gives it one.)
   const none = me?.has_password === false
   return (
-    <Setting label={t('settings.passwordRow')} hint={none ? t('sso.noPassword') : undefined}>
+    <Setting label={t('settings.passwordRow')} hint={none ? t('sso.noPassword') : undefined} icon={<KeyRound {...ROW_ICON} />} itemId="password">
       <button type="button" className="btn" onClick={() => setOpen(true)} disabled={none}>{t('settings.password')}</button>
       {open && <PasswordDialog onClose={() => setOpen(false)} />}
     </Setting>
   )
 }
 
-// The account's single sign-on: the identity it is linked to (and undoing
-// that, where a password is left to sign in with), or linking one — off to
-// the provider and back here.
 function SSOSetting() {
   const toast = useToast()
   const { boot } = useSession()
@@ -1274,7 +2265,6 @@ function SSOSetting() {
   const [busy, setBusy] = useState(false)
   const [asking, setAsking] = useState(false)
   const [err, setErr] = useState(() => new URLSearchParams(location.search).get('sso_error') ?? '')
-  // (Not read: said so, with a retry — never shown as "not linked".)
   const [failed, setFailed] = useState(false)
   const load = () => {
     setFailed(false)
@@ -1284,7 +2274,6 @@ function SSOSetting() {
     void load()
     const q = new URLSearchParams(location.search)
     if (q.get('sso') === 'linked') toast(t('sso.linked'))
-    // (Said once: not again on a reload.)
     if (q.has('sso') || q.has('sso_error')) history.replaceState(history.state, '', location.pathname)
   }, [toast])
   const id = me?.sso?.[0]
@@ -1296,7 +2285,6 @@ function SSOSetting() {
       const r = await api<{ url: string }>('POST', '/api/me/oidc/link')
       location.assign(r.url)
     } catch (e) {
-      // (The provider's state in the page's words: sso.error.*, as the sign-in page says it.)
       toast(e instanceof ApiError && hasKey('sso.error.' + e.code) ? ssoErrorText(e.code) : errorText(e), true)
       setBusy(false)
     }
@@ -1306,13 +2294,12 @@ function SSOSetting() {
     toast(t('sso.unlinked'))
     await load()
   }
-  // (Its password one it may sign in with: else single sign-on is its only way in, and it stays.)
   const pwOK = !!me?.has_password && (boot?.local_login === 'all' || !boot?.local_login || (boot.local_login === 'admins' && me?.role === 'admin'))
   const who = id ? id.username_hint || id.email || id.subject : ''
   const host = id ? (() => { try { return new URL(id.issuer).host } catch { return id.issuer } })() : ''
   if (failed) {
     return (
-      <Setting label={t('sso.row')}>
+      <Setting label={t('sso.row')} icon={<Link2 {...ROW_ICON} />} itemId="sso">
         <LoadError text={t('sso.loadFailed')} onRetry={() => void load()} />
       </Setting>
     )
@@ -1320,6 +2307,8 @@ function SSOSetting() {
   return (
     <Setting
       label={t('sso.row')}
+      icon={<Link2 {...ROW_ICON} />}
+      itemId="sso"
       hint={
         <>
           {!me ? t('common.loading') : id ? t('sso.linkedAs', { who, host }) : t('sso.notLinked')}
@@ -1350,7 +2339,6 @@ function PasswordDialog({ onClose }: { onClose: () => void }) {
   const toast = useToast()
   const [cur, setCur] = useState('')
   const [next, setNext] = useState('')
-  // The new one twice, as when a password must be changed (ux1101 PG-51).
   const [again, setAgain] = useState('')
   const [mismatch, setMismatch] = useState(false)
   const [error, setError] = useState('')
@@ -1360,7 +2348,7 @@ function PasswordDialog({ onClose }: { onClose: () => void }) {
     e.preventDefault()
     if (busy) return
     if (next !== again) {
-      setError('') // (not the last try's error beside this one — review)
+      setError('')
       setMismatch(true)
       document.getElementById('s-again')?.focus()
       return
@@ -1397,314 +2385,5 @@ function PasswordDialog({ onClose }: { onClose: () => void }) {
         </div>
       </form>
     </Dialog>
-  )
-}
-
-type PushInfo = {
-  enabled: boolean
-  public_key?: string
-  webhooks?: boolean
-  devices?: { id: number; user_agent: string; created_at: number }[]
-}
-
-// What the notification section shows: a server-side reason it cannot work,
-// a browser state, or "registered" only once the server has confirmed it.
-type PushView = PushState | 'loading' | 'load-failed' | 'unregistered'
-
-function validWebhookInput(raw: string): boolean {
-  if (raw === '') return true
-  if (raw.length > 2048 || /\s/.test(raw)) return false
-  try {
-    const u = new URL(raw)
-    return (u.protocol === 'https:' || u.protocol === 'http:') && !!u.hostname && !u.username && !u.password
-  } catch {
-    return false
-  }
-}
-
-function PushSection() {
-  const toast = useToast()
-  const prefs = usePrefs()
-  const subagentsId = useId()
-  const subdelayId = useId()
-  const webhookId = useId()
-  const [info, setInfo] = useState<PushInfo | null>(null)
-  const [view, setView] = useState<PushView>('loading')
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
-  const [webhookDraft, setWebhookDraft] = useState(prefs.webhook)
-  const [webhookBusy, setWebhookBusy] = useState(false)
-  const [webhookErr, setWebhookErr] = useState('')
-  const syncedWebhookRef = useRef(prefs.webhook)
-
-  useEffect(() => {
-    if (prefs.webhook !== syncedWebhookRef.current) {
-      syncedWebhookRef.current = prefs.webhook
-      setWebhookDraft(prefs.webhook)
-      setWebhookErr('')
-    }
-  }, [prefs.webhook])
-
-  const refresh = async () => {
-    setError('')
-    let i: PushInfo
-    try {
-      i = await api<PushInfo>('GET', '/api/push')
-    } catch {
-      setView('load-failed')
-      return
-    }
-    setInfo(i)
-    if (!i.enabled) return setView('off')
-    const st = await pushState().catch((): PushState => 'unsupported')
-    // A subscription that exists in the browser but not on the server for
-    // this account would never deliver, so confirm it before saying "on".
-    if (st === 'on' && !(await syncPush())) return setView('unregistered')
-    setView(st)
-  }
-  useEffect(() => {
-    void refresh()
-  }, [])
-
-  const run = async (fn: () => Promise<unknown>, failText: string) => {
-    if (busy) return
-    setBusy(true)
-    setError('')
-    try {
-      await fn()
-    } catch (e) {
-      setError(failText + (e instanceof Error && e.message ? ' ' + errorText(e) : ''))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const submitWebhook = async (raw: string) => {
-    if (webhookBusy) return
-    const next = raw.replace(/[\r\n]+/g, '').trim()
-    if (!validWebhookInput(next)) {
-      setWebhookErr(t('push.webhookInvalid'))
-      return
-    }
-    setWebhookBusy(true)
-    setWebhookErr('')
-    try {
-      await savePrefStrict('webhook', next)
-      syncedWebhookRef.current = next
-      setWebhookDraft(next)
-      toast(t(next ? 'push.webhookSaved' : 'push.webhookCleared'))
-    } catch (e) {
-      if (e instanceof ApiError) {
-        if (e.code === 'webhooks_disabled') setWebhookErr(t('push.webhookDisabled'))
-        else if (e.code === 'webhook_not_allowed') setWebhookErr(t('push.webhookNotAllowed'))
-        else if (e.code === 'bad_setting') setWebhookErr(t('push.webhookInvalid'))
-        else setWebhookErr(errorText(e))
-      } else {
-        setWebhookErr(errorText(e))
-      }
-    } finally {
-      setWebhookBusy(false)
-    }
-  }
-
-  const webhookTrimmed = webhookDraft.replace(/[\r\n]+/g, '').trim()
-  const webhookDirty = webhookTrimmed !== prefs.webhook
-
-  let deviceBody: ReactNode = null
-  if (view === 'needs-home-screen') deviceBody = <p className="hint push-device-note">{t('push.needsHomeScreen')}</p>
-  else if (view === 'unsupported') deviceBody = <p className="hint push-device-note">{t('push.unsupported')}</p>
-  // Blocked in the browser: said plainly, with a way to look again once
-  // allowed there (not as an error of ours — ux1101 PG-22).
-  else if (view === 'denied')
-    deviceBody = (
-      <p className="hint push-denied push-device-note">
-        <span>{t('push.denied')}</span>{' '}
-        <button type="button" className="link-btn" onClick={() => void refresh()}>{t('push.recheck')}</button>
-      </p>
-    )
-  else {
-    const on = view === 'on'
-    deviceBody = (
-      <>
-        <label className="setting">
-          <span className="setting-label">
-            <span>{t('push.thisDevice')}</span>
-            <span className={view === 'unregistered' ? 'hint state-danger' : 'hint'}>
-              {view === 'unregistered' ? t('push.unregistered') : on ? t('push.enabled') : t('push.offHint')}
-            </span>
-          </span>
-          <span className="setting-control">
-            <input
-              type="checkbox"
-              role="switch"
-              className="switch"
-              checked={on}
-              disabled={busy}
-              onChange={(e) =>
-                run(async () => {
-                  if (e.target.checked) await enablePush(info!.public_key!)
-                  else await disablePush()
-                  await refresh()
-                }, e.target.checked ? t('push.failed') : t('push.disableFailed'))
-              }
-            />
-          </span>
-        </label>
-        {on && (
-          <Setting label={t('push.test')} hint={t('push.testHint')}>
-            <button
-              type="button"
-              className="btn"
-              disabled={busy}
-              onClick={() =>
-                run(async () => {
-                  await api('POST', '/api/push/test')
-                  toast(t('push.testSent'))
-                }, t('push.testFailed'))
-              }
-            >
-              {t('push.testSend')}
-            </button>
-          </Setting>
-        )}
-      </>
-    )
-  }
-
-  let body: ReactNode = null
-  if (view === 'loading') body = <p className="loading">{t('common.loading')}</p>
-  else if (view === 'load-failed')
-    body = (
-      <p className="inline-error" role="alert">
-        <span>{t('common.loadFailed')}</span>
-        <button type="button" className="link-btn" onClick={refresh}>{t('common.retry')}</button>
-      </p>
-    )
-  else if (info && !info.enabled) body = <p className="hint">{t('push.unavailable')}</p>
-  else {
-    body = (
-      <div className="settings-group">
-        {deviceBody}
-        <Switch
-          label={t('push.notifyNeeds')}
-          hint={t('push.notifyNeedsHint')}
-          checked={prefs.notifyNeeds}
-          onChange={(v) => setPrefs({ notifyNeeds: v })}
-        />
-        <Switch
-          label={t('push.notifyFailed')}
-          hint={t('push.notifyFailedHint')}
-          checked={prefs.notifyFailed}
-          onChange={(v) => setPrefs({ notifyFailed: v })}
-        />
-        <Switch
-          label={t('push.notifyDone')}
-          hint={t('push.notifyDoneHint')}
-          checked={prefs.notifyDone}
-          onChange={(v) => setPrefs({ notifyDone: v })}
-        />
-        {prefs.notifyDone && (
-          <Switch
-            label={t('push.notifyDoneSound')}
-            hint={t('push.notifyDoneSoundHint')}
-            checked={prefs.notifyDoneSound}
-            onChange={(v) => setPrefs({ notifyDoneSound: v })}
-          />
-        )}
-        <Setting label={t('push.subagents')} hint={t('push.subagentsHint')} id={subagentsId}>
-          <Seg
-            labelledBy={subagentsId}
-            value={prefs.notifySubagents}
-            options={[
-              ['needs', t('push.subagentsNeeds')],
-              ['all', t('push.subagentsAll')],
-              ['off', t('push.subagentsOff')],
-            ]}
-            onChange={(v) => setPrefs({ notifySubagents: v })}
-          />
-        </Setting>
-        {prefs.notifySubagents !== 'off' && (
-          <Setting label={t('push.subagentDelay')} hint={t('push.subagentDelayHint')} id={subdelayId}>
-            <Seg
-              labelledBy={subdelayId}
-              value={String(prefs.notifySubagentDelay)}
-              options={[
-                ['0', t('push.delay0')],
-                ['30', t('push.delay30')],
-                ['60', t('push.delay60')],
-                ['120', t('push.delay120')],
-              ]}
-              onChange={(v) => setPrefs({ notifySubagentDelay: Number(v) as 0 | 30 | 60 | 120 })}
-            />
-          </Setting>
-        )}
-        <Switch
-          label={t('push.notifyBells')}
-          hint={t('push.notifyBellsHint')}
-          checked={prefs.notifyBells}
-          onChange={(v) => setPrefs({ notifyBells: v })}
-        />
-        {info?.webhooks && (
-          <div className="setting setting-stack">
-            <div className="setting-label">
-              <label htmlFor={webhookId}>{t('push.webhook')}</label>
-              <span className="hint">{t('push.webhookHint')}</span>
-            </div>
-            <div className="push-webhook-wrap">
-              <textarea
-                id={webhookId}
-                className="input mono push-webhook-input"
-                rows={2}
-                value={webhookDraft}
-                onChange={(e) => {
-                  setWebhookDraft(e.target.value.replace(/[\r\n]+/g, ''))
-                  setWebhookErr('')
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault()
-                    if (webhookDirty) void submitWebhook(webhookDraft)
-                  }
-                }}
-                placeholder={t('push.webhookPlaceholder')}
-                autoCapitalize="none"
-                autoCorrect="off"
-                spellCheck={false}
-                aria-invalid={!!webhookErr}
-              />
-              <div className="push-webhook-acts">
-                {(prefs.webhook || webhookDraft) && (
-                  <button
-                    type="button"
-                    className="btn"
-                    disabled={webhookBusy}
-                    onClick={() => void submitWebhook('')}
-                  >
-                    {t('push.webhookClear')}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={webhookBusy || !webhookDirty}
-                  onClick={() => void submitWebhook(webhookDraft)}
-                >
-                  {t(webhookBusy ? 'common.saving' : 'common.save')}
-                </button>
-              </div>
-              {webhookErr && <p className="err push-webhook-err" role="alert">{webhookErr}</p>}
-            </div>
-          </div>
-        )}
-      </div>
-    )
-  }
-  return (
-    <section className="section section-ruled">
-      <h2>{t('push.title')}</h2>
-      <p className="hint">{t('push.intro')}</p>
-      {body}
-      {error && <p className="err" role="alert">{error}</p>}
-    </section>
   )
 }

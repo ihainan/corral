@@ -233,7 +233,7 @@ function SettingsModalHost() {
     }
   }, [])
   useEffect(() => {
-    if (path === '/settings') setOpenCat(null)
+    if (path === '/settings' || path.startsWith('/settings/')) setOpenCat(null)
   }, [path])
   if (!openCat) return null
   return <SettingsDialog initialCat={openCat} onClose={() => setOpenCat(null)} />
@@ -295,7 +295,7 @@ function route(path: string, boot: Bootstrap, me: Me | null, tabs: boolean): Rea
   if (path === '/hosts/new') return <Shell active="hosts"><HostEditPage /></Shell>
   if ((m = match('/hosts/:id/edit', path))) return <Shell active="hosts"><HostEditPage id={Number(m.id)} /></Shell>
   if (path === '/keys') return <Shell active="keys"><KeysPage /></Shell>
-  if (path === '/settings') return <Shell active="settings"><SettingsPage /></Shell>
+  if (path === '/settings' || match('/settings/:cat', path) || match('/settings/:cat/:sub', path)) return <Shell active="settings"><SettingsPage /></Shell>
   if (path === '/subscriptions') return <Shell active="settings"><SubscriptionsPage /></Shell>
   if (me.role === 'admin') {
     if (path === '/admin/users') return <Shell active="users"><AdminUsersPage /></Shell>

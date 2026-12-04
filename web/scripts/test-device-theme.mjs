@@ -332,13 +332,17 @@ async function loadPrefsEnv(opts = {}) {
   assert.equal(env.mod.getPrefs().theme, 'dark', 'in-memory theme must survive account switch when storage is unavailable')
 }
 
-// 8. Settings.tsx displays per-device theme hint in both workbench modal and page layouts;
+// 8. Settings.tsx displays per-device theme hint in the shared SettingsCategoryContent used by both modal and page layouts;
 //    i18n has zh-CN and en strings; backend api_auth.go keeps theme validation.
 const settingsSrc = readFileSync(fileURLToPath(new URL('../src/pages/Settings.tsx', import.meta.url)), 'utf8')
+assert.ok(
+  settingsSrc.includes("label={t('settings.theme')} hint={t('settings.themeHint')}"),
+  'Settings.tsx must show settings.themeHint in shared general category',
+)
 assert.equal(
-  (settingsSrc.match(/label=\{t\('settings\.theme'\)\} hint=\{t\('settings\.themeHint'\)\}/g) || []).length,
+  (settingsSrc.match(/<SettingsCategoryContent\b/g) || []).length,
   2,
-  'Settings.tsx must show settings.themeHint in both modal and page',
+  'Settings.tsx must reuse SettingsCategoryContent in both desktop SettingsWorkbench and mobile SettingsPage',
 )
 const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
 assert.equal((i18nSrc.match(/'settings\.themeHint':/g) || []).length, 2, 'settings.themeHint in zh and en')

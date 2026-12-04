@@ -1,11 +1,22 @@
 import { t, type I18nKey } from '../i18n'
 
-export type SettingsCatId = 'general' | 'chat' | 'terminal' | 'touch' | 'account' | 'subscriptions'
+export type SettingsCatId =
+  | 'general'
+  | 'chat'
+  | 'notifications'
+  | 'terminal'
+  | 'touch'
+  | 'account'
+  | 'subscriptions'
+
+export type SettingsSubId = 'shortcuts' | 'advanced' | 'about' | 'sidebar' | 'webhook'
+
 export type SettingsLinkId = 'recordings' | 'users' | 'audit' | 'sysconf'
 export type SettingsGroupId = 'general' | 'terminal' | 'account' | 'admin'
 export type SettingsIconKey =
   | 'sliders'
   | 'bot'
+  | 'bell'
   | 'terminal'
   | 'keyboard'
   | 'film'
@@ -21,6 +32,23 @@ export interface SettingsCatDef {
   labelKey: I18nKey
   keywords: string
   iconKey: SettingsIconKey
+}
+
+export interface SettingsSubDef {
+  cat: SettingsCatId
+  id: SettingsSubId
+  labelKey: I18nKey
+  keywords: string
+  desktopOnly?: boolean
+}
+
+export interface SettingsItemDef {
+  id: string
+  cat: SettingsCatId
+  sub?: SettingsSubId
+  labelKey: I18nKey
+  keywords: string
+  desktopOnly?: boolean
 }
 
 export interface SettingsLinkDef {
@@ -51,35 +79,42 @@ export const SETTINGS_CATS: SettingsCatDef[] = [
     id: 'general',
     group: 'general',
     labelKey: 'settings.cat.general',
-    keywords: 'appearance theme dark light system language confirm leave close tab cmd+w ctrl+w 中文 english 外观 主题 深色 浅色 语言 关闭 离开 确认 误关',
+    keywords: 'appearance theme dark light system language shortcuts hotkeys confirm leave close tab cmd+w ctrl+w about notices third party 中文 english 外观 主题 深色 浅色 语言 快捷键 终端获得焦点 关闭 离开 确认 误关 关于 第三方声明',
     iconKey: 'sliders',
   },
   {
     id: 'chat',
     group: 'general',
     labelKey: 'settings.cat.chat',
-    keywords: 'chat mode agents composer enter send newline pinned thought thinking translate summarize model api key chime sound bell tone notification push alert subagent delay webhook failed done 对话 智能体 回车 换行 置顶 思考 翻译 总结 模型 密钥 提示音 铃声 推送 通知 子智能体 延迟 出错 完成 终端 响铃',
+    keywords: 'chat mode agents composer enter send newline sidebar group sort subagent nested pinned thought thinking translate summarize model api key 对话 智能体 输入框 回车 换行 侧栏 分组 排序 子代理 置顶 思考 翻译 总结 模型 密钥',
     iconKey: 'bot',
+  },
+  {
+    id: 'notifications',
+    group: 'general',
+    labelKey: 'settings.cat.notifications',
+    keywords: 'notification push alert sound chime bell tone subagent delay webhook bark failed done helper daemon corrald install hint herdr tmux 通知 推送 提醒 声音 提示音 铃声 音色 子智能体 延迟 出错 完成 终端 响铃 辅助进程 安装建议',
+    iconKey: 'bell',
   },
   {
     id: 'terminal',
     group: 'terminal',
     labelKey: 'settings.cat.terminal',
-    keywords: 'terminal theme scheme color font size webgl screen reader clipboard option meta alt 终端 配色 字体 剪贴板 读屏',
+    keywords: 'terminal theme scheme color font size webgl gpu screen reader clipboard option meta alt 终端 配色 字号 字体 渲染 剪贴板 读屏',
     iconKey: 'terminal',
   },
   {
     id: 'touch',
     group: 'terminal',
     labelKey: 'settings.cat.touch',
-    keywords: 'touch keybar keyboard custom keys macro 触控 键栏 按键 自定义 快捷键',
+    keywords: 'touch keybar keyboard custom keys macro preset tmux 触控 键栏 按键栏 按键 自定义 预设 宏',
     iconKey: 'keyboard',
   },
   {
     id: 'account',
     group: 'account',
     labelKey: 'settings.cat.account',
-    keywords: 'account profile display name password sso oidc 2fa totp two step sign out logout notices helper daemon corrald hint 账户 密码 登录 两步验证 退出 声明 辅助进程 提示',
+    keywords: 'account profile avatar display name password sso oidc 2fa totp two step sign out logout 账户 账号 头像 个人资料 显示名称 密码 登录 单点登录 两步验证 退出',
     iconKey: 'user',
   },
   {
@@ -89,6 +124,109 @@ export const SETTINGS_CATS: SettingsCatDef[] = [
     keywords: 'subscriptions quota usage limit plan claude codex antigravity gemini weekly five hour reset 订阅 额度 用量 套餐 重置',
     iconKey: 'gauge',
   },
+]
+
+export const SETTINGS_SUBPAGES: SettingsSubDef[] = [
+  {
+    cat: 'general',
+    id: 'shortcuts',
+    labelKey: 'settings.sub.shortcuts',
+    keywords: 'shortcuts hotkeys keyboard palette search sidebar switch rail 快捷键 热键 命令面板 筛选 切换',
+    desktopOnly: true,
+  },
+  {
+    cat: 'general',
+    id: 'advanced',
+    labelKey: 'settings.sub.advanced',
+    keywords: 'advanced keys first focus terminal confirm leave close refresh 高级 终端获得焦点 终端优先 应用优先 关闭 刷新 确认',
+  },
+  {
+    cat: 'general',
+    id: 'about',
+    labelKey: 'settings.sub.about',
+    keywords: 'about notices license third party open source 关于 声明 第三方声明 开源 许可',
+  },
+  {
+    cat: 'chat',
+    id: 'sidebar',
+    labelKey: 'settings.sub.sidebar',
+    keywords: 'sidebar group sort status project session nest children subagent pin fixed order unpin 侧栏 分组 排序 状态 项目 会话 子代理 归属 置顶 取消置顶',
+  },
+  {
+    cat: 'notifications',
+    id: 'advanced',
+    labelKey: 'settings.sub.advanced',
+    keywords: 'advanced subagent delay terminal bells osc chime helper daemon corrald install hint herdr tmux 高级 子智能体 延迟 终端程序 提醒 响铃 辅助进程 提示 安装建议',
+  },
+  {
+    cat: 'notifications',
+    id: 'webhook',
+    labelKey: 'settings.sub.webhook',
+    keywords: 'webhook bark prefix url push post json api.day.app 回调 前缀 推送 预设',
+  },
+  {
+    cat: 'terminal',
+    id: 'advanced',
+    labelKey: 'settings.sub.advanced',
+    keywords: 'advanced webgl gpu render screen reader clipboard option meta alt 高级 渲染 读屏 剪贴板',
+  },
+]
+
+export const SETTINGS_ITEMS: SettingsItemDef[] = [
+  // General
+  { id: 'theme', cat: 'general', labelKey: 'settings.theme', keywords: 'theme dark light system appearance 主题 深色 浅色 跟随系统 外观' },
+  { id: 'language', cat: 'general', labelKey: 'settings.language', keywords: 'language chinese english 中文 英文 语言' },
+  { id: 'shortcuts', cat: 'general', sub: 'shortcuts', labelKey: 'settings.sub.shortcuts', keywords: 'shortcuts hotkeys cmd ctrl alt palette sidebar switch rail 快捷键 命令面板 筛选 切换 侧栏', desktopOnly: true },
+  { id: 'keysFirst', cat: 'general', sub: 'advanced', labelKey: 'settings.general.keysFirst', keywords: 'keys first focus terminal corral alt ctrl+p 终端获得焦点 终端优先 应用优先', desktopOnly: true },
+  { id: 'confirmLeave', cat: 'general', sub: 'advanced', labelKey: 'settings.confirmLeave', keywords: 'confirm leave close refresh tab cmd+w ctrl+w 关闭 刷新 确认 离开 误关' },
+  { id: 'notices', cat: 'general', sub: 'about', labelKey: 'settings.notices', keywords: 'third party notices license open source about 第三方声明 关于 开源 许可' },
+
+  // Chat
+  { id: 'composerEnter', cat: 'chat', labelKey: 'settings.composerEnter', keywords: 'composer enter send newline shift+enter 输入框 回车 发送 换行', desktopOnly: true },
+  { id: 'translate', cat: 'chat', labelKey: 'settings.translate', keywords: 'translate thinking thought summarize model api key aux llm 思考 翻译 总结 摘要 辅助模型 密钥' },
+  { id: 'sidebarGroup', cat: 'chat', sub: 'sidebar', labelKey: 'convo.order.groupBy', keywords: 'sidebar group status project session 侧栏 分组 状态 项目 会话' },
+  { id: 'sidebarSort', cat: 'chat', sub: 'sidebar', labelKey: 'convo.order.sortBy', keywords: 'sidebar sort recent smart name 侧栏 排序 最近 智能 名称' },
+  { id: 'sidebarNestChildren', cat: 'chat', sub: 'sidebar', labelKey: 'convo.order.nestChildren', keywords: 'nest children subagent sidebar 侧栏 子代理 归属 嵌套' },
+  { id: 'pinFixedOrder', cat: 'chat', sub: 'sidebar', labelKey: 'convo.order.pinFixed', keywords: 'pin fixed manual order sidebar 侧栏 置顶 手动 顺序' },
+  { id: 'pinnedAgents', cat: 'chat', sub: 'sidebar', labelKey: 'settings.pinned', keywords: 'pinned agents unpin all sidebar 侧栏 置顶 取消置顶' },
+
+  // Notifications & Sound
+  { id: 'chime', cat: 'notifications', labelKey: 'settings.chimeWhen', keywords: 'chime sound when done all off 提示音 声音 什么时候响 不响 完成' },
+  { id: 'chimeTone', cat: 'notifications', labelKey: 'settings.chimeTone', keywords: 'chime tone bell soft ping try 音色 铃声 柔和 短促 试听' },
+  { id: 'pushDevice', cat: 'notifications', labelKey: 'push.thisDevice', keywords: 'push notification browser device test 浏览器 推送 通知 设备 测试' },
+  { id: 'notifyNeeds', cat: 'notifications', labelKey: 'push.notifyNeeds', keywords: 'notify needs approval input alert 需要操作 审批 通知' },
+  { id: 'notifyFailed', cat: 'notifications', labelKey: 'push.notifyFailed', keywords: 'notify failed error limit stop 出错 停止 限流 通知' },
+  { id: 'notifyDone', cat: 'notifications', labelKey: 'push.notifyDone', keywords: 'notify done finished sound 完成 通知 出声' },
+  { id: 'notifySubagents', cat: 'notifications', sub: 'advanced', labelKey: 'push.subagents', keywords: 'subagent notification badge 子智能体 通知 角标' },
+  { id: 'notifySubagentDelay', cat: 'notifications', sub: 'advanced', labelKey: 'push.subagentDelay', keywords: 'subagent delay seconds minutes 子智能体 延迟' },
+  { id: 'notifyBells', cat: 'notifications', sub: 'advanced', labelKey: 'push.notifyBells', keywords: 'terminal program alerts osc bell 终端程序 提醒 响铃' },
+  { id: 'chimeBells', cat: 'notifications', sub: 'advanced', labelKey: 'settings.chimeBells', keywords: 'terminal bell chime ring sound 终端 响铃 提示音' },
+  { id: 'corraldHints', cat: 'notifications', sub: 'advanced', labelKey: 'settings.corraldHints', keywords: 'corrald helper daemon hints suggestions 辅助进程 提示 建议' },
+  { id: 'installHints', cat: 'notifications', sub: 'advanced', labelKey: 'settings.installHints', keywords: 'install hints suggestions herdr tmux 安装建议 提示' },
+  { id: 'webhook', cat: 'notifications', sub: 'webhook', labelKey: 'push.webhook', keywords: 'webhook bark url prefix api.day.app post json 回调 前缀 预设' },
+
+  // Terminal
+  { id: 'termTheme', cat: 'terminal', labelKey: 'settings.termTheme', keywords: 'terminal theme scheme color palette 终端 配色 主题' },
+  { id: 'fontSize', cat: 'terminal', labelKey: 'settings.fontSize', keywords: 'font size px pt 12 13 14 16 18 字号 字体 大小' },
+  { id: 'optionIsMeta', cat: 'terminal', sub: 'advanced', labelKey: 'settings.optionIsMeta', keywords: 'option meta alt mac keyboard 键', desktopOnly: true },
+  { id: 'webgl', cat: 'terminal', sub: 'advanced', labelKey: 'settings.webgl', keywords: 'webgl gpu render terminal 渲染 加速' },
+  { id: 'remoteClipboard', cat: 'terminal', sub: 'advanced', labelKey: 'settings.remoteClipboard', keywords: 'remote clipboard osc52 copy tmux 剪贴板 复制' },
+  { id: 'screenReader', cat: 'terminal', sub: 'advanced', labelKey: 'settings.screenReader', keywords: 'screen reader accessibility a11y 读屏 朗读 无障碍' },
+
+  // Touch & Key Bar
+  { id: 'keybar', cat: 'touch', labelKey: 'settings.keybar', keywords: 'keybar show bar touch 按键栏 键栏 触控' },
+  { id: 'tapKeyboard', cat: 'touch', labelKey: 'settings.tapKeyboard', keywords: 'tap terminal keyboard soft ime 轻点 键盘 弹出' },
+  { id: 'customKeys', cat: 'touch', labelKey: 'keybar.title', keywords: 'custom keys keybar macro preset tmux long press 自定义 按键 宏 预设 长按' },
+
+  // Account & Security
+  { id: 'avatar', cat: 'account', labelKey: 'settings.avatar', keywords: 'avatar photo picture upload 头像 图片 上传' },
+  { id: 'displayName', cat: 'account', labelKey: 'settings.displayName', keywords: 'display name profile username 显示名称 昵称 资料' },
+  { id: 'password', cat: 'account', labelKey: 'settings.passwordRow', keywords: 'password change 修改密码 密码' },
+  { id: 'sso', cat: 'account', labelKey: 'sso.row', keywords: 'sso oidc single sign on link unlink 单点登录 绑定' },
+  { id: 'twoStep', cat: 'account', labelKey: 'totp.title', keywords: 'two step 2fa totp authenticator recovery 两步验证 验证码 恢复码' },
+
+  // Subscriptions
+  { id: 'subscriptions', cat: 'subscriptions', labelKey: 'settings.cat.subscriptions', keywords: 'subscriptions quota usage plan claude codex antigravity gemini 订阅 额度 用量 套餐' },
 ]
 
 export const SETTINGS_LINKS: SettingsLinkDef[] = [
@@ -130,6 +268,36 @@ export const SETTINGS_LINKS: SettingsLinkDef[] = [
   },
 ]
 
+const CAT_IDS = new Set<string>(SETTINGS_CATS.map((c) => c.id))
+
+export function isSettingsCatId(v: string | null | undefined): v is SettingsCatId {
+  return !!v && CAT_IDS.has(v)
+}
+
+export function getCatDef(cat: SettingsCatId): SettingsCatDef {
+  return SETTINGS_CATS.find((c) => c.id === cat) ?? SETTINGS_CATS[0]
+}
+
+export function getSubpageDef(cat: SettingsCatId, sub: string | null | undefined): SettingsSubDef | null {
+  if (!sub) return null
+  return SETTINGS_SUBPAGES.find((s) => s.cat === cat && s.id === sub) ?? null
+}
+
+export function parseSettingsPath(pathname: string): { cat: SettingsCatId | null; sub: SettingsSubId | null } {
+  const segs = pathname.split('/').filter(Boolean)
+  if (segs[0] !== 'settings') return { cat: null, sub: null }
+  const rawCat = segs[1]
+  if (!isSettingsCatId(rawCat)) return { cat: null, sub: null }
+  const subDef = getSubpageDef(rawCat, segs[2])
+  return { cat: rawCat, sub: subDef ? subDef.id : null }
+}
+
+export function buildSettingsPath(cat: SettingsCatId | null, sub?: SettingsSubId | null): string {
+  if (!cat) return '/settings'
+  if (sub && getSubpageDef(cat, sub)) return `/settings/${cat}/${sub}`
+  return `/settings/${cat}`
+}
+
 export function visibleSettingsLinks(opts: { isAdmin: boolean; hasRecordings: boolean }): SettingsLinkDef[] {
   return SETTINGS_LINKS.filter(
     (link) => (!link.requiresAdmin || opts.isAdmin) && (!link.requiresRecordings || opts.hasRecordings),
@@ -142,8 +310,9 @@ export interface FullPageSettingsSection {
   links: SettingsLinkDef[]
 }
 
-// Sections shown at the top of full-page /settings (phones and touch tablets).
-// Desktop SettingsDialog / SettingsWorkbench already surfaces these in its left nav.
+// Sections shown on full-page /settings home (phones and touch tablets) at the
+// bottom, below the personal category list. Desktop SettingsWorkbench surfaces
+// these in its left nav.
 export function fullPageSettingsSections(opts: {
   isAdmin: boolean
   hasRecordings: boolean
@@ -166,15 +335,24 @@ export interface FilteredSettingsGroup extends SettingsGroupDef {
   links: SettingsLinkDef[]
 }
 
-export function filterSettingsNav(opts: { query: string; isAdmin: boolean; hasRecordings: boolean }): {
+export function filterSettingsNav(opts: {
+  query: string
+  isAdmin: boolean
+  hasRecordings: boolean
+  coarse?: boolean
+}): {
   cats: SettingsCatDef[]
   links: SettingsLinkDef[]
   groups: FilteredSettingsGroup[]
+  items: SettingsItemDef[]
 } {
   const q = opts.query.trim().toLowerCase()
   const visibleLinks = visibleSettingsLinks(opts)
   const groupLabel = new Map<SettingsGroupId, string>(
     SETTINGS_GROUPS.map((g) => [g.id, t(g.labelKey).toLowerCase()]),
+  )
+  const catLabel = new Map<SettingsCatId, string>(
+    SETTINGS_CATS.map((c) => [c.id, t(c.labelKey).toLowerCase()]),
   )
   const matches = (group: SettingsGroupId, labelKey: I18nKey, keywords: string) => {
     if (!q) return true
@@ -185,7 +363,23 @@ export function filterSettingsNav(opts: { query: string; isAdmin: boolean; hasRe
     )
   }
 
-  const cats = SETTINGS_CATS.filter((c) => matches(c.group, c.labelKey, c.keywords))
+  const items = q
+    ? SETTINGS_ITEMS.filter((item) => {
+        if (opts.coarse && item.desktopOnly) return false
+        const subDef = item.sub ? getSubpageDef(item.cat, item.sub) : null
+        return (
+          t(item.labelKey).toLowerCase().includes(q) ||
+          item.keywords.toLowerCase().includes(q) ||
+          (subDef ? t(subDef.labelKey).toLowerCase().includes(q) || subDef.keywords.toLowerCase().includes(q) : false) ||
+          (catLabel.get(item.cat) ?? '').includes(q)
+        )
+      })
+    : []
+
+  const matchedItemCats = new Set<SettingsCatId>(items.map((it) => it.cat))
+  const cats = SETTINGS_CATS.filter(
+    (c) => matches(c.group, c.labelKey, c.keywords) || matchedItemCats.has(c.id),
+  )
   const links = visibleLinks.filter((l) => matches(l.group, l.labelKey, l.keywords))
   const groups: FilteredSettingsGroup[] = SETTINGS_GROUPS.map((g) => ({
     ...g,
@@ -193,5 +387,5 @@ export function filterSettingsNav(opts: { query: string; isAdmin: boolean; hasRe
     links: links.filter((l) => l.group === g.id),
   })).filter((g) => g.cats.length > 0 || g.links.length > 0)
 
-  return { cats, links, groups }
+  return { cats, links, groups, items }
 }

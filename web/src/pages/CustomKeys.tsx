@@ -1,13 +1,15 @@
 import { useRef, useState, type FormEvent } from 'react'
-import { ChevronLeft, ChevronRight } from 'lucide-react'
+import { ChevronLeft, ChevronRight, Keyboard } from 'lucide-react'
 import { t } from '../i18n'
 import { getPrefs, setPrefs, usePrefs } from '../prefs'
-import { Confirm, Field, keysInUse } from '../components/ui'
+import { Confirm, Dialog, DialogHead, Field, keysInUse } from '../components/ui'
+import { InfoTip } from '../components/SettingsControls'
 import { controlChars, describeMacro, parseMacro } from '../terminal/macro'
 import {
   builtinIds, builtins, defaultLayout, isBuiltin, layoutIn, longOf, mayLong, maxCustom, maxLabel, maxLayoutBytes, maxPinned, maxRow, layoutBytes,
   type BuiltinId, type KeyLayout, type LayoutKey,
 } from '../terminal/layout'
+import { CUSTOM_KEY_PRESETS, type CustomKeyPreset } from './settingsPresets'
 
 // What is wrong with a sequence, for the user; '' when it is fine.
 export function macroProblem(keys: string): string {
@@ -50,7 +52,8 @@ export function CustomKeysSection() {
   const [keys, setKeys] = useState('')
   const [long, setLong] = useState('')
   const [tried, setTried] = useState(false)
-  const [target, setTarget] = useState<'keys' | 'long'>('keys') // where the builder adds
+  const [target, setTarget] = useState<'keys' | 'long'>('keys') // where the builder/preset adds
+  const [presetFilledLabel, setPresetFilledLabel] = useState('')
   const labelRef = useRef<HTMLInputElement>(null)
   const keysRef = useRef<HTMLInputElement>(null)
   const longRef = useRef<HTMLInputElement>(null)
@@ -108,6 +111,7 @@ export function CustomKeysSection() {
     setForm({ at: p, was: k })
     setConflict(false)
     setTried(false)
+    setPresetFilledLabel('')
     setLabel(k && !isBuiltin(k) ? k.label : '')
     setKeys(k && !isBuiltin(k) ? k.keys : '')
     setLong(k ? longOf(k) : '')
@@ -117,6 +121,7 @@ export function CustomKeysSection() {
     setForm(null)
     setConflict(false)
     setTried(false)
+    setPresetFilledLabel('')
   }
   const editingBuiltin = form?.was && isBuiltin(form.was) ? form.was : null
   const longAllowed = !form?.was || mayLong(form.was)
@@ -161,6 +166,18 @@ export function CustomKeysSection() {
     const [get, set, ref] = target === 'long' && longAllowed ? [long, setLong, longRef] : [keys, setKeys, keysRef]
     set(get.trim() ? get.trimEnd() + ' ' + tok : tok)
     ref.current?.focus()
+  }
+  const applyPreset = (preset: CustomKeyPreset) => {
+    if (editingBuiltin || (target === 'long' && longAllowed)) {
+      setLong(preset.keys)
+      return
+    }
+    setKeys(preset.keys)
+    const suggested = t(preset.labelKey)
+    if (!label.trim() || label.trim() === presetFilledLabel) {
+      setLabel(suggested)
+      setPresetFilledLabel(suggested)
+    }
   }
 
   // A key picked (as a chip) to act on; kept while it is where it was. The
@@ -247,9 +264,22 @@ export function CustomKeysSection() {
   const keysPreview = !keysProblem && keys.trim() ? t('keybar.sends', { what: describeKeys(keys) }) : ''
   const longPreview = !longProblem && long.trim() ? t('keybar.longOf', { what: describeKeys(long) }) : ''
   const ownFull = ownCount(layout) >= maxCustom || layout.row.length >= maxRow
+  const formDirty =
+    !!form &&
+    (editingBuiltin
+      ? long.trim() !== longOf(editingBuiltin)
+      : label !== (form.was && !isBuiltin(form.was) ? form.was.label : '') ||
+        keys !== (form.was && !isBuiltin(form.was) ? form.was.keys : '') ||
+        long !== (form.was ? longOf(form.was) : ''))
+  const dialogTitle = form?.was ? t('customKeys.edit', { label: keyName(form.was) }) : t('keybar.new')
+  const activePresetTarget = editingBuiltin || (target === 'long' && longAllowed) ? long.trim() : keys.trim()
+
   return (
     <section className="section section-ruled">
-      <h2>{t('keybar.title')}</h2>
+      <div className="kl-head-row">
+        <h2>{t('keybar.title')}</h2>
+        <InfoTip label={t('keybar.title')}>{t('keybar.leadInfo')}</InfoTip>
+      </div>
       <p className="hint">{t('keybar.lead')}</p>
       {(['pinned', 'row'] as Group[]).map((g) => (
         <div key={g} className="kl-group">
@@ -279,48 +309,129 @@ export function CustomKeysSection() {
           </div>
         )}
         <div className="kl-add-actions">
-          {!form && (
-            <button type="button" className="btn" disabled={ownFull} onClick={() => open(null, null)}>{t('keybar.new')}</button>
-          )}
+          <button type="button" className="btn" disabled={ownFull} onClick={() => open(null, null)}>{t('keybar.new')}</button>
           <button type="button" className="btn" onClick={() => setResetting(true)}>{t('keybar.reset')}</button>
         </div>
-        {ownFull && !form && <p className="hint">{t('customKeys.full', { n: maxCustom })}</p>}
+        {ownFull && <p className="hint">{t('customKeys.full', { n: maxCustom })}</p>}
       </div>
 
       {form && (
-        <form className="ck-form" onSubmit={submit} noValidate>
-          <h3>{form.was ? t('customKeys.edit', { label: keyName(form.was) }) : t('keybar.new')}</h3>
-          {conflict && <p className="err" role="alert">{t('customKeys.conflict')}</p>}
-          {tooBig && <p className="err" role="alert">{t('keybar.tooBig')}</p>}
-          {!editingBuiltin && (
-            <>
-              <Field label={t('customKeys.label')} htmlFor="ck-label">
-                <input id="ck-label" ref={labelRef} className="input" value={label} placeholder={t('customKeys.labelPlaceholder')}
-                  aria-invalid={tried && !!labelProblem} onChange={(e) => setLabel(e.target.value)} />
-                {tried && labelProblem && <p className="err" role="alert">{labelProblem}</p>}
-              </Field>
-              <Field label={t('customKeys.keys')} htmlFor="ck-keys" hint={keysPreview || t('customKeys.keysHint')}>
-                <input id="ck-keys" ref={keysRef} className="input mono" value={keys} placeholder="C-b c"
-                  aria-invalid={(tried || !!keys.trim()) && !!keysProblem} autoCapitalize="none" autoCorrect="off" spellCheck={false}
-                  onFocus={() => setTarget('keys')} onChange={(e) => setKeys(e.target.value)} />
-                {(tried || keys.trim()) && keysProblem && <p className="err" role={tried ? 'alert' : undefined} aria-live="polite">{keysProblem}</p>}
-              </Field>
-            </>
-          )}
-          {longAllowed && (
-            <Field label={t('keybar.long')} htmlFor="ck-long" optional hint={longPreview || t('keybar.longHint')}>
-              <input id="ck-long" ref={longRef} className="input mono" value={long} placeholder="Esc Esc"
-                aria-invalid={!!longProblem} autoCapitalize="none" autoCorrect="off" spellCheck={false}
-                onFocus={() => setTarget('long')} onChange={(e) => setLong(e.target.value)} />
-              {longProblem && <p className="err" aria-live="polite">{longProblem}</p>}
-            </Field>
-          )}
-          <MacroBuilder onAdd={addToken} target={editingBuiltin ? null : longAllowed ? target : null} />
-          <div className="ck-actions">
-            <button type="button" className="btn" onClick={close}>{t('common.cancel')}</button>
-            <button className="btn btn-primary">{form.was ? t('common.save') : t('customKeys.add')}</button>
-          </div>
-        </form>
+        <Dialog
+          wide
+          hideTitle
+          sheet
+          className="dlg ck-dialog"
+          title={dialogTitle}
+          guard={formDirty}
+          onClose={close}
+        >
+          <DialogHead
+            title={dialogTitle}
+            sub={t('customKeys.dialogSub')}
+            icon={<Keyboard size={18} />}
+            tile
+            onClose={close}
+          />
+          <form className="ck-dialog-form" onSubmit={submit} noValidate>
+            <div className="dlg-body ck-dialog-body">
+              {conflict && <p className="err" role="alert">{t('customKeys.conflict')}</p>}
+              {tooBig && <p className="err" role="alert">{t('keybar.tooBig')}</p>}
+
+              <div className="ck-presets">
+                <div className="ck-presets-head">
+                  <span className="field-label">{t('customKeys.presetsTitle')}</span>
+                  {!editingBuiltin && longAllowed && (
+                    <span className="hint">{t(target === 'long' ? 'macro.toLong' : 'macro.toKeys')}</span>
+                  )}
+                </div>
+                <div className="ck-preset-grid" role="group" aria-label={t('customKeys.presetsTitle')}>
+                  {CUSTOM_KEY_PRESETS.map((preset) => {
+                    const active = activePresetTarget === preset.keys
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        className={'ck-preset-chip' + (active ? ' is-active' : '')}
+                        aria-pressed={active}
+                        onClick={() => applyPreset(preset)}
+                      >
+                        <span className="ck-preset-name">{t(preset.nameKey)}</span>
+                        <code className="ck-preset-code mono">{preset.keys}</code>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              {!editingBuiltin && (
+                <>
+                  <Field label={t('customKeys.label')} htmlFor="ck-label">
+                    <input
+                      id="ck-label"
+                      ref={labelRef}
+                      className="input"
+                      value={label}
+                      placeholder={t('customKeys.labelPlaceholder')}
+                      aria-invalid={tried && !!labelProblem}
+                      data-touch-nofocus=""
+                      onChange={(e) => {
+                        setLabel(e.target.value)
+                        setPresetFilledLabel('')
+                      }}
+                    />
+                    {tried && labelProblem && <p className="err" role="alert">{labelProblem}</p>}
+                  </Field>
+                  <div className="ck-field-with-info">
+                    <div className="ck-field-label-row">
+                      <label className="field-label" htmlFor="ck-keys">{t('customKeys.keys')}</label>
+                      <InfoTip label={t('customKeys.keys')}>{t('customKeys.keysSyntaxInfo')}</InfoTip>
+                    </div>
+                    <input
+                      id="ck-keys"
+                      ref={keysRef}
+                      className="input mono"
+                      value={keys}
+                      placeholder="C-b c"
+                      aria-invalid={(tried || !!keys.trim()) && !!keysProblem}
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      data-touch-nofocus=""
+                      onFocus={() => setTarget('keys')}
+                      onChange={(e) => setKeys(e.target.value)}
+                    />
+                    <span className="hint">{keysPreview || t('customKeys.keysHint')}</span>
+                    {(tried || keys.trim()) && keysProblem && <p className="err" role={tried ? 'alert' : undefined} aria-live="polite">{keysProblem}</p>}
+                  </div>
+                </>
+              )}
+              {longAllowed && (
+                <Field label={t('keybar.long')} htmlFor="ck-long" optional hint={longPreview || t('keybar.longHint')}>
+                  <input
+                    id="ck-long"
+                    ref={longRef}
+                    className="input mono"
+                    value={long}
+                    placeholder="Esc Esc"
+                    aria-invalid={!!longProblem}
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    data-touch-nofocus=""
+                    onFocus={() => setTarget('long')}
+                    onChange={(e) => setLong(e.target.value)}
+                  />
+                  {longProblem && <p className="err" aria-live="polite">{longProblem}</p>}
+                </Field>
+              )}
+              <MacroBuilder onAdd={addToken} target={editingBuiltin ? null : longAllowed ? target : null} />
+            </div>
+            <div className="dlg-foot ck-dialog-foot">
+              <button type="button" className="btn" onClick={close}>{t('common.cancel')}</button>
+              <button type="submit" className="btn btn-primary">{form.was ? t('common.save') : t('customKeys.add')}</button>
+            </div>
+          </form>
+        </Dialog>
       )}
       {resetting && (
         <Confirm title={t('keybar.reset')} body={t('keybar.resetBody')} confirm={t('keybar.reset')} onConfirm={reset} onClose={() => setResetting(false)} />
@@ -378,6 +489,7 @@ function MacroBuilder({ onAdd, target }: { onAdd: (tok: string) => void; target:
       </div>
       <div className="mb-row">
         <input className="input mb-text" aria-label={t('macro.text')} placeholder={t('macro.text')} value={text} onChange={(e) => setText(e.target.value)}
+          data-touch-nofocus=""
           onKeyDown={(e) => {
             if (e.key === 'Enter') {
               e.preventDefault()

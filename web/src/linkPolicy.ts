@@ -55,6 +55,7 @@ export function isAppRoutePath(pathname: string): boolean {
     return true
   }
   if (/^\/hosts\/[^/]+\/edit$/.test(p)) return true
+  if (/^\/settings\/[^/]+(?:\/[^/]+)?$/.test(p)) return true
   if (/^\/[tw]\/[^/]+$/.test(p)) return true
   if (/^\/recordings\/[^/]+$/.test(p)) return true
   if (/^\/invite\/[^/]+$/.test(p)) return true
