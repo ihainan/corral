@@ -166,8 +166,10 @@ func (ChatAudioAdapter) Transcribe(ctx context.Context, client *http.Client, con
 	messages := make([]map[string]any, 0, 2)
 	if terms := strings.TrimSpace(req.Terms); terms != "" {
 		messages = append(messages, map[string]any{
-			"role":    "system",
-			"content": terms,
+			"role": "system",
+			// DashScope's compatible mode rejects a plain-string system
+			// content next to input_audio (HTTP 400); use the typed array.
+			"content": []map[string]any{{"type": "text", "text": terms}},
 		})
 	}
 	messages = append(messages, map[string]any{

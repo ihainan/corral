@@ -27,7 +27,7 @@ func TestParseWAVValidAndErrors(t *testing.T) {
 
 	// Valid WAV with an extra odd-length JUNK chunk before fmt and LIST chunk after data.
 	var extra bytes.Buffer
-	junk := []byte("abc") // odd length 3 -> requires 1 pad byte
+	junk := []byte("abc")     // odd length 3 -> requires 1 pad byte
 	pcm := make([]byte, 3200) // 100 ms
 	riffPayloadSize := 4 + (8 + len(junk) + 1) + (8 + 16) + (8 + len(pcm))
 	extra.WriteString("RIFF")
@@ -216,7 +216,14 @@ func TestChatAudioAdapterSuccessAndTerms(t *testing.T) {
 		t.Fatalf("expected 2 messages (system + user), got %#v", gotBody["messages"])
 	}
 	sysMsg := msgs[0].(map[string]any)
-	if sysMsg["role"] != "system" || sysMsg["content"] != "HEALTHCHECK, proxy_pass, WebSocket" {
+	sysParts, _ := sysMsg["content"].([]any)
+	var sysText any
+	if len(sysParts) == 1 {
+		if part, ok := sysParts[0].(map[string]any); ok && part["type"] == "text" {
+			sysText = part["text"]
+		}
+	}
+	if sysMsg["role"] != "system" || sysText != "HEALTHCHECK, proxy_pass, WebSocket" {
 		t.Fatalf("unexpected system message: %#v", sysMsg)
 	}
 	userMsg := msgs[1].(map[string]any)
