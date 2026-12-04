@@ -1059,9 +1059,11 @@ label.setting { cursor: pointer; }
 @container settings-group (max-width: 440px) {
   .setting:has(.scheme-btn),
   .setting.webhook-bark-row,
+  .setting.speech-org-row,
   .setting:has(.setting-control > :nth-child(2)) { flex-direction: column; align-items: stretch; gap: 8px; }
   .setting:has(.scheme-btn) > .setting-control,
   .setting.webhook-bark-row > .setting-control,
+  .setting.speech-org-row > .setting-control,
   .setting:has(.setting-control > :nth-child(2)) > .setting-control { align-self: stretch; width: 100%; flex-wrap: wrap; justify-content: flex-start; }
   .setting:has(.scheme-btn) .scheme-btn { width: 100%; justify-content: space-between; }
   .setting:has(.seg):not(:has(.setting-label .hint)) .seg button { padding: 0 10px; }
@@ -1964,6 +1966,7 @@ details.adv > .form { margin-top: 16px; }
   .user-aux-edit-btn { min-height: 44px; min-width: 44px; }
 }
 .speech-conn-acts { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.setting.speech-terms-row > .setting-control { width: 100%; min-width: 0; }
 .speech-terms-wrap { width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
 .speech-terms-input { width: 100%; min-width: 0; max-width: 100%; resize: vertical; line-height: 1.5; }
 .speech-terms-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; }

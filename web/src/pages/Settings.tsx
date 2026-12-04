@@ -804,6 +804,7 @@ function SpeechSubpage() {
 
           {ui.showOrgModelRow && (
             <Setting
+              className="speech-org-row"
               label={t('settings.speech.orgModelLabel')}
               hint={ui.activeSource === 'org' ? `${t('settings.speech.orgModelHint')} · ${quotaText}` : t('settings.speech.orgModelHint')}
               icon={<Mic {...ROW_ICON} />}
@@ -891,6 +892,7 @@ function SpeechSubpage() {
             />
           </Setting>
           <Setting
+            className="speech-terms-row"
             label={t('settings.speech.terms')}
             hint={t('settings.speech.termsHint')}
             icon={<FileText {...ROW_ICON} />}
