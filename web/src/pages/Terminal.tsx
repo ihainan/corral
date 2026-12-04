@@ -61,6 +61,12 @@ import { applySessionFallbackMeta, createSessionInfoGuard, dismissPlainHintHost,
 import { geminiPath, shellPath } from '../terminal/paths'
 import { agentWho, BellFilter, ChimeCounter, chime, oscNotice } from '../terminal/chime'
 import { keyboardIsUp } from '../keyboard'
+import { normalizeSendText } from '../terminal/sendText'
+import { useDictation } from '../speech/useDictation'
+import { isDictationShortcut } from '../speech/logic'
+import { MicButton } from '../speech/MicButton'
+import { DictationBar } from '../speech/DictationBar'
+import { SpeechNoticeDialog } from '../speech/NoticeDialog'
 
 const isTouch = window.matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoints > 0
 
@@ -480,7 +486,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   const ended = status === 'ended' || status === 'gone' || status === 'revoked' || end !== null
   const showKeybar = isTouch && prefs.keybar && !ended && !watch
   const [owner, setOwner] = useState('') // watching: whose session it is
-  const { boot } = useSession()
+  const { boot, me } = useSession()
   const [portsOpen, setPortsOpen] = useState(false)
   const [filesOpen, setFilesOpen] = useState(false)
   const [filesReveal, setFilesReveal] = useState<string | undefined>() // (a file to show there: an attachment's)
@@ -2173,6 +2179,10 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   // The composer's text and the optional Enter go out as one message, and only
   // while connected; otherwise the draft stays so nothing is half-sent.
   const sendComposer = (submit: boolean) => {
+    if (dictation.busy) {
+      toast(t('speech.waitFinish'), true)
+      return
+    }
     takeOverRef.current()
     settleRef.current()
     const term = termRef.current
@@ -2195,7 +2205,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       toast(t('term.tooLong'), true)
       return
     }
-    let payload = text.replace(/\r?\n/g, '\r')
+    let payload = normalizeSendText(text).replace(/\r?\n/g, '\r')
     if (payload && term.modes.bracketedPasteMode) payload = '\x1b[200~' + payload + '\x1b[201~'
     if (submit) payload += '\r'
     if (new TextEncoder().encode(payload).length > 4 << 20) {
@@ -2220,6 +2230,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   // Up from the start of the box: the entry before the one shown (the draft
   // there is put aside); Down from its end: the next, then the draft again.
   const historyStep = (dir: -1 | 1): boolean => {
+    if (dictation.busy) return false
     if (histPos.current === null && dir > 0) return false
     const h = sentHistory()
     if (histPos.current === null) histStash.current = draft
@@ -2243,6 +2254,20 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   }
 
   // "@", "/" and "$" in the composer offer files, commands and skills.
+  const dictation = useDictation({
+    target: 'terminal',
+    enabled: !ended && !watch,
+    userId: me?.id,
+    draftKey: 'term ' + id,
+    draft,
+    setDraft: (s) => {
+      histPos.current = null
+      setDraft(s)
+    },
+    fieldRef: composerRef,
+    onToast: toast,
+  })
+
   const completion = useCompletion({
     sessionId: id,
     field: composerRef,
@@ -2662,6 +2687,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   const composerEl = (
     <div className="composer composer-term">
       {completion.list}
+      <DictationBar dictation={dictation} isTouch={isTouch} />
       <div className="composer-box">
         <AttachStrip
           draft={draft}
@@ -2714,6 +2740,16 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
           }}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing || e.keyCode === 229) return
+            if (dictation.visible && isDictationShortcut(e)) {
+              e.preventDefault()
+              dictation.toggle()
+              return
+            }
+            if (e.key === 'Escape' && dictation.busy) {
+              e.preventDefault()
+              dictation.cancel()
+              return
+            }
             if (completion.onKey(e)) return
             if (e.key === 'Tab' && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey && !draft && suggestion) {
               e.preventDefault()
@@ -2751,6 +2787,10 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
               [...sentHistory()].reverse().map((h) => ({
                 label: oneLine(h),
                 onSelect: () => {
+                  if (dictation.busy) {
+                    toast(t('speech.waitFinish'), true)
+                    return
+                  }
                   // The draft there comes back with Down after the newest entry.
                   if (histPos.current === null) histStash.current = draft
                   histPos.current = h
@@ -2780,6 +2820,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
             </button>
           )}
           {hasKeyboardPointer() && <span className="composer-keys" aria-hidden="true">{suggestion && !draft ? t('term.suggestionKey') + ' · ' : ''}{composerKeys}</span>}
+          <MicButton dictation={dictation} isTouch={isTouch} />
           {/* (Nothing typed: it sends Enter alone, and says so — ux1101 T10.) */}
           <button
             type="button"
@@ -3286,6 +3327,15 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
               onText={sendText}
               onKeyboard={toggleKeyboard}
               onKeyboardDown={keyboardDown}
+              onMic={
+                !composer && dictation.visible
+                  ? () => {
+                      flushSync(() => setComposer(true))
+                      rememberComposer(id, true)
+                      dictation.toggle()
+                    }
+                  : undefined
+              }
               layout={keyLayout}
               onSteps={sendKeys}
               onPanel={() => setShortcutsOpen((o) => !o)}
@@ -3321,6 +3371,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
           a hidden tab keeps them open but draws them only when back. */}
       {active && (
         <>
+          <SpeechNoticeDialog dictation={dictation} />
           {copyText !== null && <CopyMode text={copyText} fontSize={prefs.fontSize} onClose={() => setCopyText(null)} />}
           {schemesOpen && <SchemeDialog onClose={() => setSchemesOpen(false)} />}
           {closingPane && !ended && (
