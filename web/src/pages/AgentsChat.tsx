@@ -196,6 +196,9 @@ function seenIfNone(v: { sid: string; pane: string; round: number; session: stri
 const ESC_HELD = '[aria-modal="true"], [role="menu"], [role="dialog"], .convo-search, .convo-sub-body'
 // What is left without the "/" the commands button put in, or null when a word has been typed on to it.
 const unslash = (s: string) => (s === '/' ? '' : s.startsWith('/ ') ? s.slice(2) : null)
+// One empty list for every chat with nothing sent yet: a fresh [] at each
+// render would make the composer's history rebuild on every key.
+const NO_SENT: Sent[] = []
 const fromList = () => !!(history.state as { agentsFromList?: boolean } | null)?.agentsFromList
 const chatAddress = (e: { s: SessionInfo | string; pane?: string }) => {
   const q = new URLSearchParams({ s: typeof e.s === 'string' ? e.s : e.s.id })
@@ -1950,7 +1953,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         onLiveMark={onLiveMark}
         toast={toast}
         composerEnter={prefs.composerEnter}
-        sent={sentBy[k] ?? []}
+        sent={sentBy[k] ?? NO_SENT}
         setSent={(f) => setSentBy((all) => ({ ...all, [k]: f(all[k] ?? []) }))}
         sending={!!sendingBy[k]}
         setSending={(v) => setSendingBy((all) => ({ ...all, [k]: v }))}
