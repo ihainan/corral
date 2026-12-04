@@ -14,6 +14,9 @@ import { ImportDialog } from './Keys'
 
 type Auth = Host['auth']
 
+export const HOST_PORT_PRESETS = ['22', '2222'] as const
+export const HOST_USERNAME_PRESETS = ['root', 'ubuntu', 'ec2-user', 'debian'] as const
+
 export function HostEditPage({ id }: { id?: number }) {
   const { boot } = useSession()
   const forbidSavedPassword = !!boot?.forbid_saved_password
@@ -365,6 +368,22 @@ export function HostEditPage({ id }: { id?: number }) {
           <div className="port">
             <Field label={t('host.port')} htmlFor="h-port" error={portLong ? undefined : fe('port')}>
               <input id="h-port" className="input" value={port} onChange={(e) => setPort(e.target.value.replace(/\D/g, ''))} inputMode="numeric" placeholder="22" aria-invalid={!!fe('port')} aria-describedby={portLong ? 'h-port-err' : undefined} />
+              <div className="host-preset-chips" role="group" aria-label={t('host.portPresets')}>
+                {HOST_PORT_PRESETS.map((p) => {
+                  const active = (port || '22') === p
+                  return (
+                    <button
+                      key={p}
+                      type="button"
+                      className={'preset-chip' + (active ? ' is-active' : '')}
+                      aria-pressed={active}
+                      onClick={() => setPort(p)}
+                    >
+                      {p}
+                    </button>
+                  )
+                })}
+              </div>
             </Field>
           </div>
         </div>
@@ -376,6 +395,22 @@ export function HostEditPage({ id }: { id?: number }) {
         )}
         <Field label={t('host.username')} htmlFor="h-user" error={fe('username')} hint={editing && sharedAccount ? t('host.sharedAccountNotice') : undefined}>
           <input id="h-user" className="input" value={username} onChange={(e) => setUsername(e.target.value)} autoCapitalize="none" autoCorrect="off" spellCheck={false} required aria-invalid={!!fe('username')} />
+          <div className="host-preset-chips" role="group" aria-label={t('host.usernamePresets')}>
+            {HOST_USERNAME_PRESETS.map((u) => {
+              const active = username === u
+              return (
+                <button
+                  key={u}
+                  type="button"
+                  className={'preset-chip' + (active ? ' is-active' : '')}
+                  aria-pressed={active}
+                  onClick={() => setUsername(u)}
+                >
+                  {u}
+                </button>
+              )
+            })}
+          </div>
         </Field>
         {/* (Optional: left empty, the host is called by its address — said in the box as it will be.) */}
         <Field label={t('host.name')} htmlFor="h-name" error={fe('name')} optional>

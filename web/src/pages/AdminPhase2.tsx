@@ -15,6 +15,7 @@ import { navigate } from '../router'
 import { AppLink } from '../components/AppLink'
 import { Avatar } from '../components/Avatar'
 import { Confirm, Dialog, Field, LoadError, useToast } from '../components/ui'
+import { Switch } from '../components/SettingsControls'
 import {
   auditAction,
   auditDetail,
@@ -152,7 +153,7 @@ export function DeleteUserDialog({
 // G. Security policy panel (require two-step sign-in, forbid saved passwords,
 // read-only login timeout display).
 
-function ForbidPasswordConfirmDialog({
+export function ForbidPasswordConfirmDialog({
   impact,
   onClose,
   onConfirm,
@@ -232,6 +233,145 @@ function ForbidPasswordConfirmDialog({
         </button>
       </div>
     </Dialog>
+  )
+}
+
+// Security policy rows embedded inside Admin System Settings -> Security & sign-in.
+// Keeps calling the existing GET/PUT /api/admin/security-policy endpoints and
+// preserves the saved-password impact confirmation dialog.
+export function SecurityPolicyRows({
+  onDialog,
+}: {
+  onDialog: (node: React.ReactNode) => void
+}) {
+  const { patchBoot } = useSession()
+  const toast = useToast()
+  const [policy, setPolicy] = useState<AdminSecurityPolicy | null>(null)
+  const [failed, setFailed] = useState(false)
+  const [busy, setBusy] = useState(false)
+
+  const load = useCallback(() => {
+    setFailed(false)
+    return api<AdminSecurityPolicy>('GET', '/api/admin/security-policy')
+      .then((p) => {
+        setPolicy(p)
+        return p
+      })
+      .catch(() => {
+        setFailed(true)
+        return null
+      })
+  }, [])
+
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  const setRequireTotp = async (next: boolean) => {
+    if (!policy || busy || policy.require_totp === next) return
+    if (next && !policy.current_admin_can_require_totp) {
+      toast(t('error.admin_totp_required'), true)
+      return
+    }
+    setBusy(true)
+    try {
+      const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { require_totp: next })
+      setPolicy(updated)
+      patchBoot({ require_totp: updated.require_totp })
+      toast(t('settings.saved'))
+    } catch (e) {
+      toast(errorText(e), true)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const toggleForbidPassword = async (next: boolean) => {
+    if (!policy || busy || policy.forbid_saved_password === next) return
+    if (!next) {
+      setBusy(true)
+      try {
+        const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { forbid_saved_password: false })
+        setPolicy(updated)
+        patchBoot({ forbid_saved_password: false })
+        toast(t('settings.saved'))
+      } catch (e) {
+        toast(errorText(e), true)
+      } finally {
+        setBusy(false)
+      }
+      return
+    }
+    setBusy(true)
+    const fresh = await load()
+    setBusy(false)
+    if (!fresh) return
+    const impact: SavedPasswordImpact = fresh.saved_password_impact ?? { total_hosts: 0, by_user: [], jump_hosts: [] }
+    onDialog(
+      <ForbidPasswordConfirmDialog
+        impact={impact}
+        onClose={() => onDialog(null)}
+        onConfirm={async () => {
+          const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { forbid_saved_password: true })
+          setPolicy(updated)
+          patchBoot({ forbid_saved_password: true })
+          const clearedN = updated.cleared?.hosts_cleared ?? 0
+          toast(clearedN > 0 ? t('admin.security.forbidPwClearedDone', { n: clearedN }) : t('admin.security.forbidPwDone'))
+        }}
+      />,
+    )
+  }
+
+  if (failed) {
+    return (
+      <div className="admin-sys-item admin-sys-sec-state">
+        <LoadError onRetry={() => void load()} />
+      </div>
+    )
+  }
+  if (!policy) {
+    return (
+      <div className="admin-sys-item admin-sys-sec-state">
+        <p className="loading">{t('common.loading')}</p>
+      </div>
+    )
+  }
+
+  return (
+    <>
+      <Switch
+        className="admin-sys-switch"
+        itemId="security_require_totp"
+        label={t('admin.security.requireTotp')}
+        hint={t('admin.security.requireTotpDesc')}
+        checked={policy.require_totp}
+        disabled={busy || (!policy.require_totp && !policy.current_admin_can_require_totp)}
+        onChange={(next) => void setRequireTotp(next)}
+        footer={
+          <>
+            <span className="admin-sys-default-note">
+              {policy.users_without_totp > 0
+                ? t('admin.security.requireTotpUnsetCount', { n: policy.users_without_totp })
+                : t('admin.security.requireTotpAllSet')}
+            </span>
+            {!policy.require_totp && !policy.current_admin_can_require_totp && (
+              <span className="admin-security-warn" role="status">
+                {t('admin.security.requireTotpSelfNeed')}
+              </span>
+            )}
+          </>
+        }
+      />
+      <Switch
+        className="admin-sys-switch"
+        itemId="security_forbid_saved_password"
+        label={t('admin.security.forbidPw')}
+        hint={t('admin.security.forbidPwDesc')}
+        checked={policy.forbid_saved_password}
+        disabled={busy}
+        onChange={(next) => void toggleForbidPassword(next)}
+      />
+    </>
   )
 }
 

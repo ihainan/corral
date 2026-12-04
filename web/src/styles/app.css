@@ -597,9 +597,9 @@ input[type='checkbox']:not(.switch) { accent-color: var(--accent); }
 textarea.input { height: auto; min-height: var(--h-input); padding: 8px 12px; line-height: 20px; resize: vertical; }
 .textarea { height: auto; min-height: 120px; padding: 10px 12px; resize: vertical; font-family: var(--font-mono); font-size: 13px; line-height: 1.5; }
 @media (any-pointer: coarse) { .textarea { font-size: 16px; } }
-.row2 { display: flex; gap: 12px; }
+.row2 { display: flex; gap: 12px; align-items: flex-start; }
 .row2 > * { flex: 1; min-width: 0; }
-.row2 > .port { flex: 0 0 96px; }
+.row2 > .port { flex: 0 0 128px; }
 .seg { display: inline-flex; padding: 2px; gap: 2px; border-radius: var(--r); background: var(--bg-subtle); box-shadow: inset 0 0 0 1px var(--line); width: 100%; max-width: 100%; }
 .seg button {
   flex: 1 1 auto; min-width: 0; height: calc(var(--h-input) - 4px); border: 0; border-radius: var(--r-sm); background: transparent; color: var(--fg-2);
@@ -1649,6 +1649,7 @@ details.adv > .form { margin-top: 16px; }
 
 /* Claude Code's question hook on a host (terminal/askHook.tsx): the host page's row, and what goes into the file */
 .ask-hook-row { margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--line); display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.ask-hook-head { display: flex; align-items: center; gap: 4px; max-width: 100%; }
 .ask-hook-row h3 { margin: 0; font-size: var(--fs-h3); line-height: var(--lh-h3); font-weight: 600; }
 .ask-hook-row .hint { margin: 0; }
 .ask-hook-state { margin: 0; font-size: var(--fs-ui); line-height: var(--lh-ui); }
@@ -3565,14 +3566,14 @@ details.adv > .form { margin-top: 16px; }
 }
 
 .admin-sys-status-grid {
-  margin: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px;
+  margin: 0; display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px;
   min-width: 0;
 }
 .admin-sys-status-updated {
   margin-left: auto; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3);
 }
 .admin-sys-stat {
-  display: flex; flex-direction: column; gap: 4px; padding: 12px 14px;
+  display: flex; flex-direction: column; gap: 2px; padding: 8px 10px;
   border: 1px solid var(--line); border-radius: var(--r); background: var(--surface);
   min-width: 0;
 }
@@ -3581,7 +3582,7 @@ details.adv > .form { margin-top: 16px; }
   overflow-wrap: anywhere;
 }
 .admin-sys-stat dd {
-  margin: 0; font-size: var(--fs-ui); line-height: var(--lh-ui); font-weight: 600;
+  margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 600;
   color: var(--fg); overflow-wrap: anywhere;
 }
 
@@ -3674,10 +3675,10 @@ details.adv > .form { margin-top: 16px; }
 }
 
 @media (max-width: 1024px) {
-  .admin-sys-status-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .admin-sys-status-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media (max-width: 759.98px) {
-  .admin-sys-status-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .admin-sys-status-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   .admin-sys-item { flex-direction: column; align-items: stretch; gap: 10px; padding: 12px 14px; }
   .admin-sys-info { flex: none; }
   .admin-sys-controls { align-items: stretch; justify-content: stretch; flex-direction: column; width: 100%; }
@@ -4745,5 +4746,279 @@ details.adv > .form { margin-top: 16px; }
   .ck-dialog-foot { gap: 8px; }
   .ck-dialog-foot > .btn { min-height: 44px; }
 }
+
+/* Phase 2B: Shared preset chips, Admin System Settings polish, Users links, HostEdit presets */
+.preset-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 32px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--bg-subtle);
+  color: var(--fg-2);
+  font: inherit;
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.12s var(--ease), background 0.12s var(--ease), color 0.12s var(--ease);
+}
+.preset-chip:hover:not(:disabled):not(.is-active) {
+  background: var(--bg-hover);
+  border-color: var(--line-strong);
+  color: var(--fg);
+}
+.preset-chip.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+.preset-chip:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.preset-chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.admin-sys-list > .setting {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  min-width: 0;
+}
+.admin-sys-list > .setting:last-child {
+  border-bottom: 0;
+}
+.admin-sys-list > .setting.is-locked {
+  opacity: 0.92;
+}
+.admin-sys-list > .setting.has-error {
+  background: color-mix(in srgb, var(--danger) 5%, var(--surface));
+}
+.admin-sys-row.setting-stack .setting-control {
+  width: 100%;
+  justify-content: flex-start;
+}
+.admin-sys-preset-block {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+.admin-sys-presets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.admin-sys-custom-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+}
+.admin-sys-inline-ctl {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: 0;
+}
+.admin-sys-default-note {
+  display: block;
+  margin-top: 2px;
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  color: var(--fg-3);
+}
+.admin-sys-nav-row {
+  width: 100%;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+.admin-sys-nav-row:last-child {
+  border-bottom: 0;
+}
+.admin-sys-nav-row:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+.admin-sys-nav-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.admin-sys-nav-trail {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 45%;
+  color: var(--fg-3);
+}
+.admin-sys-nav-summary {
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  color: var(--fg-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.admin-sys-sec-state {
+  justify-content: flex-start;
+}
+.dialog.admin-sys-defaults-dialog {
+  max-width: 560px;
+}
+.admin-sys-defaults-form .settings-group {
+  margin: 0;
+}
+
+.admin-sys-savebar {
+  position: sticky;
+  bottom: calc(var(--wb-status) + 12px);
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-pop);
+  min-width: 0;
+}
+.admin-sys-savebar-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.admin-policy-head-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.admin-policy-jump {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.admin-policy-moved-sec {
+  margin-top: 8px;
+}
+.admin-policy-moved-link {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  color: var(--fg-2);
+  font-size: var(--fs-sub);
+  line-height: var(--lh-sub);
+  text-decoration: none;
+  min-width: 0;
+  transition: background 0.12s var(--ease), color 0.12s var(--ease);
+}
+.admin-policy-moved-link:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+.admin-policy-moved-link > svg:first-child {
+  flex: none;
+  color: var(--fg-3);
+}
+.admin-policy-moved-text {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.admin-policy-moved-link .chev {
+  flex: none;
+  color: var(--fg-3);
+}
+
+.host-preset-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+@media (max-width: 759.98px) {
+  .admin-sys-list > .setting {
+    padding: 12px 14px;
+  }
+  .admin-sys-nav-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .admin-sys-nav-trail {
+    max-width: 100%;
+    justify-content: space-between;
+  }
+  .admin-sys-inline-ctl {
+    width: 100%;
+    justify-content: flex-start;
+  }
+  .admin-sys-savebar {
+    bottom: calc(49px + 8px + env(safe-area-inset-bottom, 0px));
+    padding: 8px 12px;
+    gap: 8px;
+  }
+  :where(html.kb-open) .admin-sys-savebar {
+    position: static;
+  }
+  .admin-sys-savebar-acts {
+    margin-left: auto;
+  }
+  .admin-sys-savebar-acts > .btn {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .admin-policy-jump {
+    width: 100%;
+    justify-content: center;
+    min-height: 44px;
+  }
+}
+@media (pointer: coarse) {
+  .preset-chip {
+    min-width: 44px;
+    min-height: 44px;
+    height: 44px;
+    padding: 0 12px;
+  }
+  .admin-sys-savebar-acts > .btn,
+  .admin-policy-jump,
+  .admin-policy-moved-link {
+    min-height: 44px;
+  }
+}
+
 
 

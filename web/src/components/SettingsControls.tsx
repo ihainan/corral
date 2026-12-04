@@ -52,8 +52,11 @@ export function Setting(props: {
   label: string
   hint?: ReactNode
   info?: ReactNode
+  badge?: ReactNode
+  footer?: ReactNode
   icon?: ReactNode
   id?: string
+  labelFor?: string
   itemId?: string
   wide?: boolean
   stack?: boolean
@@ -77,7 +80,12 @@ export function Setting(props: {
         )}
         <div className="setting-label">
           <span className="setting-title-line">
-            <span id={props.id}>{props.label}</span>
+            {props.labelFor ? (
+              <label id={props.id} htmlFor={props.labelFor}>{props.label}</label>
+            ) : (
+              <span id={props.id}>{props.label}</span>
+            )}
+            {props.badge}
             {props.info && (
               <InfoTipButton
                 open={infoOpen}
@@ -93,6 +101,7 @@ export function Setting(props: {
               {props.info}
             </span>
           )}
+          {props.footer}
         </div>
       </div>
       <div className="setting-control">{props.children}</div>
@@ -106,15 +115,28 @@ export function Switch(props: {
   onChange: (v: boolean) => void
   hint?: ReactNode
   info?: ReactNode
+  badge?: ReactNode
+  footer?: ReactNode
+  extra?: ReactNode
   icon?: ReactNode
   disabled?: boolean
+  id?: string
   itemId?: string
+  className?: string
 }) {
-  const inputId = useId()
+  const autoId = useId()
+  const inputId = props.id ?? autoId
   const panelId = useId()
   const [infoOpen, setInfoOpen] = useState(false)
   return (
-    <div className={'setting setting-switch-row' + (props.disabled ? ' is-disabled' : '')} data-setting-item={props.itemId}>
+    <div
+      className={
+        'setting setting-switch-row' +
+        (props.disabled ? ' is-disabled' : '') +
+        (props.className ? ' ' + props.className : '')
+      }
+      data-setting-item={props.itemId}
+    >
       <div className="setting-head">
         {props.icon && (
           <span className="setting-row-ic" aria-hidden="true">
@@ -124,6 +146,7 @@ export function Switch(props: {
         <div className="setting-label">
           <span className="setting-title-line">
             <label htmlFor={inputId} className="setting-switch-label">{props.label}</label>
+            {props.badge}
             {props.info && (
               <InfoTipButton
                 open={infoOpen}
@@ -139,9 +162,11 @@ export function Switch(props: {
               {props.info}
             </span>
           )}
+          {props.footer}
         </div>
       </div>
       <div className="setting-control">
+        {props.extra}
         <input
           id={inputId}
           type="checkbox"

@@ -14,6 +14,21 @@ export function isAuxConnectionKey(key: string): key is AuxConnKey {
   return key === 'aux_llm_base_url' || key === 'aux_llm_model' || key === 'aux_llm_api_key'
 }
 
+export const AUX_THOUGHT_DEFAULT_KEYS = [
+  'aux_llm_thought_default_enabled',
+  'aux_llm_thought_default_mode',
+  'aux_llm_thought_default_lang',
+] as const
+export type AuxThoughtDefaultKey = (typeof AUX_THOUGHT_DEFAULT_KEYS)[number]
+
+export function isAuxThoughtDefaultKey(key: string): key is AuxThoughtDefaultKey {
+  return (
+    key === 'aux_llm_thought_default_enabled' ||
+    key === 'aux_llm_thought_default_mode' ||
+    key === 'aux_llm_thought_default_lang'
+  )
+}
+
 export function shouldPollDiskStatus(status: AdminSystemStatus | null | undefined): boolean {
   return Boolean(status?.disk_usage_calculating)
 }
@@ -38,8 +53,123 @@ export interface DurationDraft {
 export type SettingDraftValue = boolean | string | DurationDraft
 export type SettingDraftMap = Record<string, SettingDraftValue>
 
-export const SETTING_GROUP_ORDER = ['aux_llm', 'recording', 'files', 'sessions', 'auth', 'general', 'features'] as const
+export const SETTING_GROUP_ORDER = ['aux_llm', 'storage', 'sessions', 'security', 'features'] as const
 export type SettingGroupKey = (typeof SETTING_GROUP_ORDER)[number]
+
+const GROUP_ITEM_ORDER: Record<SettingGroupKey, readonly string[]> = {
+  aux_llm: [
+    'aux_llm_base_url',
+    'aux_llm_model',
+    'aux_llm_api_key',
+    'aux_llm_allow_user',
+    'aux_llm_thought_default_enabled',
+    'aux_llm_thought_default_mode',
+    'aux_llm_thought_default_lang',
+  ],
+  storage: ['recording', 'recording_days', 'recording_max_mb', 'upload_max_mb'],
+  sessions: ['max_sessions_per_user', 'ssh_max_sessions', 'detach_timeout'],
+  security: ['login_idle_timeout', 'login_max_age'],
+  features: ['code_server', 'corrald_enabled', 'default_language'],
+}
+
+export function normalizeSettingGroup(item: Pick<AdminSettingItem, 'group' | 'key'>): SettingGroupKey | string {
+  switch (item.group) {
+    case 'aux_llm':
+      return 'aux_llm'
+    case 'recording':
+    case 'files':
+    case 'storage':
+      return 'storage'
+    case 'sessions':
+      return 'sessions'
+    case 'auth':
+    case 'security':
+      return 'security'
+    case 'features':
+    case 'general':
+      return 'features'
+    default:
+      return item.group
+  }
+}
+
+// Common quick-select presets for numeric and duration system settings.
+// All values match the backend's exact storage units (int days/MB/sessions,
+// or seconds for durations) and stay strictly within backend validation bounds.
+export const SETTING_PRESETS: Record<string, readonly number[]> = {
+  recording_days: [7, 30, 90, 180, 365],
+  recording_max_mb: [50, 200, 500, 1024],
+  upload_max_mb: [10, 50, 100, 500, 1024],
+  max_sessions_per_user: [5, 10, 20, 50],
+  ssh_max_sessions: [9, 20, 50],
+  detach_timeout: [3600, 28800, 86400, 259200, 604800], // 1h, 8h, 24h, 3d, 7d
+  login_idle_timeout: [86400, 604800, 1209600, 2592000], // 1d, 7d, 14d, 30d
+  login_max_age: [604800, 2592000, 7776000, 15552000], // 7d, 30d, 90d, 180d
+}
+
+export function getSettingPresets(key: string): readonly number[] | null {
+  return SETTING_PRESETS[key] ?? null
+}
+
+export function formatPresetChipLabel(
+  item: Pick<AdminSettingItem, 'key' | 'type' | 'unit'>,
+  value: number,
+): string {
+  if (item.type === 'duration') {
+    if (item.key === 'detach_timeout' && value === 86400) {
+      return t('dur.h', { h: 24 })
+    }
+    return formatPolicyDuration(value)
+  }
+  if (item.unit === 'days') return t('admin.sysSettings.unitVal.days', { n: value })
+  if (item.unit === 'mb') return t('admin.sysSettings.unitVal.mb', { n: value })
+  return String(value)
+}
+
+export function draftValueForPreset(
+  item: Pick<AdminSettingItem, 'key' | 'type'>,
+  value: number,
+): SettingDraftValue {
+  if (item.type === 'duration') {
+    if (item.key === 'detach_timeout' && value === 86400) {
+      return { amount: '24', unit: 'h' }
+    }
+    return decomposeDuration(value)
+  }
+  return String(value)
+}
+
+export function matchesSettingPreset(
+  item: Pick<AdminSettingItem, 'key' | 'type'>,
+  draftVal: SettingDraftValue | undefined,
+): number | null {
+  const presets = getSettingPresets(item.key)
+  if (!presets) return null
+  if (item.type === 'duration') {
+    if (typeof draftVal !== 'object' || draftVal === null) return null
+    const secs = composeDurationSeconds(draftVal)
+    if (secs === null) return null
+    return presets.includes(secs) ? secs : null
+  }
+  if (item.type === 'int') {
+    const raw = typeof draftVal === 'string' ? draftVal.trim() : ''
+    if (!/^-?\d+$/.test(raw)) return null
+    const n = Number(raw)
+    if (!Number.isSafeInteger(n)) return null
+    return presets.includes(n) ? n : null
+  }
+  return null
+}
+
+export function isCustomInputVisible(
+  item: Pick<AdminSettingItem, 'key' | 'type'>,
+  draftVal: SettingDraftValue | undefined,
+  customExpanded: boolean,
+): boolean {
+  if (!getSettingPresets(item.key)) return true
+  if (customExpanded) return true
+  return matchesSettingPreset(item, draftVal) === null
+}
 
 const THOUGHT_LANG_LABELS: Record<string, string> = {
   'zh-CN': '简体中文',
@@ -136,15 +266,34 @@ export function canResetSetting(item: AdminSettingItem, busy: boolean): boolean 
   return !busy && !item.locked && item.source === 'db'
 }
 
+export function isDifferentFromDefault(item: Pick<AdminSettingItem, 'type' | 'value' | 'default_value'>): boolean {
+  if (item.type === 'secret') {
+    return Boolean(item.value) !== Boolean(item.default_value)
+  }
+  return item.value !== item.default_value
+}
+
 export function settingLockText(item: AdminSettingItem): string {
   if (!item.locked) return ''
   if (item.lock_reason === 'env') {
-    return t('admin.sysSettings.lockedByEnv', { env: item.env })
+    return t('admin.sysSettings.lockedByEnvShort')
   }
   if (item.lock_reason === 'restart_required') {
-    return t('admin.sysSettings.lockedRestart')
+    return t('admin.sysSettings.lockedRestartShort')
   }
   return t('admin.sysSettings.lockedGeneric')
+}
+
+export function settingInfoDetails(item: AdminSettingItem): string[] {
+  const lines: string[] = []
+  const range = formatSettingRange(item)
+  if (range) lines.push(range)
+  if (item.locked && item.lock_reason === 'env' && item.env) {
+    lines.push(t('admin.sysSettings.envVarInfo', { env: item.env }))
+  } else if (item.locked && item.lock_reason === 'restart_required') {
+    lines.push(t('admin.sysSettings.lockedRestart'))
+  }
+  return lines
 }
 
 export function settingSourceLabel(source: AdminSettingItem['source']): string {
@@ -361,8 +510,9 @@ export function collectSettingsChanges(
   return { values, errors, dirtyKeys }
 }
 
-// collectPageSettingsChanges collects dirty changes for non-connection page settings
-// so saving the page never interferes with the auxiliary model connection dialog.
+// collectPageSettingsChanges collects dirty changes for inline page settings
+// (excluding keys edited in dedicated modal dialogs: auxiliary model connection
+// and new-user thinking defaults).
 export function collectPageSettingsChanges(
   items: AdminSettingItem[],
   draft: SettingDraftMap,
@@ -372,9 +522,44 @@ export function collectPageSettingsChanges(
   dirtyKeys: string[]
 } {
   return collectSettingsChanges(
-    items.filter((x) => !isAuxConnectionKey(x.key)),
+    items.filter((x) => !isAuxConnectionKey(x.key) && !isAuxThoughtDefaultKey(x.key)),
     draft,
   )
+}
+
+export function buildAuxThoughtDefaultsSavePayload(
+  items: AdminSettingItem[],
+  val: { enabled: boolean; mode: string; lang: string },
+): {
+  values: Record<string, boolean | number | string>
+  errors: Record<string, string>
+} {
+  const targetItems = items.filter((x) => isAuxThoughtDefaultKey(x.key))
+  const subDraft: SettingDraftMap = {
+    aux_llm_thought_default_enabled: val.enabled,
+    aux_llm_thought_default_mode: val.mode,
+    aux_llm_thought_default_lang: val.lang,
+  }
+  const { values, errors } = collectSettingsChanges(targetItems, subDraft)
+  return { values, errors }
+}
+
+export function formatAuxThoughtDefaultsSummary(items: AdminSettingItem[]): string {
+  const byKey = new Map(items.map((x) => [x.key, x]))
+  const enItem = byKey.get('aux_llm_thought_default_enabled')
+  const modeItem = byKey.get('aux_llm_thought_default_mode')
+  const langItem = byKey.get('aux_llm_thought_default_lang')
+  const parts: string[] = []
+  if (enItem) {
+    parts.push(t(enItem.value ? 'admin.sysSettings.auxDefaults.summaryOn' : 'admin.sysSettings.auxDefaults.summaryOff'))
+  }
+  if (modeItem) {
+    parts.push(enumOptionLabel(modeItem, String(modeItem.value ?? 'translate')))
+  }
+  if (langItem) {
+    parts.push(enumOptionLabel(langItem, String(langItem.value ?? 'zh-CN')))
+  }
+  return parts.join(' · ')
 }
 
 // buildAuxConnSavePayload validates and collects ONLY the three auxiliary model
@@ -480,15 +665,22 @@ export function settingGroupTitle(group: string): string {
 export function groupSettings(items: AdminSettingItem[]): { group: string; items: AdminSettingItem[] }[] {
   const byGroup = new Map<string, AdminSettingItem[]>()
   for (const item of items) {
-    const list = byGroup.get(item.group) ?? []
+    const g = normalizeSettingGroup(item)
+    const list = byGroup.get(g) ?? []
     list.push(item)
-    byGroup.set(item.group, list)
+    byGroup.set(g, list)
+  }
+  const sortGroupItems = (group: string, list: AdminSettingItem[]) => {
+    const order = GROUP_ITEM_ORDER[group as SettingGroupKey]
+    if (!order) return list
+    const rank = new Map(order.map((k, idx) => [k, idx]))
+    return [...list].sort((a, b) => (rank.get(a.key) ?? 999) - (rank.get(b.key) ?? 999))
   }
   const out: { group: string; items: AdminSettingItem[] }[] = []
   for (const g of SETTING_GROUP_ORDER) {
     const list = byGroup.get(g)
     if (list && list.length > 0) {
-      out.push({ group: g, items: list })
+      out.push({ group: g, items: sortGroupItems(g, list) })
       byGroup.delete(g)
     }
   }

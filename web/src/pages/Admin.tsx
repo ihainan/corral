@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { ChevronRight, Download, KeyRound, KeySquare, LogOut, MoreHorizontal, RotateCw, ScrollText, Search, Send, Shield, Smartphone, Trash2, Unlink, UserCheck, UserPlus, UserX, X } from 'lucide-react'
 import { api, ApiError, authGen, errorText, unauthorized, type AdminInvite, type AdminSession, type AdminUser, type AdminUserDetail, type AuditEntry } from '../api'
-import { getAdminCorraldPolicy, setAdminCorraldPolicy, type CorraldAdminPolicy } from '../corraldApi'
+import { getAdminCorraldPolicy, type CorraldAdminPolicy } from '../corraldApi'
 import { t } from '../i18n'
 import { PhoneBack, useSession } from '../app'
 import { resetPrefsSession } from '../prefs'
@@ -12,7 +12,7 @@ import { Confirm, CopyButton, Dialog, EmptyState, Field, LoadError, Menu, useToa
 import { deskRowKey, useDeskPages } from '../workbench'
 import { Avatar } from '../components/Avatar'
 import { AppLink } from '../components/AppLink'
-import { AdminUserDetailPage, DeleteUserDialog, SecurityPolicyPanel, UserDetailAside } from './AdminPhase2'
+import { AdminUserDetailPage, DeleteUserDialog, UserDetailAside } from './AdminPhase2'
 import { AdminSystemSettingsPage } from './AdminSystemSettings'
 
 export { AdminUserDetailPage, AdminSystemSettingsPage }
@@ -21,10 +21,8 @@ type UserFilter = 'all' | 'admin' | 'disabled' | 'no2fa'
 const USER_FILTERS: UserFilter[] = ['all', 'admin', 'disabled', 'no2fa']
 const USER_SEARCH_FROM = 8 // (users: more than this, and the search shows)
 
-function CorraldPolicyPanel({ compact }: { compact?: boolean }) {
-  const toast = useToast()
+function CorraldPolicyStatus({ compact }: { compact?: boolean }) {
   const [policy, setPolicy] = useState<CorraldAdminPolicy | null>(null)
-  const [busy, setBusy] = useState(false)
 
   useEffect(() => {
     const ctl = new AbortController()
@@ -36,51 +34,48 @@ function CorraldPolicyPanel({ compact }: { compact?: boolean }) {
 
   if (!policy) return null
 
-  const updatePolicy = async (allowed: boolean) => {
-    if (busy || policy.locked_by_env || policy.allowed === allowed) return
-    const prev = policy
-    setPolicy({ ...policy, allowed })
-    setBusy(true)
-    try {
-      const next = await setAdminCorraldPolicy(allowed)
-      setPolicy(next)
-      toast(t('settings.saved'))
-    } catch (e) {
-      setPolicy(prev)
-      toast(errorText(e), true)
-    } finally {
-      setBusy(false)
-    }
-  }
+  const stateText = policy.allowed
+    ? t('admin.sysSettings.status.corraldEnabled')
+    : t('admin.sysSettings.status.corraldDisabled')
 
   return (
-    <section className={'admin-policy' + (compact ? ' is-desk' : '')} aria-labelledby="admin-corrald-policy-title">
+    <section
+      className={'admin-policy admin-policy-readonly' + (compact ? ' is-desk' : '')}
+      aria-labelledby="admin-corrald-policy-title"
+    >
       <div className="admin-policy-main">
         <div className="admin-policy-text">
-          <h2 id="admin-corrald-policy-title">{t('admin.corrald.title')}</h2>
+          <div className="admin-policy-head-line">
+            <h2 id="admin-corrald-policy-title">{t('admin.corrald.title')}</h2>
+            <span className="admin-sys-badge">{stateText}</span>
+            {policy.locked_by_env && (
+              <span className="admin-sys-badge is-env">{t('admin.sysSettings.source.env')}</span>
+            )}
+          </div>
           <p className="admin-policy-sub">
-            {policy.locked_by_env ? t('admin.corrald.envLocked') : t('admin.corrald.desc')}
+            {policy.locked_by_env ? t('admin.corrald.envLocked') : t('admin.corrald.readonlyHint')}
           </p>
         </div>
-        <div className="seg admin-policy-seg" role="group" aria-labelledby="admin-corrald-policy-title">
-          <button
-            type="button"
-            aria-pressed={policy.allowed}
-            disabled={busy || policy.locked_by_env}
-            onClick={() => void updatePolicy(true)}
-          >
-            {t('admin.corrald.allow')}
-          </button>
-          <button
-            type="button"
-            aria-pressed={!policy.allowed}
-            disabled={busy || policy.locked_by_env}
-            onClick={() => void updatePolicy(false)}
-          >
-            {t('admin.corrald.disable')}
-          </button>
-        </div>
+        <AppLink className="btn admin-policy-jump" href="/admin/settings#features">
+          <span>{t('admin.corrald.openSettings')}</span>
+          <ChevronRight size={15} aria-hidden="true" />
+        </AppLink>
       </div>
+    </section>
+  )
+}
+
+function SecurityPolicyMovedLink({ desk }: { desk?: boolean }) {
+  return (
+    <section
+      className={desk ? 'admin-desk-section admin-policy-moved-sec' : 'section admin-section admin-policy-moved-sec'}
+      aria-label={t('admin.security.title')}
+    >
+      <AppLink className="admin-policy-moved-link" href="/admin/settings#security">
+        <Shield size={16} aria-hidden="true" />
+        <span className="admin-policy-moved-text">{t('admin.security.movedNotice')}</span>
+        <ChevronRight size={15} className="chev" aria-hidden="true" />
+      </AppLink>
     </section>
   )
 }
@@ -439,7 +434,7 @@ export function AdminUsersPage() {
           </button>
         </div>
         <div className="desk-body">
-          <CorraldPolicyPanel compact />
+          <CorraldPolicyStatus compact />
           {failed && <LoadError onRetry={load} />}
           {users === null && !failed && <p className="loading">{t('common.loading')}</p>}
           {users && users.length > 0 && shownUsers.length === 0 && (
@@ -564,7 +559,7 @@ export function AdminUsersPage() {
           onCreate={invite}
           onRevoke={confirmRevokeInvite}
         />
-        <SecurityPolicyPanel desk onDialog={setDialog} />
+        <SecurityPolicyMovedLink desk />
         {dialog}
       </main>
     )
@@ -584,7 +579,7 @@ export function AdminUsersPage() {
           {t('admin.invite')}
         </button>
       </div>
-      <CorraldPolicyPanel />
+      <CorraldPolicyStatus />
       {failed && <LoadError onRetry={load} />}
       {users === null ? (
         !failed && <p className="loading">{t('common.loading')}</p>
@@ -674,7 +669,7 @@ export function AdminUsersPage() {
         onCreate={invite}
         onRevoke={confirmRevokeInvite}
       />
-      <SecurityPolicyPanel onDialog={setDialog} />
+      <SecurityPolicyMovedLink />
       {dialog}
     </main>
   )

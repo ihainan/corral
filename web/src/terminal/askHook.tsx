@@ -9,6 +9,7 @@ import { BellRing } from 'lucide-react'
 import { api, ApiError, errorText } from '../api'
 import { t, type I18nKey } from '../i18n'
 import { Dialog, useToast } from '../components/ui'
+import { InfoTipButton } from '../components/SettingsControls'
 import { ASK_HOOK_NO_NEED_VERSION, askHookRowState, asksFromScreen, hintOf, type AskHookInfo } from './askHookLogic'
 
 export { ASK_HOOK_NO_NEED_VERSION, askHookRowState, asksFromScreen, hintOf, type AskHookInfo }
@@ -223,6 +224,7 @@ export function AskHookRow({ hostId, hostName }: { hostId: number; hostName: str
   const toast = useToast()
   const { info, failed, set } = useAskHook(hostId, true)
   const [confirming, setConfirming] = useState<boolean | null>(null)
+  const [infoOpen, setInfoOpen] = useState(false)
   let state: string
   if (failed) state = t(failed instanceof ApiError && failed.code === 'no_connection' ? 'askHook.state.noConnection' : 'askHook.state.unknown')
   else if (!info) state = t('common.loading')
@@ -230,10 +232,27 @@ export function AskHookRow({ hostId, hostName }: { hostId: number; hostName: str
   else if (info.state) state = t(('askHook.state.' + info.state) as I18nKey)
   else state = t('askHook.state.unknown')
   const row = askHookRowState(info)
+  const file = info?.file ?? '~/.claude/settings.json'
+  const hasDetail = row.hintKey === 'askHook.rowHint'
   return (
     <section className="ask-hook-row" aria-labelledby="ask-hook-title">
-      <h3 id="ask-hook-title">{t('askHook.row')}</h3>
-      <p className="hint">{t(row.hintKey, { file: info?.file ?? '~/.claude/settings.json', min: ASK_HOOK_NO_NEED_VERSION })}</p>
+      <div className="ask-hook-head">
+        <h3 id="ask-hook-title">{t('askHook.row')}</h3>
+        {hasDetail && (
+          <InfoTipButton
+            open={infoOpen}
+            onToggle={() => setInfoOpen((v) => !v)}
+            panelId="ask-hook-info"
+            label={t('askHook.row')}
+          />
+        )}
+      </div>
+      <p className="hint">{t(row.hintKey, { file, min: ASK_HOOK_NO_NEED_VERSION })}</p>
+      {hasDetail && infoOpen && (
+        <p id="ask-hook-info" className="info-tip-body" role="note">
+          {t('askHook.rowHintInfo', { file })}
+        </p>
+      )}
       <p className="ask-hook-state" role="status">
         {state}
         {info?.cannot && <> · {cannotText(info.cannot)}</>}
@@ -272,6 +291,7 @@ export function BellHookRow({ hostId, hostName }: { hostId: number; hostName: st
   const toast = useToast()
   const { info, failed, set } = useAskHook(hostId, true)
   const [confirming, setConfirming] = useState<boolean | null>(null)
+  const [infoOpen, setInfoOpen] = useState(false)
   const b = info?.bell
   let state: string
   if (failed) state = t(failed instanceof ApiError && failed.code === 'no_connection' ? 'askHook.state.noConnection' : 'askHook.state.unknown')
@@ -280,10 +300,24 @@ export function BellHookRow({ hostId, hostName }: { hostId: number; hostName: st
   else if (b?.state) state = t(('askHook.state.' + b.state) as I18nKey)
   else state = t('askHook.state.unknown')
   const canChange = !!info && !info.cannot && (b?.state === 'on' || b?.state === 'off')
+  const file = info?.file ?? '~/.claude/settings.json'
   return (
     <section className="ask-hook-row" aria-labelledby="bell-hook-title">
-      <h3 id="bell-hook-title">{t('bellHook.row')}</h3>
-      <p className="hint">{t('bellHook.rowHint', { file: info?.file ?? '~/.claude/settings.json' })}</p>
+      <div className="ask-hook-head">
+        <h3 id="bell-hook-title">{t('bellHook.row')}</h3>
+        <InfoTipButton
+          open={infoOpen}
+          onToggle={() => setInfoOpen((v) => !v)}
+          panelId="bell-hook-info"
+          label={t('bellHook.row')}
+        />
+      </div>
+      <p className="hint">{t('bellHook.rowHint', { file })}</p>
+      {infoOpen && (
+        <p id="bell-hook-info" className="info-tip-body" role="note">
+          {t('bellHook.rowHintInfo', { file })}
+        </p>
+      )}
       <p className="ask-hook-state" role="status">
         {state}
         {info?.cannot && <> · {cannotText(info.cannot)}</>}

@@ -1,5 +1,16 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
-import { Activity, Lock, RotateCcw, Save, SlidersHorizontal, Sparkles } from 'lucide-react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import {
+  Activity,
+  ChevronRight,
+  HardDrive,
+  Lock,
+  RotateCcw,
+  Save,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
+  Terminal,
+} from 'lucide-react'
 import {
   api,
   ApiError,
@@ -11,34 +22,46 @@ import {
 } from '../api'
 import { getLang, t } from '../i18n'
 import { PhoneBack, useSession } from '../app'
-import { LoadError, useToast } from '../components/ui'
+import { Dialog, LoadError, useToast } from '../components/ui'
+import { Seg, Setting, Switch } from '../components/SettingsControls'
 import { LlmConnectionDialog, type LlmConnectionValue } from '../components/LlmConnectionDialog'
 import { LlmProviderIcon } from '../components/LlmProviderIcon'
 import { describeLlmConnection } from '../lib/llmProviders'
 import { markTranslateConfigStale } from '../terminal/thoughtTranslate'
 import { useDeskPages } from '../workbench'
+import { SecurityPolicyRows } from './AdminPhase2'
 import {
   AUX_CONN_KEYS,
+  AUX_THOUGHT_DEFAULT_KEYS,
   DISK_POLL_INTERVAL_MS,
   buildAuxConnSavePayload,
   buildAuxConnTestPayload,
+  buildAuxThoughtDefaultsSavePayload,
   canResetSetting,
   clearFieldError,
   collectPageSettingsChanges,
   draftFromSettings,
+  draftValueForPreset,
   enumOptionLabel,
+  formatAuxThoughtDefaultsSummary,
   formatBytes,
-  formatSettingRange,
+  formatPresetChipLabel,
   formatSettingValue,
   formatUptime,
+  getSettingPresets,
   groupSettings,
   isAuxConnectionKey,
+  isAuxThoughtDefaultKey,
+  isCustomInputVisible,
+  isDifferentFromDefault,
   isSettingControlDisabled,
+  matchesSettingPreset,
   mergeKeysIntoDraft,
   mergeResetIntoDraft,
   mergeStatusOnly,
   settingDesc,
   settingGroupTitle,
+  settingInfoDetails,
   settingLabel,
   settingLockText,
   settingSourceLabel,
@@ -51,6 +74,23 @@ import {
 import { whenText } from './pageText'
 
 const DURATION_UNITS: DurationUnit[] = ['m', 'h', 'd']
+
+function renderGroupIcon(group: string): ReactNode {
+  const p = { size: 16, 'aria-hidden': true as const }
+  switch (group) {
+    case 'aux_llm':
+      return <Sparkles {...p} />
+    case 'storage':
+      return <HardDrive {...p} />
+    case 'sessions':
+      return <Terminal {...p} />
+    case 'security':
+      return <ShieldCheck {...p} />
+    case 'features':
+    default:
+      return <SlidersHorizontal {...p} />
+  }
+}
 
 function SystemStatusPanel({ status, desk }: { status: AdminSystemStatus; desk: boolean }) {
   const versionText = status.commit ? `${status.version} (${status.commit})` : status.version
@@ -151,7 +191,9 @@ function AuxConnectionSummaryRow({
       <div className="admin-sys-info">
         <div className="admin-sys-head">
           <span className="admin-sys-label">{t('admin.sysSettings.auxConn.label')}</span>
-          <span className={'admin-sys-badge is-' + effectiveSource}>{settingSourceLabel(effectiveSource)}</span>
+          {effectiveSource !== 'default' && (
+            <span className={'admin-sys-badge is-' + effectiveSource}>{settingSourceLabel(effectiveSource)}</span>
+          )}
         </div>
         {summary.configured ? (
           <div className="admin-sys-aux-detail">
@@ -190,12 +232,260 @@ function AuxConnectionSummaryRow({
   )
 }
 
+function AuxThoughtDefaultsRow({
+  items,
+  busy,
+  onOpen,
+}: {
+  items: AdminSettingItem[]
+  busy: boolean
+  onOpen: () => void
+}) {
+  if (items.length === 0) return null
+  const sources = items.map((x) => x.source)
+  const effectiveSource: AdminSettingItem['source'] = sources.includes('env')
+    ? 'env'
+    : sources.includes('db')
+      ? 'db'
+      : 'default'
+  const summaryText = formatAuxThoughtDefaultsSummary(items)
+
+  return (
+    <button
+      type="button"
+      className="admin-sys-item admin-sys-nav-row"
+      disabled={busy}
+      onClick={onOpen}
+    >
+      <div className="admin-sys-info">
+        <div className="admin-sys-head">
+          <span className="admin-sys-label">{t('admin.sysSettings.auxDefaults.label')}</span>
+          {effectiveSource !== 'default' && (
+            <span className={'admin-sys-badge is-' + effectiveSource}>{settingSourceLabel(effectiveSource)}</span>
+          )}
+        </div>
+        <p className="admin-sys-desc">{t('admin.sysSettings.auxDefaults.hint')}</p>
+      </div>
+      <div className="admin-sys-nav-trail">
+        {summaryText && <span className="admin-sys-nav-summary">{summaryText}</span>}
+        <ChevronRight size={15} className="chev" aria-hidden="true" />
+      </div>
+    </button>
+  )
+}
+
+function AuxThoughtDefaultsDialog({
+  items,
+  resettingKey,
+  onSave,
+  onReset,
+  onClose,
+}: {
+  items: AdminSettingItem[]
+  resettingKey: string | null
+  onSave: (val: { enabled: boolean; mode: string; lang: string }) => Promise<void>
+  onReset: (key: string) => Promise<void>
+  onClose: () => void
+}) {
+  const byKey = useMemo(() => new Map(items.map((x) => [x.key, x])), [items])
+  const enItem = byKey.get('aux_llm_thought_default_enabled')
+  const modeItem = byKey.get('aux_llm_thought_default_mode')
+  const langItem = byKey.get('aux_llm_thought_default_lang')
+
+  const [enabled, setEnabled] = useState<boolean>(() => Boolean(enItem?.value))
+  const [mode, setMode] = useState<string>(() => String(modeItem?.value ?? 'translate'))
+  const [lang, setLang] = useState<string>(() => String(langItem?.value ?? 'zh-CN'))
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const modeId = useId()
+  const langId = useId()
+
+  // Sync from server when a single item is reset while the dialog is open.
+  const prevServerRef = useRef({
+    en: Boolean(enItem?.value),
+    mode: String(modeItem?.value ?? 'translate'),
+    lang: String(langItem?.value ?? 'zh-CN'),
+  })
+  useEffect(() => {
+    const nextEn = Boolean(enItem?.value)
+    const nextMode = String(modeItem?.value ?? 'translate')
+    const nextLang = String(langItem?.value ?? 'zh-CN')
+    if (nextEn !== prevServerRef.current.en) setEnabled(nextEn)
+    if (nextMode !== prevServerRef.current.mode) setMode(nextMode)
+    if (nextLang !== prevServerRef.current.lang) setLang(nextLang)
+    prevServerRef.current = { en: nextEn, mode: nextMode, lang: nextLang }
+  }, [enItem?.value, modeItem?.value, langItem?.value])
+
+  const pending = useMemo(
+    () => buildAuxThoughtDefaultsSavePayload(items, { enabled, mode, lang }),
+    [items, enabled, mode, lang],
+  )
+  const dirty = Object.keys(pending.values).length > 0
+  const busy = saving || !!resettingKey
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault()
+    if (busy) return
+    if (!dirty) {
+      onClose()
+      return
+    }
+    setSaving(true)
+    setError('')
+    try {
+      await onSave({ enabled, mode, lang })
+      onClose()
+    } catch (err) {
+      setError(errorText(err))
+      setSaving(false)
+    }
+  }
+
+  const renderItemMeta = (item: AdminSettingItem | undefined) => {
+    if (!item) return { badge: undefined, info: undefined, footer: undefined, resetBtn: undefined }
+    const badge =
+      item.source !== 'default' ? (
+        <span className={'admin-sys-badge is-' + item.source}>{settingSourceLabel(item.source)}</span>
+      ) : undefined
+    const infoLines = settingInfoDetails(item)
+    const info = infoLines.length > 0 ? infoLines.join(' · ') : undefined
+    const lockText = settingLockText(item)
+    const showDef = isDifferentFromDefault(item)
+    const footer =
+      showDef || (item.locked && lockText) ? (
+        <>
+          {showDef && (
+            <span className="admin-sys-default-note">
+              {t('admin.sysSettings.defaultShort', { value: formatSettingValue(item, item.default_value) })}
+            </span>
+          )}
+          {item.locked && lockText && (
+            <span className="admin-sys-lock" role="note">
+              <Lock size={12} aria-hidden="true" />
+              <span>{lockText}</span>
+            </span>
+          )}
+        </>
+      ) : undefined
+    const resetBtn = canResetSetting(item, busy) ? (
+      <button
+        type="button"
+        className="btn admin-sys-reset"
+        disabled={busy}
+        onClick={() => void onReset(item.key)}
+      >
+        <RotateCcw size={13} aria-hidden="true" />
+        <span>{t('admin.sysSettings.resetDefault')}</span>
+      </button>
+    ) : undefined
+    return { badge, info, footer, resetBtn }
+  }
+
+  const enMeta = renderItemMeta(enItem)
+  const modeMeta = renderItemMeta(modeItem)
+  const langMeta = renderItemMeta(langItem)
+
+  return (
+    <Dialog
+      title={t('admin.sysSettings.auxDefaults.dialogTitle')}
+      sub={t('admin.sysSettings.auxDefaults.dialogSub')}
+      onClose={() => !busy && onClose()}
+      busy={busy}
+      guard={dirty}
+      sheet
+      icon={<Sparkles size={18} />}
+      className="admin-sys-defaults-dialog"
+    >
+      <form className="form admin-sys-defaults-form" onSubmit={(e) => void submit(e)}>
+        <div className="settings-group">
+          {enItem && (
+            <Switch
+              label={settingLabel(enItem.key)}
+              hint={settingDesc(enItem.key)}
+              badge={enMeta.badge}
+              info={enMeta.info}
+              footer={enMeta.footer}
+              extra={enMeta.resetBtn}
+              checked={enabled}
+              disabled={isSettingControlDisabled(enItem, busy)}
+              onChange={setEnabled}
+            />
+          )}
+          {modeItem && (
+            <Setting
+              label={settingLabel(modeItem.key)}
+              hint={settingDesc(modeItem.key)}
+              badge={modeMeta.badge}
+              info={modeMeta.info}
+              footer={modeMeta.footer}
+              id={modeId}
+            >
+              <div className="admin-sys-inline-ctl">
+                <Seg
+                  labelledBy={modeId}
+                  value={mode}
+                  options={(modeItem.options ?? ['translate', 'summarize']).map((opt) => [
+                    opt,
+                    enumOptionLabel(modeItem, opt),
+                  ])}
+                  onChange={(v) => {
+                    if (!isSettingControlDisabled(modeItem, busy)) setMode(v)
+                  }}
+                />
+                {modeMeta.resetBtn}
+              </div>
+            </Setting>
+          )}
+          {langItem && (
+            <Setting
+              label={settingLabel(langItem.key)}
+              hint={settingDesc(langItem.key)}
+              badge={langMeta.badge}
+              info={langMeta.info}
+              footer={langMeta.footer}
+              labelFor={langId}
+            >
+              <div className="admin-sys-inline-ctl">
+                <select
+                  id={langId}
+                  className="select admin-sys-select"
+                  value={lang}
+                  disabled={isSettingControlDisabled(langItem, busy)}
+                  onChange={(e) => setLang(e.target.value)}
+                >
+                  {(langItem.options ?? ['zh-CN', 'zh-TW', 'en', 'ja', 'ko', 'fr', 'de', 'es']).map((opt) => (
+                    <option key={opt} value={opt}>
+                      {enumOptionLabel(langItem, opt)}
+                    </option>
+                  ))}
+                </select>
+                {langMeta.resetBtn}
+              </div>
+            </Setting>
+          )}
+        </div>
+        {error && <p className="err" role="alert">{error}</p>}
+        <div className="dialog-actions">
+          <button type="button" className="btn" onClick={onClose} disabled={busy}>
+            {t('common.cancel')}
+          </button>
+          <button type="submit" className="btn btn-primary" disabled={busy || !dirty}>
+            {saving ? t('common.saving') : t('common.save')}
+          </button>
+        </div>
+      </form>
+    </Dialog>
+  )
+}
+
 function SettingRow({
   item,
   draftVal,
   error,
   busy,
   resetting,
+  customExpanded,
+  onCustomExpand,
   onChange,
   onReset,
 }: {
@@ -204,16 +494,83 @@ function SettingRow({
   error?: string
   busy: boolean
   resetting: boolean
+  customExpanded: boolean
+  onCustomExpand: (open: boolean) => void
   onChange: (val: SettingDraftValue) => void
   onReset: () => void
 }) {
   const disabled = isSettingControlDisabled(item, busy || resetting)
   const resettable = canResetSetting(item, busy || resetting)
-  const rangeText = formatSettingRange(item)
   const lockText = settingLockText(item)
+  const infoLines = settingInfoDetails(item)
+  const infoContent = infoLines.length > 0 ? infoLines.join(' · ') : undefined
+  const showDefault = isDifferentFromDefault(item)
   const inputId = `sys-setting-${item.key}`
   const unitId = `sys-setting-${item.key}-unit`
   const errId = `sys-setting-${item.key}-err`
+  const customInputRef = useRef<HTMLInputElement>(null)
+
+  const badge =
+    item.source !== 'default' ? (
+      <span className={'admin-sys-badge is-' + item.source}>{settingSourceLabel(item.source)}</span>
+    ) : undefined
+
+  const footer =
+    showDefault || (item.locked && lockText) || error ? (
+      <>
+        {showDefault && (
+          <span className="admin-sys-default-note">
+            {t('admin.sysSettings.defaultShort', { value: formatSettingValue(item, item.default_value) })}
+          </span>
+        )}
+        {item.locked && lockText && (
+          <span className="admin-sys-lock" role="note">
+            <Lock size={12} aria-hidden="true" />
+            <span>{lockText}</span>
+          </span>
+        )}
+        {error && (
+          <span className="field-err admin-sys-err" id={errId} role="alert">
+            {error}
+          </span>
+        )}
+      </>
+    ) : undefined
+
+  const resetButton = resettable ? (
+    <button
+      type="button"
+      className="btn admin-sys-reset"
+      disabled={busy || resetting}
+      onClick={onReset}
+    >
+      <RotateCcw size={13} aria-hidden="true" />
+      <span>{item.type === 'secret' ? t('admin.sysSettings.clearSecret') : t('admin.sysSettings.resetDefault')}</span>
+    </button>
+  ) : null
+
+  if (item.type === 'bool') {
+    return (
+      <Switch
+        id={inputId}
+        itemId={item.key}
+        className={'admin-sys-switch' + (item.locked ? ' is-locked' : '') + (error ? ' has-error' : '')}
+        label={settingLabel(item.key)}
+        hint={settingDesc(item.key)}
+        badge={badge}
+        info={infoContent}
+        footer={footer}
+        extra={resetButton}
+        checked={Boolean(draftVal)}
+        disabled={disabled}
+        onChange={(checked) => onChange(checked)}
+      />
+    )
+  }
+
+  const presets = getSettingPresets(item.key)
+  const matchedPreset = presets ? matchesSettingPreset(item, draftVal) : null
+  const showCustomInput = isCustomInputVisible(item, draftVal, customExpanded)
 
   const durationVal: DurationDraft =
     item.type === 'duration' && typeof draftVal === 'object' && draftVal !== null
@@ -222,180 +579,191 @@ function SettingRow({
   const unitChoices: DurationUnit[] =
     durationVal.unit === 's' ? ['s', ...DURATION_UNITS] : DURATION_UNITS
 
-  const showMeta = item.type !== 'bool' || item.source !== 'default'
+  const focusCustomInput = () => {
+    requestAnimationFrame(() => {
+      customInputRef.current?.focus()
+      customInputRef.current?.select()
+    })
+  }
 
-  return (
-    <div className={'admin-sys-item' + (item.locked ? ' is-locked' : '') + (error ? ' has-error' : '')}>
-      <div className="admin-sys-info">
-        <div className="admin-sys-head">
-          <label className="admin-sys-label" htmlFor={item.type === 'bool' ? undefined : inputId} id={`${inputId}-label`}>
-            {settingLabel(item.key)}
-          </label>
-          {item.source !== 'default' && (
-            <span className={'admin-sys-badge is-' + item.source}>{settingSourceLabel(item.source)}</span>
+  let controlNode: ReactNode
+  if (item.type === 'int' || item.type === 'duration') {
+    const customBox =
+      item.type === 'int' ? (
+        <div className="admin-sys-num-wrap">
+          <input
+            ref={customInputRef}
+            id={inputId}
+            type="number"
+            inputMode="numeric"
+            className="input tnum admin-sys-num"
+            value={typeof draftVal === 'string' ? draftVal : ''}
+            min={item.min}
+            max={item.max}
+            step={1}
+            disabled={disabled}
+            aria-invalid={error ? true : undefined}
+            aria-describedby={error ? errId : undefined}
+            onChange={(e) => onChange(e.target.value)}
+          />
+          {item.unit && (
+            <span className="admin-sys-unit">
+              {t(`admin.sysSettings.unit.${item.unit}` as 'admin.sysSettings.unit.days')}
+            </span>
           )}
         </div>
-        <p className="admin-sys-desc">{settingDesc(item.key)}</p>
-        {showMeta && (
-          <div className="admin-sys-meta">
-            <span>
-              {t('admin.sysSettings.effectiveValue', { value: formatSettingValue(item, item.value) })}
-            </span>
-            {item.source !== 'default' && (
-              <span>
-                {t('admin.sysSettings.defaultValue', { value: formatSettingValue(item, item.default_value) })}
-              </span>
-            )}
-            {rangeText && <span>{rangeText}</span>}
-          </div>
-        )}
-        {item.locked && lockText && (
-          <p className="admin-sys-lock" role="note">
-            <Lock size={13} aria-hidden="true" />
-            <span>{lockText}</span>
-          </p>
-        )}
-        {error && (
-          <p className="field-err admin-sys-err" id={errId} role="alert">
-            {error}
-          </p>
-        )}
-      </div>
-
-      <div className="admin-sys-controls">
-        {item.type === 'bool' ? (
-          <div className="seg admin-sys-seg" role="group" aria-labelledby={`${inputId}-label`}>
-            <button
-              type="button"
-              aria-pressed={Boolean(draftVal)}
-              disabled={disabled}
-              onClick={() => onChange(true)}
-            >
-              {t('admin.sysSettings.turnOn')}
-            </button>
-            <button
-              type="button"
-              aria-pressed={!Boolean(draftVal)}
-              disabled={disabled}
-              onClick={() => onChange(false)}
-            >
-              {t('admin.sysSettings.turnOff')}
-            </button>
-          </div>
-        ) : item.type === 'int' ? (
-          <div className="admin-sys-num-wrap">
-            <input
-              id={inputId}
-              type="number"
-              inputMode="numeric"
-              className="input tnum admin-sys-num"
-              value={typeof draftVal === 'string' ? draftVal : ''}
-              min={item.min}
-              max={item.max}
-              step={1}
-              disabled={disabled}
-              aria-invalid={error ? true : undefined}
-              aria-describedby={error ? errId : undefined}
-              onChange={(e) => onChange(e.target.value)}
-            />
-            {item.unit && (
-              <span className="admin-sys-unit">
-                {t(`admin.sysSettings.unit.${item.unit}` as 'admin.sysSettings.unit.days')}
-              </span>
-            )}
-          </div>
-        ) : item.type === 'duration' ? (
-          <div className="admin-sys-dur-wrap">
-            <input
-              id={inputId}
-              type="number"
-              inputMode="numeric"
-              className="input tnum admin-sys-num"
-              value={durationVal.amount}
-              min={1}
-              step={1}
-              disabled={disabled}
-              aria-invalid={error ? true : undefined}
-              aria-describedby={error ? errId : undefined}
-              onChange={(e) => onChange({ ...durationVal, amount: e.target.value })}
-            />
-            <select
-              id={unitId}
-              className="select admin-sys-unit-select"
-              value={durationVal.unit}
-              disabled={disabled}
-              aria-label={t('admin.sysSettings.durationUnit')}
-              onChange={(e) => onChange({ ...durationVal, unit: e.target.value as DurationUnit })}
-            >
-              {unitChoices.map((u) => (
-                <option key={u} value={u}>
-                  {t(`admin.sysSettings.durUnit.${u}` as 'admin.sysSettings.durUnit.h')}
-                </option>
-              ))}
-            </select>
-          </div>
-        ) : item.type === 'string' ? (
+      ) : (
+        <div className="admin-sys-dur-wrap">
           <input
+            ref={customInputRef}
             id={inputId}
-            type="text"
-            className="input admin-sys-text"
-            value={typeof draftVal === 'string' ? draftVal : ''}
-            autoCapitalize="none"
-            autoCorrect="off"
-            spellCheck={false}
+            type="number"
+            inputMode="numeric"
+            className="input tnum admin-sys-num"
+            value={durationVal.amount}
+            min={1}
+            step={1}
             disabled={disabled}
             aria-invalid={error ? true : undefined}
             aria-describedby={error ? errId : undefined}
-            onChange={(e) => onChange(e.target.value)}
+            onChange={(e) => onChange({ ...durationVal, amount: e.target.value })}
           />
-        ) : item.type === 'secret' ? (
-          <input
-            id={inputId}
-            type="password"
-            className="input admin-sys-text"
-            value={typeof draftVal === 'string' ? draftVal : ''}
-            placeholder={
-              item.value
-                ? t('admin.sysSettings.secretPlaceholderSet')
-                : t('admin.sysSettings.secretPlaceholderUnset')
-            }
-            autoComplete="new-password"
-            disabled={disabled}
-            aria-invalid={error ? true : undefined}
-            aria-describedby={error ? errId : undefined}
-            onChange={(e) => onChange(e.target.value)}
-          />
-        ) : (
           <select
-            id={inputId}
-            className="select admin-sys-select"
-            value={typeof draftVal === 'string' ? draftVal : ''}
+            id={unitId}
+            className="select admin-sys-unit-select"
+            value={durationVal.unit}
             disabled={disabled}
-            aria-invalid={error ? true : undefined}
-            aria-describedby={error ? errId : undefined}
-            onChange={(e) => onChange(e.target.value)}
+            aria-label={t('admin.sysSettings.durationUnit')}
+            onChange={(e) => onChange({ ...durationVal, unit: e.target.value as DurationUnit })}
           >
-            {(item.options ?? ['', 'zh-CN', 'en']).map((opt) => (
-              <option key={opt} value={opt}>
-                {enumOptionLabel(item, opt)}
+            {unitChoices.map((u) => (
+              <option key={u} value={u}>
+                {t(`admin.sysSettings.durUnit.${u}` as 'admin.sysSettings.durUnit.h')}
               </option>
             ))}
           </select>
-        )}
+        </div>
+      )
 
-        {resettable && (
-          <button
-            type="button"
-            className="btn admin-sys-reset"
-            disabled={busy || resetting}
-            onClick={onReset}
-          >
-            <RotateCcw size={13} aria-hidden="true" />
-            <span>{item.type === 'secret' ? t('admin.sysSettings.clearSecret') : t('admin.sysSettings.resetDefault')}</span>
-          </button>
+    controlNode = (
+      <div className="admin-sys-preset-block">
+        {presets && (
+          <div className="admin-sys-presets" role="group" aria-labelledby={`${inputId}-label`}>
+            {presets.map((val) => {
+              const active = matchedPreset === val && !customExpanded
+              return (
+                <button
+                  key={val}
+                  type="button"
+                  className={'preset-chip' + (active ? ' is-active' : '')}
+                  aria-pressed={active}
+                  disabled={disabled}
+                  onClick={() => {
+                    onCustomExpand(false)
+                    onChange(draftValueForPreset(item, val))
+                  }}
+                >
+                  {formatPresetChipLabel(item, val)}
+                </button>
+              )
+            })}
+            <button
+              type="button"
+              className={'preset-chip' + (showCustomInput ? ' is-active' : '')}
+              aria-pressed={showCustomInput}
+              disabled={disabled}
+              onClick={() => {
+                onCustomExpand(true)
+                focusCustomInput()
+              }}
+            >
+              {t('admin.sysSettings.custom')}
+            </button>
+          </div>
         )}
+        {showCustomInput && <div className="admin-sys-custom-row">{customBox}</div>}
+        {resetButton}
       </div>
-    </div>
+    )
+  } else if (item.type === 'string') {
+    controlNode = (
+      <div className="admin-sys-inline-ctl">
+        <input
+          id={inputId}
+          type="text"
+          className="input admin-sys-text"
+          value={typeof draftVal === 'string' ? draftVal : ''}
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellCheck={false}
+          disabled={disabled}
+          aria-invalid={error ? true : undefined}
+          aria-describedby={error ? errId : undefined}
+          onChange={(e) => onChange(e.target.value)}
+        />
+        {resetButton}
+      </div>
+    )
+  } else if (item.type === 'secret') {
+    controlNode = (
+      <div className="admin-sys-inline-ctl">
+        <input
+          id={inputId}
+          type="password"
+          className="input admin-sys-text"
+          value={typeof draftVal === 'string' ? draftVal : ''}
+          placeholder={
+            item.value
+              ? t('admin.sysSettings.secretPlaceholderSet')
+              : t('admin.sysSettings.secretPlaceholderUnset')
+          }
+          autoComplete="new-password"
+          disabled={disabled}
+          aria-invalid={error ? true : undefined}
+          aria-describedby={error ? errId : undefined}
+          onChange={(e) => onChange(e.target.value)}
+        />
+        {resetButton}
+      </div>
+    )
+  } else {
+    controlNode = (
+      <div className="admin-sys-inline-ctl">
+        <select
+          id={inputId}
+          className="select admin-sys-select"
+          value={typeof draftVal === 'string' ? draftVal : ''}
+          disabled={disabled}
+          aria-invalid={error ? true : undefined}
+          aria-describedby={error ? errId : undefined}
+          onChange={(e) => onChange(e.target.value)}
+        >
+          {(item.options ?? ['', 'zh-CN', 'en']).map((opt) => (
+            <option key={opt} value={opt}>
+              {enumOptionLabel(item, opt)}
+            </option>
+          ))}
+        </select>
+        {resetButton}
+      </div>
+    )
+  }
+
+  return (
+    <Setting
+      id={`${inputId}-label`}
+      labelFor={showCustomInput || !presets ? inputId : undefined}
+      itemId={item.key}
+      stack={Boolean(presets)}
+      className={'admin-sys-row' + (item.locked ? ' is-locked' : '') + (error ? ' has-error' : '')}
+      label={settingLabel(item.key)}
+      hint={settingDesc(item.key)}
+      badge={badge}
+      info={infoContent}
+      footer={footer}
+    >
+      {controlNode}
+    </Setting>
   )
 }
 
@@ -405,11 +773,15 @@ export function AdminSystemSettingsPage() {
   const desk = useDeskPages()
   const [data, setData] = useState<AdminSystemSettingsResponse | null>(null)
   const [draft, setDraft] = useState<SettingDraftMap>({})
+  const [customExpanded, setCustomExpanded] = useState<Record<string, boolean>>({})
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
   const [failed, setFailed] = useState(false)
   const [saving, setSaving] = useState(false)
   const [resettingKey, setResettingKey] = useState<string | null>(null)
   const [auxDialogOpen, setAuxDialogOpen] = useState(false)
+  const [defaultsDialogOpen, setDefaultsDialogOpen] = useState(false)
+  const [securityDialog, setSecurityDialog] = useState<ReactNode>(null)
+  const scrolledHashRef = useRef(false)
 
   const syncBootFromSettings = useCallback(
     (items: AdminSettingItem[]) => {
@@ -440,6 +812,7 @@ export function AdminSystemSettingsPage() {
   const applyResponse = useCallback((res: AdminSystemSettingsResponse) => {
     setData(res)
     setDraft(draftFromSettings(res.settings))
+    setCustomExpanded({})
     setFieldErrors({})
     setFailed(false)
   }, [])
@@ -454,6 +827,20 @@ export function AdminSystemSettingsPage() {
   useEffect(() => {
     load()
   }, [load])
+
+  // Support deep links like /admin/settings#security or /admin/settings#features.
+  useEffect(() => {
+    if (!data || scrolledHashRef.current) return
+    const hash = window.location.hash.replace(/^#/, '')
+    if (!hash) return
+    scrolledHashRef.current = true
+    const target =
+      document.getElementById(`sys-group-${hash}`) ??
+      document.getElementById(hash)
+    if (target) {
+      requestAnimationFrame(() => target.scrollIntoView({ behavior: 'smooth', block: 'start' }))
+    }
+  }, [data])
 
   const pollingDisk = shouldPollDiskStatus(data?.status)
   useEffect(() => {
@@ -493,6 +880,10 @@ export function AdminSystemSettingsPage() {
   const auxUrlItem = byKey.get('aux_llm_base_url')
   const auxModelItem = byKey.get('aux_llm_model')
   const auxKeyItem = byKey.get('aux_llm_api_key')
+  const auxThoughtDefaultItems = useMemo(
+    () => (data?.settings ?? []).filter((x) => isAuxThoughtDefaultKey(x.key)),
+    [data],
+  )
 
   const setDraftValue = (key: string, val: SettingDraftValue) => {
     setDraft((prev) => ({ ...prev, [key]: val }))
@@ -502,6 +893,13 @@ export function AdminSystemSettingsPage() {
       delete next[key]
       return next
     })
+  }
+
+  const handleDiscard = () => {
+    if (!data || saving || resettingKey) return
+    setDraft(draftFromSettings(data.settings))
+    setCustomExpanded({})
+    setFieldErrors({})
   }
 
   const handleSave = async (e?: FormEvent) => {
@@ -545,6 +943,12 @@ export function AdminSystemSettingsPage() {
       const updated = await api<AdminSystemSettingsResponse>('DELETE', '/api/admin/settings/' + encodeURIComponent(key))
       setData(updated)
       setDraft((prev) => mergeResetIntoDraft(prev, updated.settings, key))
+      setCustomExpanded((prev) => {
+        if (!(key in prev)) return prev
+        const next = { ...prev }
+        delete next[key]
+        return next
+      })
       setFieldErrors((prev) => clearFieldError(prev, key))
       setFailed(false)
       syncBootFromSettings(updated.settings)
@@ -583,6 +987,30 @@ export function AdminSystemSettingsPage() {
     toast(t('settings.saved'))
   }
 
+  // Save ONLY the 3 new-user thinking default keys atomically without touching
+  // unsaved edits on any other settings on the page.
+  const handleAuxDefaultsSave = async (val: { enabled: boolean; mode: string; lang: string }) => {
+    if (!data) return
+    const { values, errors } = buildAuxThoughtDefaultsSavePayload(data.settings, val)
+    const firstErr = Object.values(errors)[0]
+    if (firstErr) {
+      throw new Error(firstErr)
+    }
+    if (Object.keys(values).length === 0) {
+      return
+    }
+    const updated = await api<AdminSystemSettingsResponse>('PUT', '/api/admin/settings', { values })
+    setData(updated)
+    setDraft((prev) => mergeKeysIntoDraft(prev, updated.settings, AUX_THOUGHT_DEFAULT_KEYS))
+    setFieldErrors((prev) => {
+      let next = prev
+      for (const k of AUX_THOUGHT_DEFAULT_KEYS) next = clearFieldError(next, k)
+      return next
+    })
+    markTranslateConfigStale({ broadcast: true })
+    toast(t('settings.saved'))
+  }
+
   const handleAuxConnTest = async (val: LlmConnectionValue) => {
     if (!data) throw new Error(t('llm.conn.needUrlAndModel'))
     const { canTest, payload } = buildAuxConnTestPayload(data.settings, draft, val)
@@ -607,18 +1035,6 @@ export function AdminSystemSettingsPage() {
     return (res.models ?? []).map((m) => m.id)
   }
 
-  const saveButton = (
-    <button
-      type="submit"
-      form="admin-sys-settings-form"
-      className={desk ? 'btn btn-primary desk-btn' : 'btn btn-primary'}
-      disabled={!data || saving || !!resettingKey || !hasChanges}
-    >
-      <Save size={15} aria-hidden="true" />
-      <span>{saving ? t('common.saving') : t('common.save')}</span>
-    </button>
-  )
-
   const body =
     data === null && failed ? (
       <div className={desk ? 'admin-desk-body' : undefined}>
@@ -632,19 +1048,19 @@ export function AdminSystemSettingsPage() {
         <form id="admin-sys-settings-form" className="admin-sys-form" onSubmit={(e) => void handleSave(e)} noValidate>
           <p className="admin-sys-note">{t('admin.sysSettings.hotReloadNote')}</p>
           {groups.map((g) => {
-            const visibleItems = g.group === 'aux_llm' ? g.items.filter((x) => !isAuxConnectionKey(x.key)) : g.items
+            const visibleItems =
+              g.group === 'aux_llm'
+                ? g.items.filter((x) => !isAuxConnectionKey(x.key) && !isAuxThoughtDefaultKey(x.key))
+                : g.items
             return (
               <section
                 key={g.group}
+                id={`sys-section-${g.group}`}
                 className={desk ? 'admin-sys-section admin-sys-group' : 'section admin-section admin-sys-group'}
                 aria-labelledby={`sys-group-${g.group}`}
               >
                 <div className="admin-section-head">
-                  {g.group === 'aux_llm' ? (
-                    <Sparkles size={16} aria-hidden="true" />
-                  ) : (
-                    <SlidersHorizontal size={16} aria-hidden="true" />
-                  )}
+                  {renderGroupIcon(g.group)}
                   <h2 id={`sys-group-${g.group}`}>{settingGroupTitle(g.group)}</h2>
                 </div>
                 <div className="admin-sys-list">
@@ -665,22 +1081,53 @@ export function AdminSystemSettingsPage() {
                       error={fieldErrors[item.key]}
                       busy={saving}
                       resetting={resettingKey === item.key}
+                      customExpanded={Boolean(customExpanded[item.key])}
+                      onCustomExpand={(open) => setCustomExpanded((prev) => ({ ...prev, [item.key]: open }))}
                       onChange={(val) => setDraftValue(item.key, val)}
                       onReset={() => void handleReset(item.key)}
                     />
                   ))}
+                  {g.group === 'aux_llm' && (
+                    <AuxThoughtDefaultsRow
+                      items={auxThoughtDefaultItems}
+                      busy={saving || !!resettingKey}
+                      onOpen={() => setDefaultsDialogOpen(true)}
+                    />
+                  )}
+                  {g.group === 'security' && <SecurityPolicyRows onDialog={setSecurityDialog} />}
                 </div>
               </section>
             )
           })}
-          <div className="admin-sys-footer">
-            {hasChanges && (
-              <span className="admin-sys-dirty">{t('admin.sysSettings.unsavedCount', { n: pending.dirtyKeys.length })}</span>
-            )}
-            <div className="spacer" />
-            {saveButton}
-          </div>
+
+          {hasChanges && (
+            <div className="admin-sys-savebar" role="region" aria-label={t('admin.sysSettings.unsavedCount', { n: pending.dirtyKeys.length })}>
+              <span className="admin-sys-dirty" role="status">
+                {t('admin.sysSettings.unsavedCount', { n: pending.dirtyKeys.length })}
+              </span>
+              <div className="spacer" />
+              <div className="admin-sys-savebar-acts">
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={saving || !!resettingKey}
+                  onClick={handleDiscard}
+                >
+                  {t('admin.sysSettings.discard')}
+                </button>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={saving || !!resettingKey}
+                >
+                  <Save size={15} aria-hidden="true" />
+                  <span>{saving ? t('common.saving') : t('common.save')}</span>
+                </button>
+              </div>
+            </div>
+          )}
         </form>
+
         {auxDialogOpen && (
           <LlmConnectionDialog
             scope="admin"
@@ -703,6 +1150,18 @@ export function AdminSystemSettingsPage() {
             onClose={() => setAuxDialogOpen(false)}
           />
         )}
+
+        {defaultsDialogOpen && (
+          <AuxThoughtDefaultsDialog
+            items={auxThoughtDefaultItems}
+            resettingKey={resettingKey}
+            onSave={handleAuxDefaultsSave}
+            onReset={handleReset}
+            onClose={() => setDefaultsDialogOpen(false)}
+          />
+        )}
+
+        {securityDialog}
       </div>
     )
 
@@ -712,11 +1171,6 @@ export function AdminSystemSettingsPage() {
         <div className="desk-bar admin-sys-bar">
           <div className="admin-sys-bar-inner">
             <h1>{t('admin.sysSettings.title')}</h1>
-            <div className="spacer" />
-            {hasChanges && (
-              <span className="admin-sys-dirty">{t('admin.sysSettings.unsavedCount', { n: pending.dirtyKeys.length })}</span>
-            )}
-            {saveButton}
           </div>
         </div>
         <div className="desk-scroll">{body}</div>
@@ -729,8 +1183,6 @@ export function AdminSystemSettingsPage() {
       <div className="page-head">
         <PhoneBack />
         <h1>{t('admin.sysSettings.title')}</h1>
-        <div className="spacer" />
-        {saveButton}
       </div>
       {body}
     </main>

@@ -167,8 +167,12 @@ const ALL_KEYS = [
   assert.equal(logic.canResetSetting(editableDB, false), true)
   assert.equal(logic.canResetSetting(editableDB, true), false)
 
-  assert.ok(logic.settingLockText(envLocked).includes('由部署配置决定') && logic.settingLockText(envLocked).includes('CORRAL_UPLOAD_MAX_MB'))
+  assert.ok(logic.settingLockText(envLocked).includes('由部署配置锁定') && !logic.settingLockText(envLocked).includes('CORRAL_UPLOAD_MAX_MB'), 'main lock copy is concise and hides raw env var name')
+  assert.ok(logic.settingInfoDetails(envLocked).some((line) => line.includes('CORRAL_UPLOAD_MAX_MB')), 'env var name is placed inside InfoTip details')
+  assert.ok(logic.settingInfoDetails(envLocked).some((line) => line.includes('1') && line.includes('10240')), 'range is placed inside InfoTip details')
   assert.ok(logic.settingLockText(restartLocked).includes('重启'))
+  assert.ok(!logic.settingLockText(restartLocked).includes('CORRAL_FORWARD_DOMAIN'), 'restart lock main copy hides raw env var name')
+  assert.ok(logic.settingInfoDetails(restartLocked).some((line) => line.includes('CORRAL_FORWARD_DOMAIN')), 'restart lock InfoTip carries env details')
 
   const items = [envLocked, restartLocked, editableDB]
   const draft = { upload_max_mb: '999', code_server: true, recording_days: '90' }
@@ -796,6 +800,142 @@ const ALL_KEYS = [
   assert.equal(providers.resolveProviderForUrlInput('http://localhost:11434/v1', 'user'), 'custom')
   assert.equal(providers.resolveProviderForUrlInput('', 'admin'), 'custom')
   assert.ok(dlgSrc.includes('resolveProviderForUrlInput(nextUrl, scope)'), 'URL input onChange live-updates selected provider')
+}
+
+// 14. Phase 2B: 5 merged groups, new-user defaults dialog, presets + custom toggle,
+//     sticky save bar + discard, security policy move, single-writer corrald, HostEdit presets, hook hints.
+{
+  i18n.setLang('zh-CN')
+
+  // 14a. 5 merged groups and unified helper-daemon terminology.
+  assert.deepEqual([...logic.SETTING_GROUP_ORDER], ['aux_llm', 'storage', 'sessions', 'security', 'features'])
+  assert.equal(i18n.t('admin.sysSettings.group.aux_llm'), '辅助模型')
+  assert.equal(i18n.t('admin.sysSettings.group.storage'), '存储与录像')
+  assert.equal(i18n.t('admin.sysSettings.group.sessions'), '会话与连接')
+  assert.equal(i18n.t('admin.sysSettings.group.security'), '安全与登录')
+  assert.equal(i18n.t('admin.sysSettings.group.features'), '功能与默认项')
+  assert.equal(i18n.t('admin.sysSettings.item.corrald_enabled.label').includes('主机组件'), false)
+  assert.equal(i18n.t('admin.sysSettings.item.corrald_enabled.desc').includes('主机组件'), false)
+  assert.equal(i18n.t('admin.sysSettings.status.corrald').includes('主机组件'), false)
+  assert.ok(i18n.t('admin.sysSettings.item.corrald_enabled.label').includes('辅助进程'))
+  assert.ok(i18n.t('admin.sysSettings.status.corrald').includes('辅助进程'))
+
+  const sampleAll = [
+    { key: 'aux_llm_base_url', env: 'CORRAL_AUX_LLM_BASE_URL', group: 'aux_llm', type: 'string', value: '', default_value: '', source: 'default', locked: false },
+    { key: 'aux_llm_allow_user', env: 'CORRAL_AUX_LLM_ALLOW_USER', group: 'aux_llm', type: 'bool', value: true, default_value: true, source: 'default', locked: false },
+    { key: 'aux_llm_thought_default_enabled', env: 'CORRAL_AUX_LLM_THOUGHT_DEFAULT_ENABLED', group: 'aux_llm', type: 'bool', value: false, default_value: false, source: 'default', locked: false },
+    { key: 'aux_llm_thought_default_mode', env: 'CORRAL_AUX_LLM_THOUGHT_DEFAULT_MODE', group: 'aux_llm', type: 'enum', options: ['translate', 'summarize'], value: 'translate', default_value: 'translate', source: 'default', locked: false },
+    { key: 'aux_llm_thought_default_lang', env: 'CORRAL_AUX_LLM_THOUGHT_DEFAULT_LANG', group: 'aux_llm', type: 'enum', options: ['zh-CN', 'en'], value: 'zh-CN', default_value: 'zh-CN', source: 'default', locked: false },
+    { key: 'recording', env: 'CORRAL_RECORDING', group: 'recording', type: 'bool', value: false, default_value: false, source: 'default', locked: false },
+    { key: 'recording_days', env: 'CORRAL_RECORDING_DAYS', group: 'recording', type: 'int', unit: 'days', value: 30, default_value: 30, min: 1, max: 3650, source: 'default', locked: false },
+    { key: 'recording_max_mb', env: 'CORRAL_RECORDING_MAX_MB', group: 'recording', type: 'int', unit: 'mb', value: 200, default_value: 200, min: 1, max: 100000, source: 'default', locked: false },
+    { key: 'upload_max_mb', env: 'CORRAL_UPLOAD_MAX_MB', group: 'files', type: 'int', unit: 'mb', value: 100, default_value: 100, min: 1, max: 10240, source: 'default', locked: false },
+    { key: 'max_sessions_per_user', env: 'CORRAL_MAX_SESSIONS_PER_USER', group: 'sessions', type: 'int', unit: 'sessions', value: 20, default_value: 20, min: 1, max: 1000, source: 'default', locked: false },
+    { key: 'ssh_max_sessions', env: 'CORRAL_SSH_MAX_SESSIONS', group: 'sessions', type: 'int', unit: 'sessions', value: 9, default_value: 9, min: 4, max: 1000, source: 'default', locked: false },
+    { key: 'detach_timeout', env: 'CORRAL_DETACH_TIMEOUT', group: 'sessions', type: 'duration', value: 86400, default_value: 86400, min: 60, max: 2592000, source: 'default', locked: false },
+    { key: 'login_idle_timeout', env: 'CORRAL_LOGIN_IDLE_TIMEOUT', group: 'auth', type: 'duration', value: 604800, default_value: 604800, min: 300, max: 31536000, source: 'default', locked: false },
+    { key: 'login_max_age', env: 'CORRAL_LOGIN_MAX_AGE', group: 'auth', type: 'duration', value: 2592000, default_value: 2592000, min: 300, max: 31536000, source: 'default', locked: false },
+    { key: 'default_language', env: 'CORRAL_DEFAULT_LANGUAGE', group: 'general', type: 'enum', options: ['', 'zh-CN', 'en'], value: '', default_value: '', source: 'default', locked: false },
+    { key: 'code_server', env: 'CORRAL_CODE_SERVER', group: 'features', type: 'bool', value: false, default_value: false, source: 'default', locked: false },
+    { key: 'corrald_enabled', env: 'CORRAL_CORRALD_DISABLED', group: 'features', type: 'bool', value: true, default_value: true, source: 'default', locked: false },
+  ]
+  const mergedGroups = logic.groupSettings(sampleAll)
+  assert.deepEqual(
+    mergedGroups.map((g) => g.group),
+    ['aux_llm', 'storage', 'sessions', 'security', 'features'],
+    'backend groups merge into 5 canonical UI groups',
+  )
+  assert.deepEqual(
+    mergedGroups.find((g) => g.group === 'storage').items.map((x) => x.key),
+    ['recording', 'recording_days', 'recording_max_mb', 'upload_max_mb'],
+  )
+  assert.deepEqual(
+    mergedGroups.find((g) => g.group === 'features').items.map((x) => x.key),
+    ['code_server', 'corrald_enabled', 'default_language'],
+  )
+
+  // 14b. New-user thinking defaults dialog helpers.
+  assert.equal(logic.formatAuxThoughtDefaultsSummary(sampleAll), '默认关闭 · 逐句直译 · 简体中文')
+  const defaultsPatch = logic.buildAuxThoughtDefaultsSavePayload(sampleAll, {
+    enabled: true,
+    mode: 'summarize',
+    lang: 'zh-CN',
+  })
+  assert.deepEqual(defaultsPatch.errors, {})
+  assert.deepEqual(defaultsPatch.values, {
+    aux_llm_thought_default_enabled: true,
+    aux_llm_thought_default_mode: 'summarize',
+  })
+  const pageChangesIgnoreDefaults = logic.collectPageSettingsChanges(sampleAll, {
+    ...logic.draftFromSettings(sampleAll),
+    aux_llm_thought_default_enabled: true,
+    upload_max_mb: '500',
+  })
+  assert.deepEqual(pageChangesIgnoreDefaults.dirtyKeys, ['upload_max_mb'])
+
+  // 14c. Preset chips: exact values, within backend bounds, exact save format, and custom input toggling.
+  const expectedPresets = {
+    recording_days: [7, 30, 90, 180, 365],
+    recording_max_mb: [50, 200, 500, 1024],
+    upload_max_mb: [10, 50, 100, 500, 1024],
+    max_sessions_per_user: [5, 10, 20, 50],
+    ssh_max_sessions: [9, 20, 50],
+    detach_timeout: [3600, 28800, 86400, 259200, 604800],
+    login_idle_timeout: [86400, 604800, 1209600, 2592000],
+    login_max_age: [604800, 2592000, 7776000, 15552000],
+  }
+  const byKeyAll = new Map(sampleAll.map((x) => [x.key, x]))
+  for (const [key, expected] of Object.entries(expectedPresets)) {
+    const item = byKeyAll.get(key)
+    const presets = logic.getSettingPresets(key)
+    assert.deepEqual([...presets], expected, `presets for ${key} match spec`)
+    for (const val of presets) {
+      assert.ok(val >= item.min && val <= item.max, `preset ${val} for ${key} within [${item.min}, ${item.max}]`)
+      const draftVal = logic.draftValueForPreset(item, val)
+      const validated = logic.validateSettingDraft(item, draftVal)
+      assert.deepEqual(validated, { ok: true, value: val }, `preset ${val} for ${key} round-trips to exact save format`)
+      assert.equal(logic.matchesSettingPreset(item, draftVal), val)
+      assert.equal(logic.isCustomInputVisible(item, draftVal, false), false, `preset ${val} hides custom input by default`)
+      assert.equal(logic.isCustomInputVisible(item, draftVal, true), true, `clicking Custom expands custom input for ${key}`)
+    }
+  }
+  // detach_timeout=86400 matches preset whether decomposed as 1d or 24h, and displays as 24 小时.
+  const detachItem = byKeyAll.get('detach_timeout')
+  assert.equal(logic.matchesSettingPreset(detachItem, { amount: '1', unit: 'd' }), 86400)
+  assert.equal(logic.matchesSettingPreset(detachItem, { amount: '24', unit: 'h' }), 86400)
+  assert.equal(logic.formatPresetChipLabel(detachItem, 86400), '24 小时')
+  assert.equal(logic.isCustomInputVisible(detachItem, { amount: '12', unit: 'h' }, false), true, 'non-preset duration immediately shows custom input')
+  const daysItem = byKeyAll.get('recording_days')
+  assert.equal(logic.isCustomInputVisible(daysItem, '45', false), true, 'non-preset integer immediately shows custom input')
+
+  // 14d. Diff-from-default display rule.
+  assert.equal(logic.isDifferentFromDefault(daysItem), false)
+  assert.equal(logic.isDifferentFromDefault({ ...daysItem, value: 90, source: 'db' }), true)
+
+  // 14e. Source wiring checks: Switch for bools, distinct group icons, sticky savebar + discard,
+  //      security policy in System Settings with confirm dialog, single-writer corrald, HostEdit presets, hook InfoTip.
+  const adminSysSrc = readFileSync(fileURLToPath(new URL('../src/pages/AdminSystemSettings.tsx', import.meta.url)), 'utf8')
+  const adminUsersSrc = readFileSync(fileURLToPath(new URL('../src/pages/Admin.tsx', import.meta.url)), 'utf8')
+  const adminPhase2Src = readFileSync(fileURLToPath(new URL('../src/pages/AdminPhase2.tsx', import.meta.url)), 'utf8')
+  const hostEditSrc = readFileSync(fileURLToPath(new URL('../src/pages/HostEdit.tsx', import.meta.url)), 'utf8')
+  const askHookSrc = readFileSync(fileURLToPath(new URL('../src/terminal/askHook.tsx', import.meta.url)), 'utf8')
+
+  assert.ok(adminSysSrc.includes("from '../components/SettingsControls'") && adminSysSrc.includes('<Switch'), 'AdminSystemSettings uses shared Switch for booleans')
+  assert.ok(!adminSysSrc.includes('admin.sysSettings.range.bool'), 'no redundant boolean options copy')
+  assert.ok(adminSysSrc.includes('<HardDrive') && adminSysSrc.includes('<Terminal') && adminSysSrc.includes('<ShieldCheck') && adminSysSrc.includes('<Sparkles'), 'each settings group has a distinct lucide icon')
+  assert.ok(adminSysSrc.includes('AuxThoughtDefaultsDialog') && adminSysSrc.includes('AuxThoughtDefaultsRow'), 'new-user defaults moved into dialog')
+  assert.ok(adminSysSrc.includes('admin-sys-savebar') && adminSysSrc.includes('handleDiscard') && adminSysSrc.includes('admin.sysSettings.discard'), 'sticky savebar shows unsaved count + Discard + Save')
+  assert.ok(adminSysSrc.includes('<SecurityPolicyRows onDialog={setSecurityDialog} />'), 'security policy rows embedded in System Settings security group')
+  assert.ok(adminPhase2Src.includes('ForbidPasswordConfirmDialog') && adminPhase2Src.includes('/api/admin/security-policy'), 'security policy keeps existing API and forbid-password confirm dialog')
+
+  assert.equal(adminUsersSrc.includes('setAdminCorraldPolicy'), false, 'Users page must not write corrald policy (single writer in System Settings)')
+  assert.ok(adminUsersSrc.includes('/admin/settings#features') && adminUsersSrc.includes('/admin/settings#security'), 'Users page links to System Settings for helper daemon and security policy')
+  assert.equal(adminUsersSrc.includes('<SecurityPolicyPanel'), false, 'Users page no longer renders editable SecurityPolicyPanel')
+
+  assert.ok(hostEditSrc.includes("HOST_PORT_PRESETS = ['22', '2222']") && hostEditSrc.includes("HOST_USERNAME_PRESETS = ['root', 'ubuntu', 'ec2-user', 'debian']"), 'HostEdit provides port and username quick-select presets')
+  assert.ok(askHookSrc.includes('InfoTipButton') && askHookSrc.includes('askHook.rowHintInfo') && askHookSrc.includes('bellHook.rowHintInfo'), 'askHook and bellHook move long explanations into InfoTip')
+  assert.ok([...i18n.t('askHook.rowHint')].length <= 45, `askHook.rowHint concise: ${i18n.t('askHook.rowHint')}`)
+  assert.ok([...i18n.t('bellHook.rowHint')].length <= 45, `bellHook.rowHint concise: ${i18n.t('bellHook.rowHint')}`)
 }
 
 console.log('admin system settings: all tests passed')
