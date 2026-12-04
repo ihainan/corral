@@ -256,6 +256,7 @@ export interface LlmConnectionSummary {
   providerName: string
   model: string
   host: string
+  isDefaultUrl: boolean
 }
 
 export function describeLlmConnection(opts: {
@@ -277,16 +278,19 @@ export function describeLlmConnection(opts: {
       providerName: '',
       model,
       host,
+      isDefaultUrl: false,
     }
   }
   const preset = inferLlmProviderFromUrl(baseUrl, opts.scope, opts.presets)
   if (preset) {
+    const isDefaultUrl = normalizeLlmBaseUrl(baseUrl) === normalizeLlmBaseUrl(preset.baseUrl)
     return {
       configured: true,
       providerId: preset.id,
       providerName: llmProviderName(preset, opts.lang),
       model,
       host,
+      isDefaultUrl,
     }
   }
   return {
@@ -295,6 +299,7 @@ export function describeLlmConnection(opts: {
     providerName: opts.customLabel,
     model,
     host,
+    isDefaultUrl: false,
   }
 }
 

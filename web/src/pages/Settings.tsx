@@ -69,7 +69,7 @@ import { rememberSettingsScroll, signOut, takeSettingsScroll, useSession } from 
 import { Confirm, Dialog, Field, isCoarse, LoadError, useToast } from '../components/ui'
 import { InfoTip, Seg, Setting, SettingNavRow, Switch } from '../components/SettingsControls'
 import { LlmConnectionDialog, type LlmConnectionValue } from '../components/LlmConnectionDialog'
-import { LlmProviderIcon } from '../components/LlmProviderIcon'
+import { ConnectionSummary } from '../components/ConnectionSummary'
 import { SPEECH_PROVIDER_PRESETS, describeLlmConnection } from '../lib/llmProviders'
 import { AppLink } from '../components/AppLink'
 import { isPlainPrimaryClick } from '../linkPolicy'
@@ -526,22 +526,7 @@ function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
             icon={<Plug {...ROW_ICON} />}
             hint={
               personalSummary.configured ? (
-                <span className="user-aux-summary">
-                  <span className="user-aux-provider">
-                    <LlmProviderIcon provider={personalSummary.providerId} size={14} />
-                    <span>{personalSummary.providerName}</span>
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span className="mono">{personalSummary.model}</span>
-                  {personalSummary.host && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span className="mono">{personalSummary.host}</span>
-                    </>
-                  )}
-                  <span aria-hidden="true">·</span>
-                  <span>{config?.has_key ? t('llm.conn.keyStatusSet') : t('llm.conn.keyStatusUnset')}</span>
-                </span>
+                <ConnectionSummary summary={personalSummary} hasKey={Boolean(config?.has_key)} />
               ) : (
                 t('settings.translateUserConnUnset')
               )
@@ -829,22 +814,7 @@ function SpeechSubpage() {
               itemId="speechSource"
               hint={
                 personalSummary.configured ? (
-                  <span className="user-aux-summary">
-                    <span className="user-aux-provider">
-                      <LlmProviderIcon provider={personalSummary.providerId} size={14} />
-                      <span>{personalSummary.providerName}</span>
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span className="mono">{personalSummary.model}</span>
-                    {personalSummary.host && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span className="mono">{personalSummary.host}</span>
-                      </>
-                    )}
-                    <span aria-hidden="true">·</span>
-                    <span>{config.has_key ? t('llm.conn.keyStatusSet') : t('llm.conn.keyStatusUnset')}</span>
-                  </span>
+                  <ConnectionSummary summary={personalSummary} hasKey={Boolean(config.has_key)} />
                 ) : (
                   t('settings.speech.userConnUnset')
                 )

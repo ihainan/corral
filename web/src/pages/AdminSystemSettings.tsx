@@ -26,7 +26,7 @@ import { PhoneBack, useSession } from '../app'
 import { Dialog, LoadError, useToast } from '../components/ui'
 import { Seg, Setting, Switch } from '../components/SettingsControls'
 import { LlmConnectionDialog, type LlmConnectionValue } from '../components/LlmConnectionDialog'
-import { LlmProviderIcon } from '../components/LlmProviderIcon'
+import { ConnectionSummary } from '../components/ConnectionSummary'
 import { SPEECH_PROVIDER_PRESETS, describeLlmConnection } from '../lib/llmProviders'
 import { markTranslateConfigStale } from '../terminal/thoughtTranslate'
 import { refreshSpeechConfig } from '../speech/api'
@@ -191,11 +191,6 @@ function AuxConnectionSummaryRow({
       : 'default'
 
   const allLocked = Boolean(urlItem?.locked && modelItem?.locked && keyItem?.locked)
-  const keyText = keySet
-    ? keyHint
-      ? t('llm.conn.keyStatusSetHint', { hint: keyHint })
-      : t('llm.conn.keyStatusSet')
-    : t('llm.conn.keyStatusUnset')
 
   return (
     <div className={'admin-sys-item admin-sys-aux-summary' + (allLocked ? ' is-locked' : '')}>
@@ -207,22 +202,7 @@ function AuxConnectionSummaryRow({
           )}
         </div>
         {summary.configured ? (
-          <div className="admin-sys-aux-detail">
-            <span className="admin-sys-aux-provider">
-              <LlmProviderIcon provider={summary.providerId} size={16} />
-              <span>{summary.providerName}</span>
-            </span>
-            <span className="admin-sys-aux-sep" aria-hidden="true">·</span>
-            <span className="admin-sys-aux-model mono">{summary.model}</span>
-            {summary.host && (
-              <>
-                <span className="admin-sys-aux-sep" aria-hidden="true">·</span>
-                <span className="admin-sys-aux-host mono">{summary.host}</span>
-              </>
-            )}
-            <span className="admin-sys-aux-sep" aria-hidden="true">·</span>
-            <span className="admin-sys-aux-key">{keyText}</span>
-          </div>
+          <ConnectionSummary summary={summary} hasKey={keySet} keyHint={keyHint} />
         ) : (
           <p className="admin-sys-desc">
             {t('llm.conn.unconfigured')} · {t('admin.sysSettings.auxConn.unsetHint')}
@@ -278,11 +258,6 @@ function SpeechConnectionSummaryRow({
       : 'default'
 
   const allLocked = Boolean(urlItem?.locked && modelItem?.locked && keyItem?.locked)
-  const keyText = keySet
-    ? keyHint
-      ? t('llm.conn.keyStatusSetHint', { hint: keyHint })
-      : t('llm.conn.keyStatusSet')
-    : t('llm.conn.keyStatusUnset')
 
   return (
     <div className={'admin-sys-item admin-sys-aux-summary' + (allLocked ? ' is-locked' : '')}>
@@ -294,22 +269,7 @@ function SpeechConnectionSummaryRow({
           )}
         </div>
         {summary.configured ? (
-          <div className="admin-sys-aux-detail">
-            <span className="admin-sys-aux-provider">
-              <LlmProviderIcon provider={summary.providerId} size={16} />
-              <span>{summary.providerName}</span>
-            </span>
-            <span className="admin-sys-aux-sep" aria-hidden="true">·</span>
-            <span className="admin-sys-aux-model mono">{summary.model}</span>
-            {summary.host && (
-              <>
-                <span className="admin-sys-aux-sep" aria-hidden="true">·</span>
-                <span className="admin-sys-aux-host mono">{summary.host}</span>
-              </>
-            )}
-            <span className="admin-sys-aux-sep" aria-hidden="true">·</span>
-            <span className="admin-sys-aux-key">{keyText}</span>
-          </div>
+          <ConnectionSummary summary={summary} hasKey={keySet} keyHint={keyHint} />
         ) : (
           <p className="admin-sys-desc">
             {t('llm.conn.unconfigured')} · {t('admin.sysSettings.speechConn.unsetHint')}

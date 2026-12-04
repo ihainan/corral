@@ -1060,10 +1060,12 @@ label.setting { cursor: pointer; }
   .setting:has(.scheme-btn),
   .setting.webhook-bark-row,
   .setting.speech-org-row,
+  .setting:has(.speech-conn-acts),
   .setting:has(.setting-control > :nth-child(2)) { flex-direction: column; align-items: stretch; gap: 8px; }
   .setting:has(.scheme-btn) > .setting-control,
   .setting.webhook-bark-row > .setting-control,
   .setting.speech-org-row > .setting-control,
+  .setting:has(.speech-conn-acts) > .setting-control,
   .setting:has(.setting-control > :nth-child(2)) > .setting-control { align-self: stretch; width: 100%; flex-wrap: wrap; justify-content: flex-start; }
   .setting:has(.scheme-btn) .scheme-btn { width: 100%; justify-content: space-between; }
   .setting:has(.seg):not(:has(.setting-label .hint)) .seg button { padding: 0 10px; }
@@ -1954,13 +1956,6 @@ details.adv > .form { margin-top: 16px; }
 .sm-body .notices { margin: 0; font-size: var(--fs-note); line-height: var(--lh-note); }
 .sm-sec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 24px; padding-top: 2px; }
 .sm-sec-head > h2 { margin: 0; font-size: var(--fs-ui); line-height: var(--lh-ui); font-weight: 600; color: var(--fg); }
-.user-aux-summary {
-  display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px 6px;
-  font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-2);
-}
-.user-aux-provider {
-  display: inline-flex; align-items: center; gap: 6px; font-weight: 500; color: var(--fg);
-}
 .user-aux-edit-btn { flex: none; white-space: nowrap; }
 @media (pointer: coarse) {
   .user-aux-edit-btn { min-height: 44px; min-width: 44px; }
@@ -3646,18 +3641,6 @@ details.adv > .form { margin-top: 16px; }
 .admin-sys-lock svg { flex: none; margin-top: 2px; }
 .admin-sys-err { margin: 2px 0 0; overflow-wrap: anywhere; }
 
-.admin-sys-aux-detail {
-  display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin-top: 2px;
-  font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--fg-2);
-  min-width: 0;
-}
-.admin-sys-aux-provider {
-  display: inline-flex; align-items: center; gap: 6px; font-weight: 500; color: var(--fg);
-}
-.admin-sys-aux-model { color: var(--fg); overflow-wrap: anywhere; }
-.admin-sys-aux-host,
-.admin-sys-aux-key { font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3); overflow-wrap: anywhere; }
-.admin-sys-aux-sep { color: var(--fg-4); }
 .admin-sys-aux-btn { flex: none; white-space: nowrap; }
 
 .admin-sys-controls {
@@ -3731,6 +3714,29 @@ details.adv > .form { margin-top: 16px; }
 }
 .llm-provider-icon > svg { width: 100%; height: 100%; display: block; }
 .llm-provider-icon.is-custom { color: var(--fg-2); }
+
+.setting-label .hint:has(.conn-summary) { max-width: none; }
+.conn-summary {
+  display: flex; flex-direction: column; gap: 2px; min-width: 0; margin-top: 2px;
+  font-family: var(--font-ui);
+}
+.conn-summary-primary {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 2px 8px; min-width: 0;
+  font-size: var(--fs-sub); line-height: var(--lh-sub);
+}
+.conn-summary-provider {
+  display: inline-flex; align-items: center; gap: 6px; flex: none; max-width: 100%;
+  font-weight: 500; color: var(--fg);
+}
+.conn-summary-model {
+  min-width: 0; font-weight: 400; color: var(--fg-2); overflow-wrap: anywhere;
+}
+.conn-summary-meta {
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 12px; min-width: 0;
+  font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3);
+}
+.conn-summary-host { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.conn-summary-key { flex: none; white-space: nowrap; }
 
 .dialog.llm-conn-dialog { max-width: 660px; }
 .llm-conn-form { display: flex; flex-direction: column; flex: 1; min-height: 0; }
