@@ -177,6 +177,11 @@ func (m *herdrStatusMonitor) watchSocket(parent, ctx context.Context, sockPath s
 	backoff := m.retryBase
 	var prev *herdrSnapshot
 	var snapshotFailSince time.Time
+	defer func() {
+		if parent.Err() == nil && runner != nil && runner.removed.Load() && prev != nil && len(prev.Panes) > 0 {
+			m.emitAllGone(parent, sockPath, prev)
+		}
+	}()
 
 	for ctx.Err() == nil {
 		began := m.nowFn()
@@ -185,9 +190,6 @@ func (m *herdrStatusMonitor) watchSocket(parent, ctx context.Context, sockPath s
 			prev = nextPrev
 		}
 		if ctx.Err() != nil {
-			if parent.Err() == nil && runner != nil && runner.removed.Load() && prev != nil {
-				m.emitAllGone(parent, sockPath, prev)
-			}
 			return
 		}
 		if hadSnapOK {
@@ -482,7 +484,25 @@ func (m *herdrStatusMonitor) diffAndEmit(ctx context.Context, sockPath string, p
 				// pane in effective to the re-checked state (or remove it if
 				// gone) so a subsequent blocked transition with a new seq is
 				// not masked by a stale blocked prev.
-				applyRecheckPane(effective, p.ID, recheckSnap)
+				fresh, freshWS := applyRecheckPane(effective, p.ID, recheckSnap)
+				// If the pane was previously blocked (so a live reminder may
+				// already be on the user's device), emit the transition out of
+				// blocked so the gateway replaces the old reminder instead of
+				// swallowing it when updating the baseline.
+				if from == "blocked" {
+					if fresh != nil && fresh.AgentStatus != "" {
+						ws := freshWS
+						if ws == "" {
+							ws = labels[fresh.WorkspaceID]
+						}
+						if ws == "" {
+							ws = labels[p.WorkspaceID]
+						}
+						m.emitTransition(ctx, sockPath, *fresh, ws, "blocked", fresh.AgentStatus)
+					} else {
+						m.emitTransition(ctx, sockPath, p, labels[p.WorkspaceID], "blocked", "gone")
+					}
+				}
 			}
 		}
 	}
@@ -494,9 +514,9 @@ func (m *herdrStatusMonitor) diffAndEmit(ctx context.Context, sockPath string, p
 	return effective
 }
 
-func applyRecheckPane(effective *herdrSnapshot, paneID string, recheckSnap *herdrSnapshot) {
+func applyRecheckPane(effective *herdrSnapshot, paneID string, recheckSnap *herdrSnapshot) (*herdrPane, string) {
 	if effective == nil || recheckSnap == nil {
-		return
+		return nil, ""
 	}
 	var fresh *herdrPane
 	for i := range recheckSnap.Panes {
@@ -506,6 +526,15 @@ func applyRecheckPane(effective *herdrSnapshot, paneID string, recheckSnap *herd
 			break
 		}
 	}
+	wsLabel := ""
+	if fresh != nil {
+		for _, ws := range recheckSnap.Workspaces {
+			if ws.ID == fresh.WorkspaceID {
+				wsLabel = ws.Label
+				break
+			}
+		}
+	}
 	for i := range effective.Panes {
 		if effective.Panes[i].ID == paneID {
 			if fresh != nil {
@@ -513,9 +542,10 @@ func applyRecheckPane(effective *herdrSnapshot, paneID string, recheckSnap *herd
 			} else {
 				effective.Panes = append(effective.Panes[:i], effective.Panes[i+1:]...)
 			}
-			return
+			return fresh, wsLabel
 		}
 	}
+	return fresh, wsLabel
 }
 
 func (m *herdrStatusMonitor) emitTransition(ctx context.Context, sockPath string, p herdrPane, workspace, from, to string) *herdrSnapshot {

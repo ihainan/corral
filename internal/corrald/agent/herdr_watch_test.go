@@ -22,12 +22,13 @@ type fakeLocalHerdr struct {
 	sockPath string
 	ln       net.Listener
 
-	mu           sync.Mutex
-	snap         herdrSnapshot
-	failSnapshot bool
-	screen       string
-	onRead       func()
-	subConn      []net.Conn
+	mu             sync.Mutex
+	snap           herdrSnapshot
+	failSnapshot   bool
+	onSnapshotFail func()
+	screen         string
+	onRead         func()
+	subConn        []net.Conn
 }
 
 func startFakeLocalHerdr(t *testing.T, initSnap herdrSnapshot) *fakeLocalHerdr {
@@ -90,6 +91,7 @@ func (f *fakeLocalHerdr) handleConn(c net.Conn) {
 			f.mu.Lock()
 			snap := f.snap
 			failSnap := f.failSnapshot
+			failHook := f.onSnapshotFail
 			f.mu.Unlock()
 			if failSnap {
 				resp, _ := json.Marshal(map[string]any{
@@ -97,6 +99,9 @@ func (f *fakeLocalHerdr) handleConn(c net.Conn) {
 					"error": map[string]any{"code": "busy", "message": "temporary snapshot failure"},
 				})
 				_, _ = c.Write(append(resp, '\n'))
+				if failHook != nil {
+					failHook()
+				}
 				continue
 			}
 			resp, _ := json.Marshal(map[string]any{
@@ -1204,5 +1209,286 @@ func TestHerdrStatusMonitorBlockedAfter30sFailureOutageEmitsBlocked(t *testing.T
 	case ev := <-statusCh:
 		t.Fatalf("unexpected extra event for working pane p2 after outage recovery: %+v", ev)
 	case <-time.After(80 * time.Millisecond):
+	}
+}
+
+// review-h #3: if a monitored herdr socket is removed from the watch set while
+// its runner is sleeping in the retry backoff after a snapshot failure (before
+// the 30s failure grace elapses), the cancellation path must still emit "gone"
+// for previously known panes so sent alerts get replaced.
+func TestHerdrStatusMonitorSocketRemovedDuringRetryBackoffEmitsAllGone(t *testing.T) {
+	home := t.TempDir()
+	procRoot := t.TempDir()
+	uid := uint32(os.Geteuid())
+
+	fh := startFakeLocalHerdr(t, herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "corral"}},
+		Panes: []herdrPane{{
+			ID:          "w1:p1",
+			WorkspaceID: "w1",
+			AgentStatus: "working",
+			Agent:       "claude",
+			Label:       "backoff-pane",
+			TerminalID:  "t-1",
+			StateSeq:    1,
+		}},
+	})
+
+	snapFailedCh := make(chan struct{}, 4)
+	fh.mu.Lock()
+	fh.onSnapshotFail = func() {
+		select {
+		case snapFailedCh <- struct{}{}:
+		default:
+		}
+	}
+	fh.mu.Unlock()
+
+	val := NewPathValidator(home, uid, procRoot)
+	val.UpdateHerdrSockets("watch", []string{fh.sockPath})
+	rd := newCapReader(procRoot)
+	herdrExec := NewHerdrExecutor(uid, rd, val)
+
+	statusCh := make(chan proto.AgentStatusEventData, 16)
+	// Long retryBase (5s) and default 30s grace guarantee the runner parks in the
+	// retry backoff select well before the 30s grace expires.
+	mon := newHerdrStatusMonitor(herdrExec, rd, func(eventName string, data any) (proto.Event, error) {
+		if eventName == proto.EventAgentStatus {
+			if ev, ok := data.(proto.AgentStatusEventData); ok {
+				statusCh <- ev
+			}
+		}
+		return proto.Event{Event: eventName}, nil
+	}, nil, nil, 10*time.Millisecond, 5*time.Second)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		mon.stopAll()
+	}()
+
+	mon.sync(ctx, []string{fh.sockPath})
+	fh.waitSubscriber(t, 3*time.Second)
+
+	// Transition w1:p1 -> blocked so an alert is active.
+	fh.update(herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "corral"}},
+		Panes: []herdrPane{{
+			ID:          "w1:p1",
+			WorkspaceID: "w1",
+			AgentStatus: "blocked",
+			Agent:       "claude",
+			Label:       "backoff-pane",
+			TerminalID:  "t-1",
+			StateSeq:    2,
+		}},
+	}, "Approve?")
+	select {
+	case ev := <-statusCh:
+		if ev.PaneID != "w1:p1" || ev.To != "blocked" {
+			t.Fatalf("expected blocked event, got %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for blocked event")
+	}
+
+	// Fail snapshots and drop the event stream so watchOnce returns an error and
+	// watchSocket enters the 5s retry backoff timer.
+	fh.mu.Lock()
+	fh.failSnapshot = true
+	for _, c := range fh.subConn {
+		_ = c.Close()
+	}
+	fh.subConn = nil
+	fh.mu.Unlock()
+
+	select {
+	case <-snapFailedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for snapshot failure")
+	}
+	// Let watchSocket finish handling the error and enter the 5s backoff select.
+	time.Sleep(40 * time.Millisecond)
+
+	// Remove the socket (last process exited) during retry backoff before 30s grace.
+	mon.sync(ctx, nil)
+
+	select {
+	case ev := <-statusCh:
+		if ev.PaneID != "w1:p1" || ev.From != "blocked" || ev.To != "gone" {
+			t.Fatalf("expected gone cleanup event when socket removed during retry backoff, got %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for gone event after socket removal during retry backoff")
+	}
+}
+
+// review-h #4: when an already-blocked pane jumps to a newer blocked StateSeq
+// (coalescing an intervening working state) and then moves to done (or disappears)
+// during pane.read, the post-read recheck cancels the stale blocked event and
+// updates baseline to done — it MUST also emit the leave-blocked transition so
+// the gateway replaces the old reminder.
+func TestHerdrStatusMonitorAbortedBlockedRecheckEmitsLeaveBlocked(t *testing.T) {
+	home := t.TempDir()
+	procRoot := t.TempDir()
+	uid := uint32(os.Geteuid())
+
+	fh := startFakeLocalHerdr(t, herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "corral"}},
+		Panes: []herdrPane{{
+			ID:          "w1:p1",
+			WorkspaceID: "w1",
+			AgentStatus: "working",
+			Agent:       "claude",
+			Label:       "recheck-pane",
+			TerminalID:  "t-1",
+			StateSeq:    1,
+		}},
+	})
+
+	val := NewPathValidator(home, uid, procRoot)
+	val.UpdateHerdrSockets("watch", []string{fh.sockPath})
+	rd := newCapReader(procRoot)
+	herdrExec := NewHerdrExecutor(uid, rd, val)
+
+	statusCh := make(chan proto.AgentStatusEventData, 16)
+	mon := newHerdrStatusMonitor(herdrExec, rd, func(eventName string, data any) (proto.Event, error) {
+		if eventName == proto.EventAgentStatus {
+			if ev, ok := data.(proto.AgentStatusEventData); ok {
+				statusCh <- ev
+			}
+		}
+		return proto.Event{Event: eventName}, nil
+	}, nil, nil, 10*time.Millisecond, 15*time.Millisecond)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		mon.stopAll()
+	}()
+
+	mon.sync(ctx, []string{fh.sockPath})
+	fh.waitSubscriber(t, 3*time.Second)
+
+	// Step 1: w1:p1 becomes blocked(seq=2) -> emitted, baseline prev is blocked(seq=2).
+	fh.update(herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "corral"}},
+		Panes: []herdrPane{{
+			ID:          "w1:p1",
+			WorkspaceID: "w1",
+			AgentStatus: "blocked",
+			Agent:       "claude",
+			Label:       "recheck-pane",
+			TerminalID:  "t-1",
+			StateSeq:    2,
+		}},
+	}, "First approval?")
+	select {
+	case ev := <-statusCh:
+		if ev.PaneID != "w1:p1" || ev.To != "blocked" || ev.StateSeq != 2 {
+			t.Fatalf("expected initial blocked(seq=2), got %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for initial blocked(seq=2)")
+	}
+
+	// Step 2: on the next pane.read (for coalesced blocked(seq=4)), transition
+	// w1:p1 to done(seq=5) before the post-read recheck snapshot runs.
+	var secondReadOnce sync.Once
+	fh.mu.Lock()
+	fh.onRead = func() {
+		secondReadOnce.Do(func() {
+			fh.mu.Lock()
+			fh.snap.Panes[0].AgentStatus = "done"
+			fh.snap.Panes[0].StateSeq = 5
+			fh.mu.Unlock()
+		})
+	}
+	fh.mu.Unlock()
+
+	fh.update(herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "corral"}},
+		Panes: []herdrPane{{
+			ID:          "w1:p1",
+			WorkspaceID: "w1",
+			AgentStatus: "blocked",
+			Agent:       "claude",
+			Label:       "recheck-pane",
+			TerminalID:  "t-1",
+			StateSeq:    4,
+		}},
+	}, "Stale second approval?")
+
+	// Must NOT emit stale blocked(seq=4); MUST emit leave-blocked -> done(seq=5)!
+	select {
+	case ev := <-statusCh:
+		if ev.PaneID != "w1:p1" || ev.From != "blocked" || ev.To != "done" || ev.StateSeq != 5 {
+			t.Fatalf("expected leave-blocked event (blocked -> done, seq=5) when recheck cancels stale blocked, got %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for leave-blocked event when recheck cancelled stale blocked")
+	}
+
+	// No extra events.
+	select {
+	case ev := <-statusCh:
+		t.Fatalf("unexpected extra event after leave-blocked: %+v", ev)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// Step 3: also verify the pane-disappeared (gone) case on recheck.
+	fh.mu.Lock()
+	fh.onRead = nil
+	fh.mu.Unlock()
+	fh.update(herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "corral"}},
+		Panes: []herdrPane{{
+			ID:          "w1:p1",
+			WorkspaceID: "w1",
+			AgentStatus: "blocked",
+			Agent:       "claude",
+			Label:       "recheck-pane",
+			TerminalID:  "t-1",
+			StateSeq:    6,
+		}},
+	}, "Third approval?")
+	select {
+	case ev := <-statusCh:
+		if ev.PaneID != "w1:p1" || ev.To != "blocked" || ev.StateSeq != 6 {
+			t.Fatalf("expected blocked(seq=6), got %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for blocked(seq=6)")
+	}
+
+	var goneReadOnce sync.Once
+	fh.mu.Lock()
+	fh.onRead = func() {
+		goneReadOnce.Do(func() {
+			fh.mu.Lock()
+			fh.snap.Panes = nil
+			fh.mu.Unlock()
+		})
+	}
+	fh.mu.Unlock()
+	fh.update(herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "corral"}},
+		Panes: []herdrPane{{
+			ID:          "w1:p1",
+			WorkspaceID: "w1",
+			AgentStatus: "blocked",
+			Agent:       "claude",
+			Label:       "recheck-pane",
+			TerminalID:  "t-1",
+			StateSeq:    8,
+		}},
+	}, "Stale fourth approval?")
+	select {
+	case ev := <-statusCh:
+		if ev.PaneID != "w1:p1" || ev.From != "blocked" || ev.To != "gone" {
+			t.Fatalf("expected leave-blocked -> gone when pane disappears during recheck, got %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for gone event when pane disappeared during recheck")
 	}
 }

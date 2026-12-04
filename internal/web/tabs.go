@@ -160,7 +160,7 @@ func (s *Server) BeginShutdown(stop context.Context) {
 	s.stopMu.Unlock()
 	s.terms.BeginShutdown()
 	s.stopRestores()
-	s.corraldNotify.close()
+	s.shutdownCorraldNotify(stop)
 	s.sockMu.Lock()
 	s.stopping = true
 	for _, m := range s.pending {

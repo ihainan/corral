@@ -5,6 +5,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -1001,7 +1002,7 @@ func TestCorraldFix3_Item11_BeginShutdownIgnoresFurtherEvents(t *testing.T) {
 		From:       herdr.StatusWorking,
 		To:         herdr.StatusBlocked,
 	})
-	_ = waitNote(t, env.notes, 3*time.Second)
+	n1 := waitNote(t, env.notes, 3*time.Second)
 	if env.h.srv.agentsWaiting(env.uid) != 1 {
 		t.Fatalf("expected agentsWaiting=1 before shutdown, got %d", env.h.srv.agentsWaiting(env.uid))
 	}
@@ -1009,6 +1010,11 @@ func TestCorraldFix3_Item11_BeginShutdownIgnoresFurtherEvents(t *testing.T) {
 	env.h.srv.BeginShutdown(context.Background())
 	if env.h.srv.agentsWaiting(env.uid) != 0 {
 		t.Fatalf("expected agentsWaiting=0 after BeginShutdown, got %d", env.h.srv.agentsWaiting(env.uid))
+	}
+	// BeginShutdown must replace the already-sent alert before clearing state.
+	rep := waitNote(t, env.notes, 2*time.Second)
+	if !rep.Note.Replace || !rep.Note.Quiet || rep.Note.Tag != n1.Note.Tag {
+		t.Fatalf("expected silent replacement on BeginShutdown, got %+v", rep.Note)
 	}
 
 	// Further corrald events arriving while HTTP drains must be ignored completely.
@@ -1706,7 +1712,7 @@ func TestCorraldNotify_AtomicSeqCheckedCleanupNeverDeletesNewerGeneration(t *tes
 	}
 
 	// Stale generation-1 cleanup must be a no-op and leave generation 2 intact!
-	if cn.clearIfSeq(key, seq1) {
+	if cleared, _, _ := cn.clearIfSeq(key, seq1); cleared {
 		t.Fatal("clearIfSeq(seq1) must NOT clear newer generation seq2")
 	}
 	if !cn.isBlockedSeq(key, seq2) {
@@ -1757,4 +1763,219 @@ func TestCorraldNotify_AtomicSeqCheckedCleanupNeverDeletesNewerGeneration(t *tes
 		}
 	}()
 	wg.Wait()
+}
+
+// 16. review-h #1: BeginShutdown must send silent replacements for already-sent
+// (and in-flight) corrald alerts before clearing state, with a bounded timeout
+// so slow/blocked sends never stall deployment shutdown, and ignore all later
+// events and post-Close sends.
+func TestCorraldNotify_BeginShutdownReplacesSentAlertsWithBoundedTimeout(t *testing.T) {
+	// Subcase A: already-sent needs-you is silently replaced on BeginShutdown,
+	// badge drops to 0, and subsequent events after BeginShutdown are ignored.
+	env := setupCorraldNotifyEnv(t, true)
+	const sock = "/tmp/herdr-test/review-h-1a.sock"
+
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket: sock, PaneID: "w1:p1", Workspace: "corral", Agent: "claude", Label: "pre-shutdown",
+		TerminalID: "tid-sh1", StateSeq: 1, From: herdr.StatusWorking, To: herdr.StatusBlocked,
+	})
+	n1 := waitNote(t, env.notes, 3*time.Second)
+	if n1.Note.Replace || n1.Note.Title != "pre-shutdown needs you" {
+		t.Fatalf("expected initial needs-you, got %+v", n1.Note)
+	}
+	if env.h.srv.agentsWaiting(env.uid) != 1 {
+		t.Fatalf("expected agentsWaiting=1 before BeginShutdown, got %d", env.h.srv.agentsWaiting(env.uid))
+	}
+
+	env.h.srv.BeginShutdown(context.Background())
+	if env.h.srv.agentsWaiting(env.uid) != 0 {
+		t.Fatalf("expected agentsWaiting=0 after BeginShutdown, got %d", env.h.srv.agentsWaiting(env.uid))
+	}
+	rep := waitNote(t, env.notes, 2*time.Second)
+	if !rep.Note.Replace || !rep.Note.Quiet || rep.Note.Tag != n1.Note.Tag || rep.Note.Title != "pre-shutdown no longer waits for you" {
+		t.Fatalf("expected silent replacement on BeginShutdown, got %+v", rep.Note)
+	}
+
+	// Post-shutdown corrald events must be ignored completely.
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket: sock, PaneID: "w1:p2", Workspace: "corral", Agent: "claude", Label: "after-shutdown",
+		TerminalID: "tid-sh2", StateSeq: 1, From: herdr.StatusWorking, To: herdr.StatusBlocked,
+	})
+	assertNoNote(t, env.notes, 150*time.Millisecond)
+
+	// Subcase B: BeginShutdown racing with an in-flight sendWait must still
+	// produce the follow-up silent replacement once the send returns.
+	envB := setupCorraldNotifyEnv(t, true)
+	const sockB = "/tmp/herdr-test/review-h-1b.sock"
+	inSend := make(chan struct{})
+	releaseSend := make(chan struct{})
+	shutdownDone := make(chan struct{})
+	origHookB := envB.h.srv.onCorraldNotifySend
+	var firedB atomic.Bool
+	envB.h.srv.onCorraldNotifySend = func(uid int64, note notify.Note) {
+		origHookB(uid, note)
+		if !note.Replace && firedB.CompareAndSwap(false, true) {
+			close(inSend)
+			<-releaseSend
+		}
+	}
+
+	envB.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket: sockB, PaneID: "w1:p1", Workspace: "corral", Agent: "claude", Label: "inflight-stop",
+		TerminalID: "tid-shb", StateSeq: 1, From: herdr.StatusWorking, To: herdr.StatusBlocked,
+	})
+	<-inSend
+	go func() {
+		defer close(shutdownDone)
+		envB.h.srv.BeginShutdown(context.Background())
+	}()
+	// Wait until close() has marked corraldNotify closed while sendWait is still in flight.
+	deadline := time.Now().Add(2 * time.Second)
+	for !envB.h.srv.corraldNotify.isClosed() {
+		if time.Now().After(deadline) {
+			close(releaseSend)
+			t.Fatal("timed out waiting for BeginShutdown to mark corraldNotify closed")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(releaseSend)
+	select {
+	case <-shutdownDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("BeginShutdown hung waiting for in-flight sendWait")
+	}
+	firstB := waitNote(t, envB.notes, 2*time.Second)
+	if firstB.Note.Replace || firstB.Note.Title != "inflight-stop needs you" {
+		t.Fatalf("expected initial needs-you in subcase B, got %+v", firstB.Note)
+	}
+	repB := waitNote(t, envB.notes, 2*time.Second)
+	if !repB.Note.Replace || !repB.Note.Quiet || repB.Note.Tag != firstB.Note.Tag || repB.Note.Title != "inflight-stop no longer waits for you" {
+		t.Fatalf("expected silent replacement after in-flight sendWait canceled by BeginShutdown, got %+v", repB.Note)
+	}
+
+	// Subcase C: bounded timeout — a blocked replacement send cannot stall BeginShutdown.
+	envC := setupCorraldNotifyEnv(t, true)
+	const sockC = "/tmp/herdr-test/review-h-1c.sock"
+	envC.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket: sockC, PaneID: "w1:p1", Workspace: "corral", Agent: "claude", Label: "slow-stop",
+		TerminalID: "tid-shc", StateSeq: 1, From: herdr.StatusWorking, To: herdr.StatusBlocked,
+	})
+	_ = waitNote(t, envC.notes, 3*time.Second)
+
+	blockCh := make(chan struct{})
+	defer close(blockCh)
+	origHookC := envC.h.srv.onCorraldNotifySend
+	envC.h.srv.onCorraldNotifySend = func(uid int64, note notify.Note) {
+		if note.Replace {
+			<-blockCh
+		}
+		origHookC(uid, note)
+	}
+	stopCtx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	envC.h.srv.BeginShutdown(stopCtx)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("BeginShutdown blocked for %v past 80ms stopCtx deadline", elapsed)
+	}
+}
+
+// 17. review-h #2: when a new blocked round on the same pane is rate-limited
+// (after a previous round already sent needs-you), the record must retain
+// sent=true so subsequent done/gone or disconnect cleanup still sends a silent
+// replacement.
+func TestCorraldNotify_RateLimitedNewBlockedPreservesSentForReplacement(t *testing.T) {
+	// Subcase A: end-to-end with real Notifier 10/min rate limit.
+	env := setupCorraldNotifyEnv(t, true)
+	const sock = "/tmp/herdr-test/review-h-2.sock"
+
+	// Round 1: blocked(seq=2) on w1:p1 -> delivered (1/10 of minute quota).
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket: sock, PaneID: "w1:p1", Workspace: "corral", Agent: "claude", Label: "rate-pane",
+		TerminalID: "tid-r1", StateSeq: 2, From: herdr.StatusWorking, To: herdr.StatusBlocked,
+	})
+	n1 := waitNote(t, env.notes, 3*time.Second)
+	if n1.Note.Replace || n1.Note.Title != "rate-pane needs you" {
+		t.Fatalf("expected round-1 needs-you, got %+v", n1.Note)
+	}
+
+	// Exhaust remaining 9 slots of the per-user 10/min rate limit on other panes.
+	for i := 0; i < 9; i++ {
+		env.daemon.emitStatus(proto.AgentStatusEventData{
+			Socket: sock, PaneID: fmt.Sprintf("w1:p%d", 10+i), Workspace: "corral", Agent: "claude",
+			Label: fmt.Sprintf("filler-%d", i), TerminalID: fmt.Sprintf("tid-f%d", i), StateSeq: 1,
+			From: herdr.StatusWorking, To: herdr.StatusBlocked,
+		})
+		_ = waitNote(t, env.notes, 3*time.Second)
+	}
+
+	// Round 2: working(seq=3) coalesced away, blocked(seq=4) arrives and is rate-limited.
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket: sock, PaneID: "w1:p1", Workspace: "corral", Agent: "claude", Label: "rate-pane",
+		TerminalID: "tid-r1", StateSeq: 4, From: herdr.StatusBlocked, To: herdr.StatusBlocked,
+	})
+	assertNoNote(t, env.notes, 150*time.Millisecond)
+
+	// Pane finishes (done, seq=5): MUST still send silent replacement for the earlier alert!
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket: sock, PaneID: "w1:p1", Workspace: "corral", Agent: "claude", Label: "rate-pane",
+		TerminalID: "tid-r1", StateSeq: 5, From: herdr.StatusBlocked, To: herdr.StatusDone,
+	})
+	rep := waitNote(t, env.notes, 3*time.Second)
+	if !rep.Note.Replace || !rep.Note.Quiet || rep.Note.Tag != n1.Note.Tag || rep.Note.Title != "rate-pane no longer waits for you" {
+		t.Fatalf("expected silent replacement after rate-limited round 2 left blocked, got %+v", rep.Note)
+	}
+
+	// Subcase B: direct corraldNotifier check — rate-limited round 2 followed by
+	// clearAccount (disconnect) and suppressed-replacement -> rate-limited round 3 -> leaveBlocked.
+	var cn corraldNotifier
+	acct := hostAccountID{fingerprint: "SHA256:rl-fp", username: "dev"}
+	key := corraldAgentKey{userID: 42, acct: acct, socket: sock, paneID: "w1:p2"}
+	tag := corraldAlertTag(42, acct, sock, "w1:p2")
+
+	seq1, res1, _ := cn.enterBlocked(key, "tid-b", 2, tag, "beta", "beta", "box")
+	if res1 != enterBlockedOK || !cn.sendWait(key, seq1, func() bool { return true }, nil) {
+		t.Fatalf("round 1 failed: res=%v", res1)
+	}
+	seq2, res2, _ := cn.enterBlocked(key, "tid-b", 4, tag, "beta", "beta", "box")
+	if res2 != enterBlockedOK {
+		t.Fatalf("round 2 enterBlocked failed: res=%v", res2)
+	}
+	// Rate-limited sendNote returns false.
+	if cn.sendWait(key, seq2, func() bool { return false }, nil) {
+		t.Fatal("expected rate-limited sendWait to return false")
+	}
+	// Disconnect cleanup must still return the replacement!
+	reps := cn.clearAccount(42, acct)
+	if len(reps) != 1 || reps[0].tag != tag {
+		t.Fatalf("expected clearAccount to preserve replacement after rate-limited round 2, got %+v", reps)
+	}
+
+	// Race subcase: round 1 sent -> leaveBlocked -> round 2 arrives before
+	// sendReplacement -> sendReplacement suppresses old replacement -> round 2
+	// is rate-limited -> later leaveBlocked must still return a replacement.
+	seq3, _, _ := cn.enterBlocked(key, "tid-c", 1, tag, "gamma", "gamma", "box")
+	if !cn.sendWait(key, seq3, func() bool { return true }, nil) {
+		t.Fatal("round 3 sendWait failed")
+	}
+	oldRepl, ok := cn.leaveBlocked(key)
+	if !ok {
+		t.Fatal("expected leaveBlocked to return oldRepl")
+	}
+	seq4, _, _ := cn.enterBlocked(key, "tid-c", 3, tag, "gamma", "gamma", "box")
+	suppressedSend := false
+	cn.sendReplacement(key, oldRepl.seq, func() bool {
+		suppressedSend = true
+		return true
+	})
+	if suppressedSend {
+		t.Fatal("expected oldRepl to be suppressed while seq4 is waiting")
+	}
+	if cn.sendWait(key, seq4, func() bool { return false }, nil) {
+		t.Fatal("expected rate-limited seq4 to return false")
+	}
+	finalRepl, ok := cn.leaveBlocked(key)
+	if !ok || finalRepl.tag != tag {
+		t.Fatalf("expected final leaveBlocked to still require replacement after suppressed oldRepl + rate-limited seq4, got ok=%v repl=%+v", ok, finalRepl)
+	}
 }
