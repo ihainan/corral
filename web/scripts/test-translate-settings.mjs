@@ -447,6 +447,34 @@ const logic = await import(logicUrl)
     api_key: 'sk-new-personal',
   })
 
+  // Fix 1: deferred clearKey emits clear_key: true only when apiKey is empty.
+  const saveClearKey = logic.buildUserConnectionSavePatch({
+    baseUrl: 'https://api.deepseek.com/v1',
+    model: 'deepseek-flash',
+    apiKey: '',
+    clearKey: true,
+  })
+  assert.deepEqual(saveClearKey, {
+    aux_source: 'user',
+    base_url: 'https://api.deepseek.com/v1',
+    model: 'deepseek-flash',
+    clear_key: true,
+  })
+
+  const saveNewKeyOverridesClear = logic.buildUserConnectionSavePatch({
+    baseUrl: 'https://api.deepseek.com/v1',
+    model: 'deepseek-flash',
+    apiKey: 'sk-override',
+    clearKey: true,
+  })
+  assert.deepEqual(saveNewKeyOverridesClear, {
+    aux_source: 'user',
+    base_url: 'https://api.deepseek.com/v1',
+    model: 'deepseek-flash',
+    api_key: 'sk-override',
+  })
+  assert.equal('clear_key' in saveNewKeyOverridesClear, false, 'new apiKey overrides clearKey')
+
   const cfg = {
     enabled: true,
     mode: 'summarize',
@@ -478,8 +506,95 @@ const logic = await import(logicUrl)
   const settingsSrc = readFileSync(fileURLToPath(new URL('../src/pages/Settings.tsx', import.meta.url)), 'utf8')
   assert.ok(settingsSrc.includes('LlmConnectionDialog') && settingsSrc.includes('scope="user"'), 'Settings uses shared LlmConnectionDialog with user scope')
   assert.ok(!settingsSrc.includes('sm-card-foot'), 'removed bottom test/save footer bar from thinking translation card')
-  assert.ok(settingsSrc.includes('updateImmediate({ mode: v })'), 'display mode saves immediately')
-  assert.ok(settingsSrc.includes('updateImmediate({ target_lang: e.target.value })'), 'target language saves immediately')
+  assert.ok(!settingsSrc.includes('handleConnClearKey'), 'Settings defers key clearing until dialog Save')
+  assert.ok(settingsSrc.includes('createImmediatePatchQueue'), 'Settings uses coalescing queue for immediate updates')
+  assert.ok(settingsSrc.includes('enqueue({ mode: next })'), 'display mode saves via immediate queue')
+  assert.ok(settingsSrc.includes('enqueue({ target_lang: next })'), 'target language saves via immediate queue')
+  assert.ok(settingsSrc.includes("enqueue({ aux_source: 'user' })"), 'source switch saves via immediate queue')
+  assert.ok(settingsSrc.includes('val.signal'), 'personal /models fetch forwards AbortSignal')
+}
+
+// 7. Fix 2: Immediate patch queue coalesces in-flight updates (e.g. mode/lang + aux_source)
+//    so the final saved server state always matches the UI, and reverts on error.
+{
+  const sent = []
+  const settled = []
+  let serverState = { mode: 'translate', target_lang: 'zh-CN', aux_source: 'org' }
+  const resolvers = []
+
+  const q = logic.createImmediatePatchQueue({
+    send: (patch) => {
+      sent.push(patch)
+      return new Promise((resolve) => {
+        resolvers.push(() => {
+          serverState = { ...serverState, ...patch }
+          resolve({ ...serverState })
+        })
+      })
+    },
+    onSuccess: (res, patch, meta) => {
+      settled.push({ res, patch, idle: meta.idle })
+    },
+  })
+
+  // Change mode -> starts Request 1 immediately.
+  const p1 = q.enqueue({ mode: 'summarize' })
+  assert.equal(q.isBusy(), true)
+  assert.equal(sent.length, 1)
+  assert.deepEqual(sent[0], { mode: 'summarize' })
+
+  // While Request 1 is in flight, switch source to 'user', then change target_lang to 'en',
+  // then switch source back to 'org' and then 'user'. All must coalesce into Request 2.
+  const p2 = q.enqueue({ aux_source: 'user' })
+  q.enqueue({ target_lang: 'en' })
+  q.enqueue({ aux_source: 'org' })
+  q.enqueue({ aux_source: 'user' })
+  assert.equal(sent.length, 1, 'second request waits for in-flight request to finish')
+
+  // Complete Request 1 -> Request 2 starts automatically with merged latest fields.
+  resolvers[0]()
+  await new Promise((r) => setTimeout(r, 0))
+  assert.equal(sent.length, 2)
+  assert.deepEqual(sent[1], { aux_source: 'user', target_lang: 'en' })
+  assert.equal(settled.length, 1)
+  assert.equal(settled[0].idle, false)
+
+  // Complete Request 2 -> queue becomes idle and final server state matches UI.
+  resolvers[1]()
+  await Promise.all([p1, p2])
+  assert.equal(q.isBusy(), false)
+  assert.deepEqual(serverState, { mode: 'summarize', target_lang: 'en', aux_source: 'user' })
+  assert.equal(settled.length, 2)
+  assert.equal(settled[1].idle, true)
+
+  // Failure path: if Request 1 fails while Request 2 is queued, pending updates are dropped
+  // and onError receives both failedPatch and droppedPatch so UI can revert to server values.
+  const errors = []
+  let rejectFirst
+  const failSent = []
+  const qFail = logic.createImmediatePatchQueue({
+    send: (patch) => {
+      failSent.push(patch)
+      return new Promise((_, reject) => {
+        rejectFirst = reject
+      })
+    },
+    onError: (err, meta) => {
+      errors.push({ msg: err.message, meta })
+    },
+  })
+
+  const fp = qFail.enqueue({ mode: 'translate' })
+  qFail.enqueue({ aux_source: 'org' })
+  rejectFirst(new Error('network down'))
+  await fp
+
+  assert.equal(qFail.isBusy(), false)
+  assert.equal(failSent.length, 1, 'queued patch is not sent after failure')
+  assert.equal(errors.length, 1)
+  assert.equal(errors[0].msg, 'network down')
+  assert.deepEqual(errors[0].meta.failedPatch, { mode: 'translate' })
+  assert.deepEqual(errors[0].meta.droppedPatch, { aux_source: 'org' })
 }
 
 console.log('translate settings: all tests passed')

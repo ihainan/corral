@@ -260,11 +260,14 @@ export async function testTranslateConfig(draft?: {
   return api<TranslateTestResult>('POST', '/api/me/translate/test', draft ?? {})
 }
 
-export async function fetchUserTranslateModels(draft: {
-  base_url?: string
-  api_key?: string
-}): Promise<string[]> {
-  const res = await api<{ models: { id: string }[] }>('POST', '/api/me/translate/models', draft)
+export async function fetchUserTranslateModels(
+  draft: {
+    base_url?: string
+    api_key?: string
+  },
+  signal?: AbortSignal,
+): Promise<string[]> {
+  const res = await api<{ models: { id: string }[] }>('POST', '/api/me/translate/models', draft, { signal })
   return (res.models ?? []).map((m) => m.id)
 }
 

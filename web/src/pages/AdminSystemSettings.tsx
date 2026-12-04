@@ -590,20 +590,21 @@ export function AdminSystemSettingsPage() {
     return api<AdminAuxLLMTestResult>('POST', '/api/admin/settings/aux-llm/test', payload)
   }
 
-  const handleAuxFetchModels = async (val: { baseUrl: string; apiKey: string }): Promise<string[]> => {
+  const handleAuxFetchModels = async (val: {
+    baseUrl: string
+    apiKey: string
+    signal?: AbortSignal
+  }): Promise<string[]> => {
     const payload: { base_url?: string; api_key?: string } = {}
     if (!auxUrlItem?.locked && val.baseUrl) payload.base_url = val.baseUrl
     if (!auxKeyItem?.locked && val.apiKey) payload.api_key = val.apiKey
-    const res = await api<{ models: { id: string }[] }>('POST', '/api/admin/settings/aux-llm/models', payload)
+    const res = await api<{ models: { id: string }[] }>(
+      'POST',
+      '/api/admin/settings/aux-llm/models',
+      payload,
+      { signal: val.signal },
+    )
     return (res.models ?? []).map((m) => m.id)
-  }
-
-  const handleAuxClearKey = async () => {
-    const updated = await api<AdminSystemSettingsResponse>('DELETE', '/api/admin/settings/aux_llm_api_key')
-    setData(updated)
-    setDraft((prev) => mergeResetIntoDraft(prev, updated.settings, 'aux_llm_api_key'))
-    markTranslateConfigStale({ broadcast: true })
-    toast(t('admin.sysSettings.resetDone'))
   }
 
   const saveButton = (
@@ -695,10 +696,10 @@ export function AdminSystemSettingsPage() {
               apiKey: auxKeyItem?.locked ? settingLockText(auxKeyItem) : undefined,
             }}
             allowEmptyClear={!auxUrlItem?.locked && !auxModelItem?.locked}
+            canClearKey={Boolean(auxKeyItem?.value && !auxKeyItem.locked)}
             onSave={handleAuxConnSave}
             onTest={handleAuxConnTest}
             onFetchModels={handleAuxFetchModels}
-            onClearKey={auxKeyItem && !auxKeyItem.locked ? handleAuxClearKey : undefined}
             onClose={() => setAuxDialogOpen(false)}
           />
         )}

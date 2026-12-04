@@ -693,6 +693,109 @@ const ALL_KEYS = [
   const adminPageSrc = readFileSync(fileURLToPath(new URL('../src/pages/AdminSystemSettings.tsx', import.meta.url)), 'utf8')
   assert.ok(adminPageSrc.includes('LlmConnectionDialog') && adminPageSrc.includes('scope="admin"'), 'admin page uses shared LlmConnectionDialog')
   assert.ok(!adminPageSrc.includes('admin-sys-aux-test'), 'inline page test block moved into dialog')
+
+  // 11. Fix 1: Deferred clear-key (marked in dialog, submitted atomically with Save, zero mutation on Cancel).
+  const connClearOnly = logic.buildAuxConnSavePayload(fullItems, {
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'gpt-4o-mini',
+    apiKey: '',
+    clearKey: true,
+  })
+  assert.deepEqual(connClearOnly.errors, {})
+  assert.deepEqual(connClearOnly.values, { aux_llm_api_key: '' }, 'clearKey marks aux_llm_api_key="" for atomic clear')
+
+  const connClearAndChangeUrl = logic.buildAuxConnSavePayload(fullItems, {
+    baseUrl: 'http://localhost:11434/v1',
+    model: 'qwen3:8b',
+    apiKey: '',
+    clearKey: true,
+  })
+  assert.deepEqual(connClearAndChangeUrl.values, {
+    aux_llm_base_url: 'http://localhost:11434/v1',
+    aux_llm_model: 'qwen3:8b',
+    aux_llm_api_key: '',
+  }, 'clearKey submits atomically alongside changed URL and model')
+
+  const connNewKeyOverridesClear = logic.buildAuxConnSavePayload(fullItems, {
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'gpt-4o-mini',
+    apiKey: 'sk-brand-new',
+    clearKey: true,
+  })
+  assert.deepEqual(connNewKeyOverridesClear.values, {
+    aux_llm_api_key: 'sk-brand-new',
+  }, 'typing a new key overrides clearKey')
+
+  const lockedKeyItems = fullItems.map((it) => (it.key === 'aux_llm_api_key' ? { ...it, locked: true } : it))
+  const connClearLocked = logic.buildAuxConnSavePayload(lockedKeyItems, {
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'gpt-4o-mini',
+    apiKey: '',
+    clearKey: true,
+  })
+  assert.equal('aux_llm_api_key' in connClearLocked.values, false, 'locked secret must not be cleared')
+
+  assert.ok(!dlgSrc.includes('onClearKey'), 'dialog must not immediately invoke a server delete callback on Clear Key')
+  assert.ok(dlgSrc.includes('clearKeyPending') && dlgSrc.includes("llm.conn.undoClearKey"), 'dialog supports pending clear state and undo')
+  assert.ok(!adminPageSrc.includes('DELETE') || !adminPageSrc.includes('handleAuxClearKey'), 'admin dialog no longer deletes key immediately')
+
+  // 12. Fix 3: Stale /models fetch responses are discarded on seq mismatch, abort, or URL mismatch.
+  assert.equal(
+    providers.isModelsFetchResponseCurrent({
+      reqSeq: 2,
+      latestSeq: 2,
+      reqUrl: 'https://api.openai.com/v1',
+      currentUrl: 'https://api.openai.com/v1/',
+      aborted: false,
+    }),
+    true,
+    'matching seq + normalized URL + non-aborted response is accepted',
+  )
+  assert.equal(
+    providers.isModelsFetchResponseCurrent({
+      reqSeq: 1,
+      latestSeq: 2,
+      reqUrl: 'https://api.openai.com/v1',
+      currentUrl: 'https://api.openai.com/v1',
+      aborted: false,
+    }),
+    false,
+    'older sequence number is rejected even for same URL (e.g. key changed)',
+  )
+  assert.equal(
+    providers.isModelsFetchResponseCurrent({
+      reqSeq: 2,
+      latestSeq: 2,
+      reqUrl: 'https://api.openai.com/v1',
+      currentUrl: 'https://openrouter.ai/api/v1',
+      aborted: false,
+    }),
+    false,
+    'response for previous URL is rejected after switching provider or editing URL',
+  )
+  assert.equal(
+    providers.isModelsFetchResponseCurrent({
+      reqSeq: 2,
+      latestSeq: 2,
+      reqUrl: 'https://api.openai.com/v1',
+      currentUrl: 'https://api.openai.com/v1',
+      aborted: true,
+    }),
+    false,
+    'aborted response is rejected',
+  )
+  assert.ok(dlgSrc.includes('new AbortController()') && dlgSrc.includes('isModelsFetchResponseCurrent'), 'dialog aborts and guards in-flight /models fetches')
+  assert.ok(dlgSrc.includes('invalidateModelsFetch()'), 'dialog invalidates in-flight /models fetches on provider/URL/key changes')
+  assert.ok(adminPageSrc.includes('signal: val.signal'), 'admin /models fetch forwards AbortSignal')
+
+  // 13. Fix 4: Live URL-to-provider reverse inference on manual URL edits inside Advanced.
+  assert.equal(providers.resolveProviderForUrlInput('https://api.openai.com/v1', 'admin'), 'openai')
+  assert.equal(providers.resolveProviderForUrlInput('https://api.deepseek.com/v1/', 'user'), 'deepseek')
+  assert.equal(providers.resolveProviderForUrlInput('https://my-proxy.internal/v1', 'admin'), 'custom')
+  assert.equal(providers.resolveProviderForUrlInput('http://localhost:11434/v1', 'admin'), 'ollama')
+  assert.equal(providers.resolveProviderForUrlInput('http://localhost:11434/v1', 'user'), 'custom')
+  assert.equal(providers.resolveProviderForUrlInput('', 'admin'), 'custom')
+  assert.ok(dlgSrc.includes('resolveProviderForUrlInput(nextUrl, scope)'), 'URL input onChange live-updates selected provider')
 }
 
 console.log('admin system settings: all tests passed')

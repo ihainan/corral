@@ -379,10 +379,12 @@ export function collectPageSettingsChanges(
 
 // buildAuxConnSavePayload validates and collects ONLY the three auxiliary model
 // connection keys (base_url, model, api_key) for atomic PUT /api/admin/settings.
-// Leaving apiKey empty omits aux_llm_api_key so the server preserves the stored key.
+// Leaving apiKey empty omits aux_llm_api_key so the server preserves the stored key,
+// unless clearKey is explicitly set (in which case aux_llm_api_key is sent as '' to
+// clear the stored key atomically on save).
 export function buildAuxConnSavePayload(
   items: AdminSettingItem[],
-  val: { baseUrl: string; model: string; apiKey: string },
+  val: { baseUrl: string; model: string; apiKey: string; clearKey?: boolean },
 ): {
   values: Record<string, boolean | number | string>
   errors: Record<string, string>
@@ -394,6 +396,12 @@ export function buildAuxConnSavePayload(
     aux_llm_api_key: val.apiKey,
   }
   const { values, errors } = collectSettingsChanges(connItems, connDraft)
+  if (val.clearKey && !val.apiKey.trim()) {
+    const keyItem = connItems.find((x) => x.key === 'aux_llm_api_key')
+    if (keyItem && !keyItem.locked && Boolean(keyItem.value)) {
+      values.aux_llm_api_key = ''
+    }
+  }
   return { values, errors }
 }
 

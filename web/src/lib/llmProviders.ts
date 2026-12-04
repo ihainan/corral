@@ -272,3 +272,28 @@ export function validateLlmBaseUrlInput(
   }
   return { ok: true, value: s.replace(/\/+$/, '') }
 }
+
+// Live reverse-inference for URL input edits (e.g. inside the "Advanced" URL field):
+// selects the matching preset when the edited URL matches one in scope, else "custom".
+export function resolveProviderForUrlInput(
+  rawUrl: string,
+  scope: LlmProviderScope,
+): LlmProviderId {
+  const matched = inferLlmProviderFromUrl(rawUrl, scope)
+  return matched ? matched.id : 'custom'
+}
+
+// Guard against stale async /models responses arriving after the user switched
+// provider, edited the URL, or changed the API key.
+export function isModelsFetchResponseCurrent(opts: {
+  reqSeq: number
+  latestSeq: number
+  reqUrl: string
+  currentUrl: string
+  aborted?: boolean
+}): boolean {
+  if (opts.aborted || opts.reqSeq !== opts.latestSeq) return false
+  const reqNorm = normalizeLlmBaseUrl(opts.reqUrl)
+  const curNorm = normalizeLlmBaseUrl(opts.currentUrl)
+  return Boolean(reqNorm && reqNorm === curNorm)
+}

@@ -3767,6 +3767,12 @@ details.adv > .form { margin-top: 16px; }
 .llm-key-row { display: flex; align-items: center; gap: 8px; }
 .llm-key-input-wrap { position: relative; flex: 1; min-width: 0; }
 .llm-key-input-wrap > .input { width: 100%; padding-right: 40px; }
+.llm-key-input-wrap.is-clear-pending > .input {
+  border-color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 6%, var(--surface));
+}
+.llm-key-input-wrap.is-clear-pending > .input::placeholder { color: var(--warn); }
+.llm-key-clear-hint { color: var(--warn); }
 .llm-key-eye {
   position: absolute; top: 50%; right: 4px; transform: translateY(-50%);
   width: 32px; height: 32px; color: var(--fg-3);

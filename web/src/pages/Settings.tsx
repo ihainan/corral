@@ -25,10 +25,12 @@ import { fetchUserTranslateModels, saveTranslateConfig, testTranslateConfig, TRA
 import {
   buildUserConnectionSavePatch,
   buildUserConnectionTestPayload,
+  createImmediatePatchQueue,
   hasPersonalConnectionConfigured,
   initialSelectedSource,
   needsPersonalApiKey,
   resolveTranslateUiState,
+  type ImmediatePatchQueue,
 } from './translateSettingsLogic'
 import { Avatar, AvatarTooLarge, squareAvatar } from '../components/Avatar'
 import { SubscriptionsSection } from './Subscriptions'
@@ -126,40 +128,110 @@ function Seg<T extends string>(props: { labelledBy: string; value: T; options: [
   )
 }
 
+type ImmediateTranslatePatch = {
+  enabled?: boolean
+  mode?: TranslateMode
+  target_lang?: string
+  aux_source?: 'org' | 'user'
+}
+
 function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
   const toast = useToast()
   const { config, refresh } = useTranslateConfig()
+  const [enabled, setEnabled] = useState<boolean>(() => Boolean(config?.enabled))
+  const [mode, setMode] = useState<TranslateMode>(() => (config?.mode === 'summarize' ? 'summarize' : 'translate'))
+  const [targetLang, setTargetLang] = useState<string>(() => config?.target_lang || 'zh-CN')
   const [auxSource, setAuxSource] = useState<'org' | 'user'>(() => initialSelectedSource(config))
-  const [busy, setBusy] = useState(false)
   const [connOpen, setConnOpen] = useState(false)
   const lastConfigRef = useRef<TranslateConfig | null>(null)
+  const batchAuxSourceTouchedRef = useRef(false)
+  const toastRef = useRef(toast)
+  toastRef.current = toast
+  const refreshRef = useRef(refresh)
+  refreshRef.current = refresh
   const modeId = useId()
   const langId = useId()
   const srcId = useId()
   const orgModelId = useId()
   const userConnId = useId()
 
+  const syncFromConfig = (cfg: TranslateConfig | null, forceSource = false) => {
+    if (!cfg) return
+    const prev = lastConfigRef.current
+    lastConfigRef.current = cfg
+    setEnabled(Boolean(cfg.enabled))
+    setMode(cfg.mode === 'summarize' ? 'summarize' : 'translate')
+    setTargetLang(cfg.target_lang || 'zh-CN')
+    if (
+      forceSource ||
+      !prev ||
+      prev.org_aux?.configured !== cfg.org_aux?.configured ||
+      prev.org_aux?.allow_user !== cfg.org_aux?.allow_user ||
+      prev.active_source !== cfg.active_source
+    ) {
+      setAuxSource(initialSelectedSource(cfg))
+    }
+  }
+
+  const queueRef = useRef<ImmediatePatchQueue<ImmediateTranslatePatch> | null>(null)
+  if (!queueRef.current) {
+    queueRef.current = createImmediatePatchQueue<ImmediateTranslatePatch, TranslateConfig>({
+      send: (patch) => saveTranslateConfig(patch),
+      onSuccess: (saved, patch, meta) => {
+        if (patch.aux_source !== undefined) {
+          batchAuxSourceTouchedRef.current = true
+        }
+        if (patch.enabled !== undefined && meta.pendingPatch?.enabled === undefined) {
+          if (needsPersonalApiKey(saved)) {
+            toastRef.current(t('convo.translate.needKey'))
+          } else {
+            toastRef.current(t(saved.enabled ? 'convo.translate.enabled' : 'convo.translate.disabled'))
+          }
+        }
+        if (meta.idle) {
+          const forceSource = batchAuxSourceTouchedRef.current
+          batchAuxSourceTouchedRef.current = false
+          syncFromConfig(saved, forceSource)
+        } else {
+          lastConfigRef.current = saved
+        }
+      },
+      onError: (err, meta) => {
+        const touchedSource =
+          batchAuxSourceTouchedRef.current ||
+          meta.failedPatch.aux_source !== undefined ||
+          meta.droppedPatch?.aux_source !== undefined
+        batchAuxSourceTouchedRef.current = false
+        const serverCfg = lastConfigRef.current
+        if (serverCfg) {
+          setEnabled(Boolean(serverCfg.enabled))
+          setMode(serverCfg.mode === 'summarize' ? 'summarize' : 'translate')
+          setTargetLang(serverCfg.target_lang || 'zh-CN')
+          if (touchedSource) {
+            setAuxSource(initialSelectedSource(serverCfg))
+          }
+        }
+        toastRef.current(errorText(err), true)
+        void refreshRef.current()
+      },
+    })
+  }
+
   useEffect(() => onDirty(false), [onDirty])
   useEffect(() => {
     void refresh()
   }, [refresh])
+  useEffect(() => () => queueRef.current?.reset(), [])
 
   useEffect(() => {
     if (!config) return
-    const prev = lastConfigRef.current
-    lastConfigRef.current = config
-    if (
-      !prev ||
-      prev.org_aux?.configured !== config.org_aux?.configured ||
-      prev.org_aux?.allow_user !== config.org_aux?.allow_user ||
-      prev.active_source !== config.active_source
-    ) {
-      setAuxSource(initialSelectedSource(config))
+    if (queueRef.current?.isBusy()) {
+      lastConfigRef.current = config
+      return
     }
+    syncFromConfig(config, false)
   }, [config])
 
-  const mode: TranslateMode = config?.mode === 'summarize' ? 'summarize' : 'translate'
-  const targetLang = config?.target_lang || 'zh-CN'
   const ui = resolveTranslateUiState(config, auxSource)
   const personalConfigured = hasPersonalConnectionConfigured(config)
   const personalSummary = describeLlmConnection({
@@ -170,50 +242,35 @@ function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
     customLabel: t('llm.conn.custom'),
   })
 
-  const toggleEnabled = async (next: boolean) => {
-    if (busy) return
-    setBusy(true)
-    try {
-      const saved = await saveTranslateConfig({ enabled: next })
-      if (needsPersonalApiKey(saved)) {
-        toast(t('convo.translate.needKey'))
-      } else {
-        toast(t(saved.enabled ? 'convo.translate.enabled' : 'convo.translate.disabled'))
-      }
-    } catch (err) {
-      toast(errorText(err), true)
-    } finally {
-      setBusy(false)
-    }
+  const toggleEnabled = (next: boolean) => {
+    setEnabled(next)
+    void queueRef.current?.enqueue({ enabled: next })
   }
 
-  const updateImmediate = async (patch: { mode?: TranslateMode; target_lang?: string; aux_source?: 'org' | 'user' }) => {
-    if (busy) return
-    setBusy(true)
-    try {
-      const saved = await saveTranslateConfig(patch)
-      if (patch.aux_source) {
-        setAuxSource(initialSelectedSource(saved))
-      }
-    } catch (err) {
-      toast(errorText(err), true)
-    } finally {
-      setBusy(false)
-    }
+  const handleModeChange = (next: TranslateMode) => {
+    if (next === mode) return
+    setMode(next)
+    void queueRef.current?.enqueue({ mode: next })
+  }
+
+  const handleTargetLangChange = (next: string) => {
+    if (next === targetLang) return
+    setTargetLang(next)
+    void queueRef.current?.enqueue({ target_lang: next })
   }
 
   const handleSourceChange = (next: 'org' | 'user') => {
     setAuxSource(next)
     if (next === 'org') {
-      void updateImmediate({ aux_source: 'org' })
+      void queueRef.current?.enqueue({ aux_source: 'org' })
     } else if (personalConfigured) {
-      void updateImmediate({ aux_source: 'user' })
+      void queueRef.current?.enqueue({ aux_source: 'user' })
     }
   }
 
   const handleConnSave = async (val: LlmConnectionValue) => {
     const saved = await saveTranslateConfig(buildUserConnectionSavePatch(val))
-    setAuxSource(initialSelectedSource(saved))
+    syncFromConfig(saved, true)
     toast(t('settings.saved'))
   }
 
@@ -221,16 +278,14 @@ function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
     return testTranslateConfig(buildUserConnectionTestPayload(config, val))
   }
 
-  const handleConnFetchModels = async (val: { baseUrl: string; apiKey: string }) => {
-    return fetchUserTranslateModels({
-      base_url: val.baseUrl,
-      ...(val.apiKey ? { api_key: val.apiKey } : {}),
-    })
-  }
-
-  const handleConnClearKey = async () => {
-    await saveTranslateConfig({ clear_key: true })
-    toast(t('settings.saved'))
+  const handleConnFetchModels = async (val: { baseUrl: string; apiKey: string; signal?: AbortSignal }) => {
+    return fetchUserTranslateModels(
+      {
+        base_url: val.baseUrl,
+        ...(val.apiKey ? { api_key: val.apiKey } : {}),
+      },
+      val.signal,
+    )
   }
 
   return (
@@ -247,8 +302,8 @@ function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
         <Switch
           label={t('settings.translateEnable')}
           hint={t('settings.translateEnableHint')}
-          checked={!!config?.enabled}
-          onChange={(v) => void toggleEnabled(v)}
+          checked={enabled}
+          onChange={toggleEnabled}
         />
         <Setting
           label={t('settings.translateMode')}
@@ -259,9 +314,7 @@ function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
             labelledBy={modeId}
             value={mode}
             options={[['translate', t('settings.translateModeTranslate')], ['summarize', t('settings.translateModeSummarize')]]}
-            onChange={(v) => {
-              if (v !== mode) void updateImmediate({ mode: v })
-            }}
+            onChange={handleModeChange}
           />
         </Setting>
         <Setting label={t('settings.translateLang')} id={langId}>
@@ -269,8 +322,7 @@ function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
             className="input sm-select"
             aria-labelledby={langId}
             value={targetLang}
-            disabled={busy}
-            onChange={(e) => void updateImmediate({ target_lang: e.target.value })}
+            onChange={(e) => handleTargetLangChange(e.target.value)}
           >
             {TRANSLATE_LANGS.map((l) => (
               <option key={l.code} value={l.code}>{l.label}</option>
@@ -354,7 +406,6 @@ function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
               type="button"
               className="btn user-aux-edit-btn"
               aria-labelledby={userConnId}
-              disabled={busy}
               onClick={() => setConnOpen(true)}
             >
               {t(personalSummary.configured ? 'settings.translateUserConnEdit' : 'settings.translateUserConnSetup')}
@@ -371,10 +422,10 @@ function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
           initialBaseUrl={config?.base_url || ''}
           initialModel={config?.model || ''}
           hasSavedKey={!!config?.has_key}
+          canClearKey={!!config?.has_key}
           onSave={handleConnSave}
           onTest={handleConnTest}
           onFetchModels={handleConnFetchModels}
-          onClearKey={config?.has_key ? handleConnClearKey : undefined}
           onClose={() => setConnOpen(false)}
         />
       )}

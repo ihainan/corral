@@ -252,16 +252,119 @@ export function buildUserConnectionSavePatch(val: {
   baseUrl: string
   model: string
   apiKey: string
+  clearKey?: boolean
 }): TranslateConfigPatch {
   const patch: TranslateConfigPatch = {
     aux_source: 'user',
     base_url: val.baseUrl.trim(),
     model: val.model.trim(),
   }
-  if (val.apiKey.trim()) {
-    patch.api_key = val.apiKey.trim()
+  const trimmedKey = val.apiKey.trim()
+  if (trimmedKey) {
+    patch.api_key = trimmedKey
+  } else if (val.clearKey) {
+    patch.clear_key = true
   }
   return patch
+}
+
+export interface ImmediatePatchQueueMeta<TPatch extends Record<string, unknown>> {
+  idle: boolean
+  pendingPatch: TPatch | null
+}
+
+export interface ImmediatePatchQueueErrorMeta<TPatch extends Record<string, unknown>> {
+  failedPatch: TPatch
+  droppedPatch: TPatch | null
+}
+
+export interface ImmediatePatchQueue<TPatch extends Record<string, unknown>> {
+  enqueue: (patch: TPatch) => Promise<void>
+  isBusy: () => boolean
+  reset: () => void
+}
+
+// Coalescing serial queue for immediate settings updates: changes made while a
+// request is in flight are merged and flushed right after the active request
+// completes so the server always converges to the latest UI state.
+export function createImmediatePatchQueue<
+  TPatch extends Record<string, unknown>,
+  TResult,
+>(opts: {
+  send: (patch: TPatch) => Promise<TResult>
+  onSuccess?: (res: TResult, patch: TPatch, meta: ImmediatePatchQueueMeta<TPatch>) => void
+  onError?: (err: unknown, meta: ImmediatePatchQueueErrorMeta<TPatch>) => void
+  onBusyChange?: (busy: boolean) => void
+}): ImmediatePatchQueue<TPatch> {
+  let inFlight = false
+  let pending: TPatch | null = null
+  let drainPromise: Promise<void> | null = null
+  let gen = 0
+
+  const peekPending = (): TPatch | null => pending
+  const setBusy = (next: boolean) => {
+    opts.onBusyChange?.(next)
+  }
+
+  const drain = async (runGen: number): Promise<void> => {
+    inFlight = true
+    setBusy(true)
+    try {
+      while (peekPending() !== null && runGen === gen) {
+        const batch = peekPending()!
+        pending = null
+        let res: TResult
+        try {
+          res = await opts.send(batch)
+        } catch (err) {
+          if (runGen !== gen) return
+          const dropped = peekPending()
+          pending = null
+          inFlight = false
+          setBusy(false)
+          opts.onError?.(err, { failedPatch: batch, droppedPatch: dropped })
+          return
+        }
+        if (runGen !== gen) return
+        const nextPending = peekPending()
+        if (nextPending === null) {
+          inFlight = false
+          setBusy(false)
+          opts.onSuccess?.(res, batch, { idle: true, pendingPatch: null })
+          return
+        }
+        opts.onSuccess?.(res, batch, { idle: false, pendingPatch: { ...nextPending } })
+      }
+    } finally {
+      if (runGen === gen && inFlight) {
+        inFlight = false
+        setBusy(false)
+      }
+    }
+  }
+
+  return {
+    enqueue(patch: TPatch): Promise<void> {
+      pending = pending ? { ...pending, ...patch } : { ...patch }
+      if (!inFlight) {
+        const runGen = gen
+        drainPromise = drain(runGen).finally(() => {
+          if (runGen === gen) drainPromise = null
+        })
+      }
+      return drainPromise ?? Promise.resolve()
+    },
+    isBusy(): boolean {
+      return inFlight || pending !== null
+    },
+    reset(): void {
+      gen += 1
+      inFlight = false
+      pending = null
+      drainPromise = null
+      setBusy(false)
+    },
+  }
 }
 
 export function buildUserConnectionTestPayload(
