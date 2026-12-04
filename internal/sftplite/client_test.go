@@ -392,3 +392,58 @@ func TestReadRangeRefusesOversizedData(t *testing.T) {
 		t.Fatalf("oversized data: %v", err)
 	}
 }
+
+func TestSFTPOpenFstatAndReadRange(t *testing.T) {
+	dir := t.TempDir()
+	body := []byte("hello fstat world")
+	p := filepath.Join(dir, "sample.json")
+	if err := os.WriteFile(p, body, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	c := serve(t, dir)
+
+	f, err := c.Open(p)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	fi, err := f.Fstat()
+	if err != nil {
+		t.Fatalf("Fstat: %v", err)
+	}
+	if !fi.Mode().IsRegular() || fi.Size() != int64(len(body)) || fi.Name() != "sample.json" || fi.ModTime().IsZero() {
+		t.Fatalf("unexpected Fstat FileInfo: name=%q mode=%v size=%d mtime=%v", fi.Name(), fi.Mode(), fi.Size(), fi.ModTime())
+	}
+	got, err := f.ReadRange(0, int(fi.Size())+1)
+	if err != nil || string(got) != string(body) {
+		t.Fatalf("File.ReadRange = (%q, %v), want %q", string(got), err, string(body))
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	// Closing twice is a no-op.
+	if err := f.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+
+	// Missing file returns fs.ErrNotExist.
+	if _, err := c.Open(filepath.Join(dir, "missing")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("Open missing: %v", err)
+	}
+
+	// Malformed FSTAT attrs packet fails cleanly.
+	handle := cat([]byte{fxpHandle}, sstr("h"))
+	badAttrs := cat([]byte{fxpAttrs}, u32(0x10)) // unknown flag
+	closed := cat([]byte{fxpStatus}, u32(StatusOK))
+	sc, err := scripted(t, 3, handle, badAttrs, closed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sf, err := sc.Open("/x")
+	if err != nil {
+		t.Fatalf("scripted Open: %v", err)
+	}
+	if _, err := sf.Fstat(); !errors.Is(err, errBadPacket) {
+		t.Fatalf("malformed Fstat: %v", err)
+	}
+	_ = sf.Close()
+}

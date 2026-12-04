@@ -108,6 +108,69 @@ function createHarness() {
   let cursor = 0
   const sameDeps = (a, b) => a && b && a.length === b.length && a.every((v, i) => Object.is(v, b[i]))
 
+  const bodyEl = { tagName: 'BODY', label: 'BODY', inDialog: false, disabled: false, classList: { contains: () => false }, focus() { activeElement = bodyEl } }
+  let activeElement = bodyEl
+  let mounted = new Map() // identity key -> mock DOM element
+
+  function makeEl(node) {
+    const tag = typeof node.type === 'string' ? node.type.toUpperCase() : 'DIV'
+    const cls = String(node.props?.className ?? '').split(/\s+/).filter(Boolean)
+    const el = {
+      tagName: tag,
+      role: node.props?.role ?? '',
+      label: textOf(node),
+      inDialog: true,
+      disabled: !!node.props?.disabled,
+      classList: { contains: (c) => cls.includes(c) },
+      scrollTo() {},
+      scrollIntoView() {},
+      focus() {
+        if (!el.disabled) activeElement = el
+      },
+    }
+    return el
+  }
+
+  function commitRefs(tree) {
+    const nextMounted = new Map()
+    let pathIdx = 0
+    const walk = (node, trail) => {
+      if (!node || typeof node !== 'object') return
+      if (Array.isArray(node)) {
+        node.forEach((child, i) => walk(child, `${trail}[${i}]`))
+        return
+      }
+      const key = node.props?.key != null ? `${trail}#k:${node.props.key}` : `${trail}#${pathIdx++}:${String(node.type)}`
+      if (node.props?.ref) {
+        let el = mounted.get(key)
+        if (!el || el.tagName !== (typeof node.type === 'string' ? node.type.toUpperCase() : 'DIV')) {
+          el = makeEl(node)
+        } else {
+          const cls = String(node.props?.className ?? '').split(/\s+/).filter(Boolean)
+          el.role = node.props?.role ?? ''
+          el.label = textOf(node)
+          el.disabled = !!node.props?.disabled
+          el.classList = { contains: (c) => cls.includes(c) }
+        }
+        nextMounted.set(key, el)
+        if (typeof node.props.ref === 'function') {
+          node.props.ref(el)
+        } else if (typeof node.props.ref === 'object') {
+          node.props.ref.current = el
+        }
+      }
+      walk(node.props?.children, key)
+      walk(node.children, key)
+    }
+    walk(tree, 'root')
+    // Simulate browser focus loss when the focused element is unmounted or disabled.
+    const stillAlive = [...nextMounted.values()].includes(activeElement)
+    if (activeElement !== bodyEl && (!stillAlive || activeElement.disabled)) {
+      activeElement = bodyEl
+    }
+    mounted = nextMounted
+  }
+
   globalThis.__dpReact = {
     useState: (init) => {
       const i = cursor++
@@ -146,9 +209,29 @@ function createHarness() {
   }
 
   return {
+    get activeElement() {
+      return activeElement
+    },
+    setActiveElement(el) {
+      activeElement = el ?? bodyEl
+    },
+    dispatchKey(tree, key) {
+      // Only events whose target is inside the dialog reach dialogProps.onKeyDown.
+      if (!activeElement.inDialog) return false
+      let prevented = false
+      tree.props.dialogProps.onKeyDown({
+        key,
+        target: activeElement,
+        preventDefault() {
+          prevented = true
+        },
+      })
+      return prevented || true
+    },
     render(Component, props) {
       cursor = 0
       const tree = Component(props)
+      commitRefs(tree)
       while (pendingEffects.length > 0) {
         const fn = pendingEffects.shift()
         fn()
@@ -339,6 +422,108 @@ const listDir = async (p) => {
   await flush()
   const tree = h.render(RemoteDirPickerDialog, props)
   assert.ok(textOf(tree).includes('newAgent.dirPicker.errFailed'), 'expected read failure prompt')
+}
+
+// Scenario D: Keyboard focus is preserved inside the dialog after directory transitions
+// (entering a subfolder, entering an empty subfolder, Backspace back up, and error states).
+{
+  const h = createHarness()
+  const props = {
+    sessionId: 's1',
+    initialPath: '',
+    listDir,
+    onSelect: () => {},
+    onClose: () => {},
+  }
+  const getRows = (t) => findAll(t, (n) => n.type === 'button' && n.props?.role === 'option')
+
+  h.render(RemoteDirPickerDialog, props)
+  await flush()
+  let tree = h.render(RemoteDirPickerDialog, props)
+
+  // Initial listing loaded (/home/alice): focus moves to first row ('projects').
+  assert.equal(h.activeElement.tagName, 'BUTTON', 'expected focus on first folder button after initial load')
+  assert.equal(h.activeElement.label, 'projects')
+
+  // ArrowDown moves focus to 'secret', ArrowUp moves back to 'projects'.
+  assert.ok(h.dispatchKey(tree, 'ArrowDown'))
+  tree = h.render(RemoteDirPickerDialog, props)
+  assert.equal(h.activeElement.label, 'secret')
+  assert.ok(h.dispatchKey(tree, 'ArrowUp'))
+  tree = h.render(RemoteDirPickerDialog, props)
+  assert.equal(h.activeElement.label, 'projects')
+
+  // Enter focused 'projects' folder -> 'projects' button unmounts; focus must NOT drop to BODY,
+  // and must move to the new first folder ('corral').
+  getRows(tree)[0].props.onClick()
+  await flush()
+  tree = h.render(RemoteDirPickerDialog, props)
+  assert.notEqual(h.activeElement.tagName, 'BODY', 'focus must not fall to BODY after entering subfolder')
+  assert.equal(h.activeElement.tagName, 'BUTTON')
+  assert.equal(h.activeElement.label, 'corral')
+
+  // Keyboard ArrowDown still reaches dialog handler because focus stayed inside the dialog.
+  assert.ok(h.dispatchKey(tree, 'ArrowDown'))
+  tree = h.render(RemoteDirPickerDialog, props)
+  assert.equal(h.activeElement.label, 'corral')
+
+  // Enter 'corral' (empty visible dir — only hidden .git): focus must move to the list container
+  // (or an enabled control inside the dialog), NOT BODY, so Backspace continues working.
+  getRows(tree)[0].props.onClick()
+  await flush()
+  tree = h.render(RemoteDirPickerDialog, props)
+  assert.equal(getRows(tree).length, 0)
+  assert.notEqual(h.activeElement.tagName, 'BODY', 'focus must not fall to BODY in empty subfolder')
+  assert.equal(h.activeElement.role, 'listbox')
+
+  // Press Backspace from empty dir -> returns to /home/alice/projects and focuses 'corral'.
+  assert.ok(h.dispatchKey(tree, 'Backspace'))
+  await flush()
+  tree = h.render(RemoteDirPickerDialog, props)
+  assert.ok(textOf(tree).includes('/home/alice/projects'))
+  assert.equal(h.activeElement.tagName, 'BUTTON')
+  assert.equal(h.activeElement.label, 'corral')
+
+  // Press Backspace again -> returns to /home/alice and focuses 'projects'.
+  assert.ok(h.dispatchKey(tree, 'Backspace'))
+  await flush()
+  tree = h.render(RemoteDirPickerDialog, props)
+  assert.equal(h.activeElement.label, 'projects')
+
+  // Navigate to 'secret' (permission_denied error) -> focus stays inside dialog (list container)
+  // so Backspace still recovers to /home/alice.
+  assert.ok(h.dispatchKey(tree, 'ArrowDown'))
+  tree = h.render(RemoteDirPickerDialog, props)
+  assert.equal(h.activeElement.label, 'secret')
+  getRows(tree)[1].props.onClick()
+  await flush()
+  tree = h.render(RemoteDirPickerDialog, props)
+  assert.ok(textOf(tree).includes('newAgent.dirPicker.errPermission'))
+  assert.notEqual(h.activeElement.tagName, 'BODY', 'focus must not fall to BODY on directory error')
+  assert.ok(h.dispatchKey(tree, 'Backspace'))
+  await flush()
+  tree = h.render(RemoteDirPickerDialog, props)
+  assert.equal(h.activeElement.label, 'projects')
+
+  // Re-enter projects -> corral and click inline "show hidden" link button (which unmounts itself);
+  // focus must move to the newly shown '.git' row instead of dropping to BODY.
+  getRows(tree)[0].props.onClick()
+  await flush()
+  tree = h.render(RemoteDirPickerDialog, props)
+  getRows(tree)[0].props.onClick()
+  await flush()
+  tree = h.render(RemoteDirPickerDialog, props)
+  const inlineShowBtn = findAll(tree, (n) => n.type === 'button' && n.props?.className === 'link-btn')[0]
+  assert.ok(inlineShowBtn)
+  inlineShowBtn.props.onClick()
+  tree = h.render(RemoteDirPickerDialog, props)
+  assert.equal(h.activeElement.tagName, 'BUTTON')
+  assert.equal(h.activeElement.label, '.git')
+  assert.ok(h.dispatchKey(tree, 'Backspace'))
+  await flush()
+  tree = h.render(RemoteDirPickerDialog, props)
+  assert.ok(textOf(tree).includes('/home/alice/projects'))
+  assert.equal(h.activeElement.tagName, 'BUTTON')
 }
 
 console.log('remote dir picker tests: ok')

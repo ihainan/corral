@@ -53,6 +53,7 @@ export function RemoteDirPickerDialog({
   const [error, setError] = useState<DirErrorState | null>(null)
   const [showHidden, setShowHidden] = useState(false)
   const [activeIdx, setActiveIdx] = useState(0)
+  const [navGen, setNavGen] = useState(0)
 
   const seq = useRef(0)
   const crumbsRef = useRef<HTMLElement>(null)
@@ -64,6 +65,7 @@ export function RemoteDirPickerDialog({
     setPath(l.path)
     setError(null)
     setActiveIdx(0)
+    setNavGen((g) => g + 1)
     listRef.current?.scrollTo?.(0, 0)
   }, [])
 
@@ -102,10 +104,12 @@ export function RemoteDirPickerDialog({
           } catch (homeErr) {
             if (n !== seq.current) return
             setError(formatError(homeErr, ''))
+            setNavGen((g) => g + 1)
             return
           }
         }
         setError(formatError(e, targetPath))
+        setNavGen((g) => g + 1)
       } finally {
         if (n === seq.current) setLoading(false)
       }
@@ -146,11 +150,13 @@ export function RemoteDirPickerDialog({
             setPath(homeListing.path)
             setListing(homeListing)
             setError(formatError(subErr, resolved))
+            setNavGen((g) => g + 1)
           }
         }
       } catch (homeErr) {
         if (n !== seq.current) return
         setError(formatError(homeErr, ''))
+        setNavGen((g) => g + 1)
       } finally {
         if (n === seq.current) setLoading(false)
       }
@@ -169,6 +175,21 @@ export function RemoteDirPickerDialog({
       return prev < 0 || prev >= dirs.length ? 0 : prev
     })
   }, [dirs.length])
+
+  // After a directory navigation completes (or fails), move focus into the new
+  // listing's first folder row (or the listbox container when empty/errored) so
+  // unmounting the previously focused button never drops focus to document.body.
+  useEffect(() => {
+    if (navGen === 0) return
+    if (!error && dirs.length > 0 && rowRefs.current[0]) {
+      rowRefs.current[0].focus()
+      return
+    }
+    listRef.current?.focus?.()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [navGen])
+
+  rowRefs.current.length = dirs.length
 
   useEffect(() => {
     const el = crumbsRef.current
@@ -365,7 +386,10 @@ export function RemoteDirPickerDialog({
                   <button
                     type="button"
                     className="link-btn"
-                    onClick={() => setShowHidden(true)}
+                    onClick={() => {
+                      setShowHidden(true)
+                      setNavGen((g) => g + 1)
+                    }}
                   >
                     {t('newAgent.dirPicker.showHidden')}
                   </button>

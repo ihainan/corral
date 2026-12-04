@@ -6,8 +6,10 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"net/http"
+	"os"
 	"path"
 	"regexp"
 	"sort"
@@ -1375,6 +1377,59 @@ func claudeModelCLIArg(o modelOpt) string {
 	return ""
 }
 
+func buildAgentModelChoices(kind string, emit func(add func(val, label, desc string))) []agentModelChoice {
+	out := []agentModelChoice{}
+	seen := map[string]bool{}
+	add := func(val, label, desc string) {
+		val = strings.TrimSpace(val)
+		if val == "" || seen[val] || !agentModelOK(kind, val) {
+			return
+		}
+		seen[val] = true
+		label = strings.TrimSpace(label)
+		if label == "" {
+			label = val
+		}
+		out = append(out, agentModelChoice{
+			Value:    val,
+			Label:    label,
+			Desc:     strings.TrimSpace(desc),
+			Provider: inferModelProvider(val, label),
+		})
+	}
+	emit(add)
+	return out
+}
+
+func codexChoicesFromOpts(opts []modelOpt) []agentModelChoice {
+	return buildAgentModelChoices("codex", func(add func(val, label, desc string)) {
+		for _, o := range opts {
+			val := strings.TrimSpace(o.Slug)
+			if val == "" {
+				val = strings.TrimSpace(o.Label)
+			}
+			add(val, o.Label, o.Desc)
+		}
+	})
+}
+
+func devinChoicesFromCatalog(cat devinModelCatalog) []agentModelChoice {
+	return buildAgentModelChoices("devin", func(add func(val, label, desc string)) {
+		for _, g := range cat.Groups {
+			if g.DefaultSlug != "" {
+				add(g.DefaultSlug, g.Name, g.DefaultSlug)
+			}
+			for _, v := range g.Variants {
+				lbl := g.Name
+				if v.Effort != "" {
+					lbl = g.Name + " · " + v.Effort
+				}
+				add(v.Slug, lbl, v.Slug)
+			}
+		}
+	})
+}
+
 // cachedAgentModels returns the last cached model options for (hostID, kind)
 // from in-memory / SQLite caches without issuing any SSH command.
 func (s *Server) cachedAgentModels(ctx context.Context, hostID int64, kind string) []agentModelChoice {
@@ -1422,32 +1477,46 @@ func (s *Server) cachedAgentModels(ctx context.Context, hostID int64, kind strin
 
 	case "codex":
 		prefix := "codex:" + strconv.FormatInt(hostID, 10) + "\x00"
-		var opts []modelOpt
+		var bestChoices []agentModelChoice
 		var bestAt time.Time
+		haveBest := false
+		consider := func(cand []modelOpt, at time.Time) {
+			if len(cand) == 0 {
+				return
+			}
+			choices := codexChoicesFromOpts(cand)
+			if len(choices) == 0 {
+				return
+			}
+			if !haveBest || at.After(bestAt) {
+				bestChoices = choices
+				bestAt = at
+				haveBest = true
+			}
+		}
 		codexModelsCacheMu.Lock()
 		for k, ent := range codexModelsCache {
-			if strings.HasPrefix(k, prefix) && len(ent.opts) > 0 && ent.at.After(bestAt) {
-				bestAt = ent.at
-				opts = append([]modelOpt(nil), ent.opts...)
+			if strings.HasPrefix(k, prefix) && len(ent.opts) > 0 {
+				consider(append([]modelOpt(nil), ent.opts...), ent.at)
 			}
 		}
 		codexModelsCacheMu.Unlock()
-		if len(opts) == 0 && s.store != nil {
-			if _, raw, found, err := s.store.LatestModelListByPrefix(ctx, prefix); err == nil && found {
-				_ = json.Unmarshal(raw, &opts)
+		if s.store != nil {
+			if atUnix, raw, found, err := s.store.LatestModelListByPrefix(ctx, prefix); err == nil && found {
+				var parsed []modelOpt
+				if json.Unmarshal(raw, &parsed) == nil && len(parsed) > 0 {
+					consider(parsed, time.Unix(atUnix, 0))
+				}
 			}
-			if len(opts) == 0 {
-				if _, raw, found, err := s.store.ModelList(ctx, codexHostModelStoreKey(hostID)); err == nil && found {
-					_ = json.Unmarshal(raw, &opts)
+			if atUnix, raw, found, err := s.store.ModelList(ctx, codexHostModelStoreKey(hostID)); err == nil && found {
+				var parsed []modelOpt
+				if json.Unmarshal(raw, &parsed) == nil && len(parsed) > 0 {
+					consider(parsed, time.Unix(atUnix, 0))
 				}
 			}
 		}
-		for _, o := range opts {
-			val := strings.TrimSpace(o.Slug)
-			if val == "" {
-				val = strings.TrimSpace(o.Label)
-			}
-			add(val, o.Label, o.Desc)
+		if len(bestChoices) > 0 {
+			return bestChoices
 		}
 
 	case "opencode":
@@ -1527,19 +1596,13 @@ func (s *Server) cachedAgentModels(ctx context.Context, hostID int64, kind strin
 	return out
 }
 
-// refreshAgentModelsViaSFTP reads a CLI's local on-disk model cache file over
-// SFTP (no remote command executed) and updates the persistent SQLite cache.
-// Supported kinds: codex (~/.codex/models_cache.json) and devin
-// (~/.cache/devin/cli/model_configs_v7.*.bin).
-func (s *Server) refreshAgentModelsViaSFTP(ctx context.Context, sess *term.Session, kind string) (bool, string) {
-	if sess == nil || sess.HostID <= 0 || !agentKindCanSFTPRefresh(kind) {
-		return false, "unsupported"
-	}
-	const (
-		codexSFTPCap = 4 << 20
-		devinSFTPCap = 8 << 20
-	)
-	checkDirNoSymlink := func(c *sftplite.Client, p string) error {
+const (
+	codexSFTPCap = 4 << 20
+	devinSFTPCap = 8 << 20
+)
+
+func readAgentModelsSFTP(c *sftplite.Client, kind string) ([]byte, error) {
+	checkDirNoSymlink := func(p string) error {
 		fi, err := c.Lstat(p)
 		if err != nil {
 			return err
@@ -1549,120 +1612,205 @@ func (s *Server) refreshAgentModelsViaSFTP(ctx context.Context, sess *term.Sessi
 		}
 		return nil
 	}
-	var (
-		codexRaw []byte
-		devinRaw []byte
-	)
-	err := s.withSFTP(ctx, sess, convoReadLimit, func(c *sftplite.Client) error {
-		home, err := c.RealPath(".")
+	// Open first, then FSTAT the already-opened handle to verify regular file
+	// and size cap, verify parent directories and path Lstat/RealPath match the
+	// open handle before reading, read strictly from that handle, and re-verify
+	// while the handle is still open.
+	readSafeRegularFile := func(parentDirs []string, filePath string, maxSize int64) (data []byte, err error) {
+		f, err := c.Open(filePath)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		switch kind {
-		case "codex":
-			codexDir := path.Join(home, ".codex")
-			if err := checkDirNoSymlink(c, codexDir); err != nil {
-				return err
+		defer func() {
+			if cerr := f.Close(); errors.Is(cerr, io.ErrUnexpectedEOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+				data, err = nil, cerr
 			}
-			cachePath := path.Join(codexDir, "models_cache.json")
-			fi, err := c.Lstat(cachePath)
-			if err != nil {
-				return err
-			}
-			if fi.Mode()&fs.ModeSymlink != 0 || !fi.Mode().IsRegular() || fi.Size() <= 0 || fi.Size() > codexSFTPCap {
-				return fs.ErrNotExist
-			}
-			raw, err := c.ReadRange(cachePath, 0, int(fi.Size()))
-			if err != nil {
-				return err
-			}
-			codexRaw = raw
-			return nil
+		}()
 
-		case "devin":
-			cur := home
-			for _, seg := range []string{".cache", "devin", "cli"} {
-				cur = path.Join(cur, seg)
-				if err := checkDirNoSymlink(c, cur); err != nil {
+		ffi, err := f.Fstat()
+		if err != nil {
+			return nil, err
+		}
+		if ffi.Mode()&fs.ModeSymlink != 0 || !ffi.Mode().IsRegular() || ffi.Size() <= 0 || ffi.Size() > maxSize {
+			return nil, fs.ErrNotExist
+		}
+
+		verifyPathMatchesHandle := func(ref os.FileInfo) error {
+			for _, dir := range parentDirs {
+				if err := checkDirNoSymlink(dir); err != nil {
 					return err
 				}
 			}
-			entries, _, err := c.ReadDirLimit(cur, 256)
+			lfi, err := c.Lstat(filePath)
 			if err != nil {
 				return err
 			}
-			var bestName string
-			var bestSize int64
-			var bestMtime time.Time
-			for _, e := range entries {
-				name := e.Name()
-				if !(name == "model_configs_v7.bin" || (strings.HasPrefix(name, "model_configs_v7.") && strings.HasSuffix(name, ".bin"))) {
-					continue
-				}
-				if e.Mode()&fs.ModeSymlink != 0 || !e.Mode().IsRegular() || e.Size() <= 0 || e.Size() > devinSFTPCap {
-					continue
-				}
-				if bestName == "" || e.ModTime().After(bestMtime) {
-					bestName = name
-					bestSize = e.Size()
-					bestMtime = e.ModTime()
-				}
-			}
-			if bestName == "" {
+			if lfi.Mode()&fs.ModeSymlink != 0 || !lfi.Mode().IsRegular() {
 				return fs.ErrNotExist
 			}
-			raw, err := c.ReadRange(path.Join(cur, bestName), 0, int(bestSize))
+			if lfi.Size() != ref.Size() || lfi.Mode() != ref.Mode() || !lfi.ModTime().Equal(ref.ModTime()) {
+				return fs.ErrNotExist
+			}
+			rp, err := c.RealPath(filePath)
 			if err != nil {
 				return err
 			}
-			devinRaw = raw
+			if path.Clean(rp) != path.Clean(filePath) {
+				return fs.ErrNotExist
+			}
 			return nil
 		}
+
+		if err := verifyPathMatchesHandle(ffi); err != nil {
+			return nil, err
+		}
+
+		// Read up to ffi.Size()+1 from the already-opened handle so concurrent
+		// growth beyond the verified size or cap is caught.
+		raw, err := f.ReadRange(0, int(ffi.Size())+1)
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(raw)) != ffi.Size() || int64(len(raw)) > maxSize {
+			return nil, fs.ErrNotExist
+		}
+
+		ffiAfter, err := f.Fstat()
+		if err != nil {
+			return nil, err
+		}
+		if ffiAfter.Mode() != ffi.Mode() || ffiAfter.Size() != ffi.Size() || !ffiAfter.ModTime().Equal(ffi.ModTime()) {
+			return nil, fs.ErrNotExist
+		}
+		if err := verifyPathMatchesHandle(ffiAfter); err != nil {
+			return nil, err
+		}
+		return raw, nil
+	}
+
+	home, err := c.RealPath(".")
+	if err != nil {
+		return nil, err
+	}
+	switch kind {
+	case "codex":
+		codexDir := path.Join(home, ".codex")
+		cachePath := path.Join(codexDir, "models_cache.json")
+		return readSafeRegularFile([]string{codexDir}, cachePath, codexSFTPCap)
+
+	case "devin":
+		cur := home
+		parentDirs := make([]string, 0, 3)
+		for _, seg := range []string{".cache", "devin", "cli"} {
+			cur = path.Join(cur, seg)
+			if err := checkDirNoSymlink(cur); err != nil {
+				return nil, err
+			}
+			parentDirs = append(parentDirs, cur)
+		}
+		entries, _, err := c.ReadDirLimit(cur, 256)
+		if err != nil {
+			return nil, err
+		}
+		var bestName string
+		var bestMtime time.Time
+		for _, e := range entries {
+			name := e.Name()
+			if strings.ContainsRune(name, '/') || !(name == "model_configs_v7.bin" || (strings.HasPrefix(name, "model_configs_v7.") && strings.HasSuffix(name, ".bin"))) {
+				continue
+			}
+			if e.Mode()&fs.ModeSymlink != 0 || !e.Mode().IsRegular() || e.Size() <= 0 || e.Size() > devinSFTPCap {
+				continue
+			}
+			if bestName == "" || e.ModTime().After(bestMtime) {
+				bestName = name
+				bestMtime = e.ModTime()
+			}
+		}
+		if bestName == "" {
+			return nil, fs.ErrNotExist
+		}
+		return readSafeRegularFile(parentDirs, path.Join(cur, bestName), devinSFTPCap)
+	}
+	return nil, fs.ErrNotExist
+}
+
+// refreshAgentModelsViaSFTP reads a CLI's local on-disk model cache file over
+// SFTP (no remote command executed) and updates the persistent SQLite cache.
+// Supported kinds: codex (~/.codex/models_cache.json) and devin
+// (~/.cache/devin/cli/model_configs_v7.*.bin).
+func (s *Server) refreshAgentModelsViaSFTP(ctx context.Context, sess *term.Session, kind string) (bool, string, []agentModelChoice) {
+	if sess == nil || sess.HostID <= 0 || !agentKindCanSFTPRefresh(kind) {
+		return false, "unsupported", nil
+	}
+	var rawData []byte
+	err := s.withSFTP(ctx, sess, convoReadLimit, func(c *sftplite.Client) error {
+		b, rerr := readAgentModelsSFTP(c, kind)
+		if rerr != nil {
+			return rerr
+		}
+		rawData = b
 		return nil
 	})
 	if err != nil {
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
-			return false, "not_found"
+			return false, "not_found", nil
 		case errors.Is(err, fs.ErrPermission):
-			return false, "permission_denied"
+			return false, "permission_denied", nil
 		case errors.Is(err, sshx.ErrBusy):
-			return false, "ssh_channels_busy"
+			return false, "ssh_channels_busy", nil
 		default:
-			return false, "sftp_failed"
+			return false, "sftp_failed", nil
 		}
 	}
 
 	switch kind {
 	case "codex":
+		codexRaw := rawData
 		now := time.Now()
 		if opts, fetchedAt, ok := parseCodexModelsCache(codexRaw, now); ok {
-			s.noteCodexDiskModels(ctx, sess.HostID, "", "", opts, fetchedAt)
-			return true, ""
+			if choices := codexChoicesFromOpts(opts); len(choices) > 0 {
+				s.noteCodexDiskModels(ctx, sess.HostID, "", "", opts, fetchedAt)
+				return true, "", choices
+			}
 		}
 		if opts, fetchedAt, ok := parseCodexModelsCacheLenient(codexRaw); ok {
-			ts := now
-			if !fetchedAt.IsZero() {
-				ts = fetchedAt
-			}
-			if s.store != nil {
-				if raw, err := json.Marshal(opts); err == nil {
-					_ = s.store.PutModelList(context.WithoutCancel(ctx), codexHostModelStoreKey(sess.HostID), ts.Unix(), raw)
+			if choices := codexChoicesFromOpts(opts); len(choices) > 0 {
+				ts := now
+				if !fetchedAt.IsZero() && !fetchedAt.After(now) {
+					ts = fetchedAt
 				}
+				if s.store != nil {
+					if raw, err := json.Marshal(opts); err == nil {
+						_ = s.store.PutModelList(context.WithoutCancel(ctx), codexHostModelStoreKey(sess.HostID), ts.Unix(), raw)
+					}
+				}
+				return true, "", choices
 			}
-			return true, ""
 		}
-		return false, "empty"
+		if len(codexRaw) > 0 && !json.Valid(codexRaw) {
+			return false, "parse_failed", nil
+		}
+		return false, "empty", nil
 
 	case "devin":
-		groups, ok := parseDevinModelConfigsBin(devinRaw)
-		if !ok || len(groups) == 0 {
-			return false, "empty"
+		groups, perr := parseDevinModelConfigsBin(ctx, rawData)
+		if perr != nil {
+			if errors.Is(perr, errDevinModelCacheEmpty) {
+				return false, "empty", nil
+			}
+			return false, "parse_failed", nil
 		}
-		s.storeDevinCatalog(ctx, sess.HostID, devinModelCatalog{Groups: groups, Source: "cache"})
-		return true, ""
+		cat := devinModelCatalog{Groups: groups, Source: "cache"}
+		choices := devinChoicesFromCatalog(cat)
+		if len(choices) == 0 {
+			return false, "empty", nil
+		}
+		s.storeDevinCatalog(ctx, sess.HostID, cat)
+		return true, "", choices
 	}
-	return false, "unsupported"
+	return false, "unsupported", nil
 }
 
 // GET /api/sessions/{id}/agent-models?kind=<kind>[&refresh=1]
@@ -1683,10 +1831,13 @@ func (s *Server) apiAgentModels(w http.ResponseWriter, r *http.Request) {
 	wantRefresh := r.URL.Query().Get("refresh") == "1"
 	var refreshed bool
 	var refreshErr string
+	var models []agentModelChoice
 	if wantRefresh && canRefresh {
-		refreshed, refreshErr = s.refreshAgentModelsViaSFTP(r.Context(), sess, kind)
+		refreshed, refreshErr, models = s.refreshAgentModelsViaSFTP(r.Context(), sess, kind)
 	}
-	models := s.cachedAgentModels(r.Context(), sess.HostID, kind)
+	if !refreshed || len(models) == 0 {
+		models = s.cachedAgentModels(r.Context(), sess.HostID, kind)
+	}
 	source := "detected"
 	if len(models) == 0 {
 		models = fallbackAgentModels(kind)

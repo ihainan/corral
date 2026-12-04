@@ -1122,7 +1122,7 @@ func (s *Server) convoModel(w http.ResponseWriter, ctx context.Context, sess *te
 			// (Not as the lists kept said, or not known how it ended: read again.)
 			s.forgetLists(context.WithoutCancel(ctx), procKey, kinKey)
 		}
-		if err == nil && target == "" {
+		if err == nil && target == "" && len(opts) > 0 {
 			// (With the lists' lock, as kinOffered's read of the store and
 			// its keeping of that are: an older list read from the store
 			// meanwhile is not kept over this one.)

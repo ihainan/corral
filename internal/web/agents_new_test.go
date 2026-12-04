@@ -3,7 +3,11 @@ package web
 import (
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -12,8 +16,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/ihainan/corral/internal/sftplite"
 	"github.com/ihainan/corral/internal/term"
 )
 
@@ -574,9 +580,9 @@ func TestParseDevinModelConfigsBin(t *testing.T) {
 		"fetched_at_secs": time.Now().Unix(),
 		"payload":         base64.StdEncoding.EncodeToString(payload),
 	})
-	groups, ok := parseDevinModelConfigsBin(raw)
-	if !ok || len(groups) != 1 {
-		t.Fatalf("parseDevinModelConfigsBin = (%+v, %v), want 1 group", groups, ok)
+	groups, err := parseDevinModelConfigsBin(context.Background(), raw)
+	if err != nil || len(groups) != 1 {
+		t.Fatalf("parseDevinModelConfigsBin = (%+v, %v), want 1 group", groups, err)
 	}
 	g := groups[0]
 	if g.Name != "Claude Opus 4.6" || g.DefaultSlug != "claude-opus-4-6-high" || !g.Recommended || len(g.Variants) != 2 {
@@ -585,8 +591,142 @@ func TestParseDevinModelConfigsBin(t *testing.T) {
 	if g.Variants[0].Effort != "medium" || g.Variants[1].Effort != "high" {
 		t.Fatalf("unexpected devin variant order: %+v", g.Variants)
 	}
-	if _, ok := parseDevinModelConfigsBin([]byte(`{"payload":"!!!not-base64!!!"}`)); ok {
+	if _, err := parseDevinModelConfigsBin(context.Background(), []byte(`{"payload":"!!!not-base64!!!"}`)); err == nil {
 		t.Fatalf("expected invalid base64 to fail")
+	}
+}
+
+func TestParseDevinModelConfigsBinRejectsTruncatedAndMalformed(t *testing.T) {
+	validEntry := dvPBFieldBytes(1, pbModelEntry(
+		"Claude Opus 4.6", "claude-opus-4-6-high", true, true,
+		pbGroup("Claude Opus 4.6", true, pbAttr("Reasoning Effort", 3, "High", 1)),
+	))
+	wrap := func(pb []byte) []byte {
+		raw, _ := json.Marshal(map[string]any{
+			"fetched_at_secs": time.Now().Unix(),
+			"payload":         base64.StdEncoding.EncodeToString(pb),
+		})
+		return raw
+	}
+
+	cases := []struct {
+		name string
+		pb   []byte
+	}{
+		{"truncated length-delimited field", append(append([]byte(nil), validEntry...), (1<<3)|2, 50, 'a', 'b')},
+		{"truncated varint tag", append(append([]byte(nil), validEntry...), 0x80)},
+		{"truncated varint value", append(append([]byte(nil), validEntry...), (11<<3)|0, 0x80)},
+		{"truncated fixed64", append(append([]byte(nil), validEntry...), (9<<3)|1, 1, 2, 3)},
+		{"truncated fixed32", append(append([]byte(nil), validEntry...), (9<<3)|5, 1, 2)},
+		{"zero field number", append(append([]byte(nil), validEntry...), 0x00, 0x01)},
+		{"unsupported wire type 3", append(append([]byte(nil), validEntry...), (9<<3)|3)},
+		{"truncated inner entry message", append(append([]byte(nil), validEntry...), dvPBFieldBytes(1, []byte{(22 << 3) | 2, 20, 'x', 'y'})...)},
+		{"truncated inner group message", append(append([]byte(nil), validEntry...), dvPBFieldBytes(1, pbModelEntry("Bad", "bad-slug", true, true, []byte{(1 << 3) | 2, 10, 'g'}))...)},
+		{"truncated inner attr message", append(append([]byte(nil), validEntry...), dvPBFieldBytes(1, pbModelEntry("Bad", "bad-slug", true, true, pbGroup("Bad", true, []byte{(1 << 3) | 2, 10, 'k'})))...)},
+	}
+	for _, tc := range cases {
+		if groups, err := parseDevinModelConfigsBin(context.Background(), wrap(tc.pb)); err == nil || len(groups) != 0 {
+			t.Errorf("%s: expected error and nil groups, got groups=%+v err=%v", tc.name, groups, err)
+		}
+	}
+}
+
+func TestParseDevinModelConfigsBinDedupLimitsAndCancel(t *testing.T) {
+	grp := pbGroup("Big Group", true, pbAttr("Reasoning Effort", 2, "High", 1))
+	buildPayload := func(n int, withDups bool) []byte {
+		var pb []byte
+		for i := 0; i < n; i++ {
+			idx := i
+			if withDups && i%2 == 1 {
+				idx = i - 1
+			}
+			slug := "big-model-" + string(rune('a'+(idx/17576)%26)) + string(rune('a'+(idx/676)%26)) + string(rune('a'+(idx/26)%26)) + string(rune('a'+idx%26))
+			pb = append(pb, dvPBFieldBytes(1, pbModelEntry("Big Group", slug, i == 0, i == 0, grp))...)
+		}
+		raw, _ := json.Marshal(map[string]any{
+			"fetched_at_secs": time.Now().Unix(),
+			"payload":         base64.StdEncoding.EncodeToString(pb),
+		})
+		return raw
+	}
+
+	// 1. Within limit: 3000 entries with duplicates deduplicate linearly and quickly.
+	rawWithin := buildPayload(3000, true)
+	start := time.Now()
+	groups, err := parseDevinModelConfigsBin(context.Background(), rawWithin)
+	elapsed := time.Since(start)
+	if err != nil || len(groups) != 1 || len(groups[0].Variants) != 1 {
+		t.Fatalf("within-limit parse = (%+v, %v)", groups, err)
+	}
+	// 1500 unique slugs: 1 primary + 1499 deduplicated alts.
+	if got := len(groups[0].Variants[0].Alts); got != 1499 {
+		t.Fatalf("expected 1499 deduplicated alts, got %d", got)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("linear alias dedup took unexpectedly long: %v", elapsed)
+	}
+
+	// 2. Exceeding entry limit fails with error.
+	rawTooMany := buildPayload(devinModelMaxEntries+1, false)
+	if _, err := parseDevinModelConfigsBin(context.Background(), rawTooMany); err == nil {
+		t.Fatalf("expected error for %d entries (> limit %d)", devinModelMaxEntries+1, devinModelMaxEntries)
+	}
+
+	// 3. Canceled context aborts parsing immediately.
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := parseDevinModelConfigsBin(cctx, rawWithin); err == nil {
+		t.Fatalf("expected canceled context to abort parse")
+	}
+}
+
+func TestAPIAgentModelsCodexCorruptPreservesExistingCache(t *testing.T) {
+	e := newFileEnv(t)
+	sess, err := e.h.terms.GetAny(e.sess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		codexModelsCacheMu.Lock()
+		clear(codexModelsCache)
+		codexModelsCacheMu.Unlock()
+	})
+	e.h.srv.noteCodexModels(context.Background(), sess.HostID, "api.openai.com", "key", []modelOpt{
+		{Label: "GPT-5.3 Codex", Slug: "gpt-5.3-codex"},
+	})
+
+	codexDir := filepath.Join(e.root, ".codex")
+	if err := os.MkdirAll(codexDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// 1. Truncated JSON -> refreshed=false, refresh_error=parse_failed, existing cache preserved.
+	if err := os.WriteFile(filepath.Join(codexDir, "models_cache.json"), []byte(`{"fetched_at":"2026-12-04T00:00:00Z","models":[{"slug":"gpt-cut"`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := e.c.do("GET", "/api/sessions/"+e.sess+"/agent-models?kind=codex&refresh=1", nil)
+	mustStatus(t, r, http.StatusOK, "codex truncated json")
+	body := r.json()
+	if body["refreshed"] != false || body["refresh_error"] != "parse_failed" {
+		t.Fatalf("truncated codex refresh = %+v, want refreshed=false parse_failed", body)
+	}
+	models := body["models"].([]any)
+	if len(models) != 1 || models[0].(map[string]any)["value"] != "gpt-5.3-codex" {
+		t.Fatalf("expected existing codex cache preserved, got %+v", models)
+	}
+
+	// 2. Valid JSON containing only unsafe slugs -> refreshed=false, existing cache preserved.
+	if err := os.WriteFile(filepath.Join(codexDir, "models_cache.json"), []byte(`{"fetched_at":"2026-12-04T00:00:00Z","models":[{"slug":"bad; rm -rf /","display_name":"Bad","visibility":"list"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r = e.c.do("GET", "/api/sessions/"+e.sess+"/agent-models?kind=codex&refresh=1", nil)
+	mustStatus(t, r, http.StatusOK, "codex unsafe-only models")
+	body = r.json()
+	if body["refreshed"] != false {
+		t.Fatalf("unsafe-only codex refresh = %+v, want refreshed=false", body)
+	}
+	models = body["models"].([]any)
+	if len(models) != 1 || models[0].(map[string]any)["value"] != "gpt-5.3-codex" {
+		t.Fatalf("expected existing codex cache preserved after unsafe-only file, got %+v", models)
 	}
 }
 
@@ -677,6 +817,497 @@ func TestAPIAgentModelsFallbackAndSFTPRefresh(t *testing.T) {
 	devinModels := body["models"].([]any)
 	if len(devinModels) != 1 || devinModels[0].(map[string]any)["value"] != "swe-2-high" {
 		t.Fatalf("devin sftp models = %+v", devinModels)
+	}
+}
+
+func TestAPIAgentModelsDevinTruncatedPreservesExistingCache(t *testing.T) {
+	e := newFileEnv(t)
+	sess, err := e.h.terms.GetAny(e.sess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		devinModelsCacheMu.Lock()
+		delete(devinModelsCache, sess.HostID)
+		devinModelsCacheMu.Unlock()
+	})
+
+	// Seed an existing complete Devin catalog in memory + SQLite.
+	e.h.srv.storeDevinCatalog(context.Background(), sess.HostID, devinModelCatalog{
+		Source: "cache",
+		Groups: []devinModelGroup{
+			{
+				Name: "Claude Opus 4.6", BaseSlug: "claude-opus-4-6", DefaultSlug: "claude-opus-4-6-high",
+				Variants: []devinModelVariant{{Slug: "claude-opus-4-6-high", Effort: "high"}},
+			},
+			{
+				Name: "SWE-2", BaseSlug: "swe-2", DefaultSlug: "swe-2-high",
+				Variants: []devinModelVariant{{Slug: "swe-2-high", Effort: "high"}},
+			},
+		},
+	})
+
+	// Write a truncated protobuf (valid first model + truncated length-delimited field).
+	devinDir := filepath.Join(e.root, ".cache", "devin", "cli")
+	if err := os.MkdirAll(devinDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var payload []byte
+	payload = append(payload, dvPBFieldBytes(1, pbModelEntry(
+		"Partial Only", "partial-only-high", true, true,
+		pbGroup("Partial Only", true, pbAttr("Reasoning Effort", 2, "High", 1)),
+	))...)
+	// Append field 1 (wire 2) declaring 100 bytes with only 3 bytes present.
+	payload = append(payload, (1<<3)|2, 100, 'a', 'b', 'c')
+	dvBin, _ := json.Marshal(map[string]any{
+		"fetched_at_secs": time.Now().Unix(),
+		"payload":         base64.StdEncoding.EncodeToString(payload),
+	})
+	if err := os.WriteFile(filepath.Join(devinDir, "model_configs_v7.trunc.bin"), dvBin, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	r := e.c.do("GET", "/api/sessions/"+e.sess+"/agent-models?kind=devin&refresh=1", nil)
+	mustStatus(t, r, http.StatusOK, "refresh truncated devin")
+	body := r.json()
+	if body["refreshed"] != false {
+		t.Fatalf("expected refreshed=false for truncated devin payload, got %+v", body)
+	}
+	if body["refresh_error"] == nil || body["refresh_error"] == "" {
+		t.Fatalf("expected non-empty refresh_error for truncated devin payload, got %+v", body)
+	}
+	// Existing complete list must be preserved in response, memory, and SQLite.
+	models := body["models"].([]any)
+	if len(models) != 2 {
+		t.Fatalf("expected existing 2 models preserved, got %+v", models)
+	}
+	devinModelsCacheMu.Lock()
+	delete(devinModelsCache, sess.HostID)
+	devinModelsCacheMu.Unlock()
+	reloaded := e.h.srv.cachedAgentModels(context.Background(), sess.HostID, "devin")
+	if len(reloaded) != 2 {
+		t.Fatalf("expected SQLite cache preserved after truncated refresh, got %+v", reloaded)
+	}
+}
+
+func TestAPIAgentModelsDevinEntryLimitRejected(t *testing.T) {
+	e := newFileEnv(t)
+	sess, err := e.h.terms.GetAny(e.sess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		devinModelsCacheMu.Lock()
+		delete(devinModelsCache, sess.HostID)
+		devinModelsCacheMu.Unlock()
+	})
+	e.h.srv.storeDevinCatalog(context.Background(), sess.HostID, devinModelCatalog{
+		Source: "cache",
+		Groups: []devinModelGroup{{
+			Name: "Existing", BaseSlug: "existing", DefaultSlug: "existing-high",
+			Variants: []devinModelVariant{{Slug: "existing-high", Effort: "high"}},
+		}},
+	})
+
+	devinDir := filepath.Join(e.root, ".cache", "devin", "cli")
+	if err := os.MkdirAll(devinDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Build > 4096 entries in the same group and effort.
+	var payload []byte
+	grp := pbGroup("Big Group", true, pbAttr("Reasoning Effort", 2, "High", 1))
+	for i := 0; i < 4097; i++ {
+		slug := "big-model-" + string(rune('a'+(i/17576)%26)) + string(rune('a'+(i/676)%26)) + string(rune('a'+(i/26)%26)) + string(rune('a'+i%26))
+		payload = append(payload, dvPBFieldBytes(1, pbModelEntry("Big Group", slug, i == 0, i == 0, grp))...)
+	}
+	dvBin, _ := json.Marshal(map[string]any{
+		"fetched_at_secs": time.Now().Unix(),
+		"payload":         base64.StdEncoding.EncodeToString(payload),
+	})
+	if err := os.WriteFile(filepath.Join(devinDir, "model_configs_v7.big.bin"), dvBin, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	r := e.c.do("GET", "/api/sessions/"+e.sess+"/agent-models?kind=devin&refresh=1", nil)
+	mustStatus(t, r, http.StatusOK, "refresh oversized entry count devin")
+	body := r.json()
+	if body["refreshed"] != false {
+		t.Fatalf("expected refreshed=false when entry count exceeds limit, got %+v", body)
+	}
+	models := body["models"].([]any)
+	if len(models) != 1 || models[0].(map[string]any)["value"] != "existing-high" {
+		t.Fatalf("expected existing cache preserved on limit error, got %+v", models)
+	}
+}
+
+type sftpPacketTap struct {
+	dst      io.Writer
+	onPacket func(typ byte, body []byte)
+	buf      []byte
+}
+
+func (w *sftpPacketTap) Write(p []byte) (int, error) {
+	w.buf = append(w.buf, p...)
+	for len(w.buf) >= 5 {
+		n := binary.BigEndian.Uint32(w.buf[:4])
+		if len(w.buf) < int(4+n) {
+			break
+		}
+		pkt := w.buf[:4+n]
+		if w.onPacket != nil && n >= 1 {
+			w.onPacket(pkt[4], pkt[5:])
+		}
+		if _, err := w.dst.Write(pkt); err != nil {
+			return 0, err
+		}
+		w.buf = w.buf[4+n:]
+	}
+	return len(p), nil
+}
+
+func serveTappedSFTP(t *testing.T, root string, onPacket func(typ byte, body []byte)) *sftplite.Client {
+	t.Helper()
+	cr, sw := io.Pipe()
+	sr, cw := io.Pipe()
+	srv, err := sftp.NewServer(struct {
+		io.Reader
+		io.WriteCloser
+	}{sr, sw}, sftp.WithServerWorkingDirectory(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	go srv.Serve()
+	tap := &sftpPacketTap{dst: cw, onPacket: onPacket}
+	c, err := sftplite.New(cr, tap, func() {
+		cw.Close()
+		cr.Close()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close(); srv.Close() })
+	return c
+}
+
+func TestReadAgentModelsSFTPRejectsSymlinkSwapRace(t *testing.T) {
+	const (
+		fxpOpen  = 3
+		fxpRead  = 5
+		fxpFstat = 8
+	)
+
+	// 1. Codex: file swapped to symlink right before FXP_OPEN must be rejected without reading outside target.
+	t.Run("codex file symlink swap before open", func(t *testing.T) {
+		root, other := t.TempDir(), t.TempDir()
+		codexDir := filepath.Join(root, ".codex")
+		if err := os.MkdirAll(codexDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cache := filepath.Join(codexDir, "models_cache.json")
+		outside := filepath.Join(other, "outside.json")
+		if err := os.WriteFile(cache, []byte(`{"models":[{"slug":"gpt-inside"}]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(outside, []byte(`{"models":[{"slug":"gpt-outside-secret"}]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		swapped := false
+		sawRead := false
+		c := serveTappedSFTP(t, root, func(typ byte, _ []byte) {
+			if typ == fxpOpen && !swapped {
+				swapped = true
+				_ = os.Remove(cache)
+				_ = os.Symlink(outside, cache)
+			}
+			if typ == fxpRead {
+				sawRead = true
+			}
+		})
+		got, err := readAgentModelsSFTP(c, "codex")
+		if !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("expected fs.ErrNotExist on symlink swap, got data=%q err=%v", string(got), err)
+		}
+		if sawRead {
+			t.Fatalf("expected FXP_READ not to be issued after symlink swap detected")
+		}
+	})
+
+	// 2. Codex: parent directory swapped to symlink right before FXP_OPEN must be rejected.
+	t.Run("codex parent dir symlink swap before open", func(t *testing.T) {
+		root, other := t.TempDir(), t.TempDir()
+		codexDir := filepath.Join(root, ".codex")
+		if err := os.MkdirAll(codexDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cache := filepath.Join(codexDir, "models_cache.json")
+		if err := os.WriteFile(cache, []byte(`{"models":[{"slug":"gpt-inside"}]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(other, "models_cache.json"), []byte(`{"models":[{"slug":"gpt-outside"}]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		swapped := false
+		c := serveTappedSFTP(t, root, func(typ byte, _ []byte) {
+			if typ == fxpOpen && !swapped {
+				swapped = true
+				_ = os.RemoveAll(codexDir)
+				_ = os.Symlink(other, codexDir)
+			}
+		})
+		if got, err := readAgentModelsSFTP(c, "codex"); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("expected fs.ErrNotExist on parent dir symlink swap, got data=%q err=%v", string(got), err)
+		}
+	})
+
+	// 3. Devin: cache file swapped to symlink between ReadDirLimit and FXP_OPEN must be rejected.
+	t.Run("devin file symlink swap before open", func(t *testing.T) {
+		root, other := t.TempDir(), t.TempDir()
+		devinDir := filepath.Join(root, ".cache", "devin", "cli")
+		if err := os.MkdirAll(devinDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cache := filepath.Join(devinDir, "model_configs_v7.test.bin")
+		outside := filepath.Join(other, "outside.bin")
+		if err := os.WriteFile(cache, []byte(`{"payload":"inside"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(outside, []byte(`{"payload":"outside"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		swapped := false
+		sawRead := false
+		c := serveTappedSFTP(t, root, func(typ byte, _ []byte) {
+			if typ == fxpOpen && !swapped {
+				swapped = true
+				_ = os.Remove(cache)
+				_ = os.Symlink(outside, cache)
+			}
+			if typ == fxpRead {
+				sawRead = true
+			}
+		})
+		if got, err := readAgentModelsSFTP(c, "devin"); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("expected fs.ErrNotExist on devin symlink swap, got data=%q err=%v", string(got), err)
+		}
+		if sawRead {
+			t.Fatalf("expected FXP_READ not to be issued after devin symlink swap detected")
+		}
+	})
+
+	// 4. Devin: parent directory swapped to symlink between ReadDirLimit and FXP_OPEN must be rejected.
+	t.Run("devin parent dir symlink swap before open", func(t *testing.T) {
+		root, other := t.TempDir(), t.TempDir()
+		devinDir := filepath.Join(root, ".cache", "devin", "cli")
+		if err := os.MkdirAll(devinDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(devinDir, "model_configs_v7.test.bin"), []byte(`{"payload":"inside"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(other, "model_configs_v7.test.bin"), []byte(`{"payload":"outside"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		swapped := false
+		c := serveTappedSFTP(t, root, func(typ byte, _ []byte) {
+			if typ == fxpOpen && !swapped {
+				swapped = true
+				_ = os.RemoveAll(devinDir)
+				_ = os.Symlink(other, devinDir)
+			}
+		})
+		if got, err := readAgentModelsSFTP(c, "devin"); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("expected fs.ErrNotExist on devin parent dir symlink swap, got data=%q err=%v", string(got), err)
+		}
+	})
+
+	// 5. Normal read uses FXP_OPEN followed by FXP_FSTAT before any FXP_READ.
+	t.Run("uses open then fstat before read", func(t *testing.T) {
+		root := t.TempDir()
+		codexDir := filepath.Join(root, ".codex")
+		if err := os.MkdirAll(codexDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		want := `{"models":[{"slug":"gpt-5.3-codex"}]}`
+		if err := os.WriteFile(filepath.Join(codexDir, "models_cache.json"), []byte(want), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var order []byte
+		c := serveTappedSFTP(t, root, func(typ byte, _ []byte) {
+			if typ == fxpOpen || typ == fxpFstat || typ == fxpRead {
+				order = append(order, typ)
+			}
+		})
+		got, err := readAgentModelsSFTP(c, "codex")
+		if err != nil || string(got) != want {
+			t.Fatalf("normal codex sftp read = (%q, %v), want %q", string(got), err, want)
+		}
+		openIdx, fstatIdx, readIdx := -1, -1, -1
+		for i, typ := range order {
+			if typ == fxpOpen && openIdx < 0 {
+				openIdx = i
+			}
+			if typ == fxpFstat && fstatIdx < 0 {
+				fstatIdx = i
+			}
+			if typ == fxpRead && readIdx < 0 {
+				readIdx = i
+			}
+		}
+		if openIdx < 0 || fstatIdx < 0 || readIdx < 0 || !(openIdx < fstatIdx && fstatIdx < readIdx) {
+			t.Fatalf("expected FXP_OPEN -> FXP_FSTAT -> FXP_READ sequence, got packet types %v", order)
+		}
+	})
+
+	// 6. Oversized file is rejected by FSTAT before any FXP_READ is sent.
+	t.Run("oversized rejected by fstat without read", func(t *testing.T) {
+		root := t.TempDir()
+		codexDir := filepath.Join(root, ".codex")
+		if err := os.MkdirAll(codexDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(codexDir, "models_cache.json"), make([]byte, codexSFTPCap+1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sawFstat := false
+		sawRead := false
+		c := serveTappedSFTP(t, root, func(typ byte, _ []byte) {
+			if typ == fxpFstat {
+				sawFstat = true
+			}
+			if typ == fxpRead {
+				sawRead = true
+			}
+		})
+		if _, err := readAgentModelsSFTP(c, "codex"); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("expected fs.ErrNotExist for oversized file, got %v", err)
+		}
+		if !sawFstat || sawRead {
+			t.Fatalf("expected FSTAT=true READ=false, got FSTAT=%v READ=%v", sawFstat, sawRead)
+		}
+	})
+
+	// 7. File swapped to symlink mid-read (right before FXP_READ) is caught by post-read verification.
+	t.Run("codex file symlink swap before read", func(t *testing.T) {
+		root, other := t.TempDir(), t.TempDir()
+		codexDir := filepath.Join(root, ".codex")
+		if err := os.MkdirAll(codexDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cache := filepath.Join(codexDir, "models_cache.json")
+		outside := filepath.Join(other, "outside.json")
+		if err := os.WriteFile(cache, []byte(`{"models":[{"slug":"gpt-inside"}]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(outside, []byte(`{"models":[{"slug":"gpt-outside"}]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		swapped := false
+		c := serveTappedSFTP(t, root, func(typ byte, _ []byte) {
+			if typ == fxpRead && !swapped {
+				swapped = true
+				_ = os.Remove(cache)
+				_ = os.Symlink(outside, cache)
+			}
+		})
+		if got, err := readAgentModelsSFTP(c, "codex"); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("expected fs.ErrNotExist on mid-read symlink swap, got data=%q err=%v", string(got), err)
+		}
+	})
+}
+
+func TestAPIAgentModelsCodexCacheRecencyAndRefreshReturn(t *testing.T) {
+	e := newFileEnv(t)
+	sess, err := e.h.terms.GetAny(e.sess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		codexModelsCacheMu.Lock()
+		clear(codexModelsCache)
+		codexModelsCacheMu.Unlock()
+	})
+
+	now := time.Now().UTC().Truncate(time.Second)
+	// 1. Seed a 1-hour-old normal Codex TUI cache (both in memory and SQLite).
+	e.h.srv.noteCodexModelsAt(context.Background(), sess.HostID, "api.openai.com", "key", []modelOpt{
+		{Label: "GPT Old", Slug: "gpt-old"},
+	}, now.Add(-time.Hour))
+
+	// 2. Write a fresh models_cache.json containing supported_in_api=false -> writes codex-host.
+	codexDir := filepath.Join(e.root, ".codex")
+	if err := os.MkdirAll(codexDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	freshRaw := `{"fetched_at":"` + now.Format(time.RFC3339) + `","models":[{"slug":"gpt-new","display_name":"GPT New","visibility":"list","supported_in_api":false}]}`
+	if err := os.WriteFile(filepath.Join(codexDir, "models_cache.json"), []byte(freshRaw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Refresh must succeed and return the freshly read list (gpt-new), NOT gpt-old.
+	r := e.c.do("GET", "/api/sessions/"+e.sess+"/agent-models?kind=codex&refresh=1", nil)
+	mustStatus(t, r, http.StatusOK, "codex lenient refresh")
+	body := r.json()
+	if body["refreshed"] != true {
+		t.Fatalf("expected refreshed=true, got %+v", body)
+	}
+	models := body["models"].([]any)
+	if len(models) != 1 || models[0].(map[string]any)["value"] != "gpt-new" {
+		t.Fatalf("refresh=1 returned stale models %+v, want gpt-new", models)
+	}
+
+	// 3. Subsequent non-refresh read (with older in-memory normal cache still present) must pick newer codex-host.
+	r = e.c.do("GET", "/api/sessions/"+e.sess+"/agent-models?kind=codex", nil)
+	mustStatus(t, r, http.StatusOK, "codex cached read with memory present")
+	models = r.json()["models"].([]any)
+	if len(models) != 1 || models[0].(map[string]any)["value"] != "gpt-new" {
+		t.Fatalf("cached read returned %+v, want newer codex-host gpt-new", models)
+	}
+
+	// 4. After simulated restart (memory cleared), SQLite recency must still pick codex-host (gpt-new).
+	codexModelsCacheMu.Lock()
+	clear(codexModelsCache)
+	codexModelsCacheMu.Unlock()
+	r = e.c.do("GET", "/api/sessions/"+e.sess+"/agent-models?kind=codex", nil)
+	mustStatus(t, r, http.StatusOK, "codex cached read after restart")
+	models = r.json()["models"].([]any)
+	if len(models) != 1 || models[0].(map[string]any)["value"] != "gpt-new" {
+		t.Fatalf("cached read after restart returned %+v, want newer codex-host gpt-new", models)
+	}
+
+	// 5. A newer normal TUI cache must win over older codex-host (both in-memory and after restart).
+	e.h.srv.noteCodexModelsAt(context.Background(), sess.HostID, "api.openai.com", "key", []modelOpt{
+		{Label: "GPT Live Newer", Slug: "gpt-live-newer"},
+	}, now.Add(10*time.Second))
+	r = e.c.do("GET", "/api/sessions/"+e.sess+"/agent-models?kind=codex", nil)
+	mustStatus(t, r, http.StatusOK, "codex newer normal cache in memory")
+	models = r.json()["models"].([]any)
+	if len(models) != 1 || models[0].(map[string]any)["value"] != "gpt-live-newer" {
+		t.Fatalf("expected newer normal cache gpt-live-newer, got %+v", models)
+	}
+	codexModelsCacheMu.Lock()
+	clear(codexModelsCache)
+	codexModelsCacheMu.Unlock()
+	r = e.c.do("GET", "/api/sessions/"+e.sess+"/agent-models?kind=codex", nil)
+	mustStatus(t, r, http.StatusOK, "codex newer normal cache after restart")
+	models = r.json()["models"].([]any)
+	if len(models) != 1 || models[0].(map[string]any)["value"] != "gpt-live-newer" {
+		t.Fatalf("expected newer normal cache gpt-live-newer after restart, got %+v", models)
+	}
+
+	// 6. Explicit refresh=1 returning a stale-timestamp disk file still returns the just-read list.
+	staleRaw := `{"fetched_at":"2025-01-01T00:00:00Z","models":[{"slug":"gpt-disk-refreshed","display_name":"GPT Disk","visibility":"list","supported_in_api":false}]}`
+	if err := os.WriteFile(filepath.Join(codexDir, "models_cache.json"), []byte(staleRaw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r = e.c.do("GET", "/api/sessions/"+e.sess+"/agent-models?kind=codex&refresh=1", nil)
+	mustStatus(t, r, http.StatusOK, "codex explicit refresh returns just-read list")
+	body = r.json()
+	if body["refreshed"] != true {
+		t.Fatalf("expected refreshed=true, got %+v", body)
+	}
+	models = body["models"].([]any)
+	if len(models) != 1 || models[0].(map[string]any)["value"] != "gpt-disk-refreshed" {
+		t.Fatalf("explicit refresh=1 returned %+v, want just-read gpt-disk-refreshed", models)
 	}
 }
 
