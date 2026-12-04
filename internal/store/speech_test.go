@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"errors"
 	"testing"
 )
 
@@ -137,5 +138,121 @@ func TestSpeechConfigAndQuotaStore(t *testing.T) {
 	gotUsed, err := st.GetOrgSpeechUsedSeconds(ctx, u.ID, "2026-12-04")
 	if err != nil || gotUsed != 560 {
 		t.Fatalf("GetOrgSpeechUsedSeconds: %d, %v", gotUsed, err)
+	}
+}
+
+func TestSaveSpeechConfigKeepKeyConditional(t *testing.T) {
+	ctx := context.Background()
+	st, err := OpenMemory()
+	if err != nil {
+		t.Fatalf("OpenMemory: %v", err)
+	}
+	defer st.Close()
+
+	u, err := st.CreateUser(ctx, "alice", "Alice", "hash", RoleMember)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	const urlA = "https://speech-a.example.com/v1"
+	const urlB = "https://speech-b.example.com/v1"
+
+	// 1. Insert when no row exists succeeds; second insert assuming no row fails with ErrConflict.
+	if err := st.SaveSpeechConfigKeepKey(ctx, &SpeechConfig{
+		UserID:   u.ID,
+		Source:   SpeechSourceUser,
+		BaseURL:  urlA,
+		Model:    "m1",
+		Language: SpeechLangAuto,
+	}, false, "", false); err != nil {
+		t.Fatalf("initial keep-key insert: %v", err)
+	}
+	if err := st.SaveSpeechConfigKeepKey(ctx, &SpeechConfig{
+		UserID:   u.ID,
+		Source:   SpeechSourceUser,
+		BaseURL:  urlB,
+		Model:    "m2",
+		Language: SpeechLangAuto,
+	}, false, "", false); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict on duplicate !expectHasSaved insert, got %v", err)
+	}
+
+	// 2. Concurrent key addition on same URL must reject a stale keep-key write expecting no key.
+	if err := st.SaveSpeechConfig(ctx, &SpeechConfig{
+		UserID:     u.ID,
+		Source:     SpeechSourceUser,
+		BaseURL:    urlA,
+		Model:      "m1",
+		Ciphertext: []byte("ct-A"),
+		WrappedKey: []byte("wk-A"),
+		KeyID:      "k1",
+		Language:   SpeechLangAuto,
+	}); err != nil {
+		t.Fatalf("save A+keyA: %v", err)
+	}
+	if err := st.SaveSpeechConfigKeepKey(ctx, &SpeechConfig{
+		UserID:   u.ID,
+		Source:   SpeechSourceUser,
+		BaseURL:  urlB,
+		Model:    "m2",
+		Language: SpeechLangAuto,
+	}, true, urlA, false); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict when key was added concurrently, got %v", err)
+	}
+
+	// 3. Rekey rotation on same URL still allows keep-key update and preserves rekeyed ciphertext.
+	secrets, err := st.ListAllSealedSecrets(ctx)
+	if err != nil {
+		t.Fatalf("ListAllSealedSecrets: %v", err)
+	}
+	ok, err := st.ReplaceSealedSecret(ctx, secrets[0], []byte("ct-A-rekeyed"), []byte("wk-A-rekeyed"), "k2")
+	if err != nil || !ok {
+		t.Fatalf("ReplaceSealedSecret: ok=%v err=%v", ok, err)
+	}
+	if err := st.SaveSpeechConfigKeepKey(ctx, &SpeechConfig{
+		UserID:   u.ID,
+		Source:   SpeechSourceUser,
+		BaseURL:  urlA,
+		Model:    "m2-after-rekey",
+		Language: SpeechLangZh,
+	}, true, urlA, true); err != nil {
+		t.Fatalf("keep-key update after rekey should succeed: %v", err)
+	}
+	got, err := st.SpeechConfigOf(ctx, u.ID)
+	if err != nil {
+		t.Fatalf("SpeechConfigOf: %v", err)
+	}
+	if got.Model != "m2-after-rekey" || !bytes.Equal(got.Ciphertext, []byte("ct-A-rekeyed")) || got.KeyID != "k2" {
+		t.Fatalf("rekeyed key not preserved: %+v", got)
+	}
+
+	// 4. Concurrent switch to (urlB, keyB) causes stale keep-key write for urlA to fail with ErrConflict.
+	if err := st.SaveSpeechConfig(ctx, &SpeechConfig{
+		UserID:     u.ID,
+		Source:     SpeechSourceUser,
+		BaseURL:    urlB,
+		Model:      "m-b",
+		Ciphertext: []byte("ct-B"),
+		WrappedKey: []byte("wk-B"),
+		KeyID:      "k2",
+		Language:   SpeechLangZh,
+	}); err != nil {
+		t.Fatalf("save B+keyB: %v", err)
+	}
+	if err := st.SaveSpeechConfigKeepKey(ctx, &SpeechConfig{
+		UserID:   u.ID,
+		Source:   SpeechSourceUser,
+		BaseURL:  urlA,
+		Model:    "m-stale",
+		Language: SpeechLangZh,
+	}, true, urlA, true); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict when base_url changed concurrently, got %v", err)
+	}
+	got2, err := st.SpeechConfigOf(ctx, u.ID)
+	if err != nil {
+		t.Fatalf("SpeechConfigOf after conflict: %v", err)
+	}
+	if got2.BaseURL != urlB || got2.Model != "m-b" || !bytes.Equal(got2.Ciphertext, []byte("ct-B")) {
+		t.Fatalf("conflict write corrupted stored row: %+v", got2)
 	}
 }

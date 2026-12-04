@@ -642,6 +642,7 @@ func (s *Server) apiPutSpeechUserConn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	prevHasSaved := cfg.HasSaved
 	prevURL := cfg.BaseURL
 	hadKey := len(cfg.Ciphertext) > 0
 
@@ -741,7 +742,14 @@ func (s *Server) apiPutSpeechUserConn(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		if err := s.store.SaveSpeechConfigKeepKey(r.Context(), cfg); err != nil {
+		if s.beforeSpeechKeepKeySave != nil {
+			s.beforeSpeechKeepKeySave()
+		}
+		if err := s.store.SaveSpeechConfigKeepKey(r.Context(), cfg, prevHasSaved, prevURL, hadKey); err != nil {
+			if errors.Is(err, store.ErrConflict) {
+				writeSpeechError(w, http.StatusConflict, "settings_conflict", "设置已被修改，请重新打开")
+				return
+			}
 			s.internalError(w, r, err)
 			return
 		}

@@ -1721,3 +1721,265 @@ func TestAuxLLMEnvLockedKeyBlocksURLChange(t *testing.T) {
 		t.Fatalf("aux_llm_base_url must remain empty, got %q", h.srv.sysSettings.AuxOrgSnapshot().BaseURL)
 	}
 }
+
+func TestAuxLLMConcurrentSaveConflict(t *testing.T) {
+	const (
+		urlA       = "https://aux-a.example.com/v1"
+		urlB       = "https://aux-b.example.com/v1"
+		keyA       = "sk-aux-key-A-1111"
+		keyB       = "sk-aux-key-B-2222"
+		orgKeyA    = "sk-org-aux-key-A-3333"
+		orgKeyB    = "sk-org-aux-key-B-4444"
+		conflictZh = "设置已被修改，请重新打开"
+	)
+
+	t.Run("personal_keep_key_vs_concurrent_url_and_key_change", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		bob := h.member(admin, "bob")
+
+		mustStatus(t, bob.do("PUT", "/api/me/translate", map[string]any{
+			"aux_source": "user",
+			"base_url":   urlA,
+			"model":      "m1",
+			"api_key":    keyA,
+		}), http.StatusOK, "seed bob aux A+keyA")
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		h.srv.beforeTranslateKeepKey = func() {
+			close(entered)
+			<-release
+		}
+
+		// Request 1: keep-key save on urlA (updating model only).
+		req1Done := make(chan resp, 1)
+		go func() {
+			req1Done <- bob.do("PUT", "/api/me/translate", map[string]any{
+				"aux_source": "user",
+				"base_url":   urlA,
+				"model":      "m2-stale",
+			})
+		}()
+
+		<-entered
+		// Request 2: concurrent full save switching to urlB + keyB.
+		mustStatus(t, bob.do("PUT", "/api/me/translate", map[string]any{
+			"aux_source": "user",
+			"base_url":   urlB,
+			"model":      "m3-b",
+			"api_key":    keyB,
+		}), http.StatusOK, "concurrent aux save B+keyB")
+
+		h.srv.beforeTranslateKeepKey = nil
+		close(release)
+
+		r1 := <-req1Done
+		mustStatus(t, r1, http.StatusConflict, "stale personal aux keep-key save must return 409")
+		if r1.json()["error"] != "settings_conflict" {
+			t.Fatalf("expected settings_conflict error, got %+v", r1.json())
+		}
+		if r1.json()["message"] != conflictZh {
+			t.Fatalf("expected conflict message %q, got %+v", conflictZh, r1.json())
+		}
+
+		// Verify DB kept (urlB, m3-b, keyB) and NEVER paired urlA with keyB.
+		u, err := h.store.UserByName(t.Context(), "bob")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := h.store.TranslateConfigOf(t.Context(), u.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotKey, err := h.srv.openTranslateKey(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.BaseURL != urlB || cfg.Model != "m3-b" || gotKey != keyB {
+			t.Fatalf("SECURITY/CONSISTENCY VIOLATION: got url=%q model=%q key=%q; want (%q, m3-b, %q)", cfg.BaseURL, cfg.Model, gotKey, urlB, keyB)
+		}
+	})
+
+	t.Run("personal_concurrent_goroutines_never_mismatch", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		bob := h.member(admin, "bob")
+		u, err := h.store.UserByName(t.Context(), "bob")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		mustStatus(t, bob.do("PUT", "/api/me/translate", map[string]any{
+			"aux_source": "user",
+			"base_url":   urlA,
+			"model":      "m1",
+			"api_key":    keyA,
+		}), http.StatusOK, "seed bob aux")
+
+		const workers = 4
+		const iters = 15
+		var wg sync.WaitGroup
+		errCh := make(chan string, workers*iters)
+
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for i := 0; i < iters; i++ {
+					var r resp
+					switch (id + i) % 3 {
+					case 0:
+						r = bob.do("PUT", "/api/me/translate", map[string]any{
+							"aux_source": "user",
+							"base_url":   urlA,
+							"model":      "m-keep",
+						})
+						if r.Status != http.StatusOK && r.Status != http.StatusBadRequest && r.Status != http.StatusConflict {
+							errCh <- "unexpected status on keep-key: " + string(r.Body)
+						}
+					case 1:
+						r = bob.do("PUT", "/api/me/translate", map[string]any{
+							"aux_source": "user",
+							"base_url":   urlB,
+							"model":      "m-b",
+							"api_key":    keyB,
+						})
+						if r.Status != http.StatusOK {
+							errCh <- "unexpected status on save B: " + string(r.Body)
+						}
+					case 2:
+						r = bob.do("PUT", "/api/me/translate", map[string]any{
+							"aux_source": "user",
+							"base_url":   urlA,
+							"model":      "m-a",
+							"api_key":    keyA,
+						})
+						if r.Status != http.StatusOK {
+							errCh <- "unexpected status on save A: " + string(r.Body)
+						}
+					}
+					cfg, err := h.store.TranslateConfigOf(t.Context(), u.ID)
+					if err != nil {
+						errCh <- "read cfg: " + err.Error()
+						return
+					}
+					gotKey, err := h.srv.openTranslateKey(cfg)
+					if err != nil {
+						errCh <- "open key: " + err.Error()
+						return
+					}
+					if (cfg.BaseURL == urlA && gotKey == keyB) || (cfg.BaseURL == urlB && gotKey == keyA) {
+						errCh <- "MISMATCH: url=" + cfg.BaseURL + " key=" + gotKey
+						return
+					}
+				}
+			}(w)
+		}
+		wg.Wait()
+		close(errCh)
+		for msg := range errCh {
+			t.Fatal(msg)
+		}
+	})
+
+	t.Run("org_keep_key_vs_concurrent_db_change", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+
+		// Case 1: DB initially has (urlA, orgKeyA); admin saves keep-key update with urlA + model m2,
+		// while a concurrent write switches DB to (urlB, orgKeyB) right before persistence.
+		mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+			"values": map[string]any{
+				SettingAuxLLMBaseURL: urlA,
+				SettingAuxLLMModel:   "m1",
+				SettingAuxLLMAPIKey:  orgKeyA,
+			},
+		}), http.StatusOK, "seed org aux A+keyA")
+
+		sealedB, err := h.srv.vault.Seal([]byte(orgKeyB), systemSecretAAD(store.SystemSecretAuxLLMAPIKey))
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.srv.sysSettings.beforeWrite = func() {
+			if err := h.store.SetSystemSettingsAndSecret(
+				t.Context(),
+				map[string]string{
+					SettingAuxLLMBaseURL: urlB,
+					SettingAuxLLMModel:   "m3-b",
+				},
+				"set",
+				&store.SystemSecretRow{
+					Name:       store.SystemSecretAuxLLMAPIKey,
+					Ciphertext: sealedB.Ciphertext,
+					WrappedKey: sealedB.WrappedKey,
+					KeyID:      sealedB.KeyID,
+					Hint:       secretHint(orgKeyB),
+				},
+				store.SystemSecretAuxLLMAPIKey,
+				nil,
+			); err != nil {
+				t.Errorf("inject concurrent org aux write: %v", err)
+			}
+		}
+
+		r := admin.do("PUT", "/api/admin/settings", map[string]any{
+			"values": map[string]any{
+				SettingAuxLLMBaseURL: urlA,
+				SettingAuxLLMModel:   "m2-stale",
+			},
+		})
+		h.srv.sysSettings.beforeWrite = nil
+		mustStatus(t, r, http.StatusConflict, "stale org aux keep-key save must return 409")
+		if r.json()["error"] != "settings_conflict" {
+			t.Fatalf("expected settings_conflict, got %+v", r.json())
+		}
+		if r.json()["message"] != conflictZh {
+			t.Fatalf("expected conflict message %q, got %+v", conflictZh, r.json())
+		}
+
+		snap := h.srv.sysSettings.AuxOrgSnapshot()
+		if snap.BaseURL != urlB || snap.Model != "m3-b" || snap.APIKey != orgKeyB {
+			t.Fatalf("org aux mismatch after conflict: url=%q model=%q key=%q", snap.BaseURL, snap.Model, snap.APIKey)
+		}
+
+		// Case 2: DB initially empty (no key); admin saves urlA (no key) while concurrent write inserts (urlB, orgKeyB).
+		mustStatus(t, admin.do("DELETE", "/api/admin/settings/"+SettingAuxLLMBaseURL, nil), http.StatusOK, "reset org aux url")
+		h.srv.sysSettings.beforeWrite = func() {
+			if err := h.store.SetSystemSettingsAndSecret(
+				t.Context(),
+				map[string]string{
+					SettingAuxLLMBaseURL: urlB,
+					SettingAuxLLMModel:   "m4-b",
+				},
+				"set",
+				&store.SystemSecretRow{
+					Name:       store.SystemSecretAuxLLMAPIKey,
+					Ciphertext: sealedB.Ciphertext,
+					WrappedKey: sealedB.WrappedKey,
+					KeyID:      sealedB.KeyID,
+					Hint:       secretHint(orgKeyB),
+				},
+				store.SystemSecretAuxLLMAPIKey,
+				nil,
+			); err != nil {
+				t.Errorf("inject concurrent org aux insert: %v", err)
+			}
+		}
+		r2 := admin.do("PUT", "/api/admin/settings", map[string]any{
+			"values": map[string]any{
+				SettingAuxLLMBaseURL: urlA,
+				SettingAuxLLMModel:   "m-stale-empty",
+			},
+		})
+		h.srv.sysSettings.beforeWrite = nil
+		mustStatus(t, r2, http.StatusConflict, "stale org aux empty->A save must return 409")
+		if r2.json()["error"] != "settings_conflict" {
+			t.Fatalf("expected settings_conflict, got %+v", r2.json())
+		}
+		snap2 := h.srv.sysSettings.AuxOrgSnapshot()
+		if snap2.BaseURL != urlB || snap2.Model != "m4-b" || snap2.APIKey != orgKeyB {
+			t.Fatalf("org aux mismatch after empty->A conflict: url=%q model=%q key=%q", snap2.BaseURL, snap2.Model, snap2.APIKey)
+		}
+	})
+}

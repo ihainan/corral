@@ -113,6 +113,8 @@ type Server struct {
 	speechAdminClientOnce    sync.Once
 	speechAdminDefaultClient *http.Client
 	speechNowFn              func() time.Time // optional test clock for daily speech quota date
+	beforeSpeechKeepKeySave  func()           // optional test hook called right before SaveSpeechConfigKeepKey
+	beforeTranslateKeepKey   func()           // optional test hook called right before SaveTranslateConfigKeepKey
 	complete               completions                                                                                      // the composer's completion listings, per session and folder
 	convos                 convoStates                                                                                      // the conversation view's logs being read, per session
 	subConvos              convoStates                                                                                      // and the logs of subagents opened from them

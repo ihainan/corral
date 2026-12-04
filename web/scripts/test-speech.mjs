@@ -389,36 +389,49 @@ const logic = await import(logicURL)
     return { promise, resolve, reject }
   }
 
-  function installCaptureMocks({ streamPromise, addModulePromise }) {
+  function installCaptureMocks({
+    streamPromise,
+    addModulePromise,
+    initialState = 'running',
+    resumeImpl,
+    workletCtorImpl,
+    sourceConnectImpl,
+    workletConnectImpl,
+    trackCount = 1,
+  }) {
     const stats = {
       trackStops: 0,
       ctxCloses: 0,
       sourcesCreated: 0,
+      sourcesDisconnected: 0,
       workletsCreated: 0,
+      workletsDisconnected: 0,
+      gainsDisconnected: 0,
     }
     const makeStream = () => {
-      const track = {
+      const tracks = Array.from({ length: trackCount }, () => ({
         stop: () => {
           stats.trackStops++
         },
         addEventListener: () => {},
         removeEventListener: () => {},
-      }
+      }))
       return {
-        getTracks: () => [track],
-        getAudioTracks: () => [track],
+        getTracks: () => tracks,
+        getAudioTracks: () => tracks,
       }
     }
 
     class FakeAudioContext {
       constructor() {
-        this.state = 'running'
+        this.state = initialState
         this.destination = {}
         this.audioWorklet = {
           addModule: () => addModulePromise,
         }
       }
       resume() {
+        if (resumeImpl) return resumeImpl(this)
         this.state = 'running'
         return Promise.resolve()
       }
@@ -429,22 +442,40 @@ const logic = await import(logicURL)
       }
       createMediaStreamSource() {
         stats.sourcesCreated++
-        return { connect: () => {}, disconnect: () => {} }
+        return {
+          connect: (dest) => {
+            if (sourceConnectImpl) sourceConnectImpl(dest)
+          },
+          disconnect: () => {
+            stats.sourcesDisconnected++
+          },
+        }
       }
       createGain() {
-        return { gain: { value: 0 }, connect: () => {}, disconnect: () => {} }
+        return {
+          gain: { value: 0 },
+          connect: () => {},
+          disconnect: () => {
+            stats.gainsDisconnected++
+          },
+        }
       }
       addEventListener() {}
       removeEventListener() {}
     }
 
     class FakeAudioWorkletNode {
-      constructor() {
+      constructor(ctx, name, opts) {
+        if (workletCtorImpl) workletCtorImpl(ctx, name, opts)
         stats.workletsCreated++
         this.port = { postMessage: () => {}, onmessage: null }
       }
-      connect() {}
-      disconnect() {}
+      connect(dest) {
+        if (workletConnectImpl) workletConnectImpl(dest)
+      }
+      disconnect() {
+        stats.workletsDisconnected++
+      }
     }
 
     globalThis.window = {
@@ -587,6 +618,144 @@ const logic = await import(logicURL)
     assert.equal(stats.workletsCreated, 0, 'must not create AudioWorkletNode after cancel')
   }
 
+  // Case D: AudioWorkletNode constructor throws after getUserMedia and addModule succeed ->
+  // must stop all tracks, close AudioContext, disconnect source, and propagate CaptureError.
+  {
+    const streamDef = createDeferred()
+    const modDef = createDeferred()
+    const { stats, makeStream } = installCaptureMocks({
+      streamPromise: streamDef.promise,
+      addModulePromise: modDef.promise,
+      trackCount: 2,
+      workletCtorImpl: () => {
+        throw new Error('worklet registration missing')
+      },
+    })
+
+    const p = capture.startCapture({
+      maxSamples: 16000 * 10,
+      isCurrent: () => true,
+    })
+
+    streamDef.resolve(makeStream())
+    modDef.resolve()
+
+    let caught = null
+    try {
+      await p
+    } catch (err) {
+      caught = err
+    }
+    assert.ok(caught instanceof capture.CaptureError, `expected CaptureError on AudioWorkletNode ctor throw, got ${caught}`)
+    assert.equal(caught.code, 'speech_capture_failed')
+    assert.equal(stats.trackStops, 2, 'all tracks must stop when AudioWorkletNode constructor throws')
+    assert.equal(stats.ctxCloses, 1, 'AudioContext must close when AudioWorkletNode constructor throws')
+    assert.equal(stats.sourcesDisconnected, 1, 'MediaStreamSource must disconnect when AudioWorkletNode constructor throws')
+  }
+
+  // Case E: connecting audio graph nodes throws -> must disconnect created nodes,
+  // stop all tracks, close AudioContext, and propagate CaptureError.
+  {
+    const streamDef = createDeferred()
+    const modDef = createDeferred()
+    const { stats, makeStream } = installCaptureMocks({
+      streamPromise: streamDef.promise,
+      addModulePromise: modDef.promise,
+      trackCount: 2,
+      workletConnectImpl: () => {
+        throw new Error('connect failed')
+      },
+    })
+
+    const p = capture.startCapture({
+      maxSamples: 16000 * 10,
+      isCurrent: () => true,
+    })
+
+    streamDef.resolve(makeStream())
+    modDef.resolve()
+
+    let caught = null
+    try {
+      await p
+    } catch (err) {
+      caught = err
+    }
+    assert.ok(caught instanceof capture.CaptureError, `expected CaptureError on connect throw, got ${caught}`)
+    assert.equal(caught.code, 'speech_capture_failed')
+    assert.equal(stats.trackStops, 2, 'all tracks must stop when node connect throws')
+    assert.equal(stats.ctxCloses, 1, 'AudioContext must close when node connect throws')
+    assert.equal(stats.sourcesDisconnected, 1, 'source must disconnect when connect throws')
+    assert.equal(stats.workletsDisconnected, 1, 'worklet must disconnect when connect throws')
+  }
+
+  // Case F1: ctx.resume() rejects after getUserMedia and addModule succeed ->
+  // must stop all tracks, close AudioContext, and propagate CaptureError.
+  {
+    const streamDef = createDeferred()
+    const modDef = createDeferred()
+    let resumeCalls = 0
+    const { stats, makeStream } = installCaptureMocks({
+      streamPromise: streamDef.promise,
+      addModulePromise: modDef.promise,
+      initialState: 'suspended',
+      trackCount: 2,
+      resumeImpl: () => {
+        resumeCalls++
+        return Promise.reject(new Error('audio context resume blocked'))
+      },
+    })
+
+    const p = capture.startCapture({
+      maxSamples: 16000 * 10,
+      isCurrent: () => true,
+    })
+
+    streamDef.resolve(makeStream())
+    modDef.resolve()
+
+    let caught = null
+    try {
+      await p
+    } catch (err) {
+      caught = err
+    }
+    assert.ok(resumeCalls >= 2, 'resume should be attempted in startCapture and finishStart')
+    assert.ok(caught instanceof capture.CaptureError, `expected CaptureError on resume reject, got ${caught}`)
+    assert.equal(caught.code, 'speech_capture_failed')
+    assert.equal(stats.trackStops, 2, 'all tracks must stop when resume rejects')
+    assert.equal(stats.ctxCloses, 1, 'AudioContext must close when resume rejects')
+    assert.equal(stats.workletsCreated, 0, 'must not create AudioWorkletNode when resume rejects')
+  }
+
+  // Case F2: ctx.resume() throws synchronously during startCapture ->
+  // must close AudioContext and propagate CaptureError.
+  {
+    const streamDef = createDeferred()
+    const modDef = createDeferred()
+    const { stats } = installCaptureMocks({
+      streamPromise: streamDef.promise,
+      addModulePromise: modDef.promise,
+      initialState: 'suspended',
+      resumeImpl: () => {
+        throw new Error('sync resume failure')
+      },
+    })
+
+    let caught = null
+    try {
+      await capture.startCapture({
+        maxSamples: 16000 * 10,
+        isCurrent: () => true,
+      })
+    } catch (err) {
+      caught = err
+    }
+    assert.ok(caught instanceof capture.CaptureError, `expected CaptureError on sync resume throw, got ${caught}`)
+    assert.equal(caught.code, 'speech_capture_failed')
+    assert.equal(stats.ctxCloses, 1, 'AudioContext must close when resume throws synchronously')
+  }
+
   // Verify useDictation passes an AbortSignal to startCapture and aborts it on cancel & unmount.
   const useDictationSrc = readFileSync(fileURLToPath(new URL('../src/speech/useDictation.ts', import.meta.url)), 'utf8')
   assert.ok(useDictationSrc.includes('startAbortRef'), 'useDictation must track pending startCapture AbortController')
@@ -596,7 +765,30 @@ const logic = await import(logicURL)
 // 11. Speech config cache refresh, subscription, visibilitychange & wiring ----
 {
   const reactStubMod = `data:text/javascript;base64,${Buffer.from(
-    'export function useState(init){ return [typeof init === "function" ? init() : init, () => {}] }\nexport function useEffect(){}\n',
+    `let curState
+let stateHistory = []
+let cleanups = []
+export function __resetHook(){
+  for (const fn of cleanups) fn()
+  cleanups = []
+  curState = undefined
+  stateHistory = []
+}
+export function __getState(){ return curState }
+export function __getHistory(){ return stateHistory }
+export function useState(init){
+  curState = typeof init === "function" ? init() : init
+  stateHistory = [curState]
+  return [curState, (next) => {
+    curState = typeof next === "function" ? next(curState) : next
+    stateHistory.push(curState)
+  }]
+}
+export function useEffect(fn){
+  const cleanup = fn()
+  if (typeof cleanup === "function") cleanups.push(cleanup)
+}
+`,
   ).toString('base64')}`
   const apiStubMod = `data:text/javascript;base64,${Buffer.from(
     `export class ApiError extends Error { constructor(status, code, message, extra){ super(message || code); this.status = status; this.code = code; this.extra = extra } }
@@ -668,6 +860,7 @@ export function __bumpAuth(){ gen++; for (const fn of authListeners) fn() }`,
   }
 
   const speechApi = await import(speechApiURL)
+  const reactStub = await import(reactStubMod)
   assert.equal(typeof speechApi.refreshSpeechConfig, 'function', 'api.ts must export refreshSpeechConfig')
   assert.equal(typeof speechApi.subscribeSpeechConfig, 'function', 'api.ts must export subscribeSpeechConfig')
 
@@ -779,10 +972,120 @@ export function __bumpAuth(){ gen++; for (const fn of authListeners) fn() }`,
   assert.equal(fastRes.available, true)
   assert.equal(fastRes.language, 'zh')
   resolveSlow()
-  await slowReq
+  const slowRes = await slowReq
+  assert.equal(slowRes.available, true, 'stale loadSpeechConfig promise must not resolve with stale config')
+  assert.equal(slowRes.language, 'zh')
   const afterRace = await speechApi.loadSpeechConfig()
   assert.equal(afterRace.available, true, 'stale response must not clobber newer refresh')
   assert.equal(afterRace.language, 'zh')
+
+  // Out-of-order responses with mounted useSpeechConfig:
+  // Request 1 started by useSpeechConfig mount returns AFTER Request 2 (refreshSpeechConfig).
+  // Component state MUST stay on the new config and never revert to the stale config.
+  const prevFetchHandler = fetchHandler
+  {
+    speechApi.resetSpeechConfigCache()
+    reactStub.__resetHook()
+    let resolveFirst
+    const firstGate = new Promise((r) => {
+      resolveFirst = r
+    })
+    let reqIdx = 0
+    fetchHandler = async () => {
+      reqIdx++
+      if (reqIdx === 1) {
+        await firstGate
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({ available: false, source: 'none', language: 'auto', max_seconds: 120 }),
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            available: true,
+            source: 'org',
+            provider_id: 'bailian',
+            provider_label: '阿里云百炼',
+            model: 'qwen3-asr-flash',
+            language: 'zh',
+            max_seconds: 120,
+          }),
+      }
+    }
+
+    // Mount hook -> triggers Request 1 (slow, old config).
+    speechApi.useSpeechConfig(true)
+    assert.equal(reqIdx, 1, 'useSpeechConfig mount must issue initial fetch')
+
+    // Newer refresh completes first -> shared cache & component state update to new config.
+    const newer = await speechApi.refreshSpeechConfig()
+    assert.equal(newer.available, true)
+    assert.equal(newer.source, 'org')
+    assert.equal(newer.language, 'zh')
+    assert.equal(reactStub.__getState().available, true, 'hook state should reflect newer refresh')
+    assert.equal(reactStub.__getState().language, 'zh')
+
+    // Now the earlier Request 1 resolves late with old config -> MUST NOT overwrite hook state!
+    resolveFirst()
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(reactStub.__getState().available, true, 'late stale response must not overwrite hook state')
+    assert.equal(reactStub.__getState().source, 'org')
+    assert.equal(reactStub.__getState().language, 'zh')
+    reactStub.__resetHook()
+  }
+
+  // Stale Request 1 finishing BEFORE Request 2 completes must not write old config into hook state either.
+  {
+    speechApi.resetSpeechConfigCache()
+    reactStub.__resetHook()
+    let resolveFirst, resolveSecond
+    const firstGate = new Promise((r) => {
+      resolveFirst = r
+    })
+    const secondGate = new Promise((r) => {
+      resolveSecond = r
+    })
+    let reqIdx = 0
+    fetchHandler = async () => {
+      reqIdx++
+      if (reqIdx === 1) {
+        await firstGate
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({ available: true, source: 'user', language: 'en', max_seconds: 120 }),
+        }
+      }
+      await secondGate
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({ available: true, source: 'org', language: 'zh', max_seconds: 120 }),
+      }
+    }
+
+    speechApi.useSpeechConfig(true)
+    const refreshP = speechApi.refreshSpeechConfig()
+    assert.equal(reqIdx, 2)
+
+    resolveFirst()
+    await new Promise((r) => setTimeout(r, 10))
+    assert.notEqual(reactStub.__getState().language, 'en', 'superseded request must not set stale state while newer request is in flight')
+
+    resolveSecond()
+    await refreshP
+    assert.equal(reactStub.__getState().source, 'org')
+    assert.equal(reactStub.__getState().language, 'zh')
+    reactStub.__resetHook()
+  }
+  fetchHandler = prevFetchHandler
 
   // Unsubscribing detaches visibilitychange listener, while storage event invalidates cache for next mount.
   unsub()

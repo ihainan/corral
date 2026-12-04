@@ -96,12 +96,37 @@ func (s *Store) SetSystemSettingsAndSecret(
 	return s.SetSystemSettingsAndSecrets(ctx, values, ops, updatedBy)
 }
 
+// SystemKeyURLGuard enforces that a keep-key system settings update only commits
+// when the database's current URLKey row and paired SecretName secret presence
+// still match the snapshot validated by the caller.
+type SystemKeyURLGuard struct {
+	URLKey          string
+	SecretName      string
+	ExpectHasURLRow bool
+	ExpectURLValue  string
+	ExpectHasSecret bool
+}
+
 // SetSystemSettingsAndSecrets atomically writes system_settings overrides and any
 // number of system_secrets upserts ("set") or deletions ("clear") in one transaction.
 func (s *Store) SetSystemSettingsAndSecrets(
 	ctx context.Context,
 	values map[string]string,
 	secretOps map[string]SystemSecretOp,
+	updatedBy *int64,
+) error {
+	return s.SetSystemSettingsAndSecretsGuarded(ctx, values, secretOps, nil, updatedBy)
+}
+
+// SetSystemSettingsAndSecretsGuarded atomically verifies all SystemKeyURLGuard
+// preconditions and applies system_settings / system_secrets mutations in one
+// SQLite transaction. Returns ErrConflict (rolling back the entire batch) if
+// any guarded URL row or secret presence changed concurrently.
+func (s *Store) SetSystemSettingsAndSecretsGuarded(
+	ctx context.Context,
+	values map[string]string,
+	secretOps map[string]SystemSecretOp,
+	guards []SystemKeyURLGuard,
 	updatedBy *int64,
 ) error {
 	if len(values) == 0 && len(secretOps) == 0 {
@@ -113,7 +138,83 @@ func (s *Store) SetSystemSettingsAndSecrets(
 	}
 	defer tx.Rollback()
 	now := s.unix()
+	guardedKeys := make(map[string]bool, len(guards))
+	for _, g := range guards {
+		expectSecFlag := 0
+		if g.ExpectHasSecret {
+			expectSecFlag = 1
+		}
+		newVal, hasWrite := values[g.URLKey]
+		if hasWrite {
+			guardedKeys[g.URLKey] = true
+			var res sql.Result
+			if !g.ExpectHasURLRow {
+				res, err = tx.ExecContext(ctx,
+					`INSERT INTO system_settings (key, value, updated_by, updated_at)
+					 SELECT ?, ?, ?, ?
+					 WHERE NOT EXISTS (SELECT 1 FROM system_settings WHERE key = ?)
+					   AND (CASE WHEN EXISTS (SELECT 1 FROM system_secrets WHERE name = ? AND ciphertext IS NOT NULL AND length(ciphertext) > 0) THEN 1 ELSE 0 END) = ?`,
+					g.URLKey, newVal, updatedBy, now, g.URLKey, g.SecretName, expectSecFlag)
+			} else {
+				res, err = tx.ExecContext(ctx,
+					`UPDATE system_settings
+					 SET value = ?, updated_by = ?, updated_at = ?
+					 WHERE key = ?
+					   AND value = ?
+					   AND (CASE WHEN EXISTS (SELECT 1 FROM system_secrets WHERE name = ? AND ciphertext IS NOT NULL AND length(ciphertext) > 0) THEN 1 ELSE 0 END) = ?`,
+					newVal, updatedBy, now, g.URLKey, g.ExpectURLValue, g.SecretName, expectSecFlag)
+			}
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return ErrConflict
+			}
+			continue
+		}
+		// URLKey was validated as unchanged (not in values), still verify in-tx
+		// that both the URL row and paired secret presence still match.
+		if g.ExpectHasURLRow {
+			res, err := tx.ExecContext(ctx,
+				`UPDATE system_settings
+				 SET value = value
+				 WHERE key = ?
+				   AND value = ?
+				   AND (CASE WHEN EXISTS (SELECT 1 FROM system_secrets WHERE name = ? AND ciphertext IS NOT NULL AND length(ciphertext) > 0) THEN 1 ELSE 0 END) = ?`,
+				g.URLKey, g.ExpectURLValue, g.SecretName, expectSecFlag)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return ErrConflict
+			}
+		} else {
+			var ok int
+			if err := tx.QueryRowContext(ctx,
+				`SELECT CASE
+				   WHEN NOT EXISTS (SELECT 1 FROM system_settings WHERE key = ?)
+				    AND (CASE WHEN EXISTS (SELECT 1 FROM system_secrets WHERE name = ? AND ciphertext IS NOT NULL AND length(ciphertext) > 0) THEN 1 ELSE 0 END) = ?
+				   THEN 1 ELSE 0 END`,
+				g.URLKey, g.SecretName, expectSecFlag).Scan(&ok); err != nil {
+				return err
+			}
+			if ok == 0 {
+				return ErrConflict
+			}
+		}
+	}
 	for k, v := range values {
+		if guardedKeys[k] {
+			continue
+		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO system_settings (key, value, updated_by, updated_at)
 			 VALUES (?, ?, ?, ?)

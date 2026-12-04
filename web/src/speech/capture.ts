@@ -132,7 +132,7 @@ export function startCapture(opts: StartCaptureOptions): Promise<CaptureHandle> 
   }
 
   const AudioCtx = getAudioContextCtor()!
-  let ctx: AudioContext
+  let ctx: AudioContext | null = null
   let streamPromise: Promise<MediaStream>
 
   // Synchronously initiate BOTH AudioContext and getUserMedia before any await.
@@ -151,6 +151,7 @@ export function startCapture(opts: StartCaptureOptions): Promise<CaptureHandle> 
       video: false,
     })
   } catch (err) {
+    closeContext(ctx)
     return Promise.reject(new CaptureError(classifyCaptureError(err)))
   }
 
@@ -169,11 +170,118 @@ async function finishStart(
   signal?: AbortSignal,
 ): Promise<CaptureHandle> {
   let stream: MediaStream | null = null
+  let source: MediaStreamAudioSourceNode | null = null
+  let worklet: AudioWorkletNode | null = null
+  let silence: GainNode | null = null
+  let detachListeners: () => void = () => {}
   let abortedOrFailed = false
+  let streamStopped = false
+  let ctxClosed = false
+
   const abortCleanup = () => {
     abortedOrFailed = true
-    stopStream(stream)
-    closeContext(ctx)
+    detachListeners()
+    detachListeners = () => {}
+    if (worklet) {
+      try {
+        worklet.port.postMessage({ type: 'stop' })
+      } catch {
+        /* ignore */
+      }
+      worklet.port.onmessage = null
+    }
+    try {
+      source?.disconnect()
+    } catch {
+      /* ignore */
+    }
+    try {
+      worklet?.disconnect()
+    } catch {
+      /* ignore */
+    }
+    try {
+      silence?.disconnect()
+    } catch {
+      /* ignore */
+    }
+    source = null
+    worklet = null
+    silence = null
+    if (stream && !streamStopped) {
+      streamStopped = true
+      stopStream(stream)
+    }
+    if (!ctxClosed) {
+      ctxClosed = true
+      closeContext(ctx)
+    }
+  }
+
+  const chunks: Int16Array[] = []
+  let totalSamples = 0
+  let peakRms = 0
+  let closed = false
+  let limitNotified = false
+  let levelCb: ((rms: number) => void) | null = null
+  let interruptedCb: ((frozen: CapturedAudio) => void) | null = null
+  let limitCb: (() => void) | null = null
+  let flushResolve: (() => void) | null = null
+
+  const buildAudio = (): CapturedAudio => {
+    const pcm = concatInt16(chunks, maxSamples)
+    const wav = encodeWav(pcm, TARGET_SAMPLE_RATE)
+    return {
+      blob: new Blob([wav], { type: 'audio/wav' }),
+      samples: pcm.length,
+      durationMs: samplesToDurationMs(pcm.length, TARGET_SAMPLE_RATE),
+      peakRms,
+      isSilent: peakRms < SILENCE_RMS_THRESHOLD,
+    }
+  }
+
+  const releaseResources = () => {
+    if (closed) return
+    closed = true
+    abortCleanup()
+  }
+
+  const triggerInterrupt = () => {
+    if (closed) return
+    releaseResources()
+    const frozen = buildAudio()
+    chunks.length = 0
+    interruptedCb?.(frozen)
+  }
+
+  const onVisChange = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      triggerInterrupt()
+    }
+  }
+  const onTrackEnded = () => triggerInterrupt()
+  const onCtxStateChange = () => {
+    const state = ctx.state as string
+    if (state === 'interrupted' || state === 'closed') {
+      triggerInterrupt()
+    }
+  }
+
+  const acceptChunk = (pcm: Int16Array | undefined, rms: number | undefined) => {
+    if (pcm && pcm.length > 0 && totalSamples < maxSamples) {
+      const remaining = maxSamples - totalSamples
+      const slice = pcm.length <= remaining ? pcm : pcm.subarray(0, remaining)
+      chunks.push(slice)
+      totalSamples += slice.length
+    }
+    if (typeof rms === 'number' && Number.isFinite(rms)) {
+      if (rms > peakRms) peakRms = rms
+      levelCb?.(rms)
+    }
+    if (totalSamples >= maxSamples && !limitNotified) {
+      limitNotified = true
+      limitCb?.()
+    }
   }
 
   let rejectAbort: ((err: CaptureError) => void) | null = null
@@ -205,6 +313,7 @@ async function finishStart(
   })
   trackedStream.catch(() => {})
 
+  let activeWorklet: AudioWorkletNode
   try {
     if (abortedOrFailed || signal?.aborted || !isCurrent()) {
       abortCleanup()
@@ -235,142 +344,62 @@ async function finishStart(
       abortCleanup()
       throw new CaptureError('aborted')
     }
+
+    source = ctx.createMediaStreamSource(stream)
+    worklet = new AudioWorkletNode(ctx, 'corral-pcm-capture', {
+      numberOfInputs: 1,
+      numberOfOutputs: 1,
+      channelCount: 1,
+    })
+    // Connect through a zero-gain node to destination so Chrome/Safari pull audio frames
+    // without playing microphone audio back to speakers.
+    silence = ctx.createGain()
+    silence.gain.value = 0
+
+    source.connect(worklet)
+    worklet.connect(silence)
+    silence.connect(ctx.destination)
+
+    const tracks = stream.getAudioTracks()
+    detachListeners = () => {
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisChange)
+      }
+      for (const tr of tracks) {
+        tr.removeEventListener('ended', onTrackEnded)
+      }
+      ctx.removeEventListener('statechange', onCtxStateChange)
+    }
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisChange)
+    }
+    for (const tr of tracks) {
+      tr.addEventListener('ended', onTrackEnded)
+    }
+    ctx.addEventListener('statechange', onCtxStateChange)
+
+    worklet.port.onmessage = (e: MessageEvent) => {
+      const msg = e.data
+      if (!msg || typeof msg !== 'object') return
+      if (msg.type === 'chunk') {
+        acceptChunk(msg.pcm, msg.rms)
+      } else if (msg.type === 'flushed') {
+        acceptChunk(msg.pcm, msg.rms)
+        if (flushResolve) {
+          const resolve = flushResolve
+          flushResolve = null
+          resolve()
+        }
+      }
+    }
+    activeWorklet = worklet
   } catch (err) {
     abortCleanup()
     if (err instanceof CaptureError) throw err
     throw new CaptureError(classifyCaptureError(err))
   } finally {
     signal?.removeEventListener('abort', onAbort)
-  }
-
-  const source = ctx.createMediaStreamSource(stream)
-  const worklet = new AudioWorkletNode(ctx, 'corral-pcm-capture', {
-    numberOfInputs: 1,
-    numberOfOutputs: 1,
-    channelCount: 1,
-  })
-  // Connect through a zero-gain node to destination so Chrome/Safari pull audio frames
-  // without playing microphone audio back to speakers.
-  const silence = ctx.createGain()
-  silence.gain.value = 0
-
-  source.connect(worklet)
-  worklet.connect(silence)
-  silence.connect(ctx.destination)
-
-  const chunks: Int16Array[] = []
-  let totalSamples = 0
-  let peakRms = 0
-  let closed = false
-  let limitNotified = false
-  let levelCb: ((rms: number) => void) | null = null
-  let interruptedCb: ((frozen: CapturedAudio) => void) | null = null
-  let limitCb: (() => void) | null = null
-  let flushResolve: (() => void) | null = null
-
-  const buildAudio = (): CapturedAudio => {
-    const pcm = concatInt16(chunks, maxSamples)
-    const wav = encodeWav(pcm, TARGET_SAMPLE_RATE)
-    return {
-      blob: new Blob([wav], { type: 'audio/wav' }),
-      samples: pcm.length,
-      durationMs: samplesToDurationMs(pcm.length, TARGET_SAMPLE_RATE),
-      peakRms,
-      isSilent: peakRms < SILENCE_RMS_THRESHOLD,
-    }
-  }
-
-  const releaseResources = () => {
-    if (closed) return
-    closed = true
-    detachListeners()
-    try {
-      worklet.port.postMessage({ type: 'stop' })
-    } catch {
-      /* ignore */
-    }
-    try {
-      source.disconnect()
-      worklet.disconnect()
-      silence.disconnect()
-    } catch {
-      /* ignore */
-    }
-    worklet.port.onmessage = null
-    stopStream(stream)
-    closeContext(ctx)
-  }
-
-  const triggerInterrupt = () => {
-    if (closed) return
-    releaseResources()
-    const frozen = buildAudio()
-    chunks.length = 0
-    interruptedCb?.(frozen)
-  }
-
-  const onVisChange = () => {
-    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-      triggerInterrupt()
-    }
-  }
-  const onTrackEnded = () => triggerInterrupt()
-  const onCtxStateChange = () => {
-    const state = ctx.state as string
-    if (state === 'interrupted' || state === 'closed') {
-      triggerInterrupt()
-    }
-  }
-
-  const tracks = stream.getAudioTracks()
-  const detachListeners = () => {
-    if (typeof document !== 'undefined') {
-      document.removeEventListener('visibilitychange', onVisChange)
-    }
-    for (const tr of tracks) {
-      tr.removeEventListener('ended', onTrackEnded)
-    }
-    ctx.removeEventListener('statechange', onCtxStateChange)
-  }
-
-  if (typeof document !== 'undefined') {
-    document.addEventListener('visibilitychange', onVisChange)
-  }
-  for (const tr of tracks) {
-    tr.addEventListener('ended', onTrackEnded)
-  }
-  ctx.addEventListener('statechange', onCtxStateChange)
-
-  const acceptChunk = (pcm: Int16Array | undefined, rms: number | undefined) => {
-    if (pcm && pcm.length > 0 && totalSamples < maxSamples) {
-      const remaining = maxSamples - totalSamples
-      const slice = pcm.length <= remaining ? pcm : pcm.subarray(0, remaining)
-      chunks.push(slice)
-      totalSamples += slice.length
-    }
-    if (typeof rms === 'number' && Number.isFinite(rms)) {
-      if (rms > peakRms) peakRms = rms
-      levelCb?.(rms)
-    }
-    if (totalSamples >= maxSamples && !limitNotified) {
-      limitNotified = true
-      limitCb?.()
-    }
-  }
-
-  worklet.port.onmessage = (e: MessageEvent) => {
-    const msg = e.data
-    if (!msg || typeof msg !== 'object') return
-    if (msg.type === 'chunk') {
-      acceptChunk(msg.pcm, msg.rms)
-    } else if (msg.type === 'flushed') {
-      acceptChunk(msg.pcm, msg.rms)
-      if (flushResolve) {
-        const resolve = flushResolve
-        flushResolve = null
-        resolve()
-      }
-    }
   }
 
   return {
@@ -400,7 +429,7 @@ async function finishStart(
         flushResolve = finish
         const timer = setTimeout(finish, FLUSH_TIMEOUT_MS)
         try {
-          worklet.port.postMessage({ type: 'flush' })
+          activeWorklet.port.postMessage({ type: 'flush' })
         } catch {
           finish()
         }

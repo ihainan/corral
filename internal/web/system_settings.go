@@ -226,6 +226,7 @@ type systemSettings struct {
 	speechOrgVersion uint64
 	resolved         resolvedSettings
 	onApply          func(ctx context.Context, prev, next resolvedSettings, syncSSHMax bool)
+	beforeWrite      func() // optional test hook invoked after validation and before DB write
 	afterCommit      func() // optional test hook invoked after DB commit and before cache reload
 }
 
@@ -1384,6 +1385,7 @@ func (ss *systemSettings) Update(ctx context.Context, raw map[string]json.RawMes
 		keyEnv  string
 		urlEnv  string
 	}
+	var guards []store.SystemKeyURLGuard
 	for _, b := range []orgKeyURLBinding{
 		{
 			urlKey:  SettingSpeechBaseURL,
@@ -1405,40 +1407,55 @@ func (ss *systemSettings) Update(ctx context.Context, raw map[string]json.RawMes
 		},
 	} {
 		nextURL, urlWrite := toWrite[b.urlKey]
-		if !urlWrite {
+		_, urlInRaw := raw[b.urlKey]
+		if !urlWrite && !urlInRaw {
 			continue
 		}
-		if ss.lockReason(b.keyKey) == SettingLockEnv && b.keySet {
-			return nil, before, before, &settingError{
-				Status:  409,
-				Code:    "env_override",
-				Message: fmt.Sprintf("%s cannot be changed while %s is controlled by deployment configuration (%s); set %s as well", b.urlKey, b.keyKey, b.keyEnv, b.urlEnv),
-				Field:   b.urlKey,
-				Env:     b.keyEnv,
+		if urlWrite {
+			if ss.lockReason(b.keyKey) == SettingLockEnv && b.keySet {
+				return nil, before, before, &settingError{
+					Status:  409,
+					Code:    "env_override",
+					Message: fmt.Sprintf("%s cannot be changed while %s is controlled by deployment configuration (%s); set %s as well", b.urlKey, b.keyKey, b.keyEnv, b.urlEnv),
+					Field:   b.urlKey,
+					Env:     b.keyEnv,
+				}
+			}
+			if existingSecrets[b.secName] && !ss.isLocked(b.keyKey) {
+				if _, touched := secretOps[b.secName]; !touched {
+					if nextURL == "" {
+						secretOps[b.secName] = store.SystemSecretOp{Op: "clear"}
+						changes = append(changes, settingChange{
+							Key:    b.keyKey,
+							OldVal: "set",
+							NewVal: "unset",
+						})
+					} else if b.prevURL == "" || !sameNormalizedAuxURL(nextURL, b.prevURL) {
+						return nil, before, before, &settingError{
+							Status:  400,
+							Code:    "api_key_required",
+							Message: "更换地址需重新填写 API Key",
+							Field:   b.keyKey,
+						}
+					}
+				}
 			}
 		}
-		if !existingSecrets[b.secName] || ss.isLocked(b.keyKey) {
-			continue
-		}
-		if _, touched := secretOps[b.secName]; touched {
-			continue
-		}
-		if nextURL == "" {
-			secretOps[b.secName] = store.SystemSecretOp{Op: "clear"}
-			changes = append(changes, settingChange{
-				Key:    b.keyKey,
-				OldVal: "set",
-				NewVal: "unset",
-			})
-			continue
-		}
-		if b.prevURL == "" || !sameNormalizedAuxURL(nextURL, b.prevURL) {
-			return nil, before, before, &settingError{
-				Status:  400,
-				Code:    "api_key_required",
-				Message: "更换地址需重新填写 API Key",
-				Field:   b.keyKey,
+		// Any keep-key write touching (or asserting) a connection base_url must
+		// conditionally check inside the DB transaction that neither the URL row
+		// nor the paired secret's presence changed concurrently.
+		if _, touched := secretOps[b.secName]; !touched {
+			urlRow := existingRows[b.urlKey]
+			guard := store.SystemKeyURLGuard{
+				URLKey:          b.urlKey,
+				SecretName:      b.secName,
+				ExpectHasURLRow: urlRow != nil,
+				ExpectHasSecret: existingSecrets[b.secName],
 			}
+			if urlRow != nil {
+				guard.ExpectURLValue = urlRow.Value
+			}
+			guards = append(guards, guard)
 		}
 	}
 
@@ -1464,7 +1481,20 @@ func (ss *systemSettings) Update(ctx context.Context, raw map[string]json.RawMes
 		}
 		secretOps[secName] = sop
 	}
-	if err := ss.store.SetSystemSettingsAndSecrets(ctx, toWrite, secretOps, actorID); err != nil {
+	if ss.beforeWrite != nil {
+		ss.beforeWrite()
+	}
+	if err := ss.store.SetSystemSettingsAndSecretsGuarded(ctx, toWrite, secretOps, guards, actorID); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			_ = ss.reloadLocked(bgCtx)
+			return nil, before, before, &settingError{
+				Status:  409,
+				Code:    "settings_conflict",
+				Message: "设置已被修改，请重新打开",
+			}
+		}
 		return nil, before, before, err
 	}
 	if ss.afterCommit != nil {

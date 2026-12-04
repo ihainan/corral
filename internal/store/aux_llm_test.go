@@ -1,8 +1,10 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"io/fs"
 	"path/filepath"
 	"sort"
@@ -278,5 +280,149 @@ func TestMigration0039PreservesPersonalConfigs(t *testing.T) {
 	}
 	if !c3.HasSaved || c3.AuxSource != "" || c3.Mode != "summarize" || c3.TargetLang != "ja" {
 		t.Fatalf("user 3 (no personal connection) should follow default: %+v", c3)
+	}
+}
+
+func TestSetSystemSettingsAndSecretsGuardedConflict(t *testing.T) {
+	ctx := context.Background()
+	st, err := OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	for _, tc := range []struct {
+		name     string
+		urlKey   string
+		modelKey string
+		secName  string
+	}{
+		{"speech", "speech_base_url", "speech_model", SystemSecretSpeechAPIKey},
+		{"aux_llm", "aux_llm_base_url", "aux_llm_model", SystemSecretAuxLLMAPIKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const urlA = "https://a.example.com/v1"
+			const urlB = "https://b.example.com/v1"
+
+			// Seed (urlB, keyB).
+			if err := st.SetSystemSettingsAndSecret(ctx,
+				map[string]string{tc.urlKey: urlB, tc.modelKey: "m-b"},
+				"set",
+				&SystemSecretRow{
+					Name:       tc.secName,
+					Ciphertext: []byte("ct-B"),
+					WrappedKey: []byte("wk-B"),
+					KeyID:      "k1",
+					Hint:       "2222",
+				},
+				tc.secName,
+				nil,
+			); err != nil {
+				t.Fatalf("seed B+keyB: %v", err)
+			}
+
+			// Guard expecting empty URL row (no secret) -> ErrConflict + rollback modelKey too.
+			err := st.SetSystemSettingsAndSecretsGuarded(ctx,
+				map[string]string{tc.urlKey: urlA, tc.modelKey: "m-stale-1"},
+				nil,
+				[]SystemKeyURLGuard{{
+					URLKey:          tc.urlKey,
+					SecretName:      tc.secName,
+					ExpectHasURLRow: false,
+					ExpectHasSecret: false,
+				}},
+				nil,
+			)
+			if !errors.Is(err, ErrConflict) {
+				t.Fatalf("expected ErrConflict on stale empty guard, got %v", err)
+			}
+
+			// Guard expecting urlA with key -> ErrConflict + rollback modelKey too.
+			err = st.SetSystemSettingsAndSecretsGuarded(ctx,
+				map[string]string{tc.urlKey: urlA, tc.modelKey: "m-stale-2"},
+				nil,
+				[]SystemKeyURLGuard{{
+					URLKey:          tc.urlKey,
+					SecretName:      tc.secName,
+					ExpectHasURLRow: true,
+					ExpectURLValue:  urlA,
+					ExpectHasSecret: true,
+				}},
+				nil,
+			)
+			if !errors.Is(err, ErrConflict) {
+				t.Fatalf("expected ErrConflict on stale urlA guard, got %v", err)
+			}
+
+			// Guard expecting urlB with NO key -> ErrConflict because secret exists.
+			err = st.SetSystemSettingsAndSecretsGuarded(ctx,
+				map[string]string{tc.urlKey: urlA, tc.modelKey: "m-stale-3"},
+				nil,
+				[]SystemKeyURLGuard{{
+					URLKey:          tc.urlKey,
+					SecretName:      tc.secName,
+					ExpectHasURLRow: true,
+					ExpectURLValue:  urlB,
+					ExpectHasSecret: false,
+				}},
+				nil,
+			)
+			if !errors.Is(err, ErrConflict) {
+				t.Fatalf("expected ErrConflict when secret presence mismatches, got %v", err)
+			}
+
+			// Verify DB still has (urlB, m-b, ct-B).
+			uRow, err := st.GetSystemSetting(ctx, tc.urlKey)
+			if err != nil || uRow.Value != urlB {
+				t.Fatalf("url corrupted: row=%+v err=%v", uRow, err)
+			}
+			mRow, err := st.GetSystemSetting(ctx, tc.modelKey)
+			if err != nil || mRow.Value != "m-b" {
+				t.Fatalf("model was not rolled back on conflict: row=%+v err=%v", mRow, err)
+			}
+			sec, err := st.GetSystemSecret(ctx, tc.secName)
+			if err != nil || !bytes.Equal(sec.Ciphertext, []byte("ct-B")) {
+				t.Fatalf("secret corrupted: sec=%+v err=%v", sec, err)
+			}
+
+			// Rekey secret in-place, then guarded keep-key update matching (urlB, hasSecret=true) MUST succeed.
+			all, err := st.ListAllSealedSecrets(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var target SealedSecret
+			for _, s := range all {
+				if s.Table == SealedKindSystemSecret && s.Name == tc.secName {
+					target = s
+					break
+				}
+			}
+			ok, err := st.ReplaceSealedSecret(ctx, target, []byte("ct-B-rekeyed"), []byte("wk-B-rekeyed"), "k2")
+			if err != nil || !ok {
+				t.Fatalf("ReplaceSealedSecret: ok=%v err=%v", ok, err)
+			}
+			if err := st.SetSystemSettingsAndSecretsGuarded(ctx,
+				map[string]string{tc.modelKey: "m-b2"},
+				nil,
+				[]SystemKeyURLGuard{{
+					URLKey:          tc.urlKey,
+					SecretName:      tc.secName,
+					ExpectHasURLRow: true,
+					ExpectURLValue:  urlB,
+					ExpectHasSecret: true,
+				}},
+				nil,
+			); err != nil {
+				t.Fatalf("guarded keep-key update after rekey should succeed: %v", err)
+			}
+			mRow2, err := st.GetSystemSetting(ctx, tc.modelKey)
+			if err != nil || mRow2.Value != "m-b2" {
+				t.Fatalf("model not updated: row=%+v err=%v", mRow2, err)
+			}
+			sec2, err := st.GetSystemSecret(ctx, tc.secName)
+			if err != nil || !bytes.Equal(sec2.Ciphertext, []byte("ct-B-rekeyed")) || sec2.KeyID != "k2" {
+				t.Fatalf("rekeyed secret not preserved: sec=%+v err=%v", sec2, err)
+			}
+		})
 	}
 }

@@ -98,25 +98,56 @@ func (s *Store) SaveSpeechConfig(ctx context.Context, c *SpeechConfig) error {
 	return err
 }
 
-// SaveSpeechConfigKeepKey upserts the user's non-secret speech settings without
-// touching ciphertext, wrapped_key, or key_id so concurrent `corral rekey`
-// writes are never reverted by a stale read.
-func (s *Store) SaveSpeechConfigKeepKey(ctx context.Context, c *SpeechConfig) error {
+// SaveSpeechConfigKeepKey conditionally upserts the user's non-secret speech
+// settings without touching ciphertext, wrapped_key, or key_id so concurrent
+// `corral rekey` writes are never reverted by a stale read. The write only
+// succeeds if the row's current presence, base_url, and key presence still
+// match the validated snapshot; otherwise ErrConflict is returned so concurrent
+// saves cannot leave another endpoint's key bound to this base_url.
+func (s *Store) SaveSpeechConfigKeepKey(ctx context.Context, c *SpeechConfig, expectHasSaved bool, expectBaseURL string, expectHadKey bool) error {
 	now := s.unix()
 	src := normalizeSpeechSource(c.Source)
 	lang := normalizeSpeechLang(c.Language)
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO user_speech_config (user_id, source, base_url, model, ciphertext, wrapped_key, key_id, language, terms, updated_at)
-		 VALUES (?, ?, ?, ?, NULL, NULL, '', ?, ?, ?)
-		 ON CONFLICT(user_id) DO UPDATE SET
-		   source = excluded.source,
-		   base_url = excluded.base_url,
-		   model = excluded.model,
-		   language = excluded.language,
-		   terms = excluded.terms,
-		   updated_at = excluded.updated_at`,
-		c.UserID, src, c.BaseURL, c.Model, lang, c.Terms, now)
-	return err
+	if !expectHasSaved {
+		res, err := s.db.ExecContext(ctx,
+			`INSERT INTO user_speech_config (user_id, source, base_url, model, ciphertext, wrapped_key, key_id, language, terms, updated_at)
+			 VALUES (?, ?, ?, ?, NULL, NULL, '', ?, ?, ?)
+			 ON CONFLICT(user_id) DO NOTHING`,
+			c.UserID, src, c.BaseURL, c.Model, lang, c.Terms, now)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return ErrConflict
+		}
+		return nil
+	}
+	expectKeyFlag := 0
+	if expectHadKey {
+		expectKeyFlag = 1
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE user_speech_config
+		 SET source = ?, base_url = ?, model = ?, language = ?, terms = ?, updated_at = ?
+		 WHERE user_id = ?
+		   AND base_url = ?
+		   AND (CASE WHEN ciphertext IS NOT NULL AND length(ciphertext) > 0 THEN 1 ELSE 0 END) = ?`,
+		src, c.BaseURL, c.Model, lang, c.Terms, now, c.UserID, expectBaseURL, expectKeyFlag)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrConflict
+	}
+	return nil
 }
 
 // SaveSpeechPrefsKeepKey updates only language and terms without touching the

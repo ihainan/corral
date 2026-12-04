@@ -488,6 +488,7 @@ func (s *Server) apiPutTranslateConfig(w http.ResponseWriter, r *http.Request) {
 		// an organization default never silently hijacks their personal connection.
 		cfg.AuxSource = store.AuxSourceUser
 	}
+	prevHasSaved := cfg.HasSaved
 	prevURL := cfg.BaseURL
 	hadKey := len(cfg.Ciphertext) > 0
 
@@ -539,9 +540,16 @@ func (s *Server) apiPutTranslateConfig(w http.ResponseWriter, r *http.Request) {
 	if keyChanged {
 		saveErr = s.store.SaveTranslateConfig(r.Context(), cfg)
 	} else {
-		saveErr = s.store.SaveTranslateConfigKeepKey(r.Context(), cfg)
+		if s.beforeTranslateKeepKey != nil {
+			s.beforeTranslateKeepKey()
+		}
+		saveErr = s.store.SaveTranslateConfigKeepKey(r.Context(), cfg, prevHasSaved, prevURL, hadKey)
 	}
 	if saveErr != nil {
+		if errors.Is(saveErr, store.ErrConflict) {
+			writeError(w, http.StatusConflict, "settings_conflict", "设置已被修改，请重新打开")
+			return
+		}
 		s.internalError(w, r, saveErr)
 		return
 	}

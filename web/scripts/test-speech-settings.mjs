@@ -192,6 +192,18 @@ i18n.setLang('zh-CN')
   assert.ok(settingsSrc.includes("onOpenSub('speech')"), 'Chat settings opens speech subpage')
   assert.ok(dlgSrc.includes('presets = LLM_PROVIDER_PRESETS'), 'LlmConnectionDialog accepts custom presets list')
   assert.equal(providers.llmProvidersForScope('user', providers.SPEECH_PROVIDER_PRESETS).length, 5, 'all 5 speech providers available for users')
+
+  // 5. Concurrent save conflict (HTTP 409 settings_conflict) localized error text.
+  const apiUrl = loadTs('../src/api.ts', { './i18n': i18nUrl })
+  const apiMod = await import(apiUrl)
+  i18n.setLang('zh-CN')
+  assert.equal(i18n.t('error.settings_conflict'), '设置已被修改，请重新打开')
+  assert.equal(
+    apiMod.errorText(new apiMod.ApiError(409, 'settings_conflict', '设置已被修改，请重新打开')),
+    '设置已被修改，请重新打开',
+  )
+  i18n.setLang('en')
+  assert.ok(apiMod.errorText(new apiMod.ApiError(409, 'settings_conflict', '')).length > 0)
 }
 
 console.log('speech settings: all tests passed')

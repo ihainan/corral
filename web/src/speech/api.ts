@@ -283,12 +283,13 @@ export function loadSpeechConfig(force = false): Promise<SpeechConfig> {
   cachedGen = gen
   const seq = ++reqSeq
   const p = fetchSpeechConfig().then((cfg) => {
+    if (inflight === p) inflight = null
     if (cachedGen === gen && seq === reqSeq) {
       cachedConfig = cfg
-      if (inflight === p) inflight = null
       notify()
+      return cfg
     }
-    return cfg
+    return currentCachedOrDefault()
   })
   inflight = p
   return p
@@ -307,11 +308,17 @@ export function useSpeechConfig(enabled = true): SpeechConfig {
   useEffect(() => {
     if (!enabled) return
     let cancelled = false
+    const syncFromCache = () => {
+      if (!cancelled) setCfg(currentCachedOrDefault())
+    }
     const unsub = subscribeSpeechConfig((next) => {
       if (!cancelled) setCfg(next)
     })
-    void loadSpeechConfig().then((c) => {
-      if (!cancelled) setCfg(c)
+    if (cachedConfig && cachedGen === authGen()) {
+      syncFromCache()
+    }
+    void loadSpeechConfig().then(() => {
+      syncFromCache()
     })
     return () => {
       cancelled = true

@@ -107,10 +107,14 @@ func (s *Store) SaveTranslateConfig(ctx context.Context, c *TranslateConfig) err
 	return err
 }
 
-// SaveTranslateConfigKeepKey upserts the user's non-secret thinking-translation
-// settings without touching ciphertext, wrapped_key, or key_id on an existing
-// row so concurrent `corral rekey` writes are never reverted by a stale read.
-func (s *Store) SaveTranslateConfigKeepKey(ctx context.Context, c *TranslateConfig) error {
+// SaveTranslateConfigKeepKey conditionally upserts the user's non-secret
+// thinking-translation settings without touching ciphertext, wrapped_key, or
+// key_id on an existing row so concurrent `corral rekey` writes are never
+// reverted by a stale read. The write only succeeds if the row's current
+// presence, base_url, and key presence still match the validated snapshot;
+// otherwise ErrConflict is returned so concurrent saves cannot leave another
+// endpoint's key bound to this base_url.
+func (s *Store) SaveTranslateConfigKeepKey(ctx context.Context, c *TranslateConfig, expectHasSaved bool, expectBaseURL string, expectHadKey bool) error {
 	now := time.Now().Unix()
 	enabled := 0
 	if c.Enabled {
@@ -121,19 +125,46 @@ func (s *Store) SaveTranslateConfigKeepKey(ctx context.Context, c *TranslateConf
 		mode = DefaultTranslateMode
 	}
 	auxSource := normalizeAuxSource(c.AuxSource)
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO user_translate_config (user_id, enabled, mode, target_lang, aux_source, base_url, model, ciphertext, wrapped_key, key_id, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, '', ?)
-		 ON CONFLICT(user_id) DO UPDATE SET
-		   enabled = excluded.enabled,
-		   mode = excluded.mode,
-		   target_lang = excluded.target_lang,
-		   aux_source = excluded.aux_source,
-		   base_url = excluded.base_url,
-		   model = excluded.model,
-		   updated_at = excluded.updated_at`,
-		c.UserID, enabled, mode, c.TargetLang, auxSource, c.BaseURL, c.Model, now)
-	return err
+	if !expectHasSaved {
+		res, err := s.db.ExecContext(ctx,
+			`INSERT INTO user_translate_config (user_id, enabled, mode, target_lang, aux_source, base_url, model, ciphertext, wrapped_key, key_id, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, '', ?)
+			 ON CONFLICT(user_id) DO NOTHING`,
+			c.UserID, enabled, mode, c.TargetLang, auxSource, c.BaseURL, c.Model, now)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return ErrConflict
+		}
+		return nil
+	}
+	expectKeyFlag := 0
+	if expectHadKey {
+		expectKeyFlag = 1
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE user_translate_config
+		 SET enabled = ?, mode = ?, target_lang = ?, aux_source = ?, base_url = ?, model = ?, updated_at = ?
+		 WHERE user_id = ?
+		   AND base_url = ?
+		   AND (CASE WHEN ciphertext IS NOT NULL AND length(ciphertext) > 0 THEN 1 ELSE 0 END) = ?`,
+		enabled, mode, c.TargetLang, auxSource, c.BaseURL, c.Model, now, c.UserID, expectBaseURL, expectKeyFlag)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrConflict
+	}
+	return nil
 }
 
 // CachedThoughtTranslations fetches any cached translations for userID and
