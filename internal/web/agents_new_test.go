@@ -2,8 +2,11 @@ package web
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -324,6 +327,356 @@ func TestCachedAgentModelsAllKinds(t *testing.T) {
 	gotDevin := h.srv.cachedAgentModels(ctx, hostID, "devin")
 	if len(gotDevin) != 2 || gotDevin[0].Value != "swe-2-high" || gotDevin[1].Value != "swe-2-medium" {
 		t.Fatalf("devin cached models = %+v", gotDevin)
+	}
+}
+
+func TestAgentModelPersistenceAcrossRestart(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	const hostID int64 = 888456
+	t.Cleanup(func() {
+		codexModelsCacheMu.Lock()
+		for k := range codexModelsCache {
+			if strings.HasPrefix(k, "codex:888456\x00") {
+				delete(codexModelsCache, k)
+			}
+		}
+		codexModelsCacheMu.Unlock()
+		ocModelCache.mu.Lock()
+		delete(ocModelCache.m, hostID)
+		ocModelCache.mu.Unlock()
+		agyModelsCacheMu.Lock()
+		delete(agyModelsCache, hostID)
+		agyModelsCacheMu.Unlock()
+		devinModelsCacheMu.Lock()
+		delete(devinModelsCache, hostID)
+		devinModelsCacheMu.Unlock()
+	})
+
+	// 1. Write all 5 agent kinds through their persistence layers.
+	claudeRows, _ := json.Marshal([]modelOpt{{Label: "Opus 5.5"}, {Label: "Sonnet 5.5"}})
+	if err := h.srv.store.PutModelList(ctx, claudeHostModelStoreKey(hostID), time.Now().Unix(), claudeRows); err != nil {
+		t.Fatal(err)
+	}
+	h.srv.noteCodexModels(ctx, hostID, "api.openai.com", "key", []modelOpt{
+		{Label: "GPT-5.3 Codex", Slug: "gpt-5.3-codex"},
+	})
+	ocRaw, _ := json.Marshal(storedOCModelCache{
+		Providers: []string{"anthropic"},
+		Models:    []ocModelItem{{ID: "claude-sonnet-4", ProviderID: "anthropic", Name: "Claude Sonnet 4"}},
+	})
+	if err := h.srv.store.PutModelList(ctx, ocModelStoreKey(hostID), time.Now().Unix(), ocRaw); err != nil {
+		t.Fatal(err)
+	}
+	agyRaw, _ := marshalAgyGroups([]agyModelGroup{{
+		baseID: "gemini-4-neon", display: "Gemini 4 Neon",
+		variants: []agyModelVariant{{id: "gemini-4-neon-high", display: "Gemini 4 Neon (High)", effort: "high"}},
+	}})
+	if err := h.srv.store.PutModelList(ctx, agyModelStoreKey(hostID), time.Now().Unix(), agyRaw); err != nil {
+		t.Fatal(err)
+	}
+	// Devin DB-derived catalog must also persist across restart when no richer catalog exists.
+	h.srv.storeDevinCatalog(ctx, hostID, devinModelCatalog{
+		Source: "db",
+		Groups: []devinModelGroup{{
+			Name: "Claude Opus", BaseSlug: "claude-opus", DefaultSlug: "claude-opus-high",
+			Variants: []devinModelVariant{{Slug: "claude-opus-high", Effort: "high"}},
+		}},
+	})
+
+	// 2. Simulate gateway restart by clearing every in-memory model cache.
+	codexModelsCacheMu.Lock()
+	for k := range codexModelsCache {
+		if strings.HasPrefix(k, "codex:888456\x00") {
+			delete(codexModelsCache, k)
+		}
+	}
+	codexModelsCacheMu.Unlock()
+	ocModelCache.mu.Lock()
+	delete(ocModelCache.m, hostID)
+	ocModelCache.mu.Unlock()
+	agyModelsCacheMu.Lock()
+	delete(agyModelsCache, hostID)
+	agyModelsCacheMu.Unlock()
+	devinModelsCacheMu.Lock()
+	delete(devinModelsCache, hostID)
+	devinModelsCacheMu.Unlock()
+
+	// 3. Verify all 5 kinds reload cleanly from SQLite with inferred providers.
+	if got := h.srv.cachedAgentModels(ctx, hostID, "claude"); len(got) != 2 || got[0].Value != "opus" || got[0].Provider != "anthropic" {
+		t.Fatalf("claude after restart = %+v", got)
+	}
+	if got := h.srv.cachedAgentModels(ctx, hostID, "codex"); len(got) != 1 || got[0].Value != "gpt-5.3-codex" || got[0].Provider != "openai" {
+		t.Fatalf("codex after restart = %+v", got)
+	}
+	if got := h.srv.cachedAgentModels(ctx, hostID, "opencode"); len(got) != 1 || got[0].Value != "anthropic/claude-sonnet-4" || got[0].Provider != "anthropic" {
+		t.Fatalf("opencode after restart = %+v", got)
+	}
+	if got := h.srv.cachedAgentModels(ctx, hostID, "agy"); len(got) != 1 || got[0].Value != "gemini-4-neon-high" || got[0].Provider != "gemini" {
+		t.Fatalf("agy after restart = %+v", got)
+	}
+	if got := h.srv.cachedAgentModels(ctx, hostID, "devin"); len(got) != 1 || got[0].Value != "claude-opus-high" || got[0].Provider != "anthropic" {
+		t.Fatalf("devin (db source) after restart = %+v", got)
+	}
+
+	// 4. Storing a richer cache catalog for Devin supersedes db, and a later db write must NOT downgrade it.
+	h.srv.storeDevinCatalog(ctx, hostID, devinModelCatalog{
+		Source: "cache",
+		Groups: []devinModelGroup{{
+			Name: "SWE-2", BaseSlug: "swe-2", DefaultSlug: "swe-2-high",
+			Variants: []devinModelVariant{{Slug: "swe-2-high", Effort: "high"}},
+		}},
+	})
+	h.srv.storeDevinCatalog(ctx, hostID, devinModelCatalog{
+		Source: "db",
+		Groups: []devinModelGroup{{
+			Name: "Old DB Model", BaseSlug: "old-db", DefaultSlug: "old-db",
+			Variants: []devinModelVariant{{Slug: "old-db"}},
+		}},
+	})
+	devinModelsCacheMu.Lock()
+	delete(devinModelsCache, hostID)
+	devinModelsCacheMu.Unlock()
+	if got := h.srv.cachedAgentModels(ctx, hostID, "devin"); len(got) != 1 || got[0].Value != "swe-2-high" {
+		t.Fatalf("devin richer cache should not be downgraded by db write, got %+v", got)
+	}
+}
+
+func TestFallbackAgentModels(t *testing.T) {
+	claude := fallbackAgentModels("claude")
+	if len(claude) < 3 {
+		t.Fatalf("expected built-in Claude aliases, got %+v", claude)
+	}
+	wantClaude := map[string]bool{"opus": false, "sonnet": false, "haiku": false}
+	for _, m := range claude {
+		if !agentModelOK("claude", m.Value) {
+			t.Errorf("fallback claude model invalid: %q", m.Value)
+		}
+		if m.Provider != "anthropic" {
+			t.Errorf("fallback claude model %q provider = %q, want anthropic", m.Value, m.Provider)
+		}
+		if _, ok := wantClaude[m.Value]; ok {
+			wantClaude[m.Value] = true
+		}
+	}
+	for k, seen := range wantClaude {
+		if !seen {
+			t.Errorf("missing built-in Claude alias %q", k)
+		}
+	}
+
+	devin := fallbackAgentModels("devin")
+	if len(devin) == 0 {
+		t.Fatalf("expected built-in Devin short names, got empty")
+	}
+	for _, m := range devin {
+		if !agentModelOK("devin", m.Value) {
+			t.Errorf("fallback devin model invalid: %q", m.Value)
+		}
+	}
+
+	// Kinds without stable built-in aliases must not fabricate slugs.
+	for _, kind := range []string{"codex", "opencode", "agy", "pi"} {
+		if got := fallbackAgentModels(kind); len(got) != 0 {
+			t.Errorf("fallbackAgentModels(%q) = %+v, want empty", kind, got)
+		}
+	}
+	if !agentKindCanSFTPRefresh("codex") || !agentKindCanSFTPRefresh("devin") {
+		t.Fatalf("expected codex and devin to support SFTP refresh")
+	}
+	for _, kind := range []string{"claude", "opencode", "agy", "pi"} {
+		if agentKindCanSFTPRefresh(kind) {
+			t.Errorf("agentKindCanSFTPRefresh(%q) = true, want false", kind)
+		}
+	}
+}
+
+func TestInferModelProvider(t *testing.T) {
+	cases := []struct {
+		value string
+		label string
+		want  string
+	}{
+		{"opus", "Opus", "anthropic"},
+		{"opus[1m]", "Opus (1M)", "anthropic"},
+		{"sonnet", "Sonnet", "anthropic"},
+		{"haiku", "Haiku", "anthropic"},
+		{"opusplan", "OpusPlan", "anthropic"},
+		{"claude-opus-5-5", "Claude Opus 5.5", "anthropic"},
+		{"us.anthropic.claude-sonnet-5-5-v1:0", "", "anthropic"},
+		{"openrouter/anthropic/claude-sonnet-4", "", "anthropic"},
+		{"gpt-5.3-codex", "GPT-5.3 Codex", "openai"},
+		{"gpt-4.1", "GPT-4.1", "openai"},
+		{"o1", "o1", "openai"},
+		{"o3-mini", "o3-mini", "openai"},
+		{"o4-mini", "o4-mini", "openai"},
+		{"codex", "Codex", "openai"},
+		{"openrouter/openai/gpt-5", "", "openai"},
+		{"gemini-4-neon-high", "Gemini 4 Neon (High)", "gemini"},
+		{"gemini-2.5-pro", "Gemini 2.5 Pro", "gemini"},
+		{"gemma-3-27b", "Gemma 3", "gemini"},
+		{"opencode-go/deepseek-v4-pro", "DeepSeek V4 Pro", "deepseek"},
+		{"deepseek-reasoner", "", "deepseek"},
+		{"kimi-k2", "Kimi K2", "moonshot"},
+		{"openrouter/moonshotai/kimi-k2", "", "moonshot"},
+		{"glm-4.7-flash", "GLM-4.7 Flash", "zhipu"},
+		{"z-ai/glm-5", "", "zhipu"},
+		{"qwen3-coder", "Qwen3 Coder", "bailian"},
+		// Unrecognized or non-matching identifiers must return "" (no false positives).
+		{"swe-2-high", "SWE-2 · high", ""},
+		{"fusion", "Fusion", ""},
+		{"adaptive", "Adaptive", ""},
+		{"llama-3.3-70b", "Llama 3.3 70B", ""},
+		{"foo3", "", ""},
+		{"go1", "", ""},
+		{"custom-model", "My Model", ""},
+		{"", "", ""},
+	}
+	for _, tc := range cases {
+		if got := inferModelProvider(tc.value, tc.label); got != tc.want {
+			t.Errorf("inferModelProvider(%q, %q) = %q, want %q", tc.value, tc.label, got, tc.want)
+		}
+	}
+}
+
+func TestParseCodexModelsCacheLenient(t *testing.T) {
+	// Stale (>12h) cache with supported_in_api=false is rejected by live TUI parser,
+	// but leniently parsed for New Agent startup suggestions.
+	stale := []byte(`{
+		"fetched_at": "2025-01-01T00:00:00Z",
+		"models": [
+			{"slug":"gpt-5.3-codex","display_name":"GPT-5.3 Codex","description":"Flagship","visibility":"list","priority":2,"supported_in_api":false},
+			{"slug":"hidden-model","display_name":"Hidden","visibility":"hide","priority":0},
+			{"slug":"gpt-5.4","display_name":"GPT-5.4","description":"Fast","visibility":"list","priority":1,"supported_in_api":true}
+		]
+	}`)
+	opts, _, ok := parseCodexModelsCacheLenient(stale)
+	if !ok || len(opts) != 2 {
+		t.Fatalf("parseCodexModelsCacheLenient = (%+v, %v), want 2 visible models", opts, ok)
+	}
+	if opts[0].Slug != "gpt-5.4" || opts[1].Slug != "gpt-5.3-codex" {
+		t.Fatalf("priority order mismatch: %+v", opts)
+	}
+}
+
+func TestParseDevinModelConfigsBin(t *testing.T) {
+	// Reuses protobuf builders from convo_devin_model_test.go.
+	var payload []byte
+	payload = append(payload, dvPBFieldBytes(1, pbModelEntry(
+		"Claude Opus 4.6", "claude-opus-4-6-high", true, true,
+		pbGroup("Claude Opus 4.6", true, pbAttr("Reasoning Effort", 3, "High", 1)),
+	))...)
+	payload = append(payload, dvPBFieldBytes(1, pbModelEntry(
+		"Claude Opus 4.6", "claude-opus-4-6-medium", false, false,
+		pbGroup("Claude Opus 4.6", false, pbAttr("Reasoning Effort", 2, "Medium", 1)),
+	))...)
+	raw, _ := json.Marshal(map[string]any{
+		"fetched_at_secs": time.Now().Unix(),
+		"payload":         base64.StdEncoding.EncodeToString(payload),
+	})
+	groups, ok := parseDevinModelConfigsBin(raw)
+	if !ok || len(groups) != 1 {
+		t.Fatalf("parseDevinModelConfigsBin = (%+v, %v), want 1 group", groups, ok)
+	}
+	g := groups[0]
+	if g.Name != "Claude Opus 4.6" || g.DefaultSlug != "claude-opus-4-6-high" || !g.Recommended || len(g.Variants) != 2 {
+		t.Fatalf("unexpected parsed devin group: %+v", g)
+	}
+	if g.Variants[0].Effort != "medium" || g.Variants[1].Effort != "high" {
+		t.Fatalf("unexpected devin variant order: %+v", g.Variants)
+	}
+	if _, ok := parseDevinModelConfigsBin([]byte(`{"payload":"!!!not-base64!!!"}`)); ok {
+		t.Fatalf("expected invalid base64 to fail")
+	}
+}
+
+func TestAPIAgentModelsFallbackAndSFTPRefresh(t *testing.T) {
+	e := newFileEnv(t)
+
+	// 1. Cold Claude returns built-in fallback aliases, can_refresh=false.
+	r := e.c.do("GET", "/api/sessions/"+e.sess+"/agent-models?kind=claude", nil)
+	mustStatus(t, r, http.StatusOK, "cold claude models")
+	body := r.json()
+	if body["source"] != "fallback" || body["can_refresh"] != false {
+		t.Fatalf("cold claude meta = %+v", body)
+	}
+	claudeModels := body["models"].([]any)
+	if len(claudeModels) < 3 {
+		t.Fatalf("expected fallback claude models, got %+v", claudeModels)
+	}
+
+	// 2. Cold Codex returns source=none, can_refresh=true.
+	r = e.c.do("GET", "/api/sessions/"+e.sess+"/agent-models?kind=codex", nil)
+	mustStatus(t, r, http.StatusOK, "cold codex models")
+	body = r.json()
+	if body["source"] != "none" || body["can_refresh"] != true {
+		t.Fatalf("cold codex meta = %+v", body)
+	}
+
+	// 3. Refresh Codex when file missing -> refreshed=false, refresh_error=not_found.
+	r = e.c.do("GET", "/api/sessions/"+e.sess+"/agent-models?kind=codex&refresh=1", nil)
+	mustStatus(t, r, http.StatusOK, "refresh codex missing")
+	body = r.json()
+	if body["refreshed"] != false || body["refresh_error"] != "not_found" {
+		t.Fatalf("codex missing refresh = %+v", body)
+	}
+
+	// 4. Write ~/.codex/models_cache.json -> SFTP refresh populates cache + SQLite.
+	codexDir := filepath.Join(e.root, ".codex")
+	if err := os.MkdirAll(codexDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	codexCache := `{"fetched_at":"` + time.Now().UTC().Format(time.RFC3339) + `","models":[{"slug":"gpt-5.3-codex","display_name":"GPT-5.3 Codex","visibility":"list","priority":1}]}`
+	if err := os.WriteFile(filepath.Join(codexDir, "models_cache.json"), []byte(codexCache), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r = e.c.do("GET", "/api/sessions/"+e.sess+"/agent-models?kind=codex&refresh=1", nil)
+	mustStatus(t, r, http.StatusOK, "refresh codex via sftp")
+	body = r.json()
+	if body["refreshed"] != true || body["source"] != "detected" {
+		t.Fatalf("codex sftp refresh = %+v", body)
+	}
+	codexModels := body["models"].([]any)
+	if len(codexModels) != 1 || codexModels[0].(map[string]any)["value"] != "gpt-5.3-codex" || codexModels[0].(map[string]any)["provider"] != "openai" {
+		t.Fatalf("codex sftp models = %+v", codexModels)
+	}
+
+	// Simulate gateway restart: clear in-memory codex cache, verify SQLite still serves detected models.
+	codexModelsCacheMu.Lock()
+	clear(codexModelsCache)
+	codexModelsCacheMu.Unlock()
+	r = e.c.do("GET", "/api/sessions/"+e.sess+"/agent-models?kind=codex", nil)
+	mustStatus(t, r, http.StatusOK, "codex after restart")
+	if r.json()["source"] != "detected" {
+		t.Fatalf("expected detected after restart, got %+v", r.json())
+	}
+
+	// 5. Write ~/.cache/devin/cli/model_configs_v7.test.bin -> SFTP refresh parses protobuf in pure Go.
+	devinDir := filepath.Join(e.root, ".cache", "devin", "cli")
+	if err := os.MkdirAll(devinDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var payload []byte
+	payload = append(payload, dvPBFieldBytes(1, pbModelEntry(
+		"SWE-2", "swe-2-high", true, true,
+		pbGroup("SWE-2", true, pbAttr("Reasoning Effort", 2, "High", 1)),
+	))...)
+	dvBin, _ := json.Marshal(map[string]any{
+		"fetched_at_secs": time.Now().Unix(),
+		"payload":         base64.StdEncoding.EncodeToString(payload),
+	})
+	if err := os.WriteFile(filepath.Join(devinDir, "model_configs_v7.test.bin"), dvBin, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r = e.c.do("GET", "/api/sessions/"+e.sess+"/agent-models?kind=devin&refresh=1", nil)
+	mustStatus(t, r, http.StatusOK, "refresh devin via sftp")
+	body = r.json()
+	if body["refreshed"] != true || body["source"] != "detected" {
+		t.Fatalf("devin sftp refresh = %+v", body)
+	}
+	devinModels := body["models"].([]any)
+	if len(devinModels) != 1 || devinModels[0].(map[string]any)["value"] != "swe-2-high" {
+		t.Fatalf("devin sftp models = %+v", devinModels)
 	}
 }
 

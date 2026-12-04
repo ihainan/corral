@@ -1221,6 +1221,14 @@ func (s *Server) keptModels(w http.ResponseWriter, ctx context.Context, sess *te
 	for i := range opts {
 		opts[i].Current = false
 	}
+	if s.store != nil && sess.HostID > 0 && len(opts) > 0 {
+		hostKey := claudeHostModelStoreKey(sess.HostID)
+		if _, _, found, err := s.store.ModelList(ctx, hostKey); err == nil && !found {
+			if rows, jerr := json.Marshal(opts); jerr == nil {
+				_ = s.store.PutModelList(context.WithoutCancel(ctx), hostKey, now.Unix(), rows)
+			}
+		}
+	}
 	free()
 	*outcome, *reason = "kept", "list_kept"
 	writeJSON(w, http.StatusOK, map[string]any{"models": opts, "kept": true, "kin": !mine})
