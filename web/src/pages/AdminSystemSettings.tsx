@@ -29,6 +29,7 @@ import { LlmConnectionDialog, type LlmConnectionValue } from '../components/LlmC
 import { LlmProviderIcon } from '../components/LlmProviderIcon'
 import { SPEECH_PROVIDER_PRESETS, describeLlmConnection } from '../lib/llmProviders'
 import { markTranslateConfigStale } from '../terminal/thoughtTranslate'
+import { refreshSpeechConfig } from '../speech/api'
 import { useDeskPages } from '../workbench'
 import { SecurityPolicyRows } from './AdminPhase2'
 import {
@@ -1023,6 +1024,9 @@ export function AdminSystemSettingsPage() {
       if (Object.keys(check.values).some((k) => k.startsWith('aux_llm_'))) {
         markTranslateConfigStale({ broadcast: true })
       }
+      if (Object.keys(check.values).some((k) => k.startsWith('speech_'))) {
+        void refreshSpeechConfig({ broadcast: true })
+      }
       toast(t('settings.saved'))
     } catch (err) {
       if (err instanceof ApiError && typeof err.extra?.field === 'string') {
@@ -1047,6 +1051,9 @@ export function AdminSystemSettingsPage() {
       syncBootFromSettings(updated.settings)
       if (key.startsWith('aux_llm_')) {
         markTranslateConfigStale({ broadcast: true })
+      }
+      if (key.startsWith('speech_')) {
+        void refreshSpeechConfig({ broadcast: true })
       }
       toast(t('admin.sysSettings.resetDone'))
       return updated.settings.find((x) => x.key === key) ?? null
@@ -1148,6 +1155,7 @@ export function AdminSystemSettingsPage() {
       for (const k of SPEECH_CONN_KEYS) next = clearFieldError(next, k)
       return next
     })
+    void refreshSpeechConfig({ broadcast: true })
     toast(t('settings.saved'))
   }
 

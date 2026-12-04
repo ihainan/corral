@@ -97,6 +97,7 @@ import { CustomKeysSection } from './CustomKeys'
 import { playChime } from '../terminal/chime'
 import { setScreenReader, useScreenReader } from '../terminal/screenReader'
 import { fetchUserTranslateModels, saveTranslateConfig, testTranslateConfig, TRANSLATE_LANGS, useTranslateConfig, type TranslateConfig, type TranslateMode } from '../terminal/thoughtTranslate'
+import { refreshSpeechConfig } from '../speech/api'
 import {
   buildUserConnectionSavePatch,
   buildUserConnectionTestPayload,
@@ -641,6 +642,7 @@ function SpeechSubpage() {
     try {
       const saved = await api<UserSpeechConfig>('PUT', '/api/speech/user-connection', { source: next })
       applyConfig(saved)
+      void refreshSpeechConfig({ broadcast: true })
     } catch (err) {
       toast(errorText(err), true)
       if (config) setDraftSource(initialSpeechSelectedSource(config))
@@ -656,6 +658,7 @@ function SpeechSubpage() {
       buildUserSpeechConnSavePayload(val),
     )
     applyConfig(saved)
+    void refreshSpeechConfig({ broadcast: true })
     toast(t('settings.saved'))
   }
 
@@ -686,6 +689,7 @@ function SpeechSubpage() {
     try {
       const saved = await api<UserSpeechConfig>('DELETE', '/api/speech/user-connection')
       applyConfig(saved)
+      void refreshSpeechConfig({ broadcast: true })
       toast(t('settings.saved'))
     } catch (err) {
       toast(errorText(err), true)
@@ -703,6 +707,7 @@ function SpeechSubpage() {
         language: next,
       })
       setConfig((c) => (c ? { ...c, language: res.language } : c))
+      void refreshSpeechConfig({ broadcast: true })
     } catch (err) {
       setLanguage(prev)
       toast(errorText(err), true)
@@ -726,6 +731,7 @@ function SpeechSubpage() {
       })
       setTerms(res.terms)
       setConfig((c) => (c ? { ...c, language: res.language, terms: res.terms } : c))
+      void refreshSpeechConfig({ broadcast: true })
       toast(t('settings.speech.prefsSaved'))
     } catch (err) {
       setTermsErr(errorText(err))

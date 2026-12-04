@@ -2,17 +2,33 @@ package web
 
 import (
 	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/ihainan/corral/internal/config"
 	"github.com/ihainan/corral/internal/speech"
+	"github.com/ihainan/corral/internal/store"
 )
 
 func doRawSpeech(c *client, method, path, contentType string, body []byte) resp {
@@ -373,8 +389,13 @@ func TestSpeechQuotaConcurrencyPrefsAndPrivacy(t *testing.T) {
 	// First request (40s) succeeds and passes terms + language.
 	r1 := doRawSpeech(alice, "POST", "/api/speech/transcribe", "audio/wav", speech.BuildSilentWAV(40*1000))
 	mustStatus(t, r1, http.StatusOK, "alice 40s")
-	if gotTerms, _ := lastTerms.Load().(string); gotTerms != "HEALTHCHECK, proxy_pass" {
-		t.Fatalf("expected terms forwarded, got %q", gotTerms)
+	parts, ok := lastTerms.Load().([]any)
+	if !ok || len(parts) != 1 {
+		t.Fatalf("expected system content as 1-element array, got %#v", lastTerms.Load())
+	}
+	part, ok := parts[0].(map[string]any)
+	if !ok || part["type"] != "text" || part["text"] != "HEALTHCHECK, proxy_pass" {
+		t.Fatalf("expected system text part with terms, got %#v", part)
 	}
 	if gotLang, _ := lastLang.Load().(string); gotLang != "zh" {
 		t.Fatalf("expected lang zh forwarded, got %q", gotLang)
@@ -497,4 +518,453 @@ func TestSpeechUserAddressRules(t *testing.T) {
 	if rMeta.Status != http.StatusBadGateway {
 		t.Fatalf("expected admin metadata dial blocked with 502, got %d: %s", rMeta.Status, rMeta.Body)
 	}
+}
+
+// startTestDNSServer launches a minimal in-process UDP DNS responder for A
+// queries so tests can deterministically exercise LookupNetIP without network.
+func startTestDNSServer(t *testing.T, lookup func(host string) ([4]byte, bool)) (*net.Resolver, *atomic.Int32) {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+
+	var aQueries atomic.Int32
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if n < 12 {
+				continue
+			}
+			// Parse QNAME starting at byte 12.
+			pos := 12
+			var labels []string
+			for pos < n {
+				l := int(buf[pos])
+				pos++
+				if l == 0 {
+					break
+				}
+				if pos+l > n {
+					pos = n
+					break
+				}
+				labels = append(labels, strings.ToLower(string(buf[pos:pos+l])))
+				pos += l
+			}
+			if pos+4 > n {
+				continue
+			}
+			qtype := binary.BigEndian.Uint16(buf[pos : pos+2])
+			qEnd := pos + 4
+			host := strings.Join(labels, ".")
+
+			resp := make([]byte, 0, qEnd+16)
+			// Header: copy ID, set QR=1, RD=1, RA=1.
+			resp = append(resp, buf[0], buf[1], 0x81, 0x80)
+			resp = append(resp, 0, 1) // QDCOUNT = 1
+
+			var ip4 [4]byte
+			found := false
+			if qtype == 1 {
+				aQueries.Add(1)
+				ip4, found = lookup(host)
+			}
+			if found {
+				resp = append(resp, 0, 1) // ANCOUNT = 1
+			} else {
+				resp = append(resp, 0, 0) // ANCOUNT = 0 (NODATA)
+			}
+			resp = append(resp, 0, 0, 0, 0) // NSCOUNT=0, ARCOUNT=0
+			resp = append(resp, buf[12:qEnd]...)
+			if found {
+				resp = append(resp,
+					0xc0, 0x0c, // pointer to QNAME at offset 12
+					0x00, 0x01, // TYPE A
+					0x00, 0x01, // CLASS IN
+					0x00, 0x00, 0x00, 0x3c, // TTL 60s
+					0x00, 0x04, // RDLENGTH 4
+					ip4[0], ip4[1], ip4[2], ip4[3],
+				)
+			}
+			_, _ = pc.WriteTo(resp, addr)
+		}
+	}()
+
+	dnsAddr := pc.LocalAddr().String()
+	resolver := &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "udp", dnsAddr)
+		},
+	}
+	return resolver, &aQueries
+}
+
+func makeSelfSignedCertForHost(t *testing.T, dnsName string) (tls.Certificate, *x509.CertPool) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: dnsName},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment | x509.KeyUsageCertSign,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{dnsName},
+		IsCA:         true,
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}, pool
+}
+
+func TestSpeechAndAuxPersonalDirectNoProxyAndPinnedIP(t *testing.T) {
+	var proxyHits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"text":"via-proxy"}`))
+	}))
+	defer proxySrv.Close()
+	proxyURL, err := url.Parse(proxySrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Set proxy environment variables to verify personal connections ignore them.
+	t.Setenv("HTTP_PROXY", proxySrv.URL)
+	t.Setenv("HTTPS_PROXY", proxySrv.URL)
+	t.Setenv("http_proxy", proxySrv.URL)
+	t.Setenv("https_proxy", proxySrv.URL)
+
+	// Start a local HTTPS server with a cert valid ONLY for "speech.example.test" (not 127.0.0.1).
+	var gotSNI atomic.Value
+	var directHits atomic.Int32
+	tlsSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		directHits.Add(1)
+		if r.TLS != nil {
+			gotSNI.Store(r.TLS.ServerName)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"text":"direct-ok"}`))
+	}))
+	serverCert, certPool := makeSelfSignedCertForHost(t, "speech.example.test")
+	tlsSrv.TLS = &tls.Config{Certificates: []tls.Certificate{serverCert}}
+	tlsSrv.StartTLS()
+	defer tlsSrv.Close()
+	_, tlsPort, err := net.SplitHostPort(tlsSrv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// DNS server:
+	// - "private.example.test" -> 10.0.0.5 (RFC1918 private)
+	// - "loopback.example.test" -> 127.0.0.1 (loopback)
+	// - "speech.example.test" -> 127.0.0.1 on 1st query, 192.0.2.99 on any subsequent query
+	var speechDNSCount atomic.Int32
+	dnsResolver, _ := startTestDNSServer(t, func(host string) ([4]byte, bool) {
+		switch host {
+		case "private.example.test":
+			return [4]byte{10, 0, 0, 5}, true
+		case "loopback.example.test":
+			return [4]byte{127, 0, 0, 1}, true
+		case "speech.example.test":
+			if speechDNSCount.Add(1) == 1 {
+				return [4]byte{127, 0, 0, 1}, true
+			}
+			return [4]byte{192, 0, 2, 99}, true
+		default:
+			return [4]byte{}, false
+		}
+	})
+
+	// 1. Personal client MUST ignore proxy (both env vars and explicit proxyFn)
+	// and connect directly to the pinned validated IP while preserving TLS SNI
+	// and hostname certificate verification.
+	allowLoopbackOnly := func(ip netip.Addr) bool {
+		if ip == netip.MustParseAddr("127.0.0.1") {
+			return false
+		}
+		return userAuxAddrBlocked(ip)
+	}
+	personalClient := newAuxHTTPClientWithProxy(allowLoopbackOnly, false, http.ProxyURL(proxyURL), dnsResolver)
+	if tr, ok := personalClient.Transport.(*auxValidatingTransport); ok && tr.direct != nil {
+		tr.direct.TLSClientConfig = &tls.Config{RootCAs: certPool}
+	}
+	reqDirect, err := http.NewRequest(http.MethodPost, "https://speech.example.test:"+tlsPort+"/v1/audio/transcriptions", strings.NewReader("ok"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	respDirect, err := personalClient.Do(reqDirect)
+	if err != nil {
+		t.Fatalf("personal direct HTTPS with pinned IP failed: %v", err)
+	}
+	bodyDirect, _ := io.ReadAll(respDirect.Body)
+	respDirect.Body.Close()
+	if proxyHits.Load() != 0 {
+		t.Fatalf("personal connection must NEVER use proxy (proxyHits=%d)", proxyHits.Load())
+	}
+	if directHits.Load() != 1 || !strings.Contains(string(bodyDirect), "direct-ok") {
+		t.Fatalf("expected direct HTTPS hit, directHits=%d body=%s", directHits.Load(), bodyDirect)
+	}
+	if sni, _ := gotSNI.Load().(string); sni != "speech.example.test" {
+		t.Fatalf("expected TLS SNI speech.example.test, got %q", sni)
+	}
+	if speechDNSCount.Load() != 1 {
+		t.Fatalf("expected single DNS lookup with pinned IP dial, got %d lookups", speechDNSCount.Load())
+	}
+
+	// Verify TLS cert hostname verification is enforced (cert for speech.example.test
+	// must fail when dialing a different hostname resolving to the same IP).
+	reqWrongHost, err := http.NewRequest(http.MethodGet, "https://loopback.example.test:"+tlsPort+"/v1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rWrong, err := personalClient.Do(reqWrongHost); err == nil {
+		rWrong.Body.Close()
+		t.Fatal("expected TLS certificate hostname mismatch error for loopback.example.test")
+	}
+
+	// 2. Personal client with real userAuxAddrBlocked MUST reject DNS resolving
+	// to private or loopback IPs and NEVER contact the proxy.
+	strictUserClient := newAuxHTTPClientWithProxy(userAuxAddrBlocked, false, http.ProxyURL(proxyURL), dnsResolver)
+	for _, target := range []string{
+		"http://private.example.test:8080/v1",
+		"http://loopback.example.test:" + tlsPort + "/v1",
+	} {
+		req, err := http.NewRequest(http.MethodGet, target, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := strictUserClient.Do(req)
+		if err == nil {
+			r.Body.Close()
+			t.Fatalf("expected blocked error for %s, got HTTP %d", target, r.StatusCode)
+		}
+		if !errors.Is(err, errAuxAddrBlocked) {
+			t.Fatalf("expected errAuxAddrBlocked for %s, got %v", target, err)
+		}
+		if proxyHits.Load() != 0 {
+			t.Fatalf("proxy must not be contacted for %s (proxyHits=%d)", target, proxyHits.Load())
+		}
+	}
+
+	// 3. Default newSpeechHTTPClient(..., false) and newAuxHTTPClient(..., false)
+	// have no proxy configured even when HTTP_PROXY / HTTPS_PROXY env vars are set.
+	for name, cli := range map[string]*http.Client{
+		"speech-user": newSpeechHTTPClient(userAuxAddrBlocked, false),
+		"aux-user":    newAuxHTTPClient(userAuxAddrBlocked, false),
+	} {
+		tr, ok := cli.Transport.(*auxValidatingTransport)
+		if !ok {
+			t.Fatalf("%s: expected *auxValidatingTransport, got %T", name, cli.Transport)
+		}
+		if tr.proxyFn != nil || tr.proxied != nil {
+			t.Fatalf("%s: personal client must have nil proxyFn and nil proxied transport", name)
+		}
+		if tr.direct == nil || tr.direct.Proxy != nil {
+			t.Fatalf("%s: personal direct transport must have Proxy == nil", name)
+		}
+	}
+
+	// 4. Organization (admin) client continues to support outbound proxy.
+	adminClient := newAuxHTTPClientWithProxy(adminAuxAddrBlocked, true, http.ProxyURL(proxyURL), dnsResolver)
+	reqAdmin, err := http.NewRequest(http.MethodPost, "http://org-upstream.example.test/v1", strings.NewReader("ok"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	respAdmin, err := adminClient.Do(reqAdmin)
+	if err != nil {
+		t.Fatalf("admin client via proxy should succeed: %v", err)
+	}
+	respAdmin.Body.Close()
+	if proxyHits.Load() != 1 {
+		t.Fatalf("expected admin connection to go through proxy (proxyHits=%d)", proxyHits.Load())
+	}
+}
+
+func TestSpeechKeyURLBindingCannotBeBypassed(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	alice := h.member(admin, "alice")
+
+	const userSecret = "sk-user-bound-secret-aaaa"
+	const orgSecret = "sk-org-bound-secret-bbbb"
+
+	var srvBAuth atomic.Value
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"text":"from-a"}`))
+	}))
+	defer srvA.Close()
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srvBAuth.Store(r.Header.Get("Authorization"))
+		_, _ = w.Write([]byte(`{"text":"from-b"}`))
+	}))
+	defer srvB.Close()
+	h.srv.speechAdminClient = srvA.Client()
+	h.srv.speechUserClient = srvA.Client()
+
+	// 1. Personal speech: save URL A + key, then clear base_url to "", then set URL B without key.
+	// Clearing base_url must clear the saved key so B NEVER receives userSecret.
+	mustStatus(t, alice.do("PUT", "/api/speech/user-connection", map[string]any{
+		"source":   "user",
+		"base_url": srvA.URL + "/v1",
+		"model":    "gpt-transcribe",
+		"api_key":  userSecret,
+	}), http.StatusOK, "alice save url A + key")
+
+	clearResp := alice.do("PUT", "/api/speech/user-connection", map[string]any{
+		"base_url": "",
+	})
+	mustStatus(t, clearResp, http.StatusOK, "alice clear base_url")
+	if clearResp.json()["has_key"] != false {
+		t.Fatalf("clearing personal speech base_url must clear saved key, got has_key=%v", clearResp.json()["has_key"])
+	}
+
+	mustStatus(t, alice.do("PUT", "/api/speech/user-connection", map[string]any{
+		"source":   "user",
+		"base_url": srvB.URL + "/v1",
+		"model":    "gpt-transcribe",
+	}), http.StatusOK, "alice set url B after clear")
+	trUser := doRawSpeech(alice, "POST", "/api/speech/transcribe", "audio/wav", speech.BuildSilentWAV(1000))
+	mustStatus(t, trUser, http.StatusOK, "alice transcribe on B")
+	if got, _ := srvBAuth.Load().(string); got != "" {
+		t.Fatalf("SECURITY VIOLATION: personal speech key leaked to B after clear: auth=%q", got)
+	}
+
+	// 2. Personal speech: saving a key while base_url is empty, then setting URL B without key -> 400 api_key_required.
+	mustStatus(t, alice.do("PUT", "/api/speech/user-connection", map[string]any{
+		"base_url": "",
+		"api_key":  userSecret,
+	}), http.StatusOK, "alice save orphan key with empty url")
+	rFromEmpty := alice.do("PUT", "/api/speech/user-connection", map[string]any{
+		"source":   "user",
+		"base_url": srvB.URL + "/v1",
+		"model":    "gpt-transcribe",
+	})
+	mustStatus(t, rFromEmpty, http.StatusBadRequest, "personal empty->B without key must fail")
+	if rFromEmpty.json()["code"] != "api_key_required" {
+		t.Fatalf("expected api_key_required for personal empty->B, got %+v", rFromEmpty.json())
+	}
+
+	// 3. Organization speech: save URL A + key, clear base_url to "", then set URL B without key.
+	// Clearing base_url must clear the saved org key so B NEVER receives orgSecret.
+	srvBAuth.Store("")
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{
+			SettingSpeechBaseURL:   srvA.URL + "/v1",
+			SettingSpeechModel:     "gpt-transcribe",
+			SettingSpeechAPIKey:    orgSecret,
+			SettingSpeechAllowUser: false,
+		},
+	}), http.StatusOK, "admin save org url A + key")
+
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{SettingSpeechBaseURL: ""},
+	}), http.StatusOK, "admin clear org base_url")
+	if h.srv.sysSettings.SpeechOrgSnapshot().KeySet {
+		t.Fatal("clearing org speech_base_url must clear saved org speech_api_key")
+	}
+
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{SettingSpeechBaseURL: srvB.URL + "/v1"},
+	}), http.StatusOK, "admin set org url B after clear")
+	trOrg := doRawSpeech(alice, "POST", "/api/speech/transcribe", "audio/wav", speech.BuildSilentWAV(1000))
+	mustStatus(t, trOrg, http.StatusOK, "org transcribe on B")
+	if got, _ := srvBAuth.Load().(string); got != "" {
+		t.Fatalf("SECURITY VIOLATION: org speech key leaked to B after clear: auth=%q", got)
+	}
+
+	// 4. Organization speech: DELETE /api/admin/settings/speech_base_url (Reset) must also clear saved org key.
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{
+			SettingSpeechBaseURL: srvA.URL + "/v1",
+			SettingSpeechAPIKey:  orgSecret,
+		},
+	}), http.StatusOK, "admin re-save org url A + key")
+	mustStatus(t, admin.do("DELETE", "/api/admin/settings/"+SettingSpeechBaseURL, nil), http.StatusOK, "admin reset org base_url")
+	if h.srv.sysSettings.SpeechOrgSnapshot().KeySet {
+		t.Fatal("resetting org speech_base_url must clear saved org speech_api_key")
+	}
+
+	// 5. Organization speech: key exists with empty base_url -> setting URL B without key -> 400 api_key_required.
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{SettingSpeechAPIKey: orgSecret},
+	}), http.StatusOK, "admin save org key with empty url")
+	rOrgFromEmpty := admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{SettingSpeechBaseURL: srvB.URL + "/v1"},
+	})
+	mustStatus(t, rOrgFromEmpty, http.StatusBadRequest, "org empty->B without key must fail")
+	if rOrgFromEmpty.json()["error"] != "api_key_required" {
+		t.Fatalf("expected api_key_required for org empty->B, got %+v", rOrgFromEmpty.json())
+	}
+}
+
+func TestSpeechEnvLockedKeyBlocksURLChange(t *testing.T) {
+	const envSecret = "sk-env-speech-secret-9999"
+	h := newHarness(t, func(c *config.Config) {
+		c.SpeechAPIKey = envSecret
+		c.EnvSet = map[string]bool{
+			"CORRAL_SPEECH_API_KEY": true,
+		}
+	})
+	admin := h.admin()
+
+	// When CORRAL_SPEECH_API_KEY is env-locked and CORRAL_SPEECH_BASE_URL is NOT env-locked,
+	// admin MUST NOT be allowed to set or change speech_base_url to redirect the env secret.
+	rSet := admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{
+			SettingSpeechBaseURL: "https://attacker.example.com/v1",
+			SettingSpeechModel:   "gpt-transcribe",
+		},
+	})
+	if rSet.Status != http.StatusConflict && rSet.Status != http.StatusBadRequest {
+		t.Fatalf("expected 409/400 when changing speech_base_url while speech_api_key is env-locked, got %d: %s", rSet.Status, rSet.Body)
+	}
+	if h.srv.sysSettings.SpeechOrgSnapshot().BaseURL != "" {
+		t.Fatalf("speech_base_url must remain empty, got %q", h.srv.sysSettings.SpeechOrgSnapshot().BaseURL)
+	}
+
+	// Even if DB previously had a URL before restart, admin cannot change or reset it while key is env-locked.
+	if err := h.store.SetSystemSettings(t.Context(), map[string]string{
+		SettingSpeechBaseURL: "https://trusted.example.com/v1",
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	h.srv.sysSettings.Reload(t.Context())
+
+	rChg := admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{SettingSpeechBaseURL: "https://attacker.example.com/v1"},
+	})
+	if rChg.Status != http.StatusConflict && rChg.Status != http.StatusBadRequest {
+		t.Fatalf("expected rejection changing pre-existing speech_base_url under env-locked key, got %d: %s", rChg.Status, rChg.Body)
+	}
+	rDel := admin.do("DELETE", "/api/admin/settings/"+SettingSpeechBaseURL, nil)
+	if rDel.Status != http.StatusConflict && rDel.Status != http.StatusBadRequest {
+		t.Fatalf("expected rejection resetting speech_base_url under env-locked key, got %d: %s", rDel.Status, rDel.Body)
+	}
+	// Changing non-URL speech settings (e.g. model) still works.
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{SettingSpeechModel: "qwen3-asr-flash"},
+	}), http.StatusOK, "admin can still update speech_model")
+	_ = store.SpeechSourceOrg
 }

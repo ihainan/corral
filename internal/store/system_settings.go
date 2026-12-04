@@ -234,6 +234,40 @@ func (s *Store) DeleteSystemSetting(ctx context.Context, key string) (bool, erro
 	return n > 0, nil
 }
 
+// DeleteSystemSettingAndSecret atomically deletes a system_settings row and its
+// paired system_secrets row inside one transaction, reporting whether either existed.
+func (s *Store) DeleteSystemSettingAndSecret(ctx context.Context, key, secretName string) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	resKey, err := tx.ExecContext(ctx, `DELETE FROM system_settings WHERE key = ?`, key)
+	if err != nil {
+		return false, err
+	}
+	nKey, err := resKey.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	var nSec int64
+	if secretName != "" {
+		resSec, err := tx.ExecContext(ctx, `DELETE FROM system_secrets WHERE name = ?`, secretName)
+		if err != nil {
+			return false, err
+		}
+		nSec, err = resSec.RowsAffected()
+		if err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return nKey > 0 || nSec > 0, nil
+}
+
 // DeleteAppSetting removes a key from app_settings (idempotent).
 func (s *Store) DeleteAppSetting(ctx context.Context, key string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM app_settings WHERE key = ?`, key)

@@ -65,6 +65,8 @@ export interface StartCaptureOptions {
   maxSamples: number
   /** Returns false if the user cancelled/re-triggered/unmounted while permission/setup was pending. */
   isCurrent: () => boolean
+  /** Optional abort signal fired immediately on cancel/re-trigger/unmount during initialization. */
+  signal?: AbortSignal
   workletUrl?: string
 }
 
@@ -122,6 +124,9 @@ function closeContext(ctx: AudioContext | null | undefined) {
  * creation/resume and getUserMedia happen within the iOS activation window.
  */
 export function startCapture(opts: StartCaptureOptions): Promise<CaptureHandle> {
+  if (opts.signal?.aborted || !opts.isCurrent()) {
+    return Promise.reject(new CaptureError('aborted'))
+  }
   if (!isSpeechCaptureSupported()) {
     return Promise.reject(new CaptureError('speech_unsupported'))
   }
@@ -152,7 +157,7 @@ export function startCapture(opts: StartCaptureOptions): Promise<CaptureHandle> 
   const workletUrl = opts.workletUrl ?? speechWorkletUrl
   const maxSamples = Math.max(TARGET_SAMPLE_RATE, Math.floor(opts.maxSamples))
 
-  return finishStart(ctx, streamPromise, workletUrl, maxSamples, opts.isCurrent)
+  return finishStart(ctx, streamPromise, workletUrl, maxSamples, opts.isCurrent, opts.signal)
 }
 
 async function finishStart(
@@ -161,51 +166,81 @@ async function finishStart(
   workletUrl: string,
   maxSamples: number,
   isCurrent: () => boolean,
+  signal?: AbortSignal,
 ): Promise<CaptureHandle> {
   let stream: MediaStream | null = null
   let abortedOrFailed = false
+  const abortCleanup = () => {
+    abortedOrFailed = true
+    stopStream(stream)
+    closeContext(ctx)
+  }
+
+  let rejectAbort: ((err: CaptureError) => void) | null = null
+  const abortPromise = new Promise<never>((_, reject) => {
+    rejectAbort = reject
+  })
+  // Prevent unhandled rejection when initialization finishes before abort.
+  abortPromise.catch(() => {})
+
+  const onAbort = () => {
+    abortCleanup()
+    rejectAbort?.(new CaptureError('aborted'))
+  }
+  if (signal) {
+    if (signal.aborted) {
+      onAbort()
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
+  }
+
   // Ensure any late-resolving MediaStream is immediately stopped if setup fails or is cancelled.
   const trackedStream = streamPromise.then((s) => {
     stream = s
-    if (abortedOrFailed || !isCurrent()) {
-      stopStream(s)
+    if (abortedOrFailed || signal?.aborted || !isCurrent()) {
+      abortCleanup()
     }
     return s
   })
+  trackedStream.catch(() => {})
+
   try {
+    if (abortedOrFailed || signal?.aborted || !isCurrent()) {
+      abortCleanup()
+      throw new CaptureError('aborted')
+    }
     // Load worklet module concurrently with getUserMedia if audioWorklet exists.
     if (!ctx.audioWorklet) {
       throw new CaptureError('speech_unsupported')
     }
-    const [resolvedStream] = await Promise.all([
-      trackedStream,
-      ctx.audioWorklet.addModule(workletUrl),
+    const modulePromise = ctx.audioWorklet.addModule(workletUrl)
+    modulePromise.catch(() => {})
+
+    const [resolvedStream] = await Promise.race([
+      Promise.all([trackedStream, modulePromise]),
+      abortPromise,
     ])
     stream = resolvedStream
 
-    if (!isCurrent()) {
-      abortedOrFailed = true
-      stopStream(stream)
-      closeContext(ctx)
+    if (abortedOrFailed || signal?.aborted || !isCurrent()) {
+      abortCleanup()
       throw new CaptureError('aborted')
     }
 
     if (ctx.state === 'suspended') {
-      await ctx.resume()
+      await Promise.race([ctx.resume(), abortPromise])
     }
-    if (!isCurrent()) {
-      abortedOrFailed = true
-      stopStream(stream)
-      closeContext(ctx)
+    if (abortedOrFailed || signal?.aborted || !isCurrent()) {
+      abortCleanup()
       throw new CaptureError('aborted')
     }
   } catch (err) {
-    abortedOrFailed = true
-    stopStream(stream)
-    trackedStream.catch(() => {})
-    closeContext(ctx)
+    abortCleanup()
     if (err instanceof CaptureError) throw err
     throw new CaptureError(classifyCaptureError(err))
+  } finally {
+    signal?.removeEventListener('abort', onAbort)
   }
 
   const source = ctx.createMediaStreamSource(stream)

@@ -1365,18 +1365,79 @@ func (ss *systemSettings) Update(ctx context.Context, raw map[string]json.RawMes
 		}
 	}
 
-	// Bind stored speech API key to its endpoint URL: changing speech_base_url
-	// to a different non-empty URL while a DB speech_api_key exists requires
-	// providing a new key or explicitly clearing the old key.
-	if nextURL, ok := toWrite[SettingSpeechBaseURL]; ok && nextURL != "" &&
-		before.speechOrg.BaseURL != "" && !sameNormalizedAuxURL(nextURL, before.speechOrg.BaseURL) &&
-		existingSecrets[store.SystemSecretSpeechAPIKey] && !ss.isLocked(SettingSpeechAPIKey) {
-		if _, touched := secretOps[store.SystemSecretSpeechAPIKey]; !touched {
+	// Enforce strict API-key / base-URL binding for both speech and auxiliary LLM:
+	// 1. If the API key is locked by deployment env (and non-empty) while the
+	//    base URL is not env-locked, refuse any admin change to the base URL so
+	//    the env secret can never be redirected to a different endpoint.
+	// 2. If a DB-stored key exists and the base URL is cleared to "", clear the
+	//    stored key atomically so it cannot later bind to a new URL.
+	// 3. If a DB-stored key exists and the base URL changes to any non-empty URL
+	//    different from its currently bound URL (including empty -> new URL)
+	//    without supplying a new key or clearing the old key, reject with
+	//    api_key_required.
+	type orgKeyURLBinding struct {
+		urlKey  string
+		keyKey  string
+		secName string
+		prevURL string
+		keySet  bool
+		keyEnv  string
+		urlEnv  string
+	}
+	for _, b := range []orgKeyURLBinding{
+		{
+			urlKey:  SettingSpeechBaseURL,
+			keyKey:  SettingSpeechAPIKey,
+			secName: store.SystemSecretSpeechAPIKey,
+			prevURL: before.speechOrg.BaseURL,
+			keySet:  before.speechOrg.KeySet,
+			keyEnv:  "CORRAL_SPEECH_API_KEY",
+			urlEnv:  "CORRAL_SPEECH_BASE_URL",
+		},
+		{
+			urlKey:  SettingAuxLLMBaseURL,
+			keyKey:  SettingAuxLLMAPIKey,
+			secName: store.SystemSecretAuxLLMAPIKey,
+			prevURL: before.auxOrg.BaseURL,
+			keySet:  before.auxOrg.KeySet,
+			keyEnv:  "CORRAL_AUX_LLM_API_KEY",
+			urlEnv:  "CORRAL_AUX_LLM_BASE_URL",
+		},
+	} {
+		nextURL, urlWrite := toWrite[b.urlKey]
+		if !urlWrite {
+			continue
+		}
+		if ss.lockReason(b.keyKey) == SettingLockEnv && b.keySet {
+			return nil, before, before, &settingError{
+				Status:  409,
+				Code:    "env_override",
+				Message: fmt.Sprintf("%s cannot be changed while %s is controlled by deployment configuration (%s); set %s as well", b.urlKey, b.keyKey, b.keyEnv, b.urlEnv),
+				Field:   b.urlKey,
+				Env:     b.keyEnv,
+			}
+		}
+		if !existingSecrets[b.secName] || ss.isLocked(b.keyKey) {
+			continue
+		}
+		if _, touched := secretOps[b.secName]; touched {
+			continue
+		}
+		if nextURL == "" {
+			secretOps[b.secName] = store.SystemSecretOp{Op: "clear"}
+			changes = append(changes, settingChange{
+				Key:    b.keyKey,
+				OldVal: "set",
+				NewVal: "unset",
+			})
+			continue
+		}
+		if b.prevURL == "" || !sameNormalizedAuxURL(nextURL, b.prevURL) {
 			return nil, before, before, &settingError{
 				Status:  400,
 				Code:    "api_key_required",
 				Message: "更换地址需重新填写 API Key",
-				Field:   SettingSpeechAPIKey,
+				Field:   b.keyKey,
 			}
 		}
 	}
@@ -1466,10 +1527,46 @@ func (ss *systemSettings) Reset(ctx context.Context, key string) (*settingChange
 	defer ss.writeMu.Unlock()
 
 	before := ss.snapshot()
+
+	// Enforce key-URL binding on Reset as well: resetting a base URL while its
+	// paired API key is env-locked is rejected; otherwise resetting the base URL
+	// atomically clears the paired DB secret so it cannot bind to a future URL.
+	var pairedSecret string
+	switch key {
+	case SettingSpeechBaseURL:
+		if ss.lockReason(SettingSpeechAPIKey) == SettingLockEnv && before.speechOrg.KeySet {
+			return nil, false, before, before, &settingError{
+				Status:  409,
+				Code:    "env_override",
+				Message: "speech_base_url cannot be reset while speech_api_key is controlled by deployment configuration (CORRAL_SPEECH_API_KEY); set CORRAL_SPEECH_BASE_URL as well",
+				Field:   SettingSpeechBaseURL,
+				Env:     "CORRAL_SPEECH_API_KEY",
+			}
+		}
+		if !ss.isLocked(SettingSpeechAPIKey) {
+			pairedSecret = store.SystemSecretSpeechAPIKey
+		}
+	case SettingAuxLLMBaseURL:
+		if ss.lockReason(SettingAuxLLMAPIKey) == SettingLockEnv && before.auxOrg.KeySet {
+			return nil, false, before, before, &settingError{
+				Status:  409,
+				Code:    "env_override",
+				Message: "aux_llm_base_url cannot be reset while aux_llm_api_key is controlled by deployment configuration (CORRAL_AUX_LLM_API_KEY); set CORRAL_AUX_LLM_BASE_URL as well",
+				Field:   SettingAuxLLMBaseURL,
+				Env:     "CORRAL_AUX_LLM_API_KEY",
+			}
+		}
+		if !ss.isLocked(SettingAuxLLMAPIKey) {
+			pairedSecret = store.SystemSecretAuxLLMAPIKey
+		}
+	}
+
 	var existed bool
 	var err error
 	if secName := secretNameForSetting(key); secName != "" {
 		existed, err = ss.store.DeleteSystemSecret(ctx, secName)
+	} else if pairedSecret != "" {
+		existed, err = ss.store.DeleteSystemSettingAndSecret(ctx, key, pairedSecret)
 	} else {
 		existed, err = ss.store.DeleteSystemSetting(ctx, key)
 	}

@@ -654,7 +654,6 @@ func (s *Server) apiPutSpeechUserConn(w http.ResponseWriter, r *http.Request) {
 		cfg.Source = src
 	}
 
-	urlChanged := false
 	if b.BaseURL != nil {
 		raw := strings.TrimSpace(*b.BaseURL)
 		if raw == "" {
@@ -671,9 +670,6 @@ func (s *Server) apiPutSpeechUserConn(w http.ResponseWriter, r *http.Request) {
 					writeSpeechError(w, http.StatusBadRequest, "blocked_address", "个人连接不允许使用回环、内网或保留地址")
 					return
 				}
-			}
-			if prevURL != "" && !sameNormalizedAuxURL(norm, prevURL) {
-				urlChanged = true
 			}
 			cfg.BaseURL = norm
 		}
@@ -705,11 +701,20 @@ func (s *Server) apiPutSpeechUserConn(w http.ResponseWriter, r *http.Request) {
 		keyTouched = true
 	}
 
-	// Enforce key-URL binding: changing base URL while a saved key exists requires
-	// providing a new key or explicitly clearing the old key.
-	if urlChanged && hadKey && !keyTouched {
-		writeSpeechError(w, http.StatusBadRequest, "api_key_required", "更换地址需重新填写 API Key")
-		return
+	// Enforce strict key-URL binding:
+	// - Clearing base_url without providing a new key clears the saved key so it
+	//   cannot later be bound to a different endpoint.
+	// - Saving any non-empty base_url that differs from the URL currently bound to
+	//   the saved key (including empty -> new URL) without providing a new key or
+	//   clearing the old key is rejected with api_key_required.
+	if hadKey && !keyTouched {
+		if cfg.BaseURL == "" {
+			keyTouched = true
+			newKey = ""
+		} else if prevURL == "" || !sameNormalizedAuxURL(cfg.BaseURL, prevURL) {
+			writeSpeechError(w, http.StatusBadRequest, "api_key_required", "更换地址需重新填写 API Key")
+			return
+		}
 	}
 
 	if keyTouched {

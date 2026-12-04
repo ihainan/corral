@@ -957,7 +957,10 @@ func TestAuxLLMErrorSanitizationAndAudienceSeparation(t *testing.T) {
 	closedURL := closedSrv.URL
 	closedSrv.Close()
 	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
-		"values": map[string]any{SettingAuxLLMBaseURL: closedURL + "/v1"},
+		"values": map[string]any{
+			SettingAuxLLMBaseURL: closedURL + "/v1",
+			SettingAuxLLMAPIKey:  "",
+		},
 	}), http.StatusOK, "point org to closed server")
 	rNetErr := bob.do("POST", "/api/me/translate/test", map[string]any{"aux_source": "org"})
 	mustStatus(t, rNetErr, http.StatusBadGateway, "bob org network error")
@@ -1074,18 +1077,33 @@ func TestAuxLLMIPv6ZoneGlobalUnicastAndProxyValidation(t *testing.T) {
 		}
 	}
 
-	// Legitimate public IP target through an internal loopback proxy succeeds.
+	// Legitimate public IP target through an internal loopback proxy succeeds for
+	// organization (admin) connections, while personal (user) connections always
+	// bypass the proxy and connect directly.
 	pubReq, err := http.NewRequest(http.MethodPost, "http://8.8.8.8/v1/chat/completions", strings.NewReader("{}"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	pubResp, err := userProxyClient.Do(pubReq)
+	pubResp, err := adminProxyClient.Do(pubReq)
 	if err != nil {
-		t.Fatalf("public target via internal proxy should succeed: %v", err)
+		t.Fatalf("admin public target via internal proxy should succeed: %v", err)
 	}
 	pubResp.Body.Close()
 	if proxyHits.Load() != 1 {
-		t.Fatalf("expected 1 proxy hit for public target, got %d", proxyHits.Load())
+		t.Fatalf("expected 1 proxy hit for admin public target, got %d", proxyHits.Load())
+	}
+
+	userCtx, userCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer userCancel()
+	userPubReq, err := http.NewRequestWithContext(userCtx, http.MethodPost, "http://8.8.8.8/v1/chat/completions", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := userProxyClient.Do(userPubReq); err == nil {
+		resp.Body.Close()
+	}
+	if proxyHits.Load() != 1 {
+		t.Fatalf("personal connection must never route through proxy (hits=%d)", proxyHits.Load())
 	}
 }
 
@@ -1359,8 +1377,8 @@ func TestAuxLLMProxyDomainResolutionPolicy(t *testing.T) {
 		}
 	}
 
-	// 3. Personal (user) connection via proxy: local DNS failure is rejected with
-	// a clear error and never contacts the proxy.
+	// 3. Personal (user) connection NEVER uses proxy: resolves directly via local
+	// DNS (failing here because failingResolver fails) and never contacts proxy.
 	reqUserDomain, err := http.NewRequest(http.MethodPost, "http://proxy-only.example.invalid/v1/chat/completions", strings.NewReader("{}"))
 	if err != nil {
 		t.Fatal(err)
@@ -1368,23 +1386,16 @@ func TestAuxLLMProxyDomainResolutionPolicy(t *testing.T) {
 	respUser, err := userProxyClient.Do(reqUserDomain)
 	if err == nil {
 		respUser.Body.Close()
-		t.Fatal("user domain via proxy must fail when local DNS fails")
+		t.Fatal("user domain must fail when local DNS fails")
 	}
-	if !errors.Is(err, errAuxProxyLocalResolveFailed) {
-		t.Fatalf("expected errAuxProxyLocalResolveFailed, got %v", err)
+	if !strings.Contains(err.Error(), "local dns unavailable") {
+		t.Fatalf("expected local DNS error, got %v", err)
 	}
 	if proxyHits.Load() != 1 {
-		t.Fatalf("proxy must not be contacted when user local DNS fails (hits=%d)", proxyHits.Load())
-	}
-	classified := classifyAuxTransportErr(err)
-	if got := formatAuxErrorForUser(classified); got != "本机无法解析该地址，无法确认它不指向内网" {
-		t.Fatalf("unexpected user error message: %q", got)
-	}
-	if got := formatAuxErrorForAdminOrSelfTest(classified, ""); got != "本机无法解析该地址，无法确认它不指向内网" {
-		t.Fatalf("unexpected self-test error message: %q", got)
+		t.Fatalf("proxy must not be contacted for user connection (hits=%d)", proxyHits.Load())
 	}
 
-	// End-to-end check on POST /api/me/translate/test with proxied personal client.
+	// End-to-end check on POST /api/me/translate/test with personal client when proxy is configured.
 	h := newHarness(t)
 	admin := h.admin()
 	bob := h.member(admin, "bob")
@@ -1395,12 +1406,9 @@ func TestAuxLLMProxyDomainResolutionPolicy(t *testing.T) {
 		"model":      "m1",
 		"api_key":    "sk-test",
 	})
-	mustStatus(t, rBobTest, http.StatusBadGateway, "bob proxy local DNS fail")
-	if !strings.Contains(string(rBobTest.Body), "本机无法解析该地址，无法确认它不指向内网") {
-		t.Fatalf("expected clear local DNS error in response, got %s", rBobTest.Body)
-	}
+	mustStatus(t, rBobTest, http.StatusBadGateway, "bob direct local DNS fail")
 	if proxyHits.Load() != 1 {
-		t.Fatalf("proxy must not be contacted on user test local DNS failure (hits=%d)", proxyHits.Load())
+		t.Fatalf("proxy must not be contacted on user test (hits=%d)", proxyHits.Load())
 	}
 }
 
@@ -1582,5 +1590,134 @@ func TestAuxLLMListModelsTimeout(t *testing.T) {
 	mustStatus(t, rSlow, http.StatusBadGateway, "slow models upstream must time out")
 	if !strings.Contains(strings.ToLower(string(rSlow.Body)), "timed out") {
 		t.Fatalf("expected timed out error, got: %s", rSlow.Body)
+	}
+}
+
+func TestAuxLLMKeyURLBindingCannotBeBypassed(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	bob := h.member(admin, "bob")
+
+	const userSecret = "sk-aux-user-secret-aaaa"
+	const orgSecret = "sk-aux-org-secret-bbbb"
+
+	var srvBAuth atomic.Value
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"from-a"}}]}`))
+	}))
+	defer srvA.Close()
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srvBAuth.Store(r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"from-b"}}]}`))
+	}))
+	defer srvB.Close()
+	h.srv.translateClient = srvA.Client()
+	h.srv.adminAuxClient = srvA.Client()
+
+	// 1. Personal aux LLM: changing base_url without new key or clear_key -> 400 api_key_required.
+	mustStatus(t, bob.do("PUT", "/api/me/translate", map[string]any{
+		"enabled":    true,
+		"aux_source": "user",
+		"base_url":   srvA.URL + "/v1",
+		"model":      "m1",
+		"api_key":    userSecret,
+	}), http.StatusOK, "bob save aux url A + key")
+
+	rBobChg := bob.do("PUT", "/api/me/translate", map[string]any{
+		"base_url": srvB.URL + "/v1",
+	})
+	mustStatus(t, rBobChg, http.StatusBadRequest, "bob change aux url without key must fail")
+	if rBobChg.json()["error"] != "api_key_required" {
+		t.Fatalf("expected api_key_required on personal aux url change, got %s", rBobChg.Body)
+	}
+
+	// Providing clear_key allows changing URL and clears old key.
+	mustStatus(t, bob.do("PUT", "/api/me/translate", map[string]any{
+		"base_url":  srvB.URL + "/v1",
+		"clear_key": true,
+	}), http.StatusOK, "bob change aux url with clear_key")
+	mustStatus(t, bob.do("POST", "/api/me/translate/test", map[string]any{"aux_source": "user"}), http.StatusOK, "bob test B")
+	if got, _ := srvBAuth.Load().(string); got != "" {
+		t.Fatalf("SECURITY VIOLATION: personal aux key leaked to B: auth=%q", got)
+	}
+
+	// 2. Organization aux LLM: changing base_url without key -> 400 api_key_required;
+	// clearing base_url to "" or resetting it clears the saved key so B never receives orgSecret.
+	srvBAuth.Store("")
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{
+			SettingAuxLLMBaseURL: srvA.URL + "/v1",
+			SettingAuxLLMModel:   "org-m1",
+			SettingAuxLLMAPIKey:  orgSecret,
+		},
+	}), http.StatusOK, "admin save org aux A + key")
+
+	rOrgChg := admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{SettingAuxLLMBaseURL: srvB.URL + "/v1"},
+	})
+	mustStatus(t, rOrgChg, http.StatusBadRequest, "org aux A->B without key must fail")
+	if rOrgChg.json()["error"] != "api_key_required" {
+		t.Fatalf("expected api_key_required on org aux url change, got %s", rOrgChg.Body)
+	}
+
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{SettingAuxLLMBaseURL: ""},
+	}), http.StatusOK, "admin clear org aux url")
+	if h.srv.sysSettings.AuxOrgSnapshot().KeySet {
+		t.Fatal("clearing org aux_llm_base_url must clear saved org aux_llm_api_key")
+	}
+
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{SettingAuxLLMBaseURL: srvB.URL + "/v1"},
+	}), http.StatusOK, "admin set org aux B after clear")
+	mustStatus(t, admin.do("POST", "/api/admin/settings/aux-llm/test", map[string]any{}), http.StatusOK, "admin test org B")
+	if got, _ := srvBAuth.Load().(string); got != "" {
+		t.Fatalf("SECURITY VIOLATION: org aux key leaked to B after clear: auth=%q", got)
+	}
+
+	// Resetting aux_llm_base_url also clears saved org aux key.
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{
+			SettingAuxLLMBaseURL: srvA.URL + "/v1",
+			SettingAuxLLMAPIKey:  orgSecret,
+		},
+	}), http.StatusOK, "admin re-save org aux A + key")
+	mustStatus(t, admin.do("DELETE", "/api/admin/settings/"+SettingAuxLLMBaseURL, nil), http.StatusOK, "admin reset org aux url")
+	if h.srv.sysSettings.AuxOrgSnapshot().KeySet {
+		t.Fatal("resetting org aux_llm_base_url must clear saved org aux_llm_api_key")
+	}
+
+	// Empty URL with saved key -> setting B without key -> 400 api_key_required.
+	mustStatus(t, admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{SettingAuxLLMAPIKey: orgSecret},
+	}), http.StatusOK, "admin save org aux key with empty url")
+	rOrgFromEmpty := admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{SettingAuxLLMBaseURL: srvB.URL + "/v1"},
+	})
+	mustStatus(t, rOrgFromEmpty, http.StatusBadRequest, "org aux empty->B without key must fail")
+	if rOrgFromEmpty.json()["error"] != "api_key_required" {
+		t.Fatalf("expected api_key_required on org aux empty->B, got %s", rOrgFromEmpty.Body)
+	}
+}
+
+func TestAuxLLMEnvLockedKeyBlocksURLChange(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) {
+		c.AuxLLMAPIKey = "sk-env-aux-secret-8888"
+		c.EnvSet = map[string]bool{
+			"CORRAL_AUX_LLM_API_KEY": true,
+		}
+	})
+	admin := h.admin()
+
+	rSet := admin.do("PUT", "/api/admin/settings", map[string]any{
+		"values": map[string]any{SettingAuxLLMBaseURL: "https://attacker.example.com/v1"},
+	})
+	if rSet.Status != http.StatusConflict && rSet.Status != http.StatusBadRequest {
+		t.Fatalf("expected rejection changing aux_llm_base_url under env-locked key, got %d: %s", rSet.Status, rSet.Body)
+	}
+	if h.srv.sysSettings.AuxOrgSnapshot().BaseURL != "" {
+		t.Fatalf("aux_llm_base_url must remain empty, got %q", h.srv.sysSettings.AuxOrgSnapshot().BaseURL)
 	}
 }

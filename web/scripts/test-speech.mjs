@@ -371,4 +371,435 @@ const logic = await import(logicURL)
   assert.equal(logic.formatSpeechLimit(120), '2:00')
 }
 
+// 10. Capture cancellation during pending Worklet addModule / getUserMedia ----
+{
+  const dummyWorkletMod = `data:text/javascript;base64,${Buffer.from('export default "/assets/pcm-worklet.js"').toString('base64')}`
+  const captureURL = transpile('../src/speech/capture.ts', {
+    'from [\'\"]virtual:speech-worklet-url[\'\"]': `from ${JSON.stringify(dummyWorkletMod)}`,
+    'from [\'\"]\\./wav[\'\"]': `from ${JSON.stringify(wavURL)}`,
+  })
+  const capture = await import(captureURL)
+
+  function createDeferred() {
+    let resolve, reject
+    const promise = new Promise((res, rej) => {
+      resolve = res
+      reject = rej
+    })
+    return { promise, resolve, reject }
+  }
+
+  function installCaptureMocks({ streamPromise, addModulePromise }) {
+    const stats = {
+      trackStops: 0,
+      ctxCloses: 0,
+      sourcesCreated: 0,
+      workletsCreated: 0,
+    }
+    const makeStream = () => {
+      const track = {
+        stop: () => {
+          stats.trackStops++
+        },
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }
+      return {
+        getTracks: () => [track],
+        getAudioTracks: () => [track],
+      }
+    }
+
+    class FakeAudioContext {
+      constructor() {
+        this.state = 'running'
+        this.destination = {}
+        this.audioWorklet = {
+          addModule: () => addModulePromise,
+        }
+      }
+      resume() {
+        this.state = 'running'
+        return Promise.resolve()
+      }
+      close() {
+        stats.ctxCloses++
+        this.state = 'closed'
+        return Promise.resolve()
+      }
+      createMediaStreamSource() {
+        stats.sourcesCreated++
+        return { connect: () => {}, disconnect: () => {} }
+      }
+      createGain() {
+        return { gain: { value: 0 }, connect: () => {}, disconnect: () => {} }
+      }
+      addEventListener() {}
+      removeEventListener() {}
+    }
+
+    class FakeAudioWorkletNode {
+      constructor() {
+        stats.workletsCreated++
+        this.port = { postMessage: () => {}, onmessage: null }
+      }
+      connect() {}
+      disconnect() {}
+    }
+
+    globalThis.window = {
+      isSecureContext: true,
+      AudioContext: FakeAudioContext,
+    }
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {
+        mediaDevices: {
+          getUserMedia: () => streamPromise,
+        },
+      },
+      configurable: true,
+      writable: true,
+    })
+    globalThis.AudioWorkletNode = FakeAudioWorkletNode
+    globalThis.document = {
+      visibilityState: 'visible',
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }
+    return { stats, makeStream }
+  }
+
+  // Case A: getUserMedia already resolved, addModule is still pending -> cancel MUST
+  // immediately stop tracks and close AudioContext without waiting for addModule.
+  {
+    const streamDef = createDeferred()
+    const modDef = createDeferred()
+    const { stats, makeStream } = installCaptureMocks({
+      streamPromise: streamDef.promise,
+      addModulePromise: modDef.promise,
+    })
+
+    let current = true
+    const abortCtl = new AbortController()
+    const p = capture.startCapture({
+      maxSamples: 16000 * 10,
+      isCurrent: () => current,
+      signal: abortCtl.signal,
+    })
+
+    // Stream resolves while addModule is still pending.
+    streamDef.resolve(makeStream())
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(stats.trackStops, 0, 'tracks active before cancel')
+    assert.equal(stats.ctxCloses, 0, 'AudioContext open before cancel')
+
+    // User cancels / unmounts while addModule is STILL pending!
+    current = false
+    abortCtl.abort()
+
+    assert.equal(stats.trackStops, 1, 'tracks must stop immediately on cancel while addModule is pending')
+    assert.equal(stats.ctxCloses, 1, 'AudioContext must close immediately on cancel while addModule is pending')
+
+    let caught = null
+    try {
+      await p
+    } catch (err) {
+      caught = err
+    }
+    assert.ok(caught && caught.code === 'aborted', `expected aborted CaptureError, got ${caught}`)
+
+    // Even when addModule eventually resolves later, no AudioWorkletNode is created.
+    modDef.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(stats.sourcesCreated, 0, 'must not wire MediaStreamSource after cancel')
+    assert.equal(stats.workletsCreated, 0, 'must not create AudioWorkletNode after cancel')
+  }
+
+  // Case B: cancel happens BEFORE getUserMedia resolves -> AudioContext closes immediately
+  // and late-resolving stream tracks are stopped immediately upon arrival.
+  {
+    const streamDef = createDeferred()
+    const modDef = createDeferred()
+    const { stats, makeStream } = installCaptureMocks({
+      streamPromise: streamDef.promise,
+      addModulePromise: modDef.promise,
+    })
+
+    let current = true
+    const abortCtl = new AbortController()
+    const p = capture.startCapture({
+      maxSamples: 16000 * 10,
+      isCurrent: () => current,
+      signal: abortCtl.signal,
+    })
+
+    current = false
+    abortCtl.abort()
+    assert.equal(stats.ctxCloses, 1, 'AudioContext closes immediately on cancel before getUserMedia resolves')
+
+    let caught = null
+    try {
+      await p
+    } catch (err) {
+      caught = err
+    }
+    assert.ok(caught && caught.code === 'aborted', `expected aborted CaptureError, got ${caught}`)
+
+    // Late stream resolution must still stop its tracks immediately.
+    streamDef.resolve(makeStream())
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(stats.trackStops, 1, 'late-resolving stream tracks must be stopped immediately')
+  }
+
+  // Case C: without AbortSignal, cancelling via isCurrent() during addModule still cleans up
+  // once addModule finishes.
+  {
+    const streamDef = createDeferred()
+    const modDef = createDeferred()
+    const { stats, makeStream } = installCaptureMocks({
+      streamPromise: streamDef.promise,
+      addModulePromise: modDef.promise,
+    })
+
+    let current = true
+    const p = capture.startCapture({
+      maxSamples: 16000 * 10,
+      isCurrent: () => current,
+    })
+
+    streamDef.resolve(makeStream())
+    await Promise.resolve()
+    current = false
+    modDef.resolve()
+
+    let caught = null
+    try {
+      await p
+    } catch (err) {
+      caught = err
+    }
+    assert.ok(caught && caught.code === 'aborted', `expected aborted CaptureError, got ${caught}`)
+    assert.ok(stats.trackStops >= 1, 'tracks stopped when addModule completes after cancel')
+    assert.ok(stats.ctxCloses >= 1, 'AudioContext closed when addModule completes after cancel')
+    assert.equal(stats.workletsCreated, 0, 'must not create AudioWorkletNode after cancel')
+  }
+
+  // Verify useDictation passes an AbortSignal to startCapture and aborts it on cancel & unmount.
+  const useDictationSrc = readFileSync(fileURLToPath(new URL('../src/speech/useDictation.ts', import.meta.url)), 'utf8')
+  assert.ok(useDictationSrc.includes('startAbortRef'), 'useDictation must track pending startCapture AbortController')
+  assert.ok(useDictationSrc.includes('signal:'), 'useDictation must pass abort signal to startCapture')
+}
+
+// 11. Speech config cache refresh, subscription, visibilitychange & wiring ----
+{
+  const reactStubMod = `data:text/javascript;base64,${Buffer.from(
+    'export function useState(init){ return [typeof init === "function" ? init() : init, () => {}] }\nexport function useEffect(){}\n',
+  ).toString('base64')}`
+  const apiStubMod = `data:text/javascript;base64,${Buffer.from(
+    `export class ApiError extends Error { constructor(status, code, message, extra){ super(message || code); this.status = status; this.code = code; this.extra = extra } }
+let gen = 1
+const authListeners = new Set()
+export function authGen(){ return gen }
+export function unauthorized(){}
+export function mfaRequired(){}
+export function onAuthChange(fn){ authListeners.add(fn); return () => authListeners.delete(fn) }
+export function __bumpAuth(){ gen++; for (const fn of authListeners) fn() }`,
+  ).toString('base64')}`
+  const i18nStubMod = `data:text/javascript;base64,${Buffer.from('export function t(k){ return k }').toString('base64')}`
+
+  const speechApiURL = transpile('../src/speech/api.ts', {
+    'from [\'\"]react[\'\"]': `from ${JSON.stringify(reactStubMod)}`,
+    'from [\'\"]\\.\\./api[\'\"]': `from ${JSON.stringify(apiStubMod)}`,
+    'from [\'\"]\\.\\./i18n[\'\"]': `from ${JSON.stringify(i18nStubMod)}`,
+  })
+
+  const docListeners = new Map()
+  const winListeners = new Map()
+  const storageWrites = []
+  globalThis.document = {
+    visibilityState: 'visible',
+    addEventListener: (ev, fn) => {
+      if (!docListeners.has(ev)) docListeners.set(ev, new Set())
+      docListeners.get(ev).add(fn)
+    },
+    removeEventListener: (ev, fn) => {
+      docListeners.get(ev)?.delete(fn)
+    },
+  }
+  globalThis.window = {
+    isSecureContext: true,
+    addEventListener: (ev, fn) => {
+      if (!winListeners.has(ev)) winListeners.set(ev, new Set())
+      winListeners.get(ev).add(fn)
+    },
+    removeEventListener: (ev, fn) => {
+      winListeners.get(ev)?.delete(fn)
+    },
+  }
+  globalThis.localStorage = {
+    getItem: () => null,
+    setItem: (k, v) => storageWrites.push([k, v]),
+    removeItem: () => {},
+  }
+
+  let fetchCount = 0
+  let fetchHandler = async () => ({
+    ok: true,
+    status: 200,
+    text: async () =>
+      JSON.stringify({
+        available: false,
+        source: 'none',
+        provider_id: '',
+        provider_label: '',
+        model: '',
+        max_seconds: 120,
+        daily_quota_seconds: 0,
+        used_today_seconds: 0,
+        language: 'auto',
+      }),
+  })
+  globalThis.fetch = async (url, init) => {
+    fetchCount++
+    return fetchHandler(url, init)
+  }
+
+  const speechApi = await import(speechApiURL)
+  assert.equal(typeof speechApi.refreshSpeechConfig, 'function', 'api.ts must export refreshSpeechConfig')
+  assert.equal(typeof speechApi.subscribeSpeechConfig, 'function', 'api.ts must export subscribeSpeechConfig')
+
+  // Initial load caches unavailable config.
+  const c0 = await speechApi.loadSpeechConfig()
+  assert.equal(c0.available, false)
+  assert.equal(fetchCount, 1)
+  const c0Cached = await speechApi.loadSpeechConfig()
+  assert.equal(c0Cached.available, false)
+  assert.equal(fetchCount, 1, 'cached load should not refetch')
+
+  // Subscribe (simulating MicButton / useDictation).
+  const received = []
+  const unsub = speechApi.subscribeSpeechConfig((cfg) => received.push(cfg))
+
+  // Server now has personal speech configured (available=true, language=zh).
+  fetchHandler = async () => ({
+    ok: true,
+    status: 200,
+    text: async () =>
+      JSON.stringify({
+        available: true,
+        source: 'user',
+        provider_id: 'openai',
+        provider_label: 'OpenAI',
+        model: 'gpt-transcribe',
+        max_seconds: 120,
+        daily_quota_seconds: 0,
+        used_today_seconds: 0,
+        language: 'zh',
+      }),
+  })
+
+  // Saving settings triggers refreshSpeechConfig({ broadcast: true }).
+  const c1 = await speechApi.refreshSpeechConfig({ broadcast: true })
+  assert.equal(fetchCount, 2, 'refreshSpeechConfig must refetch from server')
+  assert.equal(c1.available, true)
+  assert.equal(c1.source, 'user')
+  assert.equal(c1.language, 'zh')
+  assert.ok(received.length >= 1, 'subscriber must be notified immediately after refresh')
+  assert.equal(received[received.length - 1].available, true)
+  assert.equal(received[received.length - 1].language, 'zh')
+  assert.ok(storageWrites.length >= 1, 'broadcast should notify other tabs via localStorage')
+
+  // Subsequent loadSpeechConfig returns fresh cached config.
+  const c1Again = await speechApi.loadSpeechConfig()
+  assert.equal(c1Again.language, 'zh')
+  assert.equal(fetchCount, 2)
+
+  // Server switches to org connection; page becoming visible triggers re-fetch!
+  fetchHandler = async () => ({
+    ok: true,
+    status: 200,
+    text: async () =>
+      JSON.stringify({
+        available: true,
+        source: 'org',
+        provider_id: 'bailian',
+        provider_label: '阿里云百炼',
+        model: 'qwen3-asr-flash',
+        max_seconds: 120,
+        daily_quota_seconds: 3600,
+        used_today_seconds: 0,
+        language: 'en',
+      }),
+  })
+
+  // Hidden should NOT refetch.
+  globalThis.document.visibilityState = 'hidden'
+  for (const fn of docListeners.get('visibilitychange') ?? []) fn()
+  await Promise.resolve()
+  assert.equal(fetchCount, 2, 'visibilitychange(hidden) must not refetch')
+
+  // Visible MUST refetch and notify subscribers!
+  globalThis.document.visibilityState = 'visible'
+  for (const fn of docListeners.get('visibilitychange') ?? []) fn()
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(fetchCount, 3, 'visibilitychange(visible) must refetch config')
+  assert.equal(received[received.length - 1].source, 'org')
+  assert.equal(received[received.length - 1].language, 'en')
+
+  // Stale in-flight response MUST NOT overwrite a newer refreshSpeechConfig response.
+  let resolveSlow
+  const slowPromise = new Promise((r) => {
+    resolveSlow = r
+  })
+  let callNum = 0
+  fetchHandler = async () => {
+    callNum++
+    if (callNum === 1) {
+      await slowPromise
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({ available: false, source: 'none', language: 'auto', max_seconds: 120 }),
+      }
+    }
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({ available: true, source: 'user', language: 'zh', max_seconds: 120 }),
+    }
+  }
+  const slowReq = speechApi.loadSpeechConfig(true)
+  const fastReq = speechApi.refreshSpeechConfig()
+  const fastRes = await fastReq
+  assert.equal(fastRes.available, true)
+  assert.equal(fastRes.language, 'zh')
+  resolveSlow()
+  await slowReq
+  const afterRace = await speechApi.loadSpeechConfig()
+  assert.equal(afterRace.available, true, 'stale response must not clobber newer refresh')
+  assert.equal(afterRace.language, 'zh')
+
+  // Unsubscribing detaches visibilitychange listener, while storage event invalidates cache for next mount.
+  unsub()
+  const countBeforeHiddenVis = fetchCount
+  for (const fn of docListeners.get('visibilitychange') ?? []) fn()
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(fetchCount, countBeforeHiddenVis, 'no refetch after all subscribers unmount')
+
+  for (const fn of winListeners.get('storage') ?? []) fn({ key: 'corral.speech_config_ver' })
+  await speechApi.loadSpeechConfig()
+  assert.equal(fetchCount, countBeforeHiddenVis + 1, 'storage event invalidates cache for next load')
+
+  // Source wiring checks: Settings.tsx and AdminSystemSettings.tsx refresh speech config on save/clear/reset.
+  const settingsSrc = readFileSync(fileURLToPath(new URL('../src/pages/Settings.tsx', import.meta.url)), 'utf8')
+  const adminSrc = readFileSync(fileURLToPath(new URL('../src/pages/AdminSystemSettings.tsx', import.meta.url)), 'utf8')
+  assert.ok(settingsSrc.includes('refreshSpeechConfig'), 'Settings.tsx must call refreshSpeechConfig on speech saves')
+  assert.ok(adminSrc.includes('refreshSpeechConfig'), 'AdminSystemSettings.tsx must call refreshSpeechConfig on speech saves/resets')
+}
+
 console.log('speech: all tests passed')

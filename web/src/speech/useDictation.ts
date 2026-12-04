@@ -95,6 +95,7 @@ export function useDictation(opts: UseDictationOptions): DictationController {
   const genRef = useRef(0)
   const aliveRef = useRef(true)
   const captureRef = useRef<CaptureHandle | null>(null)
+  const startAbortRef = useRef<AbortController | null>(null)
   const abortRef = useRef<AbortController | null>(null)
   const hintTimerRef = useRef<number | null>(null)
   const tickTimerRef = useRef<number | null>(null)
@@ -254,6 +255,8 @@ export function useDictation(opts: UseDictationOptions): DictationController {
     (anchor: DraftAnchor) => {
       clearHintTimer()
       clearTickTimer()
+      startAbortRef.current?.abort()
+      startAbortRef.current = null
       captureRef.current?.cancel()
       captureRef.current = null
       abortRef.current?.abort()
@@ -272,10 +275,13 @@ export function useDictation(opts: UseDictationOptions): DictationController {
       dispatch({ type: 'START_CAPTURE', anchor })
 
       const isCurrent = () => aliveRef.current && genRef.current === myGen
+      const startCtl = new AbortController()
+      startAbortRef.current = startCtl
 
       // Called synchronously here so getUserMedia & AudioContext fire inside the user click/keydown!
-      startCapture({ maxSamples, isCurrent }).then(
+      startCapture({ maxSamples, isCurrent, signal: startCtl.signal }).then(
         (handle) => {
+          if (startAbortRef.current === startCtl) startAbortRef.current = null
           if (!isCurrent()) {
             handle.cancel()
             return
@@ -321,6 +327,7 @@ export function useDictation(opts: UseDictationOptions): DictationController {
           })
         },
         (err) => {
+          if (startAbortRef.current === startCtl) startAbortRef.current = null
           if (!aliveRef.current || genRef.current !== myGen) return
           clearTickTimer()
           if (err instanceof CaptureError && err.code === 'aborted') {
@@ -339,6 +346,8 @@ export function useDictation(opts: UseDictationOptions): DictationController {
     genRef.current++
     clearTickTimer()
     clearHintTimer()
+    startAbortRef.current?.abort()
+    startAbortRef.current = null
     captureRef.current?.cancel()
     captureRef.current = null
     abortRef.current?.abort()
@@ -505,6 +514,8 @@ export function useDictation(opts: UseDictationOptions): DictationController {
       genRef.current++
       clearTickTimer()
       clearHintTimer()
+      startAbortRef.current?.abort()
+      startAbortRef.current = null
       captureRef.current?.cancel()
       captureRef.current = null
       abortRef.current?.abort()

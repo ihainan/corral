@@ -176,20 +176,78 @@ export async function transcribeAudio(wav: Blob, opts: TranscribeOptions = {}): 
   return { text, duration_ms }
 }
 
-// Shared per-auth-session config cache so Chat and Terminal do not refetch redundantly.
+// Shared per-auth-session config cache so Chat and Terminal do not refetch redundantly,
+// while immediately propagating settings saves and visibility refreshes.
+const SPEECH_CONFIG_SYNC_KEY = 'corral.speech_config_ver'
+
 let cachedGen = -1
 let cachedConfig: SpeechConfig | null = null
 let inflight: Promise<SpeechConfig> | null = null
-const listeners = new Set<() => void>()
+let reqSeq = 0
+const listeners = new Set<(cfg: SpeechConfig) => void>()
+let envListenersAttached = false
+
+function currentCachedOrDefault(): SpeechConfig {
+  return cachedConfig && cachedGen === authGen() ? cachedConfig : DEFAULT_UNAVAILABLE_CONFIG
+}
 
 function notify() {
-  for (const fn of listeners) fn()
+  const cur = currentCachedOrDefault()
+  for (const fn of listeners) fn(cur)
+}
+
+function broadcastSpeechConfigChange() {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(SPEECH_CONFIG_SYNC_KEY, `${Date.now()}:${Math.random().toString(36).slice(2)}`)
+    }
+  } catch {
+    // Ignore storage quota / privacy mode failures.
+  }
+}
+
+function onVisibilityChange() {
+  if (typeof document !== 'undefined' && document.visibilityState === 'visible' && listeners.size > 0) {
+    void loadSpeechConfig(true)
+  }
+}
+
+function onStorageChange(ev: StorageEvent) {
+  if (ev.key !== SPEECH_CONFIG_SYNC_KEY) return
+  if (listeners.size > 0) {
+    void loadSpeechConfig(true)
+  } else {
+    cachedConfig = null
+    inflight = null
+    reqSeq++
+  }
+}
+
+function attachEnvListeners() {
+  if (envListenersAttached) return
+  envListenersAttached = true
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', onVisibilityChange)
+  }
+}
+
+function detachEnvListeners() {
+  if (!envListenersAttached) return
+  envListenersAttached = false
+  if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+    document.removeEventListener('visibilitychange', onVisibilityChange)
+  }
+}
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('storage', onStorageChange)
 }
 
 onAuthChange(() => {
   cachedGen = -1
   cachedConfig = null
   inflight = null
+  reqSeq++
   notify()
 })
 
@@ -197,7 +255,21 @@ export function resetSpeechConfigCache() {
   cachedGen = -1
   cachedConfig = null
   inflight = null
+  reqSeq++
   notify()
+}
+
+export function subscribeSpeechConfig(fn: (cfg: SpeechConfig) => void): () => void {
+  if (listeners.size === 0) {
+    attachEnvListeners()
+  }
+  listeners.add(fn)
+  return () => {
+    listeners.delete(fn)
+    if (listeners.size === 0) {
+      detachEnvListeners()
+    }
+  }
 }
 
 export function loadSpeechConfig(force = false): Promise<SpeechConfig> {
@@ -209,10 +281,11 @@ export function loadSpeechConfig(force = false): Promise<SpeechConfig> {
     return inflight
   }
   cachedGen = gen
+  const seq = ++reqSeq
   const p = fetchSpeechConfig().then((cfg) => {
-    if (cachedGen === gen) {
+    if (cachedGen === gen && seq === reqSeq) {
       cachedConfig = cfg
-      inflight = null
+      if (inflight === p) inflight = null
       notify()
     }
     return cfg
@@ -221,22 +294,28 @@ export function loadSpeechConfig(force = false): Promise<SpeechConfig> {
   return p
 }
 
+export function refreshSpeechConfig(opts?: { broadcast?: boolean }): Promise<SpeechConfig> {
+  if (opts?.broadcast) {
+    broadcastSpeechConfigChange()
+  }
+  return loadSpeechConfig(true)
+}
+
 export function useSpeechConfig(enabled = true): SpeechConfig {
-  const [cfg, setCfg] = useState<SpeechConfig>(() =>
-    cachedConfig && cachedGen === authGen() ? cachedConfig : DEFAULT_UNAVAILABLE_CONFIG,
-  )
+  const [cfg, setCfg] = useState<SpeechConfig>(() => currentCachedOrDefault())
 
   useEffect(() => {
     if (!enabled) return
-    const sync = () => {
-      if (cachedConfig && cachedGen === authGen()) {
-        setCfg(cachedConfig)
-      }
-    }
-    listeners.add(sync)
-    void loadSpeechConfig().then((c) => setCfg(c))
+    let cancelled = false
+    const unsub = subscribeSpeechConfig((next) => {
+      if (!cancelled) setCfg(next)
+    })
+    void loadSpeechConfig().then((c) => {
+      if (!cancelled) setCfg(c)
+    })
     return () => {
-      listeners.delete(sync)
+      cancelled = true
+      unsub()
     }
   }, [enabled])
 
