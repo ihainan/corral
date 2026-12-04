@@ -3,12 +3,12 @@ import { session as tabStore } from '../storage'
 import { expandLabelsNormalized } from './sendText'
 
 // The composer's memory: drafts by session, so one survives leaving the
-// terminal page and coming back, and what was sent, to bring back; and the
-// reply dialog's unsent answers. Any of them may hold secrets: drafts (with
-// the pastes they hold), and messages sent whose fate is not known yet, are
-// also kept in this browser tab's own storage, so a reload keeps them and
-// closing the tab ends them; the rest is in this page's memory only. A change
-// of account ends all of it.
+// terminal page and coming back, and what was sent per session, to bring
+// back; and the reply dialog's unsent answers. Any of them may hold secrets:
+// drafts (with the pastes they hold), per-session terminal sent history, and
+// messages sent whose fate is not known yet, are kept in this browser tab's
+// own storage, so a reload keeps them and closing the tab ends them; the
+// rest is in this page's memory only. A change of account ends all of it.
 const drafts = new Map<string, string>()
 
 export const getDraft = (session: string) => drafts.get(session) ?? ''
@@ -31,13 +31,18 @@ export const hasAgentDraft = (rowKey: string) => {
   return false
 }
 
-// Sent messages, oldest first, across this account's sessions.
+// Sent messages, oldest first, per session (keyed per terminal session/pane).
+// Kept in this browser tab's own storage alongside drafts so a reload keeps
+// them, and cleared when the tab closes or the account changes.
 const HISTORY_MAX = 50
-let history: string[] = []
-export const sentHistory = (): readonly string[] => history
-export function remember(text: string) {
-  if (!text.trim()) return
-  history = [...history.filter((h) => h !== text), text].slice(-HISTORY_MAX)
+const EMPTY_HISTORY: readonly string[] = []
+const historyBySession = new Map<string, string[]>()
+export const sentHistory = (session: string): readonly string[] => historyBySession.get(session) ?? EMPTY_HISTORY
+export function remember(session: string, text: string) {
+  if (!session || !text.trim()) return
+  const prev = historyBySession.get(session) ?? EMPTY_HISTORY
+  historyBySession.set(session, [...prev.filter((h) => h !== text), text].slice(-HISTORY_MAX))
+  saveSoon()
 }
 
 // Messages sent from the agents page whose fate is not known yet (not seen
@@ -73,8 +78,20 @@ export function showDraft(session: string, text: string) {
   if (text) shown.set(session, text)
   else shown.delete(session)
 }
-const inUse = (l: string) =>
-  history.some((h) => h.includes(l)) || [...drafts.values()].some((d) => d.includes(l)) || [...shown.values()].some((d) => d.includes(l))
+const inUse = (l: string) => {
+  for (const list of historyBySession.values()) if (list.some((h) => h.includes(l))) return true
+  for (const d of drafts.values()) if (d.includes(l)) return true
+  for (const d of shown.values()) if (d.includes(l)) return true
+  for (const ps of Object.values(sent)) {
+    for (const p of ps) {
+      if (!p || typeof p !== 'object') continue
+      const rec = p as { shown?: unknown; text?: unknown }
+      if (typeof rec.shown === 'string' && rec.shown.includes(l)) return true
+      if (typeof rec.text === 'string' && rec.text.includes(l)) return true
+    }
+  }
+  return false
+}
 
 // Files put up to the host from a composer: shown in the draft as a label
 // ("[图片 3]", "[文件 4]"; before 11-13 "[图片 #3：shot.png]") with a chip over the box, sent as what the agent
@@ -207,7 +224,7 @@ function expandLabels(s: string, labels: Map<string, string>, max: number): stri
 const STORE = 'corral.drafts'
 const STORE_MAX = 2_000_000 // characters; past it the pastes are not kept
 let owner: number | null = null
-let saveTimer: number | undefined
+let saveTimer: ReturnType<typeof setTimeout> | undefined
 export function draftsFor(uid: number | null) {
   if (uid === owner) return
   clearTimeout(saveTimer)
@@ -217,10 +234,19 @@ export function draftsFor(uid: number | null) {
   pastes.clear()
   attached.clear()
   shown.clear()
-  history = []
+  historyBySession.clear()
   sent = {}
   owner = uid
-  let saved: { uid?: number; drafts?: Record<string, string>; pastes?: [string, string][]; n?: number; files?: Attached[]; fn?: number; sent?: Record<string, unknown> } | null = null
+  let saved: {
+    uid?: number
+    drafts?: Record<string, string>
+    pastes?: [string, string][]
+    n?: number
+    files?: Attached[]
+    fn?: number
+    sent?: Record<string, unknown>
+    history?: Record<string, unknown>
+  } | null = null
   try {
     saved = JSON.parse(tabStore.get(STORE) ?? 'null')
   } catch {
@@ -239,28 +265,37 @@ export function draftsFor(uid: number | null) {
       attached.set(a.label, { label: a.label, send: a.send, path: a.path, name: a.name, image: !!a.image, host: a.host })
   if (Number.isInteger(saved.fn)) attachN = Math.max(attachN, saved.fn as number)
   for (const [k, v] of Object.entries(saved.sent ?? {})) if (Array.isArray(v) && v.length) sent[k] = v
+  for (const [k, v] of Object.entries(saved.history ?? {})) {
+    if (!k || !Array.isArray(v)) continue
+    const items = v.filter((s): s is string => typeof s === 'string' && !!s.trim()).slice(-HISTORY_MAX)
+    if (items.length) historyBySession.set(k, items)
+  }
   draftsChanged()
 }
 function save() {
   saveTimer = undefined
   if (owner === null) return
-  if (drafts.size === 0 && Object.keys(sent).length === 0) return tabStore.remove(STORE)
-  const held = [...pastes].filter(([l]) => [...drafts.values()].some((d) => d.includes(l)))
+  if (drafts.size === 0 && Object.keys(sent).length === 0 && historyBySession.size === 0) return tabStore.remove(STORE)
+  const held = [...pastes].filter(([l]) => inUse(l))
   // (Files: the ones a draft or what was sent holds — a message sent comes back from the history with its own.)
   const files = [...attached.values()].filter((a) => inUse(a.label))
+  const history = Object.fromEntries(historyBySession)
   const keep = { uid: owner, drafts: Object.fromEntries(drafts), files, fn: attachN, n: pasteN }
-  // (Too much for it: what was sent goes first, then the pastes; never the files.)
-  let out = JSON.stringify({ ...keep, pastes: held, sent })
-  if (out.length > STORE_MAX) out = JSON.stringify({ ...keep, pastes: held })
+  // (Too much for it: what was sent goes first, then the pastes, then history; never the files.)
+  let out = JSON.stringify({ ...keep, pastes: held, sent, history })
+  if (out.length > STORE_MAX) out = JSON.stringify({ ...keep, pastes: held, history })
+  if (out.length > STORE_MAX) out = JSON.stringify({ ...keep, pastes: [], history })
   if (out.length > STORE_MAX) out = JSON.stringify({ ...keep, pastes: [] })
   tabStore.set(STORE, out)
 }
 // (A moment after typing stops, and at once as the page goes or is hidden.)
 function saveSoon() {
   clearTimeout(saveTimer)
-  saveTimer = window.setTimeout(save, 400)
+  saveTimer = setTimeout(save, 400)
 }
-window.addEventListener('pagehide', () => saveTimer !== undefined && (clearTimeout(saveTimer), save()))
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', () => saveTimer !== undefined && (clearTimeout(saveTimer), save()))
+}
 export function hasAnyDraft(): boolean {
   for (const v of drafts.values()) if (v.trim()) return true
   for (const v of shown.values()) if (v.trim()) return true
@@ -270,4 +305,6 @@ export function hasAnyDraft(): boolean {
 registerDraftCheck(hasAnyDraft)
 
 // (A phone may stop a page in the background without a pagehide: kept as it goes there.)
-document.addEventListener('visibilitychange', () => document.hidden && saveTimer !== undefined && (clearTimeout(saveTimer), save()))
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => document.hidden && saveTimer !== undefined && (clearTimeout(saveTimer), save()))
+}
