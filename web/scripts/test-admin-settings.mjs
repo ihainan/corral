@@ -936,6 +936,87 @@ const ALL_KEYS = [
   assert.ok(askHookSrc.includes('InfoTipButton') && askHookSrc.includes('askHook.rowHintInfo') && askHookSrc.includes('bellHook.rowHintInfo'), 'askHook and bellHook move long explanations into InfoTip')
   assert.ok([...i18n.t('askHook.rowHint')].length <= 45, `askHook.rowHint concise: ${i18n.t('askHook.rowHint')}`)
   assert.ok([...i18n.t('bellHook.rowHint')].length <= 45, `bellHook.rowHint concise: ${i18n.t('bellHook.rowHint')}`)
+
+  // 15. Round-3 review fixes:
+  // 15a. Custom input stays expanded while typing through a preset value (e.g. 45 -> 7 -> 70)
+  //      and highlights only the matching preset chip without unmounting the input.
+  {
+    const nonPresetItems = sampleAll.map((x) =>
+      x.key === 'recording_days' ? { ...x, value: 45, source: 'db' } : x,
+    )
+    const expanded = logic.initialCustomExpandedFromSettings(nonPresetItems)
+    assert.equal(expanded.recording_days, true, 'non-preset saved value starts with customExpanded=true')
+    assert.equal(expanded.recording_max_mb, undefined, 'preset saved value does not start expanded')
+
+    // User edits 45 -> types '7' on the way to '70': input stays open, 7 chip highlights, Custom chip does not double-highlight.
+    const typing7 = logic.presetChipStates(daysItem, '7', true)
+    assert.deepEqual(typing7, {
+      matchedPreset: 7,
+      showCustomInput: true,
+      customChipActive: false,
+    })
+
+    // User finishes typing '70': input stays open, Custom chip highlights.
+    const typing70 = logic.presetChipStates(daysItem, '70', true)
+    assert.deepEqual(typing70, {
+      matchedPreset: null,
+      showCustomInput: true,
+      customChipActive: true,
+    })
+
+    // User explicitly clicks a preset chip (customExpanded becomes false): input collapses.
+    const clickedPreset = logic.presetChipStates(daysItem, '30', false)
+    assert.deepEqual(clickedPreset, {
+      matchedPreset: 30,
+      showCustomInput: false,
+      customChipActive: false,
+    })
+
+    // Resetting recording_days back to preset default 30 collapses customExpanded.
+    const afterResetPreset = logic.syncCustomExpandedOnReset({ recording_days: true }, sampleAll, 'recording_days')
+    assert.equal(afterResetPreset.recording_days, undefined)
+    // Resetting to a non-preset default keeps customExpanded=true.
+    const afterResetCustom = logic.syncCustomExpandedOnReset({}, nonPresetItems, 'recording_days')
+    assert.equal(afterResetCustom.recording_days, true)
+  }
+
+  // 15b. New-user defaults dialog: resetting a DB override whose stored value already equals default
+  //      unconditionally resets local draft and clears dirty state.
+  {
+    const dbSameAsDefault = sampleAll.map((x) =>
+      x.key === 'aux_llm_thought_default_mode'
+        ? { ...x, value: 'translate', default_value: 'translate', source: 'db' }
+        : x,
+    )
+    const editedDraft = { enabled: false, mode: 'summarize', lang: 'zh-CN' }
+    assert.deepEqual(
+      logic.buildAuxThoughtDefaultsSavePayload(dbSameAsDefault, editedDraft).values,
+      { aux_llm_thought_default_mode: 'summarize' },
+      'editing mode marks dialog dirty',
+    )
+    // Server deletes override and returns value='translate', source='default' (same value as before).
+    const resetServerItem = { key: 'aux_llm_thought_default_mode', value: 'translate', default_value: 'translate', source: 'default' }
+    const nextDraft = logic.applyResetToAuxDefaultsDraft(editedDraft, resetServerItem)
+    assert.deepEqual(nextDraft, { enabled: false, mode: 'translate', lang: 'zh-CN' }, 'local draft unconditionally reset to server value')
+    const afterServerItems = sampleAll.map((x) =>
+      x.key === 'aux_llm_thought_default_mode' ? { ...x, source: 'default', value: 'translate' } : x,
+    )
+    assert.deepEqual(
+      logic.buildAuxThoughtDefaultsSavePayload(afterServerItems, nextDraft).values,
+      {},
+      'dialog is no longer dirty after reset',
+    )
+    assert.ok(adminSysSrc.includes('applyResetToAuxDefaultsDraft'), 'AuxThoughtDefaultsDialog uses unconditional reset helper')
+  }
+
+  // 15c. Mobile equal-width chip grid & unified title-line text reset button.
+  {
+    const css = readFileSync(fileURLToPath(new URL('../src/styles/app.css', import.meta.url)), 'utf8')
+    assert.ok(adminSysSrc.includes('data-chip-count={presets.length + 1}'), 'presets group sets data-chip-count for mobile grid')
+    assert.ok(css.includes('grid-template-columns: repeat(3, minmax(0, 1fr));') && css.includes("data-chip-count='4'"), 'mobile preset chips use equal-width grid with no orphan Custom chip')
+    assert.ok(adminSysSrc.includes('titleAction={resetButton}') && adminSysSrc.includes('admin-sys-reset-link'), 'Reset button placed uniformly in title line as a compact text button')
+    assert.equal(adminSysSrc.includes('extra={resetButton}'), false, 'Switch row no longer puts Reset button beside switch')
+  }
 }
 
 console.log('admin system settings: all tests passed')

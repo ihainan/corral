@@ -34,6 +34,7 @@ import {
   AUX_CONN_KEYS,
   AUX_THOUGHT_DEFAULT_KEYS,
   DISK_POLL_INTERVAL_MS,
+  applyResetToAuxDefaultsDraft,
   buildAuxConnSavePayload,
   buildAuxConnTestPayload,
   buildAuxThoughtDefaultsSavePayload,
@@ -50,15 +51,15 @@ import {
   formatUptime,
   getSettingPresets,
   groupSettings,
+  initialCustomExpandedFromSettings,
   isAuxConnectionKey,
   isAuxThoughtDefaultKey,
-  isCustomInputVisible,
   isDifferentFromDefault,
   isSettingControlDisabled,
-  matchesSettingPreset,
   mergeKeysIntoDraft,
   mergeResetIntoDraft,
   mergeStatusOnly,
+  presetChipStates,
   settingDesc,
   settingGroupTitle,
   settingInfoDetails,
@@ -66,6 +67,8 @@ import {
   settingLockText,
   settingSourceLabel,
   shouldPollDiskStatus,
+  syncCustomExpandedOnReset,
+  type AuxThoughtDefaultsDraft,
   type DurationDraft,
   type DurationUnit,
   type SettingDraftMap,
@@ -283,8 +286,8 @@ function AuxThoughtDefaultsDialog({
 }: {
   items: AdminSettingItem[]
   resettingKey: string | null
-  onSave: (val: { enabled: boolean; mode: string; lang: string }) => Promise<void>
-  onReset: (key: string) => Promise<void>
+  onSave: (val: AuxThoughtDefaultsDraft) => Promise<void>
+  onReset: (key: string) => Promise<AdminSettingItem | null>
   onClose: () => void
 }) {
   const byKey = useMemo(() => new Map(items.map((x) => [x.key, x])), [items])
@@ -292,36 +295,28 @@ function AuxThoughtDefaultsDialog({
   const modeItem = byKey.get('aux_llm_thought_default_mode')
   const langItem = byKey.get('aux_llm_thought_default_lang')
 
-  const [enabled, setEnabled] = useState<boolean>(() => Boolean(enItem?.value))
-  const [mode, setMode] = useState<string>(() => String(modeItem?.value ?? 'translate'))
-  const [lang, setLang] = useState<string>(() => String(langItem?.value ?? 'zh-CN'))
+  const [formVal, setFormVal] = useState<AuxThoughtDefaultsDraft>(() => ({
+    enabled: Boolean(enItem?.value),
+    mode: String(modeItem?.value ?? 'translate'),
+    lang: String(langItem?.value ?? 'zh-CN'),
+  }))
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const modeId = useId()
   const langId = useId()
 
-  // Sync from server when a single item is reset while the dialog is open.
-  const prevServerRef = useRef({
-    en: Boolean(enItem?.value),
-    mode: String(modeItem?.value ?? 'translate'),
-    lang: String(langItem?.value ?? 'zh-CN'),
-  })
-  useEffect(() => {
-    const nextEn = Boolean(enItem?.value)
-    const nextMode = String(modeItem?.value ?? 'translate')
-    const nextLang = String(langItem?.value ?? 'zh-CN')
-    if (nextEn !== prevServerRef.current.en) setEnabled(nextEn)
-    if (nextMode !== prevServerRef.current.mode) setMode(nextMode)
-    if (nextLang !== prevServerRef.current.lang) setLang(nextLang)
-    prevServerRef.current = { en: nextEn, mode: nextMode, lang: nextLang }
-  }, [enItem?.value, modeItem?.value, langItem?.value])
-
   const pending = useMemo(
-    () => buildAuxThoughtDefaultsSavePayload(items, { enabled, mode, lang }),
-    [items, enabled, mode, lang],
+    () => buildAuxThoughtDefaultsSavePayload(items, formVal),
+    [items, formVal],
   )
   const dirty = Object.keys(pending.values).length > 0
   const busy = saving || !!resettingKey
+
+  const handleResetItem = async (key: string) => {
+    const updatedItem = await onReset(key)
+    if (!updatedItem) return
+    setFormVal((prev) => applyResetToAuxDefaultsDraft(prev, updatedItem))
+  }
 
   const submit = async (e: FormEvent) => {
     e.preventDefault()
@@ -333,7 +328,7 @@ function AuxThoughtDefaultsDialog({
     setSaving(true)
     setError('')
     try {
-      await onSave({ enabled, mode, lang })
+      await onSave(formVal)
       onClose()
     } catch (err) {
       setError(errorText(err))
@@ -370,11 +365,11 @@ function AuxThoughtDefaultsDialog({
     const resetBtn = canResetSetting(item, busy) ? (
       <button
         type="button"
-        className="btn admin-sys-reset"
+        className="link-btn admin-sys-reset admin-sys-reset-link"
         disabled={busy}
-        onClick={() => void onReset(item.key)}
+        onClick={() => void handleResetItem(item.key)}
       >
-        <RotateCcw size={13} aria-hidden="true" />
+        <RotateCcw size={12} aria-hidden="true" />
         <span>{t('admin.sysSettings.resetDefault')}</span>
       </button>
     ) : undefined
@@ -404,11 +399,11 @@ function AuxThoughtDefaultsDialog({
               hint={settingDesc(enItem.key)}
               badge={enMeta.badge}
               info={enMeta.info}
+              titleAction={enMeta.resetBtn}
               footer={enMeta.footer}
-              extra={enMeta.resetBtn}
-              checked={enabled}
+              checked={formVal.enabled}
               disabled={isSettingControlDisabled(enItem, busy)}
-              onChange={setEnabled}
+              onChange={(v) => setFormVal((prev) => ({ ...prev, enabled: v }))}
             />
           )}
           {modeItem && (
@@ -417,23 +412,23 @@ function AuxThoughtDefaultsDialog({
               hint={settingDesc(modeItem.key)}
               badge={modeMeta.badge}
               info={modeMeta.info}
+              titleAction={modeMeta.resetBtn}
               footer={modeMeta.footer}
               id={modeId}
             >
-              <div className="admin-sys-inline-ctl">
-                <Seg
-                  labelledBy={modeId}
-                  value={mode}
-                  options={(modeItem.options ?? ['translate', 'summarize']).map((opt) => [
-                    opt,
-                    enumOptionLabel(modeItem, opt),
-                  ])}
-                  onChange={(v) => {
-                    if (!isSettingControlDisabled(modeItem, busy)) setMode(v)
-                  }}
-                />
-                {modeMeta.resetBtn}
-              </div>
+              <Seg
+                labelledBy={modeId}
+                value={formVal.mode}
+                options={(modeItem.options ?? ['translate', 'summarize']).map((opt) => [
+                  opt,
+                  enumOptionLabel(modeItem, opt),
+                ])}
+                onChange={(v) => {
+                  if (!isSettingControlDisabled(modeItem, busy)) {
+                    setFormVal((prev) => ({ ...prev, mode: v }))
+                  }
+                }}
+              />
             </Setting>
           )}
           {langItem && (
@@ -442,25 +437,23 @@ function AuxThoughtDefaultsDialog({
               hint={settingDesc(langItem.key)}
               badge={langMeta.badge}
               info={langMeta.info}
+              titleAction={langMeta.resetBtn}
               footer={langMeta.footer}
               labelFor={langId}
             >
-              <div className="admin-sys-inline-ctl">
-                <select
-                  id={langId}
-                  className="select admin-sys-select"
-                  value={lang}
-                  disabled={isSettingControlDisabled(langItem, busy)}
-                  onChange={(e) => setLang(e.target.value)}
-                >
-                  {(langItem.options ?? ['zh-CN', 'zh-TW', 'en', 'ja', 'ko', 'fr', 'de', 'es']).map((opt) => (
-                    <option key={opt} value={opt}>
-                      {enumOptionLabel(langItem, opt)}
-                    </option>
-                  ))}
-                </select>
-                {langMeta.resetBtn}
-              </div>
+              <select
+                id={langId}
+                className="select admin-sys-select"
+                value={formVal.lang}
+                disabled={isSettingControlDisabled(langItem, busy)}
+                onChange={(e) => setFormVal((prev) => ({ ...prev, lang: e.target.value }))}
+              >
+                {(langItem.options ?? ['zh-CN', 'zh-TW', 'en', 'ja', 'ko', 'fr', 'de', 'es']).map((opt) => (
+                  <option key={opt} value={opt}>
+                    {enumOptionLabel(langItem, opt)}
+                  </option>
+                ))}
+              </select>
             </Setting>
           )}
         </div>
@@ -540,14 +533,14 @@ function SettingRow({
   const resetButton = resettable ? (
     <button
       type="button"
-      className="btn admin-sys-reset"
+      className="link-btn admin-sys-reset admin-sys-reset-link"
       disabled={busy || resetting}
       onClick={onReset}
     >
-      <RotateCcw size={13} aria-hidden="true" />
+      <RotateCcw size={12} aria-hidden="true" />
       <span>{item.type === 'secret' ? t('admin.sysSettings.clearSecret') : t('admin.sysSettings.resetDefault')}</span>
     </button>
-  ) : null
+  ) : undefined
 
   if (item.type === 'bool') {
     return (
@@ -559,8 +552,8 @@ function SettingRow({
         hint={settingDesc(item.key)}
         badge={badge}
         info={infoContent}
+        titleAction={resetButton}
         footer={footer}
-        extra={resetButton}
         checked={Boolean(draftVal)}
         disabled={disabled}
         onChange={(checked) => onChange(checked)}
@@ -569,8 +562,7 @@ function SettingRow({
   }
 
   const presets = getSettingPresets(item.key)
-  const matchedPreset = presets ? matchesSettingPreset(item, draftVal) : null
-  const showCustomInput = isCustomInputVisible(item, draftVal, customExpanded)
+  const { matchedPreset, showCustomInput, customChipActive } = presetChipStates(item, draftVal, customExpanded)
 
   const durationVal: DurationDraft =
     item.type === 'duration' && typeof draftVal === 'object' && draftVal !== null
@@ -604,7 +596,10 @@ function SettingRow({
             disabled={disabled}
             aria-invalid={error ? true : undefined}
             aria-describedby={error ? errId : undefined}
-            onChange={(e) => onChange(e.target.value)}
+            onChange={(e) => {
+              onCustomExpand(true)
+              onChange(e.target.value)
+            }}
           />
           {item.unit && (
             <span className="admin-sys-unit">
@@ -626,7 +621,10 @@ function SettingRow({
             disabled={disabled}
             aria-invalid={error ? true : undefined}
             aria-describedby={error ? errId : undefined}
-            onChange={(e) => onChange({ ...durationVal, amount: e.target.value })}
+            onChange={(e) => {
+              onCustomExpand(true)
+              onChange({ ...durationVal, amount: e.target.value })
+            }}
           />
           <select
             id={unitId}
@@ -634,7 +632,10 @@ function SettingRow({
             value={durationVal.unit}
             disabled={disabled}
             aria-label={t('admin.sysSettings.durationUnit')}
-            onChange={(e) => onChange({ ...durationVal, unit: e.target.value as DurationUnit })}
+            onChange={(e) => {
+              onCustomExpand(true)
+              onChange({ ...durationVal, unit: e.target.value as DurationUnit })
+            }}
           >
             {unitChoices.map((u) => (
               <option key={u} value={u}>
@@ -648,9 +649,14 @@ function SettingRow({
     controlNode = (
       <div className="admin-sys-preset-block">
         {presets && (
-          <div className="admin-sys-presets" role="group" aria-labelledby={`${inputId}-label`}>
+          <div
+            className="admin-sys-presets"
+            data-chip-count={presets.length + 1}
+            role="group"
+            aria-labelledby={`${inputId}-label`}
+          >
             {presets.map((val) => {
-              const active = matchedPreset === val && !customExpanded
+              const active = matchedPreset === val
               return (
                 <button
                   key={val}
@@ -669,8 +675,9 @@ function SettingRow({
             })}
             <button
               type="button"
-              className={'preset-chip' + (showCustomInput ? ' is-active' : '')}
-              aria-pressed={showCustomInput}
+              className={'preset-chip' + (customChipActive ? ' is-active' : '')}
+              aria-pressed={customChipActive}
+              aria-expanded={showCustomInput}
               disabled={disabled}
               onClick={() => {
                 onCustomExpand(true)
@@ -682,70 +689,60 @@ function SettingRow({
           </div>
         )}
         {showCustomInput && <div className="admin-sys-custom-row">{customBox}</div>}
-        {resetButton}
       </div>
     )
   } else if (item.type === 'string') {
     controlNode = (
-      <div className="admin-sys-inline-ctl">
-        <input
-          id={inputId}
-          type="text"
-          className="input admin-sys-text"
-          value={typeof draftVal === 'string' ? draftVal : ''}
-          autoCapitalize="none"
-          autoCorrect="off"
-          spellCheck={false}
-          disabled={disabled}
-          aria-invalid={error ? true : undefined}
-          aria-describedby={error ? errId : undefined}
-          onChange={(e) => onChange(e.target.value)}
-        />
-        {resetButton}
-      </div>
+      <input
+        id={inputId}
+        type="text"
+        className="input admin-sys-text"
+        value={typeof draftVal === 'string' ? draftVal : ''}
+        autoCapitalize="none"
+        autoCorrect="off"
+        spellCheck={false}
+        disabled={disabled}
+        aria-invalid={error ? true : undefined}
+        aria-describedby={error ? errId : undefined}
+        onChange={(e) => onChange(e.target.value)}
+      />
     )
   } else if (item.type === 'secret') {
     controlNode = (
-      <div className="admin-sys-inline-ctl">
-        <input
-          id={inputId}
-          type="password"
-          className="input admin-sys-text"
-          value={typeof draftVal === 'string' ? draftVal : ''}
-          placeholder={
-            item.value
-              ? t('admin.sysSettings.secretPlaceholderSet')
-              : t('admin.sysSettings.secretPlaceholderUnset')
-          }
-          autoComplete="new-password"
-          disabled={disabled}
-          aria-invalid={error ? true : undefined}
-          aria-describedby={error ? errId : undefined}
-          onChange={(e) => onChange(e.target.value)}
-        />
-        {resetButton}
-      </div>
+      <input
+        id={inputId}
+        type="password"
+        className="input admin-sys-text"
+        value={typeof draftVal === 'string' ? draftVal : ''}
+        placeholder={
+          item.value
+            ? t('admin.sysSettings.secretPlaceholderSet')
+            : t('admin.sysSettings.secretPlaceholderUnset')
+        }
+        autoComplete="new-password"
+        disabled={disabled}
+        aria-invalid={error ? true : undefined}
+        aria-describedby={error ? errId : undefined}
+        onChange={(e) => onChange(e.target.value)}
+      />
     )
   } else {
     controlNode = (
-      <div className="admin-sys-inline-ctl">
-        <select
-          id={inputId}
-          className="select admin-sys-select"
-          value={typeof draftVal === 'string' ? draftVal : ''}
-          disabled={disabled}
-          aria-invalid={error ? true : undefined}
-          aria-describedby={error ? errId : undefined}
-          onChange={(e) => onChange(e.target.value)}
-        >
-          {(item.options ?? ['', 'zh-CN', 'en']).map((opt) => (
-            <option key={opt} value={opt}>
-              {enumOptionLabel(item, opt)}
-            </option>
-          ))}
-        </select>
-        {resetButton}
-      </div>
+      <select
+        id={inputId}
+        className="select admin-sys-select"
+        value={typeof draftVal === 'string' ? draftVal : ''}
+        disabled={disabled}
+        aria-invalid={error ? true : undefined}
+        aria-describedby={error ? errId : undefined}
+        onChange={(e) => onChange(e.target.value)}
+      >
+        {(item.options ?? ['', 'zh-CN', 'en']).map((opt) => (
+          <option key={opt} value={opt}>
+            {enumOptionLabel(item, opt)}
+          </option>
+        ))}
+      </select>
     )
   }
 
@@ -760,6 +757,7 @@ function SettingRow({
       hint={settingDesc(item.key)}
       badge={badge}
       info={infoContent}
+      titleAction={resetButton}
       footer={footer}
     >
       {controlNode}
@@ -810,9 +808,10 @@ export function AdminSystemSettingsPage() {
   )
 
   const applyResponse = useCallback((res: AdminSystemSettingsResponse) => {
+    const nextDraft = draftFromSettings(res.settings)
     setData(res)
-    setDraft(draftFromSettings(res.settings))
-    setCustomExpanded({})
+    setDraft(nextDraft)
+    setCustomExpanded(initialCustomExpandedFromSettings(res.settings, nextDraft))
     setFieldErrors({})
     setFailed(false)
   }, [])
@@ -897,8 +896,9 @@ export function AdminSystemSettingsPage() {
 
   const handleDiscard = () => {
     if (!data || saving || resettingKey) return
-    setDraft(draftFromSettings(data.settings))
-    setCustomExpanded({})
+    const nextDraft = draftFromSettings(data.settings)
+    setDraft(nextDraft)
+    setCustomExpanded(initialCustomExpandedFromSettings(data.settings, nextDraft))
     setFieldErrors({})
   }
 
@@ -936,19 +936,14 @@ export function AdminSystemSettingsPage() {
     }
   }
 
-  const handleReset = async (key: string) => {
-    if (!data || saving || resettingKey) return
+  const handleReset = async (key: string): Promise<AdminSettingItem | null> => {
+    if (!data || saving || resettingKey) return null
     setResettingKey(key)
     try {
       const updated = await api<AdminSystemSettingsResponse>('DELETE', '/api/admin/settings/' + encodeURIComponent(key))
       setData(updated)
       setDraft((prev) => mergeResetIntoDraft(prev, updated.settings, key))
-      setCustomExpanded((prev) => {
-        if (!(key in prev)) return prev
-        const next = { ...prev }
-        delete next[key]
-        return next
-      })
+      setCustomExpanded((prev) => syncCustomExpandedOnReset(prev, updated.settings, key))
       setFieldErrors((prev) => clearFieldError(prev, key))
       setFailed(false)
       syncBootFromSettings(updated.settings)
@@ -956,8 +951,10 @@ export function AdminSystemSettingsPage() {
         markTranslateConfigStale({ broadcast: true })
       }
       toast(t('admin.sysSettings.resetDone'))
+      return updated.settings.find((x) => x.key === key) ?? null
     } catch (err) {
       toast(errorText(err), true)
+      return null
     } finally {
       setResettingKey(null)
     }

@@ -237,6 +237,12 @@ const linkPolicy = await import(linkPolicyUrl)
   )
   assert.equal(presets.isBarkWebhookAllowed(['https://api.day.app/my-real-device-key']), true)
   assert.equal(presets.isBarkWebhookAllowed(['https://api.day.app:443/']), false)
+  assert.deepEqual(presets.resolveBarkWebhookPreset(['https://api.day.app/设备']), {
+    available: true,
+    mode: 'exact',
+    fillUrl: 'https://api.day.app/%E8%AE%BE%E5%A4%87',
+    matchedPrefix: 'https://api.day.app/%E8%AE%BE%E5%A4%87/',
+  })
 }
 
 // 7. Source wiring checks: shared controls, mobile home category list, bottom admin links, CustomKeys dialog, zh-CN cleanup.

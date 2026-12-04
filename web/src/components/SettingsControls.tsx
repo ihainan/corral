@@ -53,6 +53,7 @@ export function Setting(props: {
   hint?: ReactNode
   info?: ReactNode
   badge?: ReactNode
+  titleAction?: ReactNode
   footer?: ReactNode
   icon?: ReactNode
   id?: string
@@ -94,6 +95,7 @@ export function Setting(props: {
                 label={props.label}
               />
             )}
+            {props.titleAction}
           </span>
           {props.hint && <span className="hint">{props.hint}</span>}
           {props.info && infoOpen && (
@@ -116,6 +118,7 @@ export function Switch(props: {
   hint?: ReactNode
   info?: ReactNode
   badge?: ReactNode
+  titleAction?: ReactNode
   footer?: ReactNode
   extra?: ReactNode
   icon?: ReactNode
@@ -155,6 +158,7 @@ export function Switch(props: {
                 label={props.label}
               />
             )}
+            {props.titleAction}
           </span>
           {props.hint && <span className="hint">{props.hint}</span>}
           {props.info && infoOpen && (

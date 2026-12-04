@@ -171,6 +171,63 @@ export function isCustomInputVisible(
   return matchesSettingPreset(item, draftVal) === null
 }
 
+/**
+ * Computes which preset-backed settings should start with the custom input
+ * expanded (because their initial value is not one of the preset options).
+ * Once expanded, the custom input stays open across typing until the user
+ * explicitly selects a preset chip or resets/discards.
+ */
+export function initialCustomExpandedFromSettings(
+  items: AdminSettingItem[],
+  draft: SettingDraftMap = draftFromSettings(items),
+): Record<string, boolean> {
+  const out: Record<string, boolean> = {}
+  for (const item of items) {
+    if (getSettingPresets(item.key) && matchesSettingPreset(item, draft[item.key]) === null) {
+      out[item.key] = true
+    }
+  }
+  return out
+}
+
+export function syncCustomExpandedOnReset(
+  prev: Record<string, boolean>,
+  nextItems: AdminSettingItem[],
+  resetKey: string,
+): Record<string, boolean> {
+  const item = nextItems.find((x) => x.key === resetKey)
+  const next = { ...prev }
+  if (item && getSettingPresets(item.key) && matchesSettingPreset(item, draftValueFromItem(item)) === null) {
+    next[resetKey] = true
+  } else {
+    delete next[resetKey]
+  }
+  return next
+}
+
+/**
+ * Computes chip active state and custom input visibility for a preset-backed
+ * setting. While the custom input is open, typing a value that happens to equal
+ * a preset highlights only that preset chip WITHOUT collapsing the input.
+ */
+export function presetChipStates(
+  item: Pick<AdminSettingItem, 'key' | 'type'>,
+  draftVal: SettingDraftValue | undefined,
+  customExpanded: boolean,
+): {
+  matchedPreset: number | null
+  showCustomInput: boolean
+  customChipActive: boolean
+} {
+  const matchedPreset = matchesSettingPreset(item, draftVal)
+  const showCustomInput = isCustomInputVisible(item, draftVal, customExpanded)
+  return {
+    matchedPreset,
+    showCustomInput,
+    customChipActive: showCustomInput && matchedPreset === null,
+  }
+}
+
 const THOUGHT_LANG_LABELS: Record<string, string> = {
   'zh-CN': '简体中文',
   'zh-TW': '繁體中文',
@@ -527,9 +584,36 @@ export function collectPageSettingsChanges(
   )
 }
 
+export interface AuxThoughtDefaultsDraft {
+  enabled: boolean
+  mode: string
+  lang: string
+}
+
+/**
+ * Unconditionally resets the given key in the "Defaults for new users" dialog
+ * draft to the server-returned item value after DELETE /api/admin/settings/:key
+ * succeeds (even when the deleted DB override had the same value as the default).
+ */
+export function applyResetToAuxDefaultsDraft(
+  prev: AuxThoughtDefaultsDraft,
+  updatedItem: Pick<AdminSettingItem, 'key' | 'value'>,
+): AuxThoughtDefaultsDraft {
+  if (updatedItem.key === 'aux_llm_thought_default_enabled') {
+    return { ...prev, enabled: Boolean(updatedItem.value) }
+  }
+  if (updatedItem.key === 'aux_llm_thought_default_mode') {
+    return { ...prev, mode: String(updatedItem.value ?? 'translate') }
+  }
+  if (updatedItem.key === 'aux_llm_thought_default_lang') {
+    return { ...prev, lang: String(updatedItem.value ?? 'zh-CN') }
+  }
+  return prev
+}
+
 export function buildAuxThoughtDefaultsSavePayload(
   items: AdminSettingItem[],
-  val: { enabled: boolean; mode: string; lang: string },
+  val: AuxThoughtDefaultsDraft,
 ): {
   values: Record<string, boolean | number | string>
   errors: Record<string, string>

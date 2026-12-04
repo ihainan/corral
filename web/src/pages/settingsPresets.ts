@@ -7,26 +7,149 @@ export const FONT_SIZE_PRESETS = [12, 13, 14, 16, 18] as const
 export const BARK_PRESET_PREFIX = 'https://api.day.app/'
 export const BARK_PRESET_TEMPLATE = 'https://api.day.app/'
 
-interface ParsedWebhookURL {
-  scheme: 'http' | 'https'
-  host: string // lowercased host including explicit port (even :443 / :80), matching Go net/url.URL.Host
-  escapedPath: string
-  decodedPath: string
-  hasQuery: boolean
-  hasFragment: boolean
+const UPPER_HEX = '0123456789ABCDEF'
+const UTF8_ENCODER = new TextEncoder()
+
+function isHexDigit(code: number): boolean {
+  return (
+    (code >= 0x30 && code <= 0x39) || // 0-9
+    (code >= 0x41 && code <= 0x46) || // A-F
+    (code >= 0x61 && code <= 0x66) // a-f
+  )
 }
 
-function hasDotSegment(path: string): boolean {
-  for (const seg of path.split('/')) {
-    if (seg === '.' || seg === '..') return true
+function unhex(code: number): number {
+  if (code >= 0x30 && code <= 0x39) return code - 0x30
+  if (code >= 0x41 && code <= 0x46) return code - 0x41 + 10
+  return code - 0x61 + 10
+}
+
+/**
+ * Mirrors Go net/url.shouldEscape(c, encodePath) for URL path bytes.
+ * Any non-ASCII byte (>= 0x80) is escaped.
+ */
+function shouldEscapePathByte(c: number): boolean {
+  if ((c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39)) {
+    return false
+  }
+  switch (c) {
+    case 0x2d: // '-'
+    case 0x5f: // '_'
+    case 0x2e: // '.'
+    case 0x7e: // '~'
+    case 0x24: // '$'
+    case 0x26: // '&'
+    case 0x2b: // '+'
+    case 0x2c: // ','
+    case 0x2f: // '/'
+    case 0x3a: // ':'
+    case 0x3b: // ';'
+    case 0x3d: // '='
+    case 0x40: // '@'
+      return false
+    default:
+      return true
+  }
+}
+
+/**
+ * Mirrors Go net/url.validEncoded(s, encodePath).
+ * Returns false if rawPath contains any non-ASCII byte or unescaped character
+ * that Go's encodePath rejects.
+ */
+function validEncodedPath(rawBytes: Uint8Array): boolean {
+  for (let i = 0; i < rawBytes.length; i++) {
+    const b = rawBytes[i]
+    switch (b) {
+      case 0x21: // '!'
+      case 0x24: // '$'
+      case 0x26: // '&'
+      case 0x27: // '\''
+      case 0x28: // '('
+      case 0x29: // ')'
+      case 0x2a: // '*'
+      case 0x2b: // '+'
+      case 0x2c: // ','
+      case 0x3b: // ';'
+      case 0x3d: // '='
+      case 0x3a: // ':'
+      case 0x40: // '@'
+      case 0x5b: // '['
+      case 0x5d: // ']'
+      case 0x25: // '%'
+        continue
+      default:
+        if (shouldEscapePathByte(b)) return false
+    }
+  }
+  return true
+}
+
+/**
+ * Mirrors Go net/url.unescape(s, encodePath) on raw UTF-8 bytes.
+ * Returns null if any '%' is not followed by two hex digits.
+ */
+function goUnescapePathBytes(rawBytes: Uint8Array): Uint8Array | null {
+  const out: number[] = []
+  for (let i = 0; i < rawBytes.length; i++) {
+    const b = rawBytes[i]
+    if (b === 0x25) {
+      if (i + 2 >= rawBytes.length || !isHexDigit(rawBytes[i + 1]) || !isHexDigit(rawBytes[i + 2])) {
+        return null
+      }
+      out.push((unhex(rawBytes[i + 1]) << 4) | unhex(rawBytes[i + 2]))
+      i += 2
+    } else {
+      out.push(b)
+    }
+  }
+  return new Uint8Array(out)
+}
+
+/**
+ * Mirrors Go net/url.escape(u.Path, encodePath) on decoded path bytes.
+ */
+function goEscapePathBytes(decodedBytes: Uint8Array): string {
+  let out = ''
+  for (let i = 0; i < decodedBytes.length; i++) {
+    const b = decodedBytes[i]
+    if (shouldEscapePathByte(b)) {
+      out += '%' + UPPER_HEX[b >> 4] + UPPER_HEX[b & 0x0f]
+    } else {
+      out += String.fromCharCode(b)
+    }
+  }
+  return out
+}
+
+/**
+ * Mirrors internal/notify.hasDotSegment(u.Path) on decoded path bytes.
+ */
+function hasDotSegmentBytes(decodedBytes: Uint8Array): boolean {
+  let segStart = 0
+  for (let i = 0; i <= decodedBytes.length; i++) {
+    if (i === decodedBytes.length || decodedBytes[i] === 0x2f) {
+      const len = i - segStart
+      if (len === 1 && decodedBytes[segStart] === 0x2e) return true
+      if (len === 2 && decodedBytes[segStart] === 0x2e && decodedBytes[segStart + 1] === 0x2e) return true
+      segStart = i + 1
+    }
   }
   return false
 }
 
+interface ParsedWebhookURL {
+  scheme: 'http' | 'https'
+  host: string // lowercased host including explicit port (even :443 / :80), matching Go net/url.URL.Host
+  escapedPath: string // matches Go net/url.URL.EscapedPath()
+  hasQuery: boolean
+  hasFragment: boolean
+}
+
 /**
  * Parses an http(s) URL preserving raw host (including explicit default ports
- * like :443 or :80) and raw path segments before dot-segment normalization,
- * matching Go's net/url.Parse as used by internal/notify/notify.go.
+ * like :443 or :80) and computing Go net/url.URL.EscapedPath() (including
+ * percent-encoding of non-ASCII path segments), matching internal/notify/notify.go.
  */
 function parseRawWebhookURL(raw: string): ParsedWebhookURL | null {
   if (!raw || /[\s\x00-\x1f\x7f]/.test(raw)) return null
@@ -44,19 +167,27 @@ function parseRawWebhookURL(raw: string): ParsedWebhookURL | null {
   } catch {
     return null
   }
-  const escapedPath = m[3] || ''
-  let decodedPath: string
-  try {
-    decodedPath = decodeURIComponent(escapedPath)
-  } catch {
-    return null
+  const rawPath = m[3] || ''
+  const rawPathBytes = UTF8_ENCODER.encode(rawPath)
+  const decodedBytes = goUnescapePathBytes(rawPathBytes)
+  if (!decodedBytes) return null
+  if (hasDotSegmentBytes(decodedBytes)) return null
+
+  // Exact Go (*url.URL).EscapedPath() semantics:
+  // preserve rawPath when it is validEncoded(encodePath); otherwise escape(u.Path, encodePath).
+  let escapedPath: string
+  if (rawPath !== '' && validEncodedPath(rawPathBytes)) {
+    escapedPath = rawPath
+  } else if (decodedBytes.length === 1 && decodedBytes[0] === 0x2a) {
+    escapedPath = '*'
+  } else {
+    escapedPath = goEscapePathBytes(decodedBytes)
   }
-  if (hasDotSegment(escapedPath) || hasDotSegment(decodedPath)) return null
+
   return {
     scheme,
     host: authority.toLowerCase(),
     escapedPath,
-    decodedPath,
     hasQuery: m[4] !== undefined,
     hasFragment: m[5] !== undefined,
   }
