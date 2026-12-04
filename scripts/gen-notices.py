@@ -80,6 +80,11 @@ def render():
         lines += ['', 'File icons', '==========', '',
                   'From material-icon-theme 5.40.0, https://github.com/material-extensions/vscode-material-icon-theme',
                   '(some of its icons, unchanged).', '', f.read().strip()]
+    # LLM provider icons: some of @lobehub/icons-static-svg's, copied into the source (web/src/components/LlmProviderIcon.tsx).
+    with open(os.path.join(ROOT, 'web', 'src', 'assets', 'llm-providers', 'LICENSE'), encoding='utf-8') as f:
+        lines += ['', 'LLM provider icons', '==================', '',
+                  'From @lobehub/icons-static-svg 1.107.0, https://github.com/lobehub/lobe-icons',
+                  '(some of its icons, unchanged).', '', f.read().strip()]
     # Bundled host binary: herdr (Apache-2.0, same license text as repository LICENSE).
     with open(os.path.join(ROOT, 'scripts', 'herdr-notice.txt'), encoding='utf-8') as f:
         herdr_header = f.read().strip()
