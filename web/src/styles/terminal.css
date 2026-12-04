@@ -4708,6 +4708,7 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
 .speech-act.is-icon:hover { background: var(--term-hover); color: var(--term-fg); }
 .speech-act.is-primary {
   background: var(--accent); color: var(--accent-fg);
+  border: 4px solid transparent; background-clip: padding-box;
   border-radius: 999px; height: 44px; padding: 0 14px;
 }
 .speech-act.is-primary:hover { background: var(--accent-hover); }
