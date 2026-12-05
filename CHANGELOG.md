@@ -6,75 +6,87 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 ## [Unreleased]
 
 ### Added
-- The gateway opens again, when it starts, the tmux and herdr terminals that
-  were open when it stopped or crashed, within the last hour:
-  attached to the same sessions on their hosts, never made anew, for users
-  still signed in, with the saved credential and pinned key only. Audited as
-  `session.restore`; `CORRAL_RESTORE_SESSIONS=off` turns it off. Containers
-  should get 30 s to stop (`--stop-timeout 30`).
-- An Agents page (in the menu; with tabs, its own tab from the bot button,
-  which counts the agents waiting, the terminal tabs staying open behind it):
-  every agent of the tmux and herdr sessions open on the gateway, waiting ones
-  first, and the conversation of the one picked, for Claude Code on Linux
-  hosts. The conversation is the session's own log as turns: answers
-  formatted (lists, tables, code to copy), the tool calls between them folded
-  into one line per turn and opened on demand, edits shown as the lines they
-  change, the whole history even where herdr's panes keep none. The composer
-  under it sends to that agent's pane only (POST
-  `/api/sessions/{id}/conversation/send`), never moving what herdr has in
-  front: the host checks just before typing that the same Claude Code
-  process is in front in that pane, and types the message as one paste and
-  Enter. While the agent works, Stop presses Escape and "send now" the keys
-  to take a queued message in, both after the gateway checked that process.
-  A permission prompt is answered on a card over the composer. What was sent
-  shows until the log has it. Only the session's owner sees it. When the
-  gateway loses herdr, its last statuses are no longer shown as current.
-- Tab keys in the installed app: ⌘T opens a new tab (Ctrl+Shift+T off a Mac,
-  where Ctrl+letters stay with the programs); on a Mac or an iPad ⌘1–⌘8 pick
-  a tab by its place, ⌘9 the last, ⌘⇧[ and ⌘⇧] the previous and next. No key
-  closes a tab, as that ends its session. In a browser tab these stay the
-  browser's.
-- Opening a host offers a new herdr session (named by the gateway, as a new
-  tmux session is) and lists stopped herdr sessions too, which start again
-  when opened; before, herdr was offered only while a session of it ran.
-- The shortcut panel: herdr's new workspace and close pane (asked first, for
-  the pane focused then), Ctrl+\ (quit), Claude Code's task list (^T), Codex's
-  mode (⇧Tab), transcript (^T) and editing the last message (Esc Esc).
+
+#### Agent workbench
+- Added the Agents workbench (`/agents`) with a unified agent list for `herdr` panes on Linux hosts (grouping waiting agents first, with pinning, search, status filtering, parent–child subagent nesting, and background command tracking) and an **Others** section for open `tmux` sessions.
+- Added support for six coding agents on Linux hosts: Claude Code, Codex, OpenCode, Antigravity CLI, Devin CLI, and Pi.
+- Added multi-tab agent workspaces with preview tabs, drag-to-reorder tabs, and side-by-side or portrait top–bottom split views.
+- Added a desktop workbench shell with icon-rail navigation, a redesigned command palette (`⌘K` / `Ctrl+K`), and a global status bar displaying live waiting and working agent counts.
+- Added a session dock alongside conversations showing git branch, status, diffs against `HEAD` or base branch, pull request status, pane processes, environment variables, task lists, context usage, cost, files, and a live pane terminal.
+- Added browser-based agent launching and resuming with a remote folder picker, git worktree creation, provider icons, and persisted per-host model choices.
+- Added the **Subscriptions** overview page tracking usage across Claude Code, Antigravity CLI (on-demand with a 15-minute per-host cooldown), Codex (passive rollout log reads), Devin CLI, and OpenCode.
+- Added an optional Linux host helper daemon (`corrald`, `linux/amd64` and `linux/arm64`) installed per host with explicit user consent against a verified capability manifest, serving live `herdr`/agent updates and log reads over SSH-forwarded Unix sockets while reducing SSH session channel usage.
+
+#### Conversations
+- Added structured conversation rendering from each agent's native logs (JSONL and read-only SQLite) with formatted Markdown answers, collapsed tool calls per turn, per-turn file-change summaries and inline diffs, turn navigation, in-thread search, image chip previews, and Markdown export.
+- Added direct composer interaction without stealing terminal focus: prompt sending (verified against the foreground agent process), queued message "send now", turn interruption, permission and question approval cards, model/reasoning-effort/permission-mode switching, conversation forking and rewinding, and Claude Code side questions (`/btw`).
+- Added an optional Claude Code question hook installer (`~/.claude/settings.json`) to surface structured questions cleanly.
+- Added optional auxiliary model support (`CORRAL_AUX_LLM_*` and per-user settings) for translating or summarizing agent thinking blocks.
+
+#### Terminal and hosts
+- Added automatic reattachment of open `tmux` and `herdr` sessions after gateway restarts (within one hour, for signed-in users with saved credentials and pinned host keys, audited as `session.restore`; disable with `CORRAL_RESTORE_SESSIONS=off`).
+- Added one-click, SHA-256-verified `herdr` installation (`0.9.5`) onto Linux and macOS target hosts without root privileges or host internet access (`CORRAL_HERDR_DIR`).
+- Added host capability probing (OS, architecture, `tmux`/`herdr` versions, installed agent CLIs) and host experience tiers (`Full`, `Standard`, `Basic`).
+- Added offering new `herdr` sessions and listing/restarting stopped `herdr` sessions in the host open picker, plus session renaming (`tmux` rename bound by immutable `#{session_id}` and display names for `herdr`/plain shells).
+- Added sandboxed HTML and SVG file previews in the SFTP file browser.
+- Added PWA keyboard shortcuts (`⌘T` / `Ctrl+Shift+T`, `⌘1`–`⌘9`, `⌘⇧[` / `⌘⇧]`) and expanded the Ctrl shortcut panel (`herdr` workspace/pane actions, `Ctrl+\`, Claude Code and Codex shortcuts).
+- Added multi-domain support (`CORRAL_EXTRA_URLS`) for accessing the same gateway over additional origins.
+
+#### Voice input
+- Added server-side speech-to-text voice dictation in both the agent conversation composer and terminal composer (`/api/speech/transcribe`), supporting 16 kHz mono PCM16 WAV uploads up to 120 seconds / 4 MiB.
+- Added organization-level speech configuration (`CORRAL_SPEECH_*` and **Admin → System Settings**) with per-user daily quota enforcement (`CORRAL_SPEECH_DAILY_MINUTES`) and optional personal user providers (`CORRAL_SPEECH_ALLOW_USER`), with built-in presets for Alibaba Bailian, OpenAI, OpenRouter, Groq, SiliconFlow, and custom OpenAI-compatible endpoints.
+
+#### Notifications
+- Added rich in-page alert cards for focused browsers alongside OS Web Push notifications and webhooks, with unified notification preferences and a Bark webhook preset.
+- Added per-user rate-limit end-of-window summary notifications for waiting and failed agents so overflowing alerts are summarized rather than lost.
+
+#### Administration and authentication
+- Added OpenID Connect (OIDC) single sign-on (`CORRAL_OIDC_*`, `CORRAL_LOCAL_LOGIN`) with PKCE (`S256`), manual account linking, group-based access and administrator roles, back-channel logout, and optional provider end-session redirect.
+- Added **Admin → System Settings** allowing administrators to edit runtime configuration (recordings, uploads, session limits, timeouts, default language, `code-server`, `corrald`, auxiliary model, and speech recognition) with strict `env > db > default` precedence and automatic locking when environment variables are set.
+- Added administrator security policies (`require_totp` for password logins and `forbid_saved_password` for hosts), live online session inspection and termination, user detail pages, sign-out-all, invitation link revocation, and streamed audit log export.
+- Added master key rotation via `CORRAL_MASTER_KEY_PREVIOUS` / `CORRAL_MASTER_KEY_PREVIOUS_FILE` and the `corral rekey` subcommand, plus non-blocking startup secret auditing.
+- Added user account avatars displayed in the navigation rail and account menu.
 
 ### Changed
-- Session tabs (and the phone's session list) name the session after the
-  host: tmux's session, herdr (or herdr's session when it is not the
-  default), or a plain shell, numbered only when the host has several. They
-  showed a number for every tab of a host, which said nothing of which
-  session it was. Tabs are wider (up to 320 pixels), and the tab in front is
-  marked as a pressed button is, which shows in every colour scheme (in a
-  light one it was the bar's own colour). Tabs keep their places: a tmux or herdr
-  session opened again after a gateway restart or a lost connection stays
-  where it was (it went last, so tabs moved after every restart); a new
-  tab goes last. The counts on a tab, and on the top bar's button, say
-  with an icon what they count (waiting for you, or finished), in colours
-  that read on every scheme.
-- The settings page is grouped by what a setting is about: terminal, keyboard
-  and composer, touch screens (the key bar and taps), notifications and the
-  account. Display name, password and two-step sign-in are rows like the
-  others; the password is changed in a dialog. The page is a little wider on
-  large screens, and on phones the Enter key's choice fills the row.
-- Scrolling with a trackpad, in a program that takes the mouse (Claude Code's
-  fullscreen view, herdr, tmux, vim), goes as far as the fingers move: a
-  report per line, as native terminals send, instead of one per event at a
-  third of the distance. A mouse wheel's notch is one report as before. On
-  touch screens a flick slows as iOS lists do and carries further, and the
-  scroll goes to the pane under the finger (herdr's split panes).
+
+#### Terminal and hosts
+- Named session tabs and mobile session rows after the host and multiplexer session (`tmux` session name, `herdr` session name, or plain shell), keeping tab positions stable across restarts and reconnects and raising tab width up to 320 px.
+- Improved trackpad and touch scrolling inside mouse-tracking terminal applications (Claude Code fullscreen, `herdr`, `tmux`, `vim`) to report per line rather than throttled fractions, with iOS-style touch deceleration directed to the pane under the finger.
+- Bound `tmux` session operations (rename, inspect, end) to the immutable `tmux` `#{session_id}` to prevent acting on a renamed or replaced session.
+- Raised default SSH channel concurrency protection via configurable `CORRAL_SSH_MAX_SESSIONS` (default `9`) and added `corral.lock` exclusive file locking on `CORRAL_DATA_DIR`.
+
+#### Phone and tablet
+- Reorganized personal **Settings** into grouped subpages with provider presets and mobile-first navigation, expanding touch targets to 44 px and improving narrow-viewport layouts across Hosts, Agents, Admin, and voice/notification dialogs.
+- Improved mobile composer behavior, Enter-key row sizing, and keyboard/sheet focus handling across iOS and Android browsers.
+
+#### Notifications
+- Unified waiting, error, completion, and subagent alert wording and bilingual titles across Web Push, webhooks, and in-page alert cards, capping Web Push plaintext payloads at 3,000 bytes so encrypted payloads stay within the 4,096-byte push service limit.
+- Avoided sending duplicate replacement pushes for already-handled alerts and kept dropped completion pushes from consuming rate-limit budget for waiting/failed alerts.
 
 ### Fixed
-- On iOS with WeType (and input methods like it), the letter typed after
-  another no longer comes up capitalised.
-- The "drop to upload" hint goes away when a file dragged over the terminal
-  is taken away again or the drag is given up (it stayed until a reload).
-- On a Mac the composer's key hints read Return and Shift+Return: the ↩ and
-  ⇧ symbols came out small and low beside the text.
-- Ctrl+Tab (and the installed app's other tab keys) goes one tab per press:
-  held a little long, the key's repeat went on a tab more each time.
+
+#### Agent workbench and conversations
+- Fixed long questions scrolled inside narrow panes failing to match their conversation logs, and improved screen-to-log matching for permission and question cards across Claude Code, Codex, OpenCode, Antigravity, and Devin.
+- Fixed subagent lineage attribution, ended-child folding, parent task badge counts, and stale `herdr` status indicators when a `herdr` connection is lost.
+- Fixed conversation rewind boundary checks, composer message-length enforcement, and race conditions during concurrent session reads or renames.
+- Fixed Antigravity, Devin, and OpenCode host quota and session-list queries for missing `python3`, cache path edge cases, and per-host cooldown accounting.
+
+#### Terminal and input
+- Fixed iOS input methods (such as WeType) auto-capitalizing subsequent characters, and fixed `Ctrl+Tab` and PWA tab shortcuts skipping multiple tabs on key repeat.
+- Fixed the "drop to upload" overlay lingering after cancelling a file drag over the terminal, and improved Mac composer key hint labels (`Return` / `Shift+Return`).
+- Fixed recording theme synchronization, modal scroll locking, and SFTP file-stat race conditions during uploads and previews.
+
+#### Voice input and settings
+- Fixed Alibaba Bailian `chataudio` speech adapter formatting of custom terms and handled keep-key validation cleanly when saving or resetting base URLs in Settings and Admin System Settings.
+
+### Security
+
+- Enforced strict API-key / base-URL binding for organization and personal auxiliary LLM and speech settings so environment-locked or database-stored API keys cannot be redirected to a different endpoint without re-entering the key.
+- Hardened auxiliary LLM and speech outbound HTTP clients against SSRF and redirect bypasses, blocking non-public/metadata IP ranges (including NAT64, SIIT, 6to4, Teredo, `0.0.0.0/8`, and cloud metadata endpoints) and disabling redirects.
+- Hardened `corrald` host installation and RPC execution with verified capability manifest hashes, symlink/path validation, per-pane file locking, and automatic idle exit after 10 minutes.
+- Hardened OIDC authentication flow validation (refusing whitespace/queries/fragments in issuer URLs, verifying `nbf`, enforcing login-bound account linking, and preventing unlinking SSO on passwordless accounts).
+- Hardened Pi and agent log readers with canonical SFTP symlink resolution (`RealPath` + `Lstat`/`ReadLink` walk) and isolated `python3 -I` read-only SQLite queries (`?mode=ro`).
+- Enforced server-side `corral.lock` exclusion and kept unreadable vault rows from leaking plaintext in startup logs or `corral rekey` output.
 
 ## [0.2.0] - 2026-10-21
 

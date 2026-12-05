@@ -6,11 +6,40 @@ Report security vulnerabilities privately rather than opening a public issue: se
 
 ## Core precautions
 
-- **Keep the master key and the database apart.** Stored SSH credentials, two-step authenticator secrets, and optional translation API keys are envelope-encrypted (a random AES-256-GCM data key per secret, wrapped by `CORRAL_MASTER_KEY` with row-bound associated data); anyone with both the key and the SQLite database can decrypt them. Back up `CORRAL_DATA_DIR` separately from the master key (keep the key in a secret store, systemd-creds, Docker secret, or a file excluded from database backups).
+- **Keep the master key and the database apart.** Stored SSH credentials, two-step authenticator secrets, per-user auxiliary model and speech API keys, and organization-level system secrets are envelope-encrypted (a random AES-256-GCM data key per secret, wrapped by `CORRAL_MASTER_KEY` with row-bound associated data); anyone with both the key and the SQLite database can decrypt them. Back up `CORRAL_DATA_DIR` separately from the master key (keep the key in a secret store, systemd-creds, Docker secret, or a file excluded from database backups).
 - **Master key rotation.** To replace `CORRAL_MASTER_KEY` without losing stored credentials, set `CORRAL_MASTER_KEY_PREVIOUS` (or `CORRAL_MASTER_KEY_PREVIOUS_FILE`) to the old key (must differ from the new key), switch `CORRAL_MASTER_KEY` to the new key, restart the gateway, run `corral rekey` until it reports `failed=0 remaining=0`, and then remove the previous key. Decryption selects the matching configured key by each secret's stored `key_id`. See [Configuration](configuration.md#rotating-the-master-key). Secrets that neither key can decrypt do not prevent startup: each is logged once without plaintext, and affected hosts prompt the user to re-enter credentials.
 - **The gateway acts with its users' SSH credentials.** Run Corral on a machine you trust as much as the hosts behind it.
 - **Restrict SSH destinations on shared gateways.** By default, users may connect anywhere except loopback (`127.0.0.0/8`, `::1/128`) and always-denied ranges, including the public internet and the gateway machine's non-loopback addresses. On a multi-user gateway, set `CORRAL_ALLOWED_NETWORKS` to the networks containing your hosts (for example `10.0.0.0/8,100.64.0.0/10` for a LAN and Tailscale) so signed-in users cannot use the gateway's network position to probe other addresses or ports.
-- **Inform users before enabling session recording.** Recordings capture terminal screen output and are stored unencrypted under `CORRAL_DATA_DIR/recordings`.
+- **Inform users before enabling session recording.** Session recording is disabled by default (`CORRAL_RECORDING=off`). When enabled, recordings capture terminal screen output and are written **unencrypted** as gzip-compressed asciicast v2 files (`<session-id>.cast.gz`, mode `0600`) under `CORRAL_DATA_DIR/recordings/` (mode `0700`), retained for `CORRAL_RECORDING_DAYS` (default `30` days) and capped at `CORRAL_RECORDING_MAX_MB` (default `200` MiB) per recording.
+
+## Network Exposure
+
+Corral is a privileged SSH gateway and should not be exposed directly to the public internet unless required. Prefer placing it on a private corporate network or behind a private mesh/VPN such as **Tailscale** or **WireGuard**.
+
+### Tailscale Exposure Example
+
+Run Corral bound only to loopback (`CORRAL_LISTEN=127.0.0.1:8080`) and expose it exclusively to your tailnet over HTTPS with `tailscale serve`:
+
+```sh
+tailscale serve --bg 8080
+```
+
+Configure Corral with your Tailscale HTTPS hostname and restrict SSH destinations to your tailnet and private LAN ranges:
+
+```sh
+CORRAL_PUBLIC_URL=https://corral.tailnet-name.ts.net
+CORRAL_LISTEN=127.0.0.1:8080
+CORRAL_TRUSTED_PROXIES=127.0.0.1/32
+CORRAL_ALLOWED_NETWORKS=100.64.0.0/10,10.0.0.0/8
+```
+
+- Setting `CORRAL_ALLOWED_NETWORKS` ensures signed-in users can only connect to hosts in the specified networks (always-denied ranges such as Alibaba Cloud metadata `100.100.100.200/32` remain blocked even when `100.64.0.0/10` is allowed).
+- Use `CORRAL_DENIED_NETWORKS` to carve out sensitive internal subnets (for example management interfaces or database VLANs) from a broader allowed range.
+- When exposing Corral over HTTPS through any reverse proxy or `tailscale serve`, set `CORRAL_TRUSTED_PROXIES` to the proxy's address or CIDR so sign-in throttling and the audit log record real client IP addresses.
+
+### Push Notifications and Lock Screens
+
+Web Push notifications and webhook alerts include the agent status, host or task label, and a short excerpt (up to 100 characters) of what the agent is asking—such as a shell command awaiting approval or a question prompt. Mobile and desktop operating systems may display notification titles and bodies on the lock screen by default. If your prompts or hostnames contain sensitive information, configure your device's OS notification settings to hide previews while locked.
 
 ## Authentication and sessions
 
@@ -64,7 +93,7 @@ The optional `corrald` helper daemon reduces SSH session channel pressure and de
 - The file browser lists the first 5,000 entries returned by the host in a directory (folders first, sorted by name) and indicates when more exist.
 - Answering a waiting agent checks the pane's screen right before typing, but `herdr` cannot check and type atomically: an answer entered directly on the host in that same moment is not detected.
 - After a gateway restart, open `tmux` and `herdr` tabs reopen automatically in their previous positions; hosts configured to ask for a password each time are not restored (the UI indicates this), and plain shells end with the gateway. Each browser window tracks its own open-tab record, so a tab closed in one window while another was hidden or on another page may reopen in the other window after a restart.
-- The Agents workbench reads conversations for Claude Code, Codex, OpenCode, Antigravity CLI, and Devin CLI running in `tmux` or `herdr` on Linux hosts (process discovery relies on `/proc`). Only the session owner can read agent conversations; read-only watchers see only the terminal screen because conversation logs hold full history beyond what is on screen.
+- The Agents workbench reads conversations for Claude Code, Codex, OpenCode, Antigravity CLI, Devin CLI, and Pi running in `tmux` or `herdr` on Linux hosts (process discovery relies on `/proc`). Only the session owner can read agent conversations; read-only watchers see only the terminal screen because conversation logs hold full history beyond what is on screen.
 - Installing the optional Claude Code question hook from the UI reads and writes `~/.claude/settings.json` only (custom `CLAUDE_CONFIG_DIR` paths are supported for reading conversations, not for the hook installer).
 - In `herdr` panes, prompts and questions are answered directly inside the conversation view or reply dialog; in `tmux`, questions an agent asks via its own tool show as waiting and are answered in the terminal (permission prompts are not written to the log, so `tmux` shows the agent as working). The sidebar shows live agent statuses for `herdr` sessions and the currently viewed `tmux` session; other `tmux` sessions are listed without status.
 - Sending a message from the conversation view verifies right before typing that the expected agent process is still in the foreground of that pane, but check-and-type is not atomic on the host: if the process exits in those few milliseconds, the input lands in the shell. Stop and "send now" press their keys after the gateway's check, so a process exiting or a pane changing hands in between still receives the keystroke. In `tmux`, verifying the pane belongs to the session and sending keys are two separate `tmux` commands, so a window moved to another session in between still receives the keys. Keys from the touch key bar go directly to the terminal rather than through prompt cards.
@@ -72,3 +101,33 @@ The optional `corrald` helper daemon reduces SSH session channel pressure and de
 - Queued messages shown above the composer reflect what the log recorded for the current process since it started; a process of the same session restarted within one second of the previous one cannot be distinguished (host boot time has one-second resolution).
 - Multiple tabs viewing the same `tmux` or `herdr` session are ordered by when they were opened; closing one can shift the positions of the other tabs for that session.
 - Claude Code's suggested next prompt is read from greyed placeholder text in its terminal input box; another program rendering a matching input box could also be offered in the composer, though it is only inserted as a draft and never sent automatically.
+
+## Frequently Asked Questions
+
+### SSH Private Key Storage and Encryption
+
+Saved SSH private keys (along with optional passphrases and saved SSH passwords) are stored in the `credentials` table of the gateway's SQLite database (`CORRAL_DATA_DIR/corral.db`). Every secret is envelope-encrypted by `internal/vault`: Corral generates a fresh random 32-byte AES-256-GCM data encryption key (DEK) for each row, encrypts the secret with row-bound associated data (preventing an encrypted blob from being transplanted to another row or user), and wraps the DEK with the 32-byte `CORRAL_MASTER_KEY`. Plaintext credentials are decrypted in memory only when opening an SSH connection and are never written to disk outside the encrypted database.
+
+### Impact of a Compromised Gateway
+
+If an attacker gains code execution or service-user/root access on the machine running Corral, they can read both `CORRAL_MASTER_KEY` and `corral.db`, decrypt every stored SSH credential, and authenticate to every saved target host across all users. An attacker controlling the live gateway process can also inspect active terminal streams, agent conversations, and any one-time passwords entered during the compromise. Run Corral on a host hardened to the same trust level as the servers it connects to.
+
+### End-to-End Encryption
+
+Corral is **not** end-to-end encrypted between the browser and target hosts. Traffic is encrypted in transit between the browser and the reverse proxy/gateway (HTTPS and WSS) and between the gateway and target hosts (SSH), and stored credentials are encrypted at rest with `CORRAL_MASTER_KEY`. However, the gateway itself terminates both connections and sees plaintext terminal output and agent logs in memory. This is an intentional trade-off of a self-hosted gateway: it allows sessions to survive phone sleep and disconnects, buffers recent output for seamless reattachment, parses agent conversation logs, delivers server-side push alerts, proxies forwarded ports, and optionally records sessions.
+
+### Telemetry and Outbound Requests
+
+Corral sends **no** telemetry, analytics, usage metrics, crash reports, or automatic version checks. The gateway makes outbound network connections only to user- or administrator-configured destinations:
+
+- Target SSH hosts (and configured single-hop jump hosts)
+- Browser Web Push services (`.push.apple.com`, `fcm.googleapis.com`, `.push.services.mozilla.com`, `.notify.windows.com`, plus any hosts added via `CORRAL_PUSH_HOSTS`)
+- Administrator-permitted alert webhooks (`CORRAL_WEBHOOK_PREFIXES`)
+- Configured OpenID Connect identity providers (`CORRAL_OIDC_ISSUER`)
+- Configured auxiliary LLM (`CORRAL_AUX_LLM_*` or user settings) and speech-to-text (`CORRAL_SPEECH_*` or user settings) endpoints
+
+On target hosts, opening VS Code downloads `code-server` from `CORRAL_CODE_SERVER_URL` (and the Chinese language pack from Open VSX when using the Chinese UI) unless offline archives are supplied through `CORRAL_CODE_SERVER_DIR`.
+
+### Version Pinning
+
+Pin a specific version tag in your container configuration rather than `:latest`, for example `ghcr.io/ihainan/corral:0.3.0`, or pin an immutable OCI digest (`ghcr.io/ihainan/corral@sha256:<digest>`). For standalone deployments, download a specific versioned binary from [GitHub Releases](https://github.com/ihainan/corral/releases) and verify its SHA-256 checksum before installing. Because SQLite schema migrations are one-way, always back up `corral.db` before moving to a newer release (see [Operations](operations.md#upgrading)).

@@ -1,0 +1,242 @@
+# Operations
+
+This document covers backing up and restoring a Corral deployment, upgrading safely, troubleshooting common failures, and running Corral outside Docker with `systemd`.
+
+## Backup and Restore
+
+### Data Directory Layout
+
+Corral stores all persistent state under `CORRAL_DATA_DIR` (default `./data`, `/data` in the container image, created with mode `0700`):
+
+- `corral.db`, `corral.db-wal`, `corral.db-shm` — SQLite database opened in WAL mode (`journal_mode=WAL`, `foreign_keys=1`, `busy_timeout=5000`, `synchronous=NORMAL`).
+- `corral.lock` — exclusive `flock` lock file preventing two gateway processes from opening the same data directory simultaneously.
+- `recordings/` — gzip-compressed asciicast v2 session recordings (`<session-id>.cast.gz`) when session recording is enabled.
+
+### Master Key Preservation
+
+Corral envelope-encrypts all stored secrets in SQLite:
+
+- SSH private keys, passphrases, and passwords (`credentials`)
+- Two-step authenticator secrets (`totp`)
+- Per-user auxiliary model API keys (`translate`) and speech recognition API keys (`speech`)
+- Organization-level auxiliary model and speech recognition API keys saved via **Admin → System Settings** (`system_secrets`)
+
+Each secret is encrypted with a random 32-byte AES-256-GCM data encryption key (DEK), and the DEK is wrapped with `CORRAL_MASTER_KEY` (32 bytes, base64-encoded) along with row-bound associated data and a `key_id` (`SHA-256("corral-master-key-id:" || key)[:6]`).
+
+**Back up `CORRAL_MASTER_KEY` (or the file referenced by `CORRAL_MASTER_KEY_FILE`) as well, and store it separately from database backups.**
+
+- If someone obtains both `corral.db` and `CORRAL_MASTER_KEY`, they can decrypt every stored credential.
+- If `CORRAL_MASTER_KEY` is lost, **every encrypted secret in the database becomes permanently unreadable** (`vault: cannot decrypt secret`). The gateway will still start and log one warning per unreadable row, but users will have to re-enter all saved host credentials and API keys, and administrators will need to reset two-step sign-in for affected accounts.
+- If a key rotation is in progress, back up both `CORRAL_MASTER_KEY` and `CORRAL_MASTER_KEY_PREVIOUS` until `corral rekey` finishes with `failed=0 remaining=0`.
+
+### Online Backup (SQLite WAL Mode)
+
+Do **not** copy `corral.db` with `cp` or `tar` while Corral is running: in WAL mode, uncommitted or uncheckpointed pages live in `corral.db-wal`, and copying the files without coordination can produce a corrupt snapshot.
+
+Use SQLite's online backup command to produce a consistent single-file copy while the gateway stays online:
+
+```sh
+sqlite3 /var/lib/corral/corral.db ".backup '/backups/corral-$(date -u +%Y%m%dT%H%M%SZ).db'"
+```
+
+With Docker (running `sqlite3` from a helper container or host against the data volume):
+
+```sh
+sqlite3 /path/to/corral-data/corral.db ".backup '/backups/corral.db'"
+```
+
+If session recording is enabled and you want to preserve recordings, copy `CORRAL_DATA_DIR/recordings/` separately (active recordings flush every 2 seconds).
+
+### Cold Backup (Stopped Gateway)
+
+Alternatively, stop Corral gracefully so SQLite checkpoints cleanly, then archive the data directory:
+
+```sh
+docker stop --time 30 corral
+tar -czf /backups/corral-data-$(date -u +%Y%m%dT%H%M%SZ).tar.gz -C /path/to/corral-data corral.db recordings
+docker start corral
+```
+
+If `corral.db-wal` or `corral.db-shm` remain present after stopping (for example after an unclean shutdown), include all three files (`corral.db`, `corral.db-wal`, `corral.db-shm`) together in the archive.
+
+### Restore Procedure
+
+1. Stop the running Corral instance (`docker stop --time 30 corral` or `systemctl stop corral`).
+2. Back up or move aside the existing `CORRAL_DATA_DIR/corral.db*` files.
+3. Place the restored `corral.db` into `CORRAL_DATA_DIR`. If restoring from a `sqlite3 .backup` snapshot, remove any stale `corral.db-wal` and `corral.db-shm` files so SQLite does not replay old WAL frames onto the restored database.
+4. Restore `recordings/` into `CORRAL_DATA_DIR/recordings/` if needed.
+5. Verify ownership and permissions: `CORRAL_DATA_DIR` must be readable and writable by the Corral user (uid `10001` in the container image, or the `corral` system user) with mode `0700`.
+6. Ensure `CORRAL_MASTER_KEY` (or `CORRAL_MASTER_KEY_FILE`) matches the key used when the backup was created.
+7. Start Corral and inspect startup logs to confirm no `"stored secret cannot be decrypted"` warnings appear.
+
+## Upgrading
+
+### One-Way Database Migrations
+
+On startup, Corral automatically runs any pending SQL migrations embedded in the binary (`internal/store/migrations/*.sql`) inside per-file transactions and records applied filenames in `schema_migrations`.
+
+**Migrations are strictly forward-only.** Downgrading to an older Corral binary or container image against a database migrated by a newer release is not supported. Always create a verified backup of `corral.db` before upgrading.
+
+### Container Upgrade Steps
+
+Pin a specific release tag (for example `ghcr.io/ihainan/corral:0.3.0`) rather than `:latest` so upgrades are deliberate and reproducible.
+
+1. Back up `corral.db` (see [Backup and Restore](#backup-and-restore)).
+2. Pull the target image:
+   ```sh
+   docker pull ghcr.io/ihainan/corral:<version>
+   ```
+3. Update the image tag in `compose.yaml` (or your `docker run` invocation). Ensure `stop_grace_period: 30s` (or `--stop-timeout 30`) is configured so Corral has time within its 20-second shutdown budget to drain requests, close connections, and persist open `tmux`/`herdr` tabs for automatic restoration.
+4. Recreate the container:
+   ```sh
+   docker compose up -d
+   ```
+5. Check startup logs:
+   ```sh
+   docker compose logs -f corral
+   ```
+   Confirm the `"corral listening"` line shows the expected version and no migration or vault errors were logged.
+
+### Standalone Binary Upgrade Steps
+
+1. Back up `corral.db`.
+2. Download the new release archive and verify its SHA-256 checksum against the release checksums file.
+3. Stop the service:
+   ```sh
+   sudo systemctl stop corral
+   ```
+4. Replace `/usr/local/bin/corral` and, if used, the bundled `corrald/` and `herdr/` directories (see `CORRAL_CORRALD_DIR` and `CORRAL_HERDR_DIR`).
+5. Start the service and check logs:
+   ```sh
+   sudo systemctl start corral
+   sudo journalctl -u corral -n 100 --no-pager
+   ```
+
+## Troubleshooting
+
+### Host Connection Failures
+
+| Error / Code | Cause | Resolution |
+|---|---|---|
+| `target_forbidden`: `this address is not allowed (CORRAL_ALLOWED_NETWORKS, CORRAL_DENIED_NETWORKS)` | The target hostname resolved to an IP address blocked by `CORRAL_ALLOWED_NETWORKS`, `CORRAL_DENIED_NETWORKS`, default loopback blocking, or the always-denied ranges (link-local, cloud metadata, multicast, reserved). If a hostname resolves to multiple IPs and any one is forbidden, the entire connection is refused. | Verify DNS resolution from the gateway host. Set `CORRAL_ALLOWED_NETWORKS` explicitly to cover your host subnets (add `127.0.0.1/32` or `::1/128` only if loopback SSH targets are intended). Always-denied ranges cannot be overridden. |
+| `auth_failed`: `the host rejected the user name or credential` | Username, password, or SSH private key was rejected by the remote `sshd`, or the server does not offer the authentication method tried (`the host does not offer this way of signing in`). | Confirm the username and credential, check `/var/log/auth.log` or `journalctl -u sshd` on the target host, and verify `PubkeyAuthentication` / `PasswordAuthentication` in `sshd_config`. |
+| `connect_failed` (`reason: bad_key`) | The stored private key could not be parsed or its passphrase did not decrypt it (`cannot use private key`). | Re-upload the PEM/OpenSSH private key and verify its passphrase. |
+| `connect_failed` (`reason: timeout`, `refused`, `dns`, `unreachable`, `handshake`) | TCP dial timed out (15-second dial timeout), port was closed, DNS lookup failed, route was unreachable, or SSH handshake failed. | Test reachability from the gateway container/host (`nc -vz <host> <port>`), check firewalls and security groups, and confirm `sshd` is listening on the configured port. |
+| `jump host: it could not connect to the host` / `jump host: its address is not allowed` / `jump host: it rejected the user name or credential` | Connection failed at the jump host or while opening the `direct-tcpip` channel through it. | Verify the jump host itself connects directly, check `CORRAL_ALLOWED_NETWORKS` for the jump host address, and ensure `AllowTcpForwarding yes` is enabled in the jump host's `sshd_config`. |
+| `another corral server is already running for data directory` | Another process holds the exclusive `flock` on `CORRAL_DATA_DIR/corral.lock`. | Stop the existing Corral process before starting a new one. Do not run multiple Corral instances against the same `CORRAL_DATA_DIR`. |
+
+### Host Key Changes
+
+When a target host (or jump host) presents a different SSH host key than the pinned key recorded on first connection, Corral refuses the connection before sending any credentials and returns HTTP `409 Conflict` (`host_key_changed`: `the host key has changed`, or `jump host: its host key changed`), logging `hostkey.mismatch` in the audit log with both `expected` and `got` SHA-256 fingerprints.
+
+1. Verify the change out of band on the target host (for example after an OS reinstall or key rotation):
+   ```sh
+   ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+   ```
+2. Compare the printed `SHA256:...` fingerprint against the `got` fingerprint shown in Corral.
+3. If it matches, accept the new fingerprint in the Corral connection dialog. Accepting a rotated key invalidates prior connections, closes existing port forwards and VS Code instances for that host, and detaches `corrald` (optionally preserving `corrald` authorization for the new fingerprint unless unchecked).
+4. If the fingerprint does **not** match, do not accept it; investigate possible IP reuse or a man-in-the-middle condition.
+
+### `herdr` or `tmux` Not Recognized
+
+- **Non-interactive `PATH`**: During session listing, Corral searches `$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH` (and `$HOME/.cargo/bin` for `herdr`). If `tmux` or `herdr` is installed in another directory, symlink it into `~/.local/bin` or `/usr/local/bin`.
+- **`herdr` minimum version**: Corral requires `herdr >= 0.9.5` and expects `herdr session list --json` to output valid JSON. Verify on the target host with `herdr --version` and `herdr session list --json`.
+- **`tmux` naming and socket constraints**: Corral runs `tmux -u list-sessions` against the default `tmux` server socket only (`-L` and `-S` custom sockets are not discovered). Sessions whose names do not match `^[A-Za-z0-9_-]{1,64}$` (for example names containing spaces, `.`, or `:`) are skipped, and at most 100 sessions are listed.
+- **OpenSSH `MaxSessions` exhaustion**: By default Corral caps concurrent SSH `"session"` channels at `CORRAL_SSH_MAX_SESSIONS=9` (leaving 1 slot below OpenSSH's default `MaxSessions 10`). If the target host lowers `MaxSessions` in `sshd_config`, probes or exec commands may fail; lower `CORRAL_SSH_MAX_SESSIONS` (minimum `4`) or raise `MaxSessions` on the host.
+
+### Coding Agents Not Detected or Conversations Unreadable
+
+- **Non-Linux host or restricted `/proc` (`noproc`)**: Agent discovery reads `/proc/<pid>/stat`, `/proc/<pid>/cmdline`, `/proc/<pid>/environ`, `/proc/<pid>/cwd`, and `/proc/<pid>/fd`. On macOS, BSD, or Linux systems mounted with restrictive `hidepid` rules that block reading the user's own `/proc` entries, Corral receives `noproc` and provides terminal access only.
+- **Missing `python3` or `sqlite3` (`no_reader`)**: Reading OpenCode and Devin conversations (as well as Antigravity and Codex SQLite metadata/session lists) invokes `python3 -I` with Python's standard-library `sqlite3` module on the target host. Install `python3` (and `python3-sqlite3` if packaged separately) on the host.
+- **Session type and nesting limits**: Only `herdr` panes populate the live per-agent list; `tmux` sessions appear under **Others** and only their active pane is inspected. Agents started inside a second-hop SSH session or inside a `docker exec` container cannot be correlated via the host's `/proc` tree. See [Host Requirements and Capabilities](hosts.md).
+- **Host helper daemon (`corrald`)**: If `corrald` is enabled on the host and status updates stall, inspect `~/.local/state/corral/corrald/<machine-id>/corrald.log` on the target host, or check whether `CORRAL_CORRALD_DISABLED=on` is set on the gateway.
+
+### Push Notifications or Webhooks Not Received
+
+- **HTTPS and PWA requirement**: Web Push requires `CORRAL_PUBLIC_URL` to use `https://`. On iOS and iPadOS, browsers only expose Web Push after adding Corral to the Home Screen and opening the installed PWA.
+- **Push endpoint rejected (`push endpoint is not a known push service`)**: Corral allows browser push endpoints on `.push.apple.com`, `fcm.googleapis.com`, `.push.services.mozilla.com`, and `.notify.windows.com` by default. If your browser uses a different push relay (for example a UnifiedPush endpoint), add its hostname or `.domain` suffix to `CORRAL_PUSH_HOSTS`.
+- **Gateway outbound access**: The gateway must be able to reach the browser's push service over HTTPS (15-second timeout). Check firewall egress rules and gateway logs for push delivery errors.
+- **Suppression and rate limits**: Alerts are limited to 10 per minute per user (overflowing waiting/failed alerts are rolled into an end-of-window summary), and notifications for a conversation currently focused in an active browser tab may be suppressed in favor of in-page alerts.
+- **Webhook rejected (`webhook URL is not allowed by the administrator`)**: Users can only configure webhook URLs matching prefixes listed in `CORRAL_WEBHOOK_PREFIXES`. Leaving `CORRAL_WEBHOOK_PREFIXES` unset disables webhooks completely.
+
+### Reverse Proxy and WebSocket Issues
+
+- **HTTP `403` `bad_origin` (`request did not come from this site`)**: Every state-changing API request and WebSocket upgrade verifies the browser's `Origin` header against `CORRAL_PUBLIC_URL` and `CORRAL_EXTRA_URLS`. Confirm the proxy forwards the exact external `Host` header and that `CORRAL_PUBLIC_URL` matches the scheme, hostname, and non-default port users open in the browser.
+- **Terminal fails to connect or drops after ~60 seconds**: The reverse proxy must use HTTP/1.1 (`proxy_http_version 1.1`), forward `Upgrade` and `Connection: upgrade`, disable response buffering (`proxy_buffering off`), and raise read/send timeouts (for example `86400s`). See [`deploy/nginx.conf.example`](../deploy/nginx.conf.example).
+- **Voice dictation fails or buffers audio on disk**: Add a dedicated `/api/speech/` location with `proxy_request_buffering off` and `proxy_buffering off`, as shown in [`deploy/nginx.conf.example`](../deploy/nginx.conf.example).
+- **Large file uploads return HTTP `413`**: Raise the proxy's request body limit (for example `client_max_body_size 100m` in Nginx) to match or exceed `CORRAL_UPLOAD_MAX_MB`.
+- **Audit logs and login throttling show `127.0.0.1` or the proxy's IP**: Configure `CORRAL_TRUSTED_PROXIES` with the reverse proxy's IP address or CIDR and ensure the proxy sets `X-Forwarded-For`.
+
+## Running Without Docker
+
+Corral is distributed as a static Linux binary (`amd64` and `arm64`) with the web interface embedded.
+
+### Directory Setup
+
+1. Create a dedicated system user and directories:
+   ```sh
+   sudo useradd --system --home-dir /var/lib/corral --shell /usr/sbin/nologin corral
+   sudo install -d -o corral -g corral -m 0700 /var/lib/corral
+   sudo install -d -o root -g corral -m 0750 /etc/corral
+   ```
+2. Install the `corral` binary to `/usr/local/bin/corral` (`chmod 0755`). If you want optional `corrald` host helpers or one-click `herdr` installation, place their directories alongside the binary or under `/usr/local/share/corral/corrald` and `/usr/local/share/corral/herdr` and set `CORRAL_CORRALD_DIR` / `CORRAL_HERDR_DIR`.
+3. Generate the master key into a root/corral-readable file outside `/var/lib/corral`:
+   ```sh
+   (umask 077; /usr/local/bin/corral genkey | sudo tee /etc/corral/master.key >/dev/null)
+   sudo chown root:corral /etc/corral/master.key
+   sudo chmod 0640 /etc/corral/master.key
+   ```
+4. Create `/etc/corral/corral.env` (`chmod 0640`, `chown root:corral`):
+   ```ini
+   CORRAL_PUBLIC_URL=https://ssh.example.com
+   CORRAL_LISTEN=127.0.0.1:8080
+   CORRAL_DATA_DIR=/var/lib/corral
+   CORRAL_MASTER_KEY_FILE=/etc/corral/master.key
+   CORRAL_TRUSTED_PROXIES=127.0.0.1/32
+   # Optional: restrict reachable SSH networks on a shared gateway
+   # CORRAL_ALLOWED_NETWORKS=10.0.0.0/8,100.64.0.0/10
+   ```
+
+### Systemd Unit Example
+
+Save the following unit file as `/etc/systemd/system/corral.service`:
+
+```ini
+[Unit]
+Description=Corral Web SSH Gateway and Agent Workbench
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=corral
+Group=corral
+EnvironmentFile=/etc/corral/corral.env
+ExecStart=/usr/local/bin/corral serve
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+
+# Filesystem and privilege hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/corral
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Enable and start the service, then read the one-time setup link from the journal:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now corral
+sudo journalctl -u corral -n 50 --no-pager
+```

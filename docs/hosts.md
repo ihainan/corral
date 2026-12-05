@@ -1,0 +1,83 @@
+# Host Requirements and Capabilities
+
+This document specifies what target hosts need for each Corral feature, compares capabilities across `herdr`, `tmux`, and plain shells, and details current `tmux` and environment limitations.
+
+## Host Requirements
+
+Corral does not require software to be pre-installed on target hosts for basic SSH terminal access. Additional features depend on the following host components:
+
+### SSH and SFTP
+
+- **OpenSSH (`sshd`)**: Standard SSH server reachable from the gateway (directly or via a single-hop jump host).
+- **SFTP subsystem**: Required for the file browser, drag-and-drop and pasted file uploads, reading agent JSONL logs when `corrald` is not active, one-click `herdr` installation, and `corrald` installation. Enabled by default in standard OpenSSH installations.
+- **Channel limits (`MaxSessions`)**: Corral caps concurrent SSH `"session"` channels per connection at `CORRAL_SSH_MAX_SESSIONS` (default `9`, leaving 1 slot below OpenSSH's default `MaxSessions 10`). Forwarded channels (`direct-tcpip` and `direct-streamlocal@openssh.com`) do not count against this limit.
+- **Jump hosts**: A host used as a jump host must have a saved credential (not *ask each time*), cannot itself use a jump host, and must allow TCP forwarding (`AllowTcpForwarding yes` in `sshd_config`).
+
+### Operating System and `/proc`
+
+- **Linux with readable `/proc`**: Agent discovery, foreground process verification, working directory detection, background command/subagent tracking, and conversation log correlation read `/proc/<pid>/stat`, `/proc/<pid>/cmdline`, `/proc/<pid>/environ`, `/proc/<pid>/cwd`, `/proc/<pid>/fd`, and `/proc/stat`.
+- **Non-Linux hosts (macOS, BSD)**: Supported for SSH terminals, `tmux` and `herdr` session attach, SFTP file browsing, and port forwarding. Because `/proc/self/stat` is absent (`noproc`), agent discovery and structured conversations are unavailable.
+
+### Terminal Multiplexers
+
+- **`herdr` (recommended for the Agents workbench)**: Requires **`herdr >= 0.9.5`**. Corral connects to `herdr`'s Unix control socket over SSH `direct-streamlocal@openssh.com` (requires `AllowStreamLocalForwarding`, enabled by default in OpenSSH). Corral bundles verified `herdr 0.9.5` binaries for `linux-amd64`, `linux-arm64`, `darwin-amd64`, and `darwin-arm64` for one-click installation without root or host internet access; see [One-Click `herdr` Installation](herdr-install.md).
+- **`tmux`**: Any modern `tmux` binary in `PATH` (`tmux -u` is used). During session discovery, Corral searches `$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH` (and also consults the login shell `PATH` plus common user bin directories during capability checks).
+
+### Remote `python3` and `sqlite3`
+
+Corral uses `python3 -I` (isolated mode) with Python's standard-library `sqlite3` module in read-only mode (`?mode=ro`) on Linux target hosts for several agent workbench features:
+
+- **OpenCode and Devin CLI conversations**: Required to query their SQLite session databases. If `python3` is missing on the host, Corral reports `no_reader` and cannot render OpenCode or Devin conversations.
+- **Session lists, metadata, and search**: Used to list and search past sessions across Codex, Antigravity CLI, OpenCode, and Devin; read Antigravity pane titles and database errors; read Devin model and quota caches; read OpenCode default model configuration; and inspect Codex pane metadata.
+- **Claude Code, Codex, Antigravity CLI, and Pi logs**: Primary conversation logs are JSONL files read over SFTP/exec (or via `corrald`). Installing `python3` (and `python3-sqlite3` on distributions that package it separately) is recommended on all Linux hosts running coding agents.
+
+### Optional Host Helper Daemon (`corrald`)
+
+- **Platforms**: Linux `amd64` and `arm64` only.
+- **Requirements**: Saved host credential, explicit per-host user consent, and OpenSSH Unix socket forwarding (`direct-streamlocal@openssh.com`).
+- **Behavior**: Runs unprivileged under the user's own account (`~/.local/lib/corral/`, socket under `~/.local/state/corral/corrald/<machine-id>/corrald.sock`), provides immediate `herdr` and agent updates, and reduces SSH `"session"` channel pressure. Exits automatically after 10 minutes without a connected gateway.
+
+### Host Experience Tiers
+
+Corral summarizes each host's capabilities into three experience tiers:
+
+| Tier | Criteria |
+|---|---|
+| **Full** | Saved credential + `herdr` installed + `corrald` running |
+| **Standard** | Saved credential + `tmux` or `herdr` installed (without `corrald`) |
+| **Basic** | Plain shell only, *ask each time* password authentication, or unreadable saved credential |
+
+## Session Capability Comparison
+
+Supported coding agents on Linux hosts: **Claude Code** (`claude`), **Codex** (`codex`), **OpenCode** (`opencode`), **Antigravity CLI** (`agy`), **Devin CLI** (`devin`), and **Pi** (`pi`).
+
+| Capability | `herdr` Session | `tmux` Session | Plain Shell |
+|---|---|---|---|
+| Survives browser disconnect (up to `CORRAL_DETACH_TIMEOUT`) | Yes | Yes | Yes |
+| Survives gateway restart with auto-reattach (saved credential) | Yes (restarts stopped sessions on open) | Yes | No (ends when gateway stops) |
+| Appears in Agents list with live per-pane status (`Waiting`, `Working`, `Idle`, `Done`) | Yes (all agent panes across workspaces and tabs) | No (listed only under **Others**, without background status) | No |
+| Parent–child subagent nesting and background task counts | Yes | Active pane only (while open in conversation view) | No |
+| Structured conversation view (turns, tool calls, diffs, search, export) | Yes (any agent pane on Linux) | Active pane only (on Linux, when opened) | No |
+| Direct composer send without stealing terminal focus | Yes (verified foreground process in target pane) | Active pane only (verified foreground process) | No |
+| Permission and question approval cards in conversation view | Yes (rendered and answered directly from the card) | Partial (tool-logged questions appear when viewing the active pane and are answered in the terminal; permission prompts are not in logs so status shows as working) | No |
+| Background Web Push and webhook alerts for waiting/failed agents | Yes (with quick-reply actions on supported platforms) | No (only terminal bell / OSC alerts) | No (only terminal bell / OSC alerts) |
+| Multi-pane / workspace / tab operations (focus, zoom, rename pane, close pane, launch new agent in pane) | Yes | Limited (session rename/kill; launching a new agent creates a separate `tmux` session) | No |
+| Live pane terminal in session dock | Yes | Yes (active pane) | No |
+| `@` file completion base directory | Pane's current working directory | Pane's current working directory | User's home directory (`$HOME`) |
+| Full terminal, SFTP file browser, drag/paste uploads, port forwarding, VS Code, recording, live watching | Yes | Yes | Yes |
+
+## `tmux` Limitations
+
+`tmux` sessions are first-class for persistent terminal access, but they have specific limitations in the Agents workbench compared with `herdr`:
+
+- **No per-pane entries in the Agents list**: The Agents list generates agent rows exclusively from `herdr` pane snapshots. Open `tmux` sessions appear only under **Others**, without live background status polling or waiting-count badges.
+- **Active pane only**: When you open a `tmux` session in the conversation view, Corral queries only the session's currently active pane (`tmux -u display-message -p -t "=<session>:"`). Agents running in unfocused panes or other windows of the same `tmux` session are not inspected until switched into focus.
+- **Default server socket only**: Custom `tmux` sockets (`-L <socket-name>` and `-S <socket-path>`) are not supported. Corral always runs `tmux -u` against the user's default `tmux` server socket.
+- **Session name restrictions**: Only `tmux` session names matching `^[A-Za-z0-9_-]{1,64}$` are listed or attachable. Sessions whose names contain spaces, `.`, `:`, or non-ASCII characters (or exceed 64 characters) are skipped because `tmux` rewrites `.` and `:` in target syntax.
+- **Session list cap**: At most **100** `tmux` sessions (and at most **100** `herdr` sessions) are shown in the host open picker.
+
+## Unsupported Scenarios
+
+- **Coding agents inside a second-hop SSH session**: If you run `ssh other-host` inside a `herdr` or `tmux` pane and launch a coding agent on `other-host`, the agent process and its session logs live on `other-host`, not in the connected host's `/proc`. Corral cannot discover the agent or read its conversation. To use the Agents workbench on `other-host`, add `other-host` in Corral using Corral's single-hop jump host setting instead.
+- **Coding agents inside `docker exec` or containers**: Agents launched inside containers via `docker exec`, `podman exec`, or `kubectl exec` run in isolated PID and filesystem namespaces whose `/proc` entries, pane TTYs, and log paths cannot be correlated with the host's multiplexer panes.
+- **Agent workbench on non-Linux hosts**: macOS and BSD hosts lack Linux `/proc` (`/proc/self/stat`) and are limited to terminal, multiplexer attach, SFTP file browser, and port forwarding features.
