@@ -17,12 +17,13 @@ import { Avatar } from '../components/Avatar'
 import { Confirm, Dialog, Field, LoadError, useToast } from '../components/ui'
 import { Switch } from '../components/SettingsControls'
 import {
+  adminEndSessionCopy,
+  adminSessionModeText,
   auditAction,
   auditDetail,
   auditTarget,
   formatPolicyDuration,
   sessionHosts,
-  sessionModeKey,
   shortDateTime,
   userAuthMethodsText,
   whenText,
@@ -356,7 +357,10 @@ export function SecurityPolicyRows({
             </span>
             {!policy.require_totp && !policy.current_admin_can_require_totp && (
               <span className="admin-security-warn" role="status">
-                {t('admin.security.requireTotpSelfNeed')}
+                <span>{t('admin.security.requireTotpSelfNeed')}</span>{' '}
+                <AppLink className="link-btn admin-security-link" href="/settings/account">
+                  {t('admin.security.requireTotpOpenSettings')}
+                </AppLink>
               </span>
             )}
           </>
@@ -486,7 +490,10 @@ export function SecurityPolicyPanel({
               </p>
               {!policy.require_totp && !policy.current_admin_can_require_totp && (
                 <p className="admin-security-warn" role="status">
-                  {t('admin.security.requireTotpSelfNeed')}
+                  <span>{t('admin.security.requireTotpSelfNeed')}</span>{' '}
+                  <AppLink className="link-btn admin-security-link" href="/settings/account">
+                    {t('admin.security.requireTotpOpenSettings')}
+                  </AppLink>
                 </p>
               )}
             </div>
@@ -699,7 +706,7 @@ export function UserDetailAside({
                   <li className="admin-card" key={s.id}>
                     <div className="admin-card-top">
                       <span className="admin-card-title">{s.host_name}</span>
-                      <span className="admin-badge">{t(sessionModeKey(s.persistence))}</span>
+                      <span className="admin-badge">{adminSessionModeText(s)}</span>
                     </div>
                     <dl className="admin-card-meta">
                       <div>
@@ -800,16 +807,13 @@ export function AdminUserDetailPage({ id }: { id: number }) {
     load()
   }, [load])
 
-  const confirmEndSession = (s: AdminSession) =>
+  const confirmEndSession = (s: AdminSession) => {
+    const copy = adminEndSessionCopy(s)
     setDialog(
       <Confirm
-        title={t('admin.sessions.endConfirmTitle')}
-        body={t('admin.sessions.endConfirmBody', {
-          user: s.user_display_name || s.username,
-          host: s.host_name,
-          mode: t(sessionModeKey(s.persistence)),
-        })}
-        confirm={t('admin.sessions.end')}
+        title={copy.title}
+        body={copy.body}
+        confirm={copy.confirmLabel}
         danger
         onClose={() => setDialog(null)}
         onConfirm={async () => {
@@ -819,6 +823,7 @@ export function AdminUserDetailPage({ id }: { id: number }) {
         }}
       />,
     )
+  }
 
   const openDelete = () => {
     if (!detail) return
@@ -943,7 +948,7 @@ export function AdminUserDetailPage({ id }: { id: number }) {
                     {detail.sessions.map((s) => (
                       <tr key={s.id}>
                         <td title={s.host_name}>{s.host_name}</td>
-                        <td className="desk-dim">{t(sessionModeKey(s.persistence))}</td>
+                        <td className="desk-dim" title={adminSessionModeText(s)}>{adminSessionModeText(s)}</td>
                         <td className="tnum desk-dim" title={new Date(s.created_at * 1000).toLocaleString()}>{whenText(s.created_at)}</td>
                         <td className="tnum desk-dim" title={new Date(s.last_activity_at * 1000).toLocaleString()}>{whenText(s.last_activity_at)}</td>
                         <td className="admin-col-action">
@@ -960,7 +965,7 @@ export function AdminUserDetailPage({ id }: { id: number }) {
                     <li className="admin-card" key={s.id}>
                       <div className="admin-card-top">
                         <span className="admin-card-title">{s.host_name}</span>
-                        <span className="admin-badge">{t(sessionModeKey(s.persistence))}</span>
+                        <span className="admin-badge">{adminSessionModeText(s)}</span>
                       </div>
                       <dl className="admin-card-meta">
                         <div>

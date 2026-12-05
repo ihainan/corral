@@ -144,7 +144,7 @@ func TestAdminOnlineSessionsMetadataAndEnd(t *testing.T) {
 	allowed := map[string]bool{
 		"id": true, "user_id": true, "username": true, "user_display_name": true,
 		"user_avatar_at": true, "host_name": true, "persistence": true,
-		"created_at": true, "last_activity_at": true,
+		"mux_session": true, "created_at": true, "last_activity_at": true,
 	}
 	for k := range list[0] {
 		if !allowed[k] {
@@ -1015,4 +1015,117 @@ func TestAdminAuditExportWriteFailureLogsError(t *testing.T) {
 			t.Fatalf("expected error log containing %q, got: %s", want, logged)
 		}
 	}
+}
+
+func TestAdminSessionsMuxMetadata(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	bob := h.member(admin, "bob")
+	bobUser, err := h.store.UserByName(context.Background(), "bob")
+	if err != nil {
+		t.Fatalf("lookup bob: %v", err)
+	}
+	fx := fakeMuxEndHost(t, h, bob)
+
+	cases := []struct {
+		name            string
+		open            map[string]any
+		wantPersistence string
+		wantMuxSession  string
+	}{
+		{
+			name:            "tmux named",
+			open:            map[string]any{"kind": "tmux", "name": "work"},
+			wantPersistence: "tmux",
+			wantMuxSession:  "work",
+		},
+		{
+			name:            "herdr named",
+			open:            map[string]any{"kind": "herdr", "name": "lab"},
+			wantPersistence: "herdr",
+			wantMuxSession:  "lab",
+		},
+		{
+			name:            "herdr default",
+			open:            map[string]any{"kind": "herdr"},
+			wantPersistence: "herdr",
+			wantMuxSession:  "",
+		},
+		{
+			name:            "plain shell",
+			open:            map[string]any{"kind": "shell"},
+			wantPersistence: "none",
+			wantMuxSession:  "",
+		},
+	}
+
+	ids := make(map[string]struct {
+		wantPersistence string
+		wantMuxSession  string
+		caseName        string
+	}, len(cases))
+
+	for _, tc := range cases {
+		r := bob.do("POST", "/api/sessions", map[string]any{
+			"host_id": fx.hostID,
+			"open":    tc.open,
+		})
+		mustStatus(t, r, 201, "bob open "+tc.name)
+		sid := r.json()["id"].(string)
+		ids[sid] = struct {
+			wantPersistence string
+			wantMuxSession  string
+			caseName        string
+		}{tc.wantPersistence, tc.wantMuxSession, tc.name}
+	}
+
+	checkList := func(label string, list []map[string]any) {
+		t.Helper()
+		if len(list) != len(cases) {
+			t.Fatalf("%s: expected %d sessions, got %d", label, len(cases), len(list))
+		}
+		seen := 0
+		for _, item := range list {
+			sid, _ := item["id"].(string)
+			want, ok := ids[sid]
+			if !ok {
+				t.Fatalf("%s: unexpected session id %q", label, sid)
+			}
+			seen++
+			if got := item["persistence"]; got != want.wantPersistence {
+				t.Errorf("%s [%s]: persistence = %v, want %q", label, want.caseName, got, want.wantPersistence)
+			}
+			rawMux, hasMux := item["mux_session"]
+			if want.wantMuxSession == "" {
+				if hasMux && rawMux != "" {
+					t.Errorf("%s [%s]: mux_session = %v, want omitted/empty", label, want.caseName, rawMux)
+				}
+			} else if rawMux != want.wantMuxSession {
+				t.Errorf("%s [%s]: mux_session = %v, want %q", label, want.caseName, rawMux, want.wantMuxSession)
+			}
+		}
+		if seen != len(cases) {
+			t.Fatalf("%s: matched %d sessions, want %d", label, seen, len(cases))
+		}
+	}
+
+	// Verify GET /api/admin/sessions
+	r := admin.do("GET", "/api/admin/sessions", nil)
+	mustStatus(t, r, 200, "admin list sessions")
+	var list []map[string]any
+	if err := json.Unmarshal(r.Body, &list); err != nil {
+		t.Fatalf("decode sessions: %v", err)
+	}
+	checkList("GET /api/admin/sessions", list)
+
+	// Verify GET /api/admin/users/:id sessions
+	r = admin.do("GET", "/api/admin/users/"+strconv.FormatInt(bobUser.ID, 10), nil)
+	mustStatus(t, r, 200, "admin get user detail")
+	var detail struct {
+		Sessions []map[string]any `json:"sessions"`
+	}
+	if err := json.Unmarshal(r.Body, &detail); err != nil {
+		t.Fatalf("decode user detail: %v", err)
+	}
+	checkList("GET /api/admin/users/:id", detail.Sessions)
 }

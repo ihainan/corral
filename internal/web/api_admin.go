@@ -26,6 +26,7 @@ type adminSessionView struct {
 	UserAvatarAt    int64  `json:"user_avatar_at,omitempty"`
 	HostName        string `json:"host_name"`
 	Persistence     string `json:"persistence"` // "none", "tmux", "herdr"
+	MuxSession      string `json:"mux_session,omitempty"`
 	CreatedAt       int64  `json:"created_at"`
 	LastActivityAt  int64  `json:"last_activity_at"`
 }
@@ -43,15 +44,19 @@ func (s *Server) apiAdminListSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]adminSessionView, 0, len(running))
 	for _, sess := range running {
-		persistence, _ := sess.MuxSnapshot()
+		persistence, muxName := sess.MuxSnapshot()
 		if persistence == "" {
 			persistence = store.PersistNone
+		}
+		if persistence == store.PersistNone {
+			muxName = ""
 		}
 		v := adminSessionView{
 			ID:             sess.ID,
 			UserID:         sess.OwnerID,
 			HostName:       sess.HostName,
 			Persistence:    persistence,
+			MuxSession:     muxName,
 			CreatedAt:      sess.Created.Unix(),
 			LastActivityAt: sess.LastActivityAt(),
 		}

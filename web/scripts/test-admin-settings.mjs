@@ -109,7 +109,7 @@ const ALL_KEYS = [
     assert.ok(!val.includes('!'), `en key ${k} must not contain exclamation marks: ${val}`)
   }
   assert.equal(i18n.t('nav.systemSettings'), 'System settings')
-  assert.equal(pageText.auditAction('settings.update'), 'Update system setting')
+  assert.equal(pageText.auditAction('settings.update'), 'Updated system setting')
   assert.equal(pageText.auditAction('settings.reset'), 'Reset system setting')
 }
 

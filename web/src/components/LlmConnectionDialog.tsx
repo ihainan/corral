@@ -51,6 +51,8 @@ export interface LlmConnectionDialogProps {
   locks?: LlmConnectionLocks
   allowEmptyClear?: boolean
   canClearKey?: boolean
+  saveLabel?: string
+  immediateNote?: string
   onSave: (val: LlmConnectionValue) => Promise<void>
   onTest: (val: LlmConnectionValue) => Promise<LlmConnectionTestResult>
   onFetchModels: (val: { baseUrl: string; apiKey: string; signal?: AbortSignal }) => Promise<string[]>
@@ -72,6 +74,8 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
     locks,
     allowEmptyClear = false,
     canClearKey = false,
+    saveLabel,
+    immediateNote,
     onSave,
     onTest,
     onFetchModels,
@@ -688,6 +692,9 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
               {formError}
             </p>
           )}
+          {immediateNote && (
+            <p className="hint llm-conn-immediate-note">{immediateNote}</p>
+          )}
         </div>
 
         <div className="dlg-foot llm-conn-foot">
@@ -704,7 +711,7 @@ export function LlmConnectionDialog(props: LlmConnectionDialogProps) {
             {t('common.cancel')}
           </button>
           <button type="submit" className="btn btn-primary" disabled={!canSave}>
-            {t(saving ? 'common.saving' : 'common.save')}
+            {saving ? t('common.saving') : (saveLabel ?? t('common.save'))}
           </button>
         </div>
       </form>
