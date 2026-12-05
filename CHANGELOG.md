@@ -16,6 +16,7 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 - Added browser-based agent launching and resuming with a remote folder picker, git worktree creation, provider icons, and persisted per-host model choices.
 - Added the **Subscriptions** overview page tracking usage across Claude Code, Antigravity CLI (on-demand with a 15-minute per-host cooldown), Codex (passive rollout log reads), Devin CLI, and OpenCode.
 - Added an optional Linux host helper daemon (`corrald`, `linux/amd64` and `linux/arm64`) installed per host with explicit user consent against a verified capability manifest, serving live `herdr`/agent updates and log reads over SSH-forwarded Unix sockets while reducing SSH session channel usage.
+- Added per-pane agent discovery for `tmux` sessions: agents in every pane of an open `tmux` session, not only the active one, appear in the Agents list with their own status, conversation, approval cards, and notifications. Discovery uses read-only `tmux` queries and is bound to the `tmux` server and `#{session_id}`, so a restarted server or a reused session number is never mistaken for the original session.
 
 #### Conversations
 - Added structured conversation rendering from each agent's native logs (JSONL and read-only SQLite) with formatted Markdown answers, collapsed tool calls per turn, per-turn file-change summaries and inline diffs, turn navigation, in-thread search, image chip previews, and Markdown export.
@@ -31,6 +32,8 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 - Added sandboxed HTML and SVG file previews in the SFTP file browser.
 - Added PWA keyboard shortcuts (`⌘T` / `Ctrl+Shift+T`, `⌘1`–`⌘9`, `⌘⇧[` / `⌘⇧]`) and expanded the Ctrl shortcut panel (`herdr` workspace/pane actions, `Ctrl+\`, Claude Code and Codex shortcuts).
 - Added multi-domain support (`CORRAL_EXTRA_URLS`) for accessing the same gateway over additional origins.
+- Added `Ctrl+Shift+C` to copy the terminal selection on Linux and Windows (`Ctrl+C` still sends an interrupt).
+- The `tmux` shortcut panel now sends the session's actual prefix key (for example `C-a`), falling back to `C-b` when it cannot be read.
 
 #### Voice input
 - Added server-side speech-to-text voice dictation in both the agent conversation composer and terminal composer (`/api/speech/transcribe`), supporting 16 kHz mono PCM16 WAV uploads up to 120 seconds / 4 MiB.
@@ -46,6 +49,9 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 - Added administrator security policies (`require_totp` for password logins and `forbid_saved_password` for hosts), live online session inspection and termination, user detail pages, sign-out-all, invitation link revocation, and streamed audit log export.
 - Added master key rotation via `CORRAL_MASTER_KEY_PREVIOUS` / `CORRAL_MASTER_KEY_PREVIOUS_FILE` and the `corral rekey` subcommand, plus non-blocking startup secret auditing.
 - Added user account avatars displayed in the navigation rail and account menu.
+- Added `corral backup <dest-file>`, which writes a consistent online SQLite backup with `0600` permissions and refuses to overwrite an existing file. The master key is not included and must be backed up separately.
+- Added a Docker `HEALTHCHECK` that probes `/healthz` on the address in `CORRAL_LISTEN`.
+- Release tarballs now include `corrald` (both architectures, with its capability manifest) and the verified `herdr` binaries; a standalone `corral` binary finds them next to itself, including when started through a symlink.
 
 ### Changed
 
@@ -54,10 +60,14 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 - Improved trackpad and touch scrolling inside mouse-tracking terminal applications (Claude Code fullscreen, `herdr`, `tmux`, `vim`) to report per line rather than throttled fractions, with iOS-style touch deceleration directed to the pane under the finger.
 - Bound `tmux` session operations (rename, inspect, end) to the immutable `tmux` `#{session_id}` to prevent acting on a renamed or replaced session.
 - Raised default SSH channel concurrency protection via configurable `CORRAL_SSH_MAX_SESSIONS` (default `9`) and added `corral.lock` exclusive file locking on `CORRAL_DATA_DIR`.
+- A device that only opens, reconnects to, or refocuses a shared terminal no longer resizes it. Typing on a device, or choosing **Use this device's size**, makes it control the size; when the controlling device disconnects, the size returns to the most recent remaining viewer immediately.
 
 #### Phone and tablet
 - Reorganized personal **Settings** into grouped subpages with provider presets and mobile-first navigation, expanding touch targets to 44 px and improving narrow-viewport layouts across Hosts, Agents, Admin, and voice/notification dialogs.
 - Improved mobile composer behavior, Enter-key row sizing, and keyboard/sheet focus handling across iOS and Android browsers.
+- Moved thinking-translation settings into their own subpage under **Settings → Chat**, matching voice input; the entry row shows whether translation is off or which display mode is in use.
+- Server error messages are now in English; the web interface shows localized text by error code.
+- Corral refuses to start on a database whose schema is newer than the running version, instead of writing to it after a downgrade.
 
 #### Notifications
 - Unified waiting, error, completion, and subagent alert wording and bilingual titles across Web Push, webhooks, and in-page alert cards, capping Web Push plaintext payloads at 3,000 bytes so encrypted payloads stay within the 4,096-byte push service limit.
