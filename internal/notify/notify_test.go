@@ -1385,13 +1385,13 @@ func TestAllSkippedDoneDoesNotConsumeQuotaOrBlockFailed(t *testing.T) {
 	}
 }
 
-func TestPushRejectedLogIncludesBodySnippetAndNoSecrets(t *testing.T) {
+func TestPushRejectedLogRecordsStatusAndReasonWithoutUpstreamBody(t *testing.T) {
 	ctx := context.Background()
-	longErr := "VapidPkHashMismatch:\nsecond-line\r\n" + strings.Repeat("Z", 400)
+	upstreamBody := "VapidPkHashMismatch:\nsecond-line\r\nechoed-sub-secret-xyz\n" + strings.Repeat("Z", 400)
 	doneCh := make(chan struct{}, 1)
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
-		_, _ = io.WriteString(w, longErr)
+		_, _ = io.WriteString(w, upstreamBody)
 		select {
 		case doneCh <- struct{}{}:
 		default:
@@ -1476,23 +1476,32 @@ func TestPushRejectedLogIncludesBodySnippetAndNoSecrets(t *testing.T) {
 		`msg="push: rejected"`,
 		fmt.Sprintf("user=%d", u.ID),
 		"status=400",
+		"reason=client_error",
 		"kind=needs",
 		"payload_bytes=",
 		"topic=herdr-12345678-w1-p1",
-		"VapidPkHashMismatch: second-line",
 	} {
 		if !strings.Contains(line, want) {
 			t.Fatalf("rejected log missing %q:\n%s", want, line)
 		}
 	}
-	// Response body snippet is capped at 300 bytes (400 'Z's cannot all appear).
-	if strings.Contains(line, strings.Repeat("Z", 301)) {
-		t.Fatalf("rejected log body exceeded 300 bytes:\n%s", line)
-	}
-	// Must never leak endpoint, subscription keys, VAPID private key, or payload text.
-	for _, forbidden := range []string{ep, "secret-token-xyz", sub.P256dh, sub.Auth, n.vapidPrivate, secretTitle, secretBody} {
+	// Must NEVER log upstream response body, endpoint, subscription keys, VAPID private key, or payload text.
+	for _, forbidden := range []string{
+		"body=",
+		"VapidPkHashMismatch",
+		"second-line",
+		"echoed-sub-secret-xyz",
+		"ZZZZ",
+		ep,
+		"secret-token-xyz",
+		sub.P256dh,
+		sub.Auth,
+		n.vapidPrivate,
+		secretTitle,
+		secretBody,
+	} {
 		if forbidden != "" && strings.Contains(line, forbidden) {
-			t.Fatalf("rejected log leaked sensitive value %q:\n%s", forbidden, line)
+			t.Fatalf("rejected log leaked forbidden content %q:\n%s", forbidden, line)
 		}
 	}
 }

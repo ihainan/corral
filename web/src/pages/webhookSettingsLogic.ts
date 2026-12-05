@@ -134,8 +134,8 @@ export interface WebhookConfigResponse {
   masked_url: string
   server_url: string
   chat_id: string
-  topic: string
   has_url: boolean
+  has_topic: boolean
   has_secret: boolean
   legacy: boolean
   version?: number
@@ -192,7 +192,7 @@ export function createInitialWebhookForm(saved: WebhookConfigResponse | null): W
           : '',
     botToken: '',
     chatId: ch === 'telegram' ? saved?.chat_id || '' : '',
-    topic: ch === 'ntfy' ? saved?.topic || '' : '',
+    topic: '',
     accessToken: '',
   }
 }
@@ -476,19 +476,27 @@ export function validateAndBuildWebhookPayload(
     if (!keepHiddenServer && (!isValidHttpUrl(serverUrl) || serverUrl.includes('?') || serverUrl.includes('#'))) {
       return { ok: false, errorCode: 'bad_request', error: t('push.webhookInvalid') }
     }
+    const savedServer = saved?.server_url ? normalizeBaseUrl(saved.server_url, DEFAULT_NTFY_SERVER_URL) : ''
+    const serverChanged = keepHiddenServer ? false : !sameSaved || serverUrl !== savedServer
+    const hadTopic = Boolean(sameSaved && saved?.has_topic)
     const topic = form.topic.trim()
-    if (!isValidNtfyTopic(topic)) {
+    if (!topic) {
+      if (sameSaved && hadTopic && serverChanged) {
+        return { ok: false, errorCode: 'api_key_required', error: t('push.channel.ntfyTopicRequired') }
+      }
+      if (!sameSaved || !hadTopic) {
+        return { ok: false, errorCode: 'bad_request', error: t('push.channel.ntfyTopicInvalid') }
+      }
+    } else if (!isValidNtfyTopic(topic)) {
       return { ok: false, errorCode: 'bad_request', error: t('push.channel.ntfyTopicInvalid') }
     }
     const accessToken = form.accessToken.trim()
-    const savedServer = saved?.server_url ? normalizeBaseUrl(saved.server_url, DEFAULT_NTFY_SERVER_URL) : ''
-    const serverChanged = keepHiddenServer ? false : !sameSaved || serverUrl !== savedServer
-    const endpointChanged = serverChanged || topic !== (saved?.topic || '')
+    const endpointChanged = serverChanged || Boolean(topic)
     if (sameSaved && hadSecret && endpointChanged && !accessToken && !form.clearSecret) {
       return { ok: false, errorCode: 'api_key_required', error: t('push.webhookSecretRequired') }
     }
     if (!keepHiddenServer) {
-      const finalUrl = `${serverUrl}/${encodeURIComponent(topic)}`
+      const finalUrl = `${serverUrl}/${encodeURIComponent(topic || 'topic')}`
       const originOk = matchesAllowedWebhookOrigin(finalUrl, origins)
       const defaultBlocked =
         serverUrl.toLowerCase() === DEFAULT_NTFY_SERVER_URL &&
@@ -507,10 +515,10 @@ export function validateAndBuildWebhookPayload(
     }
     const payload: WebhookSavePayload = {
       channel: 'ntfy',
-      topic,
       ...versionField,
     }
     if (!keepHiddenServer) payload.server_url = serverUrl
+    if (topic) payload.topic = topic
     if (accessToken) payload.access_token = accessToken
     else if (form.clearSecret) payload.clear_secret = true
     return { ok: true, payload }
@@ -554,6 +562,13 @@ export function validateAndBuildWebhookPayload(
     else if (form.clearSecret) payload.clear_secret = true
   }
   return { ok: true, payload }
+}
+
+export function buildWebhookDeletePayload(saved: WebhookConfigResponse | null): { version: number } | undefined {
+  if (saved && typeof saved.version === 'number') {
+    return { version: saved.version }
+  }
+  return undefined
 }
 
 export function formatWebhookChannelLabel(channel: string): string {

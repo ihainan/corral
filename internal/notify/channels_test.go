@@ -3,6 +3,7 @@ package notify
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"html"
 	"io"
@@ -11,6 +12,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -39,6 +42,7 @@ func saveSealedWebhook(t *testing.T, st *store.Store, v *vault.Vault, userID int
 		URL:         target.URL,
 		SignSecret:  target.SignSecret,
 		BotToken:    target.BotToken,
+		Topic:       target.Topic,
 		AccessToken: target.AccessToken,
 	}
 	rawSec, err := json.Marshal(sec)
@@ -55,7 +59,7 @@ func saveSealedWebhook(t *testing.T, st *store.Store, v *vault.Vault, userID int
 		DisplayURL:          MaskWebhookURL(target.Channel, target.URL, target.Topic),
 		EndpointFingerprint: v.Fingerprint(WebhookEndpointFingerprintPurpose, WebhookEndpointFingerprintInput(target.Channel, target.URL, target.Topic)),
 		ChatID:              target.ChatID,
-		Topic:               target.Topic,
+		HasTopic:            strings.TrimSpace(target.Topic) != "",
 		HasSecret:           target.SignSecret != "" || target.BotToken != "" || target.AccessToken != "",
 		Ciphertext:          sealed.Ciphertext,
 		WrappedKey:          sealed.WrappedKey,
@@ -854,6 +858,106 @@ func TestMigrateWebhookConfigsIdempotentAndBackfills(t *testing.T) {
 	}
 	if !vRot.IsCurrentFingerprint(cfgRot.EndpointFingerprint) {
 		t.Fatalf("expected endpoint_fingerprint re-MACed to rotated key, got %q", cfgRot.EndpointFingerprint)
+	}
+}
+
+func TestMigrateWebhookConfigsVacuumsAndScrubsPlaintextBytes(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	v := newTestVault(t)
+
+	u, err := st.CreateUser(ctx, "alice", "Alice", "x", store.RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secretMarker := "LEGACY_WEBHOOK_SECRET_TOKEN_77665544"
+	legacyURL := "https://hooks.example.com/private/" + secretMarker + "?sig=" + secretMarker
+	if err := st.SaveUserSettings(ctx, u.ID, `{"theme":"dark","webhook":"`+legacyURL+`"}`); err != nil {
+		t.Fatal(err)
+	}
+
+	readDBBytes := func() []byte {
+		var buf bytes.Buffer
+		for _, name := range []string{"corral.db", "corral.db-wal"} {
+			if data, err := os.ReadFile(filepath.Join(dir, name)); err == nil {
+				buf.Write(data)
+			}
+		}
+		return buf.Bytes()
+	}
+
+	// Confirm the legacy plaintext URL is actually present on disk before migration.
+	if !bytes.Contains(readDBBytes(), []byte(secretMarker)) {
+		t.Fatal("expected legacy plaintext webhook marker to exist in SQLite files before migration")
+	}
+
+	// Run migration: must migrate, clear legacy field, and VACUUM + checkpoint WAL.
+	if err := MigrateWebhookConfigs(ctx, st, v, nil); err != nil {
+		t.Fatalf("MigrateWebhookConfigs: %v", err)
+	}
+
+	// Verify zero occurrences of the legacy plaintext URL remain in corral.db or corral.db-wal.
+	if bytes.Contains(readDBBytes(), []byte(secretMarker)) {
+		t.Fatal("legacy plaintext webhook bytes still present in SQLite files after migration + VACUUM")
+	}
+
+	// Verify VACUUM does NOT run when there are no legacy webhooks to migrate or clean.
+	// Create free pages by writing and shrinking a large app_settings value, then check freelist_count.
+	bigVal := strings.Repeat("A", 32*1024)
+	if err := st.SetAppSetting(ctx, "vacuum_probe", bigVal); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetAppSetting(ctx, "vacuum_probe", "small"); err != nil {
+		t.Fatal(err)
+	}
+	// Checkpoint so freelist_count is visible to a read connection too.
+	rawDB, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "corral.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+	var freeBefore int
+	if err := rawDB.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&freeBefore); err != nil {
+		t.Fatal(err)
+	}
+	if freeBefore == 0 {
+		// Force checkpoint via a fresh app setting write/read or skip only if SQLite didn't create free pages yet.
+		// In WAL mode, checkpointing flushes the freed overflow pages into the main DB header.
+		_, _ = rawDB.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`)
+		if err := rawDB.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&freeBefore); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if freeBefore <= 0 {
+		t.Fatalf("expected non-zero freelist_count before no-op migration, got %d", freeBefore)
+	}
+	if err := MigrateWebhookConfigs(ctx, st, v, nil); err != nil {
+		t.Fatalf("no-op MigrateWebhookConfigs: %v", err)
+	}
+	var freeAfterNoOp int
+	if err := rawDB.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&freeAfterNoOp); err != nil {
+		t.Fatal(err)
+	}
+	if freeAfterNoOp != freeBefore {
+		t.Fatalf("expected VACUUM not to run on no-op migration (freelist_count changed from %d to %d)", freeBefore, freeAfterNoOp)
+	}
+
+	// Verify cleanup-only path (user already has encrypted config, plus a stale legacy webhook field)
+	// ALSO triggers VACUUM and scrubs the stale plaintext bytes from disk.
+	staleMarker := "STALE_LEGACY_CLEANUP_ONLY_991122"
+	if err := st.SaveUserSettings(ctx, u.ID, `{"theme":"dark","webhook":"https://stale.example/`+staleMarker+`"}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := MigrateWebhookConfigs(ctx, st, v, nil); err != nil {
+		t.Fatalf("cleanup-only MigrateWebhookConfigs: %v", err)
+	}
+	if bytes.Contains(readDBBytes(), []byte(staleMarker)) {
+		t.Fatal("stale legacy plaintext webhook bytes remained on disk after cleanup-only migration + VACUUM")
 	}
 }
 

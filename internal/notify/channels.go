@@ -93,6 +93,7 @@ type WebhookSecrets struct {
 	URL         string `json:"url,omitempty"`
 	SignSecret  string `json:"sign_secret,omitempty"`
 	BotToken    string `json:"bot_token,omitempty"`
+	Topic       string `json:"topic,omitempty"`
 	AccessToken string `json:"access_token,omitempty"`
 }
 
@@ -296,14 +297,43 @@ func canonicalizeFingerprintURL(raw string, trimTrailingSlash bool) string {
 	return out
 }
 
+// WebhookServerURLSame reports whether two server base URLs for a channel
+// (e.g. telegram or ntfy) refer to the same canonical base URL.
+func WebhookServerURLSame(channel, rawA, rawB string) bool {
+	ch := NormalizeChannel(channel)
+	a, b := strings.TrimSpace(rawA), strings.TrimSpace(rawB)
+	switch ch {
+	case ChannelTelegram:
+		if a == "" {
+			a = DefaultTelegramBaseURL
+		}
+		if b == "" {
+			b = DefaultTelegramBaseURL
+		}
+		return canonicalizeFingerprintURL(a, true) == canonicalizeFingerprintURL(b, true)
+	case ChannelNtfy:
+		if a == "" {
+			a = DefaultNtfyBaseURL
+		}
+		if b == "" {
+			b = DefaultNtfyBaseURL
+		}
+		return canonicalizeFingerprintURL(a, true) == canonicalizeFingerprintURL(b, true)
+	default:
+		return canonicalizeFingerprintURL(a, false) == canonicalizeFingerprintURL(b, false)
+	}
+}
+
 // MigrateWebhookConfigs runs idempotently at startup (once Vault is available)
 // to:
 //  1. Atomically migrate any legacy plaintext user_settings.data.webhook URLs
 //     into vault-sealed user_webhook_config rows (channel "generic") and remove
-//     the plaintext field from user_settings.data.
+//     the plaintext field from user_settings.data. If at least one row was
+//     migrated or cleaned, VACUUM + WAL checkpoint(TRUNCATE) is executed once
+//     so old plaintext bytes do not remain in SQLite free pages or WAL frames.
 //  2. Backfill origin-only display_url and current-key HMAC endpoint_fingerprint
-//     on existing user_webhook_config rows (for example after migration 0042 or
-//     master-key rotation).
+//     on existing user_webhook_config rows (for example after master-key
+//     rotation).
 func MigrateWebhookConfigs(ctx context.Context, st *store.Store, v *vault.Vault, log *slog.Logger) error {
 	if st == nil || v == nil {
 		return nil
@@ -316,8 +346,9 @@ func MigrateWebhookConfigs(ctx context.Context, st *store.Store, v *vault.Vault,
 	if err != nil {
 		return fmt.Errorf("list legacy webhook settings: %w", err)
 	}
+	cleanedCount := 0
 	for _, uid := range uids {
-		migrated, err := st.MigrateLegacyWebhookForUser(ctx, uid, func(rawURL string) (*store.WebhookConfig, error) {
+		migrated, cleaned, err := st.MigrateLegacyWebhookForUser(ctx, uid, func(rawURL string) (*store.WebhookConfig, error) {
 			raw, err := json.Marshal(WebhookSecrets{URL: rawURL})
 			if err != nil {
 				return nil, err
@@ -341,9 +372,18 @@ func MigrateWebhookConfigs(ctx context.Context, st *store.Store, v *vault.Vault,
 		if err != nil {
 			return fmt.Errorf("migrate legacy webhook for user %d: %w", uid, err)
 		}
+		if cleaned {
+			cleanedCount++
+		}
 		if migrated {
 			log.Info("migrated legacy plaintext webhook to encrypted channel config", "user", uid)
 		}
+	}
+	if cleanedCount > 0 {
+		if err := st.Vacuum(ctx); err != nil {
+			return fmt.Errorf("vacuum after legacy webhook migration: %w", err)
+		}
+		log.Info("vacuumed database after cleaning legacy plaintext webhooks", "count", cleanedCount)
 	}
 
 	// 2. Backfill/sanitize display_url and endpoint_fingerprint for existing rows.
@@ -377,8 +417,8 @@ func MigrateWebhookConfigs(ctx context.Context, st *store.Store, v *vault.Vault,
 			continue
 		}
 		ch := NormalizeChannel(cfg.Channel)
-		safeDisplay := MaskWebhookURL(ch, sec.URL, cfg.Topic)
-		fp := v.Fingerprint(WebhookEndpointFingerprintPurpose, WebhookEndpointFingerprintInput(ch, sec.URL, cfg.Topic))
+		safeDisplay := MaskWebhookURL(ch, sec.URL, sec.Topic)
+		fp := v.Fingerprint(WebhookEndpointFingerprintPurpose, WebhookEndpointFingerprintInput(ch, sec.URL, sec.Topic))
 		if err := st.UpdateWebhookMetadata(ctx, cfg.UserID, safeDisplay, fp, cfg.Version); err != nil {
 			return fmt.Errorf("update webhook metadata for user %d: %w", cfg.UserID, err)
 		}

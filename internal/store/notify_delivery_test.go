@@ -71,15 +71,15 @@ func TestWebhookConfigCRUDAndRekey(t *testing.T) {
 
 	// Keep-secret update succeeds when snapshot & version match, bumps version, and preserves ciphertext.
 	got.DisplayURL = "https://oapi.dingtalk.com/••••"
-	if err := st.SaveWebhookConfigKeepSecret(ctx, got, "dingtalk", cfg.EndpointFingerprint, true, 1); err != nil {
+	if err := st.SaveWebhookConfigKeepSecret(ctx, got, "dingtalk", cfg.EndpointFingerprint, false, true, 1); err != nil {
 		t.Fatalf("SaveWebhookConfigKeepSecret failed: %v", err)
 	}
 	// Stale version 1 must now conflict.
-	if err := st.SaveWebhookConfigKeepSecret(ctx, got, "dingtalk", cfg.EndpointFingerprint, true, 1); !errors.Is(err, ErrConflict) {
+	if err := st.SaveWebhookConfigKeepSecret(ctx, got, "dingtalk", cfg.EndpointFingerprint, false, true, 1); !errors.Is(err, ErrConflict) {
 		t.Fatalf("expected ErrConflict for stale version, got %v", err)
 	}
 	// Conflict when expected fingerprint does not match even with current version 2.
-	if err := st.SaveWebhookConfigKeepSecret(ctx, got, "dingtalk", "v1:kid1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", true, 2); !errors.Is(err, ErrConflict) {
+	if err := st.SaveWebhookConfigKeepSecret(ctx, got, "dingtalk", "v1:kid1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", false, true, 2); !errors.Is(err, ErrConflict) {
 		t.Fatalf("expected ErrConflict for mismatched fingerprint, got %v", err)
 	}
 
@@ -113,23 +113,31 @@ func TestWebhookConfigCRUDAndRekey(t *testing.T) {
 		t.Fatalf("after rekey = %+v", afterRekey)
 	}
 
+	// Versioned delete rejects stale version 1 and version 0 while row has version 2.
+	if err := st.DeleteWebhookConfigVersioned(ctx, u.ID, 1); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict for stale delete version 1, got %v", err)
+	}
+	if err := st.DeleteWebhookConfigVersioned(ctx, u.ID, 0); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict for delete version 0 when row exists, got %v", err)
+	}
+
 	// Delete rolls back completely if clearing legacy user_settings fails (malformed JSON).
 	if err := st.SaveUserSettings(ctx, u.ID, "{corrupt-json"); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.DeleteWebhookConfig(ctx, u.ID); err == nil {
-		t.Fatal("expected DeleteWebhookConfig to fail when user_settings JSON is corrupt")
+	if err := st.DeleteWebhookConfigVersioned(ctx, u.ID, 2); err == nil {
+		t.Fatal("expected DeleteWebhookConfigVersioned to fail when user_settings JSON is corrupt")
 	}
 	stillThere, err := st.WebhookConfigOf(ctx, u.ID)
 	if err != nil || !stillThere.HasSaved {
-		t.Fatalf("expected DeleteWebhookConfig rollback to keep row intact, got %+v err=%v", stillThere, err)
+		t.Fatalf("expected DeleteWebhookConfigVersioned rollback to keep row intact, got %+v err=%v", stillThere, err)
 	}
 
-	// Fix user_settings with a legacy webhook and verify Delete removes both atomically.
+	// Fix user_settings with a legacy webhook and verify versioned Delete removes both atomically.
 	if err := st.SaveUserSettings(ctx, u.ID, `{"theme":"dark","webhook":"https://legacy.example/keep-me-gone"}`); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.DeleteWebhookConfig(ctx, u.ID); err != nil {
+	if err := st.DeleteWebhookConfigVersioned(ctx, u.ID, 2); err != nil {
 		t.Fatal(err)
 	}
 	gone, err := st.WebhookConfigOf(ctx, u.ID)
@@ -146,22 +154,49 @@ func TestWebhookConfigCRUDAndRekey(t *testing.T) {
 	if bytes.Contains([]byte(afterDelSettings), []byte("webhook")) || bytes.Contains([]byte(afterDelSettings), []byte("keep-me-gone")) {
 		t.Fatalf("expected legacy webhook cleared in same tx as delete, got: %s", afterDelSettings)
 	}
+
+	// Replaying deleted version 2 on delete must conflict now that the row is gone.
+	if err := st.DeleteWebhookConfigVersioned(ctx, u.ID, 2); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict deleting already-deleted version 2, got %v", err)
+	}
+
+	// Recreating after delete MUST NOT reuse old versions 1 or 2.
+	if err := st.SaveWebhookConfigVersioned(ctx, cfg, 0); err != nil {
+		t.Fatalf("recreate after delete: %v", err)
+	}
+	recreated, err := st.WebhookConfigOf(ctx, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !recreated.HasSaved || recreated.Version <= 2 {
+		t.Fatalf("expected recreated version > 2 (never reusing old versions), got %+v", recreated)
+	}
+	// Stale version 1 or 2 must NOT match the recreated row on update or delete.
+	if err := st.SaveWebhookConfigVersioned(ctx, cfg, 1); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict updating recreated row with stale version 1, got %v", err)
+	}
+	if err := st.DeleteWebhookConfigVersioned(ctx, u.ID, 1); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict deleting recreated row with stale version 1, got %v", err)
+	}
+	if err := st.DeleteWebhookConfigVersioned(ctx, u.ID, 2); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict deleting recreated row with stale version 2, got %v", err)
+	}
 }
 
-func TestMigration0042DropsPlaintextEndpointBaseAndClearsDisplayURL(t *testing.T) {
+func TestMigration0041FinalSchemaAndDowngradeGuard(t *testing.T) {
 	ctx := context.Background()
-	st, err := OpenMemory()
+	dir := t.TempDir()
+	st, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
 
-	// Verify endpoint_base column no longer exists and endpoint_fingerprint + version exist.
+	// Verify 0041 directly creates the final schema (no plaintext endpoint_base or topic columns).
 	rows, err := st.db.QueryContext(ctx, `PRAGMA table_info(user_webhook_config)`)
 	if err != nil {
+		st.Close()
 		t.Fatal(err)
 	}
-	defer rows.Close()
 	cols := map[string]bool{}
 	for rows.Next() {
 		var cid int
@@ -169,15 +204,50 @@ func TestMigration0042DropsPlaintextEndpointBaseAndClearsDisplayURL(t *testing.T
 		var notnull, pk int
 		var dflt any
 		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			st.Close()
 			t.Fatal(err)
 		}
 		cols[name] = true
 	}
-	if cols["endpoint_base"] {
-		t.Fatalf("expected endpoint_base column to be removed by migration 0042, got cols=%v", cols)
+	rows.Close()
+	if cols["endpoint_base"] || cols["topic"] {
+		st.Close()
+		t.Fatalf("expected no plaintext endpoint_base or topic columns in 0041, got cols=%v", cols)
 	}
-	if !cols["endpoint_fingerprint"] || !cols["version"] {
-		t.Fatalf("expected endpoint_fingerprint and version columns, got cols=%v", cols)
+	for _, want := range []string{"endpoint_fingerprint", "has_topic", "has_secret", "version"} {
+		if !cols[want] {
+			st.Close()
+			t.Fatalf("expected column %q in user_webhook_config, got cols=%v", want, cols)
+		}
+	}
+
+	// Verify webhook_config_version_seq exists and 0041 is the highest migration (no 0042).
+	var seqTbl string
+	if err := st.db.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'webhook_config_version_seq'`).Scan(&seqTbl); err != nil {
+		st.Close()
+		t.Fatalf("missing webhook_config_version_seq table: %v", err)
+	}
+	var count42 int
+	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE name LIKE '%0042%'`).Scan(&count42); err != nil {
+		st.Close()
+		t.Fatal(err)
+	}
+	if count42 != 0 {
+		st.Close()
+		t.Fatalf("expected no 0042 migration in schema_migrations, got %d", count42)
+	}
+
+	// Verify downgrade guard rejects a DB marked with 0042.
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO schema_migrations (name, applied_at) VALUES ('migrations/0042_future.sql', 1700000000)`); err != nil {
+		st.Close()
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(dir); !errors.Is(err, ErrDatabaseTooNew) {
+		t.Fatalf("Open with 0042_future.sql: err = %v, want ErrDatabaseTooNew", err)
 	}
 }
 
@@ -195,7 +265,7 @@ func TestMigrateLegacyWebhookForUserIdempotent(t *testing.T) {
 	if err := st.SaveUserSettings(ctx, u.ID, `{"theme":"light","webhook":"https://hooks.example.com/secret/tok"}`); err != nil {
 		t.Fatal(err)
 	}
-	migrated, err := st.MigrateLegacyWebhookForUser(ctx, u.ID, func(rawURL string) (*WebhookConfig, error) {
+	migrated, cleaned, err := st.MigrateLegacyWebhookForUser(ctx, u.ID, func(rawURL string) (*WebhookConfig, error) {
 		if rawURL != "https://hooks.example.com/secret/tok" {
 			t.Fatalf("unexpected rawURL %q", rawURL)
 		}
@@ -209,20 +279,20 @@ func TestMigrateLegacyWebhookForUserIdempotent(t *testing.T) {
 			KeyID:               "k",
 		}, nil
 	})
-	if err != nil || !migrated {
-		t.Fatalf("first MigrateLegacyWebhookForUser = (%v, %v), want (true, nil)", migrated, err)
+	if err != nil || !migrated || !cleaned {
+		t.Fatalf("first MigrateLegacyWebhookForUser = (%v, %v, %v), want (true, true, nil)", migrated, cleaned, err)
 	}
 	raw, _ := st.UserSettings(ctx, u.ID)
 	if bytes.Contains([]byte(raw), []byte("webhook")) || bytes.Contains([]byte(raw), []byte("secret")) {
 		t.Fatalf("legacy webhook remained in user_settings: %s", raw)
 	}
 	// Second call is idempotent no-op.
-	migrated2, err := st.MigrateLegacyWebhookForUser(ctx, u.ID, func(string) (*WebhookConfig, error) {
+	migrated2, cleaned2, err := st.MigrateLegacyWebhookForUser(ctx, u.ID, func(string) (*WebhookConfig, error) {
 		t.Fatal("buildCfg must not be called on repeat migration")
 		return nil, nil
 	})
-	if err != nil || migrated2 {
-		t.Fatalf("second MigrateLegacyWebhookForUser = (%v, %v), want (false, nil)", migrated2, err)
+	if err != nil || migrated2 || cleaned2 {
+		t.Fatalf("second MigrateLegacyWebhookForUser = (%v, %v, %v), want (false, false, nil)", migrated2, cleaned2, err)
 	}
 }
 

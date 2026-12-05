@@ -182,18 +182,40 @@ func TestPushWebhookAPIEncryptionMaskingAndKeyBinding(t *testing.T) {
 		t.Fatalf("expected api_key_required, got %s", string(rTGServer.Body))
 	}
 
-	// 6. ntfy: save server_url + topic + access_token; changing topic requires re-entering or clearing token.
+	// 6. ntfy: topic & access_token are vault-sealed (never echoed); changing server_url requires re-entering topic;
+	// changing topic with saved token requires re-entering or clearing token.
+	ntfyTopic := "corral-secret-topic-8844"
 	ntfyTok := "tk_ntfy_super_secret_777"
 	rNtfy := admin.do("PUT", "/api/push/webhook", map[string]any{
 		"channel":      "ntfy",
 		"server_url":   "https://ntfy.sh",
-		"topic":        "corral-ops",
+		"topic":        ntfyTopic,
 		"access_token": ntfyTok,
 	})
 	mustStatus(t, rNtfy, http.StatusOK, "save ntfy")
-	if strings.Contains(string(rNtfy.Body), ntfyTok) {
-		t.Fatalf("ntfy response leaked access_token: %s", string(rNtfy.Body))
+	ntfyView := rNtfy.json()
+	if ntfyView["has_topic"] != true || ntfyView["has_secret"] != true {
+		t.Fatalf("unexpected ntfy view: %+v", ntfyView)
 	}
+	if _, hasPlainTopic := ntfyView["topic"]; hasPlainTopic {
+		t.Fatalf("ntfy response must not include topic key: %+v", ntfyView)
+	}
+	if strings.Contains(string(rNtfy.Body), ntfyTopic) || strings.Contains(string(rNtfy.Body), ntfyTok) {
+		t.Fatalf("ntfy PUT response leaked topic or access_token: %s", string(rNtfy.Body))
+	}
+	rNtfyGet := admin.do("GET", "/api/push/webhook", nil)
+	mustStatus(t, rNtfyGet, http.StatusOK, "get ntfy")
+	if strings.Contains(string(rNtfyGet.Body), ntfyTopic) || strings.Contains(string(rNtfyGet.Body), ntfyTok) {
+		t.Fatalf("ntfy GET response leaked topic or access_token: %s", string(rNtfyGet.Body))
+	}
+	if rNtfyGet.json()["has_topic"] != true {
+		t.Fatalf("expected has_topic=true on GET, got %+v", rNtfyGet.json())
+	}
+	ntfyDBCfg, err := h.store.WebhookConfigOf(context.Background(), uid)
+	if err != nil || !ntfyDBCfg.HasSaved || !ntfyDBCfg.HasTopic || strings.Contains(string(ntfyDBCfg.Ciphertext), ntfyTopic) || strings.Contains(ntfyDBCfg.DisplayURL, ntfyTopic) {
+		t.Fatalf("ntfy DB row did not seal topic properly: %+v err=%v", ntfyDBCfg, err)
+	}
+	// Changing topic with saved token without re-entering or clearing token -> 400 api_key_required.
 	rNtfyChg := admin.do("PUT", "/api/push/webhook", map[string]any{
 		"channel":    "ntfy",
 		"server_url": "https://ntfy.sh",
@@ -203,6 +225,51 @@ func TestPushWebhookAPIEncryptionMaskingAndKeyBinding(t *testing.T) {
 	if rNtfyChg.json()["error"] != "api_key_required" {
 		t.Fatalf("expected api_key_required for ntfy topic change, got %s", string(rNtfyChg.Body))
 	}
+	// Keeping server_url and omitting topic allows clearing access_token while keeping encrypted topic.
+	rNtfyClearTok := admin.do("PUT", "/api/push/webhook", map[string]any{
+		"channel":      "ntfy",
+		"server_url":   "https://ntfy.sh",
+		"clear_secret": true,
+	})
+	mustStatus(t, rNtfyClearTok, http.StatusOK, "ntfy clear token keeping encrypted topic")
+	if rNtfyClearTok.json()["has_topic"] != true || rNtfyClearTok.json()["has_secret"] != false {
+		t.Fatalf("unexpected ntfy view after clearing token: %+v", rNtfyClearTok.json())
+	}
+	// Changing server_url without re-entering topic (even with no access token) -> 400 api_key_required.
+	rNtfyMoveServer := admin.do("PUT", "/api/push/webhook", map[string]any{
+		"channel":    "ntfy",
+		"server_url": "https://ntfy.internal.example",
+	})
+	mustStatus(t, rNtfyMoveServer, http.StatusBadRequest, "ntfy server_url change requires topic")
+	if rNtfyMoveServer.json()["error"] != "api_key_required" {
+		t.Fatalf("expected api_key_required when changing ntfy server_url without topic, got %s", string(rNtfyMoveServer.Body))
+	}
+	// Changing server_url WITH a new topic succeeds and delivers to the decrypted topic path.
+	ntfyUser := h.member(admin, "ntfyuser")
+	rNtfyLive := ntfyUser.do("PUT", "/api/push/webhook", map[string]any{
+		"channel":    "ntfy",
+		"server_url": hookSrv.URL,
+		"topic":      ntfyTopic,
+	})
+	mustStatus(t, rNtfyLive, http.StatusOK, "save live ntfy")
+	mustStatus(t, ntfyUser.do("POST", "/api/push/test", nil), http.StatusOK, "send ntfy test push")
+	ntfyDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(ntfyDeadline) {
+		mu.Lock()
+		nPaths := len(gotPaths)
+		mu.Unlock()
+		if nPaths > 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	mu.Lock()
+	if len(gotPaths) == 0 || gotPaths[len(gotPaths)-1] != "/"+ntfyTopic {
+		t.Fatalf("expected live ntfy push to hit /%s, got paths=%v", ntfyTopic, gotPaths)
+	}
+	gotPaths = nil
+	gotBody = nil
+	mu.Unlock()
 
 	// 7. Live test push to httptest server records delivery in GET /api/push/deliveries.
 	mustStatus(t, admin.do("PUT", "/api/push/webhook", map[string]any{
@@ -430,6 +497,49 @@ func TestWebhookPrefixVisibilityAdminVsMemberAndOptimisticConcurrency(t *testing
 	mustStatus(t, rConflict1, http.StatusConflict, "stale version 1 conflict")
 	if rConflict1.json()["error"] != "settings_conflict" {
 		t.Fatalf("expected settings_conflict, got %s", string(rConflict1.Body))
+	}
+
+	// DELETE with stale version 1 returns 409 settings_conflict and leaves config intact.
+	rDelStale := member.do("DELETE", "/api/push/webhook", map[string]any{"version": v1})
+	mustStatus(t, rDelStale, http.StatusConflict, "delete with stale version 1")
+	if rDelStale.json()["error"] != "settings_conflict" {
+		t.Fatalf("expected settings_conflict on stale delete, got %s", string(rDelStale.Body))
+	}
+	if member.do("GET", "/api/push/webhook", nil).json()["configured"] != true {
+		t.Fatal("stale delete removed config")
+	}
+
+	// DELETE with current version 2 succeeds.
+	mustStatus(t, member.do("DELETE", "/api/push/webhook", map[string]any{"version": 2}), http.StatusOK, "delete with current version 2")
+	if member.do("GET", "/api/push/webhook", nil).json()["configured"] != false {
+		t.Fatal("expected configured=false after versioned delete")
+	}
+
+	// Recreating after delete MUST NOT reuse old versions (1 or 2).
+	rRecreate := member.do("PUT", "/api/push/webhook", map[string]any{
+		"channel": "dingtalk",
+		"url":     "https://oapi.dingtalk.com/robot/send?access_token=tok_recreated",
+		"version": 0,
+	})
+	mustStatus(t, rRecreate, http.StatusOK, "recreate after delete")
+	v3 := int64(rRecreate.json()["version"].(float64))
+	if v3 <= 2 {
+		t.Fatalf("expected recreated version > 2 (never reusing deleted versions), got %d", v3)
+	}
+	// Stale tab holding old version 1 or 2 cannot overwrite OR delete the recreated config.
+	rStalePutAfterRecreate := member.do("PUT", "/api/push/webhook", map[string]any{
+		"channel": "dingtalk",
+		"url":     "https://oapi.dingtalk.com/robot/send?access_token=tok_stale",
+		"version": v1,
+	})
+	mustStatus(t, rStalePutAfterRecreate, http.StatusConflict, "stale PUT version 1 after delete+recreate")
+	if rStalePutAfterRecreate.json()["error"] != "settings_conflict" {
+		t.Fatalf("expected settings_conflict, got %s", string(rStalePutAfterRecreate.Body))
+	}
+	rStaleDelAfterRecreate := member.do("DELETE", "/api/push/webhook?version=2", nil)
+	mustStatus(t, rStaleDelAfterRecreate, http.StatusConflict, "stale DELETE query version 2 after delete+recreate")
+	if rStaleDelAfterRecreate.json()["error"] != "settings_conflict" {
+		t.Fatalf("expected settings_conflict, got %s", string(rStaleDelAfterRecreate.Body))
 	}
 
 	// 4. Compatible PATCH /api/me/settings: older seq must never overwrite newer webhook atomically.

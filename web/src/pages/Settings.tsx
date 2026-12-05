@@ -102,6 +102,7 @@ import { FONT_SIZE_PRESETS, resolveBarkWebhookPreset } from './settingsPresets'
 import {
   checkWebhookFormPrefix,
   createInitialWebhookForm,
+  buildWebhookDeletePayload,
   DEFAULT_NTFY_SERVER_URL,
   DEFAULT_TELEGRAM_SERVER_URL,
   formatDeliveryKindLabel,
@@ -1037,6 +1038,7 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
 
   const channelMeta = getWebhookChannelMeta(form.channel)
   const sameSavedChannel = Boolean(saved?.configured && saved.channel === form.channel)
+  const hasSavedTopic = Boolean(sameSavedChannel && saved?.has_topic)
   const hasSavedSecret = Boolean(sameSavedChannel && saved?.has_secret)
   const prefixCheck = checkWebhookFormPrefix(form, saved, origins, channelAllowed)
 
@@ -1062,7 +1064,7 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
               : '',
         botToken: '',
         chatId: ch === 'telegram' && savedSame ? saved?.chat_id || '' : '',
-        topic: ch === 'ntfy' && savedSame ? saved?.topic || '' : '',
+        topic: '',
         accessToken: '',
       }
       return next
@@ -1111,8 +1113,9 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
         else if (e.code === 'webhook_not_allowed') {
           const req = prefixCheck.requiredPrefix
           setErr(req ? t('push.webhookNotAllowedWithPrefix', { prefix: req }) : t('push.webhookNotAllowed'))
-        } else if (e.code === 'api_key_required') setErr(t('push.webhookSecretRequired'))
-        else setErr(errorText(e))
+        } else if (e.code === 'api_key_required') {
+          setErr(form.channel === 'ntfy' && !form.topic.trim() && hasSavedTopic ? t('push.channel.ntfyTopicRequired') : t('push.webhookSecretRequired'))
+        } else setErr(errorText(e))
       } else {
         setErr(errorText(e))
       }
@@ -1126,7 +1129,7 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
     setBusy(true)
     setErr('')
     try {
-      await api('DELETE', '/api/push/webhook')
+      await api('DELETE', '/api/push/webhook', buildWebhookDeletePayload(saved))
       await loadConfig()
       void push.refresh()
       toast(t('push.webhookCleared'))
@@ -1220,10 +1223,10 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
                     <dd className="mono">{saved.chat_id}</dd>
                   </div>
                 )}
-                {saved.channel === 'ntfy' && saved.topic && (
+                {saved.channel === 'ntfy' && (
                   <div className="webhook-saved-row">
                     <dt>{t('push.channel.ntfyTopic')}</dt>
-                    <dd className="mono">{saved.topic}</dd>
+                    <dd>{saved.has_topic ? t('push.webhookSecretSet') : t('push.webhookSecretNotSet')}</dd>
                   </div>
                 )}
                 {(saved.channel === 'dingtalk' || saved.channel === 'feishu' || saved.channel === 'telegram' || saved.channel === 'ntfy') && (
@@ -1374,10 +1377,11 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
                   </div>
                   <input
                     id={topicId}
-                    type="text"
+                    type="password"
                     className="input mono"
                     value={form.topic}
-                    placeholder={t('push.channel.ntfyTopicPlaceholder')}
+                    placeholder={hasSavedTopic ? t('push.channel.ntfyTopicKeep') : t('push.channel.ntfyTopicPlaceholder')}
+                    autoComplete="off"
                     autoCapitalize="none"
                     autoCorrect="off"
                     spellCheck={false}

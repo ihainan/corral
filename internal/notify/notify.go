@@ -20,7 +20,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	webpush "github.com/SherClockHolmes/webpush-go"
 
@@ -1646,14 +1645,14 @@ func (n *Notifier) pushOne(ctx context.Context, userID int64, gen uint64, s *sto
 			n.recordDelivery(ctx, userID, "webpush", target, note.Kind, n.deliveryTitle(note), store.DeliverySent, "")
 		}
 	default:
-		body := readRejectSnippet(res.Body)
+		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
 		n.log.Warn("push: rejected",
 			"user", userID,
 			"status", res.StatusCode,
+			"reason", classifyPushRejectStatus(res.StatusCode),
 			"kind", note.Kind,
 			"payload_bytes", len(payload),
 			"topic", topic(note.Tag),
-			"body", body,
 		)
 		_ = n.store.MarkPushResult(ctx, s.ID, s.Version, false)
 		if !isSilentDismissReplace(note) {
@@ -1663,28 +1662,24 @@ func (n *Notifier) pushOne(ctx context.Context, userID int64, gen uint64, s *sto
 	return true
 }
 
-const maxRejectBodyLogBytes = 300
-
-// readRejectSnippet reads up to maxRejectBodyLogBytes from a rejected push
-// service response body and strips line breaks so the WARN log stays one line.
-func readRejectSnippet(r io.Reader) string {
-	if r == nil {
-		return ""
+// classifyPushRejectStatus maps a non-2xx Web Push HTTP status code to a fixed
+// local category so WARN logs never retain upstream response bodies (which
+// could echo subscription credentials or tokens).
+func classifyPushRejectStatus(statusCode int) string {
+	switch {
+	case statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden:
+		return "auth_error"
+	case statusCode == http.StatusRequestEntityTooLarge:
+		return "payload_too_large"
+	case statusCode == http.StatusTooManyRequests:
+		return "rate_limited"
+	case statusCode >= 400 && statusCode < 500:
+		return "client_error"
+	case statusCode >= 500 && statusCode < 600:
+		return "server_error"
+	default:
+		return "unexpected_status"
 	}
-	raw, _ := io.ReadAll(io.LimitReader(r, maxRejectBodyLogBytes))
-	if len(raw) == 0 {
-		return ""
-	}
-	if len(raw) == maxRejectBodyLogBytes && !utf8.Valid(raw) {
-		for i := 1; i <= 3 && i <= len(raw); i++ {
-			if utf8.Valid(raw[:len(raw)-i]) {
-				raw = raw[:len(raw)-i]
-				break
-			}
-		}
-	}
-	s := strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ").Replace(string(raw))
-	return strings.TrimSpace(s)
 }
 
 // push sends one encrypted message to one browser.
@@ -1741,7 +1736,7 @@ func (n *Notifier) resolveWebhookTarget(ctx context.Context, userID int64) (Webh
 		var sec WebhookSecrets
 		if len(cfg.Ciphertext) > 0 {
 			if n.vault == nil {
-				return WebhookTarget{Channel: ch, Topic: cfg.Topic}, true, errors.New("vault is not initialized")
+				return WebhookTarget{Channel: ch}, true, errors.New("vault is not initialized")
 			}
 			plain, err := n.vault.Open(vault.Sealed{
 				Ciphertext: cfg.Ciphertext,
@@ -1749,12 +1744,12 @@ func (n *Notifier) resolveWebhookTarget(ctx context.Context, userID int64) (Webh
 				KeyID:      cfg.KeyID,
 			}, webhookVaultAAD(userID))
 			if err != nil {
-				return WebhookTarget{Channel: ch, Topic: cfg.Topic}, true, err
+				return WebhookTarget{Channel: ch}, true, err
 			}
 			uerr := json.Unmarshal(plain, &sec)
 			clear(plain)
 			if uerr != nil {
-				return WebhookTarget{Channel: ch, Topic: cfg.Topic}, true, uerr
+				return WebhookTarget{Channel: ch}, true, uerr
 			}
 		}
 		targetURL := strings.TrimSpace(sec.URL)
@@ -1772,7 +1767,7 @@ func (n *Notifier) resolveWebhookTarget(ctx context.Context, userID int64) (Webh
 			SignSecret:  sec.SignSecret,
 			BotToken:    sec.BotToken,
 			ChatID:      cfg.ChatID,
-			Topic:       cfg.Topic,
+			Topic:       strings.TrimSpace(sec.Topic),
 			AccessToken: sec.AccessToken,
 		}, true, nil
 	}

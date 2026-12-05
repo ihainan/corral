@@ -113,8 +113,8 @@ const settingsNav = await import(settingsNavUrl)
     masked_url: 'https://oapi.dingtalk.com/••••',
     server_url: '',
     chat_id: '',
-    topic: '',
     has_url: true,
+    has_topic: false,
     has_secret: true,
     legacy: false,
     version: 3,
@@ -154,8 +154,8 @@ const settingsNav = await import(settingsNavUrl)
     masked_url: 'https://api.telegram.org/••••',
     server_url: 'https://api.telegram.org',
     chat_id: '-100111',
-    topic: '',
     has_url: true,
+    has_topic: false,
     has_secret: true,
     legacy: false,
     version: 2,
@@ -182,8 +182,9 @@ const settingsNav = await import(settingsNavUrl)
   assert.equal(tgMove.ok, false)
   assert.equal(tgMove.errorCode, 'api_key_required')
 
-  // ntfy: invalid topic rejected; changing topic with saved token requires re-entering or clearing token.
-  const ntfyOrigins = ['https://ntfy.sh']
+  // ntfy: invalid topic rejected; topic is never prefilled; changing server requires re-entering topic;
+  // changing topic with saved token requires re-entering or clearing token.
+  const ntfyOrigins = ['https://ntfy.sh', 'https://ntfy.internal.example']
   const badTopic = logic.validateAndBuildWebhookPayload(
     { ...logic.createInitialWebhookForm(null), channel: 'ntfy', serverUrl: 'https://ntfy.sh', topic: 'bad/topic' },
     null,
@@ -200,20 +201,55 @@ const settingsNav = await import(settingsNavUrl)
     masked_url: 'https://ntfy.sh/••••',
     server_url: 'https://ntfy.sh',
     chat_id: '',
-    topic: 'corral-a',
     has_url: true,
+    has_topic: true,
     has_secret: true,
     legacy: false,
-    version: 1,
+    version: 4,
   }
+  const initNtfy = logic.createInitialWebhookForm(savedNtfy)
+  assert.equal(initNtfy.topic, '', 'ntfy form must not prefill encrypted topic')
+  assert.equal(initNtfy.accessToken, '', 'ntfy form must not prefill access token')
+
+  // Keeping serverUrl and omitting topic allows updating/clearing access token while preserving encrypted topic.
+  const ntfyClearTok = logic.validateAndBuildWebhookPayload(
+    { ...initNtfy, clearSecret: true },
+    savedNtfy,
+    ntfyOrigins,
+    savedNtfy.channel_allowed,
+  )
+  assert.equal(ntfyClearTok.ok, true)
+  assert.deepEqual(ntfyClearTok.payload, {
+    channel: 'ntfy',
+    server_url: 'https://ntfy.sh',
+    clear_secret: true,
+    version: 4,
+  })
+
+  // Changing serverUrl without re-entering topic -> api_key_required (even when no access token is saved).
+  const savedNtfyNoTok = { ...savedNtfy, has_secret: false }
+  const ntfyMoveServer = logic.validateAndBuildWebhookPayload(
+    { ...logic.createInitialWebhookForm(savedNtfyNoTok), serverUrl: 'https://ntfy.internal.example' },
+    savedNtfyNoTok,
+    ntfyOrigins,
+    savedNtfyNoTok.channel_allowed,
+  )
+  assert.equal(ntfyMoveServer.ok, false)
+  assert.equal(ntfyMoveServer.errorCode, 'api_key_required')
+
+  // Entering a new topic with saved access token requires re-entering or clearing token.
   const ntfyMove = logic.validateAndBuildWebhookPayload(
-    { ...logic.createInitialWebhookForm(savedNtfy), topic: 'corral-b' },
+    { ...initNtfy, topic: 'corral-b' },
     savedNtfy,
     ntfyOrigins,
     savedNtfy.channel_allowed,
   )
   assert.equal(ntfyMove.ok, false)
   assert.equal(ntfyMove.errorCode, 'api_key_required')
+
+  // Delete payload carries saved version for OCC.
+  assert.deepEqual(logic.buildWebhookDeletePayload(savedNtfy), { version: 4 })
+  assert.equal(logic.buildWebhookDeletePayload(null), undefined)
 }
 
 // 4. Entry summary, delivery status/reason/kind formatting in zh-CN and en.
@@ -271,6 +307,9 @@ const settingsNav = await import(settingsNavUrl)
   assert.ok(settingsSrc.includes('function DeliveriesSubpage('), 'Settings.tsx defines DeliveriesSubpage')
   assert.ok(settingsSrc.includes("api('POST', '/api/push/test')"), 'Test notification button reuses POST /api/push/test')
   assert.ok(settingsSrc.includes("api<WebhookConfigResponse>('GET', '/api/push/webhook')"), 'WebhookSubpage loads encrypted masked config from /api/push/webhook')
+  assert.ok(settingsSrc.includes("api('DELETE', '/api/push/webhook', buildWebhookDeletePayload(saved))"), 'WebhookSubpage sends current version on DELETE /api/push/webhook')
+  assert.equal(settingsSrc.includes('saved.topic'), false, 'WebhookSubpage never renders plaintext ntfy topic')
+  assert.ok(settingsSrc.includes('saved.has_topic'), 'WebhookSubpage displays ntfy topic saved status via has_topic')
   assert.ok(settingsSrc.includes("t('push.sendTestNotification')"), 'Saved webhook card and Deliveries subpage use "Send test notification" copy')
   assert.ok(settingsSrc.includes('className="webhook-channel-list"'), 'Channel selector uses compact single-column list')
   assert.equal(settingsSrc.includes('webhook-channel-grid'), false, 'Channel selector no longer renders 9-card grid')
