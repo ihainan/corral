@@ -1102,11 +1102,7 @@ func (r *gatedRun) checkInitialGate() int {
 			return 4
 		}
 		raw, ok := r.readPlainScreen(false)
-		if !ok {
-			return 10
-		}
-		info, found := convo.SteadyCountdownInfo(steadyScreen(raw))
-		if !found || info.MaskedDigest != r.pg.cdMasked || info.Secs < r.pg.cdMin || info.Secs > r.pg.cdMax {
+		if !ok || !r.matchesReplyCD(raw) {
 			return 10
 		}
 	case strings.HasPrefix(g, "card:"):
@@ -1309,13 +1305,23 @@ func (r *gatedRun) nextBufName() string {
 }
 
 var (
-	errMenuNotInFront = errors.New("pane agent not in front")
-	errMenuPaneMoved  = errors.New("tmux pane moved")
+	errMenuNotInFront    = errors.New("pane agent not in front")
+	errMenuPaneMoved     = errors.New("tmux pane moved")
+	errMenuScreenChanged = errors.New("pane screen changed")
 )
+
+func (r *gatedRun) matchesReplyCD(raw []byte) bool {
+	if r.pg.cdBad {
+		return false
+	}
+	info, found := convo.SteadyCountdownInfo(steadyScreen(raw))
+	return found && info.MaskedDigest == r.pg.cdMasked && info.Secs >= r.pg.cdMin && info.Secs <= r.pg.cdMax
+}
 
 // sendReplyMenuEnter routes every approval/choice-menu Enter through the single
 // unified convo.PressMenuEnterFor verifier: re-checks front process, re-reads
-// the live screen, verifies the highlighted item's exact name + scope matches
+// the live screen, re-verifies the original replycd gate when no cursor
+// movement occurred, verifies the highlighted item's exact name + scope matches
 // r.pg.menuWant (never allowing an empty target), and only then invokes
 // sendEnter.
 func (r *gatedRun) sendReplyMenuEnter(moved bool, sendEnter func(context.Context) error) int {
@@ -1347,6 +1353,9 @@ func (r *gatedRun) sendReplyMenuEnter(moved bool, sendEnter func(context.Context
 				}
 				return "", convo.ErrMenuUnreadable
 			}
+			if !moved && strings.HasPrefix(r.pg.gate, "replycd:") && !r.matchesReplyCD(raw) {
+				return "", errMenuScreenChanged
+			}
 			return string(raw), nil
 		},
 		sendEnter,
@@ -1358,6 +1367,8 @@ func (r *gatedRun) sendReplyMenuEnter(moved bool, sendEnter func(context.Context
 		return exitTmuxPaneMoved
 	case errors.Is(err, errMenuNotInFront):
 		return 3
+	case errors.Is(err, errMenuScreenChanged):
+		return 10
 	case errors.Is(err, convo.ErrMenuUnreadable):
 		return 21
 	case errors.Is(err, convo.ErrMenuChanged):

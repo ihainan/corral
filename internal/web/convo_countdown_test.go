@@ -1,20 +1,28 @@
 package web
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/ssh"
+
 	"github.com/ihainan/corral/internal/convo"
+	"github.com/ihainan/corral/internal/sshx"
+	"github.com/ihainan/corral/internal/term"
+	"github.com/ihainan/corral/internal/testutil"
 )
 
 func wrapWordsAt(lead, text string, width int, contIndent string) string {
@@ -271,6 +279,54 @@ func TestScreenCountdownsCacheBoundsAndExpiry(t *testing.T) {
 		t.Fatal("changed option must NOT match")
 	}
 
+	// Normal decrement passes; upper bound tightens as time elapses and lower
+	// bound allows a 30s margin (pre-read + host pane-lock wait + RTT).
+	if countdownMarginSecs != 30 {
+		t.Fatalf("countdownMarginSecs = %d, want 30", countdownMarginSecs)
+	}
+	if !cache.matches(dig150, []byte(strings.Replace(scr150, "1:50", "1:17", 1)), t0.Add(2*time.Second)) {
+		t.Fatal("1:50 -> 1:17 (77s == minSecs with 30s margin) should match")
+	}
+	if cache.matches(dig150, []byte(strings.Replace(scr150, "1:50", "1:16", 1)), t0.Add(2*time.Second)) {
+		t.Fatal("1:50 -> 1:16 (76s < minSecs) must NOT match")
+	}
+	// After 10s elapsed, maxSecs tightens to min(110, 110-10+1+2) = 103.
+	if _, mn10, mx10, ok := cache.bounds(dig150, t0.Add(10*time.Second)); !ok || mn10 != 69 || mx10 != 103 {
+		t.Fatalf("bounds at +10s = (min=%d max=%d ok=%v), want (69, 103, true)", mn10, mx10, ok)
+	}
+	if !cache.matches(dig150, []byte(strings.Replace(scr150, "1:50", "1:40", 1)), t0.Add(10*time.Second)) {
+		t.Fatal("1:50 -> 1:40 at +10s should match tightened bounds")
+	}
+	if cache.matches(dig150, []byte(strings.Replace(scr150, "1:50", "1:49", 1)), t0.Add(10*time.Second)) {
+		t.Fatal("1:50 -> 1:49 at +10s (above tightened max 103) must NOT match")
+	}
+
+	// Initial 2:00 (120s): after 125s a newly drawn identical prompt at 1:59 (119s)
+	// must be rejected (bounds returns ok=false, matches returns false).
+	scr200 := strings.Replace(scr150, "1:50", "2:00", 1)
+	scr159 := strings.Replace(scr150, "1:50", "1:59", 1)
+	_, dig200, _ := screenOf([]byte(scr200))
+	cache.rememberAt(dig200, []byte(scr200), t0)
+	if _, _, _, ok := cache.bounds(dig200, t0.Add(125*time.Second)); ok {
+		t.Fatal("2:00 after 125s must return ok=false")
+	}
+	if cache.matches(dig200, []byte(scr159), t0.Add(125*time.Second)) {
+		t.Fatal("2:00 -> 1:59 after 125s must NOT match")
+	}
+
+	// Re-recording the same digest must preserve the FIRST observation timestamp
+	// so another page reading the same screen cannot push the start time forward.
+	cache.rememberAt(dig200, []byte(scr200), t0.Add(100*time.Second))
+	if _, mn15, mx15, ok := cache.bounds(dig200, t0.Add(15*time.Second)); !ok || mn15 != 120-15-1-30 || mx15 != 120-15+1+2 {
+		t.Fatalf("repeat rememberAt shifted start time: bounds(+15s) = (min=%d max=%d ok=%v), want (74, 108, true)", mn15, mx15, ok)
+	}
+	if _, _, _, ok := cache.bounds(dig200, t0.Add(125*time.Second)); ok {
+		t.Fatal("repeat rememberAt at +100s must not extend 2:00 expiry to +125s")
+	}
+	if cache.matches(dig200, []byte(scr159), t0.Add(125*time.Second)) {
+		t.Fatal("repeat rememberAt at +100s must still reject 1:59 at +125s")
+	}
+
 	// Minute granularity ("about 2 minutes" -> "about 1 minute").
 	scrAbout2m := strings.Replace(scr150, "1:50", "about 2 minutes", 1)
 	scrAbout1m := strings.Replace(scr150, "1:50", "about 1 minute", 1)
@@ -278,6 +334,9 @@ func TestScreenCountdownsCacheBoundsAndExpiry(t *testing.T) {
 	cache.rememberAt(dig2m, []byte(scrAbout2m), t0)
 	if !cache.matches(dig2m, []byte(scrAbout1m), t0.Add(5*time.Second)) {
 		t.Fatal("about 2 minutes -> about 1 minute should match within minute granularity")
+	}
+	if cache.matches(dig2m, []byte(scr159), t0.Add(125*time.Second)) {
+		t.Fatal("about 2 minutes -> 1:59 after 125s must NOT match tightened max")
 	}
 
 	// Elapsed past original countdown + step + margin -> falls back to strict reply:.
@@ -534,4 +593,270 @@ printf '%%s\n' "$*" >> %q
 		}
 		setState("waiting", "permission prompt")
 	}
+}
+
+func TestRunGatedSSHFallbackReplyCDEnterOnly(t *testing.T) {
+	for _, p := range []string{"sh", "python3", "sha256sum", "awk", "sed"} {
+		if _, err := exec.LookPath(p); err != nil {
+			t.Skip("no " + p)
+		}
+	}
+	if _, err := os.Stat("/proc/self/stat"); err != nil {
+		t.Skip("no /proc")
+	}
+
+	origPause := convo.MenuEnterRepaintPause
+	convo.MenuEnterRepaintPause = 0
+	t.Cleanup(func() { convo.MenuEnterRepaintPause = origPause })
+
+	dir := t.TempDir()
+	typed := filepath.Join(dir, "typed")
+	screenFile := filepath.Join(dir, "screen.txt")
+
+	helper := exec.Command("python3", "-c", `import pty, os, time
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ["HERDR_PANE_ID"] = "p1"
+    os.execvp("sleep", ["sleep", "30"])
+print(pid, flush=True)
+time.sleep(30)`)
+	out, err := helper.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := helper.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var pid int
+	if _, err := fmt.Fscan(out, &pid); err != nil {
+		_ = helper.Process.Kill()
+		_ = helper.Wait()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if pid > 0 {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+		_ = helper.Process.Kill()
+		_ = helper.Wait()
+	})
+	time.Sleep(150 * time.Millisecond)
+
+	statBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rest := strings.Fields(string(statBytes[strings.LastIndexByte(string(statBytes), ')')+2:]))
+	start, err := strconv.ParseInt(rest[19], 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(dir, ".claude", "sessions"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sessJSON := fmt.Sprintf(`{"pid":%d,"sessionId":%q,"status":"waiting","waitingFor":"permission prompt"}`, pid, sidA)
+	if err := os.WriteFile(filepath.Join(dir, ".claude", "sessions", strconv.Itoa(pid)+".json"), []byte(sessJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeHerdr := fmt.Sprintf(`#!/bin/sh
+if [ "$1 $2" = "pane read" ]; then
+  cat %q
+  exit 0
+fi
+printf '%%s\n' "$*" >> %q
+`, screenFile, typed)
+	if err := os.WriteFile(filepath.Join(dir, "herdr"), []byte(fakeHerdr), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	env := append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "XDG_RUNTIME_DIR="+dir, "HOME="+dir)
+
+	var hookMu sync.Mutex
+	var onExec func(cmd string)
+
+	sshSrv := testutil.StartSSHServer(t, "alice", "pass", t.TempDir())
+	sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+		return func(ch ssh.Channel) {
+			defer ch.Close()
+			hookMu.Lock()
+			fn := onExec
+			hookMu.Unlock()
+			if fn != nil {
+				fn(cmd)
+			}
+			c := exec.Command("sh", "-c", cmd)
+			c.Env = env
+			c.Stdout = ch
+			c.Stderr = ch.Stderr()
+			stdinPipe, _ := c.StdinPipe()
+			if err := c.Start(); err != nil {
+				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{1}))
+				return
+			}
+			go func() {
+				_, _ = io.Copy(stdinPipe, ch)
+				_ = stdinPipe.Close()
+			}()
+			code := uint32(0)
+			if err := c.Wait(); err != nil {
+				var ee *exec.ExitError
+				if errors.As(err, &ee) {
+					code = uint32(ee.ExitCode())
+				} else {
+					code = 1
+				}
+			}
+			_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{code}))
+		}
+	})
+
+	sshClient, err := ssh.Dial("tcp", sshSrv.Addr.String(), &ssh.ClientConfig{
+		User:            "alice",
+		Auth:            []ssh.AuthMethod{ssh.Password("pass")},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("dial ssh: %v", err)
+	}
+	t.Cleanup(func() { _ = sshClient.Close() })
+
+	tm := term.NewManager(time.Hour, 10)
+	t.Cleanup(func() { tm.Shutdown() })
+	res, err := tm.Reserve(1)
+	if err != nil {
+		t.Fatalf("reserve term slot: %v", err)
+	}
+	sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer scancel()
+	// HostID == 0 forces runGated onto sshFallback directly.
+	sess, err := tm.Start(sctx, res, 1, 0, "box", sshClient, term.StartOptions{Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatalf("start term session: %v", err)
+	}
+
+	baseCmd := "stat -c '%a %s' ~/tmp/mhub/qweni"
+	baseOpt2 := "Yes, and don't ask again for stat *"
+	baseQ := "Do you want to proceed?"
+	scr150 := autoModeApprovalScreen(
+		"⚠ Claude Code will automatically block this request in 1:50, to avoid holding up an unattended session",
+		60, baseOpt2, baseCmd, baseQ,
+	)
+	scr148 := strings.Replace(scr150, "1:50", "1:48", 1)
+	scrCmdChanged := strings.Replace(strings.Replace(scr150, "1:50", "1:49", 1), "stat -c", "rm -rf", 1)
+
+	var srv Server
+	t0 := time.Now()
+	_, dig150, _ := screenOf([]byte(scr150))
+	srv.countdowns.rememberAt(dig150, []byte(scr150), t0)
+	cdGate, ok := srv.countdowns.gate(dig150, t0.Add(time.Second))
+	if !ok {
+		t.Fatal("expected replycd gate")
+	}
+	wantTarget := "1. Yes"
+	cdGateWithTarget := cdGate + ":" + hex.EncodeToString([]byte(wantTarget))
+
+	setScreen := func(s string) {
+		if err := os.WriteFile(screenFile, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("enter_only_command_changed_rejected", func(t *testing.T) {
+		_ = os.Remove(typed)
+		hookMu.Lock()
+		onExec = nil
+		hookMu.Unlock()
+		// Command swapped between original read and Enter, while "❯ 1. Yes" stays highlighted.
+		setScreen(scrCmdChanged)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := srv.runGated(ctx, sess, gatedReq{
+			Gate:     cdGateWithTarget,
+			Mode:     "herdr",
+			Pane:     "p1",
+			Socket:   "/run/x.sock",
+			PID:      int64(pid),
+			Start:    start,
+			SID:      sidA,
+			Keys:     []string{"enter"},
+			Agent:    "claude",
+			MenuWant: wantTarget,
+		})
+		var ee *sshx.ExitError
+		if !errors.As(err, &ee) || ee.Status != 10 {
+			t.Fatalf("command changed before Enter: err = %v, want *sshx.ExitError{Status: 10}", err)
+		}
+		if b, _ := os.ReadFile(typed); strings.TrimSpace(string(b)) != "" {
+			t.Fatalf("command changed must NOT send Enter, typed=%q", string(b))
+		}
+	})
+
+	t.Run("enter_only_command_changed_between_reads_rejected", func(t *testing.T) {
+		_ = os.Remove(typed)
+		setScreen(scr148)
+		hookMu.Lock()
+		onExec = func(cmd string) {
+			if strings.Contains(cmd, "corral-send-") {
+				// Swap screen right before host-side convoGated runs.
+				setScreen(scrCmdChanged)
+			}
+		}
+		hookMu.Unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := srv.runGated(ctx, sess, gatedReq{
+			Gate:     cdGateWithTarget,
+			Mode:     "herdr",
+			Pane:     "p1",
+			Socket:   "/run/x.sock",
+			PID:      int64(pid),
+			Start:    start,
+			SID:      sidA,
+			Keys:     []string{"enter"},
+			Agent:    "claude",
+			MenuWant: wantTarget,
+		})
+		var ee *sshx.ExitError
+		if !errors.As(err, &ee) || ee.Status != 10 {
+			t.Fatalf("command changed between reads: err = %v, want *sshx.ExitError{Status: 10}", err)
+		}
+		if b, _ := os.ReadFile(typed); strings.TrimSpace(string(b)) != "" {
+			t.Fatalf("command changed between reads must NOT send Enter, typed=%q", string(b))
+		}
+	})
+
+	t.Run("enter_only_countdown_ticked_down_allowed", func(t *testing.T) {
+		_ = os.Remove(typed)
+		hookMu.Lock()
+		onExec = nil
+		hookMu.Unlock()
+		setScreen(scr148)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := srv.runGated(ctx, sess, gatedReq{
+			Gate:     cdGateWithTarget,
+			Mode:     "herdr",
+			Pane:     "p1",
+			Socket:   "/run/x.sock",
+			PID:      int64(pid),
+			Start:    start,
+			SID:      sidA,
+			Keys:     []string{"enter"},
+			Agent:    "claude",
+			MenuWant: wantTarget,
+		})
+		if err != nil {
+			t.Fatalf("normal countdown decrement on Enter failed: %v", err)
+		}
+		b, _ := os.ReadFile(typed)
+		if !strings.Contains(string(b), "enter") {
+			t.Fatalf("expected enter key sent, typed=%q", string(b))
+		}
+	})
 }

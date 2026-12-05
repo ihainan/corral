@@ -17,9 +17,13 @@ const (
 	countdownEntryTTL = 10 * time.Minute
 	// maxCountdownEntries bounds gateway memory for remembered countdown screens.
 	maxCountdownEntries = 512
-	// countdownMarginSecs accounts for SSH/network RTT, host execution latency,
-	// and minor clock/rounding skew when computing the minimum allowed seconds.
-	countdownMarginSecs = 8
+	// countdownMarginSecs accounts for pre-read, SSH/network RTT, host
+	// pane-lock wait (up to 10s), and host execution latency when computing
+	// the minimum allowed seconds.
+	countdownMarginSecs = 30
+	// countdownUpperSlackSecs accounts for minor clock/rounding skew when
+	// tightening the maximum allowed seconds as time elapses.
+	countdownUpperSlackSecs = 2
 )
 
 // countdownAwk is convo.MaskSteadyCountdown as a POSIX awk program (bytes:
@@ -155,6 +159,9 @@ func (c *screenCountdowns) rememberAt(digest string, raw []byte, now time.Time) 
 			delete(c.m, k)
 		}
 	}
+	if _, exists := c.m[digest]; exists {
+		return
+	}
 	c.m[digest] = screenCountdownEntry{info: info, at: now}
 	for len(c.m) > maxCountdownEntries {
 		var oldestKey string
@@ -193,16 +200,14 @@ func (c *screenCountdowns) bounds(digest string, now time.Time) (masked string, 
 	if elapsed < 0 {
 		elapsed = 0
 	}
-	// If more time has passed than the prompt's remaining countdown plus
-	// granularity and margin, the original prompt has already expired; fall
-	// back to strict matching so a newly drawn prompt cannot match.
-	if elapsed > e.info.Secs+e.info.Step+countdownMarginSecs {
+	// Tighten maxSecs as time elapses so an expired prompt redrawn with the
+	// same screen (e.g. initial 2:00, new 1:59 after 125s) cannot match.
+	// When maxSecs < 0 or maxSecs < minSecs, the original prompt has expired;
+	// fall back to strict reply:<digest> matching.
+	maxSecs = min(e.info.Secs, e.info.Secs-elapsed+e.info.Step+countdownUpperSlackSecs)
+	minSecs = max(0, e.info.Secs-elapsed-e.info.Step-countdownMarginSecs)
+	if maxSecs < 0 || maxSecs < minSecs {
 		return "", 0, 0, false
-	}
-	maxSecs = e.info.Secs
-	minSecs = e.info.Secs - (elapsed + e.info.Step + countdownMarginSecs)
-	if minSecs < 0 {
-		minSecs = 0
 	}
 	return e.info.MaskedDigest, minSecs, maxSecs, true
 }

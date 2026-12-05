@@ -233,14 +233,23 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 					return string(scrRes.Out), nil
 				},
 				func(pctx context.Context) error {
-					enterGate := replyGateWithDigest(req.Gate, freshDigest)
-					if (strings.HasPrefix(req.Gate, "replycd:") || agentKind == "claude") && len(freshScreen) > 0 {
-						if cdGate, ok := countdownGateFromRaw(freshScreen); ok {
-							enterGate = cdGate
+					var enterGate string
+					if strings.HasPrefix(req.Gate, "replycd:") && !moved {
+						// Without cursor movement the screen must still match
+						// the original prompt (modulo countdown ticking down),
+						// so keep the original replycd gate instead of
+						// rebuilding from freshScreen.
+						enterGate = stripReplyGateTarget(req.Gate)
+					} else {
+						enterGate = replyGateWithDigest(req.Gate, freshDigest)
+						if (strings.HasPrefix(req.Gate, "replycd:") || agentKind == "claude") && len(freshScreen) > 0 {
+							if cdGate, ok := countdownGateFromRaw(freshScreen); ok {
+								enterGate = cdGate
+							}
 						}
-					}
-					if strings.HasPrefix(req.Gate, "dreply:") && req.MenuWant != "" {
-						enterGate += ":" + hex.EncodeToString([]byte(req.MenuWant))
+						if strings.HasPrefix(req.Gate, "dreply:") && req.MenuWant != "" {
+							enterGate += ":" + hex.EncodeToString([]byte(req.MenuWant))
+						}
 					}
 					cmd := convoGatedWithTmux(enterGate, req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, "keys", []string{enterKey}, readLines, tmuxTarget)
 					steps.Add(1)
