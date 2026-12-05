@@ -3245,7 +3245,7 @@ details.adv > .form { margin-top: 16px; }
 }
 
 /* HostEdit unified "Host capabilities" section (capabilities + embedded corrald) */
-.host-edit-tabs { margin-bottom: 16px; }
+.page-form > .host-edit-tabs { margin-bottom: 16px; max-width: 560px; }
 .host-tools-panel { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .host-tools-note { margin: 0; }
 .host-tools-panel > .host-caps-sec { margin-top: 0; padding-top: 0; border-top: 0; }
