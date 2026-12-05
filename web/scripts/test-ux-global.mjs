@@ -268,7 +268,7 @@ const { zh, en } = parseI18nTables(i18nRaw)
 }
 
 // ============================================================================
-// 069: Command palette shortcut on Windows/Linux + non-Mac Search icon
+// 069: Command palette shortcut on Windows/Linux + non-Mac palette icon (not the magnifier, which list search uses)
 // ============================================================================
 {
   const ev = (o) => ({ key: 'k', metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, isComposing: false, keyCode: 75, ...o })
@@ -283,9 +283,10 @@ const { zh, en } = parseI18nTables(i18nRaw)
   assert.equal(paletteLogic.paletteAriaKeyshortcuts(false), 'Control+Shift+K')
 
   assert.match(paletteTsx, /isPaletteShortcut\(e, PALETTE_IS_MAC\)/)
-  assert.match(workbenchTsx, /PALETTE_IS_MAC \? <Command\b[^>]*\/> : <Search\b[^>]*\/>/)
+  assert.match(workbenchTsx, /PALETTE_IS_MAC \? <Command\b[^>]*\/> : <SquareSlash\b[^>]*\/>/)
+  assert.doesNotMatch(workbenchTsx, /PALETTE_IS_MAC \? <Command\b[^>]*\/> : <Search\b/, 'palette must not reuse the list-search magnifier')
   assert.match(workbenchTsx, /aria-keyshortcuts=\{PALETTE_ARIA_KEY\}/)
-  assert.match(agentsChatTsx, /agents-phone-palette-btn[\s\S]*?<Search\b/)
+  assert.match(agentsChatTsx, /agents-phone-palette-btn[\s\S]*?<SquareSlash\b/)
   assert.match(convoTsx, /\[\[PALETTE_KEY\], 'settings\.general\.scPalette'\]/)
   assert.match(settingsTsx, /isMac \? '⌘K' : 'Ctrl\+Shift\+K'/)
 }

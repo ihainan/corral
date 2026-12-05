@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Bot, Command, Film, Gauge, KeyRound, LogOut, ScrollText, Search, Server, ServerCog, Settings, SquareTerminal, Users } from 'lucide-react'
+import { Bot, Command, Film, Gauge, KeyRound, LogOut, ScrollText, Server, ServerCog, Settings, SquareSlash, SquareTerminal, Users } from 'lucide-react'
 import { openPalette, PALETTE_ARIA_KEY, PALETTE_IS_MAC, PALETTE_KEY } from './palette'
 import { signOut, useSession } from './app'
 import { joinClause, t } from './i18n'
@@ -212,7 +212,7 @@ export function Rail({ active, shown = true }: { active?: RailKey; shown?: boole
         title={`${t('palette.title')} (${PALETTE_KEY})`}
         aria-keyshortcuts={PALETTE_ARIA_KEY}
       >
-        {PALETTE_IS_MAC ? <Command size={19} strokeWidth={1.75} aria-hidden="true" /> : <Search size={19} strokeWidth={1.75} aria-hidden="true" />}
+        {PALETTE_IS_MAC ? <Command size={19} strokeWidth={1.75} aria-hidden="true" /> : <SquareSlash size={19} strokeWidth={1.75} aria-hidden="true" />}
       </button>
       <span className="wb-rail-sep" aria-hidden="true" />
       {items.map((i, at) => (
