@@ -10,12 +10,14 @@ package vault
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // ErrDecrypt is returned when a sealed secret cannot be decrypted with any
@@ -169,6 +171,66 @@ func (v *Vault) Rewrap(s Sealed, aad []byte) (Sealed, error) {
 	}
 	defer clear(pt)
 	return v.Seal(pt, aad)
+}
+
+func derivePurposeKey(masterKey []byte, purpose string) []byte {
+	mac := hmac.New(sha256.New, masterKey)
+	_, _ = mac.Write([]byte("corral-vault-mac-v1:" + purpose))
+	return mac.Sum(nil)
+}
+
+// Fingerprint computes a keyed HMAC-SHA256 fingerprint for data under a
+// domain-separated key derived from the current master key. The returned token
+// embeds the key ID ("v1:<keyID>:<hex>") so VerifyFingerprint continues to
+// validate across master key rotations while the previous key is configured.
+func (v *Vault) Fingerprint(purpose string, data []byte) string {
+	if v == nil || v.current == "" {
+		return ""
+	}
+	mk := v.keys[v.current]
+	if len(mk) == 0 {
+		return ""
+	}
+	sub := derivePurposeKey(mk, purpose)
+	defer clear(sub)
+	mac := hmac.New(sha256.New, sub)
+	_, _ = mac.Write(data)
+	return "v1:" + v.current + ":" + hex.EncodeToString(mac.Sum(nil))
+}
+
+// IsCurrentFingerprint reports whether token was produced under the active
+// master key.
+func (v *Vault) IsCurrentFingerprint(token string) bool {
+	if v == nil || v.current == "" {
+		return false
+	}
+	return strings.HasPrefix(token, "v1:"+v.current+":")
+}
+
+// VerifyFingerprint reports whether token is a valid Fingerprint of data under
+// purpose for any master key known to the vault (current or previous).
+func (v *Vault) VerifyFingerprint(purpose string, data []byte, token string) bool {
+	if v == nil || !strings.HasPrefix(token, "v1:") {
+		return false
+	}
+	rest := strings.TrimPrefix(token, "v1:")
+	kid, hexMac, ok := strings.Cut(rest, ":")
+	if !ok || kid == "" || len(hexMac) != sha256.Size*2 {
+		return false
+	}
+	wantMac, err := hex.DecodeString(hexMac)
+	if err != nil {
+		return false
+	}
+	mk, exists := v.keys[kid]
+	if !exists || len(mk) == 0 {
+		return false
+	}
+	sub := derivePurposeKey(mk, purpose)
+	defer clear(sub)
+	mac := hmac.New(sha256.New, sub)
+	_, _ = mac.Write(data)
+	return subtle.ConstantTimeCompare(mac.Sum(nil), wantMac) == 1
 }
 
 func gcmSeal(key, plaintext, aad []byte) ([]byte, error) {

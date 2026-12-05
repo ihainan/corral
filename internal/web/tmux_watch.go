@@ -1929,6 +1929,36 @@ func (m *tmuxWatchManager) isSuppressed(sessID, paneID string, round int64) bool
 	return ps != nil && ps.suppressedRound == round
 }
 
+// paneSummaryInfo returns the last published tmuxSummary herdrAgent entry and
+// hostShort for (sessID, paneID) so server-side notifications compute the exact
+// same row title as the frontend agent list (thread_title / bare_title / cwd).
+func (m *tmuxWatchManager) paneSummaryInfo(sessID, paneID string) (herdrAgent, string, bool) {
+	if m == nil || sessID == "" || paneID == "" {
+		return herdrAgent{}, "", false
+	}
+	m.mu.Lock()
+	w := m.sessToHost[sessID]
+	m.mu.Unlock()
+	if w == nil {
+		return herdrAgent{}, "", false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	ws := w.sessions[sessID]
+	if ws == nil || ws.tracker == nil || ws.tracker.lastSummary == nil {
+		return herdrAgent{}, "", false
+	}
+	sum := ws.tracker.lastSummary
+	for _, grp := range sum.Workspaces {
+		for _, a := range grp.Agents {
+			if a.PaneID == paneID {
+				return a, sum.HostShort, true
+			}
+		}
+	}
+	return herdrAgent{}, sum.HostShort, false
+}
+
 // markInterruptedRound is called exclusively from Server.mayMarkRoundInterrupted
 // in notify_gate.go. It mirrors seenRounds.markInterruptedRound for tmux panes
 // and propagates across peer sessions attached to the same tmux session.

@@ -318,6 +318,7 @@ export interface AdminSystemStatus {
   online_sessions: number
   corrald_enabled: boolean
   corrald_available: boolean
+  webhook_prefixes?: string[]
 }
 
 export type AdminSettingSource = 'env' | 'db' | 'default'

@@ -5,20 +5,27 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
+	"io"
+	"log/slog"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/ihainan/corral/internal/store"
+	"github.com/ihainan/corral/internal/vault"
 )
 
 // Supported notification webhook channel identifiers.
@@ -40,7 +47,25 @@ const (
 	// DefaultNtfyBaseURL is the default public ntfy server origin.
 	// It is NEVER exempted from CORRAL_WEBHOOK_PREFIXES.
 	DefaultNtfyBaseURL = "https://ntfy.sh"
+
+	// WebhookEndpointFingerprintPurpose is the domain-separation purpose string
+	// used with vault.Vault.Fingerprint to detect webhook URL/endpoint changes
+	// without storing plaintext URL paths or query parameters in SQLite.
+	WebhookEndpointFingerprintPurpose = "webhook-endpoint"
 )
+
+// AllWebhookChannels lists all supported webhook channel identifiers in UI order.
+var AllWebhookChannels = []string{
+	ChannelGeneric,
+	ChannelBark,
+	ChannelDingTalk,
+	ChannelWeCom,
+	ChannelFeishu,
+	ChannelTelegram,
+	ChannelNtfy,
+	ChannelSlack,
+	ChannelDiscord,
+}
 
 // ValidChannel reports whether ch is a supported webhook channel identifier.
 func ValidChannel(ch string) bool {
@@ -212,8 +237,8 @@ func (t WebhookTarget) FinalURL(now time.Time) (string, error) {
 }
 
 // SafeTargetLabel returns a non-secret summary of the webhook destination
-// suitable for storage in push_deliveries.target (never includes tokens,
-// secrets, or query strings).
+// suitable for storage in push_deliveries.target (protocol-less host:port only;
+// never includes paths, topics, tokens, secrets, or query strings).
 func (t WebhookTarget) SafeTargetLabel() string {
 	ch := NormalizeChannel(t.Channel)
 	raw := strings.TrimSpace(t.URL)
@@ -229,45 +254,144 @@ func (t WebhookTarget) SafeTargetLabel() string {
 	if err != nil || u.Host == "" {
 		return ch
 	}
-	host := strings.ToLower(u.Host)
-	if ch == ChannelNtfy && strings.TrimSpace(t.Topic) != "" {
-		return clipRunes(host+"/"+strings.TrimSpace(t.Topic), 80)
-	}
-	return clipRunes(host, 80)
+	return clipRunes(strings.ToLower(u.Host), 80)
 }
 
-// SecretsForRedaction returns every sensitive string associated with target
-// so error messages and logs can scrub them completely.
-func (t WebhookTarget) SecretsForRedaction() []string {
-	var out []string
-	add := func(s string) {
-		s = strings.TrimSpace(s)
-		if s != "" {
-			out = append(out, s)
+// WebhookEndpointFingerprintInput builds the canonical byte input hashed by
+// vault.Vault.Fingerprint to detect any change to a channel's destination URL
+// (including path segments, query credentials, or ntfy topic) without persisting
+// the raw URL in plaintext.
+func WebhookEndpointFingerprintInput(channel, rawURL, topic string) []byte {
+	ch := NormalizeChannel(channel)
+	raw := strings.TrimSpace(rawURL)
+	switch ch {
+	case ChannelTelegram:
+		if raw == "" {
+			raw = DefaultTelegramBaseURL
 		}
+		return []byte(ch + "\x00" + canonicalizeFingerprintURL(raw, true))
+	case ChannelNtfy:
+		if raw == "" {
+			raw = DefaultNtfyBaseURL
+		}
+		return []byte(ch + "\x00" + canonicalizeFingerprintURL(raw, true) + "\x00" + strings.TrimSpace(topic))
+	default:
+		return []byte(ch + "\x00" + canonicalizeFingerprintURL(raw, false))
 	}
-	add(t.SignSecret)
-	add(t.BotToken)
-	add(t.AccessToken)
-	if raw := strings.TrimSpace(t.URL); raw != "" {
-		if u, err := url.Parse(raw); err == nil {
-			for _, vals := range u.Query() {
-				for _, v := range vals {
-					if len(v) >= 4 {
-						add(v)
-					}
-				}
-			}
-			segs := strings.Split(strings.Trim(u.Path, "/"), "/")
-			if len(segs) > 0 {
-				last := segs[len(segs)-1]
-				if len(last) >= 8 && last != "send" && last != "push" && last != "sendMessage" {
-					add(last)
-				}
-			}
-		}
+}
+
+func canonicalizeFingerprintURL(raw string, trimTrailingSlash bool) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return strings.TrimSpace(raw)
+	}
+	p := u.EscapedPath()
+	if trimTrailingSlash {
+		p = strings.TrimRight(p, "/")
+	}
+	out := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) + p
+	if u.RawQuery != "" {
+		out += "?" + u.RawQuery
 	}
 	return out
+}
+
+// MigrateWebhookConfigs runs idempotently at startup (once Vault is available)
+// to:
+//  1. Atomically migrate any legacy plaintext user_settings.data.webhook URLs
+//     into vault-sealed user_webhook_config rows (channel "generic") and remove
+//     the plaintext field from user_settings.data.
+//  2. Backfill origin-only display_url and current-key HMAC endpoint_fingerprint
+//     on existing user_webhook_config rows (for example after migration 0042 or
+//     master-key rotation).
+func MigrateWebhookConfigs(ctx context.Context, st *store.Store, v *vault.Vault, log *slog.Logger) error {
+	if st == nil || v == nil {
+		return nil
+	}
+	if log == nil {
+		log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	// 1. Migrate legacy plaintext user_settings.data.webhook rows.
+	uids, err := st.ListUserIDsWithLegacyWebhook(ctx)
+	if err != nil {
+		return fmt.Errorf("list legacy webhook settings: %w", err)
+	}
+	for _, uid := range uids {
+		migrated, err := st.MigrateLegacyWebhookForUser(ctx, uid, func(rawURL string) (*store.WebhookConfig, error) {
+			raw, err := json.Marshal(WebhookSecrets{URL: rawURL})
+			if err != nil {
+				return nil, err
+			}
+			defer clear(raw)
+			sealed, err := v.Seal(raw, webhookVaultAAD(uid))
+			if err != nil {
+				return nil, err
+			}
+			return &store.WebhookConfig{
+				UserID:              uid,
+				Channel:             ChannelGeneric,
+				DisplayURL:          MaskWebhookURL(ChannelGeneric, rawURL, ""),
+				EndpointFingerprint: v.Fingerprint(WebhookEndpointFingerprintPurpose, WebhookEndpointFingerprintInput(ChannelGeneric, rawURL, "")),
+				HasSecret:           false,
+				Ciphertext:          sealed.Ciphertext,
+				WrappedKey:          sealed.WrappedKey,
+				KeyID:               sealed.KeyID,
+			}, nil
+		})
+		if err != nil {
+			return fmt.Errorf("migrate legacy webhook for user %d: %w", uid, err)
+		}
+		if migrated {
+			log.Info("migrated legacy plaintext webhook to encrypted channel config", "user", uid)
+		}
+	}
+
+	// 2. Backfill/sanitize display_url and endpoint_fingerprint for existing rows.
+	cfgs, err := st.ListAllWebhookConfigs(ctx)
+	if err != nil {
+		return fmt.Errorf("list webhook configs: %w", err)
+	}
+	for _, cfg := range cfgs {
+		if len(cfg.Ciphertext) == 0 {
+			continue
+		}
+		needFP := cfg.EndpointFingerprint == "" || !v.IsCurrentFingerprint(cfg.EndpointFingerprint)
+		needDisplay := cfg.DisplayURL == "" || !isOriginOnlyMaskedURL(cfg.DisplayURL)
+		if !needFP && !needDisplay {
+			continue
+		}
+		plain, err := v.Open(vault.Sealed{
+			Ciphertext: cfg.Ciphertext,
+			WrappedKey: cfg.WrappedKey,
+			KeyID:      cfg.KeyID,
+		}, webhookVaultAAD(cfg.UserID))
+		if err != nil {
+			// Unreadable row (e.g. rotated key without previous key) is already
+			// reported by auditSecretsAtStartup; never block startup on it.
+			continue
+		}
+		var sec WebhookSecrets
+		uerr := json.Unmarshal(plain, &sec)
+		clear(plain)
+		if uerr != nil {
+			continue
+		}
+		ch := NormalizeChannel(cfg.Channel)
+		safeDisplay := MaskWebhookURL(ch, sec.URL, cfg.Topic)
+		fp := v.Fingerprint(WebhookEndpointFingerprintPurpose, WebhookEndpointFingerprintInput(ch, sec.URL, cfg.Topic))
+		if err := st.UpdateWebhookMetadata(ctx, cfg.UserID, safeDisplay, fp, cfg.Version); err != nil {
+			return fmt.Errorf("update webhook metadata for user %d: %w", cfg.UserID, err)
+		}
+	}
+	return nil
+}
+
+func isOriginOnlyMaskedURL(s string) bool {
+	u, err := url.Parse(s)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	return u.Path == "/••••"
 }
 
 // ResolveNoteURL builds the absolute public URL for noteURL when publicURL is
@@ -352,6 +476,30 @@ func BuildWebhookRequest(ctx context.Context, target WebhookTarget, note Note, p
 		return nil, err
 	}
 
+	// Preserve the exact pre-multi-channel baseline contract for generic JSON:
+	// raw title/body (no trimming or fallback), original relative note.URL, and
+	// exact Content-Type: application/json.
+	if ch == ChannelGeneric {
+		gTitle, gText := note.Title, note.Body
+		if zh && note.TitleZh != "" {
+			gTitle, gText = note.TitleZh, note.BodyZh
+		}
+		bodyBytes, err := json.Marshal(map[string]string{
+			"title": gTitle,
+			"body":  gText,
+			"url":   note.URL,
+		})
+		if err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(bodyBytes))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	}
+
 	title, text := strings.TrimSpace(note.Title), strings.TrimSpace(note.Body)
 	if zh && strings.TrimSpace(note.TitleZh) != "" {
 		title = strings.TrimSpace(note.TitleZh)
@@ -360,7 +508,7 @@ func BuildWebhookRequest(ctx context.Context, target WebhookTarget, note Note, p
 	if title == "" {
 		title = "Corral"
 	}
-	fullURL, genericURL := ResolveNoteURL(publicURL, note.URL)
+	fullURL, _ := ResolveNoteURL(publicURL, note.URL)
 	linkLabel := openInCorralLabel(zh)
 
 	var (
@@ -370,13 +518,6 @@ func BuildWebhookRequest(ctx context.Context, target WebhookTarget, note Note, p
 	)
 
 	switch ch {
-	case ChannelGeneric:
-		bodyBytes, err = json.Marshal(map[string]string{
-			"title": title,
-			"body":  text,
-			"url":   genericURL,
-		})
-
 	case ChannelBark:
 		barkBody := text
 		if barkBody == "" {
@@ -587,275 +728,141 @@ func BuildWebhookRequest(ctx context.Context, target WebhookTarget, note Note, p
 	return req, nil
 }
 
-// CheckWebhookResponse evaluates HTTP status and channel-specific JSON error
-// codes returned by providers such as DingTalk, WeCom, Feishu, Telegram, and Bark.
-func CheckWebhookResponse(channel string, statusCode int, body []byte, secrets ...string) (bool, string) {
+// CheckWebhookResponse evaluates HTTP status and channel-specific numeric JSON
+// error codes returned by known providers (DingTalk, WeCom, Feishu, Telegram,
+// Bark). It NEVER persists or returns upstream free-text error messages or
+// response bodies so echoed credentials or signatures can never leak into logs
+// or push_deliveries.
+func CheckWebhookResponse(channel string, statusCode int, body []byte) (bool, string) {
 	ch := NormalizeChannel(channel)
+	providerCode := extractProviderErrorCode(ch, body)
 	if statusCode < 200 || statusCode >= 300 {
-		snippet := SanitizeDeliveryReason(string(body), secrets...)
-		if snippet != "" {
-			return false, clipRunes(fmt.Sprintf("HTTP %d: %s", statusCode, snippet), 200)
+		if providerCode != "" {
+			return false, fmt.Sprintf("HTTP %d (%s)", statusCode, providerCode)
 		}
 		return false, fmt.Sprintf("HTTP %d", statusCode)
 	}
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return true, ""
-	}
-	switch ch {
-	case ChannelDingTalk, ChannelWeCom:
-		var r struct {
-			ErrCode int    `json:"errcode"`
-			ErrMsg  string `json:"errmsg"`
-		}
-		if json.Unmarshal(trimmed, &r) == nil && r.ErrCode != 0 {
-			msg := SanitizeDeliveryReason(r.ErrMsg, secrets...)
-			if msg != "" {
-				return false, clipRunes(fmt.Sprintf("HTTP %d (errcode %d: %s)", statusCode, r.ErrCode, msg), 200)
-			}
-			return false, fmt.Sprintf("HTTP %d (errcode %d)", statusCode, r.ErrCode)
-		}
-	case ChannelFeishu:
-		var r struct {
-			Code       int    `json:"code"`
-			Msg        string `json:"msg"`
-			StatusCode int    `json:"StatusCode"`
-			StatusMsg  string `json:"StatusMessage"`
-		}
-		if json.Unmarshal(trimmed, &r) == nil {
-			code := r.Code
-			msg := r.Msg
-			if code == 0 && r.StatusCode != 0 {
-				code = r.StatusCode
-				msg = r.StatusMsg
-			}
-			if code != 0 {
-				clean := SanitizeDeliveryReason(msg, secrets...)
-				if clean != "" {
-					return false, clipRunes(fmt.Sprintf("HTTP %d (code %d: %s)", statusCode, code, clean), 200)
-				}
-				return false, fmt.Sprintf("HTTP %d (code %d)", statusCode, code)
-			}
-		}
-	case ChannelTelegram:
-		var r struct {
-			OK          *bool  `json:"ok"`
-			ErrorCode   int    `json:"error_code"`
-			Description string `json:"description"`
-		}
-		if json.Unmarshal(trimmed, &r) == nil && r.OK != nil && !*r.OK {
-			desc := SanitizeDeliveryReason(r.Description, secrets...)
-			if desc != "" {
-				return false, clipRunes(fmt.Sprintf("HTTP %d (error %d: %s)", statusCode, r.ErrorCode, desc), 200)
-			}
-			return false, fmt.Sprintf("HTTP %d (error %d)", statusCode, r.ErrorCode)
-		}
-	case ChannelBark:
-		var r struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-		}
-		if json.Unmarshal(trimmed, &r) == nil && r.Code != 0 && r.Code != 200 {
-			msg := SanitizeDeliveryReason(r.Message, secrets...)
-			if msg != "" {
-				return false, clipRunes(fmt.Sprintf("HTTP %d (code %d: %s)", statusCode, r.Code, msg), 200)
-			}
-			return false, fmt.Sprintf("HTTP %d (code %d)", statusCode, r.Code)
-		}
+	if providerCode != "" {
+		return false, fmt.Sprintf("HTTP %d (%s)", statusCode, providerCode)
 	}
 	return true, ""
 }
 
-// Masking & Sanitization -------------------------------------------------
-
-func maskSecretSegment(s string) string {
-	s = strings.TrimSpace(s)
-	if s == "" {
+func extractProviderErrorCode(ch string, body []byte) string {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return ""
-	}
-	r := []rune(s)
-	if len(r) <= 8 {
-		return "••••"
-	}
-	return "••••" + string(r[len(r)-4:])
-}
-
-// MaskWebhookURL produces a masked display URL for API responses and the UI.
-// It never echoes plaintext access tokens, webhook keys, bot tokens, or
-// sensitive path/query parameters.
-func MaskWebhookURL(channel, rawURL, topic string) string {
-	ch := NormalizeChannel(channel)
-	raw := strings.TrimSpace(rawURL)
-	if ch == ChannelTelegram {
-		if raw == "" {
-			raw = DefaultTelegramBaseURL
-		}
-		u, err := url.Parse(raw)
-		if err != nil || u.Host == "" {
-			return DefaultTelegramBaseURL + "/bot••••/sendMessage"
-		}
-		base := u.Scheme + "://" + u.Host + strings.TrimRight(u.EscapedPath(), "/")
-		return base + "/bot••••/sendMessage"
-	}
-	if ch == ChannelNtfy {
-		if raw == "" {
-			raw = DefaultNtfyBaseURL
-		}
-		u, err := url.Parse(raw)
-		if err != nil || u.Host == "" {
-			return raw
-		}
-		base := u.Scheme + "://" + u.Host + strings.TrimRight(u.EscapedPath(), "/")
-		if t := strings.TrimSpace(topic); t != "" {
-			return base + "/" + t
-		}
-		return base
-	}
-	if raw == "" {
-		return ""
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
-		return "••••"
-	}
-
-	// Mask query parameter values (preserving parameter names for clarity).
-	maskedQuery := ""
-	if u.RawQuery != "" {
-		parts := strings.Split(u.RawQuery, "&")
-		outParts := make([]string, 0, len(parts))
-		for _, p := range parts {
-			if p == "" {
-				continue
-			}
-			k, v, hasEq := strings.Cut(p, "=")
-			if !hasEq {
-				outParts = append(outParts, k)
-				continue
-			}
-			decV, err := url.QueryUnescape(v)
-			if err != nil {
-				decV = v
-			}
-			outParts = append(outParts, k+"="+maskSecretSegment(decV))
-		}
-		maskedQuery = strings.Join(outParts, "&")
-	}
-
-	// Mask sensitive path segments according to channel conventions.
-	maskedPath := u.EscapedPath()
-	segs := strings.Split(strings.TrimPrefix(maskedPath, "/"), "/")
-	maskLastSeg := func() {
-		if len(segs) > 0 && segs[len(segs)-1] != "" {
-			segs[len(segs)-1] = maskSecretSegment(segs[len(segs)-1])
-		}
 	}
 	switch ch {
-	case ChannelBark:
-		// https://api.day.app/<device_key> -> keep /push if exact, otherwise mask device key segment.
-		if len(segs) > 0 && segs[len(segs)-1] != "" && !strings.EqualFold(segs[len(segs)-1], "push") {
-			maskLastSeg()
-		}
-	case ChannelFeishu, ChannelDiscord:
-		// .../hook/<token>, .../api/webhooks/<id>/<token>
-		maskLastSeg()
-	case ChannelSlack:
-		// /services/<T>/<B>/<token> -> mask B and token
-		if len(segs) >= 4 && segs[0] == "services" {
-			segs[2] = "••••"
-			segs[3] = maskSecretSegment(segs[3])
-		} else {
-			maskLastSeg()
-		}
 	case ChannelDingTalk, ChannelWeCom:
-		// Credential is in query (?access_token= / ?key=); if path is non-standard and query empty, mask last segment.
-		if maskedQuery == "" {
-			maskLastSeg()
+		var r struct {
+			ErrCode int `json:"errcode"`
 		}
-	default: // ChannelGeneric
-		// Mask the trailing path segment whenever present so path-embedded keys are never echoed.
-		if len(segs) > 0 && segs[len(segs)-1] != "" {
-			maskLastSeg()
+		if json.Unmarshal(trimmed, &r) == nil && r.ErrCode != 0 {
+			return fmt.Sprintf("errcode %d", r.ErrCode)
+		}
+	case ChannelFeishu:
+		var r struct {
+			Code       int `json:"code"`
+			StatusCode int `json:"StatusCode"`
+		}
+		if json.Unmarshal(trimmed, &r) == nil {
+			code := r.Code
+			if code == 0 {
+				code = r.StatusCode
+			}
+			if code != 0 {
+				return fmt.Sprintf("code %d", code)
+			}
+		}
+	case ChannelTelegram:
+		var r struct {
+			OK        *bool `json:"ok"`
+			ErrorCode int   `json:"error_code"`
+		}
+		if json.Unmarshal(trimmed, &r) == nil && r.OK != nil && !*r.OK {
+			if r.ErrorCode != 0 {
+				return fmt.Sprintf("error_code %d", r.ErrorCode)
+			}
+			return "error"
+		}
+	case ChannelBark:
+		var r struct {
+			Code int `json:"code"`
+		}
+		if json.Unmarshal(trimmed, &r) == nil && r.Code != 0 && r.Code != 200 {
+			return fmt.Sprintf("code %d", r.Code)
 		}
 	}
-
-	rebuiltPath := ""
-	if maskedPath != "" {
-		if strings.HasPrefix(maskedPath, "/") {
-			rebuiltPath = "/" + strings.Join(segs, "/")
-		} else {
-			rebuiltPath = strings.Join(segs, "/")
-		}
-	}
-	res := u.Scheme + "://" + u.Host + rebuiltPath
-	if maskedQuery != "" {
-		res += "?" + maskedQuery
-	}
-	return res
+	return ""
 }
 
-var (
-	reDeliveryURL       = regexp.MustCompile(`(?i)\bhttps?://[^\s"'<>]+`)
-	reTelegramBotSeg    = regexp.MustCompile(`/bot[^/\s?]+`)
-	reSlackServiceSeg   = regexp.MustCompile(`/services/[^/\s?]+/[^/\s?]+/[^/\s?]+`)
-	reDiscordHookSeg    = regexp.MustCompile(`/api/webhooks/[^/\s?]+/[^/\s?]+`)
-	reFeishuHookSeg     = regexp.MustCompile(`/bot/v2/hook/[^/\s?]+`)
-	reNamedSecretPair   = regexp.MustCompile(`(?i)\b(access_token|token|key|secret|sign|authorization|password)(\s*[:=]\s*)(?:(?:bearer|basic)\s+)?([^\s&"',;}\]]+)`)
-	reBearerHeaderValue = regexp.MustCompile(`(?i)\bbearer\s+[^\s"',;}\]]+`)
-)
+// Masking & Error Classification -----------------------------------------
 
-// SanitizeDeliveryReason removes secrets, tokens, and URL query strings from
-// an error or response snippet so nothing sensitive is ever written to logs or
-// push_deliveries.
-func SanitizeDeliveryReason(raw string, secrets ...string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	for _, sec := range secrets {
-		sec = strings.TrimSpace(sec)
-		if len(sec) < 3 {
-			continue
-		}
-		s = strings.ReplaceAll(s, sec, "***")
-		if esc := url.QueryEscape(sec); esc != sec {
-			s = strings.ReplaceAll(s, esc, "***")
-		}
-		if esc := url.PathEscape(sec); esc != sec {
-			s = strings.ReplaceAll(s, esc, "***")
+// MaskWebhookURL produces a safe display URL containing ONLY scheme, host,
+// optional port, and a fixed "/••••" path placeholder ("scheme://host/••••").
+// It never retains any path segment, query parameter name/value, topic, or
+// trailing characters from credentials.
+func MaskWebhookURL(channel, rawURL, _ string) string {
+	ch := NormalizeChannel(channel)
+	raw := strings.TrimSpace(rawURL)
+	if raw == "" {
+		switch ch {
+		case ChannelTelegram:
+			raw = DefaultTelegramBaseURL
+		case ChannelNtfy:
+			raw = DefaultNtfyBaseURL
+		default:
+			return ""
 		}
 	}
-	s = reDeliveryURL.ReplaceAllStringFunc(s, func(rawU string) string {
-		u, err := url.Parse(rawU)
-		if err != nil || u.Host == "" {
-			return "[redacted-url]"
-		}
-		p := u.EscapedPath()
-		p = reTelegramBotSeg.ReplaceAllString(p, "/bot***")
-		p = reSlackServiceSeg.ReplaceAllString(p, "/services/***")
-		p = reDiscordHookSeg.ReplaceAllString(p, "/api/webhooks/***")
-		p = reFeishuHookSeg.ReplaceAllString(p, "/bot/v2/hook/***")
-		return u.Scheme + "://" + u.Host + p
-	})
-	s = reTelegramBotSeg.ReplaceAllString(s, "/bot***")
-	s = reNamedSecretPair.ReplaceAllString(s, "$1$2***")
-	s = reBearerHeaderValue.ReplaceAllString(s, "Bearer ***")
-	s = strings.Join(strings.Fields(s), " ")
-	return clipRunes(s, 200)
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "••••"
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) + "/••••"
 }
 
-// SanitizeTransportError extracts a safe, human-readable transport failure
-// reason without embedding the request URL (Go's *url.Error includes the full
-// URL including query strings and path tokens).
-func SanitizeTransportError(err error, secrets ...string) string {
+// ClassifyTransportError maps a Go HTTP/transport error to a fixed local error
+// category without retaining upstream text, URLs, paths, or credentials.
+func ClassifyTransportError(err error) string {
 	if err == nil {
 		return ""
 	}
-	var ue *url.Error
-	if errors.As(err, &ue) && ue.Err != nil {
-		return SanitizeDeliveryReason(ue.Err.Error(), secrets...)
+	if errors.Is(err, context.Canceled) {
+		return "canceled"
 	}
-	return SanitizeDeliveryReason(err.Error(), secrets...)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	if errors.Is(err, http.ErrUseLastResponse) {
+		return "redirect_blocked"
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return "timeout"
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return "dns_error"
+	}
+	var (
+		x509Unk  x509.UnknownAuthorityError
+		x509Host x509.HostnameError
+		x509Cert x509.CertificateInvalidError
+		x509Sys  x509.SystemRootsError
+		tlsRec   tls.RecordHeaderError
+		tlsAlert tls.AlertError
+	)
+	if errors.As(err, &x509Unk) || errors.As(err, &x509Host) || errors.As(err, &x509Cert) ||
+		errors.As(err, &x509Sys) || errors.As(err, &tlsRec) || errors.As(err, &tlsAlert) {
+		return "tls_error"
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return "connection_error"
+	}
+	return "request_failed"
 }
 
 // SummarizeUserAgent turns a browser User-Agent string into a concise,
@@ -903,70 +910,91 @@ func SummarizeUserAgent(ua string) string {
 
 // Title-Only Privacy Redaction -------------------------------------------
 
-var (
-	rePathLike = regexp.MustCompile(`(?:^|[\s("'\x60])(?:~?/[A-Za-z0-9._/@-]+|[A-Za-z]:\\[A-Za-z0-9._\\-]+)`)
-	reCodeLike = regexp.MustCompile("`|[;&|]{1,2}|\\$\\(|=>|==|!=|:=|\\{[^}]*\\}")
-)
-
-func looksLikePathOrCode(s string) bool {
-	if s == "" {
-		return false
+// trustedTitleOnlyProgram maps only recognized, server-classified agent program
+// identifiers to their canonical display names. User-controlled strings (pane
+// labels, session titles, workspace names, first prompts, hostnames) are never
+// accepted here.
+func trustedTitleOnlyProgram(agent string) (en, zh string, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(agent)) {
+	case "claude", "claude code":
+		return "Claude Code", "Claude Code", true
+	case "codex":
+		return "Codex", "Codex", true
+	case "opencode":
+		return "OpenCode", "OpenCode", true
+	case "gemini", "gemini cli":
+		return "Gemini CLI", "Gemini CLI", true
+	case "agy", "antigravity", "antigravity cli":
+		return "Antigravity CLI", "Antigravity CLI", true
+	case "devin", "devin-cli":
+		return "Devin", "Devin", true
+	case "pi", "pi-coding-agent":
+		return "pi", "pi", true
+	default:
+		return "", "", false
 	}
-	return strings.ContainsAny(s, "/\\`") || rePathLike.MatchString(s) || reCodeLike.MatchString(s)
 }
 
-func safeTitleOnlyActor(note Note) (en, zh string) {
-	pick := func(primary, fallback, def string) string {
-		p := strings.TrimSpace(primary)
-		f := strings.TrimSpace(fallback)
-		if p != "" && !looksLikePathOrCode(p) {
-			return clipRunes(p, 32)
-		}
-		if f != "" && !looksLikePathOrCode(f) {
-			return clipRunes(f, 32)
-		}
-		return def
-	}
-	en = pick(note.Agent, note.Task, "Agent")
-	zh = pick(note.AgentZh, note.TaskZh, "智能体")
-	if zh == "智能体" && en != "Agent" {
-		zh = en
-	}
-	if en == "Agent" && zh != "智能体" {
-		en = zh
-	}
-	return en, zh
-}
-
-func sanitizeTitleOnlyHeading(rawTitle, actionEn, actor string, zh bool) string {
-	t := strings.TrimSpace(rawTitle)
-	if t == "" || looksLikePathOrCode(t) {
-		if actor != "" {
-			if zh {
-				return actionEn + "：" + actor
-			}
-			return actionEn + ": " + actor
-		}
-		return actionEn
-	}
-	return t
-}
-
-// ApplyTitleOnly strips commands, code snippets, raw questions, file paths,
-// rich details, and quick-action buttons from note while keeping a concise
-// summary of which agent needs attention / finished / failed.
-// Safe to call on both Web Push and Webhook notes; idempotent.
+// ApplyTitleOnly completely rebuilds note from fixed status copy and either a
+// trusted agent program name (Claude Code, Codex, etc.) or "Corral". It never
+// retains original titles, bodies, pane labels, session titles, workspace
+// names, prompts, commands, Host, Parent, Targets, Detail, Actions, or Answer,
+// while preserving Corral's internal navigation URL and delivery metadata.
+// Safe to call on Web Push, Webhook, summary, and corrald notes; idempotent.
 func ApplyTitleOnly(note Note) Note {
 	if note.Kind == "test" {
 		return note
 	}
-	out := note
-	actorEn, actorZh := safeTitleOnlyActor(note)
 
-	var (
-		actionEn, actionZh string
-		bodyEn, bodyZh     string
-	)
+	out := Note{
+		URL:          note.URL,
+		Tag:          note.Tag,
+		Quiet:        note.Quiet,
+		Kind:         note.Kind,
+		Replace:      note.Replace,
+		Distinct:     note.Distinct,
+		SummaryKind:  note.SummaryKind,
+		Subagent:     note.Subagent,
+		HeldToken:    note.HeldToken,
+		SummaryCount: note.SummaryCount,
+		Seq:          note.Seq,
+		Badge:        note.Badge,
+		BadgeFor:     note.BadgeFor,
+		At:           note.At,
+	}
+
+	if note.Tag == "summary" {
+		if note.Kind == "failed" {
+			out.Title = "Stopped with an error: Corral"
+			out.TitleZh = "出错停止：Corral"
+			if note.SummaryCount > 1 {
+				out.Body = fmt.Sprintf("%d agents stopped with an error.", note.SummaryCount)
+				out.BodyZh = fmt.Sprintf("%d 个智能体出错停止。", note.SummaryCount)
+			} else {
+				out.Body = "An agent stopped with an error."
+				out.BodyZh = "有智能体出错停止。"
+			}
+		} else {
+			out.Title = "Needs your attention: Corral"
+			out.TitleZh = "需要你处理：Corral"
+			if note.SummaryCount > 1 {
+				out.Body = fmt.Sprintf("%d agents need your attention.", note.SummaryCount)
+				out.BodyZh = fmt.Sprintf("%d 个智能体需要你处理。", note.SummaryCount)
+			} else {
+				out.Body = "An agent needs your attention."
+				out.BodyZh = "有智能体需要你处理。"
+			}
+		}
+		return out
+	}
+
+	actorEn, actorZh := "Corral", "Corral"
+	if progEn, progZh, ok := trustedTitleOnlyProgram(note.Agent); ok {
+		actorEn, actorZh = progEn, progZh
+		out.Agent, out.AgentZh = progEn, progZh
+	}
+
+	var actionEn, actionZh, bodyEn, bodyZh string
 	switch note.Kind {
 	case "needs":
 		actionEn, actionZh = "Needs your attention", "需要你处理"
@@ -994,25 +1022,9 @@ func ApplyTitleOnly(note Note) Note {
 		bodyZh = actorZh + " 有新提醒。"
 	}
 
-	// Preserve non-path summary titles (e.g. "3 agents need you: ..."), or
-	// fall back to a clean action + actor heading if the title contains paths/code.
-	if note.Tag == "summary" {
-		if looksLikePathOrCode(out.Title) {
-			out.Title = actionEn
-		}
-		if looksLikePathOrCode(out.TitleZh) {
-			out.TitleZh = actionZh
-		}
-	} else {
-		out.Title = sanitizeTitleOnlyHeading(out.Title, actionEn, actorEn, false)
-		out.TitleZh = sanitizeTitleOnlyHeading(out.TitleZh, actionZh, actorZh, true)
-	}
-
+	out.Title = actionEn + ": " + actorEn
+	out.TitleZh = actionZh + "：" + actorZh
 	out.Body = bodyEn
 	out.BodyZh = bodyZh
-	out.Detail = ""
-	out.DetailZh = ""
-	out.Actions = nil
-	out.Answer = ""
 	return out
 }

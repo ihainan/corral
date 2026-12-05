@@ -101,6 +101,9 @@ func run(log *slog.Logger) error {
 		return err
 	}
 	auditSecretsAtStartup(context.Background(), st, v, log)
+	if err := notify.MigrateWebhookConfigs(context.Background(), st, v, log); err != nil {
+		return fmt.Errorf("migrate webhook configs: %w", err)
+	}
 	authSvc := auth.NewService(st, cfg.LoginIdleTimeout, cfg.LoginAbsoluteLimit)
 	terms := term.NewManager(cfg.DetachTimeout, cfg.MaxSessionsPerUser)
 	terms.OnEnd = func(s *term.Session, state string, d time.Duration) {

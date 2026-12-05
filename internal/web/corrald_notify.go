@@ -1016,7 +1016,7 @@ func (s *Server) deliverCorraldBlocked(key corraldAgentKey, primaryHostID int64,
 		if watched {
 			reason = "viewing"
 		}
-		s.recordNotifySuppression(key.userID, "needs", strings.TrimSpace(ev.Label), reason)
+		s.recordNotifySuppression(key.userID, "needs", ev.Agent, reason)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -1069,12 +1069,18 @@ func (s *Server) deliverCorraldBlocked(key corraldAgentKey, primaryHostID int64,
 	}
 
 	agent, agentZh, where := agentAlertLabels(h.Name, ev.Workspace, ev.Label, ev.Agent)
+	var progEn, progZh string
+	if strings.TrimSpace(ev.Agent) != "" {
+		progEn, progZh = agentProgram(ev.Agent)
+	}
 
 	note := notify.Note{
 		Title:       agent + " needs you",
 		TitleZh:     agentZh + " 在等你处理",
 		Body:        where,
 		BodyZh:      where,
+		Agent:       progEn,
+		AgentZh:     progZh,
 		Task:        agent,
 		TaskZh:      agentZh,
 		SummaryKind: notify.SummaryNeeds,

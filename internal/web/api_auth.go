@@ -562,7 +562,7 @@ func (s *Server) apiGetSettings(w http.ResponseWriter, r *http.Request) {
 			if rawMasked, merr := json.Marshal(masked); merr == nil {
 				out["webhook"] = rawMasked
 			}
-		} else if _, hadEmpty := obj["webhook"]; hadEmpty {
+		} else {
 			out["webhook"] = json.RawMessage(`""`)
 		}
 	}
@@ -607,9 +607,38 @@ func (s *Server) apiPatchSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	uid := currentUser(r).ID
+	var preparedWebhook *store.WebhookTxAction
+	if rawWh, hasWh := b.Set["webhook"]; hasWh {
+		var rawURL string
+		_ = json.Unmarshal(rawWh, &rawURL)
+		rawURL = strings.TrimSpace(rawURL)
+		if rawURL == "" {
+			preparedWebhook = &store.WebhookTxAction{Delete: true}
+		} else {
+			sealed, serr := s.sealWebhookSecrets(uid, notify.WebhookSecrets{URL: rawURL})
+			if serr != nil {
+				s.internalError(w, r, serr)
+				return
+			}
+			preparedWebhook = &store.WebhookTxAction{
+				Save: &store.WebhookConfig{
+					UserID:              uid,
+					Channel:             notify.ChannelGeneric,
+					DisplayURL:          notify.MaskWebhookURL(notify.ChannelGeneric, rawURL, ""),
+					EndpointFingerprint: s.webhookEndpointFingerprint(notify.ChannelGeneric, rawURL, ""),
+					HasSecret:           false,
+					Ciphertext:          sealed.Ciphertext,
+					WrappedKey:          sealed.WrappedKey,
+					KeyID:               sealed.KeyID,
+				},
+			}
+		}
+	}
 	var accepted, superseded []string
-	err := s.store.MergeUserSettingsWithHintMax(r.Context(), currentUser(r).ID, func(old string, maxHintTS int64) (string, error) {
+	err := s.store.MergeUserSettingsWithHintMaxAndWebhook(r.Context(), uid, func(old string, maxHintTS int64) (string, *store.WebhookTxAction, error) {
 		accepted, superseded = nil, nil
+		var whAction *store.WebhookTxAction
 		var obj map[string]json.RawMessage
 		if json.Unmarshal([]byte(old), &obj) != nil || obj == nil {
 			obj = map[string]json.RawMessage{}
@@ -661,10 +690,12 @@ func (s *Server) apiPatchSettings(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if k == "webhook" {
-				// Webhook credentials are vault-sealed in user_webhook_config, never stored plaintext in users.settings.
-				obj[k] = json.RawMessage(`""`)
+				// Webhook credentials are vault-sealed in user_webhook_config in the same transaction;
+				// never retain plaintext webhook URLs in user_settings.data.
+				delete(obj, k)
 				me.Seq[k] = b.Seq
 				accepted = append(accepted, k)
+				whAction = preparedWebhook
 				continue
 			}
 			obj[k], me.Seq[k] = v, b.Seq
@@ -696,12 +727,12 @@ func (s *Server) apiPatchSettings(w http.ResponseWriter, r *http.Request) {
 		obj[settingsWriters] = rawW
 		out, err := json.Marshal(obj)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		if len(out) > 64<<10 {
-			return "", errSettingsTooLarge
+			return "", nil, errSettingsTooLarge
 		}
-		return string(out), nil
+		return string(out), whAction, nil
 	})
 	if errors.Is(err, errSettingsTooLarge) {
 		writeError(w, http.StatusBadRequest, "bad_request", "settings must stay under 64 KiB")
@@ -711,40 +742,9 @@ func (s *Server) apiPatchSettings(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
-	if slices.Contains(accepted, "webhook") {
-		var rawURL string
-		_ = json.Unmarshal(b.Set["webhook"], &rawURL)
-		rawURL = strings.TrimSpace(rawURL)
-		uid := currentUser(r).ID
-		if rawURL == "" {
-			if derr := s.store.DeleteWebhookConfig(r.Context(), uid); derr != nil {
-				s.internalError(w, r, derr)
-				return
-			}
-		} else {
-			sealed, serr := s.sealWebhookSecrets(uid, notify.WebhookSecrets{URL: rawURL})
-			if serr != nil {
-				s.internalError(w, r, serr)
-				return
-			}
-			if serr := s.store.SaveWebhookConfig(r.Context(), &store.WebhookConfig{
-				UserID:       uid,
-				Channel:      notify.ChannelGeneric,
-				DisplayURL:   notify.MaskWebhookURL(notify.ChannelGeneric, rawURL, ""),
-				EndpointBase: webhookEndpointBase(notify.ChannelGeneric, rawURL, ""),
-				HasSecret:    false,
-				Ciphertext:   sealed.Ciphertext,
-				WrappedKey:   sealed.WrappedKey,
-				KeyID:        sealed.KeyID,
-			}); serr != nil {
-				s.internalError(w, r, serr)
-				return
-			}
-		}
-	}
-	s.invalidateNotifyPrefs(currentUser(r).ID)
+	s.invalidateNotifyPrefs(uid)
 	if slices.Contains(accepted, "webhook") || slices.Contains(accepted, "notifyNeeds") {
-		s.reconcileCorraldWatchForUser(currentUser(r).ID)
+		s.reconcileCorraldWatchForUser(uid)
 	}
 	sort.Strings(accepted)
 	sort.Strings(superseded)

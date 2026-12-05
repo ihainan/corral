@@ -219,7 +219,8 @@ type PushInfo = {
   enabled: boolean
   public_key?: string
   webhooks?: boolean
-  webhook_prefixes?: string[]
+  webhook_origins?: string[]
+  webhook_channels_allowed?: Record<string, boolean>
   webhook_configured?: boolean
   webhook_channel?: string
   webhook_masked_url?: string
@@ -1027,21 +1028,23 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
   }, [loadConfig])
 
   const info = push.info
-  const prefixes = saved?.webhook_prefixes ?? info?.webhook_prefixes ?? []
+  const origins = saved?.webhook_origins ?? info?.webhook_origins ?? []
+  const channelAllowed = saved?.channel_allowed ?? info?.webhook_channels_allowed
   const webhooksEnabled = Boolean(info?.webhooks)
   const barkPreset = webhooksEnabled
-    ? resolveBarkWebhookPreset(prefixes)
+    ? resolveBarkWebhookPreset(origins)
     : { available: false as const, mode: 'unavailable' as const, fillUrl: null, matchedPrefix: null }
 
   const channelMeta = getWebhookChannelMeta(form.channel)
   const sameSavedChannel = Boolean(saved?.configured && saved.channel === form.channel)
   const hasSavedSecret = Boolean(sameSavedChannel && saved?.has_secret)
-  const prefixCheck = checkWebhookFormPrefix(form, saved, prefixes)
+  const prefixCheck = checkWebhookFormPrefix(form, saved, origins, channelAllowed)
 
   const selectChannel = (ch: WebhookChannel) => {
     setErr('')
     setForm((prev) => {
       if (prev.channel === ch) return prev
+      const savedSame = Boolean(saved?.configured && saved.channel === ch)
       const next: WebhookFormState = {
         channel: ch,
         url: '',
@@ -1049,13 +1052,17 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
         clearSecret: false,
         serverUrl:
           ch === 'telegram'
-            ? (saved?.configured && saved.channel === 'telegram' ? saved.server_url : '') || DEFAULT_TELEGRAM_SERVER_URL
+            ? savedSame
+              ? saved?.server_url || ''
+              : DEFAULT_TELEGRAM_SERVER_URL
             : ch === 'ntfy'
-              ? (saved?.configured && saved.channel === 'ntfy' ? saved.server_url : '') || DEFAULT_NTFY_SERVER_URL
+              ? savedSame
+                ? saved?.server_url || ''
+                : DEFAULT_NTFY_SERVER_URL
               : '',
         botToken: '',
-        chatId: ch === 'telegram' && saved?.configured && saved.channel === 'telegram' ? saved.chat_id : '',
-        topic: ch === 'ntfy' && saved?.configured && saved.channel === 'ntfy' ? saved.topic : '',
+        chatId: ch === 'telegram' && savedSame ? saved?.chat_id || '' : '',
+        topic: ch === 'ntfy' && savedSame ? saved?.topic || '' : '',
         accessToken: '',
       }
       return next
@@ -1066,7 +1073,7 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
     const fillUrl =
       form.channel === 'bark' && barkPreset.available
         ? barkPreset.fillUrl
-        : resolveChannelFillUrl(form.channel, prefixes)
+        : resolveChannelFillUrl(form.channel)
     if (!fillUrl) return
     setErr('')
     if (form.channel === 'telegram' || form.channel === 'ntfy') {
@@ -1085,7 +1092,7 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
   const handleSave = async (e: FormEvent) => {
     e.preventDefault()
     if (busy) return
-    const res = validateAndBuildWebhookPayload(form, saved, prefixes)
+    const res = validateAndBuildWebhookPayload(form, saved, origins, channelAllowed)
     if (!res.ok) {
       setErr(res.error)
       return
@@ -1164,16 +1171,16 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
   return (
     <>
       <section className="section">
-        <h2>{t('push.webhookPrefixesTitle')}</h2>
+        <h2>{t('push.webhookOriginsTitle')}</h2>
         <div className="settings-group">
           <div className="setting setting-stack">
             <div className="setting-label">
-              <span className="hint">{prefixes.length > 0 ? t('push.webhookPrefixesHint') : t('push.webhookPrefixesNone')}</span>
+              <span className="hint">{origins.length > 0 ? t('push.webhookOriginsHint') : t('push.webhookOriginsNone')}</span>
             </div>
-            {prefixes.length > 0 && (
-              <ul className="webhook-prefix-list" aria-label={t('push.webhookPrefixesTitle')}>
-                {prefixes.map((p) => (
-                  <li key={p} className="webhook-prefix-chip mono">{p}</li>
+            {origins.length > 0 && (
+              <ul className="webhook-prefix-list" aria-label={t('push.webhookOriginsTitle')}>
+                {origins.map((origin) => (
+                  <li key={origin} className="webhook-prefix-chip mono">{origin}</li>
                 ))}
               </ul>
             )}
@@ -1193,7 +1200,7 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
                 </div>
                 <div className="webhook-saved-acts">
                   <button type="button" className="btn" disabled={testBusy || busy} onClick={() => void handleSendTest()}>
-                    {t('push.testSend')}
+                    {t('push.sendTestNotification')}
                   </button>
                   <button type="button" className="btn" disabled={busy} onClick={() => void handleClear()}>
                     {t('push.webhookClear')}
@@ -1234,41 +1241,35 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
       <section className="section" data-setting-item={!webhooksEnabled ? 'webhook' : undefined}>
         <h2>{t('push.webhookChannelTitle')}</h2>
         <div className="settings-group">
-          <div className="setting setting-stack">
-            <div className="setting-label">
-              <span className="hint">{t('push.webhookChannelHint')}</span>
-            </div>
-            <div className="webhook-channel-grid" role="radiogroup" aria-label={t('push.webhookChannelTitle')}>
-              {WEBHOOK_CHANNELS.map((ch) => {
-                const selected = form.channel === ch.id
-                const allowed = webhooksEnabled && isChannelPresetAllowed(ch.id, prefixes)
-                const showBadge = webhooksEnabled && ch.defaultPrefix !== null
-                return (
-                  <button
-                    key={ch.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={selected}
-                    className={'webhook-channel-card' + (selected ? ' is-selected' : '')}
-                    disabled={!webhooksEnabled}
-                    onClick={() => selectChannel(ch.id)}
-                  >
-                    <div className="webhook-channel-card-head">
-                      <span className="webhook-channel-card-name">
-                        <span className="setting-icon">{webhookChannelIcon(ch.iconKey)}</span>
-                        <span>{t(ch.labelKey)}</span>
-                      </span>
-                      {showBadge && (
-                        <span className={'webhook-channel-badge ' + (allowed ? 'is-ok' : 'is-warn')}>
-                          {t(allowed ? 'push.webhookPrefixAllowedBadge' : 'push.webhookPrefixBlockedBadge')}
-                        </span>
-                      )}
-                    </div>
-                    <span className="webhook-channel-card-desc">{t(ch.descKey)}</span>
-                  </button>
-                )
-              })}
-            </div>
+          <div className="webhook-channel-list" role="radiogroup" aria-label={t('push.webhookChannelTitle')}>
+            {WEBHOOK_CHANNELS.map((ch) => {
+              const selected = form.channel === ch.id
+              const allowed = webhooksEnabled && isChannelPresetAllowed(ch.id, origins, channelAllowed)
+              const needsAllow = webhooksEnabled && ch.defaultPrefix !== null && !allowed
+              return (
+                <button
+                  key={ch.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  className={'webhook-channel-row' + (selected ? ' is-selected' : '')}
+                  disabled={!webhooksEnabled}
+                  onClick={() => selectChannel(ch.id)}
+                >
+                  <div className="webhook-channel-row-main">
+                    <span className="webhook-channel-row-left">
+                      <span className="webhook-channel-radio" aria-hidden="true" />
+                      <span className="setting-icon">{webhookChannelIcon(ch.iconKey)}</span>
+                      <span className="webhook-channel-name">{t(ch.labelKey)}</span>
+                    </span>
+                    {needsAllow && (
+                      <span className="webhook-channel-status">{t('push.webhookPrefixBlockedBadge')}</span>
+                    )}
+                  </div>
+                  {selected && <span className="webhook-channel-desc">{t(ch.descKey)}</span>}
+                </button>
+              )
+            })}
           </div>
         </div>
       </section>
@@ -1288,7 +1289,11 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
                     type="url"
                     className="input mono"
                     value={form.serverUrl}
-                    placeholder={t('push.channel.telegramServerPlaceholder')}
+                    placeholder={
+                      sameSavedChannel && !saved?.server_url
+                        ? t('push.webhookKeepUrlPlaceholder')
+                        : t('push.channel.telegramServerPlaceholder')
+                    }
                     autoCapitalize="none"
                     autoCorrect="off"
                     spellCheck={false}
@@ -1348,7 +1353,11 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
                     type="url"
                     className="input mono"
                     value={form.serverUrl}
-                    placeholder={t('push.channel.ntfyServerPlaceholder')}
+                    placeholder={
+                      sameSavedChannel && !saved?.server_url
+                        ? t('push.webhookKeepUrlPlaceholder')
+                        : t('push.channel.ntfyServerPlaceholder')
+                    }
                     autoCapitalize="none"
                     autoCorrect="off"
                     spellCheck={false}
@@ -1441,9 +1450,7 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
                       placeholder={
                         sameSavedChannel
                           ? t('push.webhookKeepUrlPlaceholder')
-                          : form.channel === 'bark' && barkPreset.available && barkPreset.mode === 'exact'
-                            ? barkPreset.fillUrl
-                            : t(channelMeta.urlPlaceholderKey)
+                          : t(channelMeta.urlPlaceholderKey)
                       }
                       autoCapitalize="none"
                       autoCorrect="off"
@@ -1459,7 +1466,7 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
                           onClick={applyChannelTemplate}
                         >
                           {form.channel === 'bark'
-                            ? t(barkPreset.available && barkPreset.mode === 'exact' ? 'push.webhookBarkUseExact' : 'push.webhookBarkUse')
+                            ? t('push.webhookBarkUse')
                             : t('push.webhookFillPreset')}
                         </button>
                       </div>
@@ -1608,7 +1615,7 @@ function DeliveriesSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
                 onClick={() => void sendTest()}
               >
                 <Send size={14} aria-hidden="true" />
-                <span>{t('push.testSend')}</span>
+                <span>{t('push.sendTestNotification')}</span>
               </button>
             </div>
           </div>

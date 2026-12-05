@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"strings"
 )
@@ -154,23 +155,89 @@ func (s *Store) DeletePushSubscriptionHard(ctx context.Context, id, version int6
 // Webhook channel config -------------------------------------------------
 
 // WebhookConfig holds a user's notification webhook channel configuration.
-// All sensitive material (webhook URL containing tokens/keys, signing secret,
-// Telegram bot token, ntfy access token) is vault-sealed in
+// All sensitive material (raw webhook URL including path/query credentials,
+// signing secret, Telegram bot token, ntfy access token) is vault-sealed in
 // Ciphertext/WrappedKey/KeyID. Plaintext columns carry only non-secret display
-// or routing fields.
+// or routing metadata and a keyed HMAC fingerprint for change detection.
 type WebhookConfig struct {
-	UserID       int64
-	HasSaved     bool
-	Channel      string // "generic", "bark", "dingtalk", "wecom", "feishu", "telegram", "ntfy", "slack", "discord"
-	DisplayURL   string // masked URL for UI display (never plaintext credentials)
-	EndpointBase string // canonical non-secret endpoint identity for URL-change detection
-	ChatID       string // Telegram chat_id
-	Topic        string // ntfy topic
-	HasSecret    bool   // whether optional/required secret (sign_secret / bot_token / access_token) is stored
-	Ciphertext   []byte
-	WrappedKey   []byte
-	KeyID        string
-	UpdatedAt    int64
+	UserID              int64
+	HasSaved            bool
+	Channel             string // "generic", "bark", "dingtalk", "wecom", "feishu", "telegram", "ntfy", "slack", "discord"
+	DisplayURL          string // origin-only masked URL ("scheme://host/••••")
+	EndpointFingerprint string // keyed HMAC-SHA256 fingerprint for URL/endpoint change detection
+	ChatID              string // Telegram chat_id
+	Topic               string // ntfy topic
+	HasSecret           bool   // whether optional/required secret (sign_secret / bot_token / access_token) is stored
+	Ciphertext          []byte
+	WrappedKey          []byte
+	KeyID               string
+	Version             int64 // monotonic optimistic-concurrency version (starts at 1)
+	UpdatedAt           int64
+}
+
+// WebhookTxAction describes an atomic webhook change executed inside the same
+// SQLite transaction as a user_settings merge.
+type WebhookTxAction struct {
+	Delete bool
+	Save   *WebhookConfig
+}
+
+func clearLegacyWebhookTx(ctx context.Context, tx *sql.Tx, userID int64) error {
+	var old string
+	err := tx.QueryRowContext(ctx, `SELECT data FROM user_settings WHERE user_id = ?`, userID).Scan(&old)
+	if errors.Is(err, sql.ErrNoRows) || strings.TrimSpace(old) == "" {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(old), &obj); err != nil {
+		return err
+	}
+	if obj == nil {
+		return nil
+	}
+	if _, exists := obj["webhook"]; !exists {
+		return nil
+	}
+	delete(obj, "webhook")
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx,
+		`INSERT INTO user_settings (user_id, data) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET data = excluded.data`,
+		userID, string(out))
+	return err
+}
+
+func upsertWebhookConfigTx(ctx context.Context, tx *sql.Tx, c *WebhookConfig, now int64) error {
+	ch := strings.TrimSpace(c.Channel)
+	if ch == "" {
+		ch = "generic"
+	}
+	hasSec := 0
+	if c.HasSecret {
+		hasSec = 1
+	}
+	_, err := tx.ExecContext(ctx,
+		`INSERT INTO user_webhook_config (user_id, channel, display_url, endpoint_fingerprint, chat_id, topic, has_secret, ciphertext, wrapped_key, key_id, version, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+		 ON CONFLICT(user_id) DO UPDATE SET
+		   channel = excluded.channel,
+		   display_url = excluded.display_url,
+		   endpoint_fingerprint = excluded.endpoint_fingerprint,
+		   chat_id = excluded.chat_id,
+		   topic = excluded.topic,
+		   has_secret = excluded.has_secret,
+		   ciphertext = excluded.ciphertext,
+		   wrapped_key = excluded.wrapped_key,
+		   key_id = excluded.key_id,
+		   version = user_webhook_config.version + 1,
+		   updated_at = excluded.updated_at`,
+		c.UserID, ch, c.DisplayURL, c.EndpointFingerprint, c.ChatID, c.Topic, hasSec, c.Ciphertext, c.WrappedKey, c.KeyID, now)
+	return err
 }
 
 // WebhookConfigOf returns the user's saved webhook config (HasSaved == false if none).
@@ -181,9 +248,9 @@ func (s *Store) WebhookConfigOf(ctx context.Context, userID int64) (*WebhookConf
 	}
 	var hasSec int
 	err := s.db.QueryRowContext(ctx,
-		`SELECT channel, display_url, endpoint_base, chat_id, topic, has_secret, ciphertext, wrapped_key, key_id, updated_at
+		`SELECT channel, display_url, endpoint_fingerprint, chat_id, topic, has_secret, ciphertext, wrapped_key, key_id, version, updated_at
 		 FROM user_webhook_config WHERE user_id = ?`, userID).
-		Scan(&c.Channel, &c.DisplayURL, &c.EndpointBase, &c.ChatID, &c.Topic, &hasSec, &c.Ciphertext, &c.WrappedKey, &c.KeyID, &c.UpdatedAt)
+		Scan(&c.Channel, &c.DisplayURL, &c.EndpointFingerprint, &c.ChatID, &c.Topic, &hasSec, &c.Ciphertext, &c.WrappedKey, &c.KeyID, &c.Version, &c.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return c, nil
 	}
@@ -199,8 +266,34 @@ func (s *Store) WebhookConfigOf(ctx context.Context, userID int64) (*WebhookConf
 }
 
 // SaveWebhookConfig upserts the user's webhook configuration including its
-// vault-sealed secret blob.
+// vault-sealed secret blob and clears any legacy plaintext webhook in
+// user_settings within the same transaction.
 func (s *Store) SaveWebhookConfig(ctx context.Context, c *WebhookConfig) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := upsertWebhookConfigTx(ctx, tx, c, s.unix()); err != nil {
+		return err
+	}
+	if err := clearLegacyWebhookTx(ctx, tx, c.UserID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// SaveWebhookConfigVersioned writes a user's webhook configuration with
+// optimistic concurrency control against expectedVersion (0 requires no
+// existing row; >0 requires the row to currently have version == expectedVersion)
+// and clears any legacy plaintext user_settings.data.webhook in the same
+// transaction. Returns ErrConflict if modified concurrently.
+func (s *Store) SaveWebhookConfigVersioned(ctx context.Context, c *WebhookConfig, expectedVersion int64) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	now := s.unix()
 	ch := strings.TrimSpace(c.Channel)
 	if ch == "" {
@@ -210,47 +303,22 @@ func (s *Store) SaveWebhookConfig(ctx context.Context, c *WebhookConfig) error {
 	if c.HasSecret {
 		hasSec = 1
 	}
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO user_webhook_config (user_id, channel, display_url, endpoint_base, chat_id, topic, has_secret, ciphertext, wrapped_key, key_id, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(user_id) DO UPDATE SET
-		   channel = excluded.channel,
-		   display_url = excluded.display_url,
-		   endpoint_base = excluded.endpoint_base,
-		   chat_id = excluded.chat_id,
-		   topic = excluded.topic,
-		   has_secret = excluded.has_secret,
-		   ciphertext = excluded.ciphertext,
-		   wrapped_key = excluded.wrapped_key,
-		   key_id = excluded.key_id,
-		   updated_at = excluded.updated_at`,
-		c.UserID, ch, c.DisplayURL, c.EndpointBase, c.ChatID, c.Topic, hasSec, c.Ciphertext, c.WrappedKey, c.KeyID, now)
-	return err
-}
-
-// SaveWebhookConfigKeepSecret updates only non-secret webhook columns without
-// touching ciphertext/wrapped_key/key_id so concurrent `corral rekey` writes
-// are never reverted. Returns ErrConflict if the row's channel, endpoint_base,
-// or secret presence changed concurrently.
-func (s *Store) SaveWebhookConfigKeepSecret(ctx context.Context, c *WebhookConfig, expectChannel, expectEndpointBase string, expectHasSecret bool) error {
-	now := s.unix()
-	ch := strings.TrimSpace(c.Channel)
-	if ch == "" {
-		ch = "generic"
+	var res sql.Result
+	if expectedVersion <= 0 {
+		res, err = tx.ExecContext(ctx,
+			`INSERT INTO user_webhook_config (user_id, channel, display_url, endpoint_fingerprint, chat_id, topic, has_secret, ciphertext, wrapped_key, key_id, version, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+			 ON CONFLICT(user_id) DO NOTHING`,
+			c.UserID, ch, c.DisplayURL, c.EndpointFingerprint, c.ChatID, c.Topic, hasSec, c.Ciphertext, c.WrappedKey, c.KeyID, now)
+	} else {
+		res, err = tx.ExecContext(ctx,
+			`UPDATE user_webhook_config
+			 SET channel = ?, display_url = ?, endpoint_fingerprint = ?, chat_id = ?, topic = ?, has_secret = ?,
+			     ciphertext = ?, wrapped_key = ?, key_id = ?, version = version + 1, updated_at = ?
+			 WHERE user_id = ? AND version = ?`,
+			ch, c.DisplayURL, c.EndpointFingerprint, c.ChatID, c.Topic, hasSec,
+			c.Ciphertext, c.WrappedKey, c.KeyID, now, c.UserID, expectedVersion)
 	}
-	expectSecFlag := 0
-	if expectHasSecret {
-		expectSecFlag = 1
-	}
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE user_webhook_config
-		 SET display_url = ?, chat_id = ?, topic = ?, updated_at = ?
-		 WHERE user_id = ?
-		   AND channel = ?
-		   AND endpoint_base = ?
-		   AND has_secret = ?
-		   AND ciphertext IS NOT NULL AND length(ciphertext) > 0`,
-		c.DisplayURL, c.ChatID, c.Topic, now, c.UserID, expectChannel, expectEndpointBase, expectSecFlag)
 	if err != nil {
 		return err
 	}
@@ -261,12 +329,240 @@ func (s *Store) SaveWebhookConfigKeepSecret(ctx context.Context, c *WebhookConfi
 	if n == 0 {
 		return ErrConflict
 	}
-	return nil
+	if err := clearLegacyWebhookTx(ctx, tx, c.UserID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
-// DeleteWebhookConfig removes a user's stored webhook configuration.
+// SaveWebhookConfigKeepSecret updates only non-secret webhook columns without
+// touching ciphertext/wrapped_key/key_id so concurrent `corral rekey` writes
+// are never reverted, and clears any legacy user_settings.data.webhook in the
+// same transaction. Returns ErrConflict if the row's channel,
+// endpoint_fingerprint, secret presence, or version changed concurrently.
+func (s *Store) SaveWebhookConfigKeepSecret(ctx context.Context, c *WebhookConfig, expectChannel, expectFingerprint string, expectHasSecret bool, expectedVersion int64) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := s.unix()
+	expectSecFlag := 0
+	if expectHasSecret {
+		expectSecFlag = 1
+	}
+	res, err := tx.ExecContext(ctx,
+		`UPDATE user_webhook_config
+		 SET display_url = ?, chat_id = ?, topic = ?, version = version + 1, updated_at = ?
+		 WHERE user_id = ?
+		   AND channel = ?
+		   AND endpoint_fingerprint = ?
+		   AND has_secret = ?
+		   AND version = ?
+		   AND ciphertext IS NOT NULL AND length(ciphertext) > 0`,
+		c.DisplayURL, c.ChatID, c.Topic, now, c.UserID, expectChannel, expectFingerprint, expectSecFlag, expectedVersion)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrConflict
+	}
+	if err := clearLegacyWebhookTx(ctx, tx, c.UserID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// DeleteWebhookConfig removes a user's stored webhook configuration and clears
+// any legacy plaintext webhook in user_settings within the same transaction.
 func (s *Store) DeleteWebhookConfig(ctx context.Context, userID int64) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM user_webhook_config WHERE user_id = ?`, userID)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM user_webhook_config WHERE user_id = ?`, userID); err != nil {
+		return err
+	}
+	if err := clearLegacyWebhookTx(ctx, tx, userID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// MergeUserSettingsWithHintMaxAndWebhook executes a user_settings merge
+// (including corrald_host_hints max timestamp) and an optional webhook
+// save/delete atomically in a single SQLite transaction.
+func (s *Store) MergeUserSettingsWithHintMaxAndWebhook(
+	ctx context.Context,
+	userID int64,
+	merge func(old string, maxHintTS int64) (string, *WebhookTxAction, error),
+) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	old := "{}"
+	err = tx.QueryRowContext(ctx, `SELECT data FROM user_settings WHERE user_id = ?`, userID).Scan(&old)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	var rawMaxShown, rawMaxDismissed int64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(shown_at), 0), COALESCE(MAX(dismissed_at), 0) FROM corrald_host_hints WHERE user_id = ?`,
+		userID,
+	).Scan(&rawMaxShown, &rawMaxDismissed); err != nil {
+		return err
+	}
+	maxHintTS := max(HintTimestampMillis(rawMaxShown), HintTimestampMillis(rawMaxDismissed))
+
+	data, action, err := merge(old, maxHintTS)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO user_settings (user_id, data) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET data = excluded.data`, userID, data); err != nil {
+		return err
+	}
+	if action != nil {
+		if action.Delete {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM user_webhook_config WHERE user_id = ?`, userID); err != nil {
+				return err
+			}
+		} else if action.Save != nil {
+			if err := upsertWebhookConfigTx(ctx, tx, action.Save, s.unix()); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+// ListUserIDsWithLegacyWebhook returns user IDs whose user_settings.data
+// potentially contains a legacy "webhook" JSON property.
+func (s *Store) ListUserIDsWithLegacyWebhook(ctx context.Context) ([]int64, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT user_id FROM user_settings WHERE data LIKE '%"webhook"%' ORDER BY user_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// MigrateLegacyWebhookForUser atomically migrates a single user's legacy
+// plaintext user_settings.data.webhook into an encrypted user_webhook_config
+// row (if none exists yet and the legacy URL is non-empty) and removes the
+// legacy field from user_settings.data in the same transaction. Idempotent.
+func (s *Store) MigrateLegacyWebhookForUser(ctx context.Context, userID int64, buildCfg func(rawURL string) (*WebhookConfig, error)) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	var old string
+	err = tx.QueryRowContext(ctx, `SELECT data FROM user_settings WHERE user_id = ?`, userID).Scan(&old)
+	if errors.Is(err, sql.ErrNoRows) || strings.TrimSpace(old) == "" {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(old), &obj); err != nil || obj == nil {
+		return false, nil
+	}
+	rawField, exists := obj["webhook"]
+	if !exists {
+		return false, nil
+	}
+	var rawURL string
+	_ = json.Unmarshal(rawField, &rawURL)
+	rawURL = strings.TrimSpace(rawURL)
+
+	migrated := false
+	if rawURL != "" {
+		var count int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_webhook_config WHERE user_id = ?`, userID).Scan(&count); err != nil {
+			return false, err
+		}
+		if count == 0 {
+			cfg, err := buildCfg(rawURL)
+			if err != nil {
+				return false, err
+			}
+			if cfg != nil {
+				if err := upsertWebhookConfigTx(ctx, tx, cfg, s.unix()); err != nil {
+					return false, err
+				}
+				migrated = true
+			}
+		}
+	}
+
+	delete(obj, "webhook")
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO user_settings (user_id, data) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET data = excluded.data`,
+		userID, string(out)); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return migrated, nil
+}
+
+// ListAllWebhookConfigs returns every row in user_webhook_config for startup
+// migration and metadata backfill.
+func (s *Store) ListAllWebhookConfigs(ctx context.Context) ([]*WebhookConfig, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT user_id, channel, display_url, endpoint_fingerprint, chat_id, topic, has_secret, ciphertext, wrapped_key, key_id, version, updated_at
+		 FROM user_webhook_config ORDER BY user_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*WebhookConfig
+	for rows.Next() {
+		c := &WebhookConfig{HasSaved: true}
+		var hasSec int
+		if err := rows.Scan(&c.UserID, &c.Channel, &c.DisplayURL, &c.EndpointFingerprint, &c.ChatID, &c.Topic, &hasSec, &c.Ciphertext, &c.WrappedKey, &c.KeyID, &c.Version, &c.UpdatedAt); err != nil {
+			return nil, err
+		}
+		c.HasSecret = hasSec != 0
+		if c.Channel == "" {
+			c.Channel = "generic"
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// UpdateWebhookMetadata updates display_url and endpoint_fingerprint for an
+// existing row guarded by expectedVersion (used by startup backfill/re-MAC
+// without bumping version or overwriting concurrent user edits).
+func (s *Store) UpdateWebhookMetadata(ctx context.Context, userID int64, displayURL, fingerprint string, expectedVersion int64) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE user_webhook_config SET display_url = ?, endpoint_fingerprint = ? WHERE user_id = ? AND version = ?`,
+		displayURL, fingerprint, userID, expectedVersion)
 	return err
 }
 

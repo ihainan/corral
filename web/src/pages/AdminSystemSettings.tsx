@@ -1214,6 +1214,28 @@ export function AdminSystemSettingsPage() {
                     />
                   )}
                   {g.group === 'security' && <SecurityPolicyRows onDialog={setSecurityDialog} />}
+                  {g.group === 'features' && (
+                    <Setting
+                      itemId="webhook_prefixes"
+                      stack
+                      className="admin-sys-row is-locked"
+                      label={t('admin.sysSettings.webhookPrefixes.label')}
+                      hint={t('admin.sysSettings.webhookPrefixes.desc')}
+                      badge={
+                        <span className="admin-sys-badge is-env">CORRAL_WEBHOOK_PREFIXES</span>
+                      }
+                    >
+                      {data.status.webhook_prefixes && data.status.webhook_prefixes.length > 0 ? (
+                        <ul className="webhook-prefix-list" aria-label={t('admin.sysSettings.webhookPrefixes.label')}>
+                          {data.status.webhook_prefixes.map((prefix) => (
+                            <li key={prefix} className="webhook-prefix-chip mono">{prefix}</li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <span className="hint">{t('admin.sysSettings.webhookPrefixes.empty')}</span>
+                      )}
+                    </Setting>
+                  )}
                 </div>
               </section>
             )

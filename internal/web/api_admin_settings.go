@@ -48,9 +48,10 @@ type adminSystemStatusView struct {
 	RecordingsDirBytes   int64  `json:"recordings_dir_bytes"`
 	DiskUsageUpdatedAt   int64  `json:"disk_usage_updated_at,omitempty"`
 	DiskUsageCalculating bool   `json:"disk_usage_calculating"`
-	OnlineSessions       int    `json:"online_sessions"`
-	CorraldEnabled     bool   `json:"corrald_enabled"`
-	CorraldAvailable   bool   `json:"corrald_available"`
+	OnlineSessions       int      `json:"online_sessions"`
+	CorraldEnabled       bool     `json:"corrald_enabled"`
+	CorraldAvailable     bool     `json:"corrald_available"`
+	WebhookPrefixes      []string `json:"webhook_prefixes"`
 }
 
 type adminSystemSettingsResponse struct {
@@ -230,6 +231,10 @@ func (s *Server) buildSystemStatus(refreshDisk bool) adminSystemStatusView {
 	if s.terms != nil {
 		online = len(s.terms.RunningAll())
 	}
+	webhookPrefixes := []string{}
+	if s.notifier != nil {
+		webhookPrefixes = s.notifier.WebhookPrefixes()
+	}
 	return adminSystemStatusView{
 		Version:              Version,
 		Commit:               buildCommit(),
@@ -242,6 +247,7 @@ func (s *Server) buildSystemStatus(refreshDisk bool) adminSystemStatusView {
 		OnlineSessions:       online,
 		CorraldEnabled:       !s.corraldAdminDisabled(),
 		CorraldAvailable:     s.corrald != nil && s.corrald.Available(),
+		WebhookPrefixes:      webhookPrefixes,
 	}
 }
 

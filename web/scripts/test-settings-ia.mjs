@@ -224,17 +224,19 @@ const linkPolicy = await import(linkPolicyUrl)
     fillUrl: 'https://api.day.app/',
     matchedPrefix: 'https://api.day.app/',
   })
+  // Bark preset resolution: NEVER auto-fills path/device key from admin prefix;
+  // always fills ONLY the official server template https://api.day.app/.
   assert.deepEqual(presets.resolveBarkWebhookPreset(['https://api.day.app/my-real-device-key']), {
     available: true,
-    mode: 'exact',
-    fillUrl: 'https://api.day.app/my-real-device-key',
-    matchedPrefix: 'https://api.day.app/my-real-device-key/',
+    mode: 'template',
+    fillUrl: 'https://api.day.app/',
+    matchedPrefix: 'https://api.day.app/',
   })
   assert.deepEqual(presets.resolveBarkWebhookPreset(['https://api.day.app/my-real-device-key/']), {
     available: true,
-    mode: 'exact',
-    fillUrl: 'https://api.day.app/my-real-device-key',
-    matchedPrefix: 'https://api.day.app/my-real-device-key/',
+    mode: 'template',
+    fillUrl: 'https://api.day.app/',
+    matchedPrefix: 'https://api.day.app/',
   })
   assert.deepEqual(
     presets.resolveBarkWebhookPreset(['https://api.day.app/my-real-device-key/', 'https://api.day.app/']),
@@ -244,15 +246,15 @@ const linkPolicy = await import(linkPolicyUrl)
       fillUrl: 'https://api.day.app/',
       matchedPrefix: 'https://api.day.app/',
     },
-    'whole-domain Bark prefix takes precedence over specific device path',
+    'Bark preset always returns official template without path credentials',
   )
   assert.equal(presets.isBarkWebhookAllowed(['https://api.day.app/my-real-device-key']), true)
   assert.equal(presets.isBarkWebhookAllowed(['https://api.day.app:443/']), false)
   assert.deepEqual(presets.resolveBarkWebhookPreset(['https://api.day.app/设备']), {
     available: true,
-    mode: 'exact',
-    fillUrl: 'https://api.day.app/%E8%AE%BE%E5%A4%87',
-    matchedPrefix: 'https://api.day.app/%E8%AE%BE%E5%A4%87/',
+    mode: 'template',
+    fillUrl: 'https://api.day.app/',
+    matchedPrefix: 'https://api.day.app/',
   })
 }
 

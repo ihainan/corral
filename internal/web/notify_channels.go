@@ -43,6 +43,7 @@ func (s *Server) openWebhookSecrets(cfg *store.WebhookConfig) (notify.WebhookSec
 	if err != nil {
 		return sec, err
 	}
+	defer clear(plain)
 	if err := json.Unmarshal(plain, &sec); err != nil {
 		return sec, err
 	}
@@ -57,7 +58,51 @@ func (s *Server) sealWebhookSecrets(userID int64, sec notify.WebhookSecrets) (va
 	if err != nil {
 		return vault.Sealed{}, err
 	}
+	defer clear(raw)
 	return s.vault.Seal(raw, webhookKeyAAD(userID))
+}
+
+func (s *Server) webhookEndpointFingerprint(channel, rawURL, topic string) string {
+	if s.vault == nil {
+		return ""
+	}
+	return s.vault.Fingerprint(
+		notify.WebhookEndpointFingerprintPurpose,
+		notify.WebhookEndpointFingerprintInput(channel, rawURL, topic),
+	)
+}
+
+func (s *Server) webhookEndpointUnchanged(channel, rawURL, topic string, prev *store.WebhookConfig, prevSec notify.WebhookSecrets, prevSecOK bool) bool {
+	if prev == nil || !prev.HasSaved {
+		return false
+	}
+	input := notify.WebhookEndpointFingerprintInput(channel, rawURL, topic)
+	if prev.EndpointFingerprint != "" && s.vault != nil {
+		return s.vault.VerifyFingerprint(notify.WebhookEndpointFingerprintPurpose, input, prev.EndpointFingerprint)
+	}
+	if prevSecOK {
+		prevInput := notify.WebhookEndpointFingerprintInput(prev.Channel, prevSec.URL, prev.Topic)
+		return string(input) == string(prevInput)
+	}
+	return false
+}
+
+// originOnlyServerURL returns "scheme://host[:port]" ONLY when rawURL has no
+// non-root path, query, or fragment (so custom paths that may carry secrets
+// are never echoed back to the client).
+func originOnlyServerURL(rawURL string) string {
+	v := strings.TrimSpace(rawURL)
+	if v == "" {
+		return ""
+	}
+	u, err := url.Parse(v)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return ""
+	}
+	if u.Path != "" && u.Path != "/" {
+		return ""
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
 }
 
 func validateBasicHTTPURL(raw string) error {
@@ -89,33 +134,6 @@ func normalizeServerBaseURL(raw, fallback string) (string, error) {
 	return strings.TrimRight(u.Scheme+"://"+strings.ToLower(u.Host)+u.EscapedPath(), "/"), nil
 }
 
-func webhookEndpointBase(channel, rawURL, topic string) string {
-	ch := notify.NormalizeChannel(channel)
-	switch ch {
-	case notify.ChannelTelegram:
-		b, err := normalizeServerBaseURL(rawURL, notify.DefaultTelegramBaseURL)
-		if err != nil {
-			return notify.DefaultTelegramBaseURL
-		}
-		return b
-	case notify.ChannelNtfy:
-		b, err := normalizeServerBaseURL(rawURL, notify.DefaultNtfyBaseURL)
-		if err != nil {
-			return notify.DefaultNtfyBaseURL
-		}
-		if t := strings.TrimSpace(topic); t != "" {
-			return b + "/" + t
-		}
-		return b
-	default:
-		u, err := url.Parse(strings.TrimSpace(rawURL))
-		if err != nil || u.Host == "" {
-			return ""
-		}
-		return u.Scheme + "://" + strings.ToLower(u.Host) + u.EscapedPath()
-	}
-}
-
 func (s *Server) legacyWebhookURL(ctx context.Context, userID int64) string {
 	raw, err := s.store.UserSettings(ctx, userID)
 	if err != nil || raw == "" {
@@ -130,31 +148,20 @@ func (s *Server) legacyWebhookURL(ctx context.Context, userID int64) string {
 	return strings.TrimSpace(prefs.Webhook)
 }
 
-func (s *Server) clearLegacyWebhookSetting(ctx context.Context, userID int64) {
-	_ = s.store.MergeUserSettings(ctx, userID, func(old string) (string, error) {
-		var obj map[string]json.RawMessage
-		if json.Unmarshal([]byte(old), &obj) != nil || obj == nil {
-			return old, nil
-		}
-		if _, exists := obj["webhook"]; !exists {
-			return old, nil
-		}
-		delete(obj, "webhook")
-		out, err := json.Marshal(obj)
-		if err != nil {
-			return "", err
-		}
-		return string(out), nil
-	})
-}
-
 func (s *Server) webhookStatusSummary(ctx context.Context, userID int64) (configured bool, channel string, maskedURL string) {
 	if s.notifier == nil || !s.notifier.WebhooksEnabled() {
 		return false, "", ""
 	}
 	cfg, err := s.store.WebhookConfigOf(ctx, userID)
 	if err == nil && cfg != nil && cfg.HasSaved {
-		return true, notify.NormalizeChannel(cfg.Channel), cfg.DisplayURL
+		ch := notify.NormalizeChannel(cfg.Channel)
+		disp := cfg.DisplayURL
+		if disp == "" && len(cfg.Ciphertext) > 0 {
+			if sec, oerr := s.openWebhookSecrets(cfg); oerr == nil {
+				disp = notify.MaskWebhookURL(ch, sec.URL, cfg.Topic)
+			}
+		}
+		return true, ch, disp
 	}
 	if legacy := s.legacyWebhookURL(ctx, userID); legacy != "" {
 		return true, notify.ChannelGeneric, notify.MaskWebhookURL(notify.ChannelGeneric, legacy, "")
@@ -164,22 +171,26 @@ func (s *Server) webhookStatusSummary(ctx context.Context, userID int64) (config
 
 func (s *Server) webhookConfigView(ctx context.Context, userID int64) (map[string]any, error) {
 	webhooksOn := s.notifier != nil && s.notifier.WebhooksEnabled()
-	prefixes := []string{}
+	origins := []string{}
+	channelAllowed := map[string]bool{}
 	if s.notifier != nil {
-		prefixes = s.notifier.WebhookPrefixes()
+		origins = s.notifier.WebhookAllowedOrigins()
+		channelAllowed = s.notifier.WebhookAllowedChannels()
 	}
 	out := map[string]any{
-		"enabled":          webhooksOn,
-		"webhook_prefixes": prefixes,
-		"configured":       false,
-		"channel":          notify.ChannelGeneric,
-		"masked_url":       "",
-		"server_url":       "",
-		"chat_id":          "",
-		"topic":            "",
-		"has_url":          false,
-		"has_secret":       false,
-		"legacy":           false,
+		"enabled":         webhooksOn,
+		"webhook_origins": origins,
+		"channel_allowed": channelAllowed,
+		"configured":      false,
+		"channel":         notify.ChannelGeneric,
+		"masked_url":      "",
+		"server_url":      "",
+		"chat_id":         "",
+		"topic":           "",
+		"has_url":         false,
+		"has_secret":      false,
+		"legacy":          false,
+		"version":         int64(0),
 	}
 	if !webhooksOn {
 		return out, nil
@@ -190,29 +201,30 @@ func (s *Server) webhookConfigView(ctx context.Context, userID int64) (map[strin
 	}
 	if cfg != nil && cfg.HasSaved {
 		ch := notify.NormalizeChannel(cfg.Channel)
+		disp := cfg.DisplayURL
+		var sec notify.WebhookSecrets
+		secOK := false
+		if len(cfg.Ciphertext) > 0 && (disp == "" || ch == notify.ChannelTelegram || ch == notify.ChannelNtfy) {
+			if opened, oerr := s.openWebhookSecrets(cfg); oerr == nil {
+				sec = opened
+				secOK = true
+			}
+		}
+		if disp == "" && secOK {
+			disp = notify.MaskWebhookURL(ch, sec.URL, cfg.Topic)
+		}
 		out["configured"] = true
 		out["channel"] = ch
-		out["masked_url"] = cfg.DisplayURL
+		out["masked_url"] = disp
 		out["chat_id"] = cfg.ChatID
 		out["topic"] = cfg.Topic
-		out["has_url"] = cfg.DisplayURL != ""
+		out["has_url"] = disp != "" || len(cfg.Ciphertext) > 0
 		out["has_secret"] = cfg.HasSecret
-		switch ch {
-		case notify.ChannelTelegram:
-			base := cfg.EndpointBase
-			if base == "" {
-				base = notify.DefaultTelegramBaseURL
-			}
-			out["server_url"] = base
-		case notify.ChannelNtfy:
-			base := cfg.EndpointBase
-			if cfg.Topic != "" && strings.HasSuffix(base, "/"+cfg.Topic) {
-				base = strings.TrimSuffix(base, "/"+cfg.Topic)
-			}
-			if base == "" {
-				base = notify.DefaultNtfyBaseURL
-			}
-			out["server_url"] = base
+		out["version"] = cfg.Version
+		if (ch == notify.ChannelTelegram || ch == notify.ChannelNtfy) && secOK {
+			// Echo server_url ONLY when it is a bare origin with no path/query,
+			// so custom path-based proxy endpoints are never leaked back.
+			out["server_url"] = originOnlyServerURL(sec.URL)
 		}
 		return out, nil
 	}
@@ -230,17 +242,19 @@ func (s *Server) webhookConfigView(ctx context.Context, userID int64) (map[strin
 func (s *Server) apiGetPushWebhook(w http.ResponseWriter, r *http.Request) {
 	if s.notifier == nil {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"enabled":          false,
-			"webhook_prefixes": []string{},
-			"configured":       false,
-			"channel":          notify.ChannelGeneric,
-			"masked_url":       "",
-			"server_url":       "",
-			"chat_id":          "",
-			"topic":            "",
-			"has_url":          false,
-			"has_secret":       false,
-			"legacy":           false,
+			"enabled":         false,
+			"webhook_origins": []string{},
+			"channel_allowed": map[string]bool{},
+			"configured":      false,
+			"channel":         notify.ChannelGeneric,
+			"masked_url":      "",
+			"server_url":      "",
+			"chat_id":         "",
+			"topic":           "",
+			"has_url":         false,
+			"has_secret":      false,
+			"legacy":          false,
+			"version":         int64(0),
 		})
 		return
 	}
@@ -269,6 +283,7 @@ func (s *Server) apiPutPushWebhook(w http.ResponseWriter, r *http.Request) {
 		ChatID      string `json:"chat_id"`
 		Topic       string `json:"topic"`
 		AccessToken string `json:"access_token"`
+		Version     *int64 `json:"version"`
 	}
 	if err := readJSON(r, &b); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
@@ -286,6 +301,25 @@ func (s *Server) apiPutPushWebhook(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
+	var expectedVersion int64
+	if b.Version != nil {
+		expectedVersion = *b.Version
+		if expectedVersion < 0 {
+			writeError(w, http.StatusBadRequest, "bad_request", "invalid version")
+			return
+		}
+		if expectedVersion == 0 && prev != nil && prev.HasSaved {
+			writeError(w, http.StatusConflict, "settings_conflict", "settings were modified elsewhere; please reopen and try again")
+			return
+		}
+		if expectedVersion > 0 && (prev == nil || !prev.HasSaved || prev.Version != expectedVersion) {
+			writeError(w, http.StatusConflict, "settings_conflict", "settings were modified elsewhere; please reopen and try again")
+			return
+		}
+	} else if prev != nil && prev.HasSaved {
+		expectedVersion = prev.Version
+	}
+
 	sameChannel := prev != nil && prev.HasSaved && notify.NormalizeChannel(prev.Channel) == ch
 	var prevSec notify.WebhookSecrets
 	prevSecOK := false
@@ -310,30 +344,38 @@ func (s *Server) apiPutPushWebhook(w http.ResponseWriter, r *http.Request) {
 		nextCfg         *store.WebhookConfig
 		keepSealedOnly  bool
 		prevHasSecret   = prev != nil && prev.HasSaved && prev.HasSecret
-		prevEndBase     = ""
+		prevFingerprint = ""
 		prevChannelName = ""
 	)
 	if prev != nil && prev.HasSaved {
-		prevEndBase = prev.EndpointBase
+		prevFingerprint = prev.EndpointFingerprint
 		prevChannelName = notify.NormalizeChannel(prev.Channel)
 	}
 
 	switch ch {
 	case notify.ChannelTelegram:
-		serverURL, err := normalizeServerBaseURL(b.ServerURL, notify.DefaultTelegramBaseURL)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
-			return
+		rawSrv := strings.TrimSpace(b.ServerURL)
+		var serverURL string
+		if rawSrv == "" && sameChannel && prevSecOK && prevSec.URL != "" {
+			serverURL = prevSec.URL
+		} else {
+			var err error
+			serverURL, err = normalizeServerBaseURL(rawSrv, notify.DefaultTelegramBaseURL)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+				return
+			}
 		}
 		chatID := strings.TrimSpace(b.ChatID)
 		if err := notify.ValidateTelegramChatID(chatID); err != nil {
 			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 			return
 		}
+		endpointSame := sameChannel && s.webhookEndpointUnchanged(ch, serverURL, "", prev, prevSec, prevSecOK)
 		botToken := newBotToken
 		if botToken == "" {
 			if sameChannel && prevHasSecret {
-				if serverURL != prevEndBase {
+				if !endpointSame {
 					writeError(w, http.StatusBadRequest, "api_key_required", "bot token is required when changing the server URL")
 					return
 				}
@@ -342,7 +384,7 @@ func (s *Server) apiPutPushWebhook(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				botToken = prevSec.BotToken
-				keepSealedOnly = true
+				keepSealedOnly = prevFingerprint != "" && s.vault != nil && s.vault.IsCurrentFingerprint(prevFingerprint)
 			} else {
 				writeError(w, http.StatusBadRequest, "bad_request", "Telegram bot token is required")
 				return
@@ -364,36 +406,43 @@ func (s *Server) apiPutPushWebhook(w http.ResponseWriter, r *http.Request) {
 			BotToken: botToken,
 		}
 		nextCfg = &store.WebhookConfig{
-			UserID:       uid,
-			Channel:      ch,
-			DisplayURL:   notify.MaskWebhookURL(ch, serverURL, ""),
-			EndpointBase: serverURL,
-			ChatID:       chatID,
-			HasSecret:    true,
+			UserID:              uid,
+			Channel:             ch,
+			DisplayURL:          notify.MaskWebhookURL(ch, serverURL, ""),
+			EndpointFingerprint: s.webhookEndpointFingerprint(ch, serverURL, ""),
+			ChatID:              chatID,
+			HasSecret:           true,
 		}
 
 	case notify.ChannelNtfy:
-		serverURL, err := normalizeServerBaseURL(b.ServerURL, notify.DefaultNtfyBaseURL)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
-			return
+		rawSrv := strings.TrimSpace(b.ServerURL)
+		var serverURL string
+		if rawSrv == "" && sameChannel && prevSecOK && prevSec.URL != "" {
+			serverURL = prevSec.URL
+		} else {
+			var err error
+			serverURL, err = normalizeServerBaseURL(rawSrv, notify.DefaultNtfyBaseURL)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+				return
+			}
 		}
 		topic := strings.TrimSpace(b.Topic)
 		if err := notify.ValidateNtfyTopic(topic); err != nil {
 			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 			return
 		}
-		endBase := serverURL + "/" + topic
+		endpointSame := sameChannel && s.webhookEndpointUnchanged(ch, serverURL, topic, prev, prevSec, prevSecOK)
 		accessToken := newAccessToken
 		if accessToken == "" && !b.ClearSecret {
 			if sameChannel && prevHasSecret {
-				if endBase != prevEndBase {
+				if !endpointSame {
 					writeError(w, http.StatusBadRequest, "api_key_required", "access token is required when changing the server URL or topic (or clear it)")
 					return
 				}
 				if prevSecOK {
 					accessToken = prevSec.AccessToken
-					keepSealedOnly = true
+					keepSealedOnly = prevFingerprint != "" && s.vault != nil && s.vault.IsCurrentFingerprint(prevFingerprint)
 				}
 			}
 		}
@@ -408,20 +457,21 @@ func (s *Server) apiPutPushWebhook(w http.ResponseWriter, r *http.Request) {
 			AccessToken: accessToken,
 		}
 		nextCfg = &store.WebhookConfig{
-			UserID:       uid,
-			Channel:      ch,
-			DisplayURL:   notify.MaskWebhookURL(ch, serverURL, topic),
-			EndpointBase: endBase,
-			Topic:        topic,
-			HasSecret:    accessToken != "",
+			UserID:              uid,
+			Channel:             ch,
+			DisplayURL:          notify.MaskWebhookURL(ch, serverURL, topic),
+			EndpointFingerprint: s.webhookEndpointFingerprint(ch, serverURL, topic),
+			Topic:               topic,
+			HasSecret:           accessToken != "",
 		}
 
 	case notify.ChannelDingTalk, notify.ChannelFeishu:
 		rawURL := strings.TrimSpace(b.URL)
-		urlChanged := false
+		endpointSame := false
 		if rawURL == "" {
 			if sameChannel && prevSecOK && prevSec.URL != "" {
 				rawURL = prevSec.URL
+				endpointSame = true
 			} else {
 				writeError(w, http.StatusBadRequest, "bad_request", "webhook URL is required")
 				return
@@ -431,22 +481,18 @@ func (s *Server) apiPutPushWebhook(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 				return
 			}
-			if sameChannel && prevSecOK {
-				urlChanged = rawURL != prevSec.URL
-			} else {
-				urlChanged = true
-			}
+			endpointSame = sameChannel && s.webhookEndpointUnchanged(ch, rawURL, "", prev, prevSec, prevSecOK)
 		}
 		signSecret := newSignSecret
 		if signSecret == "" && !b.ClearSecret {
 			if sameChannel && prevHasSecret {
-				if urlChanged {
+				if !endpointSame {
 					writeError(w, http.StatusBadRequest, "api_key_required", "signing secret is required when changing the webhook URL (or clear it)")
 					return
 				}
 				if prevSecOK {
 					signSecret = prevSec.SignSecret
-					keepSealedOnly = !urlChanged
+					keepSealedOnly = prevFingerprint != "" && s.vault != nil && s.vault.IsCurrentFingerprint(prevFingerprint)
 				}
 			}
 		}
@@ -460,11 +506,11 @@ func (s *Server) apiPutPushWebhook(w http.ResponseWriter, r *http.Request) {
 			SignSecret: signSecret,
 		}
 		nextCfg = &store.WebhookConfig{
-			UserID:       uid,
-			Channel:      ch,
-			DisplayURL:   notify.MaskWebhookURL(ch, rawURL, ""),
-			EndpointBase: webhookEndpointBase(ch, rawURL, ""),
-			HasSecret:    signSecret != "",
+			UserID:              uid,
+			Channel:             ch,
+			DisplayURL:          notify.MaskWebhookURL(ch, rawURL, ""),
+			EndpointFingerprint: s.webhookEndpointFingerprint(ch, rawURL, ""),
+			HasSecret:           signSecret != "",
 		}
 
 	default: // generic, bark, wecom, slack, discord
@@ -472,7 +518,7 @@ func (s *Server) apiPutPushWebhook(w http.ResponseWriter, r *http.Request) {
 		if rawURL == "" {
 			if sameChannel && prevSecOK && prevSec.URL != "" {
 				rawURL = prevSec.URL
-				keepSealedOnly = true
+				keepSealedOnly = prevFingerprint != "" && s.vault != nil && s.vault.IsCurrentFingerprint(prevFingerprint)
 			} else {
 				writeError(w, http.StatusBadRequest, "bad_request", "webhook URL is required")
 				return
@@ -489,11 +535,11 @@ func (s *Server) apiPutPushWebhook(w http.ResponseWriter, r *http.Request) {
 			URL: rawURL,
 		}
 		nextCfg = &store.WebhookConfig{
-			UserID:       uid,
-			Channel:      ch,
-			DisplayURL:   notify.MaskWebhookURL(ch, rawURL, ""),
-			EndpointBase: webhookEndpointBase(ch, rawURL, ""),
-			HasSecret:    false,
+			UserID:              uid,
+			Channel:             ch,
+			DisplayURL:          notify.MaskWebhookURL(ch, rawURL, ""),
+			EndpointFingerprint: s.webhookEndpointFingerprint(ch, rawURL, ""),
+			HasSecret:           false,
 		}
 	}
 
@@ -509,7 +555,7 @@ func (s *Server) apiPutPushWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if keepSealedOnly && sameChannel && len(prev.Ciphertext) > 0 {
-		if err := s.store.SaveWebhookConfigKeepSecret(r.Context(), nextCfg, prevChannelName, prevEndBase, prevHasSecret); err != nil {
+		if err := s.store.SaveWebhookConfigKeepSecret(r.Context(), nextCfg, prevChannelName, prevFingerprint, prevHasSecret, expectedVersion); err != nil {
 			if errors.Is(err, store.ErrConflict) {
 				writeError(w, http.StatusConflict, "settings_conflict", "settings were modified elsewhere; please reopen and try again")
 				return
@@ -526,14 +572,16 @@ func (s *Server) apiPutPushWebhook(w http.ResponseWriter, r *http.Request) {
 		nextCfg.Ciphertext = sealed.Ciphertext
 		nextCfg.WrappedKey = sealed.WrappedKey
 		nextCfg.KeyID = sealed.KeyID
-		if err := s.store.SaveWebhookConfig(r.Context(), nextCfg); err != nil {
+		if err := s.store.SaveWebhookConfigVersioned(r.Context(), nextCfg, expectedVersion); err != nil {
+			if errors.Is(err, store.ErrConflict) {
+				writeError(w, http.StatusConflict, "settings_conflict", "settings were modified elsewhere; please reopen and try again")
+				return
+			}
 			s.internalError(w, r, err)
 			return
 		}
 	}
 
-	// Clear any legacy plaintext webhook in users.settings.
-	s.clearLegacyWebhookSetting(r.Context(), uid)
 	s.reconcileCorraldWatchForUser(uid)
 	s.audit(r, "push.webhook.save", ch, nil)
 
@@ -553,7 +601,6 @@ func (s *Server) apiDeletePushWebhook(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
-	s.clearLegacyWebhookSetting(r.Context(), uid)
 	s.reconcileCorraldWatchForUser(uid)
 	s.audit(r, "push.webhook.delete", "", nil)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

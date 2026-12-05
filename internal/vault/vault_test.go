@@ -80,3 +80,57 @@ func TestNewRejectsIdenticalPreviousKey(t *testing.T) {
 		t.Fatal("expected vault.New to reject identical current and previous master key")
 	}
 }
+
+func TestFingerprintDomainSeparationAndRotation(t *testing.T) {
+	mk1 := bytes.Repeat([]byte{0x11}, 32)
+	mk2 := bytes.Repeat([]byte{0x22}, 32)
+	v1, err := New(mk1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("bark\x00https://api.day.app/my-device-secret")
+	fp1 := v1.Fingerprint("webhook-endpoint", data)
+	if !strings.HasPrefix(fp1, "v1:"+v1.CurrentKeyID()+":") {
+		t.Fatalf("unexpected fingerprint format: %q", fp1)
+	}
+	if strings.Contains(fp1, "my-device-secret") {
+		t.Fatalf("fingerprint leaked input: %q", fp1)
+	}
+	if !v1.IsCurrentFingerprint(fp1) {
+		t.Fatalf("expected IsCurrentFingerprint=true for current key")
+	}
+	if !v1.VerifyFingerprint("webhook-endpoint", data, fp1) {
+		t.Fatalf("expected VerifyFingerprint=true")
+	}
+	// Wrong purpose or modified data must fail.
+	if v1.VerifyFingerprint("other-purpose", data, fp1) {
+		t.Fatalf("expected VerifyFingerprint=false for different purpose")
+	}
+	if v1.VerifyFingerprint("webhook-endpoint", []byte("bark\x00https://api.day.app/other"), fp1) {
+		t.Fatalf("expected VerifyFingerprint=false for different data")
+	}
+	// Different master key without previous key must fail.
+	v2Only, err := New(mk2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v2Only.VerifyFingerprint("webhook-endpoint", data, fp1) {
+		t.Fatalf("expected VerifyFingerprint=false for unrelated master key")
+	}
+	// Rotated vault with previous key still verifies old fingerprint, reports !IsCurrentFingerprint,
+	// and produces a new fingerprint under the active key.
+	rotated, err := New(mk2, mk1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rotated.IsCurrentFingerprint(fp1) {
+		t.Fatalf("expected IsCurrentFingerprint=false after rotation")
+	}
+	if !rotated.VerifyFingerprint("webhook-endpoint", data, fp1) {
+		t.Fatalf("expected rotated vault to verify previous-key fingerprint")
+	}
+	fp2 := rotated.Fingerprint("webhook-endpoint", data)
+	if fp2 == fp1 || !rotated.IsCurrentFingerprint(fp2) || !rotated.VerifyFingerprint("webhook-endpoint", data, fp2) {
+		t.Fatalf("rotated fingerprint invalid: fp2=%q fp1=%q", fp2, fp1)
+	}
+}

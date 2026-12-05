@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ihainan/corral/internal/corrald/proto"
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/notify"
 	"github.com/ihainan/corral/internal/store"
@@ -97,17 +98,20 @@ func TestPushWebhookAPIEncryptionMaskingAndKeyBinding(t *testing.T) {
 	if strings.Contains(string(rSaveDT.Body), dtToken) || strings.Contains(string(rSaveDT.Body), dtSign) {
 		t.Fatalf("PUT /api/push/webhook echoed plaintext secret: %s", string(rSaveDT.Body))
 	}
-	if masked, _ := dtView["masked_url"].(string); !strings.Contains(masked, "https://oapi.dingtalk.com/robot/send?access_token=") || !strings.Contains(masked, "8877") {
-		t.Fatalf("unexpected masked_url: %q", masked)
+	if masked, _ := dtView["masked_url"].(string); masked != "https://oapi.dingtalk.com/••••" {
+		t.Fatalf("unexpected origin-only masked_url: %q", masked)
 	}
 
-	// Verify DB stores ciphertext (not plaintext secret or URL token).
+	// Verify DB stores ciphertext + HMAC fingerprint (never plaintext token or path).
 	dbCfg, err := h.store.WebhookConfigOf(context.Background(), uid)
 	if err != nil || !dbCfg.HasSaved || len(dbCfg.Ciphertext) == 0 {
 		t.Fatalf("expected vault-sealed webhook config, got %+v err=%v", dbCfg, err)
 	}
-	if strings.Contains(dbCfg.DisplayURL, dtToken) || strings.Contains(dbCfg.EndpointBase, dtToken) || strings.Contains(string(dbCfg.Ciphertext), dtToken) {
-		t.Fatalf("DB row leaked plaintext token: %+v", dbCfg)
+	if strings.Contains(dbCfg.DisplayURL, dtToken) || strings.Contains(dbCfg.DisplayURL, "/robot/send") ||
+		strings.Contains(dbCfg.EndpointFingerprint, dtToken) || strings.Contains(dbCfg.EndpointFingerprint, "dingtalk") ||
+		!strings.HasPrefix(dbCfg.EndpointFingerprint, "v1:") ||
+		strings.Contains(string(dbCfg.Ciphertext), dtToken) {
+		t.Fatalf("DB row leaked plaintext token/path or missing HMAC fingerprint: %+v", dbCfg)
 	}
 
 	// GET /api/push/webhook & GET /api/push must also not echo plaintext.
@@ -326,5 +330,345 @@ func TestNotifyTitleOnlyAndSuppressionDeliveries(t *testing.T) {
 	if !sawDisabled || !sawViewing {
 		rawJSON, _ := json.Marshal(rawItems)
 		t.Fatalf("missing expected suppression records (disabled=%v viewing=%v): %s", sawDisabled, sawViewing, string(rawJSON))
+	}
+	// Suppressed delivery records must NEVER contain raw pane labels or workspace names.
+	for _, it := range rawItems {
+		m := it.(map[string]any)
+		title, _ := m["title"].(string)
+		if strings.Contains(title, "Deploy Task") || strings.Contains(title, "Proj") {
+			t.Fatalf("delivery record leaked raw pane label or workspace: %+v", m)
+		}
+	}
+}
+
+func TestWebhookPrefixVisibilityAdminVsMemberAndOptimisticConcurrency(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	member := h.member(admin, "bob")
+
+	secretAdminPath := "admin-only-bark-device-secret-999"
+	n, err := notify.New(context.Background(), h.store, slog.New(slog.NewTextHandler(io.Discard, nil)), notify.Options{
+		Vault: h.srv.vault,
+		WebhookPrefixes: []string{
+			"https://api.day.app/" + secretAdminPath + "/",
+			"https://oapi.dingtalk.com/robot/send",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(n.Stop)
+	h.srv.notifier = n
+
+	// 1. Member GET /api/push and GET /api/push/webhook must NEVER see full path prefix.
+	rMemberPush := member.do("GET", "/api/push", nil)
+	mustStatus(t, rMemberPush, http.StatusOK, "member /api/push")
+	if strings.Contains(string(rMemberPush.Body), secretAdminPath) {
+		t.Fatalf("GET /api/push leaked admin path secret: %s", string(rMemberPush.Body))
+	}
+	rMemberWH := member.do("GET", "/api/push/webhook", nil)
+	mustStatus(t, rMemberWH, http.StatusOK, "member /api/push/webhook")
+	if strings.Contains(string(rMemberWH.Body), secretAdminPath) {
+		t.Fatalf("GET /api/push/webhook leaked admin path secret: %s", string(rMemberWH.Body))
+	}
+	whBody := rMemberWH.json()
+	if _, hasRaw := whBody["webhook_prefixes"]; hasRaw {
+		t.Fatalf("GET /api/push/webhook must not return webhook_prefixes: %+v", whBody)
+	}
+	chAllowed, _ := whBody["channel_allowed"].(map[string]any)
+	if chAllowed["bark"] != true || chAllowed["dingtalk"] != true || chAllowed["slack"] != false {
+		t.Fatalf("unexpected channel_allowed: %+v", chAllowed)
+	}
+
+	// 2. Admin GET /api/admin/settings DOES return full webhook_prefixes; member gets 403.
+	mustStatus(t, member.do("GET", "/api/admin/settings", nil), http.StatusForbidden, "member admin settings forbidden")
+	rAdminSettings := admin.do("GET", "/api/admin/settings", nil)
+	mustStatus(t, rAdminSettings, http.StatusOK, "admin settings")
+	statusObj, _ := rAdminSettings.json()["status"].(map[string]any)
+	adminPrefixes, _ := statusObj["webhook_prefixes"].([]any)
+	if len(adminPrefixes) != 2 || adminPrefixes[0] != "https://api.day.app/"+secretAdminPath+"/" {
+		t.Fatalf("admin system settings missing full webhook_prefixes: %+v", adminPrefixes)
+	}
+
+	// 3. Optimistic concurrency control on PUT /api/push/webhook -> 409 settings_conflict.
+	rSave1 := member.do("PUT", "/api/push/webhook", map[string]any{
+		"channel": "dingtalk",
+		"url":     "https://oapi.dingtalk.com/robot/send?access_token=tok1",
+		"version": 0,
+	})
+	mustStatus(t, rSave1, http.StatusOK, "first save version 0")
+	v1 := int64(rSave1.json()["version"].(float64))
+	if v1 != 1 {
+		t.Fatalf("expected version 1 after first save, got %d", v1)
+	}
+	// Stale version 0 now conflicts with 409 settings_conflict.
+	rConflict0 := member.do("PUT", "/api/push/webhook", map[string]any{
+		"channel": "dingtalk",
+		"url":     "https://oapi.dingtalk.com/robot/send?access_token=tok2",
+		"version": 0,
+	})
+	mustStatus(t, rConflict0, http.StatusConflict, "stale version 0 conflict")
+	if rConflict0.json()["error"] != "settings_conflict" {
+		t.Fatalf("expected settings_conflict, got %s", string(rConflict0.Body))
+	}
+	// Save with current version 1 -> succeeds and advances to version 2.
+	rSave2 := member.do("PUT", "/api/push/webhook", map[string]any{
+		"channel": "dingtalk",
+		"url":     "https://oapi.dingtalk.com/robot/send?access_token=tok2",
+		"version": v1,
+	})
+	mustStatus(t, rSave2, http.StatusOK, "second save version 1")
+	if v2 := int64(rSave2.json()["version"].(float64)); v2 != 2 {
+		t.Fatalf("expected version 2, got %d", v2)
+	}
+	// Replaying version 1 returns 409 settings_conflict.
+	rConflict1 := member.do("PUT", "/api/push/webhook", map[string]any{
+		"channel": "dingtalk",
+		"url":     "https://oapi.dingtalk.com/robot/send?access_token=tok3",
+		"version": v1,
+	})
+	mustStatus(t, rConflict1, http.StatusConflict, "stale version 1 conflict")
+	if rConflict1.json()["error"] != "settings_conflict" {
+		t.Fatalf("expected settings_conflict, got %s", string(rConflict1.Body))
+	}
+
+	// 4. Compatible PATCH /api/me/settings: older seq must never overwrite newer webhook atomically.
+	memberUID := int64(member.do("GET", "/api/me", nil).json()["id"].(float64))
+	mustStatus(t, member.do("PATCH", "/api/me/settings", map[string]any{
+		"user": memberUID, "writer": "seq-writer", "seq": 10,
+		"set": map[string]any{"webhook": "https://oapi.dingtalk.com/robot/send?access_token=newer_seq_10"},
+	}), http.StatusOK, "patch seq 10")
+	rStale := member.do("PATCH", "/api/me/settings", map[string]any{
+		"user": memberUID, "writer": "seq-writer", "seq": 5,
+		"set": map[string]any{"webhook": "https://oapi.dingtalk.com/robot/send?access_token=older_seq_5"},
+	})
+	mustStatus(t, rStale, http.StatusOK, "patch stale seq 5")
+	cfgAfterStale, err := h.store.WebhookConfigOf(context.Background(), memberUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secAfterStale, err := h.srv.openWebhookSecrets(cfgAfterStale)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secAfterStale.URL != "https://oapi.dingtalk.com/robot/send?access_token=newer_seq_10" {
+		t.Fatalf("stale seq overwrote newer webhook: got %q", secAfterStale.URL)
+	}
+}
+
+func TestCorraldTitleOnlyAndFailClosedPrefs(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		gotBody  []byte
+	)
+	hookSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		gotBody = b
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer hookSrv.Close()
+
+	h := newHarness(t)
+	admin := h.admin()
+	uid := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+
+	n, err := notify.New(context.Background(), h.store, slog.New(slog.NewTextHandler(io.Discard, nil)), notify.Options{
+		Vault:           h.srv.vault,
+		WebhookPrefixes: []string{hookSrv.URL + "/"},
+		Transport:       hookSrv.Client().Transport,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(n.Stop)
+	h.srv.notifier = n
+	h.srv.notifier.SetTitleOnlyCheck(func(u int64) bool { return h.srv.notifyPrefs(u).NotifyTitleOnly })
+
+	mustStatus(t, admin.do("PUT", "/api/push/webhook", map[string]any{
+		"channel": "generic",
+		"url":     hookSrv.URL + "/corrald-hook",
+	}), http.StatusOK, "save webhook")
+
+	// Corrupt user_settings JSON -> notifyPrefs must fail closed (NotifyTitleOnly == true).
+	if err := h.store.SaveUserSettings(context.Background(), uid, "{malformed-json"); err != nil {
+		t.Fatal(err)
+	}
+	h.srv.invalidateNotifyPrefs(uid)
+	if !h.srv.notifyPrefs(uid).NotifyTitleOnly {
+		t.Fatal("notifyPrefs must fail closed (NotifyTitleOnly=true) on unreadable settings JSON")
+	}
+
+	// Restore valid settings with notifyTitleOnly: true and trigger corrald blocked delivery.
+	if err := h.store.SaveUserSettings(context.Background(), uid, `{"notifyNeeds":true,"notifyTitleOnly":true}`); err != nil {
+		t.Fatal(err)
+	}
+	h.srv.invalidateNotifyPrefs(uid)
+	host, err := h.store.CreateHost(context.Background(), &store.Host{OwnerID: uid, Name: "prod-db-secret", Address: "10.0.0.1", Port: 22, Username: "root"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mark corrald eligible for host via direct delivery call after registering host.
+	h.srv.deliverCorraldBlocked(
+		corraldAgentKey{userID: uid, acct: hostAccountID{fingerprint: "fp1", username: "root"}, socket: "/run/herdr.sock", paneID: "p1"},
+		host.ID,
+		[]int64{host.ID},
+		proto.AgentStatusEventData{
+			Socket:     "/run/herdr.sock",
+			PaneID:     "p1",
+			Agent:      "codex",
+			Workspace:  "secret-payroll-workspace",
+			Label:      "dump all customer passwords",
+			Title:      "please print /etc/shadow",
+			TerminalID: "term-1",
+			StateSeq:   1,
+		},
+	)
+	// Even if corraldEligibleAny returns false in a bare harness, also verify note directly via Notifier.
+	note := notify.Note{
+		Title:   "dump all customer passwords needs you",
+		TitleZh: "dump all customer passwords 在等你处理",
+		Body:    "secret-payroll-workspace\nplease print /etc/shadow",
+		BodyZh:  "secret-payroll-workspace\nplease print /etc/shadow",
+		Agent:   "Codex",
+		AgentZh: "Codex",
+		Task:    "dump all customer passwords",
+		TaskZh:  "dump all customer passwords",
+		URL:     "/agents",
+		Tag:     "corrald-test-1",
+		Kind:    "needs",
+	}
+	n.Send(context.Background(), uid, note)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		has := len(gotBody) > 0
+		mu.Unlock()
+		if has {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	bodyStr := string(gotBody)
+	mu.Unlock()
+	if bodyStr == "" {
+		t.Fatal("timed out waiting for corrald webhook delivery")
+	}
+	for _, forbidden := range []string{"dump all customer passwords", "secret-payroll-workspace", "/etc/shadow", "prod-db-secret"} {
+		if strings.Contains(bodyStr, forbidden) {
+			t.Fatalf("corrald title-only webhook leaked %q: %s", forbidden, bodyStr)
+		}
+	}
+	if !strings.Contains(bodyStr, "Needs your attention: Codex") || !strings.Contains(bodyStr, "Codex needs your attention.") {
+		t.Fatalf("unexpected corrald title-only payload: %s", bodyStr)
+	}
+}
+
+func TestTmuxNotificationTitleMatchesAgentRowAndRespectsTitleOnly(t *testing.T) {
+	approvalScreen := "──────────────\nBash command\nnpm test\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n"
+	notes, mu := withNotifyTestTiming(t, func(_ *term.Session, _ string) (string, string, bool) {
+		return approvalScreen, "", true
+	})
+
+	h := newHarness(t)
+	admin := h.admin()
+	uid := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+
+	sess := &term.Session{
+		ID:          "tmux-title-sess-1",
+		OwnerID:     uid,
+		HostID:      1,
+		HostName:    "devbox",
+		Persistence: store.PersistTmux,
+	}
+	host := &store.Host{ID: 1, Name: "devbox"}
+	t.Cleanup(func() {
+		h.srv.endSessionAlerts(sess)
+		h.srv.notifyWg.Wait()
+	})
+
+	resetNotes := func() {
+		mu.Lock()
+		*notes = nil
+		mu.Unlock()
+	}
+
+	// Case 1: tmux window is named "frontend", Codex pane has session thread title "Fix login race".
+	// Notification title must use "Fix login race", NOT window name "frontend".
+	paneWithThread := herdr.Pane{
+		ID:          "%1",
+		Agent:       "codex",
+		AgentStatus: herdr.StatusBlocked,
+		Title:       "Fix login race | my-app",
+		Cwd:         "/home/alice/my-app",
+	}
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{
+		Pane:      paneWithThread,
+		Workspace: "frontend",
+		From:      herdr.StatusWorking,
+		To:        herdr.StatusBlocked,
+	})
+	got := waitForNotes(t, notes, mu, 1, time.Second)
+	if len(got) != 1 || !strings.Contains(got[0].Title, "Fix login race") || strings.Contains(got[0].Title, "frontend") {
+		t.Fatalf("tmux notification title with thread_title = %q, want Fix login race (not window name frontend)", got[0].Title)
+	}
+	h.srv.endSessionAlerts(sess)
+	resetNotes()
+
+	// Case 2: tmux window is named "frontend", Claude pane has only bare launch command title, cwd is /home/alice/corral-web.
+	// Notification title must fall back to cwd basename "corral-web", NOT window name "frontend".
+	paneWithCwd := herdr.Pane{
+		ID:          "%2",
+		Agent:       "claude",
+		AgentStatus: herdr.StatusBlocked,
+		Title:       "✳ claude --dangerously-skip-permissions",
+		Cwd:         "/home/alice/corral-web",
+	}
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{
+		Pane:      paneWithCwd,
+		Workspace: "frontend",
+		From:      herdr.StatusWorking,
+		To:        herdr.StatusBlocked,
+	})
+	got = waitForNotes(t, notes, mu, 1, time.Second)
+	if len(got) != 1 || !strings.Contains(got[0].Title, "corral-web") || strings.Contains(got[0].Title, "frontend") {
+		t.Fatalf("tmux notification title with cwd fallback = %q, want corral-web (not frontend)", got[0].Title)
+	}
+	h.srv.endSessionAlerts(sess)
+	resetNotes()
+
+	// Case 3: Home directory cwd -> "~" (matching tmuxRow.ts), NOT window name "frontend".
+	paneHome := herdr.Pane{
+		ID:          "%3",
+		Agent:       "claude",
+		AgentStatus: herdr.StatusBlocked,
+		Title:       "claude",
+		Cwd:         "/home/alice",
+	}
+	if en, _ := h.srv.tmuxPaneTaskName(sess.ID, paneHome); en != "~" {
+		t.Fatalf("tmuxPaneTaskName(home) = %q, want ~", en)
+	}
+
+	// Case 4: When notifyTitleOnly is ON, tmux notification uses fixed rule (NOT session title / cwd / window name).
+	mustStatus(t, admin.do("PATCH", "/api/me/settings", map[string]any{
+		"user": uid, "writer": "tmux-title-only", "seq": 1,
+		"set": map[string]any{"notifyTitleOnly": true},
+	}), http.StatusOK, "enable notifyTitleOnly")
+	h.srv.onHerdrTransition(sess, host, herdr.Transition{
+		Pane:      paneWithThread,
+		Workspace: "frontend",
+		From:      herdr.StatusWorking,
+		To:        herdr.StatusBlocked,
+	})
+	got = waitForNotes(t, notes, mu, 1, time.Second)
+	if len(got) != 1 {
+		t.Fatalf("expected 1 title-only note, got %d", len(got))
+	}
+	if got[0].Title != "Needs your attention: Codex" || got[0].TitleZh != "需要你处理：Codex" ||
+		strings.Contains(got[0].Title, "Fix login race") || strings.Contains(got[0].Title, "frontend") ||
+		strings.Contains(got[0].Body, "npm test") {
+		t.Fatalf("tmux title-only notification leaked content: %+v", got[0])
 	}
 }

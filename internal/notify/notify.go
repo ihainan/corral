@@ -174,6 +174,10 @@ type Note struct {
 	// monotonic round/generation token so CancelHeldRefs can cancel only a
 	// specific wait round without affecting a newer round on the same Tag.
 	HeldToken uint64 `json:"-"`
+	// SummaryCount records how many rate-limited items were aggregated into a
+	// summary note so ApplyTitleOnly can produce fixed-copy counts without
+	// parsing or keeping agent/session names.
+	SummaryCount int `json:"-"`
 	// Seq orders the alerts of a tag (set by Send): a device that gets an
 	// older one after a newer one (pushes can overtake each other) keeps
 	// showing the newer.
@@ -387,12 +391,118 @@ func (n *Notifier) PublicKey() string { return n.vapidPublic }
 func (n *Notifier) WebhooksEnabled() bool { return len(n.webhookPrefix) > 0 }
 
 // WebhookPrefixes returns the normalized administrator-allowed webhook URL prefixes.
+// Full prefixes may contain path-scoped credentials and must ONLY be exposed to
+// administrators. Non-admin endpoints should use WebhookAllowedOrigins and
+// WebhookAllowedChannels instead.
 func (n *Notifier) WebhookPrefixes() []string {
 	out := make([]string, 0, len(n.webhookPrefix))
 	for _, p := range n.webhookPrefix {
 		out = append(out, p.scheme+"://"+p.host+p.path)
 	}
 	return out
+}
+
+// WebhookAllowedOrigins returns the deduplicated "scheme://host[:port]" origins
+// permitted by CORRAL_WEBHOOK_PREFIXES, without exposing any path prefix that
+// might contain path-embedded credentials.
+func (n *Notifier) WebhookAllowedOrigins() []string {
+	out := make([]string, 0, len(n.webhookPrefix))
+	seen := make(map[string]struct{}, len(n.webhookPrefix))
+	for _, p := range n.webhookPrefix {
+		origin := p.scheme + "://" + p.host
+		if _, dup := seen[origin]; dup {
+			continue
+		}
+		seen[origin] = struct{}{}
+		out = append(out, origin)
+	}
+	return out
+}
+
+// WebhookAllowedChannels reports, for each supported webhook channel, whether
+// the administrator's CORRAL_WEBHOOK_PREFIXES currently permits that channel's
+// official endpoint (or, for generic, whether webhooks are enabled at all).
+// Computed strictly server-side so full path prefixes never leave the server.
+func (n *Notifier) WebhookAllowedChannels() map[string]bool {
+	out := make(map[string]bool, len(AllWebhookChannels))
+	for _, ch := range AllWebhookChannels {
+		out[ch] = n.isChannelAllowed(ch)
+	}
+	return out
+}
+
+func (n *Notifier) isChannelAllowed(ch string) bool {
+	if len(n.webhookPrefix) == 0 {
+		return false
+	}
+	switch ch {
+	case ChannelGeneric:
+		return true
+	case ChannelBark:
+		for _, p := range n.webhookPrefix {
+			if p.scheme == "https" && p.host == "api.day.app" {
+				return true
+			}
+		}
+		return false
+	case ChannelDingTalk:
+		for _, p := range n.webhookPrefix {
+			if p.scheme == "https" && p.host == "oapi.dingtalk.com" &&
+				(p.path == "/" || strings.HasPrefix("/robot/send/", p.path) || strings.HasPrefix(p.path, "/robot/send/")) {
+				return true
+			}
+		}
+		return false
+	case ChannelWeCom:
+		for _, p := range n.webhookPrefix {
+			if p.scheme == "https" && p.host == "qyapi.weixin.qq.com" &&
+				(p.path == "/" || strings.HasPrefix("/cgi-bin/webhook/send/", p.path) || strings.HasPrefix(p.path, "/cgi-bin/webhook/send/")) {
+				return true
+			}
+		}
+		return false
+	case ChannelFeishu:
+		for _, p := range n.webhookPrefix {
+			if p.scheme == "https" && p.host == "open.feishu.cn" &&
+				(p.path == "/" || strings.HasPrefix("/open-apis/bot/v2/hook/", p.path) || strings.HasPrefix(p.path, "/open-apis/bot/v2/hook/")) {
+				return true
+			}
+		}
+		return false
+	case ChannelTelegram:
+		for _, p := range n.webhookPrefix {
+			if p.scheme == "https" && p.host == "api.telegram.org" &&
+				(p.path == "/" || strings.HasPrefix(p.path, "/bot")) {
+				return true
+			}
+		}
+		return false
+	case ChannelNtfy:
+		for _, p := range n.webhookPrefix {
+			if p.scheme == "https" && p.host == "ntfy.sh" {
+				return true
+			}
+		}
+		return false
+	case ChannelSlack:
+		for _, p := range n.webhookPrefix {
+			if p.scheme == "https" && p.host == "hooks.slack.com" &&
+				(p.path == "/" || strings.HasPrefix("/services/", p.path) || strings.HasPrefix(p.path, "/services/")) {
+				return true
+			}
+		}
+		return false
+	case ChannelDiscord:
+		for _, p := range n.webhookPrefix {
+			if p.scheme == "https" && p.host == "discord.com" &&
+				(p.path == "/" || strings.HasPrefix("/api/webhooks/", p.path) || strings.HasPrefix(p.path, "/api/webhooks/")) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
 }
 
 var ErrEndpointNotAllowed = errors.New("push endpoint is not a known push service")
@@ -637,15 +747,16 @@ func buildSummaryNote(items []SummaryItem) Note {
 		targets = nil
 	}
 	return Note{
-		Title:   titleEn,
-		TitleZh: titleZh,
-		Body:    "Tap to view agents needing your attention.",
-		BodyZh:  "点击查看需要你处理的智能体。",
-		URL:     "/agents?group=needs",
-		Targets: targets,
-		Tag:     "summary",
-		Quiet:   false,
-		Kind:    noteKind,
+		Title:        titleEn,
+		TitleZh:      titleZh,
+		Body:         "Tap to view agents needing your attention.",
+		BodyZh:       "点击查看需要你处理的智能体。",
+		URL:          "/agents?group=needs",
+		Targets:      targets,
+		Tag:          "summary",
+		Quiet:        false,
+		Kind:         noteKind,
+		SummaryCount: n,
 	}
 }
 
@@ -680,7 +791,7 @@ func (n *Notifier) now() time.Time {
 
 func (n *Notifier) isTitleOnly(ctx context.Context, userID int64) bool {
 	if n == nil || userID <= 0 {
-		return false
+		return true // fail closed when privacy preference cannot be evaluated
 	}
 	n.mu.Lock()
 	fn := n.titleOnlyOf
@@ -689,25 +800,33 @@ func (n *Notifier) isTitleOnly(ctx context.Context, userID int64) bool {
 		return fn(userID)
 	}
 	if n.store == nil {
-		return false
+		return true
 	}
 	raw, err := n.store.UserSettings(ctx, userID)
-	if err != nil || raw == "" {
+	if err != nil {
+		return true // fail closed when user settings cannot be read
+	}
+	if strings.TrimSpace(raw) == "" {
 		return false
 	}
 	var prefs struct {
 		NotifyTitleOnly bool `json:"notifyTitleOnly"`
 	}
 	if json.Unmarshal([]byte(raw), &prefs) != nil {
-		return false
+		return true // fail closed on unreadable settings JSON
 	}
 	return prefs.NotifyTitleOnly
 }
 
+// deliveryTitle returns the sanitized fixed status title recorded in
+// push_deliveries. It ALWAYS runs through ApplyTitleOnly so raw pane labels,
+// session titles, workspace names, prompts, or commands are never written to
+// the delivery log (even when title-only mode is off or for suppressed notes).
 func (n *Notifier) deliveryTitle(note Note) string {
-	title := strings.TrimSpace(note.Title)
-	if n != nil && n.webhookZh.Load() && strings.TrimSpace(note.TitleZh) != "" {
-		title = strings.TrimSpace(note.TitleZh)
+	safe := ApplyTitleOnly(note)
+	title := strings.TrimSpace(safe.Title)
+	if n != nil && n.webhookZh.Load() && strings.TrimSpace(safe.TitleZh) != "" {
+		title = strings.TrimSpace(safe.TitleZh)
 	}
 	return clipRunes(title, 120)
 }
@@ -735,11 +854,14 @@ func (n *Notifier) recordDelivery(ctx context.Context, userID int64, channel, ta
 
 // RecordSuppression records a pre-dispatch suppressed notification attempt
 // (e.g. viewing, disabled_by_pref, cooldown) into the user's delivery log.
-func (n *Notifier) RecordSuppression(ctx context.Context, userID int64, channel, target, kind, title, reason string) {
+// The stored title is always derived from fixed status copy + trusted agent
+// program type (never raw pane labels or session titles).
+func (n *Notifier) RecordSuppression(ctx context.Context, userID int64, channel, target, kind, agent, reason string) {
 	if channel == "" {
 		channel = "all"
 	}
-	n.recordDelivery(ctx, userID, channel, target, kind, title, store.DeliverySuppressed, reason)
+	safeTitle := n.deliveryTitle(Note{Kind: kind, Agent: agent})
+	n.recordDelivery(ctx, userID, channel, target, kind, safeTitle, store.DeliverySuppressed, reason)
 }
 
 // SetSummaryFilter registers a predicate called outside n.mu before flushing
@@ -1497,8 +1619,8 @@ func (n *Notifier) pushOne(ctx context.Context, userID int64, gen uint64, s *sto
 	res, err := n.push(sctx, s, payload, note)
 	if err != nil {
 		if sctx.Err() == nil {
-			reason := SanitizeTransportError(err)
-			n.log.Warn("push: send failed", "user", userID, "err", reason)
+			reason := ClassifyTransportError(err)
+			n.log.Warn("push: send failed", "user", userID, "reason", reason)
 			_ = n.store.MarkPushResult(ctx, s.ID, s.Version, false)
 			if !isSilentDismissReplace(note) {
 				n.recordDelivery(ctx, userID, "webpush", target, note.Kind, n.deliveryTitle(note), store.DeliveryFailed, reason)
@@ -1535,11 +1657,7 @@ func (n *Notifier) pushOne(ctx context.Context, userID int64, gen uint64, s *sto
 		)
 		_ = n.store.MarkPushResult(ctx, s.ID, s.Version, false)
 		if !isSilentDismissReplace(note) {
-			reason := fmt.Sprintf("HTTP %d", res.StatusCode)
-			if clean := SanitizeDeliveryReason(body); clean != "" {
-				reason = clipRunes(reason+": "+clean, 200)
-			}
-			n.recordDelivery(ctx, userID, "webpush", target, note.Kind, n.deliveryTitle(note), store.DeliveryFailed, reason)
+			n.recordDelivery(ctx, userID, "webpush", target, note.Kind, n.deliveryTitle(note), store.DeliveryFailed, fmt.Sprintf("HTTP %d", res.StatusCode))
 		}
 	}
 	return true
@@ -1619,10 +1737,11 @@ func (n *Notifier) resolveWebhookTarget(ctx context.Context, userID int64) (Webh
 		return WebhookTarget{}, false, err
 	}
 	if cfg != nil && cfg.HasSaved {
+		ch := NormalizeChannel(cfg.Channel)
 		var sec WebhookSecrets
 		if len(cfg.Ciphertext) > 0 {
 			if n.vault == nil {
-				return WebhookTarget{Channel: NormalizeChannel(cfg.Channel), URL: cfg.EndpointBase, Topic: cfg.Topic}, true, errors.New("vault is not initialized")
+				return WebhookTarget{Channel: ch, Topic: cfg.Topic}, true, errors.New("vault is not initialized")
 			}
 			plain, err := n.vault.Open(vault.Sealed{
 				Ciphertext: cfg.Ciphertext,
@@ -1630,18 +1749,25 @@ func (n *Notifier) resolveWebhookTarget(ctx context.Context, userID int64) (Webh
 				KeyID:      cfg.KeyID,
 			}, webhookVaultAAD(userID))
 			if err != nil {
-				return WebhookTarget{Channel: NormalizeChannel(cfg.Channel), URL: cfg.EndpointBase, Topic: cfg.Topic}, true, err
+				return WebhookTarget{Channel: ch, Topic: cfg.Topic}, true, err
 			}
-			if err := json.Unmarshal(plain, &sec); err != nil {
-				return WebhookTarget{Channel: NormalizeChannel(cfg.Channel), URL: cfg.EndpointBase, Topic: cfg.Topic}, true, err
+			uerr := json.Unmarshal(plain, &sec)
+			clear(plain)
+			if uerr != nil {
+				return WebhookTarget{Channel: ch, Topic: cfg.Topic}, true, uerr
 			}
 		}
 		targetURL := strings.TrimSpace(sec.URL)
 		if targetURL == "" {
-			targetURL = strings.TrimSpace(cfg.EndpointBase)
+			switch ch {
+			case ChannelTelegram:
+				targetURL = DefaultTelegramBaseURL
+			case ChannelNtfy:
+				targetURL = DefaultNtfyBaseURL
+			}
 		}
 		return WebhookTarget{
-			Channel:     NormalizeChannel(cfg.Channel),
+			Channel:     ch,
 			URL:         targetURL,
 			SignSecret:  sec.SignSecret,
 			BotToken:    sec.BotToken,
@@ -1716,28 +1842,26 @@ func (n *Notifier) sendWebhook(ctx context.Context, userID int64, gen uint64, no
 	}
 	req, err := BuildWebhookRequest(ctx, target, note, n.publicURL, n.webhookZh.Load(), n.now())
 	if err != nil {
-		reason := SanitizeDeliveryReason(err.Error(), target.SecretsForRedaction()...)
-		n.log.Warn("webhook build failed", "user", userID, "channel", ch, "err", reason)
-		n.recordDelivery(ctx, userID, ch, targetLabel, note.Kind, noteTitle, store.DeliveryFailed, reason)
+		n.log.Warn("webhook build failed", "user", userID, "channel", ch, "reason", "invalid_config")
+		n.recordDelivery(ctx, userID, ch, targetLabel, note.Kind, noteTitle, store.DeliveryFailed, "invalid_config")
 		return
 	}
 	if n.CheckWebhook(req.URL.String()) != nil {
 		n.recordDelivery(ctx, userID, ch, targetLabel, note.Kind, noteTitle, store.DeliveryFailed, "prefix_not_allowed")
 		return
 	}
-	secrets := target.SecretsForRedaction()
 	res, err := n.http.Do(req) // does not follow redirects
 	if err != nil {
 		if ctx.Err() == nil {
-			reason := SanitizeTransportError(err, secrets...)
-			n.log.Warn("webhook failed", "user", userID, "channel", ch, "err", reason)
+			reason := ClassifyTransportError(err)
+			n.log.Warn("webhook failed", "user", userID, "channel", ch, "reason", reason)
 			n.recordDelivery(ctx, userID, ch, targetLabel, note.Kind, noteTitle, store.DeliveryFailed, reason)
 		}
 		return
 	}
 	body, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
 	res.Body.Close()
-	if okResp, reason := CheckWebhookResponse(ch, res.StatusCode, body, secrets...); !okResp {
+	if okResp, reason := CheckWebhookResponse(ch, res.StatusCode, body); !okResp {
 		n.log.Warn("webhook rejected", "user", userID, "channel", ch, "reason", reason)
 		n.recordDelivery(ctx, userID, ch, targetLabel, note.Kind, noteTitle, store.DeliveryFailed, reason)
 		return

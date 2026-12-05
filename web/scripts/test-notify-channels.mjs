@@ -48,27 +48,29 @@ const settingsNav = await import(settingsNavUrl)
   }
 }
 
-// 2. Preset fill & whitelist matching (official domains are never auto-exempted).
+// 2. Preset fill & origin/channel allowlist matching (official domains never auto-exempted;
+//    Bark preset never auto-fills device key from admin prefixes).
 {
   assert.equal(logic.isChannelPresetAllowed('dingtalk', []), false)
-  assert.equal(logic.isChannelPresetAllowed('dingtalk', ['https://hooks.internal.example/']), false)
-  assert.equal(logic.isChannelPresetAllowed('dingtalk', ['https://oapi.dingtalk.com/robot/send']), true)
-  assert.equal(logic.isChannelPresetAllowed('wecom', ['https://qyapi.weixin.qq.com/cgi-bin/webhook/send']), true)
-  assert.equal(logic.isChannelPresetAllowed('feishu', ['https://open.feishu.cn/open-apis/bot/v2/hook/']), true)
-  assert.equal(logic.isChannelPresetAllowed('telegram', ['https://api.telegram.org/']), true)
-  assert.equal(logic.isChannelPresetAllowed('ntfy', ['https://ntfy.sh/']), true)
-  assert.equal(logic.isChannelPresetAllowed('slack', ['https://hooks.slack.com/services/']), true)
-  assert.equal(logic.isChannelPresetAllowed('discord', ['https://discord.com/api/webhooks/']), true)
-  assert.equal(logic.resolveChannelFillUrl('bark', ['https://api.day.app/my-device-key']), 'https://api.day.app/my-device-key')
-  assert.equal(logic.resolveChannelFillUrl('dingtalk', ['https://oapi.dingtalk.com/robot/send']), 'https://oapi.dingtalk.com/robot/send?access_token=')
+  assert.equal(logic.isChannelPresetAllowed('dingtalk', ['https://hooks.internal.example']), false)
+  assert.equal(logic.isChannelPresetAllowed('dingtalk', ['https://oapi.dingtalk.com']), true)
+  assert.equal(logic.isChannelPresetAllowed('dingtalk', ['https://oapi.dingtalk.com'], { dingtalk: false }), false)
+  assert.equal(logic.isChannelPresetAllowed('wecom', ['https://qyapi.weixin.qq.com']), true)
+  assert.equal(logic.isChannelPresetAllowed('feishu', ['https://open.feishu.cn']), true)
+  assert.equal(logic.isChannelPresetAllowed('telegram', ['https://api.telegram.org']), true)
+  assert.equal(logic.isChannelPresetAllowed('ntfy', ['https://ntfy.sh']), true)
+  assert.equal(logic.isChannelPresetAllowed('slack', ['https://hooks.slack.com']), true)
+  assert.equal(logic.isChannelPresetAllowed('discord', ['https://discord.com']), true)
+  assert.equal(logic.resolveChannelFillUrl('bark'), 'https://api.day.app/')
+  assert.equal(logic.resolveChannelFillUrl('dingtalk'), 'https://oapi.dingtalk.com/robot/send?access_token=')
 }
 
-// 3. Form validation, key-URL binding (api_key_required), and required prefix hints.
+// 3. Form validation, key-URL binding (api_key_required), optimistic version, and required prefix hints.
 {
   i18n.setLang('zh-CN')
-  const dtPrefixes = ['https://oapi.dingtalk.com/robot/send']
+  const dtOrigins = ['https://oapi.dingtalk.com']
 
-  // Disallowed prefix gives exact required prefix in error.
+  // Disallowed origin gives exact required prefix in error.
   const disallowed = logic.validateAndBuildWebhookPayload(
     {
       ...logic.createInitialWebhookForm(null),
@@ -76,7 +78,7 @@ const settingsNav = await import(settingsNavUrl)
       url: 'https://hooks.slack.com/services/T1/B1/tok',
     },
     null,
-    dtPrefixes,
+    dtOrigins,
   )
   assert.equal(disallowed.ok, false)
   assert.equal(disallowed.errorCode, 'webhook_not_allowed')
@@ -92,7 +94,7 @@ const settingsNav = await import(settingsNavUrl)
       signSecret: 'SECmysecret',
     },
     null,
-    dtPrefixes,
+    dtOrigins,
   )
   assert.equal(okDT.ok, true)
   assert.deepEqual(okDT.payload, {
@@ -104,16 +106,18 @@ const settingsNav = await import(settingsNavUrl)
   // Saved DingTalk with secret: changing URL without re-entering or clearing secret -> api_key_required.
   const savedDT = {
     enabled: true,
-    webhook_prefixes: dtPrefixes,
+    webhook_origins: dtOrigins,
+    channel_allowed: { dingtalk: true },
     configured: true,
     channel: 'dingtalk',
-    masked_url: 'https://oapi.dingtalk.com/robot/send?access_token=••••3456',
+    masked_url: 'https://oapi.dingtalk.com/••••',
     server_url: '',
     chat_id: '',
     topic: '',
     has_url: true,
     has_secret: true,
     legacy: false,
+    version: 3,
   }
   const initDT = logic.createInitialWebhookForm(savedDT)
   assert.equal(initDT.url, '', 'initial form must not prefill plaintext URL')
@@ -122,81 +126,91 @@ const settingsNav = await import(settingsNavUrl)
   const chgDT = logic.validateAndBuildWebhookPayload(
     { ...initDT, url: 'https://oapi.dingtalk.com/robot/send?access_token=newtoken999' },
     savedDT,
-    dtPrefixes,
+    dtOrigins,
+    savedDT.channel_allowed,
   )
   assert.equal(chgDT.ok, false)
   assert.equal(chgDT.errorCode, 'api_key_required')
 
-  // Clearing secret on URL change succeeds.
+  // Clearing secret on URL change succeeds and carries saved version for OCC.
   const clrDT = logic.validateAndBuildWebhookPayload(
     { ...initDT, url: 'https://oapi.dingtalk.com/robot/send?access_token=newtoken999', clearSecret: true },
     savedDT,
-    dtPrefixes,
+    dtOrigins,
+    savedDT.channel_allowed,
   )
   assert.equal(clrDT.ok, true)
   assert.equal(clrDT.payload.clear_secret, true)
+  assert.equal(clrDT.payload.version, 3)
 
   // Telegram: updating chatId on same serverUrl keeps saved bot_token; changing serverUrl requires token.
-  const tgPrefixes = ['https://api.telegram.org/', 'https://tg-proxy.example.com/']
+  const tgOrigins = ['https://api.telegram.org', 'https://tg-proxy.example.com']
   const savedTG = {
     enabled: true,
-    webhook_prefixes: tgPrefixes,
+    webhook_origins: tgOrigins,
+    channel_allowed: { telegram: true },
     configured: true,
     channel: 'telegram',
-    masked_url: 'https://api.telegram.org/bot••••/sendMessage',
+    masked_url: 'https://api.telegram.org/••••',
     server_url: 'https://api.telegram.org',
     chat_id: '-100111',
     topic: '',
     has_url: true,
     has_secret: true,
     legacy: false,
+    version: 2,
   }
   const initTG = logic.createInitialWebhookForm(savedTG)
   assert.equal(initTG.botToken, '', 'Telegram form must not prefill bot token')
   assert.equal(initTG.chatId, '-100111')
 
-  const tgKeep = logic.validateAndBuildWebhookPayload({ ...initTG, chatId: '-100222' }, savedTG, tgPrefixes)
+  const tgKeep = logic.validateAndBuildWebhookPayload({ ...initTG, chatId: '-100222' }, savedTG, tgOrigins, savedTG.channel_allowed)
   assert.equal(tgKeep.ok, true)
   assert.deepEqual(tgKeep.payload, {
     channel: 'telegram',
     server_url: 'https://api.telegram.org',
     chat_id: '-100222',
+    version: 2,
   })
 
   const tgMove = logic.validateAndBuildWebhookPayload(
     { ...initTG, serverUrl: 'https://tg-proxy.example.com', chatId: '-100222' },
     savedTG,
-    tgPrefixes,
+    tgOrigins,
+    savedTG.channel_allowed,
   )
   assert.equal(tgMove.ok, false)
   assert.equal(tgMove.errorCode, 'api_key_required')
 
   // ntfy: invalid topic rejected; changing topic with saved token requires re-entering or clearing token.
-  const ntfyPrefixes = ['https://ntfy.sh/']
+  const ntfyOrigins = ['https://ntfy.sh']
   const badTopic = logic.validateAndBuildWebhookPayload(
     { ...logic.createInitialWebhookForm(null), channel: 'ntfy', serverUrl: 'https://ntfy.sh', topic: 'bad/topic' },
     null,
-    ntfyPrefixes,
+    ntfyOrigins,
   )
   assert.equal(badTopic.ok, false)
 
   const savedNtfy = {
     enabled: true,
-    webhook_prefixes: ntfyPrefixes,
+    webhook_origins: ntfyOrigins,
+    channel_allowed: { ntfy: true },
     configured: true,
     channel: 'ntfy',
-    masked_url: 'https://ntfy.sh/corral-a',
+    masked_url: 'https://ntfy.sh/••••',
     server_url: 'https://ntfy.sh',
     chat_id: '',
     topic: 'corral-a',
     has_url: true,
     has_secret: true,
     legacy: false,
+    version: 1,
   }
   const ntfyMove = logic.validateAndBuildWebhookPayload(
     { ...logic.createInitialWebhookForm(savedNtfy), topic: 'corral-b' },
     savedNtfy,
-    ntfyPrefixes,
+    ntfyOrigins,
+    savedNtfy.channel_allowed,
   )
   assert.equal(ntfyMove.ok, false)
   assert.equal(ntfyMove.errorCode, 'api_key_required')
@@ -217,7 +231,10 @@ const settingsNav = await import(settingsNavUrl)
   assert.equal(logic.formatDeliveryReason('suppressed', 'cooldown'), '静默期内已合并')
   assert.equal(logic.formatDeliveryReason('suppressed', 'rate_limited'), '触发频率限制')
   assert.equal(logic.formatDeliveryReason('failed', 'HTTP 502'), 'HTTP 502')
+  assert.equal(logic.formatDeliveryReason('failed', 'timeout'), '请求超时')
+  assert.equal(logic.formatDeliveryReason('failed', 'tls_error'), 'TLS 证书校验失败')
   assert.equal(logic.formatDeliveryKindLabel('needs'), '需要处理')
+  assert.equal(i18n.t('push.sendTestNotification'), '发送测试通知')
 
   i18n.setLang('en')
   assert.equal(logic.formatWebhookEntrySummary({ webhooks: true, webhook_configured: true, webhook_channel: 'feishu' }), 'Feishu Bot')
@@ -225,9 +242,11 @@ const settingsNav = await import(settingsNavUrl)
   assert.equal(logic.formatDeliveryStatusLabel('suppressed'), 'Suppressed')
   assert.equal(logic.formatDeliveryStatusLabel('failed'), 'Failed')
   assert.equal(logic.formatDeliveryReason('suppressed', 'viewing'), 'Actively viewing session')
+  assert.equal(logic.formatDeliveryReason('failed', 'timeout'), 'Request timed out')
+  assert.equal(i18n.t('push.sendTestNotification'), 'Send test notification')
 }
 
-// 5. Settings navigation, Title-Only switch, and Deliveries subpage wiring.
+// 5. Settings navigation, Title-Only switch, compact channel list, and Deliveries subpage wiring.
 {
   assert.deepEqual(settingsNav.parseSettingsPath('/settings/notifications/deliveries'), {
     cat: 'notifications',
@@ -252,6 +271,13 @@ const settingsNav = await import(settingsNavUrl)
   assert.ok(settingsSrc.includes('function DeliveriesSubpage('), 'Settings.tsx defines DeliveriesSubpage')
   assert.ok(settingsSrc.includes("api('POST', '/api/push/test')"), 'Test notification button reuses POST /api/push/test')
   assert.ok(settingsSrc.includes("api<WebhookConfigResponse>('GET', '/api/push/webhook')"), 'WebhookSubpage loads encrypted masked config from /api/push/webhook')
+  assert.ok(settingsSrc.includes("t('push.sendTestNotification')"), 'Saved webhook card and Deliveries subpage use "Send test notification" copy')
+  assert.ok(settingsSrc.includes('className="webhook-channel-list"'), 'Channel selector uses compact single-column list')
+  assert.equal(settingsSrc.includes('webhook-channel-grid'), false, 'Channel selector no longer renders 9-card grid')
+  assert.equal(settingsSrc.includes('webhook-channel-badge'), false, 'Channel selector no longer uses orange warning badge')
+
+  const adminSrc = readFileSync(fileURLToPath(new URL('../src/pages/AdminSystemSettings.tsx', import.meta.url)), 'utf8')
+  assert.ok(adminSrc.includes('data.status.webhook_prefixes'), 'AdminSystemSettings displays full CORRAL_WEBHOOK_PREFIXES to admins')
 }
 
 console.log('notify-channels: all assertions passed')

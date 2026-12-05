@@ -47,7 +47,6 @@ export interface Prefs {
   notifySubagentDelay: 0 | 30 | 60 | 120
   notifyBells: boolean
   notifyTitleOnly: boolean
-  webhook: string
   // With a terminal focused, whose keys are they: the terminal's (Corral's own shortcuts
   // that a terminal could use let go) or Corral's (workbench 11-23).
   keysFirst: 'terminal' | 'corral'
@@ -67,7 +66,7 @@ export const maxPinned = 20 // (as the server's maxPinned)
 
 // Phones get a slightly smaller default so common output fits without wrapping.
 const phone = window.matchMedia('(pointer: coarse) and (max-width: 599px)').matches
-const defaults: Prefs = { theme: 'system', termTheme: 'corral-dark', termThemeDark: 'corral-dark', termThemeLight: 'corral-light', fontSize: phone ? 13 : 14, keybar: true, optionIsMeta: true, webgl: false, remoteClipboard: true, tapKeyboard: false, composerEnter: 'send', customKeys: [], keyLayout: null, pinnedAgents: [], sidebarGroup: 'status', sidebarSort: 'recent', pinFixedOrder: false, sidebarNestChildren: true, chime: 'all', chimeTone: 'bell', chimeBells: true, notifyNeeds: true, notifyFailed: true, notifyDone: true, notifyDoneSound: false, notifySubagents: 'needs', notifySubagentDelay: 30, notifyBells: true, notifyTitleOnly: false, webhook: '', keysFirst: 'terminal', confirmLeave: true, corraldHints: true, installHints: 'ask' }
+const defaults: Prefs = { theme: 'system', termTheme: 'corral-dark', termThemeDark: 'corral-dark', termThemeLight: 'corral-light', fontSize: phone ? 13 : 14, keybar: true, optionIsMeta: true, webgl: false, remoteClipboard: true, tapKeyboard: false, composerEnter: 'send', customKeys: [], keyLayout: null, pinnedAgents: [], sidebarGroup: 'status', sidebarSort: 'recent', pinFixedOrder: false, sidebarNestChildren: true, chime: 'all', chimeTone: 'bell', chimeBells: true, notifyNeeds: true, notifyFailed: true, notifyDone: true, notifyDoneSound: false, notifySubagents: 'needs', notifySubagentDelay: 30, notifyBells: true, notifyTitleOnly: false, keysFirst: 'terminal', confirmLeave: true, corraldHints: true, installHints: 'ask' }
 
 // The local copy is kept per account (several people may share a device);
 // until the account is known the last one used here paints the first frame.
@@ -125,7 +124,20 @@ function readCache(uid: number | null): Prefs {
   try {
     const key = cacheKey(uid ?? Number(localStorage.getItem(LAST) ?? NaN))
     const raw = key && !key.endsWith('NaN') ? localStorage.getItem(key) : null
-    if (raw) return { ...defaults, ...sanitize(JSON.parse(raw)) }
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, unknown> | null
+      const cleaned = sanitize(parsed)
+      // Scrub legacy plaintext webhook URLs from existing browser localStorage caches.
+      if (parsed && typeof parsed === 'object' && 'webhook' in parsed && key) {
+        try {
+          const { theme: _theme, ...toStore } = { ...defaults, ...cleaned }
+          localStorage.setItem(key, JSON.stringify(toStore))
+        } catch {
+          /* ignore */
+        }
+      }
+      return { ...defaults, ...cleaned }
+    }
   } catch {
     /* ignore */
   }
@@ -371,7 +383,6 @@ function sanitize(raw: unknown): Partial<Prefs> {
   if (o.chimeTone === 'bell' || o.chimeTone === 'soft' || o.chimeTone === 'ping') out.chimeTone = o.chimeTone
   if (o.notifySubagents === 'needs' || o.notifySubagents === 'all' || o.notifySubagents === 'off') out.notifySubagents = o.notifySubagents
   if (o.notifySubagentDelay === 0 || o.notifySubagentDelay === 30 || o.notifySubagentDelay === 60 || o.notifySubagentDelay === 120) out.notifySubagentDelay = o.notifySubagentDelay
-  if (typeof o.webhook === 'string' && o.webhook.length <= 2048) out.webhook = o.webhook
   if (o.sidebarGroup === 'status' || o.sidebarGroup === 'project' || o.sidebarGroup === 'session') out.sidebarGroup = o.sidebarGroup
   if (o.sidebarSort === 'recent' || o.sidebarSort === 'smart' || o.sidebarSort === 'name') out.sidebarSort = o.sidebarSort
   for (const k of ['keybar', 'optionIsMeta', 'webgl', 'remoteClipboard', 'tapKeyboard', 'chimeBells', 'notifyNeeds', 'notifyFailed', 'notifyDone', 'notifyDoneSound', 'notifyBells', 'notifyTitleOnly', 'pinFixedOrder', 'sidebarNestChildren', 'confirmLeave', 'corraldHints'] as const) if (typeof o[k] === 'boolean') out[k] = o[k] as boolean

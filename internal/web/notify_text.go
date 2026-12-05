@@ -216,10 +216,15 @@ func (m alertWhoMeta) applyTo(note *notify.Note) {
 	}
 }
 
-// alertWhoDetail computes structured alert identity and context for a herdr
-// pane without performing extra SSH reads.
+// alertWhoDetail computes structured alert identity and context for a herdr or
+// tmux pane without performing extra SSH reads.
 func (s *Server) alertWhoDetail(sess *term.Session, h *store.Host, tr herdr.Transition, parentPane string) alertWhoMeta {
-	taskEn, taskZh := s.paneTaskName(sess.ID, tr.Pane, tr.Workspace)
+	var taskEn, taskZh string
+	if sess != nil && sess.CurrentPersistence() == store.PersistTmux {
+		taskEn, taskZh = s.tmuxPaneTaskName(sess.ID, tr.Pane)
+	} else {
+		taskEn, taskZh = s.paneTaskName(sess.ID, tr.Pane, tr.Workspace)
+	}
 	hostName := ""
 	if h != nil {
 		hostName = strings.TrimSpace(h.Name)
@@ -353,6 +358,148 @@ func cwdDirName(cwd string) string {
 		return ""
 	}
 	return path.Base(p)
+}
+
+var (
+	tmuxLaunchCmdRE = regexp.MustCompile(`^(?:claude|codex|opencode|gemini|agy|devin|pi)(?:\s+-\S+(?:\s+[^-\s]\S*)?)*$`)
+	tmuxDevinPrefRE = regexp.MustCompile(`(?i)^devin:\s*`)
+)
+
+func isTmuxPaneSpinnerRune(r rune) bool {
+	if unicode.IsSpace(r) {
+		return true
+	}
+	if r >= 0x2800 && r <= 0x28ff { // Braille spinner frames
+		return true
+	}
+	switch r {
+	case '·', '✢', '✳', '✶', '✻', '✽', '*', '◐', '◑', '◒', '◓', '○', '●', '◌':
+		return true
+	}
+	return false
+}
+
+// cleanTmuxPaneTitle mirrors web/src/terminal/agents.ts paneTitle().
+func cleanTmuxPaneTitle(s string) string {
+	return strings.TrimSpace(strings.TrimLeftFunc(s, isTmuxPaneSpinnerRune))
+}
+
+// tmuxCwdName mirrors web/src/terminal/tmuxRow.ts tmuxCwdName():
+// last path component, "~" for home directories, "/" for root, "" if empty.
+func tmuxCwdName(cwd string) string {
+	raw := strings.TrimSpace(cwd)
+	if raw == "" {
+		return ""
+	}
+	if raw == "~" {
+		return "~"
+	}
+	p := strings.TrimRight(raw, "/")
+	if p == "" {
+		return "/"
+	}
+	if homeDir.MatchString(p) {
+		return "~"
+	}
+	return path.Base(p)
+}
+
+// tmuxPaneTitleName mirrors web/src/terminal/agents.ts paneName(a, hostShort).
+func tmuxPaneTitleName(agent, rawTitle, threadTitle string, bareTitle bool, cwd, hostShort string) string {
+	if tt := strings.TrimSpace(threadTitle); tt != "" {
+		return tt
+	}
+	if bareTitle {
+		return ""
+	}
+	t := cleanTmuxPaneTitle(rawTitle)
+	if t == "" || isTmuxDefaultHostTitle(t, hostShort) {
+		return ""
+	}
+	if isDevinAgent(agent) {
+		t = strings.TrimSpace(tmuxDevinPrefRE.ReplaceAllString(t, ""))
+		if p := strings.TrimRight(strings.TrimSpace(cwd), "/"); p != "" && t == path.Base(p) {
+			t = ""
+		}
+	}
+	if tmuxLaunchCmdRE.MatchString(t) {
+		return ""
+	}
+	return t
+}
+
+// tmuxPaneTaskName resolves a tmux agent pane's notification title using the
+// exact same priority as the frontend agent list (web/src/terminal/tmuxRow.ts):
+//  1. Agent's own session title (thread_title / in-memory convo title / non-default pane title)
+//  2. Last directory component of cwd ("~" for home directory)
+//  3. Agent program name
+//
+// It intentionally does NOT use the tmux window name as the title.
+func (s *Server) tmuxPaneTaskName(sessionID string, pane herdr.Pane) (string, string) {
+	agent := pane.Agent
+	rawTitle := pane.Title
+	cwd := pane.Cwd
+	var (
+		threadTitle string
+		bareTitle   bool
+		hostShort   string
+	)
+	if s != nil {
+		if sumAgent, hs, ok := s.tmuxWatch.paneSummaryInfo(sessionID, pane.ID); ok {
+			hostShort = hs
+			threadTitle = sumAgent.ThreadTitle
+			bareTitle = sumAgent.BareTitle
+			if rawTitle == "" {
+				rawTitle = sumAgent.Title
+			}
+			if cwd == "" {
+				cwd = sumAgent.Cwd
+			}
+			if agent == "" {
+				agent = sumAgent.Agent
+			}
+		} else {
+			hostShort = hs
+			threadTitle, bareTitle = codexTitleParts(agent, rawTitle, cwd)
+			if isCodexAgent(agent) && codexTitleWaits(rawTitle) {
+				threadTitle, bareTitle = "", true
+			}
+			if !bareTitle && agyTitleBare(agent, rawTitle, cwd) {
+				bareTitle = true
+			}
+			if isTmuxDefaultHostTitle(rawTitle, hostShort) {
+				threadTitle, bareTitle = "", true
+			}
+		}
+	} else {
+		threadTitle, bareTitle = codexTitleParts(agent, rawTitle, cwd)
+		if isCodexAgent(agent) && codexTitleWaits(rawTitle) {
+			threadTitle, bareTitle = "", true
+		}
+		if !bareTitle && agyTitleBare(agent, rawTitle, cwd) {
+			bareTitle = true
+		}
+	}
+
+	// Same priority as AgentsChat.tsx:
+	// ((isCodex || isAgy) && thread_title) || cached convo title || paneName(a, hostShort)
+	sessionTitle := ""
+	if (isCodexAgent(agent) || isAgyAgent(agent)) && strings.TrimSpace(threadTitle) != "" {
+		sessionTitle = strings.TrimSpace(threadTitle)
+	}
+	if sessionTitle == "" {
+		sessionTitle = s.existingConvoTitle(sessionID, pane)
+	}
+	if sessionTitle == "" {
+		sessionTitle = tmuxPaneTitleName(agent, rawTitle, threadTitle, bareTitle, cwd, hostShort)
+	}
+	if sessionTitle != "" {
+		return sessionTitle, sessionTitle
+	}
+	if dir := tmuxCwdName(cwd); dir != "" {
+		return dir, dir
+	}
+	return agentProgram(agent)
 }
 
 // terminalSessionName chooses the human-readable name for a terminal alert:

@@ -2,7 +2,7 @@
 // for Notification Channels & Delivery Log settings.
 // Kept React-free so web/scripts/test-notify-channels.mjs can test directly in Node.
 import { t, type I18nKey } from '../i18n'
-import { matchesAnyWebhookPrefix, resolveBarkWebhookPreset } from './settingsPresets'
+import { matchesAllowedWebhookOrigin, resolveBarkWebhookPreset } from './settingsPresets'
 
 export type WebhookChannel =
   | 'generic'
@@ -127,7 +127,8 @@ export const WEBHOOK_CHANNELS: readonly WebhookChannelMeta[] = [
 
 export interface WebhookConfigResponse {
   enabled: boolean
-  webhook_prefixes: string[]
+  webhook_origins: string[]
+  channel_allowed?: Record<string, boolean>
   configured: boolean
   channel: WebhookChannel
   masked_url: string
@@ -137,6 +138,7 @@ export interface WebhookConfigResponse {
   has_url: boolean
   has_secret: boolean
   legacy: boolean
+  version?: number
 }
 
 export interface WebhookFormState {
@@ -172,6 +174,7 @@ export function getWebhookChannelMeta(ch: WebhookChannel): WebhookChannelMeta {
 
 export function createInitialWebhookForm(saved: WebhookConfigResponse | null): WebhookFormState {
   const ch: WebhookChannel = saved && isWebhookChannel(saved.channel) ? saved.channel : 'generic'
+  const sameSaved = Boolean(saved?.configured && saved.channel === ch)
   return {
     channel: ch,
     url: '',
@@ -179,9 +182,13 @@ export function createInitialWebhookForm(saved: WebhookConfigResponse | null): W
     clearSecret: false,
     serverUrl:
       ch === 'telegram'
-        ? saved?.server_url || DEFAULT_TELEGRAM_SERVER_URL
+        ? sameSaved
+          ? saved?.server_url || ''
+          : DEFAULT_TELEGRAM_SERVER_URL
         : ch === 'ntfy'
-          ? saved?.server_url || DEFAULT_NTFY_SERVER_URL
+          ? sameSaved
+            ? saved?.server_url || ''
+            : DEFAULT_NTFY_SERVER_URL
           : '',
     botToken: '',
     chatId: ch === 'telegram' ? saved?.chat_id || '' : '',
@@ -225,12 +232,22 @@ export function isValidTelegramChatId(chatId: string): boolean {
 }
 
 /**
- * Checks whether a channel's default official URL matches at least one
- * administrator-allowed prefix. Official domains are NEVER auto-exempted.
+ * Checks whether a channel's default official destination is permitted by the
+ * administrator. Prefers the server-evaluated `channelAllowed` map (computed
+ * from full prefixes on the server without exposing path credentials), falling
+ * back to origin-level matching when only `origins` is supplied.
+ * Official domains are NEVER auto-exempted.
  */
-export function isChannelPresetAllowed(ch: WebhookChannel, prefixes: readonly string[] | null | undefined): boolean {
-  if (!prefixes || prefixes.length === 0) return false
-  if (ch === 'bark') return resolveBarkWebhookPreset(prefixes).available
+export function isChannelPresetAllowed(
+  ch: WebhookChannel,
+  origins: readonly string[] | null | undefined,
+  channelAllowed?: Readonly<Record<string, boolean>> | null,
+): boolean {
+  if (channelAllowed && typeof channelAllowed[ch] === 'boolean') {
+    return channelAllowed[ch]
+  }
+  if (!origins || origins.length === 0) return false
+  if (ch === 'bark') return resolveBarkWebhookPreset(origins).available
   const meta = getWebhookChannelMeta(ch)
   if (!meta.defaultPrefix) return true
   const probe =
@@ -239,17 +256,16 @@ export function isChannelPresetAllowed(ch: WebhookChannel, prefixes: readonly st
       : ch === 'ntfy'
         ? `${DEFAULT_NTFY_SERVER_URL}/topic`
         : meta.templateUrl + 'probe'
-  return matchesAnyWebhookPrefix(probe, prefixes)
+  return matchesAllowedWebhookOrigin(probe, origins)
 }
 
 /**
- * Returns the recommended URL template/default to fill for a channel under
- * the administrator's allowed prefixes.
+ * Returns the official URL template to fill for a channel. Never copies path
+ * segments or credentials from administrator prefixes.
  */
-export function resolveChannelFillUrl(ch: WebhookChannel, prefixes: readonly string[] | null | undefined): string {
+export function resolveChannelFillUrl(ch: WebhookChannel): string {
   if (ch === 'bark') {
-    const bark = resolveBarkWebhookPreset(prefixes)
-    return bark.available ? bark.fillUrl : 'https://api.day.app/'
+    return 'https://api.day.app/'
   }
   return getWebhookChannelMeta(ch).templateUrl
 }
@@ -306,14 +322,19 @@ export function buildCandidateCheckUrl(
   form: WebhookFormState,
   saved: WebhookConfigResponse | null,
 ): string | null {
+  const sameSaved = Boolean(saved?.configured && saved.channel === form.channel)
   if (form.channel === 'telegram') {
-    const base = normalizeBaseUrl(form.serverUrl, DEFAULT_TELEGRAM_SERVER_URL)
+    const rawSrv = form.serverUrl.trim()
+    if (!rawSrv && sameSaved && !saved?.server_url) return null
+    const base = normalizeBaseUrl(rawSrv, DEFAULT_TELEGRAM_SERVER_URL)
     if (!isValidHttpUrl(base)) return null
     const tok = form.botToken.trim() || '0'
     return `${base}/bot${tok}/sendMessage`
   }
   if (form.channel === 'ntfy') {
-    const base = normalizeBaseUrl(form.serverUrl, DEFAULT_NTFY_SERVER_URL)
+    const rawSrv = form.serverUrl.trim()
+    if (!rawSrv && sameSaved && !saved?.server_url) return null
+    const base = normalizeBaseUrl(rawSrv, DEFAULT_NTFY_SERVER_URL)
     if (!isValidHttpUrl(base)) return null
     const topic = form.topic.trim() || 'topic'
     if (!isValidNtfyTopic(topic)) return null
@@ -322,8 +343,7 @@ export function buildCandidateCheckUrl(
   const raw = form.url.trim()
   if (!raw) {
     // If switching to a channel with an official default prefix and nothing saved for it yet,
-    // check its official prefix so we can proactively inform the user if admin hasn't allowed it.
-    const sameSaved = Boolean(saved?.configured && saved.channel === form.channel)
+    // check its official availability so we can proactively inform the user if admin hasn't allowed it.
     if (!sameSaved) {
       const meta = getWebhookChannelMeta(form.channel)
       if (meta.defaultPrefix) return meta.templateUrl + 'probe'
@@ -337,16 +357,35 @@ export function buildCandidateCheckUrl(
 export function checkWebhookFormPrefix(
   form: WebhookFormState,
   saved: WebhookConfigResponse | null,
-  prefixes: readonly string[] | null | undefined,
+  origins: readonly string[] | null | undefined,
+  channelAllowed?: Readonly<Record<string, boolean>> | null,
 ): { checked: boolean; allowed: boolean; requiredPrefix: string | null } {
   const candidate = buildCandidateCheckUrl(form, saved)
   const requiredPrefix = deriveRequiredPrefix(form)
   if (!candidate) {
     return { checked: false, allowed: true, requiredPrefix }
   }
+  const meta = getWebhookChannelMeta(form.channel)
+  // When using a channel's default official host (no custom URL or same official host),
+  // consult the authoritative server-side channel_allowed flag if available.
+  if (meta.defaultPrefix && channelAllowed && typeof channelAllowed[form.channel] === 'boolean') {
+    try {
+      const candU = new URL(candidate)
+      const defU = new URL(meta.defaultPrefix)
+      if (candU.protocol === defU.protocol && candU.host.toLowerCase() === defU.host.toLowerCase()) {
+        return {
+          checked: true,
+          allowed: Boolean(channelAllowed[form.channel]),
+          requiredPrefix,
+        }
+      }
+    } catch {
+      /* fall through to origin check */
+    }
+  }
   return {
     checked: true,
-    allowed: matchesAnyWebhookPrefix(candidate, prefixes),
+    allowed: matchesAllowedWebhookOrigin(candidate, origins),
     requiredPrefix,
   }
 }
@@ -361,6 +400,7 @@ export interface WebhookSavePayload {
   chat_id?: string
   topic?: string
   access_token?: string
+  version?: number
 }
 
 export type WebhookValidationResult =
@@ -370,14 +410,18 @@ export type WebhookValidationResult =
 export function validateAndBuildWebhookPayload(
   form: WebhookFormState,
   saved: WebhookConfigResponse | null,
-  prefixes: readonly string[] | null | undefined,
+  origins: readonly string[] | null | undefined,
+  channelAllowed?: Readonly<Record<string, boolean>> | null,
 ): WebhookValidationResult {
   const sameSaved = Boolean(saved?.configured && saved.channel === form.channel)
   const hadSecret = Boolean(sameSaved && saved?.has_secret)
+  const versionField = saved && typeof saved.version === 'number' ? { version: saved.version } : {}
 
   if (form.channel === 'telegram') {
-    const serverUrl = normalizeBaseUrl(form.serverUrl, DEFAULT_TELEGRAM_SERVER_URL)
-    if (!isValidHttpUrl(serverUrl) || serverUrl.includes('?') || serverUrl.includes('#')) {
+    const rawSrv = form.serverUrl.trim()
+    const keepHiddenServer = sameSaved && !saved?.server_url && !rawSrv
+    const serverUrl = keepHiddenServer ? '' : normalizeBaseUrl(rawSrv, DEFAULT_TELEGRAM_SERVER_URL)
+    if (!keepHiddenServer && (!isValidHttpUrl(serverUrl) || serverUrl.includes('?') || serverUrl.includes('#'))) {
       return { ok: false, errorCode: 'bad_request', error: t('push.webhookInvalid') }
     }
     const chatId = form.chatId.trim()
@@ -385,8 +429,8 @@ export function validateAndBuildWebhookPayload(
       return { ok: false, errorCode: 'bad_request', error: t('push.channel.telegramChatIdRequired') }
     }
     const botToken = form.botToken.trim()
-    const savedServer = normalizeBaseUrl(saved?.server_url || '', DEFAULT_TELEGRAM_SERVER_URL)
-    const serverChanged = !sameSaved || serverUrl !== savedServer
+    const savedServer = saved?.server_url ? normalizeBaseUrl(saved.server_url, DEFAULT_TELEGRAM_SERVER_URL) : ''
+    const serverChanged = keepHiddenServer ? false : !sameSaved || serverUrl !== savedServer
     if (!botToken) {
       if (sameSaved && hadSecret && serverChanged) {
         return { ok: false, errorCode: 'api_key_required', error: t('push.webhookSecretRequired') }
@@ -397,28 +441,39 @@ export function validateAndBuildWebhookPayload(
     } else if (!isValidTelegramToken(botToken)) {
       return { ok: false, errorCode: 'bad_request', error: t('push.channel.telegramTokenInvalid') }
     }
-    const probeUrl = `${serverUrl}/bot${botToken || '0'}/sendMessage`
-    if (!matchesAnyWebhookPrefix(probeUrl, prefixes)) {
-      const req = deriveRequiredPrefix(form)
-      return {
-        ok: false,
-        errorCode: 'webhook_not_allowed',
-        requiredPrefix: req,
-        error: req ? t('push.webhookNotAllowedWithPrefix', { prefix: req }) : t('push.webhookNotAllowed'),
+    if (!keepHiddenServer) {
+      const probeUrl = `${serverUrl}/bot${botToken || '0'}/sendMessage`
+      const originOk = matchesAllowedWebhookOrigin(probeUrl, origins)
+      const defaultBlocked =
+        serverUrl.toLowerCase() === DEFAULT_TELEGRAM_SERVER_URL &&
+        channelAllowed &&
+        typeof channelAllowed.telegram === 'boolean' &&
+        !channelAllowed.telegram
+      if (!originOk || defaultBlocked) {
+        const req = deriveRequiredPrefix(form)
+        return {
+          ok: false,
+          errorCode: 'webhook_not_allowed',
+          requiredPrefix: req,
+          error: req ? t('push.webhookNotAllowedWithPrefix', { prefix: req }) : t('push.webhookNotAllowed'),
+        }
       }
     }
     const payload: WebhookSavePayload = {
       channel: 'telegram',
-      server_url: serverUrl,
       chat_id: chatId,
+      ...versionField,
     }
+    if (!keepHiddenServer) payload.server_url = serverUrl
     if (botToken) payload.bot_token = botToken
     return { ok: true, payload }
   }
 
   if (form.channel === 'ntfy') {
-    const serverUrl = normalizeBaseUrl(form.serverUrl, DEFAULT_NTFY_SERVER_URL)
-    if (!isValidHttpUrl(serverUrl) || serverUrl.includes('?') || serverUrl.includes('#')) {
+    const rawSrv = form.serverUrl.trim()
+    const keepHiddenServer = sameSaved && !saved?.server_url && !rawSrv
+    const serverUrl = keepHiddenServer ? '' : normalizeBaseUrl(rawSrv, DEFAULT_NTFY_SERVER_URL)
+    if (!keepHiddenServer && (!isValidHttpUrl(serverUrl) || serverUrl.includes('?') || serverUrl.includes('#'))) {
       return { ok: false, errorCode: 'bad_request', error: t('push.webhookInvalid') }
     }
     const topic = form.topic.trim()
@@ -426,26 +481,36 @@ export function validateAndBuildWebhookPayload(
       return { ok: false, errorCode: 'bad_request', error: t('push.channel.ntfyTopicInvalid') }
     }
     const accessToken = form.accessToken.trim()
-    const savedServer = normalizeBaseUrl(saved?.server_url || '', DEFAULT_NTFY_SERVER_URL)
-    const endpointChanged = !sameSaved || serverUrl !== savedServer || topic !== (saved?.topic || '')
+    const savedServer = saved?.server_url ? normalizeBaseUrl(saved.server_url, DEFAULT_NTFY_SERVER_URL) : ''
+    const serverChanged = keepHiddenServer ? false : !sameSaved || serverUrl !== savedServer
+    const endpointChanged = serverChanged || topic !== (saved?.topic || '')
     if (sameSaved && hadSecret && endpointChanged && !accessToken && !form.clearSecret) {
       return { ok: false, errorCode: 'api_key_required', error: t('push.webhookSecretRequired') }
     }
-    const finalUrl = `${serverUrl}/${encodeURIComponent(topic)}`
-    if (!matchesAnyWebhookPrefix(finalUrl, prefixes)) {
-      const req = deriveRequiredPrefix(form)
-      return {
-        ok: false,
-        errorCode: 'webhook_not_allowed',
-        requiredPrefix: req,
-        error: req ? t('push.webhookNotAllowedWithPrefix', { prefix: req }) : t('push.webhookNotAllowed'),
+    if (!keepHiddenServer) {
+      const finalUrl = `${serverUrl}/${encodeURIComponent(topic)}`
+      const originOk = matchesAllowedWebhookOrigin(finalUrl, origins)
+      const defaultBlocked =
+        serverUrl.toLowerCase() === DEFAULT_NTFY_SERVER_URL &&
+        channelAllowed &&
+        typeof channelAllowed.ntfy === 'boolean' &&
+        !channelAllowed.ntfy
+      if (!originOk || defaultBlocked) {
+        const req = deriveRequiredPrefix(form)
+        return {
+          ok: false,
+          errorCode: 'webhook_not_allowed',
+          requiredPrefix: req,
+          error: req ? t('push.webhookNotAllowedWithPrefix', { prefix: req }) : t('push.webhookNotAllowed'),
+        }
       }
     }
     const payload: WebhookSavePayload = {
       channel: 'ntfy',
-      server_url: serverUrl,
       topic,
+      ...versionField,
     }
+    if (!keepHiddenServer) payload.server_url = serverUrl
     if (accessToken) payload.access_token = accessToken
     else if (form.clearSecret) payload.clear_secret = true
     return { ok: true, payload }
@@ -471,7 +536,7 @@ export function validateAndBuildWebhookPayload(
     if (supportsSign && sameSaved && hadSecret && !signSecret && !form.clearSecret) {
       return { ok: false, errorCode: 'api_key_required', error: t('push.webhookSecretRequired') }
     }
-    if (!matchesAnyWebhookPrefix(rawUrl, prefixes)) {
+    if (!matchesAllowedWebhookOrigin(rawUrl, origins)) {
       const req = deriveRequiredPrefix(form)
       return {
         ok: false,
@@ -482,7 +547,7 @@ export function validateAndBuildWebhookPayload(
     }
   }
 
-  const payload: WebhookSavePayload = { channel: form.channel }
+  const payload: WebhookSavePayload = { channel: form.channel, ...versionField }
   if (rawUrl) payload.url = rawUrl
   if (supportsSign) {
     if (signSecret) payload.sign_secret = signSecret
@@ -579,6 +644,22 @@ export function formatDeliveryReason(status: string, reason: string): string {
       return t('push.webhookDisabled')
     case 'credentials unreadable':
       return t('push.delivery.reasonCredentialsUnreadable')
+    case 'timeout':
+      return t('push.delivery.reasonTimeout')
+    case 'canceled':
+      return t('push.delivery.reasonCanceled')
+    case 'tls_error':
+      return t('push.delivery.reasonTlsError')
+    case 'dns_error':
+      return t('push.delivery.reasonDnsError')
+    case 'connection_error':
+      return t('push.delivery.reasonConnectionError')
+    case 'redirect_blocked':
+      return t('push.delivery.reasonRedirectBlocked')
+    case 'invalid_config':
+      return t('push.delivery.reasonInvalidConfig')
+    case 'request_failed':
+      return t('push.delivery.reasonRequestFailed')
     default:
       return status === 'sent' ? '' : r
   }

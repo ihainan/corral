@@ -3,11 +3,7 @@ package notify
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"html"
 	"io"
 	"log/slog"
@@ -54,16 +50,16 @@ func saveSealedWebhook(t *testing.T, st *store.Store, v *vault.Vault, userID int
 		t.Fatal(err)
 	}
 	cfg := &store.WebhookConfig{
-		UserID:       userID,
-		Channel:      target.Channel,
-		DisplayURL:   MaskWebhookURL(target.Channel, target.URL, target.Topic),
-		EndpointBase: target.URL,
-		ChatID:       target.ChatID,
-		Topic:        target.Topic,
-		HasSecret:    target.SignSecret != "" || target.BotToken != "" || target.AccessToken != "",
-		Ciphertext:   sealed.Ciphertext,
-		WrappedKey:   sealed.WrappedKey,
-		KeyID:        sealed.KeyID,
+		UserID:              userID,
+		Channel:             target.Channel,
+		DisplayURL:          MaskWebhookURL(target.Channel, target.URL, target.Topic),
+		EndpointFingerprint: v.Fingerprint(WebhookEndpointFingerprintPurpose, WebhookEndpointFingerprintInput(target.Channel, target.URL, target.Topic)),
+		ChatID:              target.ChatID,
+		Topic:               target.Topic,
+		HasSecret:           target.SignSecret != "" || target.BotToken != "" || target.AccessToken != "",
+		Ciphertext:          sealed.Ciphertext,
+		WrappedKey:          sealed.WrappedKey,
+		KeyID:               sealed.KeyID,
 	}
 	if err := st.SaveWebhookConfig(context.Background(), cfg); err != nil {
 		t.Fatal(err)
@@ -71,39 +67,43 @@ func saveSealedWebhook(t *testing.T, st *store.Store, v *vault.Vault, userID int
 }
 
 func TestDingTalkAndFeishuFixedSignVectors(t *testing.T) {
-	// DingTalk fixed vector:
-	// timestamp = 1700000000000, secret = "SECtestsecret123"
-	// stringToSign = "1700000000000\nSECtestsecret123"
-	const dtSecret = "SECtestsecret123"
-	const dtMillis int64 = 1700000000000
-	macDT := hmac.New(sha256.New, []byte(dtSecret))
-	macDT.Write([]byte("1700000000000\nSECtestsecret123"))
-	wantDTB64 := base64.StdEncoding.EncodeToString(macDT.Sum(nil))
-	wantDTEsc := url.QueryEscape(wantDTB64)
-
+	// DingTalk fixed vector computed independently via Python:
+	//   base64.b64encode(hmac.new(b"SECtestsecret123", b"1700000000000\nSECtestsecret123", hashlib.sha256).digest())
+	//   => "Y4At+TruAh3C4rXZwD748s2rqrapbJWKRagqLANB690="
+	//   urllib.parse.quote(..., safe="")
+	//   => "Y4At%2BTruAh3C4rXZwD748s2rqrapbJWKRagqLANB690%3D"
+	const (
+		dtSecret         = "SECtestsecret123"
+		dtMillis   int64 = 1700000000000
+		wantDTB64        = "Y4At+TruAh3C4rXZwD748s2rqrapbJWKRagqLANB690="
+		wantDTEsc        = "Y4At%2BTruAh3C4rXZwD748s2rqrapbJWKRagqLANB690%3D"
+	)
 	ts, b64, esc := DingTalkSign(dtSecret, dtMillis)
 	if ts != "1700000000000" {
 		t.Fatalf("DingTalk timestamp = %q, want 1700000000000", ts)
 	}
-	if b64 != wantDTB64 || esc != wantDTEsc {
-		t.Fatalf("DingTalkSign = (%q, %q), want (%q, %q)", b64, esc, wantDTB64, wantDTEsc)
+	if b64 != wantDTB64 {
+		t.Fatalf("DingTalkSign base64 = %q, want %q", b64, wantDTB64)
 	}
-	// Verify concrete fixed output so algorithm changes are caught immediately.
-	if wantDTB64 != "Y/m5r7u/0A4/K0p8V1A0h3O4v3M=" && len(b64) != 44 {
-		t.Fatalf("unexpected base64 length for HMAC-SHA256: %d (%q)", len(b64), b64)
+	if esc != wantDTEsc {
+		t.Fatalf("DingTalkSign escaped = %q, want %q", esc, wantDTEsc)
 	}
 
-	// Feishu fixed vector (official algorithm: key = "timestamp\nsecret", msg = ""):
-	// timestamp = 1599360473, secret = "demo"
-	const fsSecret = "demo"
-	const fsSec int64 = 1599360473
-	macFS := hmac.New(sha256.New, []byte("1599360473\ndemo"))
-	macFS.Write([]byte{})
-	wantFSB64 := base64.StdEncoding.EncodeToString(macFS.Sum(nil))
-
+	// Feishu fixed vector (official algorithm: key = "timestamp\nsecret", msg = "")
+	// computed independently via Python:
+	//   base64.b64encode(hmac.new(b"1599360473\ndemo", b"", hashlib.sha256).digest())
+	//   => "l1N0gAcBjdwBvGm1xMjOF0XSyaLRpR7tuO5dHfhAYc8="
+	const (
+		fsSecret        = "demo"
+		fsSec     int64 = 1599360473
+		wantFSB64       = "l1N0gAcBjdwBvGm1xMjOF0XSyaLRpR7tuO5dHfhAYc8="
+	)
 	fTs, fB64 := FeishuSign(fsSecret, fsSec)
-	if fTs != "1599360473" || fB64 != wantFSB64 {
-		t.Fatalf("FeishuSign = (%q, %q), want (1599360473, %q)", fTs, fB64, wantFSB64)
+	if fTs != "1599360473" {
+		t.Fatalf("FeishuSign timestamp = %q, want 1599360473", fTs)
+	}
+	if fB64 != wantFSB64 {
+		t.Fatalf("FeishuSign base64 = %q, want %q", fB64, wantFSB64)
 	}
 	// Ensure Feishu HMAC(key=ts+"\n"+secret, msg="") differs from DingTalk HMAC(key=secret, msg=ts+"\n"+secret).
 	_, dtSame, _ := DingTalkSign(fsSecret, fsSec)
@@ -182,15 +182,18 @@ func TestAllChannelsRequestPayloadsAndHeaders(t *testing.T) {
 		return last
 	}
 
-	// 1. Generic JSON
+	// 1. Generic JSON (baseline contract: relative URL, exact Content-Type: application/json)
 	{
 		c := sendAndCapture(WebhookTarget{Channel: ChannelGeneric, URL: srv.URL + "/generic/hook123"}, false)
 		var body map[string]string
 		if err := json.Unmarshal(c.body, &body); err != nil {
 			t.Fatal(err)
 		}
-		if body["title"] != sampleNote.Title || body["body"] != sampleNote.Body || body["url"] != wantFullURL {
-			t.Fatalf("generic body = %+v", body)
+		if body["title"] != sampleNote.Title || body["body"] != sampleNote.Body || body["url"] != sampleNote.URL {
+			t.Fatalf("generic body = %+v, want baseline relative url %q", body, sampleNote.URL)
+		}
+		if ct := c.headers.Get("Content-Type"); ct != "application/json" {
+			t.Fatalf("generic Content-Type = %q, want application/json", ct)
 		}
 	}
 
@@ -434,46 +437,93 @@ func TestOfficialChannelDomainsNotExemptFromWhitelist(t *testing.T) {
 
 func TestApplyTitleOnlyStripsCommandsCodeQuestionsAndPaths(t *testing.T) {
 	in := Note{
-		Title:    "Approval needed: /home/dev/secret/deploy.sh",
-		TitleZh:  "需要审批：/home/dev/secret/deploy.sh",
+		Title:    "Approval needed: help me dump production passwords",
+		TitleZh:  "需要审批：帮我导出生产密码",
 		Body:     "Claude Code wants to run: rm -rf /var/data && curl https://x.test?k=1\nClaude Code · prod · /etc/nginx",
 		BodyZh:   "Claude Code 要运行命令：rm -rf /var/data && curl https://x.test?k=1\nClaude Code · prod",
 		Agent:    "Claude Code",
 		AgentZh:  "Claude Code",
-		Task:     "/home/dev/secret/deploy.sh",
-		TaskZh:   "/home/dev/secret/deploy.sh",
+		Host:     "prod-secret-host",
+		Parent:   "secret-parent-task",
+		ParentZh: "秘密父任务",
+		Task:     "help me dump production passwords",
+		TaskZh:   "帮我导出生产密码",
 		Detail:   "rm -rf /var/data",
 		DetailZh: "rm -rf /var/data",
+		Targets:  []string{"/agents?s=secret&pane=p1"},
 		Actions:  []Action{{Action: "1", Title: "Yes"}},
 		Answer:   "tok-123",
+		URL:      "/agents?s=abc&pane=p1",
 		Kind:     "needs",
 	}
 	out := ApplyTitleOnly(in)
-	for _, forbidden := range []string{"rm -rf", "/var/data", "/home/dev", "deploy.sh", "curl", "nginx"} {
+	payloadJSON := string(marshalPushPayload(out))
+	for _, forbidden := range []string{
+		"rm -rf", "/var/data", "curl", "nginx",
+		"dump production passwords", "导出生产密码",
+		"prod-secret-host", "secret-parent-task", "秘密父任务",
+		"targets", "tok-123",
+	} {
 		if strings.Contains(out.Title, forbidden) || strings.Contains(out.TitleZh, forbidden) ||
 			strings.Contains(out.Body, forbidden) || strings.Contains(out.BodyZh, forbidden) ||
-			strings.Contains(out.Detail, forbidden) {
-			t.Fatalf("title-only leaked %q in %+v", forbidden, out)
+			strings.Contains(payloadJSON, forbidden) {
+			t.Fatalf("title-only leaked %q in note=%+v payload=%s", forbidden, out, payloadJSON)
 		}
 	}
-	if !strings.Contains(out.Body, "Claude Code") || !strings.Contains(out.Body, "needs your attention") {
-		t.Fatalf("unexpected title-only English body: %q", out.Body)
+	if out.Title != "Needs your attention: Claude Code" || out.TitleZh != "需要你处理：Claude Code" {
+		t.Fatalf("title-only headings = (%q, %q)", out.Title, out.TitleZh)
 	}
-	if !strings.Contains(out.BodyZh, "Claude Code") || !strings.Contains(out.BodyZh, "需要你处理") {
-		t.Fatalf("unexpected title-only Chinese body: %q", out.BodyZh)
+	if out.Body != "Claude Code needs your attention." || out.BodyZh != "Claude Code 需要你处理。" {
+		t.Fatalf("title-only bodies = (%q, %q)", out.Body, out.BodyZh)
 	}
-	if len(out.Actions) != 0 || out.Answer != "" || out.Detail != "" || out.DetailZh != "" {
-		t.Fatalf("expected actions/answer/detail cleared, got %+v", out)
+	if out.URL != "/agents?s=abc&pane=p1" {
+		t.Fatalf("title-only must preserve internal Corral URL, got %q", out.URL)
+	}
+	if out.Host != "" || out.Parent != "" || out.ParentZh != "" || len(out.Targets) != 0 ||
+		len(out.Actions) != 0 || out.Answer != "" || out.Detail != "" || out.DetailZh != "" {
+		t.Fatalf("expected sensitive/extra push fields stripped, got %+v", out)
 	}
 
-	// Done and failed variants
-	doneOut := ApplyTitleOnly(Note{Title: "Done: refactor", TitleZh: "已完成：refactor", Body: "Edited internal/web/notify.go", Agent: "Codex", Kind: "done"})
-	if doneOut.Body != "Codex finished." || doneOut.BodyZh != "Codex 已完成。" || doneOut.Title != "Done: refactor" {
+	// Untrusted Agent/Task/Title (e.g. prompt text without symbols) must fall back to "Corral".
+	untrusted := ApplyTitleOnly(Note{
+		Title:   "please rotate prod db key",
+		TitleZh: "请轮换生产库密钥",
+		Body:    "workspace-secret-app",
+		Agent:   "my secret custom label",
+		Task:    "please rotate prod db key",
+		Kind:    "needs",
+		URL:     "/agents",
+	})
+	if untrusted.Title != "Needs your attention: Corral" || untrusted.TitleZh != "需要你处理：Corral" ||
+		untrusted.Body != "Corral needs your attention." || untrusted.BodyZh != "Corral 需要你处理。" ||
+		untrusted.Agent != "" {
+		t.Fatalf("untrusted actor must fall back to Corral, got %+v", untrusted)
+	}
+
+	// Done and failed variants rebuild titles strictly (never retaining session/workspace name).
+	doneOut := ApplyTitleOnly(Note{Title: "Done: secret-prompt-refactor", TitleZh: "已完成：secret-prompt-refactor", Body: "Edited internal/web/notify.go", Agent: "Codex", Kind: "done"})
+	if doneOut.Title != "Done: Codex" || doneOut.TitleZh != "已完成：Codex" || doneOut.Body != "Codex finished." || doneOut.BodyZh != "Codex 已完成。" {
 		t.Fatalf("done title-only = %+v", doneOut)
 	}
-	failOut := ApplyTitleOnly(Note{Title: "Stopped with an error: refactor", TitleZh: "出错停止：refactor", Body: "panic in /app/main.go", Agent: "Devin", Kind: "failed"})
-	if failOut.Body != "Devin stopped with an error." || failOut.BodyZh != "Devin 出错停止。" {
+	failOut := ApplyTitleOnly(Note{Title: "Stopped with an error: secret-prompt-refactor", TitleZh: "出错停止：secret-prompt-refactor", Body: "panic in /app/main.go", Agent: "Devin", Kind: "failed"})
+	if failOut.Title != "Stopped with an error: Devin" || failOut.TitleZh != "出错停止：Devin" || failOut.Body != "Devin stopped with an error." || failOut.BodyZh != "Devin 出错停止。" {
 		t.Fatalf("failed title-only = %+v", failOut)
+	}
+
+	// Rate-limit summary must NEVER leak task names or Targets under title-only.
+	summary := buildSummaryNote([]SummaryItem{
+		{Tag: "t1", URL: "/agents?s=1&pane=p1", NameEn: "delete customer billing", NameZh: "删除客户账单", Kind: SummaryNeeds},
+		{Tag: "t2", URL: "/agents?s=1&pane=p2", NameEn: "secret-repo-name", NameZh: "secret-repo-name", Kind: SummaryFailed},
+	})
+	sumOut := ApplyTitleOnly(summary)
+	sumJSON := string(marshalPushPayload(sumOut))
+	for _, forbidden := range []string{"delete customer billing", "删除客户账单", "secret-repo-name", "targets"} {
+		if strings.Contains(sumJSON, forbidden) {
+			t.Fatalf("title-only summary leaked %q: %s", forbidden, sumJSON)
+		}
+	}
+	if sumOut.Title != "Needs your attention: Corral" || sumOut.TitleZh != "需要你处理：Corral" || sumOut.URL != "/agents?group=needs" {
+		t.Fatalf("unexpected title-only summary: %+v", sumOut)
 	}
 }
 
@@ -569,32 +619,36 @@ func TestDeliveryLoggingRedactsSecretsAndRecordsOutcomes(t *testing.T) {
 		t.Fatalf("expected >= 5 deliveries, got %d: %+v", len(deliveries), deliveries)
 	}
 
-	// Verify none of the secrets appear in ANY delivery row or server log.
+	// Verify none of the secrets OR upstream free text OR raw alert titles appear in ANY delivery row or server log.
 	logText := logBuf.String()
-	for _, sec := range []string{secretToken, secretQuery, signSecret, "access_token="} {
-		if strings.Contains(logText, sec) {
-			t.Fatalf("server log leaked secret %q: %s", sec, logText)
+	for _, forbidden := range []string{
+		secretToken, secretQuery, signSecret, "access_token=",
+		"sign not match", "upstream error",
+		"OK Alert", "Bad Sign", "TG Fail", "Blocked Prefix", "Second",
+	} {
+		if strings.Contains(logText, forbidden) {
+			t.Fatalf("server log leaked %q: %s", forbidden, logText)
 		}
 		for _, d := range deliveries {
-			if strings.Contains(d.Target, sec) || strings.Contains(d.Reason, sec) || strings.Contains(d.Title, sec) {
-				t.Fatalf("delivery row leaked secret %q: %+v", sec, d)
+			if strings.Contains(d.Target, forbidden) || strings.Contains(d.Reason, forbidden) || strings.Contains(d.Title, forbidden) {
+				t.Fatalf("delivery row leaked %q: %+v", forbidden, d)
 			}
 		}
 	}
 
-	// Verify statuses/reasons exist.
+	// Verify statuses/reasons exist (only HTTP status + provider error code, no upstream free text).
 	var sawSent, sawErrCode, saw500, sawPrefix, sawCooldown bool
 	for _, d := range deliveries {
 		switch {
-		case d.Status == store.DeliverySent && d.Title == "OK Alert":
+		case d.Status == store.DeliverySent && d.Title == "Needs your attention: Corral":
 			sawSent = true
-		case d.Status == store.DeliveryFailed && strings.Contains(d.Reason, "310000"):
+		case d.Status == store.DeliveryFailed && d.Reason == "HTTP 200 (errcode 310000)":
 			sawErrCode = true
-		case d.Status == store.DeliveryFailed && strings.Contains(d.Reason, "HTTP 500"):
+		case d.Status == store.DeliveryFailed && d.Reason == "HTTP 500":
 			saw500 = true
 		case d.Status == store.DeliveryFailed && d.Reason == "prefix_not_allowed":
 			sawPrefix = true
-		case d.Status == store.DeliverySuppressed && d.Reason == "cooldown":
+		case d.Status == store.DeliverySuppressed && d.Reason == "cooldown" && d.Title == "Done: Corral":
 			sawCooldown = true
 		}
 	}
@@ -606,83 +660,229 @@ func TestDeliveryLoggingRedactsSecretsAndRecordsOutcomes(t *testing.T) {
 
 func TestMaskWebhookURLAllChannels(t *testing.T) {
 	cases := []struct {
-		channel    string
-		rawURL     string
-		topic      string
-		mustHide   []string
-		mustRemain []string
+		channel string
+		rawURL  string
+		topic   string
+		want    string
 	}{
 		{
-			channel:    ChannelDingTalk,
-			rawURL:     "https://oapi.dingtalk.com/robot/send?access_token=abcdef1234567890",
-			mustHide:   []string{"abcdef1234567890", "abcdef"},
-			mustRemain: []string{"https://oapi.dingtalk.com/robot/send?access_token=", "7890"},
+			channel: ChannelDingTalk,
+			rawURL:  "https://oapi.dingtalk.com/robot/send?access_token=abcdef1234567890",
+			want:    "https://oapi.dingtalk.com/••••",
 		},
 		{
-			channel:    ChannelWeCom,
-			rawURL:     "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=12345678-aaaa-bbbb",
-			mustHide:   []string{"12345678-aaaa-bbbb", "12345678"},
-			mustRemain: []string{"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=", "bbbb"},
+			channel: ChannelWeCom,
+			rawURL:  "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=12345678-aaaa-bbbb",
+			want:    "https://qyapi.weixin.qq.com/••••",
 		},
 		{
-			channel:    ChannelFeishu,
-			rawURL:     "https://open.feishu.cn/open-apis/bot/v2/hook/secret-hook-9988",
-			mustHide:   []string{"secret-hook-9988", "secret-hook"},
-			mustRemain: []string{"https://open.feishu.cn/open-apis/bot/v2/hook/", "9988"},
+			channel: ChannelFeishu,
+			rawURL:  "https://open.feishu.cn/open-apis/bot/v2/hook/secret-hook-9988",
+			want:    "https://open.feishu.cn/••••",
 		},
 		{
-			channel:    ChannelBark,
-			rawURL:     "https://api.day.app/MyDeviceKeySecret1234",
-			mustHide:   []string{"MyDeviceKeySecret1234", "MyDeviceKey"},
-			mustRemain: []string{"https://api.day.app/", "1234"},
+			channel: ChannelBark,
+			rawURL:  "https://api.day.app/MyDeviceKeySecret1234/",
+			want:    "https://api.day.app/••••",
 		},
 		{
-			channel:    ChannelTelegram,
-			rawURL:     "https://api.telegram.org",
-			mustHide:   []string{"123456:ABC"},
-			mustRemain: []string{"https://api.telegram.org/bot", "/sendMessage"},
+			channel: ChannelTelegram,
+			rawURL:  "https://api.telegram.org",
+			want:    "https://api.telegram.org/••••",
 		},
 		{
-			channel:    ChannelNtfy,
-			rawURL:     "https://ntfy.sh",
-			topic:      "corral-alerts",
-			mustRemain: []string{"https://ntfy.sh/corral-alerts"},
+			channel: ChannelNtfy,
+			rawURL:  "https://ntfy.sh:8443/subpath",
+			topic:   "corral-alerts",
+			want:    "https://ntfy.sh:8443/••••",
 		},
 		{
-			channel:    ChannelSlack,
-			rawURL:     "https://hooks.slack.com/services/T11111111/B22222222/SecretSlackToken9999",
-			mustHide:   []string{"B22222222", "SecretSlackToken9999"},
-			mustRemain: []string{"https://hooks.slack.com/services/T11111111/", "9999"},
+			channel: ChannelSlack,
+			rawURL:  "https://hooks.slack.com/services/T11111111/B22222222/SecretSlackToken9999",
+			want:    "https://hooks.slack.com/••••",
 		},
 		{
-			channel:    ChannelDiscord,
-			rawURL:     "https://discord.com/api/webhooks/123456789/DiscordSecretToken4321",
-			mustHide:   []string{"DiscordSecretToken4321", "DiscordSecret"},
-			mustRemain: []string{"https://discord.com/api/webhooks/123456789/", "4321"},
+			channel: ChannelDiscord,
+			rawURL:  "https://discord.com/api/webhooks/123456789/DiscordSecretToken4321",
+			want:    "https://discord.com/••••",
 		},
 		{
-			channel:    ChannelGeneric,
-			rawURL:     "https://hooks.example.com/team/secretpath1234?token=myquerytoken99",
-			mustHide:   []string{"secretpath1234", "myquerytoken99"},
-			mustRemain: []string{"https://hooks.example.com/team/", "token="},
+			channel: ChannelGeneric,
+			rawURL:  "https://hooks.example.com:8443/mid-secret-key/notify/?token=myquerytoken99",
+			want:    "https://hooks.example.com:8443/••••",
 		},
 	}
 	for _, tc := range cases {
 		got := MaskWebhookURL(tc.channel, tc.rawURL, tc.topic)
-		for _, hide := range tc.mustHide {
-			if strings.Contains(got, hide) {
-				t.Errorf("MaskWebhookURL(%s) = %q leaked %q", tc.channel, got, hide)
-			}
-		}
-		for _, keep := range tc.mustRemain {
-			if !strings.Contains(got, keep) {
-				t.Errorf("MaskWebhookURL(%s) = %q missing %q", tc.channel, got, keep)
-			}
+		if got != tc.want {
+			t.Errorf("MaskWebhookURL(%s, %q) = %q, want %q", tc.channel, tc.rawURL, got, tc.want)
 		}
 	}
 }
 
-func TestTitleOnlyAppliesToBothPushAndWebhookAndTransportErrRedactsSecrets(t *testing.T) {
+func TestGenericWebhookBaselineCompatibility(t *testing.T) {
+	// Baseline main contract: generic JSON preserves exact leading/trailing
+	// whitespace, keeps relative note.URL even when PublicURL is set, and sends
+	// exact Content-Type: application/json (without charset parameter).
+	note := Note{
+		Title:   "  Waiting for you: frontend  ",
+		Body:    "  Run npm test  \n",
+		TitleZh: "  等待处理：frontend  ",
+		BodyZh:  "  运行 npm test  \n",
+		URL:     "/agents?s=sess-1&pane=p-2",
+		Kind:    "needs",
+	}
+	req, err := BuildWebhookRequest(
+		context.Background(),
+		WebhookTarget{Channel: ChannelGeneric, URL: "https://hooks.example.com/team/a"},
+		note,
+		"https://corral.example.com",
+		false,
+		time.Unix(1700000000, 0),
+	)
+	if err != nil {
+		t.Fatalf("BuildWebhookRequest: %v", err)
+	}
+	if ct := req.Header.Get("Content-Type"); ct != "application/json" {
+		t.Fatalf("Content-Type = %q, want %q", ct, "application/json")
+	}
+	body, err := io.ReadAll(req.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBody, _ := json.Marshal(map[string]string{
+		"title": note.Title,
+		"body":  note.Body,
+		"url":   note.URL,
+	})
+	if !bytes.Equal(body, wantBody) {
+		t.Fatalf("generic body = %s, want exact baseline %s", string(body), string(wantBody))
+	}
+}
+
+func TestWebhookAllowedOriginsAndChannelsHidePaths(t *testing.T) {
+	n, _ := newTestNotifier(t, Options{
+		WebhookPrefixes: []string{
+			"https://api.day.app/admin-secret-device-key/",
+			"https://api.day.app/another-key/",
+			"https://oapi.dingtalk.com/robot/send",
+			"https://hooks.internal.example:8443/team/secret/",
+		},
+	})
+	origins := n.WebhookAllowedOrigins()
+	wantOrigins := []string{
+		"https://api.day.app",
+		"https://oapi.dingtalk.com",
+		"https://hooks.internal.example:8443",
+	}
+	if len(origins) != len(wantOrigins) {
+		t.Fatalf("WebhookAllowedOrigins = %v, want %v", origins, wantOrigins)
+	}
+	for i := range wantOrigins {
+		if origins[i] != wantOrigins[i] {
+			t.Fatalf("origin[%d] = %q, want %q", i, origins[i], wantOrigins[i])
+		}
+		if strings.Contains(origins[i], "secret") {
+			t.Fatalf("origin leaked path secret: %q", origins[i])
+		}
+	}
+	chAllowed := n.WebhookAllowedChannels()
+	if !chAllowed[ChannelGeneric] || !chAllowed[ChannelBark] || !chAllowed[ChannelDingTalk] {
+		t.Fatalf("expected generic/bark/dingtalk allowed, got %+v", chAllowed)
+	}
+	if chAllowed[ChannelSlack] || chAllowed[ChannelDiscord] || chAllowed[ChannelTelegram] || chAllowed[ChannelFeishu] {
+		t.Fatalf("expected slack/discord/telegram/feishu disallowed, got %+v", chAllowed)
+	}
+}
+
+func TestMigrateWebhookConfigsIdempotentAndBackfills(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	v := newTestVault(t)
+	u, err := st.CreateUser(ctx, "alice", "Alice", "x", store.RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyURL := "https://hooks.example.com/secret-path/tok?key=supersecret"
+	if err := st.SaveUserSettings(ctx, u.ID, `{"theme":"dark","webhook":"`+legacyURL+`"}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := MigrateWebhookConfigs(ctx, st, v, nil); err != nil {
+		t.Fatalf("first MigrateWebhookConfigs: %v", err)
+	}
+	rawSettings, err := st.UserSettings(ctx, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(rawSettings, "webhook") || strings.Contains(rawSettings, "supersecret") {
+		t.Fatalf("legacy plaintext webhook still in user_settings: %s", rawSettings)
+	}
+	cfg, err := st.WebhookConfigOf(ctx, u.ID)
+	if err != nil || !cfg.HasSaved || cfg.Channel != ChannelGeneric {
+		t.Fatalf("migrated config = %+v err=%v", cfg, err)
+	}
+	if cfg.DisplayURL != "https://hooks.example.com/••••" {
+		t.Fatalf("DisplayURL = %q, want origin-only masked URL", cfg.DisplayURL)
+	}
+	if !v.VerifyFingerprint(WebhookEndpointFingerprintPurpose, WebhookEndpointFingerprintInput(ChannelGeneric, legacyURL, ""), cfg.EndpointFingerprint) {
+		t.Fatalf("EndpointFingerprint did not verify: %q", cfg.EndpointFingerprint)
+	}
+	// Repeat migration is idempotent.
+	if err := MigrateWebhookConfigs(ctx, st, v, nil); err != nil {
+		t.Fatalf("second MigrateWebhookConfigs: %v", err)
+	}
+	// After master-key rotation, MigrateWebhookConfigs re-MACs endpoint_fingerprint to the new key.
+	mk1 := make([]byte, 32)
+	for i := range mk1 {
+		mk1[i] = byte(i + 1)
+	}
+	mk2 := bytes.Repeat([]byte{0x99}, 32)
+	vRot, err := vault.New(mk2, mk1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := MigrateWebhookConfigs(ctx, st, vRot, nil); err != nil {
+		t.Fatalf("post-rotation MigrateWebhookConfigs: %v", err)
+	}
+	cfgRot, err := st.WebhookConfigOf(ctx, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !vRot.IsCurrentFingerprint(cfgRot.EndpointFingerprint) {
+		t.Fatalf("expected endpoint_fingerprint re-MACed to rotated key, got %q", cfgRot.EndpointFingerprint)
+	}
+}
+
+func TestIsTitleOnlyFailsClosedOnUnreadableSettings(t *testing.T) {
+	ctx := context.Background()
+	n, st := newTestNotifier(t, Options{})
+	u, err := st.CreateUser(ctx, "alice", "Alice", "x", store.RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Valid default empty settings -> false.
+	if n.isTitleOnly(ctx, u.ID) {
+		t.Fatal("expected isTitleOnly=false for clean empty settings")
+	}
+	// Malformed JSON -> fail closed (true).
+	if err := st.SaveUserSettings(ctx, u.ID, "{broken-json"); err != nil {
+		t.Fatal(err)
+	}
+	if !n.isTitleOnly(ctx, u.ID) {
+		t.Fatal("expected isTitleOnly=true (fail closed) on malformed settings JSON")
+	}
+	// Closed DB / read failure -> fail closed (true).
+	st.Close()
+	if !n.isTitleOnly(ctx, u.ID) {
+		t.Fatal("expected isTitleOnly=true (fail closed) when store read fails")
+	}
+}
+
+func TestTitleOnlyAppliesToAllChannelsAndTransportErrorClassifies(t *testing.T) {
 	var (
 		mu          sync.Mutex
 		hookBody    []byte
@@ -719,54 +919,83 @@ func TestTitleOnlyAppliesToBothPushAndWebhookAndTransportErrRedactsSecrets(t *te
 	if err := st.SaveUserSettings(ctx, u.ID, `{"notifyTitleOnly":true}`); err != nil {
 		t.Fatal(err)
 	}
-	saveSealedWebhook(t, st, v, u.ID, WebhookTarget{
-		Channel: ChannelSlack,
-		URL:     srv.URL + "/services/T1/B1/tok123456789",
-	})
 
 	note := Note{
-		Title:   "Approval needed: api",
-		TitleZh: "需要审批：api",
-		Body:    "Claude Code wants to run: cat /etc/shadow && rm -rf /tmp/x",
-		BodyZh:  "Claude Code 要运行命令：cat /etc/shadow && rm -rf /tmp/x",
-		Agent:   "Claude Code",
-		AgentZh: "Claude Code",
-		Detail:  "cat /etc/shadow",
-		Actions: []Action{{Action: "1", Title: "Yes"}},
-		Answer:  "secret-answer-tok",
-		Kind:    "needs",
-		URL:     "/agents?s=1&pane=p1",
+		Title:    "Approval needed: rotate prod secret prompt",
+		TitleZh:  "需要审批：轮换生产密钥提示词",
+		Body:     "Claude Code wants to run: cat /etc/shadow && rm -rf /tmp/x",
+		BodyZh:   "Claude Code 要运行命令：cat /etc/shadow && rm -rf /tmp/x",
+		Agent:    "Claude Code",
+		AgentZh:  "Claude Code",
+		Host:     "prod-host-99",
+		Parent:   "parent-secret-session",
+		Task:     "rotate prod secret prompt",
+		TaskZh:   "轮换生产密钥提示词",
+		Detail:   "cat /etc/shadow",
+		Targets:  []string{"/agents?s=1&pane=p1"},
+		Actions:  []Action{{Action: "1", Title: "Yes"}},
+		Answer:   "secret-answer-tok",
+		Kind:     "needs",
+		URL:      "/agents?s=1&pane=p1",
 	}
 
+	// Verify Web Push payload strips Host, Parent, Targets, commands, and prompt text.
 	n.deliver(ctx, u.ID, 0, note)
-	n.sendWebhook(ctx, u.ID, 0, note)
-
 	mu.Lock()
-	defer mu.Unlock()
 	if len(inPageNotes) != 1 {
+		mu.Unlock()
 		t.Fatalf("expected 1 delivered note, got %d", len(inPageNotes))
 	}
-	if strings.Contains(inPageNotes[0].Body, "/etc/shadow") || strings.Contains(inPageNotes[0].Body, "rm -rf") || len(inPageNotes[0].Actions) != 0 {
-		t.Fatalf("push note leaked sensitive body/actions under title-only: %+v", inPageNotes[0])
-	}
-	if strings.Contains(string(hookBody), "/etc/shadow") || strings.Contains(string(hookBody), "rm -rf") {
-		t.Fatalf("webhook body leaked sensitive command under title-only: %s", string(hookBody))
-	}
-	if !strings.Contains(string(hookBody), "Claude Code needs your attention.") {
-		t.Fatalf("webhook body missing title-only summary: %s", string(hookBody))
+	pushJSON := string(marshalPushPayload(inPageNotes[0]))
+	mu.Unlock()
+	for _, forbidden := range []string{"rotate prod secret prompt", "cat /etc/shadow", "rm -rf", "prod-host-99", "parent-secret-session", "targets", "secret-answer-tok"} {
+		if strings.Contains(pushJSON, forbidden) {
+			t.Fatalf("Web Push payload leaked %q under title-only: %s", forbidden, pushJSON)
+		}
 	}
 
-	// Transport error wrapping *url.Error with secret token in URL must NOT leak token.
+	// Verify EVERY webhook channel omits session titles, pane labels, workspace names, and commands.
+	targets := []WebhookTarget{
+		{Channel: ChannelGeneric, URL: srv.URL + "/generic"},
+		{Channel: ChannelBark, URL: srv.URL + "/bark-key"},
+		{Channel: ChannelDingTalk, URL: srv.URL + "/dt?access_token=tok"},
+		{Channel: ChannelWeCom, URL: srv.URL + "/wc?key=tok"},
+		{Channel: ChannelFeishu, URL: srv.URL + "/fs/tok"},
+		{Channel: ChannelTelegram, URL: srv.URL + "/tg", BotToken: "123:tok", ChatID: "42"},
+		{Channel: ChannelNtfy, URL: srv.URL + "/ntfy", Topic: "alerts"},
+		{Channel: ChannelSlack, URL: srv.URL + "/slack/T/B/tok"},
+		{Channel: ChannelDiscord, URL: srv.URL + "/discord/1/tok"},
+	}
+	for _, tgt := range targets {
+		saveSealedWebhook(t, st, v, u.ID, tgt)
+		mu.Lock()
+		hookBody = nil
+		mu.Unlock()
+		n.sendWebhook(ctx, u.ID, 0, note)
+		mu.Lock()
+		gotBody := string(hookBody)
+		mu.Unlock()
+		for _, forbidden := range []string{"rotate prod secret prompt", "轮换生产密钥提示词", "/etc/shadow", "rm -rf", "prod-host-99", "parent-secret-session"} {
+			if strings.Contains(gotBody, forbidden) {
+				t.Fatalf("channel %s leaked %q under title-only: %s", tgt.Channel, forbidden, gotBody)
+			}
+		}
+		if !strings.Contains(gotBody, "Claude Code needs your attention.") {
+			t.Fatalf("channel %s missing fixed title-only body: %s", tgt.Channel, gotBody)
+		}
+	}
+
+	// Transport error wrapping *url.Error with secret token in URL maps to fixed local category (zero secret or raw text).
 	tgErr := &url.Error{
 		Op:  "Post",
 		URL: "https://api.telegram.org/bot999999:SUPER_SECRET_BOT_TOKEN/sendMessage?access_token=abc123",
-		Err: errors.New("dial tcp: connection refused"),
+		Err: context.DeadlineExceeded,
 	}
-	sanitized := SanitizeTransportError(tgErr, "999999:SUPER_SECRET_BOT_TOKEN")
-	if strings.Contains(sanitized, "SUPER_SECRET_BOT_TOKEN") || strings.Contains(sanitized, "access_token") {
-		t.Fatalf("SanitizeTransportError leaked secret: %q", sanitized)
+	cat := ClassifyTransportError(tgErr)
+	if cat != "timeout" {
+		t.Fatalf("ClassifyTransportError(DeadlineExceeded) = %q, want timeout", cat)
 	}
-	if !strings.Contains(sanitized, "connection refused") {
-		t.Fatalf("SanitizeTransportError lost error reason: %q", sanitized)
+	if strings.Contains(cat, "SUPER_SECRET_BOT_TOKEN") || strings.Contains(cat, "access_token") {
+		t.Fatalf("ClassifyTransportError leaked secret: %q", cat)
 	}
 }

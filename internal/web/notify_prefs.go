@@ -50,6 +50,8 @@ func parseNotifyPrefs(raw string) notifyPrefs {
 		NotifyTitleOnly     *bool   `json:"notifyTitleOnly"`
 	}
 	if json.Unmarshal([]byte(raw), &j) != nil {
+		// Fail closed on malformed settings JSON so privacy mode is never downgraded.
+		p.NotifyTitleOnly = true
 		return p
 	}
 	if j.NotifyNeeds != nil {
@@ -165,7 +167,10 @@ func (s *Server) notifyPrefs(userID int64) notifyPrefs {
 	gen := s.notifyPrefsCache.currentGen(userID)
 	raw, err := s.store.UserSettings(context.Background(), userID)
 	if err != nil {
-		return defaultNotifyPrefs()
+		// Fail closed for privacy when preferences cannot be read.
+		p := defaultNotifyPrefs()
+		p.NotifyTitleOnly = true
+		return p
 	}
 	p := parseNotifyPrefs(raw)
 	s.notifyPrefsCache.put(userID, gen, p, now)

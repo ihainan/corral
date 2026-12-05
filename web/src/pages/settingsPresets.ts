@@ -229,6 +229,28 @@ export function matchesAnyWebhookPrefix(candidateUrl: string, prefixes: readonly
   return prefixes.some((p) => matchesWebhookPrefix(candidateUrl, p))
 }
 
+/**
+ * Checks whether candidateUrl's scheme + host (including explicit port) matches
+ * any administrator-permitted origin returned by non-admin APIs. Full path
+ * prefix rules remain server-side and are enforced authoritatively on save and
+ * delivery.
+ */
+export function matchesAllowedWebhookOrigin(
+  candidateUrl: string,
+  origins: readonly string[] | null | undefined,
+): boolean {
+  if (!origins || origins.length === 0) return false
+  const u = parseRawWebhookURL(candidateUrl)
+  if (!u) return false
+  const candOrigin = `${u.scheme}://${u.host}`
+  for (const raw of origins) {
+    const o = parseRawWebhookURL(raw)
+    if (!o) continue
+    if (`${o.scheme}://${o.host}` === candOrigin) return true
+  }
+  return false
+}
+
 export type BarkPresetResolution =
   | {
       available: false
@@ -238,56 +260,36 @@ export type BarkPresetResolution =
     }
   | {
       available: true
-      mode: 'template' | 'exact'
+      mode: 'template'
       fillUrl: string
       matchedPrefix: string
     }
 
 /**
- * Resolves whether the Bark preset is usable under the administrator's allowed
- * webhook prefixes.
+ * Resolves whether the official Bark server (`https://api.day.app`) is
+ * permitted by the administrator's allowed webhook origins/prefixes.
  *
- * - Whole-domain prefix (`https://api.day.app` / `https://api.day.app/`):
- *   returns mode='template' and fillUrl='https://api.day.app/'.
- * - Specific device path under `https://api.day.app/` (e.g.
- *   `https://api.day.app/my-real-device-key` with or without trailing slash):
- *   returns mode='exact' and fillUrl='https://api.day.app/my-real-device-key'
- *   (which passes Go CheckWebhook and works directly with Bark POST /:key).
- * - Explicit non-matching port (e.g. `https://api.day.app:443/`):
- *   unavailable because Go CheckWebhook compares raw Host including port.
+ * Always fills ONLY the official server template (`https://api.day.app/`); the
+ * user enters their own device key. Never copies or pre-fills path segments
+ * from administrator prefixes.
  */
-export function resolveBarkWebhookPreset(prefixes: readonly string[] | null | undefined): BarkPresetResolution {
-  if (!prefixes || prefixes.length === 0) {
+export function resolveBarkWebhookPreset(originsOrPrefixes: readonly string[] | null | undefined): BarkPresetResolution {
+  if (!originsOrPrefixes || originsOrPrefixes.length === 0) {
     return { available: false, mode: 'unavailable', fillUrl: null, matchedPrefix: null }
   }
-  let exactMatch: BarkPresetResolution | null = null
-  for (const raw of prefixes) {
+  for (const raw of originsOrPrefixes) {
     const p = parseWebhookPrefix(raw)
     if (!p) continue
-    if (p.scheme !== 'https' || p.host !== 'api.day.app') continue
-    const normalized = `${p.scheme}://${p.host}${p.path}`
-    if (p.path === '/') {
+    if (p.scheme === 'https' && p.host === 'api.day.app') {
       return {
         available: true,
         mode: 'template',
         fillUrl: BARK_PRESET_TEMPLATE,
-        matchedPrefix: normalized,
-      }
-    }
-    if (!exactMatch) {
-      // Strip trailing slash for Bark POST https://api.day.app/<device_key>
-      const directUrl = `https://api.day.app${p.path.slice(0, -1)}`
-      if (matchesWebhookPrefix(directUrl, raw)) {
-        exactMatch = {
-          available: true,
-          mode: 'exact',
-          fillUrl: directUrl,
-          matchedPrefix: normalized,
-        }
+        matchedPrefix: BARK_PRESET_PREFIX,
       }
     }
   }
-  return exactMatch ?? { available: false, mode: 'unavailable', fillUrl: null, matchedPrefix: null }
+  return { available: false, mode: 'unavailable', fillUrl: null, matchedPrefix: null }
 }
 
 /**

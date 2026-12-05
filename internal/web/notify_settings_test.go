@@ -92,8 +92,11 @@ func TestNotifySettingsAPIValidationAndWebhookGate(t *testing.T) {
 	if pushInfo["webhooks"] != false {
 		t.Fatalf("GET /api/push webhooks = %v, want false", pushInfo["webhooks"])
 	}
-	if prefixes, ok := pushInfo["webhook_prefixes"].([]any); !ok || len(prefixes) != 0 {
-		t.Fatalf("GET /api/push webhook_prefixes = %#v, want empty list", pushInfo["webhook_prefixes"])
+	if _, leaked := pushInfo["webhook_prefixes"]; leaked {
+		t.Fatalf("GET /api/push must not expose raw webhook_prefixes: %#v", pushInfo)
+	}
+	if origins, ok := pushInfo["webhook_origins"].([]any); !ok || len(origins) != 0 {
+		t.Fatalf("GET /api/push webhook_origins = %#v, want empty list", pushInfo["webhook_origins"])
 	}
 	mustStatus(t, patch(50, map[string]any{"webhook": "https://hooks.example.com/a"}), http.StatusForbidden, "webhook rejected when disabled")
 	mustStatus(t, patch(51, map[string]any{"webhook": ""}), http.StatusForbidden, "webhook clear rejected when disabled")
@@ -113,13 +116,16 @@ func TestNotifySettingsAPIValidationAndWebhookGate(t *testing.T) {
 	if pushInfo["webhooks"] != true {
 		t.Fatalf("GET /api/push webhooks = %v, want true", pushInfo["webhooks"])
 	}
-	if prefixes, ok := pushInfo["webhook_prefixes"].([]any); !ok || len(prefixes) != 2 || prefixes[0] != "https://hooks.example.com/team/" || prefixes[1] != "https://api.day.app/" {
-		t.Fatalf("GET /api/push webhook_prefixes = %#v, want [https://hooks.example.com/team/ https://api.day.app/]", pushInfo["webhook_prefixes"])
+	if _, leaked := pushInfo["webhook_prefixes"]; leaked {
+		t.Fatalf("GET /api/push must not expose raw webhook_prefixes: %#v", pushInfo)
+	}
+	if origins, ok := pushInfo["webhook_origins"].([]any); !ok || len(origins) != 2 || origins[0] != "https://hooks.example.com" || origins[1] != "https://api.day.app" {
+		t.Fatalf("GET /api/push webhook_origins = %#v, want [https://hooks.example.com https://api.day.app]", pushInfo["webhook_origins"])
 	}
 	mustStatus(t, patch(60, map[string]any{"webhook": "https://evil.example.com/team/x"}), http.StatusUnprocessableEntity, "disallowed webhook prefix")
 	mustStatus(t, patch(61, map[string]any{"webhook": "https://hooks.example.com/team/abc?token=1"}), http.StatusOK, "allowed webhook prefix")
-	if got := admin.do("GET", "/api/me/settings", nil).json(); got["webhook"] == "https://hooks.example.com/team/abc?token=1" || !strings.Contains(got["webhook"].(string), "https://hooks.example.com/team/") || strings.Contains(got["webhook"].(string), "token=1") {
-		t.Fatalf("saved webhook must be masked and not echo plaintext token: got %v", got["webhook"])
+	if got := admin.do("GET", "/api/me/settings", nil).json(); got["webhook"] != "https://hooks.example.com/••••" {
+		t.Fatalf("saved webhook must be origin-only masked: got %v", got["webhook"])
 	}
 	mustStatus(t, patch(62, map[string]any{"webhook": ""}), http.StatusOK, "clear webhook")
 	if got := admin.do("GET", "/api/me/settings", nil).json(); got["webhook"] != "" {

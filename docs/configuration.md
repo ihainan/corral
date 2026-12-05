@@ -142,7 +142,16 @@ Example enabling Bark, DingTalk, WeCom, Feishu, and Telegram together:
 CORRAL_WEBHOOK_PREFIXES="https://api.day.app/,https://oapi.dingtalk.com/robot/send,https://qyapi.weixin.qq.com/cgi-bin/webhook/send,https://open.feishu.cn/open-apis/bot/v2/hook/,https://api.telegram.org/"
 ```
 
-Users can also enable **Title only** under **Settings → Notifications & Sound** to strip commands, code snippets, raw prompts, and file paths from both Web Push and webhook alerts, and inspect the last 50 delivery attempts (`sent`, `suppressed`, or `failed`) under **Settings → Notifications & Sound → Delivery log**.
+Users can also enable **Title only** under **Settings → Notifications & Sound** to rebuild alerts with fixed status copy and the recognized agent program type (or `Corral`), omitting pane labels, session titles, workspace names, commands, code snippets, raw prompts, and file paths across both Web Push and webhook channels. Users can inspect the last 50 delivery attempts (`sent`, `suppressed`, or `failed`) under **Settings → Notifications & Sound → Delivery log**.
+
+### Webhook Allowlist Scope and Limitations
+
+`CORRAL_WEBHOOK_PREFIXES` matches each webhook request URL by scheme, host (including explicit port), and whole-segment path prefix (with HTTP redirects disabled), and full prefixes are exposed only to administrators in **Admin → System Settings** (regular users see only origin-level `scheme://host[:port]` scope). Note the following limitations:
+
+- **No DNS / resolved-IP validation**: Allowlist checks inspect the URL's hostname and path prefix only and do not validate DNS resolution results or resolved IP addresses (such as loopback, private, link-local, or DNS-rebinding targets).
+- **Path-normalization assumptions**: Path-prefix matching rejects `.` / `..` segments and compares escaped paths on whole segments, assuming reverse proxies and upstream receivers normalize paths identically.
+
+**Recommendations**: Only allowlist trusted domains in `CORRAL_WEBHOOK_PREFIXES`; when stricter egress isolation is required, enforce network policies (such as blocking private and loopback ranges) at an outbound HTTP proxy (`HTTP_PROXY` / `HTTPS_PROXY`) or host firewall; and host custom webhook receivers on a dedicated origin rather than sharing an origin with sensitive internal endpoints.
 
 ## Host Helper Daemon (`corrald`)
 
