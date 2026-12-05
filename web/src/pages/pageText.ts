@@ -2,7 +2,7 @@
 // what a host form lacks, how an audit entry and a time read. No React here,
 // so they can be tested on their own.
 import { getLang, hasKey, relTime, t, type I18nKey } from '../i18n'
-import type { HostCapabilities } from '../api'
+import type { HostCapabilities, HostDiagnostics } from '../api'
 
 // The host form, as the server checks it (internal/web/api_hosts.go
 // validateHost), in the form's order: every field at fault at once, each
@@ -41,6 +41,7 @@ export type HostCheck = {
   open?: boolean
   installed?: 'added' | 'present'
   capabilities?: HostCapabilities
+  diagnostics?: HostDiagnostics
   jump_host_id?: number
   jump_host_name?: string
 }

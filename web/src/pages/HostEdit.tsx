@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { CheckCircle2, ChevronLeft, ChevronRight, FileKey, KeyRound, PlugZap, TriangleAlert, Upload } from 'lucide-react'
-import { api, ApiError, errorText, type Host, type HostCapabilities, type KeyCred } from '../api'
+import { api, ApiError, errorText, type Host, type HostCapabilities, type HostDiagnostics, type KeyCred } from '../api'
 import { useSession } from '../app'
 import { hasKey, t } from '../i18n'
 import { navigate } from '../router'
@@ -46,6 +46,7 @@ export function HostEditPage({ id }: { id?: number }) {
   const [sharedAccount, setSharedAccount] = useState(false)
   const [credentialUnreadable, setCredentialUnreadable] = useState(false)
   const [capabilities, setCapabilities] = useState<HostCapabilities | null>(null)
+  const [diagnostics, setDiagnostics] = useState<HostDiagnostics | null>(null)
   const [corraldRunning, setCorraldRunning] = useState(false)
   const [installHintsMuted, setInstallHintsMuted] = useState(false)
   const [stale, setStale] = useState(false)
@@ -86,6 +87,7 @@ export function HostEditPage({ id }: { id?: number }) {
     setSharedAccount(!!h.shared_account)
     setCredentialUnreadable(!!h.credential_unreadable)
     setCapabilities(h.capabilities ?? null)
+    setDiagnostics(h.diagnostics ?? null)
     setCorraldRunning(!!h.corrald_running)
     const muted = syncHostInstallHintMuted(h.id, !!h.install_hints_muted, hintSeq)
     setInstallHintsMuted(muted)
@@ -206,6 +208,9 @@ export function HostEditPage({ id }: { id?: number }) {
     setCheck({ c, forSave, body })
     if (c.ok && c.capabilities) {
       setCapabilities(c.capabilities)
+    }
+    if (c.ok && c.diagnostics) {
+      setDiagnostics(c.diagnostics)
     }
     if (!c.ok && c.field) {
       setErrors({ [c.field]: checkText(c, auth, false) })
@@ -661,6 +666,7 @@ export function HostEditPage({ id }: { id?: number }) {
           auth={auth}
           credentialUnreadable={credentialUnreadable}
           caps={capabilities}
+          diagnostics={diagnostics}
           corraldRunning={corraldRunning}
           onCorraldRunningChange={setCorraldRunning}
           installHintsMuted={installHintsMuted}
@@ -670,6 +676,7 @@ export function HostEditPage({ id }: { id?: number }) {
           onSwitchToKey={openSwitchToKey}
           onCapsChange={(nextCaps, nextHost) => {
             setCapabilities(nextCaps)
+            if (nextHost?.diagnostics) setDiagnostics(nextHost.diagnostics)
             if (nextHost) setCorraldRunning(!!nextHost.corrald_running)
           }}
         />

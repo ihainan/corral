@@ -3165,7 +3165,8 @@ details.adv > .form { margin-top: 16px; }
 }
 .access-tier-copy { flex: none; min-width: 32px; padding: 0 8px; }
 .access-tier-acts { display: flex; flex-wrap: wrap; gap: 8px; }
-.access-tier-foot { display: flex; justify-content: flex-start; }
+.access-tier-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
+.access-tier-diag-link { font-size: var(--fs-note); line-height: var(--lh-note); color: var(--accent-text); }
 .access-tier-mute { font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3); }
 
 /* OpenPicker tier badge row + inline detail + collapsible herdr suggestion */
@@ -5342,6 +5343,126 @@ details.adv > .form { margin-top: 16px; }
   .admin-policy-moved-link {
     min-height: 44px;
   }
+}
+
+/* HostEdit capabilities -> Diagnostics subpage row */
+.host-caps-row.is-nav { padding: 0; }
+.host-caps-diag-row {
+  display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px; min-width: 0;
+  padding: 10px 12px; color: var(--fg); text-decoration: none;
+  transition: background-color 0.12s ease;
+}
+.host-caps-diag-row:hover { background: var(--surface-hover, var(--bg-hover)); text-decoration: none; }
+.host-caps-diag-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.host-caps-diag-icon {
+  display: inline-flex; align-items: center; justify-content: center; flex: none;
+  color: var(--fg-2);
+}
+.host-caps-diag-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.host-caps-diag-title { font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 500; color: var(--fg); }
+.host-caps-diag-sub { font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-2); overflow-wrap: anywhere; }
+.host-caps-diag-chev { flex: none; color: var(--fg-3); }
+
+/* Host diagnostics subpage (/hosts/:id/diagnostics) */
+.host-diag-wrap { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
+.host-diag-summary { display: flex; flex-direction: column; }
+.host-diag-summary-top {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 12px; padding: 14px 16px; min-width: 0;
+}
+.host-diag-summary-meta { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1 1 200px; }
+.host-diag-host-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; min-width: 0; }
+.host-diag-host-name { font-size: var(--fs-body); line-height: var(--lh-body); font-weight: 600; color: var(--fg); overflow-wrap: anywhere; }
+.host-diag-host-target { font-family: var(--font-mono); font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3); overflow-wrap: anywhere; }
+.host-diag-meta-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.host-diag-checked { font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-2); }
+.host-diag-count { font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; color: var(--fg-2); }
+.host-diag-summary-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: none; }
+.host-diag-recheck, .host-diag-edit-btn { min-height: 44px; min-width: 44px; }
+.host-diag-error {
+  display: flex; align-items: flex-start; gap: 8px; padding: 10px 16px;
+  border-top: 1px solid var(--line);
+  background: var(--danger-soft, color-mix(in srgb, var(--danger) 10%, transparent));
+  color: var(--danger); font-size: var(--fs-sub); line-height: var(--lh-sub);
+  overflow-wrap: anywhere;
+}
+.host-diag-error svg { flex: none; margin-top: 2px; }
+.host-diag-section { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.host-diag-h2 {
+  margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub);
+  font-weight: 600; color: var(--fg-2);
+}
+.host-diag-item {
+  display: flex; flex-direction: column; gap: 6px; padding: 12px 16px; min-width: 0;
+}
+.host-diag-item + .host-diag-item { border-top: 1px solid var(--line); }
+.host-diag-item-head {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 6px 12px; min-width: 0;
+}
+.host-diag-item-title {
+  display: inline-flex; align-items: center; gap: 8px; min-width: 0;
+  font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 600; color: var(--fg);
+}
+.host-diag-item-title svg { flex: none; color: var(--fg-2); }
+.host-diag-badge {
+  display: inline-flex; align-items: center; gap: 6px; flex: none;
+  padding: 2px 10px; border-radius: 999px; border: 1px solid var(--line);
+  background: var(--surface); font-size: var(--fs-note); line-height: var(--lh-note);
+  font-weight: 500; color: var(--fg-2);
+}
+.host-diag-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--fg-4); }
+.host-diag-badge.is-available {
+  color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 10%, transparent);
+  border-color: color-mix(in srgb, var(--ok) 24%, transparent);
+}
+.host-diag-badge.is-available .host-diag-dot { background: var(--ok); }
+.host-diag-badge.is-partial {
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  border-color: color-mix(in srgb, var(--warn) 26%, transparent);
+}
+.host-diag-badge.is-partial .host-diag-dot { background: var(--warn); }
+.host-diag-badge.is-unavailable {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 8%, transparent);
+  border-color: color-mix(in srgb, var(--danger) 22%, transparent);
+}
+.host-diag-badge.is-unavailable .host-diag-dot { background: var(--danger); }
+.host-diag-badge.is-unknown { color: var(--fg-3); }
+.host-diag-reason {
+  margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub);
+  color: var(--fg-2); overflow-wrap: anywhere;
+}
+.host-diag-suggest {
+  margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub);
+  color: var(--fg); overflow-wrap: anywhere;
+}
+.host-diag-suggest-label { font-weight: 500; color: var(--fg-2); }
+.host-diag-cmd-box { margin-top: 2px; max-width: 100%; }
+.host-diag-notes { display: flex; flex-direction: column; }
+.host-diag-note-row {
+  display: flex; align-items: flex-start; gap: 8px; padding: 10px 16px;
+  font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--fg-2);
+  overflow-wrap: anywhere;
+}
+.host-diag-note-row + .host-diag-note-row { border-top: 1px solid var(--line); }
+.host-diag-note-row svg { flex: none; margin-top: 2px; color: var(--fg-3); }
+.host-diag-env { margin: 0; display: flex; flex-direction: column; }
+.host-diag-env-row {
+  display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between;
+  gap: 4px 12px; padding: 10px 16px;
+  font-size: var(--fs-sub); line-height: var(--lh-sub);
+}
+.host-diag-env-row + .host-diag-env-row { border-top: 1px solid var(--line); }
+.host-diag-env-row dt { color: var(--fg-2); font-weight: 500; margin: 0; }
+.host-diag-env-row dd { color: var(--fg); margin: 0; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: var(--fs-note); line-height: var(--lh-note); }
+@media (max-width: 520px) {
+  .host-diag-summary-top { padding: 12px; }
+  .host-diag-summary-acts { width: 100%; }
+  .host-diag-recheck, .host-diag-edit-btn { flex: 1 1 auto; justify-content: center; }
+  .host-diag-item, .host-diag-note-row, .host-diag-env-row { padding: 10px 12px; }
 }
 
 

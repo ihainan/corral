@@ -1540,6 +1540,15 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 }
 .convo-state { display: flex; flex-direction: column; align-items: center; gap: 14px; width: 100%; max-width: 100%; box-sizing: border-box; padding: 48px 8px; color: var(--term-fg-2); text-align: center; }
 .convo-state p { margin: 0; max-width: min(32em, 100%); overflow-wrap: anywhere; }
+.convo-diag-hint {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px 8px;
+  font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg-3);
+}
+.convo-diag-link {
+  color: var(--term-accent-text); font-weight: 500; text-decoration: none;
+  display: inline-flex; align-items: center; min-height: 32px;
+}
+.convo-diag-link:hover { text-decoration: underline; }
 .convo-state .btn { height: auto; min-height: 44px; min-width: 44px; max-width: 100%; padding: 8px 16px; white-space: normal; }
 /* (A new conversation: what was sent waits under its note, as it would in the thread.) */
 .convo-state-pending { align-self: stretch; display: flex; flex-direction: column; gap: 14px; text-align: start; color: var(--term-fg); margin-top: 12px; }
@@ -3347,6 +3356,15 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   text-align: center; color: var(--term-fg-2); font: var(--fs-ui)/var(--lh-ui) var(--font-ui);
 }
 .agents-chat-empty p { margin: 0; }
+.agents-diag-hint {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px 8px;
+  font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg-3);
+}
+.agents-diag-link {
+  color: var(--term-accent-text); font-weight: 500; text-decoration: none;
+  display: inline-flex; align-items: center; min-height: 32px;
+}
+.agents-diag-link:hover { text-decoration: underline; }
 .agents-chat-empty-acts { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; }
 /* No agent tab open, or the one in front's agent ended: a line saying so over the list to open one from. */
 .agents-chat-pick { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100%; max-width: 720px; margin: 0 auto; }

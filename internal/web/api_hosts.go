@@ -100,19 +100,22 @@ func (s *Server) corraldRunningHosts(ctx context.Context, ownerID int64) map[int
 }
 
 // enrichHosts sets computed API fields on each host: CredentialUnreadable,
-// CorraldRunning, and ExperienceLevel.
+// CorraldRunning, ExperienceLevel, and Diagnostics.
 func (s *Server) enrichHosts(ctx context.Context, ownerID int64, hosts ...*store.Host) {
 	if len(hosts) == 0 {
 		return
 	}
 	s.markHostCredentialState(ctx, ownerID, hosts...)
-	runningCorrald := s.corraldRunningHosts(ctx, ownerID)
+	adminDisabled := s.corraldAdminDisabled()
+	corraldStates, _ := s.store.ListCorraldHostStates(ctx, ownerID)
 	for _, h := range hosts {
 		if h == nil {
 			continue
 		}
-		h.CorraldRunning = runningCorrald[h.ID]
+		cs, hasRow := corraldStates[h.ID]
+		h.CorraldRunning = !adminDisabled && hasRow && cs.State == "running" && !cs.UserPaused
 		h.ExperienceLevel = HostExperienceLevel(h.Auth, h.CredentialUnreadable, h.Capabilities, h.CorraldRunning)
+		h.Diagnostics = s.buildHostDiagnostics(h, cs, hasRow)
 	}
 }
 

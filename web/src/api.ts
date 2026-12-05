@@ -45,21 +45,61 @@ export interface Bootstrap {
 }
 
 export type CapState = 'installed' | 'missing' | 'unknown'
+export type ProcState = 'readable' | 'unreadable' | 'missing' | 'unknown'
+export type TriState = 'yes' | 'no' | 'unknown'
+export type DiagStatus = 'available' | 'partial' | 'unavailable' | 'unknown'
+export type CorraldDiagState = 'running' | 'stopped' | 'not_installed' | 'unsupported'
+export type DiagFeature =
+  | 'agents_convo'
+  | 'tmux_panes'
+  | 'herdr_workbench'
+  | 'sqlite_convo'
+  | 'corrald_push'
+  | 'herdr_install'
 export type AgentCapKind = 'claude' | 'codex' | 'opencode' | 'agy' | 'devin' | 'pi'
 export type ExperienceLevel = 'full' | 'standard' | 'basic' | ''
 
 export interface HostCapabilities {
   tmux: CapState
   tmux_version?: string
+  tmux_sessions?: TriState
   herdr: CapState
   herdr_version?: string
   os?: string
   arch?: string
   machine?: string
   distro?: string
+  proc_stat?: ProcState
+  proc_environ?: ProcState
+  python3?: CapState
+  python3_version?: string
+  python3_sqlite3?: CapState
+  in_container?: TriState
+  is_wsl?: TriState
   agents?: Partial<Record<AgentCapKind, CapState>>
   agent_versions?: Partial<Record<AgentCapKind, string>>
   checked_at?: number
+}
+
+export interface HostDiagIssue {
+  code: string
+  params?: Record<string, string>
+}
+
+export interface HostDiagItem {
+  feature: DiagFeature | string
+  status: DiagStatus
+  reason_code?: string
+  suggestion_code?: string
+  params?: Record<string, string>
+}
+
+export interface HostDiagnostics {
+  checked_at?: number
+  corrald_state: CorraldDiagState
+  primary_issue?: HostDiagIssue
+  notes?: HostDiagIssue[]
+  items: HostDiagItem[]
 }
 
 export interface HerdrInstallStatus {
@@ -107,6 +147,7 @@ export interface Host {
   credential_unreadable?: boolean
   corrald_running?: boolean
   experience_level?: ExperienceLevel
+  diagnostics?: HostDiagnostics
 }
 
 export interface KeyCred {

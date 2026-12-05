@@ -22,22 +22,76 @@ const (
 	CapUnknown   = "unknown"
 	CapMissing   = "missing"
 	CapInstalled = "installed"
+
+	ProcUnknown    = "unknown"
+	ProcReadable   = "readable"
+	ProcUnreadable = "unreadable"
+	ProcMissing    = "missing"
+
+	TriUnknown = "unknown"
+	TriYes     = "yes"
+	TriNo      = "no"
+
+	DiagAvailable   = "available"
+	DiagPartial     = "partial"
+	DiagUnavailable = "unavailable"
+	DiagUnknown     = "unknown"
+
+	CorraldDiagRunning      = "running"
+	CorraldDiagStopped      = "stopped"
+	CorraldDiagNotInstalled = "not_installed"
+	CorraldDiagUnsupported  = "unsupported"
 )
 
 // HostCapabilities holds cached remote capability probe results for a host.
 // Any item that could not be read stays empty / CapUnknown rather than CapMissing.
 type HostCapabilities struct {
-	Tmux          string            `json:"tmux"`
-	TmuxVersion   string            `json:"tmux_version,omitempty"`
-	Herdr         string            `json:"herdr"`
-	HerdrVersion  string            `json:"herdr_version,omitempty"`
-	OS            string            `json:"os,omitempty"`
-	Arch          string            `json:"arch,omitempty"`
-	Machine       string            `json:"machine,omitempty"`
-	Distro        string            `json:"distro,omitempty"`
-	Agents        map[string]string `json:"agents,omitempty"`
-	AgentVersions map[string]string `json:"agent_versions,omitempty"`
-	CheckedAt     int64             `json:"checked_at,omitempty"`
+	Tmux           string            `json:"tmux"`
+	TmuxVersion    string            `json:"tmux_version,omitempty"`
+	TmuxSessions   string            `json:"tmux_sessions,omitempty"`
+	Herdr          string            `json:"herdr"`
+	HerdrVersion   string            `json:"herdr_version,omitempty"`
+	OS             string            `json:"os,omitempty"`
+	Arch           string            `json:"arch,omitempty"`
+	Machine        string            `json:"machine,omitempty"`
+	Distro         string            `json:"distro,omitempty"`
+	ProcStat       string            `json:"proc_stat,omitempty"`
+	ProcEnviron    string            `json:"proc_environ,omitempty"`
+	Python3        string            `json:"python3,omitempty"`
+	Python3Version string            `json:"python3_version,omitempty"`
+	Python3SQLite3 string            `json:"python3_sqlite3,omitempty"`
+	InContainer    string            `json:"in_container,omitempty"`
+	IsWSL          string            `json:"is_wsl,omitempty"`
+	Agents         map[string]string `json:"agents,omitempty"`
+	AgentVersions  map[string]string `json:"agent_versions,omitempty"`
+	CheckedAt      int64             `json:"checked_at,omitempty"`
+}
+
+// HostDiagIssue identifies a structured diagnostic reason or environment note
+// with sanitized template parameters for UI localization.
+type HostDiagIssue struct {
+	Code   string            `json:"code"`
+	Params map[string]string `json:"params,omitempty"`
+}
+
+// HostDiagItem describes the server-evaluated readiness of one Corral feature
+// on a host.
+type HostDiagItem struct {
+	Feature        string            `json:"feature"`
+	Status         string            `json:"status"`
+	ReasonCode     string            `json:"reason_code,omitempty"`
+	SuggestionCode string            `json:"suggestion_code,omitempty"`
+	Params         map[string]string `json:"params,omitempty"`
+}
+
+// HostDiagnostics holds server-evaluated capability diagnostics computed from
+// cached or live HostCapabilities plus local corrald/herdr state.
+type HostDiagnostics struct {
+	CheckedAt    int64           `json:"checked_at,omitempty"`
+	CorraldState string          `json:"corrald_state"`
+	PrimaryIssue *HostDiagIssue  `json:"primary_issue,omitempty"`
+	Notes        []HostDiagIssue `json:"notes,omitempty"`
+	Items        []HostDiagItem  `json:"items"`
 }
 
 type Host struct {
@@ -66,9 +120,10 @@ type Host struct {
 	Capabilities      *HostCapabilities `json:"capabilities,omitempty"`
 	InstallHintsMuted bool              `json:"install_hints_muted,omitempty"`
 	// Computed by the web layer (not stored in SQLite):
-	CredentialUnreadable bool   `json:"credential_unreadable,omitempty"`
-	CorraldRunning       bool   `json:"corrald_running,omitempty"`
-	ExperienceLevel      string `json:"experience_level,omitempty"`
+	CredentialUnreadable bool             `json:"credential_unreadable,omitempty"`
+	CorraldRunning       bool             `json:"corrald_running,omitempty"`
+	ExperienceLevel      string           `json:"experience_level,omitempty"`
+	Diagnostics          *HostDiagnostics `json:"diagnostics,omitempty"`
 }
 
 const hostCols = `id, owner_id, name, address, port, username, auth, credential_id, persistence, tmux_session, herdr_session, created_at, updated_at, last_connected_at, conn_version, version, jump_host_id, capabilities_json, capabilities_checked_at, install_hints_muted`
@@ -648,34 +703,58 @@ func (s *Store) SetHostInstallHintsMuted(ctx context.Context, ownerID, hostID in
 		m, ownerID, hostID))
 }
 
-// ListCorraldRunningHostIDs returns the set of host IDs owned by ownerID whose
-// helper daemon (corrald) is effectively running for ownerID (state == 'running'
-// and ownerID is NOT in paused_users_json, matching gw.EffectiveUserState).
-func (s *Store) ListCorraldRunningHostIDs(ctx context.Context, ownerID int64) (map[int64]bool, error) {
+// CorraldHostSummary holds the persisted corrald state for one host and
+// whether the querying owner has paused it.
+type CorraldHostSummary struct {
+	State      string
+	UserPaused bool
+}
+
+// ListCorraldHostStates returns persisted corrald_hosts states for all hosts
+// owned by ownerID in a single local SQLite query.
+func (s *Store) ListCorraldHostStates(ctx context.Context, ownerID int64) (map[int64]CorraldHostSummary, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT ch.host_id, ch.paused_users_json
+		`SELECT ch.host_id, ch.state, ch.paused_users_json
 		 FROM corrald_hosts ch
 		 JOIN hosts h ON h.id = ch.host_id
-		 WHERE h.owner_id = ? AND ch.state = 'running'`,
+		 WHERE h.owner_id = ?`,
 		ownerID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := map[int64]bool{}
+	out := map[int64]CorraldHostSummary{}
 	for rows.Next() {
 		var id int64
-		var pausedJSON string
-		if err := rows.Scan(&id, &pausedJSON); err != nil {
+		var state, pausedJSON string
+		if err := rows.Scan(&id, &state, &pausedJSON); err != nil {
 			return nil, err
 		}
+		paused := false
 		if pausedJSON != "" && pausedJSON != "[]" {
-			var paused []int64
-			if json.Unmarshal([]byte(pausedJSON), &paused) == nil && slices.Contains(paused, ownerID) {
-				continue
+			var list []int64
+			if json.Unmarshal([]byte(pausedJSON), &list) == nil && slices.Contains(list, ownerID) {
+				paused = true
 			}
 		}
-		out[id] = true
+		out[id] = CorraldHostSummary{State: state, UserPaused: paused}
 	}
 	return out, rows.Err()
+}
+
+// ListCorraldRunningHostIDs returns the set of host IDs owned by ownerID whose
+// helper daemon (corrald) is effectively running for ownerID (state == 'running'
+// and ownerID is NOT in paused_users_json, matching gw.EffectiveUserState).
+func (s *Store) ListCorraldRunningHostIDs(ctx context.Context, ownerID int64) (map[int64]bool, error) {
+	states, err := s.ListCorraldHostStates(ctx, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	out := map[int64]bool{}
+	for id, st := range states {
+		if st.State == "running" && !st.UserPaused {
+			out[id] = true
+		}
+	}
+	return out, nil
 }

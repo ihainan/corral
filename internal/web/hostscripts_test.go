@@ -15,6 +15,7 @@ func TestHostScriptsParse(t *testing.T) {
 		t.Skip("no sh here")
 	}
 	cmds := map[string]string{
+		"host caps":                 hostCapsCommand("deadbeef0123"),
 		"locate herdr":              convoLocateCommand("herdr", "", ""),
 		"locate pids":               convoLocatePidsCommand(50, []int{100, 200}),
 		"locate tmux":               convoLocateCommand("tmux", "main", "%1"),

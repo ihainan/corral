@@ -4,6 +4,7 @@ import (
 	"context"
 	"maps"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -115,11 +116,15 @@ esac
 [ -n "$lpath" ] && PATH="$lpath:$PATH"
 ` + agentSupplementPathBody
 
-// hostCapsScript inspects remote OS, architecture, tmux, herdr, and installed
-// agent CLIs in a single POSIX sh command with a per-run hex nonce ($1) prefix
-// so login banners or profile output cannot confuse parsing. Contains no single
-// quotes or backslashes so it runs identically under sh, bash, zsh, dash, and
-// fish.
+// MinTmuxVersion is the recommended minimum tmux version for reliable
+// per-pane format variables and agent detection.
+const MinTmuxVersion = "3.0"
+
+// hostCapsScript inspects remote OS, architecture, /proc readability,
+// python3/sqlite3, container/WSL hints, tmux, herdr, and installed agent CLIs
+// in a single POSIX sh command with a per-run hex nonce ($1) prefix so login
+// banners or profile output cannot confuse parsing. Contains no single quotes
+// or backslashes so it runs identically under sh, bash, zsh, dash, and fish.
 const hostCapsScript = `N=$1
 ` + agentExtraPathSh + `
 say() { echo; echo "$N $1=$2"; }
@@ -127,10 +132,91 @@ os=$(uname -s 2>/dev/null)
 [ -n "$os" ] && say os "$os"
 mach=$(uname -m 2>/dev/null)
 [ -n "$mach" ] && say machine "$mach"
+if [ -r /proc/self/stat ]; then
+  say proc_stat readable
+  pe=unknown
+  pe_tried=0
+  pe_ok=0
+  for p in /proc/[0-9]*; do
+    pid=${p#/proc/}
+    [ "$pid" = "$$" ] && continue
+    [ -r "$p/environ" ] || continue
+    pe_tried=$((pe_tried + 1))
+    if ( : < "$p/environ" ) 2>/dev/null; then
+      pe_ok=1
+      break
+    fi
+    [ "$pe_tried" -ge 5 ] && break
+  done
+  if [ "$pe_ok" = 1 ]; then
+    pe=readable
+  elif [ "$pe_tried" -gt 0 ]; then
+    pe=unreadable
+  elif command -v sleep >/dev/null 2>&1; then
+    sleep 2 >/dev/null 2>&1 &
+    cpid=$!
+    if ( : < "/proc/$cpid/environ" ) 2>/dev/null; then
+      pe=readable
+    else
+      pe=unreadable
+    fi
+    kill "$cpid" 2>/dev/null || true
+    wait "$cpid" 2>/dev/null || true
+  elif ( : < /proc/self/environ ) 2>/dev/null; then
+    pe=readable
+  else
+    pe=unreadable
+  fi
+  say proc_environ "$pe"
+elif [ -d /proc ]; then
+  say proc_stat unreadable
+  say proc_environ unreadable
+else
+  say proc_stat missing
+  say proc_environ missing
+fi
+in_cont=no
+if [ -f /.dockerenv ] || [ -f /run/.containerenv ]; then
+  in_cont=yes
+elif [ -r /proc/1/cgroup ]; then
+  while IFS= read -r cg; do
+    case "$cg" in
+      *docker*|*kubepods*|*containerd*|*lxc*|*podman*) in_cont=yes; break ;;
+    esac
+  done < /proc/1/cgroup
+fi
+say in_container "$in_cont"
+is_wsl=no
+if [ -r /proc/version ]; then
+  pvline=
+  IFS= read -r pvline < /proc/version 2>/dev/null || true
+  case "$pvline" in
+    *[Mm]icrosoft*|*WSL*|*wsl*) is_wsl=yes ;;
+  esac
+fi
+say is_wsl "$is_wsl"
+if command -v python3 >/dev/null 2>&1; then
+  say python3 installed
+  pyv=$(python3 --version 2>&1 | head -n 1)
+  [ -n "$pyv" ] && say python3_ver "$pyv"
+  if python3 -I -c "import sqlite3" >/dev/null 2>&1; then
+    say python3_sqlite3 installed
+  else
+    say python3_sqlite3 missing
+  fi
+else
+  say python3 missing
+  say python3_sqlite3 missing
+fi
 if command -v tmux >/dev/null 2>&1; then
   say tmux installed
   tv=$(tmux -V 2>/dev/null | head -n 1)
   [ -n "$tv" ] && say tmux_ver "$tv"
+  if tmux -u ls >/dev/null 2>&1; then
+    say tmux_sessions yes
+  else
+    say tmux_sessions no
+  fi
 else
   say tmux missing
 fi
@@ -196,8 +282,10 @@ func probeHostCapabilities(ctx context.Context, c *ssh.Client, checkedAt int64) 
 }
 
 var (
-	tmuxVerRE  = regexp.MustCompile(`(?i)\btmux\s+([^\s]+)`)
-	herdrVerRE = regexp.MustCompile(`(?i)\bv?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?)\b`)
+	tmuxVerRE      = regexp.MustCompile(`(?i)\btmux\s+([^\s]+)`)
+	tmuxVerTupleRE = regexp.MustCompile(`(\d+)\.(\d+)`)
+	herdrVerRE     = regexp.MustCompile(`(?i)\bv?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?)\b`)
+	pythonVerRE    = regexp.MustCompile(`\b(\d+\.\d+(?:\.\d+)?)\b`)
 )
 
 func cleanField(s string, maxLen int) string {
@@ -279,8 +367,76 @@ func normalizeArch(machine string) string {
 	}
 }
 
+// parsePythonVersion extracts a numeric Python version token from
+// `python3 --version` output (e.g. "Python 3.12.3" -> "3.12.3").
+func parsePythonVersion(raw string) string {
+	s := cleanField(raw, 64)
+	if s == "" {
+		return ""
+	}
+	if m := pythonVerRE.FindStringSubmatch(s); len(m) == 2 {
+		return m[1]
+	}
+	return ""
+}
+
+// parseTmuxVersionTuple parses major.minor from a parsed tmux version string
+// (e.g. "3.4", "3.3a", "next-3.5", "2.9a").
+func parseTmuxVersionTuple(ver string) (maj, min int, ok bool) {
+	s := cleanField(ver, 32)
+	if s == "" {
+		return 0, 0, false
+	}
+	m := tmuxVerTupleRE.FindStringSubmatch(s)
+	if len(m) != 3 {
+		return 0, 0, false
+	}
+	a, err1 := strconv.Atoi(m[1])
+	b, err2 := strconv.Atoi(m[2])
+	if err1 != nil || err2 != nil {
+		return 0, 0, false
+	}
+	return a, b, true
+}
+
+// tmuxVersionAtLeast reports whether ver parses as a tmux version >= minMaj.minMin.
+func tmuxVersionAtLeast(ver string, minMaj, minMin int) (atLeast bool, parsed bool) {
+	maj, min, ok := parseTmuxVersionTuple(ver)
+	if !ok {
+		return false, false
+	}
+	if maj != minMaj {
+		return maj > minMaj, true
+	}
+	return min >= minMin, true
+}
+
+func parseProcState(raw string) string {
+	switch cleanField(raw, 16) {
+	case store.ProcReadable:
+		return store.ProcReadable
+	case store.ProcUnreadable:
+		return store.ProcUnreadable
+	case store.ProcMissing:
+		return store.ProcMissing
+	default:
+		return store.ProcUnknown
+	}
+}
+
+func parseTriState(raw string) string {
+	switch cleanField(raw, 16) {
+	case store.TriYes:
+		return store.TriYes
+	case store.TriNo:
+		return store.TriNo
+	default:
+		return store.TriUnknown
+	}
+}
+
 func parseCapState(raw string) string {
-	switch strings.TrimSpace(raw) {
+	switch cleanField(raw, 16) {
 	case store.CapInstalled:
 		return store.CapInstalled
 	case store.CapMissing:
@@ -288,6 +444,39 @@ func parseCapState(raw string) string {
 	default:
 		return store.CapUnknown
 	}
+}
+
+// allowedHostCapKeys is the strict field whitelist accepted by
+// parseHostCapabilities. Any other key emitted by a remote host is discarded.
+var allowedHostCapKeys = map[string]bool{
+	"os":              true,
+	"machine":         true,
+	"distro":          true,
+	"distro_like":     true,
+	"proc_stat":       true,
+	"proc_environ":    true,
+	"python3":         true,
+	"python3_ver":     true,
+	"python3_sqlite3": true,
+	"in_container":    true,
+	"is_wsl":          true,
+	"tmux":            true,
+	"tmux_ver":        true,
+	"tmux_sessions":   true,
+	"herdr":           true,
+	"herdr_ver":       true,
+}
+
+func isAllowedHostCapKey(k string) bool {
+	if allowedHostCapKeys[k] {
+		return true
+	}
+	for _, a := range hostCapAgents {
+		if k == "agent_"+a || k == "agent_"+a+"_ver" {
+			return true
+		}
+	}
+	return false
 }
 
 // parseHostCapabilities parses nonce-tagged key=value lines emitted by
@@ -302,8 +491,11 @@ func parseHostCapabilities(out, nonce string, checkedAt int64) *store.HostCapabi
 			continue
 		}
 		k, v, hasEq := strings.Cut(rest, "=")
-		if !hasEq {
+		if !hasEq || !isAllowedHostCapKey(k) {
 			continue
+		}
+		if len(v) > 256 {
+			v = v[:256]
 		}
 		kv[k] = v
 	}
@@ -322,9 +514,41 @@ func parseHostCapabilities(out, nonce string, checkedAt int64) *store.HostCapabi
 	caps.Arch = normalizeArch(caps.Machine)
 	if caps.Tmux == store.CapInstalled {
 		caps.TmuxVersion = parseTmuxVersion(kv["tmux_ver"])
+		if raw, ok := kv["tmux_sessions"]; ok {
+			caps.TmuxSessions = parseTriState(raw)
+		}
 	}
 	if caps.Herdr == store.CapInstalled {
 		caps.HerdrVersion = parseHerdrVersion(kv["herdr_ver"])
+	}
+	if raw, ok := kv["proc_stat"]; ok {
+		caps.ProcStat = parseProcState(raw)
+	}
+	if raw, ok := kv["proc_environ"]; ok {
+		caps.ProcEnviron = parseProcState(raw)
+	}
+	if raw, ok := kv["python3"]; ok {
+		caps.Python3 = parseCapState(raw)
+		if caps.Python3 == store.CapInstalled {
+			caps.Python3Version = parsePythonVersion(kv["python3_ver"])
+			if sraw, sok := kv["python3_sqlite3"]; sok {
+				caps.Python3SQLite3 = parseCapState(sraw)
+			} else {
+				caps.Python3SQLite3 = store.CapUnknown
+			}
+		} else if caps.Python3 == store.CapMissing {
+			caps.Python3SQLite3 = store.CapMissing
+		} else if sraw, sok := kv["python3_sqlite3"]; sok {
+			caps.Python3SQLite3 = parseCapState(sraw)
+		}
+	} else if sraw, sok := kv["python3_sqlite3"]; sok {
+		caps.Python3SQLite3 = parseCapState(sraw)
+	}
+	if raw, ok := kv["in_container"]; ok {
+		caps.InContainer = parseTriState(raw)
+	}
+	if raw, ok := kv["is_wsl"]; ok {
+		caps.IsWSL = parseTriState(raw)
 	}
 	var agents map[string]string
 	var agentVers map[string]string
@@ -434,6 +658,7 @@ func mergeChoicesIntoCapabilities(existing *store.HostCapabilities, hc hostChoic
 	} else {
 		next.Tmux = store.CapMissing
 		next.TmuxVersion = ""
+		next.TmuxSessions = ""
 	}
 	if hc.Herdr {
 		next.Herdr = store.CapInstalled

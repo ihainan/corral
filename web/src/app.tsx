@@ -20,6 +20,7 @@ import { LoginPage, NewPasswordPage, SetupPage, InvitePage } from './pages/Auth'
 import { AgentsChat } from './pages/AgentsChat'
 import { HostsPage } from './pages/Hosts'
 import { HostEditPage } from './pages/HostEdit'
+import { HostDiagnosticsPage } from './pages/HostDiagnostics'
 import { KeysPage } from './pages/Keys'
 import { isDesktopSettings, OPEN_SETTINGS, openSettingsModal, SettingsDialog, SettingsPage, type SettingsCatId } from './pages/Settings'
 import { SubscriptionsPage } from './pages/Subscriptions'
@@ -300,6 +301,7 @@ function route(path: string, boot: Bootstrap, me: Me | null, tabs: boolean): Rea
   if (path === '/' || path === '/hosts') return <Shell active="hosts"><HostsPage /></Shell>
   if (path === '/hosts/new') return <Shell active="hosts"><HostEditPage /></Shell>
   if ((m = match('/hosts/:id/edit', path))) return <Shell active="hosts"><HostEditPage id={Number(m.id)} /></Shell>
+  if ((m = match('/hosts/:id/diagnostics', path))) return <Shell active="hosts"><HostDiagnosticsPage id={Number(m.id)} /></Shell>
   if (path === '/keys') return <Shell active="keys"><KeysPage /></Shell>
   if (path === '/settings' || match('/settings/:cat', path) || match('/settings/:cat/:sub', path)) return <Shell active="settings"><SettingsPage /></Shell>
   if (path === '/subscriptions') return <Shell active="settings"><SubscriptionsPage /></Shell>

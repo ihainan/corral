@@ -348,6 +348,7 @@ func (s *Server) registerRoutes() {
 	s.handle("PUT /api/hosts/{id}", SignedIn, s.apiUpdateHost)
 	s.handle("DELETE /api/hosts/{id}", SignedIn, s.apiDeleteHost)
 	s.handle("GET /api/hosts/{id}/hostkey", SignedIn, s.apiGetHostKey)
+	s.handle("POST /api/hosts/{id}/probe", SignedIn, s.apiProbeHost)
 	s.handle("PUT /api/hosts/{id}/install-hints", SignedIn, s.apiSetHostInstallHints)
 	s.handle("GET /api/hosts/{id}/install-herdr", SignedIn, s.apiGetHerdrInstall)
 	s.handle("POST /api/hosts/{id}/install-herdr", SignedIn, s.apiInstallHerdr)

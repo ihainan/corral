@@ -9,8 +9,10 @@ import { ComposerActionBtn } from '../terminal/ComposerActionBtn'
 import { api, ApiError, authGen, errorText, onAuthChange, uploadFile, type Host, type SessionInfo } from '../api'
 import { useConnect } from '../connect'
 import { agentsEmptyMessageKey, canCreateAgentInSessions, classifyAgentsEmptyState } from '../terminal/accessHint'
+import { diagIssueKey, hostDiagnosticsHref, pickAgentsEmptyDiagHint, pickConvoUnsupportedDiagHint } from '../terminal/hostDiagnostics'
+import { AppLink } from '../components/AppLink'
 import { useSession } from '../app'
-import { getLang, t, type I18nKey } from '../i18n'
+import { getLang, hasKey, t, type I18nKey } from '../i18n'
 import { navigate, onNavigate } from '../router'
 import { heldOpen, onHeldOpen, onOpenRequest, takeHeld } from '../notifyopen'
 import { isDark, maxPinned, refreshChromeColor, setChromeColor, setPrefs, usePrefs } from '../prefs'
@@ -788,8 +790,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     }
   }
   const hasMuxSession = !!sessions && canCreateAgentInSessions(sessions)
+  const needsEmptyHosts = entries.length === 0 || !hasMuxSession
   useEffect(() => {
-    if (!active || sessions === null || hasMuxSession) return
+    if (!active || sessions === null || !needsEmptyHosts) return
     let alive = true
     void api<Host[]>('GET', '/api/hosts')
       .then((list) => {
@@ -799,7 +802,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     return () => {
       alive = false
     }
-  }, [active, sessions === null, hasMuxSession])
+  }, [active, sessions === null, needsEmptyHosts])
   const pickInstallHerdrTarget = (): Host | null => {
     if (!emptyHosts.length) return null
     const plainHostIds = [...new Set((sessions ?? []).map((x) => x.host_id).filter((id) => id > 0))]
@@ -1881,9 +1884,27 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       const held = isFocused && holding && !(stack && screen === 'list')
       const emptyKind = sessions !== null ? classifyAgentsEmptyState(sessions) : 'none'
       const canNew = sessions !== null && canCreateAgentInSessions(sessions)
+      const emptyDiagHint = sessions !== null && !waiting && !held && isFocused ? pickAgentsEmptyDiagHint(sessions, emptyHosts) : null
+      const emptyDiagIssueKey = emptyDiagHint?.issue ? diagIssueKey(emptyDiagHint.issue.code) : ''
+      const emptyDiagIssueText =
+        emptyDiagHint?.issue && hasKey(emptyDiagIssueKey)
+          ? t(emptyDiagIssueKey as I18nKey, emptyDiagHint.issue.params)
+          : ''
       return (
         <div className="agents-chat-empty">
           <p>{sessions === null ? (failed ? t('agents.failed') : t('common.loading')) : (isFocused && waiting) || (!isFocused && !gEnded) ? t('common.loading') : held ? t('agents.holding') : t(agentsEmptyMessageKey(emptyKind))}</p>
+          {emptyDiagHint && (
+            <p className="agents-diag-hint">
+              <span>
+                {emptyDiagIssueText
+                  ? t('hostDiag.emptyWithIssue', { host: emptyDiagHint.hostName, issue: emptyDiagIssueText })
+                  : t('hostDiag.emptyFallback')}
+              </span>
+              <AppLink className="agents-diag-link" href={hostDiagnosticsHref(emptyDiagHint.hostId)}>
+                {emptyDiagIssueText ? t('hostDiag.viewLink') : t('hostDiag.viewHostLink', { host: emptyDiagHint.hostName })}
+              </AppLink>
+            </p>
+          )}
           {sessions !== null && held && (
             <button type="button" className="btn btn-ghost" onClick={() => setGaveUp(true)}>
               {t('agents.holdStop')}
@@ -2876,6 +2897,28 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   const sid = cur.s.id
   const herdr = cur.s.persistence === 'herdr'
   const convo = useConversation(sid, active, cur.pane, cur.s.host_id)
+  const [diagHost, setDiagHost] = useState<Host | null>(null)
+  const wantConvoDiag = active && convo.status === 'none' && (convo.reason === 'unsupported' || convo.reason === 'no_reader') && cur.s.host_id > 0
+  useEffect(() => {
+    if (!wantConvoDiag) return
+    if (diagHost && diagHost.id === cur.s.host_id) return
+    let alive = true
+    void api<Host>('GET', '/api/hosts/' + cur.s.host_id)
+      .then((h) => {
+        if (alive) setDiagHost(h)
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [wantConvoDiag, cur.s.host_id, diagHost])
+  const convoDiagHint = useMemo(
+    () =>
+      wantConvoDiag && diagHost && diagHost.id === cur.s.host_id
+        ? pickConvoUnsupportedDiagHint(convo.reason, cur.s.persistence, diagHost)
+        : null,
+    [wantConvoDiag, diagHost, cur.s.host_id, convo.reason, cur.s.persistence],
+  )
   // A title given with /rename, shown at once — the log says it when Claude
   // Code writes it, a while on (11-14) — until the log says the same, or a
   // while at most.
@@ -5824,6 +5867,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     <ConversationView
       onHostHistory={() => setHostHistory(true)}
       convo={shownConvo}
+      diagHint={convoDiagHint}
       agent={agent}
       taskAsked={taskAsked}
       compacting={compacting}

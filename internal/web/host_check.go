@@ -54,8 +54,9 @@ type hostCheck struct {
 	Open         bool                    `json:"open,omitempty"`
 	Installed    string                  `json:"installed,omitempty"` // (install-key: "added" or "present")
 	Switched     bool                    `json:"switched,omitempty"`  // (install-key with switch_to_key: host updated to key auth)
-	Host         *store.Host             `json:"host,omitempty"`      // (updated host when Switched is true)
+	Host           *store.Host             `json:"host,omitempty"` // (updated host when Switched is true)
 	Capabilities   *store.HostCapabilities `json:"capabilities,omitempty"`
+	Diagnostics    *store.HostDiagnostics  `json:"diagnostics,omitempty"`
 	JumpHostID     int64                   `json:"jump_host_id,omitempty"`
 	JumpHostName   string                  `json:"jump_host_name,omitempty"`
 	probeStartedAt time.Time
@@ -243,8 +244,20 @@ func (s *Server) apiTestHost(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
 		return
 	}
-	if c.OK && c.Capabilities != nil && b.ID != 0 {
-		s.maybeCacheHostCapabilities(ctx, currentUser(r).ID, b.ID, form, c.Capabilities, c.probeStartedAt)
+	if c.OK && c.Capabilities != nil {
+		if b.ID != 0 {
+			s.maybeCacheHostCapabilities(ctx, currentUser(r).ID, b.ID, form, c.Capabilities, c.probeStartedAt)
+		}
+		var cs store.CorraldHostSummary
+		var hasRow bool
+		if b.ID != 0 {
+			if states, serr := s.store.ListCorraldHostStates(ctx, currentUser(r).ID); serr == nil {
+				cs, hasRow = states[b.ID]
+			}
+		}
+		formWithCaps := *form
+		formWithCaps.Capabilities = c.Capabilities
+		c.Diagnostics = s.buildHostDiagnostics(&formWithCaps, cs, hasRow)
 	}
 	s.audit(r, "host.test", hostTarget(form), checkDetail(b.ID, c))
 	writeJSON(w, http.StatusOK, c)

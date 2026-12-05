@@ -3,7 +3,7 @@ import { DRAFTS_EVENT, hasAgentDraft } from './drafts'
 import { createContext, Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { Activity, ArrowDown, History, ArrowDownAZ, ArrowUp, ArrowUpDown, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Command, Copy, Cpu, Download, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, PencilLine, GitBranch, GitFork, Hand, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageCircleQuestion, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareTerminal, Target, TextCursorInput, TriangleAlert, WifiOff, X } from 'lucide-react'
-import { t, getLang, relTime, type I18nKey } from '../i18n'
+import { t, getLang, hasKey, relTime, type I18nKey } from '../i18n'
 import { api } from '../api'
 import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/Settings'
@@ -15,6 +15,7 @@ import { resolvePaneHeader } from './agentTabPolicy'
 import { agentStatusMark, buildWorkItems, conversationRunningItems, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, isHostTitleCut, parentChildCounts, parentToggleLabels, resolveAgentBgTasks, resolveBgCmdPanel, shouldKeepBgSheetOpen, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
 import { bgTaskState, formatBgTaskTime, formatBgTaskTipTime } from './bgTaskFormat'
 import { copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
+import { AppLink } from '../components/AppLink'
 import { setSuppressedAlertTargets } from '../components/inPageAlertSuppress'
 import { useCorraldSideBanner } from '../components/CorraldHintBanner'
 import { saveFile } from '../saveFile'
@@ -48,6 +49,7 @@ import { AgentIcon, AgentIconBadge, ModelGlyph } from './agentIcons'
 import { matchQuery } from './agents'
 import { callOut, keptEntries } from './conversation'
 import { convoNoneCopy, shouldHideConvoNoneForAsk } from './convoLocateState'
+import { diagIssueKey, diagReasonKey, hostDiagnosticsHref, type ConvoDiagHint } from './hostDiagnostics'
 import { collectWaitingAlertTargets, selectWaitingConfirmedChildren } from './waitingSubagents'
 import { WaitingSubagentsBar } from './WaitingSubagentsBar'
 import { computeCompactStripsBudget, hasVisibleTasks, shouldCompactDockStrips } from './dockStripsPolicy'
@@ -412,6 +414,7 @@ export function ConversationView({
   starting,
   sendError,
   onClearSendError,
+  diagHint,
 }: {
   convo: Convo
   agent: ConvoAgent | null
@@ -447,6 +450,7 @@ export function ConversationView({
   composer?: ReactNode // (the terminal's composer, while it is open)
   sendError?: string // persistent send refusal shown above the composer until dismissed or retried
   onClearSendError?: () => void
+  diagHint?: ConvoDiagHint | null
   onSendNow?: () => void // (messages wait to be taken in: Claude Code's "send now")
   sendNow?: string // what became of the last "send now", to say
   sendNowKey?: string // active keyboard shortcut for "send now" (omitted on touch devices)
@@ -1981,11 +1985,26 @@ export function ConversationView({
       body = null
     } else {
       const noneCopy = convoNoneCopy(convo.reason, agent, convo.bind?.agent)
+      const diagTextKey =
+        diagHint?.code && diagHint.textKind
+          ? diagHint.textKind === 'reason'
+            ? diagReasonKey(diagHint.code)
+            : diagIssueKey(diagHint.code)
+          : ''
+      const diagReasonText = diagTextKey && hasKey(diagTextKey) ? t(diagTextKey as I18nKey, diagHint?.params) : ''
       body = (
         <div className="convo-state">
           <p role={convo.reason === 'locating' ? 'status' : undefined}>
             {t(noneCopy.key, noneCopy.params)}
           </p>
+          {(convo.reason === 'unsupported' || convo.reason === 'no_reader') && diagHint && (
+            <p className="convo-diag-hint">
+              {diagReasonText && <span>{t('hostDiag.convoReasonLine', { reason: diagReasonText })}</span>}
+              <AppLink className="convo-diag-link" href={hostDiagnosticsHref(diagHint.hostId)}>
+                {t('hostDiag.viewLink')}
+              </AppLink>
+            </p>
+          )}
           <button type="button" className="btn btn-ghost" onClick={onShowTerminal}>{t('convo.showTerminal')}</button>
           {convo.reason === 'no_log' && pending.length > 0 && <div className="convo-state-pending">{pendingList}</div>}
         </div>

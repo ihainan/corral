@@ -1,10 +1,12 @@
 import { useEffect, useState, type SyntheticEvent } from 'react'
-import { Check, Copy, Download, KeyRound, Layers, PlugZap, RotateCw, Settings2, Terminal } from 'lucide-react'
-import { api, type HerdrInstallStatus, type Host, type HostCapabilities } from '../api'
-import { relTime, t } from '../i18n'
+import { Check, ChevronRight, Copy, Download, KeyRound, Layers, PlugZap, RotateCw, Settings2, Stethoscope, Terminal } from 'lucide-react'
+import { api, type HerdrInstallStatus, type Host, type HostCapabilities, type HostDiagnostics } from '../api'
+import { hasKey, relTime, t, type I18nKey } from '../i18n'
 import { navigate } from '../router'
 import { usePrefs } from '../prefs'
+import { AppLink } from './AppLink'
 import { copyText, Dialog, useToast } from './ui'
+import { diagIssueKey, diagSummaryCounts, hostDiagnosticsHref } from '../terminal/hostDiagnostics'
 import { CorraldSection } from './CorraldSection'
 import { HerdrInstallDialog } from './HerdrInstallDialog'
 import {
@@ -342,11 +344,23 @@ export function AccessTierDetails({
           </li>
         ))}
       </ul>
-      {ctx.hostId && !ctx.installHintsMuted && items.some((i) => i.action === 'install_herdr' || i.action === 'install_mux') && (
+      {ctx.hostId && (
         <div className="access-tier-foot">
-          <button type="button" className="link-btn access-tier-mute" disabled={muting} onClick={() => void muteHost()}>
-            {t('access.act.muteHost')}
+          <button
+            type="button"
+            className="link-btn access-tier-diag-link"
+            onClick={() => {
+              onActionDone?.()
+              navigate(hostDiagnosticsHref(ctx.hostId!))
+            }}
+          >
+            {t('hostDiag.viewLink')}
           </button>
+          {!ctx.installHintsMuted && items.some((i) => i.action === 'install_herdr' || i.action === 'install_mux') && (
+            <button type="button" className="link-btn access-tier-mute" disabled={muting} onClick={() => void muteHost()}>
+              {t('access.act.muteHost')}
+            </button>
+          )}
         </div>
       )}
     </div>
@@ -383,6 +397,7 @@ export function HostCapabilitiesSection({
   auth,
   credentialUnreadable,
   caps,
+  diagnostics,
   corraldRunning,
   onCorraldRunningChange,
   installHintsMuted,
@@ -399,6 +414,7 @@ export function HostCapabilitiesSection({
   auth: 'password' | 'key' | 'ask'
   credentialUnreadable?: boolean
   caps: HostCapabilities | null
+  diagnostics?: HostDiagnostics | null
   corraldRunning: boolean
   onCorraldRunningChange: (running: boolean) => void
   installHintsMuted: boolean
@@ -569,6 +585,32 @@ export function HostCapabilitiesSection({
             })()}
           </div>
         </div>
+
+        {editing && hostId !== undefined && (() => {
+          const counts = diagSummaryCounts(diagnostics)
+          const pi = diagnostics?.primary_issue
+          const piKey = pi ? diagIssueKey(pi.code) : ''
+          const subText =
+            pi && hasKey(piKey)
+              ? t(piKey as I18nKey, pi.params)
+              : counts.total > 0 && caps?.checked_at
+                ? t('hostDiag.entrySubReady', { available: counts.available, total: counts.total })
+                : t('hostDiag.entrySubUnchecked')
+          return (
+            <div className="host-caps-row is-nav">
+              <AppLink className="host-caps-diag-row" href={hostDiagnosticsHref(hostId)}>
+                <span className="host-caps-diag-icon" aria-hidden="true">
+                  <Stethoscope size={16} />
+                </span>
+                <span className="host-caps-diag-text">
+                  <span className="host-caps-diag-title">{t('hostDiag.title')}</span>
+                  <span className="host-caps-diag-sub">{subText}</span>
+                </span>
+                <ChevronRight size={16} className="host-caps-diag-chev" aria-hidden="true" />
+              </AppLink>
+            </div>
+          )
+        })()}
 
         {showHerdrAction && (
           <div className="host-caps-row">
