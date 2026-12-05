@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ihainan/corral/internal/store"
+	"github.com/ihainan/corral/internal/term"
 	"github.com/ihainan/corral/internal/testutil"
 )
 
@@ -618,6 +619,75 @@ func TestEndSessionConfirmationStatus(t *testing.T) {
 				t.Fatalf("status = %v, want %q (body: %s)", got, tc.wantStatus, endResp.Body)
 			}
 		})
+	}
+}
+
+func TestEndSessionUserTmuxAndHerdrWSReason(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	h := newHarness(t)
+	admin := h.admin()
+	bob := h.member(admin, "bob")
+	fx := fakeMuxEndHost(t, h, bob)
+
+	// Bob opens tmux "work" and herdr "lab".
+	r := bob.do("POST", "/api/sessions", map[string]any{
+		"host_id": fx.hostID,
+		"open":    map[string]any{"kind": "tmux", "name": "work"},
+	})
+	mustStatus(t, r, 201, "bob open tmux")
+	tmuxSID := r.json()["id"].(string)
+
+	// Ensure the fake tmux attached PID is discoverable under tmux-$7.pid so
+	// `tmux kill-session -t $7` kills the attached process during waitForRemoteExit
+	// (exercising remote exit while pendingCloseReason is set).
+	eventually(t, "fake tmux pid recorded", func() bool {
+		matches, _ := filepath.Glob(filepath.Join(fx.attached, "tmux-*.pid"))
+		if len(matches) == 0 {
+			return false
+		}
+		pidBytes, err := os.ReadFile(matches[0])
+		if err != nil || len(strings.TrimSpace(string(pidBytes))) == 0 {
+			return false
+		}
+		target := filepath.Join(fx.attached, "tmux-$7.pid")
+		if matches[0] != target {
+			_ = os.WriteFile(target, pidBytes, 0o600)
+		}
+		return true
+	})
+
+	r = bob.do("POST", "/api/sessions", map[string]any{
+		"host_id": fx.hostID,
+		"open":    map[string]any{"kind": "herdr", "name": "lab"},
+	})
+	mustStatus(t, r, 201, "bob open herdr")
+	herdrSID := r.json()["id"].(string)
+
+	tmuxConn := bob.dialWS(t, "/api/sessions/"+tmuxSID+"/ws")
+	herdrConn := bob.dialWS(t, "/api/sessions/"+herdrSID+"/ws")
+
+	tmuxResp := bob.do("POST", "/api/sessions/"+tmuxSID+"/end", nil)
+	mustStatus(t, tmuxResp, 200, "user end tmux")
+	if got := tmuxResp.json()["status"]; got != "ended" {
+		t.Fatalf("tmux end status = %v, want %q (body: %s)", got, "ended", tmuxResp.Body)
+	}
+	waitForLogContains(t, fx.logFile, "tmux kill-session -t $7")
+	st1 := readUntilState(t, tmuxConn, 5*time.Second)
+	if st1["state"] != term.StateClosed || st1["reason"] != term.ReasonUserClosed || st1["code"] != float64(0) {
+		t.Fatalf("tmux ws state = %v, want state=%q reason=%q code=0", st1, term.StateClosed, term.ReasonUserClosed)
+	}
+
+	herdrResp := bob.do("POST", "/api/sessions/"+herdrSID+"/end", nil)
+	mustStatus(t, herdrResp, 200, "user end herdr")
+	if got := herdrResp.json()["status"]; got != "ended" {
+		t.Fatalf("herdr end status = %v, want %q (body: %s)", got, "ended", herdrResp.Body)
+	}
+	waitForLogContains(t, fx.logFile, "herdr session=lab server stop")
+	st2 := readUntilState(t, herdrConn, 5*time.Second)
+	if st2["state"] != term.StateClosed || st2["reason"] != term.ReasonUserClosed || st2["code"] != float64(0) {
+		t.Fatalf("herdr ws state = %v, want state=%q reason=%q code=0", st2, term.StateClosed, term.ReasonUserClosed)
 	}
 }
 

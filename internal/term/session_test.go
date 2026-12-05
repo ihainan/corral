@@ -154,3 +154,81 @@ func TestRoomyHoldsAndPutsBack(t *testing.T) {
 	}
 	back()
 }
+
+func TestPendingCloseReasonOverridesRemoteExit(t *testing.T) {
+	cases := []struct {
+		name       string
+		pending    string
+		endState   string
+		endCode    int
+		endReason  string
+		wantState  string
+		wantCode   int
+		wantReason string
+	}{
+		{
+			name:       "remote_sigterm_becomes_admin_closed",
+			pending:    ReasonAdminEnded,
+			endState:   StateExited,
+			endCode:    143,
+			endReason:  "",
+			wantState:  StateClosed,
+			wantCode:   0,
+			wantReason: ReasonAdminEnded,
+		},
+		{
+			name:       "remote_zero_exit_becomes_user_closed",
+			pending:    ReasonUserClosed,
+			endState:   StateExited,
+			endCode:    0,
+			endReason:  "",
+			wantState:  StateClosed,
+			wantCode:   0,
+			wantReason: ReasonUserClosed,
+		},
+		{
+			name:       "remote_drop_becomes_user_closed",
+			pending:    ReasonUserClosed,
+			endState:   StateLost,
+			endCode:    -1,
+			endReason:  "connection lost",
+			wantState:  StateClosed,
+			wantCode:   0,
+			wantReason: ReasonUserClosed,
+		},
+		{
+			name:       "explicit_shutdown_close_preserved",
+			pending:    ReasonUserClosed,
+			endState:   StateClosed,
+			endCode:    0,
+			endReason:  ReasonShutdown,
+			wantState:  StateClosed,
+			wantCode:   0,
+			wantReason: ReasonShutdown,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := sizedSession(&fakePTY{size: [2]int{80, 24}})
+			sub, _, _, _, _, err := s.Attach(0, false)
+			if err != nil {
+				t.Fatalf("Attach: %v", err)
+			}
+			s.SetPendingCloseReason(tc.pending)
+			s.end(tc.endState, tc.endCode, tc.endReason)
+
+			select {
+			case ev := <-sub.Events:
+				if ev.State != tc.wantState || ev.ExitCode != tc.wantCode || ev.Reason != tc.wantReason {
+					t.Fatalf("event = %+v, want state=%q code=%d reason=%q", ev, tc.wantState, tc.wantCode, tc.wantReason)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("timed out waiting for close event")
+			}
+			snap := s.Snapshot()
+			if snap.State != tc.wantState || snap.Reason != tc.wantReason {
+				t.Fatalf("snapshot = %+v, want state=%q reason=%q", snap, tc.wantState, tc.wantReason)
+			}
+		})
+	}
+}
