@@ -33,10 +33,12 @@ import { noteSessions, noteVisibleHosts, sessionAgents, waitingAgents } from '..
 import { onPushAgents, watchPushHosts } from '../terminal/pushEvents'
 import { createAgentsHintCoalescer, createSerializedRefresher, type SerializedRefresher } from '../terminal/pushEventsLogic'
 import { sessionWhich } from '../terminal/sessionName'
+import { sessionClosePolicy } from '../terminal/endSessionPolicy'
 import { local } from '../storage'
 import { usePrefs } from '../prefs'
 import { useCoarse } from '../workbench'
 import {
+  buildCloseSessionConfirmSub,
   buildCloseSessionConfirmTitle,
   buildHostRowMeta,
   buildSessionRowModel,
@@ -241,19 +243,24 @@ export function HostsPage() {
     .filter((s) => s.state === 'running')
     .sort((a, b) => Number(waitingIn(b) > 0) - Number(waitingIn(a) > 0) || a.created_at - b.created_at)
 
-  const closeSession = (s: SessionInfo, label: string, returnFocus?: () => HTMLElement | null) =>
+  const closeSession = (s: SessionInfo, label: string, returnFocus?: () => HTMLElement | null) => {
+    const pol = sessionClosePolicy(s)
+    const tr = (k: string, p?: Record<string, string | number>) => t(k as Parameters<typeof t>[0], p)
     setConfirm(
       <Confirm
         title={buildCloseSessionConfirmTitle({
-          hostName: s.host_name,
           label,
-          startedWhen: relTime(s.created_at),
-          sessionId: s.id,
-          tr: (k, p) => t(k as Parameters<typeof t>[0], p),
+          disconnectOnly: pol.disconnectOnly,
+          tr,
         })}
-        body={t('hosts.closeSessionConfirm')}
-        confirm={t('hosts.closeSession')}
-        danger
+        sub={buildCloseSessionConfirmSub({
+          hostName: s.host_name,
+          startedWhen: relTime(s.created_at),
+          tr,
+        })}
+        body={t(pol.bodyKey)}
+        confirm={t(pol.actionKey)}
+        danger={pol.danger}
         returnFocus={resolveReturnFocus(returnFocus)}
         onClose={() => setConfirm(null)}
         onConfirm={async () => {
@@ -262,6 +269,7 @@ export function HostsPage() {
         }}
       />,
     )
+  }
   const deleteHost = (h: Host, returnFocus?: () => HTMLElement | null) =>
     setConfirm(
       <DeleteHostAlert
@@ -776,6 +784,7 @@ function SessionRow(props: {
   const isDraggingActive = dragging && swipeDragging && dragOffset !== null
   const effectiveOffset = isDraggingActive ? dragOffset : swipeOpen ? -SWIPE_ACTION_W : 0
 
+  const closePol = sessionClosePolicy(s)
   const sessionMenuItems: MenuItem[] = [
     {
       label: t('hosts.open'),
@@ -784,9 +793,9 @@ function SessionRow(props: {
       onSelect: () => navigate('/t/' + s.id),
     },
     {
-      label: t('hosts.closeSession'),
-      icon: <Trash2 size={16} />,
-      danger: true,
+      label: t(closePol.actionKey),
+      icon: closePol.disconnectOnly ? <X size={16} /> : <Trash2 size={16} />,
+      danger: closePol.danger,
       separator: true,
       onSelect: () => onClose(model.confirmLabel, getTrigger),
     },
@@ -806,15 +815,17 @@ function SessionRow(props: {
       <div className="hosts-swipe-actions" aria-hidden={!swipeOpen || undefined}>
         <button
           type="button"
-          className="hosts-swipe-end"
+          className={closePol.disconnectOnly ? 'hosts-swipe-end hosts-swipe-disconnect' : 'hosts-swipe-end'}
           tabIndex={swipeOpen ? 0 : -1}
-          aria-label={t('hosts.closeNamed', { name: `${s.host_name}：${model.confirmLabel}` })}
+          aria-label={t(closePol.disconnectOnly ? 'hosts.disconnectNamed' : 'hosts.closeNamed', {
+            name: `${s.host_name}：${model.confirmLabel}`,
+          })}
           onClick={() => {
             onSwipeOpen(null)
             onClose(model.confirmLabel, () => getHit() ?? moreBtnRef.current)
           }}
         >
-          {t('hosts.closeSession')}
+          {t(closePol.actionKey)}
         </button>
       </div>
       <div

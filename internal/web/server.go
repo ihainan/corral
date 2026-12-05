@@ -113,6 +113,7 @@ type Server struct {
 	speechAdminClient        *http.Client // test hook; nil uses speechAdminDefaultClient
 	speechAdminClientOnce    sync.Once
 	speechAdminDefaultClient *http.Client
+	stopConfirmWait          time.Duration // wait window to confirm detached remote stop exit; <=0 defaults to 2s
 	speechNowFn              func() time.Time // optional test clock for daily speech quota date
 	beforeSpeechKeepKeySave  func()           // optional test hook called right before SaveSpeechConfigKeepKey
 	beforeTranslateKeepKey   func()           // optional test hook called right before SaveTranslateConfigKeepKey
@@ -367,6 +368,7 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /api/events/ws", SignedIn, s.apiEventsSocket)
 	s.handle("PUT /api/sessions/{id}/preview", SignedIn, s.apiPutPreview)
 	s.handle("GET /api/sessions/{id}/preview", SignedIn, s.apiGetPreview)
+	s.handle("GET /api/sessions/{id}/scrollback", SignedIn, s.apiSessionScrollback)
 	s.handle("POST /api/sessions/{id}/upload", SignedIn, s.apiUpload)
 	s.handle("POST /api/sessions/{id}/herdr", SignedIn, s.apiHerdrAction)
 	s.handle("POST /api/sessions/{id}/herdr/lineage", SignedIn, s.apiHerdrLineage)

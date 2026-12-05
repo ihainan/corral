@@ -776,6 +776,31 @@ func remoteSessionAlreadyGone(persistence string, out []byte) bool {
 	}
 }
 
+func (s *Server) stopWaitDuration() time.Duration {
+	if s.stopConfirmWait > 0 {
+		return s.stopConfirmWait
+	}
+	return 2 * time.Second
+}
+
+// waitForRemoteExit waits up to wait for a detached delayed stop command to
+// cause the attached remote terminal process to exit cleanly.
+func waitForRemoteExit(ctx context.Context, sess *term.Session, wait time.Duration) bool {
+	if wait <= 0 {
+		return sess.State() == term.StateExited
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-sess.Finished():
+		return sess.State() == term.StateExited
+	case <-timer.C:
+		return false
+	case <-ctx.Done():
+		return sess.State() == term.StateExited
+	}
+}
+
 type endSessionOpts struct {
 	auditAction string
 	extraAudit  map[string]any
@@ -870,7 +895,7 @@ func (s *Server) endSession(w http.ResponseWriter, r *http.Request, sess *term.S
 						if xe.Status == 11 || out == "missing" {
 							opts.closeLocal()
 							auditEnd(muxName, "gone", "")
-							writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+							writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "ended"})
 							return
 						}
 					}
@@ -887,7 +912,7 @@ func (s *Server) endSession(w http.ResponseWriter, r *http.Request, sess *term.S
 				if !tmuxSessionIDRE.MatchString(resolvedID) {
 					opts.closeLocal()
 					auditEnd(muxName, "gone", "")
-					writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+					writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "ended"})
 					return
 				}
 				// The ID is normally bound on attach. If that failed, a session
@@ -914,7 +939,7 @@ func (s *Server) endSession(w http.ResponseWriter, r *http.Request, sess *term.S
 					case xe.Status == 11 || out == "missing":
 						opts.closeLocal()
 						auditEnd(muxName, "gone", "")
-						writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+						writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "ended"})
 						return
 					}
 				}
@@ -947,19 +972,26 @@ func (s *Server) endSession(w http.ResponseWriter, r *http.Request, sess *term.S
 				if errors.As(err, &xe) && remoteSessionAlreadyGone(store.PersistTmux, kRes.Out) {
 					opts.closeLocal()
 					auditEnd(muxName, "gone", "")
-					writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+					writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "ended"})
 					return
 				}
 				auditEnd(muxName, "failed", "end_failed")
 				writeError(w, http.StatusBadGateway, "end_failed", "could not end the session on the host")
 				return
 			}
+			confirmed := waitForRemoteExit(ctx, sess, s.stopWaitDuration())
 			opts.closeLocal()
+			if confirmed {
+				auditEnd(muxName, "ok", "")
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "ended"})
+				return
+			}
 			// Because kill-session runs in a detached delayed subshell so it
 			// survives SSH teardown of the attached terminal, its final exit
-			// code is not observed; record "dispatched" rather than "ok".
+			// code is not observed if it does not finish within the wait window;
+			// record and return "dispatched" rather than "ended".
 			auditEnd(muxName, "dispatched", "")
-			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "dispatched"})
 		})
 		switch {
 		case errors.Is(err, errGateBusy):
@@ -1046,7 +1078,7 @@ func (s *Server) endSession(w http.ResponseWriter, r *http.Request, sess *term.S
 				if errors.As(serr, &xe) && remoteSessionAlreadyGone(store.PersistHerdr, sRes.Out) {
 					opts.closeLocal()
 					auditEnd(auditName, "gone", "")
-					writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+					writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "ended"})
 					return
 				}
 				auditEnd(auditName, "failed", "end_failed")
@@ -1055,7 +1087,7 @@ func (s *Server) endSession(w http.ResponseWriter, r *http.Request, sess *term.S
 			}
 			opts.closeLocal()
 			auditEnd(auditName, "ok", "")
-			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "ended"})
 			return
 		}
 
@@ -1074,24 +1106,30 @@ func (s *Server) endSession(w http.ResponseWriter, r *http.Request, sess *term.S
 			if errors.As(err, &xe) && remoteSessionAlreadyGone(store.PersistHerdr, res.Out) {
 				opts.closeLocal()
 				auditEnd(auditName, "gone", "")
-				writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "ended"})
 				return
 			}
 			auditEnd(auditName, "failed", "end_failed")
 			writeError(w, http.StatusBadGateway, "end_failed", "could not end the session on the host")
 			return
 		}
+		confirmed := waitForRemoteExit(ctx, sess, s.stopWaitDuration())
 		opts.closeLocal()
-		// Detached delayed stop does not report final exit status back to the
-		// gateway; record "dispatched" rather than "ok".
+		if confirmed {
+			auditEnd(auditName, "ok", "")
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "ended"})
+			return
+		}
+		// Detached delayed stop did not confirm remote exit within the wait
+		// window; record and return "dispatched" rather than "ended".
 		auditEnd(auditName, "dispatched", "")
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "dispatched"})
 
 	default:
 		auditEnd("", "requested", "")
 		opts.closeLocal()
 		auditEnd("", "ok", "")
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "ended"})
 	}
 }
 
@@ -1425,6 +1463,57 @@ func (s *Server) apiGetPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, p)
+}
+
+const tmuxScrollbackMaxBytes = 1 << 20
+
+// tmuxScrollbackCommand reads up to 3000 lines of scrollback history from the
+// active pane of the exact tmux session without modifying any tmux state.
+// Fixed script; validated session name is shell-quoted as $1.
+func tmuxScrollbackCommand(name string) string {
+	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+		`unset TMUX TMUX_PANE; ` +
+		`command -v tmux >/dev/null 2>&1 || exit 127; ` +
+		`exec tmux -u capture-pane -p -J -S -3000 -t "=$1:"`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name)
+}
+
+// GET /api/sessions/{id}/scrollback
+// Returns the full tmux pane scrollback text for the owner's running tmux
+// session so "Select text" can inspect output above the current viewport.
+func (s *Server) apiSessionScrollback(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	sess, err := s.terms.Get(u.ID, r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "no such session")
+		return
+	}
+	if sess.State() != term.StateRunning {
+		writeError(w, http.StatusConflict, "ended", "the session has ended")
+		return
+	}
+	persistence, muxName := sess.MuxSnapshot()
+	if persistence != store.PersistTmux || !tmuxNameRE.MatchString(muxName) {
+		writeError(w, http.StatusBadRequest, "not_tmux", "scrollback capture is only available for tmux sessions")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	res, err := sshx.Exec(ctx, sess.Client(), tmuxScrollbackCommand(muxName), tmuxScrollbackMaxBytes, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+	truncated := false
+	if err != nil {
+		if errors.Is(err, sshx.ErrOutputTooLarge) {
+			truncated = true
+		} else if errors.Is(err, sshx.ErrBusy) {
+			writeError(w, http.StatusTooManyRequests, "busy", "the host is busy; try again in a moment")
+			return
+		} else {
+			writeError(w, http.StatusBadGateway, "scrollback_failed", "could not read tmux scrollback")
+			return
+		}
+	}
+	text := strings.TrimRight(strings.ReplaceAll(string(res.Out), "\r\n", "\n"), "\n")
+	writeJSON(w, http.StatusOK, map[string]any{"text": text, "truncated": truncated})
 }
 
 // cleanPreview checks the size of a preview and turns control characters

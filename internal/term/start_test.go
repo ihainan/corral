@@ -330,3 +330,28 @@ func TestMuxProbeBoundsByBytesAndTime(t *testing.T) {
 		}
 	})
 }
+
+// Item 001: Corral enables tmux mouse support strictly per-session (never -g)
+// so wheel and touch scrolling enter tmux copy-mode instead of sending Up/Down
+// arrow keys to the shell prompt.
+func TestTmuxStartCommandsEnableSessionMouse(t *testing.T) {
+	cases := []struct {
+		name string
+		cmd  string
+		want string
+	}{
+		{"attach_or_create", TmuxCommand("work"), `new-session -A -s "$1" \; set-option -t "=$1:" -q mouse on`},
+		{"new_only", TmuxNewCommand("work"), `new-session -s "$1" \; set-option -t "=$1:" -q mouse on`},
+		{"attach_only", TmuxAttachCommand("work"), `attach-session -t "=$1" \; set-option -t "=$1:" -q mouse on`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !strings.Contains(tc.cmd, tc.want) {
+				t.Fatalf("command missing per-session mouse option:\ngot:  %s\nwant: %s", tc.cmd, tc.want)
+			}
+			if strings.Contains(tc.cmd, "set-option -g") || strings.Contains(tc.cmd, "set-option -gq") {
+				t.Fatalf("command must not modify global tmux config: %s", tc.cmd)
+			}
+		})
+	}
+}

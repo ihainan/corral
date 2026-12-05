@@ -584,7 +584,7 @@ func tmuxStartCommand(name, nonce string) string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
 		`if command -v tmux >/dev/null 2>&1; then ` +
 		`[ -n "$2" ] && printf '\033]777;corral-mux-ok;%s\007' "$2"; ` +
-		`exec tmux -u new-session -A -s "$1"; ` +
+		`exec tmux -u new-session -A -s "$1" \; set-option -t "=$1:" -q mouse on; ` +
 		`else printf '\r\n[corral] 这台主机未安装 tmux，已改用普通终端。(tmux is not installed on this host; starting a plain shell.)\r\n'; ` +
 		`[ -n "$2" ] && printf '\033]777;corral-fallback;%s\007' "$2"; ` +
 		`exec "${SHELL:-/bin/sh}" -l; fi`
@@ -597,7 +597,7 @@ func tmuxStartCommand(name, nonce string) string {
 // variable part is the validated, quoted session name.
 func TmuxAttachCommand(name string) string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
-		`command -v tmux >/dev/null 2>&1 || exit 127; exec tmux -u attach-session -t "=$1"`
+		`command -v tmux >/dev/null 2>&1 || exit 127; exec tmux -u attach-session -t "=$1" \; set-option -t "=$1:" -q mouse on`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name)
 }
 
@@ -619,7 +619,7 @@ func tmuxNewStartCommand(name, nonce string) string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
 		`if command -v tmux >/dev/null 2>&1; then ` +
 		`[ -n "$2" ] && printf '\033]777;corral-mux-ok;%s\007' "$2"; ` +
-		`exec tmux -u new-session -s "$1"; ` +
+		`exec tmux -u new-session -s "$1" \; set-option -t "=$1:" -q mouse on; ` +
 		`else printf '\r\n[corral] 这台主机未安装 tmux，已改用普通终端。(tmux is not installed on this host; starting a plain shell.)\r\n'; ` +
 		`[ -n "$2" ] && printf '\033]777;corral-fallback;%s\007' "$2"; ` +
 		`exec "${SHELL:-/bin/sh}" -l; fi`

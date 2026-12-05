@@ -179,6 +179,10 @@ case "$cmd" in
     printf 'attached\n'
     while true; do sleep 1; done
     ;;
+  capture-pane)
+    printf 'scrollback-line-1\nscrollback-line-2\ncurrent-screen\n\n'
+    exit 0
+    ;;
   *)
     exit 0
     ;;
@@ -558,5 +562,115 @@ func TestEndSessionNotConnectedReturns409(t *testing.T) {
 	mustStatus(t, auditResp, 200, "audit list")
 	if strings.Contains(string(auditResp.Body), `"session.end"`) {
 		t.Fatalf("unexpected session.end audit entry for disconnected session: %s", auditResp.Body)
+	}
+}
+
+// Item 060: ending a herdr session distinguishes confirmed remote exit
+// (status="ended", audit="ok") from unconfirmed delayed stop dispatch
+// (status="dispatched", audit="dispatched").
+func TestEndSessionConfirmationStatus(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	cases := []struct {
+		name       string
+		open       map[string]any
+		wait       time.Duration
+		wantStatus string
+	}{
+		{
+			name:       "herdr_confirmed_exit",
+			open:       map[string]any{"kind": "herdr", "name": "lab"},
+			wait:       3 * time.Second,
+			wantStatus: "ended",
+		},
+		{
+			name:       "herdr_unconfirmed_dispatched",
+			open:       map[string]any{"kind": "herdr", "name": "lab"},
+			wait:       50 * time.Millisecond, // shorter than delayed stop's sleep 0.5
+			wantStatus: "dispatched",
+		},
+		{
+			name:       "plain_shell_immediate_ended",
+			open:       map[string]any{"kind": "shell"},
+			wait:       50 * time.Millisecond,
+			wantStatus: "ended",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.srv.stopConfirmWait = tc.wait
+			admin := h.admin()
+			fx := fakeMuxEndHost(t, h, admin)
+
+			r := admin.do("POST", "/api/sessions", map[string]any{
+				"host_id": fx.hostID,
+				"open":    tc.open,
+			})
+			mustStatus(t, r, 201, "open session")
+			sid := r.json()["id"].(string)
+
+			endResp := admin.do("POST", "/api/sessions/"+sid+"/end", nil)
+			mustStatus(t, endResp, 200, "end session")
+			got := endResp.json()["status"]
+			if got != tc.wantStatus {
+				t.Fatalf("status = %v, want %q (body: %s)", got, tc.wantStatus, endResp.Body)
+			}
+		})
+	}
+}
+
+// Item 001: GET /api/sessions/{id}/scrollback captures full tmux scrollback
+// history for the session owner and rejects non-owners and non-tmux sessions.
+func TestSessionScrollbackEndpoint(t *testing.T) {
+	cmd := tmuxScrollbackCommand("work")
+	if !strings.Contains(cmd, `capture-pane -p -J -S -3000 -t "=$1:"`) {
+		t.Fatalf("unexpected tmuxScrollbackCommand: %s", cmd)
+	}
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	h := newHarness(t)
+	admin := h.admin()
+	bob := h.member(admin, "bob")
+	fx := fakeMuxEndHost(t, h, admin)
+
+	r := admin.do("POST", "/api/sessions", map[string]any{
+		"host_id": fx.hostID,
+		"open":    map[string]any{"kind": "tmux", "name": "work"},
+	})
+	mustStatus(t, r, 201, "open tmux work")
+	tmuxSID := r.json()["id"].(string)
+
+	r = admin.do("POST", "/api/sessions", map[string]any{
+		"host_id": fx.hostID,
+		"open":    map[string]any{"kind": "shell"},
+	})
+	mustStatus(t, r, 201, "open plain shell")
+	shellSID := r.json()["id"].(string)
+
+	cases := []struct {
+		name     string
+		who      *client
+		sid      string
+		wantCode int
+		wantText string
+	}{
+		{"unauthenticated", &client{h: h}, tmuxSID, 401, ""},
+		{"non_owner", bob, tmuxSID, 404, ""},
+		{"plain_shell_rejected", admin, shellSID, 400, ""},
+		{"owner_tmux_ok", admin, tmuxSID, 200, "scrollback-line-1\nscrollback-line-2\ncurrent-screen"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := tc.who.do("GET", "/api/sessions/"+tc.sid+"/scrollback", nil)
+			mustStatus(t, resp, tc.wantCode, tc.name)
+			if tc.wantCode == 200 {
+				if got := resp.json()["text"]; got != tc.wantText {
+					t.Fatalf("text = %q, want %q", got, tc.wantText)
+				}
+			}
+		})
 	}
 }

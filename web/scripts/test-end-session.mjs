@@ -15,7 +15,17 @@ const i18nStubUrl = `data:text/javascript;base64,${Buffer.from("export const t =
 const snCode = transpile(sessionNameSrc).replace(/from\s+['"]\.\.\/i18n['"]/, `from '${i18nStubUrl}'`)
 const snUrl = `data:text/javascript;base64,${Buffer.from(snCode).toString('base64')}`
 const endCode = transpile(endPolicySrc).replace(/from\s+['"]\.\/sessionName['"]/, `from '${snUrl}'`)
-const { canEndRemoteSession, isDefaultHerdrSession, isNotConnectedEndError, knownRunningAgents, endSessionEndpoint, endSessionConfirmInfo } = await import(
+const {
+  canEndRemoteSession,
+  isDefaultHerdrSession,
+  isNotConnectedEndError,
+  knownRunningAgents,
+  sessionClosePolicy,
+  endRemoteSessionKeys,
+  adminEndSessionToastKey,
+  endSessionEndpoint,
+  endSessionConfirmInfo,
+} = await import(
   `data:text/javascript;base64,${Buffer.from(endCode).toString('base64')}`
 )
 const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
@@ -163,5 +173,33 @@ for (const key of [
 assert.ok(i18nSrc.includes('herdr 默认会话，其中所有工作区和智能体都会退出'), 'zh default herdr copy')
 assert.ok(i18nSrc.includes('default herdr session'), 'en default herdr copy')
 assert.ok(i18nSrc.includes('和主机的连接已断开，无法结束主机上的会话。'), 'zh not_connected copy')
+
+// 7. Disconnect vs end session policy (003) and dispatched toast key (060).
+assert.deepEqual(sessionClosePolicy({ persistence: 'tmux' }), {
+  disconnectOnly: true,
+  danger: false,
+  actionKey: 'term.disconnect',
+  titleKey: 'term.disconnectNamed',
+  bodyKey: 'term.disconnectConfirmTmux',
+})
+assert.deepEqual(sessionClosePolicy({ persistence: 'herdr' }), {
+  disconnectOnly: true,
+  danger: false,
+  actionKey: 'term.disconnect',
+  titleKey: 'term.disconnectNamed',
+  bodyKey: 'term.disconnectConfirmHerdr',
+})
+assert.deepEqual(sessionClosePolicy({ persistence: 'none' }), {
+  disconnectOnly: false,
+  danger: true,
+  actionKey: 'term.closeSession',
+  titleKey: 'hosts.closeSessionOf',
+  bodyKey: 'term.closePlainConfirm',
+})
+assert.equal(endRemoteSessionKeys('tmux').menuKey, 'tabs.menu.endTmux')
+assert.equal(endRemoteSessionKeys('herdr').menuKey, 'tabs.menu.stopHerdr')
+assert.equal(adminEndSessionToastKey('dispatched'), 'admin.sessions.endDispatched')
+assert.equal(adminEndSessionToastKey('ended'), 'admin.sessions.endDone')
+assert.equal(adminEndSessionToastKey(undefined), 'admin.sessions.endDone')
 
 console.log('end session policy tests: ok')
