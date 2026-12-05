@@ -10,7 +10,7 @@ import { openSettingsModal } from '../pages/Settings'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
 import { openPalette } from '../palette'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
-import { allChildrenByParent, asHeld, buildAgentGroups, childProgressOf, dayStart, FOLDED, foldAt, formatIdleFoldLabel, hasRunningBgWork, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, showMobileChildProgress, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
+import { asHeld, buildAgentGroups, dayStart, FOLDED, foldAt, formatIdleFoldLabel, hasRunningBgWork, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
 import { resolvePaneHeader } from './agentTabPolicy'
 import { agentStatusMark, buildWorkItems, conversationRunningItems, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, isHostTitleCut, parentChildCounts, parentToggleLabels, resolveAgentBgTasks, resolveBgCmdPanel, shouldKeepBgSheetOpen, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
 import { bgTaskState, formatBgTaskTime, formatBgTaskTipTime } from './bgTaskFormat'
@@ -6077,17 +6077,6 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
       for (const unsub of unsubs) unsub()
     }
   }, [])
-  // Track narrow phone viewport (< 760px) for parent row subagent progress badge.
-  const [narrowScreen, setNarrowScreen] = useState(() => (typeof window !== 'undefined' ? window.matchMedia('(max-width: 759.98px)').matches : false))
-  useEffect(() => {
-    if (typeof window === 'undefined') return
-    const mq = window.matchMedia('(max-width: 759.98px)')
-    const on = () => setNarrowScreen(mq.matches)
-    on()
-    mq.addEventListener('change', on)
-    return () => mq.removeEventListener('change', on)
-  }, [])
-  const showPhoneProgress = showMobileChildProgress(narrowScreen ? 390 : 820, flat)
   // Hover preview card for desktop pointers (replaces the raw multi-line OS title tooltip).
   // (Which have words typed and not sent: told by drafts.ts as one comes or goes.)
   const [, setDraftsSeen] = useState(0)
@@ -6173,9 +6162,6 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
   const hiddenBlocked = query.trim() ? rows.filter((r) => isLiveBlocked(r) && !foundKeys.has(r.key)) : []
   const inOrder = placed ? [...found].sort((a, b) => place(a) - place(b)) : found
   const groups = buildAgentGroups(inOrder.map(at), { ...orderOpts, allKeys: rows.map((r) => r.key) })
-  // Direct/descendant children per parent from all unfiltered rows, used on
-  // narrow (< 760px) phone lists so search filtering never alters parent progress.
-  const allKidsByParent = useMemo(() => (showPhoneProgress ? allChildrenByParent(rows) : new Map<string, ConvoListRow[]>()), [rows, showPhoneProgress])
   const showBar = rows.length > SEARCH_FROM || !!query || !!search || !!showSearch
   const showOrder = rows.length > 1
   // Up and Down from its search box go through the rows as they are shown, Return opens the one marked — the
@@ -6483,11 +6469,10 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
             </div>
           )
         }
-        const renderRow = (r: ConvoListRow, sub?: { counts: ParentChildCounts; count: number; collapsed: boolean; dot: string; onToggle: () => void }, progressKids?: ConvoListRow[]) => {
+        const renderRow = (r: ConvoListRow, sub?: { counts: ParentChildCounts; count: number; collapsed: boolean; dot: string; onToggle: () => void }) => {
           const isChild = r.nestDepth === 1
           const isNestedVisual = !!g.tree || isChild
           const { cliAgents, bgCmds, bgTasks: otherTasks } = splitRowTasks(r.tasks)
-          const liveCliCount = cliAgents.filter((a) => a.live !== false).length
           const hasBgWork = !!r.cmds || cliAgents.length > 0 || bgCmds.some((c) => c.live !== false) || (r.bgOverflow ?? 0) > 0
           // (Its state by one mark — shared with the top agent tabs via agentStatusMark.)
           const failed = r.status === 'done' && !r.bg ? r.failed : undefined
@@ -6517,17 +6502,11 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
           // (Words typed to it and not sent, it not in front: "Draft" where its time was, a pencil
           // before — as a chat app marks one; no more weight than its time had. Doc UI item 20, 11-26.)
           const drafted = !r.current && hasAgentDraft(r.key)
-          const mobileProgress = showPhoneProgress && !isChild ? childProgressOf(progressKids ?? [], liveCliCount) : null
           const subLabels = sub ? parentToggleLabels(sub.counts, sub.collapsed, t) : null
           const whenEl =
-            since || bgWords || drafted || mobileProgress || (!flat && mark) ? (
+            since || bgWords || drafted || (!flat && mark) ? (
               <span className="convo-list-when">
                 {!flat && mark && <span className={'convo-list-sdot is-' + mark} aria-hidden="true" />}
-                {mobileProgress && (
-                  <span className="convo-list-subprog">
-                    {t('convo.lineage.mobileProgress', { done: mobileProgress.done, total: mobileProgress.total })}
-                  </span>
-                )}
                 {/* (The words in their own span: a single-line row's menu button
                     takes their place on hover or focus, and its mark stays.) */}
                 {(bgWords || since || drafted) && (
@@ -6856,7 +6835,6 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
               i++
             }
             const allKids = childMap.get(r.key) ?? kidsInList
-            const progressKids = allKidsByParent.get(r.key)
             const { cliAgents, bgCmds } = splitRowTasks(r.tasks)
             const subCounts = parentChildCounts(r, kidsInList)
             const isParentCollapsed = !query.trim() && parentFolded.includes(r.key)
@@ -6884,7 +6862,6 @@ export function AgentList({ rows, menus, onPicked, placed, query: given, onQuery
                   subCounts.hasToggle
                     ? { counts: subCounts, count: subCounts.count, collapsed: isParentCollapsed, dot: subDot, onToggle: () => toggleParentFolded(r.key) }
                     : undefined,
-                  progressKids,
                 )}
                 {(visibleChildren.length > 0 || foldedIdleCount > 0 || canCollapseIdle) && (
                   <div className="convo-list-children">

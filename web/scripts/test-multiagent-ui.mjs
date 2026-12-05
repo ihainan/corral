@@ -28,14 +28,12 @@ const {
   toggleSubBatchExpanded,
 } = subMod
 const {
-  allChildrenByParent,
   buildAgentGroups,
-  childProgressOf,
   IDLE_CHILDREN_KEEP,
   idleFoldKey,
+  isChildCompleted,
   isFoldableIdleChild,
   listOrder,
-  showMobileChildProgress,
   splitIdleChildren,
   visibleNavEntries,
 } = orderMod
@@ -282,17 +280,10 @@ function row(partial) {
 }
 
 // =============================================================================
-// 4. Mobile (< 760px) flat-list parent progress badge
+// 4. No phone-only subagent progress badge (removed 12-05: its done/total
+//    counted folded, nested, and background CLI work, so it never matched the list)
 // =============================================================================
 {
-  assert.equal(showMobileChildProgress(390, true), true)
-  assert.equal(showMobileChildProgress(759, true), true)
-  assert.equal(showMobileChildProgress(760, true), false)
-  assert.equal(showMobileChildProgress(820, true), false)
-  assert.equal(showMobileChildProgress(1180, true), false)
-  assert.equal(showMobileChildProgress(1440, true), false)
-  assert.equal(showMobileChildProgress(390, false), false)
-
   const kids = [
     row({ key: 'k1', title: 'K1', status: 'done' }),
     row({ key: 'k2', title: 'K2', status: 'idle' }),
@@ -300,9 +291,7 @@ function row(partial) {
     row({ key: 'k4', title: 'K4', status: 'blocked' }),
     row({ key: 'k5', title: 'K5', status: 'done', failed: 'server_error' }),
   ]
-  assert.deepEqual(childProgressOf(kids, 0), { done: 2, total: 5 })
-  assert.deepEqual(childProgressOf(kids, 1), { done: 2, total: 6 })
-  assert.equal(childProgressOf([], 0), null)
+  assert.deepEqual(kids.map(isChildCompleted), [true, true, false, false, false])
 }
 
 // =============================================================================
@@ -370,11 +359,10 @@ function row(partial) {
     row({ key: 'c4', title: 'Delta', status: 'working', parentKey: 'p', createdAt: 4 }),
     row({ key: 'c5', title: 'Epsilon', status: 'working', parentKey: 'p', createdAt: 5 }),
   ]
-  const byParent = allChildrenByParent(fullRows)
-  assert.deepEqual(childProgressOf(byParent.get('p'), 0), { done: 3, total: 5 })
+  assert.equal(fullRows.filter(isChildCompleted).length, 4)
 
   const convoSrc = readFileSync(fileURLToPath(new URL('../src/terminal/Conversation.tsx', import.meta.url)), 'utf8')
-  assert.match(convoSrc, /const progressKids = allKidsByParent\.get\(r\.key\)/)
+  assert.doesNotMatch(convoSrc, /convo-list-subprog|mobileProgress|allKidsByParent/)
 }
 
 // fix10_no_duplicate_outer_header_on_pure_subagent_group
@@ -502,7 +490,7 @@ function row(partial) {
   assert.match(convoSrc, /useSubScan\(scanOf,\s*expanded\s*&&\s*hasRunningNative,\s*true\)/)
   assert.match(convoSrc, /const SIDE_IDLE_OPEN_KEY = 'corral\.convo\.idleOpen'/)
   assert.match(convoSrc, /data-row=\{foldRowKey\}/)
-  assert.match(css, /@media \(min-width: 760px\) \{\s*\.convo-list-subprog \{ display: none; \}\s*\}/)
+  assert.doesNotMatch(css, /convo-list-subprog/)
   assert.match(css, /\.convo-subbatch-head \{ min-height: 44px;/)
   assert.match(css, /\.convo-subbatch-row \{ min-height: 44px;/)
   assert.match(css, /\.convo-list-row\.is-child,\s*\.convo-list-row\.is-idle-fold \{ min-height: 44px;/)

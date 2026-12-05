@@ -11,7 +11,7 @@ const { outputText } = ts.transpileModule(src, {
 const mod = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
 const {
   buildAgentGroups,
-  childProgressOf,
+  isChildCompleted,
   isFoldableIdleChild,
   listOrder,
   normalizeProjectPath,
@@ -383,8 +383,9 @@ assert.equal(labels.get('~'), '~')
     row({ key: 'i2', title: 'Idle 2', status: 'idle', parentKey: 'p', createdAt: 30 }),
     row({ key: 'i3', title: 'Idle 3', status: 'idle', parentKey: 'p', createdAt: 40 }),
   ]
-  // Progress MUST NOT count readFailed as completed: 3 idle done out of 4 total.
-  assert.deepEqual(childProgressOf([readFailed, ...idleKids], 0), { done: 3, total: 4 })
+  // A read-failed child is never counted as finished.
+  assert.equal(isChildCompleted(readFailed), false)
+  assert.equal(idleKids.every(isChildCompleted), true)
   // Read failed child folds immediately with idle children (IDLE_CHILDREN_KEEP = 0) while preserving its failed count.
   assert.equal(isFoldableIdleChild(readFailed), true)
   const sp = splitIdleChildren([readFailed, ...idleKids], false)

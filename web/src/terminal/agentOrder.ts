@@ -683,66 +683,13 @@ export function splitIdleChildRows(
   }
 }
 
-// Mobile (< 760px) flat-list parent progress badge ("Subagents done/total").
-export const PHONE_PROGRESS_MAX_WIDTH = 759
-
-export interface ChildProgress {
-  done: number
-  total: number
-}
-
+// A subagent counted as finished: not waiting, not working, not failed.
 export function isChildCompleted(r: ConvoListRow): boolean {
   if (isLiveBlocked(r) || isStaleBlocked(r)) return false
   if (working(r) || hasRunningBgWork(r)) return false
   if (r.failed) return false
   const st = groupStatus(r)
   return st === 'done' || st === 'idle'
-}
-
-export function childProgressOf(children: readonly ConvoListRow[], cliRunningCount = 0): ChildProgress | null {
-  const total = children.length + cliRunningCount
-  if (total === 0) return null
-  let done = 0
-  for (const k of children) if (isChildCompleted(k)) done++
-  return { done, total }
-}
-
-export function showMobileChildProgress(viewportWidth: number, isFlat: boolean): boolean {
-  return isFlat && viewportWidth < 760
-}
-
-// Maps each root parent key to all of its live descendants from the full
-// unfiltered row list (so mobile progress badges always reflect true completion
-// counts regardless of search filtering or sidebarNestChildren).
-export function allChildrenByParent(rows: readonly ConvoListRow[]): Map<string, ConvoListRow[]> {
-  const map = new Map<string, ConvoListRow[]>()
-  const byKey = new Map<string, ConvoListRow>()
-  for (const r of rows) byKey.set(r.key, r)
-  for (const r of rows) {
-    if (!r.parentKey || r.parentKey === r.key) continue
-    let cur: string | undefined = r.parentKey
-    let root: string | undefined
-    const seen = new Set<string>([r.key])
-    let steps = 0
-    while (cur && steps < 16) {
-      if (seen.has(cur)) {
-        root = undefined
-        break
-      }
-      seen.add(cur)
-      const p = byKey.get(cur)
-      if (!p) break
-      root = p.key
-      cur = p.parentKey
-      steps++
-    }
-    if (root) {
-      const list = map.get(root) ?? []
-      list.push(r)
-      map.set(root, list)
-    }
-  }
-  return map
 }
 
 // A group's rows in their order: the latest to change first (those waiting
