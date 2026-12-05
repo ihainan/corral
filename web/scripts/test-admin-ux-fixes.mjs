@@ -57,7 +57,7 @@ const adminSysSrc = readFileSync(fileURLToPath(new URL('../src/pages/AdminSystem
     mux_session: '',
   })
   assert.ok(herdrDef.title.includes('herdr 默认会话'))
-  assert.ok(herdrDef.body.includes('同一主机账号下的其他 Corral 用户也会受影响') && herdrDef.body.includes('其中的程序都会退出，无法恢复'))
+  assert.ok(herdrDef.body.includes('同一主机账户下的其他 Corral 用户也会受影响') && herdrDef.body.includes('其中的程序都会退出，无法恢复'))
   assert.equal(herdrDef.confirmLabel, '停止 herdr 会话')
   assert.equal(pageText.adminSessionModeText({ persistence: 'herdr', mux_session: '' }), 'herdr（默认）')
   assert.equal(pageText.adminSessionModeText({ persistence: 'herdr', mux_session: 'default' }), 'herdr（默认）')
@@ -69,7 +69,7 @@ const adminSysSrc = readFileSync(fileURLToPath(new URL('../src/pages/AdminSystem
     mux_session: 'lab',
   })
   assert.ok(herdrNamed.title.includes('lab') && herdrNamed.body.includes('lab'))
-  assert.ok(!herdrNamed.body.includes('同一主机账号下的其他 Corral 用户也会受影响'))
+  assert.ok(!herdrNamed.body.includes('同一主机账户下的其他 Corral 用户也会受影响'))
   assert.equal(herdrNamed.confirmLabel, '停止 herdr 会话')
   assert.equal(pageText.adminSessionModeText({ persistence: 'herdr', mux_session: 'lab' }), 'herdr · lab')
 

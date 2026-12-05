@@ -9,7 +9,7 @@ import { openTerminalLink } from '../components/AppLink'
 import { WebglAddon } from '@xterm/addon-webgl'
 import { ArrowUp, Bot, Check, ChevronDown, ChevronLeft, CircleDot, CircleStop, Clipboard, Code2, Copy, CornerDownLeft, Eye, FolderOpen, Globe, History, ImagePlus, MessageCircleReply, MessagesSquare, MoreVertical, Minus, Palette, Paperclip, Plus, TextCursorInput, TextSelect, Keyboard as KeyboardIcon, Power, RotateCw, Server, SquarePen, X } from 'lucide-react'
 import { api, ApiError, choiceOf, errorText, uploadFile, type HerdrAgent, type HerdrSummary, type Host, type OpenChoice, type SessionInfo, type TmuxSummary, probeBootstrap } from '../api'
-import { relTime, t } from '../i18n'
+import { joinClause, relTime, t } from '../i18n'
 import { navigate, onNavigate } from '../router'
 import { getPrefs, prefsConfirmed, setChromeColor, setPrefs, termScheme, usePrefs } from '../prefs'
 import { local } from '../storage'
@@ -3260,7 +3260,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
             <button
               className="term-title"
               aria-expanded={open}
-              aria-label={`${info?.host_name ?? ''}，${t('term.switchSession')}`}
+              aria-label={joinClause(info?.host_name ?? '', t('term.switchSession'))}
               onClick={(e) => {
                 if (!open) void loadSessions()
                 toggle(e)

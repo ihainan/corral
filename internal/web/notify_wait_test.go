@@ -280,7 +280,7 @@ func TestAlertWordingAndTruncation(t *testing.T) {
 	// Subagent attribution on body line 2.
 	sCtxEn, sCtxZh := subagentContextLine("Blog redesign", "博客改版", "Codex", "Codex", "101")
 	tEn, tZh, bEn, bZh = alertText(alertApprove, true, "WP2 download button", "WP2 下载按钮", "Codex wants to run: npm test", "Codex 要运行命令：npm test", sCtxEn, sCtxZh)
-	if tEn != "Sub-agent approval needed: WP2 download button" || tZh != "子智能体需要批准：WP2 下载按钮" {
+	if tEn != "Subagent approval needed: WP2 download button" || tZh != "子智能体需要批准：WP2 下载按钮" {
 		t.Fatalf("subagent titles: en=%q zh=%q", tEn, tZh)
 	}
 	if !strings.Contains(bZh, "\n由「博客改版」派出 · Codex · 101") || !strings.Contains(bEn, "\nStarted by 'Blog redesign' · Codex · 101") {

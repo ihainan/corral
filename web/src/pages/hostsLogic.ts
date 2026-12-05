@@ -138,7 +138,7 @@ export function buildHostRowMeta(opts: {
     return { text, needsAttention: waitingCount > 0, isCount: true }
   }
   if (relLastConnected) {
-    return { text: relLastConnected, needsAttention: false, isCount: false }
+    return { text: tr('hosts.lastConnected', { when: relLastConnected }), needsAttention: false, isCount: false }
   }
   return { text: '', needsAttention: false, isCount: false }
 }

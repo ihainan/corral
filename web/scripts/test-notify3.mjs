@@ -70,7 +70,7 @@ const suppressMod = await loadTS('../src/components/inPageAlertSuppress.ts')
   )
   assert.equal(
     subagentWaitingBannerText('WP2 Download Button', 'approve', 'en'),
-    'Sub-agent "WP2 Download Button" needs your approval',
+    'Subagent "WP2 Download Button" needs your approval',
   )
   assert.equal(
     subagentWaitingBannerText('设计评审', 'question', 'zh-CN'),
@@ -78,7 +78,7 @@ const suppressMod = await loadTS('../src/components/inPageAlertSuppress.ts')
   )
   assert.equal(
     subagentWaitingBannerText('Design Review', 'question', 'en'),
-    'Sub-agent "Design Review" has a question for you',
+    'Subagent "Design Review" has a question for you',
   )
   assert.equal(
     subagentWaitingBannerText('迁移计划', 'plan', 'zh-CN'),
@@ -86,7 +86,7 @@ const suppressMod = await loadTS('../src/components/inPageAlertSuppress.ts')
   )
   assert.equal(
     subagentWaitingBannerText('Migration', 'plan', 'en'),
-    'Sub-agent "Migration" has a plan to approve',
+    'Subagent "Migration" has a plan to approve',
   )
   assert.equal(
     subagentWaitingBannerText('新项目', 'confirm', 'zh-CN'),
@@ -94,7 +94,7 @@ const suppressMod = await loadTS('../src/components/inPageAlertSuppress.ts')
   )
   assert.equal(
     subagentWaitingBannerText('New repo', 'confirm', 'en'),
-    'Sub-agent "New repo" needs your confirmation',
+    'Subagent "New repo" needs your confirmation',
   )
   assert.equal(
     subagentWaitingBannerText('Codex', 'relogin', 'zh-CN'),
@@ -102,15 +102,15 @@ const suppressMod = await loadTS('../src/components/inPageAlertSuppress.ts')
   )
   assert.equal(
     subagentWaitingBannerText('Codex', 'relogin', 'en'),
-    'Sub-agent "Codex" needs you to sign in',
+    'Subagent "Codex" needs you to sign in',
   )
   assert.equal(
     subagentWaitingBannerText('助手', undefined, 'zh-CN'),
-    '子智能体「助手」在等你回复',
+    '子智能体「助手」等你处理',
   )
   assert.equal(
     subagentWaitingBannerText('Worker', undefined, 'en'),
-    'Sub-agent "Worker" is waiting for you',
+    'Subagent "Worker" needs you',
   )
 
   // Wait-kind labels match askTextData.json entries used by Go notify_text.go.
@@ -120,9 +120,9 @@ const suppressMod = await loadTS('../src/components/inPageAlertSuppress.ts')
   }
 
   // Merged multi-subagent summary copy (zh-CN and en).
-  assert.equal(subagentWaitingSummaryText(['A', 'B'], 'zh-CN'), '2 个子智能体在等你：A、B')
-  assert.equal(subagentWaitingSummaryText(['A', 'B'], 'en'), '2 sub-agents waiting for you: A, B')
-  assert.equal(subagentWaitingSummaryText(['A', 'B', 'C'], 'zh-CN'), '3 个子智能体在等你：A、B、C')
+  assert.equal(subagentWaitingSummaryText(['A', 'B'], 'zh-CN'), '2 个子智能体等你处理：A、B')
+  assert.equal(subagentWaitingSummaryText(['A', 'B'], 'en'), '2 subagents need you: A, B')
+  assert.equal(subagentWaitingSummaryText(['A', 'B', 'C'], 'zh-CN'), '3 个子智能体等你处理：A、B、C')
 }
 
 // 2. Waiting sub-agent lifecycle: appear, resume, session end/lost, multiple merge, unconfirmed excluded.

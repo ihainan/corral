@@ -71,7 +71,7 @@ const patchedNewAgent = newAgentTsx
     /^import \{[^}]+\} from '\.\.\/api'\r?\n/m,
     'const api = (...a) => globalThis.__namApi(...a), ApiError = globalThis.__namApiError, errorText = (e) => String(e);\n',
   )
-  .replace(/^import \{ t \} from '\.\.\/i18n'\r?\n/m, 'const t = (k) => k;\n')
+  .replace(/^import \{[^}]+\} from '\.\.\/i18n'\r?\n/m, 'const formatShortDate = (ms) => String(ms), t = (k) => k;\n')
   .replace(
     /^import \{[^}]+\} from '\.\.\/components\/ui'\r?\n/m,
     'const Dialog = ({ children }) => React.createElement("div", { role: "dialog" }, children), Menu = ({ button, items }) => React.createElement("div", { "data-menu": true, "data-items": items }, button(false, () => {}));\n',

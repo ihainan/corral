@@ -2,13 +2,13 @@ import { askTask, taskTaken, TASK_ASK_FOR, type TaskAsked } from './bgTaskOpen'
 import { DRAFTS_EVENT, hasAgentDraft } from './drafts'
 import { createContext, Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Activity, ArrowDown, History, ArrowDownAZ, ArrowUp, ArrowUpDown, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Command, Copy, Cpu, Download, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, PencilLine, GitBranch, GitFork, Hand, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareTerminal, Target, TextCursorInput, TriangleAlert, WifiOff, X } from 'lucide-react'
+import { Activity, ArrowDown, History, ArrowDownAZ, ArrowUp, ArrowUpDown, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, PencilLine, GitBranch, GitFork, Hand, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareTerminal, Target, TextCursorInput, TriangleAlert, WifiOff, X } from 'lucide-react'
 import { t, getLang, hasKey, relTime, type I18nKey } from '../i18n'
 import { api } from '../api'
 import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/Settings'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
-import { openPalette } from '../palette'
+import { openPalette, PALETTE_KEY } from '../palette'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { asHeld, buildAgentGroups, dayStart, formatIdleFoldLabel, hasRunningBgWork, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, pinned, rowMatchesQuery, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, visibleChildTasks, type AgentGroup, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask } from './agentOrder'
 import { resolvePaneHeader } from './agentTabPolicy'
@@ -2712,7 +2712,7 @@ export function ConversationView({
                 return [
                   // (In three groups, each headed: finding and reading here; the agent; the conversation itself.)
                   { label: t('convoSearch.item'), icon: <Search size={16} />, group: t('menu.group.find'), onSelect: () => setSearching(true) },
-                  ...(!inWb ? [{ label: t('palette.title'), icon: <Command size={16} />, onSelect: openPalette }] : []),
+                  ...(!inWb ? [{ label: t('palette.title'), icon: <Search size={16} />, onSelect: openPalette }] : []),
                   ...(convo.of && (convo.bind?.agent === 'claude' || convo.bind?.agent === 'codex' || convo.bind?.agent === 'agy') ? [{ label: t('turns.item'), icon: <ListOrdered size={16} />, onSelect: () => (setSearching(false), setTurnsShown(true)) }] : []),
                   ...(sideBind ? [{ label: t('side.item'), icon: <MessageSquarePlus size={16} />, onSelect: () => setBtwShown(sideIdent) }] : []),
                   ...(canTermView ? [{ label: t(termShown ? 'convo.view.toChat' : 'convo.view.toTerm'), icon: termShown ? <MessagesSquare size={16} /> : <SquareTerminal size={16} />, keys: [TERM_VIEW_KEY], onSelect: () => showTermView(!termShown) }] : []),
@@ -5115,7 +5115,7 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
       )}
     </>
   )
-  const devinCost = meta.cost && (meta.cost.acu !== undefined || meta.cost.credits !== undefined) ? formatDevinCostParts(meta.cost, getLang()) : null
+  const devinCost = meta.cost && (meta.cost.acu !== undefined || meta.cost.credits !== undefined) ? formatDevinCostParts(meta.cost, getLang(), { credits: (n) => t('convo.costCredits', { n }) }) : null
   const showCtxBtn = used > 0 || !!devinCost
   const ctxPop = open === 'ctx' && (
         <div className={'convo-runs-pop is-portal' + (sheet ? ' is-sheet' : '')} role="dialog" aria-label={t('convo.ctxTitle')}>
@@ -5878,7 +5878,7 @@ function CostPart({ cost }: { cost?: ConvoCost }) {
   const [expanded, setExpanded] = useState<string | null>(null)
   if (!cost) return <p className="convo-runs-note convo-pop-sec">{t('convo.costNone')}</p>
   if (cost.acu !== undefined || cost.credits !== undefined) {
-    const dv = formatDevinCostParts(cost, getLang())
+    const dv = formatDevinCostParts(cost, getLang(), { credits: (n) => t('convo.costCredits', { n }) })
     return (
       <section className="convo-pop-sec convo-cost">
         <h3 className="convo-pop-head">
@@ -7354,7 +7354,7 @@ function PageKeysHelp({ onClose, side }: { onClose: () => void; side: boolean })
   // In groups by where they act, each a heading over its rows.
   type Row = [string[], I18nKey]
   const groups: [I18nKey, Row[]][] = [
-    ...(side ? ([['pageKeys.gAgents', [[mac ? ['⌥↑', '⌥↓'] : ['Alt+↑', 'Alt+↓'], 'pageKeys.switch'], [[keySearch(wb)], 'pageKeys.search'], [[KEY_SIDE], 'pageKeys.side'], ...(wb ? ([[[RAIL_KEYS], 'pageKeys.rail'], [[TERM_VIEW_KEY], 'pageKeys.termView']] as Row[]) : []), ...(mac && wb ? ([[['⌘K'], 'settings.general.scPalette']] as Row[]) : [])]]] as [I18nKey, Row[]][]) : []),
+    ...(side ? ([['pageKeys.gAgents', [[mac ? ['⌥↑', '⌥↓'] : ['Alt+↑', 'Alt+↓'], 'pageKeys.switch'], [[keySearch(wb)], 'pageKeys.search'], [[KEY_SIDE], 'pageKeys.side'], ...(wb ? ([[[RAIL_KEYS], 'pageKeys.rail'], [[TERM_VIEW_KEY], 'pageKeys.termView'], [[PALETTE_KEY], 'settings.general.scPalette']] as Row[]) : [])]]] as [I18nKey, Row[]][]) : []),
     ['pageKeys.gConvo', [[['[', ']'], 'pageKeys.jump'], ...(mac ? ([[['Ctrl+O'], 'pageKeys.fold']] as Row[]) : []), [['?'], 'pageKeys.help']]],
     [
       'pageKeys.gInput',

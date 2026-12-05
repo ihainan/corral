@@ -1,4 +1,4 @@
-import { getLang, t } from '../i18n'
+import { formatShortDate, getLang, t } from '../i18n'
 
 // How the conversation and the lists say time: one place, so that a row,
 // the bar and a turn's line say the same thing the same way.
@@ -22,7 +22,9 @@ export function when(r: { since?: number; status: string }, now: number): string
   if (m < 1) return t(`convo.${k}.now`)
   if (m < 60) return t(`convo.${k}.m`, { n: m })
   if (m < 48 * 60) return t(`convo.${k}.h`, { n: Math.floor(m / 60) })
-  return t(`convo.${k}.d`, { n: Math.floor(m / 1440) })
+  const days = Math.floor(m / 1440)
+  if (k === 'ago' && days >= 7) return formatShortDate(r.since, getLang(), now)
+  return t(`convo.${k}.d`, { n: days })
 }
 
 // A time of day as the view says it everywhere: 24-hour, 15:51 (not 03:51 PM

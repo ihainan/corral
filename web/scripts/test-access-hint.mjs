@@ -496,7 +496,7 @@ function memoryStore(initial = {}) {
   assert.equal(readEntry(zhBlock, 'access.badge.standard'), '标准')
   assert.equal(readEntry(enBlock, 'access.badge.standard'), 'Standard')
   assert.equal(readEntry(zhBlock, 'access.badge.basic'), '基础')
-  assert.equal(readEntry(zhBlock, 'host.credentialUnreadable'), '已存凭据无法解密，请重新输入')
+  assert.equal(readEntry(zhBlock, 'host.credentialUnreadable'), '已保存的密码或密钥无法解密，请重新输入')
   assert.equal(
     readEntry(zhBlock, 'picker.herdrSuggest'),
     '安装 herdr：同时运行多个智能体，在对话里直接回答提问，推送可快捷回复。',

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { AlertTriangle, ChevronLeft, RefreshCw, Server } from 'lucide-react'
 import { api, ApiError, errorText, type Host } from '../api'
 import { useConnect } from '../connect'
-import { getLang, t } from '../i18n'
+import { formatDateTime, getLang, t } from '../i18n'
 import { navigate } from '../router'
 import { LoadError, useToast } from '../components/ui'
 import { AgentIcon } from '../terminal/agentIcons'
@@ -44,7 +44,7 @@ function WindowRow({ label, win, nowSec, stale }: { label: string; win: SubQuota
   const lang = getLang()
   const st = subscriptionWindowState(win, nowSec, stale)
   const mode = subscriptionWindowDetailMode(win.resets_at, nowSec, stale)
-  const resetAtText = mode === 'countdown' && win.resets_at > 0 ? new Date(win.resets_at * 1000).toLocaleString() : ''
+  const resetAtText = mode === 'countdown' && win.resets_at > 0 ? formatDateTime(win.resets_at * 1000) : ''
   let detail: string
   if (mode === 'expired') {
     detail = t('subs.windowReset', { n: st.usedPct })
@@ -76,7 +76,7 @@ function ScopedWindowRow({ entry, nowSec, stale }: { entry: SubQuotaScopedLimit;
   const st = subscriptionWindowState(entry, nowSec, stale)
   const mode = subscriptionWindowDetailMode(entry.resets_at, nowSec, stale)
   const cap = scopedAllowancePct(entry)
-  const resetAtText = mode === 'countdown' && entry.resets_at > 0 ? new Date(entry.resets_at * 1000).toLocaleString() : ''
+  const resetAtText = mode === 'countdown' && entry.resets_at > 0 ? formatDateTime(entry.resets_at * 1000) : ''
   let detail: string
   if (cap !== undefined) {
     if (mode === 'expired') {
@@ -119,7 +119,7 @@ function CreditsRow({ credits, nowSec, stale }: { credits: SubQuotaCredits; nowS
   const amt = formatCreditsAmount(credits)
   const resetAt = credits.resets_at ?? 0
   const mode = subscriptionWindowDetailMode(resetAt, nowSec, stale)
-  const resetAtText = mode === 'countdown' && resetAt > 0 ? new Date(resetAt * 1000).toLocaleString() : ''
+  const resetAtText = mode === 'countdown' && resetAt > 0 ? formatDateTime(resetAt * 1000) : ''
   let detail: string
   if (mode === 'expired') {
     detail = t('subs.creditsReset', { amt })
@@ -183,7 +183,7 @@ function SubscriptionCard({
     !!item.quota.credits ||
     scopedWeekly.length > 0
 
-  const updatedTitle = item.updated_at > 0 ? new Date(item.updated_at * 1000).toLocaleString() : ''
+  const updatedTitle = item.updated_at > 0 ? formatDateTime(item.updated_at * 1000) : ''
   const updatedWhen = item.updated_at > 0 ? whenText(item.updated_at, nowSec * 1000) : '—'
 
   return (

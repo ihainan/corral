@@ -474,6 +474,7 @@ function FilesPanel({
         title={t('files.deleteTitle')}
         body={e.type === 'dir' && !e.link ? t('files.deleteFolderBody', { name: e.name }) : t('files.deleteBody', { name: e.name })}
         confirm={t('common.delete')}
+        busyLabel={t('common.deleting')}
         danger
         onClose={close}
         onConfirm={async () => {

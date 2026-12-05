@@ -56,6 +56,7 @@ const tr = (key, params = {}) => {
     'hosts.connecting': '正在连接…',
     'hosts.sessionCountOne': '1 个会话',
     'hosts.sessionCount': `${params.n} 个会话`,
+    'hosts.lastConnected': `${params.when}连接过`,
     'hosts.startedAgo': `${params.when}开始`,
     'hosts.closeSessionOf': `结束「${params.name}」？`,
     'term.disconnectNamed': `断开「${params.name}」？`,
@@ -223,7 +224,7 @@ assert.equal(shouldLockHorizontalSwipe({ dx: 30, dy: 2, startX: 120, wasOpen: tr
   )
   assert.deepEqual(
     buildHostRowMeta({ host, runningCount: 0, waitingCount: 0, busy: false, relLastConnected: '28 天前', tr }),
-    { text: '28 天前', needsAttention: false, isCount: false },
+    { text: '28 天前连接过', needsAttention: false, isCount: false },
   )
   assert.deepEqual(
     buildHostRowMeta({ host, runningCount: 3, waitingCount: 1, busy: true, relLastConnected: '2 天前', tr }),
@@ -346,9 +347,9 @@ assert.equal(shouldLockHorizontalSwipe({ dx: 30, dy: 2, startX: 120, wasOpen: tr
   assert.match(hostsSrc, /shownRunning\.length === 0 && shownShared\.length === 0 && shownHosts\.length === 0/)
 
   // Fix 7: Distinguishable accessible names (host in session menu/button, owner + aria-describedby on shared link)
-  assert.match(hostsSrc, /aria-label=\{`\$\{t\('common\.more'\)\}：\$\{model\.menuLabel\}`\}/)
+  assert.match(hostsSrc, /aria-label=\{joinLabel\(t\('common\.more'\), model\.menuLabel\)\}/)
   assert.match(hostsSrc, /label=\{model\.menuLabel\}\s+heading=\{model\.menuLabel\}/)
-  assert.match(hostsSrc, /aria-label=\{`\$\{s\.host_name\}\$\{s\.title \? ' · ' \+ s\.title : ''\}，\$\{t\('watch\.sharedBy', \{ owner: s\.owner_name \}\)\}`\}/)
+  assert.match(hostsSrc, /aria-label=\{joinClause\(`\$\{s\.host_name\}\$\{s\.title \? ' · ' \+ s\.title : ''\}`, t\('watch\.sharedBy', \{ owner: s\.owner_name \}\)\)\}/)
   assert.match(hostsSrc, /aria-describedby=\{'sh-' \+ s\.id\}/)
 
   // Fix 8: Desktop/tablet sort always available when hosts > 0

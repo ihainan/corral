@@ -11,7 +11,7 @@ import { renameOrderEntries, SESSION_RENAMED_EVENT, type SessionRenamedPayload }
 import { RenameSessionDialog } from '../terminal/RenameSessionDialog'
 import { HIDDEN_EVERY, markRead, noteSessions, readAt, sessionAgents, useWaitingCount } from '../terminal/agents'
 import { usefulSessionTitle } from '../terminal/tmuxRow'
-import { relTime, t } from '../i18n'
+import { formatList, joinClause, relTime, t } from '../i18n'
 import { local } from '../storage'
 import { navigate } from '../router'
 import { agentsAddress, takeTabs } from '../notifyopen'
@@ -885,7 +885,7 @@ export function PageSwitch({ agentsPage, waiting }: { agentsPage?: boolean; wait
   if (wb) return null
   return (
     <div className="term-pages" role="group" aria-label={t('tabs.pages')}>
-      <button type="button" className="term-page" aria-current={agentsPage ? 'page' : undefined} onClick={() => !agentsPage && navigate('/agents')} title={t('nav.agents')} aria-label={count > 0 ? `${t('nav.agents')}，${t('nav.waitingN', { n: count })}` : t('nav.agents')}>
+      <button type="button" className="term-page" aria-current={agentsPage ? 'page' : undefined} onClick={() => !agentsPage && navigate('/agents')} title={t('nav.agents')} aria-label={count > 0 ? joinClause(t('nav.agents'), t('nav.waitingN', { n: count })) : t('nav.agents')}>
         <Bot size={15} aria-hidden="true" />
         {count > 0 && <span className="term-page-badge" aria-hidden="true">{count > 99 ? '99+' : count}</span>}
       </button>
@@ -994,7 +994,7 @@ function CloseManyTabsDialog(props: {
   }
 
   const labelOf = (x: SessionInfo) => (x.host_name ? x.host_name + ' · ' : '') + sessionWhich(x, allTabs)
-  const names = pending.map(labelOf).join('、')
+  const names = formatList(pending.map(labelOf))
   const title = hasFailures ? t('tabs.closeManyPartialTitle') : t(pol.titleKey, { n: pending.length })
   const danger = hasFailures ? true : pol.danger
 

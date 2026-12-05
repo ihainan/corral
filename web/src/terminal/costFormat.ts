@@ -9,9 +9,12 @@ export function formatCostAmount(n: number, lang?: string): string {
 export function formatDevinCostParts(
   cost: { acu?: number; credits?: number },
   lang?: string,
+  labels?: { acu?: (amt: string) => string; credits?: (amt: string) => string },
 ): { acu?: string; credits?: string; summary: string } {
-  const acu = cost.acu !== undefined ? `${formatCostAmount(cost.acu, lang)} ACU` : undefined
-  const credits = cost.credits !== undefined ? `${formatCostAmount(cost.credits, lang)} credits` : undefined
+  const fmtAcu = labels?.acu ?? ((amt: string) => `${amt} ACU`)
+  const fmtCredits = labels?.credits ?? ((amt: string) => `${amt} credits`)
+  const acu = cost.acu !== undefined ? fmtAcu(formatCostAmount(cost.acu, lang)) : undefined
+  const credits = cost.credits !== undefined ? fmtCredits(formatCostAmount(cost.credits, lang)) : undefined
   const summary = [acu, credits].filter(Boolean).join(' · ')
   return { acu, credits, summary }
 }

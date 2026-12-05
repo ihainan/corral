@@ -69,55 +69,55 @@
     "approve": {
       "en": "Approval needed",
       "zh": "需要批准",
-      "subEn": "Sub-agent approval needed",
+      "subEn": "Subagent approval needed",
       "subZh": "子智能体需要批准",
-      "bannerEn": "Sub-agent \"{name}\" needs your approval",
+      "bannerEn": "Subagent \"{name}\" needs your approval",
       "bannerZh": "子智能体「{name}」在等你批准"
     },
     "question": {
       "en": "Question",
       "zh": "需要回答",
-      "subEn": "Sub-agent question",
+      "subEn": "Subagent question",
       "subZh": "子智能体需要回答",
-      "bannerEn": "Sub-agent \"{name}\" has a question for you",
+      "bannerEn": "Subagent \"{name}\" has a question for you",
       "bannerZh": "子智能体「{name}」在等你回答"
     },
     "plan": {
       "en": "Plan to approve",
       "zh": "计划待批准",
-      "subEn": "Sub-agent plan to approve",
+      "subEn": "Subagent plan to approve",
       "subZh": "子智能体计划待批准",
-      "bannerEn": "Sub-agent \"{name}\" has a plan to approve",
+      "bannerEn": "Subagent \"{name}\" has a plan to approve",
       "bannerZh": "子智能体「{name}」有计划等你批准"
     },
     "confirm": {
       "en": "Confirm needed",
       "zh": "需要确认",
-      "subEn": "Sub-agent confirm needed",
+      "subEn": "Subagent confirm needed",
       "subZh": "子智能体需要确认",
-      "bannerEn": "Sub-agent \"{name}\" needs your confirmation",
+      "bannerEn": "Subagent \"{name}\" needs your confirmation",
       "bannerZh": "子智能体「{name}」在等你确认"
     },
     "relogin": {
       "en": "Sign-in needed",
       "zh": "需要重新登录",
-      "subEn": "Sub-agent sign-in needed",
+      "subEn": "Subagent sign-in needed",
       "subZh": "子智能体需要重新登录",
-      "bannerEn": "Sub-agent \"{name}\" needs you to sign in",
+      "bannerEn": "Subagent \"{name}\" needs you to sign in",
       "bannerZh": "子智能体「{name}」需要你重新登录"
     },
     "waiting": {
-      "en": "Waiting for you",
-      "zh": "等你回复",
-      "subEn": "Sub-agent waiting for you",
-      "subZh": "子智能体等你回复",
-      "bannerEn": "Sub-agent \"{name}\" is waiting for you",
-      "bannerZh": "子智能体「{name}」在等你回复"
+      "en": "Needs you",
+      "zh": "等你处理",
+      "subEn": "Subagent needs you",
+      "subZh": "子智能体等你处理",
+      "bannerEn": "Subagent \"{name}\" needs you",
+      "bannerZh": "子智能体「{name}」等你处理"
     }
   },
   "waitMulti": {
-    "en": "{n} sub-agents waiting for you: {names}",
-    "zh": "{n} 个子智能体在等你：{names}",
+    "en": "{n} subagents need you: {names}",
+    "zh": "{n} 个子智能体等你处理：{names}",
     "sepEn": ", ",
     "sepZh": "、"
   }
