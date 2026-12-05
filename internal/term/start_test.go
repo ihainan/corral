@@ -335,6 +335,9 @@ func TestMuxProbeBoundsByBytesAndTime(t *testing.T) {
 // so wheel and touch scrolling enter tmux copy-mode instead of sending Up/Down
 // arrow keys to the shell prompt.
 func TestTmuxStartCommandsEnableSessionMouse(t *testing.T) {
+	if cmd := TmuxAttachCommand("work"); strings.Contains(cmd, "mouse") {
+		t.Fatalf("attaching to an existing session must not change its mouse option: %s", cmd)
+	}
 	cases := []struct {
 		name string
 		cmd  string
@@ -342,7 +345,6 @@ func TestTmuxStartCommandsEnableSessionMouse(t *testing.T) {
 	}{
 		{"attach_or_create", TmuxCommand("work"), `new-session -A -s "$1" \; set-option -t "=$1:" -q mouse on`},
 		{"new_only", TmuxNewCommand("work"), `new-session -s "$1" \; set-option -t "=$1:" -q mouse on`},
-		{"attach_only", TmuxAttachCommand("work"), `attach-session -t "=$1" \; set-option -t "=$1:" -q mouse on`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

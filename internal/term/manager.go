@@ -595,9 +595,12 @@ func tmuxStartCommand(name, nonce string) string {
 // prefix match), and fails where there is none or tmux is missing: no
 // session is started and no shell runs instead. Fixed script; the only
 // variable part is the validated, quoted session name.
+// It deliberately leaves the session's mouse option alone: an attached session is
+// usually the user's own, and turning tmux mouse mode on would change how their
+// other terminals select text. The browser blocks wheel-to-arrow translation instead.
 func TmuxAttachCommand(name string) string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
-		`command -v tmux >/dev/null 2>&1 || exit 127; exec tmux -u attach-session -t "=$1" \; set-option -t "=$1:" -q mouse on`
+		`command -v tmux >/dev/null 2>&1 || exit 127; exec tmux -u attach-session -t "=$1"`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(name)
 }
 
