@@ -14,10 +14,11 @@ type ReadmeData struct {
 	EnabledBy  string
 	EnabledAt  string
 	MachineID  string
-	LibDir     string
-	StateDir   string
-	SocketPath string
-	Files      []string
+	LibDir          string
+	StateDir        string
+	SocketPath      string
+	Files           []string
+	EstimatedSizeMB int
 }
 
 // RenderReadme generates the bilingual (Chinese + English) host README.txt
@@ -168,4 +169,103 @@ func fallback(s, def string) string {
 		return def
 	}
 	return s
+}
+
+// RenderReadmeMarkdown renders single-language structured Markdown for the
+// Corral web UI detail dialog, omitting host-only placeholders and aligning
+// size figures with the consent dialog.
+func RenderReadmeMarkdown(d ReadmeData, lang string) string {
+	ver := fallback(d.Version, "dev")
+	sizeMB := d.EstimatedSizeMB
+	if sizeMB <= 0 {
+		sizeMB = 10
+	}
+	diskMB := sizeMB*2 + 10
+	libDir := fallback(d.LibDir, "~/.local/lib/corral")
+	binPath := strings.TrimRight(libDir, "/") + "/corrald"
+	gw := strings.TrimSpace(d.Gateway)
+	isEn := strings.HasPrefix(strings.ToLower(strings.TrimSpace(lang)), "en")
+
+	var b strings.Builder
+	if isEn {
+		b.WriteString("### What it is\n\n")
+		b.WriteString("`corrald` is Corral’s host helper daemon, enabled by your consent under your own account. ")
+		b.WriteString("It streams agent status and conversations over a local Unix socket forwarded through your existing SSH connection, ")
+		b.WriteString("avoiding repeated SSH shell polling.\n\n")
+		if gw != "" {
+			b.WriteString(fmt.Sprintf("- **Version**: %s (release %d)\n", ver, d.Release))
+			b.WriteString(fmt.Sprintf("- **Gateway**: %s\n\n", gw))
+		} else {
+			b.WriteString(fmt.Sprintf("- **Version**: %s (release %d)\n\n", ver, d.Release))
+		}
+
+		b.WriteString("### What it reads\n\n")
+		b.WriteString("- Process list, agent command-line arguments, open files, and specific config-locating environment variables ")
+		b.WriteString("(`CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_SESSION_ID`, `CODEX_HOME`). Other environment variables are neither saved nor sent.\n")
+		b.WriteString("- Agent conversation logs (such as `~/.claude/projects/` and `~/.codex/sessions/`).\n")
+		b.WriteString("- `herdr` and `tmux` pane screen contents.\n")
+		b.WriteString("- All data is sent only to the connected Corral gateway over SSH.\n\n")
+
+		b.WriteString("### What it does\n\n")
+		b.WriteString("- Runs only predefined actions initiated by you in Corral: sending text or keys to panes, and answering prompt or approval cards.\n")
+		b.WriteString("- Never accepts arbitrary shell commands and never takes autonomous actions.\n")
+		b.WriteString("- Runs under your account (no root, no listening network ports, no internet access). ")
+		b.WriteString("If a future version expands its read or action scope, Corral will ask for your consent again.\n\n")
+
+		b.WriteString("### What it does not do\n\n")
+		b.WriteString("- Does not modify agent config files or install hooks.\n")
+		b.WriteString("- Does not edit shell rc files, `PATH`, `crontab`, `systemd` user services, or `~/.ssh/`.\n")
+		b.WriteString("- Does not send telemetry anywhere.\n\n")
+
+		b.WriteString("### Resource usage and updates\n\n")
+		b.WriteString(fmt.Sprintf("- **Binary size**: about %d MB.\n", sizeMB))
+		b.WriteString(fmt.Sprintf("- **Disk & memory**: up to about %d MB of disk (keeping one previous version during updates plus up to 10 MB of logs in `corrald.log`), memory capped at 50 MB.\n", diskMB))
+		b.WriteString(fmt.Sprintf("- **Install path**: `%s/` (state under `~/.local/state/corral/corrald/`).\n", libDir))
+		b.WriteString("- **Lifecycle**: runs while Corral is connected and exits automatically after 10 minutes with no connections. Updates automatically over SSH with checksum verification.\n\n")
+
+		b.WriteString("### How to uninstall\n\n")
+		b.WriteString("You can remove the helper daemon at any time from host settings, or run on the host:\n\n")
+		b.WriteString(fmt.Sprintf("```sh\n%s uninstall\n```\n\n", binPath))
+		b.WriteString(fmt.Sprintf("Other commands: `%s status` (check status), `%s stop` (stop daemon).\n", binPath, binPath))
+		return b.String()
+	}
+
+	b.WriteString("### 这是什么\n\n")
+	b.WriteString("`corrald` 是 Corral 的主机辅助进程，经你授权后运行在当前系统账号下。")
+	b.WriteString("它通过现有 SSH 连接上的本地 Unix 套接字提供智能体状态与对话读取，避免反复通过 SSH 执行脚本，减少连接占用并实时更新状态。\n\n")
+	if gw != "" {
+		b.WriteString(fmt.Sprintf("- **版本**：%s（release %d）\n", ver, d.Release))
+		b.WriteString(fmt.Sprintf("- **来源网关**：%s\n\n", gw))
+	} else {
+		b.WriteString(fmt.Sprintf("- **版本**：%s（release %d）\n\n", ver, d.Release))
+	}
+
+	b.WriteString("### 读取什么\n\n")
+	b.WriteString("- 进程列表、智能体进程启动参数、打开的文件，以及用于定位配置目录的少数环境变量")
+	b.WriteString("（`CLAUDE_CONFIG_DIR`、`CLAUDE_CODE_SESSION_ID`、`CODEX_HOME`）；其他环境变量不保存、不发送。\n")
+	b.WriteString("- 智能体对话记录（例如 `~/.claude/projects/`、`~/.codex/sessions/` 等）。\n")
+	b.WriteString("- `herdr` 和 `tmux` 窗格的屏幕内容。\n")
+	b.WriteString("- 以上内容只经当前 SSH 连接发给 Corral 网关，不会发送到其他地方。\n\n")
+
+	b.WriteString("### 做什么\n\n")
+	b.WriteString("- 只执行你在 Corral 中发起的预定义操作：向窗格输入文字和按键、回答提问和审批卡片。\n")
+	b.WriteString("- 不接受任意命令，也不会自行发起操作。\n")
+	b.WriteString("- 以当前系统账号运行，不需要 root，不监听网络端口，不连接互联网。后续版本如果扩大读取或操作范围，会先重新征得你的同意。\n\n")
+
+	b.WriteString("### 不做什么\n\n")
+	b.WriteString("- 不修改各智能体的配置文件，不安装钩子。\n")
+	b.WriteString("- 不改动 `~/.bashrc` 等 shell 配置、`PATH`、`crontab`、`systemd` 用户服务或 `~/.ssh/`。\n")
+	b.WriteString("- 不向任何地方上报使用统计。\n\n")
+
+	b.WriteString("### 资源占用与更新\n\n")
+	b.WriteString(fmt.Sprintf("- **程序体积**：约 %d MB。\n", sizeMB))
+	b.WriteString(fmt.Sprintf("- **磁盘与内存**：更新时会保留上一版本并附带最多 10 MB 日志（`corrald.log`，只记操作与错误），磁盘总占用约 %d MB，内存上限 50 MB。\n", diskMB))
+	b.WriteString(fmt.Sprintf("- **安装位置**：`%s/`（运行状态保存在 `~/.local/state/corral/corrald/`）。\n", libDir))
+	b.WriteString("- **运行与更新**：Corral 连接主机时运行，断开 10 分钟后自动退出；随 Corral 网关经 SSH 自动更新并校验。\n\n")
+
+	b.WriteString("### 怎样卸载\n\n")
+	b.WriteString("随时可以在主机设置的「辅助进程」区域一键删除，或在主机上运行：\n\n")
+	b.WriteString(fmt.Sprintf("```sh\n%s uninstall\n```\n\n", binPath))
+	b.WriteString(fmt.Sprintf("其他命令：`%s status`（查看状态）、`%s stop`（停止进程）。\n", binPath, binPath))
+	return b.String()
 }

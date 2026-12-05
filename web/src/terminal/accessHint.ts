@@ -197,7 +197,7 @@ export function sessionExperienceLevel(opts: {
 }
 
 // Badge text key for Hosts list, OpenPicker, and Terminal tabs:
-// full / unknown -> null (not shown), standard -> 'tmux', basic -> '基础' / 'Basic'.
+// full / unknown -> null (not shown), standard -> '标准' / 'Standard', basic -> '基础' / 'Basic'.
 export function tierBadgeKey(level: ExperienceLevel): 'access.badge.standard' | 'access.badge.basic' | null {
   if (level === 'standard') return 'access.badge.standard'
   if (level === 'basic') return 'access.badge.basic'
@@ -294,7 +294,7 @@ export function tierMissingItems(ctx: TierMissingInput): TierMissingItem[] {
   if (ctx.credential_unreadable) {
     items.push({ id: 'unreadable', descKey: 'access.missing.unreadableCred', action: 'reenter_cred' })
   } else if (ctx.auth === 'ask') {
-    items.push({ id: 'ask', descKey: 'access.missing.askAuth', action: 'edit_auth' })
+    items.push({ id: 'ask', descKey: 'access.missing.askAuth', action: 'switch_to_key' })
   }
 
   if (ctx.level === 'basic') {
@@ -305,20 +305,14 @@ export function tierMissingItems(ctx: TierMissingInput): TierMissingItem[] {
         items.push({ id: 'plain_session_mux', descKey: 'access.missing.plainSessionMux', action: 'reopen_mux' })
       } else if (ctx.tmux === 'missing' && ctx.herdr === 'missing') {
         items.push({ id: 'no_mux', descKey: 'access.missing.noMux', action: 'install_mux' })
-      } else if (ctx.auth === 'ask') {
-        items.push({ id: 'ask_unchecked_caps', descKey: 'access.missing.askUncheckedCaps', action: 'switch_to_key' })
-      } else {
+      } else if (ctx.auth !== 'ask') {
         items.push({ id: 'unchecked_caps', descKey: 'access.missing.uncheckedCaps', action: 'check_host' })
       }
     } else {
       if (ctx.tmux === 'missing' && ctx.herdr === 'missing') {
         items.push({ id: 'no_mux', descKey: 'access.missing.noMux', action: 'install_mux' })
-      } else if (ctx.tmux !== 'installed' && ctx.herdr !== 'installed') {
-        if (ctx.auth === 'ask') {
-          items.push({ id: 'ask_unchecked_caps', descKey: 'access.missing.askUncheckedCaps', action: 'switch_to_key' })
-        } else {
-          items.push({ id: 'unchecked_caps', descKey: 'access.missing.uncheckedCaps', action: 'check_host' })
-        }
+      } else if (ctx.tmux !== 'installed' && ctx.herdr !== 'installed' && ctx.auth !== 'ask') {
+        items.push({ id: 'unchecked_caps', descKey: 'access.missing.uncheckedCaps', action: 'check_host' })
       }
     }
   }

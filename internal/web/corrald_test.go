@@ -196,6 +196,64 @@ func TestCorraldUnavailableWhenDistMissing(t *testing.T) {
 	mustStatus(t, admin.do("GET", fmt.Sprintf("/api/hosts/%d", hostID), nil), http.StatusOK, "host still readable")
 }
 
+func TestCorraldReadmeLocalizedAPI(t *testing.T) {
+	v1Dir, _ := buildTestCorraldDist(t)
+	h := newHarness(t, func(c *config.Config) {
+		c.CorraldDir = v1Dir
+		c.GatewayID = "gw-test.local"
+	})
+	admin := h.admin()
+
+	// Default (no lang param) preserves bilingual text response.
+	rr := admin.do("GET", "/api/corrald/readme", nil)
+	mustStatus(t, rr, http.StatusOK, "get default readme")
+	rj := rr.json()
+	content, _ := rj["content"].(string)
+	mhash, _ := rj["manifest_hash"].(string)
+	if rj["format"] != "text" || mhash == "" || !strings.Contains(content, "Corral 主机辅助进程") || !strings.Contains(content, "Corral Host Helper Daemon") {
+		t.Fatalf("unexpected default readme: %s", rr.Body)
+	}
+
+	// Localized requests return single-language Markdown without placeholders.
+	cases := []struct {
+		lang   string
+		want   []string
+		forbid []string
+	}{
+		{
+			lang:   "zh",
+			want:   []string{"### 读取什么", "### 做什么", "### 不做什么", "### 怎样卸载", "50 MB"},
+			forbid: []string{"### What it reads", "unspecified", "<machine-id>", "rm -rf"},
+		},
+		{
+			lang:   "en",
+			want:   []string{"### What it reads", "### What it does", "### What it does not do", "### How to uninstall", "50 MB"},
+			forbid: []string{"### 读取什么", "unspecified", "<machine-id>", "rm -rf"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.lang, func(t *testing.T) {
+			lr := admin.do("GET", "/api/corrald/readme?lang="+tc.lang, nil)
+			mustStatus(t, lr, http.StatusOK, "get localized readme")
+			lj := lr.json()
+			lc, _ := lj["content"].(string)
+			if lj["format"] != "markdown" || lj["manifest_hash"] != mhash {
+				t.Fatalf("unexpected format/hash: %v", lj)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(lc, w) {
+					t.Errorf("readme(%s) missing %q", tc.lang, w)
+				}
+			}
+			for _, f := range tc.forbid {
+				if strings.Contains(lc, f) {
+					t.Errorf("readme(%s) must not contain %q", tc.lang, f)
+				}
+			}
+		})
+	}
+}
+
 func TestCorraldInstallReadmeFallbackAndAudit(t *testing.T) {
 	v1Dir, _ := buildTestCorraldDist(t)
 	h := newHarness(t, func(c *config.Config) {
@@ -214,6 +272,27 @@ func TestCorraldInstallReadmeFallbackAndAudit(t *testing.T) {
 	mhash, _ := readmeJSON["manifest_hash"].(string)
 	if !strings.Contains(content, "Corral 主机辅助进程") || !strings.Contains(content, "Corral Host Helper Daemon") || mhash == "" {
 		t.Fatalf("unexpected readme response: %s", rr.Body)
+	}
+
+	// Localized readme returns single-language Markdown without placeholders (UX 058).
+	for _, tc := range []struct {
+		lang   string
+		want   string
+		forbid string
+	}{
+		{lang: "zh", want: "### 读取什么", forbid: "### What it reads"},
+		{lang: "en", want: "### What it reads", forbid: "### 读取什么"},
+	} {
+		lr := admin.do("GET", "/api/corrald/readme?lang="+tc.lang, nil)
+		mustStatus(t, lr, http.StatusOK, "get localized readme "+tc.lang)
+		lj := lr.json()
+		lc, _ := lj["content"].(string)
+		if lj["format"] != "markdown" || lj["manifest_hash"] != mhash {
+			t.Fatalf("lang=%s unexpected format/hash: %v", tc.lang, lj)
+		}
+		if !strings.Contains(lc, tc.want) || strings.Contains(lc, tc.forbid) || strings.Contains(lc, "unspecified") || strings.Contains(lc, "<machine-id>") {
+			t.Fatalf("lang=%s unexpected localized readme content: %s", tc.lang, lc)
+		}
 	}
 
 	// Initial status is off.

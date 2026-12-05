@@ -493,7 +493,8 @@ function memoryStore(initial = {}) {
     assert.ok(zhVal, `missing zh key ${key}`)
     assert.ok(enVal, `missing en key ${key}`)
   }
-  assert.equal(readEntry(zhBlock, 'access.badge.standard'), 'tmux')
+  assert.equal(readEntry(zhBlock, 'access.badge.standard'), '标准')
+  assert.equal(readEntry(enBlock, 'access.badge.standard'), 'Standard')
   assert.equal(readEntry(zhBlock, 'access.badge.basic'), '基础')
   assert.equal(readEntry(zhBlock, 'host.credentialUnreadable'), '已存凭据无法解密，请重新输入')
   assert.equal(
@@ -817,7 +818,7 @@ function memoryStore(initial = {}) {
     assert.match(src, /syncHostInstallHintMuted\([^,]+,\s*[^,]+,\s*(?:hintSeq|syncSeq)\)/, `${rel} must pass sync sequence`)
   }
 
-  // fix2 #2: auth='ask' hosts never show check_host; they explain why and offer switch_to_key.
+  // fix2 #2 + UX 043: auth='ask' hosts never show check_host; merged into a single ask card offering switch_to_key.
   for (const input of [
     { level: 'basic', auth: 'ask', tmux: 'unknown', herdr: 'unknown' },
     { level: 'basic', auth: 'ask', tmux: undefined, herdr: undefined },
@@ -826,10 +827,7 @@ function memoryStore(initial = {}) {
   ]) {
     const items = tierMissingItems(input)
     assert.ok(!items.some((i) => i.action === 'check_host'), `auth='ask' must not offer check_host: ${JSON.stringify(items)}`)
-    assert.ok(
-      items.some((i) => i.id === 'ask_unchecked_caps' && i.descKey === 'access.missing.askUncheckedCaps' && i.action === 'switch_to_key'),
-      `auth='ask' with unknown caps must offer switch_to_key: ${JSON.stringify(items)}`,
-    )
+    assert.deepEqual(items, [{ id: 'ask', descKey: 'access.missing.askAuth', action: 'switch_to_key' }])
   }
   const askBanner = plainTerminalBannerModel(
     { host_id: 88, persistence: 'none', no_mux: true },
@@ -838,8 +836,8 @@ function memoryStore(initial = {}) {
   )
   assert.equal(askBanner.show, true)
   assert.deepEqual(askBanner.item, {
-    id: 'ask_unchecked_caps',
-    descKey: 'access.missing.askUncheckedCaps',
+    id: 'ask',
+    descKey: 'access.missing.askAuth',
     action: 'switch_to_key',
   })
 

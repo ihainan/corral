@@ -167,6 +167,10 @@ export interface DeleteHostResult {
 }
 
 export const DEFAULT_UNINSTALL_CMD = '~/.local/lib/corral/corrald uninstall'
+export const VSCODE_STOP_CMD =
+  'kill "$(cat ~/.local/state/corral/code-server.pid)" 2>/dev/null; rm -f ~/.local/state/corral/code-server.pid'
+export const VSCODE_REMOVE_CMD =
+  'kill "$(cat ~/.local/state/corral/code-server.pid)" 2>/dev/null; rm -rf ~/.local/lib/corral/code-server-* ~/.local/share/corral/code-server ~/.local/state/corral/code-server.pid ~/.local/state/corral/code-server.log'
 
 export const DEFAULT_INSTALL_STEPS = ['check', 'upload', 'verify', 'install', 'start'] as const
 export const DEFAULT_REMOVE_STEPS = ['mark', 'stop', 'remove', 'verify'] as const
@@ -303,6 +307,18 @@ export type DeleteHostOutcome =
   | { outcome: 'partial'; left: CorraldLeftItem[]; cmd: string }
   | { outcome: 'stop_failed'; pid: number; cmd: string }
   | { outcome: 'remove_pending'; cmd: string }
+
+export type VscodeCleanupOutcome =
+  | { status: 'none' }
+  | { status: 'stopped' }
+  | { status: 'removed' }
+  | { status: 'failed'; action: 'stop' | 'remove'; reason: string; unreachable: boolean; cmd: string }
+
+export interface DeleteHostCleanupSummary {
+  corrald: DeleteHostOutcome
+  vscode: VscodeCleanupOutcome
+  hasFailure: boolean
+}
 
 // Returns true for 409 {error:"corrald_unknown_result"} (mapped to ApiError.code).
 export function isCorraldUnknownResult(e: unknown): boolean {
@@ -806,6 +822,46 @@ export function classifyDeleteHostResult(
     return { outcome: 'removed' }
   }
   return { outcome: 'done' }
+}
+
+// Classify both corrald and VS Code remote cleanup results from DELETE /api/hosts/{id}
+// so VS Code stop/remove failures are never silently dropped.
+export function classifyDeleteHostCleanup(
+  res: DeleteHostResult | null | undefined,
+  opts: DeleteHostOptions,
+): DeleteHostCleanupSummary {
+  const corrald = classifyDeleteHostResult(res, opts.remove_corrald)
+  const corraldFailed =
+    corrald.outcome === 'unreachable' ||
+    corrald.outcome === 'partial' ||
+    corrald.outcome === 'stop_failed' ||
+    corrald.outcome === 'remove_pending'
+
+  let vscode: VscodeCleanupOutcome = { status: 'none' }
+  if ((opts.stop_vscode || opts.remove_vscode) && res) {
+    const action: 'stop' | 'remove' = opts.remove_vscode ? 'remove' : 'stop'
+    const v = res.vscode
+    const err = typeof v?.error === 'string' ? v.error.trim() : ''
+    const ok = action === 'remove' ? !!v?.removed && !err : !!v?.stopped && !err
+    if (ok) {
+      vscode = { status: action === 'remove' ? 'removed' : 'stopped' }
+    } else {
+      const unreachable = res.reachable === false || err === 'unreachable'
+      vscode = {
+        status: 'failed',
+        action,
+        reason: err || (unreachable ? 'unreachable' : 'failed'),
+        unreachable,
+        cmd: action === 'remove' ? VSCODE_REMOVE_CMD : VSCODE_STOP_CMD,
+      }
+    }
+  }
+
+  return {
+    corrald,
+    vscode,
+    hasFailure: corraldFailed || vscode.status === 'failed',
+  }
 }
 
 // Format measured latency in milliseconds as seconds for comparison rows

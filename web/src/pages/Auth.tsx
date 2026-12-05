@@ -6,7 +6,7 @@ import { navigate } from '../router'
 import { syncPrefsFromServer } from '../prefs'
 import { useSession } from '../app'
 import { Eye, EyeOff, KeyRound } from 'lucide-react'
-import { BrandMark, Field, isCoarse } from '../components/ui'
+import { BrandMark, Field, isCoarse, useToast } from '../components/ui'
 
 export function AuthFrame({ title, titleHidden, intro, children }: { title: string; titleHidden?: boolean; intro?: string; children: React.ReactNode }) {
   return (
@@ -144,6 +144,7 @@ export function LoginPage() {
         <button className="btn btn-primary btn-block" disabled={busy}>
           {busy ? t('login.submitting') : t('login.submit')}
         </button>
+        <p className="hint auth-help">{t('login.forgotHint')}</p>
         {ssoButton && (
           <>
             <p className="auth-or" aria-hidden="true">
@@ -344,10 +345,12 @@ export function NewPasswordPage() {
     }
   }
   // (Signed out only once the gateway says so.)
+  const toast = useToast()
   const signOut = async () => {
     try {
       await api('POST', '/api/logout')
       setMe(null)
+      toast(t('nav.signedOut'))
     } catch (err) {
       setError({ text: errorText(err) })
     }

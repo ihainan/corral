@@ -47,10 +47,12 @@ export type {
   CorraldTransition,
   CorraldUpdateNotice,
   CorraldUsers,
+  DeleteHostCleanupSummary,
   DeleteHostOptions,
   DeleteHostOutcome,
   DeleteHostResult,
   GroupedCorraldUpdateNotices,
+  VscodeCleanupOutcome,
 } from './corraldLogic'
 
 export interface CorraldReadme {
@@ -113,8 +115,9 @@ export async function deleteHostWithOptions(
   return api<DeleteHostResult | null>('DELETE', `/api/hosts/${hostId}`, opts)
 }
 
-export async function getCorraldReadme(signal?: AbortSignal): Promise<CorraldReadme> {
-  return api<CorraldReadme>('GET', '/api/corrald/readme', undefined, { signal })
+export async function getCorraldReadme(signal?: AbortSignal, lang?: string): Promise<CorraldReadme> {
+  const qs = lang ? `?lang=${encodeURIComponent(lang)}` : ''
+  return api<CorraldReadme>('GET', '/api/corrald/readme' + qs, undefined, { signal })
 }
 
 export async function getCorraldChangelog(version?: string, signal?: AbortSignal): Promise<CorraldChangelog> {

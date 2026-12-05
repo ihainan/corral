@@ -412,6 +412,7 @@ export function HostCapabilitiesSection({
   installHintsMuted,
   onInstallHintsMutedChange,
   checking,
+  hasRunningAgents,
   onRecheck,
   onSwitchToKey,
   onCapsChange,
@@ -429,6 +430,7 @@ export function HostCapabilitiesSection({
   installHintsMuted: boolean
   onInstallHintsMutedChange: (muted: boolean) => void
   checking: boolean
+  hasRunningAgents?: boolean
   onRecheck: () => void
   onSwitchToKey?: () => void
   onCapsChange?: (caps: HostCapabilities, host?: Host) => void
@@ -550,7 +552,7 @@ export function HostCapabilitiesSection({
         ) : (
           <button type="button" className="btn host-caps-recheck" onClick={onRecheck} disabled={checking}>
             <PlugZap size={16} aria-hidden="true" />
-            {checking ? t('hostCaps.checking') : t('hostCaps.checkNow')}
+            {checking ? t('hostCaps.checking') : caps?.checked_at ? t('hostCaps.checkNow') : t('hostCaps.checkFirst')}
           </button>
         )}
       </div>
@@ -582,13 +584,18 @@ export function HostCapabilitiesSection({
               const installed = all.filter((k) => caps.agents?.[k] === 'installed')
               const known = all.some((k) => caps.agents?.[k] === 'installed' || caps.agents?.[k] === 'missing')
               if (!known) return null
+              const chipState = installed.length > 0 ? 'ok' : hasRunningAgents ? 'info' : 'missing'
+              const chipVal =
+                installed.length > 0
+                  ? installed.map((k) => t(`newAgent.kind.${k}`)).join(', ')
+                  : hasRunningAgents
+                    ? t('hostCaps.agentsNoneRunning')
+                    : t('hostCaps.agentsNone')
               return (
-                <span className={'host-cap-chip is-' + (installed.length > 0 ? 'ok' : 'missing')}>
+                <span className={'host-cap-chip is-' + chipState}>
                   <span className="host-cap-dot" aria-hidden="true" />
                   <span className="host-cap-name">{t('hostCaps.agents')}</span>
-                  <span className="host-cap-val">
-                    {installed.length > 0 ? installed.map((k) => t(`newAgent.kind.${k}`)).join(', ') : t('hostCaps.agentsNone')}
-                  </span>
+                  <span className="host-cap-val">{chipVal}</span>
                 </span>
               )
             })()}

@@ -162,9 +162,9 @@ export function isHerdrVersionSupported(raw?: string, min = HERDR_MIN_VERSION): 
 }
 
 export function shouldOfferHerdrInstall(caps?: { herdr?: string; herdr_version?: string } | null): boolean {
-  if (!caps) return true
-  if (caps.herdr !== 'installed') return true
-  if (caps.herdr_version && !isHerdrVersionSupported(caps.herdr_version)) return true
+  if (!caps) return false
+  if (caps.herdr === 'missing') return true
+  if (caps.herdr === 'installed' && caps.herdr_version && !isHerdrVersionSupported(caps.herdr_version)) return true
   return false
 }
 

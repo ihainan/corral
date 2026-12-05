@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState, type DragEvent, type FormEvent } from 'react'
-import { Check, ChevronRight, Copy, FileUp, Import, KeyRound, MoreHorizontal, Plus, Trash2, X } from 'lucide-react'
+import { Check, ChevronRight, Copy, FileUp, Import, KeyRound, MoreHorizontal, Plus, Trash2 } from 'lucide-react'
 import { api, ApiError, errorText, type Host, type KeyCred } from '../api'
 import { relTime, t } from '../i18n'
-import { Confirm, CopyButton, Dialog, EmptyState, Field, LoadError, Menu, copyText } from '../components/ui'
-import { deskRowKey, useDeskPages } from '../workbench'
+import { Confirm, CopyButton, Dialog, EmptyState, Field, LoadError, Menu, copyText, useToast } from '../components/ui'
 import { AppLink } from '../components/AppLink'
+import { buildDeleteKeyConfirm } from './pageText'
 
 // "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5…Jk0q4"
 function shortKey(k: string) {
@@ -14,21 +14,33 @@ function shortKey(k: string) {
 }
 
 export function KeysPage() {
+  const toast = useToast()
   const [keys, setKeys] = useState<KeyCred[] | null>(null)
   const [failed, setFailed] = useState(false)
+  const [hosts, setHosts] = useState<Host[] | null>(null)
+  const [hostsFailed, setHostsFailed] = useState(false)
   const [open, setOpen] = useState<number | null>(null)
   const [dialog, setDialog] = useState<React.ReactNode>(null)
-  const load = () =>
+
+  const load = () => {
     api<KeyCred[]>('GET', '/api/credentials')
       .then((k) => {
         setKeys(k)
         setFailed(false)
       })
       .catch(() => setFailed(true))
+    api<Host[]>('GET', '/api/hosts')
+      .then((h) => {
+        setHosts(h)
+        setHostsFailed(false)
+      })
+      .catch(() => setHostsFailed(true))
+  }
   useEffect(() => {
     load()
   }, [])
 
+  const usedBy = (id: number) => (hosts ?? []).filter((h) => h.auth === 'key' && h.credential_id === id)
   const generate = () => setDialog(<GenerateDialog onClose={() => setDialog(null)} onDone={() => load()} />)
   const importKey = () => setDialog(<ImportDialog onClose={() => setDialog(null)} onDone={load} />)
   const keyMenu = (k: KeyCred) => [
@@ -36,73 +48,57 @@ export function KeysPage() {
       label: t('common.delete'),
       icon: <Trash2 size={16} />,
       danger: true,
-      onSelect: () =>
+      onSelect: () => {
+        const msg = buildDeleteKeyConfirm({
+          keyId: k.id,
+          keyName: k.name,
+          hosts: hostsFailed ? null : hosts,
+          tr: (key, params) => t(key, params),
+        })
         setDialog(
           <Confirm
-            title={t('common.delete')}
-            body={t('keys.deleteConfirm', { name: k.name })}
+            title={msg.title}
+            body={msg.body}
             confirm={t('common.delete')}
             danger
             onClose={() => setDialog(null)}
             onConfirm={async () => {
               await api('DELETE', '/api/credentials/' + k.id)
+              toast(t('keys.deletedToast', { name: k.name }))
               load()
             }}
           />,
-        ),
+        )
+      },
     },
   ]
 
-  // A desktop's (UI 12): a toolbar, the keys a table — its fingerprint as ssh-keygen -l shows it, and how many of
-  // one's hosts sign in with it (read from the hosts: none said while they are not read) —; the one chosen (a click,
-  // ↑↓) beside it, whole, with those hosts.
-  const desk = useDeskPages()
-  const [hosts, setHosts] = useState<Host[] | null>(null)
-  const [hostsFailed, setHostsFailed] = useState(false)
-  const [hostsTry, setHostsTry] = useState(0)
-  const [sel, setSel] = useState<number | null>(null)
-  const pageEl = useRef<HTMLElement>(null)
-  useEffect(() => {
-    if (!desk || !keys) return
-    let live = true
-    api<Host[]>('GET', '/api/hosts').then(
-      (h) => live && (setHosts(h), setHostsFailed(false)),
-      () => live && setHostsFailed(true),
-    )
-    return () => void (live = false)
-  }, [desk, keys, hostsTry])
-  if (desk) {
-    const list = keys ?? []
-    const at = list.findIndex((k) => k.id === sel)
-    const chosen = at >= 0 ? list[at] : null
-    const usedBy = (id: number) => (hosts ?? []).filter((h) => h.auth === 'key' && h.credential_id === id)
-    const go = (i: number) => {
-      const k = list[Math.max(0, Math.min(list.length - 1, i))]
-      if (!k) return
-      setSel(k.id)
-      pageEl.current?.querySelector<HTMLElement>(`tr[data-key="${k.id}"]`)?.focus()
-    }
-    return (
-      <>
-      <main className="page page-desk" ref={pageEl}>
-        <div className="desk-bar">
-          <h1>{t('keys.title')}</h1>
-          {list.length > 0 && <span className="desk-n">{list.length}</span>}
-          <div className="spacer" />
-          {list.length > 0 && (
-            <>
-              <button className="btn desk-btn" onClick={importKey}>
-                <Import size={15} />
-                {t('keys.import')}
-              </button>
-              <button className="btn desk-btn" onClick={generate}>
-                <Plus size={15} />
-                {t('keys.generate')}
-              </button>
-            </>
-          )}
-        </div>
-        <div className="desk-body">
+  const list = keys ?? []
+
+  return (
+    <>
+      <main className="hosts-page keys-page">
+        <header className="hosts-head">
+          <div className="page-head hosts-head-inner">
+            <h1>{t('keys.title')}</h1>
+            <div className="spacer" />
+            {!(keys && keys.length === 0) && (
+              <div className="keys-head-acts">
+                <button type="button" className="btn" onClick={importKey}>
+                  <Import size={16} aria-hidden="true" />
+                  {t('keys.import')}
+                </button>
+                <button type="button" className="btn btn-primary" onClick={generate}>
+                  <Plus size={16} aria-hidden="true" />
+                  {t('keys.generate')}
+                </button>
+              </div>
+            )}
+          </div>
+        </header>
+
+        <div className="hosts-wrap">
+          <p className="lead keys-intro">{t('keys.intro')}</p>
           {failed && <LoadError onRetry={load} />}
           {keys === null && !failed && <p className="loading">{t('common.loading')}</p>}
           {keys && keys.length === 0 && (
@@ -112,11 +108,11 @@ export function KeysPage() {
               body={t('keys.emptyBody')}
               action={
                 <div className="btn-row">
-                  <button className="btn btn-primary" onClick={generate}>
+                  <button type="button" className="btn btn-primary" onClick={generate}>
                     <Plus size={16} />
                     {t('keys.generate')}
                   </button>
-                  <button className="btn" onClick={importKey}>
+                  <button type="button" className="btn" onClick={importKey}>
                     <Import size={16} />
                     {t('keys.import')}
                   </button>
@@ -124,219 +120,128 @@ export function KeysPage() {
               }
             />
           )}
-        </div>
-        {list.length > 0 && (
-          <div className="desk-split">
-            <div className="desk-split-main">
-              <table className="desk-table desk-keys" aria-label={t('keys.title')}>
-                <thead>
-                  <tr>
-                    <th className="desk-col-name">{t('keys.col.name')}</th>
-                    <th>{t('keys.col.fingerprint')}</th>
-                    <th className="desk-col-when">{t('keys.col.created')}</th>
-                    <th className="desk-col-count">{t('keys.col.hosts')}</th>
-                    <th className="desk-col-menu"><span className="sr-only">{t('common.more')}</span></th>
-                  </tr>
-                </thead>
-                <tbody
-                  onKeyDown={(e) => {
-                    const on = deskRowKey(e)
-                    if (!on) return
-                    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-                      e.preventDefault()
-                      // (None chosen — Escape — the row in focus still the place to move from.)
-                      const from = at >= 0 ? at : list.findIndex((k) => String(k.id) === (e.target as HTMLElement).closest('tr')?.dataset.key)
-                      go(from < 0 ? 0 : from + (e.key === 'ArrowDown' ? 1 : -1))
-                    } else if (e.key === 'Home' || e.key === 'End') {
-                      e.preventDefault()
-                      go(e.key === 'Home' ? 0 : list.length - 1)
-                    } else if (e.key === 'Escape' && on === 'row' && sel !== null) {
-                      e.preventDefault()
-                      setSel(null)
-                    }
-                  }}
-                >
-                  {list.map((k, i) => {
-                    const on = k.id === sel
-                    return (
-                      <tr
-                        key={k.id}
-                        data-key={k.id}
-                        className={on ? 'is-sel' : undefined}
-                        aria-selected={on}
-                        tabIndex={on || (at < 0 && i === 0) ? 0 : -1}
-                        onClick={() => setSel(k.id)}
-                        onFocus={() => setSel(k.id)}
-                        onContextMenu={(e) => {
-                          e.preventDefault()
-                          setSel(k.id)
-                          e.currentTarget.querySelector<HTMLElement>('.desk-col-menu .icon-btn')?.click()
-                        }}
-                      >
-                        <td className="desk-col-name">
-                          <span className="desk-name">
-                            <KeyRound className="desk-icon" size={15} strokeWidth={1.75} aria-hidden="true" />
-                            <span className="desk-ellipsis">{k.name}</span>
+          {list.length > 0 && (
+            <section className="hosts-section" aria-labelledby="keys-list-title">
+              <div className="hosts-sec-head">
+                <h2 id="keys-list-title">
+                  {t('keys.title')}
+                  <span className="hosts-sec-count">{list.length}</span>
+                </h2>
+              </div>
+              <ul className="hosts-group">
+                {list.map((k) => {
+                  const isOpen = open === k.id
+                  const used = hosts ? usedBy(k.id) : null
+                  const subParts = [k.fingerprint || shortKey(k.public_key)]
+                  if (used !== null) {
+                    subParts.push(
+                      used.length === 0
+                        ? t('keys.usedByNone')
+                        : t(used.length === 1 ? 'keys.usedCountOne' : 'keys.usedCount', { n: used.length }),
+                    )
+                  }
+                  return (
+                    <li key={k.id} className="hosts-item keys-item">
+                      <div className="hosts-row-shell keys-row-shell">
+                        <button
+                          type="button"
+                          className="hosts-row-hit"
+                          aria-expanded={isOpen}
+                          aria-label={k.name}
+                          onClick={() => setOpen(isOpen ? null : k.id)}
+                        />
+                        <span className="hosts-row-icon" aria-hidden="true">
+                          <KeyRound size={18} strokeWidth={1.75} />
+                        </span>
+                        <span className="hosts-row-body">
+                          <span className="hosts-row-title">{k.name}</span>
+                          <span className="hosts-row-sub keys-row-sub">{subParts.join(' · ')}</span>
+                        </span>
+                        <span className="hosts-row-trail keys-row-trail">
+                          <span className="hosts-row-meta" title={new Date(k.created_at * 1000).toLocaleString()}>
+                            {relTime(k.created_at)}
                           </span>
-                        </td>
-                        <td className="desk-mono desk-dim"><span className="desk-ellipsis" title={k.fingerprint || k.public_key}>{k.fingerprint || shortKey(k.public_key)}</span></td>
-                        <td className="desk-dim" title={new Date(k.created_at * 1000).toLocaleString()}>{relTime(k.created_at)}</td>
-                        <td className="tnum desk-dim">{hosts ? usedBy(k.id).length : hostsFailed ? '—' : ''}</td>
-                        <td className="desk-col-menu" onClick={(e) => e.stopPropagation()}>
+                          <CopyKey text={k.public_key} name={k.name} />
                           <Menu
                             label={k.name}
+                            heading={k.name}
                             button={(o, toggle) => (
-                              <button className="icon-btn" tabIndex={-1} aria-label={`${t('common.more')}：${k.name}`} aria-expanded={o} onClick={toggle}>
+                              <button
+                                type="button"
+                                className="icon-btn hosts-row-more"
+                                aria-label={`${t('common.more')}：${k.name}`}
+                                aria-expanded={o}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  toggle(e)
+                                }}
+                              >
                                 <MoreHorizontal size={16} />
                               </button>
                             )}
                             items={() => keyMenu(k)}
                           />
-                        </td>
-                      </tr>
-                    )
-                  })}
-                </tbody>
-              </table>
-            </div>
-            {chosen && (
-              <aside className="desk-aside" aria-label={chosen.name}>
-                <div className="desk-aside-head">
-                  <h2>{chosen.name}</h2>
-                  <button type="button" className="icon-btn" onClick={() => (pageEl.current?.querySelector<HTMLElement>(`tr[data-key="${chosen.id}"]`)?.focus(), setSel(null))} aria-label={t('common.close')} title={t('common.close')}>
-                    <X size={16} />
-                  </button>
-                </div>
-                <dl className="desk-aside-list">
-                  <div>
-                    <dt>{t('keys.col.fingerprint')}</dt>
-                    <dd className="desk-mono">{chosen.fingerprint || '—'}</dd>
-                  </div>
-                  <div>
-                    <dt>{t('keys.publicKey')}</dt>
-                    <dd>
-                      <div className="pubkey"><code>{chosen.public_key}</code></div>
-                      <CopyButton text={chosen.public_key} label={t('keys.copyPublic')} />
-                    </dd>
-                  </div>
-                  <div>
-                    <dt>{t('keys.col.created')}</dt>
-                    <dd>{new Date(chosen.created_at * 1000).toLocaleString()}</dd>
-                  </div>
-                  <div>
-                    <dt>{t('keys.usedBy')}</dt>
-                    <dd>
-                      {hosts === null && hostsFailed ? (
-                        <>
-                          {t('keys.usedByFailed')}{' '}
-                          <button type="button" className="link-btn" onClick={() => setHostsTry((n) => n + 1)}>{t('common.retry')}</button>
-                        </>
-                      ) : hosts === null ? (
-                        '…'
-                      ) : usedBy(chosen.id).length === 0 ? (
-                        t('keys.usedByNone')
-                      ) : (
-                        <ul className="desk-aside-links">
-                          {usedBy(chosen.id).map((h) => (
-                            <li key={h.id}>
-                              <AppLink href={`/hosts/${h.id}/edit`}>{h.name}</AppLink>
-                            </li>
-                          ))}
-                        </ul>
+                          <ChevronRight
+                            className={'hosts-row-chev keys-row-chev' + (isOpen ? ' is-open' : '')}
+                            size={16}
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                          />
+                        </span>
+                      </div>
+                      {isOpen && (
+                        <div className="keys-detail">
+                          <dl className="keys-detail-list">
+                            <div>
+                              <dt>{t('keys.col.fingerprint')}</dt>
+                              <dd className="mono">{k.fingerprint || '—'}</dd>
+                            </div>
+                            <div>
+                              <dt>{t('keys.publicKey')}</dt>
+                              <dd>
+                                <div className="pubkey">
+                                  <code>{k.public_key}</code>
+                                  <CopyButton text={k.public_key} />
+                                </div>
+                              </dd>
+                            </div>
+                            <div>
+                              <dt>{t('keys.usedBy')}</dt>
+                              <dd>
+                                {hostsFailed ? (
+                                  <>
+                                    {t('keys.usedByFailed')}{' '}
+                                    <button type="button" className="link-btn" onClick={load}>
+                                      {t('common.retry')}
+                                    </button>
+                                  </>
+                                ) : used === null ? (
+                                  '…'
+                                ) : used.length === 0 ? (
+                                  t('keys.usedByNone')
+                                ) : (
+                                  <ul className="keys-used-links">
+                                    {used.map((h) => (
+                                      <li key={h.id}>
+                                        <AppLink href={`/hosts/${h.id}/edit`}>{h.name}</AppLink>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                )}
+                              </dd>
+                            </div>
+                          </dl>
+                        </div>
                       )}
-                    </dd>
-                  </div>
-                </dl>
-              </aside>
-            )}
-          </div>
-        )}
+                    </li>
+                  )
+                })}
+              </ul>
+            </section>
+          )}
+        </div>
       </main>
       {dialog}
-      </>
-    )
-  }
-
-  return (
-    <>
-    <main className="page">
-      <div className="page-head">
-        <h1>{t('keys.title')}</h1>
-        <div className="spacer" />
-        {/* (With their icons, as the other pages' buttons here — ux1101 PG-41; in
-            the empty state instead while there are none, as on the hosts page.) */}
-        {!(keys && keys.length === 0) && (
-          <>
-            <button className="btn" onClick={importKey}>
-              <Import size={16} />
-              {t('keys.import')}
-            </button>
-            <button className="btn" onClick={generate}>
-              <Plus size={16} />
-              {t('keys.generate')}
-            </button>
-          </>
-        )}
-      </div>
-      <p className="lead page-lead">{t('keys.intro')}</p>
-      {failed && <LoadError onRetry={load} />}
-      {keys === null && !failed && <p className="loading">{t('common.loading')}</p>}
-      {keys && keys.length === 0 && (
-        <EmptyState
-          icon={<KeyRound size={20} strokeWidth={1.75} />}
-          title={t('keys.empty')}
-          body={t('keys.emptyBody')}
-          action={
-            <div className="btn-row">
-              <button className="btn btn-primary" onClick={generate}>
-                <Plus size={16} />
-                {t('keys.generate')}
-              </button>
-              <button className="btn" onClick={importKey}>
-                <Import size={16} />
-                {t('keys.import')}
-              </button>
-            </div>
-          }
-        />
-      )}
-      {keys && keys.length > 0 && (
-        <ul className="rows">
-          {keys.map((k) => (
-            <li key={k.id} className="row-group">
-              <div className="row">
-                {/* (A press shows the whole key: the chevron says so, as a host's row connects — ux1101 PG-13.) */}
-                <button className="row-main has-chev" onClick={() => setOpen(open === k.id ? null : k.id)} aria-expanded={open === k.id}>
-                  <KeyRound className="row-icon" size={18} strokeWidth={1.75} />
-                  <span className="row-title">{k.name}</span>
-                  <span className="row-meta">{relTime(k.created_at)}</span>
-                  <span className="row-sub key-short">{shortKey(k.public_key)}</span>
-                  <ChevronRight className="row-chev" size={16} aria-hidden="true" />
-                </button>
-                <div className="row-actions">
-                  <CopyKey text={k.public_key} name={k.name} />
-                  <Menu
-                    label={k.name}
-                    button={(o, toggle) => (
-                      <button className="icon-btn" aria-label={`${t('common.more')}：${k.name}`} aria-expanded={o} onClick={toggle}>
-                        <MoreHorizontal size={18} />
-                      </button>
-                    )}
-                    items={() => keyMenu(k)}
-                  />
-                </div>
-              </div>
-              {open === k.id && (
-                <div className="pubkey" style={{ margin: '0 8px 12px 38px' }}>
-                  <code>{k.public_key}</code>
-                </div>
-              )}
-            </li>
-          ))}
-        </ul>
-      )}
-    </main>
-    {dialog}
     </>
   )
 }
@@ -349,10 +254,11 @@ function CopyKey({ text, name }: { text: string; name: string }) {
   return (
     <button
       type="button"
-      className="icon-btn"
+      className="icon-btn hosts-row-more"
       aria-label={label}
       title={t('keys.copyPublic')}
-      onClick={async () => {
+      onClick={async (e) => {
+        e.stopPropagation()
         if (await copyText(text)) {
           setDone(true)
           setTimeout(() => setDone(false), 1500)

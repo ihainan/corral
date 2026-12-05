@@ -3087,7 +3087,8 @@ function useCategorySummaries(push: ReturnType<typeof usePushInfo>, lang: Lang):
 export function SettingsPage() {
   const desktop = useDesktopSettings()
   const path = usePath()
-  const { me, boot } = useSession()
+  const { me, setMe, boot } = useSession()
+  const toast = useToast()
   const prefs = usePrefs()
   const push = usePushInfo()
   const [lang, setLangState] = useState<Lang>(getLang())
@@ -3344,6 +3345,22 @@ export function SettingsPage() {
               </div>
             </section>
           ))}
+
+          <section className="section" data-settings-section="signOut">
+            <div className="settings-group">
+              <button
+                type="button"
+                className="setting setting-link settings-signout-row"
+                onClick={() => void signOut(setMe, toast)}
+              >
+                <LogOut size={18} strokeWidth={1.75} className="row-icon" aria-hidden="true" />
+                <span className="setting-label">
+                  <span>{t('nav.signOut')}</span>
+                  {me?.username && <span className="hint settings-cat-summary">@{me.username}</span>}
+                </span>
+              </button>
+            </div>
+          </section>
         </>
       )}
     </main>

@@ -354,9 +354,9 @@ assert.equal(shouldLockHorizontalSwipe({ dx: 30, dy: 2, startX: 120, wasOpen: tr
   // Fix 8: Desktop/tablet sort always available when hosts > 0
   assert.match(hostsSrc, /const showSort = shouldShowHostsSort\(hosts\?\.length \?\? 0, !showMoreBtn\)/)
 
-  // Fix 9: Clicking an already-open ⋯ button toggles the menu closed
+  // Fix 9: Clicking an already-open ⋯ button toggles the menu closed (HostRow opens bottom sheet on coarse touch)
   assert.equal(
-    (hostsSrc.match(/setMenuState\(\(cur\) => \(cur \? null : \{ anchor: rect, at: 'below', sheet: false \}\)\)/g) || []).length,
+    (hostsSrc.match(/setMenuState\(\(cur\) => \(cur \? null : \{ anchor: rect, at: 'below', sheet: (?:false|coarse) \}\)\)/g) || []).length,
     2,
     'both SessionRow and HostRow ⋯ buttons must toggle menuState',
   )
@@ -373,7 +373,7 @@ assert.equal(shouldLockHorizontalSwipe({ dx: 30, dy: 2, startX: 120, wasOpen: tr
   assert.match(hostsSrc, /await api\('DELETE', '\/api\/sessions\/' \+ s\.id\)/)
   assert.ok(!hostsSrc.includes('live-close'), 'session rows must not render a permanent × close button')
   assert.match(hostsSrc, /hosts-swipe-end hosts-swipe-disconnect/)
-  assert.match(hostsSrc, /t\('hosts\.newSession'\)/)
+  assert.match(hostsSrc, /t\(newSessionLabelKey\(newChoice\)\)/)
   assert.match(hostsSrc, /<DeleteHostAlert/)
   assert.match(hostsSrc, /<AccessTierBadge/)
   assert.match(hostsSrc, /h\.credential_unreadable/)
