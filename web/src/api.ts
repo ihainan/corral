@@ -47,7 +47,14 @@ export interface Bootstrap {
 export type CapState = 'installed' | 'missing' | 'unknown'
 export type ProcState = 'readable' | 'unreadable' | 'missing' | 'unknown'
 export type TriState = 'yes' | 'no' | 'unknown'
-export type DiagStatus = 'available' | 'partial' | 'unavailable' | 'unknown'
+export type DiagStatus =
+  | 'available'
+  | 'partial'
+  | 'unavailable'
+  | 'unknown'
+  | 'not_enabled'
+  | 'not_configured'
+  | 'not_needed'
 export type CorraldDiagState = 'running' | 'stopped' | 'not_installed' | 'unsupported'
 export type DiagFeature =
   | 'agents_convo'
@@ -89,6 +96,7 @@ export interface HostDiagIssue {
 export interface HostDiagItem {
   feature: DiagFeature | string
   status: DiagStatus
+  optional?: boolean
   reason_code?: string
   suggestion_code?: string
   params?: Record<string, string>
@@ -96,6 +104,7 @@ export interface HostDiagItem {
 
 export interface HostDiagnostics {
   checked_at?: number
+  needs_probe?: boolean
   corrald_state: CorraldDiagState
   primary_issue?: HostDiagIssue
   notes?: HostDiagIssue[]

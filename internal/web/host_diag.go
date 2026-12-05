@@ -73,6 +73,7 @@ func EvaluateHostDiagnostics(in HostDiagInput) *store.HostDiagnostics {
 
 	return &store.HostDiagnostics{
 		CheckedAt:    checkedAt,
+		NeedsProbe:   capsNeedDiagProbe(caps),
 		CorraldState: corraldState,
 		PrimaryIssue: evalPrimaryIssue(in),
 		Notes:        notes,
@@ -100,10 +101,28 @@ func isUncheckedCaps(caps *store.HostCapabilities) bool {
 		return true
 	}
 	return caps.OS == "" &&
+		caps.Arch == "" &&
+		caps.Machine == "" &&
 		caps.ProcStat == "" &&
-		caps.Tmux == store.CapUnknown &&
-		caps.Herdr == store.CapUnknown &&
-		caps.Python3 == ""
+		(caps.Tmux == "" || caps.Tmux == store.CapUnknown) &&
+		(caps.Herdr == "" || caps.Herdr == store.CapUnknown) &&
+		caps.Python3 == "" &&
+		len(caps.Agents) == 0
+}
+
+// capsNeedDiagProbe reports whether a host has never been probed or only has a
+// legacy capability cache missing the extended diagnostic probe fields.
+func capsNeedDiagProbe(caps *store.HostCapabilities) bool {
+	if isUncheckedCaps(caps) {
+		return true
+	}
+	if caps.ProcStat == "" || caps.ProcEnviron == "" || caps.Python3 == "" || caps.InContainer == "" || caps.IsWSL == "" {
+		return true
+	}
+	if caps.Tmux == store.CapInstalled && caps.TmuxSessions == "" {
+		return true
+	}
+	return false
 }
 
 func uncheckedDiagItem(feature, auth string) store.HostDiagItem {
@@ -327,6 +346,33 @@ func evalTmuxPanes(in HostDiagInput) store.HostDiagItem {
 		}
 	}
 	if caps.ProcStat == "" {
+		if caps.TmuxVersion != "" {
+			if atLeast30, parsed := tmuxVersionAtLeast(caps.TmuxVersion, 3, 0); parsed && !atLeast30 {
+				item := store.HostDiagItem{
+					Feature:    DiagFeatureTmuxPanes,
+					Status:     store.DiagPartial,
+					ReasonCode: "tmux_too_old",
+					Params: map[string]string{
+						"version":     caps.TmuxVersion,
+						"min_version": MinTmuxVersion,
+					},
+				}
+				if cmd := tmuxInstallCmdFor(osNorm, distro); cmd != "" {
+					item.SuggestionCode = "upgrade_tmux_cmd"
+					item.Params["cmd"] = cmd
+				} else {
+					item.SuggestionCode = "upgrade_tmux_generic"
+				}
+				return item
+			}
+			return store.HostDiagItem{
+				Feature:        DiagFeatureTmuxPanes,
+				Status:         store.DiagUnknown,
+				ReasonCode:     "legacy_probe_tmux",
+				SuggestionCode: "run_check",
+				Params:         map[string]string{"version": caps.TmuxVersion},
+			}
+		}
 		return store.HostDiagItem{
 			Feature:        DiagFeatureTmuxPanes,
 			Status:         store.DiagUnknown,
@@ -574,7 +620,8 @@ func evalCorraldPush(in HostDiagInput, corraldState string) store.HostDiagItem {
 		}
 		return store.HostDiagItem{
 			Feature:        DiagFeatureCorraldPush,
-			Status:         store.DiagUnavailable,
+			Optional:       true,
+			Status:         store.DiagNotEnabled,
 			ReasonCode:     "corrald_unsupported_platform",
 			SuggestionCode: "corrald_fallback_ssh",
 			Params:         params,
@@ -583,7 +630,8 @@ func evalCorraldPush(in HostDiagInput, corraldState string) store.HostDiagItem {
 	if in.Auth == store.AuthAsk || in.CredUnreadable {
 		return store.HostDiagItem{
 			Feature:        DiagFeatureCorraldPush,
-			Status:         store.DiagUnavailable,
+			Optional:       true,
+			Status:         store.DiagNotEnabled,
 			ReasonCode:     "corrald_needs_saved_cred",
 			SuggestionCode: "switch_to_key",
 		}
@@ -591,7 +639,8 @@ func evalCorraldPush(in HostDiagInput, corraldState string) store.HostDiagItem {
 	if in.CorraldAdminDisabled {
 		return store.HostDiagItem{
 			Feature:        DiagFeatureCorraldPush,
-			Status:         store.DiagUnavailable,
+			Optional:       true,
+			Status:         store.DiagNotEnabled,
 			ReasonCode:     "corrald_admin_disabled",
 			SuggestionCode: "corrald_fallback_ssh",
 		}
@@ -599,6 +648,7 @@ func evalCorraldPush(in HostDiagInput, corraldState string) store.HostDiagItem {
 	if corraldState == store.CorraldDiagRunning {
 		return store.HostDiagItem{
 			Feature:    DiagFeatureCorraldPush,
+			Optional:   true,
 			Status:     store.DiagAvailable,
 			ReasonCode: "corrald_running",
 		}
@@ -606,7 +656,8 @@ func evalCorraldPush(in HostDiagInput, corraldState string) store.HostDiagItem {
 	if !in.CorraldGatewayAvail {
 		return store.HostDiagItem{
 			Feature:        DiagFeatureCorraldPush,
-			Status:         store.DiagUnavailable,
+			Optional:       true,
+			Status:         store.DiagNotConfigured,
 			ReasonCode:     "corrald_gateway_unavailable",
 			SuggestionCode: "corrald_fallback_ssh",
 		}
@@ -615,7 +666,8 @@ func evalCorraldPush(in HostDiagInput, corraldState string) store.HostDiagItem {
 		if in.CorraldUserPaused || in.CorraldRawState == gw.StatePaused {
 			return store.HostDiagItem{
 				Feature:        DiagFeatureCorraldPush,
-				Status:         store.DiagPartial,
+				Optional:       true,
+				Status:         store.DiagNotEnabled,
 				ReasonCode:     "corrald_paused",
 				SuggestionCode: "corrald_resume",
 			}
@@ -623,56 +675,87 @@ func evalCorraldPush(in HostDiagInput, corraldState string) store.HostDiagItem {
 		if in.CorraldRawState == gw.StateError || in.CorraldRawState == gw.StateIncompatible {
 			return store.HostDiagItem{
 				Feature:        DiagFeatureCorraldPush,
-				Status:         store.DiagUnavailable,
+				Optional:       true,
+				Status:         store.DiagPartial,
 				ReasonCode:     "corrald_error",
 				SuggestionCode: "corrald_retry",
 			}
 		}
 		return store.HostDiagItem{
 			Feature:        DiagFeatureCorraldPush,
-			Status:         store.DiagPartial,
+			Optional:       true,
+			Status:         store.DiagNotEnabled,
 			ReasonCode:     "corrald_stopped",
 			SuggestionCode: "corrald_start_or_connect",
 		}
 	}
 	return store.HostDiagItem{
 		Feature:        DiagFeatureCorraldPush,
-		Status:         store.DiagUnavailable,
+		Optional:       true,
+		Status:         store.DiagNotEnabled,
 		ReasonCode:     "corrald_not_installed",
 		SuggestionCode: "corrald_install",
 	}
 }
 
 func evalHerdrInstall(in HostDiagInput) store.HostDiagItem {
+	caps := in.Caps
+	if caps != nil && caps.Herdr == store.CapInstalled {
+		if caps.HerdrVersion == "" || herdr.VersionAtLeast(caps.HerdrVersion, herdr.MinVersion) {
+			if caps.HerdrVersion != "" {
+				return store.HostDiagItem{
+					Feature:    DiagFeatureHerdrInstall,
+					Optional:   true,
+					Status:     store.DiagNotNeeded,
+					ReasonCode: "herdr_already_installed",
+					Params:     map[string]string{"version": caps.HerdrVersion},
+				}
+			}
+			return store.HostDiagItem{
+				Feature:    DiagFeatureHerdrInstall,
+				Optional:   true,
+				Status:     store.DiagNotNeeded,
+				ReasonCode: "herdr_already_installed_no_ver",
+			}
+		}
+	}
 	if in.HerdrDist == nil {
 		return store.HostDiagItem{
 			Feature:        DiagFeatureHerdrInstall,
-			Status:         store.DiagUnavailable,
+			Optional:       true,
+			Status:         store.DiagNotConfigured,
 			ReasonCode:     "herdr_dist_unavailable",
 			SuggestionCode: "herdr_dist_admin",
 		}
 	}
-	caps := in.Caps
 	osNorm, friendlyOS, archNorm, _ := capsPlatform(caps)
 	if caps == nil || osNorm == "" || archNorm == "" {
-		return uncheckedDiagItem(DiagFeatureHerdrInstall, in.Auth)
+		item := uncheckedDiagItem(DiagFeatureHerdrInstall, in.Auth)
+		item.Optional = true
+		return item
 	}
 	if _, ok := in.HerdrDist.Binary(osNorm, archNorm); ok {
 		sugg := ""
+		params := map[string]string{"os": friendlyOS, "arch": archNorm}
 		if caps.Herdr == store.CapMissing {
 			sugg = "herdr_install_ready_action"
+		} else if caps.Herdr == store.CapInstalled && caps.HerdrVersion != "" && !herdr.VersionAtLeast(caps.HerdrVersion, herdr.MinVersion) {
+			sugg = "upgrade_herdr"
+			params["min_version"] = herdr.MinVersion
 		}
 		return store.HostDiagItem{
 			Feature:        DiagFeatureHerdrInstall,
+			Optional:       true,
 			Status:         store.DiagAvailable,
 			ReasonCode:     "herdr_install_supported",
 			SuggestionCode: sugg,
-			Params:         map[string]string{"os": friendlyOS, "arch": archNorm},
+			Params:         params,
 		}
 	}
 	return store.HostDiagItem{
 		Feature:        DiagFeatureHerdrInstall,
-		Status:         store.DiagUnavailable,
+		Optional:       true,
+		Status:         store.DiagNotConfigured,
 		ReasonCode:     "herdr_install_unsupported",
 		SuggestionCode: "herdr_install_manual",
 		Params:         map[string]string{"os": friendlyOS, "arch": archNorm},
@@ -760,8 +843,10 @@ func (s *Server) apiProbeHost(w http.ResponseWriter, r *http.Request) {
 	// for this host if its config still matches (also works for ask-password
 	// hosts while connected).
 	cfg := hostConfig(h)
+	triedOpenSession := false
 	for _, rs := range s.terms.Running(u.ID, h.ID) {
 		if rs.HostConfig == cfg && rs.Client() != nil {
+			triedOpenSession = true
 			startedAt := time.Now()
 			caps := probeHostCapabilities(ctx, rs.Client(), startedAt.Unix())
 			if caps != nil && !isUncheckedCaps(caps) {
@@ -786,6 +871,17 @@ func (s *Server) apiProbeHost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if h.Auth == store.AuthAsk {
+		if triedOpenSession {
+			refreshed, rerr := s.store.Host(ctx, u.ID, h.ID)
+			if rerr != nil {
+				refreshed = h
+			}
+			s.enrichHosts(ctx, u.ID, refreshed)
+			c := hostCheck{OK: false, Stage: "probe", Reason: "failed", Host: refreshed, Diagnostics: refreshed.Diagnostics}
+			s.audit(r, "host.probe", hostTarget(h), checkDetail(h.ID, c))
+			writeJSON(w, http.StatusOK, c)
+			return
+		}
 		writeError(w, http.StatusConflict, "ask_auth_requires_session", "open a terminal session or switch to key authentication to check this host")
 		return
 	}
@@ -837,13 +933,18 @@ func (s *Server) apiProbeHost(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
 		return
 	}
-	if c.OK && c.Capabilities != nil {
+	if c.OK && c.Capabilities != nil && !isUncheckedCaps(c.Capabilities) {
 		s.maybeCacheHostCapabilities(ctx, u.ID, h.ID, h, c.Capabilities, c.probeStartedAt)
+	} else if c.OK {
+		c.OK = false
+		c.Stage = "probe"
+		c.Reason = "failed"
+		c.Capabilities = nil
 	}
 	refreshed, rerr := s.store.Host(ctx, u.ID, h.ID)
 	if rerr != nil {
 		refreshed = h
-		if c.Capabilities != nil {
+		if c.OK && c.Capabilities != nil {
 			refreshed.Capabilities = c.Capabilities
 		}
 	}

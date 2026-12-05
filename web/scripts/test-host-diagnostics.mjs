@@ -88,6 +88,7 @@ const reactStubUrl = `data:text/javascript;base64,${Buffer.from(
 export default R
 export const useCallback = R.useCallback
 export const useEffect = R.useEffect
+export const useRef = R.useRef
 export const useState = R.useState
 `,
 ).toString('base64')}`
@@ -109,7 +110,7 @@ const pageUrl = loadTs(
 )
 const { HostDiagnosticsPanel } = await import(pageUrl)
 
-// 1. diagSummaryCounts aggregates statuses accurately.
+// 1. diagSummaryCounts, diagSummaryMessage, diagBadgeTone, and shouldAutoProbeHost.
 {
   const counts = diagLogic.diagSummaryCounts({
     corrald_state: 'not_installed',
@@ -118,11 +119,101 @@ const { HostDiagnosticsPanel } = await import(pageUrl)
       { feature: 'tmux_panes', status: 'partial' },
       { feature: 'herdr_workbench', status: 'unavailable' },
       { feature: 'sqlite_convo', status: 'unavailable' },
-      { feature: 'corrald_push', status: 'unknown' },
-      { feature: 'herdr_install', status: 'available' },
+      { feature: 'corrald_push', optional: true, status: 'not_enabled' },
+      { feature: 'herdr_install', optional: true, status: 'not_configured' },
     ],
   })
-  assert.deepEqual(counts, { available: 2, partial: 1, unavailable: 2, unknown: 1, total: 6 })
+  assert.deepEqual(counts, {
+    available: 1,
+    partial: 1,
+    unavailable: 2,
+    unknown: 0,
+    neutral: 2,
+    total: 6,
+    coreAvailable: 1,
+    corePartial: 1,
+    coreUnavailable: 2,
+    coreUnknown: 0,
+    coreAttention: 3,
+    coreTotal: 4,
+  })
+  assert.deepEqual(
+    diagLogic.diagSummaryMessage({
+      corrald_state: 'not_installed',
+      items: [
+        { feature: 'agents_convo', status: 'available' },
+        { feature: 'tmux_panes', status: 'available' },
+        { feature: 'herdr_workbench', status: 'available' },
+        { feature: 'sqlite_convo', status: 'available' },
+        { feature: 'corrald_push', optional: true, status: 'not_enabled' },
+        { feature: 'herdr_install', optional: true, status: 'not_needed' },
+      ],
+    }),
+    { key: 'hostDiag.summaryAllReady' },
+  )
+  assert.deepEqual(
+    diagLogic.diagSummaryMessage({
+      corrald_state: 'not_installed',
+      items: [
+        { feature: 'agents_convo', status: 'unknown' },
+        { feature: 'tmux_panes', status: 'unknown' },
+        { feature: 'herdr_workbench', status: 'unknown' },
+        { feature: 'sqlite_convo', status: 'unknown' },
+        { feature: 'corrald_push', optional: true, status: 'not_enabled' },
+        { feature: 'herdr_install', optional: true, status: 'not_configured' },
+      ],
+    }),
+    null,
+  )
+  assert.deepEqual(
+    diagLogic.diagSummaryMessage({
+      corrald_state: 'not_installed',
+      items: [
+        { feature: 'agents_convo', status: 'unknown' },
+        { feature: 'tmux_panes', status: 'unknown' },
+        { feature: 'herdr_workbench', status: 'available' },
+        { feature: 'sqlite_convo', status: 'unknown' },
+        { feature: 'corrald_push', optional: true, status: 'not_enabled' },
+        { feature: 'herdr_install', optional: true, status: 'not_needed' },
+      ],
+    }),
+    { key: 'hostDiag.summaryPending', params: { count: 3 } },
+  )
+  assert.equal(diagLogic.diagBadgeTone({ feature: 'agents_convo', status: 'available' }), 'is-ok')
+  assert.equal(diagLogic.diagBadgeTone({ feature: 'tmux_panes', status: 'partial' }), 'is-warn')
+  assert.equal(diagLogic.diagBadgeTone({ feature: 'sqlite_convo', status: 'unavailable' }), 'is-danger')
+  assert.equal(diagLogic.diagBadgeTone({ feature: 'corrald_push', optional: true, status: 'not_enabled' }), '')
+  assert.equal(diagLogic.diagBadgeTone({ feature: 'herdr_install', optional: true, status: 'not_needed' }), '')
+  assert.equal(diagLogic.diagBadgeTone({ feature: 'herdr_install', optional: true, status: 'not_configured' }), '')
+  // Even if an optional item ever carried 'unavailable', it must stay neutral.
+  assert.equal(diagLogic.diagBadgeTone({ feature: 'corrald_push', optional: true, status: 'unavailable' }), '')
+
+  assert.equal(diagLogic.shouldAutoProbeHost({ capabilities: null, diagnostics: { corrald_state: 'not_installed', needs_probe: true, items: [] } }), true)
+  assert.equal(
+    diagLogic.shouldAutoProbeHost({
+      capabilities: { os: 'Linux', arch: 'amd64', tmux: 'installed', herdr: 'installed', checked_at: 1700000000 },
+    }),
+    true,
+  )
+  assert.equal(
+    diagLogic.shouldAutoProbeHost({
+      capabilities: {
+        os: 'Linux',
+        arch: 'amd64',
+        proc_stat: 'readable',
+        proc_environ: 'readable',
+        python3: 'installed',
+        in_container: 'no',
+        is_wsl: 'no',
+        tmux: 'installed',
+        tmux_sessions: 'yes',
+        herdr: 'installed',
+        checked_at: 1700000000,
+      },
+      diagnostics: { corrald_state: 'not_installed', needs_probe: false, items: [] },
+    }),
+    false,
+  )
 }
 
 // 2. pickAgentsEmptyDiagHint prioritizes open session hosts with primary_issue.
@@ -288,12 +379,14 @@ const { HostDiagnosticsPanel } = await import(pageUrl)
       },
       {
         feature: 'corrald_push',
-        status: 'unavailable',
+        optional: true,
+        status: 'not_enabled',
         reason_code: 'corrald_not_installed',
         suggestion_code: 'corrald_install',
       },
       {
         feature: 'herdr_install',
+        optional: true,
         status: 'available',
         reason_code: 'herdr_install_supported',
         suggestion_code: 'herdr_install_ready_action',
@@ -314,7 +407,13 @@ const { HostDiagnosticsPanel } = await import(pageUrl)
   )
   assert.ok(htmlZh.includes('alpine-box'), 'zh renders host name')
   assert.ok(htmlZh.includes('重新检查'), 'zh renders recheck button')
-  assert.ok(htmlZh.includes('2/6 项可用'), 'zh renders ready summary count')
+  assert.ok(htmlZh.includes('3 项需要处理'), 'zh renders core attention summary')
+  assert.ok(!htmlZh.includes('/6'), 'does not show /6 denominator')
+  assert.ok(htmlZh.includes('class="sm-badge is-ok"'), 'reuses sm-badge class for available')
+  assert.ok(htmlZh.includes('class="sm-badge is-warn"'), 'reuses sm-badge class for partial')
+  assert.ok(htmlZh.includes('class="sm-badge is-danger"'), 'reuses sm-badge class for core unavailable')
+  assert.ok(htmlZh.includes('class="sm-badge">未启用</span>'), 'optional corrald uses neutral sm-badge')
+  assert.ok(!htmlZh.includes('host-diag-badge'), 'does not use custom host-diag-badge class')
   assert.ok(htmlZh.includes('apk add py3-sqlite3'), 'zh renders copyable sqlite3 command')
   assert.ok(htmlZh.includes('当前主机位于容器内'), 'zh renders container note')
   assert.ok(htmlZh.includes('连接超时'), 'zh renders probe error alert')
@@ -330,10 +429,157 @@ const { HostDiagnosticsPanel } = await import(pageUrl)
     }),
   )
   assert.ok(htmlEn.includes('Check again'), 'en renders recheck button')
-  assert.ok(htmlEn.includes('2/6 ready'), 'en renders ready summary count')
+  assert.ok(htmlEn.includes('3 features need attention'), 'en renders core attention summary')
   assert.ok(htmlEn.includes('apk add py3-sqlite3'), 'en renders sqlite3 command')
   assert.ok(htmlEn.includes('This host is inside a container'), 'en renders container note')
   assert.ok(!htmlEn.includes('hostDiag.'), 'en has no untranslated hostDiag keys')
+}
+
+// 4b. Auto-probe loading state shows loading card and does NOT render unchecked feature rows.
+{
+  const uncheckedHost = {
+    id: 43,
+    name: 'new-box',
+    address: '10.0.0.9',
+    port: 22,
+    username: 'dev',
+    auth: 'key',
+    capabilities: null,
+  }
+  const uncheckedDiag = {
+    needs_probe: true,
+    corrald_state: 'not_installed',
+    items: [
+      { feature: 'agents_convo', status: 'unknown', reason_code: 'not_checked', suggestion_code: 'run_check' },
+      { feature: 'tmux_panes', status: 'unknown', reason_code: 'not_checked', suggestion_code: 'run_check' },
+    ],
+  }
+  i18n.setLang('zh-CN')
+  const htmlLoading = renderToStaticMarkup(
+    React.createElement(HostDiagnosticsPanel, {
+      host: uncheckedHost,
+      diagnostics: uncheckedDiag,
+      probing: true,
+      autoProbing: true,
+      onRecheck: () => {},
+    }),
+  )
+  assert.ok(htmlLoading.includes('正在探测主机能力…'), 'renders auto-probe loading lead')
+  assert.ok(htmlLoading.includes('正在检查…'), 'renders checking state in header/button')
+  assert.ok(!htmlLoading.includes('尚未检查'), 'does not show never-checked while auto-probing')
+  assert.ok(!htmlLoading.includes('data-status="unknown"'), 'does not render a page of unchecked rows while loading')
+}
+
+// 4c. Legacy cache display after failed auto-probe preserves old fields, check time, and neutral optional badges.
+{
+  const legacyHost = {
+    id: 44,
+    name: 'legacy-box',
+    address: '10.0.0.10',
+    port: 2222,
+    username: 'alice',
+    auth: 'key',
+    capabilities: {
+      os: 'Linux',
+      arch: 'amd64',
+      machine: 'x86_64',
+      distro: 'ubuntu',
+      tmux: 'installed',
+      tmux_version: '3.5a',
+      herdr: 'installed',
+      herdr_version: '0.9.5',
+      agents: { claude: 'installed', codex: 'missing' },
+      checked_at: Math.floor(Date.now() / 1000) - 3600,
+    },
+  }
+  const legacyDiag = {
+    checked_at: legacyHost.capabilities.checked_at,
+    needs_probe: true,
+    corrald_state: 'not_installed',
+    items: [
+      { feature: 'agents_convo', status: 'unknown', reason_code: 'legacy_probe', suggestion_code: 'run_check' },
+      { feature: 'tmux_panes', status: 'unknown', reason_code: 'legacy_probe_tmux', suggestion_code: 'run_check', params: { version: '3.5a' } },
+      { feature: 'herdr_workbench', status: 'available', reason_code: 'herdr_ready', params: { version: '0.9.5' } },
+      { feature: 'sqlite_convo', status: 'unknown', reason_code: 'legacy_probe', suggestion_code: 'run_check' },
+      { feature: 'corrald_push', optional: true, status: 'not_enabled', reason_code: 'corrald_not_installed', suggestion_code: 'corrald_install' },
+      { feature: 'herdr_install', optional: true, status: 'not_needed', reason_code: 'herdr_already_installed', params: { version: '0.9.5' } },
+    ],
+  }
+  i18n.setLang('zh-CN')
+  const htmlLegacy = renderToStaticMarkup(
+    React.createElement(HostDiagnosticsPanel, {
+      host: legacyHost,
+      diagnostics: legacyDiag,
+      probing: false,
+      probeError: '连不上这台主机。',
+      onRecheck: () => {},
+    }),
+  )
+  assert.ok(htmlLegacy.includes('上次检查：'), 'shows legacy check timestamp')
+  assert.ok(!htmlLegacy.includes('尚未检查'), 'never shows never-checked when legacy cache exists')
+  assert.ok(htmlLegacy.includes('3 项待检查'), 'shows pending core items count')
+  assert.ok(htmlLegacy.includes('连不上这台主机。'), 'shows auto-probe failure reason')
+  assert.ok(htmlLegacy.includes('Linux · amd64 · ubuntu'), 'shows cached os/arch/distro')
+  assert.ok(htmlLegacy.includes('3.5a'), 'shows cached tmux version')
+  assert.ok(htmlLegacy.includes('0.9.5'), 'shows cached herdr version')
+  assert.ok(htmlLegacy.includes('Claude Code'), 'shows cached agent CLIs')
+  assert.ok(htmlLegacy.includes('class="sm-badge">无需安装</span>'), 'shows neutral not-needed badge for installed herdr')
+  assert.ok(!htmlLegacy.includes('is-danger'), 'no red danger badges for legacy cache + optional items')
+  assert.ok(!htmlLegacy.includes('CORRAL_HERDR_DIR'), 'no install suggestion when herdr already installed')
+}
+
+// 4d. All core features ready with optional items unenabled/not_needed shows all-ready summary.
+{
+  const healthyHost = {
+    id: 45,
+    name: 'healthy-box',
+    address: '10.0.0.11',
+    port: 22,
+    username: 'alice',
+    auth: 'key',
+    capabilities: {
+      os: 'Linux',
+      arch: 'amd64',
+      proc_stat: 'readable',
+      proc_environ: 'readable',
+      tmux: 'installed',
+      tmux_version: '3.5a',
+      tmux_sessions: 'yes',
+      herdr: 'installed',
+      herdr_version: '0.9.5',
+      python3: 'installed',
+      python3_version: '3.12.15',
+      python3_sqlite3: 'installed',
+      in_container: 'yes',
+      is_wsl: 'no',
+      checked_at: Math.floor(Date.now() / 1000) - 5,
+    },
+  }
+  const healthyDiag = {
+    checked_at: healthyHost.capabilities.checked_at,
+    needs_probe: false,
+    corrald_state: 'not_installed',
+    items: [
+      { feature: 'agents_convo', status: 'available', reason_code: 'agents_ready' },
+      { feature: 'tmux_panes', status: 'available', reason_code: 'tmux_ready', params: { version: '3.5a' } },
+      { feature: 'herdr_workbench', status: 'available', reason_code: 'herdr_ready', params: { version: '0.9.5' } },
+      { feature: 'sqlite_convo', status: 'available', reason_code: 'sqlite_convo_ready', params: { version: '3.12.15' } },
+      { feature: 'corrald_push', optional: true, status: 'not_enabled', reason_code: 'corrald_not_installed', suggestion_code: 'corrald_install' },
+      { feature: 'herdr_install', optional: true, status: 'not_needed', reason_code: 'herdr_already_installed', params: { version: '0.9.5' } },
+    ],
+  }
+  i18n.setLang('zh-CN')
+  const htmlHealthyZh = renderToStaticMarkup(
+    React.createElement(HostDiagnosticsPanel, { host: healthyHost, diagnostics: healthyDiag, onRecheck: () => {} }),
+  )
+  assert.ok(htmlHealthyZh.includes('核心功能全部可用'), 'zh shows all-core-ready summary')
+  assert.ok(!htmlHealthyZh.includes('is-danger'), 'healthy host has zero danger badges')
+
+  i18n.setLang('en')
+  const htmlHealthyEn = renderToStaticMarkup(
+    React.createElement(HostDiagnosticsPanel, { host: healthyHost, diagnostics: healthyDiag, onRecheck: () => {} }),
+  )
+  assert.ok(htmlHealthyEn.includes('All core features ready'), 'en shows all-core-ready summary')
 }
 
 // 5. Every reason/suggestion/note/issue code referenced in Go host_diag.go exists in both zh and en i18n.

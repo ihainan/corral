@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Bot,
   Check,
@@ -28,6 +28,7 @@ import { AppLink } from '../components/AppLink'
 import { copyText, LoadError, useToast } from '../components/ui'
 import { checkText, type HostCheck } from './pageText'
 import {
+  diagBadgeTone,
   diagCommandParam,
   diagCorraldStateKey,
   diagFeatureTitleKey,
@@ -35,13 +36,17 @@ import {
   diagReasonKey,
   diagStatusLabelKey,
   diagSuggestKey,
-  diagSummaryCounts,
+  diagSummaryMessage,
+  hasCachedCapabilities,
+  shouldAutoProbeHost,
 } from '../terminal/hostDiagnostics'
 
 type ProbeResponse = HostCheck & {
   host?: Host
   diagnostics?: HostDiagnostics
 }
+
+const AGENT_CAP_KINDS = ['claude', 'codex', 'opencode', 'agy', 'devin', 'pi'] as const
 
 function safeT(key: string, params?: Record<string, string | number>): string {
   return hasKey(key) ? t(key as I18nKey, params) : key
@@ -70,13 +75,15 @@ function formatProcVal(v: string | undefined): string {
   if (v === 'readable') return t('hostDiag.env.readable')
   if (v === 'unreadable') return t('hostDiag.env.unreadable')
   if (v === 'missing') return t('hostDiag.env.missing')
-  return t('hostCaps.unknown')
+  if (v === 'unknown') return t('hostCaps.unknown')
+  return t('hostDiag.status.unknown')
 }
 
 function formatCapVal(state: string | undefined, ver?: string): string {
   if (state === 'installed') return ver ? ver : t('hostCaps.installedNoVer')
   if (state === 'missing') return t('hostCaps.missing')
-  return t('hostCaps.unknown')
+  if (state === 'unknown') return t('hostCaps.unknown')
+  return t('hostDiag.status.unknown')
 }
 
 function formatRuntimeEnv(caps: HostCapabilities | null | undefined): string {
@@ -85,24 +92,35 @@ function formatRuntimeEnv(caps: HostCapabilities | null | undefined): string {
   if (caps?.is_wsl === 'yes') tags.push(t('hostDiag.env.wsl'))
   if (tags.length > 0) return tags.join(' · ')
   if (caps?.in_container === 'no' || caps?.is_wsl === 'no') return t('hostDiag.env.standard')
-  return t('hostCaps.unknown')
+  if (caps?.in_container === 'unknown' || caps?.is_wsl === 'unknown') return t('hostCaps.unknown')
+  return t('hostDiag.status.unknown')
 }
 
 function formatOsArch(caps: HostCapabilities | null | undefined): string {
-  if (!caps) return t('hostCaps.unknown')
+  if (!caps) return t('hostDiag.status.unknown')
   const os = caps.os?.trim() || ''
   const arch = caps.arch?.trim() || caps.machine?.trim() || ''
   const distro = caps.distro?.trim() || ''
-  if (!os && !arch) return t('hostCaps.unknown')
+  if (!os && !arch) return t('hostDiag.status.unknown')
   const parts = [os || t('hostCaps.unknown'), arch || t('hostCaps.unknown')]
   if (distro) parts.push(distro)
   return parts.join(' · ')
+}
+
+function formatAgentsVal(caps: HostCapabilities | null | undefined): string {
+  if (!caps?.agents) return t('hostDiag.status.unknown')
+  const installed = AGENT_CAP_KINDS.filter((k) => caps.agents?.[k] === 'installed')
+  const known = AGENT_CAP_KINDS.some((k) => caps.agents?.[k] === 'installed' || caps.agents?.[k] === 'missing')
+  if (!known) return t('hostDiag.status.unknown')
+  if (installed.length === 0) return t('hostCaps.agentsNone')
+  return installed.map((k) => t(`newAgent.kind.${k}`)).join(', ')
 }
 
 export function HostDiagnosticsPanel({
   host,
   diagnostics,
   probing = false,
+  autoProbing = false,
   probeError = '',
   copiedCmd = null,
   onRecheck,
@@ -111,15 +129,26 @@ export function HostDiagnosticsPanel({
   host: Pick<Host, 'id' | 'name' | 'address' | 'port' | 'username' | 'auth' | 'capabilities'>
   diagnostics: HostDiagnostics
   probing?: boolean
+  autoProbing?: boolean
   probeError?: string
   copiedCmd?: string | null
   onRecheck?: () => void
   onCopyCommand?: (cmd: string) => void
 }) {
-  const counts = diagSummaryCounts(diagnostics)
   const caps = host.capabilities
+  const hasCached = hasCachedCapabilities(caps)
   const checkedAt = diagnostics.checked_at || caps?.checked_at || 0
+  const showProbingState = probing && (autoProbing || !hasCached || Boolean(diagnostics.needs_probe))
+  const summaryMsg = showProbingState ? null : diagSummaryMessage(diagnostics)
   const target = host.port && host.port !== 22 ? `${host.username}@${host.address}:${host.port}` : `${host.username}@${host.address}`
+
+  const checkedText = showProbingState
+    ? t('hostDiag.checking')
+    : checkedAt > 0
+      ? t('hostDiag.checkedAt', { when: relTime(checkedAt) })
+      : hasCached
+        ? t('hostDiag.checkedLegacy')
+        : t('hostDiag.neverChecked')
 
   return (
     <div className="host-diag-wrap">
@@ -131,13 +160,9 @@ export function HostDiagnosticsPanel({
               <span className="host-diag-host-target">{target}</span>
             </div>
             <div className="host-diag-meta-row">
-              <span className="host-diag-checked">
-                {checkedAt ? t('hostDiag.checkedAt', { when: relTime(checkedAt) }) : t('hostDiag.neverChecked')}
-              </span>
-              {counts.total > 0 && (
-                <span className="host-diag-count">
-                  {t('hostDiag.summaryCount', { available: counts.available, total: counts.total })}
-                </span>
+              <span className="host-diag-checked">{checkedText}</span>
+              {summaryMsg && (
+                <span className="host-diag-count">{safeT(summaryMsg.key, summaryMsg.params)}</span>
               )}
             </div>
           </div>
@@ -168,101 +193,121 @@ export function HostDiagnosticsPanel({
         )}
       </section>
 
-      <section className="host-diag-section" aria-labelledby="host-diag-features-h">
-        <h2 id="host-diag-features-h" className="host-diag-h2">
-          {t('hostDiag.featuresTitle')}
-        </h2>
-        <div className="host-caps-group host-diag-list">
-          {diagnostics.items.map((item) => (
-            <DiagFeatureRow
-              key={item.feature}
-              item={item}
-              copiedCmd={copiedCmd}
-              onCopyCommand={onCopyCommand}
-            />
-          ))}
-        </div>
-      </section>
-
-      <section className="host-diag-section" aria-labelledby="host-diag-notes-h">
-        <h2 id="host-diag-notes-h" className="host-diag-h2">
-          {t('hostDiag.notesTitle')}
-        </h2>
-        <div className="host-caps-group host-diag-notes">
-          {(diagnostics.notes ?? []).map((note) => (
-            <div key={note.code} className="host-diag-note-row">
-              <Info size={15} aria-hidden="true" />
-              <span>{safeT(diagNoteKey(note.code), note.params)}</span>
+      {showProbingState ? (
+        <section className="host-caps-group host-diag-loading" role="status" aria-live="polite" aria-busy="true">
+          <RefreshCw size={20} className="herdr-install-spin" aria-hidden="true" />
+          <div className="host-diag-loading-text">
+            <p className="host-diag-loading-lead">{t('hostDiag.probingLead')}</p>
+            <p className="host-diag-loading-sub">{t('hostDiag.probingSub')}</p>
+          </div>
+        </section>
+      ) : (
+        <>
+          <section className="host-diag-section" aria-labelledby="host-diag-features-h">
+            <h2 id="host-diag-features-h" className="host-diag-h2">
+              {t('hostDiag.featuresTitle')}
+            </h2>
+            <div className="host-caps-group host-diag-list">
+              {diagnostics.items.map((item) => (
+                <DiagFeatureRow
+                  key={item.feature}
+                  item={item}
+                  copiedCmd={copiedCmd}
+                  onCopyCommand={onCopyCommand}
+                />
+              ))}
             </div>
-          ))}
-          <div className="host-diag-note-row">
-            <Info size={15} aria-hidden="true" />
-            <span>{t('hostDiag.scopeNote')}</span>
-          </div>
-        </div>
-      </section>
+          </section>
 
-      <section className="host-diag-section" aria-labelledby="host-diag-env-h">
-        <h2 id="host-diag-env-h" className="host-diag-h2">
-          {t('hostDiag.envTitle')}
-        </h2>
-        <dl className="host-caps-group host-diag-env">
-          <div className="host-diag-env-row">
-            <dt>{t('hostCaps.sysArch')}</dt>
-            <dd>{formatOsArch(caps)}</dd>
-          </div>
-          <div className="host-diag-env-row">
-            <dt>{t('hostDiag.env.procStat')}</dt>
-            <dd>{formatProcVal(caps?.proc_stat)}</dd>
-          </div>
-          <div className="host-diag-env-row">
-            <dt>{t('hostDiag.env.procEnviron')}</dt>
-            <dd>{formatProcVal(caps?.proc_environ)}</dd>
-          </div>
-          <div className="host-diag-env-row">
-            <dt>tmux</dt>
-            <dd>{formatCapVal(caps?.tmux, caps?.tmux_version)}</dd>
-          </div>
-          {caps?.tmux === 'installed' && (
-            <div className="host-diag-env-row">
-              <dt>{t('hostDiag.env.tmuxSessions')}</dt>
-              <dd>
-                {caps.tmux_sessions === 'yes'
-                  ? t('hostDiag.env.hasSessions')
-                  : caps.tmux_sessions === 'no'
-                    ? t('hostDiag.env.noSessions')
-                    : t('hostCaps.unknown')}
-              </dd>
+          <section className="host-diag-section" aria-labelledby="host-diag-notes-h">
+            <h2 id="host-diag-notes-h" className="host-diag-h2">
+              {t('hostDiag.notesTitle')}
+            </h2>
+            <div className="host-caps-group host-diag-notes">
+              {(diagnostics.notes ?? []).map((note) => (
+                <div key={note.code} className="host-diag-note-row">
+                  <Info size={15} aria-hidden="true" />
+                  <span>{safeT(diagNoteKey(note.code), note.params)}</span>
+                </div>
+              ))}
+              <div className="host-diag-note-row">
+                <Info size={15} aria-hidden="true" />
+                <span>{t('hostDiag.scopeNote')}</span>
+              </div>
             </div>
-          )}
-          <div className="host-diag-env-row">
-            <dt>herdr</dt>
-            <dd>{formatCapVal(caps?.herdr, caps?.herdr_version)}</dd>
-          </div>
-          <div className="host-diag-env-row">
-            <dt>{t('hostDiag.env.python3')}</dt>
-            <dd>{formatCapVal(caps?.python3, caps?.python3_version)}</dd>
-          </div>
-          <div className="host-diag-env-row">
-            <dt>{t('hostDiag.env.python3Sqlite')}</dt>
-            <dd>
-              {caps?.python3_sqlite3 === 'installed'
-                ? t('hostDiag.status.available')
-                : caps?.python3_sqlite3 === 'missing'
-                  ? t('hostCaps.missing')
-                  : t('hostCaps.unknown')}
-            </dd>
-          </div>
-          <div className="host-diag-env-row">
-            <dt>{t('hostDiag.env.corrald')}</dt>
-            <dd>{safeT(diagCorraldStateKey(diagnostics.corrald_state))}</dd>
-          </div>
-          <div className="host-diag-env-row">
-            <dt>{t('hostDiag.env.runtime')}</dt>
-            <dd>{formatRuntimeEnv(caps)}</dd>
-          </div>
-        </dl>
-      </section>
+          </section>
+
+          <section className="host-diag-section" aria-labelledby="host-diag-env-h">
+            <h2 id="host-diag-env-h" className="host-diag-h2">
+              {t('hostDiag.envTitle')}
+            </h2>
+            <dl className="host-caps-group host-diag-env">
+              <div className="host-diag-env-row">
+                <dt>{t('hostCaps.sysArch')}</dt>
+                <dd>{formatOsArch(caps)}</dd>
+              </div>
+              <div className="host-diag-env-row">
+                <dt>{t('hostDiag.env.procStat')}</dt>
+                <dd>{formatProcVal(caps?.proc_stat)}</dd>
+              </div>
+              <div className="host-diag-env-row">
+                <dt>{t('hostDiag.env.procEnviron')}</dt>
+                <dd>{formatProcVal(caps?.proc_environ)}</dd>
+              </div>
+              <div className="host-diag-env-row">
+                <dt>tmux</dt>
+                <dd>{formatCapVal(caps?.tmux, caps?.tmux_version)}</dd>
+              </div>
+              {caps?.tmux === 'installed' && (
+                <div className="host-diag-env-row">
+                  <dt>{t('hostDiag.env.tmuxSessions')}</dt>
+                  <dd>
+                    {caps.tmux_sessions === 'yes'
+                      ? t('hostDiag.env.hasSessions')
+                      : caps.tmux_sessions === 'no'
+                        ? t('hostDiag.env.noSessions')
+                        : caps.tmux_sessions === 'unknown'
+                          ? t('hostCaps.unknown')
+                          : t('hostDiag.status.unknown')}
+                  </dd>
+                </div>
+              )}
+              <div className="host-diag-env-row">
+                <dt>herdr</dt>
+                <dd>{formatCapVal(caps?.herdr, caps?.herdr_version)}</dd>
+              </div>
+              <div className="host-diag-env-row">
+                <dt>{t('hostCaps.agents')}</dt>
+                <dd>{formatAgentsVal(caps)}</dd>
+              </div>
+              <div className="host-diag-env-row">
+                <dt>{t('hostDiag.env.python3')}</dt>
+                <dd>{formatCapVal(caps?.python3, caps?.python3_version)}</dd>
+              </div>
+              <div className="host-diag-env-row">
+                <dt>{t('hostDiag.env.python3Sqlite')}</dt>
+                <dd>
+                  {caps?.python3_sqlite3 === 'installed'
+                    ? t('hostDiag.status.available')
+                    : caps?.python3_sqlite3 === 'missing'
+                      ? t('hostCaps.missing')
+                      : caps?.python3_sqlite3 === 'unknown'
+                        ? t('hostCaps.unknown')
+                        : t('hostDiag.status.unknown')}
+                </dd>
+              </div>
+              <div className="host-diag-env-row">
+                <dt>{t('hostDiag.env.corrald')}</dt>
+                <dd>{safeT(diagCorraldStateKey(diagnostics.corrald_state))}</dd>
+              </div>
+              <div className="host-diag-env-row">
+                <dt>{t('hostDiag.env.runtime')}</dt>
+                <dd>{formatRuntimeEnv(caps)}</dd>
+              </div>
+            </dl>
+          </section>
+        </>
+      )}
     </div>
   )
 }
@@ -277,14 +322,7 @@ function DiagFeatureRow({
   onCopyCommand?: (cmd: string) => void
 }) {
   const cmd = diagCommandParam(item)
-  const statusClass =
-    item.status === 'available'
-      ? 'is-available'
-      : item.status === 'partial'
-        ? 'is-partial'
-        : item.status === 'unavailable'
-          ? 'is-unavailable'
-          : 'is-unknown'
+  const tone = diagBadgeTone(item)
 
   return (
     <div className="host-diag-item" data-feature={item.feature} data-status={item.status}>
@@ -293,9 +331,8 @@ function DiagFeatureRow({
           {featureIcon(item.feature)}
           <span>{safeT(diagFeatureTitleKey(item.feature))}</span>
         </span>
-        <span className={'host-diag-badge ' + statusClass}>
-          <span className="host-diag-dot" aria-hidden="true" />
-          <span>{safeT(diagStatusLabelKey(item.status))}</span>
+        <span className={'sm-badge' + (tone ? ' ' + tone : '')}>
+          {safeT(diagStatusLabelKey(item.status))}
         </span>
       </div>
       {item.reason_code && (
@@ -331,35 +368,22 @@ export function HostDiagnosticsPage({ id }: { id: number }) {
   const [host, setHost] = useState<Host | null>(null)
   const [failed, setFailed] = useState(false)
   const [probing, setProbing] = useState(false)
+  const [autoProbing, setAutoProbing] = useState(false)
   const [probeError, setProbeError] = useState('')
   const [copiedCmd, setCopiedCmd] = useState<string | null>(null)
+  const reqSeqRef = useRef(0)
+  const autoProbedIdRef = useRef<number | null>(null)
+  const probingRef = useRef(false)
 
-  const load = useCallback(() => {
-    setFailed(false)
-    api<Host>('GET', '/api/hosts/' + id)
-      .then((h) => {
-        setHost(h)
-      })
-      .catch((e) => {
-        toast(errorText(e), true)
-        setFailed(true)
-      })
-  }, [id, toast])
-
-  useEffect(() => {
-    if (!Number.isFinite(id) || id <= 0) {
-      navigate('/', true)
-      return
-    }
-    load()
-  }, [id, load])
-
-  const recheck = async () => {
-    if (probing || !host) return
+  const runProbe = useCallback(async (targetHost: Host, seq: number, isAuto: boolean) => {
+    if (probingRef.current) return
+    probingRef.current = true
     setProbing(true)
+    setAutoProbing(isAuto)
     setProbeError('')
     try {
-      const res = await api<ProbeResponse>('POST', `/api/hosts/${host.id}/probe`, undefined, { timeoutMs: 60000 })
+      const res = await api<ProbeResponse>('POST', `/api/hosts/${targetHost.id}/probe`, undefined, { timeoutMs: 60000 })
+      if (reqSeqRef.current !== seq) return
       if (res.host) {
         setHost(res.host)
       } else if (res.diagnostics || res.capabilities) {
@@ -374,13 +398,60 @@ export function HostDiagnosticsPage({ id }: { id: number }) {
         )
       }
       if (!res.ok) {
-        setProbeError(checkText(res, host.auth))
+        setProbeError(checkText(res, targetHost.auth))
       }
     } catch (e) {
+      if (reqSeqRef.current !== seq) return
       setProbeError(errorText(e))
     } finally {
-      setProbing(false)
+      if (reqSeqRef.current === seq) {
+        probingRef.current = false
+        setProbing(false)
+        setAutoProbing(false)
+      }
     }
+  }, [])
+
+  const load = useCallback(() => {
+    const seq = ++reqSeqRef.current
+    probingRef.current = false
+    setFailed(false)
+    setProbeError('')
+    setProbing(false)
+    setAutoProbing(false)
+    api<Host>('GET', '/api/hosts/' + id)
+      .then((h) => {
+        if (reqSeqRef.current !== seq) return
+        setHost(h)
+        if (autoProbedIdRef.current !== h.id && shouldAutoProbeHost(h)) {
+          autoProbedIdRef.current = h.id
+          void runProbe(h, seq, true)
+        }
+      })
+      .catch((e) => {
+        if (reqSeqRef.current !== seq) return
+        toast(errorText(e), true)
+        setFailed(true)
+      })
+  }, [id, runProbe, toast])
+
+  useEffect(() => {
+    if (!Number.isFinite(id) || id <= 0) {
+      navigate('/', true)
+      return
+    }
+    autoProbedIdRef.current = null
+    setHost(null)
+    load()
+    return () => {
+      reqSeqRef.current++
+      probingRef.current = false
+    }
+  }, [id, load])
+
+  const recheck = () => {
+    if (!host || probingRef.current) return
+    void runProbe(host, reqSeqRef.current, false)
   }
 
   const handleCopyCommand = async (cmd: string) => {
@@ -412,9 +483,10 @@ export function HostDiagnosticsPage({ id }: { id: number }) {
             }
           }
           probing={probing}
+          autoProbing={autoProbing}
           probeError={probeError}
           copiedCmd={copiedCmd}
-          onRecheck={() => void recheck()}
+          onRecheck={recheck}
           onCopyCommand={(cmd) => void handleCopyCommand(cmd)}
         />
       )}

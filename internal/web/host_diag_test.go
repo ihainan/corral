@@ -237,13 +237,15 @@ func TestEvaluateHostDiagnosticsTable(t *testing.T) {
 		in               HostDiagInput
 		wantCorraldState string
 		wantPrimary      string
+		wantNeedsProbe   *bool
 		wantStatuses     map[string]string
+		wantOptional     map[string]bool
 		wantReasons      map[string]string
 		wantSuggests     map[string]string
 		wantNotes        []string
 	}{
 		{
-			name: "linux complete full",
+			name: "linux complete full with herdr already installed",
 			in: HostDiagInput{
 				Auth:                store.AuthKey,
 				Caps:                fullLinuxCaps(),
@@ -253,12 +255,218 @@ func TestEvaluateHostDiagnosticsTable(t *testing.T) {
 			},
 			wantCorraldState: store.CorraldDiagRunning,
 			wantPrimary:      "",
+			wantNeedsProbe:   boolPtr(false),
 			wantStatuses: map[string]string{
 				DiagFeatureAgentsConvo:    store.DiagAvailable,
 				DiagFeatureTmuxPanes:      store.DiagAvailable,
 				DiagFeatureHerdrWorkbench: store.DiagAvailable,
 				DiagFeatureSQLiteConvo:    store.DiagAvailable,
 				DiagFeatureCorraldPush:    store.DiagAvailable,
+				DiagFeatureHerdrInstall:   store.DiagNotNeeded,
+			},
+			wantOptional: map[string]bool{
+				DiagFeatureAgentsConvo:    false,
+				DiagFeatureTmuxPanes:      false,
+				DiagFeatureHerdrWorkbench: false,
+				DiagFeatureSQLiteConvo:    false,
+				DiagFeatureCorraldPush:    true,
+				DiagFeatureHerdrInstall:   true,
+			},
+			wantReasons: map[string]string{
+				DiagFeatureHerdrInstall: "herdr_already_installed",
+			},
+			wantSuggests: map[string]string{
+				DiagFeatureHerdrInstall: "",
+			},
+		},
+		{
+			name: "linux herdr installed without gateway herdr dist and without corrald",
+			in: HostDiagInput{
+				Auth:                store.AuthKey,
+				Caps:                fullLinuxCaps(),
+				CorraldGatewayAvail: true,
+				HerdrDist:           nil,
+			},
+			wantCorraldState: store.CorraldDiagNotInstalled,
+			wantPrimary:      "",
+			wantNeedsProbe:   boolPtr(false),
+			wantStatuses: map[string]string{
+				DiagFeatureAgentsConvo:    store.DiagAvailable,
+				DiagFeatureTmuxPanes:      store.DiagAvailable,
+				DiagFeatureHerdrWorkbench: store.DiagAvailable,
+				DiagFeatureSQLiteConvo:    store.DiagAvailable,
+				DiagFeatureCorraldPush:    store.DiagNotEnabled,
+				DiagFeatureHerdrInstall:   store.DiagNotNeeded,
+			},
+			wantOptional: map[string]bool{
+				DiagFeatureCorraldPush:  true,
+				DiagFeatureHerdrInstall: true,
+			},
+			wantReasons: map[string]string{
+				DiagFeatureCorraldPush:  "corrald_not_installed",
+				DiagFeatureHerdrInstall: "herdr_already_installed",
+			},
+			wantSuggests: map[string]string{
+				DiagFeatureHerdrInstall: "",
+			},
+		},
+		{
+			name: "linux herdr missing without gateway herdr dist is neutral not_configured",
+			in: func() HostDiagInput {
+				c := fullLinuxCaps()
+				c.Herdr = store.CapMissing
+				c.HerdrVersion = ""
+				return HostDiagInput{
+					Auth:                store.AuthKey,
+					Caps:                c,
+					CorraldGatewayAvail: false,
+					HerdrDist:           nil,
+				}
+			}(),
+			wantCorraldState: store.CorraldDiagNotInstalled,
+			wantPrimary:      "",
+			wantStatuses: map[string]string{
+				DiagFeatureHerdrWorkbench: store.DiagUnavailable,
+				DiagFeatureCorraldPush:    store.DiagNotConfigured,
+				DiagFeatureHerdrInstall:   store.DiagNotConfigured,
+			},
+			wantOptional: map[string]bool{
+				DiagFeatureCorraldPush:  true,
+				DiagFeatureHerdrInstall: true,
+			},
+			wantReasons: map[string]string{
+				DiagFeatureCorraldPush:  "corrald_gateway_unavailable",
+				DiagFeatureHerdrInstall: "herdr_dist_unavailable",
+			},
+			wantSuggests: map[string]string{
+				DiagFeatureHerdrInstall: "herdr_dist_admin",
+			},
+		},
+		{
+			name: "linux herdr too old with gateway herdr dist offers upgrade",
+			in: func() HostDiagInput {
+				c := fullLinuxCaps()
+				c.HerdrVersion = "0.8.0"
+				return HostDiagInput{
+					Auth:                store.AuthKey,
+					Caps:                c,
+					CorraldGatewayAvail: true,
+					HerdrDist:           dist,
+				}
+			}(),
+			wantCorraldState: store.CorraldDiagNotInstalled,
+			wantPrimary:      "",
+			wantStatuses: map[string]string{
+				DiagFeatureHerdrWorkbench: store.DiagPartial,
+				DiagFeatureHerdrInstall:   store.DiagAvailable,
+			},
+			wantReasons: map[string]string{
+				DiagFeatureHerdrWorkbench: "herdr_too_old",
+				DiagFeatureHerdrInstall:   "herdr_install_supported",
+			},
+			wantSuggests: map[string]string{
+				DiagFeatureHerdrWorkbench: "upgrade_herdr",
+				DiagFeatureHerdrInstall:   "upgrade_herdr",
+			},
+		},
+		{
+			name: "legacy cache reuses known os/tmux/herdr/agents and marks new fields unknown",
+			in: HostDiagInput{
+				Auth: store.AuthKey,
+				Caps: &store.HostCapabilities{
+					OS:           "Linux",
+					Machine:      "x86_64",
+					Arch:         "amd64",
+					Distro:       "ubuntu",
+					Tmux:         store.CapInstalled,
+					TmuxVersion:  "3.4",
+					Herdr:        store.CapInstalled,
+					HerdrVersion: "0.9.5",
+					Agents:       map[string]string{"claude": store.CapInstalled, "codex": store.CapMissing},
+					CheckedAt:    1700000050,
+				},
+				CorraldGatewayAvail: true,
+				HerdrDist:           nil,
+			},
+			wantCorraldState: store.CorraldDiagNotInstalled,
+			wantPrimary:      "",
+			wantNeedsProbe:   boolPtr(true),
+			wantStatuses: map[string]string{
+				DiagFeatureAgentsConvo:    store.DiagUnknown,
+				DiagFeatureTmuxPanes:      store.DiagUnknown,
+				DiagFeatureHerdrWorkbench: store.DiagAvailable,
+				DiagFeatureSQLiteConvo:    store.DiagUnknown,
+				DiagFeatureCorraldPush:    store.DiagNotEnabled,
+				DiagFeatureHerdrInstall:   store.DiagNotNeeded,
+			},
+			wantReasons: map[string]string{
+				DiagFeatureAgentsConvo:    "legacy_probe",
+				DiagFeatureTmuxPanes:      "legacy_probe_tmux",
+				DiagFeatureHerdrWorkbench: "herdr_ready",
+				DiagFeatureSQLiteConvo:    "legacy_probe",
+				DiagFeatureHerdrInstall:   "herdr_already_installed",
+			},
+			wantSuggests: map[string]string{
+				DiagFeatureHerdrInstall: "",
+			},
+		},
+		{
+			name: "legacy cache with old tmux still reports tmux_too_old",
+			in: HostDiagInput{
+				Auth: store.AuthKey,
+				Caps: &store.HostCapabilities{
+					OS:          "Linux",
+					Machine:     "x86_64",
+					Arch:        "amd64",
+					Distro:      "alpine",
+					Tmux:        store.CapInstalled,
+					TmuxVersion: "2.8",
+					Herdr:       store.CapMissing,
+					CheckedAt:   1700000051,
+				},
+				CorraldGatewayAvail: true,
+				HerdrDist:           dist,
+			},
+			wantCorraldState: store.CorraldDiagNotInstalled,
+			wantPrimary:      "tmux_too_old",
+			wantNeedsProbe:   boolPtr(true),
+			wantStatuses: map[string]string{
+				DiagFeatureAgentsConvo:    store.DiagUnknown,
+				DiagFeatureTmuxPanes:      store.DiagPartial,
+				DiagFeatureHerdrWorkbench: store.DiagUnavailable,
+				DiagFeatureSQLiteConvo:    store.DiagUnknown,
+				DiagFeatureCorraldPush:    store.DiagNotEnabled,
+				DiagFeatureHerdrInstall:   store.DiagAvailable,
+			},
+			wantReasons: map[string]string{
+				DiagFeatureTmuxPanes: "tmux_too_old",
+			},
+		},
+		{
+			name: "legacy cache on macos evaluates non_linux immediately",
+			in: HostDiagInput{
+				Auth: store.AuthKey,
+				Caps: &store.HostCapabilities{
+					OS:          "Darwin",
+					Machine:     "arm64",
+					Arch:        "arm64",
+					Tmux:        store.CapInstalled,
+					TmuxVersion: "3.4",
+					Herdr:       store.CapMissing,
+					CheckedAt:   1700000052,
+				},
+				CorraldGatewayAvail: true,
+				HerdrDist:           dist,
+			},
+			wantCorraldState: store.CorraldDiagUnsupported,
+			wantPrimary:      "non_linux",
+			wantNeedsProbe:   boolPtr(true),
+			wantStatuses: map[string]string{
+				DiagFeatureAgentsConvo:    store.DiagUnavailable,
+				DiagFeatureTmuxPanes:      store.DiagUnavailable,
+				DiagFeatureHerdrWorkbench: store.DiagUnavailable,
+				DiagFeatureSQLiteConvo:    store.DiagUnavailable,
+				DiagFeatureCorraldPush:    store.DiagNotEnabled,
 				DiagFeatureHerdrInstall:   store.DiagAvailable,
 			},
 		},
@@ -280,6 +488,8 @@ func TestEvaluateHostDiagnosticsTable(t *testing.T) {
 					TmuxSessions:   store.TriYes,
 					Herdr:          store.CapInstalled,
 					HerdrVersion:   "0.9.5",
+					InContainer:    store.TriNo,
+					IsWSL:          store.TriNo,
 					CheckedAt:      1700000201,
 				},
 				CorraldGatewayAvail: true,
@@ -287,19 +497,24 @@ func TestEvaluateHostDiagnosticsTable(t *testing.T) {
 			},
 			wantCorraldState: store.CorraldDiagUnsupported,
 			wantPrimary:      "non_linux",
+			wantNeedsProbe:   boolPtr(false),
 			wantStatuses: map[string]string{
 				DiagFeatureAgentsConvo:    store.DiagUnavailable,
 				DiagFeatureTmuxPanes:      store.DiagUnavailable,
 				DiagFeatureHerdrWorkbench: store.DiagPartial,
 				DiagFeatureSQLiteConvo:    store.DiagUnavailable,
-				DiagFeatureCorraldPush:    store.DiagUnavailable,
-				DiagFeatureHerdrInstall:   store.DiagAvailable,
+				DiagFeatureCorraldPush:    store.DiagNotEnabled,
+				DiagFeatureHerdrInstall:   store.DiagNotNeeded,
 			},
 			wantReasons: map[string]string{
 				DiagFeatureAgentsConvo:    "non_linux",
 				DiagFeatureTmuxPanes:      "tmux_non_linux",
 				DiagFeatureHerdrWorkbench: "herdr_non_linux",
 				DiagFeatureCorraldPush:    "corrald_unsupported_platform",
+				DiagFeatureHerdrInstall:   "herdr_already_installed",
+			},
+			wantSuggests: map[string]string{
+				DiagFeatureHerdrInstall: "",
 			},
 		},
 		{
@@ -451,7 +666,8 @@ func TestEvaluateHostDiagnosticsTable(t *testing.T) {
 			wantStatuses: map[string]string{
 				DiagFeatureTmuxPanes:      store.DiagPartial,
 				DiagFeatureHerdrWorkbench: store.DiagUnavailable,
-				DiagFeatureCorraldPush:    store.DiagUnavailable,
+				DiagFeatureCorraldPush:    store.DiagNotEnabled,
+				DiagFeatureHerdrInstall:   store.DiagAvailable,
 			},
 			wantReasons: map[string]string{
 				DiagFeatureTmuxPanes:   "tmux_too_old",
@@ -469,7 +685,7 @@ func TestEvaluateHostDiagnosticsTable(t *testing.T) {
 			},
 			wantCorraldState: store.CorraldDiagStopped,
 			wantStatuses: map[string]string{
-				DiagFeatureCorraldPush: store.DiagPartial,
+				DiagFeatureCorraldPush: store.DiagNotEnabled,
 			},
 			wantReasons: map[string]string{
 				DiagFeatureCorraldPush: "corrald_stopped",
@@ -487,7 +703,7 @@ func TestEvaluateHostDiagnosticsTable(t *testing.T) {
 			},
 			wantCorraldState: store.CorraldDiagStopped,
 			wantStatuses: map[string]string{
-				DiagFeatureCorraldPush: store.DiagPartial,
+				DiagFeatureCorraldPush: store.DiagNotEnabled,
 			},
 			wantReasons: map[string]string{
 				DiagFeatureCorraldPush: "corrald_paused",
@@ -504,18 +720,20 @@ func TestEvaluateHostDiagnosticsTable(t *testing.T) {
 			},
 			wantCorraldState: store.CorraldDiagStopped,
 			wantStatuses: map[string]string{
-				DiagFeatureCorraldPush: store.DiagUnavailable,
+				DiagFeatureCorraldPush: store.DiagPartial,
 			},
 			wantReasons: map[string]string{
 				DiagFeatureCorraldPush: "corrald_error",
 			},
 		},
 		{
-			name: "corrald unsupported arch linux riscv64",
+			name: "corrald unsupported arch linux riscv64 without herdr",
 			in: func() HostDiagInput {
 				c := fullLinuxCaps()
 				c.Machine = "riscv64"
 				c.Arch = "riscv64"
+				c.Herdr = store.CapMissing
+				c.HerdrVersion = ""
 				return HostDiagInput{
 					Auth:                store.AuthKey,
 					Caps:                c,
@@ -525,8 +743,8 @@ func TestEvaluateHostDiagnosticsTable(t *testing.T) {
 			}(),
 			wantCorraldState: store.CorraldDiagUnsupported,
 			wantStatuses: map[string]string{
-				DiagFeatureCorraldPush:  store.DiagUnavailable,
-				DiagFeatureHerdrInstall: store.DiagUnavailable,
+				DiagFeatureCorraldPush:  store.DiagNotEnabled,
+				DiagFeatureHerdrInstall: store.DiagNotConfigured,
 			},
 			wantReasons: map[string]string{
 				DiagFeatureCorraldPush:  "corrald_unsupported_platform",
@@ -543,12 +761,13 @@ func TestEvaluateHostDiagnosticsTable(t *testing.T) {
 			},
 			wantCorraldState: store.CorraldDiagNotInstalled,
 			wantPrimary:      "auth_ask_unchecked",
+			wantNeedsProbe:   boolPtr(true),
 			wantStatuses: map[string]string{
 				DiagFeatureAgentsConvo:    store.DiagUnknown,
 				DiagFeatureTmuxPanes:      store.DiagUnknown,
 				DiagFeatureHerdrWorkbench: store.DiagUnknown,
 				DiagFeatureSQLiteConvo:    store.DiagUnknown,
-				DiagFeatureCorraldPush:    store.DiagUnavailable,
+				DiagFeatureCorraldPush:    store.DiagNotEnabled,
 				DiagFeatureHerdrInstall:   store.DiagUnknown,
 			},
 			wantReasons: map[string]string{
@@ -564,6 +783,9 @@ func TestEvaluateHostDiagnosticsTable(t *testing.T) {
 			if got.CorraldState != tc.wantCorraldState {
 				t.Fatalf("CorraldState = %q, want %q", got.CorraldState, tc.wantCorraldState)
 			}
+			if tc.wantNeedsProbe != nil && got.NeedsProbe != *tc.wantNeedsProbe {
+				t.Fatalf("NeedsProbe = %v, want %v", got.NeedsProbe, *tc.wantNeedsProbe)
+			}
 			gotPrimary := ""
 			if got.PrimaryIssue != nil {
 				gotPrimary = got.PrimaryIssue.Code
@@ -575,6 +797,12 @@ func TestEvaluateHostDiagnosticsTable(t *testing.T) {
 				it := findDiagItem(t, got, feat)
 				if it.Status != wantSt {
 					t.Errorf("%s status = %q, want %q (reason=%q)", feat, it.Status, wantSt, it.ReasonCode)
+				}
+			}
+			for feat, wantOpt := range tc.wantOptional {
+				it := findDiagItem(t, got, feat)
+				if it.Optional != wantOpt {
+					t.Errorf("%s optional = %v, want %v", feat, it.Optional, wantOpt)
 				}
 			}
 			for feat, wantReason := range tc.wantReasons {
@@ -594,9 +822,17 @@ func TestEvaluateHostDiagnosticsTable(t *testing.T) {
 					t.Errorf("expected note %q in %+v", note, got.Notes)
 				}
 			}
+			// Optional items must never report DiagUnavailable.
+			for _, it := range got.Items {
+				if it.Optional && it.Status == store.DiagUnavailable {
+					t.Errorf("optional feature %s must not use unavailable status", it.Feature)
+				}
+			}
 		})
 	}
 }
+
+func boolPtr(b bool) *bool { return &b }
 
 func TestHostProbeEndpointAndDiagnosticsResponse(t *testing.T) {
 	h := newHarness(t)
@@ -672,4 +908,71 @@ func TestHostProbeEndpointAndDiagnosticsResponse(t *testing.T) {
 
 	// Ensure tmpdir artifacts stay clean (sanity check).
 	_ = filepath.Clean(".")
+}
+
+func TestHostProbePreservesLegacyCacheOnFailure(t *testing.T) {
+	h := newHarness(t)
+	adm := h.admin()
+	alice := h.member(adm, "alice")
+
+	// SSH server returns empty output for the capability probe (simulating
+	// a broken/timed-out probe script).
+	srv := h.sshServer(t.TempDir())
+	srv.HandleExec(func(cmd string) func(ssh.Channel) {
+		if !strings.Contains(cmd, "proc_stat") {
+			return nil
+		}
+		return func(ch ssh.Channel) {
+			ch.SendRequest("exit-status", false, []byte{0, 0, 0, 1})
+			ch.Close()
+		}
+	})
+
+	r := alice.do("POST", "/api/hosts", checkForm(srv.Addr.Port, map[string]any{"name": "legacy-box"}))
+	mustStatus(t, r, http.StatusCreated, "create host")
+	hostID := int64(r.json()["id"].(float64))
+	me := alice.do("GET", "/api/me", nil).json()
+	uid := int64(me["id"].(float64))
+
+	// Seed a legacy capability cache (no proc_stat / python3 / in_container).
+	const legacyCheckedAt int64 = 1700000099
+	if err := h.store.SaveHostCapabilities(t.Context(), uid, hostID, &store.HostCapabilities{
+		OS:           "Linux",
+		Machine:      "x86_64",
+		Arch:         "amd64",
+		Distro:       "ubuntu",
+		Tmux:         store.CapInstalled,
+		TmuxVersion:  "3.4",
+		Herdr:        store.CapInstalled,
+		HerdrVersion: "0.9.5",
+		Agents:       map[string]string{"claude": store.CapInstalled},
+		CheckedAt:    legacyCheckedAt,
+	}); err != nil {
+		t.Fatalf("seed legacy caps: %v", err)
+	}
+
+	// GET /api/hosts/{id} marks needs_probe=true while keeping old checked_at and known items.
+	r = alice.do("GET", "/api/hosts/"+strconv.FormatInt(hostID, 10), nil)
+	mustStatus(t, r, http.StatusOK, "get legacy host")
+	hj := r.json()
+	diag := hj["diagnostics"].(map[string]any)
+	if diag["needs_probe"] != true {
+		t.Fatalf("expected needs_probe=true for legacy cache, got %v", diag)
+	}
+	if int64(diag["checked_at"].(float64)) != legacyCheckedAt {
+		t.Fatalf("expected checked_at=%d, got %v", legacyCheckedAt, diag["checked_at"])
+	}
+
+	// Empty probe fails with stage=probe, reason=failed and must NOT wipe legacy cache.
+	r = alice.do("POST", "/api/hosts/"+strconv.FormatInt(hostID, 10)+"/probe", nil)
+	mustStatus(t, r, http.StatusOK, "probe failing empty output")
+	pj := r.json()
+	if pj["ok"] != false || pj["stage"] != "probe" || pj["reason"] != "failed" {
+		t.Fatalf("expected ok=false stage=probe reason=failed, got %v", pj)
+	}
+	hostAfter := pj["host"].(map[string]any)
+	capsAfter := hostAfter["capabilities"].(map[string]any)
+	if capsAfter["os"] != "Linux" || capsAfter["herdr_version"] != "0.9.5" || int64(capsAfter["checked_at"].(float64)) != legacyCheckedAt {
+		t.Fatalf("legacy capabilities were overwritten: %v", capsAfter)
+	}
 }

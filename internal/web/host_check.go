@@ -244,7 +244,7 @@ func (s *Server) apiTestHost(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
 		return
 	}
-	if c.OK && c.Capabilities != nil {
+	if c.OK && c.Capabilities != nil && !isUncheckedCaps(c.Capabilities) {
 		if b.ID != 0 {
 			s.maybeCacheHostCapabilities(ctx, currentUser(r).ID, b.ID, form, c.Capabilities, c.probeStartedAt)
 		}
@@ -457,7 +457,7 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if c.OK && c.Capabilities != nil && b.ID != 0 {
+	if c.OK && c.Capabilities != nil && !isUncheckedCaps(c.Capabilities) && b.ID != 0 {
 		s.maybeCacheHostCapabilities(ctx, u.ID, b.ID, form, c.Capabilities, c.probeStartedAt)
 		if c.Host != nil {
 			if refreshed, err := s.store.Host(ctx, u.ID, b.ID); err == nil {

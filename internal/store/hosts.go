@@ -32,10 +32,13 @@ const (
 	TriYes     = "yes"
 	TriNo      = "no"
 
-	DiagAvailable   = "available"
-	DiagPartial     = "partial"
-	DiagUnavailable = "unavailable"
-	DiagUnknown     = "unknown"
+	DiagAvailable     = "available"
+	DiagPartial       = "partial"
+	DiagUnavailable   = "unavailable"
+	DiagUnknown       = "unknown"
+	DiagNotEnabled    = "not_enabled"
+	DiagNotConfigured = "not_configured"
+	DiagNotNeeded     = "not_needed"
 
 	CorraldDiagRunning      = "running"
 	CorraldDiagStopped      = "stopped"
@@ -79,6 +82,7 @@ type HostDiagIssue struct {
 type HostDiagItem struct {
 	Feature        string            `json:"feature"`
 	Status         string            `json:"status"`
+	Optional       bool              `json:"optional,omitempty"`
 	ReasonCode     string            `json:"reason_code,omitempty"`
 	SuggestionCode string            `json:"suggestion_code,omitempty"`
 	Params         map[string]string `json:"params,omitempty"`
@@ -88,6 +92,7 @@ type HostDiagItem struct {
 // cached or live HostCapabilities plus local corrald/herdr state.
 type HostDiagnostics struct {
 	CheckedAt    int64           `json:"checked_at,omitempty"`
+	NeedsProbe   bool            `json:"needs_probe,omitempty"`
 	CorraldState string          `json:"corrald_state"`
 	PrimaryIssue *HostDiagIssue  `json:"primary_issue,omitempty"`
 	Notes        []HostDiagIssue `json:"notes,omitempty"`

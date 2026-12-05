@@ -6,7 +6,7 @@ import { navigate } from '../router'
 import { usePrefs } from '../prefs'
 import { AppLink } from './AppLink'
 import { copyText, Dialog, useToast } from './ui'
-import { diagIssueKey, diagSummaryCounts, hostDiagnosticsHref } from '../terminal/hostDiagnostics'
+import { diagIssueKey, diagSummaryMessage, hasCachedCapabilities, hostDiagnosticsHref } from '../terminal/hostDiagnostics'
 import { CorraldSection } from './CorraldSection'
 import { HerdrInstallDialog } from './HerdrInstallDialog'
 import {
@@ -587,14 +587,14 @@ export function HostCapabilitiesSection({
         </div>
 
         {editing && hostId !== undefined && (() => {
-          const counts = diagSummaryCounts(diagnostics)
+          const summaryMsg = diagSummaryMessage(diagnostics)
           const pi = diagnostics?.primary_issue
           const piKey = pi ? diagIssueKey(pi.code) : ''
           const subText =
             pi && hasKey(piKey)
               ? t(piKey as I18nKey, pi.params)
-              : counts.total > 0 && caps?.checked_at
-                ? t('hostDiag.entrySubReady', { available: counts.available, total: counts.total })
+              : summaryMsg && hasCachedCapabilities(caps) && hasKey(summaryMsg.key)
+                ? t(summaryMsg.key as I18nKey, summaryMsg.params)
                 : t('hostDiag.entrySubUnchecked')
           return (
             <div className="host-caps-row is-nav">
