@@ -61,7 +61,7 @@ func isIdentityErr(err error) bool {
 	if !errors.As(err, &re) {
 		return false
 	}
-	return re.code == "terminal_changed" || re.code == "process_changed" || re.code == "session_changed" || re.code == "not_in_front"
+	return re.code == "terminal_changed" || re.code == "process_changed" || re.code == "session_changed" || re.code == "not_in_front" || re.code == "pane_moved" || re.code == "pane_not_in_session"
 }
 
 func asRewindErr(err error) *rewindError {
@@ -328,26 +328,43 @@ func overlayRewindEntries(st *convoState, targetID string, entries []convo.Entry
 
 // claudeRewindCheckVarsSh sets PATH and identity variables for remote scripts.
 func claudeRewindCheckVarsSh(mode, pane, socket, tmuxPanePID string, pid, start int64, sid string) string {
+	return claudeRewindCheckVarsShWithTmux(mode, pane, socket, tmuxPanePID, pid, start, sid, tmuxTargetID{})
+}
+
+func claudeRewindCheckVarsShWithTmux(mode, pane, socket, tmuxPanePID string, pid, start int64, sid string, tmuxID tmuxTargetID) string {
 	q := sshx.QuoteShell
 	var b strings.Builder
 	b.WriteString(`PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"` + "\n")
 	b.WriteString(claudeConfigDirSh)
 	b.WriteString("pid=" + strconv.FormatInt(pid, 10) + " start=" + strconv.FormatInt(start, 10) + " sid=" + q(sid) + " pane=" + q(pane) + "\n")
 	if mode == "tmux" {
-		b.WriteString("tpp=" + q(tmuxPanePID) + "\n")
+		tmuxID = sanitizeTmuxTarget(tmuxID)
+		b.WriteString("unset TMUX TMUX_PANE\n")
+		b.WriteString("tpp=" + q(tmuxPanePID) + " sidwant=" + q(tmuxID.SessionID) + " pidwant=" + q(tmuxID.ServerPID) + " tsock=" + q(tmuxID.SocketPath) + "\n")
+		b.WriteString("tcmd() {\n")
+		b.WriteString(`  if [ -n "$tsock" ]; then tmux -S "$tsock" "$@"; else tmux "$@"; fi` + "\n")
+		b.WriteString("}\n")
 	} else {
 		b.WriteString("sock=" + q(socket) + "\n")
 	}
 	return b.String()
 }
 
-// claudeRewindCheckBodySh emits the identity checks (exits 31/32/33/34 on mismatch).
+// claudeRewindCheckBodySh emits the identity checks (exits 31/32/33/34/38 on mismatch).
 func claudeRewindCheckBodySh(mode string) string {
 	var b strings.Builder
 	if mode == "tmux" {
-		b.WriteString(`[ "$(tmux -u display-message -p -t "$pane" '#{pane_pid} #{pane_dead}' 2>/dev/null 9>&-)" = "$tpp 0" ] || exit 34` + "\n")
-		b.WriteString(`tty=$(tmux -u display-message -p -t "$pane" '#{pane_tty}' 2>/dev/null 9>&-)` + "\n")
+		b.WriteString(`[ -n "$sidwant" ] || exit 38` + "\n")
+		b.WriteString(`tmeta=$(tcmd -u display-message -p -t "$pane" '#{pid} #{session_id} #{pane_id} #{pane_pid} #{pane_dead} #{pane_tty}' 2>/dev/null 9>&-) || exit 38` + "\n")
+		b.WriteString("IFS=' ' read -r tsrv tsid tpid_id tpp_live tdead tty <<EOF\n$tmeta\nEOF\n")
+		b.WriteString(`[ -n "$tsrv" ] && [ "$tsid" = "$sidwant" ] && [ "$tpid_id" = "$pane" ] || exit 38` + "\n")
+		b.WriteString(`[ -z "$pidwant" ] || [ "$tsrv" = "$pidwant" ] || exit 38` + "\n")
+		b.WriteString(`[ "$tpp_live" = "$tpp" ] && [ "$tdead" = "0" ] || exit 34` + "\n")
 		b.WriteString(`[ -n "$tty" ] && [ "$(readlink "/proc/$pid/fd/0" 2>/dev/null)" = "$tty" ] || exit 31` + "\n")
+		b.WriteString(`if env_t=$(tr '\0\n' '\n\001' <"/proc/$pid/environ" 2>/dev/null | grep -m 1 '^TMUX='); then` + "\n")
+		b.WriteString(`  env_t=${env_t#TMUX=}; env_t=${env_t#*,}; env_t=${env_t%%,*}` + "\n")
+		b.WriteString(`  [ -z "$env_t" ] || [ "$env_t" = "$tsrv" ] || exit 38` + "\n")
+		b.WriteString("fi\n")
 	} else {
 		b.WriteString(`tr '\0\n' '\n\001' <"/proc/$pid/environ" 2>/dev/null | grep -qxF "HERDR_PANE_ID=$pane" || exit 31` + "\n")
 		b.WriteString(`tr '\0\n' '\n\001' <"/proc/$pid/environ" 2>/dev/null | grep -qxF "HERDR_SOCKET_PATH=$sock" || exit 31` + "\n")
@@ -367,9 +384,13 @@ func claudeRewindCheckBodySh(mode string) string {
 }
 
 // claudeRewindCheckSh verifies full identity on host right before key delivery.
-// Exit codes: 31=process_changed, 32=not_in_front, 33=session_changed, 34=terminal_changed.
+// Exit codes: 31=process_changed, 32=not_in_front, 33=session_changed, 34=terminal_changed, 38=pane_moved.
 func claudeRewindCheckSh(mode, pane, socket, tmuxPanePID string, pid, start int64, sid string) string {
-	return claudeRewindCheckVarsSh(mode, pane, socket, tmuxPanePID, pid, start, sid) + claudeRewindCheckBodySh(mode)
+	return claudeRewindCheckShWithTmux(mode, pane, socket, tmuxPanePID, pid, start, sid, tmuxTargetID{})
+}
+
+func claudeRewindCheckShWithTmux(mode, pane, socket, tmuxPanePID string, pid, start int64, sid string, tmuxID tmuxTargetID) string {
+	return claudeRewindCheckVarsShWithTmux(mode, pane, socket, tmuxPanePID, pid, start, sid, tmuxID) + claudeRewindCheckBodySh(mode)
 }
 
 var claudeRewindAllowedKeys = map[string]string{
@@ -377,12 +398,16 @@ var claudeRewindAllowedKeys = map[string]string{
 }
 
 func claudeRewindPressSh(mode, pane, socket, tmuxPanePID string, pid, start int64, sid string, keys []string) (string, error) {
+	return claudeRewindPressShWithTmux(mode, pane, socket, tmuxPanePID, pid, start, sid, keys, tmuxTargetID{})
+}
+
+func claudeRewindPressShWithTmux(mode, pane, socket, tmuxPanePID string, pid, start int64, sid string, keys []string, tmuxID tmuxTargetID) (string, error) {
 	if len(keys) == 0 {
 		return "", errors.New("no keys")
 	}
 	q := sshx.QuoteShell
 	var b strings.Builder
-	b.WriteString(claudeRewindCheckVarsSh(mode, pane, socket, tmuxPanePID, pid, start, sid))
+	b.WriteString(claudeRewindCheckVarsShWithTmux(mode, pane, socket, tmuxPanePID, pid, start, sid, tmuxID))
 	b.WriteString("check_id() {\n")
 	b.WriteString(claudeRewindCheckBodySh(mode))
 	b.WriteString("}\n")
@@ -396,7 +421,7 @@ func claudeRewindPressSh(mode, pane, socket, tmuxPanePID string, pid, start int6
 		}
 		b.WriteString("check_id\n")
 		if mode == "tmux" {
-			b.WriteString(`tmux send-keys -t "$pane" ` + q(tk) + ` 9>&- || exit 6` + "\n")
+			b.WriteString(`if [ -n "$tsock" ]; then tmux -S "$tsock" send-keys -t "$pane" ` + q(tk) + ` 9>&-; else tmux send-keys -t "$pane" ` + q(tk) + ` 9>&-; fi || exit 6` + "\n")
 		} else {
 			b.WriteString(`HERDR_SOCKET_PATH="$sock" herdr pane send-keys "$pane" ` + q(k) + ` >/dev/null 2>&1 9>&- || exit 6` + "\n")
 		}
@@ -775,8 +800,12 @@ func parseClaudeRewindCommitOut(out []byte) (bool, time.Time) {
 
 // claudeRewindGuardedEnterSh builds the atomic remote script that verifies
 // identity, captures the live screen, validates it with awkProg (preserving
-// awk's non-zero exit code without sending Enter), and sends Enter.
+// awk's non-zero exit code without sending Enter), re-verifies identity, and sends Enter.
 func claudeRewindGuardedEnterSh(mode, pane, socket, tmuxPanePID string, pid, start int64, sid, targetText, awkProg string, mismatchExit int, withTimestamp bool, extraEnv [][2]string) (string, error) {
+	return claudeRewindGuardedEnterShWithTmux(mode, pane, socket, tmuxPanePID, pid, start, sid, targetText, awkProg, mismatchExit, withTimestamp, extraEnv, tmuxTargetID{})
+}
+
+func claudeRewindGuardedEnterShWithTmux(mode, pane, socket, tmuxPanePID string, pid, start int64, sid, targetText, awkProg string, mismatchExit int, withTimestamp bool, extraEnv [][2]string, tmuxID tmuxTargetID) (string, error) {
 	wantFirst, wantTrunc := claudeRewindTargetPrefix(targetText)
 	if wantFirst == "" {
 		return "", errors.New("empty target first line")
@@ -788,9 +817,13 @@ func claudeRewindGuardedEnterSh(mode, pane, socket, tmuxPanePID string, pid, sta
 	exitCode := strconv.Itoa(mismatchExit)
 	q := sshx.QuoteShell
 	var b strings.Builder
-	b.WriteString(claudeRewindCheckSh(mode, pane, socket, tmuxPanePID, pid, start, sid))
+	b.WriteString(claudeRewindCheckVarsShWithTmux(mode, pane, socket, tmuxPanePID, pid, start, sid, tmuxID))
+	b.WriteString("check_id() {\n")
+	b.WriteString(claudeRewindCheckBodySh(mode))
+	b.WriteString("}\n")
+	b.WriteString("check_id\n")
 	if mode == "tmux" {
-		b.WriteString(`scr=$(tmux -u capture-pane -p -t "$pane" 2>/dev/null 9>&-) || exit ` + exitCode + "\n")
+		b.WriteString(`scr=$(tcmd -u capture-pane -p -t "$pane" 2>/dev/null 9>&-) || exit ` + exitCode + "\n")
 	} else {
 		b.WriteString(`scr=$(HERDR_SOCKET_PATH="$sock" herdr pane read "$pane" --source visible 2>/dev/null 9>&-) || exit ` + exitCode + "\n")
 	}
@@ -801,11 +834,12 @@ func claudeRewindGuardedEnterSh(mode, pane, socket, tmuxPanePID string, pid, sta
 	}
 	b.WriteString("printf '%s\\n' \"$scr\" | " + envBuf.String() + " awk " + q(awkProg) + "\n")
 	b.WriteString("rc=$?\n[ \"$rc\" -eq 0 ] || exit \"$rc\"\n")
+	b.WriteString("check_id\n")
 	if withTimestamp {
 		b.WriteString("ts=$(date -u +%s 2>/dev/null || true)\n")
 	}
 	if mode == "tmux" {
-		b.WriteString(`tmux send-keys -t "$pane" 'Enter' 9>&- || exit 6` + "\n")
+		b.WriteString(`if [ -n "$tsock" ]; then tmux -S "$tsock" send-keys -t "$pane" 'Enter' 9>&-; else tmux send-keys -t "$pane" 'Enter' 9>&-; fi || exit 6` + "\n")
 	} else {
 		b.WriteString(`HERDR_SOCKET_PATH="$sock" herdr pane send-keys "$pane" 'enter' >/dev/null 2>&1 9>&- || exit 6` + "\n")
 	}
@@ -822,7 +856,11 @@ func claudeRewindGuardedEnterSh(mode, pane, socket, tmuxPanePID string, pid, sta
 // (not a confirm screen), and only then sends Enter. Exits 36 on mismatch
 // without sending Enter.
 func claudeRewindPickerEnterSh(mode, pane, socket, tmuxPanePID string, pid, start int64, sid, targetText string) (string, error) {
-	return claudeRewindGuardedEnterSh(mode, pane, socket, tmuxPanePID, pid, start, sid, targetText, claudeRewindPickerAwk, 36, false, nil)
+	return claudeRewindPickerEnterShWithTmux(mode, pane, socket, tmuxPanePID, pid, start, sid, targetText, tmuxTargetID{})
+}
+
+func claudeRewindPickerEnterShWithTmux(mode, pane, socket, tmuxPanePID string, pid, start int64, sid, targetText string, tmuxID tmuxTargetID) (string, error) {
+	return claudeRewindGuardedEnterShWithTmux(mode, pane, socket, tmuxPanePID, pid, start, sid, targetText, claudeRewindPickerAwk, 36, false, nil, tmuxID)
 }
 
 // claudeRewindCommitSh atomically verifies identity, captures the live screen,
@@ -830,7 +868,7 @@ func claudeRewindPickerEnterSh(mode, pane, socket, tmuxPanePID string, pid, star
 // and only then sends Enter in the same remote script. Exits 35 on mismatch
 // without sending Enter. Prints "ok <remote_unix_sec>" on success.
 func claudeRewindCommitSh(mode, pane, socket, tmuxPanePID string, pid, start int64, sid, targetText string) (string, error) {
-	return claudeRewindCommitOptSh(mode, pane, socket, tmuxPanePID, pid, start, sid, targetText, false, nil)
+	return claudeRewindCommitOptShWithTmux(mode, pane, socket, tmuxPanePID, pid, start, sid, targetText, false, nil, tmuxTargetID{})
 }
 
 // claudeRewindCommitOptSh builds the atomic remote commit script for either
@@ -838,6 +876,10 @@ func claudeRewindCommitSh(mode, pane, socket, tmuxPanePID string, pid, start int
 // (restoreCode=true, verifying the exact expected filename set on the confirm
 // screen and exiting 37 on code mismatch without sending Enter).
 func claudeRewindCommitOptSh(mode, pane, socket, tmuxPanePID string, pid, start int64, sid, targetText string, restoreCode bool, expectedFiles []string) (string, error) {
+	return claudeRewindCommitOptShWithTmux(mode, pane, socket, tmuxPanePID, pid, start, sid, targetText, restoreCode, expectedFiles, tmuxTargetID{})
+}
+
+func claudeRewindCommitOptShWithTmux(mode, pane, socket, tmuxPanePID string, pid, start int64, sid, targetText string, restoreCode bool, expectedFiles []string, tmuxID tmuxTargetID) (string, error) {
 	optWant := rewindConfirmOpt
 	var expectEnv string
 	if restoreCode {
@@ -852,7 +894,7 @@ func claudeRewindCommitOptSh(mode, pane, socket, tmuxPanePID string, pid, start 
 		{"OPT_WANT", optWant},
 		{"EXPECT_FILES", expectEnv},
 	}
-	return claudeRewindGuardedEnterSh(mode, pane, socket, tmuxPanePID, pid, start, sid, targetText, claudeRewindCommitAwk, 35, true, extraEnv)
+	return claudeRewindGuardedEnterShWithTmux(mode, pane, socket, tmuxPanePID, pid, start, sid, targetText, claudeRewindCommitAwk, 35, true, extraEnv, tmuxID)
 }
 
 func rewindFileBase(p string) string {
@@ -912,7 +954,27 @@ func normalizeRewindFiles(files []string) (bases []string, cleaned []string, err
 }
 
 func claudeRewindTmuxPaneSh(pane string) string {
-	return `tmux -u display-message -p -t ` + sshx.QuoteShell(pane) + ` '#{pane_pid} #{pane_dead} #{pane_tty}' 2>/dev/null 9>&-`
+	return claudeRewindTmuxPaneShWithIdentity(pane, tmuxTargetID{})
+}
+
+func claudeRewindTmuxPaneShWithIdentity(pane string, id tmuxTargetID) string {
+	id = sanitizeTmuxTarget(id)
+	q := sshx.QuoteShell
+	var b strings.Builder
+	b.WriteString(`PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"` + "\n")
+	b.WriteString("unset TMUX TMUX_PANE\n")
+	b.WriteString("pane=" + q(pane) + " sidwant=" + q(id.SessionID) + " pidwant=" + q(id.ServerPID) + " tsock=" + q(id.SocketPath) + "\n")
+	b.WriteString("tcmd() {\n")
+	b.WriteString(`  if [ -n "$tsock" ]; then tmux -S "$tsock" "$@"; else tmux "$@"; fi` + "\n")
+	b.WriteString("}\n")
+	b.WriteString(`[ -n "$sidwant" ] || exit 38` + "\n")
+	b.WriteString(`tmeta=$(tcmd -u display-message -p -t "$pane" '#{pid} #{session_id} #{pane_id} #{pane_pid} #{pane_dead} #{pane_tty}' 2>/dev/null 9>&-) || exit 38` + "\n")
+	b.WriteString("IFS=' ' read -r tsrv tsid tpid_id tpp_live tdead tty <<EOF\n$tmeta\nEOF\n")
+	b.WriteString(`[ -n "$tsrv" ] && [ "$tsid" = "$sidwant" ] && [ "$tpid_id" = "$pane" ] || exit 38` + "\n")
+	b.WriteString(`[ -z "$pidwant" ] || [ "$tsrv" = "$pidwant" ] || exit 38` + "\n")
+	b.WriteString(`[ "$tdead" = "0" ] || exit 34` + "\n")
+	b.WriteString(`printf '%s %s %s %s\n' "$tsrv" "$tpp_live" "$tdead" "$tty"` + "\n")
+	return b.String()
 }
 
 func claudeRewindRowCommand(log, uuid string) string {
@@ -971,6 +1033,8 @@ func mapRewindExitErr(err error) error {
 			return rwErr(http.StatusConflict, "target_mismatch", "selected message in rewind list does not match target")
 		case 37:
 			return rwErr(http.StatusConflict, "code_mismatch", "files to restore do not match the expected list")
+		case 38:
+			return rwErr(http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
 		}
 	}
 	return err
@@ -1048,7 +1112,7 @@ func evalCommitExec(res sshx.ExecResult, err error) (claudeRewindCommit, error) 
 		var exitErr *sshx.ExitError
 		if res.Ended && errors.As(err, &exitErr) {
 			switch exitErr.Status {
-			case 31, 32, 33, 34, 35, 37, 126, 127:
+			case 31, 32, 33, 34, 35, 37, 38, 126, 127:
 				return claudeRewindCommit{started: false}, mapRewindExitErr(err)
 			}
 		}
@@ -1175,17 +1239,18 @@ type tmuxClaudeRewindPane struct {
 	sess          *term.Session
 	inflight      *inFlightCounter
 	pane, panePID string
+	tmuxID        tmuxTargetID
 	pid, start    int64
 	sid           string
 }
 
 func (p *tmuxClaudeRewindPane) verify(ctx context.Context) error {
-	_, err := claudeRewindExec(ctx, p.sess, p.inflight, "sh -c "+sshx.QuoteShell(claudeRewindCheckSh("tmux", p.pane, "", p.panePID, p.pid, p.start, p.sid)), 128, 2*time.Second)
+	_, err := claudeRewindExec(ctx, p.sess, p.inflight, "sh -c "+sshx.QuoteShell(claudeRewindCheckShWithTmux("tmux", p.pane, "", p.panePID, p.pid, p.start, p.sid, p.tmuxID)), 128, 2*time.Second)
 	return mapRewindExitErr(err)
 }
 
 func (p *tmuxClaudeRewindPane) press(ctx context.Context, keys ...string) error {
-	sh, err := claudeRewindPressSh("tmux", p.pane, "", p.panePID, p.pid, p.start, p.sid, keys)
+	sh, err := claudeRewindPressShWithTmux("tmux", p.pane, "", p.panePID, p.pid, p.start, p.sid, keys, p.tmuxID)
 	if err != nil {
 		return err
 	}
@@ -1202,7 +1267,7 @@ func (p *tmuxClaudeRewindPane) press(ctx context.Context, keys ...string) error 
 }
 
 func (p *tmuxClaudeRewindPane) pickerEnter(ctx context.Context, targetText string) error {
-	sh, err := claudeRewindPickerEnterSh("tmux", p.pane, "", p.panePID, p.pid, p.start, p.sid, targetText)
+	sh, err := claudeRewindPickerEnterShWithTmux("tmux", p.pane, "", p.panePID, p.pid, p.start, p.sid, targetText, p.tmuxID)
 	if err != nil {
 		return err
 	}
@@ -1218,7 +1283,7 @@ func (p *tmuxClaudeRewindPane) pickerEnter(ctx context.Context, targetText strin
 }
 
 func (p *tmuxClaudeRewindPane) commitEnter(ctx context.Context, targetText string, restoreCode bool, expectedFiles []string) (claudeRewindCommit, error) {
-	sh, err := claudeRewindCommitOptSh("tmux", p.pane, "", p.panePID, p.pid, p.start, p.sid, targetText, restoreCode, expectedFiles)
+	sh, err := claudeRewindCommitOptShWithTmux("tmux", p.pane, "", p.panePID, p.pid, p.start, p.sid, targetText, restoreCode, expectedFiles, p.tmuxID)
 	if err != nil {
 		return claudeRewindCommit{started: false}, err
 	}
@@ -1231,15 +1296,32 @@ func (p *tmuxClaudeRewindPane) waitInFlight(ctx context.Context) error {
 	return p.inflight.Wait(ctx)
 }
 
+func (p *tmuxClaudeRewindPane) captureScript(color bool) string {
+	var b strings.Builder
+	b.WriteString(claudeRewindCheckVarsShWithTmux("tmux", p.pane, "", p.panePID, p.pid, p.start, p.sid, p.tmuxID))
+	b.WriteString("check_id() {\n")
+	b.WriteString(claudeRewindCheckBodySh("tmux"))
+	b.WriteString("}\n")
+	b.WriteString("check_id\n")
+	b.WriteString(`f=$(mktemp "${TMPDIR:-/tmp}/.corral-rw.XXXXXX" 2>/dev/null) || exit 1` + "\n")
+	b.WriteString(`trap 'rm -f "$f"' EXIT INT TERM HUP` + "\n")
+	if color {
+		b.WriteString(`tcmd -u capture-pane -p -e -t "$pane" >"$f" 2>/dev/null 9>&- || exit 1` + "\n")
+	} else {
+		b.WriteString(`tcmd -u capture-pane -p -t "$pane" >"$f" 2>/dev/null 9>&- || exit 1` + "\n")
+	}
+	b.WriteString("check_id\n")
+	b.WriteString(`cat "$f"` + "\n")
+	return b.String()
+}
+
 func (p *tmuxClaudeRewindPane) screen(ctx context.Context) (string, error) {
-	sh := claudeRewindCheckSh("tmux", p.pane, "", p.panePID, p.pid, p.start, p.sid) + `tmux -u capture-pane -p -t "$pane" 2>/dev/null 9>&-`
-	out, err := claudeRewindExec(ctx, p.sess, p.inflight, "sh -c "+sshx.QuoteShell(sh), 256<<10, 2*time.Second)
+	out, err := claudeRewindExec(ctx, p.sess, p.inflight, "sh -c "+sshx.QuoteShell(p.captureScript(false)), 256<<10, 2*time.Second)
 	return string(out), mapRewindExitErr(err)
 }
 
 func (p *tmuxClaudeRewindPane) colorScreen(ctx context.Context) (string, error) {
-	sh := claudeRewindCheckSh("tmux", p.pane, "", p.panePID, p.pid, p.start, p.sid) + `tmux -u capture-pane -p -e -t "$pane" 2>/dev/null 9>&-`
-	out, err := claudeRewindExec(ctx, p.sess, p.inflight, "sh -c "+sshx.QuoteShell(sh), 512<<10, 2*time.Second)
+	out, err := claudeRewindExec(ctx, p.sess, p.inflight, "sh -c "+sshx.QuoteShell(p.captureScript(true)), 512<<10, 2*time.Second)
 	return string(out), mapRewindExitErr(err)
 }
 
@@ -1304,7 +1386,10 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 	}
 	outcome, reason := "refused", ""
 	defer func() {
-		if reason == "terminal_changed" || reason == "process_changed" || reason == "session_changed" {
+		if reason == "pane_moved" || reason == "pane_not_in_session" {
+			s.revokeTmuxPaneState(sess, b.Pane)
+			s.nudgeTmuxWatch(sess)
+		} else if reason == "terminal_changed" || reason == "process_changed" || reason == "session_changed" {
 			s.convoRelocNow(sess, b.Pane)
 		}
 		actx, acancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
@@ -1365,9 +1450,10 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 		writeError(w, re.status, re.code, re.msg)
 	}
 
-	// Verify physical pane (herdr live snapshot or tmux pane_pid).
+	// Verify physical pane (herdr live snapshot or tmux server+session+pane identity).
 	socket := s.herdrSocks.get(sess.ID)
 	var liveTermID, liveHerdrSID, liveHerdrStatus, tmuxPanePID string
+	var tmuxID tmuxTargetID
 	var livePI *herdr.PaneProcessInfoResult
 	if sess.CurrentPersistence() == "herdr" {
 		if socket == "" {
@@ -1397,17 +1483,25 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 		}
 		liveTermID, liveHerdrSID, liveHerdrStatus = info.TerminalID, herdrValidatedUUID(info), info.AgentStatus
 	} else {
-		out, terr := claudeRewindExec(ctx, sess, &running, claudeRewindTmuxPaneSh(b.Pane), 512, 2*time.Second)
+		tmuxID = s.ensureTmuxTarget(ctx, sess)
+		if tmuxID.SessionID == "" {
+			fail(rwErr(http.StatusForbidden, "pane_not_in_session", "that pane does not belong to this tmux session"))
+			return
+		}
+		out, terr := claudeRewindExec(ctx, sess, &running, "sh -c "+sshx.QuoteShell(claudeRewindTmuxPaneShWithIdentity(b.Pane, tmuxID)), 512, 2*time.Second)
 		if terr != nil {
-			fail(asRewindErr(terr))
+			fail(asRewindErr(mapRewindExitErr(terr)))
 			return
 		}
 		f := strings.Fields(string(out))
-		if len(f) < 2 || !isDigits(f[0]) || f[1] != "0" {
+		if len(f) < 3 || !isDigits(f[0]) || !isDigits(f[1]) || f[2] != "0" {
 			fail(rwErr(http.StatusConflict, "terminal_changed", "tmux pane no longer exists or is dead"))
 			return
 		}
-		tmuxPanePID = f[0]
+		if tmuxID.ServerPID == "" {
+			tmuxID.ServerPID = f[0]
+		}
+		tmuxPanePID = f[1]
 	}
 
 	// Locate real Claude Code process via /proc scan and verify identity & idle state.
@@ -1442,10 +1536,23 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 		var locOut []byte
 		var lerr error
 		tmuxName := sess.CurrentTmuxSession()
-		if cout, ok := s.tryCorraldLocate(ctx, sess, proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: tmuxName, TmuxPane: tmuxTarget}); ok {
+		locParams := proto.AgentLocateParams{
+			Mode:          sess.CurrentPersistence(),
+			TmuxName:      tmuxName,
+			TmuxPane:      tmuxTarget,
+			TmuxSessionID: tmuxID.SessionID,
+			TmuxServerPID: tmuxID.ServerPID,
+		}
+		if cout, ok := s.tryCorraldLocate(ctx, sess, locParams); ok {
 			locOut = cout
 		} else {
-			locOut, lerr = claudeRewindExec(ctx, sess, &running, convoLocateCommand(sess.CurrentPersistence(), tmuxName, tmuxTarget), convoLocateMax, 2*time.Second)
+			var cmd string
+			if sess.CurrentPersistence() == "tmux" {
+				cmd = convoLocateTmuxWithIdentity(tmuxName, tmuxID.SessionID, tmuxID.ServerPID, tmuxID.SocketPath, tmuxTarget)
+			} else {
+				cmd = convoLocateCommand(sess.CurrentPersistence(), tmuxName, tmuxTarget)
+			}
+			locOut, lerr = claudeRewindExec(ctx, sess, &running, cmd, convoLocateMax, 2*time.Second)
 		}
 		if lerr != nil {
 			s.perfLocate("locate.full", tLoc, lerr, 0, sess.HostID)
@@ -1453,6 +1560,14 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		located := parseConvoLocate(string(locOut))
+		if located.paneOther {
+			fail(rwErr(http.StatusForbidden, "pane_not_in_session", "that pane does not belong to this tmux session"))
+			return
+		}
+		if located.paneMissing {
+			fail(rwErr(http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session"))
+			return
+		}
 		if !located.noProc {
 			s.recordLocatedProcs(sess, located, true, "", tLoc)
 		}
@@ -1535,7 +1650,7 @@ func (s *Server) apiConversationRewind(w http.ResponseWriter, r *http.Request) {
 	if sess.CurrentPersistence() == "herdr" {
 		pane = &herdrClaudeRewindPane{sess: sess, inflight: &running, socket: socket, pane: b.Pane, terminalID: liveTermID, pid: front.pid, start: front.start, sid: front.sid}
 	} else {
-		pane = &tmuxClaudeRewindPane{sess: sess, inflight: &running, pane: b.Pane, panePID: tmuxPanePID, pid: front.pid, start: front.start, sid: front.sid}
+		pane = &tmuxClaudeRewindPane{sess: sess, inflight: &running, pane: b.Pane, panePID: tmuxPanePID, tmuxID: tmuxID, pid: front.pid, start: front.start, sid: front.sid}
 	}
 	res, rwerr := claudeRewind(ctx, pane, plan)
 	if rwerr != nil {

@@ -67,14 +67,19 @@ func (s *Server) sentMissing(w http.ResponseWriter, ctx context.Context, sess *t
 		writeJSON(w, http.StatusOK, map[string]any{"went": went})
 		return
 	}
-	scrCmd := convoScreenCommand(sess.CurrentPersistence(), pane, socket)
+	scrCmd := convoScreenForSession(sess, pane, socket)
 	if agent == "agy" {
-		scrCmd = agyScreenCommand(sess.CurrentPersistence(), pane, socket)
+		scrCmd = agyScreenForSession(sess, pane, socket)
 	} else if agent == "devin" {
-		scrCmd = devinColorScreenCommand(sess.CurrentPersistence(), pane, socket)
+		scrCmd = devinColorScreenForSession(sess, pane, socket)
 	}
 	res, err := sshx.Exec(ctx, sess.Client(), scrCmd, 256<<10, sshx.ExecOptions{Release: release})
 	if err != nil {
+		if isPaneMovedExit(err) {
+			*outcome, *reason = "refused", "pane_moved"
+			writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+			return
+		}
 		if errors.Is(err, sshx.ErrBusy) {
 			*outcome, *reason = "refused", "ssh_channels_busy"
 			writeSSHChannelsBusy(w)
@@ -138,14 +143,19 @@ func (s *Server) sentEnter(w http.ResponseWriter, ctx context.Context, sess *ter
 			release()
 		}()
 	}()
-	scrCmd := convoScreenCommand(sess.CurrentPersistence(), pane, socket)
+	scrCmd := convoScreenForSession(sess, pane, socket)
 	if agent == "agy" {
-		scrCmd = agyScreenCommand(sess.CurrentPersistence(), pane, socket)
+		scrCmd = agyScreenForSession(sess, pane, socket)
 	} else if agent == "devin" {
-		scrCmd = devinColorScreenCommand(sess.CurrentPersistence(), pane, socket)
+		scrCmd = devinColorScreenForSession(sess, pane, socket)
 	}
 	res, err := sshx.Exec(ctx, sess.Client(), scrCmd, 256<<10, sshx.ExecOptions{Release: held.Done, Interactive: true, AwaitSlot: 2 * time.Second})
 	if err != nil {
+		if isPaneMovedExit(err) {
+			*outcome, *reason = "refused", "pane_moved"
+			writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+			return
+		}
 		if errors.Is(err, sshx.ErrBusy) {
 			*outcome, *reason = "refused", "ssh_channels_busy"
 			writeSSHChannelsBusy(w)

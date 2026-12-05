@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/sftplite"
+	"github.com/ihainan/corral/internal/sshx"
 )
 
 // The person's turns in a conversation's whole log, for the page's panel of
@@ -344,6 +346,12 @@ func (t *turnIndexes) put(idx *turnIndex) {
 	t.mu.Unlock()
 }
 
+func (t *turnIndexes) forget(key string) {
+	t.mu.Lock()
+	delete(t.m, key)
+	t.mu.Unlock()
+}
+
 // GET /api/sessions/{id}/conversation/turns?pane= — the person's turns in
 // the conversation's whole log, as read so far (more: not all of it yet;
 // asked again, it reads on); from: where what the page has read in begins.
@@ -360,8 +368,38 @@ func (s *Server) apiConversationTurns(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	key := convoStateKey(sess, pane)
+	if sess.CurrentPersistence() == "tmux" {
+		checkPane := pane
+		if checkPane == "" {
+			if st := s.convos.peek(key); st != nil {
+				st.mu.Lock()
+				if st.bind != nil {
+					checkPane = st.bind.Pane
+				}
+				st.mu.Unlock()
+			}
+		}
+		if checkPane != "" {
+			if err := s.verifyTmuxPaneAccess(r.Context(), sess, checkPane); err != nil {
+				if errors.Is(err, errPaneForbidden) {
+					writeError(w, http.StatusForbidden, "pane_not_in_session", "pane does not belong to this tmux session")
+					return
+				}
+				if errors.Is(err, errPaneMissing) {
+					writeError(w, http.StatusConflict, "not_located", "the conversation is not read yet")
+					return
+				}
+				if errors.Is(err, sshx.ErrBusy) {
+					writeSSHChannelsBusy(w)
+					return
+				}
+				writeError(w, http.StatusBadGateway, "host_error", "the host did not answer")
+				return
+			}
+		}
+	}
 	main := s.convos.peek(key)
-	if main == nil {
+	if main == nil || main.relocAfter.Load() != 0 {
 		writeError(w, http.StatusConflict, "not_located", "the conversation is not read yet")
 		return
 	}

@@ -173,7 +173,10 @@ func newFakeGatedEnv(t *testing.T, onRPC func(conn net.Conn, req proto.Request))
 	// Start fake corrald Unix socket server.
 	sockDir, err := os.MkdirTemp("/tmp", "corrald-gw-")
 	if err != nil {
-		t.Fatal(err)
+		sockDir, err = os.MkdirTemp("", "cgw-")
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
 	sockPath := filepath.Join(sockDir, "d.sock")
@@ -205,6 +208,7 @@ func newFakeGatedEnv(t *testing.T, onRPC func(conn net.Conn, req proto.Request))
 							Epoch:    "ep-1",
 							PID:      os.Getpid(),
 							Manifest: proto.DefaultManifest(),
+							Features: proto.DefaultFeatures(),
 							State:    proto.StateRunning,
 						})
 						_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
@@ -1091,6 +1095,7 @@ func TestConvoPressReplyUnknownResultRecordsDedupDigest(t *testing.T) {
 	sess := env.sess
 	sess.Persistence = "tmux"
 	sess.TmuxSession = "s1"
+	sess.SetTmuxIdentity("$0", "99", "")
 	env.srv.cfg = &config.Config{}
 	env.srv.pending = map[int64]map[*liveSocket]struct{}{}
 	env.srv.herdrSocks = herdrSockets{path: map[string]string{}}
@@ -1468,10 +1473,17 @@ func TestConvoGatedAndCorraldSharedLockDirectoryRules(t *testing.T) {
 	startShellHoldingLock := func(t *testing.T, home, xdgDir, mode, pane, readyFile, releaseFile string) *exec.Cmd {
 		t.Helper()
 		cutDir := makeHoldCutDir(t, readyFile, releaseFile)
-		cmdStr := convoGated("", mode, "s1", pane, "", selfPID, 1, sid, "keys", []string{}, 0)
+		if mode == "tmux" {
+			tmuxStub := fmt.Sprintf("#!/bin/sh\necho '504 $0 %s'\n", pane)
+			if err := os.WriteFile(filepath.Join(cutDir, "tmux"), []byte(tmuxStub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmdStr := convoGated("", mode, "$0", pane, "", selfPID, 1, sid, "keys", []string{}, 0)
 		cmd := exec.Command(sh, "-c", cmdStr)
 		env := []string{
 			"HOME=" + home,
+			"TMPDIR=" + t.TempDir(),
 			"PATH=" + cutDir + ":/usr/bin:/bin",
 			"LC_ALL=C",
 		}
@@ -1549,8 +1561,8 @@ func TestConvoGatedAndCorraldSharedLockDirectoryRules(t *testing.T) {
 			_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
 		}()
 		exitCode, elapsed := sendLockProbe(psWait, mode, pane)
-		if exitCode != 3 {
-			t.Fatalf("corrald exit after shell release = %d, want 3 (lock acquired then front failed)", exitCode)
+		if exitCode != 3 && exitCode != 22 {
+			t.Fatalf("corrald exit after shell release = %d, want 3 or 22 (lock acquired then front/ownership failed)", exitCode)
 		}
 		if elapsed < 200*time.Millisecond {
 			t.Fatalf("corrald acquired lock too early (%v), expected wait >= 200ms", elapsed)
@@ -1804,8 +1816,8 @@ time.sleep(30)`, holdSock))
 
 		// Shell script skips symlink stateRunDir (does NOT write into victim) and
 		// falls back to XDG_RUNTIME_DIR.
-		cmd := exec.Command(sh, "-c", convoGated("", "tmux", "s1", "%5", "", 0, 0, sid, "keys", []string{}, 0))
-		cmd.Env = []string{"HOME=" + home, "XDG_RUNTIME_DIR=" + xdgFallback, "PATH=/usr/bin:/bin", "LC_ALL=C"}
+		cmd := exec.Command(sh, "-c", convoGated("", "tmux", "$0", "%5", "", 0, 0, sid, "keys", []string{}, 0))
+		cmd.Env = []string{"HOME=" + home, "TMPDIR=" + t.TempDir(), "XDG_RUNTIME_DIR=" + xdgFallback, "PATH=/usr/bin:/bin", "LC_ALL=C"}
 		_ = cmd.Run()
 
 		if entries, _ := os.ReadDir(victim); len(entries) != 0 {
@@ -1818,8 +1830,8 @@ time.sleep(30)`, holdSock))
 		// corrald also skips symlink stateRunDir (victim stays empty) and falls back to in-process lock.
 		ps := agent.NewPaneSender(nil, nil, nil, nil)
 		ps.SetLockDirsForTest(missingSysDir, symRun)
-		if exitCode, _ := sendLockProbe(ps, "tmux", "%5"); exitCode != 3 {
-			t.Fatalf("corrald probe exit = %d, want 3", exitCode)
+		if exitCode, _ := sendLockProbe(ps, "tmux", "%5"); exitCode != 3 && exitCode != 22 {
+			t.Fatalf("corrald probe exit = %d, want 3 or 22", exitCode)
 		}
 		if entries, _ := os.ReadDir(victim); len(entries) != 0 {
 			t.Fatalf("corrald followed symlink stateRunDir into victim: %v", entries)
@@ -1837,8 +1849,8 @@ time.sleep(30)`, holdSock))
 		ps := agent.NewPaneSender(nil, nil, nil, nil)
 		ps.SetLockUIDForTest(uid + 1)
 		ps.SetLockDirsForTest(filepath.Join(home, "missing-sys"), realRun)
-		if exitCode, _ := sendLockProbe(ps, "tmux", "%6"); exitCode != 3 {
-			t.Fatalf("corrald wrong-owner probe exit = %d, want 3", exitCode)
+		if exitCode, _ := sendLockProbe(ps, "tmux", "%6"); exitCode != 3 && exitCode != 22 {
+			t.Fatalf("corrald wrong-owner probe exit = %d, want 3 or 22", exitCode)
 		}
 		if entries, _ := os.ReadDir(realRun); len(entries) != 0 {
 			t.Fatalf("corrald used wrong-owner stateRunDir: %v", entries)
@@ -1859,8 +1871,8 @@ time.sleep(30)`, holdSock))
 			convoSystemRunBase = "/usr"
 			t.Cleanup(func() { convoSystemRunBase = origBase })
 
-			cmd := exec.Command(sh, "-c", convoGated("", "tmux", "s1", "%8", "", 0, 0, sid, "keys", []string{}, 0))
-			cmd.Env = []string{"HOME=" + emptyHome, "XDG_RUNTIME_DIR=" + xdgFallback, "PATH=" + idShimDir + ":/usr/bin:/bin", "LC_ALL=C"}
+			cmd := exec.Command(sh, "-c", convoGated("", "tmux", "$0", "%8", "", 0, 0, sid, "keys", []string{}, 0))
+			cmd.Env = []string{"HOME=" + emptyHome, "TMPDIR=" + t.TempDir(), "XDG_RUNTIME_DIR=" + xdgFallback, "PATH=" + idShimDir + ":/usr/bin:/bin", "LC_ALL=C"}
 			_ = cmd.Run()
 
 			if _, err := os.Stat(filepath.Join(xdgFallback, agent.PaneLockFilename("tmux", "%8"))); err != nil {
@@ -1916,8 +1928,8 @@ time.sleep(30)`, holdSock))
 			_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
 		}()
 		t0 := time.Now()
-		sh2 := exec.Command(sh, "-c", convoGated("", mode, "s1", pane, "", 0, 0, sid, "keys", []string{}, 0))
-		sh2.Env = []string{"HOME=" + home, "XDG_RUNTIME_DIR=" + otherXDG, "PATH=/usr/bin:/bin", "LC_ALL=C"}
+		sh2 := exec.Command(sh, "-c", convoGated("", mode, "$0", pane, "", 0, 0, sid, "keys", []string{}, 0))
+		sh2.Env = []string{"HOME=" + home, "TMPDIR=" + t.TempDir(), "XDG_RUNTIME_DIR=" + otherXDG, "PATH=/usr/bin:/bin", "LC_ALL=C"}
 		_ = sh2.Run() // exits 3 at front() AFTER acquiring locks
 		if elapsed := time.Since(t0); elapsed < 220*time.Millisecond {
 			t.Fatalf("2nd convoGated bypassed 1st convoGated after sysDir appeared (elapsed=%v)", elapsed)
@@ -2101,8 +2113,8 @@ time.sleep(30)`, holdSock))
 			_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
 		}()
 		t0 := time.Now()
-		sh2 := exec.Command(sh, "-c", convoGated("", mode, "s1", pane, "", 0, 0, sid, "keys", []string{}, 0))
-		sh2.Env = []string{"HOME=" + home, "XDG_RUNTIME_DIR=" + otherXDG, "PATH=/usr/bin:/bin", "LC_ALL=C"}
+		sh2 := exec.Command(sh, "-c", convoGated("", mode, "$0", pane, "", 0, 0, sid, "keys", []string{}, 0))
+		sh2.Env = []string{"HOME=" + home, "TMPDIR=" + t.TempDir(), "XDG_RUNTIME_DIR=" + otherXDG, "PATH=/usr/bin:/bin", "LC_ALL=C"}
 		_ = sh2.Run()
 		if elapsed := time.Since(t0); elapsed < 220*time.Millisecond {
 			t.Fatalf("2nd SSH send did not wait after busy uninstall attempt (elapsed=%v)", elapsed)

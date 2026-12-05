@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -239,6 +240,25 @@ func (c *subScanSeen) put(key string, list []subScanAgent, now time.Time) {
 	c.seen[key] = subScanEntry{now, list}
 }
 
+func (c *subScanSeen) forget(sessID, root string) {
+	if c == nil || sessID == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if root != "" {
+		delete(c.seen, root+"\x00true\x00"+sessID)
+		delete(c.seen, root+"\x00false\x00"+sessID)
+		return
+	}
+	suffix := "\x00" + sessID
+	for k := range c.seen {
+		if strings.HasSuffix(k, suffix) {
+			delete(c.seen, k)
+		}
+	}
+}
+
 // GET /api/sessions/{id}/conversation/subagents?pane=…&detail=1 → {"agents": […]}:
 // the subagents of the session the conversation reads now, none where it is
 // not Claude Code's. Only of that log, as apiConversationSubagent.
@@ -255,8 +275,38 @@ func (s *Server) apiConversationSubagents(w http.ResponseWriter, r *http.Request
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	key := convoStateKey(sess, pane)
+	if sess.CurrentPersistence() == "tmux" {
+		checkPane := pane
+		if checkPane == "" {
+			if st := s.convos.peek(key); st != nil {
+				st.mu.Lock()
+				if st.bind != nil {
+					checkPane = st.bind.Pane
+				}
+				st.mu.Unlock()
+			}
+		}
+		if checkPane != "" {
+			if err := s.verifyTmuxPaneAccess(r.Context(), sess, checkPane); err != nil {
+				if errors.Is(err, errPaneForbidden) {
+					writeError(w, http.StatusForbidden, "pane_not_in_session", "pane does not belong to this tmux session")
+					return
+				}
+				if errors.Is(err, errPaneMissing) {
+					writeJSON(w, http.StatusOK, map[string]any{"agents": []subScanAgent{}})
+					return
+				}
+				if errors.Is(err, sshx.ErrBusy) {
+					writeSSHChannelsBusy(w)
+					return
+				}
+				writeError(w, http.StatusBadGateway, "host_error", "the host did not answer")
+				return
+			}
+		}
+	}
 	main := s.convos.peek(key)
-	if main == nil {
+	if main == nil || main.relocAfter.Load() != 0 {
 		writeJSON(w, http.StatusOK, map[string]any{"agents": []subScanAgent{}})
 		return
 	}

@@ -143,6 +143,12 @@ func (l *paneLooks) end(session, pane, id string) {
 	}
 }
 
+func (l *paneLooks) forget(session, pane string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.at, session+"\x00"+pane)
+}
+
 func (l *paneLooks) recent(session, pane string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -2098,31 +2104,21 @@ func (s *Server) readWaitAsk(sess *term.Session, pane herdr.Pane) (waitAsk, stri
 }
 
 // tmuxReadPaneScreenCommand verifies pane belongs to sessionID (and bound
-// serverPID/socketPath when known) and captures its visible screen (read-only).
+// serverPID/socketPath when known) and captures its visible screen (read-only),
+// re-verifying ownership after capture so a mid-capture move leaks no screen bytes.
 // Fixed script; validated arguments are passed as shell-quoted positional arguments.
 func tmuxReadPaneScreenCommand(sessionID, serverPID, socketPath, pane string) string {
-	if !tmuxSessionIDRE.MatchString(sessionID) {
-		sessionID = ""
-	}
-	if !isDigits(serverPID) {
-		serverPID = ""
-	}
-	if !isValidTmuxSocketPath(socketPath) {
-		socketPath = ""
-	}
+	id := sanitizeTmuxTarget(tmuxTargetID{SessionID: sessionID, ServerPID: serverPID, SocketPath: socketPath})
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-unset TMUX TMUX_PANE
-sidwant=$1 pidwant=$2 sock=$3 pane=$4
-[ -n "$sidwant" ] || exit 1
-tcmd() { if [ -n "$sock" ]; then tmux -u -S "$sock" "$@"; else tmux -u "$@"; fi; }
-info=$(tcmd display-message -p -t "$pane" '#{pid} #{session_id}' 2>/dev/null | head -c 96 | tr -d '\n')
-gpid=${info%% *}
-gsid=${info#* }
-[ "$info" != "$gsid" ] || exit 1
-[ -z "$pidwant" ] || [ "$gpid" = "$pidwant" ] || exit 1
-[ "$gsid" = "$sidwant" ] || exit 1
-tcmd capture-pane -p -t "$pane" 2>/dev/null 9>&-`
-	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(sessionID) + " " + sshx.QuoteShell(serverPID) + " " + sshx.QuoteShell(socketPath) + " " + sshx.QuoteShell(pane)
+sidwant=$1 pidwant=$2 tsock=$3 pane=$4
+` + tmuxCheckPaneSh + `f=$(mktemp) || exit 4
+trap 'rm -f "$f"' EXIT
+trap 'exit 4' HUP INT TERM
+check_tmux_pane || exit 22
+tcmd capture-pane -p -t "$pane" >"$f" 2>/dev/null 9>&- || exit 1
+check_tmux_pane || exit 22
+cat "$f"`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(id.SessionID) + " " + sshx.QuoteShell(id.ServerPID) + " " + sshx.QuoteShell(id.SocketPath) + " " + sshx.QuoteShell(pane)
 }
 
 // readPaneScreen reads a waiting pane's screen via herdr or read-only tmux

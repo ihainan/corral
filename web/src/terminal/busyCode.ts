@@ -13,6 +13,8 @@ export const NOTHING_PRESSED: readonly string[] = [
   'ssh_channels_busy',
   'host_error',
   'agent_changed',
+  'pane_moved',
+  'pane_not_in_session',
   'not_in_front',
   'refused',
   'no_screen',
@@ -29,6 +31,12 @@ export const NOTHING_PRESSED: readonly string[] = [
 // than a real read/transport failure.
 export function isBusyErrorCode(code: string | undefined): boolean {
   return code === 'busy' || code === 'ssh_channels_busy'
+}
+
+// Whether an API error code indicates a tmux pane moved out of or no longer
+// belongs to the bound session (the agent list should refresh immediately).
+export function isPaneOwnershipErrorCode(code: string | undefined): boolean {
+  return code === 'pane_moved' || code === 'pane_not_in_session'
 }
 
 // Whether a failed mode/press refusal guarantees no key was pressed in the pane.
