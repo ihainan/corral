@@ -145,6 +145,7 @@ func contextSleep(ctx context.Context, d time.Duration) error {
 func ActionCapForGate(gate string) string {
 	switch {
 	case strings.HasPrefix(gate, "reply:"),
+		strings.HasPrefix(gate, "replycd:"),
 		strings.HasPrefix(gate, "creply:"),
 		strings.HasPrefix(gate, "preply:"),
 		strings.HasPrefix(gate, "areply:"),
@@ -258,6 +259,10 @@ type parsedGate struct {
 	dv          string
 	menuWant    string
 	menuWantBad bool
+	cdMasked    string
+	cdMin       int
+	cdMax       int
+	cdBad       bool
 }
 
 func parseGate(raw string) parsedGate {
@@ -304,7 +309,42 @@ func parseGate(raw string) parsedGate {
 			}
 		}
 	}
+	if strings.HasPrefix(g.gate, "replycd:") {
+		parts := strings.Split(strings.TrimPrefix(g.gate, "replycd:"), ":")
+		if len(parts) != 3 && len(parts) != 4 {
+			g.cdBad = true
+		} else {
+			mn, err1 := strconv.Atoi(parts[1])
+			mx, err2 := strconv.Atoi(parts[2])
+			if len(parts[0]) != 64 || !isLowerHex(parts[0]) || err1 != nil || err2 != nil || mn < 0 || mx < mn {
+				g.cdBad = true
+			} else {
+				g.cdMasked = parts[0]
+				g.cdMin = mn
+				g.cdMax = mx
+				g.gate = fmt.Sprintf("replycd:%s:%d:%d", parts[0], mn, mx)
+				if len(parts) == 4 {
+					b, err := hex.DecodeString(parts[3])
+					if err != nil || len(b) == 0 {
+						g.menuWantBad = true
+					} else {
+						g.menuWant = string(b)
+					}
+				}
+			}
+		}
+	}
 	return g
+}
+
+func isLowerHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return len(s) > 0
 }
 
 // gatedRun holds per-invocation mutable state mirroring convoGated's shell
@@ -1049,6 +1089,26 @@ func (r *gatedRun) checkInitialGate() int {
 		if steadyDigest(raw) != strings.TrimPrefix(g, "reply:") {
 			return 10
 		}
+	case strings.HasPrefix(g, "replycd:"):
+		if r.st != "waiting" {
+			return 9
+		}
+		switch r.wf {
+		case "permission prompt", "input needed", "sandbox request", "worker request", "plan":
+		default:
+			return 9
+		}
+		if r.pg.cdBad {
+			return 4
+		}
+		raw, ok := r.readPlainScreen(false)
+		if !ok {
+			return 10
+		}
+		info, found := convo.SteadyCountdownInfo(steadyScreen(raw))
+		if !found || info.MaskedDigest != r.pg.cdMasked || info.Secs < r.pg.cdMin || info.Secs > r.pg.cdMax {
+			return 10
+		}
 	case strings.HasPrefix(g, "card:"):
 		if r.st == "waiting" {
 			return 9
@@ -1178,7 +1238,7 @@ func (r *gatedRun) gateEnter() int {
 		if r.st != "idle" {
 			return 5
 		}
-	case strings.HasPrefix(r.pg.gate, "reply:"):
+	case strings.HasPrefix(r.pg.gate, "reply:") || strings.HasPrefix(r.pg.gate, "replycd:"):
 		if r.st != "waiting" {
 			return 5
 		}
@@ -1333,7 +1393,7 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 			if _, ok := r.verifyTmuxOwnership(); !ok {
 				return proto.PaneSendResult{Exit: exitTmuxPaneMoved}
 			}
-			if strings.HasPrefix(r.pg.gate, "reply:") && (k == "Enter" || k == "enter") {
+			if (strings.HasPrefix(r.pg.gate, "reply:") || strings.HasPrefix(r.pg.gate, "replycd:")) && (k == "Enter" || k == "enter") {
 				if code := r.sendReplyMenuEnter(moved, func(ctx context.Context) error {
 					if _, ok := r.verifyTmuxOwnership(); !ok {
 						return errMenuPaneMoved
@@ -1468,7 +1528,7 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 				}
 				continue
 			}
-			if strings.HasPrefix(r.pg.gate, "reply:") && (k == "enter" || k == "Enter") {
+			if (strings.HasPrefix(r.pg.gate, "reply:") || strings.HasPrefix(r.pg.gate, "replycd:")) && (k == "enter" || k == "Enter") {
 				if code := r.sendReplyMenuEnter(moved, func(ctx context.Context) error {
 					return r.ps.herdr.SendKeys(ctx, r.actionCap, r.p.Socket, r.p.Pane, []string{k})
 				}); code != 0 {

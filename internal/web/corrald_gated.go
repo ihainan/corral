@@ -55,6 +55,7 @@ type gatedReq struct {
 func gatedCapName(gate string) string {
 	switch {
 	case strings.HasPrefix(gate, "reply:"),
+		strings.HasPrefix(gate, "replycd:"),
 		strings.HasPrefix(gate, "creply:"),
 		strings.HasPrefix(gate, "preply:"),
 		strings.HasPrefix(gate, "areply:"),
@@ -199,6 +200,7 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 				}
 			}
 			var freshDigest string
+			var freshScreen []byte
 			var finalOut []byte
 			agentKind := req.Agent
 			if agentKind == "" {
@@ -227,10 +229,16 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 					}
 					_, dig, _ := screenOf(scrRes.Out)
 					freshDigest = dig
+					freshScreen = scrRes.Out
 					return string(scrRes.Out), nil
 				},
 				func(pctx context.Context) error {
 					enterGate := replyGateWithDigest(req.Gate, freshDigest)
+					if (strings.HasPrefix(req.Gate, "replycd:") || agentKind == "claude") && len(freshScreen) > 0 {
+						if cdGate, ok := countdownGateFromRaw(freshScreen); ok {
+							enterGate = cdGate
+						}
+					}
 					if strings.HasPrefix(req.Gate, "dreply:") && req.MenuWant != "" {
 						enterGate += ":" + hex.EncodeToString([]byte(req.MenuWant))
 					}
@@ -281,6 +289,13 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 			s.corrald.MaybeRetryPendingCleanup(sess.OwnerID, sess.HostID, "", sess.Client())
 		}
 		return sshFallback()
+	}
+
+	if strings.HasPrefix(req.Gate, "replycd:") {
+		hello := cl.LastHello()
+		if hello == nil || !hello.HasFeature(proto.FeatureReplyCountdownGate) {
+			return sshFallback()
+		}
 	}
 
 	// Protocol compatibility: older corrald daemons that do not advertise

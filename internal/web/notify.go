@@ -2156,7 +2156,10 @@ func (s *Server) readPaneScreen(sess *term.Session, pane string) (text, digest s
 		return "", "", false
 	}
 	defer c.Close()
-	text, digest, err = paneScreen(ctx, c, pane)
+	full, text, digest, _, err := paneScreenFullFor(ctx, c, pane, false)
+	if err == nil {
+		s.countdowns.remember(digest, []byte(full))
+	}
 	return text, digest, err == nil
 }
 

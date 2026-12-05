@@ -1937,10 +1937,13 @@ func (s *Server) apiHerdrScreen(w http.ResponseWriter, r *http.Request) {
 	}
 	defer c.Close()
 	agyPane := s.isAgyHerdrPane(sess.ID, pane)
-	text, digest, cut, err := paneScreenCutFor(ctx, c, pane, agyPane)
+	full, text, digest, cut, err := paneScreenFullFor(ctx, c, pane, agyPane)
 	if err != nil {
 		writeHerdrError(w, err)
 		return
+	}
+	if !agyPane && !s.isDevinHerdrPane(sess.ID, pane) {
+		s.countdowns.remember(digest, []byte(full))
 	}
 	// Shown with the lines the terminal wrapped joined (see unwrapScreen);
 	// its digest still that of the screen as shown, as an answer checks it.
@@ -2318,9 +2321,14 @@ func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.
 		return
 	}
 	screen := map[string]any{"text": shown, "digest": shownDigest, "cut": shownCut}
+	if !agyPane && !devinPane {
+		s.countdowns.remember(shownDigest, []byte(fullShown))
+	}
 	if shownDigest != digest {
-		writeErrorExtra(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering", screen)
-		return
+		if agyPane || devinPane || !s.countdowns.matches(digest, []byte(fullShown), time.Now()) {
+			writeErrorExtra(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering", screen)
+			return
+		}
 	}
 	if lock.digest == digest && time.Since(lock.at) < answeredFor {
 		writeErrorExtra(w, http.StatusConflict, "already_answered", "this screen was just answered; look again before answering", screen)
@@ -2348,7 +2356,7 @@ func (s *Server) replyToPane(w http.ResponseWriter, r *http.Request, sess *term.
 		var ok bool
 		// Verify against the same full screen input whose digest was served to
 		// the page, so >64 KiB truncated screens do not fail digest re-checking.
-		menuWant, code, msg, ok = replyMenuTargetForScreen(agentKind, []byte(fullShown), digest, keys, wantChoice)
+		menuWant, code, msg, ok = s.replyMenuTargetForScreen(agentKind, []byte(fullShown), digest, keys, wantChoice)
 		if !ok {
 			writeErrorExtra(w, http.StatusConflict, code, msg, screen)
 			return

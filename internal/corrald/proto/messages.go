@@ -68,11 +68,14 @@ const (
 	// server PID + session_id + pane_id ownership checks inside pane.send
 	// (including before every key in multi-key sequences and every paste part).
 	FeatureTmuxPaneOwnership = "tmux_pane_ownership"
+	// FeatureReplyCountdownGate indicates the daemon supports host-side
+	// replycd:<masked>:<min>:<max>[:<hexTarget>] countdown prompt gates.
+	FeatureReplyCountdownGate = "reply_countdown_gate"
 )
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that

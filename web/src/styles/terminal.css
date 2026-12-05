@@ -2496,10 +2496,12 @@ button.gch-ut:hover { background: var(--term-hover); }
    where it would take the room the words are written in.) */
 .convo-ask-own { flex-wrap: wrap; }
 .convo-ask-own > .convo-ask-hint { flex: 1 0 100%; }
-.convo-ask-amend { flex-direction: column; gap: 8px; }
+.convo-ask-amend { flex-direction: column; flex-wrap: nowrap; gap: 8px; }
 .convo-ask-amend .input { flex: none; width: 100%; min-height: 36px; }
-.convo-ask-amend-acts { display: flex; flex-wrap: wrap; gap: 8px; position: sticky; bottom: 0; z-index: 2; background: var(--term-bg); padding-top: 6px; padding-bottom: 4px; }
-.convo-ask-amend-acts .btn { flex: 1 1 11em; min-height: 36px; justify-content: center; }
+/* (Grid instead of wrapped flex: Safari/WebKit measured flex-wrap inside a column
+   flex form as two stacked button rows and kept an empty 52px row below them.) */
+.convo-ask-amend-acts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 11em), 1fr)); gap: 8px; width: 100%; flex: none; position: sticky; bottom: 0; z-index: 2; background: var(--term-bg); padding-top: 4px; padding-bottom: 0; }
+.convo-ask-amend-acts .btn { min-width: 0; min-height: 36px; justify-content: center; }
 @media (pointer: coarse) {
   .convo-ask-amend .input { min-height: 44px; }
   .convo-ask-amend-acts .btn { min-height: 44px; }
@@ -2551,6 +2553,7 @@ button.gch-ut:hover { background: var(--term-hover); }
    Only the paragraph: a choice's own description is a span, and keeps its smaller, quieter one. */
 p.convo-ask-desc { margin: 0 0 8px; font-size: var(--fs-ui); line-height: var(--lh-ui); color: var(--term-fg); }
 .convo-ask-note { margin: 8px 0 0; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-warn-text); }
+.convo-ask > .convo-ask-note { margin-top: 0; }
 .convo-ask-note.is-countdown { font-variant-numeric: tabular-nums; }
 .convo-ask-block > .convo-ask-rule { color: var(--term-fg-3); opacity: 0.6; }
 .convo-ask-unread { margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-warn-text); }

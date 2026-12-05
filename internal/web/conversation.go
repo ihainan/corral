@@ -5581,7 +5581,7 @@ owned() {
 }
 b=corral-send-$$ typing=0 partdir=
 f=$(mktemp) || exit 4
-trap 'rm -f "$f"; [ -n "${lk:-}" ] && rm -f "$lk"; [ -n "$partdir" ] && rm -rf "$partdir"; [ "$mode" = tmux ] && tcmd delete-buffer -b "$b" 2>/dev/null 9>&-' EXIT
+trap 'rm -f "$f"; [ -n "${lk:-}" ] && rm -f "$lk"; [ -n "${lk2:-}" ] && rm -f "$lk2"; [ -n "$partdir" ] && rm -rf "$partdir"; [ "$mode" = tmux ] && tcmd delete-buffer -b "$b" 2>/dev/null 9>&-' EXIT
 trap '[ "$typing" = 1 ] && exit 6; exit 4' HUP INT TERM
 if [ "$len" != keys ]; then cat >"$f" || exit 4; fi
 _lname="corral-send-$(printf '%s' "$mode-$p" | tr -c 'A-Za-z0-9-' _)"
@@ -5943,7 +5943,7 @@ gate_enter() {
   case $gate in
   free|enter|screen:*) case $st in waiting|title-unread) exit 5;; esac ;;
   idle) [ "$st" = idle ] || exit 5 ;;
-  reply:*) [ "$st" = waiting ] || exit 5 ;;
+  reply:*|replycd:*) [ "$st" = waiting ] || exit 5 ;;
   esac
   owned 1 1
   return 0
@@ -6029,6 +6029,7 @@ taken() {
   done
 }
 steady_pipe() { STEADYSCREEN; }
+countdown_pipe() { COUNTDOWNSCREEN; }
 panel_digest() { PANELDIGEST; }
 card_digest() { tr -d '\000' | awk 'CARDAWK' | sha256sum; }
 tmux_cap() {
@@ -6122,6 +6123,33 @@ if [ -n "$gate" ]; then
       d=$(cat "$lk" | steady_pipe | sha256sum); rm -f "$lk"; lk=
     else d=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&- | steady_pipe | sha256sum); fi
     [ "${d%% *}" = "${gate#reply:}" ] || exit 10 ;;
+  replycd:*)
+    [ "$st" = waiting ] || exit 9
+    case $wf in "permission prompt"|"input needed"|"sandbox request"|"worker request"|plan) ;; *) exit 9;; esac
+    command -v sha256sum >/dev/null 2>&1 || exit 11
+    _cd=${gate#replycd:}
+    _cdhash=${_cd%%:*}; _cdr=${_cd#*:}
+    [ "$_cdr" != "$_cd" ] || exit 4
+    _cdmin=${_cdr%%:*}; _cdmax=${_cdr#*:}
+    [ "$_cdmax" != "$_cdr" ] || exit 4
+    case $_cdhash in ''|*[!0-9a-f]*) exit 4;; esac
+    case $_cdmin in ''|*[!0-9]*) exit 4;; esac
+    case $_cdmax in ''|*[!0-9]*) exit 4;; esac
+    [ "${#_cdhash}" -eq 64 ] && [ "$_cdmin" -le "$_cdmax" ] || exit 4
+    if [ "$mode" = tmux ]; then
+      tmux_cap
+    else
+      lk=$(mktemp) || exit 10
+      HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible >"$lk" 2>/dev/null 9>&- || { rm -f "$lk"; lk=; exit 10; }
+    fi
+    lk2=$(mktemp) || { rm -f "$lk"; lk=; exit 10; }
+    cat "$lk" | steady_pipe | countdown_pipe >"$lk2"
+    rm -f "$lk"; lk=
+    _cs=$(LC_ALL=C sed -n '1p' "$lk2")
+    d=$(LC_ALL=C sed '1d' "$lk2" | sha256sum)
+    rm -f "$lk2"; lk2=
+    case $_cs in ''|*[!0-9]*) exit 10;; esac
+    [ "$_cs" -ge "$_cdmin" ] && [ "$_cs" -le "$_cdmax" ] && [ "${d%% *}" = "$_cdhash" ] || exit 10 ;;
   card:*)
     # (A card's key: not while it waits; its region of the screen, read with
     # its colours as the gateway read it, still the same: cardRegionAwk. NULs
@@ -6296,6 +6324,7 @@ fi`
 	script = strings.ReplaceAll(script, "LOOKDIGEST", lookDigestPipe)
 	script = strings.ReplaceAll(script, "9>&-", "8>&- 9>&-")
 	script = strings.ReplaceAll(script, "STEADYSCREEN", steadyPipe)
+	script = strings.ReplaceAll(script, "COUNTDOWNSCREEN", countdownPipe)
 	script = strings.ReplaceAll(script, "OCBOXPIPE", ocBoxPipe)     // (see convo_opencode_input.go)
 	script = strings.ReplaceAll(script, "AGYBOXPIPE", agyBoxPipe)              // (see convo_agy_input.go)
 	script = strings.ReplaceAll(script, "DVBOXPIPE", devinBoxPipe)             // (see convo_devin_input.go)
@@ -7419,7 +7448,11 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	switch {
 	case what == "reply":
 		gate = "reply:" + b.Digest
-		if front.agent == "codex" {
+		if front.agent == "claude" {
+			if cdGate, ok := s.countdowns.gate(b.Digest, time.Now()); ok {
+				gate = cdGate
+			}
+		} else if front.agent == "codex" {
 			gate = "c" + gate // (its title says it waits)
 			if s.codexPlanAsked(ctx, sess, b.Pane, socket, b.Digest) {
 				gate = "p" + gate[1:] // (but not for "Implement this plan?": its screen does — codexPlanAsked)
@@ -7460,7 +7493,7 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 				writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 				return
 			}
-			wantTarget, code, msg, ok := replyMenuTargetForScreen(front.agent, res.Out, b.Digest, b.Keys, b.Choice)
+			wantTarget, code, msg, ok := s.replyMenuTargetForScreen(front.agent, res.Out, b.Digest, b.Keys, b.Choice)
 			if !ok {
 				ended.Done()
 				reason = code

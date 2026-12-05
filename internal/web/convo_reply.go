@@ -73,6 +73,7 @@ func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *t
 	// (Shown with the lines the terminal wrapped joined; its digest that of
 	// the screen as the host reads it before an answer's keys.)
 	_, digest, _ := screenOf(shown)
+	s.countdowns.remember(digest, shown)
 	text, _, cut := screenOf([]byte(joined))
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{"text": text, "digest": digest, "cut": cut})
@@ -237,6 +238,7 @@ func keysHasEnter(keys []string) bool {
 
 func isReplyGate(gate string) bool {
 	return strings.HasPrefix(gate, "reply:") ||
+		strings.HasPrefix(gate, "replycd:") ||
 		strings.HasPrefix(gate, "creply:") ||
 		strings.HasPrefix(gate, "preply:") ||
 		strings.HasPrefix(gate, "areply:") ||
@@ -244,8 +246,11 @@ func isReplyGate(gate string) bool {
 }
 
 // replyGateWithDigest replaces the digest (and drops any trailing :<hex> target)
-// on a reply gate prefix (reply:, creply:, preply:, areply:, dreply:).
+// on a reply gate prefix (reply:, replycd:, creply:, preply:, areply:, dreply:).
 func replyGateWithDigest(gate, digest string) string {
+	if strings.HasPrefix(gate, "replycd:") {
+		return "reply:" + digest
+	}
 	prefix, _, ok := strings.Cut(gate, ":")
 	if !ok {
 		return gate
@@ -254,8 +259,11 @@ func replyGateWithDigest(gate, digest string) string {
 }
 
 // stripReplyGateTarget removes any trailing :<hex> menu target from a reply
-// gate, returning "<prefix>:<digest>".
+// gate, returning "<prefix>:<digest>" (or "replycd:<masked>:<min>:<max>").
 func stripReplyGateTarget(gate string) string {
+	if masked, mn, mx, _, ok := parseReplyCDGate(gate); ok {
+		return fmt.Sprintf("replycd:%s:%d:%d", masked, mn, mx)
+	}
 	prefix, rest, ok := strings.Cut(gate, ":")
 	if !ok {
 		return gate
@@ -271,6 +279,18 @@ func stripReplyGateTarget(gate string) string {
 // frontend disagrees with the backend target, refuses with 409 menu_unreadable
 // without sending any keys.
 func replyMenuTargetForScreen(agent string, rawScreen []byte, wantDigest string, keys []string, wantChoice string) (wantTarget, code, msg string, ok bool) {
+	return replyMenuTargetForScreenWith(agent, rawScreen, wantDigest, keys, wantChoice, nil)
+}
+
+func (s *Server) replyMenuTargetForScreen(agent string, rawScreen []byte, wantDigest string, keys []string, wantChoice string) (wantTarget, code, msg string, ok bool) {
+	var cd *screenCountdowns
+	if s != nil {
+		cd = &s.countdowns
+	}
+	return replyMenuTargetForScreenWith(agent, rawScreen, wantDigest, keys, wantChoice, cd)
+}
+
+func replyMenuTargetForScreenWith(agent string, rawScreen []byte, wantDigest string, keys []string, wantChoice string, cd *screenCountdowns) (wantTarget, code, msg string, ok bool) {
 	if agent == "devin" {
 		target, c, m, matched := devinReplyMatchesScreen(rawScreen, wantDigest, keys)
 		if !matched {
@@ -288,7 +308,9 @@ func replyMenuTargetForScreen(agent string, rawScreen []byte, wantDigest string,
 	}
 	_, curDigest, _ := screenOf(rawScreen)
 	if curDigest != wantDigest {
-		return "", "screen_changed", "the screen changed; look again before answering", false
+		if agent != "claude" || cd == nil || !cd.matches(wantDigest, rawScreen, time.Now()) {
+			return "", "screen_changed", "the screen changed; look again before answering", false
+		}
 	}
 	if len(keys) == 0 || !keysHasEnter(keys) {
 		return "", "", "", true

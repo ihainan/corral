@@ -78,6 +78,7 @@ type Server struct {
 	ocContested            ocContests       // (folders where two OpenCodes ran at once)
 	herdrTimes             herdrServers     // when each herdr server's agents last changed (shared by its watchers)
 	replies                paneReplies      // answers to agents in herdr panes
+	countdowns             screenCountdowns // remembered countdown prompt digests for host-side replycd gate
 	rewinds                rewindStore      // pending Claude Code in-place rewinds (lost on gateway restart)
 	cxPressed              sync.Map         // convoReplyKey → time.Time: when keys or text last went to a Codex's pane (its title read before, stale)
 	agyPressedMap          sync.Map         // convoReplyKey → time.Time: when keys or text last went to an agy pane (its screen wait check before, stale)
