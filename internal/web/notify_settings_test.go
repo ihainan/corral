@@ -118,8 +118,8 @@ func TestNotifySettingsAPIValidationAndWebhookGate(t *testing.T) {
 	}
 	mustStatus(t, patch(60, map[string]any{"webhook": "https://evil.example.com/team/x"}), http.StatusUnprocessableEntity, "disallowed webhook prefix")
 	mustStatus(t, patch(61, map[string]any{"webhook": "https://hooks.example.com/team/abc?token=1"}), http.StatusOK, "allowed webhook prefix")
-	if got := admin.do("GET", "/api/me/settings", nil).json(); got["webhook"] != "https://hooks.example.com/team/abc?token=1" {
-		t.Fatalf("saved webhook = %v", got["webhook"])
+	if got := admin.do("GET", "/api/me/settings", nil).json(); got["webhook"] == "https://hooks.example.com/team/abc?token=1" || !strings.Contains(got["webhook"].(string), "https://hooks.example.com/team/") || strings.Contains(got["webhook"].(string), "token=1") {
+		t.Fatalf("saved webhook must be masked and not echo plaintext token: got %v", got["webhook"])
 	}
 	mustStatus(t, patch(62, map[string]any{"webhook": ""}), http.StatusOK, "clear webhook")
 	if got := admin.do("GET", "/api/me/settings", nil).json(); got["webhook"] != "" {

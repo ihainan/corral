@@ -715,11 +715,21 @@ func (s *Server) noteHerdrPaneEvent(sessionID, event string, data json.RawMessag
 	}
 }
 
+func (s *Server) recordNotifySuppression(userID int64, kind, title, reason string) {
+	if s == nil || s.closed.Load() || s.notifier == nil || userID <= 0 || reason == "" {
+		return
+	}
+	s.notifier.RecordSuppression(context.Background(), userID, "all", "", kind, title, reason)
+}
+
 func (s *Server) sendNoteOutcome(ctx context.Context, userID int64, note notify.Note) notify.SendOutcome {
 	if s != nil && s.closed.Load() {
 		return notify.SendDropped
 	}
 	if hook := getSendAlertHook(); hook != nil {
+		if s.notifyPrefs(userID).NotifyTitleOnly {
+			note = notify.ApplyTitleOnly(note)
+		}
 		if hook(userID, note) {
 			return notify.SendSent
 		}
@@ -1331,7 +1341,8 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 			s.setPaneWaitKind(sess.ID, tr.Pane.ID, logAsk.kind)
 		}
 		_, isSub := s.paneParent(sess.ID, tr.Pane.ID)
-		if _, ok := s.canSendNeedsAlert(sess.OwnerID, isSub, s.paneWatched(sess.ID, tr.Pane.ID)); ok {
+		watched := s.paneWatched(sess.ID, tr.Pane.ID)
+		if _, ok := s.canSendNeedsAlert(sess.OwnerID, isSub, watched); ok {
 			if isTmux {
 				srvPID, _ := sess.CurrentTmuxServerIdentity()
 				if srvPID == "" {
@@ -1346,16 +1357,36 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				defer s.notifyWg.Done()
 				s.alertWaiting(sess, h, tr, wait, tag)
 			}()
-		} else if isSub {
-			s.notifyWg.Add(1)
-			go func() {
-				defer s.notifyWg.Done()
-				s.probeSubagentWaitKind(sess, tr, wait, tag)
-			}()
+		} else {
+			reason := "disabled_by_pref"
+			if watched {
+				reason = "viewing"
+			}
+			taskEn, taskZh := s.paneTaskName(sess.ID, tr.Pane, tr.Workspace)
+			title := taskEn
+			if s.notifier != nil && s.notifier.WebhookChinese() && taskZh != "" {
+				title = taskZh
+			}
+			s.recordNotifySuppression(sess.OwnerID, "needs", title, reason)
+			if isSub {
+				s.notifyWg.Add(1)
+				go func() {
+					defer s.notifyWg.Done()
+					s.probeSubagentWaitKind(sess, tr, wait, tag)
+				}()
+			}
 		}
 		return
 	}
 	if s.paneWatched(sess.ID, tr.Pane.ID) {
+		if tr.To == herdr.StatusDone && tr.From == herdr.StatusWorking {
+			taskEn, taskZh := s.paneTaskName(sess.ID, tr.Pane, tr.Workspace)
+			title := taskEn
+			if s.notifier != nil && s.notifier.WebhookChinese() && taskZh != "" {
+				title = taskZh
+			}
+			s.recordNotifySuppression(sess.OwnerID, "done", title, "viewing")
+		}
 		return
 	}
 	if tr.To == herdr.StatusDone && tr.From == herdr.StatusWorking {
@@ -1363,6 +1394,12 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 			return
 		}
 		if p := s.notifyPrefs(sess.OwnerID); !p.NotifyDone && !p.NotifyFailed {
+			taskEn, taskZh := s.paneTaskName(sess.ID, tr.Pane, tr.Workspace)
+			title := taskEn
+			if s.notifier != nil && s.notifier.WebhookChinese() && taskZh != "" {
+				title = taskZh
+			}
+			s.recordNotifySuppression(sess.OwnerID, "done", title, "disabled_by_pref")
 			return
 		}
 		if isTmux {
@@ -1450,6 +1487,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 			var note notify.Note
 			if outcome.failKind != "" {
 				if !prefs.NotifyFailed {
+					s.recordNotifySuppression(sess.OwnerID, "failed", who.taskEn, "disabled_by_pref")
 					return
 				}
 				reasonEn, reasonZh := failedReason(outcome.failKind)
@@ -1463,6 +1501,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				who.applyTo(&note)
 			} else {
 				if !prefs.NotifyDone {
+					s.recordNotifySuppression(sess.OwnerID, "done", who.taskEn, "disabled_by_pref")
 					return
 				}
 				reason := doneReasonFromSaid(outcome.said, tr.Pane.Title, tr.Pane.Agent)
@@ -2200,7 +2239,7 @@ func clip(s string, n int) string {
 // unless suppressed in a herdr session within herdrBellDedupWindow (3s) of an
 // agent notification for the same session.
 func (s *Server) onTerminalAlert(sess *term.Session, a term.Alert) {
-	if (s.notifier == nil && getSendAlertHook() == nil) || s.vis.watched(sess.ID) {
+	if s.notifier == nil && getSendAlertHook() == nil {
 		return
 	}
 	msg := strings.TrimSpace(a.Message)
@@ -2208,15 +2247,21 @@ func (s *Server) onTerminalAlert(sess *term.Session, a term.Alert) {
 		// Plain BEL: in-page chime only (never pushed).
 		return
 	}
-	if !s.notifyPrefs(sess.OwnerID).NotifyBells {
+	info := sess.Info()
+	sessName := terminalSessionName(info)
+	if s.vis.watched(sess.ID) {
+		s.recordNotifySuppression(sess.OwnerID, "needs", sessName, "viewing")
 		return
 	}
-	info := sess.Info()
+	if !s.notifyPrefs(sess.OwnerID).NotifyBells {
+		s.recordNotifySuppression(sess.OwnerID, "needs", sessName, "disabled_by_pref")
+		return
+	}
 	isMux := info.Persistence == "herdr" || s.herdrSocks.get(sess.ID) != "" || info.Persistence == "tmux"
 	if isMux && s.recentHerdrAgentAlert(sess.ID) {
+		s.recordNotifySuppression(sess.OwnerID, "needs", sessName, "cooldown")
 		return
 	}
-	sessName := terminalSessionName(info)
 	ctx := ""
 	if h := strings.TrimSpace(info.HostName); h != "" && h != sessName {
 		ctx = h
@@ -2255,17 +2300,22 @@ func (s *Server) apiPushInfo(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "webhook_prefixes": []string{}})
 		return
 	}
-	subs, err := s.store.PushSubscriptions(r.Context(), currentUser(r).ID)
+	uid := currentUser(r).ID
+	subs, err := s.store.PushSubscriptions(r.Context(), uid)
 	if err != nil {
 		s.internalError(w, r, err)
 		return
 	}
+	whConfigured, whChannel, whMaskedURL := s.webhookStatusSummary(r.Context(), uid)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"enabled":          true,
-		"public_key":       s.notifier.PublicKey(),
-		"devices":          subs,
-		"webhooks":         s.notifier.WebhooksEnabled(),
-		"webhook_prefixes": s.notifier.WebhookPrefixes(),
+		"enabled":            true,
+		"public_key":         s.notifier.PublicKey(),
+		"devices":            subs,
+		"webhooks":           s.notifier.WebhooksEnabled(),
+		"webhook_prefixes":   s.notifier.WebhookPrefixes(),
+		"webhook_configured": whConfigured,
+		"webhook_channel":    whChannel,
+		"webhook_masked_url": whMaskedURL,
 	})
 }
 

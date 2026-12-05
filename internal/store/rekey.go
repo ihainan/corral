@@ -12,6 +12,7 @@ const (
 	SealedKindTOTP         = "totp"
 	SealedKindTranslate    = "translate"
 	SealedKindSpeech       = "speech"
+	SealedKindWebhook      = "webhook"
 	SealedKindSystemSecret = "system_secret"
 )
 
@@ -41,6 +42,8 @@ func (s SealedSecret) AAD() []byte {
 		return []byte("translate:" + strconv.FormatInt(s.ID, 10))
 	case SealedKindSpeech:
 		return []byte("speech:" + strconv.FormatInt(s.ID, 10))
+	case SealedKindWebhook:
+		return []byte("webhook:" + strconv.FormatInt(s.ID, 10))
 	case SealedKindSystemSecret:
 		return []byte("system-secret:" + s.Name)
 	default:
@@ -155,7 +158,33 @@ func (s *Store) ListAllSealedSecrets(ctx context.Context) ([]SealedSecret, error
 	}
 	rows.Close()
 
-	// 5. Organization-level system secrets (e.g. auxiliary model / speech API keys).
+	// 5. User notification webhook credentials.
+	rows, err = s.db.QueryContext(ctx,
+		`SELECT user_id, ciphertext, wrapped_key, key_id
+		 FROM user_webhook_config
+		 WHERE ciphertext IS NOT NULL AND length(ciphertext) > 0
+		 ORDER BY user_id`)
+	if err != nil {
+		return nil, fmt.Errorf("list webhook secrets: %w", err)
+	}
+	for rows.Next() {
+		var sec SealedSecret
+		sec.Table = SealedKindWebhook
+		sec.Kind = SealedKindWebhook
+		if err := rows.Scan(&sec.ID, &sec.Ciphertext, &sec.WrappedKey, &sec.KeyID); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan webhook secret: %w", err)
+		}
+		sec.OwnerID = sec.ID
+		out = append(out, sec)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	// 6. Organization-level system secrets (e.g. auxiliary model / speech API keys).
 	rows, err = s.db.QueryContext(ctx,
 		`SELECT name, ciphertext, wrapped_key, key_id
 		 FROM system_secrets
@@ -243,6 +272,20 @@ func (s *Store) ReplaceSealedSecret(ctx context.Context, old SealedSecret, newCT
 	case SealedKindSpeech:
 		res, err := tx.ExecContext(ctx,
 			`UPDATE user_speech_config
+			 SET ciphertext = ?, wrapped_key = ?, key_id = ?, updated_at = ?
+			 WHERE user_id = ? AND ciphertext = ? AND wrapped_key = ? AND key_id = ?`,
+			newCT, newWK, newKeyID, now,
+			old.ID, old.Ciphertext, old.WrappedKey, old.KeyID)
+		if err != nil {
+			return false, err
+		}
+		n, err = res.RowsAffected()
+		if err != nil {
+			return false, err
+		}
+	case SealedKindWebhook:
+		res, err := tx.ExecContext(ctx,
+			`UPDATE user_webhook_config
 			 SET ciphertext = ?, wrapped_key = ?, key_id = ?, updated_at = ?
 			 WHERE user_id = ? AND ciphertext = ? AND wrapped_key = ? AND key_id = ?`,
 			newCT, newWK, newKeyID, now,

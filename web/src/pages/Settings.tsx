@@ -7,6 +7,7 @@ import {
   BellDot,
   BellRing,
   Bot,
+  CheckCircle2,
   ChevronRight,
   CircleAlert,
   CircleCheck,
@@ -17,12 +18,15 @@ import {
   Cpu,
   Download,
   Eye,
+  EyeOff,
   FileText,
   Film,
   Gauge,
   GitBranch,
   Globe,
   Hand,
+  Hash,
+  History,
   Image,
   Info,
   Keyboard,
@@ -32,14 +36,18 @@ import {
   Link2,
   Lock,
   LogOut,
+  MessageSquare,
   Mic,
   Minus,
+  MinusCircle,
   Palette,
   PanelLeft,
   Pin,
   PinOff,
   Plug,
   Plus,
+  Radio,
+  RefreshCw,
   ScrollText,
   Search,
   Send,
@@ -57,12 +65,13 @@ import {
   Volume2,
   Webhook,
   X,
+  XCircle,
 } from 'lucide-react'
 import { disablePush, enablePush, pushState, syncPush, type PushState } from '../push'
 import { api, ApiError, authGen, errorText, type Me } from '../api'
 import { getLang, hasKey, setLang, t, type Lang } from '../i18n'
 import { reloadPage } from '../leaveGuard'
-import { savePrefStrict, setPrefs, setPrefsNow, usePrefs } from '../prefs'
+import { setPrefs, setPrefsNow, usePrefs } from '../prefs'
 import { triggerCorraldHintsCheck } from '../corraldApi'
 import { navigate, usePath } from '../router'
 import { rememberSettingsScroll, signOut, takeSettingsScroll, useSession } from '../app'
@@ -90,6 +99,27 @@ import {
   type SettingsVisibility,
 } from './settingsNav'
 import { FONT_SIZE_PRESETS, resolveBarkWebhookPreset } from './settingsPresets'
+import {
+  checkWebhookFormPrefix,
+  createInitialWebhookForm,
+  DEFAULT_NTFY_SERVER_URL,
+  DEFAULT_TELEGRAM_SERVER_URL,
+  formatDeliveryKindLabel,
+  formatDeliveryReason,
+  formatDeliveryStatusLabel,
+  formatWebhookChannelLabel,
+  formatWebhookEntrySummary,
+  getWebhookChannelMeta,
+  isChannelPresetAllowed,
+  resolveChannelFillUrl,
+  validateAndBuildWebhookPayload,
+  WEBHOOK_CHANNELS,
+  type PushDeliveryItem,
+  type WebhookChannel,
+  type WebhookChannelIconKey,
+  type WebhookConfigResponse,
+  type WebhookFormState,
+} from './webhookSettingsLogic'
 import { CurrentScheme, SchemeDialog, useCurrentSchemeName } from '../terminal/SchemePicker'
 import { TwoStepSetting } from './TwoStep'
 import { ssoErrorText } from './Auth'
@@ -190,6 +220,9 @@ type PushInfo = {
   public_key?: string
   webhooks?: boolean
   webhook_prefixes?: string[]
+  webhook_configured?: boolean
+  webhook_channel?: string
+  webhook_masked_url?: string
   devices?: { id: number; user_agent: string; created_at: number }[]
 }
 
@@ -939,98 +972,190 @@ function SpeechSubpage() {
   )
 }
 
-function validWebhookInput(raw: string): boolean {
-  if (raw === '') return true
-  if (raw.length > 2048 || /\s/.test(raw)) return false
-  try {
-    const u = new URL(raw)
-    return (u.protocol === 'https:' || u.protocol === 'http:') && !!u.hostname && !u.username && !u.password
-  } catch {
-    return false
+function webhookChannelIcon(iconKey: WebhookChannelIconKey): ReactNode {
+  switch (iconKey) {
+    case 'bellRing':
+      return <BellRing {...ROW_ICON} />
+    case 'messageSquare':
+      return <MessageSquare {...ROW_ICON} />
+    case 'send':
+      return <Send {...ROW_ICON} />
+    case 'radio':
+      return <Radio {...ROW_ICON} />
+    case 'hash':
+      return <Hash {...ROW_ICON} />
+    default:
+      return <Webhook {...ROW_ICON} />
   }
 }
 
 function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
   const toast = useToast()
-  const prefs = usePrefs()
-  const webhookId = useId()
-  const inputRef = useRef<HTMLTextAreaElement>(null)
-  const [webhookDraft, setWebhookDraft] = useState(prefs.webhook)
-  const [webhookBusy, setWebhookBusy] = useState(false)
-  const [webhookErr, setWebhookErr] = useState('')
-  const syncedWebhookRef = useRef(prefs.webhook)
+  const urlId = useId()
+  const signSecretId = useId()
+  const serverUrlId = useId()
+  const botTokenId = useId()
+  const chatIdInputId = useId()
+  const topicId = useId()
+  const accessTokenId = useId()
+  const urlInputRef = useRef<HTMLInputElement>(null)
+
+  const [saved, setSaved] = useState<WebhookConfigResponse | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [loadFailed, setLoadFailed] = useState(false)
+  const [form, setForm] = useState<WebhookFormState>(() => createInitialWebhookForm(null))
+  const [busy, setBusy] = useState(false)
+  const [testBusy, setTestBusy] = useState(false)
+  const [err, setErr] = useState('')
+
+  const loadConfig = useCallback(async () => {
+    setLoading(true)
+    setLoadFailed(false)
+    try {
+      const cfg = await api<WebhookConfigResponse>('GET', '/api/push/webhook')
+      setSaved(cfg)
+      setForm(createInitialWebhookForm(cfg))
+    } catch {
+      setLoadFailed(true)
+    } finally {
+      setLoading(false)
+    }
+  }, [])
 
   useEffect(() => {
-    if (prefs.webhook !== syncedWebhookRef.current) {
-      syncedWebhookRef.current = prefs.webhook
-      setWebhookDraft(prefs.webhook)
-      setWebhookErr('')
-    }
-  }, [prefs.webhook])
-
-  const submitWebhook = async (raw: string) => {
-    if (webhookBusy) return
-    const next = raw.replace(/[\r\n]+/g, '').trim()
-    if (!validWebhookInput(next)) {
-      setWebhookErr(t('push.webhookInvalid'))
-      return
-    }
-    setWebhookBusy(true)
-    setWebhookErr('')
-    try {
-      await savePrefStrict('webhook', next)
-      syncedWebhookRef.current = next
-      setWebhookDraft(next)
-      toast(t(next ? 'push.webhookSaved' : 'push.webhookCleared'))
-    } catch (e) {
-      if (e instanceof ApiError) {
-        if (e.code === 'webhooks_disabled') setWebhookErr(t('push.webhookDisabled'))
-        else if (e.code === 'webhook_not_allowed') setWebhookErr(t('push.webhookNotAllowed'))
-        else if (e.code === 'bad_setting') setWebhookErr(t('push.webhookInvalid'))
-        else setWebhookErr(errorText(e))
-      } else {
-        setWebhookErr(errorText(e))
-      }
-    } finally {
-      setWebhookBusy(false)
-    }
-  }
+    void loadConfig()
+  }, [loadConfig])
 
   const info = push.info
-  const prefixes = info?.webhook_prefixes ?? []
+  const prefixes = saved?.webhook_prefixes ?? info?.webhook_prefixes ?? []
   const webhooksEnabled = Boolean(info?.webhooks)
   const barkPreset = webhooksEnabled
     ? resolveBarkWebhookPreset(prefixes)
     : { available: false as const, mode: 'unavailable' as const, fillUrl: null, matchedPrefix: null }
-  const webhookTrimmed = webhookDraft.replace(/[\r\n]+/g, '').trim()
-  const webhookDirty = webhookTrimmed !== prefs.webhook
 
-  const applyBarkPreset = () => {
-    if (!barkPreset.available) return
-    const nextUrl = barkPreset.fillUrl
-    setWebhookDraft(nextUrl)
-    setWebhookErr('')
-    requestAnimationFrame(() => {
-      const el = inputRef.current
-      if (!el) return
-      el.focus()
-      el.setSelectionRange(nextUrl.length, nextUrl.length)
+  const channelMeta = getWebhookChannelMeta(form.channel)
+  const sameSavedChannel = Boolean(saved?.configured && saved.channel === form.channel)
+  const hasSavedSecret = Boolean(sameSavedChannel && saved?.has_secret)
+  const prefixCheck = checkWebhookFormPrefix(form, saved, prefixes)
+
+  const selectChannel = (ch: WebhookChannel) => {
+    setErr('')
+    setForm((prev) => {
+      if (prev.channel === ch) return prev
+      const next: WebhookFormState = {
+        channel: ch,
+        url: '',
+        signSecret: '',
+        clearSecret: false,
+        serverUrl:
+          ch === 'telegram'
+            ? (saved?.configured && saved.channel === 'telegram' ? saved.server_url : '') || DEFAULT_TELEGRAM_SERVER_URL
+            : ch === 'ntfy'
+              ? (saved?.configured && saved.channel === 'ntfy' ? saved.server_url : '') || DEFAULT_NTFY_SERVER_URL
+              : '',
+        botToken: '',
+        chatId: ch === 'telegram' && saved?.configured && saved.channel === 'telegram' ? saved.chat_id : '',
+        topic: ch === 'ntfy' && saved?.configured && saved.channel === 'ntfy' ? saved.topic : '',
+        accessToken: '',
+      }
+      return next
     })
   }
 
-  if (push.view === 'loading') {
+  const applyChannelTemplate = () => {
+    const fillUrl =
+      form.channel === 'bark' && barkPreset.available
+        ? barkPreset.fillUrl
+        : resolveChannelFillUrl(form.channel, prefixes)
+    if (!fillUrl) return
+    setErr('')
+    if (form.channel === 'telegram' || form.channel === 'ntfy') {
+      setForm((prev) => ({ ...prev, serverUrl: fillUrl }))
+      return
+    }
+    setForm((prev) => ({ ...prev, url: fillUrl }))
+    requestAnimationFrame(() => {
+      const el = urlInputRef.current
+      if (!el) return
+      el.focus()
+      el.setSelectionRange(fillUrl.length, fillUrl.length)
+    })
+  }
+
+  const handleSave = async (e: FormEvent) => {
+    e.preventDefault()
+    if (busy) return
+    const res = validateAndBuildWebhookPayload(form, saved, prefixes)
+    if (!res.ok) {
+      setErr(res.error)
+      return
+    }
+    setBusy(true)
+    setErr('')
+    try {
+      const next = await api<WebhookConfigResponse>('PUT', '/api/push/webhook', res.payload)
+      setSaved(next)
+      setForm(createInitialWebhookForm(next))
+      void push.refresh()
+      toast(t('push.webhookSaved'))
+    } catch (e) {
+      if (e instanceof ApiError) {
+        if (e.code === 'webhooks_disabled') setErr(t('push.webhookDisabled'))
+        else if (e.code === 'webhook_not_allowed') {
+          const req = prefixCheck.requiredPrefix
+          setErr(req ? t('push.webhookNotAllowedWithPrefix', { prefix: req }) : t('push.webhookNotAllowed'))
+        } else if (e.code === 'api_key_required') setErr(t('push.webhookSecretRequired'))
+        else setErr(errorText(e))
+      } else {
+        setErr(errorText(e))
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleClear = async () => {
+    if (busy) return
+    setBusy(true)
+    setErr('')
+    try {
+      await api('DELETE', '/api/push/webhook')
+      await loadConfig()
+      void push.refresh()
+      toast(t('push.webhookCleared'))
+    } catch (e) {
+      setErr(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleSendTest = async () => {
+    if (testBusy) return
+    setTestBusy(true)
+    try {
+      await api('POST', '/api/push/test')
+      toast(t('push.testSent'))
+    } catch (e) {
+      toast(t('push.testFailed') + ' ' + errorText(e))
+    } finally {
+      setTestBusy(false)
+    }
+  }
+
+  if (loading || push.view === 'loading') {
     return (
       <section className="section">
         <p className="loading">{t('common.loading')}</p>
       </section>
     )
   }
-  if (push.view === 'load-failed') {
+  if (loadFailed || push.view === 'load-failed') {
     return (
       <section className="section">
         <p className="inline-error" role="alert">
           <span>{t('common.loadFailed')}</span>
-          <button type="button" className="link-btn" onClick={() => void push.refresh()}>{t('common.retry')}</button>
+          <button type="button" className="link-btn" onClick={() => { void push.refresh(); void loadConfig() }}>{t('common.retry')}</button>
         </p>
       </section>
     )
@@ -1056,104 +1181,485 @@ function WebhookSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
         </div>
       </section>
 
-      <section className="section" data-setting-item={!info?.webhooks ? 'webhook' : undefined}>
-        <h2>{t('push.webhookPresetsTitle')}</h2>
+      {webhooksEnabled && saved?.configured && (
+        <section className="section">
+          <h2>{t('push.webhookSavedCardTitle')}</h2>
+          <div className="settings-group">
+            <div className="setting setting-stack">
+              <div className="webhook-saved-head">
+                <div className="webhook-saved-title">
+                  <span className="setting-icon">{webhookChannelIcon(getWebhookChannelMeta(saved.channel).iconKey)}</span>
+                  <strong>{formatWebhookChannelLabel(saved.channel)}</strong>
+                </div>
+                <div className="webhook-saved-acts">
+                  <button type="button" className="btn" disabled={testBusy || busy} onClick={() => void handleSendTest()}>
+                    {t('push.testSend')}
+                  </button>
+                  <button type="button" className="btn" disabled={busy} onClick={() => void handleClear()}>
+                    {t('push.webhookClear')}
+                  </button>
+                </div>
+              </div>
+              <dl className="webhook-saved-meta">
+                {saved.masked_url && (
+                  <div className="webhook-saved-row">
+                    <dt>{t('push.webhookSavedUrl')}</dt>
+                    <dd className="mono">{saved.masked_url}</dd>
+                  </div>
+                )}
+                {saved.channel === 'telegram' && saved.chat_id && (
+                  <div className="webhook-saved-row">
+                    <dt>{t('push.channel.telegramChatId')}</dt>
+                    <dd className="mono">{saved.chat_id}</dd>
+                  </div>
+                )}
+                {saved.channel === 'ntfy' && saved.topic && (
+                  <div className="webhook-saved-row">
+                    <dt>{t('push.channel.ntfyTopic')}</dt>
+                    <dd className="mono">{saved.topic}</dd>
+                  </div>
+                )}
+                {(saved.channel === 'dingtalk' || saved.channel === 'feishu' || saved.channel === 'telegram' || saved.channel === 'ntfy') && (
+                  <div className="webhook-saved-row">
+                    <dt>{t('push.webhookSavedSecret')}</dt>
+                    <dd>{saved.has_secret ? t('push.webhookSecretSet') : t('push.webhookSecretNotSet')}</dd>
+                  </div>
+                )}
+              </dl>
+            </div>
+          </div>
+        </section>
+      )}
+
+      <section className="section" data-setting-item={!webhooksEnabled ? 'webhook' : undefined}>
+        <h2>{t('push.webhookChannelTitle')}</h2>
         <div className="settings-group">
-          <Setting
-            label="Bark"
-            icon={<BellRing {...ROW_ICON} />}
-            className="webhook-bark-row"
-            hint={
-              barkPreset.available
-                ? barkPreset.mode === 'exact'
-                  ? t('push.webhookBarkExactDesc', { url: barkPreset.fillUrl })
-                  : t('push.webhookBarkDesc')
-                : webhooksEnabled
-                  ? t('push.webhookBarkUnavailable')
-                  : t('push.webhookBarkDisabled')
-            }
-            info={t('push.webhookPayloadInfo')}
-          >
-            <button
-              type="button"
-              className="btn"
-              disabled={!barkPreset.available || webhookBusy}
-              onClick={applyBarkPreset}
-            >
-              {t(barkPreset.available && barkPreset.mode === 'exact' ? 'push.webhookBarkUseExact' : 'push.webhookBarkUse')}
-            </button>
-          </Setting>
+          <div className="setting setting-stack">
+            <div className="setting-label">
+              <span className="hint">{t('push.webhookChannelHint')}</span>
+            </div>
+            <div className="webhook-channel-grid" role="radiogroup" aria-label={t('push.webhookChannelTitle')}>
+              {WEBHOOK_CHANNELS.map((ch) => {
+                const selected = form.channel === ch.id
+                const allowed = webhooksEnabled && isChannelPresetAllowed(ch.id, prefixes)
+                const showBadge = webhooksEnabled && ch.defaultPrefix !== null
+                return (
+                  <button
+                    key={ch.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    className={'webhook-channel-card' + (selected ? ' is-selected' : '')}
+                    disabled={!webhooksEnabled}
+                    onClick={() => selectChannel(ch.id)}
+                  >
+                    <div className="webhook-channel-card-head">
+                      <span className="webhook-channel-card-name">
+                        <span className="setting-icon">{webhookChannelIcon(ch.iconKey)}</span>
+                        <span>{t(ch.labelKey)}</span>
+                      </span>
+                      {showBadge && (
+                        <span className={'webhook-channel-badge ' + (allowed ? 'is-ok' : 'is-warn')}>
+                          {t(allowed ? 'push.webhookPrefixAllowedBadge' : 'push.webhookPrefixBlockedBadge')}
+                        </span>
+                      )}
+                    </div>
+                    <span className="webhook-channel-card-desc">{t(ch.descKey)}</span>
+                  </button>
+                )
+              })}
+            </div>
+          </div>
         </div>
       </section>
 
       {info?.webhooks && (
         <section className="section" data-setting-item="webhook">
           <h2>{t('push.webhookAddrTitle')}</h2>
-          <div className="settings-group">
-            <div className="setting setting-stack">
-              <div className="setting-label">
-                <span className="setting-title-line">
-                  <label htmlFor={webhookId}>{t('push.webhook')}</label>
-                  <InfoTip label={t('push.webhook')}>{t('push.webhookPayloadInfo')}</InfoTip>
-                </span>
-                <span className="hint">{t('push.webhookHint')}</span>
-              </div>
-              <div className="push-webhook-wrap">
-                <textarea
-                  ref={inputRef}
-                  id={webhookId}
-                  className="input mono push-webhook-input"
-                  rows={2}
-                  value={webhookDraft}
-                  onChange={(e) => {
-                    setWebhookDraft(e.target.value.replace(/[\r\n]+/g, ''))
-                    setWebhookErr('')
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault()
-                      if (webhookDirty) void submitWebhook(webhookDraft)
-                    }
-                  }}
-                  placeholder={
-                    barkPreset.available
-                      ? barkPreset.mode === 'exact'
-                        ? barkPreset.fillUrl
-                        : t('push.webhookBarkPlaceholder')
-                      : t('push.webhookPlaceholder')
-                  }
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  spellCheck={false}
-                  aria-invalid={!!webhookErr}
-                />
-                <div className="push-webhook-acts">
-                  {(prefs.webhook || webhookDraft) && (
-                    <button
-                      type="button"
-                      className="btn"
-                      disabled={webhookBusy}
-                      onClick={() => void submitWebhook('')}
-                    >
-                      {t('push.webhookClear')}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    disabled={webhookBusy || !webhookDirty}
-                    onClick={() => void submitWebhook(webhookDraft)}
-                  >
-                    {t(webhookBusy ? 'common.saving' : 'common.save')}
-                  </button>
+          <form className="settings-group" onSubmit={(e) => void handleSave(e)} noValidate>
+            {channelMeta.mode === 'telegram' ? (
+              <>
+                <div className="setting setting-stack">
+                  <div className="setting-label">
+                    <label htmlFor={serverUrlId}>{t('push.channel.telegramServer')}</label>
+                  </div>
+                  <input
+                    id={serverUrlId}
+                    type="url"
+                    className="input mono"
+                    value={form.serverUrl}
+                    placeholder={t('push.channel.telegramServerPlaceholder')}
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    onChange={(e) => {
+                      setForm((prev) => ({ ...prev, serverUrl: e.target.value }))
+                      setErr('')
+                    }}
+                  />
                 </div>
-                {webhookErr && <p className="err push-webhook-err" role="alert">{webhookErr}</p>}
+                <div className="setting setting-stack">
+                  <div className="setting-label">
+                    <label htmlFor={botTokenId}>{t('push.channel.telegramBotToken')}</label>
+                    <span className="hint">{t('push.channel.telegramBotTokenHint')}</span>
+                  </div>
+                  <input
+                    id={botTokenId}
+                    type="password"
+                    className="input mono"
+                    value={form.botToken}
+                    placeholder={hasSavedSecret ? t('push.channel.telegramBotTokenKeep') : t('push.channel.telegramBotTokenPlaceholder')}
+                    autoComplete="off"
+                    onChange={(e) => {
+                      setForm((prev) => ({ ...prev, botToken: e.target.value }))
+                      setErr('')
+                    }}
+                  />
+                </div>
+                <div className="setting setting-stack">
+                  <div className="setting-label">
+                    <label htmlFor={chatIdInputId}>{t('push.channel.telegramChatId')}</label>
+                    <span className="hint">{t('push.channel.telegramChatIdHint')}</span>
+                  </div>
+                  <input
+                    id={chatIdInputId}
+                    type="text"
+                    className="input mono"
+                    value={form.chatId}
+                    placeholder={t('push.channel.telegramChatIdPlaceholder')}
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    onChange={(e) => {
+                      setForm((prev) => ({ ...prev, chatId: e.target.value }))
+                      setErr('')
+                    }}
+                  />
+                </div>
+              </>
+            ) : channelMeta.mode === 'ntfy' ? (
+              <>
+                <div className="setting setting-stack">
+                  <div className="setting-label">
+                    <label htmlFor={serverUrlId}>{t('push.channel.ntfyServer')}</label>
+                  </div>
+                  <input
+                    id={serverUrlId}
+                    type="url"
+                    className="input mono"
+                    value={form.serverUrl}
+                    placeholder={t('push.channel.ntfyServerPlaceholder')}
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    onChange={(e) => {
+                      setForm((prev) => ({ ...prev, serverUrl: e.target.value }))
+                      setErr('')
+                    }}
+                  />
+                </div>
+                <div className="setting setting-stack">
+                  <div className="setting-label">
+                    <label htmlFor={topicId}>{t('push.channel.ntfyTopic')}</label>
+                    <span className="hint">{t('push.channel.ntfyTopicHint')}</span>
+                  </div>
+                  <input
+                    id={topicId}
+                    type="text"
+                    className="input mono"
+                    value={form.topic}
+                    placeholder={t('push.channel.ntfyTopicPlaceholder')}
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    onChange={(e) => {
+                      setForm((prev) => ({ ...prev, topic: e.target.value }))
+                      setErr('')
+                    }}
+                  />
+                </div>
+                <div className="setting setting-stack">
+                  <div className="setting-label">
+                    <label htmlFor={accessTokenId}>{t('push.channel.ntfyToken')}</label>
+                    <span className="hint">{t('push.channel.ntfyTokenHint')}</span>
+                  </div>
+                  <input
+                    id={accessTokenId}
+                    type="password"
+                    className="input mono"
+                    value={form.accessToken}
+                    placeholder={hasSavedSecret ? t('push.channel.ntfyTokenKeep') : t('push.channel.ntfyTokenPlaceholder')}
+                    autoComplete="off"
+                    disabled={form.clearSecret}
+                    onChange={(e) => {
+                      setForm((prev) => ({ ...prev, accessToken: e.target.value, clearSecret: false }))
+                      setErr('')
+                    }}
+                  />
+                  {hasSavedSecret && (
+                    <label className="webhook-clear-secret-check">
+                      <input
+                        type="checkbox"
+                        checked={form.clearSecret}
+                        onChange={(e) => {
+                          setForm((prev) => ({
+                            ...prev,
+                            clearSecret: e.target.checked,
+                            accessToken: e.target.checked ? '' : prev.accessToken,
+                          }))
+                          setErr('')
+                        }}
+                      />
+                      <span>{t('push.webhookClearSecret')}</span>
+                    </label>
+                  )}
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="setting setting-stack">
+                  <div className="setting-label">
+                    <span className="setting-title-line">
+                      <label htmlFor={urlId}>{t('push.webhook')}</label>
+                      {form.channel === 'generic' && (
+                        <InfoTip label={t('push.webhook')}>{t('push.webhookPayloadInfo')}</InfoTip>
+                      )}
+                    </span>
+                    <span className="hint">{t(channelMeta.descKey)}</span>
+                  </div>
+                  <div className="push-webhook-wrap">
+                    <input
+                      ref={urlInputRef}
+                      id={urlId}
+                      type="url"
+                      className="input mono push-webhook-input"
+                      value={form.url}
+                      onChange={(e) => {
+                        setForm((prev) => ({ ...prev, url: e.target.value.replace(/[\r\n]+/g, '') }))
+                        setErr('')
+                      }}
+                      placeholder={
+                        sameSavedChannel
+                          ? t('push.webhookKeepUrlPlaceholder')
+                          : form.channel === 'bark' && barkPreset.available && barkPreset.mode === 'exact'
+                            ? barkPreset.fillUrl
+                            : t(channelMeta.urlPlaceholderKey)
+                      }
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      aria-invalid={!!err}
+                    />
+                    {channelMeta.templateUrl && (
+                      <div className="webhook-preset-inline">
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={busy}
+                          onClick={applyChannelTemplate}
+                        >
+                          {form.channel === 'bark'
+                            ? t(barkPreset.available && barkPreset.mode === 'exact' ? 'push.webhookBarkUseExact' : 'push.webhookBarkUse')
+                            : t('push.webhookFillPreset')}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+                {channelMeta.mode === 'url_with_sign' && (
+                  <div className="setting setting-stack">
+                    <div className="setting-label">
+                      <label htmlFor={signSecretId}>{t('push.webhookSignSecret')}</label>
+                      <span className="hint">{t('push.webhookSignSecretHint')}</span>
+                    </div>
+                    <input
+                      id={signSecretId}
+                      type="password"
+                      className="input mono"
+                      value={form.signSecret}
+                      placeholder={hasSavedSecret ? t('push.webhookSignSecretKeepPlaceholder') : t('push.webhookSignSecretPlaceholder')}
+                      autoComplete="off"
+                      disabled={form.clearSecret}
+                      onChange={(e) => {
+                        setForm((prev) => ({ ...prev, signSecret: e.target.value, clearSecret: false }))
+                        setErr('')
+                      }}
+                    />
+                    {hasSavedSecret && (
+                      <label className="webhook-clear-secret-check">
+                        <input
+                          type="checkbox"
+                          checked={form.clearSecret}
+                          onChange={(e) => {
+                            setForm((prev) => ({
+                              ...prev,
+                              clearSecret: e.target.checked,
+                              signSecret: e.target.checked ? '' : prev.signSecret,
+                            }))
+                            setErr('')
+                          }}
+                        />
+                        <span>{t('push.webhookClearSecret')}</span>
+                      </label>
+                    )}
+                  </div>
+                )}
+              </>
+            )}
+
+            {prefixCheck.checked && !prefixCheck.allowed && prefixCheck.requiredPrefix && (
+              <div className="setting setting-stack">
+                <p className="webhook-prefix-warn" role="status">
+                  {t('push.webhookPrefixNeededHint', { prefix: prefixCheck.requiredPrefix })}
+                </p>
               </div>
+            )}
+
+            <div className="setting setting-stack">
+              <div className="push-webhook-acts">
+                <button type="submit" className="btn btn-primary" disabled={busy}>
+                  {t(busy ? 'common.saving' : 'common.save')}
+                </button>
+              </div>
+              {err && <p className="err push-webhook-err" role="alert">{err}</p>}
             </div>
-          </div>
+          </form>
         </section>
       )}
     </>
+  )
+}
+
+function formatDeliveryTime(ms: number): string {
+  if (!ms) return ''
+  try {
+    return new Date(ms).toLocaleString(getLang() === 'zh-CN' ? 'zh-CN' : 'en-US', {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    })
+  } catch {
+    return ''
+  }
+}
+
+function DeliveriesSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
+  const toast = useToast()
+  const [items, setItems] = useState<PushDeliveryItem[]>([])
+  const [loading, setLoading] = useState(true)
+  const [loadFailed, setLoadFailed] = useState(false)
+  const [testBusy, setTestBusy] = useState(false)
+  const timersRef = useRef<number[]>([])
+
+  const loadDeliveries = useCallback(async () => {
+    setLoadFailed(false)
+    try {
+      const res = await api<{ items: PushDeliveryItem[] }>('GET', '/api/push/deliveries')
+      setItems(Array.isArray(res.items) ? res.items : [])
+    } catch {
+      setLoadFailed(true)
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadDeliveries()
+    return () => {
+      for (const id of timersRef.current) window.clearTimeout(id)
+      timersRef.current = []
+    }
+  }, [loadDeliveries])
+
+  const sendTest = async () => {
+    if (testBusy) return
+    setTestBusy(true)
+    try {
+      await api('POST', '/api/push/test')
+      toast(t('push.testSent'))
+      timersRef.current.push(window.setTimeout(() => void loadDeliveries(), 400))
+      timersRef.current.push(window.setTimeout(() => void loadDeliveries(), 1200))
+    } catch (e) {
+      toast(t('push.testFailed') + ' ' + errorText(e))
+    } finally {
+      setTestBusy(false)
+    }
+  }
+
+  return (
+    <section className="section" data-setting-item="deliveries">
+      <h2>{t('push.delivery.title')}</h2>
+      <div className="settings-group">
+        <div className="setting setting-stack">
+          <div className="delivery-toolbar">
+            <span className="hint">{t('push.delivery.hint')}</span>
+            <div className="delivery-toolbar-acts">
+              <button type="button" className="btn" onClick={() => void loadDeliveries()} disabled={loading}>
+                <RefreshCw size={14} aria-hidden="true" />
+                <span>{t('push.delivery.refresh')}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={testBusy || push.info?.enabled === false}
+                onClick={() => void sendTest()}
+              >
+                <Send size={14} aria-hidden="true" />
+                <span>{t('push.testSend')}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {loading ? (
+          <div className="setting"><p className="loading">{t('common.loading')}</p></div>
+        ) : loadFailed ? (
+          <div className="setting">
+            <p className="inline-error" role="alert">
+              <span>{t('common.loadFailed')}</span>
+              <button type="button" className="link-btn" onClick={() => void loadDeliveries()}>{t('common.retry')}</button>
+            </p>
+          </div>
+        ) : items.length === 0 ? (
+          <div className="setting"><p className="hint">{t('push.delivery.empty')}</p></div>
+        ) : (
+          <ul className="delivery-list" aria-label={t('push.delivery.title')}>
+            {items.map((d) => {
+              const reasonText = formatDeliveryReason(d.status, d.reason)
+              const toneClass = d.status === 'sent' ? 'is-sent' : d.status === 'failed' ? 'is-failed' : 'is-suppressed'
+              const StatusIcon = d.status === 'sent' ? CheckCircle2 : d.status === 'failed' ? XCircle : MinusCircle
+              return (
+                <li key={d.id} className="delivery-row">
+                  <div className="delivery-row-head">
+                    <span className={'delivery-status ' + toneClass}>
+                      <StatusIcon size={14} aria-hidden="true" />
+                      <span>{formatDeliveryStatusLabel(d.status)}</span>
+                    </span>
+                    <span className="delivery-channel">
+                      {formatWebhookChannelLabel(d.channel)}
+                      {d.target ? ` · ${d.target}` : ''}
+                    </span>
+                    <time className="delivery-time tnum">{formatDeliveryTime(d.created_at)}</time>
+                  </div>
+                  {(d.title || d.kind) && (
+                    <div className="delivery-row-title">
+                      {d.kind && <span className="delivery-kind">{formatDeliveryKindLabel(d.kind)}</span>}
+                      {d.title && <span className="delivery-title-text">{d.title}</span>}
+                    </div>
+                  )}
+                  {reasonText && (
+                    <p className={'delivery-reason ' + toneClass}>{reasonText}</p>
+                  )}
+                </li>
+              )
+            })}
+          </ul>
+        )}
+      </div>
+    </section>
   )
 }
 
@@ -1285,18 +1791,19 @@ function NotificationsHome({
             onChange={(v) => setPrefs({ notifyDoneSound: v })}
           />
         )}
+        <Switch
+          label={t('push.notifyTitleOnly')}
+          hint={t('push.notifyTitleOnlyHint')}
+          icon={<EyeOff {...ROW_ICON} />}
+          itemId="notifyTitleOnly"
+          checked={prefs.notifyTitleOnly}
+          onChange={(v) => setPrefs({ notifyTitleOnly: v })}
+        />
       </div>
     )
   }
 
-  const webhookSummary =
-    push.info == null
-      ? undefined
-      : !push.info.webhooks
-        ? t('settings.status.disabledByAdmin')
-        : prefs.webhook
-          ? t('settings.status.configured')
-          : t('settings.status.unconfigured')
+  const webhookSummary = formatWebhookEntrySummary(push.info)
 
   return (
     <>
@@ -1350,6 +1857,12 @@ function NotificationsHome({
             summary={webhookSummary}
             icon={<Webhook {...ROW_ICON} />}
             onClick={() => onOpenSub('webhook')}
+          />
+          <SettingNavRow
+            label={t('settings.sub.deliveries')}
+            hint={t('settings.sub.deliveriesHint')}
+            icon={<History {...ROW_ICON} />}
+            onClick={() => onOpenSub('deliveries')}
           />
         </div>
       </section>
@@ -1758,6 +2271,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
     case 'notifications':
       if (sub === 'advanced') return <NotificationsAdvancedSubpage visibility={visibility} />
       if (sub === 'webhook') return <WebhookSubpage push={push} />
+      if (sub === 'deliveries') return <DeliveriesSubpage push={push} />
       return <NotificationsHome push={push} visibility={visibility} onOpenSub={onOpenSub} />
 
     case 'terminal':

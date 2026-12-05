@@ -6,7 +6,6 @@
 package notify
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -26,6 +25,7 @@ import (
 	webpush "github.com/SherClockHolmes/webpush-go"
 
 	"github.com/ihainan/corral/internal/store"
+	"github.com/ihainan/corral/internal/vault"
 )
 
 // maxPushPayloadBytes caps plaintext JSON payloads before RFC 8291 aes128gcm
@@ -198,14 +198,17 @@ var defaultPushHosts = []string{".push.apple.com", "fcm.googleapis.com", ".push.
 
 type Notifier struct {
 	store         *store.Store
+	vault         *vault.Vault
 	log           *slog.Logger
 	vapidPublic   string
 	vapidPrivate  string
 	subscriber    string
+	publicURL     string
 	pushHosts     []string
 	webhookPrefix []webhookPrefix
 	webhookZh     atomic.Bool // webhooks in Chinese (Options.WebhookChinese)
 	http          *http.Client
+	nowFn         func() time.Time
 	mu            sync.Mutex
 	recent        map[string]recentEntry // per user+tag, to collapse bursts
 	minGap        time.Duration
@@ -225,6 +228,7 @@ type Notifier struct {
 	sending       map[*sending]struct{}
 	badgeOf       func(userID int64) int                       // (SetBadges; nil: no badge said)
 	summaryFilter func(userID int64, item SummaryItem) bool    // (SetSummaryFilter; nil: keep all)
+	titleOnlyOf   func(userID int64) bool                      // (SetTitleOnlyCheck; nil: reads UserSettings)
 	skipSub       func(userID int64, endpointHash string) bool // (SetSkipFocusedSubscription; nil: never skip)
 	onSkipReplace func(userID int64, endpointHash, tag string, seq int64)
 	onInPageAlert func(userID int64, note Note) map[string]struct{} // (SetInPageAlert; returns subscription hashes that received WS inpage_alert)
@@ -249,9 +253,11 @@ type sending struct {
 }
 
 type Options struct {
-	Subscriber      string   // contact for push services, e.g. "https://ssh.example.com"
-	ExtraPushHosts  []string // host suffixes to allow besides the major push services
-	WebhookPrefixes []string // URL prefixes users may send webhooks to; empty disables webhooks
+	Subscriber      string       // contact for push services, e.g. "https://ssh.example.com"
+	PublicURL       string       // CORRAL_PUBLIC_URL origin for building full links in webhook notifications
+	Vault           *vault.Vault // master-key vault for decrypting user_webhook_config credentials
+	ExtraPushHosts  []string     // host suffixes to allow besides the major push services
+	WebhookPrefixes []string     // URL prefixes users may send webhooks to; empty disables webhooks
 	// LoginValid reports whether the browser login a subscription belongs to
 	// is still in force, or an error if that could not be checked; nil
 	// treats every login as ended.
@@ -293,7 +299,8 @@ func New(ctx context.Context, st *store.Store, log *slog.Logger, opt Options) (*
 		tr = &http.Transport{Proxy: http.ProxyFromEnvironment}
 	}
 	n := &Notifier{
-		store: st, log: log, vapidPublic: pub, vapidPrivate: priv, subscriber: opt.Subscriber,
+		store: st, vault: opt.Vault, log: log, vapidPublic: pub, vapidPrivate: priv,
+		subscriber: opt.Subscriber, publicURL: strings.TrimRight(strings.TrimSpace(opt.PublicURL), "/"),
 		pushHosts: append(append([]string{}, defaultPushHosts...), opt.ExtraPushHosts...), webhookPrefix: prefixes,
 		// Never follow redirects, for push and webhooks alike: an allowed
 		// endpoint must not be able to bounce the gateway to another address.
@@ -655,6 +662,86 @@ func (n *Notifier) window() time.Duration {
 // never held while calling Send.
 func (n *Notifier) SetBadges(count func(userID int64) int) { n.badgeOf = count }
 
+// SetTitleOnlyCheck registers a fast lookup for whether a user enabled
+// "title-only" privacy mode. When unset, Notifier reads notifyTitleOnly from
+// store.UserSettings.
+func (n *Notifier) SetTitleOnlyCheck(fn func(userID int64) bool) {
+	n.mu.Lock()
+	n.titleOnlyOf = fn
+	n.mu.Unlock()
+}
+
+func (n *Notifier) now() time.Time {
+	if n != nil && n.nowFn != nil {
+		return n.nowFn()
+	}
+	return time.Now()
+}
+
+func (n *Notifier) isTitleOnly(ctx context.Context, userID int64) bool {
+	if n == nil || userID <= 0 {
+		return false
+	}
+	n.mu.Lock()
+	fn := n.titleOnlyOf
+	n.mu.Unlock()
+	if fn != nil {
+		return fn(userID)
+	}
+	if n.store == nil {
+		return false
+	}
+	raw, err := n.store.UserSettings(ctx, userID)
+	if err != nil || raw == "" {
+		return false
+	}
+	var prefs struct {
+		NotifyTitleOnly bool `json:"notifyTitleOnly"`
+	}
+	if json.Unmarshal([]byte(raw), &prefs) != nil {
+		return false
+	}
+	return prefs.NotifyTitleOnly
+}
+
+func (n *Notifier) deliveryTitle(note Note) string {
+	title := strings.TrimSpace(note.Title)
+	if n != nil && n.webhookZh.Load() && strings.TrimSpace(note.TitleZh) != "" {
+		title = strings.TrimSpace(note.TitleZh)
+	}
+	return clipRunes(title, 120)
+}
+
+func isSilentDismissReplace(note Note) bool {
+	return note.Replace && (note.Kind == "handled" || note.Kind == "session_ended")
+}
+
+func (n *Notifier) recordDelivery(ctx context.Context, userID int64, channel, target, kind, title, status, reason string) {
+	if n == nil || n.store == nil || userID <= 0 {
+		return
+	}
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	_ = n.store.RecordPushDelivery(dctx, &store.PushDelivery{
+		UserID:  userID,
+		Channel: channel,
+		Target:  clipRunes(target, 80),
+		Kind:    clipRunes(kind, 32),
+		Title:   clipRunes(title, 120),
+		Status:  status,
+		Reason:  clipRunes(reason, 200),
+	}, store.MaxPushDeliveriesPerUser)
+}
+
+// RecordSuppression records a pre-dispatch suppressed notification attempt
+// (e.g. viewing, disabled_by_pref, cooldown) into the user's delivery log.
+func (n *Notifier) RecordSuppression(ctx context.Context, userID int64, channel, target, kind, title, reason string) {
+	if channel == "" {
+		channel = "all"
+	}
+	n.recordDelivery(ctx, userID, channel, target, kind, title, store.DeliverySuppressed, reason)
+}
+
 // SetSummaryFilter registers a predicate called outside n.mu before flushing
 // an end-of-window summary, so changes to user notification settings during
 // the rate-limit window take effect before the summary is delivered.
@@ -813,6 +900,9 @@ func (n *Notifier) SendWithOutcome(ctx context.Context, userID int64, note Note)
 	} else {
 		if allSubsSkipped {
 			n.mu.Unlock()
+			if !isSilentDismissReplace(note) {
+				n.recordDelivery(ctx, userID, "webpush", "", note.Kind, n.deliveryTitle(note), store.DeliverySuppressed, "viewing")
+			}
 			return SendDropped
 		}
 		// Completion/quiet alerts must never block a subsequent same-tag
@@ -823,6 +913,7 @@ func (n *Notifier) SendWithOutcome(ctx context.Context, userID int64, note Note)
 			blocked := !(lastDone && !curDone) && !(note.Kind == "failed" && last.kind != "failed")
 			if blocked {
 				n.mu.Unlock()
+				n.recordDelivery(ctx, userID, "all", "", note.Kind, n.deliveryTitle(note), store.DeliverySuppressed, "cooldown")
 				return SendDropped
 			}
 		}
@@ -837,6 +928,7 @@ func (n *Notifier) SendWithOutcome(ctx context.Context, userID int64, note Note)
 			if note.SummaryKind == SummaryNeeds || note.SummaryKind == SummaryFailed {
 				held := n.holdRateLimitedLocked(userID, note, now, recent[0].Add(win))
 				n.mu.Unlock()
+				n.recordDelivery(ctx, userID, "all", "", note.Kind, n.deliveryTitle(note), store.DeliverySuppressed, "rate_limited")
 				if held {
 					n.log.Info("push: rate limited, queued for summary", "user", userID, "tag", note.Tag, "kind", note.SummaryKind)
 					return SendHeld
@@ -844,6 +936,7 @@ func (n *Notifier) SendWithOutcome(ctx context.Context, userID int64, note Note)
 				return SendDropped
 			}
 			n.mu.Unlock()
+			n.recordDelivery(ctx, userID, "all", "", note.Kind, n.deliveryTitle(note), store.DeliverySuppressed, "rate_limited")
 			n.log.Info("push: rate limited, dropped", "user", userID, "tag", note.Tag)
 			return SendDropped
 		}
@@ -1316,6 +1409,9 @@ func (n *Notifier) deliver(ctx context.Context, userID int64, gen uint64, note N
 	if n.stale(userID, gen) {
 		return
 	}
+	if n.isTitleOnly(ctx, userID) {
+		note = ApplyTitleOnly(note)
+	}
 	n.mu.Lock()
 	skipSub := n.skipSub
 	onSkipReplace := n.onSkipReplace
@@ -1329,6 +1425,10 @@ func (n *Notifier) deliver(ctx context.Context, userID int64, gen uint64, note N
 	subs, err := n.store.PushSubscriptions(ctx, userID)
 	if err != nil {
 		n.log.Error("push: list subscriptions", "err", err)
+	}
+	if note.Kind == "test" && len(subs) == 0 && !n.UserHasWebhook(ctx, userID) {
+		n.recordDelivery(ctx, userID, "all", "", note.Kind, n.deliveryTitle(note), store.DeliverySuppressed, "no_channel")
+		return
 	}
 	isDoneKind := isDoneOrQuietKind(note.Kind)
 	isDismissReplace := note.Replace && note.Kind != "failed" && note.Kind != "done"
@@ -1350,6 +1450,9 @@ func (n *Notifier) deliver(ctx context.Context, userID int64, gen uint64, note N
 			if skip {
 				if isDismissReplace && note.Tag != "" && onSkipReplace != nil {
 					onSkipReplace(userID, subHash, note.Tag, note.Seq)
+				}
+				if !isSilentDismissReplace(note) {
+					n.recordDelivery(ctx, userID, "webpush", SummarizeUserAgent(s.UserAgent), note.Kind, n.deliveryTitle(note), store.DeliverySuppressed, "viewing")
 				}
 				continue
 			}
@@ -1390,11 +1493,16 @@ func (n *Notifier) pushOne(ctx context.Context, userID int64, gen uint64, s *sto
 		_ = n.store.DeletePushSubscriptionHard(ctx, s.ID, s.Version)
 		return true
 	}
+	target := SummarizeUserAgent(s.UserAgent)
 	res, err := n.push(sctx, s, payload, note)
 	if err != nil {
 		if sctx.Err() == nil {
-			n.log.Warn("push: send failed", "user", userID, "err", err)
+			reason := SanitizeTransportError(err)
+			n.log.Warn("push: send failed", "user", userID, "err", reason)
 			_ = n.store.MarkPushResult(ctx, s.ID, s.Version, false)
+			if !isSilentDismissReplace(note) {
+				n.recordDelivery(ctx, userID, "webpush", target, note.Kind, n.deliveryTitle(note), store.DeliveryFailed, reason)
+			}
 		}
 		return true
 	}
@@ -1407,8 +1515,14 @@ func (n *Notifier) pushOne(ctx context.Context, userID int64, gen uint64, s *sto
 			"kind", note.Kind,
 		)
 		_ = n.store.DeletePushSubscriptionHard(ctx, s.ID, s.Version)
+		if !isSilentDismissReplace(note) {
+			n.recordDelivery(ctx, userID, "webpush", target, note.Kind, n.deliveryTitle(note), store.DeliveryFailed, fmt.Sprintf("HTTP %d (subscription expired)", res.StatusCode))
+		}
 	case res.StatusCode >= 200 && res.StatusCode < 300:
 		_ = n.store.MarkPushResult(ctx, s.ID, s.Version, true)
+		if !isSilentDismissReplace(note) {
+			n.recordDelivery(ctx, userID, "webpush", target, note.Kind, n.deliveryTitle(note), store.DeliverySent, "")
+		}
 	default:
 		body := readRejectSnippet(res.Body)
 		n.log.Warn("push: rejected",
@@ -1420,6 +1534,13 @@ func (n *Notifier) pushOne(ctx context.Context, userID int64, gen uint64, s *sto
 			"body", body,
 		)
 		_ = n.store.MarkPushResult(ctx, s.ID, s.Version, false)
+		if !isSilentDismissReplace(note) {
+			reason := fmt.Sprintf("HTTP %d", res.StatusCode)
+			if clean := SanitizeDeliveryReason(body); clean != "" {
+				reason = clipRunes(reason+": "+clean, 200)
+			}
+			n.recordDelivery(ctx, userID, "webpush", target, note.Kind, n.deliveryTitle(note), store.DeliveryFailed, reason)
+		}
 	}
 	return true
 }
@@ -1479,6 +1600,91 @@ func topic(tag string) string {
 	return b.String()
 }
 
+func webhookVaultAAD(userID int64) []byte {
+	return (store.SealedSecret{
+		Table: store.SealedKindWebhook,
+		ID:    userID,
+	}).AAD()
+}
+
+// resolveWebhookTarget loads the user's configured webhook channel from
+// user_webhook_config (decrypting vault-sealed credentials), falling back to
+// legacy plaintext users.settings.webhook treated as ChannelGeneric.
+func (n *Notifier) resolveWebhookTarget(ctx context.Context, userID int64) (WebhookTarget, bool, error) {
+	if n == nil || n.store == nil || userID <= 0 {
+		return WebhookTarget{}, false, nil
+	}
+	cfg, err := n.store.WebhookConfigOf(ctx, userID)
+	if err != nil {
+		return WebhookTarget{}, false, err
+	}
+	if cfg != nil && cfg.HasSaved {
+		var sec WebhookSecrets
+		if len(cfg.Ciphertext) > 0 {
+			if n.vault == nil {
+				return WebhookTarget{Channel: NormalizeChannel(cfg.Channel), URL: cfg.EndpointBase, Topic: cfg.Topic}, true, errors.New("vault is not initialized")
+			}
+			plain, err := n.vault.Open(vault.Sealed{
+				Ciphertext: cfg.Ciphertext,
+				WrappedKey: cfg.WrappedKey,
+				KeyID:      cfg.KeyID,
+			}, webhookVaultAAD(userID))
+			if err != nil {
+				return WebhookTarget{Channel: NormalizeChannel(cfg.Channel), URL: cfg.EndpointBase, Topic: cfg.Topic}, true, err
+			}
+			if err := json.Unmarshal(plain, &sec); err != nil {
+				return WebhookTarget{Channel: NormalizeChannel(cfg.Channel), URL: cfg.EndpointBase, Topic: cfg.Topic}, true, err
+			}
+		}
+		targetURL := strings.TrimSpace(sec.URL)
+		if targetURL == "" {
+			targetURL = strings.TrimSpace(cfg.EndpointBase)
+		}
+		return WebhookTarget{
+			Channel:     NormalizeChannel(cfg.Channel),
+			URL:         targetURL,
+			SignSecret:  sec.SignSecret,
+			BotToken:    sec.BotToken,
+			ChatID:      cfg.ChatID,
+			Topic:       cfg.Topic,
+			AccessToken: sec.AccessToken,
+		}, true, nil
+	}
+
+	// Legacy fallback: plaintext webhook stored in users.settings is treated as generic JSON.
+	raw, err := n.store.UserSettings(ctx, userID)
+	if err != nil || raw == "" {
+		return WebhookTarget{}, false, err
+	}
+	var prefs struct {
+		Webhook string `json:"webhook"`
+	}
+	if json.Unmarshal([]byte(raw), &prefs) != nil || strings.TrimSpace(prefs.Webhook) == "" {
+		return WebhookTarget{}, false, nil
+	}
+	return WebhookTarget{
+		Channel: ChannelGeneric,
+		URL:     strings.TrimSpace(prefs.Webhook),
+	}, true, nil
+}
+
+// UserHasWebhook reports whether userID has an active webhook channel whose
+// final destination URL passes the administrator's CORRAL_WEBHOOK_PREFIXES.
+func (n *Notifier) UserHasWebhook(ctx context.Context, userID int64) bool {
+	if n == nil || !n.WebhooksEnabled() {
+		return false
+	}
+	target, ok, err := n.resolveWebhookTarget(ctx, userID)
+	if !ok || err != nil {
+		return false
+	}
+	finalURL, err := target.FinalURL(n.now())
+	if err != nil {
+		return false
+	}
+	return n.CheckWebhook(finalURL) == nil
+}
+
 func (n *Notifier) sendWebhook(ctx context.Context, userID int64, gen uint64, note Note) {
 	if !n.WebhooksEnabled() {
 		return
@@ -1493,30 +1699,48 @@ func (n *Notifier) sendWebhook(ctx context.Context, userID int64, gen uint64, no
 	if u, err := n.store.UserByID(ctx, userID); err != nil || u.Disabled {
 		return
 	}
-	raw, err := n.store.UserSettings(ctx, userID)
+	target, configured, err := n.resolveWebhookTarget(ctx, userID)
+	if !configured {
+		return
+	}
+	if n.isTitleOnly(ctx, userID) {
+		note = ApplyTitleOnly(note)
+	}
+	ch := NormalizeChannel(target.Channel)
+	targetLabel := target.SafeTargetLabel()
+	noteTitle := n.deliveryTitle(note)
 	if err != nil {
+		n.log.Warn("webhook credentials unreadable", "user", userID, "channel", ch)
+		n.recordDelivery(ctx, userID, ch, targetLabel, note.Kind, noteTitle, store.DeliveryFailed, "credentials unreadable")
 		return
 	}
-	var prefs struct {
-		Webhook string `json:"webhook"`
-	}
-	if json.Unmarshal([]byte(raw), &prefs) != nil || prefs.Webhook == "" || n.CheckWebhook(prefs.Webhook) != nil {
-		return
-	}
-	title, text := note.Title, note.Body
-	if n.webhookZh.Load() && note.TitleZh != "" {
-		title, text = note.TitleZh, note.BodyZh
-	}
-	body, _ := json.Marshal(map[string]string{"title": title, "body": text, "url": note.URL})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, prefs.Webhook, bytes.NewReader(body))
+	req, err := BuildWebhookRequest(ctx, target, note, n.publicURL, n.webhookZh.Load(), n.now())
 	if err != nil {
+		reason := SanitizeDeliveryReason(err.Error(), target.SecretsForRedaction()...)
+		n.log.Warn("webhook build failed", "user", userID, "channel", ch, "err", reason)
+		n.recordDelivery(ctx, userID, ch, targetLabel, note.Kind, noteTitle, store.DeliveryFailed, reason)
 		return
 	}
-	req.Header.Set("Content-Type", "application/json")
+	if n.CheckWebhook(req.URL.String()) != nil {
+		n.recordDelivery(ctx, userID, ch, targetLabel, note.Kind, noteTitle, store.DeliveryFailed, "prefix_not_allowed")
+		return
+	}
+	secrets := target.SecretsForRedaction()
 	res, err := n.http.Do(req) // does not follow redirects
 	if err != nil {
-		n.log.Warn("webhook failed", "user", userID, "err", err)
+		if ctx.Err() == nil {
+			reason := SanitizeTransportError(err, secrets...)
+			n.log.Warn("webhook failed", "user", userID, "channel", ch, "err", reason)
+			n.recordDelivery(ctx, userID, ch, targetLabel, note.Kind, noteTitle, store.DeliveryFailed, reason)
+		}
 		return
 	}
+	body, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
 	res.Body.Close()
+	if okResp, reason := CheckWebhookResponse(ch, res.StatusCode, body, secrets...); !okResp {
+		n.log.Warn("webhook rejected", "user", userID, "channel", ch, "reason", reason)
+		n.recordDelivery(ctx, userID, ch, targetLabel, note.Kind, noteTitle, store.DeliveryFailed, reason)
+		return
+	}
+	n.recordDelivery(ctx, userID, ch, targetLabel, note.Kind, noteTitle, store.DeliverySent, "")
 }

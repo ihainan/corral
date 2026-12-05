@@ -18,6 +18,7 @@ type notifyPrefs struct {
 	NotifySubagents     string // "needs" | "all" | "off"
 	NotifySubagentDelay int    // 0 | 30 | 60 | 120 (seconds)
 	NotifyBells         bool
+	NotifyTitleOnly     bool
 }
 
 func defaultNotifyPrefs() notifyPrefs {
@@ -29,6 +30,7 @@ func defaultNotifyPrefs() notifyPrefs {
 		NotifySubagents:     "needs",
 		NotifySubagentDelay: 30,
 		NotifyBells:         true,
+		NotifyTitleOnly:     false,
 	}
 }
 
@@ -45,6 +47,7 @@ func parseNotifyPrefs(raw string) notifyPrefs {
 		NotifySubagents     *string `json:"notifySubagents"`
 		NotifySubagentDelay *int    `json:"notifySubagentDelay"`
 		NotifyBells         *bool   `json:"notifyBells"`
+		NotifyTitleOnly     *bool   `json:"notifyTitleOnly"`
 	}
 	if json.Unmarshal([]byte(raw), &j) != nil {
 		return p
@@ -75,6 +78,9 @@ func parseNotifyPrefs(raw string) notifyPrefs {
 	}
 	if j.NotifyBells != nil {
 		p.NotifyBells = *j.NotifyBells
+	}
+	if j.NotifyTitleOnly != nil {
+		p.NotifyTitleOnly = *j.NotifyTitleOnly
 	}
 	return p
 }

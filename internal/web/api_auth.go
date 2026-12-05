@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ihainan/corral/internal/auth"
+	"github.com/ihainan/corral/internal/notify"
 	"github.com/ihainan/corral/internal/store"
 )
 
@@ -332,6 +333,7 @@ var settingRules = map[string]func(json.RawMessage) bool{
 	"notifySubagents":     oneOf("needs", "all", "off"),
 	"notifySubagentDelay": intOneOf(0, 30, 60, 120),
 	"notifyBells":         isBool,
+	"notifyTitleOnly":     isBool,
 	"chime":               oneOf("off", "done", "all"),
 	"chimeTone":           oneOf("bell", "soft", "ping"),
 	"chimeBells":          isBool,
@@ -548,11 +550,20 @@ func (s *Server) apiGetSettings(w http.ResponseWriter, r *http.Request) {
 	webhooksOn := s.notifier != nil && s.notifier.WebhooksEnabled()
 	out := map[string]json.RawMessage{}
 	for k, v := range obj {
-		if k == "webhook" && !webhooksOn {
-			continue
+		if k == "webhook" {
+			continue // never echo plaintext webhook URLs; handled masked below
 		}
 		if validSetting(k, v) { // stored before validation existed: skip what no longer passes
 			out[k] = v
+		}
+	}
+	if webhooksOn {
+		if configured, _, masked := s.webhookStatusSummary(r.Context(), currentUser(r).ID); configured && masked != "" {
+			if rawMasked, merr := json.Marshal(masked); merr == nil {
+				out["webhook"] = rawMasked
+			}
+		} else if _, hadEmpty := obj["webhook"]; hadEmpty {
+			out["webhook"] = json.RawMessage(`""`)
 		}
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -649,6 +660,13 @@ func (s *Server) apiPatchSettings(w http.ResponseWriter, r *http.Request) {
 				superseded = append(superseded, k) // this writer already sent something newer
 				continue
 			}
+			if k == "webhook" {
+				// Webhook credentials are vault-sealed in user_webhook_config, never stored plaintext in users.settings.
+				obj[k] = json.RawMessage(`""`)
+				me.Seq[k] = b.Seq
+				accepted = append(accepted, k)
+				continue
+			}
 			obj[k], me.Seq[k] = v, b.Seq
 			accepted = append(accepted, k)
 			if k == "corraldHints" && wasHintsDisabled {
@@ -692,6 +710,37 @@ func (s *Server) apiPatchSettings(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.internalError(w, r, err)
 		return
+	}
+	if slices.Contains(accepted, "webhook") {
+		var rawURL string
+		_ = json.Unmarshal(b.Set["webhook"], &rawURL)
+		rawURL = strings.TrimSpace(rawURL)
+		uid := currentUser(r).ID
+		if rawURL == "" {
+			if derr := s.store.DeleteWebhookConfig(r.Context(), uid); derr != nil {
+				s.internalError(w, r, derr)
+				return
+			}
+		} else {
+			sealed, serr := s.sealWebhookSecrets(uid, notify.WebhookSecrets{URL: rawURL})
+			if serr != nil {
+				s.internalError(w, r, serr)
+				return
+			}
+			if serr := s.store.SaveWebhookConfig(r.Context(), &store.WebhookConfig{
+				UserID:       uid,
+				Channel:      notify.ChannelGeneric,
+				DisplayURL:   notify.MaskWebhookURL(notify.ChannelGeneric, rawURL, ""),
+				EndpointBase: webhookEndpointBase(notify.ChannelGeneric, rawURL, ""),
+				HasSecret:    false,
+				Ciphertext:   sealed.Ciphertext,
+				WrappedKey:   sealed.WrappedKey,
+				KeyID:        sealed.KeyID,
+			}); serr != nil {
+				s.internalError(w, r, serr)
+				return
+			}
+		}
 	}
 	s.invalidateNotifyPrefs(currentUser(r).ID)
 	if slices.Contains(accepted, "webhook") || slices.Contains(accepted, "notifyNeeds") {

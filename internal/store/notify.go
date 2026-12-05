@@ -151,6 +151,259 @@ func (s *Store) DeletePushSubscriptionHard(ctx context.Context, id, version int6
 	return err
 }
 
+// Webhook channel config -------------------------------------------------
+
+// WebhookConfig holds a user's notification webhook channel configuration.
+// All sensitive material (webhook URL containing tokens/keys, signing secret,
+// Telegram bot token, ntfy access token) is vault-sealed in
+// Ciphertext/WrappedKey/KeyID. Plaintext columns carry only non-secret display
+// or routing fields.
+type WebhookConfig struct {
+	UserID       int64
+	HasSaved     bool
+	Channel      string // "generic", "bark", "dingtalk", "wecom", "feishu", "telegram", "ntfy", "slack", "discord"
+	DisplayURL   string // masked URL for UI display (never plaintext credentials)
+	EndpointBase string // canonical non-secret endpoint identity for URL-change detection
+	ChatID       string // Telegram chat_id
+	Topic        string // ntfy topic
+	HasSecret    bool   // whether optional/required secret (sign_secret / bot_token / access_token) is stored
+	Ciphertext   []byte
+	WrappedKey   []byte
+	KeyID        string
+	UpdatedAt    int64
+}
+
+// WebhookConfigOf returns the user's saved webhook config (HasSaved == false if none).
+func (s *Store) WebhookConfigOf(ctx context.Context, userID int64) (*WebhookConfig, error) {
+	c := &WebhookConfig{
+		UserID:  userID,
+		Channel: "generic",
+	}
+	var hasSec int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT channel, display_url, endpoint_base, chat_id, topic, has_secret, ciphertext, wrapped_key, key_id, updated_at
+		 FROM user_webhook_config WHERE user_id = ?`, userID).
+		Scan(&c.Channel, &c.DisplayURL, &c.EndpointBase, &c.ChatID, &c.Topic, &hasSec, &c.Ciphertext, &c.WrappedKey, &c.KeyID, &c.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return c, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	c.HasSaved = true
+	c.HasSecret = hasSec != 0
+	if c.Channel == "" {
+		c.Channel = "generic"
+	}
+	return c, nil
+}
+
+// SaveWebhookConfig upserts the user's webhook configuration including its
+// vault-sealed secret blob.
+func (s *Store) SaveWebhookConfig(ctx context.Context, c *WebhookConfig) error {
+	now := s.unix()
+	ch := strings.TrimSpace(c.Channel)
+	if ch == "" {
+		ch = "generic"
+	}
+	hasSec := 0
+	if c.HasSecret {
+		hasSec = 1
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO user_webhook_config (user_id, channel, display_url, endpoint_base, chat_id, topic, has_secret, ciphertext, wrapped_key, key_id, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(user_id) DO UPDATE SET
+		   channel = excluded.channel,
+		   display_url = excluded.display_url,
+		   endpoint_base = excluded.endpoint_base,
+		   chat_id = excluded.chat_id,
+		   topic = excluded.topic,
+		   has_secret = excluded.has_secret,
+		   ciphertext = excluded.ciphertext,
+		   wrapped_key = excluded.wrapped_key,
+		   key_id = excluded.key_id,
+		   updated_at = excluded.updated_at`,
+		c.UserID, ch, c.DisplayURL, c.EndpointBase, c.ChatID, c.Topic, hasSec, c.Ciphertext, c.WrappedKey, c.KeyID, now)
+	return err
+}
+
+// SaveWebhookConfigKeepSecret updates only non-secret webhook columns without
+// touching ciphertext/wrapped_key/key_id so concurrent `corral rekey` writes
+// are never reverted. Returns ErrConflict if the row's channel, endpoint_base,
+// or secret presence changed concurrently.
+func (s *Store) SaveWebhookConfigKeepSecret(ctx context.Context, c *WebhookConfig, expectChannel, expectEndpointBase string, expectHasSecret bool) error {
+	now := s.unix()
+	ch := strings.TrimSpace(c.Channel)
+	if ch == "" {
+		ch = "generic"
+	}
+	expectSecFlag := 0
+	if expectHasSecret {
+		expectSecFlag = 1
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE user_webhook_config
+		 SET display_url = ?, chat_id = ?, topic = ?, updated_at = ?
+		 WHERE user_id = ?
+		   AND channel = ?
+		   AND endpoint_base = ?
+		   AND has_secret = ?
+		   AND ciphertext IS NOT NULL AND length(ciphertext) > 0`,
+		c.DisplayURL, c.ChatID, c.Topic, now, c.UserID, expectChannel, expectEndpointBase, expectSecFlag)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrConflict
+	}
+	return nil
+}
+
+// DeleteWebhookConfig removes a user's stored webhook configuration.
+func (s *Store) DeleteWebhookConfig(ctx context.Context, userID int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM user_webhook_config WHERE user_id = ?`, userID)
+	return err
+}
+
+// Push delivery log ------------------------------------------------------
+
+// MaxPushDeliveriesPerUser is the maximum number of recent delivery records
+// retained per user in push_deliveries.
+const MaxPushDeliveriesPerUser = 50
+
+const (
+	DeliverySent       = "sent"
+	DeliverySuppressed = "suppressed"
+	DeliveryFailed     = "failed"
+)
+
+// PushDelivery records a single notification delivery attempt (sent,
+// suppressed, or failed) without storing credentials or URL query strings.
+type PushDelivery struct {
+	ID        int64  `json:"id"`
+	UserID    int64  `json:"-"`
+	CreatedAt int64  `json:"created_at"` // Unix milliseconds
+	Channel   string `json:"channel"`
+	Target    string `json:"target"`
+	Kind      string `json:"kind"`
+	Title     string `json:"title"`
+	Status    string `json:"status"`
+	Reason    string `json:"reason"`
+}
+
+// RecordPushDelivery inserts one delivery attempt for d.UserID and prunes
+// older rows so at most keep (default MaxPushDeliveriesPerUser) rows remain
+// for that user.
+func (s *Store) RecordPushDelivery(ctx context.Context, d *PushDelivery, keep int) error {
+	if d == nil || d.UserID <= 0 {
+		return nil
+	}
+	if keep <= 0 {
+		keep = MaxPushDeliveriesPerUser
+	}
+	createdAt := d.CreatedAt
+	if createdAt <= 0 {
+		createdAt = s.unixMilli()
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx,
+		`INSERT INTO push_deliveries (user_id, created_at, channel, target, kind, title, status, reason)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		d.UserID, createdAt, d.Channel, d.Target, d.Kind, d.Title, d.Status, d.Reason)
+	if err != nil {
+		return err
+	}
+	if id, err := res.LastInsertId(); err == nil {
+		d.ID = id
+	}
+	d.CreatedAt = createdAt
+
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM push_deliveries
+		 WHERE user_id = ? AND id NOT IN (
+		   SELECT id FROM push_deliveries WHERE user_id = ? ORDER BY id DESC LIMIT ?
+		 )`,
+		d.UserID, d.UserID, keep); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ListPushDeliveries returns up to limit (capped at MaxPushDeliveriesPerUser)
+// most recent delivery attempts for userID, newest first.
+func (s *Store) ListPushDeliveries(ctx context.Context, userID int64, limit int) ([]*PushDelivery, error) {
+	if limit <= 0 || limit > MaxPushDeliveriesPerUser {
+		limit = MaxPushDeliveriesPerUser
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, user_id, created_at, channel, target, kind, title, status, reason
+		 FROM push_deliveries
+		 WHERE user_id = ?
+		 ORDER BY id DESC
+		 LIMIT ?`,
+		userID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*PushDelivery{}
+	for rows.Next() {
+		d := &PushDelivery{}
+		if err := rows.Scan(&d.ID, &d.UserID, &d.CreatedAt, &d.Channel, &d.Target, &d.Kind, &d.Title, &d.Status, &d.Reason); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// PrunePushDeliveries trims push_deliveries across all users to keepPerUser
+// rows each (used by periodic cleanup).
+func (s *Store) PrunePushDeliveries(ctx context.Context, keepPerUser int) error {
+	if keepPerUser <= 0 {
+		keepPerUser = MaxPushDeliveriesPerUser
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT user_id FROM push_deliveries`)
+	if err != nil {
+		return err
+	}
+	var uids []int64
+	for rows.Next() {
+		var uid int64
+		if err := rows.Scan(&uid); err != nil {
+			rows.Close()
+			return err
+		}
+		uids = append(uids, uid)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, uid := range uids {
+		if _, err := s.db.ExecContext(ctx,
+			`DELETE FROM push_deliveries
+			 WHERE user_id = ? AND id NOT IN (
+			   SELECT id FROM push_deliveries WHERE user_id = ? ORDER BY id DESC LIMIT ?
+			 )`,
+			uid, uid, keepPerUser); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Forwards ---------------------------------------------------------------
 
 const (

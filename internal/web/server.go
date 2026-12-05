@@ -213,6 +213,7 @@ func New(d Deps) *Server {
 	if s.notifier != nil {
 		s.notifier.SetBadges(s.agentsWaiting) // (the app icon's number: agents waiting)
 		s.notifier.SetSummaryFilter(s.allowSummaryItem)
+		s.notifier.SetTitleOnlyCheck(func(uid int64) bool { return s.notifyPrefs(uid).NotifyTitleOnly })
 		s.notifier.SetSkipFocusedSubscription(s.events.IsSubscriptionFocused, s.events.BroadcastAlertDismiss)
 		s.notifier.SetInPageAlert(s.events.BroadcastInPageAlert)
 	}
@@ -472,6 +473,10 @@ func (s *Server) registerRoutes() {
 	s.handle("POST /api/push/subscriptions", SignedIn, s.apiPushSubscribe)
 	s.handle("DELETE /api/push/subscriptions", SignedIn, s.apiPushUnsubscribe)
 	s.handle("POST /api/push/test", SignedIn, s.apiPushTest)
+	s.handle("GET /api/push/webhook", SignedIn, s.apiGetPushWebhook)
+	s.handle("PUT /api/push/webhook", SignedIn, s.apiPutPushWebhook)
+	s.handle("DELETE /api/push/webhook", SignedIn, s.apiDeletePushWebhook)
+	s.handle("GET /api/push/deliveries", SignedIn, s.apiGetPushDeliveries)
 
 	// Admin
 	s.handle("GET /api/admin/users", AdminOnly, s.apiAdminListUsers)

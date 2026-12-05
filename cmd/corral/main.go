@@ -122,6 +122,8 @@ func run(log *slog.Logger) error {
 
 	notifier, err := notify.New(context.Background(), st, log, notify.Options{
 		Subscriber:      cfg.Origin(),
+		PublicURL:       cfg.Origin(),
+		Vault:           v,
 		ExtraPushHosts:  splitList(os.Getenv("CORRAL_PUSH_HOSTS")),
 		WebhookPrefixes: splitList(os.Getenv("CORRAL_WEBHOOK_PREFIXES")),
 		LoginValid:      authSvc.LoginValid,

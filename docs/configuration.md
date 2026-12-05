@@ -27,7 +27,7 @@ When an environment variable mapped to a System Settings entry is set to a non-e
 |---|---|---|---|
 | `CORRAL_PUBLIC_URL` | (required) | Absolute `http://` or `https://` URL used to access Corral (for example `https://ssh.example.com`). Default ports (`:443` for `https`, `:80` for `http`) are stripped. Used for same-origin checks, session cookies, setup links, OIDC callbacks, and forwarded-port authentication. | No |
 | `CORRAL_EXTRA_URLS` | — | Comma-separated additional absolute URLs for the same site (for example an internal hostname alongside an external domain). Must use the same scheme as `CORRAL_PUBLIC_URL`, have no path, query, fragment, or credentials, use ASCII (`xn--`) hostnames (no IPv4-in-IPv6 literals or IPv6 zone IDs), and not fall under `CORRAL_FORWARD_DOMAIN`. Cannot be used over plain HTTP together with `CORRAL_FORWARD_DOMAIN`. Passes origin checks; each origin holds its own sign-in cookie, while forwarded ports and VS Code remain on `CORRAL_PUBLIC_URL`. | No |
-| `CORRAL_MASTER_KEY` | (required unless `CORRAL_MASTER_KEY_FILE` is set) | 32 random bytes, standard base64-encoded (generate with `corral genkey`). Envelope-encrypts stored SSH credentials, TOTP secrets, per-user auxiliary LLM and speech API keys, and organization-level system secrets. The gateway refuses to start if missing or not exactly 32 decoded bytes. | No |
+| `CORRAL_MASTER_KEY` | (required unless `CORRAL_MASTER_KEY_FILE` is set) | 32 random bytes, standard base64-encoded (generate with `corral genkey`). Envelope-encrypts stored SSH credentials, TOTP secrets, per-user auxiliary LLM, speech, and notification webhook credentials, and organization-level system secrets. The gateway refuses to start if missing or not exactly 32 decoded bytes. | No |
 | `CORRAL_MASTER_KEY_FILE` | — | Path to a file containing the base64-encoded 32-byte master key (whitespace is trimmed). Takes precedence over `CORRAL_MASTER_KEY` if both are set. | No |
 | `CORRAL_MASTER_KEY_PREVIOUS` | — | Optional previous 32-byte base64-encoded master key used during rotation. Must differ from `CORRAL_MASTER_KEY`. Decryption selects the matching key by each secret's stored `key_id` (falling back to other configured keys if needed); new writes always use `CORRAL_MASTER_KEY`. | No |
 | `CORRAL_MASTER_KEY_PREVIOUS_FILE` | — | Path to a file containing the previous 32-byte base64-encoded master key. Takes precedence over `CORRAL_MASTER_KEY_PREVIOUS` if both are set; an empty file is rejected. | No |
@@ -37,7 +37,7 @@ When an environment variable mapped to a System Settings entry is set to a non-e
 
 ### Rotating the Master Key
 
-All stored SSH credentials, two-step authenticator (TOTP) secrets, per-user auxiliary LLM and speech API keys, and organization-level auxiliary LLM and speech API keys are envelope-encrypted with `CORRAL_MASTER_KEY`. To rotate to a new master key without invalidating stored secrets:
+All stored SSH credentials, two-step authenticator (TOTP) secrets, per-user auxiliary LLM, speech, and notification webhook credentials, and organization-level auxiliary LLM and speech API keys are envelope-encrypted with `CORRAL_MASTER_KEY`. To rotate to a new master key without invalidating stored secrets:
 
 1. Generate a new key with `corral genkey`.
 2. Set `CORRAL_MASTER_KEY_PREVIOUS` (or `CORRAL_MASTER_KEY_PREVIOUS_FILE`) to the **current** master key.
@@ -118,7 +118,31 @@ Organization-level speech-to-text settings power voice dictation in the browser.
 | Variable | Default | Description | Locks Admin UI |
 |---|---|---|---|
 | `CORRAL_PUSH_HOSTS` | — | Comma-separated extra Web Push service hostnames permitted in addition to the built-in push services (`.push.apple.com`, `fcm.googleapis.com`, `.push.services.mozilla.com`, `.notify.windows.com`). Accepts an exact hostname or `.example.com` for subdomains. | No |
-| `CORRAL_WEBHOOK_PREFIXES` | — (webhooks disabled) | Comma-separated `http://` or `https://` URL prefixes that users are permitted to configure for alert webhooks. | No |
+| `CORRAL_WEBHOOK_PREFIXES` | — (webhooks disabled) | Comma-separated `http://` or `https://` URL prefixes that users are permitted to configure for notification webhooks. Leaving this empty disables all webhook channels. **No official provider domain is auto-exempted**—administrators must explicitly allow each channel prefix they wish to permit. | No |
+
+### Supported Notification Channels
+
+Users can configure a personal notification channel under **Settings → Notifications & Sound → Notification channels (Webhook)**. All channel credentials (webhook URLs containing access tokens or keys, HMAC signing secrets, Telegram bot tokens, and ntfy access tokens) are envelope-encrypted at rest with `CORRAL_MASTER_KEY` and never echoed in plaintext. Every final request URL is validated against `CORRAL_WEBHOOK_PREFIXES` both when saved and before delivery.
+
+| Channel | Format & Features | Example `CORRAL_WEBHOOK_PREFIXES` Entry |
+|---|---|---|
+| Generic JSON (`generic`) | `POST` JSON `{"title", "body", "url"}` (default; legacy saved webhook URLs use this format) | `https://hooks.example.com/team/` |
+| Bark (`bark`) | `POST` JSON `{"title", "body", "url", "group"}` with direct agent link | `https://api.day.app/` (or self-hosted `https://bark.example.com/`) |
+| DingTalk Bot (`dingtalk`) | `POST` Markdown payload with optional HMAC-SHA256 `timestamp` + `sign` query signing | `https://oapi.dingtalk.com/robot/send` |
+| WeCom Bot (`wecom`) | `POST` Markdown payload (up to 4096 UTF-8 bytes) | `https://qyapi.weixin.qq.com/cgi-bin/webhook/send` |
+| Feishu Bot (`feishu`) | `POST` rich-text (`post`) payload with optional HMAC-SHA256 `timestamp` + `sign` body verification | `https://open.feishu.cn/open-apis/bot/v2/hook/` |
+| Telegram Bot (`telegram`) | `POST` `sendMessage` with `chat_id`, HTML text, link preview disabled | `https://api.telegram.org/` |
+| ntfy (`ntfy`) | `POST` plain-text body with `Title` (RFC 2047 encoded for non-ASCII), `Click`, and optional `Authorization: Bearer` header | `https://ntfy.sh/` (or self-hosted `https://ntfy.example.com/`) |
+| Slack (`slack`) | `POST` Incoming Webhook JSON `{"text"}` using Slack `mrkdwn` | `https://hooks.slack.com/services/` |
+| Discord (`discord`) | `POST` Execute Webhook JSON `{"content"}` using Markdown | `https://discord.com/api/webhooks/` |
+
+Example enabling Bark, DingTalk, WeCom, Feishu, and Telegram together:
+
+```bash
+CORRAL_WEBHOOK_PREFIXES="https://api.day.app/,https://oapi.dingtalk.com/robot/send,https://qyapi.weixin.qq.com/cgi-bin/webhook/send,https://open.feishu.cn/open-apis/bot/v2/hook/,https://api.telegram.org/"
+```
+
+Users can also enable **Title only** under **Settings → Notifications & Sound** to strip commands, code snippets, raw prompts, and file paths from both Web Push and webhook alerts, and inspect the last 50 delivery attempts (`sent`, `suppressed`, or `failed`) under **Settings → Notifications & Sound → Delivery log**.
 
 ## Host Helper Daemon (`corrald`)
 

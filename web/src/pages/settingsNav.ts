@@ -9,7 +9,7 @@ export type SettingsCatId =
   | 'account'
   | 'subscriptions'
 
-export type SettingsSubId = 'shortcuts' | 'advanced' | 'about' | 'sidebar' | 'speech' | 'translate' | 'webhook'
+export type SettingsSubId = 'shortcuts' | 'advanced' | 'about' | 'sidebar' | 'speech' | 'translate' | 'webhook' | 'deliveries'
 
 export type SettingsLinkId = 'recordings' | 'users' | 'audit' | 'sysconf'
 export type SettingsGroupId = 'general' | 'terminal' | 'account' | 'admin'
@@ -92,6 +92,7 @@ export function isSettingItemVisible(itemId: string, vis?: Partial<SettingsVisib
     case 'notifyNeeds':
     case 'notifyFailed':
     case 'notifyDone':
+    case 'notifyTitleOnly':
       return v.pushEnabled
     default:
       return true
@@ -140,7 +141,7 @@ export const SETTINGS_CATS: SettingsCatDef[] = [
     id: 'notifications',
     group: 'general',
     labelKey: 'settings.cat.notifications',
-    keywords: 'notification push alert sound chime bell tone subagent delay webhook bark failed done helper daemon corrald install hint herdr tmux 通知 推送 提醒 声音 提示音 铃声 音色 子智能体 延迟 出错 完成 终端 响铃 辅助进程 安装建议',
+    keywords: 'notification push alert sound chime bell tone subagent delay webhook bark dingtalk wecom feishu telegram ntfy slack discord delivery log title only privacy failed done helper daemon corrald install hint herdr tmux 通知 推送 提醒 声音 提示音 铃声 音色 子智能体 延迟 钉钉 企业微信 飞书 群机器人 投递记录 隐私 只推标题 出错 完成 终端 响铃 辅助进程 安装建议',
     iconKey: 'bell',
   },
   {
@@ -220,7 +221,13 @@ export const SETTINGS_SUBPAGES: SettingsSubDef[] = [
     cat: 'notifications',
     id: 'webhook',
     labelKey: 'settings.sub.webhook',
-    keywords: 'webhook bark prefix url push post json api.day.app 回调 前缀 推送 预设',
+    keywords: 'webhook bark dingtalk wecom feishu telegram ntfy slack discord prefix url push post json api.day.app 回调 通知渠道 钉钉 企业微信 飞书 群机器人 签名密钥 访问令牌 前缀 推送 预设',
+  },
+  {
+    cat: 'notifications',
+    id: 'deliveries',
+    labelKey: 'settings.sub.deliveries',
+    keywords: 'delivery log history sent suppressed failed test push 投递记录 历史 送达 抑制 失败 测试 推送',
   },
   {
     cat: 'terminal',
@@ -258,13 +265,15 @@ export const SETTINGS_ITEMS: SettingsItemDef[] = [
   { id: 'notifyNeeds', cat: 'notifications', labelKey: 'push.notifyNeeds', keywords: 'notify needs approval input alert 需要操作 审批 通知' },
   { id: 'notifyFailed', cat: 'notifications', labelKey: 'push.notifyFailed', keywords: 'notify failed error limit stop 出错 停止 限流 通知' },
   { id: 'notifyDone', cat: 'notifications', labelKey: 'push.notifyDone', keywords: 'notify done finished sound 完成 通知 出声' },
+  { id: 'notifyTitleOnly', cat: 'notifications', labelKey: 'push.notifyTitleOnly', keywords: 'title only privacy hide command code path 只推标题 隐私 隐藏 命令 代码 路径' },
   { id: 'notifySubagents', cat: 'notifications', sub: 'advanced', labelKey: 'push.subagents', keywords: 'subagent notification badge 子智能体 通知 角标' },
   { id: 'notifySubagentDelay', cat: 'notifications', sub: 'advanced', labelKey: 'push.subagentDelay', keywords: 'subagent delay seconds minutes 子智能体 延迟' },
   { id: 'notifyBells', cat: 'notifications', sub: 'advanced', labelKey: 'push.notifyBells', keywords: 'terminal program alerts osc bell 终端程序 提醒 响铃' },
   { id: 'chimeBells', cat: 'notifications', sub: 'advanced', labelKey: 'settings.chimeBells', keywords: 'terminal bell chime ring sound 终端 响铃 提示音' },
   { id: 'corraldHints', cat: 'notifications', sub: 'advanced', labelKey: 'settings.corraldHints', keywords: 'corrald helper daemon hints suggestions 辅助进程 提示 建议' },
   { id: 'installHints', cat: 'notifications', sub: 'advanced', labelKey: 'settings.installHints', keywords: 'install hints suggestions herdr tmux 安装建议 提示' },
-  { id: 'webhook', cat: 'notifications', sub: 'webhook', labelKey: 'push.webhook', keywords: 'webhook bark url prefix api.day.app post json 回调 前缀 预设' },
+  { id: 'webhook', cat: 'notifications', sub: 'webhook', labelKey: 'push.webhook', keywords: 'webhook bark dingtalk wecom feishu telegram ntfy slack discord url prefix api.day.app post json 回调 通知渠道 钉钉 企业微信 飞书 群机器人 签名密钥 访问令牌 前缀 预设' },
+  { id: 'deliveries', cat: 'notifications', sub: 'deliveries', labelKey: 'settings.sub.deliveries', keywords: 'delivery log history sent suppressed failed test push 投递记录 历史 送达 抑制 失败 测试 推送' },
 
   // Terminal
   { id: 'termTheme', cat: 'terminal', labelKey: 'settings.termTheme', keywords: 'terminal theme scheme color palette 终端 配色 主题' },

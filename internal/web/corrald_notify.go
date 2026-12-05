@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"sort"
 	"strconv"
 	"strings"
@@ -701,18 +700,7 @@ func (s *Server) userHasNotificationsEnabled(ctx context.Context, userID int64) 
 	if subs, err := s.store.PushSubscriptions(ctx, userID); err == nil && len(subs) > 0 {
 		return true
 	}
-	if s.notifier.WebhooksEnabled() {
-		raw, err := s.store.UserSettings(ctx, userID)
-		if err == nil {
-			var prefs struct {
-				Webhook string `json:"webhook"`
-			}
-			if json.Unmarshal([]byte(raw), &prefs) == nil && prefs.Webhook != "" && s.notifier.CheckWebhook(prefs.Webhook) == nil {
-				return true
-			}
-		}
-	}
-	return false
+	return s.notifier.UserHasWebhook(ctx, userID)
 }
 
 func (s *Server) userHasCorraldNotifyDemand(userID int64) bool {
@@ -1022,7 +1010,13 @@ func (s *Server) deliverCorraldBlocked(key corraldAgentKey, primaryHostID int64,
 	}
 	// Fast-path check before touching SQLite: if notifyNeeds is disabled or
 	// the user is actively looking at this pane, skip regardless of subagent status.
-	if _, ok := s.canSendNeedsAlert(key.userID, false, s.isCorraldAgentWatched(key.userID, key.acct, ev.Socket, ev.PaneID)); !ok {
+	watched := s.isCorraldAgentWatched(key.userID, key.acct, ev.Socket, ev.PaneID)
+	if _, ok := s.canSendNeedsAlert(key.userID, false, watched); !ok {
+		reason := "disabled_by_pref"
+		if watched {
+			reason = "viewing"
+		}
+		s.recordNotifySuppression(key.userID, "needs", strings.TrimSpace(ev.Label), reason)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
