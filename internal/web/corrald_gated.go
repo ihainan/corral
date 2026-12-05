@@ -29,10 +29,13 @@ var gatedInProgressPollInterval = 150 * time.Millisecond
 // gatedReq describes a single gated pane send / keypress / card-answer
 // operation previously executed directly via convoGated*Command over SSH.
 type gatedReq struct {
-	Gate      string
-	Mode      string
-	Session   string
-	Pane      string
+	Gate          string
+	Mode          string
+	Session       string
+	TmuxSessionID string // optional override; empty resolves from sess.CurrentTmuxSessionID()
+	TmuxServerPID string // optional override; empty resolves from sess.CurrentTmuxServerIdentity()
+	TmuxSocket    string // optional override; empty resolves from sess.CurrentTmuxServerIdentity()
+	Pane          string
 	Socket    string
 	PID       int64
 	Start     int64
@@ -114,6 +117,29 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 	}
 	readLines := max(0, min(req.Read, 60))
 
+	tmuxTarget := sanitizeTmuxTarget(tmuxTargetID{
+		SessionID:  req.TmuxSessionID,
+		ServerPID:  req.TmuxServerPID,
+		SocketPath: req.TmuxSocket,
+	})
+	if req.Mode == "tmux" {
+		if tmuxTarget.SessionID == "" && sess != nil {
+			bound := s.ensureTmuxTarget(ctx, sess)
+			if tmuxTarget.SessionID == "" {
+				tmuxTarget.SessionID = bound.SessionID
+			}
+			if tmuxTarget.ServerPID == "" {
+				tmuxTarget.ServerPID = bound.ServerPID
+			}
+			if tmuxTarget.SocketPath == "" {
+				tmuxTarget.SocketPath = bound.SocketPath
+			}
+		}
+		if tmuxTarget.SessionID == "" && tmuxSessionIDRE.MatchString(req.Session) {
+			tmuxTarget.SessionID = req.Session
+		}
+	}
+
 	var relOnce sync.Once
 	release := func() {
 		if req.Release != nil {
@@ -157,7 +183,7 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 			navKeys := req.Keys[:len(req.Keys)-1]
 			moved := len(navKeys) > 0
 			if moved {
-				navCmd := convoGated(stripReplyGateTarget(req.Gate), req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, "keys", navKeys, 0)
+				navCmd := convoGatedWithTmux(stripReplyGateTarget(req.Gate), req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, "keys", navKeys, 0, tmuxTarget)
 				steps.Add(1)
 				navOut, navErr := execGatedSSH(ctx, navCmd, "", steps.Done)
 				if navErr != nil {
@@ -187,8 +213,11 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 				moved,
 				func(pctx context.Context) (string, error) {
 					steps.Add(1)
-					scrRes, serr := sshx.Exec(pctx, sess.Client(), convoScreenCommand(req.Mode, req.Pane, req.Socket), 512<<10, sshx.ExecOptions{Release: steps.Done, Interactive: true, AwaitSlot: req.AwaitSlot})
+					scrRes, serr := sshx.Exec(pctx, sess.Client(), convoScreenCommandWithTmux(req.Mode, req.Pane, req.Socket, tmuxTarget), 512<<10, sshx.ExecOptions{Release: steps.Done, Interactive: true, AwaitSlot: req.AwaitSlot})
 					if serr != nil {
+						if isPaneMovedExit(serr) {
+							return "", errPaneForbidden
+						}
 						return "", convo.ErrMenuUnreadable
 					}
 					_, dig, _ := screenOf(scrRes.Out)
@@ -200,7 +229,7 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 					if strings.HasPrefix(req.Gate, "dreply:") && req.MenuWant != "" {
 						enterGate += ":" + hex.EncodeToString([]byte(req.MenuWant))
 					}
-					cmd := convoGated(enterGate, req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, "keys", []string{enterKey}, readLines)
+					cmd := convoGatedWithTmux(enterGate, req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, "keys", []string{enterKey}, readLines, tmuxTarget)
 					steps.Add(1)
 					out, err := execGatedSSH(pctx, cmd, "", steps.Done)
 					finalOut = out
@@ -208,6 +237,8 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 				},
 			)
 			switch {
+			case errors.Is(enterErr, errPaneForbidden):
+				enterErr = &sshx.ExitError{Status: exitTmuxPaneMoved}
 			case errors.Is(enterErr, convo.ErrMenuUnreadable):
 				enterErr = &sshx.ExitError{Status: 21}
 			case errors.Is(enterErr, convo.ErrMenuChanged):
@@ -218,7 +249,7 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 			}
 			return finalOut, enterErr
 		}
-		cmd := convoGated(req.Gate, req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, lenSpec, req.Keys, readLines)
+		cmd := convoGatedWithTmux(req.Gate, req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, lenSpec, req.Keys, readLines, tmuxTarget)
 		out, err := execGatedSSH(ctx, cmd, req.Text, release)
 		if req.What != "" {
 			s.perfGatedVia(req.What, "ssh", t0, err, sess.HostID)
@@ -247,19 +278,39 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 		return sshFallback()
 	}
 
+	// Protocol compatibility: older corrald daemons that do not advertise
+	// FeatureTmuxPaneOwnership ignore PaneSendParams.SessionID/ServerPID and
+	// would check mutable session_name instead. Fall back to SSH (which
+	// enforces atomic #{pid}+#{session_id}+#{pane_id}) rather than skipping
+	// ownership verification.
+	if req.Mode == "tmux" {
+		if !isDefaultTmuxSocketPath(tmuxTarget.SocketPath) {
+			return sshFallback()
+		}
+		hello := cl.LastHello()
+		if hello == nil || !hello.HasFeature(proto.FeatureTmuxPaneOwnership) {
+			return sshFallback()
+		}
+		if tmuxTarget.SessionID == "" {
+			return corraldDone(nil, &sshx.ExitError{Status: exitTmuxPaneMoved})
+		}
+	}
+
 	params := proto.PaneSendParams{
-		OpID:    gw.NewWriteOpID(),
-		Mode:    req.Mode,
-		Session: req.Session,
-		Pane:    req.Pane,
-		Socket:  req.Socket,
-		PID:     req.PID,
-		Start:   req.Start,
-		SID:     req.SID,
-		LenSpec: lenSpec,
-		Keys:    req.Keys,
-		Read:    readLines,
-		Gate:    req.Gate,
+		OpID:      gw.NewWriteOpID(),
+		Mode:      req.Mode,
+		Session:   req.Session,
+		SessionID: tmuxTarget.SessionID,
+		ServerPID: tmuxTarget.ServerPID,
+		Pane:      req.Pane,
+		Socket:    req.Socket,
+		PID:       req.PID,
+		Start:     req.Start,
+		SID:       req.SID,
+		LenSpec:   lenSpec,
+		Keys:      req.Keys,
+		Read:      readLines,
+		Gate:      req.Gate,
 	}
 	if lenSpec != "keys" {
 		params.Text = []byte(req.Text)

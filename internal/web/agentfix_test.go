@@ -713,12 +713,26 @@ func TestRound4DesignB_StartupSuppressionAtNotifyTime(t *testing.T) {
 	rs := newSeenRounds(nil, nil)
 	h.srv.herdrSocks.setRounds(sess.ID, rs)
 
+	var sentMu sync.Mutex
 	var sent []notify.Note
+	clearSent := func() {
+		sentMu.Lock()
+		sent = nil
+		sentMu.Unlock()
+	}
+	snapshotSent := func() []notify.Note {
+		sentMu.Lock()
+		cp := append([]notify.Note(nil), sent...)
+		sentMu.Unlock()
+		return cp
+	}
 	notifyTimingMu.Lock()
 	origSendAlert := sendAlertHook
 	origTurnOutcome := turnOutcomeHook
 	sendAlertHook = func(_ int64, n notify.Note) bool {
+		sentMu.Lock()
 		sent = append(sent, n)
+		sentMu.Unlock()
 		return true
 	}
 	notifyTimingMu.Unlock()
@@ -746,7 +760,7 @@ func TestRound4DesignB_StartupSuppressionAtNotifyTime(t *testing.T) {
 	setStartupDoneProbeHook(func(_ *term.Session, _ herdr.Pane) (string, int, bool) {
 		return idleScreen, -1, true
 	})
-	sent = nil
+	clearSent()
 	rs.changed("w1:p1", herdr.StatusWorking, "")
 	rs.changed("w1:p1", herdr.StatusDone, "")
 	h.srv.onHerdrTransition(sess, host, herdr.Transition{
@@ -755,8 +769,8 @@ func TestRound4DesignB_StartupSuppressionAtNotifyTime(t *testing.T) {
 		To:   herdr.StatusDone,
 	})
 	time.Sleep(80 * time.Millisecond)
-	if len(sent) != 0 {
-		t.Fatalf("zero-user-turn startup done must NOT send alert, sent=%+v", sent)
+	if got := snapshotSent(); len(got) != 0 {
+		t.Fatalf("zero-user-turn startup done must NOT send alert, sent=%+v", got)
 	}
 	cur, _ := rs.current("w1:p1")
 	if !rs.isSuppressed("w1:p1", cur.n) {
@@ -774,7 +788,7 @@ func TestRound4DesignB_StartupSuppressionAtNotifyTime(t *testing.T) {
 		return turnOutcome{said: "All done.", hasUserTurn: true}, true
 	}
 	notifyTimingMu.Unlock()
-	sent = nil
+	clearSent()
 	rs.changed("w1:p1", herdr.StatusWorking, "codex-s1")
 	rs.changed("w1:p1", herdr.StatusDone, "codex-s1")
 	h.srv.onHerdrTransition(sess, host, herdr.Transition{
@@ -783,7 +797,8 @@ func TestRound4DesignB_StartupSuppressionAtNotifyTime(t *testing.T) {
 		To:   herdr.StatusDone,
 	})
 	eventually(t, "expected Done notification for real first user turn", func() bool {
-		return len(sent) == 1 && sent[0].Kind == "done"
+		got := snapshotSent()
+		return len(got) == 1 && got[0].Kind == "done"
 	})
 
 	// 4. Review #6: Normal tool approval (even without session log) NEVER enters startup suppression.
@@ -791,14 +806,15 @@ func TestRound4DesignB_StartupSuppressionAtNotifyTime(t *testing.T) {
 	h.srv.setPaneWaitKind(sess.ID, "w1:p2", waitKindApprove)
 	rs.changed("w1:p2", herdr.StatusWorking, "")
 	rs.changed("w1:p2", herdr.StatusDone, "")
-	sent = nil
+	clearSent()
 	h.srv.onHerdrTransition(sess, host, herdr.Transition{
 		Pane: herdr.Pane{ID: "w1:p2", Agent: "claude", AgentStatus: herdr.StatusDone, Label: "ToolTask"},
 		From: herdr.StatusWorking,
 		To:   herdr.StatusDone,
 	})
 	eventually(t, "normal tool approval completion must fire Done alert", func() bool {
-		return len(sent) == 1 && sent[0].Kind == "done"
+		got := snapshotSent()
+		return len(got) == 1 && got[0].Kind == "done"
 	})
 }
 

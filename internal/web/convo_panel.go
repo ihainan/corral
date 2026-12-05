@@ -57,9 +57,9 @@ func panelOK(keys []string, digest string) bool {
 func (s *Server) convoPanelScreen(w http.ResponseWriter, ctx context.Context, sess *term.Session, agent, pane, socket string, outcome, reason *string, release func()) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	cmd := convoColorScreenCommand(sess.CurrentPersistence(), pane, socket)
+	cmd := convoColorScreenForSession(sess, pane, socket)
 	if agent == "agy" {
-		cmd = agyColorScreenCommand(sess.CurrentPersistence(), pane, socket)
+		cmd = agyColorScreenForSession(sess, pane, socket)
 	}
 	res, err := sshx.Exec(ctx, sess.Client(), cmd, 512<<10, sshx.ExecOptions{Release: release})
 	if err != nil {
@@ -67,6 +67,11 @@ func (s *Server) convoPanelScreen(w http.ResponseWriter, ctx context.Context, se
 		// nothing to note — it is no failure to read.)
 		if ctx.Err() != nil {
 			*outcome, *reason = "unknown", "cancelled"
+			return
+		}
+		if isPaneMovedExit(err) {
+			*outcome, *reason = "refused", "pane_moved"
+			writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
 			return
 		}
 		if errors.Is(err, sshx.ErrBusy) {

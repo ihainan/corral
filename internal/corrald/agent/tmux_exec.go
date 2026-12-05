@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -27,14 +28,17 @@ const (
 
 	// Hard-coded read-only tmux format strings. Callers cannot pass arbitrary
 	// formats (which prevents tmux `#(command)` shell expansion).
-	tmuxFormatSessionPane = "#{pane_id} #{pid} #{pane_tty} #{pane_title}"
-	tmuxFormatPaneTTY     = "#{pane_tty}"
-	tmuxFormatPaneTitle   = "#{pane_title}"
-	tmuxFormatSessionName = "#{session_name}"
+	tmuxFormatSessionPane  = "#{pane_id} #{pid} #{pane_tty} #{pane_title}"
+	tmuxFormatPaneTTY      = "#{pane_tty}"
+	tmuxFormatPaneTitle    = "#{pane_title}"
+	tmuxFormatSessionName  = "#{session_name}"
+	tmuxFormatPaneIdentity = "#{pid} #{session_id} #{pane_id}"
 )
 
 var (
 	tmuxSessionNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+	tmuxSessionIDRe   = regexp.MustCompile(`^\$[0-9]+$`)
+	tmuxDigitsRe      = regexp.MustCompile(`^[0-9]+$`)
 	tmuxPaneIDRe      = regexp.MustCompile(`^%[0-9]{1,9}$`)
 	tmuxSocketNameRe  = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 	tmuxBufNameRe     = regexp.MustCompile(`^corral-send-[0-9]{1,10}-[0-9]{1,12}$`)
@@ -113,13 +117,20 @@ func (e *TmuxExecutor) withSocket(args ...string) []string {
 	return append(out, args...)
 }
 
-// QuerySessionPane runs `tmux -u display-message -p -t =<session>: "#{pane_id} #{pid} #{pane_tty} #{pane_title}"`.
-func (e *TmuxExecutor) QuerySessionPane(ctx context.Context, sessionName string) ([]byte, error) {
+// QuerySessionPane runs `tmux -u display-message -p -t <session> "#{pane_id} #{pid} #{pane_tty} #{pane_title}"`.
+// sessionTarget may be either a session name (matched with "=<name>:") or an immutable session ID ("$N").
+func (e *TmuxExecutor) QuerySessionPane(ctx context.Context, sessionTarget string) ([]byte, error) {
 	assertDeclaredRead(proto.ReadPaneScreenTmux)
-	if !tmuxSessionNameRe.MatchString(sessionName) {
-		return nil, fmt.Errorf("invalid tmux session name %q", sessionName)
+	var target string
+	switch {
+	case tmuxSessionIDRe.MatchString(sessionTarget):
+		target = sessionTarget
+	case tmuxSessionNameRe.MatchString(sessionTarget):
+		target = "=" + sessionTarget + ":"
+	default:
+		return nil, fmt.Errorf("invalid tmux session target %q", sessionTarget)
 	}
-	args := e.withSocket("-u", "display-message", "-p", "-t", "="+sessionName+":", tmuxFormatSessionPane)
+	args := e.withSocket("-u", "display-message", "-p", "-t", target, tmuxFormatSessionPane)
 	return e.run(ctx, args, nil, maxTmuxOutputBytes)
 }
 
@@ -151,6 +162,25 @@ func (e *TmuxExecutor) QueryPaneSessionName(ctx context.Context, paneID string) 
 	}
 	args := e.withSocket("-u", "display-message", "-p", "-t", paneID, tmuxFormatSessionName)
 	return e.run(ctx, args, nil, maxTmuxOutputBytes)
+}
+
+// QueryPaneIdentity runs `tmux -u display-message -p -t <paneID> "#{pid} #{session_id} #{pane_id}"`
+// and validates all three immutable identity fields.
+func (e *TmuxExecutor) QueryPaneIdentity(ctx context.Context, paneID string) (serverPID, sessionID, gotPaneID string, err error) {
+	assertDeclaredRead(proto.ReadPaneScreenTmux)
+	if !tmuxPaneIDRe.MatchString(paneID) {
+		return "", "", "", fmt.Errorf("invalid tmux pane id %q", paneID)
+	}
+	args := e.withSocket("-u", "display-message", "-p", "-t", paneID, tmuxFormatPaneIdentity)
+	out, err := e.run(ctx, args, nil, maxTmuxOutputBytes)
+	if err != nil {
+		return "", "", "", err
+	}
+	fields := strings.Fields(string(out))
+	if len(fields) != 3 || !tmuxDigitsRe.MatchString(fields[0]) || !tmuxSessionIDRe.MatchString(fields[1]) || !tmuxPaneIDRe.MatchString(fields[2]) {
+		return "", "", "", fmt.Errorf("unexpected tmux pane identity output")
+	}
+	return fields[0], fields[1], fields[2], nil
 }
 
 // CapturePane runs `tmux -u capture-pane -p [-e] -t <paneID>`.
@@ -296,6 +326,9 @@ func validateTmuxArgs(args []string) error {
 		format := rest[5]
 		switch format {
 		case tmuxFormatSessionPane:
+			if tmuxSessionIDRe.MatchString(target) {
+				return nil
+			}
 			if len(target) < 3 || target[0] != '=' || target[len(target)-1] != ':' {
 				return fmt.Errorf("invalid session target %q", target)
 			}
@@ -304,7 +337,7 @@ func validateTmuxArgs(args []string) error {
 				return fmt.Errorf("invalid session name in target %q", target)
 			}
 			return nil
-		case tmuxFormatPaneTTY, tmuxFormatPaneTitle, tmuxFormatSessionName:
+		case tmuxFormatPaneTTY, tmuxFormatPaneTitle, tmuxFormatSessionName, tmuxFormatPaneIdentity:
 			if !tmuxPaneIDRe.MatchString(target) {
 				return fmt.Errorf("invalid pane target %q", target)
 			}

@@ -86,6 +86,31 @@ func (s *Server) tryCorraldLocateBudget(ctx context.Context, sess *term.Session,
 		}
 		return nil, false
 	}
+	if params.Mode == "tmux" && params.TmuxPane != "" {
+		hello := cl.LastHello()
+		if hello == nil || !hello.HasFeature(proto.FeatureTmuxPaneOwnership) {
+			return nil, false
+		}
+		target := sanitizeTmuxTarget(tmuxTargetID{
+			SessionID: params.TmuxSessionID,
+			ServerPID: params.TmuxServerPID,
+		})
+		if target.SessionID == "" {
+			bound := s.ensureTmuxTarget(ctx, sess)
+			target.SessionID = bound.SessionID
+			if target.ServerPID == "" {
+				target.ServerPID = bound.ServerPID
+			}
+			target.SocketPath = bound.SocketPath
+		} else {
+			target.SocketPath = sanitizeTmuxTarget(tmuxTargetOf(sess)).SocketPath
+		}
+		if !isDefaultTmuxSocketPath(target.SocketPath) || target.SessionID == "" {
+			return nil, false
+		}
+		params.TmuxSessionID = target.SessionID
+		params.TmuxServerPID = target.ServerPID
+	}
 	rpcCtx, cancel := context.WithTimeout(ctx, budget)
 	out, err := cl.Locate(rpcCtx, params)
 	cancel()
@@ -203,7 +228,10 @@ func locateTmuxEmpty(params proto.AgentLocateParams, out []byte) bool {
 				foundTmux = true
 			}
 		} else if params.TmuxPane != "" {
-			if val, ok := bytes.CutPrefix(rec, []byte("panetty=")); ok {
+			if bytes.Equal(rec, []byte("paneother=1")) || bytes.Equal(rec, []byte("panemissing=1")) {
+				foundPaneTTY = true
+				foundTmux = true
+			} else if val, ok := bytes.CutPrefix(rec, []byte("panetty=")); ok {
 				if len(bytes.TrimSpace(val)) > 0 {
 					foundPaneTTY = true
 				}

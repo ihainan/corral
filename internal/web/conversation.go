@@ -180,7 +180,91 @@ const codexArgsAwk = `BEGIN { RS = "\001" } NR == 1 { next } skip { skip = 0; ne
     else if (s == want && length(a[2]) == 36 && a[2] ~ /^[0-9a-fA-F-]+$/) print tolower(a[2])
   }`
 
-var errPaneForbidden = errors.New("pane does not belong to this tmux session")
+var (
+	errPaneForbidden = errors.New("pane does not belong to this tmux session")
+	errPaneMissing   = errors.New("pane does not exist in this tmux session")
+)
+
+const exitTmuxPaneMoved = 22
+
+func isPaneMovedExit(err error) bool {
+	var exitErr *sshx.ExitError
+	return errors.As(err, &exitErr) && exitErr.Status == exitTmuxPaneMoved
+}
+
+// tmuxTargetID carries the immutable tmux identity bound to a Corral session
+// (server PID + session_id + optional socket path). Used by read/send/rewind
+// scripts to atomically verify pane ownership inside the same remote shell.
+type tmuxTargetID struct {
+	SessionID  string
+	ServerPID  string
+	SocketPath string
+}
+
+var defaultTmuxSocketRE = regexp.MustCompile(`^/(?:private/)?tmp/tmux-[0-9]+/default$`)
+
+// isDefaultTmuxSocketPath reports whether p is empty or the standard default
+// tmux socket path (e.g. /tmp/tmux-1000/default). corrald's TmuxExecutor talks
+// to the host's default tmux socket and verifies #{pid} against ServerPID;
+// custom/non-default sockets fall back to SSH where -S <socket> is passed.
+func isDefaultTmuxSocketPath(p string) bool {
+	return p == "" || defaultTmuxSocketRE.MatchString(p)
+}
+
+func sanitizeTmuxTarget(id tmuxTargetID) tmuxTargetID {
+	if !tmuxSessionIDRE.MatchString(id.SessionID) {
+		id.SessionID = ""
+	}
+	if !isDigits(id.ServerPID) {
+		id.ServerPID = ""
+	}
+	if !isValidTmuxSocketPath(id.SocketPath) {
+		id.SocketPath = ""
+	}
+	return id
+}
+
+func tmuxTargetOf(sess *term.Session) tmuxTargetID {
+	if sess == nil || sess.CurrentPersistence() != "tmux" {
+		return tmuxTargetID{}
+	}
+	srv, sock := sess.CurrentTmuxServerIdentity()
+	return sanitizeTmuxTarget(tmuxTargetID{
+		SessionID:  sess.CurrentTmuxSessionID(),
+		ServerPID:  srv,
+		SocketPath: sock,
+	})
+}
+
+func (s *Server) ensureTmuxTarget(ctx context.Context, sess *term.Session) tmuxTargetID {
+	id := tmuxTargetOf(sess)
+	if sess == nil || sess.CurrentPersistence() != "tmux" || id.SessionID != "" || sess.Client() == nil || s == nil {
+		return id
+	}
+	bctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	s.bindTmuxSessionIDOnAttach(bctx, sess)
+	return tmuxTargetOf(sess)
+}
+
+// tmuxCheckPaneSh defines tcmd and check_tmux_pane for fixed remote scripts.
+// Expects: pane, sidwant, pidwant, tsock in scope.
+// Verifies #{pid} (when pidwant is non-empty), #{session_id} == sidwant, and
+// #{pane_id} == pane on the bound tmux socket without mutating tmux state.
+const tmuxCheckPaneSh = `unset TMUX TMUX_PANE
+tcmd() { if [ -n "$tsock" ]; then tmux -u -S "$tsock" "$@"; else tmux -u "$@"; fi; }
+check_tmux_pane() {
+  [ -n "$sidwant" ] || return 1
+  _ti=$(tcmd display-message -p -t "$pane" '#{pid} #{session_id} #{pane_id}' 2>/dev/null 9>&- | head -c 160 | tr -d '\n')
+  [ -n "$_ti" ] || return 1
+  _gpid=${_ti%% *}; _tr=${_ti#* }
+  [ "$_tr" != "$_ti" ] || return 1
+  _gsid=${_tr%% *}; _gp=${_tr#* }
+  [ "$_gp" != "$_tr" ] || return 1
+  [ -z "$pidwant" ] || [ "$_gpid" = "$pidwant" ] || return 1
+  [ "$_gsid" = "$sidwant" ] && [ "$_gp" = "$pane" ] || return 1
+}
+`
 
 func validSessionPane(persistence, pane string) bool {
 	switch persistence {
@@ -257,10 +341,14 @@ want=$sidwant
 if [ -z "$want" ] && [ -n "$name" ]; then
   want=$(tcmd display-message -p -t "=$name:" '#{session_id}' 2>/dev/null | head -c 64 | tr -d '\n')
 fi
-info=$(tcmd display-message -p -t "$pane" '#{pid} #{session_id} #{pane_tty} #{pane_title}' 2>/dev/null | head -c 800 | tr -d '\n')
+info=$(tcmd display-message -p -t "$pane" '#{pid} #{session_id} #{pane_id} #{pane_tty} #{pane_title}' 2>/dev/null | head -c 800 | tr -d '\n')
 [ -n "$info" ] || { printf 'panemissing=1\0'; exit 0; }
 gpid=${info%% *}; rest=${info#* }
 gsid=${rest%% *}; rest=${rest#* }
+gpane=${rest%% *}; rest=${rest#* }
+if [ "$gpane" != "$pane" ]; then
+  printf 'paneother=1\0'; exit 0
+fi
 if [ -n "$pidwant" ] && [ "$gpid" != "$pidwant" ]; then
   printf 'paneother=1\0'; exit 0
 fi
@@ -913,12 +1001,32 @@ done
 }
 
 // convoScreenCommand prints the pane's screen as it is now. Fixed script;
-// the mode, the validated pane and the herdr socket are its arguments.
+// the mode, the validated pane, the herdr socket, and (for tmux) the bound
+// immutable server/session identity are its arguments.
 func convoScreenCommand(mode, pane, socket string) string {
+	return convoScreenCommandWithTmux(mode, pane, socket, tmuxTargetID{})
+}
+
+func convoScreenForSession(sess *term.Session, pane, socket string) string {
+	return convoScreenCommandWithTmux(sess.CurrentPersistence(), pane, socket, tmuxTargetOf(sess))
+}
+
+func convoScreenCommandWithTmux(mode, pane, socket string, id tmuxTargetID) string {
+	id = sanitizeTmuxTarget(id)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-if [ "$1" = tmux ]; then tmux -u capture-pane -p -t "$2" 2>/dev/null 9>&-
-else HERDR_SOCKET_PATH=$3 herdr pane read "$2" --source visible 2>/dev/null 9>&-; fi`
-	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(socket)
+mode=$1 pane=$2 sock=$3 sidwant=$4 pidwant=$5 tsock=$6
+if [ "$mode" = tmux ]; then
+` + tmuxCheckPaneSh + `f=$(mktemp) || exit 4
+trap 'rm -f "$f"' EXIT
+trap 'exit 4' HUP INT TERM
+check_tmux_pane || exit 22
+tcmd capture-pane -p -t "$pane" >"$f" 2>/dev/null 9>&- || exit 1
+check_tmux_pane || exit 22
+cat "$f"
+else
+  HERDR_SOCKET_PATH=$sock herdr pane read "$pane" --source visible 2>/dev/null 9>&-
+fi`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(socket) + " " + sshx.QuoteShell(id.SessionID) + " " + sshx.QuoteShell(id.ServerPID) + " " + sshx.QuoteShell(id.SocketPath)
 }
 
 // convoScreenJoinedCommand is convoScreenCommand, framed: the length of
@@ -929,22 +1037,35 @@ else HERDR_SOCKET_PATH=$3 herdr pane read "$2" --source visible 2>/dev/null 9>&-
 // capture-pane -J (the screen only), herdr's recent-unwrapped (back further
 // than the screen). A screen that cannot be read fails, as it did.
 func convoScreenJoinedCommand(mode, pane, socket string) string {
+	return convoScreenJoinedCommandWithTmux(mode, pane, socket, tmuxTargetID{})
+}
+
+func convoScreenJoinedForSession(sess *term.Session, pane, socket string) string {
+	return convoScreenJoinedCommandWithTmux(sess.CurrentPersistence(), pane, socket, tmuxTargetOf(sess))
+}
+
+func convoScreenJoinedCommandWithTmux(mode, pane, socket string, id tmuxTargetID) string {
+	id = sanitizeTmuxTarget(id)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+mode=$1 pane=$2 sock=$3 sidwant=$4 pidwant=$5 tsock=$6
 f=$(mktemp) || exit 4
 g=$(mktemp) || { rm -f "$f"; exit 4; }
 trap 'rm -f "$f" "$g"' EXIT
 trap 'exit 4' HUP INT TERM
-if [ "$1" = tmux ]; then
-  tmux -u capture-pane -p -t "$2" >"$f" 2>/dev/null 9>&- || exit 1
-  tmux -u capture-pane -p -J -t "$2" 2>/dev/null 9>&- | tail -c MAX >"$g"
+if [ "$mode" = tmux ]; then
+` + tmuxCheckPaneSh + `check_tmux_pane || exit 22
+  tcmd capture-pane -p -t "$pane" >"$f" 2>/dev/null 9>&- || exit 1
+  check_tmux_pane || exit 22
+  tcmd capture-pane -p -J -t "$pane" 2>/dev/null 9>&- | tail -c MAX >"$g"
+  check_tmux_pane || exit 22
 else
-  HERDR_SOCKET_PATH=$3 herdr pane read "$2" --source visible >"$f" 2>/dev/null 9>&- || exit 1
-  HERDR_SOCKET_PATH=$3 herdr pane read "$2" --source recent-unwrapped 2>/dev/null 9>&- | tail -c MAX >"$g"
+  HERDR_SOCKET_PATH=$sock herdr pane read "$pane" --source visible >"$f" 2>/dev/null 9>&- || exit 1
+  HERDR_SOCKET_PATH=$sock herdr pane read "$pane" --source recent-unwrapped 2>/dev/null 9>&- | tail -c MAX >"$g"
 fi
 wc -c <"$f" | tr -d ' '
 cat "$f" "$g"`
 	script = strings.Replace(script, "MAX", strconv.Itoa(unwrapMax), 2)
-	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(socket)
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(socket) + " " + sshx.QuoteShell(id.SessionID) + " " + sshx.QuoteShell(id.ServerPID) + " " + sshx.QuoteShell(id.SocketPath)
 }
 
 // screenJoined splits convoScreenJoinedCommand's output: the screen as
@@ -1642,7 +1763,7 @@ func (s *Server) screenSays(ctx context.Context, sess *term.Session, pane string
 	if sess.CurrentPersistence() == "tmux" {
 		target = p.tmuxPane
 	}
-	out, err := sshx.Output(ctx, sess.Client(), convoScreenCommand(sess.CurrentPersistence(), target, s.herdrSocks.get(sess.ID)), 256<<10)
+	out, err := sshx.Output(ctx, sess.Client(), convoScreenForSession(sess, target, s.herdrSocks.get(sess.ID)), 256<<10)
 	if err != nil {
 		s.recordCorraldHintSessionError(sess, HintOpLog, err)
 		return "", "", 0, false // (no screen to go by)
@@ -2719,6 +2840,132 @@ func (c *convoStates) peek(id string) *convoState {
 	return c.m[id]
 }
 
+// forgetPrefix removes all cached states whose key starts with prefix.
+func (c *convoStates) forgetPrefix(prefix string) {
+	if c == nil || prefix == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k := range c.m {
+		if strings.HasPrefix(k, prefix) {
+			delete(c.m, k)
+		}
+	}
+}
+
+// revokeConvoStateLocked clears all bound process, log, parser, cursor, and
+// screen caches on st and returns the previously bound log path (if any).
+// Caller must hold st.mu.
+func revokeConvoStateLocked(st *convoState) string {
+	if st == nil {
+		return ""
+	}
+	oldLog := st.log
+	st.bind = nil
+	st.adopt("", "", "", convoNoAgent)
+	st.located = time.Time{}
+	st.pane = ""
+	st.screenPID, st.screenStart, st.screenSID, st.screenLog = 0, 0, "", ""
+	st.screenNo, st.screenWeak, st.screenAt, st.screenFrom = false, false, time.Time{}, ""
+	st.cxTitleAt, st.cxTitleFor, st.cxTitleWait, st.cxTitleFail = time.Time{}, "", false, false
+	st.relocAfter.Store(time.Now().UnixNano())
+	return oldLog
+}
+
+// revokeDerivedPaneCaches drops all derived reading caches (turns, images,
+// subagent scans/readers, and push hint bindings) for (sess, key, pane, oldLog).
+func (s *Server) revokeDerivedPaneCaches(sess *term.Session, key, pane, oldLog string) {
+	if s == nil || sess == nil {
+		return
+	}
+	s.turns.forget(key)
+	s.subConvos.forgetPrefix(key + "\x00")
+	if oldLog != "" {
+		images.forget(sess.ID, oldLog)
+		s.subScans.forget(sess.ID, oldLog)
+	}
+	if s.events != nil {
+		keyPane := ""
+		if sess.CurrentPersistence() == "herdr" || (sess.CurrentPersistence() == "tmux" && pane != "") {
+			keyPane = pane
+		}
+		s.events.RecordBindingWithActivity(sess.OwnerID, sess.HostID, sess.ID, keyPane, pane, 0, "", time.Time{})
+	}
+}
+
+// revokeTmuxPaneState clears cached conversation state and all derived reading
+// caches (turns, images, subagent readers/scans, push hints) for (sess, pane)
+// when pane ownership changes or the pane leaves the session. Must not be
+// called while holding st.mu.
+func (s *Server) revokeTmuxPaneState(sess *term.Session, pane string) {
+	if s == nil || sess == nil {
+		return
+	}
+	key := convoStateKey(sess, pane)
+	var oldLog string
+	if st := s.convos.peek(key); st != nil {
+		st.mu.Lock()
+		oldLog = revokeConvoStateLocked(st)
+		st.mu.Unlock()
+	}
+	s.revokeDerivedPaneCaches(sess, key, pane, oldLog)
+	s.looks.forget(sess.ID, pane)
+	if sess.CurrentPersistence() == "tmux" && pane != "" {
+		legacyKey := sess.ID + "\x00"
+		if legacy := s.convos.peek(legacyKey); legacy != nil {
+			var legacyLog string
+			legacy.mu.Lock()
+			if legacy.bind != nil && legacy.bind.Pane == pane {
+				legacyLog = revokeConvoStateLocked(legacy)
+			}
+			legacy.mu.Unlock()
+			if legacyLog != "" {
+				s.revokeDerivedPaneCaches(sess, legacyKey, "", legacyLog)
+			}
+		}
+	}
+}
+
+// verifyTmuxPaneAccess confirms pane currently belongs to sess's bound tmux
+// server and immutable session_id before serving cached conversation/turns/
+// image/subagent state. It uses a fresh watcher snapshot when available, else
+// runs one lightweight display-message check. On ownership mismatch or missing
+// pane, it revokes all derived reading state for that pane.
+func (s *Server) verifyTmuxPaneAccess(ctx context.Context, sess *term.Session, pane string) error {
+	if s == nil || sess == nil || sess.CurrentPersistence() != "tmux" || pane == "" {
+		return nil
+	}
+	if _, _, _, state := s.tmuxWatch.recentPane(sess, pane, tmuxRecentSnapTTL); state == tmuxCacheHit {
+		return nil
+	} else if state == tmuxCacheForbidden {
+		s.revokeTmuxPaneState(sess, pane)
+		return errPaneForbidden
+	}
+	if sess.Client() == nil {
+		return nil
+	}
+	id := s.ensureTmuxTarget(ctx, sess)
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	chkRes, chkErr := sshx.Exec(cctx, sess.Client(), tmuxCheckPaneCommand(id.SocketPath, sess.CurrentTmuxSession(), id.SessionID, id.ServerPID, pane), 8<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+	if chkErr != nil {
+		return chkErr
+	}
+	chk := parseConvoLocate(string(chkRes.Out))
+	if chk.paneOther {
+		s.revokeTmuxPaneState(sess, pane)
+		s.nudgeTmuxWatch(sess)
+		return errPaneForbidden
+	}
+	if chk.paneMissing {
+		s.revokeTmuxPaneState(sess, pane)
+		s.nudgeTmuxWatch(sess)
+		return errPaneMissing
+	}
+	return nil
+}
+
 // claudeVersions returns the Claude Code versions observed in active
 // conversation states whose session id is in sessIDs.
 func (c *convoStates) claudeVersions(sessIDs map[string]bool) []string {
@@ -2960,23 +3207,80 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	gen, _ := strconv.ParseInt(q.Get("gen"), 10, 64)
 	rev, _ := strconv.Atoi(q.Get("rev"))
 	older := q.Get("older") == "1"
-	// (Read by an agents page in front, showing this agent: it is looked
-	// at, not alerted about meanwhile. Only the owner reads it here.)
 	look := q.Get("look")
-	if lookID.MatchString(look) && (sess.CurrentPersistence() == "herdr" || sess.CurrentPersistence() == "tmux") && pane != "" {
-		s.looks.note(sess.ID, pane, look)
-	}
 	w.Header().Set("Cache-Control", "no-store")
 	if sess.CurrentPersistence() != "herdr" && sess.CurrentPersistence() != "tmux" {
 		perfOutcome = convoUnsupported
 		writeJSON(w, http.StatusOK, convoAnswer{Reason: convoUnsupported, Entries: []convo.Entry{}})
 		return
 	}
+	// For explicit tmux pane reads, reject immediately if a fresh watcher
+	// snapshot already knows the pane moved out; if we hold cached binding/log
+	// state and the watcher snapshot is stale, verify pane ownership before
+	// serving cached data. Cold uncached opens skip a redundant pre-check so
+	// concurrent opens coalesce onto locateScan's O(1) shared list-panes scan.
+	key := convoStateKey(sess, pane)
+	if sess.CurrentPersistence() == "tmux" && pane != "" {
+		_, _, _, cacheState := s.tmuxWatch.recentPane(sess, pane, tmuxRecentSnapTTL)
+		hasCached := false
+		if prev := s.convos.peek(key); prev != nil {
+			prev.mu.Lock()
+			hasCached = prev.bind != nil || prev.log != ""
+			prev.mu.Unlock()
+		}
+		if cacheState == tmuxCacheForbidden || (cacheState == tmuxCacheMiss && hasCached) {
+			if err := s.verifyTmuxPaneAccess(r.Context(), sess, pane); err != nil {
+				if errors.Is(err, errPaneForbidden) {
+					perfOutcome = "forbidden"
+					writeError(w, http.StatusForbidden, "pane_not_in_session", "pane does not belong to this tmux session")
+					return
+				}
+				if errors.Is(err, errPaneMissing) {
+					perfOutcome = convoNoAgent
+					writeJSON(w, http.StatusOK, convoAnswer{Reason: convoNoAgent, Entries: []convo.Entry{}})
+					return
+				}
+				s.recordCorraldHintSessionError(sess, HintOpStatus, err)
+				s.logConvoReadWarn(sess, pane, "", "verify_pane", perfStart, err)
+				if errors.Is(err, sshx.ErrBusy) {
+					perfOutcome = "busy"
+					writeSSHChannelsBusy(w)
+				} else {
+					perfOutcome = "host_error"
+					writeError(w, http.StatusBadGateway, "host_error", "the host did not answer")
+				}
+				return
+			}
+		}
+	}
+	// (Read by an agents page in front, showing this agent: it is looked
+	// at, not alerted about meanwhile. Only the owner reads it here. For tmux
+	// panes, note look after ownership/locate succeeds so forbidden panes never
+	// register a look.)
+	if lookID.MatchString(look) && sess.CurrentPersistence() == "herdr" && pane != "" {
+		s.looks.note(sess.ID, pane, look)
+	}
 	// One state per pane read (herdr's pane asked for; tmux's pane_id when
 	// requested, or its active pane when omitted for backward compatibility):
 	// a tab and another page reading other panes do not take turns rebuilding
 	// a single one.
-	key := convoStateKey(sess, pane)
+	// Legacy tmux reads (pane == "") may hold a cached bind for a pane that was
+	// subsequently moved to another session; check before using cached state.
+	if sess.CurrentPersistence() == "tmux" && pane == "" {
+		var boundPane string
+		if prev := s.convos.peek(key); prev != nil {
+			prev.mu.Lock()
+			if prev.bind != nil {
+				boundPane = prev.bind.Pane
+			}
+			prev.mu.Unlock()
+		}
+		if boundPane != "" {
+			if err := s.verifyTmuxPaneAccess(r.Context(), sess, boundPane); errors.Is(err, errPaneForbidden) || errors.Is(err, errPaneMissing) {
+				s.revokeTmuxPaneState(sess, boundPane)
+			}
+		}
+	}
 	st := s.convos.get(key)
 	defer st.done()
 	var postUnlock []func()
@@ -3047,6 +3351,9 @@ func (s *Server) apiConversation(w http.ResponseWriter, r *http.Request) {
 	}
 	s.recordConvoHintBinding(sess, pane, st)
 	ans := convoAnswer{Gen: st.gen, Bind: st.bind, Entries: []convo.Entry{}, DefaultChanged: defaultChangedOf(sess.ID)}
+	if lookID.MatchString(look) && sess.CurrentPersistence() == "tmux" && pane != "" {
+		s.looks.note(sess.ID, pane, look)
+	}
 	if st.reason != "" {
 		perfOutcome = st.reason
 		ans.Reason = st.reason
@@ -3781,8 +4088,8 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 	}
 	if !cooldownShared && !fastHit && sess.CurrentPersistence() == "tmux" && pane != "" && !hasScanAfter && after.IsZero() {
 		if rp, rl, rat, state := s.tmuxWatch.recentPane(sess, pane, tmuxRecentSnapTTL); state == tmuxCacheForbidden {
-			st.bind = nil
-			st.adopt("", "", "", convoNoAgent)
+			oldLog := revokeConvoStateLocked(st)
+			s.revokeDerivedPaneCaches(sess, convoStateKey(sess, pane), pane, oldLog)
 			return errPaneForbidden
 		} else if state == tmuxCacheHit {
 			l = rl
@@ -3937,8 +4244,8 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 		reason = convoUnsupported
 	default:
 		if sess.CurrentPersistence() == "tmux" && pane != "" && l.paneOther {
-			st.bind = nil
-			st.adopt("", "", "", convoNoAgent)
+			oldLog := revokeConvoStateLocked(st)
+			s.revokeDerivedPaneCaches(sess, convoStateKey(sess, pane), pane, oldLog)
 			return errPaneForbidden
 		}
 		in := pane // (herdr: the pane asked of; tmux: pane asked of, or active pane when omitted)
@@ -5072,11 +5379,47 @@ func convoGatedPicCommand(gate, mode, session, pane, socket string, pid, start i
 var convoSystemRunBase = "/run/user"
 
 func convoGated(gate, mode, session, pane, socket string, pid, start int64, sid, n string, keys []string, read int) string {
+	var id tmuxTargetID
+	if mode == "tmux" && tmuxSessionIDRE.MatchString(session) {
+		id.SessionID = session
+	}
+	return convoGatedWithTmux(gate, mode, session, pane, socket, pid, start, sid, n, keys, read, id)
+}
+
+func convoGatedWithTmux(gate, mode, session, pane, socket string, pid, start int64, sid, n string, keys []string, read int, id tmuxTargetID) string {
+	id = sanitizeTmuxTarget(id)
+	if mode == "tmux" && id.SessionID == "" && tmuxSessionIDRE.MatchString(session) {
+		id.SessionID = session
+	}
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+tsessid=` + sshx.QuoteShell(id.SessionID) + ` tsrvpid=` + sshx.QuoteShell(id.ServerPID) + ` tsock=` + sshx.QuoteShell(id.SocketPath) + `
 mode=$1 sess=$2 p=$3 pid=$4 start=$5 len=$6 sock=$7 sid=$8 rd=$9
 shift 9
 gate=$1
 shift
+if [ "$mode" = tmux ]; then unset TMUX TMUX_PANE; fi
+tcmd() { if [ -n "$tsock" ]; then tmux -u -S "$tsock" "$@"; else tmux -u "$@"; fi; }
+_tmux_live_pid=
+check_tmux_pane() {
+  [ "$mode" = tmux ] || return 0
+  [ -n "$tsessid" ] || return 1
+  _ti=$(tcmd display-message -p -t "$p" '#{pid} #{session_id} #{pane_id}' 2>/dev/null 9>&- | head -c 160 | tr -d '\n')
+  [ -n "$_ti" ] || return 1
+  _gpid=${_ti%% *}; _tr=${_ti#* }
+  [ "$_tr" != "$_ti" ] || return 1
+  _gsid=${_tr%% *}; _gp=${_tr#* }
+  [ "$_gp" != "$_tr" ] || return 1
+  [ -z "$tsrvpid" ] || [ "$_gpid" = "$tsrvpid" ] || return 1
+  [ "$_gsid" = "$tsessid" ] && [ "$_gp" = "$p" ] || return 1
+  _tmux_live_pid=$_gpid
+}
+front_or_exit() {
+  front
+  _frc=$?
+  [ "$_frc" -eq 0 ] && return 0
+  [ "$_frc" -eq 22 ] && exit 22
+  exit "$1"
+}
 # (Codex's gates, "cfree" and "creply:…": whether it waits is said by its
 # terminal's title, not by a session file of Claude Code's.)
 cx=
@@ -5169,7 +5512,10 @@ esac
 screen() {
   [ "$rd" -gt 0 ] || return 0
   sleep 0.7
-  if [ "$mode" = tmux ]; then s=$(tmux -u capture-pane -p -t "$p" 2>/dev/null 9>&-) || exit 8
+  if [ "$mode" = tmux ]; then
+    check_tmux_pane || exit 22
+    s=$(tcmd capture-pane -p -t "$p" 2>/dev/null 9>&-) || exit 8
+    check_tmux_pane || exit 22
   elif [ "$kind" = agy ]; then s=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source recent --lines 60 2>/dev/null 9>&- || HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || exit 8
   else s=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || exit 8; fi
   printf '%s\n' "$s" | awk -v n="$rd" '{ a[NR] = $0 } NF { last = NR } END { for (i = last - n + 1; i <= last; i++) if (i > 0) print a[i] }'
@@ -5179,7 +5525,10 @@ screen() {
 owner() {
   os= or=0
   # (A read that failed is no screen, whatever it printed: os empty — review561.)
-  if [ "$mode" = tmux ]; then os=$(tmux -u capture-pane -p -t "$p" 2>/dev/null 9>&-) || { os=; o=none; return 0; }
+  if [ "$mode" = tmux ]; then
+    check_tmux_pane || exit 22
+    os=$(tcmd capture-pane -p -t "$p" 2>/dev/null 9>&-) || { os=; o=none; return 0; }
+    check_tmux_pane || exit 22
   else os=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || { os=; o=none; return 0; }; fi
   or=1
   if [ "$1" = 1 ] && [ "${cmd1:-}" = '!' ] && [ -n "${f:-}" ] && [ -f "$f" ]; then
@@ -5198,7 +5547,7 @@ owner() {
 owned() {
   [ "$kind" = claude ] && [ -z "$cx" ] || return 0
   case $gate in free|enter|idle|stop|box:*) ;; *) return 0;; esac
-  if [ "$2" = 1 ]; then front || exit 16; fi
+  if [ "$2" = 1 ]; then front_or_exit 16; fi
   owner "$1"
   [ "$o" = main ] && return 0
   # (Stop: where no box is seen — a dialog of its own — Escape as ever; not
@@ -5216,7 +5565,7 @@ owned() {
 }
 b=corral-send-$$ typing=0 partdir=
 f=$(mktemp) || exit 4
-trap 'rm -f "$f"; [ -n "${lk:-}" ] && rm -f "$lk"; [ -n "$partdir" ] && rm -rf "$partdir"; [ "$mode" = tmux ] && tmux delete-buffer -b "$b" 2>/dev/null 9>&-' EXIT
+trap 'rm -f "$f"; [ -n "${lk:-}" ] && rm -f "$lk"; [ -n "$partdir" ] && rm -rf "$partdir"; [ "$mode" = tmux ] && tcmd delete-buffer -b "$b" 2>/dev/null 9>&-' EXIT
 trap '[ "$typing" = 1 ] && exit 6; exit 4' HUP INT TERM
 if [ "$len" != keys ]; then cat >"$f" || exit 4; fi
 _lname="corral-send-$(printf '%s' "$mode-$p" | tr -c 'A-Za-z0-9-' _)"
@@ -5287,6 +5636,7 @@ if [ -n "$parts" ]; then
 fi
 ` + codexFdsSh + agyFdsSh + devinFdsSh + claudeConfigDirSh + `
 front() {
+  if [ "$mode" = tmux ]; then check_tmux_pane || return 22; fi
   stat=$(tr '\n' ' ' <"/proc/$pid/stat" 2>/dev/null) || return 1
   rest=${stat##*) }
   [ "$(printf '%s' "$rest" | cut -d' ' -f20)" = "$start" ] || return 1
@@ -5295,8 +5645,21 @@ front() {
   if [ "$mode" = tmux ]; then k=TMUX_PANE; else k=HERDR_PANE_ID; fi
   _evnl='
 '
-  _ev=$(tr '\0\n' '\n\001' <"/proc/$pid/environ" 2>/dev/null | grep -E "^($k|CLAUDE_CONFIG_DIR)=")
+  _ev=$(tr '\0\n' '\n\001' <"/proc/$pid/environ" 2>/dev/null | grep -E "^($k|TMUX|CLAUDE_CONFIG_DIR)=")
   case "$_evnl$_ev$_evnl" in *"$_evnl$k=$p$_evnl"*) ;; *) return 1;; esac
+  if [ "$mode" = tmux ]; then
+    case "$_evnl$_ev$_evnl" in
+    *"${_evnl}TMUX="*)
+      _tval="$_evnl$_ev$_evnl"
+      _tval=${_tval#*"${_evnl}TMUX="}
+      _tval=${_tval%%"$_evnl"*}
+      _trest=${_tval#*,}
+      if [ "$_trest" != "$_tval" ]; then
+        _tsrv=${_trest%%,*}
+        [ -z "$_tsrv" ] || [ "$_tsrv" = "$_tmux_live_pid" ] || return 1
+      fi ;;
+    esac
+  fi
   if [ -z "${clcfg:-}" ]; then
     clcfg="$HOME/.claude"
     case "$_evnl$_ev$_evnl" in
@@ -5428,11 +5791,11 @@ front() {
     [ "$(printf '%s' "$c" | grep -o '"sessionId" *: *"[0-9a-fA-F-]*"' | head -n 1 | sed 's/.*"\([0-9a-fA-F-]*\)"$/\1/')" = "$sid" ] || return 1
   fi
   if [ "$mode" = tmux ]; then
-    tty=$(tmux -u display-message -p -t "$p" '#{pane_tty}' 2>/dev/null 9>&-)
+    tty=$(tcmd display-message -p -t "$p" '#{pane_tty}' 2>/dev/null 9>&-)
     [ -n "$tty" ] && [ "$(readlink "/proc/$pid/fd/0" 2>/dev/null)" = "$tty" ] || return 1
   fi
 }
-front || exit 3
+front_or_exit 3
 # The gate, by what Claude Code's session file says: a message not while it
 # waits (for an answer, or with a dialog open: the message's Enter would go
 # there), exit 9; an answer only while it waits for one (exit 9) and the
@@ -5443,7 +5806,10 @@ waiting() {
   if [ -n "$oc" ]; then
     # (Not read: "title-unread", which no text goes by, as Codex's.)
     st=title-unread wf=
-    if [ "$mode" = tmux ]; then ocs=$(tmux -u capture-pane -p -t "$p" 2>/dev/null 9>&-) || return 0
+    if [ "$mode" = tmux ]; then
+      check_tmux_pane || exit 22
+      ocs=$(tcmd capture-pane -p -t "$p" 2>/dev/null 9>&-) || return 0
+      check_tmux_pane || exit 22
     else ocs=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || return 0; fi
     [ -n "$ocs" ] || return 0
     # (Its input there and as the gateway saw it: idle; there and changed:
@@ -5458,7 +5824,10 @@ waiting() {
   fi
   if [ -n "$agy" ]; then
     st=title-unread wf=
-    if [ "$mode" = tmux ]; then ags=$(tmux -u capture-pane -p -t "$p" 2>/dev/null 9>&-) || return 0
+    if [ "$mode" = tmux ]; then
+      check_tmux_pane || exit 22
+      ags=$(tcmd capture-pane -p -t "$p" 2>/dev/null 9>&-) || return 0
+      check_tmux_pane || exit 22
     else ags=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source recent --lines 60 2>/dev/null 9>&- || HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || return 0; fi
     [ -n "$ags" ] || return 0
     box=$(printf '%s\n' "$ags" | AGYBOXPIPE 2>/dev/null)
@@ -5479,7 +5848,10 @@ waiting() {
   fi
   if [ -n "$dv" ]; then
     st=title-unread wf=
-    if [ "$mode" = tmux ]; then dvs=$(tmux -u capture-pane -p -t "$p" 2>/dev/null 9>&-) || return 0
+    if [ "$mode" = tmux ]; then
+      check_tmux_pane || exit 22
+      dvs=$(tcmd capture-pane -p -t "$p" 2>/dev/null 9>&-) || return 0
+      check_tmux_pane || exit 22
     elif [ "$dv" = reply ]; then dvs=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || return 0
     else dvs=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source recent --lines 60 2>/dev/null 9>&- || HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || return 0; fi
     [ -n "$dvs" ] || return 0
@@ -5506,7 +5878,9 @@ waiting() {
     # which neither a message nor an answer goes by — a status no session
     # file of Claude Code's can say, its letters only being read.)
     st=title-unread wf=
-    if [ "$mode" = tmux ]; then t=$(tmux -u display-message -p -t "$p" '#{pane_title}' 2>/dev/null 9>&-) || return 0
+    if [ "$mode" = tmux ]; then
+      check_tmux_pane || exit 22
+      t=$(tcmd display-message -p -t "$p" '#{pane_title}' 2>/dev/null 9>&-) || return 0
     else
       j=$(HERDR_SOCKET_PATH=$sock herdr pane get "$p" 2>/dev/null 9>&-) || return 0
       printf '%s' "$j" | grep -q '"terminal_title" *: *"' || return 0
@@ -5530,7 +5904,7 @@ gate_enter() {
   # not to be seen and the screen holds a list of commands — nothing else
   # of Claude Code's is ever answered this way.
   if [ "$kind" = claude ] && [ -z "$cx" ] && [ "$gate" = free ] && [ "$cmd1" = / ]; then
-    front || exit 16
+    front_or_exit 16
     waiting
     case $st:$wf in
       title-unread:*|waiting:*)
@@ -5540,7 +5914,10 @@ gate_enter() {
     owner 1
     if [ "$o" = none ] && [ -n "$os" ] &&
       printf '%s\n' "$os" | awk 'PALETTEAWK'; then
-      if [ "$mode" = tmux ]; then tmux send-keys -t "$p" Escape 9>&- || exit 6
+      if [ "$mode" = tmux ]; then
+        check_tmux_pane || exit 22
+        if [ -n "$tsock" ]; then tmux -S "$tsock" send-keys -t "$p" Escape 9>&- || exit 6
+        else tmux send-keys -t "$p" Escape 9>&- || exit 6; fi
       else HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" esc >/dev/null 2>&1 9>&- || exit 6; fi
       sleep 0.3
     fi
@@ -5565,7 +5942,10 @@ gate_enter() {
 # still there, exit 18. Its box read as the box: gate reads it.
 cc= b0= b1=
 boxread() {
-  if [ "$mode" = tmux ]; then bs=$(tmux -u capture-pane -p -t "$p" 2>/dev/null 9>&-) || return 1
+  if [ "$mode" = tmux ]; then
+    check_tmux_pane || exit 22
+    bs=$(tcmd capture-pane -p -t "$p" 2>/dev/null 9>&-) || return 1
+    check_tmux_pane || exit 22
   else bs=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || return 1; fi
   if [ "${cmd1:-}" = '!' ]; then
     bx=$(printf '%s\n' "$bs" | awk -v bang=1 'BOXAWK')
@@ -5625,7 +6005,10 @@ taken() {
     done
     [ "$k" = 2 ] && exit 18
     gate_enter
-    if [ "$mode" = tmux ]; then tmux send-keys -t "$p" Enter 9>&- || exit 18
+    if [ "$mode" = tmux ]; then
+      check_tmux_pane || exit 22
+      if [ -n "$tsock" ]; then tmux -S "$tsock" send-keys -t "$p" Enter 9>&- || exit 18
+      else tmux send-keys -t "$p" Enter 9>&- || exit 18; fi
     else HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" enter >/dev/null 2>&1 9>&- || exit 18; fi
   done
 }
@@ -5643,14 +6026,21 @@ if [ -n "$gate" ]; then
     [ "$st" = waiting ] && exit 9
     command -v sha256sum >/dev/null 2>&1 || exit 11
     # (Read first, on its own: a read that failed is no screen — review572.)
-    if [ "$mode" = tmux ]; then bs=$(tmux -u capture-pane -p -t "$p" 2>/dev/null 9>&-) || exit 10
+    if [ "$mode" = tmux ]; then
+      check_tmux_pane || exit 22
+      bs=$(tcmd capture-pane -p -t "$p" 2>/dev/null 9>&-) || exit 10
+      check_tmux_pane || exit 22
     else bs=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || exit 10; fi
     d=$(printf '%s\n' "$bs" | awk 'BOXAWK' | sha256sum)
     [ "${d%% *}" = "${gate#box:}" ] || exit 10 ;;
   screen:*)
     [ "$st" = waiting ] && exit 9; [ "$st" = title-unread ] && exit 11
     command -v sha256sum >/dev/null 2>&1 || exit 11
-    if [ "$mode" = tmux ]; then d=$(tmux -u capture-pane -p -t "$p" 2>/dev/null 9>&- | STEADYSCREEN | sha256sum)
+    if [ "$mode" = tmux ]; then
+      check_tmux_pane || exit 22
+      bs=$(tcmd capture-pane -p -t "$p" 2>/dev/null 9>&-) || exit 10
+      check_tmux_pane || exit 22
+      d=$(printf '%s\n' "$bs" | STEADYSCREEN | sha256sum)
     else d=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&- | STEADYSCREEN | sha256sum); fi
     [ "${d%% *}" = "${gate#screen:}" ] || exit 10 ;;
   idle) [ "$st" = idle ] || exit 12 ;;
@@ -5666,7 +6056,11 @@ if [ -n "$gate" ]; then
     [ -n "$os" ] && [ "$o" = none ] || exit 9
     case $gate in panel:*)
       command -v sha256sum >/dev/null 2>&1 || exit 11
-      if [ "$mode" = tmux ]; then d=$(tmux -u capture-pane -p -e -t "$p" 2>/dev/null | PANELDIGEST)
+      if [ "$mode" = tmux ]; then
+        check_tmux_pane || exit 22
+        bs=$(tcmd capture-pane -p -e -t "$p" 2>/dev/null 9>&-) || exit 10
+        check_tmux_pane || exit 22
+        d=$(printf '%s\n' "$bs" | PANELDIGEST)
       else d=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible --format ansi 2>/dev/null | PANELDIGEST); fi
       [ "${d%% *}" = "${gate#panel:}" ] || exit 10 ;;
     esac ;;
@@ -5678,7 +6072,10 @@ if [ -n "$gate" ]; then
     command -v sha256sum >/dev/null 2>&1 || exit 11
     # (Read first, on its own: a read that failed names no screen, whatever came of it.)
     lk=$(mktemp) || exit 10
-    if [ "$mode" = tmux ]; then tmux -u capture-pane -p -e -t "$p" >"$lk" 2>/dev/null || { rm -f "$lk"; exit 10; }
+    if [ "$mode" = tmux ]; then
+      check_tmux_pane || { rm -f "$lk"; exit 22; }
+      tcmd capture-pane -p -e -t "$p" >"$lk" 2>/dev/null || { rm -f "$lk"; exit 10; }
+      check_tmux_pane || { rm -f "$lk"; exit 22; }
     elif [ "$kind" = agy ]; then { HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source recent --lines 60 --format ansi >"$lk" 2>/dev/null || HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible --format ansi >"$lk" 2>/dev/null; } || { rm -f "$lk"; exit 10; }
     else HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible --format ansi >"$lk" 2>/dev/null || { rm -f "$lk"; exit 10; }; fi
     [ -s "$lk" ] || { rm -f "$lk"; exit 10; }
@@ -5687,7 +6084,10 @@ if [ -n "$gate" ]; then
   rawlook:*)
     command -v sha256sum >/dev/null 2>&1 || exit 11
     lk=$(mktemp) || exit 10
-    if [ "$mode" = tmux ]; then tmux -u capture-pane -p -e -t "$p" >"$lk" 2>/dev/null || { rm -f "$lk"; exit 10; }
+    if [ "$mode" = tmux ]; then
+      check_tmux_pane || { rm -f "$lk"; exit 22; }
+      tcmd capture-pane -p -e -t "$p" >"$lk" 2>/dev/null || { rm -f "$lk"; exit 10; }
+      check_tmux_pane || { rm -f "$lk"; exit 22; }
     else HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible --format ansi >"$lk" 2>/dev/null || { rm -f "$lk"; exit 10; }; fi
     [ -s "$lk" ] || { rm -f "$lk"; exit 10; }
     d=$(cat "$lk" | RAWLOOKDIGEST); rm -f "$lk"; lk=
@@ -5696,7 +6096,11 @@ if [ -n "$gate" ]; then
     [ "$st" = waiting ] || exit 9
     case $wf in "permission prompt"|"input needed"|"sandbox request"|"worker request"|plan) ;; *) exit 9;; esac
     command -v sha256sum >/dev/null 2>&1 || exit 11
-    if [ "$mode" = tmux ]; then d=$(tmux -u capture-pane -p -t "$p" 2>/dev/null 9>&- | STEADYSCREEN | sha256sum)
+    if [ "$mode" = tmux ]; then
+      check_tmux_pane || exit 22
+      bs=$(tcmd capture-pane -p -t "$p" 2>/dev/null 9>&-) || exit 10
+      check_tmux_pane || exit 22
+      d=$(printf '%s\n' "$bs" | STEADYSCREEN | sha256sum)
     else d=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&- | STEADYSCREEN | sha256sum); fi
     [ "${d%% *}" = "${gate#reply:}" ] || exit 10 ;;
   card:*)
@@ -5706,7 +6110,10 @@ if [ -n "$gate" ]; then
     # read that failed says so to the awk, which then takes no region.)
     [ "$st" = waiting ] && exit 9
     command -v sha256sum >/dev/null 2>&1 || exit 11
-    if [ "$mode" = tmux ]; then d=$({ tmux -u capture-pane -p -e -t "$p" 2>/dev/null 9>&- || printf '\n\001corral: unread\n'; } | tr -d '\000' | awk 'CARDAWK' | sha256sum)
+    if [ "$mode" = tmux ]; then
+      check_tmux_pane || exit 22
+      d=$({ tcmd capture-pane -p -e -t "$p" 2>/dev/null 9>&- || printf '\n\001corral: unread\n'; } | tr -d '\000' | awk 'CARDAWK' | sha256sum)
+      check_tmux_pane || exit 22
     else d=$({ HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible --format ansi 2>/dev/null 9>&- || printf '\n\001corral: unread\n'; } | tr -d '\000' | awk 'CARDAWK' | sha256sum); fi
     [ "${d%% *}" = "${gate#card:}" ] || exit 10 ;;
   *) exit 4 ;;
@@ -5720,17 +6127,20 @@ dv_check_enter() {
   _dv_saved_k=$k
   case $dvwant in ''|*[!0-9a-f]*) exit 20;; esac
   if [ "$dv_moved" = 1 ]; then sleep 0.15; fi
-  front || exit 3
+  front_or_exit 3
   k=$_dv_saved_k
-  if [ "$mode" = tmux ]; then dvs=$(tmux -u capture-pane -p -t "$p" 2>/dev/null 9>&-) || exit 20
+  if [ "$mode" = tmux ]; then
+    check_tmux_pane || exit 22
+    dvs=$(tcmd capture-pane -p -t "$p" 2>/dev/null 9>&-) || exit 20
+    check_tmux_pane || exit 22
   else dvs=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || exit 20; fi
   [ -n "$dvs" ] || exit 20
   printf '%s\n' "$dvs" | DVSELPIPE 2>/dev/null || exit 20
 }
 if [ "$mode" = tmux ]; then
-  [ "$(tmux -u display-message -p -t "$p" '#{session_name}' 2>/dev/null 9>&-)" = "$sess" ] || exit 3
+  check_tmux_pane || exit 22
   if [ "$len" = keys ]; then
-    front || exit 3
+    front_or_exit 3
     [ $# -gt 0 ] && typing=1
     dv_moved=0
     for k in "$@"; do
@@ -5738,7 +6148,9 @@ if [ "$mode" = tmux ]; then
         sleep 0.3
       else
         if [ "$dv" = reply ] && { [ "$k" = Enter ] || [ "$k" = enter ]; }; then dv_check_enter; fi
-        tmux send-keys -t "$p" "$k" 9>&- || exit 6
+        check_tmux_pane || exit 22
+        if [ -n "$tsock" ]; then tmux -S "$tsock" send-keys -t "$p" "$k" 9>&- || exit 6
+        else tmux send-keys -t "$p" "$k" 9>&- || exit 6; fi
         dv_moved=1
       fi
     done
@@ -5746,28 +6158,40 @@ if [ "$mode" = tmux ]; then
     exit 0
   fi
   if [ -n "$parts" ]; then
-    front || exit 3
+    front_or_exit 3
     typing=1 k=0
     while [ "$k" -lt "$np" ]; do
       k=$((k + 1))
-      tmux load-buffer -b "$b" "$partdir/$k" 9>&- || exit 6
-      tmux paste-buffer -p -r -d -b "$b" -t "$p" 9>&- || exit 6
+      check_tmux_pane || exit 22
+      tcmd load-buffer -b "$b" "$partdir/$k" 9>&- || exit 6
+      check_tmux_pane || exit 22
+      tcmd paste-buffer -p -r -d -b "$b" -t "$p" 9>&- || exit 6
       sleep 0.3
     done
   else
-  tmux load-buffer -b "$b" "$f" 9>&- || exit 4
-  front || exit 3
+  check_tmux_pane || exit 22
+  tcmd load-buffer -b "$b" "$f" 9>&- || exit 4
+  front_or_exit 3
   boxbefore
+  check_tmux_pane || exit 22
   typing=1
-  tmux paste-buffer -p -r -d -b "$b" -t "$p" 9>&- || exit 6
+  tcmd paste-buffer -p -r -d -b "$b" -t "$p" 9>&- || exit 6
   sleep 0.3
   fi
   if [ -n "$noenter" ]; then screen; exit 0; fi
   pasted
   gate_enter
-  if [ -n "$tabsend" ]; then tmux send-keys -t "$p" Tab 9>&- || exit 5
-  elif [ -n "$altmsend" ]; then tmux send-keys -t "$p" M-m 9>&- || exit 5
-  else tmux send-keys -t "$p" Enter 9>&- || exit 5; fi
+  check_tmux_pane || exit 22
+  if [ -n "$tabsend" ]; then
+    if [ -n "$tsock" ]; then tmux -S "$tsock" send-keys -t "$p" Tab 9>&- || exit 5
+    else tmux send-keys -t "$p" Tab 9>&- || exit 5; fi
+  elif [ -n "$altmsend" ]; then
+    if [ -n "$tsock" ]; then tmux -S "$tsock" send-keys -t "$p" M-m 9>&- || exit 5
+    else tmux send-keys -t "$p" M-m 9>&- || exit 5; fi
+  else
+    if [ -n "$tsock" ]; then tmux -S "$tsock" send-keys -t "$p" Enter 9>&- || exit 5
+    else tmux send-keys -t "$p" Enter 9>&- || exit 5; fi
+  fi
   taken
   screen
 else
@@ -6318,6 +6742,12 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		if reason == "agent_changed" {
 			s.convoRelocNow(sess, b.Pane)
 		}
+		if reason == "pane_moved" || reason == "pane_not_in_session" {
+			s.revokeTmuxPaneState(sess, b.Pane)
+			if sess.CurrentPersistence() == "tmux" {
+				s.nudgeTmuxWatch(sess)
+			}
+		}
 		if outcome == "typed" && sess.CurrentPersistence() == "tmux" {
 			switch what {
 			case "send", "reply", "interrupt", "command", "mode", "panel", "card", "sent_enter", "box_draft":
@@ -6504,16 +6934,21 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		}
 		wantSID := s.herdrSocks.sid(sess.ID, b.Pane)
 		var l convoLocated
+		if sess.CurrentPersistence() == "tmux" {
+			s.ensureTmuxTarget(ctx, sess)
+		}
 		for attempt := 0; attempt < 2; attempt++ {
 			tmuxName := sess.CurrentTmuxSession()
 			boundID := sess.CurrentTmuxSessionID()
 			boundSrv, boundSock := sess.CurrentTmuxServerIdentity()
-			params := proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: tmuxName, TmuxPane: tmuxTarget}
+			params := proto.AgentLocateParams{
+				Mode:          sess.CurrentPersistence(),
+				TmuxName:      tmuxName,
+				TmuxPane:      tmuxTarget,
+				TmuxSessionID: boundID,
+				TmuxServerPID: boundSrv,
+			}
 			cmd := convoLocateCommand(sess.CurrentPersistence(), tmuxName, tmuxTarget)
-			// Decide corrald vs SSH before calling either so we never invoke both.
-			// When a tmux session_id is bound and targeting a pane, use SSH so the
-			// host checks #{pid} + #{session_id} directly (corrald gains this in Step 4).
-			skipCorrald := sess.CurrentPersistence() == "tmux" && tmuxTarget != "" && boundID != ""
 			if sess.CurrentPersistence() == "tmux" && tmuxTarget != "" {
 				cmd = convoLocateTmuxWithIdentity(tmuxName, boundID, boundSrv, boundSock, tmuxTarget)
 			}
@@ -6535,11 +6970,9 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			var out []byte
 			var err error
 			var usedCorrald bool
-			if !skipCorrald {
-				if cout, ok := s.tryCorraldLocate(ctx, sess, params); ok {
-					out = cout
-					usedCorrald = true
-				}
+			if cout, ok := s.tryCorraldLocate(ctx, sess, params); ok {
+				out = cout
+				usedCorrald = true
 			}
 			if !usedCorrald {
 				lr, err := sshx.Exec(ctx, sess.Client(), cmd, convoLocateMax, sshx.ExecOptions{Interactive: pressInteractive(what), AwaitSlot: pressSlotWait(what)})
@@ -6979,8 +7412,14 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		// backend path (corrald, tmux, SSH fallback) verifies via convo.PressMenuEnter.
 		if len(b.Keys) > 0 && (front.agent == "devin" || keysHasEnter(b.Keys)) {
 			sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
-			res, err := sshx.Exec(sctx, sess.Client(), convoScreenCommand(sess.CurrentPersistence(), b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+			res, err := sshx.Exec(sctx, sess.Client(), convoScreenForSession(sess, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 			scancel()
+			if isPaneMovedExit(err) {
+				ended.Done()
+				reason = "pane_moved"
+				writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+				return
+			}
 			if errors.Is(err, sshx.ErrBusy) {
 				ended.Done()
 				reason = "busy"
@@ -7016,8 +7455,12 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			writeError(w, status, code, msg)
 		}
 		sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
-		res, err := sshx.Exec(sctx, sess.Client(), devinColorScreenCommand(sess.CurrentPersistence(), b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		res, err := sshx.Exec(sctx, sess.Client(), devinColorScreenForSession(sess, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 		scancel()
+		if isPaneMovedExit(err) {
+			refuse(http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+			return
+		}
 		if errors.Is(err, sshx.ErrBusy) {
 			ended.Done()
 			reason = "busy"
@@ -7058,8 +7501,12 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			writeError(w, status, code, msg)
 		}
 		sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
-		res, err := sshx.Exec(sctx, sess.Client(), agyColorScreenCommand(sess.CurrentPersistence(), b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		res, err := sshx.Exec(sctx, sess.Client(), agyColorScreenForSession(sess, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 		scancel()
+		if isPaneMovedExit(err) {
+			refuse(http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+			return
+		}
 		if errors.Is(err, sshx.ErrBusy) {
 			ended.Done()
 			reason = "busy"
@@ -7093,8 +7540,14 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		// message of both, 11-15 review. Where its screen cannot be read or
 		// told, as before: the host's gate still keeps it out of an approval.)
 		sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
-		res, err := sshx.Exec(sctx, sess.Client(), convoColorScreenCommand(sess.CurrentPersistence(), b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: pressSlotWait(what)})
+		res, err := sshx.Exec(sctx, sess.Client(), convoColorScreenForSession(sess, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: pressSlotWait(what)})
 		scancel()
+		if isPaneMovedExit(err) {
+			ended.Done()
+			reason = "pane_moved"
+			writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+			return
+		}
 		if err == nil {
 			norm := strings.ReplaceAll(string(res.Out), "\r", "")
 			plain := sgr.ReplaceAllString(norm, "")
@@ -7130,8 +7583,12 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			writeError(w, status, code, msg)
 		}
 		sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
-		res, err := sshx.Exec(sctx, sess.Client(), convoColorScreenCommand(sess.CurrentPersistence(), b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		res, err := sshx.Exec(sctx, sess.Client(), convoColorScreenForSession(sess, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 		scancel()
+		if isPaneMovedExit(err) {
+			refuse(http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+			return
+		}
 		if errors.Is(err, sshx.ErrBusy) {
 			ended.Done()
 			reason = "busy"
@@ -7175,8 +7632,12 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 			writeError(w, status, code, msg)
 		}
 		sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
-		res, err := sshx.Exec(sctx, sess.Client(), convoScreenCommand(sess.CurrentPersistence(), b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		res, err := sshx.Exec(sctx, sess.Client(), convoScreenForSession(sess, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 		scancel()
+		if isPaneMovedExit(err) {
+			refuse(http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+			return
+		}
 		if errors.Is(err, sshx.ErrBusy) {
 			ended.Done()
 			reason = "busy"
@@ -7242,13 +7703,19 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	// suggestion) are none. Not read: as before.
 	inBox := false
 	if front.agent == "claude" && (what == "send" || what == "command") {
-		look := func() (string, bool) {
+		look := func() (string, bool, bool) {
 			sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
 			defer scancel()
-			res, err := sshx.Exec(sctx, sess.Client(), convoColorScreenCommand(sess.CurrentPersistence(), b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
-			return string(res.Out), err == nil
+			res, err := sshx.Exec(sctx, sess.Client(), convoColorScreenForSession(sess, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+			return string(res.Out), err == nil, isPaneMovedExit(err)
 		}
-		scr, ok := look()
+		scr, ok, moved := look()
+		if moved {
+			ended.Done()
+			reason = "pane_moved"
+			writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+			return
+		}
 		if plain := sgr.ReplaceAllString(scr, ""); ok && claudeOwner(plain, false) == "main" {
 			if ls, ok := boxDraftLines(scr); ok && len(ls) > 0 {
 				d := strings.Join(ls, " ")
@@ -7400,6 +7867,10 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		reason = "corrald_unknown_result"
 	case errors.Is(err, sshx.ErrBusy):
 		reason = "ssh_channels_busy" // (not started: nothing was typed)
+	case errors.As(err, &exitErr) && exitErr.Status == exitTmuxPaneMoved:
+		reason = "pane_moved"
+		writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+		return
 	case errors.As(err, &exitErr) && exitErr.Status == 3:
 		reason = "agent_changed"
 		writeError(w, http.StatusConflict, "agent_changed", "that pane no longer runs this agent")
@@ -7481,9 +7952,9 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 		// held till this one ends anyway.)
 		out := map[string]any{"ok": true}
 		sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
-		pcmd := convoColorScreenCommand(sess.CurrentPersistence(), b.Pane, socket)
+		pcmd := convoColorScreenForSession(sess, b.Pane, socket)
 		if front.agent == "agy" {
-			pcmd = agyColorScreenCommand(sess.CurrentPersistence(), b.Pane, socket)
+			pcmd = agyColorScreenForSession(sess, b.Pane, socket)
 		}
 		if r2, err := sshx.Exec(sctx, sess.Client(), pcmd, 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second}); err == nil {
 			text, _, _ := screenOf(r2.Out)
@@ -7534,6 +8005,37 @@ func (s *Server) apiConversationSubagent(w http.ResponseWriter, r *http.Request)
 	rev, _ := strconv.Atoi(q.Get("rev"))
 	older := q.Get("older") == "1"
 	w.Header().Set("Cache-Control", "no-store")
+	key := convoStateKey(sess, pane)
+	if sess.CurrentPersistence() == "tmux" {
+		checkPane := pane
+		if checkPane == "" {
+			if st := s.convos.peek(key); st != nil {
+				st.mu.Lock()
+				if st.bind != nil {
+					checkPane = st.bind.Pane
+				}
+				st.mu.Unlock()
+			}
+		}
+		if checkPane != "" {
+			if err := s.verifyTmuxPaneAccess(r.Context(), sess, checkPane); err != nil {
+				if errors.Is(err, errPaneForbidden) {
+					writeError(w, http.StatusForbidden, "pane_not_in_session", "pane does not belong to this tmux session")
+					return
+				}
+				if errors.Is(err, errPaneMissing) {
+					writeError(w, http.StatusConflict, "not_located", "the conversation is not read yet")
+					return
+				}
+				if errors.Is(err, sshx.ErrBusy) {
+					writeSSHChannelsBusy(w)
+					return
+				}
+				writeError(w, http.StatusBadGateway, "host_error", "the host did not answer")
+				return
+			}
+		}
+	}
 	// A recognized agent CLI running inside a background command (agy, claude,
 	// codex): its log path comes strictly from the host process scan (cmdProber),
 	// never from client input, and is read in read-only mode with its own parser.
@@ -7586,9 +8088,8 @@ func (s *Server) apiConversationSubagent(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	// (The conversation's own reading, as it stands: whose log it is.)
-	key := convoStateKey(sess, pane)
 	main := s.convos.peek(key)
-	if main == nil {
+	if main == nil || main.relocAfter.Load() != 0 {
 		writeError(w, http.StatusConflict, "not_located", "the conversation is not read yet")
 		return
 	}

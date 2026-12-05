@@ -1,0 +1,1016 @@
+package web
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ihainan/corral/internal/corrald/gw"
+	"github.com/ihainan/corral/internal/corrald/proto"
+	"github.com/ihainan/corral/internal/herdr"
+	"github.com/ihainan/corral/internal/sshx"
+	"github.com/ihainan/corral/internal/store"
+	"github.com/ihainan/corral/internal/term"
+	"github.com/ihainan/corral/internal/testutil"
+	"golang.org/x/crypto/ssh"
+)
+
+func startIsolatedTmuxForWebTest(t *testing.T) (socketName, tmuxTmpDir, tmuxBin string) {
+	t.Helper()
+	bin, err := exec.LookPath("tmux")
+	if err != nil {
+		t.Skip("tmux not installed")
+	}
+	var rb [4]byte
+	_, _ = rand.Read(rb[:])
+	socketName = "corral-test-" + hex.EncodeToString(rb[:])
+	tmpDir, err := os.MkdirTemp("", "ct-")
+	if err != nil {
+		t.Fatalf("mktemp TMUX_TMPDIR: %v", err)
+	}
+	t.Cleanup(func() {
+		cmd := exec.Command(bin, "-L", socketName, "kill-server")
+		cmd.Env = cleanTmuxEnv(tmpDir)
+		_ = cmd.Run()
+		_ = os.RemoveAll(tmpDir)
+	})
+	return socketName, tmpDir, bin
+}
+
+func cleanTmuxEnv(tmuxTmpDir string) []string {
+	env := make([]string, 0, len(os.Environ())+1)
+	for _, e := range os.Environ() {
+		if strings.HasPrefix(e, "TMUX=") || strings.HasPrefix(e, "TMUX_PANE=") || strings.HasPrefix(e, "TMUX_TMPDIR=") {
+			continue
+		}
+		env = append(env, e)
+	}
+	return append(env, "TMUX_TMPDIR="+tmuxTmpDir)
+}
+
+func runIsolatedTmuxWeb(t *testing.T, tmuxBin, socketName, tmpDir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command(tmuxBin, append([]string{"-L", socketName}, args...)...)
+	cmd.Env = cleanTmuxEnv(tmpDir)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("tmux %v failed: %v (%s)", args, err, strings.TrimSpace(string(out)))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func waitForWebPaneProc(t *testing.T, paneTTY, home, sid string) (int64, int64) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		entries, _ := os.ReadDir("/proc")
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			pid, err := strconv.ParseInt(e.Name(), 10, 64)
+			if err != nil || pid <= 1 {
+				continue
+			}
+			tty, err := os.Readlink(filepath.Join("/proc", e.Name(), "fd", "0"))
+			if err != nil || tty != paneTTY {
+				continue
+			}
+			statBytes, err := os.ReadFile(filepath.Join("/proc", e.Name(), "stat"))
+			if err != nil {
+				continue
+			}
+			s := string(statBytes)
+			idx := strings.LastIndex(s, ") ")
+			if idx < 0 {
+				continue
+			}
+			fields := strings.Fields(s[idx+2:])
+			if len(fields) < 20 || fields[2] != fields[5] {
+				continue
+			}
+			start, err := strconv.ParseInt(fields[19], 10, 64)
+			if err != nil || start <= 0 {
+				continue
+			}
+			sessDir := filepath.Join(home, ".claude", "sessions")
+			if err := os.MkdirAll(sessDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			sessJSON := fmt.Sprintf(`{"sessionId":%q,"procStart":%d,"status":"idle"}`, sid, start)
+			if err := os.WriteFile(filepath.Join(sessDir, strconv.FormatInt(pid, 10)+".json"), []byte(sessJSON), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return pid, start
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("foreground process on %s not found in /proc", paneTTY)
+	return 0, 0
+}
+
+func runShellWithEnv(t *testing.T, cmdStr, stdin string, env []string) (string, int) {
+	t.Helper()
+	c := exec.Command("sh", "-c", cmdStr)
+	c.Env = env
+	if stdin != "" {
+		c.Stdin = strings.NewReader(stdin)
+	}
+	out, err := c.CombinedOutput()
+	if err == nil {
+		return string(out), 0
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return string(out), ee.ExitCode()
+	}
+	t.Fatalf("unexpected shell err: %v (%s)", err, string(out))
+	return "", -1
+}
+
+// TestTmuxStep2RealTmuxSendScreenAndOwnership exercises real isolated tmux
+// servers (`tmux -L corral-test-<rand>`, cleaned up via kill-server) to verify:
+//   - sending to an INACTIVE pane succeeds without mutating active pane focus
+//   - external `tmux rename-session` followed by send still succeeds (immutable session_id)
+//   - screen reads (interactive, joined, notification) succeed while owned
+//   - moving the pane via `move-pane` / `break-pane` rejects send, all screen
+//     reads, and rewind checks with exit 22 / exit 38 and zero leaked bytes
+//   - restarting the tmux server (server PID changes, $0/%0 reused) rejects all ops
+func TestTmuxStep2RealTmuxSendScreenAndOwnership(t *testing.T) {
+	if _, err := os.Stat("/proc/self/stat"); err != nil {
+		t.Skip("no /proc")
+	}
+	socketName, tmpDir, tmuxBin := startIsolatedTmuxForWebTest(t)
+	home := t.TempDir()
+	xdgDir := t.TempDir()
+	shTmp := t.TempDir()
+	const sid = "11111111-2222-4333-8444-555555555555"
+
+	runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "new-session", "-d", "-s", "work", "-x", "80", "-y", "24", "sleep 60")
+	// Inactive pane %1 running `cat` (keeps foreground process & echoes typed keys).
+	pane1 := runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "split-window", "-d", "-t", "work", "-P", "-F", "#{pane_id}", "cat")
+	runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "new-session", "-d", "-s", "other", "-x", "80", "-y", "24", "sleep 60")
+
+	pane0 := runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "display-message", "-p", "-t", "work", "#{pane_id}")
+	meta := runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "display-message", "-p", "-t", pane1, "#{socket_path} #{pid} #{session_id} #{pane_id} #{pane_pid} #{pane_tty}")
+	f := strings.Fields(meta)
+	if len(f) < 6 {
+		t.Fatalf("unexpected pane1 meta: %q", meta)
+	}
+	sockPath, srvPID, sessID, pane1PID, pane1TTY := f[0], f[1], f[2], f[4], f[5]
+	otherSessID := runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "display-message", "-p", "-t", "other", "#{session_id}")
+
+	pid, start := waitForWebPaneProc(t, pane1TTY, home, sid)
+	tid := tmuxTargetID{SessionID: sessID, ServerPID: srvPID, SocketPath: sockPath}
+	baseEnv := append(cleanTmuxEnv(tmpDir), "HOME="+home, "XDG_RUNTIME_DIR="+xdgDir, "TMPDIR="+shTmp)
+
+	// 1. Send keys to INACTIVE pane %1 via convoGatedWithTmux -> exit 0, active pane unchanged.
+	sendCmd := convoGatedWithTmux("", "tmux", "work", pane1, "", pid, start, sid, "keys", []string{"h", "i"}, 0, tid)
+	if out, code := runShellWithEnv(t, sendCmd, "", baseEnv); code != 0 {
+		t.Fatalf("inactive pane convoGatedWithTmux failed: code=%d out=%q", code, out)
+	}
+	if activeNow := runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "display-message", "-p", "-t", sessID, "#{pane_id}"); activeNow != pane0 {
+		t.Fatalf("active pane mutated: got %s, want %s", activeNow, pane0)
+	}
+
+	// 2. External rename-session -> send using immutable SessionID STILL succeeds!
+	runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "rename-session", "-t", sessID, "work-renamed")
+	sendAfterRename := convoGatedWithTmux("", "tmux", "work", pane1, "", pid, start, sid, "keys", []string{"!"}, 0, tid)
+	if out, code := runShellWithEnv(t, sendAfterRename, "", baseEnv); code != 0 {
+		t.Fatalf("send after rename-session failed: code=%d out=%q", code, out)
+	}
+
+	// 3. Interactive, joined, notification screen reads & rewind pane query succeed while owned.
+	for name, cmdStr := range map[string]string{
+		"screen":        convoScreenCommandWithTmux("tmux", pane1, "", tid),
+		"screen_joined": convoScreenJoinedCommandWithTmux("tmux", pane1, "", tid),
+		"notify_screen": tmuxReadPaneScreenCommand(sessID, srvPID, sockPath, pane1),
+		"rewind_pane":   "sh -c " + sshx.QuoteShell(claudeRewindTmuxPaneShWithIdentity(pane1, tid)),
+	} {
+		if out, code := runShellWithEnv(t, cmdStr, "", baseEnv); code != 0 {
+			t.Fatalf("%s before move failed: code=%d out=%q", name, code, out)
+		}
+	}
+
+	// 4. Move pane1 to "other" session via move-pane -> send, all screen reads,
+	//    and rewind checks MUST be rejected with exit 22 (rewind: exit 38) and 0 leaked bytes!
+	runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "move-pane", "-d", "-s", pane1, "-t", otherSessID)
+
+	if out, code := runShellWithEnv(t, sendAfterRename, "", baseEnv); code != exitTmuxPaneMoved {
+		t.Fatalf("send after move-pane exited %d, want %d (out=%q)", code, exitTmuxPaneMoved, out)
+	}
+	for name, cmdStr := range map[string]string{
+		"screen":        convoScreenCommandWithTmux("tmux", pane1, "", tid),
+		"screen_joined": convoScreenJoinedCommandWithTmux("tmux", pane1, "", tid),
+		"notify_screen": tmuxReadPaneScreenCommand(sessID, srvPID, sockPath, pane1),
+	} {
+		out, code := runShellWithEnv(t, cmdStr, "", baseEnv)
+		if code != exitTmuxPaneMoved {
+			t.Fatalf("%s after move-pane exited %d, want %d (out=%q)", name, code, exitTmuxPaneMoved, out)
+		}
+		if strings.TrimSpace(out) != "" {
+			t.Fatalf("%s after move-pane leaked output: %q", name, out)
+		}
+	}
+	if out, code := runShellWithEnv(t, "sh -c "+sshx.QuoteShell(claudeRewindTmuxPaneShWithIdentity(pane1, tid)), "", baseEnv); code != 38 {
+		t.Fatalf("rewind pane query after move-pane exited %d, want 38 (out=%q)", code, out)
+	}
+	if out, code := runShellWithEnv(t, "sh -c "+sshx.QuoteShell(claudeRewindCheckShWithTmux("tmux", pane1, "", pane1PID, pid, start, sid, tid)), "", baseEnv); code != 38 {
+		t.Fatalf("rewind check after move-pane exited %d, want 38 (out=%q)", code, out)
+	}
+
+	// 5. Server restart on the SAME socket: kill-server and start a brand-new server
+	//    so $0 and %0 are reused with a DIFFERENT server #{pid}. Bound old ServerPID MUST reject!
+	runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "kill-server")
+	runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "new-session", "-d", "-s", "work", "-x", "80", "-y", "24", "sleep 60")
+	restartedMeta := runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "display-message", "-p", "-t", "work", "#{socket_path} #{pid} #{session_id} #{pane_id}")
+	rf := strings.Fields(restartedMeta)
+	if len(rf) < 4 || rf[1] == srvPID {
+		t.Fatalf("restarted server meta unexpected (old pid=%s): %q", srvPID, restartedMeta)
+	}
+	staleTarget := tmuxTargetID{SessionID: rf[2], ServerPID: srvPID, SocketPath: rf[0]}
+	if out, code := runShellWithEnv(t, convoScreenCommandWithTmux("tmux", rf[3], "", staleTarget), "", baseEnv); code != exitTmuxPaneMoved || strings.TrimSpace(out) != "" {
+		t.Fatalf("screen after server restart: code=%d out=%q, want 22 and empty", code, out)
+	}
+	if out, code := runShellWithEnv(t, tmuxReadPaneScreenCommand(rf[2], srvPID, rf[0], rf[3]), "", baseEnv); code != exitTmuxPaneMoved || strings.TrimSpace(out) != "" {
+		t.Fatalf("notify screen after server restart: code=%d out=%q, want 22 and empty", code, out)
+	}
+	if out, code := runShellWithEnv(t, convoGatedWithTmux("", "tmux", "work", rf[3], "", pid, start, sid, "keys", []string{"x"}, 0, staleTarget), "", baseEnv); code != exitTmuxPaneMoved {
+		t.Fatalf("send after server restart: code=%d out=%q, want 22", code, out)
+	}
+	if out, code := runShellWithEnv(t, "sh -c "+sshx.QuoteShell(claudeRewindTmuxPaneShWithIdentity(rf[3], staleTarget)), "", baseEnv); code != 38 {
+		t.Fatalf("rewind after server restart: code=%d out=%q, want 38", code, out)
+	}
+}
+
+// TestTmuxStep2MultiKeyStopsWhenPaneMovedMidSequence verifies that BOTH
+// convoGatedWithTmux and claudeRewindPressShWithTmux re-verify tmux ownership
+// immediately before EVERY key in a multi-key sequence and stop without sending
+// key 2 if the pane moves to another session after key 1.
+func TestTmuxStep2MultiKeyStopsWhenPaneMovedMidSequence(t *testing.T) {
+	if _, err := os.Stat("/proc/self/stat"); err != nil {
+		t.Skip("no /proc")
+	}
+	const sid = "33333333-4444-4555-8666-777777777777"
+	tid := tmuxTargetID{SessionID: "$0", ServerPID: "504"}
+
+	t.Run("convoGated_multi_key", func(t *testing.T) {
+		binDir := t.TempDir()
+		home := t.TempDir()
+		keyLog := filepath.Join(t.TempDir(), "keys.log")
+		movedFlag := filepath.Join(t.TempDir(), "moved")
+
+		// Spawn a real sleeping child with clean tmux env and fake Claude session file.
+		proc := exec.Command("sleep", "30")
+		proc.Env = append(cleanTmuxEnv(t.TempDir()), "TMUX=/tmp/tmux-1000/default,504,0", "TMUX_PANE=%1")
+		if err := proc.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = proc.Process.Kill()
+			_ = proc.Wait()
+		})
+		pid := int64(proc.Process.Pid)
+		statBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := string(statBytes)
+		fields := strings.Fields(s[strings.LastIndex(s, ") ")+2:])
+		start, _ := strconv.ParseInt(fields[19], 10, 64)
+		ttyPath, _ := os.Readlink(fmt.Sprintf("/proc/%d/fd/0", pid))
+		sessDir := filepath.Join(home, ".claude", "sessions")
+		_ = os.MkdirAll(sessDir, 0o755)
+		_ = os.WriteFile(filepath.Join(sessDir, fmt.Sprintf("%d.json", pid)), []byte(fmt.Sprintf(`{"sessionId":%q,"procStart":%d,"status":"idle"}`, sid, start)), 0o644)
+
+		tmuxStub := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = -u ]; then shift; fi
+case "$1" in
+  display-message)
+    case "$*" in
+      *pane_tty*) printf '%%s\n' %q ;;
+      *session_id*)
+        if [ -f %q ]; then printf '%%s\n' '504 $9 %%1'; else printf '%%s\n' '504 $0 %%1'; fi ;;
+    esac
+    exit 0 ;;
+  send-keys)
+    printf '%%s\n' "$*" >> %q
+    printf moved > %q
+    exit 0 ;;
+esac
+exit 0
+`, ttyPath, movedFlag, keyLog, movedFlag)
+		if err := os.WriteFile(filepath.Join(binDir, "tmux"), []byte(tmuxStub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// Use gate "enter" and patch foreground check via fake stat only if pgrp!=tpgid.
+		// If sleep is not foreground on this test runner's tty, fall back to selfPID which
+		// always has a valid stat; verify pgrp==tpgid first.
+		if fields[2] != fields[5] {
+			t.Skip("child process is not foreground on test tty")
+		}
+		cmd := convoGatedWithTmux("", "tmux", "work", "%1", "", pid, start, sid, "keys", []string{"Up", "Down", "Enter"}, 0, tid)
+		env := append(cleanTmuxEnv(t.TempDir()), "PATH="+binDir+":"+os.Getenv("PATH"), "HOME="+home, "XDG_RUNTIME_DIR="+t.TempDir(), "TMPDIR="+t.TempDir())
+		_, code := runShellWithEnv(t, cmd, "", env)
+		if code != exitTmuxPaneMoved {
+			t.Fatalf("expected exit %d when pane moved between keys, got %d", exitTmuxPaneMoved, code)
+		}
+		loggedBytes, _ := os.ReadFile(keyLog)
+		lines := strings.Split(strings.TrimSpace(string(loggedBytes)), "\n")
+		if len(lines) != 1 || !strings.Contains(lines[0], "Up") {
+			t.Fatalf("expected only 1st key 'Up' before move, got: %q", string(loggedBytes))
+		}
+	})
+
+	t.Run("rewind_press_multi_key", func(t *testing.T) {
+		const pid = int64(4242)
+		const start = int64(987654)
+		binDir, homeDir, fakeProc, _ := setupFakeRewindHost(t, pid, start, sid, "%1", "")
+		keyLog := filepath.Join(t.TempDir(), "keys.log")
+		movedFlag := filepath.Join(t.TempDir(), "moved")
+
+		stub := "#!/bin/sh\n" +
+			"case \"$1\" in -u) shift ;; esac\n" +
+			"case \"$1\" in\n" +
+			"  display-message)\n" +
+			"    if [ -f " + sshx.QuoteShell(movedFlag) + " ]; then echo '504 $9 %1 9001 0 /dev/pts/9'; else echo '504 $0 %1 9001 0 /dev/pts/9'; fi ;;\n" +
+			"  send-keys)\n" +
+			"    echo \"$*\" >> " + sshx.QuoteShell(keyLog) + "\n" +
+			"    printf moved > " + sshx.QuoteShell(movedFlag) + " ;;\n" +
+			"esac\n"
+		if err := os.WriteFile(filepath.Join(binDir, "tmux"), []byte(stub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		sh, err := claudeRewindPressShWithTmux("tmux", "%1", "", "9001", pid, start, sid, []string{"esc", "esc"}, tid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, code := runRewindSh(t, sh, binDir, homeDir, fakeProc)
+		if code != 38 {
+			t.Fatalf("rewind press mid-sequence move exited %d, want 38 (pane_moved)", code)
+		}
+		loggedBytes, _ := os.ReadFile(keyLog)
+		lines := strings.Split(strings.TrimSpace(string(loggedBytes)), "\n")
+		if len(lines) != 1 || !strings.Contains(lines[0], "Escape") {
+			t.Fatalf("expected only 1st Escape before pane moved, got %q", string(loggedBytes))
+		}
+	})
+}
+
+// TestTmuxStep2CorraldProtocolCompat verifies protocol compatibility between
+// gateway and old vs new corrald daemons:
+//   - Old corrald (lacking FeatureTmuxPaneOwnership): BOTH runGated and
+//     tryCorraldLocate MUST fall back to SSH (never skip ownership checks).
+//   - New corrald (advertising FeatureTmuxPaneOwnership): runGated sends
+//     pane.send with SessionID & ServerPID (mapping exit 22 to ExitError{22}),
+//     and tryCorraldLocate sends agent.locate with TmuxSessionID & TmuxServerPID.
+func TestTmuxStep2CorraldProtocolCompat(t *testing.T) {
+	newCompatEnv := func(t *testing.T, features []string, onRPC func(conn net.Conn, req proto.Request)) (*Server, *term.Session, *atomic.Int32) {
+		t.Helper()
+		sockDir, err := os.MkdirTemp("", "cd-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sockPath := filepath.Join(sockDir, "d.sock")
+		ln, err := net.Listen("unix", sockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					for {
+						var req proto.Request
+						if err := proto.ReadJSON(c, &req); err != nil {
+							return
+						}
+						switch req.Method {
+						case proto.MethodDaemonHello:
+							resBytes, _ := json.Marshal(proto.HelloResult{
+								Version:  "0.4.0",
+								Release:  2000,
+								Protocol: proto.Protocol,
+								Epoch:    "ep-1",
+								PID:      os.Getpid(),
+								Manifest: proto.DefaultManifest(),
+								State:    proto.StateRunning,
+								Features: features,
+							})
+							_ = proto.WriteJSON(c, proto.Response{ID: req.ID, Result: resBytes})
+							continue
+						case proto.MethodDaemonHealth:
+							resBytes, _ := json.Marshal(proto.HealthResult{
+								Caps: map[string]string{
+									"locate": "ok", "tails": "ok", "watch": "ok",
+									"pane.send": "ok", "pane.answer": "ok",
+								},
+							})
+							_ = proto.WriteJSON(c, proto.Response{ID: req.ID, Result: resBytes})
+							continue
+						}
+						onRPC(c, req)
+					}
+				}(conn)
+			}
+		}()
+
+		st, err := store.OpenMemory()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		ctx := context.Background()
+		u, err := st.CreateUser(ctx, "alice", "Alice", "hash", "admin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := st.CreateHost(ctx, &store.Host{
+			OwnerID: u.ID, Name: "box", Address: "127.0.0.1", Port: 22, Username: "alice", Auth: "password",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		manifestBytes, err := proto.MarshalManifest(proto.DefaultManifest())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.UpsertCorraldHost(ctx, &store.CorraldHost{
+			HostID:           h.ID,
+			State:            gw.StateRunning,
+			BoundFingerprint: "fp-compat",
+			BoundUsername:    "alice",
+			BoundGateway:     "gw-compat",
+			ManifestJSON:     string(manifestBytes),
+			Version:          "0.4.0",
+			Release:          2000,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_ = st.RecordSSHVerified(ctx, h.ID, "fp-compat", "alice")
+
+		var sshCount atomic.Int32
+		sshSrv := testutil.StartSSHServer(t, "alice", "pass", t.TempDir())
+		sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+			return func(ch ssh.Channel) {
+				defer ch.Close()
+				if strings.Contains(cmd, "corral-send-") {
+					_, _ = io.Copy(io.Discard, ch)
+					sshCount.Add(1)
+					_, _ = ch.Write([]byte("ssh-fallback-ok\n"))
+				}
+				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+			}
+		})
+		sshSrv.HandleChannel(func(nc ssh.NewChannel) bool {
+			if nc.ChannelType() != "direct-streamlocal@openssh.com" {
+				return false
+			}
+			var payload struct {
+				SocketPath string
+				Reserved0  string
+				Reserved1  uint32
+			}
+			if err := ssh.Unmarshal(nc.ExtraData(), &payload); err != nil {
+				_ = nc.Reject(ssh.ConnectionFailed, "bad payload")
+				return true
+			}
+			uconn, err := net.Dial("unix", payload.SocketPath)
+			if err != nil {
+				_ = nc.Reject(ssh.ConnectionFailed, err.Error())
+				return true
+			}
+			ch, reqs, err := nc.Accept()
+			if err != nil {
+				_ = uconn.Close()
+				return true
+			}
+			go ssh.DiscardRequests(reqs)
+			go func() { defer ch.Close(); defer uconn.Close(); _, _ = io.Copy(uconn, ch) }()
+			go func() { defer ch.Close(); defer uconn.Close(); _, _ = io.Copy(ch, uconn) }()
+			return true
+		})
+
+		sshClient, err := ssh.Dial("tcp", sshSrv.Addr.String(), &ssh.ClientConfig{
+			User: "alice", Auth: []ssh.AuthMethod{ssh.Password("pass")},
+			HostKeyCallback: ssh.InsecureIgnoreHostKey(), Timeout: 5 * time.Second,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = sshClient.Close() })
+
+		mgr := gw.NewManager(gw.ManagerConfig{
+			Store:               st,
+			SSH:                 &testGatedSSHProvider{client: sshClient, fp: "fp-compat", user: "alice"},
+			Dist:                &gw.Dist{Version: "0.4.0", Release: 2000, Manifest: proto.DefaultManifest(), ManifestHash: "mh"},
+			GatewayID:           "gw-compat",
+			GatewayVersion:      "0.4.0",
+			CapFailureThreshold: 3,
+			ProbeOverride: func(ctx context.Context, c *ssh.Client) (*gw.HostProbe, error) {
+				return &gw.HostProbe{
+					OS:           "Linux",
+					Arch:         runtime.GOARCH,
+					MachineID:    "aabbccddeeff",
+					Home:         sockDir,
+					UID:          strconv.Itoa(os.Geteuid()),
+					HomeWritable: true,
+					LibDir:       sockDir,
+					StateDir:     sockDir,
+					SocketPath:   sockPath,
+					HasSymlink:   true,
+					HasInstall:   true,
+				}, nil
+			},
+		})
+		t.Cleanup(func() { mgr.Close() })
+
+		mgr.OnHostConnected(ctx, u.ID, h.ID, "alice", "fp-compat", "alice", sshClient)
+		if _, ok := mgr.ClientForCap(u.ID, h.ID, "pane.send"); !ok {
+			t.Fatal("expected corrald client to be connected for pane.send")
+		}
+		tm := term.NewManager(time.Hour, 10)
+		t.Cleanup(func() { tm.Shutdown() })
+		res, err := tm.Reserve(u.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
+		defer scancel()
+		sess, err := tm.Start(sctx, res, u.ID, h.ID, "box", sshClient, term.StartOptions{
+			Cols: 80, Rows: 24,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sess.Persistence = store.PersistTmux
+		sess.TmuxSession = "work"
+		sess.SetTmuxIdentity("$0", "504", "/tmp/tmux-1000/default")
+		srv := &Server{store: st, corrald: mgr}
+		return srv, sess, &sshCount
+	}
+
+	t.Run("old_corrald_without_feature_falls_back_to_ssh", func(t *testing.T) {
+		var sendOrLocateRPC atomic.Int32
+		srv, sess, sshCount := newCompatEnv(t, []string{proto.FeatureConditionalShutdown}, func(conn net.Conn, req proto.Request) {
+			if req.Method == proto.MethodPaneSend || req.Method == proto.MethodAgentLocate {
+				sendOrLocateRPC.Add(1)
+			}
+		})
+		out, err := srv.runGated(context.Background(), sess, gatedReq{
+			Gate: "enter", Mode: "tmux", Session: "work", Pane: "%1",
+			PID: 100, Start: 200, SID: "11111111-1111-4111-8111-111111111111",
+			Keys: []string{"Up"}, What: "reply",
+		})
+		if err != nil || string(out) != "ssh-fallback-ok\n" {
+			t.Fatalf("old corrald runGated = (%q, %v), want ssh fallback ok", string(out), err)
+		}
+		if sendOrLocateRPC.Load() != 0 || sshCount.Load() != 1 {
+			t.Fatalf("old corrald must fall back to SSH without calling pane.send: rpc=%d ssh=%d", sendOrLocateRPC.Load(), sshCount.Load())
+		}
+		if _, ok := srv.tryCorraldLocate(context.Background(), sess, proto.AgentLocateParams{
+			Mode: "tmux", TmuxName: "work", TmuxPane: "%1", TmuxSessionID: "$0", TmuxServerPID: "504",
+		}); ok {
+			t.Fatal("old corrald tryCorraldLocate must return false (fallback to SSH) for tmux pane target")
+		}
+		if sendOrLocateRPC.Load() != 0 {
+			t.Fatalf("old corrald must not invoke agent.locate for tmux pane target: rpc=%d", sendOrLocateRPC.Load())
+		}
+	})
+
+	t.Run("new_corrald_with_feature_passes_identity_and_maps_exit_22", func(t *testing.T) {
+		var gotSend proto.PaneSendParams
+		var gotLocate proto.AgentLocateParams
+		srv, sess, sshCount := newCompatEnv(t, proto.DefaultFeatures(), func(conn net.Conn, req proto.Request) {
+			switch req.Method {
+			case proto.MethodPaneSend:
+				_ = json.Unmarshal(req.Params, &gotSend)
+				resBytes, _ := json.Marshal(proto.PaneSendResult{Exit: exitTmuxPaneMoved})
+				_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
+			case proto.MethodAgentLocate:
+				_ = json.Unmarshal(req.Params, &gotLocate)
+				resBytes, _ := json.Marshal(proto.AgentLocateResult{Out: []byte("tmux=%0 504 /dev/pts/1\x00paneother=1\x00")})
+				_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
+			}
+		})
+		_, err := srv.runGated(context.Background(), sess, gatedReq{
+			Gate: "enter", Mode: "tmux", Session: "work", Pane: "%1",
+			PID: 100, Start: 200, SID: "11111111-1111-4111-8111-111111111111",
+			Keys: []string{"Up"}, What: "reply",
+		})
+		if !isPaneMovedExit(err) {
+			t.Fatalf("new corrald exit 22 err = %v, want isPaneMovedExit", err)
+		}
+		if gotSend.SessionID != "$0" || gotSend.ServerPID != "504" {
+			t.Fatalf("pane.send missing identity: %+v", gotSend)
+		}
+		if sshCount.Load() != 0 {
+			t.Fatalf("new corrald must not fall back to SSH on exit 22: ssh=%d", sshCount.Load())
+		}
+		locOut, ok := srv.tryCorraldLocate(context.Background(), sess, proto.AgentLocateParams{
+			Mode: "tmux", TmuxName: "work", TmuxPane: "%1",
+		})
+		if !ok {
+			t.Fatal("new corrald tryCorraldLocate expected ok=true")
+		}
+		if gotLocate.TmuxSessionID != "$0" || gotLocate.TmuxServerPID != "504" {
+			t.Fatalf("agent.locate missing auto-populated identity: %+v", gotLocate)
+		}
+		if parsed := parseConvoLocate(string(locOut)); !parsed.paneOther {
+			t.Fatalf("expected parsed.paneOther=true, got %+v", parsed)
+		}
+	})
+
+	t.Run("non_default_socket_falls_back_to_ssh", func(t *testing.T) {
+		var rpcCount atomic.Int32
+		srv, sess, sshCount := newCompatEnv(t, proto.DefaultFeatures(), func(conn net.Conn, req proto.Request) {
+			if req.Method == proto.MethodPaneSend || req.Method == proto.MethodAgentLocate {
+				rpcCount.Add(1)
+			}
+		})
+		out, err := srv.runGated(context.Background(), sess, gatedReq{
+			Gate: "enter", Mode: "tmux", Session: "work",
+			TmuxSessionID: "$0", TmuxServerPID: "504", TmuxSocket: "/tmp/tmux-1000/custom",
+			Pane: "%1", PID: 100, Start: 200, SID: "11111111-1111-4111-8111-111111111111",
+			Keys: []string{"Up"}, What: "reply",
+		})
+		if err != nil || string(out) != "ssh-fallback-ok\n" {
+			t.Fatalf("custom socket runGated = (%q, %v), want ssh fallback ok", string(out), err)
+		}
+		if rpcCount.Load() != 0 || sshCount.Load() != 1 {
+			t.Fatalf("custom socket must fall back to SSH: rpc=%d ssh=%d", rpcCount.Load(), sshCount.Load())
+		}
+	})
+}
+
+// TestTmuxStep2ReadEndpointsRejectMovedPaneAndRevokeState verifies that once a
+// tmux pane is moved to another session, EVERY per-pane read endpoint
+// (conversation, turns, image, subagent, subagents, side, rewind) refuses
+// access with pane_not_in_session / pane_moved and revokes derived caches and
+// active looks.
+func TestTmuxStep2ReadEndpointsRejectMovedPaneAndRevokeState(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	dir := t.TempDir()
+	const sid = "11111111-2222-4333-8444-555555555501"
+	const msgUUID = "22222222-3333-4444-8555-666666666602"
+	logPath := filepath.Join(dir, sid+".jsonl")
+	_ = os.WriteFile(logPath, []byte(`{"type":"user","uuid":"`+msgUUID+`","message":{"role":"user","content":"hi"}}`+"\n"), 0o644)
+
+	var moved atomic.Bool
+	srv := h.sshServer(dir)
+	srv.HandleExec(func(cmd string) func(ssh.Channel) {
+		switch {
+		case cmd == tmuxResolveSessionIDCommand("dev"):
+			return sshExecReply("$0 504 /tmp/tmux-1000/default\n", 0)
+		case strings.Contains(cmd, "corral 'tmux_all'"):
+			sessForPane1 := "$0\x1fdev"
+			if moved.Load() {
+				sessForPane1 = "$1\x1fother"
+			}
+			row0 := "/tmp/tmux-1000/default\x1f504\x1f$0\x1fdev\x1f1\x1f@0\x1f0\x1fmain\x1f1\x1f%0\x1f0\x1f100\x1f/dev/pts/0\x1fclaude\x1f/w\x1f1\x1f0\x1f0\x1fmain"
+			row1 := "/tmp/tmux-1000/default\x1f504\x1f" + sessForPane1 + "\x1f1\x1f@0\x1f0\x1fmain\x1f1\x1f%1\x1f1\x1f101\x1f/dev/pts/1\x1fclaude\x1f/w\x1f0\x1f0\x1f0\x1fother"
+			out := fmt.Sprintf("tmuxpanes=%s\n%s\x00hostnow=%d\x00pid=201\nstart=999\nbtime=1000\nhz=100\nfg=1\nprocstart=999\nsid=%s\nlog=%s\nlogmtime=%d\nlogts=\ntty=/dev/pts/1\ncwd=/w\nanc=101:bash,\nagent=claude\nvia=\nep=\nauth=\nac=\nprocstatus=idle\nwaitingfor=\nTMUX=/tmp/tmux-1000/default,504,0\nTMUX_PANE=%%1\x00",
+				row0, row1, time.Now().Unix(), sid, logPath, time.Now().Unix())
+			return sshExecReply(out, 0)
+		case strings.Contains(cmd, "#{pid} #{session_id} #{pane_id} #{pane_tty} #{pane_title}"):
+			if moved.Load() {
+				return sshExecReply("paneother=1\x00", 0)
+			}
+			return sshExecReply("panetty=/dev/pts/1\x00panetitle=work\x00", 0)
+		case strings.Contains(cmd, "#{pid} #{session_id} #{pane_id} #{pane_pid} #{pane_dead} #{pane_tty}"):
+			if moved.Load() {
+				return sshExecReply("", 38)
+			}
+			return sshExecReply("504 101 0 /dev/pts/1\n", 0)
+		case strings.Contains(cmd, "paneother=1"):
+			if moved.Load() {
+				return sshExecReply("tmux=%0 504 /dev/pts/0\x00paneother=1\x00", 0)
+			}
+			return sshExecReply("tmux=%0 504 /dev/pts/0\x00panetty=/dev/pts/1\x00", 0)
+		}
+		return nil
+	})
+
+	hr := admin.do("POST", "/api/hosts", map[string]any{
+		"name": "box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass",
+		"persistence": "tmux", "tmux_session": "dev",
+	})
+	mustStatus(t, hr, http.StatusCreated, "create host")
+	sr := admin.do("POST", "/api/sessions", map[string]any{"host_id": int64(hr.json()["id"].(float64))})
+	mustStatus(t, sr, http.StatusCreated, "open session")
+	sessID := sr.json()["id"].(string)
+
+	// Open pane %1 while it belongs to $0 (populates cached convo state + look).
+	look := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	rOK := admin.do("GET", fmt.Sprintf("/api/sessions/%s/conversation?pane=%%251&look=%s", sessID, look), nil)
+	mustStatus(t, rOK, http.StatusOK, "open pane %1 before move")
+	if avail, _ := rOK.json()["available"].(bool); !avail {
+		t.Fatalf("expected pane %%1 conversation available before move, got %s", rOK.Body)
+	}
+	if !h.srv.looks.recent(sessID, "%1") {
+		t.Fatal("expected look registered for %1 before move")
+	}
+
+	// Seed derived caches (turns, images, subScans) for %1 to prove they get revoked.
+	key := sessID + "\x00%1"
+	subScanKey := logPath + "\x00false\x00" + sessID
+	h.srv.turns.get(key)
+	h.srv.subScans.put(subScanKey, []subScanAgent{{ID: "a1"}}, time.Now())
+	imgKey := imageKey{sess: sessID, log: logPath, uuid: msgUUID}
+	_, _ = images.of(context.Background(), imgKey, func(context.Context) (*imagePics, error) {
+		return &imagePics{pics: [][]byte{[]byte("png")}, kinds: []string{"image/png"}}, nil
+	})
+
+	// Now move pane %1 to session $1 and expire watcher freshness so verifyTmuxPaneAccess runs!
+	moved.Store(true)
+	h.srv.tmuxWatch.mu.Lock()
+	if w := h.srv.tmuxWatch.sessToHost[sessID]; w != nil {
+		w.mu.Lock()
+		w.lastSnapAt = time.Time{}
+		w.mu.Unlock()
+	}
+	h.srv.tmuxWatch.mu.Unlock()
+
+	// 1. GET /conversation?pane=%251&look=... -> 403 pane_not_in_session, revokes state & look, never registers new look!
+	look2 := "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+	rConvo := admin.do("GET", fmt.Sprintf("/api/sessions/%s/conversation?pane=%%251&look=%s", sessID, look2), nil)
+	if rConvo.Status != http.StatusForbidden || rConvo.code() != "pane_not_in_session" {
+		t.Fatalf("GET /conversation after move = %d %s, want 403 pane_not_in_session", rConvo.Status, rConvo.Body)
+	}
+	if h.srv.looks.recent(sessID, "%1") {
+		t.Fatal("look must be cleared and never re-registered after pane moved")
+	}
+	if st := h.srv.convos.peek(key); st != nil {
+		st.mu.Lock()
+		hasBind := st.bind != nil || st.log != ""
+		st.mu.Unlock()
+		if hasBind {
+			t.Fatal("cached convo bind/log was not revoked after pane moved")
+		}
+	}
+	images.mu.Lock()
+	_, imgKept := images.kept[imgKey]
+	images.mu.Unlock()
+	if imgKept {
+		t.Fatal("image cache was not revoked after pane moved")
+	}
+	if _, ok := h.srv.subScans.get(subScanKey, time.Minute, time.Now()); ok {
+		t.Fatal("subScan cache was not revoked after pane moved")
+	}
+
+	// 2. All other per-pane read endpoints MUST also reject with 403 pane_not_in_session!
+	for _, ep := range []struct {
+		name string
+		path string
+	}{
+		{"turns", fmt.Sprintf("/api/sessions/%s/conversation/turns?pane=%%251", sessID)},
+		{"image", fmt.Sprintf("/api/sessions/%s/conversation/image?pane=%%251&from=%s.0", sessID, msgUUID)},
+		{"subagent", fmt.Sprintf("/api/sessions/%s/conversation/subagent?pane=%%251&agent=1234567", sessID)},
+		{"subagents", fmt.Sprintf("/api/sessions/%s/conversation/subagents?pane=%%251", sessID)},
+	} {
+		r := admin.do("GET", ep.path, nil)
+		if r.Status != http.StatusForbidden || r.code() != "pane_not_in_session" {
+			t.Fatalf("%s after move = %d %s, want 403 pane_not_in_session", ep.name, r.Status, r.Body)
+		}
+	}
+
+	// 3. POST /conversation/side -> 403 pane_not_in_session.
+	rSide := admin.do("POST", fmt.Sprintf("/api/sessions/%s/conversation/side", sessID), map[string]any{
+		"pane": "%1", "pid": 201, "start": 999, "session": sid, "question": "what?",
+	})
+	if rSide.Status != http.StatusForbidden || rSide.code() != "pane_not_in_session" {
+		t.Fatalf("POST /conversation/side after move = %d %s, want 403 pane_not_in_session", rSide.Status, rSide.Body)
+	}
+
+	// 4. POST /conversation/rewind -> 409 pane_moved.
+	rRewind := admin.do("POST", fmt.Sprintf("/api/sessions/%s/conversation/rewind", sessID), map[string]any{
+		"pane": "%1", "pid": 201, "start": 999, "session": sid, "message_id": msgUUID,
+	})
+	if rRewind.Status != http.StatusConflict || rRewind.code() != "pane_moved" {
+		t.Fatalf("POST /conversation/rewind after move = %d %s, want 409 pane_moved", rRewind.Status, rRewind.Body)
+	}
+}
+
+// TestTmuxStep2SeenPersistenceAcrossGatewayRestart verifies that marking a
+// "done" tmux pane seen via POST /api/sessions/{id}/herdr/panes/%250/seen
+// persists into SQLite agent_seen, survives a gateway restart (fresh Server &
+// tmuxWatchManager over the same DB even when the pane is scanned within the 8s
+// active write window), and still allows genuinely new turns to become "done".
+func TestTmuxStep2SeenPersistenceAcrossGatewayRestart(t *testing.T) {
+	dataDir := t.TempDir()
+	st1, err := store.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	u, err := st1.CreateUser(ctx, "alice", "Alice", "hash", "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, err := st1.CreateHost(ctx, &store.Host{
+		OwnerID: u.ID, Name: "box", Address: "127.0.0.1", Port: 22, Username: "alice", Auth: "password",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	userID, hostID := u.ID, host.ID
+	const sid = "aaaaaaaa-1111-4222-8333-444444444444"
+	baseSec := int64(1700000100)
+
+	makeScanOut := func(hostNowSec, logMtimeSec int64, status string) []byte {
+		row := "/tmp/tmux-1000/default\x1f504\x1f$0\x1fdev\x1f1\x1f@0\x1f0\x1fmain\x1f1\x1f%0\x1f0\x1f100\x1f/dev/pts/0\x1fclaude\x1f/w\x1f1\x1f0\x1f0\x1fwork"
+		proc := fmt.Sprintf("pid=200\nstart=777\nbtime=1000\nhz=100\nfg=1\nprocstart=777\nsid=%s\nlog=/w/s.jsonl\nlogmtime=%d\nlogts=\ntty=/dev/pts/0\ncwd=/w\nanc=100:bash,\nagent=claude\nvia=\nep=\nauth=\nac=\nprocstatus=%s\nwaitingfor=\nTMUX=/tmp/tmux-1000/default,504,0\nTMUX_PANE=%%0",
+			sid, logMtimeSec, status)
+		return []byte(fmt.Sprintf("tmuxpanes=%s\x00hostnow=%d\x00%s\x00", row, hostNowSec, proc))
+	}
+
+	// Gateway instance 1: working -> done -> markSeenRound persists to SQLite.
+	srv1 := &Server{store: st1}
+	srv1.tmuxWatch = tmuxWatchManager{s: srv1}
+	now1 := time.Unix(baseSec+20, 0)
+	srv1.tmuxWatch.nowFn = func() time.Time { return now1 }
+
+	var scanPayload atomic.Value
+	scanPayload.Store(makeScanOut(baseSec, baseSec, "busy"))
+	srv1.tmuxWatch.scanFn = func(context.Context, *ssh.Client) ([]byte, error) {
+		return scanPayload.Load().([]byte), nil
+	}
+	sess1 := &term.Session{ID: "tmux-seen-0001", OwnerID: userID, HostID: hostID, HostName: "box", HostConfig: hostConfig(host), Persistence: store.PersistTmux, TmuxSession: "dev"}
+	sess1.SetTmuxIdentity("$0", "504", "/tmp/tmux-1000/default")
+	srv1.tmuxWatch.add(sess1, host)
+	defer srv1.tmuxWatch.remove(sess1)
+
+	w1 := srv1.tmuxWatch.sessToHost[sess1.ID]
+	w1.scanOnce(ctx) // scan 1: working
+	scanPayload.Store(makeScanOut(baseSec+10, baseSec, "idle"))
+	w1.scanOnce(ctx) // scan 2: working -> done
+
+	round, status, _, ok := srv1.tmuxWatch.currentRound(sess1.ID, "%0")
+	if !ok || status != herdr.StatusDone {
+		t.Fatalf("before seen: ok=%v status=%q, want done", ok, status)
+	}
+	marked, err := srv1.tmuxWatch.markSeenRound(ctx, sess1, "%0", round, sid)
+	if err != nil || !marked {
+		t.Fatalf("markSeenRound = (%v, %v), want (true, nil)", marked, err)
+	}
+	_, statusAfter, _, _ := srv1.tmuxWatch.currentRound(sess1.ID, "%0")
+	if statusAfter != herdr.StatusIdle {
+		t.Fatalf("after seen: status=%q, want idle", statusAfter)
+	}
+	srv1.tmuxWatch.remove(sess1)
+	_ = st1.Close()
+
+	// Simulate gateway restart: reopen the SAME SQLite file with a brand-new Server & watcher!
+	st2, err := store.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+
+	srv2 := &Server{store: st2}
+	srv2.tmuxWatch = tmuxWatchManager{s: srv2}
+	srv2.tmuxWatch.nowFn = func() time.Time { return time.Unix(baseSec+25, 0) }
+	// On scan 1 after restart, simulate no explicit status and hostNow within 8s of baseSec
+	// (so inferTmuxRawStatus initially infers working), then on scan 2 hostNow > baseSec+8s (idle)
+	// with the EXACT same logMtime == baseSec!
+	var scanPayload2 atomic.Value
+	scanPayload2.Store(makeScanOut(baseSec+3, baseSec, ""))
+	srv2.tmuxWatch.scanFn = func(context.Context, *ssh.Client) ([]byte, error) {
+		return scanPayload2.Load().([]byte), nil
+	}
+	sess2 := &term.Session{ID: "tmux-seen-0002", OwnerID: userID, HostID: hostID, HostName: "box", HostConfig: hostConfig(host), Persistence: store.PersistTmux, TmuxSession: "dev"}
+	sess2.SetTmuxIdentity("$0", "504", "/tmp/tmux-1000/default")
+	srv2.tmuxWatch.add(sess2, host)
+	defer srv2.tmuxWatch.remove(sess2)
+
+	w2 := srv2.tmuxWatch.sessToHost[sess2.ID]
+	w2.scanOnce(ctx) // loads agent_seen from SQLite; sees working within 8s window
+	scanPayload2.Store(makeScanOut(baseSec+15, baseSec, "idle"))
+	w2.scanOnce(ctx) // same turn finishes -> MUST stay idle (NOT done!)
+
+	_, statusAfterRestart, _, ok := srv2.tmuxWatch.currentRound(sess2.ID, "%0")
+	if !ok || statusAfterRestart != herdr.StatusIdle {
+		t.Fatalf("after restart for already-seen turn: status=%q, want idle", statusAfterRestart)
+	}
+
+	// Now a genuinely NEW turn writes the log at baseSec+40 -> working -> idle MUST become done!
+	scanPayload2.Store(makeScanOut(baseSec+40, baseSec+40, "busy"))
+	w2.scanOnce(ctx)
+	scanPayload2.Store(makeScanOut(baseSec+50, baseSec+40, "idle"))
+	w2.scanOnce(ctx)
+	_, statusNewTurn, _, _ := srv2.tmuxWatch.currentRound(sess2.ID, "%0")
+	if statusNewTurn != herdr.StatusDone {
+		t.Fatalf("new turn after restart: status=%q, want done", statusNewTurn)
+	}
+}
+
+// TestTmuxStep2SeenEndpointAndLookUnlook tests the HTTP routes:
+//   - POST /api/sessions/{id}/herdr/panes/%250/seen clears done -> idle for tmux
+//   - GET /conversation?pane=%250&look=<id> registers look
+//   - POST /conversation/unlook clears look for tmux panes
+func TestTmuxStep2SeenEndpointAndLookUnlook(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	dir := t.TempDir()
+	const sid = "55555555-6666-4777-8888-999999999999"
+	logPath := filepath.Join(dir, sid+".jsonl")
+	_ = os.WriteFile(logPath, []byte(`{"type":"user","uuid":"u1","message":{"role":"user","content":"hi"}}`+"\n"), 0o644)
+
+	var procStatus atomic.Value
+	procStatus.Store("busy")
+	srv := h.sshServer(dir)
+	srv.HandleExec(func(cmd string) func(ssh.Channel) {
+		switch {
+		case cmd == tmuxResolveSessionIDCommand("dev"):
+			return sshExecReply("$0 504 /tmp/tmux-1000/default\n", 0)
+		case strings.Contains(cmd, "corral 'tmux_all'"):
+			row0 := "/tmp/tmux-1000/default\x1f504\x1f$0\x1fdev\x1f1\x1f@0\x1f0\x1fmain\x1f1\x1f%0\x1f0\x1f100\x1f/dev/pts/0\x1fclaude\x1f/w\x1f1\x1f0\x1f0\x1fmain"
+			out := fmt.Sprintf("tmuxpanes=%s\x00hostnow=%d\x00pid=200\nstart=999\nbtime=1000\nhz=100\nfg=1\nprocstart=999\nsid=%s\nlog=%s\nlogmtime=%d\nlogts=\ntty=/dev/pts/0\ncwd=/w\nanc=100:bash,\nagent=claude\nvia=\nep=\nauth=\nac=\nprocstatus=%s\nwaitingfor=\nTMUX=/tmp/tmux-1000/default,504,0\nTMUX_PANE=%%0\x00",
+				row0, time.Now().Unix(), sid, logPath, time.Now().Unix(), procStatus.Load().(string))
+			return sshExecReply(out, 0)
+		case strings.Contains(cmd, "#{pid} #{session_id} #{pane_id} #{pane_tty} #{pane_title}"):
+			return sshExecReply("panetty=/dev/pts/0\x00panetitle=main\x00", 0)
+		}
+		return nil
+	})
+
+	hr := admin.do("POST", "/api/hosts", map[string]any{
+		"name": "box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass",
+		"persistence": "tmux", "tmux_session": "dev",
+	})
+	mustStatus(t, hr, http.StatusCreated, "create host")
+	sr := admin.do("POST", "/api/sessions", map[string]any{"host_id": int64(hr.json()["id"].(float64))})
+	mustStatus(t, sr, http.StatusCreated, "open session")
+	sessID := sr.json()["id"].(string)
+
+	eventually(t, "initial working scan", func() bool {
+		_, st, _, ok := h.srv.tmuxWatch.currentRound(sessID, "%0")
+		return ok && st == herdr.StatusWorking
+	})
+
+	// Transition working -> done and verify POST .../herdr/panes/%250/seen clears it.
+	procStatus.Store("idle")
+	h.srv.tmuxWatch.nudge(sessID)
+	var doneRound int64
+	eventually(t, "done transition", func() bool {
+		rn, st, _, ok := h.srv.tmuxWatch.currentRound(sessID, "%0")
+		if ok && st == herdr.StatusDone {
+			doneRound = rn
+			return true
+		}
+		return false
+	})
+
+	rSeen := admin.do("POST", fmt.Sprintf("/api/sessions/%s/herdr/panes/%%250/seen", sessID), map[string]any{
+		"round": doneRound, "session": sid,
+	})
+	mustStatus(t, rSeen, http.StatusOK, "POST tmux seen")
+	if seen, _ := rSeen.json()["seen"].(bool); !seen {
+		t.Fatalf("POST tmux seen = %s, want {\"seen\":true}", rSeen.Body)
+	}
+	if _, st, _, _ := h.srv.tmuxWatch.currentRound(sessID, "%0"); st != herdr.StatusIdle {
+		t.Fatalf("after POST seen: status=%q, want idle", st)
+	}
+
+	// Verify look and unlook for tmux pane %0.
+	const look = "cccccccc-dddd-4eee-8fff-111111111111"
+	rLook := admin.do("GET", fmt.Sprintf("/api/sessions/%s/conversation?pane=%%250&look=%s", sessID, look), nil)
+	mustStatus(t, rLook, http.StatusOK, "GET conversation with look")
+	if !h.srv.looks.recent(sessID, "%0") {
+		t.Fatal("expected look to be active after GET /conversation?pane=%250&look=...")
+	}
+	rUnlook := admin.do("POST", fmt.Sprintf("/api/sessions/%s/conversation/unlook", sessID), map[string]any{
+		"pane": "%0", "look": look,
+	})
+	mustStatus(t, rUnlook, http.StatusNoContent, "POST unlook tmux pane")
+	if h.srv.looks.recent(sessID, "%0") {
+		t.Fatal("expected look to be cleared after POST /conversation/unlook")
+	}
+}

@@ -113,12 +113,17 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
 	ended.Add(1)
-	scrCmd := convoScreenCommand(sess.CurrentPersistence(), pane, socket)
+	scrCmd := convoScreenForSession(sess, pane, socket)
 	if agent == "agy" {
-		scrCmd = agyScreenCommand(sess.CurrentPersistence(), pane, socket)
+		scrCmd = agyScreenForSession(sess, pane, socket)
 	}
 	res, err := sshx.Exec(ctx, sess.Client(), scrCmd, 256<<10, sshx.ExecOptions{Release: ended.Done, Interactive: true, AwaitSlot: 2 * time.Second})
 	if err != nil {
+		if isPaneMovedExit(err) {
+			*reason = "pane_moved"
+			writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+			return
+		}
 		if errors.Is(err, sshx.ErrBusy) {
 			*reason = "ssh_channels_busy"
 			writeSSHChannelsBusy(w)
@@ -180,6 +185,10 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 		case errors.As(err, &exitErr) && exitErr.Status == 7:
 			*reason = "busy"
 			writeError(w, http.StatusTooManyRequests, "busy", "the host is still answering earlier requests")
+			return
+		case isPaneMovedExit(err):
+			*reason = "pane_moved"
+			writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
 			return
 		case errors.As(err, &exitErr) && exitErr.Status == 3:
 			*reason = "agent_changed"

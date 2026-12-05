@@ -1966,7 +1966,7 @@ func devinScreenModelSlug(scr string, groups []devinModelGroup) (slug, effort st
 func (s *Server) makeDevinIO(ctx context.Context, sess *term.Session, pane, socket string, pid, start int64, sid, db string, groups []devinModelGroup, running *sync.WaitGroup, typed *bool) (do, undo devinIO) {
 	readScreen := func(rctx context.Context) (string, string, error) {
 		running.Add(1)
-		res, err := sshx.Exec(rctx, sess.Client(), convoColorScreenCommand(sess.CurrentPersistence(), pane, socket), 512<<10, sshx.ExecOptions{Release: running.Done, Interactive: true, AwaitSlot: 2 * time.Second})
+		res, err := sshx.Exec(rctx, sess.Client(), convoColorScreenForSession(sess, pane, socket), 512<<10, sshx.ExecOptions{Release: running.Done, Interactive: true, AwaitSlot: 2 * time.Second})
 		if err != nil {
 			return "", "", err
 		}

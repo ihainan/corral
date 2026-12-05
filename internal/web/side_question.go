@@ -329,10 +329,24 @@ func (s *Server) apiConversationSide(w http.ResponseWriter, r *http.Request) {
 		fastPlan = planHerdrFastLocate(s.herdrPaneProcessInfo(ctx, sess, socket, b.Pane), b.Pane, hp, hasHP)
 	}
 	var front *convoProc
+	if sess.CurrentPersistence() == "tmux" {
+		s.ensureTmuxTarget(ctx, sess)
+	}
 	for attempt := 0; attempt < 2; attempt++ {
 		tmuxName := sess.CurrentTmuxSession()
-		params := proto.AgentLocateParams{Mode: sess.CurrentPersistence(), TmuxName: tmuxName, TmuxPane: tmuxTarget}
+		boundID := sess.CurrentTmuxSessionID()
+		boundSrv, boundSock := sess.CurrentTmuxServerIdentity()
+		params := proto.AgentLocateParams{
+			Mode:          sess.CurrentPersistence(),
+			TmuxName:      tmuxName,
+			TmuxPane:      tmuxTarget,
+			TmuxSessionID: boundID,
+			TmuxServerPID: boundSrv,
+		}
 		cmd := convoLocateCommand(sess.CurrentPersistence(), tmuxName, tmuxTarget)
+		if sess.CurrentPersistence() == "tmux" && tmuxTarget != "" {
+			cmd = convoLocateTmuxWithIdentity(tmuxName, boundID, boundSrv, boundSock, tmuxTarget)
+		}
 		fastTry := attempt == 0 && fastPlan.mode == herdrFastPIDs
 		if fastTry {
 			params = proto.AgentLocateParams{Mode: "herdr", ShellPID: fastPlan.shellPID, PIDs: fastPlan.pids}
@@ -390,7 +404,16 @@ func (s *Server) apiConversationSide(w http.ResponseWriter, r *http.Request) {
 			}
 			continue
 		}
-		front = pickConvoProc(l.procs, sess.CurrentPersistence(), b.Pane, socket, l.tmuxPID, l.paneTTY, wantSID)
+		if sess.CurrentPersistence() == "tmux" && b.Pane != "" && l.paneOther {
+			s.revokeTmuxPaneState(sess, b.Pane)
+			s.nudgeTmuxWatch(sess)
+			reason = "pane_not_in_session"
+			writeError(w, http.StatusForbidden, "pane_not_in_session", "pane does not belong to this tmux session")
+			return
+		}
+		if !(sess.CurrentPersistence() == "tmux" && b.Pane != "" && l.paneMissing) {
+			front = pickConvoProc(l.procs, sess.CurrentPersistence(), b.Pane, socket, l.tmuxPID, l.paneTTY, wantSID)
+		}
 		break
 	}
 	if front == nil || front.agent != "claude" || front.pid != b.PID || front.start != b.Start || front.sid != b.Session {
